@@ -1,0 +1,180 @@
+/// Tests for TOP_KEY_FILTER over joins, streaming FULL OUTER JOIN, single-scan 3VL IN/NOT IN,
+/// ASOF runtime filters, zero-copy with_computed, and relaxed is_near_scan CTE inlining.
+namespace engine
+
+test "top-key filter over inner and left joins matches reference across nulls, ties, and non-matching rows" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        // Probe table: keys 0..499 do NOT match dim (dim only has keys 500..1999).
+        // Pre-join tightening on keys 0..499 would drop the true winners 500..504.
+        told_in(d, "create table fact (k bigint, sub bigint, label varchar, d bigint, v bigint, f double)")?
+        told_in(d, "insert into fact select i // 4, i % 4, 'k' || lpad((i // 4)::varchar, 4, '0'), i // 4, i, (i % 10)::double from range(8000) r(i)")?
+        told_in(d, "insert into fact values (null, 0, null, 600, 100, 1.0), (null, 1, null, 600, 200, 2.0), (502, 9, 'k0502', 502, 777, 'NaN'::double)")?
+        told_in(d, "create table dim as select i d, i * 10 w from range(500, 2000) r(i)")?
+        let off: u64 = scan.shortcut_bit("bar") ?? 0
+        for q in [
+            // Inner join ASC / DESC with NULLS LAST / FIRST and aggregates on boundary group.
+            "select f.k, count(*), sum(f.v), sum(d.w) from fact f join dim d on f.d = d.d group by f.k order by f.k asc nulls last limit 5",
+            "select f.k, count(*), sum(f.v) from fact f join dim d on f.d = d.d group by f.k order by f.k asc nulls first limit 5",
+            "select f.k, count(*), sum(f.v) from fact f join dim d on f.d = d.d group by f.k order by f.k desc nulls last limit 5",
+            "select f.k, count(*), sum(f.v) from fact f join dim d on f.d = d.d group by f.k order by f.k desc nulls first limit 5",
+            // Offset + limit.
+            "select f.k, sum(f.v) from fact f join dim d on f.d = d.d group by f.k order by f.k asc limit 5 offset 3",
+            // Text key over inner join.
+            "select f.label, count(*), sum(f.v) from fact f join dim d on f.d = d.d group by f.label order by f.label asc nulls last limit 5",
+            "select f.label, count(*), sum(f.v) from fact f join dim d on f.d = d.d group by f.label order by f.label desc nulls first limit 5",
+            // Secondary sort key ties at the boundary key.
+            "select f.k, f.sub, sum(f.v) from fact f join dim d on f.d = d.d group by f.k, f.sub order by f.k asc, f.sub desc limit 6",
+            // Grouping by build-side equi-key tied to probe column.
+            "select d.d, count(*), sum(f.v) from fact f join dim d on f.d = d.d group by d.d order by d.d asc limit 5",
+            // Left join with ordering key from preserved/left side (includes unmatched left rows).
+            "select f.k, count(*), count(d.w), sum(f.v) from fact f left join dim d on f.d = d.d group by f.k order by f.k asc nulls first limit 6",
+            "select f.k, count(*), count(d.w) from fact f left join dim d on f.d = d.d group by f.k order by f.k desc nulls last limit 6",
+            // Safeguard: left join with key from nullable right side.
+            "select d.d, count(*) from fact f left join dim d on f.d = d.d group by d.d order by d.d asc nulls first limit 5",
+            // Safeguard: HAVING must not prune prematurely.
+            "select f.k, sum(f.v) from fact f join dim d on f.d = d.d group by f.k having sum(f.v) > 8500 order by f.k asc limit 5",
+            // Safeguard: GROUPING SETS.
+            "select f.k, f.sub, sum(f.v) from fact f join dim d on f.d = d.d group by rollup(f.k, f.sub) order by f.k asc nulls first, f.sub asc nulls first limit 8",
+            // Safeguard: NaN double key excluded from top-key bar.
+            "select f.f, count(*) from fact f join dim d on f.d = d.d group by f.f order by f.f desc nulls last limit 5",
+            // Safeguard: RIGHT / FULL join must preserve unmatched right rows.
+            "select f.k, count(*) from fact f full join dim d on f.d = d.d group by f.k order by f.k asc nulls first limit 5",
+        ] {
+            assert told_in(d, q)? == told_in(d, q, off)?
+        }
+        // Multi-file probe table: top-key filter over inner join prunes later files.
+        told_in(d, "create table parts (k bigint, d bigint, v bigint)")?
+        for chunk in 0..10 {
+            let lo: i64 = chunk.to_i64() * 2000
+            let hi: i64 = lo + 2000
+            told_in(d, "insert into parts select i, i % 1000, i from range($lo, $hi) r(i)")?
+        }
+        told_in(d, "create table pdim as select i d from range(0, 1000, 2) r(i)")?
+        let pruned: str = "select p.k, sum(p.v) from parts p join pdim d on p.d = d.d group by p.k order by p.k asc limit 5"
+        assert told_in(d, pruned)? == told_in(d, pruned, off)?
+        assert told_in(d, pruned)? == ["0|0", "2|2", "4|4", "6|6", "8|8"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "streaming full outer join preserves all rows across sizes, nulls, limits, and non-deterministic left" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table big as select i k, 'b' || i v from range(2000) r(i)")?
+        told_in(d, "create table small as select i * 10 k, 's' || (i * 10) v from range(250) r(i)")?
+        told_in(d, "insert into big values (null, 'bn')")?
+        told_in(d, "insert into small values (null, 'sn')")?
+        // Large left + small right (streams left) and small left + large right (swaps to stream right).
+        assert told_in(d, "select count(*), count(b.k), count(s.k) from big b full join small s on b.k = s.k")? == ["2052|2000|250"]
+        assert told_in(d, "select count(*), count(s.k), count(b.k) from small s full join big b on s.k = b.k")? == ["2052|250|2000"]
+        assert told_in(d, "select b.k, s.k from big b full join small s on b.k = s.k order by b.k asc nulls first, s.k asc nulls first limit 4")? == ["NULL|NULL", "NULL|NULL", "NULL|2000", "NULL|2010"]
+        assert told_in(d, "select s.k, b.k from small s full join big b on s.k = b.k order by s.k asc nulls first, b.k asc nulls first limit 4")? == ["NULL|NULL", "NULL|NULL", "NULL|1", "NULL|2"]
+        // Nested full outer join (left is Union -> must materialize safely).
+        assert told_in(d, "select count(*) from (select k from small where k < 50) a full join (select k from small where k between 30 and 80) b on a.k = b.k full join (select k from small where k between 60 and 100) c on coalesce(a.k, b.k) = c.k")? == ["11"]
+        // Non-deterministic left expression (random): left must be evaluated once.
+        assert told_in(d, "select count(*) from (select k, random() r from small where k < 100) a full join (select k from small where k < 50) b on a.k = b.k")? == ["10"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "non-loose IN and NOT IN share a single subquery scan and preserve exact 3VL NULL semantics" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table lhs (id bigint, k bigint, a bigint, b bigint)")?
+        told_in(d, "insert into lhs values (1, 1, 10, 100), (2, 1, 20, 200), (3, 1, null, 100), (4, 2, 10, 100), (5, 2, 99, 100), (6, 2, null, null), (7, 3, 10, 100), (8, 3, null, 100)")?
+        told_in(d, "create table rhs (k bigint, x bigint, y bigint)")?
+        told_in(d, "insert into rhs values (1, 10, 100), (1, 30, null), (2, 10, 100), (2, null, 100), (2, 20, 200)")?
+        told_in(d, "create table empty_t (x bigint, y bigint)")?
+        // Single-column uncorrelated NULL literal / NULL column subquery.
+        assert told_in(d, "select id, null in (select x from rhs), null not in (select x from rhs) from lhs where id = 1")? == ["1|NULL|NULL"]
+        assert told_in(d, "select id, null in (select x from empty_t), null not in (select x from empty_t) from lhs where id = 1")? == ["1|false|true"]
+        assert told_in(d, "select id, a in (select null from rhs), a not in (select null from rhs) from lhs where id = 1")? == ["1|NULL|NULL"]
+        assert told_in(d, "select id, a in (select null from empty_t), a not in (select null from empty_t) from lhs where id = 1")? == ["1|false|true"]
+        // Correlated single-column IN / NOT IN in SELECT list (non-loose):
+        // k=1 has {10, 30} (no null x): a=10 -> true/false, a=20 -> false/true, a=null -> null/null.
+        // k=2 has {10, null, 20} (has null x): a=10 -> true/false, a=99 -> null/null, a=null -> null/null.
+        // k=3 has {} (empty): a=10 -> false/true, a=null -> false/true.
+        assert told_in(d, "select id, a in (select x from rhs r where r.k = l.k), a not in (select x from rhs r where r.k = l.k) from lhs l order by id")? == [
+            "1|true|false", "2|false|true", "3|NULL|NULL",
+            "4|true|false", "5|NULL|NULL", "6|NULL|NULL",
+            "7|false|true", "8|false|true",
+        ]
+        // Correlated non-equi IN / NOT IN.
+        assert told_in(d, "select id, a not in (select x from rhs r where r.k < l.k) from lhs l where id in (1, 4, 5) order by id")? == [
+            "1|true", "4|false", "5|true",
+        ]
+        // Multi-column (a, b) IN / NOT IN in SELECT list (non-loose):
+        // rhs tuples: (10,100), (30,null), (10,100), (null,100), (20,200).
+        // (10,100)->true/false, (20,200)->true/false, (null,100)->null/null, (99,100)->null/null (matches (null,100)), (null,null)->null/null.
+        assert told_in(d, "select id, (a, b) in (select x, y from rhs), (a, b) not in (select x, y from rhs) from lhs order by id")? == [
+            "1|true|false", "2|true|false", "3|NULL|NULL", "4|true|false",
+            "5|NULL|NULL", "6|NULL|NULL", "7|true|false", "8|NULL|NULL",
+        ]
+        // Multi-column NOT IN where no tuple can match even with NULLs: (99, 999) against rhs -> false/true.
+        assert told_in(d, "select (99, 999) in (select x, y from rhs), (99, 999) not in (select x, y from rhs)")? == ["false|true"]
+        // Multi-column against empty subquery -> always false/true even for (null, null).
+        assert told_in(d, "select (null, null) in (select x, y from empty_t), (null, null) not in (select x, y from empty_t)")? == ["false|true"]
+        // Verify single scan of rhs in EXPLAIN ANALYZE for correlated NOT IN and multi-column NOT IN.
+        let corr_plan: Vec<str> = told_in(d, "explain analyze select id, a not in (select x from rhs r where r.k = l.k) from lhs l")?
+        assert corr_plan.filter(|x: str| -> bool { x.contains("scan rhs") }).len() == 1
+        let multi_plan: Vec<str> = told_in(d, "explain analyze select id, (a, b) not in (select x, y from rhs) from lhs")?
+        assert multi_plan.filter(|x: str| -> bool { x.contains("scan rhs") }).len() == 1
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "ASOF inner join pushes partition and inequality runtime filters while ASOF left join preserves unmatched rows" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table probes (k bigint, tm bigint, v bigint)")?
+        for chunk in 0..5 {
+            let lo: i64 = chunk.to_i64() * 1000
+            let hi: i64 = lo + 1000
+            told_in(d, "insert into probes select i % 10, i, i * 2 from range($lo, $hi) r(i)")?
+        }
+        told_in(d, "create table quotes as select 3 k, i * 100 tm, i w from range(20, 31) r(i)")?
+        told_in(d, "create table empty_q (k bigint, tm bigint, w bigint)")?
+        // ASOF INNER JOIN with >=, >, <=, < and equi-key.
+        let off: u64 = scan.shortcut_bit("keys") ?? 0
+        for q in [
+            "select count(*), min(p.tm), max(p.tm), sum(q.w) from probes p asof join quotes q on p.k = q.k and p.tm >= q.tm",
+            "select count(*), min(p.tm), max(p.tm), sum(q.w) from probes p asof join quotes q on p.k = q.k and p.tm > q.tm",
+            "select count(*), min(p.tm), max(p.tm), sum(q.w) from probes p asof join quotes q on p.k = q.k and p.tm <= q.tm",
+            "select count(*), min(p.tm), max(p.tm), sum(q.w) from probes p asof join quotes q on p.k = q.k and p.tm < q.tm",
+            "select count(*) from probes p asof join empty_q q on p.k = q.k and p.tm >= q.tm",
+            // ASOF LEFT JOIN must preserve all 5,000 left rows.
+            "select count(*), count(q.w) from probes p asof left join quotes q on p.k = q.k and p.tm >= q.tm",
+        ] {
+            assert told_in(d, q)? == told_in(d, q, off)?
+        }
+        assert told_in(d, "select count(*), count(q.w) from probes p asof left join quotes q on p.k = q.k and p.tm >= q.tm")? == ["5000|300"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "with_computed attaches computed key columns without copying or misaligning wide multi-worker build tables" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        // >16,384 rows so parallel compute_in_order runs across multiple workers.
+        told_in(d, "create table wide as select i k, i * 3 a, i * 7 b, 'p' || i s1, 'q' || (i % 97) s2, case when i % 5 = 0 then null else i end n from range(25000) r(i)")?
+        told_in(d, "create table big as select 'k' || (i % 50000) t, (i % 50000) j, i v from range(120000) r(i)")?
+        let q: str = "select count(*), sum(w.a), sum(w.b), count(w.n), min(w.s1), max(w.s2) from big join wide w on big.t = 'k' || w.k::varchar and big.j = w.k + 0"
+        let off: u64 = scan.shortcut_bit("keys") ?? 0
+        assert told_in(d, q)? == told_in(d, q, off)?
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "is_near_scan inlines CTEs with pure cheap scalar calls while keeping random CTEs shared" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table events as select i id, date '2026-01-01' + (i % 400)::int d, 'Item' || (i % 10) s, i - 50 v from range(200) r(i)")?
+        let q: str = "with c as (select id, year(d) y, lower(s) ls from events where abs(v) > 10) select count(*) from c a join c b on a.id = b.id and a.y = b.y and a.ls = b.ls"
+        assert !std.text.join(told_in(d, "explain $q")?, " ").contains("shared")
+        assert told_in(d, q)? == ["179"]
+        // Non-deterministic CTE must stay shared so both readers see identical draws.
+        assert told_in(d, "with r as (select id, random() x from events) select count(*) from r a join r b on a.id = b.id and a.x = b.x")? == ["200"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}

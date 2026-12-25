@@ -1,0 +1,290 @@
+/// Dynamic top-K distinct-key bar (`TOP_KEY_FILTER`) for `GROUP BY k ORDER BY k LIMIT n` over filters and joins.
+///
+/// Tightens the bar strictly from post-join surviving rows reaching `Worker.take`, keeping rows equal to the bar so
+/// aggregates and secondary-key ties receive every matching row, and sharing the bar back to `pkg/scan` via `Goal.bar`
+/// (integers) or `Worker.text_bar` (text).
+namespace exec
+
+/// Distinct integer keys pooled across workers when `want` is small so workers reach `want` together.
+priv const TOP_KEY_POOLED: u64 = 1024
+
+/// Maximum pause in batches when keys repeat and fail to tighten the bar.
+priv const TOP_KEY_MAX_REST: u64 = 64
+
+/// Shared top-K distinct integer places across all workers of a pipeline.
+pub struct TopCutoff {
+    priv vals: Vec<i64>,
+    priv saw_null: bool,
+}
+
+pub fn TopCutoff.new() -> TopCutoff { TopCutoff { vals: [], saw_null: false } }
+
+/// Adds `vals` (already in `SortKey` place order) and `saw_null`, returning the `want`-th distinct place once known.
+priv fn top_cutoff_add(mut c: TopCutoff, vals: Vec<i64>, saw_null: bool, want: u64, nulls_first: bool) -> Option<i64> {
+    if saw_null { c.saw_null = true }
+    c.vals.append_copy(vals)
+    c.vals.sort()
+    c.vals.dedup()
+    let need: u64 = if nulls_first && c.saw_null { std.u64.saturating_sub(want, 1) } else { want }
+    if need == 0 {
+        c.vals.clear()
+        return .Some(std.i64.MIN)
+    }
+    c.vals.truncate(need)
+    if c.vals.len() == need { .Some(c.vals[need - 1]) } else { .None }
+}
+
+/// Per-worker top-K distinct key tracker for `Finish.Aggregate` with `Pipeline.leading`.
+pub struct TopKeys {
+    priv vals: Vec<i64>,
+    priv words: Vec<Vec<u8>>,
+    priv saw_null: bool,
+    priv rest: u64,
+    priv resting: u64,
+    priv dirty: bool,
+    priv wide: bool,
+}
+
+priv fn new_top_keys() -> TopKeys {
+    TopKeys { vals: [], words: [], saw_null: false, rest: 0, resting: 0, dirty: false, wide: false }
+}
+
+/// Configures `c.p.leading` when `p.leading` matches a single-word or text grouping key with no grouping sets or `notes`.
+priv fn set_leading(mut c: Compiler, p: Pipeline, keys: Vec<u64>, sets: Vec<Vec<u64>>) {
+    let .Some(lead) = p.leading else { return }
+    if sets.len() > 0 || c.p.notes is .Some(_) || c.p.unfold.len() > 0 || lead.want == 0 || lead.want > MAX_WANT { return }
+    for k in 0..keys.len() {
+        if keys[k] != lead.key.id { continue }
+        let .Key(at) = c.p.keys[k] else { return }
+        let reg: u32 = c.p.grouped_by()[at]
+        let t: Type = c.p.meta[reg.to_u64()].typ
+        // Exclude Double (unsorted NaN), nested, interval, null, and non-text bytes.
+        let ordered: bool = t == .Text || (!t.is_bytes() && t != .Double && !(t is .Nested(_)) && t != .Interval && t != .Null)
+        if !ordered { return }
+        c.p.leading = .Some(lead.clone())
+        c.p.lead_at = at
+        return
+    }
+}
+
+/// Filters post-join surviving rows `0..n` against the current top-K distinct-key bar, compacts all group/state registers
+/// if any row was dropped, and updates the bar from the surviving rows.
+priv fn filter_leading(mut w: Worker, cx: Context, p: Prog, n: u64) -> u64 {
+    let .Some(lead) = p.leading else { return n }
+    let kept: u64 = n
+    if w.bar is .Some(bar) {
+        kept = pass_leading_int(mut w, p, lead.key, bar, n)
+    } else if w.text_bar is .Some(_) {
+        kept = pass_leading_text(mut w, cx, p, lead.key, n)
+    }
+    if kept == 0 { return 0 }
+    if kept < n { compact_group_regs(mut w, p, kept) }
+    note_leading(mut w, cx, p, lead, kept)
+    kept
+}
+
+/// Keeps rows whose leading integer key is `<= bar` (preserving equal keys for group aggregates and secondary-key ties).
+@overflow(wrap)
+priv fn pass_leading_int(mut w: Worker, p: Prog, k: SortKey, bar: i64, n: u64) -> u64 {
+    let at: u64 = p.grouped_by()[p.lead_at].to_u64()
+    let r: view Reg = w.regs[at]
+    if r.wide { return n }
+    let m: u64 = 0
+    for i in 0..n {
+        let null: bool = r.nulls && !bit(r.valid, i)
+        let ok: bool = if null { k.nulls_first } else { place_of(r.vals[i], false, k.descending) <= bar }
+        w.idx[m] = i.to_u32()
+        m += if ok { 1u64 } else { 0u64 }
+    }
+    m
+}
+
+/// Keeps rows whose leading text key is `<= w.text_bar` (preserving equal keys for group aggregates and ties).
+@overflow(wrap)
+priv fn pass_leading_text(mut w: Worker, cx: Context, p: Prog, k: SortKey, n: u64) -> u64 {
+    let .Some(bar) = w.text_bar.clone() else { return n }
+    let at: u64 = p.grouped_by()[p.lead_at].to_u64()
+    let names: Names = p.meta[at].names
+    let lasting: u64 = if names is .Own(d) { w.own[d].stable() } else { 0 }
+    let past: Vec<u64> = std.mem.replace<Vec<u64>>(mut w.past_bar, [])
+    if past.len() * 64 < lasting { for _ in past.len()..lasting / 32 + 1 { past.push(0) } }
+    let r: view Reg = w.regs[at]
+    let m: u64 = 0
+    for i in 0..n {
+        let ok: bool = if r.nulls && !bit(r.valid, i) { k.nulls_first } else {
+            let id: u64 = r.vals[i].to_u64()
+            if id < lasting && (past[id / 64] >> (id % 64)) & 1 != 0 { false } else {
+                let s: [u8] = string_of(w.own, cx.dicts, [], names, r.vals[i])
+                let passes: bool = ahead(k, s, bar) || std.slice.cmp<u8>(s, bar) == .Equal
+                if !passes && id < lasting { past[id / 64] = past[id / 64] | (1u64 << (id % 64)) }
+                passes
+            }
+        }
+        w.idx[m] = i.to_u32()
+        m += if ok { 1u64 } else { 0u64 }
+    }
+    w.past_bar = move past
+    m
+}
+
+/// Compacts every register read by `.Group` (grouping keys and every aggregate state's argument/filter/order registers).
+priv fn compact_group_regs(mut w: Worker, p: Prog, kept: u64) {
+    let done: Vec<u32> = []
+    let by: view Vec<u32> = p.grouped_by()
+    for i in 0..by.len() { compact_reg(mut w, by[i], kept, mut done) }
+    for s in p.states {
+        compact_reg(mut w, s.arg, kept, mut done)
+        if s.other is .Some(x) { compact_reg(mut w, x, kept, mut done) }
+        if s.only is .Some(x) { compact_reg(mut w, x, kept, mut done) }
+        if s.second is .Some(two) { compact_reg(mut w, two.reg, kept, mut done) }
+        for d in s.rest { compact_reg(mut w, d.reg, kept, mut done) }
+    }
+}
+
+priv fn compact_reg(mut w: Worker, r: u32, kept: u64, mut done: Vec<u32>) {
+    if done.contains(r) { return }
+    w.regs[r.to_u64()].keep(w.idx, kept)
+    done.push(r)
+}
+
+/// Records distinct key values from `0..n` post-join surviving rows and tightens `w.bar` or `w.text_bar`.
+@overflow(wrap)
+priv fn note_leading(mut w: Worker, cx: Context, p: Prog, lead: Leading, n: u64) {
+    let at: u64 = p.grouped_by()[p.lead_at].to_u64()
+    let t: Type = p.meta[at].typ
+    let tk: TopKeys = std.mem.replace<Option<TopKeys>>(mut w.top_keys, .None) ?? new_top_keys()
+    if t == .Text {
+        note_leading_text(mut w, cx, p, at, lead, n, mut tk)
+    } else {
+        note_leading_int(mut w, at, lead, n, mut tk)
+    }
+    w.top_keys = .Some(move tk)
+}
+
+@overflow(wrap)
+priv fn note_leading_int(mut w: Worker, at: u64, lead: Leading, n: u64, mut tk: TopKeys) {
+    let r: view Reg = w.regs[at]
+    if r.wide || tk.wide {
+        tk.wide = true
+        return
+    }
+    if tk.resting > 0 {
+        tk.resting -= 1
+        return
+    }
+    let has_bar: bool = w.bar is .Some(_)
+    let lim: i64 = w.bar ?? std.i64.MAX
+    for i in 0..n {
+        if r.nulls && !bit(r.valid, i) {
+            if lead.key.nulls_first && !tk.saw_null {
+                tk.saw_null = true
+                tk.dirty = true
+            }
+            continue
+        }
+        let x: i64 = place_of(r.vals[i], false, lead.key.descending)
+        if has_bar && x >= lim { continue }
+        if tk.vals.len() > 0 && tk.vals[tk.vals.len() - 1] == x { continue }
+        tk.vals.push(x)
+    }
+    let need: u64 = if lead.key.nulls_first && tk.saw_null { std.u64.saturating_sub(lead.want, 1) } else { lead.want }
+    if need == 0 {
+        w.bar = .Some(std.i64.MIN)
+        tk.dirty = true
+        tk.vals.clear()
+        return
+    }
+    if tk.vals.len() >= std.num.max(need * 2, 128) || (!has_bar && tk.vals.len() >= need) {
+        tk.vals.sort()
+        tk.vals.dedup()
+        tk.vals.truncate(need)
+        if tk.vals.len() == need {
+            let b: i64 = tk.vals[need - 1]
+            if !has_bar || b < lim {
+                w.bar = .Some(b)
+                tk.dirty = true
+            }
+            tk.rest = 0
+            tk.resting = 0
+        } else {
+            if tk.vals.len() > 0 { tk.dirty = true }
+            tk.rest = std.num.clamp(tk.rest * 2, 1, TOP_KEY_MAX_REST)
+            tk.resting = tk.rest
+        }
+    } else if tk.vals.len() > 0 && lead.want <= TOP_KEY_POOLED {
+        tk.dirty = true
+    }
+}
+
+@overflow(wrap)
+priv fn note_leading_text(mut w: Worker, cx: Context, p: Prog, at: u64, lead: Leading, n: u64, mut tk: TopKeys) {
+    if tk.resting > 0 {
+        tk.resting -= 1
+        return
+    }
+    let r: view Reg = w.regs[at]
+    let names: Names = p.meta[at].names
+    let has_bar: bool = w.text_bar is .Some(_)
+    let cur: Vec<u8> = w.text_bar.clone() ?? []
+    for i in 0..n {
+        if r.nulls && !bit(r.valid, i) {
+            if lead.key.nulls_first { tk.saw_null = true }
+            continue
+        }
+        let s: [u8] = string_of(w.own, cx.dicts, [], names, r.vals[i])
+        if has_bar && !ahead(lead.key, s, cur) { continue }
+        if tk.words.len() > 0 && tk.words[tk.words.len() - 1].view_of() == s { continue }
+        tk.words.push(s.to_vec())
+    }
+    let need: u64 = if lead.key.nulls_first && tk.saw_null { std.u64.saturating_sub(lead.want, 1) } else { lead.want }
+    // For text with `need == 0` (NULL alone fills LIMIT 1), leave text_bar unset since "" is not a lower sentinel for DESC.
+    if need == 0 {
+        tk.words.clear()
+        return
+    }
+    if tk.words.len() >= std.num.max(need * 2, 128) || (!has_bar && tk.words.len() >= need) {
+        tk.words.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => if lead.key.descending { std.slice.cmp(b, a) } else { std.slice.cmp(a, b) } }
+        tk.words.dedup()
+        tk.words.truncate(need)
+        if tk.words.len() == need {
+            let b: Vec<u8> = tk.words[need - 1].clone()
+            if !has_bar || ahead(lead.key, b, cur) { w.text_bar = .Some(move b) }
+            tk.rest = 0
+            tk.resting = 0
+        } else {
+            tk.rest = std.num.clamp(tk.rest * 2, 1, TOP_KEY_MAX_REST)
+            tk.resting = tk.rest
+        }
+    }
+}
+
+/// Shares `w.bar` with other workers via `goal.bar` and pools distinct keys into `goal.top_keys` when `want <= TOP_KEY_POOLED`.
+priv fn share_leading(mut w: Worker, cx: Context, goal: Goal) {
+    let p: view Prog = cx.progs[w.branch]
+    let .Some(lead) = p.leading else { return }
+    let at: u64 = p.grouped_by()[p.lead_at].to_u64()
+    if p.meta[at].typ.is_bytes() { return }
+    if w.top_keys is .Some(_) {
+        let tk: TopKeys = std.mem.replace<Option<TopKeys>>(mut w.top_keys, .None) ?? new_top_keys()
+        if tk.dirty && !tk.wide && lead.want <= TOP_KEY_POOLED {
+            tk.vals.sort()
+            tk.vals.dedup()
+            tk.vals.truncate(lead.want)
+            let pooled: Vec<i64> = tk.vals.clone()
+            let saw: bool = tk.saw_null
+            if goal.top_keys.with(|mut x: TopCutoff| -> Option<i64> { top_cutoff_add(mut x, pooled, saw, lead.want, lead.key.nulls_first) }) is .Some(b) {
+                if w.bar is .None || b < (w.bar ?? std.i64.MAX) { w.bar = .Some(b) }
+            }
+            tk.dirty = false
+        }
+        w.top_keys = .Some(move tk)
+    }
+    let known: i64 = goal.bar.load(.Relaxed)
+    if w.bar is .Some(b) {
+        while b < known {
+            let (found, stored) = goal.bar.compare_exchange(known, b, .Relaxed, .Relaxed)
+            known = if stored { b } else { found }
+        }
+    }
+    if known != std.i64.MAX { w.bar = .Some(known) }
+}
