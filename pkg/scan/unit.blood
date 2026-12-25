@@ -89,18 +89,25 @@ priv struct Unit {
     priv avro: Option<AvroPart> = .None,
     /// By column, what its pages stand for in an ORC file. Empty for other files.
     priv orc: Vec<Option<orc.Leaf>> = [],
+    /// Whether statistics prove 100% of rows match the scan filters with zero active deletes (K8).
+    priv full_match: bool = false,
+    /// Sequential rank `(file << 32) | rg_rank` when `spec.emit_ordered` is set (L5/Y4).
+    priv seq_rank: u64 = 0,
 }
 
 /// The page indexes that a scan of `df` reads. [[plan_units]] looks at none of a row group that the footer rules out.
-priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec) -> Vec<objstore.Range> {
+priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec, opt: ScanOptions = ScanOptions {}) -> Vec<objstore.Range> {
     let out: Vec<objstore.Range> = []
     let inside: Option<Inside> = look_inside(cols, nests, spec)
+    let keep_mask: Option<Vec<bool>> = limit_index_mask(meta, cols, df, spec, opt)
     let first_row: u64 = 0
     let kept: u64 = 0
     for g in 0..meta.row_groups.len() {
         let rg: view parquet.RowGroup = meta.row_groups[g]
         let base: u64 = first_row
         first_row += rg.num_rows.to_u64()
+        if spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) { continue }
+        if keep_mask is .Some(km) && !km[g] { continue }
         if !spec.wants_rows(df.start + base, df.start + first_row) { continue }
         while kept < df.keep.len() && df.keep[kept] < base { kept += 1 }
         if df.keep.len() > 0 && (kept == df.keep.len() || df.keep[kept] >= first_row) { continue }
@@ -115,7 +122,8 @@ priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<
             }
             // Bounds of texts say nothing about hashes.
             let bounded: bool = is_filtered(spec, c) && (spec.columns[c].kind != .Str || spec.columns[c].one_of.len() > 0)
-            if (bounded || is_ordering(spec, c) || is_in_either(spec, c) || spec.columns[c].within.len() > 0 || spec.columns[c].only_null) && cc.column_index_length > 0 && cc.column_index_offset > 0 {
+            let trimmed: bool = if spec.emit_trim is .Some(et) { et.col == c } else { false }
+            if (bounded || is_ordering(spec, c) || trimmed || is_in_either(spec, c) || spec.columns[c].within.len() > 0 || spec.columns[c].only_null) && cc.column_index_length > 0 && cc.column_index_offset > 0 {
                 out.push(objstore.Range { off: cc.column_index_offset.to_u64(), len: cc.column_index_length.to_u64() })
             }
         }
@@ -572,11 +580,13 @@ priv fn plan_units(
     let rivals: Vec<Option<Vec<Rival>>> = rivals_of(meta, file, cols, df, spec)
     let first_row: u64 = 0
     let kept: u64 = 0
-    for g in 0..std.num.min(to, meta.row_groups.len()) {
+    let ng: u64 = meta.row_groups.len()
+    for g in 0..std.num.min(to, ng) {
         let rows: u64 = meta.row_groups[g].num_rows.to_u64()
         let base: u64 = first_row
         first_row += rows
         if g < from { continue }
+        if spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) { continue }
         stats.groups += 1
         if !spec.wants_rows(df.start + base, df.start + first_row) {
             stats.groups_pruned += 1
@@ -593,6 +603,7 @@ priv fn plan_units(
             stats.groups_pruned += 1
             continue
         } } }
+        let rg_rank: u64 = if spec.emit_ordered && spec.reverse_rows { ng - 1 - g } else { g }
         let u = Unit {
             file: file,
             first: place_of(df.number ?? file, base),
@@ -613,6 +624,7 @@ priv fn plan_units(
             nests: nests.clone(),
             id: part_id(file, g),
             rivals: if spec.parted is .None { .None } else if df.group_rivals.len() > 0 { df.rivals_at(g, meta.row_groups.len()) } else if g < rivals.len() { rivals[g].clone() } else { .None },
+            seq_rank: (file << 32) | rg_rank,
         }
         if df.keep.len() == 0 { parquet.sel_all(rows, mut u.live.slice_mut(0, u.live.len())) }
         while kept < df.keep.len() && df.keep[kept] < base { kept += 1 }
@@ -628,7 +640,7 @@ priv fn plan_units(
         }
         for c in 0..cols.len() {
             let filter: bool = is_filtered(spec, c)
-            if filter && (match cols[c] { .Some(k) => !spec.blind && group_proves(meta, g, k, spec, c), .None => true }) {
+            if filter && (match cols[c] { .Some(k) => !spec.blind && group_proves_col(meta, g, k, df, spec, c), .None => true }) {
                 filter = false
                 stats.proven += 1
             }
@@ -683,12 +695,65 @@ priv fn plan_units(
             stats.groups_pruned += 1
             continue
         }
+        trim_ordered_pages(meta, g, cols, df, bytes, at, spec, mut u, mut stats)?
+        if opt.takes(.LimitOrder) && unit_is_full_match(meta, g, cols, df, spec, u) { u.full_match = true }
         for p in group_probes(meta, g, cols, spec, small) { if u.columns[p.col].filter { u.probes.push(p.clone()) } }
         for p in group_dictionaries(meta, g, cols, spec, small) { if u.columns[p.col].filter { u.hints.push(p.clone()) } }
         if blooms_exclude(mut u, bytes, at, mut stats) { continue }
         out.push(move u)
     }
+    if spec.emit_ordered && spec.reverse_rows { out.reverse() }
+    order_limit_units(mut out, spec, opt, mut stats)
     move out
+}
+
+/// Clears unneeded leading/trailing pages when `spec.emit_trim` is set, there are zero deletes,
+/// and the Parquet ColumnIndex proves every page's exact bounds are strictly non-overlapping in order.
+priv fn trim_ordered_pages(
+    meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile,
+    bytes: [u8], at: objstore.ReadPlan, spec: ScanSpec, mut u: Unit, mut stats: ScanStats,
+) fails { parquet.Error } {
+    let .Some(et) = spec.emit_trim else { return }
+    if !spec.emit_ordered || et.limit == 0 || et.col >= cols.len() { return }
+    // Rows are counted before deletes, so there must be none.
+    if !df.deleted.is_empty() || df.keep.len() > 0 || u.keyed.len() > 0 { return }
+    let .Some(k) = cols[et.col] else { return }
+    let np: u64 = u.columns[et.col].pages.len()
+    if np <= 1 { return }
+    let .Some(ci) = column_index(meta, g, cols[et.col], bytes, at, np)? else { return }
+    let leaf: view parquet.LeafColumn = meta.leaves[k]
+    if !bounds_usable(leaf, spec.columns[et.col]) || spec.columns[et.col].kind == .Str || leaf.phys_type is .Float | .Double { return }
+    let mins: Vec<i64> = []
+    let maxs: Vec<i64> = []
+    for i in 0..np {
+        if ci.null_pages[i] || page_nulls(meta, k, ci, i) { return }
+        let .Some(lo) = whole_bound(ci.mins[i], leaf) else { return }
+        let .Some(hi) = whole_bound(ci.maxs[i], leaf) else { return }
+        if lo > hi { return }
+        mins.push(lo)
+        maxs.push(hi)
+    }
+    // Physical order of pages inside the file: ascending iff `et.descending == spec.reverse_rows`.
+    let file_desc: bool = et.descending != spec.reverse_rows
+    for i in 1..np {
+        let ok: bool = if !file_desc {
+            if et.strict { maxs[i - 1] < mins[i] } else { maxs[i - 1] <= mins[i] }
+        } else {
+            if et.strict { mins[i - 1] > maxs[i] } else { mins[i - 1] >= maxs[i] }
+        }
+        if !ok { return }
+    }
+    let kept: u64 = 0
+    for step in 0..np {
+        let i: u64 = if spec.reverse_rows { np - 1 - step } else { step }
+        let (from, to) = page_rows(u.columns[et.col], i, u.rows)
+        // Pages that the filter ruled out.
+        if !any_live(u.live, from, to) { continue }
+        if kept >= et.limit {
+            stats.pages_pruned += 1
+            clear_rows(mut u.live, from, to)
+        } else if spec.ranges.all(|r: IntRange| -> bool { r.col == et.col && mins[i] >= r.lo && maxs[i] <= r.hi && r.but is .None }) { kept += to - from }
+    }
 }
 
 /// The share of row group `g` expected to pass the filters, in millionths, or `.None` when its
