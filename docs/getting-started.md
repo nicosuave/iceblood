@@ -132,5 +132,6 @@ In `--folder` mode, `demo.orders` maps to `<folder>/demo/orders` (for example, `
 - [Storage and catalogs](storage.md) — multi-catalog `init.sql`, Glue/S3 Tables, and S3/GCS/Azure auth
 - [Tables](tables.md) — loading, `UPDATE`, `DELETE`, `MERGE`, time travel, and branches
 - [Table maintenance](maintenance.md) — compaction and snapshot expiration
+- [Python](python.md) — `import iceblood`, with Arrow, pandas, and Polars results
 - [Server and ADBC](server.md) — HTTP Arrow server and Python/Go/Rust clients
 - [Performance and tuning](performance.md) — `EXPLAIN ANALYZE`, pruning, caching, and memory limits
