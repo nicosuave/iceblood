@@ -73,7 +73,7 @@ iceblood's versions are commits of this repository.
 | Processes | One per engine and round for all queries. **`clickhouse-local` gets a new process for each query**, as the suite runs it |
 | Rounds | 3. The engine order of round 1 is reversed in round 2 and rotated by three places in round 3 |
 | Cooldown | Before every engine: at least 60 seconds without load, then until the GPU sensor reads 45 °C or less. In an earlier series, engines that started on a warm laptop were about 20% slower |
-| Caches | The files are read once before each engine, so that they are in the OS page cache as far as they fit. Warm runs only |
+| Caches | Before each engine, any part of the files that was not already in memory was read. Warm runs only. The files were not reloaded: where macOS keeps their pages in memory changes scan times, by different amounts for each engine, and this series did not control for it |
 | Time | iceblood: planning, execution and writing CSV to `/dev/null`, as it reports them itself. Python packages: the call, up to a finished Arrow table, timed by the suite |
 | Results | Every query of every engine is checked in every round against DuckDB 2.0.1 on the same files. All were correct |
 | Peak memory | The highest physical footprint of the engine's process over the session |
