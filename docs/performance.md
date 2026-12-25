@@ -281,6 +281,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `counts` | Counts and columns of one value come from metadata |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
 | `early-groups` | The right side of a left join is grouped before it is joined |
+| `early-values` | Arithmetic on several columns that only what is above a join reads is computed before a result of the join is stored |
 | `either` | A join on an OR of equalities gets a hash key, and the rows of a side once for each branch |
 | `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
 | `extracts` | Values are extracted from JSON columns below joins, not above them |
