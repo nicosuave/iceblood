@@ -70,6 +70,9 @@ EXECUTE recent(region := 'eu');
 | `schema`, `search_path` | | One schema, as with `USE`. `RESET` goes back to `--folder` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
 | `scalar_subquery_error_on_multiple_rows` | `true` | `false` takes the first row of a scalar subquery that returns several |
+| `error_on_division_by_zero` | `true` | `false` makes `//`, `%`, `mod()`, and `INTERVAL / 0` return `NULL` for a zero divisor instead of raising an error |
+| `ieee_floating_point_ops` | `true` | `false` treats `DOUBLE` and `FLOAT` divisions by zero like those of integers, and refuses arguments such as `sqrt(-1)` and `ln(0)` |
+| `integer_division` | `false` | `true` makes `/` the same as `//` |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
@@ -111,7 +114,8 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 
 Notes:
 - **Declared types**: The column is read as the type in the first column, which a table property keeps. See [Types that Iceberg lacks](tables.md#types-that-iceberg-lacks).
-- **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit.
+- **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit. In arithmetic, a text literal takes the type of the number beside it: `x + '12'` stays a `SMALLINT` for a `SMALLINT` `x`, but is a `DOUBLE` if the literal has a fraction or doesn't fit.
+- **JSON in comparisons**: `JSON` compared with a number, a truth value, or a date or time is cast to the other type (`DOUBLE` for a `DECIMAL`), so `'5'::JSON < 300` holds. A value that can't be cast raises an error. `GREATEST` and `LEAST` compare as `JSON`.
 - **Overflow**: Results outside the range of their type raise an error.
 - **Parquet integers**: Parquet files keep `TINYINT` through `UBIGINT` column types when read.
 - **Time zone**: The session time zone is UTC unless `SET TimeZone = 'Europe/Berlin'` changes it. It determines how `TIMESTAMPTZ` values are displayed and read, their parts, casts to and from types without a zone, and the length of days in interval arithmetic. The rules of all zones (IANA database 2026f) are built in.
