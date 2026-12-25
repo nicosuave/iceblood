@@ -63,6 +63,22 @@ Requests go directly from the page to the catalog and the object store, so both 
 
 The engine waits for the network synchronously. With [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration) (JSPI) the browser suspends the module meanwhile and requests run concurrently. Without JSPI, requests are synchronous `XMLHttpRequest`s in the worker, one at a time: same answers, about three times slower on cold queries. WebAssembly SIMD is required.
 
+## Notebook
+
+[The notebook](notebook.md) runs in the browser as two modules: the window, drawn on a canvas, and the engine in a worker. `apps/notebook/web/build.sh` writes it as static files, for any web server and any path, with a sample notebook over a public Iceberg table of 1.29 billion taxi rides:
+
+```sh
+apps/notebook/web/build.sh dist/demo   # needs Blood 0.0.22 too, as above
+```
+
+- **Response headers**: None are required beyond the usual content types; the modules have one thread each, so the page needs no cross-origin isolation.
+- **Sample**: `sample.json` names the notebook that opens and the statements that run before it, such as `ATTACH` or `CREATE TEMP VIEW`. Its cells run when they first scroll into view, so opening the page doesn't download what the whole notebook reads.
+- **Results**: As on the desktop, the window fetches blocks of a result as Arrow record batches from the worker, which keeps the whole result.
+- **Stop**: Ends the worker and starts another one, without the session's variables and temporary tables. Results that were only partly in the window keep their first 10,000 rows.
+- **Own files**: *Open file* in the sidebar, or a drop on the page, makes a temporary view of a Parquet, CSV, or JSON file, named after it. The engine reads ranges of the file in the browser; nothing is uploaded.
+- **Links**: *Copy link* in a cell's menu copies an address with the cell and what it reads, as `#sql=` and percent-encoded text, which servers don't see. `?sql=` works too. The page then opens with these cells instead of the sample notebook, after the statements of `sample.json`, and runs them.
+- **Not available**: Notebook files, version history, export, and changes to a catalog. Edits are lost when the page closes.
+
 ## Performance
 
 TPC-H and TPC-DS at SF1 in headless Chromium (iceblood 5660047) against DuckDB-Wasm 1.33.1-dev57.0 (`eh` bundle), 2026-12-24, on a 4-core machine with a local HTTP server. iceblood reads Iceberg tables and DuckDB-Wasm one Parquet file per table; answers match native DuckDB 2.0.1. Totals over all queries, without loading either module:
@@ -88,4 +104,5 @@ See [tests/wasm](../tests/wasm/README.md) to reproduce.
 - **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
 - **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
 - **Results**: A result is returned whole rather than streamed.
+- **Profiles**: `EXPLAIN ANALYZE` shows rows, bytes, requests, and network waits, but 0 ms for steps: Blood's `std.perf.now_ns()` returns 0 in WebAssembly.
 - **Environment**: There is no local file system, environment variables, or `init.sql`. The session time zone is UTC.

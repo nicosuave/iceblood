@@ -90,7 +90,8 @@ Charts and pivot tables are computed from the first 10,000 rows, up to 8 MiB. Th
 - **Copy**: Copies all rows of the table, as filtered and sorted, and its visible columns with a header as tab-separated text, up to 64 MiB. Export larger results.
 - **Progress**: A running cell shows its elapsed time and the share of row groups scanned, estimated as in the [shell](shell.md).
 - **Export**: *Export chart* in the cell menu writes the chart as SVG, in light colors. *Export result* writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
-- **Number format**: Thousands separators; `FLOAT` and `DOUBLE` of 1 or more are rounded to two decimals. Copies keep the full value.
+- **Number format**: Chosen per column from its first 1,000 values, and used in tables, chart tooltips and number tiles. Decimals that are zero in every row are omitted. Otherwise all values have the same number of decimals: at most two, more if the median is below 0.1, and always two for a `DECIMAL` with scale 2. A value that would round to zero shows its first two significant digits. Thousands have separators, except in columns whose name ends in a word such as `id`, `key`, `code` or `zip`, and in years. Copies and exports keep the full value.
+- **Format menu**: *Format…* in the menu of a numeric column sets it to plain, number, compact, percent (a fraction times 100), or currency. The cell stores it as `-- table { formats: { "fare": "$,.2f" } }`, which takes any format that [`yFormat`](#chart-options) does. A chart of that column uses it unless it sets `yFormat`.
 
 | Column type | Filter operators |
 |---|---|
@@ -174,14 +175,15 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `histogram` | `x` is a numeric column. The bin width follows the Freedman-Diaconis rule, with at most 100 bins |
 | `heatmap` | `x` and `y` are the columns and rows of the grid. `value` is the numeric column that is summed per cell; without it, rows are counted |
 | `box` | Distribution of `y` per `x`, which is optional: quartiles (linear interpolation), whiskers to the farthest value within 1.5 interquartile ranges, and outliers |
-| `violin`, `ridgeline` | Gaussian kernel density of `y` per `x`, each scaled to the same width. The bandwidth follows Silverman's rule |
+| `violin`, `ridgeline` | Gaussian kernel density, each scaled to the same width: of `y` per `x` for `violin`, of `x` per `color` for `ridgeline`. The bandwidth follows Silverman's rule |
 | `ecdf` | Share of rows with at most the value of `x`, a line per `color` |
 | `waterfall` | `y` is the change of each step `x`, in row order. Nothing is summed |
 | `range` | Bars from `x` to `xEnd` in the lane `y`. Overlapping intervals of a lane are stacked; equal ends draw a milestone. `label` is written at the bar |
-| `bullet` | `y` against the optional `target` for each `x`, over background bands that end at the columns of `ranges` |
+| `bullet` | `y` against the optional `target` for each `x`, over optional background bands that end at the columns of `ranges` |
 | `control` | Individuals chart of `y` in the order of `x`: mean and limits at 3 standard deviations, estimated as the mean moving range / 1.128. Points outside are highlighted |
 | `calendar-heatmap` | `y` summed per day of `x`, in weeks. Days without rows are zero |
 | `correlation` | Pearson correlation of each pair of `fields`, over the rows that have both values |
+| `metric` | Tiles with a value as text, eight at most. If `x` is a number or time, one per column of `y`: the value at the last `x` over a line of all values. If `x` is text, one per row. Without `x`, one per column of `y` from the last row. `y` defaults to the first numeric column. `compare` is a column, or a list as long as `y`, and shows the relative change from its value |
 | `radial`, `radial-line`, `radial-area` | `y` summed per `x` around a circle. With `clock`, `x` is a timestamp and rows are placed by hour |
 
 - **Defaults**: The first temporal or text column over the first other numeric column, colored by the next text column; a line for temporal `x`, bars otherwise.
@@ -265,7 +267,7 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
 
 ## App view
 
-*App* in the title bar shows the results without their statements, as a grid of charts and tables under a bar of inputs and filters. Cells that return no rows and Markdown are left out. Filters are kept while the notebook is open, not saved in the file, and do not affect the notebook view.
+*App* in the title bar shows the notebook without its statements: Markdown across the page, and between it charts and tables two abreast, under a bar of inputs and filters. A result alone between two texts takes the full width. Cells that return no rows are left out. Filters are kept while the notebook is open, not saved in the file, and do not affect the notebook view.
 
 | Control | Applies to | Condition |
 |---|---|---|
@@ -290,6 +292,7 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
   - **File menu**: Renames, duplicates, or deletes the file. A path relative to its folder (`../reports/sales`) moves it. The version history moves with it.
   - Folders can be renamed but not deleted.
 - **Data**: Attached catalogs, namespaces, tables, views, and columns, read when they are opened. The search covers the names that have been read, including columns. Tables have actions to show their details, insert the name into the cell, and copy it.
+- **Narrow windows**: Below 760 points the sidebar and the panel on the right start closed and open over the notebook. A click beside them, *Escape*, or picking a file or table closes them. A window made wide again gets its sidebar back.
 
 ### Table details
 

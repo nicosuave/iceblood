@@ -413,7 +413,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `python` | Python package: runs `iceblood pipe` as a subprocess and reads Arrow from it ([protocol](pipe.md)) |
 | `pkg/shell` | Interactive shell: line editor, completion, dot commands, and output formats |
 | `apps/web` | WebAssembly module and its JavaScript host for browsers (see [WebAssembly](webassembly.md)) |
-| `apps/notebook`, `pkg/notebook` | The notebook's window; its file format, text editing, and the messages between window and engine |
+| `apps/notebook`, `pkg/notebook` | The notebook's window, also for browsers (`web/`); its file format, text editing, and the messages between window and engine |
 
 ### SQL and execution
 
