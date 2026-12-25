@@ -1,0 +1,496 @@
+/// Tests for parallel radix-partitioned join builds, packed single-threaded builds, batched ASOF/span
+/// lookups, sparse Reg.fetch, Reg.convert, eval_cached with nulls, 1-bit touched bitsets, BuildSemi
+/// fork early stop, Top-N pruning/bar sharing, and distinct-count runtime filters.
+namespace exec
+
+test "single-threaded build_index enables packed hash tables for bounded keys" {
+    let r: std.rand.Rng = std.rand.seeded(42)
+    for dups in [false, true] {
+        let n: u64 = 10_000
+        let c0: Col = Col.new(.Int, 0)
+        let c1: Col = Col.new(.Int, 0)
+        for i in 0..n {
+            // Range exceeds direct table (> 2^17) yet fits in < 64 packed bits across two columns.
+            let k0: i64 = if dups { (r.below(500) * 100_003).to_i64() } else { (i * 100_003).to_i64() }
+            c0.vals.push(k0)
+            c1.vals.push((i % 7).to_i64())
+        }
+        c0.put_null(3)
+        c1.put_null(11)
+        let rows = Rows.of(n, [move c0, move c1])
+        let ix: Index = build_index(rows, 0, [0, 1], false)
+        assert !ix.groups.direct && ix.groups.packed
+        assert ix.unique == !dups && ix.plain == !dups
+        let regs: Vec<Reg> = [Reg.new(), Reg.new()]
+        let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+        let guess: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+        let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+        regs[0].load(rows.cols[0], 0, 100)
+        regs[1].load(rows.cols[1], 0, 100)
+        ix.groups.find(regs, [0, 1], false, 100, mut codes, mut guess, mut out)
+        assert out[3] == -1 && out[11] == -1
+        for i in 0..100u64 {
+            if i == 3 || i == 11 { continue }
+            assert out[i] >= 0
+            let matched: Vec<u32> = rows_with(ix, out[i])
+            assert matched.contains(i.to_u32())
+        }
+    }
+}
+
+test "parallel duplicate-heavy join build matches single-threaded build across hash and direct layouts" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(707)
+        for (kinds, gap) in [(32u64, 1i64), (2000, 1_000_003), (500, 1i64 << 45)] {
+            let n: u64 = WIDE_BUILD + 20_000
+            let c0: Col = Col.new(.Int, 0)
+            let c1: Col = Col.new(.Int, 0)
+            for i in 0..n {
+                c0.vals.push(std.i64.wrapping_mul(r.below(kinds).to_i64(), gap))
+                c1.vals.push(r.below(4).to_i64())
+            }
+            c0.put_null(7)
+            c0.put_null(n - 1)
+            let rows = Rows.of(n, [move c0, move c1])
+            let cx: Context = Context.new(4)
+            let t: u64 = cx.add(rows.clone(), [1, 2])
+            let j = Join { kind: .Inner, build: t, probe: [Ex.col(10, .Int), Ex.col(11, .Int)], built: [1, 2], residual: [] }
+            cx.index_wide(Pipeline { source: .One, steps: [.Join { join: move j }], finish: .Collect { ids: [] } }, 0, 1)?
+            let a: view Index = cx.indexes[cx.indexes.len() - 1]
+            let b: Index = build_index(rows, a.store, [0, 1], false)
+            assert a.groups.n == b.groups.n && !a.unique && !a.plain
+            assert a.list.len() == n && a.starts.len() == a.groups.n + 1
+            for g in 0..a.groups.n {
+                let s: u64 = a.starts[g].to_u64()
+                let e: u64 = a.starts[g + 1].to_u64()
+                assert s < e && a.first[g] == a.list[s]
+                for k in s + 1..e { assert a.list[k - 1] < a.list[k] }
+            }
+            let regs: Vec<Reg> = [Reg.new(), Reg.new()]
+            let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+            let guess: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+            let x: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+            let y: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+            regs[0].load(rows.cols[0], 0, BATCH)
+            regs[1].load(rows.cols[1], 0, BATCH)
+            a.groups.find(regs, [0, 1], false, BATCH, mut codes, mut guess, mut x)
+            b.groups.find(regs, [0, 1], false, BATCH, mut codes, mut guess, mut y)
+            for i in 0..BATCH { assert rows_with(a, x[i]) == rows_with(b, y[i]) }
+            cx.close()
+        }
+    }
+}
+
+test "batched Index.nearest matches scalar binary search across tiles, ties, nulls and extremes" {
+    let r: std.rand.Rng = std.rand.seeded(99)
+    let cx: Context = Context.new(1)
+    let bn: u64 = 4000
+    let bk: Col = Col.new(.Int, 0)
+    let bv: Col = Col.new(.Int, 0)
+    for i in 0..bn {
+        bk.vals.push((i % 20).to_i64())
+        // Include ties, negative values, and i64.MIN.
+        let v: i64 = if i == 0 { std.i64.MIN } else { (r.below(150).to_i64() - 75) * 2 }
+        bv.vals.push(v)
+    }
+    bv.put_null(5)
+    bv.put_null(105)
+    let bt: u64 = cx.add(Rows.of(bn, [move bk, move bv]), [1, 2])
+    let idx: u64 = cx.nearest_index(cx.tables[bt].store, [0], 1)
+    let ix: view Index = cx.indexes[idx]
+    let pn: u64 = 200
+    let key: Vec<i64> = []
+    let to: Reg = Reg.new()
+    for i in 0..pn {
+        key.push(if i % 17 == 0 { -1 } else { (i % 20).to_i64() })
+        to.vals[i] = if i == 1 { std.i64.MIN } else if i == 2 { std.i64.MAX } else { (r.below(180).to_i64() - 90) * 2 }
+    }
+    to.set_null(7)
+    to.set_null(131)
+    for below in [false, true] {
+        for strict in [false, true] {
+            let how = Near { to: 0, below: below, strict: strict }
+            let got: Vec<i64> = []
+            ix.nearest(key, to, pn, how, mut got)
+            assert got.len() == pn
+            for i in 0..pn {
+                let want: i64 = -1
+                if key[i] >= 0 && (!to.nulls || bit(to.valid, i)) {
+                    let g: u64 = key[i].to_u64()
+                    let f: u64 = ix.starts[g].to_u64()
+                    let p: u64 = (if ix.ends.len() > 0 { ix.ends[g] } else { ix.starts[g + 1] }).to_u64()
+                    let v: i64 = to.vals[i]
+                    let over: bool = below != strict
+                    let at: u64 = first_past(ix.values, f, p, if over || v == std.i64.MIN { v } else { v - 1 }, !over && v == std.i64.MIN)
+                    if !below {
+                        if at < p { want = ix.list[at].to_i64() }
+                    } else if at > f {
+                        at -= 1
+                        if at > f && ix.values[at - 1] == ix.values[at] {
+                            let eq_v: i64 = ix.values[at]
+                            at = first_past(ix.values, f, at, if eq_v == std.i64.MIN { eq_v } else { eq_v - 1 }, eq_v == std.i64.MIN)
+                        }
+                        want = ix.list[at].to_i64()
+                    }
+                }
+                assert got[i] == want
+            }
+        }
+    }
+}
+
+test "span_index reuses fresh index in place and preserves existing equi-join index" {
+    let cx: Context = Context.new(1)
+    let n: u64 = 1000
+    let k: Col = Col.new(.Int, 0)
+    let lo: Col = Col.new(.Int, 0)
+    let hi: Col = Col.new(.Int, 0)
+    for i in 0..n {
+        k.vals.push((i % 5).to_i64())
+        lo.vals.push(((n - i) * 3 % 500).to_i64())
+        hi.vals.push(((n - i) * 3 % 500 + 25).to_i64())
+    }
+    let t: u64 = cx.add(Rows.of(n, [move k, move lo, move hi]), [1, 2, 3])
+    let store: u64 = cx.tables[t].store
+    let how = Chosen { by: 1, least: .Some(0), most: .None, second: .Some((2, false)), other: .Some(1) }
+    // Fresh build: orders in place without leaving an extra unordered index behind.
+    let s1: u64 = cx.span_index(store, [0], how, true) ?? 999
+    assert s1 == 0 && cx.indexes.len() == 1
+    assert cx.indexes[s1].by == .Some(1) && cx.indexes[s1].second == .Some((2, false))
+    // Now create an unordered index on another store first, then call span_index: original stays unordered.
+    let t2: u64 = cx.add(cx.stores[store].clone(), [1, 2, 3])
+    let store2: u64 = cx.tables[t2].store
+    let eq_idx: u64 = cx.index(store2, [0])
+    let eq_list: Vec<u32> = cx.indexes[eq_idx].list.clone()
+    let s2: u64 = cx.span_index(store2, [0], how, true) ?? 999
+    assert s2 != eq_idx
+    assert cx.indexes[eq_idx].by is .None && cx.indexes[eq_idx].list == eq_list
+    assert cx.indexes[s2].by == .Some(1) && cx.indexes[s2].second == .Some((2, false))
+}
+
+test "Reg.fetch sparse negative fast path handles empty columns, sparse misses, and column nulls cleanly" {
+    let r: Reg = Reg.new()
+    let at: Reg = Reg.new()
+    for i in 0..10u64 { at.vals[i] = -1 }
+    r.fetch([], false, [], at, 10, false)
+    assert r.nulls && r.is_clean(10)
+    for i in 0..10u64 { assert !bit(r.valid, i) && r.vals[i] == 0 }
+
+    let col: Col = Col.new(.Int, 0)
+    for i in 0..500u64 { col.vals.push(if i % 10 == 0 { 0 } else { (i * 13 + 5).to_i64() }) }
+    col.put_null(0)
+    col.put_null(20)
+    col.put_null(77)
+    let n: u64 = 200
+    for i in 0..n { at.vals[i] = if i == 3 || i == 64 || i == 199 { -1 } else { (i * 2 % 500).to_i64() } }
+    r.fetch(col.vals, col.nulls, col.valid, at, n, false)
+    assert r.nulls && r.is_clean(n)
+    for i in 0..n {
+        let p: i64 = at.vals[i]
+        if p < 0 || !col.has(p.to_u64()) {
+            assert !bit(r.valid, i) && r.vals[i] == 0
+        } else {
+            assert bit(r.valid, i) && r.vals[i] == col.vals[p.to_u64()]
+        }
+    }
+}
+
+test "Reg.convert fast paths match exact semantics for IntToReal(0), Rescale(s,s), and Part" {
+    let a: Reg = Reg.new()
+    let d: Reg = Reg.new()
+    let n: u64 = 128
+    for i in 0..n { a.vals[i] = (i.to_i64() - 64) * 1000 }
+    a.set_null(5)
+    d.convert(.IntToReal(0), a, n)
+    assert d.nulls && d.is_clean(n) && !bit(d.valid, 5)
+    for i in 0..n {
+        if i == 5 { continue }
+        assert real(d.vals[i]) == a.vals[i].to_f64()
+    }
+    d.convert(.Rescale { from: 0, to: 0 }, a, n)
+    assert d.nulls && d.is_clean(n) && !bit(d.valid, 5)
+    for i in 0..n {
+        if i == 5 { continue }
+        assert d.vals[i] == a.vals[i]
+    }
+    let ts: Reg = Reg.new()
+    for i in 0..n { ts.vals[i] = (19_000 + i.to_i64()) * DAY_MICROS + (i.to_i64() % 24) * 3_600_000_000 + 123_000_000 }
+    ts.set_null(9)
+    for f in [Func.Hour, .Minute, .Second, .TruncDay, .Dow, .TruncWeek, .Year, .Month, .Day, .Quarter, .TruncMonth, .TruncYear, .TruncQuarter] {
+        d.convert(.Part { f: f, time: true }, ts, n)
+        assert d.nulls && d.is_clean(n) && !bit(d.valid, 9)
+        for i in 0..n {
+            if i == 9 { continue }
+            assert d.vals[i] == date_part(f, ts.vals[i], true)
+        }
+    }
+}
+
+test "eval_cached fast paths keep null rows clean across Length, ByteCount, Eq, NotEq and cache gather" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(2)
+        let names = parquet.StrTable.new()
+        let words: Vec<str> = ["alpha", "beta", "gamma", "delta"]
+        for s in words { let _ = names.add(s) }
+        let dict: u64 = cx.add_dict(move names)
+        let n: u64 = 500
+        let c: Col = Col.new(.Text, dict)
+        for i in 0..n { c.vals.push((i % 4).to_i64()) }
+        c.put_null(0)
+        c.put_null(7)
+        c.put_null(255)
+        let t: u64 = cx.add(Rows.of(n, [move c]), [1])
+        let items: Vec<(u64, Ex)> = [
+            (2, Ex.call1(.Call(.Length), .Int, Ex.col(1, .Text))),
+            (3, Ex.call1(.Call(.Word(.ByteCount)), .Int, Ex.col(1, .Text))),
+            (4, Ex.call2(.Eq, .Bool, Ex.col(1, .Text), Ex.text("beta"))),
+            (5, Ex.call2(.NotEq, .Bool, Ex.col(1, .Text), Ex.text("beta"))),
+        ]
+        let out: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: [.Compute { items: move items }], finish: .Collect { ids: [1, 2, 3, 4, 5] } })?
+        assert cx.rows(out) == n
+        for i in 0..n {
+            if i == 0 || i == 7 || i == 255 {
+                assert cx.value(out, i, 2) is .None && cx.value(out, i, 3) is .None && cx.value(out, i, 4) is .None && cx.value(out, i, 5) is .None
+            } else {
+                let s: str = words[i % 4]
+                assert cx.value(out, i, 2) == .Some(s.len().to_i64())
+                assert cx.value(out, i, 3) == .Some(s.len().to_i64())
+                assert cx.value(out, i, 4) == .Some(if s == "beta" { 1 } else { 0 })
+                assert cx.value(out, i, 5) == .Some(if s != "beta" { 1 } else { 0 })
+            }
+        }
+        cx.close()
+    }
+}
+
+test "LEFT JOIN pair_up pass_once and text find_strings dedup preserve exact rows and nulls" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(2)
+        // Build table has one duplicate key (999) so index.unique == false -> enters pair_up,
+        // while probe keys match 0 or 1 row (exercises pass_once fast path) on separate text dicts.
+        let bdict_t = parquet.StrTable.new()
+        let bk: Col = Col.new(.Text, 0)
+        let bv: Col = Col.new(.Int, 0)
+        for i in 0..50u64 {
+            let id: u32 = bdict_t.intern("k_$i")
+            bk.vals.push(id.to_i64())
+            bv.vals.push((i * 10).to_i64())
+        }
+        // Duplicate key not probed in batch 1, forces pair_up.
+        let dup_id: u32 = bdict_t.intern("dup_key")
+        bk.vals.push(dup_id.to_i64())
+        bv.vals.push(777)
+        bk.vals.push(dup_id.to_i64())
+        bv.vals.push(888)
+        let bd: u64 = cx.add_dict(move bdict_t)
+        bk.dict = bd
+        let bt: u64 = cx.add(Rows.of(52, [move bk, move bv]), [11, 12])
+
+        // Separate dictionary on probe side with heavy in-batch repetition (exercises find_strings state==2 dedup).
+        let pdict_t = parquet.StrTable.new()
+        for i in 0..60u64 { let _ = pdict_t.intern("k_$i") }
+        let pd: u64 = cx.add_dict(move pdict_t)
+        let pn: u64 = 1000
+        let pk: Col = Col.new(.Text, pd)
+        let pv: Col = Col.new(.Int, 0)
+        for i in 0..pn {
+            pk.vals.push((i % 60).to_i64())
+            pv.vals.push(i.to_i64())
+        }
+        pk.put_null(3)
+        let pt: u64 = cx.add(Rows.of(pn, [move pk, move pv]), [1, 2])
+
+        let j = Join { kind: .Left, build: bt, probe: [Ex.col(1, .Text)], built: [11], residual: [] }
+        let out: u64 = run_tables(mut cx, Pipeline { source: .Table { table: pt }, steps: [.Join { join: move j }], finish: .Collect { ids: [2, 12] } })?
+        assert cx.rows(out) == pn
+        for i in 0..pn {
+            let pval: u64 = (cx.value(out, i, 2) ?? -1).to_u64()
+            let bval: Option<i64> = cx.value(out, i, 12)
+            if pval == 3 || pval % 60 >= 50 {
+                assert bval is .None
+            } else {
+                assert bval == .Some(((pval % 60) * 10).to_i64())
+            }
+        }
+        cx.close()
+    }
+}
+
+test "BuildSemi with forks marks build rows accurately with and without residual filter" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(4)
+        let bn: u64 = 2000
+        let bx: Col = Col.new(.Int, 0)
+        let by: Col = Col.new(.Int, 0)
+        let bv: Col = Col.new(.Int, 0)
+        for i in 0..bn {
+            // Heavy duplicate chains per key on both fork columns.
+            bx.vals.push((i % 20).to_i64())
+            by.vals.push((100 + i % 25).to_i64())
+            bv.vals.push((i % 5).to_i64())
+        }
+        let bt: u64 = cx.add(Rows.of(bn, [move bx, move by, move bv]), [11, 12, 13])
+        let pn: u64 = 5000
+        let px: Col = Col.new(.Int, 0)
+        let py: Col = Col.new(.Int, 0)
+        let pv: Col = Col.new(.Int, 0)
+        for i in 0..pn {
+            px.vals.push((i % 7).to_i64())
+            py.vals.push((100 + i % 4).to_i64())
+            pv.vals.push(2)
+        }
+        let pt: u64 = cx.add(Rows.of(pn, [move px, move py, move pv]), [1, 2, 3])
+        let f_all: Vec<Fork> = [Fork { probe: Ex.col(1, .Int), built: 11 }, Fork { probe: Ex.col(2, .Int), built: 12 }]
+        // Without residual (hits fork BuildSemi early-stop fast path).
+        let j1 = Join {
+            kind: .BuildSemi, build: bt, probe: [], built: [], residual: [],
+            forks: .Some(Forks { all: f_all.clone(), cond: 0, exact: true }),
+        }
+        let out1: u64 = run_tables(mut cx, Pipeline { source: .Table { table: pt }, steps: [.Join { join: move j1 }], finish: .Collect { ids: [11, 12, 13] } })?
+        let want1: u64 = 0
+        for i in 0..bn { if i % 20 < 7 || i % 25 < 4 { want1 += 1 } }
+        assert cx.rows(out1) == want1
+        // With residual filter (must NOT take early-stop fast path and must filter by bv == pv).
+        let cond_eq: Ex = Ex.call2(.Eq, .Bool, Ex.col(13, .Int), Ex.col(3, .Int))
+        let j2 = Join {
+            kind: .BuildSemi, build: bt, probe: [], built: [], residual: [move cond_eq],
+            forks: .Some(Forks { all: move f_all, cond: 99, exact: false }),
+        }
+        let out2: u64 = run_tables(mut cx, Pipeline { source: .Table { table: pt }, steps: [.Join { join: move j2 }], finish: .Collect { ids: [11, 12, 13] } })?
+        let want2: u64 = 0
+        for i in 0..bn { if (i % 20 < 7 || i % 25 < 4) && i % 5 == 2 { want2 += 1 } }
+        assert cx.rows(out2) == want2
+        cx.close()
+    }
+}
+
+test "unmarked 1-bit bitset handles both 64-aligned and unaligned bases" {
+    let m0: Vec<u64> = Vec.filled<u64>(4, 0)
+    let m1: Vec<u64> = Vec.filled<u64>(4, 0)
+    set_bit(mut m0, 0)
+    set_bit(mut m0, 63)
+    set_bit(mut m1, 64)
+    set_bit(mut m1, 129)
+    let marks: Vec<Vec<u64>> = [move m0, move m1]
+    let out: Vec<i64> = Vec.filled<i64>(200, 0)
+    let k1: u64 = unmarked(marks, 0, mut out.slice_mut(0, 140))
+    assert k1 == 136
+    assert out[0] == 1 && out[61] == 62 && out[62] == 65
+    let k2: u64 = unmarked(marks, 60, mut out.slice_mut(0, 10))
+    // Rows 60..70 excluding 63 and 64 -> 8 rows.
+    assert k2 == 8 && out[0] == 60 && out[3] == 65
+}
+
+test "Top-N end-of-pipeline pruning and bar sharing return exact top rows for int, text, and unordered limit" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(314)
+        let cx: Context = Context.new(4)
+        let n: u64 = 120_000
+        let ki: Col = Col.new(.Int, 0)
+        let names = parquet.StrTable.new()
+        let pool_s: Vec<str> = []
+        for i in 0..1000u64 {
+            let s: str = "k_${10000 + i}"
+            let _ = names.add(s)
+            pool_s.push(s)
+        }
+        let dict: u64 = cx.add_dict(move names)
+        let kt: Col = Col.new(.Text, dict)
+        for _ in 0..n {
+            ki.vals.push(r.below(1_000_000).to_i64())
+            kt.vals.push(r.below(1000).to_i64())
+        }
+        let t: u64 = cx.add(Rows.of(n, [move ki, move kt]), [1, 2])
+        // Ordered Top-N on int.
+        let top_i: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: [], finish: .Top { ids: [1], keys: [SortKey { id: 1, descending: false, nulls_first: false }], limit: 15, offset: 5 } })?
+        assert cx.rows(top_i) == 15
+        for i in 1..15u64 { assert (cx.value(top_i, i - 1, 1) ?? 0) <= (cx.value(top_i, i, 1) ?? 0) }
+        // Ordered Top-N on text (exercises shared text_bar across workers).
+        let top_t: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: [], finish: .Top { ids: [2], keys: [SortKey { id: 2, descending: false, nulls_first: false }], limit: 20, offset: 0 } })?
+        assert cx.rows(top_t) == 20
+        for i in 0..20u64 { assert cx.text(top_t, i, 2) == "k_10000" }
+        // Unordered LIMIT on in-memory table (stops workers early via shared Goal.rows).
+        let lim: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: [], finish: .Top { ids: [1], keys: [], limit: 50, offset: 0 } })?
+        assert cx.rows(lim) == 50
+        cx.close()
+    }
+}
+
+test "key_sieve and key_filter use distinct count for duplicate-heavy build sides" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(4)
+        // More rows than MOST_SIEVED (4,194,304), yet only 256 distinct keys!
+        let n: u64 = MOST_SIEVED + 100_000
+        let c: Col = Col.new(.Int, 0)
+        c.vals = Vec.with_capacity<i64>(n)
+        for i in 0..n { c.vals.push(((i & 255) * 1_000_000_007).to_i64()) }
+        let t: u64 = cx.add(Rows.of(n, [move c]), [1])
+        let .Some(words) = cx.key_sieve(t, 1) else { assert false; return }
+        // Sized for ~256 distinct keys, far smaller than bloom_words(n).
+        assert words.len() < parquet.bloom_words(n) / 100
+        for k in 0..256u64 { assert parquet.bloom_has(words, (k * 1_000_000_007).to_i64()) }
+
+        // key_filter on > MAX_LISTED rows with 300 sparse distinct keys builds exact far list.
+        let n2: u64 = MAX_LISTED + 40_000
+        let c2: Col = Col.new(.Int, 0)
+        for i in 0..n2 { c2.vals.push(((i % 300) * 10_000_000).to_i64()) }
+        let t2: u64 = cx.add(Rows.of(n2, [move c2]), [1])
+        let .Some(kf) = cx.key_filter(t2, 1, 1024)? else { assert false; return }
+        assert kf.bits is .None && kf.far.len() == 300
+        assert kf.far[0] == 0 && kf.far[299] == 299 * 10_000_000
+
+        // key_filter on > MAX_LISTED unique sparse keys aborts and returns empty far list.
+        let c3: Col = Col.new(.Int, 0)
+        for i in 0..n2 { c3.vals.push((i * 10_000_000).to_i64()) }
+        let t3: u64 = cx.add(Rows.of(n2, [move c3]), [1])
+        let .Some(kf3) = cx.key_filter(t3, 1, 1024)? else { assert false; return }
+        assert kf3.bits is .None && kf3.far.len() == 0
+        cx.close()
+    }
+}
+
+test "parallel index_wide promotes mixed unique/dup partitions and radix-buckets wide worker splits" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let n: u64 = WIDE_BUILD + 5_000
+        // Only a single duplicate key across all partitions -> exercises promote_unique_parts.
+        let c0: Col = Col.new(.Int, 0)
+        for i in 0..n { c0.vals.push((if i == n - 1 { 0 } else { i * 1_000_003 }).to_i64()) }
+        let rows = Rows.of(n, [move c0])
+        for ws in [4u64, 16u64] {
+            let cx: Context = Context.new(ws)
+            let t: u64 = cx.add(rows.clone(), [1])
+            let j = Join { kind: .Inner, build: t, probe: [Ex.col(10, .Int)], built: [1], residual: [] }
+            cx.index_wide(Pipeline { source: .One, steps: [.Join { join: move j }], finish: .Collect { ids: [] } }, 0, 1)?
+            let ix: view Index = cx.indexes[cx.indexes.len() - 1]
+            assert ix.groups.n == n - 1 && !ix.unique && ix.list.len() == n
+            let regs: Vec<Reg> = [Reg.new()]
+            let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+            let guess: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+            let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+            regs[0].vals[0] = 0
+            regs[0].vals[1] = 1_000_003
+            ix.groups.find(regs, [0], false, 2, mut codes, mut guess, mut out)
+            assert rows_with(ix, out[0]) == [0, (n - 1).to_u32()]
+            assert rows_with(ix, out[1]) == [1]
+            cx.close()
+        }
+    }
+}
+
+test "parallel key_runs handles clustered ranges and single-value runs accurately" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(55)
+        let cx: Context = Context.new(4)
+        let n: u64 = 150_000
+        let c: Col = Col.new(.Int, 0)
+        for _ in 0..n { c.vals.push(r.below(4).to_i64() * 1_000_000_000 + r.below(500).to_i64()) }
+        let t: u64 = cx.add(Rows.of(n, [move c]), [1])
+        let runs: Vec<(i64, i64)> = cx.key_runs(t, 1, 1, (false, false))?
+        assert runs.len() == 4
+        for i in 0..4u64 {
+            assert runs[i].0 >= i.to_i64() * 1_000_000_000 && runs[i].1 < i.to_i64() * 1_000_000_000 + 500
+        }
+        cx.close()
+    }
+}
+

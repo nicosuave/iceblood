@@ -1,36 +1,116 @@
-/// Building the index of a large join side with every worker. The hash or direct table is split into
-/// ranges of places, and each worker puts in the rows whose keys start in its range, so none of them
-/// waits for another. DuckDB (`JoinHashTable::InsertHashes`) lets its threads insert anywhere, with
-/// compare-and-swap. Ranges need no atomic operations and keep each worker to pages of its own.
+/// Building the index of a large join side with every worker. Rows are partitioned into disjoint
+/// ranges of hash or direct-table slots (using branchless `rows_in` scans for `<= 8` partitions and
+/// parallel radix bucketing for wider splits to avoid O(W*N) traffic). Unique partitions insert row
+/// IDs directly with zero auxiliary arrays; when duplicates occur, each partition builds its own
+/// contiguous CSR slices directly without re-probing or extra radix passes.
 namespace exec
 
 /// With fewer rows, a single worker builds the index.
 priv const WIDE_BUILD: u64 = 65_536
 
-/// Rows hashed at a time.
+/// Rows hashed and partitioned at a time.
 priv const HASHED: u64 = 16_384
 
-/// Rows that a range couldn't settle itself.
-priv struct Leftover {
-    /// How many rows have the key of an earlier one.
-    priv same: u64,
-    /// Rows for which the rest of the range was full.
-    priv late: Vec<u32>,
+/// Row indices from one stretch of `HASHED` rows, grouped by partition `0..parts` in ascending row order.
+priv struct Bucketed {
+    priv id: u64,
+    priv rows: Vec<u32>,
+    priv offs: Vec<u32>,
 }
 
-priv fn hand_in(all: std.sync.Mutex<Vec<Leftover>>, mut one: Leftover) {
-    all.with(|mut list: Vec<Leftover>| { list.push(std.mem.replace<Leftover>(mut one, Leftover { same: 0, late: [] })) })
+/// What one partition's worker produced in Phase 2.
+priv struct PartBuild {
+    priv r: u64,
+    /// When false, every row in this partition was unique and `slots`/`table` already holds `row32`.
+    /// When true, `slots`/`table` holds local key ID `lg` and the vectors below are populated.
+    priv has_dups: bool,
+    /// First row ID of each distinct key in this partition, in ascending row order.
+    priv firsts: Vec<u32>,
+    /// Row count per distinct key in this partition.
+    priv counts: Vec<u32>,
+    /// Slot offset within this partition for each distinct key (hash tables only).
+    priv slot_pos: Vec<u32>,
+    /// Non-late row IDs belonging to this partition in ascending order (parallel to `row_lg`).
+    priv row_ids: Vec<u32>,
+    /// Local key ID for each row in `row_ids`.
+    priv row_lg: Vec<u32>,
+    /// Rows that overflowed the end of this partition's slot range.
+    priv late: Vec<u32>,
+    /// Number of duplicate rows seen in this partition.
+    priv same: u64,
+    /// Total rows in this partition (including late).
+    priv total_rows: u64,
+}
+
+/// Deduplicated rows that overflowed partition boundaries.
+priv struct LateGroups {
+    priv firsts: Vec<u32>,
+    priv groups: Vec<Vec<u32>>,
+    priv same: u64,
+}
+
+/// One partition's contiguous CSR slice (`starts` already offset by `list_base`).
+priv struct PartCsr {
+    priv starts: Vec<u32>,
+    priv list: Vec<u32>,
+}
+
+priv fn empty_part(r: u64) -> PartBuild {
+    PartBuild { r: r, has_dups: false, firsts: [], counts: [], slot_pos: [], row_ids: [], row_lg: [], late: [], same: 0, total_rows: 0 }
+}
+
+priv fn hand_bucket(all: std.sync.Mutex<Vec<Bucketed>>, mut one: Bucketed) {
+    all.with(|mut list: Vec<Bucketed>| { list.push(std.mem.replace<Bucketed>(mut one, Bucketed { id: 0, rows: [], offs: [] })) })
+}
+
+priv fn hand_part(all: std.sync.Mutex<Vec<PartBuild>>, mut one: PartBuild) {
+    all.with(|mut list: Vec<PartBuild>| { list.push(std.mem.replace<PartBuild>(mut one, empty_part(0))) })
 }
 
 /// Each row's nulls among the key columns, a bit a column, as [[mark_nulls]] has them.
-@overflow(wrap)
 priv fn stored_marks(rows: Rows, cols: Vec<u64>, from: u64, n: u64) -> Vec<u64> {
     let out: Vec<u64> = Vec.filled<u64>(n, 0)
+    fill_stored_marks(rows, cols, from, mut out.slice_mut(0, n))
+    out
+}
+
+@overflow(wrap)
+priv fn fill_stored_marks(rows: Rows, cols: Vec<u64>, from: u64, mut out: [u64]) {
+    let n: u64 = out.len()
     for k in 0..cols.len() {
         let c: view Col = rows.cols[cols[k]]
         if c.nulls { for i in 0..n { if !c.has(from + i) { out[i] = out[i] | (1u64 << k) } } }
     }
-    out
+}
+
+/// Parallel null-mark computation for all `n` rows. Returns empty if no key is null.
+@overflow(wrap)
+priv fn stored_marks_all(rows: Rows, cols: Vec<u64>, n: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let marks: Vec<u64> = Vec.filled<u64>(n, 0)
+    std.tasks.par_for_chunks_mut<u64>(mut marks.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| {
+        fill_stored_marks(rows, cols, k * HASHED, mut out)
+    })
+    for m in marks { if m != 0 { return marks } }
+    []
+}
+
+/// Parallel null-mark computation for the rows in `first` alone. Returns empty if none is null.
+@overflow(wrap)
+priv fn stored_marks_at(rows: Rows, cols: Vec<u64>, first: [u32]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let k_n: u64 = first.len()
+    let marks: Vec<u64> = Vec.filled<u64>(k_n, 0)
+    std.tasks.par_for_chunks_mut<u64>(mut marks.slice_mut(0, k_n), HASHED, |chunk: u64, mut out: [u64]| {
+        let from: u64 = chunk * HASHED
+        let m: u64 = out.len()
+        for col_idx in 0..cols.len() {
+            let c: view Col = rows.cols[cols[col_idx]]
+            if c.nulls {
+                for i in 0..m { if !c.has(first[from + i].to_u64()) { out[i] = out[i] | (1u64 << col_idx) } }
+            }
+        }
+    })
+    for m in marks { if m != 0 { return marks } }
+    []
 }
 
 /// Whether two rows have the same key. Packed ones are equal when their hashes are.
@@ -83,23 +163,165 @@ priv fn rows_in(codes: [u64], from: u64, n: u64, mask: u64, bits: u64, r: u64, m
     m
 }
 
-/// Puts rows in range `r` of the hash table.
+/// Partitions rows `from..from + codes.len()` into `parts` buckets by `(codes[i] & mask) >> bits`,
+/// preserving ascending row order within each bucket.
 @overflow(wrap)
-priv fn fill_slots(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, mask: u64, bits: u64, r: u64, mut slots: [u64], mut out: Leftover) {
+priv fn bucket_stretch(id: u64, codes: [u64], from: u64, mask: u64, bits: u64, parts: u64) -> Bucketed {
+    let n: u64 = codes.len()
+    if parts == 1 {
+        let rows: Vec<u32> = Vec.with_capacity<u32>(n)
+        for i in 0..n { rows.push((from + i).to_u32()) }
+        return Bucketed { id: id, rows: move rows, offs: [0, n.to_u32()] }
+    }
+    let counts: Vec<u32> = Vec.filled<u32>(parts, 0)
+    for i in 0..n {
+        let p: u64 = (codes[i] & mask) >> bits
+        counts[p] = counts[p] + 1
+    }
+    let offs: Vec<u32> = Vec.with_capacity<u32>(parts + 1)
+    let cursor: Vec<u32> = Vec.with_capacity<u32>(parts)
+    let total: u32 = 0
+    for p in 0..parts {
+        offs.push(total)
+        cursor.push(total)
+        total += counts[p]
+    }
+    offs.push(total)
+    let rows: Vec<u32> = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        let p: u64 = (codes[i] & mask) >> bits
+        let pos: u32 = cursor[p]
+        rows[pos.to_u64()] = (from + i).to_u32()
+        cursor[p] = pos + 1
+    }
+    Bucketed { id: id, rows: move rows, offs: move offs }
+}
+
+/// Replays the first `seen` unique rows of hash partition `r` from `codes` (when `buckets` is empty)
+/// or `buckets` (when non-empty), converting `slots` from direct `row32` to local key IDs `lg`.
+@overflow(wrap)
+priv fn promote_slots(
+    codes: [u64],
+    buckets: Vec<Bucketed>,
+    r: u64,
+    mask: u64,
+    bits: u64,
+    seen: u64,
+    est_rows: u64,
+    packed: bool,
+    mut slots: [u64],
+    mut firsts: Vec<u32>,
+    mut counts: Vec<u32>,
+    mut slot_pos: Vec<u32>,
+    mut first_codes: Vec<u64>,
+    mut row_ids: Vec<u32>,
+    mut row_lg: Vec<u32>,
+) {
     std.slice.fill<u64>(mut slots, FREE)
-    let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
     let start: u64 = r << bits
+    let slot_len: u64 = slots.len()
+    let init_keys: u64 = std.num.min(est_rows, std.num.max(seen + 1, 256))
+    firsts = Vec.with_capacity<u32>(init_keys)
+    counts = Vec.with_capacity<u32>(init_keys)
+    slot_pos = Vec.with_capacity<u32>(init_keys)
+    first_codes = if packed { Vec.with_capacity<u64>(init_keys) } else { [] }
+    row_ids = Vec.with_capacity<u32>(est_rows)
+    row_lg = Vec.with_capacity<u32>(est_rows)
+    let done: u64 = 0
+    if buckets.len() > 0 {
+        for b in buckets {
+            if done == seen { break }
+            let from: u64 = b.offs[r].to_u64()
+            let to: u64 = b.offs[r + 1].to_u64()
+            let take: u64 = std.num.min(to - from, seen - done)
+            let rslice: [u32] = b.rows[from..from + take]
+            for p_row in rslice {
+                let p_h: u64 = codes[p_row.to_u64()]
+                let p_at: u64 = (p_h & mask) - start
+                while p_at < slot_len && slots[p_at] != FREE { p_at += 1 }
+                if p_at < slot_len {
+                    let lg: u64 = firsts.len()
+                    slots[p_at] = (p_h & 0xffff_ffff_0000_0000) | lg
+                    firsts.push(p_row)
+                    counts.push(1)
+                    slot_pos.push(p_at.to_u32())
+                    if packed { first_codes.push(p_h) }
+                    row_ids.push(p_row)
+                    row_lg.push(lg.to_u32())
+                }
+            }
+            done += take
+        }
+        return
+    }
+    let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
     let from: u64 = 0
-    while from < codes.len() {
+    while from < codes.len() && done < seen {
         let n: u64 = std.num.min(BATCH, codes.len() - from)
         let m: u64 = rows_in(codes, from, n, mask, bits, r, mut mine)
-        for j in 0..m {
-            let i: u64 = mine[j].to_u64()
+        let take: u64 = std.num.min(m, seen - done)
+        for j in 0..take {
+            let p_row: u32 = mine[j]
+            let p_h: u64 = codes[p_row.to_u64()]
+            let p_at: u64 = (p_h & mask) - start
+            while p_at < slot_len && slots[p_at] != FREE { p_at += 1 }
+            if p_at < slot_len {
+                let lg: u64 = firsts.len()
+                slots[p_at] = (p_h & 0xffff_ffff_0000_0000) | lg
+                firsts.push(p_row)
+                counts.push(1)
+                slot_pos.push(p_at.to_u32())
+                if packed { first_codes.push(p_h) }
+                row_ids.push(p_row)
+                row_lg.push(lg.to_u32())
+            }
+        }
+        done += take
+        from += n
+    }
+}
+
+/// Inserts a slice of rows belonging to hash partition `r`, either in optimistic unique mode or
+/// duplicate-tracking mode, promoting on the first duplicate.
+@inline
+@overflow(wrap)
+priv fn feed_slots_chunk(
+    rows: Rows,
+    cols: Vec<u64>,
+    codes: [u64],
+    buckets: Vec<Bucketed>,
+    packed: bool,
+    mask: u64,
+    bits: u64,
+    r: u64,
+    est_rows: u64,
+    chunk: [u32],
+    mut slots: [u64],
+    mut has_dups: bool,
+    mut seen: u64,
+    mut same: u64,
+    mut firsts: Vec<u32>,
+    mut counts: Vec<u32>,
+    mut slot_pos: Vec<u32>,
+    mut first_codes: Vec<u64>,
+    mut row_ids: Vec<u32>,
+    mut row_lg: Vec<u32>,
+    mut late: Vec<u32>,
+) {
+    let start: u64 = r << bits
+    let slot_len: u64 = slots.len()
+    let m: u64 = chunk.len()
+    let j: u64 = 0
+    if !has_dups {
+        while j < m {
+            let row32: u32 = chunk[j]
+            let i: u64 = row32.to_u64()
             let h: u64 = codes[i]
             let at: u64 = (h & mask) - start
+            let promoted: bool = false
             loop {
-                if at == slots.len() {
-                    out.late.push(i.to_u32())
+                if at == slot_len {
+                    late.push(row32)
                     break
                 }
                 let e: u64 = slots[at]
@@ -107,70 +329,360 @@ priv fn fill_slots(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, ma
                     slots[at] = (h & 0xffff_ffff_0000_0000) | i
                     break
                 }
-                if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, packed, e & 0xffff_ffff, i) {
-                    out.same += 1
-                    break
+                if (e ^ h) >> 32 == 0 {
+                    let prev: u64 = e & 0xffff_ffff
+                    let hit: bool = if packed { codes[prev] == h } else { same_key(rows, cols, codes, false, prev, i) }
+                    if hit {
+                        has_dups = true
+                        promote_slots(codes, buckets, r, mask, bits, seen, est_rows, packed, mut slots, mut firsts, mut counts, mut slot_pos, mut first_codes, mut row_ids, mut row_lg)
+                        let lg: u64 = slots[at] & 0xffff_ffff
+                        counts[lg] = counts[lg] + 1
+                        row_ids.push(row32)
+                        row_lg.push(lg.to_u32())
+                        same += 1
+                        promoted = true
+                        break
+                    }
                 }
                 at += 1
             }
+            seen += 1
+            j += 1
+            if promoted { break }
         }
-        from += n
+    }
+    while j < m {
+        let row32: u32 = chunk[j]
+        let i: u64 = row32.to_u64()
+        let h: u64 = codes[i]
+        let at: u64 = (h & mask) - start
+        loop {
+            if at == slot_len {
+                late.push(row32)
+                break
+            }
+            let e: u64 = slots[at]
+            if e == FREE {
+                let lg: u64 = firsts.len()
+                slots[at] = (h & 0xffff_ffff_0000_0000) | lg
+                firsts.push(row32)
+                counts.push(1)
+                slot_pos.push(at.to_u32())
+                if packed { first_codes.push(h) }
+                row_ids.push(row32)
+                row_lg.push(lg.to_u32())
+                break
+            }
+            if (e ^ h) >> 32 == 0 {
+                let lg: u64 = e & 0xffff_ffff
+                let hit: bool = if packed { first_codes[lg] == h } else { same_key(rows, cols, codes, false, firsts[lg].to_u64(), i) }
+                if hit {
+                    counts[lg] = counts[lg] + 1
+                    row_ids.push(row32)
+                    row_lg.push(lg.to_u32())
+                    same += 1
+                    break
+                }
+            }
+            at += 1
+        }
+        seen += 1
+        j += 1
     }
 }
 
-/// Puts rows in range `r` of the direct table.
+/// Inserts partition `r`'s rows into its hash table slice.
 @overflow(wrap)
-priv fn fill_direct(codes: Vec<u64>, bits: u64, r: u64, mut table: [u32], mut out: Leftover) {
+priv fn fill_slots_part(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, buckets: Vec<Bucketed>, mask: u64, bits: u64, r: u64, parts_n: u64, mut slots: [u64]) -> PartBuild {
+    std.slice.fill<u64>(mut slots, FREE)
+    let est_rows: u64 = if buckets.len() > 0 {
+        let t: u64 = 0
+        for b in buckets { t += (b.offs[r + 1] - b.offs[r]).to_u64() }
+        t
+    } else {
+        codes.len() / parts_n + 1024
+    }
+    let has_dups: bool = false
+    let seen: u64 = 0
+    let same: u64 = 0
+    let firsts: Vec<u32> = []
+    let counts: Vec<u32> = []
+    let slot_pos: Vec<u32> = []
+    let first_codes: Vec<u64> = []
+    let row_ids: Vec<u32> = []
+    let row_lg: Vec<u32> = []
+    let late: Vec<u32> = []
+    if buckets.len() > 0 {
+        for b in buckets {
+            let from: u64 = b.offs[r].to_u64()
+            let to: u64 = b.offs[r + 1].to_u64()
+            feed_slots_chunk(rows, cols, codes, buckets, packed, mask, bits, r, est_rows, b.rows[from..to], mut slots, mut has_dups, mut seen, mut same, mut firsts, mut counts, mut slot_pos, mut first_codes, mut row_ids, mut row_lg, mut late)
+        }
+    } else {
+        let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
+        let from: u64 = 0
+        while from < codes.len() {
+            let n: u64 = std.num.min(BATCH, codes.len() - from)
+            let m: u64 = rows_in(codes, from, n, mask, bits, r, mut mine)
+            feed_slots_chunk(rows, cols, codes, buckets, packed, mask, bits, r, est_rows, mine[0..m], mut slots, mut has_dups, mut seen, mut same, mut firsts, mut counts, mut slot_pos, mut first_codes, mut row_ids, mut row_lg, mut late)
+            from += n
+        }
+    }
+    PartBuild { r: r, has_dups: has_dups, firsts: move firsts, counts: move counts, slot_pos: move slot_pos, row_ids: move row_ids, row_lg: move row_lg, late: move late, same: same, total_rows: seen }
+}
+
+/// Replays the first `seen` unique rows of direct partition `r`, converting `table` from `row32` to `lg`.
+@overflow(wrap)
+priv fn promote_direct(
+    codes: [u64],
+    buckets: Vec<Bucketed>,
+    r: u64,
+    bits: u64,
+    seen: u64,
+    est_rows: u64,
+    mut table: [u32],
+    mut firsts: Vec<u32>,
+    mut counts: Vec<u32>,
+    mut row_ids: Vec<u32>,
+    mut row_lg: Vec<u32>,
+) {
     std.slice.fill<u32>(mut table, NONE)
-    let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
     let start: u64 = r << bits
-    let from: u64 = 0
-    while from < codes.len() {
-        let n: u64 = std.num.min(BATCH, codes.len() - from)
-        let m: u64 = rows_in(codes, from, n, std.u64.MAX, bits, r, mut mine)
-        for j in 0..m {
-            let i: u32 = mine[j]
-            let at: u64 = codes[i.to_u64()] - start
-            let e: u32 = table[at]
-            if e == NONE { table[at] = i } else { out.same += 1 }
+    let init_keys: u64 = std.num.min(est_rows, std.num.max(seen + 1, 256))
+    firsts = Vec.with_capacity<u32>(init_keys)
+    counts = Vec.with_capacity<u32>(init_keys)
+    row_ids = Vec.with_capacity<u32>(est_rows)
+    row_lg = Vec.with_capacity<u32>(est_rows)
+    let done: u64 = 0
+    if buckets.len() > 0 {
+        for b in buckets {
+            if done == seen { break }
+            let from: u64 = b.offs[r].to_u64()
+            let to: u64 = b.offs[r + 1].to_u64()
+            let take: u64 = std.num.min(to - from, seen - done)
+            for p_row in b.rows[from..from + take] {
+                let lg: u32 = firsts.len().to_u32()
+                table[codes[p_row.to_u64()] - start] = lg
+                firsts.push(p_row)
+                counts.push(1)
+                row_ids.push(p_row)
+                row_lg.push(lg)
+            }
+            done += take
         }
-        from += n
-    }
-}
-
-/// The first row with the key of each row from `from` on, from tables that hold those.
-@overflow(wrap)
-priv fn first_of(g: Groups, rows: Rows, cols: Vec<u64>, codes: Vec<u64>, from: u64, mut out: [u32]) {
-    let n: u64 = out.len()
-    if g.direct {
-        let _ = look_up(g.table, codes[from..from + n], n, mut out)
         return
     }
-    let mask: u64 = g.slots.len() - 1
-    first_guess(g.slots, codes[from..from + n], n, mut out)
-    for i in 0..n {
-        if out[i] != NONE && same_key(rows, cols, codes, g.packed, out[i].to_u64(), from + i) { continue }
-        let h: u64 = codes[from + i]
+    let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
+    let from: u64 = 0
+    while from < codes.len() && done < seen {
+        let n: u64 = std.num.min(BATCH, codes.len() - from)
+        let m: u64 = rows_in(codes, from, n, std.u64.MAX, bits, r, mut mine)
+        let take: u64 = std.num.min(m, seen - done)
+        for j in 0..take {
+            let p_row: u32 = mine[j]
+            let lg: u32 = firsts.len().to_u32()
+            table[codes[p_row.to_u64()] - start] = lg
+            firsts.push(p_row)
+            counts.push(1)
+            row_ids.push(p_row)
+            row_lg.push(lg)
+        }
+        done += take
+        from += n
+    }
+}
+
+/// Inserts a slice of rows belonging to direct partition `r`.
+@inline
+@overflow(wrap)
+priv fn feed_direct_chunk(
+    codes: [u64],
+    buckets: Vec<Bucketed>,
+    bits: u64,
+    r: u64,
+    est_rows: u64,
+    chunk: [u32],
+    mut table: [u32],
+    mut has_dups: bool,
+    mut seen: u64,
+    mut same: u64,
+    mut firsts: Vec<u32>,
+    mut counts: Vec<u32>,
+    mut row_ids: Vec<u32>,
+    mut row_lg: Vec<u32>,
+) {
+    let start: u64 = r << bits
+    let m: u64 = chunk.len()
+    let j: u64 = 0
+    if !has_dups {
+        while j < m {
+            let row32: u32 = chunk[j]
+            let at: u64 = codes[row32.to_u64()] - start
+            let e: u32 = table[at]
+            if e == NONE {
+                table[at] = row32
+                seen += 1
+                j += 1
+            } else {
+                has_dups = true
+                promote_direct(codes, buckets, r, bits, seen, est_rows, mut table, mut firsts, mut counts, mut row_ids, mut row_lg)
+                let lg: u32 = table[at]
+                counts[lg.to_u64()] = counts[lg.to_u64()] + 1
+                row_ids.push(row32)
+                row_lg.push(lg)
+                same += 1
+                seen += 1
+                j += 1
+                break
+            }
+        }
+    }
+    while j < m {
+        let row32: u32 = chunk[j]
+        let at: u64 = codes[row32.to_u64()] - start
+        let e: u32 = table[at]
+        if e == NONE {
+            let lg: u32 = firsts.len().to_u32()
+            table[at] = lg
+            firsts.push(row32)
+            counts.push(1)
+            row_ids.push(row32)
+            row_lg.push(lg)
+        } else {
+            counts[e.to_u64()] = counts[e.to_u64()] + 1
+            row_ids.push(row32)
+            row_lg.push(e)
+            same += 1
+        }
+        seen += 1
+        j += 1
+    }
+}
+
+/// Inserts partition `r`'s rows into its direct table slice.
+@overflow(wrap)
+priv fn fill_direct_part(codes: Vec<u64>, buckets: Vec<Bucketed>, bits: u64, r: u64, parts_n: u64, mut table: [u32]) -> PartBuild {
+    std.slice.fill<u32>(mut table, NONE)
+    let est_rows: u64 = if buckets.len() > 0 {
+        let t: u64 = 0
+        for b in buckets { t += (b.offs[r + 1] - b.offs[r]).to_u64() }
+        t
+    } else {
+        codes.len() / parts_n + 1024
+    }
+    let has_dups: bool = false
+    let seen: u64 = 0
+    let same: u64 = 0
+    let firsts: Vec<u32> = []
+    let counts: Vec<u32> = []
+    let row_ids: Vec<u32> = []
+    let row_lg: Vec<u32> = []
+    if buckets.len() > 0 {
+        for b in buckets {
+            let from: u64 = b.offs[r].to_u64()
+            let to: u64 = b.offs[r + 1].to_u64()
+            feed_direct_chunk(codes, buckets, bits, r, est_rows, b.rows[from..to], mut table, mut has_dups, mut seen, mut same, mut firsts, mut counts, mut row_ids, mut row_lg)
+        }
+    } else {
+        let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
+        let from: u64 = 0
+        while from < codes.len() {
+            let n: u64 = std.num.min(BATCH, codes.len() - from)
+            let m: u64 = rows_in(codes, from, n, std.u64.MAX, bits, r, mut mine)
+            feed_direct_chunk(codes, buckets, bits, r, est_rows, mine[0..m], mut table, mut has_dups, mut seen, mut same, mut firsts, mut counts, mut row_ids, mut row_lg)
+            from += n
+        }
+    }
+    PartBuild { r: r, has_dups: has_dups, firsts: move firsts, counts: move counts, slot_pos: [], row_ids: move row_ids, row_lg: move row_lg, late: [], same: same, total_rows: seen }
+}
+
+/// Promotes any partition that stayed in optimistic unique mode when another partition had duplicates.
+@overflow(wrap)
+priv fn promote_unique_parts(mut g: Groups, codes: [u64], buckets: Vec<Bucketed>, mut parts: Vec<PartBuild>, size: u64, bits: u64) needs { std.tasks.Tasks } {
+    let need: bool = for p in parts { if !p.has_dups { break true } } else { false }
+    if !need { return }
+    let has_flags: Vec<bool> = [p.has_dups for p in parts]
+    let totals: Vec<u64> = [p.total_rows for p in parts]
+    let out_lock: std.sync.Mutex<Vec<PartBuild>> = std.sync.Mutex.new([])
+    if g.direct {
+        let table: Vec<u32> = std.mem.replace<Vec<u32>>(mut g.table, [])
+        std.tasks.par_for_chunks_mut<u32>(mut table.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u32]| {
+            if has_flags[r] { return }
+            let firsts: Vec<u32> = []
+            let counts: Vec<u32> = []
+            let row_ids: Vec<u32> = []
+            let row_lg: Vec<u32> = []
+            promote_direct(codes, buckets, r, bits, totals[r], totals[r], mut out, mut firsts, mut counts, mut row_ids, mut row_lg)
+            let p = PartBuild { r: r, has_dups: true, firsts: move firsts, counts: move counts, slot_pos: [], row_ids: move row_ids, row_lg: move row_lg, late: [], same: 0, total_rows: totals[r] }
+            hand_part(out_lock, mut p)
+        })
+        g.table = move table
+    } else {
+        let slots: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.slots, [])
+        let packed: bool = g.packed
+        let mask: u64 = size - 1
+        std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+            if has_flags[r] { return }
+            let firsts: Vec<u32> = []
+            let counts: Vec<u32> = []
+            let slot_pos: Vec<u32> = []
+            let first_codes: Vec<u64> = []
+            let row_ids: Vec<u32> = []
+            let row_lg: Vec<u32> = []
+            promote_slots(codes, buckets, r, mask, bits, totals[r], totals[r], packed, mut out, mut firsts, mut counts, mut slot_pos, mut first_codes, mut row_ids, mut row_lg)
+            let p = PartBuild { r: r, has_dups: true, firsts: move firsts, counts: move counts, slot_pos: move slot_pos, row_ids: move row_ids, row_lg: move row_lg, late: [], same: 0, total_rows: totals[r] }
+            hand_part(out_lock, mut p)
+        })
+        g.slots = move slots
+    }
+    let promoted: Vec<PartBuild> = std.sync.Mutex.into_inner(move out_lock)
+    for i in 0..promoted.len() {
+        let r: u64 = promoted[i].r
+        let prev_late: Vec<u32> = std.mem.replace<Vec<u32>>(mut parts[r].late, [])
+        promoted[i].late = move prev_late
+        parts[r] = std.mem.replace<PartBuild>(mut promoted[i], empty_part(r))
+    }
+}
+
+/// Groups sorted `late` rows by key while preserving ascending row order within each key.
+@overflow(wrap)
+priv fn group_late(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, late: Vec<u32>) -> LateGroups {
+    if late.len() == 0 { return LateGroups { firsts: [], groups: [], same: 0 } }
+    let cap: u64 = 16
+    while cap < late.len() * 2 { cap *= 2 }
+    let mask: u64 = cap - 1
+    let tbl: Vec<u32> = Vec.filled<u32>(cap, NONE)
+    let firsts: Vec<u32> = []
+    let groups: Vec<Vec<u32>> = []
+    let same: u64 = 0
+    for row32 in late {
+        let i: u64 = row32.to_u64()
+        let h: u64 = codes[i]
         let at: u64 = h & mask
         loop {
-            let e: u64 = g.slots[at]
-            if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, g.packed, e & 0xffff_ffff, from + i) {
-                out[i] = (e & 0xffff_ffff).to_u32()
+            let e: u32 = tbl[at]
+            if e == NONE {
+                let id: u32 = firsts.len().to_u32()
+                tbl[at] = id
+                firsts.push(row32)
+                groups.push([row32])
+                break
+            }
+            if same_key(rows, cols, codes, packed, firsts[e.to_u64()].to_u64(), i) {
+                groups[e.to_u64()].push(row32)
+                same += 1
                 break
             }
             at = (at + 1) & mask
         }
     }
+    LateGroups { firsts: move firsts, groups: move groups, same: same }
 }
 
-/// Fills `g`, whose layout is set, with the keys of all rows, and returns each row's key number, or
-/// nothing when every row has a key of its own and that is its own number.
+/// Shared Phase 1 (hash + optional radix partition) and Phase 2 (per-partition build).
 @overflow(wrap)
-pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+priv fn run_wide_phases(mut g: Groups, rows: Rows, cols: Vec<u64>, nulls: bool, workers: u64) -> (Vec<u64>, Vec<Bucketed>, Vec<PartBuild>, LateGroups, u64, u64) needs { std.tasks.Tasks } {
     let n: u64 = rows.n
-    let nulls: bool = false
-    for c in cols { nulls = nulls || rows.cols[c].nulls }
-    // Untouched pages, so that whoever fills a range also has its memory.
     let size: u64 = 0
     if g.direct {
         size = 1
@@ -180,115 +692,358 @@ pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64)
         size = g.slots_for(n)
         g.slots = Vec.filled<u64>(size, 0)
     }
+    let bits: u64 = std.u64.trailing_zeros(size)
+    let w_split: u64 = bits_for(std.u64.saturating_sub(workers, 1))
+    // Use radix bucketing when splitting beyond 8 partitions (many workers or large tables > 64 MiB),
+    // avoiding O(W*N) rescans without paying bucket-scatter write overhead on small worker counts.
+    let use_buckets: bool = w_split > 3 || (!g.direct && size > (1u64 << 23))
+    let target_bits: u64 = if g.direct { 18 } else { 17 }
+    let want_split: u64 = if use_buckets { std.num.max(w_split, std.u64.saturating_sub(bits, target_bits)) } else { w_split }
+    let split: u64 = std.num.min(std.num.min(want_split, 6), std.u64.saturating_sub(bits, 10))
+    bits -= split
+    let parts_n: u64 = 1u64 << split
+    let mask: u64 = if g.direct { std.u64.MAX } else { size - 1 }
+
     let codes: Vec<u64> = Vec.filled<u64>(n, 0)
     let shape: view Groups = g
-    std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| { code_rows(shape, rows, cols, nulls, k * HASHED, mut out) })
-    let bits: u64 = std.u64.trailing_zeros(size)
-    let split: u64 = std.num.min(bits_for(workers - 1), std.u64.saturating_sub(bits, 10))
-    bits -= split
-    let left: std.sync.Mutex<Vec<Leftover>> = std.sync.Mutex.new([])
+    let buckets: Vec<Bucketed> = []
+    if use_buckets {
+        let bucket_lock: std.sync.Mutex<Vec<Bucketed>> = std.sync.Mutex.new([])
+        std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| {
+            let from: u64 = k * HASHED
+            code_rows(shape, rows, cols, nulls, from, mut out)
+            let b: Bucketed = bucket_stretch(k, out, from, mask, bits, parts_n)
+            hand_bucket(bucket_lock, mut b)
+        })
+        buckets = std.sync.Mutex.into_inner(move bucket_lock)
+        buckets.sort_by { (a: Bucketed, b: Bucketed) -> Ordering => a.id.cmp(b.id) }
+    } else {
+        std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| {
+            code_rows(shape, rows, cols, nulls, k * HASHED, mut out)
+        })
+    }
+
+    let part_lock: std.sync.Mutex<Vec<PartBuild>> = std.sync.Mutex.new([])
     if g.direct {
         let table: Vec<u32> = std.mem.replace<Vec<u32>>(mut g.table, [])
         std.tasks.par_for_chunks_mut<u32>(mut table.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u32]| {
-            let mine = Leftover { same: 0, late: [] }
-            fill_direct(codes, bits, r, mut out, mut mine)
-            hand_in(left, mut mine)
+            let p: PartBuild = fill_direct_part(codes, buckets, bits, r, parts_n, mut out)
+            hand_part(part_lock, mut p)
         })
         g.table = move table
     } else {
         let slots: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.slots, [])
         let packed: bool = g.packed
         std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
-            let mine = Leftover { same: 0, late: [] }
-            fill_slots(rows, cols, codes, packed, size - 1, bits, r, mut out, mut mine)
-            hand_in(left, mut mine)
+            let p: PartBuild = fill_slots_part(rows, cols, codes, packed, buckets, size - 1, bits, r, parts_n, mut out)
+            hand_part(part_lock, mut p)
         })
         g.slots = move slots
     }
-    let rest: Vec<Leftover> = std.sync.Mutex.into_inner(move left)
-    // A row goes on from where its range ended. In order, so that the first row of a key is the one kept.
-    let late: Vec<u32> = []
-    let same: u64 = 0
-    for x in rest {
-        late.append_copy(x.late)
-        same += x.same
+    let parts: Vec<PartBuild> = std.sync.Mutex.into_inner(move part_lock)
+    parts.sort_by { (a: PartBuild, b: PartBuild) -> Ordering => a.r.cmp(b.r) }
+
+    let late_all: Vec<u32> = []
+    for p in parts { late_all.append_copy(p.late) }
+    late_all.sort()
+    let late_groups: LateGroups = group_late(rows, cols, codes, g.packed, late_all)
+    (move codes, move buckets, move parts, move late_groups, size, bits)
+}
+
+/// Inserts deduplicated `late_firsts` into `g.slots` using the given key/row value for each.
+@overflow(wrap)
+priv fn insert_late_slots(mut g: Groups, codes: [u64], size: u64, bits: u64, late_firsts: [u32], ids: [u32]) {
+    let mask: u64 = size - 1
+    for q in 0..late_firsts.len() {
+        let h: u64 = codes[late_firsts[q].to_u64()]
+        let at: u64 = ((((h & mask) >> bits) + 1) << bits) & mask
+        while g.slots[at] != FREE { at = (at + 1) & mask }
+        g.slots[at] = (h & 0xffff_ffff_0000_0000) | ids[q].to_u64()
     }
-    late.sort()
-    for i in late {
-        let h: u64 = codes[i.to_u64()]
-        let at: u64 = ((((h & (size - 1)) >> bits) + 1) << bits) & (size - 1)
-        loop {
-            let e: u64 = g.slots[at]
-            if e == FREE {
-                g.slots[at] = (h & 0xffff_ffff_0000_0000) | i.to_u64()
-                break
-            }
-            if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, g.packed, e & 0xffff_ffff, i.to_u64()) {
-                same += 1
-                break
-            }
-            at = (at + 1) & (size - 1)
-        }
-    }
-    if same == 0 {
-        g.n = n
-        if g.packed {
-            g.packs = move codes
-            return []
-        }
-        g.keys = std.tasks.par_map<u64, Vec<i64>>(cols, |c: u64| -> Vec<i64> { rows.cols[c].vals.clone() })
-        if nulls {
-            let marks: Vec<u64> = stored_marks(rows, cols, 0, n)
-            for m in marks {
-                if m == 0 { continue }
-                g.marks = move marks
-                break
-            }
-        }
-        return []
-    }
-    // The table has the first row of each key. Those are numbered in order.
-    let filled: view Groups = g
-    let gid: Vec<u32> = Vec.filled<u32>(n, 0)
-    std.tasks.par_for_chunks_mut<u32>(mut gid.slice_mut(0, n), HASHED, |k: u64, mut out: [u32]| { first_of(filled, rows, cols, codes, k * HASHED, mut out) })
-    let parts: Vec<u64> = [k for k in 0..(n + HASHED - 1) / HASHED]
-    let firsts: Vec<Vec<u32>> = std.tasks.par_map<u64, Vec<u32>>(parts, |k: u64| -> Vec<u32> {
-        [i.to_u32() for i in k * HASHED..std.num.min(n, (k + 1) * HASHED) if gid[i].to_u64() == i]
-    })
-    let first: Vec<u32> = []
-    let starts: Vec<u64> = []
-    for x in firsts {
-        starts.push(first.len())
-        first.append_copy(x)
-    }
-    let number: Vec<u32> = Vec.filled<u32>(n, 0)
-    std.tasks.par_for_chunks_mut<u32>(mut number.slice_mut(0, n), HASHED, |k: u64, mut out: [u32]| {
-        for i in 0..firsts[k].len() { out[firsts[k][i].to_u64() - k * HASHED] = (starts[k] + i).to_u32() }
-    })
-    std.tasks.par_for_chunks_mut<u32>(mut gid.slice_mut(0, n), HASHED, |_k: u64, mut out: [u32]| { for i in 0..out.len() { out[i] = number[out[i].to_u64()] } })
-    g.n = first.len()
+}
+
+/// Finishes `g` when every row has a distinct key (`total_same == 0`). Because every partition stayed
+/// in optimistic unique mode, `g.slots`/`g.table` already contains the final row IDs.
+@overflow(wrap)
+priv fn finish_unique(mut g: Groups, rows: Rows, cols: Vec<u64>, nulls: bool, move codes: Vec<u64>, late: LateGroups, size: u64, bits: u64) needs { std.tasks.Tasks } {
+    let n: u64 = rows.n
+    if !g.direct && late.firsts.len() > 0 { insert_late_slots(mut g, codes, size, bits, late.firsts, late.firsts) }
+    g.n = n
     if g.packed {
-        let packs: Vec<u64> = Vec.filled<u64>(first.len(), 0)
-        std.tasks.par_for_chunks_mut<u64>(mut packs.slice_mut(0, first.len()), HASHED, |k: u64, mut out: [u64]| { for i in 0..out.len() { out[i] = codes[first[k * HASHED + i].to_u64()] } })
-        g.packs = move packs
-    } else { g.keys = std.tasks.par_map<u64, Vec<i64>>(cols, |c: u64| -> Vec<i64> {
-        let xs: [i64] = rows.cols[c].vals
-        [xs[i.to_u64()] for i in first]
-    }) }
-    if nulls && !g.packed {
-        let marks: Vec<u64> = stored_marks(rows, cols, 0, n)
-        let any: bool = false
-        for m in marks { any = any || m != 0 }
-        if any { g.marks = [marks[i.to_u64()] for i in first] }
+        g.packs = move codes
+        return
     }
-    if g.direct {
-        std.tasks.par_for_chunks_mut<u32>(mut g.table.slice_mut(0, size), 1u64 << bits, |_r: u64, mut out: [u32]| {
-            for i in 0..out.len() { if out[i] != NONE { out[i] = number[out[i].to_u64()] } }
+    g.keys = std.tasks.par_map<u64, Vec<i64>>(cols, |c: u64| -> Vec<i64> { rows.cols[c].vals.clone() })
+    if nulls { g.marks = stored_marks_all(rows, cols, n) }
+}
+
+/// Fills `g.packs` or `g.keys` and `g.marks` in parallel for the distinct keys whose first rows are `first`.
+@overflow(wrap)
+priv fn populate_distinct_keys(mut g: Groups, rows: Rows, cols: Vec<u64>, nulls: bool, codes: [u64], first: [u32]) needs { std.tasks.Tasks } {
+    let total_keys: u64 = first.len()
+    g.n = total_keys
+    if g.packed {
+        let packs: Vec<u64> = Vec.filled<u64>(total_keys, 0)
+        std.tasks.par_for_chunks_mut<u64>(mut packs.slice_mut(0, total_keys), HASHED, |k: u64, mut out: [u64]| {
+            let from: u64 = k * HASHED
+            for i in 0..out.len() { out[i] = codes[first[from + i].to_u64()] }
+        })
+        g.packs = move packs
+        return
+    }
+    g.keys = []
+    for c in cols {
+        let vals: [i64] = rows.cols[c].vals
+        let col_keys: Vec<i64> = Vec.filled<i64>(total_keys, 0)
+        std.tasks.par_for_chunks_mut<i64>(mut col_keys.slice_mut(0, total_keys), HASHED, |k: u64, mut out: [i64]| {
+            let from: u64 = k * HASHED
+            for i in 0..out.len() { out[i] = vals[first[from + i].to_u64()] }
+        })
+        g.keys.push(move col_keys)
+    }
+    if nulls { g.marks = stored_marks_at(rows, cols, first) }
+}
+
+/// Builds a partition's contiguous CSR (`starts` offset by `list_base`, and `list` of row IDs in ascending order).
+@overflow(wrap)
+priv fn build_part_csr(p: PartBuild, list_base: u32) -> PartCsr {
+    let k_r: u64 = p.firsts.len()
+    let m_r: u64 = p.row_ids.len()
+    let starts: Vec<u32> = Vec.with_capacity<u32>(k_r)
+    let cursor: Vec<u32> = Vec.with_capacity<u32>(k_r)
+    let off: u32 = 0
+    for lg in 0..k_r {
+        starts.push(list_base + off)
+        cursor.push(off)
+        off += p.counts[lg]
+    }
+    let list: Vec<u32> = Vec.filled<u32>(m_r, 0)
+    let rids: [u32] = p.row_ids
+    let lgs: [u32] = p.row_lg
+    for i in 0..m_r {
+        let lg: u64 = lgs[i].to_u64()
+        let pos: u32 = cursor[lg]
+        list[pos.to_u64()] = rids[i]
+        cursor[lg] = pos + 1
+    }
+    PartCsr { starts: move starts, list: move list }
+}
+
+/// Fills a join [[Index]] in parallel using partitioned table build and per-partition CSR construction.
+/// Keys are numbered by partition (like [[Index.fill_ranks]]), avoiding re-probes and extra radix passes.
+@overflow(wrap)
+pub fn Index.fill_wide_index(mut ix: Index, rows: Rows, cols: Vec<u64>, workers: u64) needs { std.tasks.Tasks } {
+    let n: u64 = rows.n
+    let nulls: bool = false
+    for c in cols { nulls = nulls || rows.cols[c].nulls }
+    let (codes, buckets, parts, late, size, bits) = run_wide_phases(mut ix.groups, rows, cols, nulls, workers)
+    let total_same: u64 = late.same
+    for p in parts { total_same += p.same }
+    if total_same == 0 {
+        finish_unique(mut ix.groups, rows, cols, nulls, move codes, late, size, bits)
+        return
+    }
+    promote_unique_parts(mut ix.groups, codes, buckets, mut parts, size, bits)
+    let p_n: u64 = parts.len()
+    let key_base: Vec<u64> = Vec.with_capacity<u64>(p_n + 1)
+    let list_base: Vec<u64> = Vec.with_capacity<u64>(p_n + 1)
+    let kb: u64 = 0
+    let lb: u64 = 0
+    for p in parts {
+        key_base.push(kb)
+        list_base.push(lb)
+        kb += p.firsts.len()
+        lb += p.row_ids.len()
+    }
+    key_base.push(kb)
+    list_base.push(lb)
+    let total_keys: u64 = kb + late.firsts.len()
+
+    // Remap occupied slots from local key ID `lg` to `key_base[r] + lg`.
+    if ix.groups.direct {
+        std.tasks.par_for_chunks_mut<u32>(mut ix.groups.table.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u32]| {
+            let base: u32 = key_base[r].to_u32()
+            if base == 0 { return }
+            let start: u64 = r << bits
+            for row32 in parts[r].firsts {
+                let at: u64 = codes[row32.to_u64()] - start
+                out[at] = out[at] + base
+            }
         })
     } else {
-        std.tasks.par_for_chunks_mut<u64>(mut g.slots.slice_mut(0, size), 1u64 << bits, |_r: u64, mut out: [u64]| {
-            for i in 0..out.len() { if out[i] != FREE { out[i] = (out[i] & 0xffff_ffff_0000_0000) | number[out[i] & 0xffff_ffff].to_u64() } }
+        std.tasks.par_for_chunks_mut<u64>(mut ix.groups.slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+            let base: u64 = key_base[r]
+            if base == 0 { return }
+            let pos: [u32] = parts[r].slot_pos
+            for lg in 0..pos.len() {
+                let at: u64 = pos[lg].to_u64()
+                out[at] = out[at] + base
+            }
+        })
+        if late.firsts.len() > 0 {
+            let late_ids: Vec<u32> = [(kb + q).to_u32() for q in 0..late.firsts.len()]
+            insert_late_slots(mut ix.groups, codes, size, bits, late.firsts, late_ids)
+        }
+    }
+
+    // Build per-partition CSR slices in parallel (zero re-probe).
+    let part_ids: Vec<u64> = [r for r in 0..p_n]
+    let csrs: Vec<PartCsr> = std.tasks.par_map_dynamic<u64, PartCsr>(part_ids, 1, |r: u64| -> PartCsr {
+        build_part_csr(parts[r], list_base[r].to_u32())
+    })
+
+    // Assemble `starts`, `list`, and `first` in parallel.
+    ix.plain = false
+    ix.unique = false
+    ix.starts = Vec.filled<u32>(total_keys + 1, n.to_u32())
+    ix.first = Vec.filled<u32>(total_keys, 0)
+    if kb > 0 {
+        std.tasks.par_for_chunks_mut<u32>(mut ix.starts.slice_mut(0, kb), HASHED, |k: u64, mut out: [u32]| {
+            let from: u64 = k * HASHED
+            for r in 0..p_n { if key_base[r] < from + out.len() && key_base[r + 1] > from { copy_part(csrs[r].starts, key_base[r], from, mut out) } }
+        })
+        std.tasks.par_for_chunks_mut<u32>(mut ix.first.slice_mut(0, kb), HASHED, |k: u64, mut out: [u32]| {
+            let from: u64 = k * HASHED
+            for r in 0..p_n { if key_base[r] < from + out.len() && key_base[r + 1] > from { copy_part(parts[r].firsts, key_base[r], from, mut out) } }
         })
     }
+    ix.list = Vec.filled<u32>(n, 0)
+    if lb > 0 {
+        std.tasks.par_for_chunks_mut<u32>(mut ix.list.slice_mut(0, lb), RANKED, |k: u64, mut out: [u32]| {
+            let from: u64 = k * RANKED
+            for r in 0..p_n { if list_base[r] < from + out.len() && list_base[r + 1] > from { copy_part(csrs[r].list, list_base[r], from, mut out) } }
+        })
+    }
+    let cur_list: u64 = lb
+    for q in 0..late.firsts.len() {
+        ix.first[kb + q] = late.firsts[q]
+        ix.starts[kb + q] = cur_list.to_u32()
+        for row32 in late.groups[q] {
+            ix.list[cur_list] = row32
+            cur_list += 1
+        }
+    }
+    populate_distinct_keys(mut ix.groups, rows, cols, nulls, codes, ix.first)
+}
+
+/// Fills `g`, whose layout is set, with the keys of all rows, and returns each row's key number
+/// (numbered in ascending order of each key's first row), or nothing when every row has a key of
+/// its own and that is its own number.
+@overflow(wrap)
+pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n: u64 = rows.n
+    let nulls: bool = false
+    for c in cols { nulls = nulls || rows.cols[c].nulls }
+    let (codes, buckets, parts, late, size, bits) = run_wide_phases(mut g, rows, cols, nulls, workers)
+    let total_same: u64 = late.same
+    for p in parts { total_same += p.same }
+    if total_same == 0 {
+        finish_unique(mut g, rows, cols, nulls, move codes, late, size, bits)
+        return []
+    }
+    promote_unique_parts(mut g, codes, buckets, mut parts, size, bits)
+    let p_n: u64 = parts.len()
+    let key_base: Vec<u64> = Vec.with_capacity<u64>(p_n + 1)
+    let kb: u64 = 0
+    for p in parts {
+        key_base.push(kb)
+        kb += p.firsts.len()
+    }
+    key_base.push(kb)
+    let total_keys: u64 = kb + late.firsts.len()
+
+    // Order distinct keys by their first row ID without re-probing the hash table.
+    let first_of_temp: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(total_keys)
+    for r in 0..p_n {
+        let base: u64 = key_base[r]
+        for lg in 0..parts[r].firsts.len() { first_of_temp.push((parts[r].firsts[lg], (base + lg).to_u32())) }
+    }
+    for q in 0..late.firsts.len() { first_of_temp.push((late.firsts[q], (kb + q).to_u32())) }
+    first_of_temp.sort_by { (a: (u32, u32), b: (u32, u32)) -> Ordering => a.0.cmp(b.0) }
+
+    let first: Vec<u32> = Vec.with_capacity<u32>(total_keys)
+    let new_id: Vec<u32> = Vec.filled<u32>(total_keys, 0)
+    for g_id in 0..total_keys {
+        first.push(first_of_temp[g_id].0)
+        new_id[first_of_temp[g_id].1.to_u64()] = g_id.to_u32()
+    }
+
+    // Remap occupied slots to final first-row-order key IDs.
+    if g.direct {
+        std.tasks.par_for_chunks_mut<u32>(mut g.table.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u32]| {
+            let base: u64 = key_base[r]
+            let start: u64 = r << bits
+            for lg in 0..parts[r].firsts.len() { out[codes[parts[r].firsts[lg].to_u64()] - start] = new_id[base + lg] }
+        })
+    } else {
+        std.tasks.par_for_chunks_mut<u64>(mut g.slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+            let base: u64 = key_base[r]
+            let pos: [u32] = parts[r].slot_pos
+            for lg in 0..pos.len() {
+                let at: u64 = pos[lg].to_u64()
+                out[at] = (out[at] & 0xffff_ffff_0000_0000) | new_id[base + lg].to_u64()
+            }
+        })
+        if late.firsts.len() > 0 {
+            let late_ids: Vec<u32> = [new_id[kb + q] for q in 0..late.firsts.len()]
+            insert_late_slots(mut g, codes, size, bits, late.firsts, late_ids)
+        }
+    }
+
+    // Build `gid[0..n]` without re-probing.
+    let gid: Vec<u32> = Vec.filled<u32>(n, 0)
+    for r in 0..p_n {
+        let base: u64 = key_base[r]
+        let rids: [u32] = parts[r].row_ids
+        let lgs: [u32] = parts[r].row_lg
+        for i in 0..rids.len() { gid[rids[i].to_u64()] = new_id[base + lgs[i].to_u64()] }
+    }
+    for q in 0..late.groups.len() {
+        let id: u32 = new_id[kb + q]
+        for row32 in late.groups[q] { gid[row32.to_u64()] = id }
+    }
+    populate_distinct_keys(mut g, rows, cols, nulls, codes, first)
     gid
+}
+
+/// Builds a single-threaded join [[Index]] when `ix.groups.packed` is enabled, populating
+/// `ix.groups.packs`, `ix.groups.slots`, and (if duplicates exist) `ix.starts`/`ix.list`/`ix.first`.
+@overflow(wrap)
+pub fn build_packed_index(mut ix: Index, rows: Rows, cols: Vec<u64>) {
+    let n: u64 = rows.n
+    let nulls: bool = false
+    for c in cols { nulls = nulls || rows.cols[c].nulls }
+    let codes: Vec<u64> = Vec.filled<u64>(n, 0)
+    code_rows(ix.groups, rows, cols, nulls, 0, mut codes.slice_mut(0, n))
+    let size: u64 = ix.groups.slots_for(n)
+    let mask: u64 = size - 1
+    let slots: Vec<u64> = Vec.filled<u64>(size, FREE)
+    let packs: Vec<u64> = Vec.with_capacity<u64>(n)
+    let all: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        let h: u64 = codes[i]
+        let at: u64 = h & mask
+        loop {
+            let e: u64 = slots[at]
+            if e == FREE {
+                let g: u64 = packs.len()
+                slots[at] = (h & 0xffff_ffff_0000_0000) | g
+                packs.push(h)
+                all.push(g.to_u32())
+                break
+            }
+            if (e ^ h) >> 32 == 0 {
+                let g: u64 = e & 0xffff_ffff
+                if packs[g] == h {
+                    all.push(g.to_u32())
+                    break
+                }
+            }
+            at = (at + 1) & mask
+        }
+    }
+    ix.groups.slots = move slots
+    ix.groups.n = packs.len()
+    ix.groups.packs = move packs
+    if ix.groups.n < n { ix.list_rows(all) }
 }
