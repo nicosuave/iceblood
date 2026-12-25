@@ -18,6 +18,8 @@ def linux(program):
     """manylinux by the newest glibc symbol version that the program names."""
     machine = ARCHITECTURES[struct.unpack_from("<H", program, 18)[0]]
     major, minor = max((int(a), int(b)) for a, b in re.findall(rb"\0GLIBC_(\d+)\.(\d+)", program))
+    if b"\0GLIBC_ABI_DT_RELR\0" in program:  # packed relocations, which older loaders refuse
+        major, minor = max((major, minor), (2, 36))
     return f"manylinux_{major}_{minor}_{machine}"
 
 
