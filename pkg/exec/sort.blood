@@ -20,6 +20,9 @@ priv struct Ranking {
     priv reals: bool,
     /// Whether it only tells nulls from values.
     priv only: bool = false,
+    /// For values past 64 bits, of whose distance from the one with the words `lo` and `hi` it takes the bits from this one on. A null
+    /// has all of them or none.
+    priv wide: Option<u8> = .None,
 }
 
 /// The numbers of a key whose nulls need a word of their own before them, as the values take all there are.
@@ -83,6 +86,10 @@ priv fn rank_bounds(c: Col, xs: [i64], from: u64) -> (i64, i64) {
 /// Appends the ranks of rows from `from` on, which have the values `xs`, to the bits in `out`.
 @overflow(wrap)
 priv fn add_ranks(c: Col, xs: [i64], from: u64, r: Ranking, shift: u64, mut out: [u64]) requires xs.len() == out.len() {
+    if r.wide is .Some(_) {
+        add_wide(c, from, r, shift, mut out)
+        return
+    }
     if r.only {
         for i in 0..out.len() { out[i] = (out[i] << shift) | (if c.has(from + i) { r.first } else { r.null }) }
         return
@@ -101,10 +108,17 @@ priv fn add_ranks(c: Col, xs: [i64], from: u64, r: Ranking, shift: u64, mut out:
 /// Adds the column `c` as sort key `k` to the words.
 priv fn rank_column(mut words: Vec<Ranked>, c: Col, k: SortKey, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: Names) {
     let n: u64 = c.vals.len()
-    let bare: Vec<i64> = bare_ranks(c, own, shared, names)
+    let cut: Vec<Ranking> = if c.high.len() > 0 {
+        let (lo, hi) = wide_bounds(c, 0, n)
+        wide_cut(c, k, lo, hi)
+    } else { [] }
+    let bare: Vec<i64> = if cut.len() > 0 { [] } else { bare_ranks(c, own, shared, names) }
     let xs: [i64] = if bare.len() > 0 { bare } else { c.vals }
-    let (lo, hi) = rank_bounds(c, xs, 0)
-    for r in rankings(c, k, lo, hi) {
+    if cut.len() == 0 {
+        let (lo, hi) = rank_bounds(c, xs, 0)
+        cut = rankings(c, k, lo, hi)
+    }
+    for r in cut {
         let out: Vec<u64> = Vec.filled<u64>(n, 0)
         add_ranks(c, xs, 0, r, 0, mut out.slice_mut(0, n))
         join_words(mut words, Ranked { vals: move out, bits: r.bits })
@@ -119,12 +133,25 @@ priv const RANKED: u64 = 65_536
 priv fn rank_wide(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet.StrTable>, names: Vec<Names>, outer: u64, workers: u64) -> (Vec<Ranked>, u64) needs { std.tasks.Tasks } {
     let jobs: Vec<u64> = [i for i in 0..keys.len()]
     let bare: Vec<Vec<i64>> = std.tasks.par_map_dynamic<u64, Vec<i64>>(jobs, 1, |i: u64| -> Vec<i64> { if names[i] is .Shared(_) || r.cols[at[i]].high.len() > 0 { [] } else { bare_ranks(r.cols[at[i]], [], shared, names[i]) } })
+    // How the keys past 64 bits are cut into words, if they are.
+    let cuts: Vec<Vec<Ranking>> = [[] for _ in jobs]
+    // The keys, with UUIDs as numbers if there are about as many as rows.
+    let made: Vec<Vec<Col>> = [[] for _ in jobs]
     for i in jobs {
         let c: view Col = r.cols[at[i]]
-        if names[i] is .Shared(d) { bare[i] = text_ranks_wide(c, shared[d], workers) } else if c.high.len() > 0 { bare[i] = wide_ranks_shared(c, workers) }
+        if names[i] is .Shared(d) && c.typ is .Uuid && shared[d].len() * 4 >= r.n {
+            made[i].push(uuid_numbers(c, shared[d]))
+            cuts[i] = wide_cut_shared(made[i][0], keys[i])
+            if cuts[i].len() > 0 { continue }
+            made[i].clear()
+        }
+        if names[i] is .Shared(d) { bare[i] = text_ranks_wide(c, shared[d], workers) } else if c.high.len() > 0 {
+            cuts[i] = wide_cut_shared(c, keys[i])
+            if cuts[i].len() == 0 { bare[i] = wide_ranks_shared(c, workers) }
+        }
     }
     let stretches: Vec<(u64, u64)> = []
-    for i in jobs { for k in 0..(r.n + RANKED - 1) / RANKED { stretches.push((i, k * RANKED)) } }
+    for i in jobs { if cuts[i].len() == 0 { for k in 0..(r.n + RANKED - 1) / RANKED { stretches.push((i, k * RANKED)) } } }
     let ends: Vec<(i64, i64)> = std.tasks.par_map_dynamic<(u64, u64), (i64, i64)>(stretches, 1, |s: (u64, u64)| -> (i64, i64) {
         let c: view Col = r.cols[at[s.0]]
         let xs: [i64] = if bare[s.0].len() > 0 { bare[s.0] } else { c.vals }
@@ -145,7 +172,7 @@ priv fn rank_wide(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet
             hi = std.num.max(hi, ends[q].1)
         }
         let c: view Col = r.cols[at[i]]
-        for x in rankings(c, keys[i], lo, hi) {
+        for x in if cuts[i].len() > 0 { cuts[i].clone() } else { rankings(c, keys[i], lo, hi) } {
             if i >= outer { tail += x.bits }
             if x.bits == 0 { continue }
             how.push((i, x))
@@ -163,7 +190,7 @@ priv fn rank_wide(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parquet
         std.tasks.par_for_chunks_mut<u64>(mut words[w].vals.slice_mut(0, r.n), RANKED, |k: u64, mut out: [u64]| {
             for q in 0..parts[w].len() {
                 let (i, x) = how[parts[w][q]]
-                let c: view Col = r.cols[at[i]]
+                let c: view Col = if made[i].len() > 0 { made[i][0] } else { r.cols[at[i]] }
                 let xs: [i64] = if bare[i].len() > 0 { bare[i] } else { c.vals }
                 add_ranks(c, xs[k * RANKED..k * RANKED + out.len()], k * RANKED, x, if q == 0 { 0 } else { x.bits }, mut out)
             }
@@ -293,13 +320,13 @@ priv fn settle_words(words: Vec<Ranked>, l: Lead, mut all: Vec<u64>, tail: Optio
     Sorted { order: move order, marks: move marks }
 }
 
-/// A stretch's words by the range they are in, given where all ranges but the last end.
+/// A stretch's words by the range they are in, given where all ranges but the last end: by the lead or by the first word.
 @overflow(wrap)
-priv fn split_words(words: Vec<Ranked>, l: Lead, ends: Vec<u64>, from: u64, n: u64) -> Vec<Vec<u64>> {
+priv fn split_words(words: Vec<Ranked>, l: Lead, by_lead: bool, ends: Vec<u64>, from: u64, n: u64) -> Vec<Vec<u64>> {
     let all: Vec<u64> = Vec.filled<u64>(n, 0)
     lead_words(words, l, from, mut all.slice_mut(0, n))
     let of: Vec<u8> = Vec.filled<u8>(n, 0)
-    range_of(words[0].vals[from..from + n], ends, mut of.slice_mut(0, n))
+    range_of(if by_lead { all[0..n] } else { words[0].vals[from..from + n] }, ends, mut of.slice_mut(0, n))
     let counts: Vec<u64> = Vec.filled<u64>(ends.len() + 1, 0)
     for x in of { counts[x.to_u64()] = counts[x.to_u64()] + 1 }
     let out: Vec<Vec<u64>> = [Vec.with_capacity<u64>(c) for c in counts]
@@ -320,17 +347,20 @@ priv fn append_words(mut to: Vec<u64>, xs: [u64]) {
 
 /// Sorts rows by all their words, and level ones by their number.
 priv fn sort_level(words: Vec<Ranked>, mut rows: [u32]) {
-    std.slice.sort_by<u32>(mut rows) { (a: u32, b: u32) -> Ordering =>
-        let out: Ordering = a.cmp(b)
-        for w in words {
-            let o: Ordering = w.vals[a.to_u64()].cmp(w.vals[b.to_u64()])
-            if o != .Equal {
-                out = o
-                break
-            }
-        }
-        out
+    // Often they are all the same, and in order.
+    let k: u64 = 1
+    while k < rows.len() && compare_rows(words, rows[k - 1], rows[k]) != .Greater { k += 1 }
+    if k >= rows.len() { return }
+    std.slice.sort_by<u32>(mut rows) { (a: u32, b: u32) -> Ordering => compare_rows(words, a, b) }
+}
+
+@inline
+priv fn compare_rows(words: Vec<Ranked>, a: u32, b: u32) -> Ordering {
+    for w in words {
+        let o: Ordering = w.vals[a.to_u64()].cmp(w.vals[b.to_u64()])
+        if o != .Equal { return o }
     }
+    a.cmp(b)
 }
 
 /// The rows of `r` in order, after leaving out the first `offset` and at most `limit` of them. Equal
@@ -361,11 +391,19 @@ priv fn sort_marks(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parque
     if r.n < SPLIT_ROWS || workers <= 1 || keys.len() == 0 { return Sorted { order: sort_rows(r, keys, at, [], shared, names, std.u64.MAX, 0), marks: [] } }
     let (words, tail) = rank_wide(r, keys, at, shared, names, outer, workers)
     if words.len() == 0 { return Sorted { order: sort_words(words, r.n), marks: [] } }
+    let lead: Lead = lead_of(words, r.n)
+    // A first word with few bits may have few values, so the bits of the next one that rows are sorted by with it count too.
+    let by_lead: bool = lead.more > 0
     let sample: Vec<u64> = []
     let step: u64 = std.num.max(r.n / 8192, 1)
     let i: u64 = 0
     while i < r.n {
-        sample.push(words[0].vals[i])
+        if by_lead {
+            let one: Vec<u64> = [0]
+            lead_words(words, lead, i, mut one.slice_mut(0, 1))
+            // All rows with the same lead are in one range.
+            sample.push(one[0] | low_mask(lead.low))
+        } else { sample.push(words[0].vals[i]) }
         i += step
     }
     sample.sort()
@@ -375,9 +413,8 @@ priv fn sort_marks(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<parque
         let to: u64 = sample[k * sample.len() / ranges]
         if ends.len() == 0 || to > ends[ends.len() - 1] { ends.push(to) }
     }
-    let lead: Lead = lead_of(words, r.n)
     let stretches: Vec<u64> = [k * RANKED for k in 0..(r.n + RANKED - 1) / RANKED]
-    let split: Vec<Vec<Vec<u64>>> = std.tasks.par_map_dynamic<u64, Vec<Vec<u64>>>(stretches, 1, |from: u64| -> Vec<Vec<u64>> { split_words(words, lead, ends, from, std.num.min(RANKED, r.n - from)) })
+    let split: Vec<Vec<Vec<u64>>> = std.tasks.par_map_dynamic<u64, Vec<Vec<u64>>>(stretches, 1, |from: u64| -> Vec<Vec<u64>> { split_words(words, lead, by_lead, ends, from, std.num.min(RANKED, r.n - from)) })
     let jobs: Vec<u64> = [k for k in 0..ends.len() + 1]
     let done: Vec<Sorted> = std.tasks.par_map_dynamic<u64, Sorted>(jobs, 1, |k: u64| -> Sorted {
         let n: u64 = 0
@@ -469,7 +506,7 @@ priv fn Worker.set_text_bar(mut w: Worker, k: SortKey, col: u64, shared: Vec<par
 
 /// Whether text `a` comes before `b`.
 @inline
-priv fn ahead(k: SortKey, a: [u8], b: [u8]) -> bool { std.slice.cmp<u8>(a, b) == (if k.descending { Ordering.Greater } else { Ordering.Less }) }
+priv fn ahead(k: SortKey, a: [u8], b: [u8]) -> bool { parquet.compare_texts(a, b) == (if k.descending { Ordering.Greater } else { Ordering.Less }) }
 
 /// The text that comes last among the rows of `c`, if every row past it can be turned away.
 priv fn last_text(c: Col, k: SortKey, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: Names) -> Option<Vec<u8>> {
@@ -508,7 +545,7 @@ pub fn Worker.pass_text_bar(mut w: Worker, cx: Context, n: u64) -> u64 {
             let id: u64 = r.vals[i].to_u64()
             if id < lasting && (past[id / 64] >> (id % 64)) & 1 != 0 { false } else {
                 let s: [u8] = string_of(w.own, cx.dicts, [], names, r.vals[i])
-                let passes: bool = ahead(k, s, bar) || (level && std.slice.cmp<u8>(s, bar) == .Equal)
+                let passes: bool = ahead(k, s, bar) || (level && parquet.compare_texts(s, bar) == .Equal)
                 if !passes && id < lasting { past[id / 64] = past[id / 64] | (1u64 << (id % 64)) }
                 passes
             }
