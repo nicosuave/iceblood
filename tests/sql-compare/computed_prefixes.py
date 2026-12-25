@@ -33,7 +33,22 @@ def text(depth=0):
         f"case when i % 2 = 0 then {c} else r end"])
 
 
+def heads():
+    """Several prefixes or ranges of a stored column, which are looked for in its pages."""
+    c = rnd.choice(["u", "u", "url", "r"])
+    part = lambda: rnd.choice(["", "a", "b", "0", "9", "aé", "é", "\x01", "f7"]) + rnd.choice(["", "", "1", "e", "é1", "c4", "0a9"])
+    parts = [part() for _ in range(rnd.randint(2, 7))]
+    size = rnd.randint(1, 3)
+    return rnd.choice([
+        f"substr({c}, 1, {size}) in ({', '.join(repr(p[:size]) for p in parts)})",
+        "(" + " or ".join(f"{c} like '{p}%'" for p in parts) + ")",
+        "(" + " or ".join(f"({c} >= '{min(p, q)}' and {c} < '{max(p, q)}')" for p, q in zip(parts, parts[1:])) + ")",
+        "(" + " or ".join(f"{c} >= '{p}'" if i else f"{c} < '{p}'" for i, p in enumerate(parts[:2])) + ")"]), rnd.choice([c, "r"])
+
+
 def condition():
+    if rnd.random() < 0.3:
+        return heads()
     t = text()
     part = rnd.choice(["a", "aé", "é", "name 1", "NAME 1", "https", "https://ex.c", "5", "ex", "Name 199", "zz", "", "-7", "?", "e", "%", "_", "?q=5"])
     within = rnd.choice([t, t, "url", "u", "r"])
