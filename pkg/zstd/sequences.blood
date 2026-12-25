@@ -1,0 +1,606 @@
+/// The sequences of a block: literals and matches, whose lengths and offsets come from three interleaved state machines (RFC 8878,
+/// 3.1.1.4).
+namespace zstd
+
+/// 64-bit backward bitstream reader (RFC 8878 §4.2.1): `bits` holds `stream[ptr..ptr+8]`
+/// (or zero-padded low bytes when `stream.len < 8`), and `bc` counts bits consumed from the MSB
+/// (`0..=64`). Remaining bits equal `(ptr << 3) + (64 - bc)`.
+@derive(Copy)
+priv struct RevBits { priv bits: u64, priv ptr: u64, priv bc: u64 }
+
+priv fn rev_init(stream: [u8]) -> RevBits fails { Error } {
+    let n: u64 = stream.len
+    if n == 0 { fail Error.Truncated }
+    let last: u64 = stream[n - 1].to_u64()
+    if last == 0 { fail Error.Corrupt }
+    let pad: u64 = last.leading_zeros() - 55u64
+    if n >= 8 {
+        let p: u64 = n - 8
+        RevBits { bits: std.bytes.load_u64_le(stream, p), ptr: p, bc: pad }
+    } else {
+        let w: u64 = 0
+        for i in 0..n { w = w | (stream[i].to_u64() << (i * 8)) }
+        RevBits { bits: w, ptr: 0, bc: (8u64 - n) * 8u64 + pad }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn rev_reload_safe(stream: [u8], mut br: RevBits) {
+    let skip: u64 = br.bc >> 3
+    if br.ptr >= skip {
+        br.ptr = br.ptr - skip
+        br.bc = br.bc & 7u64
+        br.bits = std.bytes.load_u64_le(stream, br.ptr)
+    } else if br.ptr > 0 {
+        br.bc = br.bc - (br.ptr << 3)
+        br.ptr = 0
+        br.bits = std.bytes.load_u64_le(stream, 0)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn rev_peek(bits: u64, bc: u64, n: u64) -> u64 {
+    ((bits << (bc & 63u64)) >> 1u64) >> ((63u64 - n) & 63u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn rev_read_checked(stream: [u8], mut br: RevBits, n: u64) -> u64 fails { Error } {
+    if br.bc > 64u64 || 64u64 - br.bc < n {
+        rev_reload_safe(stream, mut br)
+        if br.bc > 64u64 || n > 64u64 - br.bc { fail Error.Corrupt }
+    }
+    let val: u64 = rev_peek(br.bits, br.bc, n)
+    br.bc = br.bc + n
+    val
+}
+
+/// Where the sequences of a block have got to.
+priv struct Run {
+    /// How many are done, and the states of the three codes.
+    i: u64, ls: u64, os: u64, ms: u64,
+    /// The place in the stream, which is read backwards, and how many of the 64 bits there are used.
+    ptr: u64, bc: u64,
+    /// How far the literals and the output are.
+    cursor: u64, pos: u64,
+    /// The last three offsets.
+    r0: u64, r1: u64, r2: u64,
+}
+
+/// Copies of 64 bytes and more overwrite up to so many bytes past their end.
+priv const SLACK: u64 = 128
+
+/// Runs `count` sequences of a block, `end` being the furthest it may write. `lits` are its `lit_len` literals and at least 32
+/// bytes more.
+priv fn run_sequences(stream: [u8], lits: [u8], lit_len: u64, tbl: [u64], count: u64, end: u64, window: u64, logs: (u64, u64, u64), mut st: Run, mut dst: [u8]) fails { Error } {
+    let br: RevBits = rev_init(stream)?
+    st.ls = rev_read_checked(stream, mut br, logs.0)?
+    st.os = rev_read_checked(stream, mut br, logs.1)?
+    st.ms = rev_read_checked(stream, mut br, logs.2)?
+    st.ptr = br.ptr - std.num.min(br.bc >> 3, br.ptr)
+    st.bc = br.bc - (br.ptr - st.ptr) * 8
+    if count > 1 && dst.len() > SLACK && end >= 48 && lits.len() >= 47 {
+        let most: u64 = std.num.min(end - 48, dst.len() - SLACK)
+        // Within the first `window` bytes, an offset that the output has is in the window too.
+        let often: u64 = repeats(tbl, logs.1)
+        if stream.len() >= 16 && !run_some(often, stream, lits, tbl, count - 1, most, end > window, window, mut st, mut dst) { fail .Corrupt }
+        if st.i < count - 1 && st.ptr <= 8 {
+            // The first bytes of the stream, which come last. They can stand for many sequences where one takes a few bits. With
+            // zeros before them, what reads too far finds those, which the count of the bits left shows.
+            let head: [u8; 40] = [0u8; 40]
+            for i in 0..std.num.min(stream.len(), 16) { head[16 + i] = stream[i] }
+            st.ptr += 16 - (st.bc >> 3)
+            st.bc &= 7
+            let good: bool = run_some(often, head, lits, tbl, count - 1, most, end > window, window, mut st, mut dst)
+            let left: u64 = (st.ptr + 8) * 8 - st.bc
+            if !good || left < 128 { fail .Corrupt }
+            left -= 128
+            st.ptr = if left > 64 { (left - 57) / 8 } else { 0 }
+            st.bc = (st.ptr + 8) * 8 - left
+        }
+    }
+    run_careful(stream, lits, lit_len, tbl, count, end, window, mut st, mut dst)?
+}
+
+/// How often an offset is one of the last three. A branch on that costs nothing where nearly all are or nearly none, and is a guess
+/// for the processor in between.
+trait Often {
+    fn mixed() -> bool;
+    /// Whether to look for numbers of 8 bytes that repeat.
+    fn mostly() -> bool;
+}
+
+@derive(Copy)
+struct Rarely {}
+@derive(Copy)
+struct Mixed {}
+@derive(Copy)
+struct Mostly {}
+
+impl Often for Rarely {
+    @inline fn mixed() -> bool { false }
+    @inline fn mostly() -> bool { false }
+}
+
+impl Often for Mixed {
+    @inline fn mixed() -> bool { true }
+    @inline fn mostly() -> bool { false }
+}
+
+impl Often for Mostly {
+    @inline fn mixed() -> bool { false }
+    @inline fn mostly() -> bool { true }
+}
+
+/// Whether offsets have to be held against the window.
+trait Reach { fn checked() -> bool; }
+
+@derive(Copy)
+struct Near {}
+@derive(Copy)
+struct Far {}
+
+impl Reach for Near { @inline fn checked() -> bool { false } }
+impl Reach for Far { @inline fn checked() -> bool { true } }
+
+/// How many of 8 offsets are one of the last three, by the share of the states that `tbl` gives those.
+@overflow(wrap)
+priv fn repeats(tbl: [u64], log: u64) -> u64 {
+    let size: u64 = 1u64 << (log & 15)
+    if size > 256 || tbl.len() < SEQ_TABLES_LEN { return 4 }
+    let n: u64 = 0
+    for i in 0..size { n += tbl[SEQ_OF_OFF + i] >> 63 }
+    (n * 8 + size - 1) / size
+}
+
+priv fn run_some(often: u64, stream: [u8], lits: [u8], tbl: [u64], count: u64, most: u64, far: bool, window: u64, mut st: Run, mut dst: [u8]) -> bool {
+    if far { run_kind<Far>(often, stream, lits, tbl, count, most, window, mut st, mut dst) } else { run_kind<Near>(often, stream, lits, tbl, count, most, window, mut st, mut dst) }
+}
+
+/// [[run_fast]] for `often` of 8 offsets being one of the last three.
+priv fn run_kind<R: Reach>(often: u64, stream: [u8], lits: [u8], tbl: [u64], count: u64, most: u64, window: u64, mut st: Run, mut dst: [u8]) -> bool {
+    if often < 2 { return run_fast<Rarely, R>(stream, lits, tbl, count, most, window, mut st, mut dst) }
+    if often > 7 { return run_fast<Mostly, R>(stream, lits, tbl, count, most, window, mut st, mut dst) }
+    run_fast<Mixed, R>(stream, lits, tbl, count, most, window, mut st, mut dst)
+}
+
+/// The sequences that [[run_fast]] left: the last one, those near the end of the output or of the stream, and all of a short stream.
+/// Each length is checked, and nothing is written past its end.
+@overflow(wrap)
+priv fn run_careful(stream: [u8], lits: [u8], lit_len: u64, tbl: [u64], count: u64, end: u64, window: u64, mut st: Run, mut dst: [u8]) fails { Error } {
+    if tbl.len() < SEQ_TABLES_LEN || end > dst.len() || lit_len > lits.len() { fail .Corrupt }
+    let br = RevBits { bits: 0, ptr: st.ptr, bc: st.bc }
+    if stream.len() >= 8 { br.bits = std.bytes.load_u64_le(stream, st.ptr) } else { for i in 0..stream.len() { br.bits = br.bits | (stream[i].to_u64() << (i * 8)) } }
+    while st.i < count {
+        let le: u64 = tbl[st.ls & 511]
+        let me: u64 = tbl[SEQ_ML_OFF + (st.ms & 511)]
+        let oe: u64 = tbl[SEQ_OF_OFF + (st.os & 255)]
+        let off: u64 = (oe & 0xffff_ffff) + rev_read_checked(stream, mut br, (oe >> 32) & 31)?
+        let ml: u64 = (me & 0xffff_ffff) + rev_read_checked(stream, mut br, (me >> 32) & 31)?
+        let ll: u64 = (le & 0xffff_ffff) + rev_read_checked(stream, mut br, (le >> 32) & 31)?
+        if st.pos > end || st.cursor > lit_len || ll > lit_len - st.cursor || ll > end - st.pos || ml > end - st.pos - ll { fail .Corrupt }
+        copy_literals(lits, st.cursor, ll, mut dst, st.pos)
+        st.cursor += ll
+        st.pos += ll
+        let d: u64 = st.offset(oe, off, ll)
+        if d == 0 || d > st.pos || d > window { fail .Corrupt }
+        copy_within_bytes(mut dst, st.pos, st.pos - d, ml)
+        st.pos += ml
+        st.i += 1
+        if st.i < count {
+            st.ls = ((le >> 48) & 511) + rev_read_checked(stream, mut br, (le >> 40) & 15)?
+            st.ms = ((me >> 48) & 511) + rev_read_checked(stream, mut br, (me >> 40) & 15)?
+            st.os = ((oe >> 48) & 255) + rev_read_checked(stream, mut br, (oe >> 40) & 15)?
+        }
+    }
+    if br.ptr != 0 || br.bc != 64 { fail .Corrupt }
+}
+
+/// The offset that entry `oe` and its extra bits, together `off`, stand for after `ll` literals.
+@inline
+@overflow(wrap)
+priv fn Run.offset(mut st: Run, oe: u64, off: u64, ll: u64) -> u64 {
+    // Whether an offset is one of the last three is as good as random in columns of numbers, so no branch asks for it.
+    let again: u64 = 0u64 - (oe >> 63)
+    let key: u64 = ((off + (if ll == 0 { 1u64 } else { 0u64 })) & again) | (5u64 & (again ^ std.u64.MAX))
+    let d3: u64 = if key == 3 { st.r2 } else { off }
+    let d4: u64 = if key == 4 { st.r0 - 1 } else { d3 }
+    let d2: u64 = if key == 2 { st.r1 } else { d4 }
+    let d: u64 = if key == 1 { st.r0 } else { d2 }
+    st.r2 = if key <= 2 { st.r2 } else { st.r1 }
+    st.r1 = if key == 1 { st.r1 } else { st.r0 }
+    st.r0 = d
+    d
+}
+
+/// Copies `n` literals and nothing past them.
+@inline
+@overflow(wrap)
+priv fn copy_literals(lits: [u8], from: u64, n: u64, mut dst: [u8], to: u64) {
+    if from > lits.len() || n > lits.len() - from || to > dst.len() || n > dst.len() - to { return }
+    let k: u64 = 0
+    while k + 8 <= n {
+        std.bytes.store_u64_le_slice(mut dst, to + k, std.bytes.load_u64_le(lits, from + k))
+        k += 8
+    }
+    while k < n {
+        dst[to + k] = lits[from + k]
+        k += 1
+    }
+}
+
+/// The offset for `off_value`, 1 to 3, which stands for one of the last three.
+@inline
+@overflow(wrap)
+priv fn resolve_rep_cmov(off_value: u64, ll: u64, mut r0: u64, mut r1: u64, mut r2: u64) -> u64 {
+    let ll_z: u64 = if ll == 0u64 { 1u64 } else { 0u64 }
+    let code: u64 = off_value + ll_z
+    let r0_m1: u64 = r0 - 1u64
+    let d12: u64 = if code == 1u64 { r0 } else if code == 2u64 { r1 } else { 0u64 }
+    let d34: u64 = if code == 3u64 { r2 } else { r0_m1 }
+    let le2: bool = code <= 2u64
+    let distance: u64 = if le2 { d12 } else { d34 }
+    let nr2: u64 = if le2 { r2 } else { r1 }
+    let nr1: u64 = if code == 1u64 { r1 } else { r0 }
+    r2 = nr2
+    r1 = nr1
+    r0 = distance
+    distance
+}
+
+/// Runs sequences while each has room for wide copies past its end, and returns whether all were valid. What is left is for
+/// [[run_careful]].
+@overflow(wrap)
+priv fn run_fast<O: Often, R: Reach>(
+    stream: [u8], lits: [u8], tbl: [u64],
+    fast_limit: u64, dlim_in: u64, window: u64,
+    mut st: Run, mut dst: [u8],
+) -> bool {
+    let dlen: u64 = dst.len()
+    if dlen < 128u64 || dlen.to_i64() < 128i64 || dlen > (1u64 << 60u64) || stream.len() < 16u64 || stream.len() > (1u64 << 60u64) || lits.len() < 47u64 || lits.len() > (1u64 << 60u64) || tbl.len() < SEQ_TABLES_LEN || dlim_in > dlen - 128u64 { return true }
+    let dlim64: u64 = if dlim_in < dlen - 128u64 { dlim_in } else { dlen - 128u64 }
+    let slim: u64 = stream.len() - 8u64; let llim: u64 = lits.len() - 47u64
+    let dcap64: u64 = dlen - 64u64
+    let ptr: u64 = st.ptr; let bc: u64 = st.bc
+    let rem: u64 = fast_limit - st.i; let cursor: u64 = st.cursor; let pos: u64 = st.pos
+    let ls: u64 = st.ls; let os: u64 = st.os; let ms: u64 = st.ms
+    if st.i >= fast_limit || ptr < 9u64 || ptr > slim || cursor > llim || pos > dlim64 { return true }
+    let r0: u64 = st.r0; let r1: u64 = st.r1; let r2: u64 = st.r2
+    loop {
+        // Dominating guard proves stream/lits/dst headroom (match_pos <= dlen - 113, s0 <= dlen - 114) without a batch counter.
+        if ptr < 9u64 || ptr > slim || cursor > llim || pos > dlim64 { break }
+        if O.mostly() && r0 == 8u64 && pos >= 8u64 {
+            // Numbers of 8 bytes that repeat. The 8 bytes before `pos` stay in a register: they come from several stores that are
+            // still under way, and a load would wait for those.
+            let last: u64 = std.bytes.load_u64_le(dst, pos - 8u64)
+            loop {
+                let le: u64 = tbl[ls & 511u64]
+                let me: u64 = tbl[SEQ_ML_OFF + (ms & 511u64)]
+                let oe: u64 = tbl[SEQ_OF_OFF + (os & 255u64)]
+                let ll: u64 = le & 15u64
+                let m_eb: u64 = (me >> 32u64) & 31u64
+                // The last offset again, up to 8 literals and at most 66 bytes of a match.
+                if le.to_i64() < 0i64 || m_eb > 3u64 || oe.to_i64() >= 0i64 || (oe >> 32u64) & 31u64 != 0u64 || ll == 0u64 || ll > 8u64 { break }
+                let bits: u64 = std.bytes.load_u64_le(stream, ptr)
+                let lit: u64 = std.bytes.load_u64_le(lits, cursor)
+                std.bytes.store_u64_le_slice(mut dst, pos, lit)
+                last = ((last >> 8u64) >> ((ll * 8u64 - 8u64) & 63u64)) | (lit << ((64u64 - ll * 8u64) & 63u64))
+                cursor = cursor + ll
+                pos = pos + ll
+                let rb1: u64 = 0u64 - (bc + m_eb)
+                let ml: u64 = (me & 0xffff_ffffu64) + ((bits >> (rb1 & 63u64)) & ((1u64 << m_eb) - 1u64))
+                // Only moved, never computed with, so any bits will do.
+                let four: simd<f64, 4> = std.simd.f64x4.splat(std.f64.from_bits(last))
+                std.simd.f64x4.store(four, mut dst, pos)
+                std.simd.f64x4.store(four, mut dst, pos + 32u64)
+                std.simd.f64x4.store(four, mut dst, pos + 64u64)
+                last = (last >> ((ml * 8u64) & 63u64)) | (last << ((0u64 - ml * 8u64) & 63u64))
+                let l_nb: u64 = (le >> 40u64) & 15u64; let m_nb: u64 = (me >> 40u64) & 15u64; let o_nb: u64 = (oe >> 40u64) & 15u64
+                let rb4: u64 = rb1 - l_nb; let rb5: u64 = rb4 - m_nb; let rb6: u64 = rb5 - o_nb
+                ls = (le >> 48u64) + ((bits >> (rb4 & 63u64)) & ((1u64 << l_nb) - 1u64))
+                ms = ((me >> 48u64) & 511u64) + ((bits >> (rb5 & 63u64)) & ((1u64 << m_nb) - 1u64))
+                os = ((oe >> 48u64) & 255u64) + ((bits >> (rb6 & 63u64)) & ((1u64 << o_nb) - 1u64))
+                let bc6: u64 = 0u64 - rb6
+                ptr = ptr - (bc6 >> 3u64); bc = bc6 & 7u64
+                pos = pos + ml; rem = rem - 1u64
+                if rem == 0u64 || ptr < 9u64 || ptr > slim || cursor > llim || pos > dlim64 { break }
+            }
+            if rem == 0u64 || ptr < 9u64 || ptr > slim || cursor > llim || pos > dlim64 { break }
+        }
+        let le: u64 = tbl[ls & 511u64]
+        let me: u64 = tbl[SEQ_ML_OFF + (ms & 511u64)]
+        if (le | me).to_i64() >= 0i64 {
+            let oe: u64 = tbl[SEQ_OF_OFF + (os & 255u64)]
+            let bits: u64 = std.bytes.load_u64_le(stream, ptr)
+            std.simd.u8x16.store(std.simd.u8x16.load(lits, cursor), mut dst, pos)
+            let ll: u64 = le & 15u64; let ml: u64 = me & 63u64
+            let match_pos: u64 = pos + ll
+            cursor = cursor + ll
+            let o_eb: u64 = (oe >> 32u64) & 31u64
+            let rb1: u64 = 0u64 - (bc + o_eb)
+            let off_v: u64 = (oe & 0xffff_ffffu64) + ((bits >> (rb1 & 63u64)) & ((1u64 << o_eb) - 1u64))
+            let distance: u64 = if O.mixed() {
+                // The key is 1 to 4 for an offset from the last three, and 5 for a new one.
+                let old: u64 = 0u64 - (oe >> 63u64)
+                let key: u64 = ((off_v + (if ll == 0u64 { 1u64 } else { 0u64 })) & old) | (5u64 & (old ^ std.u64.MAX))
+                let d3: u64 = if key == 3u64 { r2 } else { off_v }
+                let d4: u64 = if key == 4u64 { r0 - 1u64 } else { d3 }
+                let d2: u64 = if key == 2u64 { r1 } else { d4 }
+                let d: u64 = if key == 1u64 { r0 } else { d2 }
+                r2 = if key <= 2u64 { r2 } else { r1 }
+                r1 = if key == 1u64 { r1 } else { r0 }
+                r0 = d
+                d
+            } else if oe.to_i64() >= 0i64 {
+                r2 = r1; r1 = r0; r0 = off_v; off_v
+            } else {
+                resolve_rep_cmov(off_v, ll, mut r0, mut r1, mut r2)
+            }
+            if distance == 0u64 || (R.checked() && distance > window) || distance > match_pos { return false }
+            let s0: u64 = match_pos - distance
+            if distance >= 32u64 {
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, s0), mut dst, match_pos)
+            } else if distance >= 16u64 {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, s0), mut dst, match_pos)
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 16u64), mut dst, match_pos + 16u64)
+            } else {
+                let row: u64 = (distance & 15u64) << 4u64
+                let v0: simd<u8, 16> = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, s0), std.simd.u8x16.load(OVERLAP_IDX0, row))
+                std.simd.u8x16.store(v0, mut dst, match_pos)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(v0, std.simd.u8x16.load(OVERLAP_STEP16, row)), mut dst, match_pos + 16u64)
+            }
+            let l_nb: u64 = (le >> 40u64) & 15u64; let m_nb: u64 = (me >> 40u64) & 15u64; let o_nb: u64 = (oe >> 40u64) & 15u64
+            let rb4: u64 = rb1 - l_nb; let rb5: u64 = rb4 - m_nb; let rb6: u64 = rb5 - o_nb
+            ls = (le >> 48u64) + ((bits >> (rb4 & 63u64)) & ((1u64 << l_nb) - 1u64))
+            ms = (me >> 48u64) + ((bits >> (rb5 & 63u64)) & ((1u64 << m_nb) - 1u64))
+            os = (oe >> 48u64) + ((bits >> (rb6 & 63u64)) & ((1u64 << o_nb) - 1u64))
+            let bc6: u64 = 0u64 - rb6
+            ptr = ptr - (bc6 >> 3u64); bc = bc6 & 7u64
+            pos = match_pos + ml; rem = rem - 1u64
+            if rem == 0u64 { break }
+            continue
+        }
+        let bits: u64 = std.bytes.load_u64_le(stream, ptr)
+        let oe: u64 = tbl[SEQ_OF_OFF + (os & 255u64)]
+        let o_eb: u64 = (oe >> 32u64) & 31u64
+        let m_eb: u64 = (me >> 32u64) & 31u64; let l_eb: u64 = (le >> 32u64) & 31u64
+        let bc1: u64 = bc + o_eb; let bc2: u64 = bc1 + m_eb
+        let off_v: u64 = (oe & 0xffff_ffffu64) + ((bits >> ((64u64 - bc1) & 63u64)) & ((1u64 << o_eb) - 1u64))
+        let ml: u64 = (me & 0xffff_ffffu64) + ((bits >> ((64u64 - bc2) & 63u64)) & ((1u64 << m_eb) - 1u64))
+        let p_cur: u64 = ptr; let bits_cur: u64 = bits; let bc_m: u64 = bc2
+        if bc2 + l_eb > 37u64 {
+            p_cur = ptr - (bc2 >> 3u64); bc_m = bc2 & 7u64
+            if p_cur < 8u64 || p_cur > slim { break }
+            bits_cur = std.bytes.load_u64_le(stream, p_cur)
+        }
+        let bc3: u64 = bc_m + l_eb
+        let ll: u64 = (le & 0xffff_ffffu64) + ((bits_cur >> ((64u64 - bc3) & 63u64)) & ((1u64 << l_eb) - 1u64))
+        let room_out: u64 = dlim64 - pos
+        if ll > llim - cursor || ll > room_out || ml > room_out - ll { break }
+        let match_pos: u64 = pos + ll
+        if match_pos > dcap64 { break }
+        let distance: u64 = if oe.to_i64() >= 0i64 {
+            r2 = r1; r1 = r0; r0 = off_v; off_v
+        } else if o_eb == 0u64 {
+            if ll == 0u64 { let d: u64 = r1; r1 = r0; r0 = d; d } else { r0 }
+        } else {
+            let c: u64 = off_v + (if ll == 0u64 { 1u64 } else { 0u64 })
+            let d: u64 = if c == 2u64 { r1 } else if c == 3u64 { r2 } else { r0 - 1u64 }
+            if c >= 3u64 { r2 = r1 }
+            r1 = r0; r0 = d
+            d
+        }
+        if distance == 0u64 || (R.checked() && distance > window) || distance > match_pos { return false }
+        let s0: u64 = match_pos - distance
+        if match_pos > dcap64 || s0 > dcap64 { break }
+        let l_nb: u64 = (le >> 40u64) & 15u64; let m_nb: u64 = (me >> 40u64) & 15u64; let o_nb: u64 = (oe >> 40u64) & 15u64
+        let bc4: u64 = bc3 + l_nb; let bc5: u64 = bc4 + m_nb; let bc6: u64 = bc5 + o_nb
+        ls = ((le >> 48u64) & 511u64) + ((bits_cur >> ((64u64 - bc4) & 63u64)) & ((1u64 << l_nb) - 1u64))
+        ms = ((me >> 48u64) & 511u64) + ((bits_cur >> ((64u64 - bc5) & 63u64)) & ((1u64 << m_nb) - 1u64))
+        os = ((oe >> 48u64) & 255u64) + ((bits_cur >> ((64u64 - bc6) & 63u64)) & ((1u64 << o_nb) - 1u64))
+        ptr = p_cur - (bc6 >> 3u64); bc = bc6 & 7u64
+        if ll <= 64u64 && pos <= dcap64 && cursor <= llim {
+            std.simd.u8x32.store(std.simd.u8x32.load(lits, cursor), mut dst, pos)
+            if ll > 32u64 && cursor + 32u64 <= lits.len - 32u64 {
+                std.simd.u8x32.store(std.simd.u8x32.load(lits, cursor + 32u64), mut dst, pos + 32u64)
+            }
+        } else {
+            copy_lits_cold(lits, cursor, ll, mut dst[0..dlen], pos)
+        }
+        if ml <= 128u64 && distance >= 32u64 && match_pos <= dlen - 128u64 && s0 <= dlen - 128u64 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, s0), mut dst, match_pos)
+            if ml > 32u64 {
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 32u64), mut dst, match_pos + 32u64)
+                if ml > 64u64 {
+                    std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 64u64), mut dst, match_pos + 64u64)
+                    if ml > 96u64 {
+                        std.simd.u8x32.store(std.simd.u8x32.load(dst, s0 + 96u64), mut dst, match_pos + 96u64)
+                    }
+                }
+            }
+        } else if ml <= 64u64 && distance >= 16u64 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, s0), mut dst, match_pos)
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 16u64), mut dst, match_pos + 16u64)
+            if ml > 32u64 {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 32u64), mut dst, match_pos + 32u64)
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, s0 + 48u64), mut dst, match_pos + 48u64)
+            }
+        } else {
+            copy_match_cold(mut dst[0..dlen], match_pos, s0, distance, ml)
+        }
+        cursor = cursor + ll; pos = match_pos + ml; rem = rem - 1u64
+        if rem == 0u64 { break }
+    }
+    st.i = fast_limit - rem; st.ls = ls; st.os = os & 255u64; st.ms = ms
+    st.ptr = ptr; st.bc = bc; st.cursor = cursor; st.pos = pos
+    st.r0 = r0; st.r1 = r1; st.r2 = r2
+    true
+}
+
+/// Out-of-line literal copy for `ll > 64` inside the non-wrapping long branch.
+@cold
+@overflow(wrap)
+priv fn copy_lits_cold(lits: [u8], cursor: u64, ll: u64, mut dst: [u8], pos: u64) {
+    let llen: u64 = lits.len
+    let dlen: u64 = dst.len
+    if llen < 47u64 || cursor > llen - 47u64 || dlen < 32u64 || pos > dlen - 32u64 { return }
+    let llim32: u64 = llen - 47u64
+    let dcap32: u64 = dlen - 32u64
+    let dcap16: u64 = dlen - 16u64
+    let lc: u64 = 0u64
+    while lc < ll {
+        let clc: u64 = cursor + lc
+        let plc: u64 = pos + lc
+        if clc > llim32 || plc > dcap32 { break }
+        std.simd.u8x32.store(std.simd.u8x32.load(lits, clc), mut dst, plc)
+        lc = lc + 32u64
+    }
+    while lc < ll {
+        let clc: u64 = cursor + lc
+        let plc: u64 = pos + lc
+        if clc > llen - 16u64 || plc > dcap16 { break }
+        std.simd.u8x16.store(std.simd.u8x16.load(lits, clc), mut dst, plc)
+        lc = lc + 16u64
+    }
+}
+
+/// Out-of-line match copy for `ml > 64` or `distance < 16` inside the non-wrapping long branch.
+/// Preconditions (enforced as no-op returns for standalone callers): `dst.len >= 128`,
+/// `s0 < match_pos`, `match_pos - s0 == distance`, and `end_d = match_pos + ml <= dst.len - 16`.
+@cold
+@overflow(wrap)
+priv fn copy_match_cold(mut dst: [u8], match_pos: u64, s0: u64, distance: u64, ml: u64) {
+    let dlen: u64 = dst.len
+    if dlen < 128u64 || match_pos > dlen - 64u64 || s0 >= match_pos || distance == 0u64
+        || match_pos - s0 != distance || ml == 0u64 { return }
+    let dcap128: u64 = dlen - 128u64
+    let dcap64: u64 = dlen - 64u64
+    let dcap32: u64 = dlen - 32u64
+    let dcap16: u64 = dlen - 16u64
+    let sm: u64 = s0
+    let dm: u64 = match_pos
+    let end_d: u64 = match_pos + ml
+    if end_d < match_pos || end_d > dlen - 16u64 { return }
+    if distance >= 128u64 {
+        while dm < end_d && dm <= dcap128 && sm <= dcap128 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(dst, sm)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(dst, sm + 32u64)
+            let v2: simd<u8, 32> = std.simd.u8x32.load(dst, sm + 64u64)
+            let v3: simd<u8, 32> = std.simd.u8x32.load(dst, sm + 96u64)
+            std.simd.u8x32.store(v0, mut dst, dm)
+            std.simd.u8x32.store(v1, mut dst, dm + 32u64)
+            std.simd.u8x32.store(v2, mut dst, dm + 64u64)
+            std.simd.u8x32.store(v3, mut dst, dm + 96u64)
+            sm = sm + 128u64
+            dm = dm + 128u64
+        }
+        while dm < end_d && dm <= dcap32 && sm <= dcap32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, sm), mut dst, dm)
+            sm = sm + 32u64
+            dm = dm + 32u64
+        }
+        if dm < end_d && dm <= dcap16 && sm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, sm), mut dst, dm)
+        }
+    } else if distance >= 64u64 {
+        while dm < end_d && dm <= dcap64 && sm <= dcap64 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(dst, sm)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(dst, sm + 32u64)
+            std.simd.u8x32.store(v0, mut dst, dm)
+            std.simd.u8x32.store(v1, mut dst, dm + 32u64)
+            sm = sm + 64u64
+            dm = dm + 64u64
+        }
+        while dm < end_d && dm <= dcap32 && sm <= dcap32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, sm), mut dst, dm)
+            sm = sm + 32u64
+            dm = dm + 32u64
+        }
+        if dm < end_d && dm <= dcap16 && sm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, sm), mut dst, dm)
+        }
+    } else if distance >= 32u64 {
+        while dm < end_d && dm <= dcap32 && sm <= dcap32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, sm), mut dst, dm)
+            sm = sm + 32u64
+            dm = dm + 32u64
+        }
+        if dm < end_d && dm <= dcap16 && sm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, sm), mut dst, dm)
+        }
+    } else if distance >= 16u64 {
+        while dm < end_d && dm <= dcap16 && sm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, sm), mut dst, dm)
+            sm = sm + 16u64
+            dm = dm + 16u64
+        }
+    } else if distance == 1u64 {
+        let v32: simd<u8, 32> = std.simd.u8x32.splat(dst[s0])
+        while dm < end_d && dm <= dcap32 {
+            std.simd.u8x32.store(v32, mut dst, dm)
+            dm = dm + 32u64
+        }
+        if dm < end_d && dm <= dcap16 {
+            std.simd.u8x16.store(std.simd.u8x16.splat(dst[s0]), mut dst, dm)
+        }
+    } else {
+        let row: u64 = (distance & 15u64) << 4u64
+        let v: simd<u8, 16> = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, s0), std.simd.u8x16.load(OVERLAP_IDX0, row))
+        std.simd.u8x16.store(v, mut dst, dm)
+        dm = dm + 16u64
+        if dm < end_d {
+            if distance == 2u64 || distance == 4u64 || distance == 8u64 {
+                while dm < end_d && dm <= dcap32 {
+                    std.simd.u8x16.store(v, mut dst, dm)
+                    std.simd.u8x16.store(v, mut dst, dm + 16u64)
+                    dm = dm + 32u64
+                }
+                if dm < end_d && dm <= dcap16 { std.simd.u8x16.store(v, mut dst, dm) }
+            } else {
+                let step: simd<u8, 16> = std.simd.u8x16.load(OVERLAP_STEP16, row)
+                while dm < end_d && dm <= dcap16 {
+                    v = std.simd.u8x16.swizzle(v, step)
+                    std.simd.u8x16.store(v, mut dst, dm)
+                    dm = dm + 16u64
+                }
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_within_bytes(mut dst: [u8], pos: u64, from: u64, len: u64) {
+    if pos > dst.len() || len > dst.len() - pos || from > dst.len() || len > dst.len() - from { return }
+    let k: u64 = 0
+    if pos > from && pos - from >= 8 && len >= 8 {
+        let lim = len - 8
+        while k <= lim {
+            let word = std.bytes.load_u64_le(dst, from + k)
+            std.bytes.store_u64_le_slice(mut dst, pos + k, word)
+            k += 8
+        }
+    }
+    while k < len {
+        dst[pos + k] = dst[from + k]
+        k += 1
+    }
+}
+
+/// For each distance 1..15, repeat the match seed across a vector. The next
+/// vector starts 16 bytes later in the same period. Row zero is unused.
+priv fn overlap_indices(advance: u64) -> [u8; 256] {
+    let indices = [0u8; 256]
+    for distance in 1..16u64 {
+        for lane in 0..16u64 {
+            indices[distance * 16 + lane] = ((advance + lane) % distance).to_u8()
+        }
+    }
+    indices
+}
+
+priv const OVERLAP_IDX0: [u8; 256] = overlap_indices(0)
+
+priv const OVERLAP_STEP16: [u8; 256] = overlap_indices(16)

@@ -1,4 +1,4 @@
-"""short_texts_speed.py BIN [OPTIONS...]: count(DISTINCT t) and GROUP BY t for texts of up to 15 bytes, in DuckDB and
+"""short_texts_speed.py BIN [OPTIONS...]: count(DISTINCT t), GROUP BY t and joins on t for texts of up to 15 bytes, in DuckDB and
 with and without `id-texts` and `id-keys`.
 
 Makes 10 million payments of 2.4 million users as Parquet in a temporary directory (about 500 MB) and runs each query seven times in one
@@ -26,6 +26,8 @@ CASES = {
     '12 bytes, by kind': 'select kind, count(distinct name) from {t} group by kind order by kind',
     'groups of decimals': 'select count(*), max(c) from (select num, count(*) c from {t} group by num)',
     'most frequent decimals': 'select num, count(*) c from {t} group by num order by c desc, num limit 10',
+    'join on decimals': 'select count(*), sum(i), sum(v) from {t} join {u} using (num)',
+    'semi join on decimals': 'select count(*), sum(i) from {t} where num in (select num from {u} where v % 2 = 0)',
     'groups of 12 bytes': 'select count(*), max(c) from (select name, count(*) c from {t} group by name)',
 }
 
@@ -35,6 +37,7 @@ with tempfile.TemporaryDirectory() as d:
         con.execute(f"""copy (select i, (hash(i, 1) % 2400000)::varchar num, 'user-' || lpad((hash(i, 1) % 2400000)::varchar, 7, '0') as name, 'k' || hash(i, 2) % 8 kind,
             timestamp '2025-10-01' + interval (i * 86400 * 101 // 10000000) second as day
             from range({part * 2_500_000}, {(part + 1) * 2_500_000}) r(i)) to '{d}/{part}.parquet' (format parquet, row_group_size 250000)""")
+    con.execute(f"copy (select i::varchar num, i v from range(400000, 2400000) r(i)) to '{d}/users.parquet' (format parquet, row_group_size 250000)")
     con.execute('set parquet_metadata_cache = true')
 
     def ours(query, *more):
@@ -54,7 +57,7 @@ with tempfile.TemporaryDirectory() as d:
         return statistics.median(times[1:]), [','.join(map(str, r)) for r in rows]
 
     for name, query in CASES.items():
-        q = query.format(t=f"'{d}/*.parquet'")
+        q = query.format(t=f"'{d}/[0-9].parquet'", u=f"'{d}/users.parquet'")
         (old, a), (new, b), (duck, c) = ours(q, '--without', 'id-texts,id-keys'), ours(q), theirs(q)
         if not a == b == c: sys.exit(f'{name}: {a[:3]} {b[:3]} {c[:3]}')
         print(f'{name:32} without {old:6.0f}   with {new:6.0f}   DuckDB {duck:6.0f} ms', flush=True)
