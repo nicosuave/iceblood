@@ -51,6 +51,7 @@ sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
 sql-compare/latest.py 1 100
 sql-compare/far_keys.py 1 100
+sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100
 sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100

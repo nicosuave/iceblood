@@ -812,6 +812,7 @@ The whole write-up, ranked, with measurements against DuckDB 2.0.1: [research/ex
 | EX10 | `strftime` and `strptime` formats parsed once (D `StrfTimeFormat`), the date part made once for each distinct day (ours) | `exec/moment_forms.blood`, `exec/moment_read.blood` | **Built.** Formats compile once per worker, and a text is reused while the finest unit of its format stays the same. 0.2 to 1.1 times D's time |
 | EX11 | Choose shredded fields by what they cost too, and when compacting (ours) | The limits of C8c | **Missing.** D shreds all, which made the file a third larger than the JSON text |
 | EX12 | Narrow number types in a batch by its bounds (ROVEC) | Not between two columns | **Missing.** CPU only |
+| EX13 | `hash()` and its remainder a batch at a time (D `VectorOperations::Hash`, `src/common/vector_operations/vector_hash.cpp`; the division by a constant after Granlund and Montgomery, PLDI 1994) | `exec/hashed.blood`. Same values as D. Strings of a dictionary are hashed once each. D also keeps the result of a constant or dictionary vector as one, ours is always flat | **Built.** `hash(a, b, c)` over 10M rows with one worker 1,266 to 248 ms (D 219), `hash(x) % 10 = 0` 737 to 183 (D 154) |
 ## Velox, Photon and DataFusion
 
 The whole write-up, with the ranking and what was measured: [research/velox-photon-datafusion.md](research/velox-photon-datafusion.md). It also bears on J10, J11, L5, E2 and E3. Checks: `tests/engine-gaps`. Statuses come from runs and the code at fee043c.
