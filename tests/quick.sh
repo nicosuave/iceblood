@@ -34,6 +34,7 @@ sql-compare/stacked_windows.py 1 40
 sql-compare/split_windows.py 1 8
 sql-compare/branches.py 1 150
 sql-compare/wholes.py 1 150
+sql-compare/joined_totals.py 1 200
 sql-compare/twins.py 1 150
 sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
