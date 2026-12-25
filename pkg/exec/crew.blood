@@ -1,0 +1,154 @@
+/// One scan for groupings that run together and read the same rows of the same files, each with a pipeline of its own: `GROUPING SETS`
+/// without a common key, or aggregates of one table under a `UNION ALL` or a join. The scan decodes the columns of all of them once,
+/// and each worker hands every batch to one pipeline after the other. DuckDB 2.0.1 scans the table for each of the last two, and for the
+/// first gives each row to a hash table for each set.
+namespace exec
+
+/// One worker for each of the pipelines.
+pub struct Crew {
+    priv team: Vec<Worker>,
+    /// Which of them are told of row groups: those that group by the column of [[scan.ScanSpec.parted]].
+    priv told: Vec<bool>,
+}
+
+fn Crew.of(branches: Vec<u64>, told: Vec<bool>) -> Crew { Crew { team: [Worker.blank(b) for b in branches], told: told.clone() } }
+
+/// Takes the crew apart into the workers that got rows.
+fn Crew.leave(move c: Crew, mut out: Vec<Worker>) {
+    let Crew { team, .. } = move c
+    for w in move team { gather_workers(move w, mut out) }
+}
+
+impl scan.Sink<Work> for Crew {
+    fn outgrown(mut s: Self, shared: Work, size: u64) -> bool {
+        let out: bool = false
+        for w in mut s.team { if w.outgrown(shared, size) { out = true } }
+        out
+    }
+    fn lift(mut s: Self, shared: Work, mut b: scan.Batch) { if s.team.len() == 1 { s.team[0].lift(shared, mut b) } }
+    fn batch(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable]) { for w in mut s.team { w.batch(shared, b, names) } }
+    fn begin_part(mut s: Self, shared: Work) { for k in 0..s.team.len() { if s.told[k] { s.team[k].begin_part(shared) } } }
+    fn end_part(mut s: Self, shared: Work, id: u64, rivals: Vec<scan.Rival>) { for k in 0..s.team.len() { if s.told[k] { s.team[k].end_part(shared, id, rivals) } } }
+    fn assist(mut s: Self, shared: Work) -> bool { s.team[0].assist(shared) }
+    fn waits(s: Self, shared: Work) -> bool { s.team[0].waits(shared) }
+    // Pipelines with a screen have a scan of their own.
+    fn screen(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>) { if s.team.len() == 1 { s.team[0].screen(shared, b, names, mut sel) } }
+    fn again(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], times: u64) -> bool {
+        if s.team.len() == 1 { return s.team[0].again(shared, b, names, times) }
+        for w in mut s.team { if !w.again(shared, b, names, times) { for _ in 0..times { w.batch(shared, b, names) } } }
+        true
+    }
+    fn full(s: Self, shared: Work) -> bool { s.team.all(|w: Worker| -> bool { w.full(shared) }) }
+    fn bar(s: Self, shared: Work) -> Option<i64> { if s.team.len() == 1 { s.team[0].bar(shared) } else { .None } }
+    fn text_bar(s: Self, shared: Work) -> Option<(Vec<u8>, bool)> { if s.team.len() == 1 { s.team[0].text_bar(shared) } else { .None } }
+    fn due(mut s: Self, shared: Work) -> Option<scan.Write> {
+        for w in mut s.team {
+            let x: Option<scan.Write> = w.due(shared)
+            if x is .Some(_) { return x }
+        }
+        .None
+    }
+    fn undone(mut s: Self, why: str) { for w in mut s.team { w.undone(why) } }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {
+        let Crew { team, .. } = move other
+        let k: u64 = 0
+        for w in move team {
+            s.team[k].others.push(move w)
+            k += 1
+        }
+    }
+    fn fork(s: Self) -> Self { Crew { team: [Worker.blank(w.branch) for w in s.team], told: s.told.clone() } }
+}
+
+/// Whether `a` and `b` can take their rows from one scan: they group what it reads without dropping any, and it reads the same rows.
+pub fn reads_alike(a: Pipeline, b: Pipeline) -> bool {
+    let .Scan { rel, spec, .. } = a.source else { return false }
+    let .Scan { rel: other, spec: want, .. } = b.source else { return false }
+    if !takes_all(a) || !takes_all(b) || !same_files(rel, other) { return false }
+    if !spec.columns.all(is_plain) || !want.columns.all(is_plain) { return false }
+    let at: Vec<u64> = []
+    for c in want.columns {
+        let place: u64 = place_of_column(spec.columns, c)
+        if place < spec.columns.len() && !same_column(spec.columns[place], c) { return false }
+        at.push(place)
+    }
+    if spec.ranges.len() != want.ranges.len() || !want.ranges.all(|x: scan.IntRange| -> bool { spec.ranges.contains(scan.IntRange { col: at[x.col], ..x }) }) { return false }
+    rest_of(spec) == rest_of(want) && is_bare(spec)
+}
+
+/// Whether each row that the scan of `p` reads is one that its aggregates look at.
+priv fn takes_all(p: Pipeline) -> bool { p.finish is .Aggregate { .. } && p.leading is .None && p.steps.all(|s: Step| -> bool { s is .Compute { .. } }) }
+
+priv fn same_files(a: scan.Relation, b: scan.Relation) -> bool {
+    match a {
+        .Listed { table, files, .. } => if b is .Listed { table: t, files: fs, .. } { table.location == t.location && files == fs } else { false },
+        .Table(t) => if b is .Table(u) { t.location == u.location && t.snapshot is .Some(x) && u.snapshot is .Some(y) && x.id == y.id } else { false },
+        .Files(_) => false,
+    }
+}
+
+/// `s` without what is compared apart, and without what only says how the scan is best run.
+priv fn rest_of(s: scan.ScanSpec) -> scan.ScanSpec { scan.ScanSpec { columns: [], ranges: [], all_rows: s.all_rows, blind: s.blind } }
+
+/// Whether nothing but its ranges says which rows `s` wants.
+priv fn is_bare(s: scan.ScanSpec) -> bool { scan.ScanSpec { columns: [], ranges: [], ahead: [], per_row: 0.0, ..s.clone() } == rest_of(s) }
+
+/// Whether `c` is read as it is, and drops no rows.
+priv fn is_plain(c: scan.Column) -> bool {
+    c.one_of.len() == 0 && c.within.len() == 0 && c.holds is .None && c.dull_without is .None && !c.filled && !c.sought && c.tally.len() == 0 && c.told.len() == 0 && !c.only_null
+        && c.area is .None && c.nested.len() == 0 && !c.apart && !c.levels && c.near is .None && c.flat is .None && c.part is .None && c.paths.len() == 0
+}
+
+/// The one of `all` that reads the field `c` does, or their number.
+priv fn place_of_column(all: Vec<scan.Column>, c: scan.Column) -> u64 {
+    for i in 0..all.len() { if all[i].field_id == c.field_id && all[i].name == c.name { return i } }
+    all.len()
+}
+
+priv fn same_column(a: scan.Column, b: scan.Column) -> bool { scan.Column { output: true, ..a.clone() } == scan.Column { output: true, ..b.clone() } }
+
+/// Gives those of `all` that can share a scan the same one, with the columns of each, and returns the first of those that share with each.
+fn share_reads(mut all: Vec<Pipeline>, of: Vec<u64>) -> Vec<u64> {
+    let lead: Vec<u64> = [i for i in 0..all.len()]
+    for i in 0..all.len() {
+        // Branches with one result end alike, and are read apart.
+        if of.count(|g: u64| -> bool { g == of[i] }) > 1 { continue }
+        for k in 0..i { if lead[k] == k && lead[i] == i && of.count(|g: u64| -> bool { g == of[k] }) == 1 && reads_alike(all[k], all[i]) { lead[i] = k } }
+    }
+    for k in 0..all.len() {
+        let some: Vec<u64> = [i for i in k..all.len() if lead[i] == k]
+        if some.len() < 2 { continue }
+        let .Scan { rel, spec, types, .. } = all[k].source.clone() else { continue }
+        let (one, kinds): (scan.ScanSpec, Vec<Type>) = (spec.clone(), types.clone())
+        for i in some {
+            let .Scan { spec: want, types: theirs, .. } = all[i].source else { continue }
+            for c in 0..want.columns.len() {
+                let p: u64 = place_of_column(one.columns, want.columns[c])
+                if p == one.columns.len() {
+                    one.columns.push(want.columns[c].clone())
+                    kinds.push(theirs[c])
+                } else if want.columns[c].output { one.columns[p].output = true }
+            }
+        }
+        for i in some {
+            let named: Vec<Option<u64>> = [.None for _ in one.columns]
+            if all[i].source is .Scan { spec: want, ids, .. } { for c in 0..ids.len() { named[place_of_column(one.columns, want.columns[c])] = ids[c] } }
+            all[i].source = .Scan { rel: rel.clone(), spec: one.clone(), ids: move named, types: kinds.clone() }
+        }
+    }
+    lead
+}
+
+/// Has the scan `into` serve `other` as well, the same scan as another pipeline wants it, which reads the columns with one of `theirs`.
+/// `readers` has the columns that those before it read.
+fn serve_too(mut into: scan.ScanSpec, mut readers: Vec<bool>, other: scan.ScanSpec, theirs: Vec<Option<u64>>) {
+    for c in 0..into.columns.len() {
+        // Leaving out a value that was there before would leave out the row.
+        into.columns[c].once = false
+        if theirs[c] is .None { continue }
+        into.columns[c].counted = (into.columns[c].counted || !readers[c]) && other.columns[c].counted
+        into.columns[c].measured = (into.columns[c].measured || !readers[c]) && other.columns[c].measured
+        readers[c] = true
+    }
+    if into.parted is .None { into.parted = other.parted }
+}
