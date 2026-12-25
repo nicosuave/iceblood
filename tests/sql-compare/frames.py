@@ -50,7 +50,7 @@ SHARES = ['0.5', '0', '1', '0.1', '0.25', '0.99', '-0.2', '[0.1, 0.5, 0.9]', '[0
 def call(w, settled):
     f = C([''] * 4 + [' filter (where b)'])
     x = C(['k', 'n', 'd', 'm', 't', 'ts', 'h', 'i3'])
-    what = C(['median'] * 3 + ['disc'] * 3 + ['cont', 'cont'] + ['mode'] * 3 + ['list'] * 3 + ['join'] + ['plain'] * 5 + ['place'])
+    what = C(['median'] * 3 + ['disc'] * 3 + ['cont', 'cont'] + ['mode'] * 3 + ['list'] * 3 + ['join'] + ['plain'] * 6 + ['place'])
     if what == 'median': return f"median({C([x, x, 's'])}){f} over {w}", None
     if what == 'cont': return f'quantile_cont({x}, {C(SHARES)}){f} over {w}', None
     # DuckDB 2.0.1 gives wrong texts for a share below 0 of moving frames, unlike for lists of the same values.
@@ -59,7 +59,7 @@ def call(w, settled):
     if what == 'list': return f"list_sort(list(distinct {C([x, 's', 'b'])}){f} over {w})", None
     if what == 'join': return f"string_agg(distinct s, '-' order by s){f} over {w}", None
     if what == 'place' and settled: return f"{C(['first_value(n)', 'last_value(s)', 'nth_value(k, 2)', 'first_value(k ignore nulls)', 'last_value(d order by n, id)'])} over {w}", None
-    return f"{C(['sum(n)', 'sum(m)', 'count(*)', 'count(s)', 'min(d)', 'max(s)', 'round(avg(m), 6)', 'min(t)', 'count(distinct n)', 'sum(distinct k)', 'min(distinct k)', 'round(sum(d), 6)', 'round(stddev(n), 6)', 'bit_xor(n)', 'max(h)'])}".replace('round(', 'ROUND(', 1), w + '|' + f
+    return f"{C(['sum(n)', 'sum(m)', 'count(*)', 'count(s)', 'min(d)', 'max(s)', 'round(avg(m), 6)', 'min(t)', 'count(distinct n)', 'sum(distinct k)', 'min(distinct k)', 'round(sum(distinct d), 5)', 'round(stddev(distinct n), 5)', 'round(avg(distinct m), 5)', 'round(sum(d), 6)', 'round(stddev(n), 6)', 'bit_xor(n)', 'max(h)'])}".replace('round(', 'ROUND(', 1), w + '|' + f
 
 def expected(rows):
     """The most frequent values, the first of them first."""
