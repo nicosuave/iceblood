@@ -16,6 +16,7 @@ under `iceblood-functions` in the temporary directory.
 | `second_words.py BIN SEED N` | Arithmetic on `HUGEINT`, `UBIGINT` and wide `DECIMAL` columns of which only a few values need more than 64 bits, compared with DuckDB row by row, and grouped, joined and partitioned by with little memory. |
 | `variances.py BIN SEED N` | Variances, covariances, correlations and regressions of hundreds of thousands of rows against DuckDB, with few and many groups, nulls and values far from 0. |
 | `statistics.py BINARY SEED N` | The same for medians, quantiles, modes, histograms and the like over groups, windows and lists. The approximate ones are compared with exact answers. |
+| `quantile_shares.py BIN SEED N` | Quantiles and `WITHIN GROUP` with one share or a list, up and down, by group and over partitions, against DuckDB, with every spelling of a share of 0. A scalar share `-0.0::double` with `DESC` is known to differ. |
 | `approximate.py BIN SEED N` | `approx_count_distinct`, `approx_quantile`, `approx_top_k` and `reservoir_quantile` over 1M rows, by group, with filters, joins and little memory, against exact answers: counts and shares within the documented error, top values and their order as they are. |
 | `intervals.py BINARY SEED N` | The same for intervals as values: arithmetic, parts and comparing, and tables that group, join, sort and list them. |
 | `text_search.py BINARY SEED N` | Random regular expressions, `LIKE` and `ILIKE` over a text column, its lower case and `coalesce` of it, whose literals are searched for first: near misses, letters outside ASCII that fold into it, nulls and dictionaries. |
@@ -36,6 +37,9 @@ under `iceblood-functions` in the temporary directory.
 | `copy_from.py BINARY` | `COPY .. FROM` for CSV and JSON into a table: the rows of both, or whether it fails. |
 | `csv_rejects.py BINARY SEED N` | `read_csv` with `store_rejects` on random faulty files: the rows, and both tables of errors. |
 | `given_schema.py BINARY SEED N` | `read_parquet`, `read_csv` and `read_json` with the option `schema`, by field id and by name, over files whose columns differ. |
+| `written_types.py BINARY [--seed N] [--files N]` | Whole numbers of every width, `TIMETZ` and `TIME_NS` that `COPY` writes to Parquet, read back by both engines: types, rows, directories, and counts for filters at the types' limits. |
+| `copy_options.py BINARY [--seed N] [--files N]` | `COPY` with random limits on row groups, pages and dictionaries, `PARQUET_VERSION`, `ORDER_BY`, `PARTITION_BY`, as Parquet, CSV and JSON: rows, order in each file and the size of row groups, checked by DuckDB. |
+| `repeated_names.py BINARY [--seed N] [--files N]` | Parquet files in which columns share a name, or are called like another's field: names, rows, filters and pairs of files. Needs `pyarrow`. |
 | `exports.py BINARY SEED N` | Random databases, with schemas, types, sequences, nested columns, macros and views, exported by both engines as CSV, Parquet and JSON and imported by both. Counts apart what DuckDB can't import again itself. |
 | `copy_text_speed.py BINARY` | Times writing CSV and JSON files of 4 million rows. |
 | `catalog_rows.py BINARY` | Writes `pkg/sql/function_rows.blood`, the rows of `duckdb_functions()`, from DuckDB's own table without the functions that iceblood lacks. |

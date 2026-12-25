@@ -12,7 +12,7 @@ from dbt_common.exceptions import CompilationError, DbtRuntimeError
 from .column import IcebloodColumn
 from .connections import IcebloodConnectionManager
 from .credentials import literal
-from .relation import IcebloodRelation
+from .relation import FolderRelation, IcebloodRelation
 
 NO_TABLE = "42P01"
 SMALLEST_BIGINT, LARGEST_BIGINT = -(2**63), 2**63 - 1
@@ -49,6 +49,11 @@ class IcebloodAdapter(SQLAdapter):
             Capability.MicrobatchConcurrency: CapabilitySupport(support=Support.Full),
         }
     )
+
+    def __init__(self, config, mp_context) -> None:
+        super().__init__(config, mp_context)
+        if config.credentials.folder:
+            self.Relation = FolderRelation
 
     @classmethod
     def date_function(cls) -> str:

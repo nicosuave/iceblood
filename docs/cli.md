@@ -64,6 +64,7 @@ iceblood --mode trash --repeat 5 --cold --file q.sql             # time a query 
 | `--explain` | off | Print the plan without running the query |
 | `--stats` | off | Print [scan and storage counters](performance.md#cli-diagnostics---explain-and---stats) |
 | `--profile`, `--profile-output PATH` | off | Print the [time of each step](performance.md#statement-profiles---profile-and---profile-output), or write it as JSON |
+| `--verify-checksums` | off | [Verify the checksums](parquet.md#page-checksums) of Parquet pages |
 | `--repeat N`, `--cold` | `1`, off | Run `N` times and print each time; `--cold` drops connections and in-memory caches between runs |
 
 `--fetch-memory`, `--payload`, `--no-page-index`, and `--without` exist for experiments and tests, see [CLI tuning flags](performance.md#cli-tuning-flags).

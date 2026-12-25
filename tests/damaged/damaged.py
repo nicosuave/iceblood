@@ -104,7 +104,7 @@ class Source:
 
     def ours(self, d, f):
         at = self.path if self.form == 'table' else d + '/t' if self.form in ('orc', 'avro') else f
-        return run([BIN, '--no-init', '--memory', '1000', f"SELECT * FROM '{at}'"], d)
+        return run([BIN, '--no-init', '--memory', '1000', '--verify-checksums', f"SELECT * FROM '{at}'"], d)
 
     def duck(self, d, f):
         if self.form in ('orc', 'avro'): return 'error', 'not asked'

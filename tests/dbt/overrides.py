@@ -5,6 +5,7 @@ CHANGED has the classes with other fixtures or expectations, by name. The calls 
 import importlib
 import os
 import re
+import sys
 
 import pytest
 from dbt.tests.adapter.basic import expected_catalog as catalogs
@@ -39,6 +40,24 @@ def reworded(module, name, *changes):
         assert old in text, f"{module}.{name} has no {old!r} any more"
         text = text.replace(old, new)
     setattr(m, name, text)
+
+
+def without_database(x):
+    """`x`, or the texts in it, naming tables as `{schema}.name` instead of `{database}.{schema}.name`."""
+    if isinstance(x, str):
+        return re.sub(r"(\{database\}|\{\{ *target\.database *\}\})\.", "", x)
+    if isinstance(x, (list, tuple)):
+        return type(x)(map(without_database, x))
+    return {k: without_database(v) for k, v in x.items()} if type(x) is dict else x
+
+
+def name_without_database():
+    """For a folder, where iceblood 0.1 takes full names only in some statements. The adapter leaves the database out there too."""
+    for name, m in list(sys.modules.items()):
+        if name.startswith("dbt.tests.adapter."):
+            for key, value in list(vars(m).items()):
+                if not key.startswith("__") and isinstance(value, (str, list, tuple, dict)):
+                    setattr(m, key, without_database(value))
 
 
 def original(fixture):
@@ -336,6 +355,11 @@ class BaseSnapshotDbtValidToCurrent(snapshots.BaseSnapshotDbtValidToCurrent):
 # ---- The SQL that is run ----
 
 
+def placed(project):
+    """The schema as the adapter writes it, without the database in a folder."""
+    return str(project.adapter.Relation.create(database=project.database, schema="test_test_adapter").include(identifier=False))
+
+
 def ran(model):
     with open(f"target/run/test/models/{model}.sql") as f:
         return "".join(re.sub(r"\d+", "", f.read()).split())
@@ -349,7 +373,7 @@ class BaseEphemeralMulti(BaseEphemeralMulti):
         for name in ("dependent", "double_dependent", "super_dependent"):
             check_relations_equal(project.adapter, ["seed", name])
         assert ran("double_dependent") == "".join(
-            f"""create or replace view "{project.database}"."test_test_adapter"."double_dependent" as (
+            f"""create or replace view {placed(project)}."double_dependent" as (
             with __dbt__cte__base as (select * from test_test_adapter.seed), __dbt__cte__base_copy as (select * from __dbt__cte__base)
             -- base_copy just pulls from base. Make sure the listed
             -- graph of CTEs all share the same dbt_cte__base cte
@@ -363,7 +387,7 @@ class BaseEphemeralMulti(BaseEphemeralMulti):
 class BaseEphemeralNested(BaseEphemeralNested):
     def test_ephemeral_nested(self, project):
         assert len(run_dbt(["run"])) == 2
-        at = f'"{project.database}"."test_test_adapter"'
+        at = placed(project)
         assert ran("root_view") == "".join(
             f"""create or replace view {at}."root_view" as (
             with __dbt__cte__ephemeral_level_two as (select * from {at}."source_table"),

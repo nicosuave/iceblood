@@ -52,7 +52,7 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 
 ## Notebook app
 
-[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.1.3/iceblood-notebook-0.1.3-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.1.3/iceblood-notebook-0.1.3-windows-x86_64.zip)
+[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.1.4/iceblood-notebook-0.1.4-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.1.4/iceblood-notebook-0.1.4-windows-x86_64.zip)
 
 SQL and Markdown cells, charts, pivot tables and inputs in a native window, saved as a plain `.sql` file. The app contains the engine and attaches the catalogs of `~/.iceblood/init.sql`.
 
@@ -183,6 +183,25 @@ SELECT * FROM 's3://bucket/logs/*.parquet' LIMIT 10;
 COPY (FROM 'orders.csv') TO 'orders.parquet';
 ```
 
+### Build models with dbt
+
+`dbt-iceblood` runs dbt projects without a database beside them. A run merges the new rows in one commit; partitions and sort order are model configs. [dbt adapter](../../docs/dbt.md)
+
+<!-- not run: a dbt model -->
+```sql
+{{ config(
+    materialized='incremental',
+    unique_key='order_id',
+    partitioned_by='month(placed_at)'
+) }}
+SELECT * FROM {{ ref('stg_orders') }}
+{% if is_incremental() %}
+WHERE placed_at > (
+    SELECT max(placed_at) FROM {{ this }}
+)
+{% endif %}
+```
+
 ### Compact and clean up tables
 
 Compaction, delete file rewrites, snapshot expiration, orphan file removal, rollback and import are `CALL` procedures, named as in Iceberg's Spark extension. They run in the same binary, without a Spark cluster, and only when called. [Table maintenance](../../docs/maintenance.md)
@@ -221,7 +240,7 @@ A native driver for Python, Go, Rust, R and C, with parameters, transactions, ca
 
 ### dbt
 
-The `dbt-iceblood` adapter builds dbt models as Iceberg tables: `merge`, `delete+insert`, `append` and `microbatch` strategies, snapshots, seeds and contracts, with partition transforms and sort orders as model configs. Built from source for now. [dbt](../../docs/dbt.md)
+`pip install dbt-iceblood`: dbt models as Iceberg tables and views, with the engine in the package. Incremental models, snapshots, seeds and contracts. [dbt](../../docs/dbt.md)
 
 ### Node.js
 
