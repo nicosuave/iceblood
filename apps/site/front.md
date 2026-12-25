@@ -30,7 +30,7 @@ iceblood keeps decompressed pages in memory between queries, which takes more me
 
 <!-- results of README.md -->
 
-With the data cache, iceblood is slower than ClickHouse on 15 of 43 queries, mostly large aggregations. Without it, iceblood is behind ClickHouse and Quixote on the geometric mean.
+Without its data cache, iceblood is slower than ClickHouse on 16 of 43 queries, mostly aggregations with many groups, and slower than Quixote on 13. With it, on 5 and 6. On the 28 queries for which ClickHouse takes at least 30 ms, the speedup is 1.63x, and 1.08x without the cache.
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 
