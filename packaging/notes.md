@@ -25,6 +25,12 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 - Parquet files with several columns of one name, and dates and times in files written by Parquet.Net.
 - Negative zero and NaN inside lists, structs and maps of files.
 
+Writes report their outcome correctly when an answer is lost:
+
+- A commit that a proxy delivered twice could be reported as a conflict although it had been made, so a client that repeated it wrote the rows twice.
+- With `--folder`, a table whose `version-hint.text` was left behind by a writer that died is read at its newest version.
+- `CREATE`, `DROP` and `RENAME` say so when the catalog's answer doesn't tell whether the change was made. A server whose engine process is lost during a write answers with SQLSTATE `08007`, outcome unknown.
+
 On a server with `--allow-writes`, abandoned transactions no longer keep others from starting.
 
 Coming from 0.1.1: `COPY`, `CREATE TABLE AS` and `INSERT` could also write rows twice and lose others there, when they stored the result of a window that didn't fit in memory.
