@@ -1,6 +1,6 @@
 # Aggregates kept per data file
 
-Whether a session or server should keep the partial aggregates of each data file, so that a grouping that comes back only reads files it hasn't seen. A design with a measured prototype, not built. Read and measured in December 2026.
+Whether a session or server should keep the partial aggregates of each data file, so that a grouping that comes back only reads files it hasn't seen. A design with a measured prototype, not built: too few queries would gain. Read and measured in December 2026.
 
 ## Problem
 
@@ -76,6 +76,39 @@ Position deletes and deletion vectors name their data files. Only those are aggr
 
 **Exactness.** The current snapshot decides which files count, and it is still asked for on each query. An entry that is missing, evicted or in doubt costs a scan, never an answer.
 
+## What it would save
+
+Measured on December 25, 2026, after the prototype, to decide whether to build it. Not for now.
+
+**Repeats of the [event queries](../../tests/events/README.md)** ([repeats.py](../../tests/events/repeats.py), 3 workers, store with 1 ms latency, all pages in memory). An entry saves at most the time in which scans and groupings run. ms:
+
+| Query | Repeat | Scans | Entries apply |
+|---|---:|---:|---|
+| `text_functions` | 25.1 | 16.6 | Yes |
+| `one_hour` | 8.4 | 4.1 | Yes, with a small set for `count(DISTINCT)` |
+| `constants_cte` | 14.3 | 2.6 | Yes |
+| `nine_ranges` | 995.0 | 986.7 | No: grouped above a join with nine ranges. 870 of it is a `count(DISTINCT)` over 9.45M rows, whose sets are too large to keep |
+| `correlated_few` | 725.9 | 723.1 | No: filtered by keys of another table. Entries keyed by those would only serve the same users again |
+| `distinct_wide`, `distinct_union` | 148.3 | 140.4 | No: nearly unique values |
+| `count_deletes` | 105.1 | 104.5 | No: the time goes to deleted positions |
+| `json_carried` | 97.8 | 81.5 | No: joins, and a grouping with nearly as many groups as rows |
+| `correlated_empty`, `small_table` | 21.0 | 0.9 | No |
+
+Under the rules above, entries save 23 of 2,141 ms, 1%.
+
+**After a commit with an equality delete**, all rows still have to be looked up among the new keys, which entries can't avoid. A repeat without a commit does everything but that, so its time above the catalog's request is the most that entries plus a free repair could save. 2 million rows, 2 million deleted keys, 4 workers, 15 ms latency, with rows remembered between queries (`keyset/marks.blood`, `scan/newer.blood`):
+
+| Keys | Grouping | After a commit | Repeat | Most to save |
+|---|---|---:|---:|---:|
+| Text | None | 127.6 | 23.2 | 7.6 |
+| Text | 20 groups | 130.2 | 26.3 | 10.7 |
+| Text | 20,000 groups | 131.4 | 26.8 | 11.2 |
+| Numbers | None | 104.7 | 22.8 | 7.2 |
+| Numbers | 20 groups | 106.4 | 26.2 | 10.6 |
+| Numbers | 20,000 groups | 108.5 | 26.2 | 10.6 |
+
+That is 6 to 10%. The remembered rows would make the repair simpler than described above: they tell which rows of a file a commit took, so only those have to be aggregated and subtracted, without a semi join.
+
 ## Alternatives
 
 - **Whole results by snapshot id** ([Dremio](lakehouse-engines.md#result-reuse)): simpler, any plan, and as fast when nothing changed. No help after a commit or with `now()`.
@@ -84,7 +117,7 @@ Position deletes and deletion vectors name their data files. Only those are aggr
 
 ## Recommendation
 
-Build it in this order, each step by itself:
+Don't build it until a workload has large groupings over append-only tables that repeat: few of the event queries qualify, and tables that are written by upserts gain little. If one does, build it in this order, each step by itself:
 
 1. Entries from the second use on, for tables and partitions without equality deletes newer than the entry.
 2. The repair. Until then, a table whose commits bring equality deletes keeps no entries, as they would slow it down.

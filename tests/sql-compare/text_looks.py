@@ -23,7 +23,7 @@ def ours(q, *more):
 def cond():
     x = rnd.choice('abcd')
     rare = f"b like '%{rnd.choice(['needle', 'needle 1', 'le 77', 'é', 'abc', 'title%99'])}%'"
-    return rnd.choice([rare, rare, rare, f"{x} <> ''", f"{x} = ''", f"{x} not like '%{rnd.choice(['a1', 'x', 'needle', 'ß', '日'])}%'", f"{x} is not null", f"{x} is null", f"{x} in ('', 'word 7', 'word 8')",
+    return rnd.choice([rare, rare, rare, f"{x} <> ''", f"{x} = ''", f"{x} not like '%{rnd.choice(['a1', 'x', 'needle', 'ß', '日'])}%'", f"{x} is not null", f"{x} is null", f"{x} in ('', 'word 7', 'word 8')", f"{x} between 'word 2' and 'word 4'", f"{x} > ''", f"{x} < 'word 2'",
         f"length({x}) > {rnd.choice([0, 6, 40, 60])}", f"{x} <> 'word 3'", f"{x} = 'word 3'", f"a like 'ü%'", f"{x} >= 'http://f'", f"i % 3 = 1", f"i > {rnd.randint(0, 120000)}", "a <> b", f"({x} = '' or g = 3)", f"{x} not in ('word 1', '')", f"lower({x}) <> 'word 5'"])
 
 wrong = 0
@@ -35,6 +35,8 @@ for _ in range(N):
         f"select count(*), count({x}), sum(length({x})), avg(length({y})), sum(strlen({y})) from t where {where}",
         f"select i, {x}, length({y}) from t where {where} order by i limit 20",
         f"select {x}, count(*) n, count(distinct i) from t where {where} group by {x} order by n desc, {x} nulls last limit 5",
+        f"select {x}, 1 one from t where {where} order by {x} {rnd.choice(['', 'desc'])} nulls {rnd.choice(['first', 'last'])} limit {rnd.choice([1, 10, 3000])}",
+        f"select {x}, i from t where {where} order by i % 1000, {x} nulls last, i limit 10",
         f"select sum(length({x})), count(*) filter ({x} = ''), count(*) filter ({y} <> '') from t where {where}",
     ]).replace('from t', f"from '{place}'")
     want = [['NULL' if v is None else str(v) for v in r] for r in con.execute(q).fetchall()]

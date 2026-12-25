@@ -34,6 +34,7 @@ All engines execute identical SQL text. iceblood's latency includes parsing and 
 
 - **Threads**: `--threads` for iceblood (one per core) and `--other-threads` for DuckDB and ClickHouse (about four per core). Their threads block on I/O, and both are mostly faster oversubscribed.
 - **Data cache**: `--cache-mb` for iceblood and ClickHouse. DuckDB has no separate limit and keeps its default `memory_limit` (80% of RAM), shared with query execution.
+- **Memory**: `--memory-mb` gives each engine the same limit, cache included: iceblood's `--memory`, DuckDB's `memory_limit`, ClickHouse's `max_server_memory_usage`. By default each keeps its own.
 - **`-nocache` variants** cache file metadata between runs but not data. Compare them with each other when warm.
 - **ClickHouse** runs without the query condition cache and with settings for standard outer join, rollup, `UNION` and NULL cast semantics. `clickhouse-local` gets the server's default page cache size. All else is default. It rejects TPC-DS Q36, Q47, Q49, Q57, Q66 and Q75, and differs on TPC-H Q8, where decimal division is limited to scale 4.
 - **CPU isolation**: pin engines with `--cpus` and run `s3sim` on a separate core with `taskset`; otherwise the store competes with the engine for CPU.

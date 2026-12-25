@@ -93,7 +93,7 @@ Opening a table takes up to four dependent reads: catalog response, manifest lis
 - **Metadata cache**: Decoded manifests stay in memory in a compact columnar encoding ([packed.blood](../pkg/iceberg/packed.blood)). Manifests and data files are immutable, so only the table's current metadata location has to be revalidated.
 - **Speculative execution on cached metadata**: A repeated query starts on the cached snapshot while a conditional `loadTable` request is in flight. The result is released only once the catalog confirms the snapshot; otherwise execution is cancelled and restarts on the new one. Tables that keep changing back off exponentially. Transactions don't use this ([speculate.blood](../pkg/engine/speculate.blood)).
 
-Other table formats plug in as [table sources](table-sources.md), which give the scan the same tables and file entries ([sources.blood](../pkg/engine/sources.blood), [source.blood](../pkg/scan/source.blood)).
+Other table formats plug in as [table sources](table-sources.md), called as table functions or [attached](../pkg/engine/attached.blood) under a name, which give the scan the same tables and file entries ([sources.blood](../pkg/engine/sources.blood), [source.blood](../pkg/scan/source.blood)).
 
 Each statement reads one snapshot per table. In a transaction, the snapshot is pinned until `COMMIT` or `ROLLBACK`.
 
@@ -122,7 +122,7 @@ Inner joins aren't ordered here. They are collected into a `Region`: a set of in
 
 ### Statistics
 
-Initial estimates come from manifests: row counts, null counts, and column bounds, with partition and file pruning already applied. Standalone Parquet files have no manifests, so up to 64 footers are read instead ([stats.blood](../pkg/engine/stats.blood)). Distinct counts come from the table's Puffin statistics entry in its metadata where there is one; without them they are estimated. Estimates choose which input runs first; from there on, actual row counts replace them.
+Initial estimates come from manifests: row counts, null counts, and column bounds, with partition and file pruning already applied. Standalone Parquet files have no manifests, so up to 64 footers are read instead, or all if they answer the query, or part of it from local files ([stats.blood](../pkg/engine/stats.blood)). Distinct counts come from the table's Puffin statistics entry in its metadata where there is one; without them they are estimated. Estimates choose which input runs first; from there on, actual row counts replace them.
 
 ### Adaptive join ordering
 
@@ -185,7 +185,7 @@ Each level sees only what the previous one kept, and the cheapest metadata is ch
 - **Row bitmap as the common coordinate**: Pages of different columns don't align. Page pruning clears rows in one bitmap per row group, and a page is requested only if it covers a live row.
 - **Implied predicates**: A predicate that the bounds prove true for a whole row group isn't evaluated, and its column isn't read unless it is projected.
 - **Bloom filters cost a round trip**: They are read only if the expected savings outweigh it.
-- **Metadata-only results**: `count(*)`, some `min`/`max`, and columns constant within a file are answered from metadata.
+- **Metadata-only results**: `count(*)`, `count(x)`, some `min`/`max`, and columns constant within a file are answered from metadata. Such aggregates over a whole table become literals before execution, and only the others scan ([file_totals.blood](../pkg/engine/file_totals.blood)). Bounds in Iceberg manifests may be wider than the values, so there `min` and `max` read the files that can hold the ends.
 - **Index access paths**: [Text and vector indexes](search.md) in Puffin files return candidate rows, which enter the scan as another row bitmap. Predicates are checked again on the data, and files without an index are scanned ([search.blood](../pkg/scan/search.blood), [nearest.blood](../pkg/scan/nearest.blood)).
 
 ### Scheduling
@@ -294,7 +294,7 @@ A pipeline is a source (a scan or a finished table), a list of steps (filter, co
 
 - **Layout**: Up to 4,096 values of 64 bits, whatever the type, with a validity bitmap. Wider types such as large decimals add a second word, only where values need it ([vector.blood](../pkg/exec/vector.blood), [wide.blood](../pkg/exec/wide.blood)).
 - **Strings**: A string value is an ID into the worker's dictionary for that column ([strings.blood](../pkg/parquet/strings.blood)). Grouping, joining, and comparing for equality work on integers. Dictionaries are unified when worker states merge.
-- **Dictionary evaluation**: Predicates on dictionary-encoded columns are evaluated once per dictionary entry and applied to the codes. Functions of one string column cache their result per string.
+- **Dictionary evaluation**: Predicates on dictionary-encoded columns are evaluated once per dictionary entry and applied to the codes. Functions of one string column cache their result per string. Ranges of text, such as what `x <> ''` leaves, are tested by the scan before codes become IDs ([dictionary.blood](../pkg/scan/dictionary.blood)).
 - **Nested types**: Lists, structs, and maps use child vectors, and a scan reads only the referenced fields ([slots.blood](../pkg/exec/slots.blood), [apart.blood](../pkg/scan/apart.blood)). Shredded `VARIANT` fields are pruned like ordinary columns ([variant.blood](../pkg/scan/variant.blood)).
 
 ### Joins
@@ -317,7 +317,7 @@ The build side is an index from key to rows. Its structure depends on the keys:
 - **Aggregation**: Each worker aggregates into its own table. From 32,768 groups, the merge is partitioned and runs in parallel ([merge.blood](../pkg/exec/merge.blood)). `count(DISTINCT)` deduplicates in one partitioned table shared by all workers. For `ROLLUP` and `CUBE`, coarser grouping sets are computed from finer ones ([distinct.blood](../pkg/exec/distinct.blood), [levels.blood](../pkg/exec/levels.blood)).
 - **Approximate aggregates**: HyperLogLog with 4,096 registers and KLL quantile sketches ([sketch.blood](../pkg/exec/sketch.blood)).
 - **Sort**: On normalized key words. Small limits use a heap per worker; large ones derive a cutoff from a histogram of the keys and discard rows beyond it ([sort.blood](../pkg/exec/sort.blood), [cutoff.blood](../pkg/exec/cutoff.blood)).
-- **Windows**: Partitions are evaluated in parallel, and sliding frames incrementally ([window.blood](../pkg/exec/window.blood), [sliding.blood](../pkg/exec/sliding.blood)). A partition larger than memory is split into ranges of its first sort key, evaluated one after the other with counts, sums and the last few values carried over ([window_ranges.blood](../pkg/exec/window_ranges.blood)). Over wide rows, a chain of windows runs on a narrow view, so spilled rows are written once and neither partitioned nor rewritten ([narrow.blood](../pkg/exec/narrow.blood)). `MATCH_RECOGNIZE` is an operator of its own ([match.blood](../pkg/exec/match.blood)).
+- **Windows**: Partitions are evaluated in parallel, and sliding frames incrementally ([window.blood](../pkg/exec/window.blood), [sliding.blood](../pkg/exec/sliding.blood)). Quantiles pick the k-th rank of a frame from a wavelet matrix, and `mode` and `list(DISTINCT)` keep value counts from row to row ([frame_values.blood](../pkg/exec/frame_values.blood)). A partition larger than memory is split into ranges of its first sort key, evaluated one after the other with counts, sums and the last few values carried over ([window_ranges.blood](../pkg/exec/window_ranges.blood)). Over wide rows, a chain of windows runs on a narrow view, so spilled rows are written once and neither partitioned nor rewritten ([narrow.blood](../pkg/exec/narrow.blood)). `MATCH_RECOGNIZE` is an operator of its own ([match.blood](../pkg/exec/match.blood)).
 
 ## Memory and spilling
 
