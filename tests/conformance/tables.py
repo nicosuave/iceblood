@@ -1,5 +1,5 @@
 """One table in Iceberg's REST catalog and its twin in DuckDB, read by every engine and checked against the specification. For the other scripts here."""
-import json, os, sys, re, time, logging, subprocess, threading, warnings, traceback
+import os, sys, re, time, logging, subprocess, threading, warnings, traceback
 from collections import Counter
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'spark'))
 from lab import Lab
@@ -106,7 +106,9 @@ class Table:
             if a is not None: D.register('spark_rows', a); s.compare('Spark', 'spark_rows', want)
             # After an upgrade rows have no ids until the first commit.
             now = t.current_snapshot()
-            if s.v >= 3 and (now is None or any(x.get('first-row-id') is not None for x in json.load(open(meta))['snapshots'] if x['snapshot-id'] == now.snapshot_id)): s.lineage()
+            tracked = s.v >= 3 and (now is None or any(x.get('first-row-id') is not None for x in spec.metadata(meta)['snapshots'] if x['snapshot-id'] == now.snapshot_id))
+            if tracked: s.lineage()
+            s.places(tracked)
         s.spec(meta)
 
     def spec(s, meta):
@@ -141,6 +143,18 @@ class Table:
         except RuntimeError as e: s.say('REFUSED', 'order', str(e)); return
         bad = [(q, a[:9], got.get(i, [])[:9]) for i, (q, a) in enumerate(zip(qs, want)) if got.get(i, []) != a]
         s.say('WRONG' if bad else 'right', 'order', f'{len(bad)} of {len(qs)}: {bad[:2]}')
+
+    def places(s, tracked):
+        """The virtual columns of iceblood are Spark's metadata columns, with filters on them too."""
+        more = ', _row_id, _last_updated_sequence_number' if tracked else ''; row = lambda r: tuple(re.sub('^file:/+', '/', str(x)) for x in r)
+        want = sorted(map(row, L.spark(f'select k, _file, _pos{more} from d.{s.name}'))); some = want[len(want) // 2] if want else None; bad = []
+        ask = lambda where, keep: bad.append(where or 'all rows') if sorted(map(row, L.ice(f'select k, filename, file_row_number{more} from d.{s.name}{where}'))) != [r for r in want if keep(r)] else None
+        try:
+            ask('', lambda r: True)
+            if some: ask(f" where filename like '%{os.path.basename(some[1])}'", lambda r: r[1] == some[1]); ask(f' where file_row_number < {some[2]}', lambda r: int(r[2]) < int(some[2]))
+            if some and tracked: ask(f' where _row_id in ({some[3]}, {want[0][3]})', lambda r: r[3] in (some[3], want[0][3])); ask(f' where _last_updated_sequence_number >= {some[4]}', lambda r: int(r[4]) >= int(some[4]))
+        except RuntimeError as e: s.say('REFUSED', 'virtual', str(e)); return
+        s.say('WRONG' if bad else 'right', 'virtual', f'{bad[:3]}')
 
     def lineage(s):
         """Version 3: ids are unique, and a row keeps its own for good."""

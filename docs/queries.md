@@ -513,6 +513,17 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 
 `rowid` numbers the rows of a table within a snapshot, starting at 0. Range predicates on it prune data files and row groups.
 
+Iceberg tables also have these virtual columns, which `*` leaves out. A column of the table with the same name takes precedence.
+
+| Column | Value |
+|---|---|
+| `filename` | Path of the data file |
+| `file_row_number` | Position in the data file, starting at 0, deleted rows included |
+| `_row_id` | Format version 3: the row's id, which updates and compaction keep |
+| `_last_updated_sequence_number` | Format version 3: sequence number of the commit that last changed the row |
+
+The last two are `NULL` in a snapshot from before the upgrade to version 3. Filters on `filename` skip data files, filters on the others read all of them.
+
 ## Other syntax
 
 - **Operators**: `x > ANY (SELECT ...)`, `name ~ ANY(['^a', 'b$'])` and `!~* ALL(list)` with a list of patterns, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
