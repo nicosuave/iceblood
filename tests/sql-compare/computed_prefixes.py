@@ -1,4 +1,4 @@
-"""Random conditions on the first bytes of computed texts and on where a constant starts in them, against DuckDB:
+"""Random conditions on the first bytes of texts and computed texts, on what they contain, and on where it starts, against DuckDB:
 python3 tests/sql-compare/computed_prefixes.py BIN SEED N
 With `speed` for SEED it times them on N million rows instead."""
 import os, random, subprocess, sys, tempfile, time, duckdb
@@ -35,16 +35,20 @@ def text(depth=0):
 
 def condition():
     t = text()
-    part = rnd.choice(["a", "aé", "é", "name 1", "NAME 1", "https", "https://ex.c", "5", "ex", "Name 199", "zz", "", "-7"])
+    part = rnd.choice(["a", "aé", "é", "name 1", "NAME 1", "https", "https://ex.c", "5", "ex", "Name 199", "zz", "", "-7", "?", "e", "%", "_", "?q=5"])
+    within = rnd.choice([t, t, "url", "u", "r"])
     return rnd.choice([
         f"{t} like '{part}%'", f"starts_with({t}, '{part}')", f"{t} not like '{part}%'", f"strpos({t}, '{part}') > {rnd.randint(0, 3)}",
-        f"strpos({t}, '{part}') = {rnd.randint(0, 12)}", f"position('{part}' in {t}) < 4"]), t
+        f"strpos({t}, '{part}') = {rnd.randint(0, 12)}", f"position('{part}' in {t}) < 4",
+        f"contains({within}, '{part}')", f"not contains({within}, '{part}')", f"{within} like '%{part}%'", f"{within} not like '%{part}%'",
+        f"{within} like '%{part}'", f"strpos({within}, '{part}') {rnd.choice(['> 0', '= 0', '>= 1', '< 1', '<> 0', '!= 1', '<= 0'])}",
+        f"not (strpos({within}, '{part}') > 0)", f"contains({within}, '{part}') is not true"]), t
 
 
 if speed:
     db.sql("set threads = 4")
     for c in ["lower(url) like 'https%'", "replace(url, 'ex', 'zz') like 'http%'", "starts_with(upper(url), 'HTTPS')", "u || r like 'ab%'",
-              "strpos(url, '?') > 0"]:
+              "strpos(url, '?') > 0", "contains(url, '?')", "url like '%?%'", "contains(u, '%')", "concat(r, '-', i) like '%-77'"]:
         q = f"select count(*) from '{path}' where {c}"
         mine = min(ours(q)[2] for _ in range(5))
         theirs = []
@@ -62,6 +66,7 @@ for k in range(N):
         f"select count(*) n, min(i) lo, max(i) hi from '{path}' where {a} {rnd.choice(['and', 'or'])} {b}",
         f"select {t} x, count(*) n, count(*) filter ({b}) m from '{path}' where {a} group by 1 order by 1, 2, 3 limit 500",
         f"select {a} x, {b} y, count(*) n, count(distinct {t}) m from '{path}' group by 1, 2 order by 1, 2",
+        f"select strpos({t}, '?') x, strpos({t}, '?') > 0 y, count(*) n from '{path}' where strpos({t}, '?') > 0 or {b} group by strpos({t}, '?') order by 1",
         f"select i, {t} x, {b} y from '{path}' where {a} order by i limit 300"])
     out = os.path.join(dir, "o.parquet")
     code, err, _ = ours(q, out)
