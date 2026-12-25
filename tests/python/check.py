@@ -8,6 +8,7 @@ import decimal
 import multiprocessing
 import os
 import pathlib
+import platform
 import signal
 import subprocess
 import sys
@@ -285,6 +286,11 @@ def check_crash():
     raises(iceblood.OperationalError, lambda: c.sql("SELECT 1"), "the engine ended", "08006")
     assert c.closed
     raises(iceblood.InterfaceError, lambda: c.sql("SELECT 1"), "closed")
+    if UNIX and platform.machine() == "x86_64":
+        # What a CPU without AVX2 raises.
+        c = connect()
+        os.kill(c._engine._process.pid, signal.SIGILL)
+        raises(iceblood.OperationalError, lambda: c.sql("SELECT 1"), "needs a CPU with AVX2", "08006")
     # The shared connection starts again.
     assert iceblood.sql("SELECT 1").fetchone() == (1,)
     iceblood.default_connection().close()
