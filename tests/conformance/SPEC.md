@@ -37,7 +37,7 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | `next-row-id`, `first-row-id`, `added-rows` of table and snapshot | 3 | `spec:metadata.required`, `spec:snapshot.added-rows` | metadata |
 | `first_row_id` of data manifests, none for deletes | 3 | `spec:row-ids.manifests-have-one`, `spec:row-ids.no-deletes` | foreign |
 | Existing files keep an explicit `first_row_id` | 3 | `spec:row-ids.existing-have-one` | foreign |
-| A changed row keeps `_row_id` and gets a new `_last_updated_sequence_number` | 3 | writes, foreign: Spark reads both before and after each statement | not selectable in iceblood (`REFUSED` in duckdb) |
+| A changed row keeps `_row_id` and gets a new `_last_updated_sequence_number` | 3 | writes, foreign: Spark reads both before and after each statement | foreign, writes: `virtual` compares both columns, `filename` and `file_row_number` with Spark's metadata columns; `pkg/engine/virtual_columns_tests.blood` |
 | Upgraded tables: null until the first commit in version 3 | 3 | writes | foreign |
 
 ## Partitioning and sorting
@@ -46,7 +46,7 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 |---|---|---|---|
 | Identity, bucket, truncate, year, month, day, hour, void | 1 2 3 | `spec:partition.values` (PyIceberg's transforms), `spec:partition.void-null` | foreign with 400 filters a state |
 | 32-bit hash of Appendix B | 1 2 3 | `pkg/tabular` "bucket hashes match the spec's examples" | the same, foreign |
-| Truncate below the least number of the type | 1 2 3 | skipped by `spec:partition.values`: Java wraps round, the text doesn't say | **None** |
+| Truncate below the least number of the type | 1 2 3 | skipped by `spec:partition.values`: Java wraps round, the text doesn't say; crafted | crafted: wrapped round, stopped at the least number, or left as it is |
 | Unknown transforms are ignored for filters | 1 2 3 | refused: crafted | crafted |
 | Transforms with several sources (`source-ids`) | 3 | not implemented, refused: crafted | crafted |
 | Partition fields have unique ids, at least 1000 | 2 3 | `spec:partition.field-ids`, `spec:partition.field-id-reuse` | foreign |
@@ -66,11 +66,11 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | Status, and the snapshot that added or deleted | 1 2 3 | `spec:entry.added-by`, `spec:entry.deleted-by` | foreign |
 | Sequence numbers are inherited by added entries only | 2 3 | `spec:entry.inherited-only-when-added`, `spec:entry.sequence-number` | foreign, duckdb |
 | A file is live once in a snapshot | 2 3 | `spec:manifest.unique-files` | duckdb |
-| Record count, size, format, split offsets | 1 2 3 | `spec:file.record-count`, `spec:file.size`, `spec:file.format`, `spec:file.split-offsets` | **None** for wrong ones |
+| Record count, size, format, split offsets | 1 2 3 | `spec:file.record-count`, `spec:file.size`, `spec:file.format`, `spec:file.split-offsets` | crafted: false ones never change rows, though counts answered from manifests believe the record count, as in Java |
 | Value, null and NaN counts | 1 2 3 | `spec:metrics.value-counts`, `spec:metrics.null-counts`, `spec:metrics.nan-counts` | foreign: filters |
 | Bounds hold all values, without NaN, `-0.0` below `0.0` | 1 2 3 | `spec:metrics.bounds`, `spec:metrics.bounds-no-nan`, `spec:metrics.bounds-form` | foreign: filters |
 | No bounds inside lists and maps | 1 2 3 | `spec:metrics.no-bounds-in-lists` | duckdb |
-| Bounds of `geometry`, `geography` | 3 | **None** here; `../variant/geo.py` compares rows | duckdb |
+| Bounds of `geometry`, `geography` | 3 | crafted: two to four dimensions, NaN, empty ones, only points on a globe | duckdb; crafted: a box over the meridian of 180 degrees |
 | Bounds of `variant` | 3 | `pkg/tabular` "bounds of a variant's fields rule out files" | the same |
 | Column sizes | 1 2 3 | counted, not compared | does not apply |
 | `equality_ids`, no sort order for position deletes | 2 3 | `spec:file.equality-ids`, `spec:file.no-sort-order-of-deletes` | foreign |
@@ -83,9 +83,9 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 |---|---|---|---|
 | Members required by version | 1 2 3 | `spec:metadata.required`, `spec:snapshot.required` | metadata: each one left out |
 | `schema`, `partition-spec` and `manifests` only in version 1 | 1 2 3 | `spec:metadata.dropped-in-v2`, `spec:snapshot.no-manifests-in-v2` | metadata, `pkg/iceberg` "may name its manifests in place" |
-| Current schema, default spec, default order, current snapshot exist | 1 2 3 | `spec:metadata.current-schema`, `.default-spec`, `.default-sort-order`, `.current-snapshot`, `.unique-ids`, `spec:snapshot.schema-id` | metadata, order **None** |
+| Current schema, default spec, default order, current snapshot exist | 1 2 3 | `spec:metadata.current-schema`, `.default-spec`, `.default-sort-order`, `.current-snapshot`, `.unique-ids`, `spec:snapshot.schema-id` | metadata; crafted: without the default order rows can be read, but not sorted by it |
 | `operation` fits what the snapshot did | 2 3 | `spec:snapshot.operation`, `-append`, `-delete` | does not apply |
-| Optional counts of a summary are right | 1 2 3 | `spec:snapshot.summary-counts` | **None** for wrong ones |
+| Optional counts of a summary are right | 1 2 3 | `spec:snapshot.summary-counts` | crafted: false, not numbers, or left out |
 | Sequence numbers and times grow | 2 3 | `spec:snapshot.sequence-number-grows`, `spec:snapshot.time-grows` | does not apply |
 | `snapshot-log`, `metadata-log` | 1 2 3 | `spec:metadata.snapshot-log`, `spec:metadata.metadata-log` | duckdb: time travel |
 | Branches and tags, `main` is the current snapshot | 2 3 | `spec:refs.fields`, `spec:refs.tag-fields`, `spec:metadata.main-ref`, writes | duckdb, `../history` |
@@ -106,7 +106,7 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | One vector for a data file, of its partition, which replaces its delete files | 3 | `spec:delete.one-vector-per-file`, `spec:delete.vector-partition`, writes | foreign |
 | Equality deletes apply to files with a lower sequence number, of the same partition or all | 2 3 | not written, compaction applies them: foreign; `spec:delete.equality-columns` | foreign (Flink), duckdb |
 | Equality deletes on columns dropped or promoted since, null equals null | 2 3 | does not apply | foreign, duckdb |
-| Equality deletes on `float`, `double` | 2 3 | does not apply | not allowed, refused; **None** |
+| Equality deletes on `float`, `double` | 2 3 | does not apply | not allowed, refused: crafted |
 | Position deletes with the deleted row (`row`, id 2147483544) | 2 | not written | crafted |
 
 ## File formats and serialization

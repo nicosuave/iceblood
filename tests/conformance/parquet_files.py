@@ -15,7 +15,6 @@ from compare import duck
 BIN = os.path.abspath(sys.argv[1]); ROOT = corpora.fetch('apache/parquet-testing') + '/'
 UNSUPPORTED = {
     'data/int32_with_uuid_logical_type': 'an annotation that does not fit its type',
-    'data/map_no_value': 'maps without values',
     'data/finite_vector': 'VECTOR, a draft', 'data/encrypt': 'encryption', 'data/uniform_encryption': 'encryption', 'data/aes256': 'encryption',
     'data/int96_from_spark': 'an INT96 whose day number overflowed in Spark', 'data/nation.dict-malformed': 'a dictionary page whose size is wrong', 'data/large_string_map.brotli': 'Brotli',
 }
