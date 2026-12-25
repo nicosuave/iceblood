@@ -32,6 +32,6 @@ if [ -n "$test" ]; then exec blood test; fi
 blood build site.main -o site
 cd "$root"
 "$into/site" "$out" $clean ${demo:+--demo}
-cp assets/icon-128.png assets/icon-512.png apps/site/static/og.png apps/site/static/_headers "$out/"
+cp assets/icon-128.png assets/icon-512.png apps/site/static/og.png apps/site/static/og-demo.png apps/site/static/_headers "$out/"
 rm -rf "$out/demo"
 if [ -n "$demo" ]; then cp -R "$demo" "$out/demo"; fi
