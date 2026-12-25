@@ -4,7 +4,7 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 
 ## Results
 
-<!-- chart: bars of Total, Peak memory -->
+<!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache | Peak memory |
 |---|---:|---:|---:|---:|
@@ -19,14 +19,13 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 - **Total** is the sum of the query times. **Speedup** is the geometric mean over the queries of the engine's time divided by iceblood's; below 1x iceblood is slower.
 - **Without the data cache, iceblood is slower than Quixote's hand-written plans**: by total, by geometric mean, and on 13 of 22 queries (Q1 to Q5, Q9 to Q11, Q13, Q16, Q18, Q21, Q22). Q21 (0.59 s) and Q18 (0.49 s) cost the most. Quixote's SQL is faster on Q1, Q3, Q4, Q5, Q8 and Q18, and Polars on Q2, Q11 and Q22.
 - **With it**, iceblood is slower than the hand-written plans on Q18 (0.88 s vs. 0.50 s), and slower than Quixote's SQL on Q4 and Q18.
-- **Memory**: iceblood has the highest peak with its data cache. Without it, the peak is still about four times that of Quixote's hand-written plans.
 
 ## Method
 
 - **Rounds**: three, with the engine order forward, reversed and rotated. Before every engine the laptop cools down to about 45 °C, because an engine that starts on a cool laptop is otherwise favored.
 - **Runs**: each engine runs all queries in one process per round, each query once untimed and then three times timed. Query times are medians of the nine timed runs.
 - **Files**: written by DuckDB 2.0.1 with ZSTD, 65,536 rows per row group, and no page index.
-- **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, up to a quarter of the machine's memory (`--cache-memory`). The other engines read the files again from the OS page cache. The rows without the data cache (`--cache-memory 0`) are the like-for-like comparison.
+- **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, up to a quarter of the machine's memory (`--cache-memory`). The other engines read the files again from the OS page cache. The rows without the data cache (`--cache-memory 0`) are the like-for-like comparison. Peak memory is the highest of all engines with the data cache, and about four times that of Quixote's hand-written plans without it.
 - **Hand-written plans**: Quixote and Polars run query plans written by hand for TPC-H, which skips SQL parsing and optimization. iceblood, DuckDB and Quixote's SQL row start from SQL text and go through their planners.
 - **First runs** are not included. In an earlier run at SF10 on this laptop, iceblood 2bb1fd09 was slower than Quixote on the first run (0.77x to 0.85x), see [Quixote on local Parquet](quixote.md).
 

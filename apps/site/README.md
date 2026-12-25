@@ -1,7 +1,7 @@
 # Documentation and benchmark site
 
-A static site rendered from [README.md](../../README.md) and [docs/](../../docs/README.md). The generator is written in Blood; the Markdown files are its only source, so
-a change to a page needs no change here.
+A static site rendered from [docs/](../../docs/README.md), with a [front page](front.md) of its own. The generator is written in Blood; a change to a page of docs/ needs no
+change here.
 
 ```sh
 apps/site/build.sh                                    # renders to target/site/out
@@ -11,7 +11,7 @@ python3 -m http.server -d target/site/out 8080        # any static server works,
 
 | Part of the site | Source |
 |---|---|
-| Front page | The introduction, benchmarks, features and current limitations of README.md. Its tables have chart comments too |
+| Front page | [front.md](front.md). The headline is README.md's first paragraph. `<!-- results of README.md -->` stands for the conditions and the chart of README.md's section with the same title, so no number is written twice |
 | Navigation | The tables of `docs/README.md` and `docs/benchmarks/README.md`, in their order |
 | Benchmark overview | Every report listed in `docs/benchmarks/README.md` that has a bar chart, with its first chart and the list below that table |
 | Charts | Tables that follow a `<!-- chart: .. -->` comment, see [Adding a report](../../docs/benchmarks/README.md#adding-a-report) |
