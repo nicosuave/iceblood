@@ -1,5 +1,5 @@
 """One table in Iceberg's REST catalog and its twin in DuckDB, read by every engine and checked against the specification. For the other scripts here."""
-import os, sys, re, time, logging, subprocess, warnings, traceback
+import os, sys, re, time, logging, subprocess, threading, warnings, traceback
 from collections import Counter
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'spark'))
 from lab import Lab
@@ -15,17 +15,24 @@ SPARK_TYPES = {'varchar': 'string', 'timestamp': 'timestamp_ntz', 'timestamptz':
 
 
 def in_parts(script, kinds):
-    """The kinds of table to make here: those named in the arguments. Without any, runs `script` as four processes, adds up what they say and ends."""
+    """The kinds of table to make here: those named in the arguments. Without any, runs `script` as up to four processes, adds up what they say and ends."""
     only = sys.argv[2:]
     if only: return [k for k in kinds if any(x in k for x in only)]
-    parts = [subprocess.Popen([sys.executable, script, sys.argv[1], *kinds[i::4]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for i in range(4)]
-    total = Counter(); bad = 0
-    for p in parts:
-        out = p.communicate()[0]; print(out, flush=True); bad |= p.returncode
-        for who, said in re.findall(r"^TOTAL (.{10}) (.*)$", out, re.M): total.update({(who, k): int(n) for n, k in re.findall(r"(\d+) ([^,]+)", said)})
-    print('All four:')
+    # Each has a Spark, a Trino and a Flink, about 4 GB together.
+    n = max(1, min(4, os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') // 5_000_000_000))
+    parts = [subprocess.Popen([sys.executable, '-u', script, sys.argv[1], *kinds[i::n]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for i in range(n)]
+    total = Counter()
+    def follow(p):
+        for line in p.stdout:
+            print(line, end='', flush=True)
+            if m := re.match(r'TOTAL (.{10}) (.*)$', line): total.update({(m[1], k): int(n) for n, k in re.findall(r'(\d+) ([^,]+)', m[2])})
+    threads = [threading.Thread(target=follow, args=(p,)) for p in parts]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    bad = max(abs(p.wait()) for p in parts)
+    print('All together:')
     for who in dict.fromkeys(w for w, _ in total): print(' ', who, ', '.join(f'{n} {k}' for (w, k), n in total.items() if w == who))
-    sys.exit(bad)
+    sys.exit(bad > 0)
 
 
 def start():

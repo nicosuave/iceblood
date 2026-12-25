@@ -23,7 +23,7 @@ python3 tests/conformance/foreign.py ./iceblood
 | `writes.py` | 29 tables that iceblood writes: types, partition transforms, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, compaction, evolution, tags, branches and upgrades. After each statement Spark, Trino, PyIceberg, DuckDB and iceblood read the table, and `spec.py` checks its files |
 | `foreign.py` | 60 tables that Spark, Trino, PyIceberg and Flink write, in Parquet, ORC and Avro, read by iceblood, then changed by it and read by all |
 
-`writes.py` and `foreign.py` use Iceberg's REST catalog (`../spark/lab.py`), and DuckDB holds the expected rows. Without more arguments they run in four processes, need about 14 GB of memory and take up to an hour;
+`writes.py` and `foreign.py` use Iceberg's REST catalog (`../spark/lab.py`), and DuckDB holds the expected rows. Without more arguments they run in up to four processes with 5 GB of memory each and take an hour or more;
 names or parts of them pick tables (`foreign.py ./iceblood flink_plain`). They fetch Spark, Trino and Flink once and need `pip install duckdb pyarrow pyiceberg fastavro pyspark`.
 `spec.py` checks metadata, manifest lists, manifests, Avro and Parquet field ids, bounds, counts, partition values, deletion vectors and row ids of a table, each under the name of the requirement.
 What a reader can't do (`can't`) is counted apart from what it gets right. `data.py` has the columns, rows and filters, `tables.py` a table and its twin, `trino.py` and `flink.py` start those.
