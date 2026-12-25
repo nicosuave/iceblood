@@ -7,7 +7,7 @@ statistics, expiry, rollback, a branch that is written to and then becomes main,
 `spec.py` and `history.py` check files and metadata against the specification, and states from before are read again until they expire.
 What an engine can't do is counted apart and leaves the table as it was; what iceblood can't is a fault. Without names it runs as up to four processes.
 """
-import random, re, sys, time
+import random, re, sys, time, traceback
 SEED, STEPS = (int(x) for x in (sys.argv[2:4] + ['1', '40'][len(sys.argv[2:4]):])); HOW = sys.argv[2:4]; sys.argv[2:4] = []
 import tables
 from tables import FLINK_TYPES, TRINO_TYPES, Table, in_parts
@@ -280,5 +280,5 @@ class Mixed(Table):
 kinds = in_parts(__file__, list(KINDS), HOW or [str(SEED), str(STEPS)]); L, P, T, D = tables.start(); began = time.time(); F = Flink(L.uri) if any(k.startswith('flink') for k in kinds) else None
 for kind in kinds:
     try: Mixed(kind, *KINDS[kind]).life()
-    except RuntimeError as e: tables.TALLY['stopped early', 'WRONG'] += 1; tables.BAD.append((kind, '', '', '')); print(f'STOPPED {kind}: {str(e)[:700]}', flush=True)
+    except Exception as e: tables.TALLY['stopped early', 'WRONG'] += 1; tables.BAD.append((kind, '', '', '')); print(f'STOPPED {kind}: {str(e)[:700] if isinstance(e, RuntimeError) else traceback.format_exc()}', flush=True)
 print('seed', SEED); tables.end(began)

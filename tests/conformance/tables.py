@@ -175,4 +175,4 @@ class Table:
         old = [k for k in both if s.kind == kind and rows[k] != s.rows.get(k, rows[k]) and now[k][1] <= s.seq]; new = [k for k in both if (s.still is True or s.still and k in s.still) and now[k][1] != s.ids[k][1]]
         if s.what.startswith('create or replace'): moved = back = old = new = []
         s.say('right' if ok and not (moved or back or old or new) else 'WRONG', 'row ids', f'unique {ok}, new ids for {moved[:3]}, older sequence numbers for {back[:3]}, changed rows with their old one {old[:3]}, others with a new one {new[:3]}')
-        s.ids = now; s.rows = rows; s.kind = kind; s.seq = max((x['sequence-number'] for x in s.meta['snapshots']), default=0)
+        s.ids = now; s.rows = rows; s.kind = kind; s.seq = max((x.get('sequence-number', 0) for x in s.meta['snapshots']), default=0)
