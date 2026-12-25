@@ -61,13 +61,18 @@ EXECUTE recent(region := 'eu');
 | `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
 | `default_order` | `ASC` | `ASC` or `DESC`, for `ORDER BY` keys that name no direction |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
+| `immediate_transaction_mode` | `false` | With `true`, `BEGIN` fixes the snapshots of all tables in the current schema. Otherwise a transaction fixes each table's when it first reads it |
+| `max_execution_time` | `0` | Milliseconds after which a statement is stopped with an error, including the time to plan it. `0` is no limit. A commit that has been sent is not stopped |
+| `pivot_limit` | `100000` | A `PIVOT` has to make fewer columns than this |
 | `default_collation` | | The [collation](queries.md#text-time-zones-and-collations) of text that has none of its own: `NOCASE`, `NOACCENT`, `NFC`, or several with dots between |
 | `schema`, `search_path` | | One schema, as with `USE` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
-Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW timezone`, `memory_limit`, `search_path`, `temp_directory`, or `default_null_order` returns one. `SHOW` followed by any other name describes a table. All other options are errors.
+`SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. `RESET` of `default_order`, `default_null_order`, `default_collation`, and `immediate_transaction_mode` goes back to the default instead, as in DuckDB. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `schema`, and `search_path` have one value for both.
+
+Options about DuckDB's progress bar, caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW timezone`, `memory_limit`, `search_path`, `temp_directory`, or `default_null_order` returns one. `SHOW` followed by any other name describes a table. All other options are errors.
 
 ## Data types
 

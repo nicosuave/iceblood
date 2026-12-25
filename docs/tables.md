@@ -156,6 +156,7 @@ DELETE FROM sales.orders o USING old WHERE o.id = old.id;
 TRUNCATE sales.regions;
 ```
 
+- **Several columns at once**: `SET (region, total) = ('uk', 0)` pairs columns with values, and `SET (a, b) = 0` gives one value to all of them.
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
 - **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
@@ -233,8 +234,8 @@ COMMIT;
 
 `COMMIT` makes all changes in one step, and `ROLLBACK` removes the files that were written for them. A CLI invocation that ends without `COMMIT`, or fails, rolls back. Over HTTP and ADBC, transactions are [separate requests](protocol.md#transactions) and [`commit()` / `rollback()`](server.md#transactions).
 
-- **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. Other sessions see nothing before `COMMIT`. `SHOW TABLES`, `information_schema`, and `duckdb_tables()` include tables that the transaction created.
-- **Conflicts**: New rows, and row changes that don't conflict by the rules [above](#concurrent-writers), are committed on top of what other writers did. After a conflict, or if another writer changed a table that the transaction altered, `COMMIT` fails, nothing is changed, and the transaction has to be run again.
+- **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. With `SET immediate_transaction_mode = true`, `BEGIN` reads the metadata of all tables in the current schema, so that they keep the snapshots of that moment. Other sessions see nothing before `COMMIT`. `SHOW TABLES`, `information_schema`, and `duckdb_tables()` include tables that the transaction created.
+- **Conflicts**: New rows, and row changes that don't conflict by the rules [above](#concurrent-writers), are committed on top of what other writers did. After a conflict, or if another writer changed a table that the transaction altered, `COMMIT` fails, nothing is changed, and the transaction has to be run again. Changing a table that the transaction has read fails at once if another writer has changed its columns or partitioning since.
 - **History**: Each statement adds a snapshot, as it does outside a transaction.
 - **Errors**: After a failed statement, only `ROLLBACK` is possible.
 
@@ -269,8 +270,9 @@ DROP SCHEMA archive CASCADE;
 `COMMENT ON TABLE sales.orders IS 'text'`, `COMMENT ON COLUMN sales.orders.total IS 'text'`, and `COMMENT ON VIEW v IS 'text'` store descriptions where Spark and Trino do: the property `comment` of a table or view, and a column's `doc` in the schema. `NULL` removes one. `duckdb_tables()`, `duckdb_columns()`, and `duckdb_views()` show them; `information_schema.tables` loads no metadata, so its `TABLE_COMMENT` is always `NULL`.
 
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
-- **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. For any other change, add a column, `UPDATE` it, and drop the old one.
-- **Defaults**: Adding a column with a `DEFAULT` (backfilled on read for existing rows) requires Iceberg v3.
+- **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. These change metadata alone.
+- **Other type changes**: `ALTER TABLE t ALTER COLUMN c TYPE VARCHAR`, or `TYPE INT USING length(c)` to compute the new values, rewrites the table: it adds a column, fills it like an `UPDATE`, and puts it in the place of the old one, in one commit. It fails if a value can't be cast, if the table is partitioned or sorted by the column, or if another writer changes the table meanwhile. Earlier snapshots keep the old column. Fields inside a struct can only change with the whole column.
+- **Defaults**: Adding a column with a `DEFAULT` (backfilled on read for existing rows) requires Iceberg v3. Defaults are constants, including lists, maps and structs written out as `[1, 2]`, `MAP {'k': 1}` and `{'a': 1}`. Those of lists, maps and structs work in any format version and are kept in the table property `iceblood.default.<field id>`, because Iceberg Java and PyIceberg reject a schema with a nested default; other engines ignore them and write `NULL`. `ADD COLUMN` with one updates the existing rows.
 - **Partitioning**: A new spec applies to new files. Existing files keep theirs, and queries prune both. `rewrite_data_files` moves old files to the current spec.
 - **`CREATE OR REPLACE TABLE`** keeps the old snapshots for time travel, unlike `DROP TABLE` followed by `CREATE TABLE`.
 - **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage (renaming tables without a catalog is not supported).

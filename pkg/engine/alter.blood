@@ -13,8 +13,14 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
             let c: ledger.NewColumn = new_column_of(j, column)?
             if needs_third(c.typ) && o.table.version < 3 { fail said("nanoseconds, variants and geometries need a table of format version 3, which ALTER TABLE .. SET ('format-version' = '3') makes of this one") }
             // The rows that are there have it too.
-            c.initial = c.write.clone()
-            evolved(o, .Add { column: move c }, false, mut lake, pool)?
+            if c.typ is .One { .. } || c.write.len() == 0 {
+                c.initial = c.write.clone()
+                evolved(o, .Add { column: move c }, false, mut lake, pool)?
+                return
+            }
+            if column.name.contains(".") { fail .Unsupported { what: "a default for a list, map or struct inside a struct" } }
+            if c.required { fail .Unsupported { what: "adding a list, map or struct with a default as NOT NULL" } }
+            with_default(j, name, column, mut lake, pool)?
         }
         .DropColumn { name: c, absent: unless } => {
             if unless && column_called(o, c) is .None { return }
@@ -32,23 +38,39 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
                 .Unknown => fail .Ledger { error: .Unsure { name: name.clone() } },
             }
         }
-        .ColumnType { name: c, typ, collation } => {
-            let .One { name: t } = shape_for(typ) catch { e => fail located(j.text, e) } else { fail .Unsupported { what: "turning a column into a list, a map or a struct" } }
-            let text: Vec<str> = if collation.len() > 0 { column_collation(collation, .One { name: t.clone() }) catch { e => fail located(j.text, e) } } else { [] }
-            evolved(o, .Retype { name: c.clone(), typ: t.clone() }, false, mut lake, pool)?
-            let .Some(f) = column_called(o, c) else { return }
-            let key: (str, str) = ledger.collation_prop(f.id, if text.len() > 0 { text[0] } else { "" })
-            if o.prop(key.0, "") == key.1 { return }
-            o = open_target(name, mut lake, pool)?
-            evolved(o, if text.len() > 0 { .SetProps { items: [key] } } else { .RemoveProps { keys: [key.0.clone()] } }, false, mut lake, pool)?
+        .ColumnType { name: c, typ, collation, by } => {
+            let to: ledger.Shape = shape_for(any_length(typ)) catch { e => fail located(j.text, e) }
+            let text: Vec<str> = if collation.len() > 0 { column_collation(collation, to) catch { e => fail located(j.text, e) } } else { [] }
+            let whole: Option<tabular.Field> = column_called(o, c)
+            if by.len() == 0 && to is .One { name: t } {
+                // Metadata alone, where readers can widen what is stored.
+                let wider: bool = if whole is .Some(f) { f.nested.len() == 0 && (f.label == t || ledger.can_become(f.label, t, o.table.version)) } else { true }
+                if wider {
+                    evolved(o, .Retype { name: c.clone(), typ: t.clone() }, false, mut lake, pool)?
+                    let .Some(f) = whole else { return }
+                    let key: (str, str) = ledger.collation_prop(f.id, if text.len() > 0 { text[0] } else { "" })
+                    if o.prop(key.0, "") == key.1 { return }
+                    o = open_target(name, mut lake, pool)?
+                    evolved(o, if text.len() > 0 { .SetProps { items: [key] } } else { .RemoveProps { keys: [key.0.clone()] } }, false, mut lake, pool)?
+                    return
+                }
+            }
+            let .Some(f) = whole else { fail said(if c.contains(".") { "USING can't change a field inside a struct: change the whole column" } else { "there is no column $c" }) }
+            rewritten(j, name, f, typ, collation, if by.len() > 0 { by[0].clone() } else { .Column { path: [f.name.clone()], at: 0 } }, mut lake, pool)?
         }
         .Required { name: c, required } => {
-            if required { all_have(j, name, c, o, mut lake, pool)? }
+            if required { all_have(j, name, c, "", o, mut lake, pool)? }
             evolved(o, .Require { name: c.clone(), required: required }, required, mut lake, pool)?
         }
         .Default { name: c, value } => {
             let .Some(f) = column_called(o, c) else { fail said("there is no column $c") }
-            let v: str = if value.len() == 0 { "" } else if f.nested.len() > 0 { fail .Unsupported { what: "defaults of lists, maps and structs" } } else { default_json(j, value[0], .One { name: f.label.clone() })? }
+            if f.nested.len() > 0 {
+                let v: str = if value.len() == 0 { "" } else { default_json(j, value[0], shape_of_part(f.nested, 0, true)?)? }
+                let e: ledger.Edit = o.nested_default(f.id, v) catch { _ => fail said("the metadata of the table can't be read") }
+                evolved(o, e, false, mut lake, pool)?
+                return
+            }
+            let v: str = if value.len() == 0 { "" } else { default_json(j, value[0], .One { name: f.label.clone() })? }
             evolved(o, .Default { name: c.clone(), value: v }, false, mut lake, pool)?
         }
         .SetOptions { items } => {
@@ -81,6 +103,50 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
     }
 }
 
+/// What a column is called while it is filled, before it takes the place of another.
+priv const MADE: str = "\0made"
+
+/// Gives column `f` the type `typ` and the values of `by`: adds a column, fills it, and puts it where `f` is, in one transaction. Iceberg
+/// can't change the type of what is stored otherwise.
+priv fn rewritten(j: Job, name: Vec<str>, f: tabular.Field, typ: sql.TypeDef, collation: str, by: sql.Expr, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let inside: bool = lake.in_turn()
+    if !inside { lake.begin(false)? }
+    let done: Result<(), Error> = try {
+        alter(j, name, false, .AddColumn { column: sql.ColumnDef { name: MADE.clone(), typ: typ.clone(), collation: collation.clone(), required: false, initial: [], at: 0 }, absent: false }, mut lake, pool)?
+        let d: Done = amend(j, .Update { name: name.clone(), alias: "", sets: [sql.Assign { column: MADE.clone(), value: [by.clone()], at: 0 }], from: [], filter: [] }, mut lake, pool)?
+        for a in mut d.rows { a.close() }
+        let o: ledger.Open = open_target(name, mut lake, pool)?
+        if f.required { all_have(j, name, MADE, f.name, o, mut lake, pool)? }
+        evolved(o, .Replace { name: f.name.clone(), by: MADE.clone() }, false, mut lake, pool)?
+    }
+    if done is .Err(e) {
+        if !inside { lake.break_turn(); lake.end(false, pool)? }
+        fail e.clone()
+    }
+    if !inside { lake.end(true, pool)? }
+}
+
+/// Adds column `c`, a list, map or struct, gives the rows that are there its default, and then makes it that of new ones, in one transaction.
+/// Other readers know no initial default for those, so the rows get the value itself.
+priv fn with_default(j: Job, name: Vec<str>, c: sql.ColumnDef, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let inside: bool = lake.in_turn()
+    if !inside { lake.begin(false)? }
+    let done: Result<(), Error> = try {
+        let plain: sql.ColumnDef = c.clone()
+        plain.initial = []
+        alter(j, name, false, .AddColumn { column: move plain, absent: false }, mut lake, pool)?
+        let o: ledger.Open = open_target(name, mut lake, pool)?
+        let d: Done = if o.table.snapshot is .None { Done {} } else { amend(j, .Update { name: name.clone(), alias: "", sets: [sql.Assign { column: c.name.clone(), value: c.initial.clone(), at: 0 }], from: [], filter: [] }, mut lake, pool)? }
+        for a in mut d.rows { a.close() }
+        alter(j, name, false, .Default { name: c.name.clone(), value: c.initial.clone() }, mut lake, pool)?
+    }
+    if done is .Err(e) {
+        if !inside { lake.break_turn(); lake.end(false, pool)? }
+        fail e.clone()
+    }
+    if !inside { lake.end(true, pool)? }
+}
+
 /// The column called `name`, or the field of a struct that `name` leads to.
 priv fn column_called(o: ledger.Open, name: str) -> Option<tabular.Field> {
     for f in o.table.fields { if same_name(f.name, name) { return .Some(f.clone()) } }
@@ -93,8 +159,8 @@ priv fn evolved(o: ledger.Open, e: ledger.Edit, pinned: bool, mut lake: Lake, po
     lake.keep(t)
 }
 
-/// Refuses unless every row of `o` has a value in `column`.
-priv fn all_have(j: Job, name: Vec<str>, column: str, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+/// Refuses unless every row of `o` has a value in `column`, which the refusal calls `shown` if that says anything.
+priv fn all_have(j: Job, name: Vec<str>, column: str, shown: str, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let .Some(f) = column_called(o, column) else { fail said("there is no column $column") }
     if f.inside { fail .Unsupported { what: "NOT NULL for a field inside a struct" } }
     let q: sql.Query = sql.select_from(
@@ -105,7 +171,7 @@ priv fn all_have(j: Job, name: Vec<str>, column: str, o: ledger.Open, mut lake: 
     let ts: Vec<TableInfo> = open_all(just(name), j.text, j.known, mut lake, pool)?
     ts[0].table = o.table.clone()
     let s: Statement = optimize(bind(q, ts, j.known) catch { e => fail located(j.text, e) })
-    if j.run(Prepared { statement: move s, tables: move ts }, pool)?.rows() > 0 { fail said("column ${f.name} has nulls") }
+    if j.run(Prepared { statement: move s, tables: move ts }, pool)?.rows() > 0 { fail said("column ${if shown.len() > 0 { shown } else { f.name }} has nulls") }
 }
 
 // ---- DROP ----
