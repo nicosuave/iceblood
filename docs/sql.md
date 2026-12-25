@@ -174,7 +174,6 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error.
 - **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`.
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
-- **`infinity`**: `DATE` and `TIMESTAMP` do not support `infinity`.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
 - **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always in UTC (`+00`). Outside UTC, `generate_series` by days or months, `date_part` with a list of parts, and `%z` in `strftime` are not supported for `TIMESTAMPTZ`.
 - **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type is stored as `VARCHAR`, which does not check values or keep the order of the names.

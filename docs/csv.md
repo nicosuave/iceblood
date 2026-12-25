@@ -73,7 +73,7 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 ## Differences from DuckDB
 
 - **Numeric types**: Integers beyond 64 bits are `DECIMAL(38, 0)` instead of `HUGEINT`, and those beyond 38 digits stay `VARCHAR`. `FLOAT` is read as `DOUBLE`, and `DECIMAL(p, s)` is not accepted in `auto_type_candidates`.
-- **Dates and times**: `infinity`, `epoch`, BC dates, `24:00:00`, and times with zone names (`Europe/Berlin`) are not inferred and stay `VARCHAR`.
+- **Dates and times**: `epoch`, BC dates, `24:00:00`, and times with zone names (`Europe/Berlin`) are not inferred and stay `VARCHAR`.
 - **`union_by_name`**: Columns whose types have no common supertype become `VARCHAR`, where DuckDB picks one that can fail on conversion.
 - **`ignore_errors`**: A row is skipped if any typed column fails to convert, including columns the query does not select. Rejected rows cannot be stored (`store_rejects`).
 - **Buffers**: Rows do not have to fit in `buffer_size`, which is accepted and otherwise ignored.
