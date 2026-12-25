@@ -356,7 +356,7 @@ A native driver for Python, Go, Rust, R and C, with parameters, transactions, ca
 
 ### Notebook
 
-SQL and Markdown cells, charts and pivot tables in the browser or a native macOS window, saved as a `.sql` file. [Notebook](../../docs/notebook.md)
+SQL and Markdown cells, charts and pivot tables, saved as a `.sql` file. It runs in the browser, on Windows and on macOS: `brew install --cask nicosuave/tap/iceblood-notebook`. [Notebook](../../docs/notebook.md)
 
 ### Profiles and traces
 
