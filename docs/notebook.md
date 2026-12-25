@@ -4,17 +4,19 @@
 
 ## Install on macOS
 
-*Iceblood Notebook.app* contains the window and the engine and needs nothing else. It requires Apple silicon and macOS 15 or newer.
+```sh
+brew install --cask nicosuave/tap/iceblood-notebook
+```
 
-1. Open the latest successful [CI run of `main`](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess) and download **Iceblood Notebook.zip** under *Artifacts*. This requires a GitHub account; artifacts are kept for 7 days.
-2. Unpack it and move *Iceblood Notebook* to *Applications*.
-3. Open it. The app is signed ad hoc and not notarized by Apple, so macOS blocks the first start of a downloaded copy. Choose *Done*, then *Open Anyway* in *System Settings > Privacy & Security*, and confirm. Each new version asks again.
-
-`xattr -dr com.apple.quarantine "/Applications/Iceblood Notebook.app"` has the same effect as step 3.
+This installs *Iceblood Notebook.app*, which contains the window and the engine and needs nothing else. It requires Apple silicon and macOS 15 or newer, and is signed and notarized by Apple. Without Homebrew, unpack `iceblood-notebook-*-macos-arm64.zip` from the [releases page](https://github.com/nicosuave/iceblood/releases/latest) and move the app to *Applications*.
 
 - **Files**: `.sql` and `.sqlnb` files open with *Open With* in the Finder, or when dropped on the app's icon. The app has one window, so a file replaces the open notebook, which is saved first; of several files the first is opened.
 - **Catalogs**: The app attaches them from `~/.iceblood/init.sql`. It does not see environment variables that a shell profile sets, such as `ICEBERG_CATALOG_URI` or `AWS_PROFILE`. Command line options are not available; use `iceblood notebook` for them.
-- **Command line**: The app contains the `iceblood` command at `/Applications/Iceblood Notebook.app/Contents/MacOS/iceblood`.
+- **Command line**: The app contains the `iceblood` command at `/Applications/Iceblood Notebook.app/Contents/MacOS/iceblood`. A separately installed `iceblood notebook` opens the window of the app in *Applications*.
+
+## Install on Windows
+
+Unpack `iceblood-notebook-*-windows-x86_64.zip` from the [releases page](https://github.com/nicosuave/iceblood/releases/latest) and start `iceblood-notebook.exe`, or run `iceblood notebook FILE` in that folder. It contains the engine and requires an x86-64 CPU with AVX2.
 
 ## Build from source
 
