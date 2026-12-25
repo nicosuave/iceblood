@@ -44,13 +44,14 @@ ORDER BY id;
 
 | Syntax | Result |
 |---|---|
-| `* EXCLUDE (day)` | All columns but `day` |
+| `* EXCLUDE (day)` | All columns but `day`. With `USING (day)`, `EXCLUDE (a.day)` drops only the column of `a`, and that of the other table is shown |
 | `* REPLACE (upper(region) AS region)` | All columns, with `region` computed |
 | `* RENAME (total AS amount)` | All columns, with `total` renamed |
 | `* LIKE 'c%'` | Columns whose name matches |
 | `max(COLUMNS(*))` | One `max` per column |
 | `COLUMNS('^(day\|total)$')` | Columns whose name matches a regular expression. `AS '\1_x'` names them by its groups |
 | `COLUMNS(lambda c: c LIKE 't%')` | Columns for whose name the lambda is true |
+| `COLUMNS([c FOR c IN * IF c <> 'day'])` | The same as a list comprehension |
 | `coalesce(*COLUMNS(...))` | All matching columns as arguments of one call |
 
 ```sql
@@ -345,7 +346,7 @@ FROM paths ORDER BY node;
 └───────┴───────┘
 ```
 
-Columns outside the key are aggregated, by default with `last`. In the recursive part, `paths` holds the rows changed by the last iteration and `recurring.paths` the whole table.
+Columns outside the key are aggregated, by default with `last`. In the recursive part, `paths` holds the rows changed by the last iteration and `recurring.paths` the whole table. Without `USING KEY`, `recurring.paths` holds all rows found so far. The recursive part can contain further recursive CTEs, which run once per iteration.
 
 ## Set operations
 

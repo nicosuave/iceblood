@@ -44,7 +44,8 @@ EXECUTE recent(region := 'eu');
 
 - **Lifetime**: Everything lasts until the session ends. Put statements into [`init.sql`](storage.md#configuring-catalogs-with-initsql-and-attach) to have them in every session. `SET VARIABLE` there takes a constant, not a query.
 - **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views. Sequences are not available there, since every request starts from the same session.
-- **Macros**: Overloading by arity (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. Column references in arguments always resolve in the calling query.
+- **Macros**: Overloading by arity (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. Column references in arguments always resolve in the calling query. A macro with one aggregate can be called with `OVER (...)`. A scalar and a table macro may share a name: `DROP MACRO` drops the scalar one first, `DROP MACRO TABLE` the table one.
+- **Variables**: `$name` outside `PREPARE` reads the variable `name` and fails if it isn't set, where `getvariable('name')` gives `NULL`. `EXECUTE` takes named parameters without a value from the variables of the same names.
 - **Temporary tables**: Support everything that Iceberg tables do, including `UPDATE`, `MERGE`, `ALTER TABLE`, and indexes. Their files are kept in `temp_directory`, uncompressed unless `write.parquet.compression-codec` is set, and removed when the session ends.
 - **Temporary names**: `big`, `temp.big`, and `temp.main.big` are the same table. A temporary table or view hides a table of the same name in the current schema. No catalog is needed.
 - **Types**: `CREATE TYPE name AS` any type, or `AS ENUM (SELECT ...)` for the distinct values of a query. A name works in casts, columns, macro parameters, and other types. It is resolved at statement execution, so dropping it does not affect dependent objects.
@@ -196,12 +197,11 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - Collations of a language (`COLLATE de`) and `SET default_collation`
 - `BIGNUM`
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
-- In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list. `recurring.t` without `USING KEY`
+- In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
 - `COMMENT ON` for columns of views and for sequences, types, and macros
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
 - Subqueries in the condition of an `ASOF` join
-- A recursive CTE inside the recursive part of another
 - Subqueries inside lambdas
 
 ### Planner limits
