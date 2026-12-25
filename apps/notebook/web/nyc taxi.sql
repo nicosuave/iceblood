@@ -22,6 +22,14 @@ WHERE data_file_year BETWEEN 2018 AND 2022 AND (data_file_year, data_file_month)
 GROUP BY ALL
 ORDER BY ALL;
 
+-- @aprils [Rides each April, against the year before]
+-- metric { x: "april", y: "trips", compare: "before" }
+SELECT 'April ' || data_file_year AS april, count(*) AS trips, lag(count(*)) OVER (ORDER BY data_file_year) AS before
+FROM trips
+WHERE data_file_month = 4 AND data_file_year BETWEEN 2018 AND 2022
+GROUP BY data_file_year
+ORDER BY data_file_year;
+
 /* md
 April 2020 had 238,090 rides, 3% of the year before. Zoom in on the month before that. Partition pruning leaves 17 data files of about a thousand, and of their 20 columns the query reads one. An `ASOF JOIN` gives each day the latest announcement.
 */
@@ -229,7 +237,49 @@ GROUP BY ALL
 ORDER BY ALL;
 
 /* md
-## 7. Time travel
+## 7. The same spring in Madrid
+
+Another continent, another catalog: `ATTACH` adds the Iceberg REST catalog of Madrid's open data, 531 tables. One `JOIN` puts the city's bus riders beside New York's taxis, with February 2020 as 100. Madrid's buses came back to 88. New York's yellow cabs stayed near half.
+*/
+;
+
+-- @attach [Madrid's catalog]
+ATTACH IF NOT EXISTS '' AS madrid (TYPE iceberg, ENDPOINT 'https://storage.googleapis.com/carto-portolan-madrid/madrid-opendata',
+  AUTHORIZATION_TYPE 'none', ACCESS_DELEGATION_MODE 'none');
+
+-- @two_cities [Riders per month, February 2020 = 100]
+-- line { x: "month", y: ["Madrid buses", "New York taxis"] }
+WITH riders AS (
+  SELECT date_trunc('month', strptime("Fecha", '%d/%m/%Y'))::date AS month, sum("TotalViajeros"::bigint) AS n
+  FROM madrid.tab.emt_demanda_diaria_de_viajeros_de_autobus
+  GROUP BY ALL
+), taxis AS (
+  SELECT make_date(data_file_year::int, data_file_month::int, 1) AS month, count(*) AS n
+  FROM trips
+  WHERE data_file_year BETWEEN 2019 AND 2022 AND (data_file_year, data_file_month) <> (2022, 12)
+  GROUP BY ALL
+)
+SELECT month,
+       round(100.0 * riders.n / first(riders.n) FILTER (month = '2020-02-01') OVER (), 1) AS "Madrid buses",
+       round(100.0 * taxis.n / first(taxis.n) FILTER (month = '2020-02-01') OVER (), 1) AS "New York taxis"
+FROM riders JOIN taxis USING (month)
+ORDER BY month;
+
+/* md
+A calendar shows weekends, Easter and August at a glance, and one hole: storm Filomena. January 9, 2021 is missing from the data, and on January 10 the buses of Madrid carried **26 people**.
+*/
+;
+
+-- @madrid_2021 [Bus riders in Madrid, every day of 2021]
+-- calendar-heatmap { x: "day", y: "riders", weekStart: "monday" }
+SELECT strptime("Fecha", '%d/%m/%Y')::date AS day, sum("TotalViajeros"::bigint) AS riders
+FROM madrid.tab.emt_demanda_diaria_de_viajeros_de_autobus
+WHERE "Fecha" LIKE '%/2021'
+GROUP BY ALL
+ORDER BY ALL;
+
+/* md
+## 8. Time travel
 
 An Iceberg table keeps its snapshots. This one was loaded in 109 commits on January 7, 2026, and each of them can still be queried as if it were the latest.
 */
@@ -249,7 +299,7 @@ SELECT 'now', count(*)
 FROM trips;
 
 /* md
-## 8. Under the hood
+## 9. Under the hood
 
 `EXPLAIN ANALYZE` shows what the engine did: files skipped, row groups and pages read, bytes, requests, and how long it waited for the network. Step times show as zero: the module has no clock for them yet.
 */
@@ -276,6 +326,6 @@ WHERE data_file_year = 2020 AND data_file_month = 4
 ORDER BY pickup_datetime;
 
 /* md
-Data: [NYC Taxi and Limousine Commission](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page), published as an Iceberg table by Google. Amounts and distances are rounded to whole numbers there.
+Data: [NYC Taxi and Limousine Commission](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page), published as an Iceberg table by Google. Amounts and distances are rounded to whole numbers there. Bus riders: Ayuntamiento de Madrid, as an Iceberg catalog by CARTO.
 */
 ;

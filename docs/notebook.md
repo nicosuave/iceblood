@@ -90,7 +90,7 @@ Charts and pivot tables are computed from the first 10,000 rows, up to 8 MiB. Th
 - **Copy**: Copies all rows of the table, as filtered and sorted, and its visible columns with a header as tab-separated text, up to 64 MiB. Export larger results.
 - **Progress**: A running cell shows its elapsed time and the share of row groups scanned, estimated as in the [shell](shell.md).
 - **Export**: *Export chart* in the cell menu writes the chart as SVG, in light colors. *Export result* writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
-- **Number format**: Thousands separators; `FLOAT` and `DOUBLE` of 1 or more are rounded to two decimals. Copies keep the full value.
+- **Number format**: Chosen per column from its first 1,000 values, and used in tables, chart tooltips and number tiles. Decimals that are zero in every row are omitted. Otherwise all values have the same number of decimals: at most two, more if the median is below 0.1, and always two for a `DECIMAL` with scale 2. A value that would round to zero shows its first two significant digits. Thousands have separators, except in columns whose name ends in a word such as `id`, `key`, `code` or `zip`, and in years. Copies and exports keep the full value.
 
 | Column type | Filter operators |
 |---|---|
@@ -182,6 +182,7 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `control` | Individuals chart of `y` in the order of `x`: mean and limits at 3 standard deviations, estimated as the mean moving range / 1.128. Points outside are highlighted |
 | `calendar-heatmap` | `y` summed per day of `x`, in weeks. Days without rows are zero |
 | `correlation` | Pearson correlation of each pair of `fields`, over the rows that have both values |
+| `metric` | Tiles with a value as text, eight at most. If `x` is a number or time, one per column of `y`: the value at the last `x` over a line of all values. If `x` is text, one per row. Without `x`, one per column of `y` from the last row. `y` defaults to the first numeric column. `compare` is a column, or a list as long as `y`, and shows the relative change from its value |
 | `radial`, `radial-line`, `radial-area` | `y` summed per `x` around a circle. With `clock`, `x` is a timestamp and rows are placed by hour |
 
 - **Defaults**: The first temporal or text column over the first other numeric column, colored by the next text column; a line for temporal `x`, bars otherwise.
@@ -265,7 +266,7 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
 
 ## App view
 
-*App* in the title bar shows the results without their statements, as a grid of charts and tables under a bar of inputs and filters. Cells that return no rows and Markdown are left out. Filters are kept while the notebook is open, not saved in the file, and do not affect the notebook view.
+*App* in the title bar shows the notebook without its statements: Markdown across the page, and between it charts and tables two abreast, under a bar of inputs and filters. A result alone between two texts takes the full width. Cells that return no rows are left out. Filters are kept while the notebook is open, not saved in the file, and do not affect the notebook view.
 
 | Control | Applies to | Condition |
 |---|---|---|
