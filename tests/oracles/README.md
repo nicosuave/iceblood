@@ -50,5 +50,5 @@ error, a crash and a query over 20 s are findings like a wrong answer.
 ## Do they find anything?
 
 `mutants.py` builds the engine with one wrong rewrite at a time, in a throwaway worktree, and tells which of them
-`check.py` finds and by which oracle. The results are in [docs/verification.md](../../docs/verification.md#wrong-rewrites).
+`check.py` finds and by which oracle. The results are in [docs/verification.md](../../docs/verification.md#planner-rewrites-of-filters).
 A new rewrite with a condition that is easy to forget belongs in its list.
