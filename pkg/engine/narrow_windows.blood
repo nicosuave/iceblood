@@ -1,6 +1,15 @@
 /// Chains of windows over wide rows, with projections between them. The columns that only pass through stay where they are, and
-/// the chain runs on the others: see [[exec.Context.narrowed]].
+/// the chain runs on the others: see [[exec.Context.narrowed]]. Rows that don't fit in memory, and of which the windows read much, are
+/// split once for all windows of a chain: see [[by_pieces]].
 namespace engine
+
+/// Windows that read at most this share of the rows' bytes leave the others where they are even if rows could be split by keys that all
+/// windows have. Loading the wide columns and storing them once more then takes longer than putting the results beside them.
+priv const FEW_BYTES: f64 = 0.25
+
+/// Windows cost less when only the columns they read move, which takes as many passes as when all do. The rows that stay are read
+/// once more, so a fifth of the bytes has to.
+priv const MOST_BYTES: f64 = 0.8
 
 /// Rows of `p`, a window, where its chain can leave out columns that take much to carry along. `.None` if it can't.
 priv fn narrow_windows(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Option<Pipe>
@@ -8,21 +17,26 @@ priv fn narrow_windows(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Poo
 {
     if !r.opt.takes(.NarrowWindows) { return .None }
     let (levels, base) = window_chain(p)
-    if base is .Stored { .. } { return .None }
+    if base is .Stored { table, .. } && r.settled.contains(table) { return .None }
     let limited: bool = r.ctx.memory() != std.u64.MAX
     let copies: u64 = [q.clone() for q in levels if computes(q)].len()
-    if copies == 0 && !limited || split_outputs(levels, p.outputs()).wide == 0 { return .None }
+    let by: Vec<u64> = if !limited || base is .Stored { table, .. } && r.unsplit.contains(table) { [] } else { common_keys(levels) }
+    if copies == 0 && !limited || by.len() == 0 && split_outputs(levels, p.outputs()).wide == 0 { return .None }
 
     // From here on the rows are there, and whatever comes next starts from them.
     let calls: Vec<exec.WindowCall> = calls_of(levels[levels.len() - 1])
-    let t: u64 = rows_to_rank(mut r, base, keys_through_chain(r, levels, ks), calls, .None, pool)?
+    let t: u64 = rows_to_rank(mut r, base, keys_through_chain(r, levels, ks), calls, .None, pool, .None, by)?
     let ids: Vec<u64> = base.outputs()
     let leaf: Plan = .Stored { table: t, ids: ids.clone() }
+    // What is decided here holds for the windows further down too.
+    r.settled.push(t)
     let all: Split = split_outputs(levels, p.outputs())
     let spills: bool = r.ctx.windows_spill(t, calls.len())
+    let share: f64 = if spills { r.ctx.share_of(t, reads_below(levels, all.made))? } else { 0.0 }
+    if spills && by.len() > 0 && share > FEW_BYTES { return .Some(table_pipe(by_pieces(mut r, levels, p.outputs(), t, ids, by, pool)?)) }
     // Rows that are written from memory come in the order of the last window if that makes them smaller.
     let ordered: bool = !spills && calls_of(p).len() > 0 && r.written.contains(calls_of(p)[0].id)
-    let pays: bool = if spills { r.ctx.is_wider(t, reads_below(levels, all.made))? } else { r.ctx.rows(t).to_f64() >= SMALL && copies * all.wide > 2 * all.made.len() + 2 }
+    let pays: bool = if spills { share <= MOST_BYTES } else { r.ctx.rows(t).to_f64() >= SMALL && copies * all.wide > 2 * all.made.len() + 2 }
     if !pays { return .Some(lower(mut r, over_base(levels, 0, leaf), [], pool)?) }
     if !ordered { return .Some(beside_rows(mut r, levels, p.outputs(), t, pool)?) }
     let below: Vec<Plan> = levels[1..].to_vec()
@@ -30,6 +44,7 @@ priv fn narrow_windows(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Poo
     let need: Vec<u64> = p.inputs()[0].outputs()
     let made: Pipe = beside_rows(mut r, below, need, t, pool)?
     let .Table(u) = made.source else { return .Some(made) }
+    r.settled.push(u)
     .Some(lower(mut r, .Window { input: .Stored { table: u, ids: move need }, calls: calls_of(p) }, [], pool)?)
 }
 
@@ -53,6 +68,7 @@ priv fn beside_rows(mut r: Runner, levels: Vec<Plan>, outs: Vec<u64>, t: u64, po
     let chain: Plan = narrow_chain(levels, 0, s.made, place, .Stored { table: few, ids: move ids })
     // The rows get their old places back, so there is no use in ordering these.
     let written: Vec<u64> = std.mem.take<Vec<u64>>(mut r.written)
+    r.settled.push(few)
     let ran: Result<u64, exec.Error> = try run_chain(mut r, chain, s.made, place, pool)
     r.written = move written
     let made: u64 = ran?
@@ -72,6 +88,82 @@ priv fn run_chain(mut r: Runner, chain: Plan, made: Vec<u64>, place: u64, pool: 
     store(mut r, p, ids, pool)?
 }
 
+/// The columns `outs` of the chain `levels` over table `t`, whose rows don't fit in memory, by pieces that no partition of any window
+/// crosses: rows are split once by the keys `by` that all of the windows have, and not again for each. A piece leaves in the order of
+/// the last window where that makes files smaller, and goes to `outlet` before the next one is read.
+priv fn by_pieces(mut r: Runner, levels: Vec<Plan>, outs: Vec<u64>, t: u64, ids: Vec<u64>, by: Vec<u64>, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let what: str = "windows by pieces with whole partitions"
+    let begin: Since = begun(r, what, pool)
+    let last: bool = read_last(mut r, t)
+    let n: u64 = r.ctx.rows(t)
+    let old: Vec<u64> = []
+    // Whether the result may read the files of pieces, which then stay until the query ends.
+    let lends: bool = false
+    let parts: Vec<u64> = r.ctx.whole_pieces(t, by, last, mut old)?
+    // A step for each window of each piece would tell little.
+    let measure: bool = std.mem.replace<bool>(mut r.ctx.measure, false)
+    let out: Vec<u64> = []
+    let ran: Result<(), exec.Error> = try {
+        for x in parts {
+            if r.ctx.rows(x) == 0 && out.len() > 0 { continue }
+            // One with a partition that is too large goes through the disk again, but isn't split by the same keys.
+            if !r.ctx.load_piece(x)? { r.unsplit.push(x) }
+            let mark: exec.Mark = r.ctx.mark()
+            let p: Pipe = lower(mut r, over_base(levels, 0, .Stored { table: x, ids: ids.clone() }), [], pool)?
+            let one: u64 = if outlet is .Some(_) && at_hand(mut r, p, outs) is .Some(made) { pour_stored(mut r, made, outs, pool, outlet)? } else if outlet is .Some(_) { store(mut r, p, outs, pool, outlet, .Some([]))? } else { store_build(mut r, mut p, outs, [], .None, pool)? }
+            // How a piece ran decides where its columns are.
+            one = r.ctx.laid_out(one, outs)?
+            lends = lends || r.ctx.is_lent(one)
+            r.ctx.empty_since(mark, one)
+            if r.ctx.on_disk(x) { old.push(x) } else { r.ctx.discard(x) }
+            out.push(one)
+            r.ctx.ease(out)?
+        }
+    }
+    r.ctx.measure = measure
+    ran?
+    let all: u64 = r.ctx.stack(out)?
+    if out.len() > 1 { for x in out { r.ctx.empty(x) } }
+    for x in old { if lends { r.ctx.empty(x) } else { r.ctx.discard(x) } }
+    noted(mut r, what, begin, n, [], pool)
+    all
+}
+
+/// The rows `ids` of `plan`, a chain of windows with projections above, written to `outlet`, where the rows may not fit in memory and
+/// all windows have a partition key in common. The table returned has what is left to write.
+priv fn windows_to(mut r: Runner, plan: Plan, ids: Vec<u64>, pool: objstore.Pool, outlet: Option<view exec.Outlet>) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.NarrowWindows) || r.ctx.memory() == std.u64.MAX { return .None }
+    let (levels, base) = window_chain(plan)
+    let by: Vec<u64> = common_keys(levels)
+    if by.len() == 0 { return .None }
+    let calls: Vec<exec.WindowCall> = calls_of(levels[levels.len() - 1])
+    let t: u64 = rows_to_rank(mut r, base, keys_through_chain(r, levels, []), calls, .None, pool, .None, by)?
+    if r.ctx.windows_spill(t, calls.len()) && r.ctx.share_of(t, reads_below(levels, split_outputs(levels, ids).made))? > FEW_BYTES { return .Some(by_pieces(mut r, levels, ids, t, base.outputs(), by, pool, outlet)?) }
+    let p: Pipe = lower(mut r, over_base(levels, 0, .Stored { table: t, ids: base.outputs() }), [], pool)?
+    .Some(store(mut r, p, ids, pool, outlet, .Some([]))?)
+}
+
+/// The columns of a chain's input that every call of its windows partitions by.
+priv fn common_keys(levels: Vec<Plan>) -> Vec<u64> {
+    let out: Option<Vec<u64>> = .None
+    for i in 0..levels.len() {
+        let below: Vec<Plan> = levels[i + 1..].to_vec()
+        for c in calls_of(levels[i]) {
+            let mine: Vec<u64> = []
+            for id in c.partition { if came_from(below, id) is .Some(b) { mine.push(b) } }
+            out = .Some(match out {
+                .Some(xs) => [x for x in xs if mine.contains(x)],
+                .None => mine,
+            })
+        }
+    }
+    out ?? []
+}
+
 /// The windows from `p` down and the projections between them, and what the last window reads.
 priv fn window_chain(p: Plan) -> (Vec<Plan>, Plan) {
     let levels: Vec<Plan> = []
@@ -79,12 +171,21 @@ priv fn window_chain(p: Plan) -> (Vec<Plan>, Plan) {
     while true {
         let next: Plan = match at {
             .Window { input, .. } => input.clone(),
-            .Project { input, .. } if input is .Window { .. } => input.clone(),
+            .Project { input, .. } if over_window(input) => input.clone(),
             _ => break,
         }
         levels.push(std.mem.replace<Plan>(mut at, move next))
     }
     (move levels, move at)
+}
+
+/// Whether `p` is a window with nothing but projections above it.
+priv fn over_window(p: Plan) -> bool {
+    match p {
+        .Window { .. } => true,
+        .Project { input, .. } => over_window(input),
+        _ => false,
+    }
 }
 
 priv fn calls_of(p: Plan) -> Vec<exec.WindowCall> { if p is .Window { calls, .. } { calls.clone() } else { [] } }
