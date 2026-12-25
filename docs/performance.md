@@ -279,6 +279,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `apart` | Each reader of a `WITH` query that only names or filters a table reads the table itself |
 | `bar` | The scan stops looking at rows that can't be among the first of an order |
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
+| `case-filters` | `agg(CASE WHEN c THEN x END)` is computed as `agg(x) FILTER (WHERE c)` |
 | `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them |
 | `counts` | Counts and columns of one value come from metadata |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
@@ -324,7 +325,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
 | `together` | The groupings that the sides of a union end in run side by side |
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
-| `whole-windows` | Windows over whole partitions become groupings where repeated rows don't count |
+| `whole-windows` | Windows over whole partitions become groupings, which are joined to the rows where these are needed one by one |
 | `window-limit` | A top-N on a partition key is pushed below the window, with a fallback to the full window |
 | `winners` | The first rows of an order are found before their other columns are read, over one table |
 
