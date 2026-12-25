@@ -1,4 +1,5 @@
-"""laptop.py RUNS.csv [PEAKS.csv]: the tables of the laptop reports in docs/benchmarks, from every timed run (engine,version,round,query,run,ms).
+"""laptop.py RUNS.csv [PEAKS.csv [LATER.csv LATER_PEAKS.csv]]: the tables of the laptop reports in docs/benchmarks, from every timed run
+(engine,version,round,query,run,ms). A later session adds the engines that the first one lacks; those in both show how far the sessions agree.
 Query times are medians over all runs; speedups are geometric means of the other engine's time divided by iceblood's."""
 import csv, statistics, sys
 from collections import defaultdict
@@ -6,12 +7,22 @@ from collections import defaultdict
 NAMES = {
     'iceblood': 'iceblood', 'iceblood-no-data-cache': 'iceblood, no data cache', 'clickhouse-local': 'ClickHouse', 'quixote': 'Quixote, hand-written plans',
     'quixote-sql-open': 'Quixote, SQL', 'blood-sql': 'blood_sql', 'polars': 'Polars, hand-written plans',
-    'duckdb-metadata-cache': 'DuckDB, metadata cache', 'duckdb': 'DuckDB'}
+    'duckdb-metadata-cache': 'DuckDB, metadata cache', 'duckdb': 'DuckDB', 'datafusion-own-pushdown': 'DataFusion, filter pushdown', 'datafusion': 'DataFusion'}
 OURS, PLAIN = 'iceblood', 'iceblood-no-data-cache'
 
-runs = defaultdict(list)
-for row in csv.DictReader(open(sys.argv[1])):
-    runs[row['engine'], row['query'], int(row['round'])].append(float(row['ms']))
+
+
+def read(path):
+    into = defaultdict(list)
+    for row in csv.DictReader(open(path)):
+        into[row['engine'], row['query'], int(row['round'])].append(float(row['ms']))
+    return into
+
+
+runs = read(sys.argv[1])
+later = read(sys.argv[3]) if len(sys.argv) > 3 else {}
+both = {e for e, _, _ in runs} & {e for e, _, _ in later}
+runs.update({k: v for k, v in later.items() if k[0] not in both})
 queries = sorted({q for _, q, _ in runs}, key=lambda q: int(q[1:]))
 rounds = sorted({r for _, _, r in runs})
 engines = [e for e in NAMES if (e, queries[0], rounds[0]) in runs]
@@ -24,8 +35,10 @@ for e in engines:
 time = {(e, q): statistics.median(ms for r in rounds for ms in runs[e, q, r]) for e in engines for q in queries}
 total = {e: sum(time[e, q] for q in queries) / 1000 for e in engines}
 peak = defaultdict(float)
-for row in csv.DictReader(open(sys.argv[2])) if len(sys.argv) > 2 else []:
-    peak[row['engine']] = max(peak[row['engine']], float(row['peak_memory_gib']))
+for path in sys.argv[2::2]:
+    for row in csv.DictReader(open(path)):
+        if path == sys.argv[2] or row['engine'] not in both:
+            peak[row['engine']] = max(peak[row['engine']], float(row['peak_memory_gib']))
 
 
 def speedup(other, ours):
@@ -55,6 +68,10 @@ for e in engines:
         each = [statistics.median(runs[e, q, r]) for r in rounds]
         gaps.append((max(each) / min(each) - 1, NAMES[e], q))
 print('\nLargest gaps between rounds: ' + ', '.join(f'{e} {q} {100 * g:.0f}%' for g, e, q in sorted(gaps, reverse=True)[:5]))
+
+for e in both:
+    again = sum(statistics.median(ms for r in rounds for ms in later[e, q, r]) for q in queries) / 1000
+    print(f'{NAMES[e]} in the later session: {again:.2f} s, {100 * (again / total[e] - 1):+.1f}%')
 
 fine = min(time.values()) < 10  # three digits where whole milliseconds are too coarse
 

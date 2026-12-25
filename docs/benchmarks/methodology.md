@@ -23,7 +23,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Quixote | main at aed2abd9, reports 0.5.1 | TPC-H SF100, ClickBench |
 | | 0.5.1 from PyPI; for the laptop's first runs 0.5.1 (1c91c980) and main (aed2abd9), both from source | Quixote on local Parquet |
 | Polars | 2.2.0 | TPC-H SF100, TPC-H SF10, TPC-DS SF10 |
-| DataFusion | 56.0.0, Python package | TPC-H SF10, TPC-DS SF10 |
+| DataFusion | 56.0.0, Python package | TPC-H SF100, ClickBench, TPC-H SF10, TPC-DS SF10 |
 | blood_sql | 0.1.0 at [522be255](https://github.com/pauldix/blood_sql) | TPC-H SF100, ClickBench |
 
 iceblood's versions are releases or commits of this repository.
@@ -80,7 +80,10 @@ iceblood's versions are releases or commits of this repository.
 | Polars, hand-written plans | PyPI | `collect()` with the engine `auto` | See Quixote's suite |
 | DuckDB | PyPI | Default memory limit. The metadata cache row sets `parquet_metadata_cache = true` | Footers, with the metadata cache |
 | blood_sql | Built for macOS ARM64 with Blood 0.0.21, without two `mallopt` calls that macOS lacks | `BLOOD_THREADS=18`, no memory limit | Nothing between queries |
+| DataFusion | PyPI | Defaults, with `target_partitions` and `TOKIO_WORKER_THREADS` at 18. The filter pushdown row also sets `pushdown_filters` and `reorder_filters` | Not examined |
 | ClickHouse | Official release of `clickhouse-local` | `max_threads = 18, use_query_condition_cache = 0`, default memory limit. Its times are in whole milliseconds | Footers, schemas, row counts and join sizes, between the runs of one query |
+
+DataFusion ran in a second session on the same day, under the same conditions, with iceblood and DuckDB as controls; their totals were within 1.7% of the first session, which is the one reported. Its settings are those of its own `benchmarks/bench.sh` for ClickBench (`clickbench_partitioned`, `clickbench_pushdown`). For TPC-H `bench.sh` has no filter pushdown row: that one is our addition, with the same two settings.
 
 TPC-H uses the suite's SQL text for iceblood and Quixote, and DuckDB's built-in text for DuckDB. ClickBench uses the suite's SQL for all, with ClickHouse's names for a few functions. Quixote has no hand-written plans for ClickBench.
 
