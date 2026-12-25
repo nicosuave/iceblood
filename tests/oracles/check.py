@@ -191,7 +191,7 @@ class Slices:
     @staticmethod
     def make(m):
         # Groups in the order of a key: their number is known before their rows are.
-        q, by_key = (m.keyed(), True) if m.chance(.4) else (m.query(m.r.choice([0, 1])), False)
+        q, by_key = (m.first_groups() if m.chance(.7) else m.keyed(), True) if m.chance(.4) else (m.query(m.r.choice([0, 1])), False)
         places = m.r.sample(range(len(q.items)), len(q.items))
         if by_key: places.sort(key=bool)
         q.order = [(i, f"{m.r.choice(['', ' desc'])} nulls {m.r.choice(['first', 'last'])}") for i in places]

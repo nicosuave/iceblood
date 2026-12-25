@@ -271,6 +271,17 @@ class Maker:
             if self.chance(.5): q.where = E('bool', '({0} <> {1})', q.where.args)
         return q
 
+    def first_groups(self):
+        """A grouping of a join with many rows, mostly by a number or a time first: a join may drop the rows of groups past a LIMIT."""
+        q = self.body(0, 10**9, joins=0)
+        other = self.table(max(1, self.budget // q.rows))
+        on = self.on(q.scope(), other.cols, 0) if self.chance(.5) else None
+        q.joins, q.rows = [('join' if on else 'cross join', other, on)], q.rows * max(other.rows, 1)
+        scope = q.scope()
+        q.groups = [self.r.choice([c for c in scope if c.kind in ('int', 'date', 'ts', 'str')])] + self.r.sample(scope, self.r.choice([0, 0, 1]))
+        q.items = q.groups + [Agg('int', 'count(*)'), self.aggregate(scope)]
+        return q
+
     def beside(self, q):
         """Makes `q` a UNION ALL of two or three groupings of its table, which one scan can serve."""
         r, scope, all = self.r, q.scope(), [q]
