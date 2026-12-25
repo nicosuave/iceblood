@@ -32,7 +32,7 @@ Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckD
 
 ### Local Parquet: ClickBench
 
-Total time of the 43 queries over 100M rows, warm, on the same laptop and build (iceblood 1ffc6b3f, 2026-12-24; lower is better):
+Total time of the 43 queries over 100M rows, warm, on the same laptop (iceblood 1ffc6b3f, 2026-12-24, an earlier series than TPC-H, without a reload of the files before each engine; lower is better):
 
 Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 

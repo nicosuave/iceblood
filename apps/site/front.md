@@ -2,6 +2,18 @@
 
 iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and plain Parquet, CSV and JSON files beside them. SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, the Iceberg implementation, the HTTP client and TLS are written in Blood and link into one binary, without C, C++ or Rust dependencies. The SQL dialect is DuckDB's. It installs from Homebrew, PyPI and npm, or as a [single binary, .deb or .rpm](../../docs/getting-started.md#install).
 
+## Notebook app
+
+[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.1.2/iceblood-notebook-0.1.2-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.1.2/iceblood-notebook-0.1.2-windows-x86_64.zip)
+
+SQL and Markdown cells, charts, pivot tables and inputs in a native window, saved as a plain `.sql` file. The app contains the engine and attaches the catalogs of `~/.iceblood/init.sql`.
+
+With Homebrew: `brew install --cask nicosuave/tap/iceblood-notebook`
+
+The macOS app is notarized by Apple and requires Apple Silicon and macOS 15. The Windows build requires x86-64 with AVX2. [Install and use](../../docs/notebook.md)
+
+<!-- picture of the notebook -->
+
 ## Benchmarks
 
 Each chart names the data size, the machine and the build. The other engines are DuckDB, ClickHouse, Quixote, Polars and blood_sql, all on the same files.
@@ -356,7 +368,7 @@ A native driver for Python, Go, Rust, R and C, with parameters, transactions, ca
 
 ### Notebook
 
-SQL and Markdown cells, charts and pivot tables, saved as a `.sql` file. It runs in the browser, on Windows and on macOS: `brew install --cask nicosuave/tap/iceblood-notebook`. [Notebook](../../docs/notebook.md)
+`iceblood notebook FILE` opens the same window as the [app](#notebook-app), with the command line's options. [Notebook](../../docs/notebook.md)
 
 ### Profiles and traces
 
