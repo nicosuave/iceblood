@@ -90,6 +90,19 @@ The equivalent mutants cannot change a result: a refill threshold that no bit wi
 
 Of the errors, 874 are columns that are neither grouped nor aggregated, which DuckDB refuses as well, and 48 are joins of more than 60 tables, which iceblood doesn't support. The rest are integer overflows and SQLite syntax such as `IN ()` and `INSERT OR REPLACE`. The record without an answer drops a table with 13 GB of metadata after thousands of single-row deletes.
 
+## Fuzzing
+
+`apps/fuzz` mutates files, table metadata, SQL and requests with [libFuzzer](https://llvm.org/docs/LibFuzzer.html), guided by the coverage of the whole engine. An input must be read or refused: a trap, a crash, over 10 s or over 2.5 GB is a failure. It is run by hand, not in CI. [Targets, seeds and commands](../apps/fuzz/README.md).
+
+| Targets | Input |
+|---|---|
+| `parquet`, `table_parquet`, `table_orc`, `table_avro` | Data files, by path and as part of an Iceberg table |
+| `position_deletes`, `equality_deletes`, `vector` | Delete files and deletion vectors |
+| `one_manifest`, `list_of_manifests`, `table_metadata` | Iceberg metadata |
+| `sql_text`, `sql_run` | Parser alone; statements run over a table |
+| `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
+| `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |
+
 ## Proofs
 
 [`tests/proofs`](https://github.com/nicosuave/iceblood/tree/main/tests/proofs) proves properties for all inputs rather than for samples, with the SMT solver [Z3](https://github.com/Z3Prover/z3). *Proved* means for every value within the types' limits. *Bounded* means for every value, but only up to the given size. Everything else rests on the tests above and below.
