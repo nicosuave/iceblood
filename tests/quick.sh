@@ -64,6 +64,7 @@ sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
 sql-compare/wide_order.py 1 40
 sql-compare/ordered_texts.py 1 25
+sql-compare/left_out.py 1 150
 sql-compare/pivoted.py 1 80
 scan-random/extremes.py 1 60
 sql-compare/unused_joins.py 1 200
