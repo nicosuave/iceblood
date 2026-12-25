@@ -31,7 +31,7 @@ class Hung(Exception):
 class Iceblood:
     """`iceblood pipe`, with a directory of its own for the tables. Other connections are other processes on that directory."""
 
-    def __init__(self, binary, folder, memory, workers, timeout):
+    def __init__(self, binary, folder, memory, workers, timeout, in_memory=False):
         os.environ["ICEBLOOD_BINARY"] = str(binary)
         sys.path.insert(0, str(ROOT / "python" / "src"))
         import iceblood
@@ -41,13 +41,18 @@ class Iceblood:
         folder.mkdir(parents=True, exist_ok=True)
         temp = folder.parent / "spill"
         temp.mkdir(exist_ok=True)
-        self.connection = iceblood.connect(folder=folder, init=False, memory=memory, workers=workers, temp=temp)
+        self.connection = iceblood.connect(folder=None if in_memory else folder, init=False, memory=memory, workers=workers, temp=temp)
         self.zone = None
+        self.in_memory = in_memory
+        if in_memory:
+            self.run("ATTACH ':memory:' AS memory")
+            self.run("USE memory")
 
     def run(self, sql):
         """(types, columns of texts) or None for a statement without a result."""
         # The root of a directory of tables has no name, and DuckDB's tests call it main.
-        sql = re.sub(r"(?<!system\.)\b(?:memory\.)?main\.(?=[\w\"])", "", sql)
+        if not self.in_memory:
+            sql = re.sub(r"(?<!system\.)\b(?:memory\.)?main\.(?=[\w\"])", "", sql)
         engine = self.connection._engine
         late = []
 
