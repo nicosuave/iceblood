@@ -393,7 +393,7 @@ SELECT isnan('NaN'::DOUBLE);  -- true
 
 `isinf(x DOUBLE) → BOOLEAN`
 
-Whether `x` is positive or negative infinity. Dates and timestamps have no infinities here, unlike in DuckDB.
+Whether `x` is positive or negative infinity. False for every date and timestamp, since these have no infinities here, unlike in DuckDB.
 
 ```sql
 SELECT isinf('-Infinity'::DOUBLE);  -- true
@@ -403,7 +403,7 @@ SELECT isinf('-Infinity'::DOUBLE);  -- true
 
 `isfinite(x DOUBLE) → BOOLEAN`
 
-Whether `x` is neither infinite nor `NaN`.
+Whether `x` is neither infinite nor `NaN`. True for every date and timestamp.
 
 ```sql
 SELECT isfinite(5.5);  -- true
@@ -421,12 +421,14 @@ SELECT signbit(-1.5);  -- true
 
 ### nextafter
 
-`nextafter(x DOUBLE, y DOUBLE) → DOUBLE`
+`nextafter(x DOUBLE, y DOUBLE) → DOUBLE`<br>
+`nextafter(x FLOAT, y FLOAT) → FLOAT`
 
 The next representable number after `x` in the direction of `y`.
 
 ```sql
-SELECT nextafter(1, 2);  -- 1.0000000000000002
+SELECT nextafter(1, 2);                -- 1.0000000000000002
+SELECT nextafter(1::FLOAT, 2::FLOAT);  -- 1.0000001
 ```
 
 ## Random numbers

@@ -2,7 +2,7 @@
 
 <!-- Written by tests/docs/functions.py from the pages of docs/functions. -->
 
-All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has 568 of the 571 functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
+All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has all 571 functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
 
 Table functions are described with their files: [`read_parquet`, `glob`, `read_text`, `read_blob`](parquet.md), [`read_csv`, `sniff_csv`](csv.md), [`read_json`, `read_ndjson`](json.md). Tables have [metadata tables](tables.md) and [maintenance procedures](maintenance.md).
 
@@ -230,7 +230,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`make_timestamp`](functions/datetime.md#make_timestamp) | A timestamp from its parts, or from microseconds since the epoch |
 | [`make_timestamp_ms`](functions/datetime.md#make_timestamp_ms) | A timestamp from milliseconds since the epoch |
 | [`make_timestamp_ns`](functions/datetime.md#make_timestamp_ns) | A timestamp with nanoseconds from nanoseconds since the epoch |
-| [`make_timestamptz`](functions/datetime.md#make_timestamptz) | A point in time from local parts in the session time zone, or from microseconds since the epoch |
+| [`make_timestamptz`](functions/datetime.md#make_timestamptz) | A point in time from local parts in `zone` or else in the session time zone, or from microseconds since the epoch |
 | [`to_millennia`](functions/datetime.md#interval-constructors) | `n` × 1000 years |
 | [`to_centuries`](functions/datetime.md#interval-constructors) | `n` × 100 years |
 | [`to_decades`](functions/datetime.md#interval-constructors) | `n` × 10 years |
@@ -493,6 +493,9 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`variant_array_length`](functions/json.md#variant_array_length) | Number of elements of an array |
 | [`variant_type`](functions/json.md#variant_type) | Type of the value in JSON's terms |
 | [`variant_typeof`](functions/json.md#variant_typeof) | The exact type of the value, with the keys of an object and the length of an array |
+| [`variant_group_array`](functions/json.md#variant_group_array) | Collects the values of a group into an array, `NULL` included |
+| [`variant_group_object`](functions/json.md#variant_group_object) | Collects keys and values into an object |
+| [`variant_to_parquet_variant`](functions/json.md#variant_to_parquet_variant) | The value in the Variant encoding of Parquet |
 
 ## Geometry functions
 
@@ -529,10 +532,10 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`uuid_extract_timestamp`](functions/utility.md#uuid_extract_timestamp) | The time in a UUID of version 7 |
 | [`getvariable`](functions/utility.md#getvariable) | Value of a variable that `SET VARIABLE` has set, or `NULL` |
 | [`current_setting`](functions/utility.md#current_setting) | Value of a setting |
-| [`current_database`](functions/utility.md#current_setting) | Current catalog |
-| [`current_schema`](functions/utility.md#current_setting) | Current schema |
-| [`nextval`](functions/utility.md#current_setting) | Advances a sequence and returns its next value |
-| [`currval`](functions/utility.md#current_setting) | The value that `nextval` returned last |
+| [`current_database`](functions/utility.md#current_database) | Name of the current catalog |
+| [`current_schema`](functions/utility.md#current_schema) | Name of the current schema, as set by `USE`, empty if none is set |
+| [`nextval`](functions/utility.md#nextval) | Advances a sequence and returns its next value |
+| [`currval`](functions/utility.md#currval) | The value that `nextval` returned last |
 | [`version`](functions/utility.md#version) | Version of iceblood and the commit it was built from |
 | [`hasToken`](functions/utility.md#full-text-search) | Whether the text has the token |
 | [`hasAllTokens`](functions/utility.md#full-text-search) | Whether it has all tokens of the query |

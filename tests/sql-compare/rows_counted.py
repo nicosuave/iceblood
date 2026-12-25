@@ -4,6 +4,7 @@ import csv, io, os, random, subprocess, sys, tempfile
 import duckdb
 
 BIN, seed, N = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+csv.field_size_limit(1 << 30)
 R = random.Random(seed); C = R.choice; T = tempfile.mkdtemp(prefix='iceblood-counted-'); db = duckdb.connect()
 for k, n in enumerate([0, 3, 5000, 60000]):
     db.execute(f"""COPY (SELECT i, i % 7 g, CASE WHEN i % 11 <> 0 THEN i * 7919 % 1000 END v, (i * 31 % 977) / 7.0 d, CASE WHEN i % 5 <> 0 THEN 'e' || i % 13 END s,

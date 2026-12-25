@@ -11,14 +11,25 @@ df = iceblood.sql("SELECT region, sum(total) AS total FROM shop.orders GROUP BY 
 
 ## Installation
 
-There is no release on PyPI yet. Build a wheel, which contains the engine, from a [source build](getting-started.md#build-from-source):
+```sh
+pip install iceblood
+```
+
+The package requires Python 3.10 or later and `pyarrow`. pandas and Polars are optional. The wheels contain the engine and also install the [`iceblood` command](cli.md).
+
+| Platform | Requirements |
+| --- | --- |
+| Linux x86-64 | glibc 2.34 or later, a CPU with AVX2 |
+| Linux ARM64 | glibc 2.34 or later |
+| macOS | Apple Silicon, macOS 15 or later |
+| Windows x86-64 | a CPU with AVX2 |
+
+To install a [source build](getting-started.md#build-from-source) instead:
 
 ```sh
 python/build.sh ./iceblood                 # writes dist/iceblood-*.whl
 pip install dist/iceblood-*.whl
 ```
-
-The package requires Python 3.10 or later and `pyarrow`. pandas and Polars are optional. The wheel also installs the [`iceblood` command](cli.md).
 
 To work on the package itself, run `pip install -e python` and set `ICEBLOOD_BINARY` to the engine.
 
