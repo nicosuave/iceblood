@@ -21,6 +21,8 @@ import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, f"{HERE}/../benchmark")
+import versions  # noqa: E402
 SETUPS = {"near": ("1-2 ms TTFB, 1250 MB/s", "latency-us=1000&jitter-us=1000&conn-mbps=0&total-mbps=1250"),
           "far": ("40 ms TTFB, 88 MB/s", "latency-us=40000&jitter-us=0&conn-mbps=88&total-mbps=88")}
 WIDE = {"distinct_wide": 64}  # Also run with this many threads.
@@ -102,6 +104,7 @@ def run(engine, sql, threads):
 
 queries = {os.path.basename(p)[:-4]: open(p).read().strip() for p in sorted(glob.glob(f"{HERE}/queries/*.sql"))}
 chosen = a.queries.split(",") if a.queries else list(queries)
+print(versions.line({n: versions.program(p) for n, p in builds.items()} | ({"DuckDB": versions.program(a.duckdb)} if a.duckdb else {})))
 bad = []
 for setup in a.setups.split(","):
     ask(f"set?{SETUPS[setup][1]}", True)
