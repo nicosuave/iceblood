@@ -36,6 +36,7 @@ sql-compare/twins.py 1 150
 sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
 sql-compare/one_scan.py 1 150
+sql-compare/nearly_whole.py 1 150
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
 sql-compare/groups_fused.py 1 60
