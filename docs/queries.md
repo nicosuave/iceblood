@@ -385,8 +385,7 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
 | `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again, with `--workers 1` |
 
-Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only filters and computes over one ordered
-subquery, view or CTE keeps its order, and window functions without `ORDER BY`, like `row_number() OVER ()`, follow it.
+Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel.
 
 ## Text, time zones, and collations
 
