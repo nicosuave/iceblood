@@ -89,13 +89,15 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 
 ## Quick start
 
-Install with Homebrew (macOS on Apple Silicon, Linux):
-
 ```sh
-brew install nicosuave/tap/iceblood
+brew install nicosuave/tap/iceblood    # macOS on Apple Silicon, Linux
+pip install iceblood                   # Python package and the iceblood command
+npm install iceblood                   # Node.js package; npx iceblood runs the command
 ```
 
-[Releases](https://github.com/nicosuave/iceblood/releases/latest) have `.deb` and `.rpm` packages and `.tar.gz` archives for Linux (x86-64, ARM64; glibc 2.34+), an archive for macOS 15+ (Apple Silicon), and a `.zip` for Windows (x86-64). x86-64 requires AVX2. See [Install](docs/getting-started.md#install). `pip install iceblood` includes the engine for use from Python.
+Each contains the engine. See [Python](docs/python.md) and [Node.js](docs/node.md).
+
+[Releases](https://github.com/nicosuave/iceblood/releases/latest) have `.deb` and `.rpm` packages and `.tar.gz` archives for Linux (x86-64, ARM64; glibc 2.34+), an archive for macOS 15+ (Apple Silicon), and a `.zip` for Windows (x86-64). x86-64 requires AVX2. See [Install](docs/getting-started.md#install).
 
 ### Build from source
 
