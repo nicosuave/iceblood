@@ -7,7 +7,7 @@ Tables, queries and reproduction: [tests/events](../../tests/events/README.md).
 
 Median of three runs, iceblood / DuckDB. Speedup is DuckDB's latency over iceblood's.
 
-Versions: iceblood a0833b5f, DuckDB 2.0.1 · [Methodology](methodology.md#event-queries)
+Versions: iceblood a0833b5f, DuckDB 2.0.1 · [Methodology](simulated.md#event-queries)
 
 | Query | Latency, ms | Speedup | CPU, ms | Peak RSS, MB | Requests | MB |
 |---|---:|---:|---:|---:|---:|---:|
@@ -28,7 +28,7 @@ Versions: iceblood a0833b5f, DuckDB 2.0.1 · [Methodology](methodology.md#event-
 
 Median of three runs, iceblood / DuckDB. Speedup is DuckDB's latency over iceblood's.
 
-Versions: iceblood a0833b5f, DuckDB 2.0.1 · [Methodology](methodology.md#event-queries)
+Versions: iceblood a0833b5f, DuckDB 2.0.1 · [Methodology](simulated.md#event-queries)
 
 | Query | Latency, ms | Speedup | CPU, ms | Peak RSS, MB | Requests | MB |
 |---|---:|---:|---:|---:|---:|---:|

@@ -12,7 +12,7 @@ TPC-H over Snappy-compressed, dictionary-fallback and skewed variants of the `pl
 
 Geometric mean time per query (lower is better). iceblood is faster on all 22 queries of every layout:
 
-Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](simulated.md#iceberg-on-simulated-s3)
 
 <!-- chart: bars of Cold, Warm by Layout -->
 
@@ -52,7 +52,7 @@ Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 
 ## snappy
 
-Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](simulated.md#iceberg-on-simulated-s3)
 
 <!-- chart: queries of Cold ms, Warm ms -->
 
@@ -127,7 +127,7 @@ Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 
 ## fallback
 
-Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](simulated.md#iceberg-on-simulated-s3)
 
 <!-- chart: queries of Cold ms, Warm ms -->
 
@@ -202,7 +202,7 @@ Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 
 ## skewed
 
-Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](simulated.md#iceberg-on-simulated-s3)
 
 <!-- chart: queries of Cold ms, Warm ms -->
 

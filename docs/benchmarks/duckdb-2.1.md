@@ -7,7 +7,7 @@ DuckDB v2.1.0-alpha62493 (`168f583e39`, 2026-12-21) against DuckDB 2.0.1 and ice
 
 Geometric mean speedup of the first over the second, and the number of queries on which the first is slower. 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate:
 
-Versions: iceblood 8aa44f54, DuckDB 2.0.1 and 2.1.0-alpha62493 · [Methodology](methodology.md#duckdb-on-parquet-files)
+Versions: iceblood 8aa44f54, DuckDB 2.0.1 and 2.1.0-alpha62493 · [Methodology](simulated.md#duckdb-on-parquet-files)
 
 | Comparison | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
 |---|---:|---:|---:|
@@ -22,7 +22,7 @@ Versions: iceblood 8aa44f54, DuckDB 2.0.1 and 2.1.0-alpha62493 · [Methodology](
 
 Requests / GB transferred, metadata cache in DuckDB:
 
-Versions: iceblood 8aa44f54, DuckDB 2.0.1 and 2.1.0-alpha62493 · [Methodology](methodology.md#duckdb-on-parquet-files)
+Versions: iceblood 8aa44f54, DuckDB 2.0.1 and 2.1.0-alpha62493 · [Methodology](simulated.md#duckdb-on-parquet-files)
 
 | Engine | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
 |---|---:|---:|---:|

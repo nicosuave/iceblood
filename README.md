@@ -57,7 +57,7 @@ Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9
 
 Geometric mean time per query on 4 x86 cores (iceblood 9163e068, 2026-12-24; lower is better):
 
-Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-simulated-s3)
+Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](docs/benchmarks/simulated.md#iceberg-on-simulated-s3)
 
 <!-- chart: bars of TPC-H cold, TPC-H warm, TPC-DS cold, TPC-DS warm -->
 

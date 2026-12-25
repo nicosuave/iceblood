@@ -6,7 +6,7 @@ iceblood, DuckDB and ClickHouse executing identical SQL over the same Iceberg ta
 
 Geometric mean time per query (lower is better), and the number of queries on which iceblood is faster:
 
-Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](simulated.md#iceberg-on-simulated-s3)
 
 <!-- chart: bars of Cold, Warm -->
 
@@ -40,7 +40,7 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 
 ## Per-query results
 
-Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](simulated.md#iceberg-on-simulated-s3)
 
 <!-- chart: queries of Cold ms, Warm ms -->
 
