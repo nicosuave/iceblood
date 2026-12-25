@@ -86,9 +86,10 @@ SELECT date_trunc('hour', INTERVAL '3 days 04:05:06');  -- 3 days 04:00:00
 ### time_bucket
 
 `time_bucket(width INTERVAL, value T [, offset INTERVAL]) → T`<br>
-`time_bucket(width INTERVAL, value T, origin T) → T`
+`time_bucket(width INTERVAL, value T, origin T) → T`<br>
+`time_bucket(width INTERVAL, value TIMESTAMPTZ, zone VARCHAR) → TIMESTAMPTZ`
 
-Start of the bucket of `width` that contains a `DATE`, `TIMESTAMP` or `TIMESTAMPTZ`. Buckets are aligned to 2000-01-03, a Monday, or to 2000-01-01 for widths in months or years; `offset` shifts them and `origin` replaces the alignment. `width` must be constant and can't mix months with days. Buckets of a `TIMESTAMPTZ` are aligned in UTC.
+Start of the bucket of `width` that contains a `DATE`, `TIMESTAMP` or `TIMESTAMPTZ`. Buckets are aligned to 2000-01-03, a Monday, or to 2000-01-01 for widths in months or years; `offset` shifts them and `origin` replaces the alignment. `width` must be constant and can't mix months with days. Buckets of a `TIMESTAMPTZ` are aligned in UTC, or in `zone`.
 
 ```sql
 SELECT time_bucket(INTERVAL 15 MINUTES, TIMESTAMP '2026-12-25 14:38:00');
@@ -96,6 +97,8 @@ SELECT time_bucket(INTERVAL 15 MINUTES, TIMESTAMP '2026-12-25 14:38:00');
 SELECT time_bucket(INTERVAL 2 WEEKS, DATE '2026-12-25');  -- 2026-12-14
 SELECT time_bucket(INTERVAL 1 DAY, TIMESTAMP '2026-12-25 03:00:00', INTERVAL 6 HOURS);
 -- 2026-12-24 06:00:00
+SELECT time_bucket(INTERVAL 1 DAY, TIMESTAMPTZ '2026-12-25 03:00:00+00', 'Asia/Tokyo');
+-- 2026-12-24 15:00:00+00
 ```
 
 ### last_day
@@ -289,6 +292,7 @@ SELECT to_timestamp(1798209000.5);  -- 2026-12-25 14:30:00.5+00
 ### make_date
 
 `make_date(year BIGINT, month BIGINT, day BIGINT) → DATE`<br>
+`make_date(date STRUCT(year BIGINT, month BIGINT, day BIGINT)) → DATE`<br>
 `make_date(days INTEGER) → DATE`
 
 A date from its parts, or from the days since 1970-01-01. Fails for a date that doesn't exist, such as February 30.
@@ -296,6 +300,7 @@ A date from its parts, or from the days since 1970-01-01. Fails for a date that 
 ```sql
 SELECT make_date(2026, 12, 25);  -- 2026-12-25
 SELECT make_date(20812);         -- 2026-12-25
+SELECT make_date({'year': 2026, 'month': 12, 'day': 25});  -- 2026-12-25
 ```
 
 ### make_time
@@ -342,14 +347,14 @@ SELECT make_timestamp_ns(1798209000000000001);  -- 2026-12-25 14:30:00.000000001
 
 ### make_timestamptz
 
-`make_timestamptz(year BIGINT, month BIGINT, day BIGINT, hour BIGINT, minute BIGINT, seconds DOUBLE) → TIMESTAMP WITH TIME ZONE`<br>
+`make_timestamptz(year BIGINT, month BIGINT, day BIGINT, hour BIGINT, minute BIGINT, seconds DOUBLE [, zone VARCHAR]) → TIMESTAMP WITH TIME ZONE`<br>
 `make_timestamptz(micros BIGINT) → TIMESTAMP WITH TIME ZONE`
 
-A point in time from local parts in the session time zone, or from microseconds since the epoch. For another zone, use `make_timestamp(..) AT TIME ZONE 'Europe/Berlin'`.
+A point in time from local parts in `zone` or else in the session time zone, or from microseconds since the epoch.
 
 ```sql
 SELECT make_timestamptz(2026, 12, 25, 14, 30, 0);  -- 2026-12-25 14:30:00+00
-SELECT make_timestamp(2026, 12, 25, 14, 30, 0) AT TIME ZONE 'Europe/Berlin';
+SELECT make_timestamptz(2026, 12, 25, 14, 30, 0, 'Europe/Berlin');
 -- 2026-12-25 13:30:00+00
 ```
 
@@ -440,7 +445,8 @@ The examples show Thursday, 2026-03-05 07:04:09.012345.
 | `%M`, `%-M` | Minute | `04`, `4` |
 | `%S`, `%-S` | Second | `09`, `9` |
 | `%g`, `%f`, `%n` | Milliseconds, microseconds, nanoseconds | `012`, `012345`, `012345000` |
-| `%z` | UTC offset. Formatting with it requires the session time zone UTC | `+00` |
+| `%z` | UTC offset, for a `TIMESTAMPTZ` in the session time zone | `+00` |
+| `%Z` | Name of the session time zone, empty for types without a zone. Not in `strptime` | `UTC` |
 | `%x`, `%X`, `%c` | ISO date, ISO time, both | `2026-03-05`, `07:04:09`, `2026-03-05 07:04:09` |
 | `%%` | A percent sign | `%` |
 

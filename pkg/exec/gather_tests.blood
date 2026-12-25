@@ -1,0 +1,135 @@
+/// Incremental sliding-window evaluation of LIST and STRING_AGG against the full-frame loop.
+namespace exec
+
+priv fn col_bytes(cx: Context, table: u64, row: u64, id: u64) -> Option<Vec<u8>> {
+    let .Some(c) = cx.place(table, id) else { return .None }
+    let col: view Col = cx.stores[cx.tables[table].store].cols[c]
+    if !col.has(row) { return .None }
+    let b: [u8] = cx.dicts[col.dict].at(col.vals[row].to_u64())
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    out.push_bytes(b)
+    .Some(move out)
+}
+
+test "put_together_sliding matches full-frame loop across sliding, running, forward, and peer frames" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 4201)
+        let cx: Context = Context.new(3)
+        // 3 partitions x 220 rows = 660 rows: exceeds head > 64 compaction threshold multiple times.
+        let n: u64 = 660
+        let dict: parquet.StrTable = parquet.StrTable.new()
+        let pool: Vec<i64> = []
+        for s in ["", "a", "bb", "ccc", "delta-val", "echo"] { pool.push(dict.gather(std.bytes.of_str(s)).to_i64()) }
+        let d_id: u64 = cx.add_dict(move dict)
+
+        let part: Col = Col.new(.Int, 0)
+        let ord: Col = Col.new(.Int, 0)
+        let peer_ord: Col = Col.new(.Int, 0)
+        let txt: Col = Col.new(.Text, d_id)
+        txt.nulls = true
+        txt.valid = Vec.filled<u64>(n / 64 + 1, std.u64.MAX)
+        let num: Col = Col.new(.Int, 0)
+        num.nulls = true
+        num.valid = Vec.filled<u64>(n / 64 + 1, std.u64.MAX)
+        let keep: Col = Col.new(.Bool, 0)
+        keep.nulls = true
+        keep.valid = Vec.filled<u64>(n / 64 + 1, std.u64.MAX)
+
+        for i in 0..n {
+            part.vals.push((i / 220).to_i64())
+            ord.vals.push((i % 220).to_i64())
+            peer_ord.vals.push(((i % 220) / 3).to_i64())
+            txt.vals.push(pool[r.below(pool.len())])
+            if r.below(5) == 0 || (i % 40 >= 15 && i % 40 < 22) { txt.put_null(i) }
+            num.vals.push(r.below(500).to_i64() - 250)
+            if r.below(6) == 0 { num.put_null(i) }
+            let k: u64 = r.below(5)
+            keep.vals.push(if k == 0 { 0 } else { 1 })
+            if k == 1 { keep.put_null(i) }
+        }
+        let t: u64 = cx.add(Rows { n: n, cols: [move part, move ord, move peer_ord, move txt, move num, move keep] }, [1, 2, 3, 4, 5, 6])
+
+        let ord_key: Vec<SortKey> = [SortKey { id: 2, descending: false, nulls_first: false }]
+        let peer_key: Vec<SortKey> = [SortKey { id: 3, descending: false, nulls_first: false }]
+
+        let frames: Vec<(Vec<SortKey>, FrameEdge, FrameEdge)> = [
+            // Sliding window exercising eviction and >64 compaction.
+            (ord_key.clone(), .Row(-5), .Row(0)),
+            // Wider sliding window with lookahead.
+            (ord_key.clone(), .Row(-12), .Row(4)),
+            // Running UNBOUNDED PRECEDING window.
+            (ord_key.clone(), .Start, .Row(0)),
+            // Forward-looking window with empty frames at partition tail.
+            (ord_key.clone(), .Row(2), .Row(5)),
+            // Peer frame with duplicate order keys.
+            (peer_key.clone(), .Peers, .Peers),
+            (peer_key.clone(), .Start, .Peers),
+        ]
+
+        let calls: Vec<WindowCall> = []
+        let pairs: Vec<(u64, u64)> = []
+        let next_id: u64 = 100
+        for (keys, from, to) in frames {
+            // Pair each sliding fast-path call (n = i64.MAX) with an identical fallback call (n = i64.MAX - 1).
+            let specs: Vec<(WindowKind, u64, Type, str, bool, Vec<u64>)> = [
+                (.Join, 4, .Text, ",", false, []),
+                (.Join, 4, .Text, " | ", false, [6]),
+                (.Join, 5, .Text, ":", false, []),
+                (.List, 4, .Blob, "", true, []),
+                (.List, 5, .Blob, "", false, [6]),
+            ]
+            for (kind, arg, typ, sep, counted, kf) in specs {
+                let fast_id: u64 = next_id
+                let ref_id: u64 = next_id + 1
+                next_id += 2
+                calls.push(WindowCall { id: fast_id, kind: kind, args: [arg], n: std.i64.MAX, partition: [1], order: keys.clone(), from: from, to: to, typ: typ, between: sep.clone(), counted: counted, keep: kf.clone() })
+                calls.push(WindowCall { id: ref_id, kind: kind, args: [arg], n: std.i64.MAX - 1, partition: [1], order: keys.clone(), from: from, to: to, typ: typ, between: sep.clone(), counted: counted, keep: kf.clone() })
+                pairs.push((fast_id, ref_id))
+            }
+        }
+
+        let w: u64 = window(mut cx, t, calls)?
+        for (fast_id, ref_id) in pairs {
+            for i in 0..n {
+                assert col_bytes(cx, w, i, fast_id) == col_bytes(cx, w, i, ref_id)
+            }
+        }
+    }
+}
+
+test "put_together_sliding produces exact STRING_AGG values on empty strings, nulls, and boundaries" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(1)
+        let dict: parquet.StrTable = parquet.StrTable.new()
+        let vals: Vec<str> = ["", "", "x", "y", "", "z"]
+        let part: Col = Col.new(.Int, 0)
+        let ord: Col = Col.new(.Int, 0)
+        let txt: Col = Col.new(.Text, 0)
+        txt.nulls = true
+        txt.valid = Vec.filled<u64>(1, std.u64.MAX)
+        for i in 0..vals.len() {
+            part.vals.push(0)
+            ord.vals.push(i.to_i64())
+            txt.vals.push(dict.gather(std.bytes.of_str(vals[i])).to_i64())
+        }
+        // Make row 3 null ("y" -> NULL).
+        txt.put_null(3)
+        let d_id: u64 = cx.add_dict(move dict)
+        txt.dict = d_id
+        let t: u64 = cx.add(Rows { n: vals.len(), cols: [move part, move ord, move txt] }, [1, 2, 3])
+        let w: u64 = window(mut cx, t, [
+            WindowCall { id: 10, kind: .Join, args: [3], n: std.i64.MAX, partition: [1], order: [SortKey { id: 2, descending: false, nulls_first: false }], from: .Row(-1), to: .Row(0), typ: .Text, between: "," },
+        ])?
+        // Row 0: [""] -> ""
+        // Row 1: ["", ""] -> ","
+        // Row 2: ["", "x"] -> ",x"
+        // Row 3: ["x", NULL] -> "x"
+        // Row 4: [NULL, ""] -> ""
+        // Row 5: ["", "z"] -> ",z"
+        let expected: Vec<str> = ["", ",", ",x", "x", "", ",z"]
+        for i in 0..expected.len() {
+            assert cx.value(w, i, 10) is .Some(_)
+            assert cx.text(w, i, 10) == expected[i]
+        }
+    }
+}
