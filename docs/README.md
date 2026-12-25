@@ -16,6 +16,7 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Command line](cli.md) | Commands, options, output, exit codes, and environment variables |
 | [Interactive shell](shell.md) | Line editing, dot commands, output formats, scripts from standard input, and history |
 | [Notebook](notebook.md) | `iceblood notebook`: SQL and Markdown cells in a native window, file format, and shortcuts |
+| [Python](python.md) | The `iceblood` package: Arrow, pandas, and Polars results, parameters, transactions, and DB-API |
 | [Server and ADBC](server.md) | `iceblood serve`: Python and JavaScript clients, the ADBC driver, systemd and container deployment, sizing, and security |
 | [WebAssembly](webassembly.md) | Building and embedding the engine in web pages, CORS, browser support, and benchmarks against DuckDB-Wasm |
 
@@ -69,6 +70,7 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 |---|---|
 | [Architecture](architecture.md) | Engine design with source links: metadata, adaptive planning, scan scheduling, execution, memory, commits, the server, and the package map |
 | [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
+| [Pipe protocol](pipe.md) | `iceblood pipe`: sessions over standard input and output, for language bindings |
 | [Writing a table source](table-sources.md) | Adding a table format: the contract for `ATTACH`, schema, file lists, statistics, and deletion vectors, with a reference implementation |
 | [Benchmarks](benchmarks/README.md) | TPC-H, TPC-DS, layout, concurrent stream, and event query reports |
 | [Benchmark methodology](benchmarks/methodology.md) | Engine versions, machines, settings and commands of every benchmark, and what favors iceblood |

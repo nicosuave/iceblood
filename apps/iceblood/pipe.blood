@@ -1,0 +1,282 @@
+/// `iceblood pipe`: a session for a program that started this one, such as the Python package. Statements come in through standard
+/// input, and Arrow goes out through standard output. docs/pipe.md has the format.
+namespace iceblood
+
+/// Changes when an older client couldn't talk to it any more.
+priv const PIPE_VERSION: u64 = 1
+
+/// What a client asks: the SQL to run, or that request `stop` be cancelled.
+@derive(std.Json)
+priv struct Wish {
+    pub id: u64 = 0,
+    pub sql: str = "",
+    pub stop: u64 = 0,
+}
+
+/// A statement text and the Arrow stream with the values of its parameters, or nothing.
+priv struct Wanted {
+    priv id: u64,
+    priv sql: str,
+    priv values: Vec<u8>,
+}
+
+/// One batch on its way out.
+priv struct Packet {
+    priv head: std.bytes.Bytes,
+    priv body: arrow.BatchBody,
+    priv failed: bool,
+}
+
+/// Answers until standard input ends. A transaction that is open then is rolled back.
+priv fn answer_pipe(a: Args, out: Option<view otlp.Exporter>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    fails { std.sys.IoError }
+{
+    let lake: engine.Lake = engine.Lake.start(a.start) catch { e => { greet(.Some(server.fault_of(e)))?; return 1 } }
+    defer lake.close()
+    let pool: objstore.Pool = open_pool(a, lake.grants()) catch { e => { greet(.Some(server.fault_of(store_error(e))))?; return 1 } }
+    defer pool.close()
+    greet(.None)?
+    let watch: Watch = watcher(a)
+    watch.shown.timer = false
+    let asks: std.sync.Channel<Wanted> = std.sync.Channel.unbounded<Wanted>()
+    defer asks.release()
+    let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    scope {
+        let ear: std.tasks.Task<(), std.tasks.NoError> = fork { hear(asks, stop) }
+        defer ear.join_ok()
+        while (try asks.recv()).ok() is .Some(w) { answer(a, w, stop, mut lake, mut pool, out, mut watch)? }
+    }
+    let _ = lake.leave(pool)
+    0
+}
+
+/// The first frame: which version this is, or why it can't start.
+priv fn greet(f: Option<server.Fault>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"protocol\":$PIPE_VERSION,\"version\":")
+    std.json.push_str(mut text, version.text())
+    push_error(mut text, f)
+    text.push_str("}")
+    send(text.view_of())?
+}
+
+priv fn push_error(mut out: std.bytes.Bytes, f: Option<server.Fault>) {
+    let .Some(x) = f else { return }
+    out.push_str(",\"error\":")
+    server.push_fault(mut out, x)
+}
+
+/// Writes a frame: the length in 8 bytes, little-endian, and the bytes.
+priv fn send(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(bytes.len())
+    out.push_bytes(bytes)
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+/// Where the frame at `at` of `heard` starts and ends, if all of it is there.
+priv fn frame(heard: std.bytes.Bytes, at: u64) -> Option<(u64, u64)> {
+    if heard.len() < at + 8 { return .None }
+    let n: u64 = std.bytes.load_u64_le(heard.view_of(), at)
+    if heard.len() - at - 8 < n { return .None }
+    .Some((at + 8, at + 8 + n))
+}
+
+/// Passes on what comes through standard input until that ends. A request is two frames, of JSON and of values.
+priv fn hear(asks: std.sync.Channel<Wanted>, stop: std.sync.Atomic<u64>) needs { std.sys.Stdio } {
+    let heard = std.bytes.Bytes.new()
+    let into: std.sync.Sink<Wanted> = asks.sink()
+    defer into.release()
+    while ((try std.sys.Stdio.read_in(mut heard)).ok() ?? 0) > 0 {
+        while frame(heard, 0) is .Some((from, to)) {
+            let .Some((low, high)) = frame(heard, to) else { break }
+            // Whoever sends anything else isn't a client, and gets no answer but the end.
+            let .Ok(w) = try std.json.decode<Wish>(std.text.from_utf8_lossy(heard.view_range(from, to))) else {
+                complain("a request that isn't one of `iceblood pipe`")
+                stop.store(std.u64.MAX, .Release)
+                asks.close()
+                return
+            }
+            if w.stop > 0 { stop.store(w.stop, .Release) } else { let _ = into.send(Wanted { id: w.id, sql: w.sql.clone(), values: heard.view_range(low, high).to_vec() }) }
+            heard.consume(high)
+        }
+    }
+    stop.store(std.u64.MAX, .Release)
+    asks.close()
+}
+
+/// Runs what `w` asks for and sends the result of its last statement.
+priv fn answer(a: Args, w: Wanted, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    fails { std.sys.IoError }
+{
+    let got: Result<Option<engine.Answer>, server.Fault> = try run_all_of(a, w, stop, mut lake, mut pool, out, mut watch)
+    let open: bool = lake.in_turn()
+    match move got {
+        .Err(f) => {
+            pool.resume()
+            head(.None, open, .Some(f))?
+        }
+        .Ok(x) => {
+            let .Some(r) = move x else {
+                pool.resume()
+                return head(.None, open, .None)?
+            }
+            defer r.close()
+            head(.Some(r), open, .None)?
+            let sent: Result<Option<server.Fault>, std.sys.IoError> = scope {
+                let done = std.sync.WaitFlag.new()
+                let beside: std.tasks.Task<(), std.tasks.NoError> = fork { halt(w.id, stop, done, pool) }
+                defer beside.join_ok()
+                defer done.notify_all()
+                try send_rows(mut r, a.opt.workers, pool)
+            }
+            pool.resume()
+            let why: Option<server.Fault> = sent?
+            send("")?
+            let last = std.bytes.Bytes.new()
+            last.push_str("{\"done\":true")
+            push_error(mut last, why)
+            last.push_str("}")
+            send(last.view_of())?
+        }
+    }
+}
+
+/// What a reply starts with.
+priv fn head(r: Option<view engine.Answer>, open: bool, f: Option<server.Fault>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"transaction\":$open")
+    if r is .Some(x) {
+        text.push_str(",\"rows\":${x.rows()},\"types\":")
+        text.push_str(std.json.encode<Vec<str>>(x.said))
+    }
+    push_error(mut text, f)
+    text.push_str("}")
+    send(text.view_of())?
+}
+
+/// Stops `pool` when the client asks for that, or is gone, before `done`.
+priv fn halt(id: u64, stop: std.sync.Atomic<u64>, done: std.sync.WaitFlag, pool: objstore.Pool) {
+    while !done.wait_timeout(LOOK_NS) {
+        if stop.load(.Acquire) is std.u64.MAX || stop.load(.Acquire) == id {
+            pool.stop()
+            return
+        }
+    }
+}
+
+/// Runs the statements of `w` one after another. The values are for the last one.
+priv fn run_all_of(a: Args, w: Wanted, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<engine.Answer>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    fails { server.Fault }
+{
+    let values: Vec<engine.Value> = server.values_in(w.values)?
+    let parts: Vec<(u64, str)> = sql.split(w.sql) catch { sql.SyntaxError { at, what } => {
+        let (line, column) = sql.position(w.sql, at)
+        fail server.fault_of(.Query { line: line, column: column, what: what.clone() })
+    } }
+    // Alone, it is run as it was written.
+    if parts.len() == 1 { parts = [(0, w.sql.clone())] }
+    let ahead: u64 = 0
+    for i in 0..parts.len() {
+        let (at, one): (u64, str) = parts[i].clone()
+        if i == ahead {
+            lake.look_again()
+            ahead = i + std.num.max(engine.foresee(parts, i, mut lake, pool), 1)
+        }
+        let last: bool = i + 1 == parts.len()
+        let got: Result<Option<engine.Answer>, engine.Error> = try run_wanted(a, w.id, one, if last { std.mem.take(mut values) } else { [] }, stop, mut lake, mut pool, out, mut watch)
+        match move got {
+            .Ok(x) => {
+                if last { return move x }
+                if move x is .Some(r) { r.close() }
+            }
+            .Err(e) => fail server.fault_of(engine.error_at_text(e, w.sql, at)),
+        }
+    }
+    .None
+}
+
+/// Runs one statement. `.None` if it has no result.
+priv fn run_wanted(a: Args, id: u64, text: str, values: Vec<engine.Value>, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<engine.Answer>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    fails { engine.Error }
+{
+    let keys: Vec<objstore.Grant> = lake.grants()
+    if engine.set_up(text, mut lake)? {
+        if lake.grants() != keys { renew_pool(a, mut lake, mut pool) catch { e => fail store_error(e) } }
+        return .None
+    }
+    let memory: u64 = a.memory ?? objstore.total_memory(a.cache ?? objstore.spare_memory())
+    pool.limit_pages(memory)
+    let done = std.sync.WaitFlag.new()
+    let tell: Telling = Telling.new(watch, out, true)
+    defer { let _ = tell.line.into_inner() }
+    let r: engine.Answer = scope {
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { halt(id, stop, done, pool) }
+        defer beside.join_ok()
+        defer done.notify_all()
+        run_watched(a, text, engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }, mut lake, pool, out, mut watch, tell, false, .None, values) catch {
+            std.sys.IoError { .. } => fail engine.Error.Disk { what: "can't write the profile" }
+            e => fail e
+        }
+    }
+    if r.silent {
+        r.close()
+        return .None
+    }
+    .Some(move r)
+}
+
+/// Sends the schema of `r` and its rows, a message in each frame. Returns what kept it from sending all of them.
+priv fn send_rows(mut r: engine.Answer, workers: u64, pool: objstore.Pool) -> Option<server.Fault> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let packets: Vec<Packet> = [Packet { head: std.bytes.Bytes.new(), body: arrow.BatchBody.new(.None), failed: false } for _ in 0..workers]
+    let at = engine.Piece.of(PIECE_ROWS, true)
+    let begun: bool = false
+    loop {
+        let more: bool = r.open_piece(mut at) catch { e => return .Some(server.fault_of(e)) }
+        if !more && begun { break }
+        if more {
+            if results.too_wide(r) is .Some(c) { return .Some(wide_fault(r.names[c], "a number of more than 38 digits")) }
+            let types: Vec<exec.Type> = results.types_of(r)
+            // The schema goes by the first piece. A later one may have wider numbers.
+            if begun { for c in 0..types.len() { if types[c] != r.types[c] { return .Some(wide_fault(r.names[c], "numbers past its type: cast it to DECIMAL(38, s)")) } } }
+            r.types = types
+        }
+        if !begun {
+            let first = std.bytes.Bytes.new()
+            results.write_schema(mut first, results.schema(r.names, r.types, r.shapes()), .None) catch { e => return .Some(broken_fault(e)) }
+            send(first.view_of())?
+            begun = true
+        }
+        if !more { break }
+        let shape: results.Shape = results.Shape.of(r)
+        let (b, n): (u64, u64) = (0, shape.batches())
+        while b < n {
+            if pool.stopped() { return .Some(server.fault_of(.Scan { error: .Cancelled })) }
+            let some: u64 = std.num.min(packets.len(), n - b)
+            std.tasks.par_for_chunks_mut(mut packets.slice_mut(0, some), 1, |i: u64, mut one: [Packet]| { pack(r, shape, b + i, mut one[0]) })
+            for i in 0..some {
+                if packets[i].failed { return .Some(server.Fault { status: 500, sqlstate: "54000", message: "a batch of rows is too large for Arrow" }) }
+                let size = std.bytes.Bytes.new()
+                size.push_u64_le(packets[i].head.len() + packets[i].body.bytes().len())
+                size.push_bytes(packets[i].head.view_of())
+                std.sys.Stdio.write_out(size.view_of())?
+                std.sys.Stdio.write_out(packets[i].body.bytes())?
+            }
+            b += some
+        }
+    }
+    .None
+}
+
+priv fn pack(r: engine.Answer, s: results.Shape, b: u64, mut out: Packet) {
+    out.head.clear()
+    out.failed = (try results.encode(r, s, b, mut out.body, mut out.head)).is_err()
+}
+
+priv fn wide_fault(name: str, what: str) -> server.Fault { server.Fault { status: 400, sqlstate: "22003", message: "column $name has $what" } }
+
+priv fn broken_fault(e: arrow.Error) -> server.Fault { server.Fault { status: 500, sqlstate: "XX000", message: "$e" } }

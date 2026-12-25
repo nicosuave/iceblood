@@ -119,7 +119,7 @@ The binder resolves names and types and turns subqueries into joins; uncorrelate
 | Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood) |
 | Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
 | Unrolled lambdas | Lambdas over lists of a known length, up to 64 elements, become plain expressions, as do `array_to_string` of such lists and the lowest 64 bits of `UHUGEINT` products and sums | [unrolled.blood](../pkg/engine/unrolled.blood), [kinds.blood](../pkg/engine/kinds.blood) |
-| Late materialization in windows | Stacked windows run on the columns they read and a row position; results are attached to the wide rows by position | [narrow_windows.blood](../pkg/engine/narrow_windows.blood) |
+| Late materialization in windows | Stacked windows run on the columns they read and a row position; results are attached to the wide rows by position. Rows over the memory limit are split once, by the partition keys that all windows share, and each piece runs all of them | [narrow_windows.blood](../pkg/engine/narrow_windows.blood) |
 
 Inner joins aren't ordered here. They are collected into a `Region`: a set of inputs and predicates, plus the outer, semi, and anti joins attached to it.
 
@@ -408,7 +408,8 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 
 | Package | Responsibility |
 |---|---|
-| `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`, `notebook`) |
+| `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`, `notebook`, `pipe`) |
+| `python` | Python package: runs `iceblood pipe` as a subprocess and reads Arrow from it ([protocol](pipe.md)) |
 | `pkg/shell` | Interactive shell: line editor, completion, dot commands, and output formats |
 | `apps/web` | WebAssembly module and its JavaScript host for browsers (see [WebAssembly](webassembly.md)) |
 | `apps/notebook`, `pkg/notebook` | The notebook's window; its file format, text editing, and the messages between window and engine |

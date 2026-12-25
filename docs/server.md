@@ -29,6 +29,7 @@ print(pa.ipc.open_stream(reply).read_all())
 | Client | Use |
 |---|---|
 | [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Parameters, transactions, cancellation, and parallel result streams |
+| [Python package](python.md) | Doesn't connect to a server; it runs the engine itself |
 | [HTTP](#http) | Any language with an Arrow library, including browsers |
 | [`iceblood` shell](shell.md) | Doesn't connect to a server; it runs the engine itself |
 
