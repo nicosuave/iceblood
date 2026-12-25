@@ -1,0 +1,175 @@
+/// Quantiles by group. Each worker appends a pair of its group's number and the value for every row, beside the states of the other
+/// aggregates. The merge scatters the pairs by ranges of the final groups, and each range is put in the order of its groups by
+/// counting and selects in place. DuckDB keeps a list of values in each group's state and selects there as well (`QuantileState`).
+namespace exec
+
+/// Adds the values of a batch that aren't null, without a look at the ones there.
+fn State.keep(mut s: State, r: Reg, gid: Vec<u32>, n: u64) {
+    if s.pair.len() == 0 { for _ in 0..2u64 { s.pair.push(Reg.new()) } }
+    let pair: Vec<Reg> = std.mem.replace<Vec<Reg>>(mut s.pair, [])
+    let k: u64 = 0
+    if r.nulls {
+        for i in 0..n {
+            pair[0].vals[k] = gid[i].to_i64()
+            pair[1].vals[k] = r.vals[i]
+            k += if bit(r.valid, i) { 1u64 } else { 0u64 }
+        }
+    } else {
+        for i in 0..n { pair[0].vals[i] = gid[i].to_i64() }
+        let _ = std.slice.copy_from<i64>(mut pair[1].vals.slice_mut(0, n), r.vals[0..n])
+        k = n
+    }
+    s.seen[0].append(pair, k)
+    s.pair = move pair
+}
+
+/// Whether a state holds every value. Its pairs may repeat, and more than one row of a group can have the same.
+@inline
+fn StateSpec.keeps(s: StateSpec) -> bool { s.kind == .Kept }
+
+/// What a range of groups gives: how many values each has, and for each quantile asked the ones it is.
+priv struct Picked {
+    priv counts: Vec<i64>,
+    priv found: Vec<Vec<i64>>,
+    priv fits: bool,
+}
+
+/// Which value of `n` in order quantile `a` is, or between which two and how far. Nothing where there are too few.
+@inline
+priv fn asked_places(a: Quantile, n: u64) -> Option<(u64, u64, f64)> {
+    if a.kind != .Top { return .Some(places_of(a.kind, n, real(a.q))) }
+    let k: u64 = if a.q < 0 { (-1 - a.q).to_u64() } else { a.q.to_u64() }
+    if k >= n { return .None }
+    let at: u64 = if a.q < 0 { k } else { n - 1 - k }
+    .Some((at, at, 0.0))
+}
+
+/// The quantiles `asks` of the groups in partition `k`.
+@overflow(wrap)
+priv fn pick_partition(all: Vec<Scattered>, k: u64, split: PairSplit, asks: Vec<Quantile>) -> Picked {
+    let (base, end): (u64, u64) = (first_of_split(split, k), first_of_split(split, k + 1))
+    let next: Vec<u64> = Vec.filled<u64>(end - base + 1, 0)
+    for x in all { for g in x.gids[x.starts[k]..x.starts[k + 1]] { next[g.to_u64() - base + 1] += 1 } }
+    let counts: Vec<i64> = [next[i + 1].to_i64() for i in 0..end - base]
+    for i in 0..end - base { next[i + 1] += next[i] }
+    let xs: Vec<i64> = Vec.filled<i64>(next[end - base], 0)
+    let reals: bool = asks[0].reals
+    for x in all {
+        for i in x.starts[k]..x.starts[k + 1] {
+            let g: u64 = x.gids[i].to_u64() - base
+            xs[next[g]] = if reals { ordered(x.vals[i]) } else { x.vals[i] }
+            next[g] += 1
+        }
+    }
+    let out = Picked { counts: move counts, found: [Vec.filled<i64>(end - base, 0) for _ in asks], fits: true }
+    let order: Vec<u64> = []
+    let from: u64 = 0
+    for g in 0..end - base {
+        let to: u64 = next[g]
+        if to == from { continue }
+        order.clear()
+        for a in asks {
+            let .Some((low, high, _)) = asked_places(a, to - from) else { continue }
+            order.push(low)
+            order.push(high)
+        }
+        if order.len() > 2 || order.len() == 2 && order[0] > order[1] { order.sort() }
+        // What is before `done` is in its place.
+        let done: u64 = 0
+        for p in order {
+            if p < done { continue }
+            let _ = select_nth(mut xs.slice_mut(from + done, to), p - done)
+            done = p + 1
+        }
+        for q in 0..asks.len() {
+            let a: Quantile = asks[q]
+            let .Some((low, high, way)) = asked_places(a, to - from) else { continue }
+            let (x, y): (Wide, Wide) = pair_at(xs[from..to], low, high, reals, a.from, a.to)
+            if part_way(x, y, way, a.from, a.to).narrow() is .Some(v) { out.found[q][g] = v } else { out.fits = false }
+        }
+        from = to
+    }
+    out
+}
+
+/// Puts the quantiles `asks` of state `s` into the final groups `done`, numbered one after another as `maps` has them. False if one
+/// of them has no number of its type.
+priv fn pick_into(mut done: [Part], parts: Vec<Part>, s: u64, maps: Vec<Vec<u32>>, asks: Vec<Quantile>, workers: u64) -> bool needs { std.tasks.Tasks } {
+    let (groups, pairs): (u64, u64) = (0, 0)
+    for x in done { groups += x.n }
+    for x in parts { pairs += x.states[s].seen[0].n }
+    if groups == 0 { return true }
+    let split = PairSplit { parts: 1, groups: groups, by_value: false, lists: false, folded: true, two: false }
+    if pairs > SPLIT_PAIRS { while split.parts < PAIR_PARTITIONS && (split.parts < workers * 2 || split.parts * PARTITION_PAIRS < pairs) { split.parts *= 2 } }
+    let jobs: Vec<u64> = [q for q in 0..parts.len()]
+    let all: Vec<Scattered> = std.tasks.par_map_dynamic<u64, Scattered>(jobs, 1, |q: u64| -> Scattered { scatter_pairs(parts[q].states[s].seen[0], maps[q], split) })
+    let ks: Vec<u64> = [k for k in 0..split.parts]
+    let made: Vec<Picked> = std.tasks.par_map_dynamic<u64, Picked>(ks, 1, |k: u64| -> Picked { pick_partition(all, k, split, asks) })
+    let counts: Vec<i64> = Vec.with_capacity<i64>(groups)
+    let found: Vec<Vec<i64>> = [Vec.with_capacity<i64>(groups) for _ in asks]
+    let fits: bool = true
+    for m in made {
+        append_slice(mut counts, m.counts)
+        for q in 0..asks.len() { append_slice(mut found[q], m.found[q]) }
+        fits = fits && m.fits
+    }
+    let from: u64 = 0
+    for x in mut done {
+        x.states[s].count = counts[from..from + x.n].to_vec()
+        x.states[s].picked = [f[from..from + x.n].to_vec() for f in found]
+        from += x.n
+    }
+    fits
+}
+
+/// The quantiles that the aggregates of `p` ask of state `s`.
+fn Prog.asks_of(p: Prog, s: u64) -> Vec<Quantile> {
+    let out: Vec<Quantile> = []
+    for a in p.aggs { if a.kind is .Quantile(q) && a.state == .Some(s) && !out.contains(q) { out.push(q) } }
+    out
+}
+
+/// The column of quantile `q`, one of `asks`.
+fn State.show_picked(s: State, q: Quantile, asks: Vec<Quantile>, n: u64, mut out: Col) {
+    if s.picked.len() == 0 {
+        // Without a row there is a group all the same.
+        out.vals = Vec.filled<i64>(n, 0)
+        for g in 0..n { out.put_null(g) }
+        return
+    }
+    let .Ok(k) = try asks.index_of(q) else { return }
+    out.vals = s.picked[k].clone()
+    let least: i64 = if q.kind != .Top { 1 } else if q.q < 0 { 0 - q.q } else { q.q + 1 }
+    for g in 0..n { if s.count[g] < least { out.put_null(g) } }
+}
+
+/// Puts lists in place of the columns of `table` that have their elements: each of `lists` is the list's name, its type, and those of
+/// its columns, which are null from the first element on that a list doesn't have. A list without any is null.
+pub fn Context.put_lists(mut cx: Context, table: u64, lists: Vec<(u64, Type, Vec<u64>)>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if cx.on_disk(table) { cx.load(table)? }
+    let n: u64 = cx.rows(table)
+    for (id, typ, from) in lists {
+        let .Nested(k) = typ else { continue }
+        let shape: Vec<tabular.Part> = cx.shapes[k.to_u64()].clone()
+        let cols: Vec<view Col> = [cx.stored(table, i) for i in from]
+        let most: u64 = from.len()
+        let vals: Vec<i64> = Vec.filled<i64>(n * most, 0)
+        std.tasks.par_for_chunks_mut<i64>(mut vals.slice_mut(0, n * most), STRETCH_ROWS * most, |s: u64, mut to: [i64]| {
+            let first: u64 = s * STRETCH_ROWS
+            for q in 0..most {
+                let xs: [i64] = cols[q].vals
+                for i in 0..to.len() / most { to[i * most + q] = xs[first + i] }
+            }
+        })
+        let out = Col { typ: typ, vals: [i.to_i64() for i in 0..n], dict: cx.dicts.len() }
+        let lens: Vec<i64> = Vec.filled<i64>(n, 0)
+        for c in cols { for i in 0..n { lens[i] = lens[i] + (if c.has(i) { 1i64 } else { 0i64 }) } }
+        for i in 0..n { if lens[i] == 0 { out.put_null(i) } }
+        let starts: Vec<i64> = [(i * most).to_i64() for i in 0..n]
+        let nest = Nest { dict: out.dict, shape: move shape, names: [.None, .None], kids: [scan.Slots { n: n, vals: move starts, lens: move lens }, scan.Slots { n: n * most, vals: move vals }] }
+        let _ = cx.add_dict(parquet.StrTable.new())
+        cx.nests.push(move nest)
+        cx.stores[cx.tables[table].store].cols.push(move out)
+        cx.tables[table].ids.push(id)
+    }
+}
