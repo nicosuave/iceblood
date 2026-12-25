@@ -1,6 +1,6 @@
 # iceblood
 
-iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and plain Parquet, CSV and JSON files beside them. SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, the Iceberg implementation, the HTTP client and TLS are written in Blood and link into one binary, without C, C++ or Rust dependencies. The SQL dialect is DuckDB's. The packages contain the engine for Linux, macOS and Windows. It also comes as a [single binary, .deb and .rpm](../../docs/getting-started.md#install).
+iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and plain Parquet, CSV and JSON files beside them. SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, the Iceberg implementation, the HTTP client and TLS are written in Blood and link into one binary, without C, C++ or Rust dependencies. The SQL dialect is DuckDB's. It installs from Homebrew, PyPI and npm, or as a [single binary, .deb or .rpm](../../docs/getting-started.md#install).
 
 ## Benchmarks
 
@@ -352,7 +352,7 @@ A native driver for Python, Go, Rust, R and C, with parameters, transactions, ca
 
 ### WebAssembly
 
-The same parser, planner and scanner in the browser, against REST catalogs, object stores and local files. Read-only, single-threaded. [WebAssembly](../../docs/webassembly.md)
+`npm install iceblood-wasm`: the same parser, planner and scanner in the browser, against REST catalogs, object stores and local files. Read-only, single-threaded. [WebAssembly](../../docs/webassembly.md)
 
 ### Notebook
 

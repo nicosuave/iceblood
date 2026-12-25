@@ -6,14 +6,18 @@ In Node.js, use the [`iceblood` package](node.md), which runs the native engine.
 
 ## Installation
 
-There is no release on npm yet. Pack the `iceblood-wasm` package from a [build of the module](#build-from-source):
+```sh
+npm install iceblood-wasm
+```
+
+The package has the module (22 MB, 8 MB with gzip), its worker, and TypeScript types. It depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow).
+
+To pack it from a [build of the module](#build-from-source) instead:
 
 ```sh
 node wasm/build.mjs                       # writes dist/iceblood-wasm-0.1.1.tgz
 npm install dist/iceblood-wasm-*.tgz
 ```
-
-The package has the module (22 MB, 8 MB with gzip), its worker, and TypeScript types. It depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow).
 
 | Setup | Configuration |
 |---|---|

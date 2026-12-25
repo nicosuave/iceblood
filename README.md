@@ -84,17 +84,18 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 - **Notebook**: SQL and Markdown cells, charts, pivot tables, and inputs in a native window, saved as a plain `.sql` file (`iceblood notebook`, see [Notebook](docs/notebook.md)).
 - **Profiling and tracing**: `EXPLAIN ANALYZE`, per-statement profiles (`--profile`), and [OpenTelemetry traces](docs/tracing.md) over OTLP.
 - **Python package**: `iceblood.sql(...)` with Arrow, pandas, and Polars results, the engine included (`pip install iceblood`, see [Python](docs/python.md)).
-- **Node.js package**: `await query(...)` with objects, async iteration, and Arrow results, TypeScript types and the engine included (see [Node.js](docs/node.md)).
+- **Node.js package**: `await query(...)` with objects, async iteration, and Arrow results, TypeScript types and the engine included (`npm install iceblood`, see [Node.js](docs/node.md)).
 - **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server, as the `iceblood-wasm` npm package with the API of the Node.js one (see [WebAssembly](docs/webassembly.md)).
 
 ## Quick start
 
 ```sh
-pip install iceblood    # Python package and the iceblood command
-npm install iceblood    # Node.js package; npx iceblood runs the command
+brew install nicosuave/tap/iceblood    # macOS on Apple Silicon, Linux
+pip install iceblood                   # Python package and the iceblood command
+npm install iceblood                   # Node.js package; npx iceblood runs the command
 ```
 
-Both packages contain the engine. See [Python](docs/python.md) and [Node.js](docs/node.md).
+Each contains the engine. See [Python](docs/python.md) and [Node.js](docs/node.md).
 
 [Releases](https://github.com/nicosuave/iceblood/releases/latest) have `.deb` and `.rpm` packages and `.tar.gz` archives for Linux (x86-64, ARM64; glibc 2.34+), an archive for macOS 15+ (Apple Silicon), and a `.zip` for Windows (x86-64). x86-64 requires AVX2. See [Install](docs/getting-started.md#install).
 
