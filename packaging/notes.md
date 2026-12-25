@@ -14,18 +14,13 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 
 [Getting started](https://github.com/nicosuave/iceblood/blob/main/docs/getting-started.md) · [Documentation](https://iceblood.org)
 
-0.1.4 is 0.1.3 with five fixes, which the dbt adapter needs:
+**Upgrade if you chain joins by `<`, `<=`, `>` or `>=`.** Every earlier version could return too few or wrong rows, without an error, when such a join is followed by another one or by an `EXISTS` with such a condition, and the first makes more than 65,536 pairs from a batch of rows. A chain of `LEFT JOIN`s over two tables of 1,000 rows is enough.
 
-- `CREATE OR REPLACE TABLE` over a table with a sort order works in catalogs that refuse a second unsorted order.
-- `CREATE OR REPLACE VIEW` reuses the schemas and versions that the view already has. Apache Polaris refused to go back to an earlier definition.
-- `COMMENT ON COLUMN` takes columns of views.
-- `DROP SCHEMA .. CASCADE` works after a `CREATE TABLE` in that schema was rolled back, with `--folder`.
-- `information_schema` and the `duckdb_` catalog functions no longer fail when another client drops a schema meanwhile.
+0.1.5 is 0.1.4 with this and two more fixes for wrong results:
 
-Known wrong results that remain, to be fixed in the next version:
+- Plain Parquet files with several columns of one name, or with a column `a.b` beside a struct `a` that has a field `b`. Iceberg tables weren't affected.
+- `FLOAT` values looked up among integers or `DECIMAL` values in a list or a map, map keys beyond 2^53 looked up by a `DOUBLE`, and `-0.0` in constant lists.
 
-- Some Parquet files with several columns of one name. Iceberg tables aren't affected.
-- `ROLLUP`, `CUBE` and `GROUPING SETS` over a key that is a constant, when the same constant is also selected or filtered on.
-- A map with `BIGINT` keys, looked up by a `DOUBLE` beyond 2^53, and `FLOAT` values looked up among `DECIMAL` values in a list.
+A known wrong result remains, to be fixed in the next version: `ROLLUP`, `CUBE` and `GROUPING SETS` over a key that is a constant, when the same constant is also selected or filtered on.
 
-**Coming from 0.1.2 or older, upgrade if you use `ROLLUP`, `CUBE` or `GROUPING SETS` over a join**: groups could be merged or get the wrong keys, without an error. See the [notes of 0.1.3](https://github.com/nicosuave/iceblood/releases/tag/v0.1.3).
+**Coming from 0.1.2 or older**, see the [notes of 0.1.3](https://github.com/nicosuave/iceblood/releases/tag/v0.1.3) too, which fix `ROLLUP`, `CUBE` and `GROUPING SETS` over a join.
