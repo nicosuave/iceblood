@@ -17,7 +17,7 @@ write('public/plain/none',''); duckdb.execute(f"copy (select range as n_nationke
 run('npx','tsc','--noEmit','--strict','--module','nodenext','--target','es2022','--lib','es2023,esnext.disposable,dom','types.ts'); print('ok   types')
 # In a server or a build, importing the package has to work, too.
 run('node','--input-type=module','-e',"import {connect} from 'iceblood-wasm'; await connect().then(()=>process.exit(1),(e)=>{if(!/Node/.test(e.message)) throw e})"); print('ok   import in Node.js')
-write('index.html',PAGE.format('','/check.js')); write('vite.config.js',"export default { optimizeDeps: { exclude: ['iceblood-wasm'], entries: 'index.html' }, build: { target: 'esnext', outDir: 'vite' } }")
+write('index.html',PAGE.format('','/check.js')); write('vite.config.js',"export default { optimizeDeps: { exclude: ['iceblood-wasm'], entries: 'check.js' }, build: { target: 'esnext', outDir: 'vite' } }")
 write('webpack.config.js',"import { resolve } from 'node:path'\nexport default { mode: 'production', entry: './check.js', output: { path: resolve('webpack'), filename: 'main.js' }, performance: false }")
 run('npx','vite','build','--logLevel','warn'); run('npx','webpack','--stats','errors-warnings')
 shutil.copytree(at('public'),at('webpack'),dirs_exist_ok=True); write('webpack/index.html',PAGE.format('','main.js'))
@@ -35,7 +35,7 @@ def serve(folder,kind=Files):
 def mapped(base): return '<script type="importmap">{"imports":{"iceblood-wasm":"%s/iceblood-wasm/src/index.js","apache-arrow":"%s/arrow.js"}}</script>'%(base,base)
 write('plain/index.html',PAGE.format(mapped('.'),'check.js')); write('page/index.html',PAGE.format(mapped(serve('cdn')),'check.js'))
 port=socket.socket(); port.bind(('127.0.0.1',0)); free=port.getsockname()[1]; port.close()
-dev=subprocess.Popen(['npx','vite','--host','127.0.0.1','--port',str(free),'--strictPort','--logLevel','warn'],cwd=app)
+dev=subprocess.Popen(['node','node_modules/vite/bin/vite.js','--host','127.0.0.1','--port',str(free),'--strictPort','--logLevel','warn'],cwd=app)
 for _ in range(100):
     try: urllib.request.urlopen(f'http://127.0.0.1:{free}/').close(); break
     except OSError: time.sleep(.1)
