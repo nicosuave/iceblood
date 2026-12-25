@@ -18,6 +18,8 @@
 - `collated_columns.py ICEBLOOD SEED TABLES`: tables whose text columns have a collation, with changes, partitions and sort orders
   by them, then filters, joins, groupings and top-N that don't name it, compared with DuckDB.
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
+- `sizes.py ICEBLOOD SEED TABLES`: tables with random limits for row groups, pages and dictionaries, filled, changed and compacted. Every page
+  header is read and held against the limits, and PyArrow, DuckDB and PyIceberg read the rows. Ten tables take a minute.
 - `comments.py ICEBLOOD BUCKET`: `COMMENT ON` in the REST catalog below, which it starts, read back by PyIceberg.
 - `name_case.py ICEBLOOD BUCKET`: tables, views and namespaces of that catalog whose names have capitals, read and changed by names in another case.
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
