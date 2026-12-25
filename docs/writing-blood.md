@@ -48,6 +48,8 @@ Checked against Blood v0.0.19.
 | A trap inside a function that C calls returns 0 | See `pkg/adbc`: each call goes through a second function whose answer is never 0. |
 | C functions in a library | See `pkg/objstore/machine.blood`: `ffi` in both packages, `allow_ffi` on the dependency, and `main` provides it. |
 | No 128-bit integers | `exec.Wide`, and `std.u64.mul_wide`. |
+| `view_escapes` for a view of an enum's payload | A function can return one for a small enum, not for a large one such as `Plan`. Match where the payload is used, or clone it. |
+| "unsupported link: bad_callback", in a release build only | A function that takes a callback was called recursively from a callback. `Vec.any` and the like may be, our own may not: write the recursion out. |
 
 ## Tests
 
