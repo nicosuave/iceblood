@@ -31,6 +31,8 @@ python/build.sh ./iceblood
 pip install dist/iceblood-*.whl
 ```
 
+The [dbt adapter](dbt.md) runs on this package.
+
 To work on the package itself, run `pip install -e python` and set `ICEBLOOD_BINARY` to the engine.
 
 ## Connections
