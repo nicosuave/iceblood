@@ -34,7 +34,7 @@ priv struct Itself {
 }
 
 /// `reg` under the aggregates `agg` with one scan less, if a part is a grouping of the same rows as another part, and that pays.
-priv fn in_one_scan(mut r: Runner, reg: Region, agg: AggInfo, pool: objstore.Pool) -> Option<(Region, AggInfo)> {
+priv fn in_one_scan(mut r: Runner, reg: Region, agg: AggInfo, pool: objstore.Pool) -> Option<(Region, AggInfo)> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     if agg.keys.len() == 0 || !agg.aggs.all(|a: exec.Agg| -> bool { !a.distinct && a.filter.len() == 0 && (a.kind is .Min | .Max || a.kind == .Count && a.arg.len() == 0) }) { return .None }
     for g in 0..reg.parts.len() {
         for l in 0..reg.parts.len() {
@@ -42,7 +42,7 @@ priv fn in_one_scan(mut r: Runner, reg: Region, agg: AggInfo, pool: objstore.Poo
             let .Some(x) = itself(mut r, reg, g, l) else { continue }
             if !keys_everywhere(mut r, reg, g, l) || is_unpacked(r, reg.parts[l], pool) { continue }
             let .Aggregate { input, .. } = reg.parts[g] else { continue }
-            if !groups_fit(mut r, reg, g, l, x) { continue }
+            if !groups_fit(mut r, reg, g, l, x, pool) { continue }
             let out: Region = reg.clone()
             out.parts[g] = Plan.Filter { input: Plan.Aggregate { input: input.clone(), agg: x.agg.clone() }, all: x.all.clone() }
             out.parts = [out.parts[i].clone() for i in 0..out.parts.len() if i != l]
@@ -147,11 +147,16 @@ priv fn place_of_equal(all: Vec<exec.Ex>, a: exec.Ex, b: exec.Ex) -> Option<u64>
 
 /// Whether so many rows of part `l` are left by all of `reg` but part `g` that their keys are all over the table.
 priv fn keys_everywhere(mut r: Runner, reg: Region, g: u64, l: u64) -> bool {
+    let (_, raw) = estimate(mut r, reg.parts[l])
+    rows_without(mut r, reg, g, l) * KEYS_IN_ALL_PAGES >= raw
+}
+
+/// How many rows of part `l` all of `reg` but part `g` leaves.
+priv fn rows_without(mut r: Runner, reg: Region, g: u64, l: u64) -> f64 {
     let made: Vec<u64> = reg.parts[g].outputs()
     let rest = Region { parts: [reg.parts[i].clone() for i in 0..reg.parts.len() if i != g], hung: [], all: [e.clone() for e in reg.all if !e.touches(made)], ids: reg.parts[l].outputs() }
     let (left, _) = estimate(mut r, Plan.Region { inner: move rest })
-    let (_, raw) = estimate(mut r, reg.parts[l])
-    left * KEYS_IN_ALL_PAGES >= raw
+    left
 }
 
 /// Whether the columns of scan `p` were decompressed in memory when they were last read.
@@ -164,8 +169,9 @@ priv fn is_unpacked(r: Runner, p: Plan, pool: objstore.Pool) -> bool {
 }
 
 /// Whether the hash tables of the grouping that `x` makes of part `g` fit in the query's memory. Without a count of distinct keys, those
-/// are taken to be no more than the rows of a table that is joined on them.
-priv fn groups_fit(mut r: Runner, reg: Region, g: u64, l: u64, x: Itself) -> bool {
+/// are taken to be no more than the rows of a table that is joined on them. Where the table is written in the order of the key, most
+/// groups are dropped with the row group that they are in, see [[exec.Prog.complete_by]].
+priv fn groups_fit(mut r: Runner, reg: Region, g: u64, l: u64, x: Itself, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     let (groups, _) = estimate(mut r, reg.parts[g])
     if x.agg.keys.len() == 1 {
         let key: exec.Ex = exec.Ex.col(x.agg.keys[0].0, x.agg.keys[0].1.typ)
@@ -184,5 +190,34 @@ priv fn groups_fit(mut r: Runner, reg: Region, g: u64, l: u64, x: Itself) -> boo
     }
     // Hash tables are half empty.
     let wide: u64 = (1 + x.agg.keys.len() + x.agg.aggs.len()) * 16
-    groups * wide.to_f64() <= r.ctx.memory().to_f64()
+    let room: f64 = r.ctx.memory().to_f64() / wide.to_f64()
+    if groups <= room { return true }
+    let kept: f64 = rows_without(mut r, reg, g, l) * KEPT_FOR_ONE
+    if kept > room || !r.opt.takes(.CompleteGroups) { return false }
+    let .Some(n) = rows_with_key(r, reg.parts[g], pool) else { return false }
+    kept + (n * r.ctx.worker_count()).to_f64() * 2.0 <= room
+}
+
+/// The groups that wait for the merge are taken to be so many for each row that the other joins leave. These drop groups by another
+/// column too, but only afterwards.
+priv const KEPT_FOR_ONE: f64 = 4.0
+
+/// More files than this aren't looked at to see how they are written.
+priv const MOST_LOOKED_AT: u64 = 128
+
+/// How many rows are in a row group of the table that part `p` groups by one column, if each value of that is in few of them.
+priv fn rows_with_key(r: Runner, p: Plan, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let .Aggregate { input, agg } = p else { return .None }
+    let .Scan { table, ids, fields, filter, extra } = input else { return .None }
+    if agg.keys.len() != 1 || agg.keys[0].1.op != .Col || r.stats[table].partly || r.tables[table].held.len() > 0 { return .None }
+    let t: view tabular.Table = r.tables[table].table
+    let rest: Vec<exec.Ex> = []
+    let d: ScanDraft = draft_scan(t, table, ids, fields, extra, filter, r.columns, mut rest)
+    let at: u64 = scan_col_for(d, agg.keys[0].1.v.to_u64())?
+    let c: view scan.Column = d.spec.columns[at]
+    if c.kind != .Int || c.wide || d.spec.is_made(at) || c.nested.len() > 0 { return .None }
+    let files: Vec<tabular.Entry> = scan.files_for(t, d.spec, r.stats[table].files, r.stats[table].scans)
+    if files.len() == 0 || files.len() > MOST_LOOKED_AT { return .None }
+    // What is wrong with a file comes up when it is read.
+    (try scan.rows_together(files, d.spec, at, pool)).ok() ?? .None
 }
