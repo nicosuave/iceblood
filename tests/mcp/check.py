@@ -37,6 +37,8 @@ class Stdio:
         return self.n
 
     def wait(self, n, seconds=30):
+        for m in self.other:
+            if m.get("id") == n: self.other.remove(m); return m
         end = time.time() + seconds
         while (left := end - time.time()) > 0:
             try: m = self.got.get(timeout=left)
@@ -104,6 +106,12 @@ def stdio(folder, books):
     odd = 'x\n{"jsonrpc":"2.0","id":99,"result":{}}\r\n\u2028\u202e</script>\x1b[31m'
     r = data(use("query", sql="SELECT '" + odd + "' AS \"" + odd.replace('"', '""') + '"'))
     check("texts and names stay data", r["rows"] == [[odd]] and r["columns"][0]["name"] == odd and not [m for m in c.other if m.get("id") == 99], r)
+    r = data(use("query", sql="SELECT " + ", ".join(f"repeat('x', 5000) AS c{i}" for i in range(300))))
+    check("a wide row is cut too", len(json.dumps(r)) < 100_000 and r["rows"][0][0].endswith("(5000 bytes)") and len(r["rows"][0]) == 300, len(json.dumps(r)))
+    check("so is a long plan", len(data(use("explain", sql="SELECT " + ", ".join(f"{i} + id AS a_long_name_for_a_column_{i}" for i in range(5000)) + " FROM orders"))["plan"]) < 70_000)
+    for what, name, a in [("a property that isn't there", "query", dict(sql="SELECT 1", limit=3)), ("a number as a schema", "list_tables", dict(schema=5)), ("no text", "create_notebook", dict(notebook="x.sql", cells=[{"kind": "sql"}])),
+                          ("no list of cells", "run_notebook", dict(notebook="x.sql", cells=None)), ("too many rows", "query", dict(sql="SELECT 1", max_rows=10_001))]:
+        r = c.tool(name, **a); check("refused: " + what, r.get("isError"), r)
     r = data(use("query", sql="SELECT id FROM orders LIMIT 100")); check("100 rows by default", r["row_count"] == 50 and not r["truncated"], r)
     r = data(use("query", sql="SELECT repeat('x', 3000) AS s FROM orders")); check("long texts and results are cut", r["truncated"] and len(json.dumps(r)) < 80_000 and len(r["rows"][0][0]) < 2100, r)
     r = data(use("list_tables")); check("tables", r["tables"] == ["orders"], r)
@@ -172,6 +180,25 @@ def stdio(folder, books):
         r = c.wait(c.begin("tools/call", {"name": name, "arguments": a}))["result"]; check(f"{name} changes nothing", r["isError"], r)
     r = c.wait(c.begin("tools/call", {"name": "execute", "arguments": {"sql": "DROP TABLE orders"}})); check("no execute", "error" in r, r)
     r = c.wait(c.begin("tools/call", {"name": "query", "arguments": {"sql": "SELECT count(*) FROM orders"}}))["result"]; check("the table is still there", data(r)["rows"] == [[50]] and "resultType" not in r, r)
+    c.close()
+
+
+def crowded(folder, books):
+    """What doesn't fit waits no longer than it may, and does nothing once it was refused."""
+    c = Stdio("--folder", folder, "--notebooks", books, "--queries", "1", "--max-waiting", "1", "--wait-timeout", "3")
+    long = c.begin("tools/call", described({"name": "query", "arguments": {"sql": LONG}}))
+    time.sleep(.5)
+    begun = time.time()
+    two = [c.begin("tools/call", described({"name": "query", "arguments": {"sql": "SELECT 1"}})) for _ in range(2)]
+    late = [c.wait(n, 10).get("result", {}) for n in two]
+    took = time.time() - begun
+    check("one of two waits, and neither for too long", sorted("--wait-timeout" in said(r) for r in late) == [False, True] and all(r.get("isError") for r in late) and 2 < took < 6, (late, took))
+    many = [c.begin("tools/call", described({"name": "create_notebook", "arguments": {"notebook": f"crowd{i}.sql", "cells": []}})) for i in range(200)]
+    got = [c.wait(n) for n in many]
+    refused = [i for i, r in enumerate(got) if "error" in r]
+    check("refused calls have done nothing", all("too many calls" in got[i]["error"]["message"] for i in refused) and not any(os.path.exists(os.path.join(books, f"crowd{i}.sql")) for i in refused), got[:3])
+    c.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": long}})
+    check("a crowd leaves a server that works", data(c.tool("query", sql="SELECT 7"))["rows"] == [[7]])
     c.close()
 
 
@@ -251,6 +278,6 @@ def without_token(folder):
 with tempfile.TemporaryDirectory() as d:
     folder, books = os.path.join(d, "tables"), os.path.join(d, "books")
     os.mkdir(folder); os.mkdir(books)
-    stdio(folder, books); together(folder, books); http_part(folder); without_token(folder)
+    stdio(folder, books); together(folder, books); crowded(folder, books); http_part(folder); without_token(folder)
 print(f"{failed} wrong" if failed else "all right")
 sys.exit(1 if failed else 0)

@@ -40,7 +40,7 @@ Connectors on claude.ai sign in with [OAuth](#oauth) instead.
 | `create_notebook`, `edit_notebook` | `--notebooks` | Writes a notebook, or inserts, replaces, deletes, and moves cells |
 | `run_notebook` | `--notebooks` | Runs cells and returns the first rows of each |
 
-- **Results** are JSON with column names, types, and rows. A query without a `LIMIT` gets one, so it can stop early. Results end at 64 KB and values at 2,000 bytes; `truncated` says that rows are missing. Decimals, dates, nested values, and integers of 16 digits or more are strings.
+- **Results** are JSON with column names, types, and rows. A query without a `LIMIT` gets one, so it can stop early. Results, plans, and definitions end at 64 KB and values at 2,000 bytes, with their full length behind them. `truncated` says that rows are missing. A row that is too wide has values of 20 bytes in its last columns. Decimals, dates, nested values, and integers of 16 digits or more are strings.
 - **No session**: `SET`, `USE`, temporary tables, and transactions end with the call.
 - **Annotations** mark tools that only read, so clients can run `query` without asking and ask for `execute`.
 - **Resources**: `iceblood://table/{name}` and `iceblood://notebook/{path}`.
@@ -49,7 +49,7 @@ Connectors on claude.ai sign in with [OAuth](#oauth) instead.
 
 `--notebooks DIR` lets models read, run, create, and change the `.sql` and `.sqlnb` [notebooks](notebook.md) below `DIR`. A notebook window that has the file open shows edits within two seconds and keeps [versions](notebook.md#saving-and-version-history) to go back to.
 
-- **Conflicts**: An edit names the version of the file that was read. If it has changed since, the edit is refused.
+- **Conflicts**: An edit names the version of the file that was read. If it has changed since, the edit is refused. Servers with the same directory take turns, except on Windows.
 - **Runs** return results to the model and store nothing. Each cell runs by itself, with the statements of the cells that it reads as CTEs, so `SET`, `ATTACH`, and temporary tables of one cell don't reach the next.
 - **Inputs** have their defaults unless the call gives other values.
 
@@ -65,6 +65,8 @@ The server has [skills](https://github.com/modelcontextprotocol/ext-skills): ins
 ## Long queries
 
 A call that takes longer than 5 s becomes a [task](https://github.com/modelcontextprotocol/ext-tasks) if the client supports them: the client gets an id, goes on, and asks for the result later. Finished tasks are kept in memory for an hour, 256 at most. For other clients the call stays open and reports progress every 2 s if they ask for it.
+
+Calls wait for their turn in the same line as other queries, within [`--max-waiting` and `--wait-timeout`](server.md#server-options). At most 256 are under way at once.
 
 Cancelling a call or task, or closing its connection, cancels the query.
 

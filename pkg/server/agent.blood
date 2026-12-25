@@ -22,7 +22,16 @@ pub struct Agent {
 
 /// Threads that carry out calls.
 @derive(Copy)
-priv struct Hands { priv started: u64, priv busy: u64, priv most: u64 }
+priv struct Hands {
+    priv started: u64,
+    /// The calls that they have or that wait for them, and how much their arguments take.
+    priv busy: u64,
+    priv given: u64,
+    priv most: u64,
+}
+
+/// The most that the arguments of all calls take. One that is alone may take more.
+priv const MOST_GIVEN: u64 = 268_435_456
 
 /// A call to carry out.
 priv struct Job {
@@ -35,6 +44,8 @@ priv struct Job {
     /// Whether whoever asks may change something.
     priv writes: bool,
     priv parent: Option<trace.Remote>,
+    /// When it was asked for.
+    priv since: u64,
 }
 
 /// A request that isn't answered yet.
@@ -75,13 +86,17 @@ priv const PATIENT_NS: u64 = 5_000_000_000
 /// How often a client hears that its call goes on.
 priv const NOTE_NS: u64 = 2_000_000_000
 
-/// Calls that run at once. Others wait for a thread, like queries for their turn.
-priv fn hands(cfg: Config) -> u64 { if cfg.program.len() == 0 { 0 } else { std.num.clamp(cfg.queries * 2, 4, 32) } }
+/// Calls that run at once. Others wait for a thread. There are more than queries, so that some are free to tell those that waited too long
+/// for their turn.
+priv fn hands(cfg: Config) -> u64 { if cfg.program.len() == 0 { 0 } else { cfg.queries + std.num.clamp(cfg.queries, 3, 8) } }
+
+/// The most calls under way, with those that wait.
+priv fn most_calls(cfg: Config) -> u64 { std.num.clamp(std.u64.saturating_add(cfg.queries, cfg.max_waiting), 4, mcp.MOST_TASKS) }
 
 fn Agent.new(config: Config) -> Agent {
     Agent {
         offer: offer(config.max_transactions > 0, config.books.len() > 0), tasks: std.sync.Mutex.new<mcp.Tasks>(mcp.Tasks.new()), jobs: std.sync.Channel.unbounded<Job>(), hires: std.sync.Channel.unbounded<u64>(),
-        crew: std.sync.Mutex.new<Hands>(Hands { started: 0, busy: 0, most: hands(config) }), under: std.sync.Mutex.new<Vec<(str, str)>>([]), ring: Ring.new(), pen: std.sync.Mutex.new<()>(()),
+        crew: std.sync.Mutex.new<Hands>(Hands { started: 0, busy: 0, given: 0, most: hands(config) }), under: std.sync.Mutex.new<Vec<(str, str)>>([]), ring: Ring.new(), pen: std.sync.Mutex.new<()>(()),
     }
 }
 
@@ -127,33 +142,51 @@ fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, who: Cal
         }
         .Listen { tasks } => {
             // Only of tasks that there are, so that a client learns which it will hear of.
-            let there: Vec<str> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Vec<str> { [x.clone() for x in tasks if (try t.known(x, who.owner)).is_ok()] })
+            let at: u64 = wall_ms()
+            let there: Vec<str> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Vec<str> { [x.clone() for x in tasks if (try t.known(x, at, who.owner)).is_ok()] })
             .Later(Talk { m: m.clone(), want: .Listen { tasks: [(x.clone(), .None) for x in there] }, call: "", since: now, said: 0 })
         }
         .Task { how, id } => {
-            let got: Result<mcp.Task, mcp.Failure> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Result<mcp.Task, mcp.Failure> { try t.known(id, who.owner) })
+            let at: u64 = wall_ms()
+            let got: Result<mcp.Task, mcp.Failure> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Result<mcp.Task, mcp.Failure> { try t.known(id, at, who.owner) })
             let t: mcp.Task = got?
             if how == .Cancel { s.call_off(mut d, id) }
-            .Now(if how == .Get { s.agent.offer.task(m, t) } else { s.agent.offer.complete(m, "") })
+            .Now(if how == .Get { s.agent.offer.task(m, t, at) } else { s.agent.offer.complete(m, "") })
         }
     }
 }
+
+priv fn too_many_calls() -> mcp.Failure { mcp.Failure { status: 503, ..mcp.failure(mcp.INTERNAL_ERROR, "too many calls at once. Try again") } }
 
 /// Hands a call to a thread. Returns its id.
 fn Site.submit(s: Site, tool: str, given: str, plain: bool, who: Caller, parent: Option<trace.Remote>) -> str needs { std.sys.Clock, std.sys.Random } fails { mcp.Failure } {
     let id: str = new_id() catch { Fault { message, .. } => fail mcp.failure(mcp.INTERNAL_ERROR, message) }
     let now: u64 = wall_ms()
-    if !s.agent.tasks.with(|mut t: mcp.Tasks| -> bool { t.add(id, tool, now, who.owner) }) { fail mcp.failure(mcp.INTERNAL_ERROR, "too many calls at once") }
-    let next: Option<u64> = s.agent.crew.with(|mut h: Hands| -> Option<u64> {
+    let size: u64 = given.len()
+    let fits: bool = s.agent.crew.with(|mut h: Hands| -> bool {
+        if h.busy >= most_calls(s.cfg) || h.given > 0 && h.given + size > MOST_GIVEN { return false }
         h.busy += 1
+        h.given += size
+        true
+    })
+    if !fits { fail too_many_calls() }
+    if !s.agent.tasks.with(|mut t: mcp.Tasks| -> bool { t.add(id, tool, now, who.owner) }) {
+        s.finish_job(size)
+        fail too_many_calls()
+    }
+    let _ = s.agent.jobs.try_send(Job { id: id.clone(), tool: tool.clone(), given: given.clone(), plain: plain, writes: who.writes, parent: parent.clone(), since: std.sys.Clock.now() })
+    // After the job, as a thread that can't start answers all that are there.
+    let next: Option<u64> = s.agent.crew.with(|mut h: Hands| -> Option<u64> {
         if h.busy <= h.started || h.started == h.most { return .None }
         h.started += 1
         .Some(h.started)
     })
     if next is .Some(k) { let _ = s.agent.hires.try_send(k) }
-    let _ = s.agent.jobs.try_send(Job { id: id.clone(), tool: tool.clone(), given: given.clone(), plain: plain, writes: who.writes, parent: parent.clone() })
     id
 }
+
+/// Counts a call with arguments of `size` bytes as done.
+fn Site.finish_job(s: Site, size: u64) { s.agent.crew.with(|mut h: Hands| { h.busy -= 1; h.given -= size }) }
 
 /// What there is to tell of `t` now.
 fn Site.next_word(s: Site, mut t: Talk) -> Say needs { std.sys.Clock } {
@@ -172,7 +205,7 @@ fn Site.next_word(s: Site, mut t: Talk) -> Say needs { std.sys.Clock } {
                 next[i].1 = .Some(x.stage)
                 t.want = .Listen { tasks: next }
                 t.said = now
-                return .Note(mcp.news(t.m, x))
+                return .Note(mcp.news(t.m, x, wall_ms()))
             }
         }
         // Once all are over there is nothing left to hear.
@@ -190,7 +223,7 @@ fn Site.next_word(s: Site, mut t: Talk) -> Say needs { std.sys.Clock } {
     }
     if t.want is .Call && t.m.tasks && now - t.since >= PATIENT_NS {
         // If it has just ended, the next look finds that.
-        return if a.tasks.with(|mut y: mcp.Tasks| -> Option<mcp.Task> { y.keep(t.call) }) is .Some(kept) { .End(a.offer.began(t.m, kept)) } else { .Quiet }
+        return if a.tasks.with(|mut y: mcp.Tasks| -> Option<mcp.Task> { y.keep(t.call) }) is .Some(kept) { .End(a.offer.began(t.m, kept, wall_ms())) } else { .Quiet }
     }
     if t.m.progress.len() == 0 || now - t.said < NOTE_NS { return .Quiet }
     t.said = now
@@ -231,14 +264,19 @@ priv fn hire_hands(s: Site) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.s
 /// Carries out one call after another.
 priv fn toil(s: Site) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let p: std.sys.Poller = std.sys.Poll.open() catch { _ => {
-        // Out of files. The job stays in line, and the next call starts another thread.
-        s.agent.crew.with(|mut h: Hands| { h.started -= 1 })
+        // Out of files. Another thread takes the job, or without one nobody would.
+        let alone: bool = s.agent.crew.with(|mut h: Hands| -> bool { h.started -= 1; h.started == 0 })
+        while alone && s.agent.jobs.try_recv() is .Ok(j) {
+            let now: u64 = wall_ms()
+            s.agent.tasks.with(|mut t: mcp.Tasks| { t.end(j.id, .Failed, mcp.failure(mcp.INTERNAL_ERROR, "the server is out of files. Try again").json(), now) })
+            s.finish_job(j.given.len())
+        }
         return
     } }
     let d: Desk = open_desk(move p)
     while (try std.sync.Channel.recv(s.agent.jobs)) is .Ok(j) {
         if s.is_wanted(j.id) { carry_out(mut d, s, j) }
-        s.agent.crew.with(|mut h: Hands| { h.busy -= 1 })
+        s.finish_job(j.given.len())
     }
     close_desk(move d)
 }
@@ -284,6 +322,8 @@ priv struct Asking {
     priv sql: str = "",
     /// Which of the call's questions this is, from 0.
     priv step: u64 = 0,
+    /// When the client asked, or 0 for now.
+    priv since: u64 = 0,
 }
 
 /// Asks an engine on behalf of `call`, with a turn in the same line as all queries. Returns JSON.
@@ -307,7 +347,7 @@ fn Site.ask_engine(s: Site, mut d: Desk, call: str, q: Asking) -> str
     let got: Result<str, Fault> = try {
         // Whoever cancels marks the call first and then looks for its queries, so one of the two sees the other.
         if !s.is_wanted(call) { fail cancelled() }
-        stand(s, id, || -> bool { !s.is_wanted(call) })?
+        stand(s, id, if q.since > 0 { q.since } else { now }, s.cfg.max_waiting, || -> bool { !s.is_wanted(call) })?
         let (at, p) = run_on_engine(mut c, mut d, s, r, id, std.bytes.of_str(q.sql))?
         let done: u64 = std.sys.Clock.now()
         let still: bool = s.queries.with(|mut x: Registry| -> bool { x.open(id, 1, done) })
