@@ -23,6 +23,7 @@ import uuid
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import compare  # noqa: E402
 import engines  # noqa: E402
+import loosened  # noqa: E402
 import rules  # noqa: E402
 import script  # noqa: E402
 import texts  # noqa: E402
@@ -109,6 +110,8 @@ class FileRun:
         # What an earlier failure left missing or different, and whether that is everything.
         self.broken = set()
         self.all_broken = ""
+        # The tables made without the constraints that they should have.
+        self.loose = set()
 
     # ---- Sessions ----
 
@@ -183,6 +186,32 @@ class FileRun:
     def refused(self, sql, why, state):
         return rules.refused(sql, why, state) if self.options.engine == "iceblood" else None
 
+    def loosen(self, sql, connection):
+        """Makes the table of `sql` without its constraints, after iceblood refused these. True if that worked."""
+        plain = loosened.loosened(sql) if self.options.engine == "iceblood" and not self.sqlite else None
+        if plain is None:
+            return False
+        try:
+            self.session(connection).run(plain)
+        except (engines.Failed, texts.Unwritten):
+            return False
+        self.loose |= {m.strip('"').lower() for m in MADE.findall(sql)}
+        self.mends(sql)
+        return True
+
+    def lacks(self, record, result, sql):
+        """Whether a constraint that a table was made without can be what makes the difference."""
+        if not self.loose or result not in ("accepted", "wrong", "error"):
+            return False
+        if result == "accepted":
+            if re.match(r"\s*commit\b", sql, re.I):
+                # What was to be rolled back is there now.
+                self.broken |= self.loose
+                return True
+            said = "\n".join(record.expected)
+            return bool(loosened.SAID.search(said)) if said else bool(self.loose & words_of(sql))
+        return bool(loosened.SHOWN.search(sql))
+
     def failed(self, record, result, sql, why, state=None):
         """Notes a failure, unless it follows from an earlier one or is a refusal that we know of."""
         reason = self.refused(sql, why, state) if result in ("error", "accepted", "wrong", "order") else None
@@ -193,6 +222,8 @@ class FileRun:
             result, why = reason[0], f"{reason[1]}: {why}"
         elif cause:
             result, why = "blocked", f"{cause}: {why}"
+        elif self.lacks(record, result, sql):
+            result, why = "unsupported", f"{rules.CONSTRAINT}: {why}"
         self.note(record, result, sql, why)
         if option := rules.MEANING.match(sql):
             self.all_broken = self.all_broken or f"the option {option[1].lower()} isn't set"
@@ -256,6 +287,8 @@ class FileRun:
         elif wanted == "ok":
             if error:
                 self.failed(record, "error", sql, str(error), error.state)
+                if self.found[record.line]["class"] == "unsupported" and self.loosen(sql, connection):
+                    return
             else:
                 self.note(record, "passed", sql)
                 self.mends(sql)

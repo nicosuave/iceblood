@@ -25,6 +25,8 @@ FILES=40 tests/logic/sqlite.sh ./iceblood                       # 40 of SQLite's
 | `limitation` | The runner can't do it, or DuckDB fails it in this runner too (`--control`) |
 | `skipped` | `require`, `skipif`, `mode skip` |
 
+A `CREATE TABLE` with PRIMARY KEY, UNIQUE, CHECK or REFERENCES is `unsupported`, and the runner then makes the table without them (`loosened.py`), so that what follows is tested. An error that only such a constraint gives is `unsupported` too, and what depends on the rows it should have kept out is `blocked`.
+
 Only `passed` counts as passed. An expected error that is refused for one of the reasons in `rules.py` counts as `unsupported`, since it says nothing about what the test is for.
 
 - **Control**: `suite.py .. all` first runs the suite on the DuckDB from `requirements.txt` through the same runner, which passes 95.7% of the records that run. What fails there is
