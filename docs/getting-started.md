@@ -1,9 +1,29 @@
 # Getting started
 
-This guide walks through building iceblood, connecting to an Iceberg REST catalog, querying standalone Parquet files, and running against local or object-store table directories without a catalog.
+This guide walks through installing iceblood, connecting to an Iceberg REST catalog, querying standalone Parquet files, and running against local or object-store table directories without a catalog.
 
 > [!NOTE]
 > iceblood is early-stage software. Test it on data you can afford to lose.
+
+## Install
+
+| System | Command |
+|---|---|
+| macOS 15+ (Apple Silicon) | `curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.1.1/iceblood-0.1.1-macos-arm64.tar.gz \| tar -xz iceblood` |
+| Debian 12+, Ubuntu 22.04+ | `sudo apt install ./iceblood_*.deb` |
+| Fedora, RHEL 9+ | `sudo dnf install ./iceblood-*.rpm` |
+| Windows (x86-64) | unpack `iceblood-*-windows-x86_64.zip` |
+
+The files are on the [releases page](https://github.com/nicosuave/iceblood/releases/latest), each with its SHA-256 sum in a `.sha256` file. The Linux builds are for x86-64 and ARM64 and need glibc 2.34 or later; x86-64 builds need a CPU with AVX2. On any such system, an archive works without a package manager:
+
+```sh
+curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.1.1/iceblood-0.1.1-linux-x86_64.tar.gz | tar -xz iceblood
+./iceblood "SELECT version()"
+```
+
+The macOS binary is not notarized by Apple. macOS refuses to open a copy that a browser downloaded; `curl` downloads run.
+
+The examples below run `./iceblood` from the current directory. With an installed package, drop the `./`.
 
 ## Build from source
 

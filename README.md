@@ -89,7 +89,7 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 
 ## Quick start
 
-Prebuilt binaries for Linux (x86-64), macOS (Apple Silicon), and Windows (x86-64) are uploaded as 7-day artifacts by [CI runs](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain) that build code. Linux ARM64 binaries come from a [separate workflow](https://github.com/nicosuave/iceblood/actions/workflows/arm64.yml?query=branch%3Amain) that does not run the tests. Downloading artifacts requires a GitHub login; run `chmod +x` on the binary after unzipping.
+[Releases](https://github.com/nicosuave/iceblood/releases/latest) have `.deb` and `.rpm` packages and `.tar.gz` archives for Linux (x86-64, ARM64; glibc 2.34+), an archive for macOS 15+ (Apple Silicon), and a `.zip` for Windows (x86-64). x86-64 requires AVX2. See [Install](docs/getting-started.md#install). `pip install iceblood` includes the engine for use from Python.
 
 ### Build from source
 
