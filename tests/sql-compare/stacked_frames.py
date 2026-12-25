@@ -2,6 +2,7 @@
 or rows, with EXCLUDE, DISTINCT and FILTER inside the calls, NULLs at either end, descending keys, ties and NaN, against DuckDB. Half of the queries run with little memory. windows.py has one level and few range frames, stacked_windows.py none."""
 import csv, io, os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from threading import Timer
 import duckdb
 
 BIN, SEED, N = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
@@ -80,15 +81,19 @@ def ask(job):
     got = sorted([norm(v) for v in x] for x in list(csv.reader(io.StringIO(r.stdout)))[1:])
     return '' if got == want else f'{sum(x != y for x, y in zip(got, want))} of {len(want)} rows, {len(got)} came: {[(x, y) for x, y in zip(got, want) if x != y][:1]}'
 
-bad = refused = 0
+bad = refused = late = 0
 with ThreadPoolExecutor(2) as pool:
     jobs = []
     for _ in range(N):
         q = f'SELECT COLUMNS(*)::VARCHAR FROM ({query()}) z'
         # Every frame of these is gone through, by us only.
         if 'list(' in q or 'mode(' in q or 'EXCLUDE' in q and ('median' in q or 'quantile' in q): q = q.replace(tables[3], tables[1]).replace(tables[2], tables[1])
+        # DuckDB takes minutes for some frames, such as a DISTINCT count over a range with EXCLUDE.
+        slow = Timer(20, db.interrupt); slow.start()
         try: want = sorted([norm(v) for v in x] for x in db.execute(q).fetchall())
+        except duckdb.InterruptException: late += 1; continue
         except duckdb.Error as e: refused += 1; print('refused', str(e)[:160]) if refused < 4 else 0; continue
+        finally: slow.cancel()
         how = C([[], [], ['--workers', '1'], ['--memory', '2'], ['--memory', '6'], ['--memory', '15'], ['--memory', '40'], ['--memory', '3', '--workers', '1']])
         jobs.append((q, how, pool.submit(ask, (q, how, want))))
         if len(jobs) >= 8 or _ == N - 1:
@@ -97,4 +102,4 @@ with ThreadPoolExecutor(2) as pool:
             jobs = []
     for q, how, f in jobs:
         if f.result(): bad += 1; print('BAD', how, q, f.result()[:700], flush=True)
-print(f'{SEED}: {N} queries, {bad} bad, {refused} refused by DuckDB'); sys.exit(bad > 0)
+print(f'{SEED}: {N} queries, {bad} bad, {refused} refused by DuckDB, {late} slow there'); sys.exit(bad > 0)
