@@ -1,11 +1,23 @@
 # Releasing to GitHub and Homebrew
 
-The [release workflow](../.github/workflows/release.yml) is started by hand. It builds `iceblood` for Linux (x86-64, ARM64), macOS (Apple Silicon) and Windows (x86-64), installs the Linux packages on Debian, Ubuntu, Rocky Linux and Fedora, and publishes the archives, `.deb` and `.rpm` files with their SHA-256 sums.
+The [release workflow](../.github/workflows/release.yml) is started by hand. It builds `iceblood` for Linux (x86-64, ARM64), macOS (Apple Silicon) and Windows (x86-64), installs the Linux packages on Debian, Ubuntu, Rocky Linux and Fedora, opens the notebook window on macOS and Windows, and publishes the archives, `.deb` and `.rpm` files with their SHA-256 sums.
 
 1. Set the version in `pkg/version/version.blood` and merge that. A published version is never replaced.
 2. Try it without publishing: `gh workflow run release.yml -R nicosuave/iceblood`, or **Run workflow** on the Actions page. The files are in the run's `release-*` artifacts.
 3. Publish: `gh workflow run release.yml -R nicosuave/iceblood -f publish=true`. This tags the commit as `vVERSION` and creates the release with [these notes](notes.md).
-4. PyPI and npm take their packages from the same run: see [python/RELEASE.md](../python/RELEASE.md) and [node/RELEASE.md](../node/RELEASE.md).
+4. Sign, notarize and publish the notebook's Mac app of that run, see below.
+5. PyPI and npm take their packages from the same run: see [python/RELEASE.md](../python/RELEASE.md) and [node/RELEASE.md](../node/RELEASE.md).
+
+## The notebook's Mac app
+
+macOS blocks a downloaded app that Apple hasn't notarized. The workflow builds *Iceblood Notebook.app* with an ad hoc signature, opens it, and keeps it as the artifact `notebook-macos-arm64`. The Developer ID certificate and the credentials for notarization are in the maintainer's keychain, not on GitHub, so the last step runs on that Mac:
+
+```sh
+packaging/notarize.sh RUN              # signs, notarizes and staples the app of that run, into dist/
+packaging/notarize.sh RUN --publish    # and adds it to the release as iceblood-notebook-VERSION-macos-arm64.zip
+```
+
+`--publish` also starts the tap's workflow, which writes `Casks/iceblood-notebook.rb`. `CODESIGN_IDENTITY` and `NOTARY_PROFILE` name another certificate and another `notarytool` profile than `sidequery-notarization`.
 
 ## Homebrew
 

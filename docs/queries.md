@@ -136,6 +136,25 @@ ORDER BY o.id;
 
 Order 2 has no rate, as the first one for `us` starts later. A plain `ASOF JOIN` would drop it.
 
+### `NEAREST` joins
+
+`NEAREST n BY DISTANCE e` joins each row to the `n` rows of the right table with the smallest `e`, `BY SIMILARITY e` to those with the largest. Without `n` it is one. Rows where `e` is `NULL` never match:
+
+```sql
+WITH shops(shop, x) AS (VALUES ('a', 10), ('b', 20)), depots(depot, y) AS (VALUES (1, 12), (2, 19), (3, 100))
+SELECT shop, depot FROM shops LEFT JOIN depots NEAREST 1 BY DISTANCE abs(x - y) ORDER BY shop;
+```
+
+```text
+┌─────────┬───────┐
+│  shop   │ depot │
+│ varchar │ int32 │
+├─────────┼───────┤
+│ a       │     1 │
+│ b       │     2 │
+└─────────┴───────┘
+```
+
 ### `LATERAL` subqueries
 
 A subquery in `FROM` can refer to tables before it. This returns the two largest orders per region:
@@ -245,6 +264,7 @@ ORDER BY id;
 - **Frames**: `ROWS`, `RANGE`, and `GROUPS` with `BETWEEN ... AND ...`, and `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`. `RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW` covers a time span regardless of the number of rows.
 - **Shared windows**: `WINDOW w AS (PARTITION BY a)`, then `OVER w` or `OVER (w ORDER BY b)`.
 - **`NULL`s and duplicates**: `lag(x IGNORE NULLS)`, and `count(DISTINCT x) OVER (...)`.
+- **Without an `ORDER BY`**: `row_number() OVER ()`, `lag`, and `ROWS` frames follow the order of an ordered subquery that is alone in `FROM`.
 - **An order of its own**: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)` ranks within the frame.
 - **Row patterns**: [`MATCH_RECOGNIZE`](sql.md#row-pattern-matching) finds sequences of rows that a window can't express.
 
@@ -292,6 +312,8 @@ SELECT list(node ORDER BY node) AS nodes FROM reachable;
 │ [1, 2, 3, 4] │
 └──────────────┘
 ```
+
+A `LIMIT` above the CTE ends a recursion without an end once enough rows are found, also where only a filter stands between them.
 
 With `USING KEY`, the CTE keeps one row per key and updates it, instead of adding rows. This computes shortest paths without enumerating all of them:
 
@@ -390,7 +412,7 @@ Without `ORDER BY`, the order of rows is undefined and changes between runs, sin
 ## Text, time zones, and collations
 
 - **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
-- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views. Each group returns one of its input values.
+- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values.
 - **Time zones**: `ts AT TIME ZONE 'Europe/Berlin'` converts a local `TIMESTAMP` in that zone to a `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local time. Zones are IANA names or offsets such as `GMT+3`, and can come from a column.
 - **Literals**: `TIMESTAMP` and `DATE` ignore a zone in the text; `TIMESTAMPTZ '2026-09-21 00:00:00 America/Los_Angeles'` applies it.
 

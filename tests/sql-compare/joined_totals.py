@@ -12,7 +12,7 @@ for n,(rows,few) in enumerate([(5000,5),(5000,700),(300,4),(0,3),(5000,4000)]):
         if(random()<.2,null,(random()*200-100)::int) m, if(random()<.2,null,(random()*1000)::decimal(9,2)) d, repeat('w'||i,(random()*4)::int) w,
         date '2024-01-01'+(random()*9)::int t from range({rows}) x(i)) to '{F[-1]}' (row_group_size 2048)""")
 A=['sum(m)','count(*)','avg(m)','min(id)','max(m)','count(m)','max(w)','sum(d)','avg(d)','min(t)','stddev(m)','var_pop(m)','sum(m) filter (where m>0)','count(*) filter (where s is null)','bit_xor(id)','bit_or(m)',
-   'first(id order by id)','count(distinct m)','max(f)']
+   'first(id order by id)','max(f)']+['count(distinct m)','count(distinct s)','count(distinct f)','sum(distinct m)','avg(distinct m)','count(distinct w) filter (where m>0)','count(distinct d)','max(distinct m)']
 K=['k','s','f','t','k%3','s,k','t,s','f,t','k,f','lower(s)','k*0','m>0']
 W=['m>0','k is not null',"s<>'t1'",'id%3<>0','t>\'2024-01-04\'','k<3','id<0']
 def gen():
@@ -25,7 +25,7 @@ def gen():
     w=' where '+' and '.join(R.sample(W,R.choice([1,1,2]))) if R.random()<.4 else ''
     q=f"select {R.choice(['id','id,w','id,k,s','id,w,m,f','id,d,t'])}, {', '.join(v)} from '{R.choice(F)}'{w}"
     # Groups of doubles whose last digits differ aren't the same.
-    z=R.choice([0,1,3,4,6,7,8] if any(a in v[0] for a in ('stddev','var','avg')) else range(9))
+    z=R.choice([0,1,3,4,6,7,8] if any(a in v[0] for a in ('stddev','var','avg')) else range(10))
     if z==0: q=f"select id, v0 from ({q}) where v0 is not null"
     if z==1: q=f"select a.*, b.v0 z from ({q}) a join (select id, v0 from ({q})) b using (id) where a.id%5=1"
     if z==2: q=f"select *, count(*) over (partition by v0) c from ({q})"
@@ -33,6 +33,7 @@ def gen():
     if z==4: q=f"select * from ({q}) order by id desc limit {R.choice([0,3,50])} offset {R.choice([0,2])}"
     if z==5: q=f"select v0, count(*), min(id) from ({q}) group by v0"
     if z==6: q=f"select * from ({q}) union all select * from ({q})"
+    if z==9: q=f"select distinct {', '.join(ps)}, {', '.join(v)} from"+q.split(' from ')[1]
     if z==7: q=f"with r as ({q}) select id, v0, (select count(*) from r) n from r"
     return q
 def norm(v):
