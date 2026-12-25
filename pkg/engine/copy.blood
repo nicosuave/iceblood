@@ -6,6 +6,10 @@ priv const GROUP_ROWS: u64 = 122_880
 /// The most bytes of a Bloom filter: a dictionary has at most 65,536 values.
 priv const BLOOM_BYTES: u64 = 1_048_576
 
+/// The largest limits on the bytes of a page and of a dictionary that a statement can set, which are DuckDB's.
+priv const PAGE_LIMIT: u64 = 104_857_600
+priv const DICTIONARY_LIMIT: u64 = 1_073_741_824
+
 /// What happens to files that are in the directory already.
 @derive(Copy, Eq, Show)
 priv enum Conflict {
@@ -28,6 +32,11 @@ priv struct CopyPlan {
     /// Where one file ends and the next begins.
     priv file_bytes: Option<u64> = .None,
     priv file_groups: Option<u64> = .None,
+    /// Whether the rows of each file are sorted by `ORDER_BY`.
+    priv sorted: bool = false,
+    /// Whether the statement says `USE_TMP_FILE` or `PRESERVE_ORDER`.
+    priv temporary: bool = false,
+    priv in_order: bool = false,
     /// A file for each worker.
     priv spread: bool = false,
     /// Columns with a directory for each of their values, and whether the files have them too.
@@ -48,7 +57,7 @@ priv struct CopyPlan {
 }
 
 /// Whether there may be more than one file, so that the target is a directory.
-fn CopyPlan.many(p: CopyPlan) -> bool { p.parts.len() > 0 || p.spread || p.file_bytes is .Some(_) || p.file_groups is .Some(_) }
+fn CopyPlan.many(p: CopyPlan) -> bool { p.parts.len() > 0 || p.sorted || p.spread || p.file_bytes is .Some(_) || p.file_groups is .Some(_) }
 
 priv fn makes_many(p: CopyPlan) -> bool { p.many() }
 
@@ -65,6 +74,10 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
         "csv" | "json" => {
             p.text = .Some(exec.TextPlan.new(format == "json", low))
             p.ending = format.clone()
+        }
+        "blob" => {
+            p.text = .Some(exec.TextPlan.of_blobs(low))
+            p.ending = "blob"
         }
         _ => fail .Unsupported { what: "COPY with FORMAT $format" },
     }
@@ -89,6 +102,9 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
         if !named { p.pattern = "{uuid}" } else if !p.pattern.contains("{uuid") { fail said("APPEND needs a {uuid} in FILENAME_PATTERN") }
     }
     if p.spread && p.parts.len() > 0 { fail .Unsupported { what: "PER_THREAD_OUTPUT with PARTITION_BY" } }
+    if p.sorted && p.spread { fail said("PER_THREAD_OUTPUT can't be combined with ORDER_BY") }
+    if p.temporary && p.many() { fail said("USE_TMP_FILE is for a single file, and there may be several with the other options") }
+    if p.in_order { fail .Unsupported { what: if p.many() { "PRESERVE_ORDER with several files" } else { "PRESERVE_ORDER. ORDER BY in the query orders the rows" } } }
     if !p.empty && p.many() { fail .Unsupported { what: "WRITE_EMPTY_FILE with several files" } }
     p
 }
@@ -105,8 +121,33 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
                 x => fail at_error(o.at, "COMPRESSION is uncompressed, snappy, gzip, zstd or lz4, not $x"),
             }
         }
-        "row_group_size" => { p.opt.group_rows = whole_number(o)? }
-        "row_groups_per_file" => { p.file_groups = .Some(whole_number(o)?) }
+        "row_group_size" | "batch_size" => {
+            p.opt.group_rows = whole_number(o)?
+            if p.opt.group_rows == std.u64.MAX { fail at_error(o.at, "${std.text.upper(o.name)} is too large") }
+        }
+        // Row groups of more than 4 GB are more than a reader can take.
+        "row_group_size_bytes" | "batch_size_bytes" => {
+            p.opt.group_bytes = std.num.min(size_of(o)?, std.u32.MAX.to_u64())
+            p.opt.count_plain = true
+            p.opt.least_rows = 1
+        }
+        "data_page_size_limit" if p.text is .None => { p.opt.page_bytes = bytes_up_to(o, PAGE_LIMIT)? }
+        "string_dictionary_page_size_limit" if p.text is .None => { p.opt.dict_bytes = bytes_up_to(o, DICTIONARY_LIMIT)? }
+        "dictionary_size_limit" if p.text is .None => {
+            p.opt.dict_values = std.text.parse_u64(one_value(o)?) catch { _ => fail at_error(o.at, "DICTIONARY_SIZE_LIMIT is a whole number, 0 for no dictionaries") }
+        }
+        "parquet_version" if p.text is .None => {
+            p.opt.deltas = match std.text.lower(one_value(o)?) {
+                "v1" => false,
+                "v2" => true,
+                x => fail at_error(o.at, "PARQUET_VERSION is V1 or V2, not $x"),
+            }
+        }
+        "order_by" => {
+            if o.order.len() == 0 { fail at_error(o.at, "ORDER_BY needs columns") }
+            p.sorted = true
+        }
+        "row_groups_per_file" | "batches_per_file" => { p.file_groups = .Some(whole_number(o)?) }
         "file_size_bytes" => { p.file_bytes = .Some(size_of(o)?) }
         "per_thread_output" => { p.spread = switched(o)? }
         "partition_by" => {
@@ -141,10 +182,10 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
         }
         "field_ids" if p.text is .None => { p.ids = field_ids(o)? }
         // Files always appear whole.
-        "use_tmp_file" => { let _ = switched(o)? }
-        "preserve_order" => { if switched(o)? { fail unsupported("PRESERVE_ORDER. ORDER BY in the query orders the rows") } }
+        "use_tmp_file" => { let _ = switched(o)?; p.temporary = true }
+        "preserve_order" => { p.in_order = switched(o)? }
         x if p.text is .Some(_) => fail at_error(o.at, "COPY has no option $x for text. ${text_options()}"),
-        x => fail at_error(o.at, "COPY has no option $x here. It has format, compression, row_group_size, row_groups_per_file, file_size_bytes, per_thread_output, partition_by, write_partition_columns, hive_file_pattern, overwrite, overwrite_or_ignore, append, filename_pattern, file_extension, return_files, write_empty_file, write_bloom_filter, bloom_filter_false_positive_ratio, field_ids, kv_metadata, use_tmp_file and preserve_order"),
+        x => fail at_error(o.at, "COPY has no option $x here. It has format, compression, row_group_size, row_group_size_bytes, row_groups_per_file, file_size_bytes, data_page_size_limit, dictionary_size_limit, string_dictionary_page_size_limit, parquet_version, per_thread_output, partition_by, order_by, write_partition_columns, hive_file_pattern, overwrite, overwrite_or_ignore, append, filename_pattern, file_extension, return_files, write_empty_file, write_bloom_filter, bloom_filter_false_positive_ratio, field_ids, kv_metadata, use_tmp_file and preserve_order"),
     }
 }
 
@@ -214,6 +255,13 @@ fn switched(o: sql.CopyOption) -> bool fails { exec.Error } {
 priv fn whole_number(o: sql.CopyOption) -> u64 fails { exec.Error } {
     let n: u64 = std.text.parse_u64(one_value(o)?) catch { _ => 0 }
     if n == 0 { fail at_error(o.at, "${std.text.upper(o.name)} is a whole number above 0") }
+    n
+}
+
+/// A whole number of bytes, up to `most`.
+priv fn bytes_up_to(o: sql.CopyOption, most: u64) -> u64 fails { exec.Error } {
+    let n: u64 = whole_number(o)?
+    if n > most { fail at_error(o.at, "${std.text.upper(o.name)} is at most $most") }
     n
 }
 
@@ -644,7 +692,7 @@ priv fn copy_pieces(mut a: Answer, mut w: Copying, s: Statement, source: Map<u64
         w.add(a, schema, [], pool)?
     }
     if rows == 0 {
-        if w.parts.len() > 0 || !w.plan.empty { return }
+        if w.parts.len() > 0 || w.plan.sorted || !w.plan.empty { return }
         w.open.push(w.new_file(schema, ""))
     }
     w.end_files(schema, pool)?
@@ -661,7 +709,7 @@ priv fn copy_text(mut a: Answer, mut w: Copying, t: exec.TextPlan, s: Statement,
     let at = Piece { rows: most, loosely: w.parts.len() == 0 }
     while a.open_piece(mut at)? { w.add(a, [], columns, pool)? }
     if rows == 0 {
-        if w.parts.len() > 0 || !w.plan.empty { return }
+        if w.parts.len() > 0 || w.plan.sorted || !w.plan.empty { return }
         w.open.push(w.new_file([], ""))
     }
     w.end_files([], pool)?
@@ -987,6 +1035,7 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
     let plan: Option<exec.TextPlan> = w.plan.text.clone()
     let workers: u64 = w.workers
     let rows: u64 = a.rows_in(w.memory / 16)
+    let guess: std.sync.Atomic<u64> = opt.first_guess()
     let held: std.sync.Mutex<Option<Copying>> = std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank)))
     let bad: Option<Error> = .None
     // A task can't be given what it takes apart, so it takes it from here.
@@ -1009,8 +1058,8 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
         let (placed, made): (Result<(), Error>, Vec<Made>) = scope {
             let placing: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { place_made(held, before, a, batches, spread.order, s, pool) }
             let made: Vec<Made> = std.tasks.par_map_dynamic<u64, Made>(wave, 1, |k: u64| -> Made {
-                if plan is .Some(t) { return Made { batch: k, chunks: .Ok([]), text: text_batch(t, a, columns, spread.order, batches[k]) } }
-                Made { batch: k, chunks: try encode_batch(a, Picked {}, s[0], spread.order, batches[k], opt) }
+                if plan is .Some(t) { return Made { batch: k, groups: .Ok([]), text: text_batch(t, a, columns, spread.order, batches[k]) } }
+                Made { batch: k, groups: try encode_groups(a, Picked {}, s[0], spread.order, batches[k], opt, guess) }
             })
             (placing.join_ok(), move made)
         }
@@ -1024,10 +1073,10 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
     if bad is .Some(e) { fail e }
 }
 
-/// A batch of [[Copying.add]], as a row group or as text.
+/// A batch of [[Copying.add]], as row groups or as text.
 priv struct Made {
     batch: u64,
-    chunks: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>,
+    groups: Result<Vec<pqwrite.Group>, pqwrite.WriteError>,
     text: Vec<u8> = [],
 }
 
@@ -1046,15 +1095,27 @@ priv fn Copying.place(mut w: Copying, move made: Vec<Made>, a: Answer, batches: 
         let b: Batch = batches[m.batch]
         let last: bool = !w.pieces && (m.batch + 1 == batches.len() || batches[m.batch + 1].part != b.part)
         let dir: str = if w.plan.hive && w.parts.len() > 0 { directory_of(a, w.parts, exec.row_at(order, b.from)) } else { "" }
-        let o: u64 = w.file_for(dir, s, pool)?
-        if plan is .Some(t) { t.join(mut w.open[o].f, std.mem.take(mut m.text)) } else { match move m.chunks {
-            .Ok(chunks) => w.open[o].f.append_group(s[0], b.to - b.from, move chunks),
+        if plan is .Some(t) {
+            let o: u64 = w.file_for(dir, s, pool)?
+            t.join(mut w.open[o].f, std.mem.take(mut m.text))
+            if w.is_full(o) || last { w.end_file(o, s, pool)? }
+            continue
+        }
+        let groups: Vec<pqwrite.Group> = match move m.groups {
+            .Ok(gs) => move gs,
             .Err(e) => {
                 w.outgrown = w.plan.opt.count_digits && e is .Range { .. }
                 fail write_error(e)
             }
-        } }
-        if w.is_full(o) || last { w.end_file(o, s, pool)? }
+        }
+        let left: u64 = groups.len()
+        for g in move groups {
+            let pqwrite.Group { rows, chunks } = move g
+            let o: u64 = w.file_for(dir, s, pool)?
+            w.open[o].f.append_group(s[0], rows, move chunks)
+            left -= 1
+            if w.is_full(o) || last && left == 0 { w.end_file(o, s, pool)? }
+        }
     }
     w.trim(s, pool)?
 }
