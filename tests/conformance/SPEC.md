@@ -54,7 +54,7 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | Evolution: old files keep their spec | 1 2 3 | writes | foreign, duckdb |
 | Dropped source columns of old specs | 1 2 3 | writes | duckdb, metadata |
 | Sort orders: direction, null order, order 0 is unsorted | 1 2 3 | `spec:sort.fields`, `spec:sort.order-zero-unsorted`, `spec:file.sort-order-id` | writes, foreign: `ORDER BY` |
-| Rows of a file are in the order it claims | 1 2 3 | `spec:file.rows-in-order`, `../writes` | trusted by `ORDER BY`: writes and foreign compare 68 orders a state |
+| Rows of a file are in the order it claims | 1 2 3 | `spec:file.rows-in-order`, `../writes` | `ORDER BY` checks the rows it reads: writes and foreign compare 68 orders a state, crafted has a file in another order |
 
 ## Manifests and manifest lists
 
