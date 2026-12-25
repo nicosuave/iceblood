@@ -29,6 +29,8 @@ import urllib.request
 
 import duckdb
 
+import versions
+
 TABLES = ["lineitem", "orders", "customer", "part", "partsupp", "supplier", "nation", "region"]
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -208,6 +210,7 @@ def stream(k, times):
             wrong.setdefault(n, why)
 
 
+print(versions.line({a.engine: duckdb.__version__ if a.engine == "duckdb" else versions.program(getattr(a, a.engine))}) + "\n")
 print("| Engine | Streams | Pass | Seconds | Queries an hour | Middle s | 95th percentile s | GB read | Wrong or failed |")
 print("|---|---:|---:|---:|---:|---:|---:|---:|---:|", flush=True)
 try:
