@@ -180,7 +180,7 @@ ORDER BY r.region, t.total DESC;
 
 ## Aggregation
 
-`GROUP BY ALL` groups by every select item that has no aggregate. `FILTER` restricts one aggregate, and `ORDER BY` inside it sets the order for functions such as `list`:
+`GROUP BY ALL` groups by every select item that has no aggregate, and by columns that only `HAVING` uses. `FILTER` restricts one aggregate, and `ORDER BY` inside it sets the order for functions such as `list`:
 
 ```sql
 SELECT region,
@@ -200,7 +200,7 @@ FROM orders GROUP BY ALL ORDER BY region;
 └─────────┴───────┴───────────────┴───────────────────┘
 ```
 
-`ROLLUP`, `CUBE`, and `GROUPING SETS` compute several groupings in one pass. `grouping(x)` is 1 in the subtotals over `x`, which tells their `NULL` from one in the data. `grouping(x, y)` puts the bits of several columns into one number, with the last column's lowest. This returns the months of one region, the subtotals of both, and the total:
+`ROLLUP`, `CUBE`, and `GROUPING SETS` compute several groupings in one pass. `grouping(x)` is 1 in the subtotals over `x`, which tells their `NULL` from one in the data. `grouping(x, y)` puts the bits of several columns into one number, with the last column's lowest. Without arguments, `grouping()` takes all keys. Parentheses make one key of several, as in `ROLLUP ((region, country), month)`, `()` is the grand total, and `GROUPING SETS` can contain `ROLLUP`, `CUBE`, and further `GROUPING SETS`. This returns the months of one region, the subtotals of both, and the total:
 
 ```sql
 SELECT region, date_trunc('month', day) AS month, sum(total) AS total
@@ -411,8 +411,8 @@ Without `ORDER BY`, the order of rows is undefined and changes between runs, sin
 
 ## Text, time zones, and collations
 
-- **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
-- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values.
+- **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`, `[!a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
+- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, and `NFC` treats composed and decomposed characters as equal, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values.
 - **Time zones**: `ts AT TIME ZONE 'Europe/Berlin'` converts a local `TIMESTAMP` in that zone to a `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local time. Zones are IANA names or offsets such as `GMT+3`, and can come from a column.
 - **Literals**: `TIMESTAMP` and `DATE` ignore a zone in the text; `TIMESTAMPTZ '2026-09-21 00:00:00 America/Los_Angeles'` applies it.
 
@@ -519,10 +519,10 @@ The last two are `NULL` in a snapshot from before the upgrade to version 3. Filt
 
 ## Other syntax
 
-- **Operators**: `x > ANY (SELECT ...)`, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
+- **Operators**: `x > ANY (SELECT ...)`, `name ~ ANY(['^a', 'b$'])` and `!~* ALL(list)` with a list of patterns, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
 - **Method calls**: `name.upper().length()` is `length(upper(name))`.
 - **Shorthand**: aliases in front (`total: sum(x)`), a comma after the last list item, `1_000_000`, `INTEGER '5'`, `FROM VALUES (1), (2) AS t(x)`, `TABLE t`, and columns by position (`SELECT #2, #1 FROM t`).
 - **Implicit casts**: numbers, `VARCHAR`, and `JSON` in boolean context; `VARCHAR` to the type of the other operand in `=`, `<>`, `IN`, `IS DISTINCT FROM`, and equi-joins (`ON a.code = b.id`).
 - **PostgreSQL and other dialects**: `E'a\n'` strings, backtick-quoted identifiers, `m.key` for `m['key']` on a `MAP`, `INTERVAL DAY TO SECOND` as a cast target, and `CURRENT_USER`, `CURRENT_SCHEMA`, and `CURRENT_CATALOG` without parentheses. `x OPERATOR(+) y`, also with a schema (`OPERATOR(pg_catalog.~)`), binds looser than arithmetic regardless of the operator. Functions can be qualified by `main`, `pg_catalog`, or `system.main`.
 - **PostgreSQL catalog functions**: `format_type`, `pg_get_expr`, `pg_size_pretty`, `current_schemas`, `pg_*_is_visible`, `has_*_privilege`, `obj_description`, and `inet_*_addr`. As in DuckDB, privileges and visibility are always `true`, and descriptions and addresses `NULL`.
-- **Parameters**: `?` and `$1`, through the [HTTP server and ADBC driver](server.md) or `PREPARE`.
+- **Parameters**: `?` and `$1`, through the [HTTP server and ADBC driver](server.md) or `PREPARE`. In a prepared `COPY` they may also stand for the file and for options, as in `COPY t TO $1 (FORMAT csv, DELIMITER $2)`.

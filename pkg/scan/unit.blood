@@ -95,6 +95,14 @@ priv struct Unit {
     priv seq_rank: u64 = 0,
 }
 
+/// Whether a scan of `df` reads column `c` for nothing but its own filter, so that a row group whose statistics prove the filter needs
+/// neither the column nor its page indexes (DataFusion 21637).
+priv fn is_only_filtered(spec: ScanSpec, df: DataFile, c: u64) -> bool {
+    let col: view Column = spec.columns[c]
+    let trims: bool = if spec.emit_trim is .Some(t) { t.col == c } else { false }
+    is_filtered(spec, c) && !col.output && !col.screened && !col.only_null && col.within.len() == 0 && df.keyed.len() == 0 && !trims && !is_ordering(spec, c) && !is_in_either(spec, c)
+}
+
 /// The page indexes that a scan of `df` reads. [[plan_units]] looks at none of a row group that the footer rules out.
 priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec, opt: ScanOptions = ScanOptions {}) -> Vec<objstore.Range> {
     let out: Vec<objstore.Range> = []
@@ -115,7 +123,7 @@ priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<
         if inside is .Some(x) { if group_pass_ppm(meta, g, x.cols, df, x.in_group(meta, g)) is .None { continue } }
         for c in 0..cols.len() {
             let .Some(k) = cols[c] else { continue }
-            if k >= rg.columns.len() { continue }
+            if k >= rg.columns.len() || is_only_filtered(spec, df, c) && !spec.blind && group_proves_col(meta, g, k, df, spec, c) { continue }
             let cc: view parquet.ColumnChunk = rg.columns[k]
             if cc.offset_index_length > 0 && cc.offset_index_offset > 0 {
                 out.push(objstore.Range { off: cc.offset_index_offset.to_u64(), len: cc.offset_index_length.to_u64() })
@@ -268,10 +276,7 @@ priv fn leaf_names(meta: parquet.FileMetaData) -> Vec<str> {
 
 /// The footer in `tail`, the end of a file, as far as a scan of `spec` needs it. See [[parquet.read_metadata_tail]].
 priv fn footer_for(tail: [u8], size: u64, df: DataFile, spec: ScanSpec) -> Result<parquet.FileMetaData, u64> fails { parquet.Error } {
-    match parquet.read_schema(tail, size)? {
-        .Ok(m) => parquet.read_metadata_for(tail, size, .Some(wanted_leaves(m, df, spec)))?,
-        .Err(n) => .Err(n),
-    }
+    parquet.read_metadata_choosing(tail, size, |m: parquet.FileMetaData| -> Vec<bool> { wanted_leaves(m, df, spec) })?
 }
 
 /// The decoded footer of a local file, all of which is `data`: the one kept, if it has what a scan of `spec` needs.
@@ -313,7 +318,7 @@ priv fn check_kinds(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) fa
     }
     for c in 0..cols.len() {
         let want: view Column = spec.columns[c]
-        if want.of is .Some(t) && !(c < df.same.len() && df.same[c]) && want.nested.len() == 0 { check_type(meta, df, cols[c], want, t)? }
+        if want.of is .Some(t) && !(c < df.same.len() && df.same[c]) && want.nested.len() == 0 && !is_borrowed(nests, spec, c) { check_type(meta, df, cols[c], want, t)? }
         if cols[c] is .Some(k) && !is_borrowed(nests, spec, c) { check_kind(meta, k, want)? } else if absent_value(df, c) == .Unread {
             fail .Column { name: spec.columns[c].name.clone(), why: "has a default or partition value of an unsupported type" }
         }
@@ -645,7 +650,7 @@ priv fn plan_units(
                 filter = false
                 stats.proven += 1
             }
-            let col: UnitColumn = plan_column(meta, g, cols[c], file_len, bytes, at, filter, spec.columns[c].part is .Some(_), spec.columns[c].unit, opt)?
+            let col: UnitColumn = plan_column(meta, g, cols[c], file_len, bytes, at, filter, spec.columns[c].part is .Some(_), spec.columns[c].unit, opt, filter || !is_only_filtered(spec, df, c))?
             col.spec.raw = spec.columns[c].kind == .Str
             col.used = filter || spec.columns[c].output
             col.absent = absent_value(df, c)
@@ -862,6 +867,7 @@ priv fn plan_column(
     leveled: bool,
     unit: parquet.TimeUnit,
     opt: ScanOptions,
+    paged: bool = true,
 ) -> UnitColumn fails { parquet.Error } {
     let none = objstore.Range { off: 0, len: 0 }
     let .Some(k) = leaf else {
@@ -884,10 +890,13 @@ priv fn plan_column(
     let cc: view parquet.ColumnChunk = meta.row_groups[g].columns[k]
     let unpacked: u64 = if cc.meta_data is .Some(m) { std.num.max(m.total_uncompressed_size, 0).to_u64() } else { 0 }
     let c = UnitColumn { missing: false, absent: .Null, spec: cs, start: start, len: len, unpacked: unpacked, dict: none, pages: [], filter: filter, used: filter, proven: [] }
-    if !opt.page_index || cc.offset_index_length <= 0 || cc.offset_index_offset <= 0 { return c }
+    if !paged || !opt.page_index || cc.offset_index_length <= 0 || cc.offset_index_offset <= 0 { return c }
     let n: u64 = cc.offset_index_length.to_u64()
     let .Some(p) = at.locate(cc.offset_index_offset.to_u64(), n) else { return c }
-    let pages: Vec<parquet.PageLocation> = parquet.parse_offset_index(bytes[p..p + n], c.spec.rows, file_len)?
+    let pages: Vec<parquet.PageLocation> = parquet.parse_offset_index(bytes[p..p + n], c.spec.rows, file_len) catch {
+        parquet.Error.InvalidPage => return c
+        _ => ?
+    }
     // Everything in the chunk before its first data page is the dictionary. An index that
     // disagrees with the footer is ignored, not trusted.
     if pages.len() == 0 || pages[0].offset < start || pages[0].offset > start + len { return c }
