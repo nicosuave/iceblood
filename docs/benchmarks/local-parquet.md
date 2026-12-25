@@ -4,15 +4,17 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 
 ## Results
 
+Versions: iceblood 1ffc6b3f, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
+
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache | Data cache | Peak memory |
 |---|---:|---:|---:|---|---:|
-| **iceblood** | **11.7 s** | | | 25% of RAM | 26.6 GB |
-| Quixote, hand-written plans | 15.9 s | 1.36x | 0.93x | | 2.0 GB |
-| **iceblood, no data cache** | **17.0 s** | | | off | 7.8 GB |
-| Quixote, SQL | 18.3 s | 1.56x | 1.08x | | 3.4 GB |
-| Polars, hand-written plans | 23.1 s | 1.85x | 1.27x | | 14.4 GB |
+| **iceblood 1ffc6b3f** | **11.7 s** | | | 25% of RAM | 26.6 GB |
+| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.9 s | 1.36x | 0.93x | | 2.0 GB |
+| **iceblood 1ffc6b3f, no data cache** | **17.0 s** | | | off | 7.8 GB |
+| Quixote 0.5.1 (aed2abd9), SQL | 18.3 s | 1.56x | 1.08x | | 3.4 GB |
+| Polars 2.2.0, hand-written plans | 23.1 s | 1.85x | 1.27x | | 14.4 GB |
 | DuckDB 2.0.1, metadata cache | 25.7 s | 2.16x | 1.49x | | 8.8 GB |
 | DuckDB 2.0.1 | 27.8 s | 2.31x | 1.59x | | 7.5 GB |
 
@@ -32,6 +34,8 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 ### Spread between rounds
 
 Total of the per-query medians in each round:
+
+Versions: iceblood 1ffc6b3f, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
 
 | Engine | Round 1 | Round 2 | Round 3 |
 |---|---:|---:|---:|
@@ -59,6 +63,8 @@ macOS 27.2.1.
 ## Per-query latency
 
 Medians of nine runs, ms:
+
+Versions: iceblood 1ffc6b3f, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
 
 <!-- chart: queries -->
 

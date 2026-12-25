@@ -4,14 +4,16 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 
 ## Results
 
+Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
+
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood** | **5.23 s** | | |
-| ClickHouse 26.12.2 | 5.43 s | 1.23x (slower on 15) | 0.96x (slower on 22) |
-| **iceblood, no data cache** | **6.95 s** | | |
-| Quixote, SQL | 7.01 s | 1.15x (slower on 16) | 0.89x (slower on 26) |
+| **iceblood 1ffc6b3f** | **5.23 s** | | |
+| ClickHouse 26.12.2.9 | 5.43 s | 1.23x (slower on 15) | 0.96x (slower on 22) |
+| **iceblood 1ffc6b3f, no data cache** | **6.95 s** | | |
+| Quixote 0.5.1 (aed2abd9), SQL | 7.01 s | 1.15x (slower on 16) | 0.89x (slower on 26) |
 | DuckDB 2.0.1, metadata cache | 10.69 s | 1.66x (slower on 5) | 1.28x (slower on 7) |
 | DuckDB 2.0.1 | 10.86 s | 1.86x (slower on 1) | 1.44x (slower on 3) |
 
@@ -32,6 +34,8 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 ### Spread between rounds
 
 Total of the per-query medians in each round:
+
+Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
 
 | Engine | Round 1 | Round 2 | Round 3 |
 |---|---:|---:|---:|
@@ -54,6 +58,8 @@ Total of the per-query medians in each round:
 ## Per-query latency
 
 Medians of nine runs, ms:
+
+Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
 
 <!-- chart: queries -->
 

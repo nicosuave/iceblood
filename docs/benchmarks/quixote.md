@@ -7,6 +7,8 @@ stores nor Iceberg tables, so this comparison excludes both.
 
 How many times faster iceblood is than each engine (geometric mean of the engine's time divided by iceblood's; below 1x iceblood is slower), and the number of queries on which iceblood is slower, over the queries that both engines answer:
 
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
+
 | Suite | vs. Quixote, first run | vs. Quixote, warm | vs. Quixote, warm, iceblood's data cache off | vs. DuckDB, first run | vs. DuckDB, warm |
 |---|---:|---:|---:|---:|---:|
 | TPC-H SF1 | 1.14x (6 of 22) | 2.02x (0 of 22) | 1.11x (8 of 22) | 1.75x (0 of 22) | 2.98x (0 of 22) |
@@ -49,6 +51,8 @@ Milliseconds, first run and warm.
 
 ### TPC-H SF1
 
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
+
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 74 | 47 | 63 | 57 | 74 | 54 | 94 | 80 |
@@ -76,6 +80,8 @@ Milliseconds, first run and warm.
 
 ### TPC-H SF10
 
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
+
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 578 | 383 | 531 | 534 | 516 | 468 | 822 | 739 |
@@ -102,6 +108,8 @@ Milliseconds, first run and warm.
 | Q22 | 134 | 64 | 129 | 118 | 164 | 147 | 269 | 234 |
 
 ### TPC-DS SF1
+
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
 
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -206,6 +214,8 @@ Milliseconds, first run and warm.
 | Q99 | 16 | 12 | 15 | 16 | 45 | 41 | 29 | 27 |
 
 ### TPC-DS SF10
+
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
 
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
