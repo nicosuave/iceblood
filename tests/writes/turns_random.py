@@ -4,7 +4,8 @@
 
 Every query in a transaction must see the snapshot that the transaction first read, with its own changes. A COMMIT may fail for
 a conflict, and then leaves nothing. One that comes through must not have changed a row that another commit changed since that
-snapshot, and the table must then have the changes of both. With --catalog the table is in the REST catalog that
+snapshot, and the table must then have the changes of both. At the end three sessions at once add one to the same row, by UPDATE and
+by MERGE, each after it has read the row in its transaction: the row must have the sum of what was committed. With --catalog the table is in the REST catalog that
 ICEBERG_CATALOG_URI names.
 """
 
@@ -13,6 +14,7 @@ import pathlib
 import random
 import sys
 import tempfile
+import threading
 
 os.environ["ICEBLOOD_BINARY"] = os.path.abspath(sys.argv[1])
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "python" / "src"))
@@ -21,6 +23,7 @@ import iceblood  # noqa: E402
 SEED, STEPS = int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 300
 CATALOG = "--catalog" in sys.argv
 R = random.Random(SEED)
+FAR = 1_000_000
 ALL = "SELECT id, g, x FROM t ORDER BY id"
 
 
@@ -32,6 +35,12 @@ class Session:
     def ask(self, sql):
         return self.connection.execute(sql).fetchall()
 
+    def rows(self):
+        found = self.ask(ALL)
+        rows = {i: (g, x) for i, g, x in found}
+        assert len(rows) == len(found), "a row is there twice"
+        return rows
+
 
 def model(rows, change):
     """`rows` after a statement, as id: (g, x)."""
@@ -40,6 +49,11 @@ def model(rows, change):
         return rows | {i: (i % 4, x) for i in range(a, b)}
     if kind == "update":
         return {i: (g, x if a <= i < b else y) for i, (g, y) in rows.items()}
+    if kind == "add":
+        return {i: (g, y + 1 if a <= i < b else y) for i, (g, y) in rows.items()}
+    if kind in ("merge", "match"):
+        new = {} if kind == "match" else {i: (i % 4, x) for i in range(a, b) if i not in rows}
+        return {i: (g, y + x if a <= i < b else y) for i, (g, y) in rows.items()} | new
     if kind == "part":
         return {i: (g, x if g == a else y) for i, (g, y) in rows.items()}
     return {i: v for i, v in rows.items() if not a <= i < b}
@@ -47,12 +61,49 @@ def model(rows, change):
 
 def spelled(change):
     kind, a, b, x = change
+    merge = f"MERGE INTO t USING (SELECT i, {x}::BIGINT AS n FROM range({a}, {b}) r(i)) s ON t.id = s.i WHEN MATCHED THEN UPDATE SET x = t.x + s.n"
     return {
+        "add": f"UPDATE t SET x = x + 1 WHERE id >= {a} AND id < {b}",
+        "match": merge,
+        "merge": f"{merge} WHEN NOT MATCHED THEN INSERT VALUES (s.i, s.i % 4, s.n)",
         "insert": f"INSERT INTO t SELECT i, i % 4, {x} FROM range({a}, {b}) r(i)",
         "update": f"UPDATE t SET x = {x} WHERE id >= {a} AND id < {b}",
         "part": f"UPDATE t SET x = {x} WHERE g = {a}",
         "delete": f"DELETE FROM t WHERE id >= {a} AND id < {b}",
     }[kind]
+
+
+def race(sessions):
+    """Adds one to a row in transactions that read it first, from all sessions at once. None may be lost."""
+    sessions[0].ask("INSERT INTO t VALUES (-1, 0, 0)")
+    added, wrong = [0] * len(sessions), []
+    how = ["UPDATE t SET x = x + 1 WHERE id = -1", "MERGE INTO t USING (SELECT -1 AS i) s ON t.id = s.i WHEN MATCHED THEN UPDATE SET x = t.x + 1"]
+
+    def run(k):
+        try:
+            for n in range(12):
+                s = sessions[k]
+                s.ask("BEGIN")
+                before = s.ask("SELECT x FROM t WHERE id = -1")[0][0]
+                s.ask(how[(k + n) % 2])
+                assert s.ask("SELECT x FROM t WHERE id = -1") == [(before + 1,)]
+                try:
+                    s.ask("COMMIT")
+                    added[k] += 1
+                except iceblood.Error as e:
+                    assert "another writer changed" in str(e), str(e)
+        except Exception as e:
+            wrong.append(e)
+
+    threads = [threading.Thread(target=run, args=(k,)) for k in range(len(sessions))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not wrong, wrong
+    found = sessions[0].ask("SELECT x FROM t WHERE id = -1")
+    assert found == [(sum(added),)], (found, added)
+    return sum(added), 12 * len(sessions) - sum(added)
 
 
 def main():
@@ -92,7 +143,7 @@ def main():
                         counts["late"] += s.late and s.base != now
                         now = {i: v for i, v in now.items() if i not in ours} | {i: s.view[i] for i in ours if i in s.view}
                 s.open = False
-                assert dict((i, (g, x)) for i, g, x in s.ask(ALL)) == now, (step, "after COMMIT")
+                assert s.rows() == now, (step, "after COMMIT")
                 continue
             elif doing < 0.25:
                 s.ask("ROLLBACK")
@@ -102,10 +153,14 @@ def main():
                 s.base, s.view, s.ours, s.late = now, now, set(), False
             seen = s.view if s.open else now
             if doing < 0.6:
-                assert dict((i, (g, x)) for i, g, x in s.ask(ALL)) == seen, (step, "query")
+                assert s.rows() == seen, (step, "query")
                 continue
-            kind = R.choice(["insert", "insert", "update", "update", "delete", "part"])
+            # Under snapshot isolation two MERGEs may both insert a row that neither found.
+            kind = R.choice(["insert", "insert", "update", "add", "delete", "part", "match", "merge" if isolation == "serializable" else "match"])
             a = following if kind == "insert" else R.randrange(4) if kind == "part" else R.randrange(following + 1)
+            if kind == "merge" or kind not in ("insert", "part") and R.random() < 0.4:
+                # MERGE inserts ids of its own. An INSERT of the same ids would be right to come through beside it, as there are no keys.
+                a = FAR + R.randrange(60)
             b = a + R.choice([1, 2, 10, 50])
             if kind == "insert":
                 following = b
@@ -119,7 +174,11 @@ def main():
                 s.view = after
             else:
                 now = after
-        print(f"seed {SEED}: {counts['commits']} commits, {counts['late']} of a table that was behind when it was first changed, {counts['conflicts']} conflicts, {len(now)} rows, {isolation}{parts}")
+        for s in sessions:
+            if s.open:
+                s.ask("ROLLBACK")
+        added, lost = race(sessions)
+        print(f"seed {SEED}: {counts['commits']} commits, {counts['late']} of a table that was behind when it was first changed, {counts['conflicts']} conflicts, {len(now)} rows, {isolation}{parts}; one added {added} times to one row, {lost} times refused")
 
 
 main()
