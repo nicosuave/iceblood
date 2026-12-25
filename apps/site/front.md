@@ -52,7 +52,7 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 
 ## Notebook app
 
-[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.1.2/iceblood-notebook-0.1.2-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.1.2/iceblood-notebook-0.1.2-windows-x86_64.zip)
+[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.1.3/iceblood-notebook-0.1.3-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.1.3/iceblood-notebook-0.1.3-windows-x86_64.zip)
 
 SQL and Markdown cells, charts, pivot tables and inputs in a native window, saved as a plain `.sql` file. The app contains the engine and attaches the catalogs of `~/.iceblood/init.sql`.
 
@@ -218,6 +218,10 @@ A native driver for Python, Go, Rust, R and C, with parameters, transactions, ca
 ### Python
 
 `pip install iceblood`: results as Arrow, pandas, Polars or tuples, with the engine in a process of its own. [Python](../../docs/python.md)
+
+### dbt
+
+The `dbt-iceblood` adapter builds dbt models as Iceberg tables: `merge`, `delete+insert`, `append` and `microbatch` strategies, snapshots, seeds and contracts, with partition transforms and sort orders as model configs. Built from source for now. [dbt](../../docs/dbt.md)
 
 ### Node.js
 

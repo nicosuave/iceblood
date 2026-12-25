@@ -30,9 +30,9 @@ def query():
     for i, (n, k) in enumerate(zip(names, dims)):
         on = f'f.{k} = {n}.id'
         if i and R.random() < 0.15: on = f'{names[0]}.y = {n}.id' if R.random() < 0.5 else on + f' and {names[0]}.x {R.choice(["=", "<", "<>"])} {n}.x'
-        kind = R.choices(['join', 'left join', 'exists', 'not exists', 'in'], [12, 2, 1, 1, 1])[0] if i else 'join'
+        kind = R.choices(['join', 'left join', 'exists', 'not exists', 'in', 'not in'], [12, 3, 1, 3, 1, 2])[0] if i else 'join'
         if kind in ('exists', 'not exists'): conds.append(f"{kind} (select 1 from '{k}.parquet' {n} where {on} and {where(n)})"); continue
-        if kind == 'in': conds.append(f"f.{k} in (select {n}.id from '{k}.parquet' {n} where {where(n)})"); continue
+        if kind in ('in', 'not in'): conds.append(f"f.{k} {kind} (select {n}.id from '{k}.parquet' {n} where {where(n)})"); continue
         text += f" {kind} '{k}.parquet' {n} on {on}"
         shown += [f'{n}.x', f'{n}.t']
         conds.append(where(n))

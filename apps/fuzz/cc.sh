@@ -6,7 +6,7 @@ for a; do
     source=$a
 done
 [ "$compiles" ] || exec clang "$@"
-if grep -qE '^define .*@"blood\$(fuzz_codecs|parquet|orc|avro|iceberg|tabular|puffin|bitmap|variant|wkb|json|csv|sql|arrow|server|zstd|lz4|catalog|ledger|pages|std)[_.]' "$source"
+if grep -qE '^define .*@"blood\$(fuzz_codecs|adbc|client|parquet|orc|avro|iceberg|tabular|puffin|bitmap|variant|wkb|json|csv|sql|arrow|server|zstd|lz4|catalog|ledger|pages|std)[_.]' "$source"
 then exec clang -fsanitize=fuzzer-no-link "$@"
 else exec clang -fsanitize-coverage=inline-8bit-counters,pc-table "$@"
 fi
