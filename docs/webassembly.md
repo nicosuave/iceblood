@@ -51,6 +51,7 @@ Requests go directly from the page to the catalog and the object store, so both 
 
 - **Methods and headers**: Allow `GET`, `HEAD`, and `POST` (OAuth2 and remote signing), and the request headers `authorization`, `range`, `if-match`, `if-none-match`, and S3's `x-amz-*` (`*` in an S3 CORS rule).
 - **Exposed headers**: Expose `ETag`, `Content-Range`, and `Accept-Ranges`. Without `ETag`, files that change between requests are not detected.
+- **Google Cloud Storage**: Buckets without CORS rules, which most public ones are, need no setup. After a refused request the page reads that bucket through the JSON API, which allows every origin.
 - **Failures**: Browsers don't say why a request was blocked. A CORS refusal shows up as a failed connection; the reason is in the browser's console.
 
 > [!WARNING]

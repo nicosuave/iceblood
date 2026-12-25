@@ -4,7 +4,7 @@ set -e
 out=$(realpath "$1"); cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"; tree=$(mktemp -d)
 trap 'git worktree remove --force "$tree"' EXIT
 git worktree add -q --detach "$tree" HEAD
-for f in $(git diff --name-only HEAD; git ls-files -o --exclude-standard pkg); do mkdir -p "$tree/$(dirname $f)"; cp $f "$tree/$f"; done
+for f in $(git diff --name-only --diff-filter=d HEAD; git ls-files -o --exclude-standard pkg); do mkdir -p "$tree/$(dirname $f)"; cp $f "$tree/$f"; done
 cd "$tree"
 sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
 sed -i 's/^\(priv const RECENT_KEYS: u64 = \).*/\132/' pkg/exec/groups.blood

@@ -16,6 +16,15 @@ const OWN = new Set(['host', 'user-agent', 'accept-encoding', 'content-length', 
 /** The origin of files that were registered with `Host.addFile`. */
 export const FILES = 'http://files.localhost/'
 
+// Google serves an object at two addresses. The usual one answers pages only if the bucket has CORS rules, which few public
+// buckets do; the JSON API's answers every page, with the same bytes, ranges, statuses and an ETag of its own.
+const GOOGLE = /^(https:\/\/storage\.googleapis\.com)\/(?!(?:storage|download|upload)\/)([^/?]+)\/([^?]+)(?:\?.*)?$/
+
+function googleApi(url) {
+  const [, server, bucket, key] = GOOGLE.exec(url)
+  return `${server}/storage/v1/b/${bucket}/o/${encodeURIComponent(decodeURIComponent(key))}?alt=media`
+}
+
 class Connection {
   constructor(host) {
     this.host = host
@@ -77,7 +86,19 @@ class Connection {
   }
 
   async fetch({ method, url, headers, body }, signal) {
-    const response = await fetch(url, { method, headers, body, signal, credentials: 'omit', cache: 'no-store' })
+    const get = (at) => fetch(at, { method, headers, body, signal, credentials: 'omit', cache: 'no-store' })
+    const bucket = this.closedBucket(method, url)
+    let response
+    if (bucket && this.host.closed.has(bucket)) response = await get(googleApi(url))
+    else {
+      try {
+        response = await get(url)
+      } catch (e) {
+        if (!bucket || signal.aborted) throw e
+        response = await get(googleApi(url))
+        this.host.closed.add(bucket)
+      }
+    }
     const known = Object.fromEntries(response.headers)
     if (!this.pushHead(response.status, known, headers.range, method)) {
       const all = new Uint8Array(await response.arrayBuffer())
@@ -92,6 +113,11 @@ class Connection {
     }
   }
 
+  // The Google bucket of an object that is read, which may have no CORS rules.
+  closedBucket(method, url) {
+    return (method === 'GET' || method === 'HEAD') && GOOGLE.exec(url)?.[2]
+  }
+
   // Makes the request while the module waits on the stack.
   ask() {
     const { method, url, headers, body } = this.asked
@@ -104,15 +130,28 @@ class Connection {
       }
       return
     }
-    const x = new XMLHttpRequest()
-    try {
-      x.open(method, url, false)
+    const get = (at) => {
+      const x = new XMLHttpRequest()
+      x.open(method, at, false)
       x.responseType = 'arraybuffer'
       for (const name in headers) x.setRequestHeader(name, headers[name])
       x.send(body)
+      return x
+    }
+    const bucket = this.closedBucket(method, url)
+    const closed = bucket && this.host.closed.has(bucket)
+    let x
+    try {
+      x = get(closed ? googleApi(url) : url)
     } catch {
-      this.failed = true
-      return
+      try {
+        if (!bucket || closed) throw new Error('no answer')
+        x = get(googleApi(url))
+        this.host.closed.add(bucket)
+      } catch {
+        this.failed = true
+        return
+      }
     }
     const known = {}
     for (const line of x.getAllResponseHeaders().split('\r\n')) {
@@ -216,6 +255,7 @@ export class Host {
     this.suspends = suspends
     this.connections = []
     this.files = new Map()
+    this.closed = new Set() // Google's buckets without CORS rules
     this.woken = false
     this.waiter = null
     this.answer = { rows: [], error: null, stats: null }
