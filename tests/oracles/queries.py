@@ -72,6 +72,13 @@ class KnownSub(SubE):
         return self.fold(got, *(a.eval(row) for a in self.args))
 
 
+def narrowed(q, more):
+    """`q` with one more condition."""
+    n = copy.copy(q)
+    n.where = E('bool', '({0} and {1})', [q.where, more], both) if q.where else more
+    return n
+
+
 class KnownSubs:
     """Makes subqueries for a Gen whose expressions Python has to evaluate."""
     def __init__(self, m): self.m, self.r = m, m.r
@@ -103,8 +110,13 @@ class KnownSubs:
         r, q, k = self.r, self.inner(scope), self.r.randrange(6)
         if not q: return Gen(r).simple(scope)
         if k == 0:
-            q.items, no = [Lit('int', 1)], r.random() < .5
-            return KnownSub('bool', '(not exists ({q}))' if no else 'exists ({q})', q, [], lambda got: bool(got) != no)
+            q.items = [Lit('int', 1)]
+            def exists(q, no): return KnownSub('bool', '(not exists ({q}))' if no else 'exists ({q})', q, [], lambda got: bool(got) != no)
+            one = exists(q, r.random() < .5)
+            if r.random() < .5: return one
+            # Two over the same rows, where one asks for more.
+            two = [one, exists(narrowed(q, Gen(r).simple(q.scope())), r.random() < .5)]
+            return E('bool', '({0} and {1})', r.sample(two, 2), both)
         if k == 1:
             q.items, o = [Agg('int', 'count(*)')], r.choice(['=', '>', '<'])
             return KnownSub('bool', f'(({{q}}) {o} {{0}})', q, [Lit('int', r.choice([0, 1, 2]))], lambda got, n: compare(o)(len(got), n))
@@ -187,6 +199,15 @@ class Maker:
     def filter(self, q, depth):
         s = self.about(q)
         if self.chance(.1): return E('bool', f"({{0}} is {self.r.choice(['', '', 'not '])}null)", [self.r.choice(s)])
+        plain = [c for c in s if c.kind in ('int', 'dec', 'date', 'ts', 'str')]
+        if plain and self.chance(.12):
+            # What statistics of files, row groups and pages answer: a column, or something that rises with it, among values or in a range.
+            c, r = self.r.choice(plain), self.r
+            f = r.choice(['{0}'] + {'int': ['({0} + 1)', '(2 - {0})'], 'dec': ['({0} + 1)'], 'date': ["date_trunc('month', {0})::date"], 'ts': ["date_trunc('day', {0})::timestamp"], 'str': ['substr({0}, 1, 2)']}[c.kind])
+            n = r.choice([2, 3, 5])
+            # The values go through the same function, so that some rows have them.
+            text = ', '.join(f.replace('{0}', f'{{{i + 1}}}') for i in range(n))
+            return E('bool', f'({f} in ({text}))' if self.chance(.6) else f"({f} between {f.replace('{0}', '{1}')} and {f.replace('{0}', '{2}')})", [c] + [self.gen.constant(c.kind) for _ in range(n)])
         if self.chance(.12):
             # What makes something of a NULL, and a condition that holds for that.
             c, r = self.r.choice(s), self.r
@@ -217,7 +238,8 @@ class Maker:
         elif k < 9:
             x = col(*SCALARS)
             a = Agg(x.kind, r.choice(['min', 'max']) + '({0})' + only, [x])
-        elif k < 11: a = Agg('int', 'sum({0})' + only, [col('int')])
+        elif k < 11 and self.chance(.6): a = Agg('int', 'sum({0})' + only, [col('int')])
+        elif k < 11: a = self.lengths(scope, only)
         elif k == 11 and plain: a = Agg('dbl', 'sum({0})' + only, [r.choice(plain)])
         elif k == 12 and small: a = Agg('dbl', 'avg({0})' + only, [r.choice(small)])
         elif self.chance(.5): a = Agg('bool', r.choice(['bool_and', 'bool_or']) + '({0})' + only, [self.gen.bool(scope, 1)])
@@ -225,6 +247,24 @@ class Maker:
             x = col('str')
             a = Agg('str', "string_agg({0}, ',' order by {0})" + only, [x])
         return a
+
+    def lengths(self, scope, only=''): return Agg('int', f"{self.r.choice(['sum', 'sum', 'max', 'min'])}({self.r.choice(['length', 'strlen'])}({{0}})){only}", [self.gen.any(scope, self.r.choice([0, 0, 1]), ('str',))])
+
+    def beside(self, q):
+        """Makes `q` a UNION ALL of two or three groupings of its table, which one scan can serve."""
+        r, scope, all = self.r, q.scope(), [q]
+        for _ in range(r.choice([1, 1, 2])): all.append(copy.copy(q))
+        for i, x in enumerate(all):
+            # Mostly the same rows.
+            if i and self.chance(.2): x.where = self.filter(x, 1)
+            k = E('str', '({0}::varchar)', [r.choice(scope)])
+            if self.chance(.3): x.items, x.distinct = [k, E('int', '({0} is null)::int', [r.choice(scope)])], 'distinct '
+            else:
+                few = [lambda: Agg('int', 'count(*)'), lambda: Agg('int', 'count({0})', [r.choice(scope)]), lambda: Agg('int', 'count(distinct {0})', [r.choice(scope)]), lambda: self.lengths(scope)]
+                x.groups = [k] if self.chance(.8) else []
+                x.items = (x.groups or [self.gen.constant('str')]) + [r.choice(few)()]
+            if i: all[i - 1].setop = 'union all', x
+        q.rows = sum(x.rows for x in all)
 
     def window(self, scope):
         r = self.r
@@ -270,6 +310,7 @@ class Maker:
             if not q.groups: q.rows = 1
         elif shape == 4: q.items = self.items(scope, r.choice([1, 2]), 1) + [self.window(scope) for _ in range(r.choice([1, 1, 2]))]
         elif shape == 5: q.items, q.distinct = self.items(scope, r.choice([1, 1, 2, 3]), 1), 'distinct '
+        elif shape == 6 and self.chance(.3): self.beside(q)
         elif shape == 6 and depth > 0:
             q.items = [self.gen.constant(self.kind(scope)) for _ in range(r.choice([1, 2]))] if self.chance(.2) else self.items(scope, r.choice([1, 2]), 1)
             q.setop = r.choice(['union', 'union all', 'union all', 'intersect', 'except', 'intersect all', 'except all']), self.query(0, most, [x.kind for x in q.items])
@@ -315,7 +356,10 @@ class Maker:
         k = r.randrange(4)
         if k == 0:
             q.items = [Lit('int', 1)]
-            return SubE('bool', r.choice(['exists ({q})', '(not exists ({q}))']), q)
+            def exists(q): return SubE('bool', r.choice(['exists ({q})', '(not exists ({q}))']), q)
+            if self.chance(.5): return exists(q)
+            # Two over the same rows, where one asks for more.
+            return E('bool', '({0} and {1})', r.sample([exists(q), exists(narrowed(q, plain.simple(q.scope())))], 2))
         if k == 3:
             q.items = [Agg('int', 'count(*)')]
             return SubE('bool', f"(({{q}}) {r.choice(['=', '>', '<'])} {{0}})", q, [Lit('int', r.choice([0, 1, 2]))])

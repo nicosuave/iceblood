@@ -291,8 +291,31 @@ class Windows:
         same('Windows', bag(run(x)), bag(run(y)), x, y)
 
 
-ORACLES = {'tlp': TLP, 'having': Having, 'norec': NoREC, 'pqs': PQS, 'plans': Plans, 'slices': Slices, 'joins': Joins, 'rewritten': Rewritten, 'windows': Windows}
-WEIGHTS = {'tlp': 4, 'having': 1, 'norec': 3, 'pqs': 5, 'plans': 8, 'slices': 2, 'joins': 2, 'rewritten': 2, 'windows': 2}
+class Repeats:
+    """DISTINCT and GROUP BY give what Python makes of the rows below them."""
+    @staticmethod
+    def make(m):
+        inner, a = m.query(m.r.choice([0, 0, 1]), below=True), m.name()
+        cols = [Col(a, f'c{i}', x.kind) for i, x in enumerate(inner.items)]
+        q = Q(Rel(inner, a, cols, inner.rows))
+        q.items = m.r.sample(cols, m.r.randrange(1, len(cols) + 1))
+        return [q, m.r.choice(['distinct', 'groups'])]
+
+    @staticmethod
+    def check(case, run):
+        q, how = case
+        s = q.sql()
+        rows = bag(run(s))
+        if how == 'distinct':
+            n = copy.copy(q)
+            n.distinct = 'distinct '
+            return same('Repeats, DISTINCT', bag(run(n.sql())), collections.Counter(list(rows)), n.sql(), s)
+        x = f"select {', '.join(f'c{i}' for i in range(len(q.items)))}, count(*) from ({s}) g group by all"
+        same('Repeats, GROUP BY', bag(run(x)), collections.Counter((*k, str(v)) for k, v in rows.items()), x, s)
+
+
+ORACLES = {'tlp': TLP, 'having': Having, 'norec': NoREC, 'pqs': PQS, 'plans': Plans, 'slices': Slices, 'joins': Joins, 'rewritten': Rewritten, 'windows': Windows, 'repeats': Repeats}
+WEIGHTS = {'tlp': 4, 'having': 1, 'norec': 3, 'pqs': 5, 'plans': 8, 'slices': 2, 'joins': 2, 'rewritten': 2, 'windows': 2, 'repeats': 2}
 SESSIONS = 6
 
 

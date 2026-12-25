@@ -45,8 +45,8 @@ def made(t, a, b):
     q = rows(a, b)
     # ORC keeps a moment as seconds cut towards 1970 and a fraction, so readers can't tell those before 1970 with a fraction below 1 ms, or within its last second.
     if '_orc' in t.name: q = q.replace('22:00:00.000001', '22:00:00.500001').replace('20:59:59.999999', '20:59:58.999999')
-    # PyIceberg looks for the rows of partition NaN by comparing, finds none and divides by their number.
-    if t.name.startswith('py_real'): q = q.replace("'nan'::double", '1e300::double')
+    # PyIceberg looks for the rows of partition NaN by comparing, finds none and divides by their number. The partitions -0.0 and 0.0 are two, but equal, so it writes the rows of both twice.
+    if t.name.startswith('py_real'): q = q.replace("'nan'::double", '1e300::double').replace("'-0.0'::double", '-1.5::double')
     # Trino 484 cuts an upper bound of only U+10FFFF to an empty text and then fails.
     # It also refuses to truncate the least int.
     return q.replace('chr(1114111)', 'chr(1114110)').replace('(-2147483648)::int', '(-2147483600)::int') if t.name.startswith('trino') else q

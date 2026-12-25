@@ -125,6 +125,7 @@ class FileRun:
         for session in reversed(list(self.sessions.values())):
             session.close()
         self.sessions = {}
+        self.shared = {}
 
     # ---- Texts ----
 
