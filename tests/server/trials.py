@@ -1,5 +1,5 @@
 """While a long query has the only place, short ones that wait are answered from the spare one. What isn't short waits on in its old order, runs
-once as far as anyone can tell, and can be cancelled or left. Starts its own servers."""
+once as far as anyone can tell, and can be cancelled or left. The same holds for the tools that models call over MCP. Starts its own servers."""
 import http.client, json, os, socket, subprocess, tempfile, threading, time
 
 B = os.environ['ICEBLOOD']
@@ -13,6 +13,18 @@ def ask(sql, id=None, method='POST', path='/v1/query', timeout=60):
     r = c.getresponse()
     r.body = r.read()
     return r.status, time.perf_counter() - t, r.body
+
+
+def tool(name, **given):
+    """What a tool answers over MCP, and how long it took."""
+    call = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': name, 'arguments': given, '_meta': {'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}}}}
+    c = http.client.HTTPConnection('127.0.0.1', 8123, timeout=60)
+    t = time.perf_counter()
+    c.request('POST', '/mcp', json.dumps(call), {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream', 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call', 'Mcp-Name': name})
+    said = c.getresponse().read().decode()
+    # One that takes long comes as an event, after others that keep the connection alive.
+    if not said.startswith('{'): said = [x[5:] for x in said.splitlines() if x.startswith('data:')][-1]
+    return json.loads(said)['result'], time.perf_counter() - t
 
 
 def begin(sql, id, into):
@@ -101,6 +113,37 @@ try:
     status, _, body = ask('select count(*) from made')
     assert status == 200, body
     print('in order')
+finally:
+    p.kill()
+    p.wait()
+
+# Tools stand in the same line, in the order in which they came, and their short questions are tried too.
+p = serve('--allow-writes')
+try:
+    ended = []
+    first = begin(LONG.format(1), 'first', ended)
+    time.sleep(.5)
+    sure = lambda got: got.get('isError') is not True and got.get('structuredContent')
+    assert sure(tool('query', sql='select 1 as x')[0]) == {'columns': [{'name': 'x', 'type': 'INTEGER'}], 'rows': [[1]], 'row_count': 1, 'truncated': False}
+    for i in range(20):
+        got, took = tool('query', sql=f'select {i}')
+        assert sure(got)['rows'] == [[i]] and took < .4, (got, took)
+    got, took = tool('list_tables')
+    assert sure(got) and took < .4, (got, took)
+    # Each takes longer than a trial, and all wait for the first.
+    order, one = [], 'select count(*) from range({}) a, range(40000) b where a.range * b.range % 7 = 3'
+    def query(i): assert ask(one.format(40000 + i))[0] == 200; order.append(i)
+    def call(i): assert sure(tool('query', sql=one.format(40000 + i))[0]); order.append(i)
+    def change(i): assert sure(tool('execute', sql='create table told as select 7 as x')[0]); order.append(i)
+    crew = [threading.Thread(target=f, args=(i,)) for i, f in enumerate([query, call, query, call, change, query])]
+    for t in crew:
+        t.start()
+        time.sleep(.7)
+    assert not order and tool('query', sql='select 5')[1] < .4, order
+    cancel('first')
+    for t in crew: t.join(60)
+    assert order == [0, 1, 2, 3, 4, 5] and sure(tool('query', sql='select x from told')[0])['rows'] == [[7]], order
+    print('tools too')
 finally:
     p.kill()
     p.wait()
