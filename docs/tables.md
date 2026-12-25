@@ -76,9 +76,29 @@ CREATE OR REPLACE TABLE sales.regions PARTITIONED BY (region) AS
 
 - **Format version**: Tables default to Iceberg v2, automatically upgrading to v3 when using column defaults, `TIMESTAMP_NS`, `VARIANT`, `GEOMETRY`, or `GEOGRAPHY`. Set explicitly with `WITH ('format-version' = '3')`.
 - **Location**: `WITH ('location' = '...')` sets a catalog table's storage root. All other `WITH` entries become [table properties](#table-properties).
-- **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed columns are stored as listed in [Data types](sql.md#data-types); types without an Iceberg equivalent (`UHUGEINT`, `TIME_NS`, `TIMETZ`, `BIT`, `INTERVAL`) raise an error. `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
+- **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed columns are stored as listed in [Data types](sql.md#data-types). `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
 - **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`).
 - **Collations**: `name VARCHAR COLLATE NOCASE` in `CREATE TABLE`, `ADD COLUMN`, or `ALTER COLUMN ... TYPE` applies a [collation](queries.md#text-time-zones-and-collations) wherever the column is compared. `CREATE TABLE AS` keeps those of its query, also inside lists, maps, and structs. They are stored in the table property `iceblood.collation.<field_id>`, which other engines ignore; the values are stored as written.
+
+### Types that Iceberg lacks
+
+```sql
+CREATE TABLE sales.tickets (
+    id BIGINT,
+    state ENUM('new', 'open', 'done'),
+    open_for INTERVAL,
+    details JSON
+);
+```
+
+Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `TIMETZ`, `TIME_NS`, `BIT`, `JSON`, `ENUM`, and `UNION` are stored as the Iceberg type that comes closest, and the table property `iceblood.type.<field_id>` keeps the declared type. DuckDB's Iceberg extension rejects such columns.
+
+- **Other engines** ignore the property and see valid Iceberg columns: `string`, `decimal(38, 0)` for `HUGEINT`, and for `UNION` a struct of `_member`, the position of the member from 0, and all members, of which the others are null.
+- **Values are checked when they are read**, as another engine may have written them. Text that is not of the declared type (`'later'` for an `INTERVAL`, a name the `ENUM` does not have) and a union with no or several members fail the query that reads them. Filters on an `ENUM` compare the stored text, so a query that does not return the value counts such rows.
+- **Pruning**: Filters that compare an `ENUM` with text use file and page statistics. Filters on the other types stored as text are evaluated for each row.
+- **Nested types**: The types also work inside lists, maps, and structs, except `ENUM`, which becomes `VARCHAR` there.
+- **Schema changes**: `ALTER COLUMN ... TYPE` to or from these types rewrites the column. Members cannot be added to a `UNION` or dropped from it. If another engine adds, drops, or moves its fields, the column reads as the stored struct. `CREATE OR REPLACE TABLE` in Spark and Trino keeps field ids and properties, so a new column with the name of an old one also keeps its declared type.
+- **`HUGEINT`** is limited to 38 digits.
 
 ### Partition transforms
 
@@ -221,7 +241,7 @@ Any number of sessions and engines can write to a table at once. A commit succee
 | Any, if the statement also reads the table in a subquery | Yes |
 
 - **Commit retries**: A commit that loses to another writer is retried with a random pause, at least 20 times and for up to `commit.retry.total-timeout-ms` (default 2 minutes). While other writers commit to the same table, a session waits for up to one and a half statement lengths after its own commit, so that it can't starve them; a session that commits without a gap does so once every 20 commits.
-- **Ambiguous commits**: If the catalog fails or the commit response is lost, iceblood checks whether the commit was applied and retries if not, for about ten seconds. If the state is still unknown, the statement fails with "may or may not have been changed" and keeps the files it wrote. If the commit was not applied, those files are orphans, as are files left by a killed process; [`remove_orphan_files`](maintenance.md#removing-orphan-files) removes them once they are three days old.
+- **Ambiguous commits**: If the catalog fails or the commit response is lost, iceblood checks whether the commit was applied and retries if not, for about ten seconds. It also checks after a conflict, since a proxy may have delivered the request twice. If the state is still unknown, the statement fails with "may or may not have been changed" and keeps the files it wrote. `CREATE`, `DROP` and `RENAME` that end without a clear answer say that the change may have been made. If the commit was not applied, those files are orphans, as are files left by a killed process; [`remove_orphan_files`](maintenance.md#removing-orphan-files) removes them once they are three days old.
 - **`--folder` mode**: Commits rely on conditional object creation (`PutIfAbsent`) for `vN.metadata.json`, which S3, GCS, and Azure support. Writing directly to a catalog-managed directory is rejected.
 - **Manifest merging**: A commit that finds 100 small manifests (`commit.manifest.min-count-to-merge`) of one partition spec merges them, ordered by partition, into manifests of up to 5,000 files and 8 MiB (`commit.manifest.target-size-bytes`). `commit.manifest-merge.enabled` = `false` turns this off.
 

@@ -16,19 +16,21 @@ priv fn lot_of_rows(from: u64, n: u64) -> (Rows, Vec<parquet.StrTable>) {
 priv fn numbers_field(id: i32, name: str, t: tabular.Type, label: str) -> tabular.Field { tabular.Field { id: id, name: name.clone(), typ: t, required: false, initial: .Null, label: label.clone() } }
 
 /// Has four workers pile up 4000 rows for `lanes` lanes, and returns the rows that each partition was sent, and how many row groups.
-priv fn piled(group_rows: u64, room: u64, lanes: u64 = 1) -> (Vec<(str, u64)>, u64) needs { std.tasks.Tasks } fails { pqwrite.WriteError } {
+/// Piles go to the temporary files of `cx` if it has a directory.
+priv fn piled(cx: Context, group_rows: u64, room: u64, lanes: u64 = 1) -> (Vec<(str, u64)>, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { pqwrite.WriteError, Error } {
     let s: pqwrite.Schema = pqwrite.Schema.new([numbers_field(1, "i", .Long, "long"), numbers_field(2, "p", .Long, "long"), numbers_field(3, "s", .Text, "string")])?
     let o: Outlet = Outlet.new(s, pqwrite.Options { group_rows: group_rows }, 10_000, 0, [], [Split { column: 1, typ: .Long, transform: .Identity }], room, .None, false, std.u64.MAX, std.u64.MAX, lanes)
     let parts: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
-    let done: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(parts, 1, |k: u64| -> bool {
-        let all: bool = true
+    let done: Vec<Vec<scan.Write>> = std.tasks.par_map_dynamic<u64, Vec<scan.Write>>(parts, 1, |k: u64| -> Vec<scan.Write> {
+        let files: Vec<scan.Write> = []
         for j in 0..5 {
             let (r, own) = lot_of_rows((k * 5 + j) * 100, 100)
-            all = o.pile_up(mut r, [], [Names.None, Names.None, Names.Own(0)], own, []) && all
+            let _ = o.pile_up(cx, mut r, [], [Names.None, Names.None, Names.Own(0)], own, [], room, mut files)
         }
-        all
+        files
     })
-    o.drain()
+    for f in move done { o.write_later(move f) }
+    let drained: Result<(), Error> = try o.drain(cx)
     let got: Vec<(str, u64)> = []
     let groups: u64 = 0
     for at in 0..lanes {
@@ -46,21 +48,63 @@ priv fn piled(group_rows: u64, room: u64, lanes: u64 = 1) -> (Vec<(str, u64)>, u
         }
     }
     o.close()
-    (move got, if done.contains(false) { 1_000 } else { groups })
+    drained?
+    (move got, groups)
 }
 
 test "every partition gets its rows, whoever adds them" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let cx: Context = Context.new(4)
         // With room for all, only the last row group of a partition isn't full.
-        let (all, groups): (Vec<(str, u64)>, u64) = piled(300, 1 << 30)?
+        let (all, groups): (Vec<(str, u64)>, u64) = piled(cx, 300, 1 << 30)?
         assert all.len() == 5 && all.all(|x: (str, u64)| -> bool { x.1 == 800 })
         assert groups <= 5 * 6
         // Without any, each piece leaves at once.
-        let (few, more): (Vec<(str, u64)>, u64) = piled(300, 0)?
+        let (few, more): (Vec<(str, u64)>, u64) = piled(cx, 300, 0)?
         assert few.len() == 5 && few.all(|x: (str, u64)| -> bool { x.1 == 800 })
         assert more > groups && more < 1_000
-        let (apart, same): (Vec<(str, u64)>, u64) = piled(300, 1 << 30, 3)?
+        let (apart, same): (Vec<(str, u64)>, u64) = piled(cx, 300, 1 << 30, 3)?
         assert apart.len() == 5 && apart.all(|x: (str, u64)| -> bool { x.1 == 800 })
         assert same <= 5 * 6
+        // With a directory for temporary files, small piles wait there for the rest of their row group.
+        cx.limit_memory(1000, std.sys.temp_dir())
+        cx.make_dir()?
+        let (waited, whole): (Vec<(str, u64)>, u64) = piled(cx, 1_600, 4_000, 3)?
+        cx.close()
+        assert waited.len() == 5 && waited.all(|x: (str, u64)| -> bool { x.1 == 800 })
+        assert whole == 5 && cx.spilled().0 > 0 && cx.spilled().0 == cx.spilled().1
+    }
+}
+
+test "a pile that was set aside comes back as it was" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cx: Context = Context.new(1)
+        cx.limit_memory(1000, std.sys.temp_dir())
+        cx.make_dir()?
+        let s: pqwrite.Schema = pqwrite.Schema.new([numbers_field(1, "i", .Long, "long"), numbers_field(2, "p", .Long, "long"), numbers_field(3, "s", .Text, "string")])?
+        let o: Outlet = Outlet.new(s, pqwrite.Options { group_rows: 100_000 }, 10, 0, [], [Split { column: 1, typ: .Long, transform: .Identity }], 1, .None, false)
+        let types: Vec<Type> = [.Int, .Int, .Text]
+        let made: Vec<(u64, Pile)> = []
+        for k in 0..3u64 {
+            let (at, p): (u64, Pile) = o.take_pile([.Int(k.to_i64())], types)
+            let (r, own) = lot_of_rows(k * 1_000_000, 70 * k + 1)
+            for c in 0..3 { p.add(c, r.cols[c], if c == 2 { .Some(own[0]) } else { .None }, 0, r.n) }
+            p.n = r.n
+            made.push((at, move p))
+        }
+        let w: scan.Write = o.set_aside(made, cx.new_path())
+        let where: Vec<Aside> = o.piles.with(|mut s: Piles| -> Vec<Aside> { [x[0] for x in s.aside] })
+        o.close()
+        scan.write_file(w.path, w.bytes)?
+        for (at, p) in made {
+            let q: Pile = read_aside(cx.disk, w.path, where[at], p.part, types)?
+            assert q.n == p.n
+            for i in 0..p.n {
+                for c in 0..2 { assert p.cols[c].has(i) == q.cols[c].has(i) && (!p.cols[c].has(i) || p.cols[c].vals[i] == q.cols[c].vals[i]) }
+                assert p.cols[2].has(i) == q.cols[2].has(i)
+                if p.cols[2].has(i) { assert p.words[2].at(p.cols[2].vals[i].to_u64()) == q.words[2].at(q.cols[2].vals[i].to_u64()) }
+            }
+        }
+        cx.close()
     }
 }

@@ -1,0 +1,106 @@
+/// Piles that wait on disk for the rest of their partition's rows.
+///
+/// With thousands of partitions each pile has a few hundred rows when all of them together fill their room. As row groups of
+/// their own they would make files slow to read, and their footers would take more memory than the rows did. So small piles go to
+/// temporary files as they are, many in one, and [[Outlet.drain]] joins them to row groups.
+namespace exec
+
+/// A pile of `n` rows in a temporary file. How its columns are stored comes behind their bytes, from `segs` on, since there may be
+/// a hundred thousand of these.
+@derive(Copy)
+pub struct Aside {
+    /// Which of [[Piles.files]] has it.
+    priv file: u64,
+    priv at: u64,
+    priv segs: u64,
+    priv n: u64,
+}
+
+/// Bytes that joined piles take at most before they are encoded, for each worker.
+priv const LEAST_JOINED: u64 = 4_194_304
+
+/// A pile with an eighth of a full row group is worth a row group of its own.
+priv const SMALL_PART: u64 = 8
+
+/// Numbers that [[put_seg]] writes for a column.
+priv const SEG_WORDS: u64 = 11
+
+fn Outlet.joined_room(o: Outlet) -> u64 { std.num.max(o.room / 8, LEAST_JOINED) }
+
+/// Whether a pile would make a poor row group.
+fn Outlet.is_small(o: Outlet, p: Pile) -> bool { p.n < std.num.min(o.opt.group_rows / SMALL_PART, CHUNK) && p.bytes < std.num.min(o.joined_room() / SMALL_PART, LEAST_JOINED) }
+
+/// Bytes of piles that go into one file, about. Their encoded copy comes on top until it is written.
+priv const ASIDE_BYTES: u64 = 16_777_216
+
+/// Takes the largest piles, with their places, until the others leave room for a while.
+fn Piles.take_some(mut s: Piles, room: u64) -> Vec<(u64, Pile)> {
+    let all: Vec<(u64, u64)> = []
+    for i in 0..s.idle.len() {
+        let n: u64 = 0
+        for p in s.idle[i] { n += p.bytes }
+        if n > 0 { all.push((n, i)) }
+    }
+    all.sort_by_key(|x: (u64, u64)| -> (u64, u64) { (std.u64.MAX - x.0, x.1) })
+    let rest: u64 = room - std.num.min(room / 2, ASIDE_BYTES)
+    let out: Vec<(u64, Pile)> = []
+    for (n, i) in all {
+        if s.bytes <= rest { break }
+        s.bytes -= n
+        while s.idle[i].try_pop() is .Some(p) { out.push((i, move p)) }
+    }
+    out
+}
+
+/// Writes piles into the file `path`, which the caller has to write, and remembers where they are.
+fn Outlet.set_aside(o: Outlet, ps: Vec<(u64, Pile)>, path: str) -> scan.Write {
+    let bytes: Vec<u8> = []
+    let place: Vec<i64> = []
+    let some: Vec<(u64, Aside)> = []
+    for (home, p) in ps {
+        let from: u64 = bytes.len()
+        let none: Vec<parquet.StrTable> = []
+        let names: Vec<Names> = [if p.words[c].len() > 0 { Names.Own(c) } else { Names.None } for c in 0..p.cols.len()]
+        let segs: Vec<Seg> = [encode(p.cols[c], 0, p.n, table_of(p.words, none, names[c]), mut place, mut bytes, true) for c in 0..p.cols.len()]
+        some.push((home, Aside { file: 0, at: from, segs: bytes.len(), n: p.n }))
+        for s in segs { put_seg(s, from, mut bytes) }
+    }
+    o.piles.with(|mut s: Piles| -> () {
+        for (home, a) in some { s.aside[home].push(Aside { file: s.files.len(), ..a }) }
+        s.files.push(path.clone())
+    })
+    scan.Write { path: path.clone(), bytes: move bytes }
+}
+
+/// `from` is where the pile's own bytes begin.
+priv fn put_seg(s: Seg, from: u64, mut out: Vec<u8>) {
+    let flags: u64 = (if s.high { 1 } else { 0 }) | (if s.nulls { 2 } else { 0 }) | (if s.rising { 4 } else { 0 })
+    for w in [s.at - from, s.base.to_u64(), s.width, flags, s.strings, s.text, s.lo.to_u64(), s.hi.to_u64(), s.len_width, s.len_base, s.packed] { out.push_u64_le(w) }
+}
+
+priv fn seg_at(b: [u8], at: u64, typ: Type) -> Seg requires at + SEG_WORDS * 8 <= b.len() {
+    let w: Vec<u64> = [std.bytes.load_u64_le(b, at + k * 8) for k in 0..SEG_WORDS]
+    Seg { at: w[0], typ: typ, base: w[1].to_i64(), width: w[2], high: w[3] & 1 > 0, nulls: w[3] & 2 > 0, rising: w[3] & 4 > 0, strings: w[4], text: w[5], lo: w[6].to_i64(), hi: w[7].to_i64(), len_width: w[8], len_base: w[9], packed: w[10] }
+}
+
+/// Reads a pile back.
+fn read_aside(disk: Disk, path: str, a: Aside, part: Vec<tabular.Datum>, types: Vec<Type>) -> Pile needs { std.sys.Fs } fails { Error } {
+    let len: u64 = a.segs - a.at + types.len() * SEG_WORDS * 8
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail .Disk { what: "$e" } }
+    let got: Result<(), Error> = try read_all_at(fd, a.at, len, mut buf)
+    std.sys.Fs.close_quiet(move fd)
+    got?
+    let _ = disk.read.fetch_add(len, .Relaxed)
+    let b: [u8] = buf.view_of()
+    let out: Pile = Pile.new(part, types)
+    for c in 0..types.len() {
+        let s: Seg = seg_at(b, a.segs - a.at + c * SEG_WORDS * 8, types[c])
+        let (col, words) = decode(s, a.n, b[s.at..s.at + seg_bytes(s, a.n)])?
+        out.cols[c] = move col
+        out.words[c] = move words
+    }
+    out.n = a.n
+    out.bytes = out.size()
+    out
+}

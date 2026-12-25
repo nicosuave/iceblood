@@ -18,6 +18,14 @@ appends time, peak `RssAnon` and answer to a file. `--report` lists the queries 
 more than 10%, or is slower. iceblood maps local files, whose pages aren't in `RssAnon`, while DuckDB reads them into its buffers.
 
 ```sh
+python tests/memory/writes.py ./iceblood results.jsonl --tpch LAKE [--memory 1000 500] [--only sorted] [--timeout 900]
+```
+
+`writes.py` runs 39 statements that write (26 `COPY`, 13 `CREATE TABLE AS`, `INSERT`, `UPDATE`, `DELETE` and `MERGE`) over TPC-H under
+each limit in both engines, and compares the rows they wrote by sums of hashes, and the order of files after `ORDER BY`. SF10 needs 15 GB
+of free disk and several hours.
+
+```sh
 python tests/memory/order_by.py ./iceblood [SEED [ROUNDS [ROWS]]]
 ```
 
