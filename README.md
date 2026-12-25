@@ -177,4 +177,6 @@ blood test $(ls -d pkg/*/)
 
 See [Architecture](docs/architecture.md) for package boundaries and integration tests, and [Writing Blood](docs/writing-blood.md) before modifying Blood code.
 
-Vendored and adapted code is listed in [Third-party notices](THIRD_PARTY_NOTICES.md) with its licenses.
+## License
+
+iceblood is released under the [MIT License](LICENSE). Vendored and adapted code keeps its own license, listed in [Third-party notices](THIRD_PARTY_NOTICES.md).
