@@ -1,6 +1,6 @@
 # <img src="assets/icon-128.png" alt="" width="44" align="top"> iceblood
 
-An analytical SQL query engine for Apache Iceberg tables on object storage, written from scratch in [Blood](https://github.com/anomalyco/blood).
+An analytical SQL query engine for Apache Iceberg tables on object storage, written in pure [Blood](https://github.com/anomalyco/blood).
 
 The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, object storage clients, and TLS stack are all written in Blood with zero C, C++, or Rust dependencies.
 
