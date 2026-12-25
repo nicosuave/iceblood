@@ -24,6 +24,8 @@ with the peak memory of iceblood's process.
 
 `uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` and `GROUP BY id` over UUIDs stored as text with and without `id-texts` and `id-keys`, and in DuckDB.
 
+`sparse_keys_speed.py BIN...` times a semi join and an inner join of 60 million rows with 5.7 and 13.5 million sparse keys, with 1 and 4 workers, in each build and in DuckDB.
+
 `short_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT t)`, `GROUP BY t` and joins on `t` for texts of up to 15 bytes, with and without `id-texts` and `id-keys`, and in DuckDB.
 
 `repeated_values_speed.py BIN...` times `count(DISTINCT)` over integers and texts that repeat 5 to 8 times, far apart, without and with 200 groups, with peak RSS, in each build and in DuckDB.
