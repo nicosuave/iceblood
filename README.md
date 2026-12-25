@@ -24,13 +24,13 @@ Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckD
 | DuckDB 2.0.1, metadata cache | 25.6 s | 2.60x | 1.81x |
 | DuckDB 2.0.1 | 27.9 s | 2.83x | 1.97x |
 | blood_sql 0.1.0 (522be255) | 28.9 s | 2.84x | 1.97x |
-| DataFusion 56.0.0, filter pushdown | 42.1 s | 3.90x | 2.72x |
+| DataFusion 56.0.0, filter pushdown | 40.9 s | 3.82x | 2.66x |
 | DataFusion 56.0.0 | 50.7 s | 4.15x | 2.89x |
 
 - **Without the data cache**, iceblood is slower than Quixote's hand-written plans on Q21, Q13 and Q16, by the most on Q21 (1,636 ms vs. 1,455 ms), and faster than every other engine on all 22 queries. With the cache on, it is the fastest on all 22.
 - **Data cache**: iceblood keeps decompressed data in memory between queries by default, which uses more memory; the other engines read the files again from the OS page cache. The rows without it are the like-for-like comparison.
 - **Hand-written plans** skip SQL parsing and optimization. iceblood, DuckDB, DataFusion, blood_sql and Quixote's SQL row start from SQL text.
-- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 3.2% between rounds, and by 8.2% for DataFusion with filter pushdown. Speedups are geometric means over the queries. See [per-query times and setup](docs/benchmarks/local-parquet.md).
+- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 3.2% between rounds. Speedups are geometric means over the queries. See [per-query times and setup](docs/benchmarks/local-parquet.md).
 
 ### Local Parquet: ClickBench
 
