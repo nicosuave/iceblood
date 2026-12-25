@@ -36,6 +36,7 @@ Only `passed` counts as passed. An expected error that is refused for one of the
 - **Databases**: DuckDB's first database is called `memory`. Files that name it, or attach `':memory:'`, run in a database in memory of that name, without a folder. The others run in `--folder`, with
   `main.` taken out of their names, and so do files that start again or use several connections.
 - **Concurrent loops** run one round after the other.
+- **`parquet_files.py`** reads the 500 Parquet files of DuckDB's test data with both engines and compares all values.
 - **`selftest.py`** gives the runner records with wrong values, rows, orders, hashes, labels and errors, and checks the class of each.
 - **`passing.txt`** lists the files that passed whole, on DuckDB as well. The class `order` doesn't fail this run, as the order of a query without `ORDER BY` can
   change from one to the next. Add to it when more do; never take one out to make a change pass.
