@@ -99,6 +99,8 @@ iceblood inverts many functions into a range of the underlying column, so these 
 | `user_id + 1 = 4243`, `user_id::VARCHAR = '4242'`, `coalesce(user_id, 0) = 4242` | Value of `user_id` |
 | `user_id IN (1, 7, 9)`, `user_id = 1 OR user_id = 9` | Each value |
 | `name LIKE 'abc%'`, `name ILIKE 'abc%'`, `lower(name) = 'abc'` | Prefix or value of `name` |
+| `ts >= '2026-05-10' AND day BETWEEN ts::DATE - 1 AND ts::DATE + 1`, `a < 20 AND a + b > 35` | Ranges of `day` and `b` that follow from those of `ts` and `a` |
+| `shipped > received + 30` | Files in which no two values are that far apart |
 | `ts >= (SELECT max(day) FROM loads)`, `JOIN` keys | Values found at run time |
 
 These read every file:
@@ -289,7 +291,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
 | `extracts` | Values are extracted from JSON columns below joins, not above them |
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
-| `fewer-keys` | Group keys computed from other keys are computed after grouping, and texts made from columns with few values after a grouping by these |
+| `fewer-keys` | Group keys computed from other keys, or fixed by a filter, are computed after grouping, and texts made from columns with few values after a grouping by these |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones |
 | `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits |
@@ -321,7 +323,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `share` | Scans that read the same rows run once, also where join keys would filter a second scan of a small table, as do groupings and `IN` or `EXISTS` subqueries that are written out twice. Groupings of the same rows by other keys take them from one scan |
 | `skip` | Files, row groups and pages that metadata shows to have no row that passes are skipped, and filters that it shows every row to pass aren't applied |
 | `some-groups` | Only as many groups as an unordered limit asks for are made |
-| `sort-elim` | Files that declare the order of an `ORDER BY`, and whose bounds don't overlap, are read in that order or backwards instead of sorted. The order of the rows is checked |
+| `sort-elim` | Files that declare the order of an `ORDER BY`, also by monotonic functions of the sorted columns and behind joins, and whose bounds don't overlap, are read in that order or backwards instead of sorted. The order of the rows is checked |
 | `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
