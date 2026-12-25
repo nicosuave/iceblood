@@ -29,7 +29,7 @@ iceblood implements all 571 functions of DuckDB 2.0.1. The [function index](func
 - **PRNG and UUIDs**: `random`, `uuid`, and `uuidv7` use the same PRNG as DuckDB with per-worker streams. `setseed` applies to subsequent calls within the same statement (e.g. `SELECT setseed(0.5), random()`). With `--workers 1`, output matches single-threaded DuckDB; with multiple workers, row assignment depends on scheduling. Without `setseed`, seeds come from OS entropy. `uuidv7` embeds the query start timestamp.
 - **Formatting**: `format` and `printf` output exact decimal digits (fixing DuckDB's `{:f}` digit artifacts above `1e45` and duplicate decimal points with `#`). Non-numeric types format via their string representation.
 - **Out-of-range parts**: `make_timestamptz` with a time zone rejects parts out of range, such as minute -5, which DuckDB carries over. `time_bucket` with a time zone accepts any width but one of both days and hours.
-- **Infinite dates**: `DATE` and `TIMESTAMP` have no `infinity`, so that `isfinite` is true for all of them.
+- **Infinite dates**: `'infinity'` and `'-infinity'` work as in DuckDB (see [Date and time functions](functions/datetime.md#infinite-dates-and-timestamps)). `mad` over them returns the greatest interval of 64 bits for a deviation that DuckDB refuses as an overflow.
 - **Other**: `switch` accepts column-valued maps.
 
 ## Version

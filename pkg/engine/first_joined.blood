@@ -9,6 +9,8 @@ namespace engine
 priv const SPARE_KEYS: u64 = 4
 /// How many times smaller the keys' table is at least than the join, and how many times more keys it has at least than are taken.
 priv const LEAST_SAVED: u64 = 8
+/// How many times too low an estimate may be for the keys to be looked for all the same.
+priv const ROOM: f64 = 4.0
 
 /// `p`, a grouping of joins, with its first `want` groups by `key` or more in a table, if that pays. Otherwise `p`.
 priv fn first_joined(mut r: Runner, p: Plan, key: exec.SortKey, want: u64, pool: objstore.Pool) -> Plan
@@ -21,8 +23,25 @@ priv fn first_joined(mut r: Runner, p: Plan, key: exec.SortKey, want: u64, pool:
     if mine.len() != 1 || mine[0].op != .Col || mine[0].typ is .Double | .Nested(_) || key.nulls_first { return p.clone() }
     let .Some((part, id)) = key_home(input, mine[0].v.to_u64()) else { return p.clone() }
     let rows: f64 = most_rows(mut r, input)
+    let rows_here: f64 = quiet_guess(mut r, part)
     // Finding the keys of the big table itself takes a second scan of it, which costs more than the bound saves.
-    if rows < MANY_ROWS || quiet_guess(mut r, part) * LEAST_SAVED.to_f64() > rows { return p.clone() }
+    if rows < MANY_ROWS || rows_here * LEAST_SAVED.to_f64() > rows { return p.clone() }
+    // Nor does it pay with fewer keys than are taken.
+    let most: u64 = want * SPARE_KEYS
+    let taken: f64 = most.to_f64()
+    if rows_here * ROOM < taken * LEAST_SAVED.to_f64() { return p.clone() }
+    let joined: Plan = input.clone()
+    let left: f64 = rows_of_first(mut r, input, id, taken)
+    if left < want.to_f64() {
+        // Too few rows of the first keys for the groups, going by estimates of filters on other tables, which are often far off. Those
+        // tables take far less time than the big one, so their real sizes decide. If that says no, the query reads them again: a
+        // stored table doesn't say how many rows it had before its filter, and TPC-DS Q25 was joined in a worse order.
+        let off: f64 = store_filtered(mut r, mut joined, id, pool)?
+        if left * off < want.to_f64() {
+            r.trace.push("the first $most keys are expected to have ${left * off} rows, too few")
+            return p.clone()
+        }
+    }
 
     let typ: exec.Type = r.columns[id].typ
     let of: exec.Ex = exec.Ex.col(id, typ)
@@ -31,14 +50,13 @@ priv fn first_joined(mut r: Runner, p: Plan, key: exec.SortKey, want: u64, pool:
     let read: Vec<Vec<u64>> = [[] for _ in r.shared]
     let from: Pipe = lower(mut r, prune(keys, [chosen], mut read), [], pool)?
     let t: u64 = store(mut r, from, [chosen], pool)?
-    let most: u64 = want * SPARE_KEYS
     // Statistics don't tell how many different texts there are, but now it is known.
     if r.ctx.rows(t) < most * LEAST_SAVED { return p.clone() }
     // A null among them is last and joins nothing.
     t = exec.sort(mut r.ctx, t, [exec.SortKey { id: chosen, ..key.clone() }], .Some(most), 0)?
     let semi = JoinInfo { kind: .Semi, on: [exec.Ex.eq(of, exec.Ex.col(chosen, typ))] }
     let few: Plan = .Region { inner: Region { parts: [part.clone()], hung: [Hung { plan: .Stored { table: t, ids: [chosen], keys: .Some([chosen]) }, join: move semi }], all: [], ids: part.outputs() } }
-    let made: u64 = aggregate(mut r, over_home(input, mine[0].v.to_u64(), few), agg, [], .None, pool)?
+    let made: u64 = aggregate(mut r, over_home(joined, mine[0].v.to_u64(), few), agg, [], .None, pool)?
     if r.ctx.rows(made) < want {
         r.trace.push("the first $most keys have ${r.ctx.rows(made)} groups, too few")
         return p.clone()
@@ -86,4 +104,62 @@ priv fn most_rows(mut r: Runner, p: Plan) -> f64 {
     let most: f64 = quiet_guess(mut r, p)
     for i in p.inputs() { if lone_scan(p) is .None { most = std.num.max(most, most_rows(mut r, i)) } }
     most
+}
+
+/// About how many rows the joins below `p` leave for the first `taken` values of column `id`, with the conditions that compare
+/// several tables or ask whether a row has a match. Asking leaves no trace.
+priv fn rows_of_first(mut r: Runner, p: Plan, id: u64, taken: f64) -> f64 {
+    let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    r.guesses.clear()
+    let out: f64 = rows_grouped(mut r, p)
+    if r.known.lookup(id) is .Some(s) { out = out * std.num.min(taken / std.num.max(s.distinct, 1.0), 1.0) }
+    let at: Plan = p.clone()
+    while true {
+        let (all, below): (Vec<exec.Ex>, Plan) = match at {
+            .Filter { input, all: more } => (more.clone(), input.clone()),
+            .Project { input, .. } => ([], input.clone()),
+            .Region { inner } => ([e.clone() for e in inner.all if column_pair(e) is .None], .One),
+            _ => ([], .One),
+        }
+        for e in all { out = out * share_by_shape(e, r.known) }
+        if below is .One { break }
+        at = move below
+    }
+    r.known = move known
+    out
+}
+
+/// The most rows that a table may have for [[store_filtered]] to read it.
+priv const MOST_STORED: f64 = 5_000_000.0
+
+/// Reads the filtered tables that `p` joins, apart from the one with column `not`, and returns how many times as many rows they have
+/// together as was expected.
+priv fn store_filtered(mut r: Runner, mut p: Plan, not: u64, pool: objstore.Pool) -> f64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    match p {
+        .Filter { input, .. } | .Project { input, .. } => {
+            let below: Plan = input.clone()
+            let off: f64 = store_filtered(mut r, mut below, not, pool)?
+            p = p.over([move below])
+            off
+        }
+        .Region { inner } => {
+            let reg: Region = inner.clone()
+            let off: f64 = 1.0
+            for i in 0..reg.parts.len() {
+                let part: Plan = reg.parts[i].clone()
+                if lone_scan(part) is .None || part.outputs().contains(not) { continue }
+                let (n, raw) = estimate(mut r, part)
+                if n >= raw || raw > MOST_STORED { continue }
+                let ids: Vec<u64> = part.outputs()
+                let t: u64 = store(mut r, lower(mut r, part, [], pool)?, ids, pool)?
+                off = off * r.ctx.rows(t).to_f64() / n
+                reg.parts[i] = .Stored { table: t, ids: move ids }
+            }
+            p = .Region { inner: move reg }
+            off
+        }
+        _ => 1.0,
+    }
 }
