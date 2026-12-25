@@ -1,21 +1,13 @@
 #!/bin/bash
 # build.sh DIR: puts the notebook for browsers into DIR, as static files for any web server: the page, the window and the engine as
-# WebAssembly modules, and a notebook with its tables. Nothing of it belongs in the repository.
+# WebAssembly modules, and a notebook that queries a public Iceberg table. Nothing of it belongs in the repository.
 #
-# Blood 0.0.22 has to be installed beside the pinned version, which can't build either module. ICEBLOOD is an iceblood that makes the
-# tables, and is built if it isn't set.
+# Blood 0.0.22 has to be installed beside the pinned version, which can't build either module.
 set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 DIR" >&2; exit 2; }
 repo=$(cd "$(dirname "$0")/../../.." && pwd); web=$repo/apps/notebook/web
 mkdir -p "$1"; out=$(cd "$1" && pwd)
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-
-if [ -z "${ICEBLOOD:-}" ]; then
-  ICEBLOOD=$work/iceblood
-  (cd "$repo" && pkg/version/stamp.sh blood build iceblood.main --release -o "$ICEBLOOD")
-fi
-mkdir "$work/tables"
-(cd "$work/tables" && "$ICEBLOOD" --no-init --file "$web/sample.sql" > /dev/null)
 
 "$repo/tests/wasm/all.sh" --no-check
 
@@ -30,7 +22,6 @@ sed 's/toolchain: .*/toolchain: "0.0.22"/' "$repo/apps/notebook/workspace/worksp
   blood build apps/notebook --release --emit cdylib --target wasm32-unknown-unknown -o "$work/window.wasm"
 )
 
-cp "$web"/js/* "$repo"/apps/web/js/{host,iceblood}.js "$web/bike rides.sql" "$out/"
-mv "$repo/apps/web/js/iceblood.wasm" "$work/window.wasm" "$work"/tables/*.parquet "$out/"
+cp "$web"/js/* "$repo"/apps/web/js/{host,iceblood}.js "$web/nyc taxi.sql" "$web/sample.json" "$out/"
+mv "$repo/apps/web/js/iceblood.wasm" "$work/window.wasm" "$out/"
 chmod 644 "$out"/*
-printf '{"notebook":"bike rides.sql","files":["rides.parquet","stations.parquet"]}\n' > "$out/sample.json"

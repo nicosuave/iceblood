@@ -143,23 +143,48 @@ export class Canvas {
         ctx.stroke()
       }
     }
-    // Triangles that follow each other in one color are one path, all turning the same way, or their edges would show.
+    // Triangles that follow each other in one color are one path. Two that make a quad, and quads that go on at each other's sides,
+    // are one outline, or the edges between them would show. All outlines turn the same way.
     const triangle = (p, n) => {
       if (u32(p + 48) !== NONE) clipTo(u32(p + 48) & 0xffff)
+      const corner = (i, k) => [f32(p + i * TRIANGLE + k * 8), f32(p + i * TRIANGLE + k * 8 + 4)]
+      const same = (u, v) => u[0] === v[0] && u[1] === v[1]
       ctx.beginPath()
-      for (let i = 0; i < n; i++) {
-        const [ax, ay, bx, by, cx, cy] = [0, 4, 8, 12, 16, 20].map((o) => f32(p + i * TRIANGLE + o))
-        const turns = (bx - ax) * (cy - ay) > (by - ay) * (cx - ax)
-        ctx.moveTo(ax, ay)
-        ctx.lineTo(turns ? bx : cx, turns ? by : cy)
-        ctx.lineTo(turns ? cx : bx, turns ? cy : by)
-        ctx.closePath()
+      let [there, back] = [[], []]
+      const close = () => {
+        const all = [...there, ...back.reverse()]
+        let area = 0
+        all.forEach(([x, y], i) => {
+          const [x2, y2] = all[(i + 1) % all.length]
+          area += x * y2 - x2 * y
+        })
+        if (area < 0) all.reverse()
+        all.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)))
+        if (all.length > 0) ctx.closePath()
+        there = []
+        back = []
       }
+      for (let i = 0; i < n; i++) {
+        const [a, b, c] = [corner(i, 0), corner(i, 1), corner(i, 2)]
+        const quad = i + 1 < n && same(a, corner(i + 1, 0)) && same(c, corner(i + 1, 1))
+        const d = quad ? corner(++i, 2) : null
+        if (!quad || there.length === 0 || !same(there.at(-1), a) || !same(back.at(-1), d)) {
+          close()
+          there = [a]
+          back = quad ? [d] : []
+        }
+        there.push(b)
+        back.push(c)
+        if (!quad) close()
+      }
+      close()
       ctx.fillStyle = color(p + 24)
       ctx.fill()
     }
-    // Color, clip and place in the order. The other flags are the edges to smooth.
-    const alike = (p, q) => [24, 28, 48].every((o) => u32(p + o) === u32(q + o)) && (u32(p + 52) & 0xff04) === (u32(q + 52) & 0xff04)
+    // Color, clip and place in the order. The other flags are the edges to smooth. The halves of a quad can be in two bands.
+    const halves = (p, q) => [0, 4].every((o) => u32(p + o) === u32(q + o)) && [16, 20].every((o) => u32(p + o) === u32(q + o - 8))
+    const alike = (p, q) =>
+      [24, 28, 48].every((o) => u32(p + o) === u32(q + o)) && ((u32(p + 52) ^ u32(q + 52)) & (halves(p, q) ? 4 : 0xff04)) === 0
     const stroke = (p) => {
       if (u32(p + 48) !== NONE) clipTo(u32(p + 48))
       const [flags, length, from, to, period] = [u32(p + 56), f32(p + 28), f16(p + 32), f16(p + 34), f16(p + 38)]
@@ -216,7 +241,7 @@ export class Canvas {
     for (let i = 0; i < nt; ) {
       const p = triangles + i * TRIANGLE
       let n = 1
-      while (i + n < nt && alike(p, p + n * TRIANGLE)) n++
+      while (i + n < nt && alike(p + (n - 1) * TRIANGLE, p + n * TRIANGLE)) n++
       const f = u32(p + 52)
       add(f & 4, (f >> 8) & 255, 1, triangle, p, n)
       i += n

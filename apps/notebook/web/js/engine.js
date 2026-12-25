@@ -4,13 +4,10 @@ import { Session, compile } from './iceblood.js'
 let session
 
 const work = {
-  // `files` are ArrayBuffers by name, each of which becomes a view that is called like it without its ending.
-  async open({ files }) {
+  // `setup` are statements that make the tables of the notebook. Those that fail don't keep the others from working.
+  async open({ setup }) {
     session = await Session.open(await compile(), { memory: 1500, cache: 200 })
-    for (const [name, bytes] of files) {
-      const url = session.addFile(name, bytes)
-      await session.query(`CREATE TEMP VIEW "${name.replace(/\.\w+$/, '')}" AS SELECT * FROM read_parquet('${url}')`)
-    }
+    for (const sql of setup) await session.query(sql).catch((e) => console.error(e))
     session.attend((bytes) => postMessage({ said: bytes }, [bytes.buffer]))
   },
   ask: ({ json }) => session.ask(json),

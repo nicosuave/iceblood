@@ -51,6 +51,7 @@ Requests go directly from the page to the catalog and the object store, so both 
 
 - **Methods and headers**: Allow `GET`, `HEAD`, and `POST` (OAuth2 and remote signing), and the request headers `authorization`, `range`, `if-match`, `if-none-match`, and S3's `x-amz-*` (`*` in an S3 CORS rule).
 - **Exposed headers**: Expose `ETag`, `Content-Range`, and `Accept-Ranges`. Without `ETag`, files that change between requests are not detected.
+- **Google Cloud Storage**: Buckets without CORS rules, which most public ones are, need no setup. After a refused request the page reads that bucket through the JSON API, which allows every origin.
 - **Failures**: Browsers don't say why a request was blocked. A CORS refusal shows up as a failed connection; the reason is in the browser's console.
 
 > [!WARNING]
@@ -62,13 +63,14 @@ The engine waits for the network synchronously. With [JavaScript Promise Integra
 
 ## Notebook
 
-[The notebook](notebook.md) runs in the browser as two modules: the window, drawn on a canvas, and the engine in a worker. `apps/notebook/web/build.sh` writes it with a sample notebook and its tables as static files, for any web server and any path:
+[The notebook](notebook.md) runs in the browser as two modules: the window, drawn on a canvas, and the engine in a worker. `apps/notebook/web/build.sh` writes it as static files, for any web server and any path, with a sample notebook over a public Iceberg table of 1.29 billion taxi rides:
 
 ```sh
 apps/notebook/web/build.sh dist/demo   # needs Blood 0.0.22 too, as above
 ```
 
 - **Response headers**: None are required beyond the usual content types; the modules have one thread each, so the page needs no cross-origin isolation.
+- **Sample**: `sample.json` names the notebook that opens and the statements that run before it, such as `ATTACH` or `CREATE TEMP VIEW`. Its cells run when they first scroll into view, so opening the page doesn't download what the whole notebook reads.
 - **Results**: As on the desktop, the window fetches blocks of a result as Arrow record batches from the worker, which keeps the whole result.
 - **Stop**: Ends the worker and starts another one, without the session's variables and temporary tables. Results that were only partly in the window keep their first 10,000 rows.
 - **Not available**: Notebook files, version history, export, import, and changes to a catalog. Edits are lost when the page closes.

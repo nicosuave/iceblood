@@ -29,7 +29,7 @@ function lend(bytes, body) {
 
 // The engine. One that is to stop, or that stopped by itself, is replaced by a new one, as a query can't be interrupted.
 const engine = {
-  files: [],
+  setup: [],
   worker: null,
   waiting: [],
   ready: false,
@@ -52,7 +52,7 @@ const engine = {
       else this.replace()
     }
     w.onerror = (e) => this.wrong(e.message ?? 'the worker could not start')
-    w.postMessage({ op: 'open', files: this.files })
+    w.postMessage({ op: 'open', setup: this.setup })
   },
 
   // Answers for the engine, as one that is stopped can't.
@@ -138,13 +138,51 @@ const button = (e) => ({ 0: 0, 1: 2, 2: 1 })[mac && e.ctrlKey && e.button === 0 
 const KEYS = { Tab: 9, Enter: 13, Escape: 27, Backspace: 127, ArrowUp: 0xf700, ArrowDown: 0xf701, ArrowLeft: 0xf702, ArrowRight: 0xf703, Delete: 0xf728, Home: 0xf729, End: 0xf72b, PageUp: 0xf72c, PageDown: 0xf72d }
 
 function listen() {
-  canvas.onpointermove = (e) => send(3, mods(e), ...at(e))
+  // A finger that moves scrolls what is under it, and goes on for a while when it lifts. One that doesn't is a click.
+  let finger = null
+  const wheel = (x, y) => send(6, 1 << 22, (x * 16) / zoom, (y * 16) / zoom)
+  const glide = (f) => {
+    if (f !== finger || Math.hypot(f.vx, f.vy) < 0.02) return
+    wheel(f.vx * 16, f.vy * 16)
+    f.vx *= 0.95
+    f.vy *= 0.95
+    requestAnimationFrame(() => glide(f))
+  }
+  canvas.onpointermove = (e) => {
+    if (e.pointerType !== 'touch') return send(3, mods(e), ...at(e))
+    const f = finger
+    if (!f || f.id !== e.pointerId) return
+    const [dx, dy] = [e.clientX - f.x, e.clientY - f.y]
+    if (!f.moved && Math.hypot(dx, dy) < 8) return
+    // A move that is mostly along one axis stays on it.
+    if (!f.moved) f.across = Math.abs(dx) > Math.abs(dy)
+    f.moved = true
+    const [x, y] = f.across ? [dx, 0] : [0, dy]
+    const ms = Math.max(1, e.timeStamp - f.t)
+    f.vx = 0.6 * f.vx + (0.4 * x) / ms
+    f.vy = 0.6 * f.vy + (0.4 * y) / ms
+    Object.assign(f, { x: e.clientX, y: e.clientY, t: e.timeStamp })
+    wheel(x, y)
+  }
+  canvas.onpointercancel = () => (finger = null)
   canvas.onpointerdown = (e) => {
     canvas.focus()
+    if (e.pointerType === 'touch') {
+      finger = { id: e.pointerId, x: e.clientX, y: e.clientY, t: e.timeStamp, vx: 0, vy: 0, moved: false }
+      canvas.setPointerCapture(e.pointerId)
+      return send(3, 0, ...at(e))
+    }
     canvas.setPointerCapture(e.pointerId)
     send(4, mods(e) | button(e), ...at(e))
   }
-  canvas.onpointerup = (e) => send(5, mods(e) | button(e), ...at(e))
+  canvas.onpointerup = (e) => {
+    if (e.pointerType !== 'touch') return send(5, mods(e) | button(e), ...at(e))
+    const f = finger
+    if (!f || f.id !== e.pointerId) return
+    if (f.moved) return e.timeStamp - f.t < 60 ? glide(f) : undefined
+    send(4, 0, ...at(e))
+    send(5, 0, ...at(e))
+  }
   canvas.oncontextmenu = (e) => e.preventDefault()
   canvas.addEventListener(
     'wheel',
@@ -184,10 +222,8 @@ function listen() {
 async function open() {
   // The text has to be measured with the fonts that it is drawn in.
   await document.fonts.ready
-  const [{ notebook, files }, module] = await Promise.all([load('./sample.json', 'json'), WebAssembly.compileStreaming(fetch(new URL('./window.wasm', import.meta.url)))])
+  const [{ notebook, setup }, module] = await Promise.all([load('./sample.json', 'json'), WebAssembly.compileStreaming(fetch(new URL('./window.wasm', import.meta.url)))])
   const text = load(notebook, 'text')
-  const data = Promise.all(files.map(async (f) => [f, await load(f, 'arrayBuffer')]))
-  data.catch(() => {})
   const env = {
     ...surface.imports(),
     notebook_ask: (p, n) => engine.ask(decoder.decode(bytesAt(p, n))),
@@ -204,12 +240,8 @@ async function open() {
   draw.now()
   document.body.classList.add('open')
   canvas.focus()
-  try {
-    engine.files = await data
-    engine.start()
-  } catch (e) {
-    engine.wrong(e.message)
-  }
+  engine.setup = setup
+  engine.start()
 }
 
 open().catch((e) => {

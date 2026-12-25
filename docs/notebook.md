@@ -174,11 +174,11 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `histogram` | `x` is a numeric column. The bin width follows the Freedman-Diaconis rule, with at most 100 bins |
 | `heatmap` | `x` and `y` are the columns and rows of the grid. `value` is the numeric column that is summed per cell; without it, rows are counted |
 | `box` | Distribution of `y` per `x`, which is optional: quartiles (linear interpolation), whiskers to the farthest value within 1.5 interquartile ranges, and outliers |
-| `violin`, `ridgeline` | Gaussian kernel density of `y` per `x`, each scaled to the same width. The bandwidth follows Silverman's rule |
+| `violin`, `ridgeline` | Gaussian kernel density, each scaled to the same width: of `y` per `x` for `violin`, of `x` per `color` for `ridgeline`. The bandwidth follows Silverman's rule |
 | `ecdf` | Share of rows with at most the value of `x`, a line per `color` |
 | `waterfall` | `y` is the change of each step `x`, in row order. Nothing is summed |
 | `range` | Bars from `x` to `xEnd` in the lane `y`. Overlapping intervals of a lane are stacked; equal ends draw a milestone. `label` is written at the bar |
-| `bullet` | `y` against the optional `target` for each `x`, over background bands that end at the columns of `ranges` |
+| `bullet` | `y` against the optional `target` for each `x`, over optional background bands that end at the columns of `ranges` |
 | `control` | Individuals chart of `y` in the order of `x`: mean and limits at 3 standard deviations, estimated as the mean moving range / 1.128. Points outside are highlighted |
 | `calendar-heatmap` | `y` summed per day of `x`, in weeks. Days without rows are zero |
 | `correlation` | Pearson correlation of each pair of `fields`, over the rows that have both values |
@@ -290,6 +290,7 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
   - **File menu**: Renames, duplicates, or deletes the file. A path relative to its folder (`../reports/sales`) moves it. The version history moves with it.
   - Folders can be renamed but not deleted.
 - **Data**: Attached catalogs, namespaces, tables, views, and columns, read when they are opened. The search covers the names that have been read, including columns. Tables have actions to show their details, insert the name into the cell, and copy it.
+- **Narrow windows**: Below 760 points the sidebar and the panel on the right start closed and open over the notebook. A click beside them, *Escape*, or picking a file or table closes them. A window made wide again gets its sidebar back.
 
 ### Table details
 
