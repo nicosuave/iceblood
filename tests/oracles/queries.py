@@ -287,6 +287,18 @@ class Maker:
             if i: all[i - 1].setop = 'union all', x
         q.rows = sum(x.rows for x in all)
 
+    def told_apart(self, q):
+        """Makes `q` a UNION ALL of joins that deliver nothing but which of them a row is from."""
+        all = [q]
+        for _ in range(self.r.choice([1, 2])):
+            x = self.body(self.r.choice([0, 1]), 3000, joins=self.r.choice([1, 1, 2]))
+            if self.chance(.3): x.where = self.filter(x, 1)
+            all.append(x)
+        for i, x in enumerate(all):
+            x.items = [Lit('int', i)]
+            if i: all[i - 1].setop = 'union all', x
+        q.rows = sum(x.rows for x in all)
+
     def window(self, scope):
         r = self.r
         by = [self.gen.leaf(scope, self.kind(scope)) for _ in range(r.choice([0, 1, 1, 2]))]
@@ -332,6 +344,7 @@ class Maker:
         elif shape == 4: q.items = self.items(scope, r.choice([1, 2]), 1) + [self.window(scope) for _ in range(r.choice([1, 1, 2]))]
         elif shape == 5: q.items, q.distinct = self.items(scope, r.choice([1, 1, 2, 3]), 1), 'distinct '
         elif shape == 6 and self.chance(.3): self.beside(q)
+        elif shape == 6 and self.chance(.2): self.told_apart(q)
         elif shape == 6 and depth > 0:
             q.items = [self.gen.constant(self.kind(scope)) for _ in range(r.choice([1, 2]))] if self.chance(.2) else self.items(scope, r.choice([1, 2]), 1)
             q.setop = r.choice(['union', 'union all', 'union all', 'intersect', 'except', 'intersect all', 'except all']), self.query(0, most, [x.kind for x in q.items])
