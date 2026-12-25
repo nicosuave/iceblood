@@ -14,5 +14,17 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 
 [Getting started](https://github.com/nicosuave/iceblood/blob/main/docs/getting-started.md) · [Documentation](https://iceblood.org)
 
+**Upgrade if you use `ROLLUP`, `CUBE` or `GROUPING SETS` over a join.** With two or more keys from the joined table, groups could be merged or get the wrong keys, without an error. All earlier versions do this.
 
-**Upgrade if you write tables with 0.1.1.** `COPY`, `CREATE TABLE AS` and `INSERT` could write rows twice and lose others when they stored the result of a window with `lag`, `lead` or a moving frame that didn't fit in memory. 0.1.2 also fixes wrong results in joins, groupings, casts and window frames.
+0.1.3 is 0.1.2 with fixes only. These also gave wrong results:
+
+- Looking up a fraction among integers in a list or map: `list_contains([0, 1], 0.4)` was true. The same goes for a `DOUBLE` among `FLOAT` values.
+- Casts of JSON arrays to lists of small integer types, and of `TIMESTAMPTZ` and large `UBIGINT` values inside a `VARIANT`.
+- `TIMESTAMPTZ` minus an interval of months and hours at the end of a month.
+- Lists that mix `HUGEINT` with a smaller constant in `coalesce` or `CASE`.
+- Parquet files with several columns of one name, and dates and times in files written by Parquet.Net.
+- Negative zero and NaN inside lists, structs and maps of files.
+
+On a server with `--allow-writes`, abandoned transactions no longer keep others from starting.
+
+Coming from 0.1.1: `COPY`, `CREATE TABLE AS` and `INSERT` could also write rows twice and lose others there, when they stored the result of a window that didn't fit in memory.
