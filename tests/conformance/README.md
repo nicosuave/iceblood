@@ -12,6 +12,7 @@ python3 tests/conformance/vectors.py ./iceblood
 python3 tests/conformance/crafted.py ./iceblood
 python3 tests/conformance/writes.py ./iceblood
 python3 tests/conformance/foreign.py ./iceblood
+python3 tests/conformance/mixed.py ./iceblood 1 40
 ```
 
 | Script | What it checks |
@@ -24,10 +25,11 @@ python3 tests/conformance/foreign.py ./iceblood
 | `crafted.py` | Tables that the specification allows and no writer at hand makes: partition columns promoted, unknown transforms, position deletes with rows, projection of missing columns, files in another order than they claim, false counts, sizes, formats, offsets and summaries, ids that name nothing, equality deletes on reals, truncation at the least number, bounds of geometries |
 | `writes.py` | 29 tables that iceblood writes: types, partition transforms, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, compaction, evolution, tags, branches and upgrades. After each statement Spark, Trino, PyIceberg, DuckDB and iceblood read the table, and `spec.py` checks its files |
 | `foreign.py` | 67 tables that Spark, Trino, PyIceberg and Flink write, in Parquet, ORC and Avro, read by iceblood, then changed by it and read by all |
+| `mixed.py` | 16 tables that iceblood, Spark, Trino, PyIceberg and Flink change in random turns: `INSERT`, `DELETE`, `UPDATE`, `MERGE`, transactions, columns, defaults, partitions, compaction, expiry, rollback, branches and upgrades. All read the table after each step, and iceblood and Spark read old snapshots again. A seed, a number of steps and names pick a run |
 
-`writes.py` and `foreign.py` use Iceberg's REST catalog (`../spark/lab.py`), and DuckDB holds the expected rows. Without more arguments they run in up to four processes with 5 GB of memory each and take an hour or more;
+`writes.py`, `foreign.py` and `mixed.py` use Iceberg's REST catalog (`../spark/lab.py`), and DuckDB holds the expected rows. Without more arguments they run in up to four processes with 5 GB of memory each and take an hour or more;
 names or parts of them pick tables (`foreign.py ./iceblood flink_plain`). They fetch Spark, Trino and Flink once and need `pip install duckdb pyarrow pyiceberg fastavro backports.zstd pyspark`.
-`spec.py` checks metadata, manifest lists, manifests, Avro and Parquet field ids, bounds, counts, partition values, deletion vectors and row ids of a table, each under the name of the requirement. [SPEC.md](SPEC.md) lists the requirements of the specification, the test of each, and those without one.
+`history.py` checks each metadata file against the one before: ids that aren't used twice, promotions, defaults, sequence numbers, row ids and logs. `spec.py` checks metadata, manifest lists, manifests, Avro and Parquet field ids, bounds, counts, partition values, deletion vectors and row ids of a table, each under the name of the requirement. [SPEC.md](SPEC.md) lists the requirements of the specification, the test of each, and those without one.
 What a reader can't do (`can't`) is counted apart from what it gets right. `data.py` has the columns, rows, filters and orders, `tables.py` a table and its twin, `trino.py` and `flink.py` start those.
 
 Each ends with totals and exits with 1 if anything is wrong. `duckdb_iceberg.py` still does: what remains is listed by name, some of it metadata that DuckDB refuses and Iceberg Java or iceblood
