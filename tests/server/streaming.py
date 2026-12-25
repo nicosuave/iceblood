@@ -93,6 +93,13 @@ try:
     few, sent_early = fetch('select k from s.lineitem where k < 1000')
     assert few.num_rows == 1000 and not sent_early
 
+    # A chain of shared queries, each read twice by the next, is looked at once.
+    for step in ('select a.x from c{0} a join c{0} b on a.x = b.x', 'select x from c{0} where x > 1 union all select x from c{0} where x > 2'):
+        chain = ', '.join(['c0 as (select k as x from s.lineitem where k < 2)'] + [f'c{i + 1} as ({step.format(i)})' for i in range(40)])
+        t = time.perf_counter()
+        fetch(f'with {chain} select x from c40')
+        assert time.perf_counter() - t < 10, (step, time.perf_counter() - t)
+
     # One query at a time: a reader that stops for a while must not keep the only turn.
     slow = Reader('select * from s.lineitem')
     first = slow.batches.read_next_batch()
