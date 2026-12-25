@@ -91,8 +91,12 @@ def database():
         if R.random() < 0.3: notes.append(f"COMMENT ON TABLE {at} IS {R.choice(TEXTS[:1] + TEXTS[6:10])}")
         if R.random() < 0.3: notes.append(f"COMMENT ON COLUMN {at}.{quoted(cols[0][0])} IS {R.choice(TEXTS[:1] + TEXTS[6:10])}")
     if R.random() < 0.4:
-        make.append('CREATE MACRO twice(x, y := 2) AS x * y')
-        ask.append('SELECT twice(4) AS a, twice(4, y := 5) AS b')
+        at = placed(R.choice(spaces), 'twice')
+        make.append(f'CREATE MACRO {at}(x, y := 2) AS x * y')
+        ask.append(f'SELECT {at}(4) AS a, {at}(4, y := 5) AS b')
+        if R.random() < 0.5:
+            notes.append(f"COMMENT ON MACRO {at} IS {R.choice(TEXTS[6:10])}")
+            ask.append("SELECT comment FROM duckdb_functions() WHERE function_name = 'twice'")
     if R.random() < 0.3:
         make.append('CREATE MACRO firsts(n) AS TABLE SELECT i FROM range(n) t(i)')
         ask.append('SELECT i FROM firsts(3) ORDER BY i')

@@ -47,7 +47,7 @@ class Iceblood:
     def run(self, sql):
         """(types, columns of texts) or None for a statement without a result."""
         # The root of a directory of tables has no name, and DuckDB's tests call it main.
-        sql = re.sub(r"\b(?:memory\.)?main\.(?=[\w\"])", "", sql)
+        sql = re.sub(r"(?<!system\.)\b(?:memory\.)?main\.(?=[\w\"])", "", sql)
         engine = self.connection._engine
         late = []
 

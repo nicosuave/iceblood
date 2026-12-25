@@ -10,6 +10,7 @@ export -f one
 xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
 server/descriptor_table.py
+server/crashed.py
 sql-compare/words.py
 sql-compare/fuzz.py 1 600
 security/places.py
@@ -151,6 +152,8 @@ writes/dml_random.py 2 350
 writes/writers_race.py 20
 writes/writers_random.py 1
 writes/writers_random.py 2
+writes/turns_random.py 1 400
+writes/turns_random.py 5 400
 remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150

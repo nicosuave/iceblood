@@ -2,7 +2,7 @@
 # DuckDB. Counts the queries whose plan compared the text once the number had found the row.
 import sys,random,subprocess,duckdb,csv,io,tempfile
 from concurrent.futures import ThreadPoolExecutor
-B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); D=tempfile.TemporaryDirectory(); F=[]
+B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); C=R.choice; c=duckdb.connect(); D=tempfile.TemporaryDirectory(); F=[]
 # Numbers that repeat for some rows, texts that agree for most, differ for some and are null for some.
 for n,(rows,off,twice) in enumerate([(90000,0,1),(90000,7,.95),(120000,-20,1),(3000,0,1)]):
     F.append(f'{D.name}/r{n}.parquet')
@@ -26,6 +26,8 @@ def gen():
     if s==4 and not one: return cte+f"select count(*), sum(b.m), min(d.u) {f} join '{F[3]}' d on d.id=b.id and d.u{R.choice(['=','<>'])}b.u where {w}"
     if s==5 and not one: return cte+f"select count(*), count(*) filter (where a.u=b.u), sum((b.u<>a.p)::int) {f} where {w}"
     n='' if R.random()<.5 else 'not '
+    # Whether a row with the same number and another text exists.
+    if R.random()<.6: on=[C(['a.id=b.id','a.id//2=b.id//2','a.id//30=b.id//30']),C(['a.u<>b.u','not a.u=b.u','b.p<>a.p','b.u<>a.u','a.p<>b.u'])]
     return cte+f"select count(*), sum(a.m), min(a.u) from {x} a where {w} and {n}exists (from {y} b where {' and '.join(on)})"
 def norm(v):
     if v is None or v in ('NULL',''): return 'NULL'

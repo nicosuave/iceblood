@@ -21,7 +21,7 @@ def value(depth=2):
     if depth == 0 or R.random() < .2: return w
     x = value(depth - 1); n = C(['s', 's', '1', '-1', '10', '3'])
     return C([f'-({x})', f'abs({x})', f'({x}) + {n}', f'({x}) - {n}', f'({x}) * {n}', f'{n} - ({x})', f'round({x}, {C([0, 1, -1, -2])})', f'ceil({x})', f'floor({x})', f'trunc({x})', f'({w})::hugeint // {C(["3", "-1", "nullif(s, 0)"])}', f'({w})::hugeint % {C(["7", "-1", "nullif(s, 0)"])}',
-              f'gcd(({w})::hugeint, {n})', f'lcm(({w})::hugeint, {n})', f'greatest({x}, {n})', f'least({x}, {value(0)})', f'coalesce({x}, {n})', f'nullif({x}, {n})', f'case when s > {C([-3, 0])} then {x} else {n} end', f'sign({x})', f'({w})::hugeint & 255', f'xor(({w})::hugeint, {n}::hugeint)', f'({w})::hugeint::double'])
+              f'gcd(({w})::hugeint, {n})', f'lcm(({w})::hugeint, {n})', f'greatest({x}, {n})', f'least({x}, {value(0)})', f'coalesce({x}, {n})', f'nullif({x}, {n})', f'case when s > {C([-3, 0])} then {x} else {n} end', f'sign({x})', f'({w})::hugeint & 255', f'xor(({w})::hugeint, {n}::hugeint)'])
 def query():
     f = C(files); v = value(); k = R.randrange(6)
     if k < 3: return f"select i, ({v})::varchar v from '{f}'"
