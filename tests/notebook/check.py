@@ -1,8 +1,10 @@
-"""`iceblood notebook --engine`, spoken to as the notebook's window does: a line of JSON for each message.
+"""`iceblood notebook --engine`, spoken to as the notebook's window does: a line of JSON for each message, answered with JSON and
+Arrow.
 
     python tests/notebook/check.py ICEBLOOD
 """
 import json, os, subprocess, sys, tempfile, time
+import ipc
 
 BIN = os.path.abspath(sys.argv[1])
 SLOW = "select count(*) from range(200000) a, range(200000) b where a.range * b.range % 7 = 3"
@@ -10,30 +12,105 @@ SLOW = "select count(*) from range(200000) a, range(200000) b where a.range * b.
 
 class Engine:
     def __init__(self, folder):
-        self.p = subprocess.Popen([BIN, "notebook", "--engine", "--no-init", "--folder", folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.p = subprocess.Popen([BIN, "notebook", "--engine", "--no-init", "--folder", folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.ready = self.hear("Ready")
 
     def say(self, kind, **fields):
-        self.p.stdin.write(json.dumps({kind: fields}) + "\n")
+        self.p.stdin.write((json.dumps({kind: fields}) + "\n").encode())
         self.p.stdin.flush()
 
-    def hear(self, kind):
-        reply = json.loads(self.p.stdout.readline())
+    def message(self):
+        text, rows = map(int, self.p.stdout.readline().split())
+        return json.loads(self.p.stdout.read(text)), self.p.stdout.read(rows)
+
+    def hear_with(self, kind):
+        """The next message, which has to be a `kind`, and what comes with it."""
+        reply, rows = self.message()
         while "Going" in reply:
             assert 0 < reply["Going"]["ppm"] <= 1_000_000, reply
-            reply = json.loads(self.p.stdout.readline())
+            reply, rows = self.message()
         assert list(reply) == [kind], reply
-        return reply[kind]
+        return reply[kind], rows
+
+    def hear(self, kind): return self.hear_with(kind)[0]
 
     def run(self, text, want="Done"):
         self.say("Run", id=7, text=text)
-        reply = self.hear(want)
+        reply, rows = self.hear_with(want)
         assert reply["id"] == 7, reply
-        return reply["table"] if want == "Done" else reply
+        return filled(reply["table"], rows) if want == "Done" else reply
+
+    def block(self, result, view, row, column=0):
+        """The columns of a block of a result that the engine keeps."""
+        span = dict(result=result, view_id=view, row=row, column=column)
+        self.say("Rows", spans=[span])
+        reply, rows = self.hear_with("Rows")
+        same((reply["span"], reply["what"]), (span, ""))
+        return ipc.columns(rows)
+
+    def arrange(self, result, view, instead=0, filter="", order=""):
+        self.say("Arrange", result=result, view_id=view, instead=instead, filter=filter, order=order)
+        return self.hear("Arranged")
+
+
+def filled(table, rows):
+    table["cells"] = [v for row in zip(*ipc.columns(rows)) for v in row] if rows else []
+    return table
 
 
 def same(got, want):
     assert got == want, f"\n--- got\n{got}\n--- want\n{want}"
+
+
+def large(e):
+    """What the window asks of a result that it has the first rows of only."""
+    n = 300_000
+    t = e.run(f"select range as r, range * 7919 % 100003 as k, 'n' || range % 1000 as s, case when range % 3 = 0 then null else range / 4 end as x from range({n})")
+    big = t["result"]
+    same(t["rows"], n)
+    # Any rows, and those at the end.
+    b = e.block(big, 0, 299_520)
+    same([len(b), len(b[0]), b[0][0], b[0][-1], b[3][:2]], [4, 480, "299520", "299999", [None, "74880.25"]])
+    # Sorted and filtered ones, with equal ones in their order, and nulls last.
+    order = sorted(range(n), key=lambda r: (-(r * 7919 % 100003), r))
+    a = e.arrange(big, 1, order="c1 desc nulls last")
+    same((a["view_id"], a["rows"], a["what"]), (1, n, ""))
+    same(e.block(big, 1, 512 * 200)[0], [str(r) for r in order[512 * 200:512 * 201]])
+    some = [r for r in range(n) if r % 1000 == 77]
+    same(e.arrange(big, 2, 1, "c2 = 'n77'", "c1 nulls last")["rows"], len(some))
+    same(e.block(big, 2, 0)[0], [str(r) for r in sorted(some, key=lambda r: r * 7919 % 100003)])
+    # Long ones aren't taken for stopped.
+    e.run("select range as r from range(3000000)")
+    same(e.arrange(big, 3, 2, "contains(lower(cast(c0 as varchar) || c2), '99n99') and regexp_matches(c2, 'n(9|8)+$')", "c2, c1")["what"], "")
+    same(e.arrange(big, 2, 3, "c2 = 'n77'", "c1 nulls last")["rows"], len(some))
+    # The first view is gone with that. A condition that can't be is said so, and leaves the last view.
+    e.say("Rows", spans=[dict(result=big, view_id=1, row=0, column=0)])
+    assert e.hear("Rows")["what"]
+    assert e.arrange(big, 3, 2, "nope = 1")["what"]
+    same(len(e.block(big, 2, 0)[0]), len(some))
+    # Queries about all of it, whole values, and text for the clipboard.
+    e.say("Query", id=5, result=big, text="select count(*), sum(c0), count(c3) from result")
+    q, rows = e.hear_with("Queried")
+    same((q["id"], q["what"], filled(q["table"], rows)["cells"]), (5, "", [str(n), str(n * (n - 1) // 2), "200000"]))
+    e.say("Value", id=6, result=big, view_id=0, row=4, column=3)
+    same(e.hear("Value"), {"id": 6, "value": "1.0"})
+    e.say("Text", id=7, result=big, view_id=0, row=1000, rows=1500, columns=[0, 2], names=True)
+    q, rows = e.hear_with("Text")
+    lines = rows.decode().split("\n")
+    same((q["what"], len(lines), lines[:2], lines[-1]), ("", 1501, ["r\ts", "1000\tn0"], "2499\tn499"))
+    # Blocks come while a query runs, and long values are cut in them.
+    long = e.run("select repeat('é', 1000) as s from range(20000)")["result"]
+    e.say("Run", id=8, text=SLOW)
+    time.sleep(0.3)
+    same(e.block(long, 0, 10240)[0][0], "é" * 256 + "…")
+    e.say("Stop", id=8)
+    assert "interrupted" in e.hear("Failed")["what"]
+    # What the window forgets is gone.
+    e.say("Forget", results=[big, long])
+    e.say("Value", id=9, result=big, view_id=0, row=0, column=0)
+    same(e.hear("Value")["value"], None)
+    e.say("Rows", spans=[dict(result=big, view_id=0, row=0, column=0)])
+    assert e.hear("Rows")["what"]
 
 
 def main():
@@ -52,6 +129,8 @@ def main():
         # The first 10,000 rows, and the number of all.
         t = e.run("select range as r from range(25000)")
         same((t["rows"], len(t["cells"]), t["cells"][-1]), (25000, 10000, "9999"))
+        same(t["result"] > 0, True)
+        large(e)
         # The app view filters a result from the outside, and its rows keep their order.
         by, place = "((range * 7919) % 100003)", '"row\'s place"'
         want = [str(r) for r in sorted(range(100000), key=lambda r: r * 7919 % 100003) if r >= 50000][:10000]
