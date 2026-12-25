@@ -18,6 +18,8 @@ Other clients take the same command in their configuration:
 {"mcpServers": {"iceblood": {"command": "iceblood", "args": ["mcp", "--notebooks", "/home/me/notebooks"]}}}
 ```
 
+The [notebook window](notebook.md#ai-clients) shows both for its own folder and tables, ready to copy.
+
 To share one server and its caches between clients, connect them to `iceblood serve`:
 
 ```sh

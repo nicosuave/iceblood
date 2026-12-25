@@ -370,6 +370,10 @@ The settings apply to all notebooks and are kept in `~/.iceblood/notebook.settin
 | `code_size` | `13` | Size of code in points: 11, 12, 13, 14, 16, or 18 |
 | `zoom` | `100` | Percent, 80 to 160 |
 
+## AI clients
+
+*Connect an AI client* in the settings and the command palette (Ctrl-K) shows the command that adds iceblood to Claude Code, and the same as JSON for other clients of the Model Context Protocol. It has the `--folder`, `--init`, `--no-init`, and `--namespace` of the window and the folder of its notebooks. The client starts `iceblood mcp` itself, apart from the window: it reads saved files, not temporary tables or what was attached in a cell. Tables are read-only unless you add `--allow-writes`. See [MCP server](mcp.md).
+
 ## Process model
 
 The window starts `iceblood notebook --engine` and exchanges JSON lines with it over standard input and output, so no port is opened. If the engine process ends, unsaved text stays in the window and a new engine starts; session state is lost.
