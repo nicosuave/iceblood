@@ -269,18 +269,21 @@ class Check:
         at = {int((f.metadata or {}).get(b'PARQUET:field_id', (f.metadata or {}).get(b'iceberg.id', b'-1'))): f.name for f in a.schema}
         if not all(f['source-id'] in at for f in by): return
         cols = [a[at[f['source-id']]].to_pylist() for f in by]
-        def key(f, x):
-            # NaN comes after all other numbers, and both zeros are one here: engines don't agree on their order.
-            v = None if x is None else (x != x, 0 if x != x else x) if isinstance(x, float) else x.encode() if isinstance(x, str) else x
+        # Trino 484 puts NaN before all other numbers, the specification after them. Only files of other engines may do so.
+        others = kind == 'parquet' and not (pq.ParquetFile(path).metadata.created_by or '').startswith('iceblood')
+        def key(f, x, last=True):
+            # Both zeros are one here: engines don't agree on their order.
+            v = None if x is None else ((x != x) == last, 0 if x != x else x) if isinstance(x, float) else x.encode() if isinstance(x, str) else x
             return v
-        def after(x, y):
+        def after(x, y, last=True):
             for f, p, q in zip(by, x, y):
-                p, q = key(f, p), key(f, q)
+                p, q = key(f, p, last), key(f, q, last)
                 if p == q: continue
                 if p is None or q is None: return (p is None) == (f['null-order'] == 'nulls-first')
                 return (p < q) == (f['direction'] == 'asc')
             return True
         rs = list(zip(*cols)); wrong = next((i for i in range(1, len(rs)) if not after(rs[i - 1], rs[i])), None)
+        if wrong is not None and others and all(after(x, y, False) for x, y in zip(rs, rs[1:])): s.made['file.nan-first'] += 1; return
         s.ok('file.rows-in-order', wrong is None, (path, by, wrong, rs[max(0, (wrong or 0) - 1):(wrong or 0) + 1]))
 
     def v3_from(s): return min((x['sequence-number'] for x in s.snaps.values() if 'first-row-id' in x), default=1 << 62)

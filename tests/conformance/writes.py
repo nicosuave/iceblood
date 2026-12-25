@@ -49,7 +49,9 @@ def life(t):
     t.do('tag', *call('alter table {t} create tag kept')); t.do('branch', *call('alter table {t} create branch side')); t.do('insert into the branch', *call('insert into {t}.branch_side (k) values (999)')); t.do('delete in the branch', *call('delete from {t}.branch_side where k % 2 = 0'))
     t.do('compaction of manifests', *call(f"call system.rewrite_manifests('{{t}}')")); t.do('compaction of deletes', *call(f"call system.rewrite_position_delete_files(table => '{{t}}', options => map('rewrite-all', 'true'))"))
     t.do('compaction', *call(f"call system.rewrite_data_files(table => '{{t}}', options => map('rewrite-all', 'true'))")); t.do('delete after compaction', 'delete from {t} where k % 17 = 1')
-    t.do('sorted compaction', *call(f"call system.rewrite_data_files(table => '{{t}}', strategy => 'sort', sort_order => 'k desc', options => map('rewrite-all', 'true'))"))
+    # Files say that they are sorted only if it is by the table's own order.
+    own = '' if t.order else ", sort_order => 'k desc'"
+    t.do('sorted compaction', *call(f"call system.rewrite_data_files(table => '{{t}}', strategy => 'sort'{own}, options => map('rewrite-all', 'true'))"))
     t.do('statistics', *call(f"call system.compute_table_stats('{{t}}')")); t.do('partition statistics', *call(f"call system.compute_partition_stats('{{t}}')"))
     t.do('fast forward', *call("alter table {t} drop branch side"))
     t.do('expiry', *call(f"call system.expire_snapshots(table => '{{t}}', older_than => timestamp '2100-01-01', retain_last => 1)"))
