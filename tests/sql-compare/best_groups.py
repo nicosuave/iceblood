@@ -27,7 +27,8 @@ AGGS = ['count(*)', 'count(*)', 'count(h)', 'sum(v)', 'sum(h)', 'sum(w)', 'max(v
 def plain(v):
     if v is None or v in ('', 'NULL'): return 'NULL'
     v = str(v)
-    return ('%.7g' % float(v) if '.' in v or 'e' in v else v) if re.fullmatch(r'-?\d+(\.\d+)?(e[-+]?\d+)?', v) else v
+    # The nudge has -0.33561375 and what lies a rounding error beside it end in the same digit.
+    return ('%.7g' % (float(v) * (1 + 1e-11)) if '.' in v or 'e' in v else v) if re.fullmatch(r'-?\d+(\.\d+)?(e[-+]?\d+)?', v) else v
 
 
 asked = []

@@ -8,12 +8,12 @@ This guide walks through installing iceblood, connecting to an Iceberg REST cata
 ## Install
 
 ```sh
-brew install nicosuave/tap/iceblood   # macOS 15+ (Apple Silicon), Linux
-pip install iceblood                  # Python package and the iceblood command
-npm install iceblood                  # Node.js package, npx iceblood
+brew install nicosuave/tap/iceblood
+pip install iceblood
+npm install iceblood
 ```
 
-Each contains the engine. [Python](python.md#installation) and [Node.js](node.md#installation) list what the packages require. Without a package manager, or with the system's:
+Homebrew covers macOS 15+ on Apple Silicon and Linux. The [Python](python.md#installation) and [Node.js](node.md#installation) packages contain the engine; `pip` also installs the `iceblood` command, and `npx iceblood` runs it. Without a package manager, or with the system's:
 
 | System | Command |
 |---|---|
@@ -43,7 +43,7 @@ sh install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/nicosuave/iceblood && cd iceblood
-blood pkg fetch    # dependencies pinned in package.lock
+blood pkg fetch
 pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
 ```
 

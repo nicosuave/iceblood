@@ -81,7 +81,7 @@ Linking needs `wasm-ld` (tested with LLVM 18). `index.html` is a demo page that 
 To pack the npm package from that module:
 
 ```sh
-node wasm/build.mjs                    # writes dist/iceblood-wasm-<version>.tgz
+node wasm/build.mjs
 npm install dist/iceblood-wasm-*.tgz
 ```
 
