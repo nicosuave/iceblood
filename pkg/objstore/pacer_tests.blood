@@ -1,0 +1,161 @@
+/// The rate of requests under a store's limit. See [[Pacer]].
+namespace objstore
+
+test "a few refusals among many answers pace nothing" {
+    let p = Pacer {}
+    let now: u64 = 1_000_000_000
+    for k in 0..100 {
+        now += 10_000_000
+        pace_tally(mut p, now, 15, if k % 2 == 0 { 1 } else { 0 })
+        assert p.rate == 0 && pace_take(mut p, now, 50) == 50
+    }
+}
+
+test "many refusals set the rate to what got through, and calm lifts it" {
+    let p = Pacer {}
+    let now: u64 = 1_000_000_000
+    pace_tally(mut p, now, 0, 10)
+    now += 100_000_000
+    pace_tally(mut p, now, 20, 30)
+    // 20 answers in a tenth of a second.
+    assert p.rate == 200_000
+    assert pace_take(mut p, now, 5) == 0
+    // A twentieth of a second's worth is the most that is saved up.
+    now += 1_000_000_000
+    assert pace_take(mut p, now, 50) == 10
+    // One token every 5 ms, however often it is asked for.
+    let n: u64 = 0
+    for _ in 0..1_000 {
+        now += 100_000
+        n += pace_take(mut p, now, 1)
+    }
+    assert n >= 19 && n <= 20
+    // Everything is refused: the rate falls, but not to nothing.
+    for _ in 0..50 {
+        now += 100_000_000
+        pace_tally(mut p, now, 0, 5)
+    }
+    assert p.rate == LEAST_RATE
+    for _ in 0..8 {
+        now += 100_000_000
+        pace_tally(mut p, now, 5, 0)
+    }
+    assert p.rate == 0
+}
+
+/// A store that answers `max_rps` reads a second and refuses the rest.
+priv struct ThrottledStore {
+    priv door: i32,
+    priv peers: Vec<Peer>,
+    priv max_rps: u64,
+    priv burst_m: u64,
+    priv tokens_m: u64,
+    priv last_ns: u64,
+    priv latency_ns: u64,
+    priv ok: u64 = 0,
+    priv refused: u64 = 0,
+    priv ready_at: Vec<u64>,
+}
+
+priv fn open_throttled(max_rps: u64, latency_ns: u64) -> ThrottledStore needs { std.sim.NetCtrl, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let burst_m: u64 = std.num.max(max_rps / 10, 2) * 1_000
+    ThrottledStore {
+        door: std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions { backlog: 128 })?,
+        peers: [], max_rps: max_rps, burst_m: burst_m, tokens_m: burst_m, last_ns: std.sim.ClockCtrl.peek_ns(),
+        latency_ns: latency_ns, ready_at: [],
+    }
+}
+
+priv fn throttled_admit(mut s: ThrottledStore, now: u64) -> bool {
+    if now > s.last_ns {
+        let dt_us: u64 = std.num.min((now - s.last_ns) / 1_000, 10_000_000)
+        let add_m: u64 = dt_us * s.max_rps / 1_000
+        if add_m > 0 {
+            s.tokens_m = std.num.min(s.tokens_m + add_m, s.burst_m)
+            s.last_ns = now
+        }
+    }
+    if s.tokens_m < 1_000 { return false }
+    s.tokens_m -= 1_000
+    true
+}
+
+priv fn throttled_turn(mut s: ThrottledStore) needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let now: u64 = std.sim.ClockCtrl.peek_ns()
+    while (try std.sim.NetCtrl.accept(s.door, true, now, false)) is .Ok(fd) {
+        s.peers.push(Peer { fd: fd, got: [], out: [], end: NEVER, closes: false, sent: 0 })
+        s.ready_at.push(0)
+    }
+    let i: u64 = 0
+    while i < s.peers.len() {
+        let alive: bool = true
+        loop {
+            match (try std.sim.NetCtrl.recv_chunk(s.peers[i].fd, 65536, now, std.sim.NetDecision {})) {
+                .Ok(b) => {
+                    if b.len() == 0 { alive = false; break }
+                    s.peers[i].got.append_copy(b)
+                }
+                .Err(e) => { if e.kind is .WouldBlock { break } else { alive = false; break } }
+            }
+        }
+        if alive {
+            let text: str = std.bytes.to_str(s.peers[i].got) ?? ""
+            if text.ends_with("\r\n\r\n") {
+                s.peers[i].got.clear()
+                let head: [u8] = std.bytes.of_str(text)
+                let (from, to): (u64, u64) = asked_range(header_value(head, "range") ?? "")
+                if throttled_admit(mut s, now) {
+                    s.ok += 1
+                    let body: Vec<u8> = [byte_of(0, k) for k in from..to]
+                    let h: str = "HTTP/1.1 206 Partial Content\r\nContent-Length: ${body.len()}\r\nContent-Range: bytes $from-${to - 1}/10000000\r\nETag: \"v0\"\r\n\r\n"
+                    let out: Vec<u8> = std.bytes.of_str(h)
+                    out.append_copy(body)
+                    s.peers[i].out = move out
+                } else {
+                    s.refused += 1
+                    s.peers[i].out = std.bytes.of_str("HTTP/1.1 503 Slow Down\r\nContent-Length: 0\r\n\r\n")
+                }
+                s.peers[i].sent = 0
+                s.ready_at[i] = now + s.latency_ns
+            }
+            if s.peers[i].sent < s.peers[i].out.len() && now >= s.ready_at[i] {
+                let p: view Peer = s.peers[i]
+                let n: u64 = std.sim.NetCtrl.send_chunk(p.fd, p.out[p.sent..p.out.len()].to_vec(), now, std.sim.NetDecision {}) ?? 0
+                s.peers[i].sent += n
+            }
+        }
+        if alive {
+            i += 1
+        } else {
+            std.sim.NetCtrl.close(s.peers[i].fd, now) ?? ()
+            let last: u64 = s.peers.len() - 1
+            s.peers[i] = s.peers[last].clone()
+            s.ready_at[i] = s.ready_at[last]
+            s.peers.truncate(last)
+            s.ready_at.truncate(last)
+        }
+    }
+}
+
+test "reads go out at the rate that a store allows" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(7), 16)?
+        defer (move l).close()
+        let s: ThrottledStore = open_throttled(200, 20_000_000)?
+        let from: u64 = std.sys.Clock.now()
+        for k in 0..400 { l.submit(k, PLACE, one_read(4096))? }
+        let done: u64 = 0
+        for _ in 0..200_000 {
+            throttled_turn(mut s)
+            if l.next(2)? is .Some(f) {
+                assert f.status == 0 && f.bytes.len() == 4096 && holds(f.bytes, 1000, 0)
+                done += 1
+                if done == 400 { break }
+            }
+        }
+        assert done == 400 && s.ok == 400
+        // 400 reads at 200 a second take two seconds.
+        assert std.sys.Clock.now() - from < 3_000_000_000
+        assert s.refused < 200
+    }
+}
