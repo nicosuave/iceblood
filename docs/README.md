@@ -1,12 +1,12 @@
 # Documentation
 
-Start with [Getting started](getting-started.md) to build iceblood and run your first queries.
+Start with [Getting started](getting-started.md) to install iceblood and run your first queries.
 
 ## Start
 
 | Page | Description |
 |---|---|
-| [Getting started](getting-started.md) | Build instructions, catalog setup (`init.sql` and env vars), standalone Parquet, and `--folder` mode |
+| [Getting started](getting-started.md) | Packages, build instructions, catalog setup (`init.sql` and env vars), standalone Parquet, and `--folder` mode |
 | [Storage and catalogs](storage.md) | `init.sql`, `ATTACH`, examples for Polaris, Lakekeeper, Glue, S3 Tables, R2, Unity Catalog, and BigLake, connection checks, and cloud credentials |
 
 ## Interfaces

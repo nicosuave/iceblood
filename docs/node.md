@@ -13,14 +13,25 @@ To run the engine in a web page instead, use the [`iceblood-wasm` package](webas
 
 ## Installation
 
-There is no release on npm yet. Pack the client and the engine for your system from a [source build](getting-started.md#build-from-source):
-
 ```sh
-node node/build.mjs ./iceblood      # writes dist/iceblood-0.1.0.tgz and, for example, dist/iceblood-linux-x64-0.1.0.tgz
-npm install dist/iceblood-*.tgz
+npm install iceblood
 ```
 
-The package requires Node.js 20.19 or later, and depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow). It is an ES module, which CommonJS can `require`. The engine is a prebuilt program for Linux (x86-64 and ARM64, glibc), macOS (Apple Silicon), or Windows (x86-64), without a native addon or an install script. `npx iceblood` runs the [`iceblood` command](cli.md).
+The package requires Node.js 20.19 or later, and depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow). It is an ES module, which CommonJS can `require`. The engine is a prebuilt program, without a native addon or an install script. `npx iceblood` runs the [`iceblood` command](cli.md).
+
+| Platform | Requirements |
+| --- | --- |
+| Linux x86-64 | glibc 2.34 or later, a CPU with AVX2 |
+| Linux ARM64 | glibc 2.34 or later |
+| macOS | Apple Silicon, macOS 15 or later |
+| Windows x86-64 | a CPU with AVX2 |
+
+To install from a [source build](getting-started.md#build-from-source) instead, pack the client and the engine for your system:
+
+```sh
+node node/build.mjs ./iceblood      # writes dist/iceblood-0.1.1.tgz and, for example, dist/iceblood-linux-x64-0.1.1.tgz
+npm install dist/iceblood-*.tgz
+```
 
 To work on the package itself, run `npm install` in `node/` and set `ICEBLOOD_BINARY` to the engine.
 
