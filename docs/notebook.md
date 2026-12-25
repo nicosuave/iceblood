@@ -91,6 +91,7 @@ Charts and pivot tables are computed from the first 10,000 rows, up to 8 MiB. Th
 - **Progress**: A running cell shows its elapsed time and the share of row groups scanned, estimated as in the [shell](shell.md).
 - **Export**: *Export chart* in the cell menu writes the chart as SVG, in light colors. *Export result* writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
 - **Number format**: Chosen per column from its first 1,000 values, and used in tables, chart tooltips and number tiles. Decimals that are zero in every row are omitted. Otherwise all values have the same number of decimals: at most two, more if the median is below 0.1, and always two for a `DECIMAL` with scale 2. A value that would round to zero shows its first two significant digits. Thousands have separators, except in columns whose name ends in a word such as `id`, `key`, `code` or `zip`, and in years. Copies and exports keep the full value.
+- **Format menu**: *Format…* in the menu of a numeric column sets it to plain, number, compact, percent (a fraction times 100), or currency. The cell stores it as `-- table { formats: { "fare": "$,.2f" } }`, which takes any format that [`yFormat`](#chart-options) does. A chart of that column uses it unless it sets `yFormat`.
 
 | Column type | Filter operators |
 |---|---|
