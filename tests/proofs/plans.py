@@ -10,6 +10,7 @@ proves with Z3 for every row, whatever its values:
 2. The optimized plan, which is what the scan applies and what a filter then checks, keeps the same rows and fails for none that
    the bound condition doesn't fail for.
 3. No row that it keeps is outside of what the scan skips files, row groups and pages by.
+4. A condition in which a column was replaced by a constant and worked out is what it was for rows with that value.
 
 Integers, dates, timestamps and decimals are unbounded integers with the limits of their types, doubles are numbered in the
 order in which SQL sorts them, texts are places in an order. NULL is a value of its own.
@@ -413,16 +414,23 @@ def value(x, rank, names):
 
 # ---- what is proved
 
+# What `zz_folds` in the driver replaces, by number.
+FIXED = [('i', 5), ('i', None), ('b', True), ('b', None), ('d', NAN_KEY), ('d', key_of(1.5))]
+
+
 class Plan:
     """A line of the driver's output."""
     def __init__(s, line):
-        s.bound, s.rest, s.applied, s.skips, s.none = [], [], [], [], False
+        s.bound, s.rest, s.applied, s.skips, s.folds, s.none = [], [], [], [], [], False
         for part in line.split('|'):
             what, _, said = part.partition(' ')
             if what == 'names':
                 s.names = dict((int(k), v) for k, v in (x.split('=') for x in said.split(',')))
             elif what in ('bound', 'rest'):
                 getattr(s, what).append(X(iter(said.split(' '))))
+            elif what == 'fold':
+                at, k, *words = said.split(' ')
+                s.folds.append((int(at), int(k), X(iter(words))))
             elif what in ('range', 'members', 'oneof'):
                 s.applied.append((what, said.split(' ')))
             elif what == 'other':
@@ -431,7 +439,7 @@ class Plan:
                 s.skips.append((what, said.split(' ')))
 
     def texts(s):
-        for e in s.bound + s.rest:
+        for e in s.bound + s.rest + [x for *_, x in s.folds]:
             yield from e.texts()
         for what, w in s.applied + s.skips:
             if what == 'oneof':
@@ -488,6 +496,11 @@ def questions(cond, line):
     fine = z3.Not(bound.err)
     yield 'the optimized filter fails', z3.And(fine, scan, rest.err)
     yield 'the optimized filter differs', z3.And(fine, true(bound) != kept)
+    for at, k, e in p.folds:
+        name, v = FIXED[k]
+        x, a, z = COLUMN[name], value(p.bound[at], rank, p.names), value(e, rank, p.names)
+        there = x.null if v is None else z3.And(z3.Not(x.null), x.v == v)
+        yield 'working out constants changes a condition', z3.And(there, z3.Not(a.err), z3.Or(z.err, a.null != z.null, z3.And(z3.Not(a.null), a.v != z.v)))
     for what, w in p.skips:
         if what == 'either':
             ok = in_ranges(w[0], p.names)

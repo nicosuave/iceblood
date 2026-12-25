@@ -45,7 +45,7 @@ This is translation validation: it proves the results of the planner right, not 
 all comparisons of each type and random combinations of them. `plans/driver.blood` runs the engine's binder, optimizer and `draft_scan` on each
 and prints the bound filter, what the scan takes over, what it skips files and row groups by, and the filter that is left. `plans.py` has its own semantics of SQL
 conditions and proves for every row: the bound filter means what SQL says, scan and remaining filter together keep the same rows and add
-no error, and no row that they keep is skipped.
+no error, no row that they keep is skipped, and a condition stays the same when a column is replaced by its value and folded.
 
 Rows are unbounded integers within the limits of their types, doubles by their place in SQL's order, texts by their place in any order that
 has the constants of the condition. A false claim comes with a row, which `--iceblood BINARY` runs as a query. Expressions that the script

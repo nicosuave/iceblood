@@ -88,7 +88,8 @@ Translation validation: `plans.py` proves the planner's output right for each of
 
 1. the bound filter means what the SQL text says and fails only where SQL does,
 2. what the scan applies together with what remains keeps the same rows and adds no error,
-3. no row that is kept is outside of what files, row groups and pages are skipped by.
+3. no row that is kept is outside of what files, row groups and pages are skipped by,
+4. constant folding after a column is replaced by a constant, as parameters and joins do, gives what the condition gave for rows with that value.
 
 | Rule (`pkg/engine`) | Status | Domain |
 |---|---|---|
