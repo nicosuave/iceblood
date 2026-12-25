@@ -16,7 +16,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
 | Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `duckdb_functions()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
-| Import / export | `COPY ... TO`, `COPY ... FROM` |
+| Import / export | `COPY ... TO`, `COPY ... FROM`, [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | [Maintenance](maintenance.md) | `CALL system.<procedure>(...)` |
 | Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
@@ -44,7 +44,8 @@ EXECUTE recent(region := 'eu');
 
 - **Lifetime**: Everything lasts until the session ends. Put statements into [`init.sql`](storage.md#configuring-catalogs-with-initsql-and-attach) to have them in every session. `SET VARIABLE` there takes a constant, not a query.
 - **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views. Sequences are not available there, since every request starts from the same session.
-- **Macros**: Overloading by arity (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. Column references in arguments always resolve in the calling query.
+- **Macros**: Overloading by arity (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. Column references in arguments always resolve in the calling query. A macro with one aggregate can be called with `OVER (...)`. A scalar and a table macro may share a name: `DROP MACRO` drops the scalar one first, `DROP MACRO TABLE` the table one.
+- **Variables**: `$name` outside `PREPARE` reads the variable `name` and fails if it isn't set, where `getvariable('name')` gives `NULL`. `EXECUTE` takes named parameters without a value from the variables of the same names.
 - **Temporary tables**: Support everything that Iceberg tables do, including `UPDATE`, `MERGE`, `ALTER TABLE`, and indexes. Their files are kept in `temp_directory`, uncompressed unless `write.parquet.compression-codec` is set, and removed when the session ends.
 - **Temporary names**: `big`, `temp.big`, and `temp.main.big` are the same table. A temporary table or view hides a table of the same name in the current schema. No catalog is needed.
 - **Types**: `CREATE TYPE name AS` any type, or `AS ENUM (SELECT ...)` for the distinct values of a query. A name works in casts, columns, macro parameters, and other types. It is resolved at statement execution, so dropping it does not affect dependent objects.
@@ -63,6 +64,7 @@ EXECUTE recent(region := 'eu');
 | `default_collation` | | The [collation](queries.md#text-time-zones-and-collations) of text that has none of its own: `NOCASE`, `NOACCENT`, `NFC`, or several with dots between |
 | `schema`, `search_path` | | One schema, as with `USE` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
+| `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
 Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW timezone`, `memory_limit`, `search_path`, `temp_directory`, or `default_null_order` returns one. `SHOW` followed by any other name describes a table. All other options are errors.
@@ -197,12 +199,11 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - Collations of a language (`COLLATE de`, `SET default_collation = 'de'`)
 - `BIGNUM`
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
-- In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list. `recurring.t` without `USING KEY`
+- In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
 - `COMMENT ON` for columns of views and for sequences, types, and macros
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
 - Subqueries in the condition of an `ASOF` join
-- A recursive CTE inside the recursive part of another
 - Subqueries inside lambdas
 
 ### Planner limits

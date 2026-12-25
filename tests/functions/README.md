@@ -12,6 +12,7 @@ under `iceblood-functions` in the temporary directory.
 | `every_function.py BIN SEED ROUNDS [REGEX]` | Calls every scalar function, operator, macro and aggregate in DuckDB's own catalog, in every overload, with random arguments of its parameter types, against DuckDB: about 1,900 calls a round, a minute. It needs no list of calls, so no function is left out. Prints one call for each function that differs, crashes or is refused by one engine, then the functions that never worked. |
 | `infinite_dates.py BIN SEED N`, `infinite_tables.py BIN` | Infinite dates and timestamps, compared with DuckDB row by row: random expressions over all date and timestamp types and over constants, filters, groupings, sorts and frames over Parquet files, and Iceberg tables partitioned by each transform. |
 | `session_zones.py BIN SEED N [--refused]` | Queries under a session time zone, compared with DuckDB row by row: casts, texts, parts, truncation, interval arithmetic, `RANGE` frames, groupings and joins over moments near changes of the clocks |
+| `second_words.py BIN SEED N` | Arithmetic on `HUGEINT`, `UBIGINT` and wide `DECIMAL` columns of which only a few values need more than 64 bits, compared with DuckDB row by row, and grouped, joined and partitioned by with little memory. |
 | `variances.py BIN SEED N` | Variances, covariances, correlations and regressions of hundreds of thousands of rows against DuckDB, with few and many groups, nulls and values far from 0. |
 | `statistics.py BINARY SEED N` | The same for medians, quantiles, modes, histograms and the like over groups, windows and lists. The approximate ones are compared with exact answers. |
 | `approximate.py BIN SEED N` | `approx_count_distinct`, `approx_quantile`, `approx_top_k` and `reservoir_quantile` over 1M rows, by group, with filters, joins and little memory, against exact answers: counts and shares within the documented error, top values and their order as they are. |
@@ -30,6 +31,9 @@ under `iceblood-functions` in the temporary directory.
 | `csv_files_speed.py BINARY [REGEX]` | Times reading CSV files of 100 to 550 MB. |
 | `copy_text.py BINARY [REGEX]` | `COPY .. TO` for CSV and JSON: the files of both, byte for byte. |
 | `copy_from.py BINARY` | `COPY .. FROM` for CSV and JSON into a table: the rows of both, or whether it fails. |
+| `csv_rejects.py BINARY SEED N` | `read_csv` with `store_rejects` on random faulty files: the rows, and both tables of errors. |
+| `given_schema.py BINARY SEED N` | `read_parquet`, `read_csv` and `read_json` with the option `schema`, by field id and by name, over files whose columns differ. |
+| `exports.py BINARY SEED N` | Random databases, with schemas, types, sequences, nested columns, macros and views, exported by both engines as CSV, Parquet and JSON and imported by both. Counts apart what DuckDB can't import again itself. |
 | `copy_text_speed.py BINARY` | Times writing CSV and JSON files of 4 million rows. |
 | `catalog_rows.py BINARY` | Writes `pkg/sql/function_rows.blood`, the rows of `duckdb_functions()`, from DuckDB's own table without the functions that iceblood lacks. |
 | `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the names that Tab completion offers, `pkg/engine/function_names.blood`. Run it on main after functions have merged, not in the pull request that adds them. [`tests/docs/functions.py`](../docs/functions.py) then reports those without documentation. |
