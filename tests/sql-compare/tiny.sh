@@ -29,6 +29,8 @@ sed -i 's/^\(priv const LEAST_PAGE: u64 = \).*/\14/; s/^\(priv const LEDGER_PAGE
 sed -i 's/^\(priv const LEAST_PART: u64 = \).*/\164/; s/^\(priv const REST_GROUPS: u64 = \).*/\1128/; s/^\(priv const MOST_WAITING: u64 = \).*/\12/' pkg/exec/complete.blood
 sed -i 's/^\(priv const SEEN: u64 = \).*/\164/; s/^\(priv const SEEN_TRIED: u64 = \).*/\164/; s/^\(priv const SEEN_PAUSE: u64 = \).*/\12/; s/^\(priv const SEEN_KEPT: i64 = \).*/\13000/' pkg/exec/seen.blood
 sed -i 's/^\(priv const SAMPLED_DICT: u64 = \).*/\164/; s/^\(priv const ENOUGH: u64 = \).*/\14/' pkg/parquet/new_texts.blood
+sed -i 's/^\(priv const LONG_DICT: u64 = \).*/\18/' pkg/parquet/cursor.blood
+sed -i 's/^\(priv const COPIED_TEXTS: u64 = \).*/\164/' pkg/scan/exec.blood
 sed -i 's/^\(priv const FARTHEST: i64 = \).*/\14/' pkg/exec/window_ranges.blood
 sed -i 's/^\(priv const STRETCH_ROWS: u64 = \).*/\164/' pkg/exec/window.blood
 sed -i 's/^\(priv const SHORT_PIECE: u64 = \).*/\116/' pkg/exec/frame_values.blood
