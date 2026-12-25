@@ -214,11 +214,14 @@ Translation validation: `plans.py` proves the planner's output right for each of
 | A count of distinct texts made in two halves passes no such bound on to a half (`in_halves`) | Checked | Counts up to 3, bounds up to 6. Whole queries over small tables don't reach the code that such a bound misled |
 | Equalities that folding brings up beside a join, also `x = x` (`push_equal`) | Checked | Three tables of two columns, two equalities (three where the first is within a table), all values out of NULL and two others |
 | Rewrites of joins, subqueries and aggregates | Checked for each query | See below |
-| Rewrites of windows, sorts and limits | Not proved | Random queries compared with DuckDB |
+| Windows, sorts and limits, in memory and on disk | Checked for each query | See below |
+| `COPY`, `CREATE TABLE AS`, `INSERT ... SELECT` | Checked for each statement | See below |
 
 ### Whole queries over all small tables
 
 `small.py` runs the engine from the SQL text to the rows, over Parquet files, on every table within a bound, and compares each bag of rows with SQLite's. For a given query that is exhaustive: no table of that size has a wrong answer. It doesn't cover larger tables or other queries. A second build has the limits of `tests/sql-compare/tiny.sh`, by which small tables take the ways of large ones.
+
+In a third build tables of two rows spill: a stretch on disk has two rows, a table is split by key into two pieces, and operators may hold 100 or 400 bytes. Windows then go through a partition range by range, carry rows from one range to the next, and sorts merge ranges of the first key.
 
 | Queries | Number | Tables |
 |---|---|---|
@@ -226,8 +229,11 @@ Translation validation: `plans.py` proves the planner's output right for each of
 | `CASE` in a join condition, `WHERE` or `EXISTS`, whose condition is a constant, a subquery or a column | 1,152 | Up to 1 and 2 rows |
 | `HAVING` and filters over 16 aggregates, alone, against each other, and joined by the aggregate | 972 | Up to 3 rows; texts of 0, 2, 3 and more than 8 bytes |
 | Pairs of aggregates that may share a scan, under `UNION ALL`, joins and scalar subqueries, with equal and different filters | 3,234 | Up to 2 rows, the same texts |
+| Window calls of 21 kinds with 12 frames, 5 partitions and orders, alone, in pairs and below filters; ranks and aggregates over ties, `GROUPS` and `EXCLUDE GROUP` | 2,140 | Up to 4 rows, in one of two partitions with one of three texts each, in an order in the file that varies; over ties up to 4 rows of NULL, 0 and 1 |
+| `ORDER BY` with `NULLS FIRST` and `LAST`, `LIMIT` and `OFFSET`, over tables, groupings, joins and unions and in subqueries; the first rows of each partition | 728 | Up to 2, 3 and 4 rows. The order of rows counts |
+| `COPY`, `CREATE TABLE AS` and `INSERT ... SELECT` of windows, sorts and groupings, then the rows of the file or table | 904 | Up to 3 rows, and up to 4 for a third |
 
-That makes 5,996 queries and 3.16 million answers for each build.
+That makes 9,768 queries and 6.6 million answers. The second build takes the first four parts, the third all of them with 400 bytes and the last three with 100 bytes too: 19.8 million answers in all.
 
 ### Commits
 
@@ -245,9 +251,9 @@ The decisions of the client are the answers of `standing`, `verdict` and `must_l
 
 ### Seeded bugs and findings
 
-`--breaks` puts bugs into the production code, one at a time: 29 in pruning, 8 in deletes, 18 in sorting and spilling, 38 in joins and aggregation, 25 in the planner and 6 in commits. All 124 are detected.
+`--breaks` puts bugs into the production code, one at a time: 29 in pruning, 8 in deletes, 18 in sorting and spilling, 38 in joins and aggregation, 10 in windows and `ORDER BY`, 25 in the planner and 6 in commits. All 134 are detected. Two of them were real: rows that moved while windows on disk carried them from range to range, so that `COPY` and `INSERT` duplicated some and lost others, and the one below.
 
-The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two. Stating the theorems about row groups uncovered another: `x = 5 OR x IS NULL` skipped rows with NULL in files whose writer undercounts nulls (parquet-mr before 1.10, parquet-cpp before 1.3).
+The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two. Stating the theorems about row groups uncovered another: `x = 5 OR x IS NULL` skipped rows with NULL in files whose writer undercounts nulls (parquet-mr before 1.10, parquet-cpp before 1.3). The build that spills found a third: a partition that fits in memory, but not with what its window calls make, was split by the same keys until the stack was full.
 
 ## Commits and maintenance
 
