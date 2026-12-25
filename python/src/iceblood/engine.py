@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import select
 import signal
 import struct
 import subprocess
@@ -20,6 +21,7 @@ LENGTH = struct.Struct("<Q")
 F_SETPIPE_SZ = 1031
 PIPE_BYTES = 1 << 20
 CLOSE_SECONDS = 5
+LOOK_MS = 200
 ILLEGAL_INSTRUCTION = (-4, 0xC000001D)  # what a process ends with on Linux, and on Windows
 
 engines = weakref.WeakSet()
@@ -142,10 +144,20 @@ class Engine:
         if self._process is None:
             raise InterfaceError("the connection is closed")
         while into:
+            self._wait()
             n = self._process.stdout.readinto(into)
             if not n:
                 raise self._died()
             into = into[n:]
+
+    def _wait(self):
+        """Until there is something to read. A signal just before a system call doesn't interrupt that, and Python would run its
+        handler only when the call returns, which for a read is at the end of the query. So this returns now and then."""
+        if hasattr(select, "poll"):  # not on Windows
+            poll = select.poll()
+            poll.register(self._process.stdout, select.POLLIN)
+            while not poll.poll(LOOK_MS):
+                pass
 
     def _died(self):
         try:
