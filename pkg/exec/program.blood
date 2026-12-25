@@ -154,11 +154,15 @@ pub struct Fixed {
 }
 
 /// The set of an `IN` list, sorted. `unknown` when the list has a null.
+/// When `vals` spans at most [[IN_BITMAP_MAX_SPAN]] integers, `bitmap` holds a dense bitset anchored at `bitmap_min`.
 pub struct IntSet {
     priv vals: Vec<i64>,
     /// Those that don't fit in 64 bits.
     priv large: Vec<Wide>,
     priv unknown: bool,
+    priv bitmap_min: i64 = 0,
+    priv bitmap_span: u64 = 0,
+    priv bitmap: Vec<u64> = [],
 }
 
 /// Which row of a key an `ASOF` join takes.
@@ -305,6 +309,8 @@ pub struct Prog {
     priv rerun: bool = false,
     /// Which of those the rest needs too, once the rows are filtered. Empty when they all have to run again.
     priv again: Vec<bool> = [],
+    /// Registers of numbers, and columns of the scan's batches, that take the batch's own vector where all rows pass: nothing else reads it.
+    priv lifts: Vec<(u64, u64)> = [],
     /// The comparisons that make up the screen, if it only compares integer columns with each other.
     priv pairs: Vec<ColumnPair> = [],
     /// The collected columns in which equal strings must get one number, if not all.
@@ -632,15 +638,52 @@ priv fn Compiler.shares(c: Compiler, names: Names) -> bool {
     names is .Own(_) && c.p.outs.any(|x: u32| -> bool { c.p.meta[x.to_u64()].names == names })
 }
 
+/// If `r` is a compile-time constant boolean or null, returns `.Some(.Some(b))` or `.Some(.None)`.
+priv fn Compiler.fixed_bool(c: Compiler, r: u32) -> Option<Option<bool>> {
+    let .Some(f) = c.fixed_of(r) else { return .None }
+    let x: view Fixed = c.p.fixed[f]
+    if x.s is .Some(_) { return .None }
+    if x.v is .Some(v) { .Some(.Some(v != 0)) } else { .Some(.None) }
+}
+
+priv fn Compiler.is_fixed_null(c: Compiler, r: u32) -> bool {
+    let .Some(f) = c.fixed_of(r) else { return false }
+    c.p.fixed[f].v is .None && c.p.fixed[f].s is .None
+}
+
+priv fn Compiler.is_fixed_non_null(c: Compiler, r: u32) -> bool {
+    let .Some(f) = c.fixed_of(r) else { return false }
+    c.p.fixed[f].v is .Some(_) || c.p.fixed[f].s is .Some(_)
+}
+
+/// The dictionary name of a unified set of branch registers, preferring non-null branches.
+priv fn Compiler.unified_names(c: Compiler, rs: Vec<u32>) -> Names {
+    for r in rs {
+        if !c.is_fixed_null(r) { return c.p.meta[r.to_u64()].names }
+    }
+    if rs.len() > 0 { c.p.meta[rs[0].to_u64()].names } else { .None }
+}
+
 /// Brings results of several branches to one type, and text to one dictionary.
 pub fn Compiler.unify(mut c: Compiler, rs: Vec<u32>, t: Type) -> Vec<u32> fails { Error } {
+    let conv: Vec<u32> = []
+    for r in rs { conv.push(c.convert(r, t)?) }
+    if !t.is_bytes() { return conv }
+    // Skip creating a new dictionary and copying strings when all non-null branches share one unique dictionary.
+    let shared: Option<Names> = .None
+    let same: bool = for x in conv {
+        if c.is_fixed_null(x) { continue }
+        let nm: Names = c.p.meta[x.to_u64()].names
+        if nm == .None || c.repeats(nm) { break false }
+        if shared is .Some(prev) {
+            if prev != nm { break false }
+        } else { shared = .Some(nm) }
+    } else { true }
+    if same && shared is .Some(_) { return conv }
     let out: Vec<u32> = []
     let into: u64 = c.p.owns
-    if t.is_bytes() { c.p.owns += 1 }
-    for r in rs {
-        let x: u32 = c.convert(r, t)?
-        out.push(if t.is_bytes() { c.renumber(x, into) } else { x })
-    }
+    c.p.owns += 1
+    for x in conv { out.push(if c.is_fixed_null(x) { x } else { c.renumber(x, into) }) }
     out
 }
 
@@ -837,10 +880,25 @@ pub fn Compiler.expr(mut c: Compiler, e: Ex) -> u32 fails { Error } {
         .Null => c.fixed(e.typ, .None, .None),
         .Param => { fail wrong("the value of a scalar subquery isn't known yet") }
         .And | .Or => {
+            let is_or: bool = e.op == .Or
+            // Annihilating constant (false for AND, true for OR) decides every row and hides errors on other operands.
+            for a in e.args {
+                if a.op == .Const && a.typ == .Bool && (a.v != 0) == is_or {
+                    return c.fixed(.Bool, .Some(if is_or { 1 } else { 0 }), .None)
+                }
+            }
             let rs: Vec<u32> = []
-            for a in e.args { rs.push(c.truth(a)?) }
+            for a in e.args {
+                let r: u32 = c.truth(a)?
+                if c.fixed_bool(r) is .Some(.Some(b)) {
+                    if b == is_or { return c.fixed(.Bool, .Some(if is_or { 1 } else { 0 }), .None) }
+                    continue
+                }
+                if !rs.contains(r) { rs.push(r) }
+            }
+            if rs.len() == 0 { return c.fixed(.Bool, .Some(if is_or { 0 } else { 1 }), .None) }
             if rs.len() == 1 { return rs[0] }
-            c.emit(if e.op == .And { .And } else { .Or }, rs, .Bool, .None)
+            c.emit(if is_or { .Or } else { .And }, rs, .Bool, .None)
         }
         .Not => {
             let r: u32 = c.truth(e.args[0])?
@@ -869,11 +927,28 @@ pub fn Compiler.expr(mut c: Compiler, e: Ex) -> u32 fails { Error } {
         .Case => {
             let conds: Vec<u32> = []
             let vals: Vec<u32> = []
+            let fallback: Option<u32> = .None
             for i in 0..e.args.len() / 2 {
-                conds.push(c.truth(e.args[i * 2])?)
-                vals.push(c.expr(e.args[i * 2 + 1])?)
+                let cond: u32 = c.truth(e.args[i * 2])?
+                match c.fixed_bool(cond) {
+                    .Some(.Some(false)) | .Some(.None) => { continue }
+                    .Some(.Some(true)) => {
+                        fallback = .Some(c.expr(e.args[i * 2 + 1])?)
+                        break
+                    }
+                    .None => {
+                        conds.push(cond)
+                        vals.push(c.expr(e.args[i * 2 + 1])?)
+                    }
+                }
             }
-            vals.push(if e.args.len() % 2 == 1 { c.expr(e.args[e.args.len() - 1])? } else { c.fixed(e.typ, .None, .None) })
+            let else_val: u32 = if fallback is .Some(r) { r } else if e.args.len() % 2 == 1 { c.expr(e.args[e.args.len() - 1])? } else { c.fixed(e.typ, .None, .None) }
+            if conds.len() == 0 { return c.convert(else_val, e.typ)? }
+            if conds.len() == 1 && c.is_fixed_null(else_val) {
+                let v: u32 = c.convert(vals[0], e.typ)?
+                return c.emit(.Mask, [v, conds[0]], e.typ, c.p.meta[v.to_u64()].names)
+            }
+            vals.push(else_val)
             let u: Vec<u32> = c.unify(vals, e.typ)?
             let args: Vec<u32> = []
             for i in 0..conds.len() {
@@ -881,16 +956,21 @@ pub fn Compiler.expr(mut c: Compiler, e: Ex) -> u32 fails { Error } {
                 args.push(u[i])
             }
             args.push(u[conds.len()])
-            let nothing: bool = e.args.len() == 2 || e.args.len() == 3 && e.args[2].op == .Null
-            if nothing { return c.emit(.Mask, [u[0], conds[0]], e.typ, c.p.meta[u[0].to_u64()].names) }
-            c.emit(.Case, args, e.typ, c.p.meta[u[0].to_u64()].names)
+            c.emit(.Case, args, e.typ, c.unified_names(u))
         }
         .Coalesce => {
             let rs: Vec<u32> = []
-            for a in e.args { rs.push(c.expr(a)?) }
-            if rs.len() == 1 { return rs[0] }
+            for a in e.args {
+                if a.op == .Null { continue }
+                let r: u32 = c.expr(a)?
+                if c.is_fixed_null(r) { continue }
+                if !rs.contains(r) { rs.push(r) }
+                if c.is_fixed_non_null(r) { break }
+            }
+            if rs.len() == 0 { return c.fixed(e.typ, .None, .None) }
+            if rs.len() == 1 { return c.convert(rs[0], e.typ)? }
             let u: Vec<u32> = c.unify(rs, e.typ)?
-            c.emit(.Coalesce, u, e.typ, c.p.meta[u[0].to_u64()].names)
+            c.emit(.Coalesce, u, e.typ, c.unified_names(u))
         }
         .Cast => {
             if e.typ == .Text { if c.write_slots(e.args[0], .Text, false)? is .Some(r) { return r } }
@@ -975,6 +1055,7 @@ pub fn Compiler.starts(mut c: Compiler, x: Ex, heads: Vec<str>, null: bool) -> O
         set.vals.push(v.to_i64())
     }
     set.vals.sort()
+    set.build_bitmap()
     let r: u32 = c.expr(x)?
     if !c.typ(r).is_bytes() { return .None }
     let head: u32 = c.emit(.Head(most), [r], .Int, .None)
@@ -1015,6 +1096,7 @@ pub fn Compiler.in_list(mut c: Compiler, e: Ex) -> u32 fails { Error } {
         if v.narrow() is .Some(y) { set.vals.push(y) } else { set.large.push(v) }
     }
     set.vals.sort()
+    if t != .Double { set.build_bitmap() }
     c.p.sets.push(move set)
     c.emit(.InSet(c.p.sets.len() - 1), [r], .Bool, .None)
 }
@@ -1387,9 +1469,26 @@ pub fn Compiler.liveness(mut c: Compiler) {
         c.p.ins[i].live = move live
     }
     c.p.again = c.needed_after(read)
+    c.p.lifts = c.p.lifted()
     c.p.loads = c.loads(made, read)
     c.p.pairs = c.p.column_pairs()
 }
+
+/// See [[Prog.lifts]]. Rows that a join spreads may go to other workers with all their columns, so there it has none.
+priv fn Prog.lifted(p: Prog) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if p.joins.len() + p.trees.len() + p.screen > 0 { return out }
+    for x in p.ins {
+        if drops_rows(x.op) { return out }
+        let .Fetch { from: .Batch, col, .. } = x.op else { continue }
+        if x.cond is .Some(_) || x.args[0] != p.rows || p.meta[x.dst.to_u64()].typ.is_bytes() { continue }
+        if p.ins.count(|y: Ins| -> bool { if y.op is .Fetch { from: .Batch, col: c, .. } { c == col } else { false } }) == 1 { out.push((x.dst.to_u64(), col)) }
+    }
+    out
+}
+
+/// Whether the rows after an instruction aren't those before it.
+priv fn drops_rows(op: Do) -> bool { op is .Filter | .Found | .Probe(_) | .Touch(_) | .Pairs(_) | .Spread(_) | .Each(_) }
 
 /// Which instructions of the screen compute what comes after it. `read` says where each register is read last.
 priv fn Compiler.needed_after(c: Compiler, read: Vec<u64>) -> Vec<bool> {
@@ -1804,12 +1903,14 @@ priv fn note_nulls(valid: [u64], at: [i64], k: u64, mut vals: [i64], mut marks: 
 
 /// Fills in the codes that a program groups by.
 fn Prog.number_rows(mut p: Prog, cx: Context) needs { std.tasks.Tasks } {
-    for c in mut p.codes {
-        let rows: view Rows = cx.stores[c.store]
-        let (codes, first): (Vec<i64>, Vec<i64>) = if rows.n >= WIDE_BUILD && cx.workers > 1 { codes_wide(rows, c.cols, cx.workers) } else { make_codes(rows, c.cols) }
-        c.codes = move codes
-        c.rows = move first
-    }
+    for c in mut p.codes { c.number(cx) }
+}
+
+pub fn Codes.number(mut c: Codes, cx: Context) needs { std.tasks.Tasks } {
+    let rows: view Rows = cx.stores[c.store]
+    let (codes, first): (Vec<i64>, Vec<i64>) = if rows.n >= WIDE_BUILD && cx.workers > 1 { codes_wide(rows, c.cols, cx.workers) } else { make_codes(rows, c.cols) }
+    c.codes = move codes
+    c.rows = move first
 }
 
 /// Numbers the different values of `cols`, in the order they first come in, and returns each row's number and each number's
@@ -2000,6 +2101,7 @@ priv fn compile_as(mut cx: Context, p: Pipeline, first: u64, stop: u64, alone: b
     // To write groups out, a worker makes those of each grouping set beside them.
     if c.p.sets_of.len() > 1 && c.p.room != std.u64.MAX { c.p.room = c.p.room / 3 * 2 }
     if c.p.early is .Some(_) && c.p.room != std.u64.MAX { c.p.room = c.p.room / 2 * 3 }
+    if c.p.best is .Some(_) { c.p.room = std.num.max(c.p.room, cx.best_room()) }
     cx.gathered.store(0, .Relaxed)
     cx.spilling.store(false, .Relaxed)
     move c.p

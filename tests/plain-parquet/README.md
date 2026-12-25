@@ -7,6 +7,7 @@ temporary directory (`data.py`). They need Python with `duckdb==2.0.1` and `pyar
 python3 compare.py path/to/iceblood                  # local files
 python3 large_pages.py path/to/iceblood              # pages and dictionaries of 80 MB, 20 million values in a page
 python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
+python3 changed_files.py path/to/iceblood path/to/s3sim [SEED [ROUNDS]]   # files added, replaced and deleted between and during queries
 python3 write.py path/to/iceblood [path/to/s3sim]    # COPY .. TO
 python3 write_running.py path/to/iceblood            # COPY of 2 million rows, which are written while the query runs
 python3 write_wide.py [--spread] path/to/iceblood .. # seconds, memory and row groups of a COPY of rows of 6 KB, against DuckDB

@@ -110,11 +110,11 @@ def doubled(depth, leaf):
 
 def manifests():
     n = table('nullids', first=manifest([entry('/x', 'PARQUET', 1)], ({'type': 'array', 'items': 'null'}, 135), zigzag(1 << 40) + b'\0'))
-    check('nullids: a list of 2^40 nulls', 'SELECT count(i) FROM nullids', 'Corrupt', n)
+    check('nullids: a list of 2^40 nulls', 'SELECT count(i) FROM nullids', 'is corrupt: ', n)
     n = table('blankrows', listed=avro(record('m', []), [(1 << 50, b'')]))
-    check('blankrows: 2^50 records of no bytes', 'SELECT count(i) FROM blankrows', 'Corrupt', n)
+    check('blankrows: 2^50 records of no bytes', 'SELECT count(i) FROM blankrows', 'is corrupt: ', n)
     n = table('rowsum', listed=avro(record('m', []), [((1 << 63) - 1, b'')] * 3))
-    check('rowsum: counts of records that overflow', 'SELECT count(i) FROM rowsum', 'Corrupt', n)
+    check('rowsum: counts of records that overflow', 'SELECT count(i) FROM rowsum', 'is corrupt: ', n)
     n = table('doubled', first=manifest([entry('/no/such/file', 'PARQUET', 1)], (record('L', doubled(55, 'null')), 999)))
     check('doubled: 2^55 nulls in a manifest', 'SELECT count(i) FROM doubled', "can't read /no/such/file", n)
 
