@@ -26,6 +26,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [zones](zones/README.md) | `AT TIME ZONE` in every time zone around every change of clocks, against DuckDB |
 | [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |
 | [plain-parquet](plain-parquet/README.md) | Parquet files by path, URL and pattern, and writing them, against DuckDB |
+| [table-sources](table-sources/README.md) | `ATTACH` of tables in another format over the simulated S3 store: names, lists, and requests |
 | [variant](variant/README.md) | Variants, shredded or not, and geometries, against DuckDB |
 | [fts](fts/README.md) | Full-text search with and without its index, against a second writing of the word rules |
 | [vector](vector/README.md) | Vector search against DuckDB, and what its design was measured on |
