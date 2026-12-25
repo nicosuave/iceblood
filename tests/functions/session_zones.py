@@ -36,9 +36,9 @@ def moment(k, depth=2):
     if k == 'd': return C([lambda: f"({m('z')})::date", lambda: f"({m('t')})::date", lambda: f"last_day({m('t')})", lambda: f"({m('d')} + g)", lambda: f"date_trunc('{C(UNITS[:3])}', {m('z')})::date"])()
     return C([lambda: f"({m('z')})::timetz", lambda: f"({x('z')})::timetz", lambda: f"({x('t')})::time::timetz", lambda: f"({m('o')} + interval '3 hours')"])()
 def other():
-    k = C('zzzztdo'); a, b = moment(k), moment(k, 1); p = C(PARTS) if k != 'o' else C(['hour', 'minute', 'timezone', 'timezone_hour', 'epoch'])
+    k = C('zzzztdo'); a, b = moment(k), moment(k, 1); p = C(PARTS) if k != 'o' else C(['hour', 'minute', 'second', 'milliseconds', 'microseconds', 'timezone', 'timezone_hour', 'timezone_minute', 'epoch'])
     if k == 'o': return C([lambda: f"({a})::varchar", lambda: f"date_part('{p}', {a})", lambda: f"({a}) {C(['=', '<', '>='])} ({b})", lambda: f"({a})::time"])()
-    return C([lambda: f"({a})::varchar", lambda: f"date_part('{p}', {a})", lambda: f"{C(['year', 'month', 'day', 'hour', 'dayofweek', 'week', 'epoch_ms', 'epoch'])}({a})", lambda: f"date_diff('{C(UNITS)}', {a}, {b})", lambda: f"date_sub('{C(UNITS)}', {a}, {b})",
+    return C([lambda: f"({a})::varchar", lambda: f"date_part('{p}', {a})", lambda: f"{C(['year', 'month', 'day', 'hour', 'dayofweek', 'week', 'epoch_ms', 'epoch'])}({a})", lambda: f"date_diff('{C(UNITS)}', {a}, {b})", lambda: f"date_sub('{C(UNITS + ['era'] * (k == 'z'))}', {a}, {b})", lambda: f"date_sub('{C(UNITS)}', {a}, {b})",
         lambda: f"case when isfinite({a}) and isfinite({b}) then age({a}, {b}) end", lambda: f"({a}) - ({b})", lambda: f"strftime({a}, '{C(['%Y-%m-%d %H:%M %z', '%a %d %b %I %p', '%H %Z', '%j %U'])}')", lambda: f"({a}) {C(['=', '<', '<=', '>', '<>'])} ({moment(C('ztd'), 1)})", lambda: f"to_json({a})::varchar",
         lambda: f"[{a}, {b}]::varchar", lambda: f"{{'a': {a}}}::varchar", lambda: f"({a}) || '|'", lambda: f"date_part(['year', 'day', 'hour'], {a})::varchar", lambda: f"{C(['dayname', 'monthname'])}({a})", lambda: f"concat({a}, g)", lambda: f"({a})::time",
         lambda: f"strptime(strftime({a}, '%Y-%m-%d %H:%M:%S %z'), '%Y-%m-%d %H:%M:%S %z')", lambda: f"format('{{}}', ({a})::varchar)"])()
