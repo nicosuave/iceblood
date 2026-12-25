@@ -32,6 +32,8 @@ import sys
 import tempfile
 import time
 
+import versions
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUERIES = {"tpch": 22, "tpcds": 99}
 TABLES = {"tpch": 8, "tpcds": 24}
@@ -350,6 +352,8 @@ def measure(suite, sf, round_, query, engine):
             say(complaints.strip())
         got = []
         for r in csv.reader(open(out)):
+            if r[1] == "version":
+                continue  # results.json has them for the series.
             _, _, _, _, kind, us, requests, size, process, opening = r
             got.append([suite, sf, round_, query, engine, kind, us, requests, size, process, opening, answers[engine]])
         return got
@@ -458,6 +462,9 @@ def geomean(xs):
 
 def report():
     got = rows()
+    if os.path.exists(f"{root}/{a.name}.json"):
+        setup = json.load(open(f"{root}/{a.name}.json"))
+        print(versions.line({NAMES.get(e, e): setup[e] for e in engines if setup.get(e)}))
     for suite, sf in sets:
         times, rounds_of = collections.defaultdict(list), collections.defaultdict(list)
         answers, sizes, rounds = {}, collections.defaultdict(list), set()
