@@ -110,6 +110,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `sets.py BIN SEED N`: random chains of INTERSECT, EXCEPT and UNION. `roll.py BIN SEED N`: random ROLLUP, CUBE and GROUPING SETS. `OPTS="--memory 1 --temp DIR"` adds options.
 - `one_group.py BIN [SEED [N]]`: `count(DISTINCT)` of integers, `HUGEINT`, `DECIMAL`, UUIDs and texts without `GROUP BY`, with runs of equal values, zeros, empty texts and NULLs, in pages with and without a dictionary.
 - `uuid_keys.py BIN [SEED [N]]`: `GROUP BY` UUIDs stored as text or as 16 bytes, also where some texts of the column are none, alone and below joins and groupings, a part under a memory limit. Run it with a build of `tiny.sh` too.
+- `unordered_keys.py BIN [SEED [N]]`: `INTERSECT`, `EXCEPT` and joins on two integer keys in random order, and sorts by keys of more than 64 bits with ties, with 1 and 4 workers, repeats and NULLs.
 - `sparse_keys.py BIN [SEED [N]]`: semi, anti, mark and inner joins on integer keys that fill a hundredth of their range, with 1 and 4 workers, repeats, NULLs and probed keys outside the range.
 - `text_joins.py BIN [SEED [N]]`: joins of every kind on text keys that 64-bit numbers stand for, and on UUIDs and longer texts, with keys of another kind on either side, NULLs, repeats and a second key.
 - `short_texts.py BIN [SEED [N]]`: `count(DISTINCT)` of texts that 64- or 128-bit numbers stand for, with others among them, with FILTERs, over joins and beside other groupings, a part under a memory limit. Run it with a build of `tiny.sh` too.
