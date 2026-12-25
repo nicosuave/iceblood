@@ -37,6 +37,7 @@ sql-compare/split_windows.py 1 8
 sql-compare/branches.py 1 150
 sql-compare/wholes.py 1 150
 sql-compare/joined_totals.py 1 200
+sql-compare/late_texts.py 1 300
 sql-compare/recursion.py 1 200
 sql-compare/twins.py 1 150
 sql-compare/regrouped.py 1 200
@@ -138,6 +139,7 @@ sql-compare/parts_cmp.py 1 300
 sql-compare/deletes_cmp.py 1 300
 sql-compare/repeats.py 1 150
 sql-compare/relisted.py 1 100
+oracles/check.py 1 12
 reals/check.py 1 60
 functions/column_parts.py 1 12
 match/compare.py 1 1500

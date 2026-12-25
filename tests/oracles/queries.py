@@ -250,6 +250,40 @@ class Maker:
 
     def lengths(self, scope, only=''): return Agg('int', f"{self.r.choice(['sum', 'sum', 'max', 'min'])}({self.r.choice(['length', 'strlen'])}({{0}})){only}", [self.gen.any(scope, self.r.choice([0, 0, 1]), ('str',))])
 
+    def keyed(self):
+        """A grouping or DISTINCT by two or three columns."""
+        q = self.body(0, 10**9, joins=self.r.choice([0, 0, 0, 1]))
+        keys = self.r.sample(q.scope(), min(len(q.scope()), self.r.choice([2, 2, 3])))
+        if self.chance(.25):
+            # One of them twice, under two names.
+            below, a = self.body(0, 10**9, joins=0), self.name()
+            below.items = self.r.sample(below.scope(), min(len(below.scope()), self.r.choice([1, 2])))
+            below.items.append(below.items[0])
+            # A projection alone would be seen through.
+            if self.chance(.7): below.setop = 'union all', copy.copy(below)
+            q = Q(Rel(below, a, [Col(a, f'c{i}', x.kind) for i, x in enumerate(below.items)], 2 * below.rows))
+            q.rows, keys = 2 * below.rows, self.r.sample(q.scope(), len(q.scope()))
+        if self.chance(.3): q.items, q.distinct = keys, 'distinct '
+        else: q.groups, q.items = keys, keys + [self.aggregate(q.scope()) for _ in range(self.r.choice([0, 0, 1]))]
+        if self.chance(.3): q.where = self.filter(q, 1)
+        elif self.chance(.5):
+            # One that most rows pass.
+            c = self.r.choice(q.scope())
+            q.where = E('bool', '({0} is distinct from {1})', [c, self.gen.constant(c.kind)])
+            if self.chance(.5): q.where = E('bool', '({0} <> {1})', q.where.args)
+        return q
+
+    def first_groups(self):
+        """A grouping of a join with many rows, mostly by a number or a time first: a join may drop the rows of groups past a LIMIT."""
+        q = self.body(0, 10**9, joins=0)
+        other = self.table(max(1, self.budget // q.rows))
+        on = self.on(q.scope(), other.cols, 0) if self.chance(.5) else None
+        q.joins, q.rows = [('join' if on else 'cross join', other, on)], q.rows * max(other.rows, 1)
+        scope = q.scope()
+        q.groups = [self.r.choice([c for c in scope if c.kind in ('int', 'date', 'ts', 'str')])] + self.r.sample(scope, self.r.choice([0, 0, 1]))
+        q.items = q.groups + [Agg('int', 'count(*)'), self.aggregate(scope)]
+        return q
+
     def beside(self, q):
         """Makes `q` a UNION ALL of two or three groupings of its table, which one scan can serve."""
         r, scope, all = self.r, q.scope(), [q]
@@ -263,6 +297,18 @@ class Maker:
                 few = [lambda: Agg('int', 'count(*)'), lambda: Agg('int', 'count({0})', [r.choice(scope)]), lambda: Agg('int', 'count(distinct {0})', [r.choice(scope)]), lambda: self.lengths(scope)]
                 x.groups = [k] if self.chance(.8) else []
                 x.items = (x.groups or [self.gen.constant('str')]) + [r.choice(few)()]
+            if i: all[i - 1].setop = 'union all', x
+        q.rows = sum(x.rows for x in all)
+
+    def told_apart(self, q):
+        """Makes `q` a UNION ALL of joins that deliver nothing but which of them a row is from."""
+        all = [q]
+        for _ in range(self.r.choice([1, 2])):
+            x = self.body(self.r.choice([0, 1, 1]), 3000, joins=self.r.choice([1, 1, 2]))
+            if self.chance(.3): x.where = self.filter(x, 1)
+            all.append(x)
+        for i, x in enumerate(all):
+            x.items = [Lit('int', i)]
             if i: all[i - 1].setop = 'union all', x
         q.rows = sum(x.rows for x in all)
 
@@ -311,6 +357,7 @@ class Maker:
         elif shape == 4: q.items = self.items(scope, r.choice([1, 2]), 1) + [self.window(scope) for _ in range(r.choice([1, 1, 2]))]
         elif shape == 5: q.items, q.distinct = self.items(scope, r.choice([1, 1, 2, 3]), 1), 'distinct '
         elif shape == 6 and self.chance(.3): self.beside(q)
+        elif shape == 6 and self.chance(.2): self.told_apart(q)
         elif shape == 6 and depth > 0:
             q.items = [self.gen.constant(self.kind(scope)) for _ in range(r.choice([1, 2]))] if self.chance(.2) else self.items(scope, r.choice([1, 2]), 1)
             q.setop = r.choice(['union', 'union all', 'union all', 'intersect', 'except', 'intersect all', 'except all']), self.query(0, most, [x.kind for x in q.items])
