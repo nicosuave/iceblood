@@ -92,6 +92,21 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 
 **`COPY ... FROM`** loads CSV files by column position and JSON files by key, using the table's column types instead of inferred ones. It takes the options of `read_csv` and `read_json`, except those that rename, retype, or add columns. For those, use `INSERT INTO ... SELECT ... FROM read_csv(...)`.
 
+## Exporting a database (`EXPORT DATABASE`)
+
+```sql
+EXPORT DATABASE 'backup' (FORMAT parquet, COMPRESSION zstd);
+IMPORT DATABASE 'backup';
+```
+
+`EXPORT DATABASE` writes the current database to a directory or an object store prefix in DuckDB's layout, so either engine can import the other's export: one file per table, `schema.sql` with the `CREATE` statements, and `load.sql` with one `COPY ... FROM` per table with rows. All tables are read at one snapshot. The format is CSV unless `FORMAT` says otherwise, and the other options are those of `COPY ... TO`, except the ones that split a table into several files.
+
+`IMPORT DATABASE` runs both scripts in the current database and looks for the files in the given directory, so an export can be moved. It is not atomic: a failed import leaves what was created before the error.
+
+- **Exported**: schemas, sequences at their current position, types, tables with `NOT NULL` and defaults, macros, views, and comments. DuckDB does not export comments.
+- **Not exported**: temporary tables, partitioning, table properties, snapshots, and search indexes.
+- **Defaults**: tables with `DEFAULT` values are imported with Iceberg format version 3, which they require.
+
 ## Differences from DuckDB
 
 - **Numeric types**: Integers beyond 64 bits are `DECIMAL(38, 0)` instead of `HUGEINT`, and those beyond 38 digits stay `VARCHAR`. `FLOAT` is read as `DOUBLE`, and `DECIMAL(p, s)` is not accepted in `auto_type_candidates`.
