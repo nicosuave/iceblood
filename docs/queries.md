@@ -136,6 +136,12 @@ ORDER BY o.id;
 
 Order 2 has no rate, as the first one for `us` starts later. A plain `ASOF JOIN` would drop it.
 
+The columns of the inequality may have any type that sorts, texts and intervals included.
+
+### Mark joins
+
+`JOIN BY (TYPE MARK)` is DuckDB's syntax for the join behind `IN`: it returns each left row once, with a column `__mark_join_marker` that is `true` if the condition holds for some right row, `NULL` if it is `NULL` for one and holds for none, and `false` otherwise. `JOIN BY` also takes `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`, `RIGHT_SEMI`, `RIGHT_ANTI`, and `SINGLE`, a left join that fails if a left row has more than one match. DuckDB refuses to plan some mark conditions, such as `a = b AND c > d`, which iceblood evaluates.
+
 ### `NEAREST` joins
 
 `NEAREST n BY DISTANCE e` joins each row to the `n` rows of the right table with the smallest `e`, `BY SIMILARITY e` to those with the largest. Without `n` it is one. Rows where `e` is `NULL` never match:
