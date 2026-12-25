@@ -60,6 +60,19 @@ Requests go directly from the page to the catalog and the object store, so both 
 
 The engine waits for the network synchronously. With [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration) (JSPI) the browser suspends the module meanwhile and requests run concurrently. Without JSPI, requests are synchronous `XMLHttpRequest`s in the worker, one at a time: same answers, about three times slower on cold queries. WebAssembly SIMD is required.
 
+## Notebook
+
+[The notebook](notebook.md) runs in the browser as two modules: the window, drawn on a canvas, and the engine in a worker. `apps/notebook/web/build.sh` writes it with a sample notebook and its tables as static files, for any web server and any path:
+
+```sh
+apps/notebook/web/build.sh dist/demo   # needs Blood 0.0.22 too, as above
+```
+
+- **Response headers**: None are required beyond the usual content types; the modules have one thread each, so the page needs no cross-origin isolation.
+- **Results**: As on the desktop, the window fetches blocks of a result as Arrow record batches from the worker, which keeps the whole result.
+- **Stop**: Ends the worker and starts another one, without the session's variables and temporary tables. Results that were only partly in the window keep their first 10,000 rows.
+- **Not available**: Notebook files, version history, export, import, and changes to a catalog. Edits are lost when the page closes.
+
 ## Performance
 
 TPC-H and TPC-DS at SF1 in headless Chromium (iceblood 5660047) against DuckDB-Wasm 1.33.1-dev57.0 (`eh` bundle), 2026-12-24, on a 4-core machine with a local HTTP server. iceblood reads Iceberg tables and DuckDB-Wasm one Parquet file per table; answers match native DuckDB 2.0.1. Totals over all queries, without loading either module:

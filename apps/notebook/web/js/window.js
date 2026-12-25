@@ -1,0 +1,220 @@
+// The notebook's page: draws what the window presents on a canvas, passes it events, and carries messages between it and the
+// engine in engine.js.
+import { Canvas } from './canvas.js'
+
+const canvas = document.querySelector('canvas')
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+const mac = /Mac|iPhone|iPad/.test(navigator.platform)
+let api = null
+let page = 0n
+let zoom = 1
+
+const load = async (path, as) => {
+  const r = await fetch(new URL(path, import.meta.url))
+  if (!r.ok) throw new Error(`${path}: ${r.status} ${r.statusText}`)
+  return r[as]()
+}
+const now = () => BigInt(Math.round(performance.now() * 1e6))
+const bytesAt = (at, n) => new Uint8Array(api.memory.buffer, at >>> 0, n >>> 0)
+
+// Calls `body` with a copy of `bytes` in the module's memory.
+function lend(bytes, body) {
+  const at = api.blood_alloc(bytes.length + 1, 16) >>> 0
+  bytesAt(at, bytes.length).set(bytes)
+  const r = body(at, bytes.length)
+  api.blood_free(at, bytes.length + 1)
+  return r
+}
+
+// The engine. One that is to stop, or that stopped by itself, is replaced by a new one, as a query can't be interrupted.
+const engine = {
+  files: [],
+  worker: null,
+  waiting: [],
+  ready: false,
+  tried: 0,
+  since: 0,
+
+  start() {
+    this.ready = false
+    const w = (this.worker = new Worker(new URL('./engine.js', import.meta.url), { type: 'module' }))
+    w.onmessage = ({ data }) => {
+      if (w !== this.worker) return
+      if (data.said) {
+        this.ready = true
+        for (const json of this.waiting.splice(0)) w.postMessage({ op: 'ask', json })
+        lend(data.said, (at, n) => api.notebook_hear(page, at, n, now()))
+        if (!data.said.length) return
+        this.tried = 0
+        draw.soon()
+      } else if (data.opening) this.wrong(data.failed)
+      else this.replace()
+    }
+    w.onerror = (e) => this.wrong(e.message ?? 'the worker could not start')
+    w.postMessage({ op: 'open', files: this.files })
+  },
+
+  // Answers for the engine, as one that is stopped can't.
+  stop(id) {
+    const said = encoder.encode(JSON.stringify({ Failed: { id, line: 0, column: 0, what: 'interrupted', us: Math.round((performance.now() - this.since) * 1000) } }))
+    const message = new Uint8Array([...encoder.encode(`${said.length} 0\n`), ...said])
+    lend(message, (at, n) => api.notebook_hear(page, at, n, now()))
+    this.replace()
+  },
+
+  replace() {
+    this.worker.terminate()
+    this.waiting = []
+    api.notebook_died(page)
+    if (++this.tried > 3) return this.wrong('it stops again and again')
+    this.start()
+    draw.soon()
+  },
+
+  wrong(what) {
+    console.error(what)
+    lend(encoder.encode(`The engine can't start: ${what}`), (at, n) => api.notebook_wrong(page, at, n))
+    draw.soon()
+  },
+
+  ask(json) {
+    // The window may ask in the middle of a call into it, which has to be over before it hears more.
+    if (json.startsWith('{"Run"')) this.since = performance.now()
+    if (json.startsWith('{"Stop"')) queueMicrotask(() => this.stop(JSON.parse(json).Stop.id))
+    else if (this.ready) this.worker.postMessage({ op: 'ask', json })
+    else this.waiting.push(json)
+  },
+}
+
+const surface = new Canvas(canvas, () => api.memory.buffer)
+
+const draw = {
+  queued: false,
+  timer: 0,
+  times: [],
+  soon() {
+    if (this.queued) return
+    this.queued = true
+    requestAnimationFrame(() => this.now())
+  },
+  now() {
+    this.queued = false
+    clearTimeout(this.timer)
+    const from = performance.now()
+    const wall = Date.now() / 1000 - new Date().getTimezoneOffset() * 60
+    const next = api.notebook_frame(page, now(), wall)
+    this.times.push(performance.now() - from)
+    if (this.times.length > 1000) this.times.shift()
+    if (document.body.style.background !== surface.ground) document.body.style.background = surface.ground
+    const z = api.notebook_zoom(page) / 1000
+    if (z !== zoom) fit(z)
+    if (next & 1) this.soon()
+    else if (next & 2) this.timer = setTimeout(() => this.soon(), 100)
+  },
+}
+
+function fit(z = zoom) {
+  zoom = z
+  surface.fit(zoom)
+  const [w, h] = [surface.width, surface.height]
+  send(2, 0, w * 16, h * 16)
+  api.notebook_resize(page, w, h)
+  draw.soon()
+}
+
+function send(kind, mods, a, b) {
+  api.notebook_event(page, kind, mods, Math.round(a), Math.round(b), now())
+  draw.soon()
+}
+
+// Either of Ctrl and Cmd is the main key.
+const mods = (e) => (e.metaKey || e.ctrlKey ? 1 : 0) | (e.shiftKey ? 2 : 0) | (e.altKey ? 4 : 0)
+const at = (e) => {
+  const r = canvas.getBoundingClientRect()
+  return [((e.clientX - r.left) * 16) / zoom, ((e.clientY - r.top) * 16) / zoom]
+}
+const button = (e) => ({ 0: 0, 1: 2, 2: 1 })[mac && e.ctrlKey && e.button === 0 ? 2 : e.button] << 16
+const KEYS = { Tab: 9, Enter: 13, Escape: 27, Backspace: 127, ArrowUp: 0xf700, ArrowDown: 0xf701, ArrowLeft: 0xf702, ArrowRight: 0xf703, Delete: 0xf728, Home: 0xf729, End: 0xf72b, PageUp: 0xf72c, PageDown: 0xf72d }
+
+function listen() {
+  canvas.onpointermove = (e) => send(3, mods(e), ...at(e))
+  canvas.onpointerdown = (e) => {
+    canvas.focus()
+    canvas.setPointerCapture(e.pointerId)
+    send(4, mods(e) | button(e), ...at(e))
+  }
+  canvas.onpointerup = (e) => send(5, mods(e) | button(e), ...at(e))
+  canvas.oncontextmenu = (e) => e.preventDefault()
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault()
+      const each = (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1) * (16 / zoom)
+      send(6, mods(e) | (1 << 22), -e.deltaX * each, -e.deltaY * each)
+    },
+    { passive: false },
+  )
+  canvas.onkeydown = (e) => {
+    if (e.isComposing) return
+    const m = mods(e) | (e.repeat ? 16 : 0)
+    if (KEYS[e.key]) {
+      e.preventDefault()
+      return send(7, m, KEYS[e.key], 0)
+    }
+    if ([...e.key].length !== 1) return
+    if (m & 1) {
+      // The browser keeps those of its own that the window has no use for, and says itself what is pasted.
+      if (!'skf.o=+-0cxazy/'.includes(e.key.toLowerCase())) return
+      e.preventDefault()
+      return send(7, m, e.key.toLowerCase().codePointAt(0), 0)
+    }
+    e.preventDefault()
+    send(8, m & ~4, 0, e.key.codePointAt(0))
+  }
+  addEventListener('paste', (e) => {
+    e.preventDefault()
+    const text = e.clipboardData.getData('text/plain')
+    if (text) lend(encoder.encode(text), (p, n) => api.notebook_paste(page, p, n))
+    draw.soon()
+  })
+  addEventListener('resize', () => fit())
+}
+
+async function open() {
+  // The text has to be measured with the fonts that it is drawn in.
+  await document.fonts.ready
+  const [{ notebook, files }, module] = await Promise.all([load('./sample.json', 'json'), WebAssembly.compileStreaming(fetch(new URL('./window.wasm', import.meta.url)))])
+  const text = load(notebook, 'text')
+  const data = Promise.all(files.map(async (f) => [f, await load(f, 'arrayBuffer')]))
+  data.catch(() => {})
+  const env = {
+    ...surface.imports(),
+    notebook_ask: (p, n) => engine.ask(decoder.decode(bytesAt(p, n))),
+    notebook_copy: (p, n) => navigator.clipboard?.writeText(decoder.decode(bytesAt(p, n))).catch(console.error),
+  }
+  api = (await WebAssembly.instantiate(module, { env })).exports
+  api.__wasm_call_ctors?.()
+  surface.fit(1)
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches
+  const [name, body] = [encoder.encode(notebook), encoder.encode(await text)]
+  page = lend(name, (a, n) => lend(body, (b, m) => api.notebook_open(surface.width, surface.height, dark, a, n, b, m)))
+  listen()
+  send(13, 0, 0, 0)
+  draw.now()
+  document.body.classList.add('open')
+  canvas.focus()
+  try {
+    engine.files = await data
+    engine.start()
+  } catch (e) {
+    engine.wrong(e.message)
+  }
+}
+
+open().catch((e) => {
+  console.error(e)
+  document.querySelector('#loading').textContent = `The notebook can't open here: ${e.message}`
+})
+
+window.notebook = { draw, engine }
