@@ -80,7 +80,7 @@ def metadata(path):
 class Check:
     def __init__(s, path):
         s.path = path; s.made = Counter(); s.bad = []
-        s.m = metadata(path); s.v = s.m['format-version']; s.tables = {}
+        s.m = metadata(path); s.v = s.m['format-version']; s.tables = {}; s.tops = {}
 
     def ok(s, name, good, what=''):
         s.made[name] += 1
@@ -246,13 +246,14 @@ class Check:
     def contents(s):
         for i, live in s.files.items():
             vectors = Counter(d['referenced_data_file'] for d in live.values() if d['file_format'].lower() == 'puffin'); data = {d['file_path']: d for d in live.values() if d.get('content', 0) == 0}
-            for f, n in vectors.items(): s.ok('delete.one-vector-per-file', n == 1, f)
+            for f, n in vectors.items(): s.ok('delete.one-vector-per-file', n == 1, f); s.ok('delete.no-vector-left-behind', f in data, f)
             for key, d in live.items():
                 if d['file_format'].lower() == 'puffin' and d['referenced_data_file'] in data:
                     x = data[d['referenced_data_file']]; s.ok('delete.vector-partition', repr(x['partition']) == repr(d['partition']) and x['spec'] == d['spec'] and x['seq'] <= d['seq'], key)
                 if d.get('content') == 1 and d['file_format'].lower() != 'puffin' and d['st'] == 1 and d['by'] == i: s.ok('delete.v3-writes-vectors', s.v < 3 or int(d['manifest'].get('sequence_number', 0)) < s.v3_from(), key)
                 if key in s.all: continue
                 s.all[key] = d; path = local(d['file_path'])
+                if not s.ok('snapshot.files-exist', os.path.exists(path), (i, path)): continue
                 s.ok('file.size', os.path.getsize(path) == d['file_size_in_bytes'], path); s.ok('file.format', d['file_format'].lower() in ('parquet', 'orc', 'avro', 'puffin'), d['file_format'])
                 if d.get('content') == 2: s.ok('file.equality-ids', bool(d.get('equality_ids')), path)
                 else: s.ok('file.equality-ids', not d.get('equality_ids'), path)
@@ -264,6 +265,9 @@ class Check:
                     what = (repr({k: v for k, v in d.items() if k not in ('manifest', 'st', 'by')}), repr(s.types), repr(s.specs)); n = len(s.bad)
                     if what not in RIGHT: s.parquet(d, path)
                     if len(s.bad) == n: RIGHT.add(what)
+                    # Every column is in the file, also those that the partition has.
+                    to = s.schemas.get(s.snaps.get(d['by'], {}).get('schema-id'))
+                    if to and d.get('content', 0) == 0 and path in s.tops: s.ok('parquet.all-columns', {f['id'] for f in to['fields'] if f['type'] != 'unknown'} <= s.tops[path], (path, s.tops[path]))
 
     def in_order(s, d, path):
         """Whether a file's rows have the order that it says, as far as the order is one of columns themselves. Readers then leave out a sort."""
@@ -323,6 +327,7 @@ class Check:
             elif pa.types.is_map(typ): walk(typ.key_field, None, up); walk(typ.item_field, None, up)
             else: leaves[i] = (field, col)
         for k, c in zip(t.schema, t.columns): walk(k, c, '')
+        s.tops[path] = {int((k.metadata or {}).get(b'PARQUET:field_id', -1)) for k in t.schema}
         s.tables[d['file_path']] = {i: c for i, (_, c) in leaves.items() if c is not None}
         phys = {md.schema.column(k).path: md.schema.column(k) for k in range(len(md.schema))}
         for i, (field, col) in leaves.items():
@@ -342,6 +347,9 @@ class Check:
         if d.get('content') == 1:
             s.ok('delete.position-columns', PATH_ID in leaves and POS_ID in leaves, (path, list(leaves))); a = leaves[PATH_ID][1].to_pylist(); b = leaves[POS_ID][1].to_pylist(); z = list(zip(a, b))
             s.ok('delete.position-order', z == sorted(z), path); s.ok('delete.referenced-file', d.get('referenced_data_file') is None or set(a) == {d['referenced_data_file']}, path)
+            # Not in the specification: PyIceberg reads the paths as a dictionary, which PyArrow can't build from delta encoded text.
+            for g in range(md.num_row_groups) if (md.created_by or '').startswith('iceblood') else ():
+                for c in (md.row_group(g).column(k) for k in range(md.num_columns)): s.ok('delete.path-encoding', c.path_in_schema != 'file_path' or not any('DELTA' in e for e in c.encodings), (path, str(c.encodings)))
         if d.get('content') == 2: s.ok('delete.equality-columns', set(d['equality_ids']) <= set(leaves), (path, d['equality_ids'], list(leaves)))
         s.metrics(d, path, leaves, md)
         if d.get('content', 0) != 1: s.partition(d, path, leaves)
