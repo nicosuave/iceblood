@@ -60,4 +60,4 @@ for _ in range(n):
     if not ok: bad+=1; print('BAD',sql,got[:3],want[:3],r.stderr[:300])
 run('drop view docs_v')
 if how!='scan': drop()
-print(n,'searches',bad,'bad',found,'rows',served,'ranked by the index,',told,'with its totals,',chose,'with rows it chose,',quick,'tops found among the rows with a word,',short,'not'); sys.exit(bad>0 or (how!='scan' and served==0))
+print(n,'searches',bad,'bad',found,'rows',served,'ranked by the index,',told,'with its totals,',chose,'with rows it chose,',quick,'tops found among the rows with a word,',short,'not'); sys.exit(bad>0 or (how!='scan' and (served==0 or told<n//2)))

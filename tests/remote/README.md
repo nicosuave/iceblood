@@ -50,6 +50,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `rest_trips.py ICEBLOOD [OLD]`: the same through a REST catalog, for `max` and `count` over a time range of one table and of three: sequential
   round trips, bytes fetched twice, connections to the catalog. Also as S3 Tables, with the prefix that AWS documents and with another. Six tables
   with 72 manifests, and one with 110, must request all of them at once. Needs `pyiceberg`.
+- `throttled.py S3SIM ROOT BUCKET QUERIES NAME=BIN..`: cold queries in a store that allows only so many reads a second, or refuses each nth with 503. Prints times, reads and refusals.
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
 - `large_deletes.py ICEBLOOD..`: `count(*)` over 300 MB of position delete files, on a wide and on a slow link, with 4, 16 and 64 workers, from a store and a catalog of its own (`$S3SIM`).
 - `S3SIM=.. merge_deletes.py ICEBLOOD..`: a sum over a table that lost 154M rows to position deletes, from a store without delays: decoding delete files and building the bitmaps. Needs `pyiceberg` and 700 MB of disk.

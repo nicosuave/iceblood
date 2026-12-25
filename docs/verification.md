@@ -20,6 +20,7 @@ Each implementation is compared with a reference written from the format specifi
 | `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` (`pkg/parquet`) | Values and end offset equal the reference | 5,500 | Missing 32-bit wraparound |
 | SIMD range filter and null spreading (`pkg/parquet`) | SIMD and scalar paths equal the reference | 4,000 | |
 | Snappy, LZ4 raw blocks (`pkg/parquet`, `pkg/lz4`) | SIMD and scalar decoders equal the reference on arbitrary token streams; LZ4 compression round-trips | 18,500 | Overlapping match copied in one load, truncated offset, truncated length, match before the start of the block, unchecked output size, missing final literals |
+| Zstandard frames (`pkg/zstd`) | Frames of `std` round-trip; on frames of `std` and libzstd, damaged, cut short, concatenated or given too little room, the decoder returns the bytes of `std.compress.zstd` or refuses with it, and writes nothing outside its output | 9,500 | |
 | Zstd, Gzip, LZ4 pages (`pkg/parquet`) | Round trip; a page whose size differs from its header is rejected | 800 | |
 | Column cursors (`pkg/parquet`) | Any sequence of read, selective read, range filter, dictionary filter and skip over chunks of mixed encodings, codecs, page versions and null patterns equals the input rows; corrupted chunks never trap; an offset index that contradicts the pages is rejected | 6,000 | Nulls read as values, skips that count values instead of rows, exclusive upper bound, filter that restores rows |
 | Size limits (`pkg/parquet`) | No valid file within the [documented maximums](parquet.md) is refused: pages at the maximum compression ratio of each codec, pages past 64 MiB and 16,777,216 values, dictionaries of 9 million values, a row group of 2³¹ − 1 rows, footers past 128 MiB, 65,536 columns and 65,536 metadata keys | 500 | |
@@ -40,6 +41,29 @@ Each implementation is compared with a reference written from the format specifi
 | `pkg/scan` | 11 | 11 | |
 
 The equivalent mutants cannot change a result: a refill threshold that no bit width reaches, a load threshold that only selects the slower path, and a run count check that the cardinality check repeats. The first round left 16 other mutants undetected, in LZ4 copy length thresholds, match offsets just before the block, order checks of array and run containers, 10-byte varints, 64-bit first values of 32-bit delta columns, page row counts that contradict the offset index, selection windows that end or start next to the first position of a container, and merges of 16 partial bitmaps. The properties now generate these inputs.
+
+## Proofs of pruning
+
+[`tests/proofs`](https://github.com/nicosuave/iceblood/tree/main/tests/proofs) proves properties of `pkg/tabular` for all inputs rather than for samples. A theorem is a Blood function that calls the production code and returns whether a property holds. The package is compiled to LLVM IR, which is executed symbolically, and [Z3](https://github.com/Z3Prover/z3) shows that the function returns true and never traps, whatever its arguments. A counterexample is replayed on the compiled program.
+
+Pruning is sound if a file, manifest or partition that holds a row matching the filter is never skipped. The converse for `all_match`: rows are only counted from metadata if every value within the bounds matches.
+
+| Rule | Status | Domain |
+|---|---|---|
+| Integer, decimal (up to 64 bits), date and timestamp bounds against ranges and `IN` lists; null counts | Proved | All 64-bit values, bounds and null counts. `IN` lists of 3 values, bitmaps of 128 values |
+| Same bounds proving that all rows match | Proved | All 64-bit values and bounds. `IN` lists of 2 values, bitmaps of 64 values with bounds up to 2 apart |
+| `truncate(w)` of integers | Proved | All values and widths, ranges and lists of 2 values, wraparound at the type's minimum, files older than a change from `int` to `long` |
+| `year`, `month`, `day`, `hour` | Proved | All 64-bit values of dates and timestamps, ranges and lists of 2 values, values that old writers rounded up. Month arithmetic is checked on each of the 146,097 days of the calendar's cycle |
+| `bucket(n)` | Proved | The hash equals 32-bit Murmur3 of the specified bytes for all 64-bit integers and decimals. Lists of 2 values, all `n` |
+| `float` and `double` bounds | Proved | All bit patterns, including NaN, infinities and both zeros |
+| Text bounds, ranges and equality | Bounded | Texts up to 3 bytes for equality and 2 bytes for ranges |
+| Text order keys (first 8 bytes) | Bounded | All pairs of texts up to 4 bytes, and texts that share a prefix of 8 bytes |
+| `truncate(w)` of text, `LIKE` prefixes, `OR` across columns, decimals over 64 bits, UUID and binary bounds | Not proved | Covered by unit and random tests |
+| Row group, page and dictionary pruning (`pkg/scan`, `pkg/parquet`) | Not proved | Covered by property tests above and random tests |
+
+The proofs hold for the IR after LLVM's `-O1`, not for the machine code. They assume that the allocator returns fresh memory and that Z3 and the symbolic executor (`symbolic.py`) are right. Ten seeded bugs in the production code, one per kind of rule, are all detected (`prove.py --breaks`).
+
+The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two.
 
 ## Commits and maintenance
 

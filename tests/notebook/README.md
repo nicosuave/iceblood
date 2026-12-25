@@ -12,4 +12,8 @@ title bar's controls. CI runs it at 80, 100, and 140% zoom.
 `saves.py DIR` edits notebooks in the window by keys and checks the files: how often typing is saved, new notebooks, changes by
 other programs, a window that is killed while it saves, and the versions that are kept. CI runs it on macOS.
 
+`page.py DIR` opens the browser's version, which `apps/notebook/web/build.sh DIR` makes, in Chromium: a notebook runs, cells
+further down wait until they are in view, the end of a long result is fetched, *Stop* works, and the sidebar opens over the page of a narrow
+window, with and without JavaScript Promise Integration. CI doesn't run it, as it doesn't build the modules.
+
 `app.sh APP` starts a copy of the Mac app from another folder, without a file and with files, and checks the window titles.
