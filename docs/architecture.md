@@ -94,7 +94,7 @@ Opening a table takes up to four dependent reads: catalog response, manifest lis
 - **Speculative execution on cached metadata**: A repeated query starts on the cached snapshot while a conditional `loadTable` request is in flight. The result is released only once the catalog confirms the snapshot; otherwise execution is cancelled and restarts on the new one. Tables that keep changing back off exponentially. Plain Parquet files work alike: a query starts on the last listing of its patterns and on footers kept by ETag, while the store lists the patterns again. Transactions don't use this ([speculate.blood](../pkg/engine/speculate.blood)).
 - **Views made by a script**: The files of consecutive `CREATE VIEW` statements are listed and their footers read all at once, before the first of them runs (`foresee` in [files.blood](../pkg/engine/files.blood)).
 
-Other table formats plug in as [table sources](table-sources.md), called as table functions or [attached](../pkg/engine/attached.blood) under a name, which give the scan the same tables and file entries ([sources.blood](../pkg/engine/sources.blood), [source.blood](../pkg/scan/source.blood)).
+Other table formats plug in as [table sources](table-sources.md), called as table functions or [attached](../pkg/engine/attached.blood) under a name, which give the scan the same tables and file entries ([sources.blood](../pkg/engine/sources.blood), [source.blood](../pkg/scan/source.blood)). A session keeps their parsed metadata and file lists between statements; the source revalidates them for each statement.
 
 Each statement reads one snapshot per table. In a transaction, the snapshot is pinned until `COMMIT` or `ROLLBACK`.
 
