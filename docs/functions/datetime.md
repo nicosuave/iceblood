@@ -4,6 +4,19 @@ Functions over `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ` and `INTERVAL`. Functi
 
 Functions that take a `part` accept these names, plurals included: `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century`, `millennium`. `date_part` also takes the names of the [extraction functions](#extraction-functions).
 
+## Infinite dates and timestamps
+
+`DATE` and every `TIMESTAMP` type have `'infinity'` and `'-infinity'` (also `'inf'`, in any case), after and before all other values. They are stored as DuckDB stores them: ±2,147,483,647 days, or ±(2^63 - 1) in the unit of the timestamp.
+
+- Casts between dates and timestamps, `date_trunc`, `time_bucket`, time zone conversions and adding or subtracting intervals or days leave them unchanged.
+- `date_part`, `year` and the other parts, `epoch` and its variants, `last_day`, `dayname`, `date_diff`, `date_sub` and `age` return `NULL`.
+- Subtracting an infinite timestamp, casting one to `TIME` and series with an infinite end are errors.
+- `avg` returns the infinity in its input, or `NULL` if both are there. [`isfinite`](numeric.md#isfinite) and [`isinf`](numeric.md#isinf) test for them.
+
+```sql
+SELECT DATE 'infinity' + INTERVAL 1 DAY, year(DATE 'infinity');  -- infinity, NULL
+```
+
 ## Current time
 
 All calls within a statement return the same time, the start of the query.
