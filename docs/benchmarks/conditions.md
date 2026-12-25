@@ -29,6 +29,9 @@ Both engines scanning Parquet directly:
 
 - **SF1 is latency-bound**: with sizes and footers cached, DuckDB is faster on 54 of 99 TPC-DS queries when iceblood scans Iceberg tables, and on 29 when it scans
   the same files. Largest regressions (Iceberg): Q41 (0.30x), Q21 (0.58x), Q62 (0.61x), Q55 (0.66x), Q5 (0.66x).
+- **Later builds at SF1**, against DuckDB on Parquet with metadata caching, three rounds, iceblood on Iceberg / on Parquet: 1ed92206 0.95x (58) / 1.12x (34). With
+  connections opened during metadata reads, no idle tail after small scans, and `UNION ALL` branches that stream their fact scan: 0.96x (54) / 1.17x (24).
+  Alternating runs of the builds with and without the first two: 1.02x on Iceberg, 1.05x on Parquet.
 - **Largest regressions vs. DuckDB defaults on Parquet**: TPC-DS SF1 Q41 (0.67x); TPC-DS SF10 Q41 (0.75x).
 
 ## Measurement asymmetry
