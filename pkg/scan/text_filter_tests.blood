@@ -1,0 +1,240 @@
+/// Texts that the page reader leaves out, and columns of which only the nulls are read.
+namespace scan
+
+@overflow(wrap)
+priv fn tf_put_uvarint(mut out: Vec<u8>, v: u64) {
+    let x: u64 = v
+    while x >= 128 {
+        out.push(((x & 127) | 128).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+@overflow(wrap)
+priv fn tf_thrift_i32(mut out: Vec<u8>, delta: u8, v: i64) {
+    out.push((delta << 4) | 5u8)
+    tf_put_uvarint(mut out, ((v << 1) ^ (v >> 63)).to_u64())
+}
+
+priv fn tf_push_v2_page(mut out: Vec<u8>, n: u64, nulls: u64, enc: i64, defs: [u8], payload: [u8]) {
+    let body_len: u64 = defs.len() + payload.len()
+    tf_thrift_i32(mut out, 1, 3)
+    tf_thrift_i32(mut out, 1, body_len.to_i64())
+    tf_thrift_i32(mut out, 1, body_len.to_i64())
+    out.push((5u8 << 4) | 12u8)
+    tf_thrift_i32(mut out, 1, n.to_i64())
+    tf_thrift_i32(mut out, 1, nulls.to_i64())
+    tf_thrift_i32(mut out, 1, n.to_i64())
+    tf_thrift_i32(mut out, 1, enc)
+    tf_thrift_i32(mut out, 1, defs.len().to_i64())
+    tf_thrift_i32(mut out, 1, 0)
+    out.push((1u8 << 4) | 2u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_bytes(defs)
+    out.push_bytes(payload)
+}
+
+/// Encodes `flags` (`0` or `1` per row) as a 1-bit Parquet V2 bit-packed definition-level stream.
+priv fn tf_pack_defs(flags: [bool]) -> Vec<u8> {
+    let n: u64 = flags.len()
+    let groups: u64 = (n + 7) / 8
+    let out: Vec<u8> = []
+    tf_put_uvarint(mut out, (groups << 1) | 1)
+    for g in 0..groups {
+        let byte: u8 = 0
+        for b in 0..8u64 {
+            let i: u64 = g * 8 + b
+            if i < n && flags[i] { byte |= (1u8 << b.to_u8()) }
+        }
+        out.push(byte)
+    }
+    out
+}
+
+priv fn tf_plain_str_chunk(rows: [str], valid: [bool], optional: bool) -> Vec<u8> {
+    let pay: Vec<u8> = []
+    let nulls: u64 = 0
+    for i in 0..rows.len() {
+        if optional && !valid[i] {
+            nulls += 1
+            continue
+        }
+        let sb: [u8] = std.bytes.of_str(rows[i])
+        let sl: u64 = sb.len()
+        for k in 0..4u64 { pay.push(((sl >> (k * 8)) & 255).to_u8()) }
+        pay.push_bytes(sb)
+    }
+    let defs: Vec<u8> = if optional { tf_pack_defs(valid) } else { [] }
+    let chunk: Vec<u8> = []
+    tf_push_v2_page(mut chunk, rows.len(), nulls, 0, defs, pay)
+    chunk
+}
+
+priv fn tf_plain_i64_chunk(vals: [i64], valid: [bool], optional: bool) -> Vec<u8> {
+    let pay: Vec<u8> = []
+    let nulls: u64 = 0
+    for i in 0..vals.len() {
+        if optional && !valid[i] {
+            nulls += 1
+            continue
+        }
+        let x: u64 = vals[i].to_u64()
+        for k in 0..8u64 { pay.push(((x >> (k * 8)) & 255).to_u8()) }
+    }
+    let defs: Vec<u8> = if optional { tf_pack_defs(valid) } else { [] }
+    let chunk: Vec<u8> = []
+    tf_push_v2_page(mut chunk, vals.len(), nulls, 0, defs, pay)
+    chunk
+}
+
+@derive(Copy)
+priv struct NoopSink {}
+
+test "only texts within a range are kept, unless nulls matter too or another table has the names" {
+    let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    let rows: Vec<str> = []
+    let valid: Vec<bool> = []
+    for i in 0..200u64 {
+        valid.push(i % 10 != 0)
+        rows.push(if i % 25 == 3 { "PROMO_HIT_$i" } else { "OTHER_NOISE_ROW_$i" })
+    }
+    let chunk: Vec<u8> = tf_plain_str_chunk(rows, valid, true)
+    let cs = parquet.ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: true, rows: 200 }
+    let src = parquet.Source { bytes: chunk, kept: kept }
+
+    // 1. Safeguards on test_texts
+    let pfx_range = tabular.TextRange { lo: std.bytes.of_str("PROMO"), end: .Some(std.bytes.of_str("PROMP")) }
+    {
+        let c = parquet.cursor_open(chunk, cs, 0, chunk.len())?
+        assert !test_texts(mut c, Column { field_id: 1, name: "s", kind: .Int, within: [pfx_range.clone()] })
+        assert !test_texts(mut c, Column { field_id: 1, name: "s", kind: .Str, within: [pfx_range.clone()], within_or_null: true })
+        assert !test_texts(mut c, Column { field_id: 1, name: "s", kind: .Str, within: [pfx_range.clone()], known: .Some(0) })
+        let nine: Vec<Vec<u8>> = [std.bytes.of_str("v$k") for k in 0..9u64]
+        assert !test_texts(mut c, Column { field_id: 1, name: "s", kind: .Str, one_of: move nine })
+        assert !parquet.cursor_has_test(c)
+    }
+
+    // 2. Active prefix within filter: skips copying non-matching strings into w.tables[0] and clears non-matching/null rows in sel
+    {
+        let col = Column { field_id: 1, name: "s", kind: .Str, loose: true, within: [pfx_range.clone()] }
+        let spec = ScanSpec { columns: [col.clone()], ranges: [] }
+        let w = new_worker(spec, NoopSink {})
+        let cur: Vec<parquet.ColumnCursor> = [parquet.cursor_open(chunk, cs, 0, chunk.len())?]
+        assert test_texts(mut cur[0], col)
+        assert parquet.cursor_has_test(cur[0])
+        parquet.sel_all(200, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+        let lag: u64 = 0
+        read_column(mut w, .Str, 0, false, .Null, mut cur, 0, src, mut lag, 200)?
+        // Only the 8 matching "PROMO_HIT_*" rows should be in StrTable (not all 180 non-null rows).
+        assert w.tables[0].len() == 8
+        let hits: u64 = 0
+        for i in 0..200u64 {
+            let live: bool = ((w.batch.sel[i >> 6] >> (i & 63)) & 1) != 0
+            let expect: bool = valid[i] && (i % 25 == 3)
+            assert live == expect
+            if live {
+                let expected_bytes: [u8] = std.bytes.of_str(rows[i])
+                assert w.tables[0].at(w.batch.ids[0][i].to_u64()) == expected_bytes
+                hits += 1
+            }
+        }
+        assert hits == 8
+    }
+
+    // 3. within_or_null == true: filter is NOT attached, so nulls and rows stay intact for downstream evaluation
+    {
+        let col = Column { field_id: 1, name: "s", kind: .Str, loose: true, within: [pfx_range.clone()], within_or_null: true }
+        let spec = ScanSpec { columns: [col.clone()], ranges: [] }
+        let w = new_worker(spec, NoopSink {})
+        let cur: Vec<parquet.ColumnCursor> = [parquet.cursor_open(chunk, cs, 0, chunk.len())?]
+        assert !test_texts(mut cur[0], col)
+        parquet.sel_all(200, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+        let lag: u64 = 0
+        read_column(mut w, .Str, 0, false, .Null, mut cur, 0, src, mut lag, 200)?
+        for i in 0..200u64 {
+            assert ((w.batch.sel[i >> 6] >> (i & 63)) & 1) == 1
+            if !valid[i] { assert w.batch.ids[0][i] == parquet.NULL_ID }
+            else { assert w.batch.ids[0][i] < parquet.NULL_ID }
+        }
+    }
+}
+
+test "a counted column reads as its nulls, whatever its values" {
+    let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    let n: u64 = 150
+    let valid: Vec<bool> = [(i % 7 != 0) for i in 0..n]
+    let vals: Vec<i64> = [(i.to_i64() * 13) for i in 0..n]
+    let strs: Vec<str> = ["row_value_$i" for i in 0..n]
+
+    // Optional Int64
+    {
+        let chunk: Vec<u8> = tf_plain_i64_chunk(vals, valid, true)
+        let cs = parquet.ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: true, rows: n }
+        let src = parquet.Source { bytes: chunk, kept: kept }
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "a", kind: .Int, counted: true }], ranges: [] }
+        let w = new_worker(spec, NoopSink {})
+        let cur: Vec<parquet.ColumnCursor> = [parquet.cursor_open(chunk, cs, 0, chunk.len())?]
+        parquet.sel_all(n, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+        let lag: u64 = 0
+        read_column(mut w, .Int, 0, true, .Null, mut cur, 0, src, mut lag, n)?
+        assert w.batch.has_nulls[0]
+        for i in 0..n {
+            let bit: bool = ((w.batch.valid[0][i >> 6] >> (i & 63)) & 1) != 0
+            assert bit == valid[i]
+        }
+    }
+
+    // Optional Str 
+    {
+        let chunk: Vec<u8> = tf_plain_str_chunk(strs, valid, true)
+        let cs = parquet.ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: true, rows: n }
+        let src = parquet.Source { bytes: chunk, kept: kept }
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "s", kind: .Str, loose: true, counted: true }], ranges: [] }
+        let w = new_worker(spec, NoopSink {})
+        let cur: Vec<parquet.ColumnCursor> = [parquet.cursor_open(chunk, cs, 0, chunk.len())?]
+        parquet.sel_all(n, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+        let lag: u64 = 0
+        read_column(mut w, .Str, 0, true, .Null, mut cur, 0, src, mut lag, n)?
+        assert w.tables[0].len() == 1
+        for i in 0..n {
+            assert (w.batch.ids[0][i] < parquet.NULL_ID) == valid[i]
+        }
+    }
+
+    // Required Str 
+    {
+        let chunk: Vec<u8> = tf_plain_str_chunk(strs, valid, false)
+        let cs = parquet.ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: false, rows: n }
+        let src = parquet.Source { bytes: chunk, kept: kept }
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "s", kind: .Str, loose: true, counted: true }], ranges: [] }
+        let w = new_worker(spec, NoopSink {})
+        let cur: Vec<parquet.ColumnCursor> = [parquet.cursor_open(chunk, cs, 0, chunk.len())?]
+        parquet.sel_all(n, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+        let lag: u64 = 0
+        read_column(mut w, .Str, 0, true, .Null, mut cur, 0, src, mut lag, n)?
+        assert w.tables[0].len() == 1
+        for i in 0..n {
+            assert w.batch.ids[0][i] < parquet.NULL_ID
+        }
+    }
+}
+
+test "a range of one text or one prefix has the same answers as the range" {
+    let texts: Vec<str> = ["", "a", "ab", "ab\0", "abc", "abd", "ac", "b", "http://a", "http://b/longer than eight", "zz"]
+    for lo in texts { for end in texts {
+        let span: Vec<parquet.TextSpan> = [parquet.TextSpan { lo: std.bytes.of_str(lo), end: .Some(std.bytes.of_str(end)) }]
+        let t: parquet.TextTest = parquet.TextTest.within(move span)
+        for x in texts {
+            let y: Vec<u8> = std.bytes.of_str(x)
+            assert t.wants(y) == (std.slice.cmp(y, std.bytes.of_str(lo)) != .Less && std.slice.cmp(y, std.bytes.of_str(end)) == .Less)
+        }
+    } }
+    assert parquet.TextTest.within([parquet.TextSpan { lo: std.bytes.of_str("ab"), end: .Some(std.bytes.of_str("ac")) }]) is .Prefix(_)
+    assert parquet.TextTest.within([parquet.TextSpan { lo: std.bytes.of_str("ab"), end: .Some(std.bytes.of_str("ab\0")) }]) is .Equal(_)
+}
