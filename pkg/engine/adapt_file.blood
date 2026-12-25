@@ -1,0 +1,465 @@
+/// Expression-level per-file schema adaptation (`adapt_for_file`), modeled on DataFusion's
+/// `PhysicalExprAdapter` (#19345). Substitutes per-file Iceberg partition constants (including
+/// non-identity transform proofs like `year(ts)` / `day(ts)`), replaces missing columns with
+/// `NULL` or Iceberg v3 initial defaults, and pushes widening integer casts onto the literal side
+/// with overflow/out-of-range guards while keeping `Column.wanted`/`paths` nested leaf pruning
+/// strictly orthogonal (DF #24090).
+namespace engine
+
+/// Per-column physical presence and storage type in a specific data file.
+@derive(Eq, Show)
+pub struct FileCol {
+    /// Query column id (`exec.Ex.v` when `op == .Col`).
+    pub col_id: u64,
+    /// Table schema field (id, logical type, required, initial default).
+    pub field: tabular.Field,
+    /// Logical expression type of the column in the query.
+    pub expr_type: exec.Type,
+    /// Whether this column is stored in the data file (false for older files predating ADD COLUMN).
+    pub present: bool = true,
+    /// Narrower physical storage type in the file before schema widening (e.g. `.Int` under `.Long`).
+    pub physical_type: Option<tabular.Type> = .None,
+}
+
+/// Partition transform value known for every row of a specific data file.
+@derive(Eq, Show)
+pub struct FilePart {
+    pub col_id: u64,
+    pub source_type: tabular.Type,
+    pub transform: tabular.Transform,
+    pub value: tabular.Datum,
+}
+
+/// Per-file adaptation metadata derived from table schema and a manifest `Entry`.
+pub struct FileAdapt {
+    pub cols: Vec<FileCol>,
+    pub parts: Vec<FilePart>,
+}
+
+/// Builds a `FileAdapt` context from `t`, `d`, and manifest `Entry` `e`.
+/// Optional `present_ids` and `physical_types` allow callers (e.g. footer inspection or tests) to
+/// override manifest-inferred presence and widened physical types.
+pub fn FileAdapt.from_entry(
+    t: tabular.Table, d: ScanDraft, e: tabular.Entry,
+    present_ids: Option<Vec<i32>> = .None, physical_types: Vec<(i32, tabular.Type)> = [],
+) -> FileAdapt {
+    let cols: Vec<FileCol> = []
+    let parts: Vec<FilePart> = []
+    let ps: Option<tabular.PartSpec> = t.spec(e.spec_id)
+    let can_infer_missing: bool = t.snapshot is .Some(_) && e.content == .Data && !e.unwanted
+        && e.format == "parquet" && e.rows > 0 && e.sizes.len() > 0 && !t.mapped
+    for i in 0..d.ids.len() {
+        // Keep synthesized columns and nested leaf pruning (`Column.wanted`/`paths`) strictly orthogonal.
+        if d.spec.is_made(i) || d.types[i] is .Nested(_) { continue }
+        let fid: i32 = d.spec.columns[i].field_id
+        let .Some(field) = t.field_by_id(fid) else { continue }
+        if field.nested.len() > 0 { continue }
+        let col_id: u64 = d.ids[i]
+        if ps is .Some(s) {
+            for k in 0..std.num.min(s.fields.len(), e.partition.len()) {
+                let pf: tabular.PartField = s.fields[k]
+                if pf.source_id != fid || pf.transform is .Void | .Unknown || e.partition[k] == .Unsaid { continue }
+                parts.push(FilePart { col_id: col_id, source_type: field.typ, transform: pf.transform, value: e.partition[k].clone() })
+            }
+        }
+        let present: bool = match present_ids {
+            .Some(pids) => pids.contains(fid),
+            .None => if can_infer_missing && fid > 0 && !field.inside && !(field.typ is .Other | .Unknown) {
+                e.sizes.any(|x: (i32, u64)| -> bool { x.0 == fid }) || e.bounds.any(|b: tabular.Bounds| -> bool { b.field_id == fid })
+            } else { true },
+        }
+        let ptyp: Option<tabular.Type> = match lookup_phys_type(physical_types, fid) {
+            .Some(pt) => .Some(pt),
+            .None => infer_phys_type(field.typ, fid, e),
+        }
+        cols.push(FileCol { col_id: col_id, field: move field, expr_type: d.types[i], present: present, physical_type: ptyp })
+    }
+    FileAdapt { cols: move cols, parts: move parts }
+}
+
+priv fn lookup_phys_type(types: Vec<(i32, tabular.Type)>, fid: i32) -> Option<tabular.Type> {
+    for (id, t) in types { if id == fid { return .Some(t) } }
+    .None
+}
+
+/// Infers narrower physical storage type from Iceberg single-value manifest bounds (e.g. 4-byte bounds
+/// on a widened `.Long` column prove the file stores `INT32`).
+priv fn infer_phys_type(logical: tabular.Type, fid: i32, e: tabular.Entry) -> Option<tabular.Type> {
+    if !(logical is .Long | .Double) { return .None }
+    for b in e.bounds {
+        if b.field_id != fid { continue }
+        if b.lo is .Some(lb) && b.hi is .Some(hb) && lb.len() == 4 && hb.len() == 4 {
+            return .Some(if logical == .Long { .Int } else { .Float })
+        }
+    }
+    .None
+}
+
+// ---- Datum -> Ex conversion ----
+
+/// Converts an Iceberg `Datum` (partition value or initial default) to an `exec.Ex` constant.
+pub fn datum_to_ex(d: tabular.Datum, field_typ: tabular.Type, expr_typ: exec.Type) -> Option<exec.Ex> {
+    if expr_typ is .Nested(_) { return .None }
+    match d {
+        .Unsaid => .None,
+        .Null => .Some(exec.Ex.null(expr_typ)),
+        .Int(x) => .Some(constant(expr_typ, x)),
+        .Text(b) => {
+            if expr_typ == .Text {
+                let s: str = (try std.text.from_utf8(b)).ok()?
+                return .Some(exec.Ex.text(s))
+            }
+            if expr_typ.is_bytes() { return .Some(exec.Ex.word(expr_typ, exec.show_bytes(expr_typ, b))) }
+            .None
+        }
+        .Raw(b) => {
+            if b.len() == 0 { return .None }
+            match field_typ {
+                .Float | .Double => {
+                    let bits: i64 = tabular.real_bits(b)?
+                    .Some(constant(.Double, bits))
+                }
+                .Decimal { .. } if b.len() <= 16 => .Some(exec.Ex.number(expr_typ, exec.Wide.from_bytes(b))),
+                .Uuid | .Binary | .Json if expr_typ.is_bytes() => .Some(exec.Ex.word(expr_typ, exec.show_bytes(expr_typ, b))),
+                _ => .None,
+            }
+        }
+    }
+}
+
+// ---- Narrow integer range helpers ----
+
+priv fn whole_limits(t: exec.Type) -> Option<(i64, i64)> {
+    match t {
+        .Whole(.I8) => .Some((-128, 127)),
+        .Whole(.I16) => .Some((-32_768, 32_767)),
+        .Whole(.I32) => .Some((-2_147_483_648, 2_147_483_647)),
+        .Whole(.U8) => .Some((0, 255)),
+        .Whole(.U16) => .Some((0, 65_535)),
+        .Whole(.U32) => .Some((0, 4_294_967_295)),
+        _ => .None,
+    }
+}
+
+priv fn physical_int_limits(t: tabular.Type) -> Option<(i64, i64)> {
+    match t {
+        .Int => .Some((-2_147_483_648, 2_147_483_647)),
+        _ => .None,
+    }
+}
+
+priv fn find_col(file: FileAdapt, col_id: u64) -> Option<u64> {
+    for i in 0..file.cols.len() { if file.cols[i].col_id == col_id { return .Some(i) } }
+    .None
+}
+
+// ---- Non-identity partition transform proofs ----
+
+/// Extracts column id under optional harmless casts (`Date -> Timestamp`, `Within`).
+priv fn bare_col_id(e: exec.Ex) -> Option<u64> {
+    if e.op == .Col { return .Some(e.v.to_u64()) }
+    if e.op == .Call(.Maths(.Within)) && e.args.len() >= 1 { return bare_col_id(e.args[0]) }
+    if e.op == .Cast && e.args.len() == 1 && e.args[0].op == .Col {
+        if e.args[0].typ == .Date && e.typ.is_moment() { return .Some(e.args[0].v.to_u64()) }
+    }
+    .None
+}
+
+/// Evaluates `f(col)` when a file's non-identity partition transform fixes its result for every row.
+priv fn eval_part_call(e: exec.Ex, file: FileAdapt) -> Option<exec.Ex> {
+    if e.args.len() == 0 { return .None }
+    let cid: u64 = bare_col_id(e.args[0])?
+    for p in file.parts {
+        if p.col_id != cid { continue }
+        if p.transform == .Identity { continue }
+        // A transform of NULL is NULL (except Void, already skipped).
+        if p.value == .Null {
+            if e.op is .Call(.Year | .Month | .Day | .Quarter | .Dow | .Hour | .TruncYear | .TruncQuarter | .TruncMonth | .TruncDay)
+                || e.op == .Bucket || (e.op == .Cast && e.typ == .Date) {
+                return .Some(exec.Ex.null(e.typ))
+            }
+            continue
+        }
+        if e.op == .Bucket && p.transform is .Bucket { n } && e.v == n.to_i64() {
+            if p.value is .Int(b) { return .Some(constant(e.typ, b)) }
+        }
+        if e.op == .Call(.StartsWith) && e.args.len() == 2 && e.args[1].op == .Const && e.args[1].typ == .Text {
+            if p.transform is .Truncate { width } && p.value is .Text(pb) {
+                let needle: [u8] = e.args[1].s
+                if utf8_chars(needle) <= width.to_u64() {
+                    let ok: bool = pb.len() >= needle.len() && pb[0..needle.len()] == needle
+                    return .Some(exec.Ex.truth(ok))
+                }
+            }
+        }
+        let .Int(pv) = p.value else { continue }
+        // Guard pre-1970 old Iceberg writers that rounded negative time transforms toward 0.
+        if pv < 0 { continue }
+        if eval_time_part(e.op, e.typ, p.transform, pv) is .Some(res) { return .Some(res) }
+    }
+    .None
+}
+
+priv fn utf8_chars(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for x in b { if (x & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+priv fn day_const(typ: exec.Type, day: i64) -> Option<exec.Ex> {
+    if typ == .Date { return .Some(constant(.Date, day)) }
+    if typ.is_moment() { return .Some(constant(typ, exec.midnight(day)?)) }
+    .None
+}
+
+priv fn eval_time_part(op: exec.Op, typ: exec.Type, tr: tabular.Transform, pv: i64) -> Option<exec.Ex> {
+    match tr {
+        .Year => {
+            let y: i64 = 1970 + pv
+            match op {
+                .Call(.Year) => .Some(constant(typ, y)),
+                .Call(.TruncYear) => day_const(typ, tabular.day_of(y, 1, 1)),
+                _ => .None,
+            }
+        }
+        .Month => {
+            let y: i64 = 1970 + pv / 12
+            let m: i64 = (pv % 12) + 1
+            match op {
+                .Call(.Year) => .Some(constant(typ, y)),
+                .Call(.Month) => .Some(constant(typ, m)),
+                .Call(.Quarter) => .Some(constant(typ, (m - 1) / 3 + 1)),
+                .Call(.TruncYear) => day_const(typ, tabular.day_of(y, 1, 1)),
+                .Call(.TruncMonth) => day_const(typ, tabular.day_of(y, m, 1)),
+                _ => .None,
+            }
+        }
+        .Day => eval_from_day(op, typ, pv),
+        .Hour => {
+            let day: i64 = pv / 24
+            let hour: i64 = pv % 24
+            if op == .Call(.Hour) { return .Some(constant(typ, hour)) }
+            eval_from_day(op, typ, day)
+        }
+        _ => .None,
+    }
+}
+
+priv fn eval_from_day(op: exec.Op, typ: exec.Type, day: i64) -> Option<exec.Ex> {
+    match op {
+        .Cast if typ == .Date => .Some(constant(.Date, day)),
+        .Call(.TruncDay) => day_const(typ, day),
+        .Call(f) if f is .Year | .Month | .Day | .Quarter | .Dow => .Some(constant(typ, exec.date_part(f, day, false))),
+        .Call(f) if f is .TruncYear | .TruncQuarter | .TruncMonth => day_const(typ, exec.date_part(f, day, false)),
+        _ => .None,
+    }
+}
+
+// ---- Widening cast literal pushdown ----
+
+/// Describes a narrow integer column (either explicit `Cast(col_narrow, wide)` or evolved file `INT32`).
+priv struct NarrowCol {
+    priv inner: exec.Ex,
+    priv target_typ: exec.Type,
+    priv explicit_cast: bool,
+    priv lo: i64,
+    priv hi: i64,
+    priv required: bool,
+}
+
+priv fn detect_narrow(e: exec.Ex, file: FileAdapt) -> Option<NarrowCol> {
+    // Form 1: explicit widening cast `Cast(col_i32 as i64)`.
+    if e.op == .Cast && e.args.len() == 1 && e.typ.is_whole() && e.args[0].op == .Col {
+        if whole_limits(e.args[0].typ) is .Some((lo, hi)) {
+            if exec.holds_all(e.typ, e.args[0].typ) {
+                let req: bool = if find_col(file, e.args[0].v.to_u64()) is .Some(idx) { file.cols[idx].field.required } else { false }
+                return .Some(NarrowCol { inner: e.args[0].clone(), target_typ: e.args[0].typ, explicit_cast: true, lo: lo, hi: hi, required: req })
+            }
+        }
+    }
+    // Form 2: logical `BIGINT` column whose physical type in this older file is `INT32`.
+    if e.op == .Col && e.typ == .Int {
+        let idx: u64 = find_col(file, e.v.to_u64())?
+        let ptyp: tabular.Type = file.cols[idx].physical_type?
+        let (lo, hi) = physical_int_limits(ptyp)?
+        return .Some(NarrowCol { inner: e.clone(), target_typ: e.typ, explicit_cast: false, lo: lo, hi: hi, required: file.cols[idx].field.required })
+    }
+    .None
+}
+
+/// Evaluates `col op lit` when `lit` is outside `[lo, hi]` or on a degenerate boundary.
+/// Returns `.Some(true)` if always true for non-null `col`, `.Some(false)` if impossible, `.None` if non-trivial.
+priv fn classify_narrow_cmp(op: exec.Op, flipped: bool, lo: i64, hi: i64, lit: exec.Wide) -> Option<bool> {
+    let wlo: exec.Wide = exec.Wide.of(lo)
+    let whi: exec.Wide = exec.Wide.of(hi)
+    let below: bool = lit.cmp(wlo) == .Less
+    let above: bool = lit.cmp(whi) == .Greater
+    let at_lo: bool = lit == wlo
+    let at_hi: bool = lit == whi
+    // Normalize to `col eff lit` (where flipped `lit < col` means `col > lit`).
+    match op {
+        .Eq => if below || above { .Some(false) } else { .None },
+        .NotEq => if below || above { .Some(true) } else { .None },
+        .Less if !flipped => if below || at_lo { .Some(false) } else if above { .Some(true) } else { .None },
+        .LessEq if !flipped => if below { .Some(false) } else if above || at_hi { .Some(true) } else { .None },
+        .Less => if above || at_hi { .Some(false) } else if below { .Some(true) } else { .None },
+        .LessEq => if above { .Some(false) } else if below || at_lo { .Some(true) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn push_narrow_cmp(e: exec.Ex, file: FileAdapt, positive: bool) -> Option<exec.Ex> {
+    if !(e.op is .Eq | .NotEq | .Less | .LessEq) || e.args.len() != 2 { return .None }
+    let (flipped, col_ex, lit_ex): (bool, view exec.Ex, view exec.Ex) = if e.args[1].op == .Const && e.args[1].typ.is_whole() {
+        (false, e.args[0], e.args[1])
+    } else if e.args[0].op == .Const && e.args[0].typ.is_whole() {
+        (true, e.args[1], e.args[0])
+    } else { return .None }
+    let nc: NarrowCol = detect_narrow(col_ex, file)?
+    let w: exec.Wide = lit_ex.value()
+    if classify_narrow_cmp(e.op, flipped, nc.lo, nc.hi, w) is .Some(result) {
+        if !result {
+            if positive || nc.required { return .Some(exec.Ex.truth(false)) }
+            return .None
+        }
+        if nc.required { return .Some(exec.Ex.truth(true)) }
+        if positive { return .Some(exec.Ex.not(exec.Ex.call1(.IsNull, .Bool, move nc.inner))) }
+        return .None
+    }
+    // Literal fits in `[nc.lo, nc.hi]`: push explicit widening cast onto the literal side.
+    if !nc.explicit_cast { return .None }
+    let v: i64 = w.narrow()?
+    let narrow_lit: exec.Ex = constant(nc.target_typ, v)
+    if flipped {
+        .Some(exec.Ex.call2(e.op, .Bool, move narrow_lit, move nc.inner))
+    } else {
+        .Some(exec.Ex.call2(e.op, .Bool, move nc.inner, move narrow_lit))
+    }
+}
+
+priv fn push_narrow_in(e: exec.Ex, file: FileAdapt, positive: bool) -> Option<exec.Ex> {
+    if e.op != .In || e.args.len() < 2 { return .None }
+    let nc: NarrowCol = detect_narrow(e.args[0], file)?
+    for v in e.args[1..] { if v.op != .Const || !v.typ.is_whole() { return .None } }
+    let wlo: exec.Wide = exec.Wide.of(nc.lo)
+    let whi: exec.Wide = exec.Wide.of(nc.hi)
+    let kept: Vec<exec.Ex> = [nc.inner.clone()]
+    let dropped_any: bool = false
+    for v in e.args[1..] {
+        let w: exec.Wide = v.value()
+        if w.cmp(wlo) == .Less || w.cmp(whi) == .Greater {
+            dropped_any = true
+            continue
+        }
+        let n: i64 = w.narrow()?
+        kept.push(constant(nc.target_typ, n))
+    }
+    if !nc.explicit_cast && !dropped_any { return .None }
+    if kept.len() == 1 {
+        return if positive || nc.required { .Some(exec.Ex.truth(false)) } else { .None }
+    }
+    if kept.len() == 2 {
+        return .Some(exec.Ex.eq(kept[0].clone(), kept[1].clone()))
+    }
+    .Some(exec.Ex { op: .In, typ: .Bool, args: move kept })
+}
+
+// ---- Owned-move expression adaptation ----
+
+/// Adapts `ex` to a specific file's partition constants, missing columns/defaults, and widened
+/// physical column types using owned-move `Edited<exec.Ex>` traversal, folding immediately when changed.
+pub fn adapt_for_file(move ex: exec.Ex, file: FileAdapt, positive: bool = true) -> exec.Ex {
+    if file.cols.len() == 0 && file.parts.len() == 0 { return ex }
+    // Phase 1: substitute partition constants and missing-column defaults, then fold constants immediately.
+    let sub: Edited<exec.Ex> = adapt_subst(move ex, file)
+    let folded: exec.Ex = if sub.changed { settled_filter(sub.node) } else { move sub.node }
+    if folded.is_const() { return folded }
+    // Phase 2: push widening casts onto literals and fold resulting boolean constants without re-widening narrow columns.
+    adapt_narrow(move folded, file, positive).node
+}
+
+priv fn adapt_subst(move e: exec.Ex, file: FileAdapt) -> Edited<exec.Ex> {
+    // 1. Non-identity partition transform proofs (e.g. `year(ts)` -> `2025`) before recursing into `ts`.
+    if eval_part_call(e, file) is .Some(c) { return Edited.skip(move c, true) }
+    // 2. Column substitution: identity partition constant or missing column (`NULL` / Iceberg v3 default).
+    if e.op == .Col {
+        if e.typ is .Nested(_) { return Edited.same(move e) }
+        let cid: u64 = e.v.to_u64()
+        for p in file.parts {
+            if p.col_id == cid && p.transform == .Identity {
+                if datum_to_ex(p.value, p.source_type, e.typ) is .Some(c) { return Edited.made(move c) }
+            }
+        }
+        if find_col(file, cid) is .Some(idx) {
+            if !file.cols[idx].present {
+                if datum_to_ex(file.cols[idx].field.initial, file.cols[idx].field.typ, file.cols[idx].expr_type) is .Some(c) {
+                    return Edited.made(move c)
+                }
+            }
+        }
+        return Edited.same(move e)
+    }
+    let changed: bool = false
+    for a in mut e.args {
+        let cur_arg: exec.Ex = std.mem.replace<exec.Ex>(mut a, exec.Ex.truth(false))
+        let r: Edited<exec.Ex> = adapt_subst(move cur_arg, file)
+        a = move r.node
+        changed = changed || r.changed
+    }
+    Edited { node: move e, changed: changed, walk: .Next }
+}
+
+priv fn adapt_narrow(move e: exec.Ex, file: FileAdapt, positive: bool) -> Edited<exec.Ex> {
+    if e.op is .Eq | .NotEq | .Less | .LessEq {
+        if push_narrow_cmp(e, file, positive) is .Some(next) { return Edited.made(move next) }
+        return Edited.same(move e)
+    }
+    if e.op == .In {
+        if push_narrow_in(e, file, positive) is .Some(next) { return Edited.made(move next) }
+        return Edited.same(move e)
+    }
+    if !(e.op is .And | .Or | .Not) { return Edited.same(move e) }
+    let child_pos: bool = positive && (e.op is .And | .Or)
+    let changed: bool = false
+    for a in mut e.args {
+        let cur_arg: exec.Ex = std.mem.replace<exec.Ex>(mut a, exec.Ex.truth(false))
+        let r: Edited<exec.Ex> = adapt_narrow(move cur_arg, file, child_pos)
+        a = move r.node
+        changed = changed || r.changed
+    }
+    if !changed { return Edited.same(move e) }
+    if e.op == .Not && e.args.len() == 1 {
+        let arg: exec.Ex = std.mem.replace<exec.Ex>(mut e.args[0], exec.Ex.truth(false))
+        return Edited.made(negate(move arg))
+    }
+    if e.op == .And {
+        let acc: exec.Ex = exec.Ex.truth(true)
+        for a in move e.args { acc = both(move acc, move a) }
+        return Edited.made(move acc)
+    }
+    if e.op == .Or {
+        let acc: exec.Ex = exec.Ex.truth(false)
+        for a in move e.args { acc = either(move acc, move a) }
+        return Edited.made(move acc)
+    }
+    Edited.made(move e)
+}
+
+/// Adapts every filter predicate in `preds` for data file `e`, folding immediately, and then
+/// validates any remaining predicates against per-file `[min, max]` bounds via bidirectional intervals.
+/// Returns `false` if no row in `e` can pass.
+pub fn adapted_allows_file(
+    t: tabular.Table, d: ScanDraft, e: tabular.Entry, preds: Vec<exec.Ex>,
+    present_ids: Option<Vec<i32>> = .None, physical_types: Vec<(i32, tabular.Type)> = [],
+) -> bool {
+    if preds.len() == 0 { return true }
+    let file: FileAdapt = FileAdapt.from_entry(t, d, e, present_ids, physical_types)
+    let remaining: Vec<exec.Ex> = []
+    for p in preds {
+        let adapted: exec.Ex = adapt_for_file(p.clone(), file, true)
+        if adapted.is_false() { return false }
+        if !adapted.is_true() { adapted.conjuncts(mut remaining) }
+    }
+    if remaining.len() == 0 { return true }
+    intervals_allow_file(t, d, e, remaining)
+}

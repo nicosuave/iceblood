@@ -1,0 +1,455 @@
+/// Unit and end-to-end SQL tests for owned-move `Edited<T>` tree algebra (`walk.blood`),
+/// bidirectional multi-column `Interval` arithmetic (`interval.blood`), and expression-level
+/// per-file schema adaptation (`adapt_file.blood`).
+namespace engine
+
+// ---- Helpers for synthetic plans, tables, and manifest entries ----
+
+priv fn deep_plan(depth: u64) -> Plan {
+    let p: Plan = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+    for _ in 0..depth {
+        p = Plan.Filter { input: move p, all: [exec.Ex.call2(.Less, .Bool, exec.Ex.col(0, .Int), exec.Ex.int(100))] }
+    }
+    p
+}
+
+priv fn deep_ex(depth: u64) -> exec.Ex {
+    let e: exec.Ex = exec.Ex.col(0, .Int)
+    for _ in 0..depth {
+        e = exec.Ex.call2(.Add, .Int, move e, exec.Ex.int(1))
+    }
+    e
+}
+
+priv fn make_entry(url: str, spec_id: i32, partition: Vec<tabular.Datum>, bounds: Vec<tabular.Bounds>, sizes: Vec<(i32, u64)> = [], rows: u64 = 1000) -> tabular.Entry {
+    tabular.Entry {
+        content: .Data,
+        url: url.clone(),
+        format: "parquet",
+        spec_id: spec_id,
+        partition: partition.clone(),
+        rows: rows,
+        size: 4096,
+        seq: 1,
+        bounds: bounds.clone(),
+        equality_ids: [],
+        referenced: .None,
+        blob_at: 0,
+        blob_len: 0,
+        sizes: sizes.clone(),
+    }
+}
+
+priv fn int_bounds(fid: i32, typ: tabular.Type, lo: i64, hi: i64, nulls: i64 = 0) -> tabular.Bounds {
+    tabular.Bounds {
+        field_id: fid,
+        lo: tabular.encode_value(typ, .Int(lo)),
+        hi: tabular.encode_value(typ, .Int(hi)),
+        values: 1000,
+        nulls: nulls,
+    }
+}
+
+priv fn mock_table(fields: Vec<tabular.Field>, specs: Vec<tabular.PartSpec> = []) -> tabular.Table {
+    tabular.Table {
+        location: "mem://t",
+        version: 2,
+        fields: fields.clone(),
+        past: [],
+        specs: specs.clone(),
+        snapshot: .Some(tabular.Snapshot { id: 1, seq: 1, list: "", manifests: [] }),
+        aliases: [],
+    }
+}
+
+// ---- Part 1: Owned-move Edited<T> tree algebra tests ----
+
+test "Edited<T> dirty-flag propagation and zero-allocation identity traversal on deep Plan and Ex" {
+    let p: Plan = deep_plan(50)
+    // Read-only borrow visitor counts all 51 nodes with zero heap allocations.
+    let seen: u64 = 0
+    let v0: u64 = std.perf.heap_allocs()
+    let w: Walk = visit_plan(p, |_: Plan| -> Walk { seen += 1; .Next })
+    let v1: u64 = std.perf.heap_allocs()
+    assert w == .Next
+    assert seen == 51
+    assert v1 == v0
+
+    // Early Stop halts after 10 nodes with zero allocations.
+    let stopped_at: u64 = 0
+    let w2: Walk = visit_plan(p, |_: Plan| -> Walk {
+        stopped_at += 1
+        if stopped_at == 10 { .Stop } else { .Next }
+    })
+    assert w2 == .Stop
+    assert stopped_at == 10
+
+    // Identity transform_ex_up and visit_ex on a deep 50-level Ex perform zero heap allocations.
+    let ex: exec.Ex = deep_ex(50)
+    let e0: u64 = std.perf.heap_allocs()
+    let er: Edited<exec.Ex> = transform_ex_up(move ex, |move x: exec.Ex| -> Edited<exec.Ex> { Edited.same(move x) })
+    let e1: u64 = std.perf.heap_allocs()
+    assert !er.changed
+    assert e1 == e0
+
+    let ex_nodes: u64 = 0
+    let e2: u64 = std.perf.heap_allocs()
+    let _ = visit_ex(er.node, |_: exec.Ex| -> Walk { ex_nodes += 1; .Next })
+    let e3: u64 = std.perf.heap_allocs()
+    assert ex_nodes == 101
+    assert e3 == e2
+
+    // Identity apply_plan_up and apply_plan_down on a 50-node deep Plan perform zero heap allocations.
+    let a0: u64 = std.perf.heap_allocs()
+    let r1: Edited<Plan> = apply_plan_up(move p, |_: Plan| -> Edited<Option<Plan>> { Edited.same(.None) })
+    let a1: u64 = std.perf.heap_allocs()
+    assert !r1.changed
+    assert r1.walk == .Next
+    assert a1 == a0
+
+    let a2: u64 = std.perf.heap_allocs()
+    let r2: Edited<Plan> = apply_plan_down(move r1.node, |_: Plan| -> Edited<Option<Plan>> { Edited.same(.None) })
+    let a3: u64 = std.perf.heap_allocs()
+    assert !r2.changed
+    assert r2.walk == .Next
+    assert a3 == a2
+}
+
+test "transform_down_up respects Skip, Stop, and propagates dirty flag from leaf to root" {
+    let p: Plan = deep_plan(5)
+    // Flip a single leaf Scan table id from 0 -> 7 and verify changed propagates to root.
+    let r: Edited<Plan> = transform_up(move p, |move n: Plan| -> Edited<Plan> {
+        if n is .Scan { table: 0, .. } {
+            let .Scan { ids, fields, filter, extra, .. } = move n else { return Edited.same(.One) }
+            return Edited.made(Plan.Scan { table: 7, ids: move ids, fields: move fields, filter: move filter, extra: move extra })
+        }
+        Edited.same(move n)
+    })
+    assert r.changed
+    let found_table: u64 = 0
+    let _ = visit_plan(r.node, |n: Plan| -> Walk {
+        if n is .Scan { table, .. } { found_table = table; return .Stop }
+        .Next
+    })
+    assert found_table == 7
+
+    // Skip in transform_down_up skips descendants while still running `up` on the skipped node.
+    let down_count: u64 = 0
+    let up_count: u64 = 0
+    let r2: Edited<Plan> = transform_down_up(
+        move r.node,
+        |move n: Plan| -> Edited<Plan> { down_count += 1; Edited.skip(move n, false) },
+        |move n: Plan| -> Edited<Plan> { up_count += 1; Edited.made(move n) },
+    )
+    assert down_count == 1
+    assert up_count == 1
+    assert r2.changed
+}
+
+// ---- Part 2: Bidirectional multi-column Interval arithmetic tests ----
+
+test "bidirectional Interval derives b > 15 from a BETWEEN 10 AND 20 AND a + b > 35 and detects contradictions" {
+    let a: exec.Ex = exec.Ex.col(0, .Int)
+    let b: exec.Ex = exec.Ex.col(1, .Int)
+    let p1: exec.Ex = exec.Ex.call2(.LessEq, .Bool, exec.Ex.int(10), a.clone())
+    let p2: exec.Ex = exec.Ex.call2(.LessEq, .Bool, a.clone(), exec.Ex.int(20))
+    let p3: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(35), exec.Ex.call2(.Add, .Int, a.clone(), b.clone()))
+
+    let bounds: Map<u64, Interval> = Map.new()
+    assert propagate_all([p1.clone(), p2.clone(), p3.clone()], mut bounds)
+    assert bounds.lookup(0) == .Some(Interval.range(.Some(10), .Some(20)))
+    assert bounds.lookup(1) == .Some(Interval.range(.Some(16), .None))
+
+    // Adding `b <= 15` must prove a contradiction.
+    let p4: exec.Ex = exec.Ex.call2(.LessEq, .Bool, b.clone(), exec.Ex.int(15))
+    let bounds2: Map<u64, Interval> = Map.new()
+    assert !propagate_all([p1.clone(), p2.clone(), p3.clone(), p4.clone()], mut bounds2)
+
+    // tighten_intervals emits `16 <= b` into the filter list and detects contradiction when `b <= 15` is added.
+    let cols: Vec<ColumnInfo> = [ColumnInfo { name: "a", typ: .Int }, ColumnInfo { name: "b", typ: .Int }]
+    let all: Vec<exec.Ex> = [p1.clone(), p2.clone(), p3.clone()]
+    assert tighten_intervals(mut all, cols)
+    assert all.contains(exec.Ex.call2(.LessEq, .Bool, exec.Ex.int(16), b.clone()))
+
+    let bad: Vec<exec.Ex> = [p1, p2, p3, p4]
+    assert !tighten_intervals(mut bad, cols)
+}
+
+test "Interval handles overflow saturation (DF #22027), division by interval containing 0, and CASE/OR/NOT" {
+    // Overflow saturation: i64::MAX + 1 widens hi to unbounded (.None) instead of trapping or wrapping.
+    let big: Interval = Interval.range(.Some(std.i64.MAX - 5), .Some(std.i64.MAX))
+    let sum: Interval = interval_add(big, Interval.point(10))
+    assert !sum.empty
+    assert sum.lo is .None && sum.hi is .None
+
+    // -i64::MIN widens hi to unbounded.
+    let neg_min: Interval = interval_neg(Interval.range(.Some(std.i64.MIN), .Some(-1)))
+    assert neg_min == Interval.range(.Some(1), .None)
+
+    // Multiplication overflow widens conservatively.
+    let prod: Interval = interval_mul(Interval.range(.Some(1_000_000_000_000), .Some(2_000_000_000_000)), Interval.point(10_000_000))
+    assert !prod.empty
+    assert prod.lo is .None && prod.hi is .None
+
+    // Division by interval containing 0 MUST yield unbounded, never trap.
+    let num: Interval = Interval.range(.Some(10), .Some(20))
+    assert interval_div(num, Interval.range(.Some(-5), .Some(5))) == Interval.any()
+    assert interval_div(num, Interval.range(.Some(0), .Some(10))) == Interval.any()
+    assert interval_div(num, Interval.range(.Some(-10), .Some(0))) == Interval.any()
+    assert interval_div(num, Interval.point(0)) == Interval.any()
+    // Strictly positive / negative divisors yield tight bounds.
+    assert interval_div(Interval.range(.Some(10), .Some(20)), Interval.range(.Some(2), .Some(5))) == Interval.range(.Some(2), .Some(10))
+    assert interval_div(Interval.range(.Some(10), .Some(20)), Interval.point(-2)) == Interval.range(.Some(-10), .Some(-5))
+
+    // Inverse of truncating integer division `x // 10 = 0` -> `[-9, 9]`.
+    let div_eq: exec.Ex = exec.Ex.eq(exec.Ex.call2(.IntDiv, .Int, exec.Ex.col(0, .Int), exec.Ex.int(10)), exec.Ex.int(0))
+    let db: Map<u64, Interval> = Map.new()
+    assert propagate_all([div_eq], mut db)
+    assert db.lookup(0) == .Some(Interval.range(.Some(-9), .Some(9)))
+
+    // OR propagation: `(a = 10 OR a = 20) AND a > 15` narrows `a` to `[20, 20]`.
+    let a: exec.Ex = exec.Ex.col(0, .Int)
+    let or_ex: exec.Ex = exec.Ex { op: .Or, typ: .Bool, args: [exec.Ex.eq(a.clone(), exec.Ex.int(10)), exec.Ex.eq(a.clone(), exec.Ex.int(20))] }
+    let gt15: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(15), a.clone())
+    let ob: Map<u64, Interval> = Map.new()
+    assert propagate_all([or_ex, gt15], mut ob)
+    assert ob.lookup(0) == .Some(Interval.point(20))
+
+    // NULL safety: NOT(NULL) must evaluate to Any, not True.
+    let not_null: exec.Ex = exec.Ex.not(exec.Ex.null(.Bool))
+    assert eval_bool(not_null, Map.new()) == .Any
+
+    // CASE union of branches: non-constant `a > 0` may be NULL so ELSE stays in union.
+    let cond: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), a.clone())
+    let case_ex: exec.Ex = exec.Ex { op: .Case, typ: .Int, args: [cond, exec.Ex.int(10), exec.Ex.int(50)] }
+    let cb: Map<u64, Interval> = Map.new()
+    cb.insert(0, Interval.range(.Some(1), .Some(5)))
+    assert eval_bounds(case_ex, cb) == Interval.range(.Some(10), .Some(50))
+}
+
+test "intervals_allow_file prunes files violating l_shipdate > l_receiptdate + 30" {
+    let t: tabular.Table = mock_table([
+        tabular.Field { id: 1, name: "l_shipdate", typ: .Date, required: false, initial: .Null },
+        tabular.Field { id: 2, name: "l_receiptdate", typ: .Date, required: false, initial: .Null },
+    ])
+    let cols: Vec<ColumnInfo> = [ColumnInfo { name: "l_shipdate", typ: .Date }, ColumnInfo { name: "l_receiptdate", typ: .Date }]
+    // l_receiptdate + 30 < l_shipdate
+    let pred: exec.Ex = exec.Ex.call2(
+        .Less, .Bool,
+        exec.Ex.call2(.Add, .Date, exec.Ex.col(1, .Date), exec.Ex.int(30)),
+        exec.Ex.col(0, .Date),
+    )
+    let rest: Vec<exec.Ex> = []
+    let d: ScanDraft = draft_scan(t, 0, [0, 1], [0, 1], [], [pred.clone()], cols, mut rest)
+
+    // File 1: shipdate in [100, 125], receiptdate in [100, 150] -> max(shipdate)=125 <= min(receiptdate)+30=130 -> PRUNED.
+    let f_pruned: tabular.Entry = make_entry("mem://f1.parquet", 0, [], [
+        int_bounds(1, .Date, 100, 125),
+        int_bounds(2, .Date, 100, 150),
+    ])
+    assert !intervals_allow_file(t, d, f_pruned, [pred.clone()])
+    assert !draft_allows_file(t, d, f_pruned)
+
+    // Boundary: max(shipdate)=130 == min(receiptdate)+30=130 (strict `>`) -> PRUNED.
+    let f_edge: tabular.Entry = make_entry("mem://f2.parquet", 0, [], [
+        int_bounds(1, .Date, 100, 130),
+        int_bounds(2, .Date, 100, 150),
+    ])
+    assert !intervals_allow_file(t, d, f_edge, [pred.clone()])
+
+    // File 3: max(shipdate)=131 > min(receiptdate)+30=130 -> ALLOWED.
+    let f_keep: tabular.Entry = make_entry("mem://f3.parquet", 0, [], [
+        int_bounds(1, .Date, 100, 131),
+        int_bounds(2, .Date, 100, 150),
+    ])
+    assert intervals_allow_file(t, d, f_keep, [pred])
+    assert draft_allows_file(t, d, f_keep)
+}
+
+// ---- Part 3: Expression-level per-file adapt_for_file tests ----
+
+test "adapt_for_file substitutes missing columns with NULL or Iceberg v3 initial defaults and folds" {
+    let t: tabular.Table = mock_table([
+        tabular.Field { id: 1, name: "id", typ: .Long, required: true, initial: .Null },
+        tabular.Field { id: 2, name: "added_null", typ: .Long, required: false, initial: .Null },
+        tabular.Field { id: 3, name: "added_default", typ: .Long, required: false, initial: .Int(42) },
+    ])
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "id", typ: .Int },
+        ColumnInfo { name: "added_null", typ: .Int },
+        ColumnInfo { name: "added_default", typ: .Int },
+    ]
+    let rest: Vec<exec.Ex> = []
+    let d: ScanDraft = draft_scan(t, 0, [0, 1, 2], [0, 1, 2], [], [], cols, mut rest)
+    // Older Parquet file only contains column 1 in `sizes` and `bounds`.
+    let old_file: tabular.Entry = make_entry("mem://old.parquet", 0, [], [int_bounds(1, .Long, 1, 100)], [(1, 2048)])
+    let fa: FileAdapt = FileAdapt.from_entry(t, d, old_file)
+
+    // `added_null > 1` -> NULL -> prunes file!
+    let gt1: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(1), exec.Ex.col(1, .Int))
+    let adapted_null: exec.Ex = adapt_for_file(gt1.clone(), fa)
+    assert adapted_null.op == .Null
+    assert adapted_null.is_false()
+    assert !adapted_allows_file(t, d, old_file, [gt1])
+
+    // `added_null IS NULL` -> true -> keeps file!
+    let is_null_ex: exec.Ex = exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(1, .Int))
+    assert adapt_for_file(is_null_ex.clone(), fa).is_true()
+    assert adapted_allows_file(t, d, old_file, [is_null_ex])
+
+    // Iceberg v3 initial default = 42: `added_default > 100` -> false (prunes), `added_default > 10` -> true (keeps).
+    let def_gt100: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(100), exec.Ex.col(2, .Int))
+    let def_gt10: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(10), exec.Ex.col(2, .Int))
+    assert adapt_for_file(def_gt100.clone(), fa).is_false()
+    assert !adapted_allows_file(t, d, old_file, [def_gt100])
+    assert adapt_for_file(def_gt10.clone(), fa).is_true()
+    assert adapted_allows_file(t, d, old_file, [def_gt10])
+}
+
+test "adapt_for_file pushes widening INT32->INT64 casts onto literals and guards out-of-range overflow" {
+    let f_nullable = tabular.Field { id: 1, name: "x", typ: .Long, required: false, initial: .Null }
+    let f_required = tabular.Field { id: 2, name: "y", typ: .Long, required: true, initial: .Null }
+    let fa = FileAdapt {
+        cols: [
+            FileCol { col_id: 0, field: f_nullable.clone(), expr_type: .Whole(.I32), present: true, physical_type: .Some(.Int) },
+            FileCol { col_id: 1, field: move f_required, expr_type: .Whole(.I32), present: true, physical_type: .Some(.Int) },
+            FileCol { col_id: 2, field: f_nullable.clone(), expr_type: .Int, present: true, physical_type: .Some(.Int) },
+        ],
+        parts: [],
+    }
+
+    // 1. In-range literal: `cast(col_i32 as i64) = 123_i64` -> `col_i32 = 123_i32`.
+    let cast_x: exec.Ex = exec.Ex.call1(.Cast, .Int, exec.Ex.col(0, .Whole(.I32)))
+    let eq_123: exec.Ex = exec.Ex.eq(cast_x.clone(), exec.Ex.int(123))
+    let pushed: exec.Ex = adapt_for_file(eq_123, fa)
+    assert pushed == exec.Ex.eq(exec.Ex.col(0, .Whole(.I32)), constant(.Whole(.I32), 123))
+
+    // 2. Out-of-range literal: `cast(col_i32 as i64) = 123_000_000_000_i64` -> `false`.
+    let eq_huge: exec.Ex = exec.Ex.eq(cast_x.clone(), exec.Ex.int(123_000_000_000))
+    assert adapt_for_file(eq_huge.clone(), fa).is_false()
+
+    // 3. Out-of-range `<` on nullable vs required: required -> `true`, nullable -> `NOT(x IS NULL)`.
+    let lt_huge_req: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.call1(.Cast, .Int, exec.Ex.col(1, .Whole(.I32))), exec.Ex.int(123_000_000_000))
+    assert adapt_for_file(lt_huge_req, fa).is_true()
+    let lt_huge_null: exec.Ex = exec.Ex.call2(.Less, .Bool, cast_x.clone(), exec.Ex.int(123_000_000_000))
+    assert adapt_for_file(lt_huge_null, fa) == exec.Ex.not(exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(0, .Whole(.I32))))
+
+    // 4. Negated out-of-range on nullable column stays NULL-safe (does NOT fold to `true`).
+    let not_eq_huge: exec.Ex = exec.Ex.not(eq_huge)
+    assert !adapt_for_file(not_eq_huge, fa).is_true()
+
+    // 5. IN list filters out-of-range literals and narrows in-range ones.
+    let in_ex: exec.Ex = exec.Ex { op: .In, typ: .Bool, args: [cast_x.clone(), exec.Ex.int(5), exec.Ex.int(123_000_000_000)] }
+    assert adapt_for_file(in_ex, fa) == exec.Ex.eq(exec.Ex.col(0, .Whole(.I32)), constant(.Whole(.I32), 5))
+    let in_all_oob: exec.Ex = exec.Ex { op: .In, typ: .Bool, args: [cast_x, exec.Ex.int(123_000_000_000), exec.Ex.int(-9_000_000_000)] }
+    assert adapt_for_file(in_all_oob, fa).is_false()
+
+    // 6. Evolved physical INT32 column under logical INT64 (inferred from 4-byte manifest bounds!).
+    let t: tabular.Table = mock_table([f_nullable])
+    let rest: Vec<exec.Ex> = []
+    let d: ScanDraft = draft_scan(t, 0, [0], [0], [], [], [ColumnInfo { name: "x", typ: .Int }], mut rest)
+    let old_i32_file: tabular.Entry = make_entry("mem://i32.parquet", 0, [], [int_bounds(1, .Int, -100, 1000)], [(1, 1024)])
+    let new_i64_file: tabular.Entry = make_entry("mem://i64.parquet", 0, [], [int_bounds(1, .Long, 0, 200_000_000_000)], [(1, 1024)])
+    let evolved_eq: exec.Ex = exec.Ex.eq(exec.Ex.col(0, .Int), exec.Ex.int(123_000_000_000))
+    assert !adapted_allows_file(t, d, old_i32_file, [evolved_eq.clone()])
+    assert adapted_allows_file(t, d, new_i64_file, [evolved_eq])
+}
+
+test "adapt_for_file substitutes identity and non-identity Iceberg partition constants (year/day)" {
+    let spec_year = tabular.PartSpec {
+        id: 0,
+        fields: [
+            tabular.PartField { source_id: 1, field_id: 1000, transform: .Identity },
+            tabular.PartField { source_id: 2, field_id: 1001, transform: .Year },
+            tabular.PartField { source_id: 3, field_id: 1002, transform: .Day },
+        ],
+    }
+    let t: tabular.Table = mock_table([
+        tabular.Field { id: 1, name: "region", typ: .Int, required: true, initial: .Null },
+        tabular.Field { id: 2, name: "ts", typ: .Timestamp, required: true, initial: .Null },
+        tabular.Field { id: 3, name: "d", typ: .Date, required: true, initial: .Null },
+    ], [spec_year])
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "region", typ: .Int },
+        ColumnInfo { name: "ts", typ: .Timestamp },
+        ColumnInfo { name: "d", typ: .Date },
+    ]
+    let rest: Vec<exec.Ex> = []
+    let d: ScanDraft = draft_scan(t, 0, [0, 1, 2], [0, 1, 2], [], [], cols, mut rest)
+    let day_2025_03_15: i64 = tabular.day_of(2025, 3, 15)
+    // region = 7, year(ts) = 2025 (55 years since 1970), day(d) = 2025-03-15.
+    let f2025: tabular.Entry = make_entry("mem://2025.parquet", 0, [.Int(7), .Int(55), .Int(day_2025_03_15)], [])
+    let f2024: tabular.Entry = make_entry("mem://2024.parquet", 0, [.Int(7), .Int(54), .Int(tabular.day_of(2024, 6, 1))], [])
+
+    let year_eq_2025: exec.Ex = exec.Ex.eq(exec.Ex.call1(.Call(.Year), .Int, exec.Ex.col(1, .Timestamp)), exec.Ex.int(2025))
+    let region_eq_9: exec.Ex = exec.Ex.eq(exec.Ex.col(0, .Int), exec.Ex.int(9))
+    let month_eq_3: exec.Ex = exec.Ex.eq(exec.Ex.call1(.Call(.Month), .Int, exec.Ex.col(2, .Date)), exec.Ex.int(3))
+
+    assert adapted_allows_file(t, d, f2025, [year_eq_2025.clone()])
+    assert !adapted_allows_file(t, d, f2024, [year_eq_2025])
+    assert !adapted_allows_file(t, d, f2025, [region_eq_9])
+    assert adapted_allows_file(t, d, f2025, [month_eq_3.clone()])
+    assert !adapted_allows_file(t, d, f2024, [month_eq_3])
+}
+
+// ---- End-to-end SQL + Iceberg multi-file pruning tests ----
+
+test "SQL multi-column interval pruning skips files for l_shipdate > l_receiptdate + 30 and contradictions" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        told_in(dir, "create table ship (l_shipdate int, l_receiptdate int)")?
+        // 5 files where max(l_shipdate) <= min(l_receiptdate) + 30 (must be pruned unread).
+        for k in 0i64..5 {
+            let base: i64 = k * 100
+            told_in(dir, "insert into ship values ($base + 10, $base + 5), ($base + 20, $base + 10), ($base + 35, $base + 5)")?
+        }
+        // 1 file containing matching rows where l_shipdate > l_receiptdate + 30.
+        told_in(dir, "insert into ship values (1050, 1000), (1060, 1000), (1010, 1000)")?
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir)
+        let opt = scan.ScanOptions { workers: 2 }
+        let a: Answer = prepare("select count(*) from ship where l_shipdate > l_receiptdate + 30", mut lake, pool, opt)?.run(pool, opt)?
+        assert a.show(0, 0) == "2"
+        // Only the 1 qualifying file should be read (5 of 6 pruned by multi-column interval bounds).
+        assert a.runner.scans.len() == 1
+        assert a.runner.scans[0].1.files == 1
+
+        // Contradictory filter folds to 0 rows without reading any file.
+        let b: Answer = prepare("select count(*) from ship where l_shipdate between 10 and 20 and l_shipdate + l_receiptdate > 35 and l_receiptdate <= 15", mut lake, pool, opt)?.run(pool, opt)?
+        assert b.show(0, 0) == "0"
+        assert b.runner.scans.len() == 0
+
+        // Multi-column bound derivation returns exact SQL results including NULL safety.
+        assert answer("with t(a, b) as (values (10, 26), (15, 21), (20, 16), (20, 15), (null, 100), (15, null)) select count(*) from t where a between 10 and 20 and a + b > 35")? == "3"
+    }
+}
+
+test "SQL adapt_for_file prunes older Iceberg files missing a newly added column" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        told_in(dir, "create table evolved (id int)")?
+        for k in 0i64..4 {
+            told_in(dir, "insert into evolved values (${k * 10 + 1}), (${k * 10 + 2})")?
+        }
+        told_in(dir, "alter table evolved add column extra bigint")?
+        told_in(dir, "insert into evolved values (100, 5), (101, 20)")?
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir)
+        let opt = scan.ScanOptions { workers: 2 }
+        let a: Answer = prepare("select count(*) from evolved where extra > 10", mut lake, pool, opt)?.run(pool, opt)?
+        assert a.show(0, 0) == "1"
+        // The 4 older files lacking `extra` are pruned without opening footers or data.
+        assert a.runner.scans.len() == 1
+        assert a.runner.scans[0].1.files == 1
+
+        // `extra IS NULL` still reads the 4 older files (8 rows with missing `extra` -> NULL).
+        let b: Answer = prepare("select count(*) from evolved where extra is null", mut lake, pool, opt)?.run(pool, opt)?
+        assert b.show(0, 0) == "8"
+    }
+}

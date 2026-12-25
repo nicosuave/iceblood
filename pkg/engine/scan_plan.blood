@@ -38,6 +38,10 @@ struct ScanDraft {
     priv types: Vec<exec.Type>,
     /// Filters it can't apply, but whose effect on the number of rows its ranges show.
     priv shown: Vec<exec.Ex>,
+    /// All predicates pushed to this scan, for per-file `adapt_for_file` and multi-column interval pruning.
+    priv filters: Vec<exec.Ex> = [],
+    /// Residual predicates not fully consumed by single-column scan ranges/sets.
+    priv residual: Vec<exec.Ex> = [],
 }
 
 priv fn is_whole(t: exec.Type) -> bool { t is .Int | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Bool | .Decimal { .. } }
@@ -54,7 +58,7 @@ priv const PLACE: u64 = std.u64.MAX
 
 /// Drafts the scan of `ids` and `extra` from `t`. The filters it can't apply go to `rest`.
 priv fn draft_scan(t: tabular.Table, table: u64, ids: Vec<u64>, fields: Vec<u64>, extra: Vec<(u64, u64)>, filter: Vec<exec.Ex>, columns: Vec<ColumnInfo>, mut rest: Vec<exec.Ex>) -> ScanDraft {
-    let d = ScanDraft { table: table, spec: scan.ScanSpec { columns: [], ranges: [] }, ids: ids.clone(), types: [], shown: [] }
+    let d = ScanDraft { table: table, spec: scan.ScanSpec { columns: [], ranges: [] }, ids: ids.clone(), types: [], shown: [], filters: filter.clone(), residual: [] }
     let at: Vec<u64> = fields.clone()
     for (id, f) in extra {
         d.ids.push(id)
@@ -81,6 +85,7 @@ priv fn draft_scan(t: tabular.Table, table: u64, ids: Vec<u64>, fields: Vec<u64>
         rest.push(e.clone())
         for c in e.column_list() { if place_in(d.ids, c) is .Some(i) { d.spec.columns[i].output = true } }
     }
+    d.residual = rest.clone()
     for e in rest {
         // What is recorded about nulls in a list or a struct is about its parts.
         if e.op == .IsNull && e.args[0].op == .Col && !(e.args[0].typ is .Nested(_)) { if d.at(e.args[0].v.to_u64()) is .Some(c) { d.spec.columns[c].only_null = true } }
@@ -96,6 +101,7 @@ priv fn draft_scan(t: tabular.Table, table: u64, ids: Vec<u64>, fields: Vec<u64>
     real_ranges(mut d, rest)
     limit_spans(mut d, rest)
     limit_chained(mut d, filter)
+    limit_intervals(mut d, filter)
     skip_by_fields(mut d, rest)
     skip_by_elements(mut d, [if k == PLACE { [] } else { t.fields[k].nested.clone() } for k in at], rest)
     for e in rest {
@@ -581,6 +587,66 @@ fn ScanDraft.predicates(d: ScanDraft) -> Vec<tabular.Pred> {
     out
 }
 
+/// Uses bidirectional multi-column interval propagation over `filter` and existing scan ranges to
+/// derive tightened scan ranges (for pruning only; residual filters still execute).
+priv fn limit_intervals(mut d: ScanDraft, filter: Vec<exec.Ex>) {
+    if filter.len() == 0 { return }
+    let orig_lo: Vec<i64> = [std.i64.MIN for _ in d.ids]
+    let orig_hi: Vec<i64> = [std.i64.MAX for _ in d.ids]
+    let bounds: Map<u64, Interval> = Map.new()
+    for r in d.spec.ranges {
+        if r.col >= d.ids.len() || !is_interval_type(d.types[r.col]) { continue }
+        if r.lo > orig_lo[r.col] { orig_lo[r.col] = r.lo }
+        if r.hi < orig_hi[r.col] { orig_hi[r.col] = r.hi }
+        let lo: Option<i64> = if orig_lo[r.col] == std.i64.MIN { .None } else { .Some(orig_lo[r.col]) }
+        let hi: Option<i64> = if orig_hi[r.col] == std.i64.MAX { .None } else { .Some(orig_hi[r.col]) }
+        bounds.insert(d.ids[r.col], Interval.range(lo, hi))
+    }
+    if !propagate_all(filter, mut bounds) {
+        // Contradiction proven: mark first whole column range empty so every file/RG is skipped.
+        for i in 0..d.ids.len() {
+            if d.at(d.ids[i]) is .Some(c) && is_whole(d.types[c]) {
+                narrow(mut d, c, 1, 0)
+                return
+            }
+        }
+        return
+    }
+    for i in 0..d.ids.len() {
+        let .Some(c) = d.at(d.ids[i]) else { continue }
+        if !is_whole(d.types[c]) || can_be_wide(d.types[c]) || d.types[c] == .Bool { continue }
+        let .Some(iv) = bounds.lookup(d.ids[i]) else { continue }
+        if iv.lo is .None && iv.hi is .None { continue }
+        if !filter.any(|e: exec.Ex| -> bool { exec.rejects_null(e, [d.ids[i]]) }) { continue }
+        let lo: i64 = iv.lo ?? std.i64.MIN
+        let hi: i64 = iv.hi ?? std.i64.MAX
+        // Only emit when multi-column propagation strictly tightened an existing range.
+        if lo <= orig_lo[c] && hi >= orig_hi[c] { continue }
+        d.spec.either.push([[scan.IntRange { col: c, lo: lo, hi: hi }]])
+    }
+}
+
+/// Returns whether data file `e` can hold any row matching `d`'s predicates after `adapt_for_file`
+/// substitution/folding and bidirectional multi-column interval pruning.
+pub fn draft_allows_file(
+    t: tabular.Table, d: ScanDraft, e: tabular.Entry,
+    present_ids: Option<Vec<i32>> = .None, physical_types: Vec<(i32, tabular.Type)> = [],
+) -> bool {
+    if d.filters.len() == 0 { return true }
+    adapted_allows_file(t, d, e, d.filters, present_ids, physical_types)
+}
+
+/// Filters `files` (leaving non-data delete files untouched) using `adapt_for_file` and multi-column
+/// interval bounds. Skips work when `d` has no filters or `d.spec.blind` is set.
+pub fn prune_files_for_draft(t: tabular.Table, d: ScanDraft, files: Vec<tabular.Entry>) -> Vec<tabular.Entry> {
+    if d.filters.len() == 0 || d.spec.blind || t.snapshot is .None { return files.clone() }
+    let out: Vec<tabular.Entry> = []
+    for e in files {
+        if e.content != .Data || draft_allows_file(t, d, e) { out.push(e.clone()) }
+    }
+    out
+}
+
 /// About how many rows `count` of the files read, from place `from` on, give the scan: file by file, how much of the file's range each filter covers.
 priv fn rows_of_files(d: ScanDraft, t: tabular.Table, st: TableStats, preds: Vec<tabular.Pred>, from: u64, count: u64) -> f64 {
     let read: Vec<i32> = []
@@ -588,6 +654,7 @@ priv fn rows_of_files(d: ScanDraft, t: tabular.Table, st: TableStats, preds: Vec
     let out: f64 = 0.0
     for f in st.files[from..from + count] {
         if !tabular.bounds_match(t, f, preds, read) { continue }
+        if f.content == .Data && !draft_allows_file(t, d, f) { continue }
         let n: f64 = rows_in(st, f)
         for r in d.spec.ranges {
             let .Some(field) = t.field_by_id(d.spec.columns[r.col].field_id) else { continue }
