@@ -19,6 +19,7 @@ and ends with an error when more differ than the known ones below.
 - `inner.py BIN N SEED`: random filters on what is in lists and maps, over files that it makes with several page and row group sizes. Compares the bytes read with those of `--without skip` too, as a skip that never happens gives right answers.
 - `ask.py BIN < lists.sql`: queries written by hand, one a line, on slices, lambdas, list aggregates and list functions. 13 of the 225 lines differ, all known: `list(DISTINCT x)` is sorted here and in hash order in DuckDB, `list_distinct` of variants tells `1::INT` from `1::BIGINT` in DuckDB only, and constant errors in a lambda fail even over an empty list. The rest are things one of the two refuses.
 - `speed.py BIN LAKE LINEITEM.parquet`: times of queries that build lists, over TPC-H.
+- `collated.py BIN SEED N [options]`: texts with a collation inside lists and structs in comparisons, `IN`, joins, groupings, DISTINCT, windows, sorts, extrema, set operations and list functions, against DuckDB. Needs no tables.
 - `lits.py BIN [options]`: list, struct and map literals, slices, and their order. Two lines differ, both from how DuckDB prints.
 - `made.py BIN SEED N`: random expressions that make texts, lists and structs over several batches, for reading parts of them, groups, joins, DISTINCT, set operations, windows and COPY. Needs no tables.
 - `short_lists.py BIN SEED N`: counts, lambdas and list functions over up to 250,000 lists, most of them short, empty or null, some long, also inside structs, against DuckDB. Needs no tables.
