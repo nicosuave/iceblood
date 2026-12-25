@@ -19,7 +19,9 @@ def gen():
     agg=R.choice(['avg(b.m)','avg(b.x)','min(b.id)','max(b.m)*0.5','count(*)/2','sum(b.m)/3','count(b.s)','avg(b.id)']); lhs=R.choice(['a.m','a.x','a.id','a.g'])
     pick=R.choice(['count(*), sum(a.m), min(a.s)','a.id, a.m, a.s, a.d','count(*), max(a.x), sum(a.id)','a.id, a.k, d.g','sum(a.m)/7.0, count(a.ts)'])
     if R.random()<.5:
-        w=[f'a.{key}=d.{dk}',dim,*same,f"{lhs} {R.choice(['<','>','<=','<>'])} (select {agg} from {t} b where {' and '.join([f'b.{key}=a.{key}',*inner])})"]
+        # The inner rows have keys of a third table too, few or many.
+        third=R.random()<.4; e=R.choice(['t1','t2','t3','t4']); more=[f"b.{R.choice(['g','id','k'])}=e.id",R.choice(['e.id<4','e.id%2=0','e.id>1','e.m>0' if e!='t4' else 'e.id<9'])] if third else []
+        w=[f'a.{key}=d.{dk}',dim,*same,f"{lhs} {R.choice(['<','>','<=','<>'])} (select {agg} from {t} b{f', {e} e' if third else ''} where {' and '.join([f'b.{key}=a.{key}',*inner,*more])})"]
         q=f"select {pick} from {t} a, {d} d where "+' and '.join(w)
     else:
         extra=R.random()<.3; ks=[key]+(['g'] if extra else []); j=R.choice(['join','join','left join'])
@@ -30,15 +32,15 @@ def norm(v):
     if v is None or v in ('NULL',''): return 'NULL'
     try: return '%.9g'%float(v)
     except (ValueError,TypeError): return str(v).lower()
-ok=bad=skip=shared=0
+ok=bad=skip=shared=picked=0
 for i in range(N):
     q=gen()
     try: want=sorted([norm(v) for v in x] for x in c.execute(q).fetchall())
     except duckdb.Error as e: skip+=1; continue
     r=subprocess.run([B,'--stats',*os.environ.get('OPTS','').split(),'--folder',f'{TESTS}/fuzz/lake',q],capture_output=True,text=True)
-    shared+='kept before' in r.stderr
+    shared+='kept before' in r.stderr; picked+='looked up by key' in r.stderr
     got=sorted([norm(v) for v in x] for x in [x for x in csv.reader(io.StringIO(r.stdout))][1:])
     if r.returncode or got!=want: bad+=1; print('BAD',q,r.stderr[-300:] if r.returncode else '',[x for x in got if x not in want][:2],[x for x in want if x not in got][:2],len(got),len(want),flush=True)
     else: ok+=1
-print(seed,'ok',ok,'bad',bad,'skipped',skip,'shared',shared)
+print(seed,'ok',ok,'bad',bad,'skipped',skip,'shared',shared,'by key',picked)
 sys.exit(bool(bad))

@@ -1,0 +1,386 @@
+/// The option `schema` of read_parquet, read_csv and read_json: the columns that a scan has, whatever its files have. Each names the
+/// column of the files that it comes from, by field id or by name, its own name and type, and its value where a file lacks it.
+/// The rules are DuckDB's: a type is cast to, and with `children` the parts of a nested type are found the same way.
+namespace engine
+
+/// The number of a row's file, which tells the files apart that lack a column.
+priv const FILE_TAG: str = "\0file"
+
+/// The part of a list, which DuckDB finds under the name `list` in the files.
+priv const ELEMENT: str = "element"
+
+/// What a column is called in the files.
+@derive(Eq)
+priv enum Origin { Id { id: i32 }, Name { name: str } }
+
+/// A column of the schema, or a part of a nested one.
+priv struct Mapped {
+    priv from: Origin,
+    priv name: str,
+    priv typ: str,
+    priv to: sql.TypeName,
+    /// Its value where it is missing, of that type.
+    priv other: sql.Expr,
+    /// The parts of a list, a map or a struct, if the schema says where they come from.
+    priv inside: Vec<Mapped>,
+}
+
+/// A column that files have, or a part of one.
+priv struct InFile {
+    priv id: Option<i32>,
+    priv name: str,
+    priv form: tabular.Form,
+    priv text: bool,
+    priv inside: Vec<InFile>,
+}
+
+/// Reads the value of the option.
+priv fn given_schema(mut b: Binder, e: sql.Expr, at: u64) -> Vec<Mapped> fails { exec.Error } {
+    let out: Vec<Mapped> = given_map(mut b, e, "schema", at)?
+    if out.len() == 0 { fail at_error(at, "schema can't be empty") }
+    for i in 0..out.len() {
+        for k in 0..i { if std.text.eq_ignore_ascii_case(out[i].name, out[k].name) { fail at_error(at, "schema has the column ${out[i].name} twice") } }
+    }
+    out
+}
+
+priv fn given_map(mut b: Binder, e: sql.Expr, what: str, at: u64) -> Vec<Mapped> fails { exec.Error } {
+    let wrong: str = "$what takes a map from field ids or names, such as MAP {1: {name: 'id', type: 'BIGINT', default_value: NULL}}"
+    let .Call { call } = e else { fail at_error(at, wrong) }
+    if call.name != "map" || call.args.len() != 2 { fail at_error(at, wrong) }
+    let .Call { call: keys } = call.args[0] else { fail at_error(at, wrong) }
+    let .Call { call: values } = call.args[1] else { fail at_error(at, wrong) }
+    if !(keys.name is "list_value" | "array_value") || !(values.name is "list_value" | "array_value") || keys.args.len() != values.args.len() { fail at_error(at, wrong) }
+    let out: Vec<Mapped> = []
+    for i in 0..keys.args.len() {
+        let from: Origin = origin_of(keys.args[i], what, at)?
+        if i > 0 && (from is .Id { .. }) != (out[0].from is .Id { .. }) { fail at_error(at, "the keys of $what are either all field ids or all names") }
+        if out.any(|g: Mapped| -> bool { same_origin(g.from, from) }) { fail at_error(at, "$what has the same key twice") }
+        out.push(given_column(mut b, from, values.args[i], at)?)
+    }
+    out
+}
+
+priv fn same_origin(a: Origin, b: Origin) -> bool {
+    match (a, b) {
+        (.Name { name: x }, .Name { name: y }) => std.text.eq_ignore_ascii_case(x, y),
+        _ => a == b,
+    }
+}
+
+/// The field id that `text` is.
+priv fn parquet_id(text: str) -> Option<i32> {
+    if (try std.text.parse_i64(text)).ok() is .Some(n) { if n >= 0 && n <= std.i32.MAX.to_i64() { return .Some(n.to_i32()) } }
+    .None
+}
+
+priv fn origin_of(e: sql.Expr, what: str, at: u64) -> Origin fails { exec.Error } {
+    match e {
+        .Text { value } => .Name { name: value.clone() },
+        .Number { text } => {
+            let .Some(n) = parquet_id(text) else { fail at_error(at, "the keys of $what are field ids or names, and $text is neither") }
+            .Id { id: n }
+        }
+        _ => fail at_error(at, "the keys of $what are field ids or names"),
+    }
+}
+
+priv fn given_column(mut b: Binder, from: Origin, e: sql.Expr, at: u64) -> Mapped fails { exec.Error } {
+    let wrong: str = "a column of schema is a struct of name, type, default_value and, if it is nested, children"
+    let .Call { call } = e else { fail at_error(at, wrong) }
+    if call.name != "struct_pack" || !(call.args.len() is 6 | 8) { fail at_error(at, wrong) }
+    let keys: [str; 4] = ["name", "type", "default_value", "children"]
+    for i in 0..call.args.len() / 2 {
+        let .Text { value } = call.args[2 * i] else { fail at_error(at, wrong) }
+        if value != keys[i] { fail at_error(at, wrong) }
+    }
+    let .Text { value: name } = call.args[1] else { fail at_error(at, "the name of a column of schema has to be text") }
+    let .Text { value: typ } = call.args[3] else { fail at_error(at, "the type of $name in schema has to be text") }
+    let to: sql.TypeName = type_of_text(csv_type_name(typ))?
+    let other: sql.Expr = .Cast { arg: call.args[5].clone(), to: to.clone() }
+    let bad: str = "the default_value of $name in schema isn't a constant of type $typ"
+    let said: exec.Ex = option_value(mut b, call.args[5])?
+    let made: exec.Ex = option_value(mut b, other) catch { _ => fail at_error(at, bad) }
+    // What a constant can't be cast to is left for when it runs, which it need not.
+    if said.op == .Const && form_named(to) == .Value && made.op != .Const { fail at_error(at, bad) }
+    let g = Mapped { from: from.clone(), name: name.clone(), typ: csv_type_name(typ), to: move to, other: move other, inside: [] }
+    if call.args.len() == 8 && !(call.args[7] is .Null) {
+        g.inside = given_map(mut b, call.args[7], "children", at)?
+        let want: Vec<str> = parts_named(g.to)
+        if want.len() == 0 { fail at_error(at, "$name of type $typ can't have children") }
+        if want.len() != g.inside.len() { fail at_error(at, "$name of type $typ needs ${want.len()} children, not ${g.inside.len()}") }
+        for i in 0..want.len() { if want[i] != g.inside[i].name { fail at_error(at, "child ${i + 1} of $name has to be called ${want[i]}, not ${g.inside[i].name}") } }
+    }
+    g
+}
+
+/// The names of the parts of a type.
+priv fn parts_named(t: sql.TypeName) -> Vec<str> {
+    match form_named(t) {
+        .List => ["element"],
+        .Map => ["key", "value"],
+        .Struct => [k.clone() for (k, _) in t.inside],
+        .Value => [],
+    }
+}
+
+priv fn form_named(t: sql.TypeName) -> tabular.Form {
+    if t.lists > 0 { return .List }
+    match std.text.lower(t.name) { "map" => .Map, "struct" | "row" => .Struct, _ => .Value }
+}
+
+/// What a column of type `t` has inside.
+priv fn own_named(name: str, t: sql.TypeName) -> InFile {
+    let form: tabular.Form = form_named(t)
+    let inside: Vec<InFile> = match form {
+        .List => [own_named("element", sql.TypeName { lists: t.lists - 1, ..t.clone() })],
+        .Map if t.inside.len() == 2 => [own_named("key", t.inside[0].1), own_named("value", t.inside[1].1)],
+        .Struct => [own_named(k, x) for (k, x) in t.inside],
+        _ => [],
+    }
+    InFile { id: .None, name: name.clone(), form: form, text: form == .Value && std.text.lower(t.name) is "varchar" | "text" | "string", inside: move inside }
+}
+
+/// The columns that a Parquet file has. `first` is the id of its first element, as [[scan.plain_fields]] got it.
+priv fn own_fields(fields: Vec<tabular.Field>, m: parquet.FileMetaData, first: i32) -> Vec<InFile> {
+    [if f.nested.len() > 0 { own_part(f.nested, 0, f.name, m, first) } else { InFile { id: id_in(m, first, f.id), name: f.name.clone(), form: .Value, text: f.typ == .Text, inside: [] } } for f in fields if !f.inside]
+}
+
+priv fn own_part(parts: Vec<tabular.Part>, i: u64, name: str, m: parquet.FileMetaData, first: i32) -> InFile {
+    let p: view tabular.Part = parts[i]
+    InFile { id: id_in(m, first, p.id), name: name.clone(), form: p.form, text: p.typ == .Text, inside: if p.form == .Value { [] } else { [own_part(parts, k, parts[k].name, m, first) for k in tabular.parts_of(parts, i)] } }
+}
+
+priv fn id_in(m: parquet.FileMetaData, first: i32, id: i32) -> Option<i32> {
+    let at: i32 = first - id
+    if at < 0 || at.to_u64() >= m.schema.len() { .None } else { m.schema[at.to_u64()].field_id }
+}
+
+/// Which of `own` the column comes from.
+priv fn Mapped.place(g: Mapped, own: Vec<InFile>) -> Option<u64> {
+    for i in 0..own.len() {
+        let hit: bool = match g.from { .Id { id } => own[i].id == .Some(id), .Name { name } => std.text.eq_ignore_ascii_case(own[i].name, name) || own.len() == 1 && own[i].name == ELEMENT && std.text.eq_ignore_ascii_case(name, "list") }
+        if hit { return .Some(i) }
+    }
+    .None
+}
+
+/// The column out of `e`, which is `own` of a file. `depth` counts the lists around it.
+priv fn Mapped.of(g: Mapped, own: InFile, e: sql.Expr, depth: u64) -> sql.Expr fails { exec.Error } {
+    if g.inside.len() == 0 || own.form == .Value {
+        // Text becomes its bytes, whatever escapes a literal would have.
+        if own.text && g.to.lists == 0 && std.text.lower(g.to.name) is "blob" | "bytea" | "binary" | "varbinary" { return csv_call("encode", [e.clone()]) }
+        return .Cast { arg: e.clone(), to: g.to.clone() }
+    }
+    if own.form != form_named(g.to) { fail wrong("${own.name} of the files can't be mapped to ${g.name} of type ${g.typ}, which is another kind of nested type") }
+    let whole: sql.Expr = match own.form {
+        .Struct => {
+            let args: Vec<sql.Expr> = []
+            for c in g.inside {
+                args.push(.Text { value: c.name.clone() })
+                args.push(if c.place(own.inside) is .Some(k) { c.of(own.inside[k], csv_call("struct_extract", [e.clone(), .Text { value: own.inside[k].name.clone() }]), depth)? } else { c.other.clone() })
+            }
+            csv_call("struct_pack", args)
+        }
+        .List => elements_as(g.inside[0], own.inside, e, depth)?,
+        _ => {
+            if g.inside[0].place(own.inside) is .None { fail wrong("the files have no keys for ${g.name}, and a key can't be NULL") }
+            csv_call("map", [elements_as(g.inside[0], own.inside, csv_call("map_keys", [e.clone()]), depth)?, elements_as(g.inside[1], own.inside, csv_call("map_values", [e.clone()]), depth)?])
+        }
+    }
+    .Cast { arg: .Case { operand: [], whens: [.IsNull { arg: e.clone(), negated: false }, .Null], other: [move whole] }, to: g.to.clone() }
+}
+
+/// The elements of list `e` as `c`, which is one of `own`.
+priv fn elements_as(c: Mapped, own: Vec<InFile>, e: sql.Expr, depth: u64) -> sql.Expr fails { exec.Error } {
+    let name: str = "\0x$depth"
+    let one: sql.Expr = if c.place(own) is .Some(k) { c.of(own[k], .Column { path: [name.clone()], at: 0 }, depth + 1)? } else { c.other.clone() }
+    csv_call("list_transform", [e.clone(), .Lambda { params: [name.clone()], body: move one, arrow: .None }])
+}
+
+// ---- The table ----
+
+/// The columns that the files' places and names add to the schema: their names, and whether only their names bring them up.
+priv struct Added { priv name: str, priv hidden: bool }
+
+/// The columns of `given`, from `items`, and then those of `more`. One that both have is that of `more`, which directories give.
+priv fn given_items(given: Vec<Mapped>, items: Vec<sql.Expr>, more: Vec<Added>, inner: Vec<str>) -> Vec<sql.SelectItem> {
+    let out: Vec<sql.SelectItem> = [named_item(items[i].clone(), given[i].name) for i in 0..given.len()]
+    for k in 0..more.len() {
+        let e: sql.Expr = .Column { path: [inner[k].clone()], at: 0 }
+        let put: bool = false
+        for i in 0..given.len() { if std.text.eq_ignore_ascii_case(given[i].name, more[k].name) { out[i].expr = e.clone(); put = true } }
+        if !put { out.push(named_item(e, more[k].name)) }
+    }
+    out
+}
+
+priv fn given_table(path: Vec<str>, place: str, bodies: Vec<sql.Body>, more: Vec<Added>) -> TableInfo {
+    let whole: sql.Body = bodies[0].clone()
+    for i in 1..bodies.len() { whole = .Set { op: .Union, all: true, named: false, left: move whole, right: bodies[i].clone() } }
+    TableInfo {
+        path: path.clone(), table: scan.plain_table(place, [], [], [], false), instead: [sql.Query { with: [], body: move whole, order: [], limit: [], offset: [] }],
+        hidden: [a.name.clone() for a in more if a.hidden],
+    }
+}
+
+priv fn saidpart(path: Vec<str>, k: u64) -> Vec<str> {
+    let at: Vec<str> = path.clone()
+    at.push("\0$k")
+    at
+}
+
+/// The options for files with a schema, whose directories make columns only when asked to.
+priv fn given_options(told: FileOptions, at: u64) -> FileOptions fails { exec.Error } {
+    if told.by_name { fail at_error(at, "schema can't be combined with union_by_name = true") }
+    let o: FileOptions = told.clone()
+    if o.hive is .None && o.hive_types.len() == 0 { o.hive = .Some(false) }
+    o
+}
+
+/// What the files' places add to `given`. A partition in it needs the type that it has there.
+priv fn given_constants(files: Vec<scan.PlainFile>, given: Vec<Mapped>, o: FileOptions) -> Vec<Constant> fails { exec.Error } {
+    let out: Vec<Constant> = file_constants(files, [g.name.clone() for g in given], o)?
+    for c in out {
+        for g in given {
+            if !std.text.eq_ignore_ascii_case(c.name, g.name) || type_called(g.typ) == .Some(c.typ) { continue }
+            fail wrong("schema declares the column ${g.name} as ${g.typ}, and the partition of that name is of type ${partition_type(c.typ)?}. hive_types gives it another one")
+        }
+    }
+    out
+}
+
+/// What SQL calls the type of a partition.
+priv fn partition_type(t: tabular.Type) -> str fails { exec.Error } { std.text.upper(name_of_type(t)?.name) }
+
+/// Files that have the same columns with the same ids.
+priv struct Alike {
+    priv key: str,
+    priv fields: Vec<tabular.Field>,
+    priv aliases: Vec<(i32, Vec<str>)>,
+    priv own: Vec<InFile>,
+    priv which: Vec<u64>,
+}
+
+/// Adds the Parquet files of `patterns` with the columns of `given` to `out`, as `path`. Files that differ in their columns are scanned as
+/// tables of their own.
+priv fn open_given_parquet(path: Vec<str>, patterns: Vec<str>, given: Vec<Mapped>, told: FileOptions, numbered: bool, seen: scan.Sighted, at: u64, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let o: FileOptions = given_options(told, at)?
+    let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".parquet", o.allow_empty, pool, seen) catch { e => fail file_error(e) }
+    let metas: scan.OpenFooters = scan.open_footers([scan.PlainFile { name: f.name.clone(), url: f.url.clone(), size: f.size, end: f.end.clone() } for f in files], pool, .None) catch { e => fail file_error(e) }
+    defer metas.free()
+    let groups: Vec<Alike> = []
+    for i in 0..files.len() {
+        let a: Alike = metas.with<Alike>(i, |m: parquet.FileMetaData| -> Alike {
+            let (fields, aliases) = scan.plain_fields(m, tabular.PLAIN_ID, o.text)
+            let ids: Vec<str> = ["${id_in(m, tabular.PLAIN_ID, f.id)}" for f in fields]
+            for f in fields { for p in f.nested { ids.push("${id_in(m, tabular.PLAIN_ID, p.id)}") } }
+            Alike { key: "$fields ${std.text.join(ids, " ")}", own: own_fields(fields, m, tabular.PLAIN_ID), fields: move fields, aliases: move aliases, which: [i] }
+        })
+        let hit: bool = false
+        for g in mut groups { if g.key == a.key { g.which.push(i); hit = true } }
+        if !hit { groups.push(move a) }
+    }
+    if groups.len() == 0 { groups.push(Alike { key: "", fields: [], aliases: [], own: [], which: [] }) }
+    let constants: Vec<Constant> = given_constants(files, given, o)?
+    // The files may have columns of these names that the schema leaves out.
+    let inner: Vec<Constant> = [Constant { name: "\0c$i", hidden: false, typ: constants[i].typ, values: constants[i].values.clone() } for i in 0..constants.len()]
+    let rows: bool = (o.row_number || numbered) && !given.any(|g: Mapped| -> bool { std.text.eq_ignore_ascii_case(g.name, ROW_NUMBER) }) && !constants.any(|c: Constant| -> bool { std.text.eq_ignore_ascii_case(c.name, ROW_NUMBER) })
+    let more: Vec<Added> = if rows { [Added { name: ROW_NUMBER.clone(), hidden: !o.row_number }] } else { [] }
+    let names: Vec<str> = if rows { ["\0row"] } else { [] }
+    for c in constants { more.push(Added { name: c.name.clone(), hidden: c.hidden }) }
+    for c in inner { names.push(c.name.clone()) }
+    let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..inner.len()]
+    let place: str = std.text.join(patterns, ", ")
+    let bodies: Vec<sql.Body> = []
+    for k in 0..groups.len() {
+        let g: view Alike = groups[k]
+        let fields: Vec<tabular.Field> = g.fields.clone()
+        if rows { fields.push(tabular.Field { id: ROW_FIELD, name: "\0row", typ: .Long, required: false, initial: .Null }) }
+        for c in 0..inner.len() { fields.push(constant_field(inner[c], c, inner[c].name)) }
+        let t: tabular.Table = scan.plain_table(place, fields, g.aliases, ids, false)
+        let entries: Vec<tabular.Entry> = []
+        for i in g.which {
+            let e: tabular.Entry = files[i].entry([c.values[i].clone() for c in inner])
+            metas.with<()>(i, |m: parquet.FileMetaData| { scan.measure(t, m, mut e) })
+            entries.push(move e)
+        }
+        let items: Vec<sql.Expr> = []
+        for c in given { items.push(if c.place(g.own) is .Some(i) { c.of(g.own[i], .Column { path: [g.own[i].name.clone()], at: 0 }, 0)? } else { c.other.clone() }) }
+        let inside: Vec<str> = saidpart(path, k)
+        bodies.push(sql.select_from(given_items(given, items, more, names), [.Table { path: inside.clone(), alias: "t", columns: [], at: 0 }], []).body.clone())
+        out.push(TableInfo { path: move inside, table: move t, files: move entries })
+    }
+    out.push(given_table(path, place, bodies, more))
+}
+
+/// The value of a column that the files numbered in `lack` don't have.
+priv fn Mapped.but_in(g: Mapped, e: sql.Expr, lack: Vec<u64>, files: u64) -> sql.Expr {
+    if lack.len() == files { return g.other.clone() }
+    if lack.len() == 0 { return e.clone() }
+    let which: sql.Expr = .InList { arg: .Column { path: [FILE_TAG.clone()], at: 0 }, items: [.Number { text: "$i" } for i in lack], negated: false }
+    .Case { operand: [], whens: [move which, g.other.clone()], other: [e.clone()] }
+}
+
+/// Adds the table that `inner` made of text files, with the columns `items`, to `out` as `path`.
+priv fn wrap_given(path: Vec<str>, patterns: Vec<str>, given: Vec<Mapped>, items: Vec<sql.Expr>, files: Vec<scan.PlainFile>, o: FileOptions, mut out: Vec<TableInfo>) fails { exec.Error } {
+    let more: Vec<Added> = [Added { name: c.name.clone(), hidden: c.hidden } for c in given_constants(files, given, o)? if c.name != FILE_TAG]
+    let q: sql.Query = sql.select_from(given_items(given, items, more, [a.name.clone() for a in more]), [.Table { path: saidpart(path, 0), alias: "t", columns: [], at: 0 }], [])
+    out.push(given_table(path, std.text.join(patterns, ", "), [q.body.clone()], more))
+}
+
+/// The same for CSV files, whose text is read as the types of the schema.
+priv fn open_given_csv(path: Vec<str>, patterns: Vec<str>, given: Vec<Mapped>, told: CsvOptions, at: u64, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let o: CsvOptions = told.clone()
+    o.files = given_options(o.files, at)?
+    if o.columns.len() > 0 || o.typed.len() > 0 || o.in_order.len() > 0 { fail at_error(at, "schema has the types of the columns, and can't be combined with columns or types") }
+    if o.rejects.wanted() { fail at_error(at, "schema can't be combined with store_rejects") }
+    o.files.by_name = true
+    o.files.tagged = true
+    let (files, looks, found) = look_at_csvs(patterns, o, pool)?
+    let columns: Vec<CsvColumn> = []
+    let items: Vec<sql.Expr> = []
+    for g in given {
+        let name: str = ""
+        if g.from is .Name { name: n } { for c in found { if std.text.eq_ignore_ascii_case(c.name, n) { name = c.name.clone() } } }
+        let lack: Vec<u64> = [i for i in 0..looks.len() if csv_place(looks[i], name) is .None]
+        items.push(g.but_in(.Column { path: [name.clone()], at: 0 }, lack, looks.len()))
+        if lack.len() < looks.len() { columns.push(CsvColumn { name: move name, found: csv_type_called(g.typ) ?? .Text, typ: g.typ.clone() }) }
+    }
+    lay_csv(saidpart(path, 0), std.text.join(patterns, ", "), files, looks, columns, o, false, mut out)?
+    wrap_given(path, patterns, given, items, files, o.files, mut out)?
+}
+
+/// The same for JSON files. Their values have the types that they were found to have before they are cast.
+priv fn open_given_json(path: Vec<str>, patterns: Vec<str>, given: Vec<Mapped>, told: JsonOptions, name: str, at: u64, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let o: JsonOptions = told.clone()
+    o.files = given_options(o.files, at)?
+    if o.objects { fail at_error(at, "$name has no option schema") }
+    o.files.by_name = true
+    o.files.tagged = true
+    let (files, columns) = open_json(saidpart(path, 0), patterns, o, pool, mut out)?
+    let own: Vec<InFile> = []
+    for c in columns { own.push(own_named(c.name, type_of_text(c.typ)?)) }
+    // Only a default that isn't null tells a file without the column from one with nulls.
+    let keys: Vec<Vec<str>> = []
+    if files.len() > 1 && given.any(|g: Mapped| -> bool { !(g.other is .Cast { arg: .Null, .. }) }) {
+        for f in files {
+            let l: Looked = look_into([f.clone()], 1, o, true, pool)?
+            keys.push(type_of_sample(l.shape, 0, o.guess)?.keys.clone())
+        }
+    }
+    let items: Vec<sql.Expr> = []
+    for g in given {
+        let .Some(k) = g.place(own) else { items.push(g.other.clone()); continue }
+        let e: sql.Expr = g.of(own[k], .Column { path: [own[k].name.clone()], at: 0 }, 0)?
+        let lack: Vec<u64> = [i for i in 0..keys.len() if !keys[i].any(|n: str| -> bool { std.text.eq_ignore_ascii_case(n, columns[k].key) })]
+        items.push(if lack.len() == 0 { move e } else { g.but_in(e, lack, files.len()) })
+    }
+    wrap_given(path, patterns, given, items, files, o.files, mut out)?
+}

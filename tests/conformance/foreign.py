@@ -7,7 +7,7 @@ write or merge on read, and properties that change what files and statistics loo
 """
 import re, time
 import tables
-from tables import Table, in_parts
+from tables import FLINK_TYPES, TRINO_TYPES, Table, in_parts
 from data import LAYOUTS, rows
 from flink import Flink
 from pyiceberg.types import LongType, StringType
@@ -118,9 +118,7 @@ def by_flink(t):
     both(t, 'changelog again', lambda: F.changes(n, [('-D', row(900, 'a', 2)), ('+I', row(900, 'a', 3)), ('-U', row(902, 'c', 1)), ('+U', row(902, 'c', 9))]), gone(900, 'a'), gone(902, 'c'), add(900, 'a', 3), add(902, 'c', 9))
 
 
-NULLS = {c: f'cast(null as {y})' for c, y in {'k': 'bigint', 'g': 'int', 'i': 'int', 's': 'string', 'b': 'boolean', 'n': 'bigint', 'r': 'float', 'f': 'double', 'd9': 'decimal(9,2)', 'd18': 'decimal(18,4)', 'd38': 'decimal(38,10)', 'day': 'date', 'ts': 'timestamp(6)', 'tz': 'timestamp_ltz(6)', 'x': 'bytes', 'st': 'row<a int, b string, c row<d double>>',
-         'l': 'array<int>', 'm': 'map<string, bigint>', 'ls': 'array<row<u bigint, v string>>'}.items()}
-TRINO_TYPES = {'float': 'real', 'timestamp': 'timestamp(6)', 'timestamptz': 'timestamp(6) with time zone', 'blob': 'varbinary', 'int[]': 'array(integer)', 'struct(a int, b varchar, c struct(d double))': 'row(a integer, b varchar, c row(d double))', 'struct(u bigint, v varchar)[]': 'array(row(u bigint, v varchar))', 'time': 'time(6)'}
+NULLS = {c: f'cast(null as {y})' for c, y in FLINK_TYPES.items()}
 
 
 def life(kind, props):

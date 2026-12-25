@@ -11,6 +11,8 @@ QUERIES = [
     "select count(*) from (select distinct t from {f}) a join (select distinct k t from {f}) b using (t)",
     "select u, count(distinct t), max(t), min(k) from {f} group by 1 order by 1 limit 100",
     "select t, sum(i) s from {f} group by 1 having count(*) = 3 order by t limit 300",
+    # A window gives the strings of a stored table new numbers, and rows with nulls are then read from it by their places.
+    "select count(t), count(p), sum(length(t)), max(p) from (select *, lag(t) over (partition by u order by i) p from {f} where i % 7 <> 0) where i % 5 > 0",
 ]
 
 
