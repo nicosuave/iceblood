@@ -11,6 +11,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `rank.py RESULT.md` | Ranks the queries of a `bench run` by latency ratio per baseline |
 | `summary.py [RESULT.md..]` | Geometric mean times per engine from a page's per-query results: the tables of the README and `docs/benchmarks` |
 | `concurrent.py ENGINE STREAMS` | TPC-H throughput with concurrent query streams, with result verification and bytes read |
+| `clients.py ENGINE MIX CLIENTS..` | Throughput, latency percentiles, CPU use and memory with many clients that repeat short queries or TPC-H, on `iceblood serve` or one DuckDB process, with result verification |
 | `group_phases.py BIN CLICKHOUSE FILES` | Core-ms by phase (decode, probe, stage, merge) of ClickBench groupings in iceblood and ClickHouse, from `perf` call stacks |
 | `conditions.py SUITE LAKE` | Cold latency vs. DuckDB across table sources (Iceberg, Parquet) and metadata cache states |
 | `cold_builds.py ROUNDS QUERIES NAME=BINARY... [duck]` | Cold-process TPC-DS latency, CPU time, requests and bytes of several builds, interleaved, and of DuckDB with warm metadata |

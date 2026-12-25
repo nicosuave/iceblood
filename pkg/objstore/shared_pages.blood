@@ -1,0 +1,149 @@
+/// Decompressed pages in the memory that processes share: see [[Disk]]. Without them, each engine process of a server decompresses for
+/// itself what another has just decompressed.
+///
+/// A process keeps pages in a cache of its own first ([[pages.Cache]]), which decides what is worth keeping. After a unit it moves the
+/// large ones here, and it maps those of a unit before that runs. A file holds pages of one column chunk, `DIR/ab/abcd.../PLACE-LENGTH-p`,
+/// with the place of its first page: the pages, end to end, then for each its place and its size, and their number. The directory is
+/// named after the object and the chunk, so that finding the pages of a chunk is listing it.
+///
+/// ClickHouse's uncompressed cache and DuckDB's buffer pool, which do this within one process, have a limit of their own or one
+/// for everything, and drop what was used least recently. Here the compressed ranges come first, as a page saves decompressing but a
+/// range saves a request: pages are added only while there is room, and are the first to go when ranges need it. And a page stays as
+/// long as it is in use. When queries go round more pages than fit, dropping the one used least recently would drop each just before
+/// its turn. Once nobody has read it for a minute it makes room for others.
+namespace objstore
+
+/// Bytes from which on a page is shared. A smaller one costs about as much to map as to decompress.
+pub const SHARED_PAGE: u64 = 65_536
+
+priv const PAGES_END: str = "-p"
+
+/// Pages that nobody read for this long make room for others.
+priv const PAGES_IDLE_NS: i64 = 60_000_000_000
+
+/// How often a process looks for those.
+priv const TIDY_NS: u64 = 10_000_000_000
+
+/// The most bytes in shared memory of `limit` bytes with which pages are still added.
+priv fn most_with_pages(limit: u64) -> u64 { limit - limit / 16 * 3 }
+
+/// How long a chunk without pages isn't looked at again. Short queries would otherwise list a directory for each column.
+priv const BARE_NS: u64 = 1_000_000_000
+
+/// The most chunks to remember for that.
+priv const MOST_BARE: u64 = 65_536
+
+/// A column chunk, by the number of its file in this process and its place in it.
+@derive(Copy, Eq, Hash)
+priv struct ChunkPlace {
+    priv file: u64,
+    priv at: u64,
+}
+
+/// Whether pages can be shared at all.
+pub fn Cache.shares_pages(c: Cache) -> bool { c.disk.len() > 0 && c.disk[0].shared }
+
+/// The name of what holds the pages of the column chunk at `chunk` of `url`.
+priv fn pages_name(url: str, chunk: u64) -> str { "$url\0pages $chunk" }
+
+/// Maps the shared pages of the column chunk at `chunk` of `url`, those files that have one of `places`. [[pages_in]] says what a map holds.
+/// `file` is the number of `url` in this process.
+pub fn Cache.shared_pages(c: Cache, url: str, file: u64, chunk: u64, places: Vec<u64>, mut out: Vec<Pin>) needs { std.sys.Fs, std.sys.Clock } {
+    if !c.shares_pages() || places.len() == 0 { return }
+    let key = ChunkPlace { file: file, at: chunk }
+    let now: u64 = std.sys.Clock.now()
+    if c.disk[0].shelf.with(|mut s: Known| -> bool { (s.bare.lookup(key) ?? 0) > now }) { return }
+    let dir: str = c.disk[0].place(pages_name(c.key(url), chunk))
+    let files: Vec<std.sys.DirEntry> = listed(dir)
+    if files.len() == 0 {
+        c.disk[0].shelf.with(|mut s: Known| {
+            if s.bare.len() >= MOST_BARE { s.bare.clear() }
+            s.bare.insert(key, now + BARE_NS)
+        })
+    }
+    for e in files {
+        if !e.name.ends_with(PAGES_END) { continue }
+        let path: str = "$dir/${e.name}"
+        let m: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => continue }
+        let pin: Pin = .Mapped(move m)
+        if pin.with<bool>(|b: [u8]| -> bool { has_one(pages_in(b), places) }) {
+            std.sys.Fs.set_times(path, .Omit, .Now) ?? ()
+            out.push_linear(move pin)
+        } else { pin.free() }
+    }
+}
+
+priv fn has_one(have: Vec<PagePlace>, places: Vec<u64>) -> bool { have.any(|p: PagePlace| -> bool { places.contains(p.home) }) }
+
+/// The page at `home` in its file: `size` bytes from `at` on here.
+@derive(Copy, Eq, Show)
+pub struct PagePlace {
+    pub home: u64,
+    pub at: u64,
+    pub size: u64,
+}
+
+/// What the bytes of a file of pages hold. Nothing if they aren't one.
+pub fn pages_in(b: [u8]) -> Vec<PagePlace> {
+    if b.len() < 8 { return [] }
+    let n: u64 = std.bytes.load_u64_le(b, b.len() - 8)
+    if n > (b.len() - 8) / 16 { return [] }
+    let table: u64 = b.len() - 8 - n * 16
+    let out: Vec<PagePlace> = []
+    let at: u64 = 0
+    for i in 0..n {
+        let size: u64 = std.bytes.load_u64_le(b, table + i * 16 + 8)
+        if size > table - at { return [] }
+        out.push(PagePlace { home: std.bytes.load_u64_le(b, table + i * 16), at: at, size: size })
+        at += size
+    }
+    if at == table { out } else { [] }
+}
+
+/// Shares `pages`, which are at `homes` in the column chunk at `chunk` of `url`. False if there is no room.
+pub fn Cache.share_pages(c: Cache, url: str, chunk: u64, homes: Vec<u64>, pages: [std.sync.Shared<Vec<u8>>]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !c.shares_pages() || homes.len() == 0 || homes.len() != pages.len() { return false }
+    let d: view Disk = c.disk[0]
+    let total: u64 = 0
+    for p in pages { total += p.with(|b: Vec<u8>| -> u64 { b.len() }) }
+    if total > d.limit / 16 || d.shelf.with(|mut s: Known| -> bool { s.full > 0 }) { return false }
+    if d.held_bytes() + total > most_with_pages(d.limit) {
+        let now: u64 = std.sys.Clock.now()
+        let due: bool = d.shelf.with(|mut s: Known| -> bool {
+            let due: bool = now >= s.tidied + TIDY_NS
+            if due { s.tidied = now }
+            due
+        })
+        if due { d.say(0, true) }
+        if d.held_bytes() + total > most_with_pages(d.limit) { return false }
+    }
+    let dir: str = d.place(pages_name(c.key(url), chunk))
+    let name: str = "${homes[0]}-$total$PAGES_END"
+    // Workers with parts of one row group may have the same page.
+    if (try std.sys.Fs.stat("$dir/$name")) is .Ok(_) { return true }
+    let all: Vec<u8> = Vec.with_capacity<u8>(total)
+    let end: Vec<u8> = []
+    for i in 0..pages.len() {
+        let n: u64 = pages[i].with(|b: Vec<u8>| -> u64 {
+            all.push_bytes(b)
+            b.len()
+        })
+        push_u64(mut end, homes[i])
+        push_u64(mut end, n)
+    }
+    push_u64(mut end, homes.len())
+    let wrote: Result<(), std.sys.IoError> = try write_new(d, dir, name, all, end)
+    let bad: bool = wrote is .Err(_)
+    let count: u64 = d.shelf.with(|mut x: Known| -> u64 {
+        if bad {
+            x.full = TELLING * REST
+            return 0
+        }
+        x.wrote += total
+        x.unsaid += total + end.len()
+        if x.unsaid < d.limit / 256 { return 0 }
+        std.mem.replace(mut x.unsaid, 0)
+    })
+    if count > 0 { d.say(count) }
+    !bad
+}
