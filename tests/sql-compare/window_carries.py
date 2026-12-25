@@ -31,9 +31,10 @@ def reach():
     edge = lambda: C([f'{x} {way}' for x in spans for way in ('preceding', 'following')] + ['current row'] * 3)
     f = C(['sum(v)', 'count(*)', 'count(s)', 'min(v)', 'max(s)', 'min(d)', 'count(distinct few)', 'sum(v) filter (few > 300)'])
     a, b = edge(), edge()
+    hole = '' if 'distinct' in f else C(['', '', '', 'exclude current row', 'exclude ties', 'exclude group'])
     if 'preceding' in b or a == b == 'current row': a = f'{spans[-1]} preceding'
     if 'following' in a: b = f'{spans[-1]} following'
-    return f"{f} over ({C(['', '', 'partition by p '])}order by {key} {C(['', 'desc'])} {C(['', 'nulls first', 'nulls last'])} range between {a} and {b} {C(['', '', '', 'exclude current row', 'exclude ties', 'exclude group'])})"
+    return f"{f} over ({C(['', '', 'partition by p '])}order by {key} {C(['', 'desc'])} {C(['', 'nulls first', 'nulls last'])} range between {a} and {b} {hole})"
 
 
 def call():
@@ -46,7 +47,8 @@ def call():
     if how == 3: return C(['row_number()', 'rank()', 'sum(v)', 'count(*)', 'count(s)']) + f' over ({by}{order})'
     f = C(['sum(v)', 'count(*)', 'count(s)', f'min({x})', f'max({x})', f'count(distinct few)', f'first_value({x})', f'last_value({x})', f'last_value({x} ignore nulls)', f'nth_value({x}, 3)', 'sum(v) filter (few > 300)', "string_agg(t, ',')"])
     if f.startswith('string'): return f'{f} over ({by}{order} rows between 2 preceding and 1 following)'
-    return f'{f} over ({by}{order} {frame()})'
+    # DuckDB takes minutes for DISTINCT over long frames with an EXCLUDE.
+    return f'{f} over ({by}{order} {frame().split(" exclude")[0] if "distinct" in f else frame()})'
 
 
 bad = short = refused = carried = 0
