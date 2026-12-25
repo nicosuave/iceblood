@@ -40,6 +40,8 @@ ORDER BY id;
 └───────┴──────────────┴──────────────┘
 ```
 
+Without an alias, a column is named after its expression as DuckDB writes it: `max(a)` for `MAX(a)`, `(a + 1)` for `a+1`, `count_star()` for `count(*)`, `CAST(a AS INTEGER)` for `a::int`. In double quotes these names work in outer queries: `SELECT "max(a)" FROM (SELECT max(a) FROM t)`. An expression with a subquery inside keeps the text of the query.
+
 `*` takes modifiers, and `COLUMNS` applies an expression to several columns:
 
 | Syntax | Result |
@@ -418,7 +420,7 @@ Without `ORDER BY`, the order of rows is undefined and changes between runs, sin
 ## Text, time zones, and collations
 
 - **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`, `[!a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
-- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, and `NFC` treats composed and decomposed characters as equal, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values.
+- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, and `NFC` treats composed and decomposed characters as equal, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values. `SET default_collation = 'NOCASE'` applies a collation to all text that has none of its own, for the session; `COLLATE "binary"` compares by bytes again, and tables created meanwhile do not store it. `mode`, `median`, `quantile_disc`, `entropy`, `histogram`, `greatest`, and `least` always compare bytes.
 - **Time zones**: `ts AT TIME ZONE 'Europe/Berlin'` converts a local `TIMESTAMP` in that zone to a `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local time. Zones are IANA names or offsets such as `GMT+3`, and can come from a column.
 - **Literals**: `TIMESTAMP` and `DATE` ignore a zone in the text; `TIMESTAMPTZ '2026-09-21 00:00:00 America/Los_Angeles'` applies it.
 

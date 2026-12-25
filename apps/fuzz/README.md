@@ -28,6 +28,8 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 | `csv`, `json` | Text files, with types detected and as text |
 | `arrow` | Arrow IPC streams and the parameters of a request |
 | `http` | Heads of HTTP requests |
+| `answers` | What happens to the answers of a REST catalog and a store while a table, a folder of files and a listing are read |
+| `copies` | A Parquet, JSON or CSV file that is copied to Parquet and to an Iceberg table, inserted from and deleted from; the copies must have the rows of the source |
 | `snappy`, `lz4`, `zstd` | A compressed block, against a second decoder: the same bytes or both refuse it, and nothing written outside of the output |
 
 ## How it works
@@ -38,12 +40,30 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
   of the unit tests and the examples in `docs/functions`, with a dictionary of all function names. No corpus is committed.
 - **Tables:** one file of the table is the input. Where the manifest states its size, the target writes the input's, or every
   input of another length would be refused before it is decoded.
+- **Answers:** `answers.blood` is a catalog and a store in memory. The input says which requests get an answer that is cut, late,
+  redirected, in chunks, of a wrong length or range, or has another body. If only the way was bad and not the bytes, rows must be
+  those of a run without any fault, or the statement must fail. Time is simulated, so timeouts of minutes take milliseconds.
 - **Decompressors:** the last three targets are in `apps/fuzz_codecs`, without the engine. They run 10,000 inputs a second and more,
   and their input has no spare capacity behind it, so AddressSanitizer sees any read past its end.
 - **Coverage:** `cc.sh` is Blood's C compiler for the build. Packages that parse bytes also record comparisons, so that libFuzzer
   finds magic numbers and lengths; the planner and operators only count edges, which makes runs 2 to 3 times faster.
-- **Limits:** one worker, 256 MiB of memory. Races between workers are not covered.
+- **Limits:** one worker, 256 MiB of memory. For races between workers see below.
 - **Traps in a worker task** show as an input that never ends, since the statement waits for the task. The same statement in the CLI
   prints the trap.
+
+## Races between workers
+
+The targets have one worker. ThreadSanitizer runs on the CLI instead, with any test script that takes a binary:
+
+```sh
+blood build apps/iceblood --release --tsan --db /tmp/tsan-store -o iceblood-tsan    # 8 minutes on 4 cores
+export TSAN_OPTIONS="log_path=/tmp/tsan/r:exitcode=0:suppressions=$PWD/apps/fuzz/tsan.supp"
+python3 tests/shapes/shapes.py ./iceblood-tsan --rows 1000000 --runs 1
+bash tests/quick.sh ./iceblood-tsan
+```
+
+Queries take 10 to 50 times as long. `tsan.supp` names the release of a `Shared` value, which is reported although it is right:
+the last owner synchronizes by a fence, and ThreadSanitizer doesn't know fences. Checks that limit the address space
+(`security/files.py`) or start `iceblood serve`, whose engines are forked, fail under it.
 
 A fix comes with a unit test of the package it is in. Crashes are not described in issues or pull requests before their fix is merged.

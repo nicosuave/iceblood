@@ -40,6 +40,7 @@ sql-compare/joined_totals.py 1 200
 sql-compare/late_texts.py 1 300
 sql-compare/recursion.py 1 200
 sql-compare/twins.py 1 150
+sql-compare/passed_bounds.py 1 150
 sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
 sql-compare/one_scan.py 1 150
@@ -67,6 +68,7 @@ nested/short_lists.py 1 150
 nested/struct_keys.py 1 200
 sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
+sql-compare/determined.py 2 150
 sql-compare/made_texts.py 1 200
 sql-compare/latest.py 1 100
 sql-compare/approx_counts.py 1 60
