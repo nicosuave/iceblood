@@ -25,7 +25,7 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 |---|---|
 | [Queries](queries.md) | The clauses of `SELECT` by example: joins, aggregation, windows, CTEs, `PIVOT`, sampling, and time zones |
 | [SQL reference](sql.md) | Supported statements, session state, data types, nested types, `VARIANT`, geometry/geography, and DuckDB differences |
-| [Functions](functions.md) | Intentional differences from DuckDB and guide to adding functions |
+| [Functions](functions.md) | Intentional differences from DuckDB, and `version()` |
 | [Function list](functions-list.md) | Generated catalog of supported DuckDB 2.0.1 functions (569/569) |
 | [Full-text and vector search](search.md) | Token/phrase search, BM25 ranking, vector similarity, and Puffin inverted/IVF indexes |
 
@@ -46,15 +46,22 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Performance and tuning](performance.md) | Diagnosing slow queries, table layout, predicates that prune, `EXPLAIN ANALYZE`, caching, and memory |
 | [Tracing](tracing.md) | OpenTelemetry traces over OTLP: spans, trace context, privacy, and configuration |
 
-## Internals
+## Reference
 
 | Page | Description |
 |---|---|
 | [Architecture](architecture.md) | Engine design with source links: metadata, adaptive planning, scan scheduling, execution, memory, commits, the server, and the package map |
+| [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
 | [Writing a table source](table-sources.md) | Adding a table format: the contract for `ATTACH`, schema, file lists, statistics, and deletion vectors, with a reference implementation |
+| [Benchmarks](benchmarks/README.md) | TPC-H, TPC-DS, layout, concurrent stream, and event query reports |
+
+<!-- the site ends here -->
+
+## Development
+
+| Page | Description |
+|---|---|
 | [Writing Blood](writing-blood.md) | Blood idioms, compiler pitfalls, and testing conventions for contributors |
 | [Verification](verification.md) | Property, differential, and model tests: checked code, references, and seeded bugs |
-| [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
-| [Benchmarks](benchmarks/README.md) | TPC-H, TPC-DS, layout, concurrent stream, and event query reports |
 | [Research](research.md) | Engine optimization tracker and technique notes |
 | [Original design](design.md) | Initial design document written before implementation |

@@ -38,6 +38,8 @@ The commit comes from [`pkg/version/stamp.sh`](../pkg/version/stamp.sh), which w
 
 The SQL dialect and the functions follow DuckDB 2.0.1 whatever the version of iceblood is.
 
+<!-- the site ends here -->
+
 ## Adding a function (contributors)
 
 - **Fixed-signature scalar functions**: Add an entry in [`pkg/engine/functions.blood`](../pkg/engine/functions.blood) specifying aliases, argument type codes, return type, and implementation.

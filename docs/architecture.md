@@ -479,6 +479,8 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmark harness and synthetic Iceberg dataset generators |
 | `apps/s3sim`, `pkg/s3sim` | Local simulated S3 server for repeatable benchmarking |
 
+<!-- the site ends here -->
+
 ## Contributing and testing
 
 Read [Writing Blood](writing-blood.md) before editing Blood code.
