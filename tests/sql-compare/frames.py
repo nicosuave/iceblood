@@ -1,5 +1,6 @@
 # Quantiles, mode, DISTINCT lists and plain aggregates over frames of all three units, with offsets that are constants or
-# come from columns, EXCLUDE and FILTER. BIN SEED N
+# come from columns, EXCLUDE and FILTER. Functions that take a row of the frame, with counts from columns and orders of their own, which end in
+# id: DuckDB sorts more than 24 equal rows in any order. BIN SEED N
 import collections, csv, datetime, io, os, random, subprocess, sys, tempfile, duckdb
 B, seed, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 R = random.Random(seed); C = R.choice
@@ -48,11 +49,14 @@ def over():
     p = C(['', 'partition by g ', 'partition by g ', 'partition by b, g ', 'partition by k '])
     return f'({p}order by {order} {frame(unit, key)})', unit == 'rows'
 
+PLACES = ['first_value(n order by k, id)', 'last_value(n order by k desc, id)', 'nth_value(n, o order by k, id)', 'nth_value(n, p)', 'nth_value(n, p ignore nulls)', 'lag(n, o - 1, id)', 'lead(n, p, id)',
+          'lead(n, o, id order by k, id)', 'lag(n, p order by k desc, id)', 'lag(n, o ignore nulls)', 'ntile(o + 1)', 'ntile(p + 1 order by k, id)', 'row_number(order by k, id)', 'rank(order by k)', 'cume_dist(order by k)',
+          'list(n order by k, id)', 'list(distinct s order by s)', "string_agg(distinct s, '-' order by s desc)", 'min(n, 3)', 'max(n, g + 1)', 'arg_min(n, id, 2)', 'last(n order by k, id)', 'first(n order by k, id ignore nulls)']
 SHARES = ['0.5', '0', '1', '0.1', '0.25', '0.99', '-0.2', '[0.1, 0.5, 0.9]', '[0.5]']
 def call(w, settled):
     f = C([''] * 4 + [' filter (where b)'])
     x = C(['k', 'n', 'd', 'm', 't', 'ts', 'h', 'i3'])
-    what = C(['median'] * 3 + ['disc'] * 3 + ['cont', 'cont'] + ['mode'] * 3 + ['list'] * 3 + ['join'] + ['plain'] * 6 + ['place'])
+    what = C(['median'] * 3 + ['disc'] * 3 + ['cont', 'cont'] + ['mode'] * 3 + ['list'] * 3 + ['join'] + ['plain'] * 6 + ['place'] * 4)
     if what == 'median': return f"median({C([x, x, 's'])}){f} over {w}", None
     if what == 'cont': return f'quantile_cont({x}, {C(SHARES)}){f} over {w}', None
     # DuckDB 2.0.1 gives wrong texts for a share below 0 of moving frames, unlike for lists of the same values.
@@ -60,7 +64,7 @@ def call(w, settled):
     if what == 'mode': y = C(['k', 's', 'i3', 'n', 'm', 't', 'b']); return f'mode({y}){f} over {w}', f'list({y}){f} over {w}'
     if what == 'list': return f"list_sort(list(distinct {C([x, 's', 'b'])}){f} over {w})", None
     if what == 'join': return f"string_agg(distinct s, '-' order by s){f} over {w}", None
-    if what == 'place' and settled: return f"{C(['first_value(n)', 'last_value(s)', 'nth_value(k, 2)', 'first_value(k ignore nulls)', 'last_value(d order by n, id)'])} over {w}", None
+    if what == 'place' and settled: return f"{C(['first_value(n)', 'last_value(s)', 'nth_value(k, 2)', 'first_value(k ignore nulls)', 'last_value(d order by n, id)', *PLACES])} over {w}", None
     return f"{C(['sum(n)', 'sum(m)', 'count(*)', 'count(s)', 'min(d)', 'max(s)', 'round(avg(m), 6)', 'min(t)', 'count(distinct n)', 'sum(distinct k)', 'min(distinct k)', 'round(sum(distinct d), 5)', 'round(stddev(distinct n), 5)', 'round(avg(distinct m), 5)', 'round(sum(d), 6)', 'round(stddev(n), 6)', 'bit_xor(n)', 'max(h)'])}".replace('round(', 'ROUND(', 1), w + '|' + f
 
 def expected(rows):
