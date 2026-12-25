@@ -2,7 +2,7 @@
 
 Functions over lists (`T[]`). Fixed-size arrays (`T[n]`) are accepted by all of them and behave as lists. Indexes start at 1, and negative ones count from the end. Most functions exist under a `list_` and an `array_` name that do the same. A `NULL` list gives `NULL`, except where noted.
 
-Lambdas are written `lambda x: x + 1`, and with a second parameter for the 1-based index, `lambda x, i: x + i`. They can use columns of the query. A list comprehension, `[x * 2 for x in l if x > 1]`, combines `list_transform` and `list_filter`.
+Lambdas are written `lambda x: x + 1`, and with a second parameter for the 1-based index, `lambda x, i: x + i`. They can use columns of the query. A list comprehension, `[x * 2 for x in l if x > 1]`, combines `list_transform` and `list_filter`. `random()`, `uuid()`, and `nextval()` in a lambda give a new value for each element.
 
 ## Construction
 
