@@ -17,10 +17,14 @@ pub struct Pool {
     priv loops: Vec<std.sync.Mutex<Loop>>,
     /// Event loop for concurrent metadata validation, separate so that it never blocks a scan: see [[Pool.validate]].
     priv validator: Vec<std.sync.Mutex<Loop>>,
+    /// More loops for tasks that write files beside each other: see [[Pool.call_ahead]].
+    priv senders: Vec<std.sync.Mutex<Loop>>,
+    /// The counters of each when [[Pool.stats]] last found it free.
+    priv sent: std.sync.Mutex<Vec<TransportStats>>,
     /// What is left to validate, and a permit for each change to it: see [[Pool.settle_doubts]].
     priv doubts: std.sync.Mutex<Doubts>,
     priv doubted: std.sync.Semaphore,
-    /// What each loop has noted, the validator's last, to be read while a worker has the loop.
+    /// What each loop has noted, in the order of [[Pool.any_loop]], to be read while a worker has the loop.
     priv notes: Vec<Shared<Mutex<Noted>>>,
     /// The validator's counters when [[Pool.stats]] last found it free.
     priv validated: std.sync.Mutex<TransportStats>,
@@ -159,15 +163,18 @@ pub fn listing_bytes(cache: u64) -> u64 { std.num.min(268_435_456, std.num.max(c
 
 /// A pool for `workers` workers. Call [[Pool.close]] when done.
 pub fn Pool.open(cfg: StoreConfig, workers: u64) -> Pool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { StoreError } requires workers > 0 {
-    let p = Pool { cfg: cfg.clone(), cache: Cache.under(CACHE_BYTES, disk_for(cfg, "ends"), cfg), data: Cache.under(if cfg.shared_dir.len() > 0 { 0 } else { cfg.cache_bytes }, disk_for(cfg, "data"), cfg), pages: Vec.new_linear<pages.Cache>(), footers: parquet.Footers.new(), keys: keyset.Shelf.new(cfg.cache_bytes / KEYS_PART), loops: [], validator: [], doubts: std.sync.Mutex.new<Doubts>(Doubts {}), doubted: std.sync.Semaphore.new(0), notes: Vec.new_linear<Shared<Mutex<Noted>>>(), validated: std.sync.Mutex.new<TransportStats>(TransportStats {}), gauge: Gauge.new(cfg.cache_bytes), trash: new_trash(), halt: std.sync.Atomic.new(false), cancelled: std.sync.Atomic.new(false), settled: std.sync.Atomic.new(false), told: new_halt(), trace: trace.Recorder.new(), progress: Progress.new(), crew: Crew.new(), sequences: std.sync.Mutex.new<Vec<sequence.Sequence>>([]), seen: std.sync.Mutex.new<Map<str, Seen>>(Map.new()), files: std.sync.Mutex.new<Map<str, End>>(Map.new()), matches: std.sync.Mutex.new<Map<str, Vec<Found>>>(Map.new()), listings: iceberg.Listings.new(listing_bytes(cfg.cache_bytes)), key_columns: std.sync.Mutex.new<Map<str, Vec<i32>>>(Map.new()) }
+    let p = Pool { cfg: cfg.clone(), cache: Cache.under(CACHE_BYTES, disk_for(cfg, "ends"), cfg), data: Cache.under(if cfg.shared_dir.len() > 0 { 0 } else { cfg.cache_bytes }, disk_for(cfg, "data"), cfg), pages: Vec.new_linear<pages.Cache>(), footers: parquet.Footers.new(), keys: keyset.Shelf.new(cfg.cache_bytes / KEYS_PART), loops: [], validator: [], senders: [], sent: std.sync.Mutex.new<Vec<TransportStats>>([]), doubts: std.sync.Mutex.new<Doubts>(Doubts {}), doubted: std.sync.Semaphore.new(0), notes: Vec.new_linear<Shared<Mutex<Noted>>>(), validated: std.sync.Mutex.new<TransportStats>(TransportStats {}), gauge: Gauge.new(cfg.cache_bytes), trash: new_trash(), halt: std.sync.Atomic.new(false), cancelled: std.sync.Atomic.new(false), settled: std.sync.Atomic.new(false), told: new_halt(), trace: trace.Recorder.new(), progress: Progress.new(), crew: Crew.new(), sequences: std.sync.Mutex.new<Vec<sequence.Sequence>>([]), seen: std.sync.Mutex.new<Map<str, Seen>>(Map.new()), files: std.sync.Mutex.new<Map<str, End>>(Map.new()), matches: std.sync.Mutex.new<Map<str, Vec<Found>>>(Map.new()), listings: iceberg.Listings.new(listing_bytes(cfg.cache_bytes)), key_columns: std.sync.Mutex.new<Map<str, Vec<i32>>>(Map.new()) }
     p.pages.push_linear(pages.Cache.new(cfg.cache_bytes))
     let board: Shared<Mutex<Board>> = Shared.new_mutex<Board>(Board { posts: [], gate: new_gate(cfg.max_conns, std.num.min(workers, FIRST_CALLERS)), shelf: Vec.new_linear<Shelved>() })
     defer drop_board(move board)
-    for k in 0..workers + 2 {
+    for k in 0..workers + 2 + senders_for(cfg.max_conns, workers) {
         p.notes.push_linear(Shared.new_mutex<Noted>(Noted {}))
-        let made: Result<Loop, StoreError> = try open_loop(cfg, first_share(cfg.max_conns, workers, k), Shared.share<Mutex<Board>>(board), Shared.share<Mutex<Noted>>(p.notes[k]), .Some(Shared.share<Halt>(p.told)), k > workers)
+        let made: Result<Loop, StoreError> = try open_loop(cfg, if k <= workers + 1 { first_share(cfg.max_conns, workers, k) } else { cfg.max_conns / SENDERS }, Shared.share<Mutex<Board>>(board), Shared.share<Mutex<Noted>>(p.notes[k]), .Some(Shared.share<Halt>(p.told)), k == workers + 1)
         match move made {
-            .Ok(l) => if k <= workers { p.loops.push(std.sync.Mutex.new<Loop>(move l)) } else { p.validator.push(std.sync.Mutex.new<Loop>(move l)) }
+            .Ok(l) => if k <= workers { p.loops.push(std.sync.Mutex.new<Loop>(move l)) } else if k == workers + 1 { p.validator.push(std.sync.Mutex.new<Loop>(move l)) } else {
+                p.senders.push(std.sync.Mutex.new<Loop>(move l))
+                p.sent.with(|mut s: Vec<TransportStats>| -> () { s.push(TransportStats {}) })
+            }
             .Err(e) => {
                 p.close()
                 fail e
@@ -187,13 +194,14 @@ priv fn disk_for(cfg: StoreConfig, kind: str) -> Vec<Disk> {
 }
 
 pub fn Pool.close(move p: Pool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    let Pool { loops, validator, doubts, doubted, notes, validated, cache, data, pages, footers, keys, trace: log, cfg: _, gauge, trash, halt: _, cancelled: _, settled: _, told, crew: _, sequences, seen, files, matches, listings, key_columns } = move p
+    let Pool { loops, validator, senders, sent, doubts, doubted, notes, validated, cache, data, pages, footers, keys, trace: log, cfg: _, gauge, trash, halt: _, cancelled: _, settled: _, told, crew: _, sequences, seen, files, matches, listings, key_columns } = move p
     let _ = matches.into_inner()
     let _ = key_columns.into_inner()
     listings.close()
     Shared.release<Halt>(move told)
     let _ = sequences.into_inner()
     let _ = validated.into_inner()
+    let _ = sent.into_inner()
     let _ = doubts.into_inner()
     gauge.close()
     let _ = trash.into_inner()
@@ -207,6 +215,7 @@ pub fn Pool.close(move p: Pool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } 
     pages.drain_with(|move c: pages.Cache| { c.close() })
     for m in move loops { m.into_inner().close() }
     for m in move validator { m.into_inner().close() }
+    for m in move senders { m.into_inner().close() }
     notes.drain_with(|move n: Shared<Mutex<Noted>>| { drop_notes(move n) })
 }
 
@@ -262,7 +271,14 @@ pub fn Pool.grant(p: Pool, g: Grant) needs { std.sys.Clock } {
     p.data.hear(g)
     for k in 0..p.loops.len() { p.loops[k].with(|mut l: Loop| { add_grant(mut l, g, now) }) }
     p.validator[0].with(|mut l: Loop| { add_grant(mut l, g, now) })
+    for k in 0..p.senders.len() { p.senders[k].with(|mut l: Loop| { add_grant(mut l, g, now) }) }
 }
+
+/// Tasks that send at once at most, with a loop each.
+priv const SENDERS: u64 = 8
+
+/// How many loops there are besides those of the first worker and the one for what is asked during a scan, which send too.
+priv fn senders_for(most: u64, workers: u64) -> u64 { if most < USUAL_CONNS { 0 } else { std.u64.saturating_sub(std.num.min(workers, SENDERS), 2) } }
 
 /// Sends requests side by side and returns their answers in order. Only a request that got no answer
 /// fails.
@@ -270,18 +286,55 @@ pub fn Pool.call(p: Pool, rs: Vec<Request>) -> Vec<Reply> needs { objstore.Host,
     p.call_ahead(rs, |_: u64, _: [u8]| -> Option<Ahead> { .None }, 0, |_: Vec<Question>| -> Vec<Answered> { [] })?
 }
 
-priv fn call_in(mut l: Loop, rs: Vec<Request>, conns: u64, early: |u64, [u8]| -> Option<Ahead>, ask: |Vec<Question>| -> Vec<Answered>) -> Result<Vec<Reply>, StoreError> needs { objstore.Host, std.sys.Fs } {
-    let r: Result<Vec<Reply>, StoreError> = try call_all(mut l, rs, conns, early, ask)
+/// The same, but takes the bodies out of `rs` instead of copying them.
+fn Pool.send(p: Pool, mut rs: Vec<Request>) -> Vec<Reply> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    let bodies: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new<Vec<Vec<u8>>>([std.mem.take(mut rs[i].body) for i in 0..rs.len()])
+    // The loops as in [[Pool.call_ahead]].
+    let got: Option<Result<Vec<Reply>, StoreError>> = p.loops[0].try_with(|mut l: Loop| -> Result<Vec<Reply>, StoreError> { send_in(mut l, rs, bodies) })
+    for k in 0..p.senders.len() {
+        if got is .Some(_) { break }
+        got = p.senders[k].try_with(|mut l: Loop| -> Result<Vec<Reply>, StoreError> { send_in(mut l, rs, bodies) })
+    }
+    if got is .None { got = .Some(p.loops[p.loops.len() - 1].with(|mut l: Loop| -> Result<Vec<Reply>, StoreError> { send_in(mut l, rs, bodies) })) }
+    let _ = bodies.into_inner()
+    match move got { .Some(.Ok(r)) => move r, .Some(.Err(e)) => fail e, .None => [] }
+}
+
+priv fn send_in(mut l: Loop, rs: Vec<Request>, bodies: std.sync.Mutex<Vec<Vec<u8>>>) -> Result<Vec<Reply>, StoreError> needs { objstore.Host, std.sys.Fs } {
+    call_in(mut l, rs, .Some(bodies), 0, |_: u64, _: [u8]| -> Option<Ahead> { .None }, |_: Vec<Question>| -> Vec<Answered> { [] })
+}
+
+/// What is in `m`, which is empty then.
+priv fn bodies_in(m: Option<view std.sync.Mutex<Vec<Vec<u8>>>>) -> Vec<Vec<u8>> {
+    match m { .Some(x) => x.with(|mut b: Vec<Vec<u8>>| -> Vec<Vec<u8>> { std.mem.take(mut b) }), .None => [] }
+}
+
+/// Calls with `rs`, whose bodies are in `bodies` instead if there are any.
+priv fn call_in(mut l: Loop, rs: Vec<Request>, bodies: Option<view std.sync.Mutex<Vec<Vec<u8>>>>, conns: u64, early: |u64, [u8]| -> Option<Ahead>, ask: |Vec<Question>| -> Vec<Answered>) -> Result<Vec<Reply>, StoreError> needs { objstore.Host, std.sys.Fs } {
+    let own: Vec<Vec<u8>> = bodies_in(bodies)
+    let r: Result<Vec<Reply>, StoreError> = try call_all(mut l, rs, move own, conns, early, ask)
     l.reset()
     r
 }
 
-priv fn call_all(mut l: Loop, rs: Vec<Request>, conns: u64, early: |u64, [u8]| -> Option<Ahead>, ask: |Vec<Question>| -> Vec<Answered>) -> Vec<Reply> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+/// Gives the request of group `g`, which isn't sent yet, its body.
+priv fn give_body(mut l: Loop, g: u64, move body: Vec<u8>) {
+    let .Some(old) = std.mem.replace(mut l.groups[g], .None) else { return }
+    let made: Group = move old
+    if std.mem.take(mut made.call) is .Some(r) {
+        r.body = move body
+        made.call = .Some(move r)
+    }
+    l.groups[g] = .Some(move made)
+}
+
+priv fn call_all(mut l: Loop, rs: Vec<Request>, move bodies: Vec<Vec<u8>>, conns: u64, early: |u64, [u8]| -> Option<Ahead>, ask: |Vec<Question>| -> Vec<Answered>) -> Vec<Reply> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
     l.begin()
     let out: Vec<Reply> = []
     for i in 0..rs.len() {
         out.push(Reply { status: 0, body: [] })
         let g: u64 = submit_group(mut l, i, rs[i])?
+        if i < bodies.len() { give_body(mut l, g, std.mem.take(mut bodies[i])) }
         // The same server, since requests that follow are of the same kind.
         if i + 1 == rs.len() && conns > rs.len() && l.cfg.proxy.len() == 0 { if l.groups[g] is .Some(x) { dial_to(mut l, x.host, conns) } }
     }
@@ -355,6 +408,17 @@ pub fn Pool.stats(p: Pool) -> TransportStats {
     t.requests += s.requests
     t.retries += s.retries
     t.bytes += s.bytes
+    for k in 0..p.senders.len() {
+        let now: Option<TransportStats> = p.senders[k].try_with(|mut l: Loop| -> TransportStats { l.stats })
+        let s: TransportStats = p.sent.with(|mut last: Vec<TransportStats>| -> TransportStats {
+            if now is .Some(x) && x.requests >= last[k].requests { last[k] = x }
+            last[k]
+        })
+        t.requests += s.requests
+        t.retries += s.retries
+        t.throttles += s.throttles
+        t.bytes += s.bytes
+    }
     if timed > 0 { t.ttfb_ns = t.ttfb_ns / timed }
     if measured > 0 { t.conn_bps = t.conn_bps / measured }
     t
@@ -533,6 +597,11 @@ pub fn Pool.sizes(p: Pool, urls: Vec<str>) -> Vec<u64> needs { objstore.Host, st
     let out: Vec<u64> = []
     for b in fetch_all(p, 0, urls, true)? { out.push(std.bytes.load_u64_le(b, 0)) }
     out
+}
+
+/// The size of one object, asked while a scan may hold its workers' loops.
+fn Pool.size_beside(p: Pool, url: str) -> u64 needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    std.bytes.load_u64_le(fetch_all(p, p.loops.len() - 1, [url.clone()], true)?[0], 0)
 }
 
 /// Reads one large object as ranges of `part` bytes side by side, over one loop.
