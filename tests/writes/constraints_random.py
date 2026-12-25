@@ -4,8 +4,8 @@
 
 Each statement also runs in a DuckDB transaction on a table with the same rows and no constraints. If the table then breaks one, DuckDB rolls
 back and iceblood must have refused the statement; otherwise iceblood must have taken it. (DuckDB's own constraints wouldn't do: they also refuse
-an UPDATE that only moves keys around.) The rows are compared after every statement, those of transactions after COMMIT. At the end three sessions at once
-insert the same keys, by INSERT, UPDATE and MERGE: each key must be there once.
+an UPDATE that only moves keys around.) ON CONFLICT and its kin run on tables with the same keys in both. The rows are compared after every statement, those of transactions after COMMIT. At the end three sessions at once
+insert the same keys, by INSERT, UPDATE and MERGE: each key must be there once. They also add to one row by ON CONFLICT, and no addition may be lost.
 """
 
 import os
@@ -131,10 +131,13 @@ def race(folder):
     sessions = [iceblood.connect(folder=folder, init=False, workers=2) for _ in range(3)]
     sessions[0].execute("CREATE TABLE race (k INTEGER PRIMARY KEY, who INTEGER)")
     sessions[0].execute("INSERT INTO race VALUES (-1, 0), (-2, 1), (-3, 2)")
+    sessions[0].execute("CREATE TABLE counted (k INTEGER PRIMARY KEY, n INTEGER)")
     counts, wrong = [0, 0], []
 
     def run(who):
         try:
+            for _ in range(8):
+                sessions[who].execute("INSERT INTO counted VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET n = counted.n + excluded.n")
             for k in range(20):
                 sql = [f"INSERT INTO race VALUES ({k}, {who})", f"MERGE INTO race USING (SELECT {k} AS k) s ON false WHEN NOT MATCHED THEN INSERT VALUES (s.k, {who})", f"UPDATE race SET k = {k} WHERE k = {-1 - who}"][(k + who) % 3]
                 try:
@@ -156,7 +159,65 @@ def race(folder):
         t.join()
     assert not wrong, wrong
     assert sessions[0].execute("SELECT count(*) - count(DISTINCT k) FROM race").fetchall() == [(0,)]
+    assert sessions[0].execute("SELECT * FROM counted").fetchall() == [(1, 24)]
     return counts
+
+
+def upserts(folder, rounds):
+    """ON CONFLICT, OR REPLACE and OR IGNORE on tables with the same keys in both, where the first row of a key counts."""
+    ours, duck = iceblood.connect(folder=folder, init=False, workers=2), duckdb.connect()
+    duck.execute("SET threads = 1")
+    done = refused = 0
+    for n in range(rounds):
+        kinds = [t for t in VALUES if t not in ("INTEGER[]", "STRUCT(p INTEGER, q VARCHAR)")]
+        types = [R.choice(kinds) for _ in range(4)]
+        keys = R.choice([[["a"]], [["a", "b"]], [["b", "a"]], [["a"], ["b"]]])
+        # With two keys DuckDB takes some rows with a null in the PRIMARY KEY for conflicts and refuses others.
+        kind = "UNIQUE" if len(keys) > 1 else R.choice(["PRIMARY KEY", "UNIQUE"])
+        words = [f"{kind if i == 0 else 'UNIQUE'} ({', '.join(k)})" for i, k in enumerate(keys)]
+        d = f" DEFAULT {VALUES[types[2]][0]}"
+        create = f"CREATE TABLE u{n} (a {types[0]}, b {types[1]}, c {types[2]}{d}, d {types[3]}, {', '.join(words)})"
+        ours.execute(create)
+        duck.execute(create)
+        history = [create]
+        for _ in range(12):
+            given = R.choice([["a", "b", "c", "d"], ["a", "b", "d"], ["d", "b", "a"], ["a", "b"]])
+            rows = [[R.choice(VALUES[types["abcd".index(c)]]) for c in given] for _ in range(R.choice([1, 2, 3, 6]))]
+            values = ", ".join("(" + ", ".join(r) + ")" for r in rows)
+            source = f"VALUES {values}"
+            if R.random() < 0.4:
+                source = f"SELECT {', '.join(f'x{i}::{types['abcd'.index(c)]}' for i, c in enumerate(given))} FROM (VALUES {', '.join('(' + str(i) + ', ' + ', '.join(r) + ')' for i, r in enumerate(rows))}) v(n, {', '.join(f'x{i}' for i in range(len(given)))}) ORDER BY n"
+            target = f" ({', '.join(R.choice(keys))})" if len(keys) > 1 or R.random() < 0.5 else ""
+            how = R.randrange(5)
+            head, tail = "INSERT INTO", ""
+            if len(keys) > 1 and how in (0, 2):
+                # Which of several rows stays that share different keys depends on the key that DuckDB happens to check first.
+                values, source = values.split("), (")[0].rstrip(")") + ")", None
+                source = f"VALUES {values}"
+            if how == 0:
+                head = "INSERT OR IGNORE INTO"
+            elif how == 1:
+                head = "INSERT OR REPLACE INTO"
+            elif how == 2:
+                tail = f"ON CONFLICT{target if R.random() < 0.6 else ''} DO NOTHING"
+            else:
+                sets = R.choice(["d = excluded.d", "c = excluded.c, d = excluded.d", "c = DEFAULT", f"d = CASE WHEN u{n}.d IS NULL THEN excluded.d ELSE d END", "(c, d) = (excluded.c, excluded.d)"])
+                where = R.choice(["", "", " WHERE d IS DISTINCT FROM excluded.d", f" WHERE c = {R.choice(VALUES[types[2]])}"])
+                tail = f"ON CONFLICT{target} DO UPDATE SET {sets}{where}"
+            sql = f"{head} u{n} ({', '.join(given)}) {source} {tail}{' RETURNING a, b, c, d' if R.random() < 0.3 else ''}"
+            history.append(sql)
+            got = []
+            for c in (ours, duck):
+                try:
+                    got.append(sorted(map(repr, c.execute(sql).fetchall())))
+                except (iceblood.Error, duckdb.Error) as e:
+                    got.append("refused")
+                    said = str(e)
+                got.append(sorted(map(repr, c.execute(f"SELECT * FROM u{n}").fetchall())))
+            assert got[:2] == got[2:], ("\n".join(history), got, said if "refused" in got else "")
+            refused += got[0] == "refused"
+            done += got[0] != "refused"
+    return done, refused
 
 
 def main():
@@ -205,8 +266,9 @@ def main():
                 taken += not broken
                 a, b = rows(ours, table), rows(duck, table)
                 assert a == b, ("\n".join(history), a, b)
+        upserted = upserts(folder, TABLES)
         counts = race(folder)
-    print(f"seed {SEED}: {TABLES} tables, {taken} changes taken and {refused} refused, as they should be; three sessions wrote {counts[0]} keys, {counts[1]} were there already")
+    print(f"seed {SEED}: {TABLES} tables, {taken} changes taken and {refused} refused, as they should be; {upserted[0]} upserts taken and {upserted[1]} refused as in DuckDB; three sessions wrote {counts[0]} keys, {counts[1]} were there already")
 
 
 main()
