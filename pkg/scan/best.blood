@@ -19,11 +19,27 @@ pub struct WordScore {
     pub slope: f64,
 }
 
+/// Multi-column BM25F score over `fields` (each `(field_id, weight)`), combining weighted term frequencies and lengths before saturation.
+pub struct FieldScore {
+    pub fields: Vec<(i32, f64)> = [],
+    pub words: Vec<(Vec<u8>, f64)> = [],
+    pub base: f64,
+    pub slope: f64,
+}
+
 /// Rows of files, and for each of the files what [[Column.tally]] would find of those.
 pub struct BestRows {
     pub rows: Vec<FileRows> = [],
     pub tallies: Vec<Tally> = [],
     /// How many pieces of the texts' lengths were read, and how many there are.
+    pub read: u64 = 0,
+    pub pieces: u64 = 0,
+}
+
+/// Selected rows and per-column tallies for [[best_fields]].
+pub struct BestMulti {
+    pub rows: Vec<FileRows> = [],
+    pub tallies: Vec<Vec<Tally>> = [],
     pub read: u64 = 0,
     pub pieces: u64 = 0,
 }
@@ -48,9 +64,11 @@ priv struct Reader {
     priv next: u64 = 0,
     priv rows: Vec<u32> = [],
     priv counts: Vec<u32> = [],
-    /// The bound of block `bounded`, and its best pairs.
+    /// The bound of block `bounded`, its max count and min length, and its best pairs.
     priv bounded: u64 = std.u64.MAX,
     priv bound: f64 = 0.0,
+    priv max_cnt: u32 = 0,
+    priv min_len: u32 = 0,
     priv pairs: Vec<(u32, u32)> = [],
 }
 
@@ -63,7 +81,10 @@ priv struct Top {
 }
 
 @inline
-priv fn WordScore.of(f: WordScore, weight: f64, count: u32, length: u32) -> f64 { weight - weight / (1.0 + count.to_f64() / (f.base + f.slope * length.to_f64())) }
+priv fn bm25_term(weight: f64, tf: f64, norm: f64) -> f64 { weight - weight / (1.0 + tf / norm) }
+
+@inline
+priv fn WordScore.of(f: WordScore, weight: f64, count: u32, length: u32) -> f64 { bm25_term(weight, count.to_f64(), f.base + f.slope * length.to_f64()) }
 
 /// At least the `n` best rows of `all` by `f` of column `field`, with all that score as well as the last, and every row of the files
 /// that the index doesn't cover. `.None` if it can't tell: it covers no file, or fewer of its rows have a word.
@@ -418,6 +439,437 @@ priv fn told_of(shelves: Vec<Shelf>, data: Vec<iceberg.Entry>, entries: Vec<Vec<
         out.tallies[k].rows.push((row - bases[file]).to_u32())
         out.tallies[k].of.push(out.tallies[k].texts.len().to_u32())
         out.tallies[k].texts.push(fts.counted_text(lengths.words(piece, row)?, has))
+    }
+    out
+}
+
+/// A contiguous run of data files aligned across all columns of [[best_fields]].
+priv struct MultiRun {
+    priv shelves: Vec<u64>,
+    priv bases: Vec<u64>,
+    priv rows: u64,
+    /// `(data_file_idx, run_start_row, file_rows)`.
+    priv files: Vec<(u64, u64, u64)>,
+    priv gone: Vec<u64>,
+}
+
+/// Top `n` rows of `all` by multi-column BM25F score `f`, using block-max MAXSCORE across all indexed columns.
+/// Data files missing an index on any column are returned whole in `loose` for full scanning.
+pub fn best_fields(t: iceberg.Table, all: WholeTable, f: FieldScore, n: u64, pool: objstore.Pool) -> Option<BestMulti>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0
+{
+    if n == 0 || f.fields.len() == 0 || f.words.len() == 0 { return .None }
+    let r: Result<Option<BestMulti>, ScanError> = try best_fields_of(t, all, f, n, pool)
+    match move r {
+        .Ok(x) => move x,
+        .Err(e) => if is_gone(e) { .None } else { fail e },
+    }
+}
+
+priv fn best_fields_of(t: iceberg.Table, of: WholeTable, f: FieldScore, n: u64, pool: objstore.Pool) -> Option<BestMulti>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+{
+    let words: Vec<Vec<u8>> = [w.clone() for (w, _) in f.words]
+    let .Some(by) = fts.kind_of(words) else { return .None }
+    let field_ids: Vec<i32> = [id for (id, _) in f.fields]
+    let shelves: Vec<Shelf> = shelves_of(t, of.data, field_ids, by, pool)?
+    for s in shelves { for w in words { if !s.part.knows(w) { return .None } } }
+    let (runs, loose) = build_runs(shelves, of, f.fields)
+    if runs.len() == 0 && of.data.len() > 0 { return .None }
+    let (entries, bad) = find_words(shelves, words, pool)?
+    if bad.contains(true) { return .None }
+    let (wanted, active) = active_runs(shelves.len(), runs, entries)
+    let first: bool = lists_first_multi(shelves, entries, wanted)
+    let pieces: Vec<Vec<bool>> = if first { [[] for _ in shelves] } else { all_pieces(shelves, wanted) }
+    let .Some((walks, sizes)) = open_lists(shelves, entries, wanted, pieces, pool)? else { return .None }
+    if first {
+        let some: Result<Vec<Vec<bool>>, fts.Damaged> = try pieces_for_multi(shelves, runs, active, walks)
+        let .Ok(x) = move some else { return .None }
+        sizes = read_pieces(shelves, x, pool)?
+    }
+    let chunks: Vec<(u64, u64)> = []
+    for r in 0..runs.len() {
+        if !active[r] { continue }
+        for c in 0..(runs[r].rows + CHUNK - 1) / CHUNK { chunks.push((r, c * CHUNK)) }
+    }
+    let bar: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let found: Vec<Result<Vec<(f64, u64)>, fts.Damaged>> = std.tasks.par_map<(u64, u64), Result<Vec<(f64, u64)>, fts.Damaged>>(chunks, |c: (u64, u64)| -> Result<Vec<(f64, u64)>, fts.Damaged> {
+        try best_fields_in(shelves, runs[c.0], entries, walks, sizes, f, c.1, n, bar)
+    })
+    let all: Vec<(f64, u64, u64)> = []
+    for i in 0..chunks.len() {
+        match found[i] {
+            .Ok(rows) => { for (x, row) in rows { all.push((x, chunks[i].0, row)) } }
+            .Err(_) => return .None,
+        }
+    }
+    if all.len() < n { return .None }
+    let scores: Vec<f64> = [x for (x, _, _) in all]
+    let last: f64 = nth(mut scores, n) * SLACK
+    let some: Vec<(u64, u64)> = [(r, row) for (x, r, row) in all if x >= last]
+    let res: Result<BestMulti, fts.Damaged> = try told_multi(shelves, of.data, runs, entries, walks, sizes, words, some, f.fields.len())
+    match move res {
+        .Ok(x) => {
+            for s in sizes { for b in s { x.pieces += 1; if b.len() > 0 { x.read += 1 } } }
+            for d in loose {
+                x.rows.push(FileRows { url: of.data[d].url.clone(), file: d, rows: other_rows(of.data[d].rows, of.gone[d]) })
+                for c in 0..f.fields.len() { x.tallies[c].push(Tally {}) }
+            }
+            .Some(move x)
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Groups data files covered by every column's index into contiguous runs; returns `(runs, loose_files)`.
+priv fn build_runs(shelves: Vec<Shelf>, of: WholeTable, fields: Vec<(i32, f64)>) -> (Vec<MultiRun>, Vec<u64>) {
+    let c_count: u64 = fields.len()
+    let d_count: u64 = of.data.len()
+    let loc: Vec<Vec<Option<(u64, u64)>>> = [[.None for _ in 0..c_count] for _ in 0..d_count]
+    for s in 0..shelves.len() {
+        let col_opt: Option<u64> = .None
+        for c in 0..c_count { if fields[c].0 == shelves[s].part.field { col_opt = .Some(c); break } }
+        let .Some(c) = col_opt else { continue }
+        for fi in 0..shelves[s].files.len() {
+            if shelves[s].files[fi] is .Some(d) { loc[d][c] = .Some((s, shelves[s].bases[fi])) }
+        }
+    }
+    let runs: Vec<MultiRun> = []
+    let loose: Vec<u64> = []
+    for d in 0..d_count {
+        let full: bool = for c in 0..c_count { if loc[d][c] is .None { break false } } else { true }
+        if !full { loose.push(d); continue }
+        let sh: Vec<u64> = []
+        let bs: Vec<u64> = []
+        for c in 0..c_count {
+            let .Some((s, b)) = loc[d][c] else { continue }
+            sh.push(s)
+            bs.push(b)
+        }
+        let rows: u64 = of.data[d].rows
+        let joined: bool = false
+        if runs.len() > 0 {
+            let last: u64 = runs.len() - 1
+            let same: bool = for c in 0..c_count {
+                if runs[last].shelves[c] != sh[c] || runs[last].bases[c] + runs[last].rows != bs[c] { break false }
+            } else { true }
+            if same {
+                let off: u64 = runs[last].rows
+                for g in of.gone[d] { runs[last].gone.push(off + g) }
+                runs[last].files.push((d, off, rows))
+                runs[last].rows += rows
+                joined = true
+            }
+        }
+        if !joined {
+            let gone: Vec<u64> = [g for g in of.gone[d]]
+            runs.push(MultiRun { shelves: move sh, bases: move bs, rows: rows, files: [(d, 0, rows)], gone: move gone })
+        }
+    }
+    (move runs, move loose)
+}
+
+/// Marks runs with at least one matching word in any column, and shelves needed for lists or lengths.
+priv fn active_runs(shelf_count: u64, runs: Vec<MultiRun>, entries: Vec<Vec<(u64, fts.Entry)>>) -> (Vec<bool>, Vec<bool>) {
+    let wanted: Vec<bool> = [false for _ in 0..shelf_count]
+    let active: Vec<bool> = [false for _ in runs]
+    for r in 0..runs.len() {
+        let any: bool = for s in runs[r].shelves { if entries[s].len() > 0 { break true } } else { false }
+        if !any { continue }
+        active[r] = true
+        for s in runs[r].shelves { wanted[s] = true }
+    }
+    (move wanted, move active)
+}
+
+priv fn lists_first_multi(shelves: Vec<Shelf>, entries: Vec<Vec<(u64, fts.Entry)>>, wanted: Vec<bool>) -> bool {
+    let (lists, spared): (bool, u64) = (false, 0)
+    for s in 0..shelves.len() {
+        if !wanted[s] { continue }
+        let n: u64 = 0
+        for (_, e) in entries[s] {
+            n += e.n
+            if e.rows_at() is .Some(_) { lists = true }
+        }
+        if n > 0 { spared += std.u64.saturating_sub(pieces_of(shelves[s].part), n) }
+    }
+    !lists || spared >= STAGED
+}
+
+/// Which length pieces across every column of active runs contain a row matching any query word in any column.
+priv fn pieces_for_multi(shelves: Vec<Shelf>, runs: Vec<MultiRun>, active: Vec<bool>, walks: Vec<Vec<fts.Walk>>) -> Vec<Vec<bool>> fails { fts.Damaged } {
+    let out: Vec<Vec<bool>> = [[false for _ in 0..pieces_of(s.part)] for s in shelves]
+    let (rows, counts): (Vec<u32>, Vec<u32>) = ([], [])
+    for r in 0..runs.len() {
+        if !active[r] { continue }
+        let run: view MultiRun = runs[r]
+        let c_count: u64 = run.shelves.len()
+        for c in 0..c_count {
+            let s: u64 = run.shelves[c]
+            let a: u64 = run.bases[c]
+            let z: u64 = a + run.rows
+            for w in walks[s] {
+                let bi: u64 = w.seek(0, a)
+                while bi < w.len() && w.span(bi).0 < z {
+                    w.read(bi, mut rows, mut counts)?
+                    for x in rows {
+                        let rx: u64 = x.to_u64()
+                        if rx < a || rx >= z { continue }
+                        let off: u64 = rx - a
+                        for oc in 0..c_count { out[run.shelves[oc]][(run.bases[oc] + off) / fts.SIZES] = true }
+                    }
+                    bi += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Block-level upper bound, max count, and min length of one `(term, col)` reader for block `i`.
+priv fn bound_col_of(mut r: Reader, w: fts.Walk, base: f64, slope: f64, idf: f64, col_w: f64, i: u64) -> (f64, u32, u32) fails { fts.Damaged } {
+    if r.bounded != i {
+        r.bound = 0.0
+        r.max_cnt = 0
+        r.min_len = std.u32.MAX
+        w.best(i, mut r.pairs)?
+        for (count, length) in r.pairs {
+            let s: f64 = bm25_term(idf, col_w * count.to_f64(), base + slope * col_w * length.to_f64())
+            r.bound = std.num.max(r.bound, s)
+            r.max_cnt = std.num.max(r.max_cnt, count)
+            r.min_len = std.num.min(r.min_len, length)
+        }
+        r.bounded = i
+    }
+    (r.bound, r.max_cnt, r.min_len)
+}
+
+/// Window-level `(col_score_bound, max_cnt, min_len)` for one `(term, col)` over `[a, z)`.
+priv fn bound_col_in(mut r: Reader, w: fts.Walk, base: f64, slope: f64, idf: f64, col_w: f64, a: u64, z: u64) -> (f64, u32, u32) fails { fts.Damaged } {
+    r.block = w.seek(r.block, a)
+    let most: f64 = 0.0
+    let max_c: u32 = 0
+    let min_l: u32 = std.u32.MAX
+    let i: u64 = r.block
+    while i < w.len() && w.span(i).0 < z {
+        let (b, mc, ml) = bound_col_of(mut r, w, base, slope, idf, col_w, i)?
+        most = std.num.max(most, b)
+        max_c = std.num.max(max_c, mc)
+        min_l = std.num.min(min_l, ml)
+        i += 1
+    }
+    (most, max_c, min_l)
+}
+
+/// Accumulates weighted term frequency of one `(term, col)` into `tfs[tf_base..]` over `[a, z)`, skipping blocks below `least`.
+priv fn add_tf_up(
+    mut r: Reader, w: fts.Walk, base: f64, slope: f64, idf: f64, col_w: f64,
+    a: u64, z: u64, least: f64, tf_base: u64, mut tfs: Vec<f64>, mut hit: Vec<u64>,
+) fails { fts.Damaged } {
+    let i: u64 = r.block
+    while i < w.len() && w.span(i).0 < z {
+        let (b, _, _) = bound_col_of(mut r, w, base, slope, idf, col_w, i)?
+        if b < least { i += 1; continue }
+        open_at(mut r, w, i, a)?
+        let k: u64 = r.next
+        while k < r.rows.len() && r.rows[k].to_u64() < z {
+            let off: u64 = r.rows[k].to_u64() - a
+            hit[off / 64] = hit[off / 64] | (1u64 << (off % 64))
+            tfs[tf_base + off] = tfs[tf_base + off] + col_w * r.counts[k].to_f64()
+            k += 1
+        }
+        r.next = k
+        i += 1
+    }
+}
+
+/// Block-max MAXSCORE over one [[CHUNK]] of a multi-column run.
+priv fn best_fields_in(
+    shelves: Vec<Shelf>, run: MultiRun, entries: Vec<Vec<(u64, fts.Entry)>>,
+    walks: Vec<Vec<fts.Walk>>, sizes: Vec<Vec<Vec<u8>>>, f: FieldScore,
+    from: u64, n: u64, shared: std.sync.Atomic<u64>,
+) -> Vec<(f64, u64)> fails { fts.Damaged } {
+    let c_count: u64 = f.fields.len()
+    let idfs: Vec<f64> = []
+    let term_word: Vec<u64> = []
+    for w in 0..f.words.len() {
+        if f.words[w].1 > 0.0 {
+            term_word.push(w)
+            idfs.push(f.words[w].1)
+        }
+    }
+    let t_count: u64 = term_word.len()
+    if t_count == 0 { return [] }
+    // For each (term t, col c): index into `walks[run.shelves[c]]`, if the term is present in that shelf.
+    let widx: Vec<Option<u64>> = Vec.filled<Option<u64>>(t_count * c_count, .None)
+    let rs: Vec<Reader> = [Reader { weight: 0.0 } for _ in 0..t_count * c_count]
+    for c in 0..c_count {
+        let s: u64 = run.shelves[c]
+        for k in 0..entries[s].len() {
+            let word_i: u64 = entries[s][k].0
+            for t in 0..t_count {
+                if term_word[t] == word_i { widx[t * c_count + c] = .Some(k) }
+            }
+        }
+    }
+    let top = Top { want: n, full: std.num.max(n * 2, 64) }
+    let to: u64 = std.num.min(from + CHUNK, run.rows)
+    let lengths: Vec<fts.Lengths> = [fts.no_lengths() for _ in 0..c_count]
+    let tfs: Vec<f64> = Vec.filled(t_count * WINDOW, 0.0)
+    let hit: Vec<u64> = Vec.filled(WINDOW / 64, 0)
+    let col_b: Vec<f64> = Vec.filled(t_count * c_count, 0.0)
+    let next: u64 = std.slice.partition_point<u64>(run.gone, |x: u64| -> bool { x < from })
+    let a: u64 = from
+    while a < to {
+        let z: u64 = std.num.min(a + WINDOW, to)
+        // Clamp window so `[base_c + a, base_c + z)` stays inside a single length piece for every column.
+        for c in 0..c_count {
+            let rem: u64 = fts.SIZES - ((run.bases[c] + a) % fts.SIZES)
+            z = std.num.min(z, a + rem)
+        }
+        top.raise(shared)
+        let bounds: Vec<(f64, u64)> = []
+        for t in 0..t_count {
+            let sum_b: f64 = 0.0
+            let sum_tf: f64 = 0.0
+            let min_wl: f64 = 0.0
+            let active_col: bool = false
+            for c in 0..c_count {
+                let slot: u64 = t * c_count + c
+                col_b[slot] = 0.0
+                let .Some(wi) = widx[slot] else { continue }
+                let s: u64 = run.shelves[c]
+                let cw: f64 = f.fields[c].1
+                let (b, mc, ml) = bound_col_in(mut rs[slot], walks[s][wi], f.base, f.slope, idfs[t], cw, run.bases[c] + a, run.bases[c] + z)?
+                col_b[slot] = b
+                sum_b += b
+                if mc > 0 {
+                    sum_tf += cw * mc.to_f64()
+                    let wl: f64 = cw * ml.to_f64()
+                    min_wl = if active_col { std.num.min(min_wl, wl) } else { wl }
+                    active_col = true
+                }
+            }
+            let tb: f64 = if !active_col { 0.0 } else { std.num.min(sum_b, bm25_term(idfs[t], sum_tf, f.base + f.slope * min_wl)) }
+            bounds.push((tb, t))
+        }
+        bounds.sort_by(|x: (f64, u64), y: (f64, u64)| -> std.Ordering { std.f64.to_bits(x.0).cmp(std.f64.to_bits(y.0)) })
+        let up_to: Vec<f64> = []
+        let all: f64 = 0.0
+        for (b, _) in bounds { all += b; up_to.push(all) }
+        let few: u64 = 0
+        while few < up_to.len() && (up_to[few] < top.bar || up_to[few] == 0.0) { few += 1 }
+        if few < bounds.len() {
+            for e in few..bounds.len() {
+                let (bt, t) = bounds[e]
+                let sum_cols: f64 = 0.0
+                for c in 0..c_count { sum_cols += col_b[t * c_count + c] }
+                for c in 0..c_count {
+                    let slot: u64 = t * c_count + c
+                    let .Some(wi) = widx[slot] else { continue }
+                    let s: u64 = run.shelves[c]
+                    let other_cols: f64 = sum_cols - col_b[slot]
+                    let least: f64 = top.bar - (all - bt) - other_cols
+                    add_tf_up(mut rs[slot], walks[s][wi], f.base, f.slope, idfs[t], f.fields[c].1, run.bases[c] + a, run.bases[c] + z, least, e * WINDOW, mut tfs, mut hit)?
+                }
+            }
+            for h in 0..hit.len() {
+                let bits: u64 = hit[h]
+                hit[h] = 0
+                while bits != 0 {
+                    let k: u64 = h * 64 + bits.trailing_zeros()
+                    bits &= bits - 1
+                    let len_sum: f64 = 0.0
+                    for c in 0..c_count {
+                        let s: u64 = run.shelves[c]
+                        let cr: u64 = run.bases[c] + a + k
+                        let p_idx: u64 = cr / fts.SIZES
+                        let piece: [u8] = sizes[s][p_idx]
+                        if piece.len() == 0 { continue }
+                        if lengths[c].piece != p_idx { lengths[c].open(shelves[s].part, p_idx, piece)? }
+                        if lengths[c].maybe_words(piece, cr)? is .Some(lw) { len_sum += f.fields[c].1 * lw.to_f64() }
+                    }
+                    let norm: f64 = f.base + f.slope * len_sum
+                    let score: f64 = 0.0
+                    for e in few..bounds.len() {
+                        let tf: f64 = tfs[e * WINDOW + k]
+                        tfs[e * WINDOW + k] = 0.0
+                        if tf > 0.0 { score += bm25_term(idfs[bounds[e].1], tf, norm) }
+                    }
+                    let j: u64 = few
+                    while j > 0 && score + up_to[j - 1] >= top.bar {
+                        j -= 1
+                        let t: u64 = bounds[j].1
+                        let tf: f64 = 0.0
+                        for c in 0..c_count {
+                            let slot: u64 = t * c_count + c
+                            let .Some(wi) = widx[slot] else { continue }
+                            let cnt: u32 = count_at(mut rs[slot], walks[run.shelves[c]][wi], run.bases[c] + a + k)?
+                            if cnt > 0 { tf += f.fields[c].1 * cnt.to_f64() }
+                        }
+                        if tf > 0.0 { score += bm25_term(idfs[t], tf, norm) }
+                    }
+                    if j > 0 || score < top.bar { continue }
+                    while next < run.gone.len() && run.gone[next] < a + k { next += 1 }
+                    if next == run.gone.len() || run.gone[next] != a + k { top.add(score, a + k) }
+                }
+            }
+        }
+        a = z
+    }
+    top.raise(shared)
+    std.mem.take(mut top.rows)
+}
+
+/// Materializes selected rows and per-column tallies for [[best_fields]].
+priv fn told_multi(
+    shelves: Vec<Shelf>, data: Vec<iceberg.Entry>, runs: Vec<MultiRun>,
+    entries: Vec<Vec<(u64, fts.Entry)>>, walks: Vec<Vec<fts.Walk>>, sizes: Vec<Vec<Vec<u8>>>,
+    words: Vec<Vec<u8>>, some: Vec<(u64, u64)>, c_count: u64,
+) -> BestMulti fails { fts.Damaged } {
+    let out = BestMulti { rows: [], tallies: [[] for _ in 0..c_count] }
+    let rows: Vec<(u64, u64)> = some.clone()
+    rows.sort()
+    let rs: Vec<Vec<Reader>> = []
+    let lengths: Vec<fts.Lengths> = [fts.no_lengths() for _ in 0..c_count]
+    let (cur_run, fi): (u64, u64) = (std.u64.MAX, std.u64.MAX)
+    for (r, off) in rows {
+        if r != cur_run {
+            rs = [[Reader { weight: 0.0 } for _ in entries[s]] for s in runs[r].shelves]
+            for c in 0..c_count { lengths[c].piece = std.u64.MAX }
+            cur_run = r
+            fi = std.u64.MAX
+        }
+        let run: view MultiRun = runs[r]
+        if fi == std.u64.MAX || off >= run.files[fi].1 + run.files[fi].2 {
+            fi = if fi == std.u64.MAX { 0 } else { fi }
+            while off >= run.files[fi].1 + run.files[fi].2 { fi += 1 }
+            let d: u64 = run.files[fi].0
+            out.rows.push(FileRows { url: data[d].url.clone(), file: d, rows: [] })
+            for c in 0..c_count { out.tallies[c].push(Tally {}) }
+        }
+        let k: u64 = out.rows.len() - 1
+        let file_row: u64 = off - run.files[fi].1
+        out.rows[k].rows.push(file_row)
+        for c in 0..c_count {
+            let s: u64 = run.shelves[c]
+            let cr: u64 = run.bases[c] + off
+            let p_idx: u64 = cr / fts.SIZES
+            let piece: [u8] = sizes[s][p_idx]
+            if lengths[c].piece != p_idx { lengths[c].open(shelves[s].part, p_idx, piece)? }
+            out.tallies[c][k].rows.push(file_row.to_u32())
+            let .Some(lw) = lengths[c].maybe_words(piece, cr)? else {
+                out.tallies[c][k].of.push(NO_TEXT)
+                continue
+            }
+            let has: Vec<(Vec<u8>, u32)> = []
+            for i in 0..rs[c].len() {
+                let cnt: u32 = count_at(mut rs[c][i], walks[s][i], cr)?
+                if cnt > 0 { has.push((words[entries[s][i].0].clone(), cnt)) }
+            }
+            out.tallies[c][k].of.push(out.tallies[c][k].texts.len().to_u32())
+            out.tallies[c][k].texts.push(fts.counted_text(lw, has))
+        }
     }
     out
 }

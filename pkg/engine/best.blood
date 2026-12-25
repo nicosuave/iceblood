@@ -19,7 +19,7 @@ priv fn chosen(mut r: Runner, input: Plan, score: exec.Ex, keys: Vec<exec.SortKe
     if all > MOST_BEST { return .None }
     let .Some(.Scan { table, ids, fields, filter, extra }) = lone_scan(input) else { return .None }
     let f = Formula {}
-    if !terms_of(score, mut f) || f.terms.len() == 0 { return .None }
+    if !terms_of(score, mut f) || f.terms.len() == 0 { return chosen_multi(mut r, input, score, keys, limit, offset, pool)? }
     let .Ok(i) = try ids.index_of(f.column) else { return .None }
     // The column as others read it.
     let texts: Vec<u64> = [id for (id, x) in extra if x == fields[i]]
@@ -147,5 +147,157 @@ priv fn take_term(count: exec.Ex, e: exec.Ex, mut f: Formula) -> bool {
     // A word that is given twice counts twice.
     for k in 0..f.terms.len() { if f.terms[k].0 == word { f.terms[k].1 += w; return true } }
     f.terms.push((move word, w))
+    true
+}
+
+/// A multi-column BM25F score as [[scan.FieldScore]] has it.
+priv struct MultiFormula {
+    /// Each `(column_id, weight)` in order.
+    priv cols: Vec<(u64, f64)> = [],
+    priv terms: Vec<(Vec<u8>, f64)> = [],
+    priv base: f64 = 0.0,
+    priv slope: f64 = 0.0,
+}
+
+/// Multi-column `bm25f` top-k pruning via [[scan.best_fields]].
+priv fn chosen_multi(mut r: Runner, input: Plan, score: exec.Ex, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let all: u64 = std.u64.saturating_add(limit, offset)
+    if all > MOST_BEST { return .None }
+    let .Some(.Scan { table, ids, fields, filter, extra }) = lone_scan(input) else { return .None }
+    let f = MultiFormula {}
+    if !terms_of_multi(score, mut f) || f.cols.len() == 0 || f.terms.len() == 0 { return .None }
+    let col_fields: Vec<u64> = []
+    let texts: Vec<u64> = []
+    for (col_id, _) in f.cols {
+        let .Ok(i) = try ids.index_of(col_id) else { return .None }
+        if fields[i] == PLACE { return .None }
+        col_fields.push(fields[i])
+        for (id, x) in extra { if x == fields[i] && !texts.contains(id) { texts.push(id) } }
+        for k in 0..ids.len() { if fields[k] == fields[i] && ids[k] != col_id && !texts.contains(ids[k]) { texts.push(ids[k]) } }
+    }
+    if filter.any(|e: exec.Ex| -> bool { reads_any(e, texts) }) || filters_by(input, texts) { return .None }
+    let thin: Plan = over_leaf(input, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: filter.clone(), extra: [x for x in extra if filter.any(|e: exec.Ex| -> bool { e.column_list().contains(x.0) })] })
+    for (col_id, _) in f.cols {
+        for w in r.columns[col_id].tally { if w.len() > 0 && !f.terms.any(|x: (Vec<u8>, f64)| -> bool { x.0 == w }) { f.terms.push((w.clone(), 0.0)) } }
+    }
+    if filter.len() == 0 && !has_filter(thin) { return among_multi(mut r, thin, table, col_fields, f, all, keys, limit, offset, pool)? }
+    let (some, _) = estimate(mut r, thin)
+    let (whole, _) = estimate(mut r, .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: [], extra: [] })
+    let part: f64 = some / std.num.max(whole, 1.0)
+    if part < LEAST_LEFT { return .None }
+    among_multi(mut r, thin, table, col_fields, f, (all.to_f64() * std.num.max(SPARE / part, SPARE)).to_u64(), keys, limit, offset, pool)?
+}
+
+priv fn among_multi(
+    mut r: Runner, input: Plan, table: u64, col_fields: Vec<u64>, f: MultiFormula,
+    want: u64, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let t: view iceberg.Table = r.tables[table].table
+    let words: Vec<Vec<u8>> = [w.clone() for (w, _) in f.terms]
+    let field_weights: Vec<(i32, f64)> = []
+    for i in 0..col_fields.len() {
+        let fid: i32 = t.fields[col_fields[i]].id
+        if !scan.has_text_index(t, fid, words) { return .None }
+        field_weights.push((fid, f.cols[i].1))
+    }
+    if r.opt.part == 0 { return .None }
+    let .Some(all) = ranked_table(mut r, table, field_weights[0].0, words, pool)? else { return .None }
+    let best: Option<scan.BestMulti> = scan.best_fields(t, all, scan.FieldScore { fields: move field_weights, words: f.terms.clone(), base: f.base, slope: f.slope }, want, pool) catch { e => fail .Scan { error: e.clone() } }
+    let .Some(b) = best else { return .None }
+    let p: Pipe = lower(mut r, input, [], pool)?
+    let .Scan(d) = p.source else { return .None }
+    let own: ScanDraft = d.clone()
+    for i in 0..f.cols.len() {
+        let .Ok(c) = try own.ids.index_of(f.cols[i].0) else { return .None }
+        if own.spec.columns[c].tally.len() == 0 { return .None }
+        own.spec.columns[c].told = b.tallies[i].clone()
+    }
+    own.spec.only = .Some(b.rows.clone())
+    p.source = .Scan(move own)
+    let made: u64 = finish(mut r, p, .Top { ids: input.outputs(), keys: keys.clone(), limit: limit, offset: offset }, pool)?
+    if r.ctx.rows(made) < limit { return .None }
+    let rows: u64 = 0
+    for x in b.rows { rows += x.rows.len() }
+    r.trace.push("the text index chose $rows rows with the best scores across ${f.cols.len()} columns, by ${b.read} of ${b.pieces} pieces of text lengths")
+    .Some(made)
+}
+
+/// Whether `e` is what [[bm25f]] makes, whose columns and words go to `f`.
+priv fn terms_of_multi(e: exec.Ex, mut f: MultiFormula) -> bool {
+    match e.op {
+        .Null => true,
+        .Const => double_of(e) == .Some(0.0),
+        .Add => terms_of_multi(e.args[0], mut f) && terms_of_multi(e.args[1], mut f),
+        .Case if e.args.len() == 3 && e.args[0].op == .IsNull => terms_of_multi(e.args[1], mut f) && terms_of_multi(e.args[2], mut f),
+        .Case if e.args.len() == 3 && e.args[0].op == .Eq => double_of(e.args[1]) == .Some(0.0) && double_of(e.args[0].args[1]) == .Some(0.0) && take_multi_term(e.args[0].args[0], e.args[2], mut f),
+        _ => false,
+    }
+}
+
+/// Parses one `bm25f` term `weight - weight / (1 + tf / norm)`.
+priv fn take_multi_term(tf_ex: exec.Ex, e: exec.Ex, mut f: MultiFormula) -> bool {
+    if e.op != .Sub || e.args[1].op != .Div || e.args[1].args[1].op != .Add { return false }
+    let share: view exec.Ex = e.args[1].args[1]
+    let (weight, again): (Option<f64>, Option<f64>) = (double_of(e.args[0]), double_of(e.args[1].args[0]))
+    if weight != again || double_of(share.args[0]) != .Some(1.0) || share.args[1].op != .Div { return false }
+    let raw_tf: view exec.Ex = share.args[1].args[0]
+    let same_tf: bool = if raw_tf.op == .Cast { raw_tf.args[0] == tf_ex } else { raw_tf == tf_ex }
+    if !same_tf { return false }
+    let norm: view exec.Ex = share.args[1].args[1]
+    if norm.op != .Add || norm.args[1].op != .Mul { return false }
+    let (.Some(w), .Some(base), .Some(slope)) = (weight, double_of(norm.args[0]), double_of(norm.args[1].args[1])) else { return false }
+    if !(w > 0.0 && base > 0.0 && slope >= 0.0) || !std.f64.is_finite(w) || !std.f64.is_finite(slope) { return false }
+    let len_cols: Vec<(u64, f64)> = []
+    let no_word: Option<Vec<u8>> = .None
+    if !collect_weighed(norm.args[1].args[0], mut no_word, false, mut len_cols) || len_cols.len() == 0 { return false }
+    let tf_cols: Vec<(u64, f64)> = []
+    let word: Option<Vec<u8>> = .None
+    if !collect_weighed(tf_ex, mut word, true, mut tf_cols) || tf_cols != len_cols { return false }
+    let .Some(term) = move word else { return false }
+    if f.terms.len() > 0 && (f.cols != len_cols || f.base != base || f.slope != slope) { return false }
+    f.cols = move len_cols
+    f.base = base
+    f.slope = slope
+    for k in 0..f.terms.len() { if f.terms[k].0 == term { f.terms[k].1 += w; return true } }
+    f.terms.push((move term, w))
+    true
+}
+
+/// Extracts `(col_id, weight)` pairs from a weighted sum of [[weighed]] expressions (either lengths or one word's counts).
+priv fn collect_weighed(e: exec.Ex, mut word: Option<Vec<u8>>, want_word: bool, mut out: Vec<(u64, f64)>) -> bool {
+    if e.op == .Const { return double_of(e) == .Some(0.0) }
+    if e.op == .Add { return collect_weighed(e.args[0], mut word, want_word, mut out) && collect_weighed(e.args[1], mut word, want_word, mut out) }
+    if e.op != .Case || e.args.len() != 3 || e.args[0].op != .IsNull || double_of(e.args[1]) != .Some(0.0) { return false }
+    let col_ex: view exec.Ex = e.args[0].args[0]
+    if col_ex.op != .Col { return false }
+    let val: view exec.Ex = e.args[2]
+    let w: f64 = 1.0
+    if val.op == .Mul {
+        let .Some(wf) = double_of(val.args[1]) else { return false }
+        w = wf
+        if val.args[0].op != .Cast { return false }
+        if !check_count_words(val.args[0].args[0], col_ex, mut word, want_word) { return false }
+    } else {
+        if val.op != .Cast { return false }
+        if !check_count_words(val.args[0], col_ex, mut word, want_word) { return false }
+    }
+    if !(w > 0.0) || !std.f64.is_finite(w) { return false }
+    let cid: u64 = col_ex.v.to_u64()
+    if out.any(|x: (u64, f64)| -> bool { x.0 == cid }) { return false }
+    out.push((cid, w))
+    true
+}
+
+priv fn check_count_words(cw: exec.Ex, col_ex: exec.Ex, mut word: Option<Vec<u8>>, want_word: bool) -> bool {
+    if cw.op != .Call(.CountWords) || cw.args.len() == 0 || cw.args[0] != col_ex { return false }
+    if want_word {
+        if cw.args.len() != 2 { return false }
+        let s: Vec<u8> = exec.bytes_of(cw.args[1].typ, cw.args[1].s)
+        if word is .Some(prev) { if prev != s { return false } } else { word = .Some(move s) }
+    } else {
+        if cw.args.len() != 1 { return false }
+    }
     true
 }
