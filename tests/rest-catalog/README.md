@@ -37,6 +37,10 @@ not at all to a catalog that is slow throughout. It takes 5 seconds.
 `overlap.py /path/to/iceblood` checks that a server's first query after a change opens connections to the store before the catalog's
 answer has arrived in full, and that a repeat without a change opens none. It takes 10 seconds.
 
+`shared_checks.py /path/to/iceblood` has 24 clients read two tables on 4 engines of a server, which let each other's checks of metadata count,
+while another process and a client of the same server insert into them. A query must see every commit that ended before it was sent, with
+ETags, without, on S3 Tables and in a folder without a catalog. It takes a minute.
+
 Commits through a REST catalog are in [../writes](../writes/README.md), a real Lakekeeper in [../lakekeeper](../lakekeeper/README.md).
 
 `upserted.py /path/to/iceblood SEED ROUNDS` queries one server while other processes commit upserts (data and equality deletes in one
