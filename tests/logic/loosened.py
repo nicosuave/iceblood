@@ -1,17 +1,16 @@
-"""CREATE TABLE without PRIMARY KEY, UNIQUE, CHECK and REFERENCES. Iceberg tables have none of these, so the statement itself is refused,
-but what a test asks of the table afterwards mostly doesn't depend on them."""
+"""CREATE TABLE without FOREIGN KEY and REFERENCES. iceblood refuses these, but what a test asks of the table afterwards mostly doesn't
+depend on them."""
 
 import re
 
 TOKEN = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/|\s+|\w+|.", re.S)
 HEAD = re.compile(r"\s*create\s+(?:or\s+replace\s+)?(?:(?:temp|temporary|local|global|persistent)\s+)*table\b", re.I)
 ACTIONS = re.compile(r"(?:\s*on\s+(?:delete|update)\s+(?:no\s+action|set\s+(?:null|default)|\w+))*", re.I)
-OF_TABLE = ("primary", "unique", "check", "foreign")
 # What an error has to speak of to be one of a constraint.
-SAID = re.compile(r"constraint|duplicate|violat|\bprimary\b|\bunique\b|foreign|\bindex|\bchecks?\b|depend|main key table|transaction is aborted", re.I)
-# What lists constraints and indexes.
-SHOWN = re.compile(r"\b(?:duckdb_(?:constraints|indexes|tables|columns)|pragma_table_info|table_info|check_constraints|constraint_table_usage|pg_(?:constraint|index)\w*|table_constraints|"
-                   r"key_column_usage|constraint_column_usage|referential_constraints|sqlite_master)\b|\b(?:describe|show)\b", re.I)
+SAID = re.compile(r"foreign|depend|main key table|transaction is aborted", re.I)
+# What lists constraints.
+SHOWN = re.compile(r"\b(?:duckdb_constraints|constraint_table_usage|pg_constraint|table_constraints|key_column_usage|constraint_column_usage|"
+                   r"referential_constraints|sqlite_master)\b", re.I)  # fmt: skip
 
 
 def loosened(sql):
@@ -41,11 +40,11 @@ def loosened(sql):
 
 
 def without(item):
-    """A column without its constraints, or None for a constraint of the table."""
+    """A column without its REFERENCES, or None for a FOREIGN KEY of the table."""
     words = [t.lower() for t in item if t.strip() and not t.startswith(("--", "/*"))]
     if words[:1] == ["constraint"]:
         words = words[2:]
-    if words[:1] and words[0] in OF_TABLE and words[1:2] in (["("], ["key"]):
+    if words[:2] == ["foreign", "key"]:
         return None
     out, i = [], 0
 
@@ -69,22 +68,11 @@ def without(item):
     depth = 0
     while i < len(item):
         word, following = item[i].lower(), after(i + 1)
-        then = item[following].lower() if following < len(item) else ""
         depth += (word == "(") - (word == ")")
         if depth or not out:
             out.append(item[i])
-        elif word == "constraint":
+        elif word == "constraint" and item[after(following + 1) :][:1] and item[after(following + 1)].lower() == "references":
             i = after(following + 1)
-            continue
-        elif word == "primary" and then == "key":
-            # It says so as well, and Iceberg has that one.
-            out.append("" if "not" in words and "null" in words else "NOT NULL")
-            i = following + 1
-            continue
-        elif word == "unique":
-            pass
-        elif word == "check" and then == "(":
-            i = group(following)
             continue
         elif word == "references":
             i = after(following + 1)
