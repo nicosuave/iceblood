@@ -29,6 +29,7 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 | `arrow` | Arrow IPC streams and the parameters of a request |
 | `http` | Heads of HTTP requests |
 | `answers` | What happens to the answers of a REST catalog and a store while a table, a folder of files and a listing are read |
+| `copies` | A Parquet, JSON or CSV file that is copied to Parquet and to an Iceberg table, inserted from and deleted from; the copies must have the rows of the source |
 | `snappy`, `lz4`, `zstd` | A compressed block, against a second decoder: the same bytes or both refuse it, and nothing written outside of the output |
 
 ## How it works
@@ -46,8 +47,23 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
   and their input has no spare capacity behind it, so AddressSanitizer sees any read past its end.
 - **Coverage:** `cc.sh` is Blood's C compiler for the build. Packages that parse bytes also record comparisons, so that libFuzzer
   finds magic numbers and lengths; the planner and operators only count edges, which makes runs 2 to 3 times faster.
-- **Limits:** one worker, 256 MiB of memory. Races between workers are not covered.
+- **Limits:** one worker, 256 MiB of memory. For races between workers see below.
 - **Traps in a worker task** show as an input that never ends, since the statement waits for the task. The same statement in the CLI
   prints the trap.
+
+## Races between workers
+
+The targets have one worker. ThreadSanitizer runs on the CLI instead, with any test script that takes a binary:
+
+```sh
+export BLOOD_CC=$PWD/apps/fuzz/tsan_cc.sh TSAN_OPTIONS="log_path=$PWD/races:exitcode=0"
+blood build apps/iceblood --release --tsan --db /tmp/tsan-store -o iceblood-tsan    # 8 minutes on 4 cores
+python3 tests/shapes/shapes.py ./iceblood-tsan --rows 1000000 --runs 1
+bash tests/quick.sh ./iceblood-tsan
+```
+
+Queries take 10 to 50 times as long. `tsan_cc.sh` makes the release of a `Shared` value acquire as well: the last owner
+synchronizes by a fence, which ThreadSanitizer doesn't know, so without the script it reports races where memory of a shared value
+is used again. Checks that limit the address space (`security/files.py`) or start `iceblood serve`, whose engines are forked, fail.
 
 A fix comes with a unit test of the package it is in. Crashes are not described in issues or pull requests before their fix is merged.
