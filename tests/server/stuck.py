@@ -16,7 +16,12 @@ def ask(method, path, body=None, timeout=100, **headers):
 
 def engines(p):
     out = subprocess.run(['pgrep', '-P', str(p.pid)], capture_output=True, text=True).stdout.split()
-    return {int(x) for x in out if open(f'/proc/{x}/stat').read().rsplit(')', 1)[1].split()[0] != 'Z'}
+    there = set()
+    for x in out:
+        try:
+            if open(f'/proc/{x}/stat').read().rsplit(')', 1)[1].split()[0] != 'Z': there.add(int(x))
+        except FileNotFoundError: pass  # it ended meanwhile
+    return there
 
 
 def busy(p):

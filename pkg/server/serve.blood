@@ -61,9 +61,6 @@ pub enum ServeError {
     Listen { why: str }
 }
 
-/// Requests answered at once, beside the queries that run, what waits for them ([[MAX_WAITING]])
-/// and clients that read slowly ([[MAX_SLOW]]).
-priv const WORKERS: u64 = 64
 /// How often connections are looked over for those whose time is up.
 priv const SWEEP_NS: u64 = 2_000_000_000
 /// Room for the bodies that are on their way, over all connections.
@@ -79,7 +76,9 @@ priv struct Hall {
     /// Connections that went quiet.
     priv quiet: std.sync.Channel<Conn>,
     priv bell: std.sys.Waker,
-    /// Closed when the server ends.
+    /// Workers to start: see [[Crew.recruit]].
+    priv hires: std.sync.Channel<u64>,
+    /// Closed when the server ends, as is `hires`.
     priv stop: std.sync.Channel<u64>,
     /// Connections of clients, wherever they are.
     priv open: std.sync.Atomic<u64>,
@@ -108,15 +107,18 @@ pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, 
 {
     let fronts: bool = cfg.program.len() > 0
     let n: u64 = if fronts { cfg.queries } else { slots.len_linear() }
+    let most: u64 = std.tasks.Tasks.carrier_limit()
+    // Commits run without a query slot.
+    let threads: Threads = if cfg.engine { engine_threads(cfg.workers, most) } else { front_threads(cfg.queries + cfg.max_transactions, most) }
     let temp: str = if fronts && cfg.memory != std.u64.MAX { cfg.temp.clone() } else { "" }
     let s = Site {
         cfg: cfg.clone(), slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([n - 1 - i for i in 0..n]), line: std.sync.Mutex.new<Line>(Line.new(n)), bell: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
-        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new()), queries: std.sync.Mutex.new<Registry>(Registry.new()),
+        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(threads.slow)), threads: threads, queries: std.sync.Mutex.new<Registry>(Registry.new()),
         fleet: std.sync.Mutex.new<Fleet>(Fleet.new(if fronts { fleet_size(n, cfg.max_transactions) } else { 0 }, temp)),
         transactions: std.sync.Mutex.new<Transactions>(Transactions.new(cfg.transaction_ns)), transaction_slots: std.sync.Semaphore.new(cfg.max_transactions), out: move out,
     }
     let end: Result<(), ServeError> = try listen(s, secret, ready, parting)
-    let Site { slots: old, out: traces, queries, free, fleet, crowd, cfg: _, line, bell: old_bell, waiting: _, bodies: _, transactions, transaction_slots: _ } = move s
+    let Site { slots: old, out: traces, queries, free, fleet, crowd, cfg: _, line, bell: old_bell, waiting: _, bodies: _, threads: _, transactions, transaction_slots: _ } = move s
     fleet.into_inner().close()
     crowd.release_mutex()
     close_traces(move traces)
@@ -148,31 +150,30 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> (), parti
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) catch { e => fail listen_error(e) }
     let bell: std.sys.Waker = poller.waker(std.sys.Token { raw: DOORBELL }) catch { e => fail listen_error(e) }
     s.hang_bell(bell)
-    // An engine is sent only what it can start at once, but may have the results of every slow client. Commits run
-    // without a query slot.
-    let hands: u64 = if s.cfg.engine { WORKERS + MAX_SLOW } else { WORKERS + MAX_SLOW + MAX_WAITING + s.cfg.queries + s.cfg.max_transactions }
-    let hall = Hall { busy: Crew.new(hands), quiet: std.sync.Channel.new<Conn>(0), bell: move bell, stop: std.sync.Channel.new<u64>(0), open: std.sync.Atomic.new(0u64) }
+    let hall = Hall { busy: Crew.new(s.threads.workers), quiet: std.sync.Channel.new<Conn>(0), bell: move bell, hires: std.sync.Channel.new<u64>(0), stop: std.sync.Channel.new<u64>(0), open: std.sync.Atomic.new(0u64) }
     ready(port)
     let end: Option<std.sys.IoError> = scope {
         let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        // Before the workers, which may take every thread there is.
         if s.cfg.program.len() > 0 && s.cfg.max_transactions > 0 { crew.push_linear(fork { reap_transactions(s, hall.stop) }) }
         if s.cfg.program.len() > 0 && s.cfg.divided > 0 && s.cfg.shared.len() > 0 { crew.push_linear(fork { lend(s, hall.stop) }) }
         if parting is .Some(p) { crew.push_linear(fork { part(s, p) }) }
-        for k in 0..hands { crew.push_linear(fork { work(s, hall, k) }) }
+        crew.push_linear(fork { hire(s, hall) })
+        recruit(hall)
         let e: Option<std.sys.IoError> = try {
             greet(s, secret, listener, mut poller, hall)?
             .None
         } catch { e => .Some(e) }
         hall.busy.dismiss()
+        std.sync.Channel.close(hall.hires)
         std.sync.Channel.close(hall.stop)
         if parting is .Some(p) { p.asked.notify_all() }
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move crew) { move t => t.join_ok() }
         e
     }
-    let Hall { busy, quiet, bell: old, stop, open: _ } = move hall
+    let Hall { busy, quiet, bell: old, hires, stop, open: _ } = move hall
     busy.close()
     std.sync.Channel.close_drain<Conn>(move quiet) { move c => c.close() }
+    std.sync.Channel.close_drain<u64>(move hires) { move _ => () }
     std.sync.Channel.close_drain<u64>(move stop) { move _ => () }
     old.release()
     if end is .Some(e) { fail listen_error(e) }
@@ -329,11 +330,24 @@ priv fn park(s: Site, hall: Hall, mut poller: std.sys.Poller, mut conns: Vec<Opt
     if std.mem.replace(mut conns[i], .Some(move c)) is .Some(old) { hang_up(s, hall, move old) }
 }
 
+/// Starts workers as they are asked for, and waits for them once there are no more.
+priv fn hire(s: Site, hall: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } {
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try std.sync.Channel.recv(hall.hires)) is .Ok(k) { all.push_linear(fork { work(s, hall, k) }) }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move all) { move t => t.join_ok() }
+    }
+}
+
+/// Has another worker started if none is idle.
+priv fn recruit(hall: Hall) { if hall.busy.recruit() is .Some(k) { let _ = hall.hires.try_send(k) } }
+
 /// Serves one connection after another until there are no more.
 priv fn work(s: Site, hall: Hall, me: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } {
     let p: std.sys.Poller = std.sys.Poll.open() catch { _ => return }
     let d: Desk = open_desk(move p)
     while hall.busy.next(me) is .Some(c) {
+        recruit(hall)
         if !attend(mut c, mut d, s) {
             hang_up(s, hall, move c)
             continue
