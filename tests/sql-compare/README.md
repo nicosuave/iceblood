@@ -140,6 +140,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `set_groups.py BIN [SEED [N [OPTION...]]]`: `GROUPING SETS` whose keys together are nearly unique, and groupings of the same rows by different keys under a `UNION ALL` or a join, over 1.2 million rows.
 - `unordered_keys.py BIN [SEED [N]]`: `INTERSECT`, `EXCEPT` and joins on two integer keys in random order, and sorts by keys of more than 64 bits with ties, with 1 and 4 workers, repeats and NULLs.
 - `sparse_keys.py BIN [SEED [N]]`: semi, anti, mark and inner joins on integer keys that fill a hundredth of their range, with 1 and 4 workers, repeats, NULLs and probed keys outside the range.
+- `carried_texts.py BIN SEED [N]`: texts that a join carries along from its build side, some of them repeated, then grouped, sorted, joined or compared above it, against DuckDB, also with one worker and with 64 MB of memory.
 - `text_joins.py BIN [SEED [N]]`: joins of every kind on text keys that 64-bit numbers stand for, and on UUIDs and longer texts, with keys of another kind on either side, NULLs, repeats and a second key.
 - `short_texts.py BIN [SEED [N]]`: `count(DISTINCT)` of texts that 64- or 128-bit numbers stand for, with others among them, with FILTERs, over joins and beside other groupings, a part under a memory limit. Run it with a build of `tiny.sh` too.
 - `distincts.py BIN SEED N`: `count(DISTINCT)` over numbers and texts and other aggregates of distinct numbers, with few and many groups, over joins and `UNION ALL`, a third under a memory limit. Run it with a build of `tiny.sh` too.
