@@ -62,6 +62,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `receive_buffers.py ICEBLOOD FOLDER [SIM]`: whether sockets left alone during decoding cost time, by the size of TCP receive buffers. Needs root.
 - `connections.py ICEBLOOD [RTT_MS [WORKERS..]]`: connections and handshake waves of cold queries over a TLS store that limits connections as S3 does,
   and the same queries with free handshakes. Needs `pyiceberg` and `openssl`.
+- `trust.py S3SIM ICEBLOOD ..`: which servers are trusted by 21 bundles of right, expired and forged certificates, over real TLS. Needs `cryptography` and `pyarrow`.
 - `s3_probe.py [REGION BUCKET KEY OTHER_BUCKET]`: how real S3 treats connections: tickets, idle timeouts, requests a connection, pipelining,
   other buckets on one connection, times by range size. Reads a public bucket without credentials.
 - `plain.py QUERIES BUCKETS BUCKET OUT`: the same queries over the tables' data files as plain Parquet, for `remote.py`.
