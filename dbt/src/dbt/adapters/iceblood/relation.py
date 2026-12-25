@@ -1,7 +1,8 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from dbt.adapters.base.relation import BaseRelation
+from dbt.adapters.contracts.relation import Policy
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -17,3 +18,10 @@ class IcebloodRelation(BaseRelation):
 
     def render(self) -> str:
         return super().render() if self.query is None else f"(\n{self.query}\n)"
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class FolderRelation(IcebloodRelation):
+    """A folder is one database, so names go without it. iceblood 0.1 takes full names only in some statements there."""
+
+    include_policy: Policy = field(default_factory=lambda: Policy(database=False))

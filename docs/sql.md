@@ -73,6 +73,7 @@ EXECUTE recent(region := 'eu');
 | `error_on_division_by_zero` | `true` | `false` makes `//`, `%`, `mod()`, and `INTERVAL / 0` return `NULL` for a zero divisor instead of raising an error |
 | `ieee_floating_point_ops` | `true` | `false` treats `DOUBLE` and `FLOAT` divisions by zero like those of integers, and refuses arguments such as `sqrt(-1)` and `ln(0)` |
 | `integer_division` | `false` | `true` makes `/` the same as `//` |
+| `verify_parquet_checksums` | `false` | `true` [verifies the checksums](parquet.md#page-checksums) of Parquet pages, as `--verify-checksums` does |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
@@ -92,9 +93,9 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 |---|---|---|---|
 | `BOOLEAN`, `BIGINT`, `DOUBLE`, `FLOAT` | Yes | Same type | Same type |
 | `INTEGER` | Yes | Same type | Same type |
-| `TINYINT`, `SMALLINT`, `UTINYINT`, `USMALLINT` | Yes | `INTEGER`, declared | `INTEGER` |
-| `UINTEGER` | Yes | `BIGINT`, declared | `BIGINT` |
-| `UBIGINT` | Yes | `DECIMAL(20, 0)`, declared | `DECIMAL(20, 0)` |
+| `TINYINT`, `SMALLINT`, `UTINYINT`, `USMALLINT` | Yes | `INTEGER`, declared | Same type |
+| `UINTEGER` | Yes | `BIGINT`, declared | Same type |
+| `UBIGINT` | Yes | `DECIMAL(20, 0)`, declared | Same type |
 | `HUGEINT` | Yes | `DECIMAL(38, 0)`, declared | `DECIMAL(38, 0)` |
 | `UHUGEINT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DECIMAL(p, s)` (precision up to 38) | Yes | Same type | Same type |
@@ -104,7 +105,8 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | `BIT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` | Yes | Same type | Same type |
 | `TIMESTAMP_S`, `TIMESTAMP_MS` | Yes | `TIMESTAMP` | `TIMESTAMP` |
-| `TIME_NS`, `TIMETZ` | Yes | `VARCHAR`, declared | `VARCHAR` |
+| `TIME_NS` | Yes | `VARCHAR`, declared | Same type |
+| `TIMETZ` | Yes | `VARCHAR`, declared | Same type, at `+00` |
 | `INTERVAL` | Yes | `VARCHAR`, declared | Error |
 | Lists (`INT[]`), fixed-length lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) | Yes | Same type, elements as above | Same type, elements as above |
 | `UNION(...)` | Yes | Struct of `_member` (which one, from 0) and the members, declared | Struct of the same, as in DuckDB |
@@ -197,9 +199,9 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`.
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
-- **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always in UTC (`+00`). Outside UTC, `generate_series` by days or months, and `date_part` with a list of parts are not supported for `TIMESTAMPTZ`.
+- **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always shown in UTC (`+00`), while text cast to them is read in the session's zone, as in DuckDB. Outside UTC, `generate_series` by days or months, and `date_part` with a list of parts are not supported for `TIMESTAMPTZ`.
 - **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type keeps the names itself, not the type's name.
-- **`rowid`**: Computed as file row offset plus position, with data files ordered by sequence number. Values are deterministic within a snapshot and stable under appends and merge-on-read deletes. `UPDATE` assigns new values to modified rows; compaction, or dropping a fully deleted data file, renumbers later rows.
+- **`rowid`**: Computed as file row offset plus position, with data files ordered by sequence number. Values are deterministic within a snapshot and stable under appends and merge-on-read deletes. `UPDATE` assigns new values to modified rows, in the order of the old ones unless they fill row groups, which workers write as they finish; compaction, or dropping a fully deleted data file, renumbers later rows.
 - **`duckdb_functions()`**: Lists DuckDB's overloads and types of the functions that iceblood has, and the session's macros, with `macro_definition` as written. Functions that only iceblood has are not listed.
 - **Catalog views**: Cover the current catalog, `--folder` and all databases in memory if one of those is current, and the session's temporary relations. Object ids are hashes of names, so they join but change when something is renamed; the database's is 0. `estimated_size` is `total-records` from the snapshot summary. As in DuckDB, `schema_name` is the last level of a nested namespace, `duckdb_schemas()` has the one above it as `parent_schema`, and tables at the root of `--folder` are in `main`.
 - **`COLLATE`**: `histogram` orders the keys of its map by their bytes, where DuckDB orders them by the collation.
@@ -214,6 +216,8 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 Ordered by expected usage. `tests/syntax` covers every form in DuckDB's documentation.
 
+- `FOREIGN KEY` and `REFERENCES`. [`PRIMARY KEY`, `UNIQUE`, and `CHECK`](tables.md#constraints) are enforced on iceblood's own writes
+- Generated columns
 - Collations of a language (`COLLATE de`, `SET default_collation = 'de'`)
 - `BIGNUM`
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work

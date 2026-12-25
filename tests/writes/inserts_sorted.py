@@ -4,6 +4,7 @@
 
 Each round makes a Parquet file of columns of all kinds, some with nulls, and inserts its rows sorted by random keys.
 The files are then read in the order of their names: the keys must come as DuckDB sorts them, and the rows must be the same.
+In a table with partitions that holds for the files of each.
 From about a million rows on, rows are brought near their neighbours before they are written (exec/cluster.blood).
 """
 import glob, random, shutil, subprocess, sys, tempfile
@@ -37,17 +38,23 @@ for round in range(rounds):
     memory = rnd.choice([12000, 4000, 300, 120])
     size = rnd.choice([0, 100_000, 3_000_000, 20_000_000])
     small = f" with ('write.target-file-size-bytes' = '{size}')" if size else ""
-    sql = f"create table t ({', '.join(f'{c} {t}' for c, (t, _) in COLUMNS.items())}){small}; insert into t select * from '{dir}/in.parquet' order by {', '.join(by)}"
+    split = rnd.choice(["", "", " partitioned by (few)", " partitioned by (bucket(16, id))", " partitioned by (month(day), yes)"])
+    sql = f"create table t ({', '.join(f'{c} {t}' for c, (t, _) in COLUMNS.items())}){split}{small}; insert into t select * from '{dir}/in.parquet' order by {', '.join(by)}"
     p = subprocess.run([ice, "--no-init", "--folder", dir, "--memory", str(memory), sql], capture_output=True, text=True)
-    what = f"{n} rows, {memory} MB, files of {size} bytes, order by {', '.join(by)}"
+    what = f"{n} rows, {memory} MB, files of {size} bytes, order by {', '.join(by)}{split}"
     if p.returncode:
         sys.exit(f"{what}\n{p.stderr}")
     files = sorted(glob.glob(f"{dir}/t/data/**/*.parquet", recursive=True))
-    db.execute(f"create or replace temp table got as select row_number() over (order by filename, file_row_number) as place, * exclude (filename, file_row_number) from read_parquet({files}, filename=true, file_row_number=true)")
+    subprocess.run([ice, "--no-init", "--folder", dir, f"copy (select replace(file_path, 'file://', '') as file_path, {'partition::varchar' if split else repr('')} as home from t.files) to '{dir}/homes.parquet' (format parquet)"], capture_output=True, check=True)
+    db.execute(f"create or replace temp table homes as select file_path, coalesce(home, '') as home from '{dir}/homes.parquet'")
+    db.execute(f"create or replace temp table got as select row_number() over (order by filename, file_row_number) as place, home, * exclude (filename, file_row_number, file_path, home) from read_parquet({files}, filename=true, file_row_number=true) join homes on filename = file_path")
     count = db.execute("select count(*) from got").fetchone()[0]
     # The keys in the files against the keys that DuckDB sorts.
-    wrong = db.execute(f"""select count(*) from (select {', '.join(keys)}, place from got) a full join
-        (select {', '.join(keys)}, row_number() over (order by {', '.join(by)}) as place from '{dir}/in.parquet') b using (place)
+    source = f"'{dir}/in.parquet'" if not split else "got"
+    home = "'' as home" if not split else "home"
+    each = "" if not split else "partition by home "
+    wrong = db.execute(f"""select count(*) from (select {', '.join(keys)}, {home}, row_number() over ({each}order by place) as place from got) a full join
+        (select {', '.join(keys)}, {home}, row_number() over ({each}order by {', '.join(by)}) as place from {source}) b using (home, place)
         where {' or '.join(f'a.{k} is distinct from b.{k}' for k in keys)}""").fetchone()[0]
     apart = db.execute(f"select count(*) from (select {', '.join(COLUMNS)} from got except all select * from '{dir}/in.parquet')").fetchone()[0]
     ok = count == n and wrong == 0 and apart == 0
