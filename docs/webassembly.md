@@ -100,4 +100,5 @@ See [tests/wasm](../tests/wasm/README.md) to reproduce.
 - **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
 - **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
 - **Results**: A result is returned whole rather than streamed.
+- **Profiles**: `EXPLAIN ANALYZE` shows rows, bytes, requests, and network waits, but 0 ms for steps: Blood's `std.perf.now_ns()` returns 0 in WebAssembly.
 - **Environment**: There is no local file system, environment variables, or `init.sql`. The session time zone is UTC.

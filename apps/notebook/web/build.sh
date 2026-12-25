@@ -13,7 +13,8 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
 # The window has a workspace of its own, as in ../build.sh. The lock file names the compiler's release, so it is made anew.
 mkdir -p "$work/window/apps/notebook" "$work/window/pkg"
-cp "$repo"/apps/notebook/*.blood "$web"/*.blood "$work/window/apps/notebook/"
+cp "$repo"/apps/notebook/*.blood "$work/window/apps/notebook/"
+cp "$web"/*.blood "$work/window/apps/notebook/"   # with a package.blood of its own
 for p in arrow json lz4 notebook sequence sql trace; do cp -R "$repo/pkg/$p" "$work/window/pkg/"; done
 sed 's/toolchain: .*/toolchain: "0.0.22"/' "$repo/apps/notebook/workspace/workspace.blood" > "$work/window/workspace.blood"
 (

@@ -251,7 +251,7 @@ FROM trips;
 /* md
 ## 8. Under the hood
 
-`EXPLAIN ANALYZE` shows what the engine did: files skipped, row groups and pages read, bytes and requests, time per step.
+`EXPLAIN ANALYZE` shows what the engine did: files skipped, row groups and pages read, bytes, requests, and how long it waited for the network. Step times show as zero: the module has no clock for them yet.
 */
 ;
 
