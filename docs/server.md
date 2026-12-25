@@ -155,15 +155,6 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 
 While long queries have all those places, a short one would wait for as long as they take. So `--trials` more places, a quarter of `--queries` by default, are for queries that wait: each is tried there once, for half a second. If it hasn't ended by then, it is stopped, returns to its place in the queue and runs again from the start when its turn comes. Only queries are tried, not statements that write. The server remembers queries that took longer by their text without numbers and strings, and doesn't try those again until one is short. Failed trials take at most an eighth of the time of these places. With `--trials 0`, never more than `--queries` run.
 
-p50 latency of short queries on 1.3 GB of event tables from 4 clients, alone and beside clients that run TPC-H at SF10, all on 3 cores with 9 GB of memory and a store with 15 ms latency:
-
-| Beside | iceblood | DuckDB 2.0.1 | ClickHouse 26.12.7.8 |
-|---|---|---|---|
-| Nothing | 17 ms | 67 ms | 126 ms |
-| 4 TPC-H clients | 26 ms | 190 ms | 210 ms |
-| 8 TPC-H clients | 76 ms | 281 ms | 250 ms |
-| 1 client that inserts | 19 ms | 106 ms | 159 ms |
-
 Running queries divide `--total-memory` and the cores. A query that starts gets half of the memory that isn't in use by others, plus a quarter of an equal share, which is reserved for each. It keeps that until it ends, so the sum never exceeds `--total-memory`. With `--memory`, every query gets that fixed amount instead. The defaults keep `--cache-memory` + `--total-memory` at 80% of RAM. On a machine with 16 cores and 64 GB:
 
 | Queries running | Threads per query | Memory before it spills |
