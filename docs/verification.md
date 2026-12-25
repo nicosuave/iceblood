@@ -160,7 +160,7 @@ Sorting, partitioned runs on disk and the bar of `ORDER BY .. LIMIT` compare wor
 | `ASOF` joins find the nearest row, below or above, equal or not | Bounded | Up to 4 rows of a key, any values |
 | Keys of several columns packed into a word | Proved | 2 columns of any values, bases and widths up to 63 bits together: rows have the same word if and only if they have the same key, nulls equal to nulls |
 | Hash of a packed key, by which alone packed keys are compared | Proved | It can be undone, so different words have different hashes |
-| `GROUP BY`: equal keys get one group, different keys never do | Bounded | 3 rows in 1 or 2 batches after an empty table. Hash table: any values and nulls, 1 and 2 columns, 8 places, any hash function. Array: 1 column within 4 values anywhere, 2 columns of 2 values each |
+| `GROUP BY`: equal keys get one group, different keys never do | Bounded | 3 rows in 1 or 2 batches after an empty table. Hash table: any values, 1 and 2 columns, at most one null in a row of two, 8 places, any hash function. Array: 1 column within 4 values anywhere, 2 columns of 2 values each |
 | The same for ascending, consecutive and partly sorted keys, which need no table | Bounded | Any values. Up to 2 groups, then 3 rows (2 where only one of two columns is sorted) |
 | The same for runs of equal keys | Bounded | 4 rows, 2 columns, any values |
 | Frozen tables find earlier groups, and never mix different keys | Bounded | 1 earlier group, 3 rows, 2 of the 4,096 places for recent keys |
