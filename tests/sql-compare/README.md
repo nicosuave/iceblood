@@ -58,6 +58,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `stacked_windows.py BIN SEED N`: chains of windows over wide rows that read few of the columns, with memory limits and `COPY`, against DuckDB and `--without narrow-windows`. Run it on a build of tiny.sh too. `stacked_windows_speed.py BIN [MEMORY_MB [ROWS]]` times three of them where the rows spill.
 - `window_keys.py BIN SEED N`: windows joined to a few keys of their partitions, by joins, `IN` and `IS NOT DISTINCT FROM`, against DuckDB and `--without keys`. Run it on a build of tiny.sh too.
 - `unused_joins.py BIN SEED N`: left joins whose columns nothing reads, over inputs that are unique on the join key or not, and `DISTINCT` over both, against DuckDB.
+- `unread_values.py BIN SEED N`: counts of columns with and without nulls, also under outer joins, and `NOT LIKE` and `contains` over columns that nothing else reads, over Parquet files with and without dictionaries, against DuckDB.
 - `whole_quantiles.py BIN SEED N`: medians and quantiles over all rows, of sorted, skewed, repeated and missing values.
 - `near_shares.py BIN SEED N`: `approx_quantile`, which is exact by group, against its definition written out in DuckDB.
 - `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.
