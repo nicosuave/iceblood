@@ -1,14 +1,19 @@
 # Proofs
 
-Proves that pruning by metadata never drops a matching row, for all values and not only for samples.
-[docs/verification.md](../../docs/verification.md#proofs-of-pruning) lists what is proved, what is bounded and what isn't covered.
+Proofs that hold for all values, not only for samples. [docs/verification.md](../../docs/verification.md#proofs) lists what is proved,
+what is bounded and what isn't covered.
 
 ```sh
-apt-get install llvm-18        # llvm-link and opt, on the PATH
+apt-get install llvm-18        # llvm-link and opt, on the PATH; only for prove.py
 pip install -r tests/requirements.txt
-tests/proofs/prove.py          # 5 minutes on 4 cores
-tests/proofs/prove.py --breaks # 2 minutes
+tests/proofs/prove.py          # functions: pruning, sort keys, ranges on disk
+tests/proofs/plans.py --random 16000 # the planner's rewrites of filters
+tests/proofs/commits.py        # the commit protocol
 ```
+
+Each takes `--breaks`, which puts known bugs into a copy of the production code, one at a time, and fails if one goes unnoticed.
+
+## Functions: `prove.py`
 
 | File | What it is |
 |---|---|
@@ -24,8 +29,35 @@ calls the production function itself, so a change of the code changes what is pr
 
 `/// Cases: k 0 1 2` above a theorem proves it once for each value of `k` and once for all others, which is faster and leaves nothing out.
 
-Some functions are replaced by what other theorems establish about them (`GROWING`, `ORDERED` and `ANY` in `prove.py`): that the partition value
-of a time never decreases, and nothing at all about the steps of a hash.
+Some functions are replaced by what other theorems establish about them (`GROWING`, `ORDERED`, `ANY` and `EITHER` in `prove.py`): that the partition value
+of a time never decreases, and nothing at all about the steps of a hash
+or about a heuristic that only chooses between two ways to do the same.
 
 What the proofs assume: `symbolic.py` and Z3 are right, the machine code does what the IR after `opt -O1` says, and allocations are fresh memory.
 Signed and unsigned overflow wraps, `nsw` and `nuw` flags are ignored.
+
+Z3 fails on some properties of 128-bit numbers as a whole. They are split into steps with a theorem for each, whose comments say which
+part of the argument they are.
+
+## Filters: `plans.py`
+
+This is translation validation: it proves the results of the planner right, not the planner. The script writes conditions over eleven columns,
+all comparisons of each type and random combinations of them. `plans/driver.blood` runs the engine's binder, optimizer and `draft_scan` on each
+and prints the bound filter, what the scan takes over, what it skips files and row groups by, and the filter that is left. `plans.py` has its own semantics of SQL
+conditions and proves for every row: the bound filter means what SQL says, scan and remaining filter together keep the same rows and add
+no error, and no row that they keep is skipped.
+
+Rows are unbounded integers within the limits of their types, doubles by their place in SQL's order, texts by their place in any order that
+has the constants of the condition. A false claim comes with a row, which `--iceblood BINARY` runs as a query. Expressions that the script
+has no semantics for are counted as unsupported, never as proved.
+
+## Commits: `commits.py`
+
+An inductive invariant over any number of snapshots, requests, retries and other writers, unlike the bounded model in
+`pkg/ledger/commit_model_tests.blood`. The invariant holds at the start, each step keeps it, and it implies that no referenced file is
+deleted, no change is committed twice and every report to the client is true. `commits/driver.blood` runs `standing`, `verdict` and
+`must_look` of `pkg/ledger/settle.blood` on all kinds of metadata they tell apart, and the steps use these answers.
+
+It assumes that the catalog applies a request at once or not at all, for all tables of a transaction, refuses one whose requirements don't hold or
+whose sequence number isn't new, and answers truthfully if it answers. Whether `standing` depends on more than these kinds of metadata
+isn't proved.

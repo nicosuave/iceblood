@@ -41,13 +41,17 @@ Each implementation is compared with a reference written from the format specifi
 
 The equivalent mutants cannot change a result: a refill threshold that no bit width reaches, a load threshold that only selects the slower path, and a run count check that the cardinality check repeats. The first round left 16 other mutants undetected, in LZ4 copy length thresholds, match offsets just before the block, order checks of array and run containers, 10-byte varints, 64-bit first values of 32-bit delta columns, page row counts that contradict the offset index, selection windows that end or start next to the first position of a container, and merges of 16 partial bitmaps. The properties now generate these inputs.
 
-## Proofs of pruning
+## Proofs
 
-[`tests/proofs`](https://github.com/nicosuave/iceblood/tree/main/tests/proofs) proves properties of `pkg/tabular` for all inputs rather than for samples. A theorem is a Blood function that calls the production code and returns whether a property holds. The package is compiled to LLVM IR, which is executed symbolically, and [Z3](https://github.com/Z3Prover/z3) shows that the function returns true and never traps, whatever its arguments. A counterexample is replayed on the compiled program.
+[`tests/proofs`](https://github.com/nicosuave/iceblood/tree/main/tests/proofs) proves properties for all inputs rather than for samples, with the SMT solver [Z3](https://github.com/Z3Prover/z3). *Proved* means for every value within the types' limits. *Bounded* means for every value, but only up to the given size. Everything else rests on the tests above and below.
+
+### Pruning, sort keys and ranges
+
+A theorem is a Blood function that calls the production code and returns whether a property holds. The package is compiled to LLVM IR, which is executed symbolically, and Z3 shows that the function returns true and never traps, whatever its arguments. A counterexample is replayed on the compiled program.
 
 Pruning is sound if a file, manifest or partition that holds a row matching the filter is never skipped. The converse for `all_match`: rows are only counted from metadata if every value within the bounds matches.
 
-| Rule | Status | Domain |
+| Rule (`pkg/tabular`) | Status | Domain |
 |---|---|---|
 | Integer, decimal (up to 64 bits), date and timestamp bounds against ranges and `IN` lists; null counts | Proved | All 64-bit values, bounds and null counts. `IN` lists of 3 values, bitmaps of 128 values |
 | Same bounds proving that all rows match | Proved | All 64-bit values and bounds. `IN` lists of 2 values, bitmaps of 64 values with bounds up to 2 apart |
@@ -57,10 +61,60 @@ Pruning is sound if a file, manifest or partition that holds a row matching the 
 | `float` and `double` bounds | Proved | All bit patterns, including NaN, infinities and both zeros |
 | Text bounds, ranges and equality | Bounded | Texts up to 3 bytes for equality and 2 bytes for ranges |
 | Text order keys (first 8 bytes) | Bounded | All pairs of texts up to 4 bytes, and texts that share a prefix of 8 bytes |
-| `truncate(w)` of text, `LIKE` prefixes, `OR` across columns, decimals over 64 bits, UUID and binary bounds | Not proved | Covered by unit and random tests |
-| Row group, page and dictionary pruning (`pkg/scan`, `pkg/parquet`) | Not proved | Covered by property tests above and random tests |
+| `truncate(w)` of text, `OR` across columns, decimals over 64 bits, UUID and binary bounds | Not proved | Unit and random tests |
+| Row group, page and dictionary pruning (`pkg/scan`, `pkg/parquet`) | Not proved | Property tests above and random tests |
 
-The proofs hold for the IR after LLVM's `-O1`, not for the machine code. They assume that the allocator returns fresh memory and that Z3 and the symbolic executor (`symbolic.py`) are right. Ten seeded bugs in the production code, one per kind of rule, are all detected (`prove.py --breaks`).
+Sorting, partitioned runs on disk and the bar of `ORDER BY .. LIMIT` compare words that stand for keys. A row is lost or misplaced if the words order differently.
+
+| Rule (`pkg/exec`) | Status | Domain |
+|---|---|---|
+| Order of doubles, NaN last and one zero | Proved | All bit patterns |
+| Sort key to words, `ASC` and `DESC`, `NULLS FIRST` and `LAST` | Proved | All pairs of 64-bit values and doubles within any bounds, also when values and nulls need more than 64 bits |
+| The same for 128-bit values | Proved | All pairs, in four theorems. When a sample says that the first word doesn't tell values apart, ranks are made by comparison, which isn't proved |
+| Keys that share a word, first word above the row number, marks between groups | Proved | All values, widths and up to 2^32 rows, 2 words |
+| Word by which spilled rows are partitioned | Proved | All pairs of 64-bit, 128-bit values and doubles never swap places. Texts are bounded: up to 9 bytes |
+| Partitions of a run and ranges of a sorted table on disk | Bounded | Every word is in exactly one range and ranges go up: 6 bounds, 4 stretches |
+| Stretches that a range reads or takes whole | Proved | All bounds and words |
+| Shared bar of `ORDER BY .. LIMIT` | Bounded | At least `LIMIT` rows are at or below it and it never rises: 3 histogram buckets told in 2 steps |
+| Addition, subtraction, negation, narrowing and overflow of 128-bit numbers | Proved | All values |
+| 128-bit multiplication and division, radix sort, ranks of texts, joins, aggregation, windows, exchange between workers | Not proved | Unit, property and random tests |
+
+The proofs hold for the IR after LLVM's `-O1`, not for the machine code. They assume that the allocator returns fresh memory and that Z3 and the symbolic executor (`symbolic.py`) are right.
+
+### Planner rewrites of filters
+
+Translation validation: `plans.py` proves the planner's output right for each of a set of conditions, not the planner for all conditions. The engine's binder and optimizer plan the condition, and Z3 shows against an independent semantics of SQL that for every row, NULL and NaN included,
+
+1. the bound filter means what the SQL text says and fails only where SQL does,
+2. what the scan applies together with what remains keeps the same rows and adds no error,
+3. no row that is kept is outside of what files, row groups and pages are skipped by.
+
+| Rule (`pkg/engine`) | Status | Domain |
+|---|---|---|
+| Comparisons, `BETWEEN`, `IN`, `IS [NOT] DISTINCT FROM`, `IS NULL`, `IS TRUE`, `LIKE 'prefix%'` | Proved for each shape | About 8,200 conditions over integers, decimals, doubles, dates, timestamps, texts and booleans, constants at and beyond the types' limits |
+| `AND`, `OR`, `NOT`, `CASE`, `COALESCE` over them: constant folding, three-valued logic, ranges and lists taken from `OR`, common conditions | Sampled shapes, each proved | 16,000 random combinations per seed |
+| Integer and decimal `+ - * // %`, unary minus and `abs` in comparisons, overflow | Proved for each shape | Constants on one side, sums of two columns |
+| Casts between dates and timestamps, to wider integers and decimals | Proved for each shape | |
+| Other `LIKE` patterns, collations, casts to and from doubles and texts, arithmetic of doubles, functions of dates and texts | Not proved | Random queries compared with DuckDB |
+| Rewrites of joins, subqueries, aggregates, windows, sorts and limits | Not proved | Random queries compared with DuckDB |
+
+### Commits
+
+`commits.py` proves the commit protocol of REST catalogs by induction, without bounds: any number of snapshots, retries, requests that arrive late or never, and other writers that commit, roll back, expire snapshots or write to branches. The model below covers the same protocol within bounds and is replayed on real metadata.
+
+| Property | Status |
+|---|---|
+| No snapshot refers to a removed file | Proved |
+| No change is committed twice | Proved |
+| A reported success was committed, a reported failure wasn't and won't be | Proved |
+| `standing` depends on nothing but the features of the metadata that the proof tells apart (256 kinds) | Not proved |
+| `verdict` over the tables of a transaction | Bounded: up to 3 tables, committed together |
+
+The decisions of the client are the answers of `standing`, `verdict` and `must_look` in `pkg/ledger/settle.blood`, run on each kind of metadata. The catalog is assumed to apply a request at once or not at all, to check its requirements, to refuse a sequence number that isn't new and not to lie.
+
+### Seeded bugs and findings
+
+`--breaks` puts bugs into the production code, one at a time: 10 in pruning, 18 in sorting and spilling, 11 in the planner and 6 in commits. All 45 are detected.
 
 The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two.
 
