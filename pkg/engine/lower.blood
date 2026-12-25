@@ -419,9 +419,15 @@ priv fn read_last(mut r: Runner, t: u64) -> bool {
 
 /// The end of the pipeline for [[store_build]].
 priv fn build_end(r: Runner, ids: Vec<u64>, keys: Vec<u64>, by: Option<u64>) -> exec.Finish {
-    let exact: Vec<u64> = keys.clone()
-    for id in ids { if r.columns[id].typ != .Text { exact.push(id) } }
-    .Heap { ids: ids.clone(), keys: move exact, by: by, first: .None, most: .None }
+    .Heap { ids: ids.clone(), keys: numbered_once(r, ids, keys), by: by, first: .None, most: .None }
+}
+
+/// The columns of a table in which equal values need one number from the start: `keys`, and those that aren't strings. Whoever
+/// compares strings later gives equal ones one number first, see [[exec.Context.unify_for]].
+priv fn numbered_once(r: Runner, ids: Vec<u64>, keys: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = keys.clone()
+    for id in ids { if !(r.columns[id].typ is .Text | .Uuid) { out.push(id) } }
+    out
 }
 
 /// The same for pipelines, which can read lists by their parts too.
@@ -429,16 +435,30 @@ priv fn stored(mut r: Runner, mut p: Pipe, ids: Vec<u64>, pool: objstore.Pool, o
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if at_hand(mut r, p, ids) is .Some(t) {
+        if outlet is .Some(_) && r.ctx.on_disk(t) { return pour_stored(mut r, t, ids, pool, outlet)? }
         if sorted_by is .None { r.ctx.unify_texts(t) }
         return t
     }
     let end: exec.Finish = if sorted_by is .Some(keys) { .Heap { ids: ids.clone(), keys: keys.clone(), by: .None, first: first.clone(), most: .None } } else if first is .Some(_) {
-        // Any column may be read afterwards, so its strings need one number each.
-        .Heap { ids: ids.clone(), keys: ids.clone(), by: .None, first: first.clone(), most: .None }
+        // Sorting reads the strings themselves.
+        .Heap { ids: ids.clone(), keys: numbered_once(r, ids, []), by: .None, first: first.clone(), most: .None }
     } else { .Collect { ids: ids.clone() } }
     let made: u64 = finish_own(mut r, mut p, end, pool, outlet)?
     if sorted_by is .None { keep(mut r, p, ids, made) }
     made
+}
+
+/// Sends the rows of table `t`, which is on disk, to `outlet`: each worker reads chunks of its own and makes row groups of them. Read as
+/// the query's answer, they would come one piece after the other, with the strings of all chunks of a piece numbered anew.
+priv fn pour_stored(mut r: Runner, t: u64, ids: Vec<u64>, pool: objstore.Pool, outlet: Option<view exec.Outlet>) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let from: Since = begun(r, "write stored rows", pool)
+    let n: u64 = r.ctx.rows(t)
+    let all = exec.Pipeline { source: .Table { table: t }, steps: [], finish: .Collect { ids: ids.clone() } }
+    let ran: exec.Ran = exec.run(mut r.ctx, mut all, pool, r.opt, outlet)?
+    noted(mut r, "write stored rows", from, n, [], pool)
+    ran.table
 }
 
 /// The table that has the columns `ids` of `p` already, if there is one.
@@ -523,7 +543,7 @@ priv fn same_rows(k: Kept, d: ScanDraft, all: Vec<exec.Ex>, ids: Vec<u64>) -> Op
     // A column that the other scan filters by its strings must be one of these too.
     for j in 0..k.scan.ids.len() { if k.scan.spec.columns[j].one_of.len() > 0 && !at.contains(j) { return .None } }
     // Both ways, as either may say the same thing twice.
-    let ranges: Vec<scan.IntRange> = [scan.IntRange { col: at[x.col], lo: x.lo, hi: x.hi } for x in d.spec.ranges]
+    let ranges: Vec<scan.IntRange> = [scan.IntRange { col: at[x.col], ..x } for x in d.spec.ranges]
     let same: Vec<exec.Ex> = [e.replace(d.ids, to) for e in all]
     for x in ranges { if !k.scan.spec.ranges.contains(x) { return .None } }
     for x in k.scan.spec.ranges { if !ranges.contains(x) { return .None } }
@@ -764,7 +784,10 @@ priv fn lower_scan(r: Runner, p: Plan, ks: Vec<Keys>) -> Pipe needs { std.tasks.
     let .Scan { table, ids, fields, filter, extra } = p else { return Pipe { source: .One, steps: [] } }
     let rest: Vec<exec.Ex> = []
     let d: ScanDraft = draft_scan(r.tables[table].table, table, ids, fields, extra, filter, r.columns, mut rest)
-    if !r.opt.takes(.TextSearch) { for c in 0..d.ids.len() { d.spec.columns[c].holds = .None } }
+    if !r.opt.takes(.TextSearch) { for c in 0..d.ids.len() {
+        d.spec.columns[c].holds = .None
+        d.spec.columns[c].filled = false
+    } }
     for id in ids { if r.picked.lookup(id) is .Some(rows) { d.spec.only = .Some(rows.clone()) } }
     if r.opt.takes(.Keys) {
         for k in ks {
@@ -970,23 +993,51 @@ priv fn shared_table(mut r: Runner, query: u64, ks: Vec<Keys>, pool: objstore.Po
     t
 }
 
+/// A table of `rows` if all of them are constants whose values a column holds as they are. A pipeline for every row costs
+/// more with each table before it, which adds up for the thousands of names that `SHOW TABLES` may have.
+priv fn constant_rows(mut r: Runner, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>) -> Option<u64> {
+    let cols: Vec<exec.Col> = []
+    let words: Vec<parquet.StrTable> = []
+    for i in 0..ids.len() {
+        let t: exec.Type = r.columns[ids[i]].typ
+        let text: bool = t == .Text
+        if !(t is .Int | .Bool | .Text) { return .None }
+        let c = exec.Col.new(t, 0)
+        let w: parquet.StrTable = parquet.StrTable.new()
+        for row in rows {
+            let x: view exec.Ex = row[i]
+            if x.op == .Null { c.add_one(.None); continue }
+            if x.op != .Const || x.typ != t || !text && x.s.len() > 0 { return .None }
+            c.add_one(.Some(if text { w.intern(x.s).to_i64() } else { x.v }))
+        }
+        cols.push(move c)
+        words.push(move w)
+    }
+    for i in 0..ids.len() { if words[i].len() > 0 { cols[i].dict = r.ctx.add_dict(words[i].clone()) } }
+    .Some(r.ctx.add(exec.Rows.of(rows.len(), move cols), ids))
+}
+
 priv fn literal_rows(mut r: Runner, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let out: Option<u64> = .None
     if rows.len() == 0 {
         let nulls: Vec<(u64, exec.Ex)> = [(id, exec.Ex.null(r.columns[id].typ)) for id in ids]
         return finish(mut r, Pipe { source: .One, steps: [.Filter { all: [exec.Ex.truth(false)] }, .Compute { items: move nulls }] }, .Collect { ids: ids.clone() }, pool)?
     }
+    if constant_rows(mut r, ids, rows) is .Some(t) { return t }
+    let made: Vec<u64> = []
     for row in rows {
         let items: Vec<(u64, exec.Ex)> = [(ids[i], row[i].clone()) for i in 0..ids.len()]
-        let t: u64 = finish(mut r, Pipe { source: .One, steps: [.Compute { items: move items }] }, .Collect { ids: ids.clone() }, pool)?
-        out = match out {
-            .Some(a) => .Some(exec.set_op(mut r.ctx, .UnionAll, a, t)?),
-            .None => .Some(t),
-        }
+        made.push(finish(mut r, Pipe { source: .One, steps: [.Compute { items: move items }] }, .Collect { ids: ids.clone() }, pool)?)
     }
-    out ?? 0
+    // Neighbors are joined in rounds, since each union copies its rows.
+    while made.len() > 1 {
+        let next: Vec<u64> = []
+        for i in 0..made.len() / 2 { next.push(exec.set_op(mut r.ctx, .UnionAll, made[2 * i], made[2 * i + 1])?) }
+        if made.len() % 2 == 1 { next.push(made[made.len() - 1]) }
+        made = move next
+    }
+    made[0]
 }
 
 priv fn aggregate(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leading: Option<exec.Leading>, pool: objstore.Pool, best: Option<exec.BestGroups> = .None) -> u64
@@ -1024,8 +1075,9 @@ priv struct Unended {
 /// Table `t`, which `w` ended in, with the columns that were asked for.
 priv fn called_right(mut r: Runner, w: Unended, t: u64) -> u64 { if w.made == w.ids { t } else { r.ctx.alias(t, w.made, w.ids) } }
 
-/// Looks for a cheaper way to group `input`. `leading` says whether only the first groups are wanted.
-priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leading: bool, pool: objstore.Pool, changed: bool = false) -> Grouping
+/// Looks for a cheaper way to group `input`. `leading` says whether only the first groups are wanted, `beside` whether other groupings may
+/// run at the same time, which one that runs here can't: only those with too many groups for that do, see [[weigh_sides]].
+priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leading: bool, pool: objstore.Pool, changed: bool = false, beside: bool = false) -> Grouping
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if r.opt.takes(.TextIndex) { if known_totals(mut r, input, agg, pool)? is .Some(t) { return .Done(t) } }
@@ -1037,6 +1089,20 @@ priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
         if ids_as_numbers(mut r, input, agg) is .Some(q) {
             let p: Pipe = lower(mut r, q, [], pool)?
             return .Done(store(mut r, p, q.outputs(), pool)?)
+        }
+    }
+    // Keys that a join below or above wants are looked for in the column as it is.
+    if r.opt.takes(.IdKeys) && !leading && !changed && ks.len() == 0 && !(beside && quiet_guess(mut r, .Aggregate { input: input.clone(), agg: agg.clone() }) <= MANY_GROUPS) {
+        if ids_as_keys(mut r, input, agg) is .Some(q) {
+            let tried: Result<u64, exec.Error> = try {
+                let p: Pipe = lower(mut r, q, [], pool)?
+                // With other keys beside it a UUID may be there several times, which matters only to who compares them.
+                store_build(mut r, mut p, q.outputs(), [], .None, pool)?
+            }
+            match move tried {
+                .Ok(t) => { return .Done(t) }
+                .Err(e) => if !is_no_id(e) { fail e }
+            }
         }
     }
     if r.opt.takes(.PairsFirst) { if pairs_first(mut r, input, agg) is .Some((below, rest)) { return plan_groups(mut r, below, rest, ks, false, pool, true)? } }

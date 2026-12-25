@@ -1,14 +1,14 @@
 /// The table formats that the engine reads, and where each one plugs in. docs/table-sources.md describes how to add one.
 ///
 /// Every source answers twice per statement. Opening gives the schema, which binding needs. Listing gives the files, once
-/// the filters and columns of all scans are known. Iceberg tables take their own way through both, [[open_tables]] and
+/// the filters and columns of all scans are known. Between statements the session keeps what a source gave: the source says at the
+/// next opening whether that is still current, and an unchanged table isn't listed again for the same filters. Iceberg tables take their own way through both, [[open_tables]] and
 /// [[read_stats]], since their manifests chain from one request to the next and may be left unread. A statement tests which
 /// of the two a table takes once, before it reads any metadata.
 namespace engine
 
-/// Where the files of an open table are listed.
+/// What a source keeps of an open table.
 pub enum Source {
-    Iceberg
     Listing(listing.Listing)
 }
 
@@ -26,18 +26,32 @@ priv fn source_called(name: str) -> Option<SourceKind> {
     }
 }
 
-/// Opens tables of one format side by side, in the order of `calls`.
-priv fn open_kind(kind: SourceKind, calls: Vec<scan.SourceCall>, pool: objstore.Pool) -> Vec<(tabular.Table, Source)> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+/// Opens tables of one format side by side, in the order of `calls`. With each comes what the last opening gave.
+priv fn open_kind(kind: SourceKind, move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Source>>)>, pool: objstore.Pool) -> Vec<scan.OpenTable<Source>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
     match kind {
-        .Listing => [(t.clone(), .Listing(l.clone())) for (t, l) in listing.open(calls, pool)?],
+        .Listing => tables_in<listing.Listing>(listing.open(states_in<listing.Listing>(move calls, |move s: Source| -> Option<listing.Listing> { if move s is .Listing(l) { .Some(l) } else { .None } }), pool)?, |move l: listing.Listing| -> Source { .Listing(l) }),
     }
 }
 
 /// The files of `t`: see [[scan.Demand]].
-priv fn Source.list(s: Source, t: tabular.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+priv fn Source.list(s: Source, t: tabular.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
     match s {
-        .Iceberg => [],
         .Listing(l) => l.list(t, want, pool)?,
+    }
+}
+
+/// Where the tables with these paths are in `at`, a place attached with the format's name as TYPE. `.None` for one that isn't there. See
+/// [[scan.locate_in_folder]].
+priv fn locate_in(kind: SourceKind, at: scan.SourceCall, paths: Vec<Vec<str>>) -> Vec<Option<scan.SourceCall>> {
+    match kind {
+        .Listing => listing.locate(at, paths),
+    }
+}
+
+/// What the schemas with these paths have in them. See [[scan.browse_folders]].
+priv fn browse_in(kind: SourceKind, at: scan.SourceCall, schemas: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    match kind {
+        .Listing => listing.browse(at, schemas, pool)?,
     }
 }
 
@@ -64,8 +78,94 @@ priv fn source_table(kind: SourceKind, name: str, args: Vec<sql.Expr>, named: Ve
     SourceTable { kind: kind, path: call_path(at, view), call: scan.SourceCall { url: urls[0].clone(), options: move options } }
 }
 
+priv fn states_in<S>(move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Source>>)>, state: |move Source| -> Option<S>) -> Vec<(scan.SourceCall, Option<scan.OpenTable<S>>)> {
+    let out: Vec<(scan.SourceCall, Option<scan.OpenTable<S>>)> = []
+    for (call, had) in move calls {
+        let mine: Option<scan.OpenTable<S>> = .None
+        if move had is .Some(o) {
+            let scan.OpenTable { table, state: of, version, bytes } = move o
+            if state(move of) is .Some(s) { mine = .Some(scan.OpenTable { table: move table, state: move s, version: move version, bytes: bytes }) }
+        }
+        out.push((move call, move mine))
+    }
+    out
+}
+
+priv fn tables_in<S>(move opened: Vec<scan.OpenTable<S>>, state: |move S| -> Source) -> Vec<scan.OpenTable<Source>> {
+    let out: Vec<scan.OpenTable<Source>> = []
+    for o in move opened {
+        let scan.OpenTable { table, state: of, version, bytes } = move o
+        out.push(scan.OpenTable { table: move table, state: state(move of), version: move version, bytes: bytes })
+    }
+    out
+}
+
+/// A table that a source opened, as the session keeps it. The state is only here: tables of a plan are copied, and it may be large.
+priv struct KeptSource {
+    priv kind: SourceKind,
+    priv call: scan.SourceCall,
+    /// None or one. The source has it while it opens the table again.
+    priv opened: Vec<scan.OpenTable<Source>>,
+    /// What names its content: see [[iceberg.Listings.number]].
+    priv number: u64,
+    /// The last statement of the session that read it.
+    priv used: u64,
+    /// Whether the open transaction has read it, which sees one version of each table.
+    priv pinned: bool = false,
+}
+
+/// The tables of sources that a session has open, the one used last at the end.
+pub struct KeptSources {
+    priv all: Vec<KeptSource> = [],
+    /// How many statements the session has begun.
+    priv statements: u64 = 0,
+}
+
+/// Which [[KeptSource]] a table of a statement is.
+pub struct SourceRef {
+    priv number: u64,
+    priv kind: SourceKind,
+    priv call: scan.SourceCall,
+    /// As the source gave it. If it is empty, the files aren't kept for other statements.
+    priv version: str,
+}
+
+priv const MOST_SOURCES: u64 = 256
+
+priv fn KeptSources.find(k: KeptSources, kind: SourceKind, call: scan.SourceCall) -> Option<u64> { k.all.find_index(|x: KeptSource| -> bool { x.kind == kind && x.call.url == call.url && x.call.options == call.options }) }
+
+/// Starts a statement, which sees one version of each table however often it opens it.
+fn KeptSources.next_statement(mut k: KeptSources) { k.statements += 1 }
+
+/// Lets the tables of a transaction change again.
+fn KeptSources.unpin(mut k: KeptSources) { for x in mut k.all { x.pinned = false } }
+
+/// Drops the tables that were used longest ago until the rest takes at most `most` bytes. Those of
+/// this statement stay, and those of the open transaction, if there is one (`turn`).
+priv fn KeptSources.trim(mut k: KeptSources, most: u64, turn: bool) {
+    let (n, bytes): (u64, u64) = (0, 0)
+    let stays: Vec<bool> = [false for _ in k.all]
+    let i: u64 = k.all.len()
+    while i > 0 {
+        i -= 1
+        let x: view KeptSource = k.all[i]
+        if x.opened.len() == 0 { continue }
+        n += 1
+        bytes = std.u64.saturating_add(bytes, x.opened[0].bytes)
+        stays[i] = turn && x.pinned || x.used == k.statements || n <= MOST_SOURCES && bytes <= most
+    }
+    if stays.all(|s: bool| -> bool { s }) { return }
+    let left: Vec<KeptSource> = []
+    let at: u64 = 0
+    for x in move std.mem.take(mut k.all) {
+        if stays[at] { left.push(move x) }
+        at += 1
+    }
+    k.all = move left
+}
+
 /// Opens the tables of all formats that a statement calls. A table that is called twice with the same options is one.
-priv fn open_sources(asked: Vec<SourceTable>, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+priv fn open_sources(asked: Vec<SourceTable>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let new: Vec<(SourceKind, Vec<SourceTable>, Vec<Vec<Vec<str>>>)> = []
     for a in asked {
         let k: Option<u64> = .None
@@ -78,21 +178,117 @@ priv fn open_sources(asked: Vec<SourceTable>, pool: objstore.Pool, mut out: Vec<
             new[i].2.push([])
         }
     }
+    let turn: bool = lake.turn is .Some(_)
+    let ks: KeptSources = std.mem.replace<KeptSources>(mut lake.sources, KeptSources {})
+    let done: Result<(), scan.ScanError> = try { for (kind, tables, _) in new { ks.open(kind, tables, turn, pool)? } }
     for (kind, tables, also) in new {
-        let found: Vec<(tabular.Table, Source)> = open_kind(kind, [t.call.clone() for t in tables], pool) catch { e => fail file_error(e) }
-        for i in 0..found.len() { out.push(TableInfo { path: tables[i].path.clone(), also: also[i].clone(), table: found[i].0.clone(), source: found[i].1.clone() }) }
+        if done is .Err(_) { break }
+        for i in 0..tables.len() {
+            let .Some(at) = ks.find(kind, tables[i].call) else { continue }
+            let x: view KeptSource = ks.all[at]
+            out.push(TableInfo { path: tables[i].path.clone(), also: also[i].clone(), table: x.opened[0].table.clone(), source: .Some(SourceRef { number: x.number, kind: kind, call: x.call.clone(), version: x.opened[0].version.clone() }) })
+        }
+    }
+    ks.trim(objstore.listing_bytes(pool.cfg.cache_bytes), turn)
+    lake.sources = move ks
+    if done is .Err(e) { fail file_error(e) }
+}
+
+/// Opens those of `tables` that neither this statement nor another of the open transaction has opened yet.
+priv fn KeptSources.open(mut k: KeptSources, kind: SourceKind, tables: Vec<SourceTable>, turn: bool, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+    let calls: Vec<(scan.SourceCall, Option<scan.OpenTable<Source>>)> = []
+    let gone: Vec<(str, u64)> = []
+    for t in tables {
+        let had: Option<scan.OpenTable<Source>> = .None
+        let before: (str, u64) = ("", 0)
+        if k.find(kind, t.call) is .Some(i) {
+            if turn && k.all[i].pinned || k.all[i].used == k.statements { k.all[i].used = k.statements; continue }
+            before = (k.all[i].opened[0].version.clone(), k.all[i].number)
+            for o in move std.mem.take(mut k.all[i].opened) { had = .Some(move o) }
+            k.drop(i)
+        }
+        calls.push((t.call.clone(), move had))
+        gone.push(move before)
+    }
+    if calls.len() == 0 { return }
+    let asked: Vec<scan.SourceCall> = [c.0.clone() for c in calls]
+    let found: Vec<scan.OpenTable<Source>> = open_kind(kind, move calls, pool)?
+    let i: u64 = 0
+    for o in move found {
+        // The same version is the same table, so that its files are found under the same name.
+        let same: bool = o.version.len() > 0 && o.version == gone[i].0
+        k.all.push(KeptSource { kind: kind, call: asked[i].clone(), opened: [move o], number: if same { gone[i].1 } else { pool.listings.number() }, used: k.statements, pinned: turn })
+        i += 1
     }
 }
 
-/// The files of table `t`, which isn't an Iceberg table, for the scans of `w`, see [[file_stats]].
-priv fn source_stats(t: TableInfo, w: Wants, told: Telling, pool: objstore.Pool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+priv fn KeptSources.drop(mut k: KeptSources, i: u64) {
+    let left: Vec<KeptSource> = []
+    let at: u64 = 0
+    for x in move std.mem.take(mut k.all) {
+        if at != i { left.push(move x) }
+        at += 1
+    }
+    k.all = move left
+}
+
+/// What the scans of table `t`, which isn't an Iceberg table, need from its source, and the name under which its files are kept.
+priv fn source_demand(t: TableInfo, r: SourceRef, w: Wants) -> (scan.Demand, iceberg.ListingKey) {
     // Row offsets take the row counts of every file.
     let scans: Vec<Vec<tabular.Pred>> = if w.specs.any(|s: scan.ScanSpec| -> bool { s.counts() }) { [] } else { scan.filters_of(t.table, w.specs) }
     let ids: Vec<i32> = w.ids.clone()
     for ps in scans { for p in ps { for id in p.fields() { if !ids.contains(id) { ids.push(id) } } } }
-    let files: Vec<tabular.Entry> = t.source.list(t.table, scan.Demand { filters: scans.clone(), columns: move ids }, pool) catch { e => fail file_error(e) }
-    scan.check_source(t.table, files) catch { e => fail file_error(e) }
-    let out: TableStats = file_stats(t.table, files, w, told, pool)?
-    out.scans = move scans
+    let key: iceberg.ListingKey = iceberg.ListingKey.numbered(t.table, r.number, ids, scans)
+    (scan.Demand { filters: move scans, columns: move ids }, move key)
+}
+
+/// Lists the files of the tables of `s` that aren't Iceberg tables, for [[source_stats]] to find in [[objstore.Pool.listings]]. Those that
+/// an earlier statement listed for the same filters are there already.
+fn Lake.list_sources(lake: Lake, s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    pool.listings.clear_due()
+    if !tables.any(|t: TableInfo| -> bool { t.source is .Some(_) }) { return }
+    let id: u64 = pool.trace.begin("list files")
+    defer pool.trace.end(id)
+    let wants: Vec<Wants> = wants_of(s, tables)
+    for i in 0..tables.len() {
+        let .Some(r) = tables[i].source else { continue }
+        let (want, key) = source_demand(tables[i], r, wants[i])
+        if r.version.len() > 0 && pool.listings.reserve(key) { continue }
+        for x in lake.sources.all {
+            if x.number != r.number { continue }
+            pool.listings.supply(key, files_from(x.opened[0].state, tables[i].table, want, pool)?)
+            break
+        }
+    }
+}
+
+priv fn files_from(s: Source, t: tabular.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let files: Vec<tabular.Entry> = s.list(t, want, pool) catch { e => fail file_error(e) }
+    scan.check_source(t, files) catch { e => fail file_error(e) }
+    files
+}
+
+/// The same without the session, for a plan that runs again or after another was made. The table has to be as it was then.
+priv fn listed_again(t: tabular.Table, r: SourceRef, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let now: Vec<scan.OpenTable<Source>> = open_kind(r.kind, [(r.call.clone(), .None)], pool) catch { e => fail file_error(e) }
+    if r.version.len() == 0 || now[0].version != r.version { fail wrong("${r.call.url} may have changed since the statement was prepared") }
+    files_from(now[0].state, t, want, pool)?
+}
+
+/// The files of table `t`, which isn't an Iceberg table, for the scans of `w`, see [[file_stats]].
+priv fn source_stats(t: TableInfo, r: SourceRef, w: Wants, told: Telling, pool: objstore.Pool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let (want, key) = source_demand(t, r, w)
+    let had: Option<iceberg.Taken> = pool.listings.take_due(key)
+    if had is .None && r.version.len() > 0 && pool.listings.reserve(key) { had = pool.listings.take_due(key) }
+    let iceberg.Taken { files, counts, known, .. } = (move had) ?? {
+        let files: Vec<tabular.Entry> = listed_again(t.table, r, want, pool)?
+        let n: u64 = files.len()
+        iceberg.Taken { files: move files, manifests: [], counts: [n], same: true }
+    }
+    let out: TableStats = file_stats(t.table, move files, w, told, pool)?
+    out.scans = move want.filters
+    out.counts = move counts
+    out.known = move known
+    if r.version.len() > 0 { out.key = .Some(move key) }
     out
 }

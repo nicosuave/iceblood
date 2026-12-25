@@ -24,6 +24,11 @@ pub enum InFrame {
     First
     Last
     Nth
+    /// The value at a share of the frame, whose bits as a double these are: a quantile of any of the three kinds that
+    /// [[places_of]] knows.
+    Share(Statistic, i64)
+    /// The most frequent value, the first of them when there are several. `rank` numbers values, not rows.
+    Mode
 }
 
 /// The stretches of places that a frame is, in their order. Some may be empty.
@@ -47,8 +52,8 @@ priv fn parts(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), lo: u64, i: u6
     Parts { first: (from, std.num.max(from, std.num.min(a, to))), second: own, third: (std.num.min(to, std.num.max(b, from)), to) }
 }
 
-/// Where frames start or end at places `lo..hi` that lie `by` runs of peers away.
-priv fn group_places(l: Lane, by: i64, end: bool, lo: u64, hi: u64) -> Vec<u32> {
+/// Where frames start or end at places `lo..hi` that lie `by` runs of peers away, which it says for each place.
+priv fn group_places(l: Lane, by: |u64| -> i64, end: bool, lo: u64, hi: u64) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity<u32>(hi - lo)
     let starts: Vec<u32> = []
     let mine: i64 = 0
@@ -62,7 +67,7 @@ priv fn group_places(l: Lane, by: i64, end: bool, lo: u64, hi: u64) -> Vec<u32> 
                 p = l.peer_end[p.to_u64()]
             }
         } else if l.peer[i].to_u64() == i { mine += 1 }
-        let k: i64 = std.i64.saturating_add(mine, by)
+        let k: i64 = std.i64.saturating_add(mine, by(i))
         out.push(if k < 0 { l.part[i] } else if k >= starts.len().to_i64() { l.part_end[i] } else if end { l.peer_end[starts[k.to_u64()].to_u64()] } else { starts[k.to_u64()] })
     }
     out
@@ -330,18 +335,138 @@ pub fn Running.join(mut a: Running, o: Running, kind: AggKind, col: Col, shared:
 
 /// How many nodes, or rows at the bottom, one node of a [[FrameTree]] covers.
 priv const FAN: u64 = 16
+priv const FAN_SHIFT: u64 = 4
+
+/// Compact 16-byte node for narrow associative aggregates in [[FrameTree]], avoiding the ~160 B [[Running]] layout.
+@derive(Copy)
+priv struct SlimNode {
+    priv count: i64 = 0,
+    priv val: i64 = 0,
+}
+
+priv fn is_slim_tree(kind: AggKind, col: Col) -> bool {
+    match kind {
+        .Count => true,
+        .Min | .Max => col.high.len() == 0 && !col.typ.is_bytes(),
+        .Sum | .Avg | .Product => col.typ == .Double,
+        .BitAnd | .BitOr | .BitXor => col.high.len() == 0,
+        _ => false,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn slim_add(mut a: SlimNode, col: Col, row: u64, kind: AggKind) {
+    if !col.has(row) { return }
+    a.count += 1
+    if kind == .Count { return }
+    match kind {
+        .Min | .Max => {
+            let v: i64 = if col.typ == .Double { order_bits(col.vals[row]) } else { col.vals[row] }
+            if a.count == 1 { a.val = v } else if kind == .Min { a.val = std.num.min(a.val, v) } else { a.val = std.num.max(a.val, v) }
+        }
+        .Sum | .Avg => {
+            let x: f64 = real(col.vals[row])
+            a.val = std.f64.to_bits(if a.count == 1 { x } else { real(a.val) + x }).to_i64()
+        }
+        .Product => {
+            let x: f64 = real(col.vals[row])
+            a.val = std.f64.to_bits(if a.count == 1 { x } else { real(a.val) * x }).to_i64()
+        }
+        .BitAnd => { a.val = if a.count == 1 { col.vals[row] } else { a.val & col.vals[row] } }
+        .BitOr => { a.val = if a.count == 1 { col.vals[row] } else { a.val | col.vals[row] } }
+        .BitXor => { a.val = if a.count == 1 { col.vals[row] } else { a.val ^ col.vals[row] } }
+        _ => {}
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn slim_join(mut a: SlimNode, o: SlimNode, kind: AggKind) {
+    if o.count == 0 { return }
+    if a.count == 0 {
+        a = o
+        return
+    }
+    match kind {
+        .Min => { a.val = std.num.min(a.val, o.val) }
+        .Max => { a.val = std.num.max(a.val, o.val) }
+        .Sum | .Avg => { a.val = std.f64.to_bits(real(a.val) + real(o.val)).to_i64() }
+        .Product => { a.val = std.f64.to_bits(real(a.val) * real(o.val)).to_i64() }
+        .BitAnd => { a.val = a.val & o.val }
+        .BitOr => { a.val = a.val | o.val }
+        .BitXor => { a.val = a.val ^ o.val }
+        _ => {}
+    }
+    a.count += o.count
+}
+
+@inline
+@overflow(wrap)
+priv fn slim_into_running(mut a: Running, o: SlimNode, kind: AggKind) {
+    if o.count == 0 { return }
+    if a.count == 0 {
+        a.count = o.count
+        match kind {
+            .Min | .Max => { a.best = Wide.of(o.val) }
+            .Sum | .Avg | .Product => { a.sum = real(o.val) }
+            .BitAnd | .BitOr | .BitXor => { a.kept = o.val }
+            _ => {}
+        }
+        return
+    }
+    match kind {
+        .Min => {
+            let x: Wide = Wide.of(o.val)
+            if x.cmp(a.best) == .Less { a.best = x }
+        }
+        .Max => {
+            let x: Wide = Wide.of(o.val)
+            if a.best.cmp(x) == .Less { a.best = x }
+        }
+        .Sum | .Avg => { a.sum = a.sum + real(o.val) }
+        .Product => { a.sum = a.sum * real(o.val) }
+        .BitAnd => { a.kept = a.kept & o.val }
+        .BitOr => { a.kept = a.kept | o.val }
+        .BitXor => { a.kept = a.kept ^ o.val }
+        _ => {}
+    }
+    a.count += o.count
+}
 
 /// Aggregates of stretches of a partition's places, each level's over [[FAN]] of those below it, as DuckDB's
 /// `WindowSegmentTree` has them. A frame is a few of those.
 pub struct FrameTree {
     priv start: u64,
     priv levels: Vec<Vec<Running>>,
+    priv slim: Vec<Vec<SlimNode>> = [],
 }
 
 pub fn FrameTree.new(l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<parquet.StrTable>, s: u64, e: u64) -> FrameTree {
-    let t = FrameTree { start: s, levels: [] }
+    let t = FrameTree { start: s, levels: [], slim: [] }
     let n: u64 = (e - s) / FAN
-    let first: Vec<Running> = []
+    if is_slim_tree(kind, col) {
+        let first: Vec<SlimNode> = Vec.with_capacity<SlimNode>(n)
+        for k in 0..n {
+            let a = SlimNode {}
+            for i in s + k * FAN..s + (k + 1) * FAN { slim_add(mut a, col, l.order[i].to_u64(), kind) }
+            first.push(a)
+        }
+        t.slim.push(move first)
+        while n >= FAN {
+            n = n / FAN
+            let below: view Vec<SlimNode> = t.slim[t.slim.len() - 1]
+            let next: Vec<SlimNode> = Vec.with_capacity<SlimNode>(n)
+            for k in 0..n {
+                let a = SlimNode {}
+                for j in k * FAN..(k + 1) * FAN { slim_join(mut a, below[j], kind) }
+                next.push(a)
+            }
+            t.slim.push(move next)
+        }
+        return t
+    }
+    let first: Vec<Running> = Vec.with_capacity<Running>(n)
     for k in 0..n {
         let a = Running {}
         for i in s + k * FAN..s + (k + 1) * FAN { a.add(col, other, l.order[i].to_u64(), kind, shared) }
@@ -351,7 +476,7 @@ pub fn FrameTree.new(l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<p
     while n >= FAN {
         n = n / FAN
         let below: view Vec<Running> = t.levels[t.levels.len() - 1]
-        let next: Vec<Running> = []
+        let next: Vec<Running> = Vec.with_capacity<Running>(n)
         for k in 0..n {
             let a = Running {}
             for j in k * FAN..(k + 1) * FAN { a.join(below[j], kind, col, shared) }
@@ -363,18 +488,31 @@ pub fn FrameTree.new(l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<p
 }
 
 /// Adds places `from..to` to `a`.
+@overflow(wrap)
 pub fn FrameTree.take(t: FrameTree, l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<parquet.StrTable>, from: u64, to: u64, mut a: Running) {
     let i: u64 = from - t.start
     let end: u64 = to - t.start
+    let use_slim: bool = t.slim.len() > 0
+    let depth: u64 = if use_slim { t.slim.len() } else { t.levels.len() }
     while i < end {
         // The largest node that starts here and ends in time.
         let size: u64 = 1
+        let shift: u64 = 0
         let level: u64 = 0
-        while level < t.levels.len() && i % (size * FAN) == 0 && i + size * FAN <= end {
-            size *= FAN
+        while level < depth {
+            let next_size: u64 = size << FAN_SHIFT
+            if (i & (next_size - 1)) != 0 || i + next_size > end { break }
+            size = next_size
+            shift += FAN_SHIFT
             level += 1
         }
-        if level == 0 { a.add(col, other, l.order[t.start + i].to_u64(), kind, shared) } else { a.join(t.levels[level - 1][i / size], kind, col, shared) }
+        if level == 0 {
+            a.add(col, other, l.order[t.start + i].to_u64(), kind, shared)
+        } else if use_slim {
+            slim_into_running(mut a, t.slim[level - 1][i >> shift], kind)
+        } else {
+            a.join(t.levels[level - 1][i >> shift], kind, col, shared)
+        }
         i += size
     }
 }
@@ -434,7 +572,7 @@ priv fn holed_aggregate(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind
         let hole = Slide { a: Running {}, from: s, to: s }
         // What all frames start or end with is kept from row to row, so that only other pieces need the tree.
         let (starts, ends): (bool, bool) = (!exact && c.from is .Start, !exact && c.to is .End)
-        let tree: FrameTree = if exact || starts && ends { FrameTree { start: s, levels: [] } } else { FrameTree.new(l, col, other, kind, shared, s, e) }
+        let tree: FrameTree = if exact || starts && ends { FrameTree { start: s, levels: [], slim: [] } } else { FrameTree.new(l, col, other, kind, shared, s, e) }
         let tails: Vec<Running> = if ends { tails_of(l, col, other, kind, shared, s, e) } else { [] }
         for i in s..e {
             let p: Parts = parts(l, c, near, lo, i)
@@ -473,52 +611,517 @@ priv fn holed_aggregate(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind
     }
 }
 
-/// Aggregates of the different values of each frame. `number` tells values apart by numbers from 1 on. With `slides` a
-/// frame comes from the one before it, by how often it has each value; otherwise it is gone through anew.
-priv fn distinct_aggregate(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind: AggKind, col: Col, other: Col, number: Col, slides: bool, shared: Vec<parquet.StrTable>, lo: u64, hi: u64, mut out: Col) fails { Error } {
+// ---- van Herk / Gil-Werman rolling MIN/MAX ----
+
+/// Maximum fixed window width handled by the cache-tiled van Herk / Gil-Werman kernel.
+priv const VAN_HERK_MAX_W: u64 = 65_536
+priv const VAN_HERK_STRIP: u64 = 32_768
+
+/// Computes block prefix and suffix extrema over `vals[0..m]` with block size `w`.
+@overflow(wrap)
+priv fn van_herk_blocks(vals: [i64], m: u64, w: u64, most: bool, mut prefix: [i64], mut suffix: [i64])
+    requires m <= vals.len() && m <= prefix.len() && m <= suffix.len() && w >= 2
+{
+    let blk: u64 = 0
+    if most {
+        while blk < m {
+            let end: u64 = std.num.min(blk + w, m)
+            let p: i64 = vals[blk]
+            prefix[blk] = p
+            for j in blk + 1..end {
+                p = std.num.max(p, vals[j])
+                prefix[j] = p
+            }
+            let sf: i64 = vals[end - 1]
+            suffix[end - 1] = sf
+            let j: u64 = end - 1
+            while j > blk {
+                j -= 1
+                sf = std.num.max(vals[j], sf)
+                suffix[j] = sf
+            }
+            blk = end
+        }
+    } else {
+        while blk < m {
+            let end: u64 = std.num.min(blk + w, m)
+            let p: i64 = vals[blk]
+            prefix[blk] = p
+            for j in blk + 1..end {
+                p = std.num.min(p, vals[j])
+                prefix[j] = p
+            }
+            let sf: i64 = vals[end - 1]
+            suffix[end - 1] = sf
+            let j: u64 = end - 1
+            while j > blk {
+                j -= 1
+                sf = std.num.min(vals[j], sf)
+                suffix[j] = sf
+            }
+            blk = end
+        }
+    }
+}
+
+/// Branchless interior combine: every full-width window `[f0 + k, f0 + k + w)` equals `op(suffix[f0 + k], prefix[f0 + k + w - 1])`.
+@overflow(wrap)
+priv fn van_herk_interior(suffix: [i64], prefix: [i64], f0: u64, w: u64, count: u64, most: bool, reals: bool, mut out: [i64])
+    requires f0 + count + w - 1 <= prefix.len() && f0 + count <= suffix.len() && count <= out.len()
+{
+    let shift: u64 = w - 1
+    if most {
+        if reals {
+            for k in 0..count { out[k] = order_bits(std.num.max(suffix[f0 + k], prefix[f0 + k + shift])) }
+        } else {
+            for k in 0..count { out[k] = std.num.max(suffix[f0 + k], prefix[f0 + k + shift]) }
+        }
+    } else {
+        if reals {
+            for k in 0..count { out[k] = order_bits(std.num.min(suffix[f0 + k], prefix[f0 + k + shift])) }
+        } else {
+            for k in 0..count { out[k] = std.num.min(suffix[f0 + k], prefix[f0 + k + shift]) }
+        }
+    }
+}
+
+/// Fixed-width sliding-window `MIN`/`MAX` via van Herk / Gil-Werman (3 comparisons per element, tiled for L2 cache).
+/// Preserves exact NULL and NaN ordering semantics. Returns `.None` for variable-width or unsupported frames.
+@overflow(wrap)
+pub fn van_herk_extrema(l: Lane, c: WindowCall, kind: AggKind, col: Col, typ: Type, lo: u64, hi: u64) -> Option<Col> {
+    if !(kind is .Min | .Max) || !folds(col) { return .None }
+    let (.Row(a), .Row(b)) = (c.from, c.to) else { return .None }
+    if a > b { return .None }
+    let span_i: i64 = (try std.i64.checked_sub(b, a)).ok() ?? { return .None }
+    let w: u64 = span_i.to_u64() + 1
+    if w < 2 || w > VAN_HERK_MAX_W { return .None }
+    let most: bool = kind == .Max
+    let reals: bool = col.typ == .Double
+    let ident: i64 = if most { std.i64.MIN } else { std.i64.MAX }
+    let out: Col = Col.new(typ, col.dict)
+    out.vals = Vec.filled<i64>(hi - lo, 0)
+    let vals: Vec<i64> = []
+    let prefix: Vec<i64> = []
+    let suffix: Vec<i64> = []
+    let vpref: Vec<u32> = []
     let s: u64 = lo
-    let often: Vec<u32> = []
     while s < hi {
-        let e: u64 = l.part_end[s].to_u64()
-        let most: i64 = 0
-        for i in s..e { most = std.num.max(most, number.vals[l.order[i].to_u64()]) }
-        often.clear()
-        for _ in 0..most + 1 { often.push(0) }
-        let a = Running {}
-        let (x, y): (u64, u64) = (s, s)
-        for i in s..e {
-            let p: Parts = parts(l, c, near, lo, i)
-            if slides {
-                let (from, to): (u64, u64) = p.first
-                while y < to {
-                    let row: u64 = l.order[y].to_u64()
-                    let v: u64 = number.vals[row].to_u64()
-                    if often[v] == 0 { a.add(col, other, row, kind, shared) }
-                    often[v] += 1
-                    y += 1
+        let p_s: u64 = l.part[s].to_u64()
+        let p_e: u64 = l.part_end[s].to_u64()
+        let e: u64 = std.num.min(p_e, hi)
+        let st: u64 = s
+        while st < e {
+            let en: u64 = std.num.min(st + VAN_HERK_STRIP, e)
+            let p_si: i64 = p_s.to_i64()
+            let p_ei: i64 = p_e.to_i64()
+            let src_lo: u64 = std.num.min(std.num.max(std.i64.saturating_add(st.to_i64(), a), p_si), p_ei).to_u64()
+            let src_hi: u64 = std.num.min(std.num.max(std.i64.saturating_add(en.to_i64(), b), p_si), p_ei).to_u64()
+            if src_lo >= src_hi {
+                for i in st..en { out.put_null(i - lo) }
+                st = en
+                continue
+            }
+            let m: u64 = src_hi - src_lo
+            if vals.len() < m {
+                vals = Vec.filled<i64>(m, 0)
+                prefix = Vec.filled<i64>(m, 0)
+                suffix = Vec.filled<i64>(m, 0)
+            }
+            if col.nulls {
+                if vpref.len() < m + 1 { vpref = Vec.filled<u32>(m + 1, 0) }
+                let acc_v: u32 = 0
+                vpref[0] = 0
+                for k in 0..m {
+                    let row: u64 = l.order[src_lo + k].to_u64()
+                    if bit(col.valid, row) {
+                        acc_v += 1
+                        vals[k] = if reals { order_bits(col.vals[row]) } else { col.vals[row] }
+                    } else {
+                        vals[k] = ident
+                    }
+                    vpref[k + 1] = acc_v
                 }
-                while x < from {
-                    let row: u64 = l.order[x].to_u64()
-                    let v: u64 = number.vals[row].to_u64()
-                    often[v] -= 1
-                    if often[v] == 0 { a.drop(col, row, kind) }
-                    x += 1
-                }
+            } else if reals {
+                for k in 0..m { vals[k] = order_bits(col.vals[l.order[src_lo + k].to_u64()]) }
             } else {
-                a = Running {}
-                let mark: u32 = (i - s + 1).to_u32()
-                for (from, to) in p.each() {
-                    for k in from..to {
-                        let row: u64 = l.order[k].to_u64()
-                        let v: u64 = number.vals[row].to_u64()
-                        if often[v] == mark { continue }
-                        often[v] = mark
-                        a.add(col, other, row, kind, shared)
+                for k in 0..m { vals[k] = col.vals[l.order[src_lo + k].to_u64()] }
+            }
+            van_herk_blocks(vals, m, w, most, mut prefix.slice_mut(0, m), mut suffix.slice_mut(0, m))
+            // Compute the interior range `[int_lo, int_hi)` where every row has an unclamped window of exact width `w`.
+            let need_lo: i64 = std.i64.saturating_sub(p_si, a)
+            let need_hi: i64 = std.i64.saturating_sub(p_ei, b)
+            let int_lo: u64 = std.num.min(std.num.max(st.to_i64(), need_lo), en.to_i64()).to_u64()
+            let int_hi: u64 = std.num.min(std.num.max(int_lo.to_i64(), need_hi), en.to_i64()).to_u64()
+            // Leading boundary rows.
+            for i in st..int_lo {
+                van_herk_boundary(p_si, p_ei, src_lo, m, w, a, b, i, lo, most, reals, col.nulls, vals, prefix, suffix, vpref, mut out)
+            }
+            // Branchless interior rows.
+            if int_lo < int_hi {
+                let cnt: u64 = int_hi - int_lo
+                let f0: u64 = (int_lo.to_i64() + a).to_u64() - src_lo
+                van_herk_interior(suffix, prefix, f0, w, cnt, most, reals, mut out.vals.slice_mut(int_lo - lo, int_hi - lo))
+                if col.nulls {
+                    for k in 0..cnt {
+                        if vpref[f0 + k + w] == vpref[f0 + k] { out.put_null(int_lo - lo + k) }
                     }
                 }
             }
-            if a.value(kind, col.typ)? is .Some(v) { out.put(i - lo, v) } else { out.put_null(i - lo) }
+            // Trailing boundary rows.
+            for i in int_hi..en {
+                van_herk_boundary(p_si, p_ei, src_lo, m, w, a, b, i, lo, most, reals, col.nulls, vals, prefix, suffix, vpref, mut out)
+            }
+            st = en
         }
+        s = e
+    }
+    .Some(move out)
+}
+
+@inline
+@overflow(wrap)
+priv fn van_herk_boundary(p_si: i64, p_ei: i64, src_lo: u64, m: u64, w: u64, a: i64, b: i64, i: u64, lo: u64, most: bool, reals: bool, has_nulls: bool, vals: [i64], prefix: [i64], suffix: [i64], vpref: [u32], mut out: Col) {
+    let from: u64 = std.num.min(std.num.max(std.i64.saturating_add(i.to_i64(), a), p_si), p_ei).to_u64()
+    let to: u64 = std.num.min(std.num.max(std.i64.saturating_add(i.to_i64() + 1, b), from.to_i64()), p_ei).to_u64()
+    if from >= to {
+        out.put_null(i - lo)
+        return
+    }
+    let f: u64 = from - src_lo
+    let t: u64 = to - src_lo
+    if has_nulls && vpref[t] == vpref[f] {
+        out.put_null(i - lo)
+        return
+    }
+    let ans: i64 = if f / w != (t - 1) / w {
+        if most { std.num.max(suffix[f], prefix[t - 1]) } else { std.num.min(suffix[f], prefix[t - 1]) }
+    } else if f % w == 0 {
+        prefix[t - 1]
+    } else if t == m || t % w == 0 {
+        suffix[f]
+    } else {
+        let cur: i64 = vals[f]
+        for k in f + 1..t { cur = if most { std.num.max(cur, vals[k]) } else { std.num.min(cur, vals[k]) } }
+        cur
+    }
+    out.vals[i - lo] = if reals { order_bits(ans) } else { ans }
+}
+
+// ---- Incremental distinct window aggregation ----
+
+/// Reference-counted multiset keyed by distinct value id (`1..`), switching between a dense array
+/// and a compact open-addressed hash table so per-partition setup is O(partition_len), never O(global_distinct).
+priv struct RefCounts {
+    priv dense: bool,
+    priv counts: Vec<u32>,
+    priv touched: Vec<u32>,
+    priv keys: Vec<u64>,
+    priv mask: u64,
+}
+
+priv fn RefCounts.new() -> RefCounts {
+    RefCounts { dense: true, counts: [], touched: [], keys: [], mask: 0 }
+}
+
+@overflow(wrap)
+priv fn RefCounts.prepare(mut rc: RefCounts, most: u64, part_len: u64) {
+    if most <= part_len * 4 + 256 {
+        rc.dense = true
+        if rc.counts.len() <= most {
+            let need: u64 = most + 1 - rc.counts.len()
+            for _ in 0..need { rc.counts.push(0) }
+        }
+        rc.touched.clear()
+        return
+    }
+    rc.dense = false
+    let cap: u64 = 16
+    while cap < part_len * 2 + 8 { cap <<= 1 }
+    rc.keys = Vec.filled<u64>(cap, 0)
+    rc.counts = Vec.filled<u32>(cap, 0)
+    rc.mask = cap - 1
+    rc.touched.clear()
+}
+
+priv fn RefCounts.reset_partition(mut rc: RefCounts) {
+    if rc.dense {
+        for v in rc.touched { rc.counts[v.to_u64()] = 0 }
+        rc.touched.clear()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn RefCounts.slot(rc: RefCounts, v: u64) -> u64 {
+    // `v` is 1-based; store `v + 1` as key so 0 is empty.
+    let k: u64 = v + 1
+    let h: u64 = ((k * 0x9e37_79b9_7f4a_7c15) >> 32) & rc.mask
+    while rc.keys[h] != 0 && rc.keys[h] != k { h = (h + 1) & rc.mask }
+    h
+}
+
+@inline
+priv fn RefCounts.get(rc: RefCounts, v: u64) -> u32 {
+    if rc.dense { return rc.counts[v] }
+    let h: u64 = rc.slot(v)
+    if rc.keys[h] == v + 1 { rc.counts[h] } else { 0 }
+}
+
+/// Increments count of `v` and returns the previous count.
+@inline
+priv fn RefCounts.inc(mut rc: RefCounts, v: u64) -> u32 {
+    if rc.dense {
+        let old: u32 = rc.counts[v]
+        if old == 0 { rc.touched.push(v.to_u32()) }
+        rc.counts[v] = old + 1
+        return old
+    }
+    let h: u64 = rc.slot(v)
+    if rc.keys[h] == 0 {
+        rc.keys[h] = v + 1
+        rc.counts[h] = 1
+        return 0
+    }
+    let old: u32 = rc.counts[h]
+    rc.counts[h] = old + 1
+    old
+}
+
+/// Decrements count of `v` and returns the new count.
+@inline
+priv fn RefCounts.dec(mut rc: RefCounts, v: u64) -> u32 {
+    if rc.dense {
+        let next: u32 = rc.counts[v] - 1
+        rc.counts[v] = next
+        return next
+    }
+    let h: u64 = rc.slot(v)
+    let next: u32 = rc.counts[h] - 1
+    rc.counts[h] = next
+    next
+}
+
+/// Drops a value from `Running` for reversible distinct aggregates (exact Count/Sum/Avg and narrow BitXor).
+@inline
+@overflow(wrap)
+priv fn drop_distinct(mut a: Running, col: Col, row: u64, kind: AggKind) {
+    if kind == .BitXor {
+        if !col.has(row) { return }
+        a.count -= 1
+        a.kept = a.kept ^ col.vals[row]
+        return
+    }
+    a.drop(col, row, kind)
+}
+
+/// Moves a sliding interval `[cur_from, cur_to)` to `[new_from, new_to)`, updating `rc` and `a`.
+priv fn slide_distinct_span(l: Lane, col: Col, other: Col, number: Col, kind: AggKind, shared: Vec<parquet.StrTable>, mut cur_from: u64, mut cur_to: u64, new_from: u64, new_to: u64, mut rc: RefCounts, mut a: Running) {
+    // With nothing in common, the places in between are in neither.
+    if new_from >= cur_to || new_to <= cur_from {
+        while cur_from < cur_to {
+            let row: u64 = l.order[cur_from].to_u64()
+            if rc.dec(number.vals[row].to_u64()) == 0 { drop_distinct(mut a, col, row, kind) }
+            cur_from += 1
+        }
+        cur_from = new_from
+        cur_to = new_from
+    }
+    // Perform additions before removals so overlapping segment transitions keep refcounts >= 0.
+    while cur_to < new_to {
+        let row: u64 = l.order[cur_to].to_u64()
+        let v: u64 = number.vals[row].to_u64()
+        if rc.inc(v) == 0 { a.add(col, other, row, kind, shared) }
+        cur_to += 1
+    }
+    while cur_from > new_from {
+        cur_from -= 1
+        let row: u64 = l.order[cur_from].to_u64()
+        let v: u64 = number.vals[row].to_u64()
+        if rc.inc(v) == 0 { a.add(col, other, row, kind, shared) }
+    }
+    while cur_to > new_to {
+        cur_to -= 1
+        let row: u64 = l.order[cur_to].to_u64()
+        let v: u64 = number.vals[row].to_u64()
+        if rc.dec(v) == 0 { drop_distinct(mut a, col, row, kind) }
+    }
+    while cur_from < new_from {
+        let row: u64 = l.order[cur_from].to_u64()
+        let v: u64 = number.vals[row].to_u64()
+        if rc.dec(v) == 0 { drop_distinct(mut a, col, row, kind) }
+        cur_from += 1
+    }
+}
+
+/// Moves a sliding interval while maintaining an active list of currently-present distinct `(id, row)` pairs.
+priv fn slide_active_span(l: Lane, number: Col, mut cur_from: u64, mut cur_to: u64, new_from: u64, new_to: u64, mut rc: RefCounts, mut active: Vec<(u64, u64)>, mut pos: Vec<u32>, use_pos: bool, mut dirty: bool) {
+    if new_from >= cur_to || new_to <= cur_from {
+        while cur_from < cur_to {
+            let v: u64 = number.vals[l.order[cur_from].to_u64()].to_u64()
+            if rc.dec(v) == 0 {
+                remove_active(v, mut active, mut pos, use_pos)
+                dirty = true
+            }
+            cur_from += 1
+        }
+        cur_from = new_from
+        cur_to = new_from
+    }
+    while cur_to < new_to {
+        let row: u64 = l.order[cur_to].to_u64()
+        let v: u64 = number.vals[row].to_u64()
+        if rc.inc(v) == 0 {
+            if use_pos { pos[v] = active.len().to_u32() }
+            active.push((v, row))
+            dirty = true
+        }
+        cur_to += 1
+    }
+    while cur_from > new_from {
+        cur_from -= 1
+        let row: u64 = l.order[cur_from].to_u64()
+        let v: u64 = number.vals[row].to_u64()
+        if rc.inc(v) == 0 {
+            if use_pos { pos[v] = active.len().to_u32() }
+            active.push((v, row))
+            dirty = true
+        }
+    }
+    while cur_to > new_to {
+        cur_to -= 1
+        let row: u64 = l.order[cur_to].to_u64()
+        let v: u64 = number.vals[row].to_u64()
+        if rc.dec(v) == 0 {
+            remove_active(v, mut active, mut pos, use_pos)
+            dirty = true
+        }
+    }
+    while cur_from < new_from {
+        let row: u64 = l.order[cur_from].to_u64()
+        let v: u64 = number.vals[row].to_u64()
+        if rc.dec(v) == 0 {
+            remove_active(v, mut active, mut pos, use_pos)
+            dirty = true
+        }
+        cur_from += 1
+    }
+}
+
+priv fn remove_active(v: u64, mut active: Vec<(u64, u64)>, mut pos: Vec<u32>, use_pos: bool) {
+    let last_idx: u64 = active.len() - 1
+    let idx: u64 = if use_pos {
+        pos[v].to_u64()
+    } else {
+        let found: u64 = last_idx
+        for k in 0..active.len() { if active[k].0 == v { found = k; break } }
+        found
+    }
+    if idx != last_idx {
+        let moved: (u64, u64) = active[last_idx]
+        active[idx] = moved
+        if use_pos { pos[moved.0] = idx.to_u32() }
+    }
+    let _ = active.try_pop()
+}
+
+/// Aggregates of the different values of each frame. `number` tells values apart by numbers from 1 on.
+/// Uses incremental reference-counted multisets for sliding, holed, and suffix frames to avoid O(N * W) rescanning.
+/// Long frames with little in common are [[last_places]].
+priv fn distinct_aggregate(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind: AggKind, col: Col, other: Col, number: Col, slides: bool, exact: bool, shared: Vec<parquet.StrTable>, lo: u64, hi: u64, mut out: Col) fails { Error } {
+    let reversible: bool = (kind is .Count | .Sum | .Avg && (col.typ != .Double || kind == .Count)) || (kind == .BitXor && col.high.len() == 0)
+    let backward_only: bool = !slides && c.hole == .Nothing && c.to is .End && !(c.from is .Own { .. })
+    let s: u64 = lo
+    let rc: RefCounts = RefCounts.new()
+    let active: Vec<(u64, u64)> = []
+    let pos: Vec<u32> = []
+    while s < hi {
+        let e: u64 = l.part_end[s].to_u64()
+        let most: u64 = 0
+        for i in s..e { most = std.num.max(most, number.vals[l.order[i].to_u64()].to_u64()) }
+        if !backward_only && jumps(l, c, near, slides, lo, s, e) {
+            let last: Vec<u32> = Vec.filled<u32>(most + 1, 0)
+            last_places(l, c, near, kind, col, other, number, exact, shared, lo, s, e, mut last, mut out)?
+            s = e
+            continue
+        }
+        rc.prepare(most, e - s)
+        if slides {
+            let a = Running {}
+            let (x, y): (u64, u64) = (s, s)
+            for i in s..e {
+                let p: Parts = parts(l, c, near, lo, i)
+                let (from, to): (u64, u64) = p.first
+                slide_distinct_span(l, col, other, number, kind, shared, mut x, mut y, from, to, mut rc, mut a)
+                if a.value(kind, col.typ)? is .Some(v) { out.put(i - lo, v) } else { out.put_null(i - lo) }
+            }
+        } else if backward_only {
+            // Suffix window `[from, e)` only grows as `i` moves backward from `e - 1` down to `s`.
+            let a = Running {}
+            let seen: u64 = e
+            let t: u64 = 0
+            while t < e - s {
+                let i: u64 = e - 1 - t
+                let (from, _): (u64, u64) = frame(l, c, near, lo, i)
+                while seen > from {
+                    seen -= 1
+                    let row: u64 = l.order[seen].to_u64()
+                    let v: u64 = number.vals[row].to_u64()
+                    if rc.inc(v) == 0 { a.add(col, other, row, kind, shared) }
+                }
+                if a.value(kind, col.typ)? is .Some(v) { out.put(i - lo, v) } else { out.put_null(i - lo) }
+                t += 1
+            }
+        } else if reversible {
+            // Exact reversible aggregate with a hole (`EXCLUDE CURRENT ROW` / `GROUP` / `TIES`):
+            // maintain `[f0, f1)` and `[t0, t1)` incrementally in one shared refcount multiset in O(N) total.
+            let a = Running {}
+            let (f0, f1): (u64, u64) = (s, s)
+            let (t0, t1): (u64, u64) = (s, s)
+            for i in s..e {
+                let p: Parts = parts(l, c, near, lo, i)
+                slide_distinct_span(l, col, other, number, kind, shared, mut f0, mut f1, p.first.0, p.first.1, mut rc, mut a)
+                slide_distinct_span(l, col, other, number, kind, shared, mut t0, mut t1, p.third.0, p.third.1, mut rc, mut a)
+                let res: Running = a
+                if p.second.1 > p.second.0 {
+                    let row: u64 = l.order[p.second.0].to_u64()
+                    let v: u64 = number.vals[row].to_u64()
+                    if rc.get(v) == 0 { res.add(col, other, row, kind, shared) }
+                }
+                if res.value(kind, col.typ)? is .Some(v) { out.put(i - lo, v) } else { out.put_null(i - lo) }
+            }
+        } else {
+            // Non-reversible aggregate (e.g. double SUM/AVG, STDDEV, BIT_AND/OR) over sliding/holed distinct frames:
+            // maintain incremental active distinct set and only recompute when distinct membership changes.
+            active.clear()
+            let use_pos: bool = rc.dense
+            if use_pos && pos.len() <= most {
+                let need: u64 = most + 1 - pos.len()
+                for _ in 0..need { pos.push(0) }
+            }
+            let (f0, f1): (u64, u64) = (s, s)
+            let (t0, t1): (u64, u64) = (s, s)
+            let cached: Running = Running {}
+            let have_cached: bool = false
+            for i in s..e {
+                let p: Parts = parts(l, c, near, lo, i)
+                let dirty: bool = false
+                slide_active_span(l, number, mut f0, mut f1, p.first.0, p.first.1, mut rc, mut active, mut pos, use_pos, mut dirty)
+                slide_active_span(l, number, mut t0, mut t1, p.third.0, p.third.1, mut rc, mut active, mut pos, use_pos, mut dirty)
+                if dirty || !have_cached {
+                    cached = Running {}
+                    for (_, row) in active { cached.add(col, other, row, kind, shared) }
+                    have_cached = true
+                }
+                let res: Running = cached
+                if p.second.1 > p.second.0 {
+                    let row: u64 = l.order[p.second.0].to_u64()
+                    let v: u64 = number.vals[row].to_u64()
+                    if rc.get(v) == 0 { res.add(col, other, row, kind, shared) }
+                }
+                if res.value(kind, col.typ)? is .Some(v) { out.put(i - lo, v) } else { out.put_null(i - lo) }
+            }
+        }
+        rc.reset_partition()
         s = e
     }
 }
