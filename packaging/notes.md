@@ -22,7 +22,7 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 - Casts of JSON arrays to lists of small integer types, and of `TIMESTAMPTZ` and large `UBIGINT` values inside a `VARIANT`.
 - `TIMESTAMPTZ` minus an interval of months and hours at the end of a month.
 - Lists that mix `HUGEINT` with a smaller constant in `coalesce` or `CASE`.
-- Parquet files with several columns of one name, and dates and times in files written by Parquet.Net.
+- Many Parquet files with several columns of one name, and dates and times in files written by Parquet.Net.
 - Negative zero and NaN inside lists, structs and maps of files.
 
 Writes report their outcome correctly when an answer is lost:
@@ -32,5 +32,11 @@ Writes report their outcome correctly when an answer is lost:
 - `CREATE`, `DROP` and `RENAME` say so when the catalog's answer doesn't tell whether the change was made. A server whose engine process is lost during a write answers with SQLSTATE `08007`, outcome unknown.
 
 On a server with `--allow-writes`, abandoned transactions no longer keep others from starting.
+
+Known wrong results that remain, to be fixed in the next version:
+
+- Some Parquet files with several columns of one name. Iceberg tables aren't affected.
+- `ROLLUP`, `CUBE` and `GROUPING SETS` over a key that is a constant, when the same constant is also selected or filtered on.
+- A map with `BIGINT` keys, looked up by a `DOUBLE` beyond 2^53.
 
 Coming from 0.1.1: `COPY`, `CREATE TABLE AS` and `INSERT` could also write rows twice and lose others there, when they stored the result of a window that didn't fit in memory.
