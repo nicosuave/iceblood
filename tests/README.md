@@ -18,6 +18,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 |---|---|
 | [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
 | [syntax](syntax/README.md) | Every form of a query in DuckDB's documentation, and random ones in its own syntax, against DuckDB |
+| [logic](logic/README.md) | DuckDB's own test suite, fetched at a pinned version, and other sqllogictest files |
 | [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
 | [match](match/README.md) | Random row patterns (`MATCH_RECOGNIZE`) against a plain matcher and DuckDB 2.1, and times |
 | [functions](functions/README.md) | Every SQL function with random arguments, answers and errors, against DuckDB |

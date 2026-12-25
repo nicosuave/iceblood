@@ -338,7 +338,7 @@ Two mechanisms enforce `--memory`:
 | Sort | Runs are clustered by the first sort key and merged by key range | [sort_runs.blood](../pkg/exec/sort_runs.blood) |
 | Scan | Fewer units are admitted | [sched.blood](../pkg/scan/sched.blood) |
 
-Spilled rows are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
+Spilled rows are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). Text that goes to a file is compressed with LZ4 where it shrinks ([packed_texts.blood](../pkg/exec/packed_texts.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
 
 ## Writes and commits
 
@@ -472,6 +472,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/results` | Query result to Arrow record-batch conversion |
 | `pkg/desk` | Results that the engine keeps for the notebook's window: blocks of rows as Arrow, arrangements, queries, copies |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
+| `pkg/zstd` | Zstandard decompression of Parquet pages, adapted from Blood's `std.compress.zstd` |
 | `pkg/client` | Parallel HTTP Arrow stream client |
 | `pkg/adbc` | Native C-ABI ADBC driver shared library |
 | `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |

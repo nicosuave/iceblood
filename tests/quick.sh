@@ -14,6 +14,7 @@ sql-compare/words.py
 sql-compare/fuzz.py 1 600
 security/places.py
 shell/check.py
+logic/selftest.py
 notebook/check.py
 python/check.py
 security/files.py
