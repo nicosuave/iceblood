@@ -1,0 +1,110 @@
+/// Sends requests at the rate a store lets through, once it limits them.
+///
+/// A limit in requests a second is not met by fewer connections: a refusal takes only a round trip, so even a few of them ask far
+/// more often than the limit allows, and each refusal lengthens a pause. So when a good share of requests is refused, the pool
+/// counts what is answered and sends that much, from one bucket of tokens for all its loops. While only some are refused, as a busy
+/// store does without a limit, nothing is paced: a query then loses more by waiting than by asking again.
+///
+/// The idea is Polars' (PR 30102), which paces from the first refusal on.
+namespace objstore
+
+/// One request, in the tokens of [[Pacer]].
+priv const TOKEN: u64 = 1_000
+/// Answers are counted for this long before they say something about the rate.
+priv const PACE_NS: u64 = 100_000_000
+/// A count that went on for longer than this had pauses in it and says nothing.
+priv const STALE_NS: u64 = 400_000_000
+/// Refusals within `PACE_NS` that can mean a limit, if they are also at least one in `LIMIT_SHARE` answers.
+priv const LIMIT_REFUSALS: u64 = 8
+priv const LIMIT_SHARE: u64 = 5
+/// The least rate, 10 requests a second, so that a store which refuses everything is still asked.
+priv const LEAST_RATE: u64 = 10 * TOKEN
+
+@derive(Copy, Eq, Show)
+priv struct Pacer {
+    /// Tokens a second, or 0 while nothing is paced.
+    priv rate: u64 = 0,
+    /// The rate at the last cut. Twice as much without refusals means that the limit is gone.
+    priv limit: u64 = 0,
+    priv tokens: u64 = 0,
+    priv filled_ns: u64 = 0,
+    /// When counting began, or 0, and the answers since.
+    priv since_ns: u64 = 0,
+    priv answered: u64 = 0,
+    priv refused: u64 = 0,
+}
+
+/// Counts answers. They cost nothing until the first refusal, since only then does a count begin.
+priv fn pace_tally(mut p: Pacer, now: u64, answered: u64, refused: u64) {
+    if p.rate == 0 && p.since_ns == 0 && refused == 0 { return }
+    if p.since_ns == 0 { p.since_ns = now }
+    p.answered += answered
+    p.refused += refused
+    let took: u64 = std.u64.saturating_sub(now, p.since_ns)
+    if took < PACE_NS { return }
+    if took < STALE_NS || p.rate > 0 { pace_judge(mut p, now, took) }
+    p.since_ns = if p.rate > 0 { now } else { 0 }
+    p.answered = 0
+    p.refused = 0
+}
+
+priv fn pace_judge(mut p: Pacer, now: u64, took: u64) {
+    let through: u64 = p.answered * TOKEN * 1_000_000 / (took / 1_000)
+    let all: u64 = p.answered + p.refused
+    if p.rate == 0 {
+        if p.refused < LIMIT_REFUSALS || p.refused * LIMIT_SHARE < all { return }
+        p.rate = std.num.max(through, LEAST_RATE)
+        p.limit = p.rate
+        p.tokens = 0
+        p.filled_ns = now
+    } else if p.refused * 10 > all {
+        // What got through is the limit, unless the queries asked for less.
+        p.rate = std.num.max(std.num.min(std.num.max(through, p.rate * 7 / 10), p.rate * 19 / 20), LEAST_RATE)
+        p.limit = p.rate
+    } else if p.refused == 0 {
+        p.rate += p.rate / 10
+        if p.rate > p.limit * 2 { p.rate = 0 }
+    }
+}
+
+/// Takes a token for each of up to `want` requests. Returns how many there were.
+priv fn pace_take(mut p: Pacer, now: u64, want: u64) -> u64 {
+    if p.rate == 0 { return want }
+    // At most a twentieth of a second's worth is saved up.
+    let most: u64 = std.num.max(p.rate / 20, TOKEN)
+    let passed: u64 = std.num.min(std.u64.saturating_sub(now, p.filled_ns), 1_000_000_000)
+    let more: u64 = passed * p.rate / 1_000_000_000
+    if more > 0 {
+        p.tokens = std.num.min(p.tokens + more, most)
+        p.filled_ns = now
+    }
+    let n: u64 = std.num.min(p.tokens / TOKEN, want)
+    p.tokens -= n * TOKEN
+    n
+}
+
+/// How many requests `l` may send now, and how long until there is a token for another, or 0 if nothing is paced.
+priv fn tokens_for(l: Loop, now: u64) -> (u64, u64) {
+    let want: u64 = std.num.min(std.u64.saturating_sub(l.window, l.busy), l.queue.len() - l.queue_at + l.later.len() - l.later_at)
+    if !l.paced || want == 0 { return (std.u64.MAX, 0) }
+    Shared.with_mutex<Board, (u64, u64)>(l.board, |mut b: Board| -> (u64, u64) {
+        let n: u64 = pace_take(mut b.pacer, now, want)
+        if b.pacer.rate == 0 { (std.u64.MAX, 0) } else { (n, (TOKEN - b.pacer.tokens % TOKEN) * 1_000_000_000 / b.pacer.rate) }
+    })
+}
+
+/// Gives back the tokens that no request used.
+priv fn return_tokens(l: Loop, n: u64) {
+    if n == 0 { return }
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| { b.pacer.tokens += n * TOKEN })
+}
+
+/// Tells the pool that a read was refused.
+priv fn note_refusal(mut l: Loop, now: u64) {
+    let answered: u64 = l.answered
+    l.answered = 0
+    l.paced = Shared.with_mutex<Board, bool>(l.board, |mut b: Board| -> bool {
+        pace_tally(mut b.pacer, now, answered, 1)
+        b.pacer.rate > 0
+    })
+}

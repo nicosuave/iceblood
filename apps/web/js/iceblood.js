@@ -16,6 +16,7 @@ export class Session {
   #host
   #exports
   #run
+  #ask
   #handle
   #last = Promise.resolve()
 
@@ -33,9 +34,31 @@ export class Session {
     s.#host.memory = instance.exports.memory
     instance.exports.__wasm_call_ctors?.()
     s.#run = suspend ? WebAssembly.promising(instance.exports.web_run) : instance.exports.web_run
+    s.#ask = suspend ? WebAssembly.promising(instance.exports.web_ask) : instance.exports.web_ask
     s.#handle = s.#lend(folder, (at, n) => s.#exports.web_session(memory * MB, cache * MB, connections, at, n))
     if (!s.#handle) throw new QueryError(s.#host.answer.error)
     return s
+  }
+
+  /** Has the session answer a notebook's window: `say` gets its messages, each a Uint8Array. */
+  attend(say) {
+    this.#host.say = say
+    this.#exports.web_greet()
+  }
+
+  /** Answers a question of the window, which is JSON. */
+  ask(json) {
+    const turn = this.#last.then(async () => {
+      let failed
+      try {
+        failed = await this.#lend(json, (at, n) => this.#ask(this.#handle, at, n))
+      } catch (e) {
+        throw new Error(`iceblood stopped: ${this.#trap() || e.message}`, { cause: e })
+      }
+      if (failed) throw new Error('the session is closed')
+    })
+    this.#last = turn.catch(() => {})
+    return turn
   }
 
   /** Makes a Blob, an ArrayBuffer or a typed array readable in SQL under the URL that this returns. */

@@ -278,6 +278,7 @@ Every worker that issues requests owns a non-blocking event loop with its own so
 |---|---|---|---|
 | Block cache ([cache.blood](../pkg/objstore/cache.blood)) | Byte ranges as fetched | Segmented LRU: ranges read once are evicted first | 25% of RAM, shared with pages |
 | Page cache ([pages.blood](../pkg/pages/pages.blood)) | Decompressed Parquet pages, admitted on the second decompression | Frequency-based (TinyLFU) | Within the block cache's budget |
+| Shared pages ([shared_pages.blood](../pkg/objstore/shared_pages.blood)) | Pages of 64 KiB and more that the page cache of a server's engine admitted, in shared memory | No replacement while in use; evicted before byte ranges and after 60 s without a read | Within the block cache's budget |
 | Metadata | Table metadata, manifests, footers, equality-delete sets | See [Table metadata](#table-metadata) | On |
 | Disk cache ([disk.blood](../pkg/objstore/disk.blood)) | Byte ranges, checksummed | Ranges read once are evicted first; bypassed while the store is faster | Off |
 
@@ -386,7 +387,7 @@ flowchart LR
 - **Routing**: The front process prefers the idle engine with the largest cache share, then the one used most recently. Spare engines exit after 60 s idle.
 - **Shares**: With each query the front process grants its engine a part of `--cache-memory` and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)).
 - **Connections**: One poller waits on all idle connections, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)).
-- **Shared cache**: On Linux, engines share fetched blocks through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)).
+- **Shared cache**: On Linux, engines share fetched blocks and large decompressed pages through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).
 - **Results**: Arrow record batches over one or several HTTP streams ([pkg/results](../pkg/results), [HTTP protocol](protocol.md)). The [ADBC driver](server.md) is built on the same client.
 
@@ -412,7 +413,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `python` | Python package: runs `iceblood pipe` as a subprocess and reads Arrow from it ([protocol](pipe.md)) |
 | `pkg/shell` | Interactive shell: line editor, completion, dot commands, and output formats |
 | `apps/web` | WebAssembly module and its JavaScript host for browsers (see [WebAssembly](webassembly.md)) |
-| `apps/notebook`, `pkg/notebook` | The notebook's window; its file format, text editing, and the messages between window and engine |
+| `apps/notebook`, `pkg/notebook` | The notebook's window, also for browsers (`web/`); its file format, text editing, and the messages between window and engine |
 
 ### SQL and execution
 
