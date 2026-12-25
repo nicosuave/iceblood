@@ -6,7 +6,7 @@ The example is [pkg/listing](../pkg/listing/listing.blood), a complete format in
 
 ## Quick start
 
-These steps add a format `mine`, which starts as a copy of the example. Install Blood and fetch the dependencies as in [Getting started](getting-started.md) first.
+These steps add a format `mine`, which starts as a copy of the example. Install Blood and fetch the dependencies as in [Getting started](getting-started.md) first. [Writing Blood](writing-blood.md) covers the language's pitfalls.
 
 **1. Copy the example**
 
@@ -118,7 +118,7 @@ The table model that all formats share is [pkg/tabular](../pkg/tabular/table.blo
 |---|---|
 | Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
 | Values and schemas | `tabular.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
-| Contract | `scan.SourceCall`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `Cell`, `ScanError` |
+| Contract | `scan.SourceCall`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `Cell`, `ScanError` |
 
 `pkg/iceberg`, which reads Iceberg's own metadata, isn't needed for another format.
 
@@ -146,7 +146,7 @@ pub fn browse(at: scan.SourceCall, schemas: Vec<Vec<str>>, pool: objstore.Pool) 
 
 | Function | Called | Returns |
 |---|---|---|
-| `locate` | For every statement that names an attached table | The call that opens each table, or `.None` if it can't exist. `["sales", "orders"]` is table `orders` of schema `sales`; `[]` is the place itself. No requests: a missing table shows when `open` gets a 404 for the URL of the call, or finds no local file there, which the engine reports as `there is no table lake.sales.orders` |
+| `locate` | For every statement that names an attached table | The call that opens each table, or `.None` if it can't exist. `["sales", "orders"]` is table `orders` of schema `sales`; `[]` is the place itself. No requests: whether the table exists shows in `open`, see [Missing tables](#missing-tables) |
 | `browse` | For `SHOW`, `information_schema`, and other lists, and to tell whether a place is itself a table when that decides what a name means | The schemas and tables right in each schema. `[]` asks for the top-level schemas, or `alone: true` if the place is one table |
 
 ### Directory layouts
@@ -166,6 +166,10 @@ pub fn browse(at: scan.SourceCall, schemas: Vec<Vec<str>>, pool: objstore.Pool) 
 - **Hidden names**: Names that start with `.` or `_` are left out of lists, but can be queried.
 - **Tables as files**: `locate_in_folder(at, paths, ".json")` appends an extension. `pkg/listing` does this.
 
+### Missing tables
+
+`open` fails with `scan.no_table(call.url)` if there is no table at the URL of a call. The engine reports it as `there is no table lake.sales.orders`. If the URL is a file, the error of `pool.read_all` for it does the same and can be passed on. If it is a directory, the source has to check: a directory that doesn't exist in an object store is an empty list, not an error. Any other error is reported as it is.
+
 ### Options and versions
 
 Options of `ATTACH` other than `TYPE`, `READ_ONLY`, `READ_WRITE`, `DEFAULT_SCHEMA`, and `SECRET` are passed on in `SourceCall.options` of every table, with names in lowercase. `AT` arrives the same way, and replaces any version given in `ATTACH`:
@@ -176,7 +180,7 @@ Options of `ATTACH` other than `TYPE`, `READ_ONLY`, `READ_WRITE`, `DEFAULT_SCHEM
 | `AT (TIMESTAMP => ...)` | `("timestamp", "2026-01-31 12:00:00.123")`, in UTC |
 | `AT (BRANCH => 'dev')`, `AT (TAG => 'v1')` | `("branch", "dev")`, `("tag", "v1")` |
 
-`read_x(url, version => 3)` gives the same option. Since a source refuses options it doesn't know, a format without versions fails instead of returning the current one.
+`tabular.parse_text(text, .Timestamp)` gives the microseconds of `timestamp`. The version to read is the last one committed at or before it, as for Iceberg tables. `read_x(url, version => 3)` gives the same option. Since a source refuses options it doesn't know, a format without versions fails instead of returning the current one.
 
 ### Catalog services
 
@@ -263,6 +267,24 @@ Pass every URL of a round trip in one call. Requests in one call run concurrentl
 - **Matching**: By name. Field IDs in `fields` are ignored, but have to be there.
 - **Access**: `cell.field(i)`, `int()`, `text()`, and `is_null()`. A field of a null struct is null.
 - **Memory**: All rows are materialized. For metadata too large for that, or to push predicates down, call `scan.run` with a `Sink`, the scan that queries use.
+
+## Formats with a transaction log
+
+For a format that keeps checkpoints and a log of commits in a directory such as `_log/`, instead of one document:
+
+| Step | Phase | With |
+|---|---|---|
+| Find the last checkpoint and the commits after it | `open` | `pool.read_and_list` for the pointer to the checkpoint and the log directory of all calls in one round trip, `pool.list(dir, after)` for a long log |
+| Resolve `version` or `timestamp` | `open` | The names in the log directory, and commit times. Pin the version in the state |
+| No commits and no checkpoint | `open` | `scan.no_table(call.url)` |
+| Protocol and table features | `open` | A `ScanError.Table` with `tabular.Error.Unsupported` for each feature that changes how data is read and that the source doesn't implement |
+| Schema | `open` | [Iceberg's JSON](https://iceberg.apache.org/spec/#appendix-c-json-serialization) for `tabular.parse_fields`. Physical column names go into `aliases` |
+| Commits after the checkpoint | `open`, as they may change the schema | `pool.read_frozen`, all in one call. Keep the parsed actions in the state for `list` |
+| Checkpoints in Parquet, with all their parts | `list` | `scan.read_rows` with a schema of only the fields needed |
+| Replay | `list` | The last action wins for each pair of data file and deletion vector. Emit one entry per live file |
+| Partition values as text | `list` | `tabular.parse_text`, with `Null` for a missing or null value |
+| Statistics | `list` | `Demand.columns` and `Demand.allows` first, then [the rules above](#statistics) |
+| Deletion vectors without length and checksum, or in another text encoding than base64 | `list` | `tabular.framed_vector` on the decoded bytes, then `std.enc.base64_str` for `scan.inline_vector` |
 
 ## Guarantees
 
