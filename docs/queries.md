@@ -389,8 +389,8 @@ Without `ORDER BY`, the order of rows is undefined and changes between runs, sin
 
 ## Text, time zones, and collations
 
-- **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
-- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values.
+- **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`, `[!a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
+- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, and `NFC` treats composed and decomposed characters as equal, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values.
 - **Time zones**: `ts AT TIME ZONE 'Europe/Berlin'` converts a local `TIMESTAMP` in that zone to a `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local time. Zones are IANA names or offsets such as `GMT+3`, and can come from a column.
 - **Literals**: `TIMESTAMP` and `DATE` ignore a zone in the text; `TIMESTAMPTZ '2026-09-21 00:00:00 America/Los_Angeles'` applies it.
 
@@ -486,7 +486,7 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 
 ## Other syntax
 
-- **Operators**: `x > ANY (SELECT ...)`, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
+- **Operators**: `x > ANY (SELECT ...)`, `name ~ ANY(['^a', 'b$'])` and `!~* ALL(list)` with a list of patterns, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
 - **Method calls**: `name.upper().length()` is `length(upper(name))`.
 - **Shorthand**: aliases in front (`total: sum(x)`), a comma after the last list item, `1_000_000`, `INTEGER '5'`, `FROM VALUES (1), (2) AS t(x)`, `TABLE t`, and columns by position (`SELECT #2, #1 FROM t`).
 - **Implicit casts**: numbers, `VARCHAR`, and `JSON` in boolean context; `VARCHAR` to the type of the other operand in `=`, `<>`, `IN`, `IS DISTINCT FROM`, and equi-joins (`ON a.code = b.id`).

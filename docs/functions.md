@@ -1,6 +1,6 @@
 # Differences from DuckDB
 
-iceblood implements all 571 functions of DuckDB 2.0.1. The [function index](functions-list.md) links to the signature and examples of each. This page lists what behaves differently. Return values, `NULL` propagation, and error behavior are verified against DuckDB using randomized differential tests in [tests/functions](../tests/functions).
+iceblood implements all 572 functions of DuckDB 2.0.1. The [function index](functions-list.md) links to the signature and examples of each. This page lists what behaves differently. Return values, `NULL` propagation, and error behavior are verified against DuckDB using randomized differential tests in [tests/functions](../tests/functions).
 
 ## Intentional differences from DuckDB
 
