@@ -108,7 +108,8 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | `BIGNUM` | No | Error | Error |
 
 Notes:
-- **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit.
+- **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit. In arithmetic, a text literal takes the type of the number beside it: `x + '12'` stays a `SMALLINT` for a `SMALLINT` `x`, but is a `DOUBLE` if the literal has a fraction or doesn't fit.
+- **JSON in comparisons**: `JSON` compared with a number, a truth value, or a date or time is cast to the other type (`DOUBLE` for a `DECIMAL`), so `'5'::JSON < 300` holds. A value that can't be cast raises an error. `GREATEST` and `LEAST` compare as `JSON`.
 - **Overflow**: Results outside the range of their type raise an error.
 - **Parquet integers**: Parquet files keep `TINYINT` through `UBIGINT` column types when read.
 - **Time zone**: The session time zone is UTC unless `SET TimeZone = 'Europe/Berlin'` changes it. It determines how `TIMESTAMPTZ` values are displayed and read, their parts, casts to and from types without a zone, and the length of days in interval arithmetic. The rules of all zones (IANA database 2026f) are built in.
