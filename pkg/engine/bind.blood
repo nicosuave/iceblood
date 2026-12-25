@@ -41,12 +41,15 @@ pub struct ViewInfo {
     pub space: Vec<str>,
     /// The catalog that the view is in if it isn't the current one, which names with a namespace are in, too.
     pub catalog: Vec<str> = [],
+    /// The attached directories, which names in it can start with.
+    priv others: Vec<str> = [],
 }
 
 /// What comes before `path`, a name in the view's query.
 fn ViewInfo.front(v: ViewInfo, path: Vec<str>) -> Vec<str> {
     if is_place(path) { return [] }
     if path.len() == 1 { return v.space.clone() }
+    if v.others.any(|n: str| -> bool { std.text.eq_ignore_ascii_case(path[0], n) }) { return [] }
     if v.catalog.len() > 0 && path.len() > 2 && std.text.eq_ignore_ascii_case(path[0], v.catalog[0]) { return [] }
     v.catalog.clone()
 }
@@ -83,6 +86,8 @@ priv struct Scope {
     priv ctes: Vec<CteName>,
     /// Whether a SELECT is bound in it.
     priv select: bool = false,
+    /// How many SELECTs around it are passed over by names that aren't found up to here: see [[sql.Query.aside]].
+    priv aside: u64 = 0,
 }
 
 priv struct CteName {
@@ -106,8 +111,20 @@ priv struct SharedQuery {
 priv struct Output {
     priv id: u64,
     priv name: str,
-    /// What else ORDER BY of a set operation can call it: the columns that its queries read it from, and their names for it.
-    priv paths: Vec<Vec<str>> = [],
+    /// What else ORDER BY of a set operation can call it.
+    priv known: Vec<KnownAs> = [],
+}
+
+/// What one of the queries of a set operation has for an output: its name, or the path of the column that it reads.
+@derive(Eq)
+priv struct KnownAs {
+    priv path: Vec<str>,
+    priv name: bool,
+    /// Whether it is a field of a struct, which isn't found by its own name alone.
+    priv field: bool = false,
+    /// Where the query is among them: names count from the left, and columns first in the queries that are no set operation, as
+    /// DuckDB goes through them.
+    priv query: u64 = 0,
 }
 
 /// A subquery that waits to be joined to the plan its expression is computed over.
@@ -128,6 +145,8 @@ priv struct Calls {
     priv ranks: Vec<exec.WindowCall> = [],
     /// Whether the rows have an order, that of the only query in `FROM`.
     priv ordered: bool = false,
+    /// Whether an expression names a column of `FROM`, also where the bound one doesn't read it: `b = NULL` is `NULL`.
+    priv named: bool = false,
     /// Calls that put a group's values together.
     priv gathers: Vec<GatherCall> = [],
     /// `grouping(k)` columns with their arguments.
@@ -147,6 +166,11 @@ priv struct Calls {
     /// Items of the select list that are grouping expressions, and those as bound. A subquery bound
     /// again would be another one.
     priv grouped: Vec<(u64, exec.Ex)>,
+    /// Grouping expressions with a subquery, and all of grouping sets, as [[sql.unplaced]] has them, and those as bound.
+    priv asking: Vec<(sql.Expr, exec.Ex)> = [],
+    /// Constants among the keys of grouping sets, each as the column that stands for it. A subtotal makes that NULL, but not
+    /// an equal constant that isn't a key.
+    priv fixed: Vec<(u64, exec.Ex)> = [],
     /// The first of [[Binder.params]] that the grouping expressions read, if there are any.
     priv keyed_from: Option<u64> = .None,
     /// What `GROUP BY` groups by, and whether HAVING is being bound.
@@ -277,7 +301,7 @@ priv fn bind_query(mut b: Binder, q: sql.Query) -> (Plan, Vec<Output>) fails { e
     if q.zone.len() > 0 { b.zone = q.zone.clone() }
     if q.arrows { b.arrows = true }
     if q.collation.len() > 0 { b.dress = dress_of(q.collation)? }
-    b.scopes.push(empty_scope())
+    b.scopes.push(Scope { aside: q.aside, ..empty_scope() })
     bind_with(mut b, read_with(q))?
     let (plan, output) = bind_body(mut b, q.body, q.order)?
     plan = limited(mut b, plan, q)?
@@ -503,14 +527,15 @@ priv fn bind_body(mut b: Binder, body: sql.Body, order: Vec<sql.OrderItem>) -> (
             }
             let (l, lo) = bind_body(mut b, left, [])?
             let (r, ro) = bind_body(mut b, right, [])?
+            let late: bool = is_set(left) && !is_set(right)
             if named {
                 let names: Vec<str> = both_names(lo, ro)?
                 let (x, xo) = in_order(mut b, l, lo, names, ro)
                 let (y, yo) = in_order(mut b, r, ro, names, lo)
-                let (p, out) = bind_set(mut b, op, all, x, xo, y, yo)?
+                let (p, out) = bind_set(mut b, op, all, x, xo, y, yo, late)?
                 return order_outputs(mut b, p, out, by)?
             }
-            let (p, out) = bind_set(mut b, op, all, l, lo, r, ro)?
+            let (p, out) = bind_set(mut b, op, all, l, lo, r, ro, late)?
             order_outputs(mut b, p, out, by)?
         }
     }
@@ -552,7 +577,7 @@ priv fn bind_unions(mut b: Binder, body: sql.Body) -> (Plan, Vec<Output>) fails 
     }
     let (p, out): (Plan, Vec<Output>) = bound[0].clone()
     for i in 1..bound.len() {
-        let (made, columns) = bind_set(mut b, .Union, sides[i].1, p, out, bound[i].0, bound[i].1)?
+        let (made, columns) = bind_set(mut b, .Union, sides[i].1, p, out, bound[i].0, bound[i].1, (i > 1 || is_set(sides[0].0)) && !is_set(sides[i].0))?
         p = move made
         out = move columns
     }
@@ -637,7 +662,41 @@ priv fn lay_rows(mut b: Binder, move bound: Vec<Vec<exec.Ex>>) -> (Plan, Vec<Out
     (Plan.Project { input: Plan.Rows { ids: move ids, rows: move rows }, items: move made }, move out)
 }
 
-priv fn bind_set(mut b: Binder, op: sql.SetOp, all: bool, l: Plan, lo: Vec<Output>, r: Plan, ro: Vec<Output>) -> (Plan, Vec<Output>) fails { exec.Error } {
+/// `late` is set where the left side is itself a set operation and the right one isn't: see [[KnownAs.query]].
+priv fn bind_set(mut b: Binder, op: sql.SetOp, all: bool, l: Plan, lo: Vec<Output>, r: Plan, ro: Vec<Output>, late: bool) -> (Plan, Vec<Output>) fails { exec.Error } {
+    let (plan, out) = rows_of_set(mut b, op, all, l, lo, r, ro)?
+    let (left, right): (u64, u64) = (queries_known(lo), queries_known(ro))
+    for i in 0..out.len() {
+        let known: Vec<KnownAs> = [KnownAs { query: if late && !k.name { k.query + right } else { k.query }, ..k.clone() } for k in lo[i].known]
+        let more: Vec<KnownAs> = if ro[i].name.len() > 0 { [KnownAs { path: [ro[i].name.clone()], name: true, query: left }] } else { [] }
+        for k in ro[i].known { more.push(KnownAs { query: if late && !k.name { k.query } else { k.query + left }, ..k.clone() }) }
+        for k in more {
+            let at: Option<u64> = .None
+            for j in 0..known.len() { if known[j].name == k.name && known[j].field == k.field && known[j].path.len() == k.path.len() && ends_so(known[j].path, k.path) { at = .Some(j) } }
+            if at is .Some(j) { known[j].query = std.num.min(known[j].query, k.query) } else { known.push(k.clone()) }
+        }
+        out[i].known = move known
+    }
+    (move plan, move out)
+}
+
+/// How many queries [[Output.known]] of `out` counts.
+priv fn queries_known(out: Vec<Output>) -> u64 {
+    let n: u64 = 1
+    for o in out { for k in o.known { n = std.num.max(n, k.query + 1) } }
+    n
+}
+
+/// Whether `body` is a set operation, also in parentheses.
+priv fn is_set(body: sql.Body) -> bool {
+    match body {
+        .Set { .. } => true,
+        .Nested { query } => is_set(query.body),
+        _ => false,
+    }
+}
+
+priv fn rows_of_set(mut b: Binder, op: sql.SetOp, all: bool, l: Plan, lo: Vec<Output>, r: Plan, ro: Vec<Output>) -> (Plan, Vec<Output>) fails { exec.Error } {
     if lo.len() != ro.len() { fail wrong("both sides of a $op need the same number of columns") }
     if op != .Union && lo.any(|o: Output| -> bool { compares_text(b, b.columns[o.id].typ) }) || op != .Union && ro.any(|o: Output| -> bool { compares_text(b, b.columns[o.id].typ) }) {
         let ((p, po), (q, qo)) = as_one_type(mut b, "$op", l, lo, r, ro)?
@@ -670,7 +729,7 @@ priv fn bind_set(mut b: Binder, op: sql.SetOp, all: bool, l: Plan, lo: Vec<Outpu
         // The rows of both sides are a table's only if both have the same column of it.
         if base_of(b, lo[i].id) is .Some(at) && base_of(b, ro[i].id) == .Some(at) { passed_on(mut b, lo[i].id, id) }
         ids.push(id)
-        out.push(Output { id: id, name: move name, paths: paths_of_both(lo[i], ro[i]) })
+        out.push(Output { id: id, name: move name })
     }
     let left_ids: Vec<u64> = []
     for (id, _) in li { left_ids.push(id) }
@@ -698,7 +757,7 @@ priv fn distinct(mut b: Binder, p: Plan, out: Vec<Output>) -> (Plan, Vec<Output>
         let id: u64 = new_column(mut b, o.name, x.typ)
         passed_on(mut b, o.id, id)
         if differs_within(b, x.typ) { agg.keys.push((shown_group(mut b, mut agg, id, x), key_of(b, x))) } else { agg.keys.push((id, key_of(b, x))) }
-        named.push(Output { id: id, name: o.name.clone(), paths: o.paths.clone() })
+        named.push(Output { id: id, name: o.name.clone(), known: o.known.clone() })
     }
     (Plan.Aggregate { input: p.clone(), agg: move agg }, move named)
 }
@@ -757,15 +816,23 @@ priv fn output_like(body: sql.Body, o: sql.OrderItem) -> Option<u64> {
     }
 }
 
-/// The output that `path` names by one of [[Output.paths]], unless it is the name of one.
+/// The output that `path` names by one of [[Output.known]], unless it is the name of one. A name alone means, as in DuckDB,
+/// what the first query calls so that calls anything so, and only then a column of that name that a query reads.
 priv fn output_read(out: Vec<Output>, path: Vec<str>, at: u64) -> Option<u64> fails { exec.Error } {
-    if path.len() == 1 && out.any(|o: Output| -> bool { same_name(o.name, path[0]) }) { return .None }
-    let found: Option<u64> = .None
+    let alone: bool = path.len() == 1
+    if alone && out.any(|o: Output| -> bool { same_name(o.name, path[0]) }) { return .None }
+    let found: Option<(u64, KnownAs)> = .None
     for i in 0..out.len() {
-        if !out[i].paths.any(|p: Vec<str>| -> bool { ends_so(p, path) }) { continue }
-        if found is .None { found = .Some(i) } else if path.len() > 1 { fail at_error(at, "${path_text(path)} is read for several columns of the set operation") }
+        for k in out[i].known {
+            if !ends_so(k.path, path) || alone && k.field { continue }
+            if found is .Some((other, f)) {
+                if !alone && other != i { fail at_error(at, "${path_text(path)} is read for several columns of the set operation") }
+                if !(k.name && !f.name || k.name == f.name && k.query < f.query) { continue }
+            }
+            found = .Some((i, k.clone()))
+        }
     }
-    found
+    if found is .Some((i, _)) { .Some(i) } else { .None }
 }
 
 /// Whether the last names of `whole` are `path`.
@@ -775,17 +842,8 @@ priv fn ends_so(whole: Vec<str>, path: Vec<str>) -> bool {
     true
 }
 
-/// [[Output.paths]] of the output that is `l` in one query of a set operation and `r` in the other.
-priv fn paths_of_both(l: Output, r: Output) -> Vec<Vec<str>> {
-    let out: Vec<Vec<str>> = l.paths.clone()
-    let more: Vec<Vec<str>> = r.paths.clone()
-    if r.name.len() > 0 { more.push([r.name.clone()]) }
-    for p in more { if !out.any(|q: Vec<str>| -> bool { q.len() == p.len() && ends_so(q, p) }) { out.push(p.clone()) } }
-    out
-}
-
 /// The column that each item of a select list reads as it is, with its table.
-priv fn paths_read(b: Binder, items: Vec<sql.SelectItem>) -> Vec<Vec<Vec<str>>> {
+priv fn paths_read(b: Binder, items: Vec<sql.SelectItem>) -> Vec<Vec<KnownAs>> {
     let columns: Vec<ScopeColumn> = b.scopes[b.scopes.len() - 1].columns.clone()
     // What `expand_stars` wrote names a column by its id, and there can be thousands.
     let places: Map<str, u64> = Map.new()
@@ -795,7 +853,7 @@ priv fn paths_read(b: Binder, items: Vec<sql.SelectItem>) -> Vec<Vec<Vec<str>>> 
             if !places.contains(name) { places.insert(name, k) }
         }
     }
-    let out: Vec<Vec<Vec<str>>> = []
+    let out: Vec<Vec<KnownAs>> = []
     for i in items {
         let .Column { path, .. } = i.expr else {
             out.push([])
@@ -813,15 +871,30 @@ priv fn paths_read(b: Binder, items: Vec<sql.SelectItem>) -> Vec<Vec<Vec<str>>> 
             }
         }
         let .Some(k) = place else {
-            out.push([])
+            out.push(field_read(b.scopes[b.scopes.len() - 1], path))
             continue
         }
         let whole: Vec<str> = columns[k].place.clone()
         if columns[k].table.len() > 0 { whole.push(columns[k].table.clone()) }
         whole.push(columns[k].name.clone())
-        out.push([move whole])
+        out.push([KnownAs { path: move whole, name: false }])
     }
     out
+}
+
+/// The same for a field of a struct.
+priv fn field_read(s: Scope, path: Vec<str>) -> Vec<KnownAs> {
+    for k in 1..std.num.min(path.len(), 3) {
+        let id: u64 = whole_column(s, path[0..k]) ?? continue
+        for c in s.columns {
+            if c.id != id { continue }
+            let whole: Vec<str> = c.place.clone()
+            if c.table.len() > 0 { whole.push(c.table.clone()) }
+            whole.append_cloned(path[k - 1..].to_vec())
+            return [KnownAs { path: move whole, name: false, field: true }]
+        }
+    }
+    []
 }
 
 /// Sorts a query whose own columns are all there is to sort by.
@@ -829,7 +902,8 @@ priv fn order_outputs(mut b: Binder, p: Plan, out: Vec<Output>, by: Vec<sql.Orde
     if by.len() == 0 { return (p.clone(), out.clone()) }
     let order: Vec<sql.OrderItem> = numbered_order(by, out.len())
     let s: Scope = empty_scope()
-    for o in out { s.columns.push(ScopeColumn { table: "", name: o.name.clone(), id: o.id, merged: false }) }
+    // The first of several with one name is the one meant.
+    for o in out { if !s.columns.any(|c: ScopeColumn| -> bool { same_name(c.name, o.name) }) { s.columns.push(ScopeColumn { table: "", name: o.name.clone(), id: o.id, merged: false }) } }
     b.scopes.push(move s)
     b.calls.push(new_calls("the ORDER BY of a set operation"))
     let outside: Vec<Attach> = std.mem.replace(mut b.pending, [])
@@ -848,7 +922,10 @@ priv fn order_outputs(mut b: Binder, p: Plan, out: Vec<Output>, by: Vec<sql.Orde
         } }
         let x: exec.Ex = if collated_place(o.expr, out.len())? is .Some((k, name)) { collate(b, col(b, out[k].id), name)? } else { bind_expr(mut b, o.expr)? }
         if x.op == .Col {
-            keys.push(sort_key(b, x.v.to_u64(), o)?)
+            let id: u64 = x.v.to_u64()
+            // The result of a subquery.
+            if !items.any(|i: (u64, exec.Ex)| -> bool { i.0 == id }) { items.push((id, move x)) }
+            keys.push(sort_key(b, id, o)?)
             continue
         }
         let id: u64 = new_column(mut b, "", x.typ)
@@ -1825,8 +1902,8 @@ priv fn follows_groups(mut b: Binder, e: sql.Expr) -> bool fails { exec.Error } 
     let waits: bool = b.pending.len() > waiting
     b.pending.truncate(waiting)
     b.params.truncate(params)
-    // A constant is the same in every group, and no group is made for it.
-    if made?.column_list().all(|id: u64| -> bool { c.windows.any(|w: exec.WindowCall| -> bool { w.id == id && reads_nothing(w) }) }) && !waits { return true }
+    // No group is made for a constant. An expression that folds to one is a key if it names a column, so that no rows are no groups.
+    if made?.column_list().all(|id: u64| -> bool { c.windows.any(|w: exec.WindowCall| -> bool { w.id == id && reads_nothing(w) }) }) && !waits { return !c.named || c.aggs.len() + c.gathers.len() + c.grouping.len() > 0 }
     if c.windows.len() + c.patterns.len() > 0 && c.aggs.len() + c.gathers.len() == 0 { fail wrong("GROUP BY ALL can't group by a window function") }
     c.aggs.len() + c.gathers.len() + c.grouping.len() > 0
 }
@@ -1855,7 +1932,24 @@ priv fn group_key(mut b: Binder, s: sql.Select, e: sql.Expr, mut keys: Vec<exec.
         .Some(k) => bind_expr(mut b, s.items[k].expr)?,
         .None => bind_expr(mut b, e)?,
     }
-    if at is .Some(k) && (b.pending.len() > waiting || b.params.len() > asked) { b.calls[b.calls.len() - 1].grouped.push((k, x.clone())) }
+    let top: u64 = b.calls.len() - 1
+    let asks: bool = b.pending.len() > waiting || b.params.len() > asked
+    let sets: bool = s.group.any(|g: sql.GroupItem| -> bool { !(g is .One { .. } | .All) })
+    if asks && at is .Some(k) { b.calls[top].grouped.push((k, x.clone())) }
+    if asks || sets {
+        if sql.unplaced(match at { .Some(k) => s.items[k].expr, .None => e }) is .Some(same) {
+            let known: Option<exec.Ex> = .None
+            for (one, y) in b.calls[top].asking { if one == same { known = .Some(y.clone()) } }
+            if known is .Some(y) { x = y.clone() } else {
+                if x.op == .Const {
+                    let id: u64 = new_column(mut b, "", x.typ)
+                    b.calls[top].fixed.push((id, x))
+                    x = col(b, id)
+                }
+                b.calls[top].asking.push((same.clone(), x.clone()))
+            }
+        }
+    }
     for i in 0..keys.len() { if keys[i] == x { return i } }
     keys.push(move x)
     keys.len() - 1
@@ -2018,7 +2112,9 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     if grouped {
         let agg = AggInfo { keys: [], aggs: calls.aggs.clone(), sets: move sets }
         let after: Vec<(u64, exec.Ex)> = []
-        for k in keys {
+        for key in keys {
+            let k: exec.Ex = key.clone()
+            if key.op == .Col { for (id, e) in calls.fixed { if id == key.v.to_u64() { k = e.clone() } } }
             let id: u64 = new_column(mut b, "", k.typ)
             if k.op == .Col {
                 b.columns[id].name = b.columns[k.v.to_u64()].name.clone()
@@ -2130,7 +2226,7 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     }
     if qualify.len() > 0 { plan = Plan.Filter { input: move plan, all: move qualify } }
     plan = spread(mut b, plan, late, calls.levels, elements)?
-    let read: Vec<Vec<Vec<str>>> = paths_read(b, items)
+    let read: Vec<Vec<KnownAs>> = paths_read(b, items)
     b.scopes.truncate(top)
     b.pending = move outer_pending
     b.seeds = move outer_seeds
@@ -2160,8 +2256,8 @@ priv fn over_made(e: exec.Ex, made: Vec<(u64, exec.Ex)>) -> Option<exec.Ex> {
     .Some(exec.Ex { args: move args, ..e.clone() })
 }
 
-/// The select list, `DISTINCT` and the order. `read` has the [[Output.paths]] of each item.
-priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.SelectItem>, read: Vec<Vec<Vec<str>>>, exprs: Vec<exec.Ex>, order: Vec<sql.OrderItem>, sort: Vec<exec.Ex>) -> (Plan, Vec<Output>) fails { exec.Error } {
+/// The select list, `DISTINCT` and the order. `read` has the [[Output.known]] of each item.
+priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.SelectItem>, read: Vec<Vec<KnownAs>>, exprs: Vec<exec.Ex>, order: Vec<sql.OrderItem>, sort: Vec<exec.Ex>) -> (Plan, Vec<Output>) fails { exec.Error } {
     let made: Vec<(u64, exec.Ex)> = []
     let out: Vec<Output> = []
     for i in 0..exprs.len() {
@@ -2171,7 +2267,7 @@ priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.S
         let id: u64 = new_column(mut b, name, exprs[i].typ)
         if exprs[i].op == .Col { passed_on(mut b, exprs[i].v.to_u64(), id) } else if exprs[i].typ == .Interval && is_gap(b, exprs[i]) { let _ = b.gaps.insert(id) }
         made.push((id, exprs[i].clone()))
-        out.push(Output { id: id, name: move name, paths: read[i].clone() })
+        out.push(Output { id: id, name: move name, known: read[i].clone() })
     }
     let shown: u64 = made.len()
     let keys: Vec<exec.SortKey> = []
@@ -2352,9 +2448,12 @@ priv fn change_star(b: Binder, mut some: Vec<sql.SelectItem>, drop: Vec<Vec<str>
         any = any || renamed.any(|r: (u64, str)| -> bool { r.1 == name })
         if !any { fail wrong("RENAME names ${path[path.len() - 1]}, which isn't among the columns of `*`") }
     }
+    let gone: Vec<u64> = []
     for (e, name) in swap {
         let any: bool = false
         for k in 0..some.len() { if star_names(b, some[k], [name.clone()]) {
+            // The value goes where the first column of the name is, and takes the place of all.
+            if any { gone.push(k); continue }
             some[k].expr = e.clone()
             some[k].alias = name.clone()
             any = true
@@ -2362,6 +2461,7 @@ priv fn change_star(b: Binder, mut some: Vec<sql.SelectItem>, drop: Vec<Vec<str>
         if !any { fail wrong("REPLACE names $name, which isn't among the columns of `*`") }
     }
     for (k, name) in renamed { some[k].alias = name.clone() }
+    if gone.len() > 0 { some = [some[k].clone() for k in 0..some.len() if !gone.contains(k)] }
 }
 
 priv fn expand_star(mut b: Binder, item: sql.SelectItem) -> Vec<sql.SelectItem> fails { exec.Error } {

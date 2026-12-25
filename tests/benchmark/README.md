@@ -10,15 +10,19 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `fallback.py DIR` | Rewrites Parquet files to force dictionary fallback; used by `bench make --rewriter` for the `fallback` layout |
 | `rank.py RESULT.md` | Ranks the queries of a `bench run` by latency ratio per baseline |
 | `summary.py [RESULT.md..]` | Geometric mean times per engine from a page's per-query results: the tables of the README and `docs/benchmarks` |
+| `laptop.py RUNS.csv [PEAKS.csv]` | Totals, speedups, spread between rounds and per-query times of the laptop reports, from every timed run |
 | `concurrent.py ENGINE STREAMS` | TPC-H throughput with concurrent query streams, with result verification and bytes read |
 | `clients.py ENGINE MIX CLIENTS..` | Throughput, latency percentiles, CPU use and memory with many clients that repeat short queries or TPC-H, on `iceblood serve` or one DuckDB process, with result verification |
 | `group_phases.py BIN CLICKHOUSE FILES` | Core-ms by phase (decode, probe, stage, merge) of ClickBench groupings in iceblood and ClickHouse, from `perf` call stacks |
 | `conditions.py SUITE LAKE` | Cold latency vs. DuckDB across table sources (Iceberg, Parquet) and metadata cache states |
+| `warm.py SUITE LAKE` | Repeated queries in one process vs. DuckDB with its metadata and data caches |
 | `cold_builds.py ROUNDS QUERIES NAME=BINARY... [duck]` | Cold-process TPC-DS latency, CPU time, requests and bytes of several builds, interleaved, and of DuckDB with warm metadata |
 | `hangs.py ICEBLOOD LAKE..` | Runs all TPC queries repeatedly with a time limit; reports runs that don't end, fail or change their result |
 | `duckdb_versions.py SUITE LAKE_DIR NAME=PYTHON..` | Latency of several DuckDB versions over local Parquet files, without httpfs |
 | `local_parquet.py SUITE DATA_DIR REFERENCE_DB NAME=ENGINE:PATH..` | Latency of iceblood, Quixote, blood_sql and DuckDB over the same local Parquet files, with result verification |
 | `versions.py` | Module: the engines' versions, which every script and `bench run` print above their results |
+| `more_suites.py job\|group\|join DATA BIN` | Latency, first run, warm and cold, of the Join Order Benchmark and the H2O.ai db-benchmark over local Parquet against DuckDB, with result verification |
+| `more_suites_make.py imdb\|group\|join ..` | Writes the Parquet files for `more_suites.py` |
 | `make_local.py SUITE SF DIR EXTENSION` | Writes the Parquet files and reference database for `local_parquet.py` |
 | `stages.py BINARY QUERY.sql [WORKERS]` | CPU time per package and function, and idle cores during serial parts, from `perf` samples |
 | `memory.py` | Resident memory of `iceblood serve` after each query |

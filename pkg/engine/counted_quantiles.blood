@@ -1,0 +1,83 @@
+/// Quantiles by group of a column with few values, such as days or numbers of pieces: rows are grouped by the keys and the value
+/// first, and each group's list then has a value once, with its count. Without that, every row is stored, partitioned by group
+/// and copied for the selection. DuckDB has this for `mode` and its kin (`FrequencyAggregateRewrite`, see counts.blood), not for quantiles.
+///
+/// It is decided here and not when binding, as it takes the least and greatest value that the files' metadata has.
+namespace engine
+
+/// How many rows there have to be for each group and value that there may be.
+priv const COUNTED_ROWS: f64 = 8.0
+
+/// `items` over `input`, an aggregate, perhaps with a filter of its groups, whose lists are only there for quantiles of one column, by way of counts. `.None` where
+/// the column may have too many values, or another aggregate can't be taken in two steps.
+priv fn counted_quantiles(mut r: Runner, input: Plan, items: Vec<(u64, exec.Ex)>) -> Option<Plan> fails { exec.Error } {
+    let (groups, tests): (Plan, Vec<exec.Ex>) = if input is .Filter { input: under, all } { (under.clone(), all.clone()) } else { (input.clone(), []) }
+    let .Aggregate { input: .Window { input: below, calls }, agg } = groups else { return .None }
+    if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || !r.opt.takes(.Gather) { return .None }
+    // Windows that nobody reads are pruned, and may leave none.
+    if calls.len() == 0 || calls[0].args.len() != 1 { return .None }
+    let value: u64 = calls[0].args[0]
+    let typ: exec.Type = r.columns[value].typ
+    // Of a double, the metadata doesn't say how many values lie between two.
+    if typ == .Double || !exec.can_select(typ) { return .None }
+    // The order of a list makes no difference to its quantiles.
+    if !calls.all(|c: exec.WindowCall| -> bool { c.kind == .List && c.n == std.i64.MAX && !c.distinct && c.args == [value] && c.keep.len() + c.rank.len() == 0 }) { return .None }
+    let lists: Vec<u64> = [c.id for c in calls]
+    let (made, rest): (Vec<u64>, Vec<exec.Agg>) = ([], [])
+    for a in agg.aggs {
+        if a.kind == .Any && a.filter.len() == 0 && a.arg.len() == 1 && a.arg[0].op == .Col && lists.contains(a.arg[0].v.to_u64()) {
+            made.push(a.id)
+            continue
+        }
+        if a.distinct || joining(a.kind) is .None && !means_numbers(a) || a.kind == .First { return .None }
+        if a.arg.any(|e: exec.Ex| -> bool { e.touches(lists) }) || a.filter.any(|e: exec.Ex| -> bool { e.touches(lists) }) { return .None }
+        rest.push(a.clone())
+    }
+    let asked: Vec<exec.Ex> = []
+    if made.len() == 0 || !items.all(|x: (u64, exec.Ex)| -> bool { find_quantiles(x.1, made, mut asked) }) { return .None }
+    if !tests.all(|e: exec.Ex| -> bool { find_quantiles(e, made, mut asked) }) { return .None }
+    // A quantile that has counts already is of this function's making.
+    if asked.any(|e: exec.Ex| -> bool { e.args.len() != 2 }) || !repeats_enough(mut r, below, agg, value) { return .None }
+
+    let after = AggInfo { aggs: move rest, ..agg.clone() }
+    let first: AggInfo = finer_keys(mut r.columns, mut after)
+    let keys: Vec<u64> = [id for (id, _) in first.keys]
+    let named: Vec<(u64, exec.Ex)> = in_steps(mut r.columns, mut after, mut first)?
+    let (one, many): (u64, u64) = (new_id(mut r, typ), new_id(mut r, .Int))
+    first.keys.push((one, held_column(r, value)))
+    first.aggs.push(exec.Agg { id: many, kind: .Count, arg: [] })
+    let of: exec.Type = whole_lists(mut r)?
+    let (values, counts): (u64, u64) = (new_id(mut r, calls[0].typ), new_id(mut r, of))
+    let both: Vec<exec.WindowCall> = [
+        exec.WindowCall { id: values, args: [one], partition: keys.clone(), order: [], ..calls[0].clone() },
+        exec.WindowCall { id: counts, args: [many], partition: keys.clone(), order: [], typ: of, ..calls[0].clone() },
+    ]
+    let (list, often): (u64, u64) = (new_id(mut r, calls[0].typ), new_id(mut r, of))
+    after.aggs.push(exec.Agg { id: list, kind: .Any, arg: [held_column(r, values)] })
+    after.aggs.push(exec.Agg { id: often, kind: .Any, arg: [held_column(r, counts)] })
+    let known: Vec<exec.Ex> = [exec.Ex { args: [held_column(r, list), e.args[1].clone(), held_column(r, often)], ..e.clone() } for e in asked]
+    let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([id for (id, _) in named], [e.clone() for (_, e) in named])
+    let finer: Plan = .Aggregate { input: below.clone(), agg: move first }
+    let out: Plan = .Aggregate { input: .Window { input: move finer, calls: move both }, agg: move after }
+    if tests.len() > 0 { out = .Filter { input: move out, all: [regroup_to(e, asked, known).replace(old, new) for e in tests] } }
+    .Some(.Project { input: move out, items: [(id, regroup_to(e, asked, known).replace(old, new)) for (id, e) in items] })
+}
+
+/// Whether the rows of `p` are many for the groups of `agg` times the values that column `value` can have.
+priv fn repeats_enough(mut r: Runner, p: Plan, agg: AggInfo, value: u64) -> bool {
+    let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (all, _) = estimate(mut r, p)
+    let most: f64 = std.f64.INFINITY
+    if r.known.lookup(value) is .Some(s) { if s.bounded { most = s.hi.to_f64() - s.lo.to_f64() + 1.0 } }
+    for (_, e) in agg.keys { most = most * (if e.op == .Col { held_values(r, p, e.v.to_u64(), all) } else { all }) }
+    r.known = move known
+    most * COUNTED_ROWS <= all
+}
+
+/// The type of a list of whole numbers.
+priv fn whole_lists(mut r: Runner) -> exec.Type fails { exec.Error } {
+    let parts: Vec<tabular.Part> = list_parts([tabular.Part { form: .Value, typ: stored_type(.Int)?, detail: part_detail(.Int) }])
+    let k: u64 = (try r.ctx.shapes.index_of(parts)).ok() ?? r.ctx.shapes.len()
+    if k == r.ctx.shapes.len() { r.ctx.shapes.push(move parts) }
+    .Nested(k.to_u32())
+}

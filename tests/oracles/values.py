@@ -11,8 +11,8 @@ INTS = {'tinyint': 7, 'smallint': 15, 'integer': 31, 'bigint': 63, 'hugeint': 12
 # The kind of a type is what the expressions go by.
 KINDS = {**{t: 'int' for t in INTS}, 'double': 'dbl', 'real': 'dbl', 'decimal(4,1)': 'dec', 'decimal(9,2)': 'dec', 'decimal(18,3)': 'dec', 'decimal(38,10)': 'dec', 'boolean': 'bool',
          'varchar': 'str', 'date': 'date', 'timestamp': 'ts', 'time': 'time', 'uuid': 'uuid', 'blob': 'blob', 'integer[]': 'ilist', 'varchar[]': 'slist', 'struct(a integer, b varchar)': 'struct',
-         'timestamptz': 'tz', 'integer[][]': 'lists', 'struct(a integer, b varchar)[]': 'structs', 'map(varchar, integer)': 'map'}
-NESTED = ('ilist', 'slist', 'struct', 'lists', 'structs', 'map')
+         'timestamptz': 'tz', 'integer[][]': 'lists', 'struct(a integer, b varchar)[]': 'structs', 'map(varchar, integer)': 'map', 'double[]': 'dlist', 'interval': 'span'}
+NESTED = ('ilist', 'slist', 'dlist', 'struct', 'lists', 'structs', 'map')
 UTC = zoneinfo.ZoneInfo('UTC')
 # Sessions run in one of these.
 ZONES = ['UTC', 'Europe/Berlin', 'America/New_York', 'Asia/Kolkata', 'Australia/Lord_Howe', 'Pacific/Apia']
@@ -21,6 +21,15 @@ STRINGS = ['', 'a', 'A', 'b', 'B', 'ab', 'aB', 'AB', 'abc', 'abd', ' a', 'a ', '
 DOUBLES = [0.0, -0.0, 0.5, 1.0, 1.5, -2.25, 3.0, -1.0, 100.0, 1024.125, math.nan, math.inf, -math.inf]
 DATES = [dt.date(1969, 12, 31), dt.date(1970, 1, 1), dt.date(1999, 12, 31), dt.date(2000, 2, 29), dt.date(2023, 12, 31), dt.date(2024, 1, 1), dt.date(2024, 1, 31), dt.date(2024, 2, 29), dt.date(2024, 3, 1)]
 TIMES = [dt.time(0), dt.time(12, 30), dt.time(23, 59, 59, 999999), dt.time(0, 0, 0, 1)]
+
+
+class Span:
+    """An interval. Two are equal if they are as long, with 30 days to a month, whatever their parts."""
+    def __init__(self, months, days, micros): self.months, self.days, self.micros = months, days, micros
+
+    def length(self): return ((self.months * 30 + self.days) * 86_400_000_000) + self.micros
+
+    def __repr__(self): return f'Span({self.months}, {self.days}, {self.micros})'
 
 
 def of_type(r, t):
@@ -57,6 +66,8 @@ def of_type(r, t):
     if k == 'uuid': return uuid.UUID(int=r.choice([0, 1, 2, 3, 2**127, 2**128 - 1, 2**127 - 1, 0x1234 << 64]))
     if k == 'blob': return r.choice([b'', b'a', b'ab', b'\x00', b'\x00\xff', b'\xff', b'a\x00b'])
     if k == 'ilist': return [maybe(r, 'integer', .15) for _ in range(r.choice([0, 1, 1, 2, 3]))]
+    if k == 'dlist': return [maybe(r, 'double', .15) for _ in range(r.choice([0, 1, 1, 2, 3]))]
+    if k == 'span': return Span(*r.choice([(0, 0, 0), (0, 1, 0), (0, 0, 86_400_000_000), (1, 0, 0), (0, 30, 0), (0, -1, 0), (1, -30, 1), (0, 0, 3_600_000_000 * r.randrange(-30, 60)), (0, r.randrange(-3, 40), 500_000)]))
     if k == 'slist': return [maybe(r, 'varchar', .15) for _ in range(r.choice([0, 1, 1, 2, 3]))]
     if k == 'lists': return [maybe(r, 'integer[]', .15) for _ in range(r.choice([0, 1, 1, 2]))]
     if k == 'structs': return [maybe(r, 'struct(a integer, b varchar)', .15) for _ in range(r.choice([0, 1, 1, 2]))]
@@ -79,6 +90,7 @@ def literal(v, t=None):
     elif isinstance(v, dt.datetime): s = f"timestamp '{v.isoformat(' ')}'"
     elif isinstance(v, dt.date): s = f"date '{v.isoformat()}'"
     elif isinstance(v, dt.time): s = f"time '{v.isoformat()}'"
+    elif isinstance(v, Span): s = f"interval '{v.months} months {v.days} days {v.micros} microseconds'"
     elif isinstance(v, uuid.UUID): s = f"'{v}'::uuid"
     elif isinstance(v, bytes): s = "'" + ''.join(f'\\x{b:02X}' for b in v) + "'::blob"
     elif t and KINDS[t] == 'map': s = 'map {' + ', '.join(f'{literal(k)}: {literal(x)}' for k, x in v) + '}'
@@ -94,6 +106,8 @@ def norm(v):
     if isinstance(v, int): return str(v)
     if isinstance(v, float): return 'nan' if v != v else f'{v + 0.0:.11g}'
     if isinstance(v, D): return f'{v.normalize():f}' if v else '0'
+    if isinstance(v, Span): return f'span {v.length()}'
+    if hasattr(v, 'nanoseconds'): return f'span {Span(v.months, v.days, v.nanoseconds // 1000).length()}'
     if isinstance(v, (bytes, bytearray)): return bytes(v).hex()
     if isinstance(v, dict): return '{' + ','.join(f'{k}:{norm(x)}' for k, x in v.items()) + '}'
     if isinstance(v, (list, tuple)): return '[' + ','.join(norm(x) for x in v) + ']'

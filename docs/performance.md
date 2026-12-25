@@ -277,7 +277,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 
 | Name | Optimization |
 |---|---|
-| `ahead` | Footers of later scans are fetched beside the first |
+| `ahead` | Footers and first columns of later scans are fetched beside the first, and more columns of tables whose files' bounds say that join keys won't rule out any file |
 | `apart` | Each reader of a `WITH` query that only names or filters a table reads the table itself |
 | `bar` | The scan stops looking at rows that can't be among the first of an order |
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
@@ -293,11 +293,12 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
 | `fewer-keys` | Group keys computed from other keys, or fixed by a filter, are computed after grouping, and texts made from columns with few values after a grouping by these |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
-| `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones |
+| `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones. Quantiles by group are computed from a count per value where file metadata shows a narrow range |
 | `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits |
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
 | `kept-sides` | A limit over left joins also limits their left side |
+| `kept-values` | Medians, other quantiles, `max(x, n)` and `min(x, n)` by group take their values from the hash aggregation, which keeps them in memory, instead of from the sorted rows |
 | `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
 | `keys` | Finished inputs of a join filter the scans still to come by their keys |
 | `late-joins` | The first rows of an order are found before the joins that only add columns to them |

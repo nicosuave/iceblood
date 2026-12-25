@@ -1,110 +1,117 @@
 # ClickBench on local Parquet
 
-Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2026-12-24, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood added. All engines read the same local Parquet files (43 queries over 100 million rows, 10.9 GB in 100 files); no Iceberg metadata or object storage is involved. All 43 results are correct in every engine.
+Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood c9bea8d4, 2026-12-25, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood and [blood_sql](https://github.com/pauldix/blood_sql) added. All engines read the same local Parquet files (43 queries over 100 million rows, 10.9 GB in 100 files, rewritten with Zstandard by the suite and not ClickHouse's originals); no Iceberg metadata or object storage is involved. All 43 results are correct in every engine.
 
 ## Results
 
-Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
+Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1, blood_sql 0.1.0 (522be255) · [Methodology](methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 1ffc6b3f** | **5.23 s** | | |
-| ClickHouse 26.12.2.9 | 5.43 s | 1.23x (slower on 15) | 0.96x (slower on 22) |
-| **iceblood 1ffc6b3f, no data cache** | **6.95 s** | | |
-| Quixote 0.5.1 (aed2abd9), SQL | 7.01 s | 1.15x (slower on 16) | 0.89x (slower on 26) |
-| DuckDB 2.0.1, metadata cache | 10.69 s | 1.66x (slower on 5) | 1.28x (slower on 7) |
-| DuckDB 2.0.1 | 10.86 s | 1.86x (slower on 1) | 1.44x (slower on 3) |
+| **iceblood c9bea8d4** | **3.50 s** | | |
+| **iceblood c9bea8d4, no data cache** | **4.99 s** | | |
+| ClickHouse 26.12.2.9 | 5.37 s | 1.93x (slower on 5) | 1.41x (slower on 16) |
+| Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 1.83x (slower on 6) | 1.33x (slower on 13) |
+| DuckDB 2.0.1, metadata cache | 10.67 s | 2.64x (slower on 0) | 1.92x (slower on 0) |
+| DuckDB 2.0.1 | 10.76 s | 2.94x (slower on 0) | 2.14x (slower on 0) |
+| blood_sql 0.1.0 (522be255) | 11.10 s | 3.30x (slower on 0) | 2.41x (slower on 0) |
 
 - **Total** is the sum of the query times. **Speedup** is the geometric mean over the queries of the engine's time divided by iceblood's; below 1x iceblood is slower. In parentheses: the number of the 43 queries on which iceblood is slower.
-- **Without the data cache, iceblood is slower than ClickHouse and Quixote** by geometric mean, although its total is just under Quixote's. Against ClickHouse, the aggregations Q28, Q34, Q33, Q5, Q18 and Q13 cost the most; against Quixote, the text searches Q22, Q23, Q27, Q20 and Q21.
-- **With it, slower than ClickHouse** on Q4, Q5, Q12, Q13, Q14, Q15, Q16, Q18, Q28, Q30, Q32, Q33, Q34, Q35 and Q39.
-- **With it, slower than Quixote** on Q0, Q1, Q2, Q5, Q6, Q7, Q14, Q23, Q25, Q29, Q30, Q36, Q37, Q39, Q41 and Q42.
+- **With the data cache**, iceblood is slower than ClickHouse on Q28, Q35, Q5, Q15 and Q4, and than Quixote on Q37, Q29, Q39, Q36, Q2 and Q42, there by less than 3 ms.
+- **Without it, slower than ClickHouse on 16 queries**, mostly aggregations with many groups: Q33, Q34, Q28, Q5, Q13, Q32, Q35, Q18, Q14, Q12, Q15, Q39, Q4, Q30, Q37 and Q36, by the most on Q33 (546 ms vs. 464 ms) and Q34 (552 ms vs. 486 ms).
+- **Without it, slower than Quixote on 13 queries**: Q39, Q25, Q23, Q38, Q36, Q37, Q26, Q2, Q24, Q42, Q29, Q41 and Q40, on seven of them by 2 ms or less, by the most on Q39 (46 ms vs. 32 ms) and Q25 (72 ms vs. 61 ms).
+- **Short queries**: `clickhouse-local` takes about 20 ms for the shortest ones, which raises the geometric mean. On the 28 queries for which it takes at least 30 ms, iceblood's speedup is 1.63x, and 1.08x without the data cache.
 
 ## Method
 
 - **Rounds**: three, with a rotated engine order. Before every engine the laptop cools down, because an engine that starts on a cool laptop is otherwise favored.
-- **Runs**: each query once untimed and then three times timed per round. Query times are medians of the nine timed runs. ClickHouse runs each query in a process of its own; the other engines run all queries in one process.
-- **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, up to a quarter of the machine's memory (`--cache-memory`), and uses more memory for it. The other engines read the files again from the OS page cache. The rows without the data cache (`--cache-memory 0`) are the like-for-like comparison.
+- **Runs**: each query once untimed and then three times timed per round. Query times are medians of the nine timed runs. ClickHouse and blood_sql run each query in a process of its own; the other engines run all queries in one process.
+- **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, up to a quarter of the machine's memory (`--cache-memory`), and uses more memory for it: 23.6 GiB at the peak, 8.2 GiB without. The other engines read the files again from the OS page cache. The rows without the data cache (`--cache-memory 0`) are the like-for-like comparison.
 - **Plans**: every engine starts from SQL text. Quixote has no hand-written plans for ClickBench.
 - **Resolution**: ClickHouse's times are in whole milliseconds, which matters for the shortest queries.
+- **File reload**: before every engine in every round, the Parquet files are dropped from memory and read again in order, as for [TPC-H SF100](local-parquet.md). See [Methodology](methodology.md#local-parquet-laptop).
 - **First runs** are not included.
 
 ### Spread between rounds
 
 Total of the per-query medians in each round:
 
-Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
+Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1, blood_sql 0.1.0 (522be255) · [Methodology](methodology.md#local-parquet-laptop)
 
 | Engine | Round 1 | Round 2 | Round 3 |
 |---|---:|---:|---:|
-| iceblood | 5.27 s | 5.20 s | 5.23 s |
-| iceblood, no data cache | 6.95 s | 6.91 s | 6.98 s |
-| ClickHouse | 5.43 s | 5.42 s | 5.44 s |
-| Quixote, SQL | 6.99 s | 7.04 s | 7.01 s |
-| DuckDB, metadata cache | 10.74 s | 10.60 s | 10.69 s |
-| DuckDB | 10.88 s | 10.83 s | 10.86 s |
+| iceblood | 3.49 s | 3.55 s | 3.53 s |
+| iceblood, no data cache | 4.97 s | 5.06 s | 5.00 s |
+| ClickHouse | 5.36 s | 5.37 s | 5.38 s |
+| Quixote, SQL | 6.95 s | 6.94 s | 6.95 s |
+| blood_sql | 11.09 s | 11.11 s | 11.13 s |
+| DuckDB, metadata cache | 10.62 s | 10.74 s | 10.66 s |
+| DuckDB | 10.71 s | 10.76 s | 10.78 s |
+
+Totals differ by at most 1.7% between rounds. Single queries can differ more: the largest gap is iceblood's on Q37 (33%, about 3 ms).
 
 ## Setup
 
 | Engine | Version | Configuration |
 |---|---|---|
-| iceblood | 1ffc6b3f | Defaults; `--cache-memory 0` without the data cache |
+| iceblood | main, c9bea8d4 | Defaults; `--cache-memory 0` without the data cache |
 | ClickHouse | `clickhouse-local` 26.12.2.9 | 18 threads, query condition cache off, other caches at their defaults |
 | Quixote | main, aed2abd9 (reports 0.5.1) | SQL over opened scans; one runtime, no memory limit |
 | DuckDB | 2.0.1 | Defaults; the metadata cache row sets `parquet_metadata_cache = true` |
+| blood_sql | 0.1.0, 522be255 | `BLOOD_THREADS=18`; a process per query |
 
 ## Per-query latency
 
 Medians of nine runs, ms:
 
-Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
+Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1, blood_sql 0.1.0 (522be255) · [Methodology](methodology.md#local-parquet-laptop)
 
 <!-- chart: queries -->
 
-| Query | iceblood | iceblood, no data cache | ClickHouse | Quixote, SQL | DuckDB, metadata cache | DuckDB |
-|---|---:|---:|---:|---:|---:|---:|
-| Q0 | 6.4 | 6.5 | 21.0 | 1.8 | 0.9 | 9.9 |
-| Q1 | 13.6 | 12.8 | 22.0 | 10.0 | 12.3 | 14.6 |
-| Q2 | 20.6 | 21.6 | 27.0 | 16.1 | 29.8 | 32.3 |
-| Q3 | 22.5 | 27.1 | 28.0 | 34.1 | 30.3 | 32.1 |
-| Q4 | 72.2 | 78.3 | 37.0 | 77.5 | 106 | 109 |
-| Q5 | 196 | 223 | 79.0 | 194 | 155 | 156 |
-| Q6 | 16.4 | 16.7 | 20.0 | 10.9 | 14.3 | 17.0 |
-| Q7 | 13.9 | 13.3 | 22.0 | 10.2 | 12.0 | 14.6 |
-| Q8 | 103 | 110 | 111 | 112 | 143 | 144 |
-| Q9 | 130 | 143 | 149 | 148 | 206 | 208 |
-| Q10 | 33.2 | 38.4 | 37.0 | 64.0 | 45.5 | 47.5 |
-| Q11 | 36.8 | 42.7 | 44.0 | 69.8 | 54.3 | 57.0 |
-| Q12 | 112 | 137 | 95.0 | 133 | 158 | 159 |
-| Q13 | 216 | 248 | 117 | 257 | 262 | 264 |
-| Q14 | 163 | 190 | 118 | 159 | 171 | 173 |
-| Q15 | 69.6 | 76.6 | 45.0 | 133 | 134 | 135 |
-| Q16 | 219 | 259 | 185 | 321 | 323 | 325 |
-| Q17 | 10.1 | 11.3 | 26.0 | 30.7 | 256 | 258 |
-| Q18 | 365 | 405 | 273 | 568 | 548 | 552 |
-| Q19 | 8.0 | 9.4 | 20.0 | 20.1 | 10.1 | 12.8 |
-| Q20 | 146 | 297 | 313 | 229 | 421 | 423 |
-| Q21 | 137 | 327 | 363 | 273 | 394 | 400 |
-| Q22 | 213 | 468 | 490 | 329 | 607 | 623 |
-| Q23 | 58.2 | 130 | 77.0 | 37.7 | 159 | 162 |
-| Q24 | 9.0 | 19.9 | 30.0 | 14.4 | 41.3 | 44.1 |
-| Q25 | 64.7 | 92.9 | 96.0 | 60.1 | 96.1 | 99.1 |
-| Q26 | 9.0 | 19.8 | 31.0 | 14.6 | 42.3 | 45.2 |
-| Q27 | 154 | 335 | 301 | 251 | 372 | 378 |
-| Q28 | 814 | 845 | 588 | 958 | 3,077 | 3,100 |
-| Q29 | 22.8 | 25.0 | 28.0 | 15.4 | 25.0 | 27.0 |
-| Q30 | 142 | 171 | 127 | 137 | 192 | 195 |
-| Q31 | 133 | 166 | 144 | 166 | 232 | 233 |
-| Q32 | 337 | 362 | 245 | 445 | 536 | 543 |
-| Q33 | 491 | 686 | 478 | 745 | 757 | 765 |
-| Q34 | 490 | 701 | 483 | 762 | 788 | 801 |
-| Q35 | 83.5 | 89.4 | 44.0 | 123 | 130 | 132 |
-| Q36 | 19.5 | 29.8 | 21.0 | 15.1 | 32.1 | 34.8 |
-| Q37 | 11.8 | 12.2 | 12.0 | 7.9 | 17.8 | 20.2 |
-| Q38 | 7.3 | 18.1 | 17.0 | 8.0 | 18.7 | 20.8 |
-| Q39 | 46.8 | 66.1 | 39.0 | 32.1 | 59.3 | 60.3 |
-| Q40 | 5.5 | 5.4 | 10.0 | 5.7 | 8.6 | 10.5 |
-| Q41 | 4.8 | 5.0 | 9.0 | 4.8 | 8.3 | 10.7 |
-| Q42 | 5.4 | 5.6 | 7.0 | 4.1 | 9.0 | 11.5 |
+| Query | iceblood | iceblood, no data cache | ClickHouse | Quixote, SQL | blood_sql | DuckDB, metadata cache | DuckDB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q0 | 0.6 | 0.6 | 21.0 | 1.9 | 2.1 | 0.9 | 9.4 |
+| Q1 | 8.7 | 7.8 | 21.0 | 10.0 | 37.4 | 12.3 | 14.6 |
+| Q2 | 16.6 | 17.8 | 25.0 | 16.1 | 98.2 | 30.1 | 32.6 |
+| Q3 | 15.3 | 19.4 | 29.0 | 32.3 | 66.7 | 30.4 | 31.9 |
+| Q4 | 39.2 | 45.0 | 36.0 | 79.2 | 175 | 107 | 108 |
+| Q5 | 92.1 | 114 | 78.0 | 196 | 250 | 155 | 156 |
+| Q6 | 0.9 | 1.0 | 20.0 | 11.0 | 2.2 | 15.2 | 17.6 |
+| Q7 | 9.2 | 8.3 | 21.0 | 10.4 | 38.7 | 12.5 | 14.9 |
+| Q8 | 67.9 | 77.6 | 110 | 110 | 207 | 144 | 145 |
+| Q9 | 92.1 | 105 | 148 | 149 | 1,073 | 208 | 210 |
+| Q10 | 23.7 | 29.9 | 37.0 | 64.7 | 72.6 | 45.8 | 47.6 |
+| Q11 | 28.3 | 33.3 | 43.0 | 66.9 | 80.0 | 55.1 | 56.7 |
+| Q12 | 82.9 | 108 | 93.0 | 133 | 242 | 157 | 159 |
+| Q13 | 107 | 140 | 118 | 256 | 370 | 262 | 263 |
+| Q14 | 107 | 133 | 118 | 157 | 234 | 172 | 174 |
+| Q15 | 48.9 | 55.6 | 44.0 | 133 | 207 | 132 | 135 |
+| Q16 | 141 | 173 | 181 | 321 | 456 | 323 | 323 |
+| Q17 | 10.9 | 12.8 | 24.0 | 28.8 | 84.1 | 257 | 257 |
+| Q18 | 241 | 289 | 269 | 539 | 814 | 547 | 553 |
+| Q19 | 8.2 | 9.8 | 21.0 | 20.2 | 48.3 | 10.1 | 12.5 |
+| Q20 | 60.6 | 225 | 315 | 232 | 317 | 418 | 421 |
+| Q21 | 69.8 | 249 | 355 | 275 | 316 | 390 | 393 |
+| Q22 | 103 | 296 | 485 | 328 | 358 | 598 | 607 |
+| Q23 | 20.9 | 46.3 | 74.0 | 36.3 | 81.4 | 154 | 155 |
+| Q24 | 8.0 | 16.4 | 30.0 | 14.9 | 50.2 | 42.1 | 44.0 |
+| Q25 | 45.2 | 71.5 | 97.0 | 60.6 | 96.1 | 95.9 | 98.4 |
+| Q26 | 8.1 | 16.7 | 30.0 | 14.7 | 50.9 | 42.5 | 44.4 |
+| Q27 | 76.0 | 238 | 298 | 247 | 368 | 374 | 377 |
+| Q28 | 619 | 631 | 586 | 944 | 1,121 | 3,075 | 3,056 |
+| Q29 | 16.2 | 16.6 | 27.0 | 15.4 | 72.5 | 24.6 | 27.6 |
+| Q30 | 106 | 135 | 126 | 137 | 213 | 191 | 194 |
+| Q31 | 104 | 135 | 146 | 162 | 210 | 228 | 236 |
+| Q32 | 236 | 262 | 241 | 449 | 656 | 530 | 537 |
+| Q33 | 376 | 546 | 464 | 739 | 1,154 | 756 | 758 |
+| Q34 | 375 | 552 | 486 | 762 | 1,135 | 789 | 792 |
+| Q35 | 59.9 | 62.6 | 42.0 | 122 | 180 | 129 | 131 |
+| Q36 | 15.9 | 21.1 | 21.0 | 15.1 | 35.2 | 32.9 | 34.3 |
+| Q37 | 10.4 | 12.5 | 12.0 | 8.0 | 14.9 | 17.7 | 20.5 |
+| Q38 | 6.2 | 14.7 | 17.0 | 8.3 | 17.2 | 18.8 | 21.1 |
+| Q39 | 32.8 | 46.4 | 36.0 | 32.0 | 74.9 | 59.7 | 61.3 |
+| Q40 | 5.4 | 5.6 | 9.0 | 5.6 | 8.5 | 8.2 | 10.4 |
+| Q41 | 4.7 | 5.0 | 9.0 | 4.8 | 8.4 | 8.3 | 10.4 |
+| Q42 | 4.4 | 5.3 | 7.0 | 3.9 | 7.1 | 9.5 | 11.3 |
