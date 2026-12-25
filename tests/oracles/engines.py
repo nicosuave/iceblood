@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, f'{ROOT}/python/src')
@@ -14,7 +15,7 @@ LIMIT = float(os.environ.get('LIMIT', 20))
 
 
 class Refused(Exception):
-    """`why` is value (an overflow, a cast that fails), unsupported, rejected (the engine takes the SQL for wrong), or memory."""
+    """`why` is value (an overflow, a cast that fails), unsupported, rejected (the engine takes the SQL for wrong), memory, or slow."""
     def __init__(self, why, text, sql=''): super().__init__(text); self.why, self.sql = why, sql
 
 
@@ -28,6 +29,17 @@ def shortcuts(binary):
     names = re.findall(r'^\| `([a-z-]+)` \|', text.split('### Optimizations for `--without`')[1].split('\n## ')[0], re.M)
     while unknown := re.search(r'no shortcut is called ([a-z-]+)', subprocess.run([binary, '--no-init', '--without', ','.join(names), 'select 1'], capture_output=True, text=True).stderr): names.remove(unknown[1])
     return names
+
+
+def is_idle(pid):
+    """Whether a process does nothing for half a second, as one that waits for itself. False where /proc is missing."""
+    def used():
+        with open(f'/proc/{pid}/stat') as f: return sum(map(int, f.read().rsplit(')', 1)[1].split()[11:13]))
+    try:
+        before = used()
+        time.sleep(.5)
+        return used() - before < 5
+    except OSError: return False
 
 
 class Session:
@@ -47,9 +59,11 @@ class Session:
     def rows(self, sql):
         if self.live is None: self.start()
         late = threading.Event()
+        idle = []
         def stop():
-            late.set()
             live = self.live
+            if live and live._engine._process: idle.append(is_idle(live._engine._process.pid))
+            late.set()
             if live and live._engine._process: live._engine._process.kill()
         timer = threading.Timer(LIMIT, stop)
         timer.start()
@@ -58,6 +72,7 @@ class Session:
             state = e.sqlstate or ''
             if late.is_set() or not self.live._engine.usable:
                 self.live = None
+                if late.is_set() and idle == [False] and self.slow_for_memory(sql): raise Refused('slow', str(e)) from e
                 raise Broken(f'{"hung" if late.is_set() else "crashed"} [{self.name}]: {str(e)[:400]}\n{sql}') from e
             # No SQL should reach these.
             if 'in the pipeline' in str(e): raise Broken(f'internal error [{self.name}]: {str(e)[:400]}\n{sql}') from e
@@ -67,6 +82,16 @@ class Session:
             if state[:2] == '42': raise Refused('rejected', str(e), sql) from e
             raise Broken(f'error {state} [{self.name}]: {str(e)[:400]}\n{sql}') from e
         finally: timer.cancel()
+
+    def slow_for_memory(self, sql):
+        """Whether `sql`, which was still at work, ends in time with more memory: pairs of a join by `<` that spill take minutes."""
+        if '--memory' not in self.options: return False
+        at = self.options.index('--memory') + 1
+        more = Session(self.name + ' with more memory', self.path, [*self.options[:at], '64', *self.options[at + 1:]], self.setup)
+        try: more.rows(sql)
+        except (Broken, Refused): return False
+        finally: more.close()
+        return True
 
     def close(self):
         if self.live: self.live.close()
