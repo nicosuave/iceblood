@@ -1,0 +1,126 @@
+/// Sums over dictionary codes, against the values one by one.
+namespace parquet
+
+/// Appends a page of `rows` rows with what `body` has: type 2 is a dictionary, type 0 is data in the encoding `enc`.
+priv fn push_page(mut file: Vec<u8>, type_of: u64, rows: u64, enc: u64, body: [u8]) {
+    push_number(mut file, type_of)
+    push_number(mut file, body.len())
+    push_number(mut file, body.len())
+    file.push(if type_of == 2 { 0x4c } else { 0x2c })
+    push_number(mut file, rows)
+    push_number(mut file, enc)
+    if type_of == 0 {
+        push_number(mut file, 3)
+        push_number(mut file, 3)
+    }
+    file.push_bytes([0, 0])
+    file.push_bytes(body)
+}
+
+priv fn push_value(mut out: Vec<u8>, v: i64, width: u64) {
+    for b in 0..width { out.push(((v >> (b * 8).to_i64()) & 255).to_u8()) }
+}
+
+/// Values of about `bits` bits, of both signs, and both ends of what `width` bytes hold if `bits` is all of them.
+@overflow(wrap)
+priv fn values(seed: u64, n: u64, bits: u64, width: u64) -> Vec<i64> {
+    let x: u64 = seed * 2 + 1
+    let out: Vec<i64> = []
+    for i in 0..n {
+        x = x * 6364136223846793005 + 1442695040888963407
+        let v: i64 = (x ^ (x >> 29)).to_i64() >> (64 - bits).to_i64()
+        if bits == width * 8 && i % 5 == 0 { v = std.i64.MIN >> (64 - bits).to_i64() }
+        if bits == width * 8 && i % 5 == 1 { v = std.i64.MAX >> (64 - bits).to_i64() }
+        out.push(v)
+    }
+    out
+}
+
+/// A chunk of a dictionary with 2^`w` values, two pages of codes in random runs of `most` groups at most, and a plain page.
+priv fn random_chunk(seed: u64, w: u64, most: u64, bits: u64, width: u64, optional: bool) -> (Vec<u8>, u64, Vec<PageRef>) {
+    let file: Vec<u8> = [0]
+    let body: Vec<u8> = []
+    for v in values(seed, 1u64 << w, bits, width) { push_value(mut body, v, width) }
+    push_page(mut file, 2, 1u64 << w, 0, body)
+    let first: u64 = file.len()
+    let refs: Vec<PageRef> = []
+    for page in 0..3u64 {
+        let rows: u64 = 5000 + page * 1777
+        let from: u64 = file.len()
+        let data: Vec<u8> = []
+        let there: u64 = rows
+        if optional {
+            let (levels, set) = random_runs(seed + page, rows, 1, 30)
+            push_value(mut data, levels.len().to_i64(), 4)
+            data.push_bytes(levels)
+            there = 0
+            for x in set[0..rows] { there += x.to_u64() }
+        }
+        if page < 2 {
+            let (codes, _) = random_runs(seed * 7 + page, there, w, most)
+            data.push(w.to_u8())
+            data.push_bytes(codes)
+        } else { for v in values(seed + 9, there, bits, width) { push_value(mut data, v, width) } }
+        push_page(mut file, 0, rows, if page < 2 { 8 } else { 0 }, data)
+        refs.push(PageRef { rows: rows, at: from, len: file.len() - from, fetched: true })
+    }
+    (file, first, refs)
+}
+
+test "totals from codes are those of the values" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    let rows: u64 = 5000 + 6777 + 8554
+    let seed: u64 = 0
+    for (w, most) in [(1u64, 3u64), (3, 40), (5, 1), (8, 63), (9, 300), (12, 9)] {
+        for (bits, width) in [(9u64, 4u64), (32, 4), (20, 8), (51, 8), (64, 8)] {
+            for optional in [false, true] {
+                seed += 1
+                let (file, first, refs) = random_chunk(seed, w, most, bits, width, optional)
+                let spec = ChunkSpec { codec: .Uncompressed, phys_type: if width == 4 { .Int32 } else { .Int64 }, optional: optional, rows: rows }
+                let src = Source { bytes: file, kept: none }
+                let read: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+                let quick: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+                let counted: ColumnCursor = cursor_open_pages(file, spec, (1, first - 1), refs.clone())?
+                assert cursor_adds_up(quick)
+                let at: u64 = 0
+                // The first part ends inside a page, and mostly inside a run.
+                for part in [3331u64, 1, rows - 3332] {
+                    let want = Total {}
+                    let end: u64 = at + part
+                    while at < end {
+                        let n: u64 = std.num.min(BATCH, end - at)
+                        let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+                        let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+                        let nulls: bool = cursor_read_i64(mut read, src, n, mut out, mut valid)?
+                        for i in 0..n {
+                            if nulls && !bitset_test(valid, i) { continue }
+                            want.count += 1
+                            want.add(out[i] >> 63, out[i].to_u64())
+                        }
+                        at += n
+                    }
+                    assert cursor_total(mut quick, src, part)? == want
+                    assert cursor_count(mut counted, src, part)?.count == want.count
+                }
+            }
+        }
+    }
+}
+
+test "a code that the dictionary lacks is an error in a total too" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    // One value in the dictionary. Code 1 repeated 8, 9 and 200 times, and packed.
+    let bad: Vec<Vec<u8>> = [[1, 16, 1], [1, 18, 1], [1, 0x90, 3, 1], [1, 3, 0x80]]
+    for codes in bad {
+        let file: Vec<u8> = [0]
+        push_page(mut file, 2, 1, 0, [7, 0, 0, 0, 0, 0, 0, 0])
+        let from: u64 = file.len()
+        push_page(mut file, 0, 8, 8, codes)
+        let spec = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 8 }
+        let page: Vec<PageRef> = [PageRef { rows: 8, at: from, len: file.len() - from, fetched: true }]
+        let c: ColumnCursor = cursor_open_pages(file, spec, (1, from - 1), page)?
+        assert_err_eq(try { let _ = cursor_total(mut c, Source { bytes: file, kept: none }, 8)?; .Ok(true) } catch { e => .Err(e) }, .InvalidDictionary)
+    }
+}

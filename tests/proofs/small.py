@@ -12,11 +12,12 @@ tests/sql-compare/tiny.sh, and on one where tables of two rows go to disk.
 
 It takes one to three minutes to build each engine. Needs only the standard library, with SQLite 3.39 or later.
 """
-import argparse, collections, itertools, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile
+import argparse, itertools, multiprocessing, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
+import changes
 
 
 # ---- tables
@@ -59,7 +60,7 @@ def create(i, rows):
 
 # ---- queries
 
-# Each is (kind of A, kind of B or None, text). A and B are the tables.
+# Each is (kind of A, kind of B or None, text). A and B are the tables. A fourth says what SQLite is asked in place of the text.
 def with_cases():
     """A CASE beside a join key, whose condition is known when the query is planned, once a subquery has run, or never."""
     known = ['true', 'false', 'null', '(select count(*) >= 0 from B)', '(select count(*) < 0 from B)', '(select max(k) > 0 from B)']
@@ -220,6 +221,42 @@ def written():
         yield 'rows3' if i // 3 % 3 else 'rows4', None, f'{list(WRITES)[i % 3]}: {q}'
 
 
+def grouped():
+    """ROLLUP, CUBE and GROUPING SETS over joins and single tables, with what SQLite is asked: a grouping for each set, one after the other."""
+    joins = ['A a join B b on a.x = b.x', 'A a left join B b on a.x = b.x', 'A a right join B b on a.x = b.x', 'A a full join B b on a.k = b.k', 'A a join B b on a.k = b.k', 'A a left join B b on a.k = b.k and b.x > 0', "A a join B b on a.x = b.x where b.s <> 'b'",
+             '(select * from A union all select * from A where x > 0) a join B b on a.x = b.x', 'A a left join B b on a.x = b.x where b.k is null']
+    lists = [('b.x', 'b.k'), ('b.s', 'b.k'), ('b.s', 'b.x'), ('a.k', 'b.s'), ('a.s', 'b.k'), ('a.x', 'a.s'), ('b.x', 'b.s', 'a.k'), ('b.s', 'a.s', 'b.k'), ('b.k', 'b.x', 'b.s')]
+    aggs = ['count(*)', 'sum(a.x), count(b.k)', 'min(a.s), max(b.s)', 'count(distinct a.k), sum(b.x)', 'count(distinct b.s)', "count(*) filter (where a.s = 'b'), max(b.x)"]
+    def how(keys):
+        n = len(keys)
+        up = [keys[:i] for i in range(n, -1, -1)]
+        cube = [tuple(k for i, k in enumerate(keys) if not m >> i & 1) for m in range(1 << n)]
+        said = lambda sets: 'grouping sets (' + ', '.join(f'({", ".join(x)})' for x in sets) + ')'
+        yield f'rollup ({", ".join(keys)})', up
+        yield f'cube ({", ".join(keys)})', cube
+        for some in ([keys, ()], [keys, keys[:1]], [keys[:1], keys[1:]], [keys, keys[1:], keys[:1]], [keys[1:], keys, keys]):
+            yield said(some), some
+        yield f'{keys[0]}, rollup ({", ".join(keys[1:])})', up[:-1]
+    def both(source, keys, sets, group, agg, having=''):
+        bits = lambda x: sum(1 << len(keys) - 1 - i for i, k in enumerate(keys) if k not in x)
+        one = [f"select {', '.join(k if k in x else 'null' for k in keys)}, {bits(x)}, {agg} from {source}{' group by ' + ', '.join(x) if x else ''}{having and ' having ' + having}" for x in sets]
+        return f"select {', '.join(keys)}, grouping({', '.join(keys)}), {agg} from {source} group by {group}{having and ' having ' + having}", ' union all '.join(one)
+    n = 0
+    for j, source in enumerate(joins):
+        for i, keys in enumerate(lists):
+            for h, (group, sets) in enumerate(how(keys)):
+                n += 1
+                having = 'count(*) > 1' if n % 7 == 0 else ''
+                # One row that meets three others, for groups whose keys neither rise nor fall, or several that meet several.
+                a, b = ('rows1', 'rows3') if 'a.k = b.k' in source or n % 4 == 0 else ('numbers2', 'rows2') if n % 4 == 1 else ('rows2', 'rows2')
+                yield a, b, *both(source, keys, sets, group, aggs[(n + i + j) % len(aggs)], having)
+    for keys in (('a.k', 'a.x'), ('a.s', 'a.k'), ('a.x', 'a.s'), ('a.k', 'a.x', 'a.s')):
+        for group, sets in how(keys):
+            for agg in ('count(*), sum(a.x)', 'count(distinct a.x), min(a.s)', 'count(a.s)'):
+                n += 1
+                yield 'numbers3' if n % 2 else 'rows3', None, *both('A a', keys, sets, group, agg)
+
+
 # How rows are written, and what is asked of them then. Each goes on where the rows of a query stand for Q.
 WRITES = {
     'copy': "copy (Q) to '{d}/f{u}.parquet' (format parquet) ;; select * from '{d}/f{u}.parquet'",
@@ -227,17 +264,17 @@ WRITES = {
     'insert': 'create table w{u} as select * from (Q) q where x = 0 ;; insert into w{u} select * from (Q) q where x > 0 ;; select * from w{u} ;; drop table w{u}',
 }
 
-KINDS = {'cases': with_cases, 'bounds': bounded, 'shared': together, 'joins': joined, 'windows': windowed, 'limits': limited, 'writes': written}
+KINDS = {'cases': with_cases, 'bounds': bounded, 'shared': together, 'joins': joined, 'windows': windowed, 'limits': limited, 'writes': written, 'sets': grouped, 'changes': changes.changed, 'turns': changes.turned}
 
 
 def queries(part, text):
     seen = {}
     for name, f in KINDS.items():
         if part in name:
-            for a, b, q in f():
+            for a, b, q, *want in f():
                 if text in q:
-                    seen.setdefault((a, b, q), None)
-    return list(seen)
+                    seen.setdefault((a, b, q), want[0] if want else None)
+    return [(*q, want) for q, want in seen.items()]
 
 
 # ---- both engines
@@ -269,12 +306,28 @@ def shown(v):
     return 'NULL' if v is None else str(v)
 
 
+# What a MERGE may say of rows that it can't change.
+MAY_FAIL = re.compile(r'error [^/]*what: (several rows of the source match the same row|a row met the error of WHEN)[^/]*?(?= / |$)')
+
 SAME = {'true': '1', 'false': '0'}
 
 
 def expected(db, text, in_order):
     rows = ['|'.join(map(shown, r)) for r in db.execute(text)]
     return ';'.join(rows if in_order else sorted(rows))
+
+
+def told(db, want, t, u):
+    """What several statements answer, or that one of them fails, from the queries that changes.py makes of them."""
+    if isinstance(want, str):
+        return expected(db, named(want).replace('{0}', str(t)).replace('{1}', str(u)), False)
+    start, inside, n, looks, instead = want
+    ask = lambda q: expected(db, named(f'{start} {q}').replace('{0}', str(t)).replace('{1}', str(u)), False)
+    fails = lambda ks: ks and ask(' union all '.join(f'select why from e{k}' for k in ks))
+    if fails(range(1, inside + 1)):
+        rest = told(db, instead, t, u)
+        return rest if rest == 'error' else f'error / {rest}'
+    return 'error' if fails(range(inside + 1, n + 1)) else ' / '.join(map(ask, looks))
 
 
 def in_numbers(said):
@@ -284,54 +337,78 @@ def in_numbers(said):
     return ';'.join(sorted('|'.join(SAME.get(v, v) for v in r.split('|')) for r in said.split(';')))
 
 
-def run(driver, asked, rows, places, memory=0):
-    """The queries with a wrong answer, with the first of each. Operators may take `memory` bytes, if it isn't 0."""
+def compare(said, asked, rows, places):
+    """The queries whose answers in file `said` are wrong, by their number, with the first of each, and how many answers there are."""
     db = sqlite3.connect(':memory:')
     db.executescript(';'.join(f'create table t{i} (k integer, x integer, s text)' for i in range(len(rows))))
     for i, r in enumerate(rows):
         db.executemany(f'insert into t{i} values (?, ?, ?)', r)
-    wrong, refused, count = {}, collections.Counter(), 0
+    texts = [for_sqlite(named(q.partition(': ')[2] if q.partition(': ')[0] in WRITES else q)) for _, _, q, _ in asked]
+    wrong, count = {}, 0
+    for line in open(said):
+        q, i, got = line.rstrip('\n').split(' ', 2) if line[:1].isdigit() else sys.exit(line)
+        q, i = int(q), int(i)
+        count += 1
+        a, b, text, want = asked[q]
+        if got.startswith('error') and not (want and MAY_FAIL.match(got)):
+            wrong.setdefault(q, (i, got, ''))
+            continue
+        (first, n), (second, _) = places[a], places[b] if b else (0, 1)
+        t, u = first + i % n, second + i // n
+        right = told(db, want, t, u) if want else expected(db, texts[q].replace('{0}', str(t)).replace('{1}', str(u)), ordered(text))
+        if (MAY_FAIL.sub('error', got) if want else in_numbers(got)) != right and (q not in wrong or not wrong[q][3:] or wrong[q][0] > i):
+            wrong[q] = (i, got, right, rows[t], rows[u] if b else None)
+    return wrong, count
+
+
+def run(driver, asked, rows, places, memory=0):
+    """The queries with a wrong answer, with the first of each. Operators may take `memory` bytes, if it isn't 0."""
+    wrong, count = {}, 0
     with tempfile.TemporaryDirectory(dir='/dev/shm' if os.path.isdir('/dev/shm') else None) as d:
         d = pathlib.Path(d)
         (d / 'tables').mkdir()
         (d / 'made').write_text('\n'.join(create(i, r) for i, r in enumerate(rows)))
         lines = []
-        for a, b, q in asked:
+        for a, b, q, _ in asked:
             how, _, rest = q.partition(': ')
             text = WRITES[how].replace('Q', rest) if how in WRITES else q
             lines.append(','.join(map(str, places[a] + (places[b] if b else (0, 1)) + (int(ordered(q)), memory))) + ' ' + for_iceblood(named(text)))
         (d / 'asked').write_text('\n'.join(lines))
         args = [driver, d / 'tables', d / 'made', d / 'asked']
+        if any(isinstance(want, tuple) for *_, want in asked):
+            made = [x for i in sorted({places[a][0] + i for a, *_, want in asked if isinstance(want, tuple) for i in range(places[a][1])}) for x in changes.shapes(i, rows[i], literal)]
+            (d / 'made').write_text((d / 'made').read_text() + '\n' + '\n'.join(made))
         said = subprocess.run([*args, '0/0'], capture_output=True, text=True).stdout.split('\n')
         if any(x.startswith('error') for x in said):
             sys.exit('\n'.join(said))
-        cores = os.cpu_count() or 1
+        files = lambda: {x for x in (d / 'tables').rglob('*') if x.is_file()}
+        there, cores = files(), os.cpu_count() or 1
         going = [subprocess.Popen([*args, f'{k}/{cores}'], stdout=open(d / f'out{k}', 'w'), stderr=subprocess.STDOUT) for k in range(cores)]
         stopped = [p.returncode for p in going if p.wait()]
         if stopped:
             raise Stopped(f'the engine stopped with {stopped[0]}, after ' + open(d / 'out0').read()[-300:])
-        texts = [for_sqlite(named(q.partition(': ')[2] if q.partition(': ')[0] in WRITES else q)) for _, _, q in asked]
-        for k in range(cores):
-            for line in open(d / f'out{k}'):
-                q, i, got = line.rstrip('\n').split(' ', 2) if line[:1].isdigit() else sys.exit(line)
-                q, i = int(q), int(i)
-                count += 1
-                if got.startswith('error'):
-                    refused[asked[q][2]] += 1
-                    if refused[asked[q][2]] == 1:
-                        wrong.setdefault(q, (i, got, ''))
-                    continue
-                a, b = asked[q][:2]
-                (first, n), (second, _) = places[a], places[b] if b else (0, 1)
-                t, u = first + i % n, second + i // n
-                want = expected(db, texts[q].replace('{0}', str(t)).replace('{1}', str(u)), ordered(asked[q][2]))
-                if in_numbers(got) != want and (q not in wrong or wrong[q][0] > i):
-                    wrong[q] = (i, got, want, rows[t], rows[u] if b else None)
-    total = sum(places[a][1] * (places[b][1] if b else 1) for a, b, _ in asked)
+        # What was written for a statement goes with its table, or when it is rolled back.
+        if now := there ^ files():
+            wrong[0] = (0, f'{len(now)} files left over or gone, as {min(now).relative_to(d)}', 'the files that there were')
+        with multiprocessing.get_context('fork').Pool(cores) as pool:
+            for some, n in pool.starmap(compare, [(d / f'out{k}', asked, rows, places) for k in range(cores)]):
+                count += n
+                for q, w in some.items():
+                    if q not in wrong or not wrong[q][3:] or w[3:] and w[0] < wrong[q][0]:
+                        wrong[q] = w
+    total = sum(places[a][1] * (places[b][1] if b else 1) for a, b, *_ in asked)
     if count != total:
         sys.exit(f'{count} answers in place of {total}')
     return wrong, count
 
+
+# From how many rows, groups or pairs on they are split, shared out or kept apart. Those of tiny.sh are for tables of more than a few
+# rows, so here four are many, on both of the other builds. STRETCH_ROWS stays at 64, the bits of a word of marks, which tasks don't share.
+FEW = {
+    'merge': {'SPLIT_GROUPS': 1, 'PIECE_GROUPS': 1, 'COPIED': 2, 'SPLIT_PAIRS': 1, 'LEAST_STRETCH': 1}, 'pair_split': {'PARTITION_PAIRS': 1}, 'complete': {'LEAST_PART': 1, 'REST_GROUPS': 2},
+    'worker': {'LOCAL_GROUPS': 2}, 'groups': {'MIN_SLIDE': 1}, 'winners': {'WINNER_ROWS': 1}, 'sort': {'SPLIT_ROWS': 2, 'RANKED': 1}, 'leading': {'THIN_ROWS': 1},
+    'leading_groups': {'PIECE_ROWS': 1, 'COUNTED_ROWS': 1}, 'distinct': {'HANDED': 2, 'HANDED_LEAST': 1}, 'cluster': {'CLUSTER_ROWS': 1, 'CLUSTER_FROM': 2}, 'parcels': {'PARCEL_PAIRS': 1}, '../engine/window_limit': {'MIN_ROWS': 1},
+}
 
 # What makes tables of a few rows go to disk and through it in pieces, with as little memory as MEMORY says: constants of pkg/exec
 # besides those of tiny.sh.
@@ -355,7 +432,7 @@ SPILLING = [
 ]
 LIMITS = {'normal': [0], 'tiny': [0], 'spilling': [100, 400]}
 # The parts that a build runs with so much memory, where it isn't all of them. The build that spills has the limits of the tiny one too.
-ONLY = {('tiny', 0): ['cases', 'bounds', 'shared', 'joins'], ('spilling', 100): ['windows', 'limits', 'writes']}
+ONLY = {('normal', 0): [k for k in KINDS if k != 'sets'], ('tiny', 0): ['cases', 'bounds', 'shared', 'joins', 'sets'], ('spilling', 100): ['windows', 'limits', 'writes']}
 
 
 def build(into, limits):
@@ -366,6 +443,13 @@ def build(into, limits):
         subprocess.run(['sh', '-ec', '\n'.join(small)], cwd=into, check=True)
         f = into / 'pkg/engine/id_texts.blood'
         f.write_text(re.sub(r'(?m)^(priv const LEAST_IDS: f64 = ).*', r'\g<1>0.0', f.read_text()))
+        for file, values in FEW.items():
+            f = into / 'pkg/exec' / f'{file}.blood'
+            for name, value in values.items():
+                text, n = re.subn(rf'(?m)^((?:priv |pub )?const {name}: u64 = ).*', rf'\g<1>{value}', f.read_text())
+                if n != 1:
+                    sys.exit(f'{file}.blood has no single {name}')
+                f.write_text(text)
     for file, old, new in SPILLING if limits == 'spilling' else []:
         f = into / 'pkg/exec' / file
         if f.read_text().count(old) != 1:
@@ -392,12 +476,17 @@ def seeded(tmp, only):
         whole = f.read_text()
         if whole.count(old) != 1:
             sys.exit(f'{place} has {whole.count(old)} places like: {old}')
+        asked = queries(which, text)
+        answers = lambda: run(plans.compile_driver(made[limits], 'engine'), asked, rows, places, LIMITS[limits][-1])[0]
         f.write_text(whole.replace(old, new.removeprefix('\n')))
         try:
-            wrong = [queries(which, text)[q][2] for q in run(plans.compile_driver(made[limits], 'engine'), queries(which, text), rows, places, LIMITS[limits][-1])[0]]
+            wrong = [asked[q][2] for q in answers()]
+            f.write_text(whole)
         except Stopped as e:
             wrong = [str(e).splitlines()[0]]
-        f.write_text(whole)
+            f.write_text(whole)
+            # That is the bug's doing only if the engine gets to the end without it.
+            answers()
         total += 1
         missed += not wrong
         print(f'{"found" if wrong else "MISSED":8} {place}: {old.strip()[:90]}' + ''.join(f'\n         {x}' for x in wrong[:1]), flush=True)
