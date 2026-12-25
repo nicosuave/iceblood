@@ -136,6 +136,7 @@ class Connection {
       x.responseType = 'arraybuffer'
       for (const name in headers) x.setRequestHeader(name, headers[name])
       x.send(body)
+      if (x.status === 0) throw new Error('refused') // which Firefox doesn't throw by itself
       return x
     }
     const bucket = this.closedBucket(method, url)
@@ -332,6 +333,7 @@ export class Host {
       web_put: (what, at, n) => {
         const bytes = this.view(at, n).slice()
         if (what === 0) this.answer.rows.push(bytes)
+        else if (what === 4) this.say?.(bytes)
         else this.answer[{ 1: 'error', 2: 'stats', 3: 'text' }[what]] = JSON.parse(new TextDecoder().decode(bytes))
       },
     }

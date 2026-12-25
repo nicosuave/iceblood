@@ -10,8 +10,8 @@ As far as is known they translate no upstream code, and they are not listed.
 ## Blood packages
 
 Vendored from Blood v0.0.19 (<https://github.com/anomalyco/blood>) and modified: `pkg/arrow`, `pkg/bitmap`, `pkg/lz4`,
-`pkg/parquet`, `pkg/time`, `pkg/tls`. Copyright (c) 2026 Anomaly. [MIT License](#mit-license); each directory has its
-`LICENSE`.
+`pkg/parquet`, `pkg/time`, `pkg/tls`, and `pkg/zstd` from its `std.compress.zstd`. Copyright (c) 2026
+Anomaly. [MIT License](#mit-license); each directory has its `LICENSE`.
 
 ## DuckDB
 

@@ -413,7 +413,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `python` | Python package: runs `iceblood pipe` as a subprocess and reads Arrow from it ([protocol](pipe.md)) |
 | `pkg/shell` | Interactive shell: line editor, completion, dot commands, and output formats |
 | `apps/web` | WebAssembly module and its JavaScript host for browsers (see [WebAssembly](webassembly.md)) |
-| `apps/notebook`, `pkg/notebook` | The notebook's window; its file format, text editing, and the messages between window and engine |
+| `apps/notebook`, `pkg/notebook` | The notebook's window, also for browsers (`web/`); its file format, text editing, and the messages between window and engine |
 
 ### SQL and execution
 
@@ -472,6 +472,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/results` | Query result to Arrow record-batch conversion |
 | `pkg/desk` | Results that the engine keeps for the notebook's window: blocks of rows as Arrow, arrangements, queries, copies |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
+| `pkg/zstd` | Zstandard decompression of Parquet pages, adapted from Blood's `std.compress.zstd` |
 | `pkg/client` | Parallel HTTP Arrow stream client |
 | `pkg/adbc` | Native C-ABI ADBC driver shared library |
 | `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |
