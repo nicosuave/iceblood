@@ -24,8 +24,6 @@ priv struct Unit {
     priv share: f64,
     /// The rows of the table to be read for it, or 0 when its rows are in memory or made by a query.
     priv read: f64,
-    /// Columns carried out of this input into a build hash table (0 for semi/anti joins).
-    priv width: u64 = 1,
 }
 
 priv enum Tree {
@@ -38,33 +36,18 @@ priv enum Tree {
 /// Costs are in rows, weighted by about how long one takes.
 /// Keeping a row takes writing all its columns, joining the workers' parts and indexing the key: 20 times a lookup in a
 /// small table when measured. Counted lower, since the keys of what is kept also filter the scans that follow.
-/// Wider build rows cost more to materialize, gently breaking ties toward narrower build sides without overriding cardinality.
-priv fn build_cost(rows: f64, width: f64 = 1.0) -> f64 {
-    rows * (8.0 + 0.15 * std.num.min(std.num.max(width - 1.0, 0.0), 32.0))
-}
-
-/// Columns materialized when building a hash table on the inputs in `s`.
-priv fn subset_width(us: Vec<Unit>, s: u64) -> f64 {
-    let w: u64 = 0
-    let m: u64 = s
-    while m > 0 {
-        let i: u64 = std.u64.trailing_zeros(m)
-        w += us[i].width
-        m = m & (m - 1)
-    }
-    std.num.max(w, 1).to_f64()
-}
+priv fn build_cost(rows: f64) -> f64 { rows * 8.0 }
 
 /// Looking up one row in a table of `built` rows: a table that outgrows a cache costs more.
 priv fn probe_cost(built: f64) -> f64 { if built < 30000.0 { 1.0 } else if built < 1000000.0 { 2.0 } else { 4.0 } }
 
 /// Whether a hung input should be probed with the left side's rows as the build side.
-priv fn swaps(kind: JoinType, left: f64, right: f64, left_w: f64 = 1.0, right_w: f64 = 1.0) -> bool {
-    kind is .Semi | .Anti | .Mark && build_cost(left, left_w) + right * probe_cost(left) < build_cost(right, right_w) + left * probe_cost(right)
+priv fn swaps(kind: JoinType, left: f64, right: f64) -> bool {
+    kind is .Semi | .Anti | .Mark && build_cost(left) + right * probe_cost(left) < build_cost(right) + left * probe_cost(right)
 }
 
-priv fn hang_cost(kind: JoinType, left: f64, right: f64, left_w: f64 = 1.0, right_w: f64 = 1.0) -> f64 {
-    if swaps(kind, left, right, left_w, right_w) { build_cost(left, left_w) + right * probe_cost(left) } else { build_cost(right, right_w) + left * probe_cost(right) }
+priv fn hang_cost(kind: JoinType, left: f64, right: f64) -> f64 {
+    if swaps(kind, left, right) { build_cost(left) + right * probe_cost(left) } else { build_cost(right) + left * probe_cost(right) }
 }
 
 /// Reading a row's filter columns, or its other columns. Decoding 2.9 million store_sales in TPC-DS Q17 took 17 ns a row,
@@ -148,36 +131,21 @@ priv struct Best {
     priv first: u64,
 }
 
-priv const NO_BEST: Best = Best { rows: 0.0, least: 0.0, cost: -1.0, left: 0, first: 0 }
-
 /// What it costs to have the rows of `b`.
 priv fn whole(us: Vec<Unit>, b: Best) -> f64 { b.cost + read_cost(us[b.first], b.rows, b.least) }
 
 /// The rows to cost a hash table on the inputs in `s` by. See [[Unit.built]].
 priv fn built_rows(us: Vec<Unit>, s: u64, rows: f64) -> f64 { if s & (s - 1) == 0 { us[std.u64.trailing_zeros(s)].built } else { rows } }
 
-/// Up to this many inputs, disconnected cross-product (`Pairs.Any`) DP is also enumerated exhaustively.
 priv const WIDEST: u64 = 13
-
-/// Connected-subgraph DPhyp limit (fits cleanly in a u64 bitmask).
-priv const MAX_DPHYP: u64 = 60
-
-/// Caps on DPhyp work so dense cliques or huge stars fall back cleanly to greedy within a few ms.
-/// 800_000 covers all graphs up to n=13 (including full K13 at 788,970 pairs) plus 14-20+ table chains/stars/snowflakes.
-priv const MAX_DPHYP_PAIRS: u64 = 800_000
-priv const MAX_DPHYP_STATES: u64 = 65_536
-priv const MAX_DPHYP_STEPS: u64 = 1_600_000
 
 /// The cheapest order found. `edges` are other equalities, as the sets of inputs they read.
 priv fn order(us: Vec<Unit>, edges: Vec<Edge>) -> Tree requires us.len() > 0 {
-    let n: u64 = us.len()
-    if n == 1 { return .Leaf(0) }
-    if n > MAX_DPHYP { return greedy(us, edges) }
-    let modes: Vec<Pairs> = if n <= WIDEST { [Pairs.Tied, .Compared, .Any] } else { [Pairs.Tied, .Compared] }
-    for pairs in modes {
-        if search_dphyp(us, edges, pairs) is .Some(res) {
-            return unperm_tree(tree_of_map(res.dp, res.full, res.us), res.perm)
-        }
+    if us.len() > WIDEST { return greedy(us, edges) }
+    let full: u64 = (1u64 << us.len()) - 1
+    for pairs in [Pairs.Tied, .Compared, .Any] {
+        let best: Vec<Best> = search(us, edges, pairs)
+        if best[full].cost >= 0.0 { return tree_of(best, full, us) }
     }
     greedy(us, edges)
 }
@@ -217,10 +185,8 @@ priv fn pairs_passing(edges: Vec<Edge>, p: u64, b: u64, x: f64, y: f64, linked: 
 priv const FEWEST_KEYS: f64 = 1000.0
 
 /// Hung input `u` joined to `l`, the inputs in `left`, which makes `rows` rows.
-priv fn hang_on(us: Vec<Unit>, u: Unit, l: Best, rows: f64, left: u64) -> Best {
-    let lw: f64 = subset_width(us, left)
-    let rw: f64 = std.num.max(u.width, 1).to_f64()
-    Best { rows: rows, least: std.num.min(l.least * u.share, rows), cost: l.cost + hang_cost(u.kind, l.rows, u.rows, lw, rw) + rows + read_cost(u, u.rows, u.rows), left: left, first: l.first }
+priv fn hang_on(u: Unit, l: Best, rows: f64, left: u64) -> Best {
+    Best { rows: rows, least: std.num.min(l.least * u.share, rows), cost: l.cost + hang_cost(u.kind, l.rows, u.rows) + rows + read_cost(u, u.rows, u.rows), left: left, first: l.first }
 }
 
 /// The rows of `p`, the inputs in `left`, probed against those of `b`, the inputs in `right`, which makes `rows` rows, or `least`.
@@ -228,7 +194,7 @@ priv fn probe_with(us: Vec<Unit>, p: Best, b: Best, rows: f64, least: f64, left:
     let built: f64 = built_rows(us, right, b.rows)
     // The build side's keys filter the probe side's scan, so rows without a match cost little.
     let probed: f64 = std.num.min(p.rows, rows) + p.rows * 0.1
-    Best { rows: rows, least: least, cost: p.cost + whole(us, b) + build_cost(built, subset_width(us, right)) + probed * probe_cost(built) + rows, left: left, first: p.first }
+    Best { rows: rows, least: least, cost: p.cost + whole(us, b) + build_cost(built) + probed * probe_cost(built) + rows, left: left, first: p.first }
 }
 
 /// A new order must cost less than this share of the one it replaces. Sizes past the next join are still
@@ -237,35 +203,31 @@ priv const BETTER: f64 = 0.7
 
 /// The cheapest order, if it is clearly cheaper than `old`, an order of the same inputs. Otherwise `old`.
 priv fn better_order(us: Vec<Unit>, edges: Vec<Edge>, old: Tree) -> Tree requires us.len() > 0 {
-    let n: u64 = us.len()
-    if n == 1 || n > MAX_DPHYP { return old.clone() }
-    let modes: Vec<Pairs> = if n <= WIDEST { [Pairs.Tied, .Compared, .Any] } else { [Pairs.Tied, .Compared] }
-    for pairs in modes {
-        let .Some(res) = search_dphyp(us, edges, pairs) else { continue }
-        let .Some(goal) = res.dp.lookup(res.full) else { continue }
-        let (_, was) = weigh_map(res.us, res.edges, res.dp, perm_tree(old, res.inv))
-        return if was.cost >= 0.0 && whole(res.us, goal) >= whole(res.us, was) * BETTER { old.clone() } else { unperm_tree(tree_of_map(res.dp, res.full, res.us), res.perm) }
+    if us.len() > WIDEST { return old.clone() }
+    let full: u64 = (1u64 << us.len()) - 1
+    for pairs in [Pairs.Tied, .Compared, .Any] {
+        let best: Vec<Best> = search(us, edges, pairs)
+        if best[full].cost < 0.0 { continue }
+        let (_, was) = weigh(us, edges, best, old)
+        return if was.cost >= 0.0 && whole(us, best[full]) >= whole(us, was) * BETTER { old.clone() } else { tree_of(best, full, us) }
     }
     old.clone()
 }
 
 /// The inputs in `t` and what it costs, by the sizes in `best`. The cost is negative if some part of it
 /// has none there.
-priv fn weigh_map(us: Vec<Unit>, edges: Vec<Edge>, best: Map<u64, Best>, t: Tree) -> (u64, Best) {
+priv fn weigh(us: Vec<Unit>, edges: Vec<Edge>, best: Vec<Best>, t: Tree) -> (u64, Best) {
     match t {
-        .Leaf(k) => (1u64 << k, best.lookup(1u64 << k) ?? NO_BEST),
+        .Leaf(k) => (1u64 << k, best[1u64 << k]),
         .Hang { left, unit } => {
-            let (s, l) = weigh_map(us, edges, best, left)
-            let all: u64 = s | (1u64 << unit)
-            let target: Best = best.lookup(all) ?? NO_BEST
-            (all, if l.cost < 0.0 || target.cost < 0.0 { NO_BEST } else { hang_on(us, us[unit], l, target.rows, s) })
+            let (s, l) = weigh(us, edges, best, left)
+            let all: u64 = s | (1 << unit)
+            (all, if l.cost < 0.0 || best[all].cost < 0.0 { best[0] } else { hang_on(us[unit], l, best[all].rows, s) })
         }
         .Inner { probe, build } => {
-            let (ps, p) = weigh_map(us, edges, best, probe)
-            let (bs, b) = weigh_map(us, edges, best, build)
-            let all: u64 = ps | bs
-            let target: Best = best.lookup(all) ?? NO_BEST
-            (all, if p.cost < 0.0 || b.cost < 0.0 || target.cost < 0.0 || is_inside_out(us, edges, ps, bs, link(us, ps, bs).linked) { NO_BEST } else { probe_with(us, p, b, target.rows, target.least, ps, bs) })
+            let (ps, p) = weigh(us, edges, best, probe)
+            let (bs, b) = weigh(us, edges, best, build)
+            (ps | bs, if p.cost < 0.0 || b.cost < 0.0 || best[ps | bs].cost < 0.0 || is_inside_out(us, edges, ps, bs, link(us, ps, bs).linked) { best[0] } else { probe_with(us, p, b, best[ps | bs].rows, best[ps | bs].least, ps, bs) })
         }
     }
 }
@@ -273,7 +235,7 @@ priv fn weigh_map(us: Vec<Unit>, edges: Vec<Edge>, best: Map<u64, Best>, t: Tree
 /// Which sets of inputs may be joined to each other: those that an equality ties, that any condition compares, or all. A product
 /// of two inputs that nothing compares is only made if the others can't be reached without. DuckDB's join graph has an edge for
 /// each comparison as well.
-@derive(Copy, Eq)
+@derive(Copy)
 priv enum Pairs { Tied, Compared, Any }
 
 /// Whether the input in `s` is known to have few rows, so that no estimate can be wrong about it.
@@ -287,336 +249,21 @@ priv fn is_few(us: Vec<Unit>, s: u64) -> bool {
 /// probe row meets all rows of the build side, whose conditions [[found_together]] can only search for if they are few.
 priv fn is_inside_out(us: Vec<Unit>, edges: Vec<Edge>, p: u64, b: u64, linked: bool) -> bool { !linked && is_few(us, p) && !is_few(us, b) && !spans(edges, p, b) }
 
-/// Result of a connected-subgraph DPhyp search in permuted node coordinates (base inputs first, hung inputs topologically sorted after).
-priv struct DphypResult {
-    priv us: Vec<Unit>,
-    priv edges: Vec<Edge>,
-    priv dp: Map<u64, Best>,
-    priv perm: Vec<u64>,
-    priv inv: Vec<u64>,
-    priv full: u64,
-}
-
-/// Working state of Moerkotte & Neumann's `DPhyp` over a hypergraph with inner-join edges, multi-table hyperedges, and
-/// dependency-guarded outer/semi/anti/mark (hung) inputs.
-priv struct HypGraph {
-    priv us: Vec<Unit>,
-    priv edges: Vec<Edge>,
-    priv n: u64,
-    priv n_base: u64,
-    priv base_mask: u64,
-    priv hung_mask: u64,
-    priv adj: Vec<u64>,
-    priv hyper: Vec<u64>,
-    priv pairs_mode: Pairs,
-    priv dp: Map<u64, Best>,
-    priv pairs: u64 = 0,
-    priv steps: u64 = 0,
-    priv aborted: bool = false,
-}
-
-/// Next non-empty subset of `mask` strictly greater than `sub`, or 0 when exhausted.
-@inline(always)
-@overflow(wrap)
-priv fn next_subset(sub: u64, mask: u64) -> u64 { ((sub | (mask ^ std.u64.MAX)) + 1) & mask }
-
-/// Bitmask of all bits `0..=min_bit(s)`.
-@inline(always)
-@overflow(wrap)
-priv fn low_mask(s: u64) -> u64 {
-    let low: u64 = s & (0u64 - s)
-    low | (low - 1)
-}
-
-/// Maps bitmask `m` through inverse permutation `inv` (`orig -> permuted`).
-priv fn perm_mask(m: u64, inv: Vec<u64>) -> u64 {
-    let out: u64 = 0
-    let rem: u64 = m
-    while rem > 0 {
-        let i: u64 = std.u64.trailing_zeros(rem)
-        out = out | (1u64 << inv[i])
-        rem = rem & (rem - 1)
-    }
-    out
-}
-
-priv fn perm_tree(t: Tree, inv: Vec<u64>) -> Tree {
-    match t {
-        .Leaf(k) => .Leaf(inv[k]),
-        .Inner { probe, build } => .Inner { probe: perm_tree(probe, inv), build: perm_tree(build, inv) },
-        .Hang { left, unit } => .Hang { left: perm_tree(left, inv), unit: inv[unit] },
-    }
-}
-
-priv fn unperm_tree(t: Tree, perm: Vec<u64>) -> Tree {
-    match t {
-        .Leaf(k) => .Leaf(perm[k]),
-        .Inner { probe, build } => .Inner { probe: unperm_tree(probe, perm), build: unperm_tree(build, perm) },
-        .Hang { left, unit } => .Hang { left: unperm_tree(left, perm), unit: perm[unit] },
-    }
-}
-
-/// Orders nodes with all base inputs first (`0..n_base`) and all hung inputs in topological order of `needs` (`n_base..n`).
-/// Returns `.None` if hung dependencies form a cycle or there are no base inputs.
-priv fn build_perm(us: Vec<Unit>) -> Option<(Vec<u64>, Vec<u64>, u64)> {
+priv fn search(us: Vec<Unit>, edges: Vec<Edge>, pairs: Pairs) -> Vec<Best> {
     let n: u64 = us.len()
-    let perm: Vec<u64> = []
-    let placed: u64 = 0
-    for i in 0..n {
-        if !us[i].hung {
-            perm.push(i)
-            placed = placed | (1u64 << i)
-        }
-    }
-    let n_base: u64 = perm.len()
-    if n_base == 0 { return .None }
-    while perm.len() < n {
-        let progress: bool = false
-        for i in 0..n {
-            let bit: u64 = 1u64 << i
-            if (placed & bit) != 0 { continue }
-            if (us[i].needs & placed) == us[i].needs {
-                perm.push(i)
-                placed = placed | bit
-                progress = true
-            }
-        }
-        if !progress { return .None }
-    }
-    let inv: Vec<u64> = Vec.filled<u64>(n, 0)
-    for d in 0..n { inv[perm[d]] = d }
-    .Some((move perm, move inv, n_base))
-}
-
-/// Nodes in `V \ (s | x)` reachable from `s` by a simple edge, a hyperedge, or a hung dependency satisfied by `s`.
-@overflow(wrap)
-priv fn HypGraph.neighborhood(g: HypGraph, s: u64, x: u64) -> u64 {
-    let forbid: u64 = s | x
-    let out: u64 = 0
-    let m: u64 = s & g.base_mask
-    while m > 0 {
-        let i: u64 = std.u64.trailing_zeros(m)
-        out = out | g.adj[i]
-        m = m & (m - 1)
-    }
-    out = out & (forbid ^ std.u64.MAX)
-    for r in g.hyper {
-        if (r & s) == 0 { continue }
-        let rem: u64 = r & (s ^ std.u64.MAX)
-        if rem == 0 || (rem & x) != 0 { continue }
-        out = out | (rem & (0u64 - rem))
-    }
-    for h in g.n_base..g.n {
-        let bit: u64 = 1u64 << h
-        if (forbid & bit) != 0 { continue }
-        let needs: u64 = g.us[h].needs
-        if (needs & s) == needs { out = out | bit }
-    }
-    out
-}
-
-/// Whether `made` beats `prev` (strictly cheaper, or on exact tie prefers the larger probe mask as descending subset DP did).
-priv fn is_better_plan(us: Vec<Unit>, made: Best, prev: Option<Best>) -> bool {
-    let .Some(old) = prev else { return true }
-    let (mc, oc): (f64, f64) = (whole(us, made), whole(us, old))
-    mc < oc || (mc == oc && made.left > old.left)
-}
-
-/// Evaluates joining connected subgraphs `s1` and `s2` (either hanging a single hung node or inner-joining both directions).
-priv fn emit_csg_cmp(mut g: HypGraph, s1: u64, s2: u64) {
-    if g.aborted { return }
-    g.pairs += 1
-    if g.pairs > MAX_DPHYP_PAIRS { g.aborted = true; return }
-    let .Some(b1) = g.dp.lookup(s1) else { return }
-    let union_s: u64 = s1 | s2
-    if (s2 & (s2 - 1)) == 0 && (s2 & g.hung_mask) != 0 {
-        let h: u64 = std.u64.trailing_zeros(s2)
-        if (g.us[h].needs & s1) != g.us[h].needs { return }
-        let made: Best = hang_on(g.us, g.us[h], b1, b1.rows * g.us[h].share, s1)
-        if g.dp.lookup(union_s) is .Some(prev) {
-            if whole(g.us, made) < whole(g.us, prev) { g.dp.insert(union_s, made) }
-        } else {
-            g.dp.insert(union_s, made)
-            if g.dp.len() > MAX_DPHYP_STATES { g.aborted = true }
-        }
-        return
-    }
-    let .Some(b2) = g.dp.lookup(s2) else { return }
-    let k: Link = link(g.us, s1, s2)
-    let near: bool = match g.pairs_mode {
-        .Tied => k.linked || spans(g.edges, s1, s2),
-        .Compared => k.linked || g.edges.any(|e: Edge| -> bool { e.spans(s1, s2) }),
-        .Any => true,
-    }
-    if !near { return }
-    let prev: Option<Best> = g.dp.lookup(union_s)
-    let pass: f64 = pairs_passing(g.edges, s1, s2, b1.rows, b2.rows, k.linked)
-    let rows: f64 = if prev is .Some(f) { f.rows } else { b1.rows * b2.rows * k.factor * pass }
-    let least: f64 = if prev is .Some(f) { f.least } else { std.num.min(b1.least * b2.least * k.least * pass, rows) }
-    let best_found: Option<Best> = prev
-    if !is_inside_out(g.us, g.edges, s1, s2, k.linked) {
-        let made: Best = probe_with(g.us, b1, b2, rows, least, s1, s2)
-        if is_better_plan(g.us, made, best_found) { best_found = .Some(made) }
-    }
-    if !is_inside_out(g.us, g.edges, s2, s1, k.linked) {
-        let made: Best = probe_with(g.us, b2, b1, rows, least, s2, s1)
-        if is_better_plan(g.us, made, best_found) { best_found = .Some(made) }
-    }
-    if best_found is .Some(f) {
-        g.dp.insert(union_s, f)
-        if g.dp.len() > MAX_DPHYP_STATES { g.aborted = true }
-    }
-}
-
-priv fn enumerate_cmp_rec(mut g: HypGraph, s1: u64, s2: u64, x: u64) {
-    if g.aborted { return }
-    let n_mask: u64 = g.neighborhood(s2, x)
-    if n_mask == 0 { return }
-    let sub: u64 = 0
-    loop {
-        if g.aborted { return }
-        g.steps += 1
-        if g.steps > MAX_DPHYP_STEPS { g.aborted = true; return }
-        sub = next_subset(sub, n_mask)
-        if sub == 0 { break }
-        let s2_new: u64 = s2 | sub
-        if g.dp.contains(s2_new) { emit_csg_cmp(mut g, s1, s2_new) }
-    }
-    let next_x: u64 = x | n_mask
-    sub = 0
-    loop {
-        if g.aborted { return }
-        sub = next_subset(sub, n_mask)
-        if sub == 0 { break }
-        enumerate_cmp_rec(mut g, s1, s2 | sub, next_x)
-    }
-}
-
-priv fn emit_csg(mut g: HypGraph, s1: u64) {
-    if g.aborted { return }
-    let x: u64 = s1 | low_mask(s1)
-    let n_mask: u64 = g.neighborhood(s1, x)
-    let rem: u64 = n_mask
-    while rem > 0 && !g.aborted {
-        let v: u64 = 63 - std.u64.leading_zeros(rem)
-        let bit: u64 = 1u64 << v
-        rem = rem ^ bit
-        if (g.hung_mask & bit) != 0 {
-            emit_csg_cmp(mut g, s1, bit)
-        } else {
-            emit_csg_cmp(mut g, s1, bit)
-            enumerate_cmp_rec(mut g, s1, bit, x | rem | bit)
-        }
-    }
-}
-
-priv fn enumerate_csg_rec(mut g: HypGraph, s1: u64, x: u64) {
-    if g.aborted { return }
-    let n_mask: u64 = g.neighborhood(s1, x)
-    if n_mask == 0 { return }
-    let sub: u64 = 0
-    loop {
-        if g.aborted { return }
-        g.steps += 1
-        if g.steps > MAX_DPHYP_STEPS { g.aborted = true; return }
-        sub = next_subset(sub, n_mask)
-        if sub == 0 { break }
-        let s1_new: u64 = s1 | sub
-        if g.dp.contains(s1_new) { emit_csg(mut g, s1_new) }
-    }
-    let next_x: u64 = x | n_mask
-    sub = 0
-    loop {
-        if g.aborted { return }
-        sub = next_subset(sub, n_mask)
-        if sub == 0 { break }
-        enumerate_csg_rec(mut g, s1 | sub, next_x)
-    }
-}
-
-/// Runs connected-subgraph DPhyp for `pairs`. Returns `.None` if the full set is unreachable or the budget is exceeded.
-priv fn search_dphyp(us: Vec<Unit>, edges: Vec<Edge>, pairs: Pairs) -> Option<DphypResult> {
-    let n: u64 = us.len()
-    if n == 0 || n > MAX_DPHYP { return .None }
-    let .Some((perm, inv, n_base)) = build_perm(us) else { return .None }
-    let pus: Vec<Unit> = []
-    for d in 0..n {
-        let u: Unit = us[perm[d]].clone()
-        u.needs = perm_mask(u.needs, inv)
-        pus.push(move u)
-    }
-    let pedges: Vec<Edge> = [Edge { reads: perm_mask(e.reads, inv), ties: e.ties, share: e.share } for e in edges]
-    let full: u64 = (1u64 << n) - 1
-    let base_mask: u64 = (1u64 << n_base) - 1
-    let hung_mask: u64 = full ^ base_mask
-    let adj: Vec<u64> = Vec.filled<u64>(n, 0)
-    let hyper: Vec<u64> = []
-    if pairs == .Any {
-        for i in 0..n_base { adj[i] = base_mask ^ (1u64 << i) }
-    } else {
-        if n > 0 {
-            for c in 0..pus[0].distinct.len() {
-                let cls: u64 = 0
-                for i in 0..n_base { if pus[i].distinct[c] > 0.0 { cls = cls | (1u64 << i) } }
-                let m: u64 = cls
-                while m > 0 {
-                    let i: u64 = std.u64.trailing_zeros(m)
-                    adj[i] = adj[i] | (cls ^ (1u64 << i))
-                    m = m & (m - 1)
-                }
-            }
-        }
-        for e in pedges {
-            if pairs == .Tied && !e.ties { continue }
-            let eff: u64 = e.reads
-            let k: u64 = n
-            while k > n_base {
-                k -= 1
-                if (eff >> k) & 1 == 1 { eff = eff | pus[k].needs }
-            }
-            let cnt: u64 = std.u64.popcount(eff)
-            if cnt == 2 && (eff & hung_mask) == 0 {
-                let u: u64 = std.u64.trailing_zeros(eff)
-                let v: u64 = std.u64.trailing_zeros(eff ^ (1u64 << u))
-                adj[u] = adj[u] | (1u64 << v)
-                adj[v] = adj[v] | (1u64 << u)
-            } else if cnt >= 2 && !hyper.contains(eff) {
-                hyper.push(eff)
-            }
-        }
-    }
-    let dp: Map<u64, Best> = Map.new()
-    for i in 0..n_base {
-        dp.insert(1u64 << i, Best { rows: pus[i].rows, least: pus[i].rows, cost: 0.0, left: 0, first: i })
-    }
-    let g = HypGraph { us: move pus, edges: move pedges, n: n, n_base: n_base, base_mask: base_mask, hung_mask: hung_mask, adj: move adj, hyper: move hyper, pairs_mode: pairs, dp: move dp }
-    let i: u64 = n_base
-    while i > 0 && !g.aborted {
-        i -= 1
-        let s1: u64 = 1u64 << i
-        emit_csg(mut g, s1)
-        enumerate_csg_rec(mut g, s1, (1u64 << (i + 1)) - 1)
-    }
-    if g.aborted || !g.dp.contains(full) { return .None }
-    .Some(DphypResult { us: move g.us, edges: move g.edges, dp: move g.dp, perm: move perm, inv: move inv, full: full })
-}
-
-/// Exhaustive 3^n DP kept for unit-test equivalence verification against [[search_dphyp]] on small graphs.
-priv fn search_exhaustive(us: Vec<Unit>, edges: Vec<Edge>, pairs: Pairs) -> Vec<Best> {
-    let n: u64 = us.len()
-    let best: Vec<Best> = [NO_BEST for _ in 0..(1u64 << n)]
+    let best: Vec<Best> = [Best { rows: 0.0, least: 0.0, cost: -1.0, left: 0, first: 0 } for _ in 0..(1u64 << n)]
     let hung: u64 = 0
     for i in 0..n {
-        if us[i].hung { hung = hung | (1u64 << i) } else { best[1u64 << i] = Best { rows: us[i].rows, least: us[i].rows, cost: 0.0, left: 0, first: i } }
+        if us[i].hung { hung = hung | (1 << i) } else { best[1 << i] = Best { rows: us[i].rows, least: us[i].rows, cost: 0.0, left: 0, first: i } }
     }
     for s in 1..(1u64 << n) {
         if s & (s - 1) == 0 { continue }
-        let found: Best = NO_BEST
+        let found = Best { rows: 0.0, least: 0.0, cost: -1.0, left: 0, first: 0 }
         for i in 0..n {
             if (s & hung) >> i & 1 == 0 { continue }
-            let l: u64 = s ^ (1u64 << i)
+            let l: u64 = s ^ (1 << i)
             if best[l].cost < 0.0 || us[i].needs & l != us[i].needs { continue }
-            let made: Best = hang_on(us, us[i], best[l], best[l].rows * us[i].share, l)
+            let made: Best = hang_on(us[i], best[l], best[l].rows * us[i].share, l)
             if found.cost < 0.0 || whole(us, made) < whole(us, found) { found = made }
         }
         let p: u64 = (s - 1) & s
@@ -644,7 +291,7 @@ priv fn search_exhaustive(us: Vec<Unit>, edges: Vec<Edge>, pairs: Pairs) -> Vec<
     best
 }
 
-/// How many rows the inputs in `t` give joined in that order, by the same rules as in [[search_dphyp]].
+/// How many rows the inputs in `t` give joined in that order, by the same rules as in [[search]].
 priv fn tree_rows(t: Tree, us: Vec<Unit>, edges: Vec<Edge>) -> f64 {
     match t {
         .Leaf(k) => us[k].rows,
@@ -667,28 +314,28 @@ priv fn units_in(t: Tree) -> u64 {
     }
 }
 
-priv fn tree_of_map(best: Map<u64, Best>, s: u64, us: Vec<Unit>) -> Tree {
+priv fn tree_of(best: Vec<Best>, s: u64, us: Vec<Unit>) -> Tree {
     if s & (s - 1) == 0 { return .Leaf(std.u64.trailing_zeros(s)) }
-    let l: u64 = (best.lookup(s) ?? NO_BEST).left
+    let l: u64 = best[s].left
     let r: u64 = s ^ l
     if r & (r - 1) == 0 {
         let i: u64 = std.u64.trailing_zeros(r)
-        if us[i].hung { return .Hang { left: tree_of_map(best, l, us), unit: i } }
+        if us[i].hung { return .Hang { left: tree_of(best, l, us), unit: i } }
     }
-    .Inner { probe: tree_of_map(best, l, us), build: tree_of_map(best, r, us) }
+    .Inner { probe: tree_of(best, l, us), build: tree_of(best, r, us) }
 }
 
 /// Joins whichever pair makes the fewest rows, over and over.
 priv fn greedy(us: Vec<Unit>, edges: Vec<Edge>) -> Tree {
     let sets: Vec<(u64, f64, Tree)> = []
     let waiting: Vec<u64> = []
-    for i in 0..us.len() { if us[i].hung { waiting.push(i) } else { sets.push((1u64 << i, us[i].rows, .Leaf(i))) } }
+    for i in 0..us.len() { if us[i].hung { waiting.push(i) } else { sets.push((1 << i, us[i].rows, .Leaf(i))) } }
     loop {
         // A semi join that can go on now only makes later joins smaller.
         for k in waiting.clone() {
             for i in 0..sets.len() {
                 if us[k].needs & sets[i].0 != us[k].needs || !waiting.contains(k) || (us[k].share > 1.0 && sets.len() > 1) { continue }
-                sets[i] = (sets[i].0 | (1u64 << k), sets[i].1 * us[k].share, .Hang { left: sets[i].2.clone(), unit: k })
+                sets[i] = (sets[i].0 | (1 << k), sets[i].1 * us[k].share, .Hang { left: sets[i].2.clone(), unit: k })
                 waiting = [w for w in waiting if w != k]
             }
         }
@@ -698,8 +345,7 @@ priv fn greedy(us: Vec<Unit>, edges: Vec<Edge>) -> Tree {
         for i in 0..sets.len() {
             for j in 0..sets.len() {
                 let (pr, br): (f64, f64) = (built_rows(us, sets[i].0, sets[i].1), built_rows(us, sets[j].0, sets[j].1))
-                let (pw, bw): (f64, f64) = (subset_width(us, sets[i].0), subset_width(us, sets[j].0))
-                if i == j || pr < br || (pr == br && pw < bw) || (pr == br && pw == bw && i > j) { continue }
+                if i == j || pr < br || (pr == br && i > j) { continue }
                 let k: Link = link(us, sets[i].0, sets[j].0)
                 let near: bool = k.linked || spans(edges, sets[i].0, sets[j].0)
                 let rows: f64 = sets[i].1 * sets[j].1 * k.factor * pairs_passing(edges, sets[i].0, sets[j].0, sets[i].1, sets[j].1, k.linked)

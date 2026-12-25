@@ -91,6 +91,8 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `some_groups.py BIN SEED N`: `GROUP BY` and `DISTINCT` with a limit and no order over 1.5 million rows, joined to small tables or not: every row must be one of DuckDB's groups, none twice
 - `first_joined.py BIN SEED N`: `GROUP BY` with `ORDER BY` a key of a small table and a limit, over inner and outer joins that leave some keys without rows, against DuckDB. It prints how many were answered from the first keys, and how many had too few groups there.
 - `leading_keys.py BIN SEED N`: the same with keys of the big table, sorted, clustered or scattered, numbers, texts and dates with nulls, over inner, left, semi, anti, right and full joins, with 1 to 4 workers. It prints how many had a running bound.
+- `sorted_files.py BIN SEED N`: random `ORDER BY` and `LIMIT` over files sorted by one or two keys of twelve types, forwards and backwards, with nulls, NaN, deleted rows and at times a declared order that the rows don't have, as plain files and as an Iceberg table. It fails too when hardly any query leaves out the sort.
+- `late_limits.py BIN SEED N`: `LIMIT` without an order over files and row groups of which some hold only rows that pass and others few, with 25 kinds of filters and deleted rows.
 - `in_values.py BIN SEED N`: `IN` and `NOT IN` over a subquery as a value, in `WHERE`, `CASE` and `FILTER`, with nulls on either side, by one or two columns, correlated or not, against DuckDB.
 - `days_mk.py OUT`: 6M rows over 98 days in three layouts, for timing scans that a small relation of dates bounds.
 - `scattered.py BIN SEED N`: joins on keys far apart, such as random numbers, times and texts. A build of `tiny.sh` filters by them with a Bloom filter from 17 keys on.
