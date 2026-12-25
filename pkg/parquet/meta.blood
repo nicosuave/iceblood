@@ -879,7 +879,109 @@ priv fn encoding_bit(e: Encoding) -> u32 {
 
 priv fn count_within(n: Option<i64>, most: i64) -> Option<i64> { if n is .Some(x) && x >= 0 && x <= most { n } else { .None } }
 
-priv fn decode_column_metadata(data: [u8], mut cur: ThriftCursor, depth: u64, whole: bool) -> ColumnMetaData fails { Error } {
+/// Fast-path TCompactProtocol struct skipper tuned for Parquet `ColumnMetaData` and `KeyValue`
+/// structs: skips 1-byte varints, booleans, short strings, and short lists (`encodings`,
+/// `path_in_schema`, `encoding_stats`) inline without per-field fallback calls.
+@overflow(wrap)
+priv fn v4_skip_struct(data: [u8], mut cur: ThriftCursor, depth: u64) fails { Error } {
+    if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
+    let end: u64 = std.num.min(cur.end, data.len())
+    let pos: u64 = cur.pos
+    let can_child: bool = depth < MAX_THRIFT_DEPTH
+    loop {
+        if pos >= end { cur.pos = pos; fail .Truncated }
+        let b: u8 = data[pos]
+        if b == CT_STOP { cur.pos = pos + 1; return }
+        let kind: u8 = b & 0x0f
+        if b >> 4 != 0 {
+            if kind == CT_BOOL_TRUE || kind == CT_BOOL_FALSE {
+                pos += 1
+                continue
+            }
+            if can_child {
+                if kind >= CT_I16 && kind <= CT_I64 {
+                    if pos + 2 <= end && data[pos + 1] < 0x80 {
+                        pos += 2
+                        continue
+                    }
+                    let n: u64 = varint_size(data, pos + 1)
+                    if n > 0 && pos + 1 + n <= end {
+                        pos += 1 + n
+                        continue
+                    }
+                } else if kind == CT_BINARY {
+                    if pos + 2 <= end && data[pos + 1] < 0x80 {
+                        let n: u64 = data[pos + 1].to_u64()
+                        if n <= end - pos - 2 {
+                            pos += 2 + n
+                            continue
+                        }
+                    }
+                } else if kind == CT_STRUCT {
+                    cur.pos = pos + 1
+                    v4_skip_struct(data, mut cur, depth + 1)?
+                    pos = cur.pos
+                    continue
+                } else if kind == CT_BYTE {
+                    if pos + 2 <= end { pos += 2; continue }
+                } else if kind == CT_DOUBLE {
+                    if pos + 9 <= end { pos += 9; continue }
+                } else if (kind == CT_LIST || kind == CT_SET) && pos + 2 <= end {
+                    let lb: u8 = data[pos + 1]
+                    let hi: u8 = (lb >> 4) & 0x0f
+                    if hi < 15 {
+                        let cnt: u64 = hi.to_u64()
+                        if cnt == 0 {
+                            pos += 2
+                            continue
+                        }
+                        let et: u8 = lb & 0x0f
+                        if depth + 1 < MAX_THRIFT_DEPTH && cnt <= end - pos - 2 {
+                            if et == CT_I32 || et == CT_I64 || et == CT_I16 {
+                                let p: u64 = pos + 2
+                                let ok: bool = for _ in 0..cnt {
+                                    if p < end && data[p] < 0x80 {
+                                        p += 1
+                                    } else {
+                                        let vn: u64 = varint_size(data, p)
+                                        if vn > 0 && p + vn <= end { p += vn } else { break false }
+                                    }
+                                } else { true }
+                                if ok { pos = p; continue }
+                            } else if et == CT_BINARY {
+                                let p: u64 = pos + 2
+                                let ok: bool = for _ in 0..cnt {
+                                    if p < end && data[p] < 0x80 {
+                                        let bl: u64 = data[p].to_u64()
+                                        if bl <= end - p - 1 { p += 1 + bl } else { break false }
+                                    } else {
+                                        break false
+                                    }
+                                } else { true }
+                                if ok { pos = p; continue }
+                            } else if et == CT_STRUCT {
+                                cur.pos = pos + 2
+                                for _ in 0..cnt { v4_skip_struct(data, mut cur, depth + 2)? }
+                                pos = cur.pos
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur.pos = pos
+        let last_id: i16 = 0
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { return }
+        thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        pos = cur.pos
+    }
+}
+
+priv fn decode_column_metadata(
+    data: [u8], mut cur: ThriftCursor, depth: u64, whole: bool, decode_stats: bool = true, decode_enc_stats: bool = true,
+) -> ColumnMetaData fails { Error } {
     if depth > MAX_THRIFT_DEPTH {
         fail .DepthLimit
     }
@@ -1001,17 +1103,29 @@ priv fn decode_column_metadata(data: [u8], mut cur: ThriftCursor, depth: u64, wh
         } else if fh.field_id == 11 && fh.wire_type == CT_I64 {
             dictionary_page_offset = .Some(thrift_read_i64(data, mut cur)?)
         } else if fh.field_id == 12 && fh.wire_type == CT_STRUCT {
-            statistics = .Some(decode_statistics(data, mut cur, depth + 1, whole)?)
+            if decode_stats {
+                statistics = .Some(decode_statistics(data, mut cur, depth + 1, whole)?)
+            } else {
+                v4_skip_struct(data, mut cur, depth + 1)?
+            }
         } else if fh.field_id == 13 && fh.wire_type == CT_LIST {
-            let (only, counts) = decode_encoding_stats(data, mut cur, depth + 1)?
-            dict_pages = only
-            dictionary_pages = counts
+            if decode_enc_stats {
+                let (only, counts) = decode_encoding_stats(data, mut cur, depth + 1)?
+                dict_pages = only
+                dictionary_pages = counts
+            } else {
+                thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+            }
         } else if fh.field_id == 14 && fh.wire_type == CT_I64 {
             bloom_at = thrift_read_i64(data, mut cur)?
         } else if fh.field_id == 15 && fh.wire_type == CT_I32 {
             bloom_len = thrift_read_i32(data, mut cur)?
         } else if fh.field_id == 17 && fh.wire_type == CT_STRUCT {
-            box = decode_geo_statistics(data, mut cur, depth + 1)?
+            if decode_stats {
+                box = decode_geo_statistics(data, mut cur, depth + 1)?
+            } else {
+                v4_skip_struct(data, mut cur, depth + 1)?
+            }
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
@@ -1019,7 +1133,9 @@ priv fn decode_column_metadata(data: [u8], mut cur: ThriftCursor, depth: u64, wh
 }
 
 /// Without `wanted`, the chunk has no `meta_data`, only where its page indexes are.
-priv fn decode_column_chunk(data: [u8], mut cur: ThriftCursor, depth: u64, wanted: bool, whole: bool) -> ColumnChunk fails { Error } {
+priv fn decode_column_chunk(
+    data: [u8], mut cur: ThriftCursor, depth: u64, wanted: bool, whole: bool, decode_stats: bool = true, decode_enc_stats: bool = true,
+) -> ColumnChunk fails { Error } {
     if depth > MAX_THRIFT_DEPTH {
         fail .DepthLimit
     }
@@ -1049,7 +1165,11 @@ priv fn decode_column_chunk(data: [u8], mut cur: ThriftCursor, depth: u64, wante
         } else if fh.field_id == 2 && fh.wire_type == CT_I64 {
             file_offset = thrift_read_i64(data, mut cur)?
         } else if fh.field_id == 3 && fh.wire_type == CT_STRUCT {
-            if wanted { meta_data = .Some(decode_column_metadata(data, mut cur, depth + 1, whole)?) } else { thrift_skip_struct(data, mut cur, depth + 1)? }
+            if wanted {
+                meta_data = .Some(decode_column_metadata(data, mut cur, depth + 1, whole, decode_stats, decode_enc_stats)?)
+            } else {
+                v4_skip_struct(data, mut cur, depth + 1)?
+            }
         } else if fh.field_id == 4 && fh.wire_type == CT_I64 {
             oi_at = thrift_read_i64(data, mut cur)?
         } else if fh.field_id == 5 && fh.wire_type == CT_I32 {
@@ -1130,7 +1250,7 @@ priv fn decode_row_group(data: [u8], mut cur: ThriftCursor, depth: u64, x: Exten
             columns.reserve(capped_reserve(cnt))
             for i in 0..cnt {
                 let one: bool = if x.wanted is .Some(w) { i < w.len() && w[i] } else { true }
-                columns.push(decode_column_chunk(data, mut cur, depth + 1, one, x.whole)?)
+                columns.push(decode_column_chunk(data, mut cur, depth + 1, one, x.whole, x.decode_stats, x.decode_encoding_stats)?)
             }
         } else if fh.field_id == 2 && fh.wire_type == CT_I64 {
             total_byte_size = thrift_read_i64(data, mut cur)?
@@ -1224,6 +1344,20 @@ priv fn build_leaves(schema: Vec<SchemaElement>, col_orders: Vec<bool>) -> Vec<L
 /// Whether the chunk has a Bloom filter of unknown length. See [[next_structure]].
 priv fn is_open_ended(c: ColumnChunk) -> bool { if c.meta_data is .Some(m) { m.bloom_filter_offset > 0 && m.bloom_filter_length <= 0 } else { false } }
 
+/// Public V4 selective Parquet footer decoding options.
+pub struct MetaOptions {
+    /// By leaf index, which columns decode `ColumnMetaData`; `.None` decodes all columns.
+    pub needed: Option<Vec<bool>> = .None,
+    /// Whether to decode `key_value_metadata` (e.g. `ARROW:schema`, `pandas`).
+    pub decode_kv: bool = false,
+    /// Whether to keep legacy min/max, full encodings list, and `path_in_schema` strings.
+    pub whole: bool = false,
+    /// Whether to decode `statistics` on needed columns.
+    pub decode_stats: bool = true,
+    /// Whether to decode `encoding_stats` on needed columns.
+    pub decode_encoding_stats: bool = true,
+}
+
 /// How much of a footer to decode.
 priv struct Extent {
     /// By leaf, the columns whose chunks get their `meta_data`, or `.None` for all. A wide file with many row groups has far
@@ -1233,16 +1367,75 @@ priv struct Extent {
     priv whole: bool = false,
     /// Whether to stop before the row groups.
     priv schema_only: bool = false,
+    /// Whether to skip decoding `key_value_metadata` strings.
+    priv skip_kv: bool = false,
+    /// Whether to decode `statistics` on wanted columns.
+    priv decode_stats: bool = true,
+    /// Whether to decode `encoding_stats` on wanted columns.
+    priv decode_encoding_stats: bool = true,
 }
 
 priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } { parse_footer(footer_bytes, Extent { whole: true })? }
 
+/// V4 selective footer decoder using explicit `MetaOptions`.
+pub fn read_metadata_options(tail: [u8], file_len: u64, opt: MetaOptions) -> Result<FileMetaData, u64> fails { Error } {
+    let .Ok((from, to)) = footer_in(tail, file_len)? else { return .Err(footer_length(tail)) }
+    let x = Extent {
+        wanted: opt.needed.clone(),
+        whole: opt.whole,
+        schema_only: false,
+        skip_kv: !opt.decode_kv,
+        decode_stats: opt.decode_stats,
+        decode_encoding_stats: opt.decode_encoding_stats,
+    }
+    .Ok(placed(parse_footer(tail[from..to], x)?, file_len, to - from)?)
+}
+
+/// V4 selective footer decoder: decodes `ColumnMetaData` only for `needed_cols` (by leaf index)
+/// and fast-skips unprojected/unfiltered columns and `key_value_metadata` while preserving exact
+/// schema, row counts, chunk/index offsets, and `sorting_columns`.
+pub fn read_metadata_needed(tail: [u8], file_len: u64, needed_cols: Vec<bool>) -> Result<FileMetaData, u64> fails { Error } {
+    read_metadata_options(tail, file_len, MetaOptions { needed: .Some(needed_cols.clone()), decode_kv: false })?
+}
+
+/// V4 selective footer decoder over a complete in-memory Parquet file slice.
+pub fn read_metadata_slice_needed(file: [u8], needed_cols: Vec<bool>) -> FileMetaData fails { Error } {
+    check_start(file)?
+    let .Ok(meta) = read_metadata_needed(file, file.len(), needed_cols)? else { fail .InvalidFooterLength }
+    meta
+}
+
+/// Single-pass V4 selective footer decoder: parses the schema once, invokes `choose` on the
+/// schema-only preview to obtain the needed leaf mask, then decodes only those columns' chunks
+/// in the same Thrift pass without re-parsing schema elements or `key_value_metadata`.
+pub fn read_metadata_select(
+    tail: [u8], file_len: u64, choose: |FileMetaData| -> Option<Vec<bool>> from {},
+) -> Result<FileMetaData, u64> fails { Error } {
+    let .Ok((from, to)) = footer_in(tail, file_len)? else { return .Err(footer_length(tail)) }
+    .Ok(placed(parse_footer_select(tail[from..to], choose)?, file_len, to - from)?)
+}
+
 priv fn parse_footer(footer_bytes: [u8], x: Extent) -> FileMetaData fails { Error } {
+    parse_footer_impl(footer_bytes, x, false, |_: FileMetaData| -> Option<Vec<bool>> { .None })?
+}
+
+priv fn parse_footer_select(
+    footer_bytes: [u8], choose: |FileMetaData| -> Option<Vec<bool>> from {},
+) -> FileMetaData fails { Error } {
+    parse_footer_impl(footer_bytes, Extent { skip_kv: true }, true, choose)?
+}
+
+priv fn parse_footer_impl(
+    footer_bytes: [u8], x_in: Extent, use_choose: bool, choose: |FileMetaData| -> Option<Vec<bool>> from {},
+) -> FileMetaData fails { Error } {
+    let x: Extent = x_in.clone()
     let cur = ThriftCursor.new(0, footer_bytes.len())
     let version: i32 = 0
     let has_version: bool = false
     let schema: Vec<SchemaElement> = Vec.new()
     let has_schema: bool = false
+    let leaves: Vec<LeafColumn> = Vec.new()
+    let leaves_built: bool = false
     let num_rows: i64 = 0
     let has_num_rows: bool = false
     let row_groups: Vec<RowGroup> = Vec.new()
@@ -1287,6 +1480,23 @@ priv fn parse_footer(footer_bytes: [u8], x: Extent) -> FileMetaData fails { Erro
                 fail .InvalidThrift
             }
             has_row_groups = true
+            if use_choose && has_schema && !leaves_built {
+                leaves = build_leaves(schema, [])?
+                leaves_built = true
+                let preview = FileMetaData {
+                    version: version,
+                    schema: move schema,
+                    leaves: move leaves,
+                    num_rows: num_rows,
+                    row_groups: [],
+                    key_value_metadata: [],
+                    created_by: .None,
+                }
+                x.wanted = choose(preview)
+                let FileMetaData { schema: s_back, leaves: l_back, .. } = move preview
+                schema = move s_back
+                leaves = move l_back
+            }
             let (et, cnt) = thrift_read_list_header(footer_bytes, mut cur)?
             if et != CT_STRUCT {
                 fail .InvalidThrift
@@ -1310,9 +1520,13 @@ priv fn parse_footer(footer_bytes: [u8], x: Extent) -> FileMetaData fails { Erro
             if cnt > MAX_KV_METADATA - kv.len() {
                 fail .SizeLimit { what: "key-value metadata entries", size: cnt, most: MAX_KV_METADATA }
             }
-            kv.reserve(capped_reserve(cnt))
-            for _ in 0..cnt {
-                kv.push(decode_key_value(footer_bytes, mut cur, 1)?)
+            if x.skip_kv {
+                for _ in 0..cnt { v4_skip_struct(footer_bytes, mut cur, 1)? }
+            } else {
+                kv.reserve(capped_reserve(cnt))
+                for _ in 0..cnt {
+                    kv.push(decode_key_value(footer_bytes, mut cur, 1)?)
+                }
             }
         } else if fh.field_id == 6 && fh.wire_type == CT_BINARY {
             created_by = .Some(thrift_read_str(footer_bytes, mut cur)?)
@@ -1330,7 +1544,13 @@ priv fn parse_footer(footer_bytes: [u8], x: Extent) -> FileMetaData fails { Erro
             }
             col_orders.reserve(capped_reserve(cnt))
             for _ in 0..cnt {
-                col_orders.push(decode_column_order_is_type_defined(footer_bytes, mut cur, 1)?)
+                // Fast path for standard `ColumnOrder::TYPE_ORDER(TypeDefinedOrder{})` = [0x1c, 0x00, 0x00].
+                if cur.pos + 3 <= footer_bytes.len() && footer_bytes[cur.pos] == 0x1c && footer_bytes[cur.pos + 1] == 0 && footer_bytes[cur.pos + 2] == 0 {
+                    cur.pos += 3
+                    col_orders.push(true)
+                } else {
+                    col_orders.push(decode_column_order_is_type_defined(footer_bytes, mut cur, 1)?)
+                }
             }
         } else if fh.field_id == 8 || fh.field_id == 9 {
             fail .UnsupportedSchema { msg: "encrypted Parquet files are not supported" }
@@ -1342,8 +1562,16 @@ priv fn parse_footer(footer_bytes: [u8], x: Extent) -> FileMetaData fails { Erro
         fail .InvalidThrift
     }
     // Where a filter without a length ends, only what follows it tells, which may be of any column.
-    if x.wanted is .Some(_) && row_groups.any(|g: RowGroup| -> bool { g.columns.any(is_open_ended) }) { return parse_footer(footer_bytes, Extent {})? }
-    let leaves = build_leaves(schema, col_orders)?
+    if x.wanted is .Some(_) && row_groups.any(|g: RowGroup| -> bool { g.columns.any(is_open_ended) }) {
+        return parse_footer(footer_bytes, Extent { skip_kv: x.skip_kv })?
+    }
+    if leaves_built {
+        if col_orders.len() == leaves.len() {
+            for i in 0..leaves.len() { leaves[i].has_type_defined_order = col_orders[i] }
+        }
+    } else {
+        leaves = build_leaves(schema, col_orders)?
+    }
     for i in 0..row_groups.len() {
         if row_groups[i].columns.len() != leaves.len() {
             fail .InvalidThrift

@@ -1,0 +1,211 @@
+/// Unit tests for V4 selective Parquet footer decoding, fast Thrift skipping, and full-footer parity.
+namespace parquet
+
+priv fn put_field_bytes(mut w: FooterMaker, id: i64, b: [u8]) {
+    w.field(id, CT_BINARY)
+    put_uvarint(mut w.out, b.len())
+    w.out.push_bytes(b)
+}
+
+priv fn put_field_bool(mut w: FooterMaker, id: i64, v: bool) {
+    w.field(id, if v { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+}
+
+/// Builds a synthetic Parquet file with `columns` columns, `groups` row groups, sorting_columns,
+/// page-index offsets, statistics, encoding_stats, column_orders, and large key_value_metadata.
+priv fn wide_parquet_file(columns: u64, groups: u64, with_kv: bool) -> Vec<u8> {
+    let w = FooterMaker {}
+    w.i32(1, 2)
+    w.list(2, CT_STRUCT, columns + 1)
+    w.item()
+    w.text(4, "schema")
+    w.i32(5, columns)
+    w.close()
+    for i in 0..columns {
+        w.item()
+        w.i32(1, 2) // INT64
+        w.i32(3, 1) // OPTIONAL
+        w.text(4, "col_$i")
+        w.i32(9, i + 1) // field_id
+        w.close()
+    }
+    w.i64(3, groups * 1000)
+    w.list(4, CT_STRUCT, groups)
+    for g in 0..groups {
+        w.item()
+        w.list(1, CT_STRUCT, columns)
+        for i in 0..columns {
+            w.item()
+            let off: u64 = 4 + (g * columns + i) * 4096
+            w.i64(2, off)
+            w.field(3, CT_STRUCT)
+            w.item()
+            w.i32(1, 2) // INT64
+            w.list(2, CT_I32, 3)
+            put_uvarint(mut w.out, 0) // PLAIN
+            put_uvarint(mut w.out, 3) // RLE
+            put_uvarint(mut w.out, 8) // RLE_DICTIONARY
+            w.list(3, CT_BINARY, 1)
+            w.letters("col_$i")
+            w.i32(4, 6) // ZSTD
+            w.i64(5, 1000) // num_values
+            w.i64(6, 8000) // total_uncompressed_size
+            w.i64(7, 2048) // total_compressed_size
+            w.i64(9, off) // data_page_offset
+            w.i64(11, off) // dictionary_page_offset
+            w.field(12, CT_STRUCT)
+            w.item()
+            w.i64(3, i % 5) // null_count
+            let lo_v: i64 = (g * 1000 + i).to_i64()
+            let hi_v: i64 = lo_v + 999
+            let lo_b: Vec<u8> = [((lo_v >> (8 * k)) & 255).to_u8() for k in 0i64..8]
+            let hi_b: Vec<u8> = [((hi_v >> (8 * k)) & 255).to_u8() for k in 0i64..8]
+            put_field_bytes(mut w, 5, hi_b) // max_value
+            put_field_bytes(mut w, 6, lo_b) // min_value
+            put_field_bool(mut w, 7, true) // is_max_value_exact
+            put_field_bool(mut w, 8, true) // is_min_value_exact
+            w.close()
+            w.list(13, CT_STRUCT, 2)
+            w.item(); w.i32(1, 2); w.i32(2, 0); w.i32(3, 1); w.close()
+            w.item(); w.i32(1, 0); w.i32(2, 8); w.i32(3, 4); w.close()
+            w.close()
+            w.i64(4, off + 2048); w.i32(5, 64) // offset_index
+            w.i64(6, off + 2112); w.i32(7, 96) // column_index
+            w.close()
+        }
+        w.i64(2, columns * 8000)
+        w.i64(3, 1000)
+        w.list(4, CT_STRUCT, 1)
+        w.item(); w.i32(1, 0); put_field_bool(mut w, 2, false); put_field_bool(mut w, 3, false); w.close()
+        w.close()
+    }
+    if with_kv {
+        w.list(5, CT_STRUCT, 2)
+        w.item()
+        w.text(1, "ARROW:schema")
+        w.text(2, std.text.repeat("A", 16384))
+        w.close()
+        w.item()
+        w.text(1, "pandas")
+        w.text(2, std.text.repeat("P", 8192))
+        w.close()
+    }
+    w.text(6, "iceblood-test")
+    w.list(7, CT_STRUCT, columns)
+    for _ in 0..columns {
+        w.out.push(0x1c)
+        w.out.push(0x00)
+        w.out.push(0x00)
+    }
+    w.out.push(CT_STOP)
+    let footer: Vec<u8> = std.mem.take(mut w.out)
+    let out: Vec<u8> = [80u8, 65, 82, 49] // PAR1
+    out.push_bytes(footer)
+    let flen: u64 = footer.len()
+    out.push((flen & 255).to_u8())
+    out.push(((flen >> 8) & 255).to_u8())
+    out.push(((flen >> 16) & 255).to_u8())
+    out.push(((flen >> 24) & 255).to_u8())
+    out.push_bytes([80u8, 65, 82, 49]) // PAR1
+    out
+}
+
+test "v4_skip_struct matches skip_slowly on random Thrift payloads" {
+    let (skipped, refused): (u64, u64) = (0, 0)
+    for seed in 0..20_000u64 {
+        let r: std.rand.Rng = std.rand.seeded(seed + 101)
+        let b: Vec<u8> = [match r.below(5) {
+            0 => (r.below(4) * 16 + r.below(13)).to_u8(),
+            1 => 0,
+            2 => (r.below(6) * 16 + match r.below(3) { 0 => CT_I32.to_u64(), 1 => CT_BINARY.to_u64(), _ => CT_STRUCT.to_u64() }).to_u8(),
+            3 => r.below(256).to_u8(),
+            _ => r.below(20).to_u8(),
+        } for _ in 0..1 + r.below(48)]
+        let (x, y): (ThriftCursor, ThriftCursor) = (ThriftCursor.new(0, b.len()), ThriftCursor.new(0, b.len()))
+        let quick: bool = (try v4_skip_struct(b, mut x, 0)) is .Ok(_)
+        assert quick == ((try skip_slowly(b, mut y, 0)) is .Ok(_))
+        if quick { assert x == y; skipped += 1 } else { refused += 1 }
+    }
+    assert skipped > 1000 && refused > 1000
+}
+
+test "V4 read_metadata_needed and read_metadata_select match full footer on 1000-col schema" {
+    let file: Vec<u8> = wide_parquet_file(1000, 4, true)
+    let full: FileMetaData = read_metadata_slice(file)?
+    assert full.leaves.len() == 1000
+    assert full.row_groups.len() == 4
+    assert full.key_value_metadata.len() == 2
+    assert full.leaves[0].has_type_defined_order && full.leaves[999].has_type_defined_order
+
+    let needed: Vec<bool> = Vec.filled<bool>(1000, false)
+    needed[0] = true
+    needed[17] = true
+    needed[512] = true
+    needed[999] = true
+
+    let part: FileMetaData = read_metadata_slice_needed(file, needed)?
+    let .Ok(sel) = read_metadata_select(file, file.len(), |m: FileMetaData| -> Option<Vec<bool>> {
+        let mask: Vec<bool> = Vec.filled<bool>(m.leaves.len(), false)
+        mask[0] = true
+        mask[17] = true
+        mask[512] = true
+        mask[999] = true
+        .Some(move mask)
+    })? else { fail Error.InvalidFooterLength }
+
+    assert part == sel
+    assert part.version == full.version
+    assert part.schema == full.schema
+    assert part.leaves == full.leaves
+    assert part.num_rows == full.num_rows
+    assert part.created_by == full.created_by
+    assert part.counts_nulls == full.counts_nulls
+    // KV metadata skipped by default in V4 selective mode.
+    assert part.key_value_metadata.len() == 0
+
+    for g in 0..4u64 {
+        assert part.row_groups[g].num_rows == full.row_groups[g].num_rows
+        assert part.row_groups[g].total_byte_size == full.row_groups[g].total_byte_size
+        assert part.row_groups[g].sorting_columns == full.row_groups[g].sorting_columns
+        assert part.row_groups[g].columns.len() == 1000
+        for c in 0..1000u64 {
+            let pc: view ColumnChunk = part.row_groups[g].columns[c]
+            let fc: view ColumnChunk = full.row_groups[g].columns[c]
+            assert pc.file_offset == fc.file_offset
+            assert pc.offset_index_offset == fc.offset_index_offset
+            assert pc.offset_index_length == fc.offset_index_length
+            assert pc.column_index_offset == fc.column_index_offset
+            assert pc.column_index_length == fc.column_index_length
+            if needed[c] {
+                let .Some(pm) = pc.meta_data else { assert false; continue }
+                let .Some(fm) = fc.meta_data else { assert false; continue }
+                assert pm.phys_type == fm.phys_type
+                assert pm.codec == fm.codec
+                assert pm.num_values == fm.num_values
+                assert pm.total_compressed_size == fm.total_compressed_size
+                assert pm.total_uncompressed_size == fm.total_uncompressed_size
+                assert pm.data_page_offset == fm.data_page_offset
+                assert pm.dictionary_page_offset == fm.dictionary_page_offset
+                assert pm.statistics == fm.statistics
+                assert pm.dictionary_only == fm.dictionary_only
+                assert pm.dictionary_pages == fm.dictionary_pages
+            } else {
+                assert pc.meta_data is .None
+            }
+        }
+    }
+
+    // MetaOptions with decode_stats=false preserves offsets/sizes while skipping statistics.
+    let .Ok(no_stats) = read_metadata_options(file, file.len(), MetaOptions {
+        needed: .Some(needed.clone()),
+        decode_kv: true,
+        decode_stats: false,
+        decode_encoding_stats: false,
+    })? else { fail Error.InvalidFooterLength }
+    assert no_stats.key_value_metadata.len() == 2
+    let .Some(cm0) = no_stats.row_groups[0].columns[0].meta_data else { assert false; return }
+    assert cm0.statistics is .None
+    assert cm0.dictionary_pages is .None
+    assert cm0.num_values == 1000
+    assert cm0.data_page_offset == 4
+}

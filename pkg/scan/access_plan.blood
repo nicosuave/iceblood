@@ -1,0 +1,515 @@
+/// Unified composable row-group / row-level `AccessPlan` and `Precision`-backed proof engine.
+///
+/// Layers Iceberg deletion vectors, position deletes, FTS/vector hits (`df.keep`), RG min/max/null
+/// statistics, Bloom filters, and PageIndex selections into one composable representation.
+/// Consolidates bound/null/NaN proof checks shared by `unit.blood` and `limit_order.blood`,
+/// requiring `tabular.Precision.Exact` to prove `full_match` or drop uncertain RGs under `LIMIT`.
+namespace scan
+
+/// Per-row-group access state in a unified [[AccessPlan]].
+@derive(Eq, Show)
+pub enum RgAccess {
+    /// Entire row group is excluded.
+    Skip,
+    /// Every row in the row group is live.
+    Scan,
+    /// Subset of rows in the row group is live, represented as a bitset over `0..rg_rows`.
+    Selection(Vec<u64>),
+}
+
+/// Composable per-file access plan across all row groups.
+@derive(Eq, Show)
+pub struct AccessPlan {
+    pub groups: Vec<RgAccess>,
+    /// Whether RG `g` is proven 100% matching with zero active deletes (requires `groups[g] == .Scan`).
+    pub full_match: Vec<bool>,
+}
+
+/// Starts with every row group live (`RgAccess.Scan`) and no `full_match` proofs.
+pub fn AccessPlan.all(num_groups: u64) -> AccessPlan {
+    AccessPlan {
+        groups: [.Scan for _ in 0..num_groups],
+        full_match: Vec.filled<bool>(num_groups, false),
+    }
+}
+
+/// Builds an `AccessPlan` from sorted file-global row indices `keep` across row groups of `row_counts`.
+/// Row groups with zero hits become `.Skip`; row groups where every row `0..rows` is selected become
+/// `.Scan`; partially selected row groups become `.Selection(bits)`.
+pub fn AccessPlan.from_overall_rows(row_counts: [u64], keep: [u64]) -> AccessPlan {
+    let ng: u64 = row_counts.len()
+    let groups: Vec<RgAccess> = []
+    let full_match: Vec<bool> = Vec.filled<bool>(ng, false)
+    let first_row: u64 = 0
+    let pos: u64 = 0
+    for g in 0..ng {
+        let rows: u64 = row_counts[g]
+        let base: u64 = first_row
+        first_row += rows
+        while pos < keep.len() && keep[pos] < base { pos += 1 }
+        if rows == 0 || pos >= keep.len() || keep[pos] >= first_row {
+            groups.push(.Skip)
+            continue
+        }
+        let bits: Vec<u64> = Vec<u64> { items: std.buf.filled<u64>((rows + 63) / 64, 0) }
+        while pos < keep.len() && keep[pos] < first_row {
+            let k: u64 = keep[pos] - base
+            pos += 1
+            bits[k >> 6] |= 1u64 << (k & 63)
+        }
+        let live: u64 = count_live_rows(bits, rows)
+        if live == 0 {
+            groups.push(.Skip)
+        } else if live == rows {
+            groups.push(.Scan)
+        } else {
+            groups.push(.Selection(move bits))
+        }
+    }
+    AccessPlan { groups: move groups, full_match: move full_match }
+}
+
+pub fn AccessPlan.len(p: AccessPlan) -> u64 { p.groups.len() }
+
+pub fn AccessPlan.should_scan(p: AccessPlan, g: u64) -> bool {
+    g < p.groups.len() && !(p.groups[g] is .Skip)
+}
+
+pub fn AccessPlan.is_full_match(p: AccessPlan, g: u64) -> bool {
+    g < p.full_match.len() && p.full_match[g] && p.groups[g] is .Scan
+}
+
+/// Excludes row group `g` and clears any `full_match` proof on it.
+pub fn AccessPlan.mark_skip(mut p: AccessPlan, g: u64) {
+    if g >= p.groups.len() { return }
+    p.groups[g] = .Skip
+    p.full_match[g] = false
+}
+
+/// Marks row group `g` as provably `full_match` iff all rows are live (`RgAccess.Scan`).
+pub fn AccessPlan.mark_full_match(mut p: AccessPlan, g: u64) {
+    if g >= p.groups.len() { return }
+    if p.groups[g] is .Scan { p.full_match[g] = true }
+}
+
+/// Narrows row group `g` by intersecting its live rows with bitset `bits` over `0..rows`.
+/// Automatically transitions empty selections to `.Skip` and clears `full_match` when narrowed.
+pub fn AccessPlan.intersect_rg(mut p: AccessPlan, g: u64, bits: [u64], rows: u64) {
+    if g >= p.groups.len() || p.groups[g] is .Skip { return }
+    if rows == 0 {
+        p.mark_skip(g)
+        return
+    }
+    let words: u64 = (rows + 63) / 64
+    let rem: u64 = rows & 63
+    let tail_mask: u64 = if rem == 0 { std.u64.MAX } else { (1u64 << rem) - 1 }
+    let prev: RgAccess = std.mem.replace<RgAccess>(mut p.groups[g], .Skip)
+    match move prev {
+        .Skip => { p.full_match[g] = false }
+        .Scan => {
+            let live: u64 = count_live_rows(bits, rows)
+            if live == 0 {
+                p.full_match[g] = false
+            } else if live == rows {
+                p.groups[g] = .Scan
+            } else {
+                let out: Vec<u64> = Vec.with_capacity(words)
+                for w in 0..words {
+                    let v: u64 = if w < bits.len() { bits[w] } else { 0 }
+                    out.push(if w + 1 == words { v & tail_mask } else { v })
+                }
+                p.groups[g] = .Selection(move out)
+                p.full_match[g] = false
+            }
+        }
+        .Selection(cur) => {
+            let next: Vec<u64> = move cur
+            let any: bool = false
+            for w in 0..words {
+                let b: u64 = if w < bits.len() { bits[w] } else { 0 }
+                let m: u64 = if w + 1 == words { b & tail_mask } else { b }
+                if w < next.len() {
+                    next[w] = next[w] & m
+                    if next[w] != 0 { any = true }
+                }
+            }
+            if !any {
+                p.full_match[g] = false
+            } else {
+                p.groups[g] = .Selection(move next)
+                p.full_match[g] = false
+            }
+        }
+    }
+}
+
+/// Composes `other` into `p` by intersecting every row group.
+pub fn AccessPlan.intersect_plan(mut p: AccessPlan, other: AccessPlan, row_counts: [u64]) {
+    let n: u64 = std.num.min(p.groups.len(), std.num.min(other.groups.len(), row_counts.len()))
+    for g in 0..n {
+        match other.groups[g] {
+            .Skip => p.mark_skip(g),
+            .Scan => {}
+            .Selection(bits) => p.intersect_rg(g, bits, row_counts[g]),
+        }
+    }
+}
+
+/// Subtracts Iceberg position deletes / deletion vectors (`deleted`) from row group `g` covering
+/// file rows `base..base + rows`. Preserves `.Scan` (and `full_match` eligibility) if no deleted
+/// position falls inside `base..base + rows`.
+pub fn AccessPlan.subtract_deleted(mut p: AccessPlan, g: u64, deleted: bitmap.Roaring64, base: u64, rows: u64) {
+    if g >= p.groups.len() || p.groups[g] is .Skip || deleted.is_empty() || rows == 0 { return }
+    let live: Vec<u64> = p.materialize_live(g, rows)
+    let before: u64 = count_live_rows(live, rows)
+    deleted.clear_in(mut live, base, rows)
+    let after: u64 = count_live_rows(live, rows)
+    if after == before { return }
+    if after == 0 {
+        p.mark_skip(g)
+    } else {
+        p.groups[g] = .Selection(move live)
+        p.full_match[g] = false
+    }
+}
+
+/// Materializes the live row bitset for row group `g` over `0..rows`.
+pub fn AccessPlan.materialize_live(p: AccessPlan, g: u64, rows: u64) -> Vec<u64> {
+    let words: u64 = (rows + 63) / 64
+    let out: Vec<u64> = Vec<u64> { items: std.buf.filled<u64>(words, 0) }
+    if g >= p.groups.len() || rows == 0 { return out }
+    match p.groups[g] {
+        .Skip => out,
+        .Scan => {
+            parquet.sel_all(rows, mut out.slice_mut(0, words))
+            out
+        }
+        .Selection(bits) => {
+            let n: u64 = std.num.min(words, bits.len())
+            for w in 0..n { out[w] = bits[w] }
+            out
+        }
+    }
+}
+
+/// Number of live rows remaining in row group `g`.
+pub fn AccessPlan.live_rows(p: AccessPlan, g: u64, rows: u64) -> u64 {
+    if g >= p.groups.len() || rows == 0 { return 0 }
+    match p.groups[g] {
+        .Skip => 0,
+        .Scan => rows,
+        .Selection(bits) => count_live_rows(bits, rows),
+    }
+}
+
+/// Exactness-tracked matching row count for row group `g`:
+/// - `Exact(0)` if skipped
+/// - `Exact(rows)` iff proven `full_match` with zero equality deletes
+/// - `Inexact(live_rows)` otherwise (cannot drop uncertain RGs under `LIMIT`).
+pub fn AccessPlan.proven_rows_precision(p: AccessPlan, g: u64, rows: u64, has_keyed: bool) -> tabular.Precision<u64> {
+    if g >= p.groups.len() || p.groups[g] is .Skip { return .Exact(0) }
+    if p.is_full_match(g) && !has_keyed && rows > 0 { return .Exact(rows) }
+    .Inexact(p.live_rows(g, rows))
+}
+
+// ---- Consolidated Precision-Backed Bound / Null / NaN Proof Engine ----
+
+/// Counts live rows in bitset `live` over `0..rows`.
+pub fn count_live_rows(live: [u64], rows: u64) -> u64 {
+    let full_words: u64 = rows >> 6
+    let total: u64 = 0
+    for w in 0..std.num.min(full_words, live.len()) { total += std.u64.popcount(live[w]) }
+    let rem: u64 = rows & 63
+    if rem > 0 && full_words < live.len() {
+        let mask: u64 = (1u64 << rem) - 1
+        total += std.u64.popcount(live[full_words] & mask)
+    }
+    total
+}
+
+/// Null count precision for leaf `k` from `Statistics`. Missing `null_count` or untrusted writer
+/// maps strictly to `Precision.Absent` (DF 56), never `Exact(0)`.
+pub fn stat_null_precision(meta: parquet.FileMetaData, k: u64, st: parquet.Statistics) -> tabular.Precision<i64> {
+    if meta.leaves[k].repetition == .Required { return .Exact(0) }
+    tabular.Precision.from_i64_count(st.null_count, meta.counts_nulls)
+}
+
+/// Null count precision for leaf `k` in row group `g`.
+pub fn rg_null_precision(meta: parquet.FileMetaData, g: u64, k: u64) -> tabular.Precision<i64> {
+    if meta.leaves[k].repetition == .Required || meta.leaves[k].levels == 0 { return .Exact(0) }
+    if !meta.counts_nulls { return .Absent }
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return .Absent }
+    let .Some(st) = cm.statistics else { return .Absent }
+    tabular.Precision.from_i64_count(st.null_count, true)
+}
+
+/// Null count precision for page `i` of leaf `k` from `ColumnIndex`.
+pub fn page_null_precision(meta: parquet.FileMetaData, k: u64, ci: parquet.ColumnIndex, i: u64) -> tabular.Precision<i64> {
+    if meta.leaves[k].repetition == .Required { return .Exact(0) }
+    if !meta.counts_nulls || i >= ci.nulls.len() { return .Absent }
+    tabular.Precision.from_i64_count(.Some(ci.nulls[i]), true)
+}
+
+/// NaN count precision for column `c` (`Exact(0)` for non-float columns or manifest-proven no-NaN).
+pub fn nan_precision(df: DataFile, c: u64, n: Option<i64>, is_float: bool) -> tabular.Precision<i64> {
+    if !is_float { return .Exact(0) }
+    if n is .Some(v) && v >= 0 { return .Exact(v) }
+    if c < df.no_nans.len() && df.no_nans[c] { return .Exact(0) }
+    .Absent
+}
+
+/// Whether a row group's chunk of leaf `k`, with statistics `st`, may hold nulls.
+/// Requires `Precision.Exact(0)` to prove zero nulls.
+priv fn may_have_nulls(meta: parquet.FileMetaData, k: u64, st: parquet.Statistics) -> bool {
+    stat_null_precision(meta, k, st).exact() != .Some(0)
+}
+
+/// Whether page `i` of leaf `k` may hold nulls. Requires `Precision.Exact(0)` to prove zero nulls.
+priv fn page_nulls(meta: parquet.FileMetaData, k: u64, ci: parquet.ColumnIndex, i: u64) -> bool {
+    page_null_precision(meta, k, ci, i).exact() != .Some(0)
+}
+
+/// Whether float/double column `c` may hold NaN where its statistics say `n`.
+/// Requires `Precision.Exact(0)` to prove zero NaNs.
+priv fn may_have_nans(df: DataFile, c: u64, n: Option<i64>) -> bool {
+    nan_precision(df, c, n, true).exact() != .Some(0)
+}
+
+/// Whether recorded bounds of `leaf` can be compared the way filters compare.
+priv fn bounds_usable(leaf: parquet.LeafColumn, col: Column) -> bool {
+    // Numbers without a sign are read as they are stored, see [[whole_bound]].
+    if leaf.is_unsigned { return leaf.phys_type == .Int32 && col.unit == .None }
+    if leaf.converts(col.unit) { return false }
+    // Whatever an integer stands for, such as a decimal, its order is the number's.
+    if leaf.phys_type is .Int32 | .Int64 | .Float | .Double { return true }
+    // Decimals of a fixed length are compared as numbers too, not byte by byte. Writers disagree on
+    // how the other values of a fixed length compare: some took UUIDs for pairs of signed numbers.
+    leaf.has_type_defined_order && leaf.is_non_lex_bytes == (leaf.phys_type == .FixedLenByteArray)
+}
+
+/// The number that bound `b` of `leaf` stands for.
+priv fn whole_bound(b: [u8], leaf: parquet.LeafColumn) -> Option<i64> {
+    let v: i64 = parquet.int_bound(b, leaf.phys_type)?
+    if leaf.is_unsigned && v < 0 { .None } else { .Some(v) }
+}
+
+/// The least and greatest value that recorded bounds stand for, as filters count. `nans` is whether NaN
+/// matters and there may be some, which bounds leave out and which comes after all other values.
+priv fn ends_of(min: [u8], max: [u8], leaf: parquet.LeafColumn, nans: bool) -> Option<(i64, i64)> {
+    if !(leaf.phys_type is .Float | .Double) {
+        let .Some(a) = whole_bound(min, leaf) else { return .None }
+        let .Some(b) = whole_bound(max, leaf) else { return .None }
+        return .Some((a, b))
+    }
+    let .Some(a) = tabular.real_bits(min) else { return .None }
+    let .Some(b) = tabular.real_bits(max) else { return .None }
+    let lo: i64 = tabular.real_key(a)
+    // Some old writers took NaN for a bound, which then says nothing.
+    if lo == tabular.NAN_KEY { return .None }
+    .Some((lo, if nans { tabular.NAN_KEY } else { tabular.real_key(b) }))
+}
+
+priv fn within(v: Option<i64>, lo: i64, hi: i64) -> bool { if v is .Some(x) { x >= lo && x <= hi } else { false } }
+
+priv fn holds(names: [Vec<u8>], x: [u8]) -> bool {
+    for n in names {
+        let b: [u8] = n
+        if std.slice.cmp(b, x) == .Equal { return true }
+    }
+    false
+}
+
+priv fn holds_key(c: Column, r: IntRange, x: i64) -> bool {
+    let v: i64 = if c.kind == .Float { tabular.real_key(x) } else { x }
+    v >= r.lo && v <= r.hi
+}
+
+/// Whether bounds show that all values are the same one of `names`. Truncating can only pull bounds
+/// apart, so equal bounds are the exact value.
+priv fn all_one(names: [Vec<u8>], min: [u8], max: [u8]) -> bool { std.slice.cmp(min, max) == .Equal && holds(names, min) }
+
+/// Whether every row reading as `v` passes column `c`'s filter.
+priv fn const_passes(spec: ScanSpec, c: u64, v: Const) -> bool {
+    match v {
+        .Null => !is_filtered(spec, c),
+        .Int(x) => match range_of(spec, c) {
+            .Some(r) => x >= r.lo && x <= r.hi && r.but != .Some(x) && members_meet(spec, c, x, x),
+            .None => true,
+        },
+        .Text(x) => {
+            let names: [Vec<u8>] = spec.columns[c].one_of
+            (names.len() == 0 || holds(names, x)) && (if spec.columns[c].holds is .Some(w) { w.is_in(x) } else { true })
+        }
+        .Long(high, _) => match range_of(spec, c) {
+            .Some(r) => !spec.members.any(|m: Members| -> bool { m.col == c }) && parquet.in_wide_range(high, r.lo, r.hi),
+            .None => true,
+        },
+        .Unread => true,
+    }
+}
+
+/// Whether bounds prove that every value passes column `c`'s filter. The caller rules out nulls.
+priv fn bounds_prove(spec: ScanSpec, c: u64, leaf: parquet.LeafColumn, min: [u8], max: [u8]) -> bool {
+    let names: [Vec<u8>] = spec.columns[c].one_of
+    if names.len() > 0 {
+        return all_one(names, min, max)
+    }
+    let .Some(r) = range_of(spec, c) else { return false }
+    let .Some(a) = whole_bound(min, leaf) else { return false }
+    let .Some(b) = whole_bound(max, leaf) else { return false }
+    a <= b && a >= r.lo && b <= r.hi && !within(r.but, a, b) && !has_sieve(spec, c) && members_fill(spec, c, a, b)
+}
+
+/// Whether row group `g`'s statistics prove column `c`'s integer or `one_of` filter for all rows.
+priv fn group_proves(meta: parquet.FileMetaData, g: u64, k: u64, spec: ScanSpec, c: u64) -> bool {
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
+    let .Some(st) = cm.statistics else { return false }
+    let leaf: view parquet.LeafColumn = meta.leaves[k]
+    if !st.has_min_value || !st.has_max_value || !bounds_usable(leaf, spec.columns[c]) { return false }
+    if may_have_nulls(meta, k, st) { return false }
+    bounds_prove(spec, c, leaf, st.min_value, st.max_value)
+}
+
+/// Whether row group `g`'s statistics prove `r` holds for 100% of rows (requiring `Precision.Exact(0)`
+/// nulls unless `r.or_null`, and `Precision.Exact(0)` NaNs for float/double).
+priv fn group_proves_range(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, spec: ScanSpec, r: IntRange) -> bool {
+    let .Some(k) = leaf else {
+        return match absent_value(df, r.col) {
+            .Int(x) => holds_key(spec.columns[r.col], r, x) && r.but != .Some(x),
+            .Null => r.or_null,
+            .Text(_) | .Long(_, _) | .Unread => false,
+        }
+    }
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
+    let .Some(st) = cm.statistics else { return false }
+    let lf: view parquet.LeafColumn = meta.leaves[k]
+    if !st.has_min_value || !st.has_max_value || !bounds_usable(lf, spec.columns[r.col]) { return false }
+    let nulls: tabular.Precision<i64> = stat_null_precision(meta, k, st)
+    if !r.or_null && nulls.exact() != .Some(0) { return false }
+    if nulls.exact() is .Some(nc) && nc >= cm.num_values { return r.or_null }
+    if lf.phys_type is .Float | .Double {
+        if nan_precision(df, r.col, st.nan_count, true).exact() != .Some(0) { return false }
+        let .Some((a, b)) = ends_of(st.min_value, st.max_value, lf, false) else { return false }
+        return a <= b && a >= r.lo && b <= r.hi && !within(r.but, a, b)
+    }
+    let .Some(a) = whole_bound(st.min_value, lf) else { return false }
+    let .Some(b) = whole_bound(st.max_value, lf) else { return false }
+    a <= b && a >= r.lo && b <= r.hi && !within(r.but, a, b)
+}
+
+/// Column-level footer proof including float/double ranges when `nan_precision == Exact(0)`.
+priv fn group_proves_col(meta: parquet.FileMetaData, g: u64, k: u64, df: DataFile, spec: ScanSpec, c: u64) -> bool {
+    if group_proves(meta, g, k, spec, c) { return true }
+    let leaf: view parquet.LeafColumn = meta.leaves[k]
+    if !(leaf.phys_type is .Float | .Double) { return false }
+    let .Some(r) = range_of(spec, c) else { return false }
+    group_proves_range(meta, g, .Some(k), df, spec, r)
+}
+
+/// Whether row group `g` proves every `either` (OR) predicate in `spec` for 100% of its rows.
+priv fn group_proves_either(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> bool {
+    for lists in spec.either {
+        let one_ok: bool = for rs in lists {
+            if rs.len() > 0 && rs.all(|r: IntRange| -> bool { group_proves_range(meta, g, cols[r.col], df, spec, r) }) {
+                break true
+            }
+        } else { false }
+        if !one_ok { return false }
+    }
+    true
+}
+
+/// Whether every filter on `spec` is expressible via `ranges`, `one_of`, and `either` (no residual
+/// unproved text/sieve/bloom/geo/nested/screened filters) and statistics skipping is enabled.
+priv fn spec_provable_preds(spec: ScanSpec) -> bool {
+    if spec.blind || spec.members.len() > 0 || spec.sieves.len() > 0 || spec.inside.len() > 0 || spec.among.len() > 0 { return false }
+    !spec.columns.any(|c: Column| -> bool { c.holds is .Some(_) || c.area is .Some(_) || c.part is .Some(_) || c.screened || c.within.len() > 0 || c.only_null })
+}
+
+/// Whether row group `g`'s footer statistics prove every filter predicate in `spec` for 100% of
+/// its rows (independent of `LIMIT` / `brief`, used for DF #21637 PageIndex skipping and K8).
+priv fn group_stats_prove_all(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> bool {
+    if !spec_provable_preds(spec) || !has_scan_pred(spec) { return false }
+    if meta.row_groups[g].num_rows <= 0 { return false }
+    for c in 0..cols.len() {
+        if !is_filtered(spec, c) { continue }
+        match cols[c] {
+            .None => {
+                if !const_passes(spec, c, absent_value(df, c)) { return false }
+            }
+            .Some(k) => {
+                if !group_proves_col(meta, g, k, df, spec, c) { return false }
+            }
+        }
+    }
+    group_proves_either(meta, g, cols, df, spec)
+}
+
+/// Whether row group `g` proves every column filter in `spec` from footer statistics alone for K8 LIMIT.
+priv fn group_footer_proves_all(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> bool {
+    spec_can_limit_order(spec) && group_stats_prove_all(meta, g, cols, df, spec)
+}
+
+/// Builds the footer-level unified [[AccessPlan]] layering:
+/// 1. FTS/vector hits (`df.keep`) via [[AccessPlan.from_overall_rows]]
+/// 2. Row-group / row-number windows (`spec.only_groups`, `spec.wants_rows`)
+/// 3. Iceberg deletion vectors & position deletes (`df.deleted`)
+/// 4. Row-group min/max/null/box/`either` statistics (`group_pass_ppm` + `inside`)
+/// 5. Proven `full_match` markings (requiring `Precision.Exact(0)` nulls/NaNs)
+/// 6. Exact `LIMIT` prefix cutoff (`spec.limit_exact`) using `Precision<u64>` accumulation.
+priv fn build_footer_access_plan(
+    meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec, opt: ScanOptions,
+) -> AccessPlan {
+    let ng: u64 = meta.row_groups.len()
+    let row_counts: Vec<u64> = [std.num.max(meta.row_groups[g].num_rows, 0).to_u64() for g in 0..ng]
+    let plan: AccessPlan = if df.keep.len() > 0 { AccessPlan.from_overall_rows(row_counts, df.keep) } else { AccessPlan.all(ng) }
+    let inside: Option<Inside> = look_inside(cols, nests, spec)
+    let first_row: u64 = 0
+    for g in 0..ng {
+        let rows: u64 = row_counts[g]
+        let base: u64 = first_row
+        first_row += rows
+        if !plan.should_scan(g) { continue }
+        if spec.only_groups is .Some((g_lo, g_hi)) && (g < g_lo || g >= g_hi) {
+            plan.mark_skip(g)
+            continue
+        }
+        if !spec.wants_rows(df.start + base, df.start + first_row) {
+            plan.mark_skip(g)
+            continue
+        }
+        if group_pass_ppm(meta, g, cols, df, spec) is .None {
+            plan.mark_skip(g)
+            continue
+        }
+        if inside is .Some(x) {
+            if group_pass_ppm(meta, g, x.cols, df, x.in_group(meta, g)) is .None {
+                plan.mark_skip(g)
+                continue
+            }
+        }
+        if !df.deleted.is_empty() {
+            plan.subtract_deleted(g, df.deleted, df.window + base, rows)
+            if !plan.should_scan(g) { continue }
+        }
+        if df.keyed.len() == 0 && group_stats_prove_all(meta, g, cols, df, spec) {
+            plan.mark_full_match(g)
+        }
+    }
+    // Exact LIMIT cutoff: once cumulative Precision.Exact rows from delete-free full_match RGs
+    // reach `spec.limit_exact`, drop all remaining RGs before fetching PageIndex ranges.
+    if opt.takes(.LimitOrder) && spec.limit_exact > 0 && spec_exact_preds(spec) && has_scan_pred(spec) && df.keyed.len() == 0 && df.keep.len() == 0 && ng > 1 {
+        let keep: Vec<bool> = Vec.filled<bool>(ng, false)
+        let proven: tabular.Precision<u64> = .Exact(0)
+        for g in 0..ng {
+            if !plan.is_full_match(g) { continue }
+            keep[g] = true
+            proven = proven.add(plan.proven_rows_precision(g, row_counts[g], false))
+            if proven.exact() is .Some(n) && n >= spec.limit_exact {
+                for j in 0..ng { if !keep[j] { plan.mark_skip(j) } }
+                break
+            }
+        }
+    }
+    plan
+}

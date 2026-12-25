@@ -95,6 +95,175 @@ priv enum Then {
     Stripes { file: u64, orc: orc.File, had: Loaded }
     /// The start of an Avro file.
     Head { file: u64 }
+    /// Singleflight waiter retried after its leader aborted early (e.g. LIMIT or HTTP failure).
+    RetryFooter { file: u64 }
+}
+
+/// Waiting `(scan, file)` split joined onto an in-flight remote footer fetch (DF #22553).
+@derive(Copy)
+priv struct FooterWaiter {
+    priv scan: u64,
+    priv file: u64,
+}
+
+/// Linear outcome of checking the local singleflight table.
+priv linear enum LocalClaim {
+    Lead(std.sync.Shared<std.sync.WaitFlag>),
+    Wait(std.sync.Shared<std.sync.WaitFlag>),
+    Hit(std.sync.Shared<parquet.FileMetaData>),
+}
+
+priv struct FooterFlightsState {
+    /// Remote URLs currently being fetched, mapped to waiting `(scan, file)` splits.
+    priv remote: Map<str, Vec<FooterWaiter>>,
+    /// Local file paths currently being read/decoded, mapped to index in `local_flags`.
+    priv local_at: Map<str, u64>,
+    priv local_keys: Vec<str>,
+    priv local_flags: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+}
+
+/// Singleflight coordinator deduplicating concurrent cold-cache footer reads across workers
+/// and splits (DF #22553).
+pub struct FooterFlights {
+    priv state: std.sync.Mutex<FooterFlightsState>,
+}
+
+priv fn drop_footer_wait(move w: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move w, |move f: std.sync.WaitFlag| { std.sync.WaitFlag.close(move f) })
+}
+
+pub fn FooterFlights.new() -> FooterFlights {
+    FooterFlights {
+        state: std.sync.Mutex.new<FooterFlightsState>(FooterFlightsState {
+            remote: Map.new(),
+            local_at: Map.new(),
+            local_keys: [],
+            local_flags: Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>(),
+        }),
+    }
+}
+
+pub fn FooterFlights.close(move f: FooterFlights) {
+    let FooterFlights { state } = move f
+    let FooterFlightsState { local_flags, .. } = state.into_inner()
+    local_flags.drain_with(|move flag: std.sync.Shared<std.sync.WaitFlag>| {
+        flag.with(|wf: std.sync.WaitFlag| { wf.notify_all() })
+        drop_footer_wait(move flag)
+    })
+}
+
+/// Claims leadership for a remote footer GET on `url`, or joins an already in-flight GET.
+/// Returns `true` iff this caller is the leader and must issue the HTTP request.
+priv fn claim_remote_footer(f: FooterFlights, url: str, scan: u64, file: u64, wait: bool) -> bool {
+    f.state.with(|mut st: FooterFlightsState| -> bool {
+        if st.remote.lookup(url) is .Some(ws) {
+            if wait {
+                ws.push(FooterWaiter { scan: scan, file: file })
+                st.remote.insert(url.clone(), move ws)
+            }
+            return false
+        }
+        st.remote.insert(url.clone(), [])
+        true
+    })
+}
+
+/// Completes a remote footer flight for `url`, waking every joined waiter with the fetched bytes.
+priv fn complete_remote_footer(f: FooterFlights, url: str, l: Loaded, locks: Vec<std.sync.Mutex<State>>, pool: objstore.Pool) {
+    let waiters: Vec<FooterWaiter> = f.state.with(|mut st: FooterFlightsState| -> Vec<FooterWaiter> {
+        st.remote.remove(url) ?? []
+    })
+    if waiters.len() == 0 { return }
+    for w in waiters {
+        let p = Parked { into: l.clone(), then: .Footer { file: w.file, had: nothing(), tail: l.bytes.len() }, scan: w.scan }
+        let slot: Option<Parked> = .Some(move p)
+        locks[w.scan].with(|mut s: State| {
+            if std.mem.replace(mut slot, .None) is .Some(x) { s.landed.push(move x) }
+        })
+    }
+    pool.crew.wake()
+}
+
+/// Aborts a remote footer flight for `url` (on error or early LIMIT exit) and re-queues waiters
+/// so another active scan can promote itself to leader.
+priv fn abort_remote_footer(f: FooterFlights, url: str, locks: Vec<std.sync.Mutex<State>>, pool: objstore.Pool) {
+    let waiters: Vec<FooterWaiter> = f.state.with(|mut st: FooterFlightsState| -> Vec<FooterWaiter> {
+        st.remote.remove(url) ?? []
+    })
+    if waiters.len() == 0 { return }
+    for w in waiters {
+        let p = Parked { into: nothing(), then: .RetryFooter { file: w.file }, scan: w.scan }
+        let slot: Option<Parked> = .Some(move p)
+        locks[w.scan].with(|mut s: State| {
+            if std.mem.replace(mut slot, .None) is .Some(x) { s.landed.push(move x) }
+        })
+    }
+    pool.crew.wake()
+}
+
+/// Singleflight local Parquet footer loader (DF #22553): concurrent workers/tasks opening the same
+/// local file on a cold cache deduplicate to a single `std.sys.Fs` read and footer decode while
+/// followers wait on a `WaitFlag` and reuse the cached `Shared<parquet.FileMetaData>`.
+pub fn FooterFlights.load_local_footer(
+    f: FooterFlights, path: str, df: DataFile, spec: ScanSpec, pool: objstore.Pool,
+) -> std.sync.Shared<parquet.FileMetaData> needs { std.sys.Fs } fails { ScanError } {
+    loop {
+        if df.frozen && pool.footer(df.url) is .Some(kept) {
+            let ok: bool = kept.with(|m: parquet.FileMetaData| -> bool { m.has_leaves(.Some(wanted_leaves(m, df, spec))) })
+            if ok { return kept }
+            std.sync.Shared.release<parquet.FileMetaData>(move kept)
+        }
+        let claim: LocalClaim = f.state.with(|mut st: FooterFlightsState| -> LocalClaim {
+            if df.frozen && pool.footer(df.url) is .Some(kept) {
+                let ok: bool = kept.with(|m: parquet.FileMetaData| -> bool { m.has_leaves(.Some(wanted_leaves(m, df, spec))) })
+                if ok { return .Hit(move kept) }
+                std.sync.Shared.release<parquet.FileMetaData>(move kept)
+            }
+            if st.local_at.lookup(path) is .Some(idx) {
+                return .Wait(st.local_flags[idx].share())
+            }
+            let fresh: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            let mine: std.sync.Shared<std.sync.WaitFlag> = fresh.share()
+            let idx: u64 = st.local_flags.len()
+            st.local_at.insert(path.clone(), idx)
+            st.local_keys.push(path.clone())
+            st.local_flags.push_linear(move fresh)
+            .Lead(move mine)
+        })
+        match move claim {
+            .Hit(kept) => { return kept }
+            .Wait(flag) => {
+                let _ = flag.with(|wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(5_000_000_000) })
+                drop_footer_wait(move flag)
+            }
+            .Lead(flag) => {
+                defer {
+                    let gone: Option<std.sync.Shared<std.sync.WaitFlag>> = f.state.with(|mut st: FooterFlightsState| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                        let .Some(idx) = st.local_at.lookup(path) else { return .None }
+                        let last: u64 = st.local_flags.len() - 1
+                        let _ = st.local_at.remove(path)
+                        if idx < last {
+                            let moved: str = st.local_keys[last].clone()
+                            st.local_keys[idx] = moved.clone()
+                            st.local_at.insert(move moved, idx)
+                        }
+                        let _ = st.local_keys.try_pop()
+                        (try st.local_flags.swap_remove(idx)).ok()
+                    })
+                    flag.with(|wf: std.sync.WaitFlag| { wf.notify_all() })
+                    drop_footer_wait(move flag)
+                    if move gone is .Some(g) { drop_footer_wait(move g) }
+                }
+                let m: std.ReadMap = open_map(path)?
+                let loaded: Result<std.sync.Shared<parquet.FileMetaData>, parquet.Error> = try local_footer_for(m.view_of(), df, spec, pool)
+                close_map(move m)
+                match move loaded {
+                    .Ok(own) => { return own }
+                    .Err(e) => { fail parquet_error(path, e) }
+                }
+            }
+        }
+    }
 }
 
 /// A unit and the bytes it has. `late` is what a payload stage reads.
@@ -396,6 +565,8 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     for p in plans { states.push(start_state(p)?) }
     let locks: Vec<std.sync.Mutex<State>> = []
     for s in move states { locks.push(std.sync.Mutex.new(move s)) }
+    let flights: FooterFlights = FooterFlights.new()
+    defer flights.close()
     for p in plans { pool.progress.expect(p.files.len()) }
     pool.share_pace()
     pool.tend_all()
@@ -407,7 +578,17 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
         pool.with<()>(k, |mut io: objstore.Loop| {
             let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.os.Fd>(), map: Vec.new_linear<std.ReadMap>() }
             io.begin()
-            work(mut mine, shared, mut io, mut net, locks, plans, pool, k)
+            work(mut mine, shared, mut io, mut net, locks, plans, pool, flights, k)
+            // Release any remote footer flights abandoned by early exit (LIMIT or error) so waiters retry.
+            for slot in net.parked {
+                if slot is .Some(q) {
+                    match q.then {
+                        .Footer { file, .. } => abort_remote_footer(flights, plans[q.scan].src[file].at, locks, pool),
+                        .Keep { url, .. } => abort_remote_footer(flights, url, locks, pool),
+                        _ => {}
+                    }
+                }
+            }
             pool.crew.wake_all()
             let Local { file, map, .. } = move net
             map.drain_with(|move m: std.ReadMap| { close_map(move m) })
@@ -486,7 +667,7 @@ priv const ASIDE_WAIT_NS: u64 = 100_000
 
 /// Works on `plans` until all are done or one has failed. Blocks on the network only when no scan has a runnable job.
 priv fn work<C, S: Sink<C>>(
-    mut ws: Vec<Worker<S>>, shared: C, mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, pool: objstore.Pool, k: u64,
+    mut ws: Vec<Worker<S>>, shared: C, mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, pool: objstore.Pool, flights: FooterFlights, k: u64,
 ) needs { std.sys.Fs, objstore.Host } {
     let watch = objstore.Watch.new()
     let over: Vec<bool> = [false for _ in plans]
@@ -501,7 +682,7 @@ priv fn work<C, S: Sink<C>>(
         }
         // A request leaves, and a handshake goes on, only here. Before this was done ahead of every job, both waited for as long as the
         // worker decoded, up to 1.3 s under a heavy aggregate.
-        if io.is_busy() { try { land(mut io, mut net, locks, pool, 0)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) } }
+        if io.is_busy() { try { land(mut io, mut net, locks, plans, pool, flights, 0)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) } }
         let ran: bool = false
         // Rows of later scans that come after this place may be needless, by what the ones before have begun with.
         let edge: i64 = std.i64.MAX
@@ -509,7 +690,7 @@ priv fn work<C, S: Sink<C>>(
             if over[i] || (edge != std.i64.MAX && comes_after(plans[i], locks[i].with(|mut s: State| -> bool { s.next_file > 0 }), edge)) { continue }
             net.scan = i
             let from: u64 = std.perf.now_ns()
-            match step(mut ws[i], shared, mut io, mut net, locks[i], plans[i], pool, memory_for(locks, plans, i, io.pool_bps)) {
+            match step(mut ws[i], shared, mut io, mut net, locks[i], locks, plans[i], pool, flights, memory_for(locks, plans, i, io.pool_bps)) {
                 .Ran => {
                     ws[i].stats.jobs_ns += std.perf.now_ns() - from
                     if ws[i].sink.waits(shared) { pool.crew.wake() }
@@ -551,7 +732,7 @@ priv fn work<C, S: Sink<C>>(
             // Reads on the side are for a later scan. With nothing else on its way, what ends this one, or gives this worker something to
             // do, comes from another worker, who can't wake it.
             let most: u64 = if net.asked == 0 { ASIDE_WAIT_NS } else { LAND_WAIT_NS }
-            try { land(mut io, mut net, locks, pool, most)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) }
+            try { land(mut io, mut net, locks, plans, pool, flights, most)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) }
         } else {
             // Another worker holds what is left. It may yet have something to share.
             // A nap that grows, up to 1 ms, makes TPC-H SF1 from local files 10% slower: such a scan is over in a few ms.
@@ -607,7 +788,7 @@ priv fn memory_for(locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, i: u64, 
 
 /// Runs the next job of one scan, if it has any.
 priv fn step<C, S: Sink<C>>(
-    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, memory: u64,
+    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, locks: Vec<std.sync.Mutex<State>>, plan: Plan, pool: objstore.Pool, flights: FooterFlights, memory: u64,
 ) -> Step needs { std.sys.Fs, objstore.Host } {
     if plan.spec.brief && w.sink.full(shared) {
         // This worker's requests are dropped when it leaves, so the others must not wait for them.
@@ -640,7 +821,7 @@ priv fn step<C, S: Sink<C>>(
     match move job {
         .Done => { return .Over }
         .Landed(p) => {
-            try { resume(mut w, shared, mut io, mut net, lock, plan, pool, move p)? } catch { e => give_up(lock, e) }
+            try { resume_landed(mut w, shared, mut io, mut net, lock, locks, plan, pool, flights, move p)? } catch { e => give_up(lock, e) }
         }
         .Again(r) => {
             try { read_rest(mut w, shared, mut io, mut net, lock, plan, pool, move r)? } catch { e => give_up(lock, e) }
@@ -671,11 +852,11 @@ priv fn step<C, S: Sink<C>>(
             try { read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move q.run, q.wanted)? } catch { e => give_up(lock, e) }
         }
         .File(i) => {
-            try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => give_up(lock, e) }
+            try { start_file(mut w, shared, mut io, mut net, lock, locks, plan, pool, flights, i)? } catch { e => give_up(lock, e) }
         }
         .Ahead(i) => {
             let f: view Coming = plan.ahead[i]
-            try { fetch_ahead(mut io, mut net, lock, pool, f, plan.opt)? } catch { e => give_up(lock, e) }
+            try { fetch_ahead(mut io, mut net, lock, locks, pool, flights, f, plan.opt)? } catch { e => give_up(lock, e) }
         }
         .Unit(next) => {
             let whole: Unit = move next
@@ -1028,7 +1209,9 @@ priv fn take_apart(move parts: Vec<Parked>, l: Loaded, scan: u64) -> Vec<Parked>
 }
 
 /// Waits up to `wait` ns for the network and shares whatever landed.
-priv fn land(mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, pool: objstore.Pool, wait: u64) needs { objstore.Host, std.sys.Fs } fails { objstore.StoreError } {
+priv fn land(
+    mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, pool: objstore.Pool, flights: FooterFlights, wait: u64,
+) needs { objstore.Host, std.sys.Fs } fails { objstore.StoreError } {
     let most: u64 = wait
     // Whoever waits for it may look at once.
     defer if pool.take_asides(mut io) { for k in 0..locks.len() { locks[k].with(|mut s: State| { for q in mut s.waiting { q.at_ns = 0 } }) } }
@@ -1040,6 +1223,11 @@ priv fn land(mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<St
         net.coming -= q.into.at.total
         net.asked -= q.into.at.offs.len()
         if f.status != 0 {
+            match q.then {
+                .Footer { file, .. } => abort_remote_footer(flights, plans[q.scan].src[file].at, locks, pool),
+                .Keep { url, .. } => abort_remote_footer(flights, url, locks, pool),
+                _ => {}
+            }
             give_up(locks[q.scan], .Store { error: .Http { url: "", status: f.status } })
             return
         }
@@ -1057,8 +1245,10 @@ priv fn land(mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<St
     }
 }
 
-/// Reads the end of `f` into the cache, unless it is there.
-priv fn fetch_ahead(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, pool: objstore.Pool, f: Coming, opt: ScanOptions) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns } fails { ScanError } {
+/// Reads the end of `f` into the cache, unless it is there or already in flight (DF #22553).
+priv fn fetch_ahead(
+    mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, locks: Vec<std.sync.Mutex<State>>, pool: objstore.Pool, flights: FooterFlights, f: Coming, opt: ScanOptions,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns } fails { ScanError } {
     if f.parts.len() > 0 {
         if pool.cache.missing(f.url, f.parts) == 0 { return done_ahead(lock) }
         return fetch(mut io, mut net, lock, f.url, Parked { into: load(objstore.plan_reads(f.parts, objstore.BLOB_GAP, MAX_REQUEST)), then: .Vectors { url: f.url.clone() } })?
@@ -1075,6 +1265,11 @@ priv fn fetch_ahead(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<
         if more.len() > 0 { read_aside(mut io, pool, f.url, objstore.plan_reads(more, REQUEST_COST, MAX_REQUEST))? }
         return done_ahead(lock)
     }
+    if !claim_remote_footer(flights, f.url, net.scan, 0, false) { return done_ahead(lock) }
+    if pool.cache.get(f.url) is .Some(_) {
+        abort_remote_footer(flights, f.url, locks, pool)
+        return done_ahead(lock)
+    }
     let at: objstore.ReadPlan = end_and_likely(io, pool, f.size, n, f.likely, f.beside)
     // The next scan can't start without the footer, but it can without all of the columns.
     let (end, columns): (Vec<objstore.Range>, Vec<objstore.Range>) = ([], [])
@@ -1082,8 +1277,14 @@ priv fn fetch_ahead(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<
         let r = objstore.Range { off: at.offs[i], len: at.lens[i] }
         if r.off + r.len > f.size - n { end.push(r) } else { columns.push(r) }
     }
-    read_aside(mut io, pool, f.url, objstore.plan_reads(columns, 0, MAX_REQUEST))?
-    fetch(mut io, mut net, lock, f.url, Parked { into: load(objstore.plan_reads(end, 0, MAX_REQUEST)), then: .Keep { url: f.url.clone(), size: f.size, tail: n } })?
+    let sent: Result<(), ScanError> = try {
+        read_aside(mut io, pool, f.url, objstore.plan_reads(columns, 0, MAX_REQUEST))?
+        fetch(mut io, mut net, lock, f.url, Parked { into: load(objstore.plan_reads(end, 0, MAX_REQUEST)), then: .Keep { url: f.url.clone(), size: f.size, tail: n } })?
+    }
+    if sent is .Err(e) {
+        abort_remote_footer(flights, f.url, locks, pool)
+        fail e
+    }
 }
 
 priv fn read_aside(mut io: objstore.Loop, pool: objstore.Pool, url: str, at: objstore.ReadPlan) needs { std.sys.Dns } fails { ScanError } {
@@ -1200,6 +1401,51 @@ fn keep_end(pool: objstore.Pool, url: str, size: u64, b: [u8]) needs { std.sys.F
     }
 }
 
+/// Handles landed jobs from the scheduler queue, wiring singleflight completion/retry for footers.
+priv fn resume_landed<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, locks: Vec<std.sync.Mutex<State>>, plan: Plan, pool: objstore.Pool, flights: FooterFlights, move p: Parked,
+) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if p.then is .RetryFooter { .. } {
+        let Parked { then, .. } = move p
+        if move then is .RetryFooter { file } { start_file(mut w, shared, mut io, mut net, lock, locks, plan, pool, flights, file)? }
+        return
+    }
+    if p.then is .Footer { .. } {
+        let Parked { into, then, fill, .. } = move p
+        let l: Loaded = settled(pool.data, "", move into, move fill)
+        if move then is .Footer { file, had, tail } {
+            let end: Loaded = end_of(pool, plan.src[file].at, l, tail)
+            footer_landed(mut w, shared, mut io, mut net, lock, locks, plan, pool, flights, file, joined(end, had))?
+        }
+        return
+    }
+    if p.then is .Keep { .. } {
+        let Parked { into, then, fill, .. } = move p
+        let l: Loaded = settled(pool.data, "", move into, move fill)
+        if move then is .Keep { url, size, tail } {
+            let l: Loaded = end_of(pool, url, l, tail)
+            let parsed: Result<Result<parquet.FileMetaData, u64>, parquet.Error> = try parquet.read_metadata_for(l.bytes, size, .Some([]))
+            match move parsed {
+                .Ok(.Ok(meta)) => {
+                    keep_footer(pool.cache, url, size, meta, l.bytes)
+                    complete_remote_footer(flights, url, l, locks, pool)
+                }
+                .Ok(.Err(_)) => {
+                    abort_remote_footer(flights, url, locks, pool)
+                }
+                .Err(e) => {
+                    abort_remote_footer(flights, url, locks, pool)
+                    fail parquet_error(url, e)
+                }
+            }
+            if l.bytes.len() == size && size > KEEP_WHOLE { pool.data.keep(url, l.at, move l.bytes) }
+            done_ahead(lock)
+        }
+        return
+    }
+    resume(mut w, shared, mut io, mut net, lock, plan, pool, move p)?
+}
+
 /// Does what was waiting for a fetch.
 priv fn resume<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, move p: Parked,
@@ -1214,16 +1460,7 @@ priv fn resume<C, S: Sink<C>>(
     let fill: Option<Fill> = std.mem.replace(mut p.fill, .None)
     let l: Loaded = settled(cache, url, move p.into, move fill)
     match move p.then {
-        .Footer { file, had, tail } => {
-            let end: Loaded = end_of(pool, plan.src[file].at, l, tail)
-            footer_landed(mut w, shared, mut io, mut net, lock, plan, pool, file, joined(end, had))?
-        }
-        .Keep { url, size, tail } => {
-            let l: Loaded = end_of(pool, url, l, tail)
-            if (parquet.read_metadata_for(l.bytes, size, .Some([])) catch { e => fail parquet_error(url, e) }) is .Ok(meta) { keep_footer(pool.cache, url, size, meta, l.bytes) }
-            if l.bytes.len() == size && size > KEEP_WHOLE { pool.data.keep(url, l.at, move l.bytes) }
-            done_ahead(lock)
-        }
+        .Footer { .. } | .Keep { .. } | .RetryFooter { .. } => {}
         .Vectors { url } => {
             pool.cache.keep(url, l.at, move l.bytes)
             done_ahead(lock)
@@ -1318,7 +1555,7 @@ priv fn settled(cache: objstore.Cache, url: str, move got: Loaded, move fill: Op
 }
 
 priv fn start_file<C, S: Sink<C>>(
-    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64,
+    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, locks: Vec<std.sync.Mutex<State>>, plan: Plan, pool: objstore.Pool, flights: FooterFlights, i: u64,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
     let f: view DataFile = plan.files[i]
@@ -1335,13 +1572,24 @@ priv fn start_file<C, S: Sink<C>>(
     if f.format == .Json { return start_json(lock, pool, plan, i) }
     if f.format == .Csv { return start_csv(lock, pool, plan, i) }
     if f.format == .Positions { return start_positions(lock, pool, plan, i) }
-    if from.local { return plan_local(mut w, shared, mut io, mut net, lock, plan, pool, i)? }
+    if from.local { return plan_local(mut w, shared, mut io, mut net, lock, plan, pool, flights, i)? }
     let size: u64 = f.size
     if size == 0 { fail .Store { error: .BadUrl { url: from.at.clone() } } }
     if f.frozen && pool.cache.get(f.url) is .Some(b) {
         let had: u64 = b.len()
         let l = Loaded { bytes: b.clone(), at: objstore.plan_reads([objstore.Range { off: size - had, len: had }], 0, std.u64.MAX) }
-        return footer_landed(mut w, shared, mut io, mut net, lock, plan, pool, i, move l)?
+        return footer_landed(mut w, shared, mut io, mut net, lock, locks, plan, pool, flights, i, move l)?
+    }
+    let dedup: bool = f.frozen && f.format == .Parquet
+    if dedup {
+        if !claim_remote_footer(flights, from.at, net.scan, i, true) { return }
+        // Re-check cache after claiming leadership in case a leader finished right before we locked.
+        if pool.cache.get(f.url) is .Some(b) {
+            let had: u64 = b.len()
+            let l = Loaded { bytes: b.clone(), at: objstore.plan_reads([objstore.Range { off: size - had, len: had }], 0, std.u64.MAX) }
+            complete_remote_footer(flights, from.at, l, locks, pool)
+            return footer_landed(mut w, shared, mut io, mut net, lock, locks, plan, pool, flights, i, move l)?
+        }
     }
     let n: u64 = tail_length(io, size, plan.files.len(), plan.opt, f.foot)
     let likely: Vec<objstore.Range> = if f.frozen { f.likely.clone() } else { [] }
@@ -1349,20 +1597,27 @@ priv fn start_file<C, S: Sink<C>>(
     let short: u64 = objstore.round_trip_bytes(io.stats.ttfb_ns, io.stats.conn_bps) / 2
     if plan.spec.order is .Some(_) && likely.any(|r: objstore.Range| -> bool { r.len > short }) { likely = [] }
     let at: objstore.ReadPlan = end_and_likely(io, pool, size, n, likely, plan.files.len())
-    fetch(mut io, mut net, lock, from.at, Parked { into: load(at), then: .Footer { file: i, had: nothing(), tail: n } })?
+    let sent: Result<(), ScanError> = try fetch(mut io, mut net, lock, from.at, Parked { into: load(at), then: .Footer { file: i, had: nothing(), tail: n } })
+    if sent is .Err(e) {
+        if dedup { abort_remote_footer(flights, from.at, locks, pool) }
+        fail e
+    }
 }
 
 priv fn parquet_error(url: str, e: parquet.Error) -> ScanError { .Parquet { url: objstore.shown_url(url), error: e.clone() } }
 
 priv fn footer_landed<C, S: Sink<C>>(
-    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool,
+    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, locks: Vec<std.sync.Mutex<State>>, plan: Plan, pool: objstore.Pool, flights: FooterFlights,
     i: u64, move l: Loaded,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
     let f: view DataFile = plan.files[i]
     let size: u64 = f.size
     if f.format == .Orc { return orc_landed(mut w, shared, mut io, mut net, lock, plan, pool, i, move l)? }
-    let read: Result<parquet.FileMetaData, u64> = footer_for(l.bytes, size, f, plan.spec) catch { e => fail parquet_error(from.at, e) }
+    let read: Result<parquet.FileMetaData, u64> = footer_for(l.bytes, size, f, plan.spec) catch { e => {
+        if f.frozen { abort_remote_footer(flights, from.at, locks, pool) }
+        fail parquet_error(from.at, e)
+    } }
     match move read {
         .Err(n) => {
             // The footer is longer than the guess. The page indexes sit just before it, so the
@@ -1370,10 +1625,17 @@ priv fn footer_landed<C, S: Sink<C>>(
             let want: u64 = std.num.min(size, n + std.num.min(n, plan.opt.tail))
             let more: Loaded = load(objstore.plan_reads([objstore.Range { off: size - want, len: want - l.bytes.len() }], 0, MAX_REQUEST))
             let n: u64 = more.at.total
-            fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Footer { file: i, had: l.clone(), tail: n } })?
+            let sent: Result<(), ScanError> = try fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Footer { file: i, had: l.clone(), tail: n } })
+            if sent is .Err(e) {
+                if f.frozen { abort_remote_footer(flights, from.at, locks, pool) }
+                fail e
+            }
         }
         .Ok(meta) => {
-            if f.frozen { keep_footer(pool.cache, from.at, size, meta, l.bytes) }
+            if f.frozen {
+                keep_footer(pool.cache, from.at, size, meta, l.bytes)
+                complete_remote_footer(flights, from.at, l, locks, pool)
+            }
             let missing: Vec<objstore.Range> = []
             if plan.opt.page_index {
                 let (cols, nests) = resolve_all(meta, f, plan.spec)
@@ -2026,12 +2288,27 @@ priv fn close_map(move m: std.ReadMap) {
 }
 
 priv fn plan_local<C, S: Sink<C>>(
-    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64,
+    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, flights: FooterFlights, i: u64,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
+    let f: view DataFile = plan.files[i]
+    if f.format != .Orc {
+        let footer: std.sync.Shared<parquet.FileMetaData> = flights.load_local_footer(from.at, f, plan.spec, pool)?
+        let m: std.ReadMap = open_map(from.at) catch { e => {
+            std.sync.Shared.release<parquet.FileMetaData>(move footer)
+            fail e
+        } }
+        let data: [u8] = m.view_of()
+        let done: Result<(), ScanError> = footer.with(|meta: parquet.FileMetaData| -> Result<(), ScanError> {
+            try plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, data.len(), meta, data, objstore.ReadPlan.identity(data.len()))
+        })
+        std.sync.Shared.release<parquet.FileMetaData>(move footer)
+        keep_map(mut net, from.at, move m)
+        if done is .Err(e) { fail e }
+        return
+    }
     let m: std.ReadMap = open_map(from.at)?
     let done: Result<(), ScanError> = try plan_mapped(mut w, shared, mut io, mut net, lock, plan, pool, i, m.view_of())
-    // Its units are likely next.
     keep_map(mut net, from.at, move m)
     if done is .Err(e) { fail e }
 }
@@ -2041,19 +2318,11 @@ priv fn plan_mapped<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64, data: [u8],
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
-    if plan.files[i].format == .Orc {
-        let at: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
-        let read: Result<orc.File, u64> = orc.File.read(data, data.len()) catch { e => fail orc_error(from.at, e) }
-        let .Ok(o) = move read else { fail orc_error(from.at, .Short) }
-        let wd: Wanted = orc_wanted(o, plan.files[i], plan.spec) catch { e => fail orc_error(from.at, e) }
-        return plan_orc(mut w, shared, lock, plan, pool, i, o, wd, data, at)?
-    }
-    let footer: std.sync.Shared<parquet.FileMetaData> = local_footer_for(data, plan.files[i], plan.spec, pool) catch { e => fail parquet_error(from.at, e) }
-    let done: Result<(), ScanError> = footer.with(|meta: parquet.FileMetaData| -> Result<(), ScanError> {
-        try plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, data.len(), meta, data, objstore.ReadPlan.identity(data.len()))
-    })
-    std.sync.Shared.release<parquet.FileMetaData>(move footer)
-    if done is .Err(e) { fail e }
+    let at: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
+    let read: Result<orc.File, u64> = orc.File.read(data, data.len()) catch { e => fail orc_error(from.at, e) }
+    let .Ok(o) = move read else { fail orc_error(from.at, .Short) }
+    let wd: Wanted = orc_wanted(o, plan.files[i], plan.spec) catch { e => fail orc_error(from.at, e) }
+    plan_orc(mut w, shared, lock, plan, pool, i, o, wd, data, at)?
 }
 
 /// The most bytes of one unit that a worker reads into memory of its own. Larger ones stay mapped.

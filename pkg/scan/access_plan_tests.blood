@@ -1,0 +1,321 @@
+/// Unit tests for composable `AccessPlan`, `Precision`-backed `full_match` proofs,
+/// DF #21637 `full_match` PageIndex skipping, V4 selective footer cache upgrades,
+/// and DF #22553 singleflight concurrent footer deduplication.
+namespace scan
+
+/// Builds a 4-RG Parquet file (`id`, `x`) with page indexes:
+/// RGs 0..2 are uncertain for `x >= 500` (`min = 0, max = 500`, 1 matching row);
+/// RGs 2..4 are proven `full_match` (`min = 600, max = 999`, 0 nulls).
+priv fn page_index_proof_file() -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "id", typ: .Long, required: true, initial: .Null, nested: [] },
+        tabular.Field { id: 2, name: "x", typ: .Long, required: false, initial: .Null, nested: [] },
+    ]
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let opt = pqwrite.Options { page_rows: 100 }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let n: u64 = 400
+    for g in 0..4u64 {
+        let ids: Vec<i64> = [(g * n + i).to_i64() for i in 0..n]
+        let xs: Vec<i64> = if g < 2 {
+            [if i + 1 == n { 500i64 } else { (i % 100).to_i64() } for i in 0..n]
+        } else {
+            [(600 + i).to_i64() for i in 0..n]
+        }
+        let c0: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[0], pqwrite.Entries { rows: n, vals: move ids }, words, opt, mut sc)?
+        let c1: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[1], pqwrite.Entries { rows: n, vals: move xs }, words, opt, mut sc)?
+        let cols: Vec<pqwrite.Chunk> = []
+        cols.push(move c0)
+        cols.push(move c1)
+        f.add_group(s, n, cols, opt)
+    }
+    f.finish(s, opt)
+    f.take()
+}
+
+/// Builds a wide `ncols`-column Parquet file for selective footer caching tests.
+priv fn wide_scan_file(ncols: u64, rows: u64) -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: (i + 1).to_i32(), name: "c$i", typ: .Long, required: false, initial: .Null, nested: [] }
+        for i in 0..ncols
+    ]
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let opt = pqwrite.Options { page_rows: 100 }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let cols: Vec<pqwrite.Chunk> = []
+    for c in 0..ncols {
+        let vals: Vec<i64> = [(c * 1000 + i).to_i64() for i in 0..rows]
+        cols.push(pqwrite.encode_chunk(s.leaves[c], pqwrite.Entries { rows: rows, vals: move vals }, words, opt, mut sc)?)
+    }
+    f.add_group(s, rows, cols, opt)
+    f.finish(s, opt)
+    f.take()
+}
+
+test "AccessPlan layers FTS/vector keep, Iceberg position deletes, PageIndex intersection, and full_match proofs" {
+    let row_counts: Vec<u64> = [100, 100, 100, 100]
+
+    // 1. from_overall_rows builds Skip / Scan / Selection accurately.
+    let keep: Vec<u64> = [5, 10, 250]
+    let p_keep: AccessPlan = AccessPlan.from_overall_rows(row_counts, keep)
+    assert p_keep.should_scan(0) && p_keep.live_rows(0, 100) == 2
+    assert !p_keep.should_scan(1)
+    assert p_keep.should_scan(2) && p_keep.live_rows(2, 100) == 1
+    assert !p_keep.should_scan(3)
+
+    // 2. Composable layering: start with all Scan, mark full_match, subtract deletes, intersect PageIndex.
+    let p: AccessPlan = AccessPlan.all(4)
+    for g in 0..4u64 { p.mark_full_match(g) }
+    assert p.is_full_match(0) && p.is_full_match(1) && p.is_full_match(2) && p.is_full_match(3)
+
+    // Position delete in RG 1 only -> RG 1 drops to Selection and loses full_match; RG 0 & 2 stay clean full_match.
+    let del: bitmap.Roaring64 = bitmap.Roaring64.from_sorted([100, 101, 150])
+    p.subtract_deleted(0, del, 0, 100)
+    p.subtract_deleted(1, del, 100, 100)
+    p.subtract_deleted(2, del, 200, 100)
+    assert p.groups[0] is .Scan && p.is_full_match(0)
+    assert p.groups[1] is .Selection(_) && !p.is_full_match(1) && p.live_rows(1, 100) == 97
+    assert p.groups[2] is .Scan && p.is_full_match(2)
+    assert p.proven_rows_precision(0, 100, false) == .Exact(100)
+    assert p.proven_rows_precision(0, 100, true) == .Inexact(100)
+    assert p.proven_rows_precision(1, 100, false) == .Inexact(97)
+
+    // Narrow RG 1 further via PageIndex intersection to rows 0..3 (rows 0, 1 deleted -> only row 2 survives).
+    let page_bits: Vec<u64> = [0b111u64, 0u64]
+    p.intersect_rg(1, page_bits, 100)
+    assert p.live_rows(1, 100) == 1
+    // Intersecting with disjoint mask transitions RG 1 to Skip.
+    let disjoint: Vec<u64> = [0b011u64, 0u64]
+    p.intersect_rg(1, disjoint, 100)
+    assert p.groups[1] is .Skip && !p.should_scan(1)
+    assert p.proven_rows_precision(1, 100, false) == .Exact(0)
+
+    // mark_full_match on a Skipped or Selection RG is refused.
+    p.mark_full_match(1)
+    assert !p.is_full_match(1)
+}
+
+test "DF #21637: index_ranges requests 0 PageIndex ranges for filter-only columns on proven full_match RGs" {
+    let bytes: Vec<u8> = page_index_proof_file()?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+
+    // Filter-only query (e.g. SELECT count(*) FROM t WHERE x >= 500): x has output=false.
+    let spec_filter_only = ScanSpec {
+        columns: [Column { field_id: 2, name: "x", kind: .Int, output: false }],
+        ranges: [IntRange { col: 0, lo: 500, hi: std.i64.MAX }],
+    }
+    let df = DataFile { url: "f.parquet", size: bytes.len() }
+    let (cols, nests) = resolve_all(meta, df, spec_filter_only)
+
+    // Proven full_match RGs (2..4) must request 0 PageIndex ranges!
+    let spec_proven = ScanSpec { only_groups: .Some((2, 4)), ..spec_filter_only.clone() }
+    let r_proven: Vec<objstore.Range> = index_ranges(meta, df, cols, nests, spec_proven)
+    assert r_proven.len() == 0
+
+    // Uncertain RGs (0..2) still request OffsetIndex + ColumnIndex (2 per RG = 4 total).
+    let spec_uncertain = ScanSpec { only_groups: .Some((0, 2)), ..spec_filter_only.clone() }
+    let r_uncertain: Vec<objstore.Range> = index_ranges(meta, df, cols, nests, spec_uncertain)
+    assert r_uncertain.len() == 4
+
+    // Projection + filter-only query (SELECT id FROM t WHERE x >= 500):
+    // Proven RGs skip both OffsetIndex & ColumnIndex for x, requesting only id's OffsetIndex (1 per RG = 2).
+    let spec_proj = ScanSpec {
+        columns: [
+            Column { field_id: 1, name: "id", kind: .Int, output: true },
+            Column { field_id: 2, name: "x", kind: .Int, output: false },
+        ],
+        ranges: [IntRange { col: 1, lo: 500, hi: std.i64.MAX }],
+        only_groups: .Some((2, 4)),
+    }
+    let (pcols, pnests) = resolve_all(meta, df, spec_proj)
+    assert index_ranges(meta, df, pcols, pnests, spec_proj).len() == 2
+
+    // DF 56 safeguard: missing null_count (`Precision.Absent`) disqualifies full_match proof,
+    // so PageIndex ranges MUST still be requested for RGs 2..4!
+    let meta_no_nulls: parquet.FileMetaData = meta.clone()
+    for g in 2..4u64 {
+        if meta_no_nulls.row_groups[g].columns[1].meta_data is .Some(cm) {
+            let cm2: parquet.ColumnMetaData = cm.clone()
+            if cm2.statistics is .Some(st) {
+                let st2: parquet.Statistics = st.clone()
+                st2.null_count = .None
+                cm2.statistics = .Some(move st2)
+            }
+            meta_no_nulls.row_groups[g].columns[1].meta_data = .Some(move cm2)
+        }
+    }
+    let r_absent: Vec<objstore.Range> = index_ranges(meta_no_nulls, df, cols, nests, spec_proven)
+    assert r_absent.len() == 4
+
+    // Untrusted writer (`counts_nulls == false`) also disqualifies full_match proof.
+    let meta_untrusted: parquet.FileMetaData = meta.clone()
+    meta_untrusted.counts_nulls = false
+    assert index_ranges(meta_untrusted, df, cols, nests, spec_proven).len() == 4
+}
+
+test "V4 selective footer caching upgrades cleanly when subsequent queries need other columns" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let bytes: Vec<u8> = wide_scan_file(64, 50)?
+        let df = DataFile { url: "/tmp/v4-cache-upgrade.parquet", size: bytes.len(), frozen: true }
+
+        // Query 1 projects only c0 and c1 -> selective footer cached.
+        let spec1 = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "c0", kind: .Int },
+                Column { field_id: 2, name: "c1", kind: .Int },
+            ],
+            ranges: [],
+        }
+        let f1: std.sync.Shared<parquet.FileMetaData> = local_footer_for(bytes, df, spec1, pool)?
+        let ok1: bool = f1.with(|m: parquet.FileMetaData| -> bool {
+            m.row_groups[0].columns[0].meta_data is .Some(_)
+                && m.row_groups[0].columns[1].meta_data is .Some(_)
+                && m.row_groups[0].columns[50].meta_data is .None
+        })
+        std.sync.Shared.release<parquet.FileMetaData>(move f1)
+        assert ok1
+
+        // Query 2 projects c50 and c63 -> upgrades cached footer to union {c0, c1, c50, c63}.
+        let spec2 = ScanSpec {
+            columns: [
+                Column { field_id: 51, name: "c50", kind: .Int },
+                Column { field_id: 64, name: "c63", kind: .Int },
+            ],
+            ranges: [],
+        }
+        let f2: std.sync.Shared<parquet.FileMetaData> = local_footer_for(bytes, df, spec2, pool)?
+        let ok2: bool = f2.with(|m: parquet.FileMetaData| -> bool {
+            m.row_groups[0].columns[0].meta_data is .Some(_)
+                && m.row_groups[0].columns[1].meta_data is .Some(_)
+                && m.row_groups[0].columns[50].meta_data is .Some(_)
+                && m.row_groups[0].columns[63].meta_data is .Some(_)
+                && m.row_groups[0].columns[20].meta_data is .None
+        })
+        std.sync.Shared.release<parquet.FileMetaData>(move f2)
+        assert ok2
+
+        // Query 3 re-queries c0 -> hits cached upgraded footer without losing c50/c63.
+        let f3: std.sync.Shared<parquet.FileMetaData> = local_footer_for(bytes, df, spec1, pool)?
+        let ok3: bool = f3.with(|m: parquet.FileMetaData| -> bool {
+            m.row_groups[0].columns[0].meta_data is .Some(_)
+                && m.row_groups[0].columns[50].meta_data is .Some(_)
+        })
+        std.sync.Shared.release<parquet.FileMetaData>(move f3)
+        assert ok3
+    }
+}
+
+/// Counting `std.sys.Fs` wrapper that records `mmap_ro_os` calls and introduces a brief delay on
+/// the first call so concurrent singleflight followers overlap with the in-flight leader.
+priv layer CountingFooterFs(
+    calls: std.sync.Shared<std.sync.Atomic<u64>>, delay_ns: u64,
+): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        let prev: u64 = calls.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1, .AcqRel) })
+        if prev == 0 && delay_ns > 0 { std.sys.Clock.sleep(std.time.nanos(delay_ns)) }
+        std.sys.Fs.mmap_ro_os(path)?
+    }
+    ..
+}
+
+test "DF #22553: singleflight deduplicates N concurrent cold local footer reads to 1 Fs read" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-sf-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path: str = "$dir/wide.parquet"
+        let bytes: Vec<u8> = wide_scan_file(32, 100)?
+        std.sys.Fs.write(path, bytes)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        let flights: FooterFlights = FooterFlights.new()
+        let count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+        let df = DataFile { url: path.clone(), size: bytes.len(), frozen: true }
+        let spec = ScanSpec {
+            columns: [Column { field_id: 1, name: "c0", kind: .Int }],
+            ranges: [],
+        }
+
+        let n_tasks: u64 = 8
+        let ok_rows: Vec<i64> = []
+        provide { CountingFooterFs(count, 15_000_000) } {
+            let results: Vec<i64> = std.tasks.run_workers<i64>(n_tasks, |_: u64| -> i64 {
+                let got: Result<std.sync.Shared<parquet.FileMetaData>, ScanError> = try flights.load_local_footer(path, df, spec, pool)
+                match move got {
+                    .Ok(m) => {
+                        let rows: i64 = m.with(|meta: parquet.FileMetaData| -> i64 { meta.num_rows })
+                        std.sync.Shared.release<parquet.FileMetaData>(move m)
+                        rows
+                    }
+                    .Err(_) => -1,
+                }
+            })
+            ok_rows = move results
+        }
+        let reads: u64 = count.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(.Acquire) })
+        std.sync.Shared.release_atomic<u64>(move count)
+        flights.close()
+        pool.close()
+        std.sys.Fs.remove_tree(dir)?
+
+        // Exactly 1 Fs read instead of 8, and every worker received the complete 100-row footer!
+        assert reads == 1
+        assert ok_rows.len() == n_tasks
+        for r in ok_rows { assert r == 100 }
+    }
+}
+
+test "DF #22553: remote singleflight elects 1 leader, delivers footer to all waiters, and retries on abort" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let flights: FooterFlights = FooterFlights.new()
+        defer flights.close()
+
+        let states: Vec<State> = []
+        for _ in 0..4u64 {
+            let p: Plan = Plan.new([], ScanSpec { columns: [], ranges: [] }, ScanOptions {})
+            states.push(start_state(p)?)
+        }
+        let locks: Vec<std.sync.Mutex<State>> = []
+        for st in move states {
+            locks.push(std.sync.Mutex.new(move st))
+        }
+        defer {
+            for l in move locks { let _ = l.into_inner() }
+        }
+
+        let url: str = "s3://bucket/wide.parquet"
+        // 4 concurrent splits request the same remote URL: only split 0 becomes leader!
+        assert claim_remote_footer(flights, url, 0, 0, true)
+        assert !claim_remote_footer(flights, url, 1, 0, true)
+        assert !claim_remote_footer(flights, url, 2, 0, true)
+        assert !claim_remote_footer(flights, url, 3, 0, true)
+
+        // Leader completes -> waiters 1, 2, 3 each receive a landed .Footer job!
+        let payload = Loaded { bytes: [1u8, 2, 3, 4], at: objstore.plan_reads([objstore.Range { off: 0, len: 4 }], 0, 1024) }
+        complete_remote_footer(flights, url, payload, locks, pool)
+        assert locks[0].with(|mut s: State| -> u64 { s.landed.len() }) == 0
+        for k in 1..4u64 {
+            assert locks[k].with(|mut s: State| -> bool {
+                s.landed.len() == 1 && s.landed[0].then is .Footer { .. } && s.landed[0].into.bytes == [1u8, 2, 3, 4]
+            })
+        }
+
+        // Abort path: leader aborts -> waiter receives .RetryFooter to promote itself to leader.
+        let url2: str = "s3://bucket/retry.parquet"
+        assert claim_remote_footer(flights, url2, 0, 0, true)
+        assert !claim_remote_footer(flights, url2, 1, 7, true)
+        abort_remote_footer(flights, url2, locks, pool)
+        assert locks[1].with(|mut s: State| -> bool {
+            s.landed.len() == 2 && s.landed[1].then is .RetryFooter { file } && file == 7
+        })
+        // After abort, a new leader can claim url2.
+        assert claim_remote_footer(flights, url2, 1, 7, true)
+        abort_remote_footer(flights, url2, locks, pool)
+    }
+}
