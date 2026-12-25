@@ -1,0 +1,155 @@
+/// Sorted rows on their way into partitions.
+///
+/// Rows that don't fit in memory come one range of the sort key after the other, and each range has some of every partition. So what
+/// doesn't fill a row group stays on the partition's pile, and the next range goes on with it.
+namespace exec
+
+/// Rows `at` of a range, which become a row group, or stay on a pile.
+@derive(Copy)
+priv struct Strip {
+    /// The partition, and which of its row groups they are.
+    priv home: u64,
+    priv place: u64,
+    priv at: (u64, u64),
+    priv to: StripUse,
+}
+
+@derive(Copy)
+priv enum StripUse {
+    /// They fill the pile, which is sent.
+    Fills,
+    Group,
+    /// They stay on the pile.
+    Stays,
+}
+
+/// A partition's pile, while a task has it.
+priv struct Slot {
+    priv place: u64,
+    priv before: std.sync.Mutex<Option<Pile>>,
+    priv after: std.sync.Mutex<Option<Pile>>,
+    priv line: std.sync.Mutex<Line>,
+}
+
+/// Sends the rows of `r`, which take `bytes` bytes, in the order `order` to their partitions, except for the last ones of each. [[Outlet.drain]] sends those.
+fn pour_apart(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, bytes: u64, o: Outlet) needs { std.tasks.Tasks } fails { Error } {
+    let none: parquet.StrTable = parquet.StrTable.new()
+    let sp: Spreading = Spreading.new(order, r.n)
+    for by in o.splits {
+        let x: view Col = r.cols[cols[by.column]]
+        let words: view parquet.StrTable = if x.typ.is_bytes() { cx.dicts[x.dict] } else { none }
+        sp.add(x, words, by)
+    }
+    let (rows, ends, parts) = sp.done()
+    // Columns behind those of the files only say which partition a row belongs to.
+    let mine: Vec<u64> = cols[0..std.num.min(o.schema.fields.len(), cols.len())].to_vec()
+    let types: Vec<Type> = [r.cols[c].typ for c in mine]
+    let slots: Vec<Slot> = []
+    let all: Vec<Strip> = []
+    // How many rows stay for each partition, and which strip they are.
+    let left: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for k in 0..parts.len() {
+        let (place, p): (u64, Pile) = o.take_pile(parts[k], types)
+        let next: u64 = 0
+        if p.n > 0 && p.n + (ends[k] - from) >= o.opt.group_rows {
+            let to: u64 = from + o.opt.group_rows - std.num.min(p.n, o.opt.group_rows)
+            all.push(Strip { home: k, place: 0, at: (from, to), to: .Fills })
+            from = to
+            next = 1
+        }
+        while from + o.opt.group_rows <= ends[k] {
+            all.push(Strip { home: k, place: next, at: (from, from + o.opt.group_rows), to: .Group })
+            from += o.opt.group_rows
+            next += 1
+        }
+        if from < ends[k] {
+            left.push(((if next == 0 { p.n } else { 0 }) + ends[k] - from, all.len()))
+            all.push(Strip { home: k, place: next, at: (from, ends[k]), to: .Stays })
+        }
+        from = ends[k]
+        slots.push(Slot { place: place, before: std.sync.Mutex.new<Option<Pile>>(.Some(move p)), after: std.sync.Mutex.new<Option<Pile>>(.None), line: std.sync.Mutex.new<Line>(Line {}) })
+    }
+    // The rows of the next range take memory as well. Where most would stay they aren't copied, but sent from where they are.
+    let room: u64 = o.room / 2 / std.num.max(bytes / std.num.max(r.n, 1), 1)
+    let sum: u64 = left.fold(0u64, |n: u64, x: (u64, u64)| -> u64 { n + x.0 })
+    left.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { b.0.cmp(a.0) })
+    for (n, i) in left {
+        if sum <= room { break }
+        sum -= n
+        all[i].to = if n > all[i].at.1 - all[i].at.0 { .Fills } else { .Group }
+    }
+    let _: Vec<bool> = std.tasks.par_map_dynamic<Strip, bool>(all, 1, |s: Strip| -> bool { !o.shut.load(.Acquire) && slots[s.home].fill(cx, r, mine, rows, s, o, parts[s.home], types) })
+    let full: Vec<Pile> = []
+    for s in move slots {
+        let Slot { place, before, after, line } = move s
+        let _ = line.into_inner()
+        let _ = before.into_inner()
+        // No two of these are of one partition, so they can go in any order.
+        if after.into_inner() is .Some(p) { for (_, x) in move o.put_pile(place, move p, o.room / 2, false) { full.push(move x) } }
+    }
+    let _: Vec<bool> = std.tasks.par_map_dynamic<Pile, bool>(full, 1, |p: Pile| -> bool { !o.shut.load(.Acquire) && o.send_pile(p) })
+    if o.shut.load(.Acquire) { fail .Disk { what: "the rows can't be written" } }
+}
+
+/// Puts the rows of `s` on the pile, or sends them once those before them are sent. Says whether the others can go on.
+priv fn Slot.fill(k: Slot, cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, s: Strip, o: Outlet, part: Vec<tabular.Datum>, types: Vec<Type>) -> bool {
+    let made: Result<Vec<Packed>, pqwrite.WriteError> = match s.to {
+        .Group => try encode_sorted(cx, r, cols, order, s.at, o),
+        .Fills => {
+            let p: Pile = take_from(k.before) ?? Pile.new(part, types)
+            p.add_picked(cx, r, cols, order, s.at)
+            try p.pack(o)
+        }
+        .Stays => {
+            // The pile that was there is full, if this isn't the partition's first strip.
+            let old: Option<Pile> = if s.place == 0 { take_from(k.before) } else { .None }
+            let p: Pile = (move old) ?? Pile.new(part, types)
+            p.add_picked(cx, r, cols, order, s.at)
+            let one: Vec<Pile> = [move p]
+            k.after.with(|mut x: Option<Pile>| -> () { x = one.try_pop() })
+            return true
+        }
+    }
+    match move made {
+        .Ok(groups) => {
+            let one: Vec<(u64, Vec<Packed>, Option<u64>)> = [(s.place, move groups, .None)]
+            k.line.with(|mut l: Line| -> () {
+                while one.try_pop() is .Some(x) { l.waiting.push(move x) }
+                l.send(o, o.lane_of(part), part)
+            })
+            true
+        }
+        .Err(e) => {
+            o.put(.Bad { error: e })
+            o.shut()
+            false
+        }
+    }
+}
+
+priv fn take_from(m: view std.sync.Mutex<Option<Pile>>) -> Option<Pile> { m.with(|mut x: Option<Pile>| -> Option<Pile> { std.mem.take(mut x) }) }
+
+/// Adds the rows that `order` has at `at`.
+priv fn Pile.add_picked(mut p: Pile, cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, at: (u64, u64)) {
+    let rows: Vec<u32> = order[at.0..at.1].to_vec()
+    for c in 0..cols.len() {
+        let x: view Col = r.cols[cols[c]]
+        let some: Col = x.take_rows(rows)
+        if x.typ.is_bytes() || x.typ is .Nested(_) { p.add(c, some, .Some(cx.dicts[x.dict]), 0, rows.len()) } else { p.add(c, some, .None, 0, rows.len()) }
+    }
+    p.n += rows.len()
+}
+
+/// Encodes the pile as a row group, or as several if that is too large.
+priv fn Pile.pack(p: Pile, o: Outlet) -> Vec<Packed> fails { pqwrite.WriteError } {
+    if o.form is .Some(f) { return [Packed { rows: p.n, chunks: [], text: p.write(f) }] }
+    let q: pqwrite.Cuts = pqwrite.Cuts.new(0, p.n, o.opt, o.guess)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let out: Vec<Packed> = []
+    while q.next() is .Some(at) {
+        let chunks: Vec<pqwrite.Chunk> = p.encode(o, at, mut sc)?
+        if q.fits(chunks, o.opt, o.guess) { out.push(Packed { rows: at.1 - at.0, chunks: move chunks }) }
+    }
+    out
+}
