@@ -64,9 +64,9 @@ Exhaustive rather than symbolic: `small/driver.blood` answers each query of `sma
 or three values, and SQLite answers the same. For statements that write, the file or table is read afterwards. The engine is built three
 times: with its own limits, with those of [`tiny.sh`](../sql-compare/tiny.sh), and with those of `SPILLING` besides, where tables of two rows
 go to disk with 100 or 400 bytes of memory. `--part joins|cases|bounds|shared|windows|limits|writes`, `--limits` and `-k TEXT` select queries.
-A wrong answer is printed with its tables. All of it takes about four hours on 4 cores, the
-parts from ten minutes to one hour, `--breaks` about an hour. SQLite 3.55 is wrong about `FILTER` in frames that start after the row, so it is asked
-with a `CASE`.
+A wrong answer is printed with its tables. All of it takes about two and a half hours on 4 cores, the
+parts for one build and one amount of memory from 2 to 20 minutes, and `--breaks` about an hour. SQLite 3.55 is wrong about `FILTER` in frames
+that start after the row, so it is asked with a `CASE`.
 
 A new rewrite, or a new way to spill, needs queries here that it applies to, and a bug in `small/breaks.txt` that they find. That bug matters
 most for what spills: a constant that isn't small enough keeps all tables off the way that is meant to be checked, and nothing else says so.
