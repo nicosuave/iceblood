@@ -32,6 +32,12 @@ pub struct Options {
     /// Rows in a page and in a row group, at most.
     pub page_rows: u64 = 16_384,
     pub group_rows: u64 = 262_144,
+    /// Bytes past which a page ends, before it is compressed, and bytes that a dictionary may take.
+    pub page_bytes: u64 = 1_048_576,
+    pub dict_bytes: u64 = 1_048_576,
+    /// Bytes that a row group may take, see [[Cuts]], and whether they are counted before compression.
+    pub group_bytes: u64 = std.u64.MAX,
+    pub count_plain: bool = false,
     /// Whether to refuse decimals with more digits than their column has, for rows that nothing has cast to its type.
     pub count_digits: bool = false,
 }
@@ -100,11 +106,8 @@ priv const ENC_DICT: i64 = 8
 priv const ENC_DELTA: i64 = 5
 priv const ENC_LENGTHS: i64 = 6
 
-/// Most distinct values and bytes that a dictionary may have.
+/// Most distinct values that a dictionary may have.
 pub const DICT_VALUES: u64 = 65_536
-priv const DICT_BYTES: u64 = 1_048_576
-/// Bytes past which a page of strings ends early.
-priv const PAGE_BYTES: u64 = 1_048_576
 
 /// The distinct values of a chunk and each value's number among them.
 priv struct Dict {
@@ -208,8 +211,8 @@ priv fn width_in(p: Phys) -> u64 {
     match p { .Bool => 1, .I32 | .F32 => 4, .I64 | .F64 => 8, .Fixed(n) => n.to_u64(), .Bytes => 0 }
 }
 
-/// A dictionary for the chunk where it makes the chunk smaller.
-priv fn dict_for(l: Leaf, e: Entries, words: parquet.StrTable) -> Option<Dict> {
+/// A dictionary of at most `most` bytes for the chunk where it makes the chunk smaller.
+priv fn dict_for(l: Leaf, e: Entries, words: parquet.StrTable, most: u64) -> Option<Dict> {
     let n: u64 = e.vals.len()
     if l.phys == .Bool || e.high.len() > 0 || n == 0 { return .None }
     let .Some(d) = number_dict(e.vals, std.num.min(DICT_VALUES, n / 2 + 1)) else { return .None }
@@ -223,7 +226,7 @@ priv fn dict_for(l: Leaf, e: Entries, words: parquet.StrTable) -> Option<Dict> {
         plain = n * width_in(l.phys)
     }
     let codes: u64 = n * width_of(d.values.len() - 1).to_u64() / 8
-    if held > DICT_BYTES || held + codes >= plain { return .None }
+    if held > most || held + codes >= plain { return .None }
     .Some(move d)
 }
 
@@ -243,7 +246,7 @@ priv fn fail_range(l: Leaf, why: str) -> WriteError { .Range { name: std.text.jo
 /// Encodes a chunk. A string's id is its number in `words`.
 pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, mut sc: Scratch) -> Chunk fails { WriteError } {
     if l.most_def == 0 && e.defs.len() > 0 { fail .Missing { name: std.text.join(l.path, ".") } }
-    let dict: Option<Dict> = dict_for(l, e, words)
+    let dict: Option<Dict> = dict_for(l, e, words, opt.dict_bytes)
     let (coding, codec): (Coding, Codec) = choose(l, e, words, dict, opt, mut sc)?
     let c = Chunk { bytes: std.bytes.Bytes.new(), coding: coding, codec: codec, plain_size: 0, entries: 0, dict_size: 0, pages: [], nulls: 0, nans: 0, lo: .None, hi: .None }
     let width: u32 = dict_width(dict)
@@ -258,13 +261,15 @@ pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, 
         put_page(mut c, mut sc, l, dict_values.len(), true, ENC_PLAIN)?
         c.dict_size = c.bytes.len()
     }
+    // Bits of a value in a page, or 0 for texts. Differences count as much as the values they stand for.
+    let bits: u64 = if coding == .Dict { std.num.max(width, 1).to_u64() } else if l.phys == .Bool { 1 } else { width_in(l.phys) * 8 }
     let whole = Extent { any: false, lo: 0, hi: 0, lo_high: 0, hi_high: 0 }
     let row: u64 = 0
     let entry: u64 = 0
     let value: u64 = 0
     while row < e.rows {
         // Where the page ends, in rows, entries and values.
-        let (to, entry_to, value_to): (u64, u64, u64) = page_end(l, e, words, coding == .Dict, opt.page_rows, row, entry, value)
+        let (to, entry_to, value_to): (u64, u64, u64) = page_end(l, e, words, bits, opt, row, entry, value)
         sc.page.clear()
         if l.most_rep > 0 { put_levels(mut sc.page, e.reps[entry..entry_to], l.most_rep) }
         if l.most_def > 0 {
@@ -310,20 +315,25 @@ pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, 
     c
 }
 
-priv fn page_end(l: Leaf, e: Entries, words: parquet.StrTable, coded: bool, page_rows: u64, row: u64, entry: u64, value: u64) -> (u64, u64, u64) {
-    let to: u64 = std.num.min(row + page_rows, e.rows)
-    let long: bool = l.phys == .Bytes && !coded
-    if !long && l.most_rep == 0 && e.defs.len() == 0 { return (to, entry + to - row, value + to - row) }
+priv fn page_end(l: Leaf, e: Entries, words: parquet.StrTable, bits: u64, opt: Options, row: u64, entry: u64, value: u64) -> (u64, u64, u64) {
+    let to: u64 = std.num.min(row + opt.page_rows, e.rows)
+    let most: u64 = std.u64.saturating_mul(opt.page_bytes, 8)
+    if bits > 0 && l.most_rep == 0 && e.defs.len() == 0 {
+        let n: u64 = std.num.min(to - row, std.num.max(most / bits, 1))
+        return (row + n, entry + n, value + n)
+    }
+    // Levels of lists take room too.
+    let each: u64 = if l.most_rep > 0 { std.num.max(bits, 64) } else { bits }
     let r: u64 = row
     let i: u64 = entry
     let v: u64 = value
     let size: u64 = 0
-    while r < to && (r == row || size < PAGE_BYTES) {
+    while r < to && (r == row || size < most) {
         // One row: an entry, and those that repeat in it.
         loop {
             let there: bool = e.defs.len() == 0 || e.defs[i] == l.most_def
             if there {
-                size += if long { words.at(e.vals[v].to_u64()).len() + 4 } else { 8 }
+                size += if bits == 0 { (words.at(e.vals[v].to_u64()).len() + 4) * 8 } else { each }
                 v += 1
             }
             i += 1
