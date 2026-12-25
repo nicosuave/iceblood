@@ -117,7 +117,7 @@ Sorting, partitioned runs on disk and the bar of `ORDER BY .. LIMIT` compare wor
 | The same for runs of equal keys | Bounded | 4 rows, 2 columns, any values |
 | Frozen tables find earlier groups, and never mix different keys | Bounded | 1 earlier group, 3 rows, 2 of the 4,096 places for recent keys |
 | A join's probe finds the key that equals its own, and no other | Bounded | 2 keys of 1 and 2 columns with any nulls, `=` and `IS NOT DISTINCT FROM`. Hash table, array, packed hashes and bitmap; the last three with 1 column |
-| Building a join's hash table by ranges | Bounded | 3 rows, 2 ranges of 4 places, any hashes. Threads aren't modelled: each range has its own part of the table |
+| Building a join's hash table by ranges | Bounded | 3 rows, 2 ranges of 4 places, any hashes. The two steps that fill the table, not the function that runs them on several threads |
 | Aggregates that share a scan get all that each reads of a column | Checked | All combinations for up to 4 pipelines of what `serve_too` reconciles for a column. That two pipelines may share a scan at all isn't proved |
 | Growing hash tables past their first size, outer joins, `AVG` and sums of doubles, distinct aggregates, merging of groups, spilling | Not proved | Unit, property and random tests |
 
