@@ -1,0 +1,206 @@
+/// Puts the rows of join indexes in order with every worker, for range and `ASOF` joins.
+///
+/// Keys with few rows are sorted many to a job. A key with many rows, as the one of a join without equality keys, is split into
+/// ranges of values by a sample (sample sort), which are sorted on their own. Each job looks at the halt flag first.
+namespace exec
+
+/// From how many rows on a key is sorted by several workers.
+priv const SHARED_KEY: u64 = 262_144
+
+/// The rows of one stretch of a large key that have a value, with whether these are in order, and those that have none.
+priv struct Drawn {
+    list: Vec<u32>,
+    values: Vec<i64>,
+    nulls: Vec<u32>,
+    rising: bool,
+}
+
+/// Orders the rows of a join with bounds as [[Context.span_index]] will ask for them, if the build side is large. With
+/// `fresh` no other join uses the index that there is.
+pub fn Context.order_spans(mut cx: Context, j: Join, cols: Vec<u64>, fresh: bool, halt: std.sync.Atomic<bool>) needs { std.tasks.Tasks } fails { Error } {
+    if j.bounds.len() == 0 || j.nearest is .Some(_) || j.forks is .Some(_) || cx.words && cols.len() > 0 { return }
+    let store: u64 = cx.tables[j.build].store
+    for c in cols { if cx.stores[store].cols[c].high.len() > 0 { return } }
+    let .Some(how) = cx.choose(j, cx.words)? else { return }
+    let must: bool = cx.last_of(j, how)? is .Some(_)
+    if cx.ready_spans(store, cols, how) is .Some(_) { return }
+    let .Some((k, ix)) = index_to_order(mut cx, store, cols, must, fresh) else { return }
+    let rows: view Rows = cx.stores[store]
+    ix.order_wide(rows.cols[how.by], how.by, halt)?
+    if how.second is .Some((c, turned)) {
+        let col: view Col = rows.cols[c]
+        let list: [u32] = ix.list
+        let tops: Vec<i64> = Vec.filled<i64>(list.len(), 0)
+        std.tasks.par_for_chunks_mut<i64>(mut tops.slice_mut(0, list.len()), RANKED, |q: u64, mut out: [i64]| {
+            for i in 0..out.len() { out[i] = top_of(col, list[q * RANKED + i].to_u64(), turned) }
+        })
+        ix.stack_tops(move tops, col, c, turned)
+    }
+    if k is .Some(at) { cx.indexes[at] = move ix } else { cx.indexes.push(move ix) }
+}
+
+/// [[ordered_part]] for all keys with every worker, for an index that has its rows listed.
+@overflow(wrap)
+pub fn Index.order_wide(mut ix: Index, c: Col, by: u64, halt: std.sync.Atomic<bool>) needs { std.tasks.Tasks } fails { Error } {
+    ix.list_each()
+    // Ranges of keys with about as many rows each, and large keys alone.
+    let cuts: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for g in 0..ix.groups.n {
+        if from < g && (ix.starts[g + 1] - ix.starts[g]).to_u64() >= SHARED_KEY {
+            cuts.push((from, g))
+            from = g
+        }
+        if g + 1 < ix.groups.n && (ix.starts[g + 1] - ix.starts[from]).to_u64() < RANKED { continue }
+        cuts.push((from, g + 1))
+        from = g + 1
+    }
+    let small: Vec<(u64, u64)> = [k for k in cuts if !ix.is_shared(k)]
+    let parts: Vec<Ordered> = std.tasks.par_map_dynamic<(u64, u64), Ordered>(small, 1, |k: (u64, u64)| -> Ordered {
+        if halt.load(.Relaxed) { Ordered { list: [], values: [], ends: [] } } else { ordered_part(ix, c, k.0, k.1) }
+    })
+    if halt.load(.Relaxed) { fail .Scan { error: .Cancelled } }
+    let all: Vec<Ordered> = []
+    let next: u64 = 0
+    for k in cuts {
+        if ix.is_shared(k) {
+            for p in move order_key(ix, c, k.0, halt)? { all.push(p) }
+        } else {
+            all.push(std.mem.replace<Ordered>(mut parts[next], Ordered { list: [], values: [], ends: [] }))
+            next += 1
+        }
+    }
+    ix.take_wide(all, c, by)
+}
+
+/// Whether the keys `k.0..k.1` are one with many rows.
+priv fn Index.is_shared(ix: Index, k: (u64, u64)) -> bool { k.1 == k.0 + 1 && (ix.starts[k.1] - ix.starts[k.0]).to_u64() >= SHARED_KEY }
+
+/// The rows of key `g` in the order of column `c`, in parts that follow each other, nulls last.
+@overflow(wrap)
+priv fn order_key(ix: Index, c: Col, g: u64, halt: std.sync.Atomic<bool>) -> Vec<Ordered> needs { std.tasks.Tasks } fails { Error } {
+    let (base, end): (u64, u64) = (ix.starts[g].to_u64(), ix.starts[g + 1].to_u64())
+    let stretches: Vec<u64> = [base + k * RANKED for k in 0..(end - base + RANKED - 1) / RANKED]
+    let drawn: Vec<Drawn> = std.tasks.par_map_dynamic<u64, Drawn>(stretches, 1, |from: u64| -> Drawn {
+        let to: u64 = if halt.load(.Relaxed) { from } else { std.num.min(from + RANKED, end) }
+        draw(ix.list[from..to], c)
+    })
+    if halt.load(.Relaxed) { fail .Scan { error: .Cancelled } }
+    let nulls: Vec<u32> = []
+    let some: u64 = 0
+    let rising: bool = true
+    let last: i64 = std.i64.MIN
+    for d in drawn {
+        nulls.append_copy(d.nulls)
+        some += d.list.len()
+        if d.list.len() == 0 { continue }
+        rising = rising && d.rising && last <= d.values[0]
+        last = d.values[d.values.len() - 1]
+    }
+    let out: Vec<Ordered> = []
+    if rising {
+        for d in move drawn { out.push(Ordered { list: d.list, values: d.values, ends: [] }) }
+    } else {
+        let splits: Vec<i64> = split_values(drawn, some)
+        let split: Vec<Vec<Vec<(i64, u32)>>> = std.tasks.par_map_dynamic<Drawn, Vec<Vec<(i64, u32)>>>(drawn, 1, |d: Drawn| -> Vec<Vec<(i64, u32)>> { if halt.load(.Relaxed) { [] } else { d.apart(splits) } })
+        if halt.load(.Relaxed) { fail .Scan { error: .Cancelled } }
+        let ranges: Vec<u64> = [r for r in 0..splits.len() + 1]
+        out = std.tasks.par_map_dynamic<u64, Ordered>(ranges, 1, |r: u64| -> Ordered { if halt.load(.Relaxed) { Ordered { list: [], values: [], ends: [] } } else { sort_range(split, r) } })
+        if halt.load(.Relaxed) { fail .Scan { error: .Cancelled } }
+    }
+    out.push(Ordered { values: Vec.filled<i64>(nulls.len(), 0), list: move nulls, ends: if c.nulls { [(base + some).to_u32()] } else { [] } })
+    move out
+}
+
+/// Reads the values of rows `list`.
+@overflow(wrap)
+priv fn draw(list: [u32], c: Col) -> Drawn {
+    let reals: bool = c.typ == .Double
+    let d = Drawn { list: Vec.with_capacity<u32>(list.len()), values: Vec.with_capacity<i64>(list.len()), nulls: [], rising: true }
+    for i in list {
+        let r: u64 = i.to_u64()
+        if c.nulls && !bit(c.valid, r) {
+            d.nulls.push(i)
+            continue
+        }
+        d.list.push(i)
+        d.values.push(if reals { ordered(c.vals[r]) } else { c.vals[r] })
+    }
+    d.rising = is_rising(d.values)
+    d
+}
+
+/// Values that split `n` rows into ranges of about `RANKED`, at most 256: range `r` has those from value `r - 1` up to before `r`.
+@overflow(wrap)
+priv fn split_values(drawn: Vec<Drawn>, n: u64) -> Vec<i64> {
+    let ranges: u64 = std.num.min(std.num.max(n / RANKED, 2), 256)
+    let step: u64 = std.num.max(n / (ranges * 64), 1)
+    let sample: Vec<i64> = []
+    for d in drawn {
+        let i: u64 = 0
+        while i < d.values.len() {
+            sample.push(d.values[i])
+            i += step
+        }
+    }
+    sample.sort()
+    let out: Vec<i64> = []
+    for k in 1..ranges {
+        let v: i64 = sample[k * sample.len() / ranges]
+        if out.len() == 0 || v > out[out.len() - 1] { out.push(v) }
+    }
+    out
+}
+
+/// Its rows by range of values.
+@overflow(wrap)
+priv fn Drawn.apart(d: Drawn, splits: Vec<i64>) -> Vec<Vec<(i64, u32)>> {
+    let to: Vec<u32> = Vec.with_capacity<u32>(d.values.len())
+    let counts: Vec<u64> = Vec.filled<u64>(splits.len() + 1, 0)
+    for v in d.values {
+        let at: u64 = 0
+        let len: u64 = splits.len()
+        while len > 0 {
+            let half: u64 = (len + 1) / 2
+            at = if splits[at + half - 1] <= v { at + half } else { at }
+            len -= half
+        }
+        to.push(at.to_u32())
+        counts[at] = counts[at] + 1
+    }
+    let out: Vec<Vec<(i64, u32)>> = [Vec.with_capacity<(i64, u32)>(k) for k in counts]
+    for i in 0..to.len() { out[to[i].to_u64()].push((d.values[i], d.list[i])) }
+    out
+}
+
+/// Range `r` in order. Rows with the same value keep theirs.
+priv fn sort_range(split: Vec<Vec<Vec<(i64, u32)>>>, r: u64) -> Ordered {
+    let n: u64 = 0
+    for s in split { n += s[r].len() }
+    let all: Vec<(i64, u32)> = Vec.with_capacity<(i64, u32)>(n)
+    for s in split { all.append_copy(s[r]) }
+    all.sort()
+    Ordered { list: [x.1 for x in all], values: [x.0 for x in all], ends: [] }
+}
+
+/// [[Index.take_order]] with every worker.
+@overflow(wrap)
+priv fn Index.take_wide(mut ix: Index, parts: Vec<Ordered>, c: Col, by: u64) needs { std.tasks.Tasks } {
+    ix.by = .Some(by)
+    ix.reals = c.typ == .Double
+    let starts: Vec<u64> = [0]
+    for p in parts {
+        starts.push(starts[starts.len() - 1] + p.list.len())
+        ix.ends.append_copy(p.ends)
+    }
+    let n: u64 = starts[parts.len()]
+    ix.values = Vec.filled<i64>(n, 0)
+    std.tasks.par_for_chunks_mut<i64>(mut ix.values.slice_mut(0, n), RANKED, |k: u64, mut to: [i64]| {
+        let from: u64 = k * RANKED
+        for q in 0..parts.len() { if starts[q] < from + to.len() && starts[q + 1] > from { copy_part(parts[q].values, starts[q], from, mut to) } }
+    })
+    std.tasks.par_for_chunks_mut<u32>(mut ix.list.slice_mut(0, n), RANKED, |k: u64, mut to: [u32]| {
+        let from: u64 = k * RANKED
+        for q in 0..parts.len() { if starts[q] < from + to.len() && starts[q + 1] > from { copy_part(parts[q].list, starts[q], from, mut to) } }
+    })
+}
