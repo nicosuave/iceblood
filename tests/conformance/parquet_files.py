@@ -26,7 +26,7 @@ KNOWN = {'data/nested_structs.rust.parquet': 'DuckDB shows instants inside a str
 
 def one(f):
     name = f[len(ROOT):]
-    try: names, rows = corpora.ask(BIN, f"select * from '{f}'", '--verify-checksums')
+    try: names, rows = corpora.ask(BIN, f"select * from '{f}'", '--verify-files')
     except corpora.Crash as e: return 'CRASH', name, str(e)
     why = next((w for k, w in UNSUPPORTED.items() if name.startswith(k)), None)
     if names is None and why: return 'unsupported', name, why
