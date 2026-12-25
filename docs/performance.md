@@ -99,6 +99,8 @@ iceblood inverts many functions into a range of the underlying column, so these 
 | `user_id + 1 = 4243`, `user_id::VARCHAR = '4242'`, `coalesce(user_id, 0) = 4242` | Value of `user_id` |
 | `user_id IN (1, 7, 9)`, `user_id = 1 OR user_id = 9` | Each value |
 | `name LIKE 'abc%'`, `name ILIKE 'abc%'`, `lower(name) = 'abc'` | Prefix or value of `name` |
+| `ts >= '2026-05-10' AND day BETWEEN ts::DATE - 1 AND ts::DATE + 1`, `a < 20 AND a + b > 35` | Ranges of `day` and `b` that follow from those of `ts` and `a` |
+| `shipped > received + 30` | Files in which no two values are that far apart |
 | `ts >= (SELECT max(day) FROM loads)`, `JOIN` keys | Values found at run time |
 
 These read every file:
