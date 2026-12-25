@@ -82,6 +82,9 @@ sed -i 's/^\(priv const MANY_LEFT: u64 = \).*/\164/' pkg/exec/given_back.blood
 sed -i 's/^\(priv const PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const PARCEL_MATCHES: u64 = \).*/\12/' pkg/exec/parcels.blood
 sed -i 's/^\(priv const LEAST_TWOS: u64 = \).*/\116/' pkg/exec/twos.blood
 sed -i 's/^\(priv const MANY_SETS[A-Z_]*: f64 = \).*/\11.0/' pkg/engine/pairs_first.blood
+sed -i 's/^\(priv const MANY_EARLY: f64 = \).*/\164.0/; s/^\(priv const FEW_LATE: f64 = \).*/\18.0/' pkg/engine/early.blood
+sed -i 's/^\(priv const FITS_FROM: u64 = \).*/\11/' pkg/exec/worker.blood
+sed -i 's/^\(priv const LEAST_FIT: u64 = \).*/\14/' pkg/exec/state.blood
 sed -i 's/^\(priv const PIVOT_ROWS: f64 = \).*/\10.0/; s/^\(priv const LEAST_PIVOT_ROWS: f64 = \).*/\10.0/' pkg/engine/pivoted.blood
 sed -i 's/^\(priv const WORTH_TURNING: f64 = \).*/\10.0/' pkg/engine/turned.blood
 sed -i 's/(most \* 2.0 < w.inputs/(most * 0.2 < w.inputs/' pkg/engine/region.blood
