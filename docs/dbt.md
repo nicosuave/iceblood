@@ -4,19 +4,18 @@ The `dbt-iceblood` adapter builds [dbt](https://docs.getdbt.com) models as Icebe
 
 ## Installation
 
-> [!NOTE]
-> `dbt-iceblood` is not on PyPI yet, and it needs an engine newer than 0.1.2. Install both from a source build.
-
 ```sh
-python/build.sh ./iceblood                      # the engine and its Python package
-pip install dist/iceblood-*.whl ./dbt           # the adapter, with dbt-core
-dbt init shop                                   # asks for the connection
+pip install dbt-iceblood
+dbt init shop
 dbt debug
 ```
+
+The first command also installs dbt Core and the engine. `dbt init` asks for the connection and writes the profile, `dbt debug` tests it.
 
 | Requirement | Versions |
 |---|---|
 | dbt Core | 1.11, 1.12. dbt 2 loads only adapters that are compiled into it, see [current limitations](#current-limitations) |
+| iceblood | 0.1.4 or later, installed with the adapter |
 | Python | 3.10 or later |
 | Platforms | Those of the [Python package](python.md#installation) |
 
