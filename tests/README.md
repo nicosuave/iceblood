@@ -18,6 +18,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 |---|---|
 | [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
 | [syntax](syntax/README.md) | Every form of a query in DuckDB's documentation, and random ones in its own syntax, against DuckDB |
+| [oracles](oracles/README.md) | SQLancer's oracles on random databases and queries, without another engine, and how many seeded planner bugs they find |
 | [logic](logic/README.md) | DuckDB's own test suite, fetched at a pinned version, and other sqllogictest files |
 | [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
 | [match](match/README.md) | Random row patterns (`MATCH_RECOGNIZE`) against a plain matcher and DuckDB 2.1, and times |
@@ -26,7 +27,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [types](types/README.md) | Every data type in every kind of use, and times by type, against DuckDB |
 | [zones](zones/README.md) | `AT TIME ZONE` in every time zone around every change of clocks, against DuckDB |
 | [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |
-| [conformance](conformance/README.md) | Test files, tables and expected answers of parquet-testing and the Iceberg projects |
+| [conformance](conformance/README.md) | Test files, tables and expected answers of parquet-testing and the Iceberg projects; tables exchanged with Spark, Trino, Flink, PyIceberg and DuckDB, checked against the Iceberg specification |
 | [plain-parquet](plain-parquet/README.md) | Parquet files by path, URL and pattern, and writing them, against DuckDB |
 | [table-sources](table-sources/README.md) | `ATTACH` of tables in another format over the simulated S3 store: names, lists, and requests |
 | [variant](variant/README.md) | Variants, shredded or not, and geometries, against DuckDB |

@@ -1,0 +1,149 @@
+"""One table in Iceberg's REST catalog and its twin in DuckDB, read by every engine and checked against the specification. For the other scripts here."""
+import os, sys, re, time, logging, subprocess, threading, warnings, traceback
+from collections import Counter
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'spark'))
+from lab import Lab
+from pyiceberg.catalog.rest import RestCatalog
+import spec
+from data import LAYOUTS, SORTED, rows, text, filters, orders
+from trino import Trino
+warnings.filterwarnings('ignore'); logging.disable(logging.WARNING)
+
+TALLY = Counter(); CANT = Counter(); CHECKS = Counter(); BAD = []
+SPARK_TYPES = {'varchar': 'string', 'timestamp': 'timestamp_ntz', 'timestamptz': 'timestamp', 'blob': 'binary', 'int[]': 'array<int>', 'map(varchar, bigint)': 'map<string, bigint>',
+               'struct(u bigint, v varchar)[]': 'array<struct<u: bigint, v: string>>', 'struct(a int, b varchar, c struct(d double))': 'struct<a: int, b: string, c: struct<d: double>>'}
+
+
+def in_parts(script, kinds):
+    """The kinds of table to make here: those named in the arguments. Without any, runs `script` as up to four processes, adds up what they say and ends."""
+    only = sys.argv[2:]
+    if only: return [k for k in kinds if any(x in k for x in only)]
+    # Each has a Spark, a Trino and a Flink, about 4 GB together.
+    n = max(1, min(4, os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') // 5_000_000_000))
+    parts = [subprocess.Popen([sys.executable, '-u', script, sys.argv[1], *kinds[i::n]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for i in range(n)]
+    total = Counter()
+    def follow(p):
+        for line in p.stdout:
+            print(line, end='', flush=True)
+            if m := re.match(r'TOTAL (.{10}) (.*)$', line): total.update({(m[1], k): int(n) for n, k in re.findall(r'(\d+) ([^,]+)', m[2])})
+    threads = [threading.Thread(target=follow, args=(p,)) for p in parts]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    bad = max(abs(p.wait()) for p in parts)
+    print('All together:')
+    for who in dict.fromkeys(w for w, _ in total): print(' ', who, ', '.join(f'{n} {k}' for (w, k), n in total.items() if w == who))
+    sys.exit(bad > 0)
+
+
+def start():
+    """The catalog, Spark, Trino and PyIceberg over it, and DuckDB."""
+    global L, P, T, D
+    L = Lab(sys.argv[1]); P = RestCatalog('l', uri=L.uri); T = Trino(L.uri); D = L.D; D.execute('load iceberg'); D.execute('load icu')
+    return L, P, T, D
+
+
+def make_by_spark(t, props):
+    """The table `t` in the catalog, made by Spark with the properties `props`."""
+    part = re.sub(r'\b(day|year|hour)\(', r'\1s(', t.part); props = {'format-version': t.v, **props}
+    L.spark(f"create table d.{t.name} ({', '.join(f'{c} {SPARK_TYPES.get(y, y)}' for c, y in t.cols)}) using iceberg {f'partitioned by ({part})' if part else ''} tblproperties({', '.join(f"'{k}'='{v}'" for k, v in props.items())})")
+    if t.order: L.spark(f'alter table d.{t.name} write ordered by {t.order}')
+
+
+def end(began):
+    print(f'\n{time.time() - began:.0f} s')
+    for who in dict.fromkeys(w for w, _ in TALLY): print(f'TOTAL {who:10}', ', '.join(f'{TALLY[who, k]} {k}' for k in ('right', 'WRONG', 'REFUSED', "can't") if TALLY[who, k]))
+    print(f'TOTAL checks     {sum(CHECKS.values())} made'); print(f'{len(CHECKS)} requirements of the specification')
+    for (who, m), n in CANT.most_common(20): print(f'{n} x {who} can\'t: {m}')
+    T.stop(); L.bad = len(BAD); L.end('')
+
+
+class Table:
+    def __init__(s, name, layout, v):
+        s.name = name; s.v = v; s.order = SORTED.get(layout); part, s.cols = LAYOUTS[layout]; s.cols = list(s.cols); s.spark = s.cols[-1][0] != 'u'; s.ids = {}; s.part = part; s.what = 'create'; s.alone = False; s.now = [c for c, _ in s.cols]
+        D.execute(f"create table {s.name} ({', '.join(f'{c} {t}' for c, t in s.cols)})")
+
+    def do(s, what, ice, duck=None):
+        """The same statement in both. `{t}` is the table."""
+        s.what = what
+        for q in [ice] if isinstance(ice, str) else ice: L.ice(q.replace('{t}', 'd.' + s.name))
+        for q in [duck or ice] if isinstance(duck or ice, str) else duck or ice:
+            if q: D.execute(q.replace('{t}', s.name))
+        s.check()
+
+    def say(s, kind, who, text):
+        TALLY[who, kind] += 1
+        if kind in ('WRONG', 'REFUSED'): BAD.append((s.name, s.what, who, text)); print(f'{kind} {who}: {s.name} after {s.what}\n    {text}', flush=True)
+
+    def text(s, rel):
+        return sorted(D.execute(f'select {text(s.names)} from {rel}').fetchall(), key=lambda r: [(x is None, x or '') for x in r])
+
+    def compare(s, who, rel, want):
+        try: got = s.text(rel)
+        except Exception as e: s.cant(who, e); return
+        if got == want: s.say('right', who, ''); return
+        if who == 'PyIceberg' and s.v >= 3 and s.part == 'f' and all(r in got for r in want): TALLY[who, "can't"] += 1; CANT[who, 'deletion vectors in partition NaN: it compares the partition of file and vector, and NaN is not equal to itself'] += 1; return
+        a = [r for r in want if r not in got]; b = [r for r in got if r not in want]; d = [(c, x, y) for c, x, y in zip(s.names, a[0], b[0]) if x != y] if a and b else a[:1] or b[:1]
+        s.say('WRONG', who, f'{len(want)} rows expected, {len(got)} read, {len(a)} missing: {str(d)[:400]}')
+
+    def check(s):
+        """Everybody reads the table. With `alone`, only iceblood does unless it is wrong: then the others tell whose fault that is."""
+        s.names = [r[0] for r in D.execute(f"select column_name from duckdb_columns() where table_name='{s.name}' order by column_index").fetchall()]
+        n = len(BAD); want = s.text(s.name); t = P.load_table('d.' + s.name); meta = spec.local(t.metadata_location); out = f'{L.W}/{s.name}.parquet'
+        try: L.ice(f"copy (select * from d.{s.name}) to '{out}' (format parquet)"); s.compare('iceblood', f"'{out}'", want)
+        except RuntimeError as e: s.say('REFUSED', 'iceblood', str(e))
+        fs, q = filters(s.names); s.pruned(fs, q); s.ordered()
+        if s.alone and len(BAD) == n: s.spec(meta); return
+        s.compare('DuckDB', f"iceberg_scan('{meta}')", want)
+        try: a = t.scan().to_arrow()
+        except Exception as e: a = None; s.cant('PyIceberg', e)
+        if a is not None: D.register('py_rows', a); s.compare('PyIceberg', 'py_rows', want)
+        try: a = T.arrow('d.' + s.name, D.execute(f'select * from {s.name} limit 0').to_arrow_table().schema)
+        except Exception as e: a = None; s.cant('Trino', e)
+        if a is not None: D.register('trino_rows', a); s.compare('Trino', 'trino_rows', want)
+        if s.spark:
+            try: a = L.S.table('d.' + s.name).toArrow()
+            except Exception as e: a = None; s.cant('Spark', e)
+            if a is not None: D.register('spark_rows', a); s.compare('Spark', 'spark_rows', want)
+            if s.v >= 3: s.lineage()
+        s.spec(meta)
+
+    def spec(s, meta):
+        try: made, wrong = spec.check(meta)
+        except Exception as e: made = Counter(); wrong = [('the check itself failed', traceback.format_exc()[-600:])]
+        CHECKS.update(made); seen = Counter()
+        for k, what in wrong:
+            seen[k] += 1
+            if seen[k] == 1: s.say('WRONG', 'spec', f'{k}: {what}')
+        if not wrong: s.say('right', 'spec', '')
+
+    def pruned(s, fs, q):
+        """Whether filters find in the table what they find in DuckDB's own."""
+        want = [tuple(None if x is None else str(x) for x in r) for r in D.execute(q.replace('{t}', s.name)).fetchall()]
+        try: got = [tuple(None if x == 'NULL' else x for x in r) for r in L.ice(q.replace('{t}', 'd.' + s.name))]
+        except RuntimeError as e: s.say('REFUSED', 'filters', str(e)); return
+        bad = [(fs[int(a[0])], a[1:], b[1:]) for a, b in zip(want, got) if a != b] if len(want) == len(got) else ['not as many answers']
+        s.say('WRONG' if bad else 'right', 'filters', f'{len(bad)} of {len(fs)}: {bad[:3]}')
+
+    def cant(s, who, e):
+        m = re.sub(r'\s+', ' ', str(e))[:160]
+        if any(x in m for x in ('not yet supported', 'not yet support', 'Unsupported', 'not supported', 'Not implemented', "must have a non-negative 'sequence-number'")): m = re.sub(r'\d{6,}', '#', m); TALLY[who, "can't"] += 1; CANT[who, m] += 1
+        else: s.say('REFUSED', who, f'{type(e).__name__} {m}')
+
+    def ordered(s):
+        """Whether ORDER BY gives the order that DuckDB finds in its own table."""
+        qs = orders(s.names); want = [[str(x) for x, in D.execute(q.replace('{t}', s.name)).fetchall()] for q in qs]; got = {0: []}; now = got[0]
+        try:
+            for r in L.ice('; '.join(qs).replace('{t}', 'd.' + s.name)):
+                if re.fullmatch(r'o\d+', r[0]): now = got.setdefault(int(r[0][1:]), [])
+                else: now.append(r[0])
+        except RuntimeError as e: s.say('REFUSED', 'order', str(e)); return
+        bad = [(q, a[:9], got.get(i, [])[:9]) for i, (q, a) in enumerate(zip(qs, want)) if got.get(i, []) != a]
+        s.say('WRONG' if bad else 'right', 'order', f'{len(bad)} of {len(qs)}: {bad[:2]}')
+
+    def lineage(s):
+        """Version 3: ids are unique, and a row keeps its own for good."""
+        r = L.spark(f'select k, _row_id, _last_updated_sequence_number from d.{s.name}'); twice = Counter(k for k, _, _ in r); now = {k: (i, n) for k, i, n in r if twice[k] == 1}
+        ok = len({i for _, i, _ in r}) == len(r) and all(i is not None and n is not None for _, i, n in r); moved = [k for k in now if k in s.ids and s.ids[k][0] != now[k][0]]
+        back = [k for k in now if k in s.ids and s.ids[k][1] > now[k][1]]
+        if s.what.startswith('create or replace'): moved = back = []
+        s.say('right' if ok and not moved and not back else 'WRONG', 'row ids', f'unique {ok}, new ids for {moved[:3]}, older sequence numbers for {back[:3]}'); s.ids = now
