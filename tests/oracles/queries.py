@@ -254,9 +254,21 @@ class Maker:
         """A grouping or DISTINCT by two or three columns."""
         q = self.body(0, 10**9, joins=self.r.choice([0, 0, 0, 1]))
         keys = self.r.sample(q.scope(), min(len(q.scope()), self.r.choice([2, 2, 3])))
+        if self.chance(.25):
+            # One of them twice, under two names.
+            below, a = self.body(0, 10**9, joins=0), self.name()
+            below.items = self.r.sample(below.scope(), min(len(below.scope()), self.r.choice([1, 2])))
+            below.items.append(below.items[0])
+            q = Q(Rel(below, a, [Col(a, f'c{i}', x.kind) for i, x in enumerate(below.items)], below.rows))
+            q.rows, keys = below.rows, self.r.sample(q.scope(), len(q.scope()))
         if self.chance(.3): q.items, q.distinct = keys, 'distinct '
         else: q.groups, q.items = keys, keys + [self.aggregate(q.scope()) for _ in range(self.r.choice([0, 0, 1]))]
         if self.chance(.3): q.where = self.filter(q, 1)
+        elif self.chance(.5):
+            # One that most rows pass.
+            c = self.r.choice(q.scope())
+            q.where = E('bool', '({0} is distinct from {1})', [c, self.gen.constant(c.kind)])
+            if self.chance(.5): q.where = E('bool', '({0} <> {1})', q.where.args)
         return q
 
     def beside(self, q):

@@ -190,8 +190,11 @@ class Slices:
     """ORDER BY .. LIMIT gives a stretch of what ORDER BY alone gives."""
     @staticmethod
     def make(m):
-        q = m.query(m.r.choice([0, 1]))
-        q.order = [(i, f"{m.r.choice(['', ' desc'])} nulls {m.r.choice(['first', 'last'])}") for i in m.r.sample(range(len(q.items)), len(q.items))]
+        # Groups in the order of a key: their number is known before their rows are.
+        q, by_key = (m.keyed(), True) if m.chance(.4) else (m.query(m.r.choice([0, 1])), False)
+        places = m.r.sample(range(len(q.items)), len(q.items))
+        if by_key: places.sort(key=bool)
+        q.order = [(i, f"{m.r.choice(['', ' desc'])} nulls {m.r.choice(['first', 'last'])}") for i in places]
         q.limit, q.offset = m.r.choice([1, 2, 5, 20, 1000]), m.r.choice([0, 0, 1, 4, 50])
         return [q]
 
