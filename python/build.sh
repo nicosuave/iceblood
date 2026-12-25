@@ -12,4 +12,7 @@ test -f "$1" || { echo "there is no $1" >&2; exit 1; }
 trap 'rm -f "$here/LICENSE" "$here/THIRD_PARTY_NOTICES.md"' EXIT
 cp "$here/../LICENSE" "$here/../THIRD_PARTY_NOTICES.md" "$here/"
 chmod +x "$1"
-ICEBLOOD_BINARY=$1 "${PYTHON:-python3}" -m pip wheel -q --no-deps -w "$out" "$here"
+# pip builds in the package's folder, where a relative path would mean something else.
+ICEBLOOD_BINARY=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+export ICEBLOOD_BINARY
+"${PYTHON:-python3}" -m pip wheel -q --no-deps -w "$out" "$here"
