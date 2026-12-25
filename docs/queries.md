@@ -293,6 +293,8 @@ SELECT list(node ORDER BY node) AS nodes FROM reachable;
 └──────────────┘
 ```
 
+A query that stops at `LIMIT` stops the recursion too, also through filters, so a recursion without an end of its own can be read in part. An iteration that `LIMIT` does not need is not run.
+
 With `USING KEY`, the CTE keeps one row per key and updates it, instead of adding rows. This computes shortest paths without enumerating all of them:
 
 ```sql
@@ -357,7 +359,7 @@ PIVOT orders ON monthname(day) IN ('January', 'February', 'March') USING sum(tot
 └─────────┴───────────────┴───────────────┴───────────────┘
 ```
 
-Without the `IN` list, `PIVOT` runs a query first to find the values. Both also work after a table in `FROM`, in the syntax of the SQL standard: `FROM orders PIVOT (sum(total) FOR region IN ('eu', 'us'))`.
+`SET pivot_limit` changes how many columns a `PIVOT` may make, below 100,000 by default. Without the `IN` list, `PIVOT` runs a query first to find the values. Both also work after a table in `FROM`, in the syntax of the SQL standard: `FROM orders PIVOT (sum(total) FOR region IN ('eu', 'us'))`.
 
 ```sql
 UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day, region INTO NAME field VALUE value;

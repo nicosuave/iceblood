@@ -59,9 +59,13 @@ EXECUTE recent(region := 'eu');
 | `memory_limit` | `--memory` | Memory for each query before it spills to disk, such as `'4GB'` |
 | `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
+| `max_execution_time` | `0` | Milliseconds after which a statement is stopped with an error, including the time to plan it. `0` is no limit. A commit that has been sent is not stopped |
+| `pivot_limit` | `100000` | A `PIVOT` has to make fewer columns than this |
 | `schema`, `search_path` | | One schema, as with `USE` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
+
+`SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `schema`, and `search_path` have one value for both.
 
 Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW timezone`, `memory_limit`, `search_path`, `temp_directory`, or `default_null_order` returns one. `SHOW` followed by any other name describes a table. All other options are errors.
 
