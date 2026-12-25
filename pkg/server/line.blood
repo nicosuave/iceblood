@@ -5,6 +5,12 @@
 ///
 /// A turn that is given back goes to the one who waited longest, and never to one who comes just then. With a semaphore, which anyone
 /// may win, some of 32 clients waited for over a minute while others were served again and again.
+///
+/// While long queries have all turns, a short one would wait for as long as they take. How long a query takes shows only when it runs, so
+/// each that waits is tried once, on one of a few spare turns and for [[TRIAL_MS]] at most. What isn't done by then is given up and takes its
+/// old place in the line. The line remembers long queries by their texts without the constants ([[shape_of]]), so that those are not tried again
+/// and again, and what failed trials take is limited ([[Line.refill]]). Amazon Redshift's short query acceleration has such a place too, but
+/// goes by a predicted time, and what doesn't end there moves on without a restart.
 namespace server
 
 @derive(Eq, Hash, Show)
@@ -12,52 +18,158 @@ priv struct Waiter {
     priv ticket: u64,
     /// Its query, or empty for what isn't one.
     priv id: str,
+    /// Whether it may have a spare turn.
+    priv tries: bool,
+}
+
+/// What someone who waited gets.
+@derive(Copy, Eq, Hash, Show)
+priv enum Given {
+    Turn
+    Spare
+    /// It was cancelled, or waited too long.
+    Nothing
 }
 
 /// Someone whose wait is over.
 @derive(Copy, Eq, Hash, Show)
 priv struct Called {
     priv ticket: u64,
-    /// Whether it has a turn. Otherwise it was cancelled, or waited too long.
-    priv turn: bool,
+    priv given: Given,
 }
 
 @derive(Eq, Hash, Show)
 pub struct Line {
     /// Turns that nobody has. There are none while anyone waits.
     priv free: u64,
+    /// Spare turns that nobody has. While anyone waits that may have one there are none, or no credit.
+    priv spare: u64,
+    /// Nanoseconds that trials may still take in vain, and when that was so.
+    priv credit: u64,
+    priv credit_at: u64,
+    /// Spare turns that somebody has. Who has one counts as waiting.
+    priv tried: u64,
     priv next: u64,
     /// Who waits, in order.
     priv queue: Vec<Waiter>,
     /// Who was called and hasn't heard of it yet.
     priv called: Vec<Called>,
+    /// What stands for the texts of long queries, the last one found at the end.
+    priv long: Vec<u64>,
 }
 
 @derive(Copy, Eq, Show)
 pub enum Entered {
     Turn
+    /// Has a spare turn, and this ticket for [[Line.enter_again]].
+    Spare(u64)
     /// Waits with this ticket.
     Waits(u64)
     Full
 }
 
-pub fn Line.new(turns: u64) -> Line { Line { free: turns, next: 0, queue: [], called: [] } }
+/// Whether a request may have a spare turn: as a query whose text has this number, as something that is always short, or not at all.
+@derive(Copy, Eq, Show)
+pub enum Trial {
+    Query(u64)
+    Always
+    Never
+}
 
-/// Takes a turn, or a place in the line if fewer than `most` wait there.
-pub fn Line.enter(mut l: Line, id: str, most: u64) -> Entered {
+/// How long a query may take on a spare turn. Opening a table that nobody has asked for takes half of it over S3.
+priv const TRIAL_MS: u64 = 500
+/// How many texts of long queries the line knows.
+priv const MOST_LONG: u64 = 1024
+
+priv const TRIAL_NS: u64 = TRIAL_MS * 1_000_000
+/// So many trials for each spare turn may fail one after the other, and then those that take one part in so many of its time.
+priv const FAILS: u64 = 4
+priv const FAIL_PART: u64 = 8
+
+/// Turns for trials beside those of `queries`, when nobody says.
+priv fn usual_trials(queries: u64) -> u64 { std.num.max(queries / 4, 1) }
+
+pub fn Line.new(turns: u64, spare: u64) -> Line { Line { free: turns, spare: spare, credit: spare * FAILS * TRIAL_NS, credit_at: 0, tried: 0, next: 0, queue: [], called: [], long: [] } }
+
+/// Adds to the credit what came with time.
+priv fn Line.refill(mut l: Line, now: u64) {
+    let all: u64 = l.spare + l.tried
+    l.credit = std.num.min(l.credit + std.num.min(std.u64.saturating_sub(now, l.credit_at) / FAIL_PART, FAILS * TRIAL_NS) * all, FAILS * TRIAL_NS * all)
+    l.credit_at = std.num.max(now, l.credit_at)
+}
+
+/// Gives spare turns to the first who may have them.
+fn Line.try_out(mut l: Line, now: u64) {
+    l.refill(now)
+    let i: u64 = 0
+    while i < l.queue.len() && l.spare > 0 && l.credit >= TRIAL_NS {
+        if !l.queue[i].tries {
+            i += 1
+            continue
+        }
+        l.called.push(Called { ticket: l.queue[i].ticket, given: .Spare })
+        let _ = l.queue.try_remove(i)
+        l.spare -= 1
+        l.tried += 1
+    }
+}
+
+/// Takes a turn, or else a spare one or a place in the line, if fewer than `most` have either.
+pub fn Line.enter(mut l: Line, id: str, most: u64, trial: Trial, now: u64) -> Entered {
     if l.free > 0 {
         l.free -= 1
         return .Turn
     }
-    if l.queue.len() >= most { return .Full }
+    if l.queue.len() + l.tried >= most { return .Full }
     l.next += 1
-    l.queue.push(Waiter { ticket: l.next, id: id.clone() })
+    l.try_out(now)
+    let tries: bool = match trial { .Query(text) => !l.long.contains(text), .Always => true, .Never => false }
+    if tries && l.spare > 0 && l.credit >= TRIAL_NS {
+        l.spare -= 1
+        l.tried += 1
+        return .Spare(l.next)
+    }
+    l.queue.push(Waiter { ticket: l.next, id: id.clone(), tries: tries })
     .Waits(l.next)
 }
 
-/// Gives a turn back, to the first in the line if anyone waits.
-pub fn Line.give_back(mut l: Line) {
-    if l.queue.try_remove(0) is .Some(first) { l.called.push(Called { ticket: first.ticket, turn: true }) } else { l.free += 1 }
+/// Takes a turn, or the old place in the line, for `ticket`, whose trial was in vain.
+pub fn Line.enter_again(mut l: Line, id: str, ticket: u64) -> Entered {
+    l.credit = std.u64.saturating_sub(l.credit, TRIAL_NS)
+    if l.free > 0 {
+        l.free -= 1
+        return .Turn
+    }
+    l.queue.push(Waiter { ticket: ticket, id: id.clone(), tries: false })
+    let i: u64 = l.queue.len() - 1
+    while i > 0 && l.queue[i - 1].ticket > ticket {
+        l.queue.swap(i - 1, i)
+        i -= 1
+    }
+    .Waits(ticket)
+}
+
+/// Gives a turn back, to the first in the line if anyone waits, and a spare one to the first that may have it.
+pub fn Line.give_back(mut l: Line, spare: bool, now: u64) {
+    if !spare {
+        if l.queue.try_remove(0) is .Some(first) { l.called.push(Called { ticket: first.ticket, given: .Turn }) } else { l.free += 1 }
+    } else {
+        l.spare += 1
+        l.tried -= 1
+    }
+    l.try_out(now)
+}
+
+/// Notes that the query whose text has the number `text` took so long, or more. Between one trial's time and two it stays what it was: others
+/// may have slowed it down.
+pub fn Line.took(mut l: Line, text: u64, ms: u64) {
+    if ms > TRIAL_MS && ms < 2 * TRIAL_MS { return }
+    let known: Option<u64> = .None
+    for i in 0..l.long.len() { if l.long[i] == text { known = .Some(i) } }
+    if known is .Some(i) { let _ = l.long.try_remove(i) }
+    if ms <= TRIAL_MS { return }
+    if l.long.len() >= MOST_LONG { let _ = l.long.try_remove(0) }
+    l.long.push(text)
 }
 
 /// Ends the wait of `ticket` without a turn.
@@ -65,7 +177,7 @@ pub fn Line.call_off(mut l: Line, ticket: u64) {
     for i in 0..l.queue.len() {
         if l.queue[i].ticket != ticket { continue }
         let _ = l.queue.try_remove(i)
-        l.called.push(Called { ticket: ticket, turn: false })
+        l.called.push(Called { ticket: ticket, given: .Nothing })
         return
     }
 }
@@ -73,21 +185,21 @@ pub fn Line.call_off(mut l: Line, ticket: u64) {
 /// The same for query `id`.
 pub fn Line.cancel(mut l: Line, id: str) { for w in l.queue { if w.id == id { return l.call_off(w.ticket) } } }
 
-/// Tells `ticket` whether its wait is over, and if so whether it has a turn.
-pub fn Line.hear(mut l: Line, ticket: u64) -> Option<bool> {
+/// Tells `ticket` what it gets, if its wait is over.
+pub fn Line.hear(mut l: Line, ticket: u64) -> Option<Given> {
     for i in 0..l.called.len() {
         if l.called[i].ticket != ticket { continue }
-        let turn: bool = l.called[i].turn
+        let given: Given = l.called[i].given
         let _ = l.called.try_remove(i)
-        return .Some(turn)
+        return .Some(given)
     }
     .None
 }
 
 /// Forgets `ticket`, whose client is gone. A turn that it was called for goes on to the next.
-pub fn Line.leave(mut l: Line, ticket: u64) {
-    if l.hear(ticket) is .Some(turn) {
-        if turn { l.give_back() }
+pub fn Line.leave(mut l: Line, ticket: u64, now: u64) {
+    if l.hear(ticket) is .Some(given) {
+        if !(given is .Nothing) { l.give_back(given is .Spare, now) }
         return
     }
     l.queue.retain { w => w.ticket != ticket }
@@ -129,7 +241,20 @@ fn Site.ring(s: Site) {
     }
 }
 
-fn Site.end_turn(s: Site) { s.move_line { mut l => l.give_back() } }
+fn Site.end_turn(s: Site, spare: bool = false) {
+    let now: u64 = std.perf.now_ns()
+    s.move_line { mut l => l.give_back(spare, now) }
+}
+
+/// What stands for a query's text without its constants, and is never 0: numbers and what is in single quotes don't count.
+priv fn shape_of(text: [u8]) -> u64 {
+    let kept: Vec<u8> = Vec.with_capacity<u8>(text.len())
+    let quoted: bool = false
+    for c in text {
+        if c == '\'' { quoted = !quoted } else if !quoted && !(c >= '0' && c <= '9') { kept.push(c) }
+    }
+    std.num.max(std.hash.xxh64(kept, 0), 1)
+}
 
 /// Whether a request waits in line with its connection.
 priv fn lines_up(r: Request) -> bool {
@@ -143,13 +268,16 @@ priv fn lines_up(r: Request) -> bool {
 priv fn line_up(mut c: Conn, s: Site, mut r: Request) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Lost } {
     if c.turn is .Waits { ticket, id } {
         let (mine, name): (u64, str) = (ticket, id.clone())
-        let .Some(turn) = s.line.with(|mut l: Line| -> Option<bool> { l.hear(mine) }) else {
+        let .Some(given) = s.line.with(|mut l: Line| -> Option<Given> { l.hear(mine) }) else {
             while c.receive()? { if c.rx.len() > r.body_len + MOST_AHEAD { fail Lost {} } }
             return false
         }
-        c.turn = if turn { .Has } else { .No(s.refused(name, waited_out())) }
+        c.turn = if given is .Nothing { .No(s.refused(name, waited_out())) } else { .Has }
+        c.spare = given is .Spare
         return true
     }
+    // From [[line_up_again]].
+    if c.turn is .Has { return true }
     let now: u64 = std.sys.Clock.now()
     let is_query: bool = r.path[1] == "query"
     let added: Result<(), Fault> = try {
@@ -164,16 +292,55 @@ priv fn line_up(mut c: Conn, s: Site, mut r: Request) -> bool needs { std.sys.Ne
         return true
     }
     let id: str = if is_query { r.query_id.clone() } else { "" }
-    match s.line.with(|mut l: Line| -> Entered { l.enter(id, s.cfg.max_waiting) }) {
-        .Turn => { c.turn = .Has }
+    c.spare = false
+    c.text = if is_query && r.body_len <= MOST_TRIED { shape_of(c.rx.view_range(0, std.num.min(r.sql_len ?? r.body_len, r.body_len))) } else { 0 }
+    let trial: Trial = if !is_query { .Always } else if c.text > 0 { .Query(c.text) } else { .Never }
+    c.lined_ns = std.perf.now_ns()
+    c.wait_until = std.u64.saturating_add(now, s.cfg.wait_ns)
+    let at: u64 = std.perf.now_ns()
+    let got: Entered = .Full
+    s.move_line { mut l => { got = l.enter(id, s.cfg.max_waiting, trial, at) } }
+    match got {
+        .Turn => {
+            c.turn = .Has
+            c.lined_ns = 0
+        }
+        .Spare(ticket) => {
+            c.turn = .Has
+            c.spare = true
+            c.ticket = ticket
+        }
         .Full => { c.turn = .No(s.refused(id, too_many())) }
         .Waits(ticket) => {
             c.turn = .Waits { ticket: ticket, id: id }
-            c.lined_ns = std.perf.now_ns()
-            c.wait_until = std.u64.saturating_add(now, s.cfg.wait_ns)
+            c.ticket = ticket
             return false
         }
     }
+    true
+}
+
+/// The longest request body that is tried: it stays here for the second run.
+priv const MOST_TRIED: u64 = 1_048_576
+
+/// Puts request `r` with this body, whose trial is over, back on its connection and in line. Returns false if it was cancelled.
+priv fn line_up_again(mut c: Conn, s: Site, r: Request, body: [u8]) -> bool {
+    s.line.with(|mut l: Line| { l.took(c.text, 2 * TRIAL_MS) })
+    if !s.queries.with(|mut q: Registry| -> bool { q.unseat(r.query_id) }) { return false }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_bytes(body)
+    rx.push_bytes(c.rx.view_of())
+    c.rx = move rx
+    c.asked = .Some(r.clone())
+    c.room = r.body_len
+    let _ = s.bodies.fetch_add(c.room, .AcqRel)
+    c.spare = false
+    match s.line.with(|mut l: Line| -> Entered { l.enter_again(r.query_id, c.ticket) }) {
+        .Waits(ticket) => { c.turn = .Waits { ticket: ticket, id: r.query_id.clone() } }
+        _ => { c.turn = .Has }
+    }
+    // Whoever cancelled it in between didn't find it in the line.
+    if s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(r.query_id) }) { s.move_line { mut l => l.cancel(r.query_id) } }
     true
 }
 
@@ -195,26 +362,26 @@ fn Site.refused(s: Site, id: str, f: Fault) -> Fault needs { std.sys.Clock } {
 priv fn drop_turn(s: Site, mut c: Conn) needs { std.sys.Clock } {
     match std.mem.replace<InLine>(mut c.turn, .None) {
         .Waits { ticket, id } => {
-            s.move_line { mut l => l.leave(ticket) }
+            s.move_line { mut l => l.leave(ticket, std.perf.now_ns()) }
             if id.len() > 0 { let _ = s.refused(id, fault(499, "08006", "the client left")) }
         }
-        .Has => s.end_turn(),
+        .Has => s.end_turn(c.spare),
         .None | .No(_) => {}
     }
 }
 
 /// Waits in line in the caller's worker, for as long as `gone` doesn't say that nobody is interested any more.
 priv fn stand(s: Site, id: str, gone: || -> bool from {}) needs { std.sys.Clock } fails { Fault } {
-    let .Waits(ticket) = s.line.with(|mut l: Line| -> Entered { l.enter(id, std.u64.MAX) }) else { return }
+    let .Waits(ticket) = s.line.with(|mut l: Line| -> Entered { l.enter(id, std.u64.MAX, .Never, std.perf.now_ns()) }) else { return }
     let until: u64 = std.u64.saturating_add(std.sys.Clock.now(), s.cfg.wait_ns)
     let nap: i64 = 1
     loop {
-        if s.line.with(|mut l: Line| -> Option<bool> { l.hear(ticket) }) is .Some(turn) {
-            if turn { return }
+        if s.line.with(|mut l: Line| -> Option<Given> { l.hear(ticket) }) is .Some(given) {
+            if !(given is .Nothing) { return }
             fail if id.len() > 0 && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { cancelled() } else { waited_out() }
         }
         if gone() {
-            s.move_line { mut l => l.leave(ticket) }
+            s.move_line { mut l => l.leave(ticket, std.perf.now_ns()) }
             fail cancelled()
         }
         if std.sys.Clock.now() >= until { s.move_line { mut l => l.call_off(ticket) } }
