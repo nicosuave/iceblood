@@ -55,10 +55,13 @@ class Mixed(Table):
     def both(s, who, what, do, *duck, still=None):
         """`do` is what `who` runs, a statement, several or a function. The same change goes to DuckDB if it worked."""
         s.what = f'{s.count} {who}: {what}'; s.still = still
+        with open(L.W + '/steps.txt', 'a') as f: print(s.name, s.what, do if not callable(do) else '', file=f)
         try: do() if callable(do) else [s.run(who, q) for q in ([do] if isinstance(do, str) else do)]
         except Exception as e:
             m = re.sub(r'\s+', ' ', f'{type(e).__name__} {e}')[:300]
             if who == 'ice': s.say('REFUSED', 'iceblood', f'{do if not callable(do) else what}: {m}'); raise RuntimeError(m)
+            # What an engine doesn't know it refuses. When it fails within, that may be over something iceblood wrote.
+            if re.search('GENERIC_INTERNAL_ERROR|NullPointerException|ClassCastException|IndexOutOfBounds', m): s.say('REFUSED', who, f'{do if not callable(do) else what}: {m}'); return False
             w = 'write by ' + who; tables.TALLY[w, "can't"] += 1; tables.CANT[w, f"{s.name}, {what.split(' of ')[0]}: " + re.sub(r'[0-9a-f-]{20,}|\d{3,}|pool_\w+', '#', m)[:170]] += 1
             # Even so another reader has to find the table as it was. The statement may have been several commits.
             s.what += ' (failed)'; s.still = None; s.check(); return False
@@ -241,7 +244,7 @@ class Mixed(Table):
         there = {x['snapshot-id'] for x in s.meta['snapshots']}; s.old = [o for o in s.old if o[0] in there]; names = s.names
         for i, n, _, _ in s.old[-3:]:
             # An older snapshot has the columns of its own time.
-            s.names = [r[0] for r in D.execute(f'describe {n}').fetchall()]; want = s.text(n); out = f'{L.W}/old.parquet'; what = s.what; s.what += f', snapshot {i} of before'
+            s.columns = tables.columns(n); s.names = [c for c, _ in s.columns]; want = s.text(n); out = f'{L.W}/old.parquet'; what = s.what; s.what += f', snapshot {i} of before'
             try: L.ice(f"copy (select {', '.join(s.names)} from d.{s.name} version as of {i}) to '{out}' (format parquet)"); s.compare('iceblood', f"'{out}'", want)
             except RuntimeError as e: s.say('REFUSED', 'iceblood', str(e))
             try: D.register('spark_rows', L.S.sql(f"select {', '.join(s.names)} from d.{s.name} version as of {i}").toArrow()); s.compare('Spark', 'spark_rows', want)

@@ -60,6 +60,9 @@ def end(began):
     T.stop(); L.bad = len(BAD); L.end('')
 
 
+def columns(name): return [(c, str(y)) for c, y, *_ in D.execute(f'describe {name}').fetchall()]
+
+
 class Table:
     def __init__(s, name, layout, v):
         s.name = name; s.v = v; s.order = SORTED.get(layout); part, s.cols = LAYOUTS[layout]; s.cols = list(s.cols); s.spark = s.cols[-1][0] != 'u'; s.ids = {}; s.part = part; s.what = 'create'; s.alone = False; s.still = None; s.rows = {}; s.kind = None; s.seq = 0; s.now = [c for c, _ in s.cols]
@@ -78,7 +81,7 @@ class Table:
         if kind in ('WRONG', 'REFUSED'): BAD.append((s.name, s.what, who, text)); print(f'{kind} {who}: {s.name} after {s.what}\n    {text}', flush=True)
 
     def text(s, rel):
-        return sorted(D.execute(f'select {text(s.names)} from {rel}').fetchall(), key=lambda r: [(x is None, x or '') for x in r])
+        return sorted(D.execute(f'select {text(s.columns)} from {rel}').fetchall(), key=lambda r: [(x is None, x or '') for x in r])
 
     def compare(s, who, rel, want):
         try: got = s.text(rel)
@@ -90,7 +93,7 @@ class Table:
 
     def check(s):
         """Everybody reads the table. With `alone`, only iceblood does unless it is wrong: then the others tell whose fault that is."""
-        s.names = [r[0] for r in D.execute(f"select column_name from duckdb_columns() where table_name='{s.name}' order by column_index").fetchall()]
+        s.columns = columns(s.name); s.names = [c for c, _ in s.columns]
         n = len(BAD); want = s.text(s.name); t = P.load_table('d.' + s.name); meta = spec.local(t.metadata_location); s.meta = spec.metadata(meta); out = f'{L.W}/{s.name}.parquet'
         try: L.ice(f"copy (select * from d.{s.name}) to '{out}' (format parquet)"); s.compare('iceblood', f"'{out}'", want)
         except RuntimeError as e: s.say('REFUSED', 'iceblood', str(e))
@@ -170,7 +173,7 @@ class Table:
         `still` says weren't touched (all with True) have their old one, wherever they were moved."""
         r = L.spark(f'select k, _row_id, _last_updated_sequence_number from d.{s.name}'); twice = Counter(k for k, _, _ in r); now = {k: (i, n) for k, i, n in r if twice[k] == 1}
         ok = len({i for _, i, _ in r}) == len(r) and all(i is not None and n is not None for _, i, n in r); both = [k for k in now if k in s.ids]; moved = [k for k in both if s.ids[k][0] != now[k][0]]
-        back = [k for k in both if s.ids[k][1] > now[k][1]]; kind = [(c, str(y)) for c, y, *_ in D.execute(f'describe {s.name}').fetchall()]; rest = text([c for c in s.names if c != 'k'])
+        back = [k for k in both if s.ids[k][1] > now[k][1]]; kind = s.columns; rest = text([(c, y) for c, y in kind if c != 'k'])
         rows = {k: tuple(v) for k, *v in D.execute(f'select k, {rest} from {s.name}').fetchall()}
         old = [k for k in both if s.kind == kind and rows[k] != s.rows.get(k, rows[k]) and now[k][1] <= s.seq]; new = [k for k in both if (s.still is True or s.still and k in s.still) and now[k][1] != s.ids[k][1]]
         if s.what.startswith('create or replace'): moved = back = old = new = []
