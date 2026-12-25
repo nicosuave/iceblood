@@ -28,12 +28,32 @@ SELECT * FROM glob('data/*');
 | `filename` | Adds a string column with each row's file path (`filename = 'source'` customizes the column name). Virtual columns `filename`, `file_row_number`, and `file_index` can also be selected directly by name |
 | `file_row_number` | Adds a column with each row's 0-based index within its file |
 | `union_by_name` | Merges files with differing schemas: missing columns produce `NULL`, and differing types widen to a common supertype, also inside lists, maps and structs, whose fields are matched by name. Reads footers from all matching files upfront |
+| `schema` | Names, types and defaults of the columns, found by field id or by name ([below](#given-schemas)) |
 | `hive_partitioning` | Explicitly enable/disable Hive partition columns (default: enabled automatically if all files share the same partition keys) |
 | `hive_types`, `hive_types_autocast` | Specify explicit Hive partition column types (e.g. `{'year': INTEGER}`) and control automatic type inference for unspecified partition columns |
 | `binary_as_string` | Treat untyped Parquet `BYTE_ARRAY` columns as `VARCHAR` instead of `BLOB` |
 | `allow_empty` | Return zero rows instead of an error when a glob matches no files |
 
 Without `union_by_name`, the schema of the first file governs the query; subsequent files missing a referenced column or using an incompatible type, nested ones included, fail the query, where DuckDB casts. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
+
+### Given schemas
+
+`schema` maps field ids, or column names, of the files to the columns of the result:
+
+```sql
+SELECT * FROM read_parquet('events/*.parquet', schema = MAP {
+    1: {name: 'id', type: 'BIGINT', default_value: NULL},
+    2: {name: 'source', type: 'VARCHAR', default_value: 'web'}
+});
+```
+
+- Values are cast to `type`. A file without the column yields `default_value`. Other columns of the files are left out.
+- Keys are all integers (field ids) or all strings (names, in any case).
+- A struct's fields are matched by name, and missing ones are `NULL`. A fourth field, `children`, holds such a map for the parts of a nested type instead: the fields of a struct, `element` of a list, or `key` and `value` of a map.
+- Directories such as `year=2024` add columns only with `hive_partitioning = true` or `hive_types`.
+- `union_by_name` cannot be combined with it. `read_csv` and `read_json` take the same option and match by name.
+
+The footers of all files are read. A struct that has no field in common with its `type` fails the query even if the query does not read it, where DuckDB fails only when it reads the whole struct.
 
 ### File metadata
 
@@ -70,6 +90,7 @@ COPY sales.orders FROM 'orders.parquet';
 | `overwrite`, `overwrite_or_ignore`, `append` | Directory conflict modes (non-empty target directories error by default): replace **all** files in the directory, replace only colliding filenames, or add uniquely named files |
 | `filename_pattern`, `file_extension`, `hive_file_pattern` | Customize output filenames (`{i}` = sequence number, `{uuid}` = random UUID). Set `hive_file_pattern false` to write flat files without partition directories |
 | `write_bloom_filter`, `bloom_filter_false_positive_ratio` | Dictionary-encoded columns get Bloom filters unless set to `false`; share of absent values one may let through (default `0.01`) |
+| `field_ids` | Field ids of the columns: `'auto'` numbers them from 0, `{id: 1, s: {__duckdb_field_id: 2, x: 3}}` sets those of `id`, `s` and its field `x` |
 | `kv_metadata` | Custom Parquet footer key-value metadata (e.g. `{source: 'crm'}`). A value can be a blob, `'\xC3\xB6'::BLOB`, whose bytes have to be UTF-8 |
 | `return_files` | Include written file paths in the statement result |
 | `write_empty_file` | Set `false` to skip writing a file when the query produces zero rows |
