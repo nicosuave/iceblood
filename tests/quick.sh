@@ -15,6 +15,7 @@ sql-compare/fuzz.py 1 600
 security/places.py
 shell/check.py
 notebook/check.py
+python/check.py
 security/files.py
 plain-parquet/large_pages.py
 sql-compare/sets.py 1 150

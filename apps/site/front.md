@@ -310,6 +310,24 @@ SELECT * FROM 's3://bucket/logs/*.parquet' LIMIT 10;
 COPY (FROM 'orders.csv') TO 'orders.parquet';
 ```
 
+### Compact and clean up tables
+
+Compaction, delete file rewrites, snapshot expiration, orphan file removal, rollback and import are `CALL` procedures, named as in Iceberg's Spark extension. They run in the same binary, without a Spark cluster, and only when called. [Table maintenance](../../docs/maintenance.md)
+
+```sql
+-- what the table needs, most urgent first
+CALL system.maintenance_report('shop.orders');
+
+CALL system.rewrite_data_files(
+    table => 'shop.orders',
+    sort_order => 'hilbert(region, id)'
+);
+CALL system.expire_snapshots(
+    table => 'shop.orders',
+    retain_last => 10
+);
+```
+
 ## Interfaces
 
 ### Shell and command line
@@ -323,6 +341,10 @@ One binary with DuckDB-style dot commands and output formats, or a query as an a
 ### ADBC
 
 A native driver for Python, Go, Rust, R and C, with parameters, transactions, cancellation and parallel result streams. [Driver](../../docs/server.md#adbc-driver)
+
+### Python
+
+`import iceblood`: results as Arrow, pandas, Polars or tuples, with the engine in a process of its own. [Python](../../docs/python.md)
 
 ### WebAssembly
 

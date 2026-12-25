@@ -30,6 +30,6 @@ The site is static files for iceblood.org. No generated page, `.wasm` or other b
 
 - **Cloudflare**: [wrangler.jsonc](wrangler.jsonc) serves `target/site/out` as Workers static assets, without a script. After `apps/site/build.sh --clean`, `npx wrangler deploy -c apps/site/wrangler.jsonc` publishes it. Nothing deploys automatically.
 - **Redirects**: [redirect/](redirect) is a Worker that sends iceblood.dev, www.iceblood.dev and www.iceblood.org to iceblood.org with a 301, path and query kept.
-- **Demo**: `--demo DIR` copies DIR, which needs an `index.html` with relative links, and only then links to it. Cloudflare takes files up to 25 MiB.
+- **Demo**: `--demo DIR` copies DIR, which needs an `index.html` with relative links, and only then links to it, first of all from the front page's main button. Cloudflare takes files up to 25 MiB.
 - **For search engines and link previews**: every page has a title, a description, a canonical address and Open Graph tags. `sitemap.xml`, `robots.txt` and `404.html` are generated.
 - **Preview image**: [static/og.png](static/og.png) is a screenshot of [og.html](og.html) at 1200x630. After a change, take it again with a headless Chromium.

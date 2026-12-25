@@ -393,6 +393,10 @@ SELECT mode(region) FROM sales;  -- 'US'
 
 The `k` most frequent values, for a constant `k`. Exact here, despite its name.
 
+```sql
+SELECT approx_top_k(units, 1) FROM sales;  -- [4]
+```
+
 ### entropy
 
 `entropy(value ANY) → DOUBLE`
