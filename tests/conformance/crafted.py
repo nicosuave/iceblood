@@ -301,7 +301,31 @@ def around():
         total['right' if got == want else 'WRONG'] += 1
         if got != want: print('WRONG over the meridian', f, 'expected', want, 'got', got)
 
-for f in (promoted, unknown, with_rows, projected, sorted_otherwise, claims, summaries, keyed, missing, least, places, around):
+def forbidden():
+    """Changes that the specification forbids writers. Each has to be refused, and leave the table's metadata as it was."""
+    cols = "k int, i int, l bigint, r float, f double, e decimal(9, 2), day date, ts timestamp, tz timestamptz, s varchar, b blob, o boolean, st struct(a int, b varchar), xs int[], m map(varchar, int)"
+    new = lambda name, v, part='', more='': f"create table {name} ({cols}{more}) {part} with ('format-version' = {v})"
+    row = "insert into t select 1, 1, 1, 1, 1, 1, '2020-01-01', '2020-01-01', '2020-01-01', 'a', 'a', true, {'a': 1, 'b': 'x'}, [1], map {'a': 1}"
+    for v in (2, 3):
+        n = f'forbidden{v}'; make(n, new('t', v), row, 'insert into t (k) values (2)'); state = lambda: sorted((p, open(p, 'rb').read()) for p in glob.glob(f'{W}/{n}/*/metadata/*')); was = state()
+        types = [('i', 'varchar'), ('i', 'double'), ('i', 'decimal(12, 0)'), ('l', 'int'), ('l', 'double'), ('l', 'timestamp'), ('f', 'float'), ('r', 'int'), ('e', 'decimal(8, 2)'), ('e', 'decimal(12, 3)'), ('e', 'decimal(12, 1)'), ('e', 'double'),
+                 ('day', 'timestamptz'), ('day', 'varchar'), ('day', 'int'), ('ts', 'timestamptz'), ('ts', 'date'), ('ts', 'timestamp_ns'), ('tz', 'timestamp'), ('s', 'blob'), ('b', 'varchar'), ('s', 'int'), ('o', 'int'), ('st', 'int'), ('xs', 'int'), ('st.a', 'varchar'), ('i', 'int[]')] + [('day', 'timestamp'), ('day', 'timestamp_ns')] * (v == 2)
+        for c, to in types: refused(n, f'version {v}: {c} to {to}', f'alter table t alter column {c} type {to}')
+        for what, sql in {'a required column without a default': 'alter table t add column q int not null', 'a required column whose default is null': 'alter table t add column q int not null default null', 'null values made required': 'alter table t alter column i set not null',
+                          'a name twice': 'alter table t add column i int', 'a name twice but for its case': 'alter table t add column I int', 'a renamed column with the name of another': 'alter table t rename column i to l', 'a field twice': 'alter table t add column st.a int',
+                          'the last format again': f"alter table t set ('format-version' = {v - 1})", 'a format that is not known': "alter table t set ('format-version' = 5)"}.items(): refused(n, f'version {v}: {what}', sql)
+        wide = [] if v == 3 else ['variant', 'geometry', 'geography', 'timestamp_ns']
+        for typ in wide: refused(n, f'version {v}: a column of {typ}', f'alter table t add column q {typ}'); refused(n, f'version {v}: a new table with {typ}', f"create table u (k int, q {typ}) with ('format-version' = 2)")
+        if v == 2: refused(n, 'version 2: a default', 'alter table t add column q int default 3'); refused(n, 'version 2: a default set later', 'alter table t alter column i set default 3')
+        else:
+            for typ, x in (('variant', "'1'"), ('geometry', "'POINT(1 1)'"), ('geography', "'POINT(1 1)'")): refused(n, f'a default of {typ}', f'alter table t add column q {typ} default {x}'); refused(n, f'a default of {typ} in a new table', f"create table u (k int, q {typ} default {x}) with ('format-version' = 3)")
+        for part in ('st', 'xs', 'm', 'xs.element', 'm.value', 'truncate(3, f)', 'truncate(3, day)', 'truncate(3, o)', 'truncate(0, i)', 'truncate(-1, i)', 'bucket(0, i)', 'bucket(-1, i)', 'bucket(4, f)', 'bucket(4, r)', 'bucket(4, o)', 'bucket(4, st)', 'year(i)', 'month(s)', 'day(l)', 'hour(day)', 'nothing', 'bucket(4, nothing)', 'i, i', 'year(ts), year(ts)', 'day(ts), i, day(ts)'):
+            refused(n, f'version {v}: partitions by {part}', f'alter table t set partitioned by ({part})'); refused(n, f'version {v}: a new table partitioned by {part}', new('u', v, f'partitioned by ({part})'))
+        for order in ('st', 'xs', 'm', 'nothing'): refused(n, f'version {v}: written ordered by {order}', f'alter table t write ordered by {order}')
+        total['right' if state() == was else 'WRONG'] += 1
+        if state() != was: print(f'WRONG version {v}: a refused change left something in the metadata')
+
+for f in (forbidden, promoted, unknown, with_rows, projected, sorted_otherwise, claims, summaries, keyed, missing, least, places, around):
     if sys.argv[2:] and f.__name__ not in sys.argv[2:]: continue
     try: f()
     except (ValueError, Crash) as e: total['WRONG'] += 1; print('WRONG', f.__name__, 'stopped:', str(e)[:500])

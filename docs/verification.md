@@ -102,7 +102,10 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 | `sql_text`, `sql_run` | Parser alone; statements run over a table |
 | `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
 | `answers` | What a REST catalog and S3 send: cut, late, mislabeled or replaced answers. While the bytes themselves are right, a query gives the right rows or an error |
+| `copies` | Parquet, JSON and CSV files written to Parquet and to an Iceberg table, which must give back the same rows |
 | `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |
+
+Races between workers are looked for with ThreadSanitizer under the CLI, over the [query shapes](../tests/shapes/README.md) and the random checks of `tests/quick.sh`.
 
 ## Proofs
 
