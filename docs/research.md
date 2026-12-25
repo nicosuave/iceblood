@@ -893,8 +893,8 @@ For the notebook's result tables. The whole write-up, with the design that follo
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | UI1 | Only visible rows and columns are drawn (GL, RT) | Values cut to what fits before layout (GL) | Built |
-| UI2 | Rectangles of a result requested as they come into view (RT `view(x0, y0, x1, y1)`, HT `fetch(rows)`) | Placeholders instead of waiting; only the latest range counts while the thumb is dragged | **Missing.** The engine sends the first 10,000 rows |
-| UI3 | Sorted, filtered and pivoted views kept in the engine (Perspective) | A row count of their own | **Missing.** Computed in the window over the rows it has |
-| UI4 | Wheel by exact pixels, thumb by share of the whole (GL, HT) | Without the split, a wheel step skips rows once rows outnumber pixels (AG Grid) | **Missing.** Positions are 32-bit floats, which lose whole points from 16.7 million on |
-| UI5 | Blocks of rows evicted by distance from the view (GL, AG Grid) | A byte limit, not only a count | **Missing** |
+| UI2 | Rectangles of a result requested as they come into view (RT `view(x0, y0, x1, y1)`, HT `fetch(rows)`) | Placeholders instead of waiting; only the latest range counts while the thumb is dragged | Built: blocks of 512 rows and 32 columns as Arrow record batches |
+| UI3 | Sorted, filtered and pivoted views kept in the engine (Perspective) | A row count of their own | Partly: sorting, filters and find in the engine for results over 10,000 rows. **Missing:** pivots and charts, computed in the window over the first 10,000 |
+| UI4 | Wheel by exact pixels, thumb by share of the whole (GL, HT) | Without the split, a wheel step skips rows once rows outnumber pixels (AG Grid) | Built, with positions as 64-bit floats |
+| UI5 | Blocks of rows evicted by distance from the view (GL, AG Grid) | A byte limit, not only a count | Built: least recently shown first, over 128 MiB |
 | UI6 | Damage regions and blitting the last frame (GL) | Off when both axes moved or under 150 px would be left | **Missing.** The window is redrawn by the GPU, so frame times decide |
