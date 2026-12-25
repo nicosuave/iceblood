@@ -1,6 +1,6 @@
 # ClickBench on local Parquet
 
-Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2026-12-24, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood added. All engines read the same local Parquet files (43 queries over 100 million rows); no Iceberg metadata or object storage is involved.
+Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2026-12-24, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood added. All engines read the same local Parquet files (43 queries over 100 million rows, 10.9 GB in 100 files); no Iceberg metadata or object storage is involved. All 43 results are correct in every engine.
 
 ## Results
 
