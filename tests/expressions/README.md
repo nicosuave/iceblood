@@ -10,6 +10,7 @@ The measurements behind [the research](../../docs/research/expressions-strings-j
 | `macro_hash.py BINARY [SEED N]` | XXHash64 written as SQL macros: nanoseconds a row for all of it and for its parts, with one worker and four. With a seed, random `HUGEINT` arithmetic, characters by their number and repeated lambdas against DuckDB. |
 | `replaced.py BINARY SEED N` | `regexp_replace` with constant patterns and replacements against DuckDB, over pages with and without a dictionary, printed, grouped, filtered and nested. |
 | `anchored.py BINARY SEED N` | `regexp_replace`, `regexp_extract` and `regexp_matches` against DuckDB with random patterns that mostly are matched without an automaton, over 3,000 texts like URLs. |
+| `unreached.py BINARY SEED N` | Constants that a cast, an operator or a function refuses, in branches, lambdas, filters and joins that all, some or no rows reach, against DuckDB. |
 | `prune.py BINARY [REGEX]` | Row groups that each predicate leaves to read, of 30, and the bytes read for all columns, in both, and `DIFFER` when the counts of rows do. |
 | `ranges.py BINARY SEED N` | Random filters and joins on functions of times and texts, near changes of clocks and in several session zones, against DuckDB, over Iceberg tables of small files. Then how many files such filters open. Also needs `pyiceberg[sql-sqlite,pyiceberg-core]`. |
 | `json_bytes.py` | Size of a JSON column, of a few of its paths as columns, and as a shredded `VARIANT`. |
