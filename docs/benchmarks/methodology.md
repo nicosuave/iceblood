@@ -85,7 +85,7 @@ iceblood's versions are releases or commits of this repository.
 
 DataFusion ran in a second session on the same day, under the same conditions, with iceblood and DuckDB as controls; their totals were within 1.7% of the first session, which is the one reported. Its settings are those of its own `benchmarks/bench.sh` for ClickBench (`clickbench_partitioned`, `clickbench_pushdown`). For TPC-H `bench.sh` has no filter pushdown row: that one is our addition, with the same two settings.
 
-TPC-H uses the suite's SQL text for iceblood and Quixote, and DuckDB's built-in text for DuckDB. ClickBench uses the suite's SQL for all, with ClickHouse's names for a few functions. Quixote has no hand-written plans for ClickBench.
+TPC-H uses the suite's SQL text for iceblood and Quixote, and DuckDB's built-in text for DuckDB and DataFusion. ClickBench uses the suite's SQL for all, with ClickHouse's names for a few functions. Quixote has no hand-written plans for ClickBench.
 
 In Quixote's repository, with the runner for iceblood added:
 
