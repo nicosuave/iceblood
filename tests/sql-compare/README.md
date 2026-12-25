@@ -82,6 +82,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `days_mk.py OUT`: 6M rows over 98 days in three layouts, for timing scans that a small relation of dates bounds.
 - `scattered.py BIN SEED N`: joins on keys far apart, such as random numbers, times and texts. A build of `tiny.sh` filters by them with a Bloom filter from 17 keys on.
 - `apart.py BIN SEED N`: WITH queries that are nearly a table, each read in several places, with and without `--without apart`.
+- `readers_first.py BIN SEED N`: queries below `UNION ALL`, `FULL JOIN` or a limit that each join one CTE's grouping to filtered facts of their own, against DuckDB, with and without `--without split-unions`.
 - `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
 - `text_groups.py BIN SEED N`: GROUP BY, DISTINCT and grouping sets on string keys that nearly all differ, repeat far apart or start to repeat, ordered, joined or grouped again.
