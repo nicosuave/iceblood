@@ -27,7 +27,7 @@ The package requires Python 3.10 or later and `pyarrow`. pandas and Polars are o
 To install a [source build](getting-started.md#build-from-source) instead:
 
 ```sh
-python/build.sh ./iceblood                 # writes dist/iceblood-*.whl
+python/build.sh ./iceblood
 pip install dist/iceblood-*.whl
 ```
 
