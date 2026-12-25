@@ -1,5 +1,6 @@
 """A small Iceberg REST catalog for tests that write, over any S3. Its metadata comes from pyiceberg, so a commit
 that pyiceberg finds wrong is refused. rest_catalog.py PORT S3_ENDPOINT BUCKET ; needs keys test/test.
+With a folder in place of S3_ENDPOINT, tables are in its subfolder BUCKET, for writers on the same machine.
 FLAKY=N in the environment: every Nth commit is made but answered with 500.
 Tables have ETags. ETAG=weak makes them weak ones, ETAG=bare has no quotes around them, ETAG=none leaves them out. KEYS=N gives keys that last N seconds, and
 KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each snapshot N times more, as old ones. FLAT=1 refuses to list
@@ -23,7 +24,12 @@ updates.SUPPORTED_TABLE_FORMAT_VERSION=3
 if 'model_dump_json' in vars(TableMetadataV3): del TableMetadataV3.model_dump_json
 def numbered(m): return m if m.format_version<3 else m.model_copy(update={'next_row_id':max([0,m.next_row_id or 0]+[(x.first_row_id or 0)+(x.added_rows or 0) for x in m.snapshots])})
 PORT,S3,BUCKET=int(sys.argv[1]),sys.argv[2],sys.argv[3]
-s3=boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
+class Disk:
+    def put_object(s,Bucket,Key,Body):
+        os.makedirs(os.path.dirname('/'+Key),exist_ok=True)
+        with open('/'+Key,'wb') as f: f.write(Body)
+LOCAL=S3.startswith('/'); ROOT=f'{S3}/{BUCKET}' if LOCAL else f's3://{BUCKET}'
+s3=Disk() if LOCAL else boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
 FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0'))
 S3T=os.environ.get('S3TABLES',''); ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/lake'; PLACES=[0,0]; ODD=random.Random(os.environ['ODD']) if 'ODD' in os.environ else None; GZ=ODD and ODD.random()<.5; LOAD_MS=float(os.environ.get('LOAD_MS','0'))
 L=threading.Lock(); SPACES={('default',):{}}; T={}; V={}; STAGED={}; N=[0]
@@ -50,7 +56,7 @@ def odd(u,d):
     b=json.dumps(d,indent=2 if how=='blanks' else None,separators=None if how=='blanks' else (',',':')).encode()
     if 'gz' in how: b=gzip.compress(b,1)
     return (u.replace('.metadata.json','.gz.metadata.json') if how=='gz' else u+'.gz' if how=='old gz' else u),b
-CFG={'s3.endpoint':S3,'s3.access-key-id':'test','s3.secret-access-key':'test','s3.path-style-access':'true','client.region':'us-east-1'}
+CFG={} if LOCAL else {'s3.endpoint':S3,'s3.access-key-id':'test','s3.secret-access-key':'test','s3.path-style-access':'true','client.region':'us-east-1'}
 class H(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'; wbufsize=-1; disable_nagle_algorithm=True
     def log_message(s,*a): pass
@@ -139,10 +145,12 @@ class H(BaseHTTPRequestHandler):
             k=ns+(b['name'],)
             if k in T or k in V: return s.err(409,'AlreadyExistsException','there')
             if S is V:
-                v={'view-uuid':str(uuid.uuid4()),'format-version':1,'location':b.get('location') or f"s3://{BUCKET}/{'/'.join(k)}",'current-version-id':b['view-version']['version-id'],'versions':[b['view-version']],'version-log':[{'timestamp-ms':b['view-version']['timestamp-ms'],'version-id':b['view-version']['version-id']}],'schemas':[b['schema']],'properties':b.get('properties',{})}
+                v={'view-uuid':str(uuid.uuid4()),'format-version':1,'location':b.get('location') or f"{ROOT}/{'/'.join(k)}",'current-version-id':b['view-version']['version-id'],'versions':[b['view-version']],'version-log':[{'timestamp-ms':b['view-version']['timestamp-ms'],'version-id':b['view-version']['version-id']}],'schemas':[b['schema']],'properties':b.get('properties',{})}
                 V[k]=v; return s.out(200,{'metadata-location':'s3://none','metadata':v,'config':{}})
             pr={x:str(y) for x,y in b.get('properties',{}).items()}
-            md=new_table_metadata(Schema.model_validate(b['schema']),PartitionSpec.model_validate(b.get('partition-spec') or {'spec-id':0,'fields':[]}),SortOrder.model_validate(b.get('write-order') or {'order-id':0,'fields':[]}),b.get('location') or f"s3://{BUCKET}/{'/'.join(k)}-{uuid.uuid4().hex[:6]}",pr)
+            md=new_table_metadata(Schema.model_validate(b['schema']),PartitionSpec.model_validate(b.get('partition-spec') or {'spec-id':0,'fields':[]}),SortOrder.model_validate(b.get('write-order') or {'order-id':0,'fields':[]}),b.get('location') or f"{ROOT}/{'/'.join(k)}-{uuid.uuid4().hex[:6]}",pr)
+            # DuckDB makes no folders on a disk.
+            if LOCAL: [os.makedirs(f'{md.location}/{d}',exist_ok=True) for d in('data','metadata')]
             if b.get('stage-create'):
                 md=numbered(md); STAGED[k]=md; return s.out(200,json.dumps({'metadata':json.loads(md.model_dump_json()),'config':CFG}).encode())
             md=numbered(md); T[k]=(store(md,None),md); return s.table(k)
