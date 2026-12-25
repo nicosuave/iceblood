@@ -8,7 +8,7 @@ from pyiceberg.types import *
 rnd=random.Random(int(sys.argv[2]) if len(sys.argv)>2 else 1); N=int(sys.argv[3]) if len(sys.argv)>3 else 150; con=duckdb.connect()
 sch=Schema(NestedField(1,'id',LongType()),NestedField(2,'s',StringType()),NestedField(3,'t',StringType()),NestedField(4,'k',LongType()))
 A=pa.schema([('id',pa.int64()),('s',pa.string()),('t',pa.string()),('k',pa.int64())])
-n=30000; S=[f's{i}' for i in range(12)]; T=[f't{i}' for i in range(90)]; K=[i*i*1000 for i in range(40)]
+n=30000; S=['']+[f's{i}' for i in range(11)]; T=[f't{i}' for i in range(90)]; K=[i*i*1000 for i in range(40)]
 nn=lambda P,p:[None if rnd.random()<p else rnd.choice(P) for _ in range(n)]
 TABLES={'eqt':(['s','t'],['t'],['k'],['s','k']),'eqs':(['s'],),'eqk':(['k'],),'eqst':(['s','t'],)}
 for table,sets in TABLES.items():
@@ -24,13 +24,13 @@ for table,sets in TABLES.items():
         gone.append('not exists (from '+name+' d where '+' and '.join(f'd.{c} is not distinct from t0.{c}' for c in cols)+')')
     w.finish(); con.execute(f'create table {table} as select * from t0 where '+' and '.join(gone))
 def some(P): return ', '.join(repr(x) for x in rnd.sample(P,rnd.choice([1,1,2,5])))
-def atom(): return rnd.choice([lambda:f's in ({some(S)})',lambda:f's in ({some(S)})',lambda:f't in ({some(T)})',lambda:f't in ({some(T)})',lambda:f'k in ({some(K)})',lambda:f'k < {rnd.choice(K)}',lambda:f'id % 9 < {rnd.randrange(1,9)}'])()
-def query(): return 'select '+rnd.choice(['count(*), sum(id)','count(*), min(s), max(s)','count(*), min(t), sum(k)','count(*), sum(k)','count(*)'])+f' from {rnd.choice(list(TABLES))} where '+' and '.join(atom() for _ in range(rnd.choice([1,1,2,3])))
+def atom(): return rnd.choice([lambda:f's in ({some(S)})',lambda:f's in ({some(S)})',lambda:f't in ({some(T)})',lambda:f't in ({some(T)})',lambda:f'k in ({some(K)})',lambda:"s <> ''",lambda:"s <> ''",lambda:f'k < {rnd.choice(K)}',lambda:f'id % 9 < {rnd.randrange(1,9)}'])()
+def query(): return 'select '+rnd.choice(['count(*), sum(id)','count(*), min(s), max(s)','count(*), min(t), sum(k)','count(*), sum(k)','count(*), sum(length(s))','count(*), sum(length(t)), count(s)','count(*)'])+f' from {rnd.choice(list(TABLES))} where '+' and '.join(atom() for _ in range(rnd.choice([1,1,2,3])))
 qs=[query() for _ in range(N)]; S3=store()
 def ours(q): return subprocess.run([sys.argv[1],'--folder','s3://wh',q],env=S3,capture_output=True,text=True,timeout=60)
 bad=0
 with ThreadPoolExecutor(4) as pool:
     for q,r in zip(qs,pool.map(ours,qs)):
-        want=','.join('NULL' if v is None else str(v) for v in con.execute(q).fetchone()); got=(r.stdout.split('\n')+['',''])[1] if r.returncode==0 else r.stderr[:300]
+        want=','.join('NULL' if v is None else str(v) for v in con.execute(q).fetchone()); got=(r.stdout.split('\n')+['',''])[1].replace('""','') if r.returncode==0 else r.stderr[:300]
         if got!=want: bad+=1; print('DIFFERENT',q,got,want,flush=True)
 print(f'{N} queries, {bad} different'); sys.exit(bad>0)

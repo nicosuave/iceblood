@@ -22,7 +22,7 @@ and texts, ending in rows, totals, groups or first rows.
 `pairs_first_speed.py BIN LAKE [OPTIONS...]` times `count(DISTINCT v) GROUP BY k` with and without `pairs-first`, and in DuckDB,
 with the peak memory of iceblood's process.
 
-`uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` over UUIDs stored as text with and without `id-texts`, and in DuckDB.
+`uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` and `GROUP BY id` over UUIDs stored as text with and without `id-texts` and `id-keys`, and in DuckDB.
 
 `repeated_values_speed.py BIN...` times `count(DISTINCT)` over integers and texts that repeat 5 to 8 times, far apart, without and with 200 groups, with peak RSS, in each build and in DuckDB.
 

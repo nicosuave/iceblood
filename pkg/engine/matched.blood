@@ -59,12 +59,39 @@ priv struct Match {
 /// The fewest rows, by estimate, that a grouping reads to be worth looking matches up for.
 priv const WORTH_MATCHING: f64 = 100000.0
 
+/// The largest expected share of rows that find a match for which matches are looked up among the rows below the joined
+/// groupings, before these are run. It is small, since the estimate takes the keys as independent.
+priv const FEW_MATCHES: f64 = 0.01
+
+/// What [[match_first]] does: input `part` only needs groups that match one of inputs `some`, compared as `ms` say, and `few` is
+/// from [[raw_matches]].
+priv struct MatchPlan {
+    priv part: u64,
+    priv some: Vec<u64>,
+    priv ms: Vec<Match>,
+    priv few: Vec<RawKeys>,
+}
+
 /// Has groups that would find no match in any of the joins that need one dropped before they are made:
 /// their rows are looked up in the joined tables first. It takes a big grouping to be worth it, and tables
 /// that have run or aren't bigger still, since those are better read once the keys of the groups are known.
 priv fn match_first(mut r: Runner, mut w: Work, all: Vec<exec.Ex>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let .Some(m) = plan_matches(mut r, w, all) else { return }
+    let ms: Vec<Match> = m.ms.clone()
+    if m.few.len() > 0 { find_raw(mut r, m.few, mut ms, pool)? } else {
+        for k in 0..m.some.len() {
+            run_input(mut r, mut w, m.some[k], pool)?
+            ms[k].table = w.inputs[m.some[k]].table ?? 0
+        }
+    }
+    let plan: Plan = w.inputs[m.part].plan.clone()
+    w.inputs[m.part].plan = with_matches(mut r, plan, ms, m.few.len() > 0)
+    r.trace.push("input ${m.part} only where it has a match${if m.few.len() > 0 { " among the rows below ${m.few.len()} groupings" } else { "" }}")
+}
+
+priv fn plan_matches(mut r: Runner, w: Work, all: Vec<exec.Ex>) -> Option<MatchPlan> {
     let some: Vec<u64> = needed_matches(w, all)
-    if some.len() == 0 { return }
+    if some.len() == 0 { return .None }
     for p in 0..w.inputs.len() {
         let x: view Input = w.inputs[p]
         if x.join is .Some(_) || x.table is .Some(_) || !reads_groups(r, x.plan) { continue }
@@ -73,14 +100,89 @@ priv fn match_first(mut r: Runner, mut w: Work, all: Vec<exec.Ex>, pool: objstor
         let most: f64 = rows * 2.0
         let ms: Vec<Match> = [Match { table: 0, ids: w.inputs[i].ids.clone(), pairs: pairs_with(w, i, x.ids) } for i in some if w.inputs[i].rows <= most || has_run(w.inputs[i].plan)]
         if ms.len() < some.len() || ms.any(|m| m.pairs.len() == 0) || !groups_by(x.plan, ms) { continue }
-        for k in 0..some.len() {
-            run_input(mut r, mut w, some[k], pool)?
-            ms[k].table = w.inputs[some[k]].table ?? 0
+        let few: Vec<RawKeys> = raw_matches(mut r, w, some, ms)
+        return .Some(MatchPlan { part: p, some: move some, ms: move ms, few: move few })
+    }
+    .None
+}
+
+/// Whether the left joined groupings of `reg` wait until the groups are known that match any of their rows.
+priv fn waits_for_matches(mut r: Runner, reg: Region) -> bool {
+    let w = Work { inputs: [], classes: [], others: [], keys: [], late: [], ids: [], renamed: [], sizes: [] }
+    for p in reg.parts { w.inputs.push(Input { plan: p.clone(), ids: p.outputs(), join: .None, table: .None, rows: quiet_guess(mut r, p), raw: 0.0, cuts: [], gone: false }) }
+    for h in reg.hung { w.inputs.push(Input { plan: h.plan.clone(), ids: h.plan.outputs(), join: .Some(h.join.clone()), table: .None, rows: quiet_guess(mut r, h.plan), raw: 0.0, cuts: [], gone: false }) }
+    if plan_matches(mut r, w, reg.all) is .Some(m) { m.few.len() > 0 } else { false }
+}
+
+/// The rows that a grouping reads, without anti joins, which only makes them more, and by column of the grouping which of
+/// theirs it is.
+priv struct RawKeys {
+    priv plan: Plan,
+    priv pairs: Vec<(u64, u64)>,
+}
+
+/// The rows below all the inputs `some`, if each is a grouping by the columns that `ms` compare and few rows are expected to
+/// find a match among them. None otherwise. Then the first table finds the keys that the groupings are needed for, as a semi-join
+/// reduction in both directions (Bernstein and Chiu, JACM 1981), and they never make the groups that nothing joins.
+priv fn raw_matches(mut r: Runner, w: Work, some: Vec<u64>, ms: Vec<Match>) -> Vec<RawKeys> {
+    let out: Vec<RawKeys> = []
+    let share: f64 = 0.0
+    let was: Map<u64, tabular.ColumnStats> = r.known.clone()
+    for k in 0..some.len() {
+        let x: view Input = w.inputs[some[k]]
+        if x.table is .Some(_) || has_run(x.plan) { break }
+        let .Some(raw) = raw_keys(x.plan, [(id, id) for (id, _) in ms[k].pairs]) else { break }
+        let rows: f64 = std.num.max(estimate(mut r, raw.plan).0, rows_grouped(mut r, raw.plan))
+        if rows < WORTH_MATCHING { break }
+        let keys: f64 = 1.0
+        for (_, id) in raw.pairs { if r.known.lookup(id) is .Some(s) { if !s.assumed { keys = keys * std.num.max(s.distinct, 1.0) } } }
+        share += rows / keys
+        out.push(move raw)
+    }
+    r.known = move was
+    if out.len() == some.len() && share <= FEW_MATCHES { out } else { [] }
+}
+
+/// [[RawKeys]] of grouping `p` for `pairs`, whose second columns are ones of `p`.
+priv fn raw_keys(p: Plan, pairs: Vec<(u64, u64)>) -> Option<RawKeys> {
+    let (items, below): (Vec<(u64, exec.Ex)>, Plan) = match p {
+        .Filter { input, .. } => { return raw_keys(input, pairs) }
+        .Project { input, items } => (items.clone(), input.clone()),
+        .Aggregate { input, agg } => if agg.sets.len() == 0 { (agg.keys.clone(), input.clone()) } else { return .None },
+        _ => { return .None }
+    }
+    let out: Vec<(u64, u64)> = []
+    for (id, at) in pairs { for (to, e) in items { if to == at && e.op == .Col { out.push((id, e.v.to_u64())) } } }
+    if out.len() < pairs.len() { return .None }
+    if p is .Project { .. } { return raw_keys(below, out) }
+    let ids: Vec<u64> = []
+    for (_, id) in out { if !ids.contains(id) { ids.push(id) } }
+    let plan: Plan = match below {
+        .Region { inner } => {
+            let anti: Vec<u64> = []
+            for h in inner.hung { if h.join.kind == .Anti { anti.append_copy(h.plan.outputs()) } }
+            .Region { inner: Region { parts: inner.parts.clone(), hung: [h.clone() for h in inner.hung if h.join.kind != .Anti], all: [e.clone() for e in inner.all if !e.touches(anti)], ids: ids.clone() } }
         }
-        let plan: Plan = w.inputs[p].plan.clone()
-        w.inputs[p].plan = with_matches(mut r, plan, ms)
-        r.trace.push("input $p only where it has a match")
-        return
+        .Scan { .. } => .Region { inner: Region { parts: [below.clone()], hung: [], all: [], ids: ids.clone() } },
+        _ => { return .None }
+    }
+    .Some(RawKeys { plan: move plan, pairs: move out })
+}
+
+/// Runs `few`, side by side, and has `ms` look for matches in them, under new names, since the groupings read the same columns again.
+priv fn find_raw(mut r: Runner, few: Vec<RawKeys>, mut ms: Vec<Match>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let jobs: Vec<(Pipe, exec.Finish)> = []
+    for x in few { jobs.push((lower(mut r, x.plan, [], pool)?, .Collect { ids: x.plan.outputs() })) }
+    let made: Vec<u64> = finish_all(mut r, jobs, pool)?
+    for k in 0..few.len() {
+        let from: Vec<u64> = few[k].plan.outputs()
+        let to: Vec<u64> = []
+        for id in from { to.push(new_id(mut r, r.columns[id].typ)) }
+        ms[k].table = r.ctx.alias(made[k], from, to)
+        ms[k].ids = to.clone()
+        let pairs: Vec<(u64, u64)> = []
+        for (id, theirs) in ms[k].pairs { for (mine, at) in few[k].pairs { if mine == id { pairs.push((to[place_in(from, at) ?? 0], theirs)) } } }
+        ms[k].pairs = move pairs
     }
 }
 
@@ -115,18 +217,20 @@ priv fn groups_by(p: Plan, ms: Vec<Match>) -> bool {
     }
 }
 
-/// `p`, for which [[groups_by]] holds, over only those rows that match one of `ms`.
-priv fn with_matches(mut r: Runner, p: Plan, ms: Vec<Match>) -> Plan {
+/// `p`, for which [[groups_by]] holds, over only those rows that match one of `ms`, which are looked up before other joins that
+/// only drop rows if `first`.
+priv fn with_matches(mut r: Runner, p: Plan, ms: Vec<Match>, first: bool) -> Plan {
     match p {
-        .Filter { input, .. } => p.over([with_matches(mut r, input, ms)]),
-        .Project { input, items } => p.over([with_matches(mut r, input, beneath(ms, items) ?? [])]),
-        .Aggregate { input, agg } => p.over([only_matching(mut r, input, beneath(ms, agg.keys) ?? [])]),
+        .Filter { input, .. } => p.over([with_matches(mut r, input, ms, first)]),
+        .Project { input, items } => p.over([with_matches(mut r, input, beneath(ms, items) ?? [], first)]),
+        .Aggregate { input, agg } => p.over([only_matching(mut r, input, beneath(ms, agg.keys) ?? [], first)]),
         _ => p.clone(),
     }
 }
 
-priv fn only_matching(mut r: Runner, p: Plan, ms: Vec<Match>) -> Plan {
-    let out: Region = if p is .Region { inner } { inner.clone() } else { Region { parts: [p.clone()], hung: [], all: [], ids: p.outputs() } }
+priv fn only_matching(mut r: Runner, p: Plan, ms: Vec<Match>, first: bool) -> Plan {
+    let given: Region = if p is .Region { inner } { inner.clone() } else { Region { parts: [p.clone()], hung: [], all: [], ids: p.outputs() } }
+    let (out, rest): (Region, Vec<Hung>) = if first { hung_later(given) } else { (given.clone(), []) }
     let any = exec.Ex { op: .Or, typ: .Bool }
     for m in ms {
         let mark: u64 = new_id(mut r, .Bool)
@@ -135,5 +239,21 @@ priv fn only_matching(mut r: Runner, p: Plan, ms: Vec<Match>) -> Plan {
         any.args.push(exec.Ex.col(mark, .Bool))
     }
     out.all.push(if any.args.len() == 1 { any.args[0].clone() } else { move any })
-    Plan.Region { inner: move out }
+    if rest.len() == 0 { return .Region { inner: move out } }
+    .Region { inner: Region { parts: [.Region { inner: move out }], hung: move rest, all: [], ids: given.ids.clone() } }
+}
+
+/// `reg` without its anti and semi joins that nothing else reads, with the columns these need, and these joins.
+priv fn hung_later(reg: Region) -> (Region, Vec<Hung>) {
+    let (now, later): (Vec<Hung>, Vec<Hung>) = ([], [])
+    for h in reg.hung {
+        let theirs: Vec<u64> = h.plan.outputs()
+        if h.join.kind is .Anti | .Semi && !reg.all.any(|e: exec.Ex| -> bool { e.touches(theirs) }) { later.push(h.clone()) } else { now.push(h.clone()) }
+    }
+    let ids: Vec<u64> = reg.ids.clone()
+    for h in later {
+        let theirs: Vec<u64> = h.plan.outputs()
+        for e in h.join.on { for id in e.column_list() { if !theirs.contains(id) && !ids.contains(id) { ids.push(id) } } }
+    }
+    (Region { parts: reg.parts.clone(), hung: move now, all: reg.all.clone(), ids: move ids }, move later)
 }

@@ -116,6 +116,7 @@ The binder resolves names and types and turns subqueries into joins; uncorrelate
 | Aggregate fusion | Scalar aggregates over the same input run in one scan | [fuse.blood](../pkg/engine/fuse.blood), [sides_fused.blood](../pkg/engine/sides_fused.blood) |
 | Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood) |
 | Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
+| Unrolled lambdas | Lambdas over lists of a known length, up to 64 elements, become plain expressions, as do `array_to_string` of such lists and the lowest 64 bits of `UHUGEINT` products and sums | [unrolled.blood](../pkg/engine/unrolled.blood), [kinds.blood](../pkg/engine/kinds.blood) |
 | Late materialization in windows | Stacked windows run on the columns they read and a row position; results are attached to the wide rows by position | [narrow_windows.blood](../pkg/engine/narrow_windows.blood) |
 
 Inner joins aren't ordered here. They are collected into a `Region`: a set of inputs and predicates, plus the outer, semi, and anti joins attached to it.
@@ -357,7 +358,7 @@ sequenceDiagram
     C-->>L: Committed
 ```
 
-- **Streaming writes**: Each worker encodes a row group as soon as it has gathered one and streams it out as a multipart upload, so memory use doesn't grow with the result ([outlet.blood](../pkg/exec/outlet.blood), [sink.blood](../pkg/engine/sink.blood), [pkg/pqwrite](../pkg/pqwrite)). Large unsorted inserts into unpartitioned tables write up to 8 files at once ([sinks.blood](../pkg/engine/sinks.blood)).
+- **Streaming writes**: Each worker encodes a row group as soon as it has gathered one and streams it out as a multipart upload, so memory use doesn't grow with the result; rows that a window or join left on disk are read back and encoded by all workers too ([outlet.blood](../pkg/exec/outlet.blood), [sink.blood](../pkg/engine/sink.blood), [pkg/pqwrite](../pkg/pqwrite)). Large unsorted inserts into unpartitioned tables write up to 8 files at once ([sinks.blood](../pkg/engine/sinks.blood)).
 - **Row-level changes**: `UPDATE`, `DELETE`, and `MERGE` are merge-on-read. The statement runs as a query that yields row positions and new values. Positions are written as position delete files in v2 tables and deletion vectors in v3; files without remaining rows are dropped. iceblood reads equality deletes but doesn't write them ([amend.blood](../pkg/engine/amend.blood), [erase.blood](../pkg/engine/erase.blood)).
 - **Optimistic concurrency**: Appends are rebased onto the new snapshot. Row-level changes are validated by the rules of Iceberg's `RowDelta`, under snapshot or serializable isolation. Without a conflict only manifests are rewritten; otherwise the statement runs again ([concurrent.blood](../pkg/ledger/concurrent.blood)).
 - **Concurrent deletes in one file**: If two writers deleted different rows of the same file, their deletes are merged instead of running the statement again ([joined.blood](../pkg/engine/joined.blood)).
