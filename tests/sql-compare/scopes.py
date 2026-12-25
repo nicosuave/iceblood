@@ -12,6 +12,10 @@ T = tempfile.mkdtemp(prefix='iceblood-scopes-')
 BASE = {'t': ['a', 'b', 'c'], 'u': ['b', 'c', 'd'], 'v': ['a', 'd']}
 HEAD = ('t(a, b, c) as (values (1, 2, 3), (2, null, 4), (3, 2, 1), (null, 5, 2)), u(b, c, d) as (values (2, 3, 7), (2, 1, 8), (5, null, 9), (null, 4, 6)), '
         'v(a, d) as (values (1, 7), (3, 9), (4, null))')
+TABLES = ';\n'.join(['create temp table t as select * from (values (1, 2, 3), (2, null, 4), (3, 2, 1), (null, 5, 2)) x(a, b, c)',
+                    'create temp table u as select * from (values (2, 3, 7), (2, 1, 8), (5, null, 9), (null, 4, 6)) x(b, c, d)', 'create temp table v as select * from (values (1, 7), (3, 9), (4, null)) x(a, d)',
+                    # What macros read has names of its own: DuckDB takes a column `t.a` in an argument for one of a `t` that the macro reads.
+                    *(f'create temp table {n}0 as from {n}' for n in 'tuv')])
 pick, chance = R.choice, lambda p: R.random() < p
 
 
@@ -28,6 +32,9 @@ class Names:
 
 
 def value(s, d, far=.2):
+    if MACROS and chance(.25):
+        name, n = pick(MACROS)
+        return f"{name}({', '.join(value(s, 0, far) for _ in range(n))})"
     k = R.random()
     if k < .55 or d <= 0: return s.column(far)
     if k < .68: return f'{s.column(far)} + {R.randrange(1, 4)}'
@@ -60,6 +67,7 @@ def source(around, d, joins=True):
         if k < .7 or d <= 0:
             name = pick(list(CTES))
             cols, text = CTES[name], name
+            if name[0] == 'f': text, name = f'(from {name})', name[:2]
         else:
             k = R.random()
             if k < .2 and i:
@@ -119,12 +127,12 @@ def select(around, d, width=None):
         item, names = star(tables)
         return f'select {item} from {f}{where}', names, s
     if k > .8:
-        keys = [value(s, 0, .05) for _ in range(max(1, (width or R.randrange(2, 4)) - 1))]
+        keys = [value(s, pick([0, 0, 1]), .05) for _ in range(max(1, (width or R.randrange(2, 4)) - 1))]
         names = [pick('abkz') for _ in keys] + ['n']
         by = pick([lambda: ', '.join(keys), lambda: 'all', lambda: ', '.join(str(i + 1) for i in range(len(keys)))])()
         having = f" having {pick(['count(*) > 0', 'n > 1', keys[0] + ' > 1'])}" if chance(.3) else ''
         items = [f'{e} as {n}' for e, n in zip(keys, names)] + [f"{pick(['count', 'sum', 'max'])}({s.column(.05)}) as n"]
-        if width == 1: items, names, by = items[:1], names[:1], by if by == 'all' else by.split(', ')[0]
+        if width == 1: items, names, by = items[:1], names[:1], '1' if by[0] == '1' else 'all' if by == 'all' else keys[0]
         return f"select {', '.join(items)} from {f}{where} group by {by}{having if width != 1 else ''}", names, s
     items, names = [], []
     for _ in range(width or R.randrange(1, 4)):
@@ -138,7 +146,7 @@ def select(around, d, width=None):
     return f"select {pick(['', '', '', 'distinct '])}{', '.join(items)} from {f}{where}", names, s
 
 
-CTES = dict(BASE)
+CTES, MACROS = dict(BASE), []
 
 
 def query(around, d, top=False):
@@ -163,6 +171,41 @@ def query(around, d, top=False):
     return q, names
 
 
+def kept():
+    """The same with views, temporary tables and macros of a session in place of the WITH queries."""
+    global CTES
+    CTES, MACROS[:] = dict(BASE), []
+    made = [TABLES]
+    for i in range(R.randrange(1, 4)):
+        k = R.random()
+        name = pick(['w', 'x', 'r']) + pick(['', '1'])
+        if k < .45:
+            q, names = query(None, 1)
+            if name in CTES or len(set(names)) < len(names) or '*' in q.split(' from ')[0]: continue
+            columns = [pick('abcdef') + str(j) for j in range(len(names))] if chance(.3) else []
+            made.append(f"create temp view {name}{'(' + ', '.join(columns) + ')' if columns else ''} as {q}")
+            CTES[name] = columns or names
+        elif k < .7:
+            # A parameter hides the columns of the same name.
+            given = R.sample('abcdxz', R.randrange(1, 3))
+            own = pick('tuv')
+            inside = Names([(own + '0', BASE[own])], None)
+            body = pick([f'{pick(given)} + {pick(given)}', f'coalesce({pick(given)}, {R.randrange(9)})', f'(select {pick(["max", "min", "sum"])}({pick(given)} + {inside.column()}) from {own}0)',
+                         f'(select count(*) from {own}0 where {inside.column()} = {pick(given)})', f'case when {pick(given)} in (select {inside.column()} from {own}0) then {pick(given)} else 0 end',
+                         f'(select sum({inside.column()}) from {own}0 where {pick(given)} < {inside.column()})'])
+            made.append(f'create temp macro m{i}({", ".join(given)}) as {body}')
+            MACROS.append((f'm{i}', len(given)))
+        else:
+            q, names = query(None, 1)
+            if len(set(names)) < len(names) or '*' in q.split(' from ')[0]: continue
+            p = pick(['a', 'p', 'd'])
+            made.append(f'create temp macro f{i}({p}) as table select {", ".join(sorted(set(names)))}, {p} as z9 from ({q}) where {names[0]} is distinct from {p}')
+            CTES[f'f{i}({R.randrange(1, 4)})'] = sorted(set(names)) + ['z9']
+    q, _ = query(None, 2, True)
+    CTES, MACROS[:] = dict(BASE), []
+    return ';\n'.join(made + ["select 'done' as setup", q])
+
+
 def whole():
     global CTES
     CTES = dict(BASE)
@@ -180,7 +223,8 @@ def whole():
 def theirs(q):
     c = C.cursor()
     try:
-        r = c.execute(q)
+        if ';\n' in q: c = duckdb.connect()
+        for x in q.split(';\n'): r = c.execute(x)
         return [x[0] for x in r.description], [tuple(row) for row in r.fetchall()]
     except duckdb.Error as e: return str(e).split('\n')[0]
 
@@ -188,13 +232,15 @@ def theirs(q):
 def ours(q):
     r = subprocess.run([BIN, '--folder', T, q], capture_output=True, text=True, timeout=60)
     if r.returncode: return r.stderr.strip()[:200] or f'crash {r.returncode}'
-    lines = [x for x in r.stdout.split('\n') if x]
+    lines = [x for x in r.stdout.split('setup\ndone\n')[-1].split('\n') if x]
     return lines[0].split(','), [tuple(x.split(',')) for x in lines[1:]]
 
 
 def ordered(q, rows):
     """Whether the order names all that a row has: a place for each column."""
     by = q.rsplit(' order by ', 1)[1]
+    # Which of the equal rows gives DISTINCT its value to sort by is open.
+    if 'select distinct ' in q and not by[0].isdigit(): return False
     return ')' not in by and {str(i + 1) for i in range(len(rows[0]))} <= {x.split()[0] for x in by.split(', ')}
 
 
@@ -203,7 +249,7 @@ rows = lambda all: [tuple(map(show, r)) for r in all]
 show = lambda v: 'NULL' if v is None else str(v).lower() if isinstance(v, bool) else str(v)
 seen = collections.Counter()
 with ThreadPoolExecutor(4) as pool:
-    qs = [whole() for _ in range(N)]
+    qs = [kept() if chance(.4) else whole() for _ in range(N)]
     for q, want, got in zip(qs, map(theirs, qs), pool.map(ours, qs)):
         if isinstance(want, str) and isinstance(got, str): kind = 'both refuse'
         elif isinstance(want, str): kind = 'only DuckDB refuses'
@@ -214,6 +260,6 @@ with ThreadPoolExecutor(4) as pool:
         elif rows(want[1]) != got[1] and ordered(q, want[1]): kind = 'DIFFERENT ORDER'
         else: kind = 'same'
         seen[kind] += 1
-        if kind not in ('both refuse', 'same') and (kind != 'only DuckDB refuses' or '-v' in sys.argv): print(f'--- {kind}\n{q.replace(HEAD, "HEAD")}\n  DuckDB   {str(want)[:300]}\n  iceblood {str(got)[:300]}')
+        if kind not in ('both refuse', 'same') and (kind != 'only DuckDB refuses' or '-v' in sys.argv): print(f'--- {kind}\n{q.replace(HEAD, "HEAD").split(TABLES)[-1]}\n  DuckDB   {str(want)[:300]}\n  iceblood {str(got)[:300]}')
 print(dict(seen))
 sys.exit(any(k.startswith(('DIFFERENT', 'ONLY')) for k in seen))
