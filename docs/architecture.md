@@ -271,7 +271,7 @@ Every worker that issues requests owns a non-blocking event loop with its own so
 | Hedged requests | No first byte well after the usual latency; limited to about 5% of requests | [net.blood](../pkg/objstore/net.blood) |
 | Late binding | A request uses whichever connection is ready first, not the one dialed for it | [late.blood](../pkg/objstore/late.blood) |
 | Connection racing | TCP or TLS setup takes much longer than usual | [race.blood](../pkg/objstore/race.blood) |
-| Range fan-out | A long range is split over idle connections, in pieces of at least 512 KiB | [fanout.blood](../pkg/objstore/fanout.blood) |
+| Range fan-out | A long range is split over idle connections, in pieces of at least 512 KiB, unless the link is full or enough bytes are on their way | [fanout.blood](../pkg/objstore/fanout.blood) |
 | Connection lending | One loop has a backlog of small reads while others are idle | [borrow.blood](../pkg/objstore/borrow.blood) |
 
 ### Caches
@@ -341,7 +341,7 @@ Two mechanisms enforce `--memory`:
 | Sort | Runs are clustered by the first sort key and merged by key range | [sort_runs.blood](../pkg/exec/sort_runs.blood) |
 | Scan | Fewer units are admitted | [sched.blood](../pkg/scan/sched.blood) |
 
-Spilled rows, partial groups and merged groups are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). Text that goes to a file is compressed with LZ4 where it shrinks ([packed_texts.blood](../pkg/exec/packed_texts.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
+Spilled rows, partial groups and merged groups are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). Once a pipeline that partitions its rows spills, each worker flushes every 262,144 rows and reuses the buffers. Text that goes to a file is compressed with LZ4 where that saves at least a third ([packed_texts.blood](../pkg/exec/packed_texts.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
 
 ## Writes and commits
 
@@ -395,6 +395,8 @@ flowchart LR
 - **Shared cache**: On Linux, engines share fetched blocks and large decompressed pages through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)). The front process raises its limit by what running queries leave of `--total-memory`, and lowers it when they need more ([loan.blood](../pkg/objstore/loan.blood), [lending.blood](../pkg/server/lending.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).
 - **Results**: Arrow record batches over one or several HTTP streams ([pkg/results](../pkg/results), [HTTP protocol](protocol.md)). The [ADBC driver](server.md) is built on the same client.
+- **Streamed results**: Workers encode their rows as record batches while the query runs and hand them to the streams round-robin ([flow.blood](../pkg/exec/flow.blood)), with at most 64 MB waiting in memory. The schema goes out before any row, so this needs output types that no value can outgrow, which interval arithmetic over column types and filters proves, and rows without an order ([streamed.blood](../pkg/engine/streamed.blood)). Batches of a speculative execution are held back until the catalog has confirmed the snapshot. Any other result is sent once the query is done, from spill files in pieces if it didn't fit in memory ([pour.blood](../pkg/results/pour.blood)). Results of fewer rows than a batch per worker take that path too, and their row count is known.
+- **Slow readers**: Once clients have held up a query for 1 s in all, its waiting batches move to a file, so that it can finish and give back its engine, memory and turn. The front process asks the engine whether it is done ([flowing.blood](../pkg/server/flowing.blood)). A query stops when all its readers have left.
 
 ## Current limitations
 
@@ -402,7 +404,7 @@ flowchart LR
 - **No code generation**: Expressions and pipelines are interpreted over vectors.
 - **No result cache**: Repeated queries reuse metadata, blocks, and pages, not results.
 - **HTTP/1.1 only**: Concurrency comes from connections, not HTTP/2 multiplexing.
-- **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) and [window_carries.blood](../pkg/exec/window_carries.blood) list those that don't). The server holds complete results in memory.
+- **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) and [window_carries.blood](../pkg/exec/window_carries.blood) list those that don't).
 - **No copy-on-write or equality-delete writes**: Row-level changes are always merge-on-read with positional deletes; the `write.delete.mode`, `write.update.mode`, and `write.merge.mode` table properties have no effect.
 - **WebAssembly**: The [browser build](webassembly.md) is single-threaded and read-only.
 

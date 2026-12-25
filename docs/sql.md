@@ -220,7 +220,6 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
 - `COMMENT ON` for columns of views and for sequences, types, and macros
 - `SAVEPOINT`
-- `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
 - Subqueries in the condition of an `ASOF` join
 - Subqueries inside lambdas
 

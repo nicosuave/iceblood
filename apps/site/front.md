@@ -219,6 +219,10 @@ A native driver for Python, Go, Rust, R and C, with parameters, transactions, ca
 
 `pip install iceblood`: results as Arrow, pandas, Polars or tuples, with the engine in a process of its own. [Python](../../docs/python.md)
 
+### dbt
+
+The `dbt-iceblood` adapter builds dbt models as Iceberg tables: `merge`, `delete+insert`, `append` and `microbatch` strategies, snapshots, seeds and contracts, with partition transforms and sort orders as model configs. Built from source for now. [dbt](../../docs/dbt.md)
+
 ### Node.js
 
 `npm install iceblood`: rows as objects, async iteration or Arrow, with TypeScript types and the engine in a process of its own. [Node.js](../../docs/node.md)

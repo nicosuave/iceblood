@@ -18,6 +18,8 @@ logic/suite.py
 shell/check.py
 logic/selftest.py
 notebook/check.py
+mcp/check.py
+mcp/oauth.py
 python/check.py
 security/files.py
 plain-parquet/large_pages.py
@@ -153,6 +155,7 @@ oracles/check.py 1 12
 reals/check.py 1 60
 functions/column_parts.py 1 12
 functions/type_pairs.py 10
+functions/nested_calls.py 1 1000
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350

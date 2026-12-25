@@ -1,0 +1,424 @@
+/// The Model Context Protocol on top of the server: what models may do, and the calls under way.
+///
+/// `pkg/mcp` has the protocol and knows no tables. This has the tools. Two transports use it: `/mcp` over HTTP in [[converse]], and
+/// standard input and output in [[chat]]. A call runs on an engine like any other query, with the same limits, and on a thread of its own
+/// here, so that it can go on as a task when its request is answered.
+namespace server
+
+pub struct Agent {
+    priv offer: mcp.Server,
+    priv tasks: std.sync.Mutex<mcp.Tasks>,
+    priv jobs: std.sync.Channel<Job>,
+    /// Those that run no statement: see [[Crews]].
+    priv quick: std.sync.Channel<Job>,
+    /// Hands to start.
+    priv hires: std.sync.Channel<u64>,
+    priv crew: std.sync.Mutex<Crews>,
+    /// The queries that calls run at the moment: the call's id and the query's.
+    priv under: std.sync.Mutex<Vec<(str, str)>>,
+    /// The keys of those who sign tokens.
+    priv ring: Ring,
+    /// Held while a notebook is read and written back.
+    priv pen: std.sync.Mutex<()>,
+}
+
+/// Threads that carry out calls.
+@derive(Copy)
+priv struct Hands {
+    priv started: u64,
+    /// The calls that they have or that wait for them, and how much their arguments take.
+    priv busy: u64,
+    priv given: u64,
+    priv most: u64,
+}
+
+/// The threads for calls that run statements, and those for the rest, which are quick and shouldn't wait for them.
+priv struct Crews { priv both: Vec<Hands> }
+
+/// Where in [[Crews.both]] the threads for quick calls are, or the others.
+priv fn crew_at(quick: bool) -> u64 { if quick { 1 } else { 0 } }
+
+priv const QUICK_HANDS: u64 = 4
+/// The places of [[mcp.Tasks]] that calls of slow tools leave free.
+priv const QUICK_CALLS: u64 = 64
+
+/// Whether a tool runs a statement.
+priv fn is_quick(tool: str) -> bool { !(tool is "query" | "execute" | "explain" | "run_notebook") }
+
+/// The most that the arguments of all calls take. One that is alone may take more.
+priv const MOST_GIVEN: u64 = 268_435_456
+
+/// A call to carry out.
+priv struct Job {
+    priv id: str,
+    priv tool: str,
+    /// An object as JSON.
+    priv given: str,
+    /// The resource that it reads, whose result is the JSON alone, or empty.
+    priv uri: str,
+    /// Whether whoever asks may change something.
+    priv writes: bool,
+    priv parent: Option<trace.Remote>,
+    /// When it was asked for.
+    priv since: u64,
+}
+
+/// A request that isn't answered yet.
+priv struct Talk {
+    priv m: mcp.Message,
+    priv want: Want,
+    priv call: str,
+    priv since: u64,
+    /// When something was last said to the client.
+    priv said: u64,
+}
+
+@derive(Eq, Show)
+priv enum Want {
+    Call
+    Table { uri: str }
+    /// News of tasks: their ids and what the client knows of each.
+    Listen { tasks: Vec<(str, Option<mcp.Stage>)> }
+}
+
+priv enum Begun {
+    Nothing
+    Now(str)
+    Later(Talk)
+    /// The client takes back the request with this id, as JSON.
+    Dropped(str)
+}
+
+/// What to tell the client now.
+priv enum Say {
+    Quiet
+    Note(str)
+    End(str)
+}
+
+/// How long a call may take before it becomes a task, for clients that know tasks.
+priv const PATIENT_NS: u64 = 5_000_000_000
+/// How often a client hears that its call goes on.
+priv const NOTE_NS: u64 = 2_000_000_000
+
+/// Calls that run at once. Others wait for a thread. There are more than queries, so that some are free to tell those that waited too long
+/// for their turn.
+priv fn hands(cfg: Config) -> u64 { if cfg.program.len() == 0 { 0 } else { cfg.queries + std.num.clamp(cfg.queries, 3, 4) } }
+
+/// The threads of both kinds.
+priv fn all_hands(cfg: Config) -> u64 { if cfg.program.len() == 0 { 0 } else { hands(cfg) + QUICK_HANDS } }
+
+/// The most calls under way, with those that wait.
+priv fn most_calls(cfg: Config) -> u64 { std.num.clamp(std.u64.saturating_add(cfg.queries, cfg.max_waiting), 4, mcp.MOST_TASKS - QUICK_CALLS) }
+
+fn Agent.new(config: Config) -> Agent {
+    Agent {
+        offer: offer(config.max_transactions > 0, config.books.len() > 0), tasks: std.sync.Mutex.new<mcp.Tasks>(mcp.Tasks.new()), jobs: std.sync.Channel.unbounded<Job>(), quick: std.sync.Channel.unbounded<Job>(), hires: std.sync.Channel.unbounded<u64>(),
+        crew: std.sync.Mutex.new<Crews>(Crews { both: [Hands { started: 0, busy: 0, given: 0, most: hands(config) }, Hands { started: 0, busy: 0, given: 0, most: if config.program.len() == 0 { 0 } else { QUICK_HANDS } }] }), under: std.sync.Mutex.new<Vec<(str, str)>>([]), ring: Ring.new(), pen: std.sync.Mutex.new<()>(()),
+    }
+}
+
+fn Agent.close(move a: Agent) {
+    let Agent { tasks, jobs, quick, hires, crew, under, ring, pen, offer: _ } = move a
+    let _ = tasks.into_inner()
+    jobs.release()
+    quick.release()
+    hires.release()
+    let _ = crew.into_inner()
+    let _ = under.into_inner()
+    ring.close()
+    let _ = pen.into_inner()
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+
+// ---- Requests ----
+
+/// Begins what `m` asks for. `greeted` as for [[mcp.Server.take]].
+fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, who: Caller, parent: Option<trace.Remote>) -> Begun
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { mcp.Failure }
+{
+    let now: u64 = std.sys.Clock.now()
+    let said: Option<trace.Remote> = trace.parse_parent(m.traceparent, m.tracestate)
+    let from: Option<trace.Remote> = if said is .Some(_) { said } else { parent.clone() }
+    match s.agent.offer.take(m, greeted)? {
+        .Answer(text) => .Now(text),
+        .Nothing => .Nothing,
+        .Cancel { id } => .Dropped(id),
+        .Call { tool, .. } if !who.writes && changes(tool) => fail mcp.Failure { status: 403, ..mcp.failure(mcp.INVALID_REQUEST, too_narrow().why) },
+        .Call { tool, arguments } => .Later(Talk { m: m.clone(), want: .Call, call: s.submit(tool, arguments, "", who, from)?, since: now, said: now }),
+        .List => .Now(s.agent.offer.resources(m, [mcp.Resource { uri: book_uri(b), name: b.clone(), description: "A notebook of SQL and Markdown cells", mime: "application/sql" } for b in books_in(s.cfg.books)])),
+        .Read { uri } => {
+            if uri.starts_with(BOOK_URI) {
+                let coded: str = uri[BOOK_URI.len()..uri.len()].clone()
+                let (_, text): (str, str) = read_book(s.cfg.books, decode(coded) ?? "") catch { Fault { .. } => fail mcp.no_resource(uri) }
+                return .Now(s.agent.offer.contents(m, uri, "application/sql", text, 0))
+            }
+            if !uri.starts_with(TABLE_URI) || uri.len() == TABLE_URI.len() { fail mcp.no_resource(uri) }
+            let coded: str = uri[TABLE_URI.len()..uri.len()].clone()
+            let name: str = decode(coded) catch { BadRequest { .. } => fail mcp.no_resource(uri) }
+            if name.trim().len() == 0 { fail mcp.no_resource(uri) }
+            .Later(Talk { m: m.clone(), want: .Table { uri: uri.clone() }, call: s.submit("describe_table", "{\"table\":${mcp.quoted(name)}}", uri, who, from)?, since: now, said: now })
+        }
+        .Listen { tasks } => {
+            // Only of tasks that there are, so that a client learns which it will hear of.
+            let at: u64 = wall_ms()
+            let there: Vec<str> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Vec<str> { [x.clone() for x in tasks if (try t.known(x, at, who.owner)).is_ok()] })
+            .Later(Talk { m: m.clone(), want: .Listen { tasks: [(x.clone(), .None) for x in there] }, call: "", since: now, said: 0 })
+        }
+        .Task { how, id } => {
+            let at: u64 = wall_ms()
+            let got: Result<mcp.Task, mcp.Failure> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Result<mcp.Task, mcp.Failure> { try t.known(id, at, who.owner) })
+            let t: mcp.Task = got?
+            if how == .Cancel { s.call_off(mut d, id) }
+            .Now(if how == .Get { s.agent.offer.task(m, t, at) } else { s.agent.offer.complete(m, "") })
+        }
+    }
+}
+
+priv fn too_many_calls() -> mcp.Failure { mcp.Failure { status: 503, ..mcp.failure(mcp.INTERNAL_ERROR, "too many calls at once. Try again") } }
+
+/// Hands a call to a thread. Returns its id.
+fn Site.submit(s: Site, tool: str, given: str, uri: str, who: Caller, parent: Option<trace.Remote>) -> str needs { std.sys.Clock, std.sys.Random } fails { mcp.Failure } {
+    let id: str = new_id() catch { Fault { message, .. } => fail mcp.failure(mcp.INTERNAL_ERROR, message) }
+    let now: u64 = wall_ms()
+    let size: u64 = given.len()
+    let quick: bool = is_quick(tool)
+    let fits: bool = s.agent.crew.with(|mut all: Crews| -> bool {
+        let k: u64 = crew_at(quick)
+        if all.both[k].busy >= (if quick { QUICK_CALLS } else { most_calls(s.cfg) }) || all.both[k].given > 0 && all.both[k].given + size > MOST_GIVEN { return false }
+        all.both[k].busy += 1
+        all.both[k].given += size
+        true
+    })
+    if !fits { fail too_many_calls() }
+    if !s.agent.tasks.with(|mut t: mcp.Tasks| -> bool { t.add(id, tool, now, who.owner) }) {
+        s.finish_job(quick, size)
+        fail too_many_calls()
+    }
+    let j = Job { id: id.clone(), tool: tool.clone(), given: given.clone(), uri: uri.clone(), writes: who.writes, parent: parent.clone(), since: std.sys.Clock.now() }
+    let _ = if quick { s.agent.quick.try_send(move j) } else { s.agent.jobs.try_send(move j) }
+    // After the job, as a thread that can't start answers all that are there.
+    let next: Option<u64> = s.agent.crew.with(|mut all: Crews| -> Option<u64> {
+        let k: u64 = crew_at(quick)
+        if all.both[k].busy <= all.both[k].started || all.both[k].started == all.both[k].most { return .None }
+        all.both[k].started += 1
+        .Some(k)
+    })
+    if next is .Some(n) { let _ = s.agent.hires.try_send(n) }
+    id
+}
+
+/// Counts a call with arguments of `size` bytes as done.
+fn Site.finish_job(s: Site, quick: bool, size: u64) {
+    s.agent.crew.with(|mut all: Crews| {
+        let k: u64 = crew_at(quick)
+        all.both[k].busy -= 1
+        all.both[k].given -= size
+    })
+}
+
+/// Whether a call is being carried out, or waits for that.
+fn Site.is_busy(s: Site) -> bool { s.agent.crew.with(|mut all: Crews| -> bool { all.both[0].busy + all.both[1].busy > 0 }) }
+
+/// What there is to tell of `t` now.
+fn Site.next_word(s: Site, mut t: Talk) -> Say needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let a: view Agent = s.agent
+    if t.want is .Listen { tasks } {
+        if t.said == 0 {
+            t.said = now
+            return .Note(mcp.acknowledged(t.m, [id.clone() for (id, _) in tasks]))
+        }
+        for i in 0..tasks.len() {
+            let (id, was): (str, Option<mcp.Stage>) = tasks[i].clone()
+            let is_now: Option<mcp.Task> = a.tasks.with(|mut x: mcp.Tasks| -> Option<mcp.Task> { x.get(id) })
+            if is_now is .Some(x) && was != .Some(x.stage) {
+                let next: Vec<(str, Option<mcp.Stage>)> = tasks.clone()
+                next[i].1 = .Some(x.stage)
+                t.want = .Listen { tasks: next }
+                t.said = now
+                return .Note(mcp.news(t.m, x, wall_ms()))
+            }
+        }
+        // Once all are over there is nothing left to hear.
+        let over: bool = !tasks.any(|x: (str, Option<mcp.Stage>)| -> bool { x.1 == .Some(.Working) && a.tasks.with(|mut y: mcp.Tasks| -> bool { y.get(x.0) is .Some(_) }) })
+        return if over { .End(a.offer.goodbye(t.m)) } else { .Quiet }
+    }
+    let .Some(x) = a.tasks.with(|mut y: mcp.Tasks| -> Option<mcp.Task> { y.get(t.call) }) else { return .End(mcp.refusal(t.m.id, mcp.failure(mcp.INTERNAL_ERROR, "the call is gone"))) }
+    if x.stage != .Working {
+        a.tasks.with(|mut y: mcp.Tasks| { y.forget(t.call) })
+        return .End(match x.stage {
+            .Completed => if t.want is .Table { uri } { a.offer.contents(t.m, uri, "application/json", x.result, 0) } else { a.offer.complete(t.m, x.result[1..x.result.len() - 1]) },
+            .Failed => "{\"jsonrpc\":\"2.0\",\"id\":${t.m.id},\"error\":${x.result}}",
+            _ => mcp.refusal(t.m.id, mcp.failure(mcp.INTERNAL_ERROR, "the call was cancelled")),
+        })
+    }
+    if t.want is .Call && t.m.tasks && now - t.since >= PATIENT_NS {
+        // If it has just ended, the next look finds that.
+        return if a.tasks.with(|mut y: mcp.Tasks| -> Option<mcp.Task> { y.keep(t.call) }) is .Some(kept) { .End(a.offer.began(t.m, kept, wall_ms())) } else { .Quiet }
+    }
+    if t.m.progress.len() == 0 || now - t.said < NOTE_NS { return .Quiet }
+    t.said = now
+    let secs: u64 = (now - t.since) / 1_000_000_000
+    .Note(mcp.progress(t.m.progress, secs, "${x.said}, $secs s"))
+}
+
+/// Whether anybody still wants the call.
+fn Site.is_wanted(s: Site, call: str) -> bool { s.agent.tasks.with(|mut t: mcp.Tasks| -> bool { t.get(call) is .Some(x) && x.stage == .Working }) }
+
+/// Cancels a call and what it runs.
+fn Site.call_off(s: Site, mut d: Desk, call: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let now: u64 = wall_ms()
+    // In this order: see [[Site.ask_engine]].
+    s.agent.tasks.with(|mut t: mcp.Tasks| { t.end(call, .Cancelled, "", now) })
+    let at: Vec<str> = s.agent.under.with(|mut u: Vec<(str, str)>| -> Vec<str> { [q.clone() for (c, q) in u if c == call] })
+    for q in at { front_cancel(mut d, s, q) }
+}
+
+/// Cancels a call whose client has left, and forgets it.
+fn Site.abandon(s: Site, mut d: Desk, t: Talk) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    if t.call.len() == 0 { return }
+    s.call_off(mut d, t.call)
+    s.agent.tasks.with(|mut x: mcp.Tasks| { x.forget(t.call) })
+}
+
+// ---- Calls ----
+
+/// Starts threads for calls as they are asked for, and waits for them once there are no more.
+priv fn hire_hands(s: Site) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try std.sync.Channel.recv(s.agent.hires)) is .Ok(k) { all.push_linear(fork { toil(s, k == crew_at(true)) }) }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move all) { move t => t.join_ok() }
+    }
+}
+
+/// Carries out one call after another.
+priv fn toil(s: Site, quick: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let jobs: view std.sync.Channel<Job> = if quick { s.agent.quick } else { s.agent.jobs }
+    let p: std.sys.Poller = std.sys.Poll.open() catch { _ => {
+        // Out of files. Another thread takes the job, or without one nobody would.
+        let alone: bool = s.agent.crew.with(|mut all: Crews| -> bool {
+            let k: u64 = crew_at(quick)
+            all.both[k].started -= 1
+            all.both[k].started == 0
+        })
+        while alone && jobs.try_recv() is .Ok(j) {
+            let now: u64 = wall_ms()
+            s.agent.tasks.with(|mut t: mcp.Tasks| { t.end(j.id, .Failed, mcp.failure(mcp.INTERNAL_ERROR, "the server is out of files. Try again").json(), now) })
+            s.finish_job(quick, j.given.len())
+        }
+        return
+    } }
+    let d: Desk = open_desk(move p)
+    while (try std.sync.Channel.recv(jobs)) is .Ok(j) {
+        if s.is_wanted(j.id) { carry_out(mut d, s, j) }
+        s.finish_job(quick, j.given.len())
+    }
+    close_desk(move d)
+}
+
+priv fn carry_out(mut d: Desk, s: Site, j: Job) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    d.place = s.place(j.parent)
+    if d.place is .Some(_) {
+        d.trace.start()
+        let _ = d.trace.begin("tools/call ${j.tool}")
+    }
+    let got: Result<str, Fault> = try use_offered(mut d, s, j)
+    let now: u64 = wall_ms()
+    let (stage, result): (mcp.Stage, str) = match got {
+        .Ok(json) => (.Completed, if j.uri.len() > 0 { json.clone() } else { "{${mcp.Outcome.Done(json.clone()).members()}}" }),
+        .Err(f) => if j.uri.len() > 0 { (.Failed, mcp.Failure { data: "{\"uri\":${mcp.quoted(j.uri)}}", ..mcp.failure(if f.status is 400 | 404 { mcp.INVALID_PARAMS } else { mcp.INTERNAL_ERROR }, f.message) }.json()) } else { (.Completed, "{${mcp.Outcome.Failed(told_text(f)).members()}}") },
+    }
+    if std.mem.replace<Option<otlp.Place>>(mut d.place, .None) is .Some(at) {
+        let log: trace.Recording = d.trace.stop()
+        if log.spans.len() > 0 {
+            log.spans[0].kind = .Server
+            log.spans[0].set("mcp.method.name", trace.text("tools/call"))
+            log.spans[0].set("gen_ai.tool.name", trace.text(j.tool))
+            if got is .Err(f) { log.spans[0].failed = if f.sqlstate.len() > 0 { f.sqlstate.clone() } else { "tool_error" } }
+            s.send_trace(at, log)
+        }
+    }
+    s.agent.tasks.with(|mut t: mcp.Tasks| { t.end(j.id, stage, result, now) })
+}
+
+/// A failure as a model reads it.
+priv fn told_text(f: Fault) -> str {
+    let more: Vec<str> = []
+    if f.line > 0 { more.push("line ${f.line}, column ${f.column}") }
+    if f.sqlstate.len() > 0 { more.push("SQLSTATE ${f.sqlstate}") }
+    if more.len() > 0 { "${f.message} (${std.text.join(more, ", ")})" } else { f.message.clone() }
+}
+
+/// What an engine is asked for a call.
+priv struct Asking {
+    priv what: str,
+    priv names: Vec<str> = [],
+    priv rows: u64 = 0,
+    priv sql: str = "",
+    /// Which of the call's questions this is, from 0.
+    priv step: u64 = 0,
+    /// When the client asked, or 0 for now.
+    priv since: u64 = 0,
+}
+
+/// Asks an engine on behalf of `call`, with a turn in the same line as all queries. Returns JSON.
+fn Site.ask_engine(s: Site, mut d: Desk, call: str, q: Asking) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    if q.sql.len() > MAX_BODY { fail fault(413, "54000", "the statement is too long") }
+    let head: str = "POST /v1/tool HTTP/1.1\r\nContent-Length: ${q.sql.len()}\r\n\r\n"
+    let .Some(r) = parse_request(std.bytes.of_str(head)) catch { BadRequest { status, what } => fail fault(status, "XX000", what) } else { fail fault(500, "XX000", "no request") }
+    r.query.push(("do", q.what.clone()))
+    if q.rows > 0 { r.query.push(("rows", "${q.rows}")) }
+    for n in q.names { r.query.push(("name", n.clone())) }
+    let id: str = "$call-${q.step}"
+    let now: u64 = std.sys.Clock.now()
+    let added: Result<(), Fault> = s.queries.with(|mut x: Registry| -> Result<(), Fault> { try x.add(id, now) })
+    added?
+    s.agent.under.with(|mut u: Vec<(str, str)>| { u.push((call.clone(), id.clone())) })
+    defer s.agent.under.with(|mut u: Vec<(str, str)>| { u.retain { x => x.1 != id } })
+    let c: Conn = Conn.new(.Absent)
+    c.asked_ns = std.perf.now_ns()
+    let got: Result<str, Fault> = try {
+        // Whoever cancels marks the call first and then looks for its queries, so one of the two sees the other.
+        if !s.is_wanted(call) { fail cancelled() }
+        stand(s, id, if q.since > 0 { q.since } else { now }, s.cfg.max_waiting, || -> bool { !s.is_wanted(call) })?
+        let (at, p) = run_on_engine(mut c, mut d, s, r, id, std.bytes.of_str(q.sql))?
+        let done: u64 = std.sys.Clock.now()
+        let still: bool = s.queries.with(|mut x: Registry| -> bool { x.open(id, 1, done) })
+        if !still {
+            let Reply { link, .. } = move p
+            link.close()
+            fail begun(s.cfg, r, std.bytes.of_str(q.sql), s.queries.with(|mut x: Registry| -> Fault { x.why(id) }))
+        }
+        let text: Option<str> = whole_body(mut d, s, at, move p)
+        let end: u64 = std.sys.Clock.now()
+        s.queries.with(|mut x: Registry| { x.finish(id, text is .Some(_), end) })
+        text ?? fail begun(s.cfg, r, std.bytes.of_str(q.sql), hung_up(s, at))
+    }
+    c.close()
+    if got is .Err(f) {
+        let end: u64 = std.sys.Clock.now()
+        s.queries.with(|mut x: Registry| { x.end(id, f, end) })
+    }
+    got?
+}
+
+/// The rest of an engine's answer, or nothing if the engine is gone.
+priv fn whole_body(mut d: Desk, s: Site, at: Seat, move p: Reply) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Reply { link, body, .. } = move p
+    let l: Conn = move link
+    let ok: bool = true
+    while ok && l.rx.len() < body.left { ok = (try hear(mut l, mut d)).is_ok() }
+    if !ok {
+        l.close()
+        return .None
+    }
+    let text: str = std.text.from_utf8_lossy(l.rx.view_range(0, body.left))
+    l.rx.consume(body.left)
+    put_link(s, at, move l)
+    .Some(text)
+}

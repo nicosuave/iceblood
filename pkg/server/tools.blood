@@ -1,0 +1,203 @@
+/// What an engine does for the tools of [[Agent]]: a statement's rows, a plan and the names in the catalogs, as JSON that a model reads.
+///
+/// `POST /v1/tool?do=...` is between a server and its engines. A server doesn't answer it.
+namespace server
+
+/// The longest text of a value. A model has little use for more, and can ask for a part with substring().
+priv const MOST_OF_CELL: u64 = 2_000
+/// The same in a row that is too wide for that.
+priv const MOST_OF_NARROW: u64 = 20
+/// The most JSON that a result's rows make, and the longest plan or definition.
+priv const MOST_OF_ROWS: u64 = 65_536
+pub const MOST_ROWS: u64 = 10_000
+/// The most names of a listing.
+priv const MOST_NAMES: u64 = 2_000
+
+/// Answers a tool's question, whose statement is `text`.
+priv fn tool(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost, Fault }
+{
+    let id: str = r.query_id.clone()
+    let now: u64 = std.sys.Clock.now()
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now)).err() }) is .Some(f) {
+        // An engine may hear of a cancelled query late.
+        fail if s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { cancelled() } else { f.clone() }
+    }
+    let out: std.bytes.Bytes = use_tool(d, s, r, id, text) catch { f => {
+        let at: u64 = std.sys.Clock.now()
+        s.queries.with(|mut q: Registry| { q.end(id, f, at) })
+        fail f.clone()
+    } }
+    let at: u64 = std.sys.Clock.now()
+    let still: bool = s.queries.with(|mut q: Registry| -> bool {
+        if !q.open(id, 1, at) { return false }
+        q.finish(id, true, at)
+        true
+    })
+    if !still && !engine.may_change(text) { fail cancelled() }
+    send_json(mut c, mut d, 200, out, r.close)?
+    true
+}
+
+priv fn use_tool(d: Desk, s: Site, r: Request, id: str, text: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
+{
+    let k: u64 = take_slot(s, r, id)?
+    defer let_go(s, id, k)
+    let name: Vec<str> = [r.query[i].1.clone() for i in 0..r.query.len() if r.query[i].0 == "name"]
+    match r.param("do") {
+        "rows" => {
+            let most: u64 = std.num.clamp((try std.text.parse_u64(r.param("rows"))).ok() ?? 0, 1, MOST_ROWS)
+            let (a, _): (engine.Answer, bool) = execute(d.place, s, k, r, id, limited(text, most + 1), [], .None)?
+            rows_json(a, most)
+        }
+        "plan" => {
+            let (a, _): (engine.Answer, bool) = execute(d.place, s, k, r, id, text, [], .None)?
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"plan\":")
+            // The first column only says which kind of plan it is.
+            std.json.push_str(mut out, shortened(std.text.join([a.show(i, a.names.len() - 1) for i in 0..(if a.names.len() > 0 { a.rows() } else { 0 })], "\n"), MOST_OF_ROWS))
+            out.push_str("}")
+            move out
+        }
+        "tables" => {
+            let got: Result<std.bytes.Bytes, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<std.bytes.Bytes, engine.Error> { try names_json(name, mut l, s.slots[k].pool) })
+            match move got { .Ok(x) => move x, .Err(e) => fail fault_of(e) }
+        }
+        "table" => {
+            let most = engine.Limits { scan: scan.ScanOptions { workers: workers_for(s.cfg, r) }, dir: s.cfg.temp.clone(), since: since_for(s.cfg, r) }
+            let got: Result<std.bytes.Bytes, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<std.bytes.Bytes, engine.Error> { try table_json(name, mut l, s.slots[k].pool, most) })
+            match move got { .Ok(x) => move x, .Err(e) => fail fault_of(e) }
+        }
+        _ => fail fault(404, "08P01", "there is nothing here"),
+    }
+}
+
+/// `text` with a limit of `n` rows if it is a query without one, so that nothing is computed that nobody gets to see.
+priv fn limited(text: str, n: u64) -> str {
+    let .Ok((s, _)) = try sql.parse_statement(text) else { return text.clone() }
+    let .Query { query } = s else { return text.clone() }
+    if query.limit.len() > 0 || query.offset.len() > 0 || query.percent { return text.clone() }
+    let end: u64 = text.len()
+    for x in sql.spans(text) { if x.kind != .Comment { end = if text[x.from..x.to] == ";" { std.num.min(end, x.from) } else { text.len() } } }
+    let out: str = "${text[0..end]}\nLIMIT $n"
+    // What can't have a LIMIT behind it goes without.
+    if (try sql.parse_statement(out)).is_ok() { out } else { text.clone() }
+}
+
+/// The first `most` rows, or as many as there is room for.
+priv fn rows_json(a: engine.Answer, most: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let width: u64 = if a.silent { 0 } else { a.names.len() }
+    out.push_str("{\"columns\":[")
+    for c in 0..width {
+        out.push_str(if c > 0 { ",{\"name\":" } else { "{\"name\":" })
+        std.json.push_str(mut out, a.names[c])
+        out.push_str(",\"type\":")
+        std.json.push_str(mut out, a.said[c])
+        out.push_str("}")
+    }
+    out.push_str("],\"rows\":[")
+    let (from, shown): (u64, u64) = (out.len(), 0)
+    let all: u64 = if width == 0 { 0 } else { a.rows() }
+    while shown < std.num.min(all, most) {
+        // At least one, however wide, whose last values then are shorter.
+        let start: u64 = out.len()
+        if shown > 0 { out.push_str(",") }
+        out.push_str("[")
+        for c in 0..width {
+            if c > 0 { out.push_str(",") }
+            push_cell(mut out, a, shown, c, if out.len() - start > MOST_OF_ROWS / 2 { MOST_OF_NARROW } else { MOST_OF_CELL })
+        }
+        out.push_str("]")
+        if shown > 0 && out.len() - from > MOST_OF_ROWS { out.truncate(start); break }
+        shown += 1
+    }
+    out.push_str("],\"row_count\":$shown,\"truncated\":${shown < all}}")
+    move out
+}
+
+priv fn push_cell(mut out: std.bytes.Bytes, a: engine.Answer, row: u64, c: u64, most: u64) requires c < a.ids.len() {
+    if a.is_null(row, c) { out.push_str("null"); return }
+    let text: str = a.show(row, c)
+    match a.said[c] {
+        "BOOLEAN" => { out.push_str(text); return }
+        "TINYINT" | "SMALLINT" | "INTEGER" | "UTINYINT" | "USMALLINT" | "UINTEGER" => { out.push_str(text); return }
+        // Beyond 2^53 most readers of JSON lose digits.
+        "BIGINT" | "UBIGINT" | "HUGEINT" | "UHUGEINT" => { if text.len() < 16 { out.push_str(text); return } }
+        "FLOAT" | "DOUBLE" => { if notebook.is_figure(text) && !text.starts_with("+") && !text.starts_with(".") { out.push_str(text); return } }
+        _ => {}
+    }
+    std.json.push_str(mut out, shortened(text, most))
+}
+
+/// At most `most` bytes of `text`, and how long it is if that isn't all.
+priv fn shortened(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}… (${text.len()} bytes)" } }
+
+/// `name` as SQL has it.
+priv fn sql_name(name: Vec<str>) -> str { std.text.join([if is_plain(n) { n.clone() } else { "\"${n.replace("\"", "\"\"")}\"" } for n in name], ".") }
+
+/// Whether a name needs no quotes. One of a keyword gets them.
+priv fn is_plain(n: str) -> bool {
+    for i in 0..n.len() {
+        let b: u8 = n.byte(i)
+        if !(b == '_' || b >= 'a' && b <= 'z' || i > 0 && b >= '0' && b <= '9') { return false }
+    }
+    n.len() > 0 && !engine.words().loud.contains(n)
+}
+
+priv fn push_list(mut out: std.bytes.Bytes, key: str, names: Vec<str>) {
+    out.push_str("\"$key\":[")
+    for i in 0..std.num.min(names.len(), MOST_NAMES) {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, names[i])
+    }
+    out.push_str("]")
+}
+
+/// The tables, views and schemas in `path`, all with names that a statement can have.
+priv fn names_json(path: Vec<str>, mut l: engine.Lake, pool: objstore.Pool) -> std.bytes.Bytes needs { std.sys.Fs, objstore.Host } fails { engine.Error } {
+    let tables: Vec<str> = []
+    let views: Vec<str> = []
+    // Without a current schema there are only schemas to list.
+    if path.len() > 0 || l.has_tables() {
+        tables = [sql_name(n) for n in l.tables(path, pool)?]
+        views = [sql_name(n) for n in l.views(path, pool)?]
+    }
+    let spaces: Vec<str> = [sql_name(n) for n in l.spaces_in(path, pool)?]
+    tables.sort()
+    views.sort()
+    spaces.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema\":")
+    std.json.push_str(mut out, sql_name(if path.len() > 0 { path.clone() } else { l.whereabouts() }))
+    out.push_str(",")
+    push_list(mut out, "tables", tables)
+    out.push_str(",")
+    push_list(mut out, "views", views)
+    out.push_str(",")
+    push_list(mut out, "schemas", spaces)
+    out.push_str(",\"truncated\":${std.num.max(tables.len(), std.num.max(views.len(), spaces.len())) > MOST_NAMES}}")
+    move out
+}
+
+priv fn table_json(name: Vec<str>, mut l: engine.Lake, pool: objstore.Pool, limits: engine.Limits) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { engine.Error } {
+    let said: str = sql_name(name)
+    let columns: Vec<(str, str)> = l.typed_columns(std.text.join(["\"${n.replace("\"", "\"\"")}\"" for n in name], "."), pool, limits)?
+    let (text, is_view): (str, bool) = l.definition(name, pool, limits)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, said)
+    out.push_str(",\"kind\":\"${if is_view { "view" } else { "table" }}\",\"columns\":[")
+    for i in 0..columns.len() {
+        out.push_str(if i > 0 { ",{\"name\":" } else { "{\"name\":" })
+        std.json.push_str(mut out, columns[i].0)
+        out.push_str(",\"type\":")
+        std.json.push_str(mut out, columns[i].1)
+        out.push_str("}")
+    }
+    out.push_str("],\"definition\":")
+    std.json.push_str(mut out, shortened(text, MOST_OF_ROWS))
+    out.push_str("}")
+    move out
+}
