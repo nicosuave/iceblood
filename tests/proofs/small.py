@@ -403,10 +403,10 @@ def run(driver, asked, rows, places, memory=0):
 
 
 # From how many rows, groups or pairs on they are split, shared out or kept apart. Those of tiny.sh are for tables of more than a few
-# rows, so here four are many, on both of the other builds.
+# rows, so here four are many, on both of the other builds. STRETCH_ROWS stays at 64, the bits of a word of marks, which tasks don't share.
 FEW = {
     'merge': {'SPLIT_GROUPS': 1, 'PIECE_GROUPS': 1, 'COPIED': 2, 'SPLIT_PAIRS': 1, 'LEAST_STRETCH': 1}, 'pair_split': {'PARTITION_PAIRS': 1}, 'complete': {'LEAST_PART': 1, 'REST_GROUPS': 2},
-    'worker': {'LOCAL_GROUPS': 2}, 'groups': {'MIN_SLIDE': 1}, 'winners': {'WINNER_ROWS': 1}, 'sort': {'SPLIT_ROWS': 2, 'RANKED': 1}, 'window': {'STRETCH_ROWS': 1}, 'leading': {'THIN_ROWS': 1},
+    'worker': {'LOCAL_GROUPS': 2}, 'groups': {'MIN_SLIDE': 1}, 'winners': {'WINNER_ROWS': 1}, 'sort': {'SPLIT_ROWS': 2, 'RANKED': 1}, 'leading': {'THIN_ROWS': 1},
     'leading_groups': {'PIECE_ROWS': 1, 'COUNTED_ROWS': 1}, 'distinct': {'HANDED': 2, 'HANDED_LEAST': 1}, 'cluster': {'CLUSTER_ROWS': 1, 'CLUSTER_FROM': 2}, 'parcels': {'PARCEL_PAIRS': 1}, '../engine/window_limit': {'MIN_ROWS': 1},
 }
 
@@ -476,12 +476,17 @@ def seeded(tmp, only):
         whole = f.read_text()
         if whole.count(old) != 1:
             sys.exit(f'{place} has {whole.count(old)} places like: {old}')
+        asked = queries(which, text)
+        answers = lambda: run(plans.compile_driver(made[limits], 'engine'), asked, rows, places, LIMITS[limits][-1])[0]
         f.write_text(whole.replace(old, new.removeprefix('\n')))
         try:
-            wrong = [queries(which, text)[q][2] for q in run(plans.compile_driver(made[limits], 'engine'), queries(which, text), rows, places, LIMITS[limits][-1])[0]]
+            wrong = [asked[q][2] for q in answers()]
+            f.write_text(whole)
         except Stopped as e:
             wrong = [str(e).splitlines()[0]]
-        f.write_text(whole)
+            f.write_text(whole)
+            # That is the bug's doing only if the engine gets to the end without it.
+            answers()
         total += 1
         missed += not wrong
         print(f'{"found" if wrong else "MISSED":8} {place}: {old.strip()[:90]}' + ''.join(f'\n         {x}' for x in wrong[:1]), flush=True)
