@@ -53,6 +53,7 @@ sql-compare/by_several.py 1 60
 sql-compare/huge_partitions.py 1 30
 sql-compare/window_carries.py 1 8
 sql-compare/month_frames.py 1 80
+sql-compare/computed_prefixes.py 1 60
 sql-compare/whole_quantiles.py 1 100
 sql-compare/quantile_digits.py 1 80
 sql-compare/near_shares.py 1 60
@@ -60,8 +61,10 @@ sql-compare/rows_counted.py 1 100
 sql-compare/few_valid.py 1 100
 sql-compare/lists_apart.py 1 100
 nested/short_lists.py 1 150
+nested/struct_keys.py 1 200
 sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
+sql-compare/made_texts.py 1 200
 sql-compare/latest.py 1 100
 sql-compare/approx_counts.py 1 60
 sql-compare/any_texts.py 1 100
