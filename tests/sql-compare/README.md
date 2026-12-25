@@ -240,6 +240,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `rest_stub.py LAKE`: the smallest REST catalog that serves a lake, on port 8181.
 - `events_day_mk.py OUT`: a wide events table partitioned by day and sorted by event, with the rows of an event in arbitrary or in time order.
 - `events_keys_mk.py LAKE [SHARE]`: adds an equality delete file on the text column `event_id` to `day_any` of `events_day_mk.py`, 1.4 million keys by default. Shows what a scan costs per worker.
+- `written_keys.py BIN [SEED [N]]`: grouping sets over keys that say the same in other words, and recursive queries that start from no rows with aggregates in the step.
   `events_day.sql` filters it by hour and event, and groups by two JSON fields.
 
 The TPC-H and TPC-DS queries come from DuckDB: `from tpch_queries()` and `from tpcds_queries()`, one file each, after `load tpch`
