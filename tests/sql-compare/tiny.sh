@@ -32,7 +32,7 @@ sed -i 's/^\(priv const LEAST_PART: u64 = \).*/\164/; s/^\(priv const REST_GROUP
 sed -i 's/^\(priv const SEEN: u64 = \).*/\164/; s/^\(priv const SEEN_TRIED: u64 = \).*/\164/; s/^\(priv const SEEN_PAUSE: u64 = \).*/\12/; s/^\(priv const SEEN_KEPT: i64 = \).*/\13000/' pkg/exec/seen.blood
 sed -i 's/^\(priv const SAMPLED_DICT: u64 = \).*/\164/; s/^\(priv const ENOUGH: u64 = \).*/\14/' pkg/parquet/new_texts.blood
 sed -i 's/^\(priv const LONG_DICT: u64 = \).*/\18/' pkg/parquet/cursor.blood
-sed -i 's/^\(priv const COPIED_TEXTS: u64 = \).*/\164/' pkg/scan/exec.blood
+sed -i 's/^\(priv const COPIED_TEXTS: u64 = \).*/\164/; s/^\(priv const CEDED_BYTES: u64 = \).*/\1200000/' pkg/scan/exec.blood
 sed -i 's/^\(priv const FARTHEST: i64 = \).*/\14/' pkg/exec/window_ranges.blood
 sed -i 's/^\(priv const STRETCH_ROWS: u64 = \).*/\164/' pkg/exec/window.blood
 sed -i 's/^\(priv const SHORT_PIECE: u64 = \).*/\116/' pkg/exec/frame_values.blood
@@ -102,6 +102,8 @@ sed -i 's/^\(priv const EVICTED_ROWS: u64 = \).*/\14096/; s/^\(priv const STRING
 sed -i 's/^\(priv const MOST_FEW: u64 = \).*/\112/; s/^\(priv const FEW_SAMPLED: u64 = \).*/\18/' pkg/exec/few_values.blood
 sed -i 's/^\(priv const PAGED_ROWS: u64 = \).*/\116/' pkg/exec/piles.blood
 sed -i 's/^\(priv const LEAST_JOINED: u64 = \).*/\14096/; s/^\(priv const ASIDE_BYTES: u64 = \).*/\14096/' pkg/exec/set_aside.blood
+sed -i 's/^\(priv const SHARE_BYTES: u64 = \).*/\11/; s/std.num.max(spare . cx.workers, SHARE_BYTES)/SHARE_BYTES/' pkg/exec/apart.blood
+sed -i 's/^\( *w.pressed = tight\)$/\1 || (w.chunks.len() + w.saved.len()) % 3 == 2/' pkg/exec/spill.blood
 sed -i 's/std.num.clamp(j.limits.memory \/ 8, SEND_BYTES, OPEN_BYTES \* 2)/65_536/' pkg/engine/change.blood
 # Every instruction's result is checked, too: a null's value has to be 0.
 sed -i 's/^\(priv const CHECKS_NULLS: bool = \).*/\1true/' pkg/exec/worker.blood

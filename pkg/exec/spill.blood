@@ -42,7 +42,7 @@ pub struct Added {
 pub struct Chunk {
     priv path: str,
     priv n: u64,
-    priv segs: Vec<Seg>,
+    priv segs: Segs,
     /// Its piece, if its table is split.
     priv piece: u64 = 0,
     /// What its rows cover of the key by which a run was partitioned.
@@ -163,7 +163,7 @@ pub fn Context.size(cx: Context, table: u64) -> u64 {
 
 pub fn chunk_size(k: Chunk) -> u64 {
     let out: u64 = 0
-    for s in k.segs { out += k.n * (if s.high { 16 } else { 8 }) + (if s.nulls { k.n / 8 } else { 0 }) + s.strings * 32 + s.text }
+    for s in k.segs.all() { out += k.n * (if s.high { 16 } else { 8 }) + (if s.nulls { k.n / 8 } else { 0 }) + s.strings * 32 + s.text }
     out
 }
 
@@ -464,7 +464,7 @@ pub fn encode_stretch(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, sh
     // A query can have a hundred thousand stretches, so none has room for more columns.
     let segs: Vec<Seg> = Vec.with_capacity<Seg>(r.cols.len())
     for c in 0..r.cols.len() { segs.push(encode(r.cols[c], from, n, table_of(own, shared, names[c]), mut place, mut bytes, path.len() > 0)) }
-    Chunk { path: path.clone(), n: n, segs: move segs }
+    Chunk { path: path.clone(), n: n, segs: Segs.of(segs) }
 }
 
 priv fn save(disk: Disk, path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
@@ -637,8 +637,13 @@ priv fn split_blocks(mut of: Vec<u32>, pieces: u64) -> u64 {
 /// Groups that a worker wrote out, of one piece.
 pub struct Saved {
     priv piece: u64,
-    /// The columns that [[Shape]] says there are.
-    priv groups: Chunk,
+    priv path: str,
+    /// As in [[Chunk]].
+    priv held: Option<u64> = .None,
+    priv n: u64,
+    /// The columns that [[Shape]] says there are, and what [[chunk_size]] says of them.
+    priv segs: Segs,
+    priv bytes: u64,
     /// Which of [[Worker.shapes]] it has.
     priv shape: u64,
     /// For each state, if any is distinct, its pairs of a group's place in the piece and a value, with the class
@@ -660,6 +665,9 @@ pub struct Shape {
 /// Pieces that spilled groups are split into, those of each grouping set apart.
 priv const GROUP_PIECES: u64 = 64
 
+/// The hash bits that split a piece of them once more, see [[MergeJob]].
+priv const SHARE_LEVEL: u64 = 1
+
 /// Distinct values of one class out of `of`, a power of two up to `CLASSES`, so that a merge can take
 /// some of a piece's at a time.
 pub struct Classed {
@@ -677,7 +685,7 @@ priv const CLASS_ROWS: u64 = 512
 priv fn Classed.meets(x: Classed, pass: u64, passes: u64) -> bool { if x.of >= passes { x.class * passes / x.of == pass } else { pass * x.of / passes == x.class } }
 
 /// What its groups take once they are read.
-pub fn Saved.size(s: Saved) -> u64 { chunk_size(s.groups) + s.groups.n * 24 }
+pub fn Saved.size(s: Saved) -> u64 { s.bytes + s.n * 24 }
 
 /// Adds what its distinct values take to `out`, by how many classes they are split into: 1, 2, 4 ...
 pub fn Saved.add_pairs(s: Saved, mut out: [u64; 7]) {
@@ -716,8 +724,66 @@ pub struct Parting {
     priv place: Vec<i64> = [],
 }
 
+/// Groups by several sets of keys that a worker writes out, one set after the other. A set's groups are made when those before it are written.
+pub struct Unfolding {
+    /// The groups by all keys, until no set is made of them any more.
+    priv parts: Vec<Part>,
+    /// The distinct values of `parts`, by part and state, that the other sets do without.
+    priv pairs: Vec<Vec<Groups>>,
+    priv shared: Vec<bool>,
+    /// The set that `parts` are written as.
+    priv whole: Option<u64>,
+    /// The other sets, and which of them have only keys of the one before.
+    priv sets: Vec<u64>,
+    priv within: Vec<bool>,
+    /// The next of `sets`, and the groups of the one before it.
+    priv next: u64 = 0,
+    priv before: Vec<Part> = [],
+    /// Groups that are due, with the number of their set's first piece.
+    priv due: Vec<(Part, u64)> = [],
+    priv own: Vec<parquet.StrTable>,
+    /// As in [[Leaving]].
+    priv place: Vec<i64> = [],
+}
+
+/// Makes the next set's groups. What nothing else is made of becomes due. Says whether anything was left.
+priv fn Unfolding.go_on(mut l: Unfolding, cx: Context, p: Prog) -> bool {
+    let i: u64 = l.next
+    if i > l.sets.len() { return false }
+    let made: Vec<Part> = []
+    if i < l.sets.len() {
+        let set: view Vec<u64> = p.sets_of[l.sets[i]]
+        // Two calls, as choosing the parts would copy them.
+        if l.within[i] { made.push(merge_parts(l.before, 0, p.states, p.outs.len(), -1, .Some(set), l.own, cx.dicts, true, 0, 1, true)) } else { made.push(merge_parts(l.parts, 0, p.states, p.outs.len(), -1, .Some(set), l.own, cx.dicts, true, 0, 1, true)) }
+    }
+    if l.before.try_pop() is .Some(x) { l.due.push((move x, l.sets[i - 1] * GROUP_PIECES)) }
+    // Once the rest is made of what this set has, the parts can go.
+    if i == l.sets.len() || l.within[i + 1..].all(|y: bool| -> bool { y }) {
+        while l.parts.try_pop() is .Some(x) {
+            let .Some(q) = l.whole else { continue }
+            for s in 0..l.shared.len() { if l.shared[s] { x.states[s].seen[0] = std.mem.replace<Groups>(mut l.pairs[l.parts.len()][s], Groups.blank()) } }
+            l.due.push((move x, q * GROUP_PIECES))
+        }
+    }
+    l.before = move made
+    l.next += 1
+    true
+}
+
 /// Bytes to put in one file, about.
 priv const FILE_BYTES: u64 = 4_194_304
+
+/// Whether the next groups that are due for a file stay in memory, as collected rows do. Distinct values are looked for before the workers
+/// give up what they hold.
+priv fn Worker.keeps_groups(w: Worker, cx: Context) -> bool { !w.pressed && !cx.progs[w.branch].states.any(|s: StateSpec| -> bool { s.distinct }) && cx.may_hold(FILE_BYTES, w.ended) }
+
+/// Keeps `bytes`, which have the groups from number `from` of [[Worker.saved]] on.
+priv fn Worker.keep_groups(mut w: Worker, cx: Context, from: u64, bytes: Vec<u8>) {
+    for i in from..w.saved.len() { w.saved[i].held = .Some(w.held.len()) }
+    let _ = cx.disk.held.kept.fetch_add(bytes.len(), .Relaxed)
+    // Without the room it had to grow.
+    w.held.push(bytes.clone())
+}
 
 /// The next file to write of what the worker has flushed.
 pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
@@ -768,8 +834,7 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
         }
         if w.parting.try_pop() is .Some(given) {
             let l: Parting = given
-            // As with collected rows. Distinct values are looked for before the workers give up what they hold.
-            let stays: bool = !w.pressed && !cx.progs[w.branch].states.any(|s: StateSpec| -> bool { s.distinct }) && cx.may_hold(FILE_BYTES, w.ended)
+            let stays: bool = w.keeps_groups(cx)
             let path: str = if stays { "" } else { cx.new_path() }
             let before: u64 = w.saved.len()
             let bytes: Vec<u8> = []
@@ -779,9 +844,33 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
             std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
             if l.parts.len() > 0 { w.parting.push(move l) }
             if stays {
-                for i in before..w.saved.len() { w.saved[i].groups.held = .Some(w.held.len()) }
-                let _ = cx.disk.held.kept.fetch_add(bytes.len(), .Relaxed)
-                w.held.push(bytes.clone())
+                w.keep_groups(cx, before, bytes)
+                continue
+            }
+            let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
+            return .Some(scan.Write { path: move path, bytes: move bytes })
+        }
+        if w.unfolding.try_pop() is .Some(given) {
+            let l: Unfolding = given
+            let stays: bool = w.keeps_groups(cx)
+            let path: str = if stays { "" } else { cx.new_path() }
+            let bytes: Vec<u8> = []
+            let more: bool = true
+            let before: u64 = w.saved.len()
+            std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
+            while more && bytes.len() < FILE_BYTES {
+                if l.due.try_pop() is .Some((x, first)) { w.save_part(cx, mut x, first, path, mut l.place, mut bytes) } else {
+                    std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
+                    more = l.go_on(cx, cx.progs[w.branch])
+                    std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
+                }
+            }
+            std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
+            if more { w.unfolding.push(move l) }
+            // Groups whose columns have one value each take no bytes, but their file is looked for.
+            if w.saved.len() == before { continue }
+            if stays {
+                w.keep_groups(cx, before, bytes)
                 continue
             }
             let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
@@ -803,9 +892,6 @@ pub fn Worker.write_out(mut w: Worker, cx: Context) needs { std.sys.Fs } {
 /// Moves everything gathered so far into files, which the driver writes before the next batch.
 pub fn Worker.flush(mut w: Worker, cx: Context) {
     let p: view Prog = cx.progs[w.branch]
-    let path: str = cx.new_path()
-    let bytes: Vec<u8> = []
-    let place: Vec<i64> = []
     match p.sink {
         .Collect => {
             if p.order.len() > 0 { w.sift(cx) }
@@ -886,31 +972,17 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
                 }
                 let sets: Vec<u64> = [s for s in 0..p.sets_of.len() if whole != .Some(s)]
                 let within: Vec<bool> = [i > 0 && p.sets_of[sets[i]].all(|k: u64| -> bool { p.sets_of[sets[i - 1]].contains(k) }) for i in 0..sets.len()]
-                let before: Vec<Part> = []
-                for i in 0..=sets.len() {
-                    let made: Vec<Part> = []
-                    if i < sets.len() { made.push(merge_parts(if within[i] { before } else { parts }, 0, p.states, p.outs.len(), -1, .Some(p.sets_of[sets[i]]), w.own, cx.dicts, true, 0, 1, true)) }
-                    // Once the rest is made of what this set has, the parts can go.
-                    if i == sets.len() || within[i + 1..].all(|y: bool| -> bool { y }) {
-                        while parts.try_pop() is .Some(y) {
-                            let .Some(q) = whole else { continue }
-                            for s in 0..shared.len() { if shared[s] { y.states[s].seen[0] = std.mem.replace<Groups>(mut pairs[parts.len()][s], Groups.blank()) } }
-                            w.save_part(cx, mut y, q * GROUP_PIECES, path, mut place, mut bytes)
-                        }
-                    }
-                    if before.try_pop() is .Some(y) { w.save_part(cx, mut y, sets[i - 1] * GROUP_PIECES, path, mut place, mut bytes) }
-                    before = move made
-                }
+                let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [])
+                for _ in own { w.own.push(parquet.StrTable.new()) }
+                w.unfolding.push(Unfolding { parts: move parts, pairs: move pairs, shared: move shared, whole: whole, sets: move sets, within: move within, own: move own })
+                w.forget(cx)
+                w.groups.clear(0)
+                w.floor = w.gathered(p)
+                return
             }
         }
-        _ => { return }
+        _ => {}
     }
-    // The scan writes it, see `scan.write_due`.
-    let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
-    w.outbox.push(scan.Write { path: move path, bytes: move bytes })
-    w.forget(cx)
-    if p.sink is .Group { w.groups.clear(0) }
-    w.floor = w.gathered(p)
 }
 
 /// The context's dictionary that has the strings of key `k`. Groups on disk then keep the numbers, as it outlives them. The
@@ -1064,7 +1136,8 @@ pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, pat
     }
     for k in 0..GROUP_PIECES {
         if starts[k] == starts[k + 1] { continue }
-        let out = Saved { piece: first + k, groups: Chunk { path: path.clone(), n: starts[k + 1] - starts[k], segs: std.mem.replace<Vec<Seg>>(mut segs[k], []) }, shape: w.shapes.len(), seen: [] }
+        let c = Chunk { path: "", n: starts[k + 1] - starts[k], segs: Segs.of(segs[k]) }
+        let out = Saved { piece: first + k, path: path.clone(), n: c.n, segs: c.segs.clone(), bytes: chunk_size(c), shape: w.shapes.len(), seen: [] }
         if distinct { for s in 0..x.states.len() { out.seen.push(seen[s][k].clone()) } }
         w.saved.push(move out)
     }
@@ -1075,21 +1148,30 @@ pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, pat
 
 priv fn class_cut() -> Cut { .Hash { cols: [1], pieces: CLASSES, level: 0 } }
 
-/// Reads groups back, with the distinct values of one of several passes. Text keys and values are
+/// Reads the groups of a job's share back, with the distinct values of its pass. Text keys and values are
 /// numbered by `own`, a table per key and then per state.
-priv fn read_saved(disk: Disk, f: Shape, v: Saved, nk: u64, pass: u64, passes: u64, mut own: Vec<parquet.StrTable>) -> Part needs { std.sys.Fs } fails { Error } {
+priv fn read_saved(disk: Disk, f: Shape, v: Saved, nk: u64, j: MergeJob, mut own: Vec<parquet.StrTable>) -> Part needs { std.sys.Fs } fails { Error } {
     let there: Vec<bool> = Vec.filled<bool>(nk, true)
     there.push(f.marked)
     there.push(f.placed)
     for h in f.has { for t in h { there.push(t) } }
-    let whole = Chunk { segs: [], ..v.groups.clone() }
+    let whole = Chunk { path: v.path.clone(), n: v.n, segs: Segs {}, held: v.held }
+    let segs: Vec<Seg> = v.segs.all()
     let next: u64 = 0
     for t in there {
-        whole.segs.push(if t { v.groups.segs[next] } else { no_column() })
+        whole.segs.push(if t { segs[next] } else { no_column() })
         if t { next += 1 }
     }
     let want: Vec<bool> = [there[c] || c == nk + 1 for c in 0..there.len()]
     let (r, names) = read_chunk(disk, whole, .Some(want))?
+    if j.shares > 1 {
+        // Null keys count as such by their marks here too, which some workers may have had none of.
+        if !f.marked { r.cols[nk].vals = Vec.filled<i64>(r.n, 0) }
+        let of: Vec<u32> = Cut.Hash { cols: [k for k in 0..=nk], pieces: j.shares, level: SHARE_LEVEL }.place(r, [if r.cols[k].typ.is_bytes() { Names.Own(k) } else { Names.None } for k in 0..r.cols.len()], names, [])
+        let rows: Vec<u32> = [i.to_u32() for i in 0..r.n if of[i].to_u64() == j.share]
+        for c in mut r.cols { if c.vals.len() > 0 { c = c.take_rows(rows) } }
+        r.n = rows.len()
+    }
     for c in 0..r.cols.len() {
         if !r.cols[c].typ.is_bytes() { continue }
         if c >= nk + 2 && f.states[(c - nk - 2) / STATE_COLUMNS].spec.kind == .Distinct { continue }
@@ -1127,7 +1209,7 @@ priv fn read_saved(disk: Disk, f: Shape, v: Saved, nk: u64, pass: u64, passes: u
             let files: SpillFiles = SpillFiles.new(MAX_OPEN_SPILL / 4)
             let err: Option<Error> = .None
             for x in v.seen[s] {
-                if err is .Some(_) || !x.meets(pass, passes) { continue }
+                if err is .Some(_) || !x.meets(j.pass, j.passes) { continue }
                 let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk_with(disk, x.chunk, .None, false, mut files)
                 let (q, words) = match move got {
                     .Ok(pair) => pair
@@ -1136,9 +1218,9 @@ priv fn read_saved(disk: Disk, f: Shape, v: Saved, nk: u64, pass: u64, passes: u
                         continue
                     }
                 }
-                if x.of < passes {
+                if x.of < j.passes {
                     let of: Vec<u32> = class_cut().place(q, [if t.typ.is_bytes() { Names.Own(1) } else { Names.None } for t in q.cols], words, [])
-                    q = q.take_rows([i.to_u32() for i in 0..q.n if of[i].to_u64() * passes / CLASSES == pass])
+                    q = q.take_rows([i.to_u32() for i in 0..q.n if of[i].to_u64() * j.passes / CLASSES == j.pass])
                 }
                 if q.cols[1].typ.is_bytes() {
                     let t: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut own[nk + s], parquet.StrTable.new())
@@ -1334,8 +1416,9 @@ fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool) -> bool 
     }
     w.counted = weight
     // Empty tables take some room too, and a write should be worth its while however little there is.
-    // Collected rows go in pieces anyway, and the first ones have already taken all there is.
-    let most: u64 = if tight { p.room / 4 } else if p.sink is .Collect { p.room / 2 } else { p.room }
+    // Collected rows go in pieces anyway, and the first ones have already taken all there is. Groups by several sets of keys
+    // take as much again when they are written, see [[Unfolding]].
+    let most: u64 = if tight { p.room / 4 } else if p.sink is .Collect || p.sets_of.len() > 1 { p.room / 2 } else { p.room }
     // Each piece gets a stretch of its own, and what says where those are stays in memory. A hundred rows each would be too few.
     if p.cut is .Some(c) { if c.pieces() >= MANY_PIECES { most *= 2 } }
     mine > std.num.max(most, w.floor * 2)
@@ -1482,8 +1565,9 @@ priv fn read_chunk_with(disk: Disk, k: Chunk, want: Option<view Vec<bool>>, bare
     let out = Rows { n: k.n, cols: [] }
     let names: Vec<parquet.StrTable> = []
     let wanted: Vec<bool> = []
-    for c in 0..k.segs.len() {
-        out.cols.push(Col.new(k.segs[c].typ, 0))
+    let segs: Vec<Seg> = k.segs.all()
+    for c in 0..segs.len() {
+        out.cols.push(Col.new(segs[c].typ, 0))
         names.push(parquet.StrTable.new())
         wanted.push(if want is .Some(w) { c < w.len() && w[c] } else { true })
     }
@@ -1517,11 +1601,12 @@ priv fn read_all_at(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) 
 /// Reads the `wanted` columns of a stretch that have their bytes in place `part`, which is `from`.
 /// Reuses cached open fds and coalesces contiguous segment ranges into a single `read_at` syscall.
 priv fn read_part_with(disk: Disk, k: Chunk, part: u64, from: Added, wanted: Vec<bool>, mut out: Rows, mut names: Vec<parquet.StrTable>, mut files: SpillFiles) needs { std.sys.Fs } fails { Error } {
-    let mine: Vec<u64> = [c for c in 0..k.segs.len() if wanted[c] && k.segs[c].part == part]
+    let segs: Vec<Seg> = k.segs.all()
+    let mine: Vec<u64> = [c for c in 0..segs.len() if wanted[c] && segs[c].part == part]
     if mine.len() == 0 { return }
     if from.held is .Some(h) {
         for c in mine {
-            let s: Seg = k.segs[c]
+            let s: Seg = segs[c]
             let (col, t) = decode(s, k.n, disk.held.bytes[h][s.at..s.at + seg_bytes(s, k.n)])?
             out.cols[c] = move col
             names[c] = move t
@@ -1533,12 +1618,12 @@ priv fn read_part_with(disk: Disk, k: Chunk, part: u64, from: Added, wanted: Vec
     let err: Option<Error> = .None
     let j: u64 = 0
     while j < mine.len() && err is .None {
-        let first_s: Seg = k.segs[mine[j]]
+        let first_s: Seg = segs[mine[j]]
         let span_start: u64 = first_s.at
         let span_end: u64 = span_start + seg_bytes(first_s, k.n)
         let end: u64 = j + 1
         while end < mine.len() {
-            let next_s: Seg = k.segs[mine[end]]
+            let next_s: Seg = segs[mine[end]]
             let next_len: u64 = seg_bytes(next_s, k.n)
             if next_s.at == span_end {
                 span_end += next_len
@@ -1549,7 +1634,7 @@ priv fn read_part_with(disk: Disk, k: Chunk, part: u64, from: Added, wanted: Vec
         if span_len == 0 {
             for m in j..end {
                 let c: u64 = mine[m]
-                let (col, t) = decode(k.segs[c], k.n, [])?
+                let (col, t) = decode(segs[c], k.n, [])?
                 out.cols[c] = move col
                 names[c] = move t
             }
@@ -1565,7 +1650,7 @@ priv fn read_part_with(disk: Disk, k: Chunk, part: u64, from: Added, wanted: Vec
         let data: [u8] = buf.view_of()
         for m in j..end {
             let c: u64 = mine[m]
-            let s: Seg = k.segs[c]
+            let s: Seg = segs[c]
             let off: u64 = s.at - span_start
             let len: u64 = seg_bytes(s, k.n)
             let got: Result<(Col, parquet.StrTable), Error> = try decode(s, k.n, data[off..off + len])
@@ -1790,6 +1875,7 @@ pub fn Context.mark(cx: Context) -> Mark { Mark { stores: cx.stores.len(), table
 /// Forgets the pieces read since `m`.
 pub fn Context.drop_piece(mut cx: Context, m: Mark) {
     cx.stores.truncate(m.stores)
+    cx.grouped = [g for g in cx.grouped if g.0 < m.stores]
     cx.tables.truncate(m.tables)
     cx.dicts.truncate(m.dicts)
     while cx.nests.len() > 0 && cx.nests[cx.nests.len() - 1].dict >= m.dicts { let _ = cx.nests.try_pop() }
@@ -1925,7 +2011,7 @@ priv fn Context.write_stretches(cx: Context, r: Rows, names: Vec<Names>, from: u
     let i: u64 = from
     while i < to {
         let n: u64 = std.num.min(match rows { .Some(k) => k, .None => rows_at_once(r, names, [], cx.dicts, i, to - i) }, to - i)
-        out.push(Chunk { path: path.clone(), n: n, segs: [encode(r.cols[c], i, n, table_of([], cx.dicts, names[c]), mut place, mut bytes, true) for c in 0..r.cols.len()] })
+        out.push(Chunk { path: path.clone(), n: n, segs: Segs.of([encode(r.cols[c], i, n, table_of([], cx.dicts, names[c]), mut place, mut bytes, true) for c in 0..r.cols.len()]) })
         i += n
         if bytes.len() < CHUNK_TEXT || i == to { continue }
         save(cx.disk, path, std.mem.replace<Vec<u8>>(mut bytes, []))?
@@ -2109,6 +2195,7 @@ pub fn Context.keep_since(mut cx: Context, m: Mark, tables: Vec<u64>) -> Option<
     let all: Vec<Index> = std.mem.replace<Vec<Index>>(mut cx.indexes, [])
     for x in move all { if x.store < m.stores { cx.indexes.push(move x) } }
     cx.highs = [h for h in cx.highs if h.0 < m.stores]
+    cx.grouped = [g for g in cx.grouped if g.0 < m.stores]
     cx.numbered = [h for h in cx.numbered if h.0 < m.stores]
     .Some(move out)
 }
