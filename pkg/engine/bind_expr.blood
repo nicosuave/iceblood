@@ -301,6 +301,14 @@ priv fn type_named(mut b: Binder, t: sql.TypeName) -> exec.Type fails { exec.Err
         "double" | "float8" | "double precision" => .Double,
         "varchar" | "char" | "text" | "string" | "bpchar" | "nvarchar" => .Text,
         "date" => .Date,
+        "timestamp" | "datetime" if t.params.len() > 0 => match t.params[0] {
+            // As many digits of a second as asked for, or the next more that there is a type for.
+            0 => .TimestampS,
+            n if n <= 3 => .TimestampMs,
+            n if n <= 6 => .Timestamp,
+            n if n <= 9 => .TimestampNs,
+            _ => fail wrong("a TIMESTAMP has up to 9 digits after the second"),
+        },
         "timestamp" | "datetime" | "timestamp_us" | "timestamp without time zone" => .Timestamp,
         "timestamptz" | "timestamp with time zone" => .TimestampTz,
         "timestamp_ns" => .TimestampNs,
@@ -375,6 +383,7 @@ priv fn two_known(mut b: Binder, op: sql.BinaryOp, move x: exec.Ex, move y: exec
         .Mod => arithmetic(.Mod, move x, move y)?,
         .Concat if rich_part(b, x.typ) is .Some(_) || rich_part(b, y.typ) is .Some(_) => exec.Ex.call2(.Concat, .Text, cast_any(mut b, x, .Text)?, cast_any(mut b, y, .Text)?),
         .Concat if x.typ is .Nested(_) || y.typ is .Nested(_) => join_lists(mut b, x, y, false)?,
+        .Concat if x.typ == .Blob && y.typ is .Blob | .Null || x.typ == .Null && y.typ == .Blob => glued_bytes(mut b, cast_any(mut b, x, .Blob)?, cast_any(mut b, y, .Blob)?)?,
         .Concat => like_these(glued(cast_any(mut b, x, .Text)?, cast_any(mut b, y, .Text)?), [x.clone(), y.clone()])?,
     }
 }
@@ -461,6 +470,14 @@ priv fn literal(name: str, args: Vec<exec.Ex>, i: u64) -> str fails { exec.Error
     std.text.lower(args[i].s)
 }
 
+/// `x || y` of blobs. Put together as digits, as a text can't have every byte in it.
+priv fn glued_bytes(mut b: Binder, x: exec.Ex, y: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if x.op == .Null || y.op == .Null { return exec.Ex.null(.Blob) }
+    let digits: Vec<exec.Ex> = []
+    for e in [x.clone(), y.clone()] { digits.push(bind_called(mut b, sql.Call { name: "hex", args: [], at: 0 }, [e.clone()])?) }
+    bind_called(mut b, sql.Call { name: "unhex", args: [], at: 0 }, [glued(digits[0].clone(), digits[1].clone())])?
+}
+
 /// Binds an aggregate or a window call.
 priv fn bind_over_rows(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
     if c.over.len() > 0 { return bind_window(mut b, c)? }
@@ -482,10 +499,57 @@ priv fn grouping_bit(mut b: Binder, a: sql.Expr) -> exec.Ex fails { exec.Error }
     exec.Ex.col(id, .Int)
 }
 
+/// Aggregate `c` of a subquery, if all the columns that it reads are of one query around that: it is an aggregate of that query then,
+/// as `sum(t.i)` is in `SELECT (SELECT sum(t.i)) FROM t`.
+priv fn bind_outside(mut b: Binder, c: sql.Call) -> Option<exec.Ex> fails { exec.Error } {
+    let here: u64 = b.calls.len() - 1
+    if b.calls[here].scope is .None { return .None }
+    let read: Vec<sql.Expr> = c.args.clone()
+    read.append_cloned(c.filter)
+    for o in c.order { read.push(o.expr.clone()) }
+    let columns: Vec<u64> = []
+    // Bound to see what they read, and then forgotten.
+    let (waiting, params): (u64, u64) = (b.pending.len(), b.params.len())
+    b.calls.push(new_calls("an aggregate"))
+    let known: bool = true
+    for e in read { if (try bind_expr(mut b, e)).ok() is .Some(x) { columns.append_move(x.column_list()) } else { known = false } }
+    b.calls.truncate(here + 1)
+    let plain: bool = b.pending.len() == waiting && b.params.len() == params
+    b.pending.truncate(waiting)
+    b.params.truncate(params)
+    if !known || !plain || columns.len() == 0 { return .None }
+    let at: Option<u64> = .None
+    for i in 0..b.scopes.len() {
+        let k: u64 = b.scopes.len() - 1 - i
+        let n: u64 = 0
+        for id in columns { if b.scopes[k].columns.any(|s: ScopeColumn| -> bool { s.id == id }) { n += 1 } }
+        if n == 0 { continue }
+        if n < columns.len() { return .None }
+        at = .Some(k)
+        break
+    }
+    let .Some(level) = at else { return .None }
+    // Of this query. What binds a query on its own puts the scopes aside, so that one further out may have the same number.
+    if b.calls[here].scope == .Some(level) { return .None }
+    let from: Option<u64> = .None
+    for i in 0..here { if b.calls[i].scope == .Some(level) { from = .Some(i) } }
+    let .Some(calls) = from else { return .None }
+    if b.calls[calls].refuse.len() > 0 { return .None }
+    let inner_scopes: Vec<Scope> = b.scopes[level + 1..b.scopes.len()].to_vec()
+    let inner_calls: Vec<Calls> = b.calls[calls + 1..b.calls.len()].to_vec()
+    b.scopes.truncate(level + 1)
+    b.calls.truncate(calls + 1)
+    let x: Result<exec.Ex, exec.Error> = try bind_call(mut b, c)
+    b.scopes.append_move(move inner_scopes)
+    b.calls.append_move(move inner_calls)
+    .Some(x?)
+}
+
 priv fn bind_call(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
     if c.over.len() > 0 && c.over[0].pattern.len() > 0 || c.bare { return bind_over_rows(mut b, c)? }
     if c.named.len() > 0 && !takes_names(c.name) { fail at_error(c.at, "${c.name} takes no argument named ${c.named[0].0}") }
     if c.name == "~~~" && c.args.len() == 2 { return bind_expr(mut b, glob_match(c)?)? }
+    if b.calls.len() > 1 && c.over.len() == 0 && is_aggregate(c) { if bind_outside(mut b, c)? is .Some(x) { return x.clone() } }
     if statistic_named(c.name) is .Some(_) { return statistic_call(mut b, c)? }
     if mix_called(c.name) is .Some(m) { return bind_expr(mut b, mixed(c, m)?)? }
     if c.over.len() > 0 || gathers(c, b.calls[b.calls.len() - 1].ordered) || aggregate_named(c.name) is .Some(_) {
