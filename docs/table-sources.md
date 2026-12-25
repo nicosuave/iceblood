@@ -1,12 +1,12 @@
 # Writing a table source
 
-A table source adds a table format to the engine: it opens a table and lists its files. Planning, pruning, runtime join filters, request scheduling, delete handling, and execution are shared by all formats and need no change. Sources are written in Blood, compiled in, and called as a table function such as `read_listing('s3://bucket/table.json')`.
+A table source adds a table format to the engine: it opens a table and lists its files. Planning, pruning, runtime join filters, request scheduling, delete handling, and execution are shared by all formats and need no change. Sources are written in Blood and compiled in. Their tables are read with a table function such as `read_listing('s3://bucket/table.json')`, or by name after [`ATTACH`](#attach) of a table or of a directory of tables.
 
 The example is [pkg/listing](../pkg/listing/listing.blood), a complete format in about 100 lines of code: a JSON document that lists Parquet files with partition values, statistics, and deletes. Its tests are in [sources_tests.blood](../pkg/engine/sources_tests.blood), and its syntax is [described below](#the-read_listing-format).
 
 ## Quick start
 
-These steps add a format `mine`, which starts as a copy of the example. Install Blood and fetch the dependencies as in [Getting started](getting-started.md) first.
+These steps add a format `mine`, which starts as a copy of the example. Install Blood and fetch the dependencies as in [Getting started](getting-started.md) first. [Writing Blood](writing-blood.md) covers the language's pitfalls.
 
 **1. Copy the example**
 
@@ -33,6 +33,8 @@ perl -pi -e 's/name: "listing"/name: "mine"/' pkg/mine/package.blood
 | `source_called` | `"read_mine" => .Some(.Mine),` |
 | `open_kind` | `.Mine => [(t.clone(), .Mine(m.clone())) for (t, m) in mine.open(calls, pool)?],` |
 | `Source.list` | `.Mine(m) => m.list(t, want, pool)?,` |
+| `locate_in` | `.Mine => mine.locate(at, paths),` |
+| `browse_in` | `.Mine => mine.browse(at, schemas, pool)?,` |
 
 **4. Compile and run**
 
@@ -41,6 +43,7 @@ blood check                                        # types, effects, and exhaust
 blood build iceblood.main --release -o iceblood    # minutes the first time
 ./iceblood --no-init "SELECT * FROM read_mine('table.json')"
 ./iceblood --no-init "EXPLAIN ANALYZE SELECT count(*) FROM read_mine('table.json') WHERE id < 5"
+./iceblood --no-init "ATTACH 's3://bucket/tables' AS lake (TYPE mine); USE lake; SHOW TABLES"
 ```
 
 `EXPLAIN ANALYZE` shows how many files and row groups were pruned, and the requests and bytes read. For a table in S3, pass its URL; credentials come from the environment or a secret, see [Storage](storage.md).
@@ -83,7 +86,7 @@ The run with all shortcuts off answers from the data alone. If the two runs diff
 |---|---|---|
 | Format | `pkg/NAME`, depends on `tabular`, `objstore`, and `scan`, never on `engine` | Parsing the format's metadata, `open`, and `list` |
 | Contract | [pkg/scan/source.blood](../pkg/scan/source.blood) | `SourceCall`, `Demand`, and constructors for tables, files, and deletion vectors |
-| Registration | [pkg/engine/sources.blood](../pkg/engine/sources.blood) | A member of `Source` and of `SourceKind`, and one line each in `source_called`, `open_kind`, and `Source.list` |
+| Registration | [pkg/engine/sources.blood](../pkg/engine/sources.blood) | A member of `Source` and of `SourceKind`, and one line each in `source_called`, `open_kind`, `Source.list`, `locate_in`, and `browse_in` |
 
 Blood has neither trait objects nor stored closures with I/O, so sources are dispatched by a `match` over an enum. It runs once per table and phase, never per file, batch, or row.
 
@@ -99,7 +102,7 @@ pub fn MyTable.list(m: MyTable, t: tabular.Table, want: scan.Demand, pool: objst
 
 | Phase | Called | Returns |
 |---|---|---|
-| `open` | Before binding, once per statement with all calls of the format, so that their requests share round trips | The schema and partitioning of one pinned snapshot, and the source's own state |
+| `open` | Before binding, with all calls of the format that the engine knows at that point, so that their requests share round trips. Tables inside views and those read with `AT` are separate calls | The schema and partitioning of one pinned snapshot, and the source's own state |
 | `list` | After optimization, once per table, with the predicates and columns of all its scans | Every live data file, and the deletion vectors |
 
 - **Services**: Declare only the services in `needs` that the source uses, as Blood's linter reports unused ones. An `open` that scans Parquet needs `std.tasks.Tasks`: add it to `open_kind` and `open_sources` too.
@@ -115,9 +118,73 @@ The table model that all formats share is [pkg/tabular](../pkg/tabular/table.blo
 |---|---|
 | Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
 | Values and schemas | `tabular.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
-| Contract | `scan.SourceCall`, `Demand`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `Cell`, `ScanError` |
+| Contract | `scan.SourceCall`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `Cell`, `ScanError` |
 
 `pkg/iceberg`, which reads Iceberg's own metadata, isn't needed for another format.
+
+## ATTACH
+
+`TYPE x` is valid in `ATTACH` if the table function `read_x` exists. The place is one table, or a directory of tables:
+
+```sql
+ATTACH 's3://bucket/orders.json' AS orders (TYPE listing);
+SELECT count(*) FROM orders;
+
+ATTACH 's3://bucket/tables' AS lake (TYPE listing);
+SELECT * FROM lake.sales.orders AT (VERSION => 3);      -- if the source has the option version
+SHOW TABLES FROM lake.sales;
+```
+
+[Storage and catalogs](storage.md#other-table-formats) describes names and statements for users. The engine implements them for all formats, and turns each name into a `SourceCall`, so an attached table is planned like the same call of `read_x`, with the same requests. A source answers two questions:
+
+```blood
+pub fn locate(at: scan.SourceCall, paths: Vec<Vec<str>>) -> Vec<Option<scan.SourceCall>>
+
+pub fn browse(at: scan.SourceCall, schemas: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents>
+    needs { std.sys.Fs, objstore.Host } fails { scan.ScanError }
+```
+
+| Function | Called | Returns |
+|---|---|---|
+| `locate` | For every statement that names an attached table | The call that opens each table, or `.None` if it can't exist. `["sales", "orders"]` is table `orders` of schema `sales`; `[]` is the place itself. No requests: whether the table exists shows in `open`, see [Missing tables](#missing-tables) |
+| `browse` | For `SHOW`, `information_schema`, and other lists, and to tell whether a place is itself a table when that decides what a name means | The schemas and tables right in each schema. `[]` asks for the top-level schemas, or `alone: true` if the place is one table |
+
+### Directory layouts
+
+For a format whose tables are directories, both are one line. This one treats every directory that contains `_log/` as a table and any other as a schema:
+
+```blood
+pub fn locate(at: scan.SourceCall, paths: Vec<Vec<str>>) -> Vec<Option<scan.SourceCall>> { scan.locate_in_folder(at, paths) }
+
+pub fn browse(at: scan.SourceCall, schemas: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    scan.browse_folders(at, schemas, "_log", pool)?
+}
+```
+
+- **Schemas**: `lake.sales.orders` is `<place>/sales/orders`. Tables right in the place are in schema `main` (`scan.ROOT_SCHEMA`), so a top-level directory `main` can't be reached as a schema.
+- **Requests**: `browse_folders` lists each directory once, then looks for the marker in all its subdirectories concurrently, with one request each.
+- **Hidden names**: Names that start with `.` or `_` are left out of lists, but can be queried.
+- **Tables as files**: `locate_in_folder(at, paths, ".json")` appends an extension. `pkg/listing` does this.
+
+### Missing tables
+
+`open` fails with `scan.no_table(call.url)` if there is no table at the URL of a call. The engine reports it as `there is no table lake.sales.orders`. If the URL is a file, the error of `pool.read_all` for it does the same and can be passed on. If it is a directory, the source has to check: a directory that doesn't exist in an object store is an empty list, not an error. Any other error is reported as it is.
+
+### Options and versions
+
+Options of `ATTACH` other than `TYPE`, `READ_ONLY`, `READ_WRITE`, `DEFAULT_SCHEMA`, and `SECRET` are passed on in `SourceCall.options` of every table, with names in lowercase. `AT` arrives the same way, and replaces any version given in `ATTACH`:
+
+| SQL | Option |
+|---|---|
+| `AT (VERSION => 3)` | `("version", "3")` |
+| `AT (TIMESTAMP => ...)` | `("timestamp", "2026-01-31 12:00:00.123")`, in UTC |
+| `AT (BRANCH => 'dev')`, `AT (TAG => 'v1')` | `("branch", "dev")`, `("tag", "v1")` |
+
+`tabular.parse_text(text, .Timestamp)` gives the microseconds of `timestamp`. The version to read is the last one committed at or before it, as for Iceberg tables. `read_x(url, version => 3)` gives the same option. Since a source refuses options it doesn't know, a format without versions fails instead of returning the current one.
+
+### Catalog services
+
+`at.url` doesn't have to be a directory: a source can take it for the name of a catalog, list schemas and tables from its API in `browse`, and return calls in `locate` whose URL `open` resolves with the API. None of the current sources does this.
 
 ## Tables
 
@@ -181,6 +248,7 @@ The bytes are those of Iceberg's `deletion-vector-v1` blob: length (4 bytes, big
 | A range of each file | `pool.read_frozen_ranges(urls, ranges)` |
 | A directory | `pool.list(url)` for names, `pool.list_files(url)` for sizes too, `pool.list_tree(url)` with the directories inside it |
 | The end of a log | `pool.list(url, after)` or `pool.list_files(url, after)` for the names that sort after `after` |
+| The directories and files right in each of several directories | `pool.folders(dirs)`, paged; `pool.occupied(dirs)` tells only whether there is anything in them |
 | Files and directories of several tables at once | `pool.read_and_list(urls, dirs)`. A directory gives `.None` if it is local or takes more than one page of 1,000 names: list it with `pool.list` then |
 | Parquet metadata | `scan.read_rows(files, fields, pool)`, see below |
 
@@ -200,11 +268,29 @@ Pass every URL of a round trip in one call. Requests in one call run concurrentl
 - **Access**: `cell.field(i)`, `int()`, `text()`, and `is_null()`. A field of a null struct is null.
 - **Memory**: All rows are materialized. For metadata too large for that, or to push predicates down, call `scan.run` with a `Sink`, the scan that queries use.
 
+## Formats with a transaction log
+
+For a format that keeps checkpoints and a log of commits in a directory such as `_log/`, instead of one document:
+
+| Step | Phase | With |
+|---|---|---|
+| Find the last checkpoint and the commits after it | `open` | `pool.read_and_list` for the pointer to the checkpoint and the log directory of all calls in one round trip, `pool.list(dir, after)` for a long log |
+| Resolve `version` or `timestamp` | `open` | The names in the log directory, and commit times. Pin the version in the state |
+| No commits and no checkpoint | `open` | `scan.no_table(call.url)` |
+| Protocol and table features | `open` | A `ScanError.Table` with `tabular.Error.Unsupported` for each feature that changes how data is read and that the source doesn't implement |
+| Schema | `open` | [Iceberg's JSON](https://iceberg.apache.org/spec/#appendix-c-json-serialization) for `tabular.parse_fields`. Physical column names go into `aliases` |
+| Commits after the checkpoint | `open`, as they may change the schema | `pool.read_frozen`, all in one call. Keep the parsed actions in the state for `list` |
+| Checkpoints in Parquet, with all their parts | `list` | `scan.read_rows` with a schema of only the fields needed |
+| Replay | `list` | The last action wins for each pair of data file and deletion vector. Emit one entry per live file |
+| Partition values as text | `list` | `tabular.parse_text`, with `Null` for a missing or null value |
+| Statistics | `list` | `Demand.columns` and `Demand.allows` first, then [the rules above](#statistics) |
+| Deletion vectors without length and checksum, or in another text encoding than base64 | `list` | `tabular.framed_vector` on the decoded bytes, then `std.enc.base64_str` for `scan.inline_vector` |
+
 ## Guarantees
 
 | The engine | The source |
 |---|---|
-| Calls `open` once per statement and format, and `list` at most once per table and statement, after `open` | Pins one snapshot in `open`. `list` describes the same one |
+| Calls `open` for one or more tables at a time, and `list` at most once per table and statement, after `open` | Pins one snapshot in `open`. `list` describes the same one |
 | Returns every row of the listed files that no deletion vector has, exactly once | Lists each live file once, by the same URL that its deletion vectors name |
 | Treats data files, deletion vectors, and files read with `read_frozen` as immutable, and may cache them by URL | Never lists a URL whose content can change |
 | Applies all predicates to the rows again, however the source pruned | May list more than needed, but marks a file `unwanted` only if `Demand.allows` is false |
@@ -226,7 +312,8 @@ Iceberg tables implement the same two phases without the `Demand` and `Vec<Entry
 
 ## Current limitations
 
-- Sources are read-only, and are opened by table function, not by `ATTACH` or by directory.
+- Sources are read-only.
+- `locate` can't send requests, so a [catalog service](#catalog-services) has to be asked in `open`. Sources have no secrets of their own; storage secrets apply by `SCOPE`.
 - Opening isn't speculative: `open` runs again for each statement, although unchanged files can come from the cache.
 - Sources of one statement list their files one table after the other, before the Iceberg manifests are read.
 - Equality deletes and `_row_id` need Iceberg's sequence numbers and format version 3, which `source_table` doesn't set.

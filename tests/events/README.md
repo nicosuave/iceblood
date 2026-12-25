@@ -6,6 +6,8 @@ catalog. The tables are synthetic. Results: [docs/benchmarks/events.md](../../do
 - `make.py BUCKETS [SCALE]`: writes the tables. Requires 5 GB of disk and about 5 minutes.
 - `run.py NAME=ICEBLOOD..`: runs `queries/*.sql` cold, checks that results match, and reports latency, CPU time, peak RSS, requests and bytes.
   With two or more builds, exits with 1 if the last exceeds the first by more than 15% (`--limit`) in latency, CPU time or RSS.
+- `repeats.py ICEBLOOD [REPEATS]`: repeats each query in one session and reports the first run, later ones, and how long scans and groupings ran in
+  those. `STORE` is the address of `s3sim`, without TLS.
 
 ```sh
 python3 make.py s3root
