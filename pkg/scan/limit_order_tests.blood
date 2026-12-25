@@ -1,0 +1,142 @@
+/// Tests for K8 inverted-predicate full-match LIMIT scheduling and delete safety.
+namespace scan
+
+/// Builds a Parquet file with 20 row groups of 200 rows each:
+/// RGs 0..18 have uncertain bounds `[0, 1000]` where only 2 rows match `x >= 500` (at positions 0 and 199,
+/// or 0 rows match `x >= 500` except a boundary value `500` in one row so bounds overlap `[0, 500]`).
+/// RGs 18..20 have proven full-match bounds `[600, 999]` where 100% of rows match `x >= 500`.
+priv fn limit_order_file() -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "id", typ: .Long, required: true, initial: .Null, nested: [] },
+        tabular.Field { id: 2, name: "x", typ: .Long, required: false, initial: .Null, nested: [] },
+    ]
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let opt = pqwrite.Options { page_rows: 200 }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let n: u64 = 200
+    for g in 0..20u64 {
+        let ids: Vec<i64> = [(g * n + i).to_i64() for i in 0..n]
+        let xs: Vec<i64> = if g < 18 {
+            // Uncertain RG: min = 0, max = 500, only 1 row matches x >= 500 (at index 199).
+            [if i + 1 == n { 500i64 } else { (i % 100).to_i64() } for i in 0..n]
+        } else {
+            // Proven full-match RG: min = 600, max = 799, 100% of rows match x >= 500.
+            [(600 + i).to_i64() for i in 0..n]
+        }
+        let c0: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[0], pqwrite.Entries { rows: n, vals: move ids }, words, opt, mut sc)?
+        let c1: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[1], pqwrite.Entries { rows: n, vals: move xs }, words, opt, mut sc)?
+        let cols: Vec<pqwrite.Chunk> = []
+        cols.push(move c0)
+        cols.push(move c1)
+        f.add_group(s, n, cols, opt)
+    }
+    f.finish(s, opt)
+    f.take()
+}
+
+test "inverted-predicate LIMIT schedules proven full-match row groups first and drops uncertain ones" {
+    let bytes: Vec<u8> = limit_order_file()?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    let spec = ScanSpec {
+        columns: [Column { field_id: 1, name: "id", kind: .Int }, Column { field_id: 2, name: "x", kind: .Int }],
+        ranges: [IntRange { col: 1, lo: 500, hi: std.i64.MAX }],
+        brief: true,
+        limit_exact: 100,
+    }
+    let df = DataFile { url: "f.parquet", size: bytes.len() }
+    let at: objstore.ReadPlan = objstore.ReadPlan.identity(bytes.len())
+    let stats = ScanStats {}
+    let units: Vec<Unit> = plan_units(0, df, bytes.len(), meta, bytes, at, spec, KeySets {}, ScanOptions {}, mut stats)?
+    // Only RG 18 (200 proven full-match rows >= limit_exact 100) survives; 19 other RGs are dropped!
+    assert units.len() == 1
+    assert units[0].full_match
+    assert units[0].first == place_of(0, 18 * 200)
+    assert stats.groups_pruned == 19
+
+    // With limit_exact = 0 (e.g. residual post-scan filter), full-match RGs 18 & 19 come first and uncertain RGs stay behind.
+    let spec_res = ScanSpec { limit_exact: 0, ..spec.clone() }
+    let stats_res = ScanStats {}
+    let units_res: Vec<Unit> = plan_units(0, df, bytes.len(), meta, bytes, at, spec_res, KeySets {}, ScanOptions {}, mut stats_res)?
+    assert units_res.len() == 20
+    assert units_res[0].full_match && units_res[0].first == place_of(0, 18 * 200)
+    assert units_res[1].full_match && units_res[1].first == place_of(0, 19 * 200)
+    assert !units_res[2].full_match
+
+    // With --without limit-order, original order is preserved and 0 RGs are dropped.
+    let off: u64 = shortcut_bit("limit-order") ?? 0
+    let stats_off = ScanStats {}
+    let units_off: Vec<Unit> = plan_units(0, df, bytes.len(), meta, bytes, at, spec, KeySets {}, ScanOptions { off: off }, mut stats_off)?
+    assert units_off.len() == 20
+    assert units_off[0].first == place_of(0, 0)
+}
+
+test "active position deletes disqualify row groups from full-match LIMIT dropping so rows are never under-returned" {
+    let bytes: Vec<u8> = limit_order_file()?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    let spec = ScanSpec {
+        columns: [Column { field_id: 1, name: "id", kind: .Int }, Column { field_id: 2, name: "x", kind: .Int }],
+        ranges: [IntRange { col: 1, lo: 500, hi: std.i64.MAX }],
+        brief: true,
+        limit_exact: 250,
+    }
+    // Delete 180 rows from RG 18 so only 20 live rows remain there; RG 19 is clean (200 live rows).
+    // Total proven delete-free rows = 200 < 250, so uncertain RGs MUST NOT be dropped!
+    let del: Vec<u64> = [18 * 200 + i for i in 0..180u64]
+    let df = DataFile { url: "f.parquet", size: bytes.len(), deleted: bitmap.Roaring64.from_sorted(del) }
+    let at: objstore.ReadPlan = objstore.ReadPlan.identity(bytes.len())
+    let stats = ScanStats {}
+    let units: Vec<Unit> = plan_units(0, df, bytes.len(), meta, bytes, at, spec, KeySets {}, ScanOptions {}, mut stats)?
+    // RG 19 is still clean full_match and scheduled FIRST, RG 18 is NOT full_match, and NO uncertain RGs are dropped!
+    assert units.len() == 20
+    assert units[0].full_match && units[0].first == place_of(0, 19 * 200)
+    assert !units.any(|u: Unit| -> bool { u.first == place_of(0, 18 * 200) && u.full_match })
+}
+
+priv fn le_i64_bytes(v: i64) -> Vec<u8> { [((v >> (8 * k)) & 255).to_u8() for k in 0i64..8] }
+
+priv fn k8_entry(url: str, lo: i64, hi: i64, rows: u64) -> tabular.Entry {
+    tabular.Entry {
+        content: .Data, url: url.clone(), format: "parquet", spec_id: 0, partition: [], rows: rows, size: 1000, seq: 1,
+        bounds: [tabular.Bounds { field_id: 1, lo: .Some(le_i64_bytes(lo)), hi: .Some(le_i64_bytes(hi)), values: rows.to_i64(), nulls: 0 }],
+        equality_ids: [], referenced: .None, blob_at: 0, blob_len: 0,
+    }
+}
+
+test "file-level K8 orders full-match delete-free files first and respects position and equality deletes" {
+    let field = tabular.Field { id: 1, name: "x", typ: .Long, required: false, initial: .Null }
+    let t = tabular.Table { location: "/t", version: 2, fields: [move field], past: [], specs: [tabular.PartSpec { id: 0, fields: [] }], snapshot: .None, aliases: [] }
+    let data: Vec<tabular.Entry> = [
+        k8_entry("/t/uncertain.parquet", 0, 1000, 500),
+        k8_entry("/t/full_pos_del.parquet", 600, 900, 500),
+        k8_entry("/t/full_eq_del.parquet", 600, 900, 500),
+        k8_entry("/t/full_clean.parquet", 600, 900, 500),
+    ]
+    let files: Vec<DataFile> = [
+        DataFile { url: "/t/uncertain.parquet", size: 1000 },
+        DataFile { url: "/t/full_pos_del.parquet", size: 1000, deleted: bitmap.Roaring64.from_sorted([0]) },
+        DataFile { url: "/t/full_eq_del.parquet", size: 1000, keyed: [(0, 0)] },
+        DataFile { url: "/t/full_clean.parquet", size: 1000 },
+    ]
+    let spec = ScanSpec {
+        columns: [Column { field_id: 1, name: "x", kind: .Int }],
+        ranges: [IntRange { col: 0, lo: 500, hi: std.i64.MAX }],
+        brief: true,
+        limit_exact: 100,
+    }
+    let preds: Vec<tabular.Pred> = predicates(spec, t)
+    // Only full_clean has zero active position/equality deletes and 500 >= 100 -> drops the other 3 files!
+    let p: Plan = Plan.new(files.clone(), spec.clone(), ScanOptions {})
+    let dropped: u64 = order_limit_files(mut p, t, data, preds)
+    assert dropped == 3
+    assert p.files.len() == 1 && p.files[0].url == "/t/full_clean.parquet"
+
+    // If limit_exact = 600 (> 500 rows in full_clean), files with deletes do NOT count toward proven rows,
+    // so NO files are dropped (all 4 remain, with full_clean first!).
+    let spec2 = ScanSpec { limit_exact: 600, ..spec }
+    let p2: Plan = Plan.new(files, spec2, ScanOptions {})
+    let dropped2: u64 = order_limit_files(mut p2, t, data, preds)
+    assert dropped2 == 0
+    assert p2.files.len() == 4 && p2.files[0].url == "/t/full_clean.parquet"
+}

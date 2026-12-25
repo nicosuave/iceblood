@@ -76,8 +76,9 @@ pub fn Context.finish_rows(mut cx: Context, move given: Vec<Worker>) -> u64 need
     let out = Rows { n: 0, cols: [] }
     for w in ws { out.n += w.fed }
     let top: bool = p.sink is .Top
+    let ordered: bool = p.ordered is .Some(_) && p.keeps.len() == 0
     // Columns past the named ones are only there to sort by.
-    let width: u64 = if top { p.outs.len() } else { p.out_ids.len() }
+    let width: u64 = if top || ordered { p.outs.len() } else { p.out_ids.len() }
     let all: Vec<Vec<Col>> = []
     for w in mut ws { all.push(std.mem.replace<Vec<Col>>(mut w.cols, [])) }
     std.tasks.par_for_chunks_mut<Vec<Col>>(mut all.slice_mut(0, all.len()), 1, |k: u64, mut mine: [Vec<Col>]| {
@@ -95,6 +96,9 @@ pub fn Context.finish_rows(mut cx: Context, move given: Vec<Worker>) -> u64 need
         for c in 0..width { none.push(Col.new(p.meta[p.outs[c].to_u64()].typ, 0)) }
         all.push(move none)
     }
+    if ordered {
+        if p.ordered is .Some(ord) { return cx.finish_ordered(p, ord, move all, ws, width, out.n) }
+    }
     out.cols = concat(move all, width)
     if p.keeps.len() > 0 {
         let kept: Vec<Vec<Kept>> = []
@@ -110,6 +114,328 @@ pub fn Context.finish_rows(mut cx: Context, move given: Vec<Worker>) -> u64 need
         out = out.take_rows(order)
     }
     cx.add(move out, ids)
+}
+
+/// `len` rows from `start` on that worker `worker` kept of a batch, which began at row `row` of the row group ranked `rank`.
+@derive(Copy)
+priv struct RowSpan {
+    priv rank: u64,
+    priv row: u64,
+    priv worker: u32,
+    priv start: u64,
+    priv len: u64,
+}
+
+/// Sorts spans into the order of the rows in the files, or with `reverse` against it within each row group. Ranks are reversed already.
+priv fn sort_spans(mut spans: Vec<RowSpan>, reverse: bool) {
+    spans.sort_by(|a: RowSpan, b: RowSpan| -> std.Ordering { if a.rank != b.rank { a.rank.cmp(b.rank) } else if reverse { b.row.cmp(a.row) } else { a.row.cmp(b.row) } })
+}
+
+/// The `parts` of a column as one with the rows in the order of `spans`, each of which goes backwards with `reverse`. Empties the parts.
+@overflow(wrap)
+priv fn column_by(mut parts: Vec<Col>, spans: Vec<RowSpan>, total: u64, reverse: bool) -> Col {
+    let col = Col { typ: parts[0].typ, vals: Vec.filled<i64>(total, 0), dict: parts[0].dict }
+    let high: bool = false
+    for p in parts {
+        col.nulls = col.nulls || p.nulls
+        high = high || p.high.len() > 0
+    }
+    if high { col.high = Vec.filled<i64>(total, 0) }
+    if col.nulls { col.valid = Vec.filled<u64>((total + 63) / 64, 0) }
+    let at: u64 = 0
+    for x in spans {
+        let from: view Col = parts[x.worker.to_u64()]
+        let (a, z): (u64, u64) = (x.start, x.start + x.len)
+        put_run(mut col.vals, at, from.vals[a..z], reverse)
+        if high {
+            if from.high.len() > 0 { put_run(mut col.high, at, from.high[a..z], reverse) } else {
+                // Without second words, a value's own sign goes on in them.
+                for i in 0..x.len { col.high[at + i] = col.vals[at + i] >> 63 }
+            }
+        }
+        if from.nulls {
+            for i in 0..x.len {
+                let k: u64 = at + i
+                if bit(from.valid, if reverse { z - 1 - i } else { a + i }) { col.valid[k >> 6] = col.valid[k >> 6] | (1u64 << (k & 63)) }
+            }
+        } else if col.nulls { set_bits(mut col.valid, at, x.len) }
+        at += x.len
+    }
+    for p in mut parts { p.vals = [] }
+    col
+}
+
+@overflow(wrap)
+priv fn put_run(mut to: [i64], at: u64, xs: [i64], reverse: bool) requires at + xs.len() <= to.len() {
+    let n: u64 = xs.len()
+    if reverse { for i in 0..n { to[at + i] = xs[n - 1 - i] } } else { for i in 0..n { to[at + i] = xs[i] } }
+}
+
+/// Slices rows `[from..to)` from `r` in place.
+@overflow(wrap)
+priv fn slice_rows(r: Rows, from: u64, to: u64) -> Rows {
+    let n: u64 = if to > from { to - from } else { 0 }
+    let cols: Vec<Col> = []
+    for c in r.cols {
+        let out = Col {
+            typ: c.typ,
+            vals: if n > 0 { c.vals[from..to].to_vec() } else { [] },
+            high: if n > 0 && c.high.len() > 0 { c.high[from..to].to_vec() } else { [] },
+            nulls: c.nulls,
+            valid: if c.nulls { Vec.filled<u64>((n + 63) / 64, 0) } else { [] },
+            dict: c.dict,
+        }
+        if c.nulls {
+            for i in 0..n { if bit(c.valid, from + i) { out.valid[i >> 6] = out.valid[i >> 6] | (1u64 << (i & 63)) } }
+        }
+        cols.push(move out)
+    }
+    Rows { n: n, cols: move cols }
+}
+
+/// Compares row `a` in `ra` with row `b` in `rb` across `keys` at `ata`/`atb`.
+@inline
+priv fn compare_rows_at(ra: Rows, ata: Vec<u64>, a: u64, rb: Rows, atb: Vec<u64>, b: u64, keys: Vec<SortKey>, dicts: Vec<parquet.StrTable>) -> std.Ordering {
+    for k in 0..keys.len() {
+        let ca: view Col = ra.cols[ata[k]]
+        let cb: view Col = rb.cols[atb[k]]
+        let sk: view SortKey = keys[k]
+        let ha: bool = ca.has(a)
+        let hb: bool = cb.has(b)
+        if !ha || !hb {
+            if !ha && !hb { continue }
+            let first_null: bool = !ha
+            return if first_null == sk.nulls_first { .Less } else { .Greater }
+        }
+        let ord: std.Ordering = if ca.typ.is_bytes() {
+            let va: i64 = ca.vals[a]
+            let vb: i64 = cb.vals[b]
+            if ca.dict == cb.dict && va == vb { .Equal } else { parquet.compare_texts(dicts[ca.dict].at(va.to_u64()), dicts[cb.dict].at(vb.to_u64())) }
+        } else if ca.typ == .Double {
+            compare_reals(ca.vals[a], cb.vals[b])
+        } else if ca.high.len() > 0 || cb.high.len() > 0 {
+            let ah: i64 = if ca.high.len() > 0 { ca.high[a] } else { ca.vals[a] >> 63 }
+            let bh: i64 = if cb.high.len() > 0 { cb.high[b] } else { cb.vals[b] >> 63 }
+            let hc: std.Ordering = ah.cmp(bh)
+            if hc != .Equal { hc } else { ca.vals[a].to_u64().cmp(cb.vals[b].to_u64()) }
+        } else {
+            ca.vals[a].cmp(cb.vals[b])
+        }
+        if ord != .Equal {
+            return if sk.descending { if ord == .Less { .Greater } else { .Less } } else { ord }
+        }
+    }
+    .Equal
+}
+
+/// Linear O(N) runtime monotonicity and NaN check for sort elimination (L5/Y4).
+priv fn rows_are_sorted(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, dicts: Vec<parquet.StrTable>) -> bool {
+    let n: u64 = r.n
+    if keys.len() == 0 { return true }
+    // Fast path for single non-null 64-bit integer/date/timestamp/decimal sort key.
+    if keys.len() == 1 {
+        let c: view Col = r.cols[at[0]]
+        if !c.nulls && !c.typ.is_bytes() && c.typ != .Double && c.high.len() == 0 {
+            if n <= 1 { return true }
+            let xs: [i64] = c.vals
+            if keys[0].descending {
+                for i in 1..n { if xs[i - 1] < xs[i] { return false } }
+            } else {
+                for i in 1..n { if xs[i - 1] > xs[i] { return false } }
+            }
+            return true
+        }
+    }
+    // Reject any NaN in Float/Double sort keys regardless of row count.
+    for k in 0..keys.len() {
+        let c: view Col = r.cols[at[k]]
+        if c.typ == .Double {
+            for i in 0..n {
+                if c.has(i) {
+                    let x: f64 = real(c.vals[i])
+                    if x != x { return false }
+                }
+            }
+        }
+    }
+    if n <= 1 { return true }
+    for i in 1..n {
+        if compare_rows_at(r, at, i - 1, r, at, i, keys, dicts) == .Greater { return false }
+    }
+    true
+}
+
+/// Assembles worker outputs in `unit_rank` order (reversing each span when `ord.reverse`), verifies monotonicity,
+/// and either emits directly or falls back to in-place sort (when `ord.complete`) / sets `ordered_failed`.
+priv fn Context.finish_ordered(mut cx: Context, p: Prog, ord: OrderedEmit, move all: Vec<Vec<Col>>, ws: Vec<Worker>, width: u64, total: u64) -> u64 needs { std.tasks.Tasks } {
+    cx.ordered_failed = false
+    let ids: Vec<u64> = p.out_ids.clone()
+    let parts: Vec<Vec<Col>> = move all
+    let spans: Vec<RowSpan> = []
+    let spanned: u64 = 0
+    for k in 0..ws.len() {
+        for x in ws[k].spans {
+            let own: RowSpan = x
+            own.worker = k.to_u32()
+            spans.push(own)
+            spanned += x.len
+        }
+    }
+    sort_spans(mut spans, ord.reverse)
+    let cols: Vec<Vec<Col>> = []
+    for c in 0..width {
+        let pieces: Vec<Col> = []
+        for q in mut parts { pieces.push(std.mem.replace<Col>(mut q[c], Col.new(q[c].typ, 0))) }
+        cols.push(move pieces)
+    }
+    let out = Rows { n: total, cols: [] }
+    if total == 0 || spanned != total {
+        out.cols = [Col.new(p.meta[p.outs[c].to_u64()].typ, cols[c][0].dict) for c in 0..width]
+        if spanned != total {
+            // Reassemble unsorted and let monotonicity/fallback path handle it safely.
+            out.cols = [column_of(mut cols[c], true) for c in 0..width]
+            out.n = if out.cols.len() > 0 { out.cols[0].vals.len() } else { total }
+        }
+    } else {
+        let back: bool = ord.reverse
+        std.tasks.par_for_chunks_mut<Vec<Col>>(mut cols.slice_mut(0, width), 1, |_c: u64, mut some: [Vec<Col>]| {
+            let whole: Col = column_by(mut some[0], spans, total, back)
+            some[0] = [move whole]
+        })
+        for c in mut cols { if c.try_pop() is .Some(x) { out.cols.push(move x) } }
+    }
+    let sorted: bool = spanned == total && rows_are_sorted(out, p.order, p.order_at, cx.dicts)
+    if sorted {
+        while out.cols.len() > ids.len() { let _ = out.cols.try_pop() }
+        if ord.limit is .Some(_) || ord.offset > 0 {
+            let from: u64 = std.num.min(ord.offset, out.n)
+            let to: u64 = if ord.limit is .Some(l) { std.num.min(std.u64.saturating_add(ord.offset, l), out.n) } else { out.n }
+            out = slice_rows(out, from, to)
+        }
+        return cx.add(move out, ids)
+    }
+    if ord.complete {
+        let order: Vec<u32> = if ord.limit is .Some(lim) {
+            cut(sort_wide(out, p.order, p.order_at, cx.dicts, dict_names(out, p.order_at), cx.workers), lim, ord.offset)
+        } else {
+            let whole: Vec<u32> = sort_wide(out, p.order, p.order_at, cx.dicts, dict_names(out, p.order_at), cx.workers)
+            if ord.offset > 0 { cut(whole, std.u64.MAX, ord.offset) } else { whole }
+        }
+        while out.cols.len() > ids.len() { let _ = out.cols.try_pop() }
+        out = out.take_wide(order)
+        return cx.add(move out, ids)
+    }
+    cx.ordered_failed = true
+    cx.add(Rows { n: 0, cols: [Col.new(p.meta[p.outs[c].to_u64()].typ, 0) for c in 0..ids.len()] }, ids)
+}
+
+/// Verifies that the last row of `prev` is `<=` the first row of `next` under `keys`.
+pub fn Context.boundary_ordered(cx: Context, prev: u64, next: u64, keys: Vec<SortKey>) -> bool {
+    let ra: view Rows = cx.stores[cx.tables[prev].store]
+    let rb: view Rows = cx.stores[cx.tables[next].store]
+    if ra.n == 0 || rb.n == 0 { return true }
+    let (ata, atb): (Vec<u64>, Vec<u64>) = ([], [])
+    for k in keys {
+        let .Some(pa) = cx.place(prev, k.id) else { return false }
+        let .Some(pb) = cx.place(next, k.id) else { return false }
+        ata.push(pa)
+        atb.push(pb)
+    }
+    compare_rows_at(ra, ata, ra.n - 1, rb, atb, 0, keys, cx.dicts) != .Greater
+}
+
+/// Concatenates already-sorted chunks in order, slicing `[offset..offset+limit)` and projecting `ids`.
+@overflow(wrap)
+pub fn Context.concat_ordered(mut cx: Context, tables: Vec<u64>, ids: Vec<u64>, offset: u64, limit: Option<u64>) -> u64 {
+    if tables.len() == 0 { return cx.add(Rows { n: 0, cols: [] }, []) }
+    if tables.len() == 1 {
+        let t: u64 = tables[0]
+        let r: view Rows = cx.stores[cx.tables[t].store]
+        let from: u64 = std.num.min(offset, r.n)
+        let to: u64 = if limit is .Some(l) { std.num.min(std.u64.saturating_add(offset, l), r.n) } else { r.n }
+        let n: u64 = if to > from { to - from } else { 0 }
+        let cols: Vec<Col> = []
+        for id in ids {
+            let p: u64 = cx.place(t, id) ?? 0
+            let c: view Col = r.cols[p]
+            let out = Col {
+                typ: c.typ,
+                vals: if n > 0 { c.vals[from..to].to_vec() } else { [] },
+                high: if n > 0 && c.high.len() > 0 { c.high[from..to].to_vec() } else { [] },
+                nulls: c.nulls,
+                valid: if c.nulls { Vec.filled<u64>((n + 63) / 64, 0) } else { [] },
+                dict: c.dict,
+            }
+            if c.nulls {
+                for i in 0..n { if bit(c.valid, from + i) { out.valid[i >> 6] = out.valid[i >> 6] | (1u64 << (i & 63)) } }
+            }
+            cols.push(move out)
+        }
+        return cx.add(Rows { n: n, cols: move cols }, ids)
+    }
+    let total: u64 = 0
+    for t in tables { total += cx.rows(t) }
+    let from: u64 = std.num.min(offset, total)
+    let to: u64 = if limit is .Some(l) { std.num.min(std.u64.saturating_add(offset, l), total) } else { total }
+    let want: u64 = if to > from { to - from } else { 0 }
+    let cols: Vec<Col> = []
+    for id in ids {
+        let p0: u64 = cx.place(tables[0], id) ?? 0
+        let typ: Type = cx.stores[cx.tables[tables[0]].store].cols[p0].typ
+        let dict: u64 = 0
+        let remaps: Vec<Vec<i64>> = []
+        if typ.is_bytes() {
+            let united = parquet.StrTable.new()
+            for t in tables {
+                let pt: u64 = cx.place(t, id) ?? 0
+                let d: u64 = cx.stores[cx.tables[t].store].cols[pt].dict
+                let src_d: view parquet.StrTable = cx.dicts[d]
+                let map: Vec<i64> = Vec.filled<i64>(src_d.len(), 0)
+                for s in 0..src_d.len() { map[s] = united.keep(src_d.at(s)).to_i64() }
+                remaps.push(move map)
+            }
+            dict = cx.add_dict(move united)
+        }
+        let nulls: bool = false
+        let high: bool = false
+        for t in tables {
+            let c: view Col = cx.stores[cx.tables[t].store].cols[cx.place(t, id) ?? 0]
+            if c.nulls { nulls = true }
+            if c.high.len() > 0 { high = true }
+        }
+        let out = Col {
+            typ: typ,
+            vals: Vec.filled<i64>(want, 0),
+            high: if high { Vec.filled<i64>(want, 0) } else { [] },
+            nulls: nulls,
+            valid: if nulls { Vec.filled<u64>((want + 63) / 64, 0) } else { [] },
+            dict: dict,
+        }
+        let pos: u64 = 0
+        let dst: u64 = 0
+        for ti in 0..tables.len() {
+            let t: u64 = tables[ti]
+            let r: view Rows = cx.stores[cx.tables[t].store]
+            let end_pos: u64 = pos + r.n
+            if end_pos > from && pos < to {
+                let s0: u64 = if from > pos { from - pos } else { 0 }
+                let s1: u64 = std.num.min(to - pos, r.n)
+                let pt: u64 = cx.place(t, id) ?? 0
+                let src: view Col = r.cols[pt]
+                for i in s0..s1 {
+                    let v: i64 = src.vals[i]
+                    if typ.is_bytes() && src.has(i) && v >= 0 && v.to_u64() < remaps[ti].len() { v = remaps[ti][v.to_u64()] }
+                    out.vals[dst] = v
+                    if high { out.high[dst] = if src.high.len() > 0 { src.high[i] } else { src.vals[i] >> 63 } }
+                    if nulls && src.has(i) { out.valid[dst >> 6] = out.valid[dst >> 6] | (1u64 << (dst & 63)) }
+                    dst += 1
+                }
+            }
+            pos = end_pos
+        }
+        cols.push(move out)
+    }
+    cx.add(Rows { n: want, cols: move cols }, ids)
 }
 
 /// Rows `at`, in that order.

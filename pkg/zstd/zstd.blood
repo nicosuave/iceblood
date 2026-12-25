@@ -1,0 +1,223 @@
+/// Decompression of Zstandard frames (RFC 8878) into a buffer of known size, for pages of columnar files. Adapted from Blood's
+/// `std.compress.zstd`, without dictionaries, streams and growing output.
+///
+/// It differs in how it runs sequences. Columns of numbers mostly have matches of a few bytes, one for each value, and two costs
+/// dominate there: a branch on whether an offset repeats, which is mispredicted for half of them, and a load that waits for the
+/// stores it overlaps where values repeat at a distance of 8 bytes. The first is computed without a branch, the second keeps the
+/// last 8 bytes in a register.
+namespace zstd
+
+/// Tables and literals, reused from frame to frame.
+pub struct Room {
+    priv huff: Huff,
+    priv ll: SeqTableMeta,
+    priv of: SeqTableMeta,
+    priv ml: SeqTableMeta,
+    priv rows: buf<u64>,
+    priv lits: buf<u8>,
+}
+
+pub fn Room.new() -> Room {
+    Room {
+        huff: Huff { log: 0, rows: std.buf.new<u16>() }, ll: seq_meta_new(), of: seq_meta_new(), ml: seq_meta_new(),
+        rows: std.buf.new<u64>(), lits: std.buf.new<u8>(),
+    }
+}
+
+/// Decompresses all frames of `input` to the start of `out`, and returns how many bytes they had.
+pub fn decompress(input: [u8], mut room: Room, mut out: [u8]) -> u64 fails { Error } {
+    if input.len() == 0 { fail .Truncated }
+    let (at, n): (u64, u64) = (0, 0)
+    while at < input.len() {
+        let magic: u64 = take(input, mut at, 4)?
+        if magic >= SKIPPABLE_MAGIC_MIN && magic <= SKIPPABLE_MAGIC_MAX {
+            let size: u64 = take(input, mut at, 4)?
+            if size > input.len() - at { fail .Truncated }
+            at += size
+            continue
+        }
+        if magic != FRAME_MAGIC { fail .BadMagic }
+        n += decode_frame(input, mut at, mut room, mut out[n..])?
+    }
+    n
+}
+
+priv fn decode_frame(input: [u8], mut at: u64, mut room: Room, mut out: [u8]) -> u64 fails { Error } {
+    let h: FrameHeader = parse_frame_header_raw(input, mut at)?
+    if !h.single && h.window > MAX_DECODE_WINDOW { fail .Corrupt }
+    if h.has_size && h.content_size > out.len() { fail .OutputTooLarge }
+    if h.dict_id != 0 { fail .UnsupportedDict }
+    let most: u64 = if h.has_size { h.content_size } else { out.len() }
+    room.huff.log = 0
+    room.huff.has_rows2 = false
+    room.ll = seq_meta_new()
+    room.of = seq_meta_new()
+    room.ml = seq_meta_new()
+    let st = Run { i: 0, ls: 0, os: 0, ms: 0, ptr: 0, bc: 0, cursor: 0, pos: 0, r0: 1, r1: 4, r2: 8 }
+    loop {
+        // Three bytes: whether it is the last block, its kind and its size.
+        let word: u64 = take(input, mut at, 3)?
+        let size: u64 = word >> 3
+        if size > h.block_limit { fail .Corrupt }
+        let kind: u64 = (word >> 1) & 3
+        let wire: u64 = if kind == 1 { 1 } else { size }
+        if wire > input.len() - at { fail .Truncated }
+        let body: [u8] = input[at..at + wire]
+        at += wire
+        match kind {
+            0 | 1 => {
+                if size > most - st.pos {
+                    if h.has_size { fail .Corrupt }
+                    fail .OutputTooLarge
+                }
+                if kind == 0 { let _ = std.slice.copy_bytes(mut out[st.pos..st.pos + size], body) } else { std.slice.fill<u8>(mut out[st.pos..st.pos + size], body[0]) }
+                st.pos += size
+            }
+            2 => { decode_block(body, h, most, mut room, mut st, mut out)? }
+            _ => fail .Corrupt,
+        }
+        if word & 1 != 0 { break }
+    }
+    if h.has_size && st.pos != h.content_size { fail .Corrupt }
+    if h.has_ck && take(input, mut at, 4)? != std.hash.xxh64(out[0..st.pos], 0) & 0xffff_ffff { fail .ChecksumMismatch }
+    st.pos
+}
+
+/// Decodes a compressed block to `st.pos` of `out`, which may have `most` bytes in all.
+priv fn decode_block(input: [u8], h: FrameHeader, most: u64, mut room: Room, mut st: Run, mut out: [u8]) fails { Error } {
+    let end: u64 = st.pos + std.num.min(h.block_limit, most - st.pos)
+    let at: u64 = 0
+    let span: LitSpan = literals(input, mut at, h.block_limit, end - st.pos, mut room.huff, mut room.lits)?
+    let first: u64 = take(input, mut at, 1)?
+    let count: u64 = first
+    if first >= 128 && first < 255 {
+        count = ((first - 128) << 8) + take(input, mut at, 1)?
+        if count == 0 { fail .Corrupt }
+    }
+    if first == 255 { count = take(input, mut at, 2)? + 0x7f00 }
+    if count > 0 {
+        let modes: u64 = take(input, mut at, 1)?
+        if modes & 3 != 0 { fail .Corrupt }
+        sequence_table(input, mut at, modes >> 6, 0, mut room.ll, mut room.rows)?
+        sequence_table(input, mut at, (modes >> 4) & 3, 1, mut room.of, mut room.rows)?
+        sequence_table(input, mut at, (modes >> 2) & 3, 2, mut room.ml, mut room.rows)?
+        if room.rows.len() < SEQ_TABLES_LEN { fail .Corrupt }
+    } else if at != input.len() { fail .Corrupt }
+    // Raw literals stay where they are if enough bytes follow for wide loads.
+    let from: u64 = if span.is_raw && span.start + span.len + 32 <= input.len() { span.start } else { 0 }
+    if span.is_raw && from == 0 {
+        ensure_lits(mut room.lits, span.len)
+        if span.len > 0 { room.lits.copy_from_slice(0, input, span.start, span.len) }
+    } else if !span.is_raw { ensure_lits(mut room.lits, span.len) }
+    let lits: [u8] = if from > 0 { input[from..from + span.len + 32] } else { room.lits.slice_u8(0, span.len + 32) }
+    st.i = 0
+    st.cursor = 0
+    if count > 0 {
+        run_sequences(input[at..], lits, span.len, room.rows.slice(0, SEQ_TABLES_LEN), count, end, h.window, (room.ll.log, room.of.log, room.ml.log), mut st, mut out)?
+    }
+    let rest: u64 = span.len - st.cursor
+    if rest > end - st.pos { fail .Corrupt }
+    copy_literals(lits, st.cursor, rest, mut out, st.pos)
+    st.pos += rest
+}
+
+priv fn take(input: [u8], mut at: u64, count: u64) -> u64 fails { Error } {
+    if count > 8 || at > input.len || count > input.len - at { fail Error.Truncated }
+    let value: u64 = if count == 8 { std.bytes.load_u64_le(input, at) }
+        else if count == 4 { std.bytes.load_u32_le(input, at).to_u64() }
+        else if count == 1 { input[at].to_u64() }
+        else {
+            let v: u64 = 0
+            for i in 0..count { v = v | (input[at + i].to_u64() << (i * 8)) }
+            v
+        }
+    at = at + count
+    value
+}
+
+/// Why a frame was refused; `std.text.show` writes the variant (e.g. `Error.Corrupt`).
+@derive(Eq, Show, Copy)
+pub enum Error { BadMagic, Corrupt, OutputTooLarge, UnsupportedDict, DictMismatch, WindowTooLarge, ChecksumMismatch, Truncated }
+
+/// RFC 8878 §3.1.1 standard frame magic number (little-endian).
+priv const FRAME_MAGIC: u64 = 0xfd2f_b528
+
+/// Lowest RFC 8878 §3.1.2 skippable-frame magic number (inclusive).
+priv const SKIPPABLE_MAGIC_MIN: u64 = 0x184d_2a50
+
+/// Highest RFC 8878 §3.1.2 skippable-frame magic number (inclusive).
+priv const SKIPPABLE_MAGIC_MAX: u64 = 0x184d_2a5f
+
+/// Maximum RFC 8878 uncompressed or compressed block size (128 KiB).
+priv const BLOCK_MAX: u64 = 131_072
+
+/// Smallest RFC 8878 window exponent (1 KiB).
+priv const MIN_WINDOW_LOG: u64 = 10
+
+/// Largest accepted RFC 8878 window exponent (matches `zstd`'s `ZSTD_WINDOWLOG_MAX`).
+priv const MAX_DECODE_WINDOW_LOG: u64 = 31
+
+/// Largest accepted non-single-segment decoded window size (2 GiB, `1 << MAX_DECODE_WINDOW_LOG`).
+priv const MAX_DECODE_WINDOW: u64 = 2_147_483_648
+
+/// Frame header fields RFC 8878 makes available before any block is read.
+@derive(Copy)
+priv struct FrameHeader {
+    priv window: u64
+    priv content_size: u64
+    priv has_ck: bool
+    priv has_size: bool
+    priv single: bool
+    priv block_limit: u64
+    priv dict_id: u32
+}
+
+/// Parses a frame header starting at its descriptor byte `at` (advancing it), rejecting reserved
+/// bits and `Window_Log > MAX_DECODE_WINDOW_LOG` while leaving the 2 GiB [[MAX_DECODE_WINDOW]] cap
+/// and `remaining_out` check to the caller.
+priv fn parse_frame_header_raw(input: [u8], mut at: u64) -> FrameHeader fails { Error } {
+    let descriptor: u64 = take(input, mut at, 1)?
+    if (descriptor & 8u64) != 0u64 { fail Error.Corrupt }
+    let single: bool = (descriptor & 32u64) != 0u64
+    let size_flag: u64 = descriptor >> 6u64
+    let window: u64 = 0u64
+    if !single {
+        let wd: u64 = take(input, mut at, 1)?
+        let window_log: u64 = MIN_WINDOW_LOG + (wd >> 3u64)
+        // RFC 8878 lets the five-bit exponent name a window log up to 41, but no decoder allocates
+        // one: `zstd` refuses anything above `ZSTD_WINDOWLOG_MAX` (31), and `rg -z` refuses it the
+        // same way. Reject it at the header, before any window state exists.
+        if window_log > MAX_DECODE_WINDOW_LOG { fail Error.Corrupt }
+        let base: u64 = 1u64 << window_log
+        window = base + (base >> 3u64) * (wd & 7u64)
+    }
+    let dict_id: u32 = take(input, mut at, frame_dict_bytes(descriptor))?.to_u32()
+    let size_bytes: u64 = frame_size_bytes(descriptor, single)
+    let content_size: u64 = take(input, mut at, size_bytes)?
+    if size_flag == 1u64 { content_size = content_size + 256u64 }
+    if single { window = content_size }
+    FrameHeader {
+        window: window,
+        content_size: content_size,
+        has_ck: (descriptor & 4u64) != 0u64,
+        has_size: size_bytes != 0u64,
+        single: single,
+        block_limit: min_u64(window, BLOCK_MAX),
+        dict_id: dict_id,
+    }
+}
+
+@inline
+priv fn frame_dict_bytes(desc: u64) -> u64 {
+    let flag: u64 = desc & 3u64
+    if flag == 3u64 { 4u64 } else { flag }
+}
+
+@inline
+priv fn frame_size_bytes(desc: u64, single: bool) -> u64 {
+    let flag: u64 = desc >> 6u64
+    if flag == 0u64 { if single { 1u64 } else { 0u64 } } else { 1u64 << flag }
+}
+
+@inline
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

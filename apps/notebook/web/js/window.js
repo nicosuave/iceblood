@@ -1,0 +1,292 @@
+// The notebook's page: draws what the window presents on a canvas, passes it events, and carries messages between it and the
+// engine in engine.js.
+import { Canvas } from './canvas.js'
+import { FILES } from './host.js'
+
+const canvas = document.querySelector('canvas')
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+const mac = /Mac|iPhone|iPad/.test(navigator.platform)
+let api = null
+let page = 0n
+let zoom = 1
+
+const load = async (path, as) => {
+  const r = await fetch(new URL(path, import.meta.url))
+  if (!r.ok) throw new Error(`${path}: ${r.status} ${r.statusText}`)
+  return r[as]()
+}
+const now = () => BigInt(Math.round(performance.now() * 1e6))
+const bytesAt = (at, n) => new Uint8Array(api.memory.buffer, at >>> 0, n >>> 0)
+
+// Calls `body` with a copy of `bytes` in the module's memory.
+function lend(bytes, body) {
+  const at = api.blood_alloc(bytes.length + 1, 16) >>> 0
+  bytesAt(at, bytes.length).set(bytes)
+  const r = body(at, bytes.length)
+  api.blood_free(at, bytes.length + 1)
+  return r
+}
+
+// The engine. One that is to stop, or that stopped by itself, is replaced by a new one, as a query can't be interrupted.
+const engine = {
+  setup: [],
+  files: [],
+  worker: null,
+  waiting: [],
+  ready: false,
+  tried: 0,
+  since: 0,
+
+  start() {
+    this.ready = false
+    const w = (this.worker = new Worker(new URL('./engine.js', import.meta.url), { type: 'module' }))
+    w.onmessage = ({ data }) => {
+      if (w !== this.worker) return
+      if (data.said) {
+        if (!this.ready) for (const file of this.files.slice(this.sent)) w.postMessage({ op: 'add', file })
+        this.ready = true
+        for (const json of this.waiting.splice(0)) w.postMessage({ op: 'ask', json })
+        lend(data.said, (at, n) => api.notebook_hear(page, at, n, now()))
+        if (!data.said.length) return
+        this.tried = 0
+        draw.soon()
+      } else if (data.opening) this.wrong(data.failed)
+      else this.replace()
+    }
+    w.onerror = (e) => this.wrong(e.message ?? 'the worker could not start')
+    this.sent = this.files.length
+    w.postMessage({ op: 'open', setup: this.setup, files: this.files })
+  },
+
+  // Answers for the engine, as one that is stopped can't.
+  stop(id) {
+    const said = encoder.encode(JSON.stringify({ Failed: { id, line: 0, column: 0, what: 'interrupted', us: Math.round((performance.now() - this.since) * 1000) } }))
+    const message = new Uint8Array([...encoder.encode(`${said.length} 0\n`), ...said])
+    lend(message, (at, n) => api.notebook_hear(page, at, n, now()))
+    this.replace()
+  },
+
+  replace() {
+    this.worker.terminate()
+    this.waiting = []
+    api.notebook_died(page)
+    if (++this.tried > 3) return this.wrong('it stops again and again')
+    this.start()
+    draw.soon()
+  },
+
+  wrong(what) {
+    console.error(what)
+    lend(encoder.encode(`The engine can't start: ${what}`), (at, n) => api.notebook_wrong(page, at, n))
+    draw.soon()
+  },
+
+  // Makes a file readable for the engine, and returns the URL that it reads it at.
+  add(blob) {
+    let name = blob.name
+    for (let i = 2; this.files.some(([n]) => n === name); i++) name = blob.name.replace(/(\.|$)/, `_${i}$1`)
+    this.files.push([name, blob])
+    if (this.ready) this.worker.postMessage({ op: 'add', file: [name, blob] })
+    return FILES + encodeURIComponent(name)
+  },
+
+  ask(json) {
+    // The window may ask in the middle of a call into it, which has to be over before it hears more.
+    if (json.startsWith('{"Run"')) this.since = performance.now()
+    if (json.startsWith('{"Stop"')) queueMicrotask(() => this.stop(JSON.parse(json).Stop.id))
+    else if (this.ready) this.worker.postMessage({ op: 'ask', json })
+    else this.waiting.push(json)
+  },
+}
+
+const surface = new Canvas(canvas, () => api.memory.buffer)
+
+const draw = {
+  queued: false,
+  timer: 0,
+  times: [],
+  soon() {
+    if (this.queued) return
+    this.queued = true
+    requestAnimationFrame(() => this.now())
+  },
+  now() {
+    this.queued = false
+    clearTimeout(this.timer)
+    const from = performance.now()
+    const wall = Date.now() / 1000 - new Date().getTimezoneOffset() * 60
+    const next = api.notebook_frame(page, now(), wall)
+    this.times.push(performance.now() - from)
+    if (this.times.length > 1000) this.times.shift()
+    if (document.body.style.background !== surface.ground) document.body.style.background = surface.ground
+    const z = api.notebook_zoom(page) / 1000
+    if (z !== zoom) fit(z)
+    if (next & 1) this.soon()
+    else if (next & 2) this.timer = setTimeout(() => this.soon(), 100)
+  },
+}
+
+function fit(z = zoom) {
+  zoom = z
+  surface.fit(zoom)
+  const [w, h] = [surface.width, surface.height]
+  send(2, 0, w * 16, h * 16)
+  api.notebook_resize(page, w, h)
+  draw.soon()
+}
+
+function send(kind, mods, a, b) {
+  api.notebook_event(page, kind, mods, Math.round(a), Math.round(b), now())
+  draw.soon()
+}
+
+// Either of Ctrl and Cmd is the main key.
+const mods = (e) => (e.metaKey || e.ctrlKey ? 1 : 0) | (e.shiftKey ? 2 : 0) | (e.altKey ? 4 : 0)
+const at = (e) => {
+  const r = canvas.getBoundingClientRect()
+  return [((e.clientX - r.left) * 16) / zoom, ((e.clientY - r.top) * 16) / zoom]
+}
+const button = (e) => ({ 0: 0, 1: 2, 2: 1 })[mac && e.ctrlKey && e.button === 0 ? 2 : e.button] << 16
+const KEYS = { Tab: 9, Enter: 13, Escape: 27, Backspace: 127, ArrowUp: 0xf700, ArrowDown: 0xf701, ArrowLeft: 0xf702, ArrowRight: 0xf703, Delete: 0xf728, Home: 0xf729, End: 0xf72b, PageUp: 0xf72c, PageDown: 0xf72d }
+
+function listen() {
+  // A finger that moves scrolls what is under it, and goes on for a while when it lifts. One that doesn't is a click.
+  let finger = null
+  const wheel = (x, y) => send(6, 1 << 22, (x * 16) / zoom, (y * 16) / zoom)
+  const glide = (f) => {
+    if (f !== finger || Math.hypot(f.vx, f.vy) < 0.02) return
+    wheel(f.vx * 16, f.vy * 16)
+    f.vx *= 0.95
+    f.vy *= 0.95
+    requestAnimationFrame(() => glide(f))
+  }
+  canvas.onpointermove = (e) => {
+    if (e.pointerType !== 'touch') return send(3, mods(e), ...at(e))
+    const f = finger
+    if (!f || f.id !== e.pointerId) return
+    const [dx, dy] = [e.clientX - f.x, e.clientY - f.y]
+    if (!f.moved && Math.hypot(dx, dy) < 8) return
+    // A move that is mostly along one axis stays on it.
+    if (!f.moved) f.across = Math.abs(dx) > Math.abs(dy)
+    f.moved = true
+    const [x, y] = f.across ? [dx, 0] : [0, dy]
+    const ms = Math.max(1, e.timeStamp - f.t)
+    f.vx = 0.6 * f.vx + (0.4 * x) / ms
+    f.vy = 0.6 * f.vy + (0.4 * y) / ms
+    Object.assign(f, { x: e.clientX, y: e.clientY, t: e.timeStamp })
+    wheel(x, y)
+  }
+  canvas.onpointercancel = () => (finger = null)
+  canvas.onpointerdown = (e) => {
+    canvas.focus()
+    if (e.pointerType === 'touch') {
+      finger = { id: e.pointerId, x: e.clientX, y: e.clientY, t: e.timeStamp, vx: 0, vy: 0, moved: false }
+      canvas.setPointerCapture(e.pointerId)
+      return send(3, 0, ...at(e))
+    }
+    canvas.setPointerCapture(e.pointerId)
+    send(4, mods(e) | button(e), ...at(e))
+  }
+  canvas.onpointerup = (e) => {
+    if (e.pointerType !== 'touch') return send(5, mods(e) | button(e), ...at(e))
+    const f = finger
+    if (!f || f.id !== e.pointerId) return
+    if (f.moved) return e.timeStamp - f.t < 60 ? glide(f) : undefined
+    send(4, 0, ...at(e))
+    send(5, 0, ...at(e))
+  }
+  canvas.oncontextmenu = (e) => e.preventDefault()
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault()
+      const each = (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1) * (16 / zoom)
+      send(6, mods(e) | (1 << 22), -e.deltaX * each, -e.deltaY * each)
+    },
+    { passive: false },
+  )
+  canvas.onkeydown = (e) => {
+    if (e.isComposing) return
+    const m = mods(e) | (e.repeat ? 16 : 0)
+    if (KEYS[e.key]) {
+      e.preventDefault()
+      return send(7, m, KEYS[e.key], 0)
+    }
+    if ([...e.key].length !== 1) return
+    if (m & 1) {
+      // The browser keeps those of its own that the window has no use for, and says itself what is pasted.
+      if (!'skf.o=+-0cxazy/'.includes(e.key.toLowerCase())) return
+      e.preventDefault()
+      return send(7, m, e.key.toLowerCase().codePointAt(0), 0)
+    }
+    e.preventDefault()
+    send(8, m & ~4, 0, e.key.codePointAt(0))
+  }
+  addEventListener('paste', (e) => {
+    e.preventDefault()
+    const text = e.clipboardData.getData('text/plain')
+    if (text) lend(encoder.encode(text), (p, n) => api.notebook_paste(page, p, n))
+    draw.soon()
+  })
+  addEventListener('resize', () => fit())
+  addEventListener('dragover', (e) => e.preventDefault())
+  addEventListener('drop', (e) => {
+    e.preventDefault()
+    show(e.dataTransfer.files)
+  })
+  // Another link in the same tab.
+  addEventListener('hashchange', () => linked() !== null && location.reload())
+}
+
+function show(files) {
+  for (const file of files) lend(encoder.encode(engine.add(file)), (p, n) => api.notebook_dropped(page, p, n))
+  draw.soon()
+}
+
+const chooser = Object.assign(document.createElement('input'), { type: 'file', multiple: true, accept: '.parquet,.csv,.tsv,.txt,.json,.jsonl,.ndjson,.gz,.zst' })
+chooser.onchange = () => {
+  show(chooser.files)
+  chooser.value = ''
+}
+
+// The notebook in the page's address: `#sql=`, which servers don't see, or `?sql=`.
+const linked = () => new URLSearchParams(location.hash.slice(1)).get('sql') ?? new URLSearchParams(location.search).get('sql')
+const linkTo = (text) => `${location.origin}${location.pathname}#sql=${encodeURIComponent(text)}`
+const copy = (text) => navigator.clipboard?.writeText(text).catch(console.error)
+
+async function open() {
+  // The text has to be measured with the fonts that it is drawn in.
+  await document.fonts.ready
+  const [{ notebook, setup }, module] = await Promise.all([load('./sample.json', 'json'), WebAssembly.compileStreaming(fetch(new URL('./window.wasm', import.meta.url)))])
+  const given = linked()
+  const text = given ?? load(notebook, 'text')
+  const env = {
+    ...surface.imports(),
+    notebook_ask: (p, n) => engine.ask(decoder.decode(bytesAt(p, n))),
+    notebook_copy: (p, n) => copy(decoder.decode(bytesAt(p, n))),
+    notebook_link: (p, n) => copy(linkTo(decoder.decode(bytesAt(p, n)))),
+    notebook_keep: (p, n) => engine.setup.push(decoder.decode(bytesAt(p, n))),
+    notebook_pick: () => chooser.click(),
+  }
+  api = (await WebAssembly.instantiate(module, { env })).exports
+  api.__wasm_call_ctors?.()
+  surface.fit(1)
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches
+  const [name, body] = [encoder.encode(given === null ? notebook : 'query.sql'), encoder.encode(await text)]
+  page = lend(name, (a, n) => lend(body, (b, m) => api.notebook_open(surface.width, surface.height, dark, a, n, b, m)))
+  listen()
+  send(13, 0, 0, 0)
+  draw.now()
+  document.body.classList.add('open')
+  canvas.focus()
+  engine.setup = setup
+  engine.start()
+}
+
+open().catch((e) => {
+  console.error(e)
+  document.querySelector('#loading').textContent = `The notebook can't open here: ${e.message}`
+})
+
+window.notebook = { draw, engine }
