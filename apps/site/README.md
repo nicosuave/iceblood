@@ -32,4 +32,4 @@ The site is static files for iceblood.org. No generated page, `.wasm` or other b
 - **Redirects**: [redirect/](redirect) is a Worker that sends iceblood.dev, www.iceblood.dev and www.iceblood.org to iceblood.org with a 301, path and query kept.
 - **Demo**: `--demo DIR` copies DIR, which needs an `index.html` with relative links, and only then links to it, first of all from the front page's main button. Cloudflare takes files up to 25 MiB.
 - **For search engines and link previews**: every page has a title, a description, a canonical address and Open Graph tags. `sitemap.xml`, `robots.txt` and `404.html` are generated.
-- **Preview image**: [static/og.png](static/og.png) is a screenshot of [og.html](og.html) at 1200x630. After a change, take it again with a headless Chromium.
+- **Preview image**: [static/og.png](static/og.png) is a screenshot of [og.html](og.html) at 1200x630. After a change, take it again with a headless Chromium. static/og-demo.png is the same for the demo, from [og-demo.html](og-demo.html): it loads the live demo, so wait until the chart is there, and move the frame if the notebook's introduction changes its height.
