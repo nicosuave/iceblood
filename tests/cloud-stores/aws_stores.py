@@ -290,7 +290,13 @@ class Handler(BaseHTTPRequestHandler):
         if "list-type" in query:
             top = file.rstrip("/") + "/"
             names = [os.path.join(d, n)[len(top):] for d, _, ns in os.walk(top) for n in ns]
-            keys = "".join(f"<Contents><Key>{n}</Key><Size>{os.path.getsize(top + n)}</Size></Contents>" for n in sorted(names) if n.startswith(query.get("prefix", "")))
+            names = sorted(n for n in names if n.startswith(query.get("prefix", "")))
+            dirs, start = set(), len(query.get("prefix", ""))
+            if "delimiter" in query:
+                dirs = {n[:start] + n[start:].split("/")[0] + "/" for n in names if "/" in n[start:]}
+                names = [n for n in names if "/" not in n[start:]]
+            text = lambda n: n.replace("&", "&amp;")
+            keys = "".join(f"<Contents><Key>{text(n)}</Key><Size>{os.path.getsize(top + n)}</Size></Contents>" for n in names) + "".join(f"<CommonPrefixes><Prefix>{text(n)}</Prefix></CommonPrefixes>" for n in sorted(dirs))
             return self.answer(200, f"<ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>")
         if not os.path.isfile(file):
             return self.answer(404)
