@@ -29,6 +29,8 @@ pub struct Part {
     priv tags: Vec<u32> = [],
     /// Whether each group has one row, and `rows` is left out though somebody asks.
     priv single: bool = false,
+    /// How many pairs of the distinct values that decide each group has, see [[drop_bounded]].
+    priv pairs: Vec<i64> = [],
     /// Whether keys may repeat, because nobody looked. Even then, the first `alone` groups have keys that no other of the part has.
     priv loose: bool = false,
     priv alone: u64 = 0,
@@ -200,6 +202,8 @@ pub struct Worker {
     priv put_off: Vec<(u64, u64, u64)> = [],
     /// Whether the register of row numbers holds 0, 1, 2 and so on, as all rows of the scan's batch pass and none was dropped yet.
     priv all_rows: bool = false,
+    /// How many rows pass of a batch that is computed whole though some don't, and otherwise 0. See [[Worker.leave_near]].
+    priv passing: u64 = 0,
     /// Whether the registers of [[Prog.lifts]] hold their columns already.
     priv lifted: bool = false,
     /// Whether batches with many matches go to other workers, and those that will, see [[Parcel]].
@@ -418,7 +422,7 @@ pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
                 w.ask(cx, b, names, x, ask, tree, part, n)
                 if CHECKS_NULLS { w.check_nulls(cx, x, n) }
             }
-            .Stage(k) => { w.tick(k, if w.recounted && i <= p.screen { 0 } else { n }) }
+            .Stage(k) => { w.tick(k, if w.recounted && i <= p.screen { 0 } else if w.passing > 0 { w.passing } else { n }) }
             _ => {
                 w.eval(cx, b, names, x, n)
                 if CHECKS_NULLS { w.check_nulls(cx, x, n) }
@@ -773,7 +777,7 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
                 let p: view Prog = cx.progs[w.branch]
                 let own: bool = w.lifted && p.lifts.any(|l: (u64, u64)| -> bool { l.0 == at })
                 let how: Taken = if own { .Own } else if w.all_rows && x.args[0] == p.rows { .First } else { .Listed }
-                fetch_batch(mut d, b, p.meta[at].typ, col, regs[a], n, how)
+                fetch_batch(mut d, b, p.meta[at].typ, col, regs[a], n, how, w.passing > 0)
             }
             .Store(s) => {
                 let c: view Col = cx.stores[s].cols[col]
@@ -925,7 +929,7 @@ priv fn hits(mut d: Reg, at: Reg, regs: Vec<Reg>, cx: Context, run: JoinRun, n: 
 enum Taken { Listed, First, Own }
 
 @overflow(wrap)
-priv fn fetch_batch(mut d: Reg, b: scan.Batch, t: Type, col: u64, at: Reg, n: u64, how: Taken) {
+priv fn fetch_batch(mut d: Reg, b: scan.Batch, t: Type, col: u64, at: Reg, n: u64, how: Taken, partly: bool) {
     if !t.is_bytes() {
         match how {
             .Own => { d.own_first(b.has_nulls[col], b.valid[col]) }
@@ -944,6 +948,8 @@ priv fn fetch_batch(mut d: Reg, b: scan.Batch, t: Type, col: u64, at: Reg, n: u6
         let from: u64 = at.vals[0].to_u64()
         widen_ids(ids[from..from + n], mut d.vals.slice_mut(0, n))
     } else { gather_ids(ids, at.vals, n, mut d.vals.slice_mut(0, n)) }
+    // A row that the filter leaves out may have the number of a string that is gone.
+    if partly { repeat_left(b.sel, n, mut d.vals.slice_mut(0, BATCH)) }
     if top < parquet.NULL_ID { return }
     for i in 0..n { if d.vals[i] >= parquet.NULL_ID.to_i64() { d.set_null(i) } }
 }
@@ -1575,6 +1581,12 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
         }
     }
     let cache: Cache = std.mem.replace<Cache>(mut w.caches[t], Cache { state: [], vals: [] })
+    if call.op is .Copy && !d.wide && cx.progs[w.branch].once {
+        // No row asks for a copy again, so where each one is needn't be known.
+        copy_strings(mut w, cx, names, from, r, call.out, mut cache, 0, mut d, n)
+        w.caches[t] = move cache
+        return
+    }
     let size: u64 = known_strings(w.own, cx.dicts, names, from)
     let all: u64 = size
     // Strings that won't be seen again have nothing to gain from a cache.
@@ -1867,6 +1879,10 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
         if n == 0 { return }
     }
     let by: view Vec<u32> = p.grouped_by()
+    if w.passing > 0 {
+        w.leave_near(p, b.sel, n)
+        if w.passing == 0 { n = picks_count(b.sel, n) }
+    }
     for k in 0..by.len() { if p.sink is .Group { w.check_key(by[k], n) } else { w.check(by[k], n) } }
     for s in p.states {
         if s.distinct && !s.two { w.check_key(s.arg, n) } else { w.check(s.arg, n) }
@@ -1909,18 +1925,27 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             if p.sink is .Top { w.prune_top(cx, false) }
         }
         .Group => {
-            w.groups.only_counts = w.states.len() == 0
+            w.groups.only_counts = w.states.len() == 0 && w.passing == 0
             if w.loose > 0 { w.groups.add_all(w.regs, by, n, mut w.gid) } else if !w.groups.assign(w.regs, by, n, mut w.gid) {
                 w.finish_part(cx)
                 let _ = w.groups.assign(w.regs, by, n, mut w.gid)
             }
             let groups: u64 = w.groups.n
+            if w.passing > 0 {
+                send_left(b.sel, n, groups.to_u32(), mut w.gid.slice_mut(0, BATCH))
+                groups += 1
+            }
             update_group_states(mut w, cx, p, n, groups, names)
+            if w.passing > 0 { for st in mut w.states { st.forget_last(groups - 1) } }
             if p.counts {
                 grow_with(mut w.rows, groups, 0)
-                if w.groups.runs > 0 { w.groups.count_runs(mut w.rows.slice_mut(0, groups)) } else { count_rows(w.gid, n, groups, mut w.rows.slice_mut(0, groups)) }
+                if w.groups.runs > 0 && w.passing == 0 { w.groups.count_runs(mut w.rows.slice_mut(0, groups)) } else { count_rows(w.gid, n, groups, mut w.rows.slice_mut(0, groups)) }
             }
-            w.fed += n
+            if w.passing > 0 {
+                groups -= 1
+                w.rows.truncate(groups)
+            }
+            w.fed += if w.passing > 0 { w.passing } else { n }
             if groups > w.limit { w.set_aside(cx) }
         }
     }
@@ -1928,6 +1953,7 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
 
 /// A table of rising keys gets this many groups of one row group, see [[Worker.drop_complete]].
 priv const MOST_WHOLE: u64 = 1_048_576
+
 /// Adds a batch to state `s`, whose rows are in the groups `gid`.
 fn Worker.update_state(mut w: Worker, cx: Context, p: Prog, s: u64, n: u64, groups: u64, names: [parquet.StrTable]) {
     let spec: view StateSpec = p.states[s]
@@ -1952,6 +1978,70 @@ fn Worker.update_state(mut w: Worker, cx: Context, p: Prog, s: u64, n: u64, grou
     w.states[s] = move st
 }
 
+/// How many rows pass if nearly all of batch `b` do and it can be computed whole, and otherwise 0.
+priv fn Worker.nearly(w: Worker, cx: Context, b: scan.Batch) -> u64 {
+    if !cx.progs[w.branch].near || b.screened || w.loose > 0 || w.bar is .Some(_) || w.text_bar is .Some(_) { return 0 }
+    let k: u64 = picks_count(b.sel, b.n)
+    if k > 0 && (b.n - k) * MOST_LEFT <= b.n { k } else { 0 }
+}
+
+/// Of a batch computed whole, one row in this many may be one that the scan's filter leaves out.
+priv const MOST_LEFT: u64 = 8
+
+/// Readies the registers of a batch of `n` rows that was computed whole though the filter leaves some out, as moving all columns
+/// together costs more than computing a few rows for nothing: TPC-H Q1 keeps 98 of 100. Those rows get the key of the row before
+/// them, so that they add no group, and later a group of their own after all others, which is then dropped. They can't fail.
+/// Where keys are null or wide, the columns are moved together after all.
+priv fn Worker.leave_near(mut w: Worker, p: Prog, sel: [u64], n: u64) {
+    let by: view Vec<u32> = p.grouped_by()
+    let all: Vec<u32> = by.to_owned()
+    for s in p.states {
+        if !all.contains(s.arg) { all.push(s.arg) }
+        if s.only is .Some(o) && !all.contains(o) { all.push(o) }
+    }
+    if by.any(|r: u32| -> bool { w.regs[r.to_u64()].nulls || w.regs[r.to_u64()].wide }) {
+        let k: u64 = 0
+        for i in 0..n { if (sel[i >> 6] >> (i & 63)) & 1 == 1 {
+            w.idx[k] = i.to_u32()
+            k += 1
+        } }
+        for r in all { w.regs[r.to_u64()].keep(w.idx, k) }
+        w.passing = 0
+        return
+    }
+    for r in all { if w.regs[r.to_u64()].bad { for j in 0..(n + 63) / 64 { w.regs[r.to_u64()].err[j] &= sel[j] } } }
+    for k in 0..by.len() { repeat_left(sel, n, mut w.regs[by[k].to_u64()].vals.slice_mut(0, BATCH)) }
+}
+
+/// Gives the rows that `sel` lacks the value of the row before, and those at the start the first one that it has.
+@overflow(wrap)
+priv fn repeat_left(sel: [u64], n: u64, mut xs: [i64]) requires n <= xs.len() && n <= sel.len() * 64 {
+    let first: u64 = 0
+    while first < n && (sel[first >> 6] >> (first & 63)) & 1 == 0 { first += 1 }
+    if first == n { return }
+    for i in 0..first { xs[i] = xs[first] }
+    for j in 0..(n + 63) / 64 {
+        let left: u64 = (sel[j] ^ std.u64.MAX) & low_mask(n - j * 64)
+        while left != 0 {
+            let i: u64 = j * 64 + std.u64.trailing_zeros(left)
+            if i > 0 { xs[i] = xs[i - 1] }
+            left &= left - 1
+        }
+    }
+}
+
+/// Puts the rows that `sel` lacks in group `g`.
+@overflow(wrap)
+priv fn send_left(sel: [u64], n: u64, g: u32, mut gid: [u32]) requires n <= gid.len() && n <= sel.len() * 64 {
+    for j in 0..(n + 63) / 64 {
+        let left: u64 = (sel[j] ^ std.u64.MAX) & low_mask(n - j * 64)
+        while left != 0 {
+            gid[j * 64 + std.u64.trailing_zeros(left)] = g
+            left &= left - 1
+        }
+    }
+}
+
 /// Starts a new table when this one has outgrown the cache, unless it is what keeps rows few. When it
 /// kept hardly any away, the next rows go in without a look for equal keys, which the merge has to find
 /// anyway. That is DuckDB's `RadixHTAdaptivity`, with its 5%.
@@ -1967,7 +2057,8 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
             return
         }
         // Keys that come back mostly are among the first ones, as frequent keys are.
-        if w.loose == 0 && !distinct && (w.fed - n) * 20 >= w.fed && w.groups.can_freeze(w.storing.contains(.Keys)) {
+        // With distinct values, keys that aren't found leave more groups to unite, which only pays if texts are copied for the others.
+        if w.loose == 0 && (!distinct || w.storing.contains(.Keys)) && (w.fed - n) * 20 >= w.fed && w.groups.can_freeze(w.storing.contains(.Keys)) {
             w.groups.freeze()
             for d in 0..w.own.len() { if w.storing[d] == .Keys { w.own[d].freeze() } }
             return
@@ -2096,8 +2187,9 @@ impl scan.Sink<Work> for Worker {
     fn lift(mut s: Self, shared: Work, mut b: scan.Batch) {
         if s.error is .Some(_) || shared.cx.progs.len() != 1 { return }
         let lifts: view Vec<(u64, u64)> = shared.cx.progs[0].lifts
-        if lifts.len() == 0 || b.screened || !all_picked(b.sel, b.n) { return }
+        if lifts.len() == 0 || b.screened { return }
         if !s.ready { s = Worker.new(shared.cx, s.branch) }
+        if !all_picked(b.sel, b.n) && s.nearly(shared.cx, b) == 0 { return }
         if !lifts.all(|l: (u64, u64)| -> bool { b.ints[l.1].len() == BATCH && s.regs[l.0].vals.len() == BATCH }) { return }
         for i in 0..lifts.len() {
             let (r, c): (u64, u64) = lifts[i]
@@ -2110,14 +2202,16 @@ impl scan.Sink<Work> for Worker {
         if !s.ready { s = Worker.new(shared.cx, s.branch) }
         let at: u64 = shared.cx.progs[s.branch].rows.to_u64()
         s.regs[at].reset()
-        s.all_rows = s.lifted || all_picked(b.sel, b.n)
+        let whole: bool = all_picked(b.sel, b.n)
+        s.passing = if whole { 0 } else { s.nearly(shared.cx, b) }
+        s.all_rows = whole || s.passing > 0
         if s.all_rows { fill_run(mut s.regs[at].vals.slice_mut(0, b.n), 0) }
         let n: u64 = if s.all_rows { b.n } else { picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH)) }
         // The screen counted the rows that were read.
         let again: view Vec<bool> = shared.cx.progs[s.branch].again
         let done: bool = b.screened && again.len() > 0
         if !done { s.next_texts(shared.cx) }
-        if s.ticks.len() > 0 { s.tick(0, if b.screened { 0 } else { n }) }
+        if s.ticks.len() > 0 { s.tick(0, if b.screened { 0 } else if s.passing > 0 { s.passing } else { n }) }
         s.era += 1
         if done { for i in 0..again.len() { if again[i] { let _ = s.exec_same(shared.cx, shared.halt, b, names, i, i + 1, n) } } }
         let before: u64 = s.fed
@@ -2192,7 +2286,7 @@ impl scan.Sink<Work> for Worker {
         s.batch(shared, b, names)
         let rows: u64 = std.u64.saturating_sub(s.fed, fed)
         // Rows of several groups, or a table that was just put away, are taken one batch at a time.
-        let one: bool = s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.groups.sole(s.gid, rows) == .Some(g)
+        let one: bool = s.passing == 0 && s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.groups.sole(s.gid, rows) == .Some(g)
         if s.error is .None && one && rows > 0 { s.repeat(g, before, times - 2) } else if !one { for _ in 2..times { s.batch(shared, b, names) } }
         true
     }

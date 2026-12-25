@@ -1,0 +1,225 @@
+/// The first rows of an order found before the joins that only add columns to them. `GROUP BY c_name, o_orderkey ORDER BY
+/// o_totalprice LIMIT 100` over `orders` and `customer` needs the customers of 100 orders.
+///
+/// Such a join must leave each row there once. Statistics only suggest that a key is one, and Iceberg promises nothing, so it
+/// is looked at afterwards: no key may have come twice, and enough of the rows found must have a match. Some more than asked
+/// for are found first, as a few may not. If that doesn't do, the query runs as written.
+///
+/// DuckDB's `LateMaterialization` stops at joins, and its `JoinElimination` needs a declared key.
+namespace engine
+
+/// A part of a region that is joined to the rows found.
+@derive(Copy)
+priv struct Tail {
+    priv part: u64,
+    /// Its key, and the column of another part that this must equal.
+    priv key: u64,
+    priv by: u64,
+    /// Whether it is big enough to be worth it alone.
+    priv big: bool,
+}
+
+/// The share of nulls in a column up to which its rows are taken to find a match.
+priv const FEW_NULLS: f64 = 0.02
+
+/// How many rows to find for `n` of them, so that a few may tie or drop out.
+priv fn with_spare(n: u64) -> u64 { n + n / 8 + 8 }
+
+/// Whether two rows of a table compare by the bits of a column of type `t`.
+priv fn plain_order(t: exec.Type) -> bool { t is .Bool | .Int | .Decimal { .. } | .Date | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Time }
+
+/// Whether columns `ids` of `p` and the filters above its aggregate read only what that groups by. Rows that a join repeats
+/// change the other columns.
+priv fn from_keys(p: Plan, ids: Vec<u64>) -> bool {
+    match p {
+        .Filter { input, all } => {
+            let read: Vec<u64> = ids.clone()
+            for e in all { want(mut read, e) }
+            from_keys(input, read)
+        }
+        .Project { input, items } => {
+            let read: Vec<u64> = []
+            for (id, e) in items { if ids.contains(id) { want(mut read, e) } }
+            from_keys(input, read)
+        }
+        .Aggregate { agg, .. } => ids.all(|i: u64| -> bool { agg.keys.any(|k: (u64, exec.Ex)| -> bool { k.0 == i }) }),
+        _ => true,
+    }
+}
+
+/// The one condition that ties part `i` of `reg` to parts other than `gone`, as its own column and the other. `.None` if there
+/// are more, or another kind.
+priv fn lone_tie(reg: Region, i: u64, gone: Vec<Tail>) -> Option<(u64, u64)> {
+    let mine: Vec<u64> = reg.parts[i].outputs()
+    let out: Option<(u64, u64)> = .None
+    for e in reg.all {
+        let read: Vec<u64> = []
+        want(mut read, e)
+        if !read.any(|c: u64| -> bool { mine.contains(c) }) { continue }
+        let .Some((a, z)) = column_pair(e) else { return .None }
+        if gone.any(|t: Tail| -> bool { (t.key == a && t.by == z) || (t.key == z && t.by == a) }) { continue }
+        if out is .Some(_) || mine.contains(a) == mine.contains(z) { return .None }
+        out = .Some(if mine.contains(a) { (a, z) } else { (z, a) })
+    }
+    out
+}
+
+/// Whether each value of `by` seems to be in column `key`, which has `rows` rows, once.
+priv fn seems_foreign(r: Runner, key: u64, by: u64, rows: f64) -> bool {
+    if r.columns[key].typ != r.columns[by].typ || !plain_order(r.columns[key].typ) { return false }
+    let .Some(k) = r.known.lookup(key) else { return false }
+    let .Some(b) = r.known.lookup(by) else { return false }
+    k.bounded && b.bounded && k.distinct >= rows * 0.9 && k.lo <= b.lo && b.hi <= k.hi && (b.nulls ?? 0.0) <= FEW_NULLS
+}
+
+/// The parts of `reg` that can be joined last, each after those that it is tied to. `late` are the columns that are only handed on.
+priv fn pick_tails(mut r: Runner, reg: Region, agg: Option<AggInfo>, late: Vec<Late>) -> Vec<Tail> {
+    let on: Vec<u64> = []
+    for h in reg.hung {
+        if h.join.keeps_right() || h.join.single || h.join.latest is .Some(_) { return [] }
+        for e in h.join.on { want(mut on, e) }
+    }
+    let _ = estimate(mut r, .Region { inner: reg.clone() })
+    let found: Vec<Tail> = []
+    let more: bool = true
+    while more {
+        more = false
+        for i in 0..reg.parts.len() {
+            if found.any(|t: Tail| -> bool { t.part == i }) || found.len() + 1 >= reg.parts.len() { continue }
+            let .Scan { ids, filter, .. } = reg.parts[i] else { continue }
+            if filter.len() > 0 || ids.any(|c: u64| -> bool { on.contains(c) || (reg.ids.contains(c) && !late.any(|l: Late| -> bool { scan_id(l) == c })) }) { continue }
+            let .Some((key, by)) = lone_tie(reg, i, found) else { continue }
+            let (rows, _) = guess(mut r, reg.parts[i])
+            if !seems_foreign(r, key, by, rows) { continue }
+            found.push(Tail { part: i, key: key, by: by, big: rows >= SMALL })
+            more = true
+        }
+    }
+    let out: Vec<Tail> = []
+    for k in 0..found.len() {
+        let t: Tail = found[found.len() - 1 - k]
+        if out.any(|u: Tail| -> bool { reg.parts[u.part].outputs().contains(t.by) }) {
+            out.push(t)
+            continue
+        }
+        if !t.big { continue }
+        // The groups must have one value of `by` each.
+        if agg is .Some(a) { if !a.keys.any(|x: (u64, exec.Ex)| -> bool { x.1.op == .Col && (x.1.v.to_u64() == t.key || x.1.v.to_u64() == t.by) }) { continue } }
+        out.push(t)
+    }
+    out
+}
+
+/// `p` without parts `tails` of its region and the columns `gone`, but with the columns `by`, which are called `up` above the
+/// aggregate.
+priv fn without_tails(p: Plan, tails: Vec<Tail>, gone: Vec<u64>, by: Vec<u64>, up: Vec<u64>, r: Runner) -> Plan {
+    match p {
+        .Filter { input, all } => Plan.Filter { input: without_tails(input, tails, gone, by, up, r), all: all.clone() },
+        .Project { input, items } => {
+            let keep: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if !gone.contains(id)]
+            for id in up { keep.push((id, exec.Ex.col(id, r.columns[id].typ))) }
+            Plan.Project { input: without_tails(input, tails, gone, by, up, r), items: move keep }
+        }
+        .Aggregate { input, agg } => {
+            let a: AggInfo = agg.clone()
+            a.keys = [(id, e.clone()) for (id, e) in agg.keys if !gone.contains(id)]
+            for i in 0..by.len() { a.keys.push((up[i], exec.Ex.col(by[i], r.columns[by[i]].typ))) }
+            Plan.Aggregate { input: without_tails(input, tails, gone, by, by, r), agg: move a }
+        }
+        .Region { inner } => {
+            let reg: Region = inner.clone()
+            reg.parts = [inner.parts[i].clone() for i in 0..inner.parts.len() if !tails.any(|t: Tail| -> bool { t.part == i })]
+            reg.all = []
+            for e in inner.all {
+                let tie: Option<(u64, u64)> = column_pair(e)
+                if tie is .Some((a, z)) && tails.any(|t: Tail| -> bool { (t.key == a && t.by == z) || (t.key == z && t.by == a) }) { continue }
+                reg.all.push(e.clone())
+            }
+            reg.ids = [i for i in inner.ids if !gone.contains(i)]
+            want_ids(mut reg.ids, by)
+            Plan.Region { inner: move reg }
+        }
+        _ => p.clone(),
+    }
+}
+
+/// Whether column `id` of table `t` has a value twice, or none.
+priv fn repeats(cx: exec.Context, t: u64, id: u64) -> bool {
+    let seen: Map<i64, bool> = Map.new()
+    for i in 0..cx.rows(t) {
+        let .Some(v) = cx.value(t, i, id) else { return true }
+        if seen.contains(v) { return true }
+        seen.insert(v, true)
+    }
+    false
+}
+
+/// The table with rows `offset..offset + limit` of `input` in the order of `keys`, or `.None` when no join can wait or one
+/// turned out to do more than add columns.
+priv fn late_joins(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let enough: u64 = std.u64.saturating_add(limit, offset)
+    if keys.len() == 0 || enough > MOST_WINNERS { return .None }
+    let sorted: Vec<u64> = [k.id for k in keys]
+    let .Some((reg, agg, late)) = find_late(input, [Late { out: o, path: [o] } for o in input.outputs() if !sorted.contains(o)], false) else { return .None }
+    if reg.parts.len() < 2 || (agg is .Some(_) && !from_keys(input, sorted)) { return .None }
+    let tails: Vec<Tail> = pick_tails(mut r, reg, agg, late)
+    if tails.len() == 0 { return .None }
+
+    let theirs: Vec<u64> = []
+    for t in tails { want_ids(mut theirs, reg.parts[t.part].outputs()) }
+    let gone: Vec<u64> = []
+    for l in late { if theirs.contains(scan_id(l)) { want_ids(mut gone, l.path) } }
+    let by: Vec<u64> = []
+    for t in tails { if !theirs.contains(t.by) { want_ids(mut by, [t.by]) } }
+    let up: Vec<u64> = [new_id(mut r, r.columns[b].typ) for b in by]
+    let named: Vec<u64> = if agg is .Some(_) { up.clone() } else { by.clone() }
+    let thin: Plan = without_tails(input, tails, gone, by, named, r)
+    let (rows, _) = estimate(mut r, thin)
+    if rows < SMALL { return .None }
+    let most: u64 = with_spare(enough)
+    let kept: Vec<u64> = thin.outputs()
+    // What the joins would have dropped may fail to compute.
+    let .Ok(from) = try lower(mut r, .Sort { input: move thin, keys: keys.clone(), limit: .Some(most), offset: 0 }, [], pool) else { return .None }
+    let .Ok(t) = try finish(mut r, from, .Collect { ids: kept.clone() }, pool) else { return .None }
+    r.ctx.load(t)?
+
+    let whole = Region { parts: [Plan.Stored { table: t, ids: kept.clone() }], hung: [], all: [], ids: [o for o in input.outputs() if kept.contains(o)] }
+    for x in tails {
+        let ids: Vec<u64> = reg.parts[x.part].outputs()
+        let tie: exec.Ex = exec.Ex.col(x.by, r.columns[x.by].typ)
+        for i in 0..by.len() { if by[i] == x.by { tie.v = named[i].to_i64() } }
+        let of: u64 = tie.v.to_u64()
+        let .Ok(holder) = try [q.outputs().contains(of) for q in whole.parts].index_of(true) else { return .None }
+        let on: exec.Ex = exec.Ex.eq(tie.clone(), exec.Ex.col(x.key, r.columns[x.key].typ))
+        let only = Region {
+            parts: [reg.parts[x.part].clone()], all: [], ids: ids.clone(),
+            hung: [Hung { plan: whole.parts[holder].clone(), join: JoinInfo { kind: .Semi, on: [on.clone()] } }],
+        }
+        let p: Pipe = lower(mut r, .Region { inner: move only }, [], pool)?
+        let u: u64 = finish(mut r, p, .Collect { ids: ids.clone() }, pool)?
+        r.ctx.load(u)?
+        if repeats(r.ctx, u, x.key) {
+            r.trace.push("a join that was to wait repeats rows")
+            return .None
+        }
+        whole.parts.push(Plan.Stored { table: u, ids: ids.clone() })
+        whole.all.push(move on)
+        want_ids(mut whole.ids, ids)
+    }
+    let items: Vec<(u64, exec.Ex)> = []
+    for o in input.outputs() {
+        let c: u64 = o
+        for l in late { if l.out == o && theirs.contains(scan_id(l)) { c = scan_id(l) } }
+        items.push((o, exec.Ex.col(c, r.columns[c].typ)))
+    }
+    let all: Pipe = lower(mut r, .Project { input: .Region { inner: move whole }, items: move items }, [], pool)?
+    let v: u64 = finish(mut r, all, .Collect { ids: input.outputs() }, pool)?
+    if r.ctx.rows(t) == most && r.ctx.rows(v) < enough {
+        r.trace.push("a join that was to wait drops rows")
+        return .None
+    }
+    r.trace.push("tables joined to the rows found: ${tails.len()}")
+    .Some(exec.sort(mut r.ctx, v, keys, .Some(limit), offset)?)
+}

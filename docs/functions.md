@@ -1,6 +1,6 @@
-# Functions
+# Differences from DuckDB
 
-iceblood implements nearly all DuckDB 2.0.1 SQL functions—see the generated [function list](functions-list.md) for exact coverage (built and missing names). Return values, `NULL` propagation, and error behavior are verified against DuckDB using randomized differential tests in [tests/functions](../tests/functions).
+iceblood implements 568 of DuckDB 2.0.1's 571 functions. The [function index](functions-list.md) links to the signature and examples of each. This page lists what behaves differently. Return values, `NULL` propagation, and error behavior are verified against DuckDB using randomized differential tests in [tests/functions](../tests/functions).
 
 ## Intentional differences from DuckDB
 
@@ -28,6 +28,8 @@ iceblood implements nearly all DuckDB 2.0.1 SQL functions—see the generated [f
 - **Hashing**: `hash` uses DuckDB's hash algorithm. Lists, structs, maps, and intervals are not hashable. `xxhash64(value)` gives the XXH64 of a `BLOB` or text as 8 bytes, the highest first, and `from_big_endian_64(blob)` reads such bytes as a `BIGINT`, both as in Trino; DuckDB has neither. `from_big_endian_64(xxhash64(x))` hashes straight to a number. A macro of the same name takes precedence.
 - **PRNG and UUIDs**: `random`, `uuid`, and `uuidv7` use the same PRNG as DuckDB with per-worker streams. `setseed` applies to subsequent calls within the same statement (e.g. `SELECT setseed(0.5), random()`). With `--workers 1`, output matches single-threaded DuckDB; with multiple workers, row assignment depends on scheduling. Without `setseed`, seeds come from OS entropy. `uuidv7` embeds the query start timestamp.
 - **Formatting**: `format` and `printf` output exact decimal digits (fixing DuckDB's `{:f}` digit artifacts above `1e45` and duplicate decimal points with `#`). Non-numeric types format via their string representation.
+- **Missing functions**: `variant_group_array`, `variant_group_object` and `variant_to_parquet_variant`. `variant_extract_string` and `variant_exists` take a field name, not a path. `make_timestamptz` and `time_bucket` have no form with a time zone name, and `make_date` none with a struct.
+- **Infinite dates**: `DATE` and `TIMESTAMP` have no `infinity`, and `isinf` and `isfinite` take only floating-point numbers.
 - **Other**: `switch` accepts column-valued maps. `equi_width_bins` accepts constant numeric bounds only (not dates or timestamps).
 
 ## Version
@@ -37,6 +39,8 @@ iceblood implements nearly all DuckDB 2.0.1 SQL functions—see the generated [f
 The commit comes from [`pkg/version/stamp.sh`](../pkg/version/stamp.sh), which wraps the build command. If tracked files differ from the commit, the text ends in `(15bc42b0, modified)`. A plain `blood build` gives `(unknown commit)`.
 
 The SQL dialect and the functions follow DuckDB 2.0.1 whatever the version of iceblood is.
+
+<!-- the site ends here -->
 
 ## Adding a function (contributors)
 
@@ -51,4 +55,4 @@ The SQL dialect and the functions follow DuckDB 2.0.1 whatever the version of ic
 - **JSON functions**: Add a `JsonOp` in [`pkg/exec/json.blood`](../pkg/exec/json.blood) and register names in [`pkg/engine/json.blood`](../pkg/engine/json.blood). Core JSON parsing/serialization lives in [`pkg/json`](../pkg/json).
 - **Volatile / non-deterministic functions**: Add a [`Draw`](../pkg/exec/chance.blood) variant. Volatile expressions are never CSE-merged and are pinned in the plan ([`chance.blood`](../pkg/engine/chance.blood)) so downstream references see consistent values.
 - **Aggregates and window functions**: Derived aggregates (arithmetic over existing aggregates) go in [`pkg/engine/mixes.blood`](../pkg/engine/mixes.blood). Stateful aggregates require an `AggKind` with group state in [`pkg/exec/state.blood`](../pkg/exec/state.blood) (and window state in `Running`); state merges must be associative and match single-pass results.
-- **Do not edit `functions-list.md` in code PRs**: [The function list](functions-list.md) is regenerated from `main` by [`tests/functions/list.py`](../tests/functions/list.py) after PRs merge.
+- **Documentation**: Add the function to its page in [`docs/functions`](functions/text.md): signature, one sentence, `NULL` and error behavior where it isn't obvious, and an example. [`tests/docs/functions.py`](../tests/docs/functions.py) runs the examples, reports functions without an entry, and with `--write` regenerates the [index](functions-list.md). Leave the index itself out of code PRs, since it conflicts with others.

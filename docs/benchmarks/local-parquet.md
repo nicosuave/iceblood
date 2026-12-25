@@ -1,18 +1,20 @@
 # TPC-H SF100 on local Parquet
 
-Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2026-12-24, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood added. All engines read the same local Parquet files (600 million lineitem rows, 23 GB); no Iceberg metadata or object storage is involved. All 22 results are correct in every engine.
+Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2026-12-24, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood added. All engines read the same local Parquet files (600 million lineitem rows, 24.3 GB); no Iceberg metadata or object storage is involved. All 22 results are correct in every engine.
 
 ## Results
+
+Versions: iceblood 1ffc6b3f, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache | Data cache | Peak memory |
 |---|---:|---:|---:|---|---:|
-| **iceblood** | **11.7 s** | | | 25% of RAM | 26.6 GB |
-| Quixote, hand-written plans | 15.9 s | 1.36x | 0.93x | | 2.0 GB |
-| **iceblood, no data cache** | **17.0 s** | | | off | 7.8 GB |
-| Quixote, SQL | 18.3 s | 1.56x | 1.08x | | 3.4 GB |
-| Polars, hand-written plans | 23.1 s | 1.85x | 1.27x | | 14.4 GB |
+| **iceblood 1ffc6b3f** | **11.7 s** | | | 25% of RAM | 26.6 GB |
+| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.9 s | 1.36x | 0.93x | | 2.0 GB |
+| **iceblood 1ffc6b3f, no data cache** | **17.0 s** | | | off | 7.8 GB |
+| Quixote 0.5.1 (aed2abd9), SQL | 18.3 s | 1.56x | 1.08x | | 3.4 GB |
+| Polars 2.2.0, hand-written plans | 23.1 s | 1.85x | 1.27x | | 14.4 GB |
 | DuckDB 2.0.1, metadata cache | 25.7 s | 2.16x | 1.49x | | 8.8 GB |
 | DuckDB 2.0.1 | 27.8 s | 2.31x | 1.59x | | 7.5 GB |
 
@@ -27,11 +29,13 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 - **Files**: written by DuckDB 2.0.1 with ZSTD, 65,536 rows per row group, and no page index.
 - **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, up to a quarter of the machine's memory (`--cache-memory`). The other engines read the files again from the OS page cache. The rows without the data cache (`--cache-memory 0`) are the like-for-like comparison. Peak memory is the highest of all engines with the data cache, and about four times that of Quixote's hand-written plans without it.
 - **Hand-written plans**: Quixote and Polars run query plans written by hand for TPC-H, which skips SQL parsing and optimization. iceblood, DuckDB and Quixote's SQL row start from SQL text and go through their planners.
-- **First runs** are not included. In an earlier run at SF10 on this laptop, iceblood 2bb1fd09 was slower than Quixote on the first run (0.77x to 0.85x), see [Quixote on local Parquet](quixote.md).
+- **First runs** are not included. In an earlier run at SF10 on this laptop, iceblood 2bb1fd09 was slower than Quixote on the first run (0.77x to 0.82x with opened scans), see [Quixote on local Parquet](quixote.md).
 
 ### Spread between rounds
 
 Total of the per-query medians in each round:
+
+Versions: iceblood 1ffc6b3f, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
 
 | Engine | Round 1 | Round 2 | Round 3 |
 |---|---:|---:|---:|
@@ -59,6 +63,8 @@ macOS 27.2.1.
 ## Per-query latency
 
 Medians of nine runs, ms:
+
+Versions: iceblood 1ffc6b3f, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-laptop)
 
 <!-- chart: queries -->
 
