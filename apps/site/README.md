@@ -17,7 +17,7 @@ apps/site/build.sh --test                             # runs the generator's tes
 | Benchmark overview | Every report listed in `docs/benchmarks/README.md` that has a bar chart, with its first chart and the list below that table |
 | Charts | Tables that follow a `<!-- chart: .. -->` comment, see [Adding a report](../../docs/benchmarks/README.md#adding-a-report) |
 | Diagrams | Mermaid flowcharts, state diagrams and sequence diagrams, as SVG |
-| Search | An index of all headings and the first 700 bytes below each, searched in the browser |
+| Search | An index of all headings and the text below each, loaded and searched in the browser |
 
 The build fails on links to files, pages or headings that don't exist, on charts that name a missing column, and on diagrams that don't parse.
 

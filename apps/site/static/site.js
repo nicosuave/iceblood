@@ -73,7 +73,7 @@ const score = (page, words) => {
     if (!best) return 0
     sum += best
   }
-  return page.u.includes('/research') ? sum / 3 : sum
+  return sum
 }
 /** The part of `text` around the first word, with the words marked. */
 const excerpt = (text, words) => {

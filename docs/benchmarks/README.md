@@ -20,6 +20,8 @@ SQL text and go through its planner.
 
 The [benchmark harness](../../apps/bench/README.md) describes the metrics and the limits of the S3 simulator.
 
+<!-- the site ends here -->
+
 ## Adding a report
 
 Add the page to this directory and a row to the table above. The [site](../../apps/site/README.md) renders both, and draws a chart from the table that follows one of these comments:

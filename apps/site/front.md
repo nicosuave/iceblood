@@ -242,7 +242,7 @@ sequenceDiagram
 
 ## SQL
 
-DuckDB's dialect and all 569 of its [listed functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
+DuckDB's dialect and 568 of its 571 [functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
 
 ### Attach a catalog
 
