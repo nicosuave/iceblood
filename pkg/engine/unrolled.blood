@@ -1,0 +1,126 @@
+/// Lists whose elements the query spells out, `[a, b]` or `range(4)`, and what `list_transform` makes of those. Taking an element or
+/// folding them needs no list then: `list_transform([x], lambda y: f(y))[1]` is `f(x)`, and `list_reduce` over four elements is three
+/// calls in one another. Hashes and other loops written as macros are full of these.
+///
+/// Postgres does the first with `ARRAY[..][1]` (`eval_const_expressions`), and only of constants. DuckDB makes the lists.
+namespace engine
+
+/// The most elements that are written out, and the most calls that this may make of one list.
+priv const MAX_UNROLLED: u64 = 64
+priv const MAX_CALLS: u64 = 4096
+
+/// How many calls and values `e` is made of.
+priv fn calls_in(e: exec.Ex) -> u64 {
+    let out: u64 = 1
+    for a in e.args { out += calls_in(a) }
+    out
+}
+
+/// Whether `e` reads the parameter with this number.
+priv fn reads_given(e: exec.Ex, number: i64) -> bool { e.op == .Arg && e.v == number || e.args.any(|a: exec.Ex| -> bool { reads_given(a, number) }) }
+
+/// `e` with other expressions in place of the parameters that have these numbers.
+priv fn with_given(e: exec.Ex, given: Vec<(i64, exec.Ex)>) -> exec.Ex {
+    if e.op == .Arg { for (number, x) in given { if e.v == number { return x.clone() } } }
+    if e.args.len() == 0 { return e.clone() }
+    exec.Ex { args: [with_given(a, given) for a in e.args], ..e.clone() }
+}
+
+/// What `body` gives when its parameters stand for these values, each of which is computed once. `.None` if it doesn't read one
+/// that could fail: that has to fail though nothing needs it, as it does in a list.
+priv fn applied(body: exec.Ex, given: Vec<(i64, exec.Ex)>) -> Option<exec.Ex> {
+    // No other parameter in it may have the number of a new one.
+    let next: i64 = std.num.max(exec.ONCE, free_from(body))
+    for (_, x) in given { next = std.num.max(next, free_from(x)) }
+    let o = Once {}
+    // What is combined with a constant null is left out too.
+    let nulls: bool = given.any(|g: (i64, exec.Ex)| -> bool { g.1.op == .Null })
+    let here: Vec<(i64, exec.Ex)> = []
+    for (number, x) in given {
+        if !reads_given(body, number) || nulls {
+            if refuses(x) { return .None }
+            if !reads_given(body, number) { continue }
+        }
+        if x.is_const() || x.op == .Col {
+            here.push((number, x.clone()))
+            continue
+        }
+        let p = exec.Ex { op: .Arg, typ: x.typ, v: next }
+        next += 1
+        o.made.push(p.clone())
+        o.made.push(x.clone())
+        here.push((number, move p))
+    }
+    .Some(around(o, with_given(body, here)))
+}
+
+/// The elements of the list `e`, if the query says how many there are and that is few.
+priv fn known_items(mut b: Binder, e: exec.Ex) -> Option<Vec<exec.Ex>> fails { exec.Error } {
+    if !(e.typ is .Nested(k) && b.shapes[k.to_u64()][0].form == .List) || e.draws() { return .None }
+    let item: exec.Type = element_type(mut b, e)?
+    let out: Vec<exec.Ex> = []
+    if e.op == .Pack && e.args.len() <= MAX_UNROLLED {
+        for a in e.args {
+            if a.typ != item && a.op != .Null { return .None }
+            out.push(if a.op == .Null { exec.Ex.null(item) } else { a.clone() })
+        }
+        return .Some(out)
+    }
+    if e.op == .Call(.Word(.Series)) && item == .Int && e.args.all(|a: exec.Ex| -> bool { a.op == .Const }) {
+        let (from, to, by): (i64, i64, i64) = (e.args[0].v, e.args[1].v, e.args[2].v)
+        if e.args[3].v != 0 || by != 1 || from < 0 || to > exec.ONCE || to - from > MAX_UNROLLED.to_i64() { return .None }
+        for x in from..std.num.max(from, to) { out.push(exec.Ex.int(x)) }
+        return .Some(out)
+    }
+    // A third argument leaves elements out.
+    if e.op != .MapList || e.args.len() != 3 || e.args[2].typ != item { return .None }
+    let .Some(xs) = known_items(mut b, e.args[0])? else { return .None }
+    if xs.len() * calls_in(e.args[2]) > MAX_CALLS { return .None }
+    let number: i64 = e.args[1].v
+    for i in 0..xs.len() {
+        let .Some(x) = applied(e.args[2], [(number, xs[i].clone()), (number + 1, exec.Ex.int(i.to_i64() + 1))]) else { return .None }
+        out.push(x)
+    }
+    .Some(out)
+}
+
+/// Element `at` of what a lambda makes of a list, without the list. `.None` if the other elements could fail.
+priv fn item_alone(mut b: Binder, e: exec.Ex, at: exec.Ex, typ: exec.Type) -> Option<exec.Ex> fails { exec.Error } {
+    if e.op != .MapList || at.op != .Const { return .None }
+    let .Some(xs) = known_items(mut b, e)? else { return .None }
+    let i: i64 = if at.v < 0 { xs.len().to_i64() + at.v } else { at.v - 1 }
+    if i < 0 || i >= xs.len().to_i64() || xs[i.to_u64()].typ != typ { return .None }
+    for k in 0..xs.len() { if k.to_i64() != i && refuses(xs[k]) { return .None } }
+    .Some(xs[i.to_u64()].clone())
+}
+
+/// The fold `e` without a list. Text is left to the loop, which keeps what it has so far in one place.
+priv fn unrolled(mut b: Binder, e: exec.Ex) -> exec.Ex fails { exec.Error } {
+    let first: i64 = e.args[1].v
+    if e.typ.is_bytes() || e.typ is .Nested(_) || e.args[2].draws() || reads_given(e.args[2], first + 1) { return e.clone() }
+    let .Some(xs) = known_items(mut b, e.args[0])? else { return e.clone() }
+    let whole: u64 = xs.len() * calls_in(e.args[2])
+    for x in xs { whole += calls_in(x) }
+    if whole > MAX_CALLS || xs.len() == 0 { return e.clone() }
+    let started: bool = e.args.len() > 3
+    let out: exec.Ex = if started { e.args[3].clone() } else { xs[0].clone() }
+    if out.typ != e.typ && out.op != .Null { return e.clone() }
+    let from: u64 = if started { 0 } else { 1 }
+    for x in xs[from..] {
+        let .Some(next) = applied(e.args[2], [(first + 2, move out), (first, x.clone())]) else { return e.clone() }
+        out = next
+    }
+    out
+}
+
+/// `list_string_agg` of a list whose elements are known, or `list_to_string`, by one call that puts all of them together. `.None` if
+/// `by` is null or a column, which only the general form takes.
+priv fn known_joined(mut b: Binder, c: sql.Call, l: exec.Ex, by: exec.Ex) -> Option<exec.Ex> fails { exec.Error } {
+    if by.op != .Const || by.typ != .Text { return .None }
+    let .Some(xs) = known_items(mut b, l)? else { return .None }
+    if xs.len() == 0 { return .None }
+    let (o, each) = once([cast_any(mut b, x, .Text)? for x in xs])
+    let joined: exec.Ex = joined_texts(mut b, c, by, each)?
+    if each.any(|x: exec.Ex| -> bool { x.op == .Const }) { return .Some(around(o, joined)) }
+    .Some(around(o, choose([exec.Ex.all([is_null(x) for x in each]), exec.Ex.null(.Text), joined])?))
+}

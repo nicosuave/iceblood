@@ -66,7 +66,7 @@ ClickHouse's probe includes its count update. Its `memcpy` has no caller in most
 | Parquet decoder on integers | `SUM(ClientIP)`, both pinned to one core | 68 to 70 ms against 75 to 76, 16M rows |
 | Parquet decoder on zstd strings | `SUM(LENGTH(URL))`, one core | 1,356 ms against 1,287, 16M rows |
 | Load factor | `Groups.slots_for` with half the slots, 3 alternating rounds | Medians in ms, 16M rows: Q35 130 to 133, Q15 135 to 145, Q16 393 to 388. No gain |
-| Runs of equal keys | Source | iceblood has them too: `has_runs` and `number_runs` in `exec/groups.blood` |
+| Runs of equal keys | Source | iceblood has them too: `has_runs` and `number_runs` in `exec/groups.blood`. `count(*)` was still counted row by row, and since rows of a run add to the same counter each waited for the last. `Groups.count_runs` adds a run's length once: Q35 458 to 399 ms, 100M rows |
 | A second cache miss for absent keys | Source of `Groups.find` | No: an absent key reads its slot, and a key column only if 32 bits of the hash agree. A present key does read two places, as slots and keys are separate arrays |
 | The exact freeze threshold | 0 to 262,144 keys, 16M rows | Within 14% of the default on Q35, Q12 and Q33, 22% on Q15 |
 

@@ -132,6 +132,8 @@ pub struct Worker {
     /// Groups at which the table is set aside and a new one started, and rows since the last time.
     priv limit: u64,
     priv fed: u64,
+    /// Whether the table has all groups since the last row group of which [[Worker.drop_settled]] heard.
+    priv unbroken: bool = true,
     /// How many more rows to take as groups of their own, since looking for equal keys found few.
     priv loose: u64 = 0,
     /// The groups in all tables set aside so far, how many tables that were, and a sketch of their keys,
@@ -191,6 +193,8 @@ pub struct Worker {
 
 /// More groups than this no longer fit the cache.
 priv const LOCAL_GROUPS: u64 = 65_536
+/// The same where strings are among the keys, which take the cache too.
+priv const LOCAL_TEXTS: u64 = 16_384
 /// A frozen table of groups is set aside once it has so many times as many, see [[Groups.freeze]].
 priv const FROZEN_GROUPS: u64 = 12
 /// Rows to take without looking keys up before trying again, as many as in DuckDB.
@@ -222,6 +226,7 @@ pub fn Worker.new(cx: Context, branch: u64) -> Worker {
     for _ in p.meta { w.regs.push(Reg.new()) }
     for _ in 0..p.owns { w.own.push(parquet.StrTable.new()) }
     w.storing = storing(p)
+    if w.storing.contains(.Keys) { w.limit = LOCAL_TEXTS }
     for _ in p.trees { w.kids.push([]) }
     for t in p.looks { w.sights.push(Sight.new(t.len())) }
     for _ in p.calls { w.caches.push(Cache { state: [], vals: [] }) }
@@ -242,6 +247,7 @@ pub fn Worker.new(cx: Context, branch: u64) -> Worker {
     }
     w.groups.slides = true
     w.groups.rising = w.groups.nk > 0
+    w.groups.serial = w.groups.nk == 1
     w.groups.slide_bits = SLIDE_BITS
     if p.sink is .Touch {
         let j: view JoinRun = p.joins[p.joins.len() - 1]
@@ -1016,6 +1022,7 @@ pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
         }
         .Part { f, time } => {
             let out: [i64] = r.vals.slice_mut(0, n)
+            if time && clocks_fast(f, xs[0..n], mut out) { return r.clean(n) }
             if time { for i in 0..n { out[i] = day_of(xs[i]) } } else { for i in 0..n { out[i] = xs[i] } }
             if !parts_fast(f, mut out) { for i in 0..n { out[i] = date_part(f, xs[i], time) } }
         }
@@ -1124,6 +1131,10 @@ pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x
         w.regs[at] = move d
         return
     }
+    if w.codes(cx, names, call, mut d, n) {
+        w.regs[at] = move d
+        return
+    }
     if x.args.len() == 1 && !(call.op is .Plain(.Call(.Draw(_)))) && !((joins || lax) && w.regs[x.args[0].to_u64()].nulls) {
         let only: u64 = 0
         for i in 0..call.args.len() { if call.args[i].reg is .Some(_) { only = i } }
@@ -1137,6 +1148,11 @@ pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x
         }
         if call.args[only].typ.is_bytes() {
             w.eval_cached(cx, names, call, only, x.args[0].to_u64(), t, x.look, mut d, n)
+            w.regs[at] = move d
+            return
+        }
+        if call.op is .Plain(.Call(.Word(.IdOfKey))) {
+            w.fill_ids(cx, x.args[0].to_u64(), call.out, call.typ == .Uuid, mut d, n)
             w.regs[at] = move d
             return
         }
@@ -1461,7 +1477,7 @@ priv fn fill_all(mut cache: Cache, t: parquet.StrTable, n: u64, call: TextCall, 
         let wide: bool = has_high(text[at..t.start(n)])
         for id in first..n {
             let end: u64 = t.start(id + 1)
-            cache.vals[id] = (if wide { char_count(text[at..end]).to_u64() } else { end - at }).to_i64()
+            cache.vals[id] = (if wide { parquet.char_count(text[at..end]).to_u64() } else { end - at }).to_i64()
             at = end
         }
     } else {
@@ -1562,6 +1578,12 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
             w.caches[t] = move cache
             return
         }
+    }
+    if call.op is .Plain(.Call(.Word(.KeyOfId))) {
+        let table: view parquet.StrTable = match from { .Scan(c) => names[c], .Shared(k) => cx.dicts[k], .Own(k) => w.own[k], _ => names[0] }
+        keys_of_ids(cx, table, w.regs[r].vals, call.args[only].typ == .Uuid, mut d, n)
+        w.caches[t] = move cache
+        return
     }
     if call.op is .Copy && !d.wide {
         copy_strings(mut w, cx, names, from, r, call.out, mut cache, lasting, mut d, n)
@@ -1679,6 +1701,22 @@ priv fn find_pattern(mut w: Worker, cx: Context, names: [parquet.StrTable], call
     w.regexes = move k
 }
 
+/// Puts what the cache has for each of `ids` in `out`, and the rows for which it has nothing in `left`. Returns how many those are.
+@overflow(wrap)
+priv fn gather_known(state: [u8], vals: [i64], ids: [i64], lasting: u64, mut out: [i64], mut left: [u32]) -> u64
+    requires ids.len() == out.len() && ids.len() <= left.len() && lasting > 0 && lasting <= state.len() && lasting <= vals.len()
+{
+    let m: u64 = 0
+    for i in 0..ids.len() {
+        let id: u64 = ids[i].to_u64()
+        let k: u64 = if id < lasting { id } else { 0 }
+        out[i] = vals[k]
+        left[m] = i.to_u32()
+        m += if id < lasting && state[k] == 1 { 0u64 } else { 1u64 }
+    }
+    m
+}
+
 /// Whether each number is greater than the one before.
 priv fn ascending(vals: [i64]) -> bool {
     let down: u64 = 0
@@ -1692,10 +1730,15 @@ priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from
     let ids: Vec<u64> = []
     // Rows whose string an earlier one of the batch has, as strings can be long. Its state is 2 until it is copied.
     let again: Vec<u64> = []
+    // Which rows have a string that was copied before is up to chance, so nothing branches on it.
+    let left: u64 = n
+    let plain: bool = !d.nulls && !d.bad && lasting > 0
+    if plain { left = gather_known(cache.state, cache.vals, w.regs[r].vals[0..n], lasting, mut d.vals.slice_mut(0, n), mut w.idx) }
     // Where in `ids` each string of the batch alone is, plus one. Its rows have that place until it is copied.
     let passing: Vec<u32> = []
     let repeats: bool = d.nulls || d.bad || !ascending(w.regs[r].vals[0..n])
-    for i in 0..n {
+    for j in 0..left {
+        let i: u64 = if plain { w.idx[j].to_u64() } else { j }
         if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
         let id: u64 = w.regs[r].vals[i].to_u64()
         if repeats && id >= lasting && id - lasting < BATCH {
@@ -1798,6 +1841,7 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             if p.sink is .Top { w.prune_top(cx, false) }
         }
         .Group => {
+            w.groups.only_counts = w.states.len() == 0
             if w.loose > 0 { w.groups.add_all(w.regs, by, n, mut w.gid) } else if !w.groups.assign(w.regs, by, n, mut w.gid) {
                 w.finish_part(cx)
                 let _ = w.groups.assign(w.regs, by, n, mut w.gid)
@@ -1810,7 +1854,11 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
                 if p.states[s].tie is .Some(t) { st.see_tied(w.regs, t, w.gid, n, groups, names, w.own, cx.dicts) }
                 if p.states[s].rest.len() > 0 { st.see_fields(w.regs, w.states, w.gid, n, groups, names, w.own, cx.dicts) }
                 if p.states[s].late is .Some(_) {
-                    let some: bool = if p.states[s].kind is .MinText | .MaxText { st.lead_texts(w.regs[p.states[s].arg.to_u64()], w.gid, n, groups, names, w.own, cx.dicts) } else { true }
+                    let some: bool = match p.states[s].kind {
+                        .MinText | .MaxText => st.lead_texts(w.regs[p.states[s].arg.to_u64()], w.gid, n, groups, names, w.own, cx.dicts),
+                        .Any => st.take_texts(w.regs[p.states[s].arg.to_u64()], w.gid, n, groups, names, w.own, cx.dicts),
+                        _ => true,
+                    }
                     if some && p.states[s].names is .Own(d) {
                         let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.gone())
                         st.copy_leaders(w.gid, n, names, w.own, cx.dicts, w.storing[d] == .Later, mut into)
@@ -1821,7 +1869,7 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             }
             if p.counts {
                 grow_with(mut w.rows, groups, 0)
-                count_rows(w.gid, n, groups, mut w.rows.slice_mut(0, groups))
+                if w.groups.runs > 0 { w.groups.count_runs(mut w.rows.slice_mut(0, groups)) } else { count_rows(w.gid, n, groups, mut w.rows.slice_mut(0, groups)) }
             }
             w.fed += n
             if groups > w.limit { w.set_aside(cx) }
@@ -1842,11 +1890,12 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
             return
         }
         // Keys that come back mostly are among the first ones, as frequent keys are.
-        if w.loose == 0 && !distinct && (w.fed - n) * 20 >= w.fed && w.groups.can_freeze() {
+        if w.loose == 0 && !distinct && (w.fed - n) * 20 >= w.fed && w.groups.can_freeze(w.storing.contains(.Keys)) {
             w.groups.freeze()
+            for d in 0..w.own.len() { if w.storing[d] == .Keys { w.own[d].freeze() } }
             return
         }
-    } else if n < w.limit * FROZEN_GROUPS { return }
+    } else if n < std.num.max(w.limit, LOCAL_GROUPS) * FROZEN_GROUPS { return }
     // Rising keys cost no look, and the merge can pass by tables that share none.
     let few: bool = !w.groups.rising && w.groups.frozen == 0 && (w.fed - n) * 20 < w.fed
     let was: u64 = w.loose
@@ -1928,6 +1977,8 @@ priv fn sketched(most: Vec<u8>, kept: u64) -> u64 {
 pub fn Worker.finish_part(mut w: Worker, cx: Context) {
     let n: u64 = w.groups.n
     w.fed = 0
+    w.unbroken = false
+    if w.groups.settled && w.groups.rising { return w.set_aside_settled(cx) }
     if n == 0 { return }
     // [[losing_dicts]] needs all tables: also the last one, and those that end where rising keys start over.
     if w.own.len() > 0 { w.sketch_keys() }
@@ -1995,6 +2046,7 @@ impl scan.Sink<Work> for Worker {
         if s.ticks.len() > 0 { s.tick(s.ticks.len() - 1, 0) }
         if s.aside.len() > 0 { shared.yard.store(std.mem.replace<Vec<Parcel>>(mut s.aside, [])) }
     }
+    fn sole(mut s: Self, shared: Work, lo: i64, hi: i64) { s.drop_settled(shared.cx, lo, hi) }
     fn assist(mut s: Self, shared: Work) -> bool { s.help_out(shared) }
     fn waits(_s: Self, shared: Work) -> bool { shared.yard.waits() }
     fn screen(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>) {
@@ -2030,12 +2082,13 @@ impl scan.Sink<Work> for Worker {
         s.batch(shared, b, names)
         if s.error is .Some(_) { return true }
         let (groups, fed): (u64, u64) = (s.groups.n, s.fed)
-        let g: u64 = s.gid[0].to_u64()
+        // Where the first row went, if all went there.
+        let g: u64 = if s.groups.runs > 0 { s.groups.head_ids[0].to_u64() } else { s.gid[0].to_u64() }
         let before: Vec<i64> = s.counts_of(g)
         s.batch(shared, b, names)
         let rows: u64 = std.u64.saturating_sub(s.fed, fed)
         // Rows of several groups, or a table that was just put away, are taken one batch at a time.
-        let one: bool = s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.gid[0..rows].all(|x: u32| -> bool { x.to_u64() == g })
+        let one: bool = s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.groups.sole(s.gid, rows) == .Some(g)
         if s.error is .None && one && rows > 0 { s.repeat(g, before, times - 2) } else if !one { for _ in 2..times { s.batch(shared, b, names) } }
         true
     }

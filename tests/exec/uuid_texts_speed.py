@@ -1,4 +1,5 @@
-"""uuid_texts_speed.py BIN [OPTIONS...]: count(DISTINCT id) where text `id` holds UUIDs, with and without `id-texts`, and in DuckDB.
+"""uuid_texts_speed.py BIN [OPTIONS...]: count(DISTINCT id) and GROUP BY id where text `id` holds UUIDs, in DuckDB and with and
+without `id-texts` and `id-keys`.
 
 Makes 12 million orders as Parquet in a temporary directory (about 1 GB) and runs each query five times in one process, so all but the first
 read cached pages. OPTIONS go to iceblood. Prints medians without the first run in milliseconds, and fails where the counts differ."""
@@ -18,6 +19,8 @@ CASES = {
     'visitors, 5 rows each': 'select count(distinct visitor) from {t}',
     'orders, one row each, by country': 'select country, count(*), count(distinct id), max(n) from {t} group by country order by country',
     'visitors, by 1.2M accounts': 'select sum(c), max(c), count(*) from (select account, count(distinct visitor) c from {t} group by account)',
+    'rows by 2.4M visitors': 'select count(*), sum(c), sum(s) from (select visitor, count(*) c, sum(n) s from {t} group by visitor)',
+    'accounts by 2.4M visitors': 'select count(*), sum(c), max(c) from (select visitor, count(distinct account) c from {t} group by visitor)',
     'orders, one row each': 'select count(distinct id) from {t}',
 }
 
@@ -46,7 +49,7 @@ with tempfile.TemporaryDirectory() as d:
 
     for name, query in CASES.items():
         q = query.format(t=f"'{d}/*.parquet'")
-        (old, a), (new, b), (duck, c) = ours(q, '--without', 'id-texts'), ours(q), theirs(q)
+        (old, a), (new, b), (duck, c) = ours(q, '--without', 'id-texts,id-keys'), ours(q), theirs(q)
         rows = [[x for x in r if not x.startswith('time_us')] for r in (a, b, c)]
         if not rows[0] == rows[1] == rows[2]: sys.exit(f'{name}: {rows}')
         print(f'{name:34} without {old:6.0f}   with {new:6.0f}   DuckDB {duck:6.0f} ms', flush=True)
