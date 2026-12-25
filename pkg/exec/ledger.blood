@@ -1,0 +1,313 @@
+/// Groups of a dense key, added up in one place for all workers.
+///
+/// Where many rows meet far more groups than fit a worker's table, but few rows share a group within one worker, each table that is
+/// set aside for the merge holds most of the groups again: 18 workers keep nearly all of 15 million orders as partial groups of
+/// 1 million customers in TPC-H Q13. If the keys are whole numbers that fill their range, as keys that a system hands out do,
+/// an array over that range is smaller than those tables. Workers then add the tables they set aside to it, and the merge finds
+/// each group once.
+///
+/// The array is in pages with a lock each, and has all that a key takes in one place. A worker sorts its groups by page and appends them to the
+/// page's log. Who brings the last of enough to use most cache lines of the page adds the log to it. A group then costs a write in a row
+/// and an addition in the cache, as in partitioned aggregation, while no more is waiting than half of what the array takes.
+///
+/// DuckDB's perfect hash aggregate has an array for each thread, for at most 12 bits of keys. Leis et al. (Morsel-Driven Parallelism)
+/// partition the workers' tables and merge at the end, as is done here for all other keys.
+namespace exec
+
+/// There are at most so many pages, of at least so many keys, as a power of two.
+priv const LEDGER_PAGES: u64 = 256
+priv const LEAST_PAGE: u64 = 16
+/// A log has a key's place in its page above so many bits, which are for the group's rows.
+priv const ROW_BITS: u64 = 40
+
+/// How a word of a group is added to that of another.
+@derive(Copy, Eq)
+pub enum Adding { Count, Sum, SumReal, Least, Greatest }
+
+/// For each key a word for its rows, 0 if it has none, and those that [[Ledger.words]] lists.
+pub struct Page {
+    priv all: Vec<i64>,
+    priv log: Vec<i64>,
+}
+
+pub struct Ledger {
+    /// Whether the program's groups can go there at all.
+    priv able: bool,
+    priv pages: Vec<std.sync.Mutex<Page>>,
+    /// Where the first page starts, how many there are, how many keys each has, as a power of two, and which states count their values
+    /// apart from rows, a bit each. The worker that finds it worthwhile first sets them before `open`.
+    priv lo: std.sync.Atomic<i64>,
+    priv many: std.sync.Atomic<u64>,
+    priv shift: std.sync.Atomic<u64>,
+    priv counted: std.sync.Atomic<u64>,
+    priv open: std.sync.Atomic<bool>,
+    priv opened: std.sync.Mutex<bool>,
+    priv turns: std.sync.Atomic<u64>,
+    /// No sum is farther from 0 than this.
+    priv bound: std.sync.Atomic<u64>,
+}
+
+/// Whether the groups go by one number, and what they keep is a few words that are added up in any order.
+priv fn Prog.adds_in_place(p: Prog) -> bool {
+    if !(p.sink is .Group) || p.keys.len() != 1 || p.sets_of.len() > 0 || p.best is .Some(_) || p.states.len() > 8 { return false }
+    if p.outs.any(|r: u32| -> bool { p.meta[r.to_u64()].names != .None }) { return false }
+    p.states.all(|s: StateSpec| -> bool { !s.distinct && s.names == .None && s.kind is .Count | .SumInt | .SumReal | .MinInt | .MaxInt | .MinReal | .MaxReal })
+}
+
+pub fn Ledger.new(cx: Context) -> Ledger {
+    let able: bool = cx.workers > 1 && cx.progs.len() == 1 && cx.progs[0].adds_in_place()
+    let pages: Vec<std.sync.Mutex<Page>> = Vec.new_linear<std.sync.Mutex<Page>>()
+    if able { for _ in 0..LEDGER_PAGES { pages.push_linear(std.sync.Mutex.new<Page>(Page { all: [], log: [] })) } }
+    Ledger {
+        able: able, pages: move pages, lo: std.sync.Atomic.new(0i64), many: std.sync.Atomic.new(0u64), shift: std.sync.Atomic.new(0u64), counted: std.sync.Atomic.new(0u64),
+        open: std.sync.Atomic.new(false), opened: std.sync.Mutex.new<bool>(false), turns: std.sync.Atomic.new(0u64), bound: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// Lets go of the locks.
+pub fn Ledger.close(move l: Ledger) {
+    let Ledger { pages, opened, .. } = move l
+    let _ = std.sync.Mutex.into_inner(move opened)
+    Vec.drain_with(move pages) { move x => { let _ = std.sync.Mutex.into_inner(move x) } }
+}
+
+/// What a key has after its rows: of which state, and how it is added.
+priv fn Ledger.words(l: Ledger, p: Prog) -> Vec<(u64, Adding)> { words_for(p, l.counted.load(.Relaxed)) }
+
+priv fn words_for(p: Prog, counted: u64) -> Vec<(u64, Adding)> {
+    let out: Vec<(u64, Adding)> = []
+    for s in 0..p.states.len() {
+        match p.states[s].kind {
+            .SumInt => out.push((s, .Sum)),
+            .SumReal => out.push((s, .SumReal)),
+            .MinInt | .MinReal => out.push((s, .Least)),
+            .MaxInt | .MaxReal => out.push((s, .Greatest)),
+            _ => {}
+        }
+        if (counted >> s) & 1 != 0 { out.push((s, .Count)) }
+    }
+    out
+}
+
+/// Which states of `x` count their values, a bit each.
+priv fn Part.counted(x: Part) -> u64 {
+    let out: u64 = 0
+    for s in 0..x.states.len() { if x.states[s].counted { out = out | (1u64 << s) } }
+    out
+}
+
+/// Adds what the worker set aside to the ledger, once that takes less memory.
+pub fn Worker.hand_in_groups(mut w: Worker, cx: Context, l: Ledger) {
+    if !l.able || w.parts.len() <= w.kept_parts || w.error is .Some(_) { return }
+    if !is_set(l.open) && !w.open_ledger(cx, l) {
+        w.kept_parts = w.parts.len()
+        return
+    }
+    let p: view Prog = cx.progs[w.branch]
+    // The parts from before it was open go there too.
+    let past: u64 = if w.entered { w.kept_parts } else { 0 }
+    let all: Vec<Part> = std.mem.replace<Vec<Part>>(mut w.parts, [])
+    let left: Vec<Part> = []
+    let i: u64 = 0
+    for given in move all {
+        let x: Part = move given
+        i += 1
+        if i <= past || !l.takes(p, x) { left.push(move x) } else if l.add_part(p, x) is .Some(rest) { left.push(move rest) }
+    }
+    w.entered = true
+    w.kept_parts = left.len()
+    w.parted = 0
+    for x in left {
+        w.parted += (x.marks.cap() + x.rows.cap()) * 8
+        for k in x.keys { w.parted += k.cap() * 8 }
+        for s in x.states { w.parted += s.size() }
+    }
+    w.parts = move left
+}
+
+/// Opens the ledger if all workers' tables, going by this one's, take more than it would.
+@overflow(wrap)
+priv fn Worker.open_ledger(mut w: Worker, cx: Context, l: Ledger) -> bool {
+    let p: view Prog = cx.progs[w.branch]
+    let counted: u64 = 0
+    for i in 0..w.parts.len() {
+        let x: view Part = w.parts[i]
+        // The merge passes by stretches of rising keys.
+        if x.sorted is .Some(_) { return false }
+        counted = counted | x.counted()
+        if i < w.kept_parts { continue }
+        let (lo, hi): (i64, i64) = slice_bounds(x.keys[0])
+        w.least_key = std.num.min(w.least_key, lo)
+        w.most_key = std.num.max(w.most_key, hi)
+    }
+    if w.least_key >= w.most_key { return false }
+    let range: u64 = (w.most_key - w.least_key).to_u64()
+    // Others may have seen keys a little beyond these.
+    let more: u64 = range / 64 + 64
+    if range > 1 << 32 || w.least_key < std.i64.MIN + more.to_i64() { return false }
+    let shift: u64 = std.num.max(LEAST_PAGE, std.u64.saturating_sub(bits_for(range + 2 * more), 8))
+    let many: u64 = std.num.min(LEDGER_PAGES, ((range + 2 * more) >> shift) + 1)
+    let bytes: u64 = (many << shift) * 8 * (1 + words_for(p, counted).len())
+    if w.parted * cx.workers < bytes { return false }
+    if p.room != std.u64.MAX && (is_set(cx.spilling) || cx.gathered.load(.Relaxed) + bytes * 2 > cx.budget(p) / 2) { return false }
+    let lo: i64 = w.least_key - more.to_i64()
+    let first: bool = l.opened.with(|mut done: bool| -> bool {
+        if done { return false }
+        l.lo.store(lo, .Relaxed)
+        l.many.store(many, .Relaxed)
+        l.shift.store(shift, .Relaxed)
+        l.counted.store(counted, .Relaxed)
+        l.open.store(true, .Release)
+        done = true
+        true
+    })
+    if first && p.room != std.u64.MAX { let _ = cx.gathered.fetch_add(bytes * 2, .Relaxed) }
+    true
+}
+
+/// Whether the groups of `x` can be added. The merge adds up what is refused, such as sums that may need two words.
+priv fn Ledger.takes(l: Ledger, p: Prog, x: Part) -> bool {
+    let counted: u64 = l.counted.load(.Relaxed)
+    if x.counted() & (counted ^ std.u64.MAX) != 0 || p.counts && x.rows.len() < x.n { return false }
+    // Without the rows, a state that doesn't count its values can't say how many there are.
+    if !p.counts && x.counted() != counted { return false }
+    if x.states.any(|s: State| -> bool { s.wide || s.over || s.spec.kind != .Count && s.a.len() < x.n || s.counted && s.count.len() < x.n }) { return false }
+    let more: u64 = 0
+    for s in x.states { if s.spec.kind == .SumInt { more = std.num.max(more, s.bound) } }
+    more == 0 || std.u64.saturating_add(l.bound.fetch_add(more, .Relaxed), more) <= MAX_BOUND
+}
+
+/// Adds the groups of `x`, and returns those that have no place there, if there are any.
+@overflow(wrap)
+priv fn Ledger.add_part(l: Ledger, p: Prog, x: Part) -> Option<Part> {
+    let (lo, shift, many): (i64, u64, u64) = (l.lo.load(.Relaxed), l.shift.load(.Relaxed), l.many.load(.Relaxed))
+    let words: Vec<(u64, Adding)> = l.words(p)
+    let wide: u64 = 1 + words.len()
+    let keys: [i64] = x.keys[0]
+    let place: Vec<u32> = Vec.filled<u32>(x.n, 0)
+    let starts: Vec<u64> = Vec.filled<u64>(many + 2, 0)
+    for e in 0..x.n {
+        let c: u64 = std.num.min((keys[e] - lo).to_u64() >> shift, many)
+        if x.marks.len() > 0 { if x.marks[e] != 0 { c = many } }
+        place[e] = c.to_u32()
+        starts[c + 1] = starts[c + 1] + 1
+    }
+    for c in 0..=many { starts[c + 1] = starts[c + 1] + starts[c] }
+    let next: Vec<u64> = starts.clone()
+    let out: Vec<i64> = Vec.filled<i64>(x.n * wide, 0)
+    let low: u64 = low_mask(shift)
+    for e in 0..x.n {
+        let c: u64 = place[e].to_u64()
+        let at: u64 = next[c]
+        next[c] = at + 1
+        place[e] = at.to_u32()
+        let rows: u64 = if p.counts { x.rows[e].to_u64() } else { 1 }
+        out[at * wide] = ((((keys[e] - lo).to_u64() & low) << ROW_BITS) | rows).to_i64()
+    }
+    for j in 0..words.len() {
+        let (s, how) = words[j]
+        let st: view State = x.states[s]
+        let from: [i64] = if how != .Count { st.a } else if st.counted { st.count } else { x.rows }
+        for e in 0..x.n { out[place[e].to_u64() * wide + j + 1] = from[e] }
+    }
+    // Workers start at different pages, so that they seldom wait for each other.
+    let turn: u64 = l.turns.fetch_add(1u64, .Relaxed) * 97
+    for i in 0..many {
+        let c: u64 = (i + turn) % many
+        if starts[c] < starts[c + 1] { l.pages[c].with(|mut to: Page| { to.append(out[starts[c] * wide..starts[c + 1] * wide], words, shift) }) }
+    }
+    if starts[many] == x.n { return .None }
+    let rest: Part = x.choose([e.to_u32() for e in 0..x.n if place[e].to_u64() >= starts[many]])
+    rest.loose = x.loose
+    .Some(move rest)
+}
+
+@overflow(wrap)
+pub fn Page.append(mut c: Page, some: [i64], words: Vec<(u64, Adding)>, shift: u64) {
+    append_slice(mut c.log, some)
+    if c.log.len() >= (1 + words.len()) << (shift - 1) { c.settle(words, shift) }
+}
+
+/// Adds what the log has.
+@overflow(wrap)
+pub fn Page.settle(mut c: Page, words: Vec<(u64, Adding)>, shift: u64) {
+    let wide: u64 = 1 + words.len()
+    if c.all.len() == 0 {
+        c.all = Vec.filled<i64>(wide << shift, 0)
+        for j in 0..words.len() {
+            let none: i64 = match words[j].1 { .Least => std.i64.MAX, .Greatest => std.i64.MIN, _ => 0 }
+            if none != 0 { for g in 0..1u64 << shift { c.all[g * wide + j + 1] = none } }
+        }
+    }
+    let n: u64 = c.log.len() / wide
+    let (log, all): ([i64], [i64]) = (c.log, c.all.slice_mut(0, wide << shift))
+    let mask: u64 = low_mask(ROW_BITS)
+    let from: u64 = 0
+    // A few at a time, so that the words of a key are still in the nearest cache.
+    while from < n {
+        let to: u64 = std.num.min(n, from + 256)
+        for i in from..to {
+            let g: u64 = (log[i * wide].to_u64() >> ROW_BITS) * wide
+            all[g] = all[g] + (log[i * wide].to_u64() & mask).to_i64()
+        }
+        for j in 0..words.len() {
+            match words[j].1 {
+                .Count | .Sum => { for i in from..to { let g: u64 = (log[i * wide].to_u64() >> ROW_BITS) * wide + j + 1; all[g] = all[g] + log[i * wide + j + 1] } }
+                .SumReal => { for i in from..to { let g: u64 = (log[i * wide].to_u64() >> ROW_BITS) * wide + j + 1; all[g] = unreal(real(all[g]) + real(log[i * wide + j + 1])) } }
+                .Least => { for i in from..to { let g: u64 = (log[i * wide].to_u64() >> ROW_BITS) * wide + j + 1; all[g] = std.num.min(all[g], log[i * wide + j + 1]) } }
+                .Greatest => { for i in from..to { let g: u64 = (log[i * wide].to_u64() >> ROW_BITS) * wide + j + 1; all[g] = std.num.max(all[g], log[i * wide + j + 1]) } }
+            }
+        }
+        from = to
+    }
+    c.log.truncate(0)
+}
+
+/// Its groups as a part, in the order of their keys. The first key is `first`.
+@overflow(wrap)
+priv fn Page.part_from(c: Page, p: Prog, words: Vec<(u64, Adding)>, first: i64, bound: u64) -> Part {
+    let wide: u64 = 1 + words.len()
+    let at: Vec<u32> = [g.to_u32() for g in 0..c.all.len() / wide if c.all[g * wide] != 0]
+    let states: Vec<State> = [State.new(s) for s in p.states]
+    for j in 0..words.len() {
+        let (s, how) = words[j]
+        let xs: Vec<i64> = [c.all[g.to_u64() * wide + j + 1] for g in at]
+        if how == .Count {
+            states[s].counted = true
+            states[s].count = move xs
+        } else { states[s].a = move xs }
+        states[s].bound = bound
+    }
+    let rows: Vec<i64> = if p.counts { [c.all[g.to_u64() * wide] for g in at] } else { [] }
+    Part { n: at.len(), keys: [[first + g.to_i64() for g in at]], marks: [], rows: move rows, states: move states, sorted: .Some(0) }
+}
+
+/// Once all rows are read: adds what the workers still have if the ledger is in use, and gives its groups to them.
+pub fn Ledger.settle(l: Ledger, mut cx: Context, mut ws: Vec<Worker>) needs { std.tasks.Tasks } {
+    if !l.able || !is_set(l.open) || ws.len() == 0 { return }
+    let from: u64 = if cx.measure { std.perf.now_ns() } else { 0 }
+    let c: view Context = cx
+    std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_k: u64, mut some: [Worker]| {
+        some[0].finish_part(c)
+        some[0].hand_in_groups(c, l)
+    })
+    let (lo, shift): (i64, u64) = (l.lo.load(.Relaxed), l.shift.load(.Relaxed))
+    let words: Vec<(u64, Adding)> = l.words(c.progs[0])
+    let bound: u64 = std.num.min(l.bound.load(.Relaxed), MAX_BOUND)
+    let jobs: Vec<u64> = [k for k in 0..l.many.load(.Relaxed)]
+    let made: Vec<Part> = std.tasks.par_map_dynamic<u64, Part>(jobs, 1, |k: u64| -> Part {
+        // The page goes as soon as its groups are out.
+        let x: Page = l.pages[k].with(|mut x: Page| -> Page { std.mem.replace<Page>(mut x, Page { all: [], log: [] }) })
+        if x.log.len() > 0 { x.settle(words, shift) }
+        x.log = []
+        x.part_from(c.progs[0], words, std.i64.wrapping_add(lo, (k << shift).to_i64()), bound)
+    })
+    let k: u64 = 0
+    for given in move made {
+        let x: Part = move given
+        if x.n == 0 { continue }
+        ws[k % ws.len()].parts.push(move x)
+        k += 1
+    }
+    cx.took("add shared groups", from)
+}
