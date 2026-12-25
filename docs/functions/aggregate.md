@@ -28,11 +28,12 @@ INSERT INTO sales VALUES
 
 `count(*) → BIGINT`<br>
 `count(value ANY) → BIGINT`<br>
-`count(DISTINCT value ANY) → BIGINT`
+`count(DISTINCT value ANY) → BIGINT`<br>
+`count(table.*) → BIGINT`
 
 **Aliases**: `count_star`
 
-Number of rows, or of values that aren't `NULL`. `count_star()` and `count()` are `count(*)`. An empty group gives 0. Without filters, `count(*)` over an Iceberg table is answered from its manifests.
+Number of rows, or of values that aren't `NULL`. `count_star()` and `count()` are `count(*)`. An empty group gives 0. `count(t.*)` counts the rows that come from `t`, without those that an outer join filled with `NULL`. Without filters, `count(*)` over an Iceberg table is answered from its manifests.
 
 ```sql
 SELECT count(*) FROM sales;                -- 5
@@ -301,9 +302,9 @@ SELECT string_agg(product, ', ' ORDER BY price) FROM sales;
 
 ### histogram
 
-`histogram(value T [, bounds T[]]) → MAP(T, BIGINT)`
+`histogram(value T [, bounds T[]]) → MAP(T, UBIGINT)`
 
-Count of each value, or of the values up to each of `bounds` and above the previous one. Values above the last bound are counted under the largest value of the type.
+Count of each value, or of the values up to each of `bounds` and above the previous one. Values above the last bound are counted under the largest value of the type. The key has the common type of values and bounds, so `histogram(units, [2.5])` compares decimals.
 
 ```sql
 SELECT histogram(region) FROM sales;  -- {EU=2, US=3}
@@ -313,7 +314,7 @@ SELECT histogram(units, [5, 10, 15]) FROM sales;
 
 ### histogram_exact
 
-`histogram_exact(value T, bounds T[]) → MAP(T, BIGINT)`
+`histogram_exact(value T, bounds T[]) → MAP(T, UBIGINT)`
 
 Counts only values that equal one of `bounds`, and the others under the largest value of the type.
 
@@ -507,9 +508,9 @@ SELECT bit_xor(units) FROM sales;  -- 30
 
 ### bitstring_agg
 
-`bitstring_agg(x INTEGER, min, max) → BIT`
+`bitstring_agg(x INTEGER [, min, max]) → BIT`
 
-A bit string with one position for each integer from `min` to `max`, set for those that occur. The bounds are required. `bit_count` of the result counts distinct values.
+A bit string with one position for each integer from `min` to `max`, set for those that occur. Without bounds, they are the smallest and largest `x` of all groups, before `FILTER`. DuckDB takes them from the table's statistics instead, so there `WHERE` doesn't narrow them. `bit_count` of the result counts distinct values.
 
 ```sql
 SELECT bitstring_agg(units, 1, 20) FROM sales;  -- 00010000010000000001
