@@ -481,7 +481,7 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 | Earlier table states | `FROM orders TIMESTAMP AS OF '2026-12-01'`, see [Time travel](tables.md#time-travel-and-branching) |
 | Table metadata | `FROM orders.files`, see [Metadata tables](tables.md#metadata-tables) |
 | Results of statements | `FROM (DESCRIBE orders)`, `FROM (SUMMARIZE orders)`, `FROM (SHOW TABLES)` |
-| Generated rows | `FROM range(10)`, `FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL 1 MONTH)` |
+| Generated rows | `FROM range(10)`, `FROM repeat('x', 3)`, `FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL 1 MONTH)` |
 | Names in variables | `FROM query_table('orders')`, `FROM query_table(['a', 'b'])`, `FROM query('SELECT 42')` |
 
 `rowid` numbers the rows of a table within a snapshot, starting at 0. Range predicates on it prune data files and row groups.

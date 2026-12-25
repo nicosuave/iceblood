@@ -155,6 +155,7 @@ DELETE FROM sales.orders o USING old WHERE o.id = old.id;
 TRUNCATE sales.regions;
 ```
 
+- **Several columns at once**: `SET (region, total) = ('uk', 0)` pairs columns with values, and `SET (a, b) = 0` gives one value to all of them.
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
 - **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
@@ -266,7 +267,8 @@ DROP SCHEMA archive CASCADE;
 ```
 
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
-- **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. For any other change, add a column, `UPDATE` it, and drop the old one.
+- **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. These change metadata alone.
+- **Other type changes**: `ALTER TABLE t ALTER COLUMN c TYPE VARCHAR`, or `TYPE INT USING length(c)` to compute the new values, rewrites the table: it adds a column, fills it like an `UPDATE`, and puts it in the place of the old one, in one commit. It fails if a value can't be cast, if the table is partitioned or sorted by the column, or if another writer changes the table meanwhile. Earlier snapshots keep the old column. Fields inside a struct can only change with the whole column.
 - **Defaults**: Adding a column with a `DEFAULT` (backfilled on read for existing rows) requires Iceberg v3.
 - **Partitioning**: A new spec applies to new files. Existing files keep theirs, and queries prune both. `rewrite_data_files` moves old files to the current spec.
 - **`CREATE OR REPLACE TABLE`** keeps the old snapshots for time travel, unlike `DROP TABLE` followed by `CREATE TABLE`.
