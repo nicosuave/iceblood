@@ -21,7 +21,7 @@ def anchors(path):
 
 
 bad = 0
-for page in [ROOT / "README.md", *ROOT.glob("docs/**/*.md"), *ROOT.glob("pkg/*/README.md"), *ROOT.glob("tests/**/README.md")]:
+for page in [ROOT / "README.md", *ROOT.glob("docs/**/*.md"), *ROOT.glob("pkg/*/README.md"), *ROOT.glob("apps/site/*.md"), *ROOT.glob("tests/**/README.md")]:
     text = re.sub(r"`[^`\n]*`", "", prose(page))
     for target in re.findall(r"\]\(([^)\s]+)\)", text):
         if re.match(r"[a-z]+:", target):

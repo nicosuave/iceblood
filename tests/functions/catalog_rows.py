@@ -1,7 +1,7 @@
 """catalog_rows.py BINARY: writes pkg/sql/function_rows.blood, the rows of duckdb_functions(), from DuckDB's own table.
 
 Functions that BINARY doesn't have are left out, as are DuckDB's internal ones. Run it again after adding functions that
-docs/functions-list.md doesn't have yet, or with a new DuckDB. A line has a function's fields, with tabs between them, and
+pkg/engine/function_names.blood doesn't have yet, or with a new DuckDB. A line has a function's fields, with tabs between them, and
 its overloads in the last one: `¶` between overloads, `§` between their fields, `¦` between the items of lists."""
 import collections, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +12,7 @@ ROOT = os.path.join(HERE, '..', '..')
 MISSING = re.compile(r"there is no function|there is no table|no table function|there is no column|not a window function|no window function|there is no pragma")
 LEFT_OUT = re.compile(r'^(__|collate_|icu_collate_|python_|pandas_|arrow_|test_)')
 
-built = set(re.findall(r'`([^`]+)`', '\n'.join(l for l in open(os.path.join(ROOT, 'docs', 'functions-list.md'), encoding='utf-8') if l.startswith('Built'))))
+built = set(re.search(r'= "(.*)"', open(os.path.join(ROOT, 'pkg', 'engine', 'function_names.blood'), encoding='utf-8').read())[1].split())
 rows = duckdb.sql("""select function_name, function_type, schema_name, alias_of, description, stability, has_side_effects, extension_name, examples, categories,
     return_type, parameters, parameter_types, varargs from duckdb_functions() where internal and function_type <> 'pragma'""").fetchall()
 

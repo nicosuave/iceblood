@@ -1,6 +1,6 @@
 # <img src="assets/icon-128.png" alt="" width="44" align="top"> iceblood
 
-An analytical SQL query engine for Apache Iceberg tables on object storage, written from scratch in [Blood](https://github.com/anomalyco/blood).
+An analytical SQL query engine for Apache Iceberg tables on object storage, written in pure [Blood](https://blood-lang.org).
 
 The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, object storage clients, and TLS stack are all written in Blood with zero C, C++, or Rust dependencies.
 
@@ -8,17 +8,19 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 
 ### Local Parquet: TPC-H SF100
 
-Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 23 GB of Parquet; iceblood 1ffc6b3f, 2026-12-24; lower is better):
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 1ffc6b3f, 2026-12-24; lower is better):
+
+Versions: iceblood 1ffc6b3f, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1 · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood** | **11.7 s** | | |
-| Quixote, hand-written plans | 15.9 s | 1.36x | 0.93x |
-| **iceblood, no data cache** | **17.0 s** | | |
-| Quixote, SQL | 18.3 s | 1.56x | 1.08x |
-| Polars, hand-written plans | 23.1 s | 1.85x | 1.27x |
+| **iceblood 1ffc6b3f** | **11.7 s** | | |
+| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.9 s | 1.36x | 0.93x |
+| **iceblood 1ffc6b3f, no data cache** | **17.0 s** | | |
+| Quixote 0.5.1 (aed2abd9), SQL | 18.3 s | 1.56x | 1.08x |
+| Polars 2.2.0, hand-written plans | 23.1 s | 1.85x | 1.27x |
 | DuckDB 2.0.1, metadata cache | 25.7 s | 2.16x | 1.49x |
 | DuckDB 2.0.1 | 27.8 s | 2.31x | 1.59x |
 
@@ -31,30 +33,36 @@ Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads an
 
 Total time of the 43 queries over 100M rows, warm, on the same laptop and build (iceblood 1ffc6b3f, 2026-12-24; lower is better):
 
+Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood** | **5.23 s** | | |
-| ClickHouse 26.12.2 | 5.43 s | 1.23x | 0.96x |
-| **iceblood, no data cache** | **6.95 s** | | |
-| Quixote, SQL | 7.01 s | 1.15x | 0.89x |
+| **iceblood 1ffc6b3f** | **5.23 s** | | |
+| ClickHouse 26.12.2.9 | 5.43 s | 1.23x | 0.96x |
+| **iceblood 1ffc6b3f, no data cache** | **6.95 s** | | |
+| Quixote 0.5.1 (aed2abd9), SQL | 7.01 s | 1.15x | 0.89x |
 | DuckDB 2.0.1, metadata cache | 10.69 s | 1.66x | 1.28x |
 | DuckDB 2.0.1 | 10.86 s | 1.86x | 1.44x |
 
 - **Without the data cache, iceblood is behind ClickHouse and Quixote** on the geometric mean, although its total is just under Quixote's.
 - **With the data cache**, it is slower than ClickHouse on 15 of 43 queries, mostly aggregations, and slower than Quixote on 16.
-- **Method**: as above; totals differ by at most 1.5% between rounds. Quixote has no hand-written plans for ClickBench. See [per-query times and setup](docs/benchmarks/clickbench.md).
+- **Method**: as above, except that ClickHouse runs each query in a process of its own, as in Quixote's suite; totals differ by at most 1.5% between rounds. Quixote has no hand-written plans for ClickBench. See [per-query times and setup](docs/benchmarks/clickbench.md).
 
 ### Iceberg on object storage: TPC-H and TPC-DS SF10
 
 Geometric mean time per query on 4 x86 cores (iceblood 9163e068, 2026-12-24; lower is better):
 
+Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: bars of TPC-H cold, TPC-H warm, TPC-DS cold, TPC-DS warm -->
+
 | Engine | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
 |---|---:|---:|---:|---:|
-| **iceblood** | **961 ms** | **232 ms** | **446 ms** | **134 ms** |
+| **iceblood 9163e068** | **961 ms** | **232 ms** | **446 ms** | **134 ms** |
 | DuckDB 2.0.1 | 1,626 ms (iceblood 1.7x faster) | 1,099 ms (iceblood 4.7x faster) | 1,317 ms (iceblood 3.0x faster) | 825 ms (iceblood 6.2x faster) |
-| ClickHouse 26.12.4 | 2,920 ms (iceblood 3.0x faster) | 1,139 ms (iceblood 4.9x faster) | 2,070 ms (iceblood 4.6x faster) | 803 ms (iceblood 6.0x faster) |
+| ClickHouse 26.12.4.14 | 2,920 ms (iceblood 3.0x faster) | 1,139 ms (iceblood 4.9x faster) | 2,070 ms (iceblood 4.6x faster) | 803 ms (iceblood 6.0x faster) |
 
 - Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and all 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md). ClickHouse rejects 6 of the 99, so the TPC-DS times cover the 93 queries that every engine runs. On all 99, iceblood is 2.9x (cold) and 6.1x (warm) faster than DuckDB.
 - **Setup**: every engine reads the same Iceberg tables over HTTPS from a **simulated** S3 store on the same machine, with 3 cores for the engine and 1 for the store. All iceblood results were verified against DuckDB.
@@ -63,7 +71,7 @@ Geometric mean time per query on 4 x86 cores (iceblood 9163e068, 2026-12-24; low
 
 ## Features
 
-- **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and all 569 [listed DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
+- **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and 568 of the 571 [DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
 - **Object-storage-first execution**: Manifest pruning, Parquet statistics/page-index/dictionary/Bloom-filter skipping, adaptive join ordering, runtime filter pushdown, late materialization, and multi-tier caching (in-memory, shared memory, and optional disk cache).
 - **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, and REST catalogs with vended credentials or remote signing.
 - **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, AWS Glue, and S3 Tables.
@@ -82,7 +90,7 @@ Prebuilt binaries for Linux (x86-64), macOS (Apple Silicon), and Windows (x86-64
 
 ### Build from source
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19 (Linux requires Clang 16+), then build:
+Install [Blood](https://blood-lang.org) 0.0.19 (Linux requires Clang 16+), then build:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -130,11 +138,11 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 ## Benchmark details
 
-- **Direct Parquet scans**: with DuckDB on `read_parquet` (no Iceberg metadata resolution) and iceblood on Iceberg, cold speedup is 1.22x on TPC-H SF10, 1.58x on TPC-DS SF10 and 1.62x on TPC-DS SF1. With DuckDB's metadata caches populated before the query, it is 1.14x, 1.31x and 0.98x: DuckDB is faster on 54 of 99 queries at SF1. With both engines on the Parquet files, SF1 is 1.15x (slower on 29). With process startup excluded and warm metadata in both engines, iceblood on Iceberg is at 1.65x (slower on 4). See [DuckDB scan configurations](docs/benchmarks/conditions.md).
-- **Event queries**: on [12 product analytics cases](docs/benchmarks/events.md) over synthetic Iceberg tables, cold speedup over DuckDB is 1.25x to 9.5x at 1-2 ms TTFB and 1.07x to 5.09x at 40 ms, except for correlated subqueries with three outer rows at 1-2 ms (0.95x).
-- **Local Parquet**: against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10 on 4 x86 cores, first-run speedup is 1.14x on TPC-H (slower on 6 of 22) and 2.92x on TPC-DS (slower on 3 of 94). Warm, it is 2.43x and 4.58x; most of the TPC-H lead comes from iceblood's data cache: without it, 1.13x. In Quixote's own suite on an Apple M5 Pro (18 threads), iceblood is slower on the first run of TPC-H SF10 (0.85x) and slower warm without its data cache. At SF100 on that laptop, see [warm runs of a newer build](docs/benchmarks/local-parquet.md).
-- **File layouts and concurrency**: on [Snappy, dictionary-fallback and skewed layouts](docs/benchmarks/tpch-sf10-layouts.md) of TPC-H SF10 no query is slower: 1.6x to 1.8x cold and 2.3x to 4.7x warm vs. DuckDB. With [1 to 8 concurrent streams](docs/benchmarks/tpch-sf10-streams.md), throughput is 1.4x to 2.3x DuckDB's.
-- **Methodology**: see the [benchmark harness](apps/bench/README.md) for metrics, engine configuration, and limitations of the simulator.
+- **Direct Parquet scans** (iceblood 0a1d2951 at SF10 and baaf653e at SF1, DuckDB 2.0.1): with DuckDB on `read_parquet` (no Iceberg metadata resolution) and iceblood on Iceberg, cold speedup is 1.22x on TPC-H SF10, 1.58x on TPC-DS SF10 and 1.62x on TPC-DS SF1. With DuckDB's metadata caches populated before the query, it is 1.14x, 1.31x and 0.98x: DuckDB is faster on 54 of 99 queries at SF1. With both engines on the Parquet files, SF1 is 1.15x (slower on 29). With process startup excluded and warm metadata in both engines, iceblood on Iceberg is at 1.65x (slower on 4). See [DuckDB scan configurations](docs/benchmarks/conditions.md).
+- **Event queries** (iceblood a0833b5f, DuckDB 2.0.1): on [12 product analytics cases](docs/benchmarks/events.md) over synthetic Iceberg tables, cold speedup over DuckDB is 1.25x to 9.5x at 1-2 ms TTFB and 1.07x to 5.09x at 40 ms, except for correlated subqueries with three outer rows at 1-2 ms (0.95x).
+- **Local Parquet** (iceblood d0fc1b74): against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10 on 4 x86 cores, first-run speedup is 1.14x on TPC-H (slower on 6 of 22) and 2.92x on TPC-DS (slower on 3 of 94). Warm, it is 2.43x and 4.58x; most of the TPC-H lead comes from iceblood's data cache: without it, 1.13x. In Quixote's own suite on an Apple M5 Pro (18 threads), iceblood 2bb1fd09 is slower on the first run of TPC-H SF10 (0.82x vs. Quixote 0.5.1, 0.77x vs. its main branch at aed2abd9) and slower warm without its data cache. At SF100 on that laptop, see [warm runs of a newer build](docs/benchmarks/local-parquet.md).
+- **File layouts and concurrency** (iceblood ed2da3db, DuckDB 2.0.1): on [Snappy, dictionary-fallback and skewed layouts](docs/benchmarks/tpch-sf10-layouts.md) of TPC-H SF10 no query is slower: 1.6x to 1.8x cold and 2.3x to 4.7x warm vs. DuckDB. With [1 to 8 concurrent streams](docs/benchmarks/tpch-sf10-streams.md), throughput is 1.4x to 2.3x DuckDB's.
+- **Methodology**: [versions, machines, settings and commands](docs/benchmarks/methodology.md) of every benchmark, and what favors iceblood; the [benchmark harness](apps/bench/README.md) describes metrics and the limitations of the simulator.
 
 ## Current limitations
 
@@ -154,7 +162,8 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [Interactive shell](docs/shell.md) — line editing, dot commands, and output formats
 - [Notebook](docs/notebook.md) — SQL and Markdown cells in a native window
 - [Queries](docs/queries.md) — the clauses of `SELECT` by example
-- [SQL reference](docs/sql.md), [Functions](docs/functions.md), & [Function list](docs/functions-list.md) — syntax, types, `VARIANT`, geometry, and DuckDB differences
+- [SQL reference](docs/sql.md) & [Differences from DuckDB](docs/functions.md) — syntax, types, `VARIANT`, geometry, and functions that behave differently
+- [Function index](docs/functions-list.md) — signatures, `NULL` and error behavior, and tested examples of every function
 - [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, an example for each catalog, connection checks, S3/GCS/Azure auth
 - [Parquet](docs/parquet.md), [CSV](docs/csv.md) & [JSON files](docs/json.md) — `read_parquet`, `read_csv`, `read_json`, globs, Hive partitioning, and `COPY TO`
 - [Tables](docs/tables.md) — DDL, loading, DML, transactions, views, time travel, changelogs, and metadata tables
@@ -176,4 +185,6 @@ blood test $(ls -d pkg/*/)
 
 See [Architecture](docs/architecture.md) for package boundaries and integration tests, and [Writing Blood](docs/writing-blood.md) before modifying Blood code.
 
-Vendored and adapted code is listed in [Third-party notices](THIRD_PARTY_NOTICES.md) with its licenses.
+## License
+
+iceblood is released under the [MIT License](LICENSE). Vendored and adapted code keeps its own license, listed in [Third-party notices](THIRD_PARTY_NOTICES.md).

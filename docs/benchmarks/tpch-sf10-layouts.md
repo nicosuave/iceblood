@@ -12,17 +12,21 @@ TPC-H over Snappy-compressed, dictionary-fallback and skewed variants of the `pl
 
 Geometric mean time per query (lower is better). iceblood is faster on all 22 queries of every layout:
 
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: bars of Cold, Warm by Layout -->
+
 | Layout | Engine | Cold | Warm |
 |---|---|---:|---:|
-| `snappy` | **iceblood** | **1,147 ms** | **466 ms** |
-| `snappy` | DuckDB | 1,785 ms (iceblood 1.6x faster) | 1,057 ms (iceblood 2.3x faster) |
-| `snappy` | ClickHouse | 3,377 ms (iceblood 2.9x faster) | 1,107 ms (iceblood 2.4x faster) |
-| `fallback` | **iceblood** | **1,108 ms** | **287 ms** |
-| `fallback` | DuckDB | 1,817 ms (iceblood 1.6x faster) | 1,282 ms (iceblood 4.5x faster) |
-| `fallback` | ClickHouse | 3,136 ms (iceblood 2.8x faster) | 1,343 ms (iceblood 4.7x faster) |
-| `skewed` | **iceblood** | **1,008 ms** | **269 ms** |
-| `skewed` | DuckDB | 1,812 ms (iceblood 1.8x faster) | 1,253 ms (iceblood 4.7x faster) |
-| `skewed` | ClickHouse | 3,025 ms (iceblood 3.0x faster) | 1,314 ms (iceblood 4.9x faster) |
+| `snappy` | **iceblood ed2da3db** | **1,147 ms** | **466 ms** |
+| `snappy` | DuckDB 2.0.1 | 1,785 ms (iceblood 1.6x faster) | 1,057 ms (iceblood 2.3x faster) |
+| `snappy` | ClickHouse 26.12.4.14 | 3,377 ms (iceblood 2.9x faster) | 1,107 ms (iceblood 2.4x faster) |
+| `fallback` | **iceblood ed2da3db** | **1,108 ms** | **287 ms** |
+| `fallback` | DuckDB 2.0.1 | 1,817 ms (iceblood 1.6x faster) | 1,282 ms (iceblood 4.5x faster) |
+| `fallback` | ClickHouse 26.12.4.14 | 3,136 ms (iceblood 2.8x faster) | 1,343 ms (iceblood 4.7x faster) |
+| `skewed` | **iceblood ed2da3db** | **1,008 ms** | **269 ms** |
+| `skewed` | DuckDB 2.0.1 | 1,812 ms (iceblood 1.8x faster) | 1,253 ms (iceblood 4.7x faster) |
+| `skewed` | ClickHouse 26.12.4.14 | 3,025 ms (iceblood 3.0x faster) | 1,314 ms (iceblood 4.9x faster) |
 
 - **Regressions**: none.
 - **Smallest margins**: Q6 cold vs. DuckDB on `snappy` (1.13x), Q14 cold vs. DuckDB on `fallback` (1.19x), Q6 cold vs. DuckDB on `skewed` (1.25x), Q14 warm vs. ClickHouse on `fallback` (1.42x).
@@ -36,7 +40,7 @@ Geometric mean time per query (lower is better). iceblood is faster on all 22 qu
 |---|---|
 | Host | 4 cores, 16 GB; engine pinned to 3 cores, `s3sim` and nginx (TLS 1.3) on the fourth |
 | Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
-| Versions | iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4 |
+| Versions | iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 |
 | Threads | iceblood 3, DuckDB and ClickHouse 12 |
 | Data cache | iceblood and ClickHouse 4,000 MB; DuckDB default `memory_limit` (80% of RAM). No query's working set exceeds these |
 | Runs per query | 2 cold processes, 2 warm runs; median reported (lower of two) |
@@ -47,6 +51,10 @@ Geometric mean time per query (lower is better). iceblood is faster on all 22 qu
 - Metric definitions and simulator limitations: [apps/bench](../../apps/bench/README.md). Reproduction: [tests/benchmark](../../tests/benchmark/README.md).
 
 ## snappy
+
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: queries of Cold ms, Warm ms -->
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|
@@ -119,6 +127,10 @@ Geometric mean time per query (lower is better). iceblood is faster on all 22 qu
 
 ## fallback
 
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: queries of Cold ms, Warm ms -->
+
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|
 | Q1 | iceblood | 1138 | 0 | 1138-1225 | 719 | 719-972 | 1151 | 170 | 418 | 0 | 0 | matches |
@@ -189,6 +201,10 @@ Geometric mean time per query (lower is better). iceblood is faster on all 22 qu
 | Q22 | clickhouse | 1348 | 240 | 1348-1361 | 611 | 611-617 | 1711 | 40 | 108 | 3 | 0 | matches |
 
 ## skewed
+
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: queries of Cold ms, Warm ms -->
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|

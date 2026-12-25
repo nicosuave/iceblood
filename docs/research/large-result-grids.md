@@ -47,7 +47,7 @@ A grid that holds part of the rows can't do these. Perspective and database clie
 
 ## Design for the notebook
 
-Not built yet; statuses are in [research.md](../research.md#scrolling-large-results). The window draws only the visible rows and columns already. It lacks the rows: the engine sends it the first 10,000 as JSON, and sorting, filters, find, pivots and charts work on those.
+Built for tables, sorting, filters, find and copying; statuses are in [research.md](../research.md#scrolling-large-results). Pivots, charts and column profiles still read the first 10,000 rows, which are sent with every result.
 
 **The engine keeps results.** A cell's result stays in the engine as the columns that the query produced, in memory or in its spill files, until the cell runs again or is deleted. Running the query again for a page would be slow, may give other rows, and has no order to page by.
 
@@ -59,11 +59,11 @@ Not built yet; statuses are in [research.md](../research.md#scrolling-large-resu
 - It asks for what is visible first, then ahead in the direction of the scroll. Requests that wait in the engine and are no longer wanted are dropped.
 - Ranges are answered while another cell's query runs.
 
-**Views in the engine.** Sort, filters and find make a second table beside the result, with its own row count. Pivots, charts, column profiles and totals are aggregates over it. All are SQL that reads the kept columns directly, without writing them anywhere first. Results small enough to be in the window whole are computed there, as before: each keystroke would otherwise wait for a round trip.
+**Views in the engine.** Sort, filters and find make a second table beside the result, with its own row count. Pivots, charts and column profiles are to be aggregates over it. All are SQL that reads the kept columns directly, without writing them anywhere first. Results small enough to be in the window whole are computed there, as before: each keystroke would otherwise wait for a round trip.
 
 **Scroll position** is a row and an offset in it, in 64 bits. The wheel and keys move by exact points, the thumb by share.
 
-**Transport.** Messages keep their JSON. A message with rows is followed by an Arrow IPC stream of one batch. On the desktop both go through the engine's standard output with their lengths in front. In the browser the engine runs in a worker, and the same bytes are transferred as an `ArrayBuffer`. Types with an exact Arrow counterpart are sent as such, others as text with the SQL type in the field's metadata.
+**Transport.** Messages keep their JSON. A message with rows is followed by an Arrow IPC stream of one batch. On the desktop both go through the engine's standard output with their lengths in front. In the browser the engine runs in a worker, and the same bytes are transferred as an `ArrayBuffer`. Types with an exact Arrow counterpart are sent as such, others as text; the SQL types are in the JSON.
 
 ### Not copied
 
