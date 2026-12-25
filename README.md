@@ -85,7 +85,7 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 - **Profiling and tracing**: `EXPLAIN ANALYZE`, per-statement profiles (`--profile`), and [OpenTelemetry traces](docs/tracing.md) over OTLP.
 - **Python package**: `iceblood.sql(...)` with Arrow, pandas, and Polars results, the engine included (`pip install iceblood`, see [Python](docs/python.md)).
 - **Node.js package**: `await query(...)` with objects, async iteration, and Arrow results, TypeScript types and the engine included (see [Node.js](docs/node.md)).
-- **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server (see [WebAssembly](docs/webassembly.md)).
+- **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server, as the `iceblood-wasm` npm package with the API of the Node.js one (see [WebAssembly](docs/webassembly.md)).
 
 ## Quick start
 
@@ -199,7 +199,7 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [Python](docs/python.md) — `import iceblood`: Arrow, pandas, and Polars results
 - [Node.js](docs/node.md) — `import { query } from 'iceblood'`: objects, streams, and Arrow
 - [Server and ADBC](docs/server.md) — `iceblood serve`, Python and JavaScript clients, ADBC, deployment, and sizing
-- [WebAssembly](docs/webassembly.md) — running the engine in a browser, CORS, and limits
+- [WebAssembly](docs/webassembly.md) — `import { connect } from 'iceblood-wasm'`: the engine in a browser, CORS, and limits
 - [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits
 - [Tracing](docs/tracing.md) — OpenTelemetry spans, trace context, and privacy
 - [Architecture](docs/architecture.md) — engine design from planning to commits, with source links and the package map

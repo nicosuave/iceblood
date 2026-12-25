@@ -9,6 +9,7 @@ python3 make.py h1 ds1                          # TPC-H and TPC-DS SF1 as Iceber
 python3 run.py iceblood.wasm h1 --check         # answers against native DuckDB's, and times in one session
 python3 run.py iceblood.wasm h1 --cold --latency 30 --runs 1    # a new session for each query, 30 ms a request
 python3 features.py iceblood.wasm h1            # catalogs, a page's own files, errors, spilling, with JSPI and without
+python3 package.py iceblood-wasm-0.1.0.tgz      # the npm package that wasm/build.mjs packs: plain pages, Vite, webpack, types
 ```
 
 `run.py --engine plain` reads the Parquet files instead of the Iceberg tables, and `--engine duckdb` times DuckDB-Wasm on them.

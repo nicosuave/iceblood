@@ -4,7 +4,73 @@
 
 In Node.js, use the [`iceblood` package](node.md), which runs the native engine.
 
-## Build
+## Installation
+
+There is no release on npm yet. Pack the `iceblood-wasm` package from a [build of the module](#build-from-source):
+
+```sh
+node wasm/build.mjs                       # writes dist/iceblood-wasm-0.1.0.tgz
+npm install dist/iceblood-wasm-*.tgz
+```
+
+The package has the module (22 MB, 8 MB with gzip), its worker, and TypeScript types. It depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow).
+
+| Setup | Configuration |
+|---|---|
+| Vite | `optimizeDeps: { exclude: ['iceblood-wasm'] }`. The dev server otherwise pre-bundles the package without its worker and module |
+| webpack 5 | None |
+| No bundler | An import map with `iceblood-wasm` (`src/index.js` of the package) and a single-file build of `apache-arrow`. Both can be on another server, such as a CDN |
+| Server-side rendering | The package can be imported in Node.js; `connect` needs a page |
+
+Serve `iceblood.wasm` as `application/wasm`, which lets the browser compile it while it downloads, and compressed. A content security policy has to allow `'wasm-unsafe-eval'` in `script-src`, and `blob:` in `worker-src` if the package is on another server.
+
+## Usage
+
+The API is that of the [Node.js package](node.md): the same [results](node.md#results), [types](node.md#types), and [parameters](node.md#parameters).
+
+```js
+import { connect } from 'iceblood-wasm'
+
+const conn = await connect()   // starts a worker and loads the module
+await conn.query(`ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog', TOKEN '${token}')`)
+await conn.query('USE prod.shop')
+
+const orders = await conn.query('SELECT status, count(*) AS n FROM orders WHERE id > ? GROUP BY status', [100])
+await orders.rows()    // [{ status: 'open', n: 12n }, ...]; or arrow(), batches(), values(), first(), for await
+
+const url = await conn.addFile('events.parquet', file)   // a File, Blob, ArrayBuffer, or typed array
+await conn.query(`SELECT count(*) FROM '${url}'`)
+
+await conn.register('updates', [{ id: 1, total: 9.5 }])  // an array of objects as a temporary view
+await conn.close()
+```
+
+| Function | Description |
+|---|---|
+| `connect(options)` | Opens a connection: a worker with a session and cache of its own |
+| `query(sql, parameters)` | Runs `sql` on a shared connection, opened on first use |
+| `conn.query(sql, parameters)` | Runs one or more statements and resolves to the result of the last one. Calls made together run in order |
+| `conn.addFile(name, data)`, `conn.removeFile(name)` | Makes data of the page readable under the returned URL. Of a `File` or `Blob`, only the ranges that a query needs are read |
+| `conn.register(name, rows)`, `conn.unregister(name)` | Makes [an array of objects](node.md#javascript-data-as-tables) a temporary view |
+| `conn.close()` | Terminates the worker. A running statement rejects with SQLSTATE `08003` |
+
+A failed statement rejects with a `QueryError` that has `message`, `sqlstate`, `line`, and `column`, and the connection stays usable. If the engine itself fails, such as when it runs out of address space, the statement rejects with SQLSTATE `08006` and the connection is closed.
+
+Compared with the Node.js package, there are no transactions, no `interrupt()`, and no `AbortSignal`: the worker can't receive a message while it computes, so `close()` is the way to stop a statement.
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `module` | in the package | URL of the module, or a compiled `WebAssembly.Module` to share between connections. The package exports the file as `iceblood-wasm/iceblood.wasm` |
+| `memory` | `2000` | Megabytes that a query may hold before it spills |
+| `cacheMemory` | `500` | Megabytes of `memory` for the block cache |
+| `connections` | `6` | Maximum concurrent requests. Browsers open at most 6 connections to an HTTP/1.1 host such as S3 |
+| `folder` | none | Object-store or HTTP URL to resolve table names in, as with `--folder` |
+| `bigint` | `true` | `false` returns `BIGINT` and `HUGEINT` as numbers |
+| `jspi` | detected | Use JSPI (see [Browser support](#browser-support)) |
+
+## Build from source
 
 The module needs Blood 0.0.22: the wasm32 target of 0.0.19, which the rest of the repository is pinned to, can't compile the engine. The script builds a copy of the working tree, since `package.lock` differs between the two versions.
 
@@ -13,39 +79,21 @@ tests/wasm/all.sh --no-check   # writes apps/web/js/iceblood.wasm; without --no-
 python3 -m http.server -d apps/web/js 8000   # then open http://localhost:8000 for the demo page
 ```
 
-Linking needs `wasm-ld` (tested with LLVM 18). Serve `iceblood.js`, `worker.js`, `host.js`, and `iceblood.wasm` from one directory. `index.html` beside them is a demo page that queries local files or a REST catalog. The module is 18 MB, 6.6 MB with gzip. Serve it as `application/wasm`, which lets the browser compile it while it downloads.
+Linking needs `wasm-ld` (tested with LLVM 18). `index.html` is a demo page that queries local files or a REST catalog.
 
-## Usage
+### Without npm and Arrow
+
+The files in `apps/web/js` work without a bundler and without `apache-arrow`. Serve `iceblood.js`, `errors.js`, `worker.js`, `session.js`, `host.js`, and `iceblood.wasm` from one directory.
 
 ```js
 import { Client } from './iceblood.js'
 
-const db = await Client.open()   // starts a worker and loads iceblood.wasm next to iceblood.js
-await db.query(`ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog', TOKEN '${token}')`)
-await db.query('USE prod.shop')
-
-const { arrow, stats } = await db.query('SELECT status, count(*) FROM orders GROUP BY status')
-// arrow: Uint8Array with an Arrow IPC stream, e.g. for tableFromIPC() of apache-arrow
-// stats: { requests, bytes, rows }
-
-const { names, types, rows } = await db.show('SELECT * FROM orders', 100)   // first 100 rows as text, without an Arrow library
-
-const url = await db.addFile('events.parquet', file)   // a File, Blob, ArrayBuffer, or typed array
-await db.query(`SELECT count(*) FROM '${url}'`)
+const db = await Client.open({ memory: 1000, cache: 200 })   // the options above, with `cache` and `suspend` for `cacheMemory` and `jspi`
+const { names, types, rows } = await db.show('SELECT * FROM orders', 100)   // first 100 rows as text
+const { arrow, stats } = await db.query('SELECT * FROM orders')             // Arrow IPC stream as a Uint8Array, and { requests, bytes, rows, types }
 ```
 
-`query` runs one statement; calls made together run in order. A failed statement rejects with a `QueryError` that has `message`, `sqlstate`, `line`, and `column`, and the session stays usable. `close()` terminates the worker, including a running query. `Session`, with the same methods, runs in the calling thread for pages that have a worker of their own.
-
-### `Client.open` options
-
-| Option | Default | Description |
-|---|---|---|
-| `module` | `iceblood.wasm` beside `iceblood.js` | URL of the module, or a compiled `WebAssembly.Module` to share between sessions |
-| `memory` | `2000` | Megabytes that a query may hold before it spills |
-| `cache` | `500` | Megabytes of `memory` for the block cache |
-| `connections` | `6` | Maximum concurrent requests. Browsers open at most 6 connections to an HTTP/1.1 host such as S3 |
-| `folder` | none | Object-store URL to resolve table names in, as with `--folder` |
-| `suspend` | detected | Use JSPI (see [Browser support](#browser-support)) |
+`Session` of `session.js`, with the same methods, runs in the calling thread for pages that have a worker of their own.
 
 ## CORS
 
@@ -62,6 +110,8 @@ Requests go directly from the page to the catalog and the object store, so both 
 ## Browser support
 
 The engine waits for the network synchronously. With [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration) (JSPI) the browser suspends the module meanwhile and requests run concurrently. Without JSPI, requests are synchronous `XMLHttpRequest`s in the worker, one at a time: same answers, about three times slower on cold queries. WebAssembly SIMD is required.
+
+The package is tested in Chromium 159 and Firefox 162, not in Safari.
 
 ## Notebook
 

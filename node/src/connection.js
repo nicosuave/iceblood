@@ -1,12 +1,13 @@
 // Connections: a session with the engine, in a process of its own.
 import { mkdtemp, rm } from 'node:fs/promises'
-import { rmSync } from 'node:fs'
+import { createWriteStream, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import * as arrow from 'apache-arrow'
 import { Engine, closed } from './engine.js'
 import { CANCELLED, LOST, QueryError } from './errors.js'
-import { columnsOf, writeRows } from './register.js'
+import { columnsOf, linesOf, quoted, viewOf } from './register.js'
 import { Result } from './result.js'
 import { encode } from './values.js'
 
@@ -21,8 +22,6 @@ const OPTIONS = {
   diskCacheSize: '--disk-cache-size',
   temp: '--temp',
 }
-
-const quoted = (text, mark) => mark + text.replaceAll(mark, mark + mark) + mark
 
 /** Folders of connections that nobody closed. */
 const folders = new Set()
@@ -262,10 +261,8 @@ export class Connection {
       folders.add(await this.#folder)
     }
     const path = join(await this.#folder, `${this.#registered.size}-${process.hrtime.bigint()}.ndjson`)
-    await writeRows(path, rows)
-    const types = Array.from(columns, ([c, type]) => `${quoted(c, "'")}: ${quoted(type, "'")}`).join(', ')
-    const file = quoted(path.replaceAll('\\', '/'), "'")
-    await this.query(`CREATE OR REPLACE TEMP VIEW ${quoted(name, '"')} AS SELECT * FROM read_json(${file}, format = 'newline_delimited', columns = {${types}})`)
+    await pipeline(linesOf(rows), createWriteStream(path, { mode: 0o600 }))
+    await this.query(viewOf(name, path.replaceAll('\\', '/'), columns))
     await this.#forget(name)
     this.#registered.set(name, path)
   }

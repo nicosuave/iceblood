@@ -1,5 +1,5 @@
 // The engine behind the notebook's page: one session, which answers the window's questions in the order they came.
-import { Session, compile } from './iceblood.js'
+import { Session, compile } from './session.js'
 
 let session
 
