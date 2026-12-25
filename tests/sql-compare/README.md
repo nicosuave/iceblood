@@ -47,6 +47,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `two_exists.py BIN SEED N`: pairs of `EXISTS` and `NOT EXISTS` over one table that differ in their filters (TPC-H Q21), with repeated and null keys, against DuckDB and `--without fuse`.
 - `grouping_levels.py BIN SEED N`: a `WITH` query that two to five groupings read, by keys that include each other, are the same or unrelated, against DuckDB, with and without `--without fuse`.
 - `early_values.py BIN SEED N`: joins with sums, filters and groups that compute from columns of several tables, against DuckDB, with and without `--without early-values`, and with 4 MB of memory.
+- `equal_columns.py BIN SEED N`: three to five tables joined by keys that several of them share, with repeated and null keys, outer, semi and anti joins, reading any of the equal columns, against DuckDB. Run it on a build of tiny.sh too.
 - `averages.py BIN SEED N`: averages beside counts, sums and extremes of the same columns in any order, over left joins and beside distinct counts, with filters, nulls, decimals and `HAVING`, against DuckDB. Run it on a build of tiny.sh too.
 - `group_totals.py BIN SEED N`: groupings compared with a subquery's total over the same rows, or nearly the same, against DuckDB, with and without `--without fuse`.
 - `groups_fused.py BIN SEED N`: groupings of a table by the same keys with different filters, joined on the keys or as correlated subqueries, with empty sides, null keys and HAVING, against DuckDB, with and without `--without fuse`.
