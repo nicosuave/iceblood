@@ -2,7 +2,7 @@
 
 Functions over lists (`T[]`). Fixed-size arrays (`T[n]`) are accepted by all of them and behave as lists. Indexes start at 1, and negative ones count from the end. Most functions exist under a `list_` and an `array_` name that do the same. A `NULL` list gives `NULL`, except where noted.
 
-Lambdas are written `lambda x: x + 1`, and with a second parameter for the 1-based index, `lambda x, i: x + i`. They can use columns of the query. A list comprehension, `[x * 2 for x in l if x > 1]`, combines `list_transform` and `list_filter`.
+Lambdas are written `lambda x: x + 1`, and with a second parameter for the 1-based index, `lambda x, i: x + i`. They can use columns of the query. A list comprehension, `[x * 2 for x in l if x > 1]`, combines `list_transform` and `list_filter`. `random()`, `uuid()`, and `nextval()` in a lambda give a new value for each element.
 
 ## Construction
 
@@ -505,9 +505,9 @@ SELECT array_to_string([1, NULL, 3], '-');  -- '1-3'
 
 ### unnest
 
-`unnest(list T[] [, recursive := BOOLEAN] [, max_depth := BIGINT]) → T`
+`unnest(list T[] [, recursive := BOOLEAN] [, max_depth := BIGINT] [, keep_parent_names := BOOLEAN]) → T`
 
-One row per element, in `SELECT` or `FROM`. An empty or `NULL` list gives no rows. A struct becomes one column per field. `recursive := true` unnests nested lists and structs completely, `max_depth` down to a level. Several `unnest` calls in one `SELECT` advance together. See [queries](../queries.md) for `WITH ORDINALITY` and lateral joins.
+One row per element, in `SELECT` or `FROM`. An empty or `NULL` list gives no rows. A struct becomes one column per field. `recursive := true` unnests nested lists and structs completely, `max_depth` down to a level. `keep_parent_names := true` names the columns after their path, like `a.b`. Several `unnest` calls in one `SELECT` advance together. See [queries](../queries.md) for `WITH ORDINALITY` and lateral joins.
 
 ```sql
 SELECT unnest([10, 20]) AS x, unnest(['a', 'b', 'c']) AS y;

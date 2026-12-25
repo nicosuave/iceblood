@@ -106,6 +106,27 @@ SELECT try_cast('12' AS INTEGER);   -- 12
 SELECT try_cast('abc' AS INTEGER);  -- NULL
 ```
 
+### cast_to_type
+
+`cast_to_type(value, other T) → T`
+
+`value` as the type of `other`, whose value doesn't matter.
+
+```sql
+SELECT cast_to_type(' 42', NULL::INTEGER);  -- 42
+```
+
+### constant_or_null
+
+`constant_or_null(value T, other, ...) → T`
+
+`value`, or `NULL` if any of the others is `NULL`.
+
+```sql
+SELECT constant_or_null(1, 10);    -- 1
+SELECT constant_or_null(1, NULL);  -- NULL
+```
+
 ## UUIDs
 
 ### uuid
