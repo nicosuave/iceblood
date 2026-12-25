@@ -1,0 +1,61 @@
+"""laptop.py RUNS.csv [PEAKS.csv]: the tables of the laptop reports in docs/benchmarks, from every timed run (engine,version,round,query,run,ms).
+Query times are medians over all runs; speedups are geometric means of the other engine's time divided by iceblood's."""
+import csv, statistics, sys
+from collections import defaultdict
+
+NAMES = {
+    'iceblood': 'iceblood', 'iceblood-no-data-cache': 'iceblood, no data cache', 'quixote': 'Quixote, hand-written plans',
+    'quixote-sql-open': 'Quixote, SQL', 'blood-sql': 'blood_sql', 'polars': 'Polars, hand-written plans', 'clickhouse-local': 'ClickHouse',
+    'duckdb-metadata-cache': 'DuckDB, metadata cache', 'duckdb': 'DuckDB'}
+OURS, PLAIN = 'iceblood', 'iceblood-no-data-cache'
+
+runs = defaultdict(list)
+for row in csv.DictReader(open(sys.argv[1])):
+    runs[row['engine'], row['query'], int(row['round'])].append(float(row['ms']))
+queries = sorted({q for _, q, _ in runs}, key=lambda q: int(q[1:]))
+rounds = sorted({r for _, _, r in runs})
+engines = [e for e in NAMES if (e, queries[0], rounds[0]) in runs]
+unknown = {e for e, _, _ in runs} - set(engines)
+assert not unknown, unknown
+for e in engines:
+    for q in queries:
+        assert {len(runs[e, q, r]) for r in rounds} == {3}, (e, q)
+
+time = {(e, q): statistics.median(ms for r in rounds for ms in runs[e, q, r]) for e in engines for q in queries}
+total = {e: sum(time[e, q] for q in queries) / 1000 for e in engines}
+peak = defaultdict(float)
+for row in csv.DictReader(open(sys.argv[2])) if len(sys.argv) > 2 else []:
+    peak[row['engine']] = max(peak[row['engine']], float(row['peak_memory_gib']))
+
+
+def speedup(other, ours):
+    slower = [q for q in queries if time[other, q] < time[ours, q]]
+    return statistics.geometric_mean(time[other, q] / time[ours, q] for q in queries), slower
+
+
+print('| Engine | Total | Speedup | Speedup, no data cache | Peak memory |\n|---|---:|---:|---:|---:|')
+for e in sorted(engines, key=total.get):
+    cells = ['', ''] if e in (OURS, PLAIN) else ['%.2fx (slower on %d)' % (s, len(q)) for s, q in (speedup(e, OURS), speedup(e, PLAIN))]
+    print(f'| {NAMES[e]} | {total[e]:.2f} s | {cells[0]} | {cells[1]} | {peak[e]:.1f} GiB |')
+
+print('\nWhere iceblood is slower, by the time it loses:')
+for ours in (OURS, PLAIN):
+    for e in engines:
+        if e not in (OURS, PLAIN):
+            lost = sorted(speedup(e, ours)[1], key=lambda q: time[e, q] - time[ours, q])
+            print(f'- {NAMES[ours]} against {NAMES[e]}: ' + (', '.join(f'{q} ({time[ours, q]:.0f} against {time[e, q]:.0f} ms)' for q in lost) or 'none'))
+
+print('\n| Engine | ' + ' | '.join(f'Round {r}' for r in rounds) + ' | Spread |\n|---|' + '---:|' * (len(rounds) + 1))
+for e in engines:
+    each = [sum(statistics.median(runs[e, q, r]) for q in queries) / 1000 for r in rounds]
+    print(f'| {NAMES[e]} | ' + ' | '.join(f'{t:.2f} s' for t in each) + f' | {100 * (max(each) / min(each) - 1):.1f}% |')
+gaps = []
+for e in engines:
+    for q in queries:
+        each = [statistics.median(runs[e, q, r]) for r in rounds]
+        gaps.append((max(each) / min(each) - 1, NAMES[e], q))
+print('\nLargest gaps between rounds: ' + ', '.join(f'{e} {q} {100 * g:.0f}%' for g, e, q in sorted(gaps, reverse=True)[:5]))
+
+print('\n| Query | ' + ' | '.join(NAMES[e] for e in engines) + ' |\n|---|' + '---:|' * len(engines))
+for q in queries:
+    print(f'| Q{int(q[1:])} | ' + ' | '.join(f'{time[e, q]:,.0f}' for e in engines) + ' |')
