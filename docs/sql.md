@@ -180,7 +180,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **`rowid`**: Computed as file row offset plus position, with data files ordered by sequence number. Values are deterministic within a snapshot and stable under appends and merge-on-read deletes. `UPDATE` assigns new values to modified rows; compaction, or dropping a fully deleted data file, renumbers later rows.
 - **`duckdb_functions()`**: Lists DuckDB's overloads and types of the functions that iceblood has, and the session's macros with `macro_definition` `NULL`. Functions that only iceblood has are not listed.
 - **Catalog views**: Cover the current catalog and the session's temporary relations. Object ids are 0. `estimated_size` is `total-records` from the snapshot summary. Tables at the root of `--folder` have an empty `table_schema`, where DuckDB uses `main`.
-- **`COLLATE`**: Lists and structs, `mode`, and `GLOB` compare text without its collation, and `CREATE TABLE AS` does not store it.
+- **`COLLATE`**: `mode` compares text without its collation, and `CREATE TABLE AS` does not store it.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
 - **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
@@ -198,7 +198,8 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list. `recurring.t` without `USING KEY`
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
-- Subqueries that read both sides in the `ON` condition of an outer, `SEMI`, or `ANTI` join, and any subquery in the condition of an `ASOF` join
+- Subqueries in the condition of an `ASOF` join
+- A recursive CTE inside the recursive part of another
 - Subqueries inside lambdas
 
 ### Planner limits
