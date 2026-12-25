@@ -1,0 +1,635 @@
+/// Two-phase (`Pre`/`Post`), three-state (`Exact | Inexact | Unsupported`) filter pushdown protocol.
+///
+/// Modeled on DataFusion's `FilterPushdown` architecture while avoiding its production pitfalls:
+/// - 3-state `PushState` (fixing DataFusion #18856): scans using a filter only for stats/RG/page or
+///   dynamic `LiveFilter` pruning return `Inexact`, retaining the parent residual filter while
+///   signaling producers that the filter IS actively consumed.
+/// - `PushPred.Dynamic` carries no `Eq`/`Hash` (#19641) and is never constant-folded away even when
+///   its initial `LiveBound` is trivially true (#22949).
+/// - Recursive CTE boundaries (`.Recurse`) never accept outer filters and isolate inner iterations (#26054/#27130).
+namespace engine
+
+/// Pushdown phase: static logical predicates (`Pre`) vs dynamic runtime filters (`Post`).
+@derive(Copy, Eq, Show)
+pub enum PushPhase {
+    Pre
+    Post
+}
+
+/// Three-state child response to a pushed filter.
+@derive(Copy, Eq, Show)
+pub enum PushState {
+    /// Child enforces the filter on every emitted row; parent may drop the residual predicate.
+    Exact
+    /// Child actively uses the filter for file/RG/page/stats or dynamic pruning, but may still
+    /// emit non-matching rows; parent MUST retain its residual filter, while producers know it is consumed.
+    Inexact
+    /// Child cannot consume the filter at all.
+    Unsupported
+}
+
+/// Whether the filter is actively consumed (`Exact` or `Inexact`).
+pub fn PushState.is_used(s: PushState) -> bool { s != .Unsupported }
+
+/// Combines per-branch states (e.g. across `UNION` branches): `Exact` iff `.all()` branches
+/// enforce exact, `Inexact` if any branch prunes, else `Unsupported`.
+pub fn PushState.all_branches(states: Vec<PushState>) -> PushState {
+    if states.len() == 0 { return .Unsupported }
+    if states.all(|s: PushState| -> bool { s == .Exact }) { return .Exact }
+    if states.any(|s: PushState| -> bool { s != .Unsupported }) { return .Inexact }
+    .Unsupported
+}
+
+/// A predicate pushed through the plan tree.
+/// Intentionally omits `Eq` and `Hash` (DataFusion #19641) so dynamic live-filter descriptors are
+/// never conflated by CSE or erased by constant folding when unbounded (#22949).
+pub enum PushPred {
+    /// Static logical SQL predicate pushed in `Pre` phase.
+    Static(exec.Ex)
+    /// Dynamic runtime filter (`LiveFilter` / `Keys`) targeting column `id` of type `col_typ` in `Post` phase.
+    Dynamic { id: u64, col_typ: exec.Type, live_id: u64 }
+}
+
+/// Outcome of pushing `filters` into a `Plan` subtree: rewritten plan plus one `PushState` per input filter.
+pub struct PushResult {
+    pub plan: Plan,
+    pub states: Vec<PushState>,
+}
+
+/// Top-down filter gathering: extracts filters originating at `p` for `phase`.
+pub fn gather_filters(p: Plan, phase: PushPhase, columns: Vec<ColumnInfo>) -> Vec<PushPred> {
+    match phase {
+        .Pre => match p {
+            .Filter { all, .. } => [.Static(e.clone()) for e in all],
+            .Join { join, .. } => [.Static(e.clone()) for e in join.on],
+            .Region { inner } => [.Static(e.clone()) for e in inner.all],
+            _ => [],
+        },
+        .Post => gather_post_filters(p, columns),
+    }
+}
+
+priv fn gather_post_filters(p: Plan, columns: Vec<ColumnInfo>) -> Vec<PushPred> {
+    match p {
+        .Sort { input, keys, limit: .Some(_), .. } if keys.len() > 0 => {
+            let id: u64 = keys[0].id
+            let t: exec.Type = if id < columns.len() { columns[id].typ } else { .Null }
+            if is_live_col_type(t) { [.Dynamic { id: id, col_typ: t, live_id: id + 1 }] } else { [] }
+        }
+        .Aggregate { input, agg } => {
+            if is_extremum_agg(agg, input, columns) is .Some((col_id, _)) {
+                let t: exec.Type = if col_id < columns.len() { columns[col_id].typ } else { .Null }
+                [.Dynamic { id: col_id, col_typ: t, live_id: col_id + 1 }]
+            } else {
+                []
+            }
+        }
+        _ => [],
+    }
+}
+
+/// Whether `agg` over `input` is an ungrouped single-column `MIN(col)` or `MAX(col)` eligible for a
+/// dynamic `LiveFilter` producer (excluding floats/NaN and wide decimals). Returns `(col_id, is_max)`.
+pub fn is_extremum_agg(agg: AggInfo, input: Plan, columns: Vec<ColumnInfo>) -> Option<(u64, bool)> {
+    if agg.keys.len() > 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() == 0 { return .None }
+    let kind: exec.AggKind = agg.aggs[0].kind
+    if !(kind is .Min | .Max) || agg.aggs[0].arg.len() != 1 || agg.aggs[0].arg[0].op != .Col { return .None }
+    let col_id: u64 = agg.aggs[0].arg[0].v.to_u64()
+    let t: exec.Type = agg.aggs[0].arg[0].typ
+    if !is_live_col_type(t) { return .None }
+    for a in agg.aggs {
+        if a.kind != kind || a.distinct || a.arg.len() != 1 || a.arg[0] != agg.aggs[0].arg[0] { return .None }
+    }
+    let state: PushState = can_push_live(input, agg.aggs[0].arg[0], columns)
+    if state.is_used() { .Some((col_id, kind == .Max)) } else { .None }
+}
+
+/// Whether type `t` has a total ordering compatible with `LiveFilter` / Parquet min-max bounds (no `Double`/NaN, no wide decimal).
+priv fn is_live_col_type(t: exec.Type) -> bool {
+    (is_whole(t) && !can_be_wide(t)) || t == .Text
+}
+
+/// Uniform top-down / bottom-up pushdown entry point across all `Plan` nodes.
+pub fn handle_pushdown(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    match p {
+        .Scan { .. } => push_scan(p, filters, columns),
+        .Filter { .. } => push_filter(p, phase, filters, columns),
+        .Project { .. } => push_project(p, phase, filters, columns),
+        .Window { .. } => push_window(p, phase, filters, columns),
+        .Set { .. } => push_set(p, phase, filters, columns),
+        .Aggregate { .. } => push_aggregate(p, phase, filters, columns),
+        .Join { .. } => push_join(p, phase, filters, columns),
+        .Region { .. } => push_region(p, phase, filters, columns),
+        .Sort { .. } => push_sort(p, phase, filters, columns),
+        .Unnest { .. } => push_unnest(p, phase, filters, columns),
+        .Match { .. } => push_match(p, phase, filters, columns),
+        .Recurse { base, step, ids, step_ids, cycle } => {
+            // Recursive CTE isolation (#26054/#27130): never push outer filters into fixpoint steps.
+            let b: PushResult = handle_pushdown(base, phase, [], columns)
+            let s: PushResult = handle_pushdown(step, phase, [], columns)
+            let out = Plan.Recurse { base: b.plan, step: s.plan, ids: ids.clone(), step_ids: step_ids.clone(), cycle: cycle.clone() }
+            PushResult { plan: move out, states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+        }
+        _ => PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) },
+    }
+}
+
+/// Runs `Pre`-phase static pushdown over `p`, pushing remaining filters through `Project`, `Window`
+/// partition columns, `Set`/`Union`, `Aggregate` keys, `Join`/`Region`, and unlimited `Sort`.
+pub fn pushdown_pre(p: Plan, columns: Vec<ColumnInfo>) -> Plan {
+    handle_pushdown(p, .Pre, [], columns).plan
+}
+
+/// Runs `Post`-phase dynamic pushdown check to test whether a `LiveFilter` on `key_expr` can reach
+/// at least one underlying scan (through `Filter`, `Project`, `Set(UnionAll)`, `Window` partition keys, `Join`/`Region`).
+pub fn can_push_live(p: Plan, key_expr: exec.Ex, columns: Vec<ColumnInfo>) -> PushState {
+    if key_expr.op != .Col || !is_live_col_type(key_expr.typ) { return .Unsupported }
+    let pred = PushPred.Dynamic { id: key_expr.v.to_u64(), col_typ: key_expr.typ, live_id: key_expr.v.to_u64() + 1 }
+    let res: PushResult = handle_pushdown(p, .Post, [move pred], columns)
+    if res.states.len() > 0 { res.states[0] } else { .Unsupported }
+}
+
+/// `Scan` leaf: classifies each pushed filter into `Exact`, `Inexact`, or `Unsupported`.
+priv fn push_scan(p: Plan, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Scan { table, ids, fields, filter, extra } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let next_filter: Vec<exec.Ex> = filter.clone()
+    let states: Vec<PushState> = []
+    for f in filters {
+        match f {
+            .Static(e) => {
+                if e.draws() || !e.within(ids) {
+                    states.push(.Unsupported)
+                    continue
+                }
+                let st: PushState = classify_scan_static(e, columns)
+                if st != .Unsupported { add_new(mut next_filter, e) }
+                states.push(st)
+            }
+            .Dynamic { id, col_typ, .. } => {
+                // Never constant-folded away (#22949); dynamic bounds always prune inexactly (#18856).
+                let ok: bool = ids.contains(id) && is_live_col_type(col_typ) && !is_place_col(ids, fields, id)
+                states.push(if ok { .Inexact } else { .Unsupported })
+            }
+        }
+    }
+    PushResult {
+        plan: Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move next_filter, extra: extra.clone() },
+        states: move states,
+    }
+}
+
+priv fn is_place_col(ids: Vec<u64>, fields: Vec<u64>, id: u64) -> bool {
+    for i in 0..ids.len() { if ids[i] == id { return fields[i] == PLACE } }
+    false
+}
+
+/// Classifies a static predicate on scan columns as `Exact` (enforced directly per row by `Scan`)
+/// or `Inexact` (used for file/RG/page stats pruning only; parent keeps residual).
+priv fn classify_scan_static(e: exec.Ex, columns: Vec<ColumnInfo>) -> PushState {
+    if e.op == .And {
+        return PushState.all_branches([classify_scan_static(a, columns) for a in e.args])
+    }
+    if e.op == .Or {
+        // OR disjuncts feed `ScanSpec.either` for file/RG/page stats pruning only (rows come out unfiltered).
+        return .Inexact
+    }
+    if e.op is .Eq | .Less | .LessEq | .NotEq && e.args.len() == 2 {
+        let col_side: Option<view exec.Ex> = if e.args[0].op == .Col && e.args[1].op == .Const {
+            .Some(e.args[0])
+        } else if e.args[1].op == .Col && e.args[0].op == .Const {
+            .Some(e.args[1])
+        } else {
+            .None
+        }
+        if col_side is .Some(c) {
+            let val: view exec.Ex = if e.args[0].op == .Const { e.args[0] } else { e.args[1] }
+            if c.typ == .Double { return .Inexact }
+            if is_whole(c.typ) && !can_be_wide(c.typ) && !is_wide(val) { return .Exact }
+            if c.typ == .Text && e.op == .Eq { return .Exact }
+            if c.typ == .Text { return .Inexact }
+        }
+    }
+    if e.op == .In && e.args.len() >= 2 && e.args[0].op == .Col && e.args[1..].all(|x: exec.Ex| -> bool { x.op == .Const }) {
+        let t: exec.Type = e.args[0].typ
+        if (is_whole(t) && !can_be_wide(t)) || t == .Text { return .Exact }
+        return .Inexact
+    }
+    if e.op == .IsNull && e.args.len() == 1 && e.args[0].op == .Col {
+        // `only_null` skips files/RGs/pages; residual check still runs.
+        return .Inexact
+    }
+    // Any other non-volatile expression over scan columns can still supply stats/needle pruning.
+    .Inexact
+}
+
+/// `Filter` node: combines its own predicates with incoming filters, drops own predicates only when `Exact`.
+priv fn push_filter(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Filter { input, all } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let combined: Vec<PushPred> = []
+    for f in filters { combined.push(f.clone()) }
+    let own_start: u64 = combined.len()
+    if phase == .Pre {
+        for e in all { combined.push(.Static(e.clone())) }
+    }
+    let child: PushResult = handle_pushdown(input, phase, combined, columns)
+    let out_states: Vec<PushState> = [child.states[i] for i in 0..own_start]
+    let kept: Vec<exec.Ex> = []
+    if phase == .Pre {
+        for i in 0..all.len() {
+            if child.states[own_start + i] != .Exact { kept.push(all[i].clone()) }
+        }
+    } else {
+        kept = all.clone()
+    }
+    PushResult { plan: filter_over(child.plan, kept), states: move out_states }
+}
+
+/// `Project` node: remaps column IDs through `items` and forwards remapped predicates to `input`.
+priv fn push_project(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Project { input, items } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let from_ids: Vec<u64> = [id for (id, _) in items]
+    let to_exprs: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+    let in_outs: Vec<u64> = input.outputs()
+    let down: Vec<PushPred> = []
+    let map_idx: Vec<Option<u64>> = []
+    for f in filters {
+        match f {
+            .Static(e) => {
+                if e.draws() {
+                    map_idx.push(.None)
+                    continue
+                }
+                let mapped: exec.Ex = e.replace(from_ids, to_exprs)
+                if !mapped.draws() && !can_fail(mapped) && mapped.within(in_outs) {
+                    map_idx.push(.Some(down.len()))
+                    down.push(.Static(move mapped))
+                } else {
+                    map_idx.push(.None)
+                }
+            }
+            .Dynamic { id, col_typ, live_id } => {
+                let target: Option<u64> = project_bare_col(items, id)
+                if target is .Some(tid) && in_outs.contains(tid) {
+                    map_idx.push(.Some(down.len()))
+                    down.push(.Dynamic { id: tid, col_typ: col_typ, live_id: live_id })
+                } else {
+                    map_idx.push(.None)
+                }
+            }
+        }
+    }
+    let child: PushResult = handle_pushdown(input, phase, down, columns)
+    let states: Vec<PushState> = [if m is .Some(k) { child.states[k] } else { .Unsupported } for m in map_idx]
+    PushResult { plan: Plan.Project { input: child.plan, items: items.clone() }, states: move states }
+}
+
+priv fn project_bare_col(items: Vec<(u64, exec.Ex)>, id: u64) -> Option<u64> {
+    for (to, e) in items {
+        if to == id { return if e.op == .Col { .Some(e.v.to_u64()) } else { .None } }
+    }
+    .None
+}
+
+/// `Window` node: pushes static (`Pre`) and dynamic (`Post`) filters on columns in the common
+/// `PARTITION BY` of every window call (plus columns proven equal in `input`).
+priv fn push_window(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Window { input, calls } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let shared: Vec<u64> = window_partition_cols(input, calls)
+    let down: Vec<PushPred> = []
+    let map_idx: Vec<Option<(u64, bool)>> = []
+    for f in filters {
+        match f {
+            .Static(e) => {
+                if e.draws() || shared.len() == 0 {
+                    map_idx.push(.None)
+                } else if e.within(shared) {
+                    map_idx.push(.Some((down.len(), false)))
+                    down.push(.Static(e.clone()))
+                } else if e.op == .Or {
+                    if exec.implied(e, shared) is .Some(w) {
+                        map_idx.push(.Some((down.len(), true)))
+                        down.push(.Static(move w))
+                    } else {
+                        map_idx.push(.None)
+                    }
+                } else {
+                    map_idx.push(.None)
+                }
+            }
+            .Dynamic { id, col_typ, live_id } => {
+                if shared.contains(id) {
+                    map_idx.push(.Some((down.len(), false)))
+                    down.push(.Dynamic { id: id, col_typ: col_typ, live_id: live_id })
+                } else {
+                    map_idx.push(.None)
+                }
+            }
+        }
+    }
+    let child: PushResult = handle_pushdown(input, phase, down, columns)
+    let states: Vec<PushState> = []
+    for m in map_idx {
+        match m {
+            .None => states.push(.Unsupported),
+            .Some((k, weakened)) => {
+                let s: PushState = child.states[k]
+                // An implied partition filter from an OR can only prune inexactly; parent keeps the full OR.
+                states.push(if weakened && s == .Exact { .Inexact } else { s })
+            }
+        }
+    }
+    PushResult { plan: Plan.Window { input: child.plan, calls: calls.clone() }, states: move states }
+}
+
+/// `Set` (`UNION ALL` / `UNION` / `INTERSECT` / `EXCEPT`) node: fans out filters to both branches,
+/// combining branch states with 3-state semantics (`Exact` iff `.all()` branches exact, `Inexact` if any prunes).
+priv fn push_set(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Set { kind, left, right, ids, left_ids, right_ids } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let l_cols: Vec<exec.Ex> = [exec.Ex.col(id, columns[id].typ) for id in left_ids]
+    let r_cols: Vec<exec.Ex> = [exec.Ex.col(id, columns[id].typ) for id in right_ids]
+    let l_down: Vec<PushPred> = []
+    let r_down: Vec<PushPred> = []
+    let map_idx: Vec<Option<u64>> = []
+    for f in filters {
+        match f {
+            .Static(e) => {
+                if e.draws() {
+                    map_idx.push(.None)
+                    continue
+                }
+                map_idx.push(.Some(l_down.len()))
+                l_down.push(.Static(e.replace(ids, l_cols)))
+                r_down.push(.Static(e.replace(ids, r_cols)))
+            }
+            .Dynamic { id, col_typ, live_id } => {
+                // Dynamic LiveFilter pushdown streams through UNION ALL branches.
+                if kind != .UnionAll {
+                    map_idx.push(.None)
+                    continue
+                }
+                if place_in(ids, id) is .Some(pos) {
+                    map_idx.push(.Some(l_down.len()))
+                    l_down.push(.Dynamic { id: left_ids[pos], col_typ: col_typ, live_id: live_id })
+                    r_down.push(.Dynamic { id: right_ids[pos], col_typ: col_typ, live_id: live_id })
+                } else {
+                    map_idx.push(.None)
+                }
+            }
+        }
+    }
+    let l_res: PushResult = handle_pushdown(left, phase, l_down, columns)
+    let r_res: PushResult = handle_pushdown(right, phase, r_down, columns)
+    let states: Vec<PushState> = []
+    for m in map_idx {
+        match m {
+            .None => states.push(.Unsupported),
+            .Some(k) => states.push(PushState.all_branches([l_res.states[k], r_res.states[k]])),
+        }
+    }
+    PushResult {
+        plan: Plan.Set { kind: kind, left: l_res.plan, right: r_res.plan, ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone() },
+        states: move states,
+    }
+}
+
+/// `Aggregate` node: pushes predicates referencing only grouping keys (when no grouping sets).
+priv fn push_aggregate(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Aggregate { input, agg } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    if agg.sets.len() > 0 || agg.keys.len() == 0 {
+        let child: PushResult = handle_pushdown(input, phase, [], columns)
+        return PushResult { plan: Plan.Aggregate { input: child.plan, agg: agg.clone() }, states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let key_ids: Vec<u64> = [id for (id, _) in agg.keys]
+    let key_exprs: Vec<exec.Ex> = [e.clone() for (_, e) in agg.keys]
+    let down: Vec<PushPred> = []
+    let map_idx: Vec<Option<u64>> = []
+    for f in filters {
+        match f {
+            .Static(e) => {
+                if !e.draws() && e.within(key_ids) {
+                    let mapped: exec.Ex = e.replace(key_ids, key_exprs)
+                    if !mapped.draws() && !can_fail(mapped) {
+                        map_idx.push(.Some(down.len()))
+                        down.push(.Static(move mapped))
+                        continue
+                    }
+                }
+                map_idx.push(.None)
+            }
+            .Dynamic { id, col_typ, live_id } => {
+                if project_bare_col(agg.keys, id) is .Some(tid) {
+                    map_idx.push(.Some(down.len()))
+                    down.push(.Dynamic { id: tid, col_typ: col_typ, live_id: live_id })
+                } else {
+                    map_idx.push(.None)
+                }
+            }
+        }
+    }
+    let child: PushResult = handle_pushdown(input, phase, down, columns)
+    let states: Vec<PushState> = [if m is .Some(k) { child.states[k] } else { .Unsupported } for m in map_idx]
+    PushResult { plan: Plan.Aggregate { input: child.plan, agg: agg.clone() }, states: move states }
+}
+
+/// `Join` node: pushes filters to preserved sides (`Inner` -> both, `Left`/`Semi`/`Anti`/`Mark` -> left only, `Full` -> none).
+priv fn push_join(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Join { left, right, join } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let l_outs: Vec<u64> = left.outputs()
+    let r_outs: Vec<u64> = right.outputs()
+    let l_down: Vec<PushPred> = []
+    let r_down: Vec<PushPred> = []
+    // (side: 0=none, 1=left, 2=right; index)
+    let routed: Vec<(u8, u64)> = []
+    let allow_left: bool = !join.keeps_right() && !join.lone
+    let allow_right: bool = join.kind == .Inner && !join.lone && !join.nearest
+    for f in filters {
+        match f {
+            .Static(e) => {
+                if e.draws() {
+                    routed.push((0, 0))
+                } else if allow_left && e.within(l_outs) {
+                    routed.push((1, l_down.len()))
+                    l_down.push(.Static(e.clone()))
+                } else if allow_right && e.within(r_outs) {
+                    routed.push((2, r_down.len()))
+                    r_down.push(.Static(e.clone()))
+                } else {
+                    routed.push((0, 0))
+                }
+            }
+            .Dynamic { id, col_typ, live_id } => {
+                if allow_left && l_outs.contains(id) {
+                    routed.push((1, l_down.len()))
+                    l_down.push(.Dynamic { id: id, col_typ: col_typ, live_id: live_id })
+                } else if allow_right && r_outs.contains(id) {
+                    routed.push((2, r_down.len()))
+                    r_down.push(.Dynamic { id: id, col_typ: col_typ, live_id: live_id })
+                } else {
+                    routed.push((0, 0))
+                }
+            }
+        }
+    }
+    let l_res: PushResult = handle_pushdown(left, phase, l_down, columns)
+    let r_res: PushResult = handle_pushdown(right, phase, r_down, columns)
+    let states: Vec<PushState> = []
+    for (side, k) in routed {
+        if side == 1 {
+            states.push(l_res.states[k])
+        } else if side == 2 {
+            states.push(r_res.states[k])
+        } else {
+            states.push(.Unsupported)
+        }
+    }
+    PushResult { plan: Plan.Join { left: l_res.plan, right: r_res.plan, join: join.clone() }, states: move states }
+}
+
+/// `Region` node: pushes single-part predicates to their owning preserved part.
+priv fn push_region(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Region { inner } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let keeps_right: bool = inner.hung.any(|h: Hung| -> bool { h.join.keeps_right() })
+    let outs: Vec<Vec<u64>> = [q.outputs() for q in inner.parts]
+    let part_down: Vec<Vec<PushPred>> = [[] for _ in inner.parts]
+    let routed: Vec<Option<(u64, u64)>> = []
+    for f in filters {
+        if keeps_right {
+            routed.push(.None)
+            continue
+        }
+        match f {
+            .Static(e) => {
+                let target: Option<u64> = if e.draws() { .None } else { sole_part(e, outs) }
+                if target is .Some(pi) {
+                    routed.push(.Some((pi, part_down[pi].len())))
+                    part_down[pi].push(.Static(e.clone()))
+                } else {
+                    routed.push(.None)
+                }
+            }
+            .Dynamic { id, col_typ, live_id } => {
+                let target: Option<(u64, u64)> = region_dynamic_target(inner, outs, id)
+                if target is .Some((pi, pid)) {
+                    routed.push(.Some((pi, part_down[pi].len())))
+                    part_down[pi].push(.Dynamic { id: pid, col_typ: col_typ, live_id: live_id })
+                } else {
+                    routed.push(.None)
+                }
+            }
+        }
+    }
+    let reg: Region = inner.clone()
+    let part_states: Vec<Vec<PushState>> = []
+    for pi in 0..reg.parts.len() {
+        let res: PushResult = handle_pushdown(reg.parts[pi], phase, part_down[pi].clone(), columns)
+        reg.parts[pi] = res.plan
+        part_states.push(move res.states)
+    }
+    for h in mut reg.hung {
+        let res: PushResult = handle_pushdown(h.plan, phase, [], columns)
+        h.plan = res.plan
+    }
+    let states: Vec<PushState> = [if r is .Some((pi, k)) { part_states[pi][k] } else { .Unsupported } for r in routed]
+    PushResult { plan: Plan.Region { inner: move reg }, states: move states }
+}
+
+/// Finds the part index and column ID in `inner.parts` that can consume a dynamic filter on `id`,
+/// preferring a scannable part directly owning `id` or proven equal to `id` via inner-join equalities.
+priv fn region_dynamic_target(inner: Region, outs: Vec<Vec<u64>>, id: u64) -> Option<(u64, u64)> {
+    let candidates: Vec<u64> = [id]
+    for e in inner.all {
+        if column_pair(e) is .Some((a, b)) {
+            if a == id && !candidates.contains(b) { candidates.push(b) }
+            if b == id && !candidates.contains(a) { candidates.push(a) }
+        }
+    }
+    // Prefer a part that actually has an underlying scan.
+    for cid in candidates {
+        for pi in 0..outs.len() {
+            if outs[pi].contains(cid) && lone_scan(inner.parts[pi]) is .Some(_) { return .Some((pi, cid)) }
+        }
+    }
+    for cid in candidates {
+        for pi in 0..outs.len() {
+            if outs[pi].contains(cid) { return .Some((pi, cid)) }
+        }
+    }
+    .None
+}
+
+/// `Sort` node: transparent when unbounded (`limit is .None && offset == 0`); opaque barrier otherwise.
+priv fn push_sort(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Sort { input, keys, limit, offset } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let transparent: bool = limit is .None && offset == 0
+    let child: PushResult = handle_pushdown(input, phase, if transparent { filters.clone() } else { [] }, columns)
+    let states: Vec<PushState> = if transparent { child.states } else { Vec.filled<PushState>(filters.len(), .Unsupported) }
+    PushResult { plan: Plan.Sort { input: child.plan, keys: keys.clone(), limit: limit, offset: offset }, states: move states }
+}
+
+/// `Unnest` node: pushes predicates referencing only columns from `input`.
+priv fn push_unnest(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Unnest { input, lists, ids, place, keep } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let mine: Vec<u64> = input.outputs()
+    let down: Vec<PushPred> = []
+    let map_idx: Vec<Option<u64>> = []
+    for f in filters {
+        let ok: bool = match f {
+            .Static(e) => !e.draws() && e.within(mine),
+            .Dynamic { id, .. } => mine.contains(id),
+        }
+        if ok {
+            map_idx.push(.Some(down.len()))
+            down.push(f.clone())
+        } else {
+            map_idx.push(.None)
+        }
+    }
+    let child: PushResult = handle_pushdown(input, phase, down, columns)
+    let states: Vec<PushState> = [if m is .Some(k) { child.states[k] } else { .Unsupported } for m in map_idx]
+    PushResult { plan: Plan.Unnest { input: child.plan, lists: lists.clone(), ids: ids.clone(), place: place, keep: keep }, states: move states }
+}
+
+/// `Match` node: pushes predicates strictly within `spec.partition` (that are kept in output).
+priv fn push_match(p: Plan, phase: PushPhase, filters: Vec<PushPred>, columns: Vec<ColumnInfo>) -> PushResult {
+    let .Match { input, spec } = p else {
+        return PushResult { plan: p.clone(), states: Vec.filled<PushState>(filters.len(), .Unsupported) }
+    }
+    let shared: Vec<u64> = [x for x in spec.partition if spec.keep.contains(x)]
+    let down: Vec<PushPred> = []
+    let map_idx: Vec<Option<u64>> = []
+    for f in filters {
+        let ok: bool = match f {
+            .Static(e) => !e.draws() && shared.len() > 0 && e.within(shared),
+            .Dynamic { id, .. } => shared.contains(id),
+        }
+        if ok {
+            map_idx.push(.Some(down.len()))
+            down.push(f.clone())
+        } else {
+            map_idx.push(.None)
+        }
+    }
+    let child: PushResult = handle_pushdown(input, phase, down, columns)
+    let states: Vec<PushState> = [if m is .Some(k) { child.states[k] } else { .Unsupported } for m in map_idx]
+    PushResult { plan: Plan.Match { input: child.plan, spec: spec.clone() }, states: move states }
+}

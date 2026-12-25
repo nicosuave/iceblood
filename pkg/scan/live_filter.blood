@@ -1,0 +1,562 @@
+/// Generation-stamped dynamic runtime filters (`LiveFilter`) and O(1) epoch trackers (`LiveTracker`).
+///
+/// Producers (Top-K, `first_groups`, uncorrelated filtered `MIN`/`MAX`) monotonically tighten
+/// bounds inside `LiveFilter`, bumping an atomic generation counter on every effective change.
+/// Scan workers poll `LiveTracker` at row-group and batch boundaries with a single atomic load;
+/// when the generation advances, they snapshot the tightened `LiveBound` and prune disqualified
+/// row groups, pages, and rows before fetching or decoding payload columns (DataFusion #22450).
+///
+/// Safeguards from DataFusion production issues:
+/// - `LiveFilter` intentionally omits `Eq` and `Hash` (#19641) so CSE/dedup never conflates handles.
+/// - Initial unbounded state (`is_trivially_true`) must never be constant-folded away (#22949).
+/// - `LiveFilter.reset()` restores the unbounded state and bumps `gen` for recursive CTE isolation (#26054/#27130).
+namespace scan
+
+/// Domain kind tracked by a [[LiveBound]].
+@derive(Copy, Eq, Show)
+pub enum BoundKind {
+    Int
+    Text
+}
+
+/// Inclusivity of a dynamic bound endpoint.
+@derive(Copy, Eq, Show)
+pub enum BoundEdge {
+    Inclusive
+    Exclusive
+}
+
+/// Whether NULL values pass a dynamic bound.
+@derive(Copy, Eq, Show)
+pub enum NullPolicy {
+    Accept
+    Reject
+}
+
+/// Snapshot of a dynamic filter's current bounds on scan column `col`.
+/// Unbounded sides (`!has_lo` / `!has_hi`) represent an open bound (`true`); never fold away when unbounded (#22949).
+pub struct LiveBound {
+    pub col: u64,
+    pub kind: BoundKind,
+    pub has_lo: bool = false,
+    pub has_hi: bool = false,
+    pub lo: i64 = std.i64.MIN,
+    pub hi: i64 = std.i64.MAX,
+    pub lo_inc: bool = true,
+    pub hi_inc: bool = true,
+    pub text_lo: Vec<u8> = [],
+    pub text_hi: Vec<u8> = [],
+    /// Whether NULL rows are accepted (e.g. `NULLS FIRST` top-K accepts NULLs; `MIN`/`MAX` rejects them).
+    pub accept_nulls: bool = true,
+    /// True once bounds prove no row can satisfy the filter.
+    pub empty: bool = false,
+}
+
+/// Constructs an unbounded (trivially true) [[LiveBound]] for column `col`.
+pub fn LiveBound.unbounded(col: u64, kind: BoundKind, accept_nulls: bool = true) -> LiveBound {
+    LiveBound { col: col, kind: kind, accept_nulls: accept_nulls }
+}
+
+/// Whether the bound currently accepts every value (including NULLs).
+pub fn LiveBound.is_trivially_true(b: LiveBound) -> bool {
+    !b.empty && !b.has_lo && !b.has_hi && b.accept_nulls
+}
+
+/// Whether the bound can reject at least some values or NULLs.
+pub fn LiveBound.is_active(b: LiveBound) -> bool {
+    b.empty || b.has_lo || b.has_hi || !b.accept_nulls
+}
+
+/// Converts integer bounds into an inclusive `[lo, hi]` interval, or `.None` if unsatisfiable.
+pub fn LiveBound.effective_int_range(b: LiveBound) -> Option<(i64, i64)> {
+    if b.empty || b.kind != .Int { return .None }
+    let lo: i64 = if !b.has_lo {
+        std.i64.MIN
+    } else if b.lo_inc {
+        b.lo
+    } else if b.lo == std.i64.MAX {
+        return .None
+    } else {
+        b.lo + 1
+    }
+    let hi: i64 = if !b.has_hi {
+        std.i64.MAX
+    } else if b.hi_inc {
+        b.hi
+    } else if b.hi == std.i64.MIN {
+        return .None
+    } else {
+        b.hi - 1
+    }
+    if lo > hi { .None } else { .Some((lo, hi)) }
+}
+
+/// Whether an integer range `[min_v, max_v]` (with `has_nulls`) can contain any row satisfying `b`.
+pub fn LiveBound.can_overlap_int(b: LiveBound, min_v: i64, max_v: i64, has_nulls: bool) -> bool {
+    if b.empty { return false }
+    if has_nulls && b.accept_nulls { return true }
+    if min_v > max_v { return false }
+    let .Some((lo, hi)) = b.effective_int_range() else { return false }
+    max_v >= lo && min_v <= hi
+}
+
+/// Whether a text range `[min_s, max_s]` (with `has_nulls`) can contain any row satisfying `b`.
+pub fn LiveBound.can_overlap_text(b: LiveBound, min_s: [u8], max_s: [u8], has_nulls: bool) -> bool {
+    if b.empty { return false }
+    if has_nulls && b.accept_nulls { return true }
+    if std.slice.cmp<u8>(min_s, max_s) == .Greater { return false }
+    if b.has_lo {
+        let c: Ordering = std.slice.cmp<u8>(max_s, b.text_lo)
+        if c == .Less || (!b.lo_inc && c == .Equal) { return false }
+    }
+    if b.has_hi {
+        let c: Ordering = std.slice.cmp<u8>(min_s, b.text_hi)
+        if c == .Greater || (!b.hi_inc && c == .Equal) { return false }
+    }
+    true
+}
+
+/// Whether a row group or page with leading order place `place_lo` (and `best_text` for text orders)
+/// in scan order `o` can still contain a row matching `b`.
+pub fn LiveBound.can_overlap_order(b: LiveBound, o: ScanOrder, place_lo: i64, best_text: [u8]) -> bool {
+    if b.empty { return false }
+    if b.col != o.col { return true }
+    // When nulls come first, `ANY_PLACE` starts at `i64.MIN` to account for possible nulls.
+    if o.nulls_first && b.accept_nulls && place_lo == std.i64.MIN { return true }
+    if b.kind == .Int {
+        if !o.descending {
+            if !b.has_hi { return true }
+            if b.hi == std.i64.MIN && !b.hi_inc { return false }
+            let eff_hi: i64 = if b.hi_inc { b.hi } else { b.hi - 1 }
+            return place_lo <= eff_hi
+        }
+        if !b.has_lo { return true }
+        if b.lo == std.i64.MAX && !b.lo_inc { return false }
+        let eff_lo: i64 = if b.lo_inc { b.lo } else { b.lo + 1 }
+        return place_lo <= o.place(eff_lo)
+    }
+    if !o.descending {
+        if !b.has_hi { return true }
+        let key_place: i64 = o.place(tabular.text_key(b.text_hi))
+        if place_lo > key_place { return false }
+        if best_text.len() > 0 {
+            let c: Ordering = std.slice.cmp<u8>(best_text, b.text_hi)
+            if c == .Greater || (!b.hi_inc && c == .Equal) { return false }
+        }
+        return true
+    }
+    if !b.has_lo { return true }
+    let key_place: i64 = o.place(tabular.text_key(b.text_lo))
+    if place_lo > key_place { return false }
+    if best_text.len() > 0 {
+        let c: Ordering = std.slice.cmp<u8>(best_text, b.text_lo)
+        if c == .Less || (!b.lo_inc && c == .Equal) { return false }
+    }
+    true
+}
+
+/// Converts an active integer [[LiveBound]] to an inclusive place bar for `o`, if representable.
+pub fn LiveBound.to_bar(b: LiveBound, o: ScanOrder) -> Option<i64> {
+    if b.kind != .Int || b.col != o.col { return .None }
+    if b.empty { return .Some(std.i64.MIN) }
+    if !o.descending {
+        if !b.has_hi { return .None }
+        if b.hi == std.i64.MIN && !b.hi_inc { return .Some(std.i64.MIN) }
+        return .Some(if b.hi_inc { b.hi } else { b.hi - 1 })
+    }
+    if !b.has_lo { return .None }
+    if b.lo == std.i64.MAX && !b.lo_inc { return .Some(std.i64.MIN) }
+    .Some(o.place(if b.lo_inc { b.lo } else { b.lo + 1 }))
+}
+
+/// Converts an active text [[LiveBound]] to `(bar_text, shut)` for `o`.
+pub fn LiveBound.to_text_bar(b: LiveBound, o: ScanOrder) -> Option<(Vec<u8>, bool)> {
+    if b.kind != .Text || b.col != o.col || b.empty { return .None }
+    if !o.descending && b.has_hi { return .Some((b.text_hi.clone(), !b.hi_inc)) }
+    if o.descending && b.has_lo { return .Some((b.text_lo.clone(), !b.lo_inc)) }
+    .None
+}
+
+/// Whether a constant / absent column value `v` satisfies `b`.
+pub fn LiveBound.matches_const(b: LiveBound, v: Const) -> bool {
+    if b.empty { return false }
+    match v {
+        .Null => b.accept_nulls,
+        .Int(x) => if b.kind == .Int { b.can_overlap_int(x, x, false) } else { true },
+        .Text(t) => if b.kind == .Text { b.can_overlap_text(t, t, false) } else { true },
+        .Long(_, _) | .Unread => true,
+    }
+}
+
+priv struct LiveInner {
+    priv gen: std.sync.Atomic<u64>,
+    priv complete: std.sync.Atomic<bool>,
+    priv init_col: u64,
+    priv init_kind: BoundKind,
+    priv init_accept_nulls: bool,
+    priv state: std.sync.Mutex<LiveBound>,
+}
+
+/// Thread-safe, generation-stamped dynamic runtime filter shared between producer and scan workers.
+/// Intentionally does NOT implement `Eq` or `Hash` (DataFusion #19641).
+pub struct LiveFilter {
+    priv inner: std.sync.Shared<LiveInner>,
+}
+
+/// Creates a new unbounded `LiveFilter` on column `col` with generation `0`.
+pub fn LiveFilter.new(col: u64, kind: BoundKind, accept_nulls: bool = true) -> LiveFilter {
+    LiveFilter {
+        inner: std.sync.Shared.new<LiveInner>(LiveInner {
+            gen: std.sync.Atomic.new(0u64),
+            complete: std.sync.Atomic.new(false),
+            init_col: col,
+            init_kind: kind,
+            init_accept_nulls: accept_nulls,
+            state: std.sync.Mutex.new<LiveBound>(LiveBound.unbounded(col, kind, accept_nulls)),
+        }),
+    }
+}
+
+/// Clones the shared handle (atomic reference-count increment).
+pub fn LiveFilter.share(lf: LiveFilter) -> LiveFilter {
+    LiveFilter { inner: lf.inner.share() }
+}
+
+/// Releases a handle, freeing the inner state once the last reference drops.
+pub fn LiveFilter.release(move lf: LiveFilter) {
+    let LiveFilter { inner } = move lf
+    std.sync.Shared.release_with<LiveInner>(move inner, |move x: LiveInner| {
+        let LiveInner { gen, complete, state, .. } = move x
+        let _ = std.sync.Atomic.into_inner(move gen)
+        let _ = std.sync.Atomic.into_inner(move complete)
+        let _ = std.sync.Mutex.into_inner(move state)
+    })
+}
+
+/// O(1) lock-free generation load for epoch checks.
+pub fn LiveFilter.generation(lf: LiveFilter) -> u64 {
+    lf.inner.with(|x: LiveInner| -> u64 { x.gen.load(.Acquire) })
+}
+
+/// Whether the producer has finished publishing all updates.
+pub fn LiveFilter.is_complete(lf: LiveFilter) -> bool {
+    lf.inner.with(|x: LiveInner| -> bool { x.complete.load(.Acquire) })
+}
+
+/// Marks the producer finished.
+pub fn LiveFilter.mark_complete(lf: LiveFilter) {
+    lf.inner.with(|x: LiveInner| { x.complete.store(true, .Release) })
+}
+
+/// Returns the current `(generation, bound)` snapshot.
+pub fn LiveFilter.snapshot(lf: LiveFilter) -> (u64, LiveBound) {
+    lf.inner.with(|x: LiveInner| -> (u64, LiveBound) { inner_snapshot(x) })
+}
+
+priv fn inner_snapshot(x: LiveInner) -> (u64, LiveBound) {
+    let b: LiveBound = x.state.with(|mut s: LiveBound| -> LiveBound { s.clone() })
+    let g: u64 = x.gen.load(.Acquire)
+    (g, move b)
+}
+
+/// Returns `.Some((gen, bound))` only if `gen != last_gen` (O(1) fast path without locking when unchanged).
+pub fn LiveFilter.poll_snapshot(lf: LiveFilter, last_gen: u64) -> Option<(u64, LiveBound)> {
+    lf.inner.with(|x: LiveInner| -> Option<(u64, LiveBound)> { inner_poll_snapshot(x, last_gen) })
+}
+
+priv fn inner_poll_snapshot(x: LiveInner, last_gen: u64) -> Option<(u64, LiveBound)> {
+    if x.gen.load(.Acquire) == last_gen { return .None }
+    let b: LiveBound = x.state.with(|mut s: LiveBound| -> LiveBound { s.clone() })
+    let g: u64 = x.gen.load(.Acquire)
+    .Some((g, move b))
+}
+
+/// Whether the bound is currently unsatisfiable (`empty == true`).
+pub fn LiveFilter.is_empty(lf: LiveFilter) -> bool {
+    lf.inner.with(|x: LiveInner| -> bool { inner_is_empty(x) })
+}
+
+priv fn inner_is_empty(x: LiveInner) -> bool {
+    if x.gen.load(.Acquire) == 0 { return false }
+    x.state.with(|mut s: LiveBound| -> bool { s.empty })
+}
+
+/// Marks the filter unsatisfiable and bumps `gen`.
+pub fn LiveFilter.mark_empty(lf: LiveFilter) -> bool {
+    lf.inner.with(|x: LiveInner| -> bool { inner_mark_empty(x) })
+}
+
+priv fn inner_mark_empty(x: LiveInner) -> bool {
+    let changed: bool = x.state.with(|mut s: LiveBound| -> bool {
+        if s.empty { return false }
+        s.empty = true
+        s.accept_nulls = false
+        true
+    })
+    if changed { let _ = x.gen.fetch_add(1u64, .AcqRel) }
+    changed
+}
+
+/// Resets the filter back to its initial unbounded state for reuse across recursive CTE iterations (#26054/#27130).
+/// Bumps `gen` so all trackers invalidate cached bounds.
+pub fn LiveFilter.reset(lf: LiveFilter) {
+    lf.inner.with(|x: LiveInner| { inner_reset(x) })
+}
+
+priv fn inner_reset(x: LiveInner) {
+    let (col, kind, nulls): (u64, BoundKind, bool) = (x.init_col, x.init_kind, x.init_accept_nulls)
+    x.state.with(|mut s: LiveBound| {
+        s = LiveBound.unbounded(col, kind, nulls)
+    })
+    x.complete.store(false, .Release)
+    let _ = x.gen.fetch_add(1u64, .AcqRel)
+}
+
+/// Tightens the integer upper bound (`col <= hi` or `col < hi`) and null policy.
+/// Returns true iff the bound strictly tightened and bumped `gen`.
+pub fn LiveFilter.tighten_int_upper(lf: LiveFilter, hi: i64, edge: BoundEdge, nulls: NullPolicy) -> bool {
+    lf.inner.with(|x: LiveInner| -> bool { inner_tighten_int_upper(x, hi, edge == .Inclusive, nulls == .Accept) })
+}
+
+priv fn inner_tighten_int_upper(x: LiveInner, hi: i64, inclusive: bool, accept_nulls: bool) -> bool {
+    let changed: bool = x.state.with(|mut s: LiveBound| -> bool {
+        if s.empty || s.kind != .Int { return false }
+        let did: bool = false
+        if !accept_nulls && s.accept_nulls {
+            s.accept_nulls = false
+            did = true
+        }
+        let tighter: bool = !s.has_hi || hi < s.hi || (hi == s.hi && !inclusive && s.hi_inc)
+        if tighter {
+            s.has_hi = true
+            s.hi = hi
+            s.hi_inc = inclusive
+            did = true
+        }
+        if !s.accept_nulls && s.effective_int_range() is .None {
+            s.empty = true
+            did = true
+        }
+        did
+    })
+    if changed { let _ = x.gen.fetch_add(1u64, .AcqRel) }
+    changed
+}
+
+/// Tightens the integer lower bound (`col >= lo` or `col > lo`) and null policy.
+/// Returns true iff the bound strictly tightened and bumped `gen`.
+pub fn LiveFilter.tighten_int_lower(lf: LiveFilter, lo: i64, edge: BoundEdge, nulls: NullPolicy) -> bool {
+    lf.inner.with(|x: LiveInner| -> bool { inner_tighten_int_lower(x, lo, edge == .Inclusive, nulls == .Accept) })
+}
+
+priv fn inner_tighten_int_lower(x: LiveInner, lo: i64, inclusive: bool, accept_nulls: bool) -> bool {
+    let changed: bool = x.state.with(|mut s: LiveBound| -> bool {
+        if s.empty || s.kind != .Int { return false }
+        let did: bool = false
+        if !accept_nulls && s.accept_nulls {
+            s.accept_nulls = false
+            did = true
+        }
+        let tighter: bool = !s.has_lo || lo > s.lo || (lo == s.lo && !inclusive && s.lo_inc)
+        if tighter {
+            s.has_lo = true
+            s.lo = lo
+            s.lo_inc = inclusive
+            did = true
+        }
+        if !s.accept_nulls && s.effective_int_range() is .None {
+            s.empty = true
+            did = true
+        }
+        did
+    })
+    if changed { let _ = x.gen.fetch_add(1u64, .AcqRel) }
+    changed
+}
+
+/// Tightens both integer bounds atomically under a single mutex acquisition.
+pub fn LiveFilter.tighten_int_range(lf: LiveFilter, lo: i64, lo_edge: BoundEdge, hi: i64, hi_edge: BoundEdge, nulls: NullPolicy) -> bool {
+    lf.inner.with(|x: LiveInner| -> bool { inner_tighten_int_range(x, lo, lo_edge == .Inclusive, hi, hi_edge == .Inclusive, nulls == .Accept) })
+}
+
+priv fn inner_tighten_int_range(x: LiveInner, lo: i64, lo_inc: bool, hi: i64, hi_inc: bool, accept_nulls: bool) -> bool {
+    let changed: bool = x.state.with(|mut s: LiveBound| -> bool {
+        if s.empty || s.kind != .Int { return false }
+        let did: bool = false
+        if !accept_nulls && s.accept_nulls {
+            s.accept_nulls = false
+            did = true
+        }
+        if !s.has_lo || lo > s.lo || (lo == s.lo && !lo_inc && s.lo_inc) {
+            s.has_lo = true
+            s.lo = lo
+            s.lo_inc = lo_inc
+            did = true
+        }
+        if !s.has_hi || hi < s.hi || (hi == s.hi && !hi_inc && s.hi_inc) {
+            s.has_hi = true
+            s.hi = hi
+            s.hi_inc = hi_inc
+            did = true
+        }
+        if !s.accept_nulls && s.effective_int_range() is .None {
+            s.empty = true
+            did = true
+        }
+        did
+    })
+    if changed { let _ = x.gen.fetch_add(1u64, .AcqRel) }
+    changed
+}
+
+/// Tightens the text upper bound (`col <= hi` or `col < hi`).
+pub fn LiveFilter.tighten_text_upper(lf: LiveFilter, hi: [u8], edge: BoundEdge, nulls: NullPolicy) -> bool {
+    lf.inner.with(|x: LiveInner| -> bool { inner_tighten_text_upper(x, hi, edge == .Inclusive, nulls == .Accept) })
+}
+
+priv fn inner_tighten_text_upper(x: LiveInner, hi: [u8], inclusive: bool, accept_nulls: bool) -> bool {
+    let changed: bool = x.state.with(|mut s: LiveBound| -> bool {
+        if s.empty || s.kind != .Text { return false }
+        let did: bool = false
+        if !accept_nulls && s.accept_nulls {
+            s.accept_nulls = false
+            did = true
+        }
+        let cmp: Ordering = if s.has_hi { std.slice.cmp<u8>(hi, s.text_hi) } else { .Less }
+        if !s.has_hi || cmp == .Less || (cmp == .Equal && !inclusive && s.hi_inc) {
+            s.has_hi = true
+            s.text_hi = hi.to_vec()
+            s.hi_inc = inclusive
+            did = true
+        }
+        if !s.accept_nulls && text_range_empty(s) {
+            s.empty = true
+            did = true
+        }
+        did
+    })
+    if changed { let _ = x.gen.fetch_add(1u64, .AcqRel) }
+    changed
+}
+
+/// Tightens the text lower bound (`col >= lo` or `col > lo`).
+pub fn LiveFilter.tighten_text_lower(lf: LiveFilter, lo: [u8], edge: BoundEdge, nulls: NullPolicy) -> bool {
+    lf.inner.with(|x: LiveInner| -> bool { inner_tighten_text_lower(x, lo, edge == .Inclusive, nulls == .Accept) })
+}
+
+priv fn inner_tighten_text_lower(x: LiveInner, lo: [u8], inclusive: bool, accept_nulls: bool) -> bool {
+    let changed: bool = x.state.with(|mut s: LiveBound| -> bool {
+        if s.empty || s.kind != .Text { return false }
+        let did: bool = false
+        if !accept_nulls && s.accept_nulls {
+            s.accept_nulls = false
+            did = true
+        }
+        let cmp: Ordering = if s.has_lo { std.slice.cmp<u8>(lo, s.text_lo) } else { .Greater }
+        if !s.has_lo || cmp == .Greater || (cmp == .Equal && !inclusive && s.lo_inc) {
+            s.has_lo = true
+            s.text_lo = lo.to_vec()
+            s.lo_inc = inclusive
+            did = true
+        }
+        if !s.accept_nulls && text_range_empty(s) {
+            s.empty = true
+            did = true
+        }
+        did
+    })
+    if changed { let _ = x.gen.fetch_add(1u64, .AcqRel) }
+    changed
+}
+
+priv fn text_range_empty(s: LiveBound) -> bool {
+    if !s.has_lo || !s.has_hi { return false }
+    let c: Ordering = std.slice.cmp<u8>(s.text_lo, s.text_hi)
+    c == .Greater || (c == .Equal && !(s.lo_inc && s.hi_inc))
+}
+
+/// Per-worker epoch cache for O(1) polling of a [[LiveFilter]] at RG and batch boundaries.
+pub struct LiveTracker {
+    pub last_gen: u64 = 0,
+    pub bound: Option<LiveBound> = .None,
+    pub checks: u64 = 0,
+    pub refreshes: u64 = 0,
+    pub groups_pruned: u64 = 0,
+    pub pages_pruned: u64 = 0,
+}
+
+pub fn LiveTracker.new() -> LiveTracker { LiveTracker {} }
+
+/// O(1) epoch check against `lf`. Only acquires the mutex and refreshes `bound` when `gen != last_gen`.
+pub fn LiveTracker.sync(mut t: LiveTracker, lf: LiveFilter) -> bool {
+    t.checks += 1
+    let g: u64 = lf.generation()
+    if g == t.last_gen { return false }
+    let (ng, b) = lf.snapshot()
+    t.last_gen = ng
+    t.bound = .Some(move b)
+    t.refreshes += 1
+    true
+}
+
+/// Installs a refreshed `(gen, bound)` snapshot obtained via [[Sink.live_snapshot]].
+pub fn LiveTracker.apply(mut t: LiveTracker, gen: u64, move bound: LiveBound) {
+    t.last_gen = gen
+    t.bound = .Some(move bound)
+    t.refreshes += 1
+}
+
+/// Clears cached tracker state.
+pub fn LiveTracker.reset(mut t: LiveTracker) {
+    t.last_gen = 0
+    t.bound = .None
+}
+
+/// Applies integer or text [[LiveBound]] `b` to `batch.sel` over `n` rows.
+/// Columns with wide 128-bit values (`batch.high[c].len() > 0`) are skipped conservatively.
+@overflow(wrap)
+pub fn filter_batch_live(b: LiveBound, mut batch: Batch, tables: [parquet.StrTable], n: u64) {
+    if !b.is_active() { return }
+    if b.empty {
+        std.slice.fill<u64>(mut batch.sel.slice_mut(0, parquet.BATCH_WORDS), 0)
+        return
+    }
+    let c: u64 = b.col
+    if c >= batch.ints.len() { return }
+    if b.kind == .Int {
+        if batch.high[c].len() > 0 || batch.ints[c].len() < n { return }
+        let range: Option<(i64, i64)> = b.effective_int_range()
+        let keep: Vec<u64> = zero_words()
+        if range is .Some((lo, hi)) {
+            parquet.sel_all(n, mut keep.slice_mut(0, parquet.BATCH_WORDS))
+            parquet.and_range_i64(batch.ints[c], n, lo, hi, mut keep.slice_mut(0, parquet.BATCH_WORDS))
+        }
+        for w in 0..parquet.BATCH_WORDS {
+            let known: u64 = if batch.has_nulls[c] { batch.valid[c][w] } else { std.u64.MAX }
+            batch.sel[w] = batch.sel[w] & if b.accept_nulls { keep[w] | ~known } else { keep[w] & known }
+        }
+        return
+    }
+    if batch.ids[c].len() < n || c >= tables.len() { return }
+    let names: view parquet.StrTable = tables[c]
+    for w in 0..parquet.BATCH_WORDS {
+        let left: u64 = batch.sel[w]
+        while left != 0 {
+            let one: u64 = left & ~(left - 1)
+            let row: u64 = w * 64 + std.u64.trailing_zeros(left)
+            left = left ^ one
+            if row >= n {
+                batch.sel[w] = batch.sel[w] ^ one
+                continue
+            }
+            let id: u32 = batch.ids[c][row]
+            let ok: bool = if id == parquet.NULL_ID {
+                b.accept_nulls
+            } else {
+                let s: [u8] = names.at(id.to_u64())
+                b.can_overlap_text(s, s, false)
+            }
+            if !ok { batch.sel[w] = batch.sel[w] ^ one }
+        }
+    }
+}

@@ -1,0 +1,200 @@
+/// Unit and multi-row-group Parquet tests for `LiveFilter`, `LiveTracker`, and RG/page-boundary dynamic pruning.
+namespace scan
+
+@derive(Copy)
+priv struct LiveTestShared {
+    priv lf: view LiveFilter,
+}
+
+priv struct LiveTestSink {
+    priv seen: Vec<i64> = [],
+    priv batches: u64 = 0,
+    priv tighten_to: Option<i64> = .None,
+}
+
+impl Sink<LiveTestShared> for LiveTestSink {
+    fn batch(mut s: Self, shared: LiveTestShared, b: Batch, _names: [parquet.StrTable]) {
+        s.batches += 1
+        for i in 0..b.n {
+            if (b.sel[i >> 6] >> (i & 63)) & 1 == 0 { continue }
+            if b.has_nulls[0] && (b.valid[0][i >> 6] >> (i & 63)) & 1 == 0 { continue }
+            s.seen.push(b.ints[0][i])
+        }
+        if s.tighten_to is .Some(v) {
+            let _ = shared.lf.tighten_int_upper(v, .Exclusive, .Reject)
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {
+        s.seen.append_copy(other.seen)
+        s.batches += other.batches
+    }
+    fn fork(s: Self) -> Self { LiveTestSink { tighten_to: s.tighten_to } }
+    fn live_gen(_s: Self, shared: LiveTestShared) -> u64 { shared.lf.generation() }
+    fn live_snapshot(_s: Self, shared: LiveTestShared, last_gen: u64) -> Option<(u64, LiveBound)> {
+        shared.lf.poll_snapshot(last_gen)
+    }
+}
+
+/// Builds a multi-RG Parquet file where RG `g` has 4 pages of 64 rows each (`k = g * 256 + row`).
+priv fn live_rg_parquet(groups: u64) -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "k", typ: .Long, required: false, initial: .Null, nested: [] },
+        tabular.Field { id: 2, name: "payload", typ: .Long, required: false, initial: .Null, nested: [] },
+    ]
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let opt = pqwrite.Options { page_rows: 64 }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let n: u64 = 256
+    for g in 0..groups {
+        let ks: Vec<i64> = [(g * n + i).to_i64() for i in 0..n]
+        let ps: Vec<i64> = [(g * n + i).to_i64() * 10 for i in 0..n]
+        let c0: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[0], pqwrite.Entries { rows: n, vals: move ks }, words, opt, mut sc)?
+        let c1: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[1], pqwrite.Entries { rows: n, vals: move ps }, words, opt, mut sc)?
+        let cols: Vec<pqwrite.Chunk> = []
+        cols.push(move c0)
+        cols.push(move c1)
+        f.add_group(s, n, cols, opt)
+    }
+    f.finish(s, opt)
+    f.take()
+}
+
+test "LiveFilter generation stamps monotonically tighten and LiveTracker does O(1) epoch checks" {
+    let lf: LiveFilter = LiveFilter.new(0, .Int, true)
+    defer LiveFilter.release(move lf)
+    let tr: LiveTracker = LiveTracker.new()
+
+    // Initial state is trivially true (unbounded) and must not be treated as empty (#22949).
+    let (g0, b0) = lf.snapshot()
+    assert g0 == 0
+    assert b0.is_trivially_true()
+    assert !b0.is_active()
+    assert !tr.sync(lf)
+    assert tr.checks == 1 && tr.refreshes == 0
+
+    // Tighten upper bound: col <= 100, reject nulls.
+    assert lf.tighten_int_upper(100, .Inclusive, .Reject)
+    assert lf.generation() == 1
+    assert tr.sync(lf)
+    assert tr.last_gen == 1 && tr.refreshes == 1
+
+    // Redundant looser update does not bump generation; tracker avoids mutex refresh.
+    assert !lf.tighten_int_upper(200, .Inclusive, .Reject)
+    assert !lf.tighten_int_upper(100, .Inclusive, .Accept)
+    assert lf.generation() == 1
+    assert !tr.sync(lf)
+    assert tr.refreshes == 1
+
+    // Strict exclusive tightening at same value bumps generation: col < 100.
+    assert lf.tighten_int_upper(100, .Exclusive, .Reject)
+    assert lf.generation() == 2
+    assert tr.sync(lf)
+    if tr.bound is .Some(b) {
+        assert b.effective_int_range() == .Some((std.i64.MIN, 99))
+        assert !b.can_overlap_int(100, 500, false)
+        assert b.can_overlap_int(99, 500, false)
+        assert !b.can_overlap_int(100, 500, true)
+    } else {
+        assert false
+    }
+
+    // Tighten lower bound past upper -> empty domain.
+    assert lf.tighten_int_lower(99, .Exclusive, .Reject)
+    assert lf.is_empty()
+    assert tr.sync(lf)
+    if tr.bound is .Some(b) {
+        assert b.empty
+        assert !b.can_overlap_int(-1000, 1000, true)
+    } else {
+        assert false
+    }
+}
+
+test "LiveFilter handles i64 MIN/MAX boundaries, text bounds, and reset across recursive CTE iterations" {
+    // Integer MIN boundary underflow guard: col < i64.MIN becomes empty without wrapping.
+    let lmin: LiveFilter = LiveFilter.new(0, .Int, true)
+    defer LiveFilter.release(move lmin)
+    assert lmin.tighten_int_upper(std.i64.MIN, .Exclusive, .Reject)
+    assert lmin.is_empty()
+
+    // Integer MAX boundary overflow guard: col > i64.MAX becomes empty without wrapping.
+    let lmax: LiveFilter = LiveFilter.new(0, .Int, true)
+    defer LiveFilter.release(move lmax)
+    assert lmax.tighten_int_lower(std.i64.MAX, .Exclusive, .Reject)
+    assert lmax.is_empty()
+
+    // Explicit reset restores unbounded state and bumps generation so trackers invalidate (#26054/#27130).
+    let tr: LiveTracker = LiveTracker.new()
+    assert tr.sync(lmax)
+    let before_reset: u64 = lmax.generation()
+    lmax.mark_complete()
+    assert lmax.is_complete()
+    lmax.reset()
+    assert !lmax.is_complete()
+    assert !lmax.is_empty()
+    assert lmax.generation() == before_reset + 1
+    assert tr.sync(lmax)
+    if tr.bound is .Some(b) {
+        assert b.is_trivially_true()
+        assert b.can_overlap_int(-10, 10, true)
+    } else {
+        assert false
+    }
+
+    // Text inclusive/exclusive tightening and overlap checks.
+    let lt: LiveFilter = LiveFilter.new(0, .Text, true)
+    defer LiveFilter.release(move lt)
+    let mango: Vec<u8> = std.bytes.of_str("mango")
+    let apple: Vec<u8> = std.bytes.of_str("apple")
+    let zebra: Vec<u8> = std.bytes.of_str("zebra")
+    assert lt.tighten_text_upper(mango, .Exclusive, .Reject)
+    let (_, tb) = lt.snapshot()
+    assert !tb.can_overlap_text(mango, zebra, false)
+    assert tb.can_overlap_text(apple, mango, false)
+    assert lt.tighten_text_lower(mango, .Inclusive, .Reject)
+    assert lt.is_empty()
+}
+
+test "RG-boundary LiveTracker in run_unit skips disqualified row groups and pages before decoding" {
+    provide { std.sys.SystemFs } {
+        let bytes: Vec<u8> = live_rg_parquet(10)?
+        let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+        let spec = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "k", kind: .Int, output: true },
+                Column { field_id: 2, name: "payload", kind: .Int, output: true },
+            ],
+            ranges: [],
+            order: .Some(ScanOrder { col: 0, descending: false, nulls_first: false }),
+        }
+        let df = DataFile { url: "live.parquet", size: bytes.len() }
+        let at: objstore.ReadPlan = objstore.ReadPlan.identity(bytes.len())
+        let pstats = ScanStats {}
+        let units: Vec<Unit> = plan_units(0, df, bytes.len(), meta, bytes, at, spec, KeySets {}, ScanOptions {}, mut pstats)?
+        assert units.len() == 10
+
+        // After RG 0 runs, tighten LiveFilter to k < 400 (keeps RG 0 [0..255] + first 3 pages of RG 1 [256..447], prunes RGs 2..9).
+        let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+        defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+        let lf: LiveFilter = LiveFilter.new(0, .Int, true)
+        defer LiveFilter.release(move lf)
+        let shared = LiveTestShared { lf: lf }
+        let w: Worker<LiveTestSink> = new_worker(spec, LiveTestSink { tighten_to: .Some(400) })
+        let src = parquet.Source { bytes: bytes, kept: kept }
+        for u in move units {
+            let unit: Unit = move u
+            run_unit<LiveTestShared, LiveTestSink>(mut w, shared, spec, KeySets {}, [], mut unit, 0, src, at, src, at, .Whole)?
+        }
+        // RGs 2..9 (8 row groups) must be pruned at the RG boundary before opening cursors!
+        assert w.live.groups_pruned == 8
+        assert w.stats.past_bar == 8
+        // RG 1's 4th page [448..511] is pruned at the page boundary before decoding!
+        assert w.live.pages_pruned >= 1
+        // Exactly rows 0..399 (400 rows) survive.
+        assert w.sink.seen.len() == 400
+        assert w.sink.seen[0] == 0
+        assert w.sink.seen[399] == 399
+    }
+}

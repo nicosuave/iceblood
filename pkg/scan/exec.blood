@@ -41,6 +41,8 @@ priv struct Worker<S> {
     /// Of the bytes in the chunks of the last local units, how many were decoded. Older units count less.
     priv offered: u64 = 0,
     priv used: u64 = 0,
+    /// Per-worker O(1) epoch cache for dynamic [[LiveFilter]] pruning at RG and batch boundaries.
+    priv live: LiveTracker = LiveTracker.new(),
 }
 
 /// Rows after which the selectivity of a costly screen is judged, and the share it may keep, one in this many.
@@ -236,6 +238,86 @@ priv fn drop_outgrown<C, S: Sink<C>>(mut w: Worker<S>, shared: C) {
     w.out = []
 }
 
+/// O(1) epoch check against the sink's active [[LiveFilter]], refreshing `w.live` only when `gen` advanced.
+priv fn poll_live<C, S: Sink<C>>(mut w: Worker<S>, shared: C) -> bool {
+    w.live.checks += 1
+    let g: u64 = w.sink.live_gen(shared)
+    if g != w.live.last_gen {
+        if w.sink.live_snapshot(shared, w.live.last_gen) is .Some((gen, b)) {
+            w.live.apply(gen, move b)
+            return true
+        }
+    }
+    false
+}
+
+/// RG-boundary check before opening column cursors or decoding pages: skips disqualified row groups
+/// and clears disqualified pages from `u.live` when the [[LiveFilter]] has tightened (DataFusion #22450).
+priv fn prune_unit_live<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, mut u: Unit) -> bool {
+    let _ = poll_live(mut w, shared)
+    let .Some(b) = w.live.bound else { return true }
+    if !b.is_active() { return true }
+    if b.empty {
+        clear_rows(mut u.live, 0, u.rows)
+        w.live.groups_pruned += 1
+        w.stats.past_bar += 1
+        return false
+    }
+    if b.col < u.columns.len() && u.columns[b.col].missing && !b.matches_const(u.columns[b.col].absent) {
+        clear_rows(mut u.live, 0, u.rows)
+        w.live.groups_pruned += 1
+        w.stats.past_bar += 1
+        return false
+    }
+    if spec.order is .Some(o) && o.col == b.col {
+        if !b.can_overlap_order(o, u.places.0, u.best_text) {
+            clear_rows(mut u.live, 0, u.rows)
+            w.live.groups_pruned += 1
+            w.stats.past_bar += 1
+            return false
+        }
+        for i in 0..u.page_best.len() {
+            let pt: [u8] = if i < u.page_text.len() { u.page_text[i] } else { [] }
+            if !b.can_overlap_order(o, u.page_best[i], pt) {
+                let (from, to) = page_rows(u.columns[o.col], i, u.rows)
+                clear_rows(mut u.live, from, to)
+                w.live.pages_pruned += 1
+                w.stats.pages_pruned += 1
+            }
+        }
+        if u.page_best.len() > 0 && !any_live(u.live, 0, u.rows) {
+            w.live.groups_pruned += 1
+            w.stats.past_bar += 1
+            return false
+        }
+    }
+    true
+}
+
+/// Applies an active [[LiveBound]] to the current batch before payload columns are decoded.
+priv fn apply_live_batch<S>(
+    mut w: Worker<S>, spec: ScanSpec, u: Unit, skims: Vec<bool>, mut cur: Vec<parquet.ColumnCursor>, slot: Vec<u64>,
+    early: parquet.Source, late: parquet.Source, mut lag: Vec<u64>, mut key_read: Vec<u64>, tested: Vec<bool>, base: u64, n: u64, pass: Pass,
+) -> bool fails { parquet.Error } {
+    let .Some(b) = w.live.bound else { return true }
+    if !b.is_active() { return true }
+    if b.empty {
+        std.slice.fill<u64>(mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS), 0)
+        return false
+    }
+    let c: u64 = b.col
+    if c >= spec.columns.len() { return true }
+    if !tested[c] && key_read[c] != base && spec.columns[c].part is .None && (pass == .Whole || u.columns[c].filter) {
+        read_filled(mut w, spec, c, skims[c], u.columns[c].absent, mut cur, slot[c], if u.columns[c].filter { early } else { late }, mut lag[c], n)?
+        key_read[c] = base
+    }
+    if tested[c] || key_read[c] == base {
+        filter_batch_live(b, mut w.batch, w.tables, n)
+        return parquet.sel_any(w.batch.sel)
+    }
+    true
+}
+
 /// Runs `pass` over `u`. `early` holds the filter columns' bytes and `late` the rest; a
 /// single-stage unit passes the same bytes twice. `file` is what [[objstore.Pool.paged]] says. With `others`, it may stop at
 /// [[Unit.left_at]] for them to go on, if `early` holds all that this pass reads.
@@ -260,6 +342,7 @@ priv fn run_unit<C, S: Sink<C>>(
     defer room[0].close(early_bytes.kept)
     let (early, late) = (early_bytes.counted(room), late_bytes.counted(room))
     drop_outgrown(mut w, shared)
+    if !prune_unit_live(mut w, shared, spec, mut u) { return }
     if u.orc.len() > 0 { return run_orc(mut w, shared, spec, sets, mut u, early, early_at, late, late_at, pass)? }
     if pass == .Whole && screen_pays(w, spec) { let _ = ask_sink(mut u, spec) }
     let nc: u64 = spec.columns.len()
@@ -360,6 +443,11 @@ priv fn run_unit<C, S: Sink<C>>(
         w.batch.unit_row = base
         base += n
         let any: bool = parquet.sel_any(w.batch.sel)
+        let _ = poll_live(mut w, shared)
+        if any && w.live.bound is .Some(lb) && lb.empty {
+            clear_rows(mut u.live, base - n, u.rows)
+            break
+        }
         let bar: Option<i64> = if spec.order is .None || pass == .Deliver { .None } else { lower_bar(w.bar, w.sink.bar(shared)) }
         if any && others is .Some(_) {
             pace.batches += 1
@@ -406,6 +494,9 @@ priv fn run_unit<C, S: Sink<C>>(
                 if spec.columns[o.col].kind == .Str { keep_words(mut w.batch, o, b, w.bar_text, w.shut, w.tables[o.col], mut w.out) }
                 any = parquet.sel_any(w.batch.sel)
             }
+        }
+        if any && pass != .Deliver && w.live.bound is .Some(_) {
+            any = apply_live_batch(mut w, spec, u, skims, mut cur, slot, early, late, mut lag, mut key_read, tested, base, n, pass)?
         }
         if any && pass == .Deliver {
             for c in 0..spec.columns.len() {
@@ -895,6 +986,15 @@ priv fn range_of(spec: ScanSpec, c: u64) -> Option<IntRange> {
 /// Hands the sink `rows` rows of file `file`, all of which pass, going only by what `f` says of them. A
 /// counted column's nulls come first: which rows have them matters to no one.
 priv fn deliver_known<C, S: Sink<C>>(mut w: Worker<S>, shared: C, file: u64, f: DataFile, rows: u64, spec: ScanSpec) needs { std.sys.Fs } fails { ScanError } {
+    let _ = poll_live(mut w, shared)
+    if w.live.bound is .Some(b) && b.is_active() {
+        let has_blanks: bool = b.col < f.blanks.len() && f.blanks[b.col] > 0
+        if b.empty || (b.col < spec.columns.len() && !(has_blanks && b.accept_nulls) && !b.matches_const(absent_value(f, b.col))) {
+            w.live.groups_pruned += 1
+            w.stats.past_bar += 1
+            return
+        }
+    }
     w.stats.counted += 1 + f.beside
     w.stats.rows_in += rows
     w.stats.rows_out += rows
@@ -902,6 +1002,8 @@ priv fn deliver_known<C, S: Sink<C>>(mut w: Worker<S>, shared: C, file: u64, f: 
     w.batch.file = file
     let done: u64 = 0
     while done < rows {
+        let _ = poll_live(mut w, shared)
+        if w.live.bound is .Some(b) && b.empty { return }
         let n: u64 = std.num.min(parquet.BATCH, rows - done)
         // Only the last batch can be short.
         if done == 0 || n < parquet.BATCH { parquet.sel_all(n, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS)) }

@@ -1,0 +1,242 @@
+/// Unit and SQL equivalence tests for 2-phase (Pre/Post) 3-state (Exact|Inexact|Unsupported) FilterPushdown,
+/// Window partition-column pushdown, first_groups over Project/Union, uncorrelated filtered MIN/MAX
+/// dynamic filters (DataFusion #18644), and recursive CTE isolation (#26054/#27130).
+namespace engine
+
+priv fn test_scan(ids: Vec<u64>) -> Plan {
+    Plan.Scan { table: 0, ids: ids.clone(), fields: [i for i in 0..ids.len()], filter: [], extra: [] }
+}
+
+priv fn test_cols(types: Vec<exec.Type>) -> Vec<ColumnInfo> {
+    [ColumnInfo { name: "c$i", typ: types[i] } for i in 0..types.len()]
+}
+
+test "3-state FilterPushdown distinguishes Exact, Inexact, and Unsupported across Scan, Project, Window, and Union" {
+    let cols: Vec<ColumnInfo> = test_cols([.Int, .Double, .Text, .Int, .Int, .Int])
+    let scan0: Plan = test_scan([0, 1, 2])
+
+    // 1. Scan exact vs inexact vs unsupported (DataFusion #18856).
+    let eq_int: exec.Ex = exec.Ex.eq(exec.Ex.col(0, .Int), exec.Ex.int(42))
+    let gt_dbl: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex { op: .Const, typ: .Double, v: std.f64.to_bits(10.0).to_i64() }, exec.Ex.col(1, .Double))
+    let or_pred: exec.Ex = exec.Ex { op: .Or, typ: .Bool, args: [eq_int.clone(), exec.Ex.eq(exec.Ex.col(0, .Int), exec.Ex.int(7))] }
+    let vol_pred: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex { op: .Call(.Draw(.Real)), typ: .Double, args: [] }, exec.Ex { op: .Const, typ: .Double, v: std.f64.to_bits(0.5).to_i64() })
+    let dyn_int = PushPred.Dynamic { id: 0, col_typ: .Int, live_id: 1 }
+    let dyn_dbl = PushPred.Dynamic { id: 1, col_typ: .Double, live_id: 2 }
+
+    let r_scan: PushResult = handle_pushdown(scan0, .Pre, [.Static(eq_int.clone()), .Static(gt_dbl.clone()), .Static(or_pred.clone()), .Static(vol_pred.clone())], cols)
+    assert r_scan.states == [.Exact, .Inexact, .Inexact, .Unsupported]
+
+    // Dynamic Post pushdown: Int -> Inexact (consumed, never folded away #22949); Double -> Unsupported (NaN guard).
+    let r_dyn: PushResult = handle_pushdown(scan0, .Post, [move dyn_int, move dyn_dbl], cols)
+    assert r_dyn.states == [.Inexact, .Unsupported]
+
+    // Parent Filter drops Exact predicates and retains Inexact + Unsupported residuals.
+    let flt: Plan = Plan.Filter { input: scan0.clone(), all: [eq_int.clone(), gt_dbl.clone(), vol_pred.clone()] }
+    let pushed_flt: Plan = pushdown_pre(flt, cols)
+    if pushed_flt is .Filter { input: .Scan { filter, .. }, all } {
+        assert filter.contains(eq_int)
+        assert filter.contains(gt_dbl)
+        assert !all.contains(eq_int)
+        assert all.contains(gt_dbl)
+        assert all.contains(vol_pred)
+    } else {
+        assert false
+    }
+
+    // 2. Window partition-column pushdown (Pre + Post): common partition col pushes; non-partition & window output blocked.
+    let win: Plan = Plan.Window {
+        input: scan0.clone(),
+        calls: [
+            exec.WindowCall { id: 3, kind: .RowNumber, args: [], partition: [0], order: [], from: .Start, to: .Peers },
+            exec.WindowCall { id: 4, kind: .Rank, args: [], partition: [0, 2], order: [], from: .Start, to: .Peers },
+        ],
+    }
+    let eq_win_out: exec.Ex = exec.Ex.eq(exec.Ex.col(3, .Int), exec.Ex.int(1))
+    let eq_non_common: exec.Ex = exec.Ex.eq(exec.Ex.col(2, .Text), exec.Ex.text("a"))
+    let r_win: PushResult = handle_pushdown(win, .Pre, [.Static(eq_int.clone()), .Static(eq_win_out.clone()), .Static(eq_non_common.clone())], cols)
+    assert r_win.states == [.Exact, .Unsupported, .Unsupported]
+    if r_win.plan is .Window { input: .Scan { filter, .. }, .. } {
+        assert filter.contains(eq_int)
+        assert filter.len() == 1
+    } else {
+        assert false
+    }
+    assert can_push_live(win, exec.Ex.col(0, .Int), cols) == .Inexact
+    assert can_push_live(win, exec.Ex.col(2, .Text), cols) == .Unsupported
+    assert can_push_live(win, exec.Ex.col(3, .Int), cols) == .Unsupported
+
+    // 3. Project remapping + Union fan-out 3-state lattice (Exact iff .all() branches exact; Inexact if any prunes).
+    let scan_l: Plan = test_scan([0])
+    let scan_r: Plan = test_scan([3])
+    let stored_r: Plan = Plan.Stored { table: 9, ids: [3] }
+    let u_both: Plan = Plan.Set { kind: .UnionAll, left: scan_l.clone(), right: scan_r.clone(), ids: [4], left_ids: [0], right_ids: [3] }
+    let u_mixed: Plan = Plan.Set { kind: .UnionAll, left: scan_l.clone(), right: move stored_r, ids: [4], left_ids: [0], right_ids: [3] }
+    let eq_u: exec.Ex = exec.Ex.eq(exec.Ex.col(4, .Int), exec.Ex.int(99))
+    assert handle_pushdown(u_both, .Pre, [.Static(eq_u.clone())], cols).states == [.Exact]
+    assert handle_pushdown(u_mixed, .Pre, [.Static(eq_u.clone())], cols).states == [.Inexact]
+    assert can_push_live(u_both, exec.Ex.col(4, .Int), cols) == .Inexact
+    assert can_push_live(u_mixed, exec.Ex.col(4, .Int), cols) == .Inexact
+
+    // Project renaming column 4 -> 5 over UnionAll still pushes dynamic LiveFilter.
+    let proj_u: Plan = Plan.Project { input: u_both.clone(), items: [(5, exec.Ex.col(4, .Int))] }
+    assert can_push_live(proj_u, exec.Ex.col(5, .Int), cols) == .Inexact
+
+    // 4. Sort with LIMIT is an opaque barrier; Sort without LIMIT is transparent.
+    let sort_lim: Plan = Plan.Sort { input: scan0.clone(), keys: [], limit: .Some(10), offset: 0 }
+    let sort_all: Plan = Plan.Sort { input: scan0.clone(), keys: [], limit: .None, offset: 0 }
+    assert handle_pushdown(sort_lim, .Pre, [.Static(eq_int.clone())], cols).states == [.Unsupported]
+    assert handle_pushdown(sort_all, .Pre, [.Static(eq_int.clone())], cols).states == [.Exact]
+
+    // 5. Recursive CTE boundary never accepts outer filters (#26054/#27130).
+    let rec: Plan = Plan.Recurse {
+        base: scan_l.clone(),
+        step: scan_r.clone(),
+        ids: [4],
+        step_ids: [3],
+        cycle: Cycle { work: 0, shared: [], params: [], all: true },
+    }
+    assert handle_pushdown(rec, .Pre, [.Static(eq_u.clone())], cols).states == [.Unsupported]
+    assert can_push_live(rec, exec.Ex.col(4, .Int), cols) == .Unsupported
+}
+
+test "Window partition-column pushdown prunes base scan for static filters, joins, projections, equal cols, and unions" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table big (p bigint, t bigint, v bigint)")?
+        for chunk in 0..10 {
+            let lo: i64 = chunk.to_i64() * 10
+            told_in(d, "insert into big select i // 100 + $lo, i % 100, i from range(1000) r(i)")?
+        }
+        told_in(d, "create table small as select i p, i * 3 w from range(40, 43) r(i)")?
+        told_in(d, "create table med as select i q, i + 1 m from range(0, 100) r(i)")?
+        let off: u64 = scan.shortcut_bit("keys") ?? 0
+        for q in [
+            // Static filter above Window on partition key.
+            "select p, t, rn from (select p, t, row_number() over (partition by p order by t) rn from big) w where p = 42 order by t limit 5",
+            // Static filter above renamed Project above Window on partition key + rank filter.
+            "select pk, t, rn from (select p pk, t, row_number() over (partition by p order by t) rn from big) w where pk = 42 and rn <= 3 order by t",
+            // Dynamic join keys above Window on partition key (query-optimizer.md #2).
+            "select w.p, count(*), sum(w.rn), sum(s.w) from (select p, t, row_number() over (partition by p order by t) rn from big) w join small s on w.p = s.p group by w.p order by w.p",
+            // Dynamic join keys above Project renaming partition key above Window.
+            "select w.pk, count(*), max(w.rn) from (select p pk, t, row_number() over (partition by p order by t) rn from big) w join small s on w.pk = s.p group by w.pk order by w.pk",
+            // Equal column from inner join below Window (`a.p = b.q`, partition by `a.p`, outer join on `b.q`).
+            "select w.q, count(*), max(w.rn) from (select a.p, b.q, row_number() over (partition by a.p order by a.t) rn from big a join med b on a.p = b.q) w join small s on w.q = s.p group by w.q order by w.q",
+            // Disjoint PARTITION BY calls: must NOT push non-common key, result must match reference!
+            "select w.p, count(*), sum(w.r1), sum(w.r2) from (select p, t, row_number() over (partition by p order by t) r1, row_number() over (partition by t order by p) r2 from big) w join small s on w.p = s.p group by w.p order by w.p",
+            // Window over UNION ALL with filter and join on partition key.
+            "select w.p, count(*), max(w.rn) from (select p, t, row_number() over (partition by p order by t) rn from (select p, t from big where p < 50 union all select p, t from big where p >= 50)) w join small s on w.p = s.p group by w.p order by w.p",
+        ] {
+            assert told_in(d, q)? == told_in(d, q, off)?
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "first_groups over Project and UNION ALL prunes and matches reference across ASC/DESC, NULLs, and ties" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table u1 (k bigint, s varchar, v bigint)")?
+        told_in(d, "create table u2 (k bigint, s varchar, v bigint)")?
+        for chunk in 0..6 {
+            let lo: i64 = chunk.to_i64() * 1000
+            let hi: i64 = lo + 1000
+            told_in(d, "insert into u1 select i, 'a' || lpad(i::varchar, 5, '0'), i * 2 from range($lo, $hi) r(i)")?
+            told_in(d, "insert into u2 select i + 3000, 'a' || lpad((i + 3000)::varchar, 5, '0'), i * 3 from range($lo, $hi) r(i)")?
+        }
+        told_in(d, "insert into u1 values (null, null, 7), (5, 'a00005', 100)")?
+        told_in(d, "insert into u2 values (null, null, 9), (5, 'a00005', 200)")?
+        let off: u64 = scan.shortcut_bit("bar") ?? 0
+        for q in [
+            "select k, count(*), sum(v) from (select k, v from u1 union all select k, v from u2) t group by k order by k asc nulls last limit 6",
+            "select k, count(*), sum(v) from (select k, v from u1 union all select k, v from u2) t group by k order by k asc nulls first limit 6",
+            "select k, count(*), sum(v) from (select k, v from u1 union all select k, v from u2) t group by k order by k desc nulls last limit 6",
+            "select k, count(*), sum(v) from (select k, v from u1 union all select k, v from u2) t group by k order by k desc nulls first limit 6 offset 2",
+            "select pk, sum(v) from (select k pk, v from (select k, v from u1 where v >= 0 union all select k, v from u2 where v >= 0)) t group by pk order by pk asc limit 6",
+            "select s, count(*), sum(v) from (select s, v from u1 union all select s, v from u2) t group by s order by s asc nulls last limit 6",
+            "select s, count(*), sum(v) from (select s, v from u1 union all select s, v from u2) t group by s order by s desc nulls first limit 6",
+        ] {
+            assert told_in(d, q)? == told_in(d, q, off)?
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "uncorrelated filtered MIN/MAX LiveFilter handles NULLs, all-NULL, negatives, empty, i64 extremes, text, and NaN" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table nums (k bigint, flag bigint, s varchar, f double)")?
+        for chunk in 0..8 {
+            let lo: i64 = (chunk.to_i64() - 4) * 500
+            let hi: i64 = lo + 500
+            told_in(d, "insert into nums select i, i % 17, 'v' || lpad((i + 5000)::varchar, 5, '0'), i::double from range($lo, $hi) r(i)")?
+        }
+        told_in(d, "insert into nums values (null, 0, null, null), (-9223372036854775808, 1, '', 'NaN'::double), (9223372036854775807, 2, 'zzzz', -1.5)")?
+        told_in(d, "create table all_nulls (k bigint, flag bigint, s varchar)")?
+        told_in(d, "insert into all_nulls select null, i % 5, null from range(500) r(i)")?
+        let off: u64 = scan.shortcut_bit("bar") ?? 0
+        for q in [
+            // Filtered MIN/MAX on signed integers (including negatives).
+            "select min(k) from nums where flag = 0",
+            "select max(k) from nums where flag = 0",
+            "select min(k) from nums where flag = 5 and k > -1000",
+            "select max(k) from nums where flag = 5 and k < 1000",
+            // i64.MIN and i64.MAX boundary values (triggers LiveFilter.mark_empty early stop!).
+            "select min(k) from nums where flag = 1",
+            "select max(k) from nums where flag = 2",
+            // FILTER (WHERE ...) clause on ungrouped MIN/MAX.
+            "select min(k) filter (where flag = 3) from nums",
+            "select max(k) filter (where flag = 3) from nums",
+            // Empty result set.
+            "select min(k) from nums where flag = 999",
+            "select max(k) from nums where flag = 999",
+            // All-NULL table.
+            "select min(k) from all_nulls where flag = 1",
+            "select max(k) from all_nulls where flag = 1",
+            "select min(s) from all_nulls where flag = 1",
+            // Filtered text MIN/MAX including empty string "".
+            "select min(s) from nums where flag = 0",
+            "select max(s) from nums where flag = 0",
+            "select min(s) from nums where flag = 1",
+            "select max(s) from nums where flag = 2",
+            // Float/Double NaN guard: must NOT use LiveFilter / drop NaN.
+            "select min(f), max(f) from nums where flag = 1",
+            "select max(f) from nums where flag = 1",
+            // Multi-aggregate guard: must NOT drop rows needed by COUNT(*) / MAX(k).
+            "select min(k), max(k), count(*), count(k) from nums where flag = 0",
+            // Filtered MIN/MAX over UNION ALL.
+            "select min(k) from (select k, flag from nums where k < 0 union all select k, flag from nums where k >= 0) u where flag = 0",
+            "select max(k) from (select k, flag from nums where k < 0 union all select k, flag from nums where k >= 0) u where flag = 0",
+        ] {
+            assert told_in(d, q)? == told_in(d, q, off)?
+        }
+        assert told_in(d, "select min(k) from nums where flag = 1")? == ["-9223372036854775808"]
+        assert told_in(d, "select max(k) from nums where flag = 2")? == ["9223372036854775807"]
+        assert told_in(d, "select min(k) from nums where flag = 999")? == ["NULL"]
+        assert told_in(d, "select min(k) from all_nulls where flag = 1")? == ["NULL"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "recursive CTE isolates dynamic LiveFilter bounds per iteration (#26054/#27130)" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table edges (src bigint, dst bigint, cost bigint)")?
+        for chunk in 0..4 {
+            let lo: i64 = chunk.to_i64() * 20
+            let hi: i64 = lo + 20
+            told_in(d, "insert into edges select i, i + 1, (i % 7) * 10 + 1 from range($lo, $hi) r(i)")?
+        }
+        let off: u64 = scan.shortcut_bit("bar") ?? 0
+        // Each iteration scans edges with a different filter (`cost >= step`) and computes filtered MIN(dst);
+        // stale tightened LiveFilter bounds from iteration 1 would corrupt iterations 2..6!
+        let q: str = "with recursive walk(step, node) as (select 0::bigint, 0::bigint union all select w.step + 1, (select min(e.dst) from edges e where e.src >= w.node and e.cost >= 1) from walk w where w.step < 6) select step, node from walk order by step"
+        assert told_in(d, q)? == told_in(d, q, off)?
+        assert told_in(d, q)? == ["0|0", "1|1", "2|2", "3|3", "4|4", "5|5", "6|6"]
+
+        // Recursive step with TOP-K GROUP BY ORDER BY LIMIT per iteration.
+        let q2: str = "with recursive hop(lvl, k) as (select 0::bigint, 0::bigint union all select h.lvl + 1, e.dst from hop h join (select src, min(dst) dst from edges group by src order by src asc limit 10) e on h.k = e.src where h.lvl < 5) select lvl, k from hop order by lvl"
+        assert told_in(d, q2)? == told_in(d, q2, off)?
+        assert told_in(d, q2)? == ["0|0", "1|1", "2|2", "3|3", "4|4", "5|5"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}

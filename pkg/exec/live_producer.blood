@@ -1,0 +1,189 @@
+/// Dynamic [[scan.LiveFilter]] producers for `exec`: uncorrelated filtered `MIN(col)` / `MAX(col)` (DataFusion #18644),
+/// `Top`, and `Leading` (`first_groups` over filters, joins, projections, and unions).
+namespace exec
+
+/// Sentinel column index meaning no [[scan.LiveFilter]] is attached to a branch.
+priv const NO_LIVE_COL: u64 = std.u64.MAX
+
+/// If `p` is an ungrouped single-column `MIN(col)` or `MAX(col)` over a totally-ordered scan column
+/// (excluding floats/NaN and wide 128-bit decimals), returns `(scan_col, is_max, bound_kind)`.
+priv fn extremum_target(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> Option<(u64, bool, scan.BoundKind)> {
+    let .Aggregate { keys, aggs, sets, grouping } = p.finish else { return .None }
+    if keys.len() > 0 || sets.len() > 0 || grouping.len() > 0 || aggs.len() == 0 { return .None }
+    // Dropping probe rows on a FULL join with build-side touch notes would corrupt unmatched build rows.
+    if p.steps.any(|s: Step| -> bool { s is .Join { join } && join.notes is .Some(_) }) { return .None }
+    let first_kind: AggKind = aggs[0].kind
+    if !(first_kind is .Min | .Max) { return .None }
+    if aggs[0].arg.len() != 1 || aggs[0].arg[0].op != .Col { return .None }
+    let arg_id: u64 = aggs[0].arg[0].v.to_u64()
+    let arg_typ: Type = aggs[0].arg[0].typ
+    if !is_live_orderable(arg_typ) { return .None }
+    for a in aggs {
+        if a.kind != first_kind || a.distinct || a.arg.len() != 1 || a.arg[0] != aggs[0].arg[0] { return .None }
+    }
+    let .Some(src_id) = source_of(p, arg_id, true) else { return .None }
+    for c in 0..ids.len() {
+        if ids[c] != .Some(src_id) { continue }
+        let col: view scan.Column = spec.columns[c]
+        if spec.is_made(c) || col.wide || col.kind == .Float || col.nested.len() > 0 || col.part is .Some(_) { return .None }
+        let kind: scan.BoundKind = if col.kind == .Str { .Text } else { .Int }
+        return .Some((c, first_kind == .Max, kind))
+    }
+    .None
+}
+
+/// Whether values of type `t` have a total order matching Parquet/Iceberg min/max bounds (excludes `Double`/NaN and wide decimals).
+priv fn is_live_orderable(t: Type) -> bool {
+    match t {
+        .Int | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Bool | .Text => true,
+        .Decimal { precision, .. } => precision <= 18,
+        _ => false,
+    }
+}
+
+/// Allocates one optional [[scan.LiveFilter]] per goal in `n_goals` and records each branch's target scan column.
+priv fn make_live_filters(cx: Context, specs: Vec<scan.ScanSpec>, branches: Vec<u64>, of: Vec<u64>, n_goals: u64) -> (Vec<Option<scan.LiveFilter>>, Vec<u64>) {
+    let lives: Vec<Option<scan.LiveFilter>> = Vec.new_linear<Option<scan.LiveFilter>>()
+    for _ in 0..n_goals { lives.push_linear(.None) }
+    let cols: Vec<u64> = Vec.filled<u64>(cx.progs.len(), NO_LIVE_COL)
+    for i in 0..specs.len() {
+        let .Some(o) = specs[i].order else { continue }
+        let b: u64 = if i < branches.len() { branches[i] } else { i }
+        if b < cols.len() { cols[b] = o.col }
+        let g: u64 = if b < of.len() { of[b] } else { 0 }
+        if g < lives.len() && lives[g] is .None {
+            let kind: scan.BoundKind = if specs[i].columns[o.col].kind == .Str { .Text } else { .Int }
+            let lf: scan.LiveFilter = scan.LiveFilter.new(o.col, kind, true)
+            let old: Option<scan.LiveFilter> = std.mem.replace<Option<scan.LiveFilter>>(mut lives[g], .Some(move lf))
+            if move old is .Some(prev) { scan.LiveFilter.release(move prev) }
+        }
+    }
+    (move lives, move cols)
+}
+
+/// Releases all [[scan.LiveFilter]] handles allocated by [[make_live_filters]].
+priv fn release_live_filters(move lives: Vec<Option<scan.LiveFilter>>) {
+    lives.drain_with(|move x: Option<scan.LiveFilter>| {
+        if move x is .Some(lf) { scan.LiveFilter.release(move lf) }
+    })
+}
+
+/// Atomically lowers `bar` to `val` if `val < current`.
+priv fn atomic_lower_bar(bar: std.sync.Atomic<i64>, val: i64) {
+    let known: i64 = bar.load(.Relaxed)
+    while val < known {
+        let (found, stored) = bar.compare_exchange(known, val, .Relaxed, .Relaxed)
+        known = if stored { val } else { found }
+    }
+}
+
+/// Publishes tightened dynamic bounds from the current worker into `goal` and `live` after a batch finishes.
+priv fn publish_live(mut w: Worker, cx: Context, goal: Goal, live: Option<scan.LiveFilter>, names: [parquet.StrTable]) {
+    let .Some(lf) = live else { return }
+    let p: view Prog = cx.progs[w.branch]
+    // Case 1: ungrouped single-extremum MIN(col) / MAX(col) producer (DataFusion #18644).
+    if p.sink is .Group && p.keys.len() == 0 && p.states.len() == 1 && w.states.len() == 1 {
+        publish_extremum(mut w, cx, goal, lf, names)
+        return
+    }
+    // Case 2: Top-K / Leading (`first_groups`) producer.
+    let key: Option<SortKey> = if p.leading is .Some(l) {
+        .Some(l.key.clone())
+    } else if p.order.len() > 0 {
+        .Some(p.order[0].clone())
+    } else {
+        .None
+    }
+    let .Some(k) = key else { return }
+    let nulls: scan.NullPolicy = if k.nulls_first { .Accept } else { .Reject }
+    let known: i64 = goal.bar.load(.Relaxed)
+    if known != std.i64.MAX {
+        // `Top` with 1 key already subtracted 1 in `sort.blood`; `Leading` keeps ties (`<=`).
+        if !k.descending {
+            let _ = lf.tighten_int_upper(known, .Inclusive, nulls)
+        } else {
+            let _ = lf.tighten_int_lower(-1 ^ known, .Inclusive, nulls)
+        }
+    }
+    if w.text_bar is .Some(tb) {
+        let edge: scan.BoundEdge = if p.leading is .None && p.sink is .Top && p.order.len() == 1 { .Exclusive } else { .Inclusive }
+        if !k.descending {
+            let _ = lf.tighten_text_upper(tb, edge, nulls)
+        } else {
+            let _ = lf.tighten_text_lower(tb, edge, nulls)
+        }
+    }
+}
+
+/// Publishes strict `col < current_min` / `col > current_max` bounds from an ungrouped MIN/MAX aggregate state.
+priv fn publish_extremum(mut w: Worker, cx: Context, goal: Goal, lf: scan.LiveFilter, names: [parquet.StrTable]) {
+    let st: view State = w.states[0]
+    if st.wide || !st.has(0, w.rows) || st.a.len() == 0 { return }
+    match st.spec.kind {
+        .MinInt => {
+            let v: i64 = st.a[0]
+            let _ = lf.tighten_int_upper(v, .Exclusive, .Reject)
+            if v == std.i64.MIN {
+                let _ = lf.mark_empty()
+            } else {
+                atomic_lower_bar(goal.bar, v - 1)
+            }
+        }
+        .MaxInt => {
+            let v: i64 = st.a[0]
+            let _ = lf.tighten_int_lower(v, .Exclusive, .Reject)
+            if v == std.i64.MAX {
+                let _ = lf.mark_empty()
+            } else {
+                atomic_lower_bar(goal.bar, -1 ^ (v + 1))
+            }
+        }
+        .MinText => {
+            if st.a[0] < 0 { return }
+            let s: [u8] = string_of(w.own, cx.dicts, names, st.spec.names, st.a[0])
+            if lf.tighten_text_upper(s, .Exclusive, .Reject) || w.text_bar is .None {
+                w.text_bar = .Some(s.to_vec())
+            }
+            if s.len() == 0 { let _ = lf.mark_empty() }
+        }
+        .MaxText => {
+            if st.a[0] < 0 { return }
+            let s: [u8] = string_of(w.own, cx.dicts, names, st.spec.names, st.a[0])
+            if lf.tighten_text_lower(s, .Exclusive, .Reject) || w.text_bar is .None {
+                w.text_bar = .Some(s.to_vec())
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn live_is_empty(live: Option<scan.LiveFilter>) -> bool {
+    if live is .Some(lf) { lf.is_empty() } else { false }
+}
+
+priv fn live_gen_of(live: Option<scan.LiveFilter>) -> u64 {
+    if live is .Some(lf) { lf.generation() } else { 0 }
+}
+
+priv fn live_snapshot_of(live: Option<scan.LiveFilter>, col: u64, last_gen: u64) -> Option<(u64, scan.LiveBound)> {
+    if col == NO_LIVE_COL { return .None }
+    let .Some(lf) = live else { return .None }
+    let .Some((g, bound)) = lf.poll_snapshot(last_gen) else { return .None }
+    let b: scan.LiveBound = move bound
+    b.col = col
+    .Some((g, move b))
+}
+
+priv fn live_text_bar(w: Worker, cx: Context, live: Option<scan.LiveFilter>) -> Option<(Vec<u8>, bool)> {
+    let p: view Prog = cx.progs[w.branch]
+    let strict: bool = p.leading is .None && (p.order.len() == 1 || (p.sink is .Group && p.keys.len() == 0 && p.states.len() == 1))
+    if w.text_bar is .Some(x) { return .Some((x.clone(), strict)) }
+    if live is .Some(lf) && lf.generation() > 0 {
+        let (_, b) = lf.snapshot()
+        if b.kind == .Text && !b.empty {
+            if b.has_hi { return .Some((b.text_hi.clone(), !b.hi_inc)) }
+            if b.has_lo { return .Some((b.text_lo.clone(), !b.lo_inc)) }
+        }
+    }
+    .None
+}
