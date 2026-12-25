@@ -6,7 +6,7 @@ import duckdb
 BIN, SEED, N = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]); R = random.Random(SEED); C = R.choice
 T = tempfile.TemporaryDirectory(prefix='iceblood-second-words-'); db = duckdb.connect(); LEAST = '(-9223372036854775807 - 1)'
 FAR = {'bigint': [LEAST, '9223372036854775807', '-9223372036854775807', '922337203685477580', '4611686018427387904'], 'hugeint': [LEAST, '9223372036854775807', '9223372036854775808', '-9223372036854775809', '18446744073709551615', '170141183460469231731687303715'],
-       'ubigint': ['9223372036854775807', '9223372036854775808', '18446744073709551615'], 'decimal(38,0)': [LEAST, '9223372036854775808', '99999999999999999999'], 'decimal(20,1)': ['922337203685477580.7', '-922337203685477580.8', '1844674407370955161.5'], 'decimal(30,3)': ['9223372036854775.807', '-9223372036854775.808', '99999999999999999999.999']}
+       'ubigint': ['9223372036854775807', '9223372036854775808', '18446744073709551615'], 'decimal(35,0)': [LEAST, '9223372036854775808', '99999999999999999999'], 'decimal(20,1)': ['922337203685477580.7', '-922337203685477580.8', '1844674407370955161.5'], 'decimal(30,3)': ['9223372036854775.807', '-9223372036854775.808', '99999999999999999999.999']}
 files = []
 for k in range(4):
     cols = []
@@ -14,9 +14,10 @@ for k in range(4):
         few, null, low = C([97, 997, 4999]), C([0, 7]), 0 if t == 'ubigint' else C([0, 25, 1000]); unit = {'decimal(20,1)': ' / 10.0', 'decimal(30,3)': ' / 1000.0'}.get(t, '')
         cols.append(f"case {f'when hash(i + {j}) % {null} = 0 then null ' * (null > 0)}when hash(i + {j + 10}) % {few} = 1 then ({C(far)})::{t} else (((hash(i + {j + 20}) % 1000)::int - {low}){unit})::{t} end c{j}")
     files.append(f'{T.name}/{k}.parquet'); db.execute(f"copy (select i, (hash(i + 99) % 9)::bigint - 4 s, {', '.join(cols)} from range(60000) x(i)) to '{files[-1]}' (row_group_size {C([5000, 60000])})")
+# Types whose common type would need more than 38 digits are left out: DuckDB rounds then.
 COL = {f'c{j}': t for j, t in enumerate(FAR)}
 def value(depth=2):
-    c = C(list(COL)); w = C([c, c, f'{c}::hugeint', f'{c}::decimal(38,0)', f'{c}::decimal(38,{C([1, 3])})', f'try_cast({c} as decimal({C([19, 25, 38])},{C([0, 2])}))'])
+    c = C(list(COL)); w = C([c, c, f'{c}::hugeint', f'{c}::decimal(35,0)', f'{c}::decimal(33,3)', f'try_cast({c} as decimal({C([19, 25, 33])},{C([0, 2])}))'])
     if depth == 0 or R.random() < .2: return w
     x = value(depth - 1); n = C(['s', 's', '1', '-1', '10', '3'])
     return C([f'-({x})', f'abs({x})', f'({x}) + {n}', f'({x}) - {n}', f'({x}) * {n}', f'{n} - ({x})', f'round({x}, {C([0, 1, -1, -2])})', f'ceil({x})', f'floor({x})', f'trunc({x})', f'({w})::hugeint // {C(["3", "-1", "nullif(s, 0)"])}', f'({w})::hugeint % {C(["7", "-1", "nullif(s, 0)"])}',
