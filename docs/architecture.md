@@ -380,7 +380,8 @@ flowchart LR
 ```
 
 - **Process isolation**: `iceblood serve` runs each query in an engine subprocess, so a crash or an out-of-memory failure ends that query and not the server. An engine runs one query at a time and listens only on loopback, with a secret of its own ([fleet.blood](../pkg/server/fleet.blood)).
-- **Routing**: The front process prefers the engine used most recently, which has the warmest caches and connections. Spare engines exit after 60 s idle.
+- **Routing**: The front process prefers the idle engine with the largest cache share, then the one used most recently. Spare engines exit after 60 s idle.
+- **Shares**: With each query the front process grants its engine a part of `--cache-memory` and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)).
 - **Connections**: One poller waits on all idle connections, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)).
 - **Shared cache**: On Linux, engines share fetched blocks through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).

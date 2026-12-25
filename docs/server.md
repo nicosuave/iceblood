@@ -152,7 +152,7 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 
 `--queries` sets how many queries run at once (default 2); others wait. The machine's memory is divided as `--cache-memory` + `--queries` x `--memory`, which the defaults keep at 80% of RAM. On a machine with 16 cores and 64 GB:
 
-| Workload | Options | Per query |
+| Workload | Options | Per query, with all of them running |
 |---|---|---|
 | Few large queries | `--queries 2` (default) | 16 threads, about 17 GB before it spills |
 | Dashboards with many small queries | `--queries 8` | 4 threads, about 4 GB |
@@ -167,7 +167,7 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 | `--no-init` | off | Skip loading `init.sql` |
 | `--namespace NAME` | from `USE` | Override default namespace for unqualified table names |
 | `--folder PLACE` | none | Serve directory-backed tables from a local path or object-store URL without a catalog |
-| `--workers N` | `min(cores, 2 * cores / queries)` | Worker threads per query. `cores` respects CPU affinity and cgroup quotas. Capped at four per GB of `--memory`, but at least 4 |
+| `--workers N` | `min(cores, 2 * cores / running queries)` | Worker threads per query, set when it starts. `cores` respects CPU affinity and cgroup quotas. Capped at four per GB of `--memory`, but at least 4 |
 | `--queries N` | `2` | Maximum concurrent queries |
 | `--transactions N` | `4` | Maximum open transactions (up to 64), each pinned to an engine process. Requires `--allow-writes` |
 | `--transaction-timeout SECONDS` | `3600` | Maximum duration of a transaction, at most 86400 |
@@ -197,6 +197,7 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 ### Caching
 
 - **Cross-process cache sharing**: On Linux, engine subprocesses share a single `--cache-memory` pool backed by `/dev/shm` (automatically unlinked on exit or crash). If `/dev/shm` has less than one-third of `--cache-memory` available (for example, Docker containers without `--shm-size`), or on macOS/Windows, each engine maintains an independent slice of `--cache-memory`.
+- **Decompressed pages**: Each engine keeps pages that were read more than once, in what the shared pool leaves of `--cache-memory`. That budget is divided among the engines running a query, so a single client gets all of it. An idle engine keeps its share until its next query or its exit, and no engine gets less than `1 / engines`; while load changes, engines can therefore hold up to twice the budget.
 - **Speculative execution on cached metadata**: Once an engine has opened a remote table or a named Parquet file, later queries execute against the cached metadata while a conditional request revalidates it concurrently. A REST catalog without ETag support is asked with a plain `loadTable`; the table counts as unchanged if `metadata-location` and the settings are the same. Results are returned only after validation. If the table changed, the query re-executes on the current snapshot. Repeated queries save one round trip and never return stale data. Globs, transactions, and sessions with sequences revalidate before execution.
 
 ## Profiling and tracing
