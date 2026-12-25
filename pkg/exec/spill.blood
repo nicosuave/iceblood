@@ -26,6 +26,9 @@ pub struct Seg {
     priv part: u64 = 0,
     /// Row `i` has `base + i`. That takes no bytes.
     priv rising: bool = false,
+    /// Bytes per string length: 0 when all strings share length `len_base`, else 1, 2 or 4 above `len_base`.
+    priv len_width: u64 = 4,
+    priv len_base: u64 = 0,
 }
 
 /// Where columns are that a stretch gained after it was written: as [[Chunk]] has it.
@@ -163,10 +166,18 @@ pub fn Context.too_large(cx: Context, table: u64) -> bool {
     cx.disk.memory != std.u64.MAX && cx.rows(table) > BATCH && cx.size(table) + cx.rows(table) * 16 > cx.disk.memory / 2
 }
 
+/// What the tables in memory take of the half that they may have. Stretches get up to a quarter besides: they are only read, so
+/// they need no second copy, and to write and read them again would cost more than the room is worth.
+priv fn Context.pressing(cx: Context) -> u64 { cx.held() - std.num.min(cx.disk.held.size(), cx.disk.memory / 4) }
+
 /// Moves tables to disk until those in memory and `more` bytes to come take at most half of it, except the ones in `keep`.
+/// Stretches in memory go first, as they are ready to be written.
 pub fn Context.settle(mut cx: Context, keep: Vec<u64>, more: u64 = 0) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    if cx.disk.memory != std.u64.MAX && cx.held() + more > cx.disk.memory / 2 { cx.put_down()? }
-    while cx.disk.memory != std.u64.MAX && cx.held() + more > cx.disk.memory / 2 {
+    if cx.disk.memory == std.u64.MAX { return }
+    let half: u64 = cx.disk.memory / 2
+    let over: u64 = std.u64.saturating_sub(cx.held() + more, half + cx.disk.memory / 4)
+    if over > 0 { cx.put_down(over)? }
+    while cx.pressing() + more > half {
         let best: Option<u64> = .None
         let most: u64 = 0
         for t in 0..cx.tables.len() {
@@ -299,9 +310,72 @@ priv fn encode(c: Col, from: u64, n: u64, names: Option<view parquet.StrTable>, 
     }
     if names is .Some(t) {
         seg.strings = used.len()
-        seg.text = t.put_texts(used, mut out)
+        let (text_len, len_w, len_b) = put_spill_texts(t, used, mut out)
+        seg.text = text_len
+        seg.len_width = len_w
+        seg.len_base = len_b
     }
     seg
+}
+
+/// Appends compact string lengths (0, 1, 2 or 4 bytes above `min_len`) and string bytes directly into `out`.
+/// Returns `(total_text_bytes, len_width, len_base)`.
+@overflow(wrap)
+priv fn put_spill_texts(t: parquet.StrTable, ids: [u64], mut out: Vec<u8>) -> (u64, u64, u64) {
+    if ids.len() == 0 { return (0, 0, 0) }
+    let (least, most, size): (u64, u64, u64) = (std.u64.MAX, 0, 0)
+    let stops: [u64] = t.stops()
+    for id in ids {
+        let start: u64 = if id == 0 { 0 } else { stops[id - 1] }
+        let n: u64 = stops[id] - start
+        least = std.num.min(least, n)
+        most = std.num.max(most, n)
+        size += n
+    }
+    let span: u64 = most - least
+    let width: u64 = if span == 0 { 0 } else if span < 256 { 1 } else if span < 65_536 { 2 } else { 4 }
+    let need: u64 = ids.len() * width + size
+    if out.len() + need > out.cap() { out.reserve(std.num.max(need, out.cap())) }
+    if width == 1 {
+        for id in ids {
+            let start: u64 = if id == 0 { 0 } else { stops[id - 1] }
+            out.push(((stops[id] - start) - least).to_u8())
+        }
+    } else if width == 2 {
+        for id in ids {
+            let start: u64 = if id == 0 { 0 } else { stops[id - 1] }
+            out.push_u16_le(((stops[id] - start) - least).to_u16())
+        }
+    } else if width == 4 {
+        for id in ids {
+            let start: u64 = if id == 0 { 0 } else { stops[id - 1] }
+            out.push_u32_le(((stops[id] - start) - least).to_u32())
+        }
+    }
+    let base_at: u64 = out.len()
+    out.resize_u8(base_at + size, 0)
+    copy_spill_bytes(t.text(), stops, ids, mut out.slice_mut(base_at, base_at + size))
+    (size, width, least)
+}
+
+@overflow(wrap)
+priv fn copy_spill_bytes(from: [u8], stops: [u64], ids: [u64], mut to: [u8]) {
+    let size: u64 = to.len()
+    let p: u64 = 0
+    for id in ids {
+        let lo: u64 = if id == 0 { 0 } else { stops[id - 1] }
+        let n: u64 = stops[id] - lo
+        let k: u64 = 0
+        while k < n && p + k + 16 <= size && lo + k + 16 <= from.len() {
+            std.simd.u8x16.store(std.simd.u8x16.load(from, lo + k), mut to, p + k)
+            k += 16
+        }
+        while k < n {
+            to[p + k] = from[lo + k]
+            k += 1
+        }
+        p += n
+    }
 }
 
 /// The strings that `names` stands for.
@@ -347,7 +421,7 @@ pub fn encode_stretch(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, sh
     Chunk { path: path.clone(), n: n, segs: move segs }
 }
 
-priv fn save(disk: Disk, path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+priv fn save(disk: Disk, path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     let _ = disk.wrote.fetch_add(bytes.len(), .Relaxed)
     scan.write_file(path, bytes) catch { e => fail .Disk { what: "$e" } }
 }
@@ -915,9 +989,18 @@ priv fn read_saved(disk: Disk, f: Shape, v: Saved, nk: u64, pass: u64, passes: u
         if o.spec.distinct {
             let g: Groups = Groups.blank()
             g.keys = [[], [], []]
+            let files: SpillFiles = SpillFiles.new(MAX_OPEN_SPILL / 4)
+            let err: Option<Error> = .None
             for x in v.seen[s] {
-                if !x.meets(pass, passes) { continue }
-                let (q, words) = read_chunk(disk, x.chunk, .None)?
+                if err is .Some(_) || !x.meets(pass, passes) { continue }
+                let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk_with(disk, x.chunk, .None, false, mut files)
+                let (q, words) = match move got {
+                    .Ok(pair) => pair
+                    .Err(e) => {
+                        err = .Some(move e)
+                        continue
+                    }
+                }
                 if x.of < passes {
                     let of: Vec<u32> = class_cut().place(q, [if t.typ.is_bytes() { Names.Own(1) } else { Names.None } for t in q.cols], words, [])
                     q = q.take_rows([i.to_u32() for i in 0..q.n if of[i].to_u64() * passes / CLASSES == pass])
@@ -934,6 +1017,8 @@ priv fn read_saved(disk: Disk, f: Shape, v: Saved, nk: u64, pass: u64, passes: u
                 }
                 g.n += q.n
             }
+            files.close()
+            if err is .Some(e) { fail e.clone() }
             st.seen.push(move g)
         } else if o.spec.adds_up() {
             // One of distinct values has no columns until those are found, see [[DistinctSets.settle]].
@@ -1145,7 +1230,7 @@ priv fn get_narrow(b: [u8], at: u64, n: u64, base: i64, width: u64) -> Vec<i64> 
 }
 
 priv fn seg_bytes(s: Seg, n: u64) -> u64 {
-    n * s.width + (if s.high { n * 8 } else { 0 }) + (if s.nulls { (n + 63) / 64 * 8 } else { 0 }) + s.strings * 4 + s.text
+    n * s.width + (if s.high { n * 8 } else { 0 }) + (if s.nulls { (n + 63) / 64 * 8 } else { 0 }) + s.strings * s.len_width + s.text
 }
 
 priv fn decode(s: Seg, n: u64, b: [u8]) -> (Col, parquet.StrTable) {
@@ -1161,20 +1246,79 @@ priv fn decode(s: Seg, n: u64, b: [u8]) -> (Col, parquet.StrTable) {
         for i in 0..(n + 63) / 64 { c.valid.push(std.bytes.load_u64_le(b, at + i * 8)) }
         at += (n + 63) / 64 * 8
     }
-    let ends: Vec<u64> = []
+    let ends: Vec<u64> = Vec.with_capacity<u64>(s.strings)
     let end: u64 = 0
-    for i in 0..s.strings {
-        end += std.bytes.load_u32_le(b, at + i * 4).to_u64()
-        ends.push(end)
+    if s.len_width == 0 {
+        for _ in 0..s.strings {
+            end += s.len_base
+            ends.push(end)
+        }
+    } else if s.len_width == 1 {
+        for i in 0..s.strings {
+            end += s.len_base + b[at + i].to_u64()
+            ends.push(end)
+        }
+    } else if s.len_width == 2 {
+        for i in 0..s.strings {
+            end += s.len_base + std.bytes.load_u16_le(b, at + i * 2).to_u64()
+            ends.push(end)
+        }
+    } else {
+        for i in 0..s.strings {
+            end += s.len_base + std.bytes.load_u32_le(b, at + i * 4).to_u64()
+            ends.push(end)
+        }
     }
-    at += s.strings * 4
+    at += s.strings * s.len_width
     (move c, parquet.StrTable.of(b[at..at + s.text].to_vec(), move ends))
 }
 
-/// Reads the columns of a stretch that `want` names, and leaves the others empty. `want` may be short, as
-/// a table can gain columns after others were made over its rows. With `bare`, strings that aren't among its bytes are left out,
-/// and numbered as in [[Held.names]].
-priv fn read_chunk(disk: Disk, k: Chunk, want: Option<view Vec<bool>>, bare: bool = false) -> (Rows, Vec<parquet.StrTable>) needs { std.sys.Fs } fails { Error } {
+/// Temporary files that all workers together keep open while they read them back. A process may open 1,024 files or fewer in
+/// all, and connections, tables and other queries need theirs, see objstore's `COMMAND_FILES`.
+priv const MAX_OPEN_SPILL: u64 = 256
+
+/// Worker-local cache of open spill file descriptors and a reusable read buffer.
+pub struct SpillFiles {
+    priv paths: Vec<str>,
+    priv fds: Vec<std.os.Fd>,
+    priv next_evict: u64,
+    priv most: u64,
+    priv buf: std.bytes.Bytes,
+}
+
+/// For one of `workers` that read at the same time.
+pub fn SpillFiles.new(workers: u64) -> SpillFiles {
+    SpillFiles { paths: [], fds: Vec.new_linear<std.os.Fd>(), next_evict: 0, most: std.num.clamp(MAX_OPEN_SPILL / std.num.max(workers, 1), 1, 64), buf: std.bytes.Bytes.new() }
+}
+
+pub fn SpillFiles.close(move s: SpillFiles) needs { std.sys.Fs } {
+    let SpillFiles { fds, .. } = move s
+    fds.drain_with(|move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
+}
+
+priv fn SpillFiles.open_cached(mut s: SpillFiles, path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let n: u64 = s.paths.len()
+    // Reverse scan hits the most recently opened spill file first.
+    for k in 0..n {
+        let i: u64 = n - 1 - k
+        if s.paths[i] == path { return i }
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail .Disk { what: "$e" } }
+    if s.fds.len() < s.most {
+        s.paths.push(path.clone())
+        s.fds.push_linear(move fd)
+        return s.paths.len() - 1
+    }
+    let slot: u64 = s.next_evict % s.most
+    s.next_evict += 1
+    let old: std.os.Fd = std.mem.replace<std.os.Fd>(mut s.fds[slot], move fd)
+    std.sys.Fs.close_quiet(move old)
+    s.paths[slot] = path.clone()
+    slot
+}
+
+/// Reads the columns of a stretch that `want` names, reusing open file descriptors from `files`.
+priv fn read_chunk_with(disk: Disk, k: Chunk, want: Option<view Vec<bool>>, bare: bool, mut files: SpillFiles) -> (Rows, Vec<parquet.StrTable>) needs { std.sys.Fs } fails { Error } {
     let out = Rows { n: k.n, cols: [] }
     let names: Vec<parquet.StrTable> = []
     let wanted: Vec<bool> = []
@@ -1183,14 +1327,36 @@ priv fn read_chunk(disk: Disk, k: Chunk, want: Option<view Vec<bool>>, bare: boo
         names.push(parquet.StrTable.new())
         wanted.push(if want is .Some(w) { c < w.len() && w[c] } else { true })
     }
-    read_part(disk, k, 0, Added { path: k.path.clone(), held: k.held }, wanted, mut out, mut names)?
-    for i in 0..k.more.len() { read_part(disk, k, i + 1, k.more[i], wanted, mut out, mut names)? }
+    read_part_with(disk, k, 0, Added { path: k.path.clone(), held: k.held }, wanted, mut out, mut names, mut files)?
+    for i in 0..k.more.len() { read_part_with(disk, k, i + 1, k.more[i], wanted, mut out, mut names, mut files)? }
     disk.held.name(k, mut out, mut names, bare)
     (move out, move names)
 }
 
+/// Reads the columns of a stretch that `want` names, and leaves the others empty. `want` may be short, as
+/// a table can gain columns after others were made over its rows. With `bare`, strings that aren't among its bytes are left out,
+/// and numbered as in [[Held.names]].
+priv fn read_chunk(disk: Disk, k: Chunk, want: Option<view Vec<bool>>, bare: bool = false) -> (Rows, Vec<parquet.StrTable>) needs { std.sys.Fs } fails { Error } {
+    let files: SpillFiles = SpillFiles.new(MAX_OPEN_SPILL)
+    let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk_with(disk, k, want, bare, mut files)
+    files.close()
+    got?
+}
+
+/// Reads exactly `len` bytes at `at` from `fd` into `buf`.
+priv fn read_all_at(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    buf.clear()
+    while buf.len() < len {
+        let off: u64 = at + buf.len()
+        let need: u64 = len - buf.len()
+        let more: u64 = std.sys.Fs.read_at(fd, off, need, mut buf) catch { e => fail .Disk { what: "$e" } }
+        if more == 0 { fail .Disk { what: "a temporary file is shorter than it was" } }
+    }
+}
+
 /// Reads the `wanted` columns of a stretch that have their bytes in place `part`, which is `from`.
-priv fn read_part(disk: Disk, k: Chunk, part: u64, from: Added, wanted: Vec<bool>, mut out: Rows, mut names: Vec<parquet.StrTable>) needs { std.sys.Fs } fails { Error } {
+/// Reuses cached open fds and coalesces contiguous segment ranges into a single `read_at` syscall.
+priv fn read_part_with(disk: Disk, k: Chunk, part: u64, from: Added, wanted: Vec<bool>, mut out: Rows, mut names: Vec<parquet.StrTable>, mut files: SpillFiles) needs { std.sys.Fs } fails { Error } {
     let mine: Vec<u64> = [c for c in 0..k.segs.len() if wanted[c] && k.segs[c].part == part]
     if mine.len() == 0 { return }
     if from.held is .Some(h) {
@@ -1202,29 +1368,54 @@ priv fn read_part(disk: Disk, k: Chunk, part: u64, from: Added, wanted: Vec<bool
         }
         return
     }
-    let fd: std.os.Fd = std.sys.Fs.open(from.path, .Read) catch { e => fail .Disk { what: "$e" } }
-    let bad: Option<str> = .None
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    for c in mine {
-        if bad is .Some(_) { continue }
-        let s: Seg = k.segs[c]
-        let len: u64 = seg_bytes(s, k.n)
-        let _ = disk.read.fetch_add(len, .Relaxed)
-        buf.clear()
-        while buf.len() < len && bad is .None {
-            let more: u64 = std.sys.Fs.read_at(fd, s.at + buf.len(), len - buf.len(), mut buf) catch { e => {
-                bad = .Some("$e")
-                0
-            } }
-            if more == 0 && bad is .None { bad = .Some("a temporary file is shorter than it was") }
+    let idx: u64 = files.open_cached(from.path)?
+    let buf: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut files.buf, std.bytes.Bytes.new())
+    let err: Option<Error> = .None
+    let j: u64 = 0
+    while j < mine.len() && err is .None {
+        let first_s: Seg = k.segs[mine[j]]
+        let span_start: u64 = first_s.at
+        let span_end: u64 = span_start + seg_bytes(first_s, k.n)
+        let end: u64 = j + 1
+        while end < mine.len() {
+            let next_s: Seg = k.segs[mine[end]]
+            let next_len: u64 = seg_bytes(next_s, k.n)
+            if next_s.at == span_end {
+                span_end += next_len
+                end += 1
+            } else { break }
         }
-        if bad is .Some(_) { continue }
-        let (col, t) = decode(s, k.n, buf.view_of())
-        out.cols[c] = move col
-        names[c] = move t
+        let span_len: u64 = span_end - span_start
+        if span_len == 0 {
+            for m in j..end {
+                let c: u64 = mine[m]
+                let (col, t) = decode(k.segs[c], k.n, [])
+                out.cols[c] = move col
+                names[c] = move t
+            }
+            j = end
+            continue
+        }
+        let _ = disk.read.fetch_add(span_len, .Relaxed)
+        let got: Result<(), Error> = try read_all_at(files.fds[idx], span_start, span_len, mut buf)
+        if got is .Err(e) {
+            err = .Some(move e)
+            break
+        }
+        let data: [u8] = buf.view_of()
+        for m in j..end {
+            let c: u64 = mine[m]
+            let s: Seg = k.segs[c]
+            let off: u64 = s.at - span_start
+            let len: u64 = seg_bytes(s, k.n)
+            let (col, t) = decode(s, k.n, data[off..off + len])
+            out.cols[c] = move col
+            names[c] = move t
+        }
+        j = end
     }
-    std.sys.Fs.close(move fd) catch { _ => {} }
-    if bad is .Some(why) { fail .Disk { what: why } }
+    files.buf = move buf
+    if err is .Some(e) { fail e.clone() }
 }
 
 // ---- Tables ----
@@ -1251,10 +1442,20 @@ pub fn Context.sample(cx: Context, table: u64, id: u64, most: u64) -> Vec<i64> n
     let some: u64 = std.num.min(rows.chunks.len(), 16)
     let read: u64 = 0
     for i in 0..some { read += rows.chunks[i * rows.chunks.len() / some].n }
+    let want: Vec<bool> = Vec.filled<bool>(rows.cols.len(), false)
+    want[c] = true
+    let files: SpillFiles = SpillFiles.new(1)
+    let err: Option<Error> = .None
     for i in 0..some {
-        let col: Col = read_column(cx.disk, rows.chunks[i * rows.chunks.len() / some], c, rows.cols.len())?
-        sample_column(col, std.num.max(read / most, 1), mut out)
+        if err is .Some(_) { continue }
+        let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk_with(cx.disk, rows.chunks[i * rows.chunks.len() / some], .Some(want), false, mut files)
+        match move got {
+            .Ok((part, _)) => sample_column(part.cols[c], std.num.max(read / most, 1), mut out)
+            .Err(e) => { err = .Some(move e) }
+        }
     }
+    files.close()
+    if err is .Some(e) { fail e.clone() }
     out
 }
 
@@ -1279,13 +1480,13 @@ pub fn Context.load(mut cx: Context, table: u64) needs { std.sys.Fs, std.tasks.T
 }
 
 /// The same for a build side, of whose strings equal ones may have several numbers. A pipeline to which that matters
-/// calls [[Context.unify_texts]].
-pub fn Context.load_loosely(mut cx: Context, table: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+/// calls [[Context.unify_texts]]. If that is sure to follow, turn `loosely` off, so that strings are copied once.
+pub fn Context.load_loosely(mut cx: Context, table: u64, loosely: bool = true) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let store: u64 = cx.tables[table].store
     if cx.stores[store].chunks.len() == 0 { return }
     let from: u64 = std.perf.now_ns()
     let chunks: Vec<Chunk> = std.mem.replace<Vec<Chunk>>(mut cx.stores[store].chunks, [])
-    let out: Rows = cx.gather(chunks, [c.typ for c in cx.stores[store].cols], true)?
+    let out: Rows = cx.gather(chunks, [c.typ for c in cx.stores[store].cols], loosely)?
     cx.stores[store] = move out
     cx.let_go()
     cx.took("load spilled rows", from)
@@ -1303,19 +1504,38 @@ priv struct Loaded {
 /// strings are only put one after the other. Of rows that aren't `within` a range there is nothing.
 pub fn Context.gather(mut cx: Context, chunks: Vec<Chunk>, kinds: Vec<Type>, loosely: bool = false, within: Option<Within> = .None) -> Rows needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let c: view Context = cx
-    let every: Vec<u64> = [i for i in 0..chunks.len()]
+    let n_chunks: u64 = chunks.len()
     // Strings that stretches have in common aren't needed once more for each.
     let bare: bool = within is .None
-    let all: Vec<Loaded> = std.tasks.par_map_dynamic<u64, Loaded>(every, 1, |i: u64| -> Loaded {
-        let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk(c.disk, chunks[i], .None, bare)
-        match move got {
-            .Ok((rows, names)) => {
-                let kept: Rows = if within is .Some(w) { w.filter(chunks[i], move rows, names) } else { move rows }
-                Loaded { rows: move kept, names: move names }
+    let workers: u64 = std.num.min(c.workers, std.num.max(n_chunks, 1))
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let batch: u64 = std.num.clamp(n_chunks / (workers * 4), 1, 8)
+    let per_worker: Vec<Vec<(u64, Loaded)>> = std.tasks.run_workers<Vec<(u64, Loaded)>>(workers, |_w: u64| -> Vec<(u64, Loaded)> {
+        let out: Vec<(u64, Loaded)> = []
+        let files: SpillFiles = SpillFiles.new(workers)
+        loop {
+            let from: u64 = next.fetch_add(batch, .Relaxed)
+            if from >= n_chunks { break }
+            let to: u64 = std.num.min(from + batch, n_chunks)
+            for i in from..to {
+                let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk_with(c.disk, chunks[i], .None, bare, mut files)
+                let item: Loaded = match move got {
+                    .Ok((rows, names)) => {
+                        let kept: Rows = if within is .Some(w) { w.filter(chunks[i], move rows, names) } else { move rows }
+                        Loaded { rows: move kept, names: move names }
+                    }
+                    .Err(e) => Loaded { rows: Rows { n: 0, cols: [] }, names: [], error: .Some(move e) },
+                }
+                out.push((i, move item))
             }
-            .Err(e) => Loaded { rows: Rows { n: 0, cols: [] }, names: [], error: .Some(move e) },
         }
+        files.close()
+        out
     })
+    let all: Vec<Loaded> = [Loaded { rows: Rows { n: 0, cols: [] }, names: [] } for _ in 0..n_chunks]
+    for w_out in move per_worker {
+        for (i, item) in move w_out { all[i] = move item }
+    }
     let n: u64 = 0
     for x in all {
         if x.error is .Some(e) { fail e.clone() }
@@ -1526,7 +1746,7 @@ priv fn Context.write_run(cx: Context, move given: Rows, names: Vec<Names>, at: 
             path = cx.new_path()
         }
     }
-    if bytes.len() > 0 || out.len() > 0 { save(cx.disk, path, move bytes)? }
+    if bytes.len() > 0 || out.len() > 0 { save(cx.disk, path, bytes)? }
 }
 
 /// Writes rows `from..to` of a table in stretches of `rows`, or if that is None as [[rows_at_once]] has it, starting
@@ -1544,7 +1764,7 @@ priv fn Context.write_stretches(cx: Context, r: Rows, names: Vec<Names>, from: u
         save(cx.disk, path, std.mem.replace<Vec<u8>>(mut bytes, []))?
         path = cx.new_path()
     }
-    save(cx.disk, path, move bytes)?
+    save(cx.disk, path, bytes)?
 }
 
 /// Average bytes from which on a column's strings are very long.

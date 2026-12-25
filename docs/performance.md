@@ -244,11 +244,13 @@ sort 1 keys
 | `lookups`, `lookup_ns` | DNS lookups, and the duration of the longest |
 | `send_wait_ns`, `limit_wait_ns`, `away_ns` | Longest time a request waited before it left, the longest wait for the limit on bulk requests within that, and longest time a worker stayed away from connections in use |
 
+The last line lists the changes of the limit on bulk requests: milliseconds since the first one, the limit, the connections in use and the MB/s received at that moment.
+
 ## Request concurrency
 
 The number of concurrent bulk reads adapts to the link, between 8 and 256 connections per process:
 
-- **Bandwidth-bound**: The limit starts at 32 connections (two per worker on larger machines) and rises only while delivered bandwidth rises with it. If a higher limit lowers bandwidth, as on many client links, it is reduced. Once found, the limit is probed upwards and downwards in turn, 3 to 60 s apart.
+- **Bandwidth-bound**: The limit starts at 32 connections and rises only while delivered bandwidth rises with it. It stops rising only on a rate measured over as many bytes as are in flight. If a higher limit lowers bandwidth, as on many client links, it is reduced. Once found, the limit is probed upwards and downwards in turn, 3 to 60 s apart.
 - **Latency-bound**: The limit doubles within a round trip while requests spend most of their time waiting for the first byte.
 - **Small requests**: Reads up to 64 KiB, `HEAD` requests, and catalog calls are exempt, so footers and page indexes never queue behind column data. Reads under 1 MiB count for part of a connection.
 - **Sharing**: Connections are divided evenly among the workers that issue requests. A worker with more reads queued than its share, as for the last row group of a scan, also uses connections that the others leave idle.
@@ -353,7 +355,7 @@ Decoded footers of local Parquet files are kept as well, up to about 128 MB, so 
 
 The cache also gives way when the machine runs short of memory, whichever process took it: on Linux once less than a tenth of the machine's memory, or of the limit of a cgroup that the process is in, is available, on macOS once the system compresses 32 MB within half a second. It shrinks step by step to no less than a sixteenth of its size, and grows again 2 seconds after the shortage ends.
 
-Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. A grouping with `ORDER BY aggregate LIMIT n` may gather up to three quarters of the limit, less 256 MB per worker, as merging it needs little more; others half. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows. Row groups whose filters are done wait before they fetch their remaining columns once the scan holds a quarter of the budget. Spilled rows are encoded, and stay in memory in that form while they and the tables take less than half of the limit, so a stage may split its input without writing to `--temp`.
+Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. A grouping with `ORDER BY aggregate LIMIT n` may gather up to three quarters of the limit, less 256 MB per worker, as merging it needs little more; others half. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows. Row groups whose filters are done wait before they fetch their remaining columns once the scan holds a quarter of the budget. Spilled rows are encoded, and stay in memory in that form while they and the tables take less than half of the limit, so a stage may split its input without writing to `--temp`. While the pieces are worked on one by one, those that wait may take up to a quarter of the limit beyond that half; past it, the pieces needed last are written out.
 
 - **Out of memory**: A query fails with `out of memory` once it holds 125% of the limit plus 512 MB beside the cache. If it goes on growing, in a merge that can't be interrupted, the process removes its temporary files and exits.
 - **Overshoot**: Each worker holds at least one decompressed page and the row group it reads. With pages of 100 MB, plan for about 500 MB per worker.
