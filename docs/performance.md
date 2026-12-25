@@ -329,6 +329,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
 | `together` | The groupings that the sides of a union end in run side by side |
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
+| `unread-keys` | Text keys that nothing above a grouping reads are only compared, not put in one table |
 | `whole-windows` | Windows over whole partitions become groupings, which are joined to the rows where these are needed one by one |
 | `window-limit` | A top-N on a partition key is pushed below the window, with a fallback to the full window |
 | `winners` | The first rows of an order are found before their other columns are read, over one table |

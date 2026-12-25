@@ -3,13 +3,19 @@ import datetime as dt
 import decimal
 import math
 import uuid
+import zoneinfo
 
 D = decimal.Decimal
 decimal.getcontext().prec = 100
 INTS = {'tinyint': 7, 'smallint': 15, 'integer': 31, 'bigint': 63, 'hugeint': 127, 'utinyint': 8, 'usmallint': 16, 'uinteger': 32, 'ubigint': 64}
 # The kind of a type is what the expressions go by.
 KINDS = {**{t: 'int' for t in INTS}, 'double': 'dbl', 'real': 'dbl', 'decimal(4,1)': 'dec', 'decimal(9,2)': 'dec', 'decimal(18,3)': 'dec', 'decimal(38,10)': 'dec', 'boolean': 'bool',
-         'varchar': 'str', 'date': 'date', 'timestamp': 'ts', 'time': 'time', 'uuid': 'uuid', 'blob': 'blob', 'integer[]': 'ilist', 'varchar[]': 'slist', 'struct(a integer, b varchar)': 'struct'}
+         'varchar': 'str', 'date': 'date', 'timestamp': 'ts', 'time': 'time', 'uuid': 'uuid', 'blob': 'blob', 'integer[]': 'ilist', 'varchar[]': 'slist', 'struct(a integer, b varchar)': 'struct',
+         'timestamptz': 'tz', 'integer[][]': 'lists', 'struct(a integer, b varchar)[]': 'structs', 'map(varchar, integer)': 'map'}
+NESTED = ('ilist', 'slist', 'struct', 'lists', 'structs', 'map')
+UTC = zoneinfo.ZoneInfo('UTC')
+# Sessions run in one of these.
+ZONES = ['UTC', 'Europe/Berlin', 'America/New_York', 'Asia/Kolkata', 'Australia/Lord_Howe', 'Pacific/Apia']
 
 STRINGS = ['', 'a', 'A', 'b', 'B', 'ab', 'aB', 'AB', 'abc', 'abd', ' a', 'a ', 'zz', '%', '_', 'a%', '1', '10', '9', '-1', "it's", 'ä', 'Ä', 'é', '日本', 'a\nb', 'x' * 15, 'x' * 16, 'x' * 40 + 'y', 'x' * 40 + 'z', '\U0010ffff', 'null', 'NaN']
 DOUBLES = [0.0, -0.0, 0.5, 1.0, 1.5, -2.25, 3.0, -1.0, 100.0, 1024.125, math.nan, math.inf, -math.inf]
@@ -20,6 +26,10 @@ TIMES = [dt.time(0), dt.time(12, 30), dt.time(23, 59, 59, 999999), dt.time(0, 0,
 def of_type(r, t):
     """A value of type `t`, never NULL. Small numbers and short texts are more common, so that rows meet."""
     k = KINDS[t]
+    if t in ('hugeint', 'decimal(38,10)') and r.random() < .3:
+        # Past 64 bits, and some that differ only above them.
+        v = r.choice([-1, 1, 1, 2]) * 2**64 + r.randrange(-1, 3)
+        return v if k == 'int' else D(v).scaleb(-10)
     if k == 'int':
         bits, low = INTS[t], 0 if t[0] == 'u' else -2 ** INTS[t]
         x = r.random()
@@ -40,10 +50,17 @@ def of_type(r, t):
     if k == 'date': return r.choice(DATES) if r.random() < .5 else dt.date(2024, 1, 1) + dt.timedelta(r.randrange(90))
     if k == 'ts': return dt.datetime.combine(of_type(r, 'date'), r.choice(TIMES))
     if k == 'time': return r.choice(TIMES)
+    if k == 'tz':
+        # Around midnight and around the days on which clocks change.
+        if r.random() < .3: return dt.datetime(2024, *r.choice([(3, 10), (3, 31), (4, 6), (10, 5), (10, 27), (11, 3)]), tzinfo=UTC) + dt.timedelta(minutes=30 * r.randrange(48))
+        return of_type(r, 'timestamp').replace(tzinfo=UTC)
     if k == 'uuid': return uuid.UUID(int=r.choice([0, 1, 2, 3, 2**127, 2**128 - 1, 2**127 - 1, 0x1234 << 64]))
     if k == 'blob': return r.choice([b'', b'a', b'ab', b'\x00', b'\x00\xff', b'\xff', b'a\x00b'])
     if k == 'ilist': return [maybe(r, 'integer', .15) for _ in range(r.choice([0, 1, 1, 2, 3]))]
     if k == 'slist': return [maybe(r, 'varchar', .15) for _ in range(r.choice([0, 1, 1, 2, 3]))]
+    if k == 'lists': return [maybe(r, 'integer[]', .15) for _ in range(r.choice([0, 1, 1, 2]))]
+    if k == 'structs': return [maybe(r, 'struct(a integer, b varchar)', .15) for _ in range(r.choice([0, 1, 1, 2]))]
+    if k == 'map': return [(x, maybe(r, 'integer', .2)) for x in r.sample(['a', 'b', 'ab', ''], r.choice([0, 1, 1, 2]))]
     return {'a': maybe(r, 'integer', .2), 'b': maybe(r, 'varchar', .2)}
 
 
@@ -58,11 +75,13 @@ def literal(v, t=None):
     elif isinstance(v, float): return f"'{'nan' if v != v else 'inf' if v == math.inf else '-inf' if v == -math.inf else repr(v)}'::{t or 'double'}"
     elif isinstance(v, D): return f"'{v:f}'::{t}" if t else f'({v:f})' if v < 0 else f'{v:f}'
     elif isinstance(v, str): s = "'" + v.replace("'", "''") + "'"
+    elif isinstance(v, dt.datetime) and v.tzinfo: s = f"timestamptz '{v.astimezone(UTC).isoformat(' ')}'"
     elif isinstance(v, dt.datetime): s = f"timestamp '{v.isoformat(' ')}'"
     elif isinstance(v, dt.date): s = f"date '{v.isoformat()}'"
     elif isinstance(v, dt.time): s = f"time '{v.isoformat()}'"
     elif isinstance(v, uuid.UUID): s = f"'{v}'::uuid"
     elif isinstance(v, bytes): s = "'" + ''.join(f'\\x{b:02X}' for b in v) + "'::blob"
+    elif t and KINDS[t] == 'map': s = 'map {' + ', '.join(f'{literal(k)}: {literal(x)}' for k, x in v) + '}'
     elif isinstance(v, list): s = '[' + ', '.join(literal(x) for x in v) + ']'
     else: s = '{' + ', '.join(f"'{k}': {literal(x)}" for k, x in v.items()) + '}'
     # In parentheses, since a type takes what stands in brackets after it for its own.
@@ -78,6 +97,7 @@ def norm(v):
     if isinstance(v, (bytes, bytearray)): return bytes(v).hex()
     if isinstance(v, dict): return '{' + ','.join(f'{k}:{norm(x)}' for k, x in v.items()) + '}'
     if isinstance(v, (list, tuple)): return '[' + ','.join(norm(x) for x in v) + ']'
+    if isinstance(v, dt.datetime) and v.tzinfo: return repr(v.astimezone(UTC).replace(tzinfo=None))
     return repr(v)
 
 

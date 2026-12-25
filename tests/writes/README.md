@@ -19,6 +19,7 @@
   by them, then filters, joins, groupings and top-N that don't name it, compared with DuckDB.
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
 - `comments.py ICEBLOOD BUCKET`: `COMMENT ON` in the REST catalog below, which it starts, read back by PyIceberg.
+- `name_case.py ICEBLOOD BUCKET`: tables, views and namespaces of that catalog whose names have capitals, read and changed by names in another case.
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
 - `inserts_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: rows of random queries, more than a row group holds, inserted with
   much and little memory, with every column compared with DuckDB, many of them into tables with small files, several of which grow at once. Inserts that fail in their last rows must leave no file.
@@ -47,6 +48,7 @@
   also by other processes, and earlier snapshots are read again, compared with DuckDB. 300 rounds take three minutes.
 - `many_files.py ICEBLOOD SEED ROUNDS`: `COPY` with `PER_THREAD_OUTPUT`, `INSERT` and `INSERT` from the table itself into tables with small target files, so that several grow side by side, with failing rows, signals, results that outgrow `BIGINT` and two writers at once, against DuckDB. The files on disk must be those that the table names. 20 rounds take 1 to 2 minutes.
 - `outside.py ICEBLOOD SEED ROUNDS`: one server queries partitioned tables of about 300 files while other processes insert, delete, update, add, drop, rename, widen and swap columns, or replace the table, against DuckDB. It checks what planning keeps between statements. 40 rounds, about 300 queries.
+- `spilled_windows.py ICEBLOOD SEED N`: `COPY`, `CREATE TABLE AS` and `INSERT` of windows whose partitions don't fit in `--memory`, against DuckDB: every row once, with the right values. For release builds.
 - `stopping.py ICEBLOOD S3SIM [WORD]`: Ctrl-C at each request that a `SELECT`, `INSERT`, `DELETE`, `UPDATE`, `MERGE` and `CREATE TABLE AS`
   make to a catalog and a store. Reads must end at once, and what the statement says must be true of the table. It takes two minutes.
 - `writers_random.py ICEBLOOD SEED`: random statements of six writers at once on one table. Every snapshot must have the
