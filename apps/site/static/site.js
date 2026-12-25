@@ -131,7 +131,7 @@ const chart = box => {
   }
   const plot = make('div', { class: 'plot' }), sum = make('p', { class: 'sum' }), key = make('div', { class: 'key' })
   const [run, runBox] = select('Run', suite.runs, suite.runs.at(-1))
-  const [mine, mineBox] = select('Configuration', engines.filter(ours), 'iceblood')
+  const [mine, mineBox] = select('Configuration', engines.filter(ours), engines.find(e => ours(e) && !e.includes(',')) ?? engines.find(ours))
   const [other, otherBox] = select('Compared with', engines.filter(e => !ours(e)), engines.find(e => !ours(e)))
   const [order, orderBox] = select('Order', ['By query', 'By speedup'], 'By query')
 

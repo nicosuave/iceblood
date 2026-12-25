@@ -32,4 +32,6 @@ Add the page to this directory and a row to the table above. The [site](../../ap
 | `chart: queries` | The same for tables with a column for each engine, each optionally followed by a column `warm` |
 | `chart: timeline of Time` | A bar for each row, starting where the last one ended |
 
+A paragraph above the comment that starts with `Versions:` names each engine's version and links to the methodology. It becomes the chart's caption wherever the site shows it.
+
 A comment is written as `<!-- chart: queries -->`. A chart that names a missing column fails the build.
