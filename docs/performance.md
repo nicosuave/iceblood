@@ -315,7 +315,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `reads` | Chunks of local files that are used nearly whole are read into a buffer. Without it all of them are mapped |
 | `screen` | Filters that aren't ranges or sets are asked before other columns are fetched or decoded |
 | `semi` | Joins that only check for a match become semi joins |
-| `share` | Scans that read the same rows run once |
+| `share` | Scans that read the same rows run once, as do groupings and `IN` or `EXISTS` subqueries that are written out twice |
 | `skip` | Files, row groups and pages that metadata shows to have no row that passes are skipped, and filters that it shows every row to pass aren't applied |
 | `some-groups` | Only as many groups as an unordered limit asks for are made |
 | `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
