@@ -21,7 +21,8 @@ def table(path):
     db.sql(f"copy (select * from (values {', '.join(map(row, range(400)))}) x(i, z, t, d, o, w, g) order by {C(['i', 'z', 't'])}) to '{path}' (row_group_size 100)")
 UNITS = ['year', 'month', 'day', 'hour', 'week', 'quarter', 'minute', 'second', 'decade', 'isoyear']
 PARTS = UNITS + ['epoch', 'dow', 'isodow', 'doy', 'yearweek', 'era', 'timezone', 'timezone_hour', 'timezone_minute', 'century']
-STEPS = ["interval '1 day'", "interval '1 month'", "interval '-3 months'", "interval '24 hours'", "interval '30 minutes'", "interval '1 year 2 days'", "interval '-1 week'"]
+STEPS = ["interval '1 day'", "interval '1 month'", "interval '-3 months'", "interval '24 hours'", "interval '30 minutes'", "interval '1 year 2 days'", "interval '-1 week'",
+         "interval '1 month 3 hours'", "interval '-1 month 5 hours'", "interval '1 month -2 days 7 hours'", 'to_months(i % 3 - 1) + to_hours(i % 11 - 5)', "interval '2 months' - to_hours(i % 13)"]
 TYPE = {'z': 'timestamptz', 't': 'timestamp', 'd': 'date', 'o': 'timetz'}
 def x(k): return k if R.random() < .8 else const(k)
 def moment(k, depth=2):
@@ -48,7 +49,7 @@ def query(t):
     if r < .7: return f"select i from {f} where {C([f'{x(k)} {C(['=', '<', '>=', '<>'])} {const(C('ztd'))}', f'{a} {C(['<', '>='])} {const(k)}', f'({x('z')})::date {C(['=', '<', '>='])} {const('d')}', f'({e}) is null', f'''date_trunc('{C(UNITS)}', z) = date_trunc('{C(UNITS)}', {const('z')})''', f'year(z) = 2024', f'z between {const('z')} and {const('z')}', f'z in ({const('z')}, {const('t')})'])} order by i"
     if r < .82: return f'select {e} as v, count(*), min({a}), max(z), count(distinct z::date) from {f} group by 1 order by 1 nulls first'
     if r < .88: return f"select a.i, count(*), min(b.i) from {f} a join {f} b on {C(['a.z::date = b.d', 'a.t::timestamptz = b.z', 'a.z = b.t', 'a.w::timestamptz = b.z', 'a.o = b.o', 'a.z >= b.d and a.z < b.d + 1', f'''date_trunc('{C(UNITS)}', a.z) = date_trunc('day', b.z)'''])} group by a.i order by a.i"
-    step = lambda: C(["interval '1 day'", "interval '1 month'", "interval '24 hours'", "interval '30 minutes'", "interval '1 year 2 days'", "interval '1 month 3 hours'", 'interval (g) days', 'interval (g) months'])
+    step = lambda: C(["interval '1 day'", "interval '1 month'", "interval '24 hours'", "interval '30 minutes'", "interval '1 year 2 days'", "interval '1 month 3 hours'", 'interval (g) days', 'interval (g) months', 'to_months(g) + to_hours(3)'])
     edge = C([f'{step()} preceding and current row', f'{step()} preceding and {step()} following', f'current row and {step()} following', f'unbounded preceding and {step()} following'])
     return f"select i, {C(['count(*)', 'sum(i)', 'min(i)', 'count(distinct g)', 'max(d)'])} over ({C(['', 'partition by g '])}order by {C(['z', 'z', 'z desc', 'z nulls first', 't'])} range between {edge}), lag(z::date) over (partition by g order by z, i), max(z::varchar) over (partition by z::date) from {f} order by i"
 def close(a, b):
