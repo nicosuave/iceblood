@@ -118,6 +118,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 |---|---|
 | [`round`](functions/numeric.md#round) | Rounds to `digits` decimal places, 0 by default, with halves away from zero |
 | [`round_even`](functions/numeric.md#round_even), [`roundbankers`](functions/numeric.md#round_even) | Rounds with halves to the nearest even digit |
+| [`decimal_division`](functions/numeric.md#decimal_division) | The quotient as an exact decimal instead of a `DOUBLE`, with halves to the nearest even digit |
 | [`trunc`](functions/numeric.md#trunc) | Drops the decimal places after `digits`, rounding towards zero |
 | [`ceil`](functions/numeric.md#ceil), [`ceiling`](functions/numeric.md#ceil) | Smallest integer that isn't less than `x` |
 | [`floor`](functions/numeric.md#floor) | Largest integer that isn't greater than `x` |
@@ -260,6 +261,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`approx_count_distinct`](functions/aggregate.md#approx_count_distinct) | Estimated number of distinct values by HyperLogLog |
 | [`sum`](functions/aggregate.md#sum) | Sum |
 | [`avg`](functions/aggregate.md#avg), [`mean`](functions/aggregate.md#avg) | Arithmetic mean |
+| [`decimal_average`](functions/aggregate.md#decimal_average) | Arithmetic mean as an exact decimal with as many decimal places as `x`, with halves to the nearest even digit |
 | [`fsum`](functions/aggregate.md#fsum), [`kahan_sum`](functions/aggregate.md#fsum), [`sumkahan`](functions/aggregate.md#fsum) | Sum with Kahan compensation, which bounds the rounding error independently of the number of rows |
 | [`favg`](functions/aggregate.md#favg) | Mean with Kahan compensation |
 | [`wavg`](functions/aggregate.md#wavg), [`weighted_avg`](functions/aggregate.md#wavg) | Weighted mean |
@@ -525,9 +527,11 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`try`](functions/utility.md#try) | `NULL` if the expression fails for a row |
 | [`error`](functions/utility.md#error) | Makes the query fail with a message when it is evaluated, for instance in a `CASE` |
 | [`assert_true`](functions/utility.md#assert_true) | Makes the query fail if the condition isn't true, else returns `NULL` |
+| [`alias`](functions/utility.md#alias) | Name of the column that the expression makes: its alias, the column's own name, or the expression as text |
 | [`typeof`](functions/utility.md#typeof) | Name of the type of an expression |
 | [`try_cast`](functions/utility.md#try_cast) | Like `CAST`, but `NULL` if the value can't be converted |
 | [`cast_to_type`](functions/utility.md#cast_to_type) | `value` as the type of `other`, whose value doesn't matter |
+| [`replace_type`](functions/utility.md#replace_type) | `value` with each part that has the type of `old` cast to the type of `new`, also inside lists, structs, maps and unions |
 | [`constant_or_null`](functions/utility.md#constant_or_null) | `value`, or `NULL` if any of the others is `NULL` |
 | [`uuid`](functions/utility.md#uuid), [`gen_random_uuid`](functions/utility.md#uuid), [`uuidv4`](functions/utility.md#uuid) | A random UUID (version 4), drawn for each row |
 | [`uuidv7`](functions/utility.md#uuidv7) | A UUID of version 7, which starts with the time of the query and so sorts by it |

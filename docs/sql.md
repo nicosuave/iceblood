@@ -214,6 +214,9 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 Ordered by expected usage. `tests/syntax` covers every form in DuckDB's documentation.
 
+- `INSERT ... ON CONFLICT`, `INSERT OR REPLACE`, and `INSERT OR IGNORE`. Use [`MERGE`](tables.md#upserts-with-merge)
+- `FOREIGN KEY` and `REFERENCES`. [`PRIMARY KEY`, `UNIQUE`, and `CHECK`](tables.md#constraints) are enforced on iceblood's own writes
+- Generated columns
 - Collations of a language (`COLLATE de`, `SET default_collation = 'de'`)
 - `BIGNUM`
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
