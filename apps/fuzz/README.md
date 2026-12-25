@@ -29,6 +29,7 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 | `arrow` | Arrow IPC streams and the parameters of a request |
 | `http` | Heads of HTTP requests |
 | `answers` | What happens to the answers of a REST catalog and a store while a table, a folder of files and a listing are read |
+| `commits` | What a REST catalog and a store do while tables are written: lost, late, repeated and damaged answers, a failure or the end of the process at any request, and other writers in between |
 | `copies` | A Parquet, JSON or CSV file that is copied to Parquet and to an Iceberg table, inserted from and deleted from; the copies must have the rows of the source |
 | `snappy`, `lz4`, `zstd` | A compressed block, against a second decoder: the same bytes or both refuse it, and nothing written outside of the output |
 
@@ -43,6 +44,10 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 - **Answers:** `answers.blood` is a catalog and a store in memory. The input says which requests get an answer that is cut, late,
   redirected, in chunks, of a wrong length or range, or has another body. If only the way was bad and not the bytes, rows must be
   those of a run without any fault, or the statement must fail. Time is simulated, so timeouts of minutes take milliseconds.
+- **Commits:** `commits.blood` adds a catalog that applies commits and a store that takes conditional and multipart writes, or tables in a
+  folder of the store. After each statement and at the end, two sessions and a fresh one read the tables. A statement that succeeds must
+  have its rows there once, one that fails must have left nothing, and only one that says that the outcome is unknown may have done
+  either.
 - **Decompressors:** the last three targets are in `apps/fuzz_codecs`, without the engine. They run 10,000 inputs a second and more,
   and their input has no spare capacity behind it, so AddressSanitizer sees any read past its end.
 - **Coverage:** `cc.sh` is Blood's C compiler for the build. Packages that parse bytes also record comparisons, so that libFuzzer
