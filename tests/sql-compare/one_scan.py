@@ -1,5 +1,6 @@
 # TPC-H Q21 in many forms: a table's rows of which no other row of the key that passes the filter differs, though one that doesn't may, counted
-# under joins, in files sorted by the key and not, with nulls, against DuckDB and `--without one-scan`. Prints how many read a scan less.
+# under joins, in files sorted by the key and not, with nulls, against DuckDB and `--without one-scan`, and once more with the pages in memory.
+# Prints how many read a scan less, and how many of those read it again then.
 # BIN SEED N
 from place import TESTS
 import sys, random, subprocess, duckdb, csv, io, os, re
@@ -47,13 +48,14 @@ def ours(q, *flags):
     return sorted(list(csv.reader(io.StringIO(r.stdout)))[1:]), len(re.findall(r'^scan .*rows read', r.stderr, re.M))
 
 
-ok = bad = saved = some = 0
+ok = bad = saved = back = some = 0
 for _ in range(N):
     q = query()
     want = sorted(['NULL' if v is None else str(v) for v in x] for x in c.execute(q).fetchall())
     (got, scans), (other, more) = ours(q), ours(q, '--without', 'one-scan')
-    saved += scans < more; some += len(want) > 0
-    if got == want == other: ok += 1
-    else: bad += 1; print('BAD', q, '\n  ', str(got)[:300], '\n  ', str(want)[:300], '\n  ', str(other)[:300], flush=True)
-print(seed, 'ok', ok, 'bad', bad, 'with a scan less', saved, 'with rows', some)
+    warm, again = ours(q, '--repeat', '4')
+    saved += scans < more; back += scans < more and again == more; some += len(want) > 0
+    if got == want == other == warm: ok += 1
+    else: bad += 1; print('BAD', q, '\n  ', str(got)[:300], '\n  ', str(want)[:300], '\n  ', str(other)[:300], '\n  ', str(warm)[:300], flush=True)
+print(seed, 'ok', ok, 'bad', bad, 'with a scan less', saved, 'and with it again', back, 'with rows', some)
 sys.exit(bool(bad))

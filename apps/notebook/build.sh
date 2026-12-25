@@ -3,10 +3,11 @@
 #
 # The window has a workspace of its own, put together in target/notebook. Blood 0.0.19 checks all packages of
 # package.lock in every build, and on Windows it can't check the UI package: its hash covers executable bits, which
-# Windows doesn't have. In iceblood's own workspace that would stop every build there.
+# Windows doesn't have. In iceblood's own workspace that would stop every build there. Blood 0.0.22 ignores those bits, so
+# on Windows this needs that version, with a lock file of its own.
 set -eu
 [ $# -gt 0 ] || { echo "usage: $0 OUTPUT [OPTION...]" >&2; exit 2; }
-case $1 in /*) out=$1 ;; *) out=$PWD/$1 ;; esac
+case $1 in /*|?:*) out=$1 ;; *) out=$PWD/$1 ;; esac
 shift
 cd "$(dirname "$0")/../.."
 into=target/notebook
@@ -16,6 +17,12 @@ mkdir -p "$into/apps/notebook" "$into/pkg"
 cp apps/notebook/*.blood "$into/apps/notebook/"
 for p in arrow json lz4 notebook sequence sql trace; do cp -R "pkg/$p" "$into/pkg/"; done
 cp apps/notebook/workspace/workspace.blood apps/notebook/workspace/package.lock "$into/"
+case $(uname) in
+  MINGW*|MSYS*)
+    cp apps/notebook/workspace/windows.lock "$into/package.lock"
+    sed -i 's/toolchain: .*/toolchain: "0.0.22"/' "$into/workspace.blood"
+    ;;
+esac
 # AppKit draws the window buttons, corners and menus of macOS 26 only for programs linked with its SDK. The oldest
 # system that the window runs on stays Blood's, macOS 15.
 if [ "$(uname)" = Darwin ]; then

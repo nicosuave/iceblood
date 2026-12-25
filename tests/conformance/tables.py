@@ -1,11 +1,11 @@
 """One table in Iceberg's REST catalog and its twin in DuckDB, read by every engine and checked against the specification. For the other scripts here."""
-import os, sys, re, time, logging, subprocess, warnings, traceback
+import os, sys, re, time, logging, subprocess, threading, warnings, traceback
 from collections import Counter
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'spark'))
 from lab import Lab
 from pyiceberg.catalog.rest import RestCatalog
 import spec
-from data import LAYOUTS, rows, text, filters
+from data import LAYOUTS, SORTED, rows, text, filters, orders
 from trino import Trino
 warnings.filterwarnings('ignore'); logging.disable(logging.WARNING)
 
@@ -15,17 +15,24 @@ SPARK_TYPES = {'varchar': 'string', 'timestamp': 'timestamp_ntz', 'timestamptz':
 
 
 def in_parts(script, kinds):
-    """The kinds of table to make here: those named in the arguments. Without any, runs `script` as four processes, adds up what they say and ends."""
+    """The kinds of table to make here: those named in the arguments. Without any, runs `script` as up to four processes, adds up what they say and ends."""
     only = sys.argv[2:]
     if only: return [k for k in kinds if any(x in k for x in only)]
-    parts = [subprocess.Popen([sys.executable, script, sys.argv[1], *kinds[i::4]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for i in range(4)]
-    total = Counter(); bad = 0
-    for p in parts:
-        out = p.communicate()[0]; print(out, flush=True); bad |= p.returncode
-        for who, said in re.findall(r"^TOTAL (.{10}) (.*)$", out, re.M): total.update({(who, k): int(n) for n, k in re.findall(r"(\d+) ([^,]+)", said)})
-    print('All four:')
+    # Each has a Spark, a Trino and a Flink, about 4 GB together.
+    n = max(1, min(4, os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') // 5_000_000_000))
+    parts = [subprocess.Popen([sys.executable, '-u', script, sys.argv[1], *kinds[i::n]], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for i in range(n)]
+    total = Counter()
+    def follow(p):
+        for line in p.stdout:
+            print(line, end='', flush=True)
+            if m := re.match(r'TOTAL (.{10}) (.*)$', line): total.update({(m[1], k): int(n) for n, k in re.findall(r'(\d+) ([^,]+)', m[2])})
+    threads = [threading.Thread(target=follow, args=(p,)) for p in parts]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    bad = max(abs(p.wait()) for p in parts)
+    print('All together:')
     for who in dict.fromkeys(w for w, _ in total): print(' ', who, ', '.join(f'{n} {k}' for (w, k), n in total.items() if w == who))
-    sys.exit(bad)
+    sys.exit(bad > 0)
 
 
 def start():
@@ -39,6 +46,7 @@ def make_by_spark(t, props):
     """The table `t` in the catalog, made by Spark with the properties `props`."""
     part = re.sub(r'\b(day|year|hour)\(', r'\1s(', t.part); props = {'format-version': t.v, **props}
     L.spark(f"create table d.{t.name} ({', '.join(f'{c} {SPARK_TYPES.get(y, y)}' for c, y in t.cols)}) using iceberg {f'partitioned by ({part})' if part else ''} tblproperties({', '.join(f"'{k}'='{v}'" for k, v in props.items())})")
+    if t.order: L.spark(f'alter table d.{t.name} write ordered by {t.order}')
 
 
 def end(began):
@@ -51,7 +59,7 @@ def end(began):
 
 class Table:
     def __init__(s, name, layout, v):
-        s.name = name; s.v = v; part, s.cols = LAYOUTS[layout]; s.cols = list(s.cols); s.spark = s.cols[-1][0] != 'u'; s.ids = {}; s.part = part; s.what = 'create'; s.alone = False; s.now = [c for c, _ in s.cols]
+        s.name = name; s.v = v; s.order = SORTED.get(layout); part, s.cols = LAYOUTS[layout]; s.cols = list(s.cols); s.spark = s.cols[-1][0] != 'u'; s.ids = {}; s.part = part; s.what = 'create'; s.alone = False; s.now = [c for c, _ in s.cols]
         D.execute(f"create table {s.name} ({', '.join(f'{c} {t}' for c, t in s.cols)})")
 
     def do(s, what, ice, duck=None):
@@ -83,7 +91,7 @@ class Table:
         n = len(BAD); want = s.text(s.name); t = P.load_table('d.' + s.name); meta = spec.local(t.metadata_location); out = f'{L.W}/{s.name}.parquet'
         try: L.ice(f"copy (select * from d.{s.name}) to '{out}' (format parquet)"); s.compare('iceblood', f"'{out}'", want)
         except RuntimeError as e: s.say('REFUSED', 'iceblood', str(e))
-        fs, q = filters(s.names); s.pruned(fs, q)
+        fs, q = filters(s.names); s.pruned(fs, q); s.ordered()
         if s.alone and len(BAD) == n: s.spec(meta); return
         s.compare('DuckDB', f"iceberg_scan('{meta}')", want)
         try: a = t.scan().to_arrow()
@@ -96,7 +104,11 @@ class Table:
             try: a = L.S.table('d.' + s.name).toArrow()
             except Exception as e: a = None; s.cant('Spark', e)
             if a is not None: D.register('spark_rows', a); s.compare('Spark', 'spark_rows', want)
-            if s.v >= 3: s.lineage()
+            # After an upgrade rows have no ids until the first commit.
+            now = t.current_snapshot()
+            tracked = s.v >= 3 and (now is None or any(x.get('first-row-id') is not None for x in spec.metadata(meta)['snapshots'] if x['snapshot-id'] == now.snapshot_id))
+            if tracked: s.lineage()
+            s.places(tracked)
         s.spec(meta)
 
     def spec(s, meta):
@@ -120,6 +132,29 @@ class Table:
         m = re.sub(r'\s+', ' ', str(e))[:160]
         if any(x in m for x in ('not yet supported', 'not yet support', 'Unsupported', 'not supported', 'Not implemented', "must have a non-negative 'sequence-number'")): m = re.sub(r'\d{6,}', '#', m); TALLY[who, "can't"] += 1; CANT[who, m] += 1
         else: s.say('REFUSED', who, f'{type(e).__name__} {m}')
+
+    def ordered(s):
+        """Whether ORDER BY gives the order that DuckDB finds in its own table."""
+        qs = orders(s.names); want = [[str(x) for x, in D.execute(q.replace('{t}', s.name)).fetchall()] for q in qs]; got = {0: []}; now = got[0]
+        try:
+            for r in L.ice('; '.join(qs).replace('{t}', 'd.' + s.name)):
+                if re.fullmatch(r'o\d+', r[0]): now = got.setdefault(int(r[0][1:]), [])
+                else: now.append(r[0])
+        except RuntimeError as e: s.say('REFUSED', 'order', str(e)); return
+        bad = [(q, a[:9], got.get(i, [])[:9]) for i, (q, a) in enumerate(zip(qs, want)) if got.get(i, []) != a]
+        s.say('WRONG' if bad else 'right', 'order', f'{len(bad)} of {len(qs)}: {bad[:2]}')
+
+    def places(s, tracked):
+        """The virtual columns of iceblood are Spark's metadata columns, with filters on them too."""
+        more = ', _row_id, _last_updated_sequence_number' if tracked else ''; row = lambda r: tuple(re.sub('^file:/+', '/', str(x)) for x in r)
+        want = sorted(map(row, L.spark(f'select k, _file, _pos{more} from d.{s.name}'))); some = want[len(want) // 2] if want else None; bad = []
+        ask = lambda where, keep: bad.append(where or 'all rows') if sorted(map(row, L.ice(f'select k, filename, file_row_number{more} from d.{s.name}{where}'))) != [r for r in want if keep(r)] else None
+        try:
+            ask('', lambda r: True)
+            if some: ask(f" where filename like '%{os.path.basename(some[1])}'", lambda r: r[1] == some[1]); ask(f' where file_row_number < {some[2]}', lambda r: int(r[2]) < int(some[2]))
+            if some and tracked: ask(f' where _row_id in ({some[3]}, {want[0][3]})', lambda r: r[3] in (some[3], want[0][3])); ask(f' where _last_updated_sequence_number >= {some[4]}', lambda r: int(r[4]) >= int(some[4]))
+        except RuntimeError as e: s.say('REFUSED', 'virtual', str(e)); return
+        s.say('WRONG' if bad else 'right', 'virtual', f'{bad[:3]}')
 
     def lineage(s):
         """Version 3: ids are unique, and a row keeps its own for good."""

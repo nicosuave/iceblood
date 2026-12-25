@@ -7,11 +7,13 @@ c = duckdb.connect()
 work = tempfile.mkdtemp()
 T = os.path.join(work, 't.parquet')
 c.execute('select setseed(0.%d)' % (seed + 1))
+# With many nulls, one side of a row has often nothing.
+NULLS = C([.1, .1, .6])
 # Offsets `o` are never null or negative, and `p` has nulls, which only RANGE takes.
-c.execute(f"""copy (select i::bigint id, (random()*4)::bigint g, case when random()<.1 then null else (random()*20)::bigint end k,
-  case when random()<.1 then null else (random()*300)::bigint end n, case when random()<.2 then null else round(random()*50, 2) end d,
-  case when random()<.1 then null else (random()*90)::decimal(9,2) end m, case when random()<.1 then null else (random()*1e6)::decimal(30,4) end h,
-  case when random()<.1 then null else 'v'||(random()*12)::int end s, date '2024-01-01' + (random()*60)::int t,
+c.execute(f"""copy (select i::bigint id, (random()*4)::bigint g, case when random()<{NULLS} then null else (random()*20)::bigint end k,
+  case when random()<{NULLS} then null else (random()*300)::bigint end n, case when random()<.2 then null else round(random()*50, 2) end d,
+  case when random()<{NULLS} then null else (random()*90)::decimal(9,2) end m, case when random()<{NULLS} then null else (random()*1e6)::decimal(30,4) end h,
+  case when random()<{NULLS} then null else 'v'||(random()*12)::int end s, date '2024-01-01' + (random()*60)::int t,
   timestamp '2024-01-01' + to_minutes((random()*5000)::int) ts, (random()*2)::int i3, random()<.5 b,
   case when random()<.7 then (random()*4)::bigint else (random()*200)::bigint end o, case when random()<.2 then null else (random()*9)::bigint end p,
   round(random()*6, 1) q
