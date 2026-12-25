@@ -47,6 +47,7 @@ export function encode(values = []) {
 
 const DAY_MS = 86_400_000
 const TWO_32 = 2 ** 32
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
 /** The upper half of 64 bits, below which a number is exact. */
 const SAFE_HIGH = 2 ** 21
 const UNITS = [1n, 1000n, 1_000_000n, 1_000_000_000n] // of a second, by Arrow's TimeUnit
@@ -90,6 +91,24 @@ function timeText(v, unit) {
   const seconds = t / UNITS[unit]
   const rest = String(t % UNITS[unit]).padStart(unit * 3, '0').replace(/0+$/, '')
   return `${two(seconds / 3600n)}:${two((seconds / 60n) % 60n)}:${two(seconds % 60n)}${unit > 0 && rest ? `.${rest}` : ''}`
+}
+
+/** What reads the text between two offsets of UTF-8. */
+function texts(values) {
+  if (globalThis.Buffer) {
+    const bytes = Buffer.from(values.buffer, values.byteOffset, values.length)
+    return (from, to) => bytes.toString('utf8', from, to)
+  }
+  // In a browser, decoding everything at once is faster. The offsets hold for the text if all of it is ASCII.
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+  const all = decoder.decode(values)
+  return all.length === values.length ? (from, to) => all.slice(from, to) : (from, to) => decoder.decode(values.subarray(from, to))
+}
+
+function uuid(values, at) {
+  let text = ''
+  for (let k = 0; k < 16; k++) text += (k === 4 || k === 6 || k === 8 || k === 10 ? '-' : '') + HEX[values[at + k]]
+  return text
 }
 
 /** Integers of 64 bits and more in SQL. Arrow has INTEGER inside of nested types as Int64, too. */
@@ -137,16 +156,14 @@ function reader(data, bigint, said) {
       return bigint ? (i) => BigInt(int128(values, i)) : (i) => safe(int128(values, i))
     }
     case Type.Utf8: {
-      const text = Buffer.from(values.buffer, values.byteOffset, values.length)
-      return (i) => text.toString('utf8', offsets[i], offsets[i + 1])
+      const text = texts(values)
+      return (i) => text(offsets[i], offsets[i + 1])
     }
     case Type.Binary:
       return (i) => values.slice(offsets[i], offsets[i + 1])
     case Type.FixedSizeBinary: {
       const width = type.byteWidth
-      if (width !== 16) return (i) => values.slice(i * width, (i + 1) * width)
-      const text = Buffer.from(values.buffer, values.byteOffset, values.length)
-      return (i) => [0, 4, 6, 8, 10].map((at, k, all) => text.toString('hex', i * 16 + at, i * 16 + (all[k + 1] ?? 16))).join('-')
+      return width === 16 ? (i) => uuid(values, i * 16) : (i) => values.slice(i * width, (i + 1) * width)
     }
     case Type.Date:
       return type.unit === arrow.DateUnit.DAY ? (i) => new Date(values[i] * DAY_MS) : (i) => new Date(Number(values[i]))

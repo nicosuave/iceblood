@@ -3,7 +3,7 @@ const base64 = (b) => { let s = ''; for (let i = 0; i < b.length; i += 32768) s 
 
 const engines = {
   async iceblood({ session }) {
-    const { Session, compile } = await import('/js/iceblood.js')
+    const { Session, compile } = await import('/js/session.js')
     const module = await compile('/iceblood.wasm')
     let s
     return {

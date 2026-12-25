@@ -291,7 +291,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
 | `fewer-keys` | Group keys computed from other keys are computed after grouping, and texts made from columns with few values after a grouping by these |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
-| `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them |
+| `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones |
 | `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits |
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
@@ -316,7 +316,8 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `reads` | Chunks of local files that are used nearly whole are read into a buffer. Without it all of them are mapped |
 | `screen` | Filters that aren't ranges or sets are asked before other columns are fetched or decoded |
 | `semi` | Joins that only check for a match become semi joins |
-| `share` | Scans that read the same rows run once, as do groupings and `IN` or `EXISTS` subqueries that are written out twice |
+| `sets-apart` | Grouping sets with few keys in common are groupings of their own, if nearly every row has other keys in all of them together |
+| `share` | Scans that read the same rows run once, as do groupings and `IN` or `EXISTS` subqueries that are written out twice. Groupings of the same rows by other keys take them from one scan |
 | `skip` | Files, row groups and pages that metadata shows to have no row that passes are skipped, and filters that it shows every row to pass aren't applied |
 | `some-groups` | Only as many groups as an unordered limit asks for are made |
 | `sort-elim` | Files that declare the order of an `ORDER BY`, and whose bounds don't overlap, are read in that order or backwards instead of sorted. The order of the rows is checked |
@@ -356,7 +357,7 @@ Decoded footers of local Parquet files are kept as well, up to about 128 MB, so 
 2. The allocator returns free memory to the system (glibc's `malloc_trim`).
 3. Workers spill aggregations, join inputs, and sort runs to `--temp` at a quarter of their usual share.
 
-The cache also gives way when the machine runs short of memory, whichever process took it: on Linux once less than a tenth of the machine's memory, or of the limit of a cgroup that the process is in, is available, on macOS once the system compresses 32 MB within half a second. It shrinks step by step to no less than a sixteenth of its size, and grows again 2 seconds after the shortage ends.
+The cache also gives way when the machine runs short of memory, whichever process took it: on Linux once less than a tenth of the machine's memory, or of the limit of a cgroup that the process is in, is available, on macOS once swap in use grows by 32 MB within half a second; memory that macOS only compresses is no shortage. It shrinks step by step to no less than a sixteenth of its size. From 2 seconds after the shortage ends it grows again, to its full size within 10 seconds.
 
 Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. A grouping with `ORDER BY aggregate LIMIT n` may gather up to three quarters of the limit, less 256 MB per worker, as merging it needs little more; others half. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows. Row groups whose filters are done wait before they fetch their remaining columns once the scan holds a quarter of the budget. Spilled rows are encoded, and stay in memory in that form while they and the tables take less than half of the limit, so a stage may split its input without writing to `--temp`. While the pieces are worked on one by one, those that wait may take up to a quarter of the limit beyond that half; past it, the pieces needed last are written out.
 
