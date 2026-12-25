@@ -28,8 +28,8 @@ def tables():
     for n in range(4):
         out += itertools.combinations_with_replacement(row, n)
         places[f'numbers{n}'] = (0, len(out))
-    # Texts: as long in characters as in bytes or not, and one too long to be told by a number.
-    row = [(k, None, s) for k in (None, 0) for s in (None, '', 'ab', 'é', 'more than eight bytes')]
+    # No key is 0 here, as a column that isn't read may look like that. Texts: as long in characters as in bytes or not, and one too long to be told by a number.
+    row = [(k, None, s) for k in (None, 1) for s in (None, '', 'ab', 'é', 'more than eight bytes')]
     first = len(out)
     for n in range(4):
         out += itertools.combinations_with_replacement(row, n)
@@ -94,7 +94,7 @@ def bounded():
 def together():
     """Aggregates of one table that may take their rows from one scan."""
     wants = ['count(s)', 'count(*)', 'sum(length(s))', 'sum(bytes(s))', 'max(s)', 'count(distinct s)', 'min(length(s))', 'count(k)', 'sum(k)', "count(*) filter (where s = 'ab')", "sum(case when s = '' then 1 else 0 end)"]
-    where = ['', ' where k = 0', ' where k >= 0', " where s <> ''", ' where k is null', ' where length(s) = 2']
+    where = ['', ' where k = 1', ' where k >= 1', " where s <> ''", ' where k is null', ' where length(s) = 2']
     for c, d in itertools.product(wants, wants):
         yield 'texts2', None, f'select 1, cast({c} as varchar) v from A union all select 2, cast({d} as varchar) from A'
         yield 'texts2', None, f'select v, w from (select k, {c} v from A group by k) p join (select k kk, {d} w from A group by k) q on k is not distinct from kk'
@@ -102,7 +102,7 @@ def together():
         for u, w in itertools.product(where[:4], where):
             if (c, u) != (d, w) and (u or w):
                 yield 'texts2', None, f'select 1, cast({c} as varchar) v from A{u} union all select 2, cast({d} as varchar) from A{w}'
-        yield 'texts2', None, f'select (select {c} from A), (select {d} from A where k = 0), {c}, {d} from A'
+        yield 'texts2', None, f'select (select {c} from A), (select {d} from A where k = 1), {c}, {d} from A'
 
 
 def joined():
