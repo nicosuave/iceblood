@@ -30,6 +30,7 @@ print(pa.ipc.open_stream(reply).read_all())
 |---|---|
 | [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Parameters, transactions, cancellation, and parallel result streams |
 | [Python](python.md) and [Node.js](node.md) packages | Don't connect to a server; they run the engine themselves |
+| [MCP](mcp.md) | AI models, at `/mcp` |
 | [HTTP](#http) | Any language with an Arrow library, including browsers |
 | [`iceblood` shell](shell.md) | Doesn't connect to a server; it runs the engine itself |
 
@@ -173,6 +174,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 | `--no-init` | off | Skip loading `init.sql` |
 | `--namespace NAME` | from `USE` | Override default namespace for unqualified table names |
 | `--folder PLACE` | none | Serve directory-backed tables from a local path or object-store URL without a catalog |
+| `--notebooks DIR` | none | Let [MCP](mcp.md#notebooks) clients read, run, and change the notebooks in this directory |
 | `--workers N` | `min(cores, 2 * cores / running queries)` | Worker threads per query, set when it starts. `cores` respects CPU affinity and cgroup quotas. Capped at four per GB of the query's memory, but at least 4 |
 | `--queries N` | cores, 8 to 32 | Maximum concurrent queries, at most 32. See [sizing](#sizing) |
 | `--max-waiting N` | connection limit | Queries that may wait for their turn. More are refused with 503 `53300`. `0` refuses all that can't start at once |
@@ -194,7 +196,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 
 - **Read-only by default**: Write statements require `--allow-writes`, and direct file paths/URLs require `--allow-paths`. Without `--allow-paths`, paths in statements (`location`, `write.*.path`, `add_files`, `register_table`, `staging_location`) must resolve inside `--folder`, or inside the table's own location for catalog tables. Writes to paths outside it are refused even if table metadata names them. Clients cannot run `ATTACH` or `USE`—catalogs are fixed at server startup via `init.sql`, `--init`, or environment variables.
 - **Authentication**: Set `ICEBLOOD_TOKEN` to require `Authorization: Bearer <token>` on all requests (mandatory when binding beyond loopback). There are no users or per-table permissions: every client can read everything that the attached catalogs' credentials can.
-- **Origin validation**: Without a token, the server accepts only requests with a loopback `Host` (`localhost`, `127.0.0.0/8`, `[::1]`) and rejects foreign `Origin` and cross-site `Sec-Fetch-Site` headers with 403. This blocks cross-site requests and DNS rebinding from a local browser. Set `ICEBLOOD_TOKEN` to serve under any other host name, including behind a reverse proxy.
+- **Origin validation**: Without a token, the server accepts only requests with a loopback `Host` (`localhost`, `127.0.0.0/8`, `[::1]`) and rejects foreign `Origin` and cross-site `Sec-Fetch-Site` headers with 403. This blocks cross-site requests and DNS rebinding from a local browser. Set `ICEBLOOD_TOKEN` to serve under any other host name, including behind a reverse proxy. `/mcp` rejects a foreign `Origin` with a token too.
 - **Untrusted SQL**: A query can use all the CPU and memory that the server allows it. Set `--engine-memory`, and on macOS and Windows run the server in a container or VM.
 
 ## Execution

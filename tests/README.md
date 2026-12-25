@@ -51,6 +51,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [wasm](wasm/README.md) | The WebAssembly build in Chromium: TPC-H and TPC-DS answers and times against DuckDB-Wasm, catalogs, files, errors and spilling |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
 | [events](events/README.md) | Latency, CPU time, peak RSS and bytes of analytics query shapes on synthetic event tables, against DuckDB and between builds |
+| [mcp](mcp/README.md) | `iceblood mcp` and `/mcp`: tools, rights, tasks, skills, notebooks and cancelling, in two revisions of the protocol |
 | [docs](docs/README.md) | The SQL examples in `docs/`, links between its pages, and the measurements in the performance guide |
 | [estimates](estimates/README.md) | The planner's expected rows against real ones, and pruning by values from elsewhere in the query, against DuckDB |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |

@@ -1,0 +1,143 @@
+/// The Model Context Protocol over standard input and output, for a client that starts `iceblood mcp` itself: a line of JSON for each message.
+namespace server
+
+/// How long calls get to stop once the client is gone.
+priv const GOODBYE_NS: u64 = 1_000_000_000
+
+/// Answers the client until it closes standard input.
+priv fn chat(s: Site) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, objstore.Memory } fails { ServeError } {
+    let p: std.sys.Poller = std.sys.Poll.open() catch { e => fail listen_error(e) }
+    let d: Desk = open_desk(move p)
+    let talks: std.sync.Mutex<Vec<Talk>> = std.sync.Mutex.new<Vec<Talk>>([])
+    // Rung when there is a new one.
+    let bell: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    let stop: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    // Only one thread may write at a time.
+    let line: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    let warm: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    scope {
+        let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        crew.push_linear(fork { hire_hands(s) })
+        crew.push_linear(fork { speak(s, talks, bell, line) })
+        crew.push_linear(fork { keep_house(s, stop) })
+        // The first call shouldn't wait for an engine to start. If none can, that call says why.
+        crew.push_linear(fork {
+            if s.line.with(|mut l: Line| -> Entered { l.enter("", 0) }) is .Turn && (try board(s)) is .Ok(at) { alight(s, at) }
+            warm.notify_all()
+        })
+        if s.cfg.divided > 0 && s.cfg.shared.len() > 0 { crew.push_linear(fork { lend(s, stop) }) }
+        listen_in(mut d, s, talks, bell, line)
+        bell.close()
+        stop.close()
+        for t in talks.with(|mut all: Vec<Talk>| -> Vec<Talk> { std.mem.replace<Vec<Talk>>(mut all, []) }) { s.abandon(mut d, t) }
+        for id in s.agent.tasks.with(|mut t: mcp.Tasks| -> Vec<str> { t.working() }) { s.call_off(mut d, id) }
+        s.agent.jobs.close()
+        s.agent.hires.close()
+        let until: u64 = std.sys.Clock.now() + GOODBYE_NS
+        while s.agent.crew.with(|mut h: Hands| -> bool { h.busy > 0 }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(2)) }
+        // The client may be waiting for this process to end, so an engine that is stuck, or still starting, isn't waited for.
+        if s.agent.crew.with(|mut h: Hands| -> bool { h.busy > 0 }) || !warm.wait_timeout(GOODBYE_NS) {
+            s.fleet.with(|mut f: Fleet| { f.clear_out() })
+            std.sys.Process.exit(0)
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move crew) { move t => t.join_ok() }
+    }
+    bell.release()
+    stop.release()
+    let _ = talks.into_inner()
+    let _ = line.into_inner()
+    close_desk(move d)
+}
+
+/// Reads messages until there are no more.
+priv fn listen_in(mut d: Desk, s: Site, talks: view std.sync.Mutex<Vec<Talk>>, bell: std.sync.Channel<u64>, line: view std.sync.Mutex<()>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process }
+{
+    let heard = std.bytes.Bytes.new()
+    let greeted: bool = false
+    let looked: u64 = 0
+    loop {
+        let end: u64 = std.bytes.find_byte(heard.view_of(), looked, heard.len(), '\n')
+        if end == heard.len() {
+            looked = end
+            // Nobody writes a message of that length.
+            if heard.len() > MAX_BODY * 2 || ((try std.sys.Stdio.read_in(mut heard)).ok() ?? 0) == 0 { return }
+            continue
+        }
+        let one: Vec<u8> = heard.view_range(0, end).to_vec()
+        heard.consume(end + 1)
+        looked = 0
+        if std.text.from_utf8_lossy(one).trim().len() == 0 { continue }
+        let m: mcp.Message = mcp.read(one) catch { mcp.Unread { id, why } => {
+            say_line(line, mcp.refusal(id, why))
+            continue
+        } }
+        if m.method == "initialize" { greeted = true }
+        let got: Result<Begun, mcp.Failure> = try s.begin_talk(mut d, m, greeted, .None)
+        match got {
+            .Err(e) => { if m.is_request() { say_line(line, mcp.refusal(m.id, e)) } }
+            .Ok(.Nothing) => {}
+            .Ok(.Now(text)) => say_line(line, text),
+            .Ok(.Later(t)) => {
+                talks.with(|mut all: Vec<Talk>| { all.push(t.clone()) })
+                let _ = bell.try_send(0)
+            }
+            .Ok(.Dropped(id)) => {
+                let gone: Vec<Talk> = talks.with(|mut all: Vec<Talk>| -> Vec<Talk> {
+                    let mine: Vec<Talk> = [t.clone() for t in all if t.m.id == id]
+                    all.retain { t => t.m.id != id }
+                    mine
+                })
+                for t in gone { s.abandon(mut d, t) }
+            }
+        }
+    }
+}
+
+priv fn say_line(line: view std.sync.Mutex<()>, text: str) needs { std.sys.Stdio } {
+    // A client that no longer reads will close standard input too.
+    line.with(|mut _: ()| { std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? () })
+}
+
+/// Answers the requests that take long, as they are done.
+priv fn speak(s: Site, talks: view std.sync.Mutex<Vec<Talk>>, bell: std.sync.Channel<u64>, line: view std.sync.Mutex<()>) needs { std.sys.Clock, std.sys.Stdio } {
+    let nap: u64 = 1_000_000
+    loop {
+        let (out, left): (Vec<str>, u64) = talks.with(|mut all: Vec<Talk>| -> (Vec<str>, u64) {
+            let out: Vec<str> = []
+            let i: u64 = 0
+            while i < all.len() {
+                match s.next_word(mut all[i]) {
+                    .Quiet => { i += 1 }
+                    .Note(text) => { out.push(text); i += 1 }
+                    .End(text) => { out.push(text); let _ = all.try_remove(i) }
+                }
+            }
+            (out, all.len())
+        })
+        for text in out { say_line(line, text) }
+        if left == 0 {
+            if (try bell.recv()).is_err() { return }
+            nap = 1_000_000
+            continue
+        }
+        match bell.recv_timeout(nap) {
+            .Ok(_) => { nap = 1_000_000 }
+            .Err(.Timeout) => { nap = std.num.min(nap * 2, 20_000_000) }
+            .Err(_) => return,
+        }
+    }
+}
+
+/// What [[greet]] does beside its connections.
+priv fn keep_house(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    while stop.recv_timeout(SWEEP_NS) is .Err(.Timeout) {
+        let now: u64 = std.sys.Clock.now()
+        let held: Vec<Seat> = s.queries.with(|mut q: Registry| -> Vec<Seat> {
+            q.sweep(now)
+            q.held()
+        })
+        // One client seldom runs several queries at once.
+        s.fleet.with(|mut f: Fleet| { f.tidy(1, held, now) })
+    }
+}
