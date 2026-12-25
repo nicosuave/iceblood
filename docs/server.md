@@ -30,6 +30,7 @@ print(pa.ipc.open_stream(reply).read_all())
 |---|---|
 | [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Parameters, transactions, cancellation, and parallel result streams |
 | [Python](python.md) and [Node.js](node.md) packages | Don't connect to a server; they run the engine themselves |
+| [MCP](mcp.md) | AI models, at `/mcp` |
 | [HTTP](#http) | Any language with an Arrow library, including browsers |
 | [`iceblood` shell](shell.md) | Doesn't connect to a server; it runs the engine itself |
 
@@ -170,11 +171,14 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 
 | Option | Default | Description |
 |---|---|---|
-| `--listen ADDRESS` | `127.0.0.1:8123` | Bind address and port. Non-loopback addresses require `ICEBLOOD_TOKEN` |
+| `--listen ADDRESS` | `127.0.0.1:8123` | Bind address and port. Non-loopback addresses require `ICEBLOOD_TOKEN` or `--oauth-issuer` |
 | `--init PATH` | `~/.iceblood/init.sql` | Startup SQL file attaching catalogs (also configurable via `ICEBLOOD_INIT`) |
 | `--no-init` | off | Skip loading `init.sql` |
 | `--namespace NAME` | from `USE` | Override default namespace for unqualified table names |
 | `--folder PLACE` | none | Serve directory-backed tables from a local path or object-store URL without a catalog |
+| `--notebooks DIR` | none | Let [MCP](mcp.md#notebooks) clients read, run, and change the notebooks in this directory |
+| `--oauth-issuer URL`, `--public-url URL` | none | Accept access tokens of this identity provider at `/mcp`, and the address at which clients reach the server. See [OAuth](mcp.md#oauth) |
+| `--oauth-audience NAME` | none | Accept tokens for this audience too, beside `<public URL>/mcp` |
 | `--workers N` | `min(cores, 2 * cores / running queries)` | Worker threads per query, set when it starts. `cores` respects CPU affinity and cgroup quotas. Capped at four per GB of the query's memory, but at least 4 |
 | `--queries N` | cores, 8 to 32 | Maximum concurrent queries, at most 32. See [sizing](#sizing) |
 | `--trials N` | a quarter of `--queries` | Waiting queries that are tried for half a second beside the running ones, at most 32. `0` turns that off. See [sizing](#sizing) |
@@ -196,8 +200,8 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 ## Security
 
 - **Read-only by default**: Write statements require `--allow-writes`, and direct file paths/URLs require `--allow-paths`. Without `--allow-paths`, paths in statements (`location`, `write.*.path`, `add_files`, `register_table`, `staging_location`) must resolve inside `--folder`, or inside the table's own location for catalog tables. Writes to paths outside it are refused even if table metadata names them. Clients cannot run `ATTACH` or `USE`—catalogs are fixed at server startup via `init.sql`, `--init`, or environment variables.
-- **Authentication**: Set `ICEBLOOD_TOKEN` to require `Authorization: Bearer <token>` on all requests (mandatory when binding beyond loopback). There are no users or per-table permissions: every client can read everything that the attached catalogs' credentials can.
-- **Origin validation**: Without a token, the server accepts only requests with a loopback `Host` (`localhost`, `127.0.0.0/8`, `[::1]`) and rejects foreign `Origin` and cross-site `Sec-Fetch-Site` headers with 403. This blocks cross-site requests and DNS rebinding from a local browser. Set `ICEBLOOD_TOKEN` to serve under any other host name, including behind a reverse proxy.
+- **Authentication**: Set `ICEBLOOD_TOKEN` to require `Authorization: Bearer <token>` on all requests (mandatory when binding beyond loopback, unless `--oauth-issuer` is set). `/mcp` also takes [access tokens of an identity provider](mcp.md#oauth), which count nowhere else. There are no users or per-table permissions: every client can read everything that the attached catalogs' credentials can.
+- **Origin validation**: Without a token, the server accepts only requests with a loopback `Host` (`localhost`, `127.0.0.0/8`, `[::1]`) and rejects foreign `Origin` and cross-site `Sec-Fetch-Site` headers with 403. This blocks cross-site requests and DNS rebinding from a local browser. Set `ICEBLOOD_TOKEN` to serve under any other host name, including behind a reverse proxy. `/mcp` rejects a foreign `Origin` with a token too.
 - **Untrusted SQL**: A query can use all the CPU and memory that the server allows it. Set `--engine-memory`, and on macOS and Windows run the server in a container or VM.
 
 ## Execution

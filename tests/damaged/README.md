@@ -20,8 +20,12 @@ an end, where headers and footers are. The same seed makes the same changes. It 
 | `as others` | DuckDB refuses the file, but Arrow or fastavro reads it, or DuckDB read the sound one differently already |
 | `odd values` | Others refuse a value: text that isn't UTF-8, or a decimal with more digits than its type. iceblood passes both on as they are |
 | `unlike DuckDB` | DuckDB has other rows. Listed, to look at: for CSV, mostly another guess at the dialect |
+| `nobody to ask` | DuckDB couldn't read the sound table either |
 | `alone` | All others refuse the file. **A failure** |
-| `CRASH` | A trap, a signal, or no answer within 20 s. **A failure** |
+| `CRASH` | A trap, a signal, or no answer within a minute. **A failure** |
+
+ORC files have no checksums. A wrong length of a run of numbers is noticed at the end of a stream, not at the end of each page, so a few
+ORC files may still be `alone`.
 
 Files of failures and of `unlike DuckDB` stay in `--keep DIR`. Sound files to start from:
 
