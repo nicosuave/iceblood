@@ -8,6 +8,8 @@ priv struct Reply {
     /// The header lines, but for those about the connection.
     priv lines: Vec<str>,
     priv body: Frames,
+    /// Whether its query still runs.
+    priv flows: bool,
 }
 
 /// Where a body's framing stands.
@@ -58,6 +60,17 @@ priv const GATHER: u64 = 262_144
 /// Waits until `link` has more.
 priv fn hear(mut link: Conn, mut d: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     while !link.receive()? { link.wait(mut d.poller, std.sys.Clock.now() + 1_000_000_000)? }
+}
+
+/// Waits until `link` has more or has ended. Returns false if the client leaves before.
+priv fn hears(mut link: Conn, mut c: Conn, mut d: Desk) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try {
+        while link.rx.len() == 0 && !link.receive()? {
+            if c.rx.len() < 65_536 && (try c.receive()).is_err() { return false }
+            link.wait(mut d.poller, std.sys.Clock.now() + 1_000_000_000)?
+        }
+    }
+    true
 }
 
 /// Says what became of an engine that hung up, and clears it away if it crashed.
@@ -145,13 +158,15 @@ priv fn reply(mut d: Desk, s: Site, at: Seat, move link: Conn) -> Reply needs { 
     let lines: Vec<str> = []
     let chunked: bool = false
     let length: u64 = 0
+    let flows: bool = false
     for i in 1..all.len() {
+        if all[i].starts_with("$FLOWS:") { flows = true; continue }
         if all[i].len() == 0 || all[i].starts_with("Connection:") { continue }
         if all[i].starts_with("Transfer-Encoding:") { chunked = true }
         if all[i].starts_with("Content-Length: ") { length = std.text.parse_u64(all[i][16..all[i].len()]) catch { _ => 0 } }
         lines.push(all[i].clone())
     }
-    Reply { link: move l, status: status, lines: move lines, body: Frames.new(chunked, length) }
+    Reply { link: move l, status: status, lines: move lines, body: Frames.new(chunked, length), flows: flows }
 }
 
 /// Where the head in `rx` ends, after its blank line, or 0 if it hasn't all come.
@@ -181,7 +196,7 @@ priv enum Passed {
 
 /// Passes an answer on to the client.
 priv fn pass(mut c: Conn, mut d: Desk, s: Site, at: Seat, r: Request, move p: Reply) -> Passed needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Reply { link, status, lines, body } = move p
+    let Reply { link, status, lines, body, flows } = move p
     let l: Conn = move link
     let f: Frames = body
     let plain: bool = r.old && f.chunked
@@ -211,8 +226,13 @@ priv fn pass(mut c: Conn, mut d: Desk, s: Site, at: Seat, r: Request, move p: Re
             end = .Some(.Whole)
             break
         }
+        // Rows can be long in coming, and the client may leave meanwhile.
+        if flows && !hears(mut l, mut c, mut d) {
+            end = .Some(.Client)
+            break
+        }
         let ok: bool = try {
-            hear(mut l, mut d)?
+            if l.rx.len() == 0 { hear(mut l, mut d)? }
             while l.rx.len() < GATHER && l.receive()? {}
             true
         } catch { Lost {} => l.rx.len() > 0 }
@@ -265,6 +285,7 @@ priv fn front_query(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -
         s.queries.with(|mut q: Registry| { q.end(id, f, end) })
         fail f
     } }
+    let flows: bool = p.flows
     let streams: u64 = p.number("Iceblood-Streams")
     let ready: u64 = std.sys.Clock.now()
     if !s.queries.with(|mut q: Registry| -> bool { q.open(id, streams, ready) }) {
@@ -274,6 +295,7 @@ priv fn front_query(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -
         fail begun(s.cfg, r, body, s.queries.with(|mut q: Registry| -> Fault { q.why(id) }))
     }
     let how: Passed = pass(mut c, mut d, s, at, r, move p)
+    if flows { end_flow(mut d, s, at, id, how) }
     finish_stream(s, at, id, how)?
 }
 
@@ -293,6 +315,10 @@ priv fn run_on_engine(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, bo
             fail begun(s.cfg, r, body, cancelled())
         }
         reply(mut d, s, at, move l) catch { f => fail begun(s.cfg, r, body, f) }
+    }
+    if got is .Ok(p) && p.flows {
+        s.flowing.with(|mut v: Vec<Flowing>| { v.push(Flowing { id: id.clone(), at: at, text: c.text, began_ns: began, since: .None }) })
+        return (at, move got?)
     }
     release_seat(s, r, at, c.spare)
     let p: Reply = got?
@@ -392,6 +418,7 @@ priv fn front_stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: 
     match move got {
         .Ok(p) => {
             let how: Passed = pass(mut c, mut d, s, at, r, move p)
+            if how == .Engine { note_reason(mut d, s, at, id) }
             finish_stream(s, at, id, how)?
         }
         .Err(f) => {
@@ -435,9 +462,16 @@ priv fn front_cancel(mut d: Desk, s: Site, id: str) needs { std.sys.Fs, std.sys.
         return
     }
     let r: Request = parse_request(std.bytes.of_str("DELETE /v1/query/$id HTTP/1.1\r\n\r\n")) catch { _ => return } ?? { return }
-    let _ = try {
-        let l: Conn = send_ask(mut d, s, there, r, "", "")?
-        // One that is stuck altogether doesn't answer this either, and must not hold up its own end.
+    let .Some(p) = ask_shortly(mut d, s, there, r) else { return }
+    let Reply { link, .. } = move p
+    put_link(s, there, move link)
+}
+
+/// Sends an engine a request that it answers at once if it isn't stuck. None if it doesn't: whoever waits for that must not hold up the
+/// end of the engine.
+priv fn ask_shortly(mut d: Desk, s: Site, at: Seat, r: Request) -> Option<Reply> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let got: Result<Reply, Fault> = try {
+        let l: Conn = send_ask(mut d, s, at, r, "", "")?
         let until: u64 = std.sys.Clock.now() + CANCEL_NS
         let heard: Result<bool, Lost> = try l.receive()
         while heard is .Ok(false) && std.sys.Clock.now() < until {
@@ -448,11 +482,9 @@ priv fn front_cancel(mut d: Desk, s: Site, id: str) needs { std.sys.Fs, std.sys.
         }
         if !(heard is .Ok(true)) {
             l.close()
-            return
+            return .None
         }
-        let p: Reply = reply(mut d, s, there, move l)?
-        let Reply { link, .. } = move p
-        let done: Conn = move link
-        put_link(s, there, move done)
+        reply(mut d, s, at, move l)?
     }
+    match move got { .Ok(p) => .Some(move p), .Err(_) => .None }
 }

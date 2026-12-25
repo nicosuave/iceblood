@@ -27,6 +27,8 @@ pub struct Entry {
     /// The engine that has it, for a server that leaves queries to engines.
     priv seat: Option<Seat>,
     priv rows: Option<std.sync.Shared<Rows>>,
+    /// Instead of `rows`, those of a query that may still run.
+    priv flow: Option<std.sync.Shared<exec.Flow>>,
     /// Which streams a client has asked for, and how many aren't finished.
     priv taken: Vec<bool>,
     priv left: u64,
@@ -39,7 +41,11 @@ pub struct Entry {
     priv touched_ns: u64,
 }
 
-pub struct Registry { priv entries: Vec<Entry> }
+pub struct Registry {
+    priv entries: Vec<Entry>,
+    /// Files with batches that nobody will read any more: see [[Site.clear_litter]].
+    priv litter: Vec<str>,
+}
 
 /// How long a result waits for its readers, and an ended query for questions.
 priv const KEEP_NS: u64 = 60_000_000_000
@@ -47,16 +53,31 @@ priv const KEEP_NS: u64 = 60_000_000_000
 /// way for new ones.
 priv const MAX_ENTRIES: u64 = 1024
 
-pub fn Registry.new() -> Registry { Registry { entries: Vec.new_linear<Entry>() } }
+pub fn Registry.new() -> Registry { Registry { entries: Vec.new_linear<Entry>(), litter: [] } }
 
-pub fn Entry.free(mut e: Entry) {
+/// Lets go of the rows. A query that still makes some stops. Returns the file that some of them may be in.
+pub fn Entry.free(mut e: Entry) -> Option<str> {
     if std.mem.replace(mut e.rows, .None) is .Some(r) { std.sync.Shared.release<Rows>(move r) }
+    let .Some(f) = std.mem.replace(mut e.flow, .None) else { return .None }
+    let path: str = f.with(|x: exec.Flow| -> str { x.shut(); x.path() })
+    exec.drop_flow(move f)
+    if path.len() > 0 { .Some(path) } else { .None }
 }
 
-priv fn drop_entry(move e: Entry) {
-    let Entry { rows, .. } = move e
+priv fn drop_entry(move e: Entry) -> Option<str> {
+    let old: Entry = move e
+    let path: Option<str> = old.free()
+    let Entry { rows, flow, .. } = move old
     if move rows is .Some(r) { std.sync.Shared.release<Rows>(move r) }
+    if move flow is .Some(f) { exec.drop_flow(move f) }
+    path
 }
+
+priv fn Registry.drop_at(mut r: Registry, i: u64) { if r.entries.try_remove(i) is .Some(e) { if drop_entry(move e) is .Some(p) { r.litter.push(p) } } }
+
+priv fn Registry.free_at(mut r: Registry, i: u64) { if r.entries[i].free() is .Some(p) { r.litter.push(p) } }
+
+pub fn Registry.take_litter(mut r: Registry) -> Vec<str> { std.mem.take(mut r.litter) }
 
 pub fn Registry.find(r: Registry, id: str) -> Option<u64> {
     for i in 0..r.entries.len() { if r.entries[i].id == id { return .Some(i) } }
@@ -71,7 +92,7 @@ pub fn Registry.sweep(mut r: Registry, now: u64) {
             i += 1
             continue
         }
-        if r.entries.try_remove(i) is .Some(e) { drop_entry(move e) }
+        r.drop_at(i)
     }
 }
 
@@ -91,7 +112,7 @@ priv fn Registry.forget_oldest(mut r: Registry) -> bool {
         oldest = .Some(i)
     }
     let .Some(k) = oldest else { return false }
-    if r.entries.try_remove(k) is .Some(e) { drop_entry(move e) }
+    r.drop_at(k)
     true
 }
 
@@ -99,7 +120,7 @@ pub fn Registry.add(mut r: Registry, id: str, now: u64) fails { Fault } {
     r.sweep(now)
     if r.find(id) is .Some(_) { fail fault(409, "42710", "the query id $id is in use") }
     if r.entries.len() >= MAX_ENTRIES && !r.forget_oldest() && r.settled() >= MAX_ENTRIES { fail fault(503, "53300", "too many queries at once") }
-    r.entries.push_linear(Entry { id: id.clone(), state: .Running, slot: .None, seat: .None, rows: .None, taken: [], left: 0, readers: 0, fault: .None, touched_ns: now })
+    r.entries.push_linear(Entry { id: id.clone(), state: .Running, slot: .None, seat: .None, rows: .None, flow: .None, taken: [], left: 0, readers: 0, fault: .None, touched_ns: now })
 }
 
 /// Ends a query that ran into `f`, unless a client cancelled it first.
@@ -109,10 +130,11 @@ pub fn Registry.end(mut r: Registry, id: str, f: Fault, now: u64) {
     r.entries[i].slot = .None
     r.entries[i].touched_ns = now
     r.entries[i].fault = .Some(f.clone())
+    r.free_at(i)
 }
 
 /// Forgets a query that will come again.
-pub fn Registry.forget(mut r: Registry, id: str) { if r.find(id) is .Some(i) { if r.entries.try_remove(i) is .Some(e) { drop_entry(move e) } } }
+pub fn Registry.forget(mut r: Registry, id: str) { if r.find(id) is .Some(i) { r.drop_at(i) } }
 
 /// Takes a query from its engine, as it waits again. Returns false if it was cancelled.
 pub fn Registry.unseat(mut r: Registry, id: str) -> bool {
@@ -139,6 +161,8 @@ pub fn Registry.seat(mut r: Registry, id: str, at: Seat) -> bool {
     r.entries[i].seat = .Some(at)
     true
 }
+
+pub fn Registry.slot_of(r: Registry, id: str) -> Option<u64> { r.entries[r.find(id)?].slot }
 
 pub fn Registry.seat_of(r: Registry, id: str) -> Option<Seat> { r.entries[r.find(id)?].seat }
 
@@ -188,6 +212,16 @@ pub fn Registry.offer(mut r: Registry, id: str, rows: std.sync.Shared<Rows>, str
     true
 }
 
+/// The same for a query that still runs, on slot `slot`.
+pub fn Registry.offer_flow(mut r: Registry, id: str, flow: std.sync.Shared<exec.Flow>, streams: u64, now: u64) -> bool {
+    let .Some(i) = r.find(id) else { return false }
+    let slot: Option<u64> = r.entries[i].slot
+    if !r.open(id, streams, now) { return false }
+    r.entries[i].slot = slot
+    if std.mem.replace(mut r.entries[i].flow, .Some(flow.share())) is .Some(old) { exec.drop_flow(move old) }
+    true
+}
+
 /// The same for rows that an engine keeps.
 pub fn Registry.open(mut r: Registry, id: str, streams: u64, now: u64) -> bool {
     let .Some(i) = r.find(id) else { return false }
@@ -203,7 +237,8 @@ pub fn Registry.open(mut r: Registry, id: str, streams: u64, now: u64) -> bool {
 
 pub enum Claim {
     Yes(std.sync.Shared<Rows>)
-    /// The query is still running.
+    Flows(std.sync.Shared<exec.Flow>)
+    /// The query has no rows to give yet.
     Later
     No(Fault)
 }
@@ -211,12 +246,11 @@ pub enum Claim {
 /// Takes stream `k` for a reader.
 pub fn Registry.claim(mut r: Registry, id: str, k: u64) -> Claim {
     match r.take(id, k) {
-        .Yes(i) => match r.entries[i].rows {
-            .Some(rows) => .Yes(rows.share()),
-            .None => {
-                r.entries[i].readers -= 1
-                .No(fault(404, "02000", "the result is gone"))
-            }
+        .Yes(i) => {
+            if r.entries[i].rows is .Some(rows) { return .Yes(rows.share()) }
+            if r.entries[i].flow is .Some(f) { return .Flows(f.share()) }
+            r.entries[i].readers -= 1
+            .No(fault(404, "02000", "the result is gone"))
         }
         .Later => .Later,
         .No(f) => .No(f),
@@ -252,7 +286,7 @@ pub fn Registry.finish(mut r: Registry, id: str, whole: bool, now: u64) {
     if !whole && r.entries[i].fault is .None { r.entries[i].fault = .Some(fault(499, "08006", "the client stopped reading")) }
     if r.entries[i].left > 0 { return }
     r.entries[i].state = if r.entries[i].fault is .None { .Done } else { .Failed }
-    r.entries[i].free()
+    r.free_at(i)
 }
 
 /// Cancels a query, and returns the slot that must stop.
@@ -262,7 +296,7 @@ pub fn Registry.cancel(mut r: Registry, id: str, now: u64) -> Option<u64> {
     r.entries[i].state = .Cancelled
     r.entries[i].fault = .Some(cancelled())
     r.entries[i].touched_ns = now
-    r.entries[i].free()
+    r.free_at(i)
     r.entries[i].slot
 }
 
@@ -281,6 +315,8 @@ pub fn Registry.describe(r: Registry, id: str, mut out: std.bytes.Bytes) -> bool
     let e: view Entry = r.entries[i]
     let name: str = match e.state { .Running => "running", .Ready => "ready", .Done => "done", .Failed => "failed", .Cancelled => "cancelled" }
     out.push_str("{\"id\":\"$id\",\"state\":\"$name\"")
+    // For the server of this engine: see [[tend_flows]].
+    if e.slot is .Some(_) { out.push_str(",\"runs\":true") }
     if e.fault is .Some(f) {
         out.push_str(",\"error\":")
         push_fault(mut out, f)
@@ -289,4 +325,4 @@ pub fn Registry.describe(r: Registry, id: str, mut out: std.bytes.Bytes) -> bool
     true
 }
 
-pub fn Registry.close(move r: Registry) { Vec.drain_with<Entry>(move r.entries) { move e => drop_entry(move e) } }
+pub fn Registry.close(move r: Registry) { Vec.drain_with<Entry>(move r.entries) { move e => { let _ = drop_entry(move e) } } }

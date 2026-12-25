@@ -1,0 +1,130 @@
+/// Which results may leave a query through an [[exec.Flow]] while it still runs.
+///
+/// Their readers get the schema first, so each column's type has to be known before any row. A BIGINT is one in Arrow only if no value is
+/// past 64 bits, and a DECIMAL needs the digits it says, see [[Answer.fitted_types]]. So a computed number has to have bounds that rule that
+/// out, by its type, its filters and [[eval_bounds]]. Batches come from many workers at once, so rows that are in an order have to wait
+/// for all others too. Such results stay whole until the query is done.
+namespace engine
+
+/// What is known of columns by their numbers.
+priv struct Bounded {
+    /// Those whose values fit in the type they have.
+    priv fit: Map<u64, bool>,
+    priv bounds: Map<u64, Interval>,
+}
+
+/// The names and types of the rows of `s` if they may be read while it runs.
+priv fn heading_of(s: Statement, tables: Vec<TableInfo>) -> Option<exec.Heading> {
+    if has_twice(s.output) || shows_order(s.plan, s.shared) || s.types.len() != s.output.len() { return .None }
+    let b = Bounded { fit: Map.new(), bounds: Map.new() }
+    note_widths(s.plan, s, tables, mut b)
+    for i in 0..s.types.len() {
+        if s.types[i] is .Nested(k) && s.shapes[k.to_u64()].any(|p: tabular.Part| -> bool { p.detail == "HUGEINT" }) { return .None }
+        if may_outgrow(s.types[i]) && !b.fit.contains(s.output[i]) { return .None }
+    }
+    .Some(exec.Heading { names: s.names.clone(), types: s.types.clone(), shapes: s.shapes.clone() })
+}
+
+/// Whether a value of type `t` can turn out not to fit in it.
+priv fn may_outgrow(t: exec.Type) -> bool { t is .Int || t is .Decimal { precision, .. } && precision <= 18 }
+
+/// Whether rows come in an order that somebody may see.
+priv fn shows_order(p: Plan, shared: Vec<Plan>) -> bool {
+    match p {
+        .Filter { input, .. } | .Project { input, .. } | .Unnest { input, .. } => shows_order(input, shared),
+        .Set { kind: .UnionAll, left, right, .. } => shows_order(left, shared) || shows_order(right, shared),
+        .Shared { query, .. } => shows_order(shared[query], shared),
+        .Scan { .. } | .Join { .. } | .Region { .. } | .Aggregate { .. } | .Set { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn note_widths(p: Plan, s: Statement, tables: Vec<TableInfo>, mut b: Bounded) {
+    match p {
+        .Scan { table, ids, fields, filter, .. } => {
+            let have: view Vec<tabular.Field> = tables[table].table.fields
+            for i in 0..ids.len() {
+                b.fit.insert(ids[i], true)
+                if fields[i] < have.len() && have[fields[i]].typ == .Int { b.bounds.insert(ids[i], type_interval(.Whole(.I32))) }
+            }
+            let _ = propagate_all(filter, mut b.bounds)
+        }
+        .Filter { input, all } => {
+            note_widths(input, s, tables, mut b)
+            let _ = propagate_all(all, mut b.bounds)
+        }
+        .Project { input, items } => {
+            note_widths(input, s, tables, mut b)
+            for (id, e) in items { b.note(id, e) }
+        }
+        .Join { left, right, .. } => {
+            note_widths(left, s, tables, mut b)
+            note_widths(right, s, tables, mut b)
+        }
+        .Region { inner: reg } => {
+            for x in reg.parts { note_widths(x, s, tables, mut b) }
+            for h in reg.hung { note_widths(h.plan, s, tables, mut b) }
+            for (id, e) in reg.made { b.note(id, e) }
+        }
+        .Aggregate { input, agg } => {
+            note_widths(input, s, tables, mut b)
+            for (id, e) in agg.keys { b.note(id, e) }
+            for (id, _) in agg.grouping { b.fit.insert(id, true) }
+            for a in agg.aggs {
+                match a.kind {
+                    .Count => b.fit.insert(a.id, true),
+                    .Min | .Max | .Any | .First if a.arg.len() > 0 => b.note(a.id, a.arg[0]),
+                    _ => {}
+                }
+            }
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            note_widths(left, s, tables, mut b)
+            note_widths(right, s, tables, mut b)
+            for i in 0..ids.len() {
+                if !b.fit.contains(left_ids[i]) || kind == .UnionAll && !b.fit.contains(right_ids[i]) { continue }
+                b.fit.insert(ids[i], true)
+            }
+        }
+        .Shared { query, ids, from } => {
+            note_widths(s.shared[query], s, tables, mut b)
+            for i in 0..ids.len() {
+                if b.fit.contains(from[i]) { b.fit.insert(ids[i], true) }
+                if b.bounds.lookup(from[i]) is .Some(iv) { b.bounds.insert(ids[i], iv) }
+            }
+        }
+        .Unnest { input, .. } => note_widths(input, s, tables, mut b),
+        _ => {}
+    }
+}
+
+/// Notes that column `id` is `e`.
+priv fn Bounded.note(mut b: Bounded, id: u64, e: exec.Ex) {
+    if b.fits(e) { b.fit.insert(id, true) }
+    let iv: Interval = eval_bounds(e, b.bounds)
+    if iv != Interval.any() { b.bounds.insert(id, iv) }
+}
+
+/// Whether all values of `e` fit in its type.
+priv fn Bounded.fits(b: Bounded, e: exec.Ex) -> bool {
+    if !e.typ.is_exact() { return true }
+    match e.op {
+        .Null => return true,
+        .Const => if e.typ.is_whole() { return !is_wide(e) },
+        .Col => return b.fit.contains(e.v.to_u64()),
+        .Coalesce => return e.args.all(|a: exec.Ex| -> bool { a.typ == e.typ && b.fits(a) }),
+        .Case => {
+            let last: u64 = e.args.len() - 1
+            let all: bool = e.args[last].typ == e.typ && b.fits(e.args[last])
+            for i in 0..last / 2 { all = all && e.args[i * 2 + 1].typ == e.typ && b.fits(e.args[i * 2 + 1]) }
+            if all { return true }
+        }
+        .Call(.Maths(.Within) | .Year | .Month | .Day | .Quarter | .Dow | .Hour | .Minute | .Second | .Length | .CountWords | .CountOf) => return true,
+        .Cast => if e.typ.is_whole() && e.args[0].typ.is_whole() && b.fits(e.args[0]) { return true },
+        _ => {}
+    }
+    let iv: Interval = eval_bounds(e, b.bounds)
+    let (.Some(lo), .Some(hi)) = (iv.lo, iv.hi) else { return false }
+    let .Decimal { precision, .. } = e.typ else { return true }
+    precision <= 18 && lo > -exec.pow10(precision) && hi < exec.pow10(precision)
+}

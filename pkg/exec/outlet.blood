@@ -12,6 +12,8 @@ pub struct Outlet {
     priv opt: pqwrite.Options,
     /// For rows as text, not as chunks. `schema` only says how many columns there are then.
     priv form: Option<TextForm>,
+    /// For rows that readers get as Arrow batches. Then nothing goes to the lanes.
+    priv flow: Option<std.sync.Shared<Flow>>,
     /// How many columns come before those of the files. They are sent as they are. The first is a number, and only rows
     /// for which `writes` has that number go into files.
     priv lead: u64,
@@ -77,7 +79,16 @@ pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, le
     let units: u64 = std.num.max(held / QUEUE_UNIT, 1)
     let made: Vec<Strand> = Vec.new_linear<Strand>()
     for _ in 0..lanes { made.push_linear(Strand { queue: std.sync.Mutex.new<Vec<(u64, Sent)>>([]), full: std.sync.Semaphore.new(0) }) }
-    Outlet { form: form.clone(), guess: opt.first_guess(), homes: std.sync.Mutex.new<Map<str, u64>>(Map.new()), lanes: move made, each: each, cuts: std.sync.Atomic.new(0u64), units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), tools: std.sync.Mutex.new<Vec<pqwrite.Scratch>>([]), room: room, free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false), whole: std.sync.Atomic.new(false) }
+    Outlet { flow: .None, form: form.clone(), guess: opt.first_guess(), homes: std.sync.Mutex.new<Map<str, u64>>(Map.new()), lanes: move made, each: each, cuts: std.sync.Atomic.new(0u64), units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), tools: std.sync.Mutex.new<Vec<pqwrite.Scratch>>([]), room: room, free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false), whole: std.sync.Atomic.new(false) }
+}
+
+/// An outlet for `columns` columns whose readers are those of `flow`.
+pub fn Outlet.to_flow(flow: std.sync.Shared<Flow>, columns: u64) -> Outlet fails { pqwrite.WriteError } {
+    let some: Vec<tabular.Field> = [tabular.Field { id: (c + 1).to_i32(), name: "c$c", typ: .Long, required: false, initial: .Null } for c in 0..columns]
+    let s: pqwrite.Schema = pqwrite.Schema.new(some)?
+    let o: Outlet = Outlet.new(s, pqwrite.Options { group_rows: FLOW_ROWS }, 1, 0, [], [], 0, .None, false, std.u64.MAX, FLOW_BYTES)
+    if std.mem.replace<Option<std.sync.Shared<Flow>>>(mut o.flow, .Some(flow.share())) is .Some(old) { drop_flow(move old) }
+    o
 }
 
 /// Whether rows may come with lists and structs by their parts.
@@ -100,13 +111,17 @@ pub fn Outlet.end(o: Outlet, at: u64 = 0) requires at < o.lanes.len() { o.lanes[
 /// Says, before the lanes end, that no row is left for the query's answer. So whoever reads a lane can end its files itself.
 pub fn Outlet.set_whole(o: Outlet) { o.whole.store(true, .Release) }
 
+/// Whether pipeline `p` should take keys of any size from the start: see [[may_have_large_keys]].
+fn Outlet.starts_wide(o: Outlet, p: Pipeline) -> bool { o.flow is .Some(_) && may_have_large_keys(p) }
+
 pub fn Outlet.is_whole(o: Outlet) -> bool { o.whole.load(.Acquire) }
 
 /// Makes the query stop.
 pub fn Outlet.shut(o: Outlet) { o.shut.store(true, .Release) }
 
 pub fn Outlet.close(move o: Outlet) {
-    let Outlet { lanes, piles, homes, tools, .. } = move o
+    let Outlet { lanes, piles, homes, tools, flow, .. } = move o
+    if move flow is .Some(f) { drop_flow(move f) }
     let _ = homes.into_inner()
     for l in move lanes {
         let Strand { queue, .. } = move l
@@ -166,6 +181,10 @@ priv fn Outlet.put_at(o: Outlet, at: u64, move s: Sent) {
 
 /// Says that the query starts over.
 pub fn Outlet.restart(o: Outlet) {
+    if o.flow is .Some(f) {
+        f.with(|x: Flow| { if !x.restart() { x.shut() } })
+        return
+    }
     o.clear_piles()
     o.put(.Again)
 }
@@ -203,6 +222,8 @@ fn Context.hand_last(cx: Context, mut ws: Vec<Worker>, o: Outlet) needs { std.ta
         }
         return
     }
+    // A result of which readers have nothing yet is small enough to stay whole.
+    if o.flow is .Some(f) && !f.with(|x: Flow| -> bool { x.has_any() }) { return }
     std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_: u64, mut some: [Worker]| {
         if some[0].ready && some[0].is_worth_sending(cx, o) { some[0].hand_all(cx, o) }
     })
@@ -210,7 +231,7 @@ fn Context.hand_last(cx: Context, mut ws: Vec<Worker>, o: Outlet) needs { std.ta
 
 /// Whether what the worker gathered has a quarter of a row group's rows, or takes an eighth of the bytes that it may. Many workers have
 /// half a row group each at the end on average, and putting those rows into one table takes longer than reading a few more row groups.
-priv fn Worker.is_worth_sending(w: Worker, cx: Context, o: Outlet) -> bool { w.fed > 0 && (w.fed >= o.opt.group_rows / 4 || w.gathered(cx.progs[w.branch]) >= o.most / 8) }
+priv fn Worker.is_worth_sending(w: Worker, cx: Context, o: Outlet) -> bool { w.fed > 0 && (o.flow is .Some(_) || w.fed >= o.opt.group_rows / 4 || w.gathered(cx.progs[w.branch]) >= o.most / 8) }
 
 /// Which part of their room rows take while memory is short.
 priv const TIGHT: u64 = 4
@@ -232,6 +253,16 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
     // Most statements write all rows or none, and then there is nothing to pick.
     if n == r.n { order.clear() }
     let names: Vec<Names> = [p.meta[x.to_u64()].names for x in p.outs]
+    if o.flow is .Some(f) {
+        match f.with(|x: Flow| -> Result<bool, Error> { x.send(r, names, w.own, cx.dicts) }) {
+            .Ok(true) => {}
+            .Ok(false) => return w.stop(.Scan { error: .Cancelled }),
+            .Err(e) => return w.stop(e.clone()),
+        }
+        w.forget(cx)
+        w.floor = w.gathered(p)
+        return
+    }
     if o.last is .Some(c) && n > 0 {
         r.cols.push(lead[c].clone())
         names.push(names[c])

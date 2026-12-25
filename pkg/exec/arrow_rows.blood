@@ -1,0 +1,200 @@
+/// Rows as Arrow IPC record batches. Registers keep 64 bits a value whatever the type, so most columns are copied as they are and the
+/// rest are narrowed or widened on the way.
+namespace exec
+
+/// `shapes` says what nested types are made of, by number.
+pub fn arrow_type(t: Type, shapes: [Vec<tabular.Part>]) -> arrow.DataType {
+    match t {
+        .Null => .Null,
+        .Bool => .Boolean,
+        .Int => .Int64,
+        .Whole(w) => match w {
+            .I8 => .Int8,
+            .I16 => .Int16,
+            .I32 => .Int32,
+            .U8 => .UInt8,
+            .U16 => .UInt16,
+            .U32 => .UInt32,
+            .U64 => .UInt64,
+            .I128 => .Decimal128 { precision: 38, scale: 0 },
+        },
+        .Single => .Float32,
+        .TimestampS => .Timestamp { unit: .Second, timezone: .None },
+        .TimestampMs => .Timestamp { unit: .Millisecond, timezone: .None },
+        .Interval => .IntervalMonthDayNano,
+        .Decimal { precision, scale } => .Decimal128 { precision: std.num.clamp(precision, std.num.max(scale, 1), 38).to_u8(), scale: scale.to_i8() },
+        .Double => .Float64,
+        .Date => .Date32,
+        .Timestamp => .Timestamp { unit: .Microsecond, timezone: .None },
+        .TimestampTz => .Timestamp { unit: .Microsecond, timezone: .Some("UTC") },
+        .TimestampNs => .Timestamp { unit: .Nanosecond, timezone: .None },
+        .TimestampTzNs => .Timestamp { unit: .Nanosecond, timezone: .Some("UTC") },
+        .Time => .Time64 { unit: .Microsecond },
+        .Text | .Json | .Bit | .Vast | .TimeNs | .TimeTz | .Enum(_) | .Collated(_) => .Utf8,
+        .Blob => .Binary,
+        .Uuid => .FixedSizeBinary { byte_width: 16 },
+        .Nested(k) => part_type(shapes[k.to_u64()], 0),
+    }
+}
+
+/// Appends rows `from..to` of a column of type `t` to a batch. `shape` says what a nested type is made of.
+pub fn put_arrow(mut body: arrow.BatchBody, t: Type, col: Col, words: parquet.StrTable, shape: [tabular.Part], from: u64, to: u64) fails { arrow.Error } {
+    if t == .Null { return body.node(to - from, to - from) }
+    if t is .Nested(_) && (shape[0].form != .Value || shape[0].typ == .Variant) { return write_nested(mut body, col, words, shape, from, to)? }
+    write_validity(mut body, col, from, to)
+    match t {
+        .Text | .Blob | .Json | .Bit | .Nested(_) => write_texts(mut body, col, words, from, to)?,
+        .Uuid => write_uuids(mut body, col, words, from, to),
+        _ => {
+            body.begin()
+            if t == .Interval { write_spans(mut body.out, col.vals, col.high, from, to)? } else if col.high.len() > 0 && t != .Whole(.U64) { write_wide(mut body.out, col, from, to) } else { write_values(mut body.out, t, col.vals, from, to) }
+            body.end()
+        }
+    }
+}
+
+/// Writes the column's node and validity buffer.
+@overflow(wrap)
+pub fn write_validity(mut body: arrow.BatchBody, col: Col, from: u64, to: u64) {
+    let n: u64 = to - from
+    let set: u64 = n
+    if col.nulls {
+        set = 0
+        for i in 0..(n + 63) / 64 { set += std.u64.popcount(valid_word(col.valid, from, n, i)) }
+    }
+    body.node(n, n - set)
+    body.begin()
+    if set < n { for i in 0..(n + 63) / 64 { body.out.push_u64_le(valid_word(col.valid, from, n, i)) } }
+    // Arrow counts the bitmap's bytes, not its words.
+    if set < n { body.out.truncate(body.out.len() - (((n + 63) / 64) * 8 - (n + 7) / 8)) }
+    body.end()
+}
+
+/// The bits of rows `from + 64 * i` on, clear past the last of `n` rows.
+@inline
+@overflow(wrap)
+priv fn valid_word(valid: [u64], from: u64, n: u64, i: u64) -> u64 {
+    let left: u64 = n - i * 64
+    let (at, s): (u64, u64) = ((from >> 6) + i, from & 63)
+    let w: u64 = valid[at] >> s
+    if s > 0 && at + 1 < valid.len { w = w | (valid[at + 1] << (64 - s)) }
+    if left >= 64 { w } else { w & ((1u64 << left) - 1) }
+}
+
+/// Grows `out` by `n` bytes and returns where they start.
+priv fn room(mut out: std.bytes.Bytes, n: u64) -> u64 {
+    let at: u64 = out.len()
+    out.resize(at + n, 0)
+    at
+}
+
+@overflow(wrap)
+pub fn write_values(mut out: std.bytes.Bytes, t: Type, vals: [i64], from: u64, to: u64) {
+    let xs: [i64] = vals[from..to]
+    let n: u64 = xs.len()
+    match t {
+        .Bool => {
+            let at: u64 = room(mut out, (n + 7) / 8)
+            let dst: [u8] = out.slice_mut(at, at + (n + 7) / 8)
+            for i in 0..n { if xs[i] != 0 { dst[i >> 3] = dst[i >> 3] | (1u8 << (i & 7).to_u8()) } }
+        }
+        .Date => {
+            let at: u64 = room(mut out, n * 4)
+            let dst: [u8] = out.slice_mut(at, at + n * 4)
+            for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4, (xs[i].to_u64() & 0xffff_ffff).to_u32()) }
+        }
+        .Decimal { .. } | .Whole(.I128) => {
+            let at: u64 = room(mut out, n * 16)
+            let dst: [u8] = out.slice_mut(at, at + n * 16)
+            for i in 0..n {
+                std.bytes.store_u64_le_slice(mut dst, i * 16, xs[i].to_u64())
+                std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, (xs[i] >> 63).to_u64())
+            }
+        }
+        .Whole(.I32) | .Whole(.U32) => {
+            let at: u64 = room(mut out, n * 4)
+            let dst: [u8] = out.slice_mut(at, at + n * 4)
+            for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4, (xs[i].to_u64() & 0xffff_ffff).to_u32()) }
+        }
+        .Whole(.I16) | .Whole(.U16) => {
+            let at: u64 = room(mut out, n * 2)
+            let dst: [u8] = out.slice_mut(at, at + n * 2)
+            for i in 0..n {
+                dst[i * 2] = (xs[i].to_u64() & 255).to_u8()
+                dst[i * 2 + 1] = ((xs[i].to_u64() >> 8) & 255).to_u8()
+            }
+        }
+        .Whole(.I8) | .Whole(.U8) => {
+            let at: u64 = room(mut out, n)
+            let dst: [u8] = out.slice_mut(at, at + n)
+            for i in 0..n { dst[i] = (xs[i].to_u64() & 255).to_u8() }
+        }
+        .Single => {
+            let at: u64 = room(mut out, n * 4)
+            let dst: [u8] = out.slice_mut(at, at + n * 4)
+            for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4, std.f64.from_bits(xs[i].to_u64()).to_f32().to_bits()) }
+        }
+        .TimestampS | .TimestampMs => {
+            let at: u64 = room(mut out, n * 8)
+            let dst: [u8] = out.slice_mut(at, at + n * 8)
+            // They are whole ones, kept in microseconds. Infinity is the same number in each unit.
+            let unit: i64 = if t == .TimestampS { 1_000_000 } else { 1000 }
+            for i in 0..n { std.bytes.store_u64_le_slice(mut dst, i * 8, (if is_far(xs[i], FAR) { xs[i] } else { xs[i] / unit }).to_u64()) }
+        }
+        _ => {
+            let at: u64 = room(mut out, n * 8)
+            let dst: [u8] = out.slice_mut(at, at + n * 8)
+            for i in 0..n { std.bytes.store_u64_le_slice(mut dst, i * 8, xs[i].to_u64()) }
+        }
+    }
+}
+
+/// Values of 128 bits.
+@overflow(wrap)
+pub fn write_wide(mut out: std.bytes.Bytes, col: Col, from: u64, to: u64) {
+    let n: u64 = to - from
+    let at: u64 = room(mut out, n * 16)
+    let dst: [u8] = out.slice_mut(at, at + n * 16)
+    for i in 0..n {
+        std.bytes.store_u64_le_slice(mut dst, i * 16, col.vals[from + i].to_u64())
+        std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, col.high[from + i].to_u64())
+    }
+}
+
+/// Intervals, as months, days and nanoseconds. `high` is empty when all are shorter than a day.
+priv fn write_spans(mut out: std.bytes.Bytes, vals: [i64], high: [i64], from: u64, to: u64) fails { arrow.Error } {
+    for i in from..to {
+        let w: Wide = if high.len() > 0 { Wide { hi: high[i], lo: vals[i].to_u64() } } else { Wide.of(vals[i]) }
+        let .Some((months, days, nanos)) = span_parts(w) else { fail .SizeLimit }
+        out.push_u32_le(months.to_u32())
+        out.push_u32_le(days.to_u32())
+        out.push_u64_le(nanos.to_u64())
+    }
+}
+
+priv fn write_uuids(mut body: arrow.BatchBody, col: Col, words: parquet.StrTable, from: u64, to: u64) {
+    let none: Vec<u8> = Vec.filled<u8>(16, 0)
+    body.begin()
+    body.out.reserve((to - from) * 16)
+    for i in from..to { if col.has(i) { body.out.push_bytes(words.at(col.vals[i].to_u64())) } else { body.out.push_bytes(none) } }
+    body.end()
+}
+
+@overflow(wrap)
+priv fn write_texts(mut body: arrow.BatchBody, col: Col, words: parquet.StrTable, from: u64, to: u64) fails { arrow.Error } {
+    let n: u64 = to - from
+    body.begin()
+    let at: u64 = room(mut body.out, n * 4 + 4)
+    let dst: [u8] = body.out.slice_mut(at, at + n * 4 + 4)
+    let end: u64 = 0
+    for i in 0..n {
+        if col.has(from + i) { end += words.at(col.vals[from + i].to_u64()).len() }
+        if end > 0x7fff_ffff { fail .SizeLimit }
+        std.bytes.store_u32_le_slice(mut dst, i * 4 + 4, end.to_u32())
+    }
+    body.end()
+    body.begin()
+    body.out.reserve(end)
+    for i in 0..n { if col.has(from + i) { body.out.push_bytes(words.at(col.vals[from + i].to_u64())) } }
+    body.end()
+}
