@@ -17,6 +17,12 @@ TYPES = {
     'bi': ('bit', text(['0', '1', '01', '0101', '111111111', '000000001'])),
     'js': ('json', text(['1', '"a"', '{"a": 1}', '{"a": [1, 2], "b": null}', '[1, "x", {"a": 2}]', 'null', '{"a": "z"}'])),
     'en': ("enum('x', 'b', 'a', '', 'long name')", text(['x', 'b', 'a', '', 'long name'])),
+    'ti': ('tinyint', text(['-128', '-1', '0', '1', '127'])),
+    'sm': ('smallint', text(['-32768', '-1', '0', '1', '32767'])),
+    'ut': ('utinyint', text(['0', '1', '7', '255'])),
+    'us': ('usmallint', text(['0', '1', '7', '65535'])),
+    'ui': ('uinteger', text(['0', '1', '7', '4294967295'])),
+    'ub': ('ubigint', text(['0', '1', '7', '9223372036854775807', '9223372036854775808', '18446744073709551615'])),
     'un': ('union(n int, t varchar)', lambda: rnd.choice(['union_value(n := 1)', 'union_value(n := 2)', "union_value(t := 'a')", "union_value(t := '1')"])),
 }
 def some(c, nulls=.15): return 'null' if rnd.random() < nulls else f'{TYPES[c][1]()}::{TYPES[c][0]}' if c != 'un' else f'{TYPES[c][1]()}::{TYPES[c][0]}'
@@ -24,6 +30,7 @@ NESTED = {
     'li': ('interval[]', lambda: f"[{', '.join(some('iv') for _ in range(rnd.randint(0, 3)))}]"),
     'st': ("struct(j json, e enum('x', 'b', 'a', '', 'long name'), h hugeint)", lambda: f"{{'j': {some('js')}, 'e': {some('en')}, 'h': {some('hu')}}}"),
     'ma': ('map(varchar, uhugeint)', lambda: f"map{{'k': {some('uh')}, 'l': {some('uh')}}}"),
+    'sn': ('struct(a smallint, b ubigint, c utinyint[])', lambda: f"{{'a': {some('sm')}, 'b': {some('ub')}, 'c': [{some('ut')}, {some('ut')}]}}"),
     'lu': ('union(n int, t varchar)[]', lambda: f"[{some('un')}, {some('un')}]"),
 }
 ALL = {**TYPES, **NESTED}
@@ -44,7 +51,8 @@ def check(q, change=False):
     got = ours(q)
     if isinstance(got, str) or not change and [r or [''] for r in got] != want:
         wrong += 1
-        print('WRONG', q, '\n  ours', str(got)[:400], '\n  duck', str(want)[:400])
+        odd = [(g[0], x, y) for g, w in zip(got, want) for x, y in zip(g, w) if x != y][:2] if isinstance(got, list) and not change and len(got) == len(want) else []
+        print('WRONG', q, '\n  ours', str(odd or got)[:400], '\n  duck', '' if odd else str(want)[:400])
 
 def whole(t): check(f"select k, {', '.join(c + '::varchar' for c in ALL)} from {t} order by k")
 
@@ -68,11 +76,12 @@ def cond():
         lambda: f"{c} {rnd.choice(['=', '<>', '<', '<=', '>', '>=', 'is distinct from', 'is not distinct from'])} {some(c, .05)}",
         lambda: f"{c} is {rnd.choice(['', 'not '])}null", lambda: f"{c} in ({some(c, 0)}, {some(c, 0)})", lambda: f"{c} between {some(c, 0)} and {some(c, 0)}",
         lambda: f"en {rnd.choice(['=', '<>', 'like', 'ilike', 'not like'])} '{rnd.choice(['x', 'a', 'b', 'long name'])}'", lambda: f"st.e = '{rnd.choice('xba')}'",
-        lambda: "js->>'a' = '1'", lambda: "st.h > 0", lambda: "li[1] > interval 1 day", lambda: "ma['k'] > 1", lambda: "union_tag(un) = 'n'", lambda: "un.n = 1", lambda: "st.j->>'a' is not null",
+        lambda: "js->>'a' = '1'", lambda: "st.h > 0", lambda: "li[1] > interval 1 day", lambda: "ma['k'] > 1", lambda: "union_tag(un) = 'n'", lambda: "un.n = 1", lambda: "st.j->>'a' is not null", lambda: f"{rnd.choice(['ti', 'sm', 'ut', 'us', 'ui', 'ub', 'hu', 'sn.a', 'sn.b', 'sn.c[1]'])} {rnd.choice(['=', '<>', '<', '>='])} {rnd.choice([-129, -1, 0, 1, 7, 127, 256, 65535, 70000, 4294967296, 9223372036854775807, 18446744073709551615, 18446744073709551616, 0.5])}",
+        lambda: f"{rnd.choice(['ti', 'sm', 'ut'])} {rnd.choice(['=', '<'])} {rnd.choice(['us', 'ui', 'ub', 'sn.b', 'k'])}",
     ])()
 
 VALUES = ["iv + timestamp '2020-01-31'", 'uh % 7', 'hu + 1', 'abs(hu)', "tz + date '2020-01-01'", 'tn::time', 'bit_count(bi)', '~bi', "js->'a'", "js->>'$.a'", 'json_type(js)', 'upper(en)', "en || '!'", 'length(en)', 'enum_code(en)',
-          'union_tag(un)', 'un.n', 'un.t', 'st.e', 'st.h', "st.j->'a'", "li[1]", 'len(li)', "ma['k']", 'map_keys(ma)', 'lu[1]', 'lu[2].t', 'typeof(uh)', 'typeof(lu)', 'hash(en)', "coalesce(en::varchar, 'none')", 'extract(day from iv)', 'greatest(uh, 5::uhugeint)', 'st']
+          'union_tag(un)', 'un.n', 'un.t', 'st.e', 'st.h', "st.j->'a'", "li[1]", 'len(li)', "ma['k']", 'map_keys(ma)', 'lu[1]', 'lu[2].t', 'typeof(uh)', 'typeof(lu)', 'hash(en)', "coalesce(en::varchar, 'none')", 'extract(day from iv)', 'greatest(uh, 5::uhugeint)', 'st', 'ti + 0', '-sm', 'ut // 2', 'us % 7', 'ub / 2', 'ub::hugeint + 1', 'ui - 0', 'ti + sm', 'ut & 3::utinyint', 'typeof(ti + sm)', 'typeof(ut + us)', 'typeof(ub + 1)', 'typeof(sn)', 'typeof(coalesce(ti, ui))', 'greatest(ti, us)', 'sn', 'sn.c', 'sn.a', 'list_sum(sn.c)', 'hash(ub)', 'hash(ti)', 'ti::ubigint', 'ub::utinyint']
 
 def query():
     c, d = one(), one()
@@ -86,7 +95,7 @@ def query():
         lambda: f"select k, count(*) over (partition by {c} order by k), lag({c}) over (order by k)::varchar from t order by k",
         lambda: f"select count(*) from t a join t b on a.{c} = b.{c}", lambda: f"select count(*) from t where {c} in (select {c} from t where {cond()})",
         lambda: f"select k from t a where exists (select 1 from t b where b.{c} = a.{c} and b.k < a.k) order by k", lambda: f"select k, x::varchar from (select k, unnest(li) x from t) order by all",
-        lambda: "select sum(hu)::varchar, count(uh), sum(k) from t where hu between -5 and 5", lambda: f"select k from (select k, {c} from t union all select k, {c} from t) where {c} is not null order by k",
+        lambda: "select sum(hu)::varchar, count(uh), sum(k) from t where hu between -5 and 5", lambda: f"select sum({rnd.choice(['ti', 'sm', 'ut', 'us', 'ui', 'ub'])})::varchar, avg({rnd.choice(['ti', 'sm', 'ut', 'us', 'ui', 'ub'])}), bit_or({rnd.choice(['ti', 'ut', 'ub'])})::varchar, typeof(max(ut)), typeof(sum(ub)), typeof(bit_xor(us)) from t where {cond()}", lambda: f"select k from (select k, {c} from t union all select k, {c} from t) where {c} is not null order by k",
     ])()
 
 for i in range(N):
@@ -94,6 +103,8 @@ for i in range(N):
         kind = rnd.choice(['insert', 'update', 'update', 'delete', 'merge', 'select', 'ctas', 'compact'])
         c = rnd.choice(list(ALL))
         if kind == 'insert': insert(rnd.randint(1, 5))
+        # DuckDB leaves an equal interval as it was, '1 day' for '24 hours'.
+        elif kind in ('update', 'merge') and c == 'iv': check(f"update t set iv = interval {i} minute where k % 5 = 1", True)
         elif kind == 'update': check(f"update t set {c} = {value(c)} where {cond()} and k % 4 = 1", True)
         elif kind == 'delete': check(f"delete from t where {cond()} and k % 9 = 1", True)
         elif kind == 'merge': check(f"merge into t using (select {rnd.randint(1, key)} k, {value(c)} v) s on t.k = s.k when matched then update set {c} = s.v", True)

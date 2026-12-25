@@ -91,10 +91,10 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | Type | In queries | Iceberg column (`CREATE TABLE`, CTAS) | Parquet column (`COPY`) |
 |---|---|---|---|
 | `BOOLEAN`, `BIGINT`, `DOUBLE`, `FLOAT` | Yes | Same type | Same type |
-| `TINYINT`, `SMALLINT`, `INTEGER` | Yes | `INTEGER` | `INTEGER` |
-| `UTINYINT`, `USMALLINT` | Yes | `INTEGER` | `INTEGER` |
-| `UINTEGER` | Yes | `BIGINT` | `BIGINT` |
-| `UBIGINT` | Yes | `DECIMAL(20, 0)` | `DECIMAL(20, 0)` |
+| `INTEGER` | Yes | Same type | Same type |
+| `TINYINT`, `SMALLINT`, `UTINYINT`, `USMALLINT` | Yes | `INTEGER`, declared | `INTEGER` |
+| `UINTEGER` | Yes | `BIGINT`, declared | `BIGINT` |
+| `UBIGINT` | Yes | `DECIMAL(20, 0)`, declared | `DECIMAL(20, 0)` |
 | `HUGEINT` | Yes | `DECIMAL(38, 0)`, declared | `DECIMAL(38, 0)` |
 | `UHUGEINT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DECIMAL(p, s)` (precision up to 38) | Yes | Same type | Same type |
