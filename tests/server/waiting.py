@@ -51,7 +51,7 @@ def serve(*options):
     return p
 
 
-p = serve('--queries', '1')
+p = serve('--queries', '1', '--trials', '0')
 try:
     for id, path, body, n in (('a', '/v1/query', b'select 1', 1500), ('b', '/v1/schema', b'select 1', 300), ('c', '/v1/tables?namespace=x', None, 300)):
         first, _ = begin(id)
@@ -114,7 +114,7 @@ finally:
     p.kill()
     p.wait()
 
-p = serve('--queries', '1', '--max-waiting', '10', '--wait-timeout', '3')
+p = serve('--queries', '1', '--trials', '0', '--max-waiting', '10', '--wait-timeout', '3')
 try:
     first, _ = begin('a')
     ts, got = crowd(100, 'POST', '/v1/query', b'select 1')
