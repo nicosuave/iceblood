@@ -78,6 +78,7 @@ QUERIES = dict(
     any_exists="select count(*) from {cust} c where exists(select 1 from {sale} s where s.cust=c.id and s.day>c.since+1800) and not exists(select 1 from {sale} s where s.cust=c.id and s.shop=3)",
     left_count="select n,count(*) from (select c.id,count(s.id) n from {cust} c left join (from {sale} where qty=1) s on s.cust=c.id group by c.id) group by n order by n",
     inner_dup="select count(*) from (from {sale} where shop<25) a join (from {sale} where shop>=475) b on a.item=b.item",
+    last_status="select status,count(*) from (select cust,arg_max(status,ts) status from {sale} group by cust) group by 1 order by 1",
     few_and_many="select a.shop,n,m from (select shop,count(*) n,sum(qty) s from {sale} group by shop) a join (select item,sum(qty) m from {sale} where qty>4 group by item) b on a.shop=b.item",
     unnest="select count(*),sum(x) from (select unnest([qty,qty*2,cust]) x from {sale})",
     pivotish="select cust,max(amount) filter(status='open') a,max(amount) filter(status='paid') b,max(amount) filter(status='sent') c from {sale} group by cust order by a desc nulls last,cust limit 5",
