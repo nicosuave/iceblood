@@ -1,0 +1,130 @@
+/// `sum(DISTINCT x)` and its like over long frames that have little in common with the ones before them.
+///
+/// In a frame, only the last place of each value counts. Going through the frames by where they end, that is the last place of
+/// the value so far, whatever the frame starts with, so each row moves one place. A tree over the places that count then answers
+/// for any start. DuckDB finds the first places instead, with a merge sort tree over where each value was before
+/// (`WindowDistinctAggregator`), which keeps an aggregate for each row and level.
+namespace exec
+
+/// How many rows a frame may cost before the tree is less work.
+priv const JUMP: u64 = 128
+
+/// Whether frames of places `s..e` are better found by [[last_places]] than from the frame before, if one `slides`, or anew.
+priv fn jumps(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), slides: bool, lo: u64, s: u64, e: u64) -> bool {
+    if c.hole != .Nothing { return false }
+    let most: u64 = (e - s) * JUMP
+    let work: u64 = 0
+    let (a, b): (u64, u64) = (s, s)
+    for i in s..e {
+        let (from, to) = frame(l, c, near, lo, i)
+        work += if slides { steps_to(a, from) + steps_to(b, to) } else { to - from }
+        if work > most { return true }
+        a = from
+        b = to
+    }
+    false
+}
+
+@inline
+priv fn steps_to(a: u64, b: u64) -> u64 { if a < b { b - a } else { a - b } }
+
+/// The places of a partition that count, [[FAN]] to a leaf.
+priv struct LiveTree {
+    priv start: u64,
+    priv end: u64,
+    /// A bit for each place.
+    priv live: Vec<u64>,
+    priv leaves: u64,
+    priv nodes: Vec<Running>,
+}
+
+/// Has place `at` count, or no longer. Its row is added to every node above it, or taken from
+/// them if sums are exact; otherwise these are put together again.
+priv fn LiveTree.set(mut t: LiveTree, l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<parquet.StrTable>, exact: bool, at: u64, on: bool) {
+    let i: u64 = at - t.start
+    t.live[i / 64] = t.live[i / 64] ^ (1u64 << (i % 64))
+    let k: u64 = t.leaves + i / FAN
+    if on || exact {
+        let row: u64 = l.order[at].to_u64()
+        while k > 0 {
+            if on { t.nodes[k].add(col, other, row, kind, shared) } else { t.nodes[k].drop(col, row, kind) }
+            k /= 2
+        }
+        return
+    }
+    let first: u64 = t.start + i / FAN * FAN
+    let a = Running {}
+    t.add_live(l, col, other, kind, shared, first, std.num.min(first + FAN, t.end), mut a)
+    t.nodes[k] = a
+    while k > 1 {
+        k /= 2
+        let a: Running = t.nodes[2 * k]
+        a.join(t.nodes[2 * k + 1], kind, col, shared)
+        t.nodes[k] = a
+    }
+}
+
+/// Adds the places among `from..to` that count.
+priv fn LiveTree.add_live(t: LiveTree, l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<parquet.StrTable>, from: u64, to: u64, mut a: Running) {
+    for at in from..to {
+        let i: u64 = at - t.start
+        if (t.live[i / 64] >> (i % 64)) & 1 == 1 { a.add(col, other, l.order[at].to_u64(), kind, shared) }
+    }
+}
+
+/// The aggregate of those among `from..to`.
+priv fn LiveTree.take(t: LiveTree, l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<parquet.StrTable>, from: u64, to: u64) -> Running {
+    let a = Running {}
+    let x: u64 = (from - t.start + FAN - 1) / FAN
+    let y: u64 = (to - t.start) / FAN
+    if x >= y {
+        t.add_live(l, col, other, kind, shared, from, to, mut a)
+        return a
+    }
+    t.add_live(l, col, other, kind, shared, from, t.start + x * FAN, mut a)
+    let (i, j): (u64, u64) = (t.leaves + x, t.leaves + y)
+    while i < j {
+        if i % 2 == 1 {
+            a.join(t.nodes[i], kind, col, shared)
+            i += 1
+        }
+        if j % 2 == 1 {
+            j -= 1
+            a.join(t.nodes[j], kind, col, shared)
+        }
+        i /= 2
+        j /= 2
+    }
+    t.add_live(l, col, other, kind, shared, t.start + y * FAN, to, mut a)
+    a
+}
+
+/// Aggregates of the different values of the frames of partition `s..e`. `last` has room for each value's number.
+priv fn last_places(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind: AggKind, col: Col, other: Col, number: Col, exact: bool, shared: Vec<parquet.StrTable>, lo: u64, s: u64, e: u64, mut last: Vec<u32>, mut out: Col) fails { Error } {
+    // The rows by where their frames end.
+    let ends: Vec<u32> = Vec.filled<u32>(e - s + 2, 0)
+    for i in s..e { ends[frame(l, c, near, lo, i).1 - s + 1] += 1 }
+    for k in 1..ends.len() { ends[k] += ends[k - 1] }
+    let rows: Vec<u32> = Vec.filled<u32>(e - s, 0)
+    let next: Vec<u32> = ends.clone()
+    for i in s..e {
+        let k: u64 = frame(l, c, near, lo, i).1 - s
+        rows[next[k].to_u64()] = i.to_u32()
+        next[k] += 1
+    }
+    let leaves: u64 = 1
+    while leaves * FAN < e - s { leaves *= 2 }
+    let t = LiveTree { start: s, end: e, live: Vec.filled<u64>((e - s) / 64 + 1, 0), leaves: leaves, nodes: Vec.filled<Running>(leaves * 2, Running {}) }
+    for x in mut last { x = NO_ROW }
+    for k in 0..e - s + 1 {
+        for i in rows[ends[k].to_u64()..ends[k + 1].to_u64()] {
+            let a: Running = t.take(l, col, other, kind, shared, frame(l, c, near, lo, i.to_u64()).0, s + k)
+            if a.value(kind, col.typ)? is .Some(v) { out.put(i.to_u64() - lo, v) } else { out.put_null(i.to_u64() - lo) }
+        }
+        if s + k == e { break }
+        let v: u64 = number.vals[l.order[s + k].to_u64()].to_u64()
+        if last[v] != NO_ROW { t.set(l, col, other, kind, shared, exact, last[v].to_u64(), false) }
+        last[v] = (s + k).to_u32()
+        t.set(l, col, other, kind, shared, exact, s + k, true)
+    }
+}

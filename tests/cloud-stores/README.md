@@ -23,7 +23,7 @@ python hostile.py ../../iceblood                     # credential scoping, endpo
 python copies.py ../../iceblood                      # COPY with little memory, so that files are sent in parts
 python copies.py ../../iceblood FAIL=5               # the settings of writes.py work here too
 
-python files.py ../../iceblood                       # files in no table: by name, pattern and directory, packed ones
+python files.py ../../iceblood                       # files in no table: by name, pattern and directory, packed ones, attached tables
 python files.py ../../iceblood LIFE=7 CUT=5 FAIL=5   # the settings of reads.py and writes.py together
 
 python aws_chain.py ../../iceblood                   # forty ways to give credentials for AWS, compared with boto3
