@@ -1,18 +1,54 @@
 /// Writing variants. Values are appended as they come; the names of fields are collected on the way.
 namespace variant
 
-/// A variant in the making. An object or an array is opened, given its entries, and closed, which puts its
-/// head before what was written since.
+/// Sentinel for an absent piece index in [[Maker.pieces]].
+priv const NO_PIECE: u32 = 0xffff_ffff
+
+/// Field count at which [[Maker.number]] switches from linear scan to open-addressing hash lookup.
+priv const HASH_FROM: u64 = 8
+
+/// A contiguous byte range in either `Maker.out` or `Maker.headers`, chained in output order.
+@derive(Copy)
+priv struct Piece {
+    priv is_head: bool,
+    priv from: u32,
+    priv len: u32,
+    priv next: u32,
+}
+
+/// Snapshot of an open container for O(1) header prepend in [[Maker.close]] and rollback in [[Maker.forget]].
+@derive(Copy)
+priv struct Frame {
+    priv at: u64,
+    priv first: u64,
+    priv prev: u32,
+    priv out_len: u64,
+    priv head_len: u64,
+    priv pieces_len: u64,
+}
+
+/// A variant in the making. An object or an array is opened, given its entries, and closed, which chains its
+/// header before its children in O(1) so [[Maker.finish]] copies every byte once.
 pub struct Maker {
     priv names: Vec<u8> = [],
     /// Where each name ends.
     priv ends: Vec<u64> = [],
+    /// Open-addressing index table (`id + 1`, 0 = empty), populated once `ends.len() >= HASH_FROM`.
+    priv slots: Vec<u32> = [],
+    priv hashed: bool = false,
+    /// Leaf value bytes, never shifted.
     priv out: Vec<u8> = [],
-    /// Entries of the open objects and arrays: a name's number, and where the value starts.
+    /// Container header bytes, never shifted.
+    priv headers: Vec<u8> = [],
+    /// Linked list of payload and header pieces in final output order.
+    priv pieces: Vec<Piece> = [],
+    priv first_piece: u32 = NO_PIECE,
+    priv tail_piece: u32 = NO_PIECE,
+    /// Prefix of `out` already recorded as pieces.
+    priv flushed: u64 = 0,
+    /// Entries of the open objects and arrays: a name's number, and logical start offset.
     priv entries: Vec<(u64, u64)> = [],
-    /// Of each open one: where it starts, and its first entry.
-    priv open: Vec<(u64, u64)> = [],
-    priv heads: Vec<u8> = [],
+    priv open: Vec<Frame> = [],
     /// The number after the last name's, which the next one often has.
     priv next: u64 = 0,
 }
@@ -22,129 +58,310 @@ pub fn Maker.new() -> Maker { Maker {} }
 pub fn Maker.clear(mut m: Maker) {
     m.names.clear()
     m.ends.clear()
+    if m.hashed {
+        if m.slots.len() > 1024 { m.slots = [] } else { for x in mut m.slots { x = 0 } }
+        m.hashed = false
+    }
     m.out.clear()
+    m.headers.clear()
+    m.pieces.clear()
+    m.first_piece = NO_PIECE
+    m.tail_piece = NO_PIECE
+    m.flushed = 0
     m.entries.clear()
     m.open.clear()
+    m.next = 0
 }
 
-priv fn put_word(mut out: Vec<u8>, v: u64, width: u64) { for k in 0..width { out.push(((v >> (k * 8)) & 255).to_u8()) } }
+@inline
+@overflow(wrap)
+priv fn put_word(mut out: Vec<u8>, v: u64, width: u64) {
+    match width {
+        1 => out.push(v.to_u8()),
+        2 => out.push_u16_le(v.to_u16()),
+        3 => out.push_u24_le(v.to_u32()),
+        4 => out.push_u32_le(v.to_u32()),
+        8 => out.push_u64_le(v),
+        _ => { for k in 0..width { out.push(((v >> (k * 8)) & 255).to_u8()) } }
+    }
+}
 
 /// Bytes that it takes to write `v`.
 priv fn width_of(v: u64) -> u64 { if v < 256 { 1 } else if v < 65_536 { 2 } else if v < 16_777_216 { 3 } else { 4 } }
 
+@inline
+priv fn Maker.pos(m: Maker) -> u64 { m.headers.len() + m.out.len() }
+
+/// Records any unflushed tail of `m.out` as a payload piece at the end of the chain.
+priv fn Maker.flush_out(mut m: Maker) {
+    if m.flushed >= m.out.len() { return }
+    let from: u32 = m.flushed.to_u32()
+    let len: u32 = (m.out.len() - m.flushed).to_u32()
+    let idx: u32 = m.pieces.len().to_u32()
+    m.pieces.push(Piece { is_head: false, from: from, len: len, next: NO_PIECE })
+    if m.tail_piece == NO_PIECE {
+        m.first_piece = idx
+    } else {
+        m.pieces[m.tail_piece.to_u64()].next = idx
+    }
+    m.tail_piece = idx
+    m.flushed = m.out.len()
+}
+
 /// Appends the variant to `out`.
 pub fn Maker.finish(m: Maker, mut out: Vec<u8>) {
     let n: u64 = m.ends.len()
-    let sorted: bool = true
-    for i in 1..std.num.max(n, 1) { if std.slice.cmp<u8>(m.name(i - 1), m.name(i)) != .Less { sorted = false } }
+    let sorted: bool = for i in 1..std.num.max(n, 1) { if std.slice.cmp<u8>(m.name(i - 1), m.name(i)) != .Less { break false } } else { true }
     let width: u64 = width_of(std.num.max(m.names.len(), n))
     out.push(1 | (if sorted { 16u8 } else { 0u8 }) | ((width - 1) << 6).to_u8())
     put_word(mut out, n, width)
     put_word(mut out, 0, width)
     for e in m.ends { put_word(mut out, e, width) }
     out.push_bytes(m.names)
-    out.push_bytes(m.out)
+    if m.first_piece == NO_PIECE {
+        out.push_bytes(m.out)
+        return
+    }
+    out.reserve_u8(m.headers.len() + m.out.len())
+    let p: u32 = m.first_piece
+    while p != NO_PIECE {
+        let piece: Piece = m.pieces[p.to_u64()]
+        let from: u64 = piece.from.to_u64()
+        let to: u64 = from + piece.len.to_u64()
+        if piece.is_head { out.push_bytes(m.headers[from..to]) } else { out.push_bytes(m.out[from..to]) }
+        p = piece.next
+    }
+    if m.flushed < m.out.len() { out.push_bytes(m.out[m.flushed..m.out.len()]) }
 }
 
-priv fn Maker.name(m: Maker, i: u64) -> [u8] from { m } { m.names[(if i == 0 { 0 } else { m.ends[i - 1] })..m.ends[i]] }
+@inline
+priv fn name_slice(names: [u8], ends: [u64], i: u64) -> [u8] from { names } {
+    names[(if i == 0 { 0 } else { ends[i - 1] })..ends[i]]
+}
+
+priv fn Maker.name(m: Maker, i: u64) -> [u8] from { m } { name_slice(m.names, m.ends, i) }
+
+@inline
+@overflow(wrap)
+priv fn hash_name(name: [u8]) -> u64 {
+    let h: u64 = std.hash.crc32c(name).to_u64()
+    (h * 0x9e37_79b9_7f4a_7c15) >> 32
+}
+
+@overflow(wrap)
+priv fn Maker.rehash(mut m: Maker, cap: u64) {
+    if m.slots.len() < cap {
+        m.slots = Vec.filled<u32>(cap, 0)
+    } else {
+        for x in mut m.slots { x = 0 }
+    }
+    let mask: u64 = m.slots.len() - 1
+    for i in 0..m.ends.len() {
+        let p: u64 = hash_name(m.name(i)) & mask
+        while m.slots[p] != 0 { p = (p + 1) & mask }
+        m.slots[p] = (i + 1).to_u32()
+    }
+    m.hashed = true
+}
 
 /// The number of `name`, which is new or not.
+@overflow(wrap)
 priv fn Maker.number(mut m: Maker, name: [u8]) -> u64 {
     let n: u64 = m.ends.len()
-    for k in 0..n {
-        let i: u64 = (m.next + k) % n
-        let s: [u8] = m.name(i)
+    if m.next < n {
+        let s: [u8] = m.name(m.next)
         if s.len() == name.len() && std.slice.eq<u8>(s, name) {
-            m.next = i + 1
-            return i
+            let hit: u64 = m.next
+            m.next = hit + 1
+            return hit
         }
     }
-    m.names.push_bytes(name)
-    m.ends.push(m.names.len())
-    m.next = 0
-    m.ends.len() - 1
+    if !m.hashed && n < HASH_FROM {
+        for k in 0..n {
+            let i: u64 = (m.next + k) % n
+            let s: [u8] = m.name(i)
+            if s.len() == name.len() && std.slice.eq<u8>(s, name) {
+                m.next = i + 1
+                return i
+            }
+        }
+        m.names.push_bytes(name)
+        m.ends.push(m.names.len())
+        m.next = 0
+        return n
+    }
+    if !m.hashed {
+        m.rehash(std.num.max(32, m.slots.len()))
+    } else if (n + 1) * 2 >= m.slots.len() {
+        m.rehash(m.slots.len() * 2)
+    }
+    let mask: u64 = m.slots.len() - 1
+    let p: u64 = hash_name(name) & mask
+    loop {
+        let slot: u32 = m.slots[p]
+        if slot == 0 {
+            m.names.push_bytes(name)
+            m.ends.push(m.names.len())
+            m.slots[p] = (n + 1).to_u32()
+            m.next = 0
+            return n
+        }
+        let id: u64 = (slot - 1).to_u64()
+        let s: [u8] = m.name(id)
+        if s.len() == name.len() && std.slice.eq<u8>(s, name) {
+            m.next = id + 1
+            return id
+        }
+        p = (p + 1) & mask
+    }
 }
 
-pub fn Maker.start(mut m: Maker) { m.open.push((m.out.len(), m.entries.len())) }
+pub fn Maker.start(mut m: Maker) {
+    m.flush_out()
+    m.open.push(Frame {
+        at: m.pos(),
+        first: m.entries.len(),
+        prev: m.tail_piece,
+        out_len: m.out.len(),
+        head_len: m.headers.len(),
+        pieces_len: m.pieces.len(),
+    })
+}
 
 /// The next value is the field `name` of the open object.
 pub fn Maker.field(mut m: Maker, name: [u8]) {
     let id: u64 = m.number(name)
-    m.entries.push((id, m.out.len()))
+    m.entries.push((id, m.pos()))
 }
 
 /// The next value is an element of the open array.
-pub fn Maker.item(mut m: Maker) { m.entries.push((0, m.out.len())) }
+pub fn Maker.item(mut m: Maker) { m.entries.push((0, m.pos())) }
 
 /// How many entries the open object or array has.
-pub fn Maker.count(m: Maker) -> u64 requires m.open.len() > 0 { m.entries.len() - m.open[m.open.len() - 1].1 }
+pub fn Maker.count(m: Maker) -> u64 requires m.open.len() > 0 { m.entries.len() - m.open[m.open.len() - 1].first }
+
+@inline
+priv fn cmp_names(names: [u8], ends: [u64], a: u64, b: u64) -> std.Ordering {
+    if a == b { return .Equal }
+    std.slice.cmp<u8>(name_slice(names, ends, a), name_slice(names, ends, b))
+}
+
+priv fn sift_down(names: [u8], ends: [u64], mut entries: [(u64, u64)], start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2 + 1
+        if child >= end { return }
+        let pick: u64 = root
+        if cmp_names(names, ends, entries[pick].0, entries[child].0) == .Less { pick = child }
+        if child + 1 < end && cmp_names(names, ends, entries[pick].0, entries[child + 1].0) == .Less { pick = child + 1 }
+        if pick == root { return }
+        let tmp: (u64, u64) = entries[root]
+        entries[root] = entries[pick]
+        entries[pick] = tmp
+        root = pick
+    }
+}
+
+/// Sorts `entries` ascending by field name: O(n) if already sorted, insertion sort for small objects, heapsort otherwise.
+priv fn sort_entries(names: [u8], ends: [u64], mut entries: [(u64, u64)]) {
+    let n: u64 = entries.len()
+    if n < 2 { return }
+    let sorted: bool = for i in 1..n {
+        if cmp_names(names, ends, entries[i - 1].0, entries[i].0) == .Greater { break false }
+    } else { true }
+    if sorted { return }
+    if n <= 16 {
+        for i in 1..n {
+            let e: (u64, u64) = entries[i]
+            let k: u64 = i
+            while k > 0 && cmp_names(names, ends, entries[k - 1].0, e.0) == .Greater {
+                entries[k] = entries[k - 1]
+                k -= 1
+            }
+            entries[k] = e
+        }
+        return
+    }
+    let start: u64 = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down(names, ends, mut entries, start, n)
+    }
+    let end: u64 = n
+    while end > 1 {
+        end -= 1
+        let tmp: (u64, u64) = entries[0]
+        entries[0] = entries[end]
+        entries[end] = tmp
+        sift_down(names, ends, mut entries, 0, end)
+    }
+}
 
 pub fn Maker.end_object(mut m: Maker) requires m.open.len() > 0 {
-    let (at, first): (u64, u64) = m.open[m.open.len() - 1]
-    let n: u64 = m.entries.len() - first
-    // The numbers of the fields in the order of their names. They mostly come that way.
-    for i in 1..std.num.max(n, 1) {
-        let e: (u64, u64) = m.entries[first + i]
-        let k: u64 = i
-        while k > 0 && std.slice.cmp<u8>(m.name(m.entries[first + k - 1].0), m.name(e.0)) == .Greater {
-            m.entries[first + k] = m.entries[first + k - 1]
-            k -= 1
-        }
-        m.entries[first + k] = e
-    }
+    let f: Frame = m.open[m.open.len() - 1]
+    let n: u64 = m.entries.len() - f.first
+    sort_entries(m.names, m.ends, mut m.entries[f.first..f.first + n])
     let most: u64 = 0
-    for i in 0..n { most = std.num.max(most, m.entries[first + i].0) }
-    let size: u64 = m.out.len() - at
+    for i in 0..n { most = std.num.max(most, m.entries[f.first + i].0) }
+    let size: u64 = m.pos() - f.at
     let (ids, width): (u64, u64) = (width_of(most), width_of(size))
     let big: bool = n > 255
-    let head: Vec<u8> = std.mem.replace<Vec<u8>>(mut m.heads, [])
-    head.clear()
-    head.push((2 | ((width - 1) << 2) | ((ids - 1) << 4) | (if big { 64u64 } else { 0u64 })).to_u8())
-    put_word(mut head, n, if big { 4 } else { 1 })
-    for i in 0..n { put_word(mut head, m.entries[first + i].0, ids) }
-    for i in 0..n { put_word(mut head, m.entries[first + i].1 - at, width) }
-    put_word(mut head, size, width)
-    m.close(at, first, head)
-    m.heads = move head
+    let h_from: u64 = m.headers.len()
+    m.headers.push((2 | ((width - 1) << 2) | ((ids - 1) << 4) | (if big { 64u64 } else { 0u64 })).to_u8())
+    put_word(mut m.headers, n, if big { 4 } else { 1 })
+    for i in 0..n { put_word(mut m.headers, m.entries[f.first + i].0, ids) }
+    for i in 0..n { put_word(mut m.headers, m.entries[f.first + i].1 - f.at, width) }
+    put_word(mut m.headers, size, width)
+    m.close(f, h_from)
 }
 
 pub fn Maker.end_array(mut m: Maker) requires m.open.len() > 0 {
-    let (at, first): (u64, u64) = m.open[m.open.len() - 1]
-    let n: u64 = m.entries.len() - first
-    let size: u64 = m.out.len() - at
+    let f: Frame = m.open[m.open.len() - 1]
+    let n: u64 = m.entries.len() - f.first
+    let size: u64 = m.pos() - f.at
     let width: u64 = width_of(size)
     let big: bool = n > 255
-    let head: Vec<u8> = std.mem.replace<Vec<u8>>(mut m.heads, [])
-    head.clear()
-    head.push((3 | ((width - 1) << 2) | (if big { 16u64 } else { 0u64 })).to_u8())
-    put_word(mut head, n, if big { 4 } else { 1 })
-    for i in 0..n { put_word(mut head, m.entries[first + i].1 - at, width) }
-    put_word(mut head, size, width)
-    m.close(at, first, head)
-    m.heads = move head
+    let h_from: u64 = m.headers.len()
+    m.headers.push((3 | ((width - 1) << 2) | (if big { 16u64 } else { 0u64 })).to_u8())
+    put_word(mut m.headers, n, if big { 4 } else { 1 })
+    for i in 0..n { put_word(mut m.headers, m.entries[f.first + i].1 - f.at, width) }
+    put_word(mut m.headers, size, width)
+    m.close(f, h_from)
 }
 
-/// Puts `head` before what was written from `at` on.
-@overflow(wrap)
-priv fn Maker.close(mut m: Maker, at: u64, first: u64, head: [u8]) {
-    let (size, more): (u64, u64) = (m.out.len() - at, head.len())
-    m.out.push_bytes(head)
-    let all: [u8] = m.out.slice_mut(at, at + size + more)
-    let k: u64 = size
-    while k > 0 {
-        k -= 1
-        all[k + more] = all[k]
+/// Links the header at `m.headers[h_from..]` before the container's children in O(1).
+priv fn Maker.close(mut m: Maker, f: Frame, h_from: u64) {
+    m.flush_out()
+    let h_len: u32 = (m.headers.len() - h_from).to_u32()
+    let idx: u32 = m.pieces.len().to_u32()
+    if f.prev == NO_PIECE {
+        m.pieces.push(Piece { is_head: true, from: h_from.to_u32(), len: h_len, next: m.first_piece })
+        m.first_piece = idx
+        if m.tail_piece == NO_PIECE { m.tail_piece = idx }
+    } else {
+        let after: u32 = m.pieces[f.prev.to_u64()].next
+        m.pieces.push(Piece { is_head: true, from: h_from.to_u32(), len: h_len, next: after })
+        m.pieces[f.prev.to_u64()].next = idx
+        if m.tail_piece == f.prev { m.tail_piece = idx }
     }
-    for i in 0..more { all[i] = head[i] }
-    m.entries.truncate(first)
+    m.entries.truncate(f.first)
     m.open.truncate(m.open.len() - 1)
 }
 
 /// An object or array that turned out not to be there.
 pub fn Maker.forget(mut m: Maker) requires m.open.len() > 0 {
-    let (at, first): (u64, u64) = m.open[m.open.len() - 1]
-    m.out.truncate(at)
-    m.entries.truncate(first)
+    let f: Frame = m.open[m.open.len() - 1]
+    m.out.truncate(f.out_len)
+    m.flushed = f.out_len
+    m.headers.truncate(f.head_len)
+    m.pieces.truncate(f.pieces_len)
+    m.tail_piece = f.prev
+    if f.prev == NO_PIECE {
+        m.first_piece = NO_PIECE
+    } else {
+        m.pieces[f.prev.to_u64()].next = NO_PIECE
+    }
+    m.entries.truncate(f.first)
     m.open.truncate(m.open.len() - 1)
 }
 
@@ -251,7 +468,7 @@ pub fn Maker.add_others(mut m: Maker, b: [u8], names: Names, at: u64, known: Vec
 }
 
 /// Whether what was made is a single null.
-pub fn Maker.is_null(m: Maker) -> bool { m.out.len() == 1 && m.out[0] == 0 }
+pub fn Maker.is_null(m: Maker) -> bool { m.headers.len() == 0 && m.out.len() == 1 && m.out[0] == 0 }
 
 priv const DAY: i64 = 86_400_000_000
 
