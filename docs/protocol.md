@@ -166,7 +166,7 @@ A failed request answers with a status of 400 or more and JSON:
 | Status | `sqlstate` | When |
 |---|---|---|
 | 400 | `42000` | The SQL is wrong |
-| 400 | `08P01` | The request is wrong |
+| 400 | `08P01` | The request is wrong. This includes a second `Host`, `Authorization`, `Mcp-Method`, `Mcp-Name`, or `MCP-Protocol-Version` header |
 | 400 | `22003` | A number doesn't fit. Results hold up to 38 digits |
 | 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
 | 400 | `25001` | `POST /v1/transaction` with an `Iceblood-Transaction` header |

@@ -66,7 +66,7 @@ The server has [skills](https://github.com/modelcontextprotocol/ext-skills): ins
 
 A call that takes longer than 5 s becomes a [task](https://github.com/modelcontextprotocol/ext-tasks) if the client supports them: the client gets an id, goes on, and asks for the result later. Finished tasks are kept in memory for an hour, 256 at most. For other clients the call stays open and reports progress every 2 s if they ask for it.
 
-Calls wait for their turn in the same line as other queries, within [`--max-waiting` and `--wait-timeout`](server.md#server-options). At most 256 are under way at once.
+Calls wait for their turn in the same line as other queries, within [`--max-waiting` and `--wait-timeout`](server.md#server-options). At most 192 are under way at once. Tools that run no statement have threads of their own, so they don't wait behind long queries.
 
 Cancelling a call or task, or closing its connection, cancels the query.
 

@@ -9,9 +9,11 @@ pub struct Agent {
     priv offer: mcp.Server,
     priv tasks: std.sync.Mutex<mcp.Tasks>,
     priv jobs: std.sync.Channel<Job>,
+    /// Those that run no statement: see [[Crews]].
+    priv quick: std.sync.Channel<Job>,
     /// Hands to start.
     priv hires: std.sync.Channel<u64>,
-    priv crew: std.sync.Mutex<Hands>,
+    priv crew: std.sync.Mutex<Crews>,
     /// The queries that calls run at the moment: the call's id and the query's.
     priv under: std.sync.Mutex<Vec<(str, str)>>,
     /// The keys of those who sign tokens.
@@ -30,6 +32,19 @@ priv struct Hands {
     priv most: u64,
 }
 
+/// The threads for calls that run statements, and those for the rest, which are quick and shouldn't wait for them.
+priv struct Crews { priv both: Vec<Hands> }
+
+/// Where in [[Crews.both]] the threads for quick calls are, or the others.
+priv fn crew_at(quick: bool) -> u64 { if quick { 1 } else { 0 } }
+
+priv const QUICK_HANDS: u64 = 4
+/// The places of [[mcp.Tasks]] that calls of slow tools leave free.
+priv const QUICK_CALLS: u64 = 64
+
+/// Whether a tool runs a statement.
+priv fn is_quick(tool: str) -> bool { !(tool is "query" | "execute" | "explain" | "run_notebook") }
+
 /// The most that the arguments of all calls take. One that is alone may take more.
 priv const MOST_GIVEN: u64 = 268_435_456
 
@@ -39,8 +54,8 @@ priv struct Job {
     priv tool: str,
     /// An object as JSON.
     priv given: str,
-    /// Whether the result is to be the JSON alone, for a resource.
-    priv plain: bool,
+    /// The resource that it reads, whose result is the JSON alone, or empty.
+    priv uri: str,
     /// Whether whoever asks may change something.
     priv writes: bool,
     priv parent: Option<trace.Remote>,
@@ -88,22 +103,26 @@ priv const NOTE_NS: u64 = 2_000_000_000
 
 /// Calls that run at once. Others wait for a thread. There are more than queries, so that some are free to tell those that waited too long
 /// for their turn.
-priv fn hands(cfg: Config) -> u64 { if cfg.program.len() == 0 { 0 } else { cfg.queries + std.num.clamp(cfg.queries, 3, 8) } }
+priv fn hands(cfg: Config) -> u64 { if cfg.program.len() == 0 { 0 } else { cfg.queries + std.num.clamp(cfg.queries, 3, 4) } }
+
+/// The threads of both kinds.
+priv fn all_hands(cfg: Config) -> u64 { if cfg.program.len() == 0 { 0 } else { hands(cfg) + QUICK_HANDS } }
 
 /// The most calls under way, with those that wait.
-priv fn most_calls(cfg: Config) -> u64 { std.num.clamp(std.u64.saturating_add(cfg.queries, cfg.max_waiting), 4, mcp.MOST_TASKS) }
+priv fn most_calls(cfg: Config) -> u64 { std.num.clamp(std.u64.saturating_add(cfg.queries, cfg.max_waiting), 4, mcp.MOST_TASKS - QUICK_CALLS) }
 
 fn Agent.new(config: Config) -> Agent {
     Agent {
-        offer: offer(config.max_transactions > 0, config.books.len() > 0), tasks: std.sync.Mutex.new<mcp.Tasks>(mcp.Tasks.new()), jobs: std.sync.Channel.unbounded<Job>(), hires: std.sync.Channel.unbounded<u64>(),
-        crew: std.sync.Mutex.new<Hands>(Hands { started: 0, busy: 0, given: 0, most: hands(config) }), under: std.sync.Mutex.new<Vec<(str, str)>>([]), ring: Ring.new(), pen: std.sync.Mutex.new<()>(()),
+        offer: offer(config.max_transactions > 0, config.books.len() > 0), tasks: std.sync.Mutex.new<mcp.Tasks>(mcp.Tasks.new()), jobs: std.sync.Channel.unbounded<Job>(), quick: std.sync.Channel.unbounded<Job>(), hires: std.sync.Channel.unbounded<u64>(),
+        crew: std.sync.Mutex.new<Crews>(Crews { both: [Hands { started: 0, busy: 0, given: 0, most: hands(config) }, Hands { started: 0, busy: 0, given: 0, most: if config.program.len() == 0 { 0 } else { QUICK_HANDS } }] }), under: std.sync.Mutex.new<Vec<(str, str)>>([]), ring: Ring.new(), pen: std.sync.Mutex.new<()>(()),
     }
 }
 
 fn Agent.close(move a: Agent) {
-    let Agent { tasks, jobs, hires, crew, under, ring, pen, offer: _ } = move a
+    let Agent { tasks, jobs, quick, hires, crew, under, ring, pen, offer: _ } = move a
     let _ = tasks.into_inner()
     jobs.release()
+    quick.release()
     hires.release()
     let _ = crew.into_inner()
     let _ = under.into_inner()
@@ -127,7 +146,7 @@ fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, who: Cal
         .Nothing => .Nothing,
         .Cancel { id } => .Dropped(id),
         .Call { tool, .. } if !who.writes && changes(tool) => fail mcp.Failure { status: 403, ..mcp.failure(mcp.INVALID_REQUEST, too_narrow().why) },
-        .Call { tool, arguments } => .Later(Talk { m: m.clone(), want: .Call, call: s.submit(tool, arguments, false, who, from)?, since: now, said: now }),
+        .Call { tool, arguments } => .Later(Talk { m: m.clone(), want: .Call, call: s.submit(tool, arguments, "", who, from)?, since: now, said: now }),
         .List => .Now(s.agent.offer.resources(m, [mcp.Resource { uri: book_uri(b), name: b.clone(), description: "A notebook of SQL and Markdown cells", mime: "application/sql" } for b in books_in(s.cfg.books)])),
         .Read { uri } => {
             if uri.starts_with(BOOK_URI) {
@@ -138,7 +157,8 @@ fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, who: Cal
             if !uri.starts_with(TABLE_URI) || uri.len() == TABLE_URI.len() { fail mcp.no_resource(uri) }
             let coded: str = uri[TABLE_URI.len()..uri.len()].clone()
             let name: str = decode(coded) catch { BadRequest { .. } => fail mcp.no_resource(uri) }
-            .Later(Talk { m: m.clone(), want: .Table { uri: uri }, call: s.submit("describe_table", "{\"table\":${mcp.quoted(name)}}", true, who, from)?, since: now, said: now })
+            if name.trim().len() == 0 { fail mcp.no_resource(uri) }
+            .Later(Talk { m: m.clone(), want: .Table { uri: uri.clone() }, call: s.submit("describe_table", "{\"table\":${mcp.quoted(name)}}", uri, who, from)?, since: now, said: now })
         }
         .Listen { tasks } => {
             // Only of tasks that there are, so that a client learns which it will hear of.
@@ -159,34 +179,47 @@ fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, who: Cal
 priv fn too_many_calls() -> mcp.Failure { mcp.Failure { status: 503, ..mcp.failure(mcp.INTERNAL_ERROR, "too many calls at once. Try again") } }
 
 /// Hands a call to a thread. Returns its id.
-fn Site.submit(s: Site, tool: str, given: str, plain: bool, who: Caller, parent: Option<trace.Remote>) -> str needs { std.sys.Clock, std.sys.Random } fails { mcp.Failure } {
+fn Site.submit(s: Site, tool: str, given: str, uri: str, who: Caller, parent: Option<trace.Remote>) -> str needs { std.sys.Clock, std.sys.Random } fails { mcp.Failure } {
     let id: str = new_id() catch { Fault { message, .. } => fail mcp.failure(mcp.INTERNAL_ERROR, message) }
     let now: u64 = wall_ms()
     let size: u64 = given.len()
-    let fits: bool = s.agent.crew.with(|mut h: Hands| -> bool {
-        if h.busy >= most_calls(s.cfg) || h.given > 0 && h.given + size > MOST_GIVEN { return false }
-        h.busy += 1
-        h.given += size
+    let quick: bool = is_quick(tool)
+    let fits: bool = s.agent.crew.with(|mut all: Crews| -> bool {
+        let k: u64 = crew_at(quick)
+        if all.both[k].busy >= (if quick { QUICK_CALLS } else { most_calls(s.cfg) }) || all.both[k].given > 0 && all.both[k].given + size > MOST_GIVEN { return false }
+        all.both[k].busy += 1
+        all.both[k].given += size
         true
     })
     if !fits { fail too_many_calls() }
     if !s.agent.tasks.with(|mut t: mcp.Tasks| -> bool { t.add(id, tool, now, who.owner) }) {
-        s.finish_job(size)
+        s.finish_job(quick, size)
         fail too_many_calls()
     }
-    let _ = s.agent.jobs.try_send(Job { id: id.clone(), tool: tool.clone(), given: given.clone(), plain: plain, writes: who.writes, parent: parent.clone(), since: std.sys.Clock.now() })
+    let j = Job { id: id.clone(), tool: tool.clone(), given: given.clone(), uri: uri.clone(), writes: who.writes, parent: parent.clone(), since: std.sys.Clock.now() }
+    let _ = if quick { s.agent.quick.try_send(move j) } else { s.agent.jobs.try_send(move j) }
     // After the job, as a thread that can't start answers all that are there.
-    let next: Option<u64> = s.agent.crew.with(|mut h: Hands| -> Option<u64> {
-        if h.busy <= h.started || h.started == h.most { return .None }
-        h.started += 1
-        .Some(h.started)
+    let next: Option<u64> = s.agent.crew.with(|mut all: Crews| -> Option<u64> {
+        let k: u64 = crew_at(quick)
+        if all.both[k].busy <= all.both[k].started || all.both[k].started == all.both[k].most { return .None }
+        all.both[k].started += 1
+        .Some(k)
     })
-    if next is .Some(k) { let _ = s.agent.hires.try_send(k) }
+    if next is .Some(n) { let _ = s.agent.hires.try_send(n) }
     id
 }
 
 /// Counts a call with arguments of `size` bytes as done.
-fn Site.finish_job(s: Site, size: u64) { s.agent.crew.with(|mut h: Hands| { h.busy -= 1; h.given -= size }) }
+fn Site.finish_job(s: Site, quick: bool, size: u64) {
+    s.agent.crew.with(|mut all: Crews| {
+        let k: u64 = crew_at(quick)
+        all.both[k].busy -= 1
+        all.both[k].given -= size
+    })
+}
+
+/// Whether a call is being carried out, or waits for that.
+fn Site.is_busy(s: Site) -> bool { s.agent.crew.with(|mut all: Crews| -> bool { all.both[0].busy + all.both[1].busy > 0 }) }
 
 /// What there is to tell of `t` now.
 fn Site.next_word(s: Site, mut t: Talk) -> Say needs { std.sys.Clock } {
@@ -209,7 +242,7 @@ fn Site.next_word(s: Site, mut t: Talk) -> Say needs { std.sys.Clock } {
             }
         }
         // Once all are over there is nothing left to hear.
-        let over: bool = tasks.len() > 0 && !tasks.any(|x: (str, Option<mcp.Stage>)| -> bool { x.1 == .Some(.Working) && a.tasks.with(|mut y: mcp.Tasks| -> bool { y.get(x.0) is .Some(_) }) })
+        let over: bool = !tasks.any(|x: (str, Option<mcp.Stage>)| -> bool { x.1 == .Some(.Working) && a.tasks.with(|mut y: mcp.Tasks| -> bool { y.get(x.0) is .Some(_) }) })
         return if over { .End(a.offer.goodbye(t.m)) } else { .Quiet }
     }
     let .Some(x) = a.tasks.with(|mut y: mcp.Tasks| -> Option<mcp.Task> { y.get(t.call) }) else { return .End(mcp.refusal(t.m.id, mcp.failure(mcp.INTERNAL_ERROR, "the call is gone"))) }
@@ -256,27 +289,32 @@ fn Site.abandon(s: Site, mut d: Desk, t: Talk) needs { std.sys.Fs, std.sys.Net, 
 priv fn hire_hands(s: Site) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     scope {
         let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        while (try std.sync.Channel.recv(s.agent.hires)) is .Ok(_) { all.push_linear(fork { toil(s) }) }
+        while (try std.sync.Channel.recv(s.agent.hires)) is .Ok(k) { all.push_linear(fork { toil(s, k == crew_at(true)) }) }
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move all) { move t => t.join_ok() }
     }
 }
 
 /// Carries out one call after another.
-priv fn toil(s: Site) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
+priv fn toil(s: Site, quick: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let jobs: view std.sync.Channel<Job> = if quick { s.agent.quick } else { s.agent.jobs }
     let p: std.sys.Poller = std.sys.Poll.open() catch { _ => {
         // Out of files. Another thread takes the job, or without one nobody would.
-        let alone: bool = s.agent.crew.with(|mut h: Hands| -> bool { h.started -= 1; h.started == 0 })
-        while alone && s.agent.jobs.try_recv() is .Ok(j) {
+        let alone: bool = s.agent.crew.with(|mut all: Crews| -> bool {
+            let k: u64 = crew_at(quick)
+            all.both[k].started -= 1
+            all.both[k].started == 0
+        })
+        while alone && jobs.try_recv() is .Ok(j) {
             let now: u64 = wall_ms()
             s.agent.tasks.with(|mut t: mcp.Tasks| { t.end(j.id, .Failed, mcp.failure(mcp.INTERNAL_ERROR, "the server is out of files. Try again").json(), now) })
-            s.finish_job(j.given.len())
+            s.finish_job(quick, j.given.len())
         }
         return
     } }
     let d: Desk = open_desk(move p)
-    while (try std.sync.Channel.recv(s.agent.jobs)) is .Ok(j) {
+    while (try std.sync.Channel.recv(jobs)) is .Ok(j) {
         if s.is_wanted(j.id) { carry_out(mut d, s, j) }
-        s.finish_job(j.given.len())
+        s.finish_job(quick, j.given.len())
     }
     close_desk(move d)
 }
@@ -290,8 +328,8 @@ priv fn carry_out(mut d: Desk, s: Site, j: Job) needs { std.sys.Fs, std.sys.Net,
     let got: Result<str, Fault> = try use_offered(mut d, s, j)
     let now: u64 = wall_ms()
     let (stage, result): (mcp.Stage, str) = match got {
-        .Ok(json) => (.Completed, if j.plain { json.clone() } else { "{${mcp.Outcome.Done(json.clone()).members()}}" }),
-        .Err(f) => if j.plain { (.Failed, mcp.failure(if f.status == 404 { mcp.INVALID_PARAMS } else { mcp.INTERNAL_ERROR }, f.message).json()) } else { (.Completed, "{${mcp.Outcome.Failed(told_text(f)).members()}}") },
+        .Ok(json) => (.Completed, if j.uri.len() > 0 { json.clone() } else { "{${mcp.Outcome.Done(json.clone()).members()}}" }),
+        .Err(f) => if j.uri.len() > 0 { (.Failed, mcp.Failure { data: "{\"uri\":${mcp.quoted(j.uri)}}", ..mcp.failure(if f.status is 400 | 404 { mcp.INVALID_PARAMS } else { mcp.INTERNAL_ERROR }, f.message) }.json()) } else { (.Completed, "{${mcp.Outcome.Failed(told_text(f)).members()}}") },
     }
     if std.mem.replace<Option<otlp.Place>>(mut d.place, .None) is .Some(at) {
         let log: trace.Recording = d.trace.stop()

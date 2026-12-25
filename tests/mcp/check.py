@@ -112,6 +112,10 @@ def stdio(folder, books):
     for what, name, a in [("a property that isn't there", "query", dict(sql="SELECT 1", limit=3)), ("a number as a schema", "list_tables", dict(schema=5)), ("no text", "create_notebook", dict(notebook="x.sql", cells=[{"kind": "sql"}])),
                           ("no list of cells", "run_notebook", dict(notebook="x.sql", cells=None)), ("too many rows", "query", dict(sql="SELECT 1", max_rows=10_001))]:
         r = c.tool(name, **a); check("refused: " + what, r.get("isError"), r)
+    for uri in ("iceblood://table/%20", "iceblood://table/no_such_table", "iceblood://table/%ZZ", "iceblood://notebook/no.sql", "iceblood://notebook/..%2Fx.sql", "nothing://x"):
+        e = c.call("resources/read", {"uri": uri}).get("error", {}); check("no resource " + uri, e.get("code") == -32602 and e.get("data", {}).get("uri") == uri, e)
+    r = c.tool("explain", sql="ANALYZE SELECT 1"); check("explain runs nothing unless told to", r.get("isError"), r)
+    r = c.tool("create_notebook", notebook="/".join("abcdefghij") + ".sql", cells=[]); check("too many directories", r.get("isError"), r)
     r = data(use("query", sql="SELECT id FROM orders LIMIT 100")); check("100 rows by default", r["row_count"] == 50 and not r["truncated"], r)
     r = data(use("query", sql="SELECT repeat('x', 3000) AS s FROM orders")); check("long texts and results are cut", r["truncated"] and len(json.dumps(r)) < 80_000 and len(r["rows"][0][0]) < 2100, r)
     r = data(use("list_tables")); check("tables", r["tables"] == ["orders"], r)
@@ -119,7 +123,7 @@ def stdio(folder, books):
     r = data(use("explain", sql="SELECT * FROM orders WHERE id > 3")); check("plan", "scan" in r["plan"], r)
     r = data(use("explain", sql="SELECT * FROM orders WHERE id > 3", analyze=True)); check("analyzed plan", "orders" in r["plan"] and "rows" in r["plan"], r)
     for name, a, want in [("query", {"sql": "SELECT\n x FROM orders"}, "line 2"), ("explain", {"sql": "SELECT x FROM orders"}, "line 1, column 8"), ("query", {"sql": "DROP TABLE orders"}, "execute"),
-                          ("explain", {"sql": "DROP TABLE orders", "analyze": True}, "changes"), ("explain", {"sql": "ANALYZE DROP TABLE orders"}, "changes"), ("query", {"sql": "EXPLAIN ANALYZE DROP TABLE orders"}, "execute"), ("query", {"sql": "WITH a AS (SELECT 1 AS id, 2 AS region, 3 AS total) INSERT INTO orders SELECT * FROM a"}, "execute"), ("query", {"sql": "SELECT 1", "max_rows": 0}, "max_rows"), ("query", {}, "sql is missing"),
+                          ("explain", {"sql": "DROP TABLE orders", "analyze": True}, "changes"), ("explain", {"sql": "ANALYZE DROP TABLE orders"}, "leave ANALYZE out"), ("explain", {"sql": "ANALYZE DROP TABLE orders", "analyze": True}, ""), ("query", {"sql": "EXPLAIN ANALYZE DROP TABLE orders"}, "execute"), ("query", {"sql": "WITH a AS (SELECT 1 AS id, 2 AS region, 3 AS total) INSERT INTO orders SELECT * FROM a"}, "execute"), ("query", {"sql": "SELECT 1", "max_rows": 0}, "max_rows"), ("query", {}, "sql is missing"),
                           ("describe_table", {"table": "nope"}, "42P01"), ("query", {"sql": "SELECT 1; SELECT 2"}, ""), ("query", {"sql": "SELECT * FROM '/etc/passwd.csv'"}, "")]:
         r = use(name, **a); check(f"refused: {name} {a}", r.get("isError") and want in said(r), r)
 
@@ -183,6 +187,16 @@ def stdio(folder, books):
     c.close()
 
 
+def reading(folder, books):
+    """Without --allow-writes a notebook's cells change nothing, and what ran before a bad one is there."""
+    c = Stdio("--folder", folder, "--notebooks", books)
+    c.tool("create_notebook", notebook="mixed.sql", cells=[{"text": "SELECT 1 AS a"}, {"text": "CREATE TABLE sneaky AS SELECT 1 AS a"}, {"text": "SELECT 3 AS a"}])
+    r = data(c.tool("run_notebook", notebook="mixed.sql"))
+    check("a run stops at a cell that would write", len(r["cells"]) == 2 and r["cells"][0]["rows"] == [[1]] and "only reads" in r["cells"][1]["error"] and not r["complete"], r)
+    check("and it wrote nothing", c.tool("query", sql="SELECT * FROM sneaky").get("isError"))
+    c.close()
+
+
 def crowded(folder, books):
     """What doesn't fit waits no longer than it may, and does nothing once it was refused."""
     c = Stdio("--folder", folder, "--notebooks", books, "--queries", "1", "--max-waiting", "1", "--wait-timeout", "3")
@@ -193,6 +207,9 @@ def crowded(folder, books):
     late = [c.wait(n, 10).get("result", {}) for n in two]
     took = time.time() - begun
     check("one of two waits, and neither for too long", sorted("--wait-timeout" in said(r) for r in late) == [False, True] and all(r.get("isError") for r in late) and 2 < took < 6, (late, took))
+    waits = c.begin("tools/call", described({"name": "query", "arguments": {"sql": "SELECT 1"}}))
+    begun = time.time(); r = c.tool("list_notebooks"); check("quick tools don't wait for statements", not r.get("isError") and time.time() - begun < 1, r)
+    c.wait(waits, 10)
     many = [c.begin("tools/call", described({"name": "create_notebook", "arguments": {"notebook": f"crowd{i}.sql", "cells": []}})) for i in range(200)]
     got = [c.wait(n) for n in many]
     refused = [i for i, r in enumerate(got) if "error" in r]
@@ -243,6 +260,26 @@ def http_part(folder):
         st, r, _ = post("tools/call", {"name": "query", "arguments": {"sql": LONG}}, True); r = r.get("result", r); check("a task over HTTP", r.get("resultType") == "task", r)
         st, r, _ = post("tasks/cancel", {"taskId": r.get("taskId")}, True); check("cancelled over HTTP", st == 200, r)
 
+        def listen(ids, accept="application/json, text/event-stream"):
+            begun = time.time()
+            st, r, events = post("subscriptions/listen", {"notifications": {"taskIds": ids} if ids is not None else {}}, True, Accept=accept)
+            return st, r, len(events), time.time() - begun
+        st, r, _, took = listen([], "application/json"); check("listening takes events", st == 406 and took < 2, (st, r))
+        for what, ids in [("no tasks", []), ("tasks that aren't there", ["x", "y"]), ("nothing", None)]:
+            st, r, n, took = listen(ids); check("listening to " + what + " ends", st == 200 and n == 2 and took < 2, (st, r, n, took))
+        st, r, _, _ = listen(["x"] * 300); check("too many tasks to listen to", r.get("error", {}).get("code") == -32602, (st, r))
+        st, r, _ = post("tools/call", {"name": "query", "arguments": {"sql": LONG}}, True); task = r["result"]["taskId"]
+        threading.Timer(1, lambda: post("tasks/cancel", {"taskId": task}, True)).start()
+        st, r, n, took = listen([task] * 50); check("a task that is named often is told of once", st == 200 and n == 4 and took < 5, (st, r, n, took))
+        st, r, _ = post("tasks/update", {"taskId": task, "inputResponses": {"none": {}}}, True); check("answers that nobody asked for are ignored", st == 200 and "result" in r, r)
+        st, r, _ = post("tasks/update", {"taskId": "x", "inputResponses": {}}, True); check("but not for a task that isn't there", r["error"]["code"] == -32602, r)
+        for name in ("Host", "Mcp-Method", "Mcp-Name", "MCP-Protocol-Version", "Authorization"):
+            h = {"Host": f"127.0.0.1:{port}", "Authorization": "Bearer sesame", "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": NOW, "Mcp-Method": "tools/call", "Mcp-Name": "query"}
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": described(q)})
+            with socket.create_connection(("127.0.0.1", port), 10) as x:
+                x.sendall(("POST /mcp HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in [(name, h[name]), *h.items()]) + f"Content-Length: {len(body)}\r\n\r\n{body}").encode())
+                check(f"two {name} headers", x.recv(99).startswith(b"HTTP/1.1 400"))
+
         # A client that leaves gives its place back.
         c = http.client.HTTPConnection("127.0.0.1", port)
         c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": described({"name": "query", "arguments": {"sql": LONG}}, progressToken=1)}),
@@ -278,6 +315,6 @@ def without_token(folder):
 with tempfile.TemporaryDirectory() as d:
     folder, books = os.path.join(d, "tables"), os.path.join(d, "books")
     os.mkdir(folder); os.mkdir(books)
-    stdio(folder, books); together(folder, books); crowded(folder, books); http_part(folder); without_token(folder)
+    stdio(folder, books); together(folder, books); reading(folder, books); crowded(folder, books); http_part(folder); without_token(folder)
 print(f"{failed} wrong" if failed else "all right")
 sys.exit(1 if failed else 0)
