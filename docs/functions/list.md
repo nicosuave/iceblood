@@ -541,7 +541,7 @@ SELECT unnest([[1, 2], [3]], recursive := true) AS x;
 
 ## Vectors
 
-Distances and similarities of two vectors of numbers, computed and returned as `DOUBLE`. They fail if the lengths differ or an element is `NULL`. The `array_` and `list_` names do the same. See [vector search](../search.md#vector-search) for nearest-neighbor queries and the operators `<->` and `<=>`.
+Distances and similarities of two vectors of numbers, computed as `DOUBLE`. They fail if the lengths differ or an element is `NULL`. The `array_` and `list_` names do the same. See [vector search](../search.md#vector-search) for nearest-neighbor queries and the operators `<->` and `<=>`.
 
 | Function | Returns | Description | Example |
 |---|---|---|---|
