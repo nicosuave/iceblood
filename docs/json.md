@@ -38,7 +38,7 @@ By default, iceblood inspects the beginning of the file to detect whether it is 
 | `dateformat`, `timestampformat` | Explicit `strptime` format strings for parsing dates and timestamps |
 | `convert_strings_to_integers` | Allow numeric strings like `"12"` to be inferred/parsed as `BIGINT` |
 | `case_insensitive_keys` | Match JSON object keys case-insensitively |
-| `filename`, `hive_partitioning`, `hive_types`, `hive_types_autocast`, `union_by_name`, `allow_empty` | Same semantics as [`read_parquet`](parquet.md#read_parquet-options) |
+| `filename`, `hive_partitioning`, `hive_types`, `hive_types_autocast`, `union_by_name`, `allow_empty`, [`schema`](parquet.md#given-schemas) | Same semantics as [`read_parquet`](parquet.md#read_parquet-options) |
 
 ## Differences from DuckDB
 
