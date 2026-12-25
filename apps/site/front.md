@@ -18,7 +18,7 @@ iceblood keeps decompressed pages in memory between queries, which takes more me
 
 <!-- results of README.md -->
 
-Without its data cache, iceblood is about level with a ClickHouse server: slower on 19 of 43 queries, mostly aggregations with many groups. With the cache it is slower on 7, and 1.49x faster on the 24 queries for which the server takes at least 30 ms. Quixote is faster on 6 queries, DataFusion on 4 and blood_sql on 3.
+clickhouse-local starts a process for each query, which costs it about 20 ms on the shortest ones. On the 28 queries for which it takes at least 30 ms, iceblood is 1.63x faster with its data cache and about level without (1.08x). Without the cache it is slower than ClickHouse on 16 of 43 queries, mostly aggregations with many groups; with it, on 5. Quixote is then faster on 6, DataFusion on 4 and blood_sql on 3.
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 

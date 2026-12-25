@@ -44,7 +44,6 @@ Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9
 |---|---:|---:|---:|
 | **iceblood c9bea8d4** | **3.50 s** | | |
 | **iceblood c9bea8d4, no data cache** | **4.99 s** | | |
-| ClickHouse 26.12.2.9, server | 5.07 s | 1.58x | 1.15x |
 | ClickHouse 26.12.2.9, `clickhouse-local` | 5.37 s | 1.93x | 1.41x |
 | Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 1.83x | 1.33x |
 | blood_sql 0.1.0 (adf9c346) | 8.90 s | 2.26x | 1.65x |
@@ -53,9 +52,9 @@ Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9
 | DuckDB 2.0.1 | 10.76 s | 2.94x | 2.14x |
 | DataFusion 56.0.0 | 11.47 s | 2.44x | 1.78x |
 
-- **Without the data cache**, iceblood is about level with a ClickHouse server: slower on 19 of 43 queries, mostly aggregations with many groups, and 1.00x on the 24 queries for which the server takes at least 30 ms. It is slower than Quixote on 13, seven of them by 2 ms or less, than DataFusion on 6 and than blood_sql on 5.
-- **With the data cache**, it is slower than the ClickHouse server on 7 queries, than Quixote on 6, than DataFusion on 4 of the shortest, and than blood_sql on 3. On the 24 longer queries the speedup over the server is 1.49x.
-- **`clickhouse-local`** starts a process for each query, as in Quixote's suite, and takes about 20 ms for the shortest ones. The server runs all queries in one process, as iceblood does.
+- **Without the data cache**, iceblood is slower than ClickHouse on 16 of 43 queries, mostly aggregations with many groups. It is slower than Quixote on 13, seven of them by 2 ms or less, than DataFusion on 6 and than blood_sql on 5.
+- **With the data cache**, it is slower than ClickHouse on 5 queries, than Quixote on 6, than DataFusion on 4 of the shortest, and than blood_sql on 3.
+- **Short queries** raise the speedup over `clickhouse-local`, which starts a process for each query, as in Quixote's suite, and takes about 20 ms for the shortest ones. On the 28 queries for which it takes at least 30 ms, the speedup is 1.63x with the data cache; without it the two are about level (1.08x).
 - **Method**: as above. The files are the suite's Zstandard version, not ClickHouse's originals; totals differ by at most 2.5% between rounds. Quixote has no hand-written plans for ClickBench. See [per-query times and setup](docs/benchmarks/clickbench.md).
 
 ### Iceberg in R2: TPC-H SF10
