@@ -871,6 +871,15 @@ class Executor:
             self.solver.add(z3.Not(c))
         return r == z3.unsat
 
+    def model(self):
+        """Values that take this path. One that nothing takes ends here."""
+        r = self.ask()
+        if r == z3.unsat:
+            raise Fault('no values')
+        if r == z3.unknown:
+            raise Unknown('solver: ' + self.solver.reason_unknown())
+        return self.solver.model()
+
     def split(self, s, c, left, right):
         """Goes on where `c` holds and where it doesn't: `left` and `right` change a state before it goes on."""
         yes = self.feasible(c)
@@ -895,9 +904,7 @@ class Executor:
     def pin(self, s, v, n):
         """A constant that `v` is on this path, after going on elsewhere where it is another."""
         while not is_const(v):
-            if self.ask() != z3.sat:
-                raise Unknown('solver')
-            k = self.solver.model().eval(v, model_completion=True).as_long()
+            k = self.model().eval(v, model_completion=True).as_long()
             c = v == k
             if self.feasible(z3.Not(c)):
                 o = s.fork()
@@ -934,9 +941,7 @@ class Executor:
             return b, at
         b = next((self.block(s, x.as_long()) for x in a.children() if z3.is_bv_value(x) and x.as_long() >> 32 and x.as_long() < 1 << 62), None)
         if b is None:
-            if self.ask() != z3.sat:
-                raise Unknown('solver')
-            k = self.solver.model().eval(a, model_completion=True).as_long()
+            k = self.model().eval(a, model_completion=True).as_long()
             b = self.block(s, k)
             if b is None:
                 raise Fault(f'access at address {k:#x}')
