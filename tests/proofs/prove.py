@@ -30,7 +30,7 @@ ROOT = HERE.parent.parent
 THEOREM = re.compile(r'^pub fn (prove_\w+)\(([^)]*)\) -> bool', re.M)
 
 
-CHECK = re.compile(r'^pub fn (check_\w+)\(\) -> bool', re.M)
+CHECK = re.compile(r'^pub fn (check_\w+)\(\) -> bool\b', re.M)
 
 # Functions whose code a proof doesn't look into, but for those that establish what it uses instead, which are named here.
 # GROWING: a finite number of arguments, all of which a `check_` function goes through. The least and greatest argument, and the
@@ -52,6 +52,17 @@ ANY = {
 UNDONE = {('exec', 'mix'): ('prove_mix_undone', 64)}
 # EITHER: only decides how something is done, so that what follows must hold whatever it answers.
 EITHER = {('exec', 'tells_apart')}
+# Sizes that are smaller in the copy, so that few keys fill a table, make it grow and leave Z3 few places to tell apart.
+SMALLER = {
+    'exec': [
+        ('groups.blood', 'const LEAST_SLOTS: u64 = 16_384', 'const LEAST_SLOTS: u64 = 8'),
+        ('index.blood', 'bits_for(rows * 8) }, 16), 28)', 'bits_for(rows * 8) }, 3), 28)'),
+        ('run.blood', 'const FEW_ROWS: u64 = 16_384', 'const FEW_ROWS: u64 = 128'),
+        ('build.blood', 'const WIDE_BUILD: u64 = 65_536', 'const WIDE_BUILD: u64 = 4'),
+        ('vector.blood', 'const BATCH: u64 = 4096', 'const BATCH: u64 = 64'),
+        ('vector.blood', 'const WORDS: u64 = 64', 'const WORDS: u64 = 1'),
+    ],
+}
 OPAQUE = [*GROWING, *ORDERED, *ANY, *UNDONE, *EITHER]
 
 
@@ -104,11 +115,16 @@ def workspace(name, into):
             body = re.sub(r'\bffi: Ffi \{ symbols: \[', 'ffi: Ffi { symbols: ["prove_*", ', text[:end])
             text = body.rstrip().rstrip(',') + f'\n    entry: "{name}.main"\n' + ('' if 'ffi: Ffi' in body else '    ffi: Ffi { symbols: ["prove_*"] }\n') + '}\n'
         f.write_text(text)
+    for file, old, new in SMALLER.get(name, []):
+        f = into / 'pkg' / name / file
+        if f.read_text().count(old) != 1:
+            sys.exit(f'{name}/{file} has no single {old}')
+        f.write_text(f.read_text().replace(old, new))
     (into / 'workspace.blood').write_text('Workspace {\n    members: [' + ', '.join(f'"pkg/{n}"' for n in names) + f']\n    toolchain: "{toolchain()}"\n}}\n')
     text = (HERE / 'theorems' / f'{name}.blood').read_text()
     text = THEOREM.sub(lambda m: f'@export("{m[1]}")\n' + m[0], text)
     main = ['@overflow(wrap)', 'priv fn zz_number(s: str) -> i64 {', '    let n: i64 = 0', "    for c in std.bytes.of_str(s) { if c != '-' { n = n * 10 + (c - 48).to_i64() } }",
-            '    if s.len() > 0 && std.bytes.of_str(s)[0] == 45 { -n } else { n }', '}', '', 'pub fn main() -> u8 {', '    provide { std.sys.SystemEnv, std.sys.SystemStdio } {', '        let a: Vec<str> = std.os.args()',
+            '    if s.len() > 0 && std.bytes.of_str(s)[0] == 45 { -n } else { n }', '}', '', 'pub fn main() -> u8 {', '    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.MemFs, std.tasks.PoolTasks } {', '        let a: Vec<str> = std.os.args()',
             '        let x: Vec<i64> = []', '        for i in 1..a.len() { x.push(zz_number(a[i])) }',
             '        for _ in 0..32 { x.push(0) }', '        let name: str = if a.len() > 0 { a[0].clone() } else { "" }', '        let ok: bool = true']
     for t, ps in theorems(name).items():
@@ -168,7 +184,7 @@ def compile_ir(name, into):
     linked = subprocess.run(['llvm-link', '-S', *sorted((into / 'ir').glob('*.ll'))], capture_output=True, text=True)
     if linked.returncode:
         sys.exit(linked.stderr)
-    text = re.sub(r'^attributes #\d+ = .*$', lambda m: m[0].replace(' alwaysinline', ''), linked.stdout, flags=re.M)
+    text = re.sub(r'^attributes #\d+ = .*$', lambda m: re.sub(r'\{ *\}', '{ "none" }', m[0].replace(' alwaysinline', '')), linked.stdout, flags=re.M)
     for p, f in OPAQUE:
         text = re.sub(rf'^(define .*@"blood\${p}_{p}\.{f}\$[^#\n]*)(#\d+)', r'\1noinline \2', text, flags=re.M)
     text = re.sub(r'^(define .*@"blood\$std\.rt\.[^#\n]*)(#\d+)', r'\1noinline \2', text, flags=re.M)
