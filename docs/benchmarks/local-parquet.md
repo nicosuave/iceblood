@@ -6,15 +6,15 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 
 <!-- chart: bars of Total -->
 
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache | Peak memory |
-|---|---:|---:|---:|---:|
-| **iceblood** | **11.7 s** | | | 26.6 GB |
-| Quixote, hand-written plans | 15.9 s | 1.36x | 0.93x | 2.0 GB |
-| **iceblood, no data cache** | **17.0 s** | | | 7.8 GB |
-| Quixote, SQL | 18.3 s | 1.56x | 1.08x | 3.4 GB |
-| Polars, hand-written plans | 23.1 s | 1.85x | 1.27x | 14.4 GB |
-| DuckDB 2.0.1, metadata cache | 25.7 s | 2.16x | 1.49x | 8.8 GB |
-| DuckDB 2.0.1 | 27.8 s | 2.31x | 1.59x | 7.5 GB |
+| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache | Data cache | Peak memory |
+|---|---:|---:|---:|---|---:|
+| **iceblood** | **11.7 s** | | | 25% of RAM | 26.6 GB |
+| Quixote, hand-written plans | 15.9 s | 1.36x | 0.93x | | 2.0 GB |
+| **iceblood, no data cache** | **17.0 s** | | | off | 7.8 GB |
+| Quixote, SQL | 18.3 s | 1.56x | 1.08x | | 3.4 GB |
+| Polars, hand-written plans | 23.1 s | 1.85x | 1.27x | | 14.4 GB |
+| DuckDB 2.0.1, metadata cache | 25.7 s | 2.16x | 1.49x | | 8.8 GB |
+| DuckDB 2.0.1 | 27.8 s | 2.31x | 1.59x | | 7.5 GB |
 
 - **Total** is the sum of the query times. **Speedup** is the geometric mean over the queries of the engine's time divided by iceblood's; below 1x iceblood is slower.
 - **Without the data cache, iceblood is slower than Quixote's hand-written plans**: by total, by geometric mean, and on 13 of 22 queries (Q1 to Q5, Q9 to Q11, Q13, Q16, Q18, Q21, Q22). Q21 (0.59 s) and Q18 (0.49 s) cost the most. Quixote's SQL is faster on Q1, Q3, Q4, Q5, Q8 and Q18, and Polars on Q2, Q11 and Q22.

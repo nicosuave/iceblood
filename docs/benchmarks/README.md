@@ -8,6 +8,7 @@ SQL text and go through its planner.
 | Report | Workload | Machine | iceblood |
 |---|---|---|---|
 | [TPC-H SF100 on local Parquet](local-parquet.md) | 22 queries, 600M lineitem rows, 23 GB of Parquet; Quixote, Polars, DuckDB | Apple M5 Pro, 18 threads, 64 GB | 1ffc6b3f, 2026-12-24 |
+| [ClickBench on local Parquet](clickbench.md) | 43 queries, 100M rows; ClickHouse, Quixote, DuckDB | Apple M5 Pro, 18 threads, 64 GB | 1ffc6b3f, 2026-12-24 |
 | [TPC-H SF10](tpch-sf10.md) | 22 queries on Iceberg tables in simulated S3; DuckDB, ClickHouse | 4 x86 cores, 16 GB | 9163e068, 2026-12-24 |
 | [TPC-DS SF10](tpcds-sf10.md) | 99 queries on Iceberg tables in simulated S3; DuckDB, ClickHouse | 4 x86 cores, 16 GB | 9163e068, 2026-12-24 |
 | [File layouts](tpch-sf10-layouts.md) | TPC-H SF10 with Snappy, dictionary fallback and skewed keys; DuckDB, ClickHouse | 4 x86 cores, 16 GB | ed2da3db, 2026-12-24 |
