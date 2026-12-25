@@ -51,6 +51,119 @@ priv fn packed_size(l: Leaf, bytes: [u8], codec: Codec, mut sc: Scratch) -> u64 
     sc.packed.len()
 }
 
+/// Cache key for a column chunk's encoding/codec choice across row groups.
+/// Includes a cheap O(1) sampled data-shape fingerprint so distribution shifts re-evaluate.
+@derive(Copy, Eq)
+priv struct ChoiceKey {
+    priv id: i32,
+    priv role: Role,
+    priv phys: Phys,
+    priv codec: Codec,
+    priv deltas: bool,
+    priv has_dict: bool,
+    priv profile: u32,
+}
+
+@derive(Copy)
+priv struct CachedChoice {
+    priv key: ChoiceKey,
+    priv coding: Coding,
+    priv codec: Codec,
+}
+
+priv const CHOICE_CACHE_MIN_ROWS: u64 = 1_024
+priv const CHOICE_CACHE_MAX: u64 = 256
+priv const PROFILE_SAMPLES: u64 = 64
+
+/// Coarse compressibility/delta fingerprint computed from 64 evenly-spaced values (~100 ns).
+@overflow(wrap)
+priv fn shape_profile(l: Leaf, e: Entries, words: parquet.StrTable, dict: Option<Dict>) -> u32 {
+    let n: u64 = e.vals.len()
+    if n < 2 { return 0 }
+    let dict_bucket: u32 = if dict is .Some(d) {
+        let m: u64 = d.values.len()
+        if m <= 16 { 1u32 } else if m <= 256 { 2u32 } else if m <= 4_096 { 3u32 } else { 4u32 }
+    } else { 0u32 }
+    let step: u64 = std.num.max(1u64, (n - 1) / PROFILE_SAMPLES)
+    let base: u32 = match l.phys {
+        .I32 | .I64 => {
+            let max_delta_bits: u64 = 0
+            let mag_or: u64 = 0
+            let i: u64 = 0
+            let k: u64 = 0
+            while i + 1 < n && k < PROFILE_SAMPLES {
+                let a: i64 = e.vals[i]
+                let b: i64 = e.vals[i + 1]
+                let d: i64 = b - a
+                let zz: u64 = ((d << 1) ^ (d >> 63)).to_u64()
+                let db: u64 = if zz == 0 { 0 } else { 64 - std.u64.leading_zeros(zz) }
+                if db > max_delta_bits { max_delta_bits = db }
+                mag_or |= (a ^ (a >> 63)).to_u64()
+                i += step
+                k += 1
+            }
+            let mb: u64 = if mag_or == 0 { 0 } else { 64 - std.u64.leading_zeros(mag_or) }
+            let dc: u32 = if max_delta_bits <= 8 { 0 } else if max_delta_bits <= 20 { 1 } else if max_delta_bits <= 40 { 2 } else { 3 }
+            let mc: u32 = if mb <= 16 { 0 } else if mb <= 32 { 1 } else if mb <= 48 { 2 } else { 3 }
+            (dc << 2) | mc
+        }
+        .F32 | .F64 => {
+            let seen: [u64; 4] = [0u64; 4]
+            let i: u64 = 0
+            let k: u64 = 0
+            while i < n && k < PROFILE_SAMPLES {
+                let bits: u64 = e.vals[i].to_u64()
+                for b in 0..8u64 {
+                    let byte: u64 = (bits >> (b * 8)) & 255
+                    seen[byte >> 6] = seen[byte >> 6] | (1u64 << (byte & 63))
+                }
+                i += step
+                k += 1
+            }
+            let uniq: u64 = std.u64.popcount(seen[0]) + std.u64.popcount(seen[1]) + std.u64.popcount(seen[2]) + std.u64.popcount(seen[3])
+            if uniq <= 32 { 0 } else if uniq <= 128 { 1 } else if uniq <= 224 { 2 } else { 3 }
+        }
+        .Bytes | .Fixed(_) => {
+            if l.phys is .Fixed(_) && l.typ is .Decimal { .. } {
+                let mag_or: u64 = 0
+                let i: u64 = 0
+                let k: u64 = 0
+                while i < n && k < PROFILE_SAMPLES {
+                    let a: i64 = e.vals[i]
+                    mag_or |= (a ^ (a >> 63)).to_u64()
+                    i += step
+                    k += 1
+                }
+                let mb: u64 = if mag_or == 0 { 0 } else { 64 - std.u64.leading_zeros(mag_or) }
+                if mb <= 16 { 0 } else if mb <= 32 { 1 } else if mb <= 48 { 2 } else { 3 }
+            } else {
+                let seen: [u64; 4] = [0u64; 4]
+                let len_sum: u64 = 0
+                let i: u64 = 0
+                let k: u64 = 0
+                while i < n && k < PROFILE_SAMPLES {
+                    let w: [u8] = words.at(e.vals[i].to_u64())
+                    len_sum += w.len()
+                    let take: u64 = std.num.min(w.len(), 8u64)
+                    for b in 0..take {
+                        let byte: u64 = w[b].to_u64()
+                        seen[byte >> 6] = seen[byte >> 6] | (1u64 << (byte & 63))
+                    }
+                    i += step
+                    k += 1
+                }
+                let uniq: u64 = std.u64.popcount(seen[0]) + std.u64.popcount(seen[1]) + std.u64.popcount(seen[2]) + std.u64.popcount(seen[3])
+                let avg: u64 = if k > 0 { len_sum / k } else { 0 }
+                let uc: u32 = if uniq <= 32 { 0 } else if uniq <= 96 { 1 } else if uniq <= 192 { 2 } else { 3 }
+                let lc: u32 = if avg <= 8 { 0 } else if avg <= 32 { 1 } else if avg <= 128 { 2 } else { 3 }
+                (uc << 2) | lc
+            }
+        }
+        .Bool => 0,
+    }
+    (dict_bucket << 8) | base
+}
+
 /// Picks a chunk's encoding and codec. `dict` is its dictionary, where one makes it smaller than plain.
 @overflow(wrap)
 priv fn choose(l: Leaf, e: Entries, words: parquet.StrTable, dict: Option<Dict>, opt: Options, mut sc: Scratch) -> (Coding, Codec) fails { WriteError } {
@@ -65,6 +178,25 @@ priv fn choose(l: Leaf, e: Entries, words: parquet.StrTable, dict: Option<Dict>,
         if l.phys == .Bytes { tried.push(.Lengths) }
     }
     if tried.len() == 1 && opt.codec != .Auto { return (coded, whole) }
+    let cacheable: bool = n >= CHOICE_CACHE_MIN_ROWS && e.high.len() == 0
+    let key = ChoiceKey {
+        id: l.id,
+        role: l.role,
+        phys: l.phys,
+        codec: opt.codec,
+        deltas: opt.deltas,
+        has_dict: dict is .Some(_),
+        profile: if cacheable { shape_profile(l, e, words, dict) } else { 0 },
+    }
+    if cacheable {
+        for entry in sc.choices {
+            if entry.key == key {
+                sc.choice_hits += 1
+                return (entry.coding, entry.codec)
+            }
+        }
+        sc.choice_misses += 1
+    }
     let parts: Vec<(u64, u64)> = stretches(n)
     let seen: u64 = 0
     for p in parts { seen += p.1 - p.0 }
@@ -90,6 +222,18 @@ priv fn choose(l: Leaf, e: Entries, words: parquet.StrTable, dict: Option<Dict>,
         if c + extra < least {
             least = c + extra
             best = (t, codec)
+        }
+    }
+    if cacheable {
+        let updated: bool = for i in 0..sc.choices.len() {
+            let k: ChoiceKey = sc.choices[i].key
+            if k.id == key.id && k.role == key.role && k.phys == key.phys && k.codec == key.codec && k.deltas == key.deltas && k.has_dict == key.has_dict {
+                sc.choices[i] = CachedChoice { key: key, coding: best.0, codec: best.1 }
+                break true
+            }
+        } else { false }
+        if !updated && sc.choices.len() < CHOICE_CACHE_MAX {
+            sc.choices.push(CachedChoice { key: key, coding: best.0, codec: best.1 })
         }
     }
     best

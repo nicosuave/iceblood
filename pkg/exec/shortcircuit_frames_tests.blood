@@ -1,0 +1,462 @@
+/// Tests for expression short-circuiting, small-int bitmap IN, State.update sparse-null/unrolled kernels,
+/// van Herk rolling MIN/MAX, parallel cumulative prefix scans, slim FrameTree, and incremental distinct windows.
+namespace exec
+
+priv fn make_lane_from(n: u64, parts: [u64], peers: [u64]) -> Lane {
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    let part: Vec<u32> = Vec.filled<u32>(n, 0)
+    let part_end: Vec<u32> = Vec.filled<u32>(n, n.to_u32())
+    for k in 0..parts.len() {
+        let lo: u64 = parts[k]
+        let hi: u64 = if k + 1 < parts.len() { parts[k + 1] } else { n }
+        for i in lo..hi {
+            part[i] = lo.to_u32()
+            part_end[i] = hi.to_u32()
+        }
+    }
+    let peer: Vec<u32> = Vec.filled<u32>(n, 0)
+    let peer_end: Vec<u32> = Vec.filled<u32>(n, 0)
+    if peers.len() == 0 {
+        for i in 0..n {
+            peer[i] = i.to_u32()
+            peer_end[i] = (i + 1).to_u32()
+        }
+    } else {
+        for k in 0..peers.len() {
+            let lo: u64 = peers[k]
+            let hi: u64 = if k + 1 < peers.len() { peers[k + 1] } else { n }
+            for i in lo..hi {
+                peer[i] = lo.to_u32()
+                peer_end[i] = hi.to_u32()
+            }
+        }
+    }
+    Lane { order: move order, part: move part, part_end: move part_end, peer: move peer, peer_end: move peer_end }
+}
+
+// ---- 1. Short-circuiting & small-int bitmap IN ----
+
+test "compile-time short-circuiting skips fallible CASE, COALESCE, AND, OR branches and avoids text dict copies" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(1)
+        let dict: parquet.StrTable = parquet.StrTable.new()
+        let ids: Vec<i64> = [dict.intern("alpha").to_i64(), dict.intern("beta").to_i64(), dict.intern("gamma").to_i64()]
+        let d: u64 = cx.add_dict(move dict)
+        let c_int: Col = Col { typ: .Int, vals: [10, 0, -5], high: [], nulls: false, valid: [], dict: 0 }
+        let c_str: Col = Col { typ: .Text, vals: move ids, high: [], nulls: false, valid: [], dict: d }
+        let tbl: u64 = cx.add(Rows { n: 3, cols: [move c_int, move c_str] }, [1, 2])
+
+        let div_zero: Ex = Ex { op: .IntDiv, typ: .Int, args: [Ex.int(1), Ex.int(0)] }
+        let bad_cmp: Ex = Ex { op: .Eq, typ: .Bool, args: [div_zero.clone(), Ex.int(1)] }
+        let col0: Ex = Ex { op: .Col, typ: .Int, v: 1 }
+        let col1: Ex = Ex { op: .Col, typ: .Text, v: 2 }
+        let cond_pos: Ex = Ex { op: .Less, typ: .Bool, args: [Ex.int(0), move col0] }
+
+        // CASE WHEN false THEN 1/0 ELSE 42 END, WHEN NULL THEN 1/0 ELSE 42 END, WHEN true THEN 42 ELSE 1/0 END.
+        let e_case_false: Ex = Ex { op: .Case, typ: .Int, args: [Ex.truth(false), div_zero.clone(), Ex.int(42)] }
+        let e_case_null: Ex = Ex { op: .Case, typ: .Int, args: [Ex.null(.Bool), div_zero.clone(), Ex.int(42)] }
+        let e_case_true: Ex = Ex { op: .Case, typ: .Int, args: [Ex.truth(true), Ex.int(42), div_zero.clone()] }
+        // COALESCE(NULL, 42, 1/0).
+        let e_coal: Ex = Ex { op: .Coalesce, typ: .Int, args: [Ex.null(.Int), Ex.int(42), div_zero.clone()] }
+        // false AND (1/0 = 1) and true OR (1/0 = 1).
+        let e_and: Ex = Ex { op: .And, typ: .Bool, args: [Ex.truth(false), bad_cmp.clone()] }
+        let e_or: Ex = Ex { op: .Or, typ: .Bool, args: [Ex.truth(true), bad_cmp.clone()] }
+        // CASE WHEN col0 > 0 THEN col1 END (Mask) should not allocate a new dict or copy strings.
+        let e_mask_text: Ex = Ex { op: .Case, typ: .Text, args: [cond_pos.clone(), col1.clone()] }
+        // CASE WHEN col0 > 0 THEN col1 ELSE col1 END shares the same dictionary.
+        let e_same_text: Ex = Ex { op: .Case, typ: .Text, args: [cond_pos.clone(), col1.clone(), col1.clone()] }
+
+        let pipe: Pipeline = Pipeline {
+            source: .Table { table: tbl },
+            steps: [.Compute { items: [
+                (10, e_case_false), (11, e_case_null), (12, e_case_true), (13, e_coal),
+                (14, e_and), (15, e_or), (16, e_mask_text), (17, e_same_text),
+            ] }],
+            finish: .Collect { ids: [10, 11, 12, 13, 14, 15, 16, 17] },
+        }
+        let prog: Prog = compile(mut cx, pipe, 0, pipe.steps.len())?
+        // None of the short-circuited fallible 1/0 branches should appear in compiled instructions.
+        for ins in prog.ins { assert !(ins.op is .IntDiv(_)) }
+        // Neither e_mask_text nor e_same_text should have emitted a Text(.Copy) dictionary renumbering call.
+        for call in prog.calls { assert call.op != .Copy }
+
+        let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let tight: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let out: u64 = run_cut(mut cx, pipe, .None, Flags { halt: halt, tight: tight }, .None)?[0]
+        let rows: view Rows = cx.stores[cx.tables[out].store]
+        assert rows.n == 3
+        for i in 0..3u64 {
+            assert rows.cols[0].vals[i] == 42
+            assert rows.cols[1].vals[i] == 42
+            assert rows.cols[2].vals[i] == 42
+            assert rows.cols[3].vals[i] == 42
+            assert rows.cols[4].vals[i] == 0 && rows.cols[4].has(i)
+            assert rows.cols[5].vals[i] == 1 && rows.cols[5].has(i)
+            assert rows.cols[6].has(i) == (i == 0)
+            assert rows.cols[7].has(i)
+        }
+        assert cx.dicts[rows.cols[6].dict].at(rows.cols[6].vals[0].to_u64()) == std.bytes.of_str("alpha")
+    }
+}
+
+test "runtime Reg short-circuiting in choose, also, and where_true hides unused branch errors" {
+    let n: u64 = 128
+    let c_false: Reg = Reg.splat(.Some(0))
+    let c_true: Reg = Reg.splat(.Some(1))
+    let good: Reg = Reg.splat(.Some(7))
+    let bad: Reg = Reg.splat(.Some(9))
+    bad.fail_as(10, .Zero)
+
+    // choose with all-false condition keeps r untouched and ignores bad.
+    let r: Reg = Reg.splat(.Some(5))
+    r.choose(c_false, bad, n)
+    assert !r.bad
+    for i in 0..n { assert r.vals[i] == 5 }
+
+    // choose with all-true condition replaces r (even clearing prior errors in r).
+    let r2: Reg = Reg.splat(.Some(5))
+    r2.fail_as(3, .Zero)
+    r2.choose(c_true, good, n)
+    assert !r2.bad
+    for i in 0..n { assert r2.vals[i] == 7 }
+
+    // also(AND) with all-false r short-circuits and hides bad.
+    let r3: Reg = Reg.splat(.Some(0))
+    r3.also(bad, false, n)
+    assert !r3.bad && !r3.nulls
+    for i in 0..n { assert r3.vals[i] == 0 }
+
+    // also(OR) with all-true r short-circuits and hides bad.
+    let r4: Reg = Reg.splat(.Some(1))
+    r4.also(bad, true, n)
+    assert !r4.bad && !r4.nulls
+    for i in 0..n { assert r4.vals[i] == 1 }
+
+    // where_true with all-false mask sets all nulls and hides bad.
+    let r5: Reg = Reg.new()
+    r5.where_true(bad, c_false, n)
+    assert !r5.bad && r5.nulls
+    for i in 0..n { assert !bit(r5.valid, i) && r5.vals[i] == 0 }
+
+    // where_true with all-true mask copies good directly without setting nulls.
+    let r6: Reg = Reg.new()
+    r6.where_true(good, c_true, n)
+    assert !r6.bad && !r6.nulls
+    for i in 0..n { assert r6.vals[i] == 7 }
+}
+
+test "small-int bitmap IN matches binary search with exact SQL 3VL NULL and out-of-range semantics" {
+    for unknown in [false, true] {
+        // Dense set spanning negative and positive values within 4096.
+        let vals: Vec<i64> = []
+        for k in 0..40i64 { vals.push(-1000 + k * 73) }
+        vals.sort()
+        let s_bm = IntSet { vals: vals.clone(), large: [], unknown: unknown }
+        s_bm.build_bitmap()
+        assert s_bm.has_bitmap()
+        let s_plain = IntSet { vals: vals.clone(), large: [], unknown: unknown }
+        assert !s_plain.has_bitmap()
+
+        // Test probe values: hits, misses, boundary +/- 1, i64.MIN, i64.MAX, and NULLs.
+        let probes: Vec<i64> = [
+            std.i64.MIN, -1001, -1000, -999, -1000 + 73, 0, -1000 + 39 * 73, -1000 + 39 * 73 + 1, std.i64.MAX, 42, -1000 + 10 * 73,
+        ]
+        let a: Reg = Reg.new()
+        let n: u64 = probes.len() + 2
+        for i in 0..probes.len() { a.vals[i] = probes[i] }
+        a.set_null(probes.len())
+        a.set_null(probes.len() + 1)
+
+        let out_bm: Reg = Reg.new()
+        let out_ref: Reg = Reg.new()
+        out_bm.in_set_bitmap(a, s_bm, n)
+        out_ref.in_set(a, s_plain, n)
+        assert out_bm.nulls == out_ref.nulls
+        for i in 0..n {
+            let vb: bool = !out_bm.nulls || bit(out_bm.valid, i)
+            let vr: bool = !out_ref.nulls || bit(out_ref.valid, i)
+            assert vb == vr
+            assert out_bm.vals[i] == out_ref.vals[i]
+        }
+    }
+
+    // Extreme low anchor near i64.MIN works without signed overflow.
+    let low_vals: Vec<i64> = [std.i64.MIN + k * 5 for k in 0..20i64]
+    let s_low = IntSet { vals: move low_vals, large: [], unknown: false }
+    s_low.build_bitmap()
+    assert s_low.has_bitmap()
+    let a_low: Reg = Reg.new()
+    a_low.vals[0] = std.i64.MIN
+    a_low.vals[1] = std.i64.MIN + 25
+    a_low.vals[2] = std.i64.MIN + 26
+    a_low.vals[3] = std.i64.MAX
+    a_low.vals[4] = 0
+    let out_low: Reg = Reg.new()
+    out_low.in_set_bitmap(a_low, s_low, 5)
+    assert out_low.vals[0] == 1 && out_low.vals[1] == 1 && out_low.vals[2] == 0 && out_low.vals[3] == 0 && out_low.vals[4] == 0
+
+    // Wide span > 4096 does not allocate a bitmap.
+    let wide_vals: Vec<i64> = [k * 1000 for k in 0..15i64]
+    let s_wide = IntSet { vals: move wide_vals, large: [], unknown: false }
+    s_wide.build_bitmap()
+    assert !s_wide.has_bitmap()
+}
+
+// ---- 2. State.update sparse-null & 4-way unrolled kernels ----
+
+test "SumReal, Min, Max, and count_valid handle sparse nulls, dense nulls, NaNs, and empty groups" {
+    let rng: std.rand.Rng = std.rand.seeded(42)
+    for groups in [1u64, 12u64, 96u64] {
+        for null_pct in [0u64, 5u64, 50u64, 90u64, 100u64] {
+            let n: u64 = 517
+            let r_real: Reg = Reg.new()
+            let r_int: Reg = Reg.new()
+            let gid: Vec<u32> = []
+            let exp_sum: Vec<f64> = Vec.filled<f64>(groups, 0.0)
+            let exp_cnt: Vec<i64> = Vec.filled<i64>(groups, 0)
+            let exp_min_i: Vec<i64> = Vec.filled<i64>(groups, std.i64.MAX)
+            let exp_max_i: Vec<i64> = Vec.filled<i64>(groups, std.i64.MIN)
+            let exp_min_r: Vec<i64> = Vec.filled<i64>(groups, std.i64.MAX)
+            let exp_max_r: Vec<i64> = Vec.filled<i64>(groups, std.i64.MIN)
+            for i in 0..n {
+                // Leave the last group empty when groups > 1.
+                let g: u64 = if groups > 1 { rng.below(groups - 1) } else { 0 }
+                gid.push(g.to_u32())
+                let is_null: bool = null_pct == 100 || (null_pct > 0 && rng.below(100) < null_pct)
+                if is_null {
+                    r_real.set_null(i)
+                    r_int.set_null(i)
+                    continue
+                }
+                let iv: i64 = if i == 11 { std.i64.MIN } else if i == 13 { std.i64.MAX } else { rng.below(10_000).to_i64() - 5_000 }
+                let rv: f64 = if i == 17 && g == 0 { std.f64.NAN } else { (rng.below(2000).to_i64() - 1000).to_f64() * 0.25 }
+                let rb: i64 = unreal(rv)
+                r_int.vals[i] = iv
+                r_real.vals[i] = rb
+                exp_cnt[g] += 1
+                exp_sum[g] = exp_sum[g] + real(rb)
+                exp_min_i[g] = std.num.min(exp_min_i[g], iv)
+                exp_max_i[g] = std.num.max(exp_max_i[g], iv)
+                exp_min_r[g] = std.num.min(exp_min_r[g], order_bits(rb))
+                exp_max_r[g] = std.num.max(exp_max_r[g], order_bits(rb))
+            }
+            let before: Vec<i64> = Vec.filled<i64>(groups, 0)
+            let s_sum = State.new(StateSpec { kind: .SumReal, arg: 0, distinct: false, names: .None })
+            let s_min_i = State.new(StateSpec { kind: .MinInt, arg: 1, distinct: false, names: .None })
+            let s_max_i = State.new(StateSpec { kind: .MaxInt, arg: 1, distinct: false, names: .None })
+            let s_min_r = State.new(StateSpec { kind: .MinReal, arg: 0, distinct: false, names: .None })
+            let s_max_r = State.new(StateSpec { kind: .MaxReal, arg: 0, distinct: false, names: .None })
+            let s_cnt = State.new(StateSpec { kind: .Count, arg: 0, distinct: false, names: .None })
+            let regs: Vec<Reg> = [move r_real, move r_int]
+            s_sum.update(regs, gid, n, groups, before, [], [])
+            s_min_i.update(regs, gid, n, groups, before, [], [])
+            s_max_i.update(regs, gid, n, groups, before, [], [])
+            s_min_r.update(regs, gid, n, groups, before, [], [])
+            s_max_r.update(regs, gid, n, groups, before, [], [])
+            s_cnt.update(regs, gid, n, groups, before, [], [])
+            assert s_sum.a.len() == groups
+            assert s_min_i.a.len() == groups
+            for g in 0..groups {
+                if null_pct > 0 {
+                    assert s_sum.count[g] == exp_cnt[g]
+                    assert s_min_i.count[g] == exp_cnt[g]
+                    assert s_max_i.count[g] == exp_cnt[g]
+                    assert s_min_r.count[g] == exp_cnt[g]
+                    assert s_max_r.count[g] == exp_cnt[g]
+                    assert s_cnt.count[g] == exp_cnt[g]
+                }
+                if exp_cnt[g] > 0 {
+                    let got_sum: f64 = real(s_sum.a[g])
+                    if exp_sum[g] != exp_sum[g] { assert got_sum != got_sum } else { assert (got_sum - exp_sum[g]).abs() < 1e-6 }
+                    assert s_min_i.a[g] == exp_min_i[g]
+                    assert s_max_i.a[g] == exp_max_i[g]
+                    assert s_min_r.a[g] == exp_min_r[g]
+                    assert s_max_r.a[g] == exp_max_r[g]
+                }
+            }
+        }
+    }
+}
+
+// ---- 3. Window frame optimizations ----
+
+test "van Herk rolling MIN and MAX match brute force across nulls, NaNs, partitions, and worker cuts" {
+    let n: u64 = 500
+    let rng: std.rand.Rng = std.rand.seeded(19)
+    let lane: Lane = make_lane_from(n, [0, 3, 210, 211, 370], [])
+    for is_real in [false, true] {
+        let col: Col = Col.new(if is_real { .Double } else { .Int }, 0)
+        col.vals = Vec.filled<i64>(n, 0)
+        for i in 0..n {
+            if (i >= 40 && i < 60) || i % 11 == 0 {
+                col.put_null(i)
+            } else if is_real {
+                let d: f64 = if i == 100 { std.f64.NAN } else if i == 150 { -1.0 / 0.0 } else { (rng.below(1000).to_i64() - 500).to_f64() * 0.5 }
+                col.vals[i] = unreal(d)
+            } else {
+                col.vals[i] = if i == 77 { std.i64.MIN } else if i == 88 { std.i64.MAX } else { rng.below(500).to_i64() - 250 }
+            }
+        }
+        for kind in [AggKind.Min, AggKind.Max] {
+            for (a, b) in [(-4i64, 0i64), (-7i64, 7i64), (1i64, 5i64), (-10i64, -2i64)] {
+                let c = WindowCall { id: 0, kind: .Aggregate(kind), from: .Row(a), to: .Row(b), partition: [], order: [], args: [0] }
+                // Test both full range and mid-partition worker slices.
+                for (lo, hi) in [(0u64, n), (50u64, 250u64)] {
+                    let .Some(got) = van_herk_extrema(lane, c, kind, col, col.typ, lo, hi) else { assert false; return }
+                    for i in lo..hi {
+                        let (from, to) = frame(lane, c, ([], []), lo, i)
+                        let r = Running {}
+                        for k in from..to { r.add(col, col, lane.order[k].to_u64(), kind, []) }
+                        let exp: Option<Wide> = r.value(kind, col.typ)?
+                        if exp is .Some(v) {
+                            assert got.has(i - lo) && got.vals[i - lo] == v.lo.to_i64()
+                        } else {
+                            assert !got.has(i - lo)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "parallel_running_ints matches sequential running_ints on large single and multi partitions" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 70_000
+        let rng: std.rand.Rng = std.rand.seeded(99)
+        let col: Col = Col.new(.Int, 0)
+        col.vals = Vec.filled<i64>(n, 0)
+        for i in 0..n {
+            if i < 5 || i % 17 == 0 { col.put_null(i) } else { col.vals[i] = rng.below(1000).to_i64() - 500 }
+        }
+        let single: Lane = make_lane_from(n, [0], [])
+        let multi: Lane = make_lane_from(n, [0, 35_000], [0, 100, 35_000, 35_050, 69_990])
+
+        for kind in [AggKind.Count, AggKind.Sum, AggKind.Avg, AggKind.Min, AggKind.Max] {
+            let typ: Type = agg_type(kind, .Int)
+            // Single large partition, ROWS UNBOUNDED PRECEDING TO CURRENT ROW.
+            let c_row = WindowCall { id: 0, kind: .Aggregate(kind), from: .Start, to: .Row(0), partition: [], order: [], args: [0] }
+            let .Some(got) = parallel_running_ints(single, c_row, kind, col, true, typ, 4) else { assert false; return }
+            let .Some(exp) = running_ints(single, c_row, kind, col, true, typ, 0, n) else { assert false; return }
+            for i in 0..n {
+                assert got.has(i) == exp.has(i)
+                if got.has(i) { assert got.vals[i] == exp.vals[i] }
+            }
+            // Multi-partition with peers, RANGE UNBOUNDED PRECEDING TO CURRENT ROW.
+            let c_peer = WindowCall { id: 0, kind: .Aggregate(kind), from: .Start, to: .Peers, partition: [], order: [], args: [0] }
+            let .Some(got_p) = parallel_running_ints(multi, c_peer, kind, col, true, typ, 4) else { assert false; return }
+            let .Some(exp_p) = running_ints(multi, c_peer, kind, col, true, typ, 0, n) else { assert false; return }
+            for i in 0..n {
+                assert got_p.has(i) == exp_p.has(i)
+                if got_p.has(i) { assert got_p.vals[i] == exp_p.vals[i] }
+            }
+        }
+
+        // Floats must stay sequential (.None) to avoid rounding drift.
+        let fcol: Col = Col.new(.Double, 0)
+        fcol.vals = Vec.filled<i64>(n, unreal(1.25))
+        let c_sum = WindowCall { id: 0, kind: .Aggregate(.Sum), from: .Start, to: .Row(0), partition: [], order: [], args: [0] }
+        assert parallel_running_ints(single, c_sum, .Sum, fcol, true, .Double, 4) is .None
+
+        // Overflowing i64 sum returns .None so caller falls back to 128-bit Wide.
+        let big: Col = Col.new(.Int, 0)
+        big.vals = Vec.filled<i64>(n, std.i64.MAX / 4)
+        assert parallel_running_ints(single, c_sum, .Sum, big, true, .Int, 4) is .None
+    }
+}
+
+test "incremental distinct_aggregate matches naive rescan across sliding, holed, suffix, and sparse IDs" {
+    let n: u64 = 120
+    let rng: std.rand.Rng = std.rand.seeded(7)
+    let lane: Lane = make_lane_from(n, [0, 60], [0, 3, 7, 10, 60, 65, 70])
+    let col: Col = Col.new(.Int, 0)
+    col.vals = Vec.filled<i64>(n, 0)
+    let number: Col = Col.new(.Int, 0)
+    number.vals = Vec.filled<i64>(n, 0)
+    // Use sparse large IDs (> part_len * 4) to exercise the open-addressed RefCounts table too.
+    for i in 0..n {
+        let bucket: i64 = rng.below(9).to_i64()
+        if bucket == 0 {
+            col.put_null(i)
+            number.vals[i] = 1
+        } else {
+            col.vals[i] = bucket * 10
+            number.vals[i] = 10_000 + bucket * 137
+        }
+    }
+    let cases: Vec<(AggKind, FrameEdge, FrameEdge, Hole, bool)> = [
+        (.Count, .Row(-15), .Row(5), .Nothing, true),
+        (.Sum, .Row(-15), .Row(5), .Row, false),
+        (.Count, .Row(-15), .Row(5), .Group, false),
+        (.Avg, .Row(-15), .Row(5), .Ties, false),
+        (.Count, .Row(-10), .End, .Nothing, false),
+        (.BitXor, .Row(-12), .Row(4), .Nothing, false),
+        (.BitOr, .Row(-12), .Row(4), .Row, false),
+    ]
+    for (kind, f_edge, t_edge, hole, slides) in cases {
+        let c = WindowCall { id: 0, kind: .Aggregate(kind), from: f_edge, to: t_edge, hole: hole, distinct: true, partition: [], order: [], args: [0] }
+        let out: Col = Col.new(agg_type(kind, .Int), 0)
+        out.vals = Vec.filled<i64>(n, 0)
+        distinct_aggregate(lane, c, ([], []), kind, col, col, number, slides, [], 0, n, mut out)?
+        for i in 0..n {
+            let p: Parts = parts(lane, c, ([], []), 0, i)
+            let seen: Vec<i64> = []
+            let a = Running {}
+            for (from, to) in p.each() {
+                for k in from..to {
+                    let row: u64 = lane.order[k].to_u64()
+                    let id: i64 = number.vals[row]
+                    if seen.contains(id) { continue }
+                    seen.push(id)
+                    a.add(col, col, row, kind, [])
+                }
+            }
+            let exp: Option<Wide> = a.value(kind, .Int)?
+            if exp is .Some(v) {
+                assert out.has(i) && out.vals[i] == v.lo.to_i64()
+            } else {
+                assert !out.has(i)
+            }
+        }
+    }
+}
+
+test "slim FrameTree nodes match direct Running scan across associative aggregates" {
+    let n: u64 = 400
+    let rng: std.rand.Rng = std.rand.seeded(31)
+    let lane: Lane = make_lane_from(n, [0], [])
+    let icol: Col = Col.new(.Int, 0)
+    icol.vals = Vec.filled<i64>(n, 0)
+    let fcol: Col = Col.new(.Double, 0)
+    fcol.vals = Vec.filled<i64>(n, 0)
+    for i in 0..n {
+        if i % 13 == 0 {
+            icol.put_null(i)
+            fcol.put_null(i)
+        } else {
+            icol.vals[i] = rng.below(500).to_i64() + 1
+            fcol.vals[i] = unreal((rng.below(200).to_i64() + 1).to_f64() * 0.5)
+        }
+    }
+    for (kind, is_real) in [(AggKind.Min, false), (.Max, false), (.Min, true), (.Max, true), (.Sum, true), (.Count, false), (.BitAnd, false), (.BitOr, false), (.BitXor, false)] {
+        let col: view Col = if is_real { fcol } else { icol }
+        let tree: FrameTree = FrameTree.new(lane, col, col, kind, [], 0, n)
+        assert tree.slim.len() > 0 && tree.levels.len() == 0
+        for (from, to) in [(0u64, 400u64), (7u64, 319u64), (16u64, 272u64), (33u64, 95u64)] {
+            let got = Running {}
+            tree.take(lane, col, col, kind, [], from, to, mut got)
+            let exp = Running {}
+            for k in from..to { exp.add(col, col, k, kind, []) }
+            let gv: Option<Wide> = got.value(kind, col.typ)?
+            let ev: Option<Wide> = exp.value(kind, col.typ)?
+            assert (gv is .Some(_)) == (ev is .Some(_))
+            if gv is .Some(x) && ev is .Some(y) {
+                if is_real && kind == .Sum {
+                    assert (real(x.lo.to_i64()) - real(y.lo.to_i64())).abs() < 1e-6
+                } else {
+                    assert x == y
+                }
+            }
+        }
+    }
+}
