@@ -116,7 +116,7 @@ The binder resolves names and types and turns subqueries into joins; uncorrelate
 | Early aggregation | Groups the right side of a left join by the join key before joining | [early.blood](../pkg/engine/early.blood) |
 | Early arithmetic | Computes arithmetic over several columns of a join before an intermediate is stored, in place of the columns | [early_values.blood](../pkg/engine/early_values.blood) |
 | Aggregate fusion | Scalar aggregates over the same input run in one scan | [fuse.blood](../pkg/engine/fuse.blood), [sides_fused.blood](../pkg/engine/sides_fused.blood) |
-| Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood) |
+| Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood), [scanned_once.blood](../pkg/engine/scanned_once.blood), [built_once.blood](../pkg/engine/built_once.blood) |
 | Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
 | Unrolled lambdas | Lambdas over lists of a known length, up to 64 elements, become plain expressions, as do `array_to_string` of such lists and the lowest 64 bits of `UHUGEINT` products and sums | [unrolled.blood](../pkg/engine/unrolled.blood), [kinds.blood](../pkg/engine/kinds.blood) |
 | Late materialization in windows | Stacked windows run on the columns they read and a row position; results are attached to the wide rows by position. Rows over the memory limit are split once, by the partition keys that all windows share, and each piece runs all of them | [narrow_windows.blood](../pkg/engine/narrow_windows.blood) |
@@ -397,7 +397,7 @@ flowchart LR
 - **No code generation**: Expressions and pipelines are interpreted over vectors.
 - **No result cache**: Repeated queries reuse metadata, blocks, and pages, not results.
 - **HTTP/1.1 only**: Concurrency comes from connections, not HTTP/2 multiplexing.
-- **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) lists those that don't). The server holds complete results in memory.
+- **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) and [window_carries.blood](../pkg/exec/window_carries.blood) list those that don't). The server holds complete results in memory.
 - **No copy-on-write or equality-delete writes**: Row-level changes are always merge-on-read with positional deletes; the `write.delete.mode`, `write.update.mode`, and `write.merge.mode` table properties have no effect.
 - **WebAssembly**: The [browser build](webassembly.md) is single-threaded and read-only.
 
