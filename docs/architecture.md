@@ -1,6 +1,6 @@
 # Architecture
 
-iceblood is a single-node, vectorized SQL engine for Iceberg tables on object storage. It is written entirely in [Blood](https://github.com/anomalyco/blood): SQL parser, optimizer, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, cloud storage clients, and TLS, with no C, C++, or Rust dependencies.
+iceblood is a single-node, vectorized SQL engine for Iceberg tables on object storage. It is written entirely in [Blood](https://blood-lang.org): SQL parser, optimizer, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, cloud storage clients, and TLS, with no C, C++, or Rust dependencies.
 
 This page describes the design as implemented and links each mechanism to its source. For flags, counters, and tuning, see [Performance and tuning](performance.md); for the origin of each technique and the differences from other engines, see [Research](research.md).
 
@@ -479,6 +479,8 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 |---|---|
 | `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmark harness and synthetic Iceberg dataset generators |
 | `apps/s3sim`, `pkg/s3sim` | Local simulated S3 server for repeatable benchmarking |
+
+<!-- the site ends here -->
 
 ## Contributing and testing
 

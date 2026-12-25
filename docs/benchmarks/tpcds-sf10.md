@@ -8,6 +8,8 @@ Geometric mean time per query (lower is better), and the number of queries on wh
 
 Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
 
+<!-- chart: bars of Cold, Warm -->
+
 | Engine | Cold | Warm |
 |---|---:|---:|
 | **iceblood 9163e068** | **454 ms** | **138 ms** |
@@ -16,6 +18,8 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 The 93 queries that ClickHouse runs too:
 
 Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: bars of Cold, Warm -->
 
 | Engine | Cold | Warm |
 |---|---:|---:|
@@ -49,6 +53,8 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 ## Per-query results
 
 Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: queries of Cold ms, Warm ms -->
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|

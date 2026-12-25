@@ -54,6 +54,8 @@ Milliseconds, first run and warm.
 
 Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
 
+<!-- chart: queries -->
+
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 74 | 47 | 63 | 57 | 74 | 54 | 94 | 80 |
@@ -83,6 +85,8 @@ Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](method
 
 Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
 
+<!-- chart: queries -->
+
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 578 | 383 | 531 | 534 | 516 | 468 | 822 | 739 |
@@ -111,6 +115,8 @@ Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](method
 ### TPC-DS SF1
 
 Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
+
+<!-- chart: queries -->
 
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -217,6 +223,8 @@ Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](method
 ### TPC-DS SF10
 
 Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
+
+<!-- chart: queries -->
 
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

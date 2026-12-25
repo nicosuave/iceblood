@@ -1,6 +1,6 @@
 # <img src="assets/icon-128.png" alt="" width="44" align="top"> iceblood
 
-An analytical SQL query engine for Apache Iceberg tables on object storage, written from scratch in [Blood](https://github.com/anomalyco/blood).
+An analytical SQL query engine for Apache Iceberg tables on object storage, written in pure [Blood](https://blood-lang.org).
 
 The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, object storage clients, and TLS stack are all written in Blood with zero C, C++, or Rust dependencies.
 
@@ -56,6 +56,8 @@ Geometric mean time per query on 4 x86 cores (iceblood 9163e068, 2026-12-24; low
 
 Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-simulated-s3)
 
+<!-- chart: bars of TPC-H cold, TPC-H warm, TPC-DS cold, TPC-DS warm -->
+
 | Engine | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
 |---|---:|---:|---:|---:|
 | **iceblood 9163e068** | **961 ms** | **232 ms** | **446 ms** | **134 ms** |
@@ -88,7 +90,7 @@ Prebuilt binaries for Linux (x86-64), macOS (Apple Silicon), and Windows (x86-64
 
 ### Build from source
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19 (Linux requires Clang 16+), then build:
+Install [Blood](https://blood-lang.org) 0.0.19 (Linux requires Clang 16+), then build:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
