@@ -168,6 +168,8 @@ writes/writers_random.py 1
 writes/writers_random.py 2
 writes/constraints_random.py 1
 writes/constraints_random.py 2
+writes/generated_random.py 1
+writes/generated_random.py 2
 writes/turns_random.py 1 400
 writes/turns_random.py 5 400
 remote/dead_files.py --rows 300000
