@@ -35,6 +35,7 @@ sql-compare/wholes.py 1 150
 sql-compare/twins.py 1 150
 sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
+sql-compare/one_scan.py 1 150
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
 sql-compare/groups_fused.py 1 60
@@ -68,6 +69,7 @@ sql-compare/best_groups.py 1 100
 sql-compare/complete_groups.py 1 100
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
+sql-compare/shared_groups.py 1 12
 sql-compare/wide_order.py 1 40
 sql-compare/ordered_texts.py 1 25
 sql-compare/left_out.py 1 150
