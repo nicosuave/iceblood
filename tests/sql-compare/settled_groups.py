@@ -1,5 +1,5 @@
 # Differential test of HAVING over files whose row groups share few keys, so that workers drop groups before the merge
-# (exec/settled.blood), against DuckDB. BIN SEED N. Files are sorted, in blocks out of order, overlapping, listed twice, or without order,
+# (exec/complete.blood), against DuckDB. BIN SEED N. Files are sorted, in blocks out of order, overlapping, listed twice, or without order,
 # keys may be null, lie at the ends of their type, or go on in the next row group or file.
 import sys,random,subprocess,duckdb,csv,io,os,tempfile
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); C=R.choice
