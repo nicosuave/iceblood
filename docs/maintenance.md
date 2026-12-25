@@ -120,7 +120,7 @@ CALL system.register_table('sales.orders', 's3://bucket/orders/metadata/00012-1f
 CALL system.rewrite_table_path(table => 'sales.orders', source_prefix => 's3://old/orders', target_prefix => 's3://new/orders');
 ```
 
-- **`add_files`** makes existing Parquet files part of a table without copying them. Partitions come from Hive directories or footers, columns are matched by Iceberg field ID or name. Compaction replaces these files, but only deletes those under the table's location.
+- **`add_files`** makes existing Parquet files part of a table without copying them. Partitions come from Hive directories or footers, columns are matched by Iceberg field ID or name. For files without field IDs the table gets a name mapping (`schema.name-mapping.default`), which `ALTER TABLE` keeps in step with added and renamed columns. Where a table has one, a column that it leaves out reads as its default or `NULL` in such files. Compaction replaces these files, but only deletes those under the table's location.
 - **`register_table`** attaches an existing table to the catalog by its metadata file. It sets `gc.enabled = 'false'`, since the source may still refer to the same files; set it to `'true'` once the source is dropped.
 - **`rewrite_table_path`** prepares copying a table to another location: it writes metadata with the new paths and a `from,to` list of files, without modifying the source. Copy the files, then call `register_table`. `start_version` limits it to later changes, for incremental migration. Run `REINDEX` afterwards for search indexes.
 
