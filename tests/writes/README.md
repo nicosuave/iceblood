@@ -7,6 +7,8 @@
   `--catalog` puts the tables in the REST catalog that `ICEBERG_CATALOG_URI` names, and only PyIceberg reads them at
   the end. `--turns` makes each step a transaction of up to six statements, some of them rolled back, and looks for files that
   are left over. `--v2` leaves out version 3, for catalogs that can't take it.
+- `views_random.py ICEBLOOD SEED STEPS`: random `CREATE OR REPLACE VIEW`, views over views, comments on views and their columns, tables replaced
+  under them and `DROP SCHEMA .. CASCADE`, in the REST catalog that `ICEBERG_CATALOG_URI` names, against DuckDB.
 - `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
   changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
   the end. With `--catalog` the catalog needs a namespace `default`.
