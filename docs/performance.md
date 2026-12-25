@@ -298,6 +298,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
 | `kept-sides` | A limit over left joins also limits their left side |
+| `kept-values` | Medians, other quantiles, `max(x, n)` and `min(x, n)` by group take their values from the hash aggregation, which keeps them in memory, instead of from the sorted rows |
 | `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
 | `keys` | Finished inputs of a join filter the scans still to come by their keys |
 | `late-joins` | The first rows of an order are found before the joins that only add columns to them |
