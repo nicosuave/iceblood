@@ -80,6 +80,7 @@ sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
+sql-compare/dimensions.py 1 150
 sql-compare/turned.py 1 100
 sql-compare/best_groups.py 1 100
 sql-compare/complete_groups.py 1 100
