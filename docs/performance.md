@@ -317,7 +317,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `screen` | Filters that aren't ranges or sets are asked before other columns are fetched or decoded |
 | `semi` | Joins that only check for a match become semi joins |
 | `sets-apart` | Grouping sets with few keys in common are groupings of their own, if nearly every row has other keys in all of them together |
-| `share` | Scans that read the same rows run once, as do groupings and `IN` or `EXISTS` subqueries that are written out twice. Groupings of the same rows by other keys take them from one scan |
+| `share` | Scans that read the same rows run once, also where join keys would filter a second scan of a small table, as do groupings and `IN` or `EXISTS` subqueries that are written out twice. Groupings of the same rows by other keys take them from one scan |
 | `skip` | Files, row groups and pages that metadata shows to have no row that passes are skipped, and filters that it shows every row to pass aren't applied |
 | `some-groups` | Only as many groups as an unordered limit asks for are made |
 | `sort-elim` | Files that declare the order of an `ORDER BY`, and whose bounds don't overlap, are read in that order or backwards instead of sorted. The order of the rows is checked |

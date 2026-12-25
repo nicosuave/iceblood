@@ -21,7 +21,8 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `left_out.py BIN SEED N`: `<>` on whole numbers, dates and decimals, which the scan applies itself, beside ranges, sets and join keys. Makes its own file.
 - `twin_texts.py BIN SEED N`: `regexp_replace`, `MIN` and `MAX` over texts that often repeat one of the rows before or its host, some of them long, broken over lines or past ASCII. Makes its own file.
 - `text_looks.py BIN SEED N`: conditions over several text columns of which one drops nearly all rows, equality, `IN`, prefixes and ranges with texts of the table, counts of a column, and `length`, `strlen`, `=` and `<>` of texts without a dictionary. Makes its own file.
-- `collated_values.py BIN SEED N`: comparisons, lookups, orders, groups and joins of texts with a collation, alone and inside lists and structs. Makes its own file.
+- `patterns_by_row.py BIN SEED N`: `LIKE`, `ILIKE`, `GLOB` and `~ ANY(..)` with constants and with patterns and escape characters from columns.
+- `collated_values.py BIN SEED N [stored]`: comparisons, lookups, orders, groups and joins of texts with a collation, alone and inside lists and structs. Makes its own file.
 - `computed_prefixes.py BIN SEED N`: prefixes of computed texts and the place of a constant in them, in filters, groups and results; `speed` for `SEED` times five of them on `N` million rows.
 - `late_joins.py BIN SEED N`: top-N queries over joins that only add columns, with and without groupings, whose keys are unique, repeat, are null or lack a match, and whose sort keys tie often or never, against DuckDB. On a build of tiny.sh, or on a normal one with `SCALE=60`.
 - late_mk.py, late_cmp.py (`BIN SEED N`): top-N queries over joins and groups whose text is read last, with keys that are almost unique.
@@ -70,6 +71,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `quantile_digits.py BIN SEED N`: `quantile_cont`, `median` and `mad` over many equal values, by groups, over all rows and over windows, which must equal DuckDB's to the last bit.
 - `near_shares.py BIN SEED N`: `approx_quantile`, which is exact by group, against its definition written out in DuckDB.
 - `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.
+- `recursion.py BIN SEED N`: recursive queries of up to 150 small steps, over numbers, texts, nulls, joins and aggregates.
 - `joined_totals.py BIN SEED N`: rows with totals over their whole partitions, below filters, joins, unions and more windows, against DuckDB. Says for how many the totals were joined to a second scan.
 
 ## Large-data paths on small tables
@@ -90,6 +92,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `range_joins.py BIN SEED N`: inequality joins between a clustered table and a small one whose bounds are columns, expressions, constants or aggregates, with every kind of join, and how many files they open.
 - `scanned_once.py BIN SEED N`: queries that read a table of 1.2 million rows two to four times with equal filters or filters that imply each other, in joins, windows, groupings, `EXISTS` and scalar subqueries, with and without `--without share`, and how many share a scan
 - `same_build_sides.py BIN SEED N`: queries whose branches, joined groupings and scalar subqueries filter with the same or nearly the same `IN`, `NOT IN` and `EXISTS` subqueries over nullable keys, with and without `--without share`, and how many ran one once
+- `kept_tables.py BIN SEED N`: groupings that join different fact tables to the same small tables, some of them filtered or only filters themselves, joined to each other or in a `UNION ALL`, with and without `--without share`, and how often a join read a small table from memory
 - `computed_keys.py BIN SEED N`: joins and correlated subqueries whose keys one side computes (casts to text and back, arithmetic), with large, small and empty outer sides, with and without `--without keys`, and how many rows they read.
 - `shared_keys.py BIN SEED N`: joins, `EXISTS` and correlated subqueries that read one grouping two or three times by different keys, as a CTE or repeated, against DuckDB, with and without `--without split-unions`, and how many groups are made for a few outer rows
 - `key_sets.py BIN SEED N [BIN2..]`: random joins, `IN` and `EXISTS`, several on one column, whose keys filter the scan of a large Parquet table as bitmaps, lists or Bloom filters, also through CTEs, unions, groupings and recursive queries, with and without `--memory 600`, against DuckDB. It makes its own tables; 300 queries take about 20 s.
@@ -154,6 +157,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `huge_partitions.py BIN SEED N`: random windows whose partitions are larger than `--memory`, without `PARTITION BY`, with few partitions or with one that has most rows, against DuckDB. Run it on a build of tiny.sh too.
 - `window_carries.py BIN SEED N [MEMORY_MB]`: the same for calls that need rows of the ranges before: `ROWS` and `RANGE` frames, `lag` and `lead` of any distance and type, growing `min`, `max`, `first_value` and `last_value`. Says how many queries carried rows between ranges.
 - `month_frames.py BIN SEED N`: calls over `RANGE` frames with offsets in months over timestamps, whose ends may go back from row to row, against DuckDB.
+- `aggregate_types.py BIN SEED N [--refused]`: random aggregates over columns of 37 types with edge values, with `DISTINCT`, `FILTER` and `ORDER BY`, over groups, grouping sets and frames, against DuckDB. With `--refused` it prints what only iceblood refuses. Known noise: `avg` of intervals, to which DuckDB adds up to a few microseconds, and groups by `entropy`, whose last digits depend on the order of the values.
 - `few_valid.py BIN SEED N`: random aggregates that take few, most or none of the rows, by `FILTER`, `CASE` or nulls, of all numeric types with their edge values, over no to many groups, against DuckDB.
 - `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, and `arg_min` and the like by numbers, strings and structs of up to five fields, with and without groups, filters, joins and unions, against DuckDB.
 - `ranked_texts.py BIN SEED N`: random windows over joins and unions with texts that nearly all differ, which are then grouped, joined, compared or ranked again, against DuckDB.
