@@ -1,0 +1,233 @@
+/// Windows over partitions that don't fit in memory, for calls that need rows of earlier ranges rather than a few words about
+/// them, as those of [[Context.window_ranges]] do. The last rows of each range go through memory again with the next one.
+namespace exec
+
+/// What a call has to see of a partition again when the next range of it is at hand.
+@derive(Copy, Eq)
+pub enum Again {
+    /// Frames that reach so many rows back and ahead. Rows wait for those ahead of them before they leave.
+    Rows { back: u64, ahead: u64 }
+    /// One row with the call's result so far as its argument, from which the call goes on as from all rows before: the least of
+    /// the least so far and of what comes is the least of all.
+    Best
+    /// Frames by `RANGE`: the rows whose key is near enough to that of the last row.
+    Near
+}
+
+/// The most rows of each partition that go through memory again. There may be many partitions.
+priv const MOST_AGAIN: u64 = 1_024
+/// The same where there is one.
+priv const MOST_AGAIN_ALONE: u64 = 65_536
+
+/// Columns with a row's number in its partition, and how many rows that has.
+priv const NUMBER_ID: u64 = 0x7fff_ffff_fffd_0000
+priv const COUNT_ID: u64 = 0x7fff_ffff_fffd_0001
+/// One with the last order key of a row's partition.
+priv const LAST_KEY_ID: u64 = 0x7fff_ffff_fffd_0002
+
+/// The most days by which moving a date back by months can miss the one that moves there.
+priv const MONTH_SLACK: i64 = 4
+
+/// How the call goes from range to range, or `.None` if it needs a partition in one piece. `typ` is that of its first argument.
+pub fn WindowCall.again(c: WindowCall, typ: Type) -> Option<Again> {
+    if c.once || c.offsets.len() + c.rank.len() > 0 || typ is .Nested(_) { return .None }
+    let most: u64 = if c.partition.len() == 0 { MOST_AGAIN_ALONE } else { MOST_AGAIN }
+    let least: i64 = -most.to_i64()
+    if c.kind is .Lag | .Lead {
+        if c.skip || c.n < 0 || c.n > most.to_i64() { return .None }
+        return .Some(if c.kind == .Lag { .Rows { back: c.n.to_u64(), ahead: 0 } } else { .Rows { back: 0, ahead: c.n.to_u64() } })
+    }
+    if !(c.kind is .FirstValue | .NthValue | .LastValue | .Join | .Aggregate(_)) { return .None }
+    if c.from is .Row(a) && c.to is .Row(b) {
+        if a < least || b < least || a > most.to_i64() || b > most.to_i64() { return .None }
+        return .Some(.Rows { back: std.num.max(-std.num.min(a, b), 0).to_u64(), ahead: std.num.max(std.num.max(a, b), 0).to_u64() })
+    }
+    let near: bool = c.from is .Near { .. } | .Peers && c.to is .Near { .. } | .Peers && !(c.from is .Peers && c.to is .Peers)
+    if near { return if c.order.len() == 1 { .Some(.Near) } else { .None } }
+    let grows: bool = c.from is .Start && c.to is .Row(0) | .Peers && c.order.len() > 0
+    let folds: bool = c.kind is .FirstValue | .LastValue | .Aggregate(.Min | .Max)
+    if grows && folds && c.hole == .Nothing && c.keep.len() == 0 && !c.distinct && c.args.len() == 1 && !c.partition.contains(c.args[0]) { .Some(.Best) } else { .None }
+}
+
+/// Whether the frames of a call on `.Near` rows reach over so few keys of a table on disk that carrying their rows costs less than
+/// it saves.
+pub fn Context.reaches_little(cx: Context, table: u64, c: WindowCall) -> bool fails { Error } {
+    let at: u64 = cx.column(table, c.order[0].id)?
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let typ: Type = r.cols[at].typ
+    if typ.is_bytes() || typ is .Double | .Nested(_) | .Null { return false }
+    let (lo, hi): (i64, i64) = (std.i64.MAX, std.i64.MIN)
+    for k in r.chunks {
+        if k.segs[at].high { return false }
+        lo = std.num.min(lo, k.segs[at].lo)
+        hi = std.num.max(hi, k.segs[at].hi)
+    }
+    if lo >= hi { return false }
+    let day: f64 = if typ.is_moment() { DAY_MICROS.to_f64() } else { 1.0 }
+    let reach: f64 = 0.0
+    for e in [c.from, c.to] { if e is .Near { by, months } { reach += std.f64.abs(by.to_f64()) + std.f64.abs(months.to_f64()) * 31.0 * day } }
+    reach * 8.0 <= hi.to_f64() - lo.to_f64()
+}
+
+/// Adds the columns of `calls`, which all go on `.Rows`, all from the `.Best` or all on `.Near` rows, to a table on disk that is too large for memory.
+/// The rows come in any order. What nobody reads afterwards goes to `old`.
+pub fn Context.window_carries(mut cx: Context, table: u64, calls: Vec<WindowCall>, mut old: Vec<u64>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let (back, ahead): (u64, u64) = (0, 0)
+    let (best, near): (bool, bool) = (false, false)
+    for c in calls {
+        match c.again(.Null) {
+            .Some(.Rows { back: b, ahead: a }) => {
+                back = std.num.max(back, b)
+                ahead = std.num.max(ahead, a)
+            }
+            .Some(.Near) => { near = true }
+            _ => { best = true }
+        }
+    }
+    let ids: Vec<u64> = [id for id in cx.tables[table].ids if id != NO_NAME]
+    let wide: Vec<WindowCall> = calls.clone()
+    let plain = WindowCall { id: NUMBER_ID, kind: .RowNumber, args: [], partition: calls[0].partition.clone(), order: calls[0].order.clone(), from: .Start, to: .End }
+    wide.push(plain.clone())
+    wide.push(WindowCall { id: COUNT_ID, kind: .Aggregate(.Count), ..plain.clone() })
+    if near { wide.push(WindowCall { id: LAST_KEY_ID, kind: .LastValue, args: [calls[0].order[0].id], ..plain }) }
+    let order: Vec<SortKey> = calls[0].order.clone()
+    if order.len() == 0 { if cx.any_key(table, calls[0].partition) is .Some(k) { order.push(k) } }
+    let parts: Vec<u64> = if order.len() > 0 { cx.ranges(table, order, mut old)? } else { [table] }
+    let made: Vec<u64> = []
+    // Rows of the ranges before, of which the first `gone` have left.
+    let again: Option<u64> = .None
+    let gone: u64 = 0
+    for k in 0..parts.len() {
+        let last: bool = k + 1 == parts.len()
+        let t: u64 = cx.lined_up(again, parts[k], ids)?
+        cx.settle([t], cx.window_bytes(t, wide.len()))?
+        cx.load(t)?
+        if again is .Some(x) { cx.discard(x) }
+        let w: u64 = window_rows(mut cx, t, wide, false)?
+        let from_ns: u64 = std.perf.now_ns()
+        let (leave, stay, left) = if near && !last { cx.leaving_near(w, gone, calls)? } else { cx.leaving(w, gone, if last { 0 } else { ahead }, if last { 0 } else if best { 1 } else { back + ahead })? }
+        let out: Vec<u64> = ids.clone()
+        for c in calls { out.push(c.id) }
+        let whole: u64 = cx.with_names(w, out, out)?
+        made.push(cx.in_order(whole, leave))
+        if !last {
+            // A call's result takes the place of its argument.
+            let from: Vec<u64> = ids.clone()
+            if best { for i in 0..from.len() { for c in calls { if c.args[0] == ids[i] { from[i] = c.id } } } }
+            again = .Some(cx.in_order(cx.with_names(w, from, ids)?, stay))
+            gone = left
+        }
+        cx.took("carry rows to the next range", from_ns)
+        cx.discard(t)
+        // Its files may have rows of ranges to come.
+        if parts[k] != table { old.push(parts[k]) }
+        cx.ease(made)?
+    }
+    let out: u64 = cx.stack(made)?
+    if made.len() > 1 { for t in made { cx.empty(t) } }
+    out
+}
+
+/// The columns `ids` of a table on disk below those of the rows `first`.
+priv fn Context.lined_up(mut cx: Context, first: Option<u64>, table: u64, ids: Vec<u64>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let out = Rows { n: 0, cols: [Col.new(cx.stores[cx.tables[table].store].cols[at].typ, 0) for at in places(cx, table, ids)?], chunks: [], lent: true }
+    let from: Vec<u64> = []
+    if first is .Some(x) { from.push(x) }
+    from.push(table)
+    for t in from {
+        let at: Vec<u64> = places(cx, t, ids)?
+        for k in cx.stretches(t)? { out.chunks.push(k.only(at)) }
+        out.n += cx.rows(t)
+    }
+    cx.add(move out, ids)
+}
+
+/// `table` with only its columns `from`, by the names `to`.
+priv fn Context.with_names(mut cx: Context, table: u64, from: Vec<u64>, to: Vec<u64>) -> u64 fails { Error } {
+    let names: Vec<u64> = Vec.filled<u64>(cx.tables[table].ids.len(), NO_NAME)
+    let at: Vec<u64> = places(cx, table, from)?
+    for i in 0..at.len() { names[at[i]] = to[i] }
+    cx.tables.push(Table { store: cx.tables[table].store, ids: move names })
+    cx.tables.len() - 1
+}
+
+/// The rows of `table` that leave now, those that are needed again, and how many of these have left. The first `gone` rows left
+/// before. The last `ahead` rows of each partition stay, and the last `keep` are needed again.
+@overflow(wrap)
+priv fn Context.leaving(cx: Context, table: u64, gone: u64, ahead: u64, keep: u64) -> (Vec<u32>, Vec<u32>, u64) needs { std.tasks.Tasks } fails { Error } {
+    let at: Vec<u64> = places(cx, table, [NUMBER_ID, COUNT_ID])?
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let (number, count): (view Vec<i64>, view Vec<i64>) = (r.cols[at[0]].vals, r.cols[at[1]].vals)
+    let cuts: Vec<u64> = [k * STRETCH_ROWS for k in 0..(r.n + STRETCH_ROWS - 1) / STRETCH_ROWS]
+    let found: Vec<(Vec<u32>, Vec<(bool, i64, u32)>)> = std.tasks.par_map<u64, (Vec<u32>, Vec<(bool, i64, u32)>)>(cuts, |lo: u64| -> (Vec<u32>, Vec<(bool, i64, u32)>) {
+        let (leave, stay): (Vec<u32>, Vec<(bool, i64, u32)>) = ([], [])
+        for i in lo..std.num.min(lo + STRETCH_ROWS, r.n) {
+            let after: u64 = (count[i] - number[i]).to_u64()
+            if i >= gone && after >= ahead { leave.push(i.to_u32()) }
+            if after < keep { stay.push((i >= gone && after < ahead, number[i], i.to_u32())) }
+        }
+        (move leave, move stay)
+    })
+    rows_out(move found)
+}
+
+/// [[Context.leaving]] for frames by `RANGE`. Rows to come have greater keys than the last row of their partition. So a row leaves
+/// if its frame ends by there, and is needed again from where the frame of the first row that waits, or that is to come, may start.
+@overflow(wrap)
+priv fn Context.leaving_near(cx: Context, table: u64, gone: u64, calls: Vec<WindowCall>) -> (Vec<u32>, Vec<u32>, u64) needs { std.tasks.Tasks } fails { Error } {
+    let at: Vec<u64> = places(cx, table, [NUMBER_ID, LAST_KEY_ID, calls[0].order[0].id])?
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let (number, end, key): (view Vec<i64>, view Col, view Col) = (r.cols[at[0]].vals, r.cols[at[1]], r.cols[at[2]])
+    let down: bool = calls[0].order[0].descending
+    let typ: Type = key.typ
+    let slack: i64 = MONTH_SLACK * (if typ.is_moment() { DAY_MICROS } else { 1 })
+    let cuts: Vec<u64> = [k * STRETCH_ROWS for k in 0..(r.n + STRETCH_ROWS - 1) / STRETCH_ROWS]
+    let found: Vec<(Vec<u32>, Vec<(bool, i64, u32)>)> = std.tasks.par_map<u64, (Vec<u32>, Vec<(bool, i64, u32)>)>(cuts, |lo: u64| -> (Vec<u32>, Vec<(bool, i64, u32)>) {
+        let (leave, stay): (Vec<u32>, Vec<(bool, i64, u32)>) = ([], [])
+        // What the last key says is the same for all rows of a partition.
+        let (known, first): (Option<i64>, i64) = (.None, 0)
+        for i in lo..std.num.min(lo + STRETCH_ROWS, r.n) {
+            // Nulls come before or after all keys, and only have each other in their frames.
+            if !key.has(i) || !end.has(i) {
+                if i >= gone { leave.push(i.to_u32()) }
+                continue
+            }
+            let z: i64 = end.vals[i]
+            if known != .Some(z) {
+                known = .Some(z)
+                // The least key that may wait, and then where its frames start.
+                first = place_of(z, false, down)
+                for c in calls { if c.to is .Near { by, months } { first = std.num.min(first, earlier(z, typ, 0 - by, 0 - months, down, slack)) } }
+                let from: i64 = place_of(first, false, down)
+                for c in calls { if c.from is .Near { by, months } { first = std.num.min(first, earlier(from, typ, by, months, down, slack)) } }
+            }
+            let v: i64 = key.vals[i]
+            let done: bool = true
+            for c in calls { if c.to is .Near { by, months } { if place_of(shifted(v, typ, by, months, down), false, down) > place_of(z, false, down) { done = false } } }
+            if i >= gone && done { leave.push(i.to_u32()) }
+            if place_of(v, false, down) >= first || !done { stay.push((i >= gone && !done, number[i], i.to_u32())) }
+        }
+        (move leave, move stay)
+    })
+    rows_out(move found)
+}
+
+/// The place of a key moved by an offset, or a little before it for months.
+priv fn earlier(v: i64, t: Type, by: i64, months: i64, down: bool, slack: i64) -> i64 {
+    let x: i64 = place_of(shifted(v, t, by, months, down), false, down)
+    if months == 0 { x } else { std.i64.saturating_sub(x, slack) }
+}
+
+/// The rows that leave, and those needed again with how many of these have left before or do now.
+priv fn rows_out(move found: Vec<(Vec<u32>, Vec<(bool, i64, u32)>)>) -> (Vec<u32>, Vec<u32>, u64) {
+    let (leave, stay): (Vec<u32>, Vec<(bool, i64, u32)>) = ([], [])
+    for (a, b) in found {
+        leave.append_copy(a)
+        stay.append_copy(b)
+    }
+    // Those that left first, and equal keys in the order that they have had.
+    stay.sort()
+    let left: u64 = 0
+    for (waits, _, _) in stay { if !waits { left += 1 } }
+    (move leave, [i for (_, _, i) in stay], left)
+}
