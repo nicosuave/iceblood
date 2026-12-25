@@ -20,7 +20,7 @@ SELECT * FROM sniff_csv('orders.csv');
 
 Detection follows DuckDB's sniffer on a sample from the start of the file:
 
-- **Dialect**: The delimiter, quote, escape, comment character, line ending, and number of leading lines to skip are chosen as the combination that yields the most consistent column count across the sample.
+- **Dialect**: The delimiter, quote, escape, comment character, line ending, and number of leading lines to skip are chosen as the combination that yields the most consistent column count across the sample. One that reads every row by the rules comes before one that needs `strict_mode = false`.
 - **Types**: Each column gets the first of `BOOLEAN`, `BIGINT`, `DOUBLE`, `TIME`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, and `VARCHAR` that accepts every sampled value. Date and timestamp formats are detected as well.
 - **Header**: The first row is a header when its values do not fit the types of the rows below it.
 
@@ -32,7 +32,7 @@ Detection follows DuckDB's sniffer on a sample from the start of the file:
 | `header`, `skip` | Whether the first row holds column names, and lines to skip before it |
 | `columns` | Explicit column name-to-type map for the whole file |
 | `names`, `types` (`dtypes`, `column_types`) | Column names, and types by position or by name |
-| `auto_detect`, `all_varchar`, `auto_type_candidates` | Disable detection, read all columns as `VARCHAR`, or restrict the inferred types |
+| `auto_detect`, `all_varchar`, `auto_type_candidates` | Disable detection, read all columns as `VARCHAR`, or restrict the inferred types. Without detection, date and timestamp formats are not detected either |
 | `sample_size`, `files_to_sniff` | Rows sampled per file (default: `20480`, `-1` for a full scan) and maximum files sampled (default: `10`, `-1` for all) |
 | `nullstr`, `allow_quoted_nulls`, `force_not_null` | Strings read as `NULL`, whether they count inside quotes, and columns that are never `NULL` |
 | `dateformat`, `timestampformat` | Explicit `strptime` format strings |
@@ -78,7 +78,7 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 - **`ignore_errors`**: A row is skipped if any typed column fails to convert, including columns the query does not select. Rejected rows cannot be stored (`store_rejects`).
 - **Buffers**: Rows do not have to fit in `buffer_size`, which is accepted and otherwise ignored.
 - **Row order**: Parallel scans do not preserve input order unless `ORDER BY` is specified.
-- **`COPY ... TO`**: Columns created without quotes have lowercase names. Unnamed expressions are named by their text, `AB+1`, where DuckDB writes `(AB + 1)`. In JSON, `dateformat` and `timestampformat` do not support dates inside nested columns.
+- **`COPY ... TO`**: Columns created without quotes have lowercase names. Unnamed expressions are named by their text, `AB+1`, where DuckDB writes `(AB + 1)`. In JSON, `dateformat` and `timestampformat` apply inside nested columns too, except in unions.
 
 ## Performance notes
 
