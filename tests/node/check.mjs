@@ -3,7 +3,7 @@
 // With `--installed` it checks the package installed in the current directory, and the engine in it, instead.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -13,7 +13,6 @@ import { pathToFileURL } from 'node:url'
 const installed = process.argv[2] === '--installed'
 if (installed) delete process.env.ICEBLOOD_BINARY
 else process.env.ICEBLOOD_BINARY = resolve(process.argv[2])
-const UNIX = process.platform !== 'win32'
 const url = installed
   ? pathToFileURL(createRequire(join(process.cwd(), 'x.js')).resolve('iceblood')).href
   : new URL('../../node/src/index.js', import.meta.url).href
@@ -339,15 +338,25 @@ const checks = {
     // Waiting keeps it alive.
     assert.equal(program("const c = await connect({ init: false }); const r = await c.query('SELECT count(*)::int AS n FROM range(200000000)'); console.log((await r.first()).n); await c.close()"), '200000000')
     program("const c = await connect({ init: false }); await c.register('x', [{ a: 1 }]); process.exit(0)")
-    if (!UNIX || process.platform === 'darwin') return
+    if (process.platform !== 'linux') return
     // Killed in the middle of a query. The engine is found by a folder that only it names.
     const mark = join(scratch, 'killed')
     const code = `import { connect } from ${JSON.stringify(url)}; const c = await connect({ init: false, folder: ${JSON.stringify(mark)} }); c.query(${JSON.stringify(LONG)}); setTimeout(() => console.log('ready'), 300)`
     const p = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] })
-    const engines = () => spawnSync('pgrep', ['-f', `pipe --no-init --folder ${mark}`], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).length
-    await new Promise((resolve) => p.stdout.once('data', resolve))
-    assert.equal(engines(), 1)
-    p.kill('SIGKILL')
+    const engines = () =>
+      readdirSync('/proc').filter((id) => {
+        try {
+          return /^\d+$/.test(id) && readFileSync(`/proc/${id}/cmdline`, 'utf8').includes(`pipe\0--no-init\0--folder\0${mark}\0`)
+        } catch {
+          return false // It has ended.
+        }
+      }).length
+    try {
+      await new Promise((resolve) => p.stdout.once('data', resolve))
+      assert.equal(engines(), 1)
+    } finally {
+      p.kill('SIGKILL')
+    }
     for (let i = 0; i < 100 && engines(); i++) await sleep(50)
     assert.equal(engines(), 0)
   },
@@ -375,4 +384,5 @@ for (const [name, check] of Object.entries(checks)) {
 }
 rmSync(scratch, { recursive: true, force: true })
 console.log(failed ? `${failed} failed` : 'all passed')
-process.exitCode = failed ? 1 : 0
+// Not by itself, since a check that failed can have left something running.
+process.exit(failed ? 1 : 0)
