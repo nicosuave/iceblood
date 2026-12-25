@@ -1,0 +1,228 @@
+/// Unit tests for local shared mmap, unlimited page pinning, Snappy/LZ4 pinning,
+/// CursorScratch pooling, partial-hit memory accounting, local wakeup/parallelism, and pruned RG index_ranges.
+namespace scan
+
+/// Builds a multi-RG local Parquet file with two INT64 columns (`c1`, `c2`) using `codec` and `page_rows`.
+/// Row `i` has `c1 = i` and `c2 = (i * 17) % 1009`.
+priv fn make_local_parquet(rg_sizes: Vec<u64>, codec: pqwrite.Codec, page_rows: u64) -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<iceberg.Field> = [
+        iceberg.Field { id: 1, name: "c1", typ: .Long, required: false, initial: .Null, nested: [] },
+        iceberg.Field { id: 2, name: "c2", typ: .Long, required: false, initial: .Null, nested: [] },
+    ]
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let opt = pqwrite.Options { codec: codec, page_rows: page_rows }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let at: u64 = 0
+    for n in rg_sizes {
+        let a: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[0], pqwrite.Entries { rows: n, vals: [(at + i).to_i64() for i in 0..n] }, words, opt, mut sc)?
+        let b: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[1], pqwrite.Entries { rows: n, vals: [(((at + i) * 17) % 1009).to_i64() for i in 0..n] }, words, opt, mut sc)?
+        let cols: Vec<pqwrite.Chunk> = []
+        cols.push(move a)
+        cols.push(move b)
+        f.add_group(s, n, cols, opt)
+        at += n
+    }
+    f.finish(s, opt)
+    f.take()
+}
+
+test "SharedMaps resolves mapped local files and misses unmapped paths" {
+    let a: [u8; 4] = [1, 2, 3, 4]
+    let b: [u8; 3] = [9, 8, 7]
+    let paths: [str; 2] = ["/tmp/a.parquet", "/tmp/b.parquet"]
+    let views: [[u8]; 2] = [a, b]
+    let maps = SharedMaps { paths: paths, views: views }
+    assert find_mapped(maps, "/tmp/a.parquet") is .Some(v) && v.len() == 4 && v[0] == 1
+    assert find_mapped(maps, "/tmp/b.parquet") is .Some(v) && v.len() == 3 && v[2] == 7
+    assert find_mapped(maps, "/tmp/c.parquet") is .None
+}
+
+test "page pinning exceeds 16 pages per unit and skips pread on warm local scans" {
+    // 1 RG with 25,000 rows and 500 rows/page => 50 pages per column (100 compressed pages total, well past 16).
+    let rows: u64 = 25_000
+    let file: Vec<u8> = make_local_parquet([rows], .Zstd, 500)?
+    let expected_sum: i64 = (rows * (rows - 1) / 2).to_i64()
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-pins-${std.Uuid.v4()?.text()}"
+        let path: str = "$dir/many_pages.parquet"
+        let cfg = objstore.StoreConfig { cache_bytes: 33_554_432 }
+        let pool: objstore.Pool = objstore.Pool.open(cfg, 4)?
+        defer pool.close()
+        pool.put(path, file)?
+        let spec = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "c1", kind: .Int },
+                Column { field_id: 2, name: "c2", kind: .Int },
+            ],
+            ranges: [],
+        }
+        let opt = ScanOptions { workers: 4, page_index: true }
+        let df = DataFile { url: path.clone(), size: file.len(), frozen: true }
+        // Pass 1 (cold): records TinyLFU frequency. Pass 2: admits pages into pages.Cache.
+        for _ in 0..2 {
+            let plan: Plan = Plan.new([df.clone()], spec.clone(), opt)
+            let r: ScanResult<Sums> = run_plan<(), Sums>(plan, pool, (), Sums.of(spec))?
+            assert r.sink.rows == rows && r.sink.sums[0] == expected_sum
+        }
+        // Verify pin_pages_indexed pins >16 pages (all live compressed pages across both columns).
+        let meta: parquet.FileMetaData = parquet.read_metadata_slice(file)?
+        let (cols, nests) = resolve_all(meta, df, spec)
+        let dummy = ScanStats {}
+        let no_sets = KeySets {}
+        let units: Vec<Unit> = plan_units_resolved(0, df, file.len(), meta, cols, nests, file, objstore.ReadPlan.identity(file.len()), spec, no_sets, opt, mut dummy)?
+        assert units.len() == 1
+        let paged: u64 = pool.paged(df.url, df.frozen)
+        let (homes, pins, total_places) = pin_pages_indexed(pool, paged, units[0])
+        assert total_places > 40
+        assert homes.len() > 16 && pins.len() == homes.len()
+        pool.pages[0].unpin(move pins)
+        // Pass 3 (warm): runs via run_mapped_pinned with zero-copy pins and zero bytes_used for cached pages.
+        let plan3: Plan = Plan.new([df.clone()], spec.clone(), opt)
+        let r3: ScanResult<Sums> = run_plan<(), Sums>(plan3, pool, (), Sums.of(spec))?
+        assert r3.sink.rows == rows && r3.sink.sums[0] == expected_sum
+        assert r3.stats.cursors.bytes_kept > 0
+        assert r3.stats.cursors.bytes_used == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "Snappy and LZ4 local scans cache, pin, and offer_ahead across 4 workers without escalating callers" {
+    let rg_sizes: Vec<u64> = [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000]
+    let rows: u64 = 32_000
+    let expected_sum: i64 = (rows * (rows - 1) / 2).to_i64()
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-codecs-${std.Uuid.v4()?.text()}"
+        let cfg = objstore.StoreConfig { cache_bytes: 33_554_432 }
+        let pool: objstore.Pool = objstore.Pool.open(cfg, 4)?
+        defer pool.close()
+        let callers_before: u64 = pool.callers()
+        let spec = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "c1", kind: .Int },
+                Column { field_id: 2, name: "c2", kind: .Int },
+            ],
+            ranges: [],
+        }
+        let opt = ScanOptions { workers: 4, page_index: true }
+        for (tag, codec) in [("snappy", pqwrite.Codec.Snappy), ("lz4", pqwrite.Codec.Lz4)] {
+            let file: Vec<u8> = make_local_parquet(rg_sizes, codec, 1000)?
+            let path: str = "$dir/$tag.parquet"
+            pool.put(path, file)?
+            let df = DataFile { url: path.clone(), size: file.len(), frozen: true }
+            // Pass 1 & 2 warm up TinyLFU and admit pages; pass 3 reads from pinned cache.
+            for pass in 0..3 {
+                let plan: Plan = Plan.new([df.clone()], spec.clone(), opt)
+                let r: ScanResult<Sums> = run_plan<(), Sums>(plan, pool, (), Sums.of(spec))?
+                assert r.sink.rows == rows && r.sink.sums[0] == expected_sum
+                if pass == 2 {
+                    assert r.stats.cursors.bytes_kept > 0
+                    assert r.stats.cursors.bytes_used == 0
+                }
+            }
+        }
+        // Local scans never escalate Crew.callers.
+        assert pool.callers() == callers_before
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "Worker cursor_pool recycles CursorScratch across row groups" {
+    let rg_sizes: Vec<u64> = [1000, 1000, 1000, 1000]
+    let file: Vec<u8> = make_local_parquet(rg_sizes, .Zstd, 500)?
+    let spec = ScanSpec {
+        columns: [
+            Column { field_id: 1, name: "c1", kind: .Int },
+            Column { field_id: 2, name: "c2", kind: .Int },
+        ],
+        ranges: [],
+    }
+    let df = DataFile { url: "mem.parquet", size: file.len() }
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(file)?
+    let (cols, nests) = resolve_all(meta, df, spec)
+    let opt = ScanOptions { workers: 1, page_index: true }
+    let w: Worker<Sums> = new_worker<Sums>(spec, Sums.of(spec))
+    let no_sets = KeySets {}
+    let units: Vec<Unit> = plan_units_resolved(0, df, file.len(), meta, cols, nests, file, objstore.ReadPlan.identity(file.len()), spec, no_sets, opt, mut w.stats)?
+    assert units.len() == 4
+    let empty_kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { empty_kept.drain_with(|move c: pages.Cache| { c.close() }) }
+    let src = parquet.Source { bytes: file, kept: empty_kept }
+    let at: objstore.ReadPlan = objstore.ReadPlan.identity(file.len())
+    provide { std.sys.SystemFs } {
+        for i in 0..units.len() {
+            let u: Unit = units[i].clone()
+            run_unit<(), Sums>(mut w, (), spec, no_sets, df.tallies, mut u, 0, src, at, src, at, .Whole)?
+        }
+    }
+    assert w.sink.rows == 4000
+    assert w.sink.sums[0] == (4000u64 * 3999 / 2).to_i64()
+    // 2 columns per RG -> pool should retain exactly 2 recycled CursorScratch instances (not 0 and not 8).
+    assert w.cursor_pool.len() == 2
+}
+
+test "partial cache hit memory accounting does not double-count coming bytes" {
+    // Full miss: no Fill -> total held is coming, cached is 0.
+    assert run_memory_bytes(4000, .None) == (4000, 0)
+    // Partial hit: 3000 bytes cached + 2000 bytes coming => Fill.at.total = 5000 (already includes coming).
+    let partial = Fill {
+        bytes: [],
+        at: objstore.plan_reads([objstore.Range { off: 0, len: 3000 }, objstore.Range { off: 3000, len: 2000 }], 0, 100_000),
+    }
+    assert run_memory_bytes(2000, .Some(partial)) == (5000, 3000)
+    // Full cache hit: coming = 0, Fill.at.total = 5000 => total held is 5000, cached is 5000.
+    let full = Fill {
+        bytes: [],
+        at: objstore.plan_reads([objstore.Range { off: 0, len: 5000 }], 0, 100_000),
+    }
+    assert run_memory_bytes(0, .Some(full)) == (5000, 5000)
+}
+
+test "index_ranges skips page indexes for row groups pruned by filter or df.keep" {
+    // 4 RGs: [0..999], [1000..1999], [2000..2999], [3000..3999].
+    let file: Vec<u8> = make_local_parquet([1000, 1000, 1000, 1000], .Zstd, 500)?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(file)?
+    let df_all = DataFile { url: "rgs.parquet", size: file.len() }
+    let spec_all = ScanSpec {
+        columns: [
+            Column { field_id: 1, name: "c1", kind: .Int },
+            Column { field_id: 2, name: "c2", kind: .Int },
+        ],
+        ranges: [],
+    }
+    let (cols_all, nests_all) = resolve_all(meta, df_all, spec_all)
+    let all_idx: Vec<objstore.Range> = index_ranges(meta, df_all, cols_all, nests_all, spec_all)
+    assert all_idx.len() > 0
+
+    let spec_filtered_all = ScanSpec {
+        ranges: [IntRange { col: 0, lo: 0, hi: 4000 }],
+        ..spec_all.clone()
+    }
+    let (cols_fa, nests_fa) = resolve_all(meta, df_all, spec_filtered_all)
+    let filtered_all_idx: Vec<objstore.Range> = index_ranges(meta, df_all, cols_fa, nests_fa, spec_filtered_all)
+    assert filtered_all_idx.len() > all_idx.len()
+
+    // Filter matching only RG 2 ([2000..2999]) prunes RGs 0, 1, 3.
+    let spec_rg2 = ScanSpec {
+        ranges: [IntRange { col: 0, lo: 2200, hi: 2400 }],
+        ..spec_all.clone()
+    }
+    let (cols_rg2, nests_rg2) = resolve_all(meta, df_all, spec_rg2)
+    let rg2_idx: Vec<objstore.Range> = index_ranges(meta, df_all, cols_rg2, nests_rg2, spec_rg2)
+    assert rg2_idx.len() > 0 && rg2_idx.len() * 4 == filtered_all_idx.len()
+
+    // Filter matching no RG returns empty index_ranges.
+    let spec_none = ScanSpec {
+        ranges: [IntRange { col: 0, lo: 9000, hi: 9500 }],
+        ..spec_all.clone()
+    }
+    let (cols_none, nests_none) = resolve_all(meta, df_all, spec_none)
+    assert index_ranges(meta, df_all, cols_none, nests_none, spec_none).len() == 0
+
+    // df.keep targeting a single row inside RG 1 prunes RGs 0, 2, 3.
+    let df_rg1 = DataFile { url: "rgs.parquet", size: file.len(), keep: [1500] }
+    let (cols_keep, nests_keep) = resolve_all(meta, df_rg1, spec_all)
+    let rg1_idx: Vec<objstore.Range> = index_ranges(meta, df_rg1, cols_keep, nests_keep, spec_all)
+    assert rg1_idx.len() > 0 && rg1_idx.len() * 4 == all_idx.len()
+}

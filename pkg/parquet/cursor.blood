@@ -31,31 +31,40 @@ pub struct Source {
     pub kept: [pages.Cache],
     /// Counts what large pages take.
     pub room: Option<[Room]> = .None,
-    /// Pages of the cache that are lent for as long as the cursors live.
-    pub pinned: Option<[Pinned]> = .None,
-}
-
-/// A page's bytes, decompressed, and where the page is in the file.
-@derive(Copy)
-pub struct Pinned {
-    pub bytes: [u8],
-    pub home: u64,
+    /// Pages pinned from the cache for as long as the cursors live, sorted by ascending `pin_homes`.
+    pub pins: Option<[std.sync.Shared<Vec<u8>>]> = .None,
+    pub pin_homes: Option<[u64]> = .None,
 }
 
 priv const NO_PIN: u64 = 0xffff_ffff_ffff_ffff
 
-/// The number of the pinned page of `size` bytes at `home`, or `NO_PIN`.
+/// The index of the pinned page of `size` bytes at `home`, or `NO_PIN`.
 priv fn pin_of(file: Source, codec: CompressionCodec, home: u64, size: u64) -> u64 {
-    let .Some(p) = file.pinned else { return NO_PIN }
-    if codec == .Uncompressed || size == 0 { return NO_PIN }
-    for i in 0..p.len() { if p[i].home == home && p[i].bytes.len() == size { return i } }
-    NO_PIN
+    let .Some(pins) = file.pins else { return NO_PIN }
+    let .Some(homes) = file.pin_homes else { return NO_PIN }
+    let n: u64 = std.num.min(pins.len(), homes.len())
+    if n == 0 || codec == .Uncompressed || size == 0 { return NO_PIN }
+    let idx: u64 = NO_PIN
+    if n <= 8 {
+        for i in 0..n { if homes[i] == home { idx = i; break } }
+    } else {
+        let lo: u64 = 0
+        let hi: u64 = n
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2
+            if homes[mid] < home { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < n && homes[lo] == home { idx = lo }
+    }
+    if idx == NO_PIN { return NO_PIN }
+    if pins[idx].with(|b: Vec<u8>| -> bool { b.len() == size }) { idx } else { NO_PIN }
 }
 
-/// What a cursor's `val_at` counts from: the page it unpacked itself, one that is pinned, or the file.
-@inline(always)
-priv fn page_bytes(own: bool, buf: [u8], file: Source, pin: u64) -> [u8] from { buf, file } {
-    if own { buf } else if pin != NO_PIN && file.pinned is .Some(p) { p[pin].bytes } else { file.bytes }
+/// Runs `body` over the page bytes that a cursor's `val_at` counts from: its own buffer, a pinned page, or the file.
+priv fn with_page<R>(own: bool, buf: [u8], file: Source, pin: u64, body: |[u8]| -> R from {}) -> R {
+    if own { return body(buf) }
+    if pin != NO_PIN && file.pins is .Some(pins) { return pins[pin].with(|b: Vec<u8>| -> R { body(b.view_of()) }) }
+    body(file.bytes)
 }
 
 /// What a cursor did, for `EXPLAIN ANALYZE`-style accounting.
@@ -238,7 +247,111 @@ pub fn leveled_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { 
     }
 }
 
-priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
+/// Reusable scratch buffers and decompression state for a [[ColumnCursor]], pooled per worker across row groups.
+pub struct CursorScratch {
+    priv sc: QueryScratch,
+    priv codes: Vec<u32>,
+    priv dense: Vec<i64>,
+    priv hit: Vec<u8>,
+    priv lut: Vec<u8> = [],
+    priv remap: Vec<u32> = [],
+    priv picked: Vec<u32> = [],
+    priv places: Vec<u32> = [],
+    priv passes: Vec<u8> = [],
+    priv high: Vec<i64> = [],
+    priv dict_high: Vec<i64> = [],
+}
+
+/// Buffers larger than this are released on recycle so one outlier page doesn't bloat a worker's pool.
+priv const MAX_RETAINED_BYTES: u64 = 4_194_304
+priv const MAX_RETAINED_ITEMS: u64 = 65_536
+
+pub fn CursorScratch.new() -> CursorScratch {
+    CursorScratch {
+        sc: QueryScratch.new(),
+        codes: Vec<u32> { items: std.buf.filled<u32>(BATCH, 0) },
+        dense: Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) },
+        hit: Vec<u8> { items: std.buf.filled<u8>(BATCH, 0) },
+    }
+}
+
+priv fn clear_or_drop_u8(mut v: Vec<u8>) {
+    if v.len() > MAX_RETAINED_BYTES { v = Vec.new() } else { v.clear() }
+}
+
+priv fn clear_or_drop_u32(mut v: Vec<u32>) {
+    if v.len() > MAX_RETAINED_ITEMS { v = Vec.new() } else { v.clear() }
+}
+
+priv fn clear_or_drop_i32(mut v: Vec<i32>) {
+    if v.len() > MAX_RETAINED_ITEMS { v = Vec.new() } else { v.clear() }
+}
+
+priv fn clear_or_drop_i64(mut v: Vec<i64>) {
+    if v.len() > MAX_RETAINED_ITEMS { v = Vec.new() } else { v.clear() }
+}
+
+priv fn clear_or_drop_u64(mut v: Vec<u64>) {
+    if v.len() > MAX_RETAINED_ITEMS { v = Vec.new() } else { v.clear() }
+}
+
+priv fn clear_or_drop_f64(mut v: Vec<f64>) {
+    if v.len() > MAX_RETAINED_ITEMS { v = Vec.new() } else { v.clear() }
+}
+
+priv fn CursorScratch.reset(mut b: CursorScratch) {
+    clear_or_drop_u8(mut b.sc.page_buf)
+    clear_or_drop_u8(mut b.sc.dict_buf)
+    clear_or_drop_i32(mut b.sc.dict_i32)
+    clear_or_drop_i64(mut b.sc.dict_i64)
+    clear_or_drop_f64(mut b.sc.dict_f64)
+    clear_or_drop_u8(mut b.sc.dict_str_data)
+    clear_or_drop_u64(mut b.sc.dict_str_off)
+    clear_or_drop_u32(mut b.sc.codes)
+    clear_or_drop_u64(mut b.sc.def_bits)
+    clear_or_drop_u32(mut b.sc.level_codes)
+    clear_or_drop_u32(mut b.sc.repeat_codes)
+    clear_or_drop_u32(mut b.sc.starts)
+    clear_or_drop_u64(mut b.sc.sel_bits)
+    clear_or_drop_i64(mut b.sc.delta_vals)
+    b.sc.runs = .None
+    b.sc.unpacked = false
+    if b.codes.len() != BATCH { b.codes = Vec<u32> { items: std.buf.filled<u32>(BATCH, 0) } }
+    if b.dense.len() != BATCH { b.dense = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) } }
+    if b.hit.len() != BATCH { b.hit = Vec<u8> { items: std.buf.filled<u8>(BATCH, 0) } }
+    clear_or_drop_u8(mut b.lut)
+    clear_or_drop_u32(mut b.remap)
+    clear_or_drop_u32(mut b.picked)
+    clear_or_drop_u32(mut b.places)
+    clear_or_drop_u8(mut b.passes)
+    clear_or_drop_i64(mut b.high)
+    clear_or_drop_i64(mut b.dict_high)
+}
+
+/// Recycles a finished cursor's scratch buffers and Zstandard state for reuse on a later row group.
+pub fn ColumnCursor.into_scratch(move c: ColumnCursor) -> CursorScratch {
+    let ColumnCursor { sc, codes, dense, hit, lut, remap, picked, places, passes, high, dict_high, .. } = move c
+    let buf = CursorScratch {
+        sc: move sc,
+        codes: move codes,
+        dense: move dense,
+        hit: move hit,
+        lut: move lut,
+        remap: move remap,
+        picked: move picked,
+        places: move places,
+        passes: move passes,
+        high: move high,
+        dict_high: move dict_high,
+    }
+    buf.reset()
+    buf
+}
+
+priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor { cursor_new_with(spec, CursorScratch.new()) }
+
+priv fn cursor_new_with(spec: ChunkSpec, move buf: CursorScratch) -> ColumnCursor {
+    let CursorScratch { sc, codes, dense, hit, lut, remap, picked, places, passes, high, dict_high } = move buf
     let c = ColumnCursor {
         codec: spec.codec,
         pt: spec.phys_type,
@@ -268,19 +381,24 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
         dict_body: 0,
         dict_loaded: false,
         dict_len: 0,
-        lut: [],
+        lut: move lut,
         lut_lo: 0,
         lut_hi: 0,
         lut_ready: false,
-        remap: [],
+        remap: move remap,
         remap_ready: false,
-        codes: Vec<u32> { items: std.buf.filled<u32>(BATCH, 0) },
-        dense: Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) },
-        hit: Vec<u8> { items: std.buf.filled<u8>(BATCH, 0) },
+        codes: move codes,
+        picked: move picked,
+        places: move places,
+        passes: move passes,
+        dense: move dense,
+        high: move high,
+        dict_high: move dict_high,
+        hit: move hit,
         file: spec.file,
         chunk_home: spec.home,
         dict_home: spec.home,
-        sc: QueryScratch.new(),
+        sc: move sc,
         name: spec.name.clone(),
         stats: CursorStats {},
     }
@@ -292,8 +410,13 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
 /// Opens a chunk with no offset index: `bytes[start..start + len]` is the whole chunk. Every
 /// later call on the cursor takes the same `bytes`.
 pub fn cursor_open(bytes: [u8], spec: ChunkSpec, start: u64, len: u64) -> ColumnCursor fails { Error } {
+    cursor_open_with(bytes, spec, start, len, CursorScratch.new())?
+}
+
+/// [[cursor_open]] reusing pooled scratch buffers.
+pub fn cursor_open_with(bytes: [u8], spec: ChunkSpec, start: u64, len: u64, move buf: CursorScratch) -> ColumnCursor fails { Error } {
     if start > bytes.len() || len > bytes.len() - start { fail .Truncated }
-    let c = cursor_new(spec)
+    let c = cursor_new_with(spec, move buf)
     c.pos = start
     c.begin = start
     c.end = start + len
@@ -303,6 +426,11 @@ pub fn cursor_open(bytes: [u8], spec: ChunkSpec, start: u64, len: u64) -> Column
 /// Opens a chunk whose pages an offset index located. `dict` is the `(at, len)` of the dictionary
 /// page in `bytes`, with `len == 0` when there is none.
 pub fn cursor_open_pages(bytes: [u8], spec: ChunkSpec, dict: (u64, u64), move pages: Vec<PageRef>) -> ColumnCursor fails { Error } {
+    cursor_open_pages_with(bytes, spec, dict, move pages, CursorScratch.new())?
+}
+
+/// [[cursor_open_pages]] reusing pooled scratch buffers.
+pub fn cursor_open_pages_with(bytes: [u8], spec: ChunkSpec, dict: (u64, u64), move pages: Vec<PageRef>, move buf: CursorScratch) -> ColumnCursor fails { Error } {
     let rows: u64 = 0
     for p in pages {
         if p.fetched && (p.at > bytes.len() || p.len > bytes.len() - p.at) { fail .Truncated }
@@ -310,7 +438,7 @@ pub fn cursor_open_pages(bytes: [u8], spec: ChunkSpec, dict: (u64, u64), move pa
         rows += p.rows
     }
     if rows != spec.rows { fail .InvalidPage }
-    let c = cursor_new(spec)
+    let c = cursor_new_with(spec, move buf)
     let (at, len) = dict
     if len > 0 {
         if at > bytes.len() || len > bytes.len() - at { fail .Truncated }
@@ -391,31 +519,22 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
         let n: u64 = d.num_values.to_u64()
         let w: u64 = plain_width(c.pt, c.width)?
         if n > raw / w { fail .InvalidDictionary }
-        if pin == NO_PIN { unpack(c.codec, body, raw, true, mut c.sc)? }
-        let plain: [u8] = page_bytes(pin == NO_PIN, c.sc.dict_buf, file, pin)
-        if c.raw {
-            c.sc.dict_str_data.clear()
-            c.sc.dict_str_data.push_bytes(plain[0..n * w])
-            c.sc.dict_str_off.clear()
-            for i in 0..n + 1 { c.sc.dict_str_off.push(i * w) }
-            c.dict_len = n
-            c.dict_loaded = true
-            c.stats.bytes_read += blen
-            if wanted { file.kept[0].keep(c.file, c.dict_home, c.sc.dict_buf) }
-            return
-        }
-        c.sc.dict_i64 = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
-        if is_wide(c) {
-            c.dict_high = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
-            if !plain_be_words(plain[0..n * w], w, n, mut c.sc.dict_i64.slice_mut(0, n), mut c.dict_high.slice_mut(0, n)) { c.dict_high.clear() }
-        } else if c.change is .FromDays { nanos } {
-            times_of_days(plain, n, nanos, mut c.sc.dict_i64.slice_mut(0, n))?
+        if pin != NO_PIN {
+            with_page<Result<(), Error>>(false, [], file, pin, |pb: [u8]| -> Result<(), Error> { try decode_plain_dict(mut c, pb, n, w) })?
         } else {
-            plain_values(c.pt, w, plain, n, mut c.sc.dict_i64.slice_mut(0, n))?
+            unpack(c.codec, body, raw, true, mut c.sc)?
+            let raw_dict: Vec<u8> = std.mem.take(mut c.sc.dict_buf)
+            let res: Result<(), Error> = try decode_plain_dict(mut c, raw_dict.view_of(), n, w)
+            c.sc.dict_buf = move raw_dict
+            res?
         }
         c.dict_len = n
     } else {
-        c.dict_len = if pin == NO_PIN { load_dictionary_page(dh, body, c.codec, c.pt, mut c.sc)? } else { load_dictionary_page(dh, page_bytes(false, [], file, pin), .Uncompressed, c.pt, mut c.sc)? }
+        c.dict_len = if pin == NO_PIN {
+            load_dictionary_page(dh, body, c.codec, c.pt, mut c.sc)?
+        } else {
+            with_page<Result<u64, Error>>(false, [], file, pin, |pb: [u8]| -> Result<u64, Error> { try load_dictionary_page(dh, pb, .Uncompressed, c.pt, mut c.sc) })?
+        }
         if c.change != .None {
             if c.pt == .Int32 { c.sc.dict_i64 = Vec<i64> { items: [c.sc.dict_i32[i].to_i64() for i in 0..c.dict_len].items } }
             convert_units(c.change, mut c.sc.dict_i64.slice_mut(0, c.dict_len))?
@@ -427,6 +546,25 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
     if wanted { file.kept[0].keep(c.file, c.dict_home, c.sc.dict_buf) }
 }
 
+priv fn decode_plain_dict(mut c: ColumnCursor, plain: [u8], n: u64, w: u64) fails { Error } {
+    if c.raw {
+        c.sc.dict_str_data.clear()
+        c.sc.dict_str_data.push_bytes(plain[0..n * w])
+        c.sc.dict_str_off.clear()
+        for i in 0..n + 1 { c.sc.dict_str_off.push(i * w) }
+        return
+    }
+    c.sc.dict_i64 = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
+    if is_wide(c) {
+        c.dict_high = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
+        if !plain_be_words(plain[0..n * w], w, n, mut c.sc.dict_i64.slice_mut(0, n), mut c.dict_high.slice_mut(0, n)) { c.dict_high.clear() }
+    } else if c.change is .FromDays { nanos } {
+        times_of_days(plain, n, nanos, mut c.sc.dict_i64.slice_mut(0, n))?
+    } else {
+        plain_values(c.pt, w, plain, n, mut c.sc.dict_i64.slice_mut(0, n))?
+    }
+}
+
 /// Looks for a page of `size` bytes among those kept decompressed. If it is there, the next [[unpack]]
 /// into the same buffer has nothing to do. Returns whether the page should be kept once it is unpacked.
 priv fn ask_kept(from: Source, codec: CompressionCodec, file: u64, home: u64, packed: u64, size: u64, dict: bool, mut sc: QueryScratch, mut stats: CursorStats) -> bool {
@@ -435,7 +573,7 @@ priv fn ask_kept(from: Source, codec: CompressionCodec, file: u64, home: u64, pa
         stats.bytes_used += packed
         return false
     }
-    let f: pages.Found = if is_stored(codec, packed, size) { .Unknown } else if dict { from.kept[0].find(file, home, size, mut sc.dict_buf) } else { from.kept[0].find(file, home, size, mut sc.page_buf) }
+    let f: pages.Found = if dict { from.kept[0].find(file, home, size, mut sc.dict_buf) } else { from.kept[0].find(file, home, size, mut sc.page_buf) }
     sc.unpacked = f == .Here
     if sc.unpacked { stats.bytes_kept += size } else {
         sc.unpacked = if dict { from.kept[0].take_ahead(file, home, size, mut sc.dict_buf) } else { from.kept[0].take_ahead(file, home, size, mut sc.page_buf) }
@@ -443,10 +581,6 @@ priv fn ask_kept(from: Source, codec: CompressionCodec, file: u64, home: u64, pa
     if !sc.unpacked { stats.bytes_used += packed }
     f == .Wanted
 }
-
-/// Whether a page is nearly all literals, as those of dictionary codes are. Decompressing it is a copy, and so is taking it
-/// from the pages kept.
-priv fn is_stored(codec: CompressionCodec, packed: u64, size: u64) -> bool { codec is .Snappy | .Lz4 | .Lz4Raw && packed >= size - size / 16 }
 
 priv fn page_encoding(h: PageHeader) -> Option<Encoding> {
     if h.data_v1 is .Some(d) { return .Some(d.encoding) }
@@ -498,11 +632,23 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     let words: bool = c.rowed || page_encoding(hdr) is .Some(.Rle | .DeltaBinaryPacked | .DeltaByteArray | .DeltaLengthByteArray) || c.pt == .Boolean || c.change != .None
     let need: u64 = (if c.codec == .Uncompressed { 0 } else { hdr.uncompressed_page_size.to_u64() }) + (if twice { hdr.uncompressed_page_size.to_u64() } else { 0 }) + (if words { data_page_num_values(hdr)? * 12 } else { 0 })
     c.held.page = file.take(c.held.page, need, c.name, c.home)?
-    // The levels of other pages are elsewhere, or read by other code.
-    c.pin = if c.rowed || c.leveled || hdr.data_v1 is .None { NO_PIN } else { pin_of(file, c.codec, c.home, unpacked_size(hdr)) }
+    // Leveled and rowed pages are read by separate paths that own their buffers.
+    c.pin = if c.rowed || c.leveled || !(hdr.page_type is .DataPage | .DataPageV2) { NO_PIN } else { pin_of(file, c.codec, c.home, unpacked_size(hdr)) }
     if c.pin != NO_PIN { c.stats.bytes_kept += unpacked_size(hdr) }
     let wanted: bool = c.pin == NO_PIN && ask_kept(file, c.codec, c.file, c.home, packed_size(hdr), unpacked_size(hdr), false, mut c.sc, mut c.stats)
-    let pp: PreparedPage = if c.pin != NO_PIN { prepare_data_page(hdr, page_bytes(false, [], file, c.pin), .Uncompressed, c.optional, mut c.sc)? } else if c.rowed { prepare_rowed_page(hdr, body, c.codec, mut c.sc)? } else if c.leveled { prepare_leveled_page(hdr, body, c.codec, c.repeats, mut c.sc)? } else { prepare_data_page(hdr, body, c.codec, c.optional, mut c.sc)? }
+    let pp: PreparedPage = if c.pin != NO_PIN && hdr.page_type == .DataPage {
+        with_page<Result<PreparedPage, Error>>(false, [], file, c.pin, |pb: [u8]| -> Result<PreparedPage, Error> {
+            try prepare_data_page(hdr, pb, .Uncompressed, c.optional, mut c.sc)
+        })?
+    } else if c.pin != NO_PIN {
+        prepare_data_page(hdr, body, c.codec, c.optional, mut c.sc, true)?
+    } else if c.rowed {
+        prepare_rowed_page(hdr, body, c.codec, mut c.sc)?
+    } else if c.leveled {
+        prepare_leveled_page(hdr, body, c.codec, c.repeats, mut c.sc)?
+    } else {
+        prepare_data_page(hdr, body, c.codec, c.optional, mut c.sc)?
+    }
     if wanted && pp.in_page_buf { file.kept[0].keep(c.file, c.home, c.sc.page_buf) }
     c.pending = false
     c.stats.bytes_read += c.body_len
@@ -512,45 +658,51 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     c.val_at = if pp.in_page_buf || c.pin != NO_PIN { pp.val_start } else { c.body + pp.val_start }
     c.val_end = c.val_at + pp.val_len
     if c.pt == .Boolean && (pp.encoding == .Plain || pp.encoding == .Rle) {
-        let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
-        ints_from_bools(src, pp.encoding == .Plain, pp.non_null, mut c.sc.codes, mut c.sc.delta_vals)?
+        if c.pin != NO_PIN && file.pins is .Some(pins) {
+            let res: Result<(), Error> = pins[c.pin].with(|pg: Vec<u8>| -> Result<(), Error> {
+                try ints_from_bools(pg.view_of()[c.val_at..c.val_end], pp.encoding == .Plain, pp.non_null, mut c.sc.codes, mut c.sc.delta_vals)
+            })
+            res?
+        } else {
+            let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file.bytes[c.val_at..c.val_end] }
+            ints_from_bools(src, pp.encoding == .Plain, pp.non_null, mut c.sc.codes, mut c.sc.delta_vals)?
+        }
         c.mode = .Delta
         c.val_at = 0
         c.val_end = c.sc.delta_vals.len()
     } else if pp.encoding == .Plain {
         c.mode = .Plain
     } else if pp.encoding == .DeltaLengthByteArray && c.pt == .ByteArray && !c.rowed {
-        let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
-        let p: u64 = decode_delta_prefix_i64(src, pp.non_null, true, mut c.sc.delta_vals)?
-        check_lengths(c.sc.delta_vals, src.len() - p)?
+        let p: u64 = if c.pin != NO_PIN && file.pins is .Some(pins) {
+            let res: Result<u64, Error> = pins[c.pin].with(|pg: Vec<u8>| -> Result<u64, Error> {
+                let src: [u8] = pg.view_of()[c.val_at..c.val_end]
+                let off: u64 = decode_delta_prefix_i64(src, pp.non_null, true, mut c.sc.delta_vals) catch { e => return .Err(e) }
+                check_lengths(c.sc.delta_vals, src.len() - off) catch { e => return .Err(e) }
+                .Ok(off)
+            })
+            res?
+        } else {
+            let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file.bytes[c.val_at..c.val_end] }
+            let off: u64 = decode_delta_prefix_i64(src, pp.non_null, true, mut c.sc.delta_vals)?
+            check_lengths(c.sc.delta_vals, src.len() - off)?
+            off
+        }
         c.mode = .Lengths
         c.val_at += p
         c.len_at = 0
     } else if pp.encoding == .DeltaLengthByteArray || pp.encoding == .DeltaByteArray || pp.encoding == .ByteStreamSplit || pp.encoding == .Alp {
         // Rewritten as plain values, which then replace the page in its buffer.
         let plain: Vec<u8> = std.mem.take(mut c.sc.dict_buf)
-        let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
-        if pp.encoding == .ByteStreamSplit {
-            plain_from_split(src, plain_width(c.pt, c.width)?, pp.non_null, mut plain)?
-        } else if pp.encoding == .Alp && (c.pt == .Double || c.pt == .Float) {
-            // Equal values take no bits, so the page's size says little about that of its values.
-            let w: u64 = if c.pt == .Double { 8 } else { 4 }
-            c.held.page = file.take(c.held.page, need + pp.non_null * w, c.name, c.home)?
-            plain_from_alp(src, w, pp.non_null, mut plain)?
-        } else if c.pt == .FixedLenByteArray && pp.encoding == .DeltaByteArray {
-            let s: SharedStrings = shared_strings(src, pp.non_null, mut c.sc.delta_vals)?
-            c.held.page = file.take(c.held.page, need + s.size, c.name, c.home)?
-            plain_from_delta_strings(src, s, c.sc.delta_vals, mut plain)
-            drop_lengths(mut plain, plain_width(c.pt, c.width)?)?
-        } else if c.pt != .ByteArray {
-            fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
-        } else if pp.encoding == .DeltaLengthByteArray {
-            plain_from_delta_lengths(src, pp.non_null, mut c.sc.delta_vals, mut plain)?
+        let held_page: u64 = if c.pin != NO_PIN && file.pins is .Some(pins) {
+            let res: Result<u64, Error> = pins[c.pin].with(|pg: Vec<u8>| -> Result<u64, Error> {
+                try rewrite_to_plain(pg.view_of()[c.val_at..c.val_end], pp, c.pt, c.width, c.name, c.home, c.held.page, need, file, mut c.sc.delta_vals, mut plain)
+            })
+            res?
         } else {
-            let s: SharedStrings = shared_strings(src, pp.non_null, mut c.sc.delta_vals)?
-            c.held.page = file.take(c.held.page, need + s.size, c.name, c.home)?
-            plain_from_delta_strings(src, s, c.sc.delta_vals, mut plain)
+            let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file.bytes[c.val_at..c.val_end] }
+            rewrite_to_plain(src, pp, c.pt, c.width, c.name, c.home, c.held.page, need, file, mut c.sc.delta_vals, mut plain)?
         }
+        c.held.page = held_page
         c.sc.dict_buf = std.mem.replace(mut c.sc.page_buf, move plain)
         c.mode = .Plain
         c.in_buf = true
@@ -562,14 +714,22 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         if pp.val_len == 0 {
             if pp.non_null > 0 { fail .Truncated }
         } else {
-            let bw: u64 = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at].to_u64()
+            let bw: u64 = with_page<u64>(c.in_buf, c.sc.page_buf, file, c.pin, |pg: [u8]| -> u64 { pg[c.val_at].to_u64() })
             if bw > 32 { fail .InvalidBitWidth { width: bw } }
             c.rle = RleState { pos: c.val_at + 1, bw: bw, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
         }
     } else if pp.encoding == .DeltaBinaryPacked && (c.pt == .Int32 || c.pt == .Int64) {
         c.mode = .Delta
-        let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
-        let _ = decode_delta_binary_packed_i64(src, pp.non_null, c.pt == .Int32, mut c.sc.delta_vals)?
+        if c.pin != NO_PIN && file.pins is .Some(pins) {
+            let res: Result<(), Error> = pins[c.pin].with(|pg: Vec<u8>| -> Result<(), Error> {
+                let _ = decode_delta_binary_packed_i64(pg.view_of()[c.val_at..c.val_end], pp.non_null, c.pt == .Int32, mut c.sc.delta_vals) catch { e => return .Err(e) }
+                .Ok(())
+            })
+            res?
+        } else {
+            let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file.bytes[c.val_at..c.val_end] }
+            let _ = decode_delta_binary_packed_i64(src, pp.non_null, c.pt == .Int32, mut c.sc.delta_vals)?
+        }
         c.val_at = 0
         c.val_end = c.sc.delta_vals.len()
     } else {
@@ -577,10 +737,20 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     }
     if c.change != .None && c.mode is .Plain | .Delta {
         if c.mode == .Plain {
-            let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
             c.sc.delta_vals = Vec<i64> { items: std.buf.filled<i64>(pp.non_null, 0) }
-            let out: [i64] = c.sc.delta_vals.slice_mut(0, pp.non_null)
-            if c.change is .FromDays { nanos } { times_of_days(src, pp.non_null, nanos, mut out)? } else { plain_values(c.pt, plain_width(c.pt, c.width)?, src, pp.non_null, mut out)? }
+            let pw: u64 = if c.change is .FromDays { .. } { 0 } else { plain_width(c.pt, c.width)? }
+            if c.pin != NO_PIN && file.pins is .Some(pins) {
+                let res: Result<(), Error> = pins[c.pin].with(|pg: Vec<u8>| -> Result<(), Error> {
+                    let src: [u8] = pg.view_of()[c.val_at..c.val_end]
+                    let out: [i64] = c.sc.delta_vals.slice_mut(0, pp.non_null)
+                    if c.change is .FromDays { nanos } { try times_of_days(src, pp.non_null, nanos, mut out) } else { try plain_values(c.pt, pw, src, pp.non_null, mut out) }
+                })
+                res?
+            } else {
+                let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file.bytes[c.val_at..c.val_end] }
+                let out: [i64] = c.sc.delta_vals.slice_mut(0, pp.non_null)
+                if c.change is .FromDays { nanos } { times_of_days(src, pp.non_null, nanos, mut out)? } else { plain_values(c.pt, pw, src, pp.non_null, mut out)? }
+            }
             c.mode = .Delta
             c.val_at = 0
             c.val_end = pp.non_null
@@ -593,6 +763,35 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         cursor_drop_values(mut c, file, r)?
         c.page_row = r
     }
+}
+
+/// Rewrites DeltaLengthByteArray / DeltaByteArray / ByteStreamSplit / Alp payloads into plain bytes in `plain`.
+priv fn rewrite_to_plain(
+    src: [u8], pp: PreparedPage, pt: PhysicalType, width: u64, name: str, home: u64, held_page: u64, need: u64,
+    file: Source, mut delta_vals: Vec<i64>, mut plain: Vec<u8>,
+) -> u64 fails { Error } {
+    let hp: u64 = held_page
+    if pp.encoding == .ByteStreamSplit {
+        plain_from_split(src, plain_width(pt, width)?, pp.non_null, mut plain)?
+    } else if pp.encoding == .Alp && (pt == .Double || pt == .Float) {
+        let w: u64 = if pt == .Double { 8 } else { 4 }
+        hp = file.take(hp, need + pp.non_null * w, name, home)?
+        plain_from_alp(src, w, pp.non_null, mut plain)?
+    } else if pt == .FixedLenByteArray && pp.encoding == .DeltaByteArray {
+        let s: SharedStrings = shared_strings(src, pp.non_null, mut delta_vals)?
+        hp = file.take(hp, need + s.size, name, home)?
+        plain_from_delta_strings(src, s, delta_vals, mut plain)
+        drop_lengths(mut plain, plain_width(pt, width)?)?
+    } else if pt != .ByteArray {
+        fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+    } else if pp.encoding == .DeltaLengthByteArray {
+        plain_from_delta_lengths(src, pp.non_null, mut delta_vals, mut plain)?
+    } else {
+        let s: SharedStrings = shared_strings(src, pp.non_null, mut delta_vals)?
+        hp = file.take(hp, need + s.size, name, home)?
+        plain_from_delta_strings(src, s, delta_vals, mut plain)
+    }
+    hp
 }
 
 /// How many of the page's rows `c.page_row..c.page_row + rows` hold a value.
@@ -617,7 +816,15 @@ priv fn cursor_drop_values(mut c: ColumnCursor, file: Source, rows: u64) fails {
     let nn: u64 = cursor_non_null(c, rows)
     match c.mode {
         .Dict => {
-            rle_skip(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn)?
+            if c.pin != NO_PIN && file.pins is .Some(pins) {
+                let res: Result<(), Error> = pins[c.pin].with(|pg: Vec<u8>| -> Result<(), Error> {
+                    try rle_skip(pg.view_of()[0..c.val_end], mut c.rle, nn)
+                })
+                res?
+            } else {
+                let src: [u8] = if c.in_buf { c.sc.page_buf[0..c.val_end] } else { file.bytes[0..c.val_end] }
+                rle_skip(src, mut c.rle, nn)?
+            }
         }
         .Delta => {
             if nn > c.val_end - c.val_at { fail .Truncated }
@@ -627,15 +834,18 @@ priv fn cursor_drop_values(mut c: ColumnCursor, file: Source, rows: u64) fails {
         .Absent => {}
         .Plain => {
             if c.pt == .ByteArray {
-                let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
-                let p: u64 = c.val_at
-                for _ in 0..nn {
-                    if c.val_end - p < 4 { fail .Truncated }
-                    let sl: u64 = std.bytes.load_u32_le(src, p).to_u64()
-                    if sl > c.val_end - p - 4 { fail .Truncated }
-                    p += 4 + sl
-                }
-                c.val_at = p
+                let next_p: u64 = with_page<Result<u64, Error>>(c.in_buf, c.sc.page_buf, file, c.pin, |pg: [u8]| -> Result<u64, Error> {
+                    let src: [u8] = pg[0..c.val_end]
+                    let p: u64 = c.val_at
+                    for _ in 0..nn {
+                        if c.val_end - p < 4 { return .Err(.Truncated) }
+                        let sl: u64 = std.bytes.load_u32_le(src, p).to_u64()
+                        if sl > c.val_end - p - 4 { return .Err(.Truncated) }
+                        p += 4 + sl
+                    }
+                    .Ok(p)
+                })?
+                c.val_at = next_p
             } else {
                 let w: u64 = plain_width(c.pt, c.width)?
                 if nn > (c.val_end - c.val_at) / w { fail .Truncated }
@@ -763,9 +973,16 @@ priv fn cursor_advance(mut c: ColumnCursor, rows: u64) {
 
 /// Unpacks `nn` dictionary codes into `c.codes[0..nn]`, each checked against the dictionary.
 priv fn cursor_codes(mut c: ColumnCursor, file: Source, nn: u64) fails { Error } {
-    let dst: [u32] = c.codes.slice_mut(0, nn)
-    rle_fill(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, mut dst)?
-    if nn > 0 && codes_max(dst).to_u64() >= c.dict_len { fail .InvalidDictionary }
+    if c.pin != NO_PIN && file.pins is .Some(pins) {
+        let res: Result<(), Error> = pins[c.pin].with(|pg: Vec<u8>| -> Result<(), Error> {
+            try rle_fill(pg.view_of()[0..c.val_end], mut c.rle, nn, mut c.codes.slice_mut(0, nn))
+        })
+        res?
+    } else {
+        let src: [u8] = if c.in_buf { c.sc.page_buf[0..c.val_end] } else { file.bytes[0..c.val_end] }
+        rle_fill(src, mut c.rle, nn, mut c.codes.slice_mut(0, nn))?
+    }
+    if nn > 0 && codes_max(c.codes[0..nn]).to_u64() >= c.dict_len { fail .InvalidDictionary }
 }
 
 /// Decodes `nn` consecutive integers into `out`, sign-extending `INT32`.
@@ -799,12 +1016,20 @@ priv fn cursor_ints(mut c: ColumnCursor, file: Source, nn: u64, mut out: [i64]) 
             let w: u64 = plain_width(c.pt, c.width)?
             if nn > (c.val_end - c.val_at) / w { fail .Truncated }
             let end: u64 = c.val_at + nn * w
-            let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..end]
             if is_wide(c) {
                 if c.high.len() == 0 { c.high = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) } }
-                c.over = plain_be_words(src, w, nn, mut out, mut c.high.slice_mut(0, nn))
+                if c.pin != NO_PIN && file.pins is .Some(pins) {
+                    c.over = pins[c.pin].with(|pg: Vec<u8>| -> bool {
+                        plain_be_words(pg.view_of()[c.val_at..end], w, nn, mut out, mut c.high.slice_mut(0, nn))
+                    })
+                } else {
+                    let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..end] } else { file.bytes[c.val_at..end] }
+                    c.over = plain_be_words(src, w, nn, mut out, mut c.high.slice_mut(0, nn))
+                }
             } else {
-                plain_values(c.pt, w, src, nn, mut out)?
+                with_page<Result<(), Error>>(c.in_buf, c.sc.page_buf, file, c.pin, |pg: [u8]| -> Result<(), Error> {
+                    try plain_values(c.pt, w, pg[c.val_at..end], nn, mut out)
+                })?
             }
             c.val_at = end
         }
@@ -1023,30 +1248,34 @@ priv fn number_picked(mut c: ColumnCursor, m: u64, given: Option<view StrTable>,
 @overflow(wrap)
 priv fn find_plain(mut c: ColumnCursor, file: Source, n: u64, t: StrTable, among: [u64], mut out: [u32]) fails { Error } requires n <= out.len() {
     let first: u64 = c.len_at
-    let p: u64 = c.val_at
+    let start_p: u64 = c.val_at
     let end: u64 = if c.mode == .Lengths { use_lengths(mut c, n)? } else { c.val_end }
-    let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..end]
-    let from: [u64; 64] = [0u64; 64]
-    let to: [u64; 64] = [0u64; 64]
-    let at: u64 = 0
-    while at < n {
-        let k: u64 = std.num.min(64, n - at)
-        for i in 0..k {
-            let size: u64 = c.width
-            if c.mode == .Lengths { size = c.sc.delta_vals[first + at + i].to_u64() } else if !c.raw {
-                if end - p < 4 { fail .Truncated }
-                size = std.bytes.load_u32_le(src, p).to_u64()
-                p += 4
+    let next_p: u64 = with_page<Result<u64, Error>>(c.in_buf, c.sc.page_buf, file, c.pin, |pg: [u8]| -> Result<u64, Error> {
+        let src: [u8] = pg[0..end]
+        let p: u64 = start_p
+        let from: [u64; 64] = [0u64; 64]
+        let to: [u64; 64] = [0u64; 64]
+        let at: u64 = 0
+        while at < n {
+            let k: u64 = std.num.min(64, n - at)
+            for i in 0..k {
+                let size: u64 = c.width
+                if c.mode == .Lengths { size = c.sc.delta_vals[first + at + i].to_u64() } else if !c.raw {
+                    if end - p < 4 { return .Err(.Truncated) }
+                    size = std.bytes.load_u32_le(src, p).to_u64()
+                    p += 4
+                }
+                if size > end - p { return .Err(.Truncated) }
+                from[i] = p
+                p += size
+                to[i] = p
             }
-            if size > end - p { fail .Truncated }
-            from[i] = p
-            p += size
-            to[i] = p
+            t.find_spans(src, from[0..k], to[0..k], among, mut out[at..at + k])
+            at += k
         }
-        t.find_spans(src, from[0..k], to[0..k], among, mut out[at..at + k])
-        at += k
-    }
-    if c.mode != .Lengths { c.val_at = p }
+        .Ok(p)
+    })?
+    if c.mode != .Lengths { c.val_at = next_p }
 }
 
 /// Numbers strings by `given`, or else by `names`, which then gets those it lacks.
@@ -1087,40 +1316,50 @@ priv fn number_strings(
             let from: u64 = c.len_at
             let p: u64 = c.val_at
             let end: u64 = use_lengths(mut c, nn)?
-            let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[p..end]
-            if names.loose && among.len() == 0 {
-                let id: u32 = names.add_all(src, c.sc.delta_vals[from..from + nn])
-                for i in 0..nn { out[at + i] = id + i.to_u32() }
-            } else {
-                let q: u64 = 0
-                for i in 0..nn {
-                    let x: [u8] = src[q..q + c.sc.delta_vals[from + i].to_u64()]
-                    out[at + i] = if !bloom_has_text(among, x) { NO_ID } else if names.loose { names.add(x) } else { names.intern(x) }
-                    q += x.len()
+            with_page<()>(c.in_buf, c.sc.page_buf, file, c.pin, |pg: [u8]| {
+                let src: [u8] = pg[p..end]
+                if names.loose && among.len() == 0 {
+                    let id: u32 = names.add_all(src, c.sc.delta_vals[from..from + nn])
+                    for i in 0..nn { out[at + i] = id + i.to_u32() }
+                } else {
+                    let q: u64 = 0
+                    for i in 0..nn {
+                        let x: [u8] = src[q..q + c.sc.delta_vals[from + i].to_u64()]
+                        out[at + i] = if !bloom_has_text(among, x) { NO_ID } else if names.loose { names.add(x) } else { names.intern(x) }
+                        q += x.len()
+                    }
                 }
-            }
+            })
         } else if c.raw {
-            let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
-            let p: u64 = c.val_at
-            for i in 0..nn {
-                if c.val_end - p < c.width { fail .Truncated }
-                let x: [u8] = src[p..p + c.width]
-                out[at + i] = if !bloom_has_text(among, x) { NO_ID } else if names.loose { names.add(x) } else { names.intern(x) }
-                p += c.width
-            }
-            c.val_at = p
+            let start_p: u64 = c.val_at
+            let next_p: u64 = with_page<Result<u64, Error>>(c.in_buf, c.sc.page_buf, file, c.pin, |pg: [u8]| -> Result<u64, Error> {
+                let src: [u8] = pg[0..c.val_end]
+                let p: u64 = start_p
+                for i in 0..nn {
+                    if c.val_end - p < c.width { return .Err(.Truncated) }
+                    let x: [u8] = src[p..p + c.width]
+                    out[at + i] = if !bloom_has_text(among, x) { NO_ID } else if names.loose { names.add(x) } else { names.intern(x) }
+                    p += c.width
+                }
+                .Ok(p)
+            })?
+            c.val_at = next_p
         } else {
-            let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
-            let p: u64 = c.val_at
-            for i in 0..nn {
-                if c.val_end - p < 4 { fail .Truncated }
-                let sl: u64 = std.bytes.load_u32_le(src, p).to_u64()
-                if sl > c.val_end - p - 4 { fail .Truncated }
-                let x: [u8] = src[p + 4..p + 4 + sl]
-                out[at + i] = if !bloom_has_text(among, x) { NO_ID } else if names.loose { names.add(x) } else { names.intern(x) }
-                p += 4 + sl
-            }
-            c.val_at = p
+            let start_p: u64 = c.val_at
+            let next_p: u64 = with_page<Result<u64, Error>>(c.in_buf, c.sc.page_buf, file, c.pin, |pg: [u8]| -> Result<u64, Error> {
+                let src: [u8] = pg[0..c.val_end]
+                let p: u64 = start_p
+                for i in 0..nn {
+                    if c.val_end - p < 4 { return .Err(.Truncated) }
+                    let sl: u64 = std.bytes.load_u32_le(src, p).to_u64()
+                    if sl > c.val_end - p - 4 { return .Err(.Truncated) }
+                    let x: [u8] = src[p + 4..p + 4 + sl]
+                    out[at + i] = if !bloom_has_text(among, x) { NO_ID } else if names.loose { names.add(x) } else { names.intern(x) }
+                    p += 4 + sl
+                }
+                .Ok(p)
+            })?
+            c.val_at = next_p
         }
         if !c.all_valid {
             let k: u64 = nn

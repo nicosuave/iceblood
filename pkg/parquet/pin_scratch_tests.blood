@@ -1,0 +1,164 @@
+/// Unit tests for DataPageV2 zero-copy pinning, binary-searched pin lookup, and CursorScratch reuse.
+namespace parquet
+
+priv fn push_ti32(mut b: std.bytes.Bytes, fid: i16, mut last: i16, v: i64) {
+    push_field_hdr(mut b, fid, mut last, CT_I32)
+    push_uvarint(mut b, zigzag_i64(v))
+}
+
+priv fn make_v2_chunk(def_bytes: [u8], packed_vals: [u8], raw_vals_len: u64, num_rows: u64, num_nulls: u64) -> Vec<u8> {
+    let comp: u64 = def_bytes.len() + packed_vals.len()
+    let uncomp: u64 = def_bytes.len() + raw_vals_len
+    let b = std.bytes.Bytes.new()
+    let last: i16 = 0
+    push_ti32(mut b, 1, mut last, 3)
+    push_ti32(mut b, 2, mut last, uncomp.to_i64())
+    push_ti32(mut b, 3, mut last, comp.to_i64())
+    push_field_hdr(mut b, 8, mut last, CT_STRUCT)
+    let sub: i16 = 0
+    push_ti32(mut b, 1, mut sub, num_rows.to_i64())
+    push_ti32(mut b, 2, mut sub, num_nulls.to_i64())
+    push_ti32(mut b, 3, mut sub, num_rows.to_i64())
+    push_ti32(mut b, 4, mut sub, 0)
+    push_ti32(mut b, 5, mut sub, def_bytes.len().to_i64())
+    push_ti32(mut b, 6, mut sub, 0)
+    push_field_hdr(mut b, 7, mut sub, CT_BOOL_TRUE)
+    b.push_byte(CT_STOP)
+    b.push_byte(CT_STOP)
+    b.push_bytes(def_bytes)
+    b.push_bytes(packed_vals)
+    b.view_of().to_vec()
+}
+
+priv fn make_v1_chunk(packed_vals: [u8], raw_vals_len: u64, num_rows: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let last: i16 = 0
+    push_ti32(mut b, 1, mut last, 0)
+    push_ti32(mut b, 2, mut last, raw_vals_len.to_i64())
+    push_ti32(mut b, 3, mut last, packed_vals.len().to_i64())
+    push_field_hdr(mut b, 5, mut last, CT_STRUCT)
+    let sub: i16 = 0
+    push_ti32(mut b, 1, mut sub, num_rows.to_i64())
+    push_ti32(mut b, 2, mut sub, 0)
+    push_ti32(mut b, 3, mut sub, 3)
+    push_ti32(mut b, 4, mut sub, 3)
+    b.push_byte(CT_STOP)
+    b.push_byte(CT_STOP)
+    b.push_bytes(packed_vals)
+    b.view_of().to_vec()
+}
+
+test "DataPageV2 pages with nulls pin zero-copy across Zstd, Snappy, and LZ4Raw" {
+    // 4 rows: [10, NULL, 30, 40]. Def levels bit-packed group of 8 bits: 0b0000_1101 = 0x0d.
+    let def_bytes: [u8; 2] = [3u8, 0x0du8]
+    let raw = std.bytes.Bytes.new()
+    for x in [10u64, 30, 40] { raw.push_u64_le(x) }
+    let snappy_lit: Vec<u8> = [24u8, 23u8 << 2]
+    snappy_lit.push_bytes(raw)
+    let lz4_packed: Vec<u8> = lz4.compress_block(raw)?
+    let codecs: Vec<(CompressionCodec, Vec<u8>)> = [
+        (.Zstd, std.compress.zstd.compress(raw)),
+        (.Snappy, move snappy_lit),
+        (.Lz4Raw, move lz4_packed),
+    ]
+    for (codec, packed) in move codecs {
+        let chunk: Vec<u8> = make_v2_chunk(def_bytes, packed, 24, 4, 1)
+        let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+        defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+        kept.push_linear(pages.Cache.new(1_048_576))
+        let f: u64 = kept[0].file("v2")
+        let spec = ChunkSpec { codec: codec, phys_type: .Int64, optional: true, rows: 4, file: f, home: 128 }
+        let out: Vec<i64> = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) }
+        let valid: Vec<u64> = Vec<u64> { items: std.buf.filled<u64>(BATCH_WORDS, 0) }
+        // Two passes: first records TinyLFU frequency, second admits decompressed values to cache.
+        for _ in 0..2 {
+            let c: ColumnCursor = cursor_open(chunk, spec, 0, chunk.len())?
+            let has_nulls: bool = cursor_read_i64(mut c, Source { bytes: chunk, kept: kept }, 4, mut out, mut valid)?
+            assert has_nulls && out[0] == 10 && out[2] == 30 && out[3] == 40 && (valid[0] & 0x0f) == 0x0d
+        }
+        let (homes, pins) = kept[0].pin(f, [128], 16)
+        assert homes == [128] && pins.len() == 1
+        // Corrupt the compressed values in the file while keeping header + uncompressed def levels intact.
+        let broken: Vec<u8> = chunk.clone()
+        let val_off: u64 = broken.len() - packed.len()
+        for i in val_off..val_off + std.num.min(8, packed.len()) { broken[i] = broken[i] ^ 255 }
+        let pin_res: Result<(bool, CursorStats), Error> = try {
+            let c_pin: ColumnCursor = cursor_open(broken, spec, 0, broken.len())?
+            let pinned_src = Source { bytes: broken, kept: kept, pins: .Some(pins.view_linear()), pin_homes: .Some(homes) }
+            let pin_nulls: bool = cursor_read_i64(mut c_pin, pinned_src, 4, mut out, mut valid)?
+            (pin_nulls, c_pin.stats)
+        }
+        kept[0].unpin(move pins)
+        let (pin_nulls, pin_stats) = pin_res?
+        assert pin_nulls && out[0] == 10 && out[2] == 30 && out[3] == 40 && (valid[0] & 0x0f) == 0x0d
+        assert pin_stats.bytes_kept == 24 && pin_stats.bytes_used == 0
+        // Without the pinned buffer, reading the corrupted file fails decompression.
+        let bad_c: ColumnCursor = cursor_open(broken, spec, 0, broken.len())?
+        let empty_kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+        defer { empty_kept.drain_with(|move c: pages.Cache| { c.close() }) }
+        assert (try cursor_read_i64(mut bad_c, Source { bytes: broken, kept: empty_kept }, 4, mut out, mut valid)) is .Err(_)
+    }
+}
+
+test "pin_of binary search finds every home above linear scan threshold" {
+    let pins: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    defer { pins.drain_with(|move b: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move b) }) }
+    let homes: Vec<u64> = []
+    for i in 0..40 {
+        let buf: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+        pins.push_linear(std.sync.Shared.new<Vec<u8>>(move buf))
+        homes.push((i + 1) * 100)
+    }
+    let empty_kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { empty_kept.drain_with(|move c: pages.Cache| { c.close() }) }
+    let src = Source { bytes: [], kept: empty_kept, pins: .Some(pins.view_linear()), pin_homes: .Some(homes) }
+    for i in 0..40 {
+        assert pin_of(src, .Zstd, (i + 1) * 100, 8) == i
+    }
+    assert pin_of(src, .Zstd, 50, 8) == NO_PIN
+    assert pin_of(src, .Zstd, 150, 8) == NO_PIN
+    assert pin_of(src, .Zstd, 5000, 8) == NO_PIN
+    assert pin_of(src, .Zstd, 100, 16) == NO_PIN
+    assert pin_of(src, .Uncompressed, 100, 8) == NO_PIN
+    assert pin_of(src, .Zstd, 100, 0) == NO_PIN
+}
+
+test "CursorScratch reuses buffers and Zstd state cleanly across chunks" {
+    let raw1 = std.bytes.Bytes.new()
+    for x in [100u64, 200, 300, 400] { raw1.push_u64_le(x) }
+    let zstd_chunk: Vec<u8> = make_v1_chunk(std.compress.zstd.compress(raw1), 32, 4)
+
+    let raw2 = std.bytes.Bytes.new()
+    for x in [7u64, 9, 11] { raw2.push_u64_le(x) }
+    let snappy_lit: Vec<u8> = [24u8, 23u8 << 2]
+    snappy_lit.push_bytes(raw2)
+    let def_bytes: [u8; 2] = [3u8, 0x0bu8] // rows 0, 1, 3 valid; row 2 null
+    let v2_chunk: Vec<u8> = make_v2_chunk(def_bytes, snappy_lit, 24, 4, 1)
+
+    let empty_kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { empty_kept.drain_with(|move c: pages.Cache| { c.close() }) }
+    let out: Vec<i64> = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) }
+    let valid: Vec<u64> = Vec<u64> { items: std.buf.filled<u64>(BATCH_WORDS, 0) }
+
+    let scratch: CursorScratch = CursorScratch.new()
+    // Pass 1: Zstd DataPage V1 via cursor_open_with.
+    let spec1 = ChunkSpec { codec: .Zstd, phys_type: .Int64, optional: false, rows: 4 }
+    let c1: ColumnCursor = cursor_open_with(zstd_chunk, spec1, 0, zstd_chunk.len(), move scratch)?
+    let nulls1: bool = cursor_read_i64(mut c1, Source { bytes: zstd_chunk, kept: empty_kept }, 4, mut out, mut valid)?
+    assert !nulls1 && out[0..4].to_vec() == [100, 200, 300, 400]
+    scratch = c1.into_scratch()
+
+    // Pass 2: reuse scratch on Snappy DataPage V2 with nulls via cursor_open_pages_with.
+    let spec2 = ChunkSpec { codec: .Snappy, phys_type: .Int64, optional: true, rows: 4 }
+    let refs: Vec<PageRef> = [PageRef { rows: 4, at: 0, len: v2_chunk.len(), fetched: true }]
+    let c2: ColumnCursor = cursor_open_pages_with(v2_chunk, spec2, (0, 0), move refs, move scratch)?
+    let nulls2: bool = cursor_read_i64(mut c2, Source { bytes: v2_chunk, kept: empty_kept }, 4, mut out, mut valid)?
+    assert nulls2 && out[0] == 7 && out[1] == 9 && out[3] == 11 && (valid[0] & 0x0f) == 0x0b
+    scratch = c2.into_scratch()
+
+    // Pass 3: reuse again on Zstd to verify Zstd.DecompressScratch remained intact across codec switches.
+    let c3: ColumnCursor = cursor_open_with(zstd_chunk, spec1, 0, zstd_chunk.len(), move scratch)?
+    let nulls3: bool = cursor_read_i64(mut c3, Source { bytes: zstd_chunk, kept: empty_kept }, 4, mut out, mut valid)?
+    assert !nulls3 && out[0..4].to_vec() == [100, 200, 300, 400]
+    let _ = c3.into_scratch()
+}
