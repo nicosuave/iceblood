@@ -91,13 +91,13 @@ CREATE TABLE sales.tickets (
 );
 ```
 
-Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `TIMETZ`, `TIME_NS`, `BIT`, `JSON`, `ENUM`, and `UNION` are stored as the Iceberg type that comes closest, and the table property `iceblood.type.<field_id>` keeps the declared type. DuckDB's Iceberg extension rejects such columns.
+Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `TIMETZ`, `TIME_NS`, `BIT`, `JSON`, `ENUM`, and `UNION` are stored as the Iceberg type that comes closest, and the table property `iceblood.type.<field_id>` keeps the declared type. DuckDB's Iceberg extension rejects such columns. `TINYINT`, `SMALLINT`, `UTINYINT`, and `USMALLINT` columns are stored as `int`, `UINTEGER` as `long`, and `UBIGINT` as `decimal(20, 0)`, with the same property.
 
 - **Other engines** ignore the property and see valid Iceberg columns: `string`, `decimal(38, 0)` for `HUGEINT`, and for `UNION` a struct of `_member`, the position of the member from 0, and all members, of which the others are null.
-- **Values are checked when they are read**, as another engine may have written them. Text that is not of the declared type (`'later'` for an `INTERVAL`, a name the `ENUM` does not have) and a union with no or several members fail the query that reads them. Filters on an `ENUM` compare the stored text, so a query that does not return the value counts such rows.
-- **Pruning**: Filters that compare an `ENUM` with text use file and page statistics. Filters on the other types stored as text are evaluated for each row.
+- **Values are checked when they are read**, as another engine may have written them. Text that is not of the declared type (`'later'` for an `INTERVAL`, a name the `ENUM` does not have), a number outside the range of the declared type, and a union with no or several members fail the query that reads them. Filters on an `ENUM` or a number compare the stored value, so a query that does not return the value counts such rows.
+- **Pruning**: Filters on numbers, and those that compare an `ENUM` with text, use file and page statistics. Filters on the other types stored as text are evaluated for each row.
 - **Nested types**: The types also work inside lists, maps, and structs, except `ENUM`, which becomes `VARCHAR` there.
-- **Schema changes**: `ALTER COLUMN ... TYPE` to or from these types rewrites the column. Members cannot be added to a `UNION` or dropped from it. If another engine adds, drops, or moves its fields, the column reads as the stored struct. `CREATE OR REPLACE TABLE` in Spark and Trino keeps field ids and properties, so a new column with the name of an old one also keeps its declared type.
+- **Schema changes**: `ALTER COLUMN ... TYPE` to or from these types rewrites the column, except from a whole number to a wider one that Iceberg can promote the stored type to, such as `UTINYINT` to `INTEGER` or `BIGINT`. Members cannot be added to a `UNION` or dropped from it. If another engine adds, drops, or moves its fields, the column reads as the stored struct. `CREATE OR REPLACE TABLE` in Spark and Trino keeps field ids and properties, so a new column with the name of an old one also keeps its declared type.
 - **`HUGEINT`** is limited to 38 digits.
 
 ### Partition transforms
