@@ -44,6 +44,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [file-skipping](file-skipping/README.md) | Files opened, bytes and answers for 73 filters and aggregates, against DuckDB, and partitions whose values wrap round |
 | [nested](nested/README.md) | Lists, structs, maps, lambdas, `UNNEST`, correlated subqueries, changed schemas, default values |
 | [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
+| [damaged](damaged/README.md) | Real Parquet, ORC, Avro, CSV and JSON files and Iceberg tables with a few bytes changed: an error, or the right rows |
 | [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. Needs Java |
 | [dbt](dbt/README.md) | dbt's own test suite for adapters, on a REST catalog, a folder and a server |
 | [polaris](polaris/README.md) | A real Apache Polaris: `init.sql`, views, maintenance and random changes |

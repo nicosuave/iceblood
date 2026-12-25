@@ -5,7 +5,7 @@
 A file that iceblood reads has to have DuckDB's rows, or pyarrow's where DuckDB can't read it. One that it refuses is counted as
 unsupported if UNSUPPORTED names it and says why, and as a failure if one of the others can read it. Variants have variants.py.
 """
-import glob, os, sys
+import glob, os, re, sys
 from concurrent.futures import ThreadPoolExecutor
 import duckdb, pyarrow.parquet as pq
 import corpora
@@ -18,6 +18,8 @@ UNSUPPORTED = {
     'data/finite_vector': 'VECTOR, a draft', 'data/encrypt': 'encryption', 'data/uniform_encryption': 'encryption', 'data/aes256': 'encryption',
     'data/int96_from_spark': 'an INT96 whose day number overflowed in Spark', 'data/nation.dict-malformed': 'a dictionary page whose size is wrong', 'data/large_string_map.brotli': 'Brotli',
 }
+# Pages that don't fit their checksums, which the others only look at when asked to.
+CHECKSUMS = ('data/datapage_v1-corrupt-checksum', 'data/rle-dict-uncompressed-corrupt-checksum')
 # What differs from DuckDB on purpose, or because DuckDB is wrong.
 KNOWN = {'data/nested_structs.rust.parquet': 'DuckDB shows instants inside a struct without their zone'}
 
@@ -32,10 +34,10 @@ def one(f):
     try: arrow = pq.read_table(f)
     except Exception: arrow = None
     if names is None:
-        if name.startswith('bad_data/') or d[0] is None and arrow is None: return 'refused, damaged', name, rows
+        if name.startswith(('bad_data/', *CHECKSUMS)) or d[0] is None and arrow is None: return 'refused, damaged', name, rows
         return 'REFUSED', name, f"{rows} | DuckDB {'can' if d[0] is not None else 'cannot'}, pyarrow {'can' if arrow is not None else 'cannot'}"
     if d[0] is not None:
-        a, b = sorted(map(tuple, rows)), sorted(tuple({'-0.0': '0.0', '-nan': 'nan'}.get(x, x) for x in r) for r in d[1])  # iceblood has one zero and one NaN, see docs/functions.md.
+        a, b = sorted(map(tuple, rows)), sorted(tuple(re.sub(r'(?<![\w.])-(0\.0|nan)(?![\w.])', r'\1', x) for x in r) for r in d[1])  # iceblood has one zero and one NaN, see docs/functions.md.
         if names == d[0] and a == b: return 'same as DuckDB', name, ''
         if name in KNOWN: return 'known difference', name, KNOWN[name]
         return 'WRONG', name, f'{len(a)} rows, DuckDB {len(b)}: {str([(x, y) for x, y in zip(a, b) if x != y][:1])[:400]}'
