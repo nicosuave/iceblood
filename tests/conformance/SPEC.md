@@ -37,7 +37,7 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | `next-row-id`, `first-row-id`, `added-rows` of table and snapshot | 3 | `spec:metadata.required`, `spec:snapshot.added-rows` | metadata |
 | `first_row_id` of data manifests, none for deletes | 3 | `spec:row-ids.manifests-have-one`, `spec:row-ids.no-deletes` | foreign |
 | Existing files keep an explicit `first_row_id` | 3 | `spec:row-ids.existing-have-one` | foreign |
-| A changed row keeps `_row_id` and gets a new `_last_updated_sequence_number` | 3 | writes, foreign: Spark reads both before and after each statement | not selectable in iceblood (`REFUSED` in duckdb) |
+| A changed row keeps `_row_id` and gets a new `_last_updated_sequence_number` | 3 | writes, foreign: Spark reads both before and after each statement | foreign, writes: `virtual` compares both columns, `filename` and `file_row_number` with Spark's metadata columns; `pkg/engine/virtual_columns_tests.blood` |
 | Upgraded tables: null until the first commit in version 3 | 3 | writes | foreign |
 
 ## Partitioning and sorting

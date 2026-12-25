@@ -23,7 +23,7 @@ python3 tests/conformance/foreign.py ./iceblood
 | `vectors.py` | Their deletion vectors, put in the place of the one of a table, whole and damaged |
 | `crafted.py` | Tables that the specification allows and no writer at hand makes: partition columns promoted, unknown transforms, position deletes with rows, projection of missing columns, files in another order than they claim |
 | `writes.py` | 29 tables that iceblood writes: types, partition transforms, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, compaction, evolution, tags, branches and upgrades. After each statement Spark, Trino, PyIceberg, DuckDB and iceblood read the table, and `spec.py` checks its files |
-| `foreign.py` | 60 tables that Spark, Trino, PyIceberg and Flink write, in Parquet, ORC and Avro, read by iceblood, then changed by it and read by all |
+| `foreign.py` | 67 tables that Spark, Trino, PyIceberg and Flink write, in Parquet, ORC and Avro, read by iceblood, then changed by it and read by all |
 
 `writes.py` and `foreign.py` use Iceberg's REST catalog (`../spark/lab.py`), and DuckDB holds the expected rows. Without more arguments they run in up to four processes with 5 GB of memory each and take an hour or more;
 names or parts of them pick tables (`foreign.py ./iceblood flink_plain`). They fetch Spark, Trino and Flink once and need `pip install duckdb pyarrow pyiceberg fastavro backports.zstd pyspark`.
