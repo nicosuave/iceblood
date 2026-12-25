@@ -35,6 +35,12 @@ def members(cols):
     if R.random() < .3: where.append(C(["b.v < 25", "b.v > 60", "b.g <> 1", "b.k is not null", "b.s is null", "b.g = 1"]))
     given = [C([f"b.{c}", f"b.{c}", f"b.{c}", f"b.{c}", "null" if R.random() < .2 else f"coalesce(b.{c}, null)"]) for c in cols]
     q = f"select {C(['', '', 'distinct '])}{', '.join(given)} from {t} b" + (f" where {' and '.join(where)}" if where else "")
+    if not any("a." in w for w in where) and R.random() < .3:
+        # A grouping's keys and least and greatest values: null only where keys are, or all values of a group.
+        keys = cols[:R.randrange(len(cols) + 1)]
+        rest = [f"{C(['min', 'max'])}(b.{c}){C(['', '', '', ' filter (where b.v < 20)'])}" for c in cols[len(keys):]]
+        by = keys or C([[], ["g"], ["v"]])
+        return f"select {', '.join([f'b.{c}' for c in keys] + rest)} from {t} b" + (f" where {' and '.join(where)}" if where else "") + (f" group by {C(['', '', 'rollup '])}({', '.join(f'b.{c}' for c in by)})" if by else "")
     if not where and R.random() < .3: q = f"select {', '.join(f'b.{c}' for c in cols)} from {t} b where b.v < 9 union all select {', '.join(f'b.{c}' for c in cols)} from few b"
     return q
 
