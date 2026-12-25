@@ -86,7 +86,9 @@ def check_types():
         assert t.column("i").to_pylist() == list(range(200001))
         assert t.column("s").to_pylist() == [f"v{i}" if i % 3 == 0 else None for i in range(200001)]
         assert t.column("b").to_pylist() == [i % 2 == 0 for i in range(200001)]
-        raises(iceblood.DataError, lambda: c.sql("SELECT 170141183460469231731687303715884105727::hugeint AS h"), "38 digits", "22003")
+        most = (1 << 127) - 1
+        assert c.sql(f"SELECT {most}::hugeint AS h, [{most}::hugeint] AS l").fetchall() == [(most, [most])]
+        raises(iceblood.DataError, lambda: c.sql("SELECT 99999999999999999999999999999999999999::decimal(38, 0) + 1 AS d"), "38 digits", "22003")
 
 
 def check_parameters():
