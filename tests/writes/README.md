@@ -54,6 +54,8 @@
 - `writers_random.py ICEBLOOD SEED`: random statements of six writers at once on one table. Every snapshot must have the
   rows that DuckDB gets from the same statements in the order of the snapshots. `writers_random.py ICEBLOOD appends`:
   `UPDATE`s of 3 million rows beside `INSERT`s into another partition, for comparing two builds.
+- `many_commits.py ICEBLOOD [COMMITS [KIND.. [--catalog]]]`: how the time of one-row `DELETE`, `UPDATE`, `MERGE` and `INSERT` grows with the
+  commits before them, in versions 2 and 3, with the rows compared with a model. 720 commits of each take about a minute.
 - `metadata_costs.py ICEBLOOD [starve] [manifests] [converge] [clustering]`: an `UPDATE` beside appends to another partition,
   manifests read by a one-row `DELETE`, compactions one after the other, and a query before and after `rewrite_manifests`.
   Prints what it measured. `manifests` and `clustering` need `strace`; `starve` takes up to three minutes, the rest seconds.
