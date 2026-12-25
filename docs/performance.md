@@ -279,6 +279,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `apart` | Each reader of a `WITH` query that only names or filters a table reads the table itself |
 | `bar` | The scan stops looking at rows that can't be among the first of an order |
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
+| `case-filters` | `agg(CASE WHEN c THEN x END)` is computed as `agg(x) FILTER (WHERE c)` |
 | `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them |
 | `counts` | Counts and columns of one value come from metadata |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
@@ -322,7 +323,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
 | `together` | The groupings that the sides of a union end in run side by side |
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
-| `whole-windows` | Windows over whole partitions become groupings where repeated rows don't count |
+| `whole-windows` | Windows over whole partitions become groupings, which are joined to the rows where these are needed one by one |
 | `window-limit` | A top-N on a partition key is pushed below the window, with a fallback to the full window |
 | `winners` | The first rows of an order are found before their other columns are read, over one table |
 
@@ -355,7 +356,7 @@ Decoded footers of local Parquet files are kept as well, up to about 128 MB, so 
 
 The cache also gives way when the machine runs short of memory, whichever process took it: on Linux once less than a tenth of the machine's memory, or of the limit of a cgroup that the process is in, is available, on macOS once the system compresses 32 MB within half a second. It shrinks step by step to no less than a sixteenth of its size, and grows again 2 seconds after the shortage ends.
 
-Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. A grouping with `ORDER BY aggregate LIMIT n` may gather up to three quarters of the limit, less 256 MB per worker, as merging it needs little more; others half. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows. Row groups whose filters are done wait before they fetch their remaining columns once the scan holds a quarter of the budget. Spilled rows are encoded, and stay in memory in that form while they and the tables take less than half of the limit, so a stage may split its input without writing to `--temp`.
+Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. A grouping with `ORDER BY aggregate LIMIT n` may gather up to three quarters of the limit, less 256 MB per worker, as merging it needs little more; others half. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows. Row groups whose filters are done wait before they fetch their remaining columns once the scan holds a quarter of the budget. Spilled rows are encoded, and stay in memory in that form while they and the tables take less than half of the limit, so a stage may split its input without writing to `--temp`. While the pieces are worked on one by one, those that wait may take up to a quarter of the limit beyond that half; past it, the pieces needed last are written out.
 
 - **Out of memory**: A query fails with `out of memory` once it holds 125% of the limit plus 512 MB beside the cache. If it goes on growing, in a merge that can't be interrupted, the process removes its temporary files and exits.
 - **Overshoot**: Each worker holds at least one decompressed page and the row group it reads. With pages of 100 MB, plan for about 500 MB per worker.

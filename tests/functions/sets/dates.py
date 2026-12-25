@@ -18,7 +18,7 @@ TEMPLATES={
  'd':['epoch({w})','julian({w})',"extract(epoch from {w})",'epoch(tod)'],
  'w':["date_trunc('{U}',{w})","date_trunc('{P}',{w})",'last_day({w})','make_date(2020,abs(n)+1,m+1)','make_date(id*7-900,m+1,28)','make_date({i},{k},{k})','make_date(n)','make_time(m,n,d)','make_time(m,m,e*60)','make_timestamp(2020,m+1,m+1,m,m,e*60)','make_timestamp({i},{k},1,2,3,{r})','make_timestamp(w)','make_timestamp_ms(id*100000007)',
   'to_timestamp(d)','to_timestamp(id*12345.678)','to_timestamp({r})','epoch_ms(id*1234567890)','time_bucket({s},{w})','time_bucket({s},{D})','time_bucket({s},{w},{s})',"time_bucket({s},ts,timestamp '2001-02-03 04:05:06')",'time_bucket({s},ts,ts2)','time_bucket({s},day,day2)',
-  'date_add({w},{s})','{w}+{s}','{w}-{s}','day+n','{w}+to_days(3)','{w}+to_hours(5)','{w}-to_months(7)','{w}+to_seconds(1.5)','{R}','{R}','{R}'],
+  'date_add({w},{s})',"time_bucket(interval '{B}',tz,'{Z}')","make_timestamptz(2000+m,abs(m)%12+1,abs(id)%28+1,abs(m)%24,abs(n)%60,abs(d)%60,'{Z}')","make_date(row(2000+n,m+1,id%28+1))",'{w}+{s}','{w}-{s}','day+n','{w}+to_days(3)','{w}+to_hours(5)','{w}-to_months(7)','{w}+to_seconds(1.5)','{R}','{R}','{R}'],
  't':["strftime({w},'{F}')","strftime({w},'{F}')","strftime('{F}',{w})",'dayname({w})','monthname({w})'],
 }
-FILLS={'R':reading,'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS)}
+FILLS={'R':reading,'B':lambda:R.choice(['1 day','2 weeks','5 months','1 year','6 hours','40 minutes']),'Z':lambda:R.choice(['America/New_York','Asia/Kolkata','Europe/London','UTC']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS)}
