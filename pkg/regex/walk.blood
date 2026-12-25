@@ -17,25 +17,46 @@ priv const MOST_STEPS: u64 = 1 << 20
 /// Instructions of states kept before all are forgotten: with large patterns each state can have thousands. RE2 has 8 MB for them.
 priv const MOST_PARTS: u64 = 1 << 20
 
+/// Bytes after which a search looks if it is still in the same state.
+priv const STRIDE: u64 = 8
+/// Looks in a row after which a pattern counts as one without states to skip bytes in.
+priv const MOST_VAIN: u32 = 256
+/// Instructions of a state that is looked at for its exits. With more, a step for each byte takes too long.
+priv const MOST_LOOKED_AT: u64 = 256
+
+@derive(Copy, Eq)
+priv enum How {
+    Unknown
+    Many
+    /// Only `bytes` lead out.
+    Few
+    /// Of the ASCII bytes only `bytes` do.
+    FewPlain
+}
+
+@derive(Copy)
+priv struct Exits {
+    priv how: How = .Unknown,
+    priv bytes: [u8; 3] = [0; 3],
+}
+
 pub struct Walker {
     /// Whether to look for the longest match, not the first by preference.
     priv longest: bool,
-    /// Whether the program inspects line or word boundary assertions.
+    /// Whether the program asks where lines or words end. States differ by the byte before only then.
     priv has_line: bool,
     priv has_word: bool,
     /// Which bytes no instruction tells apart, as numbers. The end of the text is one more.
     priv class: [u8; 256],
     /// A byte of each.
     priv sample: Vec<u8>,
-    /// How many byte values belong to each class, and up to 3 of them.
-    priv class_len: Vec<u64>,
-    priv class_bytes: Vec<u8>,
     priv width: u64,
     /// By state and class, twice the next state, plus 1 if there was a match before the byte.
     priv steps: Vec<u32>,
-    /// Per-state acceleration: 0 = unchecked, 1..=3 = escape byte count, 4 = universal self-loop, 255 = unaccelerable.
-    priv accel: Vec<u8>,
-    priv accel_bytes: Vec<u8>,
+    /// Of each state, which bytes lead out of it, as in the regex-automata crate's accel.rs.
+    priv exits: Vec<Exits>,
+    /// How many states in a row had none worth looking for.
+    priv vain: u32 = 0,
     /// Where each state's instructions start in `parts`. Each is preceded by what byte came before.
     priv at: Vec<u64>,
     priv parts: Vec<u32>,
@@ -87,18 +108,9 @@ pub fn Walker.new(p: Prog, longest: bool) -> Walker {
         if cut[b] { sample.push(b.to_u8()) }
         class[b] = (sample.len() - 1).to_u8()
     }
-    let class_len: Vec<u64> = Vec.filled<u64>(sample.len(), 0)
-    let class_bytes: Vec<u8> = Vec.filled<u8>(sample.len() * 3, 0)
-    for b in 0..256u64 {
-        let c: u64 = class[b].to_u64()
-        let m: u64 = class_len[c]
-        if m < 3 { class_bytes[c * 3 + m] = b.to_u8() }
-        class_len[c] = m + 1
-    }
     let w = Walker {
         longest: longest, has_line: has_line, has_word: has_word,
-        class: class, width: sample.len() + 1, sample: move sample, class_len: move class_len, class_bytes: move class_bytes,
-        steps: [], accel: [], accel_bytes: [], at: [], parts: [], known: Map.new(), starts: [UNKNOWN; 8],
+        class: class, width: sample.len() + 1, sample: move sample, steps: [], exits: [], at: [], parts: [], known: Map.new(), starts: [UNKNOWN; 8],
         seen: Vec.filled<u32>(p.code.len(), 0), turn: 0, stack: [],
     }
     w.clear()
@@ -107,8 +119,7 @@ pub fn Walker.new(p: Prog, longest: bool) -> Walker {
 
 pub fn Walker.clear(mut w: Walker) {
     w.steps = Vec.filled<u32>(w.width, DEAD)
-    w.accel = [255]
-    w.accel_bytes = [0, 0, 0]
+    w.exits = [Exits { how: .Many }]
     w.at = [0, 0]
     w.parts = []
     w.known = Map.new()
@@ -123,10 +134,7 @@ pub fn Walker.state(mut w: Walker, list: Vec<u32>) -> u32 {
     w.parts.append_copy(list)
     w.at.push(w.parts.len())
     for _ in 0..w.width { w.steps.push(UNKNOWN) }
-    w.accel.push(0)
-    w.accel_bytes.push(0)
-    w.accel_bytes.push(0)
-    w.accel_bytes.push(0)
+    w.exits.push(Exits {})
     w.known.insert(list.clone(), s)
     s
 }
@@ -238,239 +246,46 @@ pub fn Walker.step(mut w: Walker, p: Prog, s: u32, c: u64) -> u32 {
     t
 }
 
-/// Finds the first byte equal to `x` or `y` in `b[from..]`, or `b.len()`.
+/// The first byte from `from` on that is one of `x`, or isn't ASCII if `plain`. It may stop early, at a byte 0xff.
 @overflow(wrap)
-priv fn find_byte2(b: [u8], from: u64, x: u8, y: u8) -> u64 {
+priv fn skip_to(b: [u8], from: u64, x: [u8; 3], plain: bool) -> u64 {
+    let top: u8 = if plain { 0x80 } else { 0xff }
     let n: u64 = b.len()
     let i: u64 = from
-    if n - i >= 32 {
-        let (vx, vy) = (std.simd.u8x32.splat(x), std.simd.u8x32.splat(y))
-        while i + 32 <= n {
-            let v = std.simd.u8x32.load(b, i)
-            let m: u32 = (v == vx).bitmask() | (v == vy).bitmask()
-            if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-            i += 32
-        }
-    }
-    if n - i >= 16 {
-        let (vx, vy) = (std.simd.u8x16.splat(x), std.simd.u8x16.splat(y))
-        let v = std.simd.u8x16.load(b, i)
-        let m: u32 = ((v == vx).bitmask() | (v == vy).bitmask()) & 0xffff
+    let (x0, x1, x2, high) = (std.simd.u8x32.splat(x[0]), std.simd.u8x32.splat(x[1]), std.simd.u8x32.splat(x[2]), std.simd.u8x32.splat(top))
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load(b, i)
+        let m: u32 = ((v == x0) | (v == x1) | (v == x2) | (v >= high)).bitmask()
         if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-        i += 16
+        i += 32
     }
-    while i < n {
-        let c: u8 = b[i]
-        if c == x || c == y { return i }
-        i += 1
-    }
-    n
+    while i < n && b[i] != x[0] && b[i] != x[1] && b[i] != x[2] && b[i] < top { i += 1 }
+    i
 }
 
-/// Finds the first byte equal to `x`, `y`, or `z` in `b[from..]`, or `b.len()`.
-@overflow(wrap)
-priv fn find_byte3(b: [u8], from: u64, x: u8, y: u8, z: u8) -> u64 {
-    let n: u64 = b.len()
-    let i: u64 = from
-    if n - i >= 32 {
-        let (vx, vy, vz) = (std.simd.u8x32.splat(x), std.simd.u8x32.splat(y), std.simd.u8x32.splat(z))
-        while i + 32 <= n {
-            let v = std.simd.u8x32.load(b, i)
-            let m: u32 = (v == vx).bitmask() | (v == vy).bitmask() | (v == vz).bitmask()
-            if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-            i += 32
-        }
-    }
-    if n - i >= 16 {
-        let (vx, vy, vz) = (std.simd.u8x16.splat(x), std.simd.u8x16.splat(y), std.simd.u8x16.splat(z))
-        let v = std.simd.u8x16.load(b, i)
-        let m: u32 = ((v == vx).bitmask() | (v == vy).bitmask() | (v == vz).bitmask()) & 0xffff
-        if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-        i += 16
-    }
-    while i < n {
-        let c: u8 = b[i]
-        if c == x || c == y || c == z { return i }
-        i += 1
-    }
-    n
-}
-
-/// Finds the first non-ASCII byte (>= 0x80) in `b[from..]`, or `b.len()`.
-@overflow(wrap)
-priv fn find_hi(b: [u8], from: u64) -> u64 {
-    let n: u64 = b.len()
-    let i: u64 = from
-    if n - i >= 32 {
-        let hi = std.simd.u8x32.splat(0x80)
-        while i + 32 <= n {
-            let m: u32 = (std.simd.u8x32.load(b, i) >= hi).bitmask()
-            if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-            i += 32
-        }
-    }
-    if n - i >= 16 {
-        let hi = std.simd.u8x16.splat(0x80)
-        let m: u32 = (std.simd.u8x16.load(b, i) >= hi).bitmask() & 0xffff
-        if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-        i += 16
-    }
-    while i < n {
-        if b[i] >= 0x80 { return i }
-        i += 1
-    }
-    n
-}
-
-/// Finds the first byte equal to `x` or >= 0x80 in `b[from..]`, or `b.len()`.
-@overflow(wrap)
-priv fn find_byte1_or_hi(b: [u8], from: u64, x: u8) -> u64 {
-    let n: u64 = b.len()
-    let i: u64 = from
-    if n - i >= 32 {
-        let (vx, hi) = (std.simd.u8x32.splat(x), std.simd.u8x32.splat(0x80))
-        while i + 32 <= n {
-            let v = std.simd.u8x32.load(b, i)
-            let m: u32 = (v == vx).bitmask() | (v >= hi).bitmask()
-            if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-            i += 32
-        }
-    }
-    if n - i >= 16 {
-        let (vx, hi) = (std.simd.u8x16.splat(x), std.simd.u8x16.splat(0x80))
-        let v = std.simd.u8x16.load(b, i)
-        let m: u32 = ((v == vx).bitmask() | (v >= hi).bitmask()) & 0xffff
-        if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-        i += 16
-    }
-    while i < n {
-        let c: u8 = b[i]
-        if c == x || c >= 0x80 { return i }
-        i += 1
-    }
-    n
-}
-
-/// Finds the first byte equal to `x`, `y`, or >= 0x80 in `b[from..]`, or `b.len()`.
-@overflow(wrap)
-priv fn find_byte2_or_hi(b: [u8], from: u64, x: u8, y: u8) -> u64 {
-    let n: u64 = b.len()
-    let i: u64 = from
-    if n - i >= 32 {
-        let (vx, vy, hi) = (std.simd.u8x32.splat(x), std.simd.u8x32.splat(y), std.simd.u8x32.splat(0x80))
-        while i + 32 <= n {
-            let v = std.simd.u8x32.load(b, i)
-            let m: u32 = (v == vx).bitmask() | (v == vy).bitmask() | (v >= hi).bitmask()
-            if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-            i += 32
-        }
-    }
-    if n - i >= 16 {
-        let (vx, vy, hi) = (std.simd.u8x16.splat(x), std.simd.u8x16.splat(y), std.simd.u8x16.splat(0x80))
-        let v = std.simd.u8x16.load(b, i)
-        let m: u32 = ((v == vx).bitmask() | (v == vy).bitmask() | (v >= hi).bitmask()) & 0xffff
-        if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-        i += 16
-    }
-    while i < n {
-        let c: u8 = b[i]
-        if c == x || c == y || c >= 0x80 { return i }
-        i += 1
-    }
-    n
-}
-
-/// Finds the first byte equal to `x`, `y`, `z`, or >= 0x80 in `b[from..]`, or `b.len()`.
-@overflow(wrap)
-priv fn find_byte3_or_hi(b: [u8], from: u64, x: u8, y: u8, z: u8) -> u64 {
-    let n: u64 = b.len()
-    let i: u64 = from
-    if n - i >= 32 {
-        let (vx, vy, vz, hi) = (std.simd.u8x32.splat(x), std.simd.u8x32.splat(y), std.simd.u8x32.splat(z), std.simd.u8x32.splat(0x80))
-        while i + 32 <= n {
-            let v = std.simd.u8x32.load(b, i)
-            let m: u32 = (v == vx).bitmask() | (v == vy).bitmask() | (v == vz).bitmask() | (v >= hi).bitmask()
-            if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-            i += 32
-        }
-    }
-    if n - i >= 16 {
-        let (vx, vy, vz, hi) = (std.simd.u8x16.splat(x), std.simd.u8x16.splat(y), std.simd.u8x16.splat(z), std.simd.u8x16.splat(0x80))
-        let v = std.simd.u8x16.load(b, i)
-        let m: u32 = ((v == vx).bitmask() | (v == vy).bitmask() | (v == vz).bitmask() | (v >= hi).bitmask()) & 0xffff
-        if m != 0 { return i + std.u64.trailing_zeros(m.to_u64()) }
-        i += 16
-    }
-    while i < n {
-        let c: u8 = b[i]
-        if c == x || c == y || c == z || c >= 0x80 { return i }
-        i += 1
-    }
-    n
-}
-
-/// Checks whether state `s` loops back to itself without matching on all bytes (or all ASCII bytes) except at most 3.
-/// Encoding: 1..=3 = escape bytes across 0..255, 4 = universal self-loop, 11..=13 = ASCII escape bytes + stop on >= 0x80,
-/// 14 = all ASCII self-loop + stop on >= 0x80, 255 = unaccelerable.
-priv fn Walker.check_accel(mut w: Walker, p: Prog, s: u32) {
-    if w.steps.len() > MOST_STEPS / 2 || w.parts.len() > MOST_PARTS / 2 {
-        w.accel[s.to_u64()] = 255
-        return
-    }
-    let (all_esc, ascii_esc): ([u8; 3], [u8; 3]) = ([0; 3], [0; 3])
-    let (all_count, ascii_count): (u64, u64) = (0, 0)
-    for c in 0..w.sample.len() {
-        let t: u32 = w.steps[s.to_u64() * w.width + c]
-        if t == UNKNOWN {
-            if w.steps.len() > MOST_STEPS / 2 || w.parts.len() > MOST_PARTS / 2 {
-                w.accel[s.to_u64()] = 255
-                return
-            }
-            t = w.step(p, s, c)
-        }
+/// Finds out whether at most three bytes, or three of the ASCII ones, lead out of state `s` or come after a match.
+/// The others can be skipped without a step for each.
+priv fn Walker.look_for_exits(mut w: Walker, p: Prog, s: u32) {
+    let k: u64 = s.to_u64()
+    w.exits[k] = Exits { how: .Many }
+    if w.at[k + 1] - w.at[k] > MOST_LOOKED_AT || w.steps.len() > MOST_STEPS / 2 || w.parts.len() > MOST_PARTS / 2 { return }
+    // Of all bytes, and of the ASCII ones.
+    let (all, plain): (Vec<u8>, Vec<u8>) = ([], [])
+    for b in 0..256u64 {
+        let c: u64 = w.class[b].to_u64()
+        let t: u32 = w.steps[k * w.width + c]
+        if t == UNKNOWN { t = w.step(p, s, c) }
         if t == s * 2 { continue }
-        let m: u64 = w.class_len[c]
-        if all_count <= 3 {
-            if all_count + m <= 3 {
-                for b in 0..m { all_esc[all_count + b] = w.class_bytes[c * 3 + b] }
-                all_count += m
-            } else {
-                all_count = 4
-            }
-        }
-        if w.sample[c] < 128 && ascii_count <= 3 {
-            if ascii_count + m <= 3 {
-                for b in 0..m { ascii_esc[ascii_count + b] = w.class_bytes[c * 3 + b] }
-                ascii_count += m
-            } else {
-                ascii_count = 4
-            }
-        }
-        if all_count > 3 && ascii_count > 3 {
-            w.accel[s.to_u64()] = 255
-            return
-        }
+        all.push(b.to_u8())
+        if b < 0x80 { plain.push(b.to_u8()) }
+        if plain.len() > 3 { return }
     }
-    let k: u64 = s.to_u64() * 3
-    if all_count == 0 {
-        w.accel[s.to_u64()] = 4
-        return
-    }
-    if all_count <= 3 {
-        w.accel_bytes[k] = all_esc[0]
-        w.accel_bytes[k + 1] = all_esc[1]
-        w.accel_bytes[k + 2] = all_esc[2]
-        w.accel[s.to_u64()] = all_count.to_u8()
-        return
-    }
-    if ascii_count == 0 {
-        w.accel[s.to_u64()] = 14
-        return
-    }
-    w.accel_bytes[k] = ascii_esc[0]
-    w.accel_bytes[k + 1] = ascii_esc[1]
-    w.accel_bytes[k + 2] = ascii_esc[2]
-    w.accel[s.to_u64()] = (10 + ascii_count).to_u8()
+    let few: bool = all.len() <= 3
+    let of: Vec<u8> = if few { move all } else { move plain }
+    // 0xff, where a skip may stop anyway, stands for a missing one.
+    let e = Exits { how: if few { .Few } else { .FewPlain }, bytes: [0xff; 3] }
+    for i in 0..of.len() { e.bytes[i] = of[i] }
+    w.exits[k] = e
 }
 
 /// Where the match ends that is found in `text` from `from` on, or with `later` false right there. `soon` takes any end.
@@ -481,37 +296,29 @@ pub fn Walker.end_of(mut w: Walker, p: Prog, text: [u8], from: u64, later: bool,
     let n: u64 = text.len()
     let i: u64 = from
     while i < n && s != DEAD {
-        let c: u64 = w.class[text[i].to_u64()].to_u64()
-        let t: u32 = w.steps[s.to_u64() * w.width + c]
-        let cached: bool = t != UNKNOWN
-        if !cached { t = w.step(p, s, c) }
-        if t & 1 == 1 {
-            out = .Some(i)
-            if soon { return out }
-        }
-        let next: u32 = t >> 1
-        i += 1
-        if next == s && (t & 1) == 0 && i < n {
-            let ac: u8 = w.accel[s.to_u64()]
-            if ac == 0 && cached && n - i >= 16 {
-                w.check_accel(p, s)
-                ac = w.accel[s.to_u64()]
+        let was: u32 = s
+        let stop: u64 = if w.vain < MOST_VAIN { std.num.min(i + STRIDE, n) } else { n }
+        while i < stop {
+            let c: u64 = w.class[text[i].to_u64()].to_u64()
+            let t: u32 = w.steps[s.to_u64() * w.width + c]
+            if t == UNKNOWN { t = w.step(p, s, c) }
+            if t & 1 == 1 {
+                out = .Some(i)
+                if soon { return out }
             }
-            if ac > 0 && ac < 255 {
-                if ac == 4 { break }
-                let k: u64 = s.to_u64() * 3
-                i = match ac {
-                    1 => std.bytes.find_byte(text, i, n, w.accel_bytes[k]),
-                    2 => find_byte2(text, i, w.accel_bytes[k], w.accel_bytes[k + 1]),
-                    3 => find_byte3(text, i, w.accel_bytes[k], w.accel_bytes[k + 1], w.accel_bytes[k + 2]),
-                    11 => find_byte1_or_hi(text, i, w.accel_bytes[k]),
-                    12 => find_byte2_or_hi(text, i, w.accel_bytes[k], w.accel_bytes[k + 1]),
-                    13 => find_byte3_or_hi(text, i, w.accel_bytes[k], w.accel_bytes[k + 1], w.accel_bytes[k + 2]),
-                    _ => find_hi(text, i),
-                }
+            s = t >> 1
+            i += 1
+            if s == DEAD { return out }
+        }
+        // A state that is still there may stay for long.
+        if s == was && n - i >= STRIDE {
+            if w.exits[s.to_u64()].how == .Unknown { w.look_for_exits(p, s) }
+            let e: Exits = w.exits[s.to_u64()]
+            if e.how == .Many { w.vain += 1 } else {
+                w.vain = 0
+                i = skip_to(text, i, e.bytes, e.how == .FewPlain)
             }
         }
-        s = next
     }
     if s != DEAD && w.ends(p, s) { out = .Some(n) }
     out
