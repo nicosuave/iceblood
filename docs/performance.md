@@ -284,7 +284,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `extracts` | Values are extracted from JSON columns below joins, not above them |
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
 | `fewer-keys` | Group keys computed from other keys are computed after grouping |
-| `fuse` | Totals over the same tables are computed in one reading |
+| `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them |
 | `id-texts` | Counts distinct UUIDs that are stored as text by their 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
