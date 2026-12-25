@@ -266,7 +266,7 @@ DROP SCHEMA archive CASCADE;
 ```
 
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
-- **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`. For any other change, add a column, `UPDATE` it, and drop the old one.
+- **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. For any other change, add a column, `UPDATE` it, and drop the old one.
 - **Defaults**: Adding a column with a `DEFAULT` (backfilled on read for existing rows) requires Iceberg v3.
 - **Partitioning**: A new spec applies to new files. Existing files keep theirs, and queries prune both. `rewrite_data_files` moves old files to the current spec.
 - **`CREATE OR REPLACE TABLE`** keeps the old snapshots for time travel, unlike `DROP TABLE` followed by `CREATE TABLE`.

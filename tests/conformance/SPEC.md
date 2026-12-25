@@ -23,9 +23,9 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | Default of a struct's field where the struct is there | 3 | `pkg/scan` "a field added since has its default" | duckdb |
 | Promotions: int to long, float to double, wider decimal | 1 2 3 | writes | foreign, duckdb |
 | Promotion of `date` to `timestamp` and `timestamp_ns` | 3 | `pkg/tabular` "bounds from before a column of dates" | the same |
-| No promotion that changes a partition value | 1 2 3 | **None** | does not apply |
+| No promotion that changes a partition value | 1 2 3 | crafted, `pkg/engine/alter_tests.blood` | crafted: read all the same |
 | Columns are found by id after rename, reorder, drop, add of the same name | 1 2 3 | writes | foreign, duckdb |
-| Column projection: identity partition value, name mapping, default, null, in this order | 1 2 3 | does not apply | duckdb; the order with all four at once **None** |
+| Column projection: identity partition value, name mapping, default, null, in this order | 1 2 3 | does not apply | duckdb; all four at once: crafted |
 | A file with another nested shape than the schema's is an error | 1 2 3 | does not apply | duckdb, `pkg/engine/alter_tests.blood` |
 | Identifier fields are required, primitive, not float or double | 1 2 3 | `spec:schema.identifier-fields`, on tables that Flink made; iceblood sets none | not checked |
 | Reserved ids of metadata columns | 1 2 3 | `spec:delete.position-columns` | foreign |
@@ -47,8 +47,8 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | Identity, bucket, truncate, year, month, day, hour, void | 1 2 3 | `spec:partition.values` (PyIceberg's transforms), `spec:partition.void-null` | foreign with 400 filters a state |
 | 32-bit hash of Appendix B | 1 2 3 | `pkg/tabular` "bucket hashes match the spec's examples" | the same, foreign |
 | Truncate below the least number of the type | 1 2 3 | skipped by `spec:partition.values`: Java wraps round, the text doesn't say | **None** |
-| Unknown transforms are ignored for filters | 1 2 3 | does not apply | **None** |
-| Transforms with several sources (`source-ids`) | 3 | not implemented | **None** |
+| Unknown transforms are ignored for filters | 1 2 3 | refused: crafted | crafted |
+| Transforms with several sources (`source-ids`) | 3 | not implemented, refused: crafted | crafted |
 | Partition fields have unique ids, at least 1000 | 2 3 | `spec:partition.field-ids`, `spec:partition.field-id-reuse` | foreign |
 | Names are unique, in the whole history for Spark's sake | 1 2 3 | `spec:partition.unique-names`, `pkg/engine/alter_tests.blood` | does not apply |
 | Evolution: old files keep their spec | 1 2 3 | writes | foreign, duckdb |
@@ -107,7 +107,7 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | Equality deletes apply to files with a lower sequence number, of the same partition or all | 2 3 | not written, compaction applies them: foreign; `spec:delete.equality-columns` | foreign (Flink), duckdb |
 | Equality deletes on columns dropped or promoted since, null equals null | 2 3 | does not apply | foreign, duckdb |
 | Equality deletes on `float`, `double` | 2 3 | does not apply | not allowed, refused; **None** |
-| Position deletes with the deleted row (`row`, id 2147483544) | 2 | not written | **None** |
+| Position deletes with the deleted row (`row`, id 2147483544) | 2 | not written | crafted |
 
 ## File formats and serialization
 
