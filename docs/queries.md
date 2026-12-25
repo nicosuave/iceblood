@@ -136,6 +136,12 @@ ORDER BY o.id;
 
 Order 2 has no rate, as the first one for `us` starts later. A plain `ASOF JOIN` would drop it.
 
+The columns of the inequality may have any type that sorts, texts and intervals included.
+
+### Mark joins
+
+`JOIN BY (TYPE MARK)` is DuckDB's syntax for the join behind `IN`: it returns each left row once, with a column `__mark_join_marker` that is `true` if the condition holds for some right row, `NULL` if it is `NULL` for one and holds for none, and `false` otherwise. `JOIN BY` also takes `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`, `RIGHT_SEMI`, `RIGHT_ANTI`, and `SINGLE`, a left join that fails if a left row has more than one match. DuckDB refuses to plan some mark conditions, such as `a = b AND c > d`, which iceblood evaluates.
+
 ### `NEAREST` joins
 
 `NEAREST n BY DISTANCE e` joins each row to the `n` rows of the right table with the smallest `e`, `BY SIMILARITY e` to those with the largest. Without `n` it is one. Rows where `e` is `NULL` never match:
@@ -407,7 +413,7 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
 | `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again, with `--workers 1` |
 
-Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel.
+Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it.
 
 ## Text, time zones, and collations
 
@@ -501,7 +507,8 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 | Earlier table states | `FROM orders TIMESTAMP AS OF '2026-12-01'`, see [Time travel](tables.md#time-travel-and-branching) |
 | Table metadata | `FROM orders.files`, see [Metadata tables](tables.md#metadata-tables) |
 | Results of statements | `FROM (DESCRIBE orders)`, `FROM (SUMMARIZE orders)`, `FROM (SHOW TABLES)` |
-| Generated rows | `FROM range(10)`, `FROM repeat('x', 3)`, `FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL 1 MONTH)` |
+| The same row n times | `FROM repeat('a', 3)`, `FROM repeat_row(1, 'a', num_rows = 3)` |
+| Generated rows | `FROM range(10)`, `FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL 1 MONTH)` |
 | Names in variables | `FROM query_table('orders')`, `FROM query_table(['a', 'b'])`, `FROM query('SELECT 42')` |
 
 `rowid` numbers the rows of a table within a snapshot, starting at 0. Range predicates on it prune data files and row groups.

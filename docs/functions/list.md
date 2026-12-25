@@ -505,9 +505,9 @@ SELECT array_to_string([1, NULL, 3], '-');  -- '1-3'
 
 ### unnest
 
-`unnest(list T[] [, recursive := BOOLEAN] [, max_depth := BIGINT]) → T`
+`unnest(list T[] [, recursive := BOOLEAN] [, max_depth := BIGINT] [, keep_parent_names := BOOLEAN]) → T`
 
-One row per element, in `SELECT` or `FROM`. An empty or `NULL` list gives no rows. A struct becomes one column per field. `recursive := true` unnests nested lists and structs completely, `max_depth` down to a level. Several `unnest` calls in one `SELECT` advance together. See [queries](../queries.md) for `WITH ORDINALITY` and lateral joins.
+One row per element, in `SELECT` or `FROM`. An empty or `NULL` list gives no rows. A struct becomes one column per field. `recursive := true` unnests nested lists and structs completely, `max_depth` down to a level. `keep_parent_names := true` names the columns after their path, like `a.b`. Several `unnest` calls in one `SELECT` advance together. See [queries](../queries.md) for `WITH ORDINALITY` and lateral joins.
 
 ```sql
 SELECT unnest([10, 20]) AS x, unnest(['a', 'b', 'c']) AS y;
