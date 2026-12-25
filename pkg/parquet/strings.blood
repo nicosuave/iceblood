@@ -41,12 +41,94 @@ pub struct StrTable {
     priv frozen: bool = false,
     /// By some bits of the hash, the string that was last added to a frozen table, as in a slot.
     priv recent: Vec<u64> = [],
+    /// Strings after those of `ends`, by the upper bits of their hashes, see [[StrTable.intern_blind]]. Empty unless there are any.
+    priv splits: Vec<Split> = [],
+    /// Where each of those is: its split above its start there.
+    priv places: Vec<u64> = [],
+    /// Whether there never are any, see [[StrTable.in_line]].
+    priv in_line: bool = false,
+}
+
+/// Strings whose hashes begin alike, end to end. Before each are 8 bytes with the upper half of its hash above its number in the
+/// table, and 4 with its length: one stretch of memory to write to per split, not one for each of these.
+priv struct Split {
+    priv n: u64 = 0,
+    priv bytes: Vec<u8> = [],
+}
+
+/// How many splits there are, as in ClickHouse's `AdaptiveAggregation`.
+priv const SPLITS: u64 = 256
+
+/// What is before each string of a split.
+priv const RECORD_HEAD: u64 = 12
+
+/// Reads a little of each of the strings `ids`, so that the processor fetches all of them from memory at the same time. Those that are none
+/// are left out. The result only keeps the compiler from dropping it.
+@overflow(wrap)
+pub fn StrTable.touch(t: StrTable, ids: [i64]) -> u64 {
+    let (seen, first): (u64, u64) = (0, t.ends.len())
+    for v in ids {
+        let i: u64 = v.to_u64() - first
+        if i >= t.places.len() { continue }
+        let x: u64 = t.places[i]
+        seen = seen ^ t.splits[x >> 56].bytes[(x & 0xff_ffff_ffff_ffff) - 1].to_u64()
+    }
+    seen
+}
+
+/// Adds `s` to the strings of its split.
+@inline
+@overflow(wrap)
+priv fn StrTable.add_split(mut t: StrTable, s: [u8], h: u64) -> u32 {
+    let id: u64 = t.ends.len() + t.places.len()
+    let p: u64 = h >> 56
+    let from: u64 = t.splits[p].bytes.len() + RECORD_HEAD
+    t.splits[p].bytes.push_u64_le((h & 0xffff_ffff_0000_0000) | id)
+    t.splits[p].bytes.push_u32_le(s.len().to_u32())
+    t.splits[p].bytes.push_bytes(s)
+    t.splits[p].n += 1
+    t.places.push((p << 56) | from)
+    t.hashes.push((h >> 32).to_u32())
+    id.to_u32()
+}
+
+@inline(never)
+priv fn StrTable.at_split(t: StrTable, i: u64) -> [u8] from { t } {
+    let x: u64 = t.places[i]
+    let from: u64 = x & 0xff_ffff_ffff_ffff
+    let bytes: [u8] = t.splits[x >> 56].bytes
+    bytes[from..from + std.bytes.load_u32_le(bytes, from - 4).to_u64()]
+}
+
+/// Puts the strings of the splits after the others, as all but [[unite_by_share]] expect them.
+pub fn StrTable.flatten(mut t: StrTable) {
+    if t.places.len() == 0 { return }
+    let size: u64 = 0
+    for x in t.splits { size += x.bytes.len() }
+    let bytes: Vec<u8> = std.mem.take(mut t.bytes)
+    let ends: Vec<u64> = std.mem.take(mut t.ends)
+    bytes.reserve(size)
+    ends.reserve(t.places.len())
+    for i in 0..t.places.len() {
+        bytes.push_bytes(t.at_split(i))
+        ends.push(bytes.len())
+    }
+    t.bytes = move bytes
+    t.ends = move ends
+    t.splits = []
+    t.places = []
 }
 
 priv const FREE: u64 = std.u64.MAX
 priv const PRIME: u64 = 0x9e37_79b9_7f4a_7c15
 
 pub fn StrTable.new() -> StrTable { StrTable { bytes: [], ends: [], slots: Vec.filled<u64>(16, FREE), fixed: false } }
+
+/// A table that keeps all strings end to end, for a worker that writes them out before it merges: that reads them in the order they came.
+pub fn StrTable.in_line() -> StrTable { StrTable { in_line: true, ..StrTable.new() } }
+
+/// Makes it one, unless it has splits already.
+pub fn StrTable.stay_in_line(mut t: StrTable) { if t.splits.len() == 0 { t.in_line = true } }
 
 /// What to leave in place of a table that is being changed elsewhere. It takes no memory, and nothing
 /// may be asked of it.
@@ -79,11 +161,14 @@ pub fn StrTable.clear(mut t: StrTable) requires !t.fixed {
     t.asked = 0
     t.came = 0
     t.repeats = false
+    t.splits = []
+    t.places = []
     std.slice.fill<u64>(mut t.slots.slice_mut(0, t.slots.len()), FREE)
 }
 
 /// Moves all strings of a table that isn't fixed to one that is only read, and leaves room for as many more.
 pub fn StrTable.take_all(mut t: StrTable) -> StrTable requires !t.fixed {
+    t.flatten()
     let bytes: Vec<u8> = Vec.with_capacity<u8>(t.bytes.len() + t.bytes.len() / 16)
     let ends: Vec<u64> = Vec.with_capacity<u64>(t.ends.len() + t.ends.len() / 16)
     std.mem.swap<Vec<u8>>(mut t.bytes, mut bytes)
@@ -93,13 +178,32 @@ pub fn StrTable.take_all(mut t: StrTable) -> StrTable requires !t.fixed {
     StrTable.of(move bytes, move ends)
 }
 
+/// What its strings take, or would take in splits.
+pub fn StrTable.spread_size(t: StrTable) -> u64 {
+    let n: u64 = t.bytes.len() + t.ends.len() * (RECORD_HEAD + 12) + t.places.len() * 12
+    for x in t.splits { n += x.bytes.len() }
+    n
+}
+
 /// The memory it takes.
-pub fn StrTable.size(t: StrTable) -> u64 { t.bytes.cap() + (t.ends.cap() + t.slots.cap()) * 8 + t.hashes.cap() * 4 }
+pub fn StrTable.size(t: StrTable) -> u64 {
+    let n: u64 = t.bytes.cap() + (t.ends.cap() + t.slots.cap() + t.places.cap()) * 8 + t.hashes.cap() * 4
+    for x in t.splits { n += x.bytes.cap() }
+    n
+}
 
 /// The same without the room to grow, which takes no memory until it is written to.
-pub fn StrTable.used(t: StrTable) -> u64 { t.bytes.len() + (t.ends.len() + t.slots.len()) * 8 + t.hashes.len() * 4 }
+pub fn StrTable.used(t: StrTable) -> u64 {
+    let n: u64 = t.bytes.len() + (t.ends.len() + t.slots.len() + t.places.len()) * 8 + t.hashes.len() * 4
+    for x in t.splits { n += x.bytes.len() }
+    n
+}
 
-pub fn StrTable.len(t: StrTable) -> u64 { t.ends.len() }
+pub fn StrTable.len(t: StrTable) -> u64 { t.ends.len() + t.places.len() }
+
+/// Whether all strings lie in one buffer, as [[StrTable.text]] and [[StrTable.stops]] need it.
+@inline
+pub fn StrTable.is_flat(t: StrTable) -> bool { t.places.len() == 0 }
 
 /// Whether equal strings may have several numbers.
 pub fn StrTable.may_repeat(t: StrTable) -> bool { t.repeats }
@@ -110,6 +214,7 @@ pub fn StrTable.stable(t: StrTable) -> u64 { t.kept }
 /// String number `id`.
 @inline
 pub fn StrTable.at(t: StrTable, id: u64) -> [u8] from { t } {
+    if id >= t.ends.len() { return t.at_split(id - t.ends.len()) }
     let from: u64 = if id == 0 { 0 } else { t.ends[id - 1] }
     t.bytes[from..t.ends[id]]
 }
@@ -118,7 +223,7 @@ pub fn StrTable.at(t: StrTable, id: u64) -> [u8] from { t } {
 /// that is shorter. An id must be of a string, unless there are none at all.
 @overflow(wrap)
 pub fn StrTable.heads(t: StrTable, ids: [i64], most: u64, mut out: [i64]) requires ids.len() == out.len() && most > 0 && most <= 8 {
-    let n: u64 = t.ends.len()
+    let n: u64 = t.len()
     let bytes: [u8] = t.bytes
     let mask: u64 = if most == 8 { std.u64.MAX } else { (1u64 << (most * 8)) - 1 }
     if n == 0 {
@@ -127,8 +232,14 @@ pub fn StrTable.heads(t: StrTable, ids: [i64], most: u64, mut out: [i64]) requir
     }
     for i in 0..ids.len() {
         let id: u64 = ids[i].to_u64()
-        let from: u64 = if id == 0 { 0 } else { t.ends[id - 1] }
         let v: u64 = 0
+        if id >= t.ends.len() {
+            let s: [u8] = t.at(id)
+            if s.len() >= most { for k in 0..most { v |= s[k].to_u64() << (k * 8) } }
+            out[i] = v.to_i64()
+            continue
+        }
+        let from: u64 = if id == 0 { 0 } else { t.ends[id - 1] }
         if from + most <= t.ends[id] {
             if from + 8 <= bytes.len() { v = std.bytes.load_u64_le(bytes, from) & mask } else {
                 for k in 0..most { v |= bytes[from + k].to_u64() << (k * 8) }
@@ -139,7 +250,7 @@ pub fn StrTable.heads(t: StrTable, ids: [i64], most: u64, mut out: [i64]) requir
 }
 
 /// Where each string ends among the bytes.
-pub fn StrTable.stops(t: StrTable) -> [u64] from { t } { t.ends }
+pub fn StrTable.stops(t: StrTable) -> [u64] from { t } requires t.is_flat() { t.ends }
 
 /// Where string `id` starts among the bytes.
 @inline
@@ -150,7 +261,7 @@ pub fn StrTable.start(t: StrTable, id: u64) -> u64 { if id == 0 { 0 } else { t.e
 pub fn StrTable.put_texts(t: StrTable, ids: [u64], mut out: Vec<u8>) -> u64 {
     let size: u64 = 0
     for id in ids {
-        let n: u64 = t.ends[id] - t.start(id)
+        let n: u64 = t.at(id).len()
         out.push_u32_le(n.to_u32())
         size += n
     }
@@ -164,6 +275,14 @@ pub fn StrTable.put_texts(t: StrTable, ids: [u64], mut out: Vec<u8>) -> u64 {
 priv fn copy_texts(t: StrTable, ids: [u64], mut to: [u8]) {
     let (from, size): ([u8], u64) = (t.bytes, to.len())
     let p: u64 = 0
+    if !t.is_flat() {
+        for id in ids {
+            let s: [u8] = t.at(id)
+            for k in 0..s.len() { to[p + k] = s[k] }
+            p += s.len()
+        }
+        return
+    }
     for id in ids {
         let (lo, n): (u64, u64) = (t.start(id), t.ends[id] - t.start(id))
         // Most strings are short: 16 bytes at a time, of which the next string overwrites those past the end.
@@ -186,7 +305,7 @@ priv fn copy_texts(t: StrTable, ids: [u64], mut to: [u8]) {
 pub fn StrTable.join(t: StrTable, ids: [u64], between: [u8], most: u64, mut out: Vec<u8>) -> u64 {
     if ids.len() == 0 { return 0 }
     let size: u64 = between.len() * (ids.len() - 1)
-    for id in ids { size += t.ends[id] - t.start(id) }
+    for id in ids { size += t.at(id).len() }
     if size > most { return size }
     // Room for 16 bytes at a time up to the end.
     if out.len() < size + 16 { out = Vec.filled<u8>(std.num.max(size + 16, out.len() * 2), 0) }
@@ -206,6 +325,12 @@ priv fn join_texts(t: StrTable, ids: [u64], between: [u8], mut to: [u8]) {
             }
         }
         let id: u64 = ids[i]
+        if id >= t.ends.len() {
+            let s: [u8] = t.at(id)
+            for k in 0..s.len() { to[p + k] = s[k] }
+            p += s.len()
+            continue
+        }
         let (lo, n): (u64, u64) = (t.start(id), t.ends[id] - t.start(id))
         let k: u64 = 0
         while k < n && p + k + 16 <= to.len() && lo + k + 16 <= from.len() {
@@ -221,7 +346,7 @@ priv fn join_texts(t: StrTable, ids: [u64], between: [u8], mut to: [u8]) {
 }
 
 /// The bytes of all strings, end to end.
-pub fn StrTable.text(t: StrTable) -> [u8] from { t } { t.bytes }
+pub fn StrTable.text(t: StrTable) -> [u8] from { t } requires t.is_flat() { t.bytes }
 
 /// More odd numbers, for [[hash_string]].
 priv const OTHER_PRIME: u64 = 0xc2b2_ae3d_27d4_eb4f
@@ -425,14 +550,70 @@ priv fn StrTable.intern_frozen(mut t: StrTable, other: StrTable, ids: [u64], mut
     }
 }
 
-/// How many strings [[StrTable.intern_blind]] adds at a time, which all fit the first level of the cache.
-priv const BLIND_RUN: u64 = 128
-
-/// [[StrTable.intern_from]] for a table that adds strings without a look. Texts of a page without a dictionary lie end to end in `other`,
-/// so they are copied at once. A string equal to the one before it still gets the same number: sorted keys would otherwise take the
-/// memory of all rows. Its hash tells, so nothing else is compared.
+/// [[StrTable.intern_from]] for a table that adds strings without a look. They go to the splits of their hashes, those of one split after
+/// another, so that each stretch of memory is fetched once per batch. A string equal to the one before it still gets the same number:
+/// sorted keys would otherwise take the memory of all rows.
 @overflow(wrap)
 priv fn StrTable.intern_blind(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
+    let n: u64 = ids.len()
+    if n == 0 { return }
+    if t.in_line { return t.intern_in_line(other, ids, mut out) }
+    t.asked += n
+    if t.splits.len() == 0 { t.splits = [Split {} for _ in 0..SPLITS] }
+    // The new strings: the upper half of each hash above its place in `ids`.
+    let new: Vec<u64> = Vec.with_capacity<u64>(n)
+    let starts: [u32; 257] = [0u32; 257]
+    let first: u64 = t.len()
+    let before: u64 = 0
+    out.reserve(n)
+    for i in 0..n {
+        let s: [u8] = other.at(ids[i])
+        let h: u64 = hash_string(s)
+        if i == 0 || h != before || !same_bytes(other.at(ids[i - 1]), s) {
+            new.push((h & 0xffff_ffff_0000_0000) | i)
+            starts[(h >> 56) + 1] += 1
+            t.hashes.push((h >> 32).to_u32())
+        }
+        before = h
+        out.push((first + new.len() - 1).to_i64())
+    }
+    let m: u64 = new.len()
+    for p in 0..SPLITS { starts[p + 1] += starts[p] }
+    let order: Vec<u32> = Vec.filled<u32>(m, 0)
+    let next: [u32; 257] = starts
+    for j in 0..m {
+        let p: u64 = new[j] >> 56
+        order[next[p].to_u64()] = j.to_u32()
+        next[p] += 1
+    }
+    let base: u64 = t.places.len()
+    let places: Vec<u64> = std.mem.take(mut t.places)
+    for _ in 0..m { places.push(0) }
+    for p in 0..SPLITS {
+        let (lo, hi): (u64, u64) = (starts[p].to_u64(), starts[p + 1].to_u64())
+        if lo == hi { continue }
+        let to: Vec<u8> = std.mem.take(mut t.splits[p].bytes)
+        for o in lo..hi {
+            let j: u64 = order[o].to_u64()
+            let s: [u8] = other.at(ids[new[j] & 0xffff_ffff])
+            to.push_u64_le((new[j] & 0xffff_ffff_0000_0000) | (first + j))
+            to.push_u32_le(s.len().to_u32())
+            places[base + j] = (p << 56) | to.len()
+            to.push_bytes(s)
+        }
+        t.splits[p].bytes = move to
+        t.splits[p].n += hi - lo
+    }
+    t.places = move places
+    t.kept = t.len()
+}
+
+/// How many strings [[StrTable.intern_in_line]] takes at once.
+priv const BLIND_RUN: u64 = 128
+
+/// [[StrTable.intern_blind]] without splits. Texts of a page without a dictionary lie end to end in `other`, so they are copied at once.
+@overflow(wrap)
+priv fn StrTable.intern_in_line(mut t: StrTable, other: StrTable, ids: [u64], mut out: Vec<i64>) {
     let n: u64 = ids.len()
     let hashes: Vec<u64> = Vec.filled<u64>(BLIND_RUN, 0)
     t.asked += n
@@ -446,7 +627,7 @@ priv fn StrTable.intern_blind(mut t: StrTable, other: StrTable, ids: [u64], mut 
         let some: [u64] = ids[at..std.num.min(at + BLIND_RUN, n)]
         let k: u64 = some.len()
         // How many may repeat the one before, and whether they lie apart.
-        let (again, apart): (u64, u64) = (0, 0)
+        let (again, apart): (u64, u64) = (0, other.places.len())
         let before: u64 = last_hash
         for i in 0..k {
             let h: u64 = hash_string(other.at(some[i]))
@@ -550,7 +731,7 @@ pub fn StrTable.window(t: StrTable) -> u64 { t.kept - t.first }
 @overflow(wrap)
 pub fn StrTable.forget(mut t: StrTable) -> u64 requires !t.fixed {
     let first: u64 = t.first
-    let n: u64 = t.ends.len() - first
+    let n: u64 = t.len() - first
     if !t.blind {
         if !t.frozen { t.keep_hashes() }
         std.slice.fill<u64>(mut t.slots.slice_mut(0, t.slots.len()), FREE)
@@ -559,7 +740,7 @@ pub fn StrTable.forget(mut t: StrTable) -> u64 requires !t.fixed {
         t.frozen = false
     }
     t.asked = 0
-    t.first = t.ends.len()
+    t.first = t.len()
     t.kept = t.first
     t.repeats = true
     first
@@ -606,7 +787,10 @@ pub fn StrTable.is_blind(t: StrTable) -> bool { t.blind }
 pub fn StrTable.is_frozen(t: StrTable) -> bool { t.frozen }
 
 /// Looks for every string again from here on.
-pub fn StrTable.look_again(mut t: StrTable) { t.blind = false }
+pub fn StrTable.look_again(mut t: StrTable) {
+    t.flatten()
+    t.blind = false
+}
 
 /// Strings aren't looked for if fewer than one in so many was there already.
 priv const NEW_OF: u64 = 8
@@ -614,6 +798,11 @@ priv const NEW_OF: u64 = 8
 /// Adds `s` and its hash without looking for it.
 @inline
 pub fn StrTable.add_blindly(mut t: StrTable, s: [u8], h: u64) -> u32 {
+    if t.splits.len() > 0 {
+        let id: u32 = t.add_split(s, h)
+        t.kept = t.len()
+        return id
+    }
     t.hashes.push((h >> 32).to_u32())
     let id: u32 = t.add(s)
     t.kept = t.ends.len()

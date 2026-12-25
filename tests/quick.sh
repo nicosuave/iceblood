@@ -61,6 +61,7 @@ sql-compare/month_frames.py 1 80
 sql-compare/kept_values.py 1 60
 sql-compare/computed_prefixes.py 1 60
 sql-compare/whole_quantiles.py 1 100
+sql-compare/counted_quantiles.py 1 60
 sql-compare/quantile_digits.py 1 80
 sql-compare/near_shares.py 1 60
 sql-compare/rows_counted.py 1 100

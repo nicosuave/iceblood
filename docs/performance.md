@@ -293,7 +293,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
 | `fewer-keys` | Group keys computed from other keys, or fixed by a filter, are computed after grouping, and texts made from columns with few values after a grouping by these |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
-| `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones |
+| `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones. Quantiles by group are computed from a count per value where file metadata shows a narrow range |
 | `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits |
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |

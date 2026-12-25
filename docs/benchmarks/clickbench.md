@@ -29,6 +29,7 @@ Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9
 - **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, up to a quarter of the machine's memory (`--cache-memory`), and uses more memory for it. The other engines read the files again from the OS page cache. The rows without the data cache (`--cache-memory 0`) are the like-for-like comparison.
 - **Plans**: every engine starts from SQL text. Quixote has no hand-written plans for ClickBench.
 - **Resolution**: ClickHouse's times are in whole milliseconds, which matters for the shortest queries.
+- **File cache**: this series is older than [TPC-H SF100](local-parquet.md)'s and on another build. The files were in the OS page cache but not reloaded before each engine, and where macOS keeps their pages changes scan times, iceblood's most. The two series aren't comparable.
 - **First runs** are not included.
 
 ### Spread between rounds
