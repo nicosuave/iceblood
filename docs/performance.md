@@ -257,7 +257,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | Flag | Default | Description |
 |---|---|---|
 | `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at four workers per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
-| `--cache-memory MB` | `25% RAM` | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory` |
+| `--cache-memory MB` | 25% of RAM or of `--memory`, whichever is less | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory` |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
 | `--memory MB` | `80% RAM` | Memory limit of the process, cache included |
@@ -322,7 +322,9 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 
 ### In-memory cache
 
-Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25% of system RAM), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
+Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: a quarter of system RAM or of `--memory`, whichever is less), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
+
+A statement that reads more than four times what the cache holds fills at most an eighth of it. Each range would be evicted before the next run gets to it, so keeping them all costs memory and copies without a single hit.
 
 Decoded footers of local Parquet files are kept as well, up to about 128 MB, so later queries neither read nor parse them again. This is separate from the data cache and also on with `--cache-memory 0`. An entry holds for one version of a file, told by size, modification and change time, device and inode.
 
@@ -343,6 +345,8 @@ Decoded footers of local Parquet files are kept as well, up to about 128 MB, so 
 2. The allocator returns free memory to the system (glibc's `malloc_trim`).
 3. Workers spill aggregations, join inputs, and sort runs to `--temp` at a quarter of their usual share.
 
+The cache also gives way when the machine runs short of memory, whichever process took it: on Linux once less than a tenth of the machine's memory, or of the limit of a cgroup that the process is in, is available, on macOS as soon as the system compresses memory. It shrinks step by step to no less than a sixteenth of its size, and grows again 2 seconds after the shortage ends.
+
 Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows. Row groups whose filters are done wait before they fetch their remaining columns once the scan holds a quarter of the budget. Spilled rows are encoded, and stay in memory in that form while they and the tables take less than half of the limit, so a stage may split its input without writing to `--temp`.
 
 - **Out of memory**: A query fails with `out of memory` once it holds 125% of the limit plus 512 MB beside the cache. If it goes on growing, in a merge that can't be interrupted, the process removes its temporary files and exits.
@@ -354,4 +358,4 @@ Independently of this, operators spill once what they count exceeds their budget
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [TPC-H SF100 and ClickBench on local Parquet](benchmarks/local-parquet.md), [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.

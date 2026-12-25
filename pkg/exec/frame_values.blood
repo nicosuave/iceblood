@@ -1,0 +1,343 @@
+/// Quantiles, most frequent values and lists of different values over frames, without going through each frame anew.
+///
+/// A quantile is the k-th value of its frame: a [[Wave]] over the values' ranks finds it in a step for each bit of a rank.
+/// DuckDB builds a merge sort tree for that (`QuantileSortTree`), or a skip list for frames that overlap.
+///
+/// The others know how often the frame has each value and follow it from row to row, as DuckDB's `ModeState` does. It
+/// looks through all values when the most frequent one loses a row; here a tournament keeps the winner in a step for each
+/// bit of the number of values.
+namespace exec
+
+/// Places `lo..hi` of one partition, and the places that their frames are within.
+@derive(Copy)
+priv struct FramePiece {
+    priv lo: u64,
+    priv hi: u64,
+    priv reach: (u64, u64),
+}
+
+/// Rows whose frames are looked at together where these are short: their ranks fit in the second level of the cache.
+priv const SHORT_PIECE: u64 = 32_768
+
+/// Places `lo..hi`, a partition at a time, or fewer rows if `short` and their frames don't reach much further than they do.
+priv fn frame_pieces(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), lo: u64, hi: u64, short: bool) -> Vec<FramePiece> {
+    let out: Vec<FramePiece> = []
+    let s: u64 = lo
+    while s < hi {
+        let e: u64 = std.num.min(l.part_end[s].to_u64(), hi)
+        let cut: u64 = if short { std.num.min(s + SHORT_PIECE, e) } else { e }
+        let reach: (u64, u64) = frames_reach(l, c, near, lo, s, cut)
+        if cut < e && reach.1 - reach.0 > SHORT_PIECE * 2 {
+            cut = e
+            reach = frames_reach(l, c, near, lo, s, e)
+        }
+        out.push(FramePiece { lo: s, hi: cut, reach: reach })
+        s = cut
+    }
+    out
+}
+
+/// The places from the first to the last one in a frame of places `from..to`.
+priv fn frames_reach(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), lo: u64, from: u64, to: u64) -> (u64, u64) {
+    let (a, b): (u64, u64) = frame(l, c, near, lo, from)
+    for i in from + 1..to {
+        let (x, y) = frame(l, c, near, lo, i)
+        a = std.num.min(a, x)
+        b = std.num.max(b, y)
+    }
+    (a, b)
+}
+
+/// Column of a [[InFrame.Share]] for places `lo..hi`.
+priv fn share_column(r: Rows, l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), args: Vec<u64>, lo: u64, hi: u64) -> Col {
+    let .Ranked(.Share(kind, bits)) = c.kind else { return Col.new(.Null, 0) }
+    let x: view Col = r.cols[args[0]]
+    let rank: view Col = r.cols[args[args.len() - 1]]
+    // A value of the frame keeps the column's own type.
+    let same: bool = kind != .Between || c.typ == x.typ && c.typ.is_bytes()
+    let out: Col = Col.new(if same { x.typ } else { c.typ }, if x.typ.is_bytes() { x.dict } else { 0 })
+    out.vals = Vec.filled<i64>(hi - lo, 0)
+    let q: f64 = real(bits)
+    for piece in frame_pieces(l, c, near, lo, hi, true) {
+        let (s, all): (u64, u64) = piece.reach
+        // The rows that count in the order of their values, how many of them are before each place, and where each is in that order.
+        let (before, ranks): (Vec<u32>, Vec<u32>) = ([], [])
+        let whose: Vec<u32> = []
+        for i in s..all {
+            before.push(ranks.len().to_u32())
+            let row: u64 = l.order[i].to_u64()
+            // Nulls come last among a partition's ranks.
+            if x.has(row) { ranks.push((rank.vals[row] - 1).to_u32()) }
+        }
+        before.push(ranks.len().to_u32())
+        if s < all && s == l.part[s].to_u64() && all == l.part_end[s].to_u64() {
+            whose = Vec.filled<u32>(ranks.len(), 0)
+            for row in l.order[s..all] { if x.has(row.to_u64()) { whose[(rank.vals[row.to_u64()] - 1).to_u64()] = row } }
+        } else {
+            // Ranks among these rows alone are shorter.
+            let sorted: Vec<u64> = [ranks[k].to_u64() << 32 | k for k in 0..ranks.len()]
+            sorted.sort()
+            for k in 0..sorted.len() { ranks[sorted[k] & 0xffff_ffff] = k.to_u32() }
+            let rows: Vec<u32> = [row for row in l.order[s..all] if x.has(row.to_u64())]
+            whose = [rows[k & 0xffff_ffff] for k in sorted]
+        }
+        let n: u64 = ranks.len()
+        let wave: Wave = Wave.new(move ranks, n)
+        let last: Option<Parts> = .None
+        for i in piece.lo..piece.hi {
+            let there: Parts = parts(l, c, near, lo, i)
+            let p = Parts { first: counted_at(before, s, there.first), second: counted_at(before, s, there.second), third: counted_at(before, s, there.third) }
+            if last == .Some(p) {
+                out.put_from_self(i - lo)
+                continue
+            }
+            last = .Some(p)
+            let n: u64 = p.size()
+            if n == 0 {
+                out.put_null(i - lo)
+                continue
+            }
+            let (low, high, way): (u64, u64, f64) = places_of(kind, n, q)
+            let a: u64 = whose[wave.pick(p, low)].to_u64()
+            if same {
+                out.put(i - lo, x.at(a))
+                continue
+            }
+            let b: u64 = if high == low { a } else { whose[wave.pick(p, high)].to_u64() }
+            out.put(i - lo, part_way(as_moment(x.at(a), x.typ, c.typ), as_moment(x.at(b), x.typ, c.typ), way, x.typ, c.typ))
+        }
+    }
+    out
+}
+
+/// Row `i` gets what the row before it has.
+@inline
+priv fn Col.put_from_self(mut c: Col, i: u64) { if c.has(i - 1) { let v: Wide = c.at(i - 1); c.put(i, v) } else { c.put_null(i) } }
+
+/// Days as the microseconds that what lies between two of them is given in.
+@inline
+priv fn as_moment(v: Wide, from: Type, to: Type) -> Wide { if from == .Date && to != .Date { Wide.of(v.lo.to_i64() * DAY_MICROS) } else { v } }
+
+/// How often a frame has each value of a partition, whose numbers are from 0 on.
+priv struct Often {
+    /// The first place that a frame reaches, and the number of the value at each, or [[NO_ROW]] for one that doesn't count.
+    priv start: u64,
+    priv ids: Vec<u32>,
+    /// The next place with the same value.
+    priv next: Vec<u32>,
+    priv many: Vec<u32>,
+    /// The first place in the frame that has the value, if any does.
+    priv first: Vec<u32>,
+    /// The better value of each two, up to `tree[1]`. The leaves aren't kept: they would be the values themselves.
+    priv tree: Vec<u32>,
+    priv leaves: u64,
+    /// Whether nothing ever leaves the frame. The best value is then the only one to compare with.
+    priv grows: bool,
+    priv best: u32 = NO_ROW,
+    priv from: u64,
+    priv to: u64,
+}
+
+priv fn Often.new(start: u64, move ids: Vec<u32>, values: u64, grows: bool) -> Often {
+    let last: Vec<u32> = Vec.filled<u32>(values, NO_ROW)
+    let next: Vec<u32> = Vec.filled<u32>(ids.len(), NO_ROW)
+    if !grows {
+        for t in 0..ids.len() {
+            let i: u64 = ids.len() - 1 - t
+            if ids[i] == NO_ROW { continue }
+            next[i] = last[ids[i].to_u64()]
+            last[ids[i].to_u64()] = i.to_u32()
+        }
+    }
+    let leaves: u64 = 1
+    while leaves < values { leaves *= 2 }
+    Often { start: start, ids: move ids, next: move next, many: Vec.filled<u32>(values, 0), first: Vec.filled<u32>(values, NO_ROW), tree: if grows { [] } else { Vec.filled<u32>(leaves, NO_ROW) }, leaves: leaves, grows: grows, from: start, to: start }
+}
+
+/// The more frequent of two values, or the one that comes first.
+@inline
+priv fn Often.better(o: Often, a: u32, b: u32) -> u32 {
+    if a == NO_ROW || b == NO_ROW { return if a == NO_ROW { b } else { a } }
+    let (x, y): (u32, u32) = (o.many[a.to_u64()], o.many[b.to_u64()])
+    if x > y || x == y && o.first[a.to_u64()] <= o.first[b.to_u64()] { a } else { b }
+}
+
+/// Plays value `v`'s matches again.
+priv fn Often.settle(mut o: Often, v: u32) {
+    if o.grows {
+        o.best = o.better(o.best, v)
+        return
+    }
+    let at: u64 = o.leaves + v.to_u64()
+    while at > 1 {
+        let other: u64 = at ^ 1
+        let (a, b): (u32, u32) = if at >= o.leaves { (v, if other - o.leaves < o.many.len() { (other - o.leaves).to_u32() } else { NO_ROW }) } else { (o.tree[at], o.tree[other]) }
+        at /= 2
+        o.tree[at] = o.better(a, b)
+    }
+    o.best = if o.leaves == 1 { v } else { o.tree[1] }
+}
+
+@inline
+priv fn Often.add(mut o: Often, place: u64) {
+    let i: u64 = place - o.start
+    let v: u32 = o.ids[i]
+    if v == NO_ROW { return }
+    let k: u64 = v.to_u64()
+    o.first[k] = std.num.min(o.first[k], i.to_u32())
+    o.many[k] += 1
+    o.settle(v)
+}
+
+/// Rows that leave from the middle leave in the order of their places.
+@inline
+priv fn Often.drop(mut o: Often, place: u64) {
+    let i: u64 = place - o.start
+    let v: u32 = o.ids[i]
+    if v == NO_ROW { return }
+    let k: u64 = v.to_u64()
+    o.many[k] -= 1
+    if o.many[k] == 0 { o.first[k] = NO_ROW } else if o.first[k] == i.to_u32() { o.first[k] = o.next[i] }
+    o.settle(v)
+}
+
+/// Has the frame be places `from..to`.
+priv fn Often.move_to(mut o: Often, from: u64, to: u64) {
+    while o.to < to {
+        o.add(o.to)
+        o.to += 1
+    }
+    while o.from > from {
+        o.from -= 1
+        o.add(o.from)
+    }
+    while o.to > to {
+        o.to -= 1
+        o.drop(o.to)
+    }
+    while o.from < from {
+        o.drop(o.from)
+        o.from += 1
+    }
+}
+
+/// Column of [[InFrame.Mode]] for places `lo..hi`.
+priv fn mode_column(r: Rows, l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), args: Vec<u64>, lo: u64, hi: u64) -> Col {
+    let x: view Col = r.cols[args[0]]
+    let number: view Col = r.cols[args[args.len() - 1]]
+    let out: Col = Col.new(x.typ, if x.typ.is_bytes() { x.dict } else { 0 })
+    out.vals = Vec.filled<i64>(hi - lo, 0)
+    let grows: bool = c.from is .Start && !(c.to is .Own { .. }) && c.hole == .Nothing
+    for piece in frame_pieces(l, c, near, lo, hi, false) {
+        let (s, all): (u64, u64) = piece.reach
+        let ids: Vec<u32> = Vec.with_capacity<u32>(all - s)
+        let values: u64 = 0
+        for row in l.order[s..all] {
+            let k: u64 = number.vals[row.to_u64()].to_u64()
+            values = std.num.max(values, k)
+            ids.push(if x.has(row.to_u64()) { (k - 1).to_u32() } else { NO_ROW })
+        }
+        let o: Often = Often.new(s, move ids, values, grows)
+        let last = Parts { first: (s, s), second: (s, s), third: (s, s) }
+        for i in piece.lo..piece.hi {
+            let p: Parts = parts(l, c, near, lo, i)
+            if p != last {
+                // What was left out goes back, so that only whole frames move.
+                for k in last.first.1..last.third.0 { if !last.keeps(k) { o.add(k) } }
+                o.move_to(p.first.0, p.third.1)
+                for k in p.first.1..p.third.0 { if !p.keeps(k) { o.drop(k) } }
+                last = p
+            }
+            if o.best == NO_ROW || o.many[o.best.to_u64()] == 0 { out.put_null(i - lo) } else { out.put(i - lo, x.at(l.order[s + o.first[o.best.to_u64()].to_u64()].to_u64())) }
+        }
+    }
+    out
+}
+
+/// Whether place `k` between the outer stretches is in the frame.
+@inline
+priv fn Parts.keeps(p: Parts, k: u64) -> bool { k >= p.second.0 && k < p.second.1 }
+
+/// The values of a partition's rows by their place in the call's own order, where equal ones stand together: a number for
+/// each place, or [[NO_ROW]], and a row that has each value.
+priv fn value_numbers(r: Rows, l: Lane, c: WindowCall, g: Gathering, rank: Col, shared: Vec<parquet.StrTable>, s: u64, e: u64) -> (Vec<u32>, Vec<u32>) {
+    let at: Vec<u32> = Vec.filled<u32>(e - s, NO_ROW)
+    for i in s..e {
+        let row: u64 = l.order[i].to_u64()
+        if counts(r, c, g, row) { at[(rank.vals[row] - 1).to_u64()] = (i - s).to_u32() }
+    }
+    let ids: Vec<u32> = Vec.filled<u32>(e - s, NO_ROW)
+    let rows: Vec<u32> = []
+    for i in at {
+        if i == NO_ROW { continue }
+        let row: u32 = l.order[s + i.to_u64()]
+        if rows.len() == 0 || !same_value(r.cols[g.of], rows[rows.len() - 1].to_u64(), row.to_u64(), shared) { rows.push(row) }
+        ids[i.to_u64()] = (rows.len() - 1).to_u32()
+    }
+    (move ids, move rows)
+}
+
+/// Lists, or joined texts, of the different values in each frame of places `lo..hi`. One is only made when a value comes
+/// or goes.
+priv fn different_values(r: Rows, l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), g: Gathering, rank: Col, shared: Vec<parquet.StrTable>, most_bytes: u64, lo: u64, hi: u64) -> (Col, parquet.StrTable) fails { Error } {
+    let out: Col = Col.new(c.typ, 0)
+    out.vals = Vec.filled<i64>(hi - lo, 0)
+    let names: parquet.StrTable = parquet.StrTable.new()
+    let bytes: Vec<u8> = []
+    let rows: Vec<u32> = []
+    let s: u64 = lo
+    while s < hi {
+        let e: u64 = l.part_end[s].to_u64()
+        let (ids, whose): (Vec<u32>, Vec<u32>) = value_numbers(r, l, c, g, rank, shared, s, e)
+        let many: Vec<u32> = Vec.filled<u32>(whose.len(), 0)
+        // A bit for each value that the frame has.
+        let has: Vec<u64> = Vec.filled<u64>(whose.len() / 64 + 1, 0)
+        let (from, to): (u64, u64) = (s, s)
+        let value: Option<i64> = .None
+        for i in s..e {
+            let (a, b): (u64, u64) = parts(l, c, near, lo, i).first
+            let changed: bool = false
+            while to < b {
+                if turn(ids[to - s], true, mut many, mut has) { changed = true }
+                to += 1
+            }
+            while from > a {
+                from -= 1
+                if turn(ids[from - s], true, mut many, mut has) { changed = true }
+            }
+            while to > b {
+                to -= 1
+                if turn(ids[to - s], false, mut many, mut has) { changed = true }
+            }
+            while from < a {
+                if turn(ids[from - s], false, mut many, mut has) { changed = true }
+                from += 1
+            }
+            if changed {
+                rows.clear()
+                for k in 0..has.len() {
+                    let left: u64 = has[k]
+                    while left != 0 {
+                        rows.push(whose[k * 64 + std.u64.trailing_zeros(left)])
+                        left = left & (left - 1)
+                    }
+                }
+                value = name_rows(r, c, g, rows, shared, most_bytes, mut bytes, mut names)?
+            }
+            if value is .Some(v) { out.vals[i - lo] = v } else { out.put_null(i - lo) }
+        }
+        s = e
+    }
+    (move out, move names)
+}
+
+/// Counts value `v` once more, or once less, and says whether it is new or gone.
+@inline
+priv fn turn(v: u32, more: bool, mut many: Vec<u32>, mut has: Vec<u64>) -> bool {
+    if v == NO_ROW { return false }
+    let k: u64 = v.to_u64()
+    if more { many[k] += 1 } else { many[k] -= 1 }
+    if many[k] != (if more { 1 } else { 0 }) { return false }
+    has[k / 64] = has[k / 64] ^ (1u64 << (k % 64))
+    true
+}
