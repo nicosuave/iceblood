@@ -70,6 +70,9 @@ EXECUTE recent(region := 'eu');
 | `schema`, `search_path` | | One schema, as with `USE`. `RESET` goes back to `--folder` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
 | `scalar_subquery_error_on_multiple_rows` | `true` | `false` takes the first row of a scalar subquery that returns several |
+| `error_on_division_by_zero` | `true` | `false` makes `//`, `%`, `mod()`, and `INTERVAL / 0` return `NULL` for a zero divisor instead of raising an error |
+| `ieee_floating_point_ops` | `true` | `false` treats `DOUBLE` and `FLOAT` divisions by zero like those of integers, and refuses arguments such as `sqrt(-1)` and `ln(0)` |
+| `integer_division` | `false` | `true` makes `/` the same as `//` |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
