@@ -20,10 +20,10 @@ Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads an
 | DuckDB 2.0.1, metadata cache | 25.7 s | 2.16x | 1.49x | 8.8 GB |
 | DuckDB 2.0.1 | 27.8 s | 2.31x | 1.59x | 7.5 GB |
 
-- **Slower without the data cache**: Quixote's hand-written plans are faster on 13 of 22 queries, by the most on Q21 and Q18. With the cache on, they are faster on Q18 (0.50 s vs. 0.88 s).
+- **Slower without the data cache**: Quixote's hand-written plans are faster on 13 of 22 queries, by the most on Q21 and Q18. With the cache on, they are faster on Q18 (0.50 s vs. 0.88 s), and Quixote's SQL on Q4 and Q18.
 - **Data cache**: iceblood keeps decompressed data in memory between queries by default; the other engines read the files again from the OS page cache. The rows without it are the like-for-like comparison.
 - **Hand-written plans** skip SQL parsing and optimization. iceblood, DuckDB and Quixote's SQL row start from SQL text.
-- **Method**: three rounds, a cooled laptop before every engine, and a different engine order in each round. Speedups are geometric means over the queries. See [TPC-H SF100 on local Parquet](docs/benchmarks/local-parquet.md).
+- **Method**: three rounds, a cooled laptop before every engine, and a different engine order in each round; totals differ by at most 2.6% between rounds. Speedups are geometric means over the queries. See [per-query times and setup](docs/benchmarks/local-parquet.md).
 
 ### Iceberg on object storage: TPC-H and TPC-DS SF10
 
