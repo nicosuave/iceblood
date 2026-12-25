@@ -13,3 +13,6 @@ x86-64 processors need AVX2. Every file has its SHA-256 in a file of the same na
 The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS refuses to open it when a browser downloaded it.
 
 [Getting started](https://github.com/nicosuave/iceblood/blob/main/docs/getting-started.md) · [Documentation](https://iceblood.org)
+
+
+**Upgrade if you write tables with 0.1.1.** `COPY`, `CREATE TABLE AS` and `INSERT` could write rows twice and lose others when they stored the result of a window with `lag`, `lead` or a moving frame that didn't fit in memory. 0.1.2 also fixes wrong results in joins, groupings, casts and window frames.
