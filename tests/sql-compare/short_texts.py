@@ -1,9 +1,9 @@
-"""short_texts.py BIN [SEED [N]]: N random queries with count(DISTINCT) of short texts against DuckDB.
+"""short_texts.py BIN [SEED [N]]: N random queries with count(DISTINCT) of and GROUP BY short texts against DuckDB.
 
 The tables are Parquet in a temporary directory: decimal numbers of up to 18 digits, texts of up to 7 and up to 15 bytes, UUIDs, and the
 same with some texts that no 64- or 128-bit number stands for (longer, leading zeros, signs, 0 bytes) or that differ from another in one of
-those. Random groupings, filters, FILTERs, joins below, several groupings side by side, HAVING, ORDER BY a count, workers, memory limits and
-`--without id-texts`."""
+those. Random groupings, by those texts too, filters, FILTERs, joins below, several groupings side by side, HAVING, ORDER BY a count, workers, memory limits and
+`--without id-texts,id-keys`."""
 import random
 import subprocess
 import sys
@@ -54,7 +54,16 @@ with tempfile.TemporaryDirectory() as d:
         aggs = counts(rng.randint(0, 3))
         side = f"select {key} g, {', '.join(aggs)} from {t}{where} group by 1"
         more = [f"select {key} g, {rng.choice(['count(*)', 'sum(v)', 'count(distinct mid)', 'count(distinct num) filter (where v > 9)'])} b{i} from {t} where v > {i * 20} group by 1" for i in range(rng.randint(1, 3))]
+        text = rng.choice(list(TEXTS))
+        both = rng.choice([text, text, f'{text}, k', f"{text}, {rng.choice(list(TEXTS))}", f'v, {text}'])
+        mine = f"select {text} g, count(*) c, {', '.join(aggs)} from {t}{where} group by {both}"
         q = rng.choice([
+            f'{mine} order by all limit 300',
+            f"select * from ({mine}) order by c desc, {', '.join(str(i + 1) for i in range(len(aggs) + 2))} limit 20",
+            f'select count(*), count(g), count(distinct g), min(g), max(g), sum(length(g)), sum(a0) from ({mine})',
+            f"select name, count(*), min(g), sum(c) from (select {text} g, d.name, count(*) c from {t} join '{d}/dim.parquet' d using (k){where} group by all) group by 1 order by 1",
+            f"select k, count(*), max(g) from ({mine}) x join (select distinct k, {text} h from {t} where v < 5) y on x.g = y.h group by k order by k",
+            f'select g, count(*) n, sum(c) from ({mine}) group by g order by n desc, g limit 20',
             f"select {', '.join(aggs)} from {t}{where}",
             f'{side} order by all limit 300',
             f'{side} having count(*) > 100 order by all limit 300',
@@ -66,10 +75,10 @@ with tempfile.TemporaryDirectory() as d:
             f"select * from ({side}) union all select * from ({side}) order by all limit 300",
         ])
         want = [','.join('NULL' if v is None else str(v) for v in r) for r in con.execute(q).fetchall()]
-        options = rng.choice([[], [], [], ['--memory', '40'], ['--memory', '8']]) + ['--workers', rng.choice('1249')] + rng.choice([[], [], [], [], ['--without', 'id-texts']])
+        options = rng.choice([[], [], [], ['--memory', '40'], ['--memory', '8']]) + ['--workers', rng.choice('1249')] + rng.choice([[], [], [], [], ['--without', rng.choice(['id-texts', 'id-keys', 'id-texts,id-keys'])]])
         r = subprocess.run([binary, '--no-init', *options, q], capture_output=True, text=True)
         got = [x for x in r.stdout.splitlines()[1:] if not x.startswith('time_us')]
-        if r.returncode or [[v or 'NULL' for v in x.split(',')] for x in got] != [x.split(',') for x in want]:
+        if r.returncode or got != want:
             wrong += 1
             print(f'{options} {q}\n  ours   {got[:3]} {r.stderr[:300]}\n  DuckDB {want[:3]}')
     print(f'{count} queries, seed {seed}, {wrong} different')

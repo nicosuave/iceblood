@@ -163,7 +163,8 @@ The filters take effect before data is requested: on manifests and files, then r
 
 ### Top-N
 
-- **Late row fetch**: `ORDER BY ... LIMIT` over a wide table first scans only the sort and filter columns, then fetches the other columns of the winning rows by position. It applies to at most 1,024 rows, over one table or above joins ([winners.blood](../pkg/engine/winners.blood), [joined_winners.blood](../pkg/engine/joined_winners.blood)).
+- **Late row fetch**: `ORDER BY ... LIMIT` over a wide table first scans only the sort and filter columns, then fetches the other columns of the winning rows by position. It applies to at most 1,024 rows, over one table or above joins ([winners.blood](../pkg/engine/winners.blood), [joined_winners.blood](../pkg/engine/joined_winners.blood)). Above joins, sort keys after the first wait too if few rows tie in the ones before.
+- **Late joins**: A join on an apparent foreign key that only adds columns runs after the top-N, for the rows found and a few spare ones. If a key turns out to repeat, or too many rows have no match, the query runs as written ([late_joins.blood](../pkg/engine/late_joins.blood)).
 - **Dynamic threshold**: Files are read in order of their best bound. The current n-th value is shared by all workers and prunes files, row groups, pages, and rows. The scan starts with few row groups and widens, unless the bounds show that the threshold won't prune much ([sched.blood](../pkg/scan/sched.blood), [outlook.blood](../pkg/scan/outlook.blood)).
 
 In Q3 the order is on an aggregate, so neither applies.

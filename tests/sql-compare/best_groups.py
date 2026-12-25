@@ -20,7 +20,7 @@ C.execute("""create table b as select (random() * 60000)::bigint u, i // 3 s, 't
     (power((hash(i // 8) % 100000) / 100000.0, 4) * 60000)::int ran from range(150000) x(i)""")
 C.execute(f"copy b to '{T}/b.parquet' (row_group_size 20000)")
 KEYS = ['u', 's', 't', 'z', 'few', 'h', 'p', 'a', "t || 'x'", 'u % 1000', 'u + 1', 'upper(z)', 'hot', 'hot', 'hut', 'hut', 'hut', 'ran', 'ran', 'ran']
-AGGS = ['count(*)', 'count(*)', 'count(h)', 'sum(v)', 'sum(h)', 'sum(w)', 'max(v)', 'min(h)', 'max(d)', 'min(d)', 'avg(h)', 'sum(p)', 'avg(p)', 'min(a)', 'max(z)', 'min(t)', 'count(distinct h)', 'count(distinct z)',
+AGGS = ['count(*)', 'count(*)', 'count(h)', 'sum(v)', 'sum(h)', 'sum(w)', 'max(v)', 'min(h)', 'max(d)', 'min(d)', 'avg(h)', 'sum(p)', 'avg(p)', 'min(a)', 'max(z)', 'min(t)', 'count(distinct h)', 'count(distinct z)', 'count(distinct u)', 'count(distinct v)', 'count(distinct w)',
         'sum(v) filter (where few > 25)', 'stddev(h)', 'kurtosis(h)', 'max(p)']
 
 
