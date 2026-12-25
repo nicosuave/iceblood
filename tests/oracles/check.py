@@ -18,7 +18,7 @@ from engines import Broken, Refused, Session, shortcuts
 from exprs import Col, CantEvaluate, E, Gen, Lit
 from queries import KnownSubs, Maker, Q, Rel, smaller, smaller_query, walk
 from tables import Database
-from values import norm, row
+from values import KINDS, norm, row
 
 
 class Wrong(Exception): pass
@@ -354,6 +354,11 @@ def database(args):
         for t in db.tables:
             # The rows that the model has, before anything is asked about them.
             if t.data is not None: same(f'table {t.name}, {t.how}', bag(run(f"select {', '.join(c for c, _ in t.columns)} from {t.sql}")), bag([x[c] for c, _ in t.columns] for x in t.data), t.name, 'the model')
+        Gen.stored = {}
+        for t in db.tables:
+            for x in r.sample(t.data or [], min(len(t.data or []), 8)):
+                for c, ty in t.columns:
+                    if x[c] is not None: Gen.stored.setdefault(KINDS[ty], []).append((ty, x[c]))
         for n in range(queries):
             r = random.Random(f'{seed}/{at}/{n}')
             name = r.choices(list(WEIGHTS), WEIGHTS.values())[0] if not only else r.choice(only)

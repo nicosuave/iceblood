@@ -138,6 +138,9 @@ def substring(s, a, n): return s[max(a - 1, 0):max(a - 1 + n, 0)]
 
 class Gen:
     """Expressions over the columns of a scope. `sub` makes subqueries for it, or is None where Python has to evaluate the result."""
+    # Values of the tables by kind, with their types: most conditions on others hold for no row or for all. `database` sets it.
+    stored = {}
+
     def __init__(self, r, sub=None, plain=False): self.r, self.sub, self.plain = r, sub, plain
 
     def chance(self, p): return self.r.random() < p
@@ -145,6 +148,7 @@ class Gen:
     def constant(self, kind, like=None):
         t = like or self.r.choice(BY_KIND[kind])
         v = maybe(self.r, t, .06)
+        if not like and self.stored.get(kind) and self.chance(.5): t, v = self.r.choice(self.stored[kind])
         # Integers and decimals without a cast are what people write, and what the planner folds.
         bare = kind in ('str', 'bool', 'date', 'ts', 'time') or kind in ('int', 'dec') and self.chance(.7)
         return Lit(kind, v, None if bare and v is not None else t)
