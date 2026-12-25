@@ -1,0 +1,249 @@
+/// Groups that a filter on an aggregate is going to drop, dropped while the rows are still being read. A table sorted by the key has
+/// all rows of nearly every group in one row group, which the bounds in its metadata tell, so once that is read, the worker knows
+/// the group's aggregates as well as the merge would. TPC-H Q18 keeps 6,381 of 150 million orders at SF100.
+namespace exec
+
+/// The group key whose values the scan should tell the complete ones of, see [[scan.ScanSpec.parted]].
+pub fn Prog.complete_by(p: Prog) -> Option<u64> {
+    if !(p.sink is .Group) || p.by.len() > 0 || p.sets_of.len() > 0 || !p.aggs.any(|a: AggOut| -> bool { a.picks() }) { return .None }
+    // Rows of a join may be left to other workers, or come out later.
+    if p.joins.len() > 0 || p.spreads.len() > 0 || p.ranked is .Some(_) { return .None }
+    if p.states.any(|s: StateSpec| -> bool { s.distinct || s.kind is .Distinct | .Sample | .MinText | .MaxText || s.kind.is_by() || s.names != .None }) { return .None }
+    // Strings may get other numbers later.
+    if p.outs.any(|r: u32| -> bool { p.meta[r.to_u64()].names != .None }) { return .None }
+    for i in 0..p.keys.len() { if p.keys[i] is .Key(_) { return .Some(i) } }
+    .None
+}
+
+/// The keys that a worker met in a row group: from `first` to `before` and from `after` to `last`, with the widest gap in between. A thread
+/// of DuckDB that writes a sorted table fills a row group up with rows from beyond those that another thread has, which is that gap.
+/// Without any key, `first` is above `last`.
+@derive(Copy)
+pub struct Seen {
+    priv id: u64,
+    priv first: i64,
+    priv before: i64,
+    priv after: i64,
+    priv last: i64,
+}
+
+/// Groups of a row group that wait for what others find in its rivals.
+pub struct Waiting {
+    priv part: Part,
+    priv rivals: Vec<scan.Rival>,
+}
+
+/// A worker has so many of them at most.
+priv const MOST_WAITING: u64 = 8
+
+/// Fewer groups than this aren't worth a part of their own.
+priv const LEAST_PART: u64 = 8_192
+
+/// Before a row group of a scan that has a [[Prog.complete_by]]: puts away the groups there are, so that it starts a table in the order of
+/// its keys, whichever it is.
+pub fn Worker.begin_whole(mut w: Worker, cx: Context) {
+    if w.groups.n >= LEAST_PART || w.groups.marks.len() > 0 || w.rows.len() != w.groups.n { w.finish_part(cx) } else if w.groups.n > 0 { w.set_rest(w.take_groups()) }
+    w.whole = true
+}
+
+/// Once row group `id` is read, if all of its groups are in one table and came in the order of their keys: drops those which an aggregate
+/// isn't wanted of and which no rival can have more rows of, and puts away the others. Where most stay, they wait until it is known
+/// which keys the rivals really have.
+pub fn Worker.drop_complete(mut w: Worker, shared: Work, id: u64, rivals: Vec<scan.Rival>) fails { Error } {
+    let p: view Prog = shared.cx.progs[w.branch]
+    let .Some(i) = p.complete_by() else { return }
+    let .Key(k) = p.keys[i] else { return }
+    let n: u64 = w.groups.n
+    if !w.whole || w.loose > 0 || w.rows.len() != n || n > 0 && w.groups.sorted_key() != .Some(k) { return }
+    if rivals.len() > 0 {
+        let seen: Seen = seen_in(id, w.groups.keys[k])
+        w.seen.push(seen)
+        shared.yard.note_seen(seen)
+    }
+    let asked: Vec<u64> = []
+    for y in w.waiting { for x in y.rivals { asked.push(x.id) } }
+    w.settle_waiting(p, k, shared.yard.seen_of(asked))?
+    if n == 0 { return }
+    let known: Vec<Seen> = shared.yard.seen_of([x.id for x in rivals])
+    let x = Waiting { part: w.take_groups(), rivals: rivals.clone() }
+    let stay: Vec<u32> = staying(p, x.part, k, rivals, known)?
+    if stay.len() * 2 <= n { return if stay.len() > 0 { w.set_rest(x.part.choose(stay)) } }
+    if w.waiting.len() < MOST_WAITING && rivals.any(|r: scan.Rival| -> bool { r.id != scan.WHOLE_FILE && !known.any(|s: Seen| -> bool { s.id == r.id }) }) {
+        w.waiting.push(move x)
+        return
+    }
+    let Waiting { part, .. } = move x
+    w.put_away(k, move part)
+}
+
+/// All groups of the table, which starts over.
+priv fn Worker.take_groups(mut w: Worker) -> Part {
+    let x = Part { n: w.groups.n, keys: std.mem.replace<Vec<Vec<i64>>>(mut w.groups.keys, []), marks: [], rows: std.mem.replace<Vec<i64>>(mut w.rows, []), states: std.mem.replace<Vec<State>>(mut w.states, []) }
+    let room: u64 = x.n + BATCH
+    w.states = [s.like(room) for s in x.states]
+    w.rows = Vec.with_capacity<i64>(room)
+    for _ in x.keys { w.groups.keys.push([]) }
+    w.groups.clear(room)
+    w.fed = 0
+    x
+}
+
+/// Of what waits, drops the groups that are known by now not to be wanted, and keeps on waiting where a rival isn't known.
+priv fn Worker.settle_waiting(mut w: Worker, p: Prog, k: u64, known: Vec<Seen>) fails { Error } {
+    let all: Vec<Waiting> = std.mem.replace<Vec<Waiting>>(mut w.waiting, [])
+    for given in move all {
+        let x: Waiting = move given
+        if x.rivals.any(|r: scan.Rival| -> bool { r.id != scan.WHOLE_FILE && !known.any(|s: Seen| -> bool { s.id == r.id }) }) {
+            w.waiting.push(move x)
+            continue
+        }
+        w.settle_one(p, k, move x, known)?
+    }
+}
+
+priv fn Worker.settle_one(mut w: Worker, p: Prog, k: u64, move x: Waiting, known: Vec<Seen>) fails { Error } {
+    let stay: Vec<u32> = staying(p, x.part, k, x.rivals, known)?
+    if stay.len() * 2 <= x.part.n {
+        if stay.len() > 0 { w.set_rest(x.part.choose(stay)) }
+        return
+    }
+    let Waiting { part, .. } = move x
+    w.put_away(k, move part)
+}
+
+/// Makes a part of groups in the order of key `k`.
+priv fn Worker.put_away(mut w: Worker, k: u64, move x: Part) {
+    if x.n < LEAST_PART { return w.set_rest(move x) }
+    x.sorted = .Some(k)
+    w.parted += x.bytes()
+    w.parts.push(move x)
+}
+
+/// Ends the waiting of all workers, once nothing is read any more.
+pub fn end_waiting(p: Prog, mut ws: Vec<Worker>) fails { Error } {
+    if !ws.any(|w: Worker| -> bool { w.waiting.len() > 0 || w.rest is .Some(_) }) { return }
+    let known: Vec<Seen> = []
+    for w in ws { for s in w.seen { known.push(s) } }
+    known.sort_by { (a: Seen, b: Seen) -> Ordering => a.id.cmp(b.id) }
+    for w in mut ws { w.end_part(p, known)? }
+}
+
+/// The same for one worker, which knows of its rivals what is `known`.
+pub fn Worker.end_part(mut w: Worker, p: Prog, known: Vec<Seen>) fails { Error } {
+    if p.complete_by() is .Some(i) { if p.keys[i] is .Key(k) {
+        let all: Vec<Waiting> = std.mem.replace<Vec<Waiting>>(mut w.waiting, [])
+        for given in move all {
+            let x: Waiting = move given
+            let some: Vec<Seen> = []
+            for r in x.rivals { if find_seen(known, r.id) is .Some(s) { some.push(s) } }
+            w.settle_one(p, k, move x, some)?
+        }
+    } }
+    w.end_rest()
+}
+
+/// The one of row group `id` among `all`, which are in the order of those.
+priv fn find_seen(all: Vec<Seen>, id: u64) -> Option<Seen> {
+    let (lo, hi): (u64, u64) = (0, all.len())
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if all[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < all.len() && all[lo].id == id { .Some(all[lo]) } else { .None }
+}
+
+/// What rising `keys` are like.
+priv fn seen_in(id: u64, keys: Vec<i64>) -> Seen {
+    let n: u64 = keys.len()
+    if n == 0 { return Seen { id: id, first: std.i64.MAX, before: std.i64.MAX, after: std.i64.MIN, last: std.i64.MIN } }
+    let (widest, at): (u64, u64) = (0, 0)
+    for i in 1..n {
+        let gap: u64 = std.i64.wrapping_sub(keys[i], keys[i - 1]).to_u64()
+        if gap > widest { widest = gap; at = i }
+    }
+    Seen { id: id, first: keys[0], before: keys[std.num.max(at, 1) - 1], after: keys[at], last: keys[n - 1] }
+}
+
+/// Which groups of `x` stay: those that a rival may have rows of, by what is `known` of it or else by its bounds, and those of which all
+/// aggregates are wanted. They are in the order of key `k`. All stay if an aggregate may raise an error, which comes up in the merge then.
+priv fn staying(p: Prog, x: Part, k: u64, rivals: Vec<scan.Rival>, known: Vec<Seen>) -> Vec<u32> fails { Error } {
+    if !x.states.all(|s: State| -> bool { s.sure(p.aggs) }) { return [g.to_u32() for g in 0..x.n] }
+    let misses: Vec<u8> = Vec.filled<u8>(x.n, 0)
+    for a in p.aggs {
+        let .Some(at) = x.wanted(a, 0, x.n)? else { continue }
+        let next: u64 = 0
+        for g in 0..x.n { if next < at.len() && at[next].to_u64() == g { next += 1 } else { misses[g] = 1 } }
+    }
+    if x.matched(p, 0, x.n) is .Some(at) {
+        let next: u64 = 0
+        for g in 0..x.n { if next < at.len() && at[next].to_u64() == g { next += 1 } else { misses[g] = 1 } }
+    }
+    for r in rivals {
+        let ranges: Vec<(i64, i64)> = [(r.lo, r.hi)]
+        for s in known { if s.id == r.id { ranges = [(s.first, s.before), (s.after, s.last)] } }
+        for (lo, hi) in ranges {
+            let g: u64 = first_from(x.keys[k], lo)
+            while g < x.n && x.keys[k][g] <= hi {
+                misses[g] = 0
+                g += 1
+            }
+        }
+    }
+    [g.to_u32() for g in 0..x.n if misses[g] == 0]
+}
+
+/// The first place with a key of at least `least`.
+priv fn first_from(keys: Vec<i64>, least: i64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, keys.len())
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if keys[mid] < least { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// So many groups in [[Worker.rest]] make a part.
+priv const REST_GROUPS: u64 = 65_536
+
+/// Adds groups to [[Worker.rest]].
+priv fn Worker.set_rest(mut w: Worker, move x: Part) {
+    if w.rest is .Some(r) {
+        let full: bool = r.n >= REST_GROUPS
+        for i in 0..r.states.len() { full = full || r.states[i].wide != x.states[i].wide || r.states[i].counted != x.states[i].counted }
+        if full { w.end_rest() }
+    }
+    let .Some(r) = std.mem.replace<Option<Part>>(mut w.rest, .None) else {
+        x.loose = true
+        w.rest = .Some(move x)
+        return
+    }
+    for k in 0..r.keys.len() { append_slice(mut r.keys[k], x.keys[k]) }
+    append_slice(mut r.rows, x.rows)
+    for i in 0..r.states.len() {
+        let _ = r.states[i].append_groups(x.states[i], 0, x.n, r.n)
+        r.states[i].bound = std.num.max(r.states[i].bound, x.states[i].bound)
+    }
+    r.n += x.n
+    w.rest = .Some(move r)
+}
+
+/// Makes a part of [[Worker.rest]].
+priv fn Worker.end_rest(mut w: Worker) {
+    let .Some(r) = std.mem.replace<Option<Part>>(mut w.rest, .None) else { return }
+    w.parted += r.bytes()
+    w.parts.push(move r)
+}
+
+priv fn Part.bytes(x: Part) -> u64 {
+    let out: u64 = (x.marks.cap() + x.rows.cap()) * 8
+    for k in x.keys { out += k.cap() * 8 }
+    for s in x.states { out += s.size() }
+    out
+}
+
+/// What [[Worker.rest]] and [[Worker.waiting]] take.
+pub fn Worker.kept_apart(w: Worker) -> u64 {
+    let out: u64 = if w.rest is .Some(r) { r.bytes() } else { 0 }
+    for x in w.waiting { out += x.part.bytes() }
+    out
+}
