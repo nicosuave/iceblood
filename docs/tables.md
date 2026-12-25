@@ -220,7 +220,7 @@ INSERT OR REPLACE INTO sales.regions (region, n) VALUES ('eu', 5);
 - **`excluded`** is the row that was to be inserted, with defaults filled in. Names without a table mean the existing row.
 - **`INSERT OR REPLACE`** sets the columns that the statement gives, and leaves the others.
 - **Conflict target**: `DO UPDATE` and `OR REPLACE` need one if the table has several keys. A violation of another key is still an error. `DO NOTHING` without a target skips conflicts with any key.
-- **Repeated keys in one statement**: The first row counts and the others are ignored, as in DuckDB.
+- **Repeated keys in one statement**: The first row counts. With several keys and `DO NOTHING`, only rows that are inserted reserve their keys. For example, with a unique constraint on each column, `(1, 1), (2, 1), (2, 2)` inserts the first and last rows into an empty table. Use `ORDER BY` on an input query to choose which rows come first.
 - **Execution**: `DO NOTHING` runs as an `INSERT` with an anti join against the key columns, `DO UPDATE` as a `MERGE`. Without a constraint, use `MERGE`.
 
 ### Upserts with `MERGE`
