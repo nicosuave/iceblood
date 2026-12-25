@@ -37,7 +37,7 @@ that a few thousand rows take the code paths of large tables.
   a fault of a writer isn't taken for one of a query. Half of the databases have a theme, such as wide decimals or nested
   types, so that a query meets several of its columns. Sessions run with one to seven workers.
 - **Values** (`values.py`): all integer widths, decimals, doubles with NaN, infinities and both zeros, texts outside
-  ASCII, dates, timestamps, times, UUIDs, blobs, lists, structs, maps, lists of lists and of structs; few distinct ones, so
+  ASCII, dates, timestamps, times, UUIDs, blobs, lists, structs, maps, intervals, lists of lists and of structs; few distinct ones, so
   that keys meet; nulls. Among the widest numbers are some that differ only above 64 bits. `TIMESTAMPTZ` lies around
   the changes of clocks, and all sessions of a database run in one of six time zones.
 - **Expressions** (`exprs.py`): SQL and Python for each, by the semantics of DuckDB. What Python can't tell, such as
