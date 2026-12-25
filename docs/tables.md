@@ -76,9 +76,28 @@ CREATE OR REPLACE TABLE sales.regions PARTITIONED BY (region) AS
 
 - **Format version**: Tables default to Iceberg v2, automatically upgrading to v3 when using column defaults, `TIMESTAMP_NS`, `VARIANT`, `GEOMETRY`, or `GEOGRAPHY`. Set explicitly with `WITH ('format-version' = '3')`.
 - **Location**: `WITH ('location' = '...')` sets a catalog table's storage root. All other `WITH` entries become [table properties](#table-properties).
-- **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed columns are stored as listed in [Data types](sql.md#data-types); types without an Iceberg equivalent (`UHUGEINT`, `TIME_NS`, `TIMETZ`, `BIT`, `INTERVAL`) raise an error. `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
+- **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed columns are stored as listed in [Data types](sql.md#data-types). `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
 - **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`).
 - **Collations**: `name VARCHAR COLLATE NOCASE` in `CREATE TABLE`, `ADD COLUMN`, or `ALTER COLUMN ... TYPE` applies a [collation](queries.md#text-time-zones-and-collations) wherever the column is compared. `CREATE TABLE AS` keeps those of its query, also inside lists, maps, and structs. They are stored in the table property `iceblood.collation.<field_id>`, which other engines ignore; the values are stored as written.
+
+### Types that Iceberg lacks
+
+```sql
+CREATE TABLE sales.tickets (
+    id BIGINT,
+    state ENUM('new', 'open', 'done'),
+    open_for INTERVAL,
+    details JSON
+);
+```
+
+Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `TIMETZ`, `TIME_NS`, `BIT`, `JSON`, `ENUM`, and `UNION` are stored as the Iceberg type that comes closest, and the table property `iceblood.type.<field_id>` keeps the declared type. DuckDB's Iceberg extension rejects such columns.
+
+- **Other engines** ignore the property and see valid Iceberg columns: `string`, `decimal(38, 0)` for `HUGEINT`, and for `UNION` a struct of `_member`, the position of the member from 0, and all members, of which the others are null.
+- **Values are checked when they are read**, as another engine may have written them. Text that is not of the declared type (`'later'` for an `INTERVAL`, a name the `ENUM` does not have) and a union with no or several members fail the query that reads them. Filters on an `ENUM` compare the stored text, so a query that does not return the value counts such rows.
+- **Pruning**: Filters that compare an `ENUM` with text use file and page statistics. Filters on the other types stored as text are evaluated for each row.
+- **Nested types**: The types also work inside lists, maps, and structs, except `ENUM`, which becomes `VARCHAR` there.
+- **`HUGEINT`** is limited to 38 digits. `ALTER COLUMN ... TYPE` changes a text column to a declared type if all of its values fit.
 
 ### Partition transforms
 

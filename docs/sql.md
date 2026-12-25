@@ -80,22 +80,24 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | `UTINYINT`, `USMALLINT` | Yes | `INTEGER` | `INTEGER` |
 | `UINTEGER` | Yes | `BIGINT` | `BIGINT` |
 | `UBIGINT` | Yes | `DECIMAL(20, 0)` | `DECIMAL(20, 0)` |
-| `HUGEINT` | Yes | `DECIMAL(38, 0)` | `DECIMAL(38, 0)` |
-| `UHUGEINT` | Yes | Error | `VARCHAR` |
+| `HUGEINT` | Yes | `DECIMAL(38, 0)`, declared | `DECIMAL(38, 0)` |
+| `UHUGEINT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DECIMAL(p, s)` (precision up to 38) | Yes | Same type | Same type |
 | `VARCHAR`, `BLOB`, `UUID` | Yes | Same type | Same type |
-| `JSON` | Yes | `VARCHAR` | `VARCHAR` |
-| `ENUM(...)` | Yes | `VARCHAR` | `VARCHAR` |
-| `BIT` | Yes | Error | `VARCHAR` |
+| `JSON` | Yes | `VARCHAR`, declared | `VARCHAR` |
+| `ENUM(...)` | Yes | `VARCHAR`, declared; in nested types plain `VARCHAR` | `VARCHAR` |
+| `BIT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` | Yes | Same type | Same type |
 | `TIMESTAMP_S`, `TIMESTAMP_MS` | Yes | `TIMESTAMP` | `TIMESTAMP` |
-| `TIME_NS`, `TIMETZ` | Yes | Error | `VARCHAR` |
-| `INTERVAL` | Yes | Error | Error |
+| `TIME_NS`, `TIMETZ` | Yes | `VARCHAR`, declared | `VARCHAR` |
+| `INTERVAL` | Yes | `VARCHAR`, declared | Error |
 | Lists (`INT[]`), fixed-length lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) | Yes | Same type, elements as above | Same type, elements as above |
+| `UNION(...)` | Yes | Struct of `_member` (which one, from 0) and the members, declared | Struct of the same, as in DuckDB |
 | `VARIANT`, `GEOMETRY`, `GEOGRAPHY` | Yes | Same type | Same type |
 | `BIGNUM` | No | Error | Error |
 
 Notes:
+- **Declared types**: The column is read as the type in the first column, which a table property keeps. See [Types that Iceberg lacks](tables.md#types-that-iceberg-lacks).
 - **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit.
 - **Overflow**: Results outside the range of their type raise an error.
 - **Parquet integers**: Parquet files keep `TINYINT` through `UBIGINT` column types when read.
@@ -180,7 +182,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
 - **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always in UTC (`+00`). Outside UTC, `generate_series` by days or months, and `date_part` with a list of parts are not supported for `TIMESTAMPTZ`.
-- **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type is stored as `VARCHAR`, which does not check values or keep the order of the names.
+- **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type keeps the names itself, not the type's name.
 - **`rowid`**: Computed as file row offset plus position, with data files ordered by sequence number. Values are deterministic within a snapshot and stable under appends and merge-on-read deletes. `UPDATE` assigns new values to modified rows; compaction, or dropping a fully deleted data file, renumbers later rows.
 - **`duckdb_functions()`**: Lists DuckDB's overloads and types of the functions that iceblood has, and the session's macros with `macro_definition` `NULL`. Functions that only iceblood has are not listed.
 - **Catalog views**: Cover the current catalog and the session's temporary relations. Object ids are 0. `estimated_size` is `total-records` from the snapshot summary. Tables at the root of `--folder` have an empty `table_schema`, where DuckDB uses `main`.
