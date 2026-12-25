@@ -1,4 +1,4 @@
-"""Reads files that are in no table from each store: by name, by pattern, from directories and packed.
+"""Reads files that are in no table from each store: by name, by pattern, from directories and packed, and attached tables.
 
     files.py ICEBLOOD [LIFE=7 SLOW=0.5 FAIL=5 CUT=6]
 
@@ -8,6 +8,9 @@ import json
 import os
 import shutil
 import sys
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from common import AZURE_ACCOUNT, AZURE_KEY, Server, arguments, make_keys, make_lake, one_line, run, settings_of
 
@@ -31,6 +34,9 @@ QUERIES = [
     "select count(*), sum(id), max(name), sum(w) from '$D/large one.csv'",
     "select year, count(*), sum(id), min(name) from '$D/tables/**/*.csv*' group by 1 order by 1",
     "select count(*), sum(id) from read_csv(['$D/large one.csv', '$D/tables/year=2025/0.csv'], union_by_name = true)",
+    "attach '$D/attached' as l (type listing); select sum(id), min(name) from l.\"a & b\".old.\"50%\"",
+    "attach '$D/attached' as l (type listing); select min(table_schema), string_agg(table_schema || '.' || table_name, ' ' order by table_schema || '.' || table_name) from information_schema.tables",
+    "attach '$D/attached' as l (type listing); use l.many; select sum(id) from t3",
     "select count(*) from '$D/none/*.csv'",
     "select count(*) from '$D/none/*.json'",
 ]
@@ -54,6 +60,12 @@ def make(to):
         open(f"{to}/tables/year={year}/0.csv", "wb").write(table(range(year, year + 50)))
         with gzip.open(f"{to}/tables/year={year}/more.csv.gz", "wb") as f:
             f.write(table(range(20000)))
+    for i, name in enumerate(["one", "two", "a & b/x", "a & b/old/50%", "_kept/x", *(f"many/t{n}" for n in range(8))]):
+        file = f"{to}/attached/{name}"
+        os.makedirs(os.path.dirname(file), exist_ok=True)
+        pq.write_table(pa.table({"id": range(i * 100, i * 100 + 10), "name": [f"n{n}" for n in range(10)]}), f"{file}.parquet")
+        fields = [{"id": 1, "name": "id", "type": "long"}, {"id": 2, "name": "name", "type": "string"}]
+        json.dump({"schema": {"fields": fields}, "files": [{"path": os.path.basename(file) + ".parquet", "size": os.path.getsize(f"{file}.parquet")}]}, open(f"{file}.json", "w"))
     # Large enough to be read in parts.
     open(f"{to}/large one.csv", "wb").write(table(range(400_000)))
     open(f"{to}/large one.json", "wb").write(rows(range(400_000)))

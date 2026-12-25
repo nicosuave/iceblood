@@ -6,15 +6,16 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 
 ## Benchmarks
 
-Geometric mean speedup of iceblood on TPC-H and TPC-DS at SF10 (higher = iceblood is faster):
+Geometric mean time per query on TPC-H and TPC-DS at SF10 over Iceberg tables, on 4 x86 cores (iceblood 9163e068, 2026-12-24; lower is better):
 
-| Baseline | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
+| Engine | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
 |---|---:|---:|---:|---:|
-| DuckDB 2.0.1 | 1.7x | 4.7x | 2.9x | 6.1x |
-| ClickHouse 26.12.4 | 3.0x | 4.9x | 4.6x | 6.0x |
+| **iceblood** | **961 ms** | **232 ms** | **446 ms** | **134 ms** |
+| DuckDB 2.0.1 | 1,626 ms (iceblood 1.7x faster) | 1,099 ms (iceblood 4.7x faster) | 1,317 ms (iceblood 3.0x faster) | 825 ms (iceblood 6.2x faster) |
+| ClickHouse 26.12.4 | 2,920 ms (iceblood 3.0x faster) | 1,139 ms (iceblood 4.9x faster) | 2,070 ms (iceblood 4.6x faster) | 803 ms (iceblood 6.0x faster) |
 
-- Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and all 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md). ClickHouse rejects 6 of the 99.
-- **Setup**: every engine reads the same Iceberg tables over HTTPS from a **simulated** S3 store on a single small machine (2026-12-24, 9163e068). All iceblood results were verified against DuckDB.
+- Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and all 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md). ClickHouse rejects 6 of the 99, so the TPC-DS times cover the 93 queries that every engine runs. On all 99, iceblood is 2.9x (cold) and 6.1x (warm) faster than DuckDB.
+- **Setup**: every engine reads the same Iceberg tables over HTTPS from a **simulated** S3 store on the same machine, with 3 cores for the engine and 1 for the store. All iceblood results were verified against DuckDB.
 - **Warm** runs repeat a query in the same process. iceblood's data cache also keeps decompressed Parquet pages; DuckDB and ClickHouse, as configured, cache file contents as stored.
 - **Caveat**: iceblood was tuned against this simulator, and DuckDB and ClickHouse were not tuned for it beyond more threads. DuckDB is closer when it scans the Parquet files directly, and faster on 54 of 99 TPC-DS queries at SF1 with its metadata caches populated. See [Benchmark details](#benchmark-details).
 
@@ -89,7 +90,7 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 - **Direct Parquet scans**: with DuckDB on `read_parquet` (no Iceberg metadata resolution) and iceblood on Iceberg, cold speedup is 1.22x on TPC-H SF10, 1.58x on TPC-DS SF10 and 1.62x on TPC-DS SF1. With DuckDB's metadata caches populated before the query, it is 1.14x, 1.31x and 0.98x: DuckDB is faster on 54 of 99 queries at SF1. With both engines on the Parquet files, SF1 is 1.15x (slower on 29). With process startup excluded and warm metadata in both engines, iceblood on Iceberg is at 1.65x (slower on 4). See [DuckDB scan configurations](docs/benchmarks/conditions.md).
 - **Event queries**: on [12 product analytics cases](docs/benchmarks/events.md) over synthetic Iceberg tables, cold speedup over DuckDB is 1.25x to 9.5x at 1-2 ms TTFB and 1.07x to 5.09x at 40 ms, except for correlated subqueries with three outer rows at 1-2 ms (0.95x).
-- **Local Parquet**: against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10 on 4 x86 cores, first-run speedup is 1.14x on TPC-H (slower on 6 of 22) and 2.92x on TPC-DS (slower on 3 of 94). Warm, it is 2.43x and 4.58x; most of the TPC-H lead comes from iceblood's data cache: without it, 1.13x. In Quixote's own suite on an Apple M5 Pro (18 threads), iceblood is slower on the first run of TPC-H SF10 (0.85x) and warm without its data cache (0.92x), and faster warm with it (1.47x).
+- **Local Parquet**: against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10 on 4 x86 cores, first-run speedup is 1.14x on TPC-H (slower on 6 of 22) and 2.92x on TPC-DS (slower on 3 of 94). Warm, it is 2.43x and 4.58x; most of the TPC-H lead comes from iceblood's data cache: without it, 1.13x. In Quixote's own suite on an Apple M5 Pro (18 threads), iceblood is slower on the first run of TPC-H SF10 (0.85x) and slower warm without its data cache.
 - **File layouts and concurrency**: on [Snappy, dictionary-fallback and skewed layouts](docs/benchmarks/tpch-sf10-layouts.md) of TPC-H SF10 no query is slower: 1.6x to 1.8x cold and 2.3x to 4.7x warm vs. DuckDB. With [1 to 8 concurrent streams](docs/benchmarks/tpch-sf10-streams.md), throughput is 1.4x to 2.3x DuckDB's.
 - **Methodology**: see the [benchmark harness](apps/bench/README.md) for metrics, engine configuration, and limitations of the simulator.
 

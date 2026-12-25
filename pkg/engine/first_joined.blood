@@ -1,0 +1,88 @@
+/// `GROUP BY k ORDER BY k LIMIT n` over joins. A group's key comes from one table, whose first keys are found alone and then
+/// restrict that table, and by its joins the scans of the others, so that only their groups are made. DuckDB (#28809) learns a bound
+/// from the groups there are so far and filters the scans that are still running by it, joins included. Here the number of
+/// groups says afterwards whether there were enough keys, as joins may leave some without rows. If not, all groups are made.
+namespace engine
+
+/// How many times as many keys are taken as groups are wanted, because joins may leave keys without rows.
+priv const SPARE_KEYS: u64 = 4
+/// How many times smaller the keys' table is at least than the join, and how many times more keys it has at least than are taken.
+priv const LEAST_SAVED: u64 = 8
+
+/// `p`, a grouping of joins, with its first `want` groups by `key` or more in a table, if that pays. Otherwise `p`.
+priv fn first_joined(mut r: Runner, p: Plan, key: exec.SortKey, want: u64, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Aggregate { input, agg } = p else { return p.clone() }
+    if want == 0 || want > MOST_CHOSEN || agg.sets.len() > 0 || draws_in(p) { return p.clone() }
+    let mine: Vec<exec.Ex> = [e.clone() for (id, e) in agg.keys if id == key.id]
+    // Groups with null as their key would come first, and the first keys don't have it.
+    if mine.len() != 1 || mine[0].op != .Col || mine[0].typ is .Double | .Nested(_) || key.nulls_first { return p.clone() }
+    let .Some((part, id)) = key_home(input, mine[0].v.to_u64()) else { return p.clone() }
+    let rows: f64 = most_rows(mut r, input)
+    // Finding the keys of the big table itself takes a second scan of it, which costs more than the bound saves.
+    if rows < MANY_ROWS || quiet_guess(mut r, part) * LEAST_SAVED.to_f64() > rows { return p.clone() }
+
+    let typ: exec.Type = r.columns[id].typ
+    let of: exec.Ex = exec.Ex.col(id, typ)
+    let chosen: u64 = new_id(mut r, typ)
+    let keys: Plan = .Aggregate { input: part.clone(), agg: AggInfo { keys: [(chosen, of.clone())], aggs: [] } }
+    let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+    let from: Pipe = lower(mut r, prune(keys, [chosen], mut read), [], pool)?
+    let t: u64 = store(mut r, from, [chosen], pool)?
+    let most: u64 = want * SPARE_KEYS
+    // Statistics don't tell how many different texts there are, but now it is known.
+    if r.ctx.rows(t) < most * LEAST_SAVED { return p.clone() }
+    // A null among them is last and joins nothing.
+    t = exec.sort(mut r.ctx, t, [exec.SortKey { id: chosen, ..key.clone() }], .Some(most), 0)?
+    let semi = JoinInfo { kind: .Semi, on: [exec.Ex.eq(of, exec.Ex.col(chosen, typ))] }
+    let few: Plan = .Region { inner: Region { parts: [part.clone()], hung: [Hung { plan: .Stored { table: t, ids: [chosen], keys: .Some([chosen]) }, join: move semi }], all: [], ids: part.outputs() } }
+    let made: u64 = aggregate(mut r, over_home(input, mine[0].v.to_u64(), few), agg, [], .None, pool)?
+    if r.ctx.rows(made) < want {
+        r.trace.push("the first $most keys have ${r.ctx.rows(made)} groups, too few")
+        return p.clone()
+    }
+    r.trace.push("groups of the first $most keys: ${r.ctx.rows(made)}")
+    .Stored { table: made, ids: p.outputs() }
+}
+
+/// The table below the joins of `p` that column `id` comes from, and the column's number there. Its rows can be left out: no join
+/// makes a row for one that it lacks.
+priv fn key_home(p: Plan, id: u64) -> Option<(Plan, u64)> {
+    let (k, below) = home_input(p, id)?
+    let from: Plan = p.inputs()[k].clone()
+    if lone_scan(from) is .Some(_) { .Some((move from, below)) } else { key_home(from, below) }
+}
+
+/// `p` with `few` for the table that [[key_home]] finds.
+priv fn over_home(p: Plan, id: u64, few: Plan) -> Plan {
+    let .Some((k, below)) = home_input(p, id) else { return p.clone() }
+    let all: Vec<Plan> = [i.clone() for i in p.inputs()]
+    all[k] = if lone_scan(all[k]) is .Some(_) { few.clone() } else { over_home(all[k], below, few) }
+    p.over(all)
+}
+
+/// Which input of `p` column `id` comes from, and as what column.
+priv fn home_input(p: Plan, id: u64) -> Option<(u64, u64)> {
+    match p {
+        .Project { items, .. } => {
+            for (made, e) in items { if made == id { return if e.op == .Col { .Some((0, e.v.to_u64())) } else { .None } } }
+            .None
+        }
+        .Filter { .. } => .Some((0, id))
+        .Region { inner } => {
+            // Such a join makes rows whose key is null, which would count as a group.
+            if inner.hung.any(|h: Hung| -> bool { h.join.keeps_right() }) { return .None }
+            for k in 0..inner.parts.len() { if inner.parts[k].outputs().contains(id) { return .Some((k, id)) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// The rows of the largest table that is joined below `p`, after its filters, or of what the joins make.
+priv fn most_rows(mut r: Runner, p: Plan) -> f64 {
+    let most: f64 = quiet_guess(mut r, p)
+    for i in p.inputs() { if lone_scan(p) is .None { most = std.num.max(most, most_rows(mut r, i)) } }
+    most
+}

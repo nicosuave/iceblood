@@ -9,6 +9,8 @@ priv struct Worker<S> {
     priv scratch: Vec<i64>,
     /// An equality delete's key.
     priv room: keyset.KeyRoom,
+    /// The rows of the batch that were looked up there.
+    priv asked: Vec<u64>,
     /// The first places seen in the scan's order, when their number is known, and the last one of
     /// enough of them, by this worker or another.
     priv firsts: Vec<i64>,
@@ -35,7 +37,7 @@ priv struct Worker<S> {
     priv looked: u64 = 0,
     priv left: u64 = 0,
     /// The bytes of a local file's unit, see [[run_local]].
-    priv raw: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv raw: Vec<u8> = [],
     /// Of the bytes in the chunks of the last local units, how many were decoded. Older units count less.
     priv offered: u64 = 0,
     priv used: u64 = 0,
@@ -129,7 +131,7 @@ priv fn lower_text(mut bar: Option<i64>, mut text: Vec<u8>, mut shut: bool, o: S
         let at: Ordering = o.compare(x, text)
         if at == .Greater || (at == .Equal && (shut || !closed)) { return }
     }
-    bar = .Some(o.place(iceberg.text_key(x)))
+    bar = .Some(o.place(tabular.text_key(x)))
     text = x.to_vec()
     shut = closed
 }
@@ -159,12 +161,20 @@ priv fn new_worker<S>(spec: ScanSpec, move sink: S) -> Worker<S> {
         batch: Batch.for_spec(spec),
         scratch: Vec<i64> { items: std.buf.filled<i64>(parquet.BATCH, 0) },
         room: keyset.KeyRoom.new(),
+        asked: Vec.filled<u64>(parquet.BATCH_WORDS, 0),
         firsts: [],
         bar: .None,
         words: [],
         bar_text: [],
         stats: ScanStats {},
     }
+}
+
+/// How many of a thousand rows the most selective filter on the columns `tested` keeps.
+priv fn least_share(r: FilterRates, tested: Vec<bool>) -> u64 {
+    let out: u64 = 1000
+    for c in 0..tested.len() { if tested[c] { out = std.num.min(out, r.share(c)) } }
+    out
 }
 
 /// Which part of a unit a pass does.
@@ -201,6 +211,8 @@ priv fn drop_outgrown<C, S: Sink<C>>(mut w: Worker<S>, shared: C) {
         t = parquet.StrTable.new()
         t.loose = true
     }
+    // Its bits go by the numbers of the strings that were dropped.
+    w.out = []
 }
 
 /// Runs `pass` over `u`. `early` holds the filter columns' bytes and `late` the rest; a
@@ -287,8 +299,19 @@ priv fn run_unit<C, S: Sink<C>>(
             return
         }
     }
-    let order: Vec<u64> = [c for c in 0..nc if u.columns[c].filter && is_filtered(spec, c)]
-    let prices: Vec<u64> = [row_price(if slot[c] == NO_CURSOR { 0 } else { parquet.cursor_lookup_size(cur[slot[c]]) }) for c in 0..nc]
+    // Whether this pass filters by each column as it reads it.
+    let tested: Vec<bool> = [u.columns[c].filter && is_filtered(spec, c) for c in 0..nc]
+    if pass != .Deliver {
+        for c in 0..nc {
+            if tested[c] || slot[c] == NO_CURSOR || spec.columns[c].within.len() == 0 || w.rates.keeps_most(c) || spec.columns[c].known is .Some(_) { continue }
+            if c < tallies.len() && tallies[c].of.len() > 0 { continue }
+            // Not where few rows are left by the time that the column would be read.
+            if spec.columns[c].second_look || spec.order is .Some(o) && o.col != c || least_share(w.rates, tested) < 250 { continue }
+            tested[c] = keep_within(mut cur[slot[c]], if u.columns[c].filter { early } else { late }, spec, c, u.rows)
+        }
+    }
+    let order: Vec<u64> = [c for c in 0..nc if tested[c]]
+    let prices: Vec<u64> = [if spec.columns[c].holds is .Some(_) && slot[c] != NO_CURSOR && !parquet.cursor_has_passing(cur[slot[c]]) { SEARCH_PRICE } else { row_price(if slot[c] == NO_CURSOR { 0 } else { parquet.cursor_lookup_size(cur[slot[c]]) }) } for c in 0..nc]
     let turn: u64 = 0
     w.rates.fade(nc)
     w.sifted.fade()
@@ -317,9 +340,10 @@ priv fn run_unit<C, S: Sink<C>>(
             for c in order {
                 // Later filters needn't look at a batch the earlier ones emptied.
                 if left == 0 { break }
-                filter_column(mut w, spec, c, mut cur, slot[c], early, mut lag[c], n, pass)?
+                filter_column(mut w, spec, c, mut cur, slot[c], if u.columns[c].filter { early } else { late }, mut lag[c], n, pass)?
                 let kept: u64 = count_bits(w.batch.sel)
-                w.rates.note(c, left, kept)
+                // A search that is left out is tried again once `fade` has made what was seen of it little.
+                if spec.columns[c].holds is .None || !w.rates.passes_all(c) { w.rates.note(c, left, kept) }
                 left = kept
             }
             any = left > 0
@@ -327,7 +351,7 @@ priv fn run_unit<C, S: Sink<C>>(
         }
         if any && pass != .Deliver && spec.order is .Some(o) && (pass == .Whole || bar is .Some(_) || o.want > 0) {
             // A filter on the column has read it by now.
-            if !is_filtered(spec, o.col) || !u.columns[o.col].filter {
+            if !tested[o.col] {
                 read_column(mut w, spec.columns[o.col].kind, o.col, u.columns[o.col].absent, mut cur, slot[o.col], early, mut lag[o.col], n)?
             }
             if spec.columns[o.col].kind == .Str { key_text(mut w.batch, o.col, w.tables[o.col], n) }
@@ -350,16 +374,21 @@ priv fn run_unit<C, S: Sink<C>>(
         // For whoever plans the next units: which pages of the other columns a pass over the filters would have left.
         if pass == .Whole { note_live(mut u, w.batch.sel, w0) }
         if any && drops {
-            for s in u.keyed {
+            for (s, marks) in u.keyed {
                 let set: view keyset.KeySet = sets.all[s]
+                let at: u64 = row0 + base - n
+                let told: bool = set.told(marks, at, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+                if !told { copy_words(w.batch.sel, 0, mut w.asked.slice_mut(0, parquet.BATCH_WORDS)) }
                 // Sets over the same columns read them once.
                 for c in set.cols {
-                    if key_read[c] == base { continue }
+                    if key_read[c] == base || (told && !spec.columns[c].output && !is_ordering(spec, c)) { continue }
                     key_read[c] = base
                     let from: parquet.Source = if u.columns[c].filter { early } else { late }
                     if spec.columns[c].known is .Some(t) { read_known(mut w, sets.names[t], sets.among[t], c, u.columns[c].absent, mut cur, slot[c], from, mut lag[c], n)? } else { read_column(mut w, spec.columns[c].kind, c, u.columns[c].absent, mut cur, slot[c], from, mut lag[c], n)? }
                 }
+                if told { continue }
                 clear_deleted(set, mut w.batch, spec.columns, u.seq, mut w.room)
+                if marks != keyset.UNMARKED { set.tell(marks, at, w.asked, w.batch.sel.view_of()[0..parquet.BATCH_WORDS]) }
             }
             any = parquet.sel_any(w.batch.sel)
         }
@@ -367,7 +396,7 @@ priv fn run_unit<C, S: Sink<C>>(
         if any && u.asks && (pass == .Whole || pass == .Filter) { for look in [1u64, 2] {
             if look == 1 && !look_pays(w, spec) || !any { continue }
             for c in 0..nc {
-                if !spec.columns[c].screened || key_read[c] == base || (u.columns[c].filter && is_filtered(spec, c)) { continue }
+                if !spec.columns[c].screened || key_read[c] == base || tested[c] { continue }
                 if look == 1 && spec.columns[c].second_look { continue }
                 key_read[c] = base
                 if c < tallies.len() && tallies[c].of.len() > 0 {
@@ -402,7 +431,7 @@ priv fn run_unit<C, S: Sink<C>>(
             for c in 0..nc {
                 if spec.columns[c].part is .Some(_) || is_joined(nests, c) || is_near(nears, c) { continue }
                 // A key column that is also delivered has been read by now.
-                if !spec.columns[c].output || (u.asks && spec.columns[c].screened_only) || (pass == .Whole && u.columns[c].filter) || key_read[c] == base { continue }
+                if !spec.columns[c].output || (u.asks && spec.columns[c].screened_only) || (pass == .Whole && (u.columns[c].filter || tested[c])) || key_read[c] == base { continue }
                 if u.fars.len() > 0 && spec.nearest is .Some(x) && x.col == c {
                     fill_fars(u.fars, split_place(u.first).1 + base - n, n, c, mut w.batch)
                     continue
@@ -411,7 +440,7 @@ priv fn run_unit<C, S: Sink<C>>(
                     for i in 0..n { w.batch.ints[c][i] = u.first + (base - n + i).to_i64() }
                     continue
                 }
-                if spec.columns[c].field_id == iceberg.COUNT_ID {
+                if spec.columns[c].field_id == tabular.COUNT_ID {
                     for i in 0..n { w.batch.ints[c][i] = (u.start + row0 + base - n + i).to_i64() }
                     continue
                 }
@@ -420,7 +449,7 @@ priv fn run_unit<C, S: Sink<C>>(
                     continue
                 }
                 read_column(mut w, spec.columns[c].kind, c, u.columns[c].absent, mut cur, slot[c], if u.columns[c].filter { early } else { late }, mut lag[c], n)?
-                if spec.columns[c].field_id == iceberg.ROW_ID && u.first_row is .Some(x) { number_rows(mut w.batch, c, x + (row0 + base - n).to_i64(), n) }
+                if spec.columns[c].field_id == tabular.ROW_ID && u.first_row is .Some(x) { number_rows(mut w.batch, c, x + (row0 + base - n).to_i64(), n) }
             }
             for j in 0..nests.len() {
                 let c: u64 = nests[j].nest.col
@@ -462,6 +491,8 @@ priv fn run_unit<C, S: Sink<C>>(
             }
         }
     }
+    // The other parts of a row group that was split may be with other workers.
+    if u.sole.0 <= u.sole.1 && !u.split && !u.cut && u.left_at == 0 && (pass is .Whole | .Deliver) { w.sink.sole(shared, u.sole.0, u.sole.1) }
     for c in cur { w.stats.cursors.add(c.stats) }
     for x in nears { w.stats.cursors.add(x.cur.stats()) }
     for j in nests { for l in j.leaves { w.stats.cursors.add(l.stats()) } }
@@ -497,7 +528,10 @@ priv fn pass_reads(u: Unit, spec: ScanSpec, sets: KeySets, c: u64, pass: Pass, d
 }
 
 /// Whether column `c` is a key of one of the sets `keyed`.
-priv fn is_key(sets: KeySets, keyed: Vec<u64>, c: u64) -> bool { keyed.any(|s: u64| -> bool { sets.all[s].cols.contains(c) }) }
+priv fn is_key(sets: KeySets, keyed: Vec<(u64, u64)>, c: u64) -> bool {
+    for (s, _) in keyed { if sets.all[s].cols.contains(c) { return true } }
+    false
+}
 
 /// Fills `out` with `from[at..]`, then zeros.
 priv fn copy_words(from: [u64], at: u64, mut out: [u64]) {
@@ -548,7 +582,11 @@ priv fn filter_column<S>(
         let first: Option<u64> = text_sieve(spec, c, w.sifted)
         let among: [u64] = if first is .Some(i) { spec.sieves[i].words } else { none }
         let came: u64 = count_bits(w.batch.sel)
-        parquet.cursor_read_some_ids(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, among)?
+        if spec.columns[c].holds is .Some(what) && !w.rates.passes_all(c) {
+            parquet.cursor_read_holding(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, among, what)?
+        } else {
+            parquet.cursor_read_some_ids(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, among)?
+        }
         and_ids(w.batch.ids[c], n, mut w.batch.sel)
         if first is .Some(i) {
             for s in spec.sieves[i + 1..] { if s.col == c { s.keep_texts(w.tables[c], w.batch.ids[c], n, mut w.batch.sel) } }
@@ -584,7 +622,7 @@ priv fn filter_column<S>(
     }
 }
 
-/// Puts the [[iceberg.text_key]] of each live row's string in column `c` where its number would be.
+/// Puts the [[tabular.text_key]] of each live row's string in column `c` where its number would be.
 @overflow(wrap)
 priv fn key_text(mut b: Batch, c: u64, names: parquet.StrTable, n: u64) {
     let nulls: bool = false
@@ -596,7 +634,7 @@ priv fn key_text(mut b: Batch, c: u64, names: parquet.StrTable, n: u64) {
             nulls = true
             b.valid[c][i >> 6] = b.valid[c][i >> 6] & ((1u64 << (i & 63)) ^ std.u64.MAX)
         } else {
-            b.ints[c][i] = iceberg.text_key(names.at(id.to_u64()))
+            b.ints[c][i] = tabular.text_key(names.at(id.to_u64()))
         }
     }
     b.has_nulls[c] = nulls

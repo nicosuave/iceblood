@@ -46,7 +46,7 @@ priv struct Unit {
     /// The share of live rows expected to pass the filters, in millionths.
     priv pass_ppm: u64,
     /// The equality deletes that may hit it, and the sequence number its rows were written at.
-    priv keyed: Vec<u64>,
+    priv keyed: Vec<(u64, u64)>,
     /// Whether those are asked only once the filters are done, so that their columns are read for
     /// survivors alone.
     priv keys_last: bool = false,
@@ -76,6 +76,8 @@ priv struct Unit {
     /// Whether [[Sink.screen]] is asked before its other columns are read. The columns that takes then count as
     /// filter columns.
     priv asks: bool = false,
+    /// The values of [[ScanSpec.grouped]] that only it has: see [[Sink.sole]].
+    priv sole: (i64, i64) = NO_VALUES,
     /// How the file stores its nested columns.
     priv nests: Vec<Nest> = [],
     /// The part of an Avro file that it is instead, when it has no columns of its own.
@@ -124,7 +126,7 @@ priv fn is_in_either(spec: ScanSpec, col: u64) -> bool {
 }
 
 priv fn is_filtered(spec: ScanSpec, col: u64) -> bool {
-    if spec.columns[col].one_of.len() > 0 || (spec.columns[col].kind == .Str && has_sieve(spec, col)) { return true }
+    if spec.columns[col].one_of.len() > 0 || spec.columns[col].holds is .Some(_) || (spec.columns[col].kind == .Str && has_sieve(spec, col)) { return true }
     for r in spec.ranges {
         if r.col == col { return true }
     }
@@ -218,7 +220,7 @@ priv fn match_loosely(meta: parquet.FileMetaData, spec: ScanSpec, mut out: Vec<O
     let names: Vec<str> = []
     for c in 0..spec.columns.len() {
         let want: view Column = spec.columns[c]
-        if want.field_id > iceberg.PLAIN_ID || out[c] is .Some(_) || want.nested.len() > 0 || want.part is .Some(_) { continue }
+        if want.field_id > tabular.PLAIN_ID || out[c] is .Some(_) || want.nested.len() > 0 || want.part is .Some(_) { continue }
         if names.len() == 0 { names = leaf_names(meta) }
         let low: str = std.text.lower(want.name)
         for k in 0..names.len() { if names[k] == low && meta.leaves[k].repeats == 0 { out[c] = .Some(k); break } }
@@ -294,7 +296,7 @@ priv fn check_kinds(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) fa
 }
 
 /// Checks that leaf `at` of a plain file holds what the first file of its kind said that column `want` is.
-priv fn check_type(meta: parquet.FileMetaData, df: DataFile, at: Option<u64>, want: Column, t: iceberg.Type) fails { ScanError } {
+priv fn check_type(meta: parquet.FileMetaData, df: DataFile, at: Option<u64>, want: Column, t: tabular.Type) fails { ScanError } {
     let file: str = objstore.shown_url(df.url)
     let .Some(k) = at else {
         if want.needed { fail .Column { name: want.name.clone(), why: "isn't in $file. With `union_by_name = true` it is null there" } }
@@ -304,7 +306,7 @@ priv fn check_type(meta: parquet.FileMetaData, df: DataFile, at: Option<u64>, wa
     for e in meta.schema {
         if e.phys_type is .None { continue }
         if leaf == k {
-            let has: iceberg.Type = plain_type(e, t == .Text)
+            let has: tabular.Type = plain_type(e, t == .Text)
             if !reads_as(has, t) { fail .Column { name: want.name.clone(), why: "is ${type_name(has)} in $file and ${type_name(t)} in the first file. `union_by_name = true` finds a type for both" } }
             if want.limits is .Some(ends) && !within_limits(meta, k, want, ends) {
                 fail .Column { name: want.name.clone(), why: "is ${number_name(e) ?? type_name(has)} in $file, with numbers that don't fit in its type in the first file. `union_by_name = true` finds a type for both" }
@@ -409,7 +411,7 @@ priv fn const_passes(spec: ScanSpec, c: u64, v: Const) -> bool {
         },
         .Text(x) => {
             let names: [Vec<u8>] = spec.columns[c].one_of
-            names.len() == 0 || holds(names, x)
+            (names.len() == 0 || holds(names, x)) && (if spec.columns[c].holds is .Some(w) { w.is_in(x) } else { true })
         }
         .Long(high, _) => match range_of(spec, c) {
             .Some(r) => !spec.members.any(|m: Members| -> bool { m.col == c }) && parquet.in_wide_range(high, r.lo, r.hi),
@@ -420,14 +422,14 @@ priv fn const_passes(spec: ScanSpec, c: u64, v: Const) -> bool {
 }
 
 /// Whether bounds prove that every value passes column `c`'s filter. The caller rules out nulls.
-priv fn bounds_prove(spec: ScanSpec, c: u64, pt: parquet.PhysicalType, min: [u8], max: [u8]) -> bool {
+priv fn bounds_prove(spec: ScanSpec, c: u64, leaf: parquet.LeafColumn, min: [u8], max: [u8]) -> bool {
     let names: [Vec<u8>] = spec.columns[c].one_of
     if names.len() > 0 {
         return all_one(names, min, max)
     }
     let .Some(r) = range_of(spec, c) else { return false }
-    let .Some(a) = parquet.int_bound(min, pt) else { return false }
-    let .Some(b) = parquet.int_bound(max, pt) else { return false }
+    let .Some(a) = whole_bound(min, leaf) else { return false }
+    let .Some(b) = whole_bound(max, leaf) else { return false }
     a <= b && a >= r.lo && b <= r.hi && !has_sieve(spec, c) && members_fill(spec, c, a, b)
 }
 
@@ -435,7 +437,9 @@ priv fn bounds_prove(spec: ScanSpec, c: u64, pt: parquet.PhysicalType, min: [u8]
 /// how it ordered values may have compared strings and decimals as signed bytes. Bounds in another unit than
 /// `col` has aren't comparable either.
 priv fn bounds_usable(leaf: parquet.LeafColumn, col: Column) -> bool {
-    if leaf.is_unsigned || leaf.converts(col.unit) { return false }
+    // Numbers without a sign are read as they are stored, see [[whole_bound]].
+    if leaf.is_unsigned { return leaf.phys_type == .Int32 && col.unit == .None }
+    if leaf.converts(col.unit) { return false }
     // Whatever an integer stands for, such as a decimal, its order is the number's.
     if leaf.phys_type is .Int32 | .Int64 | .Float | .Double { return true }
     // Decimals of a fixed length are compared as numbers too, not byte by byte. Writers disagree on
@@ -443,20 +447,27 @@ priv fn bounds_usable(leaf: parquet.LeafColumn, col: Column) -> bool {
     leaf.has_type_defined_order && leaf.is_non_lex_bytes == (leaf.phys_type == .FixedLenByteArray)
 }
 
+/// The number that bound `b` of `leaf` stands for. In a column without signs one that reads as negative is past the middle
+/// of its type, which some writers took for the least instead of the greatest. A bound below that means the same to both.
+priv fn whole_bound(b: [u8], leaf: parquet.LeafColumn) -> Option<i64> {
+    let v: i64 = parquet.int_bound(b, leaf.phys_type)?
+    if leaf.is_unsigned && v < 0 { .None } else { .Some(v) }
+}
+
 /// The least and greatest value that recorded bounds stand for, as filters count. `nans` is whether NaN
 /// matters and there may be some, which bounds leave out and which comes after all other values.
-priv fn ends_of(min: [u8], max: [u8], pt: parquet.PhysicalType, nans: bool) -> Option<(i64, i64)> {
-    if !(pt is .Float | .Double) {
-        let .Some(a) = parquet.int_bound(min, pt) else { return .None }
-        let .Some(b) = parquet.int_bound(max, pt) else { return .None }
+priv fn ends_of(min: [u8], max: [u8], leaf: parquet.LeafColumn, nans: bool) -> Option<(i64, i64)> {
+    if !(leaf.phys_type is .Float | .Double) {
+        let .Some(a) = whole_bound(min, leaf) else { return .None }
+        let .Some(b) = whole_bound(max, leaf) else { return .None }
         return .Some((a, b))
     }
-    let .Some(a) = iceberg.real_bits(min) else { return .None }
-    let .Some(b) = iceberg.real_bits(max) else { return .None }
-    let lo: i64 = iceberg.real_key(a)
+    let .Some(a) = tabular.real_bits(min) else { return .None }
+    let .Some(b) = tabular.real_bits(max) else { return .None }
+    let lo: i64 = tabular.real_key(a)
     // Some old writers took NaN for a bound, which then says nothing.
-    if lo == iceberg.NAN_KEY { return .None }
-    .Some((lo, if nans { iceberg.NAN_KEY } else { iceberg.real_key(b) }))
+    if lo == tabular.NAN_KEY { return .None }
+    .Some((lo, if nans { tabular.NAN_KEY } else { tabular.real_key(b) }))
 }
 
 /// Whether column `c` of a file may hold NaN where its own statistics say `n`. DuckDB takes a file that
@@ -472,7 +483,7 @@ priv fn group_proves(meta: parquet.FileMetaData, g: u64, k: u64, spec: ScanSpec,
     let leaf: view parquet.LeafColumn = meta.leaves[k]
     if !st.has_min_value || !st.has_max_value || !bounds_usable(leaf, spec.columns[c]) { return false }
     if may_have_nulls(meta, k, st) { return false }
-    bounds_prove(spec, c, cm.phys_type, st.min_value, st.max_value)
+    bounds_prove(spec, c, leaf, st.min_value, st.max_value)
 }
 
 /// Whether set `s` could hold the key of a row in group `g`.
@@ -493,8 +504,8 @@ priv fn keys_reach(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, d
         let .Some(st) = cm.statistics else { continue }
         // Text keys are ids, which have no bounds to compare.
         if !st.has_min_value || !st.has_max_value || cm.phys_type == .ByteArray || !bounds_usable(meta.leaves[k], spec.columns[c]) { continue }
-        let .Some(a) = parquet.int_bound(st.min_value, cm.phys_type) else { continue }
-        let .Some(b) = parquet.int_bound(st.max_value, cm.phys_type) else { continue }
+        let .Some(a) = whole_bound(st.min_value, meta.leaves[k]) else { continue }
+        let .Some(b) = whole_bound(st.max_value, meta.leaves[k]) else { continue }
         if a > b { continue }
         if !s.reaches(i, a, b, may_have_nulls(meta, k, st)) { return false }
     }
@@ -538,6 +549,7 @@ priv fn plan_units(
     let (cols, nests) = resolve_all(meta, df, spec)
     let small: Vec<Option<Vec<i64>>> = small_sets(spec)
     let inside: Option<Inside> = look_inside(cols, nests, spec)
+    let soles: Vec<(i64, i64)> = group_soles(meta, cols, df, spec)
     let out: Vec<Unit> = []
     let first_row: u64 = 0
     let kept: u64 = 0
@@ -579,6 +591,7 @@ priv fn plan_units(
             places: group_places(meta, g, cols, df, spec),
             page_best: [],
             best_text: group_text(meta, g, cols, df, spec),
+            sole: if soles.len() > 0 { soles[g] } else { NO_VALUES },
             nests: nests.clone(),
         }
         if df.keep.len() == 0 { parquet.sel_all(rows, mut u.live.slice_mut(0, u.live.len())) }
@@ -614,10 +627,11 @@ priv fn plan_units(
             }
         }
         u.keys_last = spec.order is .None && u.columns.any(|c: UnitColumn| -> bool { c.filter && !c.missing })
-        for k in df.keyed {
+        for (k, marks) in df.keyed {
             let set: view keyset.KeySet = sets.all[k]
             if !keys_reach(meta, g, cols, df, spec, set) { continue }
-            u.keyed.push(k)
+            if set.told(marks, base, mut u.live.slice_mut(0, u.live.len())) { continue }
+            u.keyed.push((k, marks))
             for c in set.cols {
                 if !u.keys_last { u.columns[c].filter = true }
                 u.columns[c].used = true
@@ -663,7 +677,7 @@ priv fn group_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>
             let col: view Column = spec.columns[c]
             let hit: bool = match v {
                 .Null => col.within.len() == 0 || col.within_or_null,
-                .Text(x) => !col.only_null && (col.within.len() == 0 || iceberg.any_text(col.within, x, x)),
+                .Text(x) => !col.only_null && (col.within.len() == 0 || tabular.any_text(col.within, x, x)),
                 .Int(_) | .Long(_, _) => !col.only_null,
                 .Unread => true,
             }
@@ -675,7 +689,7 @@ priv fn group_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>
     for c in 0..cols.len() {
         let (.Some(area), .Some(k)) = (spec.columns[c].area, cols[c]) else { continue }
         let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { continue }
-        if cm.box is .Some((x0, x1, y0, y1)) && !area.meets(iceberg.Box { lo: (x0, y0), hi: (x1, y1) }) { return .None }
+        if cm.box is .Some((x0, x1, y0, y1)) && !area.meets(tabular.Box { lo: (x0, y0), hi: (x1, y1) }) { return .None }
     }
     for lists in spec.either {
         let any: bool = false
@@ -698,7 +712,7 @@ priv fn group_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>
 }
 
 priv fn holds_key(c: Column, r: IntRange, x: i64) -> bool {
-    let v: i64 = if c.kind == .Float { iceberg.real_key(x) } else { x }
+    let v: i64 = if c.kind == .Float { tabular.real_key(x) } else { x }
     v >= r.lo && v <= r.hi
 }
 
@@ -720,7 +734,7 @@ priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, df: DataFile
     let .Some(st) = cm.statistics else { return .None }
     if st.null_count is .Some(n) && n >= cm.num_values { return .Some(0) }
     if !st.has_min_value || !st.has_max_value || !bounds_usable(meta.leaves[k], spec.columns[r.col]) { return .None }
-    let .Some((min, max)) = ends_of(st.min_value, st.max_value, cm.phys_type, r.hi == iceberg.NAN_KEY && may_have_nans(df, r.col, st.nan_count)) else { return .None }
+    let .Some((min, max)) = ends_of(st.min_value, st.max_value, meta.leaves[k], r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, st.nan_count)) else { return .None }
     .Some(if members_meet(spec, r.col, min, max) { overlap_ppm(min, max, r.lo, r.hi) } else { 0 })
 }
 
@@ -737,12 +751,12 @@ priv fn group_may_have(meta: parquet.FileMetaData, g: u64, k: u64, col: Column) 
     let nulls: bool = may_have_nulls(meta, k, st)
     if col.only_null && !nulls { return false }
     if !bounds_usable(meta.leaves[k], col) { return true }
-    (col.one_of.len() == 0 || any_between(col, st.min_value, st.max_value)) && (col.within.len() == 0 || (nulls && col.within_or_null) || iceberg.any_text(col.within, st.min_value, st.max_value))
+    (col.one_of.len() == 0 || any_between(col, st.min_value, st.max_value)) && (col.within.len() == 0 || (nulls && col.within_or_null) || tabular.any_text(col.within, st.min_value, st.max_value))
 }
 
 /// Whether text from `min` to `max` may pass what `col` is filtered by.
 priv fn may_be_text(col: Column, min: [u8], max: [u8]) -> bool {
-    (col.one_of.len() == 0 || any_between(col, min, max)) && (col.within.len() == 0 || iceberg.any_text(col.within, min, max))
+    (col.one_of.len() == 0 || any_between(col, min, max)) && (col.within.len() == 0 || tabular.any_text(col.within, min, max))
 }
 
 priv fn plan_column(
@@ -812,7 +826,6 @@ priv fn prune_pages(
         if !u.columns[c].filter || !(ordering || is_filtered(spec, c)) { continue }
         let np: u64 = u.columns[c].pages.len()
         let .Some(ci) = column_index(meta, g, cols[c], bytes, at, np)? else { continue }
-        let pt: parquet.PhysicalType = u.columns[c].spec.phys_type
         let col_est: u64 = 0
         let leaf: view parquet.LeafColumn = meta.leaves[k]
         let plain: bool = bounds_usable(leaf, spec.columns[c])
@@ -821,7 +834,7 @@ priv fn prune_pages(
             for i in 0..np {
                 let nulls: bool = page_nulls(meta, k, ci, i)
                 let (first, _) = if ci.null_pages[i] { o.null_places() }
-                    else if plain { o.places(order_bound(ci.mins[i], pt), order_bound(ci.maxs[i], pt), nulls) }
+                    else if plain { o.places(order_bound(ci.mins[i], leaf), order_bound(ci.maxs[i], leaf), nulls) }
                     else { ANY_PLACE }
                 u.page_best.push(first)
                 if spec.columns[c].kind == .Str { u.page_text.push(if ci.null_pages[i] || !plain { [] } else { o.first_text(ci.mins[i], ci.maxs[i], nulls) }) }
@@ -829,7 +842,7 @@ priv fn prune_pages(
         }
         if !is_filtered(spec, c) || spec.blind { continue }
         for i in 0..np {
-            u.columns[c].proven.push(plain && !page_nulls(meta, k, ci, i) && !ci.null_pages[i] && bounds_prove(spec, c, pt, ci.mins[i], ci.maxs[i]))
+            u.columns[c].proven.push(plain && !page_nulls(meta, k, ci, i) && !ci.null_pages[i] && bounds_prove(spec, c, leaf, ci.mins[i], ci.maxs[i]))
             let (from, to) = page_rows(u.columns[c], i, u.rows)
             let ppm: u64 = 1000000
             if ci.null_pages[i] {
@@ -837,8 +850,8 @@ priv fn prune_pages(
             } else {
                 for r in spec.ranges {
                     if r.col != c || !plain { continue }
-                    let .Some(min) = parquet.int_bound(ci.mins[i], pt) else { continue }
-                    let .Some(max) = parquet.int_bound(ci.maxs[i], pt) else { continue }
+                    let .Some(min) = whole_bound(ci.mins[i], leaf) else { continue }
+                    let .Some(max) = whole_bound(ci.maxs[i], leaf) else { continue }
                     ppm = std.num.min(ppm, if members_meet(spec, c, min, max) { overlap_ppm(min, max, r.lo, r.hi) } else { 0 })
                 }
                 let names: [Vec<u8>] = spec.columns[c].one_of
@@ -869,7 +882,7 @@ priv fn prune_text(
     let col: view Column = spec.columns[c]
     for i in 0..np {
         let nulls: bool = ci.null_pages[i] || page_nulls(meta, k, ci, i)
-        let hit: bool = col.within.len() == 0 || (nulls && col.within_or_null) || (!ci.null_pages[i] && (!plain || iceberg.any_text(col.within, ci.mins[i], ci.maxs[i])))
+        let hit: bool = col.within.len() == 0 || (nulls && col.within_or_null) || (!ci.null_pages[i] && (!plain || tabular.any_text(col.within, ci.mins[i], ci.maxs[i])))
         if hit && (nulls || !col.only_null) { continue }
         let (from, to) = page_rows(u.columns[c], i, u.rows)
         stats.pages_pruned += 1
@@ -897,7 +910,7 @@ priv fn prune_either(
             let whole: Option<i64> = nan_count(meta, g, k)
             for i in 0..col.pages.len() {
                 let nans: Option<i64> = if whole != .Some(0) && i < ci.nans.len() { .Some(ci.nans[i]) } else { whole }
-                if page_may_reach(ci, i, col.spec.phys_type, plain, r.hi == iceberg.NAN_KEY && may_have_nans(df, r.col, nans), r) { continue }
+                if page_may_reach(ci, i, meta.leaves[k], plain, r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, nans), r) { continue }
                 let (from, to) = page_rows(col, i, u.rows)
                 clear_rows(mut left, from, to)
             }
@@ -914,11 +927,11 @@ priv fn nan_count(meta: parquet.FileMetaData, g: u64, k: u64) -> Option<i64> {
 }
 
 /// Whether page `i` can hold a value in `r`.
-priv fn page_may_reach(ci: parquet.ColumnIndex, i: u64, pt: parquet.PhysicalType, plain: bool, nans: bool, r: IntRange) -> bool {
+priv fn page_may_reach(ci: parquet.ColumnIndex, i: u64, leaf: parquet.LeafColumn, plain: bool, nans: bool, r: IntRange) -> bool {
     if r.or_null && (i >= ci.nulls.len() || ci.nulls[i] != 0) { return true }
     if ci.null_pages[i] { return false }
     if !plain { return true }
-    let .Some((min, max)) = ends_of(ci.mins[i], ci.maxs[i], pt, nans) else { return true }
+    let .Some((min, max)) = ends_of(ci.mins[i], ci.maxs[i], leaf, nans) else { return true }
     overlap_ppm(min, max, r.lo, r.hi) > 0
 }
 
@@ -935,7 +948,7 @@ priv fn column_index(
 }
 
 /// A bound of the ordering column as [[ScanOrder]] counts. Cutting text short leaves it a bound.
-priv fn order_bound(b: [u8], pt: parquet.PhysicalType) -> Option<i64> { if pt == .ByteArray { .Some(iceberg.text_key(b)) } else { parquet.int_bound(b, pt) } }
+priv fn order_bound(b: [u8], leaf: parquet.LeafColumn) -> Option<i64> { if leaf.phys_type == .ByteArray { .Some(tabular.text_key(b)) } else { whole_bound(b, leaf) } }
 
 /// The first and last place in the scan's order of row group `g`'s rows.
 priv fn group_places(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> (i64, i64) {
@@ -945,7 +958,7 @@ priv fn group_places(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>,
             .Int(v) => o.places(.Some(v), .Some(v), false),
             .Null => o.null_places(),
             .Text(x) => {
-                let v: i64 = iceberg.text_key(x)
+                let v: i64 = tabular.text_key(x)
                 o.places(.Some(v), .Some(v), false)
             }
             .Long(_, _) | .Unread => ANY_PLACE,
@@ -956,7 +969,7 @@ priv fn group_places(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>,
     let leaf: view parquet.LeafColumn = meta.leaves[k]
     if !st.has_min_value || !st.has_max_value || !bounds_usable(leaf, spec.columns[o.col]) { return ANY_PLACE }
     let nulls: bool = may_have_nulls(meta, k, st)
-    o.places(order_bound(st.min_value, cm.phys_type), order_bound(st.max_value, cm.phys_type), nulls)
+    o.places(order_bound(st.min_value, leaf), order_bound(st.max_value, leaf), nulls)
 }
 
 /// The first string of row group `g` in the scan's order, if text orders the scan and it is known.

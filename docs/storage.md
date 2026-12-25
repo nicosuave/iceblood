@@ -44,7 +44,7 @@ Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure
 
 | Option | Description |
 |---|---|
-| `TYPE` | Must be `'iceberg'` |
+| `TYPE` | `'iceberg'`, or [another table format](#other-table-formats), which has options of its own |
 | `URI` (`ENDPOINT`) | Catalog base URL up to (not including) `/v1` (`https://` is prepended if omitted; `ENDPOINT` is supported for pre-DuckDB 2.0 compatibility) |
 | `CLIENT_ID`, `CLIENT_SECRET` | OAuth2 client credentials |
 | `TOKEN` | Static bearer token (supports `getenv('VAR')`) |
@@ -137,6 +137,8 @@ Requests are signed with the [AWS credential chain](#aws-credentials), or with t
 ATTACH '123456789012' AS glue_cat (TYPE iceberg, ENDPOINT_TYPE 'glue', DEFAULT_REGION 'us-east-1');
 ATTACH 'arn:aws:s3tables:us-east-1:123456789012:bucket/analytics' AS s3t (TYPE iceberg, ENDPOINT_TYPE 's3_tables');
 ```
+
+Reads from S3 Tables need `s3tables:GetTableMetadataLocation` and `s3tables:GetTableData`. Whether a table has changed since an earlier query is asked with [`GetTableMetadataLocation`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_s3Buckets_GetTableMetadataLocation.html), and only the ends of a new metadata file are read, which is faster than loading the table again. If that call is refused, the session goes on with loads from the catalog.
 
 #### Cloudflare R2 Data Catalog
 
@@ -232,6 +234,34 @@ iceblood tables
 - **User credentials with a catalog endpoint**: If a catalog returns an endpoint (`s3.endpoint`) without credentials, requests to it are signed with your S3 keys. SigV4 doesn't transmit the secret key, but it does expose the signature and session token, so the endpoint must be `https://` or loopback, or be set explicitly in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. Google and Azure credentials are bearer tokens or reusable signatures and are never sent to an endpoint supplied only by a catalog.
 - **Signer and refresh hosts**: A catalog may delegate request signing, credential refresh, or its API to another host, which then receives the catalog token. For an `https://` catalog, that host must use `https://` too, loopback included.
 - **Compatibility testing**: Tested against **Apache Polaris** and **Lakekeeper** (with and without OAuth, vended credentials, and remote signing), with results verified against DuckDB.
+
+## Other table formats
+
+`ATTACH` also takes tables in formats that a [table source](table-sources.md) reads, without a catalog service. `TYPE` is the format's name in its table function: `TYPE listing` for `read_listing`, the only one built in so far. The path is one table, or a directory of tables, local or in any [object store](#object-stores):
+
+```sql
+ATTACH 's3://bucket/orders.json' AS orders (TYPE listing);
+SELECT count(*) FROM orders;
+
+ATTACH 's3://bucket/tables' AS lake (TYPE listing);
+SELECT * FROM lake.sales.orders;      -- s3://bucket/tables/sales/orders.json
+SELECT * FROM lake.items;             -- s3://bucket/tables/items.json
+```
+
+- **Names**: Directories are schemas and can be nested. Tables right in the attached directory are in schema `main`: `lake.items` and `lake.main.items` are the same table. An attached name takes precedence over a namespace of the current Iceberg catalog with the same name.
+- **Statements**: `USE`, `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES`, `DESCRIBE`, `SUMMARIZE`, `information_schema`, `duckdb_*()` functions, and joins with Iceberg tables work. `ATTACH` contacts nobody, and directories are listed only by statements that list schemas or tables.
+- **Time travel**: [`AT (VERSION => ...)`](tables.md#time-travel-and-branching) and the other forms work if the format supports them.
+- **Transactions**: A transaction reads each attached table at the version it first opened.
+- **Read-only**: Statements that would change an attached table or schema fail, as do snapshots, metadata tables, and maintenance procedures, which are Iceberg's.
+
+| Option | Description |
+|---|---|
+| `TYPE` | Name of the format |
+| `DEFAULT_SCHEMA` | Schema of names without one (default: `main`) |
+| `READ_ONLY` | Accepted; always the case |
+| Others | Passed to the format, which refuses those it doesn't know |
+
+Storage credentials come from the environment or the [storage secret](#storage-secrets) whose `SCOPE` matches the path; `SECRET` isn't accepted.
 
 ## Table name resolution and `--folder` mode
 

@@ -5,9 +5,9 @@ stores nor Iceberg tables, so this comparison excludes both.
 
 ## Results
 
-Geometric mean speedup of iceblood, and the number of queries on which it is slower, over the queries that both engines answer:
+How many times faster iceblood is than each engine (geometric mean of the engine's time divided by iceblood's; below 1x iceblood is slower), and the number of queries on which iceblood is slower, over the queries that both engines answer:
 
-| Suite | Quixote, first run | Quixote, warm | Quixote, warm, iceblood's data cache off | DuckDB, first run | DuckDB, warm |
+| Suite | vs. Quixote, first run | vs. Quixote, warm | vs. Quixote, warm, iceblood's data cache off | vs. DuckDB, first run | vs. DuckDB, warm |
 |---|---:|---:|---:|---:|---:|
 | TPC-H SF1 | 1.14x (6 of 22) | 2.02x (0 of 22) | 1.11x (8 of 22) | 1.75x (0 of 22) | 2.98x (0 of 22) |
 | TPC-H SF10 | 1.14x (6 of 22) | 2.43x (0 of 22) | 1.13x (7 of 22) | 1.59x (0 of 22) | 3.39x (0 of 22) |
@@ -15,8 +15,8 @@ Geometric mean speedup of iceblood, and the number of queries on which it is slo
 | TPC-DS SF10 | 2.92x (3 of 94) | 4.58x (0 of 94) | 3.00x (4 of 94) | 1.94x (1 of 99) | 2.89x (0 of 99) |
 
 - **Hardware**: these results hold for 4 x86 cores and this harness. In Quixote's own benchmark suite on an Apple M5 Pro laptop (18 threads, TPC-H SF10, iceblood
-  2bb1fd09), first-run speedup is 0.85x vs. Quixote 0.5.1 (slower on 19 of 22) and 0.77x vs. its main branch (20 of 22); warm, it is 1.47x with
-  iceblood's data cache and 0.92x without it.
+  2bb1fd09), first-run speedup is 0.85x vs. Quixote 0.5.1 (slower on 19 of 22) and 0.77x vs. its main branch (20 of 22); warm, iceblood is faster
+  with its data cache and slower without it.
 - **Data cache**: iceblood keeps data file contents in memory between runs of a process; Quixote and DuckDB reread local files from the OS page cache. Most of
   the warm lead over Quixote on TPC-H is due to this cache.
 - **Slower than Quixote, TPC-H SF10 first run**: Q1 (0.89x), Q12 (0.91x), Q13 (0.93x), Q16 (0.94x), Q2 (0.96x), Q5 (0.99x).

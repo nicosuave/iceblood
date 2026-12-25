@@ -10,13 +10,19 @@ TPC-H over Snappy-compressed, dictionary-fallback and skewed variants of the `pl
 | `fallback` | Column chunks exceed the dictionary size limit and fall back to PLAIN encoding |
 | `skewed` | Heavy hitters: ten customers hold 40% of orders and ten parts 40% of lineitems |
 
-Geometric mean speedup of iceblood, and the number of queries (of 22) on which it is faster:
+Geometric mean time per query (lower is better). iceblood is faster on all 22 queries of every layout:
 
-| Layout | DuckDB cold | DuckDB warm | ClickHouse cold | ClickHouse warm |
-|---|---:|---:|---:|---:|
-| `snappy` | 1.56x (22) | 2.27x (22) | 2.94x (22) | 2.37x (22) |
-| `fallback` | 1.64x (22) | 4.46x (22) | 2.83x (22) | 4.67x (22) |
-| `skewed` | 1.80x (22) | 4.65x (22) | 3.00x (22) | 4.88x (22) |
+| Layout | Engine | Cold | Warm |
+|---|---|---:|---:|
+| `snappy` | **iceblood** | **1,147 ms** | **466 ms** |
+| `snappy` | DuckDB | 1,785 ms (iceblood 1.6x faster) | 1,057 ms (iceblood 2.3x faster) |
+| `snappy` | ClickHouse | 3,377 ms (iceblood 2.9x faster) | 1,107 ms (iceblood 2.4x faster) |
+| `fallback` | **iceblood** | **1,108 ms** | **287 ms** |
+| `fallback` | DuckDB | 1,817 ms (iceblood 1.6x faster) | 1,282 ms (iceblood 4.5x faster) |
+| `fallback` | ClickHouse | 3,136 ms (iceblood 2.8x faster) | 1,343 ms (iceblood 4.7x faster) |
+| `skewed` | **iceblood** | **1,008 ms** | **269 ms** |
+| `skewed` | DuckDB | 1,812 ms (iceblood 1.8x faster) | 1,253 ms (iceblood 4.7x faster) |
+| `skewed` | ClickHouse | 3,025 ms (iceblood 3.0x faster) | 1,314 ms (iceblood 4.9x faster) |
 
 - **Regressions**: none.
 - **Smallest margins**: Q6 cold vs. DuckDB on `snappy` (1.13x), Q14 cold vs. DuckDB on `fallback` (1.19x), Q6 cold vs. DuckDB on `skewed` (1.25x), Q14 warm vs. ClickHouse on `fallback` (1.42x).
