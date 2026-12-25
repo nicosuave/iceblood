@@ -137,7 +137,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `file_totals.py BIN SEED N`: `COUNT`, `MIN` and `MAX` over whole folders of plain files, with nulls, empty files and missing columns, and filters, orders and joins on unsigned columns, against DuckDB.
 - `gaps.py BIN SEED N`: intervals between moments: gaps by `LAG`, spans of groups, their least and greatest, order, groups and comparisons.
 - `huge_partitions.py BIN SEED N`: random windows whose partitions are larger than `--memory`, without `PARTITION BY`, with few partitions or with one that has most rows, against DuckDB. Run it on a build of tiny.sh too.
-- `window_carries.py BIN SEED N [MEMORY_MB]`: the same for calls that need rows of the ranges before: `ROWS` frames, `lag` and `lead` of any distance and type, growing `min`, `max`, `first_value` and `last_value`. Says how many queries carried rows between ranges.
+- `window_carries.py BIN SEED N [MEMORY_MB]`: the same for calls that need rows of the ranges before: `ROWS` and `RANGE` frames, `lag` and `lead` of any distance and type, growing `min`, `max`, `first_value` and `last_value`. Says how many queries carried rows between ranges.
 - `few_valid.py BIN SEED N`: random aggregates that take few, most or none of the rows, by `FILTER`, `CASE` or nulls, of all numeric types with their edge values, over no to many groups, against DuckDB.
 - `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, and `arg_min` and the like by numbers, strings and structs of up to five fields, with and without groups, filters, joins and unions, against DuckDB.
 - `ranked_texts.py BIN SEED N`: random windows over joins and unions with texts that nearly all differ, which are then grouped, joined, compared or ranked again, against DuckDB.

@@ -13,7 +13,8 @@ db.execute(f"set threads = 4; set temp_directory = '{T.name}/duckdb'")
 # `i` is unique, so an order that ends with it leaves no ties. Half of the rows are in one partition of `p`, and `few` has few values.
 db.execute(f"""copy (select i, case when hash(i, 1) % 2 = 0 then 0 else hash(i, 2) % 5 end::int p, case when hash(i, 3) % 9 = 0 then null else (hash(i, 4) % 1000)::int end few,
     case when hash(i, 5) % 7 = 0 then null else (hash(i, 6) % 1000000)::int - 500000 end v, case when hash(i, 7) % 6 = 0 then null else md5((hash(i, 8) % 50000)::varchar) end s,
-    case when hash(i, 9) % 8 = 0 then null when hash(i, 9) % 97 = 1 then 'nan'::double else (hash(i, 10) % 4096) / 8.0 end d, 'tag ' || hash(i, 11) % 12 t
+    case when hash(i, 9) % 8 = 0 then null when hash(i, 9) % 97 = 1 then 'nan'::double else (hash(i, 10) % 4096) / 8.0 end d, 'tag ' || hash(i, 11) % 12 t,
+    case when hash(i, 12) % 11 = 0 then null else date '2019-01-01' + (hash(i, 13) % 3000)::int end dt, timestamp '2019-01-01' + to_microseconds((hash(i, 14) % 90000000000000)::bigint) ts, ((hash(i, 15) % 900000)::int / 100)::decimal(9, 2) m
     from range({ROWS}) r(i) order by hash(i, {SEED})) to '{T.name}/t.parquet'""")
 
 
@@ -23,9 +24,22 @@ def frame():
     return f'rows between {edge(a)} and {edge(b)}' + C(['', '', '', ' exclude current row', ' exclude ties', ' exclude group'])
 
 
+# Rows with equal keys come in any order, so only calls that don't mind it.
+def reach():
+    key = C(['i', 'few', 'dt', 'ts', 'm'])
+    spans = {'i': [1, 40, 3000, 20000], 'few': [1, 5, 60], 'm': ['0.01', '2.5', '300'], 'dt': [f"interval '{x}'" for x in ('1 day', '9 days', '1 month', '3 months')], 'ts': [f"interval '{x}'" for x in ('1 hour', '3 days', '1 month', '2 months')]}[key]
+    edge = lambda: C([f'{x} {way}' for x in spans for way in ('preceding', 'following')] + ['current row'] * 3)
+    f = C(['sum(v)', 'count(*)', 'count(s)', 'min(v)', 'max(s)', 'min(d)', 'count(distinct few)', 'sum(v) filter (few > 300)'])
+    a, b = edge(), edge()
+    if 'preceding' in b or a == b == 'current row': a = f'{spans[-1]} preceding'
+    if 'following' in a: b = f'{spans[-1]} following'
+    return f"{f} over ({C(['', '', 'partition by p '])}order by {key} {C(['', 'desc'])} {C(['', 'nulls first', 'nulls last'])} range between {a} and {b} {C(['', '', '', 'exclude current row', 'exclude ties', 'exclude group'])})"
+
+
 def call():
     by, order = C(['', '', '', 'partition by p ']), 'order by ' + C(['i', 'few, i', 'few desc nulls last, i desc', 'v nulls first, i', 's, i', 'd desc, i'])
-    x, how = C(['v', 's', 'd', 't', 'few']), R.randrange(5)
+    x, how = C(['v', 's', 'd', 't', 'few']), R.randrange(7)
+    if how > 4: return reach()
     if how == 0: return f'{C(["lag", "lead"])}({x}, {C([1, 2, 50, 1000, 5000])}{C(["", ", " + x])}) over ({by}{order})'
     if how == 1: return f'{C(["min", "max", "first_value", "last_value"])}({x}) over ({by}{order} {C(["", "rows unbounded preceding"])})'
     if how == 2: return f'{C(["first_value", "last_value"])}({x} ignore nulls) over ({by}{order} rows between unbounded preceding and current row)'
