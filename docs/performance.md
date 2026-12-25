@@ -116,6 +116,7 @@ These read every file:
 - **Name the columns**: `SELECT *` for one user reads 2.6 MB from the sorted table above, `SELECT user_id, amount` 0.2 MB. Unused columns of subqueries and views are removed automatically.
 - **Top-N**: `ORDER BY ts DESC LIMIT 10` reads the sort column first and stops at files and row groups that can't beat the current tenth row, then fetches the other columns for the winners only.
 - **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files. Neither do `count(x)`, and over plain Parquet files `min(x)` and `max(x)` of numbers, dates and timestamps, or of functions that keep their order such as `year(x)`.
+- **`GROUP BY` a sorted column with `HAVING`**: Where row groups share few values of a whole-number or date key, groups that fail `HAVING` on a count, sum, minimum or maximum are dropped after each row group, before the merge. No `ORDER BY` is needed.
 - **Join order**: Written order doesn't matter. See the [example below](#example-a-join).
 
 ## Scan pruning pipeline
@@ -284,8 +285,9 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `extracts` | Values are extracted from JSON columns below joins, not above them |
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
 | `fewer-keys` | Group keys computed from other keys are computed after grouping |
-| `fuse` | Totals over the same tables are computed in one reading |
+| `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them |
+| `id-keys` | UUIDs in the keys of a `GROUP BY` are numbers of 128 bits |
 | `id-texts` | Counts distinct UUIDs that are stored as text by their 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
 | `kept-sides` | A limit over left joins also limits their left side |

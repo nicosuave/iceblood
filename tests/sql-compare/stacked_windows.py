@@ -1,7 +1,7 @@
 # stacked_windows.py BIN SEED N: windows over the results of windows, with wide columns that only pass through, against DuckDB: renamed, repeated
 # and missing columns, membership tests in lists of a partition, texts, structs and numbers past 64 bits made on the way, filters, joins and COPY on
-# top. Runs without a limit, with memory limits, and without narrow-windows. Run it on a build of tiny.sh too, where small tables stay in memory.
-import csv, io, os, random, subprocess, sys, tempfile
+# top, to one file or one per worker. Runs without a limit, with memory limits, and without narrow-windows. Run it on a build of tiny.sh too, where small tables stay in memory.
+import csv, io, os, random, shutil, subprocess, sys, tempfile
 import duckdb
 
 BIN, seed, N = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
@@ -63,21 +63,23 @@ def query():
 def norm(v):
     if v is None or v == 'NULL': return 'NULL'
     return v.lower() if v in ('True', 'False') else v
-bad = refused = narrow = 0
-out = f'{T.name}/out.parquet'
+bad = refused = narrow = poured = 0
 for _ in range(N):
     q = query()
     plain = f'SELECT COLUMNS(*)::VARCHAR FROM ({q}) z'
     try: want = sorted([norm(v) for v in x] for x in db.execute(plain).fetchall())
     except duckdb.Error as e: refused += 1; print(str(e)[:200]) if refused < 3 else 0; continue
     how = C([[], [], ['--memory', '1'], ['--memory', '4'], ['--memory', '20'], ['--memory', '60'], ['--memory', '2', '--workers', '1'], ['--without', 'narrow-windows']])
-    written = R.random() < .3
-    r = subprocess.run([BIN, '--no-init', '--profile', *how, f"COPY ({q}) TO '{out}' (FORMAT parquet)" if written else plain], capture_output=True, text=True, timeout=120)
+    written = C(['', '', 'FORMAT parquet', 'FORMAT parquet, PER_THREAD_OUTPUT', 'FORMAT parquet, ROW_GROUP_SIZE 5000'])
+    out = f"{T.name}/{'many' if 'PER_THREAD' in written else 'out.parquet'}"
+    if out.endswith('many'): shutil.rmtree(out, ignore_errors=True)
+    r = subprocess.run([BIN, '--no-init', '--profile', *how, f"COPY ({q}) TO '{out}' ({written})" if written else plain], capture_output=True, text=True, timeout=120)
     narrow += 'narrow rows for windows' in r.stderr
+    poured += 'write stored rows' in r.stderr
     if r.returncode: got = []
-    elif written: got = sorted([norm(v) for v in x] for x in db.execute(f"SELECT COLUMNS(*)::VARCHAR FROM '{out}'").fetchall())
+    elif written: got = sorted([norm(v) for v in x] for x in db.execute(f"SELECT COLUMNS(*)::VARCHAR FROM '{out}{'/*.parquet' if out.endswith('many') else ''}'").fetchall())
     else: got = sorted([norm(v) for v in x] for x in list(csv.reader(io.StringIO(r.stdout)))[1:])
     if r.returncode or got != want:
         bad += 1; print('BAD', how, written, q, r.stderr[-300:] if r.returncode else '', [(x, y) for x, y in zip(got, want) if x != y][:1], len(got), len(want), flush=True)
-print(f'{seed}: {N} queries, {bad} bad, {refused} refused by DuckDB, {narrow} on narrow rows')
+print(f'{seed}: {N} queries, {bad} bad, {refused} refused by DuckDB, {narrow} on narrow rows, {poured} written from disk by all workers')
 sys.exit(bad > 0)

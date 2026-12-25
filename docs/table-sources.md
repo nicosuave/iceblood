@@ -127,7 +127,7 @@ A session keeps what `open` returned. The next statement with the same URL and o
 | `version` | Names the content of the table: a log version, a snapshot ID, or a checksum of the metadata. Two results for one call with the same `version` have the same schema, files, and deletes. If a table can be dropped and created again at its URL, its ID has to be part of it (see [Recreated tables](#recreated-tables)). Empty if the format has no such name; the session then keeps nothing |
 | `bytes` | Approximate memory of `state` |
 
-- **Freshness**: `open` runs for every statement and has to find the newest snapshot, unless an option names an older one. The check should take one request, such as a listing after the last known log entry, and none for an immutable snapshot.
+- **Freshness**: `open` runs for every statement and has to find the newest snapshot, unless an option names an older one. The check should take one request, such as a listing of the end of the log. A pinned version isn't exempt if the table can be dropped and created again: compare the tag of that version's log entry, also with one request. Only a URL that never names anything else, such as one with a snapshot's UUID, needs none.
 - **File lists**: While `version` stays the same, a statement with the same filters and columns reuses the list, row estimates, and other planning results of an earlier one. Lists under 256 files are requested from `list` again, so it should answer from the state.
 - **Transactions**: Between `BEGIN` and `COMMIT`, a table that was opened once isn't opened again, so all statements see one snapshot.
 - **Memory**: States and file lists are each limited to a part of the cache size. The least recently used are dropped.
@@ -140,7 +140,7 @@ The table model that all formats share is [pkg/tabular](../pkg/tabular/table.blo
 |---|---|
 | Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
 | Values and schemas | `tabular.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
-| Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `Cell`, `ScanError` |
+| Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `no_version`, `Cell`, `ScanError` |
 
 `pkg/iceberg`, which reads Iceberg's own metadata, isn't needed for another format.
 
@@ -282,6 +282,7 @@ The bytes are those of Iceberg's `deletion-vector-v1` blob: length (4 bytes, big
 | Need | Function |
 |---|---|
 | Small files, several at once | `pool.read_all(urls)` |
+| Small files of which some may be missing, such as a pointer to the last checkpoint | `pool.read_each(urls)`: a `Result` for each. A missing one is `objstore.StoreError.Http` with status 404, or `Local` |
 | Files that never change, from the metadata cache if possible | `pool.read_frozen(urls)` |
 | A range of each file | `pool.read_frozen_ranges(urls, ranges)` |
 | A directory | `pool.list(url)` for names, `pool.list_files(url)` for sizes too, `pool.list_tree(url)` with the directories inside it |
@@ -291,14 +292,22 @@ The bytes are those of Iceberg's `deletion-vector-v1` blob: length (4 bytes, big
 | Files and directories of several tables at once | `pool.read_and_list(urls, dirs)`. A directory gives `.None` if it is local or takes more than one page of 1,000 names: list it with `pool.list` then |
 | Parquet metadata | `scan.read_rows(files, fields, pool)`, see below |
 
-Pass every URL of a round trip in one call. Requests in one call run concurrently, calls run one after the other. Listings are complete, however many pages they take.
+Pass every URL of a round trip in one call. Requests in one call run concurrently, calls run one after the other. Listings are complete, however many pages they take. `list_files`, `list_files_each`, and `list_tree` return `objstore.Found`:
+
+| Field | Content |
+|---|---|
+| `url` | Absolute, under the directory's URL |
+| `size` | Bytes |
+| `changed` | Last modification in milliseconds since 1970. `.None` if the store's answer has none that can be read |
+| `tag` | Differs between versions of a file: the ETag in a store, modification time and size for a local file (`list_files` and `list_files_each`). Empty if the store gives none |
 
 ### Recreated tables
 
 The files of a log are immutable only as long as the table exists. One that is dropped and created again reuses the names, so:
 
 - Read log entries with `pool.read_all`, not with `pool.read_frozen`, which would return the old table's from the cache. The state keeps them between statements anyway.
-- List from just before the last entry that the state has, and compare its `Found.tag` (the store's ETag) with the one seen before. If it differs or the entry is gone, start over. This takes no extra request.
+- List from just before the last entry that the state has. The name `after` itself is left out, but it doesn't have to exist, so to see `0041.json` again pass the start of its name: `pool.list_files_each([("$url/_log", "0041.")])`. Compare the `Found.tag` of the entry with the one seen before. If it differs or the entry is gone, start over. This takes no extra request.
+- Check a pinned version in the same way, by the tag of its own log entry.
 - `Found.version_url()` pins the listed version of a file, such as a checkpoint, for `scan.read_rows`: if it has been replaced, the read fails instead of returning other content. `pool.read_all` doesn't accept these URLs.
 
 ### Parquet metadata
@@ -322,14 +331,15 @@ For a format that keeps checkpoints and a log of commits in a directory such as 
 | Step | Phase | With |
 |---|---|---|
 | Find the last checkpoint and the commits after it | `open` | `pool.read_and_list` for the pointer to the checkpoint and the log directory of all calls in one round trip, `pool.list(dir, after)` for a long log |
-| Look for new commits in a table that is still in the state | `open` | `pool.list_files_each` with the last commit of each call: one round trip, and no reads if nothing has changed |
-| Resolve `version` or `timestamp` | `open` | The names in the log directory, and commit times. Pin the version in the state |
+| Look for new commits in a table that is still in the state | `open` | `pool.list_files_each` with the start of the last commit's name for each call, see [Recreated tables](#recreated-tables): one round trip, and no reads if nothing has changed |
+| Resolve `version` or `timestamp` | `open` | The names in the log directory, and commit times from the commits or from `Found.changed`. Pin the version in the state. If the table is there but the version isn't, or the time is before the first commit, fail with `scan.no_version(call.url, "version 7")`, not with `no_table` |
 | No commits and no checkpoint | `open` | `scan.no_table(call.url)` |
 | Protocol and table features | `open` | A `ScanError.Table` with `tabular.Error.Unsupported` for each feature that changes how data is read and that the source doesn't implement |
 | Schema | `open` | [Iceberg's JSON](https://iceberg.apache.org/spec/#appendix-c-json-serialization) for `tabular.parse_fields`. Physical column names go into `aliases` |
 | Commits after the checkpoint | `open`, as they may change the schema | `pool.read_all`, all in one call (see [Recreated tables](#recreated-tables)). Keep the parsed actions in the state for `list` and for later statements |
-| Checkpoints in Parquet, with all their parts | `list` | `scan.read_rows` with a schema of only the fields needed |
-| Replay | `list` | The last action wins for each pair of data file and deletion vector. Emit one entry per live file |
+| Checkpoints in Parquet, with all their parts | `open` | `scan.read_rows` with a schema of only the fields needed |
+| Replay | `open` | The last action wins for each pair of data file and deletion vector. Keep the live files in the state, and apply later commits to them. `list` can't change the state and also runs for repeated statements on fewer than 256 files, so a replay there would be repeated |
+| Files | `list` | One entry per live file of the state |
 | Partition values as text | `list` | `tabular.parse_text`, with `Null` for a missing or null value |
 | Statistics | `list` | `Demand.columns` and `Demand.allows` first, then [the rules above](#statistics) |
 | Deletion vectors without length and checksum, or in another text encoding than base64 | `list` | `tabular.framed_vector` on the decoded bytes, then `std.enc.base64_str` for `scan.inline_vector` |

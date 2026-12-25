@@ -36,6 +36,7 @@ sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
+sql-compare/groups_fused.py 1 60
 sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
@@ -51,6 +52,7 @@ sql-compare/lists_apart.py 1 100
 sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
 sql-compare/latest.py 1 100
+sql-compare/any_texts.py 1 100
 sql-compare/far_keys.py 1 100
 sql-compare/text_bars.py 1 100
 sql-compare/made_extremes.py 1 100
