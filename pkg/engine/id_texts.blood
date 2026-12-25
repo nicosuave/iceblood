@@ -1,43 +1,94 @@
-/// `count(DISTINCT t)` where text `t` holds UUIDs, as a count of numbers of 128 bits. They take 16 bytes in place of 36, and lie in the hash
-/// table itself, so a row reads one place in place of three.
+/// `count(DISTINCT t)` where text `t` holds UUIDs or short texts, as a count of numbers of 64 or 128 bits. They take 8 or 16 bytes in place of
+/// a text with its place, and lie in the hash table itself, so a row reads one place in place of three.
 ///
-/// The bounds of the files only suggest that. Texts that are no UUIDs, or are spelled in another way, are counted beside them, as they are.
+/// The bounds of the files only suggest that. Texts that are longer, or no UUIDs, are counted beside them, as they are.
 namespace engine
 
 /// A table of fewer rows is counted as it is.
 priv const LEAST_IDS: f64 = 100000.0
 
-/// `agg` over `input` with the distinct texts that look like UUIDs counted by their numbers.
-priv fn ids_as_numbers(mut r: Runner, input: Plan, agg: AggInfo) -> Option<Plan> {
-    if agg.sets.len() > 0 || !agg.aggs.any(|a: exec.Agg| -> bool { a.distinct }) { return .None }
-    let .Some(.Scan { table, ids, fields, .. }) = lone_scan(input) else { return .None }
-    let rows: f64 = 0.0
-    for f in r.stats[table].files { rows += f.rows.to_f64() }
-    if rows < LEAST_IDS { return .None }
-    let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, r.columns[id].typ)) for (id, _) in agg.keys]
-    let aggs: Vec<exec.Agg> = []
-    let found: bool = false
-    for a in agg.aggs {
-        let plain: exec.Ex = exec.Ex.col(a.id, r.columns[a.id].typ)
-        if !holds_ids(mut r, input, a, table, ids, fields) {
-            aggs.push(a.clone())
-            items.push((a.id, move plain))
-            continue
-        }
-        found = true
-        let number: exec.Ex = call_of(.Word(.WordsOfId), .Int, [a.arg[0].clone()])
-        let (some, rest): (u64, u64) = (new_id(mut r, .Int), new_id(mut r, .Int))
-        aggs.push(exec.Agg { id: some, arg: [number.clone()], ..a.clone() })
-        aggs.push(exec.Agg { id: rest, filter: [exec.Ex { op: .IsNull, typ: .Bool, args: [move number] }], ..a.clone() })
-        items.push((a.id, exec.Ex { op: .Add, typ: .Int, args: [exec.Ex.col(some, .Int), exec.Ex.col(rest, .Int)] }))
-    }
-    if !found { return .None }
-    .Some(.Project { input: Plan.Aggregate { input: input.clone(), agg: AggInfo { aggs: move aggs, ..agg.clone() } }, items: move items })
+/// Short texts must have about this many values for it, see [[texts_by_size]]. Fewer have numbers from the pages' dictionaries.
+priv const MANY_SHORT: f64 = 1.0e6
+
+/// What is still to be computed over the groups of a changed grouping, and the columns that were asked for.
+priv struct Sums {
+    priv items: Vec<(u64, exec.Ex)>,
+    priv ids: Vec<u64>,
 }
 
-/// Whether `a` counts the distinct texts of a column of `table` that has UUIDs at both ends of every file.
-priv fn holds_ids(mut r: Runner, input: Plan, a: exec.Agg, table: u64, ids: Vec<u64>, fields: Vec<u64>) -> bool {
-    a.distinct && a.kind == .Count && a.filter.len() == 0 && a.arg.len() == 1 && a.arg[0].typ == .Text && has_ids(mut r, input, a.arg[0], table, ids, fields)
+/// `agg` over `input` with the distinct texts that numbers can stand for counted by these, and the sums that then make its own counts.
+priv fn ids_as_numbers(mut r: Runner, input: Plan, agg: AggInfo) -> Option<(AggInfo, Sums)> {
+    if agg.sets.len() > 0 || !agg.aggs.any(|a: exec.Agg| -> bool { a.distinct }) { return .None }
+    let items: Vec<(u64, exec.Ex)> = []
+    let aggs: Vec<exec.Agg> = []
+    for a in agg.aggs {
+        let kind: tabular.TextKind = if a.distinct && a.kind == .Count && a.arg.len() == 1 && !a.filter.any(is_unnumbered) { kind_of(mut r, input, a.arg[0]) } else { .Other }
+        if kind == .Other {
+            aggs.push(a.clone())
+            continue
+        }
+        let number: exec.Ex = call_of(.Word(match kind { .Word => .WordOfText, .Words => .WordsOfText, _ => .WordsOfId }), .Int, [a.arg[0].clone()])
+        let (some, rest): (u64, u64) = (new_id(mut r, .Int), new_id(mut r, .Int))
+        aggs.push(exec.Agg { id: some, arg: [number.clone()], ..a.clone() })
+        let without: Vec<exec.Ex> = a.filter.clone()
+        without.push(exec.Ex { op: .IsNull, typ: .Bool, args: [move number] })
+        aggs.push(exec.Agg { id: rest, filter: move without, ..a.clone() })
+        items.push((a.id, exec.Ex { op: .Add, typ: .Int, args: [exec.Ex.col(some, .Int), exec.Ex.col(rest, .Int)] }))
+    }
+    if items.len() == 0 { return .None }
+    let ids: Vec<u64> = [id for (id, _) in agg.keys]
+    for a in agg.aggs { ids.push(a.id) }
+    .Some((AggInfo { aggs: move aggs, ..agg.clone() }, Sums { items: move items, ids: move ids }))
+}
+
+/// The groups of table `t` with `sums`, if there are any to compute.
+priv fn summed(mut r: Runner, sums: Option<Sums>, t: u64, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Some(s) = sums else { return t }
+    let p: Pipe = table_pipe(t)
+    p.steps.push(.Compute { items: s.items.clone() })
+    store(mut r, p, s.ids, pool)?
+}
+
+/// Whether `e` keeps the texts that have no number, so its aggregate comes from [[ids_as_numbers]].
+priv fn is_unnumbered(e: exec.Ex) -> bool { e.op == .IsNull && e.args.len() == 1 && e.args[0].op is .Call(.Word(_)) }
+
+/// Which numbers can stand for the texts of `e`, if it is a column of a large table that is read somewhere in `input`.
+priv fn kind_of(mut r: Runner, input: Plan, e: exec.Ex) -> tabular.TextKind {
+    if e.op != .Col || e.typ != .Text { return .Other }
+    let .Some((table, at)) = field_below(input, e.v.to_u64()) else { return .Other }
+    let rows: f64 = 0.0
+    for f in r.stats[table].files { rows += f.rows.to_f64() }
+    if rows < LEAST_IDS { return .Other }
+    let kind: tabular.TextKind = kind_of_texts(mut r, table, at)
+    if kind is .Word | .Words {
+        let known: Option<tabular.ColumnStats> = r.known.lookup(e.v.to_u64())
+        let found: tabular.Estimates = estimates_in(mut r.stats[table])
+        let many: f64 = if known is .Some(c) && c.counted { c.distinct } else { texts_by_size(column_of_files(r.stats[table], r.tables[table].table.fields[at], mut found)) }
+        r.stats[table].known = move found
+        if many < MANY_SHORT { return .Other }
+    }
+    kind
+}
+
+/// The table and the place of the field that column `id` of `p` comes from, through joins too.
+priv fn field_below(p: Plan, id: u64) -> Option<(u64, u64)> {
+    match p {
+        .Scan { table, ids, fields, .. } => if place_in(ids, id) is .Some(i) && fields[i] != PLACE { .Some((table, fields[i])) } else { .None },
+        .Project { input, items } => {
+            for (to, e) in items { if to == id { return if e.op == .Col { field_below(input, e.v.to_u64()) } else { .None } } }
+            .None
+        }
+        .Filter { input, .. } => field_below(input, id),
+        .Join { left, right, .. } => if field_below(left, id) is .Some(x) { .Some(x) } else { field_below(right, id) },
+        .Region { inner } => {
+            for q in inner.parts { if field_below(q, id) is .Some(x) { return .Some(x) } }
+            for h in inner.hung { if field_below(h.plan, id) is .Some(x) { return .Some(x) } }
+            .None
+        }
+        _ => .None,
+    }
 }
 
 /// Whether `e` is a text column of `table` that has UUIDs at both ends of every file.
@@ -45,27 +96,49 @@ priv fn has_ids(mut r: Runner, input: Plan, e: exec.Ex, table: u64, ids: Vec<u64
     if e.op != .Col || e.typ != .Text { return false }
     let .Some(id) = column_below(input, e.v.to_u64()) else { return false }
     let .Some(i) = place_in(ids, id) else { return false }
-    if fields[i] == PLACE { return false }
-    let field: i32 = r.tables[table].table.fields[fields[i]].id
-    let found: tabular.Estimates = estimates_in(mut r.stats[table])
-    let parts: Vec<Option<bool>> = found.uuids.lookup(field) ?? [.None for _ in found.counts]
-    let (out, from): (bool, u64) = (true, 0)
-    for i in 0..parts.len() {
-        let n: u64 = found.counts[i] ?? 0
-        let one: bool = parts[i] ?? all_ids(r.stats[table].files[from..from + n], field)
-        parts[i] = .Some(one)
-        from += n
-        if !one { out = false; break }
-    }
-    found.uuids.insert(field, move parts)
-    r.stats[table].known = move found
-    out
+    fields[i] != PLACE && kind_of_texts(mut r, table, fields[i]) == .Uuid
 }
 
-priv fn all_ids(files: [tabular.Entry], field: i32) -> bool {
-    for f in files { if !f.bounds.any(|b| -> bool { b.field_id == field && b.lo is .Some(x) && b.hi is .Some(y) && starts_id(x) && starts_id(y) }) { return false } }
-    true
+/// What the bounds of the files of `table` suggest its field `at` holds.
+priv fn kind_of_texts(mut r: Runner, table: u64, at: u64) -> tabular.TextKind {
+    let field: i32 = r.tables[table].table.fields[at].id
+    let found: tabular.Estimates = estimates_in(mut r.stats[table])
+    let parts: Vec<Option<tabular.TextKind>> = found.kinds.lookup(field) ?? [.None for _ in found.counts]
+    let out: Option<tabular.TextKind> = .None
+    let from: u64 = 0
+    for i in 0..parts.len() {
+        let n: u64 = found.counts[i] ?? 0
+        if n == 0 { continue }
+        let one: tabular.TextKind = parts[i] ?? kind_in(r.stats[table].files[from..from + n], field)
+        parts[i] = .Some(one)
+        from += n
+        out = .Some(if out is .Some(k) { k.with(one) } else { one })
+        if out == .Some(.Other) { break }
+    }
+    found.kinds.insert(field, move parts)
+    r.stats[table].known = move found
+    out ?? .Other
 }
+
+/// Of what kind the bounds of field `field` in `files` are.
+priv fn kind_in(files: [tabular.Entry], field: i32) -> tabular.TextKind {
+    let out: Option<tabular.TextKind> = .None
+    for f in files {
+        let here: Option<tabular.TextKind> = .None
+        for b in f.bounds {
+            if b.field_id != field { continue }
+            if b.lo is .Some(x) && b.hi is .Some(y) { here = .Some(kind_of_bound(x).with(kind_of_bound(y))) }
+            break
+        }
+        let k: tabular.TextKind = here ?? .Other
+        out = .Some(if out is .Some(o) { o.with(k) } else { k })
+        if out == .Some(.Other) { break }
+    }
+    out ?? .Other
+}
+
+/// Of what kind the bound `s` is, which may be cut off after 16 characters.
+priv fn kind_of_bound(s: [u8]) -> tabular.TextKind { if exec.has_word(s) { .Word } else if s.len() <= 15 { .Words } else if starts_id(s) { .Uuid } else { .Other } }
 
 /// Whether `s` begins as a UUID does. Bounds may be cut off after 16 characters, the last of which is then raised.
 priv fn starts_id(s: [u8]) -> bool {
