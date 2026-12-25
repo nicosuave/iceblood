@@ -68,32 +68,50 @@ priv fn how_many(c: Col, keep: Option<view Col>) -> u64 needs { std.tasks.Tasks 
     n
 }
 
-/// How many of `xs` are below `lo`, and those from there to `hi`.
+/// L1-resident tile size for multi-range scanning so the column is read from DRAM once across all quantiles.
+priv const TILE_VALUES: u64 = 2_048
+
+/// One quantile request on a column, batched with others by [[Context.quantiles_many]].
+pub struct QuantileAsk {
+    pub f: Statistic,
+    pub shares: Vec<f64>,
+    pub to: Type,
+}
+
+/// Scans `xs` in L1-sized tiles against all `ranges`, accumulating `below` counts and in-range values.
 @overflow(wrap)
-priv fn near_values(xs: [i64], lo: i64, hi: i64, mut room: Vec<i64>) -> (u64, Vec<i64>) {
-    let (below, k): (u64, u64) = (0, 0)
-    for _ in room.len()..std.num.max(xs.len(), room.len()) { room.push(0) }
-    for x in xs {
-        below += if x < lo { 1u64 } else { 0u64 }
-        // `k` is never past the values looked at, and one that isn't wanted is written over.
-        room[k] = x
-        k += if x >= lo && x <= hi { 1u64 } else { 0u64 }
+priv fn scan_ranges(xs: [i64], ranges: Vec<(i64, i64)>, mut out: Selected) {
+    let nr: u64 = ranges.len()
+    let at: u64 = 0
+    while at < xs.len() {
+        let to: u64 = std.num.min(at + TILE_VALUES, xs.len())
+        let tile: [i64] = xs[at..to]
+        for r in 0..nr {
+            let (lo, hi): (i64, i64) = ranges[r]
+            let below: u64 = 0
+            for x in tile {
+                below += if x < lo { 1u64 } else { 0u64 }
+                if x >= lo && x <= hi { out.near[r].push(x) }
+            }
+            out.below[r] = out.below[r] + below
+        }
+        at = to
     }
-    (below, room[0..k].to_vec())
 }
 
 /// Counts the values and gathers those within each of `ranges`.
 priv fn select_ranges(c: Col, keep: Option<view Col>, ranges: Vec<(i64, i64)>) -> Selected needs { std.tasks.Tasks } {
     let jobs: Vec<u64> = [k * STRETCH_VALUES for k in 0..(c.vals.len() + STRETCH_VALUES - 1) / STRETCH_VALUES]
+    let direct: bool = !c.nulls && keep is .None && c.typ != .Double
     let done: Vec<Selected> = std.tasks.par_map_dynamic<u64, Selected>(jobs, 1, |from: u64| -> Selected {
-        let xs: Vec<i64> = []
-        counted(c, keep, from, std.num.min(from + STRETCH_VALUES, c.vals.len()), mut xs)
-        let out = Selected { below: [], near: [] }
-        let room: Vec<i64> = []
-        for (lo, hi) in ranges {
-            let (below, near): (u64, Vec<i64>) = near_values(xs, lo, hi, mut room)
-            out.below.push(below)
-            out.near.push(move near)
+        let to: u64 = std.num.min(from + STRETCH_VALUES, c.vals.len())
+        let out = Selected { below: [0 for _ in ranges], near: [[] for _ in ranges] }
+        if direct {
+            scan_ranges(c.vals[from..to], ranges, mut out)
+        } else {
+            let xs: Vec<i64> = []
+            counted(c, keep, from, to, mut xs)
+            scan_ranges(xs, ranges, mut out)
         }
         out
     })
@@ -107,45 +125,127 @@ priv fn select_ranges(c: Col, keep: Option<view Col>, ranges: Vec<(i64, i64)>) -
     all
 }
 
+/// Gathers all counted values of column `c` in parallel in one scan.
+priv fn gather_all(c: Col, keep: Option<view Col>) -> Vec<i64> needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = [k * STRETCH_VALUES for k in 0..(c.vals.len() + STRETCH_VALUES - 1) / STRETCH_VALUES]
+    let parts: Vec<Vec<i64>> = std.tasks.par_map_dynamic<u64, Vec<i64>>(jobs, 1, |from: u64| -> Vec<i64> {
+        let xs: Vec<i64> = []
+        counted(c, keep, from, std.num.min(from + STRETCH_VALUES, c.vals.len()), mut xs)
+        xs
+    })
+    let total: u64 = 0
+    for p in parts { total += p.len() }
+    let out: Vec<i64> = Vec.with_capacity<i64>(total)
+    for p in parts { out.append_copy(p) }
+    out
+}
+
 /// Quantiles `f` of column `id` of a table in memory, for each of the shares that the bytes `b` list, as numbers of type `to`.
 /// Counts rows where column `keep` is true. Gives nothing if there is no value, and fails to `.None` inside if one of them
 /// has no number.
 pub fn Context.quantiles(cx: Context, table: u64, id: u64, keep: Option<u64>, f: Statistic, shares: [u8], to: Type) -> Option<Vec<Option<i64>>> needs { std.tasks.Tasks } fails { Error } {
+    let qs: Vec<f64> = [real(std.bytes.load_i64_le(shares, 5 + i * 9)) for i in 0..count_at(shares, 0)]
+    let .Some(all) = cx.quantiles_many(table, id, keep, [QuantileAsk { f: f, shares: move qs, to: to }])? else { return .None }
+    .Some(all[0].clone())
+}
+
+/// Evaluates multiple quantile requests on column `id` (with shared filter `keep`) in a single pass over the column.
+/// Returns `.None` if no row has a non-null counted value.
+pub fn Context.quantiles_many(cx: Context, table: u64, id: u64, keep: Option<u64>, asks: Vec<QuantileAsk>) -> Option<Vec<Vec<Option<i64>>>> needs { std.tasks.Tasks } fails { Error } {
+    if asks.len() == 0 { return .Some([]) }
     let r: view Rows = cx.stores[cx.tables[table].store]
     let c: view Col = r.cols[cx.column(table, id)?]
     let only: Option<view Col> = if keep is .Some(k) { .Some(r.cols[cx.column(table, k)?]) } else { .None }
-    let qs: Vec<f64> = [real(std.bytes.load_i64_le(shares, 5 + i * 9)) for i in 0..count_at(shares, 0)]
-    let sample: Vec<i64> = []
-    if c.vals.len() > GUESSED_FROM * 4 {
-        let step: u64 = c.vals.len() / GUESSED_FROM
-        let one: Vec<i64> = []
-        for i in 0..GUESSED_FROM {
-            // Not always the same way into a step, as rows may come in a rhythm.
-            let at: u64 = i * step + mixed_up(i) % step
-            counted(c, only, at, at + 1, mut one)
-            sample.append_copy(one)
+    let reals: bool = c.typ == .Double
+    // Small columns don't benefit from sampling: gather once and select all requested ranks in sorted order.
+    if c.vals.len() <= GUESSED_FROM * 4 {
+        let all: Vec<i64> = gather_all(c, only)
+        let n: u64 = all.len()
+        if n == 0 { return .None }
+        let order: Vec<u64> = []
+        let places: Vec<Vec<(u64, u64, f64)>> = []
+        for a in asks {
+            let ps: Vec<(u64, u64, f64)> = [places_of(a.f, n, q) for q in a.shares]
+            for (low, high, _) in ps {
+                order.push(low)
+                order.push(high)
+            }
+            places.push(move ps)
         }
-        sample.sort()
+        order.sort()
+        let from: u64 = 0
+        for k in order {
+            if k < from { continue }
+            let _ = select_nth(mut all.slice_mut(from, n), k - from)
+            from = k + 1
+        }
+        let results: Vec<Vec<Option<i64>>> = []
+        for ai in 0..asks.len() {
+            let out: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(places[ai].len())
+            for (low, high, way) in places[ai] {
+                let (x, y): (Wide, Wide) = pair_at(all, low, high, reals, c.typ, asks[ai].to)
+                out.push(part_way(x, y, way, c.typ, asks[ai].to).narrow())
+            }
+            results.push(move out)
+        }
+        return .Some(move results)
     }
+    let sample: Vec<i64> = Vec.with_capacity<i64>(GUESSED_FROM)
+    let step: u64 = c.vals.len() / GUESSED_FROM
+    let one: Vec<i64> = []
+    for i in 0..GUESSED_FROM {
+        // Not always the same way into a step, as rows may come in a rhythm.
+        let at: u64 = i * step + mixed_up(i) % step
+        counted(c, only, at, at + 1, mut one)
+        sample.append_copy(one)
+    }
+    sample.sort()
     let n: u64 = how_many(c, only)
     if n == 0 { return .None }
-    let places: Vec<(u64, u64, f64)> = [places_of(f, n, q) for q in qs]
-    let ranges: Vec<(i64, i64)> = [guessed(sample, n, std.num.min(p.0, p.1), std.num.max(p.0, p.1)) for p in places]
-    let found: Selected = select_ranges(c, only, ranges)
-    let out: Vec<Option<i64>> = []
-    for k in 0..qs.len() {
-        let (low, high, way): (u64, u64, f64) = places[k]
-        let (least, most): (u64, u64) = (std.num.min(low, high), std.num.max(low, high))
-        let (below, near): (u64, Vec<i64>) = (found.below[k], std.mem.replace<Vec<i64>>(mut found.near[k], []))
-        if least < below || most >= below + near.len() {
-            let all: Selected = select_ranges(c, only, [(std.i64.MIN, std.i64.MAX)])
-            near = std.mem.replace<Vec<i64>>(mut all.near[0], [])
-            below = 0
+    let places: Vec<Vec<(u64, u64, f64)>> = []
+    let uniq_ranges: Vec<(i64, i64)> = []
+    let range_of: Vec<Vec<u64>> = []
+    for a in asks {
+        let ps: Vec<(u64, u64, f64)> = [places_of(a.f, n, q) for q in a.shares]
+        let rs: Vec<u64> = Vec.with_capacity<u64>(ps.len())
+        for p in ps {
+            let rg: (i64, i64) = guessed(sample, n, std.num.min(p.0, p.1), std.num.max(p.0, p.1))
+            let idx: Option<u64> = .None
+            for u in 0..uniq_ranges.len() {
+                if uniq_ranges[u] == rg {
+                    idx = .Some(u)
+                    break
+                }
+            }
+            if idx is .Some(u) { rs.push(u) } else {
+                rs.push(uniq_ranges.len())
+                uniq_ranges.push(rg)
+            }
         }
-        let (x, y): (Wide, Wide) = small_pair(mut near, low - below, high - below, c.typ == .Double, c.typ, to)
-        out.push(part_way(x, y, way, c.typ, to).narrow())
+        places.push(move ps)
+        range_of.push(move rs)
     }
-    .Some(move out)
+    let found: Selected = select_ranges(c, only, uniq_ranges)
+    let fallback: Vec<i64> = []
+    let results: Vec<Vec<Option<i64>>> = []
+    for ai in 0..asks.len() {
+        let out: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(places[ai].len())
+        for k in 0..places[ai].len() {
+            let (low, high, way): (u64, u64, f64) = places[ai][k]
+            let (least, most): (u64, u64) = (std.num.min(low, high), std.num.max(low, high))
+            let ri: u64 = range_of[ai][k]
+            let below: u64 = found.below[ri]
+            let (x, y): (Wide, Wide) = if least < below || most >= below + found.near[ri].len() {
+                if fallback.len() == 0 { fallback = gather_all(c, only) }
+                small_pair(mut fallback, low, high, reals, c.typ, asks[ai].to)
+            } else {
+                small_pair(mut found.near[ri], low - below, high - below, reals, c.typ, asks[ai].to)
+            }
+            out.push(part_way(x, y, way, c.typ, asks[ai].to).narrow())
+        }
+        results.push(move out)
+    }
+    .Some(move results)
 }
 
 /// The values that the places `least` and `most` of `n` surely lie between, by a sorted sample.
