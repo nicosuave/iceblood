@@ -412,7 +412,7 @@ Without `ORDER BY`, the order of rows is undefined and changes between runs, sin
 ## Text, time zones, and collations
 
 - **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
-- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`. It passes through expressions, subqueries, and views. Each group returns one of its input values.
+- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views. Each group returns one of its input values.
 - **Time zones**: `ts AT TIME ZONE 'Europe/Berlin'` converts a local `TIMESTAMP` in that zone to a `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local time. Zones are IANA names or offsets such as `GMT+3`, and can come from a column.
 - **Literals**: `TIMESTAMP` and `DATE` ignore a zone in the text; `TIMESTAMPTZ '2026-09-21 00:00:00 America/Los_Angeles'` applies it.
 
