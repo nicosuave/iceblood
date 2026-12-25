@@ -127,7 +127,7 @@ network: 460 requests, 176.15 MB, first byte 20.63 ms median, 66.31 ms slowest
 
 ## How it works
 
-A cold query over object storage is bound by round trips and bytes before it is bound by CPU. Constants below are the ones in the source; [Architecture](../../docs/architecture.md) links each mechanism to its file.
+A cold query over object storage is bound by round trips and bytes before it is bound by CPU. [Architecture](../../docs/architecture.md) has the details.
 
 ### Iceberg metadata
 
@@ -362,20 +362,16 @@ SQL and Markdown cells, charts and pivot tables in the browser or a native macOS
 
 `EXPLAIN ANALYZE`, a profile for each statement, and OpenTelemetry spans over OTLP. [Tracing](../../docs/tracing.md)
 
-## Correctness
+## Tested against DuckDB
 
-Pruning rules and rewrites can be switched off one by one, and tests require the same result with and without them. Decoders are compared with references written from the format specifications, on streams that no writer of ours produces. [Verification](../../docs/verification.md) has every property, bound and seeded bug.
+Every code change runs a fixed set of thousands of random queries on iceblood and DuckDB and compares the results. All answers to TPC-H and TPC-DS at SF10 are the same as DuckDB's.
 
-| Check | Extent |
-|---|---|
-| Commits through a REST catalog, with lost, delayed and late responses | Every state of a bounded model, 1,003,610 |
-| Scan scheduler: deadlocks, lost units, memory budget | Every state, up to 295,896 for each configuration |
-| Seeded one-line bugs in decoders and delete planning | 81, of which the tests find 78. The other 3 can't change a result |
-| TPC-H and TPC-DS SF10 | All answers equal DuckDB's |
+Iceberg tables are exchanged with other engines: Spark, Trino and PyIceberg read what iceblood writes, and iceblood reads tables written by them and by Flink. [Test scripts](../../tests/README.md)
 
 ## Limits
 
 - **Pre-alpha**: Blood itself is pre-alpha, and its TLS implementation has not been audited.
+- **DuckDB compatibility**: DuckDB's own SQL test suite doesn't pass in full yet. [Known differences](../../docs/sql.md#differences-from-duckdb)
 - **Single node**: a query runs in one process. There is no distributed execution.
 - **Cloud services**: AWS S3 Tables has been tested live, read-only. GCS and Azure have only been tested against emulators.
 - **Operators that can't spill**: non-equi joins, `list()` without `GROUP BY`, and some window functions over whole partitions.
