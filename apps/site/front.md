@@ -4,7 +4,7 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 ## Benchmarks
 
-Each chart names the data size, the machine and the build. The other engines are DuckDB, ClickHouse, Quixote, Polars and blood_sql, all on the same files.
+Each chart names the data size, the machine and the build. The other engines are DuckDB, ClickHouse, Quixote, Polars, DataFusion and blood_sql, all on the same files.
 
 ### Local Parquet: TPC-H SF100
 
@@ -22,13 +22,13 @@ Without its data cache, iceblood is slower than ClickHouse on 16 of 43 queries, 
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 
-### Iceberg on object storage: TPC-H and TPC-DS SF10
+### Iceberg in R2: TPC-H SF10
 
 <!-- results of README.md -->
 
-All engines read the same Iceberg tables over HTTPS from a simulated S3 store with 20 ms to the first byte, on 3 cores, with the store on the fourth. iceblood was tuned against this simulator; DuckDB and ClickHouse only got more threads. TPC-DS covers the 93 queries that all three run.
+Cold times include opening the tables; iceblood opens them inside the query, so its time always does. Without the data cache, iceblood downloads the data again on warm runs, as Polars and DataFusion always do, and is faster than both. DuckDB on the Parquet files and ClickHouse keep their caches, and are then faster than iceblood on 21 and 20 of 22 queries. Rows marked Parquet files read the tables' files without Iceberg metadata; Polars' plans are written by hand. Quixote and blood_sql only read local files in the versions tested.
 
-DuckDB is closer, and faster on some queries, when it [scans the Parquet files directly](../../docs/benchmarks/conditions.md).
+[Link, settings, per-query times](../../docs/benchmarks/tpch-sf10.md)
 
 ## Every query
 
@@ -42,11 +42,11 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 
 <!-- by query: docs/benchmarks/local-parquet.md -->
 
-### TPC-H SF10, Iceberg
+### TPC-H SF10, Iceberg in R2
 
 <!-- by query: docs/benchmarks/tpch-sf10.md -->
 
-### TPC-DS SF10, Iceberg
+### TPC-DS SF10, Iceberg in R2
 
 <!-- by query: docs/benchmarks/tpcds-sf10.md -->
 
