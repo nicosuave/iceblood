@@ -36,6 +36,19 @@ Versions: iceblood 0a1d2951 (SF10) and baaf653e (SF1), DuckDB 2.0.1 · [Methodol
 - **Later builds at SF1**, against DuckDB on Parquet with metadata caching, three rounds, iceblood on Iceberg / on Parquet: 1ed92206 0.95x (58) / 1.12x (34). With
   connections opened during metadata reads, no idle tail after small scans, and `UNION ALL` branches that stream their fact scan: 0.96x (54) / 1.17x (24).
   Alternating runs of the builds with and without the first two: 1.02x on Iceberg, 1.05x on Parquet.
+- **e34372db at SF1, cold and with metadata read beforehand**, against DuckDB 2.0.1 on Parquet with both metadata caches, three rounds:
+
+  | iceblood on | Iceberg | Parquet |
+  |---|---:|---:|
+  | Cold: iceblood's process wall time, DuckDB's query after an untimed `CREATE VIEW` | 0.94x (61) | 1.14x (33) |
+  | Cold, excluding startup | 1.01x (50) | 1.24x (18) |
+  | Cold, incl. `CREATE VIEW` | 2.38x (0) | 2.89x (0) |
+  | Metadata read beforehand in both engines | **1.77x (0)** | **1.80x (0)** |
+  | Metadata read beforehand, incl. bind and `CREATE VIEW` | 1.22x (1) | 2.48x (0) |
+
+  The cold rows compare a new process, which has to fetch metadata, with a DuckDB whose views have read all footers and the small files whole. What iceblood loses there is
+  opening: process start and the round trips for metadata. The cold and the warm rows are separate runs, between which DuckDB's own total differed (16.1 s and 21.0 s), so only
+  ratios within a row are comparable.
 - **Largest regressions vs. DuckDB defaults on Parquet**: TPC-DS SF1 Q41 (0.67x); TPC-DS SF10 Q41 (0.75x).
 
 ## Measurement asymmetry
