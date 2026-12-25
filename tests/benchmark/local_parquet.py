@@ -30,6 +30,7 @@ HOST = """
 import json, sys, time
 x = json.load(sys.stdin)
 import pyarrow  # Both engines import it for their first Arrow result, which would count as part of the first run.
+pyarrow.table({'a': pyarrow.array([1])})  # Its first table imports pandas where that is installed.
 if x['engine'] == 'duckdb':
     import duckdb
     c = duckdb.connect()
