@@ -267,6 +267,8 @@ DROP TABLE IF EXISTS sales.top;
 DROP SCHEMA archive CASCADE;
 ```
 
+`COMMENT ON TABLE sales.orders IS 'text'`, `COMMENT ON COLUMN sales.orders.total IS 'text'`, and `COMMENT ON VIEW v IS 'text'` store descriptions where Spark and Trino do: the property `comment` of a table or view, and a column's `doc` in the schema. `NULL` removes one. `duckdb_tables()`, `duckdb_columns()`, and `duckdb_views()` show them; `information_schema.tables` loads no metadata, so its `TABLE_COMMENT` is always `NULL`.
+
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
 - **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. These change metadata alone.
 - **Other type changes**: `ALTER TABLE t ALTER COLUMN c TYPE VARCHAR`, or `TYPE INT USING length(c)` to compute the new values, rewrites the table: it adds a column, fills it like an `UPDATE`, and puts it in the place of the old one, in one commit. It fails if a value can't be cast, if the table is partitioned or sorted by the column, or if another writer changes the table meanwhile. Earlier snapshots keep the old column. Fields inside a struct can only change with the whole column.

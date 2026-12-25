@@ -570,3 +570,13 @@ Joins path components and resolves `.` and `..`. Fails if a later component is a
 SELECT path_join('data', '2026', 'part-0.parquet');  -- 'data/2026/part-0.parquet'
 SELECT path_join('data/2026', '../2025');            -- 'data/2025'
 ```
+
+### hive_partition_component
+
+`hive_partition_component(name VARCHAR, value ANY) → VARCHAR`
+
+Name of the Hive directory for a partition column and its value. Both are escaped like [`url_encode`](blob.md#url_encode); `NULL` becomes `__HIVE_DEFAULT_PARTITION__`.
+
+```sql
+SELECT hive_partition_component('day', '2026/01');  -- 'day=2026%2F01'
+```

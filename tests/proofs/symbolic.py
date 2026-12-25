@@ -940,8 +940,26 @@ class Executor:
             b = self.block(s, k)
             if b is None:
                 raise Fault(f'access at address {k:#x}')
-        if not self.holds(z3.And(z3.UGE(a, b.base), z3.ULE(a, b.base + b.size - n)) if b.size >= n else z3.BoolVal(False)):
-            raise Fault(f'access outside of {b.name}, {n} bytes of {b.size}')
+        def within(b):
+            return z3.And(z3.UGE(a, b.base), z3.ULE(a, b.base + b.size - n)) if b.size >= n else z3.BoolVal(False)
+        while (r := self.ask(z3.Not(within(b)))) != z3.unsat:
+            # It may point into one of several blocks, such as the one or the other text. This path takes one, another path the rest and
+            # runs the instruction again, which looks at every address left, so that one outside of all blocks is found.
+            if r == z3.unknown:
+                raise Unknown('solver: ' + self.solver.reason_unknown())
+            k = self.solver.model().eval(a, model_completion=True).as_long()
+            other = self.block(s, k)
+            if other is None or other is b or k + n > other.base + other.size:
+                self.solver.add(z3.Not(within(b)))
+                raise Fault(f'access outside of {b.name}, {n} bytes of {b.size}')
+            if self.feasible(within(b)):
+                o = s.fork()
+                o.frames[-1].at -= 1
+                o.pending = z3.Not(within(b))
+                self.stack.append(o)
+                self.assume(s, within(b))
+                break
+            b = other
         if not b.live:
             raise Fault('use after free of ' + b.name)
         # The places in reach. One that Z3 can't rule out quickly only makes the value longer.
@@ -1461,6 +1479,12 @@ class Executor:
         if base[0] == 'fabs':
             n = args[0][0][1]
             return arith('and', v[0], MASK[n - 1], n)
+        if base[0] == 'fptoui' and base[1] == 'sat':
+            to, of = int(base[2][1:]), args[0][0][1]
+            x = fp(v[0], of)
+            most = z3.fpUnsignedToFP(z3.RNE(), z3.BitVecVal(MASK[to], to), sort(of))
+            low = z3.Or(z3.fpIsNaN(x), z3.fpIsNegative(x))
+            return norm(z3.If(low, z3.BitVecVal(0, to), z3.If(z3.fpGEQ(x, most), z3.BitVecVal(MASK[to], to), z3.fpToUBV(z3.RTZ(), x, z3.BitVecSort(to)))))
         if base[0] in ('ctpop', 'ctlz', 'cttz', 'bswap', 'abs', 'fshl', 'fshr'):
             return self.bits(base[0], v, n)
         return self.scalar(base, v[0], v[1] if len(v) > 1 else None, n)
