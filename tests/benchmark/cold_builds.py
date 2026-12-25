@@ -26,6 +26,8 @@ import urllib.request
 
 import duckdb
 
+import versions
+
 ROUNDS, WHICH, SPECS = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
 ROOT, LAKE, CA = os.environ["ROOT"], os.environ["LAKE"], os.environ["CA"]
 STORE, SIM = os.environ.get("STORE", "localhost:9443"), os.environ.get("SIM", "http://127.0.0.1:9100")
@@ -100,6 +102,7 @@ queries = {n: q.strip().rstrip(";") for n, q in con.execute("SELECT query_nr, qu
 chosen = sorted(queries) if WHICH == "all" else [int(n) for n in WHICH.split(",")]
 engines = {("duck" if s == "duck" else s.split("=")[0]): ("duck" if s == "duck" else os.path.realpath(s.split("=", 1)[1])) for s in SPECS}
 mid = {e: {} for e in engines}
+print(versions.line({e: duckdb.__version__ if path == "duck" else versions.program(path) for e, path in engines.items()}) + "\n")
 print("| Query | " + " | ".join(f"{e} ms | query ms | CPU ms | requests | MB" for e in engines) + " |\n|---|" + "---:|" * (5 * len(engines)))
 for n in chosen:
     got = {e: [] for e in engines}
