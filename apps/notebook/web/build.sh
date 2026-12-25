@@ -23,6 +23,6 @@ sed 's/toolchain: .*/toolchain: "0.0.22"/' "$repo/apps/notebook/workspace/worksp
   blood build apps/notebook --release --emit cdylib --target wasm32-unknown-unknown -o "$work/window.wasm"
 )
 
-cp "$web"/js/* "$repo"/apps/web/js/{host,iceblood}.js "$web/nyc taxi.sql" "$web/sample.json" "$out/"
+cp "$web"/js/* "$repo"/apps/web/js/{errors,host,session}.js "$web/nyc taxi.sql" "$web/sample.json" "$out/"
 mv "$repo/apps/web/js/iceblood.wasm" "$work/window.wasm" "$out/"
 chmod 644 "$out"/*
