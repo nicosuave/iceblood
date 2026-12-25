@@ -287,8 +287,9 @@ def seeded(tmp, only, timeout):
         if text.count(old) != 1:
             sys.exit(f'{place} has {text.count(old)} places like: {old}')
         f.write_text(text.replace(old, new))
-        # A theorem that Z3 can't decide with the bug hasn't noticed it.
-        found = next((t for t, ok, why in attempt(pkg, into, lambda t: t in names, timeout) if not ok and not why.startswith('unknown')), None)
+        # A theorem that Z3 can't decide with the bug hasn't noticed it. One that is false has, even if its values only make it so
+        # with another function in place of an opaque one, since it was proved like that without the bug.
+        found = next((t for t, ok, why in attempt(pkg, into, lambda t: t in names, timeout) if not ok and (not why.startswith('unknown') or 'the compiled program' in why)), None)
         total += 1
         missed += not found
         print(f'{"found" if found else "MISSED":8} {place}: {new.strip()}  {found or ""}', flush=True)
