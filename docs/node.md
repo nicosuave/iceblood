@@ -29,7 +29,7 @@ The package requires Node.js 20.19 or later, and depends on [`apache-arrow`](htt
 To install from a [source build](getting-started.md#build-from-source) instead, pack the client and the engine for your system:
 
 ```sh
-node node/build.mjs ./iceblood      # writes dist/iceblood-0.1.1.tgz and, for example, dist/iceblood-linux-x64-0.1.1.tgz
+node node/build.mjs ./iceblood
 npm install dist/iceblood-*.tgz
 ```
 

@@ -281,7 +281,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
 | `case-filters` | `agg(CASE WHEN c THEN x END)` is computed as `agg(x) FILTER (WHERE c)` |
 | `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them |
-| `counts` | Counts and columns of one value come from metadata |
+| `counts` | Counts and columns of one value come from metadata, and filters that metadata proves for every row are dropped |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
 | `early-groups` | The right side of a left join is grouped before it is joined |
 | `early-values` | Arithmetic on several columns that only what is above a join reads is computed before a result of the join is stored |

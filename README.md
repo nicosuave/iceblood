@@ -86,16 +86,17 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 - **Python package**: `iceblood.sql(...)` with Arrow, pandas, and Polars results, the engine included (`pip install iceblood`, see [Python](docs/python.md)).
 - **Node.js package**: `await query(...)` with objects, async iteration, and Arrow results, TypeScript types and the engine included (`npm install iceblood`, see [Node.js](docs/node.md)).
 - **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server, as the `iceblood-wasm` npm package with the API of the Node.js one (see [WebAssembly](docs/webassembly.md)).
+- **Tested against DuckDB**: Every code change runs a fixed set of thousands of random queries on both engines and compares the results. All answers to TPC-H and TPC-DS at SF10 are the same. Spark, Trino, and PyIceberg read the Iceberg tables that iceblood writes, and iceblood reads theirs and Flink's (see [tests](tests/README.md)).
 
 ## Quick start
 
 ```sh
-brew install nicosuave/tap/iceblood    # macOS on Apple Silicon, Linux
-pip install iceblood                   # Python package and the iceblood command
-npm install iceblood                   # Node.js package; npx iceblood runs the command
+brew install nicosuave/tap/iceblood
+pip install iceblood
+npm install iceblood
 ```
 
-Each contains the engine. See [Python](docs/python.md) and [Node.js](docs/node.md).
+Homebrew covers macOS on Apple Silicon and Linux. The [Python](docs/python.md) and [Node.js](docs/node.md) packages contain the engine; `pip` also installs the `iceblood` command, and `npx iceblood` runs it.
 
 [Releases](https://github.com/nicosuave/iceblood/releases/latest) have `.deb` and `.rpm` packages and `.tar.gz` archives for Linux (x86-64, ARM64; glibc 2.34+), an archive for macOS 15+ (Apple Silicon), and a `.zip` for Windows (x86-64). x86-64 requires AVX2. See [Install](docs/getting-started.md#install).
 
@@ -109,7 +110,7 @@ sh install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/nicosuave/iceblood && cd iceblood
-blood pkg fetch    # dependencies pinned in package.lock
+blood pkg fetch
 pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
 ```
 
@@ -184,6 +185,7 @@ Nothing runs in the background: schedule the calls with cron or an orchestrator.
 - **Maturity**: Blood is pre-alpha, and its TLS implementation, which iceblood uses, has not been audited.
 - **Cloud services**: AWS S3 Tables has been tested live, read-only. Google Cloud Storage and Azure with credentials have only been tested against emulators and mock servers. See [Object stores](docs/storage.md#object-stores).
 - **SQL**: No subqueries inside lambdas, `SAVEPOINT`, `BIGNUM`, or language-specific collations, and no geometric computations such as distance or area. See [Unsupported SQL features](docs/sql.md#unsupported-sql-features).
+- **DuckDB compatibility**: DuckDB's own SQL test suite does not pass in full yet. See [Differences from DuckDB](docs/sql.md#differences-from-duckdb).
 - **Memory**: Non-equi joins, `list()` without `GROUP BY`, and window partitions for some frames have to fit in memory. See [Memory](docs/performance.md#memory).
 - **File formats**: Parquet pages with Brotli, LZO, or legacy `LZ4` compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
 - **Platforms**: Blood 0.0.19 builds the notebook window on macOS only. The WebAssembly build is read-only and single-threaded.
