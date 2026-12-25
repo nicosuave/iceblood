@@ -342,6 +342,10 @@ One binary with DuckDB-style dot commands and output formats, or a query as an a
 
 A native driver for Python, Go, Rust, R and C, with parameters, transactions, cancellation and parallel result streams. [Driver](../../docs/server.md#adbc-driver)
 
+### Python
+
+`import iceblood`: results as Arrow, pandas, Polars or tuples, with the engine in a process of its own. [Python](../../docs/python.md)
+
 ### WebAssembly
 
 The same parser, planner and scanner in the browser, against REST catalogs, object stores and local files. Read-only, single-threaded. [WebAssembly](../../docs/webassembly.md)

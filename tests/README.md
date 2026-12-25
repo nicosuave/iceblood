@@ -64,6 +64,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [notebook](notebook/README.md) | The engine process behind the notebook's window: results, errors, the sidebar's names, cancellation |
 | [server](server/README.md) | `iceblood serve` from outside: every type, bad requests, crashes, cancelling, memory limits |
 | [tracing](tracing/README.md) | Profiles, and traces through a real OpenTelemetry Collector and past broken ones; what they cost |
+| [python](python/README.md) | The Python package: values, parameters, errors, Ctrl-C, transactions, crashes, forks and threads |
 | [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
 | [history](history/README.md) | Earlier states of tables, and metadata tables, against PyIceberg |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
