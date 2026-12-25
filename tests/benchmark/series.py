@@ -21,6 +21,7 @@ import json
 import math
 import os
 import platform
+import random
 import re
 import resource
 import shutil
@@ -68,8 +69,10 @@ ap.add_argument("--duckdb", default="duckdb")
 ap.add_argument("--clickhouse", default="clickhouse")
 ap.add_argument("--extensions", default="", help="DuckDB's extension directory")
 ap.add_argument("--pause", type=int, default=300, help="seconds without load after each round")
-ap.add_argument("--hook", default="", help="a command to run before each query and after each round's pause; it may wait; "
-                "any status but 0 ends the series. SERIES_AT is query or round, SERIES_SET, SERIES_ROUND and SERIES_QUERY say where")
+ap.add_argument("--hook", default="", help="a command to run before every engine of each query and after each round's pause; it may wait, for "
+                "the machine to cool down, say; any status but 0 ends the series. SERIES_AT is engine or round, SERIES_SET, SERIES_ROUND, "
+                "SERIES_QUERY and SERIES_ENGINE say where")
+ap.add_argument("--read-limit", type=int, default=110, help="report cold iceblood runs that read more than this percentage of DuckDB's bytes")
 ap.add_argument("--retry-failed", action="store_true", help="ask engines again that failed a query in an earlier round")
 a = ap.parse_args()
 a.other_threads = a.other_threads or 4 * a.threads
@@ -300,21 +303,21 @@ def rows():
         return list(csv.DictReader(f))
 
 
-def hook(at, where, round_, query):
+def hook(at, where, round_, query, engine=""):
     if not a.hook:
         return
-    env = dict(os.environ, SERIES_AT=at, SERIES_SET=where, SERIES_ROUND=str(round_), SERIES_QUERY=str(query))
+    env = dict(os.environ, SERIES_AT=at, SERIES_SET=where, SERIES_ROUND=str(round_), SERIES_QUERY=str(query), SERIES_ENGINE=engine)
     status = subprocess.run(a.hook, shell=True, env=env).returncode
     if status:
-        say(f"stopped by the hook, status {status}, before {where} round {round_} Q{query}")
+        say(f"stopped by the hook, status {status}, before {where} round {round_} Q{query} {engine}")
         sys.exit(STOPPED)
 
 
-def measure(suite, sf, round_, query, asked):
-    """One `bench run`: the rows for results.csv, or None if the machine slept meanwhile."""
+def measure(suite, sf, round_, query, engine):
+    """One `bench run` of one engine: its rows for results.csv, or None if the machine slept meanwhile."""
     with tempfile.TemporaryDirectory() as d:
         out = f"{d}/out.csv"
-        args = bench(suite, sf, "run", "--queries", str(query), "--engines", ",".join(asked), "--rounds", "1", "--again", str(a.again),
+        args = bench(suite, sf, "run", "--queries", str(query), "--engines", engine, "--rounds", "1", "--again", str(a.again),
                      "--store", store, "--tls", f"localhost:{a.port + 1}", "--ca", f"{root}/tls/ca.pem", "--latency-us", str(a.latency_us),
                      "--conn-mbps", str(a.conn_mbps), "--total-mbps", str(a.total_mbps), "--memory-mb", str(a.memory_mb),
                      "--cache-mb", str(a.cache_mb), "--timeout", str(a.timeout or (900 if float(sf) >= 100 else 300)), "--out", out)
@@ -331,21 +334,21 @@ def measure(suite, sf, round_, query, asked):
             raise
         slept = (time.time() - wall) - (time.monotonic() - awake)
         if slept > 0.5:
-            say(f"the machine slept for {slept:.1f} s during {suite} SF{sf} round {round_} Q{query}: result dropped")
+            say(f"the machine slept for {slept:.1f} s during {suite} SF{sf} round {round_} Q{query}, {engine}: query dropped")
             return None
         answers = {}
         for line in printed.splitlines():
             cells = [x.strip() for x in line.strip("| ").split(" | ")]
             if re.fullmatch(r"\| Q\d+ \|.*", line) and len(cells) > 2:
                 answers[cells[1]] = " | ".join(cells[12:])[:200]
-        if set(answers) != set(asked) or not os.path.exists(out):
+        if set(answers) != {engine} or not os.path.exists(out):
             say(f"bench failed on {suite} SF{sf} round {round_} Q{query}: {(complaints or printed).strip()[-500:]}")
             sys.exit(1)
-        if complaints.strip():
+        if complaints.strip() and engine == "iceblood":
             say(complaints.strip())
         got = []
         for r in csv.reader(open(out)):
-            _, _, engine, _, kind, us, requests, size, process, opening = r
+            _, _, _, _, kind, us, requests, size, process, opening = r
             got.append([suite, sf, round_, query, engine, kind, us, requests, size, process, opening, answers[engine]])
         return got
 
@@ -363,6 +366,17 @@ def append(got):
         f.write(text.read())
         f.flush()
         os.fsync(f.fileno())
+
+
+def reads(got):
+    """What `bench` complains about when it runs iceblood beside DuckDB: too many bytes, or so few that a read bypassed the store."""
+    size = {r[4]: int(r[8]) for r in got if r[5] == "cold"}
+    ours, theirs = size.get("iceblood"), size.get("duckdb")
+    if not ours or not theirs:
+        return ""
+    if ours > theirs * a.read_limit / 100 + 1e6 or ours * 3 + 10e6 < theirs:
+        return f", iceblood read {ours / 1e6:.0f} MB, DuckDB {theirs / 1e6:.0f} MB"
+    return ""
 
 
 def run():
@@ -393,19 +407,25 @@ def run():
             cpu, dropped, begin = store_cpu(), overflows(), time.monotonic()
             say(f"{where} round {round_}: {len(left)} queries")
             for q in left:
-                hook("query", where, round_, q)
+                # A new order each time, so that no engine always follows the same one. Each has a process of its own, and
+                # the reference query that `bench` runs first is the same work before every engine.
                 asked = [e for e in engines if e not in failed[q]]
-                if not asked:
+                random.shuffle(asked)
+                got = []
+                for e in asked:
+                    hook("engine", where, round_, q, e)
+                    rows_of = measure(suite, sf, round_, q, e)
+                    if rows_of is None:
+                        sys.exit(STOPPED)
+                    got += rows_of
+                if not got:
                     continue
-                got = measure(suite, sf, round_, q, asked)
-                if got is None:
-                    sys.exit(STOPPED)
                 append(got)
                 cold = {r[4]: f"{int(r[6]) / 1e3:.0f}" for r in got if r[5] == "cold"}
                 warm = {e: f"{statistics.median(int(r[6]) for r in got if r[4] == e and r[5] == 'warm') / 1e3:.0f}"
                         for e in asked if any(r[4] == e and r[5] == "warm" for r in got)}
                 wrong = "".join(f", {r[4]} {r[11]}" for r in {r[4]: r for r in got}.values() if r[11] != "matches")
-                say(f"{where} round {round_} Q{q}: cold/warm ms " + ", ".join(f"{e} {cold.get(e, '-')}/{warm.get(e, '-')}" for e in asked) + wrong)
+                say(f"{where} round {round_} Q{q}: cold/warm ms " + ", ".join(f"{e} {cold.get(e, '-')}/{warm.get(e, '-')}" for e in asked) + wrong + reads(got))
             took = time.monotonic() - begin
             say(f"{where} round {round_} done in {took / 60:.1f} min; s3sim and nginx used {(store_cpu() - cpu) / took:.2f} cores on average; "
                 f"{overflows() - dropped} dropped connections")
@@ -421,7 +441,7 @@ def geomean(xs):
 def report():
     got = rows()
     for suite, sf in sets:
-        times = collections.defaultdict(list)
+        times, rounds_of = collections.defaultdict(list), collections.defaultdict(list)
         answers, sizes, rounds = {}, collections.defaultdict(list), set()
         for r in got:
             if (r["suite"], r["sf"]) != (suite, sf):
@@ -432,6 +452,7 @@ def report():
                 answers[q, e] = r["answer"]
             if r["kind"] in ("cold", "warm"):
                 times[q, e, r["kind"]].append(int(r["us"]))
+                rounds_of[q, e, r["kind"], r["round"]].append(int(r["us"]))
             if r["kind"] == "cold":
                 sizes[q, e].append((int(r["requests"]), int(r["bytes"])))
         if not rounds:
@@ -459,7 +480,12 @@ def report():
                     cells.append(text)
                 size = [statistics.median(x[i] for x in sizes[q, e]) for i in (1, 0) for q in qs]
                 print(f"| {NAMES.get(e, e)} | {cells[0]} | {cells[1]} | {sum(size[:len(qs)]) / 1e6:,.0f} | {sum(size[len(qs):]):,.0f} |")
-            print()
+            spread = {}
+            for e in pair:
+                per = {k: [geomean([statistics.median(rounds_of[q, e, k, n]) / 1e3 for q in qs]) for n in sorted(rounds) if all((q, e, k, n) in rounds_of for q in qs)]
+                       for k in ("cold", "warm")}
+                spread[e] = ", ".join(f"{k} " + " / ".join(f"{x:,.0f}" for x in v) + " ms" for k, v in per.items())
+            print("\nBy round: " + "; ".join(f"{NAMES.get(e, e)} {v}" for e, v in spread.items()) + "\n")
         head = " | ".join(f"{NAMES.get(e, e)} cold | warm" for e in engines)
         print(f"| Query | {head} | Answers |\n|---|{'---:|' * 2 * len(engines)}---|")
         for q in queries:
