@@ -247,7 +247,7 @@ def clients(d):
                 assert ask(q) != "", q
         assert files(other) == before
         # What is nested as deep as it may be needs less than the stack of whoever answers.
-        for part, inner in [("(X)", "1"), ("(case X when 1 then 2 else 3 end)", "1"), ("(1 between X and 2)", "1"), ("cast(X as int)", "1"), ("(select X)", "1"), ("[1][X]", "1"),
+        for part, inner in [("(X)", "1"), ("abs(X)", "1"), ("main.abs(X)", "1"), ("a.concat(X)", "1"), ("coalesce(1, X)", "1"), ("(X not null)", "1"), ("(1 is null + X)", "1"), ("(case X when 1 then 2 else 3 end)", "1"), ("(1 between X and 2)", "1"), ("cast(X as int)", "1"), ("(select X)", "1"), ("[1][X]", "1"),
                             ("interval (X) day", "1"), ("map {1: X}", "1"), ("substring(X from 1)", "'a'"), ("extract(day from X)", "1"), ("struct_pack(a := X)", "1"), ("array(select X)", "1"), ("exists(select X)", "1"), ("array[X]", "1"), ("columns(X)", "1"), ("(case when true then 1 else X end)", "1"),
                             ("(select 1 b from (select 1 a) p join X q on true)", "(select 1 b)"), ("(select 1 b union X)", "(select 1 b)")]:
             for n in [50, 66, 95, 125, 195, 300]:
