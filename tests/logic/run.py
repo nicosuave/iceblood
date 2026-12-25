@@ -61,6 +61,10 @@ MADE = re.compile(
 # Options that count for all connections.
 SHARED = re.compile(r"\s*set\s+(?:global\s+)?(immediate_transaction_mode|default_null_order)\b", re.I)
 WHOLE = re.compile(r"\s*(?:create|drop)\b", re.I)
+# Files that name DuckDB's first database, or attach others, run in a database of that name, unless they need a second connection
+# or start again, which only tables in a directory outlast.
+IN_MEMORY = re.compile(r"\battach\b.*':memory:'|\bmemory\.|'memory'|\b(?:use|detach)\s+memory\b", re.I)
+ON_DISK = re.compile(r"^(?:load|restart|concurrentloop|concurrentforeach|connection)\b|^(?:statement (?:ok|error|maybe)|query \w+(?: (?:nosort|rowsort|valuesort))?) \w", re.M)
 FILES = re.compile(r"'([^']*[/.][^']*)'")
 
 
@@ -116,7 +120,9 @@ class FileRun:
                 first = self.sessions.get("")
                 self.sessions[name] = first.another() if first else engines.DuckDB(folder, o.timeout)
             else:
-                self.sessions[name] = engines.Iceblood(o.binary, folder, o.memory, o.engine_workers, o.timeout)
+                text = self.path.read_text(encoding="utf-8", errors="replace")
+                in_memory = not self.sqlite and bool(IN_MEMORY.search(text)) and not ON_DISK.search(text)
+                self.sessions[name] = engines.Iceblood(o.binary, folder, o.memory, o.engine_workers, o.timeout, in_memory)
                 for sql in self.shared.values():
                     self.sessions[name].run(sql)
         return self.sessions[name]
