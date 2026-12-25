@@ -43,16 +43,16 @@ with sync_playwright() as pw:
         until('Done',3)
         check('the notebook runs, '+('with' if suspends else 'without')+' JSPI',not said('Failed') and not said('Broken') and not errors)
         last=said('Done')[-1]['table']; check('the last result stays with the engine',last['rows']>400000 and last['result']>0)
-        page.mouse.click(700,560); page.keyboard.press('Control+ArrowDown'); until('Rows',1)
+        page.mouse.click(430,560); page.keyboard.press('Control+ArrowDown'); until('Rows',1)
         check('its end is fetched',any(r['span']['row']>400000 for r in said('Rows')))
         page.mouse.click(688,800); page.wait_for_timeout(300); page.keyboard.type('select sum(a.range * b.range) from range(3000000) a, range(100000) b'); page.keyboard.press('Control+Enter'); page.wait_for_timeout(500)
         page.keyboard.press('Control+.'); until('Ready',2); check('a query is stopped, and another engine is there',len(said('Done'))==3 and not errors)
-        # The button at the left opens the sidebar.
-        page.set_viewport_size({'width':390,'height':800}); page.wait_for_timeout(800); page.mouse.move(200,790); page.wait_for_timeout(400); closed=page.screenshot()
+        # Without the title bar, whose button keeps a mark after a key. The button at the left opens the sidebar.
+        page.set_viewport_size({'width':390,'height':800}); page.wait_for_timeout(800); page.mouse.move(200,790); page.wait_for_timeout(400); body={'x':0,'y':50,'width':390,'height':700}; closed=page.screenshot(clip=body)
         for how in ('Escape','a click beside it'):
-            page.mouse.click(24,20); page.mouse.move(200,790); page.wait_for_timeout(500); check('the sidebar opens in a narrow window',page.screenshot()!=closed)
+            page.mouse.click(24,20); page.mouse.move(200,790); page.wait_for_timeout(500); check('the sidebar opens in a narrow window',page.screenshot(clip=body)!=closed)
             page.keyboard.press('Escape') if how=='Escape' else page.mouse.click(375,500)
-            page.mouse.move(200,790); page.wait_for_timeout(500); check('and closes by '+how,page.screenshot()==closed)
+            page.mouse.move(200,790); page.wait_for_timeout(500); check('and closes by '+how,page.screenshot(clip=body)==closed)
         page.close()
     b.close()
 print(bad,'bad'); sys.exit(bad>0)
