@@ -71,6 +71,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `quantile_digits.py BIN SEED N`: `quantile_cont`, `median` and `mad` over many equal values, by groups, over all rows and over windows, which must equal DuckDB's to the last bit.
 - `near_shares.py BIN SEED N`: `approx_quantile`, which is exact by group, against its definition written out in DuckDB.
 - `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.
+- `small_steps.py BIN SEED N`: chains of three to nine CTEs over at most 40 rows, with expressions of eight types, `NULL` constants, `TRY`, groupings, windows and joins at each step. Pipelines hand their registers on and must not see what the last one left there.
 - `recursion.py BIN SEED N`: recursive queries of up to 150 small steps, over numbers, texts, nulls, joins and aggregates.
 - `joined_totals.py BIN SEED N`: rows with totals over their whole partitions, below filters, joins, unions and more windows, against DuckDB. Says for how many the totals were joined to a second scan.
 
