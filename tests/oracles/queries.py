@@ -245,6 +245,8 @@ class Maker:
         elif self.chance(.5): a = Agg('bool', r.choice(['bool_and', 'bool_or']) + '({0})' + only, [self.gen.bool(scope, 1)])
         else:
             x = col('str')
+            # A text alone is refused as an order, as in DuckDB.
+            if not any(isinstance(y, Col) for y in walk(x)): return Agg('str', 'max({0})' + only, [x])
             a = Agg('str', "string_agg({0}, ',' order by {0})" + only, [x])
         return a
 
@@ -288,6 +290,8 @@ class Maker:
         """Makes `q` a UNION ALL of two or three groupings of its table, which one scan can serve."""
         r, scope, all = self.r, q.scope(), [q]
         for _ in range(r.choice([1, 1, 2])): all.append(copy.copy(q))
+        # Its CTEs, if any, are in scope for all of them.
+        for x in all[1:]: x.ctes = []
         for i, x in enumerate(all):
             # Mostly the same rows.
             if i and self.chance(.2): x.where = self.filter(x, 1)
