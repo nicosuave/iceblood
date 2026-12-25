@@ -101,6 +101,7 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 | `one_manifest`, `list_of_manifests`, `table_metadata` | Iceberg metadata |
 | `sql_text`, `sql_run` | Parser alone; statements run over a table |
 | `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
+| `mcp`, `edits`, `tokens` | MCP messages, edits of notebooks, access tokens |
 | `answers` | What a REST catalog and S3 send: cut, late, mislabeled or replaced answers. While the bytes themselves are right, a query gives the right rows or an error |
 | `copies` | Parquet, JSON and CSV files written to Parquet and to an Iceberg table, which must give back the same rows |
 | `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |

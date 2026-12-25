@@ -489,7 +489,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 |---|---|
 | `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmark harness and synthetic Iceberg dataset generators |
 | `apps/s3sim`, `pkg/s3sim` | Local simulated S3 server for repeatable benchmarking |
-| `apps/fuzz`, `apps/fuzz_codecs` | Coverage-guided fuzz targets for file formats, metadata, SQL and requests; for decompressors alone (see [Verification](verification.md#fuzzing)) |
+| `apps/fuzz`, `apps/fuzz_codecs`, `apps/fuzz_protocol` | Coverage-guided fuzz targets for file formats, metadata, SQL and requests; for decompressors alone; for MCP messages, notebook edits and access tokens (see [Verification](verification.md#fuzzing)) |
 
 <!-- the site ends here -->
 
