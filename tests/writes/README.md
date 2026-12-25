@@ -39,6 +39,9 @@
   long texts, joins, windows, thousands of partitions and changes of most rows, on 20 million rows. `--copies OUT` times `COPY` to
   files instead: Parquet with several codecs, orders and partitions, CSV and JSON. `--files DIR` counts the new files and their bytes.
   `speed_catalog.sh` starts the catalog and the store; for tables on a local disk use `rest_catalog.py` with a folder, and `--open`.
+- `change_requests.py LINEITEM_PARQUET NAME=ICEBLOOD..`: requests, bytes and time of `UPDATE`, `MERGE` and `DELETE` of several builds and
+  DuckDB on tables that both wrote, over a fast and a slow link. `--sizes` counts the GETs by length, from the simulator's log (`GET /_sim/log`).
+  Start `speed_catalog.sh` first.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.
