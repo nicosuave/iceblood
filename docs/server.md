@@ -146,7 +146,7 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 
 - **`--init`** (Docker's) adds an init process. As process 1, iceblood ignores `SIGTERM`, and stopping the container would take until the kill timeout.
 - **`--shm-size`** has to hold `--cache-memory`, which the engine processes [share](#caching) in `/dev/shm`, with a third more as headroom. Docker's default is 64 MB. Give it room for the memory that queries [lend the cache](#caching) as well: the shared pool uses up to three quarters of `/dev/shm`.
-- **Limits**: The defaults of `--workers` respect the container's CPU quota. Set `--total-memory` and `--cache-memory` explicitly if the container's memory limit is below the machine's.
+- **Limits**: The defaults of `--workers` respect the container's CPU quota. Set `--total-memory` and `--cache-memory` explicitly if the container's memory limit is below the machine's. Each process starts at most a quarter of the threads that the container's PID limit allows. Below a limit of about 1,000, fewer slow clients can be served at once.
 - **Health check**: `GET /v1/server`, with the token. It answers while all query slots are busy.
 
 ### Sizing
