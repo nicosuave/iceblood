@@ -1,7 +1,7 @@
 #!/bin/bash
 # all.sh [--no-check]: builds apps/web/js/iceblood.wasm from a copy of the working tree, then runs every check of it in
 # Chromium. Run it after larger changes to the engine: CI doesn't build the module. About 5 minutes on 4 cores.
-# PYTHON is a Python with tests/requirements.txt. Blood 0.0.22 has to be installed beside the pinned version.
+# PYTHON is a Python with tests/requirements.txt. The check of the npm package needs npm. Blood 0.0.22 has to be installed beside the pinned version.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../.." && pwd); python=${PYTHON:-python3}
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
@@ -18,10 +18,12 @@ out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 
 wasm=$repo/apps/web/js/iceblood.wasm; sets=$("$python" -c "import sys; sys.path.insert(0,'$here/../sql-compare'); import place; print(place.TESTS)")/wasm/queries
 for s in h1 ds1; do [ -n "$(ls "$sets/$s" 2>/dev/null)" ] || "$python" "$here/make.py" $s; done
+node "$repo/wasm/build.mjs" "$wasm" "$out/npm" > /dev/null
+"$python" "$here/package.py" "$out"/npm/*.tgz > "$out/package" 2>&1 & d=$!
 "$python" "$here/features.py" "$wasm" h1 > "$out/features" 2>&1 & a=$!
 "$python" "$here/run.py" "$wasm" h1 --check > "$out/h1" 2>&1 & b=$!
 "$python" "$here/run.py" "$wasm" ds1 --check --runs 1 > "$out/ds1" 2>&1 & c=$!
-bad=0; for p in $a $b $c; do wait $p || bad=1; done
-grep -hE '^BAD|DIFFERENT|FAILED|Error' "$out/features" "$out/h1" "$out/ds1" || true
-tail -qn1 "$out/features" "$out/h1" "$out/ds1"
+bad=0; for p in $a $b $c $d; do wait $p || bad=1; done
+grep -hE '^BAD|DIFFERENT|FAILED|Error' "$out/features" "$out/package" "$out/h1" "$out/ds1" || true
+tail -qn1 "$out/features" "$out/package" "$out/h1" "$out/ds1"
 exit $bad

@@ -2,6 +2,8 @@
 
 iceblood reads and writes standard Apache Iceberg tables (format versions 2 and 3), either through a REST catalog or in directory-backed `--folder` storage. Catalog-managed tables must be modified through their catalog. This page covers creating, loading, changing, and inspecting tables; [Table maintenance](maintenance.md) covers compaction, snapshot expiration, and the other `CALL` procedures.
 
+Tables of format version 1 can be read; changing them needs `ALTER TABLE t SET ('format-version' = '2')`. Metadata without a member that its version requires, encrypted tables, deletion vectors whose cardinality differs from the manifest's record count, and files whose nested columns have another shape than the schema's are errors, not empty or `NULL` results.
+
 | Task | Statement |
 |---|---|
 | Append rows | [`INSERT`](#loading-data), or `COPY table FROM 'files.parquet'` |
