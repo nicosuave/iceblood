@@ -1,6 +1,8 @@
-/// Group keys that others determine: `GROUP BY ip, ip - 1, ip - 2` has the groups of `ip`, and `GROUP BY 1, url` those of `url`. The
-/// others are computed for each group afterwards. ClickHouse does the same (`optimize_group_by_function_keys`). DuckDB groups by
-/// all of them, and only leaves out constants.
+/// Group key elimination backed by `OrderAndEquiv`:
+/// - drops keys computable from other keys (`GROUP BY k, k - 1, k - 2` -> group by `k`, compute in outer `Project`),
+/// - drops constant keys (`WHERE a = 5 GROUP BY a, b` -> group by `b`, project `5`, never turning a grouped agg ungrouped),
+/// - drops equivalent duplicate keys (`WHERE a = b GROUP BY a, b` -> group by `a`, project `a`),
+/// - drops functionally determined keys across projections/joins (`GROUP BY dim_pk, dim_name` -> group by `dim_pk` + `ANY_VALUE(dim_name)`).
 namespace engine
 
 /// Whether the statement groups by several keys. Asked before CTEs are inlined, when no plan is deep.
@@ -13,7 +15,7 @@ priv fn groups_by_several(p: Plan) -> bool {
     p.inputs().any(|i: Plan| -> bool { groups_by_several(i) })
 }
 
-/// `p` without such keys.
+/// `p` without determined, constant, or equivalent group keys.
 priv fn fewer_keys(p: Plan, columns: Vec<ColumnInfo>) -> Plan {
     let below: Vec<Plan> = p.inputs()
     if below.len() == 0 { return p.clone() }
@@ -29,36 +31,151 @@ priv fn fewer_keys(p: Plan, columns: Vec<ColumnInfo>) -> Plan {
             let (made, items): (AggInfo, Vec<(u64, exec.Ex)>) = without_determined(input, agg, columns, false) ?? { return out.clone() }
             .Filter { input: .Project { input: .Aggregate { input: only_read(input, made), agg: move made }, items: move items }, all: all.clone() }
         }
+        .Project { input: .Project { input: inner_in, items: inner }, items: outer } if inner_in is .Aggregate { .. } => {
+            let from: Vec<u64> = [id for (id, _) in inner]
+            let to: Vec<exec.Ex> = [e.clone() for (_, e) in inner]
+            if outer.all(|x: (u64, exec.Ex)| -> bool { !x.1.draws() }) && inner.all(|x: (u64, exec.Ex)| -> bool { x.1.op is .Col | .Const | .Null || col_uses(outer, x.0) <= 1 }) {
+                return .Project { input: inner_in.clone(), items: [(id, e.replace(from, to)) for (id, e) in outer] }
+            }
+            out.clone()
+        }
         _ => out.clone(),
     }
 }
 
-/// `agg` over `input` with the keys that others don't determine, and what its columns are then.
-/// Keys that can fail only go if `all` groups are looked at afterwards.
+/// Counts occurrences of column `target` across all expressions in `items`.
+priv fn col_uses(items: Vec<(u64, exec.Ex)>, target: u64) -> u64 {
+    let n: u64 = 0
+    for (_, e) in items { n += ex_col_uses(e, target) }
+    n
+}
+
+priv fn ex_col_uses(e: exec.Ex, target: u64) -> u64 {
+    if e.op == .Col { return if e.v.to_u64() == target { 1 } else { 0 } }
+    let n: u64 = 0
+    for a in e.args { n += ex_col_uses(a, target) }
+    n
+}
+
+/// Whether `AggKind.Any` can carry values of type `t` without changing semantics.
+priv fn any_agg_type(t: exec.Type) -> bool {
+    !(t is .Null | .Nested(_))
+}
+
+/// `agg` over `input` with only the minimal group keys, and the outer projection items that restore all columns.
+/// Keys whose expressions can fail only move out when `all` groups are inspected afterwards.
+/// Empty-input safeguard: never reduces a grouped aggregate (`keys.len() > 0`) to zero keys.
 priv fn without_determined(input: Plan, agg: AggInfo, columns: Vec<ColumnInfo>, all: bool) -> Option<(AggInfo, Vec<(u64, exec.Ex)>)> {
     if agg.keys.len() < 2 || agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
-    // Equal zeros, and a month and 30 days, are one key but not one value.
-    let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let oe: OrderAndEquiv = equiv_of(input, EquivContext { columns: columns.clone() })
+    let n: u64 = agg.keys.len()
     // `SELECT DISTINCT` computes its keys below.
     let meant: Vec<exec.Ex> = [if input is .Project { items, .. } && e.op == .Col { computed_as(items, e.v.to_u64()) ?? e.clone() } else { e.clone() } for (_, e) in agg.keys]
-    let kept: AggInfo = agg.clone()
-    kept.keys = []
-    for i in 0..agg.keys.len() {
-        let (id, e): (u64, exec.Ex) = (agg.keys[i].0, meant[i].clone())
-        if e.op == .Col && !(e.typ is .Double | .Interval | .Nested(_)) && !from.contains(e.v.to_u64()) {
-            from.push(e.v.to_u64())
-            to.push(exec.Ex.col(id, e.typ))
-            kept.keys.push(agg.keys[i].clone())
+    let raw_col: Vec<Option<u64>> = [if e.op == .Col { .Some(e.v.to_u64()) } else { .None } for (_, e) in agg.keys]
+    let is_const: Vec<bool> = [
+        meant[i].op is .Const | .Null || (raw_col[i] is .Some(c) && oe.is_const(c))
+        for i in 0..n
+    ]
+
+    // Step 1: Select non-constant column keys as candidate basis keys (deduplicated by equivalence class).
+    // Prefer keys whose `meant` is a plain `.Col` so expression-derived keys like `k - 1` drop cleanly.
+    let basis_idx: Vec<u64> = []
+    let basis_heads: Vec<u64> = []
+    for pass in 0..2u64 {
+        for i in 0..n {
+            if is_const[i] { continue }
+            let is_plain: bool = meant[i].op == .Col
+            if (pass == 0) != is_plain { continue }
+            let .Some(rc) = raw_col[i] else { continue }
+            let t: exec.Type = agg.keys[i].1.typ
+            if !exact_eq_type(t) { continue }
+            // Avoid keeping a computed expression if its plain source column is already in the basis.
+            if !is_plain && meant[i].within([meant[j].v.to_u64() for j in basis_idx if meant[j].op == .Col]) { continue }
+            let h: u64 = oe.head(rc)
+            if !basis_heads.contains(h) {
+                basis_idx.push(i)
+                basis_heads.push(h)
+            }
         }
     }
-    if from.len() == 0 { return .None }
-    let made: Vec<(u64, exec.Ex)> = []
-    for i in 0..agg.keys.len() {
-        let (id, e): (u64, exec.Ex) = (agg.keys[i].0, meant[i].clone())
-        if kept.keys.any(|k: (u64, exec.Ex)| -> bool { k.0 == id }) { continue }
-        if e.within(from) && !e.draws() && (all || !can_fail(e)) { made.push((id, e.replace(from, to))) } else { kept.keys.push(agg.keys[i].clone()) }
+    // Step 2: Prune functionally determined keys from the candidate basis (e.g. `GROUP BY dim_name, dim_pk` -> `dim_pk`).
+    // Never remove a key if doing so would leave zero non-constant keys (preserves empty-input 0-row semantics).
+    let bi: u64 = 0
+    while bi < basis_idx.len() && basis_idx.len() > 1 {
+        let idx: u64 = basis_idx[bi]
+        let .Some(cur_col) = raw_col[idx] else { bi += 1; continue }
+        let other_cols: Vec<u64> = []
+        for bj in 0..basis_idx.len() {
+            if bj == bi { continue }
+            if raw_col[basis_idx[bj]] is .Some(oc) { other_cols.push(oc) }
+        }
+        let can_reconstruct: bool = any_agg_type(columns[agg.keys[idx].0].typ) && (all || !can_fail(meant[idx]))
+        if can_reconstruct && oe.fd_determines(other_cols, cur_col) {
+            let next: Vec<u64> = [basis_idx[bj] for bj in 0..basis_idx.len() if bj != bi]
+            basis_idx = move next
+        } else {
+            bi += 1
+        }
     }
-    if made.len() == 0 { return .None }
+    // Empty-input safeguard: require at least one non-constant key in `basis_idx` (or non-constant expression key below).
+    let any_non_const: bool = is_const.any(|c: bool| -> bool { !c })
+    if !any_non_const || basis_idx.len() == 0 { return .None }
+
+    // Build `from`/`to` substitution map for expression-based key reconstruction (`GROUP BY k, k - 1, k - 2`).
+    let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let kept_raw_cols: Vec<u64> = []
+    let kept: AggInfo = agg.clone()
+    kept.keys = []
+    for i in basis_idx {
+        let (id, e): (u64, exec.Ex) = (agg.keys[i].0, meant[i].clone())
+        kept.keys.push(agg.keys[i].clone())
+        if raw_col[i] is .Some(rc) { kept_raw_cols.push(rc) }
+        if e.op == .Col && exact_eq_type(e.typ) && !from.contains(e.v.to_u64()) {
+            from.push(e.v.to_u64())
+            to.push(exec.Ex.col(id, e.typ))
+        }
+    }
+
+    // Step 3: Reconstruct every non-basis key via outer expression, constant literal, equal kept key, or `ANY_VALUE`.
+    let made: Vec<(u64, exec.Ex)> = []
+    let moved_to_agg: u64 = 0
+    for i in 0..n {
+        if basis_idx.contains(i) { continue }
+        let (id, e): (u64, exec.Ex) = (agg.keys[i].0, meant[i].clone())
+        // 3a. Computable directly from kept plain columns (also covers literal constants `1`, `'x'`, etc.).
+        if e.within(from) && !e.draws() && (all || !can_fail(e)) {
+            made.push((id, e.replace(from, to)))
+            continue
+        }
+        // 3b. Uniform constant column with exact known literal (e.g. `WHERE a = 5 GROUP BY a, b`).
+        if raw_col[i] is .Some(rc) && oe.const_expr_of(rc) is .Some(lit) && lit.typ == columns[id].typ && (all || !can_fail(e)) {
+            made.push((id, move lit))
+            continue
+        }
+        // 3c. Column equivalent to a kept basis key (e.g. `WHERE a = b GROUP BY a, b`).
+        if raw_col[i] is .Some(rc) && (all || !can_fail(e)) {
+            let eq_kid: Option<u64> = .None
+            for bi_idx in basis_idx {
+                if raw_col[bi_idx] is .Some(krc) && oe.are_equal(rc, krc) && columns[agg.keys[bi_idx].0].typ == columns[id].typ {
+                    eq_kid = .Some(agg.keys[bi_idx].0)
+                    break
+                }
+            }
+            if eq_kid is .Some(kid) {
+                made.push((id, exec.Ex.col(kid, columns[id].typ)))
+                continue
+            }
+        }
+        // 3d. Constant without literal OR functionally determined by kept keys (e.g. PK-FK `GROUP BY dim_pk, dim_name`).
+        if raw_col[i] is .Some(rc) && (oe.is_const(rc) || oe.fd_determines(kept_raw_cols, rc)) && any_agg_type(columns[id].typ) && (all || !can_fail(e)) {
+            kept.aggs.push(exec.Agg { id: id, kind: .Any, arg: [agg.keys[i].1.clone()] })
+            moved_to_agg += 1
+            continue
+        }
+        // Otherwise keep as an ordinary group key.
+        kept.keys.push(agg.keys[i].clone())
+    }
+    if made.len() == 0 && moved_to_agg == 0 { return .None }
     let items: Vec<(u64, exec.Ex)> = [(id, computed_as(made, id) ?? exec.Ex.col(id, columns[id].typ)) for (id, _) in agg.keys]
     for a in agg.aggs { items.push((a.id, exec.Ex.col(a.id, columns[a.id].typ))) }
     .Some((move kept, move items))

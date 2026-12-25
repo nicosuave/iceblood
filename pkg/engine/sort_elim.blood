@@ -36,35 +36,99 @@ priv fn sort_elim(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: Op
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if !r.opt.takes(.SortElim) || keys.len() == 0 { return .None }
-    let .Some(.Scan { table, .. }) = lone_scan(input) else { return .None }
-    if r.stats[table].partly || r.tables[table].held.len() > 0 { return .None }
     let ids: Vec<u64> = input.outputs()
     // Keep nested output columns on the standard path (avoids `Prog.keeps` interaction).
     for id in ids { if r.columns[id].typ is .Nested(_) { return .None } }
+    // Path 0: `Window` or inner `Sort` (possibly wrapped by `Filter`/`Project`) proven ordered by `OrderAndEquiv`.
+    if !can_stream_scan(input) {
+        return sort_elim_non_scan(mut r, input, ids, keys, limit, offset, pool)?
+    }
+    // Avoid eagerly lowering multi-table regions when LIMIT is set (joins aren't `only_ranged`)
+    // or when no large scan table can possibly declare a sort order.
+    let single_scan: bool = lone_scan(input) is .Some(_)
+    if !single_scan && (limit is .Some(_) || !region_may_be_sorted(r, input)) { return .None }
+    if single_scan {
+        let .Some(.Scan { table: st, .. }) = lone_scan(input) else { return .None }
+        if r.stats[st].partly || r.tables[st].held.len() > 0 { return .None }
+    }
     let p: Pipe = lower(mut r, input, [], pool)?
+    let eliminated: Option<u64> = try_sort_elim_pipe(mut r, input, p, ids, keys, limit, offset, pool)?
+    if eliminated is .Some(t) { return .Some(t) }
+    // For multi-table regions, avoid re-lowering the already-built region on fallback.
+    if !single_scan {
+        let t: u64 = store(mut r, p, ids, pool, .None, .None, .Some(keys[0].clone()))?
+        r.ctx.write_nests(t)?
+        let begin: Since = begun(r, "sort by ${std.text.join(["#${k.id}" for k in keys], ", ")}", pool)
+        let sorted: u64 = exec.sort(mut r.ctx, t, keys, limit, offset)?
+        noted(mut r, "sort by ${std.text.join(["#${k.id}" for k in keys], ", ")}", begin, r.ctx.rows(sorted), [], pool)
+        return .Some(sorted)
+    }
+    .None
+}
+
+/// Attempts exact sort elimination on an already-lowered scan pipeline `p`.
+priv fn try_sort_elim_pipe(
+    mut r: Runner, input: Plan, p: Pipe, ids: Vec<u64>, keys: Vec<exec.SortKey>,
+    limit: Option<u64>, offset: u64, pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let .Scan(d) = p.source else { return .None }
-    if d.spec.only is .Some(_) { return .None }
+    let table: u64 = d.table
+    if r.stats[table].partly || r.tables[table].held.len() > 0 || d.spec.only is .Some(_) { return .None }
     for s in p.steps {
-        if !(s is .Filter { .. } | .Compute { .. }) { return .None }
+        match s {
+            .Filter { .. } | .Compute { .. } => {}
+            // DF #25053: only probe-order-preserving in-memory joins without right/full missed-row branches.
+            .Join { join } if join.kind is .Inner | .Left | .Semi | .Anti | .Mark && join.notes is .None && !r.ctx.on_disk(join.build) => {}
+            _ => { return .None }
+        }
     }
     let t: view tabular.Table = r.tables[table].table
-    // Resolve every sort key through optional Compute aliases back to a plain scan column.
+    // Build unified `OrderAndEquiv` across the logical plan and lowered pipeline steps.
+    let pipe_oe: OrderAndEquiv = pipe_equiv_of(input, p, d, r)
+    // Reduce and trace requested sort keys via constants, equivalences, FDs, and monotonic expressions.
+    let scan_keys: Vec<exec.SortKey> = []
+    let verify_keys: Vec<exec.SortKey> = []
     let key_cols: Vec<u64> = []
     let key_fields: Vec<tabular.Field> = []
     let key_specs: Vec<scan.Column> = []
+    let pinned: Vec<u64> = []
+    let non_strict_seen: bool = false
+    let transformed: bool = false
     for k in keys {
-        let .Some(src_id) = trace_col_in_pipe(p, k.id) else { return .None }
-        let .Some(ci) = scan_col_for(d, src_id) else { return .None }
+        if pipe_oe.is_const(k.id) {
+            transformed = true
+            continue
+        }
+        if pipe_oe.fd_determines(pinned, k.id) {
+            transformed = true
+            continue
+        }
+        // Any non-redundant key after a non-strict monotonic key (e.g. `date_trunc`) cannot be guaranteed.
+        if non_strict_seen { return .None }
+        let .Some((ci, mono)) = trace_key_to_scan(p, d, pipe_oe, k.id) else { return .None }
+        if mono == .None { return .None }
         let sc: scan.Column = d.spec.columns[ci].clone()
         if sc.wide || d.spec.is_made(ci) || sc.nested.len() > 0 { return .None }
         let .Some(fi) = field_index_by_id(t, sc.field_id) else { return .None }
         let f: tabular.Field = t.fields[fi].clone()
         if !sortable_field_type(f.typ) { return .None }
+        let flip: bool = mono is .NonIncreasing | .StrictDecreasing
+        let strict_m: bool = mono is .StrictIncreasing | .StrictDecreasing
+        if flip || !strict_m || d.ids[ci] != k.id { transformed = true }
+        if !strict_m { non_strict_seen = true }
+        // In-place monotonic transform flips `descending` for decreasing ops and preserves `nulls_first`!
+        scan_keys.push(exec.SortKey { id: d.ids[ci], descending: if flip { !k.descending } else { k.descending }, nulls_first: k.nulls_first })
+        verify_keys.push(k.clone())
         key_cols.push(ci)
         key_fields.push(f.clone())
         let kc: scan.Column = move sc
         kc.aliases = t.aliases_of(f.id)
         key_specs.push(move kc)
+        pinned.push(k.id)
+    }
+    // All sort keys proven constant: any file order satisfies the sort!
+    if scan_keys.len() == 0 {
+        return run_constant_order(mut r, p, d, table, ids, keys, limit, offset, pool)?
     }
     if limit is .Some(_) && !only_ranged(p, d, key_cols[0]) { return .None }
     let f0: view tabular.Field = key_fields[0]
@@ -120,34 +184,34 @@ priv fn sort_elim(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: Op
     for i in 0..files.len() {
         let e: view tabular.Entry = files[i]
         let info_opt: Option<scan.FileSortInfo> = if need_footers { .Some(infos[i].clone()) } else { .None }
-        let .Some(rev) = check_file_sort_order(t, e, info_opt, keys, key_fields) else { return .None }
+        let .Some(rev) = check_file_sort_order(t, e, info_opt, scan_keys, key_fields) else { return .None }
         if want_reverse is .Some(prev_rev) {
             if prev_rev != rev { return .None }
         } else {
             want_reverse = .Some(rev)
         }
-        let .Some(sp) = file_bound_span(i, e, info_opt, f0, is_bytes, is_float, keys[0].descending, keys[0].nulls_first, rev, keys.len() > 1) else { return .None }
+        let .Some(sp) = file_bound_span(i, e, info_opt, f0, is_bytes, is_float, scan_keys[0].descending, scan_keys[0].nulls_first, rev, scan_keys.len() > 1) else { return .None }
         spans.push(move sp)
     }
     let reverse: bool = want_reverse ?? false
     // Sort files into exact output order and verify pairwise non-overlapping bounds + null placement.
-    let .Some(order_idx) = order_and_check_bounds(spans, keys[0].descending, keys[0].nulls_first, is_bytes, keys.len() > 1) else { return .None }
+    let .Some(order_idx) = order_and_check_bounds(spans, scan_keys[0].descending, scan_keys[0].nulls_first, is_bytes, scan_keys.len() > 1) else { return .None }
     let ordered_files: Vec<tabular.Entry> = [files[i].clone() for i in order_idx]
     let ordered_infos: Vec<scan.FileSortInfo> = if need_footers { [infos[i].clone() for i in order_idx] } else { [] }
     let seen_count: u64 = r.stats[table].files.len()
     // Ensure output columns needed by runtime verification are included on the scan side when needed.
     if limit is .None {
-        return run_ordered_full(mut r, p, d, table, t, ordered_files, seen_count, ids, keys, reverse, offset, pool)?
+        return run_ordered_full(mut r, p, d, table, t, ordered_files, seen_count, ids, verify_keys, keys, reverse, offset, pool)?
     }
     let lim: u64 = limit ?? 0
-    run_ordered_limit(mut r, p, d, table, t, ordered_files, ordered_infos, key_cols[0], key_fields, key_specs, seen_count, ids, keys, reverse, lim, offset, is_bytes, is_float, pool)?
+    run_ordered_limit(mut r, p, d, table, t, ordered_files, ordered_infos, key_cols[0], key_fields, key_specs, seen_count, ids, verify_keys, scan_keys, !transformed, reverse, lim, offset, is_bytes, is_float, pool)?
 }
 
 /// Path A: full `ORDER BY` (no LIMIT) — single parallel scan over all ordered files with bounded prefetch,
 /// per-RG rank assembly (reversed for `DESC`), and $O(N)$ runtime verification (in-place fallback on mismatch).
 priv fn run_ordered_full(
     mut r: Runner, p: Pipe, d: ScanDraft, table: u64, t: tabular.Table, ordered_files: Vec<tabular.Entry>,
-    seen_count: u64, ids: Vec<u64>, keys: Vec<exec.SortKey>, reverse: bool, offset: u64, pool: objstore.Pool,
+    seen_count: u64, ids: Vec<u64>, verify_keys: Vec<exec.SortKey>, fallback_keys: Vec<exec.SortKey>, reverse: bool, offset: u64, pool: objstore.Pool,
 ) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let from: Since = begun(r, "ordered scan ${r.table_name(d)}", pool)
     let rel: scan.Relation = .Listed { table: t.clone(), files: ordered_files.clone(), seen: seen_count }
@@ -156,13 +220,13 @@ priv fn run_ordered_full(
         source: source_of(r, own, 0.0, .Some(move rel)),
         steps: own.steps.clone(),
         finish: .Collect { ids: ids.clone() },
-        ordered: .Some(exec.OrderedEmit { keys: keys.clone(), reverse: reverse, limit: .None, offset: offset, complete: true }),
+        ordered: .Some(exec.OrderedEmit { keys: verify_keys.clone(), reverse: reverse, limit: .None, offset: offset, complete: true }),
     }
     let ran: exec.Ran = exec.run(mut r.ctx, mut whole, pool, r.opt)?
     r.fetched([table])
     if r.ctx.ordered_failed {
         r.ctx.ordered_failed = false
-        let sorted: u64 = exec.sort(mut r.ctx, ran.table, keys, .None, offset)?
+        let sorted: u64 = exec.sort(mut r.ctx, ran.table, fallback_keys, .None, offset)?
         noted(mut r, "ordered scan ${r.table_name(d)} (spilled, sorted)", from, r.ctx.rows(sorted), [(0, ran.stats)], pool)
         told(mut r, d, ran.stats, p.steps.len(), ", ${r.ctx.rows(sorted)} out")
         return .Some(sorted)
@@ -188,12 +252,12 @@ priv fn only_ranged(p: Pipe, d: ScanDraft, key: u64) -> bool {
 priv fn run_ordered_limit(
     mut r: Runner, p: Pipe, d: ScanDraft, table: u64, t: tabular.Table, ordered_files: Vec<tabular.Entry>,
     ordered_infos: Vec<scan.FileSortInfo>, key0_col: u64, key_fields: Vec<tabular.Field>, key_specs: Vec<scan.Column>,
-    seen_count: u64, ids: Vec<u64>, keys: Vec<exec.SortKey>, reverse: bool, lim: u64, offset: u64,
-    is_bytes: bool, is_float: bool, pool: objstore.Pool,
+    seen_count: u64, ids: Vec<u64>, keys: Vec<exec.SortKey>, scan_keys: Vec<exec.SortKey>, allow_trim: bool,
+    reverse: bool, lim: u64, offset: u64, is_bytes: bool, is_float: bool, pool: objstore.Pool,
 ) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let from: Since = begun(r, "ordered limit scan ${r.table_name(d)}", pool)
     let want: u64 = std.u64.saturating_add(lim, offset)
-    let can_trim: bool = !is_bytes && !is_float
+    let can_trim: bool = allow_trim && !is_bytes && !is_float
     // Include sort keys in per-chunk collection so inter-chunk boundaries can be verified in O(k).
     let collect_ids: Vec<u64> = ids.clone()
     for k in keys { if !collect_ids.contains(k.id) { collect_ids.push(k.id) } }
@@ -205,7 +269,7 @@ priv fn run_ordered_limit(
     let chunks: Vec<u64> = []
     let gathered: u64 = 0
     let total_stats = scan.ScanStats {}
-    let strict: bool = keys.len() > 1
+    let strict: bool = scan_keys.len() > 1
     let fi: u64 = 0
     while fi < ordered_files.len() && gathered < want {
         let e: view tabular.Entry = ordered_files[fi]
@@ -236,7 +300,7 @@ priv fn run_ordered_limit(
                 }
             }
             if info is .Some(inf) && inf.groups.len() > 1 {
-                rg_order = verified_rg_order(inf, keys[0].descending, keys[0].nulls_first, reverse, is_bytes, is_float, strict)
+                rg_order = verified_rg_order(inf, scan_keys[0].descending, scan_keys[0].nulls_first, reverse, is_bytes, is_float, strict)
                 if rg_order is .Some(all) { rg_order = .Some([g for g in all if may_pass(inf.groups[g], d.spec.ranges)]) }
             }
         }
@@ -246,7 +310,7 @@ priv fn run_ordered_limit(
                 let g: u64 = rgs[gi]
                 let step_ahead: Vec<scan.Coming> = if gi == 0 { ahead.clone() } else { [] }
                 let trim: Option<scan.EmitTrim> = if can_trim {
-                    .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: keys[0].descending, nulls_first: keys[0].nulls_first, strict: strict })
+                    .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: scan_keys[0].descending, nulls_first: scan_keys[0].nulls_first, strict: strict })
                 } else { .None }
                 let ran: exec.Ran = run_ordered_chunk(mut r, p, t, e, seen_count, collect_ids, keys, reverse, .Some((g, g + 1)), trim, step_ahead, pool)?
                 total_stats.add(ran.stats)
@@ -263,7 +327,7 @@ priv fn run_ordered_limit(
             }
         } else {
             let trim: Option<scan.EmitTrim> = if can_trim {
-                .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: keys[0].descending, nulls_first: keys[0].nulls_first, strict: strict })
+                .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: scan_keys[0].descending, nulls_first: scan_keys[0].nulls_first, strict: strict })
             } else { .None }
             let ran: exec.Ran = run_ordered_chunk(mut r, p, t, e, seen_count, collect_ids, keys, reverse, .None, trim, ahead, pool)?
             total_stats.add(ran.stats)
@@ -321,24 +385,262 @@ priv fn run_ordered_chunk(
     exec.run(mut r.ctx, mut pipe, pool, r.opt)?
 }
 
-// ---- Verification Helpers ----
+/// Path C: all requested sort keys are proven constant; run pipeline directly with runtime verification.
+priv fn run_constant_order(
+    mut r: Runner, p: Pipe, d: ScanDraft, table: u64, ids: Vec<u64>, keys: Vec<exec.SortKey>,
+    limit: Option<u64>, offset: u64, pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let from: Since = begun(r, "ordered scan ${r.table_name(d)}", pool)
+    let own: Pipe = p.clone()
+    let whole = exec.Pipeline {
+        source: source_of(r, own, 0.0, .None),
+        steps: own.steps.clone(),
+        finish: .Collect { ids: ids.clone() },
+        ordered: .Some(exec.OrderedEmit { keys: keys.clone(), reverse: false, limit: limit, offset: offset, complete: true }),
+    }
+    let ran: exec.Ran = exec.run(mut r.ctx, mut whole, pool, r.opt)?
+    r.fetched([table])
+    if r.ctx.ordered_failed {
+        r.ctx.ordered_failed = false
+        let sorted: u64 = exec.sort(mut r.ctx, ran.table, keys, limit, offset)?
+        noted(mut r, "ordered scan ${r.table_name(d)} (spilled, sorted)", from, r.ctx.rows(sorted), [(0, ran.stats)], pool)
+        return .Some(sorted)
+    }
+    let rows: u64 = r.ctx.rows(ran.table)
+    noted(mut r, "ordered scan ${r.table_name(d)}", from, rows, [(0, ran.stats)], pool)
+    told(mut r, d, ran.stats, p.steps.len(), ", $rows out (sort-elim)")
+    .Some(ran.table)
+}
 
-/// Walks `Pipe.steps` backwards to find the scan column ID for `col_id`, rejecting any computed expression.
-priv fn trace_col_in_pipe(p: Pipe, col_id: u64) -> Option<u64> {
+/// Path 0: eliminates `Sort` above `Window` (over a sorted scan or inner `Sort`) or above an inner `Sort`
+/// wrapped in `Filter`/`Project` whenever `OrderAndEquiv.satisfies_order` proves the output is already ordered.
+priv fn sort_elim_non_scan(
+    mut r: Runner, input: Plan, ids: Vec<u64>, keys: Vec<exec.SortKey>,
+    limit: Option<u64>, offset: u64, pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let ctx = EquivContext { columns: r.columns.clone(), tables: r.tables.clone(), shared: r.shared.clone() }
+    let req: Vec<SortKey> = sort_keys_from_exec(keys)
+    // 0A. Check `Filter`/`Project` over `Window { input: below, calls }`.
+    let (wrappers, base) = peel_filter_project(input)
+    if base is .Window { input: below, calls } {
+        // Determine candidate ordering on `below` that could satisfy the outer `keys` through `Window` + `wrappers`.
+        let cand_keys: Vec<exec.SortKey> = []
+        if calls.len() > 0 && calls[0].order.len() > 0 {
+            cand_keys = calls[0].order.clone()
+        } else {
+            let below_outs: Vec<u64> = below.outputs()
+            let all_in_below: bool = keys.all(|k: exec.SortKey| -> bool { below_outs.contains(k.id) })
+            if all_in_below { cand_keys = keys.clone() }
+        }
+        if cand_keys.len() > 0 {
+            let hyp_oe: OrderAndEquiv = equiv_of(below, ctx)
+            hyp_oe.add_ordering(LexOrder { keys: sort_keys_from_exec(cand_keys) })
+            let win_oe: OrderAndEquiv = window_order_and_equiv(hyp_oe, calls, r.columns)
+            let out_oe: OrderAndEquiv = apply_wrappers_equiv(win_oe, wrappers, r.columns)
+            if out_oe.satisfies_order(req) {
+                let child_t: Option<u64> = if equiv_of(below, ctx).satisfies_order(sort_keys_from_exec(cand_keys)) {
+                    let bp: Pipe = lower(mut r, below, [], pool)?
+                    .Some(store(mut r, bp, below.outputs(), pool)?)
+                } else {
+                    sort_elim(mut r, below, cand_keys, .None, 0, pool)?
+                }
+                if child_t is .Some(t_below) && !r.ctx.on_disk(t_below) {
+                    let begin: Since = begun(r, "window, ${calls.len()} calls (ordered)", pool)
+                    let t_win: u64 = exec.window(mut r.ctx, t_below, calls)?
+                    noted(mut r, "window, ${calls.len()} calls (ordered)", begin, r.ctx.rows(t_win), [], pool)
+                    return run_ordered_over_table(mut r, t_win, wrappers, ids, keys, limit, offset, pool)?
+                }
+            }
+        }
+        return .None
+    }
+    // 0B. Check `Filter`/`Project` over an inner `Sort` (or 1-row constant plan) already satisfying `req`.
+    if base is .Sort { .. } | .One | .Rows { .. } {
+        let oe: OrderAndEquiv = equiv_of(input, ctx)
+        if oe.satisfies_order(req) {
+            let bp: Pipe = lower(mut r, base, [], pool)?
+            let t_base: u64 = store(mut r, bp, base.outputs(), pool)?
+            if !r.ctx.on_disk(t_base) {
+                return run_ordered_over_table(mut r, t_base, wrappers, ids, keys, limit, offset, pool)?
+            }
+        }
+    }
+    .None
+}
+
+/// Applies peeled `Filter`/`Project` wrappers over an already-ordered in-memory table `table`
+/// with $O(N)$ runtime verification via `OrderedEmit`.
+priv fn run_ordered_over_table(
+    mut r: Runner, table: u64, wrappers: Vec<Plan>, ids: Vec<u64>, keys: Vec<exec.SortKey>,
+    limit: Option<u64>, offset: u64, pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let steps: Vec<exec.Step> = []
+    let i: u64 = wrappers.len()
+    while i > 0 {
+        i -= 1
+        match wrappers[i] {
+            .Filter { all, .. } => { if all.len() > 0 { steps.push(.Filter { all: all.clone() }) } }
+            .Project { items, .. } => {
+                let new: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if e.op != .Col || e.v.to_u64() != id]
+                if new.len() > 0 { steps.push(.Compute { items: move new }) }
+            }
+            _ => { return .None }
+        }
+    }
+    let whole = exec.Pipeline {
+        source: .Table { table: table },
+        steps: move steps,
+        finish: .Collect { ids: ids.clone() },
+        ordered: .Some(exec.OrderedEmit { keys: keys.clone(), reverse: false, limit: limit, offset: offset, complete: true }),
+    }
+    let ran: exec.Ran = exec.run(mut r.ctx, mut whole, pool, r.opt)?
+    if r.ctx.ordered_failed {
+        r.ctx.ordered_failed = false
+        return .Some(exec.sort(mut r.ctx, ran.table, keys, limit, offset)?)
+    }
+    let rows: u64 = r.ctx.rows(ran.table)
+    r.trace.push("ordered table, $rows out (sort-elim)")
+    .Some(ran.table)
+}
+
+priv fn peel_filter_project(p: Plan) -> (Vec<Plan>, Plan) {
+    let wrappers: Vec<Plan> = []
+    let cur: Plan = p.clone()
+    loop {
+        match cur {
+            .Filter { input, .. } | .Project { input, .. } => {
+                wrappers.push(cur.clone())
+                cur = input.clone()
+            }
+            _ => { break }
+        }
+    }
+    (move wrappers, move cur)
+}
+
+priv fn apply_wrappers_equiv(base_oe: OrderAndEquiv, wrappers: Vec<Plan>, columns: Vec<ColumnInfo>) -> OrderAndEquiv {
+    let cur: OrderAndEquiv = base_oe.clone()
+    let i: u64 = wrappers.len()
+    while i > 0 {
+        i -= 1
+        match wrappers[i] {
+            .Filter { all, .. } => { apply_filter_preds(mut cur, all, columns) }
+            .Project { items, .. } => { cur = project_order_and_equiv(cur, items, columns) }
+            _ => {}
+        }
+    }
+    cur
+}
+
+// ---- OrderAndEquiv Scan-Pipeline Helpers ----
+
+/// Whether `p` can lower to a scan-driven pipeline (allowing `Filter`, `Project`, and `Region` joins).
+priv fn can_stream_scan(p: Plan) -> bool {
+    match p {
+        .Scan { .. } => true,
+        .Filter { input, .. } | .Project { input, .. } => can_stream_scan(input),
+        .Region { inner } => inner.parts.any(|q: Plan| -> bool { can_stream_scan(q) }),
+        _ => false,
+    }
+}
+
+/// Fast pre-check before lowering a multi-table `Region`: at least one large (`>= SMALL`) scan table
+/// must be eligible for sort metadata (smaller inputs are eagerly materialized by `next_early`).
+priv fn region_may_be_sorted(r: Runner, p: Plan) -> bool {
+    match p {
+        .Scan { table, .. } => {
+            if r.stats[table].partly || r.tables[table].held.len() > 0 || r.stats[table].rows < SMALL { return false }
+            let files: view Vec<tabular.Entry> = r.stats[table].files
+            if files.len() == 0 { return false }
+            if r.tables[table].table.sort_orders.len() > 0 { return true }
+            files.len() <= SORT_ELIM_MAX_FOOTERS && files.all(|e: tabular.Entry| -> bool { e.format == "parquet" })
+        }
+        .Filter { input, .. } | .Project { input, .. } => region_may_be_sorted(r, input),
+        .Region { inner } => inner.parts.any(|q: Plan| -> bool { region_may_be_sorted(r, q) }),
+        _ => false,
+    }
+}
+
+/// Combines logical `equiv_of(input)` with lowered `Pipe.steps` equivalences, constants, and FDs.
+priv fn pipe_equiv_of(input: Plan, p: Pipe, d: ScanDraft, r: Runner) -> OrderAndEquiv {
+    let ctx = EquivContext { columns: r.columns.clone(), tables: r.tables.clone(), shared: r.shared.clone() }
+    let oe: OrderAndEquiv = equiv_of(input, ctx)
+    // Enrich with scan-level non-nulls, filter predicates, and lowered join/compute equalities.
+    let t: view tabular.Table = r.tables[d.table].table
+    for i in 0..d.ids.len() {
+        if field_index_by_id(t, d.spec.columns[i].field_id) is .Some(fi) && t.fields[fi].required {
+            oe.add_non_null(d.ids[i])
+        }
+    }
+    for s in p.steps {
+        match s {
+            .Filter { all } => { apply_filter_preds(mut oe, all, r.columns) }
+            .Compute { items } => {
+                for (id, e) in items {
+                    if e.op == .Col { oe.add_equal(id, e.v.to_u64()) }
+                    else if e.op is .Const | .Null { oe.add_const(id, .Some(e.clone())) }
+                }
+            }
+            .Join { join } if join.kind == .Inner => {
+                for j in 0..join.built.len() {
+                    if j < join.probe.len() && join.probe[j].op == .Col {
+                        let pc: u64 = join.probe[j].v.to_u64()
+                        let bc: u64 = join.built[j]
+                        if exact_eq_type(join.probe[j].typ) { oe.add_equal(pc, bc) }
+                    }
+                }
+                apply_filter_preds(mut oe, join.residual, r.columns)
+            }
+            _ => {}
+        }
+    }
+    oe
+}
+
+/// Walks `Pipe.steps` backwards (using `pipe_oe.classes` and `expr_monotonicity`) to resolve `col_id`
+/// to `(scan_col_idx, Monotonicity)` on scan `d`.
+priv fn trace_key_to_scan(p: Pipe, d: ScanDraft, pipe_oe: OrderAndEquiv, col_id: u64) -> Option<(u64, Monotonicity)> {
+    // Direct scan column or equivalent scan column already in `d` (e.g. `dim.k` equated to `fact.k` via inner join).
+    for c in pipe_oe.class_of(col_id) {
+        if scan_col_for(d, c) is .Some(ci) { return .Some((ci, .StrictIncreasing)) }
+    }
     let cur: u64 = col_id
+    let mono: Monotonicity = .StrictIncreasing
     let i: u64 = p.steps.len()
     while i > 0 {
         i -= 1
-        let .Compute { items } = p.steps[i] else { continue }
-        for (to, e) in items {
-            if to != cur { continue }
-            if e.op != .Col { return .None }
-            cur = e.v.to_u64()
-            break
+        match p.steps[i] {
+            .Compute { items } => {
+                for (to, e) in items {
+                    if to != cur { continue }
+                    let (src, step_m) = expr_monotonicity(e, pipe_oe)?
+                    mono = compose_mono(step_m, mono)
+                    if mono == .None { return .None }
+                    cur = src
+                    break
+                }
+            }
+            .Join { join } if join.kind == .Inner => {
+                for j in 0..join.built.len() {
+                    if join.built[j] == cur && j < join.probe.len() {
+                        let (src, step_m) = expr_monotonicity(join.probe[j], pipe_oe)?
+                        mono = compose_mono(step_m, mono)
+                        if mono == .None { return .None }
+                        cur = src
+                        break
+                    }
+                }
+            }
+            _ => {}
+        }
+        for c in pipe_oe.class_of(cur) {
+            if scan_col_for(d, c) is .Some(ci) { return .Some((ci, mono)) }
         }
     }
-    .Some(cur)
+    if scan_col_for(d, cur) is .Some(ci) { .Some((ci, mono)) } else { .None }
 }
+
+// ---- Verification Helpers ----
 
 priv fn scan_col_for(d: ScanDraft, id: u64) -> Option<u64> {
     for i in 0..d.ids.len() { if d.ids[i] == id { return .Some(i) } }

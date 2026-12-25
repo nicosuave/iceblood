@@ -1,0 +1,1450 @@
+/// Unified single-node `OrderAndEquiv` algebra with integrated functional dependencies.
+///
+/// Represents per-plan column equivalence classes, uniform constants, canonical lexicographic
+/// orderings (with explicit `nulls_first`), clustering modes, and functional dependencies
+/// (including structural unique/candidate keys) in one struct, avoiding logical/physical splits.
+namespace engine
+
+/// Explicit sort key carrying column ID, sort direction, and NULL placement.
+@derive(Copy, Eq, Show)
+pub struct SortKey {
+    pub col: u64,
+    pub desc: bool,
+    pub nulls_first: bool,
+}
+
+/// Lexicographic ordering: `keys[0]` is primary, subsequent keys break ties.
+@derive(Eq, Show)
+pub struct LexOrder {
+    pub keys: Vec<SortKey>,
+}
+
+/// Clustering property of rows emitted by a plan node.
+@derive(Eq, Show)
+pub enum ClusterMode {
+    None
+    Partial(Vec<u64>)
+    Full
+}
+
+/// Functional dependency `from -> to`: equal `from` values imply equal `to` values.
+/// When `unique` is true, `from` is a candidate key (no two rows agree on `from`, so
+/// `from` functionally determines every column of the relation).
+@derive(Eq, Show)
+pub struct FuncDep {
+    pub from: Vec<u64>,
+    pub to: Vec<u64>,
+    pub unique: bool = false,
+}
+
+/// Aggregation execution mode (enforces DF #26818: partial aggregation never claims uniqueness).
+@derive(Copy, Eq, Show)
+pub enum AggMode {
+    Final
+    Partial
+}
+
+/// Order-preservation behavior of a scalar expression with respect to a single input column.
+/// All non-`None` variants preserve NULLs (`f(NULL) = NULL` and non-null -> non-null).
+@derive(Copy, Eq, Show)
+pub enum Monotonicity {
+    None
+    /// `a <= b => f(a) <= f(b)` (ties may collapse; trailing sort keys must be truncated).
+    NonDecreasing
+    /// `a < b => f(a) < f(b)` (injective; preserves trailing sort keys).
+    StrictIncreasing
+    /// `a <= b => f(a) >= f(b)` (flips direction, preserves `nulls_first`; truncates trailing keys).
+    NonIncreasing
+    /// `a < b => f(a) > f(b)` (injective; flips direction, preserves `nulls_first`, preserves trailing keys).
+    StrictDecreasing
+}
+
+/// Unified per-plan equivalence, constant, ordering, clustering, and FD properties.
+@derive(Eq, Show)
+pub struct OrderAndEquiv {
+    /// Disjoint column equivalence classes `{a, b, ...}`, each sorted with canonical head at index 0.
+    pub classes: Vec<Vec<u64>> = [],
+    /// Uniform constant columns (every surviving row carries the same value).
+    pub consts: Vec<u64> = [],
+    /// Optional exact literal expression for constant columns safe to substitute directly.
+    pub const_exprs: Vec<(u64, exec.Ex)> = [],
+    /// Columns proven non-null across all surviving rows.
+    pub non_nulls: Vec<u64> = [],
+    /// Canonical lexicographic orderings satisfied by the node's output.
+    pub orderings: Vec<LexOrder> = [],
+    /// Clustering property.
+    pub clustering: ClusterMode = .None,
+    /// Integrated functional dependencies and structural unique keys.
+    pub fds: Vec<FuncDep> = [],
+}
+
+/// Optional context for bottom-up `equiv_of` propagation.
+pub struct EquivContext {
+    pub columns: Vec<ColumnInfo> = [],
+    pub tables: Vec<TableInfo> = [],
+    /// Optional per-table surviving file entries (aligned with `tables`).
+    pub scan_files: Vec<Vec<tabular.Entry>> = [],
+    /// Optional caller-verified scan orderings keyed by `(table_idx, orderings_over_field_indices)`.
+    pub verified_orders: Vec<(u64, Vec<LexOrder>)> = [],
+    pub shared: Vec<Plan> = [],
+}
+
+// ---- Basic Algebra Operations ----
+
+pub fn OrderAndEquiv.empty() -> OrderAndEquiv { OrderAndEquiv {} }
+
+pub fn sort_key_from_exec(k: exec.SortKey) -> SortKey {
+    SortKey { col: k.id, desc: k.descending, nulls_first: k.nulls_first }
+}
+
+pub fn sort_keys_from_exec(ks: Vec<exec.SortKey>) -> Vec<SortKey> {
+    [sort_key_from_exec(k) for k in ks]
+}
+
+/// Canonical representative (smallest column ID) of `col`'s equivalence class.
+pub fn OrderAndEquiv.head(oe: OrderAndEquiv, col: u64) -> u64 {
+    for c in oe.classes {
+        if c.contains(col) { return c[0] }
+    }
+    col
+}
+
+/// All columns in `col`'s equivalence class (always includes `col`).
+pub fn OrderAndEquiv.class_of(oe: OrderAndEquiv, col: u64) -> Vec<u64> {
+    for c in oe.classes {
+        if c.contains(col) { return c.clone() }
+    }
+    [col]
+}
+
+/// Whether `a` and `b` are guaranteed equal across every row.
+pub fn OrderAndEquiv.are_equal(oe: OrderAndEquiv, a: u64, b: u64) -> bool {
+    if a == b || oe.head(a) == oe.head(b) { return true }
+    if oe.const_expr_of(a) is .Some(ea) && oe.const_expr_of(b) is .Some(eb) { return ea == eb }
+    false
+}
+
+/// Whether `col` takes a single uniform value across all rows.
+pub fn OrderAndEquiv.is_const(oe: OrderAndEquiv, col: u64) -> bool {
+    oe.consts.contains(col) || oe.consts.contains(oe.head(col))
+}
+
+/// Whether `col` is proven non-null across all rows.
+pub fn OrderAndEquiv.is_non_null(oe: OrderAndEquiv, col: u64) -> bool {
+    oe.non_nulls.contains(col) || oe.non_nulls.contains(oe.head(col))
+}
+
+/// Known exact literal expression for a constant column, if safe to substitute.
+pub fn OrderAndEquiv.const_expr_of(oe: OrderAndEquiv, col: u64) -> Option<exec.Ex> {
+    let cls: Vec<u64> = oe.class_of(col)
+    for (id, e) in oe.const_exprs {
+        if id == col || cls.contains(id) { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Marks `col` (and every column equivalent to it) as non-null.
+pub fn OrderAndEquiv.add_non_null(mut oe: OrderAndEquiv, col: u64) {
+    for c in oe.class_of(col) {
+        if !oe.non_nulls.contains(c) { oe.non_nulls.push(c) }
+    }
+    oe.non_nulls.sort()
+}
+
+/// Marks `col` (and its equivalence class) as constant, optionally recording an exact literal.
+pub fn OrderAndEquiv.add_const(mut oe: OrderAndEquiv, col: u64, expr: Option<exec.Ex>) {
+    let cls: Vec<u64> = oe.class_of(col)
+    for c in cls {
+        if !oe.consts.contains(c) { oe.consts.push(c) }
+    }
+    oe.consts.sort()
+    if expr is .Some(e) {
+        if e.op == .Const { oe.add_non_null(col) }
+        let h: u64 = oe.head(col)
+        let had: bool = for i in 0..oe.const_exprs.len() {
+            if oe.head(oe.const_exprs[i].0) == h { break true }
+        } else { false }
+        if !had { oe.const_exprs.push((h, e.clone())) }
+    }
+    oe.canonicalize()
+}
+
+/// Merges `a` and `b` into the same equivalence class (canonical head = minimum ID).
+pub fn OrderAndEquiv.add_equal(mut oe: OrderAndEquiv, a: u64, b: u64) {
+    if a == b { return }
+    let joined: Vec<u64> = [a, b]
+    let rest: Vec<Vec<u64>> = []
+    for c in oe.classes {
+        if c.contains(a) || c.contains(b) {
+            for x in c { if !joined.contains(x) { joined.push(x) } }
+        } else {
+            rest.push(c.clone())
+        }
+    }
+    joined.sort()
+    rest.push(joined.clone())
+    rest.sort_by(|x: Vec<u64>, y: Vec<u64>| -> std.Ordering { x[0].cmp(y[0]) })
+    oe.classes = move rest
+    // Propagate constant and non-null facts across the merged class.
+    let any_const: bool = joined.any(|x: u64| -> bool { oe.consts.contains(x) })
+    let any_nn: bool = joined.any(|x: u64| -> bool { oe.non_nulls.contains(x) })
+    let expr: Option<exec.Ex> = .None
+    for x in joined {
+        for (id, e) in oe.const_exprs {
+            if id == x { expr = .Some(e.clone()); break }
+        }
+        if expr is .Some(_) { break }
+    }
+    if any_nn {
+        for x in joined { if !oe.non_nulls.contains(x) { oe.non_nulls.push(x) } }
+        oe.non_nulls.sort()
+    }
+    if any_const {
+        for x in joined { if !oe.consts.contains(x) { oe.consts.push(x) } }
+        oe.consts.sort()
+        if expr is .Some(e) {
+            let h: u64 = joined[0]
+            if !oe.const_exprs.any(|p: (u64, exec.Ex)| -> bool { p.0 == h }) { oe.const_exprs.push((h, move e)) }
+        }
+    }
+    oe.canonicalize()
+}
+
+/// Adds functional dependency `from -> to` (or unique candidate key when `unique == true`).
+pub fn OrderAndEquiv.add_fd(mut oe: OrderAndEquiv, from: Vec<u64>, to: Vec<u64>, unique: bool) {
+    let f: Vec<u64> = []
+    for x in from {
+        if oe.is_const(x) { continue }
+        let h: u64 = oe.head(x)
+        if !f.contains(h) { f.push(h) }
+    }
+    f.sort()
+    let t: Vec<u64> = []
+    for x in to {
+        if oe.is_const(x) { continue }
+        let h: u64 = oe.head(x)
+        if !f.contains(h) && !t.contains(h) { t.push(h) }
+    }
+    t.sort()
+    // Empty determinant means every column in `to` is uniform (constant across all rows).
+    if f.len() == 0 {
+        for x in t {
+            for c in oe.class_of(x) { if !oe.consts.contains(c) { oe.consts.push(c) } }
+        }
+        oe.consts.sort()
+        if unique {
+            let empty_fd = FuncDep { from: [], to: [], unique: true }
+            if !oe.fds.contains(empty_fd) { oe.fds.push(move empty_fd) }
+        }
+        oe.canonicalize()
+        return
+    }
+    if !unique && t.len() == 0 { return }
+    let fd = FuncDep { from: move f, to: move t, unique: unique }
+    // Merge into an existing FD with the same `from` if present.
+    for i in 0..oe.fds.len() {
+        if oe.fds[i].from == fd.from {
+            if fd.unique { oe.fds[i].unique = true }
+            for x in fd.to { if !oe.fds[i].to.contains(x) { oe.fds[i].to.push(x) } }
+            oe.fds[i].to.sort()
+            oe.canonicalize_orderings()
+            return
+        }
+    }
+    oe.fds.push(move fd)
+    oe.canonicalize_orderings()
+}
+
+/// Computes the FD closure of `seed` (in canonical head space) and whether a unique key fired.
+priv fn fd_closure(oe: OrderAndEquiv, seed: Vec<u64>) -> (Vec<u64>, bool) {
+    let known: Vec<u64> = []
+    for c in oe.consts {
+        let h: u64 = oe.head(c)
+        if !known.contains(h) { known.push(h) }
+    }
+    for s in seed {
+        let h: u64 = oe.head(s)
+        if !known.contains(h) { known.push(h) }
+    }
+    let all_det: bool = false
+    let changed: bool = true
+    while changed {
+        changed = false
+        for fd in oe.fds {
+            if !fd.from.all(|x: u64| -> bool { known.contains(oe.head(x)) }) { continue }
+            if fd.unique && !all_det {
+                all_det = true
+                changed = true
+            }
+            for y in fd.to {
+                let hy: u64 = oe.head(y)
+                if !known.contains(hy) {
+                    known.push(hy)
+                    changed = true
+                }
+            }
+        }
+    }
+    (move known, all_det)
+}
+
+/// Whether `known` functionally determines `target` (accounting for constants, equivalences, and FDs).
+pub fn OrderAndEquiv.fd_determines(oe: OrderAndEquiv, known: Vec<u64>, target: u64) -> bool {
+    if oe.is_const(target) { return true }
+    let ht: u64 = oe.head(target)
+    for k in known { if oe.head(k) == ht { return true } }
+    let (closed, all_det) = fd_closure(oe, known)
+    all_det || closed.contains(ht)
+}
+
+/// Whether `cols` forms a unique superkey of this relation.
+pub fn OrderAndEquiv.is_unique(oe: OrderAndEquiv, cols: Vec<u64>) -> bool {
+    let (_, all_det) = fd_closure(oe, cols)
+    all_det
+}
+
+/// Canonicalizes a single `LexOrder`: strips constants, maps to class heads, drops FD-determined suffix keys.
+pub fn OrderAndEquiv.canonical_order(oe: OrderAndEquiv, ord: LexOrder) -> LexOrder {
+    let out: Vec<SortKey> = []
+    let pinned: Vec<u64> = []
+    for k in ord.keys {
+        if oe.is_const(k.col) { continue }
+        let h: u64 = oe.head(k.col)
+        if oe.fd_determines(pinned, h) { continue }
+        out.push(SortKey { col: h, desc: k.desc, nulls_first: k.nulls_first })
+        pinned.push(h)
+    }
+    LexOrder { keys: move out }
+}
+
+/// Whether `ord` satisfies `req` (both already canonicalized).
+priv fn lex_satisfies(oe: OrderAndEquiv, ord: LexOrder, req: LexOrder) -> bool {
+    if req.keys.len() > ord.keys.len() { return false }
+    for i in 0..req.keys.len() {
+        let a: SortKey = ord.keys[i]
+        let b: SortKey = req.keys[i]
+        if a.col != b.col || a.desc != b.desc { return false }
+        if a.nulls_first != b.nulls_first && !oe.is_non_null(a.col) { return false }
+    }
+    true
+}
+
+/// Inserts a new ordering into `oe.orderings`, keeping only maximal canonical orderings.
+pub fn OrderAndEquiv.add_ordering(mut oe: OrderAndEquiv, ord: LexOrder) {
+    let canon: LexOrder = oe.canonical_order(ord)
+    if canon.keys.len() == 0 { return }
+    // Skip if an existing ordering already subsumes `canon`.
+    for existing in oe.orderings {
+        if lex_satisfies(oe, existing, canon) { return }
+    }
+    // Prune any existing ordering that is strictly subsumed by `canon`.
+    let kept: Vec<LexOrder> = [existing.clone() for existing in oe.orderings if !lex_satisfies(oe, canon, existing)]
+    kept.push(move canon)
+    oe.orderings = move kept
+}
+
+/// Re-canonicalizes FDs and orderings after equivalence/constant changes.
+pub fn OrderAndEquiv.canonicalize(mut oe: OrderAndEquiv) {
+    let raw_fds: Vec<FuncDep> = std.mem.take(mut oe.fds)
+    let promoted: bool = false
+    for fd in move raw_fds {
+        let f: Vec<u64> = []
+        for x in fd.from {
+            if oe.is_const(x) { continue }
+            let h: u64 = oe.head(x)
+            if !f.contains(h) { f.push(h) }
+        }
+        f.sort()
+        let t: Vec<u64> = []
+        for x in fd.to {
+            if oe.is_const(x) { continue }
+            let h: u64 = oe.head(x)
+            if !f.contains(h) && !t.contains(h) { t.push(h) }
+        }
+        t.sort()
+        if f.len() == 0 {
+            for x in t {
+                for c in oe.class_of(x) {
+                    if !oe.consts.contains(c) {
+                        oe.consts.push(c)
+                        promoted = true
+                    }
+                }
+            }
+            if fd.unique {
+                let u = FuncDep { from: [], to: [], unique: true }
+                if !oe.fds.contains(u) { oe.fds.push(move u) }
+            }
+            continue
+        }
+        if !fd.unique && t.len() == 0 { continue }
+        let merged: bool = for i in 0..oe.fds.len() {
+            if oe.fds[i].from == f {
+                if fd.unique { oe.fds[i].unique = true }
+                for x in t { if !oe.fds[i].to.contains(x) { oe.fds[i].to.push(x) } }
+                oe.fds[i].to.sort()
+                break true
+            }
+        } else { false }
+        if !merged { oe.fds.push(FuncDep { from: move f, to: move t, unique: fd.unique }) }
+    }
+    if promoted {
+        oe.consts.sort()
+        oe.canonicalize()
+        return
+    }
+    oe.canonicalize_orderings()
+}
+
+priv fn OrderAndEquiv.canonicalize_orderings(mut oe: OrderAndEquiv) {
+    let raw: Vec<LexOrder> = std.mem.take(mut oe.orderings)
+    for ord in move raw { oe.add_ordering(ord) }
+}
+
+/// Whether the plan's output satisfies the requested lexicographic ordering `req`.
+///
+/// Prunes constant keys, normalizes to equivalence class heads, eliminates duplicates and
+/// prefix-FD-determined keys, then checks against canonical `orderings`.
+pub fn OrderAndEquiv.satisfies_order(oe: OrderAndEquiv, req: Vec<SortKey>) -> bool {
+    let reduced: LexOrder = oe.canonical_order(LexOrder { keys: req.clone() })
+    if reduced.keys.len() == 0 { return true }
+    for ord in oe.orderings {
+        if lex_satisfies(oe, ord, reduced) { return true }
+    }
+    false
+}
+
+/// Concise, dense summary of non-empty properties for `EXPLAIN` output.
+pub fn OrderAndEquiv.summary(oe: OrderAndEquiv) -> str {
+    let parts: Vec<str> = []
+    if oe.classes.len() > 0 {
+        let cs: Vec<str> = ["{${std.text.join(["#$x" for x in c], "=")}}" for c in oe.classes]
+        parts.push("eq=${std.text.join(cs, ",")}")
+    }
+    if oe.consts.len() > 0 {
+        parts.push("const={${std.text.join(["#$x" for x in oe.consts], ",")}}")
+    }
+    if oe.orderings.len() > 0 {
+        let os: Vec<str> = []
+        for ord in oe.orderings {
+            let ks: Vec<str> = ["#${k.col} ${if k.desc { "desc" } else { "asc" }} ${if k.nulls_first { "nf" } else { "nl" }}" for k in ord.keys]
+            os.push("[${std.text.join(ks, ", ")}]")
+        }
+        parts.push("order=${std.text.join(os, "|")}")
+    }
+    if oe.fds.len() > 0 {
+        let fs: Vec<str> = []
+        for fd in oe.fds {
+            let lhs: str = if fd.from.len() == 0 { "{}" } else { std.text.join(["#$x" for x in fd.from], ",") }
+            if fd.unique && fd.to.len() == 0 {
+                fs.push("$lhs!")
+            } else {
+                let rhs: str = std.text.join(["#$x" for x in fd.to], ",")
+                fs.push("$lhs->$rhs${if fd.unique { "!" } else { "" }}")
+            }
+        }
+        parts.push("fd=[${std.text.join(fs, "; ")}]")
+    }
+    std.text.join(parts, " ")
+}
+
+// ---- Type & Expression Helpers ----
+
+/// Whether SQL `=` on `t` implies bit-for-bit identical representation and ordering
+/// (excludes `-0.0 == +0.0` floats, `1 month == 30 days` intervals, collated texts, and nested types).
+pub fn exact_eq_type(t: exec.Type) -> bool {
+    match t {
+        .Int | .Whole(_) | .Bool | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Decimal { .. } | .Text | .Blob | .Uuid => true,
+        _ => false,
+    }
+}
+
+/// Whether `t` is an exact numeric type with checked (non-wrapping, NaN-free) arithmetic.
+priv fn exact_num_type(t: exec.Type) -> bool {
+    t is .Int | .Whole(_) | .Decimal { .. }
+}
+
+/// Whether `t` is a date/timestamp type where calendar truncation/year is monotonic.
+priv fn calendar_type(t: exec.Type) -> bool {
+    t is .Date | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs
+}
+
+/// Sign of a non-null numeric constant: `1` (> 0), `-1` (< 0), `0` (== 0 or non-const/null).
+priv fn const_sign(e: exec.Ex) -> i64 {
+    if e.op != .Const || !exact_num_type(e.typ) { return 0 }
+    if e.s.len() > 0 {
+        // Wide decimal digits string: check leading '-' or non-zero digits.
+        let bs: [u8] = std.bytes.of_str(e.s)
+        let neg: bool = bs.len() > 0 && bs[0] == 45
+        let nonzero: bool = for b in bs { if b >= 49 && b <= 57 { break true } } else { false }
+        if !nonzero { 0 } else if neg { -1 } else { 1 }
+    } else if e.v > 0 { 1 } else if e.v < 0 { -1 } else { 0 }
+}
+
+/// Composes two monotonicities (inner `a`, outer `b`).
+pub fn compose_mono(a: Monotonicity, b: Monotonicity) -> Monotonicity {
+    if a == .None || b == .None { return .None }
+    let strict: bool = (a is .StrictIncreasing | .StrictDecreasing) && (b is .StrictIncreasing | .StrictDecreasing)
+    let flip: bool = (a is .NonIncreasing | .StrictDecreasing) != (b is .NonIncreasing | .StrictDecreasing)
+    if strict {
+        if flip { .StrictDecreasing } else { .StrictIncreasing }
+    } else if flip { .NonIncreasing } else { .NonDecreasing }
+}
+
+/// Returns `(source_col, monotonicity)` if `e` is a NULL-preserving monotonic function of a single
+/// non-constant column (treating columns in `oe.consts` as constants), or `.None` otherwise.
+pub fn expr_monotonicity(e: exec.Ex, oe: OrderAndEquiv) -> Option<(u64, Monotonicity)> {
+    match e.op {
+        .Col => {
+            let id: u64 = e.v.to_u64()
+            if oe.is_const(id) { .None } else { .Some((id, .StrictIncreasing)) }
+        }
+        .Neg if exact_num_type(e.typ) && e.args.len() == 1 => {
+            let (c, m) = expr_monotonicity(e.args[0], oe)?
+            .Some((c, compose_mono(m, .StrictDecreasing)))
+        }
+        .Add if exact_num_type(e.typ) && e.args.len() == 2 => {
+            if is_const_ex(e.args[1], oe) && !is_null_ex(e.args[1]) {
+                expr_monotonicity(e.args[0], oe)
+            } else if is_const_ex(e.args[0], oe) && !is_null_ex(e.args[0]) {
+                expr_monotonicity(e.args[1], oe)
+            } else { .None }
+        }
+        .Sub if exact_num_type(e.typ) && e.args.len() == 2 => {
+            if is_const_ex(e.args[1], oe) && !is_null_ex(e.args[1]) {
+                expr_monotonicity(e.args[0], oe)
+            } else if is_const_ex(e.args[0], oe) && !is_null_ex(e.args[0]) {
+                let (c, m) = expr_monotonicity(e.args[1], oe)?
+                .Some((c, compose_mono(m, .StrictDecreasing)))
+            } else { .None }
+        }
+        .Mul if exact_num_type(e.typ) && e.args.len() == 2 => {
+            let (arg, k): (view exec.Ex, view exec.Ex) = if e.args[0].op == .Const { (e.args[1], e.args[0]) } else if e.args[1].op == .Const { (e.args[0], e.args[1]) } else { return .None }
+            let s: i64 = const_sign(k)
+            if s == 0 { return .None }
+            let (c, m) = expr_monotonicity(arg, oe)?
+            .Some((c, compose_mono(m, if s > 0 { .StrictIncreasing } else { .StrictDecreasing })))
+        }
+        .IntDiv | .Div if exact_num_type(e.typ) && e.args.len() == 2 && e.args[1].op == .Const => {
+            let s: i64 = const_sign(e.args[1])
+            if s == 0 { return .None }
+            let (c, m) = expr_monotonicity(e.args[0], oe)?
+            .Some((c, compose_mono(m, if s > 0 { .NonDecreasing } else { .NonIncreasing })))
+        }
+        .Cast if e.args.len() == 1 => {
+            let cm: Monotonicity = cast_monotonicity(e.args[0].typ, e.typ)
+            if cm == .None { return .None }
+            let (c, m) = expr_monotonicity(e.args[0], oe)?
+            .Some((c, compose_mono(m, cm)))
+        }
+        .Call(.Maths(.Within)) if e.args.len() >= 1 => {
+            expr_monotonicity(e.args[0], oe)
+        }
+        .Call(.Year) | .Call(.TruncYear) | .Call(.TruncQuarter) | .Call(.TruncMonth) | .Call(.TruncWeek) | .Call(.TruncDay) if e.args.len() == 1 && calendar_type(e.args[0].typ) => {
+            let (c, m) = expr_monotonicity(e.args[0], oe)?
+            .Some((c, compose_mono(m, .NonDecreasing)))
+        }
+        .Call(.Moment(m)) if e.args.len() >= 1 && rises(m) => {
+            for a in e.args[1..] { if a.op != .Const { return .None } }
+            let (c, inner_m) = expr_monotonicity(e.args[0], oe)?
+            .Some((c, compose_mono(inner_m, .NonDecreasing)))
+        }
+        .Call(.Floor) | .Call(.Ceil) if e.args.len() == 1 && exact_num_type(e.args[0].typ) => {
+            let (c, m) = expr_monotonicity(e.args[0], oe)?
+            .Some((c, compose_mono(m, .NonDecreasing)))
+        }
+        _ => .None,
+    }
+}
+
+priv fn cast_monotonicity(from: exec.Type, to: exec.Type) -> Monotonicity {
+    if from == to { return .StrictIncreasing }
+    match (from, to) {
+        (.Whole(_), .Int) | (.Int, .Decimal { .. }) | (.Whole(_), .Decimal { .. }) => .StrictIncreasing,
+        (.Decimal { .. }, .Decimal { .. }) => .StrictIncreasing,
+        (.Date, .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs) => .StrictIncreasing,
+        (.Timestamp, .TimestampNs) | (.TimestampTz, .TimestampTzNs) => .StrictIncreasing,
+        (.Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs, .Date) => .NonDecreasing,
+        (.TimestampNs, .Timestamp) | (.TimestampTzNs, .TimestampTz) => .NonDecreasing,
+        _ => .None,
+    }
+}
+
+priv fn is_null_ex(e: exec.Ex) -> bool { e.op == .Null }
+
+priv fn is_const_ex(e: exec.Ex, oe: OrderAndEquiv) -> bool {
+    if e.op is .Const | .Null { return true }
+    if e.draws() { return false }
+    let cols: Vec<u64> = []
+    e.columns(mut cols)
+    cols.all(|c: u64| -> bool { oe.is_const(c) })
+}
+
+priv fn is_safe_double_const(e: exec.Ex) -> bool {
+    if e.op != .Const || e.typ != .Double { return false }
+    let f: f64 = std.f64.from_bits(e.v.to_u64())
+    f == f && f != 0.0
+}
+
+// ---- Predicate Extraction ----
+
+/// Extracts constant bindings, column equalities, and non-null facts from conjunctive filter predicates.
+pub fn apply_filter_preds(mut oe: OrderAndEquiv, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) {
+    let flat: Vec<exec.Ex> = []
+    for p in preds { p.conjuncts(mut flat) }
+    for e in flat {
+        match e.op {
+            .Eq if e.args.len() == 2 => {
+                let a: view exec.Ex = e.args[0]
+                let b: view exec.Ex = e.args[1]
+                if a.op == .Col && b.op == .Col {
+                    let ca: u64 = a.v.to_u64()
+                    let cb: u64 = b.v.to_u64()
+                    oe.add_non_null(ca)
+                    oe.add_non_null(cb)
+                    if exact_eq_type(a.typ) && a.typ == b.typ { oe.add_equal(ca, cb) }
+                } else if a.op == .Col && b.op == .Const {
+                    apply_col_const_eq(mut oe, a.v.to_u64(), a.typ, b.clone())
+                } else if b.op == .Col && a.op == .Const {
+                    apply_col_const_eq(mut oe, b.v.to_u64(), b.typ, a.clone())
+                }
+            }
+            .Same if e.args.len() == 2 => {
+                let a: view exec.Ex = e.args[0]
+                let b: view exec.Ex = e.args[1]
+                if a.op == .Col && b.op == .Col {
+                    if exact_eq_type(a.typ) && a.typ == b.typ { oe.add_equal(a.v.to_u64(), b.v.to_u64()) }
+                } else if a.op == .Col && b.op is .Const | .Null {
+                    apply_col_const_same(mut oe, a.v.to_u64(), a.typ, b.clone())
+                } else if b.op == .Col && a.op is .Const | .Null {
+                    apply_col_const_same(mut oe, b.v.to_u64(), b.typ, a.clone())
+                }
+            }
+            .IsNull if e.args.len() == 1 && e.args[0].op == .Col => {
+                let cid: u64 = e.args[0].v.to_u64()
+                let t: exec.Type = if cid < columns.len() { columns[cid].typ } else { e.args[0].typ }
+                oe.add_const(cid, .Some(exec.Ex.null(t)))
+            }
+            .Not if e.args.len() == 1 && e.args[0].op == .IsNull && e.args[0].args.len() == 1 && e.args[0].args[0].op == .Col => {
+                oe.add_non_null(e.args[0].args[0].v.to_u64())
+            }
+            .Less | .LessEq | .NotEq if e.args.len() == 2 => {
+                if e.args[0].op == .Col { oe.add_non_null(e.args[0].v.to_u64()) }
+                if e.args[1].op == .Col { oe.add_non_null(e.args[1].v.to_u64()) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn apply_col_const_eq(mut oe: OrderAndEquiv, col: u64, typ: exec.Type, lit: exec.Ex) {
+    oe.add_non_null(col)
+    if exact_eq_type(typ) {
+        oe.add_const(col, .Some(lit.clone()))
+    } else if is_safe_double_const(lit) {
+        oe.add_const(col, .None)
+    }
+}
+
+priv fn apply_col_const_same(mut oe: OrderAndEquiv, col: u64, typ: exec.Type, lit: exec.Ex) {
+    if lit.op == .Null {
+        oe.add_const(col, .Some(exec.Ex.null(typ)))
+    } else {
+        apply_col_const_eq(mut oe, col, typ, lit)
+    }
+}
+
+// ---- Per-Operator Propagation ----
+
+/// Bottom-up propagation of `OrderAndEquiv` through a logical `Plan`.
+pub fn equiv_of(p: Plan, ctx: EquivContext) -> OrderAndEquiv {
+    match p {
+        .One => {
+            let oe = OrderAndEquiv { clustering: .Full }
+            oe.add_fd([], [], true)
+            oe
+        }
+        .Rows { ids, rows } => equiv_of_rows(ids, rows),
+        .Stored { ids, keys, .. } => {
+            let oe = OrderAndEquiv.empty()
+            if keys is .Some(ks) { oe.add_fd(ks, ids, true) }
+            oe
+        }
+        .Scan { table, ids, fields, filter, .. } => equiv_of_scan(table, ids, fields, filter, ctx),
+        .Filter { input, all } => {
+            let oe: OrderAndEquiv = equiv_of(input, ctx)
+            apply_filter_preds(mut oe, all, ctx.columns)
+            if input is .Window { calls, .. } {
+                if window_keeps_first_partition(calls, all) is .Some(part) {
+                    oe.add_fd(part, input.outputs(), true)
+                }
+            }
+            oe
+        }
+        .Project { input, items } => {
+            let in_oe: OrderAndEquiv = equiv_of(input, ctx)
+            project_order_and_equiv(in_oe, items, ctx.columns)
+        }
+        .Join { left, right, join } => {
+            let l_oe: OrderAndEquiv = equiv_of(left, ctx)
+            let r_oe: OrderAndEquiv = equiv_of(right, ctx)
+            join_order_and_equiv(l_oe, r_oe, join.kind, join.on, left.outputs(), right.outputs(), ctx.columns, !join.keeps_right())
+        }
+        .Region { inner } => equiv_of_region(inner, ctx),
+        .Aggregate { input, agg } => {
+            let in_oe: OrderAndEquiv = equiv_of(input, ctx)
+            agg_order_and_equiv(in_oe, agg, .Final, ctx.columns)
+        }
+        .Window { input, calls } => {
+            let in_oe: OrderAndEquiv = equiv_of(input, ctx)
+            window_order_and_equiv(in_oe, calls, ctx.columns)
+        }
+        .Sort { input, keys, .. } | .Cut { input, keys, .. } => {
+            let oe: OrderAndEquiv = equiv_of(input, ctx)
+            oe.orderings = []
+            if keys.len() > 0 {
+                oe.add_ordering(LexOrder { keys: sort_keys_from_exec(keys) })
+                oe.clustering = .Partial([k.id for k in keys])
+            }
+            oe
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            let l_oe: OrderAndEquiv = remap_cols(equiv_of(left, ctx), left_ids, ids)
+            let r_oe: OrderAndEquiv = remap_cols(equiv_of(right, ctx), right_ids, ids)
+            set_order_and_equiv(kind, l_oe, r_oe, ids)
+        }
+        .Shared { query, ids, from } => {
+            if query < ctx.shared.len() {
+                remap_cols(equiv_of(ctx.shared[query], ctx), from, ids)
+            } else {
+                OrderAndEquiv.empty()
+            }
+        }
+        .Unnest { input, .. } => {
+            // Unnest can duplicate or drop rows: constants & classes on input columns survive, uniqueness does not.
+            let in_oe: OrderAndEquiv = equiv_of(input, ctx)
+            let oe = OrderAndEquiv {
+                classes: in_oe.classes.clone(),
+                consts: in_oe.consts.clone(),
+                const_exprs: in_oe.const_exprs.clone(),
+                non_nulls: in_oe.non_nulls.clone(),
+                orderings: in_oe.orderings.clone(),
+                clustering: in_oe.clustering.clone(),
+                fds: [FuncDep { from: fd.from.clone(), to: fd.to.clone(), unique: false } for fd in in_oe.fds if fd.to.len() > 0],
+            }
+            oe
+        }
+        .Held { .. } | .Match { .. } | .Recurse { .. } => OrderAndEquiv.empty(),
+    }
+}
+
+priv fn equiv_of_rows(ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>) -> OrderAndEquiv {
+    let oe = OrderAndEquiv.empty()
+    if rows.len() <= 1 {
+        oe.clustering = .Full
+        for i in 0..ids.len() {
+            let expr: Option<exec.Ex> = if rows.len() == 1 && i < rows[0].len() && rows[0][i].op is .Const | .Null {
+                .Some(rows[0][i].clone())
+            } else { .None }
+            oe.add_const(ids[i], expr)
+        }
+        oe.add_fd([], ids, true)
+        return oe
+    }
+    for i in 0..ids.len() {
+        let first: exec.Ex = rows[0][i].clone()
+        if !(first.op is .Const | .Null) { continue }
+        let same: bool = for r in 1..rows.len() {
+            if rows[r][i] != first { break false }
+        } else { true }
+        if same { oe.add_const(ids[i], .Some(move first)) }
+    }
+    oe
+}
+
+priv fn equiv_of_scan(table: u64, ids: Vec<u64>, fields: Vec<u64>, filter: Vec<exec.Ex>, ctx: EquivContext) -> OrderAndEquiv {
+    let oe = OrderAndEquiv.empty()
+    if table < ctx.tables.len() {
+        let t: view tabular.Table = ctx.tables[table].table
+        for i in 0..ids.len() {
+            let fi: u64 = fields[i]
+            if fi < t.fields.len() && t.fields[fi].required { oe.add_non_null(ids[i]) }
+        }
+        // Single-value file/partition constants from surviving file bounds.
+        if table < ctx.scan_files.len() && ctx.scan_files[table].len() > 0 {
+            let files: view Vec<tabular.Entry> = ctx.scan_files[table]
+            for i in 0..ids.len() {
+                let fi: u64 = fields[i]
+                if fi >= t.fields.len() { continue }
+                if file_column_is_constant(t.fields[fi], files) {
+                    oe.add_const(ids[i], .None)
+                }
+            }
+            // Declared Iceberg exact sort order when surviving files have verified non-overlapping single-file or ordered bounds.
+            if files.len() == 1 {
+                add_single_file_sort_order(mut oe, t, files[0], ids, fields)
+            }
+        }
+    }
+    // Caller-verified scan orderings (e.g., multi-file / Parquet footer-verified orders from `sort_elim`).
+    for (tbl, ords) in ctx.verified_orders {
+        if tbl != table { continue }
+        for ord in ords {
+            let mapped: Vec<SortKey> = []
+            let ok: bool = for k in ord.keys {
+                let found: Option<u64> = .None
+                for i in 0..fields.len() { if fields[i] == k.col { found = .Some(ids[i]); break } }
+                if found is .Some(cid) {
+                    mapped.push(SortKey { col: cid, desc: k.desc, nulls_first: k.nulls_first })
+                } else {
+                    break false
+                }
+            } else { true }
+            if ok && mapped.len() > 0 { oe.add_ordering(LexOrder { keys: move mapped }) }
+        }
+    }
+    apply_filter_preds(mut oe, filter, ctx.columns)
+    oe
+}
+
+/// Whether every surviving file's exact bounds prove column `f` takes a single constant value.
+priv fn file_column_is_constant(f: tabular.Field, files: Vec<tabular.Entry>) -> bool {
+    if files.len() == 0 { return false }
+    let fixed: bool = match f.typ {
+        .Int | .Long | .Bool | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => true,
+        .Decimal { precision, .. } => precision <= 18,
+        _ => false,
+    }
+    if !fixed { return false }
+    let all_null: bool = true
+    let val: Option<i64> = .None
+    for e in files {
+        let .Some(b) = scan_entry_bounds(e, f.id) else { return false }
+        let nulls: i64 = if f.required { 0 } else { b.nulls }
+        if nulls < 0 { return false }
+        let total: u64 = if e.counted { e.rows } else if b.values > 0 { b.values.to_u64() } else { return false }
+        if nulls.to_u64() >= total {
+            if val is .Some(_) { return false }
+            continue
+        }
+        if nulls != 0 { return false }
+        all_null = false
+        let (dlo, dhi) = tabular.ends(f.typ, b.lo, b.hi, false)
+        let .Int(a) = dlo else { return false }
+        let .Int(z) = dhi else { return false }
+        if a != z { return false }
+        if val is .Some(prev) {
+            if prev != a { return false }
+        } else {
+            val = .Some(a)
+        }
+    }
+    all_null || val is .Some(_)
+}
+
+priv fn scan_entry_bounds(e: tabular.Entry, id: i32) -> Option<tabular.Bounds> {
+    for b in e.bounds { if b.field_id == id { return .Some(b.clone()) } }
+    .None
+}
+
+priv fn add_single_file_sort_order(mut oe: OrderAndEquiv, t: tabular.Table, e: tabular.Entry, ids: Vec<u64>, fields: Vec<u64>) {
+    let .Some(sid) = e.sort_order_id else { return }
+    if sid <= 0 { return }
+    let .Some(order) = t.sort_order(sid) else { return }
+    let keys: Vec<SortKey> = []
+    for sf in order.fields {
+        if sf.transform != .Identity { break }
+        let found: Option<u64> = .None
+        for i in 0..fields.len() {
+            let fi: u64 = fields[i]
+            if fi < t.fields.len() && t.fields[fi].id == sf.source_id {
+                found = .Some(ids[i])
+                break
+            }
+        }
+        let .Some(cid) = found else { break }
+        keys.push(SortKey { col: cid, desc: sf.descending, nulls_first: sf.nulls_first })
+    }
+    if keys.len() > 0 { oe.add_ordering(LexOrder { keys: move keys }) }
+}
+
+/// Projects `in_oe` through `Project { items }`:
+/// - projects classes, constants, non-nulls, orderings, FDs, and clustering,
+/// - merges duplicate expression aliases into equivalence classes,
+/// - derives expression FDs `deps -> id` for deterministic exact-type expressions,
+/// - derives monotonic orderings for `date_trunc`, `year`, order-preserving casts, and linear `a + C`, `a * C`, `-a`.
+pub fn project_order_and_equiv(in_oe: OrderAndEquiv, items: Vec<(u64, exec.Ex)>, columns: Vec<ColumnInfo>) -> OrderAndEquiv {
+    let oe = OrderAndEquiv.empty()
+    // Map each input column ID -> output column IDs that pass it through directly.
+    let pass_src: Vec<u64> = []
+    let pass_dst: Vec<u64> = []
+    for (id, e) in items {
+        if e.op == .Col {
+            pass_src.push(e.v.to_u64())
+            pass_dst.push(id)
+        }
+    }
+    // 1. Pass-through equivalences (same input class -> same output class).
+    for i in 0..pass_src.len() {
+        let si: u64 = pass_src[i]
+        let di: u64 = pass_dst[i]
+        if in_oe.is_non_null(si) { oe.add_non_null(di) }
+        if in_oe.is_const(si) { oe.add_const(di, in_oe.const_expr_of(si)) }
+        for j in i + 1..pass_src.len() {
+            if in_oe.are_equal(si, pass_src[j]) { oe.add_equal(di, pass_dst[j]) }
+        }
+    }
+    // 2. Duplicate non-drawing expressions & constant expressions.
+    for i in 0..items.len() {
+        let (id, e): (u64, exec.Ex) = (items[i].0, items[i].1.clone())
+        if e.op is .Const | .Null {
+            oe.add_const(id, .Some(e.clone()))
+        } else if !e.draws() && is_const_ex(e, in_oe) {
+            oe.add_const(id, .None)
+        }
+        if !e.draws() {
+            for j in i + 1..items.len() {
+                if items[j].1 == e { oe.add_equal(id, items[j].0) }
+            }
+        }
+    }
+    // 3. Project input FDs whose determinant (and targets) survive into output.
+    for fd in in_oe.fds {
+        let out_from: Vec<u64> = []
+        let ok: bool = for x in fd.from {
+            if in_oe.is_const(x) { continue }
+            if map_in_to_out(in_oe, pass_src, pass_dst, x) is .Some(ox) {
+                if !out_from.contains(ox) { out_from.push(ox) }
+            } else {
+                break false
+            }
+        } else { true }
+        if !ok { continue }
+        let out_to: Vec<u64> = []
+        for y in fd.to {
+            if map_in_to_out(in_oe, pass_src, pass_dst, y) is .Some(oy) && !out_to.contains(oy) { out_to.push(oy) }
+        }
+        if fd.unique || out_to.len() > 0 { oe.add_fd(out_from, out_to, fd.unique) }
+    }
+    // 4. Expression-derived FDs: deterministic `id = e(d1, ..., dk)` with exact-type deps projected -> `deps -> id`.
+    for (id, e) in items {
+        if e.op is .Col | .Const | .Null || e.draws() { continue }
+        let deps: Vec<u64> = []
+        e.columns(mut deps)
+        if deps.len() == 0 { continue }
+        let out_deps: Vec<u64> = []
+        let ok: bool = for d in deps {
+            if in_oe.is_const(d) { continue }
+            let d_typ: exec.Type = if d < columns.len() { columns[d].typ } else { .Null }
+            if d_typ != .Null && !exact_eq_type(d_typ) { break false }
+            if map_in_to_out(in_oe, pass_src, pass_dst, d) is .Some(od) {
+                if !out_deps.contains(od) { out_deps.push(od) }
+            } else {
+                break false
+            }
+        } else { true }
+        if ok && out_deps.len() > 0 { oe.add_fd(out_deps, [id], false) }
+    }
+    // 5. Project existing orderings (pass-through + monotonic derivations).
+    for ord in in_oe.orderings {
+        // 5a. Direct pass-through prefix of `ord`.
+        let direct: Vec<SortKey> = []
+        for k in ord.keys {
+            if map_in_to_out(in_oe, pass_src, pass_dst, k.col) is .Some(oc) {
+                direct.push(SortKey { col: oc, desc: k.desc, nulls_first: k.nulls_first })
+            } else { break }
+        }
+        if direct.len() > 0 { oe.add_ordering(LexOrder { keys: move direct }) }
+        // 5b. Monotonic expressions over any key of `ord` whose preceding keys survive.
+        for (id, e) in items {
+            if e.op == .Col { continue }
+            let .Some((src, mono)) = expr_monotonicity(e, in_oe) else { continue }
+            if mono == .None { continue }
+            for idx in 0..ord.keys.len() {
+                if !in_oe.are_equal(ord.keys[idx].col, src) { continue }
+                let derived: Vec<SortKey> = []
+                let prefix_ok: bool = for p_i in 0..idx {
+                    if map_in_to_out(in_oe, pass_src, pass_dst, ord.keys[p_i].col) is .Some(oc) {
+                        derived.push(SortKey { col: oc, desc: ord.keys[p_i].desc, nulls_first: ord.keys[p_i].nulls_first })
+                    } else {
+                        break false
+                    }
+                } else { true }
+                if !prefix_ok { continue }
+                let flip: bool = mono is .NonIncreasing | .StrictDecreasing
+                let strict: bool = mono is .StrictIncreasing | .StrictDecreasing
+                // In-place monotonic transform flips `desc` on decreasing ops, NEVER `nulls_first`!
+                derived.push(SortKey { col: id, desc: if flip { !ord.keys[idx].desc } else { ord.keys[idx].desc }, nulls_first: ord.keys[idx].nulls_first })
+                if strict {
+                    for s_i in idx + 1..ord.keys.len() {
+                        if map_in_to_out(in_oe, pass_src, pass_dst, ord.keys[s_i].col) is .Some(oc) {
+                            derived.push(SortKey { col: oc, desc: ord.keys[s_i].desc, nulls_first: ord.keys[s_i].nulls_first })
+                        } else { break }
+                    }
+                }
+                oe.add_ordering(LexOrder { keys: move derived })
+            }
+        }
+    }
+    // 6. Clustering.
+    oe.clustering = match in_oe.clustering {
+        .Full => .Full,
+        .None => .None,
+        .Partial(cols) => {
+            let mapped: Vec<u64> = []
+            let ok: bool = for c in cols {
+                if map_in_to_out(in_oe, pass_src, pass_dst, c) is .Some(oc) { mapped.push(oc) } else { break false }
+            } else { true }
+            if ok && mapped.len() > 0 { .Partial(move mapped) } else { .None }
+        }
+    }
+    oe
+}
+
+priv fn map_in_to_out(in_oe: OrderAndEquiv, pass_src: Vec<u64>, pass_dst: Vec<u64>, in_col: u64) -> Option<u64> {
+    for k in 0..pass_src.len() {
+        if in_oe.are_equal(pass_src[k], in_col) { return .Some(pass_dst[k]) }
+    }
+    .None
+}
+
+/// Propagates `OrderAndEquiv` across a `Join` (probe = `left`, build = `right`).
+///
+/// Enforces DF #25053:
+/// - Preserves probe-side ordering ONLY for order-preserving join types (`Inner | Left | Semi | Anti | Mark`)
+///   when `preserve_probe_order` is true.
+/// - NEVER appends build-side secondary ordering (unless explicitly proven unique probe + ordered build,
+///   which hash joins do not guarantee).
+/// - Propagates FDs from unique build side (`s_item = i_id` + `i_id -> i_name` => `s_item -> i_name`).
+pub fn join_order_and_equiv(
+    probe: OrderAndEquiv,
+    build: OrderAndEquiv,
+    kind: JoinType,
+    on: Vec<exec.Ex>,
+    probe_outs: Vec<u64>,
+    build_outs: Vec<u64>,
+    columns: Vec<ColumnInfo>,
+    preserve_probe_order: bool = true,
+) -> OrderAndEquiv {
+    match kind {
+        .Full => OrderAndEquiv.empty(),
+        .Anti | .Mark => {
+            // Output rows are a subset/copy of probe rows; probe properties stay intact.
+            let oe: OrderAndEquiv = probe.clone()
+            if !preserve_probe_order { oe.orderings = [] }
+            oe
+        }
+        .Semi => {
+            let oe: OrderAndEquiv = probe.clone()
+            if !preserve_probe_order { oe.orderings = [] }
+            // Only predicates touching probe alone apply directly; build-constant equi-joins propagate constants.
+            let probe_only: Vec<exec.Ex> = [e.clone() for e in on if e.within(probe_outs)]
+            apply_filter_preds(mut oe, probe_only, columns)
+            for e in on {
+                if e.op == .Eq && e.args.len() == 2 && e.args[0].op == .Col && e.args[1].op == .Col {
+                    let a: u64 = e.args[0].v.to_u64()
+                    let b: u64 = e.args[1].v.to_u64()
+                    if probe_outs.contains(a) && build_outs.contains(b) && build.is_const(b) {
+                        oe.add_const(a, build.const_expr_of(b))
+                    } else if probe_outs.contains(b) && build_outs.contains(a) && build.is_const(a) {
+                        oe.add_const(b, build.const_expr_of(a))
+                    }
+                }
+            }
+            oe
+        }
+        .Left => {
+            // Left join: unmatched probe rows pad build columns with NULL, so `on` does NOT equate `{l, r}`
+            // and build constants/non-nulls do NOT survive. Probe properties stay intact.
+            let oe = OrderAndEquiv {
+                classes: probe.classes.clone(),
+                consts: probe.consts.clone(),
+                const_exprs: probe.const_exprs.clone(),
+                non_nulls: probe.non_nulls.clone(),
+                orderings: if preserve_probe_order { probe.orderings.clone() } else { [] },
+                clustering: probe.clustering.clone(),
+                fds: [],
+            }
+            // Check whether each probe row matches at most 1 build row (build unique on equi-join keys).
+            let (probe_eq, build_eq): (Vec<u64>, Vec<u64>) = equi_join_pairs(on, probe_outs, build_outs)
+            let build_one_match: bool = build.is_unique(build_eq)
+            for fd in probe.fds {
+                // Probe uniqueness survives only if each probe row produces at most 1 output row.
+                let still_unique: bool = fd.unique && build_one_match
+                if fd.unique && !still_unique {
+                    oe.add_fd(fd.from, probe_outs, false)
+                } else {
+                    oe.add_fd(fd.from, fd.to, still_unique)
+                }
+            }
+            // If build is unique on `build_eq`, then all probe columns referenced in `on` together
+            // determine every build output column (matched -> unique build row; unmatched -> all NULLs).
+            if build_one_match && probe_eq.len() > 0 {
+                let on_probe_cols: Vec<u64> = []
+                for e in on {
+                    let cs: Vec<u64> = []
+                    e.columns(mut cs)
+                    for c in cs { if probe_outs.contains(c) && !on_probe_cols.contains(c) { on_probe_cols.push(c) } }
+                }
+                if on_probe_cols.len() > 0 {
+                    oe.add_fd(on_probe_cols, build_outs, false)
+                }
+            }
+            oe
+        }
+        .Inner => {
+            let oe = OrderAndEquiv.empty()
+            for c in probe.classes { if c.len() >= 2 { for x in c[1..] { oe.add_equal(c[0], x) } } }
+            for c in build.classes { if c.len() >= 2 { for x in c[1..] { oe.add_equal(c[0], x) } } }
+            for c in probe.consts { oe.add_const(c, probe.const_expr_of(c)) }
+            for c in build.consts { oe.add_const(c, build.const_expr_of(c)) }
+            for c in probe.non_nulls { oe.add_non_null(c) }
+            for c in build.non_nulls { oe.add_non_null(c) }
+            // Apply inner join predicates (adds `{l, r}` equivalence classes and constants).
+            apply_filter_preds(mut oe, on, columns)
+            // Compute uniqueness survival across the inner join.
+            let (probe_eq, build_eq): (Vec<u64>, Vec<u64>) = equi_join_pairs(on, probe_outs, build_outs)
+            let build_one_match: bool = build.is_unique(build_eq)
+            let probe_one_match: bool = probe.is_unique(probe_eq)
+            for fd in probe.fds {
+                let still_unique: bool = fd.unique && build_one_match
+                if fd.unique {
+                    oe.add_fd(fd.from, probe_outs, still_unique)
+                } else {
+                    oe.add_fd(fd.from, fd.to, false)
+                }
+            }
+            for fd in build.fds {
+                let still_unique: bool = fd.unique && probe_one_match
+                if fd.unique {
+                    oe.add_fd(fd.from, build_outs, still_unique)
+                } else {
+                    oe.add_fd(fd.from, fd.to, false)
+                }
+            }
+            // DF #25053 SAFEGUARD: preserve ONLY probe-side ordering; NEVER append build-side ordering!
+            if preserve_probe_order {
+                for ord in probe.orderings { oe.add_ordering(ord) }
+                oe.clustering = probe.clustering.clone()
+            }
+            oe
+        }
+    }
+}
+
+priv fn equi_join_pairs(on: Vec<exec.Ex>, left_outs: Vec<u64>, right_outs: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let ls: Vec<u64> = []
+    let rs: Vec<u64> = []
+    let flat: Vec<exec.Ex> = []
+    for p in on { p.conjuncts(mut flat) }
+    for e in flat {
+        if !(e.op is .Eq | .Same) || e.args.len() != 2 || e.args[0].op != .Col || e.args[1].op != .Col { continue }
+        let a: u64 = e.args[0].v.to_u64()
+        let b: u64 = e.args[1].v.to_u64()
+        if left_outs.contains(a) && right_outs.contains(b) {
+            if !ls.contains(a) { ls.push(a) }
+            if !rs.contains(b) { rs.push(b) }
+        } else if left_outs.contains(b) && right_outs.contains(a) {
+            if !ls.contains(b) { ls.push(b) }
+            if !rs.contains(a) { rs.push(a) }
+        }
+    }
+    (move ls, move rs)
+}
+
+/// Propagates `OrderAndEquiv` through a `Region` (inner-join parts + hung joins + `all` + `made`).
+priv fn equiv_of_region(reg: Region, ctx: EquivContext) -> OrderAndEquiv {
+    if reg.parts.len() == 0 { return OrderAndEquiv.empty() }
+    let late: Vec<u64> = []
+    for h in reg.hung { late.append_copy(h.plan.outputs()) }
+    let inner_preds: Vec<exec.Ex> = [e.clone() for e in reg.all if !e.touches(late)]
+    let after_preds: Vec<exec.Ex> = [e.clone() for e in reg.all if e.touches(late)]
+    let cur: OrderAndEquiv = equiv_of(reg.parts[0], ctx)
+    let cur_outs: Vec<u64> = reg.parts[0].outputs()
+    // Logical multi-part regions have no fixed physical join order yet; only single-part unhung regions keep ordering.
+    let keep_order: bool = reg.parts.len() == 1 && reg.hung.len() == 0
+    if reg.parts.len() == 1 {
+        apply_filter_preds(mut cur, inner_preds, ctx.columns)
+    } else {
+        for i in 1..reg.parts.len() {
+            let next_oe: OrderAndEquiv = equiv_of(reg.parts[i], ctx)
+            let next_outs: Vec<u64> = reg.parts[i].outputs()
+            let combined_outs: Vec<u64> = cur_outs.clone()
+            combined_outs.append_copy(next_outs)
+            let relevant: Vec<exec.Ex> = [e.clone() for e in inner_preds if e.within(combined_outs)]
+            cur = join_order_and_equiv(cur, next_oe, .Inner, relevant, cur_outs, next_outs, ctx.columns, false)
+            cur_outs = move combined_outs
+        }
+        apply_filter_preds(mut cur, inner_preds, ctx.columns)
+    }
+    for h in reg.hung {
+        let h_oe: OrderAndEquiv = equiv_of(h.plan, ctx)
+        let h_outs: Vec<u64> = h.plan.outputs()
+        cur = join_order_and_equiv(cur, h_oe, h.join.kind, h.join.on, cur_outs, h_outs, ctx.columns, keep_order && !h.join.keeps_right())
+        if h.join.kind is .Inner | .Left | .Full { cur_outs.append_copy(h_outs) }
+        if h.join.kind == .Mark { cur_outs.push(h.join.mark) }
+    }
+    apply_filter_preds(mut cur, after_preds, ctx.columns)
+    // Apply `reg.made` computed projections and restrict to `reg.ids`.
+    let items: Vec<(u64, exec.Ex)> = []
+    for id in reg.ids {
+        let expr: Option<exec.Ex> = .None
+        for (mid, me) in reg.made { if mid == id { expr = .Some(me.clone()); break } }
+        if expr is .Some(e) {
+            items.push((id, move e))
+        } else {
+            let t: exec.Type = if id < ctx.columns.len() { ctx.columns[id].typ } else { .Int }
+            items.push((id, exec.Ex.col(id, t)))
+        }
+    }
+    project_order_and_equiv(cur, items, ctx.columns)
+}
+
+/// Propagates `OrderAndEquiv` through `Aggregate`.
+///
+/// Enforces DF #26818:
+/// - `AggMode.Final` with `agg.sets.len() == 0`: grouping keys become unique and functionally
+///   determine every aggregate output (and empty grouping keys produce a 1-row constant table).
+/// - `AggMode.Partial` (or grouping sets): NEVER claims uniqueness or `keys -> agg_outputs`!
+pub fn agg_order_and_equiv(in_oe: OrderAndEquiv, agg: AggInfo, mode: AggMode, columns: Vec<ColumnInfo>) -> OrderAndEquiv {
+    let oe = OrderAndEquiv.empty()
+    let key_ids: Vec<u64> = [id for (id, _) in agg.keys]
+    let all_outs: Vec<u64> = key_ids.clone()
+    for a in agg.aggs { all_outs.push(a.id) }
+    for (id, _) in agg.grouping { all_outs.push(id) }
+    // Propagate constants and equivalences across grouping keys (only without grouping sets, which inject NULLs).
+    if agg.sets.len() == 0 {
+        for i in 0..agg.keys.len() {
+            let (id, e): (u64, exec.Ex) = (agg.keys[i].0, agg.keys[i].1.clone())
+            if e.op is .Const | .Null {
+                oe.add_const(id, .Some(e.clone()))
+            } else if e.op == .Col {
+                let src: u64 = e.v.to_u64()
+                if in_oe.is_non_null(src) { oe.add_non_null(id) }
+                if in_oe.is_const(src) { oe.add_const(id, in_oe.const_expr_of(src)) }
+            } else if !e.draws() && is_const_ex(e, in_oe) {
+                oe.add_const(id, .None)
+            }
+            for j in i + 1..agg.keys.len() {
+                let (id2, e2): (u64, exec.Ex) = (agg.keys[j].0, agg.keys[j].1.clone())
+                if e.op == .Col && e2.op == .Col && in_oe.are_equal(e.v.to_u64(), e2.v.to_u64()) {
+                    oe.add_equal(id, id2)
+                } else if !e.draws() && e == e2 {
+                    oe.add_equal(id, id2)
+                }
+            }
+        }
+        // Propagate input FDs between projected grouping keys.
+        let key_col_src: Vec<(u64, u64)> = [(id, e.v.to_u64()) for (id, e) in agg.keys if e.op == .Col]
+        for fd in in_oe.fds {
+            let f_out: Vec<u64> = []
+            let ok: bool = for x in fd.from {
+                if in_oe.is_const(x) { continue }
+                let mapped: Option<u64> = .None
+                for (oid, sid) in key_col_src { if in_oe.are_equal(sid, x) { mapped = .Some(oid); break } }
+                if mapped is .Some(m) { if !f_out.contains(m) { f_out.push(m) } } else { break false }
+            } else { true }
+            if !ok { continue }
+            let t_out: Vec<u64> = []
+            for y in fd.to {
+                for (oid, sid) in key_col_src { if in_oe.are_equal(sid, y) && !t_out.contains(oid) { t_out.push(oid) } }
+            }
+            if t_out.len() > 0 { oe.add_fd(f_out, t_out, false) }
+        }
+    }
+    // DF #26818 SAFEGUARD: only Final/Single aggregation without grouping sets produces unique keys -> aggs!
+    if mode == .Final && agg.sets.len() == 0 {
+        if key_ids.len() == 0 {
+            oe.clustering = .Full
+            for id in all_outs { oe.add_const(id, .None) }
+            oe.add_fd([], all_outs, true)
+        } else {
+            oe.add_fd(key_ids, all_outs, true)
+        }
+        // `COUNT` is always non-null in Final/Single mode.
+        for a in agg.aggs {
+            if a.kind == .Count { oe.add_non_null(a.id) }
+        }
+    }
+    let _ = columns
+    oe
+}
+
+/// Propagates `OrderAndEquiv` through `Window`.
+///
+/// Preserves input equivalence/constants/FDs/orderings and enforces DF #27267:
+/// - Growing monotonic frames (`UNBOUNDED PRECEDING TO CURRENT ROW`) emit `NULLS FIRST`
+///   for nullable aggregates (`MIN` DESC NULLS FIRST, `MAX` ASC NULLS FIRST) — NEVER inverted!
+/// - Shrinking monotonic frames (`CURRENT ROW TO UNBOUNDED FOLLOWING`) emit `NULLS LAST`
+///   for nullable aggregates (`MIN` ASC NULLS LAST, `MAX` DESC NULLS LAST) — NEVER inverted!
+pub fn window_order_and_equiv(in_oe: OrderAndEquiv, calls: Vec<exec.WindowCall>, columns: Vec<ColumnInfo>) -> OrderAndEquiv {
+    let oe: OrderAndEquiv = in_oe.clone()
+    for c in calls {
+        if c.kind is .RowNumber | .Rank | .DenseRank | .PercentRank | .CumeDist | .Ntile | .Aggregate(.Count) {
+            if c.keep.len() == 0 { oe.add_non_null(c.id) }
+        }
+        // Whole-partition frames (`UNBOUNDED PRECEDING TO UNBOUNDED FOLLOWING`, no exclusion) are constant per partition!
+        if c.from == .Start && c.to == .End && c.hole == .Nothing && !(c.kind is .RowNumber | .Rank | .DenseRank | .PercentRank | .CumeDist | .Ntile | .Lag | .Lead) {
+            if c.partition.all(|p: u64| -> bool { oe.is_const(p) }) {
+                oe.add_const(c.id, .None)
+            } else {
+                oe.add_fd(c.partition, [c.id], false)
+            }
+            continue
+        }
+        // Monotonic frame outputs require no frame exclusion (`hole == .Nothing`) and input already ordered by partition+order.
+        if c.hole != .Nothing { continue }
+        let part_const: bool = c.partition.all(|p: u64| -> bool { oe.is_const(p) })
+        if !part_const { continue }
+        let win_req: Vec<SortKey> = sort_keys_from_exec(c.order)
+        if !in_oe.satisfies_order(win_req) { continue }
+        let growing: bool = c.from == .Start && (c.to == .Row(0) || c.to == .Peers)
+        let shrinking: bool = (c.from == .Row(0) || c.from == .Peers) && c.to == .End
+        if growing {
+            match c.kind {
+                .RowNumber | .Rank | .DenseRank | .PercentRank | .CumeDist | .Ntile => {
+                    oe.add_ordering(LexOrder { keys: [SortKey { col: c.id, desc: false, nulls_first: true }] })
+                }
+                .Aggregate(.Count) => {
+                    oe.add_ordering(LexOrder { keys: [SortKey { col: c.id, desc: false, nulls_first: true }] })
+                }
+                // DF #27267: growing MAX is ASC NULLS FIRST; growing MIN is DESC NULLS FIRST!
+                .Aggregate(.Max) if !c.distinct => {
+                    oe.add_ordering(LexOrder { keys: [SortKey { col: c.id, desc: false, nulls_first: true }] })
+                }
+                .Aggregate(.Min) if !c.distinct => {
+                    oe.add_ordering(LexOrder { keys: [SortKey { col: c.id, desc: true, nulls_first: true }] })
+                }
+                _ => {}
+            }
+        } else if shrinking {
+            match c.kind {
+                .Aggregate(.Count) => {
+                    oe.add_ordering(LexOrder { keys: [SortKey { col: c.id, desc: true, nulls_first: false }] })
+                }
+                // DF #27267: shrinking MAX is DESC NULLS LAST; shrinking MIN is ASC NULLS LAST!
+                .Aggregate(.Max) if !c.distinct => {
+                    oe.add_ordering(LexOrder { keys: [SortKey { col: c.id, desc: true, nulls_first: false }] })
+                }
+                .Aggregate(.Min) if !c.distinct => {
+                    oe.add_ordering(LexOrder { keys: [SortKey { col: c.id, desc: false, nulls_first: false }] })
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = columns
+    oe
+}
+
+/// Checks if a filter over a `Window` enforces `row_number() <= 1` (or `= 1`), returning its partition keys.
+priv fn window_keeps_first_partition(calls: Vec<exec.WindowCall>, all: Vec<exec.Ex>) -> Option<Vec<u64>> {
+    let flat: Vec<exec.Ex> = []
+    for p in all { p.conjuncts(mut flat) }
+    for c in calls {
+        if c.kind != .RowNumber || c.keep.len() > 0 || c.distinct { continue }
+        let place: exec.Ex = exec.Ex.col(c.id, .Int)
+        let one: exec.Ex = exec.Ex.int(1)
+        let keeps: bool = flat.any(|e: exec.Ex| -> bool {
+            (e.op is .Eq | .LessEq) && e.args.len() == 2 && e.args[0] == place && e.args[1] == one
+            || e.op == .Eq && e.args.len() == 2 && e.args[0] == one && e.args[1] == place
+        })
+        if keeps { return .Some(c.partition.clone()) }
+    }
+    .None
+}
+
+/// Remaps column IDs in `oe` from `from[i]` to `to[i]`.
+priv fn remap_cols(oe: OrderAndEquiv, from: Vec<u64>, to: Vec<u64>) -> OrderAndEquiv {
+    let items: Vec<(u64, exec.Ex)> = [(to[i], exec.Ex.col(from[i], .Int)) for i in 0..std.num.min(from.len(), to.len())]
+    project_order_and_equiv(oe, items, [])
+}
+
+/// Combines `OrderAndEquiv` across set operations (`UNION ALL`, `INTERSECT [ALL]`, `EXCEPT [ALL]`).
+pub fn set_order_and_equiv(kind: exec.SetKind, left: OrderAndEquiv, right: OrderAndEquiv, ids: Vec<u64>) -> OrderAndEquiv {
+    match kind {
+        .UnionAll => {
+            // Conservatively intersect equivalences and constants (constants only when both share an identical known value).
+            let oe = OrderAndEquiv.empty()
+            for i in 0..ids.len() {
+                if left.is_non_null(ids[i]) && right.is_non_null(ids[i]) { oe.add_non_null(ids[i]) }
+                if left.const_expr_of(ids[i]) is .Some(el) && right.const_expr_of(ids[i]) is .Some(er) && el == er {
+                    oe.add_const(ids[i], .Some(move el))
+                }
+                for j in i + 1..ids.len() {
+                    if left.are_equal(ids[i], ids[j]) && right.are_equal(ids[i], ids[j]) {
+                        oe.add_equal(ids[i], ids[j])
+                    }
+                }
+            }
+            oe
+        }
+        .Intersect | .IntersectAll => {
+            // Surviving rows belong to BOTH inputs: union constraints (orderings cleared).
+            let oe = OrderAndEquiv.empty()
+            for c in left.classes { if c.len() >= 2 { for x in c[1..] { oe.add_equal(c[0], x) } } }
+            for c in right.classes { if c.len() >= 2 { for x in c[1..] { oe.add_equal(c[0], x) } } }
+            for c in left.consts { oe.add_const(c, left.const_expr_of(c)) }
+            for c in right.consts { oe.add_const(c, right.const_expr_of(c)) }
+            for c in left.non_nulls { oe.add_non_null(c) }
+            for c in right.non_nulls { oe.add_non_null(c) }
+            for fd in left.fds { oe.add_fd(fd.from, fd.to, fd.unique && kind == .Intersect) }
+            for fd in right.fds { oe.add_fd(fd.from, fd.to, fd.unique && kind == .Intersect) }
+            if kind == .Intersect { oe.add_fd(ids, ids, true) }
+            oe
+        }
+        .Except | .ExceptAll => {
+            // Surviving rows are a subset of `left` (orderings cleared conservatively).
+            let oe: OrderAndEquiv = left.clone()
+            oe.orderings = []
+            if kind == .Except { oe.add_fd(ids, ids, true) }
+            oe
+        }
+    }
+}
+
+/// Prints `p` indented like `Plan.describe`, annotating each node with its non-empty `OrderAndEquiv` summary.
+pub fn describe_with_equiv(p: Plan, ctx: EquivContext, depth: u64, mut out: Vec<str>) -> OrderAndEquiv {
+    let line: str = plan_node_line(p)
+    let oe: OrderAndEquiv = equiv_of(p, ctx)
+    let note: str = oe.summary()
+    let full: str = if note.len() > 0 { "${std.text.repeat("  ", depth)}$line  [$note]" } else { "${std.text.repeat("  ", depth)}$line" }
+    out.push(move full)
+    for i in p.inputs() { let _ = describe_with_equiv(i, ctx, depth + 1, mut out) }
+    oe
+}
+
+priv fn plan_node_line(p: Plan) -> str {
+    match p {
+        .One => "one row",
+        .Rows { rows, .. } => "${rows.len()} rows",
+        .Held { table, .. } => "metadata $table",
+        .Scan { table, ids, filter, .. } => "scan $table [${list(ids)}] ${describe_all(filter)}",
+        .Filter { all, .. } => "filter ${describe_all(all)}",
+        .Project { items, .. } => {
+            let parts: Vec<str> = []
+            for (id, e) in items { parts.push("#$id = ${e.describe()}") }
+            "project ${std.text.join(parts, ", ")}"
+        }
+        .Join { join, .. } => "${if join.nearest { "asof " } else if join.latest is .Some(_) { "latest " } else { "" }}${short("${join.kind}")} join ${describe_all(join.on)}",
+        .Region { inner: reg } => {
+            let kinds: Vec<str> = ["${short("${h.join.kind}")} on ${describe_all(h.join.on)}" for h in reg.hung]
+            "region of ${reg.parts.len()} where ${describe_all(reg.all)}; ${std.text.join(kinds, "; ")}"
+        }
+        .Aggregate { agg, .. } => {
+            let parts: Vec<str> = []
+            for (id, e) in agg.keys { parts.push("#$id = ${e.describe()}") }
+            for a in agg.aggs { parts.push("#${a.id} = ${short("${a.kind}")}(${describe_all(a.arg)})") }
+            "aggregate ${std.text.join(parts, ", ")}"
+        }
+        .Sort { keys, limit, .. } => "sort ${keys.len()} keys${if limit is .Some(n) { ", limit $n" } else { "" }}",
+        .Cut { keys, limit, offset, percent, .. } => "sort ${keys.len()} keys, limit ${limit.describe()}${if percent { "%" } else { "" }} after ${offset.describe()}",
+        .Window { calls, .. } => "window ${calls.len()} calls",
+        .Match { spec, .. } => "match ${std.text.join(spec.names, " ")} where ${std.text.join([describe_all(all) for all in spec.tests], "; ")}",
+        .Unnest { lists, ids, .. } => "unnest ${std.text.join([e.describe() for e in lists], ", ")} as ${list(ids)}",
+        .Set { kind, .. } => short("$kind"),
+        .Shared { query, .. } => "shared $query",
+        .Recurse { cycle, .. } => "repeat, with shared ${cycle.work} as the rows before",
+        .Stored { table, .. } => "stored $table",
+    }
+}
