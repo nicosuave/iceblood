@@ -1,0 +1,189 @@
+/// Fused SIMD bit-unpacking and `u32x4` delta prefix-sum decoding for posting row blocks (`abc`, arXiv:2611.28555).
+///
+/// Posting row blocks store `gap[i] = row[i] - prev - 1` (with `prev = from - 1`).
+/// For every 4-lane vector `v = [g0, g1, g2, g3]`, the inclusive prefix sum is:
+///   `v += shl1(v); v += shl2(v); v += [1, 2, 3, 4]; v += broadcast(carry); carry = v[3]`
+/// When a block has no exceptions and `from + n * ((1 << w) + 1) <= u32::MAX`, 32-bit overflow is impossible and
+/// bit-unpacking fuses directly into the `u32x4` prefix sum in registers without an intermediate memory pass.
+namespace fts
+
+/// Fused bit-unpacking + `u32x4` prefix-sum fast path for packed row-delta blocks without exceptions.
+/// Returns `true` if the block was decoded (or fails `Damaged` if the final row does not match `last`),
+/// and `false` to fall back to `take_packed` + [[delta_prefix_sum]].
+@overflow(wrap)
+fn take_rows_fused(b: [u8], len: u64, n: u64, from: u32, last: u32, mut out: Vec<u32>) -> bool fails { Damaged } {
+    if n == 0 || len == 0 || len > b.len() { return false }
+    let header: u8 = b[0]
+    if header & EXCEPTIONS != 0 { return false }
+    let width: u32 = header.to_u32()
+    if width > 25 { return false }
+    let payload_len: u64 = packed_len(n, width)
+    if payload_len + 1 != len { return false }
+    if last < from { fail damaged("the last row of a block") }
+    if width == 0 {
+        if from.to_u64() + n - 1 != last.to_u64() { fail damaged("the last row of a block") }
+        let start: u64 = out.len()
+        out.reserve(n)
+        for _ in 0..n { out.push(0) }
+        fill_contiguous(from, mut out[start..start + n])
+        return true
+    }
+    // Check once that `u32` prefix-sum accumulation cannot wrap around 2^32.
+    let max_span: u64 = n * ((1u64 << width) + 1)
+    if from.to_u64() + max_span > 0xffff_ffff { return false }
+    let start: u64 = out.len()
+    out.reserve(n)
+    for _ in 0..n { out.push(0) }
+    let payload: [u8] = b[1..b.len()]
+    let (done, next_u32) = unpack_eights_prefix(payload, n, width, from, mut out[start..start + n])
+    let next: u64 = next_u32.to_u64()
+    if done < n {
+        let mask: u64 = (1u64 << width) - 1
+        let w: u64 = width.to_u64()
+        let bit: u64 = done * w
+        let i: u64 = done
+        while i < n && (bit >> 3) + 8 <= payload.len() {
+            let g: u64 = std.bytes.load_u64_le(payload, bit >> 3) >> (bit & 7).to_u32() & mask
+            let x: u64 = next + g
+            out[start + i] = x.to_u32()
+            next = x + 1
+            bit += w
+            i += 1
+        }
+        while i < n {
+            let v: u64 = 0
+            let at: u64 = bit >> 3
+            for k in 0..8u64 { if at + k < payload.len() { v |= payload[at + k].to_u64() << (8 * k).to_u32() } }
+            let g: u64 = v >> (bit & 7).to_u32() & mask
+            let x: u64 = next + g
+            out[start + i] = x.to_u32()
+            next = x + 1
+            bit += w
+            i += 1
+        }
+    }
+    if next != last.to_u64() + 1 { fail damaged("the last row of a block") }
+    true
+}
+
+/// Fills `out` with `from, from + 1, ..., from + out.len() - 1` using `u32x4`.
+@overflow(wrap)
+priv fn fill_contiguous(from: u32, mut out: [u32]) {
+    let v: simd<u32, 4> = std.simd.u32x4.splat(from) + std.simd.u32x4.from_array([0u32, 1u32, 2u32, 3u32])
+    let step: simd<u32, 4> = std.simd.u32x4.splat(4u32)
+    let i: u64 = 0
+    while i + 4 <= out.len() {
+        std.simd.u32x4.store_slice(v, mut out, i)
+        v = v + step
+        i += 4
+    }
+    while i < out.len() {
+        out[i] = from + i.to_u32()
+        i += 1
+    }
+}
+
+/// Computes `v += shl1(v); v += shl2(v); v += [1, 2, 3, 4]; v += carry` for one `u32x4` of `gap = delta - 1`.
+@inline(always)
+@overflow(wrap)
+priv fn prefix4(v: simd<u32, 4>, carry: simd<u32, 4>, ramp: simd<u32, 4>) -> simd<u32, 4> {
+    let a: [u32; 4] = std.simd.u32x4.to_array(v)
+    let s1: simd<u32, 4> = v + std.simd.u32x4.from_array([0u32, a[0], a[1], a[2]])
+    let b: [u32; 4] = std.simd.u32x4.to_array(s1)
+    let s2: simd<u32, 4> = s1 + std.simd.u32x4.from_array([0u32, 0u32, b[0], b[1]])
+    (s2 + ramp) + carry
+}
+
+/// Fused 8-wide bit-unpack + `u32x4` delta prefix sum. Returns `(count_decoded, next_from)`.
+/// Caller guarantees `from + n * ((1 << width) + 1) <= 0xffff_ffff`, so `u32` prefix sums cannot overflow.
+@overflow(wrap)
+priv fn unpack_eights_prefix(b: [u8], n: u64, width: u32, from: u32, mut out: [u32]) -> (u64, u32) requires n <= out.len() {
+    if width == 0 || width > 25 { return (0, from) }
+    let w: u64 = width.to_u64()
+    let half: u64 = w / 2
+    let (to, by): ([u8; 32], [u32; 8]) = ([0u8; 32], [0u32; 8])
+    for i in 0..8u64 {
+        let bit: u64 = if i < 4 { i * w } else { i * w - half * 8 }
+        for k in 0..4u64 { to[i * 4 + k] = (bit / 8 + k).to_u8() }
+        by[i] = (bit & 7).to_u32()
+    }
+    let (order, shift): (simd<u8, 32>, simd<u32, 8>) = (std.simd.u8x32.from_array(to), std.simd.u32x8.from_array(by))
+    let mask: simd<u32, 8> = std.simd.u32x8.splat((1u32 << width) - 1)
+    let ramp: simd<u32, 4> = std.simd.u32x4.from_array([1u32, 2u32, 3u32, 4u32])
+    let carry: simd<u32, 4> = std.simd.u32x4.splat(from - 1u32)
+    let last_written: u32 = from - 1u32
+    let (g, p): (u64, u64) = (0, 0)
+    while g + 8 <= n && p + half + 16 <= b.len() {
+        let x: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(b, p))
+        let y: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(b, p + half))
+        let j: simd<u8, 32> = std.simd.u8x32.from_array([
+            x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15],
+            y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7], y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15],
+        ])
+        let t: [u8; 32] = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(j, order))
+        let u: [u32; 8] = std.simd.u32x8.to_array((std.simd.u32x8.load(t[0..32], 0) >> shift) & mask)
+        let lo_in: simd<u32, 4> = std.simd.u32x4.from_array([u[0], u[1], u[2], u[3]])
+        let hi_in: simd<u32, 4> = std.simd.u32x4.from_array([u[4], u[5], u[6], u[7]])
+        let lo: simd<u32, 4> = prefix4(lo_in, carry, ramp)
+        std.simd.u32x4.store_slice(lo, mut out, g)
+        let lo_arr: [u32; 4] = std.simd.u32x4.to_array(lo)
+        let hi: simd<u32, 4> = prefix4(hi_in, std.simd.u32x4.splat(lo_arr[3]), ramp)
+        std.simd.u32x4.store_slice(hi, mut out, g + 4)
+        let hi_arr: [u32; 4] = std.simd.u32x4.to_array(hi)
+        last_written = hi_arr[3]
+        carry = std.simd.u32x4.splat(last_written)
+        g += 8
+        p += w
+    }
+    (g, last_written + 1u32)
+}
+
+/// In-place `u32x4` SIMD delta prefix sum over `out` (`out[i] = prev + 1 + gap[i]`, starting from `from`).
+/// Returns `false` if any addition overflows `u32` or the final row does not equal `last`.
+@overflow(wrap)
+fn delta_prefix_sum(mut out: [u32], from: u32, last: u32) -> bool {
+    let n: u64 = out.len()
+    if n == 0 || last < from { return false }
+    let ramp: simd<u32, 4> = std.simd.u32x4.from_array([1u32, 2u32, 3u32, 4u32])
+    let i: u64 = 0
+    let next: u64 = from.to_u64()
+    let or_gaps: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let carry: simd<u32, 4> = std.simd.u32x4.splat(from - 1u32)
+    let prev: u32 = from - 1u32
+    while i + 4 <= n {
+        let v: simd<u32, 4> = std.simd.u32x4.load_slice(out, i)
+        or_gaps = or_gaps | v
+        let r: simd<u32, 4> = prefix4(v, carry, ramp)
+        std.simd.u32x4.store_slice(r, mut out, i)
+        let ra: [u32; 4] = std.simd.u32x4.to_array(r)
+        prev = ra[3]
+        carry = std.simd.u32x4.splat(prev)
+        i += 4
+    }
+    if i > 0 {
+        // Fast overflow proof: if every gap < 2^23 and `from + n * (2^23 + 1) <= 0xffff_ffff`,
+        // no 32-bit wrap could occur in any SIMD lane.
+        let oa: [u32; 4] = std.simd.u32x4.to_array(or_gaps)
+        let hi_bits: u32 = (oa[0] | oa[1] | oa[2] | oa[3]) >> 23
+        if hi_bits != 0 || from.to_u64() + i * ((1u64 << 23) + 1) > 0xffff_ffff {
+            if !strictly_increasing(out[0..i], from) { return false }
+        }
+        next = prev.to_u64() + 1
+    }
+    while i < n {
+        let x: u64 = next + out[i].to_u64()
+        out[i] = x.to_u32()
+        next = x + 1
+        i += 1
+    }
+    next == last.to_u64() + 1
+}
+
+/// Cold fallback verifying strict monotonicity `from <= out[0] < out[1] < ...` when gaps are large.
+priv fn strictly_increasing(xs: [u32], from: u32) -> bool {
+    if xs.len() == 0 || xs[0] < from { return false }
+    for k in 1..xs.len() {
+        if xs[k] <= xs[k - 1] { return false }
+    }
+    true
+}

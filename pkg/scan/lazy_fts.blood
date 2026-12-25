@@ -1,0 +1,1184 @@
+/// S3-native lazy posting-block range-GETs for BM25 top-K ranking (`SV6` / Doris 4.2 `SNII`).
+///
+/// Posting lists whose rows+counts payload exceeds [[LAZY_LIST_THRESHOLD]] are opened from their
+/// block directory alone in round 1 (while small/rare lists are fetched eagerly in 1 round-trip).
+/// Directory bounds drive best-first Block-Max MAXSCORE pruning across 4096-row windows:
+/// only unpruned blocks and their needed document-length pieces are fetched via coalesced range-GETs.
+namespace scan
+
+/// Posting lists whose rows+counts payload exceeds this threshold use directory-first lazy block fetching.
+/// Smaller lists stay on the 1-RTT eager path.
+pub const LAZY_LIST_THRESHOLD: u64 = 65_536
+
+/// Maximum gap (bytes) between nearby lazy spans on the same shelf merged into one request.
+priv const LAZY_COALESCE_GAP: u64 = 8_192
+
+/// Maximum size (bytes) of a single coalesced lazy range-GET span.
+priv const LAZY_MAX_SPAN: u64 = 1_048_576
+
+/// Maximum number of document-length pieces (~64 KiB each) fetched up front in round 1 alongside
+/// directories; larger tables defer length pieces and fetch only pieces touched by unpruned windows.
+priv const EAGER_SIZES_PIECES: u64 = 4
+
+/// A 4096-row scoring window of a shelf with its directory-derived upper-bound score.
+@derive(Copy)
+priv struct LazyWin {
+    priv shelf: u64,
+    priv from: u64,
+    priv to: u64,
+    priv upper: f64,
+}
+
+/// Top-K candidate tracker shared across all shelves in a lazy ranking.
+priv struct LazyTop {
+    priv want: u64,
+    priv full: u64,
+    priv rows: Vec<(f64, u64, u64)> = [],
+    priv bar: f64 = 0.0,
+}
+
+/// A candidate row whose essential terms passed `bar` and awaits unloaded non-essential lazy blocks.
+@derive(Copy)
+priv struct Deferred {
+    priv win_pos: u64,
+    priv shelf: u64,
+    priv row: u64,
+    priv score: f64,
+    priv next_j: u64,
+}
+
+/// A byte range to slice from a coalesced lazy fetch batch.
+@derive(Copy)
+priv struct FetchNeed {
+    priv shelf: u64,
+    priv from: u64,
+    priv to: u64,
+    /// 0 = block rows, 1 = block ranks, 2 = document-lengths piece.
+    priv kind: u8,
+    /// Index into deduplicated `blocks` (kind 0/1) or piece index (kind 2).
+    priv target: u64,
+}
+
+/// Per-window MAXSCORE partition computed from directory bounds alone.
+priv struct WinPlan {
+    priv shelf: u64,
+    priv from: u64,
+    priv to: u64,
+    /// `(term_bound, term_index)` sorted ascending by `term_bound`.
+    priv bounds: Vec<(f64, u64)>,
+    priv up_to: Vec<f64>,
+    priv all: f64,
+    priv few: u64,
+}
+
+@inline
+priv fn lazy_score(f: WordScore, weight: f64, count: u32, length: u32) -> f64 {
+    weight - weight / (1.0 + count.to_f64() / (f.base + f.slope * length.to_f64()))
+}
+
+priv fn LazyTop.add(mut t: LazyTop, score: f64, shelf: u64, row: u64) {
+    t.rows.push((score, shelf, row))
+    if t.rows.len() >= t.full { t.cut() }
+}
+
+priv fn LazyTop.cut(mut t: LazyTop) {
+    if t.rows.len() < t.want { return }
+    let scores: Vec<f64> = [x for (x, _, _) in t.rows]
+    t.bar = std.num.max(t.bar, nth(mut scores, t.want) * SLACK)
+    let bar: f64 = t.bar
+    t.rows = [x for x in t.rows if x.0 >= bar]
+    t.full = std.num.max(t.full, t.rows.len() * 2)
+}
+
+/// Whether at least one entry is large enough to benefit from directory-first lazy block fetching.
+priv fn has_lazy_lists(entries: Vec<Vec<(u64, fts.Entry)>>, n: u64) -> bool {
+    for es in entries {
+        for (_, e) in es {
+            if is_lazy_entry(e, n) { return true }
+        }
+    }
+    false
+}
+
+@inline
+priv fn is_lazy_entry(e: fts.Entry, n: u64) -> bool {
+    e.payload_size() > LAZY_LIST_THRESHOLD && e.n > std.u64.saturating_mul(n, 4)
+}
+
+/// Runs directory-first lazy Block-Max MAXSCORE over `shelves` and returns the exact same top-`n`
+/// rows (plus ties within [[SLACK]]) as the eager path.
+priv fn best_lazy(
+    shelves: Vec<Shelf>,
+    loose: Vec<u64>,
+    of: WholeTable,
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    wanted: Vec<bool>,
+    gone: Vec<Vec<u64>>,
+    words: Vec<Vec<u8>>,
+    f: WordScore,
+    n: u64,
+    pool: objstore.Pool,
+) -> Option<BestRows> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let eager_sizes: bool = should_fetch_sizes_eagerly(shelves, wanted)
+    let .Some((walks, sizes)) = open_lazy_lists(shelves, entries, wanted, n, eager_sizes, pool)? else { return .None }
+    let r_bounds: Result<Vec<Vec<Vec<f64>>>, fts.Damaged> = try precompute_bounds(entries, walks, f)
+    let .Ok(bbounds) = move r_bounds else { return .None }
+    let r_erows: Result<Vec<Vec<Option<Vec<u32>>>>, fts.Damaged> = try precompute_small_eager_rows(entries, walks, f)
+    let .Ok(erows) = move r_erows else { return .None }
+    let wins: Vec<LazyWin> = build_windows(shelves, entries, walks, bbounds, erows)
+    if wins.len() == 0 { return .None }
+    let done: Vec<bool> = Vec.filled<bool>(wins.len(), false)
+    let top = LazyTop { want: n, full: std.num.max(n * 2, 64) }
+    if eager_sizes {
+        let r_bar: Result<f64, fts.Damaged> = try eager_seed_bar(shelves, entries, walks, sizes, gone, f, n)
+        match move r_bar {
+            .Ok(b) => { top.bar = std.num.max(top.bar, b) }
+            .Err(_) => return .None,
+        }
+    }
+    let wave: u64 = 0
+    let seed_cap: u64 = 16
+    loop {
+        let active: Vec<u64> = active_windows(wins, done, top.bar)
+        if active.len() == 0 { break }
+        if top.bar == 0.0 {
+            let batch: Vec<u64> = pick_seed_batch(active, entries, walks, erows, f, wins, n, seed_cap)
+            let ok: bool = run_seed_wave(shelves, entries, mut walks, mut sizes, bbounds, erows, gone, f, n, wins, batch, mut done, mut top, pool)?
+            if !ok { return .None }
+            seed_cap = std.num.min(seed_cap * 2, active.len() + 1)
+        } else {
+            let batch: Vec<u64> = pick_pruned_batch(move active, wins, walks, bbounds, erows, top.bar, wave)
+            let ok: bool = run_pruned_wave(shelves, entries, mut walks, mut sizes, bbounds, erows, gone, f, wins, batch, mut done, mut top, pool)?
+            if !ok { return .None }
+        }
+        top.cut()
+        wave += 1
+    }
+    if top.rows.len() < n { return .None }
+    let scores: Vec<f64> = [x for (x, _, _) in top.rows]
+    let last: f64 = nth(mut scores, n) * SLACK
+    let some: Vec<(u64, u64)> = [(s, row) for (x, s, row) in top.rows if x >= last]
+    if !ensure_winner_blocks(shelves, mut walks, mut sizes, some, pool)? { return .None }
+    let r: Result<BestRows, fts.Damaged> = try told_of(shelves, of.data, entries, walks, sizes, words, some)
+    match move r {
+        .Ok(x) => {
+            for s in sizes { for b in s { x.pieces += 1; if b.len() > 0 { x.read += 1 } } }
+            for d in loose {
+                x.rows.push(FileRows { url: of.data[d].url.clone(), file: d, rows: other_rows(of.data[d].rows, of.gone[d]) })
+                x.tallies.push(Tally {})
+            }
+            .Some(move x)
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn should_fetch_sizes_eagerly(shelves: Vec<Shelf>, wanted: Vec<bool>) -> bool {
+    let total: u64 = 0
+    for s in 0..shelves.len() { if wanted[s] { total += pieces_of(shelves[s].part) } }
+    total <= EAGER_SIZES_PIECES
+}
+
+/// Round 1: fetches full lists for small terms, only the block directory for large terms,
+/// and optionally all document-length pieces when there are at most [[EAGER_SIZES_PIECES]].
+priv fn open_lazy_lists(
+    shelves: Vec<Shelf>,
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    wanted: Vec<bool>,
+    n: u64,
+    eager_sizes: bool,
+    pool: objstore.Pool,
+) -> Option<(Vec<Vec<fts.Walk>>, Vec<Vec<Vec<u8>>>)> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let spans: Vec<(u64, fts.Span)> = []
+    for s in 0..shelves.len() {
+        if !wanted[s] { continue }
+        for (_, e) in entries[s] {
+            if is_lazy_entry(e, n) {
+                if e.dir_at() is .Some(x) { spans.push((s, x)) }
+            } else {
+                if e.rows_at() is .Some(x) { spans.push((s, x)) }
+                if e.counts_at() is .Some(x) { spans.push((s, x)) }
+            }
+        }
+        if eager_sizes {
+            for i in 0..pieces_of(shelves[s].part) { spans.push((s, shelves[s].part.sizes_at(i))) }
+        }
+    }
+    let got: Vec<Vec<u8>> = read_spans(spans, shelves, pool)?
+    let next: u64 = 0
+    // `(shelf, entry_idx, is_lazy, span_a, span_b)`
+    let lists: Vec<(u64, u64, bool, Option<u64>, Option<u64>)> = []
+    let sizes: Vec<Vec<Vec<u8>>> = [[] for _ in shelves]
+    for s in 0..shelves.len() {
+        if !wanted[s] { continue }
+        for k in 0..entries[s].len() {
+            let e: view fts.Entry = entries[s][k].1
+            if is_lazy_entry(e, n) {
+                let dir_idx: Option<u64> = if e.dir_at() is .Some(_) { let p: u64 = next; next += 1; .Some(p) } else { .None }
+                lists.push((s, k, true, dir_idx, .None))
+            } else {
+                let (list, ranks): (Option<u64>, Option<u64>) = (.None, .None)
+                if e.rows_at() is .Some(_) { list = .Some(next); next += 1 }
+                if e.counts_at() is .Some(_) { ranks = .Some(next); next += 1 }
+                lists.push((s, k, false, list, ranks))
+            }
+        }
+        let pcs: u64 = pieces_of(shelves[s].part)
+        for _ in 0..pcs {
+            if eager_sizes { sizes[s].push(std.mem.take(mut got[next])); next += 1 } else { sizes[s].push([]) }
+        }
+    }
+    let opened: Vec<Result<fts.Walk, fts.Damaged>> = std.tasks.par_map<(u64, u64, bool, Option<u64>, Option<u64>), Result<fts.Walk, fts.Damaged>>(lists, |x: (u64, u64, bool, Option<u64>, Option<u64>)| -> Result<fts.Walk, fts.Damaged> {
+        let none: Vec<u8> = []
+        if x.2 {
+            try entries[x.0][x.1].1.walk_dir(shelves[x.0].part, if x.3 is .Some(i) { got[i][..] } else { none[..] })
+        } else {
+            try entries[x.0][x.1].1.walk(shelves[x.0].part, if x.3 is .Some(i) { got[i][..] } else { none[..] }, if x.4 is .Some(i) { got[i][..] } else { none[..] })
+        }
+    })
+    let walks: Vec<Vec<fts.Walk>> = [[] for _ in shelves]
+    let k: u64 = 0
+    for w in move opened {
+        let .Ok(walk) = move w else { return .None }
+        walks[lists[k].0].push(move walk)
+        k += 1
+    }
+    .Some((move walks, move sizes))
+}
+
+/// Computes the exact BM25 score upper bound of every block from the directories alone.
+priv fn precompute_bounds(entries: Vec<Vec<(u64, fts.Entry)>>, walks: Vec<Vec<fts.Walk>>, f: WordScore) -> Vec<Vec<Vec<f64>>> fails { fts.Damaged } {
+    let out: Vec<Vec<Vec<f64>>> = []
+    let pairs: Vec<(u32, u32)> = []
+    for s in 0..entries.len() {
+        let shelf_b: Vec<Vec<f64>> = []
+        for k in 0..entries[s].len() {
+            let weight: f64 = f.words[entries[s][k].0].1
+            let w: view fts.Walk = walks[s][k]
+            let bs: Vec<f64> = Vec.with_capacity<f64>(w.len())
+            for b in 0..w.len() {
+                let best: f64 = 0.0
+                if weight > 0.0 {
+                    w.best(b, mut pairs)?
+                    for (c, len) in pairs { best = std.num.max(best, lazy_score(f, weight, c, len)) }
+                }
+                bs.push(best)
+            }
+            shelf_b.push(move bs)
+        }
+        out.push(move shelf_b)
+    }
+    out
+}
+
+/// Decodes small eager positive-weight lists (<= 2048 rows) once so empty windows spanned by
+/// coarse sparse blocks are pruned before scheduling any lazy range-GETs.
+priv fn precompute_small_eager_rows(
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    walks: Vec<Vec<fts.Walk>>,
+    f: WordScore,
+) -> Vec<Vec<Option<Vec<u32>>>> fails { fts.Damaged } {
+    let out: Vec<Vec<Option<Vec<u32>>>> = []
+    let (rows, counts): (Vec<u32>, Vec<u32>) = ([], [])
+    for s in 0..entries.len() {
+        let shelf_r: Vec<Option<Vec<u32>>> = []
+        for k in 0..entries[s].len() {
+            let wk: view fts.Walk = walks[s][k]
+            if !wk.is_lazy() && f.words[entries[s][k].0].1 > 0.0 && wk.n > 0 && wk.n <= 2048 {
+                let all: Vec<u32> = Vec.with_capacity<u32>(wk.n)
+                for b in 0..wk.len() {
+                    wk.read(b, mut rows, mut counts)?
+                    all.append_copy(rows)
+                }
+                shelf_r.push(.Some(move all))
+            } else {
+                shelf_r.push(.None)
+            }
+        }
+        out.push(move shelf_r)
+    }
+    out
+}
+
+@inline
+priv fn term_has_row_in(wk: fts.Walk, er: Option<Vec<u32>>, from: u64, to: u64) -> bool {
+    if er is .Some(xs) {
+        let i: u64 = std.slice.partition_point<u32>(xs, |x: u32| -> bool { x.to_u64() < from })
+        return i < xs.len() && xs[i].to_u64() < to
+    }
+    wk.has_row_in(from, to)
+}
+
+/// Builds all non-zero 4096-row windows across all shelves and sorts them by descending upper bound.
+priv fn build_windows(
+    shelves: Vec<Shelf>,
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    walks: Vec<Vec<fts.Walk>>,
+    bbounds: Vec<Vec<Vec<f64>>>,
+    erows: Vec<Vec<Option<Vec<u32>>>>,
+) -> Vec<LazyWin> {
+    let wins: Vec<LazyWin> = []
+    for s in 0..shelves.len() {
+        let nt: u64 = entries[s].len()
+        if nt == 0 { continue }
+        let rows: u64 = shelves[s].part.rows
+        let cur: Vec<u64> = Vec.filled<u64>(nt, 0)
+        let a: u64 = 0
+        while a < rows {
+            let z: u64 = std.num.min(a + WINDOW, rows)
+            let upper: f64 = 0.0
+            for k in 0..nt {
+                let w: view fts.Walk = walks[s][k]
+                let i: u64 = cur[k]
+                while i < w.len() && w.span(i).1 < a { i += 1 }
+                cur[k] = i
+                let m: f64 = 0.0
+                if term_has_row_in(w, erows[s][k], a, z) {
+                    let j: u64 = i
+                    while j < w.len() && w.span(j).0 < z {
+                        m = std.num.max(m, bbounds[s][k][j])
+                        j += 1
+                    }
+                }
+                upper += m
+            }
+            if upper > 0.0 { wins.push(LazyWin { shelf: s, from: a, to: z, upper: upper }) }
+            a = z
+        }
+    }
+    wins.sort_by(|x: LazyWin, y: LazyWin| -> std.Ordering { std.f64.to_bits(y.upper).cmp(std.f64.to_bits(x.upper)) })
+    wins
+}
+
+/// Computes a sound lower bound on the `n`-th best score using only eager terms (when `sizes` are loaded).
+priv fn eager_seed_bar(
+    shelves: Vec<Shelf>,
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    walks: Vec<Vec<fts.Walk>>,
+    sizes: Vec<Vec<Vec<u8>>>,
+    gone: Vec<Vec<u64>>,
+    f: WordScore,
+    n: u64,
+) -> f64 fails { fts.Damaged } {
+    let any_eager: bool = false
+    for s in 0..walks.len() {
+        for k in 0..walks[s].len() {
+            if !walks[s][k].is_lazy() && f.words[entries[s][k].0].1 > 0.0 { any_eager = true }
+        }
+    }
+    if !any_eager { return 0.0 }
+    let seed = LazyTop { want: n, full: std.num.max(n * 2, 64) }
+    let sums: Vec<f64> = Vec.filled<f64>(WINDOW, 0.0)
+    let hit: Vec<u64> = Vec.filled<u64>(WINDOW / 64, 0)
+    let lengths = fts.no_lengths()
+    for s in 0..shelves.len() {
+        let eager_terms: Vec<u64> = [k for k in 0..walks[s].len() if !walks[s][k].is_lazy() && f.words[entries[s][k].0].1 > 0.0]
+        if eager_terms.len() == 0 { continue }
+        let rs: Vec<Reader> = [Reader { weight: f.words[entries[s][k].0].1 } for k in eager_terms]
+        lengths.piece = std.u64.MAX
+        let next_gone: u64 = 0
+        let a: u64 = 0
+        while a < shelves[s].part.rows {
+            let z: u64 = std.num.min(a + WINDOW, shelves[s].part.rows)
+            let piece: [u8] = sizes[s][a / fts.SIZES]
+            if piece.len() > 0 {
+                let any_in: bool = false
+                for t in 0..eager_terms.len() {
+                    let k: u64 = eager_terms[t]
+                    rs[t].block = walks[s][k].seek(rs[t].block, a)
+                    if rs[t].block < walks[s][k].len() && walks[s][k].span(rs[t].block).0 < z { any_in = true }
+                }
+                if any_in {
+                    if lengths.piece != a / fts.SIZES { lengths.open(shelves[s].part, a / fts.SIZES, piece)? }
+                    for t in 0..eager_terms.len() {
+                        let k: u64 = eager_terms[t]
+                        let w: view fts.Walk = walks[s][k]
+                        let i: u64 = rs[t].block
+                        while i < w.len() && w.span(i).0 < z {
+                            open_at(mut rs[t], w, i, a)?
+                            let m: u64 = rs[t].next
+                            while m < rs[t].rows.len() && rs[t].rows[m].to_u64() < z {
+                                let row: u64 = rs[t].rows[m].to_u64()
+                                let off: u64 = row - a
+                                hit[off / 64] = hit[off / 64] | (1u64 << (off % 64))
+                                sums[off] = sums[off] + lazy_score(f, rs[t].weight, rs[t].counts[m], lengths.words(piece, row)?)
+                                m += 1
+                            }
+                            rs[t].next = m
+                            i += 1
+                        }
+                    }
+                    for h in 0..hit.len() {
+                        let bits: u64 = hit[h]
+                        hit[h] = 0
+                        while bits != 0 {
+                            let off: u64 = h * 64 + bits.trailing_zeros()
+                            bits &= bits - 1
+                            let score: f64 = sums[off]
+                            sums[off] = 0.0
+                            let row: u64 = a + off
+                            while next_gone < gone[s].len() && gone[s][next_gone] < row { next_gone += 1 }
+                            if next_gone == gone[s].len() || gone[s][next_gone] != row { seed.add(score, s, row) }
+                        }
+                    }
+                }
+            }
+            a = z
+        }
+    }
+    seed.cut()
+    seed.bar
+}
+
+/// Unfinished windows whose upper bound still meets `bar` (`wins` is descending by `upper`).
+priv fn active_windows(wins: Vec<LazyWin>, done: Vec<bool>, bar: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..wins.len() {
+        if wins[i].upper < bar { break }
+        if !done[i] { out.push(i) }
+    }
+    out
+}
+
+/// Picks an initial seed batch of top-upper-bound windows to establish `top.bar`.
+/// When eager positive-weight terms exist, batches up to `max(cap, 64)` eager-overlapping windows
+/// in one round-trip instead of stopping early on lazy common-word row counts.
+priv fn pick_seed_batch(
+    active: Vec<u64>,
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    walks: Vec<Vec<fts.Walk>>,
+    erows: Vec<Vec<Option<Vec<u32>>>>,
+    f: WordScore,
+    wins: Vec<LazyWin>,
+    n: u64,
+    cap: u64,
+) -> Vec<u64> {
+    let eager_cap: u64 = std.num.min(active.len(), std.num.max(cap, 64))
+    let eager_out: Vec<u64> = []
+    for idx in active[0..eager_cap] {
+        let w: LazyWin = wins[idx]
+        let has_eager: bool = for k in 0..walks[w.shelf].len() {
+            if walks[w.shelf][k].is_lazy() || f.words[entries[w.shelf][k].0].1 == 0.0 { continue }
+            let wk: view fts.Walk = walks[w.shelf][k]
+            let b: u64 = wk.seek(0, w.from)
+            if b < wk.len() && wk.span(b).0 < w.to && term_has_row_in(wk, erows[w.shelf][k], w.from, w.to) { break true }
+        } else { false }
+        if has_eager {
+            eager_out.push(idx)
+        } else if eager_out.len() > 0 {
+            break
+        }
+    }
+    if eager_out.len() > 0 { return eager_out }
+    let target_rows: u64 = std.num.max(n * 4, 256)
+    let limit: u64 = std.num.min(active.len(), cap)
+    let out: Vec<u64> = []
+    let est_rows: u64 = 0
+    for idx in active[0..limit] {
+        out.push(idx)
+        let w: LazyWin = wins[idx]
+        let best_rows: u64 = 0
+        for k in 0..walks[w.shelf].len() {
+            let wk: view fts.Walk = walks[w.shelf][k]
+            let b: u64 = wk.seek(0, w.from)
+            let cnt: u64 = 0
+            while b < wk.len() && wk.span(b).0 < w.to {
+                cnt += wk.block_rows(b)
+                b += 1
+            }
+            best_rows = std.num.max(best_rows, cnt)
+        }
+        est_rows += best_rows
+        if out.len() >= 4 && est_rows >= target_rows { break }
+    }
+    out
+}
+
+/// Picks the next batch of active windows once `top.bar > 0.0`.
+priv fn pick_pruned_batch(
+    move active: Vec<u64>,
+    wins: Vec<LazyWin>,
+    walks: Vec<Vec<fts.Walk>>,
+    bbounds: Vec<Vec<Vec<f64>>>,
+    erows: Vec<Vec<Option<Vec<u32>>>>,
+    bar: f64,
+    wave: u64,
+) -> Vec<u64> {
+    if wave >= 2 || active.len() <= 64 { return active }
+    // If the 64th window ties the tail (flat score plateau), another wave cannot prune more.
+    if wins[active[63]].upper <= wins[active[active.len() - 1]].upper { return active }
+    // If all remaining active windows need few missing essential blocks, finish in one round-trip.
+    let missing_est: u64 = 0
+    for idx in active {
+        let w: LazyWin = wins[idx]
+        let p: WinPlan = plan_window(w, walks[w.shelf], bbounds[w.shelf], erows[w.shelf], bar)
+        for (_, k) in p.bounds[p.few..] {
+            let wk: view fts.Walk = walks[w.shelf][k]
+            if !wk.is_lazy() { continue }
+            let b: u64 = wk.seek(0, w.from)
+            while b < wk.len() && wk.span(b).0 < w.to {
+                if !wk.has_block(b) { missing_est += 1 }
+                b += 1
+            }
+        }
+        if missing_est > 256 { break }
+    }
+    if missing_est <= 256 { active } else { active[0..64].to_vec() }
+}
+
+/// Computes per-window term bounds and MAXSCORE essential/non-essential split from `bbounds`.
+priv fn plan_window(w: LazyWin, walks: Vec<fts.Walk>, bbounds: Vec<Vec<f64>>, erows: Vec<Option<Vec<u32>>>, bar: f64) -> WinPlan {
+    let bounds: Vec<(f64, u64)> = []
+    for k in 0..walks.len() {
+        let wk: view fts.Walk = walks[k]
+        let m: f64 = 0.0
+        if term_has_row_in(wk, erows[k], w.from, w.to) {
+            let b: u64 = wk.seek(0, w.from)
+            while b < wk.len() && wk.span(b).0 < w.to {
+                m = std.num.max(m, bbounds[k][b])
+                b += 1
+            }
+        }
+        bounds.push((m, k))
+    }
+    bounds.sort_by(|x: (f64, u64), y: (f64, u64)| -> std.Ordering { std.f64.to_bits(x.0).cmp(std.f64.to_bits(y.0)) })
+    let up_to: Vec<f64> = []
+    let all: f64 = 0.0
+    for (b, _) in bounds { all += b; up_to.push(all) }
+    let few: u64 = 0
+    while few < up_to.len() && (up_to[few] < bar || up_to[few] == 0.0) { few += 1 }
+    WinPlan { shelf: w.shelf, from: w.from, to: w.to, bounds: move bounds, up_to: move up_to, all: all, few: few }
+}
+
+/// Executes a seed wave when `top.bar == 0.0`. When eager terms have hits in `batch`, fetches only
+/// the lazy blocks overlapping those eager rows (plus needed length pieces) to establish `top.bar`
+/// without downloading full windows of common lazy terms.
+priv fn run_seed_wave(
+    shelves: Vec<Shelf>,
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    mut walks: Vec<Vec<fts.Walk>>,
+    mut sizes: Vec<Vec<Vec<u8>>>,
+    bbounds: Vec<Vec<Vec<f64>>>,
+    erows: Vec<Vec<Option<Vec<u32>>>>,
+    gone: Vec<Vec<u64>>,
+    f: WordScore,
+    n: u64,
+    wins: Vec<LazyWin>,
+    batch: Vec<u64>,
+    mut done: Vec<bool>,
+    mut top: LazyTop,
+    pool: objstore.Pool,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    // Check if any window in `batch` has an eager term with positive weight and rows in the window.
+    let eager_hits: Vec<Vec<u64>> = [[] for _ in batch]
+    let total_eager_hits: u64 = 0
+    for bi in 0..batch.len() {
+        let w: LazyWin = wins[batch[bi]]
+        let r_hits: Result<Vec<u64>, fts.Damaged> = try collect_eager_rows_in(entries[w.shelf], walks[w.shelf], f, w.from, w.to)
+        let .Ok(hs) = move r_hits else { return false }
+        total_eager_hits += hs.len()
+        eager_hits[bi] = move hs
+    }
+    if total_eager_hits == 0 {
+        // No eager rows in this seed batch (e.g. all terms are lazy): run the standard pruned wave.
+        return run_pruned_wave(shelves, entries, mut walks, mut sizes, bbounds, erows, gone, f, wins, batch, mut done, mut top, pool)?
+    }
+    // Fetch only needed `sizes` pieces and only lazy blocks overlapping the actual eager rows!
+    let req_blocks: Vec<(u64, u64, u64)> = []
+    let req_pieces: Vec<(u64, u64)> = []
+    for bi in 0..batch.len() {
+        if eager_hits[bi].len() == 0 { continue }
+        let w: LazyWin = wins[batch[bi]]
+        let piece_idx: u64 = w.from / fts.SIZES
+        if sizes[w.shelf][piece_idx].len() == 0 { req_pieces.push((w.shelf, piece_idx)) }
+        for k in 0..walks[w.shelf].len() {
+            if !walks[w.shelf][k].is_lazy() || f.words[entries[w.shelf][k].0].1 == 0.0 { continue }
+            let wk: view fts.Walk = walks[w.shelf][k]
+            let b: u64 = 0
+            for row in eager_hits[bi] {
+                b = wk.seek(b, row)
+                if b < wk.len() && wk.span(b).0 <= row && !wk.has_block(b) { req_blocks.push((w.shelf, k, b)) }
+            }
+        }
+    }
+    if !fetch_lazy_batch(shelves, mut walks, mut sizes, req_blocks, req_pieces, pool)? { return false }
+    // Score every eager row in `batch` with ALL terms (exact score!) to raise `top.bar`.
+    let seed_top = LazyTop { want: n, full: std.num.max(n * 2, 64), bar: top.bar }
+    let per_win: Vec<Vec<(f64, u64)>> = [[] for _ in batch]
+    let lengths = fts.no_lengths()
+    for bi in 0..batch.len() {
+        if eager_hits[bi].len() == 0 { continue }
+        let w: LazyWin = wins[batch[bi]]
+        let piece_idx: u64 = w.from / fts.SIZES
+        let piece: [u8] = sizes[w.shelf][piece_idx]
+        if piece.len() == 0 { continue }
+        let r_sc: Result<Vec<(f64, u64)>, fts.Damaged> = try score_exact_rows(shelves[w.shelf].part, entries[w.shelf], walks[w.shelf], gone[w.shelf], f, piece_idx, piece, eager_hits[bi], mut lengths)
+        let .Ok(scored) = move r_sc else { return false }
+        for (sc, row) in scored {
+            seed_top.add(sc, w.shelf, row)
+            per_win[bi].push((sc, row))
+        }
+    }
+    seed_top.cut()
+    top.bar = std.num.max(top.bar, seed_top.bar)
+    if top.bar == 0.0 {
+        // Fewer than `n` live eager hits in `batch`: evaluate the full batch including lazy terms so progress is guaranteed.
+        return run_pruned_wave(shelves, entries, mut walks, mut sizes, bbounds, erows, gone, f, wins, batch, mut done, mut top, pool)?
+    }
+    // Mark a window `done` iff lazy terms alone cannot reach `top.bar` in that window
+    // (meaning every winning row in that window had to appear in an eager term, and was already scored!).
+    for bi in 0..batch.len() {
+        let idx: u64 = batch[bi]
+        let w: LazyWin = wins[idx]
+        let lazy_upper: f64 = 0.0
+        for k in 0..walks[w.shelf].len() {
+            if !walks[w.shelf][k].is_lazy() { continue }
+            let wk: view fts.Walk = walks[w.shelf][k]
+            let b: u64 = wk.seek(0, w.from)
+            let m: f64 = 0.0
+            while b < wk.len() && wk.span(b).0 < w.to {
+                m = std.num.max(m, bbounds[w.shelf][k][b])
+                b += 1
+            }
+            lazy_upper += m
+        }
+        if lazy_upper < top.bar {
+            for (sc, row) in per_win[bi] {
+                if sc >= top.bar { top.add(sc, w.shelf, row) }
+            }
+            done[idx] = true
+        }
+    }
+    true
+}
+
+/// Returns sorted, deduplicated row IDs in `[from, to)` matched by any eager positive-weight term.
+priv fn collect_eager_rows_in(entries: Vec<(u64, fts.Entry)>, walks: Vec<fts.Walk>, f: WordScore, from: u64, to: u64) -> Vec<u64> fails { fts.Damaged } {
+    let out: Vec<u64> = []
+    let (rows, counts): (Vec<u32>, Vec<u32>) = ([], [])
+    for k in 0..walks.len() {
+        if walks[k].is_lazy() || f.words[entries[k].0].1 == 0.0 { continue }
+        let wk: view fts.Walk = walks[k]
+        let b: u64 = wk.seek(0, from)
+        while b < wk.len() && wk.span(b).0 < to {
+            wk.read(b, mut rows, mut counts)?
+            for r in rows {
+                let ru: u64 = r.to_u64()
+                if ru >= from && ru < to { out.push(ru) }
+            }
+            b += 1
+        }
+    }
+    if out.len() > 1 {
+        out.sort()
+        out.dedup()
+    }
+    out
+}
+
+/// Computes exact scores for sorted `target_rows` across all positive-weight terms (skipping `gone`).
+priv fn score_exact_rows(
+    part: fts.Part,
+    entries: Vec<(u64, fts.Entry)>,
+    walks: Vec<fts.Walk>,
+    gone: Vec<u64>,
+    f: WordScore,
+    piece_idx: u64,
+    piece: [u8],
+    target_rows: Vec<u64>,
+    mut lengths: fts.Lengths,
+) -> Vec<(f64, u64)> fails { fts.Damaged } {
+    let out: Vec<(f64, u64)> = []
+    if target_rows.len() == 0 { return out }
+    if lengths.piece != piece_idx { lengths.open(part, piece_idx, piece)? }
+    let rs: Vec<Reader> = [Reader { weight: f.words[w].1 } for (w, _) in entries]
+    let next_gone: u64 = std.slice.partition_point<u64>(gone, |x: u64| -> bool { x < target_rows[0] })
+    for row in target_rows {
+        while next_gone < gone.len() && gone[next_gone] < row { next_gone += 1 }
+        if next_gone < gone.len() && gone[next_gone] == row { continue }
+        let len: u32 = lengths.words(piece, row)?
+        let score: f64 = 0.0
+        for k in 0..rs.len() {
+            if rs[k].weight == 0.0 { continue }
+            let c: u32 = count_at(mut rs[k], walks[k], row)?
+            if c > 0 { score += lazy_score(f, rs[k].weight, c, len) }
+        }
+        if score > 0.0 { out.push((score, row)) }
+    }
+    out
+}
+
+/// Executes a standard MAXSCORE wave over `batch`:
+/// 1. Fetches missing essential lazy blocks + needed `sizes` pieces in one coalesced batch.
+/// 2. Scores essential terms and resolves already-loaded non-essential terms, deferring any
+///    candidate row that needs an unloaded non-essential lazy block.
+/// 3. Fetches only the non-essential lazy blocks overlapping surviving deferred candidates in one
+///    coalesced batch, and finishes scoring them.
+priv fn run_pruned_wave(
+    shelves: Vec<Shelf>,
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    mut walks: Vec<Vec<fts.Walk>>,
+    mut sizes: Vec<Vec<Vec<u8>>>,
+    bbounds: Vec<Vec<Vec<f64>>>,
+    erows: Vec<Vec<Option<Vec<u32>>>>,
+    gone: Vec<Vec<u64>>,
+    f: WordScore,
+    wins: Vec<LazyWin>,
+    batch: Vec<u64>,
+    mut done: Vec<bool>,
+    mut top: LazyTop,
+    pool: objstore.Pool,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let plans: Vec<WinPlan> = []
+    let active_pos: Vec<u64> = []
+    let req_blocks: Vec<(u64, u64, u64)> = []
+    let req_pieces: Vec<(u64, u64)> = []
+    for idx in batch {
+        let w: LazyWin = wins[idx]
+        if w.upper < top.bar { done[idx] = true; continue }
+        let p: WinPlan = plan_window(w, walks[w.shelf], bbounds[w.shelf], erows[w.shelf], top.bar)
+        if p.few >= p.bounds.len() { done[idx] = true; continue }
+        let piece_idx: u64 = w.from / fts.SIZES
+        let need_piece: bool = sizes[w.shelf][piece_idx].len() == 0
+        if need_piece { req_pieces.push((w.shelf, piece_idx)) }
+        let all_ess_eager: bool = true
+        for (tb, k) in p.bounds[p.few..] {
+            let wk: view fts.Walk = walks[w.shelf][k]
+            if !wk.is_lazy() { continue }
+            all_ess_eager = false
+            let least: f64 = top.bar - (p.all - tb)
+            let b: u64 = wk.seek(0, w.from)
+            while b < wk.len() && wk.span(b).0 < w.to {
+                if bbounds[w.shelf][k][b] >= least && !wk.has_block(b) {
+                    req_blocks.push((w.shelf, k, b))
+                }
+                b += 1
+            }
+        }
+        // When all essential terms are eager and we already need a round-trip for `sizes`,
+        // piggyback non-essential lazy blocks for sparse eager hits to eliminate Step B's RTT.
+        if all_ess_eager && need_piece && p.few > 0 {
+            let r_hs: Result<Vec<u64>, fts.Damaged> = try collect_eager_rows_in(entries[w.shelf], walks[w.shelf], f, w.from, w.to)
+            let .Ok(hs) = move r_hs else { return false }
+            if hs.len() > 0 && hs.len() <= 16 {
+                for (_, k) in p.bounds[0..p.few] {
+                    let wk: view fts.Walk = walks[w.shelf][k]
+                    if !wk.is_lazy() || f.words[entries[w.shelf][k].0].1 == 0.0 { continue }
+                    let b: u64 = 0
+                    for row in hs {
+                        b = wk.seek(b, row)
+                        if b < wk.len() && wk.span(b).0 <= row && !wk.has_block(b) { req_blocks.push((w.shelf, k, b)) }
+                    }
+                }
+            }
+        }
+        plans.push(move p)
+        active_pos.push(idx)
+    }
+    if plans.len() == 0 { return true }
+    if !fetch_lazy_batch(shelves, mut walks, mut sizes, req_blocks, req_pieces, pool)? { return false }
+    // Score essential terms and collect any candidates that need unloaded non-essential blocks.
+    let deferred: Vec<Deferred> = []
+    if plans.len() >= 64 {
+        let chunks: Vec<(u64, u64)> = []
+        let ci: u64 = 0
+        while ci < plans.len() {
+            let ce: u64 = std.num.min(ci + 32, plans.len())
+            chunks.push((ci, ce))
+            ci = ce
+        }
+        let shared_bar: std.sync.Atomic<u64> = std.sync.Atomic.new(std.f64.to_bits(top.bar))
+        let want: u64 = top.want
+        let results: Vec<Result<(Vec<(f64, u64, u64)>, Vec<Deferred>), fts.Damaged>> = std.tasks.par_map<(u64, u64), Result<(Vec<(f64, u64, u64)>, Vec<Deferred>), fts.Damaged>>(
+            chunks,
+            |rg: (u64, u64)| -> Result<(Vec<(f64, u64, u64)>, Vec<Deferred>), fts.Damaged> {
+                try eval_window_chunk(shelves, entries, walks, bbounds, sizes, gone, f, plans, rg.0, rg.1, want, shared_bar)
+            },
+        )
+        for res in move results {
+            match move res {
+                .Ok((rows, defs)) => {
+                    for (sc, s, row) in rows { top.add(sc, s, row) }
+                    for d in move defs { deferred.push(move d) }
+                }
+                .Err(_) => return false,
+            }
+        }
+    } else {
+        let lengths = fts.no_lengths()
+        let sums: Vec<f64> = Vec.filled<f64>(WINDOW, 0.0)
+        let hit: Vec<u64> = Vec.filled<u64>(WINDOW / 64, 0)
+        let cur_shelf: u64 = std.u64.MAX
+        for pi in 0..plans.len() {
+            let p: view WinPlan = plans[pi]
+            if p.all < top.bar { done[active_pos[pi]] = true; continue }
+            let piece_idx: u64 = p.from / fts.SIZES
+            let piece: [u8] = sizes[p.shelf][piece_idx]
+            if piece.len() == 0 { done[active_pos[pi]] = true; continue }
+            if cur_shelf != p.shelf {
+                cur_shelf = p.shelf
+                lengths.piece = std.u64.MAX
+            }
+            let r_eval: Result<(), fts.Damaged> = try eval_essential_window(
+                shelves[p.shelf].part,
+                entries[p.shelf],
+                walks[p.shelf],
+                bbounds[p.shelf],
+                gone[p.shelf],
+                f,
+                p,
+                pi,
+                piece_idx,
+                piece,
+                mut lengths,
+                mut sums,
+                mut hit,
+                mut top,
+                mut deferred,
+            )
+            if r_eval is .Err(_) { return false }
+        }
+    }
+    top.cut()
+    // Step B: fetch non-essential lazy blocks ONLY for surviving deferred candidates.
+    if deferred.len() > 0 {
+        let ne_blocks: Vec<(u64, u64, u64)> = []
+        let surviving: Vec<Deferred> = []
+        for d in move deferred {
+            let p: view WinPlan = plans[d.win_pos]
+            if d.score + p.up_to[d.next_j] < top.bar { continue }
+            let j: u64 = d.next_j + 1
+            while j > 0 {
+                j -= 1
+                let k: u64 = p.bounds[j].1
+                let wk: view fts.Walk = walks[d.shelf][k]
+                if !wk.is_lazy() { continue }
+                let b: u64 = wk.seek(0, d.row)
+                if b < wk.len() && wk.span(b).0 <= d.row && !wk.has_block(b) {
+                    ne_blocks.push((d.shelf, k, b))
+                }
+            }
+            surviving.push(move d)
+        }
+        if ne_blocks.len() > 0 {
+            if !fetch_lazy_batch(shelves, mut walks, mut sizes, ne_blocks, [], pool)? { return false }
+        }
+        if surviving.len() > 0 {
+            let r_fin: Result<(), fts.Damaged> = try finish_deferred(shelves, entries, walks, sizes, f, plans, surviving, mut top)
+            if r_fin is .Err(_) { return false }
+        }
+    }
+    for idx in active_pos { done[idx] = true }
+    true
+}
+
+priv fn LazyTop.raise(mut t: LazyTop, shared: std.sync.Atomic<u64>) {
+    let known: u64 = shared.load(.Relaxed)
+    while std.f64.to_bits(t.bar) > known {
+        let (found, stored) = shared.compare_exchange(known, std.f64.to_bits(t.bar), .Relaxed, .Relaxed)
+        if stored { return }
+        known = found
+    }
+    t.bar = std.f64.from_bits(known)
+}
+
+/// Evaluates `plans[from..to]` on one worker thread with a shared atomic score floor.
+priv fn eval_window_chunk(
+    shelves: Vec<Shelf>,
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    walks: Vec<Vec<fts.Walk>>,
+    bbounds: Vec<Vec<Vec<f64>>>,
+    sizes: Vec<Vec<Vec<u8>>>,
+    gone: Vec<Vec<u64>>,
+    f: WordScore,
+    plans: Vec<WinPlan>,
+    from: u64,
+    to: u64,
+    want: u64,
+    shared: std.sync.Atomic<u64>,
+) -> (Vec<(f64, u64, u64)>, Vec<Deferred>) fails { fts.Damaged } {
+    let local_top = LazyTop { want: want, full: std.num.max(want * 2, 64), bar: std.f64.from_bits(shared.load(.Relaxed)) }
+    let deferred: Vec<Deferred> = []
+    let lengths = fts.no_lengths()
+    let sums: Vec<f64> = Vec.filled<f64>(WINDOW, 0.0)
+    let hit: Vec<u64> = Vec.filled<u64>(WINDOW / 64, 0)
+    let cur_shelf: u64 = std.u64.MAX
+    for pi in from..to {
+        local_top.raise(shared)
+        let p: view WinPlan = plans[pi]
+        if p.all < local_top.bar { continue }
+        let piece_idx: u64 = p.from / fts.SIZES
+        let piece: [u8] = sizes[p.shelf][piece_idx]
+        if piece.len() == 0 { continue }
+        if cur_shelf != p.shelf {
+            cur_shelf = p.shelf
+            lengths.piece = std.u64.MAX
+        }
+        eval_essential_window(
+            shelves[p.shelf].part,
+            entries[p.shelf],
+            walks[p.shelf],
+            bbounds[p.shelf],
+            gone[p.shelf],
+            f,
+            p,
+            pi,
+            piece_idx,
+            piece,
+            mut lengths,
+            mut sums,
+            mut hit,
+            mut local_top,
+            mut deferred,
+        )?
+    }
+    local_top.raise(shared)
+    (std.mem.take(mut local_top.rows), move deferred)
+}
+
+/// Evaluates all essential terms in window `p`, resolving loaded non-essential terms immediately
+/// and appending candidates needing unloaded lazy blocks to `deferred`.
+priv fn eval_essential_window(
+    part: fts.Part,
+    entries: Vec<(u64, fts.Entry)>,
+    walks: Vec<fts.Walk>,
+    bbounds: Vec<Vec<f64>>,
+    gone: Vec<u64>,
+    f: WordScore,
+    p: WinPlan,
+    win_pos: u64,
+    piece_idx: u64,
+    piece: [u8],
+    mut lengths: fts.Lengths,
+    mut sums: Vec<f64>,
+    mut hit: Vec<u64>,
+    mut top: LazyTop,
+    mut deferred: Vec<Deferred>,
+) fails { fts.Damaged } {
+    if lengths.piece != piece_idx { lengths.open(part, piece_idx, piece)? }
+    let rs: Vec<Reader> = [Reader { weight: f.words[w].1 } for (w, _) in entries]
+    for (tb, k) in p.bounds[p.few..] {
+        let least: f64 = top.bar - (p.all - tb)
+        let wk: view fts.Walk = walks[k]
+        let b: u64 = wk.seek(0, p.from)
+        while b < wk.len() && wk.span(b).0 < p.to {
+            if bbounds[k][b] < least { b += 1; continue }
+            // A block that was pruned at fetch time because `top.bar` rose cannot be reached here
+            // (`top.bar` only increases), so every block with `bbounds >= least` is loaded.
+            open_at(mut rs[k], wk, b, p.from)?
+            let m: u64 = rs[k].next
+            while m < rs[k].rows.len() && rs[k].rows[m].to_u64() < p.to {
+                let row: u64 = rs[k].rows[m].to_u64()
+                let off: u64 = row - p.from
+                hit[off / 64] = hit[off / 64] | (1u64 << (off % 64))
+                sums[off] = sums[off] + lazy_score(f, rs[k].weight, rs[k].counts[m], lengths.words(piece, row)?)
+                m += 1
+            }
+            rs[k].next = m
+            b += 1
+        }
+    }
+    let next_gone: u64 = std.slice.partition_point<u64>(gone, |x: u64| -> bool { x < p.from })
+    for h in 0..hit.len() {
+        let bits: u64 = hit[h]
+        hit[h] = 0
+        while bits != 0 {
+            let off: u64 = h * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            let score: f64 = sums[off]
+            sums[off] = 0.0
+            let row: u64 = p.from + off
+            while next_gone < gone.len() && gone[next_gone] < row { next_gone += 1 }
+            if next_gone < gone.len() && gone[next_gone] == row { continue }
+            let j: u64 = p.few
+            let paused: bool = false
+            while j > 0 && score + p.up_to[j - 1] >= top.bar {
+                j -= 1
+                let k: u64 = p.bounds[j].1
+                let wk: view fts.Walk = walks[k]
+                rs[k].block = wk.seek(rs[k].block, row)
+                if rs[k].block >= wk.len() || wk.span(rs[k].block).0 > row { continue }
+                if !wk.has_block(rs[k].block) {
+                    deferred.push(Deferred { win_pos: win_pos, shelf: p.shelf, row: row, score: score, next_j: j })
+                    paused = true
+                    break
+                }
+                open_at(mut rs[k], wk, rs[k].block, row)?
+                if rs[k].next < rs[k].rows.len() && rs[k].rows[rs[k].next].to_u64() == row {
+                    score += lazy_score(f, rs[k].weight, rs[k].counts[rs[k].next], lengths.words(piece, row)?)
+                }
+            }
+            if paused || j > 0 || score < top.bar { continue }
+            top.add(score, p.shelf, row)
+        }
+    }
+}
+
+/// Finishes evaluating deferred candidates after their non-essential lazy blocks have been fetched.
+priv fn finish_deferred(
+    shelves: Vec<Shelf>,
+    entries: Vec<Vec<(u64, fts.Entry)>>,
+    walks: Vec<Vec<fts.Walk>>,
+    sizes: Vec<Vec<Vec<u8>>>,
+    f: WordScore,
+    plans: Vec<WinPlan>,
+    surviving: Vec<Deferred>,
+    mut top: LazyTop,
+) fails { fts.Damaged } {
+    let lengths = fts.no_lengths()
+    let cur_shelf: u64 = std.u64.MAX
+    let rs: Vec<Reader> = []
+    for d in surviving {
+        let p: view WinPlan = plans[d.win_pos]
+        let score: f64 = d.score
+        if score + p.up_to[d.next_j] < top.bar { continue }
+        if cur_shelf != d.shelf {
+            cur_shelf = d.shelf
+            lengths.piece = std.u64.MAX
+            rs = [Reader { weight: f.words[w].1 } for (w, _) in entries[d.shelf]]
+        }
+        let piece_idx: u64 = d.row / fts.SIZES
+        let piece: [u8] = sizes[d.shelf][piece_idx]
+        if lengths.piece != piece_idx { lengths.open(shelves[d.shelf].part, piece_idx, piece)? }
+        let j: u64 = d.next_j + 1
+        while j > 0 && score + p.up_to[j - 1] >= top.bar {
+            j -= 1
+            let k: u64 = p.bounds[j].1
+            let wk: view fts.Walk = walks[d.shelf][k]
+            // Deferred rows come in window order (not guaranteed monotonic across windows), so seek from 0 if needed.
+            let b: u64 = wk.seek(0, d.row)
+            if b >= wk.len() || wk.span(b).0 > d.row { continue }
+            if rs[k].open != b || rs[k].next >= rs[k].rows.len() || rs[k].rows[rs[k].next].to_u64() > d.row {
+                if rs[k].open != b {
+                    wk.read(b, mut rs[k].rows, mut rs[k].counts)?
+                    rs[k].open = b
+                }
+                rs[k].next = 0
+            }
+            while rs[k].next < rs[k].rows.len() && rs[k].rows[rs[k].next].to_u64() < d.row { rs[k].next += 1 }
+            if rs[k].next < rs[k].rows.len() && rs[k].rows[rs[k].next].to_u64() == d.row {
+                score += lazy_score(f, rs[k].weight, rs[k].counts[rs[k].next], lengths.words(piece, d.row)?)
+            }
+        }
+        if j == 0 && score >= top.bar { top.add(score, d.shelf, d.row) }
+    }
+}
+
+/// Ensures every lazy term (including weight-0 counted-only terms) has loaded the blocks overlapping
+/// the final winning rows `some` before [[told_of]] reads their exact term frequencies.
+priv fn ensure_winner_blocks(
+    shelves: Vec<Shelf>,
+    mut walks: Vec<Vec<fts.Walk>>,
+    mut sizes: Vec<Vec<Vec<u8>>>,
+    some: Vec<(u64, u64)>,
+    pool: objstore.Pool,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let req_blocks: Vec<(u64, u64, u64)> = []
+    let req_pieces: Vec<(u64, u64)> = []
+    for (s, row) in some {
+        let piece_idx: u64 = row / fts.SIZES
+        if sizes[s][piece_idx].len() == 0 { req_pieces.push((s, piece_idx)) }
+        for k in 0..walks[s].len() {
+            let wk: view fts.Walk = walks[s][k]
+            if !wk.is_lazy() { continue }
+            let b: u64 = wk.seek(0, row)
+            if b < wk.len() && wk.span(b).0 <= row && !wk.has_block(b) {
+                req_blocks.push((s, k, b))
+            }
+        }
+    }
+    if req_blocks.len() == 0 && req_pieces.len() == 0 { return true }
+    fetch_lazy_batch(shelves, mut walks, mut sizes, req_blocks, req_pieces, pool)?
+}
+
+/// Fetches a batch of lazy posting blocks `(shelf, term, block)` and document-length pieces `(shelf, piece)`
+/// in a single coalesced `read_spans` round-trip. Returns `false` if any block fails validation (`fts.Damaged`).
+priv fn fetch_lazy_batch(
+    shelves: Vec<Shelf>,
+    mut walks: Vec<Vec<fts.Walk>>,
+    mut sizes: Vec<Vec<Vec<u8>>>,
+    raw_blocks: Vec<(u64, u64, u64)>,
+    raw_pieces: Vec<(u64, u64)>,
+    pool: objstore.Pool,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let blocks: Vec<(u64, u64, u64)> = []
+    if raw_blocks.len() > 0 {
+        let sorted: Vec<(u64, u64, u64)> = raw_blocks.clone()
+        sorted.sort()
+        sorted.dedup()
+        for (s, k, b) in sorted {
+            if walks[s][k].is_lazy() && !walks[s][k].has_block(b) { blocks.push((s, k, b)) }
+        }
+    }
+    let pieces: Vec<(u64, u64)> = []
+    if raw_pieces.len() > 0 {
+        let sorted_p: Vec<(u64, u64)> = raw_pieces.clone()
+        sorted_p.sort()
+        sorted_p.dedup()
+        for (s, p) in sorted_p {
+            if sizes[s][p].len() == 0 { pieces.push((s, p)) }
+        }
+    }
+    if blocks.len() == 0 && pieces.len() == 0 { return true }
+    let needs: Vec<FetchNeed> = []
+    for idx in 0..blocks.len() {
+        let (s, k, b) = blocks[idx]
+        let (r_span, k_span) = walks[s][k].block_spans(b)
+        if r_span.to > r_span.from {
+            needs.push(FetchNeed { shelf: s, from: r_span.from, to: r_span.to, kind: 0, target: idx })
+        }
+        if k_span.to > k_span.from {
+            needs.push(FetchNeed { shelf: s, from: k_span.from, to: k_span.to, kind: 1, target: idx })
+        }
+    }
+    for (s, p) in pieces {
+        let sp: fts.Span = shelves[s].part.sizes_at(p)
+        needs.push(FetchNeed { shelf: s, from: sp.from, to: sp.to, kind: 2, target: p })
+    }
+    if needs.len() == 0 { return true }
+    needs.sort_by(|a: FetchNeed, b: FetchNeed| -> std.Ordering {
+        if a.shelf != b.shelf { a.shelf.cmp(b.shelf) } else if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) }
+    })
+    let merged: Vec<(u64, fts.Span)> = []
+    let owner: Vec<u64> = Vec.with_capacity<u64>(needs.len())
+    for nd in needs {
+        if merged.len() > 0 {
+            let last_i: u64 = merged.len() - 1
+            let (ms, mspan) = merged[last_i]
+            let new_to: u64 = std.num.max(mspan.to, nd.to)
+            if ms == nd.shelf && nd.from <= mspan.to + LAZY_COALESCE_GAP && new_to - mspan.from <= LAZY_MAX_SPAN {
+                merged[last_i] = (ms, fts.Span { from: mspan.from, to: new_to })
+                owner.push(last_i)
+                continue
+            }
+        }
+        owner.push(merged.len())
+        merged.push((nd.shelf, fts.Span { from: nd.from, to: nd.to }))
+    }
+    let got: Vec<Vec<u8>> = read_spans(merged, shelves, pool)?
+    let row_bufs: Vec<Vec<u8>> = [[] for _ in blocks]
+    let rank_bufs: Vec<Vec<u8>> = [[] for _ in blocks]
+    for i in 0..needs.len() {
+        let nd: FetchNeed = needs[i]
+        let m_idx: u64 = owner[i]
+        let base: u64 = merged[m_idx].1.from
+        let off: u64 = nd.from - base
+        let len: u64 = nd.to - nd.from
+        if off + len > got[m_idx].len() { return false }
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        buf.push_bytes(got[m_idx][off..off + len])
+        if nd.kind == 0 {
+            row_bufs[nd.target] = move buf
+        } else if nd.kind == 1 {
+            rank_bufs[nd.target] = move buf
+        } else {
+            sizes[nd.shelf][nd.target] = move buf
+        }
+    }
+    for idx in 0..blocks.len() {
+        let (s, k, b) = blocks[idx]
+        let r: Result<(), fts.Damaged> = try walks[s][k].put_block(b, std.mem.take(mut row_bufs[idx]), std.mem.take(mut rank_bufs[idx]))
+        if r is .Err(_) { return false }
+    }
+    true
+}

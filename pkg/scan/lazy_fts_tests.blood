@@ -1,0 +1,276 @@
+/// Tests for directory-first lazy posting-block range-GETs (`SV6` / Doris 4.2 `SNII`).
+///
+/// Verifies bit-for-bit identical top-K results against the eager path, dramatic reduction in
+/// bytes read and range-GETs on common+rare queries via a counting `Fs` layer, small-list 1-RTT
+/// fast path preservation, and safe fallback on corrupt/truncated blocks.
+namespace scan
+
+@derive(Copy)
+priv struct IoCounts {
+    priv reads: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+/// Wraps `std.sys.Fs` and counts `read_at` calls and bytes read.
+priv layer CountingFs(counts: std.sync.Shared<std.sync.Mutex<IoCounts>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, offset: u64, len: u64, mut buf: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got: u64 = std.sys.Fs.read_at(fd, offset, len, mut buf)?
+        let _ = std.sync.Shared.with_mutex<IoCounts, u64>(counts, |mut c: IoCounts| -> u64 {
+            c.reads += 1
+            c.bytes += got
+            c.reads
+        })
+        got
+    }
+    ..
+}
+
+priv fn io_snapshot(counts: std.sync.Shared<std.sync.Mutex<IoCounts>>) -> (u64, u64) {
+    std.sync.Shared.with_mutex<IoCounts, (u64, u64)>(counts, |mut c: IoCounts| -> (u64, u64) { (c.reads, c.bytes) })
+}
+
+/// Runs the eager `best_of` path directly (bypassing `has_lazy_lists`) as an exact reference oracle.
+priv fn best_eager_ref(
+    t: tabular.Table,
+    field: i32,
+    of: WholeTable,
+    f: WordScore,
+    n: u64,
+    pool: objstore.Pool,
+) -> Option<BestRows> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let words: Vec<Vec<u8>> = [w.clone() for (w, _) in f.words]
+    let .Some((shelves, loose)) = whole_shelves(t, field, of.data, words, pool)? else { return .None }
+    let (entries, bad) = find_words(shelves, words, pool)?
+    if bad.contains(true) { return .None }
+    let wanted: Vec<bool> = [es.len() > 0 for es in entries]
+    let gone: Vec<Vec<u64>> = gone_by_part(shelves, of.gone)
+    let first: bool = lists_first(shelves, entries)
+    let pieces: Vec<Vec<bool>> = if first { [[] for _ in shelves] } else { all_pieces(shelves, wanted) }
+    let .Some((walks, sizes)) = open_lists(shelves, entries, wanted, pieces, pool)? else { return .None }
+    if first {
+        let some: Result<Vec<Vec<bool>>, fts.Damaged> = try pieces_for(shelves, walks)
+        let .Ok(x) = move some else { return .None }
+        sizes = read_pieces(shelves, x, pool)?
+    }
+    let chunks: Vec<(u64, u64)> = []
+    for s in 0..shelves.len() { for c in 0..(shelves[s].part.rows + CHUNK - 1) / CHUNK { chunks.push((s, c * CHUNK)) } }
+    let bar: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let found: Vec<Result<Vec<(f64, u64)>, fts.Damaged>> = std.tasks.par_map<(u64, u64), Result<Vec<(f64, u64)>, fts.Damaged>>(chunks, |c: (u64, u64)| -> Result<Vec<(f64, u64)>, fts.Damaged> {
+        try best_in(shelves[c.0].part, entries[c.0], walks[c.0], sizes[c.0], gone[c.0], f, c.1, n, bar)
+    })
+    let all: Vec<(f64, u64, u64)> = []
+    for i in 0..chunks.len() {
+        match found[i] {
+            .Ok(rows) => { for (x, row) in rows { all.push((x, chunks[i].0, row)) } }
+            .Err(_) => return .None,
+        }
+    }
+    if all.len() < n { return .None }
+    let scores: Vec<f64> = [x for (x, _, _) in all]
+    let last: f64 = nth(mut scores, n) * SLACK
+    let some: Vec<(u64, u64)> = [(s, row) for (x, s, row) in all if x >= last]
+    let r: Result<BestRows, fts.Damaged> = try told_of(shelves, of.data, entries, walks, sizes, words, some)
+    match move r {
+        .Ok(x) => {
+            for s in sizes { for b in s { x.pieces += 1; if b.len() > 0 { x.read += 1 } } }
+            for d in loose {
+                x.rows.push(FileRows { url: of.data[d].url.clone(), file: d, rows: other_rows(of.data[d].rows, of.gone[d]) })
+                x.tallies.push(Tally {})
+            }
+            .Some(move x)
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Builds a temporary local table and Puffin FTS index blob for `n_rows` synthetic documents.
+/// `"common"` appears in ~25% of rows with varying term frequencies (delta-packed blocks exceeding
+/// `LAZY_LIST_THRESHOLD` for `n_rows >= 260_000`), `"mid"` appears in ~15% of rows, `"rare"` in ~20 rows,
+/// and `"veryrare"` in 3 rows.
+priv fn make_fts_fixture(dir: str, n_rows: u64) -> (tabular.Table, WholeTable, str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let data_url: str = "$dir/data.parquet"
+    let puffin_url: str = "$dir/index.puffin"
+    let b: fts.Builder = fts.Builder.new(false, [(data_url.clone(), n_rows)])
+    let r: std.rand.Rng = std.rand.seeded(1337)
+    // Cluster rare hits in the first two length pieces so both posting blocks and length pieces are pruned.
+    let rare_span: u64 = std.num.min(n_rows, fts.SIZES * 2)
+    let rare_step: u64 = std.num.max(rare_span / 20, 1)
+    for i in 0..n_rows {
+        let has_common: bool = (i % 4) == 0
+        let has_mid: bool = (i % 7) == 0
+        let text: str = if has_common && has_mid {
+            if r.below(4) == 0 { "common common common common mid filler" } else { "common mid filler word" }
+        } else if has_common {
+            let reps: u64 = 1 + r.below(6)
+            if reps == 1 { "common filler pad" } else if reps == 2 { "common common filler" } else if reps == 3 { "common common common pad" } else { "common common common common common" }
+        } else if has_mid {
+            "mid filler"
+        } else {
+            "other filler"
+        }
+        if i < rare_span && i % rare_step == 13 {
+            let reps: u64 = 1 + (i / rare_step) % 3
+            for _ in 0..reps { text = "$text rare" }
+        }
+        if i == 77 || i == n_rows / 2 || i == n_rows - 11 {
+            text = "$text veryrare"
+        }
+        if i % 100 == 0 { text = "$text extra" }
+        b.add(0, i, text)
+    }
+    let built: fts.Built = b.finish(1, 2)
+    let blob_bytes: Vec<u8> = []
+    for chunk in built.bytes { blob_bytes.push_bytes(chunk) }
+    let blob_len: u64 = blob_bytes.len()
+    std.sys.Fs.write(puffin_url, blob_bytes)?
+    let blob = puffin.Blob {
+        typ: fts.PART_TYPE,
+        fields: [1],
+        offset: 0,
+        length: blob_len,
+        props: [(fts.HEAD, "${built.head}")],
+    }
+    let stat = tabular.StatFile { url: puffin_url.clone(), size: blob_len, snapshot: 1, blobs: [move blob] }
+    let t = tabular.Table {
+        location: dir.clone(),
+        version: 2,
+        fields: [tabular.Field { id: 1, name: "text", typ: .Text, required: false, initial: .Null }],
+        past: [],
+        specs: [],
+        snapshot: .None,
+        aliases: [],
+        statistics: [move stat],
+    }
+    let entry: tabular.Entry = entry_of(.Data, data_url, n_rows, 1)
+    let whole = WholeTable { data: [move entry], gone: [[]] }
+    (move t, move whole, move puffin_url)
+}
+
+priv fn same_best(a: Option<BestRows>, b: Option<BestRows>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => {
+            if x.rows.len() != y.rows.len() || x.tallies.len() != y.tallies.len() { return false }
+            for i in 0..x.rows.len() {
+                if x.rows[i].url != y.rows[i].url || x.rows[i].file != y.rows[i].file || x.rows[i].rows != y.rows[i].rows { return false }
+                if x.tallies[i].rows != y.tallies[i].rows || x.tallies[i].of != y.tallies[i].of || x.tallies[i].texts != y.tallies[i].texts { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn wbytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "lazy posting-block MAXSCORE matches eager bit-for-bit and slashes bytes read on common+rare queries" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-lazy-fts-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        // 500,000 rows -> 8 sizes pieces (> EAGER_SIZES_PIECES) and >100 KiB posting list for "common".
+        let (t, whole, _) = make_fts_fixture(dir, 500_000)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        // Verify "common" exceeds LAZY_LIST_THRESHOLD while "rare" stays on the small-list path.
+        let .Some((shelves, _)) = whole_shelves(t, 1, whole.data, [wbytes("common"), wbytes("rare")], pool)? else { assert false; return }
+        let (entries, _) = find_words(shelves, [wbytes("common"), wbytes("rare")], pool)?
+        assert entries[0].len() == 2
+        assert entries[0][0].1.payload_size() > LAZY_LIST_THRESHOLD
+        assert entries[0][1].1.payload_size() <= LAZY_LIST_THRESHOLD
+        assert has_lazy_lists(entries, 10)
+
+        // 1) Common + rare query: verify identical top-10 and dramatic byte reduction via CountingFs.
+        let f_cr = WordScore { words: [(wbytes("common"), 0.4), (wbytes("rare"), 8.5)], base: 0.3, slope: 0.2 }
+        let eager_io: std.sync.Shared<std.sync.Mutex<IoCounts>> = std.sync.Shared.new_mutex<IoCounts>(IoCounts {})
+        defer std.sync.Shared.release_mutex<IoCounts>(move eager_io)
+        let eager_res: Option<BestRows> = provide { CountingFs(eager_io) } {
+            best_eager_ref(t, 1, whole, f_cr, 10, pool)?
+        }
+        let lazy_io: std.sync.Shared<std.sync.Mutex<IoCounts>> = std.sync.Shared.new_mutex<IoCounts>(IoCounts {})
+        defer std.sync.Shared.release_mutex<IoCounts>(move lazy_io)
+        let lazy_res: Option<BestRows> = provide { CountingFs(lazy_io) } {
+            best_rows(t, whole, 1, f_cr, 10, pool)?
+        }
+        assert eager_res is .Some(_) && same_best(eager_res, lazy_res)
+        let (_, e_bytes) = io_snapshot(eager_io)
+        let (_, l_bytes) = io_snapshot(lazy_io)
+        // Lazy skips >90% of "common"'s posting blocks (plus saves bytes over eager whole-list read).
+        assert l_bytes * 2 < e_bytes
+
+        // 2) Single common term (all-lazy, best-first window pruning).
+        let f_single = WordScore { words: [(wbytes("common"), 1.2)], base: 0.3, slope: 0.2 }
+        assert same_best(best_eager_ref(t, 1, whole, f_single, 10, pool)?, best_rows(t, whole, 1, f_single, 10, pool)?)
+
+        // 3) Two common terms (both lazy).
+        let f_two_common = WordScore { words: [(wbytes("common"), 0.5), (wbytes("mid"), 1.1)], base: 0.3, slope: 0.2 }
+        assert same_best(best_eager_ref(t, 1, whole, f_two_common, 10, pool)?, best_rows(t, whole, 1, f_two_common, 10, pool)?)
+
+        // 4) Very rare term (< n hits) + common term: exercises seed-wave eager underflow fallback.
+        let f_underflow = WordScore { words: [(wbytes("common"), 0.5), (wbytes("veryrare"), 10.0)], base: 0.3, slope: 0.2 }
+        assert same_best(best_eager_ref(t, 1, whole, f_underflow, 10, pool)?, best_rows(t, whole, 1, f_underflow, 10, pool)?)
+
+        // 5) Common + rare + weight-0 counted-only lazy/eager term: exercises `ensure_winner_blocks` before `told_of`.
+        let f_zero_w = WordScore { words: [(wbytes("common"), 0.4), (wbytes("rare"), 8.5), (wbytes("mid"), 0.0)], base: 0.3, slope: 0.2 }
+        assert same_best(best_eager_ref(t, 1, whole, f_zero_w, 10, pool)?, best_rows(t, whole, 1, f_zero_w, 10, pool)?)
+
+        // 6) With deleted rows (`gone`) removing top-scoring rare rows.
+        let with_gone = WholeTable { data: whole.data.clone(), gone: [[13, 6566, 13119, 19672, 26225, 32778, 39331, 45884, 52437, 58990]] }
+        assert same_best(best_eager_ref(t, 1, with_gone, f_cr, 10, pool)?, best_rows(t, with_gone, 1, f_cr, 10, pool)?)
+        assert same_best(best_eager_ref(t, 1, with_gone, f_single, 10, pool)?, best_rows(t, with_gone, 1, f_single, 10, pool)?)
+    }
+}
+
+test "small posting lists stay on the 1-RTT eager fast path without extra directory round-trips" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-small-fts-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let (t, whole, _) = make_fts_fixture(dir, 5_000)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let f = WordScore { words: [(wbytes("common"), 0.5), (wbytes("rare"), 5.0)], base: 0.3, slope: 0.2 }
+        let .Some((shelves, _)) = whole_shelves(t, 1, whole.data, [wbytes("common"), wbytes("rare")], pool)? else { assert false; return }
+        let (entries, _) = find_words(shelves, [wbytes("common"), wbytes("rare")], pool)?
+        assert !has_lazy_lists(entries, 10)
+        let io_eager: std.sync.Shared<std.sync.Mutex<IoCounts>> = std.sync.Shared.new_mutex<IoCounts>(IoCounts {})
+        defer std.sync.Shared.release_mutex<IoCounts>(move io_eager)
+        let r1: Option<BestRows> = provide { CountingFs(io_eager) } { best_eager_ref(t, 1, whole, f, 10, pool)? }
+        let io_best: std.sync.Shared<std.sync.Mutex<IoCounts>> = std.sync.Shared.new_mutex<IoCounts>(IoCounts {})
+        defer std.sync.Shared.release_mutex<IoCounts>(move io_best)
+        let r2: Option<BestRows> = provide { CountingFs(io_best) } { best_rows(t, whole, 1, f, 10, pool)? }
+        assert r1 is .Some(_) && same_best(r1, r2)
+        // Small list path does identical I/O to eager (zero extra round-trips).
+        assert io_snapshot(io_best) == io_snapshot(io_eager)
+    }
+}
+
+test "corrupt lazy posting directory or block payload falls back safely to None" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-corrupt-fts-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let (t, whole, puffin_url) = make_fts_fixture(dir, 450_000)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let f = WordScore { words: [(wbytes("common"), 0.4), (wbytes("rare"), 8.5)], base: 0.3, slope: 0.2 }
+        let .Some((shelves, _)) = whole_shelves(t, 1, whole.data, [wbytes("common")], pool)? else { assert false; return }
+        let (entries, _) = find_words(shelves, [wbytes("common")], pool)?
+        assert entries[0].len() == 1 && entries[0][0].1.payload_size() > LAZY_LIST_THRESHOLD
+        let .Some(dir_span) = entries[0][0].1.dir_at() else { assert false; return }
+        let .Some(rows_span) = entries[0][0].1.rows_at() else { assert false; return }
+        let orig: Vec<u8> = std.sys.Fs.read(puffin_url)?
+
+        // 1) Corrupt the block directory bytes of "common": must return `.None` without panicking.
+        let bad_dir: Vec<u8> = orig.clone()
+        for off in dir_span.from..std.num.min(dir_span.from + 16, dir_span.to) { bad_dir[off] = 0xff }
+        std.sys.Fs.write(puffin_url, bad_dir)?
+        assert best_rows(t, whole, 1, f, 10, pool)? is .None
+
+        // 2) Corrupt the posting block payloads of "common" (rows region after directory): must return `.None`.
+        let bad_blocks: Vec<u8> = orig.clone()
+        for off in dir_span.to..rows_span.to { bad_blocks[off] = 0xff }
+        std.sys.Fs.write(puffin_url, bad_blocks)?
+        assert best_rows(t, whole, 1, f, 10, pool)? is .None
+    }
+}
