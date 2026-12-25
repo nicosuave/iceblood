@@ -84,6 +84,18 @@ SELECT assert_true(1 > 2, 'out of order');  -- error: Assertion: out of order
 
 ## Types
 
+### alias
+
+`alias(expression ANY) → VARCHAR`
+
+Name of the column that the expression makes: its alias, the column's own name, or the expression [as text](../queries.md#select-list).
+
+```sql
+SELECT alias(n) FROM (SELECT 1 AS n);  -- 'n'
+SELECT alias(1 + 2);                   -- '(1 + 2)'
+SELECT alias(1 + 2) AS three;          -- 'three'
+```
+
 ### typeof
 
 `typeof(value ANY) → VARCHAR`
@@ -114,6 +126,16 @@ SELECT try_cast('abc' AS INTEGER);  -- NULL
 
 ```sql
 SELECT cast_to_type(' 42', NULL::INTEGER);  -- 42
+```
+
+### replace_type
+
+`replace_type(value, old T, new U)`
+
+`value` with each part that has the type of `old` cast to the type of `new`, also inside lists, structs, maps and unions.
+
+```sql
+SELECT replace_type({'a': 3.14159::DOUBLE, 'b': 'x'}, NULL::DOUBLE, NULL::DECIMAL(15, 2));  -- {'a': 3.14, 'b': x}
 ```
 
 ### constant_or_null
