@@ -48,22 +48,17 @@ ANY = {
     ('tabular', 'mix'): 'prove_mix',
     ('tabular', 'finish'): 'prove_finish',
 }
-OPAQUE = GROWING | ORDERED | ANY
+# EITHER: only decides how something is done, so that what follows must hold whatever it answers.
+EITHER = {('exec', 'tells_apart')}
+OPAQUE = [*GROWING, *ORDERED, *ANY, *EITHER]
 
 
 CASES = re.compile(r'^/// Cases: (.*)\n(?:@overflow.*\n)?pub fn (prove_\w+)', re.M)
 
 
-def dependencies(name, seen):
-    if name in seen:
-        return seen
-    seen.append(name)
-    text = (ROOT / 'pkg' / name / 'package.blood').read_text()
-    # The dependencies of its tests aren't needed.
-    text = re.sub(r'test_deps:\s*\[.*?\]\s*,?', '', text, flags=re.S)
-    for d in re.findall(r'\.Path \{ path: "\.\./(\w+)" \}', text):
-        dependencies(d, seen)
-    return seen
+def members():
+    """The packages under pkg/. All are copied, as one may use another that it doesn't declare."""
+    return re.findall(r'"pkg/([^"]+)"', (ROOT / 'workspace.blood').read_text())
 
 
 def toolchain():
@@ -92,10 +87,11 @@ def cases(name):
 
 
 def workspace(name, into):
-    """Copies the package and what it needs, with its theorems and a main function that runs one on given arguments."""
-    names = dependencies(name, [])
+    """Copies the packages, with the theorems and a main function that runs one on given arguments."""
+    names = members()
     for n in names:
-        shutil.copytree(ROOT / 'pkg' / n, into / 'pkg' / n, ignore=shutil.ignore_patterns('*_tests.blood', '.blood'))
+        # A package may lie in another one's directory.
+        shutil.copytree(ROOT / 'pkg' / n, into / 'pkg' / n, ignore=shutil.ignore_patterns('*_tests.blood', '.blood'), dirs_exist_ok=True)
         f = into / 'pkg' / n / 'package.blood'
         text = re.sub(r',?\s*test_deps:\s*\[.*?\]', '', f.read_text(), flags=re.S)
         if n == name:
@@ -152,6 +148,10 @@ def anything(name):
     return lambda ex, s, v: f(symbolic.bv(v[0], 32))
 
 
+def either(ex, s, v):
+    return z3.FreshConst(z3.BoolSort(), 'either')
+
+
 def compile_ir(name, into):
     """The package as LLVM IR in one module, optimized without vectorizing, with the runtime's functions left as calls."""
     run(['blood', 'build', f'{name}.main', '--release', '--emit', 'ir', '-o', into / 'ir'], into)
@@ -204,6 +204,7 @@ def prove(path, name, params, timeout, case):
     models = symbolic.RUNTIME | {f'blood${p}_{p}.{f}$': growing(*x[1:]) for (p, f), x in GROWING.items()}
     models |= {f'blood${p}_{p}.{f}$': growing(-(1 << 63), (1 << 63) - 1, *x[2:]) for (p, f), x in ORDERED.items() if name in x[1]}
     models |= {f'blood${p}_{p}.{f}$': anything(f) for (p, f), x in ANY.items() if x != name}
+    models |= {f'blood${p}_{p}.{f}$': either for p, f in EITHER}
     ex = symbolic.Executor(module, models, timeout_ms=timeout * 1000)
     ex.opaque = []
     try:

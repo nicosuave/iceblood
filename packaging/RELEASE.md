@@ -1,0 +1,28 @@
+# Releasing to GitHub and Homebrew
+
+The [release workflow](../.github/workflows/release.yml) is started by hand. It builds `iceblood` for Linux (x86-64, ARM64), macOS (Apple Silicon) and Windows (x86-64), installs the Linux packages on Debian, Ubuntu, Rocky Linux and Fedora, and publishes the archives, `.deb` and `.rpm` files with their SHA-256 sums.
+
+1. Set the version in `pkg/version/version.blood` and merge that. A published version is never replaced.
+2. Try it without publishing: `gh workflow run release.yml -R nicosuave/iceblood`, or **Run workflow** on the Actions page. The files are in the run's `release-*` artifacts.
+3. Publish: `gh workflow run release.yml -R nicosuave/iceblood -f publish=true`. This tags the commit as `vVERSION` and creates the release with [these notes](notes.md).
+4. PyPI and npm take their packages from the same run: see [python/RELEASE.md](../python/RELEASE.md) and [node/RELEASE.md](../node/RELEASE.md).
+
+## Homebrew
+
+The formula is `Formula/iceblood.rb` in [nicosuave/homebrew-tap](https://github.com/nicosuave/homebrew-tap), whose `update-formula` workflow writes the version and sums of a release into it. The release workflow starts that one if the repository secret `HOMEBREW_TAP_TOKEN` holds a token that can write to the tap. Without it, start it yourself after a release:
+
+```sh
+gh api --method POST repos/nicosuave/homebrew-tap/dispatches -f event_type=update-formula \
+  -f 'client_payload[formula]=iceblood' -f 'client_payload[version]=VERSION' -f 'client_payload[repo]=nicosuave/iceblood'
+```
+
+## Building the packages locally
+
+Set `BLOOD_NO_RELR=1` on Linux: by default Blood packs relocations, and glibc before 2.36 can't load the program.
+
+```sh
+BLOOD_NO_RELR=1 pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
+packaging/archive.sh ./iceblood linux-x86_64    # dist/iceblood-VERSION-linux-x86_64.tar.gz
+packaging/linux.sh ./iceblood                   # dist/*.deb and dist/*.rpm
+packaging/check.sh dist                         # installs them in Docker containers
+```
