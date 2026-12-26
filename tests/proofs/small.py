@@ -12,7 +12,7 @@ tests/sql-compare/tiny.sh, and on one where tables of two rows go to disk.
 
 It takes one to three minutes to build each engine. Needs only the standard library, with SQLite 3.39 or later.
 """
-import argparse, itertools, multiprocessing, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile
+import argparse, itertools, math, multiprocessing, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -44,18 +44,111 @@ def tables():
             mixed = list(itertools.permutations(range(n)))
             out.append([(rows[i][0], i, rows[i][1]) for i in mixed[len(out) * 7 % len(mixed)]])
         places[f'rows{n}'] = (first, len(out) - first)
+    # Reals: k is a REAL and x a DOUBLE, whose zero is the negative one. SQLite has no NaN, see `NAN`.
+    for name, xs, most in (('nans', (None, 0, NAN), 2), ('reals', (None, 0, INF, NAN), 3)):
+        row = [(k, x, None if k is None else 'ab'[k > 0]) for k in (None, 0, NAN) for x in xs]
+        first = len(out)
+        for n in range(most + 1):
+            out += map(Reals, itertools.combinations_with_replacement(row, n))
+            places[f'{name}{n}'] = (first, len(out) - first)
+    # The same rows in two files, in an order that the table declares, so that a sort may be left out. Of some, each file had one more
+    # row that was deleted, and takes every other row, so that the files overlap.
+    for name, n, kind, gone in (('files', 2, tuple, (False, True)), ('files', 3, tuple, (False,)), ('realfiles', 2, Reals, (False, True))):
+        places[f'{name}{n}'] = (len(out), 0)
+        row = [(k, x, None if k is None else 'ab'[k > 0]) for k in (None, 0, NAN if kind is Reals else 1) for x in (None, 0, NAN if kind is Reals else 1)]
+        for m in range(n + 1):
+            for rows in itertools.combinations_with_replacement(row, m):
+                out += [Filed(kind, rows, order, with_gone) for order in ORDERS for with_gone in gone]
+        places[f'{name}{n}'] = (places[f'{name}{n}'][0], len(out) - places[f'{name}{n}'][0])
     return out, places
 
 
+# The orders of tables, and how Python sorts by them.
+ORDERS = {
+    'k nulls last, x nulls last': lambda r: [(v is None, v or 0) for v in r[:2]],
+    'k desc nulls first, x desc nulls first': lambda r: [(v is not None, -(v or 0)) for v in r[:2]],
+    'x nulls first': lambda r: (r[1] is not None, r[1] or 0),
+}
+
+
+# SQLite has neither NaN nor a way to write infinity that adds up as one. NaN equals itself and is above all other numbers, so any number
+# above the others stands for it wherever values are only compared. What calculates goes through `reckon`, which takes them for what they are.
+NAN, INF = 10 ** 15, 10 ** 12
+
+
+class Reals(tuple):
+    """The rows of a table (k REAL, x DOUBLE, s VARCHAR)."""
+
+
+class Filed(tuple):
+    """The rows of a table with a declared order, in two files."""
+    def __new__(cls, kind, rows, order, gone):
+        self = super().__new__(cls, sorted(rows, key=ORDERS[order]))
+        self.kind, self.order, self.gone = kind, order, gone
+        return self
+
+
+def meant(v):
+    return v if v is None or abs(v) < INF else math.nan if v == NAN else math.copysign(math.inf, v)
+
+
+def stood_for(v):
+    return v if v is None else NAN if math.isnan(v) else (INF if v > 0 else -INF) if math.isinf(v) else int(v) if v == int(v) else v
+
+
+def reckon(a, op, b):
+    """`a op b`, with NaN and infinities as in IEEE 754."""
+    if a is None or b is None:
+        return None
+    a, b = meant(a), meant(b)
+    return stood_for(a + b if op == '+' else a - b if op == '-' else a * b)
+
+
+class Sum:
+    """sum(), as an aggregate and as a window function."""
+    def __init__(self):
+        self.values = []
+
+    def step(self, v):
+        self.values += [] if v is None else [meant(v)]
+
+    def inverse(self, v):
+        if v is not None:
+            v = meant(v)
+            self.values.remove(next(x for x in self.values if x == v or x != x and v != v))
+
+    def value(self):
+        return stood_for(sum(self.values)) if self.values else None
+
+    finalize = value
+
+
+class Avg(Sum):
+    def value(self):
+        return stood_for(sum(self.values) / len(self.values)) if self.values else None
+
+    finalize = value
+
+
 def literal(v, typ):
+    if v is not None and typ in ('real', 'double'):
+        v = "'nan'" if v == NAN else "'inf'" if v == INF else "'-0.0'" if v == 0 and typ == 'double' else v
     return f'null::{typ}' if v is None else f"'{v}'::{typ}" if typ == 'varchar' else f'{v}::{typ}'
 
 
 def create(i, rows):
+    """The statements that make a table, one a line."""
+    k_type, x_type = ('real', 'double') if Reals in (type(rows), getattr(rows, 'kind', None)) else ('bigint', 'integer')
+    said = [f"({literal(k, k_type)}, {literal(x, x_type)}, {literal(s, 'varchar')})" for k, x, s in rows]
+    if isinstance(rows, Filed):
+        out = [f'create table t{i} (k {k_type}, x {x_type}, s varchar)', f'alter table t{i} write ordered by {rows.order}']
+        for part in (said[::2], said[1::2]) if rows.gone else (said[:len(said) // 2], said[len(said) // 2:]):
+            part += [f"(0::{k_type}, 7::{x_type}, 'gone')"] if rows.gone else []
+            out += [f"insert into t{i} values {', '.join(part)}"] if part else []
+        return '\n'.join(out + ([f"delete from t{i} where s = 'gone'"] if rows.gone else []))
     if not rows:
-        return f'create table t{i} (k bigint, x integer, s varchar)'
-    said = ', '.join(f"({literal(k, 'bigint')}, {literal(x, 'integer')}, {literal(s, 'varchar')})" for k, x, s in rows)
-    return f'create table t{i} as select * from (values {said}) v(k, x, s)'
+        return f'create table t{i} (k {k_type}, x {x_type}, s varchar)'
+    return f"create table t{i} as select * from (values {', '.join(said)}) v(k, x, s)"
 
 
 # ---- queries
@@ -544,7 +637,222 @@ WRITES = {
     'insert': 'create table w{u} as select * from (Q) q where x = 0 ;; insert into w{u} select * from (Q) q where x > 0 ;; select * from w{u} ;; drop table w{u}',
 }
 
-KINDS = {'cases': with_cases, 'bounds': bounded, 'shared': together, 'joins': joined, 'chains': chained, 'windows': windowed, 'limits': limited, 'writes': written, 'sets': grouped, 'rewrites': rewritten, 'changes': changes.changed, 'turns': changes.turned}
+# A column of the tables, or a name that a query gives to one.
+REAL = r'(?:\b\w+\.)?\b(?:k|x|kk|xx)\b'
+
+
+def of_reals():
+    """The queries over numbers, over reals with NaN, infinity and a negative zero.
+
+    A constant that a column is compared with is NaN in every other query and zero in the rest. Left out are those that cast a column, or that
+    calculate with more than two columns or numbers."""
+    alone, pairs = {f'numbers{n}': f'reals{min(n, 3)}' for n in range(5)}, {f'numbers{n}': f'nans{min(n, 2)}' for n in range(5)}
+    n = 0
+    for f in (bounded, joined, chained, windowed, limited, grouped, rewritten, with_cases):
+        for i, (a, b, q, *want) in enumerate(f()):
+            if not a.startswith('numbers') or b and not b.startswith('numbers') or f is chained and i % 4:
+                continue
+            asked = want[0] if want else q
+            if any(re.search(r'cast\((?!round)|::|[/%]|\bbytes|\babs|\bk?x?x? \* |date|\[|list|strftime|bit', y) for y in (q, asked)):
+                continue
+            n += 1
+            to, number = (("'nan'::double", str(NAN)), ('0', '0'))[n % 2]
+            put = lambda y, c: re.sub(rf'({REAL} (?:=|<>|<|<=|>|>=|is distinct from|is not distinct from)) 1\b(?! *[-+*])', lambda m: f'{m[1]} {c}', y)
+            # Each sum of two is reckoned; whatever is left with a sign is not for us.
+            reckoned = re.sub(rf'({REAL}|\b\d+) ([-+*]) ({REAL}|\b\d+)', r"reckon(\1, '\2', \3)", put(asked, number))
+            if re.search(r"[-+*](?!'|\)| from|,|/)", reckoned.replace('count(*)', '')):
+                continue
+            yield (pairs if b else alone)[a], pairs[b] if b else None, put(q, to), reckoned
+
+
+def with_nans():
+    """What numbers don't have: conditions with NaN and infinity themselves, alone and in a scan's filter, and infinities of both signs."""
+    number = {"'nan'::double": str(NAN), "'inf'::double": str(INF), "'-inf'::double": str(-INF), '0': '0', "'nan'::real": str(NAN)}
+    def both(kind, q, b=None):
+        asked = re.sub(r'(?<![\w.)] )-((?:\w\.)?[kx])\b', r"reckon(0, '-', \1)", q)
+        for c, v in number.items():
+            asked = asked.replace(c, v)
+        asked = re.sub(r'isnan\(([^()]*)\)', rf'(\1 = {NAN})', asked)
+        asked = re.sub(r'isinf\(([^()]*)\)', rf'(abs(\1) = {INF})', re.sub(r'isfinite\(([^()]*)\)', rf'(abs(\1) < {INF})', asked))
+        return kind, b, q, asked.replace('greatest(', 'top(').replace('least(', 'low(')
+    signs = '(select k, x, s from A union all select k, -x, s from A)'
+    ops = ('=', '<>', '<', '<=', '>', '>=', 'is distinct from', 'is not distinct from')
+    for c, o, v, f in itertools.product(number, ops, ('k', 'x'), ('A', signs)):
+        yield both('reals3', f'select k, x from {f} q where {v} {o} {c}')
+        yield both('reals3', f'select k, x, {v} {o} {c}, not ({c} {o} {v}) from {f} q')
+        yield both('reals3', f'select count(*), min(x), max(k) from {f} q where not ({v} {o} {c})')
+        # Which rows a LIMIT takes is open, but not that they are such ones.
+        yield both('reals3', f'select count(*), count(case when {v} {o} {c} then 1 end) from (select k, x from {f} q where {v} {o} {c} limit 1) p')
+    for v, w in itertools.product(('k', 'x'), ("in (0, 'nan'::double)", "not in (0, 'nan'::double)", "in ('inf'::double, null)", "between 0 and 'inf'::double", "between 0 and 'nan'::double", "between 'inf'::double and 'nan'::double",
+                                              "not between 0 and 'inf'::double", "between 'nan'::double and 'inf'::double", "between '-inf'::double and 0", "is not null and {v} > 0", "= 0 or {v} = 'nan'::double", "> 0 and {v} < 'nan'::double")):
+        w = f'{v} {w.replace("{v}", v)}'
+        yield both('reals3', f'select k, x from {signs} q where {w}')
+        yield both('reals3', f'select k, x from A where {w}')
+        yield both('reals3', f'select k, count(*), sum(x) from A where {w} group by k')
+        yield both('nans2', f'select a.k, a.x, b.x from A a left join B b on a.k = b.x where a.{w.replace(" " + v, " a." + v)}', 'nans2')
+    for g in ('', 'k', 'x', 's'):
+        for a in ('sum(y)', 'avg(y)', 'min(y), max(y)', 'count(distinct y)', 'sum(y), sum(k)', 'sum(y) filter (where y > 0)', 'avg(y) filter (where not isnan(y))', 'max(y) filter (where y < \'nan\'::double), min(k)', 'sum(distinct k), count(y)'):
+            yield both('reals3', f"select {g + ', ' if g else ''}{a} from (select k, x, s, x y from A union all select k, x, s, -x from A) q{' group by ' + g if g else ''}")
+    for f in ('sum(y)', 'min(y)', 'max(y)', 'avg(y)', 'count(y)', 'rank()', 'dense_rank()', 'count(distinct y)'):
+        for w in ('partition by k order by y nulls last', 'partition by k', 'order by y desc nulls last', 'partition by y order by k nulls first'):
+            yield both('reals2', f'select k, y, {f} over ({w}) from (select k, x y from A union all select k, -x from A) q')
+            if f[-2:] != '()' and 'order by y' in w and f != 'count(distinct y)':
+                yield both('reals2', f'select k, y, {f} over ({w} groups between 1 preceding and 1 following) from (select k, x y from A union all select k, -x from A) q')
+    for e in ('isnan(x)', 'isinf(x)', 'isfinite(x)', 'nullif(x, k)', 'coalesce(x, k)', 'greatest(x, k, 0)', 'least(x, k)', "case when x > k then x else k end", 'case x when k then 1 when 0 then 2 end', '-x', 'x = -x'):
+        yield both('reals3', f'select {e} from A')
+        yield both('reals3', f'select {e} v, count(*) from A group by {e}')
+        yield both('reals3', f'select k, x from A where {e} is not null and k is not null')
+
+
+def either_way():
+    """Aggregates, frames, lists of constants and texts that the executor has two ways for, one of them for many rows, groups or values."""
+    # Quantiles over more rows than the tables have. SQLite is asked by `Median` and `quantile`.
+    for q in ('median(a.x)', 'median(a.x + b.x)', 'quantile_disc(a.x, 0.25)', 'quantile_disc(a.x, 0.75), median(b.x)', 'quantile_disc(a.x + b.x, 0.5), count(*)', 'median(a.x) filter (where b.x = 1)'):
+        for g in ('', 'a.k', 'b.k'):
+            for w in ('', 'where a.x > 0 or b.x is null'):
+                yield 'numbers3', 'numbers2', f"select {g + ', ' if g else ''}{q} from A a, B b {w}{' group by ' + g if g else ''}"
+    # A sketch of so few values is exact.
+    for c in ('k', 'x', 's', 'k + x', "s || 'x'"):
+        for w in ('', ' where x > 0'):
+            for more in ('', ', count(*)', ', sum(x)'):
+                for g in ('', 'k', 's'):
+                    q = f"select {g + ', ' if g else ''}approx_count_distinct({c}){more} from A{w}{' group by ' + g if g else ''}"
+                    yield 'numbers3', None, q, re.sub(r'approx_count_distinct\(', 'count(distinct ', q)
+                    yield 'texts3', None, q, re.sub(r'approx_count_distinct\(', 'count(distinct ', q)
+    # Different values alone, in twos, of numbers and of texts.
+    for c in ('x', 'k', 's', 'x + 1', 'x - 1', 'k + 100', "s || 'y'"):
+        for w in ('', ' where x > 0', ' where k = 1'):
+            for g in ('', 'k', 's', 'x', 'k, s'):
+                yield 'numbers3', 'numbers1', f"select {g + ', ' if g else ''}count(distinct {c}), count(distinct x), count(*) from (select k, x, s from A union all select k + 1, x + 1, s from B) q{w}{' group by ' + g if g else ''}"
+    # Frames of several aggregates over more rows, for the trees over them.
+    more = '(select a.k, a.x + 3 * b.x x, a.s, b.k y from A a, B b where a.x is not null and b.x is not null)'
+    for f in ('sum(x)', 'count(y)', 'min(x)', 'max(x)', 'avg(x)', 'min(s)', 'max(s)', 'count(distinct x)', 'count(distinct s)', 'sum(y) filter (where x > 1)', 'median(x)'):
+        for w in ('1 preceding and 1 following', '3 preceding and current row', '2 following and 4 following', 'unbounded preceding and 1 following', '1 preceding and unbounded following'):
+            for by in ('', 'partition by k '):
+                # Which row is before which is open among equal ones, so that the groups of them are the frames.
+                yield 'numbers2', 'numbers2', f"select k, x, {f} over ({by}order by x {'groups' if f != 'median(x)' else 'range'} between {w}) from {more} q"
+    # What a frame leaves out splits it in two or three parts, which only the tree has together where a value can't be taken back.
+    for f in ('min(x)', 'max(x)', 'max(s)', 'min(y)', 'sum(x)', 'count(y)'):
+        for w in ('unbounded preceding and unbounded following', 'unbounded preceding and 1 following', '3 preceding and unbounded following', '3 preceding and 3 following'):
+            for e in ('current row', 'group', 'ties'):
+                yield 'numbers2', 'numbers2', f'select k, x, {f} over (partition by k order by x groups between {w} exclude {e}) from {more} q'
+                yield 'numbers3', 'numbers1', f'select k, x, {f} over (order by x range between {w} exclude {e}) from {more} q'
+    # Lists of constants, near to each other and far apart.
+    for c in ('(0, 1)', '(1, 2, 3)', '(0, 5000)', '(1, 4000)', '(-1, 1, 100000)', '(0, null)', '(1, 1)', '(2, 3, 4, 5, 6, 7)', '(0, 1000000000000)', '(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)', '(-9, -7, -5, -3, -1, 1, 3, 5, 7, 9)', '(1, 70, 80, 90, 100, 110, 120, 130, 9000)', '(1, 2, 3, 4, 5, 6, 7, 8, 9, null)'):
+        for v, no in itertools.product(('k', 'x', 'k + x'), ('', 'not ')):
+            yield 'numbers3', None, f'select k, x from A where {v} {no}in {c}'
+            yield 'numbers3', None, f'select k, x, {v} {no}in {c} from A'
+            yield 'numbers2', 'numbers1', f'select a.k, a.x, b.x from A a left join B b on a.k = b.k and a.x {no}in {c} where coalesce(b.x, 1) {no}in {c}'
+    # Texts made of a few numbers and texts, which are remembered.
+    for c in ('cast(x as varchar)', "s || '-' || x", "coalesce(s, 'none') || k", "replace(s, 'b', 'c')", 'substr(s, 1, 1)', "cast(x + 10 as varchar) || cast(k as varchar)", "case when x = 1 then s else cast(k as varchar) end"):
+        for w in ('', ' where x > 0'):
+            yield 'numbers3', None, f'select {c} v, k from A{w}'
+            yield 'numbers3', None, f'select {c} v, count(*), count(distinct {c}), min({c}) from A{w} group by {c}'
+            yield 'numbers3', None, f'select k, max({c}), count(distinct {c}) from A{w} group by k'
+            yield 'numbers2', 'numbers1', f'select {c} v, a.y from (select a.k, a.x, b.s, b.x y from A a, B b) a{w}'
+    # Joins of three and four tables, whose order is what is known of them, and left joins below groupings.
+    for j, l in itertools.product(('join', 'left join'), repeat=2):
+        for c, d in itertools.product(('b.k = a.k', 'b.x = a.x'), ('c.k = b.k', 'c.x = a.k', 'c.x = b.x')):
+            for w in ('', ' where a.x = 1', ' where c.k is null'):
+                yield 'numbers2', 'numbers1', f'select a.k, a.x, b.x, c.x from A a {j} B b on {c} {l} A c on {d}{w}'
+                yield 'numbers2', 'numbers1', f'select a.k, count(*), sum(b.x), count(c.x) from A a {j} B b on {c} {l} A c on {d}{w} group by a.k'
+        yield 'numbers1', 'numbers2', f'select a.k, b.x, c.x, d.k from A a {j} B b on b.k = a.k {l} B c on c.x = a.x join B d on d.k = a.k'
+        yield 'numbers2', 'numbers1', f'select a.k, a.x, n, v from A a {j} (select k, count(*) n from B group by k) b on b.k = a.k {l} (select x, max(k) v from A group by x) c on c.x = a.x'
+    # Three groupings of one table that share a scan, and the rows of one of them that have a match.
+    for g, w in itertools.product(('count(*)', 'sum(x)'), ('exists (select 1 from B b where b.k = p.k)', 'p.k in (select x from B)', 'not exists (select 1 from B b where b.k = p.k and b.x = p.v)', 'true')):
+        for c, d in itertools.product(('q.k = p.k', 'q.v = p.v'), ('r.x = p.k', 'r.x = q.k', 'r.v = q.v')):
+            for j in ('join', 'left join'):
+                yield 'numbers2', 'numbers1', f'select p.k, p.v, q.v, r.v from (select k, {g} v from A group by k) p {j} (select k, max(x) v from A group by k) q on {c} {j} (select x, {g} v from A group by x) r on {d} where {w}'
+                yield 'numbers2', 'numbers1', f'with g as (select k, x, {g} v from A group by k, x) select p.k, p.v, q.v, r.v from (select k, sum(v) v from g group by k) p {j} (select k, max(x) v from g group by k) q on {c} {j} (select x, sum(v) v from g group by x) r on {d} where {w}'
+    # Equalities between two such groupings that no join asks, as they only follow from others (PR 1329), and between totals.
+    keep = ('', ' where x = 1', ' where x = 0', " where s = 'a'")
+    for u, w in itertools.product(keep, repeat=2):
+        for y in ('', ' where exists (select 1 from B p where p.k = b.k)', ' where b.k in (select k from B)', ' where a.k > 0 and not exists (select 1 from B p where p.x = c.k)'):
+            for g in ('count(*)', 'sum(x)'):
+                yield 'numbers3', 'numbers1', f'select a.k, a.x, a.n, b.n, c.m from (select x, k, {g} n from A group by x, k) a join (select x, k, count(*) n from A{u} group by x, k) b on a.k = b.k and a.x = b.x join (select x, k, max(s) m from A{w} group by x, k) c on a.k = c.k and a.x = c.x{y}'
+        for g in ('count(*)', 'max(x)'):
+            for c in ('p.k = a.n and p.k = b.n', 'p.k = a.n and p.x = b.n', 'p.k = a.k and p.x = a.n and p.x = b.n'):
+                yield 'numbers3', 'numbers2', f'select a.k, a.n, b.n, p.x from (select k, {g} n from A{u} group by k) a join (select k, {g} n from A{w} group by k) b on a.k = b.k join B p on {c}'
+        for g in ('max(x)', 'count(*)', 'min(k)'):
+            for c in ('a.n = b.n', 'a.n < b.n', 'a.n = p.k and b.n = p.k', 'a.n = b.n and b.n = p.x', 'a.n is not distinct from b.n'):
+                yield 'numbers3', 'numbers1', f'select a.n, b.n, p.k from (select {g} n from A{u}) a, (select {g} n from A{w}) b, B p where {c}'
+                yield 'numbers3', 'numbers1', f'select a.n, b.n, p.k, q.x from (select {g} n from A{u}) a, (select {g} n from A{w}) b, B p left join B q on q.k = p.k where {c}'
+
+
+def in_files():
+    """What may take its order, or its least and greatest values, from the files of a table."""
+    ways = [f'{d} nulls {n}' for d in ('', 'desc') for n in ('first', 'last')]
+    for a, b in (('files3', 'numbers1'), ('realfiles2', 'nans1')):
+        for w in ('', 'where k > 0', 'where x > 0', 'where k is not null', 'where x is null or k = 0', 'where x <= 0'):
+            for end in ('', ' limit 1', ' limit 2', ' limit 2 offset 1'):
+                for v in ways:
+                    for c in ('k', 'x'):
+                        yield a, None, f'select {c} from A {w} order by {c} {v}{end}'
+                    for u in ways:
+                        yield a, None, f'select k, x, s from A {w} order by k {v}, x {u}{end}'
+                        if not end:
+                            yield a, None, f'select x, k from A {w} order by x {v}, k {u} limit 3'
+            for c in ('k', 'x'):
+                yield a, None, f'select min({c}), max({c}), count({c}), count(*) from A {w}'
+                yield a, None, f'select {c}, count(*), min(x), max(s) from A {w} group by {c} order by {c} nulls last limit 2'
+                yield a, None, f'select {c}, count(*) from A {w} group by {c}'
+                yield a, None, f'select distinct {c} from A {w} order by {c} desc nulls first'
+            for o in ('partition by k order by x nulls last', 'order by k nulls last, x nulls last', 'order by x nulls first, k nulls last'):
+                yield a, None, f'select k, x, row_number() over ({o}) r, count(x) over ({o}) from A {w}'
+                yield a, None, f'select k, x from (select k, x, row_number() over ({o}) r from A {w}) q where r = 1'
+        if a == 'files3':
+            for e in ('k + 1', '0 - k', 'k * 2'):
+                for v in ways:
+                    yield a, None, f'select {e} from A order by {e} {v} limit 2'
+        # Joins keep the order of the side that they read by and by.
+        for j, c in itertools.product(('join', 'left join'), ('b.k = a.k', 'b.x = a.x', 'b.k = a.k and b.x > a.x')):
+            for end in ('', ' limit 1', ' limit 2 offset 1'):
+                for v in ways:
+                    yield a[:-1] + '2', b, f'select a.k, a.x, b.x from A a {j} B b on {c} order by a.k {v}, a.x {v}, b.x {v}{end}'
+        for n in ('', 'not '):
+            for v in ways:
+                yield a[:-1] + '2', b, f'select a.k, a.x from A a where {n}exists (select 1 from B b where b.k = a.k) order by a.k {v}, a.x {v} limit 2'
+                yield a[:-1] + '2', b, f'select a.k, a.x from A a where a.x {n}in (select x from B) order by a.k {v}, a.x {v}'
+
+
+class Median(Avg):
+    """median(), of whole numbers."""
+    def value(self):
+        at, n = sorted(self.values), len(self.values)
+        return stood_for((at[(n - 1) // 2] + at[n // 2]) / 2) if n else None
+
+    finalize = value
+
+
+class Different(Sum):
+    """count(distinct ..), which SQLite has no window function for."""
+    def step(self, v):
+        self.values += [] if v is None else [v]
+
+    def inverse(self, v):
+        if v is not None:
+            self.values.remove(v)
+
+    def value(self):
+        return len(set(self.values))
+
+    finalize = value
+
+
+class Quantile:
+    """quantile_disc()."""
+    def __init__(self):
+        self.values, self.part = [], 0
+
+    def step(self, v, part):
+        self.values += [] if v is None else [v]
+        self.part = part
+
+    def finalize(self):
+        return sorted(self.values)[max(math.ceil(len(self.values) * self.part) - 1, 0)] if self.values else None
+
+
+KINDS = {'cases': with_cases, 'bounds': bounded, 'shared': together, 'joins': joined, 'chains': chained, 'windows': windowed, 'limits': limited, 'writes': written, 'sets': grouped, 'rewrites': rewritten, 'reals': of_reals, 'nans': with_nans, 'ways': either_way, 'files': in_files, 'changes': changes.changed, 'turns': changes.turned}
 
 
 def queries(part, text):
@@ -565,6 +873,7 @@ class Stopped(SystemExit):
 def for_sqlite(q):
     # SQLite 3.55 finds nothing for a FILTER in frames that start after the row, where it does find something for this.
     q = re.sub(r'count\(\*\) filter \(where ([^()]*)\) over', r'count(case when \1 then 1 end) over', q)
+    q = re.sub(r'count\(distinct (\w+)\) over', r'different(\1) over', q)
     return re.sub(r'\bbytes\((\w+)\)', r'length(cast(\1 as blob))', q)
 
 
@@ -583,7 +892,10 @@ def named(q):
 
 
 def shown(v):
-    return 'NULL' if v is None else str(v)
+    return 'NULL' if v is None else str(int(v)) if isinstance(v, float) and v == int(v) and abs(v) < INF else SAID.get(v, str(v))
+
+
+SAID = {NAN: 'nan', INF: 'inf', -INF: '-inf'}
 
 
 # What a MERGE may say of rows that it can't change.
@@ -597,10 +909,10 @@ def expected(db, text, in_order):
     return ';'.join(rows if in_order else sorted(rows))
 
 
-def told(db, want, t, u):
+def told(db, want, t, u, in_order=False):
     """What several statements answer, or that one of them fails, from the queries that changes.py makes of them."""
     if isinstance(want, str):
-        return expected(db, named(want).replace('{0}', str(t)).replace('{1}', str(u)), False)
+        return expected(db, named(for_sqlite(want)).replace('{0}', str(t)).replace('{1}', str(u)), in_order)
     start, inside, n, looks, instead = want
     ask = lambda q: expected(db, named(f'{start} {q}').replace('{0}', str(t)).replace('{1}', str(u)), False)
     fails = lambda ks: ks and ask(' union all '.join(f'select why from e{k}' for k in ks))
@@ -610,17 +922,32 @@ def told(db, want, t, u):
     return 'error' if fails(range(inside + 1, n + 1)) else ' / '.join(map(ask, looks))
 
 
-def in_numbers(said):
-    """The engine's answer with 1 and 0 for true and false, as SQLite has them."""
-    if 'true' not in said and 'false' not in said:
+def in_numbers(said, in_order):
+    """The engine's answer with 1 and 0 for true and false, as SQLite has them, and whole numbers without a fraction."""
+    if 'true' not in said and 'false' not in said and '.0' not in said:
         return said
-    return ';'.join(sorted('|'.join(SAME.get(v, v) for v in r.split('|')) for r in said.split(';')))
+    rows = ['|'.join(SAME.get(v) or re.sub(r'^-?(\d+)\.0$', lambda m: str(int(float(v))), v) for v in r.split('|')) for r in said.split(';')]
+    return ';'.join(rows if in_order else sorted(rows))
+
+
+def functions(db, reals):
+    """What SQLite lacks, and sums that know NaN if there are `reals`."""
+    db.create_function('reckon', 3, reckon, deterministic=True)
+    db.create_function('top', -1, lambda *vs: max((v for v in vs if v is not None), default=None), deterministic=True)
+    db.create_function('low', -1, lambda *vs: min((v for v in vs if v is not None), default=None), deterministic=True)
+    db.create_window_function('median', 1, Median)
+    db.create_window_function('different', 1, Different)
+    db.create_aggregate('quantile_disc', 2, Quantile)
+    if reals:
+        db.create_window_function('sum', 1, Sum)
+        db.create_window_function('avg', 1, Avg)
 
 
 def compare(said, asked, rows, places):
     """The queries whose answers in file `said` are wrong, by their number, with the first of each, and how many answers there are."""
     db = sqlite3.connect(':memory:')
     db.executescript(';'.join(f'create table t{i} (k integer, x integer, s text)' for i in range(len(rows))))
+    functions(db, any(a[:4] in ('nans', 'real') for a, *_ in asked))
     for i, r in enumerate(rows):
         db.executemany(f'insert into t{i} values (?, ?, ?)', r)
     texts = [for_sqlite(named(q.partition(': ')[2] if q.partition(': ')[0] in WRITES else q)) for _, _, q, _ in asked]
@@ -635,8 +962,8 @@ def compare(said, asked, rows, places):
             continue
         (first, n), (second, _) = places[a], places[b] if b else (0, 1)
         t, u = first + i % n, second + i // n
-        right = told(db, want, t, u) if want else expected(db, texts[q].replace('{0}', str(t)).replace('{1}', str(u)), ordered(text))
-        if (MAY_FAIL.sub('error', got) if isinstance(want, tuple) else in_numbers(got)) != right and (q not in wrong or not wrong[q][3:] or wrong[q][0] > i):
+        right = told(db, want, t, u, ordered(text)) if want else expected(db, texts[q].replace('{0}', str(t)).replace('{1}', str(u)), ordered(text))
+        if (MAY_FAIL.sub('error', got) if isinstance(want, tuple) else in_numbers(got, ordered(text))) != right and (q not in wrong or not wrong[q][3:] or wrong[q][0] > i):
             wrong[q] = (i, got, right, rows[t], rows[u] if b else None)
     return wrong, count
 
@@ -647,7 +974,8 @@ def run(driver, asked, rows, places, memory=0):
     with tempfile.TemporaryDirectory(dir='/dev/shm' if os.path.isdir('/dev/shm') else None) as d:
         d = pathlib.Path(d)
         (d / 'tables').mkdir()
-        (d / 'made').write_text('\n'.join(create(i, r) for i, r in enumerate(rows)))
+        used = sorted({i for a, b, *_ in asked for x in {a, b or a} for i in range(places[x][0], sum(places[x]))})
+        (d / 'made').write_text('\n'.join(create(i, rows[i]) for i in used))
         lines = []
         for a, b, q, _ in asked:
             how, _, rest = q.partition(': ')
@@ -671,7 +999,7 @@ def run(driver, asked, rows, places, memory=0):
         if now := there ^ files():
             wrong[0] = (0, f'{len(now)} files left over or gone, as {min(now).relative_to(d)}', 'the files that there were')
         with multiprocessing.get_context('fork').Pool(cores) as pool:
-            for some, n in pool.starmap(compare, [(d / f'out{k}', asked, rows, places) for k in range(cores)]):
+            for some, n in pool.starmap(compare, [(d / f'out{k}', asked, list(map(tuple, rows)), places) for k in range(cores)]):
                 count += n
                 for q, w in some.items():
                     if q not in wrong or not wrong[q][3:] or w[3:] and w[0] < wrong[q][0]:
@@ -739,6 +1067,19 @@ def eager(n):
         '../scan/exec': {'SCREEN_ROWS': n, 'COPIED_TEXTS': n, 'MOST_TESTS': n}, '../scan/sieve': {'JUDGED': n}, '../scan/dictionary': {'MAX_WANTED': n, 'MAX_RANGES': n}, '../scan/members': {'DENSE_ROWS': 1, 'FEW_KEYS': n},
     }.items():
         out[file] = {**out.get(file, {}), **values}
+    # What decides between two ways to the same rows: one of the builds takes the one, the other the other.
+    for file, values in {
+        'count_bins': {'MOST_LEADERS': 2_048 if n == 1 else 0, 'HOPED': 1}, 'counted': {'ROWS_A_KEY': 1}, 'distinct': {'SHORT_BITS': 29 + n, 'NEAR': n, 'STAY_LEAST': 1_000_000 if n == 1 else 0}, 'frames': {'FAN': 2, 'FAN_SHIFT': 1, 'VAN_HERK_STRIP': n},
+        'best_groups': {'WORTH_CUTTING': 1}, 'groups': {'SAMPLED': 1, 'SIEVE_BITS': 1}, 'in_bitmap': {'IN_BITMAP_MAX_SPAN': 4096 if n == 1 else 1}, 'leading_groups': {'PICKED_ROWS': n}, 'marked_values': {'MARKED_MOST': 8_388_608 if n == 1 else 1},
+        'statistics': {'WORTH_SAMPLE': 3, 'PIVOT_SAMPLE': 3, 'PIVOT_BESIDE': 1}, 'steady': {'FEW_STEADY': 256 if n == 1 else 0}, 'text_count': {'MOST_TEXT_ROWS': 2_000_000 if n == 1 else 0}, 'top_key': {'TOP_KEY_POOLED': 1024 if n == 1 else 0, 'TOP_KEY_MAX_REST': 1},
+        'twos': {'TWO_GROUPS': n - 1}, 'whole_quantiles': {'GUESSED_FROM': 1, 'OFF_BY': 0}, 'window': {'LOOKS': 1}, 'worker': {'FROZEN_GROUPS': 1, 'RECENT': n, 'LOCAL_BITS': n, 'SLIDE_BITS': n},
+        '../engine/computed_keys': {'MOST_GROUPS_LISTED': 1024 if n == 1 else 0}, '../engine/erase': {'FEW_BESIDE': 65_536 if n == 1 else 0, 'MANY_BESIDE': 1 if n == 1 else 1000}, '../engine/few_rows': {'MOST_FEW_ROWS': 64 if n == 1 else 1, 'MOST_SEARCHES': 1},
+        '../engine/gathered': {'FEW_LISTS': 4096 if n == 1 else 0}, '../engine/id_joins': {'NEAR_TEXTS': MANY if n == 1 else 0.0}, '../engine/one_scan': {'PAGES_IN_MEMORY': 0.0 if n == 1 else MANY}, '../engine/order': {'BETTER': 0.0 if n == 1 else MANY, 'WIDEST': 13 if n == 1 else 1, 'READ_COST': 0.0},
+        '../engine/region': {'MATCHED': 0.0 if n == 1 else 1.0, 'ALIKE_ROWS': MANY if n == 1 else 0.0, 'LARGE_SIEVE': MANY if n == 1 else 0.0}, '../engine/sketched_groups': {'SKETCHED_GROUPS': 0.0 if n == 1 else MANY, 'SKETCHED_VALUES': MANY if n == 1 else 0.0},
+        '../engine/streamed_left': {'UNPACKED': MANY if n == 1 else 0.0}, '../engine/together': {'FEW_GROUPS': MANY if n == 1 else 0.0, 'TRIPS': MANY if n == 1 else 0.0},
+        '../scan/exec': {'SCREEN_KEEPS': 0 if n == 1 else 1_000_000}, '../scan/members': {'MAX_SPREAD': 1_000_000 if n == 1 else 0}, '../scan/rivals': {'MOST_RIVALS': n - 1},
+    }.items():
+        out[file] = {**out.get(file, {}), **values}
     return out
 
 
@@ -748,7 +1089,7 @@ JOINS = 'bars build forks groups index latest ordered_builds parcels pieces rank
 STAYS = {
     'numbers that stand for something, or bits of a layout': 'NONE NONE_YET TWO_VALUES FREE PRIME MARK_ID NO_NAME WORDS IN_STRETCH MOST_RANKED MOST_UNTIL MAX_KEYS',
     'for groupings, which other parts are about': 'FROZEN_GROUPS MOST_GROUPS LOCAL_BITS SLIDE_BITS SIEVE_BITS RECENT MOST_WHOLE SKETCH_BITS SKETCH SAMPLED RUN_GROUPS RUN_ROWS RESTARTS HASHED_MARKS',
-    'room, where less of it means nothing for the rows': 'LEAST_ROOM LEAST_SLOTS YARD_BYTES MAX_SET_WORDS MAX_SPLIT_WORDS PLACES_PER_KEY',
+    'room, where less of it means nothing for the rows': 'LEAST_ROOM ROOM_SHARE LEAST_SLOTS YARD_BYTES MAX_SET_WORDS MAX_SPLIT_WORDS PLACES_PER_KEY',
     'the most that is tried or shared out, which small tables stay below': 'MOST_LEFT MOST_SPLIT TURNS MOST_SETS MOST_SIEVED',
     'taken apart by PAIRS_AT_ONCE and ROWS_AT_ONCE, or for tables that spill': 'BATCH WHOLE_ROWS FEW_FIT',
 }
@@ -777,6 +1118,10 @@ ALWAYS = [
     ('leading.blood', 'if left > r.n / 4 {', 'if left > r.n {'),
     ('leading.blood', 'if rows.len() > r.n / 2 {', 'if rows.len() > r.n {'),
     ('leading_groups.blood', 'if !leaves_few(mut sample, one_in, r.n, n) {', 'if !leaves_few(mut sample, one_in, r.n, n) && r.n == 0 {'),
+    # The files that an INSERT writes into a table with an order are sorted but don't say so, which only those of other engines do.
+    ('../engine/sort_elim.blood', 'if !(e.sort_order_id is .Some(sid) && sid > 0 && t.sort_order(sid) is .Some(_)) {', 'if t.sort_order(1) is .None {'),
+    ('../engine/sort_elim.blood', '    if e.sort_order_id is .Some(sid) && sid > 0 {\n        if t.sort_order(sid) is .Some(order)', '    if t.sort_order(1) is .Some(_) {\n        if t.sort_order(1) is .Some(order)'),
+    ('whole_quantiles.blood', 'if sample.len() < GUESSED_FROM / 16 {', 'if sample.len() == 0 {'),
     ('counted.blood', 'if n < LOOKED_AT * 8 || cx.on_disk(table)', 'if n < LOOKED_AT || cx.on_disk(table)'),
     ('../engine/narrow_windows.blood', 'r.ctx.rows(t).to_f64() >= SMALL && copies * all.wide > 2 * all.made.len() + 2', 'copies * all.wide > 0'),
 ]
@@ -804,8 +1149,8 @@ SPILLING = [
 LIMITS = {'normal': [0], 'tiny': [0], 'steps1': [0], 'steps2': [0], 'steps3': [0], 'eager1': [0], 'eager2': [0], 'spilling': [100, 400]}
 # The parts that a build runs with so much memory, where it isn't all of them. The build that spills has the limits of the tiny one too.
 # `--part` and `--limits` together ask a build whatever they say.
-ONLY = {('normal', 0): [k for k in KINDS if k not in ('sets', 'chains', 'rewrites')], ('spilling', 400): [k for k in KINDS if k not in ('chains', 'rewrites')], **{(f'steps{n}', 0): ['joins', 'chains'] for n in (1, 2, 3)},
-        **{(f'eager{n}', 0): ['rewrites'] for n in (1, 2)}, ('tiny', 0): ['cases', 'bounds', 'shared', 'joins', 'sets'], ('spilling', 100): ['windows', 'limits', 'writes']}
+ONLY = {('normal', 0): [k for k in KINDS if k not in ('sets', 'chains', 'rewrites', 'ways')], ('spilling', 400): [k for k in KINDS if k not in ('chains', 'rewrites', 'ways', 'reals', 'files')], **{(f'steps{n}', 0): ['joins', 'chains'] for n in (1, 2, 3)},
+        **{(f'eager{n}', 0): ['rewrites', 'ways', 'nans', 'files', 'bounds', 'shared', 'windows', 'limits', 'sets'] for n in (1, 2)}, ('tiny', 0): ['cases', 'bounds', 'shared', 'joins', 'sets'], ('spilling', 100): ['windows', 'limits', 'writes']}
 
 
 def build(into, limits):
@@ -820,7 +1165,7 @@ def build(into, limits):
             for file, values in sizes.items():
                 f = into / 'pkg/exec' / f'{file}.blood'
                 for name, value in values.items():
-                    text, n = re.subn(rf'(?m)^((?:priv |pub )?const {name}: [uf]64 = |    pub {name}: u64 = )[^,\n]*', rf'\g<1>{value}', f.read_text())
+                    text, n = re.subn(rf'(?m)^((?:priv |pub )?const {name}: [iuf]64 = |    pub {name}: u64 = )[^,\n]*', rf'\g<1>{value}', f.read_text())
                     if n != 1:
                         sys.exit(f'{file}.blood has no single {name}')
                     f.write_text(text)

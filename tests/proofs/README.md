@@ -61,10 +61,10 @@ has no semantics for are counted as unsupported, never as proved.
 ## Whole queries: `small.py`
 
 Exhaustive rather than symbolic: `small/driver.blood` answers each query of `small.py` over every table of up to 1, 2, 3 or 4 rows of NULL and two
-or three values, and SQLite answers the same. For statements that write, the file or table is read afterwards. `changes.py` has the
+or three values, and SQLite answers the same. For NaN and infinity SQLite has numbers above all others, and `reckon` calculates with them. For statements that write, the file or table is read afterwards. `changes.py` has the
 statements that change rows, and what they mean as queries for SQLite. The engine is built eight
 times: with its own limits, with those of [`tiny.sh`](../sql-compare/tiny.sh) and `FEW`, with those of `steps` at 1, 2 and 3 besides, for joins, with
-those of `eager` at 1 and 2, for the planner's rewrites, and with those of `SPILLING`, where tables of two rows go to disk with 100 or 400 bytes of memory. `--part joins|chains|cases|bounds|shared|windows|limits|writes|sets|rewrites|changes|turns`, `--limits`, `-k TEXT` and
+those of `eager` at 1 and 2, for the planner's rewrites and for algorithms that are chosen by size, and with those of `SPILLING`, where tables of two rows go to disk with 100 or 400 bytes of memory. `--part joins|chains|cases|bounds|shared|windows|limits|writes|sets|rewrites|reals|nans|ways|files|changes|turns`, `--limits`, `-k TEXT` and
 `--every N` select queries; a part and a build named together run even if the build doesn't get that part otherwise.
 A wrong answer is printed with its tables. All of it takes about eight hours on 4 cores,
 three of them for the rewrites, the other parts for one build and one amount of memory from 2 to 40 minutes, and `--breaks` about two hours. SQLite 3.55 is wrong about `FILTER` in frames
