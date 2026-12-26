@@ -1,12 +1,12 @@
-"""insertion_order.py ICEBLOOD [ROUNDS]: COPY to Parquet, CREATE TABLE AS and INSERT .. SELECT without ORDER BY keep the order of their source: rows are in
+"""insertion_order.py ICEBLOOD [ROUNDS]: COPY to Parquet, CSV and JSON, CREATE TABLE AS and INSERT .. SELECT without ORDER BY keep the order of their source: rows are in
 the order of the source's files, row groups and rows, across the files of a table too. Sources of 1 to 60 files, filters that leave few or no rows, joins, nested
 columns, UNION ALL, target file sizes from 100 kB on. DuckDB reads what was written. Random, with a seed for each round."""
 import glob,os,random,shutil,subprocess,sys,tempfile
 import duckdb
 ICE,ROUNDS=os.path.abspath(sys.argv[1]),int(sys.argv[2]) if len(sys.argv)>2 else 40
-W=tempfile.mkdtemp(prefix='order-'); con=duckdb.connect(); seen=dict(files=0,groups=0,several=0)
-def ice(sql,workers):
-    r=subprocess.run([ICE,'--no-init','--folder',f'{W}/t','--workers',str(workers),sql],capture_output=True,text=True)
+W=tempfile.mkdtemp(prefix='order-'); con=duckdb.connect(); seen=dict(files=0,groups=0,several=0,texts=0)
+def ice(sql,workers,*more):
+    r=subprocess.run([ICE,'--no-init','--folder',f'{W}/t','--workers',str(workers),*more,sql],capture_output=True,text=True)
     if r.returncode: sys.exit(f'{sql}\n{r.stderr}')
 os.makedirs(f'{W}/t')
 def source(name,rows,files,group):
@@ -29,6 +29,16 @@ def check(what,query,files,ordered=True):
     if bad: sys.exit(f'{what}: {bad} rows come before the one they should follow')
     seen['files']+=len(files); seen['several']+=len(files)>1
     seen['groups']+=con.execute(f"SELECT count(*) FROM (SELECT DISTINCT file_name, row_group_id FROM parquet_metadata([{', '.join(repr(f) for f in files)}]))").fetchone()[0]
+def check_text(what,query,files,form):
+    # Lines can only be told apart by where they are, so DuckDB reads them with one thread. With several files their numbers give the order.
+    read="read_csv({}, header = true, all_varchar = true, compression = '%s')" if form[0]=='csv' else "read_json({}, columns = {{id: 'BIGINT', h: 'INTEGER', few: 'VARCHAR', wide: 'VARCHAR', list: 'BIGINT[]', day: 'DATE'}}, compression = '%s')"
+    con.execute('CREATE OR REPLACE TABLE back (n BIGINT, id BIGINT, h INTEGER, few VARCHAR, wide VARCHAR, list BIGINT[], day DATE)')
+    for f in files: con.execute(f"INSERT INTO back SELECT (SELECT count(*) FROM back) + row_number() OVER (), * FROM {(read%form[1]).format(repr(f))}")
+    got=con.execute('SELECT count(*), sum(hash(id, h, few, wide, list, day)) FROM back').fetchone(); want=con.execute(f"SELECT count(*), sum(hash(id, h, few, wide, list, day)) FROM ({query})").fetchone()
+    if got!=want: sys.exit(f'{what}: rows {got}, DuckDB {want}')
+    bad=con.execute(f'SELECT count(*) FROM (SELECT ({PART}, id) AS here, lag(({PART}, id)) OVER (ORDER BY n) AS b FROM back) WHERE here < b').fetchone()[0]
+    if bad: sys.exit(f'{what}: {bad} rows come before the one they should follow')
+    seen['texts']+=len(files)
 for seed in range(ROUNDS):
     rnd=random.Random(seed); PART='0'
     def one(s):
@@ -42,6 +52,12 @@ for seed in range(ROUNDS):
         query=f"{query} UNION ALL SELECT id + 1000000 AS id, h, few, wide, list, day FROM read_parquet('{W}/{rnd.choice(list(SOURCES))}/*.parquet')"; PART='id // 1000000'
     workers=rnd.choice([1,2,4,4,4,9,32]); what=f'seed {seed}, {workers} workers, {query}'
     ice(f"COPY ({query}) TO '{W}/out.parquet' (FORMAT parquet)",workers); check('COPY, '+what,query,[f'{W}/out.parquet'])
+    # A low limit has text that comes early wait in files.
+    form=rnd.choice([('csv','none'),('csv','none'),('json','none'),('csv','gzip'),('json','zstd')]); limit=rnd.choice([[],[],['--memory','100']]); parts=rnd.random()<.3
+    subprocess.run(['rm','-rf',f'{W}/text'])
+    ice(f"COPY ({query}) TO '{W}/text' (FORMAT {form[0]}, COMPRESSION {form[1]}{', FILE_SIZE_BYTES 3000000' if parts else ''})",workers,*limit)
+    texts=sorted(glob.glob(f'{W}/text/*'),key=lambda f:int(''.join(c for c in os.path.basename(f) if c.isdigit()) or 0)) if os.path.isdir(f'{W}/text') else [f'{W}/text']
+    check_text(f'COPY to {form} {limit}, '+what,query,texts,form)
     size=rnd.choice([100_000,1_000_000,4_000_000,None]); props=f" WITH ('write.target-file-size-bytes' = '{size}')" if size else ''
     shutil.rmtree(f'{W}/t',ignore_errors=True); os.makedirs(f'{W}/t'); before=[]
     if rnd.random()<.5: ice(f"CREATE TABLE t{props} AS {query}",workers)
@@ -50,4 +66,4 @@ for seed in range(ROUNDS):
     # A file of twice its size takes no more, though the order of a UNION ALL is lost then.
     check(f'table with files of {size}, '+what,query,sorted(glob.glob(f'{W}/t/t/data/**/*.parquet',recursive=True)),PART=='0')
 shutil.rmtree(W)
-print(f"ok: {ROUNDS} COPYs and tables in the order of their source, {seen['files']} files, {seen['groups']} row groups, {seen['several']} tables of several files")
+print(f"ok: {ROUNDS} COPYs and tables in the order of their source, {seen['files']} files, {seen['groups']} row groups, {seen['several']} tables of several files, {seen['texts']} files of text")
