@@ -41,14 +41,14 @@
   TPC-H's `lineitem` and `orders`, from Parquet files in DIR, in iceblood and in DuckDB on the same REST catalog, with
   bytes and requests, and compares what both wrote as both read it. `--large` writes `lineitem` as a plain, a partitioned
   and a sorted table, changes 1% and 30% of the rows, and times both engines' queries on both engines' tables. `--shapes` has nested and wide rows,
-  long texts, joins, windows, thousands of partitions and changes of most rows, on 20 million rows. `--copies OUT` times `COPY` to
+  long texts, joins, windows, thousands of partitions and changes of most rows, on 20 million rows. `--codec zstd` has both engines write the same codec, as DuckDB takes Snappy by itself. `--copies OUT` times `COPY` to
   files instead: Parquet with several codecs, orders and partitions, CSV and JSON. `--files DIR` counts the new files and their bytes.
   `speed_catalog.sh` starts the catalog and the store; for tables on a local disk use `rest_catalog.py` with a folder, and `--open`.
 - `change_requests.py LINEITEM_PARQUET NAME=ICEBLOOD..`: requests, bytes and time of `UPDATE`, `MERGE` and `DELETE` of several builds and
   DuckDB on tables that both wrote, over a fast and a slow link. `--sizes` counts the GETs by length, from the simulator's log (`GET /_sim/log`).
   Start `speed_catalog.sh` first.
 - `row_order.py ICEBLOOD [N]`: whether `UPDATE` and `MERGE` of small tables with several files write new versions of rows in one order, whichever worker is first.
-- `insertion_order.py ICEBLOOD [ROUNDS]`: whether `COPY` to Parquet, `CREATE TABLE AS` and `INSERT .. SELECT` keep the order of their source: random filters,
+- `insertion_order.py ICEBLOOD [ROUNDS]`: whether `COPY` to Parquet, CSV and JSON, `CREATE TABLE AS` and `INSERT .. SELECT` keep the order of their source: random filters,
   joins and unions over 1 to 60 files, target file sizes from 100 kB, 1 to 32 workers. DuckDB checks order and rows.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables

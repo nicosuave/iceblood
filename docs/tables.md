@@ -94,7 +94,7 @@ CREATE TABLE sales.customers (
 ```
 
 - **Enforcement**: Every `INSERT`, `UPDATE`, `MERGE`, and `COPY ... FROM` of iceblood fails, and writes nothing, if a row violates a `CHECK` or if two rows of the resulting table have the same key. `NULL` never violates a `CHECK` or `UNIQUE`; `PRIMARY KEY` columns are `NOT NULL`. A statement is checked as a whole, so `UPDATE t SET id = id + 1` succeeds, and so does deleting and reinserting a key in one transaction.
-- **Concurrent writers**: A commit that loses to another one checks its keys again against the new snapshot, so two iceblood sessions can't both insert a key.
+- **Concurrent writers**: A commit that loses to another one checks its keys again against the new snapshot, so two iceblood sessions can't both insert a key. In a catalog, `ADD CONSTRAINT` also adds a snapshot without changes, so that writers that began before it start over and obey it.
 - **Other engines don't enforce them**: Iceberg has no constraints. They are kept in the table properties `iceblood.constraint.<name>`, and a `PRIMARY KEY` also as the schema's `identifier-field-ids`, which Flink uses for upserts. Spark or Trino can write rows that violate them. iceblood never relies on them to plan a query, so results stay correct then. A later iceblood write only fails if its own rows are part of a violation. `add_files` is refused on tables with constraints.
 - **Cost**: A `CHECK` is evaluated with the rows. For a key, the statement looks up its new keys in the key columns of the table, so `INSERT` of a few rows into a large table reads those columns, pruned by the file and page statistics. `UPDATE` and `MERGE` that don't set a key column skip this.
 - **Unique indexes**: `CREATE UNIQUE INDEX [IF NOT EXISTS] name ON t (id, region)` adds a `UNIQUE` constraint of that name, and `DROP INDEX name [ON t]` removes it. Without `ON`, every table of the schema is opened to find it. Other B-tree indexes are refused.
@@ -188,11 +188,12 @@ COPY sales.archive FROM 'incoming/orders.parquet';
 
 ### Order of rows
 
-`INSERT ... SELECT` and `CREATE TABLE AS` into an unpartitioned table without a sort order, and `COPY` to one Parquet file, keep the order of their source: files are read in the order in which the query lists them, those of a table by their sequence number, and each file's rows in the order that they have there. A source that is clustered by a column, such as a log by time, gives a table with row groups and files that [can be skipped](performance.md#table-layout) by that column. A month of 60 million TPC-H `lineitem` rows, made with `CREATE TABLE AS` from a file sorted by `l_shipdate`, takes 69 `GET` requests and 22 MB to read, and 627 requests and 52 MB if the table was made with `SET preserve_insertion_order = false`.
+`INSERT ... SELECT` and `CREATE TABLE AS` into an unpartitioned table without a sort order, and `COPY` to a Parquet, CSV or JSON file, keep the order of their source: files are read in the order in which the query lists them, those of a table by their sequence number, and each file's rows in the order that they have there. A source that is clustered by a column, such as a log by time, gives a table with row groups and files that [can be skipped](performance.md#table-layout) by that column. A month of 60 million TPC-H `lineitem` rows, made with `CREATE TABLE AS` from a file sorted by `l_shipdate`, takes 69 `GET` requests and 22 MB to read, and 627 requests and 52 MB if the table was made with `SET preserve_insertion_order = false`.
 
 - **Queries** keep it through filters, expressions, `UNION ALL`, and the larger side of a join. Groups have no order, nor do rows that have to be collected before the last step, such as those of a CTE that is read twice. Use `ORDER BY` where the order matters.
 - **`UNION ALL`** into files that reach their target size: a file of twice its size takes no more rows of an earlier branch, and those go to a later file.
-- **Text files, `partition_by`, and `per_thread_output`** in `COPY` don't keep it, nor do partitioned tables between row groups of a partition.
+- **CSV and JSON**: Text that a thread has formatted before the rows ahead of it are written waits in up to an eighth of `--memory`, and past that in temporary files. With `file_size_bytes` the files follow the order too.
+- **`partition_by` and `per_thread_output`** in `COPY` don't keep it, nor do partitioned tables between row groups of a partition.
 
 `SET preserve_insertion_order = false` turns this off. It costs little: with 4 cores, writing all rows, half of them, or a join of them takes the same time within a few percent, and a small result up to 0.1 s more.
 
@@ -341,7 +342,7 @@ COMMIT;
 | Tables | Changes to several tables |
 |---|---|
 | REST catalog with `POST /v1/{prefix}/transactions/commit` | Atomic, within one catalog |
-| REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error |
+| REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error, except by [triggers](sql.md#triggers) in a folder, where the tables are committed one after another |
 
 Transactions support `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
 

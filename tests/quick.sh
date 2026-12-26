@@ -11,6 +11,7 @@ xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" 
 remote/trips.py
 server/descriptor_table.py
 server/crashed.py
+server/overlaps.py
 server/states.py 12 12 4 6
 server/states.py --folder 2 6 4 6
 sql-compare/words.py
@@ -27,6 +28,9 @@ logic/selftest.py
 notebook/check.py
 mcp/check.py
 mcp/oauth.py
+mcp/hostile.py 1 12 6
+mcp/pipe.py 1 8 2
+server/streamed.py 1 15
 python/check.py
 security/files.py
 plain-parquet/large_pages.py
@@ -100,6 +104,7 @@ sql-compare/far_keys.py 1 100
 sql-compare/far_join_keys.py 1 1000
 sql-compare/bignum.py 1 1000
 sql-compare/id_keys.py 1 80
+sql-compare/deleted_limits.py 11 200
 sql-compare/in_nulls.py 1 300
 sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100
@@ -182,6 +187,7 @@ functions/nested_calls.py 1 1000
 functions/remap_struct.py 1 300
 functions/nested_text.py 1 300
 functions/geometry_nan.py 1 100
+functions/geoparquet.py 1 60
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
@@ -196,7 +202,6 @@ sql-compare/frozen_groups.py 1 25
 sql-compare/nearly_sorted.py 4 8
 sql-compare/fixed_keys.py 6 30
 sql-compare/fixed_keys.py 61 150 --fused
-server/streamed_random.py 1 20
 writes/constraints_random.py 2
 writes/generated_random.py 1
 writes/generated_random.py 2
