@@ -1,0 +1,103 @@
+/// Aggregates that are each fast alone and slow together: `median(x), string_agg(DISTINCT y)`, `mode(x), count(DISTINCT y)`. The mode
+/// comes from counts of values, a distinct list from values that a grouping has made different, and a median from values kept while
+/// grouping, but one plan has only one of these, and the others need all rows stored and sorted. Here each such kind is an
+/// aggregation of its own over a copy of the scan, and the groups are joined by their keys. DuckDB does so for the statistics that need counts
+/// (`FrequencyAggregateRewrite`), and otherwise gives each group a state for each aggregate, a hash table or a list among them.
+namespace engine
+
+/// The most aggregations made of one, beside itself.
+priv const MOST_KINDS: u64 = 3
+
+/// What is taken out of an aggregation: its groups with their keys as columns, joined by `on`.
+priv struct KindApart {
+    priv plan: Plan,
+    priv on: Vec<exec.Ex>,
+    /// If its lists are only counted.
+    priv counts: Option<Tallied>,
+}
+
+/// Whether [[each_value_once]] takes `g`.
+priv fn lists_once(g: GatherCall) -> bool {
+    g.distinct && !g.value.is_const() && g.value.typ != .Double && !g.order.any(|k: (exec.Ex, bool, bool)| -> bool { regroup(k.0, [g.value.clone()], [GIVEN]).column_list().any(|x: u64| -> bool { x != GIVEN }) })
+}
+
+/// Takes the lists of `all` out that keep the rest of `agg` over `p`, or that the rest keeps, from a faster way. Nothing where `p` isn't
+/// cheap to read twice.
+priv fn kinds_apart(mut b: Binder, p: Plan, agg: AggInfo, mut all: Vec<GatherCall>, place: Option<u64>, uses: Vec<exec.Ex>) -> Vec<KindApart> fails { exec.Error } {
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || all.len() + agg.aggs.len() < 2 || draws_in(p) { return [] }
+    let keys: Vec<u64> = []
+    for (_, e) in agg.keys {
+        if !is_light(e) || !joins_by(e.typ) { return [] }
+        e.columns(mut keys)
+    }
+    if !reads_quickly(p, keys) { return [] }
+    let (counted, once, rest): (Vec<GatherCall>, Vec<Vec<GatherCall>>, Vec<GatherCall>) = ([], [], [])
+    for g in all {
+        if g.kind == .List && g.order.len() + g.keep.len() == 0 && !g.distinct && !g.value.is_const() && key_of(b, g.value) == g.value && all_count(uses, g.id, g.value.typ) {
+            counted.push(g.clone())
+        } else if lists_once(g) {
+            if once.find_index(|o: Vec<GatherCall>| -> bool { o[0].value == g.value }) is .Some(k) { once[k].push(g.clone()) } else { once.push([g.clone()]) }
+        } else { rest.push(g.clone()) }
+    }
+    let parts: Vec<Vec<GatherCall>> = []
+    let counts: u64 = 0
+    if counted.len() > 0 {
+        // What [[tallied]] refuses.
+        if once.len() + rest.len() > 0 || agg.aggs.any(|a: exec.Agg| -> bool { a.distinct || joining(a.kind) is .None && !means_numbers(a) }) {
+            parts.push(move counted)
+            counts = 1
+        } else { rest.append_cloned(counted) }
+    }
+    // What [[each_value_once]] refuses: another list, or an aggregate that can't be put together from parts.
+    let alone: bool = once.len() > 0 && rest.len() == 0 && agg.aggs.all(|a: exec.Agg| -> bool { of_each(a, once[0][0].value) || !a.distinct && joining(a.kind) is .Some(_) })
+    for i in 0..once.len() { if alone && i == 0 { rest.append_cloned(once[i]) } else { parts.push(once[i].clone()) } }
+    if parts.len() == 0 || parts.len() > MOST_KINDS { return [] }
+    all = move rest
+    let out: Vec<KindApart> = []
+    for i in 0..parts.len() { out.push(one_kind(mut b, p, agg.keys, parts[i], place, uses, i < counts)?) }
+    out
+}
+
+/// The groups by `keys` of a copy of `p` with nothing but the lists `some`.
+priv fn one_kind(mut b: Binder, p: Plan, keys: Vec<(u64, exec.Ex)>, some: Vec<GatherCall>, place: Option<u64>, uses: Vec<exec.Ex>, counted: bool) -> KindApart fails { exec.Error } {
+    let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let read: Plan = copied(p, mut b.columns, mut old, mut new)
+    let (mine, on): (AggInfo, Vec<exec.Ex>) = (AggInfo { keys: [], aggs: [] }, [])
+    for (id, e) in keys {
+        let key: u64 = new_column(mut b, "", e.typ)
+        mine.keys.push((key, e.replace(old, new)))
+        on.push(exec.Ex.call2(.Same, .Bool, exec.Ex.col(id, e.typ), exec.Ex.col(key, e.typ)))
+    }
+    let lists: Vec<GatherCall> = [GatherCall { value: g.value.replace(old, new), order: [(e.replace(old, new), down, first) for (e, down, first) in g.order], keep: [e.replace(old, new) for e in g.keep], ..g.clone() } for g in some]
+    let first: Option<u64> = .None
+    if place is .Some(k) { first = .Some(exec.Ex.col(k, .Int).replace(old, new).v.to_u64()) }
+    let after: Vec<(u64, exec.Ex)> = []
+    let counts: Option<Tallied> = .None
+    if counted {
+        if tallied(mut b, read, mut mine, lists, first, uses)? is .Some(t) {
+            read = t.plan.clone()
+            lists = t.gathers.clone()
+            first = t.place
+            after.append_cloned(t.named)
+            counts = .Some(t.clone())
+        }
+    } else if each_value_once(mut b, read, mut mine, mut lists)? is .Some((finer, named)) {
+        read = finer.clone()
+        after.append_cloned(named)
+    }
+    if lists.len() > 0 {
+        let (made, chosen) = gather_groups(mut b, read, mut mine, lists, first)?
+        read = move made
+        after.append_cloned(chosen)
+    }
+    KindApart { plan: with_items(b, Plan.Aggregate { input: move read, agg: move mine }, after), on: move on, counts: move counts }
+}
+
+/// Notes the calls in `e` that read one of `lists` and otherwise constants.
+priv fn note_calls(e: exec.Ex, lists: Vec<u64>, mut read: Vec<exec.Ex>) {
+    if e.op is .Call(f) && !f.traits().fails && !e.draws() && e.args.len() > 0 && e.args[0].op == .Col && lists.contains(e.args[0].v.to_u64()) && e.args[1..e.args.len()].all(|a: exec.Ex| -> bool { a.is_const() }) {
+        if !read.contains(e) { read.push(e.clone()) }
+        return
+    }
+    for a in e.args { note_calls(a, lists, mut read) }
+}

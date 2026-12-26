@@ -47,6 +47,7 @@ iceblood --mode trash --repeat 5 --cold --file q.sql             # time a query 
 |---|---|---|
 | `--init PATH` | `~/.iceblood/init.sql` | [Startup file](storage.md#configuring-catalogs-with-initsql-and-attach) that attaches catalogs |
 | `--no-init` | off | Skip the startup file |
+| `--safe-mode` | off | Block external files, URLs, and `ATTACH`, as [`SET enable_external_access = false`](sql.md#session-state) does |
 | `--namespace NAME` | from `USE` | Namespace of unqualified table names |
 | `--folder PLACE` | none | Resolve table names in a directory or object-store URL [without a catalog](storage.md#table-name-resolution-and---folder-mode) |
 | `--file PATH` | none | Run the statements of a file |

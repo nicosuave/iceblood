@@ -93,7 +93,7 @@
 - `by_type.py ICEBLOOD`: keys, `ON CONFLICT`, `UPDATE`, `MERGE`, `DELETE`, partitions, and defaults with the smallest and largest value of each type, against DuckDB. Takes 25 s.
 - `constraints_random.py ICEBLOOD SEED [TABLES [STATEMENTS]]`: random changes of tables with PRIMARY KEY, UNIQUE and CHECK. Each also runs in DuckDB on a table without constraints: if that one then breaks one, iceblood must have refused the change, and otherwise not.
   At the end three sessions insert the same keys at once.
-- `merge_sources.py ICEBLOOD [SEED [N]]`: `MERGE`, `INSERT .. ON CONFLICT`, `UPDATE .. FROM`, `DELETE .. USING`, `CREATE TABLE AS` and `COPY` from random sources: windows in the order of a file,
+- `merge_sources.py ICEBLOOD [SEED [N]]`: `MERGE`, `INSERT .. ON CONFLICT`, `INSERT OVERWRITE` (static and dynamic, on partitioned tables too), `UPDATE .. FROM`, `DELETE .. USING`, `CREATE TABLE AS` and `COPY` from random sources: windows in the order of a file,
   groupings that share a scan, every kind of join, set operations, `LIMIT`, recursive queries, `PIVOT`, `UNPIVOT`, range joins, `ENUM`s, stacked windows, one below another. The tables and files must hold what DuckDB's do. `python3 merge_sources.py ./iceblood 1 150`
 - `trigger_chains.py ICEBLOOD SEED [ROUNDS [STATEMENTS]] [--catalog]`: random triggers over a chain of tables with keys, CHECK constraints and generated columns, and the statements and
   transactions that fire them, against DuckDB. With `--catalog` transactions change several tables of the catalog that `ICEBERG_CATALOG_URI` names.
@@ -101,7 +101,7 @@
   snapshot isolation in Python says what each query must see and what the table has after each `COMMIT`.
 - `triggers_random.py ICEBLOOD SEED [ROUNDS] [-v]`: random triggers, before and after, for each statement and each row, with transition tables, that
   fire each other or fail, and random writes that fire them, alone or in transactions. All tables are compared with DuckDB's after each. Needs PyIceberg
-- `renames.py ICEBLOOD [SEED [ROUNDS]]`: `ALTER TABLE .. RENAME TO` in a folder. Random changes and renames against a model with all snapshots, a rename stopped between its two steps, renames killed at any moment, and renames beside another process that inserts.
+- `renames.py ICEBLOOD [SEED [ROUNDS]]`: `ALTER TABLE .. RENAME TO` in a folder. Random changes and renames against a model with all snapshots, a rename stopped between its two steps, renames killed at any moment, renames beside another process that inserts, and two processes that rename, some killed, beside two that insert.
 - `sequences_race.py ICEBLOOD [--seed N] [--writers N] [--steps N] [--rounds N]`: stored sequences, in a folder and in a catalog. Random ones used from one session at a
   time against DuckDB, then many sessions that take numbers at once in queries, inserts, transactions, and statements that fail, where no number may come twice. Takes 5 s.
 - `view_names.py ICEBLOOD SEED [VIEWS]`: which tables views read, made at random in several schemas whose tables have the same names, against DuckDB, in a folder and

@@ -132,8 +132,20 @@ Measured on one warm connection through the proxy: 16 KiB 54 ms, 256 KiB 66 ms, 
 ## Pipelining, HTTP/2 and HTTP/3
 
 - **Pipelining.** Eight 100-byte ranges on one S3 connection took 438 ms one after another and 219 ms sent together. S3 handles them in sequence, so only network round trips are saved, not its processing time. For 32 ranges of 64 KiB from cold, pipelining over 8 connections took 469 ms against 637 to 658 ms; over 16 or 32 connections there was little or no difference. It helps when ranges outnumber connections, as with footers under a limit of 8 to 32 on a client link. No client read here uses it, so treat it as an experiment.
-- **HTTP/2.** Not negotiated by S3. Google Cloud Storage and Glue accept it. It would spare handshakes for small requests to a catalog or to GCS, but one TCP flow carries all streams, and throughput from object stores comes from many flows.
-- **HTTP/3.** S3's responses have no `Alt-Svc` header. On fast links [QUIC falls behind HTTP/2 above about 600 Mbit/s](https://arxiv.org/html/2310.09423v2), by up to 15.7% in lightweight clients and 45.2% in Chrome, from receiver-side packet processing.
+- **HTTP/2: who offers it.** By ALPN, December 2026. HTTP/1.1 only: S3, S3 Tables, STS, Azure Blob and Data Lake Storage, OneLake. HTTP/2: Glue, R2's catalog and custom domains, Databricks, Fabric's API, Snowflake. HTTP/2 and HTTP/3: Google Cloud Storage, BigLake, CloudFront. R2's S3 endpoint wasn't tested.
+- **HTTP/2: built, measured, dropped.** A client in Blood (PR 1397) ran under the request loop, with streams in place of connections for calls and for reads of up to 256 KiB (PR 1412, not merged). Against Google Cloud Storage at 6.9 ms RTT, medians of 5, HTTP/1.1 against HTTP/2 in ms:
+
+  | Reads | Cold | Warm |
+  | --- | --- | --- |
+  | 200 x 1 KiB | 241 / 200 | 141 / 109 |
+  | 200 x 8 KiB | 220 / 216 | 85 / 154 |
+  | 100 x 32 KiB | 139 / 180 | 92 / 130 |
+  | 100 x 64 KiB | 184 / 231 | 128 / 164 |
+  | 50 x 128 KiB | 183 / 177 | 140 / 154 |
+  | 25 x 256 KiB | 183 / 181 | 139 / 148 |
+
+  Client CPU fell by 30 to 50%. Whole queries in the simulator became slower. They were level once a stream was used only where no HTTP/1.1 connection was open and idle, and only for as many bytes as the congestion window of a new connection holds. That rule also gained nothing for `loadTable` calls to an HTTP/2 catalog. What HTTP/2 saves is the wait for handshakes, which `Loop.dial_ahead` and late binding already hide, while one TCP flow has one congestion window and the server queues its streams. Worth another look if a store limits connections, or offers HTTP/2 only.
+- **HTTP/3.** S3's responses have no `Alt-Svc` header. On fast links [QUIC falls behind HTTP/2 above about 600 Mbit/s](https://arxiv.org/html/2310.09423v2), by up to 15.7% in lightweight clients and 45.2% in Chrome, from receiver-side packet processing. It would need QUIC in Blood: packet protection, loss recovery, congestion control and batched UDP. The round trip it saves at connect is one that dialing ahead hides too.
 
 ## Data and metadata caches
 
