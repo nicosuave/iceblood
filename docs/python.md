@@ -78,6 +78,8 @@ conn = iceblood.connect("s3://bucket/warehouse", memory=8000)   # a folder of ta
 
 Results also have an Arrow stream (`__arrow_c_stream__`), so Polars, DuckDB, and other Arrow libraries accept them directly.
 
+Python has no dates outside the years 1 to 9999 and no time `24:00:00`. In tuples `infinity` and `-infinity` are the last and first value of `date` or `datetime`, and the others are text, as in DuckDB.
+
 Rows are read once. If a statement runs before an earlier result is read to the end, the rest of that result is kept in Python's memory; results that are no longer referenced are cancelled.
 
 ## Parameters

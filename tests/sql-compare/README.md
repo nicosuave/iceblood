@@ -27,6 +27,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `patterns_by_row.py BIN SEED N`: `LIKE`, `ILIKE`, `GLOB` and `~ ANY(..)` with constants and with patterns and escape characters from columns.
 - `collated_values.py BIN SEED N [stored]`: comparisons, lookups, orders, groups and joins of texts with a collation, alone and inside lists and structs. Makes its own file.
 - `declared_types.py BIN SEED N`: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE TABLE AS` and compaction, and queries between them, of a table with columns of every type that Iceberg lacks, alone and nested, against DuckDB. Makes its own tables.
+- `every_type.py BIN`: every operator over the smallest and largest value of each type, from a CTE, a Parquet file and a table, against DuckDB. Takes 20 s.
 - `computed_prefixes.py BIN SEED N`: prefixes of computed texts, lists of prefixes and ranges of stored ones, and the place of a constant in them, in filters, groups and results; `speed` for `SEED` times five of them on `N` million rows.
 - `late_joins.py BIN SEED N`: top-N queries over joins that only add columns, with and without groupings, whose keys are unique, repeat, are null or lack a match, and whose sort keys tie often or never, against DuckDB. On a build of tiny.sh, or on a normal one with `SCALE=60`.
 - late_mk.py, late_cmp.py (`BIN SEED N`): top-N queries over joins and groups whose text is read last, with keys that are almost unique.
@@ -113,6 +114,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `scopes.py BIN SEED N [-v]`: what names mean in random queries of tables, aliases and `WITH` queries that hide one another: stars with `EXCLUDE`, `REPLACE` and `RENAME` over `USING`, `ORDER BY` of nested set operations, repeated aliases, correlated subqueries, `LATERAL`, `PIVOT` and `UNPIVOT`, and the same over views, temporary tables and macros. `-v` prints the queries that only DuckDB refuses
 - `equal_names.py BIN SEED N [-v]`: which of several equal names a clause takes. Three names stand for columns, aliases, columns of an outer query, fields of structs and what `* RENAME`, `* REPLACE` and `COLUMNS(..) AS` make, in every clause. All values differ, so that another column gives another answer. 6,000 queries take 20 seconds
 - `far_join_keys.py BIN SEED N`: joins, `IN`, SEMI and ANTI joins with a few `BIGINT` keys at the ends of the type, past 2^53 and around 0, where neighboring keys are the same double
+- `bignum.py BIN SEED N [-v]`: arithmetic, comparisons, joins, groupings, set operations, windows and casts of `BIGNUM`, around the ends of the integer types and up to 2^2040
 - `same_build_sides.py BIN SEED N`: queries whose branches, joined groupings and scalar subqueries filter with the same or nearly the same `IN`, `NOT IN` and `EXISTS` subqueries over nullable keys, with and without `--without share`, and how many ran one once
 - `kept_tables.py BIN SEED N`: groupings that join different fact tables to the same small tables, some of them filtered or only filters themselves, joined to each other or in a `UNION ALL`, with and without `--without share`, and how often a join read a small table from memory
 - `computed_keys.py BIN SEED N`: joins and correlated subqueries whose keys one side computes (casts to text and back, arithmetic), with large, small and empty outer sides, with and without `--without keys`, and how many rows they read.
@@ -125,6 +127,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `late_limits.py BIN SEED N`: `LIMIT` without an order over files and row groups of which some hold only rows that pass and others few, with 25 kinds of filters and deleted rows.
 - `outer_subqueries.py BIN SEED N`: scalar, `EXISTS`, `IN`, `ANY` and `ALL` subqueries in the conditions of all joins, correlated with either side, both or neither, and above such joins, under lateral joins and in recursive CTEs, over small tables with NULLs, against DuckDB. 500 queries take 15 seconds.
 - `in_values.py BIN SEED N`: `IN` and `NOT IN` over a subquery as a value, in `WHERE`, `CASE` and `FILTER`, with nulls on either side, by one or two columns, correlated or not, against DuckDB.
+- `in_lists.py BIN [--seed N] [--rounds N]`: `IN` and `NOT IN` over lists that mix number types, dates, moments, quoted texts, nulls and a column, against DuckDB.
 - `days_mk.py OUT`: 6M rows over 98 days in three layouts, for timing scans that a small relation of dates bounds.
 - `scattered.py BIN SEED N`: joins on keys far apart, such as random numbers, times and texts. A build of `tiny.sh` filters by them with a Bloom filter from 17 keys on.
 - `apart.py BIN SEED N`: WITH queries that are nearly a table, each read in several places, with and without `--without apart`.
@@ -186,6 +189,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `determined.py BIN SEED N`: GROUP BY, window and ORDER BY keys that are constant, equal to or determined by others, through filters, joins, set operations and windows, over sorted files, in order where the query has one.
 - `fewer_keys.py BIN SEED N`: group keys computed from other keys, constants and repeats, against DuckDB and `--without fewer-keys`, errors included.
 - `made_texts.py BIN SEED N`: `GROUP BY` of texts made from one to five columns, beside other keys, with counts, sums, averages and extremes, below `HAVING`, `LIMIT`, joins and unions, against DuckDB. Says for how many the columns were grouped first.
+- `called_texts.py BIN SEED N`: results of text functions of one column as group, join and `DISTINCT` keys, over plain and dictionary pages, with NULLs, empty results and results longer than 64 KB, against DuckDB.
 - `many_texts.py BIN`: groupings, distinct counts and joins of 3M rows by over a million texts, with and without little memory, against DuckDB.
 - `made_extremes.py BIN SEED N`: `MIN`, `MAX`, `ARG_MIN` and `ARG_MAX` of texts that functions make, beside counts, lists and groups of the same texts. Run it on a build of tiny.sh too.
 - `file_totals.py BIN SEED N`: `COUNT`, `MIN` and `MAX` over whole folders of plain files, with nulls, empty files and missing columns, and filters, orders and joins on unsigned columns, against DuckDB.

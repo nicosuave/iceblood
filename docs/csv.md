@@ -110,6 +110,8 @@ IMPORT DATABASE 'backup';
 - **Not exported**: temporary tables, partitioning, table properties, snapshots, and search indexes.
 - **Defaults**: tables with `DEFAULT` values are imported with Iceberg format version 3, which they require.
 
+To copy a database into another catalog without files in between, use [`COPY FROM DATABASE`](storage.md#copying-a-database-copy-from-database).
+
 ## Differences from DuckDB
 
 - **Numeric types**: Integers beyond 64 bits are `DECIMAL(38, 0)` instead of `HUGEINT`, and those beyond 38 digits stay `VARCHAR`. `FLOAT` is read as `DOUBLE`, and `DECIMAL(p, s)` is not accepted in `auto_type_candidates`.
