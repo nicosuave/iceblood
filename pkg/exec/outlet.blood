@@ -50,6 +50,9 @@ pub struct Outlet {
     priv shut: std.sync.Atomic<bool>,
     /// Set when the query has ended and nothing is left of its rows but what is in the lanes.
     priv whole: std.sync.Atomic<bool>,
+    /// Whether row groups say where their rows are from, and what waits for that, see [[LineUp]].
+    priv in_order: bool,
+    priv line_up: std.sync.Mutex<LineUp>,
 }
 
 /// Row groups that one consumer takes, in the order they were sent, or several consumers that don't mind which they get.
@@ -60,12 +63,15 @@ priv struct Strand {
 }
 
 pub enum Sent {
-    /// `rows` rows of partition `part` as `chunks`, or as `text`, and the leading columns of all the rows that were gathered with them.
-    Group { rows: u64, chunks: Vec<pqwrite.Chunk>, lead: Vec<Col>, part: Vec<tabular.Datum>, text: Vec<u8> = [] }
+    /// `rows` rows of partition `part` as `chunks`, or as `text`, and the leading columns of all the rows that were gathered with them. `at` is their
+    /// place in the file, which goes by that and not by when they come.
+    Group { rows: u64, chunks: Vec<pqwrite.Chunk>, lead: Vec<Col>, part: Vec<tabular.Datum>, text: Vec<u8> = [], at: Place = Place {} }
     /// A row group can't be written. The query stops.
     Bad { error: pqwrite.WriteError }
     /// The scan starts over: what came so far doesn't count.
     Again
+    /// All rows from before `at` were sent. Only after [[Outlet.ask_upto]].
+    Upto { at: Place }
     /// Stretch `at` of sorted rows begins here. It comes after those with lower numbers, some of which are in other lanes.
     Cut { at: u64 }
 }
@@ -79,8 +85,11 @@ pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, le
     let units: u64 = std.num.max(held / QUEUE_UNIT, 1)
     let made: Vec<Strand> = Vec.new_linear<Strand>()
     for _ in 0..lanes { made.push_linear(Strand { queue: std.sync.Mutex.new<Vec<(u64, Sent)>>([]), full: std.sync.Semaphore.new(0) }) }
-    Outlet { flow: .None, form: form.clone(), guess: opt.first_guess(), homes: std.sync.Mutex.new<Map<str, u64>>(Map.new()), lanes: move made, each: each, cuts: std.sync.Atomic.new(0u64), units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), tools: std.sync.Mutex.new<Vec<pqwrite.Scratch>>([]), room: room, free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false), whole: std.sync.Atomic.new(false) }
+    Outlet { flow: .None, form: form.clone(), guess: opt.first_guess(), homes: std.sync.Mutex.new<Map<str, u64>>(Map.new()), lanes: move made, each: each, cuts: std.sync.Atomic.new(0u64), units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), tools: std.sync.Mutex.new<Vec<pqwrite.Scratch>>([]), room: room, free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false), whole: std.sync.Atomic.new(false), in_order: false, line_up: std.sync.Mutex.new<LineUp>(LineUp {}) }
 }
+
+/// Has row groups say where their rows are from, for [[pqwrite.File.append_group]], and rests join those that they belong beside.
+pub fn Outlet.keep_order(mut o: Outlet) { o.in_order = true }
 
 /// An outlet for `columns` columns whose readers are those of `flow`.
 pub fn Outlet.to_flow(flow: std.sync.Shared<Flow>, columns: u64) -> Outlet fails { pqwrite.WriteError } {
@@ -120,8 +129,9 @@ pub fn Outlet.is_whole(o: Outlet) -> bool { o.whole.load(.Acquire) }
 pub fn Outlet.shut(o: Outlet) { o.shut.store(true, .Release) }
 
 pub fn Outlet.close(move o: Outlet) {
-    let Outlet { lanes, piles, homes, tools, flow, .. } = move o
+    let Outlet { lanes, piles, homes, tools, line_up, flow, .. } = move o
     if move flow is .Some(f) { drop_flow(move f) }
+    let _ = line_up.into_inner()
     let _ = homes.into_inner()
     for l in move lanes {
         let Strand { queue, .. } = move l
@@ -186,13 +196,14 @@ pub fn Outlet.restart(o: Outlet) {
         return
     }
     o.clear_piles()
+    o.line_up.with(|mut l: LineUp| -> () { l = LineUp {} })
     o.put(.Again)
 }
 
 /// Sends a row group, or why there is none. Says whether there is one.
-fn Outlet.send_made(o: Outlet, move made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>, rows: u64, move lead: Vec<Col>, part: Vec<tabular.Datum>, move text: Vec<u8> = []) -> bool {
+fn Outlet.send_made(o: Outlet, move made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>, rows: u64, move lead: Vec<Col>, part: Vec<tabular.Datum>, move text: Vec<u8> = [], at: Place = Place {}) -> bool {
     match move made {
-        .Ok(chunks) => o.put(.Group { rows: rows, chunks: move chunks, lead: move lead, part: part.clone(), text: move text }),
+        .Ok(chunks) => o.put(.Group { rows: rows, chunks: move chunks, lead: move lead, part: part.clone(), text: move text, at: at }),
         .Err(e) => {
             o.put(.Bad { error: e })
             return false
@@ -207,8 +218,10 @@ pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet, tight: bool) {
     let p: view Prog = cx.progs[w.branch]
     let short: bool = tight && o.splits.len() > 0
     // With thousands of partitions it isn't worth the time for a few rows of each.
-    let most: u64 = std.num.min(p.room, o.most) / (if short && w.fed >= o.partitions() * WORTH_PILING { TIGHT } else { 1 })
-    if w.error is .Some(_) || w.fed == 0 || (w.fed + BATCH <= o.opt.group_rows && w.gathered(p) <= std.num.max(most, w.floor * 2)) { return }
+    // Encoding takes about as much again as the rows, which [[Context.room]] doesn't know of.
+    let room: u64 = std.num.max(p.room / 2, std.num.min(p.room, LEAST_GATHERED))
+    let most: u64 = std.num.min(room, o.most) / (if short && w.fed >= o.partitions() * WORTH_PILING { TIGHT } else { 1 })
+    if w.error is .Some(_) || w.fed == 0 || (!(if w.in_run { w.is_group(o) } else { w.fed + BATCH > o.opt.group_rows }) && w.gathered(p) <= std.num.max(most, w.floor * 2)) { return }
     w.hand_all(cx, o, short)
 }
 
@@ -233,6 +246,9 @@ fn Context.hand_last(cx: Context, mut ws: Vec<Worker>, o: Outlet) needs { std.ta
 /// half a row group each at the end on average, and putting those rows into one table takes longer than reading a few more row groups.
 priv fn Worker.is_worth_sending(w: Worker, cx: Context, o: Outlet) -> bool { w.fed > 0 && (o.flow is .Some(_) || w.fed >= o.opt.group_rows / 4 || w.gathered(cx.progs[w.branch]) >= o.most / 8) }
 
+/// Bytes of rows that a worker may gather for a row group whatever the limit. With fewer, row groups get too small.
+priv const LEAST_GATHERED: u64 = 16_777_216
+
 /// Which part of their room rows take while memory is short.
 priv const TIGHT: u64 = 4
 
@@ -247,7 +263,9 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
     let cols: Vec<Col> = [Col.new(p.meta[r.to_u64()].typ, 0) for r in p.outs]
     let r = Rows { n: w.fed, cols: std.mem.replace<Vec<Col>>(mut w.cols, move cols) }
     w.fed = 0
-    let lead: Vec<Col> = [r.cols[c].clone() for c in 0..o.lead]
+    // Files don't have these columns, so nothing else reads them.
+    let lead: Vec<Col> = []
+    for c in 0..o.lead { lead.push(std.mem.replace<Col>(mut r.cols[c], Col.new(r.cols[c].typ, 0))) }
     let order: Vec<u32> = if o.lead > 0 { o.picks(lead, r.n) } else { [] }
     let n: u64 = if o.lead > 0 { order.len() } else { r.n }
     // Most statements write all rows or none, and then there is nothing to pick.
@@ -279,6 +297,9 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
     // A join can make many rows of a batch.
     let parts: u64 = (n + o.opt.group_rows - 1) / o.opt.group_rows
     let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let first: Place = if w.in_run { w.from } else { Place {} }
+    if w.in_run { o.note_sent(first) }
+    let sent: u64 = 0
     for k in 0..parts {
         if o.form is .Some(f) {
             let (from, to): (u64, u64) = (n * k / parts, n * (k + 1) / parts)
@@ -290,7 +311,8 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
                 rows.join(f.plan, f.columns, end - at)
                 at = end
             }
-            if !o.send_made(.Ok([]), to - from, std.mem.take(mut lead), [], rows.done(f.plan)) { return w.stop(.Disk { what: "the rows can't be written" }) }
+            if !o.send_made(.Ok([]), to - from, std.mem.take(mut lead), [], rows.done(f.plan), nth_place(first, sent)) { return w.stop(.Disk { what: "the rows can't be written" }) }
+            sent += 1
             continue
         }
         let q: pqwrite.Cuts = pqwrite.Cuts.new(n * k / parts, n * (k + 1) / parts, o.opt, o.guess)
@@ -305,7 +327,8 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet, tight: bool = fals
                 out
             }
             if made is .Ok(chunks) { if !q.fits(chunks, o.opt, o.guess) { continue } }
-            if !o.send_made(move made, to - from, std.mem.take(mut lead), []) { return w.stop(.Disk { what: "the rows can't be written" }) }
+            if !o.send_made(move made, to - from, std.mem.take(mut lead), [], [], nth_place(first, sent)) { return w.stop(.Disk { what: "the rows can't be written" }) }
+            sent += 1
         }
     }
     w.forget(cx)

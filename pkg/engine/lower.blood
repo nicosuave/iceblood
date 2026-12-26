@@ -145,7 +145,9 @@ priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.
             for x in whole { out += rows_given(mut r, x) }
             out = std.num.max(out, 1.0)
         }
-        let all: Vec<exec.Pipeline> = [exec.Pipeline { source: source_of(r, x, out), steps: x.steps.clone(), finish: end.clone(), leading: x.leading.clone() } for x in whole]
+        let given: f64 = 0.0
+        if splits_rows(end) { for x in whole { given += rows_given(mut r, x) } }
+        let all: Vec<exec.Pipeline> = [exec.Pipeline { source: source_of(r, x, out), steps: x.steps.clone(), finish: end.clone(), leading: x.leading.clone(), given: given.to_u64() } for x in whole]
         if exec.run_branches(mut r.ctx, all, pool, r.opt, outlet)? is .Some((t, stats)) {
             r.fetched(tables_read(whole))
             let next: u64 = 0
@@ -239,7 +241,7 @@ priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: ob
     let rel: Option<scan.Relation> = if p.source is .Scan(d) { .Some(relation(r, d)) } else { .None }
     if !r.begun && r.ahead.len() > 0 { hold_reads(mut r, [p.clone()], pool) }
     let sets: Vec<scan.Members> = p.source.swap_members([])
-    let whole = exec.Pipeline { source: source_of(r, p, if keyed_top(end) { std.num.max(rows_given(mut r, p), 1.0) } else { 0.0 }, move rel), steps: p.steps.clone(), finish: end.clone(), leading: p.leading.clone(), ranked: p.ranked.clone(), best: if p.best.len() > 0 { .Some(p.best[0].clone()) } else { .None }, unread: r.unread_now.clone(), given: if end is .Aggregate { .. } { rows_given(mut r, p).to_u64() } else { 0 } }
+    let whole = exec.Pipeline { source: source_of(r, p, if keyed_top(end) { std.num.max(rows_given(mut r, p), 1.0) } else { 0.0 }, move rel), steps: p.steps.clone(), finish: end.clone(), leading: p.leading.clone(), ranked: p.ranked.clone(), best: if p.best.len() > 0 { .Some(p.best[0].clone()) } else { .None }, unread: r.unread_now.clone(), given: if end is .Aggregate { .. } || splits_rows(end) { rows_given(mut r, p).to_u64() } else { 0 } }
     let _ = whole.source.swap_members(move sets)
     pool.trace.end(choosing)
     let tried: Result<exec.Ran, exec.Error> = try exec.run(mut r.ctx, mut whole, pool, r.opt, out)
@@ -337,6 +339,9 @@ fn Runner.table_name(r: Runner, d: ScanDraft) -> str {
 
 /// Whether `end` keeps the first rows of an order.
 priv fn keyed_top(end: exec.Finish) -> bool { if end is .Top { keys, .. } { keys.len() > 0 } else { false } }
+
+/// Whether `end` splits its rows by a join's or a window's keys if they go to disk.
+priv fn splits_rows(end: exec.Finish) -> bool { if end is .Heap { by, .. } { by.len() > 0 } else { false } }
 
 /// About how many rows scan `p` gives to its end.
 priv fn rows_given(mut r: Runner, p: Pipe) -> f64 {
@@ -829,6 +834,7 @@ priv fn lower_rarer(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
             out
         }
         .Set { .. } => lower_set(mut r, p, ks, pool)?,
+        .Secure { .. } => lower_secure(mut r, p, pool)?,
         // Those of the caller aren't given to this one.
         .One | .Project { .. } | .Region { .. } | .Shared { .. } => Pipe { source: .One, steps: [] },
     }
@@ -886,6 +892,11 @@ priv fn lower_scan(r: Runner, p: Plan, ks: Vec<Keys>) -> Pipe needs { std.tasks.
     if one_place(p) is .Some((q, copies, late)) {
         let out: Pipe = lower_scan(r, q, ks)
         out.steps.push(.Compute { items: copies.clone() })
+        if out.source is .Scan(s) && copies.any(|c: (u64, exec.Ex)| -> bool { r.columns[c.0].name == LINE_NAME }) {
+            let aged: ScanDraft = s.clone()
+            aged.spec.aged = true
+            out.source = .Scan(move aged)
+        }
         with_filter(mut out, late)
         return out
     }
@@ -906,6 +917,10 @@ priv fn lower_scan(r: Runner, p: Plan, ks: Vec<Keys>) -> Pipe needs { std.tasks.
         }
         for m in mut d.spec.members { m.survey() }
     }
+    for i in 0..ids.len() { if fields[i] == PLACE && r.columns[ids[i]].name == LINE_NAME {
+        d.spec.loose_place = true
+        d.spec.aged = true
+    } }
     // Metadata knows nothing of what the scan doesn't apply.
     d.spec.whole = r.tables[table].whole && rest.len() == 0
     let out = Pipe { source: .Scan(move d), steps: [] }
@@ -971,12 +986,16 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     if limit is .Some(n) && keys.len() == 0 && r.opt.takes(.SomeGroups) { input = some_groups(mut r, input, std.u64.saturating_add(n, offset), pool)? }
     if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.WindowLimit) { input = push_limit(mut r, input, keys[0], std.u64.saturating_add(n, offset), pool)? }
     if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.BestGroups) { input = foremost_groups(mut r, input, keys, std.u64.saturating_add(n, offset), pool)? }
-    let from: Pipe = lower(mut r, input, if limit is .None && offset == 0 { ks.clone() } else { [] }, pool)?
     let ids: Vec<u64> = input.outputs()
+    // A plain limit takes the rows that come first in the table.
+    let line: Option<(Plan, u64)> = if limit is .Some(_) && keys.len() == 0 { in_line(mut r, input) } else { .None }
+    let keys: Vec<exec.SortKey> = if line is .Some((_, place)) { [exec.SortKey { id: place, descending: false, nulls_first: false }] } else { keys.clone() }
+    if line is .Some((placed, _)) { input = placed.clone() }
+    let from: Pipe = lower(mut r, input, if limit is .None && offset == 0 { ks.clone() } else { [] }, pool)?
     if limit is .None { if in_file_order(mut r, from, ids, keys, .None, offset, pool)? is .Some(t) { return table_pipe(t) } }
-    if limit is .Some(n) && keys.len() == 0 && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, n, offset, pool)?) }
+    if limit is .Some(n) && (keys.len() == 0 || line is .Some(_)) && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, keys, n, offset, pool)?) }
     // Any rows of a scan do for a plain limit. Those of a table may be in an order worth keeping.
-    let many: bool = limit is .Some(n) && keys.len() > 0 && too_many_first(r, input, keys[0].id, std.u64.saturating_add(n, offset))
+    let many: bool = limit is .Some(n) && keys.len() > 0 && line is .None && too_many_first(r, input, keys[0].id, std.u64.saturating_add(n, offset))
     if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
     let first: Option<exec.SortKey> = if keys.len() > 0 { .Some(keys[0].clone()) } else { .None }
     // The table lacks rows that others may want, so it isn't kept for them.
@@ -1173,6 +1192,7 @@ priv fn aggregate(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leadi
 priv fn groups_pipe(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leading: Option<exec.Leading>, pool: objstore.Pool, best: Option<exec.BestGroups> = .None) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    if leading is .None && best is .None { if late_extremes(mut r, input, agg, ks, pool)? is .Some(p) { return move p } }
     // Whatever else runs for this grouping may use the same numbers for keys that it does read.
     let mine: Vec<u64> = take_unread(mut r, agg)
     let pieces: bool = std.mem.replace<bool>(mut r.pieces, false)
@@ -1187,6 +1207,8 @@ priv fn groups_pipe(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
             if best is .Some(b) && sums is .None { g.from.best = [b.clone()] }
             if sums is .None { if rows_as_groups(r, g) is .Some(p) {
                 r.trace.push("each row is a group of its own")
+                // Then it is no grouping that reads the pieces, but whatever reads this one.
+                if !pieces { if p.source is .Table(t) { r.ctx.join_pieces_up(t) } }
                 return move p
             } }
             if rest.sets.len() == 0 { r.unread_now = [g.made[i] for i in 0..g.ids.len() if mine.contains(g.ids[i])] }
@@ -1508,12 +1530,15 @@ priv fn full_join(mut r: Runner, left: Plan, right: Plan, join: JoinInfo, pool: 
     with_missed(mut r, move one, li, move ids)?
 }
 
+/// Whether [[key_parts]] makes keys of an `IS NOT DISTINCT FROM` between values of type `t`.
+pub fn splits_same(t: exec.Type) -> bool { !(t is .Nested(_) | .Interval || t == .Null || t.is_bytes() && t != .Text) }
+
 /// `x IS NOT DISTINCT FROM y` as two equalities, which a join can use as keys: of the values, with one that stands
 /// for null, and of whether they are null. Any other condition stays as it is.
 priv fn key_parts(e: exec.Ex) -> Vec<exec.Ex> {
     if e.op != .Same || e.args[0].typ != e.args[1].typ || e.args[0].column_list().len() == 0 || e.args[1].column_list().len() == 0 { return [e.clone()] }
     let t: exec.Type = e.args[0].typ
-    if t is .Nested(_) | .Interval || t == .Null || t.is_bytes() && t != .Text { return [e.clone()] }
+    if !splits_same(t) { return [e.clone()] }
     let zero: exec.Ex = if t == .Text { exec.Ex.text("") } else { exec.Ex { op: .Const, typ: t } }
     let (x, y): (exec.Ex, exec.Ex) = (e.args[0].clone(), e.args[1].clone())
     let (a, b): (exec.Ex, exec.Ex) = (exec.Ex { op: .Coalesce, typ: t, args: when_missing([x.clone(), zero.clone()]) }, exec.Ex { op: .Coalesce, typ: t, args: when_missing([y.clone(), zero]) })

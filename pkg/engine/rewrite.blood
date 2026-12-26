@@ -72,14 +72,29 @@ priv fn rewrite(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan 
             for id in left_ids { l.push(exec.Ex.col(id, columns[id].typ)) }
             let r: Vec<exec.Ex> = []
             for id in right_ids { r.push(exec.Ex.col(id, columns[id].typ)) }
-            Plan.Set {
-                kind: kind, left: rewrite(left, [settled_filter(e.replace(ids, l)) for e in preds], columns), right: rewrite(right, [settled_filter(e.replace(ids, r)) for e in preds], columns),
-                ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone(),
-            }
+            let (l_ids, r_ids): (Vec<u64>, Vec<u64>) = (left_ids.clone(), right_ids.clone())
+            let l_side: Plan = side_of_set(rewrite(left, [settled_filter(e.replace(ids, l)) for e in preds], columns), mut l_ids)
+            let r_side: Plan = side_of_set(rewrite(right, [settled_filter(e.replace(ids, r)) for e in preds], columns), mut r_ids)
+            Plan.Set { kind: kind, left: move l_side, right: move r_side, ids: ids.clone(), left_ids: move l_ids, right_ids: move r_ids }
         }
         .Recurse { .. } => filter_over(p.over([rewrite(q, [], columns) for q in p.inputs()]), preds),
+        .Secure { name, input } => filter_over(Plan.Secure { name: name.clone(), input: rewrite(input, [], columns) }, preds),
         _ => filter_over(p.clone(), preds),
     }
+}
+
+/// A side of a set operation [[without_names]], and its columns `ids` as they are called there. It stays where two would be the same.
+priv fn side_of_set(p: Plan, mut ids: Vec<u64>) -> Plan {
+    let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let below: Plan = without_names(p, mut from, mut to)
+    let own: Vec<u64> = []
+    for id in ids {
+        let now: u64 = if place_in(from, id) is .Some(i) { to[i].v.to_u64() } else { id }
+        if own.contains(now) { return p.clone() }
+        own.push(now)
+    }
+    ids = move own
+    below
 }
 
 /// What the ORs among `all` leave of the columns `ids` alone, whatever their other columns are.
@@ -115,13 +130,45 @@ priv fn gather(mut g: Gather, p: Plan) {
                 return
             }
             gather(mut g, left)
+            // A side that isn't gathered only loses the names that a view or a derived table gives its columns.
+            let side: Plan = if join.kind == .Inner { Plan.One } else { without_names(right, mut g.from, mut g.to) }
             if join.kind == .Inner { gather(mut g, right) }
             let j: JoinInfo = join.clone()
             j.on = []
             for e in join.on { tidy(e.replace(g.from, g.to)).conjuncts(mut j.on) }
-            if join.kind == .Inner { g.all.append_cloned(j.on) } else { g.hung.push(Hung { plan: right.clone(), join: move j }) }
+            if join.kind == .Inner { g.all.append_cloned(j.on) } else { g.hung.push(Hung { plan: move side, join: move j }) }
         }
         _ => { g.parts.push(p.clone()) }
+    }
+}
+
+/// `p` without projections at its top that only pass columns on, and what stands for the columns that they made. Rules that compare
+/// scans then find the one of a view as they find that of the table.
+priv fn without_names(p: Plan, mut from: Vec<u64>, mut to: Vec<exec.Ex>) -> Plan {
+    match p {
+        .Filter { input, all } => {
+            let (mine, theirs): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+            let below: Plan = without_names(input, mut mine, mut theirs)
+            if mine.len() == 0 { return p.clone() }
+            let kept: Vec<exec.Ex> = [e.replace(mine, theirs) for e in all]
+            from.append_copy(mine)
+            to.append_move(move theirs)
+            Plan.Filter { input: move below, all: move kept }
+        }
+        .Project { input, items } => {
+            for (_, e) in items { if e.op != .Col { return p.clone() } }
+            let (mine, theirs): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+            let below: Plan = without_names(input, mut mine, mut theirs)
+            for (id, e) in items {
+                let x: exec.Ex = e.replace(mine, theirs)
+                if x.v.to_u64() != id {
+                    from.push(id)
+                    to.push(move x)
+                }
+            }
+            below
+        }
+        _ => p.clone(),
     }
 }
 
@@ -353,7 +400,7 @@ priv fn regathered(p: Plan, g: Gather, made: Region, columns: Vec<ColumnInfo>) -
 /// The right side of a join, with the filters that its condition and the left side's filters imply.
 priv fn rewrite_hung(h: Hung, all: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Hung {
     let j: JoinInfo = h.join.clone()
-    if j.null_aware { return Hung { plan: rewrite(h.plan, [], columns), join: move j } }
+    if j.null_aware { return hung_plainly(rewrite(h.plan, [], columns), move j) }
     let right: Vec<u64> = h.plan.outputs()
     let down: Vec<exec.Ex> = [e.clone() for e in j.on if e.column_list().len() > 0 && e.within(right)]
     j.on = [e.clone() for e in j.on if e.column_list().len() == 0 || !e.within(right)]
@@ -365,7 +412,16 @@ priv fn rewrite_hung(h: Hung, all: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Hu
         for e in all { if e.column_list() == [theirs] { add_new(mut down, e.replace([theirs], [exec.Ex.col(mine, columns[mine].typ)])) } }
     }
     // A right row that can't match is as good as none.
-    Hung { plan: rewrite(reduced_below(h.plan, h.join.on), down, columns), join: move j }
+    hung_plainly(rewrite(reduced_below(h.plan, h.join.on), down, columns), move j)
+}
+
+/// `plan` hung on by `j`, [[without_names]] where nothing above reads its columns.
+priv fn hung_plainly(plan: Plan, move j: JoinInfo) -> Hung {
+    if !(j.kind is .Semi | .Anti | .Mark) { return Hung { plan: plan.clone(), join: move j } }
+    let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let side: Plan = without_names(plan, mut from, mut to)
+    j.on = [e.replace(from, to) for e in j.on]
+    Hung { plan: move side, join: move j }
 }
 
 // ---- Dropping columns ----
@@ -487,6 +543,7 @@ priv fn prune(p: Plan, need: Vec<u64>, mut shared: Vec<Vec<u64>>) -> Plan {
             want_ids(mut shared[query], f)
             Plan.Shared { query: query, ids: [ids[i] for i in keep], from: move f }
         }
+        .Secure { name, input } => Plan.Secure { name: name.clone(), input: prune(input, need, mut shared) },
     }
 }
 

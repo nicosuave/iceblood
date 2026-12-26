@@ -4,13 +4,13 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 ## Benchmarks
 
-Each chart names the data size, the machine and the build. The other engines are DuckDB, ClickHouse, Quixote, Polars and blood_sql, all on the same files.
+Each chart names the data size, the machine and the build. The other engines are DuckDB, ClickHouse, Quixote, Polars, DataFusion and blood_sql, all on the same files.
 
 ### Local Parquet: TPC-H SF100
 
 <!-- results of README.md -->
 
-iceblood keeps decompressed pages in memory between queries, which takes more memory: 21 GiB at the peak, 4 GiB without. The row without this data cache is the like-for-like comparison; there Quixote's hand-written plans are faster on Q21, Q13 and Q16. iceblood, DuckDB, blood_sql and Quixote's SQL row start from SQL text.
+iceblood keeps decompressed pages in memory between queries, which takes more memory: 21 GiB at the peak, 4 GiB without. The row without this data cache is the like-for-like comparison; there Quixote's hand-written plans are faster on Q21, Q13 and Q16, and blood_sql on Q20 and Q14. iceblood, DuckDB, DataFusion, blood_sql and Quixote's SQL row start from SQL text.
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/local-parquet.md)
 
@@ -18,17 +18,25 @@ iceblood keeps decompressed pages in memory between queries, which takes more me
 
 <!-- results of README.md -->
 
-Without its data cache, iceblood is slower than ClickHouse on 16 of 43 queries, mostly aggregations with many groups, and slower than Quixote on 13. With it, on 5 and 6. On the 28 queries for which ClickHouse takes at least 30 ms, the speedup is 1.63x, and 1.08x without the cache.
+Without its data cache, iceblood is about level with a ClickHouse server: slower on 19 of 43 queries, mostly aggregations with many groups. With the cache it is slower on 7, and 1.49x faster on the 24 queries for which the server takes at least 30 ms. Quixote is faster on 6 queries, DataFusion on 4 and blood_sql on 3.
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 
-### Iceberg on object storage: TPC-H and TPC-DS SF10
+### Iceberg in R2: TPC-H SF10
 
 <!-- results of README.md -->
 
-All engines read the same Iceberg tables over HTTPS from a simulated S3 store with 20 ms to the first byte, on 3 cores, with the store on the fourth. iceblood was tuned against this simulator; DuckDB and ClickHouse only got more threads. TPC-DS covers the 93 queries that all three run.
+Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query. It is the fastest on 21 of 22 queries, DataFusion on Q13. Without the data cache, iceblood downloads the data again on warm runs, as Polars and DataFusion always do, and is faster than both. DuckDB on the Parquet files and ClickHouse keep their caches, and are then faster than iceblood on 21 and 20 of 22 queries. Rows marked Parquet files read the tables' files without Iceberg metadata; Polars' plans are written by hand. Quixote and blood_sql only read local files in the versions tested.
 
-DuckDB is closer, and faster on some queries, when it [scans the Parquet files directly](../../docs/benchmarks/conditions.md).
+[Link, settings, per-query times](../../docs/benchmarks/tpch-sf10.md)
+
+### Iceberg in R2: TPC-DS SF10
+
+<!-- results of README.md -->
+
+Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query. Cold, it is the fastest on 68 of 99 queries and DataFusion on 31; warm, it is the fastest on all 99. Without its data cache, iceblood downloads the data again on every warm run, while DuckDB and ClickHouse keep theirs in memory: DuckDB on the Parquet files is then faster on 73 queries and ClickHouse on 54 of 93. The times cover the 93 queries that ClickHouse runs too.
+
+[Link, settings, per-query times](../../docs/benchmarks/tpcds-sf10.md)
 
 ## Every query
 
@@ -42,11 +50,11 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 
 <!-- by query: docs/benchmarks/local-parquet.md -->
 
-### TPC-H SF10, Iceberg
+### TPC-H SF10, Iceberg in R2
 
 <!-- by query: docs/benchmarks/tpch-sf10.md -->
 
-### TPC-DS SF10, Iceberg
+### TPC-DS SF10, Iceberg in R2
 
 <!-- by query: docs/benchmarks/tpcds-sf10.md -->
 
@@ -64,7 +72,7 @@ The macOS app is notarized by Apple and requires Apple Silicon and macOS 15. The
 
 ## One query from SQL to pages
 
-TPC-H Q3 at SF10, on Iceberg tables partitioned by month, in a new process with nothing cached. `customer` has 1.5 million rows, `orders` 15 million and `lineitem` 60 million, 2 GB of Parquet in all. The query reads 176 MB of it.
+TPC-H Q3 at SF10, on the Iceberg tables in R2, in a new process with nothing cached. `customer` has 1.5 million rows, `orders` 15 million and `lineitem` 60 million. The query reads 434 MB of them.
 
 ```sql
 SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority
@@ -76,24 +84,24 @@ ORDER BY revenue DESC, o_orderdate
 LIMIT 10;
 ```
 
-### Where the 500 ms go
+### Where the 1.2 seconds go
 
-Median of 7 runs, iceblood 4360345, 2026-12-25, 4 x86 cores shared with a simulated S3 store: plain HTTP, 20 ms to the first byte, 100 MB/s for each connection, 1.5 GB/s in total. The numbers are from [`EXPLAIN ANALYZE`](../../docs/performance.md#reading-explain-analyze).
+Median of 7 runs, iceblood 0.1.2, 2026-12-25, 16 of 64 ARM cores, 62 ms to the first byte. The numbers are from [`EXPLAIN ANALYZE`](../../docs/performance.md#reading-explain-analyze). [Machine and link](../../docs/benchmarks/methodology.md#iceberg-on-r2)
 
 <!-- chart: timeline of Time -->
 
 | Stage | Time | Files | Rows read | Rows left | Fetched | Filtered by |
 |---|---:|---:|---:|---:|---:|---|
-| Open and plan | 45 ms | | | | | |
-| Scan `customer` | 45 ms | 1 of 1 | 1,500,000 | 300,276 | 4.8 MB | `c_mktsegment` |
-| Scan `orders` | 118 ms | 39 of 80 | 7,395,374 | 1,461,923 | 49.4 MB | `o_orderdate`, customer keys |
-| Scan `lineitem`, join, group | 291 ms | 46 of 84 | 32,709,142 | 302,114 | 121.7 MB | `l_shipdate`, order keys |
+| Open and plan | 291 ms | | | | | |
+| Scan `customer` | 92 ms | 1 | 1,500,000 | 300,276 | 2.9 MB | `c_mktsegment` |
+| Scan `orders` | 380 ms | 3 | 15,000,000 | 1,461,923 | 86.0 MB | `o_orderdate`, customer keys |
+| Scan `lineitem`, join, group | 468 ms | 11 | 59,986,052 | 302,114 | 345.5 MB | `l_shipdate`, order keys |
 
 ### What the plan does
 
-- **Files first**: the month partitions in the manifests rule out 41 of 80 `orders` files and 38 of 84 `lineitem` files before any of them is opened.
+- **Waiting, not computing**: opening takes a few round trips of 62 ms each, one after the other. In every scan, the workers wait for the network for longer than they decode.
 - **Smallest input first**: `customer` runs alone. Its 300,276 keys become an exact filter of the `orders` scan, so `customer` drops out of the join.
-- **Keys move down**: 1,461,923 order keys filter `lineitem` inside its scan. 32 million rows pass `l_shipdate`, 302,114 pass both.
+- **Keys move down**: 1,461,923 order keys filter `lineitem` inside its scan. Of 60 million rows, 302,114 pass them and `l_shipdate`.
 - **One pipeline**: scan, join, aggregation and top 10 of the last stage run on each worker without materializing the join.
 - **Estimates are corrected**: `orders` was expected to return 7.3 million rows. The joins that remain are ordered with the actual number.
 

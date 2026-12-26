@@ -270,7 +270,7 @@ ORDER BY id;
 └───────┴──────────┴─────────┴────────────┴──────────────┘
 ```
 
-- **Frames**: `ROWS`, `RANGE`, and `GROUPS` with `BETWEEN ... AND ...`, and `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`. `RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW` covers a time span regardless of the number of rows.
+- **Frames**: `ROWS`, `RANGE`, and `GROUPS` with `BETWEEN ... AND ...`, and `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`. `RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW` covers a time span regardless of the number of rows. A `RANGE` bound past the last value of the key's type is past every key, so such a frame can be empty; DuckDB fails with an overflow there.
 - **Shared windows**: `WINDOW w AS (PARTITION BY a)`, then `OVER w` or `OVER (w ORDER BY b)`.
 - **`NULL`s and duplicates**: `lag(x IGNORE NULLS)`, and `count(DISTINCT x) OVER (...)`.
 - **Without an `ORDER BY`**: `row_number() OVER ()`, `lag`, and `ROWS` frames go through the rows of a table in the order in which they were inserted (that of [`rowid`](#queries-over-other-sources)), through files in the order of their lines or rows, and through an ordered subquery that is alone in `FROM` in its order. After joins and groupings the order is undefined. `row_number() OVER ()` over a whole table or one Parquet file needs no sort.
@@ -416,12 +416,19 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
 | `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again while the files are the same: Iceberg tables, Parquet files, `range()`, and joins of those. Over subqueries, views, temporary tables and text files only with `--workers 1` |
 
-Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it, or [by that of the table or file](#window-functions).
+Without `ORDER BY`, the order in which rows are returned is undefined and changes between runs, since files are scanned in parallel. Which rows are returned doesn't change where a query reads one table or one list of files, possibly through filters and expressions:
+
+- `LIMIT` and `OFFSET` count rows in table order, so `LIMIT 10` always selects the same rows of a snapshot. Rows that `UPDATE`, `MERGE` or an upsert changes are written to new files, which moves them to the end, while DuckDB keeps their place.
+- Window functions without an `ORDER BY`, such as `row_number() OVER ()`, `lag` and `ROWS` frames, [go through the rows in table order](#window-functions).
+
+Table order is that of `rowid`: data files by sequence number and then path, and rows by position in the file. For Parquet, CSV, JSON, Avro and ORC files it is the order of the list or of the sorted glob, and rows by position. An `INSERT` without `ORDER BY` whose source is scanned in parallel doesn't write rows in the order of that source, and compaction can change the order. With joins, groupings, `UNION` and `DISTINCT` below them, `LIMIT` and windows without an order take rows in any order. This differs from DuckDB, where `preserve_insertion_order` also determines the order of the output and covers more operators.
+
+A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it.
 
 ## Text, time zones, and collations
 
 - **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`, `[!a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
-- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, and `NFC` treats composed and decomposed characters as equal, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values. `SET default_collation = 'NOCASE'` applies a collation to all text that has none of its own, for the session; `COLLATE "binary"` compares by bytes again, and tables created meanwhile do not store it. `mode`, `median`, `quantile_disc`, `entropy`, `histogram`, `greatest`, and `least` always compare bytes.
+- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, and `NFC` treats composed and decomposed characters as equal, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. `LIKE`, `GLOB`, `contains` and `strpos` follow `NOCASE` and `NOACCENT` but not `NFC`, as in DuckDB. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values. `SET default_collation = 'NOCASE'` applies a collation to all text that has none of its own, for the session; `COLLATE "binary"` compares by bytes again, and tables created meanwhile do not store it. `mode`, `median`, `quantile_disc`, `entropy`, `histogram`, `greatest`, and `least` always compare bytes.
 - **Time zones**: `ts AT TIME ZONE 'Europe/Berlin'` converts a local `TIMESTAMP` in that zone to a `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local time. Zones are IANA names or offsets such as `GMT+3`, and can come from a column.
 - **Literals**: `TIMESTAMP` and `DATE` ignore a zone in the text; `TIMESTAMPTZ '2026-09-21 00:00:00 America/Los_Angeles'` applies it.
 

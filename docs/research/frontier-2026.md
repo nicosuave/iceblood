@@ -2,7 +2,7 @@
 
 *Written on 24 December 2026. Covers 2024–2026 execution, caching, storage, and optimizer techniques across DuckDB 2.1, ClickHouse 25.3–26.12, Meta Velox/Nimble, Trino, Polars 2.0–2.2, DataFusion 43–57, Umbra/CedarDB, StarRocks 3.5–4.2, Apache Doris 4.0–4.2, commercial cloud warehouses, and 2024–2026 systems/DB papers not tracked in earlier write-ups. The ranked shortlist (`FR1`–`FR6`) lives in [research.md](../research.md#frontier-engines-and-papers-20252026); everything else below is kept as an unranked reading list until measured.*
 
-**How to read the numbers.** Except where cross-referenced to `iceblood` runs in [duckdb-2.1.md](../benchmarks/duckdb-2.1.md) or [academic.md](academic.md), **every speedup, memory reduction, and I/O figure below is its source authors' own on their own benchmarks and has not been measured in `iceblood`.**
+**How to read the numbers.** Except where cross-referenced to `iceblood` runs in [duckdb-2.1.md](https://github.com/nicosuave/iceblood/blob/ada9a47f/docs/benchmarks/duckdb-2.1.md) or [academic.md](academic.md), **every speedup, memory reduction, and I/O figure below is its source authors' own on their own benchmarks and has not been measured in `iceblood`.**
 
 - [Ranked shortlist (FR1–FR6)](#ranked-shortlist-fr1fr6)
 - [Reading list](#reading-list)
@@ -27,7 +27,7 @@
 
 ### FR3. `agg(CASE WHEN ...)` to `FILTER` rewrite and shared `FILTER` evaluation (DuckDB `#28799`, `#28264`)
 
-- **Mechanism.** [DuckDB #28799](https://github.com/duckdb/duckdb/pull/28799) rewrites `agg(CASE WHEN c THEN x [ELSE NULL] END)` to `agg(x) FILTER (WHERE c)` so aggregate states update only on matching rows (associated with DuckDB 2.1's measured **2.63x** on TPC-DS Q2, **2.38x** on Q59, and 1.22x–1.39x across Q43/Q50/Q62/Q72/Q99 in [duckdb-2.1.md](../benchmarks/duckdb-2.1.md)). [DuckDB #28264](https://github.com/duckdb/duckdb/pull/28264) evaluates identical `FILTER` predicates once per chunk and shares the resulting selection vector across every aggregate using that predicate.
+- **Mechanism.** [DuckDB #28799](https://github.com/duckdb/duckdb/pull/28799) rewrites `agg(CASE WHEN c THEN x [ELSE NULL] END)` to `agg(x) FILTER (WHERE c)` so aggregate states update only on matching rows (associated with DuckDB 2.1's measured **2.63x** on TPC-DS Q2, **2.38x** on Q59, and 1.22x–1.39x across Q43/Q50/Q62/Q72/Q99 in [duckdb-2.1.md](https://github.com/nicosuave/iceblood/blob/ada9a47f/docs/benchmarks/duckdb-2.1.md)). [DuckDB #28264](https://github.com/duckdb/duckdb/pull/28264) evaluates identical `FILTER` predicates once per chunk and shares the resulting selection vector across every aggregate using that predicate.
 - **Safeguards.** Rewrite only when `ELSE` is omitted or `NULL` (`SUM(CASE WHEN c THEN x ELSE 0 END)` returns `0`, not `NULL`, when no rows match); never rewrite if `x` can throw on rows where `c` is false/null unless evaluation of `x` is also masked by `c`; do not rewrite `COUNT(CASE WHEN c THEN 1 ELSE 0 END)` where a non-null `ELSE` counts rows.
 - **In `iceblood`.** `L30` pivots >=4 constant `CASE` branches and `L34` lifts global `FILTER` ORs without `GROUP BY`, while general `agg(CASE WHEN ...)` (including `max(case when ...)`) computes the condition for every row and updates states only for the rows that pass, where at most a third do (`State.add_few`). Measured: see `FR3` in [research.md](../research.md).
 
@@ -112,6 +112,6 @@ Unranked reference notes from 2024–2026 engine releases and papers. None of th
 
 ## Limits
 
-- Source pull requests, release notes, engineering blogs, and 2024–2026 conference/arXiv papers were surveyed through 24 December 2026 without reproducing the external authors' benchmarks on `iceblood`'s test hardware (except the DuckDB 2.1 alpha runs already linked in [duckdb-2.1.md](../benchmarks/duckdb-2.1.md)).
+- Source pull requests, release notes, engineering blogs, and 2024–2026 conference/arXiv papers were surveyed through 24 December 2026 without reproducing the external authors' benchmarks on `iceblood`'s test hardware (except the DuckDB 2.1 alpha runs already linked in [duckdb-2.1.md](https://github.com/nicosuave/iceblood/blob/ada9a47f/docs/benchmarks/duckdb-2.1.md)).
 - Commercial systems (Snowflake Optima, Firebolt `NEW` cache / SIMD dispatch, BigQuery encoding pushdown, Redshift predicate caching) are closed source; only published papers, talks, and engineering write-ups were inspected.
 - Several papers (`MultiTable`, `WaRP`, `LARA`, `AVLL`, `abc`, `RaBitQ-SSD`, `Oracle io_uring`) are 2026 arXiv preprints; check final camera-ready revisions and reference implementations before building.

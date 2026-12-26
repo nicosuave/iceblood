@@ -5,10 +5,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Setup | Reports | Data | Machine |
 |---|---|---|---|
 | [Local Parquet, laptop](#local-parquet-laptop) | [TPC-H SF100](local-parquet.md), [ClickBench](clickbench.md) | Local Parquet files | Apple M5 Pro, 18 threads, 64 GB |
-| [Iceberg on simulated S3](#iceberg-on-simulated-s3) | [TPC-H SF10](tpch-sf10.md), [TPC-DS SF10](tpcds-sf10.md), [file layouts](tpch-sf10-layouts.md) | Iceberg tables over HTTPS | 4 x86 cores, 16 GB |
-| [Concurrent streams](#concurrent-streams) | [TPC-H SF10 streams](tpch-sf10-streams.md) | Iceberg tables over HTTPS | 4 x86 cores, 16 GB |
-| [DuckDB on Parquet files](#duckdb-on-parquet-files) | [DuckDB scan configurations](conditions.md), [DuckDB 2.1 alpha](duckdb-2.1.md) | Iceberg tables and their Parquet files over HTTPS | 4 x86 cores, 16 GB |
-| [Event queries](#event-queries) | [Event query shapes](events.md) | Iceberg tables behind a REST catalog over HTTPS | 4 x86 cores |
+| [Iceberg on R2](#iceberg-on-r2) | [TPC-H SF10](tpch-sf10.md), [TPC-DS SF10](tpcds-sf10.md) | Iceberg tables in Cloudflare R2 over HTTPS | 64-core ARM, 16 cores and 32 GB per engine |
 | [Local Parquet, x86](#local-parquet-x86) | [Quixote on local Parquet](quixote.md) | Local Parquet files | 4 x86 cores, 16 GB |
 
 ## Engine versions
@@ -16,54 +13,49 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Engine | Version | Reports |
 |---|---|---|
 | iceblood | c9bea8d4 | TPC-H SF100, ClickBench |
-| | 9163e068 | TPC-H SF10, TPC-DS SF10 |
-| | ed2da3db | File layouts, concurrent streams |
-| | 0a1d2951 (SF10), baaf653e (SF1) | DuckDB scan configurations |
-| | 8aa44f54 | DuckDB 2.1 alpha |
-| | a0833b5f | Event query shapes |
+| | 0.1.2 (051bf2c6), the public release | TPC-H SF10, TPC-DS SF10 |
 | | d0fc1b74, and 2bb1fd09 for the laptop's first runs | Quixote on local Parquet |
 | | 5660047 | [WebAssembly](../webassembly.md#performance) |
 | DuckDB | 2.0.1 (8d78114e90), extensions `iceberg` f979b5b28a and `httpfs` f71cfdb4bf | All |
-| | 2.1.0-alpha62493 (168f583e39), extension `iceberg` 4c0c0874c4 | DuckDB 2.1 alpha |
 | DuckDB-Wasm | 1.33.1-dev57.0 (`eh` bundle) | WebAssembly |
-| ClickHouse | `clickhouse-local` 26.12.2.9 | ClickBench |
-| | 26.12.4.14 | TPC-H SF10, TPC-DS SF10, file layouts, concurrent streams |
+| ClickHouse | 26.12.2.9, server and `clickhouse-local` | ClickBench |
+| | `clickhouse-local` 26.12.7.8 | TPC-H SF10, TPC-DS SF10 |
 | Quixote | main at aed2abd9, reports 0.5.1 | TPC-H SF100, ClickBench |
 | | 0.5.1 from PyPI; for the laptop's first runs 0.5.1 (1c91c980) and main (aed2abd9), both from source | Quixote on local Parquet |
-| Polars | 2.2.0 | TPC-H SF100 |
-| blood_sql | 0.1.0 at [522be255](https://github.com/pauldix/blood_sql) | TPC-H SF100, ClickBench |
+| Polars | 2.2.0 | TPC-H SF100, TPC-H SF10, TPC-DS SF10 |
+| DataFusion | 56.0.0, Python package | TPC-H SF100, ClickBench, TPC-H SF10, TPC-DS SF10 |
+| blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF100, ClickBench |
 
-iceblood's versions are commits of this repository.
+iceblood's versions are releases or commits of this repository.
 
 ## Rules for every setup
 
 - **SQL through the planner**: iceblood and the engines in rows without a remark start from SQL text, the same for all except where a setup says otherwise. No query has a hand-written plan or special handling in iceblood. Rows with hand-written plans of other engines are labeled.
 - **Same data**: all engines of a table read the same files, unless the report is about different sources.
 - **Speedup** is the geometric mean over the queries of the other engine's time divided by iceblood's. Below 1x iceblood is slower.
-- **Cold, first run**: a new process. Files are in the operating system's page cache, or in the store's.
+- **Cold, first run**: a new process. Files are in the operating system's page cache, or in the object store.
 - **Warm**: the query is repeated in the same process, except for `clickhouse-local` and blood_sql in the laptop reports.
 - **Queries that an engine can't run** are listed. A geometric mean covers the queries that all engines of its table run.
 
 ## What favors iceblood
 
 - **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, and uses more memory for it. DuckDB and ClickHouse, as configured here, cache file contents as stored; on local files, the other engines read them again from the page cache. The local reports have a row without the data cache.
-- **Tuning**: iceblood was developed against the S3 simulator and these query sets. The other engines run with their defaults and the settings listed below.
-- **Iceberg metadata**: on SF1 tables, reading metadata is a large part of a query. DuckDB is faster on many TPC-DS queries at SF1 when it reads the Parquet files directly with its metadata caches filled: see [DuckDB scan configurations](conditions.md).
+- **Tuning**: iceblood was developed against an S3 simulator and these query sets. The other engines run with their defaults and the settings listed below.
 - **Output**: on local files, iceblood prints CSV from a native process, while Quixote, Polars and DuckDB build Arrow tables in Python.
 - **A process per query**: in the laptop reports, `clickhouse-local` and blood_sql start a new process for each query, the others run all queries in one.
 - **Warm only**: the laptop reports have no first runs. In an earlier build iceblood was slower than Quixote on them: see [Quixote on local Parquet](quixote.md).
 
 ## What favors the other engines
 
-- **Opening tables**: `CREATE VIEW` and `CREATE TABLE`, which already read metadata in DuckDB and ClickHouse, aren't part of their times. iceblood reads all metadata during the query.
-- **Process time**: in [DuckDB scan configurations](conditions.md), iceblood's time is that of the whole process, DuckDB's that of the query alone.
-- **Threads**: on simulated S3, DuckDB and ClickHouse get four threads per core, because they are mostly faster with them.
+- **Opening tables**: on local files, `CREATE VIEW` isn't part of the other engines' times. On R2 it isn't either, although it already reads metadata there; the per-query tables also list the cold times with it. iceblood opens its tables inside the query, so its times always include it.
+- **Threads**: on R2, DuckDB and ClickHouse get four threads per core, because they are mostly faster with them.
+- **Memory**: on R2, Polars and DataFusion run without a memory limit.
 - **Opened scans**: Quixote's SQL row in the laptop reports reads the files' footers before the timer starts.
 - **Hand-written plans** of Quixote and Polars skip SQL parsing and optimization.
 
 ## Local Parquet, laptop
 
-[Quixote](https://quixote.sh)'s own benchmark suite at commit aed2abd9, with iceblood and blood_sql added to its list of engines. The other engines' settings and queries, and Quixote itself, are unchanged.
+[Quixote](https://quixote.sh)'s own benchmark suite at commit aed2abd9, with iceblood, blood_sql, a ClickHouse server and settings for DataFusion added. The other engines' settings and queries, and Quixote itself, are unchanged.
 
 | Parameter | Value |
 |---|---|
@@ -87,10 +79,16 @@ iceblood's versions are commits of this repository.
 | Quixote, SQL | The same | The same, over opened scans: footers are read before the timer starts | Footers |
 | Polars, hand-written plans | PyPI | `collect()` with the engine `auto` | See Quixote's suite |
 | DuckDB | PyPI | Default memory limit. The metadata cache row sets `parquet_metadata_cache = true` | Footers, with the metadata cache |
-| blood_sql | Built for macOS ARM64 with Blood 0.0.21, without two `mallopt` calls that macOS lacks | `BLOOD_THREADS=18`, no memory limit | Nothing between queries |
-| ClickHouse | Official release of `clickhouse-local` | `max_threads = 18, use_query_condition_cache = 0`, default memory limit. Its times are in whole milliseconds | Footers, schemas, row counts and join sizes, between the runs of one query |
+| blood_sql | Built for macOS ARM64 with Blood 0.0.21, without two `mallopt` calls that macOS lacks | `BLOOD_THREADS=18`, `SET blood_sql.map_files = false`, no memory limit | Nothing between queries |
+| DataFusion | PyPI | Defaults, with `target_partitions` and `TOKIO_WORKER_THREADS` at 18. The filter pushdown row also sets `pushdown_filters` and `reorder_filters` | Not examined |
+| ClickHouse, server | Official release, the same program | As `clickhouse-local`, otherwise default. One process for all queries of a round, started with an empty state folder. Its times are from `system.query_log` | Footers, schemas, row counts, sizes of earlier hash tables and compiled expressions, but no file data and no results |
+| ClickHouse, `clickhouse-local` | Official release | `max_threads = 18, use_query_condition_cache = 0`, default memory limit. Its times are in whole milliseconds | Footers, schemas, row counts and join sizes, between the runs of one query |
 
-TPC-H uses the suite's SQL text for iceblood and Quixote, and DuckDB's built-in text for DuckDB. ClickBench uses the suite's SQL for all, with ClickHouse's names for a few functions. Quixote has no hand-written plans for ClickBench.
+blood_sql reads the files instead of mapping them. Mapping is its default and takes the same time on Linux, by its author's measurements. On macOS it is much slower: 41.5 s instead of 21.8 s on TPC-H SF100, 9.53 s instead of 8.90 s on ClickBench.
+
+blood_sql, the ClickHouse server and DataFusion ran in later sessions on the same day, under the same conditions, with engines of the first session as controls; their totals were within 1.7% of the first session, which is the one reported. DataFusion's settings are those of its own `benchmarks/bench.sh` for ClickBench (`clickbench_partitioned`, `clickbench_pushdown`). For TPC-H `bench.sh` has no filter pushdown row: that one is our addition, with the same two settings.
+
+TPC-H uses the suite's SQL text for iceblood and Quixote, and DuckDB's built-in text for DuckDB and DataFusion. ClickBench uses the suite's SQL for all, with ClickHouse's names for a few functions. Quixote has no hand-written plans for ClickBench.
 
 In Quixote's repository, with the runner for iceblood added:
 
@@ -111,59 +109,49 @@ iceblood --no-init --mode csv --workers 18 --temp DIR [--cache-memory 0]
 
 **First runs at SF10** (iceblood 2bb1fd09, 2026-12-24): the same laptop and suite, three rounds with alternating engine order, but without cooldowns. Quixote was built from source: 0.5.1 is its release tag (1c91c980), main is aed2abd9.
 
-## Iceberg on simulated S3
+## Iceberg on R2
 
 | Parameter | Value |
 |---|---|
-| Machine | 4 x86 cores, 16 GB, Linux. The engine is pinned to 3 cores, the store and TLS termination to the fourth |
-| Store | [s3sim](../../apps/bench/README.md) over HTTPS (nginx, TLS 1.3): 20 ms to the first byte, 100 MB/s per connection, 600 MB/s in total |
-| Tables | Iceberg, data files of about 128 MB written by DuckDB, Zstandard, row groups of a million rows, page indexes. [Other layouts](../../apps/bench/README.md#layouts) in the layouts report |
-| Threads | iceblood 3, DuckDB and ClickHouse 12 |
-| Data cache | iceblood and ClickHouse 4,000 MB. DuckDB: within its default `memory_limit`, 80% of the memory |
-| Runs | 2 cold processes, then one process with 3 warm runs (TPC-H) or 2 (TPC-DS, layouts). Reported: the median, the lower of two |
-| Order | Random for each query and round |
-| Results | Every result is compared with DuckDB's native tables |
+| Machine | 64 ARM cores. Every engine is pinned to the same 16 with `taskset`. The machine was shared: the load of everything else on it was recorded for each run, and was close to nothing |
+| Store | A private Cloudflare R2 bucket over HTTPS |
+| Tables | Iceberg, the same for every engine: one snapshot per table, no deletes, no partitions, 5.1 GB of Parquet for both suites |
+| Cold | The first query of a new process |
+| Warm | The next runs in the same process: three for engines that cache data, one for iceblood without its data cache, Polars and DataFusion, which download the data again |
+| Rounds | 3. The engines take turns within each query, and the one that starts changes with the query and the round |
+| Reported | Medians over the 3 cold runs and over all warm runs |
+| Opening | The time for creating views or tables, not part of the cold time; the per-query tables list the cold time with it too. iceblood opens its tables inside the query, so its cold time includes it |
+| Received data | What the network interface received during the process |
+| Results | Compared with DuckDB on native tables: all rows, in any order, within a relative difference of 1e-9 or the rounding of the digits shown |
 
-ClickHouse rejects TPC-DS Q36, Q47, Q49, Q57, Q66 and Q75, and its result of TPC-H Q8 differs, because its decimal division has fewer digits. Settings for each engine and the simulator's limitations: [benchmark harness](../../apps/bench/README.md).
+The link, measured before each round:
 
-```sh
-blood build bench_app.main --release -o bench
-blood build s3sim_app.main --release -o s3sim
-blood build iceblood.main --release -o iceblood
-./bench make --suite tpch --sf 10 --root s3root --extensions "$EXT" plain          # also: snappy fallback skewed
-taskset -c 3 ./s3sim --port 9100 s3root &
-python3 tests/benchmark/tls.py /tmp/tls
-python3 tests/benchmark/pin.py s3root/lake/tpch-sf10-plain &
-./bench run --suite tpch --sf 10 --root s3root --extensions "$EXT" --tls localhost:9443 --ca /tmp/tls/ca.pem \
-  --cpus 0-2 --threads 3 --other-threads 12 --total-mbps 600 --engines iceblood,duckdb,clickhouse \
-  --rounds 2 --again 3 --queries all plain                                         # TPC-DS, layouts: --again 2
-```
+| Before | 1 connection | 8 | 64 | 256 | First byte of 4 kB, median |
+|---|---:|---:|---:|---:|---:|
+| TPC-H 1 | 0.55 Gbit/s | 3.7 Gbit/s | 28.0 Gbit/s | 25.7 Gbit/s | 61 ms |
+| TPC-H 2 | 0.56 Gbit/s | 3.9 Gbit/s | 26.1 Gbit/s | 24.3 Gbit/s | 67 ms |
+| TPC-H 3 | 0.55 Gbit/s | 3.5 Gbit/s | 25.3 Gbit/s | 24.7 Gbit/s | 63 ms |
+| TPC-DS 1 | 0.12 Gbit/s | 0.9 Gbit/s | 7.0 Gbit/s | 27.1 Gbit/s | 75 ms |
+| TPC-DS 2 | 0.54 Gbit/s | 2.9 Gbit/s | 14.5 Gbit/s | 18.7 Gbit/s | 61 ms |
+| TPC-DS 3 | 0.54 Gbit/s | 3.0 Gbit/s | 20.9 Gbit/s | 18.4 Gbit/s | 64 ms |
 
-## Concurrent streams
+| Engine | Reads | Threads | Memory |
+|---|---|---:|---|
+| iceblood | Iceberg | 16 | 32 GB, of which 8 GB data cache |
+| iceblood, no data cache | Iceberg | 16 | 32 GB |
+| DuckDB | Iceberg (`iceberg_scan`) | 64 | 32 GB, its cache included |
+| DuckDB, Parquet files | The tables' Parquet files, with `enable_http_metadata_cache` and `parquet_metadata_cache` | 64 | 32 GB, its cache included |
+| ClickHouse | Iceberg (`IcebergS3`) | 64 | 32 GB, and an 8 GB page cache |
+| Polars | Iceberg (`scan_iceberg`, native reader); hand-written plans for TPC-H, the SQL text for TPC-DS | 16 | No limit |
+| DataFusion | The tables' Parquet files | 16 | No limit |
+| DataFusion, filter pushdown | The same, with `pushdown_filters` and `reorder_filters` | 16 | No limit |
 
-Same machine, store and tables. Each stream runs the 22 queries in an order of its own. iceblood and ClickHouse run as servers, DuckDB in the client's process.
-
-| Parameter | Value |
-|---|---|
-| Memory limit | 10 GB per engine, including a data cache of 4 GB for iceblood and ClickHouse |
-| Threads | iceblood 3 per query, ClickHouse 12 per query, DuckDB 12 in total |
-| Passes | One with empty caches, one with filled caches, each measured once. DuckDB and ClickHouse open the tables before the first |
-
-```sh
-python3 tests/benchmark/concurrent.py iceblood 4 --reference tpch-sf10.duckdb --ca /tmp/tls/ca.pem --extensions "$EXT"
-```
-
-## DuckDB on Parquet files
-
-Same machine type and store. DuckDB reads the Iceberg tables, or their Parquet files with and without its metadata caches. Each run is a new process; the lower of two runs counts, or the only one for TPC-DS SF10. Results aren't compared in these runs. Details: [DuckDB scan configurations](conditions.md#methodology).
-
-```sh
-python3 tests/benchmark/conditions.py tpch lake/tpch-sf10-plain --root s3root --ca /tmp/tls/ca.pem --extensions "$EXT"
-```
-
-## Event queries
-
-Synthetic tables with 5,000 snapshots each behind a REST catalog; the median of three new processes, in random order, on a near link (1-2 ms, 1,250 MB/s) and a far one (40 ms, 88 MB/s). Results are compared. Tables, queries and commands: [tests/events](../../tests/events/README.md).
+- **ClickHouse** runs without the query condition cache, with NULL settings that follow the SQL standard, and with `--memory_worker_use_cgroup=0`. Without that it counts the memory of everything else on the machine as its own and refuses the queries.
+- **IPv6**: iceblood 0.1.2 also tries the store's IPv6 addresses, which this machine can't reach. Those connections fail at once and the requests are sent again, about 100 to 200 in a cold TPC-H Q3. Its times include that.
+- **ClickHouse fails 6 of the 99 TPC-DS queries** (Q36, Q47, Q49, Q57, Q66, Q75) with errors about names, nested aggregates or types. Averages that include it cover the other 93.
+- No run was repeated.
+- **Quixote and blood_sql** aren't included, because the versions tested only read local files.
+- The tables are made by [remote.py](../../tests/benchmark/remote.py) from the record of every run.
 
 ## Local Parquet, x86
 

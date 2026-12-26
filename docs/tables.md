@@ -186,6 +186,16 @@ COPY sales.archive FROM 'incoming/orders.parquet';
 - **Batch size**: One `INSERT` of a million rows writes one file per partition; a thousand of 1,000 rows write a thousand files per partition, commit a thousand times, and need [compaction](maintenance.md#compaction).
 - **Existing Parquet files** can be added without copying them, with [`add_files`](maintenance.md#importing-and-moving-tables).
 
+### Order of rows
+
+`INSERT ... SELECT` and `CREATE TABLE AS` into an unpartitioned table without a sort order, and `COPY` to one Parquet file, keep the order of their source: files are read in the order in which the query lists them, those of a table by their sequence number, and each file's rows in the order that they have there. A source that is clustered by a column, such as a log by time, gives a table with row groups and files that [can be skipped](performance.md#table-layout) by that column. A month of 60 million TPC-H `lineitem` rows, made with `CREATE TABLE AS` from a file sorted by `l_shipdate`, takes 69 `GET` requests and 22 MB to read, and 627 requests and 52 MB if the table was made with `SET preserve_insertion_order = false`.
+
+- **Queries** keep it through filters, expressions, `UNION ALL`, and the larger side of a join. Groups have no order, nor do rows that have to be collected before the last step, such as those of a CTE that is read twice. Use `ORDER BY` where the order matters.
+- **`UNION ALL`** into files that reach their target size: a file of twice its size takes no more rows of an earlier branch, and those go to a later file.
+- **Text files, `partition_by`, and `per_thread_output`** in `COPY` don't keep it, nor do partitioned tables between row groups of a partition.
+
+`SET preserve_insertion_order = false` turns this off. It costs little: with 4 cores, writing all rows, half of them, or a join of them takes the same time within a few percent, and a small result up to 0.1 s more.
+
 ### Idempotent loads
 
 A load that may run twice needs a key to recognize rows that it has already loaded. A `MERGE` with only a `NOT MATCHED` branch skips them:
@@ -201,7 +211,7 @@ Partition columns in the `ON` condition, such as `placed_at` here, prune the tar
 ### Write performance
 
 - **Adaptive Parquet encoding**: Per row group and column, iceblood samples data to pick the cheapest encoding (`RLE_DICTIONARY`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, or `PLAIN`) and applies Zstd only when compression pays off. `write.parquet.compression-codec` forces a uniform codec.
-- **Streaming inserts**: `INSERT ... SELECT` and `CREATE TABLE AS` write row groups while the query still reads, and large files go to the store in parts as they grow, so memory use doesn't depend on how many rows there are. An unsorted insert into an unpartitioned table writes several files at once, one more for each `write.target-file-size-bytes` of output, up to 8 and at most one per worker. Small inserts still write one file. Inserts into partitioned tables divide the partitions among as many tasks, without more files. Sorted ones cut the rows into ranges of about nine tenths of the target file size, several of which are encoded and written at once; file names and manifests follow the order of the rows. Blocking operators (aggregation, `ORDER BY`) spill past `--memory` and write in chunks. A sorted insert that spills partitions its runs by the first sort key and encodes row groups from one key range at a time, so rows are spilled once. With `RETURNING` the rows must fit in memory.
+- **Streaming inserts**: `INSERT ... SELECT` and `CREATE TABLE AS` write row groups while the query still reads, and large files go to the store in parts as they grow, so memory use doesn't depend on how many rows there are. An unsorted insert into an unpartitioned table fills one file after the other in the [order of its source](#order-of-rows), with up to 8 tasks that send parts of it. With `preserve_insertion_order = false` it writes several files at once, one more for each `write.target-file-size-bytes` of output, up to 8 and at most one per worker. Small inserts write one file either way. Inserts into partitioned tables divide the partitions among as many tasks, without more files. Sorted ones cut the rows into ranges of about nine tenths of the target file size, several of which are encoded and written at once; file names and manifests follow the order of the rows. Blocking operators (aggregation, `ORDER BY`) spill past `--memory` and write in chunks. A sorted insert that spills partitions its runs by the first sort key and encodes row groups from one key range at a time, so rows are spilled once. With `RETURNING` the rows must fit in memory.
 - **Partitioned writes**: Rows are buffered per partition, shared by all workers, and encoded as full row groups of 262,144 rows. Past a quarter of `--memory` the largest buffer becomes a smaller row group. Each partition has one file open, uploaded in 8 MiB parts, so a statement writes one file per partition up to the target size; if unsent data exceeds an eighth of `--memory` (at most 1 GiB), the largest files are closed early.
 
 ## `UPDATE`, `DELETE`, `MERGE`, and `TRUNCATE`
@@ -221,6 +231,15 @@ TRUNCATE sales.regions;
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). A new deletion vector replaces the earlier deletes of its data file. A new position delete file does so while they have at most 65,536 rows, and otherwise once there are 16 of them, so that the cost of a scan doesn't grow with the number of `DELETE`s. Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
 - **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
+- **Changes inside `WITH`**: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and `COPY` can stand in the `WITH` clause that a statement begins with, and what follows reads the rows of their `RETURNING`, or else one row with a `Count`:
+
+  <!-- not run: changes two tables, which needs a catalog -->
+  ```sql
+  WITH moved AS (DELETE FROM sales.orders WHERE placed_at < DATE '2024-01-01' RETURNING *)
+  INSERT INTO sales.archive SELECT * FROM moved;
+  ```
+
+  As in DuckDB, they run one after another in the order of the clause, each once, even if nothing reads it, and each sees the changes of those before it; PostgreSQL gives all of them the same snapshot. A plain query of the clause that something reads after a later change has the rows from before that change. All of it is one [transaction](#transactions), with the same limit on several tables: either everything is committed or nothing. Returned rows are kept in a temporary table until the statement ends. A `MERGE` can't stand there, nor can any change in `WITH RECURSIVE`, a subquery, or a view.
 
 ### Upserts with `ON CONFLICT`
 
@@ -315,7 +334,7 @@ COMMIT;
 `COMMIT` makes all changes in one step, and `ROLLBACK` removes the files that were written for them. A CLI invocation that ends without `COMMIT`, or fails, rolls back. Over HTTP and ADBC, transactions are [separate requests](protocol.md#transactions) and [`commit()` / `rollback()`](server.md#transactions).
 
 - **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. With `SET immediate_transaction_mode = true`, `BEGIN` reads the metadata of all tables in the current schema, so that they keep the snapshots of that moment. Other sessions see nothing before `COMMIT`. `SHOW TABLES`, `information_schema`, and `duckdb_tables()` include tables that the transaction created.
-- **Conflicts**: New rows, and row changes that don't conflict by the rules [above](#concurrent-writers), are committed on top of what other writers did. After a conflict, or if another writer changed a table that the transaction altered, `COMMIT` fails, nothing is changed, and the transaction has to be run again. Changing a table that the transaction has read fails at once if another writer has changed its columns or partitioning since.
+- **Conflicts**: New rows, and row changes that don't conflict by the rules [above](#concurrent-writers), are committed on top of what other writers did. After a conflict, if another writer changed a table that the transaction altered, or if another writer added rows to a format version 3 table and the transaction updated rows that it had inserted itself (their `_row_id`s are taken), `COMMIT` fails, nothing is changed, and the transaction has to be run again. Changing a table that the transaction has read fails at once if another writer has changed its columns or partitioning since.
 - **History**: Each statement adds a snapshot, as it does outside a transaction.
 - **Errors**: After a failed statement, only `ROLLBACK` is possible.
 

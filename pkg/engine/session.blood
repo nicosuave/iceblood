@@ -75,8 +75,13 @@ pub struct Lake {
     /// Directories of tables that have a name, and the schema that `USE` chose in `root`: see folders.blood.
     priv folders: Vec<Folder> = [],
     priv inside: Vec<str> = [],
+    /// The schemas after the current one in `search_path`, all in its database, and the option as it was given.
+    priv others: Vec<Vec<str>> = [],
+    priv path_given: str = "",
     /// Whether a query may name any path or URL.
     priv open: bool,
+    /// Security and configuration lockdown settings (`enable_external_access`, `disabled_filesystems`, `lock_configuration`, ...).
+    priv lockdown: Lockdown = Lockdown {},
     /// Whether statements may change tables.
     priv writes: bool = true,
     priv secrets: Vec<Secret> = [],
@@ -119,8 +124,10 @@ pub struct Lake {
     priv luck: Option<exec.Luck> = .None,
     /// Transition tables (`OLD TABLE`, `NEW TABLE`) visible while a trigger runs.
     priv transitions: Vec<(str, TableInfo)> = [],
-    /// Active trigger nesting depth, to guard against infinite trigger recursion.
+    /// How many triggers run inside one another now.
     priv trigger_depth: u64 = 0,
+    /// The database of the table whose trigger runs, see [[Lake.source_of]].
+    priv trigger_home: str = "",
 }
 
 pub fn Lake.folder(root: str) -> Lake { Lake { root: root.clone(), space: [], rest: [], open: true } }
@@ -166,7 +173,9 @@ priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, p
     open_catalog_calls(names.calls, [], text, known, mut lake, pool, mut out)?
     open_transitions(mut todo, lake, mut out)
     open_temp_views(mut todo, seen, mut lake, pool, mut out)?
+    for x in names.past { if x is .Past { path, .. } { check_trigger_source(path, lake)? } }
     while todo.len() > 0 {
+        for n in todo { check_trigger_source(n, lake)? }
         open_catalog_views(mut todo, mut lake, pool, mut out)?
         open_mounted(mut todo, mut lake, pool, mut out)?
         if todo.len() == 0 { break }
@@ -257,7 +266,8 @@ priv fn open_now(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> V
     let full: Vec<Vec<str>> = []
     let named: Vec<Vec<str>> = []
     for n in names {
-        if !lake.open && !stays_inside(n) { fail .Catalog { error: .NoTable { name: n.clone() } } }
+        if !lake.open && !stays_inside(n) && !lake.is_step_table(n) { fail .Catalog { error: .NoTable { name: n.clone() } } }
+        if (is_place(n) || !stays_inside(n)) && !lake.is_temp_place(n) && !lake.is_step_table(n) { check_external_path(lake, n[0])? }
         if !in_catalog(n, lake) {
             urls.push(if is_place(n) { n[0].clone() } else { lake.placed_dir(n)? })
             placed.push(n.clone())
@@ -271,6 +281,7 @@ priv fn open_now(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> V
             pool.doubt(ds)
             lake.note_places(full, [cs[i].location.clone() for i in 0..full.len()])
             for i in 0..cs.len() { out.push(TableInfo { path: if i < named.len() { named[i].clone() } else { placed[i - named.len()].clone() }, table: cs[i].clone() }) }
+            lake.hold_all(mut out)
             return out
         }
     }
@@ -281,6 +292,7 @@ priv fn open_now(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> V
     }
     let found: Vec<tabular.Table> = open_places(urls, pool)?
     for i in 0..placed.len() { out.push(TableInfo { path: placed[i].clone(), table: found[i].clone() }) }
+    lake.hold_all(mut out)
     out
 }
 
@@ -352,13 +364,15 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
 pub fn Prepared.explain(p: Prepared) -> str {
     let out: Vec<str> = []
     let s: view Statement = p.statement
+    let (vis_shared, vis_params) = visible_outside_secure(s.plan, s.shared, s.params)
     for i in 0..s.params.len() {
+        if !vis_params[i] { continue }
         out.push("value $$$i:")
         s.params[i].plan.describe(1, mut out)
     }
     let uses: Vec<u64> = uses_of(s)
     for i in 0..s.shared.len() {
-        if uses[i] == 0 { continue }
+        if uses[i] == 0 || !vis_shared[i] { continue }
         out.push("shared $i:")
         s.shared[i].describe(1, mut out)
     }
@@ -567,6 +581,8 @@ priv fn Prepared.run_heeding(p: Prepared, pool: objstore.Pool, opt: scan.ScanOpt
 /// Runs `s` over `tables`, of which `stats` were read since `from`, within span `run` if there is a recording.
 /// Fetched bytes that scans may hold where an eighth of the memory is less: what a remote store needs for its latency.
 priv const LEAST_FETCHED: u64 = 67_108_864
+/// About what two encoded row groups take, which is how many may wait for each worker.
+priv const ENCODED_BYTES: u64 = 16_777_216
 
 priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
@@ -582,7 +598,8 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
     if numbered { ctx.lend(pool.sequences.with(|mut s: Vec<sequence.Sequence>| -> Vec<sequence.Sequence> { s.clone() })) }
     let watched: bool = measure || run > 0
     if memory != std.u64.MAX {
-        ctx.limit_memory(memory, dir)
+        // Encoded row groups that wait for whoever writes them take their share of the limit.
+        ctx.limit_memory(if outlet is .Some(_) { memory - std.num.min(memory / 8, opt.workers * ENCODED_BYTES) } else { memory }, dir)
         pool.spills_to(ctx.temporary())
     }
     let r: Runner = new_runner(s, tables, move stats, move ctx, within)
@@ -635,13 +652,14 @@ priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSt
 priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet>, mut order: Option<Order>) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     // A query used as a value only reads values and shared queries bound before it.
     let every: Vec<u64> = [i for i in 0..r.shared.len()]
-    let main: Plan = if s.params.len() > 0 && r.opt.takes(.Together) { values_together(mut r, s.plan, pool)? } else { s.plan.clone() }
+    let (_, vis_params) = visible_outside_secure(s.plan, r.shared, s.params)
+    let main: Plan = if s.params.len() > 0 && r.opt.takes(.Together) { values_together(mut r, s.plan, vis_params, pool)? } else { s.plan.clone() }
     for k in 0..s.params.len() {
         if s.params[k].inner {
             r.values.push(exec.Ex { op: .Param, typ: s.params[k].typ, v: k.to_i64() })
             continue
         }
-        let v: exec.Ex = param_value(mut r, k, r.values.clone(), every, pool)?
+        let v: exec.Ex = if vis_params[k] { param_value(mut r, k, r.values.clone(), every, pool)? } else { param_value_hidden(mut r, k, r.values.clone(), every, pool)? }
         r.values.push(move v)
     }
     fill_shared(mut r, every, r.values.clone())?

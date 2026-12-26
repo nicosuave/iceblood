@@ -1,357 +1,884 @@
-# TPC-DS SF10
+# TPC-DS SF10 on Iceberg in R2
 
-iceblood, DuckDB and ClickHouse executing identical SQL over the same Iceberg tables (`plain` layout), 2026-12-24.
+The 99 queries over Iceberg tables in Cloudflare R2, read over HTTPS, 2026-12-25. The machine has 64 ARM cores; each engine was pinned to the same 16 and, where it has a memory limit, got 32 GB. The link gave 7 to 21 Gbit/s over 64 connections, with a median of 61 to 75 ms to the first byte.
 
 ## Results
 
-Geometric mean time per query (lower is better), and the number of queries on which iceblood is faster. All 99 queries:
+Geometric mean time per query (lower is better), over the 93 queries that every engine runs. ClickHouse fails Q36, Q47, Q49, Q57, Q66 and Q75:
 
-Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
-
-<!-- chart: bars of Cold, Warm -->
-
-| Engine | Cold | Warm |
-|---|---:|---:|
-| **iceblood 9163e068** | **454 ms** | **138 ms** |
-| DuckDB 2.0.1 | 1,333 ms (iceblood 2.9x faster, on 99 of 99) | 840 ms (iceblood 6.1x faster, on 99 of 99) |
-
-The 93 queries that ClickHouse runs too:
-
-Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](methodology.md#iceberg-on-r2)
 
 <!-- chart: bars of Cold, Warm -->
 
 | Engine | Cold | Warm |
 |---|---:|---:|
-| **iceblood 9163e068** | **446 ms** | **134 ms** |
-| DuckDB 2.0.1 | 1,317 ms (iceblood 3.0x faster, on 93 of 93) | 825 ms (iceblood 6.2x faster, on 93 of 93) |
-| ClickHouse 26.12.4.14 | 2,070 ms (iceblood 4.6x faster, on 93 of 93) | 803 ms (iceblood 6.0x faster, on 93 of 93) |
+| **iceblood 0.1.2** | **752 ms** | **83 ms** |
+| **iceblood 0.1.2, no data cache** | **976 ms** | **604 ms** |
+| DataFusion 56.0.0, Parquet files | 1,014 ms | 960 ms |
+| DuckDB 2.0.1, Parquet files | 1,162 ms | 504 ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 1,737 ms | 1,681 ms |
+| Polars 2.2.0 | 1,814 ms | 995 ms |
+| ClickHouse 26.12.7.8 | 2,383 ms | 614 ms |
+| DuckDB 2.0.1 | 2,436 ms | 1,114 ms |
 
-- **Regressions**: none.
-- **Smallest margins vs. DuckDB**: cold Q78 (1.57x), Q65 (1.81x), Q13 (1.81x); warm Q78 (1.59x), Q97 (1.85x), Q59 (2.15x). Vs. ClickHouse: cold Q41 (1.75x), Q65 (2.52x), Q5 (2.61x); warm Q78 (1.94x), Q65 (2.30x), Q97 (2.53x).
-- **I/O, cold**: iceblood reads 1.00x DuckDB's bytes with 1.03x its requests, and 0.47x ClickHouse's bytes with 1.78x its requests.
-- **Over 10% more bytes than DuckDB**: Q2 (67 vs. 43 MB), Q16 (36 vs. 30 MB), Q17 (182 vs. 122 MB), Q20 (23 vs. 20 MB), Q32 (24 vs. 21 MB), Q40 (31 vs. 26 MB), Q91 (18 vs. 16 MB), Q99 (20 vs. 18 MB).
-- **Warm**: iceblood's data cache also keeps Parquet pages decompressed once they are read again (#139). DuckDB and ClickHouse, as configured here, cache file contents as stored. Results are not cached.
-- **Correctness**: all iceblood results match DuckDB native tables. ClickHouse rejects Q36, Q47, Q49, Q57, Q66 and Q75. Q36 runs with `prefer_column_name_to_alias = 1` (iceblood was 3.8x faster cold on 2026-12-23), a setting that breaks five other queries. ClickHouse differs on Q2, Q58, Q59, Q78 due to lower decimal division scale.
+Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
 
-## Setup
+| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
+|---|---:|---:|---:|---:|
+| DataFusion 56.0.0, Parquet files | 1.35x | 11.50x | 1.04x | 1.59x |
+| DuckDB 2.0.1, Parquet files | 1.54x | 6.04x | 1.19x | 0.84x |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2.31x | 20.13x | 1.78x | 2.78x |
+| Polars 2.2.0 | 2.41x | 11.92x | 1.86x | 1.65x |
+| ClickHouse 26.12.7.8 | 3.17x | 7.36x | 2.44x | 1.02x |
+| DuckDB 2.0.1 | 3.24x | 13.34x | 2.50x | 1.84x |
 
-| Parameter | Value |
-|---|---|
-| Host | 4 cores, 16 GB; engine pinned to 3 cores, `s3sim` and nginx (TLS 1.3) on the fourth |
-| Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
-| Versions | iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 |
-| Threads | iceblood 3, DuckDB and ClickHouse 12 |
-| Data cache | iceblood and ClickHouse 4,000 MB; DuckDB default `memory_limit` (80% of RAM). No query's working set exceeds these |
-| Runs per query | 2 cold processes, 2 warm runs; median reported (lower of two) |
+All 99 queries, without ClickHouse:
 
-- Cold latency excludes DuckDB's and ClickHouse's `CREATE VIEW`/`CREATE TABLE` (**Opening**), which already fetch table metadata. This favors both.
-- Differences under 10% are within noise.
-- DuckDB is closer, and at SF1 faster, when scanning the Parquet files directly with metadata caching enabled: see [DuckDB scan configurations](conditions.md).
-- Metric definitions and simulator limitations: [apps/bench](../../apps/bench/README.md). Reproduction: [tests/benchmark](../../tests/benchmark/README.md).
+Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](methodology.md#iceberg-on-r2)
+
+| Engine | Cold | Warm |
+|---|---:|---:|
+| **iceblood 0.1.2** | **758 ms** | **84 ms** |
+| **iceblood 0.1.2, no data cache** | **974 ms** | **602 ms** |
+| DataFusion 56.0.0, Parquet files | 1,027 ms | 976 ms |
+| DuckDB 2.0.1, Parquet files | 1,170 ms | 507 ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 1,773 ms | 1,716 ms |
+| Polars 2.2.0 | 1,824 ms | 1,003 ms |
+| DuckDB 2.0.1 | 2,446 ms | 1,119 ms |
+
+- **Cold** is the first query of a new process. Before it, the other engines open their tables with `CREATE VIEW` or `CREATE TABLE`, which already reads metadata in DuckDB, ClickHouse and DataFusion. That time isn't counted here; [the per-query results](tpcds-sf10.md#per-query-results) list it.
+- **Cold, iceblood is the fastest on 68 of the 99 queries.** DataFusion is faster on the other 31, by the most on Q76, Q5, Q33 and Q18 (0.2 to 0.3 s). On average iceblood is 1.35x faster than DataFusion and 1.54x faster than DuckDB on the Parquet files.
+- **Cold without its data cache**, iceblood is about as fast as DataFusion (1.05x faster on average, slower on 59 of 99) and 1.20x faster than DuckDB on the Parquet files (slower on 17).
+- **With the other engines' opening counted**, iceblood is the fastest cold on all 99 queries. Without its data cache it is then slower only than DataFusion on Q29 (2,461 ms vs. 2,153 ms).
+- **Warm, the data cache decides.** iceblood keeps decompressed pages, and is the fastest on all 99 queries. DuckDB and ClickHouse cache file contents as stored.
+- **Without the data cache**, iceblood downloads the data again, as Polars and DataFusion do on every run. That is the fair comparison with these two when warm: 1.67x and 1.62x faster on average, and slower on 11 and 14 of the 99 queries. DuckDB and ClickHouse keep their caches in memory: DuckDB on the Parquet files is then faster than iceblood on 73 of 99, ClickHouse on 54 of 93.
+- **Speedup** is the geometric mean over the queries of the engine's time divided by iceblood's; below 1x iceblood is slower.
+
+## What the rows read
+
+- **iceblood, DuckDB, ClickHouse and Polars** read the Iceberg tables. **DuckDB, Parquet files** and both **DataFusion** rows read the tables' Parquet files directly, without Iceberg metadata. The tables have one snapshot and no deletes, so the rows are the same.
+- **SQL**: all engines start from the same SQL text, Polars included.
+- **Filter pushdown**: DataFusion with `pushdown_filters` and `reorder_filters`, which are off by default. It is faster in total and slower on average.
+- **Quixote and blood_sql** are missing because the versions tested only read local files.
+
+## Spread between rounds
+
+Total of the cold times in each round, without the other engines' opening, total of the warm medians, and data received for the cold runs, over the 93 queries that every engine runs:
+
+Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](methodology.md#iceberg-on-r2)
+
+| Engine | Round 1 | Round 2 | Round 3 | Warm, total | Received, cold |
+|---|---:|---:|---:|---:|---:|
+| iceblood 0.1.2 | 74.9 s | 73.9 s | 73.1 s | 8.0 s | 14.6 GB |
+| iceblood 0.1.2, no data cache | 98.1 s | 99.3 s | 95.7 s | 62.6 s | 15.7 GB |
+| DataFusion 56.0.0, Parquet files | 259.7 s | 263.0 s | 267.8 s | 262.6 s | 22.4 GB |
+| DuckDB 2.0.1, Parquet files | 118.0 s | 117.9 s | 116.0 s | 54.4 s | 14.4 GB |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 191.8 s | 191.0 s | 189.2 s | 184.1 s | 19.2 GB |
+| Polars 2.2.0 | 175.9 s | 176.9 s | 175.2 s | 104.0 s | 18.0 GB |
+| ClickHouse 26.12.7.8 | 251.5 s | 251.0 s | 251.9 s | 84.8 s | 29.8 GB |
+| DuckDB 2.0.1 | 241.1 s | 241.8 s | 240.0 s | 113.3 s | 14.4 GB |
+
+- **Totals** of DataFusion are dominated by Q72, which takes it 162 seconds with its default settings and 6 seconds with filter pushdown.
+- **The link** was weaker before the first round (7 Gbit/s) than before the others (14.5 and 21). The totals hardly show it.
+- **Received data** is counted at the network interface, so it includes TLS and HTTP headers. For engines that download the data again when warm, it is the average of a process's runs.
 
 ## Per-query results
 
-Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+Medians of 3 cold runs, and of all warm runs. *With opening* adds the time in which the other engines open their tables:
+
+Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](methodology.md#iceberg-on-r2)
 
 <!-- chart: queries of Cold ms, Warm ms -->
 
-| Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
-|---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|
-| Q1 | iceblood | 241 | 0 | 241-243 | 93 | 93-111 | 251 | 52 | 23 | 8 | 0 | matches |
-| Q1 | duckdb | 795 | 356 | 795-826 | 421 | 421-422 | 1432 | 57 | 23 | 12 | 0 | matches |
-| Q1 | clickhouse | 1218 | 465 | 1218-1230 | 531 | 531-639 | 1781 | 47 | 52 | 6 | 0 | matches |
-| Q2 | iceblood | 316 | 0 | 316-327 | 161 | 161-201 | 329 | 99 | 67 | 4 | 0 | matches |
-| Q2 | duckdb | 688 | 268 | 688-704 | 411 | 411-439 | 1201 | 78 | 43 | 11 | 0 | matches |
-| Q2 | clickhouse | 827 | 350 | 827-890 | 458 | 458-503 | 1284 | 68 | 91 | 8 | 0 | row 1 column 6 is 3.37, not 3.38 |
-| Q3 | iceblood | 411 | 0 | 411-443 | 70 | 70-152 | 424 | 173 | 160 | 8 | 0 | matches |
-| Q3 | duckdb | 786 | 267 | 786-797 | 419 | 419-441 | 1268 | 184 | 159 | 9 | 0 | matches |
-| Q3 | clickhouse | 1383 | 351 | 1383-1396 | 302 | 302-333 | 1828 | 93 | 242 | 3 | 0 | matches |
-| Q4 | iceblood | 1576 | 0 | 1576-1726 | 598 | 598-951 | 1589 | 592 | 512 | 0 | 0 | matches |
-| Q4 | duckdb | 3169 | 449 | 3169-3439 | 2526 | 2526-2700 | 3895 | 385 | 492 | 19 | 0 | matches |
-| Q4 | clickhouse | 7746 | 582 | 7746-7877 | 3930 | 3930-4931 | 8467 | 197 | 730 | 54 | 0 | matches |
-| Q5 | iceblood | 802 | 0 | 802-829 | 195 | 195-388 | 816 | 453 | 310 | 27 | 0 | matches |
-| Q5 | duckdb | 2111 | 895 | 2111-2133 | 1379 | 1379-1477 | 3292 | 415 | 329 | 33 | 0 | matches |
-| Q5 | clickhouse | 2091 | 1151 | 2091-2109 | 886 | 886-1044 | 3387 | 291 | 608 | 14 | 2 | matches |
-| Q6 | iceblood | 359 | 0 | 359-378 | 79 | 79-116 | 368 | 161 | 101 | 5 | 0 | matches |
-| Q6 | duckdb | 1198 | 447 | 1198-1202 | 739 | 739-770 | 1899 | 153 | 96 | 17 | 0 | matches |
-| Q6 | clickhouse | 1413 | 580 | 1413-1416 | 487 | 487-508 | 2099 | 87 | 160 | 7 | 0 | matches |
-| Q7 | iceblood | 697 | 0 | 697-720 | 180 | 180-304 | 707 | 346 | 298 | 3 | 2 | matches |
-| Q7 | duckdb | 1382 | 447 | 1382-1400 | 801 | 801-866 | 2083 | 318 | 295 | 15 | 0 | matches |
-| Q7 | clickhouse | 2544 | 581 | 2544-2575 | 976 | 976-1065 | 3250 | 112 | 484 | 5 | 0 | matches |
-| Q8 | iceblood | 427 | 0 | 427-453 | 114 | 114-204 | 437 | 204 | 100 | 8 | 0 | matches |
-| Q8 | duckdb | 1145 | 447 | 1145-1170 | 664 | 664-735 | 1877 | 207 | 101 | 16 | 0 | matches |
-| Q8 | clickhouse | 1519 | 585 | 1519-1637 | 415 | 415-437 | 2209 | 120 | 185 | 6 | 0 | matches |
-| Q9 | iceblood | 567 | 0 | 567-633 | 284 | 284-527 | 579 | 116 | 138 | 4 | 0 | matches |
-| Q9 | duckdb | 2633 | 179 | 2633-2834 | 2437 | 2437-2524 | 3093 | 157 | 139 | 20 | 0 | matches |
-| Q9 | clickhouse | 3974 | 237 | 3974-4332 | 2863 | 2863-2947 | 4309 | 126 | 237 | 16 | 0 | matches |
-| Q10 | iceblood | 367 | 0 | 367-369 | 104 | 104-172 | 378 | 177 | 45 | 18 | 2 | matches |
-| Q10 | duckdb | 1470 | 621 | 1470-1476 | 765 | 765-786 | 2378 | 169 | 41 | 23 | 0 | matches |
-| Q10 | clickhouse | 2107 | 812 | 2107-2155 | 635 | 635-650 | 3031 | 126 | 230 | 9 | 0 | matches |
-| Q11 | iceblood | 957 | 0 | 957-978 | 421 | 421-564 | 967 | 272 | 205 | 15 | 0 | matches |
-| Q11 | duckdb | 2140 | 357 | 2140-2183 | 1585 | 1585-1642 | 2768 | 246 | 202 | 14 | 0 | matches |
-| Q11 | clickhouse | 4618 | 469 | 4618-4674 | 2464 | 2464-2872 | 5225 | 176 | 451 | 24 | 0 | matches |
-| Q12 | iceblood | 246 | 0 | 246-267 | 55 | 55-92 | 255 | 64 | 44 | 9 | 0 | matches |
-| Q12 | duckdb | 606 | 269 | 606-622 | 317 | 317-324 | 1124 | 72 | 44 | 9 | 0 | matches |
-| Q12 | clickhouse | 766 | 348 | 766-787 | 175 | 175-191 | 1219 | 46 | 81 | 3 | 0 | matches |
-| Q13 | iceblood | 1005 | 0 | 1005-1013 | 276 | 276-430 | 1019 | 420 | 392 | 21 | 0 | matches |
-| Q13 | duckdb | 1820 | 537 | 1820-1964 | 1219 | 1219-1234 | 2623 | 331 | 386 | 18 | 0 | matches |
-| Q13 | clickhouse | 3516 | 690 | 3516-3555 | 1040 | 1040-1123 | 4347 | 134 | 707 | 6 | 0 | matches |
-| Q14 | iceblood | 1046 | 0 | 1046-1104 | 618 | 618-657 | 1059 | 376 | 253 | 20 | 0 | matches |
-| Q14 | duckdb | 3608 | 533 | 3608-4189 | 2941 | 2941-3316 | 4441 | 334 | 259 | 35 | 0 | matches |
-| Q14 | clickhouse | 28072 | 690 | 28072-28409 | 30797 | 30797-31691 | 28881 | 302 | 610 | 57 | 0 | matches |
-| Q15 | iceblood | 204 | 0 | 204-207 | 72 | 72-81 | 214 | 66 | 13 | 22 | 9 | matches |
-| Q15 | duckdb | 832 | 354 | 832-838 | 458 | 458-479 | 1420 | 61 | 18 | 12 | 0 | matches |
-| Q15 | clickhouse | 888 | 462 | 888-920 | 327 | 327-363 | 1466 | 56 | 59 | 4 | 0 | matches |
-| Q16 | iceblood | 215 | 0 | 215-216 | 38 | 38-65 | 226 | 88 | 36 | 20 | 4 | matches |
-| Q16 | duckdb | 888 | 445 | 888-899 | 467 | 467-481 | 1568 | 92 | 30 | 16 | 0 | matches |
-| Q16 | clickhouse | 1225 | 577 | 1225-1231 | 378 | 378-421 | 1922 | 69 | 98 | 6 | 0 | matches |
-| Q17 | iceblood | 786 | 0 | 786-797 | 230 | 230-286 | 799 | 312 | 182 | 14 | 1 | matches |
-| Q17 | duckdb | 1539 | 539 | 1539-1571 | 813 | 813-827 | 2329 | 276 | 122 | 20 | 0 | matches |
-| Q17 | clickhouse | 2699 | 690 | 2699-2736 | 916 | 916-967 | 3524 | 118 | 368 | 8 | 0 | matches |
-| Q18 | iceblood | 369 | 0 | 369-390 | 137 | 137-230 | 387 | 119 | 58 | 17 | 2 | matches |
-| Q18 | duckdb | 1366 | 538 | 1366-1391 | 731 | 731-749 | 2188 | 106 | 54 | 19 | 0 | matches |
-| Q18 | clickhouse | 2083 | 701 | 2083-2170 | 754 | 754-830 | 2898 | 112 | 325 | 7 | 0 | matches |
-| Q19 | iceblood | 528 | 0 | 528-533 | 132 | 132-253 | 544 | 272 | 185 | 6 | 0 | matches |
-| Q19 | duckdb | 1490 | 536 | 1490-1559 | 875 | 875-919 | 2343 | 249 | 183 | 18 | 0 | matches |
-| Q19 | clickhouse | 2196 | 696 | 2196-2472 | 630 | 630-677 | 3019 | 122 | 310 | 6 | 0 | matches |
-| Q20 | iceblood | 218 | 0 | 218-228 | 43 | 43-61 | 228 | 68 | 23 | 14 | 4 | matches |
-| Q20 | duckdb | 583 | 269 | 583-601 | 299 | 299-312 | 1136 | 51 | 20 | 9 | 0 | matches |
-| Q20 | clickhouse | 878 | 355 | 878-1072 | 276 | 276-325 | 1355 | 59 | 72 | 12 | 28 | matches |
-| Q21 | iceblood | 184 | 0 | 184-184 | 46 | 46-62 | 193 | 50 | 16 | 8 | 0 | matches |
-| Q21 | duckdb | 687 | 360 | 687-688 | 352 | 352-365 | 1313 | 51 | 16 | 12 | 0 | matches |
-| Q21 | clickhouse | 938 | 474 | 938-946 | 319 | 319-350 | 1502 | 39 | 26 | 4 | 0 | matches |
-| Q22 | iceblood | 359 | 0 | 359-359 | 173 | 173-191 | 369 | 60 | 48 | 6 | 0 | matches |
-| Q22 | duckdb | 2725 | 270 | 2725-3068 | 2331 | 2331-2422 | 3246 | 64 | 48 | 9 | 0 | matches |
-| Q22 | clickhouse | 2827 | 355 | 2827-2945 | 2129 | 2129-2346 | 3294 | 35 | 58 | 3 | 0 | matches |
-| Q23 | iceblood | 1783 | 0 | 1783-1900 | 1275 | 1275-1412 | 1798 | 374 | 248 | 14 | 0 | matches |
-| Q23 | duckdb | 6434 | 536 | 6434-6816 | 5626 | 5626-5987 | 7271 | 316 | 245 | 26 | 0 | matches |
-| Q23 | clickhouse | 11235 | 695 | 11235-11557 | 5952 | 5952-6159 | 12079 | 186 | 720 | 21 | 0 | matches |
-| Q24 | iceblood | 609 | 0 | 609-621 | 111 | 111-242 | 620 | 249 | 201 | 14 | 0 | matches |
-| Q24 | duckdb | 1625 | 532 | 1625-1735 | 1106 | 1106-1123 | 2403 | 259 | 196 | 18 | 0 | matches |
-| Q24 | clickhouse | 2899 | 693 | 2899-2928 | 1084 | 1084-1156 | 3720 | 136 | 363 | 12 | 0 | matches |
-| Q25 | iceblood | 546 | 0 | 546-572 | 164 | 164-226 | 555 | 283 | 119 | 29 | 6 | matches |
-| Q25 | duckdb | 1417 | 538 | 1417-1419 | 727 | 727-734 | 2199 | 236 | 115 | 20 | 0 | matches |
-| Q25 | clickhouse | 2971 | 699 | 2971-2992 | 839 | 839-899 | 3785 | 130 | 454 | 8 | 0 | matches |
-| Q26 | iceblood | 303 | 0 | 303-320 | 84 | 84-124 | 313 | 111 | 84 | 24 | 0 | matches |
-| Q26 | duckdb | 883 | 449 | 883-902 | 489 | 489-504 | 1574 | 116 | 81 | 15 | 0 | matches |
-| Q26 | clickhouse | 1601 | 588 | 1601-1615 | 540 | 540-566 | 2317 | 95 | 262 | 5 | 0 | matches |
-| Q27 | iceblood | 667 | 0 | 667-680 | 146 | 146-288 | 679 | 311 | 278 | 20 | 0 | matches |
-| Q27 | duckdb | 1374 | 448 | 1374-1382 | 799 | 799-831 | 2086 | 347 | 267 | 15 | 0 | matches |
-| Q27 | clickhouse | 3630 | 584 | 3630-3991 | 2972 | 2972-2978 | 4337 | 151 | 771 | 7 | 0 | matches |
-| Q28 | iceblood | 722 | 0 | 722-739 | 441 | 441-589 | 734 | 108 | 163 | 1 | 0 | matches |
-| Q28 | duckdb | 2224 | 93 | 2224-2269 | 1939 | 1939-2278 | 2596 | 137 | 163 | 8 | 0 | matches |
-| Q28 | clickhouse | 3334 | 125 | 3334-3470 | 2703 | 2703-2757 | 3606 | 79 | 236 | 6 | 0 | matches |
-| Q29 | iceblood | 665 | 0 | 665-669 | 190 | 190-298 | 676 | 315 | 157 | 20 | 1 | matches |
-| Q29 | duckdb | 1718 | 537 | 1718-1734 | 909 | 909-948 | 2517 | 351 | 178 | 18 | 3 | matches |
-| Q29 | clickhouse | 2803 | 703 | 2803-2856 | 898 | 898-913 | 3642 | 134 | 433 | 8 | 0 | matches |
-| Q30 | iceblood | 282 | 0 | 282-293 | 87 | 87-104 | 292 | 59 | 23 | 9 | 0 | matches |
-| Q30 | duckdb | 849 | 361 | 849-867 | 479 | 479-503 | 1454 | 57 | 22 | 13 | 0 | matches |
-| Q30 | clickhouse | 1234 | 463 | 1234-1297 | 532 | 532-551 | 1786 | 45 | 35 | 8 | 1 | matches |
-| Q31 | iceblood | 527 | 0 | 527-582 | 202 | 202-326 | 538 | 236 | 133 | 6 | 0 | matches |
-| Q31 | duckdb | 1337 | 361 | 1337-1430 | 870 | 870-887 | 1948 | 199 | 133 | 14 | 0 | matches |
-| Q31 | clickhouse | 3202 | 468 | 3202-3276 | 1607 | 1607-1647 | 3785 | 140 | 361 | 18 | 0 | matches |
-| Q32 | iceblood | 169 | 0 | 169-173 | 24 | 24-30 | 180 | 70 | 24 | 16 | 6 | matches |
-| Q32 | duckdb | 587 | 270 | 587-609 | 315 | 315-320 | 1112 | 57 | 21 | 11 | 0 | matches |
-| Q32 | clickhouse | 970 | 353 | 970-976 | 282 | 282-291 | 1439 | 66 | 102 | 5 | 0 | matches |
-| Q33 | iceblood | 640 | 0 | 640-670 | 142 | 142-268 | 652 | 348 | 240 | 0 | 0 | matches |
-| Q33 | duckdb | 1557 | 535 | 1557-1609 | 1011 | 1011-1072 | 2382 | 320 | 238 | 27 | 0 | matches |
-| Q33 | clickhouse | 2198 | 695 | 2198-2419 | 1062 | 1062-1078 | 3023 | 178 | 513 | 24 | 29 | matches |
-| Q34 | iceblood | 273 | 0 | 273-308 | 90 | 90-148 | 285 | 198 | 50 | 10 | 0 | matches |
-| Q34 | duckdb | 1114 | 445 | 1114-1140 | 638 | 638-650 | 1789 | 233 | 51 | 15 | 0 | matches |
-| Q34 | clickhouse | 1514 | 576 | 1514-1567 | 447 | 447-455 | 2217 | 83 | 237 | 5 | 0 | matches |
-| Q35 | iceblood | 462 | 0 | 462-494 | 228 | 228-262 | 474 | 179 | 45 | 20 | 2 | matches |
-| Q35 | duckdb | 1462 | 619 | 1462-1471 | 929 | 929-976 | 2309 | 171 | 41 | 23 | 0 | matches |
-| Q35 | clickhouse | 2213 | 804 | 2213-2388 | 802 | 802-812 | 3126 | 126 | 230 | 9 | 0 | matches |
-| Q36 | iceblood | 603 | 0 | 603-679 | 164 | 164-309 | 613 | 255 | 256 | 23 | 0 | matches |
-| Q36 | duckdb | 1219 | 356 | 1219-1300 | 783 | 783-805 | 1838 | 310 | 248 | 12 | 0 | matches |
-| Q36 | clickhouse |  |  |  |  |  |  | 0 | 0 | 0 | 0 | failed: Code: 184. DB::Exception: Aggregate function sum(ss_net_profit) AS ss_net_profit is found inside another aggregate function in query. (ILLEGAL_AGGREGATION) |
-| Q37 | iceblood | 225 | 0 | 225-228 | 28 | 28-53 | 236 | 87 | 41 | 8 | 0 | matches |
-| Q37 | duckdb | 752 | 353 | 752-772 | 341 | 341-396 | 1342 | 83 | 41 | 12 | 0 | matches |
-| Q37 | clickhouse | 1020 | 460 | 1020-1020 | 299 | 299-325 | 1564 | 57 | 71 | 4 | 0 | matches |
-| Q38 | iceblood | 549 | 0 | 549-611 | 432 | 432-459 | 559 | 173 | 45 | 12 | 0 | matches |
-| Q38 | duckdb | 1623 | 444 | 1623-1689 | 1188 | 1188-1192 | 2345 | 157 | 41 | 19 | 0 | matches |
-| Q38 | clickhouse | 2215 | 576 | 2215-2295 | 1151 | 1151-1234 | 2906 | 112 | 242 | 9 | 0 | matches |
-| Q39 | iceblood | 395 | 0 | 395-449 | 234 | 234-252 | 418 | 45 | 13 | 8 | 0 | matches |
-| Q39 | duckdb | 1063 | 356 | 1063-1103 | 741 | 741-820 | 1697 | 48 | 12 | 12 | 0 | matches |
-| Q39 | clickhouse | 1209 | 466 | 1209-1291 | 671 | 671-734 | 1790 | 43 | 17 | 8 | 0 | matches |
-| Q40 | iceblood | 224 | 0 | 224-225 | 41 | 41-53 | 235 | 100 | 31 | 23 | 6 | matches |
-| Q40 | duckdb | 811 | 447 | 811-829 | 407 | 407-412 | 1488 | 81 | 26 | 15 | 0 | matches |
-| Q40 | clickhouse | 1311 | 582 | 1311-1328 | 253 | 253-271 | 1997 | 75 | 74 | 5 | 0 | matches |
-| Q41 | iceblood | 124 | 0 | 124-132 | 26 | 26-28 | 133 | 11 | 0 | 2 | 0 | matches |
-| Q41 | duckdb | 254 | 92 | 254-255 | 126 | 126-132 | 598 | 16 | 0 | 4 | 0 | matches |
-| Q41 | clickhouse | 217 | 122 | 217-217 | 95 | 95-96 | 430 | 11 | 2 | 2 | 0 | matches |
-| Q42 | iceblood | 445 | 0 | 445-498 | 94 | 94-168 | 457 | 180 | 163 | 0 | 0 | matches |
-| Q42 | duckdb | 814 | 272 | 814-859 | 468 | 468-474 | 1391 | 184 | 159 | 9 | 0 | matches |
-| Q42 | clickhouse | 1505 | 356 | 1505-1607 | 411 | 411-451 | 1988 | 93 | 242 | 3 | 0 | matches |
-| Q43 | iceblood | 288 | 0 | 288-297 | 106 | 106-153 | 302 | 126 | 68 | 5 | 0 | matches |
-| Q43 | duckdb | 793 | 272 | 793-829 | 483 | 483-543 | 1337 | 153 | 69 | 9 | 0 | matches |
-| Q43 | clickhouse | 1292 | 355 | 1292-1334 | 374 | 374-391 | 1762 | 120 | 170 | 3 | 0 | matches |
-| Q44 | iceblood | 482 | 0 | 482-497 | 149 | 149-198 | 491 | 175 | 174 | 24 | 0 | matches |
-| Q44 | duckdb | 1452 | 181 | 1452-1501 | 1179 | 1179-1236 | 1906 | 206 | 174 | 10 | 0 | matches |
-| Q44 | clickhouse | 1966 | 240 | 1966-1986 | 865 | 865-971 | 2325 | 117 | 302 | 6 | 0 | matches |
-| Q45 | iceblood | 246 | 0 | 246-250 | 66 | 66-86 | 257 | 87 | 41 | 9 | 0 | matches |
-| Q45 | duckdb | 1023 | 446 | 1023-1030 | 576 | 576-587 | 1734 | 89 | 40 | 16 | 0 | matches |
-| Q45 | clickhouse | 1124 | 577 | 1124-1152 | 288 | 288-301 | 1793 | 67 | 79 | 6 | 0 | matches |
-| Q46 | iceblood | 628 | 0 | 628-662 | 223 | 223-385 | 640 | 337 | 182 | 4 | 0 | matches |
-| Q46 | duckdb | 1774 | 533 | 1774-1794 | 1052 | 1052-1166 | 2589 | 305 | 183 | 19 | 0 | matches |
-| Q46 | clickhouse | 2366 | 702 | 2366-2923 | 756 | 756-897 | 3181 | 130 | 397 | 7 | 0 | matches |
-| Q47 | iceblood | 576 | 0 | 576-654 | 358 | 358-437 | 589 | 174 | 136 | 6 | 0 | matches |
-| Q47 | duckdb | 2003 | 360 | 2003-2120 | 1447 | 1447-1566 | 2626 | 194 | 137 | 12 | 0 | matches |
-| Q47 | clickhouse |  |  |  |  |  |  | 0 | 0 | 0 | 0 | failed: Code: 47. DB::Exception: Unknown expression or function identifier `d_year`. In scope WITH v1 AS (SELECT i_category, i_brand, s_store_name, s_company_name, d_year, d_moy, sum(ss_sales_price) AS sum_sales, avg(sum(ss_sales_price)) OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name, d_year) AS avg_monthly_sales, rank() OVER (PARTITION BY i_category, i_brand, s_store_name, s_company_name ORDER BY d_year ASC, d_moy ASC) AS rn FROM item, store_sales, date_dim, store WHERE (ss_item_sk = i_item_sk) AND (ss_sold_date_sk = d_date_sk) AND (ss_store_sk = s_store_sk) AND ((d_year = 1999) OR ((d_year = (1999 - 1)) AND (d_moy = 12)) OR ((d_year = (1999 + 1)) AND (d_moy = 1))) GROUP BY i_category, i_brand, s_store_name, s_company_name, d_year, d_moy), v2 AS (SELECT v1.i_category, v1.i_brand, v1.s_store_name, v1.s_company_name, v1.d_year, v1.d_moy, v1.avg_monthly_sales, v1.sum_sales, v1_lag.sum_sales AS psum, v1_lead.sum_sales AS nsum FROM v1, v1 AS v1_lag, v1 AS v1_lead WHERE (v1.i_category = v1_lag.i_category) AND (v1.i_category = v1_lead.i_category) AND (v1.i_brand = v1_lag.i_brand) AND (v1.i_brand = v1_lead.i_brand) AND (v1.s_store_name = v1_lag.s_store_name) AND (v1.s_store_name = v1_lead.s_store_name) AND (v1.s_company_name = v1_lag.s_company_name) AND (v1.s_company_name = v1_lead.s_company_name) AND (v1.rn = (v1_lag.rn + 1)) AND (v1.rn = (v1_lead.rn - 1))) SELECT * FROM v2 WHERE (d_year = 1999) AND (avg_monthly_sales > 0) AND (multiIf(avg_monthly_sales > 0, abs(sum_sales - avg_monthly_sales) / avg_monthly_sales, NULL) > 0.1) ORDER BY sum_sales - avg_monthly_sales ASC, 1 ASC, 2 ASC, 3 ASC, 4 ASC, 5 ASC, 6 ASC, 7 ASC, 8 ASC, 9 ASC, 10 ASC LIMIT 100. (UNKNOWN_IDENTIFIER) |
-| Q48 | iceblood | 688 | 0 | 688-702 | 178 | 178-230 | 699 | 275 | 212 | 11 | 0 | matches |
-| Q48 | duckdb | 1365 | 442 | 1365-1434 | 942 | 942-959 | 2043 | 263 | 213 | 15 | 0 | matches |
-| Q48 | clickhouse | 2930 | 583 | 2930-3028 | 1007 | 1007-1018 | 3656 | 97 | 517 | 5 | 0 | matches |
-| Q49 | iceblood | 906 | 0 | 906-911 | 165 | 165-352 | 917 | 448 | 385 | 0 | 2 | matches |
-| Q49 | duckdb | 1725 | 801 | 1725-1767 | 1219 | 1219-1274 | 2782 | 430 | 417 | 23 | 0 | matches |
-| Q49 | clickhouse |  |  |  |  |  |  | 0 | 0 | 0 | 0 | failed: Code: 47. DB::Exception: Unknown expression identifier `catalog.item`. Maybe you meant: ['CATALOG.item']. In scope SELECT 'catalog' AS channel, catalog.item, catalog.return_ratio, catalog.return_rank, catalog.currency_rank FROM (SELECT item, return_ratio, currency_ratio, rank() OVER (ORDER BY return_ratio ASC) AS return_rank, rank() OVER (ORDER BY currency_ratio ASC) AS currency_rank FROM (SELECT cs.cs_item_sk AS item, (CAST(sum(coalesce(cr.cr_return_quantity, 0)), 'decimal(15, 4)') / CAST(sum(coalesce(cs.cs_quantity, 0)), 'decimal(15, 4)')) AS return_ratio, (CAST(sum(coalesce(cr.cr_return_amount, 0)), 'decimal(15, 4)') / CAST(sum(coalesce(cs.cs_net_paid, 0)), 'decimal(15, 4)')) AS currency_ratio FROM catalog_sales AS cs LEFT JOIN catalog_returns AS cr ON ((cs.cs_order_number = cr.cr_order_number) AND (cs.cs_item_sk = cr.cr_item_sk)), date_dim WHERE (cr.cr_return_amount > 10000) AND (cs.cs_net_profit > 1) AND (cs.cs_net_paid > 0) AND (cs.cs_quantity > 0) AND (cs_sold_date_sk = d_date_sk) AND (d_year = 2001) AND (d_moy = 12) GROUP BY cs.cs_item_sk) AS in_cat) AS CATALOG WHERE ((catalog.return_rank <= 10) OR (catalog.currency_rank <= 10)). (UNKNOWN_IDENTIFIER) |
-| Q50 | iceblood | 502 | 0 | 502-524 | 128 | 128-188 | 513 | 193 | 128 | 8 | 0 | matches |
-| Q50 | duckdb | 1254 | 360 | 1254-1353 | 848 | 848-887 | 1857 | 209 | 129 | 13 | 0 | matches |
-| Q50 | clickhouse | 1685 | 468 | 1685-1695 | 443 | 443-458 | 2269 | 81 | 270 | 5 | 0 | matches |
-| Q51 | iceblood | 1284 | 0 | 1284-1389 | 909 | 909-1006 | 1295 | 157 | 167 | 5 | 0 | matches |
-| Q51 | duckdb | 3111 | 356 | 3111-3464 | 3108 | 3108-3209 | 3725 | 189 | 165 | 10 | 0 | matches |
-| Q51 | clickhouse | 3636 | 465 | 3636-3689 | 2386 | 2386-2398 | 4234 | 116 | 281 | 4 | 0 | matches |
-| Q52 | iceblood | 424 | 0 | 424-440 | 79 | 79-147 | 437 | 179 | 159 | 12 | 1 | matches |
-| Q52 | duckdb | 769 | 268 | 769-790 | 421 | 421-462 | 1304 | 184 | 159 | 9 | 0 | matches |
-| Q52 | clickhouse | 1445 | 350 | 1445-1523 | 376 | 376-401 | 1909 | 93 | 242 | 3 | 0 | matches |
-| Q53 | iceblood | 438 | 0 | 438-456 | 108 | 108-127 | 449 | 193 | 137 | 8 | 0 | matches |
-| Q53 | duckdb | 952 | 359 | 952-953 | 597 | 597-601 | 1575 | 195 | 137 | 12 | 0 | matches |
-| Q53 | clickhouse | 1658 | 464 | 1658-1685 | 487 | 487-515 | 2226 | 102 | 278 | 4 | 0 | matches |
-| Q54 | iceblood | 352 | 0 | 352-400 | 87 | 87-122 | 362 | 226 | 78 | 15 | 0 | matches |
-| Q54 | duckdb | 1485 | 708 | 1485-1545 | 849 | 849-891 | 2454 | 250 | 140 | 27 | 0 | matches |
-| Q54 | clickhouse | 2592 | 923 | 2592-2765 | 799 | 799-831 | 3638 | 180 | 397 | 14 | 8 | matches |
-| Q55 | iceblood | 432 | 0 | 432-444 | 95 | 95-167 | 444 | 173 | 159 | 8 | 1 | matches |
-| Q55 | duckdb | 796 | 270 | 796-807 | 462 | 462-487 | 1348 | 184 | 159 | 9 | 0 | matches |
-| Q55 | clickhouse | 1491 | 352 | 1491-1546 | 438 | 438-463 | 1969 | 93 | 242 | 3 | 0 | matches |
-| Q56 | iceblood | 622 | 0 | 622-685 | 140 | 140-254 | 637 | 318 | 244 | 32 | 3 | matches |
-| Q56 | duckdb | 1597 | 535 | 1597-1601 | 997 | 997-1067 | 2412 | 324 | 241 | 27 | 0 | matches |
-| Q56 | clickhouse | 2406 | 696 | 2406-2463 | 1091 | 1091-1152 | 3259 | 166 | 456 | 19 | 14 | matches |
-| Q57 | iceblood | 313 | 0 | 313-322 | 161 | 161-175 | 324 | 99 | 26 | 15 | 2 | matches |
-| Q57 | duckdb | 1253 | 359 | 1253-1351 | 880 | 880-902 | 1867 | 79 | 29 | 12 | 0 | matches |
-| Q57 | clickhouse |  |  |  |  |  |  | 0 | 0 | 0 | 0 | failed: Code: 47. DB::Exception: Unknown expression or function identifier `d_year`. In scope WITH v1 AS (SELECT i_category, i_brand, cc_name, d_year, d_moy, sum(cs_sales_price) AS sum_sales, avg(sum(cs_sales_price)) OVER (PARTITION BY i_category, i_brand, cc_name, d_year) AS avg_monthly_sales, rank() OVER (PARTITION BY i_category, i_brand, cc_name ORDER BY d_year ASC, d_moy ASC) AS rn FROM item, catalog_sales, date_dim, call_center WHERE (cs_item_sk = i_item_sk) AND (cs_sold_date_sk = d_date_sk) AND (cc_call_center_sk = cs_call_center_sk) AND ((d_year = 1999) OR ((d_year = (1999 - 1)) AND (d_moy = 12)) OR ((d_year = (1999 + 1)) AND (d_moy = 1))) GROUP BY i_category, i_brand, cc_name, d_year, d_moy), v2 AS (SELECT v1.i_category, v1.i_brand, v1.cc_name, v1.d_year, v1.d_moy, v1.avg_monthly_sales, v1.sum_sales, v1_lag.sum_sales AS psum, v1_lead.sum_sales AS nsum FROM v1, v1 AS v1_lag, v1 AS v1_lead WHERE (v1.i_category = v1_lag.i_category) AND (v1.i_category = v1_lead.i_category) AND (v1.i_brand = v1_lag.i_brand) AND (v1.i_brand = v1_lead.i_brand) AND (v1.cc_name = v1_lag.cc_name) AND (v1.cc_name = v1_lead.cc_name) AND (v1.rn = (v1_lag.rn + 1)) AND (v1.rn = (v1_lead.rn - 1))) SELECT * FROM v2 WHERE (d_year = 1999) AND (avg_monthly_sales > 0) AND (multiIf(avg_monthly_sales > 0, abs(sum_sales - avg_monthly_sales) / avg_monthly_sales, NULL) > 0.1) ORDER BY sum_sales - avg_monthly_sales ASC NULLS FIRST, 1 ASC, 2 ASC, 3 ASC, 4 ASC, 5 ASC, 6 ASC, 7 ASC, 8 ASC, 9 ASC LIMIT 100. (UNKNOWN_IDENTIFIER) |
-| Q58 | iceblood | 563 | 0 | 563-597 | 168 | 168-296 | 575 | 242 | 217 | 23 | 0 | matches |
-| Q58 | duckdb | 1565 | 446 | 1565-1567 | 949 | 949-999 | 2260 | 269 | 219 | 25 | 0 | matches |
-| Q58 | clickhouse | 2465 | 582 | 2465-2514 | 932 | 932-945 | 3152 | 164 | 370 | 20 | 16 | row 1 column 3 is 105, not 105.74994999121058 |
-| Q59 | iceblood | 532 | 0 | 532-594 | 378 | 378-447 | 543 | 124 | 68 | 6 | 0 | matches |
-| Q59 | duckdb | 1078 | 268 | 1078-1100 | 812 | 812-829 | 1593 | 127 | 69 | 12 | 0 | matches |
-| Q59 | clickhouse | 1980 | 351 | 1980-2135 | 1174 | 1174-1185 | 2432 | 125 | 170 | 8 | 0 | row 1 column 4 is 0.82, not 0.8297201463409137 |
-| Q60 | iceblood | 675 | 0 | 675-685 | 177 | 177-266 | 687 | 313 | 236 | 34 | 6 | matches |
-| Q60 | duckdb | 1582 | 534 | 1582-1596 | 1034 | 1034-1053 | 2382 | 321 | 238 | 27 | 0 | matches |
-| Q60 | clickhouse | 2510 | 694 | 2510-2684 | 1152 | 1152-1192 | 3324 | 177 | 512 | 23 | 27 | matches |
-| Q61 | iceblood | 801 | 0 | 801-808 | 255 | 255-260 | 814 | 272 | 222 | 12 | 0 | matches |
-| Q61 | duckdb | 1990 | 617 | 1990-2035 | 1359 | 1359-1437 | 2879 | 321 | 215 | 27 | 0 | matches |
-| Q61 | clickhouse | 3213 | 803 | 3213-3268 | 1487 | 1487-1562 | 4137 | 166 | 340 | 13 | 0 | matches |
-| Q62 | iceblood | 204 | 0 | 204-204 | 68 | 68-76 | 213 | 71 | 25 | 10 | 0 | matches |
-| Q62 | duckdb | 815 | 447 | 815-821 | 462 | 462-501 | 1527 | 76 | 25 | 15 | 0 | matches |
-| Q62 | clickhouse | 864 | 579 | 864-871 | 330 | 330-337 | 1545 | 62 | 48 | 5 | 0 | matches |
-| Q63 | iceblood | 426 | 0 | 426-427 | 115 | 115-136 | 439 | 187 | 137 | 9 | 0 | matches |
-| Q63 | duckdb | 958 | 360 | 958-998 | 614 | 614-637 | 1568 | 196 | 137 | 12 | 0 | matches |
-| Q63 | clickhouse | 1718 | 467 | 1718-1773 | 453 | 453-464 | 2310 | 102 | 278 | 4 | 0 | matches |
-| Q64 | iceblood | 1162 | 0 | 1162-1195 | 300 | 300-490 | 1181 | 567 | 435 | 56 | 1 | matches |
-| Q64 | duckdb | 3360 | 1158 | 3360-3401 | 2328 | 2328-2389 | 4820 | 445 | 427 | 45 | 0 | matches |
-| Q64 | clickhouse | 6966 | 1500 | 6966-6979 | 3217 | 3217-3314 | 8640 | 259 | 620 | 38 | 0 | matches |
-| Q65 | iceblood | 1034 | 0 | 1034-1127 | 648 | 648-737 | 1048 | 167 | 140 | 7 | 0 | matches |
-| Q65 | duckdb | 1868 | 357 | 1868-2071 | 1707 | 1707-1739 | 2489 | 197 | 140 | 14 | 0 | matches |
-| Q65 | clickhouse | 2610 | 469 | 2610-2761 | 1489 | 1489-1616 | 3204 | 104 | 278 | 6 | 0 | matches |
-| Q66 | iceblood | 399 | 0 | 399-442 | 112 | 112-166 | 410 | 145 | 105 | 13 | 1 | matches |
-| Q66 | duckdb | 1167 | 536 | 1167-1267 | 781 | 781-784 | 1972 | 169 | 102 | 22 | 0 | matches |
-| Q66 | clickhouse |  |  |  |  |  |  | 0 | 0 | 0 | 0 | failed: Code: 184. DB::Exception: Aggregate function sum(jan_sales) AS jan_sales is found inside another aggregate function in query. (ILLEGAL_AGGREGATION) |
-| Q67 | iceblood | 990 | 0 | 990-1045 | 823 | 823-847 | 1004 | 202 | 162 | 7 | 0 | matches |
-| Q67 | duckdb | 6758 | 358 | 6758-6771 | 6225 | 6225-6700 | 7456 | 225 | 163 | 12 | 0 | matches |
-| Q67 | clickhouse | 14265 | 467 | 14265-14735 | 13313 | 13313-13801 | 15008 | 73 | 426 | 4 | 0 | matches |
-| Q68 | iceblood | 749 | 0 | 749-759 | 193 | 193-421 | 761 | 345 | 291 | 12 | 6 | matches |
-| Q68 | duckdb | 1700 | 535 | 1700-1716 | 1064 | 1064-1097 | 2504 | 362 | 292 | 19 | 0 | matches |
-| Q68 | clickhouse | 2874 | 690 | 2874-2876 | 715 | 715-740 | 3722 | 122 | 585 | 7 | 0 | matches |
-| Q69 | iceblood | 359 | 0 | 359-367 | 102 | 102-157 | 373 | 179 | 45 | 19 | 2 | matches |
-| Q69 | duckdb | 1515 | 623 | 1515-1526 | 835 | 835-881 | 2414 | 172 | 42 | 23 | 0 | matches |
-| Q69 | clickhouse | 2277 | 809 | 2277-2400 | 712 | 712-769 | 3217 | 130 | 235 | 9 | 0 | matches |
-| Q70 | iceblood | 484 | 0 | 484-515 | 219 | 219-261 | 495 | 124 | 98 | 6 | 0 | matches |
-| Q70 | duckdb | 1069 | 269 | 1069-1161 | 785 | 785-910 | 1606 | 156 | 98 | 12 | 0 | matches |
-| Q70 | clickhouse | 1840 | 354 | 1840-1913 | 858 | 858-957 | 2299 | 102 | 176 | 6 | 0 | matches |
-| Q71 | iceblood | 618 | 0 | 618-670 | 123 | 123-258 | 637 | 293 | 246 | 31 | 2 | matches |
-| Q71 | duckdb | 1496 | 537 | 1496-1586 | 906 | 906-920 | 2298 | 245 | 235 | 20 | 0 | matches |
-| Q71 | clickhouse | 1812 | 694 | 1812-1845 | 656 | 656-701 | 2626 | 173 | 410 | 9 | 4 | matches |
-| Q72 | iceblood | 680 | 0 | 680-708 | 345 | 345-391 | 691 | 251 | 108 | 30 | 3 | matches |
-| Q72 | duckdb | 2490 | 801 | 2490-2501 | 1757 | 1757-1874 | 3544 | 216 | 154 | 29 | 0 | matches |
-| Q72 | clickhouse | 38974 | 1041 | 38974-49644 | 40729 | 40729-50069 | 40164 | 127 | 222 | 11 | 0 | matches |
-| Q73 | iceblood | 283 | 0 | 283-299 | 78 | 78-151 | 294 | 200 | 50 | 9 | 0 | matches |
-| Q73 | duckdb | 1103 | 446 | 1103-1136 | 601 | 601-692 | 1828 | 233 | 51 | 15 | 0 | matches |
-| Q73 | clickhouse | 1527 | 585 | 1527-1540 | 488 | 488-525 | 2241 | 83 | 237 | 5 | 0 | matches |
-| Q74 | iceblood | 666 | 0 | 666-692 | 297 | 297-436 | 680 | 218 | 135 | 6 | 0 | matches |
-| Q74 | duckdb | 1956 | 360 | 1956-1990 | 1648 | 1648-1703 | 2584 | 199 | 135 | 14 | 0 | matches |
-| Q74 | clickhouse | 3774 | 469 | 3774-3806 | 1940 | 1940-2123 | 4362 | 141 | 335 | 24 | 0 | matches |
-| Q75 | iceblood | 1360 | 0 | 1360-1400 | 577 | 577-766 | 1373 | 468 | 325 | 29 | 1 | matches |
-| Q75 | duckdb | 2906 | 731 | 2906-2970 | 1952 | 1952-2014 | 3944 | 374 | 315 | 28 | 0 | matches |
-| Q75 | clickhouse |  |  |  |  |  |  | 0 | 0 | 0 | 0 | failed: Code: 43. DB::Exception: Illegal type Variant(Decimal(9, 2), Float64) of argument for aggregate function SUM: the alternatives of the Variant don't have a common supertype that can be inside Nullable. If it is the inferred common type of if/multiIf/coalesce/ifNull/array/map over numeric arguments, enable setting 'allow_lossy_numeric_supertype' to use a numeric supertype instead. (ILLEGAL_TYPE_OF_ARGUMENT) |
-| Q76 | iceblood | 801 | 0 | 801-850 | 237 | 237-442 | 814 | 411 | 284 | 0 | 1 | matches |
-| Q76 | duckdb | 1754 | 535 | 1754-1763 | 1035 | 1035-1098 | 2617 | 369 | 284 | 19 | 0 | matches |
-| Q76 | clickhouse | 2114 | 700 | 2114-2172 | 840 | 840-842 | 2958 | 186 | 564 | 9 | 0 | matches |
-| Q77 | iceblood | 663 | 0 | 663-728 | 171 | 171-363 | 675 | 335 | 276 | 23 | 0 | matches |
-| Q77 | duckdb | 2165 | 804 | 2165-2295 | 1311 | 1311-1330 | 3285 | 392 | 308 | 34 | 0 | matches |
-| Q77 | clickhouse | 2826 | 1049 | 2826-2955 | 868 | 868-986 | 4026 | 272 | 550 | 16 | 0 | matches |
-| Q78 | iceblood | 2301 | 0 | 2301-2356 | 1680 | 1680-1838 | 2319 | 453 | 362 | 0 | 2 | matches |
-| Q78 | duckdb | 3617 | 627 | 3617-3721 | 2666 | 2666-3105 | 4569 | 369 | 372 | 23 | 0 | matches |
-| Q78 | clickhouse | 6723 | 810 | 6723-6789 | 3267 | 3267-3487 | 7723 | 157 | 724 | 9 | 0 | row 14 column 4 is 2.12, not 2.13 |
-| Q79 | iceblood | 599 | 0 | 599-610 | 208 | 208-413 | 610 | 314 | 182 | 8 | 0 | matches |
-| Q79 | duckdb | 1407 | 443 | 1407-1420 | 950 | 950-1015 | 2138 | 262 | 180 | 15 | 0 | matches |
-| Q79 | clickhouse | 2061 | 574 | 2061-2091 | 652 | 652-709 | 2792 | 120 | 388 | 5 | 0 | matches |
-| Q80 | iceblood | 1175 | 0 | 1175-1255 | 290 | 290-496 | 1193 | 631 | 493 | 0 | 8 | matches |
-| Q80 | duckdb | 2657 | 1063 | 2657-2681 | 1786 | 1786-1787 | 4023 | 516 | 475 | 42 | 0 | matches |
-| Q80 | clickhouse | 3846 | 1387 | 3846-3878 | 1326 | 1326-1367 | 5423 | 269 | 811 | 18 | 2 | matches |
-| Q81 | iceblood | 234 | 0 | 234-272 | 82 | 82-119 | 245 | 51 | 17 | 12 | 2 | matches |
-| Q81 | duckdb | 854 | 357 | 854-882 | 508 | 508-567 | 1488 | 58 | 22 | 13 | 0 | matches |
-| Q81 | clickhouse | 1313 | 467 | 1313-1419 | 577 | 577-614 | 1892 | 49 | 38 | 8 | 0 | matches |
-| Q82 | iceblood | 328 | 0 | 328-349 | 43 | 43-82 | 339 | 111 | 90 | 7 | 0 | matches |
-| Q82 | duckdb | 849 | 357 | 849-884 | 406 | 406-406 | 1481 | 127 | 91 | 12 | 0 | matches |
-| Q82 | clickhouse | 1386 | 467 | 1386-1419 | 413 | 413-417 | 1950 | 75 | 135 | 4 | 0 | matches |
-| Q83 | iceblood | 182 | 0 | 182-188 | 48 | 48-59 | 194 | 67 | 26 | 9 | 0 | matches |
-| Q83 | duckdb | 1036 | 446 | 1036-1062 | 671 | 671-673 | 1743 | 90 | 25 | 25 | 0 | matches |
-| Q83 | clickhouse | 1387 | 583 | 1387-1432 | 523 | 523-566 | 2087 | 70 | 53 | 15 | 0 | matches |
-| Q84 | iceblood | 223 | 0 | 223-234 | 38 | 38-76 | 235 | 69 | 19 | 12 | 0 | matches |
-| Q84 | duckdb | 1035 | 535 | 1035-1063 | 554 | 554-570 | 1850 | 74 | 18 | 18 | 0 | matches |
-| Q84 | clickhouse | 1099 | 695 | 1099-1175 | 277 | 277-316 | 1914 | 62 | 29 | 6 | 0 | matches |
-| Q85 | iceblood | 405 | 0 | 405-411 | 113 | 113-167 | 416 | 145 | 87 | 12 | 1 | matches |
-| Q85 | duckdb | 1339 | 623 | 1339-1352 | 829 | 829-870 | 2241 | 146 | 87 | 22 | 0 | matches |
-| Q85 | clickhouse | 2454 | 807 | 2454-2523 | 732 | 732-753 | 3377 | 91 | 205 | 8 | 0 | matches |
-| Q86 | iceblood | 224 | 0 | 224-235 | 42 | 42-74 | 238 | 66 | 41 | 4 | 0 | matches |
-| Q86 | duckdb | 653 | 270 | 653-668 | 348 | 348-363 | 1189 | 71 | 41 | 9 | 0 | matches |
-| Q86 | clickhouse | 782 | 357 | 782-876 | 243 | 243-298 | 1233 | 46 | 79 | 3 | 0 | matches |
-| Q87 | iceblood | 655 | 0 | 655-680 | 440 | 440-448 | 668 | 164 | 42 | 17 | 1 | matches |
-| Q87 | duckdb | 1789 | 448 | 1789-1799 | 1367 | 1367-1371 | 2508 | 157 | 41 | 19 | 0 | matches |
-| Q87 | clickhouse | 2310 | 584 | 2310-2492 | 1238 | 1238-1316 | 3028 | 112 | 242 | 9 | 0 | matches |
-| Q88 | iceblood | 230 | 0 | 230-240 | 79 | 79-106 | 250 | 139 | 25 | 8 | 0 | matches |
-| Q88 | duckdb | 2715 | 356 | 2715-2727 | 2314 | 2314-2391 | 3320 | 191 | 25 | 40 | 0 | matches |
-| Q88 | clickhouse | 3234 | 463 | 3234-3364 | 2479 | 2479-2596 | 3816 | 100 | 180 | 32 | 0 | matches |
-| Q89 | iceblood | 408 | 0 | 408-478 | 119 | 119-129 | 424 | 188 | 136 | 11 | 0 | matches |
-| Q89 | duckdb | 985 | 356 | 985-991 | 564 | 564-572 | 1613 | 195 | 137 | 12 | 0 | matches |
-| Q89 | clickhouse | 1801 | 464 | 1801-1802 | 602 | 602-651 | 2376 | 102 | 278 | 4 | 0 | matches |
-| Q90 | iceblood | 134 | 0 | 134-136 | 23 | 23-29 | 142 | 58 | 12 | 8 | 0 | matches |
-| Q90 | duckdb | 748 | 355 | 748-769 | 457 | 457-463 | 1326 | 78 | 12 | 16 | 0 | matches |
-| Q90 | clickhouse | 776 | 459 | 776-782 | 327 | 327-328 | 1325 | 57 | 39 | 8 | 0 | matches |
-| Q91 | iceblood | 197 | 0 | 197-209 | 30 | 30-74 | 206 | 73 | 18 | 16 | 0 | matches |
-| Q91 | duckdb | 1094 | 621 | 1094-1120 | 562 | 562-569 | 1960 | 84 | 16 | 21 | 0 | matches |
-| Q91 | clickhouse | 1179 | 806 | 1179-1201 | 328 | 328-351 | 2110 | 72 | 32 | 7 | 0 | matches |
-| Q92 | iceblood | 199 | 0 | 199-210 | 26 | 26-46 | 208 | 65 | 41 | 5 | 0 | matches |
-| Q92 | duckdb | 703 | 271 | 703-720 | 371 | 371-399 | 1212 | 96 | 74 | 4 | 0 | matches |
-| Q92 | clickhouse | 875 | 352 | 875-912 | 312 | 312-313 | 1337 | 48 | 79 | 5 | 0 | matches |
-| Q93 | iceblood | 482 | 0 | 482-545 | 117 | 117-186 | 497 | 187 | 190 | 6 | 0 | matches |
-| Q93 | duckdb | 1090 | 269 | 1090-1190 | 639 | 639-692 | 1644 | 165 | 190 | 9 | 0 | matches |
-| Q93 | clickhouse | 2026 | 350 | 2026-2036 | 520 | 520-557 | 2503 | 71 | 424 | 3 | 0 | matches |
-| Q94 | iceblood | 287 | 0 | 287-301 | 47 | 47-91 | 298 | 126 | 69 | 0 | 1 | matches |
-| Q94 | duckdb | 981 | 447 | 981-1003 | 543 | 543-563 | 1665 | 132 | 68 | 16 | 0 | matches |
-| Q94 | clickhouse | 1237 | 581 | 1237-1293 | 360 | 360-369 | 1928 | 76 | 136 | 6 | 0 | matches |
-| Q95 | iceblood | 342 | 0 | 342-353 | 76 | 76-134 | 354 | 125 | 69 | 7 | 0 | matches |
-| Q95 | duckdb | 2119 | 450 | 2119-2197 | 1726 | 1726-1732 | 2842 | 133 | 68 | 17 | 0 | matches |
-| Q95 | clickhouse | 4040 | 581 | 4040-4054 | 2661 | 2661-2777 | 4762 | 86 | 133 | 9 | 0 | matches |
-| Q96 | iceblood | 194 | 0 | 194-199 | 44 | 44-70 | 203 | 139 | 25 | 7 | 0 | matches |
-| Q96 | duckdb | 806 | 360 | 806-815 | 418 | 418-440 | 1416 | 163 | 25 | 12 | 0 | matches |
-| Q96 | clickhouse | 1117 | 470 | 1117-1196 | 309 | 309-325 | 1710 | 72 | 180 | 4 | 0 | matches |
-| Q97 | iceblood | 719 | 0 | 719-783 | 505 | 505-561 | 731 | 142 | 111 | 19 | 5 | matches |
-| Q97 | duckdb | 1346 | 269 | 1346-1376 | 935 | 935-1102 | 1889 | 156 | 115 | 10 | 0 | matches |
-| Q97 | clickhouse | 2124 | 354 | 2124-2131 | 1278 | 1278-1362 | 2599 | 89 | 224 | 4 | 0 | matches |
-| Q98 | iceblood | 513 | 0 | 513-531 | 147 | 147-265 | 577 | 190 | 162 | 0 | 1 | matches |
-| Q98 | duckdb | 948 | 269 | 948-950 | 568 | 568-603 | 1518 | 185 | 162 | 9 | 0 | matches |
-| Q98 | clickhouse | 1451 | 353 | 1451-1649 | 377 | 377-421 | 1975 | 93 | 242 | 3 | 0 | matches |
-| Q99 | iceblood | 204 | 0 | 204-226 | 97 | 97-98 | 213 | 85 | 20 | 19 | 3 | matches |
-| Q99 | duckdb | 843 | 448 | 843-853 | 495 | 495-554 | 1555 | 84 | 18 | 15 | 0 | matches |
-| Q99 | clickhouse | 994 | 584 | 994-1087 | 416 | 416-453 | 1706 | 68 | 72 | 5 | 1 | matches |
+| Query | Engine | Cold ms | With opening ms | Warm ms | Received MB |
+|---|---|---:|---:|---:|---:|
+| Q1 | iceblood 0.1.2 | 519 |  | 77 | 24 |
+| Q1 | iceblood 0.1.2, no data cache | 673 |  | 420 | 24 |
+| Q1 | DataFusion 56.0.0, Parquet files | 589 | 1,138 | 659 | 46 |
+| Q1 | DuckDB 2.0.1, Parquet files | 593 | 1,144 | 325 | 24 |
+| Q1 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,477 | 2,045 | 1,489 | 46 |
+| Q1 | Polars 2.2.0 | 1,643 | 1,862 | 1,109 | 24 |
+| Q1 | ClickHouse 26.12.7.8 | 1,769 | 3,214 | 493 | 45 |
+| Q1 | DuckDB 2.0.1 | 1,834 | 2,866 | 826 | 24 |
+| Q2 | iceblood 0.1.2 | 576 |  | 78 | 69 |
+| Q2 | iceblood 0.1.2, no data cache | 861 |  | 443 | 68 |
+| Q2 | DataFusion 56.0.0, Parquet files | 965 | 1,496 | 981 | 135 |
+| Q2 | DuckDB 2.0.1, Parquet files | 812 | 1,319 | 387 | 69 |
+| Q2 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,510 | 1,973 | 1,344 | 89 |
+| Q2 | Polars 2.2.0 | 1,813 | 2,030 | 1,258 | 69 |
+| Q2 | ClickHouse 26.12.7.8 | 1,426 | 2,372 | 565 | 138 |
+| Q2 | DuckDB 2.0.1 | 1,661 | 2,416 | 751 | 69 |
+| Q3 | iceblood 0.1.2 | 793 |  | 70 | 162 |
+| Q3 | iceblood 0.1.2, no data cache | 927 |  | 616 | 163 |
+| Q3 | DataFusion 56.0.0, Parquet files | 625 | 1,100 | 765 | 173 |
+| Q3 | DuckDB 2.0.1, Parquet files | 954 | 1,379 | 233 | 162 |
+| Q3 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,358 | 1,856 | 1,271 | 162 |
+| Q3 | Polars 2.2.0 | 1,487 | 1,706 | 684 | 173 |
+| Q3 | ClickHouse 26.12.7.8 | 1,497 | 2,401 | 235 | 251 |
+| Q3 | DuckDB 2.0.1 | 1,744 | 2,511 | 593 | 163 |
+| Q4 | iceblood 0.1.2 | 1,188 |  | 152 | 553 |
+| Q4 | iceblood 0.1.2, no data cache | 1,288 |  | 833 | 617 |
+| Q4 | DataFusion 56.0.0, Parquet files | 4,347 | 5,100 | 4,433 | 1,247 |
+| Q4 | DuckDB 2.0.1, Parquet files | 1,657 | 2,300 | 902 | 603 |
+| Q4 | DataFusion 56.0.0, Parquet files, filter pushdown | 7,125 | 7,889 | 6,928 | 1,084 |
+| Q4 | Polars 2.2.0 | 3,086 | 3,301 | 2,413 | 627 |
+| Q4 | ClickHouse 26.12.7.8 | 7,171 | 8,789 | 4,048 | 875 |
+| Q4 | DuckDB 2.0.1 | 3,008 | 4,225 | 1,748 | 603 |
+| Q5 | iceblood 0.1.2 | 1,330 |  | 127 | 404 |
+| Q5 | iceblood 0.1.2, no data cache | 1,408 |  | 781 | 407 |
+| Q5 | DataFusion 56.0.0, Parquet files | 1,015 | 2,530 | 650 | 410 |
+| Q5 | DuckDB 2.0.1, Parquet files | 1,493 | 2,798 | 886 | 405 |
+| Q5 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,175 | 2,573 | 1,059 | 302 |
+| Q5 | Polars 2.2.0 | 2,495 | 2,714 | 1,572 | 412 |
+| Q5 | ClickHouse 26.12.7.8 | 2,745 | 5,993 | 1,142 | 717 |
+| Q5 | DuckDB 2.0.1 | 4,084 | 6,678 | 2,108 | 405 |
+| Q6 | iceblood 0.1.2 | 645 |  | 73 | 101 |
+| Q6 | iceblood 0.1.2, no data cache | 1,119 |  | 874 | 99 |
+| Q6 | DataFusion 56.0.0, Parquet files | 944 | 1,715 | 872 | 111 |
+| Q6 | DuckDB 2.0.1, Parquet files | 1,256 | 1,916 | 523 | 99 |
+| Q6 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,658 | 2,498 | 1,686 | 99 |
+| Q6 | Polars 2.2.0 | 1,817 | 2,034 | 518 | 110 |
+| Q6 | ClickHouse 26.12.7.8 | 2,278 | 3,845 | 514 | 165 |
+| Q6 | DuckDB 2.0.1 | 2,582 | 3,950 | 1,184 | 99 |
+| Q7 | iceblood 0.1.2 | 950 |  | 75 | 300 |
+| Q7 | iceblood 0.1.2, no data cache | 1,127 |  | 741 | 299 |
+| Q7 | DataFusion 56.0.0, Parquet files | 1,014 | 1,775 | 793 | 368 |
+| Q7 | DuckDB 2.0.1, Parquet files | 1,079 | 1,770 | 413 | 301 |
+| Q7 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,783 | 2,512 | 1,740 | 303 |
+| Q7 | Polars 2.2.0 | 1,983 | 2,204 | 991 | 367 |
+| Q7 | ClickHouse 26.12.7.8 | 2,209 | 3,861 | 442 | 494 |
+| Q7 | DuckDB 2.0.1 | 2,462 | 3,718 | 1,016 | 301 |
+| Q8 | iceblood 0.1.2 | 845 |  | 74 | 105 |
+| Q8 | iceblood 0.1.2, no data cache | 918 |  | 684 | 103 |
+| Q8 | DataFusion 56.0.0, Parquet files | 889 | 1,621 | 775 | 103 |
+| Q8 | DuckDB 2.0.1, Parquet files | 1,184 | 1,841 | 434 | 103 |
+| Q8 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,741 | 2,460 | 1,789 | 103 |
+| Q8 | Polars 2.2.0 | 1,399 | 1,617 | 577 | 103 |
+| Q8 | ClickHouse 26.12.7.8 | 2,199 | 3,793 | 433 | 211 |
+| Q8 | DuckDB 2.0.1 | 2,607 | 3,878 | 1,065 | 103 |
+| Q9 | iceblood 0.1.2 | 592 |  | 65 | 141 |
+| Q9 | iceblood 0.1.2, no data cache | 608 |  | 361 | 140 |
+| Q9 | DataFusion 56.0.0, Parquet files | 976 | 1,303 | 862 | 956 |
+| Q9 | DuckDB 2.0.1, Parquet files | 1,659 | 1,980 | 1,281 | 141 |
+| Q9 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,048 | 1,417 | 733 | 954 |
+| Q9 | Polars 2.2.0 | 2,253 | 2,471 | 1,751 | 741 |
+| Q9 | ClickHouse 26.12.7.8 | 2,974 | 3,639 | 1,417 | 270 |
+| Q9 | DuckDB 2.0.1 | 2,343 | 2,983 | 1,560 | 141 |
+| Q10 | iceblood 0.1.2 | 763 |  | 71 | 55 |
+| Q10 | iceblood 0.1.2, no data cache | 1,228 |  | 856 | 53 |
+| Q10 | DataFusion 56.0.0, Parquet files | 834 | 1,890 | 762 | 54 |
+| Q10 | DuckDB 2.0.1, Parquet files | 1,601 | 2,496 | 640 | 52 |
+| Q10 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,632 | 2,644 | 1,650 | 45 |
+| Q10 | Polars 2.2.0 | 1,813 | 2,027 | 1,022 | 55 |
+| Q10 | ClickHouse 26.12.7.8 | 3,237 | 5,586 | 657 | 312 |
+| Q10 | DuckDB 2.0.1 | 3,583 | 5,377 | 1,530 | 52 |
+| Q11 | iceblood 0.1.2 | 834 |  | 108 | 205 |
+| Q11 | iceblood 0.1.2, no data cache | 1,092 |  | 623 | 203 |
+| Q11 | DataFusion 56.0.0, Parquet files | 2,552 | 3,201 | 2,652 | 432 |
+| Q11 | DuckDB 2.0.1, Parquet files | 1,140 | 1,735 | 797 | 206 |
+| Q11 | DataFusion 56.0.0, Parquet files, filter pushdown | 4,368 | 5,056 | 4,280 | 430 |
+| Q11 | Polars 2.2.0 | 2,105 | 2,320 | 1,624 | 219 |
+| Q11 | ClickHouse 26.12.7.8 | 4,224 | 5,614 | 1,873 | 478 |
+| Q11 | DuckDB 2.0.1 | 2,387 | 3,361 | 1,322 | 206 |
+| Q12 | iceblood 0.1.2 | 569 |  | 70 | 46 |
+| Q12 | iceblood 0.1.2, no data cache | 718 |  | 555 | 45 |
+| Q12 | DataFusion 56.0.0, Parquet files | 492 | 953 | 415 | 46 |
+| Q12 | DuckDB 2.0.1, Parquet files | 582 | 974 | 223 | 46 |
+| Q12 | DataFusion 56.0.0, Parquet files, filter pushdown | 694 | 1,224 | 646 | 46 |
+| Q12 | Polars 2.2.0 | 1,387 | 1,606 | 661 | 46 |
+| Q12 | ClickHouse 26.12.7.8 | 1,528 | 2,577 | 227 | 82 |
+| Q12 | DuckDB 2.0.1 | 1,522 | 2,317 | 613 | 46 |
+| Q13 | iceblood 0.1.2 | 1,012 |  | 79 | 393 |
+| Q13 | iceblood 0.1.2, no data cache | 1,186 |  | 782 | 392 |
+| Q13 | DataFusion 56.0.0, Parquet files | 1,214 | 2,062 | 1,116 | 409 |
+| Q13 | DuckDB 2.0.1, Parquet files | 1,226 | 2,023 | 527 | 392 |
+| Q13 | DataFusion 56.0.0, Parquet files, filter pushdown | 3,005 | 3,832 | 2,980 | 389 |
+| Q13 | Polars 2.2.0 | 1,841 | 2,060 | 769 | 409 |
+| Q13 | ClickHouse 26.12.7.8 | 2,985 | 4,824 | 544 | 720 |
+| Q13 | DuckDB 2.0.1 | 2,790 | 4,315 | 1,247 | 392 |
+| Q14 | iceblood 0.1.2 | 1,343 |  | 218 | 279 |
+| Q14 | iceblood 0.1.2, no data cache | 2,460 |  | 2,028 | 555 |
+| Q14 | DataFusion 56.0.0, Parquet files | 2,143 | 3,166 | 2,199 | 882 |
+| Q14 | DuckDB 2.0.1, Parquet files | 2,567 | 3,361 | 1,921 | 279 |
+| Q14 | DataFusion 56.0.0, Parquet files, filter pushdown | 3,899 | 4,794 | 3,771 | 768 |
+| Q14 | Polars 2.2.0 | 4,556 | 4,789 | 3,897 | 609 |
+| Q14 | ClickHouse 26.12.7.8 | 13,296 | 15,234 | 12,558 | 641 |
+| Q14 | DuckDB 2.0.1 | 4,003 | 5,566 | 2,696 | 279 |
+| Q15 | iceblood 0.1.2 | 593 |  | 76 | 48 |
+| Q15 | iceblood 0.1.2, no data cache | 730 |  | 452 | 46 |
+| Q15 | DataFusion 56.0.0, Parquet files | 674 | 1,305 | 664 | 46 |
+| Q15 | DuckDB 2.0.1, Parquet files | 889 | 1,464 | 313 | 46 |
+| Q15 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,011 | 1,712 | 964 | 15 |
+| Q15 | Polars 2.2.0 | 1,315 | 1,539 | 446 | 46 |
+| Q15 | ClickHouse 26.12.7.8 | 1,811 | 3,123 | 329 | 117 |
+| Q15 | DuckDB 2.0.1 | 1,985 | 2,973 | 810 | 46 |
+| Q16 | iceblood 0.1.2 | 625 |  | 72 | 99 |
+| Q16 | iceblood 0.1.2, no data cache | 997 |  | 585 | 81 |
+| Q16 | DataFusion 56.0.0, Parquet files | 789 | 1,500 | 697 | 98 |
+| Q16 | DuckDB 2.0.1, Parquet files | 1,113 | 1,781 | 408 | 70 |
+| Q16 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,408 | 2,121 | 1,372 | 75 |
+| Q16 | Polars 2.2.0 | 1,928 | 2,150 | 1,102 | 147 |
+| Q16 | ClickHouse 26.12.7.8 | 2,129 | 3,879 | 466 | 302 |
+| Q16 | DuckDB 2.0.1 | 2,504 | 3,701 | 1,014 | 71 |
+| Q17 | iceblood 0.1.2 | 1,166 |  | 73 | 217 |
+| Q17 | iceblood 0.1.2, no data cache | 1,367 |  | 896 | 208 |
+| Q17 | DataFusion 56.0.0, Parquet files | 1,351 | 2,197 | 1,219 | 246 |
+| Q17 | DuckDB 2.0.1, Parquet files | 2,304 | 3,058 | 612 | 161 |
+| Q17 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,767 | 3,676 | 2,687 | 182 |
+| Q17 | Polars 2.2.0 | 2,346 | 2,565 | 1,880 | 246 |
+| Q17 | ClickHouse 26.12.7.8 | 3,085 | 4,969 | 637 | 449 |
+| Q17 | DuckDB 2.0.1 | 3,548 | 5,106 | 1,320 | 161 |
+| Q18 | iceblood 0.1.2 | 1,062 |  | 78 | 197 |
+| Q18 | iceblood 0.1.2, no data cache | 1,279 |  | 890 | 183 |
+| Q18 | DataFusion 56.0.0, Parquet files | 832 | 1,699 | 832 | 203 |
+| Q18 | DuckDB 2.0.1, Parquet files | 1,394 | 2,175 | 588 | 199 |
+| Q18 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,273 | 2,104 | 1,318 | 132 |
+| Q18 | Polars 2.2.0 | 2,033 | 2,250 | 1,398 | 203 |
+| Q18 | ClickHouse 26.12.7.8 | 2,904 | 4,898 | 596 | 350 |
+| Q18 | DuckDB 2.0.1 | 3,284 | 4,764 | 1,300 | 199 |
+| Q19 | iceblood 0.1.2 | 928 |  | 74 | 190 |
+| Q19 | iceblood 0.1.2, no data cache | 1,062 |  | 795 | 186 |
+| Q19 | DataFusion 56.0.0, Parquet files | 778 | 1,675 | 866 | 203 |
+| Q19 | DuckDB 2.0.1, Parquet files | 1,215 | 2,000 | 455 | 186 |
+| Q19 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,922 | 2,813 | 1,864 | 186 |
+| Q19 | Polars 2.2.0 | 1,609 | 1,827 | 758 | 203 |
+| Q19 | ClickHouse 26.12.7.8 | 2,505 | 4,383 | 457 | 323 |
+| Q19 | DuckDB 2.0.1 | 2,800 | 4,282 | 1,228 | 187 |
+| Q20 | iceblood 0.1.2 | 691 |  | 71 | 83 |
+| Q20 | iceblood 0.1.2, no data cache | 708 |  | 542 | 75 |
+| Q20 | DataFusion 56.0.0, Parquet files | 500 | 1,051 | 608 | 83 |
+| Q20 | DuckDB 2.0.1, Parquet files | 753 | 1,176 | 221 | 82 |
+| Q20 | DataFusion 56.0.0, Parquet files, filter pushdown | 481 | 949 | 477 | 10 |
+| Q20 | Polars 2.2.0 | 1,528 | 1,744 | 663 | 83 |
+| Q20 | ClickHouse 26.12.7.8 | 1,297 | 2,290 | 238 | 51 |
+| Q20 | DuckDB 2.0.1 | 1,507 | 2,296 | 594 | 83 |
+| Q21 | iceblood 0.1.2 | 617 |  | 77 | 45 |
+| Q21 | iceblood 0.1.2, no data cache | 620 |  | 416 | 45 |
+| Q21 | DataFusion 56.0.0, Parquet files | 1,490 | 2,173 | 1,264 | 45 |
+| Q21 | DuckDB 2.0.1, Parquet files | 665 | 1,169 | 268 | 45 |
+| Q21 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,676 | 2,328 | 1,634 | 22 |
+| Q21 | Polars 2.2.0 | 1,296 | 1,513 | 643 | 45 |
+| Q21 | ClickHouse 26.12.7.8 | 1,494 | 2,823 | 299 | 58 |
+| Q21 | DuckDB 2.0.1 | 1,735 | 2,804 | 770 | 45 |
+| Q22 | iceblood 0.1.2 | 619 |  | 77 | 100 |
+| Q22 | iceblood 0.1.2, no data cache | 682 |  | 459 | 94 |
+| Q22 | DataFusion 56.0.0, Parquet files | 2,965 | 3,468 | 3,036 | 95 |
+| Q22 | DuckDB 2.0.1, Parquet files | 839 | 1,240 | 458 | 95 |
+| Q22 | DataFusion 56.0.0, Parquet files, filter pushdown | 4,553 | 5,048 | 4,247 | 81 |
+| Q22 | Polars 2.2.0 | 1,876 | 2,092 | 1,196 | 95 |
+| Q22 | ClickHouse 26.12.7.8 | 1,479 | 2,509 | 457 | 109 |
+| Q22 | DuckDB 2.0.1 | 1,615 | 2,366 | 862 | 95 |
+| Q23 | iceblood 0.1.2 | 1,307 |  | 171 | 315 |
+| Q23 | iceblood 0.1.2, no data cache | 2,270 |  | 1,688 | 420 |
+| Q23 | DataFusion 56.0.0, Parquet files | 1,970 | 2,867 | 1,905 | 727 |
+| Q23 | DuckDB 2.0.1, Parquet files | 2,450 | 3,243 | 1,310 | 315 |
+| Q23 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,848 | 3,807 | 2,774 | 625 |
+| Q23 | Polars 2.2.0 | 3,266 | 3,481 | 2,447 | 437 |
+| Q23 | ClickHouse 26.12.7.8 | 5,266 | 7,217 | 2,086 | 748 |
+| Q23 | DuckDB 2.0.1 | 4,108 | 5,637 | 2,322 | 315 |
+| Q24 | iceblood 0.1.2 | 1,093 |  | 85 | 201 |
+| Q24 | iceblood 0.1.2, no data cache | 1,197 |  | 785 | 199 |
+| Q24 | DataFusion 56.0.0, Parquet files | 2,205 | 3,136 | 2,097 | 421 |
+| Q24 | DuckDB 2.0.1, Parquet files | 1,320 | 2,214 | 527 | 199 |
+| Q24 | DataFusion 56.0.0, Parquet files, filter pushdown | 3,880 | 4,755 | 4,058 | 398 |
+| Q24 | Polars 2.2.0 | 1,606 | 1,826 | 728 | 212 |
+| Q24 | ClickHouse 26.12.7.8 | 3,129 | 4,972 | 949 | 376 |
+| Q24 | DuckDB 2.0.1 | 3,047 | 4,525 | 1,331 | 199 |
+| Q25 | iceblood 0.1.2 | 1,566 |  | 95 | 314 |
+| Q25 | iceblood 0.1.2, no data cache | 2,232 |  | 1,797 | 532 |
+| Q25 | DataFusion 56.0.0, Parquet files | 1,440 | 2,364 | 1,383 | 341 |
+| Q25 | DuckDB 2.0.1, Parquet files | 2,056 | 2,808 | 609 | 200 |
+| Q25 | DataFusion 56.0.0, Parquet files, filter pushdown | 3,022 | 3,863 | 2,757 | 180 |
+| Q25 | Polars 2.2.0 | 2,695 | 2,910 | 1,880 | 342 |
+| Q25 | ClickHouse 26.12.7.8 | 3,546 | 5,603 | 617 | 540 |
+| Q25 | DuckDB 2.0.1 | 3,580 | 5,100 | 1,373 | 200 |
+| Q26 | iceblood 0.1.2 | 882 |  | 94 | 154 |
+| Q26 | iceblood 0.1.2, no data cache | 1,216 |  | 738 | 154 |
+| Q26 | DataFusion 56.0.0, Parquet files | 752 | 1,497 | 727 | 160 |
+| Q26 | DuckDB 2.0.1, Parquet files | 1,115 | 1,770 | 395 | 154 |
+| Q26 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,596 | 2,343 | 1,708 | 137 |
+| Q26 | Polars 2.2.0 | 1,569 | 1,786 | 764 | 160 |
+| Q26 | ClickHouse 26.12.7.8 | 2,161 | 3,793 | 404 | 288 |
+| Q26 | DuckDB 2.0.1 | 2,406 | 3,747 | 957 | 154 |
+| Q27 | iceblood 0.1.2 | 759 |  | 72 | 276 |
+| Q27 | iceblood 0.1.2, no data cache | 1,095 |  | 657 | 272 |
+| Q27 | DataFusion 56.0.0, Parquet files | 1,198 | 1,920 | 1,175 | 988 |
+| Q27 | DuckDB 2.0.1, Parquet files | 1,214 | 1,852 | 442 | 272 |
+| Q27 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,059 | 2,762 | 1,899 | 818 |
+| Q27 | Polars 2.2.0 | 1,768 | 1,984 | 999 | 331 |
+| Q27 | ClickHouse 26.12.7.8 | 3,055 | 4,623 | 1,311 | 1,316 |
+| Q27 | DuckDB 2.0.1 | 2,383 | 3,673 | 1,025 | 273 |
+| Q28 | iceblood 0.1.2 | 510 |  | 86 | 166 |
+| Q28 | iceblood 0.1.2, no data cache | 575 |  | 410 | 165 |
+| Q28 | DataFusion 56.0.0, Parquet files | 911 | 1,143 | 729 | 983 |
+| Q28 | DuckDB 2.0.1, Parquet files | 1,022 | 1,170 | 657 | 166 |
+| Q28 | DataFusion 56.0.0, Parquet files, filter pushdown | 870 | 1,084 | 817 | 983 |
+| Q28 | Polars 2.2.0 | 2,826 | 3,040 | 1,922 | 993 |
+| Q28 | ClickHouse 26.12.7.8 | 1,454 | 1,795 | 680 | 249 |
+| Q28 | DuckDB 2.0.1 | 1,343 | 1,630 | 791 | 166 |
+| Q29 | iceblood 0.1.2 | 1,386 |  | 98 | 225 |
+| Q29 | iceblood 0.1.2, no data cache | 2,461 |  | 2,011 | 427 |
+| Q29 | DataFusion 56.0.0, Parquet files | 1,246 | 2,153 | 1,261 | 246 |
+| Q29 | DuckDB 2.0.1, Parquet files | 1,832 | 2,664 | 632 | 223 |
+| Q29 | DataFusion 56.0.0, Parquet files, filter pushdown | 3,222 | 4,062 | 2,914 | 193 |
+| Q29 | Polars 2.2.0 | 2,852 | 3,068 | 1,931 | 246 |
+| Q29 | ClickHouse 26.12.7.8 | 3,110 | 5,081 | 621 | 449 |
+| Q29 | DuckDB 2.0.1 | 3,534 | 5,179 | 1,399 | 219 |
+| Q30 | iceblood 0.1.2 | 530 |  | 88 | 26 |
+| Q30 | iceblood 0.1.2, no data cache | 732 |  | 510 | 25 |
+| Q30 | DataFusion 56.0.0, Parquet files | 806 | 1,385 | 640 | 32 |
+| Q30 | DuckDB 2.0.1, Parquet files | 755 | 1,326 | 474 | 23 |
+| Q30 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,052 | 1,628 | 1,044 | 32 |
+| Q30 | Polars 2.2.0 | 1,434 | 1,652 | 836 | 24 |
+| Q30 | ClickHouse 26.12.7.8 | 2,086 | 3,390 | 660 | 38 |
+| Q30 | DuckDB 2.0.1 | 1,904 | 2,935 | 959 | 23 |
+| Q31 | iceblood 0.1.2 | 714 |  | 87 | 138 |
+| Q31 | iceblood 0.1.2, no data cache | 869 |  | 583 | 135 |
+| Q31 | DataFusion 56.0.0, Parquet files | 2,757 | 3,410 | 2,605 | 401 |
+| Q31 | DuckDB 2.0.1, Parquet files | 1,015 | 1,533 | 586 | 136 |
+| Q31 | DataFusion 56.0.0, Parquet files, filter pushdown | 6,317 | 6,990 | 6,528 | 400 |
+| Q31 | Polars 2.2.0 | 2,155 | 2,371 | 1,439 | 137 |
+| Q31 | ClickHouse 26.12.7.8 | 3,245 | 4,647 | 1,337 | 380 |
+| Q31 | DuckDB 2.0.1 | 2,429 | 3,453 | 1,020 | 136 |
+| Q32 | iceblood 0.1.2 | 655 |  | 82 | 79 |
+| Q32 | iceblood 0.1.2, no data cache | 772 |  | 456 | 78 |
+| Q32 | DataFusion 56.0.0, Parquet files | 836 | 1,341 | 863 | 156 |
+| Q32 | DuckDB 2.0.1, Parquet files | 991 | 1,408 | 335 | 82 |
+| Q32 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,007 | 1,468 | 1,030 | 26 |
+| Q32 | Polars 2.2.0 | 2,127 | 2,342 | 1,668 | 158 |
+| Q32 | ClickHouse 26.12.7.8 | 1,793 | 2,745 | 363 | 148 |
+| Q32 | DuckDB 2.0.1 | 1,844 | 2,630 | 746 | 82 |
+| Q33 | iceblood 0.1.2 | 941 |  | 90 | 302 |
+| Q33 | iceblood 0.1.2, no data cache | 1,178 |  | 801 | 258 |
+| Q33 | DataFusion 56.0.0, Parquet files | 652 | 1,548 | 660 | 283 |
+| Q33 | DuckDB 2.0.1, Parquet files | 1,650 | 2,553 | 973 | 259 |
+| Q33 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,755 | 2,808 | 1,524 | 232 |
+| Q33 | Polars 2.2.0 | 2,481 | 2,707 | 1,606 | 281 |
+| Q33 | ClickHouse 26.12.7.8 | 2,821 | 4,743 | 1,060 | 627 |
+| Q33 | DuckDB 2.0.1 | 3,323 | 4,836 | 1,813 | 259 |
+| Q34 | iceblood 0.1.2 | 539 |  | 71 | 52 |
+| Q34 | iceblood 0.1.2, no data cache | 674 |  | 424 | 50 |
+| Q34 | DataFusion 56.0.0, Parquet files | 542 | 1,328 | 533 | 90 |
+| Q34 | DuckDB 2.0.1, Parquet files | 963 | 1,650 | 367 | 53 |
+| Q34 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,975 | 2,758 | 2,019 | 51 |
+| Q34 | Polars 2.2.0 | 1,455 | 1,673 | 746 | 90 |
+| Q34 | ClickHouse 26.12.7.8 | 1,808 | 3,391 | 374 | 241 |
+| Q34 | DuckDB 2.0.1 | 2,283 | 3,549 | 1,039 | 53 |
+| Q35 | iceblood 0.1.2 | 826 |  | 86 | 55 |
+| Q35 | iceblood 0.1.2, no data cache | 1,180 |  | 842 | 52 |
+| Q35 | DataFusion 56.0.0, Parquet files | 984 | 2,021 | 871 | 54 |
+| Q35 | DuckDB 2.0.1, Parquet files | 1,204 | 2,132 | 691 | 52 |
+| Q35 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,199 | 3,355 | 2,195 | 51 |
+| Q35 | Polars 2.2.0 | 1,895 | 2,117 | 1,215 | 55 |
+| Q35 | ClickHouse 26.12.7.8 | 3,491 | 5,657 | 697 | 312 |
+| Q35 | DuckDB 2.0.1 | 3,162 | 4,952 | 1,569 | 52 |
+| Q36 | iceblood 0.1.2 | 869 |  | 81 | 252 |
+| Q36 | iceblood 0.1.2, no data cache | 1,010 |  | 549 | 250 |
+| Q36 | DataFusion 56.0.0, Parquet files | 1,009 | 1,662 | 860 | 783 |
+| Q36 | DuckDB 2.0.1, Parquet files | 1,202 | 1,722 | 389 | 252 |
+| Q36 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,718 | 2,319 | 1,684 | 747 |
+| Q36 | Polars 2.2.0 | 1,645 | 1,862 | 740 | 263 |
+| Q36 | DuckDB 2.0.1 | 2,113 | 3,115 | 848 | 252 |
+| Q37 | iceblood 0.1.2 | 837 |  | 74 | 81 |
+| Q37 | iceblood 0.1.2, no data cache | 1,015 |  | 592 | 80 |
+| Q37 | DataFusion 56.0.0, Parquet files | 1,162 | 1,850 | 1,027 | 81 |
+| Q37 | DuckDB 2.0.1, Parquet files | 1,061 | 1,613 | 265 | 82 |
+| Q37 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,531 | 2,268 | 1,537 | 56 |
+| Q37 | Polars 2.2.0 | 1,618 | 1,840 | 935 | 81 |
+| Q37 | ClickHouse 26.12.7.8 | 1,771 | 3,073 | 294 | 116 |
+| Q37 | DuckDB 2.0.1 | 2,136 | 3,306 | 794 | 82 |
+| Q38 | iceblood 0.1.2 | 555 |  | 73 | 48 |
+| Q38 | iceblood 0.1.2, no data cache | 839 |  | 405 | 46 |
+| Q38 | DataFusion 56.0.0, Parquet files | 1,025 | 1,813 | 1,163 | 53 |
+| Q38 | DuckDB 2.0.1, Parquet files | 1,308 | 1,971 | 694 | 48 |
+| Q38 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,845 | 2,614 | 1,744 | 52 |
+| Q38 | Polars 2.2.0 | 1,602 | 1,817 | 899 | 48 |
+| Q38 | ClickHouse 26.12.7.8 | 2,453 | 4,107 | 763 | 262 |
+| Q38 | DuckDB 2.0.1 | 2,270 | 3,481 | 1,337 | 48 |
+| Q39 | iceblood 0.1.2 | 599 |  | 73 | 48 |
+| Q39 | iceblood 0.1.2, no data cache | 625 |  | 440 | 47 |
+| Q39 | DataFusion 56.0.0, Parquet files | 2,084 | 2,728 | 1,818 | 87 |
+| Q39 | DuckDB 2.0.1, Parquet files | 791 | 1,311 | 337 | 47 |
+| Q39 | DataFusion 56.0.0, Parquet files, filter pushdown | 4,554 | 5,169 | 4,482 | 54 |
+| Q39 | Polars 2.2.0 | 1,461 | 1,677 | 905 | 47 |
+| Q39 | ClickHouse 26.12.7.8 | 1,709 | 2,973 | 597 | 54 |
+| Q39 | DuckDB 2.0.1 | 1,759 | 2,758 | 853 | 47 |
+| Q40 | iceblood 0.1.2 | 729 |  | 88 | 85 |
+| Q40 | iceblood 0.1.2, no data cache | 855 |  | 559 | 86 |
+| Q40 | DataFusion 56.0.0, Parquet files | 647 | 1,401 | 595 | 103 |
+| Q40 | DuckDB 2.0.1, Parquet files | 1,073 | 1,737 | 346 | 87 |
+| Q40 | DataFusion 56.0.0, Parquet files, filter pushdown | 745 | 1,475 | 695 | 22 |
+| Q40 | Polars 2.2.0 | 1,664 | 1,879 | 675 | 103 |
+| Q40 | ClickHouse 26.12.7.8 | 2,230 | 3,884 | 376 | 86 |
+| Q40 | DuckDB 2.0.1 | 2,346 | 3,650 | 1,008 | 87 |
+| Q41 | iceblood 0.1.2 | 334 |  | 64 | 1 |
+| Q41 | iceblood 0.1.2, no data cache | 421 |  | 163 | 1 |
+| Q41 | DataFusion 56.0.0, Parquet files | 253 | 454 | 300 | 2 |
+| Q41 | DuckDB 2.0.1, Parquet files | 360 | 527 | 133 | 1 |
+| Q41 | DataFusion 56.0.0, Parquet files, filter pushdown | 466 | 669 | 452 | 2 |
+| Q41 | Polars 2.2.0 | 1,268 | 1,483 | 933 | 2 |
+| Q41 | ClickHouse 26.12.7.8 | 435 | 810 | 151 | 3 |
+| Q41 | DuckDB 2.0.1 | 693 | 1,019 | 283 | 1 |
+| Q42 | iceblood 0.1.2 | 879 |  | 80 | 167 |
+| Q42 | iceblood 0.1.2, no data cache | 896 |  | 550 | 164 |
+| Q42 | DataFusion 56.0.0, Parquet files | 705 | 1,221 | 729 | 172 |
+| Q42 | DuckDB 2.0.1, Parquet files | 918 | 1,392 | 224 | 162 |
+| Q42 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,431 | 1,898 | 1,358 | 161 |
+| Q42 | Polars 2.2.0 | 1,541 | 1,761 | 709 | 172 |
+| Q42 | ClickHouse 26.12.7.8 | 1,474 | 2,543 | 249 | 251 |
+| Q42 | DuckDB 2.0.1 | 1,821 | 2,573 | 587 | 162 |
+| Q43 | iceblood 0.1.2 | 605 |  | 75 | 70 |
+| Q43 | iceblood 0.1.2, no data cache | 619 |  | 424 | 69 |
+| Q43 | DataFusion 56.0.0, Parquet files | 596 | 1,066 | 534 | 70 |
+| Q43 | DuckDB 2.0.1, Parquet files | 754 | 1,255 | 233 | 71 |
+| Q43 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,319 | 1,825 | 1,246 | 70 |
+| Q43 | Polars 2.2.0 | 1,370 | 1,606 | 495 | 70 |
+| Q43 | ClickHouse 26.12.7.8 | 1,484 | 2,465 | 251 | 203 |
+| Q43 | DuckDB 2.0.1 | 1,587 | 2,374 | 634 | 71 |
+| Q44 | iceblood 0.1.2 | 868 |  | 73 | 178 |
+| Q44 | iceblood 0.1.2, no data cache | 1,030 |  | 726 | 265 |
+| Q44 | DataFusion 56.0.0, Parquet files | 1,291 | 1,627 | 1,358 | 426 |
+| Q44 | DuckDB 2.0.1, Parquet files | 1,150 | 1,419 | 507 | 177 |
+| Q44 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,813 | 2,159 | 1,797 | 424 |
+| Q44 | Polars 2.2.0 | 1,870 | 2,084 | 1,172 | 269 |
+| Q44 | ClickHouse 26.12.7.8 | 2,167 | 2,791 | 491 | 310 |
+| Q44 | DuckDB 2.0.1 | 1,621 | 2,139 | 774 | 177 |
+| Q45 | iceblood 0.1.2 | 532 |  | 86 | 44 |
+| Q45 | iceblood 0.1.2, no data cache | 1,006 |  | 611 | 44 |
+| Q45 | DataFusion 56.0.0, Parquet files | 691 | 1,394 | 679 | 43 |
+| Q45 | DuckDB 2.0.1, Parquet files | 913 | 1,593 | 448 | 42 |
+| Q45 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,255 | 2,001 | 1,256 | 43 |
+| Q45 | Polars 2.2.0 | 1,264 | 1,480 | 474 | 43 |
+| Q45 | ClickHouse 26.12.7.8 | 2,084 | 3,745 | 429 | 80 |
+| Q45 | DuckDB 2.0.1 | 2,358 | 3,605 | 1,129 | 42 |
+| Q46 | iceblood 0.1.2 | 809 |  | 76 | 188 |
+| Q46 | iceblood 0.1.2, no data cache | 1,072 |  | 623 | 185 |
+| Q46 | DataFusion 56.0.0, Parquet files | 832 | 1,707 | 822 | 208 |
+| Q46 | DuckDB 2.0.1, Parquet files | 1,423 | 2,193 | 578 | 186 |
+| Q46 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,339 | 3,220 | 2,276 | 185 |
+| Q46 | Polars 2.2.0 | 1,663 | 1,891 | 822 | 208 |
+| Q46 | ClickHouse 26.12.7.8 | 2,468 | 4,304 | 539 | 428 |
+| Q46 | DuckDB 2.0.1 | 3,183 | 4,722 | 1,345 | 186 |
+| Q47 | iceblood 0.1.2 | 824 |  | 86 | 140 |
+| Q47 | iceblood 0.1.2, no data cache | 814 |  | 496 | 138 |
+| Q47 | DataFusion 56.0.0, Parquet files | 2,166 | 2,832 | 2,429 | 448 |
+| Q47 | DuckDB 2.0.1, Parquet files | 1,049 | 1,601 | 433 | 140 |
+| Q47 | DataFusion 56.0.0, Parquet files, filter pushdown | 4,463 | 5,148 | 4,510 | 412 |
+| Q47 | Polars 2.2.0 | 1,704 | 1,922 | 1,066 | 151 |
+| Q47 | DuckDB 2.0.1 | 2,083 | 3,095 | 959 | 140 |
+| Q48 | iceblood 0.1.2 | 758 |  | 71 | 218 |
+| Q48 | iceblood 0.1.2, no data cache | 1,042 |  | 685 | 217 |
+| Q48 | DataFusion 56.0.0, Parquet files | 1,130 | 1,883 | 948 | 231 |
+| Q48 | DuckDB 2.0.1, Parquet files | 1,057 | 1,754 | 445 | 217 |
+| Q48 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,546 | 3,365 | 2,591 | 216 |
+| Q48 | Polars 2.2.0 | 1,858 | 2,085 | 737 | 231 |
+| Q48 | ClickHouse 26.12.7.8 | 2,449 | 4,113 | 526 | 525 |
+| Q48 | DuckDB 2.0.1 | 2,465 | 3,810 | 1,090 | 217 |
+| Q49 | iceblood 0.1.2 | 1,093 |  | 78 | 479 |
+| Q49 | iceblood 0.1.2, no data cache | 1,090 |  | 685 | 451 |
+| Q49 | DataFusion 56.0.0, Parquet files | 1,007 | 2,387 | 1,197 | 558 |
+| Q49 | DuckDB 2.0.1, Parquet files | 1,499 | 2,745 | 677 | 530 |
+| Q49 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,988 | 3,289 | 1,995 | 373 |
+| Q49 | Polars 2.2.0 | 2,437 | 2,656 | 1,185 | 557 |
+| Q49 | DuckDB 2.0.1 | 3,147 | 5,535 | 1,577 | 531 |
+| Q50 | iceblood 0.1.2 | 634 |  | 74 | 131 |
+| Q50 | iceblood 0.1.2, no data cache | 1,022 |  | 670 | 130 |
+| Q50 | DataFusion 56.0.0, Parquet files | 1,023 | 1,687 | 1,230 | 153 |
+| Q50 | DuckDB 2.0.1, Parquet files | 1,083 | 1,605 | 405 | 132 |
+| Q50 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,847 | 2,463 | 1,614 | 130 |
+| Q50 | Polars 2.2.0 | 1,601 | 1,815 | 891 | 153 |
+| Q50 | ClickHouse 26.12.7.8 | 1,783 | 3,049 | 393 | 270 |
+| Q50 | DuckDB 2.0.1 | 2,412 | 3,401 | 924 | 132 |
+| Q51 | iceblood 0.1.2 | 663 |  | 80 | 168 |
+| Q51 | iceblood 0.1.2, no data cache | 882 |  | 466 | 167 |
+| Q51 | DataFusion 56.0.0, Parquet files | 1,247 | 1,894 | 1,306 | 179 |
+| Q51 | DuckDB 2.0.1, Parquet files | 1,342 | 1,857 | 711 | 169 |
+| Q51 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,720 | 2,333 | 1,643 | 168 |
+| Q51 | Polars 2.2.0 | 1,897 | 2,115 | 1,144 | 179 |
+| Q51 | ClickHouse 26.12.7.8 | 2,122 | 3,529 | 602 | 290 |
+| Q51 | DuckDB 2.0.1 | 2,114 | 3,178 | 1,067 | 169 |
+| Q52 | iceblood 0.1.2 | 729 |  | 78 | 162 |
+| Q52 | iceblood 0.1.2, no data cache | 938 |  | 625 | 160 |
+| Q52 | DataFusion 56.0.0, Parquet files | 640 | 1,205 | 764 | 173 |
+| Q52 | DuckDB 2.0.1, Parquet files | 855 | 1,274 | 228 | 162 |
+| Q52 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,417 | 1,956 | 1,406 | 161 |
+| Q52 | Polars 2.2.0 | 1,429 | 1,651 | 661 | 172 |
+| Q52 | ClickHouse 26.12.7.8 | 1,543 | 2,485 | 235 | 251 |
+| Q52 | DuckDB 2.0.1 | 1,765 | 2,507 | 616 | 162 |
+| Q53 | iceblood 0.1.2 | 760 |  | 74 | 140 |
+| Q53 | iceblood 0.1.2, no data cache | 898 |  | 503 | 139 |
+| Q53 | DataFusion 56.0.0, Parquet files | 560 | 1,163 | 500 | 151 |
+| Q53 | DuckDB 2.0.1, Parquet files | 974 | 1,543 | 296 | 141 |
+| Q53 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,310 | 1,901 | 1,360 | 140 |
+| Q53 | Polars 2.2.0 | 1,474 | 1,688 | 757 | 151 |
+| Q53 | ClickHouse 26.12.7.8 | 1,830 | 3,081 | 316 | 294 |
+| Q53 | DuckDB 2.0.1 | 2,068 | 3,107 | 810 | 141 |
+| Q54 | iceblood 0.1.2 | 967 |  | 77 | 139 |
+| Q54 | iceblood 0.1.2, no data cache | 1,213 |  | 935 | 113 |
+| Q54 | DataFusion 56.0.0, Parquet files | 1,480 | 2,725 | 1,265 | 183 |
+| Q54 | DuckDB 2.0.1, Parquet files | 1,718 | 2,804 | 736 | 182 |
+| Q54 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,269 | 3,445 | 2,206 | 145 |
+| Q54 | Polars 2.2.0 | 1,938 | 2,152 | 1,382 | 183 |
+| Q54 | ClickHouse 26.12.7.8 | 3,350 | 5,861 | 826 | 433 |
+| Q54 | DuckDB 2.0.1 | 3,799 | 5,817 | 1,779 | 183 |
+| Q55 | iceblood 0.1.2 | 850 |  | 72 | 167 |
+| Q55 | iceblood 0.1.2, no data cache | 948 |  | 542 | 160 |
+| Q55 | DataFusion 56.0.0, Parquet files | 827 | 1,337 | 628 | 172 |
+| Q55 | DuckDB 2.0.1, Parquet files | 858 | 1,309 | 234 | 162 |
+| Q55 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,418 | 1,922 | 1,319 | 161 |
+| Q55 | Polars 2.2.0 | 1,438 | 1,657 | 743 | 172 |
+| Q55 | ClickHouse 26.12.7.8 | 1,505 | 2,489 | 250 | 251 |
+| Q55 | DuckDB 2.0.1 | 1,775 | 2,702 | 601 | 162 |
+| Q56 | iceblood 0.1.2 | 1,029 |  | 103 | 313 |
+| Q56 | iceblood 0.1.2, no data cache | 1,422 |  | 789 | 308 |
+| Q56 | DataFusion 56.0.0, Parquet files | 919 | 1,785 | 717 | 335 |
+| Q56 | DuckDB 2.0.1, Parquet files | 1,654 | 2,494 | 1,032 | 312 |
+| Q56 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,694 | 2,585 | 1,547 | 242 |
+| Q56 | Polars 2.2.0 | 2,411 | 2,626 | 1,835 | 333 |
+| Q56 | ClickHouse 26.12.7.8 | 2,951 | 4,775 | 1,056 | 621 |
+| Q56 | DuckDB 2.0.1 | 3,336 | 4,962 | 1,755 | 312 |
+| Q57 | iceblood 0.1.2 | 668 |  | 78 | 67 |
+| Q57 | iceblood 0.1.2, no data cache | 743 |  | 475 | 66 |
+| Q57 | DataFusion 56.0.0, Parquet files | 1,328 | 1,946 | 1,369 | 198 |
+| Q57 | DuckDB 2.0.1, Parquet files | 916 | 1,437 | 334 | 67 |
+| Q57 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,845 | 3,445 | 2,810 | 124 |
+| Q57 | Polars 2.2.0 | 1,573 | 1,791 | 904 | 67 |
+| Q57 | DuckDB 2.0.1 | 1,864 | 2,887 | 844 | 68 |
+| Q58 | iceblood 0.1.2 | 872 |  | 80 | 281 |
+| Q58 | iceblood 0.1.2, no data cache | 1,102 |  | 672 | 279 |
+| Q58 | DataFusion 56.0.0, Parquet files | 1,338 | 2,059 | 1,207 | 293 |
+| Q58 | DuckDB 2.0.1, Parquet files | 1,943 | 2,597 | 990 | 281 |
+| Q58 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,873 | 2,709 | 1,962 | 210 |
+| Q58 | Polars 2.2.0 | 2,265 | 2,483 | 1,650 | 292 |
+| Q58 | ClickHouse 26.12.7.8 | 3,429 | 4,943 | 1,170 | 428 |
+| Q58 | DuckDB 2.0.1 | 3,073 | 4,361 | 1,650 | 281 |
+| Q59 | iceblood 0.1.2 | 599 |  | 72 | 70 |
+| Q59 | iceblood 0.1.2, no data cache | 819 |  | 471 | 69 |
+| Q59 | DataFusion 56.0.0, Parquet files | 1,407 | 1,885 | 1,377 | 138 |
+| Q59 | DuckDB 2.0.1, Parquet files | 839 | 1,307 | 531 | 71 |
+| Q59 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,386 | 2,861 | 2,310 | 138 |
+| Q59 | Polars 2.2.0 | 1,763 | 1,986 | 1,117 | 71 |
+| Q59 | ClickHouse 26.12.7.8 | 1,808 | 2,819 | 653 | 204 |
+| Q59 | DuckDB 2.0.1 | 1,763 | 2,528 | 845 | 71 |
+| Q60 | iceblood 0.1.2 | 957 |  | 78 | 305 |
+| Q60 | iceblood 0.1.2, no data cache | 1,235 |  | 812 | 296 |
+| Q60 | DataFusion 56.0.0, Parquet files | 875 | 1,912 | 754 | 321 |
+| Q60 | DuckDB 2.0.1, Parquet files | 1,755 | 2,556 | 1,024 | 297 |
+| Q60 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,744 | 2,653 | 1,580 | 233 |
+| Q60 | Polars 2.2.0 | 2,348 | 2,569 | 1,724 | 319 |
+| Q60 | ClickHouse 26.12.7.8 | 3,156 | 5,102 | 1,124 | 627 |
+| Q60 | DuckDB 2.0.1 | 3,302 | 4,865 | 1,777 | 297 |
+| Q61 | iceblood 0.1.2 | 901 |  | 78 | 221 |
+| Q61 | iceblood 0.1.2, no data cache | 1,640 |  | 1,288 | 399 |
+| Q61 | DataFusion 56.0.0, Parquet files | 1,031 | 2,022 | 972 | 433 |
+| Q61 | DuckDB 2.0.1, Parquet files | 1,996 | 3,021 | 969 | 219 |
+| Q61 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,301 | 3,336 | 2,254 | 399 |
+| Q61 | Polars 2.2.0 | 1,669 | 1,887 | 619 | 235 |
+| Q61 | ClickHouse 26.12.7.8 | 3,502 | 5,788 | 1,029 | 354 |
+| Q61 | DuckDB 2.0.1 | 3,695 | 5,493 | 1,886 | 219 |
+| Q62 | iceblood 0.1.2 | 728 |  | 79 | 26 |
+| Q62 | iceblood 0.1.2, no data cache | 544 |  | 284 | 25 |
+| Q62 | DataFusion 56.0.0, Parquet files | 564 | 1,291 | 516 | 28 |
+| Q62 | DuckDB 2.0.1, Parquet files | 619 | 1,270 | 360 | 26 |
+| Q62 | DataFusion 56.0.0, Parquet files, filter pushdown | 871 | 1,637 | 796 | 25 |
+| Q62 | Polars 2.2.0 | 1,153 | 1,370 | 453 | 28 |
+| Q62 | ClickHouse 26.12.7.8 | 1,670 | 3,334 | 375 | 50 |
+| Q62 | DuckDB 2.0.1 | 1,948 | 3,305 | 1,013 | 26 |
+| Q63 | iceblood 0.1.2 | 831 |  | 90 | 140 |
+| Q63 | iceblood 0.1.2, no data cache | 916 |  | 511 | 139 |
+| Q63 | DataFusion 56.0.0, Parquet files | 628 | 1,219 | 524 | 151 |
+| Q63 | DuckDB 2.0.1, Parquet files | 942 | 1,535 | 299 | 140 |
+| Q63 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,189 | 1,831 | 1,220 | 140 |
+| Q63 | Polars 2.2.0 | 1,548 | 1,762 | 690 | 152 |
+| Q63 | ClickHouse 26.12.7.8 | 1,905 | 3,177 | 320 | 294 |
+| Q63 | DuckDB 2.0.1 | 2,164 | 3,210 | 832 | 141 |
+| Q64 | iceblood 0.1.2 | 1,237 |  | 131 | 446 |
+| Q64 | iceblood 0.1.2, no data cache | 2,310 |  | 1,772 | 448 |
+| Q64 | DataFusion 56.0.0, Parquet files | 4,180 | 6,016 | 4,749 | 1,003 |
+| Q64 | DuckDB 2.0.1, Parquet files | 2,900 | 4,690 | 1,483 | 445 |
+| Q64 | DataFusion 56.0.0, Parquet files, filter pushdown | 9,365 | 11,365 | 9,077 | 895 |
+| Q64 | Polars 2.2.0 | 2,849 | 3,063 | 2,249 | 506 |
+| Q64 | ClickHouse 26.12.7.8 | 7,822 | 11,952 | 2,965 | 647 |
+| Q64 | DuckDB 2.0.1 | 6,073 | 9,399 | 3,204 | 445 |
+| Q65 | iceblood 0.1.2 | 688 |  | 84 | 143 |
+| Q65 | iceblood 0.1.2, no data cache | 977 |  | 594 | 141 |
+| Q65 | DataFusion 56.0.0, Parquet files | 1,194 | 1,797 | 1,064 | 303 |
+| Q65 | DuckDB 2.0.1, Parquet files | 1,019 | 1,549 | 568 | 144 |
+| Q65 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,163 | 2,793 | 2,247 | 279 |
+| Q65 | Polars 2.2.0 | 1,434 | 1,652 | 653 | 155 |
+| Q65 | ClickHouse 26.12.7.8 | 1,981 | 3,289 | 579 | 294 |
+| Q65 | DuckDB 2.0.1 | 2,304 | 3,310 | 1,114 | 144 |
+| Q66 | iceblood 0.1.2 | 793 |  | 81 | 171 |
+| Q66 | iceblood 0.1.2, no data cache | 908 |  | 528 | 161 |
+| Q66 | DataFusion 56.0.0, Parquet files | 737 | 1,710 | 672 | 178 |
+| Q66 | DuckDB 2.0.1, Parquet files | 1,216 | 2,010 | 683 | 172 |
+| Q66 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,448 | 2,324 | 1,368 | 153 |
+| Q66 | Polars 2.2.0 | 1,907 | 2,124 | 1,049 | 177 |
+| Q66 | DuckDB 2.0.1 | 2,922 | 4,597 | 1,441 | 172 |
+| Q67 | iceblood 0.1.2 | 821 |  | 112 | 166 |
+| Q67 | iceblood 0.1.2, no data cache | 910 |  | 528 | 167 |
+| Q67 | DataFusion 56.0.0, Parquet files | 2,048 | 2,698 | 2,154 | 184 |
+| Q67 | DuckDB 2.0.1, Parquet files | 1,540 | 2,086 | 987 | 167 |
+| Q67 | DataFusion 56.0.0, Parquet files, filter pushdown | 3,194 | 3,865 | 3,036 | 166 |
+| Q67 | Polars 2.2.0 | 1,930 | 2,145 | 1,257 | 184 |
+| Q67 | ClickHouse 26.12.7.8 | 5,808 | 7,091 | 4,267 | 430 |
+| Q67 | DuckDB 2.0.1 | 2,716 | 3,721 | 1,504 | 167 |
+| Q68 | iceblood 0.1.2 | 796 |  | 84 | 298 |
+| Q68 | iceblood 0.1.2, no data cache | 1,269 |  | 837 | 297 |
+| Q68 | DataFusion 56.0.0, Parquet files | 922 | 1,850 | 893 | 319 |
+| Q68 | DuckDB 2.0.1, Parquet files | 1,380 | 2,190 | 554 | 296 |
+| Q68 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,446 | 3,381 | 2,410 | 296 |
+| Q68 | Polars 2.2.0 | 1,862 | 2,080 | 901 | 318 |
+| Q68 | ClickHouse 26.12.7.8 | 2,665 | 4,757 | 550 | 595 |
+| Q68 | DuckDB 2.0.1 | 2,974 | 4,482 | 1,311 | 297 |
+| Q69 | iceblood 0.1.2 | 674 |  | 81 | 55 |
+| Q69 | iceblood 0.1.2, no data cache | 1,309 |  | 770 | 52 |
+| Q69 | DataFusion 56.0.0, Parquet files | 911 | 1,998 | 844 | 54 |
+| Q69 | DuckDB 2.0.1, Parquet files | 1,432 | 2,368 | 668 | 52 |
+| Q69 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,732 | 3,010 | 1,797 | 44 |
+| Q69 | Polars 2.2.0 | 1,962 | 2,183 | 961 | 54 |
+| Q69 | ClickHouse 26.12.7.8 | 3,280 | 5,478 | 670 | 312 |
+| Q69 | DuckDB 2.0.1 | 3,565 | 5,349 | 1,565 | 52 |
+| Q70 | iceblood 0.1.2 | 668 |  | 77 | 100 |
+| Q70 | iceblood 0.1.2, no data cache | 1,084 |  | 738 | 195 |
+| Q70 | DataFusion 56.0.0, Parquet files | 1,154 | 1,689 | 1,116 | 197 |
+| Q70 | DuckDB 2.0.1, Parquet files | 1,049 | 1,496 | 487 | 100 |
+| Q70 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,017 | 2,485 | 2,113 | 196 |
+| Q70 | Polars 2.2.0 | 1,776 | 2,000 | 873 | 199 |
+| Q70 | ClickHouse 26.12.7.8 | 1,682 | 2,622 | 482 | 202 |
+| Q70 | DuckDB 2.0.1 | 1,847 | 2,622 | 886 | 101 |
+| Q71 | iceblood 0.1.2 | 844 |  | 84 | 302 |
+| Q71 | iceblood 0.1.2, no data cache | 1,064 |  | 584 | 293 |
+| Q71 | DataFusion 56.0.0, Parquet files | 678 | 1,603 | 618 | 309 |
+| Q71 | DuckDB 2.0.1, Parquet files | 1,592 | 2,384 | 555 | 302 |
+| Q71 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,612 | 2,517 | 1,586 | 234 |
+| Q71 | Polars 2.2.0 | 2,476 | 2,696 | 1,579 | 308 |
+| Q71 | ClickHouse 26.12.7.8 | 2,269 | 4,173 | 725 | 458 |
+| Q71 | DuckDB 2.0.1 | 2,691 | 4,226 | 1,323 | 302 |
+| Q72 | iceblood 0.1.2 | 1,133 |  | 133 | 210 |
+| Q72 | iceblood 0.1.2, no data cache | 1,765 |  | 1,225 | 204 |
+| Q72 | DataFusion 56.0.0, Parquet files | 160,889 | 162,169 | 165,179 | 385 |
+| Q72 | DuckDB 2.0.1, Parquet files | 1,880 | 3,162 | 881 | 211 |
+| Q72 | DataFusion 56.0.0, Parquet files, filter pushdown | 4,816 | 6,097 | 4,476 | 382 |
+| Q72 | Polars 2.2.0 | 2,248 | 2,469 | 1,276 | 230 |
+| Q72 | ClickHouse 26.12.7.8 | 8,456 | 11,245 | 4,072 | 292 |
+| Q72 | DuckDB 2.0.1 | 4,694 | 6,982 | 2,067 | 211 |
+| Q73 | iceblood 0.1.2 | 571 |  | 76 | 52 |
+| Q73 | iceblood 0.1.2, no data cache | 763 |  | 429 | 50 |
+| Q73 | DataFusion 56.0.0, Parquet files | 611 | 1,334 | 559 | 90 |
+| Q73 | DuckDB 2.0.1, Parquet files | 911 | 1,559 | 354 | 53 |
+| Q73 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,901 | 2,602 | 1,914 | 51 |
+| Q73 | Polars 2.2.0 | 1,819 | 2,041 | 771 | 90 |
+| Q73 | ClickHouse 26.12.7.8 | 1,894 | 3,505 | 375 | 241 |
+| Q73 | DuckDB 2.0.1 | 2,296 | 3,573 | 1,001 | 53 |
+| Q74 | iceblood 0.1.2 | 838 |  | 87 | 138 |
+| Q74 | iceblood 0.1.2, no data cache | 877 |  | 623 | 136 |
+| Q74 | DataFusion 56.0.0, Parquet files | 2,182 | 2,787 | 1,938 | 276 |
+| Q74 | DuckDB 2.0.1, Parquet files | 1,103 | 1,643 | 584 | 138 |
+| Q74 | DataFusion 56.0.0, Parquet files, filter pushdown | 3,944 | 4,587 | 3,730 | 275 |
+| Q74 | Polars 2.2.0 | 1,978 | 2,194 | 1,347 | 141 |
+| Q74 | ClickHouse 26.12.7.8 | 3,525 | 4,750 | 1,734 | 362 |
+| Q74 | DuckDB 2.0.1 | 2,275 | 3,304 | 1,137 | 138 |
+| Q75 | iceblood 0.1.2 | 986 |  | 101 | 381 |
+| Q75 | iceblood 0.1.2, no data cache | 1,223 |  | 743 | 372 |
+| Q75 | DataFusion 56.0.0, Parquet files | 1,707 | 3,023 | 1,831 | 814 |
+| Q75 | DuckDB 2.0.1, Parquet files | 2,434 | 3,486 | 1,054 | 380 |
+| Q75 | DataFusion 56.0.0, Parquet files, filter pushdown | 3,206 | 4,336 | 2,980 | 706 |
+| Q75 | Polars 2.2.0 | 3,047 | 3,264 | 2,425 | 411 |
+| Q75 | DuckDB 2.0.1 | 4,070 | 6,142 | 2,060 | 381 |
+| Q76 | iceblood 0.1.2 | 982 |  | 79 | 300 |
+| Q76 | iceblood 0.1.2, no data cache | 876 |  | 437 | 297 |
+| Q76 | DataFusion 56.0.0, Parquet files | 663 | 1,603 | 585 | 313 |
+| Q76 | DuckDB 2.0.1, Parquet files | 1,355 | 2,127 | 638 | 301 |
+| Q76 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,267 | 2,136 | 1,105 | 301 |
+| Q76 | Polars 2.2.0 | 1,366 | 1,605 | 491 | 311 |
+| Q76 | ClickHouse 26.12.7.8 | 2,197 | 4,073 | 634 | 595 |
+| Q76 | DuckDB 2.0.1 | 2,654 | 4,101 | 1,277 | 301 |
+| Q77 | iceblood 0.1.2 | 869 |  | 126 | 365 |
+| Q77 | iceblood 0.1.2, no data cache | 964 |  | 437 | 362 |
+| Q77 | DataFusion 56.0.0, Parquet files | 938 | 2,373 | 952 | 366 |
+| Q77 | DuckDB 2.0.1, Parquet files | 2,264 | 3,533 | 1,070 | 365 |
+| Q77 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,723 | 3,029 | 1,660 | 277 |
+| Q77 | Polars 2.2.0 | 3,121 | 3,341 | 2,249 | 368 |
+| Q77 | ClickHouse 26.12.7.8 | 3,616 | 6,419 | 1,111 | 632 |
+| Q77 | DuckDB 2.0.1 | 4,112 | 6,415 | 2,277 | 366 |
+| Q78 | iceblood 0.1.2 | 1,246 |  | 127 | 435 |
+| Q78 | iceblood 0.1.2, no data cache | 1,901 |  | 1,454 | 604 |
+| Q78 | DataFusion 56.0.0, Parquet files | 1,951 | 3,215 | 1,730 | 463 |
+| Q78 | DuckDB 2.0.1, Parquet files | 1,963 | 2,953 | 939 | 435 |
+| Q78 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,492 | 3,567 | 2,563 | 423 |
+| Q78 | Polars 2.2.0 | 2,586 | 2,814 | 1,601 | 462 |
+| Q78 | ClickHouse 26.12.7.8 | 4,072 | 6,338 | 943 | 793 |
+| Q78 | DuckDB 2.0.1 | 3,363 | 5,082 | 1,745 | 435 |
+| Q79 | iceblood 0.1.2 | 792 |  | 72 | 183 |
+| Q79 | iceblood 0.1.2, no data cache | 984 |  | 552 | 181 |
+| Q79 | DataFusion 56.0.0, Parquet files | 744 | 1,559 | 637 | 205 |
+| Q79 | DuckDB 2.0.1, Parquet files | 1,054 | 1,702 | 428 | 184 |
+| Q79 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,887 | 2,651 | 1,967 | 188 |
+| Q79 | Polars 2.2.0 | 1,658 | 1,876 | 801 | 205 |
+| Q79 | ClickHouse 26.12.7.8 | 2,246 | 3,759 | 408 | 420 |
+| Q79 | DuckDB 2.0.1 | 2,516 | 3,729 | 1,069 | 184 |
+| Q80 | iceblood 0.1.2 | 1,177 |  | 131 | 584 |
+| Q80 | iceblood 0.1.2, no data cache | 1,370 |  | 726 | 535 |
+| Q80 | DataFusion 56.0.0, Parquet files | 1,158 | 2,796 | 1,217 | 623 |
+| Q80 | DuckDB 2.0.1, Parquet files | 2,265 | 3,858 | 1,268 | 584 |
+| Q80 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,122 | 3,864 | 2,016 | 445 |
+| Q80 | Polars 2.2.0 | 3,103 | 3,317 | 2,111 | 624 |
+| Q80 | ClickHouse 26.12.7.8 | 4,526 | 8,584 | 1,297 | 927 |
+| Q80 | DuckDB 2.0.1 | 5,254 | 8,309 | 2,849 | 584 |
+| Q81 | iceblood 0.1.2 | 419 |  | 83 | 24 |
+| Q81 | iceblood 0.1.2, no data cache | 888 |  | 531 | 27 |
+| Q81 | DataFusion 56.0.0, Parquet files | 723 | 1,398 | 685 | 40 |
+| Q81 | DuckDB 2.0.1, Parquet files | 878 | 1,413 | 465 | 23 |
+| Q81 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,626 | 2,227 | 1,524 | 33 |
+| Q81 | Polars 2.2.0 | 1,628 | 1,847 | 1,024 | 25 |
+| Q81 | ClickHouse 26.12.7.8 | 2,110 | 3,403 | 631 | 39 |
+| Q81 | DuckDB 2.0.1 | 1,978 | 3,015 | 907 | 23 |
+| Q82 | iceblood 0.1.2 | 991 |  | 79 | 120 |
+| Q82 | iceblood 0.1.2, no data cache | 970 |  | 619 | 119 |
+| Q82 | DataFusion 56.0.0, Parquet files | 1,278 | 1,999 | 1,325 | 120 |
+| Q82 | DuckDB 2.0.1, Parquet files | 1,175 | 1,710 | 286 | 122 |
+| Q82 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,095 | 2,733 | 2,056 | 102 |
+| Q82 | Polars 2.2.0 | 1,704 | 1,920 | 968 | 120 |
+| Q82 | ClickHouse 26.12.7.8 | 1,696 | 3,003 | 306 | 179 |
+| Q82 | DuckDB 2.0.1 | 2,189 | 3,226 | 799 | 122 |
+| Q83 | iceblood 0.1.2 | 515 |  | 79 | 26 |
+| Q83 | iceblood 0.1.2, no data cache | 851 |  | 441 | 26 |
+| Q83 | DataFusion 56.0.0, Parquet files | 836 | 1,607 | 754 | 28 |
+| Q83 | DuckDB 2.0.1, Parquet files | 1,324 | 2,084 | 926 | 25 |
+| Q83 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,543 | 2,255 | 1,650 | 28 |
+| Q83 | Polars 2.2.0 | 1,503 | 1,718 | 896 | 27 |
+| Q83 | ClickHouse 26.12.7.8 | 2,786 | 4,287 | 988 | 54 |
+| Q83 | DuckDB 2.0.1 | 2,767 | 4,004 | 1,640 | 25 |
+| Q84 | iceblood 0.1.2 | 429 |  | 79 | 22 |
+| Q84 | iceblood 0.1.2, no data cache | 773 |  | 467 | 21 |
+| Q84 | DataFusion 56.0.0, Parquet files | 656 | 1,523 | 605 | 19 |
+| Q84 | DuckDB 2.0.1, Parquet files | 768 | 1,574 | 420 | 19 |
+| Q84 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,019 | 1,830 | 1,033 | 20 |
+| Q84 | Polars 2.2.0 | 1,528 | 1,743 | 557 | 20 |
+| Q84 | ClickHouse 26.12.7.8 | 2,146 | 4,045 | 423 | 28 |
+| Q84 | DuckDB 2.0.1 | 2,704 | 4,236 | 1,198 | 19 |
+| Q85 | iceblood 0.1.2 | 825 |  | 77 | 91 |
+| Q85 | iceblood 0.1.2, no data cache | 1,278 |  | 805 | 92 |
+| Q85 | DataFusion 56.0.0, Parquet files | 1,169 | 2,286 | 1,256 | 92 |
+| Q85 | DuckDB 2.0.1, Parquet files | 1,298 | 2,220 | 601 | 89 |
+| Q85 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,069 | 3,057 | 2,050 | 91 |
+| Q85 | Polars 2.2.0 | 1,360 | 1,576 | 608 | 90 |
+| Q85 | ClickHouse 26.12.7.8 | 3,128 | 5,568 | 675 | 204 |
+| Q85 | DuckDB 2.0.1 | 3,157 | 5,107 | 1,492 | 89 |
+| Q86 | iceblood 0.1.2 | 560 |  | 75 | 42 |
+| Q86 | iceblood 0.1.2, no data cache | 641 |  | 357 | 42 |
+| Q86 | DataFusion 56.0.0, Parquet files | 401 | 906 | 368 | 42 |
+| Q86 | DuckDB 2.0.1, Parquet files | 630 | 1,071 | 223 | 42 |
+| Q86 | DataFusion 56.0.0, Parquet files, filter pushdown | 662 | 1,133 | 497 | 42 |
+| Q86 | Polars 2.2.0 | 1,207 | 1,423 | 355 | 42 |
+| Q86 | ClickHouse 26.12.7.8 | 1,471 | 2,478 | 231 | 80 |
+| Q86 | DuckDB 2.0.1 | 1,496 | 2,268 | 596 | 42 |
+| Q87 | iceblood 0.1.2 | 662 |  | 89 | 48 |
+| Q87 | iceblood 0.1.2, no data cache | 815 |  | 410 | 46 |
+| Q87 | DataFusion 56.0.0, Parquet files | 994 | 1,816 | 1,083 | 53 |
+| Q87 | DuckDB 2.0.1, Parquet files | 1,279 | 1,912 | 706 | 48 |
+| Q87 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,758 | 2,646 | 1,901 | 52 |
+| Q87 | Polars 2.2.0 | 1,693 | 1,910 | 820 | 48 |
+| Q87 | ClickHouse 26.12.7.8 | 2,598 | 4,257 | 775 | 262 |
+| Q87 | DuckDB 2.0.1 | 2,348 | 3,676 | 1,451 | 48 |
+| Q88 | iceblood 0.1.2 | 483 |  | 84 | 27 |
+| Q88 | iceblood 0.1.2, no data cache | 562 |  | 274 | 25 |
+| Q88 | DataFusion 56.0.0, Parquet files | 823 | 1,408 | 599 | 318 |
+| Q88 | DuckDB 2.0.1, Parquet files | 2,682 | 3,218 | 2,187 | 27 |
+| Q88 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,550 | 2,115 | 1,432 | 194 |
+| Q88 | Polars 2.2.0 | 3,609 | 3,838 | 2,605 | 167 |
+| Q88 | ClickHouse 26.12.7.8 | 3,456 | 4,713 | 2,306 | 186 |
+| Q88 | DuckDB 2.0.1 | 3,961 | 5,070 | 2,938 | 27 |
+| Q89 | iceblood 0.1.2 | 827 |  | 77 | 140 |
+| Q89 | iceblood 0.1.2, no data cache | 835 |  | 533 | 138 |
+| Q89 | DataFusion 56.0.0, Parquet files | 693 | 1,310 | 600 | 151 |
+| Q89 | DuckDB 2.0.1, Parquet files | 909 | 1,455 | 302 | 140 |
+| Q89 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,488 | 2,091 | 1,251 | 140 |
+| Q89 | Polars 2.2.0 | 1,501 | 1,716 | 708 | 151 |
+| Q89 | ClickHouse 26.12.7.8 | 1,723 | 2,987 | 337 | 294 |
+| Q89 | DuckDB 2.0.1 | 2,086 | 3,290 | 798 | 141 |
+| Q90 | iceblood 0.1.2 | 422 |  | 80 | 13 |
+| Q90 | iceblood 0.1.2, no data cache | 533 |  | 236 | 12 |
+| Q90 | DataFusion 56.0.0, Parquet files | 395 | 993 | 328 | 31 |
+| Q90 | DuckDB 2.0.1, Parquet files | 829 | 1,575 | 502 | 12 |
+| Q90 | DataFusion 56.0.0, Parquet files, filter pushdown | 748 | 1,342 | 719 | 24 |
+| Q90 | Polars 2.2.0 | 1,411 | 1,628 | 1,022 | 16 |
+| Q90 | ClickHouse 26.12.7.8 | 1,645 | 2,962 | 541 | 37 |
+| Q90 | DuckDB 2.0.1 | 2,005 | 3,049 | 1,004 | 13 |
+| Q91 | iceblood 0.1.2 | 481 |  | 75 | 23 |
+| Q91 | iceblood 0.1.2, no data cache | 817 |  | 469 | 15 |
+| Q91 | DataFusion 56.0.0, Parquet files | 912 | 1,915 | 905 | 14 |
+| Q91 | DuckDB 2.0.1, Parquet files | 815 | 1,815 | 471 | 12 |
+| Q91 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,359 | 2,325 | 1,443 | 14 |
+| Q91 | Polars 2.2.0 | 1,276 | 1,493 | 522 | 17 |
+| Q91 | ClickHouse 26.12.7.8 | 2,424 | 4,684 | 521 | 33 |
+| Q91 | DuckDB 2.0.1 | 2,815 | 4,560 | 1,341 | 13 |
+| Q92 | iceblood 0.1.2 | 674 |  | 73 | 43 |
+| Q92 | iceblood 0.1.2, no data cache | 696 |  | 337 | 42 |
+| Q92 | DataFusion 56.0.0, Parquet files | 685 | 1,215 | 708 | 83 |
+| Q92 | DuckDB 2.0.1, Parquet files | 1,001 | 1,398 | 328 | 47 |
+| Q92 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,168 | 1,655 | 1,111 | 83 |
+| Q92 | Polars 2.2.0 | 2,140 | 2,369 | 1,543 | 84 |
+| Q92 | ClickHouse 26.12.7.8 | 1,563 | 2,565 | 356 | 82 |
+| Q92 | DuckDB 2.0.1 | 1,949 | 2,799 | 722 | 47 |
+| Q93 | iceblood 0.1.2 | 727 |  | 73 | 193 |
+| Q93 | iceblood 0.1.2, no data cache | 969 |  | 527 | 191 |
+| Q93 | DataFusion 56.0.0, Parquet files | 831 | 1,302 | 826 | 192 |
+| Q93 | DuckDB 2.0.1, Parquet files | 1,075 | 1,503 | 263 | 193 |
+| Q93 | DataFusion 56.0.0, Parquet files, filter pushdown | 968 | 1,498 | 808 | 192 |
+| Q93 | Polars 2.2.0 | 1,603 | 1,821 | 936 | 192 |
+| Q93 | ClickHouse 26.12.7.8 | 1,586 | 2,595 | 277 | 429 |
+| Q93 | DuckDB 2.0.1 | 2,028 | 2,773 | 662 | 193 |
+| Q94 | iceblood 0.1.2 | 651 |  | 76 | 72 |
+| Q94 | iceblood 0.1.2, no data cache | 941 |  | 662 | 76 |
+| Q94 | DataFusion 56.0.0, Parquet files | 745 | 1,466 | 691 | 96 |
+| Q94 | DuckDB 2.0.1, Parquet files | 1,095 | 1,748 | 416 | 70 |
+| Q94 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,051 | 1,814 | 1,088 | 80 |
+| Q94 | Polars 2.2.0 | 1,811 | 2,025 | 1,084 | 97 |
+| Q94 | ClickHouse 26.12.7.8 | 2,439 | 4,205 | 461 | 150 |
+| Q94 | DuckDB 2.0.1 | 2,403 | 3,644 | 1,023 | 70 |
+| Q95 | iceblood 0.1.2 | 689 |  | 76 | 72 |
+| Q95 | iceblood 0.1.2, no data cache | 1,168 |  | 881 | 89 |
+| Q95 | DataFusion 56.0.0, Parquet files | 729 | 1,546 | 836 | 115 |
+| Q95 | DuckDB 2.0.1, Parquet files | 1,297 | 2,020 | 748 | 70 |
+| Q95 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,259 | 2,061 | 1,225 | 88 |
+| Q95 | Polars 2.2.0 | 1,821 | 2,040 | 1,054 | 96 |
+| Q95 | ClickHouse 26.12.7.8 | 3,138 | 4,740 | 1,063 | 148 |
+| Q95 | DuckDB 2.0.1 | 2,548 | 3,825 | 1,349 | 70 |
+| Q96 | iceblood 0.1.2 | 483 |  | 78 | 27 |
+| Q96 | iceblood 0.1.2, no data cache | 766 |  | 289 | 25 |
+| Q96 | DataFusion 56.0.0, Parquet files | 451 | 1,079 | 427 | 42 |
+| Q96 | DuckDB 2.0.1, Parquet files | 721 | 1,253 | 285 | 27 |
+| Q96 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,359 | 1,966 | 1,324 | 26 |
+| Q96 | Polars 2.2.0 | 1,276 | 1,492 | 573 | 49 |
+| Q96 | ClickHouse 26.12.7.8 | 1,499 | 2,754 | 282 | 186 |
+| Q96 | DuckDB 2.0.1 | 1,746 | 2,826 | 773 | 27 |
+| Q97 | iceblood 0.1.2 | 749 |  | 78 | 142 |
+| Q97 | iceblood 0.1.2, no data cache | 750 |  | 450 | 140 |
+| Q97 | DataFusion 56.0.0, Parquet files | 865 | 1,422 | 777 | 153 |
+| Q97 | DuckDB 2.0.1, Parquet files | 1,083 | 1,487 | 370 | 142 |
+| Q97 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,311 | 2,010 | 1,205 | 137 |
+| Q97 | Polars 2.2.0 | 1,677 | 1,892 | 879 | 153 |
+| Q97 | ClickHouse 26.12.7.8 | 1,693 | 2,658 | 404 | 260 |
+| Q97 | DuckDB 2.0.1 | 1,734 | 2,555 | 739 | 143 |
+| Q98 | iceblood 0.1.2 | 764 |  | 71 | 165 |
+| Q98 | iceblood 0.1.2, no data cache | 929 |  | 649 | 164 |
+| Q98 | DataFusion 56.0.0, Parquet files | 845 | 1,329 | 719 | 176 |
+| Q98 | DuckDB 2.0.1, Parquet files | 1,062 | 1,472 | 271 | 165 |
+| Q98 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,017 | 1,586 | 1,159 | 165 |
+| Q98 | Polars 2.2.0 | 1,538 | 1,756 | 759 | 176 |
+| Q98 | ClickHouse 26.12.7.8 | 1,552 | 2,472 | 241 | 251 |
+| Q98 | DuckDB 2.0.1 | 1,721 | 2,494 | 629 | 166 |
+| Q99 | iceblood 0.1.2 | 527 |  | 74 | 37 |
+| Q99 | iceblood 0.1.2, no data cache | 570 |  | 229 | 32 |
+| Q99 | DataFusion 56.0.0, Parquet files | 763 | 1,457 | 532 | 45 |
+| Q99 | DuckDB 2.0.1, Parquet files | 656 | 1,326 | 345 | 33 |
+| Q99 | DataFusion 56.0.0, Parquet files, filter pushdown | 1,193 | 1,929 | 1,120 | 37 |
+| Q99 | Polars 2.2.0 | 1,139 | 1,371 | 476 | 49 |
+| Q99 | ClickHouse 26.12.7.8 | 1,661 | 3,269 | 416 | 120 |
+| Q99 | DuckDB 2.0.1 | 2,077 | 3,307 | 1,000 | 33 |
+
+## Answers
+
+Every answer was compared with DuckDB on native tables. Some averages and ratios have fewer digits, because the decimal division of DataFusion, ClickHouse and Polars keeps fewer. In two queries that shows in another way: in Q49 a rank is 340 instead of 342, because ratios with fewer digits tie (Polars, DataFusion), and in Q78 a ratio of 0.975 is rounded up instead of down. DuckDB gives the same values when its ratios are cut to 8 decimals.
