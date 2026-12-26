@@ -3,6 +3,10 @@ namespace web
 
 /// An open session, behind a checked handle.
 pub struct Session {
+    /// Retained answers can refer to spill files after the call that made them.
+    volume: std.sys.MemoryVolume,
+    next_cursor: u64 = 0,
+    cursors: Vec<Cursor> = [],
     lake: engine.Lake,
     pool: objstore.Pool,
     /// What statements may gather, in bytes, cache included.
@@ -20,7 +24,7 @@ pub struct Session {
 /// the failure.
 @export("web_session")
 pub fn web_session(memory: f64, cache: f64, connections: u32, folder: [u8]) -> u64 {
-    provide { Browser, WebNet, WebPoll, WebClock, std.sys.MemFs(), std.sys.Env.Empty, std.tasks.PoolTasks } {
+    provide { Browser, WebNet, WebPoll, WebClock, std.sys.MemFs(), WebTemp, std.sys.Env.Empty, std.tasks.PoolTasks } {
         open_session(memory.to_u64(), cache.to_u64(), connections.to_u64(), std.text.from_utf8_lossy(folder)) catch { e => {
             report(fault_of(e))
             0
@@ -28,10 +32,10 @@ pub fn web_session(memory: f64, cache: f64, connections: u32, folder: [u8]) -> u
     }
 }
 
-priv fn open_session(memory: u64, cache: u64, connections: u64, folder: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { engine.Error } {
+priv fn open_session(memory: u64, cache: u64, connections: u64, folder: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.VolumeSwap } fails { engine.Error } {
     let lake: engine.Lake = engine.Lake.start(engine.Start { folder: folder.clone(), bare: true })?.read_only()
     let pool: objstore.Pool = open_pool(lake, folder, cache, connections) catch { e => fail store_error(e) }
-    match std.hot.try_box_new_shared<Session>(Session { lake: move lake, pool: move pool, memory: memory, connections: connections, cache: cache, folder: folder.clone(), desk: desk.Desk.new(), names: desk.Suggester.new(false) }) {
+    match std.hot.try_box_new_shared<Session>(Session { volume: std.sys.MemoryVolume.new(), lake: move lake, pool: move pool, memory: memory, connections: connections, cache: cache, folder: folder.clone(), desk: desk.Desk.new(), names: desk.Suggester.new(false) }) {
         .Ok(h) => h
         .Err(back) => {
             back.close()
@@ -40,11 +44,15 @@ priv fn open_session(memory: u64, cache: u64, connections: u64, folder: str) -> 
     }
 }
 
-priv fn Session.close(move s: Session) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    let Session { lake, pool, desk: results, .. } = move s
+priv fn Session.close(move s: Session) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.VolumeSwap } {
+    let Session { volume, cursors, lake, pool, desk: results, .. } = move s
+    std.sys.VolumeSwap.swap(mut volume)
+    for c in move cursors { c.answer.close() }
     results.close()
     pool.close()
     lake.close()
+    std.sys.VolumeSwap.swap(mut volume)
+    std.sys.MemoryVolume.close(move volume)
 }
 
 priv fn open_pool(lake: engine.Lake, folder: str, cache: u64, connections: u64) -> objstore.Pool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { objstore.StoreError } {
@@ -65,13 +73,15 @@ const SAID: i32 = 4
 /// Runs the statements of `text`, or returns 1 if one failed. The last one's answer goes to [[Browser.put]]: as Arrow, or if `most`
 /// isn't 0, its first `most` rows as text. `values` is an Arrow stream of one row with the last one's parameters, or empty.
 @export("web_run")
-pub fn web_run(session: u64, text: [u8], values: [u8], most: u32) -> i32 {
-    provide { Browser, WebNet, WebPoll, WebDns, WebClock, WebRandom, WebRoots, WebProcess, objstore.NoFiles, std.sys.MemFs(), std.sys.Env.Empty, std.tasks.PoolTasks } {
+pub fn web_run(session: u64, text: [u8], values: [u8], most: u32, paged: bool) -> i32 {
+    provide { Browser, WebNet, WebPoll, WebDns, WebClock, WebRandom, WebRoots, WebProcess, objstore.NoFiles, std.sys.MemFs(), WebTemp, std.sys.Env.Empty, std.tasks.PoolTasks } {
         let key: std.hot.BoxKey<Session> = std.hot.box_key<Session>()
         match std.hot.try_box_lease<Session>(session, key) {
             .Claimed { value: held } => {
                 let (lease, s) = move held
-                let done: Result<(), server.Fault> = try run_all_of(mut s, std.text.from_utf8_lossy(text), values, most.to_u64())
+                std.sys.VolumeSwap.swap(mut s.volume)
+                let done: Result<(), server.Fault> = try run_all_of(mut s, std.text.from_utf8_lossy(text), values, most.to_u64(), paged)
+                std.sys.VolumeSwap.swap(mut s.volume)
                 let failed: Option<server.Fault> = done.err()
                 std.hot.box_restore(move lease, move s)
                 let .Some(f) = failed else { return 0 }
@@ -115,7 +125,7 @@ fn Session.limits(s: Session) -> engine.Limits {
 }
 
 /// Runs the statements of `text` one after another, up to the first that fails.
-priv fn run_all_of(mut s: Session, text: str, values: [u8], most: u64) needs { Browser, std.sys.Fs, std.sys.Env, std.tasks.Tasks, objstore.Host } fails { server.Fault } {
+priv fn run_all_of(mut s: Session, text: str, values: [u8], most: u64, paged: bool) needs { Browser, std.sys.Fs, std.sys.Env, std.tasks.Tasks, objstore.Host } fails { server.Fault } {
     let given: Vec<engine.Value> = server.values_in(values)?
     let parts: Vec<(u64, str)> = sql.split(text) catch { sql.SyntaxError { at, what } => {
         let (line, column) = sql.position(text, at)
@@ -131,22 +141,33 @@ priv fn run_all_of(mut s: Session, text: str, values: [u8], most: u64) needs { B
             ahead = i + std.num.max(engine.foresee(parts, i, mut s.lake, s.pool), 1)
         }
         let last: bool = i + 1 == parts.len()
-        run(mut s, one, if last { std.mem.take(mut given) } else { [] }, if last { .Some(most) } else { .None }) catch {
+        run(mut s, one, if last { std.mem.take(mut given) } else { [] }, if last { .Some(most) } else { .None }, paged) catch {
             e => fail fault_of(engine.error_at_text(e, text, at))
         }
     }
 }
 
 /// Runs one statement, and sends its answer if `most` is given.
-priv fn run(mut s: Session, text: str, values: Vec<engine.Value>, most: Option<u64>) needs { Browser, std.sys.Fs, std.sys.Env, std.tasks.Tasks, objstore.Host } fails { engine.Error } {
+priv fn run(mut s: Session, text: str, values: Vec<engine.Value>, most: Option<u64>, paged: bool) needs { Browser, std.sys.Fs, std.sys.Env, std.tasks.Tasks, objstore.Host } fails { engine.Error } {
     if set_up(mut s, text)? { return }
     let limits: engine.Limits = s.limits()
+    limits.whole = !paged
     let a: engine.Answer = engine.execute(text, values, mut s.lake, s.pool, limits)?
-    let .Some(rows) = most else { return }
-    if rows > 0 { send_text(a, rows) } else { send(a) catch { _ => fail .Unsupported { what: "a value too large for Arrow" } } }
-    let t: objstore.TransportStats = s.pool.stats()
+    let .Some(rows) = most else { a.close(); return }
+    let n: u64 = a.rows()
     let types: str = if a.silent { "null" } else { std.json.encode<Vec<str>>(a.said) }
-    Browser.put(STATS, std.bytes.of_str("{\"requests\":${t.requests},\"bytes\":${t.bytes},\"rows\":${a.rows()},\"types\":$types}"))
+    let cursor: u64 = 0
+    if paged && !a.silent {
+        s.next_cursor += 1
+        let c = start_cursor(s.next_cursor, move a)?
+        cursor = send_batch(mut s, move c)?
+    } else {
+        defer a.close()
+        if rows > 0 { send_text(a, rows) } else if !paged { send(a) catch { _ => fail .Unsupported { what: "a value too large for Arrow" } } }
+    }
+    let t: objstore.TransportStats = s.pool.stats()
+    let more = if cursor > 0 { ",\"cursor\":$cursor" } else { "" }
+    Browser.put(STATS, std.bytes.of_str("{\"requests\":${t.requests},\"bytes\":${t.bytes},\"rows\":$n,\"types\":${types}${more}}"))
 }
 
 /// Sends the names and SQL types of the columns and up to `most` rows, whose values are strings as the command prints them, or null.
@@ -184,7 +205,7 @@ priv fn send(a: engine.Answer) needs { Browser } fails { arrow.Error } {
 
 @export("web_close_session")
 pub fn web_close_session(session: u64) {
-    provide { Browser, WebNet, WebPoll, std.sys.MemFs(), std.tasks.PoolTasks } {
+    provide { Browser, WebNet, WebPoll, std.sys.MemFs(), WebTemp, std.tasks.PoolTasks } {
         let key: std.hot.BoxKey<Session> = std.hot.box_key<Session>()
         if move (std.hot.try_box_lease<Session>(session, key)) is .Claimed { value: held } {
             let (lease, s) = move held

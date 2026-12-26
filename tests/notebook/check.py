@@ -3,7 +3,7 @@ Arrow.
 
     python tests/notebook/check.py ICEBLOOD
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, subprocess, sys, tempfile, threading, time
 import ipc
 
 BIN = os.path.abspath(sys.argv[1])
@@ -113,8 +113,52 @@ def large(e):
     assert e.hear("Rows")["what"]
 
 
+def overfull(folder):
+    """A client that keeps queueing commands while a query runs gets a definite end."""
+    e = Engine(folder)
+    try:
+        e.say("Run", id=1, text=SLOW)
+        try:
+            e.p.stdin.write(b'{"Look":{"path":[]}}\n' * 4097)
+            e.p.stdin.flush()
+        except BrokenPipeError:
+            pass  # The query may itself have counted in the queue.
+        same(e.p.wait(10), 1)
+    finally:
+        if e.p.poll() is None:
+            e.p.kill()
+            e.p.wait()
+        try:
+            e.p.stdin.close()
+        except BrokenPipeError:
+            pass
+        e.p.stdout.close()
+
+
+def no_reader(folder):
+    """Either the command loop or the block sender can lose the window first."""
+    for blocks in (False, True):
+        e = Engine(folder)
+        try:
+            if blocks:
+                result = e.run("select range from range(25000)")["result"]
+            e.p.stdout.close()
+            if blocks:
+                e.say("Rows", spans=[dict(result=result, view_id=0, row=0, column=0)])
+            else:
+                e.say("Run", id=1, text="select 1")
+            same(e.p.wait(10), 1)
+        finally:
+            e.p.stdin.close()
+            if e.p.poll() is None:
+                e.p.kill()
+                e.p.wait()
+
+
 def main():
     with tempfile.TemporaryDirectory() as folder:
+        overfull(folder)
+        no_reader(folder)
         e = Engine(folder)
         assert "select" in e.ready["loud"]
         # A cell of several statements shows the last that has a result, and what it makes stays.
@@ -170,8 +214,15 @@ def main():
         e.say("Run", id=8, text=SLOW)
         time.sleep(0.5)
         start = time.time()
-        e.say("Stop", id=8)
-        assert "interrupted" in e.hear("Failed")["what"]
+        # A late stop for a previous cell must not mask this one.
+        timeout = threading.Timer(10, e.p.kill)
+        timeout.start()
+        try:
+            e.p.stdin.write(b'{"Stop":{"id":8}}\n{"Stop":{"id":7}}\n')
+            e.p.stdin.flush()
+            assert "interrupted" in e.hear("Failed")["what"]
+        finally:
+            timeout.cancel()
         assert time.time() - start < 5, "a run took too long to stop"
         same(e.run("select 1 as a")["cells"], ["1"])
         # A window that is gone takes the engine with it, a running query too.

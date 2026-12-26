@@ -1,0 +1,210 @@
+/// Two Arrow readers, four one-byte batches, room for two, one spill that can fail after any write, one reader that can
+/// leave at any step. Each step runs the corresponding critical section of [[Flow]]. The clock and file are modeled:
+/// a blocked sender can trigger a spill immediately and a batch's number is its file offset.
+namespace exec
+
+@derive(Copy, Eq, Hash)
+priv enum FlowBatch {
+    Here(u64)
+    Leaving
+    There(u64)
+}
+
+@derive(Eq, Hash)
+priv struct FlowLane {
+    priv batches: Vec<FlowBatch> = [],
+    priv taken: u64 = 0,
+    priv lost: bool = false,
+}
+
+@derive(Eq, Hash)
+priv struct FlowSnapshot {
+    priv lanes: Vec<FlowLane> = [FlowLane {}, FlowLane {}],
+    priv sent: u64 = 0,
+    priv held: u64 = 0,
+    priv picked: bool = false,
+    priv writing: Vec<(u64, u64, u64)> = [],
+    priv wrong: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum FlowStep {
+    Send
+    Read(u64)
+    Lose(u64)
+    Pick
+    Write
+    Fail
+    Rest
+}
+
+@derive(Copy)
+priv struct FlowModel { priv restore_lost: bool = false }
+
+priv fn flow_message(id: u64) -> Message {
+    let m: Message = Message.new()
+    m.head.resize(1, id.to_u8())
+    move m
+}
+
+priv fn real_flow(s: FlowSnapshot) -> Flow {
+    let f: Flow = Flow.new(2, 2, "", .None)
+    f.now.with(|mut c: FlowState| {
+        c.batches = s.sent
+        c.held = s.held
+        c.open = true
+        for k in 0..2u64 {
+            c.lanes[k].lost = s.lanes[k].lost
+            c.lanes[k].taken = s.lanes[k].taken
+            for b in s.lanes[k].batches {
+                c.lanes[k].queue.push(match b {
+                    .Here(id) => .Here(flow_message(id)),
+                    .Leaving => .Leaving,
+                    .There(id) => .There { at: id, len: 1 },
+                })
+            }
+        }
+    })
+    move f
+}
+
+priv fn flow_step(m: FlowModel, s: FlowSnapshot, a: FlowStep) -> FlowSnapshot {
+    let f: Flow = real_flow(s)
+    let n: FlowSnapshot = s.clone()
+    match a {
+        .Send => { n.wrong = !f.put(flow_message(s.sent), 1) }
+        .Read(k) => {
+            let id: u64 = 2 * s.lanes[k].taken + k
+            n.wrong = match f.take(k) {
+                .Some(.Batch(b)) => b.head.view_of()[0].to_u64() != id,
+                .Some(.Filed { at, len }) => at != id || len != 1,
+                _ => true,
+            }
+        }
+        .Lose(k) => { n.wrong = f.lose(k) }
+        .Pick => {
+            n.picked = true
+            f.now.with(|mut c: FlowState| { c.waiting = 1 })
+            for (k, i, b) in pick_batches(f, std.u64.MAX) { n.writing.push((k, i, b.head.view_of()[0].to_u64())) }
+        }
+        .Write => {
+            if n.writing.try_pop() is .Some((k, i, id)) { filed_batch(f, k, i, id, 1) }
+        }
+        .Fail => {
+            let some: Vec<(u64, u64, Message)> = [(k, i, flow_message(id)) for (k, i, id) in s.writing]
+            if m.restore_lost { f.now.with(|mut c: FlowState| { for l in mut c.lanes { l.lost = false } }) }
+            undo_pick(f, move some)
+            n.writing.clear()
+        }
+        .Rest => {}
+    }
+    f.now.with(|mut c: FlowState| {
+        n.held = c.held
+        n.sent = c.batches
+        for k in 0..2u64 {
+            n.lanes[k].taken = c.lanes[k].taken
+            n.lanes[k].lost = s.lanes[k].lost || c.lanes[k].lost
+            n.lanes[k].batches.clear()
+            for b in c.lanes[k].queue {
+                n.lanes[k].batches.push(match b {
+                    .Here(x) => .Here(x.head.view_of()[0].to_u64()),
+                    .Leaving => .Leaving,
+                    .There { at, .. } => .There(at),
+                })
+            }
+        }
+    })
+    f.close()
+    move n
+}
+
+impl verify.Model<FlowSnapshot, FlowStep> for FlowModel {
+    fn init(_m: Self, mut out: Vec<FlowSnapshot>) { out.push(FlowSnapshot {}) }
+    fn actions(_m: Self, s: FlowSnapshot, mut out: Vec<FlowStep>) {
+        if s.sent < 4 && s.held < 2 { out.push(.Send) }
+        if !s.picked && s.sent < 4 && s.held == 2 { out.push(.Pick) }
+        if s.writing.len() > 0 { out.push(.Write); out.push(.Fail) }
+        let done: bool = s.sent == 4 && s.writing.len() == 0
+        for k in 0..2u64 {
+            let l: view FlowLane = s.lanes[k]
+            if l.lost { continue }
+            if !s.lanes[1 - k].lost { out.push(.Lose(k)) }
+            if l.taken < l.batches.len() {
+                done = false
+                if l.batches[l.taken] != .Leaving { out.push(.Read(k)) }
+            }
+        }
+        if done { out.push(.Rest) }
+    }
+    fn step(m: Self, s: FlowSnapshot, a: FlowStep) -> Option<FlowSnapshot> { .Some(flow_step(m, s, a)) }
+    fn check(_m: Self, s: FlowSnapshot, mut broken: Vec<verify.FailureId>) {
+        let bytes: u64 = s.writing.len()
+        for k in 0..2u64 {
+            let l: view FlowLane = s.lanes[k]
+            if !l.lost && l.batches.len() != (s.sent + 1 - k) / 2 { broken.push(verify.FailureId.invariant("flow", .Custom("lost batch"))) }
+            for i in 0..l.batches.len() {
+                if l.batches[i] is .Here(_) {
+                    if l.lost || i < l.taken { broken.push(verify.FailureId.invariant("flow", .Custom("abandoned batch"))) }
+                    bytes += 1
+                }
+            }
+        }
+        if bytes != s.held || bytes > 2 { broken.push(verify.FailureId.invariant("flow", .Custom("bytes"))) }
+        if s.wrong { broken.push(verify.FailureId.invariant("flow", .Custom("order"))) }
+    }
+}
+
+impl verify.Named<FlowStep> for FlowModel {
+    fn action_name(_m: Self, a: FlowStep) -> str { "$a" }
+}
+
+priv fn check_flow(m: FlowModel) -> verify.Proof<FlowStep> {
+    verify.spec<FlowModel, FlowSnapshot, FlowStep>(m).try_explore(.{ name: "flow", deadlock: true }).verdict
+}
+
+test "a spill that fails and a reader that leaves never strand a batch or its bytes" {
+    // Use the native runner for the semaphores, as in the outlet model.
+    dbg("two readers and one spill")
+    check_flow(FlowModel {}).assert_proved()
+    verify.breaks("restored a batch to a lost lane", check_flow(FlowModel { restore_lost: true }), op: .Some("flow")).assert_caught()
+}
+
+/// Reader 0 leaves after the mover picked its batch and before the file open fails.
+priv layer SpillFailure(shared: std.sync.Shared<Flow>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        shared.with(|x: Flow| { let _ = x.lose(0) })
+        fail std.sys.io(.Denied, path)
+    }
+    ..
+}
+
+test "after a spill fails the next batch fits and reaches the remaining reader" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, objstore.Memory = DiskOf(1_000_000) } {
+        let f = std.sync.Shared.new<Flow>(Flow.new(2, 1, "spill", .None))
+        f.with(|x: Flow| {
+            x.open()
+            let _ = x.put(flow_message(0), 1)
+            // A second batch is waiting and the delay before a spill has passed.
+            x.now.with(|mut c: FlowState| { c.waiting = 1; c.waited = 2_000_000_000 })
+        })
+        let (freed, fits, read): (bool, bool, bool) = provide { SpillFailure(f) } {
+            f.with(|x: Flow| -> (bool, bool, bool) {
+                scope {
+                    let mover: std.tasks.Task<(), std.tasks.NoError> = fork { x.set_aside(0) }
+                    // The mover notes the failure once it has put the batches back, and tries again later.
+                    while x.now.with(|mut c: FlowState| -> bool { c.stuck is .None }) { let _ = x.freed.acquire_timeout(1, std.time.millis(5)) }
+                    let freed: bool = x.now.with(|mut c: FlowState| -> bool { c.waiting = 0; c.lanes[0].lost && c.held == 0 })
+                    let fits: bool = x.put(flow_message(1), 1)
+                    let read: bool = x.take(1) is .Some(.Batch(b)) && b.head.view_of()[0] == 1
+                    x.shut()
+                    mover.join_ok()
+                    (freed, fits, read)
+                }
+            })
+        }
+        assert freed
+        assert fits
+        assert read
+        drop_flow(move f)
+    }
+}

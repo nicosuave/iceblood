@@ -9,10 +9,11 @@ pub struct Settings {
     pub url: str = "",
     pub token: str = "",
     pub ca_file: str = "",
-    pub max_streams: u64 = 8,
-    pub codec: client.Codec = .Auto,
+    /// Unset options inherit the database's value, even when the explicit value would be the default.
+    pub max_streams: Option<u64> = .None,
+    pub codec: Option<client.Codec> = .None,
     /// The program's span that queries are part of, or empty.
-    pub trace_parent: str = "",
+    pub trace_parent: Option<str> = .None,
 }
 
 pub struct Database { settings: Settings }
@@ -23,8 +24,8 @@ pub struct Connection {
     /// the connection is opened.
     pool: Vec<client.Client>,
     server: Option<client.ServerInfo>,
-    /// The ids of queries under way.
-    running: Vec<str>,
+    /// Queries include those still waiting for a transaction.
+    running: Vec<Running>,
     /// If off, statements run in `transaction`, begun by the first one.
     autocommit: bool = true,
     transaction: client.Transaction = client.Transaction {},
@@ -40,7 +41,6 @@ pub struct Statement {
     parameters: Vec<u8>,
     /// The id of its query while that is under way, or empty.
     running: str,
-    cancelled: bool,
 }
 
 /// The most clients a connection keeps when they aren't used.
@@ -94,7 +94,7 @@ priv fn return_client(h: u64, move k: client.Client, id: str) needs { std.sys.Cl
         .Err(_) => k.close()
         .Ok(pair) => {
             let (lease, c) = move pair
-            c.running.retain { r => r != id }
+            c.running.retain { r => r.id != id }
             if c.pool.len() < MAX_POOL { c.pool.push(move k) } else { k.close() }
             std.hot.box_restore(move lease, move c)
         }
@@ -111,30 +111,47 @@ pub fn Settings.set(mut s: Settings, key: str, value: str) -> bool fails { clien
         "adbc.iceblood.max_streams" => {
             let n: u64 = std.text.parse_u64(value) catch { _ => fail wrong("$key must be a number from 1 to 64") }
             if n == 0 || n > 64 { fail wrong("$key must be a number from 1 to 64") }
-            s.max_streams = n
+            s.max_streams = .Some(n)
         }
         "adbc.telemetry.trace_parent" => {
             if !is_trace_parent(value) { fail wrong("$key must be a W3C traceparent, such as 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01, or empty") }
-            s.trace_parent = value.clone()
+            s.trace_parent = .Some(value.clone())
         }
         "adbc.iceblood.compression" => {
-            s.codec = match value {
+            let codec: client.Codec = match value {
                 "auto" => .Auto, "none" => .None, "lz4" => .Lz4, "zstd" => .Zstd
                 _ => fail wrong("$key must be auto, none, lz4 or zstd")
             }
+            s.codec = .Some(codec)
         }
         _ => return false
     }
     true
 }
 
+priv fn inherited(database: Settings, own: Settings) -> Settings {
+    let s: Settings = database.clone()
+    if own.max_streams is .Some(_) { s.max_streams = own.max_streams }
+    if own.codec is .Some(_) { s.codec = own.codec }
+    if own.trace_parent is .Some(_) { s.trace_parent = own.trace_parent.clone() }
+    s
+}
+
+priv fn query_options(s: Settings) -> client.QueryOptions {
+    let o = client.QueryOptions {}
+    if s.max_streams is .Some(n) { o.max_streams = n }
+    if s.codec is .Some(c) { o.codec = c }
+    if s.trace_parent is .Some(t) { o.trace_parent = t.clone() }
+    o
+}
+
 pub fn Settings.get(s: Settings, key: str) -> Option<str> {
     match key {
         "uri" => .Some(s.url.clone())
         "adbc.iceblood.ca_file" => .Some(s.ca_file.clone())
-        "adbc.iceblood.max_streams" => .Some("${s.max_streams}")
-        "adbc.iceblood.compression" => .Some(match s.codec { .Auto => "auto", .None => "none", .Lz4 => "lz4", .Zstd => "zstd" })
-        "adbc.telemetry.trace_parent" => .Some(s.trace_parent.clone())
+        "adbc.iceblood.max_streams" => .Some("${query_options(s).max_streams}")
+        "adbc.iceblood.compression" => .Some(match query_options(s).codec { .Auto => "auto", .None => "none", .Lz4 => "lz4", .Zstd => "zstd" })
+        "adbc.telemetry.trace_parent" => .Some(query_options(s).trace_parent)
         _ => .None
     }
 }
@@ -219,18 +236,12 @@ priv fn open_connection(h: u64, s: Settings) needs { client.Host, std.sys.Fs } f
         }
         .Ok(pair) => {
             let (lease, c) = move pair
-            // Options that were set on the connection before it opened win over the database's.
-            let own: Settings = c.settings.clone()
-            let plain = Settings {}
-            c.settings = s.clone()
-            if own.max_streams != plain.max_streams { c.settings.max_streams = own.max_streams }
-            if own.codec != plain.codec { c.settings.codec = own.codec }
             if !c.autocommit && !info.transactions {
                 std.hot.box_restore(move lease, move c)
                 k.close()
                 fail no_transactions()
             }
-            if own.trace_parent != plain.trace_parent { c.settings.trace_parent = own.trace_parent.clone() }
+            c.settings = inherited(s, c.settings)
             c.server = .Some(info)
             c.pool.push(move k)
             std.hot.box_restore(move lease, move c)
@@ -245,52 +256,6 @@ priv fn close_connection(h: u64) needs { client.Host } fails { client.Error } {
     std.hot.box_retire(move lease)
     let Connection { pool, .. } = move c
     for k in move pool { k.close() }
-}
-
-/// Stops the queries `ids` of connection `h`.
-priv fn cancel_all(h: u64, ids: Vec<str>) needs { client.Host } fails { client.Error } {
-    if ids.len() == 0 { fail not_now("nothing is running") }
-    let k: client.Client = borrow_client(h)?
-    let r: Result<(), client.Error> = try {
-        for id in ids {
-            // It may have been sent only just now, on another connection, and not be known yet.
-            for _ in 0..20 {
-                if k.cancel(id)? || !is_running(h, id) { break }
-                std.sys.Clock.sleep(std.time.nanos(25_000_000))
-            }
-        }
-    }
-    return_client(h, move k, "")
-    r?
-}
-
-priv fn is_running(h: u64, id: str) -> bool needs { std.sys.Clock } {
-    let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
-    match move held {
-        .Err(_) => false
-        .Ok(pair) => {
-            let (lease, c) = move pair
-            let yes: bool = c.running.contains(id)
-            std.hot.box_restore(move lease, move c)
-            yes
-        }
-    }
-}
-
-priv fn running_queries(h: u64) -> Vec<str> needs { std.sys.Clock } fails { client.Error } {
-    let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
-    let ids: Vec<str> = c.running.clone()
-    std.hot.box_restore(move lease, move c)
-    ids
-}
-
-priv fn cancel_statement(h: u64) needs { client.Host } fails { client.Error } {
-    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
-    let connection: u64 = s.connection
-    let id: str = s.running.clone()
-    if id.len() > 0 { s.cancelled = true }
-    std.hot.box_restore(move lease, move s)
-    cancel_all(connection, if id.len() == 0 { [] } else { [id] })?
 }
 
 /// A statement's connection, and what it asks of the server.

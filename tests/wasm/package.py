@@ -64,7 +64,11 @@ try:
     for name,url in {'plain page':serve('plain',Bare)+'/','another server':serve('page')+'/'+some,'Vite, built':serve('vite')+'/'+some,'Vite, dev server':f'http://127.0.0.1:{free}/{some}','webpack':serve('webpack')+'/'+some}.items():
         try: said=look(url)
         except Exception as e: said=[[False,'loading',str(e)]]
-        for ok,what,more in said: bad+=not ok; print('ok  ' if ok else 'BAD ',f'{name}: {what}, {more} ms' if ok else f'{name}: {what}\n{more}',flush=True)
+        for ok,what,more in said:
+            if ok and what=='firstQuery' and 'GITHUB_STEP_SUMMARY' in os.environ:
+                with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:
+                    print(f'First local query in a new browser context, from connect through reading SELECT 42: {more} ms',file=out)
+            bad+=not ok; print('ok  ' if ok else 'BAD ',f'{name}: {what}, {more} ms' if ok else f'{name}: {what}\n{more}',flush=True)
 finally:
     dev.terminate(); dev.wait(); shutil.rmtree(app,ignore_errors=True)
 print(bad,'bad'); os._exit(bad>0)

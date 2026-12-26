@@ -7,7 +7,8 @@ const work = {
   async open({ module, ...options }) {
     session = await Session.open(module instanceof WebAssembly.Module ? module : await compile(module), options)
   },
-  query: ([sql, values]) => session.query(sql, values),
+  query: ([sql, values, paged]) => session.query(sql, values, paged),
+  read: ([cursor, cancel]) => session.read(cursor, cancel),
   show: ([sql, limit]) => session.show(sql, limit),
   addFile: ([name, data]) => session.addFile(name, data),
   removeFile: (name) => session.removeFile(name),

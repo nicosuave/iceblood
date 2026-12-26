@@ -24,6 +24,9 @@ async function connected(options, work) {
 }
 
 const checks = {
+  // Run once before any other connection. Include worker startup, loading, compilation and decoding.
+  firstQuery: () => connected({}, async (c) => same(await one(c, 'SELECT 42::int'), [42])),
+
   types: () =>
     connected({}, async (c) => {
       same(
@@ -50,6 +53,14 @@ const checks = {
     connected({ bigint: false }, async (c) => {
       same(await (await c.query('SELECT count(*) AS n, sum(i) AS s FROM range(5) r(i)')).rows(), [{ n: 5, s: 10 }])
       await fails(async () => (await c.query('SELECT 9007199254740993')).rows(), RangeError)
+    }),
+
+  profiling: () =>
+    connected({}, async (c) => {
+      const [, text] = await one(c, 'explain (analyze, format json) select sum(i % 13) from range(1500000) r(i)')
+      const { pipelines } = JSON.parse(text)
+      if (!pipelines.some((p) => p.elapsed_ns > 0)) throw new Error(text)
+      if (!pipelines.some((p) => p.steps.some((step) => step.workers_ns === null))) throw new Error(text)
     }),
 
   parameters: () =>
@@ -84,6 +95,24 @@ const checks = {
       same([nothing.columns, nothing.rowCount, await nothing.rows()], [[], null, []])
       const all = await Promise.all(Array.from({ length: 20 }, (_, k) => one(c, 'SELECT ?::int', [k])))
       same(all, Array.from({ length: 20 }, (_, k) => [k]))
+    }),
+
+  cursors: () =>
+    connected({ memory: 24, cacheMemory: 1 }, async (c) => {
+      const pending = await c.query('select range as n from range(3000000) order by n desc')
+      same(pending.rowCount, 3000000)
+      const other = await c.query('select range from range(200000)')
+      same(await other.first(), { range: 0n })
+      await other.cancel()
+      same(await other.first(), undefined)
+      let count = 0
+      for await (const batch of pending.batches()) {
+        if (batch.numRows > 65536) throw new Error('unbounded batch')
+        same(batch.get(0).n, BigInt(2999999 - count))
+        count += batch.numRows
+        if (count === batch.numRows) same(await one(c, 'select 99::int'), [99])
+      }
+      same(count, 3000000)
     }),
 
   files: () =>

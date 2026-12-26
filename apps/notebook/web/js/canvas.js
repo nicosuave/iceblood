@@ -1,11 +1,17 @@
 // Draws the frames of Blood's UI package on a 2D canvas, and measures text for it: the `blood_ui_*` functions that the window's
-// module imports. The layouts of quads, triangles, strokes and text runs are those of pkg/ui in Blood 0.0.22.
+// module imports. The layouts of quads, triangles, strokes and text runs are those of pkg/ui in Blood 0.0.24.
 
 const SANS = 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif'
 const MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace'
 const FACES = { 0: [400, SANS], 1: [500, SANS], 2: [600, SANS], 3: [700, SANS], 4: [400, MONO], 5: [300, SANS], 6: [400, MONO] }
 const NONE = 0xffffffff
 const [QUAD, TRIANGLE, STROKE, ICON, RUN] = [80, 64, 64, 48, 64]
+export function checkLayout(api) {
+  for (const [i, size] of [QUAD, TRIANGLE, STROKE, ICON, RUN, 32, 64].entries()) {
+    if (api.notebook_stride(i) !== size) throw new Error(`incompatible Blood UI layout at plane ${i}`)
+  }
+}
+
 const MOST_WIDTHS = 20_000
 
 const decoder = new TextDecoder()
@@ -267,14 +273,14 @@ export class Canvas {
     }
   }
 
-  imports() {
+  imports(access) {
     const yes = () => 1n
     const no = () => 0n
     return {
       __truncsfhf2: toHalf,
       __extendhfsf2: fromHalf,
       blood_ui_open: yes,
-      blood_ui_capabilities: () => 3n,
+      blood_ui_capabilities: () => 3n | 8192n, // triangles, icons and CAP_A11Y
       blood_ui_gpu_fence: no,
       blood_ui_present_frame: (_host, ...a) => {
         const [q, nq, t, nt, i, ni, r, nr, x, , s, ns, , , c, nc] = a.map(Number)
@@ -293,7 +299,7 @@ export class Canvas {
       blood_ui_clipboard_read: no,
       blood_ui_clipboard_write: no,
       blood_ui_toggle_fullscreen: no,
-      blood_ui_a11y_update: yes,
+      blood_ui_a11y_update: access,
       blood_ui_set_ime_cursor: yes,
       blood_ui_ime_commit: no,
       blood_ui_ime_preedit: no,

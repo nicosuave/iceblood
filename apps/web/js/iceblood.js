@@ -38,8 +38,12 @@ export class Client {
     return c
   }
 
-  query(sql, values) {
-    return this.#ask('query', [sql, values])
+  query(sql, values, paged = false) {
+    return this.#ask('query', [sql, values, paged])
+  }
+
+  read(cursor, cancel) {
+    return this.#ask('read', [cursor, cancel])
   }
 
   show(sql, limit) {

@@ -1,0 +1,91 @@
+// Call the built driver through Apache's declarations. The driver manager fills missing slots,
+// so do this part without it. In particular, check that 1.0 callers can use shorter structs.
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "adbc.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+_Static_assert(ADBC_DRIVER_1_0_0_SIZE == 29 * 8, "1.0 driver");
+_Static_assert(ADBC_DRIVER_1_1_0_SIZE == 58 * 8, "1.1 driver");
+_Static_assert(ADBC_ERROR_1_0_0_SIZE == 32, "1.0 error");
+_Static_assert(offsetof(struct AdbcError, sqlstate) == 12, "SQLSTATE");
+_Static_assert(offsetof(struct AdbcError, release) == 24, "error release");
+_Static_assert(sizeof(struct ArrowArrayStream) == 40, "stream");
+_Static_assert(sizeof(struct ArrowSchema) == 72, "schema");
+_Static_assert(offsetof(struct ArrowSchema, release) == 56, "schema release");
+_Static_assert(sizeof(struct ArrowArray) == 80, "array");
+_Static_assert(offsetof(struct ArrowArray, release) == 64, "array release");
+
+static void check(AdbcDriverInitFunc init, int version, const char *uri) {
+    struct AdbcDriver d = {0};
+    struct AdbcError err = {0};
+    struct AdbcDatabase db = {0};
+    struct AdbcConnection cn = {0};
+    struct ArrowArrayStream stream = {0};
+    struct ArrowSchema schema = {0};
+    struct ArrowArray rows = {0};
+    unsigned char *extra = (unsigned char *)&d + ADBC_DRIVER_1_0_0_SIZE;
+    size_t n = sizeof(d) - ADBC_DRIVER_1_0_0_SIZE;
+    if (version == ADBC_VERSION_1_0_0) memset(extra, 0x5a, n);
+    assert(init(version, &d, &err) == ADBC_STATUS_OK);
+    if (version == ADBC_VERSION_1_0_0) {
+        for (size_t i = 0; i < n; ++i) assert(extra[i] == 0x5a);
+    } else {
+        assert(d.ConnectionCancel && d.StatementCancel && d.StatementExecuteSchema);
+        assert(d.ErrorFromArrayStream && d.StatementSetOptionInt);
+    }
+    assert(d.DatabaseNew(&db, &err) == ADBC_STATUS_OK && db.private_data);
+    err.private_data = &db;
+    assert(d.DatabaseInit(&db, &err) == ADBC_STATUS_INVALID_ARGUMENT);
+    assert(err.message && strstr(err.message, "uri") && err.release);
+    err.release(&err);
+    assert(!err.release && err.private_data == &db);
+    memset(&err, 0, sizeof(err));
+    assert(d.DatabaseSetOption(&db, "uri", uri, &err) == ADBC_STATUS_OK);
+    assert(d.DatabaseInit(&db, &err) == ADBC_STATUS_OK);
+    assert(d.ConnectionNew(&cn, &err) == ADBC_STATUS_OK);
+    assert(d.ConnectionInit(&cn, &db, &err) == ADBC_STATUS_OK);
+    assert(d.ConnectionGetTableTypes(&cn, &stream, &err) == ADBC_STATUS_OK);
+    assert(stream.get_schema(&stream, &schema) == 0);
+    assert(schema.n_children == 1 && strcmp(schema.children[0]->name, "table_type") == 0);
+    assert(strcmp(schema.children[0]->format, "u") == 0);
+    assert(stream.get_next(&stream, &rows) == 0 && rows.release);
+    assert(rows.length == 1 && rows.n_children == 1);
+    struct ArrowArray child = *rows.children[0];
+    rows.children[0]->release = NULL;  // Move the child out. It must survive its parent and stream.
+    rows.release(&rows);
+    assert(!rows.release);
+    assert(stream.get_next(&stream, &rows) == 0 && !rows.release);
+    stream.release(&stream);
+    schema.release(&schema);
+    assert(!stream.release && !schema.release);
+    assert(child.n_buffers == 3 && ((const int32_t *)child.buffers[1])[1] == 5);
+    assert(memcmp(child.buffers[2], "table", 5) == 0);
+    child.release(&child);
+    assert(!child.release);
+    assert(d.ConnectionRelease(&cn, &err) == ADBC_STATUS_OK && !cn.private_data);
+    assert(d.DatabaseRelease(&db, &err) == ADBC_STATUS_OK && !db.private_data);
+    assert(d.release(&d, &err) == ADBC_STATUS_OK && !d.release);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryA(argv[1]);
+    assert(lib);
+    AdbcDriverInitFunc init = (AdbcDriverInitFunc)GetProcAddress(lib, "AdbcDriverInit");
+#else
+    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { fprintf(stderr, "%s\n", dlerror()); return 1; }
+    AdbcDriverInitFunc init = (AdbcDriverInitFunc)dlsym(lib, "AdbcDriverInit");
+#endif
+    assert(init);
+    check(init, ADBC_VERSION_1_0_0, argv[2]);
+    check(init, ADBC_VERSION_1_1_0, argv[2]);
+    return 0;
+}
