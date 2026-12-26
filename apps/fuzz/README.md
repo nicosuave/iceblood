@@ -48,6 +48,8 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
   variables. An input such as `COPY t TO '/etc/x'` changes nothing.
 - **Seeds:** `seeds.py` generates a small valid file for each type, encoding, codec and page version. SQL starts from the statements
   of the unit tests and the examples in `docs/functions`, with a dictionary of all function names. No corpus is committed.
+- **Mutations of SQL:** `mutate.blood` drops, repeats, moves and replaces whole tokens and bracketed pieces, and takes pieces from other inputs. One in three
+  mutations is libFuzzer's own. The `accents` targets change three tokens of an input, chosen by its hash, and all of them when one file is run.
 - **Tables:** one file of the table is the input. Where the manifest states its size, the target writes the input's, or every
   input of another length would be refused before it is decoded.
 - **Answers:** `answers.blood` is a catalog and a store in memory. The input says which requests get an answer that is cut, late,

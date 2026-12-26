@@ -64,29 +64,31 @@ Geometric mean time per query over Iceberg tables in Cloudflare R2, on 64-core A
 
 Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
 
-<!-- chart: bars of Cold, Cold without opening, Warm -->
+<!-- chart: bars of Cold, Warm -->
 
-| Engine | Cold | Cold without opening | Warm |
-|---|---:|---:|---:|
-| **iceblood 0.1.2** | **953 ms** | **953 ms** (included) | **78 ms** |
-| **iceblood 0.1.2, no data cache** | **1,014 ms** | **1,014 ms** (included) | **661 ms** |
-| DuckDB 2.0.1, Parquet files | 1,568 ms | 1,151 ms | 391 ms |
-| Polars 2.2.0, hand-written plans | 1,828 ms | 1,796 ms | 1,203 ms |
-| DataFusion 56.0.0, Parquet files | 1,906 ms | 1,369 ms | 1,317 ms |
-| DuckDB 2.0.1 | 2,780 ms | 2,023 ms | 764 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,831 ms | 2,269 ms | 2,228 ms |
-| ClickHouse 26.12.7.8 | 2,905 ms | 1,944 ms | 399 ms |
+| Engine | Cold | Warm |
+|---|---:|---:|
+| **iceblood 0.1.2** | **953 ms** | **78 ms** |
+| **iceblood 0.1.2, no data cache** | **1,014 ms** | **661 ms** |
+| DuckDB 2.0.1, Parquet files | 1,151 ms | 391 ms |
+| DataFusion 56.0.0, Parquet files | 1,369 ms | 1,317 ms |
+| Polars 2.2.0, hand-written plans | 1,796 ms | 1,203 ms |
+| ClickHouse 26.12.7.8 | 1,944 ms | 399 ms |
+| DuckDB 2.0.1 | 2,023 ms | 764 ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2,269 ms | 2,228 ms |
 
-| iceblood's speedup over | Cold | Cold without opening | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|---:|
-| DuckDB 2.0.1, Parquet files | 1.65x | 1.21x | 4.99x | 1.55x | 0.59x |
-| Polars 2.2.0, hand-written plans | 1.92x | 1.88x | 15.33x | 1.80x | 1.82x |
-| DataFusion 56.0.0, Parquet files | 2.00x | 1.44x | 16.77x | 1.88x | 1.99x |
-| DuckDB 2.0.1 | 2.92x | 2.12x | 9.74x | 2.74x | 1.16x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2.97x | 2.38x | 28.39x | 2.79x | 3.37x |
-| ClickHouse 26.12.7.8 | 3.05x | 2.04x | 5.08x | 2.87x | 0.60x |
+Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
 
-- **Cold** is a new process, with opening the tables. iceblood opens them inside the query, so its time always includes it. It is the fastest on all 22 queries, and without the other engines' opening on 21 (slower than DataFusion on Q13).
+| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
+|---|---:|---:|---:|---:|
+| DuckDB 2.0.1, Parquet files | 1.21x | 4.99x | 1.14x | 0.59x |
+| DataFusion 56.0.0, Parquet files | 1.44x | 16.77x | 1.35x | 1.99x |
+| Polars 2.2.0, hand-written plans | 1.88x | 15.33x | 1.77x | 1.82x |
+| ClickHouse 26.12.7.8 | 2.04x | 5.08x | 1.92x | 0.60x |
+| DuckDB 2.0.1 | 2.12x | 9.74x | 2.00x | 1.16x |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2.38x | 28.39x | 2.24x | 3.37x |
+
+- **Cold** is a new process. iceblood is the fastest on 21 of 22 queries; DataFusion is faster on Q13 (760 ms vs. 935 ms).
 - **Warm**, iceblood's data cache keeps decompressed pages. Without it, iceblood downloads the data again, as Polars and DataFusion always do, and is faster than both on all 22 queries. DuckDB and ClickHouse keep their own caches and are then faster than iceblood: DuckDB on the Parquet files on 21 queries, ClickHouse on 20.
 - **Parquet files** rows read the tables' files directly, without Iceberg metadata. **Hand-written plans** skip SQL parsing and optimization.
 - **Memory**: Polars and DataFusion ran without a limit. **Quixote and blood_sql** are missing because the versions tested only read local files.
@@ -98,29 +100,31 @@ Geometric mean time per query on the same machine and link, over the 93 queries 
 
 Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
 
-<!-- chart: bars of Cold, Cold without opening, Warm -->
+<!-- chart: bars of Cold, Warm -->
 
-| Engine | Cold | Cold without opening | Warm |
-|---|---:|---:|---:|
-| **iceblood 0.1.2** | **752 ms** | **752 ms** (included) | **83 ms** |
-| **iceblood 0.1.2, no data cache** | **976 ms** | **976 ms** (included) | **604 ms** |
-| DataFusion 56.0.0, Parquet files | 1,806 ms | 1,014 ms | 960 ms |
-| DuckDB 2.0.1, Parquet files | 1,812 ms | 1,162 ms | 504 ms |
-| Polars 2.2.0 | 2,039 ms | 1,814 ms | 995 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,507 ms | 1,737 ms | 1,681 ms |
-| DuckDB 2.0.1 | 3,628 ms | 2,436 ms | 1,114 ms |
-| ClickHouse 26.12.7.8 | 3,916 ms | 2,383 ms | 614 ms |
+| Engine | Cold | Warm |
+|---|---:|---:|
+| **iceblood 0.1.2** | **752 ms** | **83 ms** |
+| **iceblood 0.1.2, no data cache** | **976 ms** | **604 ms** |
+| DataFusion 56.0.0, Parquet files | 1,014 ms | 960 ms |
+| DuckDB 2.0.1, Parquet files | 1,162 ms | 504 ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 1,737 ms | 1,681 ms |
+| Polars 2.2.0 | 1,814 ms | 995 ms |
+| ClickHouse 26.12.7.8 | 2,383 ms | 614 ms |
+| DuckDB 2.0.1 | 2,436 ms | 1,114 ms |
 
-| iceblood's speedup over | Cold | Cold without opening | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|---:|
-| DataFusion 56.0.0, Parquet files | 2.40x | 1.35x | 11.50x | 1.85x | 1.59x |
-| DuckDB 2.0.1, Parquet files | 2.41x | 1.54x | 6.04x | 1.86x | 0.84x |
-| Polars 2.2.0 | 2.71x | 2.41x | 11.92x | 2.09x | 1.65x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 3.33x | 2.31x | 20.13x | 2.57x | 2.78x |
-| DuckDB 2.0.1 | 4.82x | 3.24x | 13.34x | 3.72x | 1.84x |
-| ClickHouse 26.12.7.8 | 5.21x | 3.17x | 7.36x | 4.01x | 1.02x |
+Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
 
-- **Cold**, iceblood is the fastest on all 99 queries with opening the tables. Without the other engines' opening, DataFusion is faster on 31.
+| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
+|---|---:|---:|---:|---:|
+| DataFusion 56.0.0, Parquet files | 1.35x | 11.50x | 1.04x | 1.59x |
+| DuckDB 2.0.1, Parquet files | 1.54x | 6.04x | 1.19x | 0.84x |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2.31x | 20.13x | 1.78x | 2.78x |
+| Polars 2.2.0 | 2.41x | 11.92x | 1.86x | 1.65x |
+| ClickHouse 26.12.7.8 | 3.17x | 7.36x | 2.44x | 1.02x |
+| DuckDB 2.0.1 | 3.24x | 13.34x | 2.50x | 1.84x |
+
+- **Cold**, iceblood is the fastest on 68 of 99 queries, DataFusion on 31. Without the data cache, the two are about equally fast on average.
 - **Warm**, iceblood is the fastest on all 99 with its data cache. Without it, iceblood downloads the data again on every run, as Polars and DataFusion do, and is faster than both on average. DuckDB and ClickHouse keep their caches in memory: DuckDB on the Parquet files is then faster on 73 of 99, ClickHouse on 54 of 93.
 - **All 99**: iceblood takes 758 ms cold and 84 ms warm. ClickHouse fails 6 queries (Q36, Q47, Q49, Q57, Q66, Q75).
 - **SQL**: every engine starts from SQL text here, Polars included. See [per-query times and setup](docs/benchmarks/tpcds-sf10.md).
