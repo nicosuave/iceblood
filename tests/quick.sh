@@ -14,6 +14,7 @@ server/crashed.py
 sql-compare/words.py
 sql-compare/fuzz.py 1 600
 security/places.py
+security/lockdown.py
 logic/suite.py
 shell/check.py
 logic/selftest.py
