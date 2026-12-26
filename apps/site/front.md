@@ -30,6 +30,14 @@ Cold times include opening the tables; iceblood opens them inside the query, so 
 
 [Link, settings, per-query times](../../docs/benchmarks/tpch-sf10.md)
 
+### Iceberg in R2: TPC-DS SF10
+
+<!-- results of README.md -->
+
+With opening the tables, iceblood is the fastest on all 99 queries, cold and warm. Counting only its own opening, DataFusion is faster on 31. Without the data cache, DuckDB on the Parquet files is faster on 73 warm queries and ClickHouse on 54 of 93. The times cover the 93 queries that ClickHouse runs too.
+
+[Link, settings, per-query times](../../docs/benchmarks/tpcds-sf10.md)
+
 ## Every query
 
 Time of the other engine divided by iceblood's, for each query, on a logarithmic scale. Bars below 1x are queries that iceblood loses.
@@ -64,7 +72,7 @@ The macOS app is notarized by Apple and requires Apple Silicon and macOS 15. The
 
 ## One query from SQL to pages
 
-TPC-H Q3 at SF10, on Iceberg tables partitioned by month, in a new process with nothing cached. `customer` has 1.5 million rows, `orders` 15 million and `lineitem` 60 million, 2 GB of Parquet in all. The query reads 176 MB of it.
+TPC-H Q3 at SF10, on the Iceberg tables in R2, in a new process with nothing cached. `customer` has 1.5 million rows, `orders` 15 million and `lineitem` 60 million. The query reads 434 MB of them.
 
 ```sql
 SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority
@@ -76,24 +84,24 @@ ORDER BY revenue DESC, o_orderdate
 LIMIT 10;
 ```
 
-### Where the 500 ms go
+### Where the 1.2 seconds go
 
-Median of 7 runs, iceblood 4360345, 2026-12-25, 4 x86 cores shared with a simulated S3 store: plain HTTP, 20 ms to the first byte, 100 MB/s for each connection, 1.5 GB/s in total. The numbers are from [`EXPLAIN ANALYZE`](../../docs/performance.md#reading-explain-analyze).
+Median of 7 runs, iceblood 0.1.2, 2026-12-25, 16 of 64 ARM cores, 62 ms to the first byte. The numbers are from [`EXPLAIN ANALYZE`](../../docs/performance.md#reading-explain-analyze). [Machine and link](../../docs/benchmarks/methodology.md#iceberg-on-r2)
 
 <!-- chart: timeline of Time -->
 
 | Stage | Time | Files | Rows read | Rows left | Fetched | Filtered by |
 |---|---:|---:|---:|---:|---:|---|
-| Open and plan | 45 ms | | | | | |
-| Scan `customer` | 45 ms | 1 of 1 | 1,500,000 | 300,276 | 4.8 MB | `c_mktsegment` |
-| Scan `orders` | 118 ms | 39 of 80 | 7,395,374 | 1,461,923 | 49.4 MB | `o_orderdate`, customer keys |
-| Scan `lineitem`, join, group | 291 ms | 46 of 84 | 32,709,142 | 302,114 | 121.7 MB | `l_shipdate`, order keys |
+| Open and plan | 291 ms | | | | | |
+| Scan `customer` | 92 ms | 1 | 1,500,000 | 300,276 | 2.9 MB | `c_mktsegment` |
+| Scan `orders` | 380 ms | 3 | 15,000,000 | 1,461,923 | 86.0 MB | `o_orderdate`, customer keys |
+| Scan `lineitem`, join, group | 468 ms | 11 | 59,986,052 | 302,114 | 345.5 MB | `l_shipdate`, order keys |
 
 ### What the plan does
 
-- **Files first**: the month partitions in the manifests rule out 41 of 80 `orders` files and 38 of 84 `lineitem` files before any of them is opened.
+- **Waiting, not computing**: opening takes a few round trips of 62 ms each, one after the other. In every scan, the workers wait for the network for longer than they decode.
 - **Smallest input first**: `customer` runs alone. Its 300,276 keys become an exact filter of the `orders` scan, so `customer` drops out of the join.
-- **Keys move down**: 1,461,923 order keys filter `lineitem` inside its scan. 32 million rows pass `l_shipdate`, 302,114 pass both.
+- **Keys move down**: 1,461,923 order keys filter `lineitem` inside its scan. Of 60 million rows, 302,114 pass them and `l_shipdate`.
 - **One pipeline**: scan, join, aggregation and top 10 of the last stage run on each worker without materializing the join.
 - **Estimates are corrected**: `orders` was expected to return 7.3 million rows. The joins that remain are ordered with the actual number.
 

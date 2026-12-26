@@ -92,7 +92,38 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 - **Memory**: Polars and DataFusion ran without a limit. **Quixote and blood_sql** are missing because the versions tested only read local files.
 - **Link**: 25 to 28 Gbit/s over 64 connections, 61 to 67 ms to the first byte. See [per-query times and setup](docs/benchmarks/tpch-sf10.md).
 
-<!-- TPC-DS SF10 goes here -->
+### Iceberg in R2: TPC-DS SF10
+
+Geometric mean time per query on the same machine and link, over the 93 queries that every engine runs (iceblood 0.1.2, 2026-12-25; lower is better):
+
+Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
+
+<!-- chart: bars of Cold, Cold without opening, Warm -->
+
+| Engine | Cold | Cold without opening | Warm |
+|---|---:|---:|---:|
+| **iceblood 0.1.2** | **752 ms** | **752 ms** (included) | **83 ms** |
+| **iceblood 0.1.2, no data cache** | **976 ms** | **976 ms** (included) | **604 ms** |
+| DataFusion 56.0.0, Parquet files | 1,806 ms | 1,014 ms | 960 ms |
+| DuckDB 2.0.1, Parquet files | 1,812 ms | 1,162 ms | 504 ms |
+| Polars 2.2.0 | 2,039 ms | 1,814 ms | 995 ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2,507 ms | 1,737 ms | 1,681 ms |
+| DuckDB 2.0.1 | 3,628 ms | 2,436 ms | 1,114 ms |
+| ClickHouse 26.12.7.8 | 3,916 ms | 2,383 ms | 614 ms |
+
+| iceblood's speedup over | Cold | Cold without opening | Warm | Cold, no data cache | Warm, no data cache |
+|---|---:|---:|---:|---:|---:|
+| DataFusion 56.0.0, Parquet files | 2.40x | 1.35x | 11.50x | 1.85x | 1.59x |
+| DuckDB 2.0.1, Parquet files | 2.41x | 1.54x | 6.04x | 1.86x | 0.84x |
+| Polars 2.2.0 | 2.71x | 2.41x | 11.92x | 2.09x | 1.65x |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 3.33x | 2.31x | 20.13x | 2.57x | 2.78x |
+| DuckDB 2.0.1 | 4.82x | 3.24x | 13.34x | 3.72x | 1.84x |
+| ClickHouse 26.12.7.8 | 5.21x | 3.17x | 7.36x | 4.01x | 1.02x |
+
+- **Cold**, iceblood is the fastest on all 99 queries with opening the tables. Without the other engines' opening, DataFusion is faster on 31.
+- **Warm**, iceblood is the fastest on all 99 with its data cache. Without it, it is faster than Polars and DataFusion on average, which download the data again too, and slower than DuckDB on the Parquet files on 73 of 99 and than ClickHouse on 54 of 93.
+- **All 99**: iceblood takes 758 ms cold and 84 ms warm. ClickHouse fails 6 queries (Q36, Q47, Q49, Q57, Q66, Q75).
+- **SQL**: every engine starts from SQL text here, Polars included. See [per-query times and setup](docs/benchmarks/tpcds-sf10.md).
 
 ## Features
 

@@ -1,4 +1,4 @@
-"""remote.py RUNS.csv: the tables of the SF10 reports in docs/benchmarks, from every run of the series on R2.
+"""remote.py RUNS.csv [LEFT_OUT_ENGINE..]: the tables of the SF10 reports in docs/benchmarks, from every run of the series on R2.
 Cold times are medians over the rounds, warm times over all warm runs; speedups are geometric means of the other engine's time divided by iceblood's."""
 import csv, statistics, sys
 from collections import defaultdict
@@ -32,7 +32,10 @@ queries = sorted({q for _, q in rounds})
 engines = [e for e in NAMES if any((e, q) in rounds for q in queries)]
 others = [e for e in engines if e not in (OURS, PLAIN)]
 assert {e for e, _ in rounds} == set(engines), 'an engine without a name'
-assert len({len(rounds[e, q]) for e in engines for q in queries}) == 1, 'an engine or a query misses a round'
+assert len({len(rounds[e, q]) for e in engines for q in queries if (e, q) not in failed}) == 1, 'an engine or a query misses a round'
+LEAVE_OUT = set(sys.argv[2:])  # engines, so that the others are compared on more queries
+engines = [e for e in engines if e not in LEAVE_OUT]
+others = [e for e in others if e not in LEAVE_OUT]
 common = [q for q in queries if not any((e, q) in failed for e in engines)]
 time = {k: statistics.median(v) for k, v in runs.items()}
 
@@ -49,7 +52,7 @@ def ratio(engine, ours, kind):
     return f'{mean(engine, kind) / mean(ours, kind):.2f}x'
 
 
-print(f'{len(common)} of {len(queries)} queries run in every engine; failed: {sorted(failed) or "none"}\n')
+print(f'{len(common)} of {len(queries)} queries run in every engine; failed: {sorted(f for f in failed if f[0] in engines) or "none"}\n')
 print('| Engine | Cold | Cold without opening | Warm |\n|---|---:|---:|---:|')
 for e in engines:
     if e in (OURS, PLAIN):

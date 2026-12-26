@@ -11,7 +11,7 @@ SQL text and go through its planner.
 | [TPC-H SF100 on local Parquet](local-parquet.md) | 22 queries, 600M lineitem rows, 24 GB of Parquet; Quixote, Polars, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | c9bea8d4, 2026-12-25 |
 | [ClickBench on local Parquet](clickbench.md) | 43 queries, 100M rows; ClickHouse, Quixote, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | c9bea8d4, 2026-12-25 |
 | [TPC-H SF10 on Iceberg in R2](tpch-sf10.md) | 22 queries on Iceberg tables in Cloudflare R2; DuckDB, ClickHouse, Polars, DataFusion | 64-core ARM, 16 cores and 32 GB per engine | 0.1.2, 2026-12-25 |
-| [TPC-DS SF10](tpcds-sf10.md) | 99 queries on Iceberg tables in simulated S3; DuckDB, ClickHouse | 4 x86 cores, 16 GB | 9163e068, 2026-12-24 |
+| [TPC-DS SF10 on Iceberg in R2](tpcds-sf10.md) | 99 queries on Iceberg tables in Cloudflare R2; DuckDB, ClickHouse, Polars, DataFusion | 64-core ARM, 16 cores and 32 GB per engine | 0.1.2, 2026-12-25 |
 | [Quixote on local Parquet](quixote.md) | TPC-H and TPC-DS, SF1 and SF10; Quixote, DuckDB | 4 x86 cores, 16 GB | d0fc1b74, 2026-12-24 |
 
 <!-- the site ends here -->

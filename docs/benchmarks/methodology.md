@@ -124,13 +124,16 @@ iceblood --no-init --mode csv --workers 18 --temp DIR [--cache-memory 0]
 | Received data | What the network interface received during the process |
 | Results | Compared with DuckDB on native tables: all rows, in any order, within a relative difference of 1e-9 or the rounding of the digits shown |
 
-The link, measured before each TPC-H round:
+The link, measured before each round:
 
-| Round | 1 connection | 8 | 64 | 256 | First byte of 4 kB, median |
+| Before | 1 connection | 8 | 64 | 256 | First byte of 4 kB, median |
 |---|---:|---:|---:|---:|---:|
-| 1 | 0.55 Gbit/s | 3.7 Gbit/s | 28.0 Gbit/s | 25.7 Gbit/s | 61 ms |
-| 2 | 0.56 Gbit/s | 3.9 Gbit/s | 26.1 Gbit/s | 24.3 Gbit/s | 67 ms |
-| 3 | 0.55 Gbit/s | 3.5 Gbit/s | 25.3 Gbit/s | 24.7 Gbit/s | 63 ms |
+| TPC-H 1 | 0.55 Gbit/s | 3.7 Gbit/s | 28.0 Gbit/s | 25.7 Gbit/s | 61 ms |
+| TPC-H 2 | 0.56 Gbit/s | 3.9 Gbit/s | 26.1 Gbit/s | 24.3 Gbit/s | 67 ms |
+| TPC-H 3 | 0.55 Gbit/s | 3.5 Gbit/s | 25.3 Gbit/s | 24.7 Gbit/s | 63 ms |
+| TPC-DS 1 | 0.12 Gbit/s | 0.9 Gbit/s | 7.0 Gbit/s | 27.1 Gbit/s | 75 ms |
+| TPC-DS 2 | 0.54 Gbit/s | 2.9 Gbit/s | 14.5 Gbit/s | 18.7 Gbit/s | 61 ms |
+| TPC-DS 3 | 0.54 Gbit/s | 3.0 Gbit/s | 20.9 Gbit/s | 18.4 Gbit/s | 64 ms |
 
 | Engine | Reads | Threads | Memory |
 |---|---|---:|---|
@@ -139,11 +142,14 @@ The link, measured before each TPC-H round:
 | DuckDB | Iceberg (`iceberg_scan`) | 64 | 32 GB, its cache included |
 | DuckDB, Parquet files | The tables' Parquet files, with `enable_http_metadata_cache` and `parquet_metadata_cache` | 64 | 32 GB, its cache included |
 | ClickHouse | Iceberg (`IcebergS3`) | 64 | 32 GB, and an 8 GB page cache |
-| Polars | Iceberg (`scan_iceberg`, native reader); hand-written plans for TPC-H | 16 | No limit |
+| Polars | Iceberg (`scan_iceberg`, native reader); hand-written plans for TPC-H, the SQL text for TPC-DS | 16 | No limit |
 | DataFusion | The tables' Parquet files | 16 | No limit |
 | DataFusion, filter pushdown | The same, with `pushdown_filters` and `reorder_filters` | 16 | No limit |
 
 - **ClickHouse** runs without the query condition cache, with NULL settings that follow the SQL standard, and with `--memory_worker_use_cgroup=0`. Without that it counts the memory of everything else on the machine as its own and refuses the queries.
+- **IPv6**: iceblood 0.1.2 also tries the store's IPv6 addresses, which this machine can't reach. Those connections fail at once and the requests are sent again, about 100 to 200 in a cold TPC-H Q3. Its times include that.
+- **ClickHouse fails 6 of the 99 TPC-DS queries** (Q36, Q47, Q49, Q57, Q66, Q75) with errors about names, nested aggregates or types. Averages that include it cover the other 93.
+- No run was repeated.
 - **Quixote and blood_sql** aren't included, because the versions tested only read local files.
 - The tables are made by [remote.py](../../tests/benchmark/remote.py) from the record of every run.
 
