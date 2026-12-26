@@ -21,7 +21,7 @@ FILES=40 tests/logic/sqlite.sh ./iceblood                       # 40 of SQLite's
 | `error` | An error where a result is expected |
 | `order` | The expected rows in another order, mostly for queries without `ORDER BY`. Also other rows for a `LIMIT` without one, if they are as many and all from the query without the `LIMIT` |
 | `blocked` | Failed, and uses something that an earlier failed statement should have made |
-| `unsupported` | Refused for something iceblood doesn't have on purpose. `rules.py` has the reasons: DuckDB's plans, storage, options, indexes, extensions |
+| `unsupported` | Refused for something iceblood doesn't have on purpose. `rules.py` has the reasons: DuckDB's plans, storage, options, indexes, extensions. Also an error of DuckDB's for something that iceblood can do |
 | `limitation` | The runner can't do it, or DuckDB fails it in this runner too (`--control`) |
 | `skipped` | `require`, `skipif`, `mode skip` |
 
