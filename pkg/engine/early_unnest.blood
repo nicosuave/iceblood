@@ -12,26 +12,30 @@ namespace engine
 priv const MOST_SIDE_BY_SIDE: u64 = 64
 priv const MOST_IN_GROUPS: u64 = 32
 
-/// Whether the statement groups what an unnest gives. Asked before CTEs are inlined, when no plan is deep.
+/// How many literal rows there may be in a join by ranges, `x >= low AND x < high`. A row is mostly in one, which the join finds, and side by side
+/// it is compared with all. 10M rows and 20 ranges take 52 ms joined and 149 with 20 `FILTER`s on 4 x86 cores, 3 ranges 50 and 27.
+priv const MOST_RANGES: u64 = 6
+
+/// Whether the statement has an unnest or literal rows. Asked before CTEs are inlined, when no plan is deep.
 priv fn has_unnested(s: Statement) -> bool {
     unnests_below(s.plan) || s.params.any(|q: Param| -> bool { unnests_below(q.plan) }) || s.shared.any(|p: Plan| -> bool { unnests_below(p) })
 }
 
 priv fn unnests_below(p: Plan) -> bool {
-    if p is .Unnest { .. } { return true }
+    if p is .Unnest { .. } || p is .Rows { rows, .. } && rows.len() > 1 { return true }
     p.inputs().any(|i: Plan| -> bool { unnests_below(i) })
 }
 
 /// `p` with such groupings below the unnest.
-priv fn early_unnest(p: Plan, shapes: Vec<Vec<tabular.Part>>, mut columns: Vec<ColumnInfo>) -> Plan {
+priv fn early_unnest(p: Plan, mut s: Statement) -> Plan {
     let below: Vec<Plan> = p.inputs()
     if below.len() == 0 { return p.clone() }
-    let out: Plan = p.over([early_unnest(i, shapes, mut columns) for i in below])
+    let out: Plan = p.over([early_unnest(i, mut s) for i in below])
     let .Aggregate { input, agg } = out else { return out }
-    grouped_by_element(input, agg, shapes, mut columns) ?? out
+    grouped_by_element(input, agg, mut s) ?? out
 }
 
-priv fn grouped_by_element(input: Plan, agg: AggInfo, shapes: Vec<Vec<tabular.Part>>, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+priv fn grouped_by_element(input: Plan, agg: AggInfo, mut s: Statement) -> Option<Plan> {
     if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
     if agg.aggs.any(|a: exec.Agg| -> bool { !takes_elements(a) }) { return .None }
     // The keys, the aggregates and what has to hold, said by the columns of the unnest.
@@ -52,21 +56,15 @@ priv fn grouped_by_element(input: Plan, agg: AggInfo, shapes: Vec<Vec<tabular.Pa
                 conditions = [e.replace(from, to) for e in conditions]
                 i.clone()
             }
-            .Unnest { .. } => break,
+            .Unnest { .. } | .Region { .. } => break,
             _ => return .None,
         }
         at = move next
     }
-    let .Unnest { input: rows, lists, ids, place, keep } = at else { return .None }
-    if lists.len() != 1 || place || keep || lists[0].op != .Const { return .None }
-    let .Nested(k) = lists[0].typ else { return .None }
-    let which: u64 = ids[0]
-    let typ: exec.Type = columns[which].typ
-    let parts: Vec<tabular.Part> = shapes[k.to_u64()].clone()
-    if parts.len() < 2 || parts[0].form != .List || !joins_by(typ) { return .None }
-    let items: Vec<exec.Ex> = exec.list_items(parts, typ, lists[0])
-    let most: u64 = if mine.keys.all(|x: (u64, exec.Ex)| -> bool { x.1.touches([which]) }) { MOST_SIDE_BY_SIDE } else { MOST_IN_GROUPS }
-    if items.len() * std.num.max(agg.aggs.len(), 1) > most || items.any(|x: exec.Ex| -> bool { x.op == .Null }) { return .None }
+    let from: Repeated = repeated_rows(at, mut conditions, s)?
+    let which: Vec<u64> = from.ids.clone()
+    let most: u64 = if mine.keys.all(|x: (u64, exec.Ex)| -> bool { x.1.touches(which) }) { MOST_SIDE_BY_SIDE } else { MOST_IN_GROUPS }
+    if from.items.len() * std.num.max(agg.aggs.len(), 1) > most || from.items.len() < 2 { return .None }
     let read: Vec<exec.Ex> = conditions.clone()
     for (_, e) in mine.keys { read.push(e.clone()) }
     for a in mine.aggs {
@@ -79,24 +77,23 @@ priv fn grouped_by_element(input: Plan, agg: AggInfo, shapes: Vec<Vec<tabular.Pa
 
     let made: AggInfo = AggInfo { keys: [], aggs: [] }
     let out: Vec<(u64, exec.Ex)> = []
-    let telling: Vec<exec.Ex> = []
+    let telling: Vec<(u64, exec.Ex)> = []
     for (id, e) in mine.keys {
-        if !e.touches([which]) {
+        if !e.touches(which) {
             if conditions.len() > 0 && can_fail(e) { return .None }
             made.keys.push((id, e.clone()))
-            out.push((id, exec.Ex.col(id, columns[id].typ)))
+            out.push((id, exec.Ex.col(id, s.columns[id].typ)))
             continue
         }
-        if !e.within([which]) || !joins_by(e.typ) { return .None }
-        telling.push(e.clone())
-        out.push((id, e.clone()))
+        if !e.within(which) || !joins_by(e.typ) { return .None }
+        telling.push((id, e.clone()))
     }
     // No two elements may come to one group.
     if telling.len() == 0 { return .None }
     let seen: Vec<Vec<exec.Ex>> = []
-    for x in items {
+    for x in from.items {
         let key: Vec<exec.Ex> = []
-        for e in telling {
+        for (_, e) in telling {
             let v: exec.Ex = with_element(e, which, x)?
             if !v.is_const() { return .None }
             key.push(move v)
@@ -105,23 +102,29 @@ priv fn grouped_by_element(input: Plan, agg: AggInfo, shapes: Vec<Vec<tabular.Pa
         seen.push(move key)
     }
 
+    // The groups are repeated by the numbers of the elements, which say what each has.
+    let list: exec.Ex = first(list_of_ints(mut s), from.items.len().to_i64())
+    let number: exec.Ex = added(mut s, .Int)
+    for k in 0..telling.len() { out.push((telling[k].0, chosen_key(number, [v[k].clone() for v in seen]))) }
+
     // By element, how many rows it has, and then what each aggregate gives.
     let counts: Vec<exec.Ex> = []
     let each: Vec<exec.Ex> = []
     let values: Vec<Vec<exec.Ex>> = [[] for _ in mine.aggs]
-    for x in items {
-        let is_it: exec.Ex = exec.Ex.call2(.Eq, .Bool, exec.Ex.col(which, typ), x.clone())
+    for n in 0..from.items.len() {
+        let x: Vec<exec.Ex> = from.items[n].clone()
+        let is_it: exec.Ex = exec.Ex.eq(number.clone(), exec.Ex.int(n.to_i64()))
         let asked: Vec<exec.Ex> = []
         for e in conditions { with_element(e, which, x)?.conjuncts(mut asked) }
         if asked.any(|e: exec.Ex| -> bool { e.is_false() || e.op == .Null }) { continue }
         asked = [e.clone() for e in asked if !e.is_true()]
         each.push(exec.Ex.all(asked.clone()))
-        let rows_of: exec.Ex = beside_others(exec.Agg { id: 0, kind: .Count, arg: [], filter: asked.clone() }, .Int, mut made.aggs, mut columns)
+        let rows_of: exec.Ex = beside_others(exec.Agg { id: 0, kind: .Count, arg: [], filter: asked.clone() }, .Int, mut made.aggs, mut s.columns)
         counts.push(is_it.clone())
         counts.push(move rows_of)
         for i in 0..mine.aggs.len() {
             let a: exec.Agg = mine.aggs[i].clone()
-            let t: exec.Type = columns[a.id].typ
+            let t: exec.Type = s.columns[a.id].typ
             let one = exec.Agg { arg: [], filter: asked.clone(), ..a.clone() }
             let nothing: bool = false
             for e in a.arg {
@@ -130,22 +133,120 @@ priv fn grouped_by_element(input: Plan, agg: AggInfo, shapes: Vec<Vec<tabular.Pa
                 one.arg.push(move v)
             }
             for e in a.filter { with_element(e, which, x)?.conjuncts(mut one.filter) }
-            let v: exec.Ex = if nothing { if is_null_over_none(a.kind) { exec.Ex.null(t) } else { constant(t, 0) } } else { beside_others(one, t, mut made.aggs, mut columns) }
+            let v: exec.Ex = if nothing { if is_null_over_none(a.kind) { exec.Ex.null(t) } else { constant(t, 0) } } else { beside_others(one, t, mut made.aggs, mut s.columns) }
             values[i].push(is_it.clone())
             values[i].push(move v)
         }
     }
     if counts.len() == 0 { return .None }
     for i in 0..mine.aggs.len() {
-        let t: exec.Type = columns[mine.aggs[i].id].typ
+        let t: exec.Type = s.columns[mine.aggs[i].id].typ
         values[i].push(exec.Ex.null(t))
         out.push((mine.aggs[i].id, exec.Ex { op: .Case, typ: t, args: values[i].clone() }))
     }
     counts.push(exec.Ex.null(.Int))
     let some: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), exec.Ex { op: .Case, typ: .Int, args: move counts })
-    let kept: Plan = if made.keys.len() > 0 { of_any_element(rows, each, columns) } else { rows.clone() }
-    let groups: Plan = Plan.Unnest { input: .Aggregate { input: move kept, agg: move made }, lists: lists.clone(), ids: ids.clone(), place: false, keep: false }
+    let kept: Plan = if made.keys.len() > 0 { of_any_element(from.rows, each, s.columns) } else { from.rows.clone() }
+    let groups: Plan = Plan.Unnest { input: .Aggregate { input: move kept, agg: move made }, lists: [move list], ids: [number.v.to_u64()], place: false, keep: false }
     .Some(.Project { input: .Filter { input: move groups, all: [move some] }, items: move out })
+}
+
+/// `rows`, each once for every one of `items`, which columns `ids` have.
+priv struct Repeated {
+    priv rows: Plan,
+    priv ids: Vec<u64>,
+    priv items: Vec<Vec<exec.Ex>>,
+}
+
+/// `p` as rows that constants repeat: by an unnest, or by a join with literal rows, whose conditions go into `all`.
+priv fn repeated_rows(p: Plan, mut all: Vec<exec.Ex>, s: Statement) -> Option<Repeated> {
+    match p {
+        .Unnest { input, lists, ids, place, keep } => {
+            if lists.len() != 1 || place || keep { return .None }
+            .Some(Repeated { rows: input.clone(), ids: ids.clone(), items: [[x.clone()] for x in known_elements(lists[0], s.columns[ids[0]].typ, s.shapes)?] })
+        }
+        .Region { inner: reg } => {
+            if reg.made.len() > 0 || reg.spelled.len() > 0 { return .None }
+            for i in 0..reg.parts.len() {
+                let .Rows { ids, rows } = reg.parts[i] else { continue }
+                if rows.len() < 2 || rows.len() > MOST_SIDE_BY_SIDE || rows.any(|r: Vec<exec.Ex>| -> bool { r.any(|x: exec.Ex| -> bool { !x.is_const() }) }) { continue }
+                if reg.hung.any(|h: Hung| -> bool { h.join.on.any(|e: exec.Ex| -> bool { e.touches(ids) }) }) { continue }
+                let (mine, others): (Vec<exec.Ex>, Vec<exec.Ex>) = ([e.clone() for e in reg.all if e.touches(ids)], [e.clone() for e in reg.all if !e.touches(ids)])
+                // A join by a key finds a row's element at once.
+                if mine.any(|e: exec.Ex| -> bool { e.op is .Eq | .Same | .Or }) { continue }
+                if rows.len() > MOST_RANGES && mine.len() > 1 { continue }
+                let rest: Region = reg.clone()
+                rest.parts = [reg.parts[k].clone() for k in 0..reg.parts.len() if k != i]
+                if rest.parts.len() == 0 { return .None }
+                rest.all = others.clone()
+                rest.ids = [k for k in reg.ids if !ids.contains(k)]
+                for e in mine { for k in e.column_list() { if !ids.contains(k) && !rest.ids.contains(k) { rest.ids.push(k) } } }
+                all = joined_lists(mine, all)
+                let below: Plan = if rest.parts.len() == 1 && rest.hung.len() == 0 { filter_over(rest.parts[0], others) } else { Plan.Region { inner: move rest } }
+                return .Some(Repeated { rows: move below, ids: ids.clone(), items: rows.clone() })
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// The elements of type `t` of a list that is constant, if they are few.
+priv fn known_elements(list: exec.Ex, t: exec.Type, shapes: Vec<Vec<tabular.Part>>) -> Option<Vec<exec.Ex>> {
+    let .Nested(k) = list.typ else { return .None }
+    let parts: Vec<tabular.Part> = shapes[k.to_u64()].clone()
+    if parts.len() < 2 || parts[0].form != .List || t is .Nested(_) { return .None }
+    if list.op == .Const { return .Some(exec.list_items(parts, t, list)) }
+    if list.op != .Call(.Word(.Series)) || t != .Int || list.args.any(|a: exec.Ex| -> bool { a.op != .Const }) { return .None }
+    let (from, step, flags): (i64, i64, i64) = (list.args[0].v, list.args[2].v, list.args[3].v)
+    if flags & exec.SERIES_MOMENTS != 0 { return .None }
+    let n: u64 = exec.series_count(from, list.args[1].v, step, flags & exec.SERIES_WITH_END != 0)
+    if n > MOST_SIDE_BY_SIDE { return .None }
+    // None of them is past the end, so this can't be more than 64 bits.
+    .Some([exec.Ex.int(from + step * i.to_i64()) for i in 0..n])
+}
+
+/// Whether the statement unnests lists that it spells out.
+priv fn has_spelled(s: Statement) -> bool {
+    spells_lists(s.plan) || s.params.any(|q: Param| -> bool { spells_lists(q.plan) }) || s.shared.any(|p: Plan| -> bool { spells_lists(p) })
+}
+
+priv fn spells_lists(p: Plan) -> bool {
+    if p is .Unnest { lists, .. } { if lists.any(|e: exec.Ex| -> bool { e.op == .Pack }) { return true } }
+    p.inputs().any(|i: Plan| -> bool { spells_lists(i) })
+}
+
+/// `p` with an unnest of lists that the query spells out, `unnest([a, b]), unnest(['a', 'b'])`, as one of their places, by which a `CASE`
+/// chooses. So no list is written and read again for each row. DuckDB makes the lists.
+priv fn spelled_lists(p: Plan, mut s: Statement) -> Plan {
+    let below: Vec<Plan> = p.inputs()
+    if below.len() == 0 { return p.clone() }
+    let out: Plan = p.over([spelled_lists(i, mut s) for i in below])
+    let .Unnest { input, lists, ids, place, keep } = out else { return out }
+    if keep || !lists.any(|e: exec.Ex| -> bool { e.op == .Pack }) || lists.any(|e: exec.Ex| -> bool { e.draws() }) { return out }
+    let each: Vec<Vec<exec.Ex>> = []
+    let most: u64 = 0
+    for i in 0..lists.len() {
+        let t: exec.Type = s.columns[ids[i]].typ
+        if t is .Nested(_) { return out }
+        let mine: Vec<exec.Ex> = if lists[i].op == .Pack { lists[i].args.clone() } else { known_elements(lists[i], t, s.shapes) ?? return out }
+        if mine.any(|e: exec.Ex| -> bool { e.op != .Null && e.typ != t }) { return out }
+        most = std.num.max(most, mine.len())
+        each.push(move mine)
+    }
+    if most == 0 || most > MOST_SIDE_BY_SIDE { return out }
+    let list: exec.Ex = first(list_of_ints(mut s), most.to_i64())
+    let number: exec.Ex = added(mut s, .Int)
+    let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, s.columns[id].typ)) for id in input.outputs()]
+    for i in 0..each.len() {
+        // The shorter ones end in nulls.
+        let t: exec.Type = s.columns[ids[i]].typ
+        let all: Vec<exec.Ex> = [if e.op == .Null { exec.Ex.null(t) } else { e.clone() } for e in each[i]]
+        for _ in all.len()..most { all.push(exec.Ex.null(t)) }
+        items.push((ids[i], chosen_key(number, all)))
+    }
+    if place { items.push((ids[ids.len() - 1], exec.Ex.call2(.Add, .Int, number.clone(), exec.Ex.int(1)))) }
+    .Project { input: .Unnest { input: input.clone(), lists: [move list], ids: [number.v.to_u64()], place: false, keep: false }, items: move items }
 }
 
 /// Whether `a` gives the same with a `FILTER` as over the rows that pass it.
@@ -153,8 +254,8 @@ priv fn takes_elements(a: exec.Agg) -> bool {
     !a.distinct && a.arg.len() < 2 && (a.kind is .Count | .Sum | .Min | .Max | .Avg | .StddevSamp | .VarSamp | .StddevPop | .VarPop | .BitAnd | .BitOr | .BitXor | .CloseSum | .CloseAvg | .AboutDistinct)
 }
 
-/// `e` where the column `which` is `x`.
-priv fn with_element(e: exec.Ex, which: u64, x: exec.Ex) -> Option<exec.Ex> { (try refold(e.replace([which], [x.clone()]))).ok() }
+/// `e` where the columns `which` are `x`.
+priv fn with_element(e: exec.Ex, which: Vec<u64>, x: Vec<exec.Ex>) -> Option<exec.Ex> { (try refold(e.replace(which, x))).ok() }
 
 /// The column of `a`, of type `t`, which `all` has or gets.
 priv fn beside_others(a: exec.Agg, t: exec.Type, mut all: Vec<exec.Agg>, mut columns: Vec<ColumnInfo>) -> exec.Ex {
