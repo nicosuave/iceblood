@@ -1,4 +1,4 @@
-"""blooms.py ICEBLOOD SEED FILES: the Bloom filters that iceblood writes, for COPY and by a table's properties. Random columns of every type
+"""blooms.py ICEBLOOD SEED FILES: the Bloom filters that iceblood writes, for COPY, by a table's properties and by its indexes. Random columns of every type
 with few and many values and nulls. Values that are there are looked up in the filters by DuckDB and by the format's rules, written out here,
 so none may be missing, and values that aren't, of which few may pass. iceblood's own answers to such lookups are compared too."""
 import datetime,os,random,shutil,struct,subprocess,sys,tempfile
@@ -32,11 +32,16 @@ for k in range(FILES):
     src=f'{W}/src.parquet'; con.execute(f"COPY (SELECT {cols} FROM (SELECT i, hash(i + {k}) h FROM range({rows}) t(i))) TO '{src}' (WRITE_BLOOM_FILTER false)")
     table=rnd.random()<.6; out=f'{W}/t{k}' if table else f'{W}/o{k}.parquet'
     if table:
-        props=', '.join(f"'write.parquet.bloom-filter-enabled.column.{c}'='true', 'write.parquet.bloom-filter-fpp.column.{c}'='{share}'" for c in TYPES); ice(f"CREATE TABLE t{k} WITH ({props}, 'write.parquet.bloom-filter-max-bytes'='4000000') AS SELECT * FROM '{src}'")
+        props=', '.join(f"'write.parquet.bloom-filter-enabled.column.{c}'='true', 'write.parquet.bloom-filter-fpp.column.{c}'='{share}'" for c in TYPES); most="'write.parquet.bloom-filter-max-bytes'='4000000'"
+        if rnd.random()<.5: ice(f"CREATE TABLE t{k} WITH ({props}, {most}) AS SELECT * FROM '{src}'")
+        else:
+            # CREATE INDEX asks for the same, and the properties say only how large the filters are.
+            sizes=', '.join(p for p in props.split(', ') if '-fpp.' in p); ice(f"CREATE TABLE t{k} WITH ({sizes}, {most}) AS FROM '{src}' WITH NO DATA; CREATE INDEX some ON t{k} (i, l, s, d, t, f); CREATE INDEX others ON t{k} USING art (r, m, g, w, u, b); INSERT INTO t{k} FROM '{src}'")
     else: ice(f"COPY (SELECT * FROM '{src}') TO '{out}' (BLOOM_FILTER_FALSE_POSITIVE_RATIO {share})")
     con.execute(f"CREATE OR REPLACE TABLE T AS FROM '{src}'")
     for f in files_of(out):
         groups=con.execute(f"SELECT count(DISTINCT row_group_id) FROM parquet_metadata('{f}')").fetchone()[0]
+        step=con.execute(f"SELECT max(row_group_num_rows) FROM parquet_metadata('{f}')").fetchone()[0]
         have={c:(n,size) for c,n,size in con.execute(f"SELECT path_in_schema, count(bloom_filter_offset), sum(bloom_filter_length) FROM parquet_metadata('{f}') GROUP BY 1").fetchall()}; made+=sum(n for n,_ in have.values())
         if table and any(have[c][0]!=groups for c in TYPES if con.execute(f'SELECT count({c}) FROM T').fetchone()[0]): sys.exit(f'filters are missing in {f}: {have} of {groups} (seed {SEED})')
         for c,(t,e) in TYPES.items():
@@ -44,11 +49,11 @@ for k in range(FILES):
             there=con.execute(f"SELECT DISTINCT {c}::VARCHAR FROM '{f}' WHERE {c} IS NOT NULL USING SAMPLE 40 ROWS").fetchall()
             for (v,) in there:
                 lit=f"'{v}'::{t}"; left=con.execute(f"SELECT count(*) FROM parquet_bloom_probe('{f}', '{c}', {lit}) WHERE NOT bloom_filter_excludes").fetchone()[0]
-                real=con.execute(f"SELECT count(DISTINCT file_row_number // {262144 if table else 122880}) FROM read_parquet('{f}', file_row_number=true) WHERE {c} = {lit}").fetchone()[0]
+                real=con.execute(f"SELECT count(DISTINCT file_row_number // {step}) FROM read_parquet('{f}', file_row_number=true) WHERE {c} = {lit}").fetchone()[0]
                 if left<real: sys.exit(f'{c} = {v} is in {real} row groups of {f}, but {left} filters let it through (seed {SEED})')
             data=open(f,'rb').read()
             for g,at,size in con.execute(f"SELECT row_group_id, bloom_filter_offset, bloom_filter_length FROM parquet_metadata('{f}') WHERE path_in_schema = '{c}' AND bloom_filter_offset IS NOT NULL").fetchall():
-                bits=data[at+size-(size-15)//32*32:at+size]; step=262144 if table else 122880
+                bits=data[at+size-(size-15)//32*32:at+size]
                 for (v,) in con.execute(f"SELECT DISTINCT {c} FROM (FROM read_parquet('{f}', file_row_number=true) WHERE file_row_number // {step} = {g}) WHERE {c} IS NOT NULL LIMIT 2000").fetchall():
                     if not lets_through(bits,xxhash.xxh64_intdigest(plain(c,v))): sys.exit(f'{c} = {v} is missing from the filter of row group {g} of {f} (seed {SEED})')
                 asked[c]+=2000*share; passed[c]+=sum(lets_through(bits,rnd.getrandbits(64)) for _ in range(2000))
