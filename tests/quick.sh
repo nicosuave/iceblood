@@ -89,6 +89,7 @@ sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
 sql-compare/determined.py 2 150
 sql-compare/made_texts.py 1 200
+sql-compare/called_texts.py 1 100
 sql-compare/latest.py 1 100
 sql-compare/approx_counts.py 1 60
 sql-compare/any_texts.py 1 100
