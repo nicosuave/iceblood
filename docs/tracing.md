@@ -100,7 +100,7 @@ CALL disable_logging();
 
 | Statement | Effect |
 | :--- | :--- |
-| `CALL enable_logging([types], level = .., storage = .., storage_path = .., storage_config = {..})` | Starts logging. Naming types selects them and lowers `logging_level` to the level they need |
+| `CALL enable_logging([types], level = .., storage = .., storage_path = .., storage_config = {..})` | Starts logging. Naming types selects them and sets `logging_level` to the lowest level they need, whatever `level` says |
 | `CALL disable_logging()` | Stops logging and keeps the entries |
 | `CALL truncate_duckdb_logs()` | Removes the entries, those in files too |
 | `FROM duckdb_logs` | Entries with their connection, transaction and query |
