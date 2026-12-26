@@ -371,7 +371,23 @@ def forbidden():
         total['right' if state() == was else 'WRONG'] += 1
         if state() != was: print(f'WRONG version {v}: a refused change left something in the metadata')
 
-for f in (forbidden, promoted, unknown, with_rows, projected, sorted_otherwise, claims, summaries, keyed, void_keys, missing, least, places, around):
+def by_number():
+    """Rows deleted by number from Avro files, of which this program writes none, read in the order of the table and in others."""
+    for v in (2, 3):
+        n = f'by_number{v}'; make(n, f"create table t (k int, s varchar) with ('format-version' = {v})", *(f"insert into t select range + {i * 5000}, 'v' || range from range(5000)" for i in range(3)))
+        def change(x):
+            f = x['data_file']; p = f['file_path']; rows = pq.read_table(p).to_pylist(); f['file_path'] = p = p[:-7] + 'avro'
+            schema = {'type': 'record', 'name': 'r', 'fields': [{'name': 'k', 'type': ['null', 'int'], 'field-id': 1}, {'name': 's', 'type': ['null', 'string'], 'field-id': 2}]}
+            with open(p, 'wb') as out: fastavro.writer(out, schema, rows)
+            f.update(file_format='AVRO', file_size_in_bytes=os.path.getsize(p), split_offsets=None)
+        manifests(n, change); make(n, 'delete from t where k % 3 = 0 or k between 5000 and 5100'); left = [k for k in range(15000) if k % 3 and not 5000 <= k <= 5100]
+        for what, q, want in (('as they lie', 'select k from t', left), ('with a filter', 'select k from t where k > 9000', [k for k in left if k > 9000]), ('up to a limit', 'select k from t limit 6000', left[:6000]),
+                              ('sorted', 'select k from t order by k desc', left[::-1]), ('counted', 'select count(s) from t', [len(left)]), ('through a limit', 'select count(*), sum(k) from (select k from t limit 4000)', [4000, sum(left[:4000])])):
+            got = [int(x) for r in run(n, q) for x in r]; total['right' if got == want else 'WRONG'] += 1
+            if got != want: print('WRONG', f'version {v}: rows of Avro files after a delete,', what, '\n    expected', len(want), want[:6], '\n    got     ', len(got), got[:6])
+
+
+for f in (forbidden, promoted, unknown, with_rows, projected, sorted_otherwise, claims, summaries, keyed, void_keys, missing, least, places, around, by_number):
     if sys.argv[2:] and f.__name__ not in sys.argv[2:]: continue
     try: f()
     except (ValueError, Crash) as e: total['WRONG'] += 1; print('WRONG', f.__name__, 'stopped:', str(e)[:500])
