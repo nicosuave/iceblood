@@ -378,6 +378,16 @@ def check_orphans():
         assert ends(int(out.stdout)), end
 
 
+def check_log():
+    """Standard output is for answers, so a log can't go there. It can stay in memory."""
+    with connect() as c:
+        raises(iceblood.Error, lambda: c.sql("SET logging_sink = 'stdout'"), "stdout")
+        raises(iceblood.Error, lambda: c.sql("CALL enable_logging(storage = 'stdout')"), "stdout")
+        c.sql("CALL enable_logging('QueryLog')")
+        assert c.sql("SELECT 1").fetchall() == [(1,)]
+        assert ("SELECT 1",) in c.sql("SELECT message FROM duckdb_logs").fetchall()
+
+
 def check_dbapi():
     assert (iceblood.apilevel, iceblood.paramstyle) == ("2.0", "qmark")
     with connect() as c, c.cursor() as cur:
