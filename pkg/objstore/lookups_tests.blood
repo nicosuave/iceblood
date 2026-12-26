@@ -51,44 +51,76 @@ priv fn tell_of(l: Loop, a: Address, got: Result<Vec<std.sys.SocketAddr>, StoreE
 
 priv fn tell(p: Pool, a: Address, got: Result<Vec<std.sys.SocketAddr>, StoreError>, now: u64) -> Result<Vec<std.sys.SocketAddr>, StoreError> { p.loops[0].with(|mut l: Loop| -> Result<Vec<std.sys.SocketAddr>, StoreError> { tell_of(l, a, got, now) }) }
 
-/// The first answer takes a second and a half, as if its packet had been lost.
-priv layer SlowOnce(): std.sys.Dns {
+test "positive and negative DNS entries expire on the supplied clock" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sim.SimClockStore, std.sim.SimClock, std.sys.Dns.Memory } {
+        let p: Pool = Pool.open(StoreConfig {}, 2)?
+        defer p.close()
+        let good: Address = parse_address("https://found.example.com")?
+        let missing: Address = parse_address("https://missing.example.com")?
+        // The loop's clock has a different origin from the span recorder's.
+        std.sim.ClockCtrl.advance(1u64 << 60)
+        p.record()
+        std.sys.DnsTable.set(good.host, ["192.0.2.1"])
+        assert lookup_ok(p, 0, good) && !lookup_ok(p, 0, missing)
+        std.sys.DnsTable.set(missing.host, ["192.0.2.2"])
+        std.sim.ClockCtrl.advance(UNKNOWN_NS - 1)
+        assert !lookup_ok(p, 1, missing)
+        std.sim.ClockCtrl.advance(1)
+        assert lookup_ok(p, 1, missing) && p.stats().lookups == 3
+        std.sim.ClockCtrl.advance(ADDRS_NS - UNKNOWN_NS - 1)
+        assert lookup_ok(p, 1, good) && p.stats().lookups == 3
+        std.sim.ClockCtrl.advance(1)
+        assert lookup_ok(p, 1, good) && p.stats().lookups == 4
+        let got: trace.Recording = p.recorded()
+        let end: u64 = std.perf.now_ns()
+        let spans: Vec<u64> = [s.to_ns for s in got.spans if s.name == "look up"]
+        assert spans.len() == 4 && spans.all(|at: u64| -> bool { at <= end })
+    }
+}
+
+/// The first lookup can't finish until another loop has started its replacement.
+priv layer SlowOnce(): std.sys.Dns needs { std.sim.ClockCtrl } {
     let asked: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+    let second: std.sync.Semaphore = std.sync.Semaphore.new(0)
 
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
         let n: u64 = Shared.with_mutex<u64, u64>(asked, |mut n: u64| -> u64 {
             n += 1
             n
         })
-        if n == 1 { let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.nanos(1_500_000_000)) }
+        if n == 1 {
+            std.sim.ClockCtrl.advance(AGAIN_NS)
+            if !second.acquire_timeout(1, std.time.seconds(5)) { fail .NotFound { host: host.clone() } }
+        } else { second.release(1) }
         ["192.0.2.1"]
     }
 }
 
-priv fn time_lookup(p: Pool, k: u64, a: Address) -> u64 needs { std.sys.Dns } {
-    let from: u64 = std.perf.now_ns()
-    let ok: bool = p.loops[k].with(|mut l: Loop| -> bool { (try find_server(mut l, a, true)) is .Ok(_) })
-    if ok { std.perf.now_ns() - from } else { 0 }
-}
-
 test "a lookup that hangs holds up one loop only" {
-    provide { objstore.Host, std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.tasks.PoolTasks, std.sim.SimClockStore, std.sim.SimClock, SlowOnce } {
         let p: Pool = Pool.open(StoreConfig {}, 8)?
         defer p.close()
         let a: Address = parse_address("https://bucket.example.com")?
-        provide { SlowOnce } {
-            let took: Vec<u64> = std.tasks.run_workers<u64>(8, |k: u64| -> u64 { time_lookup(p, k, a) })
-            took.sort()
-            assert took[0] > 0 && took[6] < 1_400_000_000 && took[7] >= 1_400_000_000
-            assert p.stats().lookups == 2 && p.stats().lookup_ns >= 1_400_000_000
-        }
+        let ok: Vec<bool> = std.tasks.run_workers<bool>(8, |k: u64| -> bool { lookup_ok(p, k, a) })
+        assert ok.all(|b: bool| -> bool { b })
+        assert p.stats().lookups == 2 && p.stats().lookup_ns == AGAIN_NS
     }
 }
 
-/// Every answer takes 200 ms, and names that start with `no` have none.
-priv layer SlowEach(): std.sys.Dns {
+/// Neither a nor b can finish until both have started.
+priv layer Together(): std.sys.Dns {
+    let first: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let second: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
-        let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.nanos(200_000_000))
+        if host.starts_with("a.") {
+            first.release(1)
+            if !second.acquire_timeout(1, std.time.seconds(5)) { fail .NotFound { host: host.clone() } }
+        }
+        if host.starts_with("b.") {
+            second.release(1)
+            if !first.acquire_timeout(1, std.time.seconds(5)) { fail .NotFound { host: host.clone() } }
+        }
         if host.starts_with("no") { fail .NotFound { host: host.clone() } }
         ["192.0.2.1"]
     }
@@ -101,11 +133,9 @@ test "several names are looked up side by side" {
         let names: Vec<str> = ["a", "b", "no", "a", "c", "d"]
         let all: Vec<Address> = []
         for n in names { all.push(parse_address("https://$n.example.com")?) }
-        provide { SlowEach } {
-            let from: u64 = std.perf.now_ns()
+        provide { Together, std.sys.Clock.Fixed } {
             p.loops[0].with(|mut l: Loop| { find_servers(mut l, all, |qs: Vec<Question>| -> Vec<Answered> { std.tasks.run_workers<Answered>(qs.len(), |k: u64| -> Answered { qs[k].ask() }) }) })
-            // One after the other takes a second.
-            assert std.perf.now_ns() - from < 800_000_000 && p.stats().lookups == 5
+            assert p.stats().lookups == 5
             // Other loops know what came of it, and whoever has no threads for it gets the same.
             let known: Vec<bool> = p.loops[1].with(|mut l: Loop| -> Vec<bool> { [(try find_server(mut l, a, true)) is .Ok(_) for a in all] })
             assert known == [true, true, false, true, true, true] && p.stats().lookups == 5

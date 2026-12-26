@@ -106,6 +106,18 @@ Kind of geometry.
 SELECT st_geometrytype('POINT (1 2)'::GEOMETRY);  -- 'POINT'
 ```
 
+### Coordinates
+
+`NULL` for a dimension that the geometry lacks.
+
+| Function | Returns | Description | Example |
+|---|---|---|---|
+| `st_x(geom)` | `DOUBLE` | X coordinate of a point | `st_x('POINT (1 2)'::GEOMETRY)` → `1.0` |
+| `st_y(geom)` | `DOUBLE` | Y coordinate of a point | `st_y('POINT (1 2)'::GEOMETRY)` → `2.0` |
+| `st_z(geom)`, `st_m(geom)` | `DOUBLE` | Z and M coordinate of a point | `st_z('POINT Z (1 2 3)'::GEOMETRY)` → `3.0` |
+| `st_xmin(geom)`, `st_ymin(geom)`, `st_zmin(geom)`, `st_mmin(geom)` | `DOUBLE` | Least coordinate | `st_ymin('LINESTRING (0 1, 2 3)'::GEOMETRY)` → `1.0` |
+| `st_xmax(geom)`, `st_ymax(geom)`, `st_zmax(geom)`, `st_mmax(geom)` | `DOUBLE` | Greatest coordinate | `st_xmax('LINESTRING (0 1, 2 3)'::GEOMETRY)` → `2.0` |
+
 ### st_intersects_extent
 
 `st_intersects_extent(a GEOMETRY, b GEOMETRY) → BOOLEAN`
