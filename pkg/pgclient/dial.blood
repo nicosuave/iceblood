@@ -1,0 +1,301 @@
+/// Opening a connection: TCP, TLS, login.
+namespace pgclient
+
+/// A code for `SSLRequest`, where the version of the protocol would be.
+priv const SSL_REQUEST: u32 = 80_877_103
+priv const PROTOCOL: u32 = 196_608
+
+priv fn told(b: Broken) -> str {
+    match b {
+        .Ended { what } => what.clone()
+        .TimedOut => "it took too long"
+        .Stopped => "interrupted"
+    }
+}
+
+/// As an error from before the login was complete.
+priv fn unsent(c: Config, b: Broken) -> Error {
+    if b is .Stopped { return .Stopped }
+    .Connect { what: "${place(c)}: ${told(b)}" }
+}
+
+priv fn place(c: Config) -> str { plain("${c.host}:${c.port}") }
+
+/// What to check a certificate with.
+priv struct Trust {
+    priv roots: tls.TrustStore,
+    priv check: tls.ServerCheck,
+}
+
+priv fn trust_of(c: Config) -> Trust needs { std.sys.TlsRoots, std.sys.Fs } fails { Error } {
+    let own: bool = c.sslrootcert.len() > 0 && c.sslrootcert != "system"
+    let check: tls.ServerCheck = match c.mode() {
+        .VerifyFull => .Full
+        .VerifyCa => .Path
+        .Require if own => .Path
+        _ => .None
+    }
+    if check == .None { return Trust { roots: tls.TrustStore.new(), check: check } }
+    if !own { return Trust { roots: tls.TrustStore.system() catch { _ => fail .Tls { what: "the system's certificate authorities can't be read" } }, check: check } }
+    let pem: Vec<u8> = std.sys.Fs.read(c.sslrootcert) catch { _ => fail .Tls { what: "sslrootcert can't be read" } }
+    let roots: tls.TrustStore = tls.TrustStore.from_pem(pem) catch { _ => fail .Tls { what: "sslrootcert isn't a PEM file" } }
+    if roots.len() == 0 { fail .Tls { what: "sslrootcert has no certificate that can be used" } }
+    Trust { roots: move roots, check: check }
+}
+
+/// Connects and logs in. Fails with `Stopped` soon after `stopped` returns true.
+pub fn Conn.open(config: Config, stopped: || -> bool from {}) -> Conn needs { pgclient.Host, std.sys.Fs } fails { Error } {
+    config.check()?
+    let c: Config = config.complete()
+    let until: u64 = std.sys.Clock.now() + c.connect_timeout_ms * 1_000_000
+    let mode: SslMode = c.mode()
+    if mode == .Disable { return open_one(c, .None, until, stopped)? }
+    let t: Trust = trust_of(c)?
+    let first: Result<Conn, Error> = try open_one(c, .Some(t), until, stopped)
+    let retry: bool = if first is .Err(e) { e is .Tls { .. } && mode == .Prefer } else { false }
+    match move first {
+        .Ok(conn) => conn
+        .Err(e) => {
+            // As libpq, `prefer` goes on without TLS, such as for a server that has only TLS 1.2.
+            if !retry { fail e }
+            open_one(c, .None, until, stopped)?
+        }
+    }
+}
+
+/// [[Conn.open]] without a way to stop it.
+pub fn Conn.connect(config: Config) -> Conn needs { pgclient.Host, std.sys.Fs } fails { Error } { Conn.open(config, || false)? }
+
+priv fn open_one(c: Config, trust: Option<Trust>, until: u64, stopped: || -> bool from {}) -> Conn needs { pgclient.Host } fails { Error } {
+    let l: Line = dial(c, until, stopped)?
+    let secured: Result<bool, Error> = if trust is .Some(t) { try secure(mut l, c, t, until, stopped) } else { .Ok(false) }
+    let conn = Conn { line: move l, status: .Idle, limit_ms: c.query_timeout_ms, salted: .None, open: true }
+    let done: Result<(), Error> = match secured {
+        .Err(e) => .Err(e)
+        .Ok(tls) => try start(mut conn, c, tls, until, stopped)
+    }
+    if done is .Err(e) {
+        hang_up(mut conn)
+        conn.close()
+        fail e
+    }
+    conn
+}
+
+/// A TCP connection to the first address that takes one.
+priv fn dial(c: Config, until: u64, stopped: || -> bool from {}) -> Line needs { pgclient.Host } fails { Error } {
+    let to: str = if c.hostaddr.len() > 0 { c.hostaddr.clone() } else { c.host.clone() }
+    let ips: Vec<str> = std.sys.Dns.resolve(to) catch { _ => fail .Connect { what: "can't find the host ${plain(to)}" } }
+    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(ips, c.port) catch { _ => fail .Connect { what: "the host ${plain(to)} has no usable address" } }
+    let last: Error = .Connect { what: "can't find the host ${plain(to)}" }
+    for i in 0..addrs.len() {
+        // An address that doesn't answer leaves the others their share of the time.
+        let now: u64 = std.sys.Clock.now()
+        let share: u64 = if now >= until { now } else { now + (until - now) / (addrs.len() - i) }
+        let got: Result<Line, Broken> = try dial_one(addrs[i], share, stopped)
+        match move got {
+            .Ok(l) => return move l
+            .Err(b) => {
+                last = unsent(c, b)
+                if b is .Stopped { break }
+            }
+        }
+    }
+    fail last
+}
+
+priv fn dial_one(to: std.sys.SocketAddr, until: u64, stopped: || -> bool from {}) -> Line needs { pgclient.Host } fails { Broken } {
+    let refused: Broken = .Ended { what: "the connection was refused" }
+    let begun: std.os.TcpConnectStart = std.sys.Net.connect_start(to) catch { _ => fail refused }
+    let fd: std.os.Fd = match move begun {
+        .Connected { fd } => move fd
+        .InProgress { fd } => move fd
+    }
+    let p: std.sys.Poller = std.sys.Poll.open() catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail .Ended { what: "the system has no room for another poller" }
+    } }
+    let ready: Result<(), Broken> = try {
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable)) catch { _ => fail Broken.Ended { what: "the socket can't be polled" } }
+        await_event(mut p, until, stopped)?
+        std.sys.Net.connect_finish(fd) catch { _ => fail refused }
+    }
+    let l = Line { wire: .Plain { fd: move fd }, poller: move p, rx: std.bytes.Bytes.new(), at: 0 }
+    if ready is .Err(b) {
+        l.close()
+        fail b
+    }
+    l
+}
+
+/// Asks for TLS and shakes hands. Returns whether the connection is encrypted now.
+priv fn secure(mut l: Line, c: Config, t: Trust, until: u64, stopped: || -> bool from {}) -> bool needs { pgclient.Host } fails { Error } {
+    let ask: Vec<u8> = []
+    push_u32(mut ask, 8)
+    push_u32(mut ask, SSL_REQUEST)
+    l.send(ask, until, stopped) catch { b => fail unsent(c, b) }
+    l.fill(1, until, stopped) catch { b => fail unsent(c, b) }
+    let said: u8 = l.rx.view_of()[0]
+    // Anything after the one byte came unencrypted, and would be taken for the server's later (CVE-2021-23222).
+    if l.rx.len() > 1 { fail .Tls { what: "the server sent more than its answer to SSLRequest" } }
+    l.rx.clear()
+    if said == 'N' {
+        if c.mode() == .Prefer { return false }
+        fail .Tls { what: "the server has none, and sslmode asks for it" }
+    }
+    if said != 'S' { fail .Connect { what: "${place(c)} doesn't answer like PostgreSQL" } }
+    let seed: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    if seed.len() != 32 { fail .Tls { what: "the system has no random numbers" } }
+    // Without a check the name is only a hint for the server, and some hosts have none that TLS allows.
+    let name: tls.ServerName = tls.ServerName.parse(c.host) catch { _ => if t.check == .Full { fail .Tls { what: "the host's name can't be in a certificate" } } else { tls.ServerName.Dns { name: "localhost" } } }
+    let fd: std.os.Fd = match l.take() {
+        .Plain { fd } => move fd
+        other => {
+            drop_wire(move other)
+            fail .Tls { what: "the connection is closed" }
+        }
+    }
+    let cfg = tls.ClientConfig { server_name: move name, roots: t.roots.clone(), alpn: ["postgresql"], check: t.check }
+    let hs: tls.io.Handshake = tls.io.Handshake.client_manual(cfg, move fd, tls.array32(seed), std.sys.Clock.wall())
+    loop (now: tls.io.Handshake = move hs) {
+        let next: tls.io.Drive = now.advance() catch { e => fail .Tls { what: why(e, c.host) } }
+        match move next {
+            .Open { stream } => {
+                l.put(.Tls { s: move stream })
+                break
+            }
+            .Waiting { hs: again } => {
+                std.sys.Poll.modify_fd(mut l.poller, again.borrow_fd(), std.sys.Token { raw: 0 }, wants(again.wants_write())) ?? ()
+                let waited: Result<(), Broken> = try await_event(mut l.poller, until, stopped)
+                if waited is .Err(b) {
+                    again.close()
+                    fail unsent(c, b)
+                }
+                continue(move again)
+            }
+        }
+    }
+    true
+}
+
+priv fn why(e: tls.Error, host: str) -> str {
+    match e {
+        .Cert { fault, .. } => match fault {
+            .UnknownIssuer => "the certificate isn't from an authority that is trusted: name one with sslrootcert"
+            .NameMismatch => "the certificate isn't for ${plain(host)}"
+            .Expired => "the certificate has expired"
+            // libpq takes one that is in `sslrootcert` itself. The TLS library doesn't.
+            .CaAsLeaf => "the server uses the certificate of an authority as its own. Sign one for the server with it, and leave the authority's in sslrootcert"
+            f => "the certificate was refused ($f)"
+        }
+        .Io { .. } | .Truncated { .. } => "the server closed the connection"
+        other => "the handshake failed ($other)"
+    }
+}
+
+/// The startup message and the login.
+priv fn start(mut conn: Conn, c: Config, encrypted: bool, until: u64, stopped: || -> bool from {}) needs { pgclient.Host } fails { Error } {
+    let body: Vec<u8> = []
+    push_u32(mut body, PROTOCOL)
+    // PgBouncer takes these and refuses others. The last one makes `quote_str` safe for texts with a backslash.
+    let settings: Vec<(str, str)> = [("user", c.user.clone()), ("database", c.database.clone()), ("client_encoding", "UTF8"), ("DateStyle", "ISO, YMD"), ("TimeZone", "UTC"), ("standard_conforming_strings", "on")]
+    if c.application_name.len() > 0 { settings.push(("application_name", c.application_name.clone())) }
+    if c.options.len() > 0 { settings.push(("options", c.options.clone())) }
+    for (k, v) in settings {
+        push_text(mut body, k)
+        push_text(mut body, v)
+    }
+    body.push(0)
+    let first: Vec<u8> = []
+    push_u32(mut first, (body.len() + 4).to_u32())
+    first.push_bytes(body)
+    conn.line.send(first, until, stopped) catch { b => fail unsent(c, b) }
+    let state: Scram = .Idle
+    let welcome: bool = false
+    loop {
+        let m: Message = conn.line.message(MOST_BEFORE_LOGIN, until, stopped) catch { b => fail unsent(c, b) }
+        match m.tag {
+            'R' => {
+                if welcome { fail login("the server asks for a login after it accepted one") }
+                let kind: u32 = u32_at(m.body, 0) ?? fail login("the server's request can't be read")
+                let rest: Vec<u8> = m.body[4..m.body.len()].to_vec()
+                let reply: Option<Vec<u8>> = answer(mut state, c, kind, rest, encrypted)?
+                if kind == 0 { welcome = true }
+                if reply is .Some(r) { conn.line.send(framed('p', r), until, stopped) catch { b => fail unsent(c, b) } }
+            }
+            'E' => {
+                let e: Refusal = refusal(m.body)
+                fail .Login { code: e.code, message: e.message }
+            }
+            'Z' => {
+                if !welcome { fail login("the server is ready without a login") }
+                break
+            }
+            // Settings, the key for cancelling, notices, and an older version of the protocol than asked for.
+            'S' | 'K' | 'N' | 'v' => {}
+            _ => fail .Connect { what: "${place(c)} doesn't answer like PostgreSQL" }
+        }
+    }
+    if move state is .Proved { salted } { conn.salted = .Some(move salted) }
+}
+
+/// The answer to one request of the login. A server that accepts without the proof that SCRAM asks of it isn't believed.
+priv fn answer(mut state: Scram, c: Config, kind: u32, rest: Vec<u8>, encrypted: bool) -> Option<Vec<u8>> needs { std.sys.Random } fails { Error } {
+    let now: Scram = std.mem.replace<Scram>(mut state, .Idle)
+    match (kind, move now) {
+        (0, .Idle) => .None
+        (0, .Proved { salted }) => {
+            state = .Proved { salted: move salted }
+            .None
+        }
+        (0, _) => fail login("the server accepted without proving that it knows the password")
+        (3, .Idle) => {
+            if c.password.len() == 0 { fail login("the server asks for a password") }
+            if !encrypted && c.mode() != .Disable && !is_near(c) { fail login("the server asks for the password in plain text on a connection without TLS: use sslmode=verify-full, or sslmode=disable to send it") }
+            let out: Vec<u8> = []
+            push_text(mut out, c.password)
+            .Some(move out)
+        }
+        (5, .Idle) => {
+            if c.password.len() == 0 { fail login("the server asks for a password") }
+            if rest.len() != 4 { fail login("the server's MD5 challenge can't be read") }
+            let out: Vec<u8> = []
+            push_text(mut out, md5_answer(c.user, c.password, rest))
+            .Some(move out)
+        }
+        (10, .Idle) => {
+            if c.password.len() == 0 { fail login("the server asks for a password") }
+            let offered: str = std.text.from_utf8_lossy(rest)
+            if !offered.split("\0").contains("SCRAM-SHA-256") { fail login("the server offers no login that is supported") }
+            let raw: Vec<u8> = std.sys.Random.bytes(18) catch { _ => fail login("the system has no random numbers") }
+            let nonce: str = std.enc.base64_str(raw, .Standard)
+            let first: str = "n,,n=,r=$nonce"
+            let out: Vec<u8> = []
+            push_text(mut out, "SCRAM-SHA-256")
+            push_u32(mut out, first.len().to_u32())
+            out.push_bytes(first)
+            state = .Begun { nonce: move nonce }
+            .Some(move out)
+        }
+        (11, .Begun { nonce }) => {
+            let challenge: str = std.text.from_utf8(rest) catch { _ => fail login("the server's SCRAM challenge can't be read") }
+            let p: Proof = scram_answer(Login { password: c.password.clone(), nonce: move nonce }, challenge, c.salted)?
+            let Proof { text, expected, salted } = move p
+            state = .Answered { expected: move expected, salted: move salted }
+            .Some(std.bytes.of_str(text))
+        }
+        (12, .Answered { expected, salted }) => {
+            if !scram_proves(std.text.from_utf8_lossy(rest), expected) { fail login("the server doesn't know the password: it may not be the one it says it is") }
+            state = .Proved { salted: move salted }
+            .None
+        }
+        (10 | 11 | 12, _) => fail login("the server's SCRAM messages are out of order")
+        _ => fail login("the server asks for a kind of login that isn't supported ($kind)")
+    }
+}
+
+/// Whether the connection stays on this machine.
+priv fn is_near(c: Config) -> bool {
+    let to: str = if c.hostaddr.len() > 0 { c.hostaddr.clone() } else { c.host.clone() }
+    to == "localhost" || to == "::1" || to.starts_with("127.")
+}

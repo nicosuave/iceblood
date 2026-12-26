@@ -1,0 +1,150 @@
+/// Statements on an open connection, with the simple query protocol, which PgBouncer passes on in all its modes.
+namespace pgclient
+
+/// What the server said about transactions after the last statement.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// No transaction block is open.
+    Idle
+    Open
+    /// One is open, and has failed: only `ROLLBACK` works.
+    Failed
+}
+
+/// A connection after login. One caller at a time.
+pub struct Conn {
+    priv line: Line,
+    priv status: Status,
+    /// See [[Config.query_timeout_ms]].
+    pub limit_ms: u64,
+    priv salted: Option<Salted>,
+    priv open: bool,
+}
+
+/// What one statement returned.
+@derive(Eq, Show)
+pub struct Answer {
+    /// Empty for a statement without a result.
+    pub columns: Vec<str> = [],
+    /// Values as PostgreSQL writes them.
+    pub rows: Vec<Vec<Option<str>>> = [],
+    /// Rows that were changed or returned. `None` for statements that have no such number, such as `BEGIN`.
+    pub affected: Option<u64> = .None,
+}
+
+pub fn Conn.status(c: Conn) -> Status { c.status }
+
+/// Whether another statement can be sent. An idle connection that the server has closed meanwhile still says yes.
+pub fn Conn.is_open(c: Conn) -> bool { c.open }
+
+/// The password as SCRAM salted it, for [[Config.salted]] of the next connection, which saves it a few milliseconds.
+pub fn Conn.salted(c: Conn) -> Option<Salted> { c.salted.clone() }
+
+/// Says goodbye if the connection is open.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Conn { line, open, .. } = move c
+    if open {
+        let sent: Result<(), Broken> = try line.send(framed('X', []), std.sys.Clock.now() + HEAR_NS, || false)
+        let _ = sent is .Ok(_)
+    }
+    line.close()
+}
+
+priv fn hang_up(mut c: Conn) needs { std.sys.Net } {
+    c.open = false
+    c.line.put(.Gone)
+}
+
+/// One statement. Several fail after they have run, so those need [[Conn.query_multi]].
+pub fn Conn.query(mut c: Conn, sql: str) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let all: Vec<Answer> = c.query_multi(sql)?
+    if all.len() != 1 { fail .Server { code: "", message: "one statement was expected, not ${all.len()}" } }
+    all.swap_remove(0) catch { _ => fail .Server { code: "", message: "no answer" } }
+}
+
+/// All statements of `sql`, separated by `;`, in one round trip: an [[Answer]] for each. Outside a transaction block they are one
+/// transaction, but each sees its own snapshot. For one snapshot, start with `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`.
+pub fn Conn.query_multi(mut c: Conn, sql: str) -> Vec<Answer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } { c.query_until(sql, || false)? }
+
+/// [[Conn.query_multi]] that fails with `Stopped` soon after `stopped` returns true.
+pub fn Conn.query_until(mut c: Conn, sql: str, stopped: || -> bool from {}) -> Vec<Answer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !c.open { fail .Connect { what: "the connection is closed" } }
+    if sql.contains("\0") { fail .Server { code: "22021", message: "the statement has a NUL byte" } }
+    let body: Vec<u8> = []
+    push_text(mut body, sql)
+    let until: u64 = std.sys.Clock.now() + c.limit_ms * 1_000_000
+    let got: Result<Vec<Answer>, Error> = try {
+        c.line.send(framed('Q', body), until, stopped) catch { b => fail lost(b) }
+        c.answers(until, stopped)?
+    }
+    if got is .Err(e) && !(e is .Server { .. }) { hang_up(mut c) }
+    match move got {
+        .Ok(a) => move a
+        .Err(e) => fail e
+    }
+}
+
+priv fn lost(b: Broken) -> Error { if b is .Stopped { .Stopped } else { .Lost { code: "", what: told(b) } } }
+
+priv fn unread() -> Error { .Lost { code: "", what: "the server's answer can't be read" } }
+
+/// Reads up to `ReadyForQuery`. Without it nothing is known for certain, not even after an error.
+priv fn Conn.answers(mut c: Conn, until: u64, stopped: || -> bool from {}) -> Vec<Answer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let out: Vec<Answer> = []
+    let now = Answer {}
+    let described: bool = false
+    let refused: Option<Refusal> = .None
+    let size: u64 = 0
+    loop {
+        let m: Message = c.line.message(MOST_MESSAGE, until, stopped) catch { b => {
+            // What the server said last explains more than that it hung up.
+            if refused is .Some(r) && !(b is .Stopped) { fail .Lost { code: r.code, what: r.message } }
+            fail lost(b)
+        } }
+        size += m.body.len()
+        if size > MOST_MESSAGE { fail .Lost { code: "", what: "the answer is larger than 1 GB" } }
+        match m.tag {
+            'T' => {
+                now.columns = names_in(m.body) ?? fail unread()
+                described = true
+            }
+            'D' => {
+                if !described { fail unread() }
+                now.rows.push(values_in(m.body, now.columns.len()) ?? fail unread())
+            }
+            'C' => {
+                now.affected = affected_in(text_at(m.body, 0) ?? fail unread())
+                out.push(std.mem.replace<Answer>(mut now, Answer {}))
+                described = false
+            }
+            // An empty statement.
+            'I' => {}
+            'E' => {
+                let r: Refusal = refusal(m.body)
+                if r.fatal { fail .Lost { code: r.code, what: r.message } }
+                if refused is .None { refused = .Some(move r) }
+            }
+            'Z' => {
+                c.status = match if m.body.len() == 1 { m.body[0] } else { 0u8 } {
+                    'I' => .Idle
+                    'T' => .Open
+                    'E' => .Failed
+                    _ => fail unread()
+                }
+                break
+            }
+            // Notices, settings that changed, notifications.
+            'N' | 'S' | 'A' => {}
+            // COPY needs an answer of the client, which never comes.
+            _ => fail unread()
+        }
+    }
+    if refused is .Some(r) { fail .Server { code: r.code, message: r.message } }
+    out
+}
+
+/// `name` in double quotes.
+pub fn quote_ident(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// `s` in single quotes. Backslashes stay as they are, as `standard_conforming_strings` is on in our connections.
+pub fn quote_str(s: str) -> str { "'${s.replace("'", "''")}'" }
