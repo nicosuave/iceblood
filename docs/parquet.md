@@ -25,7 +25,7 @@ SELECT * FROM glob('data/*');
 
 | Option | Description |
 |---|---|
-| `filename` | Adds a string column with each row's file path (`filename = 'source'` customizes the column name). Virtual columns `filename`, `file_row_number`, and `file_index` can also be selected directly by name |
+| `filename` | Adds a string column with each row's file path (`filename = 'source'` customizes the column name). Virtual columns `filename`, `file_row_number`, `file_row_group_number`, and `file_index` can also be selected directly by name. A filter on `file_row_group_number`, the 0-based number of the row group in its file, skips other row groups |
 | `file_row_number` | Adds a column with each row's 0-based index within its file |
 | `union_by_name` | Merges files with differing schemas: missing columns produce `NULL`, and differing types widen to a common supertype, also inside lists, maps and structs, whose fields are matched by name. Reads footers from all matching files upfront |
 | `schema` | Names, types and defaults of the columns, found by field id or by name ([below](#given-schemas)) |
