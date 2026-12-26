@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ALTER TABLE .. RENAME TO for tables in a directory: random changes and renames against a model, all snapshots included,
-renames that were stopped between their two steps, renames killed at any moment, and renames beside another writer.
+renames that were stopped between their two steps, renames killed at any moment, renames beside
+another writer, and several writers and renames at once.
 
     python3 tests/writes/renames.py BIN [SEED [ROUNDS]]
 """
@@ -143,6 +144,29 @@ def beside_a_writer(r):
     shutil.rmtree(root)
 
 
+def crowded(r):
+    """Several writers and several who rename, some of them killed: one table is left, with every row that a writer was told is there."""
+    root = tempfile.mkdtemp()
+    ask(root, "create table a(i int, s varchar)")
+    write = "for i in $(seq 1 25); do for t in a b c; do if %s --no-init --folder %s \"insert into $t values ($i, '%s$t')\" >/dev/null 2>&1; then echo $i %s$t; fi; done; done"
+    ws = [subprocess.Popen(["bash", "-c", write % (BIN, root, w, w)], stdout=subprocess.PIPE, text=True) for w in "xy"]
+    moved = 0
+    while any(w.poll() is None for w in ws):
+        ps = [subprocess.Popen([BIN, "--no-init", "--folder", root, "alter table %s rename to %s" % tuple(r.sample("abc", 2))], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        if r.random() < 0.3:
+            time.sleep(r.random() * 0.03)
+            ps[0].send_signal(signal.SIGKILL)
+        for q in ps:
+            err = q.communicate()[1].strip()
+            moved += q.returncode == 0
+            if any(x in err for x in ("can't read", "its metadata says", "lost", "panic")): check(f"{root} rename", err, "")
+    there = [t for t in "abc" if ask(root, f"select 1 from {t}", ok=False).returncode == 0]
+    check(f"{root} crowded, tables", len(there), 1)
+    said = sorted((int(a), b) for w in ws for a, b in (x.split() for x in w.stdout.read().splitlines()))
+    for t in there: check(f"{root} crowded, {moved} renames", content(root, t), said)
+    if not wrong: shutil.rmtree(root)
+
+
 for k in range(ROUNDS):
     r = random.Random(SEED * 1000 + k)
     random_changes(r)
@@ -150,5 +174,6 @@ for k in range(ROUNDS):
     if k % 4 == 0:
         killed(r)
         beside_a_writer(r)
+        crowded(r)
 print(f"{ROUNDS} rounds from seed {SEED}, {wrong} wrong")
 sys.exit(wrong > 0)

@@ -99,7 +99,7 @@
   snapshot isolation in Python says what each query must see and what the table has after each `COMMIT`.
 - `triggers_random.py ICEBLOOD SEED [ROUNDS] [-v]`: random triggers, before and after, for each statement and each row, with transition tables, that
   fire each other or fail, and random writes that fire them, alone or in transactions. All tables are compared with DuckDB's after each. Needs PyIceberg
-- `renames.py ICEBLOOD [SEED [ROUNDS]]`: `ALTER TABLE .. RENAME TO` in a folder. Random changes and renames against a model with all snapshots, a rename stopped between its two steps, renames killed at any moment, and renames beside another process that inserts.
+- `renames.py ICEBLOOD [SEED [ROUNDS]]`: `ALTER TABLE .. RENAME TO` in a folder. Random changes and renames against a model with all snapshots, a rename stopped between its two steps, renames killed at any moment, renames beside another process that inserts, and two processes that rename, some killed, beside two that insert.
 - `sequences_race.py ICEBLOOD [--seed N] [--writers N] [--steps N] [--rounds N]`: stored sequences, in a folder and in a catalog. Random ones used from one session at a
   time against DuckDB, then many sessions that take numbers at once in queries, inserts, transactions, and statements that fail, where no number may come twice. Takes 5 s.
 - `view_names.py ICEBLOOD SEED [VIEWS]`: which tables views read, made at random in several schemas whose tables have the same names, against DuckDB, in a folder and
