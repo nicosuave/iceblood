@@ -34,7 +34,7 @@ Cold times include opening the tables; iceblood opens them inside the query, so 
 
 <!-- results of README.md -->
 
-With opening the tables, iceblood is the fastest on all 99 queries, cold and warm. Counting only its own opening, DataFusion is faster on 31. Without the data cache, DuckDB on the Parquet files is faster on 73 warm queries and ClickHouse on 54 of 93. The times cover the 93 queries that ClickHouse runs too.
+With opening the tables, iceblood is the fastest on all 99 queries, cold and warm. Counting only its own opening, DataFusion is faster on 31. Without its data cache, iceblood downloads the data again on every warm run, while DuckDB and ClickHouse keep theirs in memory: DuckDB on the Parquet files is then faster on 73 queries and ClickHouse on 54 of 93. The times cover the 93 queries that ClickHouse runs too.
 
 [Link, settings, per-query times](../../docs/benchmarks/tpcds-sf10.md)
 
