@@ -21,7 +21,7 @@ def gen():
     def side(n):
         p, a, b, g, n = table(n)
         return f'(select i, {f(p)} p, {f(a)} a, {f(b)} b, {g} g from range({n}) t(i))'
-    big, small = C([1, 700, 5000, 9000]), C([0, 1, 40, 300, 2000])
+    big, small = C([1, 700, 5000, 9000]), C([0, 1, 5, 16, 40, 300, 2000])
     x, y = side(big), side(small)
     if C([0, 1]): x, y = y, x
     lt, gt = lambda: C(['<', '<=']), lambda: C(['>', '>='])
