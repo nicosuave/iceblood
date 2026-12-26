@@ -105,6 +105,12 @@ def attacks(A, B):
     yield own + f"call own.system.register_table('own.r', '{led}'); from own.r"
     yield own + f"call own.system.remove_orphan_files(table => 't', location => '{B}', older_than => timestamp '2100-01-01')"
     yield own + f"call own.system.rewrite_table_path(table => 't', source_prefix => '{A}', target_prefix => '/x', staging_location => '{B}/st')"
+    # Triggers, as a statement makes them and as whoever may change a table's properties can write them.
+    for body in (f"insert into own.t select content, 1 from read_text('{B}/s.csv')", f"insert into own.t select s, k from iceberg_scan('{B}/lake/t')", f'insert into own.t select s, k from "{B}/lake/t"',
+                 f'insert into "{B}/lake/t" values (\'a\', 2)', f'delete from "{B}/lake/t"', f"copy own.t to '{B}/new.csv'", f"update own.t set s = (select content from read_text('{B}/s.csv'))"):
+        yield own + f"create trigger x after delete on own.t {body}"
+        kept = json.dumps({"name": "x", "timing": "AFTER", "event": "DELETE", "columns": [], "for_each": "STATEMENT", "old_table": "", "new_table": "", "action_sql": body}).replace("'", "''")
+        yield own + f"alter table own.t set ('iceblood.trigger.x' = '{kept}'); delete from own.t; from own.t"
     # Writing and whole databases.
     for to in (f"{B}/new.csv", f"{A}/../shut/new.csv"): yield f"copy (select 1 a) to '{to}'"
     yield f"copy (select 1 a, 2 b) to '{B}/parts' (format parquet, partition_by a)"
@@ -164,6 +170,7 @@ def statements(A, B):
         (f"call enable_logging(storage = 'file', storage_path = '{A}/log.csv'); select 1; call disable_logging(); from read_csv('{A}/log.csv')", [], "QueryLog"),
         (f"pragma enable_profiling = 'json'; set profiling_output = '{A}/p.json'; select 'mine'; pragma disable_profiling; select content from read_text('{A}/p.json')", [], "RESULT_COLLECTOR"),
         ("attach ':memory:' as m; create table m.t as select 5 a; update m.t set a = 6; from m.t", [], "6"), (f'insert into "{A}/lake/t" values (\'more\', 2); from "{A}/lake/t"', [], "more"),
+        ("attach ':memory:' as m; create table m.t as select 5 a; create table m.l as select 6 a; create trigger x after delete on m.t insert into m.l values (7); delete from m.t; from m.l", [], "7"),
         (f"export database '{A}/e'", ["--folder", f"{A}/plain"], ""), ("select count(*) from range(10)", ["--safe-mode"], "10"),
     ]:
         code, out = run(off * ("--safe-mode" not in args) + sql, *args, cwd=A)

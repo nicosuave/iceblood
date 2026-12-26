@@ -11,11 +11,11 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | [Queries](queries.md) | `SELECT`, `FROM`, `WITH`, `VALUES`, `TABLE`, `PIVOT`, `UNPIVOT` |
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
 | [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] SEQUENCE`, `DROP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP [SECURE] VIEW` |
-| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
+| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE [OR REPLACE] TRIGGER`, `DROP TRIGGER`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries, DML, `CREATE TABLE AS`, and `COPY`), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version`, `PRAGMA enable_profiling`, `PRAGMA disable_profiling` |
-| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, `duckdb_extensions()`, `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed()`; `current_schema()`, `current_database()` |
+| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_triggers()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, `duckdb_extensions()`, `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM`, [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | [Maintenance](maintenance.md) | `CALL system.<procedure>(...)`. `CHECKPOINT`, `VACUUM`, and `ANALYZE` are accepted for scripts written for DuckDB and do nothing: every commit is durable, and the procedures compact files and collect statistics |
@@ -200,6 +200,35 @@ WINDOW w AS (
 | Unsupported | `SEEK`, `MATCH_NUMBER()`, `^`, `$`, `{- a -}`, and aggregates such as `median` and `list` |
 
 See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algorithm and benchmarks.
+
+## Triggers
+
+```sql
+CREATE TRIGGER trg_audit
+  AFTER UPDATE ON target
+  REFERENCING OLD TABLE AS o NEW TABLE AS n
+  FOR EACH STATEMENT
+  INSERT INTO audit SELECT n.id, o.val, n.val FROM o JOIN n ON o.id = n.id;
+
+CREATE TRIGGER trg_log
+  AFTER INSERT ON items
+  FOR EACH ROW
+  INSERT INTO log VALUES (NEW.id);
+
+DROP TRIGGER IF EXISTS trg_audit ON target;
+SELECT trigger_name, table_name, action_timing, event_manipulation, for_each FROM duckdb_triggers();
+```
+
+- **Only iceblood fires triggers**: Iceberg has no triggers, so iceblood keeps them in table properties (`iceblood.trigger.<name>`). Spark, Trino, DuckDB, and every other engine that writes to the table ignore them, and so do iceblood versions without triggers. If other engines write to a table, don't rely on its triggers for audit logs or derived tables: use [`table_changes`](tables.md#time-travel-and-branching), which sees the commits of every engine. Compaction and other [maintenance](maintenance.md) don't fire triggers.
+- **When they fire**: Once for each `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` (as `DELETE`), and `COPY ... FROM`, also if no row changes. Several triggers for the same event fire in the order of their names. `BEFORE` triggers can't change or skip rows. `UPDATE OF a, b` fires if the statement sets one of the columns, whether or not the value changes, and follows `RENAME COLUMN`.
+- **Transition tables**: `REFERENCING OLD TABLE [AS] <alias>` (`UPDATE`, `DELETE`) and `NEW TABLE [AS] <alias>` (`INSERT`, `UPDATE`) name the changed rows in `AFTER ... FOR EACH STATEMENT` triggers. The rows are kept in memory.
+- **`FOR EACH ROW`**: For `AFTER INSERT` with `NEW.<column>` and `AFTER DELETE` with `OLD.<column>`. The body is an `INSERT` or `DELETE` and runs as one statement over all changed rows, so it makes one commit. A table can't have `FOR EACH ROW` and `FOR EACH STATEMENT` triggers for the same event.
+- **Body**: One `INSERT`, `UPDATE`, `DELETE`, or `MERGE`, checked against its tables at `CREATE TRIGGER`. It can use temporary tables and tables in the same database, but no files and no other databases. It runs with the credentials of the session that changes the table, and unqualified names resolve in that session's current schema: qualify them if the table is written from several schemas.
+- **Errors and transactions**: An error in a trigger undoes the whole statement, and `ROLLBACK` undoes trigger writes and trigger DDL. A trigger that writes to another table makes the statement change two tables, so it needs what [a transaction over several tables](tables.md#transactions) needs. Triggers can fire each other up to 32 levels deep.
+- **Dropped tables**: `DROP TABLE` and `CREATE OR REPLACE TABLE` drop the table's triggers. Dropping or renaming a table that a body names is not refused, unlike in DuckDB: statements that fire the trigger then fail until it is dropped.
+- **Upserts and `MERGE`**: `INSERT ... ON CONFLICT` and `INSERT OR REPLACE` fire `INSERT` triggers only, as in DuckDB. `DO UPDATE` and `OR REPLACE` are refused if the table has `UPDATE` or `DELETE` triggers, or ones that read the new rows. `MERGE INTO` a table with triggers is refused.
+- **Not supported**: `INSTEAD OF`, `BEFORE ... FOR EACH ROW`, `UPDATE ... FOR EACH ROW`, `WHEN`, and temporary triggers.
+- **Introspection**: `duckdb_triggers()` lists the triggers with the statement that created them.
 
 ## Differences from DuckDB
 
