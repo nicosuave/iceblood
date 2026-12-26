@@ -10,6 +10,7 @@ Each script takes the `iceblood` binary first and works under a temporary direct
 | `cols.py BIN [SEED] [ROWS]` | Variant columns of a table of three Parquet files, each shredded in its own random way, also inside a struct and a list |
 | `fields.py BIN [SEED] [QUERIES] [ROWS]` | Queries that take only some fields of variants and filter by them, over fields with useful bounds and stretches of other types |
 | `write.py BIN [SEED] [ROWS]` | Tables that iceblood writes: random variants of every type and geometries as DuckDB reads them from the files, and the bounds in the manifests, read with PyIceberg, against the values |
+| `shredding.py BIN SEED N` | `COPY` with `SHREDDING`: random variants split by a random type, read back by iceblood and by DuckDB, and the columns against those that DuckDB writes |
 | `bytes.py BIN S3SIM [ROWS] [EVERY]` | The bytes that such queries read over the simulated S3 server (`blood build s3sim_app.main`), beside DuckDB's |
 | `more.py BIN` | Variants from ORC and Avro files, and as Arrow over HTTP |
 | `vectors.py BIN DIR [-v]` | The shredded files in a checkout `DIR` of apache/parquet-testing, those that have to be refused included. `-v` shows every answer |
