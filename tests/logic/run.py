@@ -61,9 +61,6 @@ MADE = re.compile(
 )
 # Options that count for all connections.
 SHARED = re.compile(r"\s*set\s+(?:global\s+)?(immediate_transaction_mode|default_null_order)\b", re.I)
-KEPT_ORDER = re.compile(r"\s*set\s+(?:global\s+|session\s+)?preserve_insertion_order\s*(?:=|to)\s*'?(\w+)", re.I)
-# A query that ends in a LIMIT, and what comes before it.
-LIMITED = re.compile(r"(\s*(?:select|from|with)\b.*?)\s+limit\s+\d+(?:\s+offset\s+\d+)?\s*;?\s*$", re.I | re.S)
 WHOLE = re.compile(r"\s*(?:create|drop)\b", re.I)
 # Files that name DuckDB's first database, or attach others, run in a database of that name, unless they need a second connection
 # or start again, which only tables in a directory outlast.
@@ -74,6 +71,10 @@ FILES = re.compile(r"'([^']*[/.][^']*)'")
 
 def words_of(sql):
     return set(re.findall(r"\w+", sql.lower()))
+
+
+# A query that ends with LIMIT, and what is before it.
+LIMITED = re.compile(r"\s*((?:select|from)\b.*?)\s+limit\s+\d+(?:\s+offset\s+\d+)?\s*;?\s*$", re.I | re.S)
 
 
 class Skipped(Exception):
@@ -107,8 +108,6 @@ class FileRun:
         self.database = "0"
         self.databases = {"": "0"}
         self.labels = {}
-        # Whether the test turned preserve_insertion_order off.
-        self.unordered = False
         self.threshold = 0
         self.loops = []
         self.skipping = 0
@@ -138,7 +137,6 @@ class FileRun:
     def close(self):
         for session in reversed(list(self.sessions.values())):
             session.close()
-        self.unordered = False
         self.sessions = {}
         self.shared = {}
 
@@ -260,8 +258,6 @@ class FileRun:
         """What the session answers, or None after noting why there is no answer."""
         try:
             answer = self.session(connection).run(sql)
-            if kept := KEPT_ORDER.match(sql):
-                self.unordered = kept[1].lower() in ("false", "off", "0")
             if self.options.engine == "iceblood" and (shared := SHARED.match(sql)):
                 self.shared[shared[1].lower()] = sql
                 for name in self.sessions:
@@ -312,22 +308,6 @@ class FileRun:
             expected = self.replaced("\n".join(record.expected))
             self.note(record, "passed", sql, f"expected {expected!r}, got {str(error)!r}")
 
-    def takes_any(self, record, sql, connection, rows):
-        """Whether `sql` is a LIMIT without an order, preserve_insertion_order is off, and both the rows and the expected ones
-        are among those that it has without the LIMIT."""
-        cut = LIMITED.match(sql)
-        if not cut or not self.unordered or re.search(r"\border\s+by\b", sql, re.I):
-            return False
-        wanted = compare.expected_rows([self.replaced(line) for line in record.expected], len(record.words[0]), len(rows))
-        if wanted is None or len(wanted) != len(rows):
-            return False
-        try:
-            types, columns = self.session(connection).run(cut[1])
-        except (engines.Failed, texts.Unwritten):
-            return False
-        every = collections.Counter(map(tuple, compare.shown(types, columns, None)))
-        return all(collections.Counter(map(tuple, some)) <= every for some in (rows, wanted))
-
     def query(self, record, sql=None):
         words = record.words
         sort, connection = "nosort", ""
@@ -351,7 +331,7 @@ class FileRun:
         if how == "wrong" and " for the label " in why and re.search(r"\blimit\b", sql, re.I) and not re.search(r"\border\s+by\b", sql, re.I):
             # Any rows are right, not only those of the query before.
             how = "order"
-        elif how == "wrong" and self.takes_any(record, sql, connection, rows):
+        elif how == "wrong" and self.are_some(sql, connection, rows, len(record.expected)):
             how = "order"
         if how in ("yes", "near"):
             self.note(record, "passed", sql, "near" if how == "near" else "")
@@ -363,6 +343,16 @@ class FileRun:
             got = "\n".join("\t".join(row) for row in rows[:20])
             self.failed(record, how, sql, f"{why}\ngot:\n{got}")
         return None
+
+    def are_some(self, sql, connection, rows, expected):
+        """Whether `rows` are what a query with LIMIT and no order may give: as many of the rows without the LIMIT as it says."""
+        whole = LIMITED.match(sql)
+        if not whole or re.search(r"\b(order\s+by|limit|sample)\b", whole[1], re.I) or len(rows) != expected:
+            return False
+        answer, error = self.ask(None, whole[1], connection)
+        if error or answer is None:
+            return False
+        return not collections.Counter(map(tuple, rows)) - collections.Counter(map(tuple, compare.shown(*answer, None)))
 
     def require(self, record):
         name, *rest = [w.lower() for w in record.words]
