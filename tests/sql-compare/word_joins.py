@@ -1,6 +1,6 @@
 """word_joins.py BIN [SEED [N [ROWS]]]: N random joins against DuckDB on text columns that a scan can read as numbers of 128 bits (engine/id_joins.blood):
 short texts with and without a common prefix, UUIDs as text, and both with a few or many other texts between them, NULLs, repeated keys and
-values close to each other. The tables are Parquet files with plain, dictionary and delta encoded pages, or Iceberg tables with deletes and rows
+values close to each other. Some also return the keys, group by them or count them. The tables are Parquet files with plain, dictionary and delta encoded pages, or Iceberg tables with deletes and rows
 older than the column. ROWS is how many a table has, 120,000 unless given: fewer only take this way with the limits of tiny.sh."""
 import csv
 import io
@@ -86,7 +86,9 @@ for k in range(rounds):
     if rng.random() < 0.6:
         side[0], side[1] = tables[0][0], tables[1][0]
     on = both('a', 'b') + rng.choice(['', '', '', ' and a.s = b.s', ' and a.i < b.i', f' and a."{some[0]}" <> \'session-5\''])
-    out = rng.choice(['count(*), sum(a.i), sum(b.s)', 'count(*), sum(a.i), min(b."short")', f'count(*), max(a."{some[0]}"), sum(b.i)', 'a.s, count(*), sum(b.i)', 'a.s, b.s % 3, count(*)'])
+    out = rng.choice(['count(*), sum(a.i), sum(b.s)', 'count(*), sum(a.i), min(b."short")', f'count(*), max(a."{some[0]}"), sum(b.i)', 'a.s, count(*), sum(b.i)', 'a.s, b.s % 3, count(*)',
+                      f'a."{some[0]}", count(*), sum(b.s)', f'b."{some[-1]}", a.s % 3, max(a."{some[0]}"), count(*)', f'count(distinct a."{some[0]}"), count(distinct b."{some[-1]}"), count(*)',
+                      f'a.s, count(distinct b."{some[0]}"), min(a."{some[0]}"), count(*)', f'a.i, b.i, a."{some[0]}", b."{some[-1]}"'])
     q = f'select {out} from (from {side[0]}{few[0]}) a {rng.choice(["join", "join", "join", "left join", "semi join"])} (from {side[1]}{few[1]}) b on {on}'
     if 'semi join' in q:
         q = q.replace(out, 'count(*), sum(a.i)', 1)
@@ -94,14 +96,16 @@ for k in range(rounds):
     elif rng.random() < 0.3:
         c = rng.choice(['i', 'i', *KEYS])
         q += f' join (from {side[2]}{few[2]}) c on {rng.choice("ab")}."{c}" = c."{c}"'
-    if out.startswith('a.s'):
+    if out.startswith('a.i'):
+        q += ' order by all limit 500'
+    elif not out.startswith('count'):
         q += ' group by all'
     # Of few values each has so many rows that joins of them would take minutes.
     n = con.execute(f"select sum(n * m) from (select count(*) n, {', '.join(chr(34) + c + chr(34) for c in some)} from {side[0]} group by all) a join (select count(*) m, {', '.join(chr(34) + c + chr(34) for c in some)} from {side[1]} group by all) b on {both('a', 'b')}").fetchone()[0] or 0
     if n > 50 * size or ' c on ' in q and n > 3 * size:
         q = q.replace(few[0] + ') a', (few[0] + ' and' if few[0] else ' where') + ' i % 500 = 1) a', 1) if few[0] else q.replace(') a', ' where i % 500 = 1) a', 1)
     want = con.execute(q).fetchall()
-    matched += any(r[-1] for r in want)
+    matched += len(want) > 0 and want[0] != (0, None, None)
     want = sorted(tuple('NULL' if v is None else str(v) for v in r) for r in want)
     got = run(q)
     if got != want:

@@ -1,4 +1,4 @@
-"""word_joins_speed.py [BIN...]: joins of 2.5M by 1.25M of 10M events on short texts and on UUIDs, stored as text or not, and casts between the two,
+"""word_joins_speed.py [BIN...]: joins of 2.5M by 1.25M of 10M events on short texts and on UUIDs, stored as text or not, grouping by them above the join, and casts between the two,
 as fractions of a second against DuckDB. All take turns, and the best of five runs counts. Needs 2 GB on the disk."""
 import re
 import subprocess
@@ -20,6 +20,10 @@ QUERIES = {
     'session, country': f'select count(*) from {SIDES} a.session = b.session and a.country = b.country',
     'UUID as text': f'select count(*) from {SIDES} a.id = b.id',
     'UUID': f'select count(*) from {SIDES} a.u = b.u',
+    'by session': f'select max(n) from (select a.session, count(*) n from {SIDES} a.session = b.session group by a.session)',
+    'by UUID': f'select max(n) from (select a.u, count(*) n from {SIDES} a.u = b.u group by a.u)',
+    'max of UUID as text': f'select max(a.id) from {SIDES} a.id = b.id',
+    'distinct sessions': f'select count(distinct a.session) from {SIDES} a.session = b.session',
     'text to UUID': f'select max(id::uuid) from {T}',
     'UUID to text': f'select max(u::varchar) from {T}',
 }
@@ -33,4 +37,4 @@ for name, q in QUERIES.items():
             r = subprocess.run([b, '--no-init', '--repeat', '2', '--mode', 'csv', q], capture_output=True, text=True)
             assert r.stdout.splitlines()[1] == str(want), (b, q, r)
             best[b] = min(best.get(b, 1e9), int(re.findall(r'time_us=(\d+)', r.stderr)[-1]) / 1e6)
-    print(f'{name:18}', '  '.join(f'{b.split("/")[-1]} {t:.3f}' for b, t in best.items()), flush=True)
+    print(f'{name:20}', '  '.join(f'{b.split("/")[-1]} {t:.3f}' for b, t in best.items()), flush=True)
