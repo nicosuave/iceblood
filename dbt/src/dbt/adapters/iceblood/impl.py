@@ -1,5 +1,6 @@
+import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Type, Union
 
 import iceblood
 from dbt.adapters.base import AdapterConfig, BaseRelation, available
@@ -15,6 +16,8 @@ from .credentials import literal
 from .relation import FolderRelation, IcebloodRelation
 
 NO_TABLE = "42P01"
+# The version of the engine that enforces PRIMARY KEY, UNIQUE and CHECK.
+FIRST_WITH_KEYS = (0, 2)
 SMALLEST_BIGINT, LARGEST_BIGINT = -(2**63), 2**63 - 1
 SMALLEST_INTEGER, LARGEST_INTEGER = -(2**31), 2**31 - 1
 
@@ -36,9 +39,9 @@ class IcebloodAdapter(SQLAdapter):
 
     CONSTRAINT_SUPPORT = {
         ConstraintType.not_null: ConstraintSupport.ENFORCED,
-        ConstraintType.check: ConstraintSupport.NOT_SUPPORTED,
-        ConstraintType.unique: ConstraintSupport.NOT_SUPPORTED,
-        ConstraintType.primary_key: ConstraintSupport.NOT_SUPPORTED,
+        ConstraintType.check: ConstraintSupport.ENFORCED,
+        ConstraintType.unique: ConstraintSupport.ENFORCED,
+        ConstraintType.primary_key: ConstraintSupport.ENFORCED,
         ConstraintType.foreign_key: ConstraintSupport.NOT_SUPPORTED,
     }
 
@@ -101,6 +104,22 @@ class IcebloodAdapter(SQLAdapter):
             raise CompilationError(f"`{name}` has to be a column or transform, or a list of them, not {value!r}")
         return list(items)
 
+    # ---- Constraints ----
+
+    def _constraint_rules(self) -> Type["IcebloodAdapter"]:
+        """dbt renders constraints in class methods, but what is supported depends on the engine that the profile connects to."""
+        # "0.2.0" from a server, "iceblood 0.2.0 (15bc42b0)" from an engine in this process.
+        major, minor = re.search(r"(\d+)\.(\d+)", self.connections.get_thread_connection().handle.version).groups()
+        return IcebloodAdapter if (int(major), int(minor)) >= FIRST_WITH_KEYS else AdapterWithoutKeys
+
+    @available
+    def render_raw_columns_constraints(self, raw_columns: Dict[str, Dict[str, Any]]) -> List[str]:  # type: ignore[override]
+        return super(IcebloodAdapter, self._constraint_rules()).render_raw_columns_constraints(raw_columns)
+
+    @available
+    def render_raw_model_constraints(self, raw_constraints: List[Dict[str, Any]]) -> List[str]:  # type: ignore[override]
+        return super(IcebloodAdapter, self._constraint_rules()).render_raw_model_constraints(raw_constraints)
+
     # ---- Columns ----
 
     def expand_column_types(self, goal: BaseRelation, current: BaseRelation) -> None:
@@ -142,3 +161,14 @@ class IcebloodAdapter(SQLAdapter):
     @classmethod
     def convert_datetime_type(cls, agate_table, col_idx: int) -> str:
         return "timestamp"
+
+
+class AdapterWithoutKeys(IcebloodAdapter):
+    """For engines before FIRST_WITH_KEYS: dbt warns about these constraints and leaves them out."""
+
+    CONSTRAINT_SUPPORT = {
+        **IcebloodAdapter.CONSTRAINT_SUPPORT,
+        ConstraintType.check: ConstraintSupport.NOT_SUPPORTED,
+        ConstraintType.unique: ConstraintSupport.NOT_SUPPORTED,
+        ConstraintType.primary_key: ConstraintSupport.NOT_SUPPORTED,
+    }
