@@ -132,9 +132,9 @@ try:
     assert sure(got) and took < .4, (got, took)
     # Each takes longer than a trial, and all wait for the first.
     order, one = [], 'select count(*) from range({}) a, range(40000) b where a.range * b.range % 7 = 3'
-    def query(i): assert ask(one.format(40000 + i))[0] == 200; order.append(i)
-    def call(i): assert sure(tool('query', sql=one.format(40000 + i))[0]); order.append(i)
-    def change(i): assert sure(tool('execute', sql='create table told as select 7 as x')[0]); order.append(i)
+    def query(i): assert ask(one.format(40000 + i))[0] == 200; order.append((time.monotonic(), i))
+    def call(i): assert sure(tool('query', sql=one.format(40000 + i))[0]); order.append((time.monotonic(), i))
+    def change(i): assert sure(tool('execute', sql='create table told as select 7 as x')[0]); order.append((time.monotonic(), i))
     crew = [threading.Thread(target=f, args=(i,)) for i, f in enumerate([query, call, query, call, change, query])]
     for t in crew:
         t.start()
@@ -142,7 +142,9 @@ try:
     assert not order and tool('query', sql='select 5')[1] < .4, order
     cancel('first')
     for t in crew: t.join(60)
-    assert order == [0, 1, 2, 3, 4, 5] and sure(tool('query', sql='select x from told')[0])['rows'] == [[7]], order
+    # The change takes some milliseconds, so its answer can overtake that of the call before it on the way here.
+    ends = {i: at for at, i in order}
+    assert len(ends) == 6 and all(ends[i] < ends[i + 1] + .1 for i in range(5)) and sure(tool('query', sql='select x from told')[0])['rows'] == [[7]], order
     print('tools too')
 finally:
     p.kill()
