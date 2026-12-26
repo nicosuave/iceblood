@@ -1,0 +1,233 @@
+/// XML returned by storage services. The scanner checks tokens; the stack below checks that there is
+/// exactly one complete document and that a closing tag matches its opening tag, including the prefix.
+namespace objstore
+
+@derive(Copy)
+priv struct BadXml {}
+
+priv struct XmlElement {
+    priv name: str,
+    priv qualified: str,
+    priv value: str = "",
+    priv nested: bool = false,
+}
+
+priv struct XmlInput {
+    priv scanner: xml.Scanner,
+    priv stack: Vec<XmlElement> = [],
+    priv root: str = "",
+    priv at: u64 = 0,
+}
+
+priv fn xml_input(data: [u8]) -> XmlInput {
+    let bom: bool = data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191
+    XmlInput { scanner: xml.Scanner.new(), at: if bom { 3 } else { 0 } }
+}
+
+/// A service must escape every ampersand. The decoder preserves unknown references, but accepting
+/// those literally here would ask for a different key. Decode each reference exactly once.
+priv fn xml_text(b: [u8]) -> str fails { BadXml } {
+    let out: str = ""
+    let at: u64 = 0
+    while at < b.len() {
+        let amp: u64 = std.bytes.find_byte(b, at, b.len(), '&')
+        if amp > at { out.push(std.text.from_utf8_lossy(b[at..amp])) }
+        if amp == b.len() { break }
+        let end: u64 = std.bytes.find_byte(b, amp + 1, b.len(), ';')
+        if end == b.len() || std.bytes.find_byte(b, amp + 1, end, '&') != end { fail BadXml {} }
+        let one: str = xml.decode(b[amp..end + 1])
+        if one.len() >= end + 1 - amp { fail BadXml {} }
+        out.push(one)
+        at = end + 1
+    }
+    out
+}
+
+/// Returns elements as they close. No token span survives the next refill.
+priv fn XmlInput.closed(mut x: XmlInput, data: [u8]) -> Option<XmlElement> fails { BadXml } {
+    loop {
+        let step = x.scanner.next() catch { _ => fail BadXml {} }
+        match step {
+            .NeedMore => {
+                let end: u64 = std.num.min(data.len(), x.at + 65536)
+                x.scanner.try_push(data[x.at..end]) catch { _ => fail BadXml {} }
+                x.at = end
+                if end == data.len() { x.scanner.finish() }
+            }
+            .Eof => {
+                if x.stack.len() > 0 || x.root.len() == 0 { fail BadXml {} }
+                return .None
+            }
+            .Token { token } => {
+                let b: [u8] = x.scanner.buffer()
+                let n: u64 = x.stack.len()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        if n >= 64 { fail BadXml {} }
+                        let name = std.text.from_utf8_lossy(token.local(b))
+                        if n == 0 {
+                            if x.root.len() > 0 { fail BadXml {} }
+                            x.root = name.clone()
+                        } else { x.stack[n - 1].nested = true }
+                        let element = XmlElement { name: move name, qualified: std.text.from_utf8_lossy(token.qualified(b)) }
+                        if token.kind == .EmptyTag { return .Some(move element) }
+                        x.stack.push(move element)
+                    }
+                    .EndTag => {
+                        let .Some(element) = x.stack.try_pop() else { fail BadXml {} }
+                        if std.slice.cmp(token.qualified(b), element.qualified) != .Equal { fail BadXml {} }
+                        return .Some(move element)
+                    }
+                    .Text | .Cdata => {
+                        let text: str = if token.kind == .Text { xml_text(token.content(b))? } else { std.text.from_utf8_lossy(token.content(b)) }
+                        if n == 0 {
+                            if token.kind == .Cdata || text.trim().len() > 0 { fail BadXml {} }
+                        } else { x.stack[n - 1].value.push(text) }
+                    }
+                    .Comment | .Pi => {}
+                    .Declaration => fail BadXml {},
+                }
+            }
+        }
+    }
+}
+
+priv fn XmlElement.text(e: XmlElement) -> str fails { BadXml } {
+    if e.nested { fail BadXml {} }
+    e.value.clone()
+}
+
+priv struct ListingPage {
+    priv files: Vec<Found> = [],
+    priv dirs: Vec<str> = [],
+    priv next: str = "",
+    priv occupied: bool = false,
+}
+
+priv struct XmlObject {
+    priv key: Option<str> = .None,
+    priv size: Option<u64> = .None,
+    priv changed: Option<i64> = .None,
+    priv tag: str = "",
+}
+
+priv fn XmlObject.take(mut f: XmlObject, e: XmlElement, azure: bool) fails { BadXml } {
+    if e.name == (if azure { "Name" } else { "Key" }) {
+        if f.key is .Some(_) { fail BadXml {} }
+        f.key = .Some(e.text()?)
+    } else if e.name == (if azure { "Content-Length" } else { "Size" }) {
+        if f.size is .Some(_) { fail BadXml {} }
+        let size = e.text()?
+        f.size = .Some(std.text.parse_u64(size.trim()) catch { _ => fail BadXml {} })
+    } else if e.name == (if azure { "Last-Modified" } else { "LastModified" }) {
+        f.changed = stamp_ms(e.text()?)
+    } else if e.name == (if azure { "Etag" } else { "ETag" }) {
+        let tag = e.text()?
+        f.tag = if tag.len() > 0 && !tag.contains("\"") { "\"$tag\"" } else { move tag }
+    }
+}
+
+priv fn listing_xml(data: [u8], azure: bool) -> ListingPage fails { BadXml } {
+    let x = xml_input(data)
+    let page = ListingPage {}
+    let file = XmlObject {}
+    let dir: Option<str> = .None
+    let truncated: Option<bool> = .None
+    let token: bool = false
+    let item: str = if azure { "Blob" } else { "Contents" }
+    let group: str = if azure { "BlobPrefix" } else { "CommonPrefixes" }
+    let depth: u64 = if azure { 2 } else { 1 }
+    while x.closed(data)? is .Some(e) {
+        let n: u64 = x.stack.len()
+        if n == 1 && e.name == (if azure { "NextMarker" } else { "NextContinuationToken" }) {
+            if token { fail BadXml {} }
+            token = true
+            page.next = e.text()?
+        }
+        if n == 1 && !azure && e.name == "IsTruncated" {
+            if truncated is .Some(_) { fail BadXml {} }
+            truncated = .Some(match e.text()?.trim() { "true" | "1" => true, "false" | "0" => false, _ => fail BadXml {} })
+        }
+        if n < depth || (azure && x.stack[1].name != "Blobs") { continue }
+        if n == depth {
+            if e.name == item {
+                let .Some(key) = file.key else { fail BadXml {} }
+                let .Some(size) = file.size else { fail BadXml {} }
+                if key.len() == 0 { fail BadXml {} }
+                page.occupied = true
+                if !key.ends_with("/") { page.files.push(Found { url: key.clone(), size: size, changed: file.changed, tag: strong_tag(file.tag) }) }
+                file = XmlObject {}
+            } else if e.name == group {
+                let .Some(prefix) = dir else { fail BadXml {} }
+                if !prefix.ends_with("/") { fail BadXml {} }
+                page.dirs.push(prefix.clone())
+                dir = .None
+            }
+        } else if x.stack[depth].name == item {
+            if n == depth + 1 || (azure && n == depth + 2 && x.stack[n - 1].name == "Properties") { file.take(e, azure)? }
+        } else if n == depth + 1 && x.stack[depth].name == group && e.name == (if azure { "Name" } else { "Prefix" }) {
+            if dir is .Some(_) { fail BadXml {} }
+            dir = .Some(e.text()?)
+        }
+    }
+    if x.root != (if azure { "EnumerationResults" } else { "ListBucketResult" }) { fail BadXml {} }
+    if truncated is .Some(more) && more != (page.next.len() > 0) { fail BadXml {} }
+    page
+}
+
+priv fn listing_page(data: [u8], azure: bool, url: str, previous: str) -> ListingPage fails { StoreError } {
+    let page = listing_xml(data, azure) catch { _ => fail .Http { url: url.clone(), status: FAULT_PROTOCOL } }
+    if previous.len() > 0 && previous == page.next { fail .Http { url: url.clone(), status: FAULT_PROTOCOL } }
+    page
+}
+
+/// Multipart initiation must name exactly one upload. A prefix of a response cannot establish its id.
+priv fn upload_id(data: [u8]) -> str fails { BadXml } {
+    let x = xml_input(data)
+    let id: str = ""
+    while x.closed(data)? is .Some(e) {
+        if e.name != "UploadId" { continue }
+        if x.stack.len() != 1 || id.len() > 0 { fail BadXml {} }
+        id = e.text()?
+        if id.trim().len() == 0 { fail BadXml {} }
+    }
+    if x.root != "InitiateMultipartUploadResult" || id.len() == 0 { fail BadXml {} }
+    id
+}
+
+/// S3 may send an Error document after it already sent status 200. Azure returns an empty response.
+priv fn completed_upload(data: [u8], azure: bool) -> bool {
+    if azure { return data.len() == 0 }
+    let x = xml_input(data)
+    loop {
+        let item = x.closed(data) catch { BadXml {} => return false }
+        if item is .None { break }
+        if item is .Some(e) && e.name == "Error" { return false }
+    }
+    x.root == "CompleteMultipartUploadResult"
+}
+
+/// Only fields of the same Credentials element describe a session. Error codes also occur on their own.
+priv fn sts_fields(data: [u8]) -> Props fails { BadXml } {
+    let x = xml_input(data)
+    let fields = Props {}
+    let credentials: bool = false
+    while x.closed(data)? is .Some(e) {
+        if e.name == "Credentials" {
+            if credentials { fail BadXml {} }
+            credentials = true
+            continue
+        }
+        let n = x.stack.len()
+        let parent: str = if n == 0 { "" } else { x.stack[n - 1].name.clone() }
+        let take: bool = match e.name {
+            "AccessKeyId" | "SecretAccessKey" | "SessionToken" | "Expiration" => parent == "Credentials",
+            "Code" | "Message" => parent == "Error" || n == 0,
+            _ => false,
+        }
+        if !take { continue }
+        if lookup(fields, e.name) is .Some(_) { fail BadXml {} }
+        fields.items.push((e.name.clone(), e.text()?.trim().clone()))
+    }
+    fields
+}
