@@ -100,7 +100,7 @@ CREATE TABLE sales.customers (
 - **Cost**: A `CHECK` is evaluated with the rows. For a key, the statement looks up its new keys in the key columns of the table, so `INSERT` of a few rows into a large table reads those columns, pruned by the file and page statistics. `UPDATE` and `MERGE` that don't set a key column skip this.
 - **Unique indexes**: `CREATE UNIQUE INDEX [IF NOT EXISTS] name ON t (id, region)` adds a `UNIQUE` constraint of that name, and `DROP INDEX name [ON t]` removes it. Without `ON`, every table of the schema is opened to find it. `CREATE INDEX` without `UNIQUE` is for [lookups by value](performance.md#bloom-filters).
   - Expressions can be part of it: `CREATE UNIQUE INDEX i ON t (lower(name), (a + b))`. They have to give the same value in every session, so functions such as `now()`, casts that depend on the time zone, macros, and variables are refused, as are generated columns. Versions of iceblood that lack them (0.2.0 and older) refuse to write to a table with such an index. `ON CONFLICT` without columns, `INSERT OR REPLACE`, and `INSERT OR IGNORE` aren't supported on it. Columns that an index over expressions reads can be renamed, but not dropped or changed in type.
-- **Limits**: Keys can't have nested, `VARIANT`, or spatial columns. A `CHECK` can't contain subqueries or aggregates. `ADD COLUMN` can't declare one; add it with `ADD CONSTRAINT` afterwards. `FOREIGN KEY` and `REFERENCES` are refused.
+- **Limits**: Keys can't have nested, `VARIANT`, or spatial columns. A `CHECK` can't contain subqueries or aggregates. `ADD COLUMN` can declare `UNIQUE`; add others with `ADD CONSTRAINT` afterwards. `FOREIGN KEY` and `REFERENCES` are refused.
 
 ### Generated columns
 
@@ -259,6 +259,7 @@ INSERT OR REPLACE INTO sales.quotas (region, n) VALUES ('eu', 5);
 ```
 
 - **`excluded`** is the row that was to be inserted, with defaults filled in. Names without a table mean the existing row.
+- **`OVERRIDING SYSTEM VALUE`** and **`OVERRIDING USER VALUE`**, which `pg_dump --inserts` writes, are read and change nothing, as there are no identity columns.
 - **`INSERT OR REPLACE`** sets the columns that the statement gives, and leaves the others.
 - **Conflict target**: `DO UPDATE` and `OR REPLACE` need one if the table has several keys. A violation of another key is still an error. `DO NOTHING` without a target skips conflicts with any key.
 - **Repeated keys in one statement**: The first row counts. With several keys and `DO NOTHING`, only rows that are inserted reserve their keys. For example, with a unique constraint on each column, `(1, 1), (2, 1), (2, 2)` inserts the first and last rows into an empty table. Use `ORDER BY` on an input query to choose which rows come first.
