@@ -18,14 +18,13 @@ RULES = [
     (PLAN, None, r"\A\s*explain\b"),
     (OPTION, r"not supported yet: the option|there is no option called|this setting isn't supported", None),
     (OPTION, r"there is no option called|there is no pragma", None),
-    (OPTION, None, r"\A\s*(?:set|reset)\s+\"?(?:profiling_renderer_settings|tracked_metrics)"),
+    (OPTION, None, r"\A\s*(?:set|reset)\s+\"?profiling_renderer_settings"),
     (STORAGE, r"found `checkpoint`|found `vacuum`|found `(?:force|export|import)` where a statement", None),
     (STORAGE, None, r"\A\s*(?:force\s+)?checkpoint\b|\A\s*(?:export|import)\s+database\b"),
     (STORAGE, r"give the catalog's address|secrets of that TYPE", r"\battach\b|\bsecret\b"),
     (STORAGE, r"no such (?:table )?function|there is no (?:table )?function|there is no procedure", r"\b(?:pragma_storage_info|pragma_database_size|"
-     r"pragma_metadata_info|duckdb_memory|duckdb_temporary_files|read_duckdb|checkpoint|force_checkpoint|write_log|vector_type|stats|"
-     r"duckdb_logs\w*|parse_duckdb_log_message|enable_logging|disable_logging|truncate_duckdb_logs|duckdb_log_contexts|"
-     r"duckdb_external_file_cache|enable_profiling|disable_profiling|storage_info)\s*\("),
+     r"pragma_metadata_info|duckdb_memory|duckdb_temporary_files|read_duckdb|checkpoint|force_checkpoint|vector_type|stats|"
+     r"duckdb_external_file_cache|storage_info)\s*\("),
     (STORAGE, r"found `using` where", r"\busing\s+compression\b"),
     (INTERNAL, r"there is no (?:table )?function|there is no procedure", r"\b(?:__internal_\w+|test_all_types|test_vector_types|sleep_ms|json_\w*serialize\w*|"
      r"\w*external_resource\w*|duckdb_optimizers|duckdb_approx_database_count|duckdb_connection_count|pragma_user_agent|get_block_size|"

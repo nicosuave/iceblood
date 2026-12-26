@@ -17,6 +17,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `repeats.py`: many queries of a session about tables with hundreds of files, compared with DuckDB and with a process for each, for what is kept of manifests.
 - `relisted.py BIN SEED N`: a session repeats queries about a table of 600 files and writes to it in between, against DuckDB, for file lists that one statement hands on to the next.
 - `many_files_mk.py`: 20,000 files (one is real) to time planning.
+- `logs.py BIN`: DuckDB's settings, procedures and views for logs and profiles, and the fields of a profile's JSON.
 - `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
 - `left_out.py BIN SEED N`: `<>` on whole numbers, dates and decimals, which the scan applies itself, beside ranges, sets and join keys. Makes its own file.
 - `passed_bounds.py BIN SEED N`: filters and join keys on columns equal to a window's partition key, `MIN` and `MAX` over joins and unions, and the first groups of a `UNION ALL`, against DuckDB. Makes its own files.
@@ -59,6 +60,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `few_rows.py BIN SEED N`: joins with a table of up to 90 rows, or a query over one, on `LIKE`, `contains`, ranges, `OR` and computed conditions, and filters of many `LIKE`s, against DuckDB, with and without `--without few-rows`.
 - `streamed_left.py BIN SEED N`: `COPY` of a table left joined to a grouping of itself, whose filters are the same, wider or narrower, against DuckDB, with `--without turned` and under a memory limit that the left side exceeds.
 - `repeated.py BIN SEED N`: random queries that write the same grouping out twice, or almost, against DuckDB. Needs the tables of mk.py.
+- `alike_joins.py BIN SEED N`: random queries with subqueries that join the same files in ways that differ in little, `ASOF` ones included, and filters with `random()` on join keys, against DuckDB.
 - `twins.py BIN SEED N`: random queries that compare rows with an aggregate over like rows, against DuckDB. Needs the tables of mk.py. A build of `tiny.sh` looks kept rows up in sets of more than two keys.
 
 - `fulltop.py BIN SEED N`: random full joins and top-N lists by text, against DuckDB.
@@ -109,6 +111,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `clauses.py BIN SEED N [-v]`: the clauses of one `SELECT` against each other: `GROUP BY` of positions, aliases, `ALL`, constants and grouping sets, `HAVING` and `QUALIFY` of aliases, `DISTINCT ON`, `ORDER BY`, with expressions that fold to a constant and inputs without rows, with column names and order, against DuckDB
 - `prepared.py BIN SEED N [-v]`: random prepared statements with `?`, `$1` and `$name` in every clause, each executed with several lists of values of other types and nulls, with the names of the columns, against DuckDB
 - `scopes.py BIN SEED N [-v]`: what names mean in random queries of tables, aliases and `WITH` queries that hide one another: stars with `EXCLUDE`, `REPLACE` and `RENAME` over `USING`, `ORDER BY` of nested set operations, repeated aliases, correlated subqueries, `LATERAL`, `PIVOT` and `UNPIVOT`, and the same over views, temporary tables and macros. `-v` prints the queries that only DuckDB refuses
+- `equal_names.py BIN SEED N [-v]`: which of several equal names a clause takes. Three names stand for columns, aliases, columns of an outer query, fields of structs and what `* RENAME`, `* REPLACE` and `COLUMNS(..) AS` make, in every clause. All values differ, so that another column gives another answer. 6,000 queries take 20 seconds
 - `same_build_sides.py BIN SEED N`: queries whose branches, joined groupings and scalar subqueries filter with the same or nearly the same `IN`, `NOT IN` and `EXISTS` subqueries over nullable keys, with and without `--without share`, and how many ran one once
 - `kept_tables.py BIN SEED N`: groupings that join different fact tables to the same small tables, some of them filtered or only filters themselves, joined to each other or in a `UNION ALL`, with and without `--without share`, and how often a join read a small table from memory
 - `computed_keys.py BIN SEED N`: joins and correlated subqueries whose keys one side computes (casts to text and back, arithmetic), with large, small and empty outer sides, with and without `--without keys`, and how many rows they read.
