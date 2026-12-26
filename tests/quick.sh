@@ -25,6 +25,7 @@ security/places.py
 security/lockdown.py
 logic/suite.py
 sql-compare/layouts.py 1 6
+sql-compare/settings.py 2 2
 shell/check.py
 logic/selftest.py
 notebook/check.py
@@ -192,6 +193,7 @@ functions/remap_struct.py 1 300
 functions/nested_text.py 1 300
 functions/geometry_nan.py 1 100
 functions/geoparquet.py 1 60
+functions/geo_boxes.py 1 5
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
