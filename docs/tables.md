@@ -324,7 +324,7 @@ COMMIT;
 | REST catalog with `POST /v1/{prefix}/transactions/commit` | Atomic, within one catalog |
 | REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error |
 
-Transactions support `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, and `ALTER TABLE` (except `RENAME TO`). Not supported inside a transaction: `DROP`, schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
+Transactions support `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
 
 > [!NOTE]
 > Apache Polaris 1.7 can't create a table and change others in one commit. A transaction that only creates and fills one table works.
