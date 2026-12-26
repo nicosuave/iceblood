@@ -35,7 +35,6 @@ RULES = [
     (CONSTRAINT, r"FOREIGN KEY isn't supported|indexes of kind", None),
     (CONSTRAINT, None, r"\A\s*create\s+(?:unique\s+)?index\b|\A\s*drop\s+index\b"),
     (CONSTRAINT, r"no function index_key", None),
-    (CONSTRAINT, r"found `trigger`|duckdb_triggers", None),
     (EXTENSION, r"found `(?:extension|install|load|resources)`|extension_repositories|duckdb_extensions", None),
     (EXTENSION, None, r"\A\s*(?:install|load|update\s+extensions)\b"),
     (MORE, r"Cannot read a value of type BIGNUM from a json file", r"::JSON::BIGNUM\s*\Z"),
