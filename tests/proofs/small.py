@@ -644,8 +644,8 @@ REAL = r'(?:\b\w+\.)?\b(?:k|x|kk|xx)\b'
 def of_reals():
     """The queries over numbers, over reals with NaN, infinity and a negative zero.
 
-    A constant that a column is compared with is NaN in every other query and zero in the rest. Left out are those that cast a column, or that
-    calculate with more than two columns or numbers."""
+    A constant that a column is compared with is NaN in every other query and zero in the rest. Left out are those that cast a column or
+    make a text of it, frames of a distance, which has another end at infinity, and what calculates with more than two columns or numbers."""
     alone, pairs = {f'numbers{n}': f'reals{min(n, 3)}' for n in range(5)}, {f'numbers{n}': f'nans{min(n, 2)}' for n in range(5)}
     n = 0
     for f in (bounded, joined, chained, windowed, limited, grouped, rewritten, with_cases):
@@ -653,7 +653,7 @@ def of_reals():
             if not a.startswith('numbers') or b and not b.startswith('numbers') or f is chained and i % 4:
                 continue
             asked = want[0] if want else q
-            if any(re.search(r'cast\((?!round)|::|[/%]|\bbytes|\babs|\bk?x?x? \* |date|\[|list|strftime|bit', y) for y in (q, asked)):
+            if any(re.search(r'cast\((?!round)|::|[/%]|\bbytes|\babs|\bk?x?x? \* |date|\[|list|strftime|bit|\|\||range between \d', y) for y in (q, asked)):
                 continue
             n += 1
             to, number = (("'nan'::double", str(NAN)), ('0', '0'))[n % 2]
@@ -669,7 +669,7 @@ def with_nans():
     """What numbers don't have: conditions with NaN and infinity themselves, alone and in a scan's filter, and infinities of both signs."""
     number = {"'nan'::double": str(NAN), "'inf'::double": str(INF), "'-inf'::double": str(-INF), '0': '0', "'nan'::real": str(NAN)}
     def both(kind, q, b=None):
-        asked = re.sub(r'(?<![\w.)] )-((?:\w\.)?[kx])\b', r"reckon(0, '-', \1)", q)
+        asked = re.sub(r'(?<![\w.)] )-((?:\w\.)?[kx])\b', r"reckon(0, '-', \1)", re.sub(r'\bx - ([kx])\b', r"reckon(x, '-', \1)", q))
         for c, v in number.items():
             asked = asked.replace(c, v)
         asked = re.sub(r'isnan\(([^()]*)\)', rf'(\1 = {NAN})', asked)
@@ -698,10 +698,14 @@ def with_nans():
             yield both('reals2', f'select k, y, {f} over ({w}) from (select k, x y from A union all select k, -x from A) q')
             if f[-2:] != '()' and 'order by y' in w and f != 'count(distinct y)':
                 yield both('reals2', f'select k, y, {f} over ({w} groups between 1 preceding and 1 following) from (select k, x y from A union all select k, -x from A) q')
-    for e in ('isnan(x)', 'isinf(x)', 'isfinite(x)', 'nullif(x, k)', 'coalesce(x, k)', 'greatest(x, k, 0)', 'least(x, k)', "case when x > k then x else k end", 'case x when k then 1 when 0 then 2 end', '-x', 'x = -x'):
+    for e in ('isnan(x)', 'isinf(x)', 'isfinite(x)', 'nullif(x, k)', 'coalesce(x, k)', 'greatest(x, k, 0)', 'least(x, k)', "case when x > k then x else k end", 'case x when k then 1 when 0 then 2 end', '-x', 'x = -x', 'x - k'):
         yield both('reals3', f'select {e} from A')
         yield both('reals3', f'select {e} v, count(*) from A group by {e}')
         yield both('reals3', f'select k, x from A where {e} is not null and k is not null')
+    # The NaN that a processor makes of infinity less infinity has other bits than the one in a file.
+    made = '(select x, x v from A union all select x, x - x from A)'
+    for q in ('v, count(*) from Q q group by v', 'distinct v from Q q', 'count(distinct v) from Q q', 'v, dense_rank() over (order by v nulls last) from Q q', 'v, count(*) over (partition by v) from Q q', 'a.x, q.v from A a join Q q on a.x = q.v'):
+        yield both('reals3', f'select {q}'.replace('Q', made))
 
 
 def either_way():
@@ -1105,6 +1109,8 @@ BY_KEY = {
 
 # The same in code, for [[eager]].
 ALWAYS = [
+    # The place of a number among those seen lately is made for 4,096 of them.
+    ('worker.blood', '0x9e37_79b9_7f4a_7c15) >> 52 }', '0x9e37_79b9_7f4a_7c15) >> 52 & (RECENT - 1) }'),
     # What is grouped already isn't grouped below itself again, which is what the guess is for there.
     ('../engine/early.blood', 'if rows < groups * EARLY_ROWS {', 'if h.plan is .Aggregate { .. } {'),
     ('../engine/sets_apart.blood', '    if whole * FEW_ROWS_EACH < rows || each * FEW_ROWS_EACH > whole { return .None }\n', ''),
