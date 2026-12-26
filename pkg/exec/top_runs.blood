@@ -1,0 +1,203 @@
+/// Rows gathered in runs that are in order already, as those of a scan are by their places: only the runs need sorting.
+namespace exec
+
+/// Rows that are too few to look for runs in.
+priv const FEW_IN_RUNS: u64 = 4096
+/// Runs shorter than this, on average, are sorted as rows.
+priv const SHORT_RUN: u64 = 256
+
+/// The runs that rows `offset..offset + limit` of a `Top` by `p` are in, one after the other, if `keys`, which has the
+/// first key of each worker's rows, has long ones.
+@overflow(wrap)
+priv fn runs_of(p: Prog, keys: Vec<Col>) -> Option<Vec<RowSpan>> {
+    if p.order.len() != 1 || p.order[0].descending || p.keeps.len() > 0 { return .None }
+    let total: u64 = 0
+    for c in keys {
+        if c.nulls || c.high.len() > 0 || !(c.typ is .Int) { return .None }
+        total += c.vals.len()
+    }
+    if total < FEW_IN_RUNS { return .None }
+    let runs: Vec<RowSpan> = []
+    for w in 0..keys.len() {
+        let xs: [i64] = keys[w].vals
+        let n: u64 = xs.len()
+        let from: u64 = 0
+        while from < n {
+            let to: u64 = from + 1
+            while to < n && xs[to - 1] <= xs[to] { to += 1 }
+            if runs.len() > total / SHORT_RUN { return .None }
+            runs.push(RowSpan { rank: 0, row: 0, worker: w.to_u32(), start: from, len: to - from })
+            from = to
+        }
+    }
+    let .Some(all) = laced(move runs, total, keys) else { return .None }
+    let out: Vec<RowSpan> = []
+    let (skip, left): (u64, u64) = (p.offset, p.limit)
+    for r in all {
+        let gone: u64 = std.num.min(skip, r.len)
+        skip -= gone
+        let len: u64 = std.num.min(r.len - gone, left)
+        left -= len
+        if len > 0 { out.push(RowSpan { start: r.start + gone, len: len, ..r }) }
+    }
+    .Some(move out)
+}
+
+/// Cuts `runs`, which have `total` rows in all, where they lie between each other, and puts the pieces in order. Workers take turns, so
+/// what one has gathered ascends for longer than it goes without the others' rows. `.None` if the pieces are short. Those of worker
+/// `w` are of rows of `keys[w]`.
+@overflow(wrap)
+priv fn laced(move runs: Vec<RowSpan>, total: u64, keys: Vec<Col>) -> Option<Vec<RowSpan>> {
+    let open: Vec<RowSpan> = move runs
+    let out: Vec<RowSpan> = []
+    let looks: u64 = 0
+    while open.len() > 0 {
+        looks += open.len()
+        if looks > total / 8 || out.len() > total / SHORT_RUN { return .None }
+        // The run that goes on, and the least value that another one has.
+        let (best, least, next): (u64, i64, i64) = (0, std.i64.MAX, std.i64.MAX)
+        for q in 0..open.len() {
+            let v: i64 = keys[open[q].worker.to_u64()].vals[open[q].start]
+            if q == 0 || v < least {
+                if q > 0 { next = least }
+                best = q
+                least = v
+            } else { next = std.num.min(next, v) }
+        }
+        let r: RowSpan = open[best]
+        let (w, end): (u64, u64) = (r.worker.to_u64(), r.start + r.len)
+        let to: u64 = end
+        if open.len() > 1 && keys[w].vals[end - 1] > next {
+            // The first row above `next`. Row `lo` isn't, and row `to` is.
+            let lo: u64 = r.start
+            to = end - 1
+            while lo + 1 < to {
+                let mid: u64 = lo + (to - lo) / 2
+                if keys[w].vals[mid] > next { to = mid } else { lo = mid }
+            }
+        }
+        out.push(RowSpan { len: to - r.start, ..r })
+        if to == end {
+            open[best] = open[open.len() - 1]
+            let _ = open.try_pop()
+        } else { open[best] = RowSpan { start: to, len: end - to, ..r } }
+    }
+    .Some(move out)
+}
+
+/// The first `width` columns of `parts` with the rows of `runs`.
+priv fn rows_by_runs(mut parts: Vec<Vec<Col>>, runs: Vec<RowSpan>, width: u64) -> Rows needs { std.tasks.Tasks } {
+    let cols: Vec<Vec<Col>> = []
+    for c in 0..width {
+        let pieces: Vec<Col> = []
+        for q in mut parts { pieces.push(std.mem.replace<Col>(mut q[c], Col.new(q[c].typ, 0))) }
+        cols.push(move pieces)
+    }
+    let out = Rows { n: 0, cols: [] }
+    for r in runs { out.n += r.len }
+    let total: u64 = out.n
+    std.tasks.par_for_chunks_mut<Vec<Col>>(mut cols.slice_mut(0, width), 1, |_c: u64, mut some: [Vec<Col>]| {
+        let whole: Col = column_by(mut some[0], runs, total, false)
+        some[0] = [move whole]
+    })
+    for c in mut cols { if c.try_pop() is .Some(x) { out.cols.push(move x) } }
+    out
+}
+
+/// A column in runs that ascend.
+struct ColumnRuns {
+    /// The runs in their order, and at which place of the whole each begins.
+    priv runs: Vec<RowSpan>,
+    priv at: Vec<u64>,
+}
+
+/// The runs of `cols[at]`, a column of `n` rows, if it is of distinct integers in long ones. Of others it looks at few rows.
+@overflow(wrap)
+priv fn column_runs(cols: Vec<Col>, at: u64, n: u64) -> Option<ColumnRuns> needs { std.tasks.Tasks } {
+    let c: view Col = cols[at]
+    if n < FEW_IN_RUNS || c.nulls || c.high.len() > 0 || !(c.typ is .Int) { return .None }
+    let xs: [i64] = c.vals
+    if breaks_in(xs, 1, FEW_IN_RUNS).len() > FEW_IN_RUNS / SHORT_RUN { return .None }
+    let most: u64 = n / SHORT_RUN
+    let stretches: Vec<u64> = [k * RANKED for k in 0..(n + RANKED - 1) / RANKED]
+    let found: Vec<Vec<u64>> = std.tasks.par_map_dynamic<u64, Vec<u64>>(stretches, 1, |from: u64| -> Vec<u64> { breaks_in(xs, std.num.max(from, 1), std.num.min(from + RANKED, n)) })
+    let some: Vec<RowSpan> = []
+    let from: u64 = 0
+    for part in found {
+        if some.len() + part.len() > most { return .None }
+        for to in part {
+            some.push(RowSpan { rank: 0, row: 0, worker: at.to_u32(), start: from, len: to - from })
+            from = to
+        }
+    }
+    some.push(RowSpan { rank: 0, row: 0, worker: at.to_u32(), start: from, len: n - from })
+    let .Some(runs) = laced(move some, n, cols) else { return .None }
+    let last: Option<i64> = .None
+    for r in runs {
+        if last is .Some(v) && v >= xs[r.start] { return .None }
+        last = .Some(xs[r.start + r.len - 1])
+    }
+    let places: Vec<u64> = []
+    let sum: u64 = 0
+    for r in runs {
+        places.push(sum)
+        sum += r.len
+    }
+    .Some(ColumnRuns { runs: move runs, at: move places })
+}
+
+/// The rows of `from..to` that aren't above the one before, but no more than tell that runs are short.
+@overflow(wrap)
+priv fn breaks_in(xs: [i64], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..to {
+        if xs[i] <= xs[i - 1] {
+            out.push(i)
+            if out.len() > RANKED / SHORT_RUN { break }
+        }
+    }
+    out
+}
+
+/// The numbers of the rows in the order of the column.
+@overflow(wrap)
+fn ColumnRuns.order(c: ColumnRuns, n: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let out: Vec<u32> = Vec.filled<u32>(n, 0)
+    std.tasks.par_for_chunks_mut<u32>(mut out.slice_mut(0, n), RANKED, |k: u64, mut to: [u32]| {
+        let (from, end): (u64, u64) = (k * RANKED, k * RANKED + to.len())
+        for q in 0..c.runs.len() {
+            let (a, z): (u64, u64) = (std.num.max(c.at[q], from), std.num.min(c.at[q] + c.runs[q].len, end))
+            let first: u64 = c.runs[q].start - c.at[q]
+            for i in a..std.num.max(a, z) { to[i - from] = (first + i).to_u32() }
+        }
+    })
+    out
+}
+
+/// `xs`, which has a value for each row, in the order of the column.
+@overflow(wrap)
+fn ColumnRuns.arranged(c: ColumnRuns, xs: [u64]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let out: Vec<u64> = Vec.filled<u64>(xs.len(), 0)
+    std.tasks.par_for_chunks_mut<u64>(mut out.slice_mut(0, xs.len()), RANKED, |k: u64, mut to: [u64]| {
+        let (from, end): (u64, u64) = (k * RANKED, k * RANKED + to.len())
+        for q in 0..c.runs.len() {
+            let (a, z): (u64, u64) = (std.num.max(c.at[q], from), std.num.min(c.at[q] + c.runs[q].len, end))
+            let first: u64 = c.runs[q].start - c.at[q]
+            for i in a..std.num.max(a, z) { to[i - from] = xs[first + i] }
+        }
+    })
+    out
+}
+
+/// The order of the rows by the keys before the column and then by it. `s` has it by those keys, with rows named by their place in the order
+/// of the column, or nothing if there are none. Every row gets `mark` as well, as no two are alike.
+@overflow(wrap)
+fn ColumnRuns.whole(c: ColumnRuns, move s: Sorted, n: u64, mark: u8) -> Sorted needs { std.tasks.Tasks } {
+    let rows: Vec<u32> = c.order(n)
+    if s.order.len() != n { return Sorted { order: move rows, marks: Vec.filled<u8>(n, mark) } }
+    let out: Sorted = move s
+    std.tasks.par_for_chunks_mut<u32>(mut out.order.slice_mut(0, n), RANKED, |_k: u64, mut to: [u32]| { for x in mut to { x = rows[x.to_u64()] } })
+    if out.marks.len() < n { return Sorted { order: out.order.clone(), marks: Vec.filled<u8>(n, mark) } }
+    std.tasks.par_for_chunks_mut<u8>(mut out.marks.slice_mut(0, n), RANKED, |_k: u64, mut to: [u8]| { for x in mut to { x |= mark } })
+    out
+}
