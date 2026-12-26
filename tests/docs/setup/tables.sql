@@ -13,3 +13,5 @@ INSERT INTO orders VALUES (2, 'us', '2026-12-02', '2026-12-02');
 ALTER TABLE orders CREATE TAG audit;
 ALTER TABLE orders CREATE BRANCH nightly;
 CREATE TABLE incoming AS SELECT * FROM orders;
+CREATE TABLE sales.new_customers (id BIGINT, email VARCHAR, age INT, first_order DATE, last_order DATE);
+CREATE TABLE sales.quotas (region VARCHAR PRIMARY KEY, n INT);

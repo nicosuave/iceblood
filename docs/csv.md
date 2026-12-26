@@ -97,6 +97,7 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 
 ## Exporting a database (`EXPORT DATABASE`)
 
+<!-- not run: the import is for another database -->
 ```sql
 EXPORT DATABASE 'backup' (FORMAT parquet, COMPRESSION zstd);
 IMPORT DATABASE 'backup';
