@@ -99,6 +99,7 @@ sql-compare/any_texts.py 1 100
 sql-compare/far_keys.py 1 100
 sql-compare/far_join_keys.py 1 1000
 sql-compare/bignum.py 1 1000
+sql-compare/id_keys.py 1 80
 sql-compare/in_nulls.py 1 300
 sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100
@@ -181,6 +182,7 @@ functions/nested_calls.py 1 1000
 functions/remap_struct.py 1 300
 functions/nested_text.py 1 300
 functions/geometry_nan.py 1 100
+functions/geoparquet.py 1 60
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
@@ -195,6 +197,7 @@ writes/generated_random.py 2
 writes/turns_random.py 1 400
 writes/turns_random.py 5 400
 writes/writes_within.py 1 60
+writes/triggers_random.py 1 20
 remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
