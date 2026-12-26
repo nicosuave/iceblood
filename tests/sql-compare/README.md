@@ -72,6 +72,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `sliding.py BIN SEED N`: window calls over frames that move along with the row, short and long, in one and in many partitions, against DuckDB. Run it on a build of tiny.sh too.
 - `unordered_deep.py BIN SEED N`: windows without `ORDER BY` below joins, aggregates, `UNION ALL` and other windows, against DuckDB with the order of the table spelled out.
 - `frozen_groups.py BIN SEED N`: grouping by many keys of which few repeat, so that workers freeze their tables and ask Bloom filters, with little memory too, against DuckDB.
+- `nearly_sorted.py BIN SEED [ROUNDS]`: `ORDER BY` and windows by integers that are nearly sorted (swapped neighbors, late rows, short stretches in another order, repeats, NULLs), against DuckDB. Such columns are merged from their runs, not sorted, so a run that is missed gives rows out of order.
 - `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB. `leaders.py BIN SEED N`: the first row of each partition, where any of those that tie will do. Its tables are small, so run it with a build of tiny.sh.
 - `windows.py BIN SEED N`: window calls of all kinds, against DuckDB. For the parallel sort, build with a small SPLIT_ROWS in pkg/exec/sort.blood.
 - `branches.py BIN SEED N`: `CASE`, `COALESCE`, `AND`, `OR` and `IN` lists nested in each other, with constant arms and texts of several columns, as results, filters, group keys and inputs of aggregates by few groups, and `DISTINCT` aggregates and extrema over frames with `EXCLUDE`, against DuckDB.
