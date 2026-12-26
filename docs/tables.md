@@ -368,7 +368,7 @@ DROP TABLE IF EXISTS sales.top;
 DROP SCHEMA archive CASCADE;
 ```
 
-`COMMENT ON TABLE sales.orders IS 'text'`, `COMMENT ON COLUMN sales.orders.total IS 'text'`, and `COMMENT ON VIEW v IS 'text'` store descriptions where Spark and Trino do: the property `comment` of a table or view, and a column's `doc` in the schema. A column of a view can have one too. `COMMENT ON SEQUENCE`, `TYPE`, `MACRO`, and `MACRO TABLE` last as long as what they describe, the session. `NULL` removes one. `duckdb_tables()`, `duckdb_columns()`, and `duckdb_views()` show them; `information_schema.tables` loads no metadata, so its `TABLE_COMMENT` is always `NULL`.
+`COMMENT ON TABLE sales.orders IS 'text'`, `COMMENT ON COLUMN sales.orders.total IS 'text'`, and `COMMENT ON VIEW v IS 'text'` store descriptions where Spark and Trino do: the property `comment` of a table or view, and a column's `doc` in the schema. A column of a view can have one too. A stored sequence keeps its comment too. `COMMENT ON TYPE`, `MACRO`, `MACRO TABLE`, and a temporary sequence last as long as what they describe, the session. `NULL` removes one. `duckdb_tables()`, `duckdb_columns()`, and `duckdb_views()` show them; `information_schema.tables` loads no metadata, so its `TABLE_COMMENT` is always `NULL`.
 
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
 - **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. These change metadata alone.
@@ -377,11 +377,31 @@ DROP SCHEMA archive CASCADE;
   - Constants are part of the Iceberg v3 schema, which other engines apply too. Existing rows get the default of a new column when they are read.
   - A field of a struct can have one too, also inside lists and maps: `ALTER TABLE t ADD COLUMN items.element.unit VARCHAR DEFAULT 'kg'`. Structs that are written without the field get its default; a struct that is `NULL` stays so. In format version 2, and for a default that isn't part of the schema, `ADD COLUMN` rewrites the rows, and structs written later without the field have `NULL` there.
   - Other expressions, and constants in tables of format version 2, are kept as SQL in the table property `iceblood.default-sql.<field id>` and evaluated for each row that iceblood writes. Constant lists, maps, and structs written out as `[1, 2]`, `MAP {'k': 1}`, and `{'a': 1}` are kept in `iceblood.default.<field id>`, because Iceberg Java and PyIceberg reject a schema with a nested default. `ADD COLUMN` with one of these updates the existing rows. Other engines ignore the properties and write `NULL`.
-  - Sequences belong to a session, so inserting with `DEFAULT nextval('ids')` fails in a session without a sequence `ids`.
+  - `DEFAULT nextval('ids')` is kept with the schema of a [stored sequence](#sequences), as `nextval('main.ids')`, and looked up in the table's own database first. With a temporary sequence, inserting fails in sessions that have none called so.
 - **Constraints**: `ALTER TABLE t ADD CONSTRAINT positive CHECK (total > 0)`, `ADD PRIMARY KEY (id)`, and `ADD UNIQUE (id, region)` check the existing rows first; `DROP CONSTRAINT positive` removes one. Before changing the type or collation of a column used in a `CHECK`, drop the constraint and add it back afterwards in the same transaction. See [Constraints](#constraints).
 - **Partitioning**: A new spec applies to new files. Existing files keep theirs, and queries prune both. `rewrite_data_files` moves old files to the current spec.
 - **`CREATE OR REPLACE TABLE`** keeps the old snapshots for time travel, unlike `DROP TABLE` followed by `CREATE TABLE`.
 - **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage. `RENAME TO` for a table on local disk moves its directory; since Iceberg metadata has absolute paths, the manifests, manifest lists, and position delete files of all snapshots are written again, while data files stay as they are. A rename that is interrupted is finished by the next statement that opens the table. Snapshots and time travel are kept, the metadata log starts anew. Tables in object storage without a catalog, tables of format version 1, and tables with a search index can't be renamed that way. Triggers and indexes go with the table, which DuckDB refuses to rename then; a trigger that writes into the table by name has to be made again.
+
+## Sequences
+
+```sql
+CREATE SEQUENCE order_ids START 1000;
+CREATE TABLE orders (id BIGINT DEFAULT nextval('order_ids'), item VARCHAR);
+INSERT INTO orders (item) VALUES ('tea'), ('cups') RETURNING id;
+SELECT setval('order_ids', 5000);
+ALTER SEQUENCE order_ids OWNED BY orders;   -- DROP TABLE orders drops it too
+```
+
+`CREATE SEQUENCE` keeps the sequence for all sessions, in the current schema of the catalog or folder. Iceberg has no sequences, so it is an empty table called `iceblood_sequence_<name>`, whose properties say where the sequence is. iceblood doesn't list these tables; other engines do, and neither appending to one nor compacting it changes the sequence.
+
+- **Uniqueness**: A statement takes its numbers in memory and then moves the sequence on with one compare-and-swap commit, before anything else that it did can be seen. If another session was faster, the statement runs again with numbers that it reserves first, so no number is given twice, whichever sessions, servers, and machines share the sequence. Under contention some numbers stay unused.
+- **Cost**: One small commit for each statement that takes numbers, however many it takes. A sequence that many short statements share limits them to the rate at which the catalog commits.
+- **Transactions**: Numbers are taken at once and `ROLLBACK` doesn't return them, as in DuckDB and Postgres. A statement in a transaction can't run again, so it reserves 1,000 numbers. It fails, and the transaction with it, if it needs more while other sessions take some. `CREATE SEQUENCE` in a transaction is visible to others before `COMMIT`; `ROLLBACK` removes the sequence. `DROP SEQUENCE` takes effect with `COMMIT`.
+- **`currval`** is the last number that any session took, as in DuckDB.
+- **`DROP SEQUENCE`** fails while the default of a table uses the sequence or a table owns it. `CASCADE` drops it alone and leaves the default, so that inserts without a value fail. Tables that were renamed since, or got their default from another program, aren't found.
+- **`COMMENT ON SEQUENCE`** is stored with it.
+- **Session only**: `CREATE TEMP SEQUENCE`, `CREATE SEQUENCE` in `init.sql`, and sessions without a catalog or folder for Iceberg tables keep the sequence in memory.
 
 ## Views
 

@@ -293,8 +293,8 @@ COPY FROM DATABASE staging TO prod (DATA);    -- only rows, into tables that exi
 
 Each is a REST catalog, the directory of `--folder` (called `iceberg`), a database in memory (`ATTACH ':memory:' AS scratch`), or, as the source, [other table formats](#other-table-formats). Rows are read and written again, one `INSERT` per table.
 
-- **Copied**: schemas, tables with `NOT NULL`, defaults, generated columns, `PRIMARY KEY`, `UNIQUE`, and `CHECK`, partitioning, sort order, format version, comments, and views.
-- **Not copied**: other table properties, snapshots, branches, tags, search indexes, and temporary tables. Sequences, types, and macros belong to the session, so both databases have them already.
+- **Copied**: schemas, tables with `NOT NULL`, defaults, generated columns, `PRIMARY KEY`, `UNIQUE`, and `CHECK`, partitioning, sort order, format version, comments, views, and sequences at their current position.
+- **Not copied**: other table properties, snapshots, branches, tags, search indexes, and temporary tables. Temporary sequences, types, and macros belong to the session, so both databases have them already.
 - **Conflicts**: if any table or view is in the target already, nothing is copied. With `DATA`, the same goes for a table that isn't there.
 - **Atomicity**: Each statement commits by itself, and none of it can be part of a transaction. An error leaves what was copied before it.
 
