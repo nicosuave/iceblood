@@ -17,6 +17,7 @@ Both directions consist of frames: a length in 8 bytes, little-endian, and that 
 | Engine, result | After a head with `types`: the Arrow IPC schema message, each record batch message, an empty frame, and `{"done":true}`, with `error` if the rows before it are incomplete |
 
 - **Requests**: Ids are positive and increasing. Requests are answered in order, one at a time.
+- **Input limits**: A request including both frame headers can be at most 256 MiB. Up to 4,096 requests and 256 MiB can wait behind the running request. A cancel takes no place in that queue. Exceeding a limit ends the session with exit code 1 and a diagnostic on standard error.
 - **Scripts**: The SQL can have several statements separated by semicolons. The reply is that of the last one, which also takes the parameters. The first error ends the script.
 - **Record batches**: Up to 65,536 rows, uncompressed, without dictionaries. Types are [those of the server](protocol.md#types).
 - **Memory**: Rows go out while the client reads. A result that exceeds `--memory` is read back from the spill directory in pieces.

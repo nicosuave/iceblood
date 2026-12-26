@@ -20,4 +20,9 @@ case $2 in
   windows-*) python -m zipfile -c "iceblood-$version-$2.zip" "$name" LICENSE THIRD_PARTY_NOTICES.md ;;
   *) tar -czf "iceblood-$version-$2.tar.gz" "$name" LICENSE THIRD_PARTY_NOTICES.md ;;
 esac
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  for archive in iceblood-"$version"-*; do
+    printf '%s binary %s bytes, release archive %s bytes\n' "$2" "$(wc -c < "$name")" "$(wc -c < "$archive")" >> "$GITHUB_STEP_SUMMARY"
+  done
+fi
 mv iceblood-"$version"-* "$out/"

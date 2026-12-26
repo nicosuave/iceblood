@@ -2,6 +2,7 @@
 notebook runs, that cells further down wait until they are seen, that a long result scrolls, that a query can be stopped, that
 the sidebar lies over the page of a narrow window, and that a file and a link open. Needs playwright. CHROMIUM names another browser than playwright's own."""
 import functools,http.server,json,os,sys,threading
+from pathlib import Path
 from urllib.parse import quote
 from playwright.sync_api import sync_playwright
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -60,6 +61,32 @@ with sync_playwright() as pw:
         own=said('Done')[-1]['table']; check('a chosen file is a table',own['names']==['city','riders'] and own['rows']==2)
         page.goto(f'http://127.0.0.1:{s.server_port}/#sql='+quote('-- @two\nselect 1 + 1 as a;\nselect a * 21 as b from two;')); page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'b'",timeout=60000)
         check('a link opens its cells',len(said('Done'))==2 and not errors)
+        check('window ABI rejects incompatible frame sizes',page.evaluate('''async () => {
+          const { checkLayout } = await import('/canvas.js')
+          try { checkLayout({notebook_stride: () => 0}) } catch (e) { return /layout/.test(e.message) }
+          return false
+        }'''))
+        inspect=page.get_by_role('button',name='Inspect results',exact=True)
+        inspect.wait_for(state='attached')
+        inspect.press('Enter')
+        page.get_by_role('button',name='Close the panel',exact=True).first.wait_for(state='attached')
+        check('screen-reader action opens the panel',inspect.count()==0)
+        page.locator('canvas').focus()
+        page.keyboard.press('Enter')
+        page.wait_for_function("document.activeElement.id === 'editor'")
+        page.keyboard.press('Control+a')
+        page.locator('#editor').evaluate('''e => {
+          const data = "select '東京' as city"
+          e.dispatchEvent(new CompositionEvent('compositionstart'))
+          e.dispatchEvent(new InputEvent('input', {data: '東', isComposing:true}))
+          e.dispatchEvent(new CompositionEvent('compositionend', {data}))
+          e.dispatchEvent(new InputEvent('input', {data, inputType:'insertFromComposition'}))
+        }''')
+        check('one IME commit replaces the selection',page.locator('#editor').input_value()=="select '東京' as city")
+        page.keyboard.press('Control+Enter')
+        page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'city'")
+        check('the composed cell runs',not errors)
+        check('retained files survive later queries and reading another result',page.evaluate(Path(__file__).with_name('spill.js').read_text(),suspends))
         page.close()
     b.close()
 print(bad,'bad'); sys.exit(bad>0)

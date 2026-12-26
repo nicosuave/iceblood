@@ -1,66 +1,142 @@
-"""Fails when Blood's linter finds something that known.txt doesn't list. See README.md."""
-import collections, json, os, pathlib, subprocess, sys
+"""Compare Blood's findings with the counts per declaration in known.txt."""
+import collections, json, os, pathlib, re, shutil, subprocess, sys
 
-HERE = pathlib.Path(__file__).parent
+HERE = pathlib.Path(__file__).resolve().parent
 KNOWN = HERE / "known.txt"
 ROOT = HERE.parent.parent
 
 
-def lint():
-    done = subprocess.run(["blood", "lint", "--json"], cwd=ROOT, capture_output=True, text=True)
+def members(workspace):
+    text = (workspace / "workspace.blood").read_text()
+    paths = re.search(r"\bmembers:\s*\[([^]]*)\]", text)[1]
+    paths = re.findall(r'"([^"]+)"', paths)
+    if not paths or any(not re.fullmatch(r"(apps|pkg)(/[A-Za-z0-9_-]+)+", p) for p in paths):
+        sys.exit(f"Expected explicit package directories in {workspace}/workspace.blood")
+    return paths
+
+
+def package_name(path):
+    text = (path / "package.blood").read_text()
+    return re.search(r'\bPackage\s*\{\s*name:\s*"([^"]+)"', text)[1]
+
+
+def lint(workspace, env=None):
+    done = subprocess.run(["blood", "lint", "--json"], cwd=workspace, env=env, capture_output=True, text=True)
+    return parse_report(workspace, done)
+
+
+def parse_report(workspace, done):
     try:
-        return json.loads(done.stdout)["findings"]
-    except (ValueError, KeyError):
-        sys.exit(f"blood lint gave no findings to read:\n{done.stdout[:2000]}\n{done.stderr[:2000]}")
+        report = json.loads(done.stdout)
+        # Blood exits 1 for warnings, even when all of them are allowed.
+        if done.returncode == int(report["warnings"] > 0) and report.get("errors", 0) == 0:
+            return report["findings"]
+    except (ValueError, KeyError, TypeError):
+        pass
+    sys.exit(f"blood lint in {workspace} failed ({done.returncode}):\n{done.stdout[:2000]}\n{done.stderr[:2000]}")
 
 
-def place(f):
-    # What is wrong with a whole declaration comes without a file.
-    return f["span"]["file"].replace("\\", "/") if f.get("span") else f["def_name"]
+def source(f):
+    return f["span"]["file"].replace("\\", "/") if f.get("span") else None
 
 
-def ours(where):
-    # The packages that tests depend on, such as Blood's `verify`, are linted too.
-    if where.startswith(".blood/"):
-        return False
-    return "/" in where or any((ROOT / top / where.split(".")[0]).is_dir() for top in ("pkg", "apps"))
+def owned(findings, packages):
+    # A declaration can have no span. Its namespace comes from the manifest, not the directory.
+    names = tuple(package_name(ROOT / p) + "." for p in packages)
+    paths = tuple(p + "/" for p in packages)
+    for f in findings:
+        path = source(f)
+        if (path and path.startswith(paths)) or (not path and f["def_name"].startswith(names)):
+            yield f
 
 
-def read_known():
+def stage(app, workspace):
+    # The app builds assemble separate workspaces to keep UI and site dependencies out of the engine.
+    # Keep their lint stores warm without changing a build in progress.
+    manifest = ROOT / app / "workspace"
+    files = {name: manifest / name for name in ("workspace.blood", "package.lock")}
+    for package in members(manifest):
+        folder = ROOT / package
+        sources = folder.glob("*.blood") if package == app else folder.rglob("*.blood")
+        for src in sources:
+            files[src.relative_to(ROOT)] = src
+    # The browser build includes every desktop source, plus its own entry points and FFI manifest.
+    overlay = {}
+    if app == "apps/notebook":
+        for src in (ROOT / app / "web").glob("*.blood"):
+            dest = pathlib.Path(app) / src.name
+            files[dest] = src
+            overlay[dest.as_posix()] = src.relative_to(ROOT).as_posix()
+    for top in ("apps", "pkg"):
+        for old in (workspace / top).rglob("*.blood"):
+            if old.relative_to(workspace) not in files:
+                old.unlink()
+    for name, src in files.items():
+        dest = workspace / name
+        if not dest.exists() or dest.read_bytes() != src.read_bytes():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+    return overlay
+
+
+def app_findings(items, app, overlay):
+    for f in owned(items, [app]):
+        if source(f) in overlay:
+            f["span"]["file"] = overlay[source(f)]
+        yield f
+
+
+def findings():
+    yield from owned(lint(ROOT), members(ROOT))
+    env = os.environ.copy()
+    env.pop("BLOOD_DB", None)
+    for name in ("site", "notebook"):
+        app = "apps/" + name
+        workspace = ROOT / "target" / "lint" / name
+        overlay = stage(app, workspace)
+        subprocess.run(["blood", "pkg", "fetch"], cwd=workspace, env=env, check=True)
+        # The root workspace already accounts for the packages these apps import.
+        yield from app_findings(lint(workspace, env), app, overlay)
+
+
+def read_known(path):
     known = collections.Counter()
-    for line in KNOWN.read_text().splitlines() if KNOWN.exists() else []:
+    for line in path.read_text().splitlines() if path.exists() else []:
         where, rule, count = line.rsplit(" ", 2)
         known[where, rule] = int(count)
     return known
 
 
-def write_known(known):
-    KNOWN.write_text("".join(f"{where} {rule} {n}\n" for (where, rule), n in sorted(known.items()) if n))
+def write_known(path, known):
+    path.write_text("".join(f"{where} {rule} {n}\n" for (where, rule), n in sorted(known.items()) if n))
 
 
-def main(args):
-    if args not in ([], ["--write"], ["--raise"]):
-        sys.exit("usage: run.py [--write | --raise]")
+def check(items, update=False, path=KNOWN):
     groups = collections.defaultdict(list)
-    for f in lint():
-        if ours(place(f)):
-            groups[place(f), f["rule"]].append(f)
+    for f in items:
+        groups[f["def_name"] or source(f), f["rule"]].append(f)
     found = collections.Counter({key: len(fs) for key, fs in groups.items()})
-    known = read_known()
-    if args:
-        write_known(found if args == ["--write"] else found | known)
+    if update:
+        write_known(path, found)
         return 0
-    more = [key for key in sorted(groups) if found[key] > known[key]]
-    for where, rule in more:
+    known = read_known(path)
+    more, fewer = found - known, known - found
+    for where, rule in sorted(more):
         print(f"{where}: {found[where, rule]} of {rule}, {known[where, rule]} allowed. One of these is new:")
         for f in groups[where, rule]:
-            at = f"{where}:{f['span']['line']}:{f['span']['col']}" if f.get("span") else where
+            at = f"{source(f)}:{f['span']['line']}:{f['span']['col']}" if f.get("span") else where
             print(f"  {at}: {f['message']}\n    fix: {f.get('suggestion', '')}")
             if os.environ.get("GITHUB_ACTIONS") and f.get("span"):
-                print(f"::error file={where},line={f['span']['line']}::{rule}: {f['message']}")
-    fewer = sum(max(n - found[key], 0) for key, n in known.items())
-    print(f"{sum(found.values())} findings, {len(more)} places with more than known.txt allows, {fewer} fewer than it allows.")
-    return 1 if more else 0
+                print(f"::error file={source(f)},line={f['span']['line']}::{rule}: {f['message']}")
+    for (where, rule), n in sorted(fewer.items()):
+        print(f"{where}: remove {n} unused allowance(s) for {rule}")
+    if fewer:
+        print("These don't fail the check. python3 tests/lint/run.py --write drops them.")
+    print(f"{sum(found.values())} findings, {sum(more.values())} new, {sum(fewer.values())} fewer.")
+    return int(bool(more))
 
 
-sys.exit(main(sys.argv[1:]))
+if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--write"], ["--raise"]):
+        sys.exit("usage: run.py [--write | --raise]")
+    sys.exit(check(findings(), update=len(sys.argv) > 1))

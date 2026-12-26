@@ -10,6 +10,8 @@ usual=pio.PyArrowFileIO._initialize_fs
 pio.PyArrowFileIO._initialize_fs=lambda s,scheme,*a,**k: pf.SubTreeFileSystem(root,pf.LocalFileSystem()) if scheme=='s3' else usual(s,scheme,*a,**k)
 for name in sys.argv[1:]:
     kind,sf=('tpcds',name[2:]) if name.startswith('ds') else ('tpch',name[1:])
+    # An underscore keeps a fractional scale factor valid as an unquoted catalog namespace.
+    sf=sf.replace('_','.')
     for d in (f'{root}/plain/{name}',f'{root}/lake/{name}',f'{root}/queries/{name}'): shutil.rmtree(d,ignore_errors=True); os.makedirs(d)
     c=duckdb.connect(); extensions(c,kind); c.execute(f"call {'dsdgen' if kind=='tpcds' else 'dbgen'}(sf={sf})")
     for n,q in c.execute(f'select query_nr,query from {kind}_queries()').fetchall(): open(f'{root}/queries/{name}/{n:02}.sql','w').write(q)

@@ -22,6 +22,7 @@ that a few thousand rows take the code paths of large tables.
 | `plans` | One answer, and one order, from six sessions: default, all shortcuts off (`--without`), a random set of them off, `--memory 1`, and two of the tiny build |
 | `slices` | `ORDER BY .. LIMIT n OFFSET m` equals that range of the whole order |
 | `joins` | An outer join is the inner join and the anti join padded with nulls; semi and anti join make up the left side |
+| `unionjoins` | Each constant projected by `UNION ALL` appears as often as the joined rows Python finds for that branch |
 | `rewritten` | Wrapping expressions in equivalent ones that no rule removes changes nothing |
 | `windows` | A filter on the partition key gives the same above and below a window, and `QUALIFY` the same as a filter above the query |
 | `repeats` | `DISTINCT` and `GROUP BY` with `count(*)` equal what Python makes of the rows below them |
@@ -55,6 +56,7 @@ error, a crash and a query over 20 s are findings like a wrong answer.
 
 ## Do they find anything?
 
-`mutants.py` builds the engine with one wrong rewrite at a time, in a throwaway worktree, and tells which of them
-`check.py` finds and by which oracle. The results are in [docs/verification.md](../../docs/verification.md#planner-rewrites-of-filters).
+`python3 tests/oracles/mutants.py --check` verifies that every mutation still matches exactly one place in the source.
+Compare runs this check before building. Without `--check`, `mutants.py` builds the engine with one wrong rewrite at a time, in a throwaway worktree, and tells which of them
+`check.py` finds and by which oracle. The results are in [docs/verification.md](../../docs/verification.md#wrong-rewrites).
 A new rewrite with a condition that is easy to forget belongs in its list.

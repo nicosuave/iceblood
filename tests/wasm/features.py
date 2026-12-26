@@ -27,6 +27,27 @@ with sync_playwright() as pw:
             if 'error' in r: return r
             b=base64.b64decode(r['rows']); t=pa.ipc.open_stream(b).read_all() if b else None
             return list(zip(*(c.to_pylist() for c in t.columns))) if t is not None else []
+        if not suspend:
+            # The test server supplies COOP and COEP. Count real clock reads in a disposable worker.
+            idle=page.evaluate('''async () => {
+              const source = `import { Host } from '${location.origin}/js/host.js'
+                const host = new Host(false)
+                const now = performance.now.bind(performance)
+                let reads = 0
+                Object.defineProperty(performance, 'now', { value: () => { reads++; return now() } })
+                const before = now()
+                host.waitHere(15)
+                postMessage({ elapsed: now() - before, reads })`
+              const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}))
+              const worker = new Worker(url, {type: 'module'})
+              try {
+                return await new Promise((resolve, reject) => {
+                  worker.onmessage = e => resolve(e.data)
+                  worker.onerror = e => reject(new Error(e.message))
+                })
+              } finally { worker.terminate(); URL.revokeObjectURL(url) }
+            }''')
+            check('idle retry waits without polling',idle,lambda r: r['elapsed']>=14 and r['reads']<10)
         check('open',opened(),lambda s: s<20)
         check('no table without a catalog',ask('select * from nation'),lambda r: 'error' in r)
         check('ATTACH',ask(f"ATTACH '' AS c (TYPE iceberg, URI '{here}/catalog', TOKEN 'letmein', DEFAULT_SCHEMA '{name}')"),[])

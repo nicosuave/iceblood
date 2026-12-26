@@ -3,7 +3,38 @@
 How we write Blood in this repository, and the ways around what the compiler doesn't do yet. For everyone who changes the
 engine, people and agents alike. Blood's own guides come first: `blood guide list` names them, `blood guide traps` has the
 refusals, and its [style guide](https://github.com/anomalyco/blood/blob/v0.0.24/docs/guide/style.md) has the reasons.
-Checked against Blood v0.0.24.
+Use the version in `workspace.blood`. See the [Blood skill](https://github.com/anomalyco/blood/blob/v0.0.24/skills/blood/SKILL.md)
+for its command reference and common signatures.
+
+## Finding callers and tests
+
+From the root, ask the compiler about a symbol before changing it. For example, `engine.Plan` is a logical plan,
+while `scan.Plan` schedules reads. Use the qualified name to distinguish them.
+
+```sh
+blood map --sig --deps pkg/engine              # public signatures and dependencies
+blood show --docs engine.Plan scan.Plan        # declarations and member documentation
+blood show --callers --kind types engine.Plan  # direct uses of the type
+blood show --callers engine.Plan.outputs       # add --all for transitive callers
+blood show --expanded engine.ColumnInfo        # what @derive generated
+blood map --hotspots --smells pkg/engine       # static dependencies, not run times
+blood lint --dead --entry iceblood.main        # reachability from the CLI
+```
+
+The caller list can include more than one candidate for a method. Code unreachable from the CLI can still be used by
+ADBC, the browser or tests. Check all relevant entry points before removing a declaration.
+
+For a small edit, list the tests Blood selected and run the ones covering the change. For example:
+
+```sh
+blood check pkg/engine/plan.blood
+blood test --list engine.Plan.outputs
+blood test -k ASOF pkg/engine/asof_tests.blood
+```
+
+A non-test file selects sibling tests and direct callers first. Use `--all-reaching` when a change affects indirect
+callers. A filter that selects no tests exits 2. A test run checks only the code it reaches. Keep the joined
+`blood check` before merging, especially when changing enums or effects.
 
 ## Habits
 
@@ -68,7 +99,7 @@ the [function index](functions-list.md), in the same pull request as code. A lis
 
 ```sh
 blood test pkg/NAME              # the packages you changed
-python3 tests/lint/run.py        # fails on findings of Blood's linter that weren't there before
+python3 tests/lint/run.py        # review changes to the counts per declaration in tests/lint/known.txt
 ```
 
 ## Worth knowing about builds

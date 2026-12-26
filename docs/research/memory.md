@@ -296,7 +296,7 @@ Four threads grow and drop ten columns of 16 to 256 MB over 8 rounds:
 
 - **Doubling doesn't double the peak on Linux:** glibc grows large blocks with `mremap`. macOS wasn't measured.
 - **Pages freed one by one are the worst of both.** They are below glibc's `mmap` threshold and stay in the process. With the threshold set to 128 KB they are returned, but the run takes 4.9 s.
-- **An allocator with `mmap` and `munmap` can't be written in our code.** `std.Unsafe` isn't granted outside Blood's standard library. A pool of pages can. Returning its pages needs a change in Blood's runtime.
+- **Returning pages is an open question.** Blood [allows a local FFI package](https://github.com/anomalyco/blood/blob/v0.0.24/docs/guide/ffi.md#imports-extern-service) to provide `std.Unsafe`, as [the ADBC driver](../../pkg/adbc/abi.blood) does. Such a package could own mappings and release them with `munmap` on Unix. This would need a Windows implementation and a way to lend the pages to kernels. It does not replace the allocator of `Vec`.
 
 ## Several queries and bad estimates
 
