@@ -12,7 +12,7 @@ SELECT json->>'$.user.name' FROM read_json_objects('events.json');
 
 ## File detection and table functions
 
-- **Direct paths in `FROM`**: Paths or globs ending in `.json`, `.jsonl`, or `.ndjson` (optionally followed by `.gz` or `.zst`) can be queried directly as tables.
+- **Direct paths in `FROM`**: Paths or globs ending in `.json`, `.jsonl`, `.ndjson`, `.geojson`, or `.geojsonl` (optionally followed by `.gz` or `.zst`) can be queried directly as tables.
 - **Explicit table functions**: Use `read_json` (`read_json_auto`) for auto-detected JSON files, `read_ndjson` (`read_ndjson_auto`) for newline-delimited JSON, and `read_json_objects` / `read_ndjson_objects` to return each record raw in a single `json` column.
 - **Globs, file lists, and Hive partitioning**: Wildcards, path lists, and Hive partition directories (`year=2026/...`) behave the same as in [Parquet files](parquet.md#reading-parquet-files).
 
@@ -37,8 +37,22 @@ By default, iceblood inspects the beginning of the file to detect whether it is 
 | `field_appearance_threshold`, `map_inference_threshold` | Convert a struct to a `MAP` when keys appear in fewer than this fraction of rows (default: `0.1`) or when an object exceeds this key count (default: `200`) |
 | `dateformat`, `timestampformat` | Explicit `strptime` format strings for parsing dates and timestamps |
 | `convert_strings_to_integers` | Allow numeric strings like `"12"` to be inferred/parsed as `BIGINT` |
+| `geojson` | Read [GeoJSON](#geojson) (default: if the first file is called `.geojson` or `.geojsonl`) |
 | `case_insensitive_keys` | Match JSON object keys case-insensitively |
 | `filename`, `hive_partitioning`, `hive_types`, `hive_types_autocast`, `union_by_name`, `allow_empty`, [`schema`](parquet.md#given-schemas) | Same semantics as [`read_parquet`](parquet.md#read_parquet-options) |
+
+## GeoJSON
+
+```sql
+SELECT name, ST_AsText(geometry) FROM 'places.geojson';
+COPY places FROM 'places.geojson';
+COPY (SELECT id, name, geom FROM places) TO 'places.geojson' (BBOX true);
+```
+
+- **Rows**: The `features` array of a `FeatureCollection` holds the rows. Members after it are not read. Files with one feature per line, or a plain array of them, work too.
+- **Columns**: Features become the columns `geometry`, `id` and `bbox`, as far as they have these, and one column per key of `properties`. A property with a name that is taken gets a number (`id_1`). If features have other members, their top-level keys are the columns.
+- **Geometries**: Objects with the `type` and the `coordinates` or `geometries` of a GeoJSON geometry are typed `GEOMETRY` wherever they are, also inside lists and structs. Columns declared as `GEOMETRY` in `columns` accept GeoJSON and WKT without the `geojson` option.
+- **`COPY ... TO`**: `FORMAT geojson` writes a `FeatureCollection`, and `geojsonl` one feature per line. The first `GEOMETRY` column is the feature's geometry and a column `id` its id, unless `geometry_column` and `id_column` name others or are `NULL`. All other columns are properties. `bbox` adds the bounding box of each geometry that has one.
 
 ## Differences from DuckDB
 
@@ -48,7 +62,6 @@ By default, iceblood inspects the beginning of the file to detect whether it is 
 - **Object size limits**: Record size is unbounded; `maximum_object_size` is accepted for compatibility and ignored.
 - **Unstructured values & BOM**: Scalar JSON values (`numbers`, `true`, `false`, `null`) can be concatenated without newlines, and a UTF-8 BOM before a top-level array is accepted.
 - **Row order**: Multi-file and parallel large-file scans do not preserve input order unless `ORDER BY` is specified.
-- **GeoJSON**: `.geojson` files are not automatically unpacked into feature rows.
 
 ## Writing JSON files
 
