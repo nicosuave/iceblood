@@ -9,6 +9,7 @@ S3TABLES=yes has the paths of S3 Tables, below /iceberg, and its call for the pl
 too: see H.place. SNAPSHOTS are in the metadata file as well then, which has line breaks and indentation like the service's own, and a load with snapshots=refs leaves them out. LOAD_MS=N delays each table sent.
 TOLD=FILE gets a line for each change of a table or view, in their order, see Told. KEPT=FOLDER gets a link to each file of a
 table in a folder, so that all of its versions can be read after files were removed. For tables in a store DISK=FOLDER says where that has its buckets.
+REFUSE=NAME answers a commit to one table with 409 if it has a requirement or an update of that type, as a catalog that finds it wrong may.
 ODD=SEED writes the metadata files as other writers might, see odd(), and sometimes the call for their place fails."""
 import gzip,sys,json,os,random,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
@@ -213,6 +214,7 @@ class H(BaseHTTPRequestHandler):
             if MORE and k in T:
                 for x in b['updates']:
                     if x['action']=='remove-snapshots': x['snapshot-ids']=[i for i in x['snapshot-ids'] if any(i==y.snapshot_id for y in T[k][1].snapshots)]
+            if os.environ.get('REFUSE') in [x.get('type') for x in b['requirements']]+[x['action'] for x in b['updates']]: return s.err(409,'CommitFailedException',f"{os.environ['REFUSE']} is refused")
             r=CommitTableRequest.model_validate({'identifier':{'namespace':list(ns),'name':p[3]},**b})
             u,md=T[k]
             for q in r.requirements:
