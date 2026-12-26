@@ -325,7 +325,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `pivot` | Conditional aggregates that compare one column with constants are computed as a grouping by it and a pivot |
 | `plainly` | Filters said more plainly, so that they compare columns with constants |
 | `range-joins` | Inequality join predicates probe a build side sorted per key instead of filtering all pairs |
-| `ranks` | Rows whose rank can't be low enough are dropped before a window sorts them |
+| `ranks` | Rows whose rank can't be low enough are dropped before a window sorts them, or a list of the first few is made |
 | `reads` | Chunks of local files that are used nearly whole are read into a buffer. Without it all of them are mapped |
 | `screen` | Filters that aren't ranges or sets are asked before other columns are fetched or decoded |
 | `semi` | Joins that only check for a match become semi joins |

@@ -99,3 +99,7 @@ latest price by a lateral limit: select count(*), sum(p) from {c} c, lateral (se
 two lowest and highest prices: select category, count(*), min(price, 2), max(price, 2) from {s} group by 1
 last three visits by customer: select customer_id, max(ts, 3) from {s} group by 1
 channels of each category: select category, list_sort(list(distinct channel)) from {s} group by 1
+latest three products by customer: select customer_id, arg_max(product_id, ts, 3) from {s} group by 1
+first and last visits by category: select category, arg_min(id, ts, 2), arg_max(id, ts, 3), count(*) from {s} group by 1
+dearest three by a list: select category, (list(id order by price desc, id))[1:3] from {s} group by 1
+latest ten by channel and device: select channel, device, sum(price) from (select channel, device, price from {s} qualify row_number() over (partition by channel, device order by ts desc, id) <= 10) group by 1, 2

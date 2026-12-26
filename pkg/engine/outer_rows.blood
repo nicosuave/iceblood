@@ -1,0 +1,138 @@
+/// The first `n` rows of each partition, for `arg_max(x, y, n)` and `row_number() <= n`, without storing the others: a scan of the
+/// partition keys and the first sort key finds each partition's nth value (exec/outer_values.blood), and the scan that follows only
+/// lets rows through that reach it. DuckDB keeps a heap for each partition with all columns (`TopNWindowElimination`).
+namespace engine
+
+/// From so many rows on a scan of the keys pays off, with so many of them for each one wanted.
+priv const BOUND_ROWS: f64 = 1_000_000.0
+priv const ROWS_EACH: f64 = 16.0
+
+/// Whether numbers in column `id` of the scan `thin` mostly get greater from row to row, or less with `down`, as times in a log do.
+priv fn climbs(mut r: Runner, thin: Plan, id: u64, down: bool, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let typ: exec.Type = r.columns[id].typ
+    let (least, most): (Vec<i64>, Vec<i64>) = ([], [])
+    for share in [0.1f64, 0.9f64] {
+        let .Some(p) = sample_of(mut r, thin, share, pool)? else { return false }
+        let (low, high): (u64, u64) = (new_id(mut r, typ), new_id(mut r, typ))
+        let x: exec.Ex = exec.Ex.col(id, typ)
+        let t: u64 = finish(mut r, p, .Aggregate { keys: [], aggs: [exec.Agg { id: low, kind: .Min, arg: [x.clone()] }, exec.Agg { id: high, kind: .Max, arg: [x.clone()] }], sets: [], grouping: [] }, pool)?
+        r.ctx.load(t)?
+        least.push(r.ctx.value(t, 0, low) ?? { return false })
+        most.push(r.ctx.value(t, 0, high) ?? { return false })
+    }
+    if down { most[1] < least[0] } else { least[1] > most[0] }
+}
+
+/// The most different bounds of a partition.
+priv const MOST_BOUNDS: u64 = 8
+
+/// The first `n` rows of each partition by `key`, of those for which the columns `keep` are true.
+priv struct Bound {
+    priv key: exec.SortKey,
+    priv n: u64,
+    priv keep: Vec<u64>,
+}
+
+/// What each of `calls` reads, if they are lists of a few of the first rows of the same partitions.
+priv fn listed_first(calls: Vec<exec.WindowCall>) -> Vec<Bound> {
+    let out: Vec<Bound> = []
+    for c in calls {
+        if c.kind != .List || c.varies || c.distinct || c.n < 1 || c.n > exec.MOST_RANKED.to_i64() || c.rank.len() > 0 || c.order.len() == 0 || c.partition != calls[0].partition { return [] }
+        out.push(Bound { key: c.order[0].clone(), n: c.n.to_u64(), keep: c.keep.clone() })
+    }
+    out
+}
+
+/// `input`, windows in several orders below the lists `agg`, over a table of only the rows that these read.
+priv fn few_below(mut r: Runner, input: Plan, agg: AggInfo, pool: objstore.Pool) -> Option<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let (below, calls) = below_windows(input)
+    if calls.all(|c: exec.WindowCall| -> bool { c.order == calls[0].order }) { return .None }
+    let lists: Vec<u64> = [c.id for c in calls]
+    if agg.keys.len() == 0 || agg.sets.len() > 0 || !agg.aggs.all(|a: exec.Agg| -> bool { a.kind == .Any && a.filter.len() == 0 && a.arg[0].op == .Col && lists.contains(a.arg[0].v.to_u64()) }) { return .None }
+    let wants: Vec<Bound> = listed_first(calls)
+    if wants.len() == 0 || !reads_quickly(below, calls[0].partition) { return .None }
+    let from: Pipe = lower(mut r, below, [], pool)?
+    let few: Pipe = within_bounds(mut r, below, from, [], calls[0].partition, wants, pool)? ?? { return .None }
+    let ids: Vec<u64> = below.outputs()
+    let t: u64 = store(mut r, few, ids, pool)?
+    .Some(with_below(input, .Stored { table: t, ids: ids.clone() }))
+}
+
+/// The windows at the top of `p` over `below`.
+priv fn with_below(p: Plan, below: Plan) -> Plan {
+    let .Window { input, .. } = p else { return below.clone() }
+    p.over([with_below(input, below)])
+}
+
+/// `from`, the pipeline of `input`, with fewer rows if only those matter that `wants` has of the partitions by `by`.
+priv fn within_bounds(mut r: Runner, input: Plan, from: Pipe, ks: Vec<Keys>, by: Vec<u64>, wants: Vec<Bound>, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.KeptValues) || by.len() == 0 || wants.len() == 0 || wants.len() > MOST_BOUNDS || draws_in(input) { return .None }
+    if by.any(|id: u64| -> bool { r.columns[id].typ == .Double || r.columns[id].typ is .Nested(_) }) { return .None }
+    let read: Vec<u64> = by.clone()
+    let n: u64 = 0
+    for w in wants {
+        if w.n == 0 || w.n > exec.MOST_RANKED || by.contains(w.key.id) || !exec.can_select(r.columns[w.key.id].typ) { return .None }
+        n = std.num.max(n, w.n)
+        if !read.contains(w.key.id) { read.push(w.key.id) }
+        for id in w.keep { if !read.contains(id) { read.push(id) } }
+    }
+    if !reads_quickly(input, read) { return .None }
+    let rows: f64 = quiet_guess(mut r, input)
+    // Of a partition's values, a few times those wanted are kept, which are at most one for [[ROWS_EACH]] rows.
+    if rows < BOUND_ROWS || rows * KEPT_BYTES * wants.len().to_f64() / (ROWS_EACH / 4.0) > r.ctx.memory().to_f64() / 2.0 { return .None }
+    let shared: Vec<Vec<u64>> = []
+    let thin: Plan = prune(input, read, mut shared)
+    // Workers can keep the first rows of each partition by themselves then, which only helps if later rows don't go first.
+    let k: exec.SortKey = wants[0].key.clone()
+    if wants.len() == 1 && wants[0].keep.len() == 0 && ranks_alone(r, by, k.id) && (r.columns[k.id].typ == .Double || !climbs(mut r, thin, k.id, !k.descending, pool)?) { return .None }
+    let keys: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, r.columns[id].typ)) for id in by]
+    if !comes_back(mut r, thin, keys, n.to_f64() * ROWS_EACH, rows, true, pool)? { return .None }
+
+    let bars: Vec<u64> = []
+    let aggs: Vec<exec.Agg> = []
+    let any: Vec<exec.Ex> = []
+    for w in wants {
+        let typ: exec.Type = r.columns[w.key.id].typ
+        let bar: u64 = new_id(mut r, typ)
+        let place: i64 = w.n.to_i64()
+        let nth = exec.Quantile { kind: .Top, q: if w.key.descending { place - 1 } else { -place }, from: typ, reals: typ == .Double, to: typ }
+        let (x, y): (exec.Ex, exec.Ex) = (exec.Ex.col(w.key.id, typ), exec.Ex.col(bar, typ))
+        aggs.push(exec.Agg { id: bar, kind: .Quantile(nth), arg: [x.clone()], filter: [exec.Ex.col(id, .Bool) for id in w.keep] })
+        bars.push(bar)
+        let reaches: exec.Ex = if w.key.descending { exec.Ex.call2(.LessEq, .Bool, y.clone(), x.clone()) } else { exec.Ex.call2(.LessEq, .Bool, x.clone(), y.clone()) }
+        if w.key.nulls_first { reaches = exec.Ex.call2(.Or, .Bool, is_null(x), move reaches) }
+        for id in w.keep { reaches = exec.Ex.call2(.And, .Bool, move reaches, exec.Ex.col(id, .Bool)) }
+        // Partitions with fewer values than that have no bound, and all of their rows may count.
+        any.push(exec.Ex.call2(.Or, .Bool, is_null(y), move reaches))
+    }
+    let p: Pipe = lower(mut r, thin, ks, pool)?
+    let tried: Result<u64, exec.Error> = try { finish(mut r, p, .Aggregate { keys: by.clone(), aggs: move aggs, sets: [], grouping: [] }, pool)? }
+    let table: u64 = match move tried {
+        .Ok(t) => t,
+        .Err(e) => {
+            if !is_no_room(e) { fail e }
+            return .None
+        }
+    }
+    let names: Vec<u64> = [new_id(mut r, r.columns[id].typ) for id in by]
+    let (all, new): (Vec<u64>, Vec<u64>) = (by.clone(), names.clone())
+    all.append_copy(bars)
+    new.append_copy(bars)
+    let build: u64 = r.ctx.alias(table, all, new)
+    let passes: exec.Ex = any[0].clone()
+    for e in any[1..] { passes = exec.Ex.call2(.Or, .Bool, move passes, e.clone()) }
+    let out: Pipe = from.clone()
+    out.steps.push(.Join { join: exec.Join { kind: .Inner, build: build, probe: [exec.Ex.col(id, r.columns[id].typ) for id in by], built: move names, residual: [], same_nulls: true } })
+    out.steps.push(.Filter { all: [move passes] })
+    r.trace.push("rows past the first few of their partition are dropped in the scan")
+    .Some(move out)
+}
+
+/// Whether [[ranked_by]] takes partitions by `by` in the order of column `id`.
+priv fn ranks_alone(r: Runner, by: Vec<u64>, id: u64) -> bool { !r.columns[id].typ.is_bytes() && by.all(|k: u64| -> bool { !r.columns[k].typ.is_bytes() }) }
