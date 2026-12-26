@@ -11,11 +11,11 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | [Queries](queries.md) | `SELECT`, `FROM`, `WITH`, `VALUES`, `TABLE`, `PIVOT`, `UNPIVOT` |
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
 | [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] SEQUENCE`, `DROP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP VIEW` |
-| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
+| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE [OR REPLACE] TRIGGER`, `DROP TRIGGER`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
-| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
+| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_triggers()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM`, [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | [Maintenance](maintenance.md) | `CALL system.<procedure>(...)` |
@@ -190,6 +190,29 @@ WINDOW w AS (
 | Unsupported | `SEEK`, `MATCH_NUMBER()`, `^`, `$`, `{- a -}`, and aggregates such as `median` and `list` |
 
 See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algorithm and benchmarks.
+
+## Triggers
+
+```sql
+CREATE TRIGGER trg_audit
+  AFTER UPDATE ON target
+  REFERENCING OLD TABLE AS o NEW TABLE AS n
+  FOR EACH STATEMENT
+  INSERT INTO audit SELECT n.id, o.val, n.val FROM o JOIN n ON o.id = n.id;
+
+CREATE TRIGGER trg_log
+  AFTER INSERT ON items
+  FOR EACH ROW
+  INSERT INTO log VALUES (NEW.id);
+
+DROP TRIGGER IF EXISTS trg_audit ON target;
+SELECT trigger_name, table_name, action_timing, event_manipulation, for_each FROM duckdb_triggers();
+```
+
+- **Storage**: Triggers are stored in Iceberg table properties (`iceblood.trigger.<name>`) on base tables (persistent, temporary, and `:memory:`). Only iceblood fires them; other Iceberg writers ignore the properties. Dropping a table drops its triggers, and `ROLLBACK` reverts trigger DDL and fired trigger writes.
+- **Timing & granularity**: `BEFORE` and `AFTER` triggers with `FOR EACH STATEMENT` (default) fire once per DML statement in creation order, including when 0 rows match. `AFTER ... FOR EACH ROW` triggers fire once per affected row with `NEW.<col>` (`INSERT`/`UPDATE`) and `OLD.<col>` (`DELETE`/`UPDATE`). `BEFORE ... FOR EACH ROW`, temporary triggers, views (`INSTEAD OF`), and mixing `FOR EACH ROW` and `FOR EACH STATEMENT` for the same event on one table are rejected.
+- **Transition tables & column lists**: `REFERENCING OLD TABLE [AS] <alias>` (`UPDATE`/`DELETE`) and `NEW TABLE [AS] <alias>` (`INSERT`/`UPDATE`) expose the affected rows as in-memory relations on `AFTER ... FOR EACH STATEMENT` triggers. `UPDATE OF col1, col2` restricts firing to `UPDATE` statements assigning at least one listed column.
+- **Atomicity & limits**: Triggered statements execute in the firing statement's transaction, so a trigger failure aborts and rolls back the triggering DML. Nested trigger execution is limited to depth 32. `MERGE INTO` on tables with triggers, and `INSERT ... ON CONFLICT` on tables with `FOR EACH ROW`, `UPDATE`, or `DELETE` triggers, are rejected. `RETURNING` returns the rows of the firing statement.
 
 ## Differences from DuckDB
 
