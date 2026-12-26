@@ -150,6 +150,37 @@ finally:
     p.kill()
     p.wait()
 
+# Many equal long queries wait. Once one of them has outlasted its trial the others aren't tried either, so a new short one doesn't wait for a hundred
+# trials, and one that was short before has a turn of its own while another is tried.
+p = serve()
+try:
+    ended = []
+    assert ask('select 1')[0] == 200
+    first = begin(LONG.format(0), 'first', ended)
+    time.sleep(.5)
+    crowd = [begin(f'select max(a.range % 3) from range(3000000) a, range(3000000) b where a.range * b.range % 7 = {i}', f'c{i}', ended) for i in range(100)]
+    time.sleep(.2)
+    for i in range(20):
+        status, took, _ = ask(f'select {i}')
+        assert status == 200 and took < .4, (status, took)
+        time.sleep(.02)
+    status, took, _ = ask("select upper('new')")
+    assert status == 200 and took < 2 and not ended, (status, took, ended)
+    print('a hundred long ones')
+
+    # The long query makes way: its engine gets a lower priority while short ones come.
+    if os.path.exists('/proc'):
+        nice = {}
+        for x in os.listdir('/proc'):
+            try: stat, line = open(f'/proc/{x}/stat').read(), open(f'/proc/{x}/cmdline').read()
+            except OSError: continue
+            if '--as-engine' in line and os.path.realpath(f'/proc/{x}/exe') == os.path.realpath(B): nice[x] = int(stat.rsplit(')', 1)[1].split()[16])
+        assert sorted(nice.values())[-1] == 5 and min(nice.values()) == 0, nice
+        print('long ones make way')
+finally:
+    p.kill()
+    p.wait()
+
 # A trial counts as waiting.
 p = serve('--max-waiting', '0')
 try:

@@ -11,22 +11,37 @@
 /// old place in the line. The line remembers long queries by their texts without the constants ([[shape_of]]), so that those are not tried again
 /// and again, and what failed trials take is limited ([[Line.refill]]). Amazon Redshift's short query acceleration has such a place too, but
 /// goes by a predicted time.
+///
+/// Texts whose last query was done within a trial's time are remembered too. Those get turns of their own while long queries have the usual
+/// ones, more of them than there are for trials and without a credit, since they are given back soon.
 namespace server
+
+/// What sort of turn someone has or may have.
+@derive(Copy, Eq, Hash, Show)
+priv enum TurnKind {
+    /// One of those for every query.
+    Usual
+    /// One for queries of which nobody knows whether they are short.
+    Trial
+    /// One for queries that were short the last time.
+    Quick
+}
 
 @derive(Eq, Hash, Show)
 priv struct Waiter {
     priv ticket: u64,
     /// Its query, or empty for what isn't one.
     priv id: str,
-    /// Whether it may have a spare turn.
-    priv tries: bool,
+    /// What it may have besides a usual turn.
+    priv may: TurnKind,
+    /// What stands for its text, or 0.
+    priv text: u64 = 0,
 }
 
 /// What someone who waited gets.
 @derive(Copy, Eq, Hash, Show)
 priv enum Given {
-    Turn
-    Spare
+    Turn(TurnKind)
     /// It was cancelled, or waited too long.
     Nothing
 }
@@ -42,13 +57,16 @@ priv struct Called {
 pub struct Line {
     /// Turns that nobody has. There are none while anyone waits.
     priv free: u64,
-    /// Spare turns that nobody has. While anyone waits that may have one there are none, or no credit.
+    /// Turns for trials that nobody has. While anyone waits that may have one there are none, or no credit.
     priv spare: u64,
+    /// Turns for quick queries that nobody has. There are none while any waits.
+    priv quick: u64,
     /// Nanoseconds that trials may still take in vain, and when that was so.
     priv credit: u64,
     priv credit_at: u64,
-    /// Spare turns that somebody has. Who has one counts as waiting.
+    /// Turns for trials and for quick queries that somebody has. Who has one counts as waiting.
     priv tried: u64,
+    priv hurried: u64,
     priv next: u64,
     /// Who waits, in order.
     priv queue: Vec<Waiter>,
@@ -56,19 +74,23 @@ pub struct Line {
     priv called: Vec<Called>,
     /// What stands for the texts of long queries, the last one found at the end.
     priv long: Vec<u64>,
+    /// The same for quick ones.
+    priv known_quick: Vec<u64>,
+    /// When a quick one last came.
+    priv quick_at: u64 = 0,
 }
 
 @derive(Copy, Eq, Show)
 pub enum Entered {
     Turn
-    /// Has a spare turn, and this ticket for [[Line.enter_again]].
-    Spare(u64)
+    /// Has a turn of this kind, which isn't a usual one, and this ticket for [[Line.enter_again]].
+    Early(TurnKind, u64)
     /// Waits with this ticket.
     Waits(u64)
     Full
 }
 
-/// Whether a request may have a spare turn: as a query whose text has this number, as something that is always short, or not at all.
+/// Whether a request may have a turn before others that wait: as a query whose text has this number, as something that is always short, or not at all.
 @derive(Copy, Eq, Show)
 pub enum Trial {
     Query(u64)
@@ -76,10 +98,10 @@ pub enum Trial {
     Never
 }
 
-/// How long a query may take on a spare turn. Opening a table that nobody has asked for takes half of it over S3.
+/// How long a query may take on a turn that isn't a usual one. Opening a table that nobody has asked for takes half of it over S3.
 priv const TRIAL_MS: u64 = 500
-/// How many texts of long queries the line knows.
-priv const MOST_LONG: u64 = 1024
+/// How many texts of long queries the line knows, and of quick ones.
+priv const MOST_KNOWN: u64 = 1024
 
 priv const TRIAL_NS: u64 = TRIAL_MS * 1_000_000
 /// So many trials for each spare turn may fail one after the other, and then those that take one part in so many of its time.
@@ -89,7 +111,19 @@ priv const FAIL_PART: u64 = 8
 /// Turns for trials beside those of `queries`, when nobody says.
 priv fn usual_trials(queries: u64) -> u64 { std.num.max(queries / 4, 1) }
 
-pub fn Line.new(turns: u64, spare: u64) -> Line { Line { free: turns, spare: spare, credit: spare * FAILS * TRIAL_NS, credit_at: 0, tried: 0, next: 0, queue: [], called: [], long: [] } }
+/// Turns for queries that are known to be quick, beside those of `queries` and `trials`: one for each core, so that they can use most of the
+/// machine but long queries go on.
+fn quick_turns(queries: u64, trials: u64, cores: u64) -> u64 { if trials == 0 { 0 } else { std.num.min(queries, std.num.clamp(cores, 4, 16)) } }
+
+pub fn Line.new(turns: u64, spare: u64, quick: u64) -> Line {
+    Line { free: turns, spare: spare, quick: quick, credit: spare * FAILS * TRIAL_NS, credit_at: 0, tried: 0, hurried: 0, next: 0, queue: [], called: [], long: [], known_quick: [] }
+}
+
+/// Whether a quick query came in the last seconds.
+fn Line.is_quick_near(l: Line, now: u64) -> bool { l.quick_at > 0 && now < l.quick_at + QUICK_FOR_NS }
+
+/// Whether the query whose text has the number `text` is known to be long.
+fn Line.is_long(l: Line, text: u64) -> bool { l.long.contains(text) }
 
 /// Adds to the credit what came with time.
 priv fn Line.refill(mut l: Line, now: u64) {
@@ -98,49 +132,69 @@ priv fn Line.refill(mut l: Line, now: u64) {
     l.credit_at = std.num.max(now, l.credit_at)
 }
 
-/// Gives spare turns to the first who may have them.
+/// Whether there is a turn that isn't a usual one for who may have `may`. A quick query takes one for trials if there is no other.
+priv fn Line.early(l: Line, may: TurnKind) -> TurnKind {
+    if may == .Quick && l.quick > 0 { return .Quick }
+    if may != .Usual && l.spare > 0 && l.credit >= TRIAL_NS { return .Trial }
+    .Usual
+}
+
+priv fn Line.hand_out(mut l: Line, kind: TurnKind) {
+    match kind {
+        .Usual => { l.free -= 1 }
+        .Trial => { l.spare -= 1; l.tried += 1 }
+        .Quick => { l.quick -= 1; l.hurried += 1 }
+    }
+}
+
+/// Gives turns for trials and quick queries to the first who may have them.
 fn Line.try_out(mut l: Line, now: u64) {
     l.refill(now)
     let i: u64 = 0
-    while i < l.queue.len() && l.spare > 0 && l.credit >= TRIAL_NS {
-        if !l.queue[i].tries {
+    while i < l.queue.len() && (l.quick > 0 || l.spare > 0 && l.credit >= TRIAL_NS) {
+        let kind: TurnKind = l.early(l.queue[i].may)
+        if kind == .Usual {
             i += 1
             continue
         }
-        l.called.push(Called { ticket: l.queue[i].ticket, given: .Spare })
+        l.called.push(Called { ticket: l.queue[i].ticket, given: .Turn(kind) })
         let _ = l.queue.try_remove(i)
-        l.spare -= 1
-        l.tried += 1
+        l.hand_out(kind)
     }
 }
 
-/// Takes a turn, or else a spare one or a place in the line, if fewer than `most` have either.
+/// Takes a usual turn, or else another or a place in the line, if fewer than `most` have either.
 pub fn Line.enter(mut l: Line, id: str, most: u64, trial: Trial, now: u64) -> Entered {
+    let (may, text): (TurnKind, u64) = match trial {
+        .Query(text) => (if l.known_quick.contains(text) { .Quick } else if l.long.contains(text) { .Usual } else { .Trial }, text),
+        .Always => (.Quick, 0),
+        .Never => (.Usual, 0),
+    }
+    if may == .Quick { l.quick_at = now }
     if l.free > 0 {
         l.free -= 1
         return .Turn
     }
-    if l.queue.len() + l.tried >= most { return .Full }
+    if l.queue.len() + l.tried + l.hurried >= most { return .Full }
     l.next += 1
     l.try_out(now)
-    let tries: bool = match trial { .Query(text) => !l.long.contains(text), .Always => true, .Never => false }
-    if tries && l.spare > 0 && l.credit >= TRIAL_NS {
-        l.spare -= 1
-        l.tried += 1
-        return .Spare(l.next)
+    let kind: TurnKind = l.early(may)
+    if kind != .Usual {
+        l.hand_out(kind)
+        return .Early(kind, l.next)
     }
-    l.queue.push(Waiter { ticket: l.next, id: id.clone(), tries: tries })
+    l.queue.push(Waiter { ticket: l.next, id: id.clone(), may: may, text: text })
     .Waits(l.next)
 }
 
-/// Takes a turn, or the old place in the line, for `ticket`, whose trial was in vain.
-pub fn Line.enter_again(mut l: Line, id: str, ticket: u64) -> Entered {
-    l.credit = std.u64.saturating_sub(l.credit, TRIAL_NS)
+/// Takes a turn, or the old place in the line, for `ticket`, whose turn of kind `had` was in vain.
+pub fn Line.enter_again(mut l: Line, id: str, ticket: u64, had: TurnKind) -> Entered {
+    if had == .Trial { l.credit = std.u64.saturating_sub(l.credit, TRIAL_NS) }
     if l.free > 0 {
         l.free -= 1
         return .Turn
     }
-    l.queue.push(Waiter { ticket: ticket, id: id.clone(), tries: false })
+    l.queue.push(Waiter { ticket: ticket, id: id.clone(), may: .Usual })
     let i: u64 = l.queue.len() - 1
     while i > 0 && l.queue[i - 1].ticket > ticket {
         l.queue.swap(i - 1, i)
@@ -149,27 +203,34 @@ pub fn Line.enter_again(mut l: Line, id: str, ticket: u64) -> Entered {
     .Waits(ticket)
 }
 
-/// Gives a turn back, to the first in the line if anyone waits, and a spare one to the first that may have it.
-pub fn Line.give_back(mut l: Line, spare: bool, now: u64) {
-    if !spare {
-        if l.queue.try_remove(0) is .Some(first) { l.called.push(Called { ticket: first.ticket, given: .Turn }) } else { l.free += 1 }
-    } else {
-        l.spare += 1
-        l.tried -= 1
+/// Gives a turn back: a usual one to the first in the line if anyone waits, and others to the first that may have it.
+pub fn Line.give_back(mut l: Line, kind: TurnKind, now: u64) {
+    match kind {
+        .Usual => { if l.queue.try_remove(0) is .Some(first) { l.called.push(Called { ticket: first.ticket, given: .Turn(.Usual) }) } else { l.free += 1 } }
+        .Trial => { l.spare += 1; l.tried -= 1 }
+        .Quick => { l.quick += 1; l.hurried -= 1 }
     }
     l.try_out(now)
 }
 
 /// Notes that the query whose text has the number `text` took so long, or more. Between one trial's time and two it stays what it was: others
-/// may have slowed it down.
+/// may have slowed it down. The same queries that wait already count as long from then on, or each of a hundred would have its trial.
 pub fn Line.took(mut l: Line, text: u64, ms: u64) {
     if ms > TRIAL_MS && ms < 2 * TRIAL_MS { return }
-    let known: Option<u64> = .None
-    for i in 0..l.long.len() { if l.long[i] == text { known = .Some(i) } }
-    if known is .Some(i) { let _ = l.long.try_remove(i) }
-    if ms <= TRIAL_MS { return }
-    if l.long.len() >= MOST_LONG { let _ = l.long.try_remove(0) }
-    l.long.push(text)
+    if ms <= TRIAL_MS {
+        l.long.retain { x => x != text }
+        if !l.known_quick.contains(text) { remember(mut l.known_quick, text) }
+        return
+    }
+    l.known_quick.retain { x => x != text }
+    for w in mut l.queue { if w.text == text { w.may = .Usual } }
+    l.long.retain { x => x != text }
+    remember(mut l.long, text)
+}
+
+priv fn remember(mut all: Vec<u64>, text: u64) {
+    if all.len() >= MOST_KNOWN { let _ = all.try_remove(0) }
+    all.push(text)
 }
 
 /// Ends the wait of `ticket` without a turn.
@@ -199,7 +260,7 @@ pub fn Line.hear(mut l: Line, ticket: u64) -> Option<Given> {
 /// Forgets `ticket`, whose client is gone. A turn that it was called for goes on to the next.
 pub fn Line.leave(mut l: Line, ticket: u64, now: u64) {
     if l.hear(ticket) is .Some(given) {
-        if !(given is .Nothing) { l.give_back(given is .Spare, now) }
+        if given is .Turn(kind) { l.give_back(kind, now) }
         return
     }
     l.queue.retain { w => w.ticket != ticket }
@@ -241,9 +302,9 @@ fn Site.ring(s: Site) {
     }
 }
 
-fn Site.end_turn(s: Site, spare: bool = false) {
+fn Site.end_turn(s: Site, kind: TurnKind = .Usual) {
     let now: u64 = std.perf.now_ns()
-    s.move_line { mut l => l.give_back(spare, now) }
+    s.move_line { mut l => l.give_back(kind, now) }
 }
 
 /// What stands for a query's text without its constants, and is never 0: numbers and what is in single quotes don't count.
@@ -272,8 +333,8 @@ priv fn line_up(mut c: Conn, s: Site, mut r: Request) -> bool needs { std.sys.Ne
             while c.receive()? { if c.rx.len() > r.body_len + MOST_AHEAD { fail Lost {} } }
             return false
         }
+        if given is .Turn(kind) { c.kind = kind }
         c.turn = if given is .Nothing { .No(s.refused(name, waited_out())) } else { .Has }
-        c.spare = given is .Spare
         return true
     }
     // From [[line_up_again]].
@@ -292,7 +353,7 @@ priv fn line_up(mut c: Conn, s: Site, mut r: Request) -> bool needs { std.sys.Ne
         return true
     }
     let id: str = if is_query { r.query_id.clone() } else { "" }
-    c.spare = false
+    c.kind = .Usual
     c.text = if is_query && r.body_len <= MOST_TRIED { shape_of(c.rx.view_range(0, std.num.min(r.sql_len ?? r.body_len, r.body_len))) } else { 0 }
     let trial: Trial = if !is_query { .Always } else if c.text > 0 { .Query(c.text) } else { .Never }
     c.lined_ns = std.perf.now_ns()
@@ -305,9 +366,9 @@ priv fn line_up(mut c: Conn, s: Site, mut r: Request) -> bool needs { std.sys.Ne
             c.turn = .Has
             c.lined_ns = 0
         }
-        .Spare(ticket) => {
+        .Early(kind, ticket) => {
             c.turn = .Has
-            c.spare = true
+            c.kind = kind
             c.ticket = ticket
         }
         .Full => { c.turn = .No(s.refused(id, too_many())) }
@@ -334,8 +395,9 @@ priv fn line_up_again(mut c: Conn, s: Site, r: Request, body: [u8]) -> bool {
     c.asked = .Some(r.clone())
     c.room = r.body_len
     let _ = s.bodies.fetch_add(c.room, .AcqRel)
-    c.spare = false
-    match s.line.with(|mut l: Line| -> Entered { l.enter_again(r.query_id, c.ticket) }) {
+    let had: TurnKind = c.kind
+    c.kind = .Usual
+    match s.line.with(|mut l: Line| -> Entered { l.enter_again(r.query_id, c.ticket, had) }) {
         .Waits(ticket) => { c.turn = .Waits { ticket: ticket, id: r.query_id.clone() } }
         _ => { c.turn = .Has }
     }
@@ -365,7 +427,7 @@ priv fn drop_turn(s: Site, mut c: Conn) needs { std.sys.Clock } {
             s.move_line { mut l => l.leave(ticket, std.perf.now_ns()) }
             if id.len() > 0 { let _ = s.refused(id, fault(499, "08006", "the client left")) }
         }
-        .Has => s.end_turn(c.spare),
+        .Has => s.end_turn(c.kind),
         .None | .No(_) => {}
     }
 }
@@ -379,17 +441,16 @@ priv fn stand(s: Site, id: str, from: u64, most: u64, gone: || -> bool from {}) 
 /// A place in the line that has come to its turn.
 @derive(Copy)
 priv struct Stood {
-    /// Whether the turn is a spare one, for a trial.
-    priv spare: bool = false,
+    priv kind: TurnKind = .Usual,
     priv ticket: u64 = 0,
 }
 
-/// Like [[stand]], but it may get a spare turn first.
+/// Like [[stand]], but it may get a turn for trials or quick queries first.
 priv fn stand_or_try(s: Site, id: str, from: u64, most: u64, trial: Trial, gone: || -> bool from {}) -> Stood needs { std.sys.Clock } fails { Fault } {
     if std.sys.Clock.now() >= std.u64.saturating_add(from, s.cfg.wait_ns) { fail waited_out() }
     match s.line.with(|mut l: Line| -> Entered { l.enter(id, most, trial, std.perf.now_ns()) }) {
         .Turn => Stood {},
-        .Spare(t) => Stood { spare: true, ticket: t },
+        .Early(kind, t) => Stood { kind: kind, ticket: t },
         .Full => fail too_many(),
         .Waits(t) => stand_on(s, id, t, from, gone)?,
     }
@@ -401,7 +462,7 @@ priv fn stand_on(s: Site, id: str, ticket: u64, from: u64, gone: || -> bool from
     let nap: i64 = 1
     loop {
         if s.line.with(|mut l: Line| -> Option<Given> { l.hear(ticket) }) is .Some(given) {
-            if !(given is .Nothing) { return Stood { spare: given is .Spare, ticket: ticket } }
+            if given is .Turn(kind) { return Stood { kind: kind, ticket: ticket } }
             fail if id.len() > 0 && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { cancelled() } else { waited_out() }
         }
         if gone() {
