@@ -26,7 +26,7 @@ Without its data cache, iceblood is about level with a ClickHouse server: slower
 
 <!-- results of README.md -->
 
-Cold times include opening the tables; iceblood opens them inside the query, so its time always does. Without the data cache, iceblood downloads the data again on warm runs, as Polars and DataFusion always do, and is faster than both. DuckDB on the Parquet files and ClickHouse keep their caches, and are then faster than iceblood on 21 and 20 of 22 queries. Rows marked Parquet files read the tables' files without Iceberg metadata; Polars' plans are written by hand. Quixote and blood_sql only read local files in the versions tested.
+Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query. It is the fastest on 21 of 22 queries, DataFusion on Q13. Without the data cache, iceblood downloads the data again on warm runs, as Polars and DataFusion always do, and is faster than both. DuckDB on the Parquet files and ClickHouse keep their caches, and are then faster than iceblood on 21 and 20 of 22 queries. Rows marked Parquet files read the tables' files without Iceberg metadata; Polars' plans are written by hand. Quixote and blood_sql only read local files in the versions tested.
 
 [Link, settings, per-query times](../../docs/benchmarks/tpch-sf10.md)
 
@@ -34,7 +34,7 @@ Cold times include opening the tables; iceblood opens them inside the query, so 
 
 <!-- results of README.md -->
 
-With opening the tables, iceblood is the fastest on all 99 queries, cold and warm. Counting only its own opening, DataFusion is faster on 31. Without its data cache, iceblood downloads the data again on every warm run, while DuckDB and ClickHouse keep theirs in memory: DuckDB on the Parquet files is then faster on 73 queries and ClickHouse on 54 of 93. The times cover the 93 queries that ClickHouse runs too.
+Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query. Cold, it is the fastest on 68 of 99 queries and DataFusion on 31; warm, it is the fastest on all 99. Without its data cache, iceblood downloads the data again on every warm run, while DuckDB and ClickHouse keep theirs in memory: DuckDB on the Parquet files is then faster on 73 queries and ClickHouse on 54 of 93. The times cover the 93 queries that ClickHouse runs too.
 
 [Link, settings, per-query times](../../docs/benchmarks/tpcds-sf10.md)
 
