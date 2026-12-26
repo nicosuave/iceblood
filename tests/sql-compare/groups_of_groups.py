@@ -23,7 +23,22 @@ def same(a, b):
     except ValueError: return False
 
 
+def read_on():
+    """Both group by the same keys, so the second passes its rows on, to something that is no grouping."""
+    keys = ', '.join(R.sample(['id', 'k', 'n', 'd'], R.randint(0, 3)) + ['h', 'id']).replace('id, h, id', 'h, id')
+    made = R.choice(['sum(v)', 'count(*)', 'max(k)', 'min(n)'])
+    twice = f"select {keys}, {R.choice(['max', 'min', 'sum'])}(m)::bigint v from (select {keys}, {made} m from x group by {keys}{R.choice(['', ' having count(*) < 3'])}) group by {keys}"
+    return R.choice([
+        f'select count(*), sum(s), max(r) from (select sum(v) over (partition by id % 9 order by {keys}) s, row_number() over (order by {keys}) r from ({twice}))',
+        f'select count(*), count(a.i), count(z.v), sum(z.v) from range(1000) a(i) {R.choice(["full", "right", "left", "inner"])} join ({twice}) z on z.id = a.i',
+        f'select count(*), sum(z.v), sum(x.v) from x {R.choice(["left", "full", "inner"])} join ({twice}) z on z.id = x.id and z.h = x.h',
+        f'with z as ({twice}) select count(*), sum(a.v), sum(b.v) from z a join z b on a.id = b.id + 1',
+        f'select count(*), sum(v) from ({twice} union all {twice})',
+        f'select {keys}, v from ({twice}) order by v desc nulls last, {keys} limit 5'])
+
+
 def query():
+    if R.random() < .3: return read_on()
     keys = R.sample(KEYS, R.randint(1, 4))
     if not {'id', 'h', 'f'} & set(keys): keys.append('id')
     made = R.sample(list(INNER), R.randint(1, 4))
@@ -55,7 +70,7 @@ with tempfile.TemporaryDirectory() as d:
     for _ in range(N):
         q = query()
         want = [['' if v is None else str(v).lower() if isinstance(v, bool) else str(v) for v in r] for r in c.execute(q).fetchall()]
-        mine = f"with x as (select * from '{d}/x.parquet') {q}"
+        mine = f"with x as (select * from '{d}/x.parquet')" + (', ' + q[5:] if q.startswith('with ') else ' ' + q)
         for flags in ([], ['--workers', '1'], ['--memory', '200'], ['--without', 'pieces']):
             got = run(mine, *flags)
             checked += 1

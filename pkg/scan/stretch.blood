@@ -1,0 +1,136 @@
+/// Stretches of row groups that one worker reads one after the other.
+///
+/// A sink that writes rows in the order of the files, see [[ScanSpec.emit_ordered]], gathers those of a row group and then has to put them aside unless
+/// the row group after it comes next. Where a filter leaves few rows, that would be most of them, so each worker takes as many row groups in a
+/// row as fill one of the sink's. DuckDB's workers take one row group at a time and `BatchCollectionChunkScanState` copies their rows together later.
+namespace scan
+
+/// The rank of no row group.
+priv const NO_RANK: u64 = 0xffff_ffff_ffff_ffff
+
+/// The most row groups that rows are held over. The rows of other workers wait for those before them.
+priv const LONGEST_STRETCH: u64 = 16
+
+/// Which row groups a worker wants.
+@derive(Copy)
+priv struct Turn {
+    /// Its number, from 1 on.
+    priv me: u64 = 0,
+    /// The last row group whose rows the sink holds.
+    priv after: u64 = NO_RANK,
+    /// How many it should read in a row.
+    priv units: u64 = 1,
+}
+
+/// How the row group of a job relates to those before it.
+@derive(Copy)
+priv struct Following {
+    priv rank: u64 = NO_RANK,
+    /// Whether it comes right after [[Turn.after]].
+    priv next: bool = false,
+    /// Whether it is all of a row group.
+    priv whole: bool = false,
+}
+
+/// Moves the unit that `t` should take to the end of `ready`, which has the first in the files last: one that was set aside for the worker, or the first that
+/// wasn't for anybody, and then those after it are set aside too. If all are for others, it is the last one, which one of those would come to last.
+priv fn stretch_last(mut s: State, t: Turn) {
+    let n: u64 = s.ready.len()
+    if n < 2 && t.units < 2 { return }
+    let at: u64 = 0
+    let free: u64 = NO_RANK
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if s.ready[i].kept_for == t.me {
+            at = i
+            free = NO_RANK
+            break
+        }
+        if s.ready[i].kept_for == 0 && free == NO_RANK {
+            free = i
+            at = i
+        }
+        // What is set aside is among the first few of each worker.
+        if free != NO_RANK && free - i > s.workers * LONGEST_STRETCH { break }
+    }
+    if free != NO_RANK && s.settled.is_whole(s.ready[free].seq_rank) {
+        let (j, k): (u64, u64) = (free, 1)
+        while k < t.units && j > 0 && s.ready[j - 1].kept_for == 0 && s.settled.after(s.ready[j].seq_rank) == .Some(s.ready[j - 1].seq_rank) {
+            j -= 1
+            k += 1
+            s.ready[j].kept_for = t.me
+        }
+    }
+    if at + 1 < n { if s.ready.try_remove(at) is .Some(u) { s.ready.push(move u) } }
+}
+
+/// The same for what has landed, in which there is no order.
+priv fn landed_last(mut s: State, t: Turn) {
+    let best: (u64, u64) = (NO_RANK, NO_RANK)
+    let at: u64 = NO_RANK
+    let next: u64 = s.settled.after(t.after) ?? NO_RANK
+    for i in 0..s.landed.len() {
+        if s.landed[i].then is .Work { run } {
+            let r: u64 = run.u.seq_rank
+            let class: u64 = if r == next { 0 } else if run.u.kept_for == t.me { 1 } else if run.u.kept_for == 0 { 2 } else { 3 }
+            if (class, r) < best {
+                best = (class, r)
+                at = i
+            }
+        } else { return }
+    }
+    if at != NO_RANK { s.landed.swap(at, s.landed.len() - 1) }
+}
+
+priv fn following(s: State, j: Job, t: Turn, plan: Plan) -> Following {
+    let (rank, apart): (u64, bool) = match j {
+        .Unit(u) => (u.seq_rank, u.avro is .Some(_) && !plan.src[u.file].local),
+        .Landed(p) => if p.then is .Work { run } { (run.u.seq_rank, run.u.avro is .Some(_)) } else { (NO_RANK, false) },
+        .Payload(r) | .Again(r) => (r.u.seq_rank, false),
+        _ => (NO_RANK, false),
+    }
+    // Parts that come in windows go to several workers.
+    if apart || rank == NO_RANK { return Following {} }
+    Following { rank: rank, next: s.settled.after(t.after) == .Some(rank), whole: s.settled.is_whole(rank) }
+}
+
+priv fn turn_of<S>(w: Worker<S>) -> Turn { Turn { me: w.me, after: if w.held.len() > 0 { w.held[w.held.len() - 1] } else { NO_RANK }, units: w.stretch } }
+
+/// Has the sink end the run of rows it is in, before others come than those that follow it.
+priv fn end_stretch<C, S: Sink<C>>(mut w: Worker<S>, shared: C) {
+    if w.held.len() == 0 { return }
+    w.sink.end_run(shared)
+    w.freed.append_move(std.mem.take(mut w.held))
+}
+
+/// Before the rows of the row group ranked `rank` are delivered.
+priv fn begin_run<C, S: Sink<C>>(mut w: Worker<S>, shared: C, rank: u64) {
+    // Another window of the same part.
+    if w.held.len() > 0 && w.held[w.held.len() - 1] == rank { return }
+    if !(w.now.next && w.now.rank == rank) { end_stretch(mut w, shared) }
+}
+
+/// After them. `all` says that no other rows of it are to come.
+priv fn close_stretch<C, S: Sink<C>>(mut w: Worker<S>, shared: C, rank: u64, all: bool) {
+    let again: bool = w.held.len() > 0 && w.held[w.held.len() - 1] == rank
+    let units: u64 = w.held.len() + (if again { 0 } else { 1 })
+    w.stretch = std.num.clamp(w.sink.run_units(shared, units), 1, LONGEST_STRETCH)
+    if all && w.now.whole && w.now.rank == rank && w.stretch > units {
+        if !again { w.held.push(rank) }
+        return
+    }
+    if again { let _ = w.held.try_pop() }
+    w.sink.end_run(shared)
+    w.freed.append_move(std.mem.take(mut w.held))
+}
+
+/// The rank to close a row group by: none while the sink holds rows of it.
+priv fn closing<S>(mut w: Worker<S>, rank: u64) -> u64 {
+    if w.held.len() == 0 { return rank }
+    if w.held[w.held.len() - 1] == rank { return NO_RANK }
+    if !(w.now.next && w.now.rank == rank) { return rank }
+    // It had no rows, so what comes after it follows too.
+    w.held.push(rank)
+    NO_RANK
+}

@@ -90,6 +90,10 @@ The equivalent mutants cannot change a result: a refill threshold that no bit wi
 
 Of the errors, 874 are columns that are neither grouped nor aggregated, which DuckDB refuses as well, and 48 are joins of more than 60 tables, which iceblood doesn't support. The rest are integer overflows and SQLite syntax such as `IN ()` and `INSERT OR REPLACE`. The record without an answer drops a table with 13 GB of metadata after thousands of single-row deletes.
 
+## Same rows, other layouts
+
+`tests/sql-compare/layouts.py` writes the same random rows in ten layouts and requires every query to give the same answer over each: Parquet files of three writers with all encodings, dictionaries that overflow in the middle of a chunk, pages of a few rows, page indexes, and bounds that are cut short or missing, read from disk and by HTTP ranges; and Iceberg tables that reached these rows by inserts, position and equality deletes, `UPDATE`, `MERGE`, `add_files`, partitions, column changes, defaults, sort orders, and compaction. In December 2026, 180,000 comparisons over 330 tables found no difference. CI runs six tables.
+
 ## Fuzzing
 
 `apps/fuzz` mutates files, table metadata, SQL, notebooks, requests and answers with [libFuzzer](https://llvm.org/docs/LibFuzzer.html), guided by the coverage of the whole engine. An input must be read or refused: a trap, a crash, over 10 s or over 2.5 GB is a failure. It is run by hand, not in CI. [Targets, seeds and commands](../apps/fuzz/README.md).
@@ -100,8 +104,11 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 | `position_deletes`, `equality_deletes`, `vector` | Delete files and deletion vectors |
 | `one_manifest`, `list_of_manifests`, `table_metadata` | Iceberg metadata |
 | `sql_text`, `sql_run` | Parser alone; statements run over a table |
+| `accents_text`, `accents_run` | Statements with multi-byte characters at each token |
+| `catalog` | Answers of a REST catalog |
+| `changes` | Metadata and delete files of tables that are changed, maintained and dropped |
 | `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
-| `mcp`, `edits`, `tokens` | MCP messages, edits of notebooks, access tokens |
+| `mcp`, `edits`, `tokens`, `notebook` | MCP messages, edits of notebooks, access tokens, notebook files |
 | `answers` | What a REST catalog and S3 send: cut, late, mislabeled or replaced answers. While the bytes themselves are right, a query gives the right rows or an error |
 | `copies` | Parquet, JSON and CSV files written to Parquet and to an Iceberg table, which must give back the same rows |
 | `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |
