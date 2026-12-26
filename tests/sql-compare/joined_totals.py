@@ -13,14 +13,16 @@ for n,(rows,few) in enumerate([(5000,5),(5000,700),(300,4),(0,3),(5000,4000)]):
         date '2024-01-01'+(random()*9)::int t from range({rows}) x(i)) to '{F[-1]}' (row_group_size 2048)""")
 A=['sum(m)','count(*)','avg(m)','min(id)','max(m)','count(m)','max(w)','sum(d)','avg(d)','min(t)','stddev(m)','var_pop(m)','sum(m) filter (where m>0)','count(*) filter (where s is null)','bit_xor(id)','bit_or(m)',
    'first(id order by id)','max(f)']+['count(distinct m)','count(distinct s)','count(distinct f)','sum(distinct m)','avg(distinct m)','count(distinct w) filter (where m>0)','count(distinct d)','max(distinct m)']
-K=['k','s','f','t','k%3','s,k','t,s','f,t','k,f','lower(s)','k*0','m>0']
+# '' is no partition: a total of all rows is one value.
+K=['','','','k','s','f','t','k%3','s,k','t,s','f,t','k,f','lower(s)','k*0','m>0']
 W=['m>0','k is not null',"s<>'t1'",'id%3<>0','t>\'2024-01-04\'','k<3','id<0']
 def gen():
-    p=R.choice(K); n=R.randint(1,3); ks=p.split(',')
+    p=R.choice(K); n=R.randint(1,3)
     ps=[p]*n if R.random()<.8 else [R.choice(K) for _ in range(n)]
     v=[]
     for i,x in enumerate(ps):
-        o=R.choice(['']*8+[' order by id',' order by id rows between unbounded preceding and unbounded following']); a=f'{R.choice(A)} over (partition by {x}{o})'
+        o=R.choice(['']*8+[' order by id',' order by id rows between unbounded preceding and unbounded following']); a=f"{R.choice(A)} over ({'partition by '+x if x else ''}{o})"
+        if not x and R.random()<.2: a=R.choice(['row_number()','lag(id)','sum(m)'])+' over (order by id)'
         v.append(f"{R.choice([a,a,f'm-{a}',f'{a} is null']) if a[0] in 'sac' and 'filter' not in a and 'd)' not in a else a} v{i}")
     w=' where '+' and '.join(R.sample(W,R.choice([1,1,2]))) if R.random()<.4 else ''
     q=f"select {R.choice(['id','id,w','id,k,s','id,w,m,f','id,d,t'])}, {', '.join(v)} from '{R.choice(F)}'{w}"
@@ -33,7 +35,7 @@ def gen():
     if z==4: q=f"select * from ({q}) order by id desc limit {R.choice([0,3,50])} offset {R.choice([0,2])}"
     if z==5: q=f"select v0, count(*), min(id) from ({q}) group by v0"
     if z==6: q=f"select * from ({q}) union all select * from ({q})"
-    if z==9: q=f"select distinct {', '.join(ps)}, {', '.join(v)} from"+q.split(' from ')[1]
+    if z==9: q=f"select distinct {', '.join([x for x in ps if x]+v)} from"+q.split(' from ')[1]
     if z==7: q=f"with r as ({q}) select id, v0, (select count(*) from r) n from r"
     return q
 def norm(v):
