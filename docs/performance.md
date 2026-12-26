@@ -81,6 +81,7 @@ It took 4.9 s to compact and sort the 600 files above. See [Compaction](maintena
 A Bloom filter tells whether a row group may contain a value, without any order in the data. Use one for equality filters on ids that are in few row groups and can't be the sort column:
 
 ```sql
+ALTER TABLE demo.events ADD COLUMN request_id UUID;
 CREATE INDEX by_request ON demo.events (request_id);
 ```
 

@@ -67,19 +67,19 @@ LIMIT 10;
 | 2. Scan `customer` | 15,000 | 30,142 | |
 | 3. Scan `orders` | 728,798 | 147,126 | `o_custkey` in the keys of stage 2 |
 | 4. Scan `lineitem` | 3,223,866 | 30,519 | `l_orderkey` in the keys of stage 3 |
-| 5. Join and aggregate | 156,640 | 11,620 | |
+| 5. Join and aggregate | 156,640 | 10 | |
 | 6. Top 10 | | 10 | |
 
 - **Expected rows** of a scan count only the predicates in the query, not the keys from earlier stages.
 - **`customer`** runs first as the smallest input. No other column of it is needed and the scan of `orders` applies its unique keys exactly, so it is dropped from the join.
 - **`orders`** runs next: its estimate, reduced by the customer keys, is well below that of `lineitem`.
 - **`lineitem`** is filtered by `l_shipdate` and the order keys inside the scan. `l_extendedprice` and `l_discount` are payload, which the scheduler may defer until the filters have run.
-- **Join**: Few `lineitem` rows are left, so they become the build side, and the `orders` rows from stage 3 probe them. The same pipeline aggregates into groups. A bounded heap then keeps ten rows.
+- **Join**: Few `lineitem` rows are left, so they become the build side, and the `orders` rows from stage 3 probe them. The same pipeline aggregates into 11,620 groups. Each partition of the merge finalizes only its own ten groups with the greatest revenue, and the stage emits the ten best of these ([best_groups.blood](../pkg/exec/best_groups.blood)). Stage 6 orders them.
 
 The keys prune no row groups here, because the order keys and customer keys that qualify are spread over the whole key range. On a layout clustered by the join key they also prune files, row groups, and pages.
 
 > [!NOTE]
-> Row counts are from the [WebAssembly build](webassembly.md), which uses the same planner, on data from DuckDB's `dbgen`. Iceberg tables take their statistics from manifests instead of footers. Other scale factors and layouts can change the order of stages.
+> Row counts are from data of DuckDB's `dbgen`. Iceberg tables take their statistics from manifests instead of footers. Other scale factors and layouts can change the order of stages.
 
 ## Table metadata
 
@@ -91,7 +91,7 @@ Opening a table takes up to four dependent reads: catalog response, manifest lis
 - **Speculative reads**: For tables without a catalog, the newest manifest list and small manifests are read alongside the metadata file, and if there are few data files, their footers too ([table.blood](../pkg/scan/table.blood), [ends.blood](../pkg/scan/ends.blood)). For a table named by its metadata file, as in `iceberg_scan('.../v1.metadata.json')`, the data directory is listed alongside the manifest list, then manifests and footers are read together ([lists_and_ends.blood](../pkg/scan/lists_and_ends.blood)).
 - **Projected manifest decoding**: Manifests are decoded in parallel, by field ID, materializing only the fields and column bounds that the query needs ([listing.blood](../pkg/scan/listing.blood), [avro.blood](../pkg/iceberg/avro.blood)).
 - **Metadata cache**: Decoded manifests stay in memory in a compact columnar encoding ([packed.blood](../pkg/iceberg/packed.blood)). Manifests and data files are immutable, so only the table's current metadata location has to be revalidated.
-- **Speculative execution on cached metadata**: A repeated query starts on the cached snapshot while a conditional `loadTable` request is in flight. The result is released only once the catalog confirms the snapshot; otherwise execution is cancelled and restarts on the new one. Tables that keep changing back off exponentially. In a server, a confirmation that another engine requested after the query arrived counts too ([vouched.blood](../pkg/objstore/vouched.blood)). Plain Parquet files work alike: a query starts on the last listing of its patterns and on footers kept by ETag, while the store lists the patterns again. Transactions don't use this ([speculate.blood](../pkg/engine/speculate.blood)).
+- **Speculative execution on cached metadata**: A repeated query starts on the cached snapshot while a conditional `loadTable` request is in flight. The result is released only once the catalog confirms the snapshot; otherwise execution is cancelled and restarts on the new one. Tables that keep changing back off exponentially. In a server, a confirmation that another engine requested after the query arrived counts too ([vouched.blood](../pkg/objstore/vouched.blood)). Plain Parquet files work alike: a query starts on the last listing of its patterns and on footers kept by ETag, while the store lists the patterns again. Transactions and statements that take numbers from a sequence don't use this ([speculate.blood](../pkg/engine/speculate.blood)).
 - **Views made by a script**: The files of consecutive `CREATE VIEW` statements are listed and their footers read all at once, before the first of them runs (`foresee` in [files.blood](../pkg/engine/files.blood)).
 
 Other table formats plug in as [table sources](table-sources.md), called as table functions or [attached](../pkg/engine/attached.blood) under a name, which give the scan the same tables and file entries ([sources.blood](../pkg/engine/sources.blood), [source.blood](../pkg/scan/source.blood)). A session keeps their parsed metadata and file lists between statements; the source revalidates them for each statement.
@@ -104,20 +104,22 @@ Each statement reads one snapshot per table. In a transaction, the snapshot is p
 
 The binder resolves names and types and turns subqueries into joins; uncorrelated scalar subqueries run once, before their consumer ([bind.blood](../pkg/engine/bind.blood), [depend.blood](../pkg/engine/depend.blood), [subquery.blood](../pkg/engine/subquery.blood)). The logical plan is the `Plan` enum in [plan.blood](../pkg/engine/plan.blood).
 
-[rewrite.blood](../pkg/engine/rewrite.blood) then applies rules that need no cost model:
+The rewrites that follow, most of them called from [rewrite.blood](../pkg/engine/rewrite.blood), need no cost model. Two use estimates: the fusion of groupings compares the bytes read, and only build sides of few expected rows are shared:
 
 | Rewrite | Effect | Source |
 |---|---|---|
 | Predicate pushdown | Through projections, grouping and window partition keys, set operations, and `UNNEST` | [rewrite.blood](../pkg/engine/rewrite.blood) |
 | Joint bounds | Derives ranges of single columns from filters that compute with several, and drops queries whose filters contradict each other | [interval.blood](../pkg/engine/interval.blood) |
 | Range derivation | `date_trunc(...)`, casts, time zones, `lower(s) = 'x'`, and `LIKE` become ranges of the stored column | [span.blood](../pkg/engine/span.blood), [clock_span.blood](../pkg/engine/clock_span.blood), [text_span.blood](../pkg/engine/text_span.blood) |
-| Projection pushdown | Including single fields of JSON and nested columns | [extracts.blood](../pkg/engine/extracts.blood), [by_fields.blood](../pkg/engine/by_fields.blood) |
-| Outer-join simplification | Outer joins whose unmatched rows are filtered later become inner joins | [outer.blood](../pkg/engine/outer.blood) |
+| Projection pushdown | Including JSON values at constant paths and single fields of `VARIANT` and nested columns | [rewrite.blood](../pkg/engine/rewrite.blood), [extracts.blood](../pkg/engine/extracts.blood), [paths.blood](../pkg/engine/paths.blood) |
+| Struct keys | Groups by the fields of a struct that the query builds, and builds one struct per group | [by_fields.blood](../pkg/engine/by_fields.blood) |
+| Outer-join simplification | Outer joins whose unmatched rows are filtered later become inner joins, and full joins that lose those of one side become left joins | [outer.blood](../pkg/engine/outer.blood) |
 | Semi-join reduction | Joins that only test existence become semi joins | [thin.blood](../pkg/engine/thin.blood) |
 | Early aggregation | Groups the right side of a left join by the join key before joining | [early.blood](../pkg/engine/early.blood) |
 | Early arithmetic | Computes arithmetic over several columns of a join before an intermediate is stored, in place of the columns | [early_values.blood](../pkg/engine/early_values.blood) |
-| Aggregate fusion | Scalar aggregates over the same input run in one scan | [fuse.blood](../pkg/engine/fuse.blood), [sides_fused.blood](../pkg/engine/sides_fused.blood) |
-| Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood), [scanned_once.blood](../pkg/engine/scanned_once.blood), [built_once.blood](../pkg/engine/built_once.blood) |
+| Aggregate fusion | Scalar aggregates over the same joins with different filters run in one scan, as do groupings of the same tables that are joined on their keys | [fuse.blood](../pkg/engine/fuse.blood), [groups_fused.blood](../pkg/engine/groups_fused.blood) |
+| Union fusion | Sides of a `UNION` that scan the same table become one scan with `DISTINCT` | [sides_fused.blood](../pkg/engine/sides_fused.blood) |
+| Common subplans | Repeated groupings, scans whose filters are equal or imply each other, and equal build sides of semi and anti joins run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood), [scanned_once.blood](../pkg/engine/scanned_once.blood), [built_once.blood](../pkg/engine/built_once.blood) |
 | Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
 | Unrolled lambdas | Lambdas over lists of a known length, up to 64 elements, become plain expressions, as do `array_to_string` of such lists and the lowest 64 bits of `UHUGEINT` products and sums | [unrolled.blood](../pkg/engine/unrolled.blood), [kinds.blood](../pkg/engine/kinds.blood) |
 | Late materialization in windows | Stacked windows run on the columns they read and a row position; results are attached to the wide rows by position. Rows over the memory limit are split once, by the partition keys that all windows share, and each piece runs all of them | [narrow_windows.blood](../pkg/engine/narrow_windows.blood) |
@@ -161,7 +163,7 @@ Finished inputs filter the scans that haven't started. The representation depend
 | Sorted list | Up to 65,536 keys that are far apart, and up to 1,024 strings for large scans | Yes |
 | Blocked Bloom filter | Up to 4,194,304 keys that fit neither | No |
 
-The filters take effect before data is requested: on manifests and files, then row groups, pages, and finally rows. A worker stops probing a Bloom filter that rejects too few rows.
+The filters take effect before data is requested: on manifests and files, then row groups, pages, and finally rows. A worker stops probing a Bloom filter that rejects too few rows ([sieve.blood](../pkg/scan/sieve.blood)).
 
 ### Top-N
 
@@ -169,7 +171,7 @@ The filters take effect before data is requested: on manifests and files, then r
 - **Late joins**: A join on an apparent foreign key that only adds columns runs after the top-N, for the rows found and a few spare ones. If a key turns out to repeat, or too many rows have no match, the query runs as written ([late_joins.blood](../pkg/engine/late_joins.blood)).
 - **Dynamic threshold**: Files are read in order of their best bound. The current n-th value is shared by all workers and prunes files, row groups, pages, and rows. The scan starts with few row groups and widens, unless the bounds show that the threshold won't prune much ([sched.blood](../pkg/scan/sched.blood), [outlook.blood](../pkg/scan/outlook.blood)).
 
-In Q3 the order is on an aggregate, so neither applies.
+In Q3 the order is on an aggregate, so none of these apply; the merge of the groups keeps the first ten instead.
 
 ## Scan
 
@@ -230,7 +232,7 @@ For each unit the scheduler chooses between one round of requests (all columns) 
 
 - **Decision**: Two rounds pay off if the time to transfer the skipped payload bytes exceeds the extra latency, which concurrent units share. Latency and bandwidth are measured. Skipped bytes are estimated from selectivity and page layout, then from the units already finished, whether they took one round or two. Until enough have finished, bytes that other scans of the same step have under way shorten the extra latency, as they use the link during it. If they do and the filter columns were already read ahead, the payload waits for these.
 - **Within a unit**: Rows are processed in batches of up to 4,096 with a selection bitmap. Filter columns are decoded in order of measured cost and selectivity, which is re-evaluated during the scan ([order.blood](../pkg/scan/order.blood)). Numeric range filters expected to pass at least a quarter of the rows are read with the payload if a stronger filter exists.
-- **Filters from above**: Join probes and other conditions that need only some of the columns can reject rows before the others are fetched or decoded. The operators do this through the `screen` method of the `Sink` trait ([spec.blood](../pkg/scan/spec.blood)). A screen over several text columns looks twice: conditions that few rows are likely to meet, such as `LIKE`, run first, and the columns that only the others read, such as `NOT LIKE` and `<>`, are decoded for the rows that are left. A worker stops doing so when more than a quarter of 65,536 rows are left.
+- **Filters from above**: Join probes and other conditions that need only some of the columns can reject rows before the others are fetched or decoded. The operators do this through the `screen` method of the `Sink` trait ([spec.blood](../pkg/scan/spec.blood)). A screen over several text columns looks twice: conditions that few rows are likely to meet, such as `LIKE`, run first, and the columns that only the others read, such as `NOT LIKE` and `<>`, are decoded for the rows that are left. A worker stops probing joins this way when more than a quarter of 65,536 rows are left.
 
 `--payload early` and `--payload late` override the choice. The `early` and `late` counters of `--stats` show it.
 
@@ -316,7 +318,7 @@ The build side is an index from key to rows. Its structure depends on the keys:
 | Open-addressing hash table | All other keys, packed into one word where possible | [groups.blood](../pkg/exec/groups.blood) |
 
 - **Parallel build**: From 65,536 rows, the build is partitioned so that each worker writes a disjoint part, without atomics ([build.blood](../pkg/exec/build.blood)).
-- **Join types**: Inner, left, right, full, semi, anti, and mark joins; semi and anti joins can build on either side.
+- **Join types**: Inner, left, right, full, semi, anti, and mark joins; semi, anti, mark, and left joins can build on either side ([turned.blood](../pkg/engine/turned.blood)).
 - **Inequality, range, and `ASOF` joins**: Build rows are sorted within each equality key. Binary search finds the candidates on the first inequality, and a 16-ary max tree skips blocks on the second. The probe side is neither sorted nor materialized ([spans.blood](../pkg/exec/spans.blood)).
 - **`OR` of equalities**: One index per branch, with matches merged per probe row ([forks.blood](../pkg/exec/forks.blood)).
 
