@@ -356,7 +356,7 @@ DROP SCHEMA archive CASCADE;
   - Constants are part of the Iceberg v3 schema, which other engines apply too. Existing rows get the default of a new column when they are read.
   - Other expressions, and constants in tables of format version 2, are kept as SQL in the table property `iceblood.default-sql.<field id>` and evaluated for each row that iceblood writes. Constant lists, maps, and structs written out as `[1, 2]`, `MAP {'k': 1}`, and `{'a': 1}` are kept in `iceblood.default.<field id>`, because Iceberg Java and PyIceberg reject a schema with a nested default. `ADD COLUMN` with one of these updates the existing rows. Other engines ignore the properties and write `NULL`.
   - Sequences belong to a session, so inserting with `DEFAULT nextval('ids')` fails in a session without a sequence `ids`.
-- **Constraints**: `ALTER TABLE t ADD CONSTRAINT positive CHECK (total > 0)`, `ADD PRIMARY KEY (id)`, and `ADD UNIQUE (id, region)` check the existing rows first; `DROP CONSTRAINT positive` removes one. See [Constraints](#constraints).
+- **Constraints**: `ALTER TABLE t ADD CONSTRAINT positive CHECK (total > 0)`, `ADD PRIMARY KEY (id)`, and `ADD UNIQUE (id, region)` check the existing rows first; `DROP CONSTRAINT positive` removes one. Before changing the type or collation of a column used in a `CHECK`, drop the constraint and add it back afterwards in the same transaction. See [Constraints](#constraints).
 - **Partitioning**: A new spec applies to new files. Existing files keep theirs, and queries prune both. `rewrite_data_files` moves old files to the current spec.
 - **`CREATE OR REPLACE TABLE`** keeps the old snapshots for time travel, unlike `DROP TABLE` followed by `CREATE TABLE`.
 - **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage (renaming tables without a catalog is not supported).
@@ -436,7 +436,7 @@ SELECT * FROM table_changes('orders.branch_dev', identifier_columns => ['id']);
 CALL system.create_changelog_view(table => 'orders', options => map('start-snapshot-id', '5781947118336215154'));
 ```
 
-- Returns table columns plus `_change_type` (`INSERT`, `DELETE`, or `UPDATE_BEFORE`/`UPDATE_AFTER`), `_change_ordinal` (0-based snapshot step), and `_commit_snapshot_id`.
+- Returns table columns plus `_change_type` (`INSERT`, `DELETE`, or `UPDATE_BEFORE`/`UPDATE_AFTER`), `_change_ordinal` (0-based snapshot step), and `_commit_snapshot_id`. A table column with any of these three names, ignoring case, makes `table_changes` fail.
 - Ranges are half-open: `(start_snapshot_id, end_snapshot_id]` (defaulting to current snapshot if end is omitted). Compaction and file-rewrite snapshots are skipped.
 - `net_changes => true` cancels out rows inserted and deleted within the range.
 - `identifier_columns => [...]` pairs a single `DELETE` and `INSERT` with matching key values in the same snapshot into `UPDATE_BEFORE` / `UPDATE_AFTER` (ambiguous multi-row matches remain `DELETE`/`INSERT`).

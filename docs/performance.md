@@ -305,7 +305,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `late-texts` | Texts that a join is on beside a unique number are compared once that has found the row |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
-| `limit-order` | Files and row groups in which every row passes the filters are read first for a `LIMIT` without an order, and the others only if those have too few rows |
+| `limit-order` | Files and row groups in which every row passes the filters are read first for a `LIMIT` without an order, and the others only if those have too few rows. Without filters, only as many as hold the rows wanted |
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
 | `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
 | `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place. Rows that don't fit in memory are split once by the keys that stacked windows share |
@@ -313,6 +313,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
 | `parts` | Partitions without a row that a match needs are dropped before `MATCH_RECOGNIZE` sorts them |
 | `picks` | Of lists and structs made from JSON only the elements that are read are extracted |
+| `pieces` | Groups that only another grouping reads stay in the partitions they were merged in, instead of being copied into one table |
 | `pivot` | Conditional aggregates that compare one column with constants are computed as a grouping by it and a pivot |
 | `plainly` | Filters said more plainly, so that they compare columns with constants |
 | `range-joins` | Inequality join predicates probe a build side sorted per key instead of filtering all pairs |
