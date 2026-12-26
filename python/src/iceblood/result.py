@@ -7,6 +7,7 @@ import pyarrow as pa
 
 from .display import table_text
 from .errors import InterfaceError
+from .moments import values_of
 
 SHOWN_ROWS = 20
 
@@ -105,7 +106,7 @@ class Result:
     def _rows_of(self, batch):
         columns = []
         for values, kind in zip(batch.columns, self._types):
-            found = values.to_pylist()
+            found = values_of(values)
             if kind == "UUID":
                 found = [v if v is None else uuid.UUID(bytes=v) for v in found]
             elif pa.types.is_decimal(values.type) and not kind.startswith("DECIMAL"):

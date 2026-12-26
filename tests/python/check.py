@@ -89,6 +89,15 @@ def check_types():
         most = (1 << 127) - 1
         assert c.sql(f"SELECT {most}::hugeint AS h, [{most}::hugeint] AS l").fetchall() == [(most, [most])]
         raises(iceblood.DataError, lambda: c.sql("SELECT 99999999999999999999999999999999999999::decimal(38, 0) + 1 AS d"), "38 digits", "22003")
+        # What Python's classes can't hold.
+        first, last = datetime.datetime.min, datetime.datetime.max
+        row = c.sql(
+            "SELECT 'infinity'::date, '-infinity'::date, 'infinity'::timestamp, '-infinity'::timestamptz, 'infinity'::timestamp_s, '0044-03-15 (BC)'::date,"
+            " '10000-01-01 01:02:03.0405'::timestamp, '10000-02-29'::timestamptz, ['infinity'::timestamp, null, '2024-02-29 12:30:01.000005'],"
+            " {'a': '10000-12-31'::date, 'b': 'x'}, map {'infinity'::date: 1}, null::date, '24:00:00'::time"
+        ).fetchone()
+        assert row[:8] == (last.date(), first.date(), last, first, last, "0044-03-15 (BC)", "10000-01-01 01:02:03.0405", "10000-02-29 00:00:00+00"), row
+        assert row[8:] == ([last, None, moment], {"a": "10000-12-31", "b": "x"}, [(last.date(), 1)], None, "24:00:00"), row
 
 
 def check_parameters():
