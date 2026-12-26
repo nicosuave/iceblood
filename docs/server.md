@@ -2,7 +2,7 @@
 
 `iceblood serve` exposes SQL queries over HTTP using Apache Arrow IPC streams, consumable by any Arrow client or through the included ADBC driver.
 
-Use it when several clients or users share tables, when clients can't hold storage credentials, or when queries repeat: the process keeps connections, table metadata, and hot data in memory. A grouped scan of 60 MB of events over simulated S3 (20 ms latency) takes 95 ms with the CLI, which starts cold each time, and 102 ms for the first request and 24 ms for later ones against the server.
+Use it when several clients or users share tables, when clients can't hold storage credentials, or when queries repeat: the process keeps connections, table metadata, and hot data in memory.
 
 ## Quick start
 

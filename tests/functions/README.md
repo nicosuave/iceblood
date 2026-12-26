@@ -43,6 +43,7 @@ under `iceblood-functions` in the temporary directory.
 | `copy_stats.py BINARY [--seed N] [--files N]` | What `COPY` with `RETURN_STATS` says of files of random nested rows with nulls and NaNs, also in directories: DuckDB says the same, and sizes are those of the files. |
 | `copy_options.py BINARY [--seed N] [--files N]` | `COPY` with random limits on row groups, pages and dictionaries, `PARQUET_VERSION`, `ORDER_BY`, `PARTITION_BY`, as Parquet, CSV and JSON: rows, order in each file and the size of row groups, checked by DuckDB. |
 | `repeated_names.py BINARY [--seed N] [--files N]` | Parquet files in which columns share a name, or are called like another's field: names, rows, filters and pairs of files. Needs `pyarrow`. |
+| `row_order.py BINARY [--seed N] [--rounds N]` | Rows that `LIMIT` and `OFFSET` select and numbers that windows give without `ORDER BY`, over Parquet, CSV and JSON files and tables with several inserts and deletes, with 1 and 4 workers. |
 | `exports.py BINARY SEED N` | Random databases, with schemas, types, sequences, nested columns, macros and views, exported by both engines as CSV, Parquet and JSON and imported by both. Counts apart what DuckDB can't import again itself. |
 | `copy_text_speed.py BINARY` | Times writing CSV and JSON files of 4 million rows. |
 | `catalog_rows.py BINARY` | Writes `pkg/sql/function_rows.blood`, the rows of `duckdb_functions()`, from DuckDB's own table without the functions that iceblood lacks. |

@@ -58,6 +58,10 @@ with tempfile.TemporaryDirectory(prefix="iceblood-waiting-") as d:
                 if R.random() < .4: where.append(R.choice(["f.v > 1000", "f.v % 3 = 1", f"f.v > {1 << 39}"]))
                 out = R.sample(["min(f.note)", "max(f.info)", "sum(f.v)", "count(f.id)", "max(f.id)", "min(f.code)", "count(distinct f.note)"], R.randint(0, 4))
                 sql = f"select {', '.join(['count(*)'] + out)} from {', '.join(tables)} where {' and '.join(where)}"
+                if R.random() < .25:
+                    # The first rows of the table that pass: a filter that waits must not be left out of the count.
+                    first = f"select f.* from {tables[0]} where {' and '.join(w for w in where if not re.search(r'[ci][.]', w))} limit {R.choice([1, 20, 1000])}"
+                    sql = f"select count(*), sum(v), max(id), min(note), max(info) from ({first})"
                 p = subprocess.run([ice, "--no-init", "--stats", "--workers", str(R.choice([1, 4, 16])), sql.replace("{0}", "s3://b")], env=env, capture_output=True, text=True)
                 want = ["NULL" if x is None else str(x) for x in duckdb.execute(sql.replace("{0}", f"{d}/b")).fetchone()]
                 have = list(csv.reader(p.stdout.splitlines()))[-1] if p.returncode == 0 else [p.stderr[-500:]]

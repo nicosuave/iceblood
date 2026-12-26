@@ -11,6 +11,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `rank.py RESULT.md` | Ranks the queries of a `bench run` by latency ratio per baseline |
 | `summary.py [RESULT.md..]` | Geometric mean times per engine from a page's per-query results: the tables of the README and `docs/benchmarks` |
 | `laptop.py RUNS.csv [PEAKS.csv]` | Totals, speedups, spread between rounds and per-query times of the laptop reports, from every timed run |
+| `remote.py RUNS.csv` | The tables of the SF10 reports on R2, from the record of every run |
 | `concurrent.py ENGINE STREAMS` | TPC-H throughput with concurrent query streams, with result verification and bytes read |
 | `clients.py ENGINE MIX CLIENTS..` | Throughput, latency percentiles, CPU use and memory with many clients that repeat short queries or TPC-H, on `iceblood serve`, a ClickHouse server or one DuckDB process, with result verification. `--beside tpch`, `insert` or `merge` keeps other clients busy meanwhile |
 | `large_results.py ENGINE MILLIONS..` | Time to the first batch, throughput and peak memory of large results read as Arrow streams from `iceblood serve`, a ClickHouse server or DuckDB in process, also by a slow client and one that hangs up |
