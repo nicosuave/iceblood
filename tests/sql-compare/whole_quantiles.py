@@ -19,7 +19,7 @@ def share(): return C(['0.5', '0', '1', '0.25', '0.9', '0.99', '0.999', '0.0001'
 def one():
     c = C('abcdefg'); only = C(['', '', f' FILTER (WHERE k {C(["= 3", "< 5", "> 9"])})', ' FILTER (WHERE a > 5)'])
     some = lambda: '[' + ', '.join(share() for _ in range(C([1, 2, 5, 20]))) + ']'
-    return C([f'median({c})', f'quantile_cont({c}, {share()})', f'quantile_disc({c}, {share()})', f'quantile_cont({c}, {some()})', f'quantile_disc({c}, {some()})',
+    return C([f'median({c})', f'mad({c})', f'mad({c})', f'quantile_cont({c}, {share()})', f'quantile_disc({c}, {share()})', f'quantile_cont({c}, {some()})', f'quantile_disc({c}, {some()})',
               f"percentile_cont({share()}) WITHIN GROUP (ORDER BY {c}{C(['', ' DESC'])})", f"percentile_disc({share()}) WITHIN GROUP (ORDER BY {c}{C(['', ' DESC'])})"]) + only
 def query():
     t = C(tables + tables[3:]); where = C(['', '', 'WHERE i % 3 = 1', 'WHERE a > 100', 'WHERE false'])

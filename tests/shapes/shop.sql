@@ -103,3 +103,6 @@ latest three products by customer: select customer_id, arg_max(product_id, ts, 3
 first and last visits by category: select category, arg_min(id, ts, 2), arg_max(id, ts, 3), count(*) from {s} group by 1
 dearest three by a list: select category, (list(id order by price desc, id))[1:3] from {s} group by 1
 latest ten by channel and device: select channel, device, sum(price) from (select channel, device, price from {s} qualify row_number() over (partition by channel, device order by ts desc, id) <= 10) group by 1, 2
+median distance from the median price: select category, mad(price), median(price) from {s} group by 1
+prices as text: select category, max(printf('%.2f', price)), max(format('{{}}-{{}}', event, product_id)) from {s} group by 1
+pairs of customer and category: select count(distinct (customer_id, category)) from {s}

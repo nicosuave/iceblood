@@ -4,6 +4,7 @@ The aggregation keeps the values of these. The tables are Parquet in a temporary
 doubles with NaN and infinities, dates and times, with nulls, and keys with few or many values. Random shares, FILTERs, other
 aggregates beside them, HAVING, joins below, approx_quantile against our own answer from sorted rows, ORDER BY with a limit, workers, memory limits that make it sort the rows instead,
 and `--without kept-values`."""
+import datetime
 import random
 import subprocess
 import sys
@@ -38,7 +39,13 @@ def shown(v):
         return f'{v:.12g}'
     if isinstance(v, (list, tuple)):
         return '[' + ', '.join(shown(x) for x in v) + ']'
-    s = str(v)
+    if isinstance(v, datetime.timedelta):
+        # As an interval is written, where days are never made of hours.
+        clock = str(v).split(', ')[-1]
+        clock = '' if clock == '0:00:00' and v.days else clock if clock[2] == ':' else '0' + clock
+        s = f'{v.days}day{"s" * (v.days != 1)}{clock}' if v.days else clock
+    else:
+        s = str(v)
     return s.rstrip('0').rstrip('.') if ':' in s and '.' in s else s
 
 
@@ -70,7 +77,7 @@ with tempfile.TemporaryDirectory() as d:
         return rng.choice([
             f'median({x})', f'median({x})', f'quantile_cont({x}, {q})', f'quantile_disc({x}, {q})', f'quantile_disc({x}, {q})', f'max({x}, {rng.choice([1, 2, 3, 16, 17])})',
             f'min({x}, {rng.choice([1, 2, 5])})', f'quantile_cont({x}, [0.1, {q}])', f'quantile_disc({x}, [{q}, 0.9, {q}])',
-            f'approx_quantile({x}, {q})', f'approx_quantile({x}, [{q}, 0.6])',
+            f'mad({x})', f'mad({x})', f'approx_quantile({x}, {q})', f'approx_quantile({x}, [{q}, 0.6])',
         ]) + only
 
     def others():
