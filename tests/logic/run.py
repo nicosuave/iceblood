@@ -327,6 +327,8 @@ class FileRun:
         if how == "wrong" and " for the label " in why and re.search(r"\blimit\b", sql, re.I) and not re.search(r"\border\s+by\b", sql, re.I):
             # Any rows are right, not only those of the query before.
             how = "order"
+        if how == "wrong" and self.any_rows(record, sql, connection, rows):
+            how = "order"
         if how in ("yes", "near"):
             self.note(record, "passed", sql, "near" if how == "near" else "")
             self.mends(sql)
@@ -337,6 +339,17 @@ class FileRun:
             got = "\n".join("\t".join(row) for row in rows[:20])
             self.failed(record, how, sql, f"{why}\ngot:\n{got}")
         return None
+
+    def any_rows(self, record, sql, connection, rows):
+        """Whether LIMIT without ORDER BY let `sql` choose other rows than the file has: both must be among the rows without the LIMIT."""
+        whole = re.fullmatch(r"(\s*select\b.*?)\s+limit\s+\d+\s*;?\s*", sql, re.I | re.S)
+        if not whole or re.search(r"\border\s+by\b", sql, re.I) or len(record.expected) != len(rows):
+            return False
+        answer, error = self.ask(record, whole[1], connection)
+        if error or answer is None:
+            return False
+        there = collections.Counter("\t".join(row) for row in compare.shown(*answer, None))
+        return all(collections.Counter(given) <= there for given in (record.expected, ["\t".join(row) for row in rows]))
 
     def require(self, record):
         name, *rest = [w.lower() for w in record.words]

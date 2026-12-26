@@ -19,7 +19,7 @@ FILES=40 tests/logic/sqlite.sh ./iceblood                       # 40 of SQLite's
 | `crashed`, `hung` | The engine ended, or gave no answer within `--timeout` seconds |
 | `accepted` | No error where one is expected |
 | `error` | An error where a result is expected |
-| `order` | The expected rows in another order, mostly for queries without `ORDER BY` |
+| `order` | The expected rows in another order, mostly for queries without `ORDER BY`, or other rows of the same table under a `LIMIT` without one |
 | `blocked` | Failed, and uses something that an earlier failed statement should have made |
 | `unsupported` | Refused for something iceblood doesn't have on purpose. `rules.py` has the reasons: DuckDB's plans, storage, options, indexes, extensions |
 | `limitation` | The runner can't do it, or DuckDB fails it in this runner too (`--control`) |
