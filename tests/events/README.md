@@ -1,7 +1,7 @@
 # Event query shapes
 
 A standing benchmark of query shapes from product analytics that TPC-H and TPC-DS lack, against DuckDB on the same Iceberg tables and REST
-catalog. The tables are synthetic. Results: [docs/benchmarks/events.md](../../docs/benchmarks/events.md).
+catalog. The tables are synthetic.
 
 - `make.py BUCKETS [SCALE]`: writes the tables. Requires 5 GB of disk and about 5 minutes.
 - `run.py NAME=ICEBLOOD..`: runs `queries/*.sql` cold, checks that results match, and reports latency, CPU time, peak RSS, requests and bytes.

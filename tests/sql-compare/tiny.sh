@@ -17,7 +17,7 @@ sed -i 's/^\(priv const PARTITION_PAIRS: u64 = \).*/\164/; s/^\(priv const FEW_G
 sed -i 's/^\(priv const HEAVY_PAIRS: u64 = \).*/\1200/; s/^\(priv const SHARED_PAIRS: u64 = \).*/\11024/; s/^\(priv const SCANNED_TEXTS: u64 = \).*/\164/; s|shared.cx.disk.memory / shared.cx.workers / 16|0|' pkg/exec/worker.blood
 sed -i 's/^\(priv const UNIQUE_FROM: u64 = \).*/\164/; s/^\(priv const NEAR_TRIED: u64 = \).*/\1256/' pkg/exec/state.blood
 sed -i 's/^\(priv const WIDE_BUILD: u64 = \).*/\1100/; s/^\(priv const HASHED: u64 = \).*/\1256/' pkg/exec/build.blood
-sed -i 's/^\(priv const RANK_WORDS: u64 = \).*/\12/' pkg/exec/ranks.blood
+sed -i 's/^\(priv const RANK_WORDS: u64 = \).*/\12/; s/^\(priv const NEAR_DIRECT: u64 = \).*/\164/' pkg/exec/ranks.blood
 sed -i 's/^\(priv const STEADY_ROWS: i64 = \).*/\164/' pkg/exec/steady.blood
 sed -i 's/^\(priv const FEW_KEYS: u64 = \).*/\18/; s/^\(priv const SKETCHED_KEYS: u32 = \).*/\11/' pkg/exec/texts.blood
 sed -i 's/^\(priv const STRING_ROOM: u64 = \).*/\14096/; s/^\(priv const BLOCK_ROWS: u64 = \).*/\164/; s/^\(priv const LEAST_SHARE: u64 = \).*/\14/; s/^\(priv const FLUSH_ROWS: u64 = \).*/\1256/' pkg/exec/spill.blood
@@ -107,6 +107,10 @@ sed -i 's/^\(priv const SHARE_BYTES: u64 = \).*/\11/; s/std.num.max(spare . cx.w
 sed -i 's/^\( *w.pressed = tight\)$/\1 || (w.chunks.len() + w.saved.len()) % 3 == 2/' pkg/exec/spill.blood
 sed -i -e 's/std.num.clamp(j.limits.memory \/ 8, 2 \* objstore.PART_BYTES, OPEN_BYTES \* 2)/65_536/' -e 's/std.num.clamp(j.limits.memory \/ 16, WRITTEN_BYTES, SEND_BYTES)/65_536/' pkg/engine/change.blood
 sed -i 's/o.room \/ 2 \/ std.num.max(bytes/65_536 \/ std.num.max(bytes/' pkg/exec/sorted_piles.blood
+sed -i 's/^\(priv const LEAST_GATHERED: u64 = \).*/\14096/' pkg/exec/outlet.blood
+sed -i 's/^\(priv const PLACES_HELD: u64 = \).*/\1100/; s/^\(priv const LEAST_PLACES_HELD: u64 = \).*/\150/; s/^\(priv const MOST_PIECE: u64 = \).*/\13000/; s/^\(priv const LEAST_GROUP: u64 = \).*/\1500/; s/clamp(j.limits.memory \/ 8 \/ /clamp(1 \/ /' pkg/engine/recast.blood
+sed -i 's/^\(priv const JOINED_GROUPS: u64 = \).*/\1700/' pkg/exec/joined_parts.blood
+sed -i 's/^\(priv const SHARE_ROWS: u64 = \).*/\11/' pkg/exec/spill.blood
 # Every instruction's result is checked, too: a null's value has to be 0.
 sed -i 's/^\(priv const CHECKS_NULLS: bool = \).*/\1true/' pkg/exec/worker.blood
 git diff --shortstat

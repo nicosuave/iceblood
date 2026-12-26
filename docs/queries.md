@@ -416,7 +416,14 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
 | `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again while the files are the same: Iceberg tables, Parquet files, `range()`, and joins of those. Over subqueries, views, temporary tables and text files only with `--workers 1` |
 
-Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it, or [by that of the table or file](#window-functions).
+Without `ORDER BY`, the order in which rows are returned is undefined and changes between runs, since files are scanned in parallel. Which rows are returned doesn't change where a query reads one table or one list of files, possibly through filters and expressions:
+
+- `LIMIT` and `OFFSET` count rows in table order, so `LIMIT 10` always selects the same rows of a snapshot. Rows that `UPDATE`, `MERGE` or an upsert changes are written to new files, which moves them to the end, while DuckDB keeps their place.
+- Window functions without an `ORDER BY`, such as `row_number() OVER ()`, `lag` and `ROWS` frames, [go through the rows in table order](#window-functions).
+
+Table order is that of `rowid`: data files by sequence number and then path, and rows by position in the file. For Parquet, CSV, JSON, Avro and ORC files it is the order of the list or of the sorted glob, and rows by position. An `INSERT` without `ORDER BY` whose source is scanned in parallel doesn't write rows in the order of that source, and compaction can change the order. With joins, groupings, `UNION` and `DISTINCT` below them, `LIMIT` and windows without an order take rows in any order. This differs from DuckDB, where `preserve_insertion_order` also determines the order of the output and covers more operators.
+
+A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it.
 
 ## Text, time zones, and collations
 

@@ -10,6 +10,7 @@ python3 tests/conformance/duckdb_iceberg.py ./iceblood
 python3 tests/conformance/metadata_files.py ./iceblood
 python3 tests/conformance/vectors.py ./iceblood
 python3 tests/conformance/crafted.py ./iceblood
+python3 tests/conformance/names.py ./iceblood
 python3 tests/conformance/writes.py ./iceblood
 python3 tests/conformance/foreign.py ./iceblood
 python3 tests/conformance/mixed.py ./iceblood 1 40
@@ -24,6 +25,7 @@ python3 tests/conformance/declared.py ./iceblood
 | `metadata_files.py` | The table metadata that Iceberg's Java, Rust and Go test their readers with, valid and damaged, and valid files without each of their members |
 | `vectors.py` | Their deletion vectors, put in the place of the one of a table, whole and damaged |
 | `crafted.py` | Tables that the specification allows and no writer at hand makes: partition columns promoted, unknown transforms, position deletes with rows, projection of missing columns, files in another order than they claim, false counts, sizes, formats, offsets and summaries, ids that name nothing, equality deletes on reals, truncation at the least number, bounds of geometries |
+| `names.py` | How columns are found in files: by field ID, by name mapping, or by name. 200 random tables with names that are easily confused (`a.b` beside a struct `a` with a field `b`), whose files lose their IDs and get other names, orders and columns; then renames, drops and adds with more rows. DuckDB has the same rows. Arguments: first seed, number of tables |
 | `writes.py` | 29 tables that iceblood writes: types, partition transforms, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, compaction, evolution, tags, branches and upgrades. After each statement Spark, Trino, PyIceberg, DuckDB and iceblood read the table, and `spec.py` checks its files |
 | `foreign.py` | 67 tables that Spark, Trino, PyIceberg and Flink write, in Parquet, ORC and Avro, read by iceblood, then changed by it and read by all |
 | `mixed.py` | 16 tables that iceblood, Spark, Trino, PyIceberg and Flink change in random turns: `INSERT`, `DELETE`, `UPDATE`, `MERGE`, transactions, columns, defaults, partitions, compaction, expiry, rollback, branches and upgrades. All read the table after each step, and iceblood and Spark read old snapshots again. A seed, a number of steps and names pick a run |
