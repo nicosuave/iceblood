@@ -41,7 +41,12 @@ def source():
             sys.exit(f"{URL} has the SHA-256 {digest.hexdigest()}, expected {SHA256}")
         with tarfile.open(archive) as t:
             t.extractall(place, filter="data")
-        (pathlib.Path(place) / root.name).rename(root)
+        try:
+            (pathlib.Path(place) / root.name).rename(root)
+        except OSError:
+            # Another script of tests/quick.sh was faster.
+            if not root.is_dir():
+                raise
     return root
 
 
