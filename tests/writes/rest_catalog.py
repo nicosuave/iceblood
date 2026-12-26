@@ -24,6 +24,11 @@ from pyiceberg.table import CommitTableRequest
 # PyIceberg knows version 3 but refuses to write it, for want of row ids, which numbered() keeps.
 updates.SUPPORTED_TABLE_FORMAT_VERSION=3
 if 'model_dump_json' in vars(TableMetadataV3): del TableMetadataV3.model_dump_json
+@updates._apply_table_update.register(updates.RemovePropertiesUpdate)
+def without(update,md,context):
+    """Iceberg's own catalogs take the removal of a property that is gone, as when two clients drop a trigger at once. PyIceberg raises KeyError."""
+    if not update.removals: return md
+    context.add_update(update); return md.model_copy(update={'properties':{k:v for k,v in md.properties.items() if k not in update.removals}})
 def numbered(m): return m if m.format_version<3 else m.model_copy(update={'next_row_id':max([0,m.next_row_id or 0]+[(x.first_row_id or 0)+(x.added_rows or 0) for x in m.snapshots])})
 PORT,S3,BUCKET=int(sys.argv[1]),sys.argv[2],sys.argv[3]
 class Disk:

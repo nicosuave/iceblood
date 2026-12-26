@@ -1,0 +1,140 @@
+/// Decodes the row groups of a large footer side by side.
+namespace parquet
+
+/// A footer shorter than this is decoded by one thread, in about 2 ms.
+pub const LARGE_FOOTER: u64 = 2_097_152
+
+/// The least that is worth a part of its own.
+priv const FOOTER_PART: u64 = 262_144
+
+/// How many places a part tries. Each may take as long as the rest of the footer, in a damaged one.
+priv const MOST_MARKS: u64 = 8
+
+/// Row groups decoded ahead of the rest of a footer.
+priv struct AheadGroups {
+    /// Where the first begins and the last ends.
+    priv from: u64,
+    priv to: u64,
+    priv groups: Vec<RowGroup>,
+    /// Whether all of them pass [[group_fits]].
+    priv fit: bool = true,
+}
+
+/// Row groups that follow each other from `from` on, and where each ends.
+priv struct GroupRun {
+    priv from: u64,
+    priv ends: Vec<u64>,
+    priv groups: Vec<RowGroup>,
+    priv fit: bool = true,
+}
+
+/// [[read_metadata_choosing]] by up to `workers` threads.
+pub fn read_metadata_split(tail: [u8], file_len: u64, workers: u64, choose: |FileMetaData| -> Vec<bool> from {}) -> Result<FileMetaData, u64> needs { std.tasks.Tasks } fails { Error } {
+    let .Ok((from, to)) = footer_in(tail, file_len)? else { return .Err(footer_length(tail)) }
+    let bytes: [u8] = tail[from..to]
+    let parts: u64 = std.num.min(workers * 4, bytes.len() / FOOTER_PART)
+    if workers < 2 || parts < 2 { return read_metadata_choosing(tail, file_len, choose)? }
+    let .Some((at, count, seen)) = groups_place(bytes)? else { return read_metadata_choosing(tail, file_len, choose)? }
+    let x = Extent { wanted: .Some(choose(seen)), skip_kv: true }
+    let ahead: AheadGroups = groups_ahead(bytes, at, count, x, seen.leaves, parts)
+    .Ok(placed(parse_choosing(bytes, x, |_: FileMetaData| -> Vec<bool> { [] }, .Some(move ahead))?, file_len, to - from)?)
+}
+
+/// Where the first row group begins, how many there are, and a footer that has only the schema. `.None` if the schema comes later.
+priv fn groups_place(bytes: [u8]) -> Option<(u64, u64, FileMetaData)> fails { Error } {
+    let cur = ThriftCursor.new(0, bytes.len())
+    let schema: Vec<SchemaElement> = []
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(bytes, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { return .None }
+        if fh.field_id == 2 && fh.wire_type == CT_LIST {
+            let (et, count) = thrift_read_list_header(bytes, mut cur)?
+            if schema.len() > 0 || et != CT_STRUCT || count > MAX_SCHEMA_ELEMENTS { return .None }
+            for _ in 0..count { schema.push(decode_schema_element(bytes, mut cur, 1)?) }
+        } else if fh.field_id == 4 && fh.wire_type == CT_LIST {
+            let (et, count) = thrift_read_list_header(bytes, mut cur)?
+            if schema.len() == 0 || et != CT_STRUCT || count > MAX_ROW_GROUPS { return .None }
+            let leaves: Vec<LeafColumn> = build_leaves(schema, [])?
+            return .Some((cur.pos, count, FileMetaData { version: 0, schema: move schema, leaves: move leaves, num_rows: 0, row_groups: [], key_value_metadata: [], created_by: .None }))
+        } else { thrift_skip_field(bytes, mut cur, fh.wire_type, 1)? }
+    }
+}
+
+/// The `count` row groups from `at` on, or the first of them. Nothing in a footer marks where one begins, so each part looks for what the
+/// first one begins with, the number of columns. What it finds counts only if the part before ends just there: a wrong guess costs
+/// time and never changes the result.
+priv fn groups_ahead(bytes: [u8], at: u64, count: u64, x: Extent, leaves: Vec<LeafColumn>, parts: u64) -> AheadGroups needs { std.tasks.Tasks } {
+    let out = AheadGroups { from: at, to: at, groups: [] }
+    let mark: u64 = mark_length(bytes, at)
+    if mark == 0 { return out }
+    let each: u64 = (bytes.len() - at) / parts + 1
+    let every: Vec<u64> = [k for k in 0..parts]
+    let runs: Vec<GroupRun> = std.tasks.par_map_dynamic<u64, GroupRun>(every, 1, |k: u64| -> GroupRun {
+        let (lo, hi): (u64, u64) = (at + k * each, std.num.min(at + (k + 1) * each, bytes.len()))
+        run_from(bytes, if k == 0 { .Some(at) } else { next_mark(bytes, at, mark, lo, hi, x) }, hi, x, leaves)
+    })
+    out.groups.reserve(count)
+    for given in move runs {
+        let r: GroupRun = move given
+        if r.groups.len() == 0 { continue }
+        if r.from != out.to { return out }
+        out.fit = out.fit && r.fit
+        let k: u64 = 0
+        for g in move r.groups {
+            if out.groups.len() == count { return out }
+            out.groups.push(move g)
+            out.to = r.ends[k]
+            k += 1
+        }
+    }
+    out
+}
+
+/// How long the start of the row group at `at` is, up to its first column: the field and how many columns there are. 0 if it begins otherwise.
+priv fn mark_length(bytes: [u8], at: u64) -> u64 {
+    let cur = ThriftCursor { pos: at, end: bytes.len() }
+    let last_id: i16 = 0
+    let field: Result<FieldHeader, Error> = try thrift_read_field_header(bytes, mut cur, mut last_id)
+    if !(field is .Ok(fh) && fh.field_id == 1 && fh.wire_type == CT_LIST) { return 0 }
+    let list: Result<(u8, u64), Error> = try thrift_read_list_header(bytes, mut cur)
+    if list is .Ok(_) { cur.pos - at } else { 0 }
+}
+
+/// The first place in `lo..hi` that is after the end of a struct, begins like the row group at `at`, and can be decoded as one.
+priv fn next_mark(bytes: [u8], at: u64, mark: u64, lo: u64, hi: u64, x: Extent) -> Option<u64> {
+    let i: u64 = std.num.max(lo, 1)
+    let tried: u64 = 0
+    while i < hi && i + mark <= bytes.len() && tried < MOST_MARKS {
+        if bytes[i - 1] == 0 && std.slice.eq(bytes[i..i + mark], bytes[at..at + mark]) {
+            let cur = ThriftCursor { pos: i, end: bytes.len() }
+            let one: Result<RowGroup, Error> = try decode_row_group(bytes, mut cur, 1, x)
+            if one is .Ok(_) { return .Some(i) }
+            tried += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether `g` has a chunk of the right type for each of `leaves`, and says where everything in it ends.
+priv fn group_fits(g: RowGroup, leaves: Vec<LeafColumn>) -> bool {
+    if g.columns.len() != leaves.len() { return false }
+    for k in 0..leaves.len() { if g.columns[k].meta_data is .Some(m) && m.phys_type != leaves[k].phys_type || is_open_ended(g.columns[k]) { return false } }
+    true
+}
+
+/// The row groups that begin in `from..to`, up to the first that can't be decoded.
+priv fn run_from(bytes: [u8], from: Option<u64>, to: u64, x: Extent, leaves: Vec<LeafColumn>) -> GroupRun {
+    let out = GroupRun { from: from ?? 0, ends: [], groups: [] }
+    let .Some(at) = from else { return out }
+    let cur = ThriftCursor { pos: at, end: bytes.len() }
+    while cur.pos < to {
+        let one: Result<RowGroup, Error> = try decode_row_group(bytes, mut cur, 1, x)
+        let .Ok(g) = move one else { return out }
+        out.fit = out.fit && group_fits(g, leaves)
+        out.groups.push(move g)
+        out.ends.push(cur.pos)
+    }
+    out
+}

@@ -1,7 +1,7 @@
 """snappy.py ICEBLOOD..: ns a row on one worker to read Snappy strings and numbers, for each build given and DuckDB, in one local file.
 
 4 million rows by PyArrow without dictionaries: urls that share parts (short literals and copies in no pattern), phrases of common words (shorter
-tokens), and random numbers (literals of a whole block). Medians of 7, builds in turns. Needs pyarrow, numpy and duckdb 2.0.1.
+tokens), random numbers (literals of a whole block), and rising and small numbers (copies from 8 bytes before). Medians of 7, builds in turns. Needs pyarrow, numpy and duckdb 2.0.1.
 """
 import os, re, statistics, subprocess, sys, tempfile, time
 import duckdb, numpy as np, pyarrow as pa, pyarrow.parquet as pq
@@ -17,8 +17,10 @@ w = np.minimum(g.zipf(1.2, (N, 3)) - 1, 2999)
 F = f'{W}/t.parquet'
 pq.write_table(pa.table({
     'url': [f'{hosts[a]}{paths[b]}?id={c}&lang=en' if c % 3 else f'{hosts[a]}{paths[b]}' for a, b, c in zip(h, p, i)],
-    'phrase': [f'{words[a]} {words[b]} {words[c]}' for a, b, c in w], 'number': g.integers(-2**62, 2**62, N)}), F, compression='snappy', use_dictionary=False)
-QUERIES = {'url': 'SELECT sum(strlen(url)) FROM t', 'phrase': 'SELECT sum(strlen(phrase)) FROM t', 'number': 'SELECT sum(number % 7) FROM t'}
+    'phrase': [f'{words[a]} {words[b]} {words[c]}' for a, b, c in w], 'number': g.integers(-2**62, 2**62, N),
+    'rising': np.arange(N), 'small': g.integers(0, 30_000, N)}), F, compression='snappy', use_dictionary=False)
+QUERIES = {'url': 'SELECT sum(strlen(url)) FROM t', 'phrase': 'SELECT sum(strlen(phrase)) FROM t', 'number': 'SELECT sum(number % 7) FROM t', 'rising': 'SELECT sum(rising % 7) FROM t',
+           'small': 'SELECT sum(small % 7) FROM t'}
 db = duckdb.connect()
 db.execute('SET threads = 1')
 print(f'{"":<10}' + ''.join(f'{os.path.basename(b)[:14]:>15}' for b in BINS) + f'{"DuckDB":>15}')
@@ -32,7 +34,7 @@ for name, sql in QUERIES.items():
             if r.returncode:
                 sys.exit(r.stderr)
             took[b].append(int(re.findall(r'time_us=(\d+)', r.stdout + r.stderr)[-1]) * 1000 / N)
-            answers.add(r.stdout.split()[1])
+            answers.add(r.stdout.splitlines()[1])
     theirs = []
     for _ in range(7):
         t = time.perf_counter()

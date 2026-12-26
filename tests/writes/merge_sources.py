@@ -1,0 +1,142 @@
+"""merge_sources.py BIN [SEED [N]]: MERGE, INSERT .. ON CONFLICT, UPDATE .. FROM, DELETE .. USING, CTAS and COPY from many kinds of source against DuckDB.
+
+Iceberg tables in a folder, in one or many files, with a key and without, are changed N times from Parquet files and from the table itself, through windows
+in the order of the file or not, QUALIFY, groupings (also two of one table, which share a scan), ROLLUP, arg_max, DISTINCT, every kind of join, set
+operations, LIMIT, recursive queries and unnest, one of them often below another. The table must then hold what DuckDB's does, RETURNING must give the same rows,
+and a file that COPY wrote as Parquet, CSV or JSON must read as DuckDB's rows. Sources with an id twice are left out, as DuckDB takes either
+row and iceblood refuses."""
+import random, subprocess, sys, tempfile
+import duckdb
+
+binary = sys.argv[1]
+seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 60
+rng = random.Random(seed)
+con = duckdb.connect()
+folder = tempfile.TemporaryDirectory(prefix='iceblood-merges-')
+F = [f'{folder.name}/s{i}.parquet' for i in range(3)]
+for i, path in enumerate(F):
+    con.execute(f"""copy (select (hash(i + {seed + i * 100}) % {rng.choice([80, 900, 6000])})::int id, (hash(i * 3 + {i}) % 9)::int g, i::int v, 'n' || hash(i) % 50 s
+        from range({rng.choice([100, 3000, 9000])}) r(i)) to '{path}' (row_group_size {rng.choice([700, 100000])})""")
+
+
+def ours(text):
+    ran = subprocess.run([binary, '--no-init', '--folder', f'{folder.name}/lake', '--mode', 'tabs', '--workers', str(rng.choice([1, 4])), text], capture_output=True, text=True, timeout=120)
+    if ran.returncode:
+        return None, ran.stderr[:300]
+    return sorted(line.split('\t') for line in ran.stdout.split('\n')[1:-1]), ''
+
+
+def theirs(text):
+    try:
+        return sorted(['NULL' if v is None else str(v) for v in row] for row in con.execute(text).fetchall()), ''
+    except duckdb.Error as e:
+        return None, str(e)[:300]
+
+
+def once(x):
+    """The rows of `x`, a file or a table, with each id once."""
+    return rng.choice([lambda: f'(select id, max(g) g, max(v) v, min(s) s from {x} group by id)',
+                       lambda: f'(select id, arg_max(g, v) g, max(v) v, arg_max(s, v) s from {x} group by id)' if x[0] == "'" else once(x),
+                       lambda: f'(select id, g, v, s from {x} qualify row_number() over (partition by id order by v desc, g, s) = 1)',
+                       lambda: f'(select distinct on (id) id, g, v, s from {x} order by id, v, g, s)'])()
+
+
+def rows(x, y):
+    """Rows of id, g, v, s made of those of `x`, which has each id once, and `y`."""
+    return rng.choice([
+        lambda: f'(select n::int id, g, v, s from (select *, row_number() over () n from {y}))' if y[0] == "'" else x,
+        lambda: f'(select n::int id, g, v, s from (select *, row_number() over (order by v, id, g, s) n from {y}) where n % 3 = 1)',
+        lambda: f'(select id, g, n::int v, s from (select *, row_number() over (order by id) n from {x}))',
+        lambda: f"(select id, g, coalesce(lag(v) over (partition by g order by id), -5) v, first_value(s) over (order by id rows 3 preceding) s from {x})",
+        lambda: f'(select id, g, (v + sum(v) over (partition by g order by id))::int v, s from {x})',
+        lambda: f'(select x.id, x.g, y.v, x.s from {x} x join (select id, max(v) v from {y} group by id) y using (id))',
+        lambda: f'(select x.id, x.g, x.v, y.s from {x} x left join (select id, min(s) s from {y} group by id) y on x.id = y.id)',
+        lambda: f'(select id, x.g, y.v, coalesce(x.s, y.s) s from {x} x full join (select id, max(v) v, min(s) s from {y} group by id) y using (id) where id % 5 > 0)',
+        lambda: f'(select p.id, p.g, q.v, p.s from (select id, max(g) g, min(s) s from {y} group by id) p join (select id, max(v)::int v from {y} where g > 1 group by id) q on p.id = q.id and p.g < q.v)',
+        lambda: f'(select id, g, v, s from {x} where {rng.choice(["", "not "])}exists (select 1 from {y} y where y.id = x.id and y.g <> x.g))'.replace(f'{x} where', f'{x} x where'),
+        lambda: f'(select id, g, v, s from {x} where id in (select id from {y} where g = 2))',
+        lambda: f'(select x.id, x.g, (select max(y.v) from {y} y where y.g = x.g and y.v < x.v) v, x.s from {x} x)',
+        lambda: f'(select x.id, x.g, m::int v, x.s from {x} x cross join lateral (select count(*) m from {y} y where y.id = x.id) z where x.g > 2)',
+        lambda: f'(select x.id, x.g, y.v, x.s from {x} x asof {rng.choice(["", "left "])}join (select distinct g, v from {y}) y on x.g = y.g and x.v >= y.v where x.g < 7)',
+        lambda: f'(select id, g, v, s from {x} order by {rng.choice(["id", "v desc, id", "s, id"])} limit {rng.choice([1, 50, 700])}{rng.choice(["", " offset 20"])})',
+        lambda: f'(select id, max(g) g, max(v) v, min(s) s from (select id, g, v, s from {x} union all select id, g, v, s from {y} where g < 4) group by id)',
+        lambda: f'(select id, 1 g, count(*)::int v, null s from (select id from {x} {rng.choice(["except", "intersect", "union", "except all"])} select id from {y} where g > 3) group by id)',
+        lambda: f"(select coalesce(g, 100)::int id, grouping(g)::int g, sum(v)::int v, max(s) s from {y} where v is not null group by rollup (g))",
+        lambda: f'(select u::int id, g, max(v) v, min(s) s from (select g, v, s, unnest([id, id + 1]) u from {x}) group by u, g qualify row_number() over (partition by u order by g) = 1)',
+        lambda: f'(with recursive r as (select 1 i union all select i + 1 from r where i < 60) select r.i id, x.g, x.v, x.s from r left join {x} x on x.id = r.i)',
+        lambda: x,
+    ])()
+
+
+def source(t):
+    """Rows of id, g, v, s, with each id once unless they are those of `t`."""
+    x, y = (rng.choice([f"'{rng.choice(F)}'"] * 3 + [t]) for _ in range(2))
+    if x == t and rng.random() < .3:
+        return f'(select id, g, v + 1 v, s from {t} where g % 3 = 1)'
+    out = rows(once(x), y)
+    return rows(out, y) if rng.random() < .35 else out
+
+
+def change(t, keyed):
+    u = source(t)
+    try:
+        if con.execute(f'select count(*) > count(distinct id) from {u} u where id is not null').fetchone()[0]:
+            return None
+    except duckdb.Error:
+        pass
+    back = rng.choice(['', '', ' returning id, g, v, s'])
+    kind = rng.randrange(8 if keyed else 7)
+    if kind < 3:
+        on = rng.choice(['a.id = u.id', 'a.id = u.id', 'a.id = u.id and a.g = u.g', 'a.id = u.id and a.v < u.v'])
+        with_ = [rng.choice(['when matched then update set v = u.v, s = u.s', 'when matched and u.v % 2 = 0 then update set g = u.g when matched and a.g = 3 then delete',
+                             'when matched then delete', 'when matched and a.v > u.v then update set v = a.v + u.v', 'when matched then do nothing'])]
+        if not (keyed and on != 'a.id = u.id') and rng.random() < .7:
+            with_.append(rng.choice(['when not matched then insert (id, g, v, s) values (u.id, u.g, u.v, u.s)', 'when not matched and u.g > 4 then insert (id, v) values (u.id, u.v)']))
+        if rng.random() < .3:
+            with_.append(rng.choice(['when not matched by source and a.g = 2 then delete', 'when not matched by source then update set v = -1']))
+        rng.random() < .3 and with_.reverse()
+        return f'merge into {t} a using {u} u on {on} {" ".join(with_)}'
+    if kind == 5:
+        return f'create or replace table made as select id, g, v, s from {u} u'
+    if kind == 6:
+        return f"copy (select id, g, v, s from {u} u) to '{folder.name}/WHO.{rng.choice(['parquet', 'csv', 'json'])}'"
+    if kind == 3:
+        return f'update {t} a set v = u.v, g = coalesce(u.g, a.g) from {u} u where a.id = u.id' + rng.choice(['', ' and u.v % 3 = 0'])
+    if kind == 4:
+        return f'delete from {t} a using {u} u where a.id = u.id and u.g = {rng.randrange(9)}'
+    return f'insert into {t} (id, g, v, s) select id, g, v, s from {u} u ' + rng.choice(['on conflict (id) do update set v = excluded.v, s = excluded.s', 'on conflict (id) do nothing', 'on conflict (id) do update set v = excluded.v + 1 where excluded.g > 3']) + back
+
+
+bad = same = refused = 0
+for r in range(rounds):
+    if r % 6 == 0:
+        t, keyed = f't{r}', rng.random() < .5
+        make = [f'create table {t} (id int{" primary key" if keyed else ""}, g int, v int, s varchar)']
+        for part in range(rng.choice([1, 1, 3])):
+            make.append(f"insert into {t} select id, max(g), max(v), min(s) from '{F[0]}' where id % 3 = {part} group by id" + ('' if rng.random() < .7 else ' order by id'))
+        for q in make:
+            a, b = ours(q)[1], theirs(q)[1]
+            assert not a and not b, (q, a, b)
+    q = change(t, keyed)
+    if q is None:
+        continue
+    (a, x), (b, y) = ours(q.replace('/WHO.', '/ours.')), theirs(q.replace('/WHO.', '/theirs.'))
+    if a is None and b is None:
+        refused += 1
+        continue
+    look = f'select id, g, v, s from {"made" if q.startswith("create") else t}'
+    c, d = ours(look)[0], theirs(look)[0]
+    if q.startswith('copy') and a is not None and b is not None:
+        name = q.rsplit("'", 2)[1]
+        read = 'select id::bigint, g::bigint, v::bigint, s::varchar from ' + ("read_csv('%s', header = true, columns = {id: 'int', g: 'int', v: 'int', s: 'varchar'})" if name.endswith('csv') else "read_json('%s', columns = {id: 'int', g: 'int', v: 'int', s: 'varchar'})" if name.endswith('json') else "'%s'")
+        c, d = (theirs(read % name.replace('/WHO.', f'/{who}.'))[0] for who in ('ours', 'theirs'))
+    if (a is None) != (b is None) or c != d or 'returning' in q and a != b:
+        bad += 1
+        print('BAD', q, '\n  ours  ', x or a[:3], len(c), [z for z in c if z not in d][:3], '\n  DuckDB', y or b[:3], len(d), [z for z in d if z not in c][:3], flush=True)
+        con.execute(f'delete from {t}')
+        con.execute(f"insert into {t} select id::int, g::int, v::int, s from (values {', '.join('(' + ', '.join('NULL' if v == 'NULL' else repr(v) for v in z) + ')' for z in c) or '(null, null, null, null)'}) x(id, g, v, s) where id is not null")
+    else:
+        same += 1
+print(f'{seed}: {rounds} changes, {same} the same, {refused} refused by both, {bad} bad')
+sys.exit(bad > 0)

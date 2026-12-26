@@ -5,7 +5,7 @@
 
 LAKE has a directory or file for each table, and QUERIES a file N.sql for each query, whose table names are read there. Each run is
 a new process, the builds take turns, and the medians of wall and CPU time are printed with the largest changes last. A query whose
-rows differ between the builds is named too: sums of doubles may differ in the last digits.
+rows differ between the builds is named too: sums of doubles may differ in the last digits. A build that fails a query ends the run.
 """
 
 import argparse
@@ -22,7 +22,7 @@ def run(command):
     wall, after = time.monotonic() - begin, resource.getrusage(resource.RUSAGE_CHILDREN)
     rows = sorted(line for line in done.stdout.splitlines() if not line.startswith("time_us="))
     if done.returncode != 0:
-        rows = [f"error: {done.stderr.strip()[:200]}"]
+        raise SystemExit(f"{command[0]} {command[-1]}: {done.stderr.strip()[:200]}")
     return wall * 1000, (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000, rows
 
 
