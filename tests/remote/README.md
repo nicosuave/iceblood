@@ -58,6 +58,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `clustered_matches.py S3SIM ICEBLOOD [OTHER]`: filters whose matches fill whole pages or are spread over all of them, which bounds can't tell apart:
   time, bytes, and units read in one round or two. Needs `pyarrow` and 1.3 GB of disk.
 - `beside_filters.py S3SIM ICEBLOOD [SEED [N]]`: random tables whose short columns are read together with the filter columns beside them, compared with DuckDB. Needs `pyarrow` and `duckdb`.
+- `waiting_filters.py S3SIM ICEBLOOD [SEED [N]]`: random joins whose filters on long columns wait for those on short ones, compared with DuckDB. Prints how many units took more than one pass. Needs `pyarrow` and `duckdb`.
 - `last_group.py S3SIM ICEBLOOD [OTHER]`: 208 small reads that all belong to one row group, with many and with few connections per worker. Needs `pyarrow`.
 - `open_files.py ICEBLOOD`: a query with hard limits of 4096 to 64 open files and several numbers of workers, all of which must answer. Needs the table of `large_metadata.py`.
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
