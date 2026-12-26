@@ -305,7 +305,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `late-texts` | Texts that a join is on beside a unique number are compared once that has found the row |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
-| `limit-order` | Files and row groups in which every row passes the filters are read first for a `LIMIT` without an order, and the others only if those have too few rows. Without filters, only as many as hold the rows wanted |
+| `limit-order` | A `LIMIT` without an order over one table takes rows in table order. Files and row groups behind those whose statistics, or without filters their row counts, prove enough rows aren't read. Under joins, where any rows do, those in which every row passes the filters are read first instead |
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
 | `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
 | `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place. Rows that don't fit in memory are split once by the keys that stacked windows share |
