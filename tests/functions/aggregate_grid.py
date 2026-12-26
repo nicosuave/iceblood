@@ -268,7 +268,7 @@ def main():
                         partition = rng.choice(["", "PARTITION BY g4 ", "PARTITION BY g4 "]) if a.rows > 200 or rng.random() < .8 else "PARTITION BY gu "
                         if a.rows > 10000:
                             # DuckDB goes through each frame of many rows anew.
-                            partition = f"PARTITION BY {rng.choice(['g1000', 'gu'])} "
+                            partition = "PARTITION BY g1000 "
                         form = f"({partition}ORDER BY {order} {unit} BETWEEN {lo} AND {hi}{exclude})"
 
                         def write(calls):
