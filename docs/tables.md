@@ -405,11 +405,11 @@ DROP SCHEMA archive CASCADE;
 ## Sequences
 
 ```sql
-CREATE SEQUENCE order_ids START 1000;
-CREATE TABLE orders (id BIGINT DEFAULT nextval('order_ids'), item VARCHAR);
-INSERT INTO orders (item) VALUES ('tea'), ('cups') RETURNING id;
-SELECT setval('order_ids', 5000);
-ALTER SEQUENCE order_ids OWNED BY orders;   -- DROP TABLE orders drops it too
+CREATE SEQUENCE item_ids START 1000;
+CREATE TABLE items (id BIGINT DEFAULT nextval('item_ids'), name VARCHAR);
+INSERT INTO items (name) VALUES ('tea'), ('cups') RETURNING id;
+SELECT setval('item_ids', 5000);
+ALTER SEQUENCE item_ids OWNED BY items;   -- DROP TABLE items drops it too
 ```
 
 `CREATE SEQUENCE` keeps the sequence for all sessions, in the current schema of the catalog or folder. Iceberg has no sequences, so it is an empty table called `iceblood_sequence_<name>`, whose properties say where the sequence is. iceblood doesn't list these tables; other engines do, and neither appending to one nor compacting it changes the sequence.

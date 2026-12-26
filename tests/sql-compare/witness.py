@@ -19,8 +19,17 @@ def differing():
     path = f'{tmp.name}/{len(files)}.parquet'; files.append(path)
     c.execute(f"copy (select i, case when i % 3 = 0 then i % {C([5, 200, 3000])} else i end g, {C(["'v' || i", "'v' || i // 2", "case when i % 9 = 1 then null else 'v' || i end"])} v from range({C([3000, 6000, 20000])}) t(i)) to '{path}'")
     return f"select count(*), sum(x.i) from '{path}' x where {C(['', 'not '])}exists (select 1 from '{path}' y where y.g = x.g and y.v <> x.v and y.i >= {C([0, 0, 500, 2500])}) and x.i < {C([50, 4000, 30000])}"
+def paired():
+    """Joins that test `<>` for each pair of such texts, whose build side keeps them as they came. What reads them afterwards may need one number for equal ones."""
+    path = differing().split("'")[1]
+    of = C(['x.g = y.g and x.v <> y.v', 'x.i = y.i + 1 and x.v <> y.v', 'x.i = y.i + 1 and (x.v <> y.v or x.g = 3)', "x.i = y.i + 1 and x.v <> y.v and y.v <> 'v7'", 'x.i = y.i and not (x.v <> y.v)'])
+    want = C(['count(*), sum(x.i), sum(y.i)', 'count(distinct y.v), count(distinct x.v)', 'max(y.v), min(x.v), count(y.v)', 'count(*), count(*) filter (x.v <> y.v), count(*) filter (x.v = y.v)'])
+    if R.random() < .3: return f"select count(*), sum(n), max(v) from (select y.v, count(*) n from '{path}' x join '{path}' y on {of} where x.i < 4000 group by y.v)"
+    if R.random() < .3: return f"select count(*), sum(x.i) from '{path}' x join '{path}' y on {of} join '{path}' z on z.v = y.v where x.i < 2000 and z.v <> x.v"
+    return f"select {want} from '{path}' x {C(['', 'left '])}join '{path}' y on {of} where x.i < {C([50, 4000])}"
 def gen():
     if R.random() < 0.08: return differing()
+    if R.random() < 0.08: return paired()
     kind = C(['num', 'num', 'text', 'text', 'real', 'dec', 'date', 'big', 'mixed'])
     f = {'num': lambda x: x, 'mixed': lambda x: x, 'text': lambda x: f"'v' || ({x})", 'dec': lambda x: f'({x})::decimal(12, 2)', 'date': lambda x: f"date '2020-01-01' + ({x})::int",
          'real': lambda x: f"case {x} when 1 then 'nan'::double when 2 then -0.0::double when 0 then 0.0::double else ({x})::double / 4 end",

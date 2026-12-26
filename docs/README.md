@@ -46,7 +46,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | [Lists](functions/list.md) | Construction, slicing, search, sorting, lambdas, aggregation over elements, and vector distances |
 | [Structs, maps, unions and enums](functions/struct-map.md) | Construction, access, and conversion |
 | [JSON and VARIANT](functions/json.md) | Extraction, inspection, construction, and modification |
-| [Geometry](functions/geometry.md) | WKB, WKT, bounding boxes, and coordinate systems |
+| [Geometry](functions/geometry.md) | WKB, WKT, bounding boxes, spatial predicates, and coordinate systems |
 | [Conditional and utility](functions/utility.md) | `NULL` handling, errors, types, UUIDs, and session state |
 | [Differences from DuckDB](functions.md) | Functions that intentionally behave differently, missing functions, and `version()` |
 

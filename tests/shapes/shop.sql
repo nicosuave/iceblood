@@ -106,3 +106,5 @@ latest ten by channel and device: select channel, device, sum(price) from (selec
 median distance from the median price: select category, mad(price), median(price) from {s} group by 1
 prices as text: select category, max(printf('%.2f', price)), max(format('{{}}-{{}}', event, product_id)) from {s} group by 1
 pairs of customer and category: select count(distinct (customer_id, category)) from {s}
+median price and channels of each category: select category, median(price), string_agg(distinct channel, ',' order by channel) from {s} group by 1
+median and most frequent quantity: select category, mode(quantity), median(quantity), count(distinct customer_id) from {s} group by 1
