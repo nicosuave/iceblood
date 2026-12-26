@@ -4,8 +4,8 @@
 
 Two tables are in the REST catalog of tests/writes/rest_catalog.py, which notes when each of its commits was made. Clients send random statements: rows
 come, change and go, by statements alone and in transactions over both tables; columns are added, dropped, renamed and widened; tables are compacted,
-replaced, dropped and made again. Engines get SIGKILL meanwhile, and queries are cancelled. With --folder there is no catalog, and the time of a commit is
-that of its file. Transactions change one table then, and none is dropped, as its files would be gone.
+replaced, dropped and made again; their old snapshots expire; a view over them is replaced and dropped. Engines get SIGKILL meanwhile, and queries are cancelled. With --folder there is no catalog, and the time of a commit is
+that of its file. Transactions change one table then, there is no view, and nothing is dropped or expires, as its files would be gone.
 
 Afterwards PyIceberg reads the tables as they were after each commit, and DuckDB says what is right:
 - A query sees each table as it was at one moment between its start and its end. All it reads of one table is of the same moment. What was committed before
@@ -14,7 +14,8 @@ Afterwards PyIceberg reads the tables as they were after each commit, and DuckDB
   statement reads of the other table is from one moment while it ran. A transaction changes both tables in one commit.
 - The queries of a transaction see one moment of each table, with the changes of the transaction itself.
 - A statement that succeeded has made one commit, one that failed none. One whose outcome is unknown, as its engine was killed, may have made one.
-- A statement that fails because a table or column isn't there must have had a moment to say so.
+- A statement that fails because a table, view or column isn't there must have had a moment to say so. One that reads a snapshot whose files an expiry
+  removes may fail, but never answer with less.
 With KEEP=yes the tables stay in /tmp/states-*. Linux only."""
 import collections, http.client, itertools, json, os, pathlib, random, re, signal, socket, subprocess, sys, tempfile, threading, time
 import duckdb, pyarrow as pa
@@ -111,8 +112,9 @@ def some(rnd, t=''):
 
 
 def question(rnd):
-    """{a} and {b} are the tables. In the answers of DuckDB each is replaced by the table at one moment."""
+    """{a} and {b} are the tables, and {w} a view. In the answers of DuckDB each is replaced by the table at one moment."""
     t = '{' + rnd.choice('ab') + '}'
+    if not FOLDER and rnd.random() < .12: return rnd.choice(['select * from {w}', 'select made, count(*), sum(v) from {w} group by made', 'select count(*) from {w} join {a} on {w}.id = {a}.id'.replace('{w}.', 'p.').replace('{a}.', 'q.').replace('{w} ', '{w} p ').replace('{a} ', '{a} q ')])
     return rnd.choice([
         lambda: f'select * from {t}',
         lambda: f'select * from {t} where {some(rnd)}',
@@ -159,6 +161,9 @@ def change(rnd, t, n, alone=True):
         (1, lambda: f'alter table {t} alter column v type bigint'),
         (1, lambda: f'create or replace table {t} {rnd.choice(["", "partitioned by (g)"])} as select id, g, v::integer v, tag from {any_t} where id % 3 <> 0'),
         (1, lambda: f'truncate {t}'),
+        (0 if FOLDER else 3, lambda: f"call system.expire_snapshots(table => '{t}', older_than => timestamp '2100-01-01', retain_last => {rnd.choice([1, 1, 3])})"),
+        (0 if FOLDER else 3, lambda: 'create or replace view {w} as ' + rnd.choice([f'select id, v, {n} as made from {t} where {some(rnd)}', f'select id, v, {n} as made from {t} union all select id, tag, {n} from {o}', f'select g as id, count(*) as v, {n} as made from {t} group by g'])),
+        (0 if FOLDER else 1, lambda: 'drop view {w}'),
         (1, lambda: f'alter table {t} set partitioned by ({rnd.choice(["g", "bucket(3, id)", "g, truncate(100, id)"])})'),
         (1, lambda: f'alter table {t} reset partitioned by'),
         (0 if FOLDER else 1, lambda: f'drop table {t}'),
@@ -220,7 +225,7 @@ def killer(me, rnd):
 
 
 tmp = tempfile.TemporaryDirectory(prefix='states-', delete=not os.environ.get('KEEP'))
-env = {k: v for k, v in os.environ.items() if not k.startswith('ICEBERG_')} | {'ICEBERG_CATALOG_URI': f'http://127.0.0.1:{CATALOG}', 'TOLD': tmp.name + '/told'}
+env = {k: v for k, v in os.environ.items() if not k.startswith('ICEBERG_')} | {'ICEBERG_CATALOG_URI': f'http://127.0.0.1:{CATALOG}', 'TOLD': tmp.name + '/told', 'KEPT': tmp.name + '/kept'}
 log = open(tmp.name + '/catalog.log', 'w')
 if FOLDER: os.makedirs(tmp.name + '/lake')
 where = ['--folder', tmp.name + '/lake'] if FOLDER else ['--namespace', 'default']
@@ -254,6 +259,11 @@ finally:
 
 # ---- what is right
 
+# Every file that a table ever had is back in its place.
+for at, _, names in os.walk(tmp.name + '/kept'):
+    for n in names:
+        place = at.removeprefix(tmp.name + '/kept') + '/' + n
+        if not os.path.exists(place): os.makedirs(os.path.dirname(place), exist_ok=True); os.link(at + '/' + n, place)
 duck = duckdb.connect(config={'threads': 1})
 known, contents = {None: None}, {}
 
@@ -281,7 +291,7 @@ def look(name):
 
 class State:
     """From `sure` on everybody has to see it, and nobody could before `first`."""
-    def __init__(self, first, sure, places, changed): self.first, self.sure, self.changed, self.tables = first, sure, changed, {t: table_at(p) for t, p in places.items()}
+    def __init__(self, first, sure, places, changed): self.first, self.sure, self.changed, self.tables = first, sure, changed, {t: p if t == 'w' else table_at(p) for t, p in places.items()}
 
 
 def told_by_files():
@@ -292,13 +302,13 @@ def told_by_files():
         yield str(f), at - .001, at + .011, f.parent.parent.name, str(f)
 
 
-states, places = [], {'a': None, 'b': None}
+states, places = [], {'a': None, 'b': None, 'w': None}
 for request, first, sure, table, place in sorted(told_by_files(), key=lambda x: (x[1], len(x[0]), x[0])) if FOLDER else map(json.loads, open(tmp.name + '/told')):
     places[table.split('.')[-1]] = place
     if states and states[-1].request == request: states[-1] = State(states[-1].first, sure, places, states[-1].changed | {table[-1]})
     else: states.append(State(first, sure, places, {table[-1]}))
     states[-1].request = request
-nothing = State(0, 0, {'a': None, 'b': None}, set())
+nothing = State(0, 0, {'a': None, 'b': None, 'w': None}, set())
 
 
 def moments(t, start, end):
@@ -308,6 +318,13 @@ def moments(t, start, end):
         if s.sure <= start: out = [s.tables[t]]
         elif s.first <= end and s.tables[t] not in out: out.append(s.tables[t])
     return out
+
+
+# What the clients said that the view is, by the number in it.
+bodies = {int(re.search(r'(\d+) as made', w[0].text)[1]): w[0].text.split(' as ', 1)[1] for w in writes if w and w[0].text.startswith('create or replace view')}
+
+
+def body(sql): return bodies[int(re.search(r'(\d+) as made', sql, re.I)[1])]
 
 
 answers = {}
@@ -329,6 +346,8 @@ def answer(text, tables):
 def pairs(text, start, end, mark=''):
     """Every choice of moments for the tables that a text reads."""
     out = [{}]
+    if '{w}' in text and text.startswith('select'):
+        return [{'w': f'({body(m)})' if m else None} | o for m in moments('w', start, end) for o in pairs(text.replace('{w}', f'({body(m)})' if m else ''), start, end)]
     for t in 'ab':
         if '{' + t + mark + '}' in text: out = [o | {t + mark: m} for o in out for m in moments(t, start, end)]
     return out
@@ -341,6 +360,12 @@ def fits(said, right):
 
 
 def shown(said): return f"{said.text}\n      answer {said.error or (said.names, said.rows if len(said.rows) < 12 else f'{len(said.rows)} rows')}, {said.end - said.start:.3f} s from {said.start - states[0].first:.3f}"
+
+
+def expired(said):
+    """Whether it failed as a file is gone that an expiry removed meanwhile."""
+    if said.how == 'ok' or not re.search('404|No such file|does not exist|expired|there is no (table|file) at|can.t read', said.error): return False
+    return any(w[0].text.startswith('call system.expire') and w[0].start <= said.end and said.start <= w[0].end for w in writes if w)
 
 
 def told(how): return how if how == 'rolled back' else 'ok' if how == 'ok' else 'unknown' if how == 'unknown' else how if how[:2] in ('40', '57', '42') else 'failed'
@@ -382,7 +407,8 @@ def makes(turn, before, state):
     # As in every snapshot isolation, a change that found no row in a transaction isn't one, whatever others added since.
     said = [s for s in turn if not s.text.startswith('select') and not (len(turn) > 1 and s.rows in ([(0,)], []))]
     texts = [s.text for s in said]
-    if {t for x in texts for t in re.findall(r"(?:into|update|from|table|truncate|files\(') ?\{([ab])\}", x)} < state.changed: return False
+    if any('{w}' in x for x in texts): return False
+    if {t for x in texts for t in re.findall(r"(?:into|update|from|table|truncate|files\('|table => ') ?\{([ab])\}", x)} < state.changed: return False
     for read in pairs(' '.join(texts), turn[0].start, state.sure, '_any'):
         for spelt in itertools.product(*map(spellings, said)):
             work = copies(before.tables)
@@ -406,7 +432,7 @@ for w in writes:
 
 
 def tags(s):
-    return {r[c.index('tag')] for n in s.tables.values() if n for c, rows in [contents[n]] for r in rows}
+    return {r[c.index('tag')] for t, n in s.tables.items() if t != 'w' and n for c, rows in [contents[n]] for r in rows}
 
 
 before = nothing
@@ -415,7 +441,10 @@ for s in states:
     could = [t for t in turns if t.start <= s.sure and s.first <= t.end + LATE * (t.how == 'unknown') and (not t.made or t[0].text.startswith('call '))]
     named = [t for t in could if any(str(n) in re.findall(r'\d+', x.text) for n in new for x in t)]
     order = named if new else sorted(could, key=lambda t: (t.how != 'ok', t.how != 'unknown', t.end))
-    by = next((t for t in order if any(not x.text.startswith('select') for x in t) and makes(t, before, s)), None)
+    if s.changed == {'w'}:
+        text = f"create or replace view {{w}} as {body(s.tables['w'])}" if s.tables['w'] else 'drop view {w}'
+        by = next((t for t in sorted(could, key=lambda t: t.how != 'ok') if t[0].text == text), None)
+    else: by = next((t for t in order if any(not x.text.startswith('select') for x in t) and makes(t, before, s)), None)
     if by: by.made.append(s)
     else:
         def lines(t): return '\n        '.join(f'{x.text}  [{x.how} {x.error}]' for x in t)
@@ -427,6 +456,7 @@ for s in states:
 def without(t):
     """Whether a change had a moment at which it does nothing, or for `fail` can't be made."""
     x = t[0]
+    if '{w}' in x.text: return t.how.startswith('42') and (None in moments('w', t.start, t.end) if x.text.startswith('drop') else any(answer(body(x.text), p) is None for p in pairs('select' + body(x.text)[6:], t.start, t.end)))
     marks = pairs(x.text, t.start, t.end)
     for m in marks:
         for read in pairs(x.text, t.start, t.end, '_any'):
@@ -439,18 +469,19 @@ def without(t):
 
 def views(turn):
     """Whether the answers within a transaction come from one moment of each table, with its own changes."""
-    texts = ' '.join(x.text for x in turn)
+    read = ' '.join(x.text for x in turn)
     touched = {t: next((x.end for x in turn if '{' + t + '}' in x.text), turn.end) for t in 'ab'}
-    for a in moments('a', turn.start, touched['a']) if '{a}' in texts else [None]:
-        for b in moments('b', turn.start, touched['b']) if '{b}' in texts else [None]:
+    for a in moments('a', turn.start, touched['a']) if '{a}' in read or '{w}' in read else [None]:
+        for b in moments('b', turn.start, touched['b']) if '{b}' in read or '{w}' in read else [None]:
             work = copies({'a': a, 'b': b})
             for x in turn:
+                if expired(x): continue
                 if x.text.startswith('select'):
-                    text = x.text.replace('{a}', 'now_a').replace('{b}', 'now_b')
-                    answers.pop(text, None)
-                    right = answer(text, {})
-                    if x.how == 'ok' or x.how.startswith('42'):
-                        if not fits(x, right): break
+                    # A transaction doesn't keep the text of a view.
+                    texts = [x.text.replace('{w}', f'({body(m)})' if m else 'missing') for m in moments('w', turn.start, x.end)] if '{w}' in x.text else [x.text]
+                    texts = [y.replace('{a}', 'now_a').replace('{b}', 'now_b') for y in texts]
+                    for y in texts: answers.pop(y, None)
+                    if (x.how == 'ok' or x.how.startswith('42')) and not any(fits(x, answer(y, {})) for y in texts): break
                 elif x.how == 'ok' and not same(x, run(x.text, work)): break
                 # A table that the transaction has read may be gone or have other columns by now, and then it can't change it any more.
                 elif x.how.startswith('42') and all(run(x.text, copies(m)) is not None for m in pairs(x.text, turn.start, x.end)): break
@@ -462,15 +493,16 @@ for t in turns:
     changes = [x for x in t if not x.text.startswith('select')]
     what = '\n        '.join(shown(x) for x in t) + f'\n      ended {t.how} {t.error}'
     if len(t.made) > 1 and not t[0].text.startswith('call '): wrong(f'made twice: {what}')
-    if t.made and t.how not in ('ok', 'unknown'): wrong(f'failed, but its commit is there: {what}')
+    # An expiry can find the table dropped once it is made, as it removes files afterwards.
+    if t.made and t.how not in ('ok', 'unknown') and not (t.how == '42P01' and t[0].text.startswith('call system.expire')): wrong(f'failed, but its commit is there: {what}')
     single = len(t) == 1 and '; ' not in t[0].text and t.how != 'rolled back'
     if t.how == 'ok' and not t.made and changes and not t[0].text.startswith('call ') and single and not without(t): wrong(f'succeeded, but there is no commit: {what}')
     if single and t.how.startswith('42') and not t[0].text.startswith('call ') and not without(t): wrong(f'refused without a reason: {what}')
-    if told(t.how) == 'failed': wrong(f'failed: {what}')
+    if told(t.how) == 'failed' and not any(map(expired, t)): wrong(f'failed: {what}')
     if len(t) > 1 and not views(t): wrong(f'answers in a transaction from no moment: {what}')
 for r in reads:
     tally['queries ' + told(r.how)] += 1
-    if r.how in ('unknown', '57014'): continue
+    if r.how in ('unknown', '57014') or expired(r): continue
     if not r.how.startswith('42') and r.how != 'ok': wrong(f'{shown(r)}')
     elif not any(fits(r, answer(r.text, p)) for p in pairs(r.text, r.start, r.end)):
         wrong(f"{shown(r)}\n      right {[(p, x if x is None or len(x[1]) < 12 else f'{len(x[1])} rows') for p in pairs(r.text, r.start, r.end) for x in [answer(r.text, p)]]}")

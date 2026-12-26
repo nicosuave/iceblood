@@ -7,7 +7,8 @@ KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each sn
 the namespaces in a namespace, as S3 Tables does. GET /v1/stats counts tables sent, those that hadn't changed, and such listings.
 S3TABLES=yes has the paths of S3 Tables, below /iceberg, and its call for the place of a table's metadata, whose answers and refusals are counted
 too: see H.place. SNAPSHOTS are in the metadata file as well then, which has line breaks and indentation like the service's own, and a load with snapshots=refs leaves them out. LOAD_MS=N delays each table sent.
-TOLD=FILE gets a line for each change of the list of tables, in their order, see Told.
+TOLD=FILE gets a line for each change of a table or view, in their order, see Told. KEPT=FOLDER gets a link to each file of a
+table in a folder, so that all of its versions can be read after files were removed.
 ODD=SEED writes the metadata files as other writers might, see odd(), and sometimes the call for their place fails."""
 import gzip,sys,json,os,random,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
@@ -34,17 +35,28 @@ s3=Disk() if LOCAL else boto3.client('s3',endpoint_url=S3,aws_access_key_id='tes
 FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0'))
 S3T=os.environ.get('S3TABLES',''); ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/lake'; PLACES=[0,0]; ODD=random.Random(os.environ['ODD']) if 'ODD' in os.environ else None; GZ=ODD and ODD.random()<.5; LOAD_MS=float(os.environ.get('LOAD_MS','0'))
 class Told(dict):
-    """The tables. Lines of TOLD: the number of the request, the moment before the change and the one after it (CLOCK_MONOTONIC), the table, and where its
-    metadata is now. Nobody reads in between, as every request holds the lock."""
-    file=open(os.environ['TOLD'],'a',buffering=1) if 'TOLD' in os.environ else None; request=0
+    """Tables or views. Lines of TOLD: the number of the request, the moment before the change and the one after it (CLOCK_MONOTONIC), the name, and where the
+    table's metadata is now, or the SQL of a view. Nobody reads in between, as every request holds the lock."""
+    file=open(os.environ['TOLD'],'a',buffering=1) if 'TOLD' in os.environ else None; request=0; kept=os.environ.get('KEPT')
     def tell(s,change,k):
         a=time.monotonic(); r=change()
-        if s.file: s.file.write(json.dumps([Told.request,a,time.monotonic(),'.'.join(k),s[k][0] if k in s else None])+'\n')
+        if s.file: s.file.write(json.dumps([Told.request,a,time.monotonic(),'.'.join(k),s.now(s[k]) if k in s else None])+'\n')
+        if s.kept and k in s and type(s[k]) is tuple: s.keep(urlsplit(s[k][1].location).path)
         return r
+    def now(s,x): return x[0] if type(x) is tuple else next(v for v in x['versions'] if v['version-id']==x['current-version-id'])['representations'][0]['sql']
+    def keep(s,at):
+        for d in ('data','metadata'):
+            to=s.kept+at+'/'+d; os.makedirs(to,exist_ok=True); there=set(os.listdir(to))
+            for f,_,names in os.walk(at+'/'+d):
+                for n in names:
+                    # What this version doesn't name may be removed at this moment.
+                    if n not in there and os.path.exists(f+'/'+n):
+                        try: os.link(f+'/'+n,to+'/'+n)
+                        except FileNotFoundError: pass
     def __setitem__(s,k,v): s.tell(lambda: super(Told,s).__setitem__(k,v),k)
     def __delitem__(s,k): s.tell(lambda: super(Told,s).__delitem__(k),k)
     def pop(s,k): return s.tell(lambda: super(Told,s).pop(k),k)
-L=threading.Lock(); SPACES={('default',):{}}; T=Told(); V={}; STAGED={}; N=[0]
+L=threading.Lock(); SPACES={('default',):{}}; T=Told(); V=Told(); STAGED={}; N=[0]
 def store(m,loc):
     u=f"{m.location}/metadata/{N[0]:05}-{uuid.uuid4()}.metadata.json"; N[0]+=1
     if ODD:
@@ -175,9 +187,12 @@ class H(BaseHTTPRequestHandler):
                 for u in b['updates']:
                     if u['action']=='set-properties': V[k]['properties'].update(u['updates'])
                     if u['action']=='remove-properties': V[k]['properties']={x:y for x,y in V[k]['properties'].items() if x not in u['removals']}
-                    if u['action']=='add-schema': V[k]['schemas'].append(u['schema'])
-                    if u['action']=='add-view-version': V[k]['versions'].append(u['view-version'])
+                    # As in Iceberg's own catalogs, what is added gets the next number, whatever the client called it, and -1 is the last one.
+                    if u['action']=='add-schema': V[k]['schemas'].append(u['schema']|{'schema-id':1+max(x['schema-id'] for x in V[k]['schemas'])})
+                    if u['action']=='add-view-version':
+                        x=u['view-version']; V[k]['versions'].append(x|{'version-id':1+max(y['version-id'] for y in V[k]['versions'])}|({'schema-id':V[k]['schemas'][-1]['schema-id']} if x['schema-id']==-1 else {}))
                     if u['action']=='set-current-view-version': V[k]['current-version-id']=V[k]['versions'][-1]['version-id'] if u['view-version-id']==-1 else u['view-version-id']
+                V[k]=V[k]
             return s.out(200,{'metadata-location':'s3://none','metadata':V[k],'config':{}})
         if m=='POST':
             new=any(r['type']=='assert-create' for r in b['requirements'])
