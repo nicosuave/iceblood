@@ -97,6 +97,7 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 
 ## Exporting a database (`EXPORT DATABASE`)
 
+<!-- not run: the import is for another database -->
 ```sql
 EXPORT DATABASE 'backup' (FORMAT parquet, COMPRESSION zstd);
 IMPORT DATABASE 'backup';
@@ -109,6 +110,8 @@ IMPORT DATABASE 'backup';
 - **Exported**: schemas, sequences at their current position, types, tables with `NOT NULL` and defaults, macros, views, and comments. DuckDB does not export comments.
 - **Not exported**: temporary tables, partitioning, table properties, snapshots, and search indexes.
 - **Defaults**: tables with `DEFAULT` values are imported with Iceberg format version 3, which they require.
+
+To copy a database into another catalog without files in between, use [`COPY FROM DATABASE`](storage.md#copying-a-database-copy-from-database).
 
 ## Differences from DuckDB
 
