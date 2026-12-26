@@ -8,6 +8,7 @@ python3 compare.py path/to/iceblood                  # local files
 python3 large_pages.py path/to/iceblood              # pages and dictionaries of 80 MB, 20 million values in a page
 python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
 python3 changed_files.py path/to/iceblood path/to/s3sim [SEED [ROUNDS]]   # files added, replaced and deleted between and during queries
+python3 drifted.py path/to/iceblood [--seed N] [--sets N]   # files whose columns differ in type, order, case and nesting, against DuckDB
 python3 write.py path/to/iceblood [path/to/s3sim]    # COPY .. TO
 python3 write_running.py path/to/iceblood            # COPY of 2 million rows, which are written while the query runs
 python3 write_parts.py path/to/iceblood SEED N       # random COPYs with PARTITION_BY, against DuckDB's directories and files
