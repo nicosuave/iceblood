@@ -2,7 +2,7 @@
 
     view_names.py ICEBLOOD SEED [VIEWS]
 
-Tables a to e are in some of three schemas each, with other values in each, and any of the schemas is the current one. A view has a schema in its name or none,
+Tables a to e are in some of three schemas each, which in a folder include `main`, the folder itself, with other values in each, and any of the schemas is the current one. A view has a schema in its name or none,
 and names tables and older views with or without theirs. It must give DuckDB's rows when it is made, and be refused where DuckDB refuses it. It must give the same
 rows when another schema is the current one, where DuckDB looks up what isn't in the view's own schema in that one. Then the tables that were missing are made too,
 which changes no view, and all views must read the same in a copy of the database and once exported and imported. Runs in a folder, and with PyIceberg also in the catalog of rest_catalog.py. Needs duckdb.
@@ -25,7 +25,7 @@ sys.path.insert(0, str(HERE.parents[1] / "python" / "src"))
 import iceblood  # noqa: E402
 
 SEED, VIEWS = int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 80
-SCHEMAS, TABLES = ["home", "s", "o"], "abcde"
+TABLES = "abcde"
 
 
 def catalog(folder):
@@ -58,14 +58,14 @@ def answer(c, sql):
         return None
 
 
-def query(r, views):
+def query(r, views, schemas):
     """A query that gives one column x."""
 
     def named():
         if views and r.random() < 0.2:
             space, name = r.choice(views)
         else:
-            space, name = r.choice(SCHEMAS), r.choice(TABLES)
+            space, name = r.choice(schemas), r.choice(TABLES)
         said = f'"{name}"' if r.random() < 0.2 else name
         return said if r.random() < 0.7 else f"{space}.{said}"
 
@@ -88,12 +88,12 @@ def query(r, views):
     return f"SELECT {name}.x FROM {name} WHERE EXISTS (FROM {named()} z WHERE z.x >= {name}.x)"
 
 
-def run(ours, seed, what):
+def run(ours, seed, what, schemas):
     r = random.Random(seed)
     theirs = duckdb.connect()
     bad = refused = 0
-    steps = [f"CREATE SCHEMA {s}" for s in SCHEMAS]
-    for k, (space, name) in enumerate((s, t) for s in SCHEMAS for t in TABLES):
+    steps = [f"CREATE SCHEMA IF NOT EXISTS {s}" for s in schemas]
+    for k, (space, name) in enumerate((s, t) for s in schemas for t in TABLES):
         if r.random() < 0.8:
             steps.append(f"CREATE TABLE {space}.{name} AS SELECT {k + 1} AS x")
     for step in steps:
@@ -101,13 +101,13 @@ def run(ours, seed, what):
         theirs.sql(step)
     views = []
     for i in range(VIEWS):
-        here, space = r.choice(SCHEMAS), r.choice([*SCHEMAS, ""])
+        here, space = r.choice(schemas), r.choice([*schemas, ""])
         for c in (ours, theirs):
             c.sql(f"SET schema = '{here}'")
         name = f"v{i}"
         # DuckDB reads a view that is made in the same schema as this one the same way.
         near = [v[:2] for v in views if v[2] == here]
-        make = f"CREATE VIEW {space + '.' if space else ''}{name} AS {query(r, near)}"
+        make = f"CREATE VIEW {space + '.' if space else ''}{name} AS {query(r, near, schemas)}"
         full = f"{space or here}.{name}"
         want, got = answer(theirs, make), answer(ours, make)
         if want is None or got is None:
@@ -118,7 +118,7 @@ def run(ours, seed, what):
                 (ours if got is not None else theirs).sql(f"DROP VIEW {full}")
             continue
         want = answer(theirs, f"FROM {full}")
-        for there in (here, r.choice(SCHEMAS)):
+        for there in (here, r.choice(schemas)):
             ours.sql(f"SET schema = '{there}'")
             got = answer(ours, f"FROM {full}")
             if want is None or want != got:
@@ -129,7 +129,7 @@ def run(ours, seed, what):
 
     names = [f"{space}.{name}" for space, name, _ in views]
     before = [answer(ours, f"FROM {n}") for n in names]
-    for space in SCHEMAS:
+    for space in schemas:
         for name in TABLES:
             ours.sql(f"CREATE TABLE IF NOT EXISTS {space}.{name} AS SELECT 77 AS x")
     database = ours.sql("SELECT current_database()").fetchall()[0][0]
@@ -154,14 +154,14 @@ bad = refused = 0
 kinds = ["folder"]
 with tempfile.TemporaryDirectory() as d:
     with iceblood.connect(folder=d, init=False) as c:
-        bad, refused = run(c, SEED, "folder")
+        bad, refused = run(c, SEED, "folder", ["main", "s", "o"])
 with tempfile.TemporaryDirectory() as d:
     found = catalog(d)
     if found:
         server, uri = found
         try:
             with iceblood.connect(init=False, env={"ICEBERG_CATALOG_URI": uri}) as c:
-                more, no = run(c, SEED, "catalog")
+                more, no = run(c, SEED, "catalog", ["home", "s", "o"])
             bad, refused = bad + more, refused + no
             kinds.append("catalog")
         finally:
