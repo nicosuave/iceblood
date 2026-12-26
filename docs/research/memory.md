@@ -102,6 +102,8 @@ By expected effect on peak memory for remote Iceberg scans. Rows with a figure w
 
 `MADV_FREE_REUSABLE` takes pages out of `phys_footprint` at once (xnu's `pmap.c`), but they stay in the resident size until the kernel needs them. So a limit on macOS should be checked against `phys_footprint` (`task_info` with `TASK_VM_INFO`), which is also what the system limits a process by. xzone's ring is tracked in a ledger of its own, `est_reclaimable`, and we found nothing that subtracts it from the footprint. `MallocLargeCache=0` in the environment turns the xzone cache off, but only if it is set before the process starts.
 
+A freed block takes the place of the oldest in the cache. So 64 blocks that are allocated, never written and freed push all others out, and hold no memory themselves. On an M5 Pro with macOS 27.2.1, 1.3 GB of 20 MB blocks left the footprint that way in 6 ms, while `malloc_zone_pressure_relief` returned 0. Blocks of 256 KB stay with the process either way.
+
 ## Spilling
 
 | | DuckDB | ClickHouse | Velox | DataFusion | Iceblood |
