@@ -41,7 +41,29 @@ Polars doubles its budget while bandwidth grows by at least 1.25x a round (three
 
 ## Limits
 
-The simulator's `--crowd-conns` lowers the shared bandwidth by the square root of the excess in connections. That fits the measurements at 64 connections; beyond that it is an extrapolation. `--rtt-us` adds two round trips of handshakes to a new connection and lets its window grow from ten segments as in slow start, without loss. The limit isn't remembered between processes.
+The simulator's `--crowd-conns` lowers the shared bandwidth by the square root of the excess in connections. That fits the measurements at 64 connections; beyond that it is an extrapolation. `--rtt-us` adds two round trips of handshakes to a new connection and lets its window grow from ten segments as in slow start, without loss. Separate commands don't remember the limit; the engines of a server share it.
+
+## Engines of one server
+
+`iceblood serve` runs each query in a process, and each had a controller of its own. Eight cold queries opened up to 255 connections on a link that is full with 32, and each controller judged its steps by a bandwidth that the others' steps changed. Now they share one (`objstore/hub.blood`): its state is in a file in shared memory, and whichever engine moves its network along steps it with the sum of what all have in flight and have received. An engine meets the file at most once a millisecond, five times as often while requests wait for room. The lock is never waited for.
+
+The limit is divided by max-min fairness, as ClickHouse's `FairPolicy` divides its bandwidth, but over requests in flight: every engine with waiting requests may have an equal part, and what one leaves of its part goes to the others. An engine alone has all of it. A part that wasn't renewed for 500 ms is free again, so a killed engine holds nothing.
+
+Engines also fetch what several of them need only once. The first says so by a claim on the byte range, and the others do other work until it is stored. Two gaps are closed: a claim counted for 3 s from its start, which a request on a slow link outlasts, and is now renewed while its engine waits for the network; and two engines whose ranges overlapped with different bounds could both claim at the same moment, and now each looks for others once more after it claimed, and the one whose range comes later withdraws.
+
+Eight clients at once on TPC-H SF3 `lineitem`, 3 cores, 40 ms and 88 MB/s that drops beyond 32 connections, `tests/benchmark/overlap.py`:
+
+| Queries | Last answer, before | After | Bytes, as a multiple of one run in sequence | Most open connections |
+|---|---:|---:|---:|---:|
+| One query alone | 1,602 ms | 1,602 ms | 1.00, 1.00 | 63, 63 |
+| The same query 8 times | 2,437 ms | 1,959 ms | 1.05, 1.05 | 131, 93 |
+| Different columns that overlap | 4,678 ms | 2,878 ms | 1.15, 1.02 | 125, 78 |
+| The same, 60 ms apart | 4,629 ms | 3,118 ms | 1.20, 1.04 | 154, 97 |
+| Five tables without overlap | 3,025 ms | 2,103 ms | 1.01, 1.01 | 144, 60 |
+
+At 30 ms and 600 MB/s, which 120 connections don't fill, times are the same as before. Medians of three rounds.
+
+Not shared: the pace under a limit on requests a second (`objstore/pacer.blood`), which each engine finds by itself, and footers that several engines ask for in the same round trip.
 
 ## Tried and dropped
 
@@ -58,3 +80,7 @@ With many workers, units wait for parts that others have requested. Taking one o
 It is slower on EC2 all the same, most of all with large delete files. The limit isn't what holds them back. The worker that opens a file sends all of its requests, over its own share of the connections (16 of 256 with 16 such workers), while main reads the file's row groups from all workers that issue requests.
 
 **The same with the parts in a queue** that every worker with a free connection takes from, until the file's footer lands and the row groups read the rest. In the simulator 3% faster than main, on EC2 slower. The cause wasn't found: delete files finished later, with fewer requests in flight. Together the variants would save one round trip at most.
+
+**A lock around looking and claiming**, so that no two engines claim overlapping ranges. On 3 busy cores the engine that held it was often not running: 2,658 of 3,684 attempts found it taken, and eight overlapping queries took 1,447 ms instead of 701 at 30 ms and 600 MB/s.
+
+**Requesting the parts that nobody has claimed while waiting for the others.** At 40 ms and 88 MB/s, overlapping queries took 3,650 ms instead of 2,870, since their requests were cut into pieces and competed for the link; on faster links no gain.
