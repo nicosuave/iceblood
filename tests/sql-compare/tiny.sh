@@ -107,6 +107,8 @@ sed -i 's/^\(priv const SHARE_BYTES: u64 = \).*/\11/; s/std.num.max(spare . cx.w
 sed -i 's/^\( *w.pressed = tight\)$/\1 || (w.chunks.len() + w.saved.len()) % 3 == 2/' pkg/exec/spill.blood
 sed -i -e 's/std.num.clamp(j.limits.memory \/ 8, 2 \* objstore.PART_BYTES, OPEN_BYTES \* 2)/65_536/' -e 's/std.num.clamp(j.limits.memory \/ 16, WRITTEN_BYTES, SEND_BYTES)/65_536/' pkg/engine/change.blood
 sed -i 's/o.room \/ 2 \/ std.num.max(bytes/65_536 \/ std.num.max(bytes/' pkg/exec/sorted_piles.blood
+sed -i 's/^\(priv const LEAST_GATHERED: u64 = \).*/\14096/' pkg/exec/outlet.blood
+sed -i 's/^\(priv const PLACES_HELD: u64 = \).*/\1100/; s/^\(priv const LEAST_PLACES_HELD: u64 = \).*/\150/; s/^\(priv const MOST_PIECE: u64 = \).*/\13000/; s/^\(priv const LEAST_GROUP: u64 = \).*/\1500/; s/clamp(j.limits.memory \/ 8 \/ /clamp(1 \/ /' pkg/engine/recast.blood
 # Every instruction's result is checked, too: a null's value has to be 0.
 sed -i 's/^\(priv const CHECKS_NULLS: bool = \).*/\1true/' pkg/exec/worker.blood
 git diff --shortstat
