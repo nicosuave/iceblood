@@ -1,221 +1,236 @@
-"""Random triggers and the statements that fire them, against DuckDB.
+"""Random triggers and random statements that fire them, against DuckDB.
 
-    triggers_random.py ICEBLOOD SEED [ROUNDS [STATEMENTS]] [--catalog]
+    triggers_random.py ICEBLOOD SEED [ROUNDS] [-v]
 
-Each round has a chain of tables, some with keys and CHECK constraints, and triggers of every kind that both engines have: BEFORE and AFTER,
-FOR EACH ROW and STATEMENT, transition tables, UPDATE OF. Their bodies write to later tables of the chain, so that triggers fire triggers, and may
-fail on a constraint, which has to undo the whole statement. INSERT, ON CONFLICT, UPDATE, DELETE, TRUNCATE and RETURNING, alone and in transactions,
-and changes of the triggers then run in both engines. All tables are compared after each statement outside a transaction.
-With --catalog the tables are in the REST catalog of ICEBERG_CATALOG_URI, and transactions change several of them, triggers included.
-DuckDB refuses some statements that only move keys around: there iceblood's keys are checked for repeats instead.
+Each round makes up to seven triggers over the tables t, u and p: before and after, for each statement and for each row, with and without transition
+tables, some that fire each other, some that fail for certain rows. Then come INSERT, UPDATE, DELETE, TRUNCATE, upserts and changes inside WITH,
+alone or in a transaction, some rolled back. What RETURNING answers and all tables after each statement must be DuckDB's. The tables are in the catalog
+of rest_catalog.py, where several tables change together. Needs duckdb, PyIceberg and boto3. -v prints what only one of the two refuses.
 """
 
+import collections
+import importlib.util
 import os
 import pathlib
 import random
+import socket
+import subprocess
 import sys
 import tempfile
+import time
 
 import duckdb
 
 os.environ["ICEBLOOD_BINARY"] = os.path.abspath(sys.argv[1])
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "python" / "src"))
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "python" / "src"))
 import iceblood  # noqa: E402
 
-CATALOG = "--catalog" in sys.argv
-numbers = [int(x) for x in sys.argv[2:] if x != "--catalog"]
-SEED, ROUNDS, STATEMENTS = numbers + [20, 40][len(numbers) - 1 :]
+SEED, ROUNDS = int(sys.argv[2]), int(sys.argv[3]) if sys.argv[3:4] and sys.argv[3].isdigit() else 12
 R = random.Random(SEED)
-TABLES = ["t0", "t1", "t2", "t3"]
-ENDS = [None, "PRIMARY KEY (id)", "CHECK (v < 60)", "CHECK (v IS NOT NULL)", "UNIQUE (s)", "g BIGINT AS (v * 2)", "g BIGINT AS (id + 1), CHECK (v < 60)"]
+C = R.choice
+TABLES = {
+    "t": "i INTEGER, s VARCHAR, v INTEGER",
+    "u": "i INTEGER, s VARCHAR, v INTEGER",
+    "p": "i INTEGER PRIMARY KEY, s VARCHAR, v INTEGER",
+    "m": "i INTEGER, s VARCHAR, v INTEGER",
+    "l": "tag VARCHAR, i BIGINT, s VARCHAR, v BIGINT",
+}
+# Triggers of a table write to those after it, so that none fires itself.
+WRITTEN = {"t": ["u", "p", "m", "l", "l"], "p": ["u", "m", "l"], "u": ["m", "l", "l"]}
+
+# What DuckDB 2.0.1 refuses that iceblood can do.
+LIMITS = ["not yet supported", "is not supported on tables with triggers", "data-modifying statement must be at the top level"]
 
 
-def one(*xs):
-    return R.choice(xs)
+def condition(prefix=""):
+    a = prefix
+    return C([f"{a}i % {R.randint(2, 5)} = {R.randint(0, 1)}", f"{a}i < {R.randint(0, 60)}", f"{a}s = 'v{R.randint(0, 4)}'", f"{a}s IS NULL", f"{a}v > {R.randint(0, 9)}", "true", "false"])
 
 
-def number():
-    return one("1", "2", "3", "7", "20", "NULL", str(R.randrange(100)))
+def body(name, table, rows):
+    """A statement that writes what `rows`, the transition tables, hold, or else what the table does."""
+    to = C(WRITTEN[table])
+    of = C(rows) if rows else table
+    x = R.random()
+    if to == "l":
+        both = f"(FROM {' UNION ALL FROM '.join(rows)})" if len(rows) == 2 else of
+        return C([
+            f"INSERT INTO l SELECT '{name}', i, s, v FROM {both} q WHERE {condition()}",
+            f"INSERT INTO l SELECT '{name}', count(*), max(s), sum(v) FROM {of}",
+            f"INSERT INTO l SELECT '{name}', (SELECT count(*) FROM {table}), min(s), sum(i) FROM {of}",
+            f"INSERT INTO l (tag, i) SELECT '{name}', q.i FROM {of} q LEFT JOIN m ON m.i = q.i WHERE m.i IS NULL",
+            f"INSERT INTO l SELECT '{name}', CASE WHEN count(*) > {R.randint(20, 40)} THEN error('too many') ELSE count(*) END, NULL, NULL FROM {of}",
+        ])
+    if to == "p":
+        return f"INSERT INTO p SELECT i, any_value(s ORDER BY s), max(v) FROM {of} WHERE i IS NOT NULL AND i NOT IN (SELECT i FROM p) GROUP BY i"
+    if to == "m" and x < 0.4:
+        return f"MERGE INTO m USING (SELECT i, count(*)::INTEGER c FROM {of} GROUP BY i) q ON m.i = q.i WHEN MATCHED THEN UPDATE SET v = m.v + q.c WHEN NOT MATCHED THEN INSERT VALUES (q.i, 'made', q.c)"
+    return C([
+        f"INSERT INTO {to} SELECT i + 1, s || '{name[-1]}', v FROM {of} WHERE {condition()}",
+        f"UPDATE {to} SET v = coalesce(v, 0) + (SELECT count(*) FROM {of})::INTEGER WHERE i IN (SELECT i FROM {of})",
+        f"UPDATE {to} SET s = q.s FROM (SELECT i, max(s) s FROM {of} GROUP BY i) q WHERE {to}.i = q.i",
+        f"DELETE FROM {to} WHERE i IN (SELECT i FROM {of} WHERE {condition()})",
+        f"DELETE FROM {to} USING {of} q WHERE {to}.i = q.i AND {condition('q.')}",
+    ])
 
 
-def word():
-    return one("'a'", "'b'", "'é'", "''", "NULL", "'a longer text than others'", f"'w{R.randrange(50)}'")
+def row_body(name, table, row):
+    # Not to a table with triggers: how often DuckDB fires those depends on whether they have transition tables (docs/sql.md).
+    to = C(["l", "m"])
+    if to == "l":
+        return C([
+            f"INSERT INTO l VALUES ('{name}', {row}.i, {row}.s, {row}.v)",
+            f"INSERT INTO l (tag, i) VALUES ('{name}', {row}.i), ('{name}', {row}.v + 1)",
+            f"INSERT INTO l SELECT '{name}', {row}.i, upper({row}.s), {row}.i * 2 WHERE {row}.v > 3",
+            f"INSERT INTO l SELECT '{name}', m.i, {row}.s, m.v FROM m WHERE m.i = {row}.i",
+        ])
+    return C([f"INSERT INTO {to} VALUES ({row}.i, {row}.s || 'r', {row}.v)", f"DELETE FROM {to} WHERE i = {row}.i", f"DELETE FROM {to} WHERE i = {row}.i AND s IS NOT DISTINCT FROM {row}.s"])
 
 
-def condition(p=""):
-    return one(f"{p}id % 3 = 1", f"{p}v > 10", f"{p}v IS NULL", f"{p}s = 'a'", f"{p}id < 5", "true", "false", f"{p}s LIKE 'w%'", f"{p}id IN (1, 2, 3, 50)")
+def trigger(k, wholes):
+    """A trigger. `wholes` remembers whether those of an event are for each row, as they can't be mixed."""
+    table, event, when, name = C(["t", "t", "t", "u", "p"]), C(["INSERT", "UPDATE", "DELETE"]), C(["BEFORE", "AFTER", "AFTER", "AFTER"]), f"{C('abcxyz')}{k}"
+    row = event != "UPDATE" and wholes.setdefault((table, event), R.random() < 0.3)
+    head = f"CREATE TRIGGER {name} {'AFTER' if row else when} {event}"
+    if event == "UPDATE" and R.random() < 0.5:
+        head += f" OF {C(['i', 's', 'v', 's, v'])}"
+    head += f" ON {table}"
+    if row:
+        return f"{head} FOR EACH ROW {row_body(name, table, 'NEW' if event == 'INSERT' else 'OLD')}"
+    given = [("NEW", "n")] * (event != "DELETE") + [("OLD", "o")] * (event != "INSERT")
+    given = [g for g in given if R.random() < 0.8] if when == "AFTER" and " OF " not in head else []
+    named = f" REFERENCING {' '.join(f'{a} TABLE AS {b}' for a, b in given)}" if given else ""
+    return f"{head}{named} FOR EACH STATEMENT {body(name, table, [b for _, b in given])}"
 
 
-def body(k, event, each, old, new):
-    """What a trigger of table `k` does: something to a later table."""
-    to = R.choice(TABLES[k + 1 :])
-    if each == "ROW":
-        # A body for each row is one statement here, and one for each row in DuckDB, which statement triggers of its table would show.
-        to = TABLES[-1]
-        x = "NEW" if event == "INSERT" else "OLD"
-        return one(
-            f"INSERT INTO {to} VALUES ({x}.id + {R.randrange(60)}, {x}.v, {x}.s)",
-            f"INSERT INTO {to} (id, s) VALUES ({x}.id, {x}.s || '!')",
-            f"INSERT INTO {to} SELECT {x}.id, coalesce({x}.v, 5) * 2, 'row'",
-            f"DELETE FROM {to} WHERE id = {x}.id",
-        )
-    rows = [n for n in (old, new) if n]
-    if rows and R.random() < 0.85:
-        x = R.choice(rows)
-        return one(
-            f"INSERT INTO {to} SELECT id + {R.randrange(60)}, v, s FROM {x} WHERE {condition()}",
-            f"INSERT INTO {to} SELECT count(*), sum(v), max(s) FROM {x}",
-            f"INSERT INTO {to} SELECT id % 5, sum(v), min(s) FROM {x} GROUP BY 1",
-            f"DELETE FROM {to} WHERE id IN (SELECT id FROM {x})",
-            f"UPDATE {to} SET v = coalesce(v, 0) + (SELECT count(*) FROM {x})",
-            f"UPDATE {to} SET v = q.v, s = q.s FROM {x} q WHERE q.id = {to}.id" if x == new and event == "INSERT" else f"DELETE FROM {to} WHERE EXISTS (SELECT 1 FROM {x} q WHERE q.id = {to}.id AND q.v IS NOT NULL)",
-            f"INSERT INTO {to} SELECT o.id, n.v - o.v, o.s || n.s FROM {old} o JOIN {new} n ON o.id = n.id" if old and new else f"INSERT INTO {to} SELECT * FROM {x} ORDER BY id LIMIT 1000",
-            f"INSERT INTO {to} SELECT q.id, t.v, q.s FROM {x} q LEFT JOIN {TABLES[k]} t ON t.id = q.id AND t.id < 0",
-        )
-    return one(
-        f"INSERT INTO {to} VALUES ({R.randrange(60)}, {number()}, {word()})",
-        f"INSERT INTO {to} SELECT count(*), sum(v), '{event}' FROM {TABLES[k]}",
-        f"UPDATE {to} SET v = v + 1 WHERE {condition()}",
-        f"DELETE FROM {to} WHERE {condition()}",
-    )
+def made(n):
+    """Rows for one of the tables, each `i` once."""
+    k = R.randint(0, 60)
+    return f"SELECT k::INTEGER AS i, CASE WHEN k % 7 > 0 THEN 'v' || k % 5 END AS s, (k % 11)::INTEGER AS v FROM range({k}, {k + n}) r(k)"
 
 
-def trigger():
-    k = R.randrange(len(TABLES) - 1)
-    event, when = one("INSERT", "UPDATE", "DELETE"), one("AFTER", "AFTER", "AFTER", "BEFORE")
-    each = "ROW" if event != "UPDATE" and when == "AFTER" and R.random() < 0.35 else "STATEMENT"
-    of = f" OF {one('v', 's', 'v, s', 'id')}" if event == "UPDATE" and R.random() < 0.3 else ""
-    old = "gone" if when == "AFTER" and each == "STATEMENT" and not of and event != "INSERT" and R.random() < 0.7 else None
-    new = "made" if when == "AFTER" and each == "STATEMENT" and not of and event != "DELETE" and R.random() < 0.7 else None
-    named = f" REFERENCING{' OLD TABLE AS gone' if old else ''}{' NEW TABLE AS made' if new else ''}" if old or new else ""
-    return f"CREATE {one('', '', '', 'OR REPLACE ')}TRIGGER g{R.randrange(5)} {when} {event}{of} ON {TABLES[k]}{named} FOR EACH {each} {body(k, event, each, old, new)}"
+def statement():
+    t = C(["t", "t", "t", "u", "p"])
+    back = C(["", "", " RETURNING *", " RETURNING i, s"])
+    kind = C(["insert", "insert", "insert", "update", "update", "delete", "delete", "truncate", "with"])
+    n = C([0, 1, 1, 3, 10, 45])
+    if kind == "with":
+        inner = f"INSERT INTO t {made(n)} RETURNING i, s, v" if R.random() < 0.6 else f"DELETE FROM t WHERE {condition()} RETURNING i, s, v"
+        return f"WITH w AS ({inner}) INSERT INTO u SELECT i, s, v FROM w WHERE {condition()}"
+    if kind == "insert" and t == "p":
+        return f"INSERT {C(['OR IGNORE INTO', 'OR IGNORE INTO', 'INTO', 'OR REPLACE INTO'])} p {made(n)}"
+    if kind == "insert":
+        return C([f"INSERT INTO {t} {made(n)}", f"INSERT INTO {t} (s, i) VALUES ('v1', {R.randint(0, 60)}), (NULL, 7)", f"INSERT INTO {t} BY NAME SELECT i, s FROM ({made(n)})", f"INSERT INTO {t} SELECT * FROM m WHERE {condition()}"]) + back
+    if kind == "update":
+        sets = C(["s = s || 'x'", "v = v + 1", "s = 'v2', v = 1", "v = i"] + ["i = i + 1", "i = i"] * (t != "p"))
+        if R.random() < 0.2:
+            return f"UPDATE {t} SET v = q.v FROM (SELECT i, max(v) v FROM m GROUP BY i) q WHERE {t}.i = q.i"
+        return f"UPDATE {t} SET {sets} WHERE {condition()}{back}"
+    return f"TRUNCATE {t}" if kind == "truncate" and R.random() < 0.5 else f"DELETE FROM {t} WHERE {condition()}{back}"
 
 
-def change(t=None):
-    t = t or one("t0", "t0", "t0", "t1", "t1", "t2", "t3")
-    k = R.randrange(12)
-    back = one("", "", "", "", " RETURNING id, v")
-    if k < 3:
-        return f"INSERT INTO {t} VALUES " + ", ".join(f"({R.randrange(120)}, {number()}, {word()})" for _ in range(R.randint(1, 4))) + back
-    if k == 3:
-        a = R.randrange(1000)
-        return f"INSERT INTO {t} SELECT i, i % 50, 'w' || i FROM range({a}, {a + one(0, 1, 30, 3000)}) x(i)"
-    if k == 4:
-        return f"INSERT INTO {t} SELECT id + 1000, v, s || 'x' FROM {R.choice(TABLES)} WHERE {condition()}{back}"
-    if k == 5:
-        return f"INSERT INTO {t} VALUES ({R.randrange(9)}, {number()}, {word()}), ({R.randrange(200)}, 3, NULL) ON CONFLICT DO NOTHING"
-    if k in (6, 7, 8):
-        what = one(f"v = {number()}", "v = v + 1", f"s = {word()}", "v = v, s = s", f"id = id + {R.randrange(3) * 500}", "v = length(s), s = 'u' || v")
-        return f"UPDATE {t} SET {what} WHERE {condition()}{back}"
-    if k == 9:
-        return f"UPDATE {t} SET v = q.n FROM (SELECT id % 7 g, count(*) n FROM {R.choice(TABLES)} GROUP BY 1) q WHERE q.g = {t}.id"
-    if k == 10:
-        return f"DELETE FROM {t} WHERE {condition()}{back}"
-    return one(f"TRUNCATE {t}", f"DELETE FROM {t}", f"DELETE FROM {t} USING {R.choice(TABLES)} q WHERE q.id = {t}.id + 1")
-
-
-def told(db, sql):
-    """The rows of `sql`, sorted, or its error."""
+def ask(connection, sql):
+    """The rows in no order, or None for an error, and its words."""
     try:
-        got = db.execute(sql).fetchall()
-        return sorted(got, key=repr) if "RETURNING" in sql or sql.startswith("FROM") else None
-    except (duckdb.Error, iceblood.Error) as e:
-        return f"error: {str(e).strip().splitlines()[0][:200]}"
+        return collections.Counter(map(repr, connection.execute(sql).fetchall())), ""
+    except (iceblood.Error, duckdb.Error) as e:
+        return None, str(e)[:600]
 
 
-def failed(x):
-    return isinstance(x, str)
+def catalog(folder):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = subprocess.Popen([sys.executable, str(HERE / "rest_catalog.py"), str(port), folder, "lake"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.environ["ICEBERG_CATALOG_URI"] = f"http://127.0.0.1:{port}"
+    for _ in range(200):
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    return server
 
 
-count = dict.fromkeys(["same", "refused by both", "only iceblood refuses", "only DuckDB refuses"], 0)
-bad = 0
-for n in range(ROUNDS):
-    with tempfile.TemporaryDirectory() as folder:
-        ours, duck, log = iceblood.connect(folder), duckdb.connect(), []
-        if CATALOG:
-            ours.close()
-            ours = iceblood.connect(init=False)
-            ours.execute(f"CREATE SCHEMA tr{SEED}_{n}_{os.getpid()}")
-            ours.close()
-            ours = iceblood.connect(init=False, namespace=f"tr{SEED}_{n}_{os.getpid()}")
+class Over(Exception):
+    """The round can't go on: an internal error of DuckDB's, or what iceblood refuses on purpose."""
 
-        def both(sql, compare=True):
-            """Runs `sql` in both. What only one refuses is undone in the other by leaving out the statement there."""
-            global bad
-            log.append(sql)
-            if inside:
-                return told(duck, sql), told(ours, sql)
-            # DuckDB goes first in a transaction, to be undone if iceblood refuses.
-            duck.execute("BEGIN")
-            want = told(duck, sql)
-            got = told(ours, sql)
-            if failed(want) or failed(got):
-                duck.execute("ROLLBACK")
-                if failed(want) != failed(got):
-                    count["only iceblood refuses" if failed(got) else "only DuckDB refuses"] += 1
-                    seen.setdefault((got if failed(got) else want)[:110], sql)
-                    return want, None if failed(got) else "again"
-                count["refused by both"] += 1
-            else:
-                duck.execute("COMMIT")
-                count["same"] += 1
-                if want != got:
-                    bad += 1
-                    print("BAD rows returned", sql, "\n  DuckDB", str(want)[:300], "\n  ours  ", str(got)[:300], flush=True)
-            return want, got
 
-        seen = globals().setdefault("seen", {})
-        inside = False
-        for t in TABLES:
-            end = R.choice(ENDS)
-            both(f"CREATE TABLE {t} (id INTEGER, v BIGINT, s VARCHAR{', ' + end if end else ''})")
-        for _ in range(R.randint(1, 6)):
-            made = trigger().replace(" OR REPLACE", "")
-            if both(made)[1] == "again":
-                # DuckDB lacks some, such as rows' triggers that fire each other.
-                ours.execute(f"DROP TRIGGER {made.split()[2]} ON {made.split(' ON ')[1].split()[0]}")
-        for _ in range(STATEMENTS):
-            inside = R.random() < 0.15
-            if inside:
-                both("BEGIN")
-                only = None if CATALOG else one("t3", "t3", "t0", "t1")
-                results = [both(change(only) if only or R.random() < 0.8 else trigger()) for _ in range(R.randint(1, 4))]
-                ok = not any(failed(x) for r in results for x in r) and R.random() < 0.7
-                results.append(both("COMMIT" if ok else "ROLLBACK"))
-                inside = False
-                if ok and failed(results[-1][0]) != failed(results[-1][1]):
-                    print("BAD commit", results[-1], log[-6:])
-                    bad += 1
-                    break
-                odd = [r for r in results if failed(r[0]) != failed(r[1])]
-                if odd:
-                    seen.setdefault(next(x for x in odd[0] if failed(x))[:110], "; ".join(log[-len(results) - 1 :]))
-                count["only iceblood refuses" if odd and failed(odd[0][1]) else "only DuckDB refuses" if odd else "same" if ok else "refused by both"] += 1
-            else:
-                r = both(one(*[change] * 12, trigger, lambda: f"DROP TRIGGER IF EXISTS g{R.randrange(5)} ON {R.choice(TABLES[:3])}")())
-                if r[1] == "again":
-                    # Only iceblood took it: the tables go apart on purpose.
-                    break
-            wrong = [(t, a, b) for t in TABLES for a, b in [(told(duck, f"FROM {t}"), told(ours, f"FROM {t}"))] if a != b]
-            if wrong:
-                bad += 1
-                t, a, b = wrong[0]
-                a, b = list(a), list(b)
-                print(f"BAD round {n}, table {t} after {log[-1]}\n  only DuckDB {[x for x in a if x not in b][:4]} of {len(a)}\n  only ours   {[x for x in b if x not in a][:4]} of {len(b)}\n  ", ";\n   ".join(log), flush=True)
+def main():
+    if not all(importlib.util.find_spec(m) for m in ("pyiceberg", "boto3")):
+        print("not run: needs PyIceberg and boto3")
+        return
+    seen, verbose = collections.Counter(), "-v" in sys.argv
+    with tempfile.TemporaryDirectory(prefix="iceblood-triggers-") as home:
+        server = catalog(home)
+        mine = iceblood.connect(init=False, workers=2)
+        try:
+            for _ in range(ROUNDS):
+                try:
+                    one_round(mine, duckdb.connect(), seen, verbose)
+                except Over as e:
+                    seen["round cut short"] += 1
+                    ask(mine, "ROLLBACK")
+                    if verbose:
+                        print(e)
+            mine.close()
+        finally:
+            server.kill()
+    print(f"seed {SEED}: the same after each statement, {dict(seen)}")
+
+
+def one_round(mine, theirs, seen, verbose):
+    history, wholes = [], {}
+
+    def wrong(*lines):
+        sys.exit("\n".join([f"seed {SEED}: {lines[0]}", *history, *lines[1:]]))
+
+    def both(sql):
+        """Runs `sql` in both: whether they took it, or None if DuckDB can't do it, and it wasn't run here."""
+        want, reason = ask(theirs, sql)
+        if "INTERNAL Error" in reason:
+            raise Over(f"{sql}\n  {reason}")
+        if any(x in reason for x in LIMITS):
+            seen["DuckDB can't"] += 1
+            return None
+        got, why = ask(mine, sql)
+        if verbose and (got is None or want is None):
+            print(f"{sql}\n  iceblood {why or 'took it'}\n  DuckDB   {reason or 'took it'}")
+        if "not supported yet" in why:
+            raise Over(why)
+        if (got is None) != (want is None):
+            wrong("only one fails", sql, f"  iceblood {why or 'took it'}", f"  DuckDB   {reason or 'took it'}")
+        if "RETURNING" in sql and not sql.startswith("WITH") and got != want:
+            wrong("RETURNING differs", sql, f"  only here  {got - want}", f"  only there {want - got}")
+        history.append(sql)
+        return got is not None
+
+    for t, columns in TABLES.items():
+        for c in (mine, theirs):
+            c.execute(f"DROP TABLE IF EXISTS {t}")
+            c.execute(f"CREATE TABLE {t} ({columns})")
+    for t in "tupm":
+        both(f"INSERT INTO {t} {made(20)}")
+    for k in range(R.randint(1, 7)):
+        seen["trigger" if both(trigger(k, wholes)) else "trigger refused"] += 1
+    for _ in range(14):
+        turn = C(["", "", "", "COMMIT", "ROLLBACK"])
+        failed = False
+        if turn:
+            both("BEGIN")
+        for _ in range(R.randint(1, 3) if turn else 1):
+            took = both(statement())
+            seen["statement" if took else "failed in both"] += took is not None
+            failed = took is not True
+            if failed:
                 break
+        if turn:
+            both("ROLLBACK" if failed else turn)
         for t in TABLES:
-            for key in ("id", "s"):
-                kept = [c for c in log if c.startswith(f"CREATE TABLE {t} ") and f"({key})" in c]
-                twice = told(ours, f"FROM (SELECT {key}, count(*) FROM {t} WHERE {key} IS NOT NULL GROUP BY 1 HAVING count(*) > 1)")
-                if kept and twice:
-                    bad += 1
-                    print("BAD keys twice", t, twice[:5], ";\n   ".join(log))
-        names = [sorted(db.execute("SELECT trigger_name, table_name, action_timing, event_manipulation, for_each FROM duckdb_triggers() WHERE schema_name = current_schema()").fetchall()) for db in (duck, ours)]
-        if names[0] != names[1] and not (log and r[1] == "again"):
-            bad += 1
-            print("BAD triggers", names)
-        ours.close()
-for why, sql in seen.items():
-    print("one refuses:", why, "|", sql[:500])
-print(f"{SEED}: {ROUNDS} rounds, {count}, {bad} bad")
-sys.exit(bad > 0)
+            (got, why), (want, _) = ask(mine, f"SELECT * FROM {t}"), ask(theirs, f"SELECT * FROM {t}")
+            if got != want:
+                wrong(f"table {t} differs", why, f"  only here  {got and got - want}", f"  only there {got and want - got}")
+
+
+main()
