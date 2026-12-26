@@ -149,6 +149,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `resumes.py BIN SEED N`: random chains of joins of every kind (keys, NULLs that are equal, inequalities, `OR`, ASOF, cross), `unnest`, `EXISTS`, `IN` and scalar subqueries over tables of 0 to 40 rows, all rows compared. Meant for a build of `resumes.sh OUT LIMIT [ROWS]`, whose joins hand on, share and put aside their pairs after 1 to 3 of them, so that small tables stop and resume every operator within a batch.
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
 - `shared_starts.py BIN SEED N`: the same over 400,000 texts that start alike, under a `--memory` that makes them spill, against DuckDB. A query that runs out of memory counts as bad; on a build of tiny.sh a few do, as its small stretches take more room.
+- `spilled_keys.py BIN SEED N`: joins of a column with a value made of the other side's columns, of several types, under a `--memory` that makes the build side spill, against DuckDB.
 - `text_groups.py BIN SEED N`: GROUP BY, DISTINCT and grouping sets on string keys that nearly all differ, repeat far apart or start to repeat, ordered, joined or grouped again.
 - `rare_firsts.py BIN SEED N`: `ORDER BY` one or two keys with small limits over filters that few rows pass, with ties, nulls, unions, joins and groupings, against DuckDB.
 - `large_limits.py BIN SEED N`: `ORDER BY` one to three keys with limits of 65,000 to 700,000 rows, ties and nulls, over joins and unions.
