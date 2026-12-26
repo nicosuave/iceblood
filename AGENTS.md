@@ -18,6 +18,10 @@ since its checks ran, run that package's tests on main right after, such as `blo
 `--release`), and fix or revert what fails. Two changes that compile together can still undo each other: one rewrites a filter
 by its shape, the other gives it a new one.
 
+`tests/rewrites` fails in Compare when a query of TPC-H, TPC-DS, ClickBench or `tests/events` loses a rewrite or changes its plan.
+If that is meant, or the query has nothing to do with your change, merge main, run `tests/rewrites/rewrites.py ICEBLOOD --accept` on a
+release build of the result, read the diff and commit it.
+
 CI skips a system that has already passed with the same code diff, so a push that only edits `docs/`, `tests/` or Markdown, or merges
 main without changing the pull request's code, is green within a minute.
 

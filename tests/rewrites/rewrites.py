@@ -173,7 +173,10 @@ def main():
             (EXPECTED / f"{s}.txt").write_text("".join("\n".join([f"== {n}", *expected[s][n], ""]) for n in names if n in expected[s]))
         print(f"{changed} of {len(asked)} queries written to {EXPECTED}. Look at them: git diff {EXPECTED}")
         return 1 if failed else 0
-    print(f"{len(asked)} queries, {failed} failed, {changed} run differently" + ("" if other or not changed else ". A lost rewrite is a regression. If the change is meant, commit what `tests/rewrites/rewrites.py ICEBLOOD --accept` writes"))
+    print(f"{len(asked)} queries, {failed} failed, {changed} run differently")
+    if changed and not other:
+        print("A lost rewrite is a regression. If the change is meant, or came with main, merge main, build, and commit what this writes:\n"
+              "  blood build iceblood.main --release -o /tmp/iceblood && tests/rewrites/rewrites.py /tmp/iceblood --accept")
     return 1 if failed or changed and not other else 0
 
 
