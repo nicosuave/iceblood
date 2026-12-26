@@ -38,6 +38,7 @@ under `iceblood-functions` in the temporary directory.
 | `copy_text.py BINARY [REGEX]` | `COPY .. TO` for CSV and JSON: the files of both, byte for byte. |
 | `copy_from.py BINARY` | `COPY .. FROM` for CSV and JSON into a table: the rows of both, or whether it fails. |
 | `csv_rejects.py BINARY SEED N` | `read_csv` with `store_rejects` on random faulty files: the rows, and both tables of errors. |
+| `misfits.py BINARY SEED N` | `read_csv` and `read_json` on values that don't fit: numbers at the limits of their type, dates and timestamps in other formats, keys with escapes, with and without `ignore_errors`. |
 | `given_schema.py BINARY SEED N` | `read_parquet`, `read_csv` and `read_json` with the option `schema`, by field id and by name, over files whose columns differ. |
 | `written_types.py BINARY [--seed N] [--files N]` | Whole numbers of every width, `TIMETZ` and `TIME_NS` that `COPY` writes to Parquet, read back by both engines: types, rows, directories, and counts for filters at the types' limits. |
 | `copy_stats.py BINARY [--seed N] [--files N]` | What `COPY` with `RETURN_STATS` says of files of random nested rows with nulls and NaNs, also in directories: DuckDB says the same, and sizes are those of the files. |
