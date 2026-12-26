@@ -294,7 +294,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `fewer-keys` | Group keys computed from other keys, or fixed by a filter, are computed after grouping, and texts made from columns with few values after a grouping by these |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones. Quantiles by group are computed from a count per value where file metadata shows a narrow range |
-| `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits |
+| `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits, and joins on `UUID` columns that nothing else reads compare numbers of 128 bits |
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
 | `kept-sides` | A limit over left joins also limits their left side |
@@ -330,7 +330,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
-| `together` | The groupings that the sides of a union end in run side by side, and so do the small inputs of a join that can't filter each other. A small input of a left or anti join is read along with the build side before it |
+| `together` | The groupings that the sides of a union end in run side by side, and so do the small inputs of a join that can't filter each other. With `ORDER BY` a key of a small table and a limit, that table is read along with them. A small input of a left or anti join is read along with the build side before it |
 | `totals` | `SUM`, `AVG` and `COUNT` of whole-number and decimal columns without `GROUP BY` or a filter are made from the dictionary codes of a row group, a run of equal codes at once, without decoding batches of values. Distinct counts, minima, maxima and `SELECT DISTINCT` over one column of numbers get each value of the dictionary once |
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
 | `unique-keys` | A grouping by a column with another value in every row is left out, where one pass over a sorted column shows that |
