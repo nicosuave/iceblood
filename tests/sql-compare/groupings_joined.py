@@ -129,9 +129,10 @@ with tempfile.TemporaryDirectory(prefix='iceblood-groupings-') as root:
         how = 'both refuse' if all(refused) else 'only DuckDB refuses' if refused[0] else 'same' if want == got else 'WRONG'
         seen[how] += 1
         if how == 'WRONG' or refused[0] and '-v' in sys.argv:
-            other = [(x, y) for x, y in zip(want, got) if x != y][:2] if not any(refused) else (want[:300], got[:300])
+            other = [(x, y) for x, y in zip(want, got) if x != y][:2] if not any(refused) else [x[:300] if isinstance(x, str) else x[:2] for x in (want, got)]
             apart = 'right' if ask(S[1], q) == want else 'wrong too'
-            print(f'--- {how}, {apart} without fuse\n{q}\n  {len(want)} and {len(got)} rows, DuckDB and iceblood: {str(other)[:700]}', flush=True)
+            many = ['an error' if isinstance(x, str) else f'{len(x)} rows' for x in (want, got)]
+            print(f'--- {how}, {apart} without fuse\n{q}\n  {many[0]} and {many[1]}, DuckDB and iceblood: {str(other)[:700]}', flush=True)
     for s in S: s.close()
 print(seed, dict(seen))
 sys.exit(1 if seen['WRONG'] else 0)
