@@ -86,6 +86,7 @@ sql-compare/far_keys.py 1 100
 sql-compare/in_nulls.py 1 300
 sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100
+sql-compare/view_plans.py
 sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
@@ -175,6 +176,7 @@ writes/generated_random.py 1
 writes/generated_random.py 2
 writes/turns_random.py 1 400
 writes/turns_random.py 5 400
+writes/writes_within.py 1 60
 remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150

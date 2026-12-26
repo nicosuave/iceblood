@@ -73,6 +73,10 @@ def words_of(sql):
     return set(re.findall(r"\w+", sql.lower()))
 
 
+# A query that ends with LIMIT, and what is before it.
+LIMITED = re.compile(r"\s*((?:select|from)\b.*?)\s+limit\s+\d+(?:\s+offset\s+\d+)?\s*;?\s*$", re.I | re.S)
+
+
 class Skipped(Exception):
     """The rest of the file isn't run."""
 
@@ -327,7 +331,7 @@ class FileRun:
         if how == "wrong" and " for the label " in why and re.search(r"\blimit\b", sql, re.I) and not re.search(r"\border\s+by\b", sql, re.I):
             # Any rows are right, not only those of the query before.
             how = "order"
-        if how == "wrong" and self.any_rows(record, sql, connection, rows):
+        elif how == "wrong" and self.are_some(sql, connection, rows, len(record.expected)):
             how = "order"
         if how in ("yes", "near"):
             self.note(record, "passed", sql, "near" if how == "near" else "")
@@ -340,16 +344,15 @@ class FileRun:
             self.failed(record, how, sql, f"{why}\ngot:\n{got}")
         return None
 
-    def any_rows(self, record, sql, connection, rows):
-        """Whether LIMIT without ORDER BY let `sql` choose other rows than the file has: both must be among the rows without the LIMIT."""
-        whole = re.fullmatch(r"(\s*select\b.*?)\s+limit\s+\d+\s*;?\s*", sql, re.I | re.S)
-        if not whole or re.search(r"\border\s+by\b", sql, re.I) or len(record.expected) != len(rows):
+    def are_some(self, sql, connection, rows, expected):
+        """Whether `rows` are what a query with LIMIT and no order may give: as many of the rows without the LIMIT as it says."""
+        whole = LIMITED.match(sql)
+        if not whole or re.search(r"\b(order\s+by|limit|sample)\b", whole[1], re.I) or len(rows) != expected:
             return False
-        answer, error = self.ask(record, whole[1], connection)
+        answer, error = self.ask(None, whole[1], connection)
         if error or answer is None:
             return False
-        there = collections.Counter("\t".join(row) for row in compare.shown(*answer, None))
-        return all(collections.Counter(given) <= there for given in (record.expected, ["\t".join(row) for row in rows]))
+        return not collections.Counter(map(tuple, rows)) - collections.Counter(map(tuple, compare.shown(*answer, None)))
 
     def require(self, record):
         name, *rest = [w.lower() for w in record.words]

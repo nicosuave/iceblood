@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cold-latency comparison of iceblood and DuckDB over Iceberg tables and over their Parquet files.
 
-Usage: conditions.py SUITE LAKE [options]     SUITE is tpch or tpcds, LAKE as in lake/tpch-sf10-plain
+Usage: conditions.py SUITE LAKE [options]     SUITE is tpch, tpcds or a folder of .sql files, LAKE as in lake/tpch-sf10-plain
 
 `bench run` scans Iceberg tables in both engines. This adds direct Parquet scans, which skip Iceberg metadata resolution (valid
 only for tables without deletes), and variants with warm metadata. Each run is a new process.
@@ -37,7 +37,7 @@ import versions
 import duckdb
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-ap.add_argument("suite", choices=["tpch", "tpcds"])
+ap.add_argument("suite")
 ap.add_argument("lake")
 ap.add_argument("--root", required=True, help="the folder that s3sim serves")
 ap.add_argument("--ca", required=True)
@@ -47,7 +47,7 @@ ap.add_argument("--extensions", default="")
 ap.add_argument("--iceblood", default="iceblood")
 ap.add_argument("--cpus", default="0-2")
 ap.add_argument("--rounds", type=int, default=2)
-ap.add_argument("--queries", default="", help="numbers with commas (default all)")
+ap.add_argument("--queries", default="", help="numbers or file names with commas (default all)")
 ap.add_argument("--other-duckdb", default="", metavar="NAME=PYTHON=EXTENSIONS", help="another DuckDB version to scan Parquet: an interpreter that has it, and its extension directory")
 ap.add_argument("--only", default="", help="variants to run, with semicolons (default all)")
 ap.add_argument("--latency-us", type=int, default=20000)
@@ -81,18 +81,28 @@ def ask(path, post=False):
     return opener.open(urllib.request.Request(a.sim + "/_sim/" + path, data=b"" if post else None)).read()
 
 
-con = duckdb.connect()
-if a.extensions:
-    con.execute(f"SET extension_directory='{a.extensions}'")
-con.execute(f"LOAD {a.suite}")
-queries = {n: q.strip().rstrip(";") for n, q in con.execute(f"SELECT query_nr, query FROM {a.suite}_queries()").fetchall()}
-con.close()
-chosen = [int(n) for n in a.queries.split(",")] if a.queries else sorted(queries)
+if a.suite in ("tpch", "tpcds"):
+    con = duckdb.connect()
+    if a.extensions:
+        con.execute(f"SET extension_directory='{a.extensions}'")
+    con.execute(f"LOAD {a.suite}")
+    queries = {f"Q{n}": q for n, q in con.execute(f"SELECT query_nr, query FROM {a.suite}_queries() ORDER BY query_nr").fetchall()}
+    con.close()
+else:
+    found = [os.path.basename(f)[:-4] for f in glob.glob(os.path.join(a.suite, "*.sql"))]
+    queries = {n: open(os.path.join(a.suite, n + ".sql")).read() for n in sorted(found, key=lambda n: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", n)])}
+queries = {n: q.strip().rstrip(";") for n, q in queries.items()}
+chosen = [n if n in queries else "Q" + n for n in a.queries.split(",")] if a.queries else list(queries)
 CACHES = ["SET enable_http_metadata_cache=true", "SET parquet_metadata_cache=true"]
 tables = sorted(os.listdir(os.path.join(a.root, a.lake)))
 setup = ([f"SET extension_directory='{a.extensions}'"] if a.extensions else []) + [
     "LOAD avro", "LOAD httpfs", "LOAD iceberg", "SET threads=12", "SET enable_server_cert_verification=true", f"SET ca_cert_file='{a.ca}'",
     f"CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT '{a.store}', URL_STYLE 'path', REGION 'us-east-1')"]
+
+
+def tables_of(sql):
+    """Tables that the query names. `a.t` is a column."""
+    return [t for t in tables if re.search(rf"(?<![.\w]){t}\b(?!\.)", sql, re.I)]
 
 
 def files(t):
@@ -121,7 +131,7 @@ if a.other_duckdb:
 
 def over_files(sql):
     """Binds each table to its Parquet files through a CTE."""
-    names = [t for t in tables if re.search(rf"\b{t}\b", sql, re.I)]
+    names = tables_of(sql)
     with_ = ", ".join(f"{t} AS (SELECT * FROM read_parquet({files(t)!r}))" for t in names)
     own = re.match(r"\s*WITH\s+(RECURSIVE\s+)?", sql, re.I)
     if own:
@@ -131,7 +141,7 @@ def over_files(sql):
 
 def warm_up(engine, sql):
     """Statements that warm the metadata of the query's tables."""
-    names = [t for t in tables if re.search(rf"\b{t}\b", sql, re.I)]
+    names = tables_of(sql)
     if engine == "iceblood, Iceberg, warm metadata":
         return "".join(f"DESCRIBE {t};\n" for t in names)
     return "".join(f"CREATE TEMP VIEW {t} AS FROM read_parquet({files(t)!r});\n" for t in names)
@@ -158,7 +168,7 @@ def run(engine, sql):
             if engine in WARM:
                 took = query
     else:
-        names = [t for t in tables if re.search(rf"\b{t}\b", sql, re.I)]
+        names = tables_of(sql)
         source, more = VIEWS[engine]
         python, extensions = PYTHON.get(engine, (sys.executable, a.extensions))
         base = setup if engine not in PYTHON else [f"SET extension_directory='{extensions}'"] + [
@@ -207,12 +217,12 @@ for n in chosen:
     for e in engines:
         times[e][n] = mid[e][0]
         beside[e][n] = mid[e][3]
-    print(f"| Q{n} | " + " | ".join(f"{m[0]:.0f} | {m[1]} | {m[2]:.0f} | {m[3]:.0f}" for m in mid.values()) + " |", flush=True)
+    print(f"| {n} | " + " | ".join(f"{m[0]:.0f} | {m[1]} | {m[2]:.0f} | {m[3]:.0f}" for m in mid.values()) + " |", flush=True)
 
 
 def compare(o, mine, e, theirs):
     ratio = {n: theirs[n] / mine[n] for n in chosen}
-    lost = ", ".join(f"Q{n} ({r:.2f})" for n, r in sorted(ratio.items(), key=lambda x: x[1]) if r < 1)
+    lost = ", ".join(f"{n} ({r:.2f})" for n, r in sorted(ratio.items(), key=lambda x: x[1]) if r < 1)
     ours, total = sum(mine.values()) / 1000, sum(theirs.values()) / 1000
     print(f"- {o} against {e}: {statistics.geometric_mean(ratio.values()):.2f}x geomean, {total / ours:.2f}x in total "
           f"({ours:.1f} s against {total:.1f}), slower on {sum(r < 1 for r in ratio.values())}: {lost or 'none'}")
