@@ -1,0 +1,195 @@
+/// Table functions over what Parquet files say of their pages and row groups: `parquet_page_index`, `parquet_bloom_probe`
+/// and `parquet_full_metadata`. Names, columns and texts are DuckDB's (`parquet_metadata.cpp`).
+namespace engine
+
+/// A row for each page of the offset and column indexes, just as they are there, whether a scan would go by them or not.
+priv fn page_rows_of(file: sql.Expr, f: scan.PlainFile, m: parquet.FileMetaData, pool: objstore.Pool, mut rows: Vec<Vec<sql.Expr>>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let ranges: Vec<objstore.Range> = []
+    for rg in m.row_groups {
+        for c in rg.columns { for (at, n) in [(c.offset_index_offset, c.offset_index_length), (c.column_index_offset, c.column_index_length)] { ranges.push(index_range(f, at, n)?) } }
+    }
+    let there: Vec<objstore.Range> = [r for r in ranges if r.len > 0]
+    let bytes: Vec<Vec<u8>> = pool.read_many_ranges([f.url.clone() for _ in there], there) catch { e => fail store_error(e) }
+    let leaves: Vec<u64> = [i for i in 1..m.schema.len() if (m.schema[i].num_children ?? 0) <= 0]
+    let (k, next): (u64, u64) = (0, 0)
+    for g in 0..m.row_groups.len() {
+        let rg: view parquet.RowGroup = m.row_groups[g]
+        if rg.columns.len() != leaves.len() { fail wrong("${f.name}: row group $g has ${rg.columns.len()} columns, and the schema ${leaves.len()}") }
+        for c in 0..leaves.len() {
+            let places: Vec<parquet.PageLocation> = []
+            let index = parquet.ColumnIndex { null_pages: [], mins: [], maxs: [], nulls: [], nans: [] }
+            if ranges[k].len > 0 { places = parquet.read_offset_index(bytes[next]) catch { _ => fail bad_index(f, g, c) }; next += 1 }
+            if ranges[k + 1].len > 0 { index = parquet.read_column_index(bytes[next]) catch { _ => fail bad_index(f, g, c) }; next += 1 }
+            k += 2
+            let e: view parquet.SchemaElement = m.schema[leaves[c]]
+            let kind: str = kind_inside(e)
+            let path: str = if rg.columns[c].meta_data is .Some(d) { std.text.join(d.path_in_schema, ", ") } else { "" }
+            for i in 0..std.num.max(places.len(), index.null_pages.len()) {
+                let row: Vec<sql.Expr> = [file.clone(), figure(g.to_i64()), figure(c.to_i64()), word(path), figure(i.to_i64()), word(kind)]
+                if i < places.len() {
+                    let from: i64 = places[i].first_row.to_i64()
+                    let to: i64 = if i + 1 < places.len() { places[i + 1].first_row.to_i64() } else { rg.num_rows }
+                    for n in [places[i].offset.to_i64(), places[i].len.to_i64(), from, to - from] { row.push(figure(n)) }
+                } else { for _ in 0..4 { row.push(.Null) } }
+                if i < index.null_pages.len() && i < index.mins.len() && i < index.maxs.len() {
+                    let any: bool = !index.null_pages[i]
+                    row.append_cloned([
+                        sql.Expr.Bool(!any), bound(e, kind, any, index.mins[i]), bound(e, kind, any, index.maxs[i]), if i < index.nulls.len() { figure(index.nulls[i]) } else { .Null },
+                        word(match index.order { 0 => "UNORDERED", 1 => "ASCENDING", 2 => "DESCENDING", n => "$n" }),
+                    ])
+                } else { for _ in 0..5 { row.push(.Null) } }
+                rows.push(move row)
+            }
+        }
+    }
+}
+
+priv fn bad_index(f: scan.PlainFile, g: u64, c: u64) -> exec.Error { wrong("${f.name}: the page index of column $c in row group $g is damaged") }
+
+/// The bytes of an index at `at`, or none if there isn't one.
+priv fn index_range(f: scan.PlainFile, at: i64, n: i32) -> objstore.Range fails { exec.Error } {
+    if at <= 0 || n <= 0 { return objstore.Range { off: 0, len: 0 } }
+    let (off, len): (u64, u64) = (at.to_u64(), n.to_i64().to_u64())
+    if off > f.size || len > f.size - off { fail wrong("${f.name}: its page index lies outside the file") }
+    objstore.Range { off: off, len: len }
+}
+
+/// What [[leaf_type]] says of the values of `e`, also where they are in lists.
+priv fn kind_inside(e: parquet.SchemaElement) -> str {
+    let kind: str = leaf_type(e)
+    if kind.ends_with("[]") { kind[0..kind.len() - 2].clone() } else { kind }
+}
+
+priv fn page_query() -> str {
+    "SELECT f AS file_name, g AS row_group_id, c AS column_id, path AS path_in_schema, i AS page_id, off AS page_offset, size AS compressed_page_size, first AS first_row_index, n AS num_rows, empty AS null_page, ${shown_bound("lo")} AS min_value, ${shown_bound("hi")} AS max_value, nulls AS null_count, \"order\" AS boundary_order FROM r"
+}
+
+// ---- parquet_bloom_probe ----
+
+/// The query for `parquet_bloom_probe(files, column, value)`: of each row group, whether the Bloom filter of `column` rules
+/// `value` out. Without a filter that can tell it never does.
+priv fn bloom_view(patterns: Vec<str>, column: str, value: sql.Expr, known: Vec<exec.Ex>, pool: objstore.Pool, ld: Lockdown) -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".parquet", false, pool) catch { e => fail file_error(e) }
+    check_plain_files_exec(ld, files)?
+    let metas: Vec<parquet.FileMetaData> = scan.read_footers(files, pool, true) catch { e => fail file_error(e) }
+    let hashes: Vec<(str, Option<u64>)> = []
+    let rows: Vec<Vec<sql.Expr>> = []
+    for i in 0..files.len() {
+        let f: view scan.PlainFile = files[i]
+        let m: view parquet.FileMetaData = metas[i]
+        let .Some(found) = chunk_called(m, column) else { fail wrong("Column $column not found in ${f.name}") }
+        let (at, leaf): (u64, u64) = found
+        let e: view parquet.SchemaElement = m.schema[at]
+        // Files of a set nearly always have the same types.
+        let key: str = "${schema_type(m, at)} ${if e.phys_type is .Some(p) { p.label() } else { "" }} ${e.unit == .Millis}"
+        let hash: Option<u64> = .None
+        if hashes.find(|h: (str, Option<u64>)| -> bool { h.0 == key }) is .Some(h) { hash = h.1 } else {
+            hash = filter_hash(e, schema_type(m, at), value, known, pool)?
+            hashes.push((key, hash))
+        }
+        let ranges: Vec<objstore.Range> = []
+        let places: Vec<Option<parquet.BloomPlace>> = [if hash is .Some(_) { parquet.bloom_place(m, g, leaf) } else { .None } for g in 0..m.row_groups.len()]
+        if hash is .Some(h) {
+            for p in places { if p is .Some(b) { ranges.push(objstore.Range { off: b.offset, len: b.header }); ranges.push(objstore.Range { off: b.block_at(h), len: parquet.BLOOM_BLOCK }) } }
+        }
+        let bytes: Vec<Vec<u8>> = pool.read_many_ranges([f.url.clone() for _ in ranges], ranges) catch { e => fail store_error(e) }
+        let next: u64 = 0
+        for g in 0..places.len() {
+            let excludes: bool = false
+            if places[g] is .Some(b) && hash is .Some(h) {
+                excludes = b.header_fits(bytes[next]) && !parquet.bloom_block_has(bytes[next + 1], h)
+                next += 2
+            }
+            rows.push([word(f.name), figure(g.to_i64()), sql.Expr.Bool(excludes)])
+        }
+    }
+    over_rows(["f", "g", "x"], "tib", move rows, "SELECT f AS file_name, g AS row_group_id, x AS bloom_filter_excludes FROM r")?
+}
+
+/// Where the column `name` of the table is in the schema, and the number of its first leaf.
+priv fn chunk_called(m: parquet.FileMetaData, name: str) -> Option<(u64, u64)> {
+    let (at, leaf): (u64, u64) = (1, 0)
+    while at < m.schema.len() {
+        if std.text.eq_ignore_ascii_case(m.schema[at].name, name) { return .Some((at, leaf)) }
+        let end: u64 = after_element(m, at)
+        for i in at..end { if (m.schema[i].num_children ?? 0) <= 0 { leaf += 1 } }
+        at = end
+    }
+    .None
+}
+
+/// How a filter over a column of type `kind` hashes `value`, or `.None` for a type whose filters say nothing here.
+priv fn filter_hash(e: parquet.SchemaElement, kind: str, value: sql.Expr, known: Vec<exec.Ex>, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let whole: bool = e.phys_type is .Some(.Int32) | .Some(.Int64)
+    let over: str = if e.unit == .Millis { " // 1000" } else { "" }
+    // Each is text of the number that the file has, or of its bytes.
+    let shown: str = match kind {
+        "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "UTINYINT" | "USMALLINT" | "UINTEGER" | "UBIGINT" if whole => "v::$kind",
+        "DATE" => "v::DATE - DATE '1970-01-01'",
+        "FLOAT" if e.phys_type is .Some(.Float) => "v::FLOAT",
+        "DOUBLE" if e.phys_type is .Some(.Double) => "v::DOUBLE",
+        "VARCHAR" => "v::VARCHAR",
+        "BLOB" => "hex(v::BLOB)",
+        "UUID" => "replace(v::UUID::VARCHAR, '-', '')",
+        "TIME" if e.unit is .Millis | .Micros => "epoch_us(DATE '1970-01-01' + v::TIME)$over",
+        "TIME WITH TIME ZONE" if e.unit is .Millis | .Micros => "epoch_us(DATE '1970-01-01' + v::TIMETZ) % 86400000000$over",
+        "TIME_NS" => "epoch_ns(v::TIME_NS)$over",
+        "TIMESTAMP" | "TIMESTAMP WITH TIME ZONE" if whole && e.unit is .Millis | .Micros => "epoch_us(v::$kind)$over",
+        "TIMESTAMP_NS" | "TIMESTAMPTZ_NS" if whole => "epoch_ns(v::TIMESTAMP_NS)",
+        _ if whole && kind.starts_with("DECIMAL") => "replace(v::$kind::VARCHAR, '.', '')",
+        _ => return .None,
+    }
+    let q: sql.Query = sql.parse("SELECT ($shown)::VARCHAR FROM r") catch { sql.SyntaxError { what, .. } => fail wrong(what) }
+    q.with = [sql.Cte { name: "r", columns: [], query: [sql.select_from([sql.SelectItem { expr: value.clone(), alias: "v", text: "v" }], [], [])], recursive: false }]
+    let text: str = only_value(q, known, pool) catch { why => fail wrong("the value for parquet_bloom_probe: ${reason(why)}") }
+    if kind == "VARCHAR" { return .Some(parquet.bloom_hash_bytes(std.bytes.of_str(text))) }
+    if kind is "BLOB" | "UUID" {
+        let raw: Vec<u8> = [half_byte(text.byte(2 * i)) << 4 | half_byte(text.byte(2 * i + 1)) for i in 0..text.len() / 2]
+        return .Some(parquet.bloom_hash_bytes(raw))
+    }
+    // Of a number that can't be told, such as an infinity, the filter says nothing.
+    let bits: Option<u64> = if kind is "FLOAT" | "DOUBLE" {
+        if (try std.num.parse_f64(text)).ok() is .Some(x) { .Some(if kind == "FLOAT" { x.to_f32().to_bits().to_u64() } else { x.to_bits() }) } else { .None }
+    } else if kind == "UBIGINT" { (try std.text.parse_u64(text)).ok() } else if (try std.text.parse_i64(text)).ok() is .Some(n) { .Some(n.to_u64()) } else { .None }
+    let .Some(known_bits) = bits else { return .None }
+    let size: u64 = if e.phys_type is .Some(.Int32) | .Some(.Float) { 4 } else { 8 }
+    let b: Vec<u8> = [(known_bits >> (8 * i) & 255).to_u8() for i in 0..size]
+    .Some(parquet.bloom_hash_bytes(b))
+}
+
+priv fn half_byte(c: u8) -> u8 { if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 } }
+
+/// The one value of `q`, which reads no tables.
+priv fn only_value(q: sql.Query, known: Vec<exec.Ex>, pool: objstore.Pool) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let none: Lake = Lake.folder(".")
+    defer none.close()
+    // What only this statement's own query should show in a profile.
+    let was: bool = pool.trace.pause()
+    defer pool.trace.resume(was)
+    let opt = scan.ScanOptions { workers: 1 }
+    let a: Answer = prepare_query(q, "", known, mut none, pool, opt)?.run(pool, opt)?
+    defer a.close()
+    if a.rows() != 1 || a.is_null(0, 0) { fail said("it can't be NULL") }
+    a.show(0, 0)
+}
+
+// ---- parquet_full_metadata ----
+
+/// The query for `parquet_full_metadata`: a row for each file, with what each of the other functions says of it as a list.
+priv fn full_view(patterns: Vec<str>, pool: objstore.Pool, ld: Lockdown) -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".parquet", false, pool) catch { e => fail file_error(e) }
+    check_plain_files_exec(ld, files)?
+    let whole: Option<sql.Query> = .None
+    for f in files {
+        let parts: [str; 4] = ["parquet_file_metadata", "parquet_metadata", "parquet_schema", "parquet_kv_metadata"]
+        let one: sql.Query = sql.parse("SELECT ${std.text.join(["(SELECT coalesce(list($p), []) FROM $p) AS $p" for p in parts], ", ")}") catch { sql.SyntaxError { what, .. } => fail wrong(what) }
+        let with: Vec<sql.Cte> = []
+        for p in parts { with.push(sql.Cte { name: p.clone(), columns: [], query: [file_view(p, [f.name.clone()], pool, ld)?], recursive: false }) }
+        one.with = move with
+        if whole is .Some(before) {
+            let both: sql.Body = .Set { op: .Union, all: true, named: false, left: sql.Body.Nested { query: before.clone() }, right: sql.Body.Nested { query: move one } }
+            whole = .Some(sql.Query { with: [], body: move both, order: [], limit: [], offset: [] })
+        } else { whole = .Some(move one) }
+    }
+    whole ?? fail wrong("parquet_full_metadata found no files")
+}

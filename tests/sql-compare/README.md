@@ -149,6 +149,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `sparse_keys.py BIN [SEED [N]]`: semi, anti, mark and inner joins on integer keys that fill a hundredth of their range, with 1 and 4 workers, repeats, NULLs and probed keys outside the range.
 - `carried_texts.py BIN SEED [N]`: texts that a join carries along from its build side, some of them repeated, then grouped, sorted, joined or compared above it, against DuckDB, also with one worker and with 64 MB of memory.
 - `hashed_joins.py BIN [SEED [N [KEYS]]]`: joins of every kind on keys that take a hash table (sparse 64-bit numbers, `DECIMAL(38, 0)`, doubles, UUIDs, ids as text), one or two of them, with build sides that every worker helps to index. `KEYS` limits them, as in `u,d`.
+- `word_joins.py BIN [SEED [N [ROWS]]]`: joins on text columns that scans read as 128-bit numbers: short texts with and without a common prefix, UUIDs as text, few or many other texts between them, from Parquet files in every encoding and Iceberg tables with deletes. With under 65,536 `ROWS` only a build by `tiny.sh` takes this way.
 - `uuid_casts.py BIN [SEED [N]]`: texts cast to UUIDs and back, in every spelling that DuckDB takes and some that it doesn't.
 - `uuid_tables.py BIN [SEED [N]]`: joins on the UUID columns of Iceberg tables, partitioned by them or not, with deletes, NULLs and rows older than the column.
 - `text_joins.py BIN [SEED [N]]`: joins of every kind on text keys that 64-bit numbers stand for, and on UUIDs and longer texts, with keys of another kind on either side, NULLs, repeats and a second key.

@@ -55,6 +55,7 @@ sql-compare/unique_keys.py 1 100
 sql-compare/hashed_joins.py 1 20
 sql-compare/uuid_tables.py 1 40
 sql-compare/uuid_casts.py 1
+sql-compare/word_joins.py 1 24
 sql-compare/nearly_whole.py 1 150
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
@@ -90,6 +91,7 @@ sql-compare/latest.py 1 100
 sql-compare/approx_counts.py 1 60
 sql-compare/any_texts.py 1 100
 sql-compare/far_keys.py 1 100
+sql-compare/far_join_keys.py 1 1000
 sql-compare/in_nulls.py 1 300
 sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100

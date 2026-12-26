@@ -50,7 +50,14 @@ def attacks(A, B):
     own = "attach ':memory:' as own; create table own.t (s varchar, k int); insert into own.t values ('fine', 1); "
     # Files, by function, name, pattern and spelling.
     for f in ("read_text", "read_blob", "read_csv", "sniff_csv"): yield f"from {f}('{B}/s.csv')"
-    for f in ("read_parquet", "parquet_metadata", "parquet_schema", "parquet_kv_metadata", "parquet_file_metadata"): yield f"from {f}('{B}/s.parquet')"
+    for f in ("read_parquet", "parquet_metadata", "parquet_schema", "parquet_kv_metadata", "parquet_file_metadata", "parquet_page_index", "parquet_full_metadata"):
+        for at in (f"{B}/s.parquet", f"{A}/../shut/s.parquet", f"{B}/*.parquet"): yield f"from {f}('{at}')"
+    for at in (f"{B}/s.parquet", f"{A}/../shut/s.parquet", f"{B}/*.parquet"): yield f"from parquet_bloom_probe('{at}', 's', '{SECRET}')"
+    for how in ("explain", "explain analyze"): yield f"{how} from '{B}/s.parquet'"
+    yield f"explain analyze copy (select 1 k) to '{B}/explained.csv'"
+    if os.name != "nt":
+        for f in ("parquet_page_index", "parquet_full_metadata"): yield f"from {f}('{A}/s.parquet')"
+        yield f"from parquet_bloom_probe('{A}/s.parquet', 's', '{SECRET}')"
     for at in (f"{A}/../shut/s.csv", f"file:{B}/s.csv", f"file://{B}/s.csv", f"file:{A}/../shut/s.csv", f"file://{A}/%2e%2e/shut/s.csv", f"{A}\\..\\shut/s.csv",
                f"x://../../..{B}/s.csv", f"{B}/*.csv", f"{B}/s.[c]sv", f"{A}/../shut/*", f"{A}/*/../../shut/s.csv", "http://127.0.0.1:9/s.csv", "s3://bucket/s.csv"):
         yield f"select content from read_text('{at}')"

@@ -134,7 +134,14 @@ fn from_catalog(name: Vec<str>, h: catalog.Held) -> Open fails { LedgerError } {
 /// Opens the table in directory `dir`, at its newest version.
 pub fn open_folder(name: Vec<str>, dir: str, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let .Some(first) = version_of(dir, pool)? else { fail .NoTable { name: name.clone() } }
-    let v: u64 = newest_after(dir, first, pool)?
+    if open_from(name, dir, newest_after(dir, first, pool)?, pool)? is .Some(o) { return o }
+    // The hint is of a table that was dropped, whose last writer told of its version when the table was gone.
+    let .Some(high) = highest_in(dir, pool)? else { fail .NoTable { name: name.clone() } }
+    open_from(name, dir, high, pool)? ?? fail .NoTable { name: name.clone() }
+}
+
+/// The table in `dir` at version `v`, or none if that isn't there.
+priv fn open_from(name: Vec<str>, dir: str, v: u64, pool: objstore.Pool) -> Option<Open> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     // Some writers compress it, and don't agree on the name.
     let urls: Vec<str> = [version_url(dir, v), "$dir/metadata/v$v.gz.metadata.json", "$dir/metadata/v$v.metadata.json.gz"]
     let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each(urls) catch { e => fail store_error(e) }
@@ -143,9 +150,15 @@ pub fn open_folder(name: Vec<str>, dir: str, pool: objstore.Pool) -> Open needs 
         let plain: Vec<u8> = iceberg.plain_metadata(b) catch { e => fail .Metadata { url: urls[i].clone(), error: e.clone() } }
         let t: tabular.Table = iceberg.parse_metadata(plain, .None) catch { e => fail .Metadata { url: urls[i].clone(), error: e.clone() } }
         check_named(dir, t.location)?
-        return Open { name: name.clone(), home: .Folder { dir: dir.clone(), version: v }, table: move t, doc: Doc.parse(plain) catch { _ => fail bad_metadata(urls[i]) }, url: urls[i].clone(), whole: true }
+        return .Some(Open { name: name.clone(), home: .Folder { dir: dir.clone(), version: v }, table: move t, doc: Doc.parse(plain) catch { _ => fail bad_metadata(urls[i]) }, url: urls[i].clone(), whole: true })
     }
-    fail match got[0] { .Err(e) => store_error(e), .Ok(_) => LedgerError.NoTable { name: name.clone() } }
+    match got[0] {
+        .Err(.Http { status: 404, .. }) => .None,
+        // A file that is there and can't be read is no missing one.
+        .Err(.Local { path }) => if std.sys.Fs.exists(path) ?? true { fail store_error(.Local { path: path.clone() }) } else { .None },
+        .Err(e) => fail store_error(e),
+        .Ok(_) => .None,
+    }
 }
 
 fn version_url(dir: str, v: u64) -> str { "$dir/metadata/v$v.metadata.json" }
@@ -164,6 +177,11 @@ fn version_of(dir: str, pool: objstore.Pool) -> Option<u64> needs { objstore.Hos
         .Err(.Local { .. }) => {}
         .Err(e) => fail store_error(e),
     }
+    highest_in(dir, pool)?
+}
+
+/// The highest version whose file is there.
+priv fn highest_in(dir: str, pool: objstore.Pool) -> Option<u64> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let listed: Result<Vec<str>, objstore.StoreError> = try pool.list("$dir/metadata")
     let names: Vec<str> = match listed {
         .Ok(ns) => ns.clone(),
@@ -172,10 +190,10 @@ fn version_of(dir: str, pool: objstore.Pool) -> Option<u64> needs { objstore.Hos
     }
     let best: Option<u64> = .None
     for n in names {
-        if !n.contains(".metadata.json") && !n.contains(".gz.metadata") { continue }
+        // One that is still being written has a dot in front.
+        if n.starts_with(".") || !n.contains(".metadata.json") && !n.contains(".gz.metadata") { continue }
         if !n.starts_with("v") { fail foreign(dir) }
-        let number: Option<u64> = try std.text.parse_u64(n[1..n.find(".") ?? n.len()])
-        if number is .Some(v) { best = .Some(std.num.max(v, best ?? 0)) }
+        if version_in(n) is .Some(v) { best = .Some(std.num.max(v, best ?? 0)) }
     }
     best
 }
@@ -221,7 +239,9 @@ fn publish(mut o: Open, move d: Doc, dir: str, version: u64, pool: objstore.Pool
     let url: str = version_url(dir, version + 1)
     let text: str = d.encode()
     let t: tabular.Table = iceberg.parse_metadata(text, .None) catch { e => fail .Metadata { url: url.clone(), error: e.clone() } }
+    if version > 0 && !still_there(o, pool)? { fail .Conflict { name: o.name.clone() } }
     if !put_version(o.name, url, text, pool)? { fail if version == 0 { LedgerError.Exists { name: o.name.clone() } } else { LedgerError.Conflict { name: o.name.clone() } } }
+    if version > 0 && taken_back(o, dir, version + 1, text, pool)? { fail .Conflict { name: o.name.clone() } }
     // From here on the change is made, so nothing may call it a failure.
     tell_version(dir, version + 1, pool) ?? ()
     t.reach = o.table.reach.clone()
@@ -235,7 +255,7 @@ fn publish(mut o: Open, move d: Doc, dir: str, version: u64, pool: objstore.Pool
 
 /// Writes a version of the metadata, and returns whether it is this one that is there now.
 priv fn put_version(name: Vec<str>, url: str, text: str, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
-    let r: Result<bool, objstore.StoreError> = try pool.put_new(url, std.bytes.of_str(text))
+    let r: Result<bool, objstore.StoreError> = try pool.put_commit(url, std.bytes.of_str(text))
     match r {
         .Ok(won) => won,
         // The store may have taken it and failed to say so.
@@ -279,15 +299,21 @@ priv fn log_version(mut d: Doc, url: str) fails { std.json.Bad } {
 }
 
 /// Writes the hint for version `v`. Another writer may already be further, whose hint this one could
-/// have replaced, so it looks for that afterwards.
+/// have replaced, so it looks for that afterwards. Or the table was dropped, and the next one in its place has other versions.
 fn tell_version(dir: str, v: u64, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let at: u64 = v
     loop {
         // The version stands without its hint, which readers can do without.
         pool.put("$dir/metadata/version-hint.text", std.bytes.of_str("$at")) catch { _ => return }
-        let newest: u64 = newest_after(dir, at, pool)?
-        if newest == at { return }
-        at = newest
+        let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([version_url(dir, at), version_url(dir, at + 1)]) catch { _ => return }
+        if got[1] is .Ok(_) { at = newest_after(dir, at + 1, pool)?; continue }
+        if !(got[0] is .Err(e) && objstore.is_absent(e)) { return }
+        let .Some(high) = highest_in(dir, pool)? else {
+            pool.remove_all(["$dir/metadata/version-hint.text"]) catch { _ => return }
+            return
+        }
+        if high == at { return }
+        at = high
     }
 }
 
