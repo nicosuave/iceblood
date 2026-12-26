@@ -24,13 +24,13 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | Ids are unique in a schema; `last-column-id` is the highest | 1 2 3 | `spec:schema.unique-field-ids`, `spec:metadata.last-column-id` | not checked, first one wins |
 | A new column gets an id that no schema had before | 1 2 3 | `change:new-field-ids` | does not apply |
 | Schemas never change once written | 1 2 3 | `change:schemas-stay` | does not apply |
-| `initial-default` and `write-default` | 3 | `spec:schema.v3-defaults`, writes | duckdb, `../nested/dflt.py` |
+| `initial-default` and `write-default` | 3 | `spec:schema.v3-defaults`, writes, evolved | evolved, duckdb, `../nested/dflt.py` |
 | `initial-default` never changes, `write-default` may | 3 | `change:initial-default-stays`, mixed | mixed |
 | A new required column has both defaults, and neither is null | 3 | `change:new-required-has-default`, forbidden. Allowed without them while the table has no snapshot, so no row could miss the value | does not apply |
 | Defaults of `variant`, `geometry`, `geography` and `unknown` are null; none before version 3 | 2 3 | forbidden | not checked |
 | A required column may become optional; the reverse is not evolution | 1 2 3 | `change:required-only-relaxed`. `SET NOT NULL` is allowed after a scan that finds no null: `pkg/engine/alter_tests.blood` | read as optional |
 | Types of version 3 only in version 3 | 2 | forbidden, `spec:schema.v3-types` | duckdb |
-| Default of a struct's field where the struct is there | 3 | `pkg/scan` "a field added since has its default" | duckdb |
+| Default of a struct's field where the struct is there | 3 | `pkg/scan` "a field added since has its default", evolved | evolved, duckdb |
 | Promotions: int to long, float to double, wider decimal | 1 2 3 | writes, `change:promotion`; all others are refused or make a new column: forbidden | foreign, duckdb |
 | Promotion of `date` to `timestamp` and `timestamp_ns` | 3 | `pkg/tabular` "bounds from before a column of dates" | the same |
 | No promotion that changes a partition value | 1 2 3 | crafted, `pkg/engine/alter_tests.blood` | crafted: read all the same |
