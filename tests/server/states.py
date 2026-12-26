@@ -369,7 +369,7 @@ def fits(said, right):
     return right is None
 
 
-def shown(said): return f"{said.text}\n      answer {said.error or (said.names, said.rows if len(said.rows or []) < 12 else f'{len(said.rows)} rows')}, {said.end - said.start:.3f} s from {said.start - states[0].first:.3f}"
+def shown(said): return f"{said.text}\n      answer {said.error or said.rows is None and 'cut off' or (said.names, said.rows if len(said.rows or []) < 12 else f'{len(said.rows)} rows')}, {said.end - said.start:.3f} s from {said.start - states[0].first:.3f}"
 
 
 def expired(said):
