@@ -20,6 +20,8 @@ pub struct Gauge {
     priv share: std.sync.Atomic<u64>,
     /// The same as far as the memory of the machine goes.
     priv yielded: std.sync.Mutex<Yield>,
+    /// The rule of a trial.
+    priv hold: std.sync.Mutex<Hold>,
     /// Set while workers should spill what they have.
     priv tight: std.sync.Atomic<bool>,
     /// What it held when it was given up, or 0.
@@ -42,15 +44,16 @@ pub struct Gauge {
 
 fn Gauge.new(share: u64) -> Gauge {
     Gauge {
-        limit: std.sync.Atomic.new(std.u64.MAX), peak: std.sync.Atomic.new(0u64), cached: std.sync.Atomic.new(0u64), caches: std.sync.Atomic.new(std.u64.MAX), share: std.sync.Atomic.new(share), yielded: std.sync.Mutex.new<Yield>(Yield {}),
+        limit: std.sync.Atomic.new(std.u64.MAX), peak: std.sync.Atomic.new(0u64), cached: std.sync.Atomic.new(0u64), caches: std.sync.Atomic.new(std.u64.MAX), share: std.sync.Atomic.new(share), yielded: std.sync.Mutex.new<Yield>(Yield {}), hold: std.sync.Mutex.new<Hold>(Hold {}),
         tight: std.sync.Atomic.new(false), spent: std.sync.Atomic.new(0u64), finished: std.sync.Atomic.new(false), kept: std.sync.Atomic.new(0u64), cutting: std.sync.Atomic.new(0u64), mapped: std.sync.Atomic.new(false), governed: std.sync.Atomic.new(false), dirs: std.sync.Mutex.new<Vec<str>>([]), over: std.sync.Semaphore.new(0),
     }
 }
 
 fn Gauge.close(move g: Gauge) {
-    let Gauge { dirs, limit: _, peak: _, cached: _, caches: _, share: _, yielded, tight: _, spent: _, finished: _, kept: _, cutting: _, mapped: _, governed: _, over: _ } = move g
+    let Gauge { dirs, limit: _, peak: _, cached: _, caches: _, share: _, yielded, hold, tight: _, spent: _, finished: _, kept: _, cutting: _, mapped: _, governed: _, over: _ } = move g
     let _ = dirs.into_inner()
     let _ = yielded.into_inner()
+    let _ = hold.into_inner()
 }
 
 /// What a statement may hold beyond its limit where nothing more can be spilled or dropped, besides a quarter of it: the
@@ -258,6 +261,13 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
     // The machine isn't asked before the second sample, so a short statement doesn't pay for that.
     let (looks, group): (bool, Option<MemoryGroup>) = (false, .None)
     let cap: u64 = std.num.min(cap_of(p), p.cache_share())
+    let ports: (u32, u32) = Memory.ports()
+    let begun: u64 = std.perf.now_ns()
+    let log: Vec<str> = []
+    p.gauge.hold.with(|mut h: Hold| {
+        if h.rule == 0 { h = read_hold(std.sys.Fs.read_text("/tmp/iceblood-hold.txt") ?? "") }
+        p.pages[0].drop_files(h.drop)
+    })
     loop {
         let held: u64 = Memory.held()
         if held > 0 {
@@ -266,8 +276,12 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
             let cut: bool = false
             if looks {
                 let (s, now, share): (Strain, u64, u64) = (Memory.strain(group), std.perf.now_ns(), p.cache_share())
+                drop_behind(p)
+                let c: Counts = Memory.counts(ports)
+                log.push("${now / 1_000_000} ${(now - begun) / 1_000_000} ${held >> 20} ${cached >> 20} ${cap >> 20} ${c.free / 64} ${c.files / 64} ${c.private / 64} ${c.compressor / 64} ${c.compressed / 64} ${c.decompressed / 64} ${c.own_decompressed / 64} ${c.own_now >> 20} ${c.own_ever >> 20} ${s}")
                 let (short, left): (bool, u64) = p.gauge.yielded.with(|mut y: Yield| -> (bool, u64) {
                     let short: bool = y.look(now, s, cached, share)
+                    p.gauge.hold.with(|mut h: Hold| { h.apply(mut y, now, c, cached, share) })
                     (short, y.cap)
                 })
                 cut = short
@@ -315,12 +329,39 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
                 p.gauge.cached.store(cached, .Relaxed)
             }
         }
-        if p.gauge.over.acquire_timeout(1, std.time.nanos(GOVERN_NS)) { return }
+        if p.gauge.over.acquire_timeout(1, std.time.nanos(GOVERN_NS)) {
+            note_trial(log)
+            return
+        }
         if !looks && p.cfg.cache_bytes > 0 {
             group = memory_group()
             looks = true
         }
     }
+}
+
+/// Gives back the file pages behind pages that the cache now holds unpacked.
+priv fn drop_behind(p: Pool) needs { std.sys.Fs, Memory } {
+    for (path, parts) in p.pages[0].take_behind() {
+        let _: Option<()> = try drop_parts(path, parts)
+    }
+}
+
+priv fn drop_parts(path: str, parts: Vec<(u64, u64)>) needs { std.sys.Fs, Memory } fails { std.sys.IoError, std.os.Errno } {
+    let m: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let data: [u8] = m.view_of()
+    for (a, z) in parts {
+        let (from, to): (u64, u64) = ((a + 16_383) / 16_384 * 16_384, std.num.min(z, data.len()) / 16_384 * 16_384)
+        if from < to { Memory.drop_mapped(data[from..to]) }
+    }
+    std.ReadMap.close(move m)?
+}
+
+/// Adds the samples of a statement to the trial's log.
+priv fn note_trial(log: Vec<str>) needs { std.sys.Fs } {
+    if log.len() == 0 { return }
+    let was: str = std.sys.Fs.read_text("/tmp/iceblood-hold.log") ?? ""
+    let _ = try std.sys.Fs.write("/tmp/iceblood-hold.log", std.bytes.of_str("$was${std.text.join(log, "\n")}\n\n"))
 }
 
 /// Lets the caches of data files hold `most` bytes between them.
