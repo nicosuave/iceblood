@@ -1,6 +1,7 @@
 """word_joins.py BIN [SEED [N [ROWS]]]: N random joins against DuckDB on text columns that a scan can read as numbers of 128 bits (engine/id_joins.blood):
 short texts with and without a common prefix, UUIDs as text, and both with a few or many other texts between them, NULLs, repeated keys and
-values close to each other. Some also return the keys, group by them or count them. The tables are Parquet files with plain, dictionary and delta encoded pages, or Iceberg tables with deletes and rows
+values close to each other. Some also return the keys, group by them or count them. A third are groupings
+of one table by such texts and other keys instead, of which few or none are returned. The tables are Parquet files with plain, dictionary and delta encoded pages, or Iceberg tables with deletes and rows
 older than the column. ROWS is how many a table has, 120,000 unless given: fewer only take this way with the limits of tiny.sh."""
 import csv
 import io
@@ -75,10 +76,37 @@ def made(k):
     return names
 
 
+def grouping(tables):
+    """A grouping by one or two of the texts and another key, whose texts are read for the first groups or not at all."""
+    texts = rng.sample(list(KEYS), rng.choice([1, 1, 2]))
+    keys = [f'"{c}"' for c in texts] + rng.sample(['s', 'i % 7', 'i // 3', '"half"'], rng.choice([0, 1, 1, 2]))
+    rng.shuffle(keys)
+    names = [f'k{j}' for j in range(len(keys))]
+    value = rng.choice(['count(*)', 'count(*)', 'max(i)', 'sum(s)', 'min(i % 11)', 'max(case when i % 5 = 0 then s end)', 'avg(s)', 'count(distinct s)'])
+    inner = f"select {', '.join(f'{e} {n}' for e, n in zip(keys, names))}, {value} n from {rng.choice(tables)[0]}{rng.choice(['', '', ' where s < 40'])} group by all"
+    if rng.random() < 0.3:
+        # Sums of averages depend on their order.
+        inner = inner.replace('avg(s) n', 'min(s) n')
+        return rng.choice([f'select count(*), sum(n), max(n) from ({inner})', f'select n, count(*), count({names[0]}) from ({inner}) group by n',
+                           f'select {names[-1]}, count(*), sum(n) from ({inner}) group by all', f'select count(*), min({names[0]}) from ({inner})'])
+    order = ', '.join(f"{n}{rng.choice(['', '', ' desc'])}{rng.choice(['', '', ' nulls first', ' nulls last'])}" for n in rng.sample(names, len(names)))
+    return f"{inner} order by n{rng.choice(['', ' desc'])}, {order} limit {rng.choice([1, 10, 10, 300])}"
+
+
 bad = matched = 0
 for k in range(rounds):
     if k % 12 == 0:
         tables = made(k)
+    if rng.random() < 0.35:
+        q = grouping(tables)
+        want = con.execute(q).fetchall()
+        matched += len(want) > 0
+        want = sorted(tuple('NULL' if v is None else str(v) for v in r) for r in want)
+        got = run(q)
+        if got != want:
+            bad += 1
+            print('DIFFERENT', q, '\n  want', want[:2], '\n  got ', got[:2] if isinstance(got, list) else got)
+        continue
     some = rng.sample(list(KEYS), rng.choice([1, 1, 1, 2]))
     both = lambda a, b: ' and '.join(f'{a}."{c}" = {b}."{c}"' for c in some)
     few = [rng.choice(['', '', ' where s < 40', ' where i % 3 <> 0']) for _ in range(3)]
