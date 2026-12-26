@@ -8,7 +8,7 @@ the namespaces in a namespace, as S3 Tables does. GET /v1/stats counts tables se
 S3TABLES=yes has the paths of S3 Tables, below /iceberg, and its call for the place of a table's metadata, whose answers and refusals are counted
 too: see H.place. SNAPSHOTS are in the metadata file as well then, which has line breaks and indentation like the service's own, and a load with snapshots=refs leaves them out. LOAD_MS=N delays each table sent.
 TOLD=FILE gets a line for each change of a table or view, in their order, see Told. KEPT=FOLDER gets a link to each file of a
-table in a folder, so that all of its versions can be read after files were removed.
+table in a folder, so that all of its versions can be read after files were removed. For tables in a store DISK=FOLDER says where that has its buckets.
 ODD=SEED writes the metadata files as other writers might, see odd(), and sometimes the call for their place fails."""
 import gzip,sys,json,os,random,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
@@ -36,12 +36,12 @@ FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.
 S3T=os.environ.get('S3TABLES',''); ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/lake'; PLACES=[0,0]; ODD=random.Random(os.environ['ODD']) if 'ODD' in os.environ else None; GZ=ODD and ODD.random()<.5; LOAD_MS=float(os.environ.get('LOAD_MS','0'))
 class Told(dict):
     """Tables or views. Lines of TOLD: the number of the request, the moment before the change and the one after it (CLOCK_MONOTONIC), the name, and where the
-    table's metadata is now, or the SQL of a view. Nobody reads in between, as every request holds the lock."""
-    file=open(os.environ['TOLD'],'a',buffering=1) if 'TOLD' in os.environ else None; request=0; kept=os.environ.get('KEPT')
+    table's metadata is now, or the SQL of a view, and what the request asked for. Nobody reads in between, as every request holds the lock."""
+    file=open(os.environ['TOLD'],'a',buffering=1) if 'TOLD' in os.environ else None; request=0; what=[]; kept=os.environ.get('KEPT')
     def tell(s,change,k):
         a=time.monotonic(); r=change()
-        if s.file: s.file.write(json.dumps([Told.request,a,time.monotonic(),'.'.join(k),s.now(s[k]) if k in s else None])+'\n')
-        if s.kept and k in s and type(s[k]) is tuple: s.keep(urlsplit(s[k][1].location).path)
+        if s.file: s.file.write(json.dumps([Told.request,a,time.monotonic(),'.'.join(k),s.now(s[k]) if k in s else None,Told.what])+'\n')
+        if s.kept and k in s and type(s[k]) is tuple: s.keep(os.environ.get('DISK','')+('' if LOCAL else '/'+BUCKET)+urlsplit(s[k][1].location).path)
         return r
     def now(s,x): return x[0] if type(x) is tuple else next(v for v in x['versions'] if v['version-id']==x['current-version-id'])['representations'][0]['sql']
     def keep(s,at):
@@ -105,7 +105,7 @@ class H(BaseHTTPRequestHandler):
     def do(s):
         n=int(s.headers.get('Content-Length') or 0); body=json.loads(s.rfile.read(n) or b'{}'); p=[unquote(x) for x in urlsplit(s.path).path.strip('/').split('/')]
         with L:
-            Told.request+=1
+            Told.request+=1; Told.what=[s.command]+[u['action'] for c in [body]+body.get('table-changes',[]) for u in c.get('updates',[])] if isinstance(body,dict) else []
             try:
                 if S3T and p[0]=='tables': s.place(p[1:])
                 elif S3T: s.go(s.command,[x for x in p[2:] if x!=ARN],body)

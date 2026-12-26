@@ -28,6 +28,8 @@ with the peak memory of iceblood's process.
 
 `lists_beside_speed.py [BIN...]` times quantiles, medians and lists of 10M rows by group beside other aggregates in several builds and in DuckDB in turns.
 
+`rare_rows_speed.py [BIN...]` times groupings of 10M rows that are joined to the few rows of a range filter on a `DOUBLE`, in several builds and in DuckDB in turns.
+
 `uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` and `GROUP BY id` over UUIDs stored as text with and without `id-texts` and `id-keys`, and in DuckDB.
 
 `window_speed.py BIN [--rows N] [--only NAME ...]` times 16 window functions over 10 million rows against DuckDB, half a minute, and compares the results.
