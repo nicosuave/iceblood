@@ -185,6 +185,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `mark_screen.py BIN SEED N`: late materialization for filters on mark joins (`OR` of `EXISTS` and `IN`) of varying selectivity, against DuckDB and `--without screen`.
 - `spilled_groups.py BIN SEED N`: random groupings with every kind of aggregate state under `--memory 1`, against DuckDB. It prints how many spilled.
 - `inequality_joins.py BIN SEED N`: random inequality joins of every type, with and without equality keys, against DuckDB. It prints how many probed a sorted build side.
+- `few_spans.py BIN SEED N`: joins of at most 17 rows by inequalities, over every ordered type with nulls, NaN and infinities, below `UNNEST` and filters or another such join, and `EXISTS` by `<>`, against DuckDB.
 - `text_bars.py BIN SEED N`: ORDER BY text with a LIMIT, `MIN` and `MAX` where many files, row groups and pages start with the same string, and over long URLs with little memory.
 - `rows_counted.py BIN SEED N`: aggregates over all rows that nearly all have a `FILTER` or a `CASE`, against DuckDB.
 - `lists_apart.py BIN SEED N`: lists and quantiles with a `FILTER` or without beside other aggregates, by up to two keys, against DuckDB. Counts the queries with a scan of their own for the lists.
