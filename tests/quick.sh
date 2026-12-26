@@ -93,6 +93,7 @@ sql-compare/latest.py 1 100
 sql-compare/approx_counts.py 1 60
 sql-compare/any_texts.py 1 100
 sql-compare/far_keys.py 1 100
+sql-compare/far_join_keys.py 1 1000
 sql-compare/in_nulls.py 1 300
 sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100

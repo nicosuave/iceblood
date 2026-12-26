@@ -1,0 +1,436 @@
+/// Triggers: `CREATE TRIGGER`, `DROP TRIGGER`, transition tables (`OLD TABLE`/`NEW TABLE`),
+/// `FOR EACH STATEMENT` and `FOR EACH ROW` execution, and `duckdb_triggers()` introspection.
+namespace engine
+
+/// Maximum nested trigger invocation depth before aborting recursive triggers.
+priv const MAX_TRIGGER_DEPTH: u64 = 32
+
+/// The changed rows for a `FOR EACH ROW` trigger, which only `NEW` and `OLD` may name.
+priv const CHANGED_ROWS: str = "\0changed_rows"
+
+/// The rows that the statement of such a trigger makes of one changed row.
+priv const MADE_ROWS: str = "\0made_rows"
+
+// ---- DDL: CREATE TRIGGER / DROP TRIGGER ----
+
+priv fn create_trigger(j: Job, make: sql.CreateTrigger, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if lake.temp_view(make.table) is .Some(_) { fail said("${std.text.join(make.table, ".")} is a view, not a table") }
+    let o: ledger.Open = open_target(make.table, mut lake, pool)?
+    validate_trigger(j, make, o, mut lake, pool)?
+    let existing: Option<tabular.Trigger> = find_trigger(o.table.triggers, make.name)
+    if existing is .Some(_) && !make.replace {
+        if make.absent { return }
+        fail said("trigger ${make.name} already exists on table ${plain_name(o.name)}")
+    }
+    let ev: str = make.event.text()
+    let each: str = make.for_each.text()
+    for tr in o.table.triggers {
+        if make.replace && same_name(tr.name, make.name) { continue }
+        if tr.event == ev && tr.for_each != each {
+            fail .Unsupported { what: "mixing FOR EACH ROW and FOR EACH STATEMENT triggers for the same event on the same table" }
+        }
+    }
+    let tr = tabular.Trigger {
+        name: make.name.clone(),
+        timing: make.timing.text(),
+        event: move ev,
+        columns: make.columns.clone(),
+        for_each: move each,
+        old_table: make.old_table.clone(),
+        new_table: make.new_table.clone(),
+        action_sql: make.action_sql.clone(),
+    }
+    evolved(o, .SetProps { items: [ledger.trigger_prop(tr)] }, false, mut lake, pool)?
+}
+
+priv fn validate_trigger(j: Job, make: sql.CreateTrigger, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if make.timing == .Before && make.for_each == .Row { fail .Unsupported { what: "BEFORE ... FOR EACH ROW triggers" } }
+    if make.event == .Update && make.for_each == .Row { fail .Unsupported { what: "UPDATE ... FOR EACH ROW triggers: use FOR EACH STATEMENT with REFERENCING" } }
+    if make.old_table.len() > 0 || make.new_table.len() > 0 {
+        if make.timing != .After || make.for_each != .Statement { fail said("REFERENCING transition tables are only supported on AFTER ... FOR EACH STATEMENT triggers") }
+        if make.old_table.len() > 0 && make.event == .Insert { fail said("OLD TABLE is not valid for INSERT triggers") }
+        if make.new_table.len() > 0 && make.event == .Delete { fail said("NEW TABLE is not valid for DELETE triggers") }
+        if make.old_table.len() > 0 && make.new_table.len() > 0 && same_name(make.old_table, make.new_table) { fail said("OLD TABLE and NEW TABLE cannot have the same alias") }
+    }
+    let fields: Vec<tabular.Field> = columns_in(o)
+    for col in make.columns {
+        if place_named(fields, col) is .None { fail said("table ${plain_name(o.name)} has no column $col") }
+    }
+    // Its tables and columns have to be there, or else no statement could change the table any more. To know that, the table is as good
+    // as its changed rows.
+    let seen: Vec<(str, TableInfo)> = [(n.clone(), TableInfo { path: [n.clone()], table: o.table.clone() }) for n in [CHANGED_ROWS.clone(), make.old_table.clone(), make.new_table.clone()] if n.len() > 0]
+    let each: Option<str> = if make.for_each == .Statement { .None } else if make.event == .Delete { .Some("old") } else { .Some("new") }
+    let home: str = lake.source_of(make.table)
+    in_trigger(j, make.name, make.action_sql, each, home, move seen, true, mut lake, pool)?
+}
+
+priv fn drop_trigger(name: str, absent: bool, table: Vec<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if lake.temp_view(table) is .Some(_) { fail said("${std.text.join(table, ".")} is a view, not a table") }
+    let o: ledger.Open = open_target(table, mut lake, pool)?
+    let .Some(found) = find_trigger(o.table.triggers, name) else {
+        if absent { return }
+        fail said("trigger $name does not exist on table ${plain_name(o.name)}")
+    }
+    evolved(o, .RemoveProps { keys: [ledger.trigger_key(found.name)] }, false, mut lake, pool)?
+}
+
+priv fn find_trigger(triggers: Vec<tabular.Trigger>, name: str) -> Option<tabular.Trigger> {
+    for tr in triggers { if same_name(tr.name, name) { return .Some(tr.clone()) } }
+    .None
+}
+
+/// Fails if a trigger fires on updates of column `name`, as it would silently stop doing so once the column is gone or called otherwise.
+priv fn keep_triggered(o: ledger.Open, name: str) fails { Error } {
+    for tr in o.table.triggers {
+        if tr.columns.any(|c: str| -> bool { same_name(c, name) }) { fail said("trigger ${tr.name} fires on UPDATE OF $name: drop it first") }
+    }
+}
+
+/// The properties of the triggers that fire on updates of column `from`, once it is called `to`. Their statements stay as they are.
+priv fn triggers_renamed(o: ledger.Open, from: str, to: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for tr in o.table.triggers {
+        if tr.columns.any(|c: str| -> bool { same_name(c, from) }) { out.push(ledger.trigger_prop(tabular.Trigger { columns: [if same_name(c, from) { to.clone() } else { c.clone() } for c in tr.columns], ..tr.clone() })) }
+    }
+    out
+}
+
+/// The statement that makes `tr` on `table`.
+priv fn trigger_text(tr: tabular.Trigger, table: str) -> str {
+    let of: str = if tr.columns.len() > 0 { " OF ${std.text.join([exec.shown_name(c) for c in tr.columns], ", ")}" } else { "" }
+    let sees: str = "${if tr.old_table.len() > 0 { " OLD TABLE AS ${exec.shown_name(tr.old_table)}" } else { "" }}${if tr.new_table.len() > 0 { " NEW TABLE AS ${exec.shown_name(tr.new_table)}" } else { "" }}"
+    "CREATE TRIGGER ${exec.shown_name(tr.name)} ${tr.timing} ${tr.event}$of ON ${exec.shown_name(table)}${if sees.len() > 0 { " REFERENCING$sees" } else { "" }} FOR EACH ${tr.for_each} ${tr.action_sql};"
+}
+
+/// Which transition rows a DML statement should capture for AFTER triggers.
+@derive(Copy)
+priv struct Capture {
+    priv old: bool = false,
+    priv new: bool = false,
+}
+
+// ---- DML execution with triggers ----
+
+/// Runs an INSERT, UPDATE, DELETE, or MERGE with the triggers of its table. `upserted` says that `s` stands for an INSERT with
+/// ON CONFLICT, for which only triggers of INSERT fire, as in DuckDB.
+priv fn change_rows_with_triggers(j: Job, s: sql.Statement, upserted: bool, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (name, event, updated_cols): (Vec<str>, str, Vec<str>) = dml_event(s)?
+    let o: ledger.Open = open_rows(name, mut lake, pool)?
+    if o.table.triggers.len() == 0 { return finish_done(j, change_rows_bare(j, s, mut lake, pool, Capture {}, .Some(o))?, pool)? }
+    for tr in o.table.triggers {
+        let known: bool = (tr.timing == "BEFORE" || tr.timing == "AFTER") && (tr.event == "INSERT" || tr.event == "UPDATE" || tr.event == "DELETE") && (tr.for_each == "ROW" || tr.for_each == "STATEMENT")
+        if !known { fail said("this version can't read trigger ${tr.name} of table ${plain_name(o.name)}, so it doesn't change the table") }
+    }
+    if event == "MERGE" {
+        if !upserted { fail .Unsupported { what: "MERGE INTO on tables with triggers" } }
+        event = "INSERT"
+    }
+    let before_trgs: Vec<tabular.Trigger> = [tr.clone() for tr in o.table.triggers if tr.timing == "BEFORE" && trigger_matches(tr, event, updated_cols)]
+    let after_trgs: Vec<tabular.Trigger> = [tr.clone() for tr in o.table.triggers if tr.timing == "AFTER" && trigger_matches(tr, event, updated_cols)]
+    if before_trgs.len() + after_trgs.len() == 0 { return finish_done(j, change_rows_bare(j, s, mut lake, pool, Capture {}, .Some(o))?, pool)? }
+    if lake.trigger_depth >= MAX_TRIGGER_DEPTH { fail said("maximum trigger nesting depth ($MAX_TRIGGER_DEPTH) exceeded") }
+    let capture_old: bool = after_trgs.any(|tr: tabular.Trigger| -> bool { tr.old_table.len() > 0 || (tr.for_each == "ROW" && (event == "DELETE" || event == "UPDATE")) })
+    let capture_new: bool = after_trgs.any(|tr: tabular.Trigger| -> bool { tr.new_table.len() > 0 || (tr.for_each == "ROW" && (event == "INSERT" || event == "UPDATE")) })
+    let table_snap: tabular.Table = o.table.clone()
+    let inside: bool = lake.in_turn()
+    let home: str = lake.trigger_home.clone()
+    defer { lake.trigger_home = move home }
+    lake.trigger_home = lake.source_of(name)
+    if !inside {
+        lake.begin(false)?
+        lake.mark_triggers()
+    }
+    let ran: Result<Done, Error> = try {
+        for tr in before_trgs { fire_trigger(j, tr, [], mut lake, pool)? }
+        let d: Done = change_rows_bare(j, s, mut lake, pool, Capture { old: capture_old, new: capture_new })?
+        if after_trgs.len() > 0 {
+            fire_after_triggers(j, after_trgs, table_snap, d.old_sheet, d.new_sheet, mut lake, pool) catch { e => {
+                for a in mut d.rows { a.close() }
+                fail e
+            } }
+        }
+        move d
+    }
+    match move ran {
+        .Ok(d) => {
+            if !inside { lake.end(true, pool)? }
+            finish_done(j, move d, pool)?
+        }
+        .Err(e) => {
+            if !inside { lake.end(false, pool)? }
+            fail e
+        }
+    }
+}
+
+priv fn finish_done(j: Job, move d: Done, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if d.rows.len() == 0 { return counted(j, d.count, pool)? }
+    d.rows.pop() catch { _ => fail said("there is no answer") }
+}
+
+/// Fails if a trigger could not tell what an INSERT with ON CONFLICT did.
+priv fn check_conflict_triggers(triggers: Vec<tabular.Trigger>, act: sql.ConflictAct) fails { Error } {
+    if act is .Nothing { return }
+    for tr in triggers {
+        if tr.event != "INSERT" { fail .Unsupported { what: "ON CONFLICT DO UPDATE and INSERT OR REPLACE on tables with UPDATE or DELETE triggers" } }
+        if tr.for_each == "ROW" || tr.new_table.len() > 0 { fail .Unsupported { what: "ON CONFLICT DO UPDATE and INSERT OR REPLACE on tables with triggers that read the new rows" } }
+    }
+}
+
+priv fn dml_event(s: sql.Statement) -> (Vec<str>, str, Vec<str>) fails { Error } {
+    match s {
+        .Insert { name, .. } => (name.clone(), "INSERT", []),
+        .Update { name, sets, .. } => (name.clone(), "UPDATE", [a.column.clone() for a in sets]),
+        .Delete { name, .. } => (name.clone(), "DELETE", []),
+        .Merge { merge } => (merge.name.clone(), "MERGE", []),
+        _ => fail .Unsupported { what: "this statement" },
+    }
+}
+
+priv fn trigger_matches(tr: tabular.Trigger, event: str, updated_cols: Vec<str>) -> bool {
+    if tr.event != event { return false }
+    if event != "UPDATE" || tr.columns.len() == 0 { return true }
+    tr.columns.any(|c: str| -> bool { updated_cols.any(|u: str| -> bool { same_name(c, u) }) })
+}
+
+// ---- Firing triggers ----
+
+/// Runs the AFTER triggers `trgs`, those for each row once with all changed rows.
+priv fn fire_after_triggers(j: Job, trgs: Vec<tabular.Trigger>, table: tabular.Table, old_sheet: Option<Sheet>, new_sheet: Option<Sheet>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    for tr in trgs {
+        let trans: Vec<(str, TableInfo)> = []
+        if tr.for_each == "ROW" {
+            let .Some(s) = (if tr.event == "DELETE" { old_sheet } else { new_sheet }) else { continue }
+            if s.n == 0 { continue }
+            trans.push((CHANGED_ROWS.clone(), transition_table(CHANGED_ROWS, table, s.clone())))
+        }
+        if tr.old_table.len() > 0 && old_sheet is .Some(s) { trans.push((tr.old_table.clone(), transition_table(tr.old_table, table, s.clone()))) }
+        if tr.new_table.len() > 0 && new_sheet is .Some(s) { trans.push((tr.new_table.clone(), transition_table(tr.new_table, table, s.clone()))) }
+        fire_trigger(j, tr, move trans, mut lake, pool)?
+    }
+}
+
+/// `s` once for every row of [[CHANGED_ROWS]], which it calls `row`. One statement does it for all of them, as in DuckDB, so that a
+/// thousand rows don't make a thousand files.
+priv fn for_changed(s: sql.Statement, row: str, mut lake: Lake, pool: objstore.Pool) -> sql.Statement needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let rows = sql.TableRef.Table { path: [CHANGED_ROWS.clone()], alias: row.clone(), columns: [], at: 0 }
+    match s {
+        .Change { with, of, .. } => match of {
+            .Insert { name, columns, by_name, query, alias, conflict } if query.len() > 0 => {
+                // The queries of WITH may name the row too.
+                let q: sql.Query = query[0].clone()
+                let all: Vec<sql.Cte> = with.clone()
+                all.append_cloned(q.with)
+                q.with = move all
+                for_changed(.Insert { name: name.clone(), columns: columns.clone(), by_name: by_name, query: [move q], alias: alias.clone(), conflict: conflict.clone() }, row, mut lake, pool)?
+            }
+            _ => if with.len() == 0 { for_changed(of, row, mut lake, pool)? } else { fail .Unsupported { what: "WITH before a DELETE in FOR EACH ROW triggers" } },
+        },
+        .Insert { name, columns, by_name, query, alias, conflict } => {
+            if conflict.len() > 0 { fail .Unsupported { what: "ON CONFLICT in FOR EACH ROW triggers" } }
+            if query.len() == 0 { fail .Unsupported { what: "DEFAULT VALUES in FOR EACH ROW triggers" } }
+            if query[0].body is .Values { rows: given } && given.any(|r: Vec<sql.Expr>| -> bool { r.any(|e: sql.Expr| -> bool { is_default(e) }) }) {
+                fail .Unsupported { what: "DEFAULT among the values in FOR EACH ROW triggers: leave the column out" }
+            }
+            let made: sql.Expr = .Star { table: MADE_ROWS.clone(), drop: [], swap: [], rename: [] }
+            let q: sql.Query = sql.select_from([sql.SelectItem { expr: move made, alias: "", text: "*" }], [move rows, derived(query[0], MADE_ROWS)], [])
+            .Insert { name: name.clone(), columns: columns.clone(), by_name: by_name, query: [move q], alias: alias.clone(), conflict: [] }
+        }
+        .Delete { name, alias, using, filter } => {
+            let every: Vec<sql.TableRef> = using.clone()
+            every.push(move rows)
+            // A column without a table is one of the table that loses rows, not of the changed row.
+            let own: sql.Swap = own_names(columns_in(open_spelled(name, mut lake, pool)?), called(name, alias), [], filter)
+            .Delete { name: name.clone(), alias: alias.clone(), using: move every, filter: [own.over(e) for e in filter] }
+        }
+        _ => fail .Unsupported { what: "UPDATE and MERGE in FOR EACH ROW triggers: use FOR EACH STATEMENT with REFERENCING" },
+    }
+}
+
+/// Table `name`, also if it is only there in another case or by another name of its schema, which `lake` then knows.
+priv fn open_spelled(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> ledger.Open needs { std.sys.Fs, objstore.Host } fails { Error } {
+    open_rows(name, mut lake, pool) catch { e => {
+        if !says_missing(e) || !lake.look_up([name.clone()], pool) { fail e }
+        open_rows(name, mut lake, pool)?
+    } }
+}
+
+/// Runs the statement of `tr`, which sees `trans`.
+priv fn fire_trigger(j: Job, tr: tabular.Trigger, move trans: Vec<(str, TableInfo)>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let each: Option<str> = if tr.for_each != "ROW" { .None } else if tr.event == "DELETE" { .Some("old") } else { .Some("new") }
+    let home: str = lake.trigger_home.clone()
+    in_trigger(j, tr.name, tr.action_sql, each, home, move trans, false, mut lake, pool)?
+}
+
+/// Runs `text`, the statement of trigger `name`, or only looks if it could with `dry`. It sees `trans`, and `each` is what it calls the
+/// changed row if it is for each one. Whoever may change the properties of a table chose it, and not who runs the statement that
+/// fires it. So it changes rows, reads tables of the same database, `home`, and no files.
+priv fn in_trigger(j: Job, name: str, text: str, each: Option<str>, home: str, move trans: Vec<(str, TableInfo)>, dry: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    if !sql.changes_rows(s) || wanted > 0 { fail said("trigger $name has to run one INSERT, UPDATE, DELETE or MERGE without parameters") }
+    let before: Vec<(str, TableInfo)> = std.mem.replace<Vec<(str, TableInfo)>>(mut lake.transitions, move trans)
+    let open: bool = lake.lockdown.external_access
+    let was: str = std.mem.replace<str>(mut lake.trigger_home, home.clone())
+    lake.trigger_depth += 1
+    lake.lockdown.external_access = false
+    defer {
+        lake.trigger_depth -= 1
+        lake.lockdown.external_access = open
+        lake.trigger_home = move was
+        lake.transitions = move before
+    }
+    let filled: sql.Statement = lake.fill_in(s, text, [], j.limits)?
+    if each is .Some(row) { filled = for_changed(filled, row, mut lake, pool)? }
+    if !dry {
+        let a: Answer = run_parsed(filled, text, [], mut lake, pool, j.limits)?
+        a.close()
+        return
+    }
+    if name_changed(filled) is .Some(target) { let _ = open_spelled(target, mut lake, pool)? }
+    let k = Job { text: text.clone(), known: [], limits: j.limits.clone(), zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone() }
+    match filled {
+        .Change { with, returning, of } => {
+            k.with = with.clone()
+            k.returning = returning.clone()
+            let _ = prepare_change(k, of, mut lake, pool)?
+        }
+        _ => { let _ = prepare_change(k, filled, mut lake, pool)? }
+    }
+}
+
+/// Which database table `name` is in.
+fn Lake.source_of(l: Lake, name: Vec<str>) -> str {
+    if l.is_temp_place(name) || l.temp_table(name) is .Some(_) || l.temp_view(name) is .Some(_) || l.is_step_table(name) { return "temp" }
+    if is_place(name) { return "place ${name[0]}" }
+    if l.mounted(name) is .Some((k, _)) { return "mount $k" }
+    if in_catalog(name, l) { return "catalog ${l.rest[0].whole_name(full_name(name, l))[0]}" }
+    if l.in_folder(l.placed(name)) is .Some(k) { return "folder ${l.folders[k].dir}" }
+    "folder ${l.root}"
+}
+
+/// Fails if a trigger runs and table `name` is neither in the database of the trigger's table nor temporary.
+priv fn check_trigger_source(name: Vec<str>, l: Lake) fails { Error } {
+    // Only the session itself can have given a temporary table its trigger.
+    if l.trigger_depth == 0 || l.trigger_home == "temp" { return }
+    let from: str = l.source_of(name)
+    if from != "temp" && from != l.trigger_home { fail said("a trigger can't use ${std.text.join(name, ".")}, which is in another database than its table") }
+}
+
+// ---- Transition table construction & lookup ----
+
+/// Builds an in-memory `Sheet` from columns `base..base + count` of `a`, optionally picking `rows`.
+priv fn sheet_from_answer(a: Answer, base: u64, count: u64, rows: Option<Vec<u32>>) -> Sheet {
+    let n: u64 = if rows is .Some(rs) { rs.len() } else { a.rows() }
+    let cols: Vec<exec.Col> = []
+    let words: Vec<parquet.StrTable> = []
+    for i in 0..count {
+        let src: view exec.Col = a.column(base + i)
+        let w: parquet.StrTable = parquet.StrTable.new()
+        if src.typ.is_bytes() { w = a.words(base + i).to_owned() }
+        let c: exec.Col = if rows is .Some(rs) { pick_col(src, rs) } else {
+            let owned: exec.Col = src.to_owned()
+            owned.dict = 0
+            move owned
+        }
+        cols.push(move c)
+        words.push(move w)
+    }
+    Sheet { n: n, shapes: [], cols: move cols, words: move words }
+}
+
+priv fn pick_col(x: view exec.Col, rows: Vec<u32>) -> exec.Col {
+    let y = exec.Col { typ: x.typ, vals: [x.vals[r.to_u64()] for r in rows], dict: 0 }
+    if x.high.len() > 0 { y.high = [x.high[r.to_u64()] for r in rows] }
+    if x.nulls {
+        y.nulls = true
+        y.valid = Vec.filled<u64>((rows.len() + 63) / 64, 0)
+        for i in 0..rows.len() { if x.has(rows[i].to_u64()) { y.valid[i >> 6] = y.valid[i >> 6] | (1u64 << (i & 63)) } }
+    }
+    y
+}
+
+/// Wraps `sheet` in a `TableInfo` carrying the table's stored columns, declared types, collations, and generated columns.
+priv fn transition_table(alias: str, table: tabular.Table, move sheet: Sheet) -> TableInfo {
+    let fields: Vec<tabular.Field> = [f.clone() for f in table.fields if !f.inside && f.typ != .Unknown]
+    let t = tabular.Table {
+        location: "",
+        version: table.version,
+        fields: move fields,
+        past: [],
+        specs: [],
+        snapshot: .None,
+        aliases: [],
+        collations: table.collations.clone(),
+        generated: table.generated.clone(),
+    }
+    TableInfo { path: [alias.clone()], table: move t, held: [move sheet] }
+}
+
+/// Resolves active transition table aliases from `todo` into `out` (shadowing base/temp tables).
+priv fn open_transitions(mut todo: Vec<Vec<str>>, lake: Lake, mut out: Vec<TableInfo>) {
+    if lake.transitions.len() == 0 { return }
+    let rest: Vec<Vec<str>> = []
+    for n in move std.mem.take(mut todo) {
+        let hit: Option<TableInfo> = .None
+        if n.len() == 1 {
+            for (alias, ti) in lake.transitions {
+                if same_name(alias, n[0]) {
+                    hit = .Some(TableInfo { path: n.clone(), ..ti.clone() })
+                    break
+                }
+            }
+        }
+        if hit is .Some(ti) { out.push(move ti) } else { rest.push(move n) }
+    }
+    todo = move rest
+}
+
+// ---- Catalog introspection: duckdb_triggers() ----
+
+priv fn trigger_rows(mut lake: Lake, pool: objstore.Pool) -> Listing needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (rels, names) = relation_list(mut lake, pool)?
+    let open_paths: Vec<Vec<str>> = []
+    let rel_idx: Vec<u64> = []
+    for i in 0..rels.len() {
+        if rels[i].kind == "VIEW" { continue }
+        if rels[i].kind == "LOCAL TEMPORARY" {
+            if lake.temp_table(names[i]) is .Some(k) {
+                open_paths.push([lake.kept.tables[k].1.clone()])
+                rel_idx.push(i)
+            }
+            continue
+        }
+        if lake.mounted(names[i]) is .Some(_) { continue }
+        open_paths.push(names[i].clone())
+        rel_idx.push(i)
+    }
+    let opened: Vec<TableInfo> = if open_paths.len() > 0 { open_tables(open_paths, mut lake, pool) ?? [] } else { [] }
+    let rows: Vec<Vec<sql.Expr>> = []
+    for k in 0..open_paths.len() {
+        let r: view Relation = rels[rel_idx[k]]
+        let found: Option<u64> = .None
+        for m in 0..opened.len() { if opened[m].path == open_paths[k] { found = .Some(m); break } }
+        let .Some(m) = found else { continue }
+        let space_path: str = if r.space.len() == 0 { "main" } else { r.space.clone() }
+        for tr in opened[m].table.triggers {
+            rows.push([
+                word(r.db),
+                word(shown_space(r.space)),
+                word(space_path),
+                word(r.name),
+                word(tr.name),
+                word(tr.timing),
+                word(tr.event),
+                word(std.text.join(tr.columns, "\u{1f}")),
+                word(tr.for_each),
+                .Bool(r.kind == "LOCAL TEMPORARY"),
+                word(trigger_text(tr, r.name)),
+            ])
+        }
+    }
+    Listing {
+        names: ["db", "sch", "path", "name", "trg", "timing", "event", "cols", "each", "temp", "ddl"],
+        types: [.Text, .Text, .Text, .Text, .Text, .Text, .Text, .Text, .Text, .Bool, .Text],
+        rows: move rows,
+    }
+}
