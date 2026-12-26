@@ -347,7 +347,7 @@ Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: a 
 
 A statement that reads more than four times what the cache holds fills at most an eighth of it. Each range would be evicted before the next run gets to it, so keeping them all costs memory and copies without a single hit.
 
-Decoded footers of local Parquet files are kept as well, up to about 128 MB, so later queries neither read nor parse them again. This is separate from the data cache and also on with `--cache-memory 0`. An entry holds for one version of a file, told by size, modification and change time, device and inode.
+Decoded footers of local Parquet files are kept as well, so later queries neither read nor parse them again. They take up to about 1/32 of `--memory`, within 128 to 512 MB, and one footer at most half of that: with 16 GB, a file of 16 columns and 32,000 row groups. This is separate from the data cache and also on with `--cache-memory 0`. An entry holds for one version of a file, told by size, modification and change time, device and inode.
 
 ### Local disk cache (`--disk-cache`)
 
