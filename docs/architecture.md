@@ -272,7 +272,8 @@ Every worker that issues requests owns a non-blocking event loop with its own so
 | Late binding | A request uses whichever connection is ready first, not the one dialed for it | [late.blood](../pkg/objstore/late.blood) |
 | Connection racing | TCP or TLS setup takes much longer than usual | [race.blood](../pkg/objstore/race.blood) |
 | Range fan-out | A long range is split over idle connections, in pieces of at least 512 KiB, unless the link is full or enough bytes are on their way | [fanout.blood](../pkg/objstore/fanout.blood) |
-| Connection lending | One loop has a backlog of small reads while others are idle | [borrow.blood](../pkg/objstore/borrow.blood) |
+| Connection lending | One loop has a backlog of small reads while others are idle. With more than 40 ms to a first byte, long reads too, unless the link is full or enough bytes are on their way | [borrow.blood](../pkg/objstore/borrow.blood) |
+| Shorter requests | Fewer units wait than there are unused connections: a unit's columns are cut to spread over them, down to 512 KiB or a quarter of what a connection brings in a round trip | [cuts.blood](../pkg/scan/cuts.blood) |
 
 ### Caches
 
