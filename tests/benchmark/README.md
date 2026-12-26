@@ -17,7 +17,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `large_results.py ENGINE MILLIONS..` | Time to the first batch, throughput and peak memory of large results read as Arrow streams from `iceblood serve`, a ClickHouse server or DuckDB in process, also by a slow client and one that hangs up |
 | `group_phases.py BIN CLICKHOUSE FILES` | Core-ms by phase (decode, probe, stage, merge) of ClickBench groupings in iceblood and ClickHouse, from `perf` call stacks |
 | `conditions.py SUITE LAKE` | Cold latency vs. DuckDB across table sources (Iceberg, Parquet) and metadata cache states |
-| `warm.py SUITE LAKE` | Repeated queries in one process vs. DuckDB with its metadata and data caches |
+| `warm.py SUITE LAKE` | Repeated queries in one process vs. DuckDB with its metadata and data caches. For both scripts, `SUITE` can be a folder of `.sql` files |
 | `cold_builds.py ROUNDS QUERIES NAME=BINARY... [duck]` | Cold-process TPC-DS latency, CPU time, requests and bytes of several builds, interleaved, and of DuckDB with warm metadata |
 | `hangs.py ICEBLOOD LAKE..` | Runs all TPC queries repeatedly with a time limit; reports runs that don't end, fail or change their result |
 | `duckdb_versions.py SUITE LAKE_DIR NAME=PYTHON..` | Latency of several DuckDB versions over local Parquet files, without httpfs |
