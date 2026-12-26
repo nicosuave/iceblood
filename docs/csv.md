@@ -76,7 +76,7 @@ COPY sales.orders TO 'gs://bucket/orders' (FORMAT json, PARTITION_BY (year), OVE
 COPY sales.orders FROM 'orders.csv' (HEADER);
 ```
 
-The format comes from the `format` option or the file name: `.json`, `.jsonl`, and `.ndjson` are JSON, `.parquet` is Parquet, and everything else is CSV. A trailing `.gz` or `.zst` compresses the file. `FORMAT blob` writes the bytes of a single `BLOB` column, one value after the other. Options can also be written without parentheses, as in Postgres: `COPY t FROM 'x.csv' CSV HEADER DELIMITER '|' NULL AS 'NA'`.
+The format comes from the `format` option or the file name: `.json`, `.jsonl`, and `.ndjson` are JSON, `.geojson` is GeoJSON (`FeatureCollection`), `.geojsonl` is GeoJSONL (newline-delimited `Feature`s), `.parquet` is Parquet, and everything else is CSV. A trailing `.gz` or `.zst` compresses the file. `FORMAT blob` writes the bytes of a single `BLOB` column, one value after the other. Options can also be written without parentheses, as in Postgres: `COPY t FROM 'x.csv' CSV HEADER DELIMITER '|' NULL AS 'NA'`.
 
 | Option | Format | Description |
 |---|---|---|
@@ -86,11 +86,12 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 | `force_quote` | CSV | Columns that are always quoted, or `*` |
 | `new_line`, `prefix`, `suffix` | CSV | Line ending, and text before and after the rows |
 | `array` | JSON | Write one JSON array instead of one object per line |
-| `dateformat`, `timestampformat` | Both | `strftime` format strings |
-| `compression` | Both | `auto` (by file name), `none`, `gzip`, or `zstd` |
-| `partition_by`, `order_by`, `file_size_bytes`, `per_thread_output`, `overwrite`, `append`, `filename_pattern`, `return_files`, … | Both | Same semantics as [Parquet](parquet.md#copy--to-options) |
+| `geometry_column`, `id_column` | GeoJSON | Geometry column (default: first `GEOMETRY`/`GEOGRAPHY` column) and top-level Feature `"id"` column |
+| `dateformat`, `timestampformat` | All | `strftime` format strings |
+| `compression` | All | `auto` (by file name), `none`, `gzip`, or `zstd` |
+| `partition_by`, `order_by`, `file_size_bytes`, `per_thread_output`, `overwrite`, `append`, `filename_pattern`, `return_files`, … | All | Same semantics as [Parquet](parquet.md#copy--to-options) |
 
-**`COPY ... FROM`** loads CSV files by column position and JSON files by key, using the table's column types instead of inferred ones. It takes the options of `read_csv` and `read_json`, except those that rename, retype, or add columns. For those, use `INSERT INTO ... SELECT ... FROM read_csv(...)`.
+**`COPY ... FROM`** loads CSV files by column position and JSON / GeoJSON files by key, using the table's column types instead of inferred ones. It takes the options of `read_csv`, `read_json`, and `read_geojson`, except those that rename, retype, or add columns. For those, use `INSERT INTO ... SELECT ... FROM read_csv(...)`.
 
 ## Exporting a database (`EXPORT DATABASE`)
 
