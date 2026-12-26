@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """TPC-H and TPC-DS under low memory limits, beside DuckDB with the same limit: failures, peak memory and time.
 
-usage: limits.py ICEBLOOD OUT.jsonl [--tpch LAKE] [--tpcds LAKE] [--h2o DIR] [--memory MB..] [--only h1 ds23..] [--report]
+usage: limits.py ICEBLOOD OUT.jsonl [--tpch LAKE] [--tpcds LAKE] [--h2o DIR] [--clickbench QUERIES HITS] [--memory MB..] [--only h1 ds23 cb33..] [--report]
 
 LAKE is a folder of Iceberg tables from sql-compare/tpch_sf10_mk.py or tpcds_sf10_mk.py. DuckDB reads the same data files through
 read_parquet. DIR has files of benchmark/more_suites_make.py: db-benchmark's groupings (g1 ..) and joins (j1 ..), each below an aggregate over every
-column of its result. Every query runs in a process of its own with 4 threads and once unmeasured before, to fill the system's file cache.
+column of its result. QUERIES is ClickBench's duckdb-parquet/queries.sql and HITS a folder of its hits_N.parquet; as many rows tie there, only the
+number of rows is compared below a LIMIT. Every query runs in a process of its own with 4 threads and once unmeasured before, to fill the system's file cache.
 iceblood's time is that of its process, DuckDB's that of the query alone. Peaks are private memory (RssAnon), less what DuckDB's Python
 process held before the query. Results are appended to OUT, and a run goes on where the last one ended. Linux only."""
 import argparse,glob,hashlib,json,math,os,re,shutil,subprocess,sys,tempfile,time
-ap=argparse.ArgumentParser(); ap.add_argument('bin'); ap.add_argument('out'); ap.add_argument('--tpch'); ap.add_argument('--tpcds'); ap.add_argument('--h2o'); ap.add_argument('--memory',type=int,nargs='*',default=[1000,2000]); ap.add_argument('--only',nargs='*',default=[]); ap.add_argument('--report',action='store_true'); ap.add_argument('--timeout',type=int,default=180); a=ap.parse_args()
+ap=argparse.ArgumentParser(); ap.add_argument('bin'); ap.add_argument('out'); ap.add_argument('--tpch'); ap.add_argument('--tpcds'); ap.add_argument('--h2o'); ap.add_argument('--clickbench',nargs=2,metavar=('QUERIES','HITS')); ap.add_argument('--memory',type=int,nargs='*',default=[1000,2000]); ap.add_argument('--only',nargs='*',default=[]); ap.add_argument('--report',action='store_true'); ap.add_argument('--timeout',type=int,default=180); a=ap.parse_args()
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','sql-compare'))
 CHILD='''
 import sys,time,json,duckdb,os
@@ -54,6 +55,11 @@ def h2o(c,place):
             cols=c.execute(f'describe {w} {q}').fetchall()
             out.append((f'{kind[0].lower()}{n[1:]}',empty,f"{w} select count(*), "+', '.join(f'max("{x}")' if t=='VARCHAR' else f'sum("{x}")' for x,t,*_ in cols)+f' from ({q}) ans'))
     return out
+def clickbench(queries,hits,place):
+    empty=f'{place}/none'; os.makedirs(empty,exist_ok=True)
+    t=f"(select * replace (make_date(EventDate) as EventDate) from read_parquet('{os.path.abspath(hits)}/hits_*.parquet', binary_as_string=true)) hits"
+    lines=[x.strip().rstrip(';') for x in open(queries) if x.strip()]
+    return [(f'cb{n}',empty,re.sub(r'\bFROM hits\b',lambda _: 'FROM '+t,q).replace('toDateTime(','to_timestamp(')) for n,q in enumerate(lines)]
 def key(rows):
     """Rows in any order, numbers to nine digits."""
     import csv
@@ -78,12 +84,13 @@ if not a.report:
     for kind,lake in [('h',a.tpch),('ds',a.tpcds)]:
         if lake: Q+=[(f'{kind}{n}',lake,q.strip().rstrip(';')) for n,q in c.execute('select query_nr,query from '+('tpch' if kind=='h' else 'tpcds')+'_queries() order by 1').fetchall()]
     if a.h2o: Q+=h2o(c,a.h2o)
+    if a.clickbench: Q+=clickbench(*a.clickbench,os.path.dirname(os.path.abspath(a.out)))
     for q,lake,sql in Q:
         todo=[m for m in a.memory if (q,m) not in done]
         if not todo or (a.only and q not in a.only): continue
         tmp=tempfile.mkdtemp(prefix='iceblood-limits-',dir=os.path.dirname(os.path.abspath(a.out))); warm=ours(lake,sql,0,tmp); free=duck(lake,sql,0,tmp)
         for m in todo:
-            x,y=ours(lake,sql,m,tmp),duck(lake,sql,m,tmp); k=key(x.pop('rows')); right=bool(x['error']) or near(k,key(free['rows']))
+            x,y=ours(lake,sql,m,tmp),duck(lake,sql,m,tmp); k=key(x.pop('rows')); f=key(free['rows']); right=bool(x['error']) or near(k,f) or q.startswith('cb') and ' LIMIT ' in sql and len(k)==len(f)
             y.pop('rows'); r={'q':q,'memory':m,'same':right,'ours':x,'duck':y,'free':[warm['s'],warm['peak'],free['s'],free['peak']]}
             with open(a.out,'a') as f: f.write(json.dumps(r)+'\n')
             print(q,m,'' if right else 'ANOTHER ANSWER',f"{x['s']:.2f} s {x['peak']:.0f} MB {x['error']} | DuckDB {y['s']:.2f} s {y['peak']:.0f} MB {y['error'][:80]}",flush=True)
