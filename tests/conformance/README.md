@@ -15,6 +15,7 @@ python3 tests/conformance/writes.py ./iceblood
 python3 tests/conformance/foreign.py ./iceblood
 python3 tests/conformance/mixed.py ./iceblood 1 40
 python3 tests/conformance/declared.py ./iceblood
+python3 tests/conformance/evolved.py ./iceblood
 ```
 
 | Script | What it checks |
@@ -30,8 +31,9 @@ python3 tests/conformance/declared.py ./iceblood
 | `foreign.py` | 67 tables that Spark, Trino, PyIceberg and Flink write, in Parquet, ORC and Avro, read by iceblood, then changed by it and read by all |
 | `mixed.py` | 16 tables that iceblood, Spark, Trino, PyIceberg and Flink change in random turns: `INSERT`, `DELETE`, `UPDATE`, `MERGE`, transactions, columns, defaults, partitions, compaction, expiry, rollback, branches and upgrades. All read the table after each step, and iceblood and Spark read old snapshots again. A seed, a number of steps and names pick a run |
 | `declared.py` | Tables with columns of types that Iceberg lacks (`INTERVAL`, `HUGEINT`, `ENUM`, `UNION`, ..), changed by Spark, Trino, PyIceberg and Flink. iceblood reads the declared values and the others the stored ones after each step, `ALTER COLUMN TYPE` turns columns into these types and back between their changes, values that aren't of the type are errors, and members of a union that another engine drops, adds or moves never pass for others |
+| `evolved.py` | Changes of the schema that rows, defaults or old partition specs depend on, in 2 minutes: columns widened that an old spec has, defaults widened with their column, fields with defaults in structs, also in lists and maps. After each step the readers of `writes.py` read the table |
 
-`writes.py`, `foreign.py`, `mixed.py` and `declared.py` use Iceberg's REST catalog (`../spark/lab.py`), and DuckDB holds the expected rows. Without more arguments they run in up to four processes with 5 GB of memory each and take an hour or more;
+`writes.py`, `foreign.py`, `mixed.py`, `declared.py` and `evolved.py` use Iceberg's REST catalog (`../spark/lab.py`), and DuckDB holds the expected rows. Without more arguments they run in up to four processes with 5 GB of memory each and take an hour or more;
 names or parts of them pick tables (`foreign.py ./iceblood flink_plain`). They fetch Spark, Trino and Flink once and need `pip install duckdb pyarrow pyiceberg fastavro backports.zstd pyspark`.
 `history.py` checks each metadata file against the one before: ids that aren't used twice, promotions, defaults, sequence numbers, row ids and logs. `spec.py` checks metadata, manifest lists, manifests, Avro and Parquet field ids, bounds, counts, partition values, deletion vectors and row ids of a table, each under the name of the requirement. [SPEC.md](SPEC.md) lists the requirements of the specification, the test of each, and those without one.
 What a reader can't do (`can't`) is counted apart from what it gets right. `data.py` has the columns, rows, filters and orders, `tables.py` a table and its twin, `trino.py` and `flink.py` start those.

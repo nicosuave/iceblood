@@ -149,7 +149,8 @@ def table(seed):
             d = r.choice(others); a, b = c.name, d.name; both(f'alter table {t} rename column "{a}" to tmp'); both(f'alter table {t} rename column "{b}" to "{a}"'); both(f'alter table {t} rename column tmp to "{b}"'); c.name, d.name = b, a
         elif do == 'field' and c.form == 'struct' and '.' not in c.name:
             k = r.choice(c.kids); n = r.choice(['n1', 'n2', 'a', 'b', 'c'])
-            if '.' not in k.name and n not in [x.name for x in c.kids] + (list(names.values()) if how == 'mapping' else []):
+            # ALTER TABLE refuses a path that is another column's name too.
+            if '.' not in k.name and f'{c.name}.{k.name}' not in [x.name for x in cols] and n not in [x.name for x in c.kids] + (list(names.values()) if how == 'mapping' else []):
                 both_q = f'alter table {t} rename column {c.name}.{k.name} to {n}'; both(both_q); k.name = n
         elif do == 'drop' and len(cols) > 2: both(f'alter table {t} drop column "{c.name}"'); cols.remove(c)
         elif do == 'add' and free: d = Node(r, r.choice(free)); both(f'alter table {t} add column "{d.name}" {d.sql()}'); cols.append(d)
