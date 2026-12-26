@@ -378,6 +378,13 @@ def check_orphans():
         assert ends(int(out.stdout)), end
 
 
+def check_log():
+    """Lines of a log to standard output don't get between the frames of an answer."""
+    code = f"import sys; sys.path[:0] = {sys.path!r}; import iceblood; c = iceblood.connect(init=False); c.sql(\"CALL enable_logging(storage='stdout')\"); print([c.sql(f'SELECT {{i}}').fetchall()[0][0] for i in range(3)])"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert out.stdout == "[0, 1, 2]\n" and "SELECT 1" in out.stderr, out
+
+
 def check_dbapi():
     assert (iceblood.apilevel, iceblood.paramstyle) == ("2.0", "qmark")
     with connect() as c, c.cursor() as cur:

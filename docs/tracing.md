@@ -108,7 +108,7 @@ CALL disable_logging();
 | `FROM duckdb_logs_parsed('HTTP')` | Entries of one type, with the message's fields as columns |
 | `parse_duckdb_log_message('HTTP', message)` | A message as a struct |
 
-- **Storage**: `memory` (the default) keeps the last 65,536 entries or 64 MB, and drops the older half beyond either. `stdout` prints CSV lines. `file` appends to a `.csv` file, or to `duckdb_log_contexts.csv` and `duckdb_log_entries.csv` in a directory. If the log can't be written, the next statement fails before it does anything.
+- **Storage**: `memory` (the default) keeps the last 65,536 entries or 64 MB, and drops the older half beyond either. `stdout` prints CSV lines, on standard error in `iceblood pipe`, which the Python and Node packages use. `file` appends to a `.csv` file, or to `duckdb_log_contexts.csv` and `duckdb_log_entries.csv` in a directory. If the log can't be written, the next statement fails before it does anything.
 - **Settings**: `logging_mode` is `LEVEL_ONLY`, `ENABLE_SELECTED` (only `enabled_log_types`) or `DISABLE_SELECTED` (all but `disabled_log_types`).
 - **Servers don't log**: clients of `iceblood serve` share sessions, so a log would show one client's statements to the others. Settings in `init.sql` have no effect there. Its queries have traces and [profiles](server.md) instead.
 
