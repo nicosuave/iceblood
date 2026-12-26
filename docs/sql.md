@@ -10,8 +10,8 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 |---|---|
 | [Queries](queries.md) | `SELECT`, `FROM`, `WITH`, `VALUES`, `TABLE`, `PIVOT`, `UNPIVOT` |
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
-| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] SEQUENCE`, `DROP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP VIEW` |
-| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
+| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] SEQUENCE`, `DROP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP [SECURE] VIEW` |
+| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version`, `PRAGMA enable_profiling`, `PRAGMA disable_profiling` |
@@ -55,6 +55,7 @@ EXECUTE recent(region := 'eu');
 - **Transactions**: `ROLLBACK` reverts changes to temporary tables, temporary views, macros, types, and sequences, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
 - **Temporary views** can use macros, variables, and temporary tables, whose values are read each time that the view is.
 - **Views** can't use macros, types, sequences, variables, or temporary tables, since other sessions and engines read them.
+- **Secure views** (`CREATE [OR REPLACE] [TEMP] SECURE VIEW`) act as a security barrier: outer predicates, expressions, and join keys are not pushed below the view's query, underlying column statistics do not cross the barrier, and `EXPLAIN` / `EXPLAIN ANALYZE` show a single `Secure View` node hiding the view's internal plan. Persistent secure views store `iceblood.secure = 'true'` in Iceberg view metadata properties.
 
 | Option | Default | Description |
 |---|---|---|
@@ -64,6 +65,7 @@ EXECUTE recent(region := 'eu');
 | `default_order` | `ASC` | `ASC` or `DESC`, for `ORDER BY` keys that name no direction |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `immediate_transaction_mode` | `false` | With `true`, `BEGIN` fixes the snapshots of all tables in the current schema. Otherwise a transaction fixes each table's when it first reads it |
+| `preserve_insertion_order` | `true` | Whether `INSERT ... SELECT`, `CREATE TABLE AS`, and `COPY` to one Parquet file without `ORDER BY` [keep the order of their source](tables.md#order-of-rows). `false` writes row groups in the order in which threads finish them |
 | `max_execution_time` | `0` | Milliseconds after which a statement is stopped with an error, including the time to plan it. `0` is no limit. A commit that has been sent is not stopped |
 | `pivot_limit` | `100000` | A `PIVOT` has to make fewer columns than this |
 | `default_collation` | | The [collation](queries.md#text-time-zones-and-collations) of text that has none of its own: `NOCASE`, `NOACCENT`, `NFC`, or several with dots between |

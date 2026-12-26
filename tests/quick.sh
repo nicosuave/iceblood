@@ -17,6 +17,7 @@ sql-compare/fuzz.py 1 600
 security/places.py
 security/lockdown.py
 logic/suite.py
+sql-compare/layouts.py 1 6
 shell/check.py
 logic/selftest.py
 notebook/check.py

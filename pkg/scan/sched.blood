@@ -168,6 +168,8 @@ priv struct State {
     priv error: Option<ScanError>,
     /// How many workers the scan has.
     priv workers: u64 = 1,
+    /// With [[ScanSpec.emit_ordered]], which row groups are done.
+    priv settled: Settled = Settled.new(0),
 }
 
 priv struct Waiting {
@@ -359,6 +361,7 @@ priv fn start_state(plan: Plan) -> State fails { ScanError } {
     State {
         next_file: 0, next_ahead: 0, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, firsts: [], bar_text: [], words: [], barred: 0, ready: [], landed: [], put_off: [], waiting: [], in_flight: 0, footers: 0,
         open: if empty { 0 } else { plan.files.len() + plan.ahead.len() }, memory: 0, warm: plan.src.all(|x: Source| -> bool { x.local }), error: .None, workers: plan.opt.workers,
+        settled: Settled.new(if spec.emit_ordered { plan.files.len() } else { 0 }),
     }
 }
 
@@ -495,6 +498,7 @@ priv fn work<C, S: Sink<C>>(
 ) needs { std.sys.Fs, objstore.Host } {
     let watch = objstore.Watch.new()
     let over: Vec<bool> = [false for _ in plans]
+    for w in mut ws { w.me = k + 1 }
     defer rouse(mut net, pool.crew)
     loop {
         if pool.stopped() { return give_up_all(locks, .Cancelled) }
@@ -516,6 +520,7 @@ priv fn work<C, S: Sink<C>>(
             let from: u64 = std.perf.now_ns()
             match step(mut ws[i], shared, mut io, mut net, locks[i], plans[i], pool, memory_for(locks, plans, i, io.pool_bps)) {
                 .Ran => {
+                    if plans[i].spec.emit_ordered { tell_settled(mut ws[i], shared, locks[i]) }
                     ws[i].stats.jobs_ns += std.perf.now_ns() - from
                     if ws[i].sink.waits(shared) { pool.crew.wake() }
                     ran = true
@@ -525,6 +530,10 @@ priv fn work<C, S: Sink<C>>(
                     // The other workers may wait for what this one has requested for other scans.
                     if locks[i].with(|mut s: State| -> Option<ScanError> { s.error.clone() }) is .Some(e) { return give_up_all(locks, e) }
                     over[i] = true
+                    if plans[i].spec.emit_ordered {
+                        end_stretch(mut ws[i], shared)
+                        tell_settled(mut ws[i], shared, locks[i])
+                    }
                 }
                 .Idle => {
                     // A scan that may stop early, for a LIMIT, can make reading the next ones needless. One with an order can't stop
@@ -570,6 +579,16 @@ priv fn work<C, S: Sink<C>>(
             ws[0].stats.idle_ns += std.perf.now_ns() - from
         }
     }
+}
+
+/// Notes the row groups of which the sink has let go, and tells it up to where all are done.
+priv fn tell_settled<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>) {
+    let freed: Vec<u64> = std.mem.take(mut w.freed)
+    if lock.with(|mut s: State| -> Option<(u64, bool)> {
+        for r in freed { s.settled.done(r) }
+        let ends: bool = s.open <= s.workers
+        if s.settled.news() is .Some(rank) { .Some((rank, ends)) } else { .None }
+    }) is .Some((rank, ends)) { w.sink.settled(shared, rank, ends) }
 }
 
 /// The places that the rows of scan `p` can have, by its filters on the ordered column.
@@ -634,12 +653,15 @@ priv fn step<C, S: Sink<C>>(
     let share: bool = net.coming < (if net.asked < net.slots * 2 { budget } else { plan.opt.memory }) / pool.callers()
     // Whoever has requests in flight leaves decoding to workers that sleep, and goes on receiving.
     let leave: bool = !net.helper && io.is_busy() && pool.crew.has_sleepers()
-    let (job, more): (Job, bool) = lock.with(|mut s: State| -> (Job, bool) {
+    let turn: Turn = turn_of(w)
+    let (job, more, now): (Job, bool, Following) = lock.with(|mut s: State| -> (Job, bool, Following) {
         // With a unit ready for each worker, decoding is what takes the time, and more data would only take memory.
         let within: u64 = if s.landed.len() < pool.workers() { memory } else { std.u64.saturating_sub(memory, budget - plan.opt.memory) }
-        let j: Job = next_job(mut s, plan, within, share, bar, w.bar_text, w.shut, start, net.helper, leave)
-        (move j, s.landed.len() > 0 || (s.warm && s.ready.len() > 0))
+        let j: Job = next_job(mut s, plan, within, share, bar, w.bar_text, w.shut, start, net.helper, leave, turn)
+        let now: Following = if plan.spec.emit_ordered { following(s, j, turn, plan) } else { Following {} }
+        (move j, s.landed.len() > 0 || (s.warm && s.ready.len() > 0), now)
     })
+    w.now = now
     if !(job is .Done | .Wait) { rouse(mut net, pool.crew) }
     if more { pool.crew.wake() }
     match move job {
@@ -684,29 +706,30 @@ priv fn step<C, S: Sink<C>>(
         }
         .Unit(next) => {
             let whole: Unit = move next
+            let rank: u64 = whole.seq_rank
             if bar is .Some(b) && plan.spec.order is .Some(o) && !within_bar(mut whole, o, b, w.bar_text, w.shut) {
                 w.stats.past_bar += 1
-                close_unit(lock, pool, 0, 0)
+                close_unit(lock, pool, closing(mut w, rank), 0, 0)
                 return .Ran
             }
             if bar is .Some(b) && plan.spec.in_order {
                 cut_line(mut whole, b, 0)
                 if b < whole.first || whole.avro is .None && !any_live(whole.live, 0, whole.rows) {
                     w.stats.past_bar += 1
-                    close_unit(lock, pool, 0, 0)
+                    close_unit(lock, pool, closing(mut w, rank), 0, 0)
                     return .Ran
                 }
             }
             let piece: Option<Unit> = if start == std.u64.MAX { .Some(move whole) } else if full_speed(plan, whole, bar) { .Some(move whole) } else { first_piece(lock, pool, move whole, plan.spec.order) }
             let .Some(u) = move piece else {
-                close_unit(lock, pool, 0, 0)
+                close_unit(lock, pool, closing(mut w, rank), 0, 0)
                 return .Ran
             }
             let from: view Source = plan.src[u.file]
             try {
                 if plan.files[u.file].format == .Positions {
                     if u.avro is .Some(p) { run_positions(mut w, shared, plan, u.file, p)? }
-                    close_unit(lock, pool, 0, 0)
+                    close_unit(lock, pool, closing(mut w, rank), 0, 0)
                 } else if from.local {
                     run_local(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
                 } else {
@@ -739,7 +762,7 @@ priv fn due(mut s: State, now: u64) -> Option<Waiting> {
 /// `memory` is the scan's budget now, and `share` whether this worker may ask for more bytes. `sched_model_tests.blood`
 /// checks that workers that go by this never wait for each other forever. A `helper` starts only what needs no request,
 /// and with `leave` this worker leaves it what only has to be decoded.
-priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option<i64>, text: [u8], shut: bool, start: u64, helper: bool, leave: bool) -> Job {
+priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option<i64>, text: [u8], shut: bool, start: u64, helper: bool, leave: bool, turn: Turn = Turn {}) -> Job {
     if bar is .Some(b) && plan.spec.order is .Some(o) {
         // Files go in order, so past the first one that is out, all are.
         while s.next_file < plan.files.len() && (plan.files[s.next_file].best > b || (plan.files[s.next_file].best == b && o.past(plan.files[s.next_file].best_text, text, shut))) {
@@ -769,6 +792,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     // Only callers can request. While one decodes, a unit that could be on its way would wait, and nobody else takes it. How much lands
     // before it is decoded is up to the memory budget.
     let ask: bool = !helper && !s.warm && plan.spec.order is .None && start == std.u64.MAX && share && s.memory < memory && s.ready.len() > 0
+    if !ask && plan.spec.emit_ordered { landed_last(mut s, turn) }
     if !ask { if take_landed(mut s.landed, leave) is .Some(p) { return .Landed(move p) } }
     if helper && !s.warm { return .Wait }
     // Without a bar there is no telling yet whether what comes later is needed at all.
@@ -785,7 +809,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
         s.footers += 1
         return .Ahead(0)
     }
-    if s.ready.len() > 0 { if plan.spec.order is .Some(o) { best_last(mut s.ready, o) } else if plan.spec.in_order { first_last(mut s.ready) } else if plan.spec.brief && plan.opt.takes(.LimitOrder) { full_match_last(mut s.ready) } }
+    if s.ready.len() > 0 { if plan.spec.order is .Some(o) { best_last(mut s.ready, o) } else if plan.spec.in_order { first_last(mut s.ready) } else if plan.spec.brief && plan.opt.takes(.LimitOrder) { full_match_last(mut s.ready) } else if plan.spec.emit_ordered { stretch_last(mut s, turn) } }
     // A bar that leaves most pages of the best unit isn't worth waiting for: the last one won't rule out many either.
     let wide: bool = start != std.u64.MAX && s.ready.len() > 0 && full_speed(plan, s.ready[s.ready.len() - 1], bar)
     if share && s.memory < memory && s.ready.len() > 0 && going < (if wide { std.num.max(most, WIDE_UNITS) } else { most }) {
@@ -912,19 +936,20 @@ priv fn give_up(lock: std.sync.Mutex<State>, e: ScanError) {
 priv fn give_up_all(locks: Vec<std.sync.Mutex<State>>, e: ScanError) { for k in 0..locks.len() { give_up(locks[k], e) } }
 
 /// Closes one unit and returns the memory it held. `paid` says that [[reserve]] let it read its payload.
-priv fn finish(lock: std.sync.Mutex<State>, bytes: u64, paid: bool) {
+priv fn finish(lock: std.sync.Mutex<State>, rank: u64, bytes: u64, paid: bool) {
     lock.with(|mut s: State| {
         if paid { s.paying -= 1 }
         s.memory -= bytes
         s.open -= 1
         s.past += 1
         s.edge = std.i64.MAX
+        s.settled.done(rank)
     })
 }
 
 /// [[finish]], which progress bars see, as well as that the unit took `read` bytes.
-priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, bytes: u64, read: u64, paid: bool = false) {
-    finish(lock, bytes, paid)
+priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, rank: u64, bytes: u64, read: u64, paid: bool = false) {
+    finish(lock, rank, bytes, paid)
     pool.progress.finish(read)
 }
 
@@ -1385,6 +1410,9 @@ priv fn start_file<C, S: Sink<C>>(
         lock.with(|mut s: State| {
             s.footers -= 1
             s.open -= 1
+            s.settled.add(i << 32, 1)
+            s.settled.done(i << 32)
+            s.settled.plan(i)
         })
         return
     }
@@ -1596,6 +1624,11 @@ priv fn queue_units<C, S: Sink<C>>(
             let q: Unit = move u
             w.stats.early += 1
             if plan.spec.brief && w.sink.full(shared) { break }
+            // Rows come of it now, before it is counted below.
+            if plan.spec.emit_ordered { lock.with(|mut s: State| {
+                s.settled.add(q.seq_rank, 1)
+                s.settled.done(q.seq_rank)
+            }) }
             let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[q.file].tallies, mut q, paged, from_file, at, from_file, at, .Whole, if plan.files[i].frozen && may_stop(plan, q) { .Some(lock) } else { .None })
             if ran is .Err(e) {
                 if e != .DictionaryNotFetched { fail parquet_error(from.at, e) }
@@ -1611,6 +1644,8 @@ priv fn queue_units<C, S: Sink<C>>(
     pool.progress.plan(queue.len(), last)
     lock.with(|mut s: State| {
         s.open += queue.len()
+        for u in queue { s.settled.add(u.seq_rank, 1) }
+        if last { s.settled.plan(i) }
         if last {
             s.footers -= 1
             s.open -= 1
@@ -1620,6 +1655,7 @@ priv fn queue_units<C, S: Sink<C>>(
         let before: Vec<Unit> = if at_end { std.mem.replace<Vec<Unit>>(mut s.ready, []) } else { [] }
         while queue.try_pop() is .Some(u) { s.ready.push(move u) }
         for u in move before { s.ready.push(move u) }
+        if plan.spec.emit_ordered { s.ready.sort_by_key(|u: Unit| -> u64 { std.u64.MAX - u.seq_rank }) }
     })
 }
 
@@ -1759,7 +1795,7 @@ priv fn start_unit<C, S: Sink<C>>(
                 return
             }
             if r.left_at > 0 { return hand_on(lock, plan, pool, r, 0, false) }
-            return close_unit(lock, pool, 0, 0)
+            return close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0)
         }
         l.free()
     }
@@ -1832,6 +1868,7 @@ priv fn share_out(lock: std.sync.Mutex<State>, pool: objstore.Pool, move parts: 
     pool.progress.plan(n - 1, false)
     lock.with(|mut s: State| {
         s.open += n - 1
+        if n > 1 { s.settled.add(queue[0].seq_rank, n - 1) }
         // [[next_job]] counts the pieces when they are taken.
         s.begun -= 1
         while queue.try_pop() is .Some(p) { s.ready.push(move p) }
@@ -1933,11 +1970,11 @@ priv fn want_again(pool: objstore.Pool, url: str, u: Unit, c: u64, mut out: Vec<
 }
 
 /// Closes a unit whose bytes have been used, and keeps them in memory.
-priv fn close_run(lock: std.sync.Mutex<State>, pool: objstore.Pool, url: str, frozen: bool, move run: Run) needs { std.sys.Fs, std.sys.Clock } {
+priv fn close_run(lock: std.sync.Mutex<State>, pool: objstore.Pool, url: str, frozen: bool, rank: u64, move run: Run) needs { std.sys.Fs, std.sys.Clock } {
     let r: Run = move run
     if frozen && r.early.keep { pool.keep_read(url, r.early.at, move r.early.bytes) }
     if frozen && r.late.keep { pool.keep_read(url, r.late.at, move r.late.bytes) }
-    close_unit(lock, pool, r.held, r.read, r.pass == .Deliver)
+    close_unit(lock, pool, rank, r.held, r.read, r.pass == .Deliver)
 }
 
 /// Runs a part of an Avro, JSON or CSV file, and asks for more of it where its last block or row goes on.
@@ -1947,9 +1984,12 @@ priv fn avro_landed<C, S: Sink<C>>(
     let r: Run = move run
     let .Some(p) = std.mem.replace(mut r.u.avro, .None) else { return }
     let part: AvroPart = move p
+    w.part = r.u.seq_rank
+    w.part_rows = part.sent
     let done: bool = run_rows(mut w, shared, plan, r.u.file, mut part, l.bytes, l.at)?
+    part.sent = w.part_rows
     r.early = move l
-    if done { return close_run(lock, pool, url, plan.files[r.u.file].frozen, move r) }
+    if done { return close_run(lock, pool, url, plan.files[r.u.file].frozen, closing(mut w, r.u.seq_rank), move r) }
     if plan.files[r.u.file].frozen && r.early.keep { pool.keep_read(url, r.early.at, std.mem.take(mut r.early.bytes)) }
     let wanted: Vec<objstore.Range> = [avro_range(part, plan.files[r.u.file].size)]
     r.u.avro = .Some(move part)
@@ -1986,7 +2026,7 @@ priv fn run_landed<C, S: Sink<C>>(
         if e != .DictionaryNotFetched { fail parquet_error(url, e) }
         return with_dictionaries(mut w, shared, mut io, mut net, lock, url, plan, pool, move r)?
     }
-    if r.pass == .Deliver { return close_run(lock, pool, url, frozen, move r) }
+    if r.pass == .Deliver { return close_run(lock, pool, url, frozen, closing(mut w, r.u.seq_rank), move r) }
     let stopped: bool = r.u.left_at > 0
     if stopped {
         w.stats.late += r.u.pieces
@@ -2003,13 +2043,13 @@ priv fn run_landed<C, S: Sink<C>>(
             if asked { s.asked = t } else { s.seen = t }
         })
     }
-    if whole { return close_run(lock, pool, url, frozen, move r) }
+    if whole { return close_run(lock, pool, url, frozen, closing(mut w, r.u.seq_rank), move r) }
     // Pages that two pieces share count for both.
     w.stats.payload_avoided += std.u64.saturating_sub(before, after)
-    if !any_live(r.u.live, 0, r.u.rows) { return close_run(lock, pool, url, frozen, move r) }
+    if !any_live(r.u.live, 0, r.u.rows) { return close_run(lock, pool, url, frozen, closing(mut w, r.u.seq_rank), move r) }
     if plan.spec.line() is .Some(o) {
         if share_bar(mut w, shared, lock, o, false) is .Some(b) { cut_line(mut r.u, b, 0) }
-        if !any_live(r.u.live, 0, r.u.rows) { return close_run(lock, pool, url, frozen, move r) }
+        if !any_live(r.u.live, 0, r.u.rows) { return close_run(lock, pool, url, frozen, closing(mut w, r.u.seq_rank), move r) }
     }
     if frozen && !stopped && r.early.at.total <= pool.data.limit() / 8 && ask_waiting(mut r.u, plan.spec) {
         let had: Loaded = std.mem.replace(mut r.early, nothing())
@@ -2061,7 +2101,7 @@ priv fn run_shared<C, S: Sink<C>>(
         return start_unit(mut w, shared, mut io, mut net, lock, url, plan, pool, move r.u)?
     }
     if r.u.left_at > 0 { return hand_on(lock, plan, pool, r.u, r.held, paid) }
-    close_unit(lock, pool, r.held, r.read, paid)
+    close_unit(lock, pool, closing(mut w, r.u.seq_rank), r.held, r.read, paid)
 }
 
 /// Reads the bytes for a pass once more, this time with every dictionary. Nothing of the pass has run yet.
@@ -2097,7 +2137,7 @@ priv fn read_rest<C, S: Sink<C>>(
     let none = parquet.Source { bytes: [], kept: pool.pages }
     run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.u.file].tallies, mut r.u, pool.paged(url, plan.files[r.u.file].frozen), early, r.early.at, none, r.late.at, .Again) catch { e => fail parquet_error(url, e) }
     w.stats.payload_avoided += before - live_bytes(r.u, false)
-    if !any_live(r.u.live, 0, r.u.rows) { return close_run(lock, pool, url, plan.files[r.u.file].frozen, move r) }
+    if !any_live(r.u.live, 0, r.u.rows) { return close_run(lock, pool, url, plan.files[r.u.file].frozen, closing(mut w, r.u.seq_rank), move r) }
     fetch_payload(mut w, shared, mut io, mut net, lock, url, plan, pool, move r)?
 }
 
@@ -2131,10 +2171,31 @@ priv fn close_map(move m: std.ReadMap) {
     let _: bool = try { std.ReadMap.close(move m)?; true } catch { std.os.Errno { .. } => false }
 }
 
+/// The footer of the local file number `i`, if it is in memory and all that is needed to plan its units. Mapping the file would cost more than the
+/// rest of the planning, on macOS about 0.6 ms.
+priv fn known_footer(plan: Plan, pool: objstore.Pool, i: u64) -> Option<std.sync.Shared<parquet.FileMetaData>> {
+    let f: view DataFile = plan.files[i]
+    if f.format != .Parquet || !f.frozen || f.size == 0 { return .None }
+    let .Some(kept) = pool.footer(f.url) else { return .None }
+    // Where there are fewer row groups than workers, they are split by the pages that the file's data shows.
+    let enough: bool = kept.with(|m: parquet.FileMetaData| -> bool { plan.files.len() * m.row_groups.len() > plan.opt.workers && m.has_leaves(.Some(wanted_leaves(m, f, plan.spec))) && footer_suffices(m, f, plan.spec, plan.opt) })
+    if enough { return .Some(move kept) }
+    std.sync.Shared.release<parquet.FileMetaData>(move kept)
+    .None
+}
+
 priv fn plan_local<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
+    if known_footer(plan, pool, i) is .Some(kept) {
+        let ran: Result<(), ScanError> = kept.with(|meta: parquet.FileMetaData| -> Result<(), ScanError> {
+            try plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, plan.files[i].size, meta, [], objstore.plan_reads([], 0, MOST_READ))
+        })
+        std.sync.Shared.release<parquet.FileMetaData>(move kept)
+        if ran is .Err(e) { fail e }
+        return
+    }
     let m: std.ReadMap = open_map(from.at)?
     let done: Result<(), ScanError> = try plan_mapped(mut w, shared, mut io, mut net, lock, plan, pool, i, m.view_of())
     // Its units are likely next.
@@ -2168,7 +2229,7 @@ priv const MOST_READ: u64 = 67_108_864
 
 /// Runs a unit of a local file. Reading its chunks into a buffer that the worker reuses is cheaper than mapping them, as a
 /// mapping costs page faults and, once it is gone, an interrupt on every other core. But it reads pages that a filter, a
-/// limit or the page cache would have spared, so a worker's first unit is mapped, and so are all that follow units of which
+/// limit or the page cache would have spared, so a worker's first unit is mapped if any of that may be, and so are all that follow units of which
 /// less than three quarters were used.
 priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, move u: Unit) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Unit = move u
@@ -2178,15 +2239,17 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
         for c in 0..r.columns.len() { let _ = want_column(r, c, mut chunks) }
         let at: objstore.ReadPlan = objstore.plan_reads(chunks, 65_536, MOST_READ)
         let before: u64 = w.stats.cursors.bytes_used
-        let done: bool = plan.opt.takes(.Reads) && w.used > 0 && w.used >= w.offered / 4 * 3 && at.total <= std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1)) && run_read(mut w, shared, mut net, path, plan, pool, lock, mut r, at)?
+        // Without a filter all is used, and only the page cache may have some of it.
+        let sure: bool = live_bytes(r, true) == 0 && !may_stop(plan, r) && pool.paged(plan.files[r.file].url, plan.files[r.file].frozen) == 0
+        let done: bool = plan.opt.takes(.Reads) && (w.used > 0 || sure) && w.used >= w.offered / 4 * 3 && at.total <= std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1)) && run_read(mut w, shared, mut net, path, plan, pool, lock, mut r, at)?
         if !done { run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)? }
         if r.left_at > 0 { return hand_on(lock, plan, pool, r, 0, false) }
         w.offered = w.offered / 2 + at.total
         w.used = w.used / 2 + (w.stats.cursors.bytes_used - before)
-        return close_unit(lock, pool, 0, 0)
+        return close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0)
     }
     run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)?
-    close_unit(lock, pool, 0, 0)
+    close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0)
 }
 
 priv fn read_all(fd: std.os.Fd, at: objstore.ReadPlan, mut out: [u8]) -> bool needs { std.sys.Fs, objstore.Host } {
@@ -2249,6 +2312,8 @@ priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, p
     if r.avro is .Some(given) {
         pool.note_fs("READ", path, std.u64.saturating_sub(given.to, given.from), given.from)
         let p: AvroPart = given.clone()
+        w.part = r.seq_rank
+        w.part_rows = 0
         while !run_rows(mut w, shared, plan, r.file, mut p, data, at)? {}
         return
     }
