@@ -5,3 +5,4 @@ COPY sales.orders TO 'big/x.parquet';
 COPY sales.orders TO 'data/x.parquet';
 COPY sales.orders TO 'bucket/b/c/x.parquet';
 COPY sales.orders TO 'bucket/orders' (FORMAT parquet, PARTITION_BY (year));
+COPY (SELECT 1 AS id, 'app' AS source) TO 'events/a.parquet';
