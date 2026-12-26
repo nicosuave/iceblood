@@ -1,0 +1,95 @@
+/// Windows without `ORDER BY` over one table's rows, which go by the order of the table. [[in_place]] gives each row its place for that.
+/// Where nothing else reads the places, the scan needn't make them: workers note which rows of which row group they gathered, and the
+/// parts are put together in that order (see [[exec.OrderedEmit]]). The windows then take the rows as they lie.
+namespace engine
+
+/// The columns named [[TABLE_PLACE]] that order the calls of one window and that nothing else in `s` reads.
+priv fn lone_places(s: Statement) -> Vec<u64> {
+    if !s.columns.any(|c: ColumnInfo| -> bool { c.name == TABLE_PLACE }) { return [] }
+    let (once, read): (Vec<u64>, Vec<u64>) = ([], [])
+    note_order(s.plan, s.columns, mut once, mut read)
+    read.append_copy(s.plan.outputs())
+    for q in s.shared {
+        note_order(q, s.columns, mut once, mut read)
+        read.append_copy(q.outputs())
+    }
+    for q in s.params {
+        note_order(q.plan, s.columns, mut once, mut read)
+        read.append_copy(q.plan.outputs())
+    }
+    [id for id in once if !read.contains(id)]
+}
+
+/// Adds the places that windows of `p` go by to `once`, and columns that are read otherwise, or by a second window, to `read`.
+priv fn note_order(p: Plan, columns: Vec<ColumnInfo>, mut once: Vec<u64>, mut read: Vec<u64>) {
+    match p {
+        .Window { calls, .. } => {
+            let mine: Vec<u64> = []
+            for c in calls {
+                let ids: Vec<u64> = c.reads()
+                if c.order.len() == 1 && columns[c.order[0].id].name == TABLE_PLACE {
+                    let id: u64 = ids.pop() ?? c.order[0].id
+                    if !mine.contains(id) { mine.push(id) }
+                }
+                read.append_copy(ids)
+            }
+            for id in mine { if once.contains(id) { read.push(id) } else { once.push(id) } }
+        }
+        .Project { items, .. } => { for (o, e) in items { if e.op != .Col || e.v.to_u64() != o { e.columns(mut read) } } }
+        .Scan { .. } | .Filter { .. } | .Aggregate { .. } | .Join { .. } | .Region { .. } => { for e in own_expressions(p) { e.columns(mut read) } }
+        .Sort { keys, .. } => { for k in keys { read.push(k.id) } }
+        .Cut { keys, limit, offset, .. } => {
+            for k in keys { read.push(k.id) }
+            limit.columns(mut read)
+            offset.columns(mut read)
+        }
+        // Others name their columns anew.
+        _ => { for i in p.inputs() { read.append_copy(i.outputs()) } }
+    }
+    for i in p.inputs() { note_order(i, columns, mut once, mut read) }
+}
+
+/// The column that `calls` over `input` go by, if they can take the rows in the order of the table instead and these fit in memory.
+priv fn in_table_order(r: Runner, input: Plan, calls: Vec<exec.WindowCall>) -> Option<u64> {
+    if !r.opt.table_order || calls.len() == 0 || calls[0].order.len() != 1 { return .None }
+    let id: u64 = calls[0].order[0].id
+    if !r.unseen.contains(id) || !calls.all(|c: exec.WindowCall| -> bool { c.order == calls[0].order }) { return .None }
+    let .Some(.Scan { table, .. }) = lone_scan(input) else { return .None }
+    // Rows that others read too are kept for them, and those of a sheet have no files.
+    if r.scanned[table] > 1 || r.stats[table].partly || r.tables[table].held.len() > 0 { return .None }
+    let ids: Vec<u64> = [c for c in input.outputs() if c != id]
+    if ids.len() == 0 || ids.any(|c: u64| -> bool { r.columns[c].typ is .Nested(_) }) { return .None }
+    // Rows that go to disk lose their order, and then the scan would have been for nothing.
+    if r.ctx.is_limited(r.stats[table].rows * 16.0 * (ids.len() + calls.len()).to_f64()) { .None } else { .Some(id) }
+}
+
+/// A table of the rows of `input` in the order of the table that it scans, if `calls` all go by that, and the calls as they are without
+/// it. `.None` if the rows have to be put in order. The table lacks the places.
+priv fn lined_rows(mut r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<exec.WindowCall>, pool: objstore.Pool) -> Option<(u64, Vec<exec.WindowCall>)>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Some(id) = in_table_order(r, input, calls) else { return .None }
+    let .Some(.Scan { table, .. }) = lone_scan(input) else { return .None }
+    let .Some(plain) = let_go(input, id) else { return .None }
+    let ids: Vec<u64> = plain.outputs()
+    let p: Pipe = lower(mut r, plain, ks, pool)?
+    let .Scan(d) = p.source else { return .None }
+    if d.spec.only is .Some(_) || p.steps.any(|s: exec.Step| -> bool { !(s is .Filter { .. } | .Compute { .. }) }) { return .None }
+    let from: Since = begun(r, "scan ${r.table_name(d)} in order", pool)
+    let whole = exec.Pipeline {
+        source: source_of(r, p), steps: p.steps.clone(), finish: .Collect { ids: ids.clone() },
+        ordered: .Some(exec.OrderedEmit { keys: [], complete: false }),
+    }
+    let ran: exec.Ran = exec.run(mut r.ctx, mut whole, pool, r.opt)?
+    r.fetched([table])
+    noted(mut r, "scan ${r.table_name(d)} in order", from, r.ctx.rows(ran.table), [(0, ran.stats)], pool)
+    told(mut r, d, ran.stats, p.steps.len(), ", ${r.ctx.rows(ran.table)} out", pool)
+    if r.ctx.ordered_failed || r.ctx.windows_spill(ran.table, calls.len()) {
+        r.ctx.ordered_failed = false
+        r.ctx.discard(ran.table)
+        return .None
+    }
+    let free: Vec<exec.WindowCall> = calls.clone()
+    for c in mut free { c.order = [] }
+    .Some((ran.table, move free))
+}
