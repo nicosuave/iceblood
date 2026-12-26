@@ -24,6 +24,7 @@ security/places.py
 security/lockdown.py
 logic/suite.py
 sql-compare/layouts.py 1 6
+sql-compare/settings.py 2 2
 shell/check.py
 logic/selftest.py
 notebook/check.py
