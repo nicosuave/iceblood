@@ -393,7 +393,7 @@ ALTER VIEW sales.recent RENAME TO european;   -- catalog only
 DROP VIEW sales.european;
 ```
 
-Views follow the Apache Iceberg View specification with dialect set to `duckdb` (interoperable with catalogs that support Iceberg views). In `--folder` mode, view metadata is stored under `<view>/view/metadata` (iceblood-specific). Unqualified table references inside a view resolve against the catalog and namespace active at view creation time.
+Views follow the Apache Iceberg View specification with dialect set to `duckdb` (interoperable with catalogs that support Iceberg views). In `--folder` mode, view metadata is stored under `<view>/view/metadata` (iceblood-specific). An unqualified table name inside a view means a table or view in the schema of the view itself if there is one, as in DuckDB; `CREATE VIEW` writes that schema into the stored text, so that other engines read the same table. Any other unqualified name resolves against the catalog and namespace active at view creation time, whichever is current for a reader. A name that the view itself has or takes over is looked up there too: `CREATE VIEW sales.orders AS SELECT * FROM orders`.
 
 ## Introspection
 

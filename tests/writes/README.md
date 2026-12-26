@@ -86,6 +86,10 @@
   At the end three sessions insert the same keys at once.
 - `turns_random.py ICEBLOOD SEED [STEPS [--catalog]]`: transactions of three sessions that interleave at random on one table. A model of
   snapshot isolation in Python says what each query must see and what the table has after each `COMMIT`.
+- `triggers_random.py ICEBLOOD SEED [ROUNDS] [-v]`: random triggers, before and after, for each statement and each row, with transition tables, that
+  fire each other or fail, and random writes that fire them, alone or in transactions. All tables are compared with DuckDB's after each. Needs PyIceberg
+- `view_names.py ICEBLOOD SEED [VIEWS]`: which tables views read, made at random in several schemas whose tables have the same names, against DuckDB, in a folder and
+  in a catalog. Takes 3 s.
 - `writes_within.py ICEBLOOD SEED [STEPS]`: statements with `INSERT`, `UPDATE` and `DELETE` inside `WITH`, made up at random over two
   tables, against DuckDB, alone, in transactions and with errors. Starts `rest_catalog.py`, if PyIceberg is there.
 - `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py` and `ddl_random.py`.
