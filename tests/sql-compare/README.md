@@ -27,6 +27,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `patterns_by_row.py BIN SEED N`: `LIKE`, `ILIKE`, `GLOB` and `~ ANY(..)` with constants and with patterns and escape characters from columns.
 - `collated_values.py BIN SEED N [stored]`: comparisons, lookups, orders, groups and joins of texts with a collation, alone and inside lists and structs. Makes its own file.
 - `declared_types.py BIN SEED N`: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE TABLE AS` and compaction, and queries between them, of a table with columns of every type that Iceberg lacks, alone and nested, against DuckDB. Makes its own tables.
+- `every_type.py BIN`: every operator over the smallest and largest value of each type, from a CTE, a Parquet file and a table, against DuckDB. Takes 20 s.
 - `computed_prefixes.py BIN SEED N`: prefixes of computed texts, lists of prefixes and ranges of stored ones, and the place of a constant in them, in filters, groups and results; `speed` for `SEED` times five of them on `N` million rows.
 - `late_joins.py BIN SEED N`: top-N queries over joins that only add columns, with and without groupings, whose keys are unique, repeat, are null or lack a match, and whose sort keys tie often or never, against DuckDB. On a build of tiny.sh, or on a normal one with `SCALE=60`.
 - late_mk.py, late_cmp.py (`BIN SEED N`): top-N queries over joins and groups whose text is read last, with keys that are almost unique.

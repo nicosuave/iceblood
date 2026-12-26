@@ -14,6 +14,7 @@ server/crashed.py
 server/states.py 12 12 4 6
 server/states.py --folder 2 6 4 6
 sql-compare/words.py
+sql-compare/every_type.py
 sql-compare/logs.py
 sql-compare/fuzz.py 1 600
 sql-compare/equal_names.py 1 1500
@@ -186,6 +187,7 @@ writes/dml_random.py 2 350
 writes/writers_race.py 20
 writes/writers_random.py 1
 writes/writers_random.py 2
+writes/by_type.py
 writes/constraints_random.py 1
 writes/constraints_random.py 2
 writes/generated_random.py 1
