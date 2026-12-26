@@ -126,6 +126,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `readers_first.py BIN SEED N`: queries below `UNION ALL`, `FULL JOIN` or a limit that each join one CTE's grouping to filtered facts of their own, against DuckDB, with and without `--without split-unions`.
 - `matches_first.py BIN SEED N`: a large grouping left joined to two others of which a filter needs a match in one or either, with anti joins, `HAVING`, null and text keys, against DuckDB, and how many looked up matches among ungrouped rows
 - `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
+- `chains.py BIN SEED N`: two to four steps in a row that give more rows than they got (joins by `<`, `BETWEEN`, few keys, ASOF, cross joins, `unnest`), and `EXISTS`. The first makes many times the 65,536 pairs after which a join passes them on, so what follows runs before it is done. Six sessions with other numbers of workers, little memory and shortcuts off, against DuckDB. 70 queries take a minute.
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
 - `text_groups.py BIN SEED N`: GROUP BY, DISTINCT and grouping sets on string keys that nearly all differ, repeat far apart or start to repeat, ordered, joined or grouped again.
 - `rare_firsts.py BIN SEED N`: `ORDER BY` one or two keys with small limits over filters that few rows pass, with ties, nulls, unions, joins and groupings, against DuckDB.
@@ -144,6 +145,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `sparse_keys.py BIN [SEED [N]]`: semi, anti, mark and inner joins on integer keys that fill a hundredth of their range, with 1 and 4 workers, repeats, NULLs and probed keys outside the range.
 - `carried_texts.py BIN SEED [N]`: texts that a join carries along from its build side, some of them repeated, then grouped, sorted, joined or compared above it, against DuckDB, also with one worker and with 64 MB of memory.
 - `text_joins.py BIN [SEED [N]]`: joins of every kind on text keys that 64-bit numbers stand for, and on UUIDs and longer texts, with keys of another kind on either side, NULLs, repeats and a second key.
+- `large_keys.py BIN [SEED [N]]`: groupings over a join by keys of which some are past 64 bits, on either side, in all rows or only in the last ones.
 - `short_texts.py BIN [SEED [N]]`: `count(DISTINCT)` of texts that 64- or 128-bit numbers stand for, with others among them, with FILTERs, over joins and beside other groupings, a part under a memory limit. Run it with a build of `tiny.sh` too.
 - `distincts.py BIN SEED N`: `count(DISTINCT)` over numbers and texts and other aggregates of distinct numbers, with few and many groups, over joins and `UNION ALL`, a third under a memory limit. Run it with a build of `tiny.sh` too.
 - `heavy_first.py BIN SEED N [TABLES]`: several distinct aggregates by many groups of few rows, after a few groups with very many, so that values are moved to the shared tables and given back. Prints how often they were. With a build of `tiny.sh`, only the tables `ab`.

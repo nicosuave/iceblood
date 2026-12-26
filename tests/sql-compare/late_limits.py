@@ -26,6 +26,7 @@ bad = 0
 for i in range(N):
     lake, cond = R.random() < .6, ' and '.join(R.sample(PRED, R.choice([1, 1, 2, 3])))
     cond = ' and '.join(f'({c})' for c in cond.split(' and ')) if ' between ' not in cond else cond.replace('x > 3 or k < 2', '(x > 3 or k < 2)').replace('k >= 15 or n < 3', '(k >= 15 or n < 3)')
+    if i % 6 == 5: cond = 'true'
     limit = f'limit {R.choice([1, 10, 500, 1000, 1900, 2500, 9000, 30000])}{R.choice(["", "", " offset 700"])}'
     q = f"select v from {'m.t' if lake else f'read_parquet({chr(39)}{T}/*.parquet{chr(39)})'} where {cond} {limit}"
     p = subprocess.run([BIN, '--workers', R.choice('124'), '--folder', T + '/lake', q], capture_output=True, text=True, timeout=60)

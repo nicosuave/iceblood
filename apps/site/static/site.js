@@ -147,7 +147,7 @@ const chart = box => {
 
     const logs = rows.map(r => Math.log2(r.x))
     const top = Math.max(1, Math.ceil(Math.max(...logs) + .15)), low = Math.min(-1, Math.floor(Math.min(...logs) - .15))
-    const left = 44, high = 230, foot = 26, step = Math.max((plot.clientWidth - left - 4) / rows.length, 13), wide = left + step * rows.length
+    const left = 44, high = 230, foot = 26, step = Math.max((plot.clientWidth - left - 4) / rows.length, 11), wide = left + step * rows.length
     const y = l => 8 + (top - l) / (top - low) * high
     const svg = make('svg', { width: wide, height: high + foot + 14, role: 'img', 'aria-label': `Speedup of ${mine.value} over ${other.value} for each query. The table below has the times.` })
     const skip = top - low > 7 ? 2 : 1
