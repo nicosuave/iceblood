@@ -39,6 +39,7 @@ under `iceblood-functions` in the temporary directory.
 | `copy_from.py BINARY` | `COPY .. FROM` for CSV and JSON into a table: the rows of both, or whether it fails. |
 | `csv_rejects.py BINARY SEED N` | `read_csv` with `store_rejects` on random faulty files: the rows, and both tables of errors. |
 | `misfits.py BINARY SEED N` | `read_csv` and `read_json` on values that don't fit: numbers at the limits of their type, dates and timestamps in other formats, keys with escapes, with and without `ignore_errors`. |
+- `json_given_types.py BINARY SEED N`: random JSON files read by `read_json` with given types, nested ones too, over values that often do not fit, cast to text and written back as JSON; compared with DuckDB.
 | `given_schema.py BINARY SEED N` | `read_parquet`, `read_csv` and `read_json` with the option `schema`, by field id and by name, over files whose columns differ. |
 | `written_types.py BINARY [--seed N] [--files N]` | Whole numbers of every width, `TIMETZ` and `TIME_NS` that `COPY` writes to Parquet, read back by both engines: types, rows, directories, and counts for filters at the types' limits. |
 | `csv_inserts.py BINARY [--seed N] [--rounds N]` | `INSERT INTO .. SELECT` from random CSV files into columns of other types than are found in them, with and without `ignore_errors`: the same rows as in DuckDB. |
