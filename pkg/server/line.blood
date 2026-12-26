@@ -21,6 +21,9 @@
 /// Server's memory grants wait and learn like that, but from estimates of the planner at first. Here a text that nobody knows gets a part of
 /// what is left, and waits only for [[USUAL_PART]].
 ///
+/// One that starts alone gets all the memory: its share as above, and the rest as a surplus that is taken back once others come
+/// ([[Line.call_in]], [[call_back]]).
+///
 /// That order is the one within a client. Between clients the turn goes to the one that has the fewest, then to the one whose turns took the
 /// least time so far, and only then to who waited longest ([[Line.first]]), so that a client with a thousand queries doesn't hold up one that
 /// has a single one. One that was away starts with as much time as the last that was served, as in start-time fair queueing, which ClickHouse
@@ -44,6 +47,8 @@ priv struct Share {
     priv kind: TurnKind = .Usual,
     /// Bytes that it took of what usual turns divide. What each turn has besides ([[least_part]]) doesn't count.
     priv memory: u64 = 0,
+    /// Whether [[Line.surplus]] came with it.
+    priv lent: bool = false,
     /// Whose it is (see [[Party]]), and since when, or 0 if its time doesn't count.
     priv who: u64 = 0,
     priv from: u64 = 0,
@@ -93,6 +98,29 @@ priv struct Called {
     priv given: Given,
 }
 
+/// Where the surplus is that a query got because it started alone.
+@derive(Copy, Eq, Hash, Show)
+priv enum Surplus {
+    None
+    /// Its query hasn't reached an engine.
+    Booked
+    Used
+    /// Its engine was told at this time to do without.
+    Called(u64)
+}
+
+/// What [[call_back]] has to do about it.
+@derive(Copy, Eq, Show)
+priv enum Recall {
+    /// Nothing is lent.
+    Rest
+    /// Nobody needs it.
+    Leave
+    Ask
+    /// The engine was told at this time.
+    Since(u64)
+}
+
 @derive(Eq, Hash, Show)
 pub struct Line {
     /// Turns that nobody has. If there are any while someone waits, that is for memory.
@@ -130,6 +158,12 @@ pub struct Line {
     priv usual: u64 = 0,
     /// Those of long queries, the last one found at the end.
     priv needs: Vec<Need> = [],
+    /// Whether a query that starts alone gets a surplus. Whoever sets this has to run [[call_back]].
+    priv lends: bool = false,
+    priv surplus: Surplus = .None,
+    /// How much of `all` that is, and what it has besides of the least parts of turns that are free.
+    priv extra: u64 = 0,
+    priv idle: u64 = 0,
 }
 
 @derive(Copy, Eq, Show)
@@ -181,6 +215,7 @@ pub fn Line.divide(mut l: Line, all: u64, turns: u64) {
     l.all = all - l.least * turns
     l.left = l.all
     l.usual = std.num.min(USUAL_PART, l.all / MOST_ASKED)
+    l.idle = l.least * std.u64.saturating_sub(turns, 1 + MOST_BESIDE)
 }
 
 /// The most that a query may wait for is one part in so many. What needs more writes files anyway, and shouldn't keep all others waiting.
@@ -215,11 +250,63 @@ pub fn Line.lack(mut l: Line, bytes: u64) {
 /// like did.
 priv fn Line.book(mut l: Line, asks: Option<u64>) -> u64 {
     let there: u64 = l.there()
+    let alone: bool = l.lends && l.left == l.all && !l.is_wanted()
     let some: u64 = if l.left == l.all { there / 2 } else if asks is .Some(_) && l.has_waiting() { 0 } else { there / 4 }
     let want: u64 = std.num.max(asks ?? l.usual, some)
     let got: u64 = std.num.min(want, there)
     l.left -= got
+    if alone && got > 0 {
+        l.surplus = .Booked
+        l.extra = l.left
+        l.left = 0
+    }
     got
+}
+
+/// So many others may have turns while a query has a surplus. It leaves them their least parts, so that a short query now and then doesn't
+/// end it.
+priv const MOST_BESIDE: u64 = 2
+
+/// Whether others need the surplus of the only query that got one, or would if it got one now.
+priv fn Line.is_wanted(l: Line) -> bool {
+    let turns: u64 = 0
+    for p in l.parties { turns += p.turns }
+    l.missing > 0 || l.tried > 0 || l.has_waiting() || turns > MOST_BESIDE + (if l.surplus == .None { 0 } else { 1 })
+}
+
+/// What the query with the surplus may hold beside its share, now that it gets an engine. 0 if it was taken back before that.
+fn Line.use_surplus(mut l: Line) -> u64 {
+    if l.surplus != .Booked { return 0 }
+    l.surplus = .Used
+    l.extra + l.idle
+}
+
+/// Says what to do about the surplus. If others need it while no engine knows of it, they get it at once.
+fn Line.call_in(mut l: Line) -> Recall {
+    if l.surplus is .Called(t) { return .Since(t) }
+    if l.surplus == .None { return .Rest }
+    if !l.is_wanted() { return .Leave }
+    if l.surplus == .Used { return .Ask }
+    l.end_surplus()
+    l.serve()
+    .Rest
+}
+
+/// Notes that its engine was told to do without it.
+fn Line.called_in(mut l: Line, now: u64) { if l.surplus == .Used { l.surplus = .Called(now) } }
+
+/// Lets others have it, if the engine was told at `since` and the query didn't end meanwhile.
+fn Line.take_back(mut l: Line, since: u64) {
+    if l.surplus != .Called(since) { return }
+    l.end_surplus()
+    l.serve()
+}
+
+priv fn Line.end_surplus(mut l: Line) {
+    if l.surplus == .None { return }
+    l.surplus = .None
+    l.left += l.extra
+    l.extra = 0
 }
 
 /// How much more turn time a client can owe than others that wait. Then it is their equal again.
@@ -271,6 +358,15 @@ priv fn Line.start(mut l: Line, i: u64, kind: TurnKind, memory: u64 = 0) -> Shar
     Share { kind: kind, memory: memory, who: l.parties[i].who, from: l.credit_at }
 }
 
+/// Gives the client at `i` a usual turn, with memory for one that asks for this.
+priv fn Line.start_usual(mut l: Line, i: u64, asks: Option<u64>) -> Share {
+    let had: Surplus = l.surplus
+    let memory: u64 = l.book(asks)
+    let share: Share = l.start(i, .Usual, memory)
+    share.lent = l.surplus != had
+    share
+}
+
 /// Counts a turn that is over for its client.
 priv fn Line.count(mut l: Line, had: Share) {
     let i: u64 = l.party(had.who)
@@ -298,7 +394,7 @@ priv fn Line.serve(mut l: Line) {
         }
         let ticket: u64 = l.parties[i].queue[k].ticket
         let _ = l.parties[i].queue.try_remove(k)
-        l.called.push(Called { ticket: ticket, given: .Turn(l.start(i, .Usual, l.book(asks))) })
+        l.called.push(Called { ticket: ticket, given: .Turn(l.start_usual(i, asks)) })
     }
 }
 
@@ -357,7 +453,7 @@ pub fn Line.enter(mut l: Line, id: str, most: u64, trial: Trial, now: u64, who: 
     l.refill(now)
     let asks: Option<u64> = l.asks(may, text)
     let waiting: u64 = l.waiting()
-    if l.free > 0 && (if waiting > 0 { asks == .Some(0) } else { l.fits(asks) }) { return .Turn(l.start(l.party(who), .Usual, l.book(asks))) }
+    if l.free > 0 && (if waiting > 0 { asks == .Some(0) } else { l.fits(asks) }) { return .Turn(l.start_usual(l.party(who), asks)) }
     if waiting + l.tried + l.hurried >= most { return .Full }
     l.next += 1
     l.try_out(now)
@@ -394,6 +490,7 @@ pub fn Line.give_back(mut l: Line, had: Share, now: u64) {
         .Usual => {
             l.free += 1
             l.left += had.memory
+            if had.lent { l.end_surplus() }
             l.serve()
         }
         .Trial => { l.spare += 1; l.tried -= 1 }
