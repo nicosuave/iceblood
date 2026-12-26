@@ -22,7 +22,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `cold_builds.py ROUNDS QUERIES NAME=BINARY... [duck]` | Cold-process TPC-DS latency, CPU time, requests and bytes of several builds, interleaved, and of DuckDB with warm metadata |
 | `hangs.py ICEBLOOD LAKE..` | Runs all TPC queries repeatedly with a time limit; reports runs that don't end, fail or change their result |
 | `duckdb_versions.py SUITE LAKE_DIR NAME=PYTHON..` | Latency of several DuckDB versions over local Parquet files, without httpfs |
-| `local_parquet.py SUITE DATA_DIR REFERENCE_DB NAME=ENGINE:PATH..` | Latency of iceblood, Quixote, blood_sql and DuckDB over the same local Parquet files, with result verification |
+| `local_parquet.py SUITE DATA_DIR REFERENCE_DB NAME=ENGINE:PATH..` | Latency of iceblood, Quixote, blood_sql, ZeroDuck and DuckDB over the same local Parquet files, with result verification |
 | `versions.py` | Module: the engines' versions, which every script and `bench run` print above their results |
 | `more_suites.py job\|group\|join DATA BIN` | Latency, first run, warm and cold, of the Join Order Benchmark and the H2O.ai db-benchmark over local Parquet against DuckDB, with result verification |
 | `more_suites_make.py imdb\|group\|join ..` | Writes the Parquet files for `more_suites.py` |
