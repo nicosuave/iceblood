@@ -261,7 +261,7 @@ The `VARIANT` type stores arbitrary semi-structured values using the Parquet/Ice
 - **Create**: cast any value (`{'a': 1}::VARIANT`) or parse JSON (`'{"a": 1}'::JSON::VARIANT`, `parse_json(...)`).
 - **Extract**: access object fields (`v.a.b`, `v['a']` — case-sensitive) and 1-based array elements (`v[1]`). Missing fields or out-of-bounds indices evaluate to `NULL`.
 - **Cast back**: cast extracted values to concrete SQL types (`v.a::BIGINT`, `v.l::VARCHAR[]`), or serialize to JSON (`v::JSON`, `to_json(v)`).
-- **Types without a variant encoding**: `BIT`, `INTERVAL`, `TIMETZ`, `TIME_NS` and `UHUGEINT` past the range of `HUGEINT` are stored as text, and cast back from it. A number that is read from such a `BIT` is that of its digits: `'101'::BIT::VARIANT::BIGINT` is 101, where DuckDB gives 5.
+- **Types without a variant encoding**: `BIT`, `INTERVAL`, `TIMETZ`, `TIME_NS` and `UHUGEINT` past the range of `HUGEINT` are stored as text, and cast back from it. A number that is read from such a `BIT` is that of its digits: `'101'::BIT::VARIANT::BIGINT` is 101, where DuckDB gives 5. Numbers in a `VARIANT` can't become a `BIT`, since it doesn't keep how wide their type was.
 - **Time zones**: a `TIMESTAMPTZ` in a variant casts to `TIMESTAMP`, `DATE`, `TIME` and `VARCHAR` by the session's `timezone`, as it does outside.
 - **Functions**: `variant_extract`, `variant_extract_string`, `variant_exists`, `variant_contains`, `variant_keys`, `variant_array_length`, `variant_type`, `variant_typeof`.
 
