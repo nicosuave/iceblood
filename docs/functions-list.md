@@ -2,7 +2,7 @@
 
 <!-- Written by tests/docs/functions.py from the pages of docs/functions. -->
 
-All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has all 572 functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
+All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has all 573 functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
 
 Table functions are described with their files: [`read_parquet`, `glob`, `read_text`, `read_blob`](parquet.md), [`read_csv`, `sniff_csv`](csv.md), [`read_json`, `read_ndjson`](json.md). Tables have [metadata tables](tables.md) and [maintenance procedures](maintenance.md).
 
@@ -427,6 +427,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`struct_values`](functions/struct-map.md#struct_values) | The values as a struct with unnamed fields |
 | [`struct_contains`](functions/struct-map.md#struct_contains), [`struct_has`](functions/struct-map.md#struct_contains) | Whether a struct with unnamed fields has the value |
 | [`struct_position`](functions/struct-map.md#struct_position), [`struct_indexof`](functions/struct-map.md#struct_position) | Position of the value in a struct with unnamed fields, from 1, or `NULL` |
+| [`remap_struct`](functions/struct-map.md#remap_struct) | The value as the type of `target`, whose own value doesn't matter |
 | [`map`](functions/struct-map.md#map) | Creates a map from a list of keys and one of values |
 | [`map_from_entries`](functions/struct-map.md#map_from_entries) | Creates a map from a list of pairs |
 | [`map_extract`](functions/struct-map.md#map_extract), [`element_at`](functions/struct-map.md#map_extract) | List with the value of the key, or an empty list if the map doesn't have it |
@@ -540,7 +541,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`getvariable`](functions/utility.md#getvariable) | Value of a variable that `SET VARIABLE` has set, or `NULL` |
 | [`current_setting`](functions/utility.md#current_setting) | Value of a setting |
 | [`current_database`](functions/utility.md#current_database) | Name of the current catalog |
-| [`current_schema`](functions/utility.md#current_schema) | Name of the current schema, as set by `USE`, empty if none is set |
+| [`current_schema`](functions/utility.md#current_schema) | Name of the current schema, as set by `USE`, `main` if none is set |
 | [`nextval`](functions/utility.md#nextval) | Advances a sequence and returns its next value |
 | [`currval`](functions/utility.md#currval) | The value that `nextval` returned last |
 | [`version`](functions/utility.md#version) | Version of iceblood and the commit it was built from |

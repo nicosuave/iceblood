@@ -14,7 +14,8 @@ Functions that take a `part` accept these names, plurals included: `microsecond`
 - `avg` returns the infinity in its input, or `NULL` if both are there. [`isfinite`](numeric.md#isfinite) and [`isinf`](numeric.md#isinf) test for them.
 
 ```sql
-SELECT DATE 'infinity' + INTERVAL 1 DAY, year(DATE 'infinity');  -- infinity, NULL
+SELECT DATE 'infinity' + INTERVAL 1 DAY;  -- infinity
+SELECT year(DATE 'infinity');  -- NULL
 ```
 
 ## Current time

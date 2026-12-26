@@ -231,10 +231,10 @@ SELECT current_database();  -- 'iceberg'
 
 `current_schema() → VARCHAR`
 
-Name of the current schema, as set by `USE`, empty if none is set.
+Name of the current schema, as set by `USE`, `main` if none is set.
 
 ```sql
-SELECT current_schema();  -- ''
+SELECT current_schema();  -- 'main'
 ```
 
 ### nextval

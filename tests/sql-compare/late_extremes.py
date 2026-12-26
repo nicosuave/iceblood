@@ -45,13 +45,15 @@ def query():
     keys = rng.choice([['k'], ['k'], ['k', 's'], ['c'], ['s', 'c'], ['k % 100'], ['r % 50']])
     by = ', '.join(keys)
     q = f"select {', '.join(f'{k} g{i}' for i, k in enumerate(keys))}, {', '.join(f'{a} a{i}' for i, a in enumerate(aggs))} from {source}{where} group by {by}"
-    form = rng.randrange(6)
+    form = rng.randrange(8)
     if form == 0:
         return f'select g0, a0, count(*) from ({q}) group by all'
     if form == 1:
         return f'select * from ({q}) where a0 is not null and g0 is not null'
     if form == 2:
         return f"select x.*, y.s from ({q}) x join (select distinct s from '{folder.name}/one.parquet') y on x.g0::varchar = y.s::varchar"
+    if form >= 6:
+        return f"select {rng.choice(['', 'g0, '])}count(*), max(a0::varchar), sum(length(a0::varchar)) from ({q}){'' if form == 6 else ' where a0 is not null'} group by all"
     if form == 3:
         return f'{q} order by all limit 20'
     return q

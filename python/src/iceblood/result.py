@@ -7,6 +7,7 @@ import pyarrow as pa
 
 from .display import table_text
 from .errors import InterfaceError
+from .python_values import values_of
 
 SHOWN_ROWS = 20
 
@@ -105,9 +106,11 @@ class Result:
     def _rows_of(self, batch):
         columns = []
         for values, kind in zip(batch.columns, self._types):
-            found = values.to_pylist()
+            found = values_of(values)
             if kind == "UUID":
                 found = [v if v is None else uuid.UUID(bytes=v) for v in found]
+            elif kind == "UHUGEINT":
+                found = [v if v is None else int(v) for v in found]
             elif pa.types.is_decimal(values.type) and not kind.startswith("DECIMAL"):
                 # Arrow has no integers of 128 bits.
                 found = [v if v is None else int(v) for v in found]

@@ -490,7 +490,7 @@ SELECT variant_type(1.5::VARIANT);     -- 'DECIMAL'
 
 `variant_typeof(v VARIANT) → VARCHAR`
 
-The exact type of the value, with the keys of an object and the length of an array.
+The exact type of the value, with the keys of an object and the length of an array. Integers of up to 64 bits are all `INT64`, and a `DECIMAL` has the largest precision of its encoding: 9, 18 or 38. DuckDB keeps the type that was cast.
 
 ```sql
 SELECT variant_typeof({'a': 1, 'b': 2}::VARIANT);   -- 'OBJECT(a, b)'
