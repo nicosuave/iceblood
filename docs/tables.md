@@ -232,7 +232,7 @@ TRUNCATE sales.regions;
 - **Several columns at once**: `SET (region, total) = ('uk', 0)` pairs columns with values, and `SET (a, b) = 0` gives one value to all of them.
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). A new deletion vector replaces the earlier deletes of its data file. A new position delete file does so while they have at most 65,536 rows, and otherwise once there are 16 of them, so that the cost of a scan doesn't grow with the number of `DELETE`s. Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
-- **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
+- **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions, whose `rowid` it can return too; `MERGE` exposes `merge_action`).
 - **Changes inside `WITH`**: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and `COPY` can stand in the `WITH` clause that a statement begins with, and what follows reads the rows of their `RETURNING`, or else one row with a `Count`:
 
   <!-- not run: changes two tables, which needs a catalog -->
@@ -278,7 +278,7 @@ WHEN NOT MATCHED AND c.op <> 'D' THEN INSERT (id, placed_at, region, total) VALU
 ```
 
 - **Duplicate source rows**: `MERGE` fails if several source rows match the same target row, hence the `QUALIFY`. DuckDB doesn't check this.
-- **Branches**: `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, and `WHEN NOT MATCHED BY SOURCE`, each with an optional condition. Actions are `UPDATE SET ...`, `UPDATE SET *`, `INSERT`, `INSERT *`, `INSERT BY NAME`, `DELETE`, `DO NOTHING`, and `ERROR`.
+- **Branches**: `WHEN MATCHED`, `WHEN NOT MATCHED [BY TARGET]`, and `WHEN NOT MATCHED BY SOURCE`, each with an optional condition. Actions are `UPDATE SET ...`, `UPDATE SET *`, `INSERT`, `INSERT *`, `INSERT BY NAME`, `INSERT DEFAULT VALUES`, `DELETE`, `DO NOTHING`, and `ERROR`.
 - **Full sync**: `WHEN NOT MATCHED BY SOURCE THEN DELETE` removes rows that the source no longer has. The source must then be complete.
 - **`UPDATE ... FROM` and `DELETE ... USING`** modify each target row at most once, whichever source row matches.
 
@@ -372,7 +372,7 @@ DROP SCHEMA archive CASCADE;
 
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
 - **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. These change metadata alone.
-- **Other type changes**: `ALTER TABLE t ALTER COLUMN c TYPE VARCHAR`, or `TYPE INT USING length(c)` to compute the new values, rewrites the table: it adds a column, fills it like an `UPDATE`, and puts it in the place of the old one, in one commit. It fails if a value can't be cast, if the table is partitioned or sorted by the column, or if another writer changes the table meanwhile. Earlier snapshots keep the old column. Fields of a struct, elements of a list, and values of a map can only change with the whole column.
+- **Other type changes**: `ALTER TABLE t ALTER COLUMN c TYPE VARCHAR`, or `TYPE INT USING length(c)` to compute the new values (`TYPE USING length(c)` takes the type of the expression), rewrites the table: it adds a column, fills it like an `UPDATE`, and puts it in the place of the old one, in one commit. It fails if a value can't be cast, if the table is partitioned or sorted by the column, or if another writer changes the table meanwhile. Earlier snapshots keep the old column. Fields of a struct, elements of a list, and values of a map can only change with the whole column.
 - **Defaults** can be any expression without columns, subqueries, and aggregates: `DEFAULT 0`, `DEFAULT now()`, `DEFAULT uuid()`, `DEFAULT nextval('ids')`.
   - Constants are part of the Iceberg v3 schema, which other engines apply too. Existing rows get the default of a new column when they are read.
   - A field of a struct can have one too, also inside lists and maps: `ALTER TABLE t ADD COLUMN items.element.unit VARCHAR DEFAULT 'kg'`. Structs that are written without the field get its default; a struct that is `NULL` stays so. In format version 2, and for a default that isn't part of the schema, `ADD COLUMN` rewrites the rows, and structs written later without the field have `NULL` there.

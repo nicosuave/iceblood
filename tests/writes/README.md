@@ -12,6 +12,8 @@
 - `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
   changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
   the end. With `--catalog` the catalog needs a namespace `default`.
+- `partition_paths.py ICEBLOOD [--seed N] [--rounds N]`: `COPY` with random expressions in `PARTITION_PATH`, up to 3,000 partitions. Every
+  directory has to hold the rows that it does in DuckDB, or both have to refuse the statement.
 - `whole_files.py ICEBLOOD SEED TABLES`: random `DELETE`s that take out whole files, compared with DuckDB. Each is tried
   with the data files moved away first, as metadata alone decides on most such files.
 - `listed_twice.py ICEBLOOD SEED ROUNDS`: tables whose snapshots list a data file more than once, and files that another
