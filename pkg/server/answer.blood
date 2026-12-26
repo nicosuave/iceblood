@@ -36,6 +36,8 @@ pub struct Site {
     /// Clients that keep an answer waiting.
     priv crowd: std.sync.Shared<std.sync.Mutex<Crowd>>,
     priv queries: std.sync.Mutex<Registry>,
+    /// Queries that still run on engines although their results are being sent.
+    priv flowing: std.sync.Mutex<Vec<Flowing>>,
     /// The engines that run the queries, if this server has any.
     priv fleet: std.sync.Mutex<Fleet>,
     priv transactions: std.sync.Mutex<Transactions>,
@@ -317,7 +319,7 @@ priv fn list(d: Desk, s: Site, r: Request, name: str, tables: bool) -> Vec<Vec<s
     defer leave(s, k)
     s.slots[k].pool.resume()
     check_affinity(s, k, r)?
-    let w: Watched = begin_watch(s, k, r, "", d, if tables { "list tables" } else { "list namespaces" }, "")
+    let w: Watched = begin_watch(s, k, r, "", d.place, if tables { "list tables" } else { "list namespaces" }, "")
     let got: Result<Vec<Vec<str>>, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<Vec<Vec<str>>, engine.Error> {
         try browse(mut l, space, tables, s.slots[k].pool)
     })
@@ -340,8 +342,19 @@ priv fn codec_of(r: Request) -> arrow.IpcCompression {
     .None
 }
 
-priv fn run_on(slot: Slot, text: str, values: Vec<engine.Value>, most: engine.Limits) -> Result<engine.Answer, engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
-    slot.lake.with(|mut l: engine.Lake| -> Result<engine.Answer, engine.Error> { try engine.execute(text, values, mut l, slot.pool, most) })
+/// Bytes of an answer on disk that are in memory at a time.
+priv const LEAST_PIECE: u64 = 16_777_216
+priv const MOST_PIECE: u64 = 268_435_456
+
+/// Runs a statement. Also says whether all of its rows went to `flow`.
+priv fn run_on(slot: Slot, text: str, values: Vec<engine.Value>, most: engine.Limits, flow: Option<view std.sync.Shared<exec.Flow>>) -> Result<(engine.Answer, bool), engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    slot.lake.with(|mut l: engine.Lake| -> Result<(engine.Answer, bool), engine.Error> {
+        let a: engine.Answer = engine.execute(text, values, mut l, slot.pool, most, flow) catch { e => return .Err(e) }
+        let .Some(f) = flow else { return .Ok((move a, false)) }
+        let gone: Result<bool, engine.Error> = f.with(|x: exec.Flow| -> Result<bool, engine.Error> { try results.pour(mut a, x, std.num.clamp(most.memory / 8, LEAST_PIECE, MOST_PIECE), most.scan.workers) })
+        a.close()
+        match gone { .Ok(g) => .Ok((move a, g)), .Err(e) => .Err(e.clone()) }
+    })
 }
 
 /// What the caches that queries on slot `k` use may hold.
@@ -365,19 +378,20 @@ priv fn since_for(cfg: Config, r: Request) -> u64 { if cfg.engine && r.grant is 
 priv fn trial_for(cfg: Config, r: Request) -> u64 { if cfg.engine && r.grant is .Some(g) { g.trial } else { 0 } }
 
 /// Carries out a statement. Nothing else uses the slot meanwhile, so it can hold on to the lake.
-priv fn execute(d: Desk, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>) -> engine.Answer
+priv fn execute(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>) -> (engine.Answer, bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
 {
     check_affinity(s, k, r)?
     // The cache counts towards what the process may hold.
-    let most = engine.Limits { scan: scan.ScanOptions { workers: workers_for(s.cfg, r) }, memory: std.u64.saturating_add(memory_for(s.cfg, r), cache_of(s, k)), dir: s.cfg.temp.clone(), since: since_for(s.cfg, r), trial: trial_for(s.cfg, r) }
-    let w: Watched = begin_watch(s, k, r, id, d, "", text)
+    let most = engine.Limits { scan: scan.ScanOptions { workers: workers_for(s.cfg, r) }, memory: std.u64.saturating_add(memory_for(s.cfg, r), cache_of(s, k)), dir: s.cfg.temp.clone(), since: since_for(s.cfg, r), trial: trial_for(s.cfg, r), whole: flow is .None }
+    let w: Watched = begin_watch(s, k, r, id, within, "", text)
     // Without engines queries share the process, so what it holds says nothing about any of them.
-    let got: Result<engine.Answer, engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<engine.Answer, engine.Error> { run_on(s.slots[k], text, values, most) }) } else { run_on(s.slots[k], text, values, most) }
+    let got: Result<(engine.Answer, bool), engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<(engine.Answer, bool), engine.Error> { run_on(s.slots[k], text, values, most, flow) }) } else { run_on(s.slots[k], text, values, most, flow) }
     match move got {
-        .Ok(a) => {
-            end_watch(s, k, w, "", .Some(a.rows()))
-            move a
+        .Ok(x) => {
+            let (a, gone) = move x
+            end_watch(s, k, w, "", .Some(if gone && flow is .Some(f) { f.with(|y: exec.Flow| -> u64 { y.rows() }) } else { a.rows() }))
+            (move a, gone)
         }
         .Err(e) => {
             if e is .Trial { drop_watch(s, k, w) } else { end_watch(s, k, w, sqlstate(e), .None) }
@@ -404,7 +418,7 @@ priv fn plan_columns(d: Desk, s: Site, r: Request, text: str, values: Vec<engine
     defer leave(s, k)
     s.slots[k].pool.resume()
     check_affinity(s, k, r)?
-    let w: Watched = begin_watch(s, k, r, "", d, "describe the result", text)
+    let w: Watched = begin_watch(s, k, r, "", d.place, "describe the result", text)
     let got: Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> {
         try engine.columns_of(text, values, mut l, s.slots[k].pool)
     })
@@ -424,11 +438,98 @@ priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: 
         let late: bool = s.cfg.engine && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) })
         fail if late { cancelled() } else { f.clone() }
     }
-    let rows: std.sync.Shared<Rows> = run(d, s, r, id, text, values) catch { f => {
-        let at: u64 = std.sys.Clock.now()
-        s.queries.with(|mut q: Registry| { if f.sqlstate == TRIAL_OVER && !q.is_cancelled(id) { q.forget(id) } else { q.end(id, f, at) } })
-        fail f.clone()
-    } }
+    // A query on trial may have to start over, and a statement of a transaction isn't one that anybody reads much of.
+    if trial_for(s.cfg, r) > 0 || r.transaction.len() > 0 {
+        let got: Result<Option<std.sync.Shared<Rows>>, Fault> = try run(d.place, s, r, id, text, values, .None)
+        return send_whole(mut c, mut d, s, r, id, text, move got)?
+    }
+    let path: str = if s.cfg.engine && s.cfg.temp.len() > 0 { "${s.cfg.temp}/flow-$id" } else { "" }
+    let flow: std.sync.Shared<exec.Flow> = std.sync.Shared.new<exec.Flow>(exec.Flow.new(std.num.min(std.num.max(r.max_streams, 1), MAX_STREAMS), std.num.clamp(memory_for(s.cfg, r) / 8, LEAST_ROOM, MOST_ROOM), path, codec_of(r)))
+    let sent: Result<bool, Failed> = try query_flowing(mut c, mut d, s, r, id, text, values, flow)
+    exec.drop_flow(move flow)
+    match sent {
+        .Ok(whole) => whole,
+        .Err(.Gone) => fail Lost {},
+        .Err(.Bad(f)) => fail f.clone(),
+    }
+}
+
+/// Memory for batches that wait for their readers.
+priv const LEAST_ROOM: u64 = 4_194_304
+priv const MOST_ROOM: u64 = 67_108_864
+
+/// The header by which an engine tells its server that the query still runs. Clients don't get it.
+priv const FLOWS: str = "Iceblood-Flows"
+
+/// Either way in which a request can fail.
+priv enum Failed {
+    Gone
+    Bad(Fault)
+}
+
+/// Runs a query and sends stream 0 of its result, beginning while it runs if there is much of it.
+priv fn query_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: std.sync.Shared<exec.Flow>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Failed }
+{
+    let place: Option<otlp.Place> = d.place.clone()
+    scope {
+        let running: std.tasks.Task<Result<Option<std.sync.Shared<Rows>>, Fault>, std.tasks.NoError> = fork {
+            let got: Result<Option<std.sync.Shared<Rows>>, Fault> = try run(place, s, r, id, text, values, .Some(flow))
+            // Readers that the failure cuts short ask for it.
+            if got is .Err(f) { note_failure(s, id, f) }
+            flow.with(|x: exec.Flow| { x.end(got is .Ok(_)) })
+            move got
+        }
+        if !flow.with(|x: exec.Flow| -> bool { x.wait_first() }) {
+            let got: Result<Option<std.sync.Shared<Rows>>, Fault> = running.join_ok()
+            return send_whole(mut c, mut d, s, r, id, text, move got) catch { Lost {} => fail .Gone, f => fail .Bad(f) }
+        }
+        let streams: u64 = flow.with(|x: exec.Flow| -> u64 { x.lanes() })
+        let now: u64 = std.sys.Clock.now()
+        if !s.queries.with(|mut q: Registry| -> bool { q.offer_flow(id, flow, streams, now) }) {
+            flow.with(|x: exec.Flow| { x.shut() })
+            drop_rows(running.join_ok())
+            fail .Bad(s.queries.with(|mut q: Registry| -> Fault { q.why(id) }))
+        }
+        let mover: std.tasks.Task<(), std.tasks.NoError> = fork { flow.with(|x: exec.Flow| { x.set_aside() }) }
+        let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, 0, flow, "Iceblood-Query-Id: $id\r\nIceblood-Streams: $streams\r\n${if s.cfg.engine { "$FLOWS: 1\r\n" } else { "" }}")
+        mover.join_ok()
+        drop_rows(running.join_ok())
+        // Whoever cleared it away may have come before its last batches.
+        if flow.with(|x: exec.Flow| -> bool { x.is_shut() }) { remove_quietly(flow.with(|x: exec.Flow| -> str { x.path() })) }
+        match sent { .Ok(whole) => whole, .Err(_) => fail .Gone }
+    }
+}
+
+priv fn drop_rows(move got: Result<Option<std.sync.Shared<Rows>>, Fault>) {
+    match move got {
+        .Ok(x) => { if move x is .Some(rows) { rows.release() } }
+        .Err(_) => {}
+    }
+}
+
+priv fn remove_quietly(path: str) needs { std.sys.Fs } { if path.len() > 0 { std.sys.Fs.remove(path) ?? () } }
+
+/// Removes the files of results that nobody reads any more.
+fn Site.clear_litter(s: Site) needs { std.sys.Fs } { for p in s.queries.with(|mut q: Registry| -> Vec<str> { q.take_litter() }) { remove_quietly(p) } }
+
+priv fn note_failure(s: Site, id: str, f: Fault) needs { std.sys.Clock } {
+    let at: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { if f.sqlstate == TRIAL_OVER && !q.is_cancelled(id) { q.forget(id) } else { q.end(id, f, at) } })
+}
+
+/// Sends stream 0 of a result that is all there.
+priv fn send_whole(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, text: str, move got: Result<Option<std.sync.Shared<Rows>>, Fault>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Lost, Fault }
+{
+    let found: Option<std.sync.Shared<Rows>> = match move got {
+        .Ok(x) => move x,
+        .Err(f) => {
+            note_failure(s, id, f)
+            fail f.clone()
+        }
+    }
+    let .Some(rows) = move found else { fail fault(500, "XX000", "the rows went elsewhere") }
     let streams: u64 = rows.with(|x: Rows| -> u64 { x.streams })
     let at: u64 = std.sys.Clock.now()
     if !s.queries.with(|mut q: Registry| -> bool { q.offer(id, rows, streams, at) }) {
@@ -456,27 +557,28 @@ priv fn take_slot(s: Site, r: Request, id: str) -> u64 needs { std.sys.Clock } f
 
 priv fn let_go(s: Site, id: str, k: u64) needs { objstore.Memory } {
     // Giving memory back takes time, so a part of the next query's stays.
-    if s.cfg.engine { objstore.Memory.give_back(std.u64.saturating_add(cache_of(s, k), s.cfg.keep)) }
+    if s.cfg.engine { s.slots[k].pool.tidy(s.cfg.keep) }
     s.queries.with(|mut q: Registry| { q.unslot(id) })
     leave(s, k)
 }
 
-/// Runs a query to its end.
-priv fn run(d: Desk, s: Site, r: Request, id: str, text: str, values: Vec<engine.Value>) -> std.sync.Shared<Rows>
+/// Runs a query to its end. None if all of its rows went to `flow`.
+priv fn run(within: Option<otlp.Place>, s: Site, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>) -> Option<std.sync.Shared<Rows>>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
 {
     let k: u64 = take_slot(s, r, id)?
     defer let_go(s, id, k)
-    let a: engine.Answer = execute(d, s, k, r, id, text, values)?
+    let (a, gone): (engine.Answer, bool) = execute(within, s, k, r, id, text, values, flow)?
+    if gone { return .None }
     if results.too_wide(a) is .Some(c) { fail fault(400, "22003", "column ${a.names[c]} has a number of more than 38 digits") }
     let shape: results.Shape = results.Shape.of(a)
     let streams: u64 = std.num.clamp(shape.batches(), 1, std.num.min(r.max_streams, MAX_STREAMS))
-    std.sync.Shared.new<Rows>(Rows { schema: results.schema(a.names, results.types_of(a), a.shapes()), answer: move a, shape: shape, compression: codec_of(r), streams: streams })
+    .Some(std.sync.Shared.new<Rows>(Rows { schema: results.schema(a.names, results.types_of(a), a.shapes()), answer: move a, shape: shape, compression: codec_of(r), streams: streams }))
 }
 
 /// Answers with a stream other than the first.
 priv fn stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Lost, Fault }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Lost, Fault }
 {
     let waits: bool = false
     defer if waits { s.end_wait() }
@@ -488,6 +590,13 @@ priv fn stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64) -
                 waits = false
                 return send_stream(mut c, mut d, s, r, id, k, move rows, "Iceblood-Query-Id: $id\r\n")?
             }
+            .Flows(flow) => {
+                if waits { s.end_wait() }
+                waits = false
+                let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, k, flow, "Iceblood-Query-Id: $id\r\n")
+                exec.drop_flow(move flow)
+                return sent?
+            }
             .Later => {
                 if !waits { s.begin_wait()? }
                 waits = true
@@ -496,6 +605,87 @@ priv fn stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64) -
             .No(f) => fail f,
         }
     }
+}
+
+/// Sends stream `k` of a result whose query may still run. The caller has claimed it.
+priv fn send_flow(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64, flow: std.sync.Shared<exec.Flow>, headers: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    let sent: Result<bool, Lost> = flow.with(|x: exec.Flow| -> Result<bool, Lost> { try send_flowing(mut c, mut d, s, r, k, x, headers) })
+    let whole: bool = sent is .Ok(true)
+    if !whole && flow.with(|x: exec.Flow| -> bool { x.lose(k) }) {
+        // Nobody reads any of it. Under the lock, so that the slot can't have gone on to another query.
+        s.queries.with(|mut q: Registry| { if q.slot_of(id) is .Some(n) { s.slots[n].pool.stop() } })
+    }
+    let now: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.finish(id, whole, now) })
+    s.clear_litter()
+    sent?
+}
+
+priv fn send_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, k: u64, f: exec.Flow, headers: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let h: exec.Heading = f.heading()
+    push_head(mut d.head, r, headers)
+    let first: std.bytes.Bytes = std.bytes.Bytes.new()
+    if (try results.write_schema(mut first, results.schema(h.names, h.types, h.shapes), f.compression())).is_err() { return false }
+    open_chunk(mut d.head, r, first.len())
+    d.head.push_bytes(first)
+    close_chunk(mut d.head, r)
+    let filed: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match f.take(k) {
+            .Some(.Batch(m)) => {
+                open_chunk(mut d.head, r, m.bytes())
+                d.head.push_bytes(m.head)
+                let went: Result<(), Lost> = try c.send(mut d.poller, d.head, m.body.bytes())
+                f.give_back(move m)
+                went?
+                d.head.clear()
+                close_chunk(mut d.head, r)
+            }
+            .Some(.Filed { at, len }) => {
+                if !read_piece(f.path(), at, len, mut filed) { return false }
+                open_chunk(mut d.head, r, len)
+                c.send(mut d.poller, d.head, filed)?
+                d.head.clear()
+                close_chunk(mut d.head, r)
+            }
+            .Some(.End) => break,
+            .Some(.Broken) => return false,
+            // The server that has the client hangs up when that leaves. A client itself may only have ended its half.
+            .None => if s.cfg.engine && c.rx.len() < 65_536 { let _ = c.receive()? },
+        }
+    }
+    push_end(mut d.head, r)
+    c.send(mut d.poller, d.head, "")?
+    true
+}
+
+priv fn read_piece(path: str, at: u64, len: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    out.clear()
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    while out.len() < len {
+        let n: u64 = std.sys.Fs.read_at(fd, at + out.len(), len - out.len(), mut out) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out.len() == len
+}
+
+priv fn push_head(mut out: std.bytes.Bytes, r: Request, headers: str) {
+    out.clear()
+    let framing: str = if r.old { "" } else { "Transfer-Encoding: chunked\r\n" }
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: $ARROW\r\nCache-Control: no-store\r\n$headers$framing${closing(r.close)}\r\n")
+}
+
+/// The end of a stream and of its body.
+priv fn push_end(mut out: std.bytes.Bytes, r: Request) {
+    let last: std.bytes.Bytes = std.bytes.Bytes.new()
+    arrow.write_end_of_stream(mut last)
+    open_chunk(mut out, r, last.len())
+    out.push_bytes(last)
+    close_chunk(mut out, r)
+    if !r.old { out.push_str("0\r\n\r\n") }
 }
 
 /// Sends stream `k`, which the caller has claimed. Returns whether all of it went out.
@@ -514,9 +704,7 @@ priv fn send_batches(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Lost }
 {
     let (streams, batches) = rows.with(|x: Rows| -> (u64, u64) { (x.streams, x.shape.batches()) })
-    d.head.clear()
-    let framing: str = if r.old { "" } else { "Transfer-Encoding: chunked\r\n" }
-    d.head.push_str("HTTP/1.1 200 OK\r\nContent-Type: $ARROW\r\nCache-Control: no-store\r\n$headers$framing${closing(r.close)}\r\n")
+    push_head(mut d.head, r, headers)
     let first: std.bytes.Bytes = std.bytes.Bytes.new()
     if !rows.with(|x: Rows| -> bool { (try results.write_schema(mut first, x.schema, x.compression)).is_ok() }) { return false }
     open_chunk(mut d.head, r, first.len())
@@ -543,12 +731,7 @@ priv fn send_batches(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: 
         }
         b += n * streams
     }
-    let last: std.bytes.Bytes = std.bytes.Bytes.new()
-    arrow.write_end_of_stream(mut last)
-    open_chunk(mut d.head, r, last.len())
-    d.head.push_bytes(last)
-    close_chunk(mut d.head, r)
-    if !r.old { d.head.push_str("0\r\n\r\n") }
+    push_end(mut d.head, r)
     c.send(mut d.poller, d.head, "")?
     true
 }

@@ -26,8 +26,18 @@ priv enum PageMode {
 }
 
 /// The bytes a cursor reads from, and at most one cache that has pages of them decompressed.
+/// Whether pages are compared with the checksums that their headers have.
+@derive(Copy, Eq, Show)
+pub enum Verify {
+    Never
+    /// The first time that a page of a file with a number is read: its bytes may come from a cache later.
+    Once
+    Always
+}
+
 pub struct Source {
     pub bytes: [u8],
+    pub verify: Verify = .Never,
     pub kept: [pages.Cache],
     /// Counts what large pages take.
     pub room: Option<[Room]> = .None,
@@ -136,6 +146,9 @@ pub struct ChunkSpec {
     /// What a time counts in the file, and what the reader wants it to.
     pub unit: TimeUnit = .None,
     pub want: TimeUnit = .None,
+    /// As in [[LeafColumn]].
+    pub text: bool = false,
+    pub digits: u32 = 0,
     /// The number that [[Source.kept]] has for the file, or 0 to do without. Without an offset index,
     /// `home` is where the chunk starts in the file; with one, where its dictionary page does.
     pub file: u64 = 0,
@@ -149,6 +162,8 @@ pub struct ColumnCursor {
     priv optional: bool,
     priv width: u64,
     priv raw: bool,
+    priv text: bool = false,
+    priv digits: u32 = 0,
     /// Whether these are decimals of varying length, which pages and dictionaries are rewritten from to `pt`, 16 bytes each.
     priv loose: bool = false,
     /// Of decimals that are read as doubles, pages of which [[reals_of_decimals]] makes: how long each is, 0 for strings, and its digits
@@ -185,6 +200,9 @@ pub struct ColumnCursor {
     priv wants: Option<TextTest> = .None,
     /// Whether a string may read as [[NO_ID]] where an earlier one that was wanted is equal.
     pub once: bool = false,
+    /// For how many more batches a long dictionary has only the strings numbered that rows have, although all rows are wanted. For scans of
+    /// which later batches want few rows.
+    pub by_need: u64 = 0,
     priv rle: RleState,
     // The chunk's dictionary, decoded on first use.
     priv dict_hdr: Option<PageHeader>,
@@ -245,6 +263,8 @@ pub fn chunk_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { Er
         rows: meta.row_groups[rg].num_rows.to_u64(),
         type_length: if meta.leaves[col].type_length > 0 { meta.leaves[col].type_length.to_u64() } else { 0 },
         unit: meta.leaves[col].unit,
+        text: meta.leaves[col].text,
+        digits: meta.leaves[col].digits,
     }
 }
 
@@ -266,6 +286,8 @@ pub fn leveled_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { 
         repeats: leaf.repeats,
         values: cm.num_values.to_u64(),
         unit: leaf.unit,
+        text: leaf.text,
+        digits: leaf.digits,
     }
 }
 
@@ -281,6 +303,8 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
         optional: spec.optional,
         width: match spec.phys_type { _ if real_from is .Some(_) => 8, .ByteArray if loose => 16, .Int32 | .Float => 4, .Int64 | .Double => 8, .Boolean => 1, .Int96 => 12, _ => spec.type_length },
         raw: spec.raw && spec.phys_type == .FixedLenByteArray,
+        text: spec.text,
+        digits: spec.digits,
         leveled: spec.leveled,
         repeats: spec.repeats,
         pos: 0,
@@ -325,27 +349,42 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
     c
 }
 
-/// What a cursor unpacks its pages with, for the next one: room for a page would be new and filled with zeros for each column chunk.
+/// What a cursor unpacks its pages with, for the next one: room for a page or a dictionary would be new and filled with zeros for each
+/// column chunk.
 pub struct Unpacker {
     priv page: Vec<u8>,
+    priv dict: Vec<u8>,
+    priv words: Vec<i64>,
+    priv ints: Vec<i32>,
     priv zstd: zstd.Room,
 }
 
 /// Has `c`, just opened, unpack pages with `by`.
 pub fn cursor_unpack_with(mut c: ColumnCursor, move by: Unpacker) {
-    let Unpacker { page, zstd } = by
+    let Unpacker { page, dict, words, ints, zstd } = by
     c.sc.page_buf = move page
+    c.sc.dict_buf = move dict
+    c.sc.dict_i64 = move words
+    c.sc.dict_i32 = move ints
     c.sc.zstd = move zstd
 }
 
-/// Takes back what `c` unpacked with, and of its page buffer's size from the bytes that may still be kept, `left`. A larger buffer
+/// Takes back what `c` unpacked with, and the sizes of its buffers from the bytes that may still be kept, `left`. A larger buffer
 /// is dropped. Its values can't be read any more.
 pub fn cursor_unpacker(mut c: ColumnCursor, mut left: u64) -> Unpacker {
-    let page: Vec<u8> = std.mem.take(mut c.sc.page_buf)
-    let size: u64 = page.cap()
-    let fits: bool = size <= left
-    if fits { left -= size }
-    Unpacker { page: if fits { move page } else { [] }, zstd: std.mem.replace<zstd.Room>(mut c.sc.zstd, zstd.Room.new()) }
+    Unpacker {
+        page: kept_room<u8>(mut c.sc.page_buf, 1, mut left), dict: kept_room<u8>(mut c.sc.dict_buf, 1, mut left),
+        words: kept_room<i64>(mut c.sc.dict_i64, 8, mut left), ints: kept_room<i32>(mut c.sc.dict_i32, 4, mut left),
+        zstd: std.mem.replace<zstd.Room>(mut c.sc.zstd, zstd.Room.new()),
+    }
+}
+
+/// Takes `buf`, whose items have `width` bytes, if it fits in `left`.
+priv fn kept_room<T: std.Storable>(mut buf: Vec<T>, width: u64, mut left: u64) -> Vec<T> {
+    let size: u64 = buf.cap() * width
+    if size > left { return [] }
+    left -= size
+    std.mem.take(mut buf)
 }
 
 /// Opens a chunk with no offset index: `bytes[start..start + len]` is the whole chunk. Every
@@ -444,7 +483,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
     let pin: u64 = pin_of(file, c.codec, c.dict_home, size)
     if pin != NO_PIN { c.stats.bytes_kept += size }
     let wanted: bool = pin == NO_PIN && ask_kept(file, c.codec, c.file, c.dict_home, blen, size, true, mut c.sc, mut c.stats)
-    if pin == NO_PIN && !c.sc.unpacked && !is_sound(dh, body) { fail .WrongChecksum { page: c.dict_home } }
+    if pin == NO_PIN && !c.sc.unpacked && file.verify != .Never { verify_page(file.kept, file.verify, c.file, c.dict_home, dh, body)? }
     if c.pt is .FixedLenByteArray | .Double | .Float | .Int96 {
         let .Some(d) = dh.dictionary else { fail .InvalidDictionary }
         let raw: u64 = dh.uncompressed_page_size.to_u64()
@@ -466,7 +505,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
             if wanted { file.kept[0].keep(c.file, c.dict_home, c.sc.dict_buf) }
             return
         }
-        c.sc.dict_i64 = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
+        size_words(mut c.sc.dict_i64, n)
         if is_wide(c) {
             c.dict_high = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
             if !plain_be_words(plain[0..n * w], w, n, mut c.sc.dict_i64.slice_mut(0, n), mut c.dict_high.slice_mut(0, n)) { c.dict_high.clear() }
@@ -475,11 +514,18 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
         } else {
             plain_values(c.pt, w, plain, n, mut c.sc.dict_i64.slice_mut(0, n))?
         }
+        if c.real_from is .None && c.dict_high.len() == 0 { check_digits(c.name, c.sc.dict_i64[0..n], c.digits)? }
         if c.change is .Scale(k) { scale_words(k, mut c.sc.dict_i64.slice_mut(0, n), mut c.dict_high)? }
         if c.change == .FromHalves { convert_units(c.change, mut c.sc.dict_i64.slice_mut(0, n))? }
         c.dict_len = n
     } else {
         c.dict_len = if pin == NO_PIN { load_dictionary_page(dh, body, c.codec, c.pt, mut c.sc)? } else { load_dictionary_page(dh, page_bytes(false, [], file, pin), .Uncompressed, c.pt, mut c.sc)? }
+        if c.text && file.verify != .Never { check_texts(c.name, c.sc.dict_str_data[0..c.sc.dict_str_off[c.dict_len]], c.sc.dict_str_off[0..c.dict_len + 1])? }
+        if c.digits > 0 && c.pt == .Int64 { check_digits(c.name, c.sc.dict_i64[0..c.dict_len], c.digits)? }
+        if c.digits > 0 && c.pt == .Int32 {
+            let xs: Vec<i64> = [c.sc.dict_i32[i].to_i64() for i in 0..c.dict_len]
+            check_digits(c.name, xs, c.digits)?
+        }
         if c.change != .None {
             if c.pt == .Int32 { c.sc.dict_i64 = Vec<i64> { items: [c.sc.dict_i32[i].to_i64() for i in 0..c.dict_len].items } }
             if c.change is .Scale(k) { scale_words(k, mut c.sc.dict_i64.slice_mut(0, c.dict_len), mut c.dict_high)? } else { convert_units(c.change, mut c.sc.dict_i64.slice_mut(0, c.dict_len))? }
@@ -582,7 +628,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     if c.pin != NO_PIN { c.stats.bytes_kept += unpacked_size(hdr) }
     let wanted: bool = c.pin == NO_PIN && ask_kept(file, c.codec, c.file, c.home, packed_size(hdr), unpacked_size(hdr), false, mut c.sc, mut c.stats)
     // One that is kept unpacked was checked before.
-    if c.pin == NO_PIN && !c.sc.unpacked && !is_sound(hdr, body) { fail .WrongChecksum { page: c.home } }
+    if c.pin == NO_PIN && !c.sc.unpacked && file.verify != .Never { verify_page(file.kept, file.verify, c.file, c.home, hdr, body)? }
     let pp: PreparedPage = if c.pin != NO_PIN { prepare_data_page(hdr, page_bytes(false, [], file, c.pin), .Uncompressed, c.optional, mut c.sc)? } else if c.rowed { prepare_rowed_page(hdr, body, c.codec, mut c.sc)? } else if c.leveled { prepare_leveled_page(hdr, body, c.codec, c.repeats, mut c.sc)? } else { prepare_data_page(hdr, body, c.codec, c.optional, mut c.sc)? }
     if wanted && pp.in_page_buf { file.kept[0].keep(c.file, c.home, c.sc.page_buf) }
     c.pending = false
@@ -676,6 +722,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     } else {
         fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
     }
+    if file.verify != .Never { check_page(c, file, pp.non_null)? }
     if c.change != .None && c.mode is .Plain | .Delta {
         c.page_high.clear()
         if c.mode == .Plain {
@@ -1276,11 +1323,15 @@ priv fn number_strings(
                 at += rows
                 continue
             }
-            if long { number_dictionary(mut c, given, mut names, among, what, filled, edge) }
+            if long && c.by_need == 0 { number_dictionary(mut c, given, mut names, among, what, filled, edge) }
         }
         let nn: u64 = cursor_non_null(c, rows)
         if c.mode == .Dict {
             cursor_codes(mut c, file, nn)?
+            if !c.remap_ready && c.dict_len > LONG_DICT {
+                number_picked(mut c, nn, given, mut names, among, what, filled, edge)
+                c.by_need -= 1
+            }
             gather_u32(c.codes[0..nn], c.remap, mut out[at..at + nn])
             // A row that isn't wanted must not stand in for one that is.
             if c.once && names.loose && all_wanted(sel, at, rows) { pass_once_each(c.codes[0..nn], mut c.remap, mut out[at..at + nn]) }
@@ -1302,23 +1353,29 @@ priv fn number_strings(
                 number_plain(mut c, file, nn, mut names, among, what, filled, edge, if some { words[0..64] } else { words[0..0] }, mut out[at..at + nn])?
             }
         }
-        if !c.all_valid { spread_ids(c, nn, rows, mut out[at..at + rows]) }
+        if !c.all_valid { spread_ids(c.sc.def_bits, c.page_row, nn, rows, mut out[at..at + rows]) }
         cursor_advance(mut c, rows)
         at += rows
     }
 }
 
-/// Moves the first `nn` of `out`, the numbers of values, to the rows of the next `rows` that aren't null.
+/// Moves the first `nn` of `out`, the numbers of values, to those of its `rows` rows whose bit in `there`, counted from `first`, is set.
+/// The others get `NULL_ID`.
 @overflow(wrap)
-priv fn spread_ids(c: ColumnCursor, nn: u64, rows: u64, mut out: [u32]) {
+priv fn spread_ids(there: [u64], first: u64, nn: u64, rows: u64, mut out: [u32]) {
     let k: u64 = nn
-    for j in 0..rows {
-        let i: u64 = rows - 1 - j
-        // Which rows are null is up to chance, so nothing branches on it. Before the first null from the end, `k` is `i + 1`.
-        let there: bool = bitset_test(c.sc.def_bits, c.page_row + i)
-        k -= if there { 1u64 } else { 0u64 }
-        let id: u32 = out[k]
-        out[i] = if there { id } else { NULL_ID }
+    let i: u64 = rows
+    while i > 0 && k < i {
+        let take: u64 = std.num.min(i, 64)
+        i -= take
+        let bits: u64 = bits_at(there, first + i, take)
+        // Which rows are null is up to chance, so nothing branches on it. `k` is at most the row after.
+        for j in 0..take {
+            let b: u64 = (bits >> (take - 1 - j)) & 1
+            k -= b
+            let id: u32 = out[k]
+            out[i + take - 1 - j] = if b != 0 { id } else { NULL_ID }
+        }
     }
 }
 

@@ -1,0 +1,502 @@
+/// A result on its way to readers while its query still runs.
+///
+/// Workers encode the rows they gathered as Arrow record batches, and batch `b` goes to lane `b mod n`, each of which one reader takes.
+/// Readers that are slower than the query hold it up once [[Flow.room]] is full. When that has cost it [[PATIENCE_NS]], [[Flow.set_aside]]
+/// moves what waits to a file, so that the query ends as if nobody had been slow, and gives back its memory and its turn.
+/// Trino's spooled results and Snowflake's do that for every result, ClickHouse and DuckDB let the query wait.
+namespace exec
+
+/// Rows of a batch. At multiples of 64 validity bitmaps are copied by whole words.
+pub const FLOW_ROWS: u64 = 65_536
+
+/// Bytes that a worker gathers for a batch at most.
+priv const FLOW_BYTES: u64 = 16_777_216
+
+/// How long readers may hold up a query in all.
+priv const PATIENCE_NS: u64 = 1_000_000_000
+
+/// How often whoever waits looks around, should nobody wake it.
+priv const LOOK_MS: i64 = 50
+
+/// An encoded batch.
+pub struct Message {
+    pub head: std.bytes.Bytes,
+    pub body: arrow.BatchBody,
+}
+
+pub fn Message.new() -> Message { Message { head: std.bytes.Bytes.new(), body: arrow.BatchBody.new(.None) } }
+
+pub fn Message.bytes(m: Message) -> u64 { m.head.len() + m.body.bytes().len() }
+
+/// Where a batch is that waits for its reader.
+priv enum Parked {
+    Here(Message)
+    /// On its way to the file.
+    Leaving
+    There { at: u64, len: u64 }
+}
+
+priv struct Queue {
+    priv queue: Vec<Parked> = [],
+    /// How many of them the reader has taken. They are empty.
+    priv taken: u64 = 0,
+    /// Whether nobody will read the rest.
+    priv lost: bool = false,
+}
+
+/// What a result has besides rows.
+pub struct Heading {
+    pub names: Vec<str> = [],
+    pub types: Vec<Type> = [],
+    pub shapes: Vec<Vec<tabular.Part>> = [],
+}
+
+@derive(Copy, Eq, Show)
+priv enum FlowStage { Running, Ended, Failed }
+
+priv struct FlowState {
+    priv heading: Heading = Heading {},
+    priv lanes: Vec<Queue> = [],
+    /// Whether readers may have the batches.
+    priv open: bool = false,
+    /// Whether batches are thrown away.
+    priv void: bool = false,
+    /// Whether one of them has had any.
+    priv read: bool = false,
+    priv phase: FlowStage = .Running,
+    priv batches: u64 = 0,
+    priv rows: u64 = 0,
+    /// Bytes of the batches in memory.
+    priv held: u64 = 0,
+    /// Workers that wait for room, since when some do, and how long that was before.
+    priv waiting: u64 = 0,
+    priv since: u64 = 0,
+    priv waited: u64 = 0,
+    /// Batches to encode in, so that each doesn't take new pages.
+    priv spare: Vec<Message> = [],
+}
+
+pub struct Flow {
+    priv now: std.sync.Mutex<FlowState>,
+    priv room: u64,
+    /// The file for batches that wait, or empty if there can't be one.
+    priv path: str,
+    priv compression: arrow.IpcCompression,
+    /// Wakes workers that wait for room, each reader, and whoever waits for the first batch or the end.
+    priv freed: std.sync.Semaphore,
+    priv wakes: Vec<std.sync.Semaphore>,
+    priv begun: std.sync.Semaphore,
+    priv shut: std.sync.Atomic<bool>,
+}
+
+/// What a reader gets.
+pub enum Got {
+    Batch(Message)
+    /// `len` bytes at `at` in [[Flow.path]].
+    Filed { at: u64, len: u64 }
+    End
+    /// The query failed, or nobody wants its result any more.
+    Broken
+}
+
+/// For `lanes` readers, with at most `room` bytes of batches in memory, or one larger batch.
+pub fn Flow.new(lanes: u64, room: u64, path: str, compression: arrow.IpcCompression) -> Flow requires lanes > 0 {
+    Flow {
+        now: std.sync.Mutex.new<FlowState>(FlowState { lanes: [Queue {} for _ in 0..lanes] }), room: room, path: path.clone(), compression: compression, freed: std.sync.Semaphore.new(0),
+        wakes: [std.sync.Semaphore.new(0) for _ in 0..lanes], begun: std.sync.Semaphore.new(0), shut: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn Flow.lanes(f: Flow) -> u64 { f.wakes.len() }
+
+pub fn Flow.path(f: Flow) -> str { f.path.clone() }
+
+pub fn Flow.compression(f: Flow) -> arrow.IpcCompression { f.compression }
+
+/// Says what the columns are, before the query runs.
+pub fn Flow.head(f: Flow, h: Heading) { f.now.with(|mut c: FlowState| -> () { c.heading = h.clone() }) }
+
+pub fn Flow.heading(f: Flow) -> Heading { f.now.with(|mut c: FlowState| -> Heading { c.heading.clone() }) }
+
+/// Lets readers have the batches: the query's rows are known to count.
+pub fn Flow.open(f: Flow) {
+    f.now.with(|mut c: FlowState| -> () { c.open = true })
+    f.wake_all()
+}
+
+/// Whether there are any batches.
+pub fn Flow.has_any(f: Flow) -> bool { f.now.with(|mut c: FlowState| -> bool { c.batches > 0 }) }
+
+pub fn Flow.rows(f: Flow) -> u64 { f.now.with(|mut c: FlowState| -> u64 { c.rows }) }
+
+/// Waits for the first batch that readers may have, or for the end. Says whether there is one.
+pub fn Flow.wait_first(f: Flow) -> bool {
+    loop {
+        if f.now.with(|mut c: FlowState| -> Option<bool> { if c.open && c.batches > 0 { .Some(true) } else if c.phase != .Running { .Some(false) } else { .None } }) is .Some(any) { return any }
+        let _ = f.begun.acquire_timeout(1, std.time.millis(LOOK_MS))
+    }
+}
+
+/// Throws away all batches until [[Flow.restart]], as the query is known to be wrong.
+pub fn Flow.discard(f: Flow) {
+    f.now.with(|mut c: FlowState| -> () { c.void = true })
+    f.freed.release(1)
+}
+
+/// Forgets all batches, as the query starts over. Says whether that is still possible.
+pub fn Flow.restart(f: Flow) -> bool {
+    let fine: bool = f.now.with(|mut c: FlowState| -> bool {
+        if c.read { return false }
+        c.void = false
+        for l in mut c.lanes { l.queue.clear() }
+        c.batches = 0
+        c.rows = 0
+        c.held = 0
+        true
+    })
+    f.freed.release(1)
+    fine
+}
+
+/// Ends the query's part. Rows that readers haven't had yet still wait for them, unless it failed.
+pub fn Flow.end(f: Flow, whole: bool) {
+    f.now.with(|mut c: FlowState| -> () { c.phase = if whole { .Ended } else { .Failed } })
+    f.wake_all()
+}
+
+/// Whether the query is done.
+pub fn Flow.is_over(f: Flow) -> bool { f.now.with(|mut c: FlowState| -> bool { c.phase != .Running }) }
+
+/// Has the query and the readers stop.
+pub fn Flow.shut(f: Flow) {
+    f.shut.store(true, .Release)
+    f.wake_all()
+}
+
+pub fn Flow.is_shut(f: Flow) -> bool { f.shut.load(.Acquire) }
+
+priv fn Flow.wake_all(f: Flow) {
+    f.begun.release(1)
+    f.freed.release(1)
+    for k in 0..f.wakes.len() { f.wakes[k].release(1) }
+}
+
+/// Memory to encode a batch in.
+pub fn Flow.blank(f: Flow) -> Message {
+    let m: Message = f.now.with(|mut c: FlowState| -> Option<Message> { c.spare.try_pop() }) ?? Message.new()
+    m.head.clear()
+    m.body.compress(f.compression)
+    m
+}
+
+/// Gives a batch's memory back.
+pub fn Flow.give_back(f: Flow, move m: Message) {
+    let one: Vec<Message> = [move m]
+    f.now.with(|mut c: FlowState| -> () { if c.spare.len() < 4 { while one.try_pop() is .Some(x) { c.spare.push(move x) } } })
+}
+
+/// Hands over a batch of `rows` rows, once there is room for it. Returns false if nobody wants it.
+pub fn Flow.put(f: Flow, move m: Message, rows: u64) -> bool {
+    let bytes: u64 = m.bytes()
+    let one: Vec<Message> = [move m]
+    let waits: bool = false
+    while !f.shut.load(.Acquire) {
+        let now: u64 = std.perf.now_ns()
+        let lane: Option<u64> = f.now.with(|mut c: FlowState| -> Option<u64> {
+            if !c.void && c.held > 0 && c.held + bytes > f.room {
+                if !waits {
+                    if c.waiting == 0 { c.since = now }
+                    c.waiting += 1
+                }
+                return .None
+            }
+            if waits { c.done_waiting(now) }
+            let k: u64 = c.batches % c.lanes.len()
+            c.batches += 1
+            c.rows += rows
+            if !c.lanes[k].lost && !c.void {
+                c.held += bytes
+                while one.try_pop() is .Some(x) { c.lanes[k].queue.push(.Here(move x)) }
+            }
+            .Some(k)
+        })
+        if lane is .Some(k) {
+            f.wakes[k].release(1)
+            f.begun.release(1)
+            // Whoever else waits may find room too.
+            f.freed.release(1)
+            return true
+        }
+        waits = true
+        let _ = f.freed.acquire_timeout(1, std.time.millis(LOOK_MS))
+    }
+    if waits { f.now.with(|mut c: FlowState| -> () { c.done_waiting(std.perf.now_ns()) }) }
+    false
+}
+
+priv fn FlowState.done_waiting(mut c: FlowState, now: u64) {
+    c.waiting -= 1
+    if c.waiting == 0 { c.waited += now - c.since }
+}
+
+/// The next batch of lane `k`. Waits for one, but not for long, and returns nothing then.
+pub fn Flow.take(f: Flow, k: u64) -> Option<Got> requires k < f.wakes.len() {
+    if f.shut.load(.Acquire) { return .Some(.Broken) }
+    let got: Option<Got> = f.now.with(|mut c: FlowState| -> Option<Got> {
+        if c.phase == .Failed { return .Some(.Broken) }
+        if !c.open { return .None }
+        let at: u64 = c.lanes[k].taken
+        if at == c.lanes[k].queue.len() { return if c.phase == .Ended { .Some(.End) } else { .None } }
+        if c.lanes[k].queue[at] is .Leaving { return .None }
+        c.lanes[k].taken += 1
+        c.read = true
+        match std.mem.replace<Parked>(mut c.lanes[k].queue[at], .Leaving) {
+            .Here(m) => {
+                c.held -= m.bytes()
+                .Some(.Batch(move m))
+            }
+            .There { at, len } => .Some(.Filed { at: at, len: len }),
+            .Leaving => .None,
+        }
+    })
+    if got is .None { let _ = f.wakes[k].acquire_timeout(1, std.time.millis(LOOK_MS)) } else { f.freed.release(1) }
+    got
+}
+
+/// Says that nobody reads the rest of lane `k`. Without any reader the query is to stop, and this returns true.
+pub fn Flow.lose(f: Flow, k: u64) -> bool requires k < f.wakes.len() {
+    let none: bool = f.now.with(|mut c: FlowState| -> bool {
+        c.lanes[k].lost = true
+        while c.lanes[k].taken < c.lanes[k].queue.len() {
+            let at: u64 = c.lanes[k].taken
+            if c.lanes[k].queue[at] is .Leaving { break }
+            if std.mem.replace<Parked>(mut c.lanes[k].queue[at], .Leaving) is .Here(m) { c.held -= m.bytes() }
+            c.lanes[k].taken += 1
+        }
+        c.lanes.all(|l: Queue| -> bool { l.lost })
+    })
+    f.freed.release(1)
+    if none { f.shut() }
+    none
+}
+
+/// Whether readers have held up the query for longer than they may.
+priv fn FlowState.is_held_up(c: FlowState, now: u64) -> bool { c.waiting > 0 && c.waited + (now - c.since) > PATIENCE_NS }
+
+/// Moves batches that wait to a file whenever readers hold up the query for too long, until the query is done. If the disk takes no more, the
+/// query waits after all.
+pub fn Flow.set_aside(f: Flow) needs { std.sys.Fs } {
+    if f.path.len() == 0 { return }
+    let end: u64 = 0
+    while !f.is_over() && !f.is_shut() {
+        let some: Vec<(u64, u64, Message)> = f.pick(std.perf.now_ns())
+        if some.len() == 0 {
+            let _ = f.begun.acquire_timeout(1, std.time.millis(LOOK_MS))
+            continue
+        }
+        let fd: std.os.Fd = std.sys.Fs.open(f.path, if end == 0 { std.sys.OpenHow.CreateNew } else { std.sys.OpenHow.WriteOnly }) catch { std.sys.IoError { .. } => return f.put_back(move some) }
+        let full: bool = false
+        while !full && some.try_pop() is .Some((k, i, m)) {
+            let len: u64 = m.bytes()
+            full = !(write_out_at(fd, end, m.head.view_of()) && write_out_at(fd, end + m.head.len(), m.body.bytes()))
+            if full { some.push((k, i, move m)); break }
+            f.now.with(|mut c: FlowState| -> () {
+                c.lanes[k].queue[i] = .There { at: end, len: len }
+                c.held -= len
+            })
+            f.give_back(move m)
+            end += len
+            f.wakes[k].release(1)
+            f.freed.release(1)
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if full { return f.put_back(move some) }
+    }
+}
+
+/// The batches in memory, by lane and place, if readers have held up the query for too long.
+priv fn Flow.pick(f: Flow, now: u64) -> Vec<(u64, u64, Message)> {
+    f.now.with(|mut c: FlowState| -> Vec<(u64, u64, Message)> {
+        let some: Vec<(u64, u64, Message)> = []
+        if !c.is_held_up(now) { return some }
+        for k in 0..c.lanes.len() {
+            for i in c.lanes[k].taken..c.lanes[k].queue.len() {
+                match std.mem.replace<Parked>(mut c.lanes[k].queue[i], .Leaving) {
+                    .Here(m) => some.push((k, i, move m)),
+                    .There { at, len } => { c.lanes[k].queue[i] = .There { at: at, len: len } }
+                    .Leaving => {}
+                }
+            }
+        }
+        some
+    })
+}
+
+/// Undoes [[Flow.pick]].
+priv fn Flow.put_back(f: Flow, move some: Vec<(u64, u64, Message)>) {
+    f.now.with(|mut c: FlowState| -> () { while some.try_pop() is .Some((k, i, m)) { c.lanes[k].queue[i] = .Here(move m) } })
+    f.wake_all()
+}
+
+priv fn write_out_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n: u64 = std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+pub fn Flow.close(move f: Flow) {
+    let Flow { now, .. } = move f
+    let _ = now.into_inner()
+}
+
+/// Lets go of a share of it.
+pub fn drop_flow(move f: std.sync.Shared<Flow>) { std.sync.Shared.release_with<Flow>(move f) { move x => x.close() } }
+
+/// Encodes rows of a worker as batches and hands them over. Says whether anybody wants more.
+fn Flow.send(f: Flow, r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) -> Result<bool, Error> {
+    let h: Heading = f.heading()
+    let none: parquet.StrTable = parquet.StrTable.new()
+    for c in 0..h.types.len() { if !arrow_holds(h.types[c], r.cols[c], r.n) { return .Err(outgrown()) } }
+    let parts: Vec<Vec<tabular.Part>> = [if t is .Nested(k) { h.shapes[k.to_u64()].clone() } else { [] } for t in h.types]
+    let most: u64 = FLOW_ROWS
+    for x in names { if table_of(own, shared, x) is .Some(t) && t.len() <= r.n / 4 { for i in 0..t.len() { while most > 1 && t.at(i).len() * most > REPEATED_TEXT { most = most / 2 } } } }
+    let at: u64 = 0
+    while at < r.n {
+        let end: u64 = std.num.min(at + most, r.n)
+        let m: Message = f.blank()
+        let made: Result<(), arrow.Error> = try {
+            for c in 0..h.types.len() { put_arrow(mut m.body, h.types[c], r.cols[c], table_of(own, shared, names[c]) ?? none, parts[c], at, end)? }
+            m.body.finish(end - at, mut m.head)?
+        }
+        // Arrow's offsets of text have 32 bits.
+        if made is .Err(.SizeLimit) && most > 1 {
+            f.give_back(move m)
+            most = most / 2
+            continue
+        }
+        if made is .Err(e) { return .Err(wrong("a batch of rows can't be sent: $e")) }
+        if !f.put(move m, end - at) { return .Ok(false) }
+        at = end
+    }
+    .Ok(true)
+}
+
+/// Bytes of a batch's column at most where rows have the same long strings.
+priv const REPEATED_TEXT: u64 = 67_108_864
+
+/// 10^38.
+priv const PAST_DIGITS: Wide = Wide { hi: 0x4b3b_4ca8_5a86_c47a, lo: 0x098a_2240_0000_0000 }
+
+/// Whether Arrow's type for `t` holds all values. Files can say one thing and hold another.
+priv fn arrow_holds(t: Type, x: Col, n: u64) -> bool {
+    let .Decimal { precision, .. } = t else { return x.high.len() == 0 || t is .Interval | .Whole(.I128) | .Whole(.U64) | .Vast }
+    if x.high.len() > 0 {
+        if precision <= 18 { return false }
+        for i in 0..n { if x.has(i) && (x.at(i).abs() ?? PAST_DIGITS).cmp(PAST_DIGITS) != .Less { return false } }
+        return true
+    }
+    if precision > 18 { return true }
+    let end: i64 = pow10(precision)
+    let bad: bool = false
+    for i in 0..n { bad = bad || x.vals[i] >= end || x.vals[i] <= -end }
+    !bad
+}
+
+priv fn outgrown() -> Error { .Overflow { what: "a number is too large for its column's type" } }
+
+test "readers get all batches in turn, from memory and from the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = std.sys.temp_dir()
+        let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+        let path: str = "$dir/flow-$pid-$nonce"
+        let f: Flow = Flow.new(2, 4096, path, .None)
+        f.head(Heading { names: ["x"], types: [.Int] })
+        f.open()
+        let got: Vec<Vec<i64>> = scope {
+            let maker: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let all: bool = true
+                for b in 0..40u64 {
+                    let m: Message = f.blank()
+                    m.head.push_u64_le(b)
+                    m.body.out.resize(1000, 7)
+                    all = f.put(move m, 1) && all
+                }
+                f.end(true)
+                all
+            }
+            let mover: std.tasks.Task<(), std.tasks.NoError> = fork { f.set_aside() }
+            // Nobody reads until everything was made, which only the file has room for.
+            assert f.wait_first()
+            assert maker.join_ok()
+            mover.join_ok()
+            [read_lane(f, k) for k in 0..2u64]
+        }
+        assert got == [[b * 2 for b in 0..20i64], [b * 2 + 1 for b in 0..20i64]]
+        f.close()
+        std.sys.Fs.remove(path)?
+    }
+}
+
+priv fn read_lane(f: Flow, k: u64) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = []
+    loop {
+        match f.take(k) {
+            .Some(.Batch(m)) => out.push(std.bytes.load_i64_le(m.head.view_of(), 0)),
+            .Some(.Filed { at, len }) => {
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                let fd: std.os.Fd = std.sys.Fs.open(f.path(), .Read) catch { std.sys.IoError { .. } => return out }
+                let ok: bool = (try read_all_at(fd, at, len, mut b)).is_ok()
+                std.sys.Fs.close_quiet(move fd)
+                if !ok || len != 1008 || b.view_of()[1007] != 7 { return out }
+                out.push(std.bytes.load_i64_le(b.view_of(), 0))
+            }
+            .Some(_) => return out,
+            .None => {}
+        }
+    }
+}
+
+test "a query stops once all its readers are gone, and not before" {
+    provide { std.tasks.PoolTasks } {
+        let f: Flow = Flow.new(2, 100, "", .None)
+        f.open()
+        let going: Vec<bool> = scope {
+            let maker: std.tasks.Task<Vec<bool>, std.tasks.NoError> = fork {
+                [{
+                    let m: Message = f.blank()
+                    m.head.resize(60, 0)
+                    f.put(move m, 1)
+                } for _ in 0..4]
+            }
+            assert f.wait_first()
+            // What the lost lane has makes room, and what comes for it takes none.
+            assert !f.lose(0)
+            assert f.take(1) is .Some(.Batch(_)) | .None
+            assert f.lose(1)
+            maker.join_ok()
+        }
+        assert going[0] && !going[3] || going.all(|x: bool| -> bool { x })
+        assert f.is_shut() && f.take(1) is .Some(.Broken)
+        f.close()
+    }
+}
+
+/// Whether a join of `p` may meet a key past 64 bits, which has the pipeline start over. Rows that readers have can't be taken back.
+fn may_have_large_keys(p: Pipeline) -> bool {
+    let read: Vec<u64> = []
+    if p.source is .Scan { ids, .. } { for x in ids { if x is .Some(id) { read.push(id) } } }
+    p.steps.any(|s: Step| -> bool {
+        let .Join { join } = s else { return false }
+        join.probe.any(|e: Ex| -> bool {
+            match e.typ {
+                .Decimal { precision, .. } if precision > 18 => true,
+                .Int | .Decimal { .. } | .Interval => !(e.op == .Col && read.contains(e.v.to_u64())),
+                _ => false,
+            }
+        })
+    })
+}

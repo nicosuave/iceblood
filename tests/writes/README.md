@@ -7,6 +7,8 @@
   `--catalog` puts the tables in the REST catalog that `ICEBERG_CATALOG_URI` names, and only PyIceberg reads them at
   the end. `--turns` makes each step a transaction of up to six statements, some of them rolled back, and looks for files that
   are left over. `--v2` leaves out version 3, for catalogs that can't take it.
+- `views_random.py ICEBLOOD SEED STEPS`: random `CREATE OR REPLACE VIEW`, views over views, comments on views and their columns, tables replaced
+  under them and `DROP SCHEMA .. CASCADE`, in the REST catalog that `ICEBERG_CATALOG_URI` names, against DuckDB.
 - `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
   changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
   the end. With `--catalog` the catalog needs a namespace `default`.
@@ -17,6 +19,8 @@
   with a model. Statements on entries that lost different rows may be refused.
 - `collated_columns.py ICEBLOOD SEED TABLES`: tables whose text columns have a collation, with changes, partitions and sort orders
   by them, then filters, joins, groupings and top-N that don't name it, compared with DuckDB.
+- `checked_columns.py ICEBLOOD SEED [TABLES]`: random `CHECK`s and `RETURNING` over columns with collations and of declared types, compared with DuckDB.
+- `overlapping_keys.py ICEBLOOD SEED [TABLES]`: `INSERT OR IGNORE` with several keys that overlap, with much and little memory, compared with a model.
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
 - `sizes.py ICEBLOOD SEED TABLES`: tables with random limits for row groups, pages and dictionaries, filled, changed and compacted. Every page
   header is read and held against the limits, and PyArrow, DuckDB and PyIceberg read the rows. Ten tables take a minute.
@@ -42,6 +46,7 @@
 - `change_requests.py LINEITEM_PARQUET NAME=ICEBLOOD..`: requests, bytes and time of `UPDATE`, `MERGE` and `DELETE` of several builds and
   DuckDB on tables that both wrote, over a fast and a slow link. `--sizes` counts the GETs by length, from the simulator's log (`GET /_sim/log`).
   Start `speed_catalog.sh` first.
+- `row_order.py ICEBLOOD [N]`: whether `UPDATE` and `MERGE` of small tables with several files write new versions of rows in one order, whichever worker is first.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.
@@ -72,6 +77,8 @@
 - `rest_catalog.py PORT S3_ENDPOINT BUCKET`: a small Iceberg REST catalog that takes commits. A folder in place of the endpoint puts tables on the local disk. PyIceberg applies them,
   so a commit it finds wrong is refused. With `FLAKY=5` in the environment every fifth commit is made but answered
   with an error, as when the answer is lost. It takes format v3 and commits of several tables at once.
+- `constraints_random.py ICEBLOOD SEED [TABLES [STATEMENTS]]`: random changes of tables with PRIMARY KEY, UNIQUE and CHECK. Each also runs in DuckDB on a table without constraints: if that one then breaks one, iceblood must have refused the change, and otherwise not.
+  At the end three sessions insert the same keys at once.
 - `turns_random.py ICEBLOOD SEED [STEPS [--catalog]]`: transactions of three sessions that interleave at random on one table. A model of
   snapshot isolation in Python says what each query must see and what the table has after each `COMMIT`.
 - `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py` and `ddl_random.py`.

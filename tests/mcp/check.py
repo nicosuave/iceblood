@@ -199,7 +199,7 @@ def reading(folder, books):
 
 def crowded(folder, books):
     """What doesn't fit waits no longer than it may, and does nothing once it was refused."""
-    c = Stdio("--folder", folder, "--notebooks", books, "--queries", "1", "--max-waiting", "1", "--wait-timeout", "3")
+    c = Stdio("--folder", folder, "--notebooks", books, "--queries", "1", "--trials", "0", "--max-waiting", "1", "--wait-timeout", "3")
     long = c.begin("tools/call", described({"name": "query", "arguments": {"sql": LONG}}))
     time.sleep(.5)
     begun = time.time()

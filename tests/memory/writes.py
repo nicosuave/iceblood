@@ -58,7 +58,15 @@ CHANGES=[
  ('delete duplicates','delete from t where rowid not in (select min(rowid) from t group by k, mode)',True,[]),
  ('merge half',f'merge into t using (select l_orderkey+(case when l_orderkey%4=0 then 1000000000 else 0 end) as k2, l_linenumber as n2, l_partkey as p2, l_comment as c2, l_shipdate as d2 from {L} where l_orderkey%2=0) x on k=k2 and n=n2 when matched and p2%5=0 then delete when matched then update set note=\'merged \'||c2, p=p2+1 when not matched then insert (k, n, p, d, note) values (k2, n2, p2, d2, c2)',True,[]),
  ('merge all',f'merge into t using (select l_orderkey as k2, l_linenumber as n2, l_suppkey as s2 from {L}) x on k=k2 and n=n2 when matched then update set s=s2+1',True,[]),
+ # Maintenance keeps the rows as they are.
+ ('compact',("delete from t where k%7=0; call system.rewrite_data_files('t', options => map('rewrite-all', 'true'))",'delete from t where k%7=0'),True,[]),
+ ('compact sorted',("call system.rewrite_data_files('t', sort_order => 'p, k, n', options => map('rewrite-all', 'true'))",'select 1'),True,['p','k','n']),
+ ('compact by hilbert',("call system.rewrite_data_files('t', sort_order => 'hilbert(p, d)', options => map('rewrite-all', 'true'))",'select 1'),True,[]),
+ ('compact by month',("alter table t add partition field month(d); call system.rewrite_data_files('t', options => map('rewrite-all', 'true'))",'select 1'),True,[]),
+ ('merge delete files',("delete from t where k%7=0; delete from t where p%5=0; delete from t where s%11=0; call system.rewrite_position_delete_files('t', options => map('rewrite-all', 'true'))",'delete from t where k%7=0 or p%5=0 or s%11=0'),True,[]),
 ]
+# Which of a group's rows has the lowest rowid depends on how each engine laid the table out: only the group's columns are compared.
+KEPT={'delete duplicates':['k','mode']}
 CHILD='''
 import sys,time,duckdb,os
 lake,limit,tmp,sql,db=sys.argv[1:]; c=duckdb.connect(db or ':memory:'); c.execute("set threads=4; set enable_progress_bar=false")
@@ -98,9 +106,10 @@ def mark(source,types=None,db=None):
     r=c.execute(f"select count(*), sum(hash({', '.join(cols)})), {', '.join(f'sum(hash({x}))' for x in cols)} from {source}").fetchone(); c.close()
     return types,r
 def unsorted(place,by):
-    """Files whose rows aren't sorted by these columns."""
+    """Files whose rows aren't sorted by these columns. A rewrite leaves the files it replaces, which are links to those of the kept table."""
     bad=[]
     for f in glob.glob(f'{place}/**/*.parquet',recursive=True) if os.path.isdir(place) else [place]:
+        if os.stat(f).st_nlink>1: continue
         last=None
         for b in pq.ParquetFile(f).iter_batches(batch_size=1<<20,columns=by):
             import pyarrow as pa
@@ -152,7 +161,7 @@ try:
                         drop('b.db*')
                         if full: shutil.copy(f'{home}/kept.db',f'{home}/b.db')
                         duck(theirs,10000,f'{home}/b.db')
-                    right=mark('t',db=f'{home}/b.db')
+                    right=mark(f"(select {', '.join(KEPT.get(name,['*']))} from t)",db=f'{home}/b.db')
                 z=ours(f"copy t to '{home}/a.parquet' (format parquet)",0); assert not z['error'],z
                 note=compare(mark(reader(f'{home}/a.parquet'),right[0]),right); bad=unsorted(f'{home}/t/data',by) if by else []
                 if bad: note+=f' NOT SORTED: {bad[:3]}'

@@ -111,7 +111,7 @@ and these headers, before any data:
 |---|---|
 | `Iceblood-Query-Id` | The query's id |
 | `Iceblood-Streams` | How many streams the result has, from 1 to what the client asked for |
-| `Iceblood-Rows` | Rows in the whole result. Absent if the server doesn't know yet |
+| `Iceblood-Rows` | Rows in the whole result. Absent if the query still runs: large results are sent meanwhile |
 
 The body is stream 0. A result of one stream therefore takes one round trip, and a small result always
 has one stream. When there are more, the client fetches the others with `GET /v1/query/ID/N`, each on
@@ -122,7 +122,7 @@ streams of a result have the same schema. Compression is only ever Arrow's own, 
 batch (`BodyCompression`, `LZ4_FRAME` or `ZSTD`). There is never a `Content-Encoding`.
 
 **Order.** Batches are dealt out in turn: batch `b` of the result is in stream `b mod N`. To get rows
-in the query's order, read one batch from each stream in turn, from stream 0, until one ends. A client
+in the query's order (`ORDER BY`), read one batch from each stream in turn, from stream 0, until one ends. A client
 that doesn't care about order can take batches as they come. Batches are of any size.
 
 **Each stream is read once.** The server frees the result once all its streams are read, or when
@@ -211,7 +211,7 @@ responses carry `Connection: close`.
 | `GET /v1/query/ID/N` on a running query | 30 s, then 503. At most 64 at once |
 | Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, the oldest connection without an accepted request is evicted |
 
-**After a stream has started,** a failure can't change the status. The server then closes the
+**After a stream has started,** a failure can't change the status. A large result starts before its query has ended, so this can be any error of the query. The server then closes the
 connection without the last HTTP chunk and without Arrow's end-of-stream marker. A client must treat a
 body that ends early as a failure, never as a short result. `GET /v1/query/ID` then says why:
 
@@ -219,7 +219,7 @@ body that ends early as a failure, never as a short result. `GET /v1/query/ID` t
 {"id":"q1","state":"failed","error":{"message":"...","sqlstate":"58030"}}
 ```
 
-`state` is `running`, `ready`, `done`, `failed` or `cancelled`. It is kept for 60 seconds after the end,
+`state` is `running` (no stream can be read yet), `ready`, `done`, `failed` or `cancelled`. It is kept for 60 seconds after the end,
 or less on a busy server, which forgets the queries that ended longest ago once it knows 1,024.
 
 ## Versions

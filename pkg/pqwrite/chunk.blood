@@ -35,11 +35,17 @@ pub struct Options {
     /// Bytes past which a page ends, before it is compressed, and bytes that a dictionary may take.
     pub page_bytes: u64 = 1_048_576,
     pub dict_bytes: u64 = 1_048_576,
+    /// Distinct values that a dictionary may have, up to [[DICT_VALUES]]. With 0 there are none.
+    pub dict_values: u64 = DICT_VALUES,
     /// Bytes that a row group may take, see [[Cuts]], and whether they are counted before compression.
     pub group_bytes: u64 = std.u64.MAX,
     pub count_plain: bool = false,
+    /// No row group ends for its size before it has so many rows, as `write.parquet.row-group-check-min-record-count` has it.
+    pub least_rows: u64 = 100,
     /// Whether to refuse decimals with more digits than their column has, for rows that nothing has cast to its type.
     pub count_digits: bool = false,
+    /// Whether [[File.told]] will ask how many of the lists, maps and structs are null.
+    pub count_groups: bool = false,
 }
 
 /// The least and the greatest value of a page or a chunk.
@@ -93,6 +99,8 @@ pub struct Chunk {
     pub area: Option<Area> = .None,
     /// Its Bloom filter with the header, or nothing.
     priv bloom: Vec<u8> = [],
+    /// With [[Options.count_groups]] how many entries have each pair of levels, see [[level_counts]].
+    priv levels: Vec<u64> = [],
 }
 
 /// How many bytes it takes.
@@ -212,10 +220,11 @@ priv fn width_in(p: Phys) -> u64 {
 }
 
 /// A dictionary of at most `most` bytes for the chunk where it makes the chunk smaller.
-priv fn dict_for(l: Leaf, e: Entries, words: parquet.StrTable, most: u64) -> Option<Dict> {
+priv fn dict_for(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options) -> Option<Dict> {
     let n: u64 = e.vals.len()
-    if l.phys == .Bool || e.high.len() > 0 || n == 0 { return .None }
-    let .Some(d) = number_dict(e.vals, std.num.min(DICT_VALUES, n / 2 + 1)) else { return .None }
+    let distinct: u64 = std.num.min(DICT_VALUES, opt.dict_values)
+    if l.phys == .Bool || e.high.len() > 0 || n == 0 || distinct == 0 { return .None }
+    let .Some(d) = number_dict(e.vals, std.num.min(distinct, n / 2 + 1)) else { return .None }
     let held: u64 = 0
     let plain: u64 = 0
     if l.phys == .Bytes {
@@ -226,7 +235,7 @@ priv fn dict_for(l: Leaf, e: Entries, words: parquet.StrTable, most: u64) -> Opt
         plain = n * width_in(l.phys)
     }
     let codes: u64 = n * width_of(d.values.len() - 1).to_u64() / 8
-    if held > most || held + codes >= plain { return .None }
+    if held > opt.dict_bytes || held + codes >= plain { return .None }
     .Some(move d)
 }
 
@@ -245,8 +254,14 @@ priv fn fail_range(l: Leaf, why: str) -> WriteError { .Range { name: std.text.jo
 
 /// Encodes a chunk. A string's id is its number in `words`.
 pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, mut sc: Scratch) -> Chunk fails { WriteError } {
+    // These come with their zone, and Parquet has only what time that is in UTC.
+    if l.typ == .TimeTz { return encode_values(l, Entries { rows: e.rows, reps: e.reps.clone(), defs: e.defs.clone(), vals: [parquet.clock_in_utc(v) for v in e.vals] }, words, opt, mut sc)? }
+    encode_values(l, e, words, opt, mut sc)?
+}
+
+priv fn encode_values(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, mut sc: Scratch) -> Chunk fails { WriteError } {
     if l.most_def == 0 && e.defs.len() > 0 { fail .Missing { name: std.text.join(l.path, ".") } }
-    let dict: Option<Dict> = dict_for(l, e, words, opt.dict_bytes)
+    let dict: Option<Dict> = dict_for(l, e, words, opt)
     let (coding, codec): (Coding, Codec) = choose(l, e, words, dict, opt, mut sc)?
     let c = Chunk { bytes: std.bytes.Bytes.new(), coding: coding, codec: codec, plain_size: 0, entries: 0, dict_size: 0, pages: [], nulls: 0, nans: 0, lo: .None, hi: .None }
     let width: u32 = dict_width(dict)
@@ -263,6 +278,7 @@ pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, 
     }
     // Bits of a value in a page, or 0 for texts. Differences count as much as the values they stand for.
     let bits: u64 = if coding == .Dict { std.num.max(width, 1).to_u64() } else if l.phys == .Bool { 1 } else { width_in(l.phys) * 8 }
+    if opt.count_groups { c.levels = level_counts(l, e) }
     let whole = Extent { any: false, lo: 0, hi: 0, lo_high: 0, hi_high: 0 }
     let row: u64 = 0
     let entry: u64 = 0
@@ -431,13 +447,12 @@ priv fn put_values(mut b: std.bytes.Bytes, l: Leaf, vals: [i64], high: [i64], wo
             if vals.len() & 7 != 0 { b.push_byte(acc) }
         }
         .I32 => {
-            for v in vals {
-                if v < -2_147_483_648 || v > 2_147_483_647 { fail fail_range(l, "$v doesn't fit in 32 bits") }
-                b.push_u32_le((v & 0xffff_ffff).to_u32())
-            }
+            check_short(l, vals)?
+            for v in vals { b.push_u32_le((v & 0xffff_ffff).to_u32()) }
         }
         .I64 => {
-            if high.len() > 0 { for i in 0..vals.len() { if high[i] != vals[i] >> 63 { fail fail_range(l, "a number doesn't fit in 64 bits") } } }
+            let bare: bool = is_unsigned(l)
+            if high.len() > 0 { for i in 0..vals.len() { if high[i] != (if bare { 0 } else { vals[i] >> 63 }) { fail fail_range(l, "a number doesn't fit in 64 bits") } } }
             for v in vals { b.push_u64_le(v.to_u64()) }
         }
         .F32 => { for v in vals { b.push_u32_le(narrow(v)) } }

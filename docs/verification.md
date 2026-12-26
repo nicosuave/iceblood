@@ -101,6 +101,7 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 | `one_manifest`, `list_of_manifests`, `table_metadata` | Iceberg metadata |
 | `sql_text`, `sql_run` | Parser alone; statements run over a table |
 | `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
+| `mcp`, `edits`, `tokens` | MCP messages, edits of notebooks, access tokens |
 | `answers` | What a REST catalog and S3 send: cut, late, mislabeled or replaced answers. While the bytes themselves are right, a query gives the right rows or an error |
 | `copies` | Parquet, JSON and CSV files written to Parquet and to an Iceberg table, which must give back the same rows |
 | `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |
@@ -219,7 +220,7 @@ Translation validation: `plans.py` proves the planner's output right for each of
 
 ### Whole queries over all small tables
 
-`small.py` runs the engine from the SQL text to the rows, over Parquet files, on every table within a bound, and compares each bag of rows with SQLite's. For a given query that is exhaustive: no table of that size has a wrong answer. It doesn't cover larger tables or other queries. A second build has the limits of `tests/sql-compare/tiny.sh`, by which small tables take the ways of large ones.
+`small.py` runs the engine from the SQL text to the rows, over Parquet files, on every table within a bound, and compares each bag of rows with SQLite's. For a given query that is exhaustive: no table of that size has a wrong answer. It doesn't cover larger tables or other queries. A second build has the limits of `tests/sql-compare/tiny.sh`, by which small tables take the ways of large ones, and lower ones where these are still above four rows: two groups are enough for a merge in partitions, for example.
 
 In a third build tables of two rows spill: a stretch on disk has two rows, a table is split by key into two pieces, and operators may hold 100 or 400 bytes. Windows then go through a partition range by range, carry rows from one range to the next, and sorts merge ranges of the first key.
 
@@ -232,8 +233,15 @@ In a third build tables of two rows spill: a stretch on disk has two rows, a tab
 | Window calls of 21 kinds with 12 frames, 5 partitions and orders, alone, in pairs and below filters; ranks and aggregates over ties, `GROUPS` and `EXCLUDE GROUP` | 2,140 | Up to 4 rows, in one of two partitions with one of three texts each, in an order in the file that varies; over ties up to 4 rows of NULL, 0 and 1 |
 | `ORDER BY` with `NULLS FIRST` and `LAST`, `LIMIT` and `OFFSET`, over tables, groupings, joins and unions and in subqueries; the first rows of each partition | 728 | Up to 2, 3 and 4 rows. The order of rows counts |
 | `COPY`, `CREATE TABLE AS` and `INSERT ... SELECT` of windows, sorts and groupings, then the rows of the file or table | 904 | Up to 3 rows, and up to 4 for a third |
+| `ROLLUP`, `CUBE` and `GROUPING SETS` by columns of either side of 9 joins, with `GROUPING`, `HAVING`, `DISTINCT` and `FILTER` | 744 | Up to 2 rows, one row against up to 3, and up to 3 for single tables |
+| `UPDATE`, `DELETE` and `MERGE` with 0 to 7 `WHEN` branches, 10 `ON` conditions and sources that repeat keys, some with `RETURNING`: what the table holds within a transaction, and after `ROLLBACK` | 1,153 | Tables of up to 2 rows and sources of up to 1, and the other way round, some of up to 2 each; up to 3 rows for statements over one table |
+| Two or three of these and `INSERT`, in a transaction that is rolled back, committed at once, or committed one by one, with a compaction in between | 484 | The same |
 
-That makes 9,768 queries and 6.6 million answers. The second build takes the first four parts, the third all of them with 400 bytes and the last three with 100 bytes too: 19.8 million answers in all.
+That makes 12,149 queries. The first build takes all but the grouping sets, the second those and the first four parts, the third all of them with 400 bytes and windows, `ORDER BY` and `COPY` with 100 bytes too: 24.0 million answers in all.
+
+SQLite has no `MERGE` and no grouping sets. `changes.py` therefore states what each statement means as a query over the table before it: the pairs that `ON` holds for, the rows of either side without one, and the first branch that fits each. A `MERGE` that updates a row twice must fail and change nothing. `GROUPING SETS` are a `UNION ALL` of groupings.
+
+The changed tables have one file, two files with earlier position deletes (format version 2) or a deletion vector (version 3), or partitions, between which updates move rows. In version 3 every row that was there before must keep its `_row_id`. `COUNT(*)` from the metadata and counts that skip partitions must agree with the rows, and once a statement is rolled back or its table dropped, no file may be left over.
 
 ### Commits
 
@@ -251,7 +259,7 @@ The decisions of the client are the answers of `standing`, `verdict` and `must_l
 
 ### Seeded bugs and findings
 
-`--breaks` puts bugs into the production code, one at a time: 29 in pruning, 8 in deletes, 18 in sorting and spilling, 38 in joins and aggregation, 10 in windows and `ORDER BY`, 25 in the planner and 6 in commits. All 134 are detected. Two of them were real: rows that moved while windows on disk carried them from range to range, so that `COPY` and `INSERT` duplicated some and lost others, and the one below.
+`--breaks` puts bugs into the production code, one at a time: 29 in pruning, 8 in deletes, 18 in sorting and spilling, 38 in joins and aggregation, 10 in windows and `ORDER BY`, 7 in row changes, 3 in grouping sets, 25 in the planner and 6 in commits. All 144 are detected. Three of them were real: groups of a `ROLLUP` over a join that were merged under wrong keys, rows that moved while windows on disk carried them from range to range, so that `COPY` and `INSERT` duplicated some and lost others, and the one below.
 
 The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two. Stating the theorems about row groups uncovered another: `x = 5 OR x IS NULL` skipped rows with NULL in files whose writer undercounts nulls (parquet-mr before 1.10, parquet-cpp before 1.3). The build that spills found a third: a partition that fits in memory, but not with what its window calls make, was split by the same keys until the stack was full.
 

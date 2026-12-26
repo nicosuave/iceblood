@@ -305,7 +305,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `late-texts` | Texts that a join is on beside a unique number are compared once that has found the row |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
-| `limit-order` | Files and row groups in which every row passes the filters are read first for a `LIMIT` without an order, and the others only if those have too few rows |
+| `limit-order` | Files and row groups in which every row passes the filters are read first for a `LIMIT` without an order, and the others only if those have too few rows. Without filters, only as many as hold the rows wanted |
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
 | `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
 | `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place. Rows that don't fit in memory are split once by the keys that stacked windows share |
@@ -313,6 +313,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
 | `parts` | Partitions without a row that a match needs are dropped before `MATCH_RECOGNIZE` sorts them |
 | `picks` | Of lists and structs made from JSON only the elements that are read are extracted |
+| `pieces` | Groups that only another grouping reads stay in the partitions they were merged in, instead of being copied into one table |
 | `pivot` | Conditional aggregates that compare one column with constants are computed as a grouping by it and a pivot |
 | `plainly` | Filters said more plainly, so that they compare columns with constants |
 | `range-joins` | Inequality join predicates probe a build side sorted per key instead of filtering all pairs |
@@ -329,6 +330,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
 | `together` | The groupings that the sides of a union end in run side by side, and so do the small inputs of a join that can't filter each other. A small input of a left or anti join is read along with the build side before it |
+| `totals` | `SUM`, `AVG` and `COUNT` of whole-number and decimal columns without `GROUP BY` or a filter are made from the dictionary codes of a row group, a run of equal codes at once, without decoding batches of values |
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
 | `unique-keys` | A grouping by a column with another value in every row is left out, where one pass over a sorted column shows that |
 | `unread-keys` | Text keys that nothing above a grouping reads are only compared, not put in one table |
@@ -369,7 +371,7 @@ Independently of this, operators spill once what they count exceeds their budget
 
 - **Out of memory**: A query fails with `out of memory` once it holds 125% of the limit plus 512 MB beside the cache. If it goes on growing, in a merge that can't be interrupted, the process removes its temporary files and exits.
 - **Overshoot**: Each worker holds at least one decompressed page and the row group it reads. With pages of 100 MB, plan for about 500 MB per worker.
-- **Results**: The CLI and `COPY` read results larger than memory from `--temp` in pieces, and sort each piece of an `ORDER BY` as they get to it. `iceblood serve` holds complete results in memory.
+- **Results**: The CLI and `COPY` read results larger than memory from `--temp` in pieces, and sort each piece of an `ORDER BY` as they get to it. `iceblood serve` sends large results without an `ORDER BY` while the query runs, and others from `--temp` where they don't fit in memory.
 - **In-memory exceptions**: Non-equi joins (joins without an equality predicate) and `list()` without `GROUP BY` currently have to fit in memory. So does a window partition, or the whole input without `PARTITION BY`, for calls that aren't computed by ranges of the first `ORDER BY` key: frames with `GROUPS` offsets or offsets from a column, `RANGE` offsets that reach over more than an eighth of the keys or have a `DOUBLE` key, `ROWS` offsets, `lag` and `lead` past 1,024 rows (65,536 without `PARTITION BY`), nested values, and over frames that start with the partition `DISTINCT`, `IGNORE NULLS`, `EXCLUDE`, `nth_value` and aggregates other than counts, sums, averages, `min` and `max`.
 - **Freed memory (Linux)**: with `--memory` below 1000, once a statement holds three quarters of the limit beside the cache, glibc's `mmap_threshold` is set to 768 KB, and to 512 KB below 400. Larger buffers then go back to the system as soon as they are freed, where glibc would keep 100 to 170 MB of them. The process keeps this setting.
 - **Large pages (Linux)**: when THP is in `madvise` mode (the common default), iceblood restarts itself once with `GLIBC_TUNABLES` that enable 2 MB transparent huge pages. `glibc.malloc.hugetlb=1` covers the main heap and large blocks. Commands and the shell also set `top_pad` to 64 MB and `mmap_threshold` to 32 MB, which map the heaps of worker threads whole instead of growing them by a few 4 KB pages: large aggregations and joins take fewer page faults, and the process exits faster. Peak memory grows by up to 2 MB for each worker and heap. `iceblood serve` doesn't, as `malloc_trim` can't give such heaps back, nor does a command with `--memory` below 2000. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.

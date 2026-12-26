@@ -39,7 +39,10 @@ for i in range(N):
     aggs = R.sample(AGGS, R.choice([1, 1, 2, 3]))
     cols = keys + aggs
     by = [f'{len(keys) + 1}{R.choice([" desc", " desc", " asc", ""])}{R.choice(["", "", " nulls first", " nulls last"])}']
-    if R.random() < .3: by.append(str(R.randint(1, len(cols))) + R.choice(['', ' desc']))
+    # Ties by the keys, see pkg/exec/ties.blood, or now and then by any column.
+    if R.random() < .6:
+        for k in R.sample(range(1, len(keys) + 1), R.randint(1, len(keys))) if R.random() < .7 else [R.randint(1, len(cols))]:
+            by.append(f"{k}{R.choice(['', ' desc'])}{R.choice(['', '', ' nulls first', ' nulls last'])}")
     # Equal but for rounding, such values leave the second key without a say.
     if aggs[0] in ('stddev(h)', 'kurtosis(h)'): by = by[:1]
     where = R.choice(['', '', '', ' where v % 3 = 0', " where z <> 'z7'", ' where few = 7', ' where v < 0', ' where top < 2147483647'])

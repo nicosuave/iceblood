@@ -5,12 +5,13 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 TARGETS = ['parquet', 'table_parquet', 'table_orc', 'table_avro', 'position_deletes', 'equality_deletes', 'vector', 'list_of_manifests', 'one_manifest', 'table_metadata',
            'sql_text', 'sql_run', 'csv', 'json', 'arrow', 'http', 'answers', 'copies', 'commits', 'adbc']
-# These are in a package of their own, without the engine.
+# These are in packages of their own, without the engine.
 CODECS = ['snappy', 'lz4', 'zstd']
+PROTOCOL = ['mcp', 'edits', 'tokens']
 # An input of a few kilobytes needs none of these.
 LIMITS = ['-timeout=10', '-rss_limit_mb=2500', '-malloc_limit_mb=1500']
 
-def program(work, target): return work / ('fuzz_codecs' if target in CODECS else 'fuzz')
+def program(work, target): return work / ('fuzz_codecs' if target in CODECS else 'fuzz_protocol' if target in PROTOCOL else 'fuzz')
 
 def build(work, package, asan):
     """Links `package` with libFuzzer. The store is apart, since its objects have coverage counters in them."""
@@ -61,9 +62,9 @@ def main():
     a.add_argument('--no-build', action='store_true')
     a.add_argument('--work', type=pathlib.Path, default=pathlib.Path(os.environ.get('TMPDIR', '/tmp')) / 'iceblood-fuzz')
     o = a.parse_args()
-    again = o.what[1] if len(o.what) == 2 and o.what[1] not in TARGETS + CODECS else None
-    targets = TARGETS + CODECS if o.what == ['all'] else o.what[:1] if again else o.what
-    if unknown := set(targets) - set(TARGETS + CODECS): sys.exit(f'no target {", ".join(unknown)}; there are {", ".join(TARGETS + CODECS)}')
+    again = o.what[1] if len(o.what) == 2 and o.what[1] not in TARGETS + CODECS + PROTOCOL else None
+    targets = TARGETS + CODECS + PROTOCOL if o.what == ['all'] else o.what[:1] if again else o.what
+    if unknown := set(targets) - set(TARGETS + CODECS + PROTOCOL): sys.exit(f'no target {", ".join(unknown)}; there are {", ".join(TARGETS + CODECS + PROTOCOL)}')
     # Coverage counters and AddressSanitizer make frames several times as large, and what limits the depth of nesting goes by the usual ones.
     resource.setrlimit(resource.RLIMIT_STACK, (128 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
     work = o.work.resolve() / ('asan' if o.asan else 'plain')

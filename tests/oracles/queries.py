@@ -246,7 +246,7 @@ class Maker:
         col = lambda *kinds: self.gen.any(scope, r.choice([0, 0, 1]), kinds)
         plain = [c for c in scope if c.kind == 'dbl' and isinstance(c, Col) and getattr(c, 'type', '') in KINDS]
         small = [c for c in scope if getattr(c, 'type', '') in ('integer', 'smallint', 'tinyint', 'utinyint', 'decimal(9,2)', 'decimal(4,1)')]
-        k = r.randrange(14)
+        k = r.randrange(15)
         only = f' filter (where {self.gen.bool(scope, 1).sql()})'.replace('{', '{{').replace('}', '}}') if self.chance(.2) else ''
         if k == 0: a = Agg('int', 'count(*)' + only)
         elif k < 3: a = Agg('int', 'count({0})' + only, [col(*SCALARS)])
@@ -258,6 +258,9 @@ class Maker:
         elif k < 11: a = self.lengths(scope, only)
         elif k == 11 and plain: a = Agg('dbl', 'sum({0})' + only, [r.choice(plain)])
         elif k == 12 and small: a = Agg('dbl', 'avg({0})' + only, [r.choice(small)])
+        elif self.chance(.3):
+            x = col('int', 'dbl', 'dec', 'date', 'ts', 'tz')
+            a = Agg(x.kind, f'quantile_disc({{0}}, {r.choice([0, .1, .25, .5, .9, 1])})' + only, [x]) if self.chance(.6) or x.kind not in ('int', 'dbl') else Agg('dbl', 'median({0})' + only, [x])
         elif self.chance(.5): a = Agg('bool', r.choice(['bool_and', 'bool_or']) + '({0})' + only, [self.gen.bool(scope, 1)])
         else:
             x = col('str')

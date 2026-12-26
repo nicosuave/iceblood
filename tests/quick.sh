@@ -36,6 +36,7 @@ sql-compare/windows.py 1 100
 sql-compare/frames.py 1 100
 sql-compare/window_keys.py 1 100
 sql-compare/stacked_windows.py 1 40
+sql-compare/laid_windows.py 1 40
 sql-compare/split_windows.py 1 8
 sql-compare/branches.py 1 150
 sql-compare/wholes.py 1 150
@@ -101,6 +102,7 @@ sql-compare/shared_groups.py 1 12
 sql-compare/wide_order.py 1 40
 sql-compare/ordered_texts.py 1 25
 sql-compare/left_out.py 1 150
+sql-compare/totals.py 5 200
 sql-compare/pivoted.py 1 80
 scan-random/extremes.py 1 60
 sql-compare/unused_joins.py 1 200
@@ -133,9 +135,12 @@ expressions/ranges.py 1 300
 sql-compare/apart.py 1 100
 sql-compare/scattered.py 1 100
 sql-compare/asof.py 1 200
+sql-compare/chains.py 1 12
 sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/new_texts.py 1 100
+sql-compare/carried_texts.py 1 1
+sql-compare/groups_of_groups.py 1 6
 sql-compare/near_unique.py 1 30
 sql-compare/seen.py 1 100
 sql-compare/unnests.py 1 100
@@ -156,12 +161,18 @@ reals/check.py 1 60
 functions/column_parts.py 1 12
 functions/type_pairs.py 10
 functions/nested_calls.py 1 1000
+functions/remap_struct.py 1 300
+functions/nested_text.py 1 300
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
 writes/writers_race.py 20
 writes/writers_random.py 1
 writes/writers_random.py 2
+writes/constraints_random.py 1
+writes/constraints_random.py 2
+writes/generated_random.py 1
+writes/generated_random.py 2
 writes/turns_random.py 1 400
 writes/turns_random.py 5 400
 remote/dead_files.py --rows 300000

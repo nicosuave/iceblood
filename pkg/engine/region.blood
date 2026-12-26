@@ -13,6 +13,8 @@ priv struct Input {
     priv table: Option<u64>,
     priv rows: f64,
     priv raw: f64,
+    /// The rows in the row groups that a few keys leave, where that was looked at: see [[look_ahead]].
+    priv left: Option<f64> = .None,
     /// For each class of equal columns, the share of its rows that keys of other inputs are taken to leave.
     priv cuts: Vec<f64>,
     /// The factor in `rows` that comes from keys whose distinct count here is [[tabular.ColumnStats.assumed]].
@@ -478,6 +480,10 @@ priv fn foreign_values(w: Work, id: u64, rows: f64) -> f64 {
 /// Notes the keys that table `t` has in column `id`, for every column that must equal it.
 priv fn learn(mut r: Runner, mut w: Work, t: u64, id: u64, same: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error } {
     let .Some(f) = r.ctx.key_filter(t, id, SPARSE_WORDS)? else {
+        // Two inputs that are left have one order.
+        if r.columns[id].typ.is_bytes() && w.inputs.count(|x: Input| -> bool { !x.gone }) > 2 {
+            if r.ctx.text_count(t, id) is .Some(n) { r.known.insert(id, tabular.ColumnStats { distinct: std.num.max(n.to_f64(), 1.0), bounded: false, lo: 0, hi: 0, counted: true }) }
+        }
         if r.opt.takes(.Split) && r.columns[id].typ.is_bytes() {
             let count: f64 = r.ctx.rows(t).to_f64()
             let ahead: f64 = rows_ahead(mut r, w, id, same)
@@ -644,7 +650,8 @@ priv fn among_texts(mut r: Runner, t: u64, ids: Vec<u64>, ks: Vec<Keys>, pool: o
 /// Runs input `i` now and learns its keys.
 priv fn run_input(mut r: Runner, mut w: Work, i: u64, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let (p, ks) = start_input(mut r, w, i, pool)?
-    let t: u64 = store_build(mut r, mut p, w.inputs[i].ids, condition_ids(w), split_id(w, w.inputs[i].ids), pool)?
+    let ids: Vec<u64> = w.inputs[i].ids.clone()
+    let t: u64 = store_keyed(mut r, mut p, ids, condition_ids(w), split_id(w, ids), keys_within(w, ids), pool)?
     took_input(mut r, mut w, i, t, ks, pool)?
 }
 
@@ -663,9 +670,9 @@ priv fn took_input(mut r: Runner, mut w: Work, i: u64, made: u64, ks: Vec<Keys>,
     let ids: Vec<u64> = w.inputs[i].ids.clone()
     let t: u64 = among_texts(mut r, made, ids, ks, pool)?
     w.inputs[i].table = .Some(t)
+    let guessed: f64 = w.inputs[i].rows
     w.inputs[i].rows = r.ctx.rows(t).to_f64()
-    // Those are counted now, and no longer guessed from the keys.
-    w.inputs[i].cuts = []
+    w.inputs[i].cuts = real_cuts(w.inputs[i].cuts, guessed, w.inputs[i].rows)
     w.inputs[i].assumed = 1.0
     let semi: Option<Vec<exec.Ex>> = .None
     if w.inputs[i].join is .Some(j) {
@@ -692,6 +699,17 @@ priv fn took_input(mut r: Runner, mut w: Work, i: u64, made: u64, ks: Vec<Keys>,
         if semi is .None { skip_rest(mut r, mut w, t) }
     }
     drop_if_done(mut r, mut w, i, t)?
+}
+
+/// `cuts`, the shares of an input's rows that keys were taken to leave, now that it has `rows` rows instead of `guessed`. The keys are
+/// taken to be all that the guess was wrong about, each in proportion to what it was taken to drop.
+priv fn real_cuts(cuts: Vec<f64>, guessed: f64, rows: f64) -> Vec<f64> {
+    let all: f64 = 1.0
+    for c in cuts { all = all * c }
+    if all >= 1.0 { return [] }
+    let real: f64 = std.num.min(std.num.max(rows, 1.0) / std.num.max(guessed / all, 1.0), 1.0)
+    let power: f64 = std.f64.ln(real) / std.f64.ln(all)
+    [std.f64.pow(c, power) for c in cuts]
 }
 
 /// Drops input `i` when a scan that is still to come will apply its keys exactly and nothing else of
@@ -802,8 +820,7 @@ priv fn next_early(mut r: Runner, w: Work) -> Option<u64> {
     }
     let pick: Option<u64> = .None
     let least: f64 = 0.0
-    // The rows that the first of those only [[worth_knowing]] has to read.
-    let guessed: Option<f64> = .None
+    let early: Vec<Early> = []
     for pass in 0..2u64 {
         for i in 0..w.inputs.len() {
             let x: view Input = w.inputs[i]
@@ -820,27 +837,64 @@ priv fn next_early(mut r: Runner, w: Work) -> Option<u64> {
             if !ready { continue }
             if pass == 1 && semi { if smaller_left(mut r, w, i) { continue } }
             if pass == 1 && before_groups(mut r, w, i) is .Some(k) { return .Some(k) }
+            if pass == 0 {
+                let text: bool = filtered_where(x.plan, seeks_text)
+                let ranged: bool = if before is .Some(b) { b < x.rows } else { false }
+                early.push(Early { at: i, rows: std.num.min(x.rows, before ?? x.rows), guess: ranged || text, text: text && !ranged })
+                continue
+            }
             // What has to be finished anyway goes by what it reads, so that the keys of the cheap ones
             // are there for the others.
-            let cost: f64 = if pass == 0 { std.num.min(x.rows, before ?? x.rows) } else { reading(mut r, x.plan) }
-            // A guess that takes a large table to check waits for the small ones, whose keys may make it needless.
-            let mine: Option<f64> = if (if before is .Some(b) { b < x.rows } else { false }) || filtered_where(x.plan, seeks_text) { .Some(x.raw) } else { .None }
-            if pick is .Some(k) {
-                let by_reading: Option<bool> = if pass == 0 { cheaper_first(x, w.inputs[k]) } else { .None }
-                let sooner: bool = match (guessed, mine) {
-                    (.Some(all), .None) if x.raw * FAR_SMALLER <= all => true,
-                    (.None, .Some(all)) if w.inputs[k].raw * FAR_SMALLER <= all => false,
-                    _ => by_reading ?? (cost < least || cost == least && x.rows < w.inputs[k].rows),
-                }
-                if !sooner { continue }
-            }
+            let cost: f64 = reading(mut r, x.plan)
+            if pick is .Some(k) && !(cost < least || cost == least && x.rows < w.inputs[k].rows) { continue }
             least = cost
             pick = .Some(i)
-            guessed = mine
         }
-    if pick is .Some(_) { return pick }
+        if pass == 0 { pick = first_early(w, early) }
+        if pick is .Some(_) { return pick }
     }
     .None
+}
+
+/// An input that [[next_early]] may run now.
+@derive(Copy)
+priv struct Early {
+    priv at: u64,
+    /// The rows that it goes by.
+    priv rows: f64,
+    /// Whether how many it keeps is only a guess: [[worth_knowing]] says so, or it is searched for a text.
+    priv guess: bool,
+    /// Whether only for the latter reason.
+    priv text: bool,
+}
+
+/// The one of `all` to run first: what keeps the fewest rows. If that is a guess that takes a large table to check, it waits for the
+/// small ones, whose keys may make it needless.
+priv fn first_early(w: Work, all: Vec<Early>) -> Option<u64> {
+    let best: Early = fewest(w, all)?
+    let small: Vec<Early> = [y for y in all if !y.guess]
+    if best.guess {
+        let raw: f64 = w.inputs[best.at].raw
+        // A table that keeps most of its rows has keys that rule out little of another.
+        small = [y for y in small if left_of(w.inputs[y.at]) * FAR_SMALLER <= raw && (!best.text || w.inputs[y.at].rows * 2.0 <= w.inputs[y.at].raw)]
+    }
+    let first: Early = fewest(w, small) ?? return .Some(best.at)
+    // Of those, what is over far sooner goes first if it keeps about as few.
+    let sooner: Vec<Early> = [y for y in small if left_of(w.inputs[y.at]) * FAR_SMALLER <= left_of(w.inputs[first.at]) && y.rows <= first.rows * 2.0]
+    .Some((fewest(w, sooner) ?? first).at)
+}
+
+/// How many rows of `x` are in row groups that the keys known by now leave.
+priv fn left_of(x: Input) -> f64 { std.num.min(x.left ?? x.raw, x.raw) }
+
+/// The first of `all` by [[cheaper_first]] and the rows that they keep.
+priv fn fewest(w: Work, all: Vec<Early>) -> Option<Early> {
+    let out: Option<Early> = .None
+    for y in all {
+        if out is .Some(o) { if !(cheaper_first(w.inputs[y.at], w.inputs[o.at]) ?? (y.rows < o.rows || y.rows == o.rows && w.inputs[y.at].rows < w.inputs[o.at].rows)) { continue } }
+        out = .Some(y)
+    }
+    out
 }
 
 /// Estimates of a few thousand rows out of millions don't tell which of two inputs keeps fewer.
@@ -1119,7 +1173,7 @@ priv fn run_tree(mut r: Runner, mut w: Work, t: Tree, live: Vec<u64>, pool: objs
             let bs: u64 = members_of(build, live)
             let ids: Vec<u64> = wanted(w, bs)
             let b: Pipe = run_tree(mut r, mut w, build, live, pool)?
-            let bt: u64 = store_build(mut r, mut b, ids, condition_ids(w), split_id(w, ids), pool)?
+            let bt: u64 = store_keyed(mut r, mut b, ids, condition_ids(w), split_id(w, ids), keys_within(w, ids), pool)?
             if !(build is .Leaf(_)) || w.inputs[live[leaf_of(build)]].table is .None { learn_all(mut r, mut w, bt, ids, bs, pool)? }
             let p: Pipe = run_tree(mut r, mut w, probe, live, pool)?
             join_inner(mut r, w, move p, bt, move ids, ps, bs, pool)?
@@ -1314,9 +1368,29 @@ priv fn merge_inputs(mut w: Work, s: u64, t: u64, ids: Vec<u64>, rows: f64) {
         raw = std.num.max(raw, w.inputs[i].raw)
         w.inputs[i].gone = true
     }
-    w.inputs.push(Input { plan: .One, ids: ids.clone(), join: .None, table: .Some(t), rows: rows, raw: raw, cuts: [], gone: false, told: true })
+    w.inputs.push(Input { plan: .One, ids: ids.clone(), join: .None, table: .Some(t), rows: rows, raw: raw, cuts: joined_cuts(w, s, rows), gone: false, told: true })
     // Conditions on these inputs alone have been applied.
     w.others = [(e.clone(), if mask & s == 0 { mask } else { (mask & (s ^ std.u64.MAX)) | (1u64 << me) }) for (e, mask) in w.others if mask == 0 || mask & s != mask]
+}
+
+/// The [[Input.cuts]] of the join of the inputs in `s`, which has `rows` rows. Keys of a class that two of them have are made up for.
+priv fn joined_cuts(w: Work, s: u64, rows: f64) -> Vec<f64> {
+    let guessed: f64 = 0.0
+    if s & (s - 1) == 0 { guessed = w.inputs[std.u64.trailing_zeros(s)].rows }
+    for (set, n) in w.sizes { if set == s { guessed = n } }
+    if guessed <= 0.0 { return [] }
+    let out: Vec<f64> = []
+    for c in 0..w.classes.len() {
+        let (n, cut): (u64, f64) = (0, 1.0)
+        for i in 0..w.inputs.len() {
+            let x: view Input = w.inputs[i]
+            if (s >> i) & 1 == 0 || !w.classes[c].any(|id: u64| -> bool { x.ids.contains(id) }) { continue }
+            n += 1
+            if c < x.cuts.len() { cut = std.num.min(cut, x.cuts[c]) }
+        }
+        out.push(if n == 1 { cut } else { 1.0 })
+    }
+    real_cuts(out, guessed, rows)
 }
 
 priv fn note_sizes(t: Tree, us: Vec<Unit>, edges: Vec<Edge>, live: Vec<u64>, mut out: Vec<(u64, f64)>) {

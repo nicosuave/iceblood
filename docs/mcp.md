@@ -18,6 +18,8 @@ Other clients take the same command in their configuration:
 {"mcpServers": {"iceblood": {"command": "iceblood", "args": ["mcp", "--notebooks", "/home/me/notebooks"]}}}
 ```
 
+The [notebook window](notebook.md#ai-clients) shows both for its own folder and tables, ready to copy.
+
 To share one server and its caches between clients, connect them to `iceblood serve`:
 
 ```sh
@@ -37,7 +39,7 @@ Connectors on claude.ai sign in with [OAuth](#oauth) instead.
 | `explain` | Always | The plan; with `analyze`, the plan of a run with times and row counts |
 | `execute` | `--allow-writes` | Runs one statement that changes tables. Each commits by itself |
 | `list_notebooks`, `read_notebook` | `--notebooks` | Notebooks of the directory, and the cells of one |
-| `create_notebook`, `edit_notebook` | `--notebooks` | Writes a notebook, or inserts, replaces, deletes, and moves cells |
+| `create_notebook`, `edit_notebook` | `--notebooks` | Writes a notebook, or inserts, replaces, deletes, and moves cells, at most 1,000 in a call |
 | `run_notebook` | `--notebooks` | Runs cells and returns the first rows of each |
 
 - **Results** are JSON with column names, types, and rows. A query without a `LIMIT` gets one, so it can stop early. Results, plans, and definitions end at 64 KB and values at 2,000 bytes, with their full length behind them. `truncated` says that rows are missing. A row that is too wide has values of 20 bytes in its last columns. Decimals, dates, nested values, and integers of 16 digits or more are strings.
@@ -66,7 +68,7 @@ The server has [skills](https://github.com/modelcontextprotocol/ext-skills): ins
 
 A call that takes longer than 5 s becomes a [task](https://github.com/modelcontextprotocol/ext-tasks) if the client supports them: the client gets an id, goes on, and asks for the result later. Finished tasks are kept in memory for an hour, 256 at most. For other clients the call stays open and reports progress every 2 s if they ask for it.
 
-Calls wait for their turn in the same line as other queries, within [`--max-waiting` and `--wait-timeout`](server.md#server-options). At most 192 are under way at once. Tools that run no statement have threads of their own, so they don't wait behind long queries.
+Calls wait for their turn in the same line as other queries, and short ones pass long ones on its [places for trials](server.md#sizing), within [`--max-waiting` and `--wait-timeout`](server.md#server-options). At most 192 are under way at once. Tools that run no statement have threads of their own, so they don't wait behind long queries.
 
 Cancelling a call or task, or closing its connection, cancels the query.
 

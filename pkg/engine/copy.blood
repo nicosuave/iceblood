@@ -6,6 +6,10 @@ priv const GROUP_ROWS: u64 = 122_880
 /// The most bytes of a Bloom filter: a dictionary has at most 65,536 values.
 priv const BLOOM_BYTES: u64 = 1_048_576
 
+/// The largest limits on the bytes of a page and of a dictionary that a statement can set, which are DuckDB's.
+priv const PAGE_LIMIT: u64 = 104_857_600
+priv const DICTIONARY_LIMIT: u64 = 1_073_741_824
+
 /// What happens to files that are in the directory already.
 @derive(Copy, Eq, Show)
 priv enum Conflict {
@@ -28,6 +32,11 @@ priv struct CopyPlan {
     /// Where one file ends and the next begins.
     priv file_bytes: Option<u64> = .None,
     priv file_groups: Option<u64> = .None,
+    /// Whether the rows of each file are sorted by `ORDER_BY`.
+    priv sorted: bool = false,
+    /// Whether the statement says `USE_TMP_FILE` or `PRESERVE_ORDER`.
+    priv temporary: bool = false,
+    priv in_order: bool = false,
     /// A file for each worker.
     priv spread: bool = false,
     /// Columns with a directory for each of their values, and whether the files have them too.
@@ -39,6 +48,9 @@ priv struct CopyPlan {
     priv pattern: str = "data_{i}",
     priv ending: str = "parquet",
     priv files_back: bool = false,
+    /// Whether the answer has a row for each file with what it holds, and whether it has the query's columns.
+    priv stats_back: bool = false,
+    priv types_back: bool = false,
     priv empty: bool = true,
     priv notes: Vec<(str, str)> = [],
     /// Ids for the columns in the files: none, one for each, or those given.
@@ -48,7 +60,7 @@ priv struct CopyPlan {
 }
 
 /// Whether there may be more than one file, so that the target is a directory.
-fn CopyPlan.many(p: CopyPlan) -> bool { p.parts.len() > 0 || p.spread || p.file_bytes is .Some(_) || p.file_groups is .Some(_) }
+fn CopyPlan.many(p: CopyPlan) -> bool { p.parts.len() > 0 || p.sorted || p.spread || p.file_bytes is .Some(_) || p.file_groups is .Some(_) }
 
 priv fn makes_many(p: CopyPlan) -> bool { p.many() }
 
@@ -65,6 +77,10 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
         "csv" | "json" => {
             p.text = .Some(exec.TextPlan.new(format == "json", low))
             p.ending = format.clone()
+        }
+        "blob" => {
+            p.text = .Some(exec.TextPlan.for_blobs(low))
+            p.ending = "blob"
         }
         _ => fail .Unsupported { what: "COPY with FORMAT $format" },
     }
@@ -89,6 +105,11 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
         if !named { p.pattern = "{uuid}" } else if !p.pattern.contains("{uuid") { fail said("APPEND needs a {uuid} in FILENAME_PATTERN") }
     }
     if p.spread && p.parts.len() > 0 { fail .Unsupported { what: "PER_THREAD_OUTPUT with PARTITION_BY" } }
+    if p.sorted && p.spread { fail said("PER_THREAD_OUTPUT can't be combined with ORDER_BY") }
+    if p.stats_back && p.text is .Some(_) { fail said("RETURN_STATS is for files of Parquet") }
+    if p.stats_back && p.files_back { fail said("RETURN_FILES can't be combined with RETURN_STATS, which names the files too") }
+    if p.temporary && p.many() { fail said("USE_TMP_FILE is for a single file, and there may be several with the other options") }
+    if p.in_order { fail .Unsupported { what: if p.many() { "PRESERVE_ORDER with several files" } else { "PRESERVE_ORDER. ORDER BY in the query orders the rows" } } }
     if !p.empty && p.many() { fail .Unsupported { what: "WRITE_EMPTY_FILE with several files" } }
     p
 }
@@ -105,8 +126,33 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
                 x => fail at_error(o.at, "COMPRESSION is uncompressed, snappy, gzip, zstd or lz4, not $x"),
             }
         }
-        "row_group_size" => { p.opt.group_rows = whole_number(o)? }
-        "row_groups_per_file" => { p.file_groups = .Some(whole_number(o)?) }
+        "row_group_size" | "batch_size" => {
+            p.opt.group_rows = whole_number(o)?
+            if p.opt.group_rows == std.u64.MAX { fail at_error(o.at, "${std.text.upper(o.name)} is too large") }
+        }
+        // Row groups of more than 4 GB are more than a reader can take.
+        "row_group_size_bytes" | "batch_size_bytes" => {
+            p.opt.group_bytes = std.num.min(size_of(o)?, std.u32.MAX.to_u64())
+            p.opt.count_plain = true
+            p.opt.least_rows = 1
+        }
+        "data_page_size_limit" if p.text is .None => { p.opt.page_bytes = bytes_up_to(o, PAGE_LIMIT)? }
+        "string_dictionary_page_size_limit" if p.text is .None => { p.opt.dict_bytes = bytes_up_to(o, DICTIONARY_LIMIT)? }
+        "dictionary_size_limit" if p.text is .None => {
+            p.opt.dict_values = std.text.parse_u64(one_value(o)?) catch { _ => fail at_error(o.at, "DICTIONARY_SIZE_LIMIT is a whole number, 0 for no dictionaries") }
+        }
+        "parquet_version" if p.text is .None => {
+            p.opt.deltas = match std.text.lower(one_value(o)?) {
+                "v1" => false,
+                "v2" => true,
+                x => fail at_error(o.at, "PARQUET_VERSION is V1 or V2, not $x"),
+            }
+        }
+        "order_by" => {
+            if o.order.len() == 0 { fail at_error(o.at, "ORDER_BY needs columns") }
+            p.sorted = true
+        }
+        "row_groups_per_file" | "batches_per_file" => { p.file_groups = .Some(whole_number(o)?) }
         "file_size_bytes" => { p.file_bytes = .Some(size_of(o)?) }
         "per_thread_output" => { p.spread = switched(o)? }
         "partition_by" => {
@@ -134,6 +180,8 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
             if p.bloom is .Some(b) { p.bloom = .Some(pqwrite.Bloom { false_share: x, most: b.most, coded: b.coded }) }
         }
         "return_files" => { p.files_back = switched(o)? }
+        "return_stats" => { p.stats_back = switched(o)?; p.opt.count_groups = p.stats_back }
+        "return_column_types" => { p.types_back = switched(o)? }
         "write_empty_file" => { p.empty = switched(o)? }
         "kv_metadata" if p.text is .None => {
             if o.keys.len() == 0 { fail at_error(o.at, "KV_METADATA is written as {name: 'value'}") }
@@ -141,10 +189,10 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
         }
         "field_ids" if p.text is .None => { p.ids = field_ids(o)? }
         // Files always appear whole.
-        "use_tmp_file" => { let _ = switched(o)? }
-        "preserve_order" => { if switched(o)? { fail unsupported("PRESERVE_ORDER. ORDER BY in the query orders the rows") } }
+        "use_tmp_file" => { let _ = switched(o)?; p.temporary = true }
+        "preserve_order" => { p.in_order = switched(o)? }
         x if p.text is .Some(_) => fail at_error(o.at, "COPY has no option $x for text. ${text_options()}"),
-        x => fail at_error(o.at, "COPY has no option $x here. It has format, compression, row_group_size, row_groups_per_file, file_size_bytes, per_thread_output, partition_by, write_partition_columns, hive_file_pattern, overwrite, overwrite_or_ignore, append, filename_pattern, file_extension, return_files, write_empty_file, write_bloom_filter, bloom_filter_false_positive_ratio, field_ids, kv_metadata, use_tmp_file and preserve_order"),
+        x => fail at_error(o.at, "COPY has no option $x here. It has format, compression, row_group_size, row_group_size_bytes, row_groups_per_file, file_size_bytes, data_page_size_limit, dictionary_size_limit, string_dictionary_page_size_limit, parquet_version, per_thread_output, partition_by, order_by, write_partition_columns, hive_file_pattern, overwrite, overwrite_or_ignore, append, filename_pattern, file_extension, return_files, return_stats, return_column_types, write_empty_file, write_bloom_filter, bloom_filter_false_positive_ratio, field_ids, kv_metadata, use_tmp_file and preserve_order"),
     }
 }
 
@@ -217,6 +265,13 @@ priv fn whole_number(o: sql.CopyOption) -> u64 fails { exec.Error } {
     n
 }
 
+/// A whole number of bytes, up to `most`.
+priv fn bytes_up_to(o: sql.CopyOption, most: u64) -> u64 fails { exec.Error } {
+    let n: u64 = whole_number(o)?
+    if n > most { fail at_error(o.at, "${std.text.upper(o.name)} is at most $most") }
+    n
+}
+
 /// Bytes, as a number or as `'100MB'`.
 priv fn size_of(o: sql.CopyOption) -> u64 fails { exec.Error } {
     let s: str = std.text.lower(one_value(o)?)
@@ -237,17 +292,56 @@ priv fn size_of(o: sql.CopyOption) -> u64 fails { exec.Error } {
 }
 
 /// The query whose rows are the answer.
-priv fn copy_answer(n: u64, files: Vec<str>, files_back: bool) -> str {
-    if !files_back { return "SELECT $n AS \"Count\"" }
-    if files.len() == 0 { return "SELECT $n AS \"Count\", CAST([] AS VARCHAR[]) AS \"Files\"" }
-    let rows: Vec<str> = ["('${f.replace("'", "''")}')" for f in files]
-    "SELECT $n AS \"Count\", list(f) AS \"Files\" FROM (VALUES ${std.text.join(rows, ", ")}) t(f)"
+priv fn copy_answer(n: u64, files: Vec<str>, files_back: bool, columns: Option<str>) -> str {
+    let more: str = if columns is .Some(x) { ", $x AS columns" } else { "" }
+    if !files_back { return "SELECT $n AS \"Count\"$more" }
+    if files.len() == 0 { return "SELECT $n AS \"Count\", CAST([] AS VARCHAR[]) AS \"Files\"$more" }
+    let rows: Vec<str> = ["(${sql_text(f)})" for f in files]
+    "SELECT $n AS \"Count\", list(f) AS \"Files\"$more FROM (VALUES ${std.text.join(rows, ", ")}) t(f)"
 }
 
 priv fn copy_out(j: Job, c: sql.CopyTo, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (text, trace, scans) = copy_files(j, c, mut lake, pool)?
+    let out: Answer = answer_to(j, text, pool)?
+    out.runner.trace = move trace
+    out.runner.scans = move scans
+    out
+}
+
+/// Carries out `copies`, one after another, and then the query or the COPY `s`, which reads their answers.
+priv fn copy_before(j: Job, copies: Vec<sql.CopyTo>, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let done: Vec<sql.Query> = []
+    for c in copies {
+        let (text, _, _) = copy_files(j, sql.CopyTo { query: with_answers(c.query, done), ..c.clone() }, mut lake, pool)?
+        done.push(answer_query(text)?)
+    }
+    match s {
+        .Query { query } => run_query(j, with_answers(query, done), mut lake, pool)?,
+        .Copy { copy } => copy_out(j, sql.CopyTo { query: with_answers(copy.query, done), ..copy.clone() }, mut lake, pool)?,
+        _ => fail .Unsupported { what: "this statement behind a COPY in WITH" },
+    }
+}
+
+priv fn answer_query(text: str) -> sql.Query fails { Error } {
+    let (s, _) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let .Query { query } = move s else { fail said("COPY has no answer") }
+    move query
+}
+
+/// `q`, whose WITH reads the answers `done` of the copies that it names.
+priv fn with_answers(q: sql.Query, done: Vec<sql.Query>) -> sql.Query {
+    let out: sql.Query = q.clone()
+    for c in mut out.with { if c.copy > 0 && c.copy <= done.len() { c.query = [done[c.copy - 1].clone()] } }
+    out
+}
+
+/// Writes the files of `c`. Its answer is that of the query which comes back, with the steps and scans that it took.
+priv fn copy_files(j: Job, c: sql.CopyTo, mut lake: Lake, pool: objstore.Pool) -> (str, Vec<str>, Vec<(str, scan.ScanStats)>) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
     may_open(lake)?
     let p: CopyPlan = copy_plan(c, j.text)?
-    let q: Prepared = prepare_query(c.query, j.text, j.known, mut lake, pool)?
+    let q: Prepared = prepare_query(c.query, j.text, j.known, mut lake, pool, scan.ScanOptions {}, p.text is .None)?
+    // As the query has them, not as texts of a given format.
+    let columns: Option<str> = if p.types_back { .Some(columns_told(q.statement)) } else { .None }
     if p.text is .Some(t) { if with_formats(c.query, q.statement, t)? is .Some(x) { q = prepare_query(x, j.text, j.known, mut lake, pool)? } }
     let parts: Vec<u64> = lay_out(mut q.statement, p)?
     let width: u64 = q.statement.output.len() - if p.keep_parts { 0 } else { parts.len() }
@@ -279,10 +373,7 @@ priv fn copy_out(j: Job, c: sql.CopyTo, mut lake: Lake, pool: objstore.Pool) -> 
         for u in w.sent { new.insert(u.clone(), true) }
         pool.remove_all([u.clone() for u in there if new.lookup(u) is .None]) catch { e => fail store_failed(e) }
     }
-    let out: Answer = answer_to(j, copy_answer(n, [objstore.plain_url(u) for u in w.sent], w.plan.files_back), pool)?
-    out.runner.trace = w.trace.clone()
-    out.runner.scans = w.scans.clone()
-    out
+    (if w.plan.stats_back { files_answer(w.told, w.sent, columns) } else { copy_answer(n, [objstore.plain_url(u) for u in w.sent], w.plan.files_back, columns) }, w.trace.clone(), w.scans.clone())
 }
 
 priv fn store_failed(e: objstore.StoreError) -> Error { .Ledger { error: .Store { error: e.clone() } } }
@@ -410,7 +501,7 @@ priv fn all_rows(move each: Vec<Result<u64, Error>>) -> Result<u64, Error> {
 /// Makes the files of `x` its own. Says whether both have one of the same name: two values that a directory's name doesn't tell apart, such as
 /// texts that aren't UTF-8, may have gone to different tasks.
 priv fn Copying.take_over(mut w: Copying, move x: Copying) -> bool {
-    let Copying { open, made, sent, ready, outgrown, .. } = move x
+    let Copying { open, made, sent, told, ready, outgrown, .. } = move x
     let met: bool = false
     for (dir, n) in made.entries() {
         met = met || w.made.contains(dir)
@@ -422,6 +513,7 @@ priv fn Copying.take_over(mut w: Copying, move x: Copying) -> bool {
     }
     for r in move ready { w.ready.push(move r) }
     for u in move sent { w.sent.push(move u) }
+    for t in move told { w.told.push(move t) }
     w.outgrown = w.outgrown || outgrown
     met
 }
@@ -546,7 +638,8 @@ priv fn SharedFiles.end(names: SharedFiles, mut open: Vec<(pqwrite.File, objstor
     open[0].0.notes = plan.notes.clone()
     open[0].0.finish(s[0], plan.opt)
     let url: str = open[0].1.url.clone()
-    let _ = names.change(|mut w: Copying| -> Result<str, Error> { w.note_sent(url, pool); .Ok("") })?
+    let told: Vec<FileTold> = if plan.stats_back { [file_told(url, open[0].0, s[0], "")] } else { [] }
+    let _ = names.change(|mut w: Copying| -> Result<str, Error> { for t in told { w.told.push(t.clone()) }; w.note_sent(url, pool); .Ok("") })?
     let done: Result<(), objstore.StoreError> = try {
         open[0].1.add_buffers(pool, open[0].0.take_buffers())?
         open[0].1.finish(pool)?
@@ -644,7 +737,7 @@ priv fn copy_pieces(mut a: Answer, mut w: Copying, s: Statement, source: Map<u64
         w.add(a, schema, [], pool)?
     }
     if rows == 0 {
-        if w.parts.len() > 0 || !w.plan.empty { return }
+        if w.parts.len() > 0 || w.plan.sorted || !w.plan.empty { return }
         w.open.push(w.new_file(schema, ""))
     }
     w.end_files(schema, pool)?
@@ -661,7 +754,7 @@ priv fn copy_text(mut a: Answer, mut w: Copying, t: exec.TextPlan, s: Statement,
     let at = Piece { rows: most, loosely: w.parts.len() == 0 }
     while a.open_piece(mut at)? { w.add(a, [], columns, pool)? }
     if rows == 0 {
-        if w.parts.len() > 0 || !w.plan.empty { return }
+        if w.parts.len() > 0 || w.plan.sorted || !w.plan.empty { return }
         w.open.push(w.new_file([], ""))
     }
     w.end_files([], pool)?
@@ -721,10 +814,18 @@ priv fn files_there(dir: str, c: Conflict, pool: objstore.Pool) -> Vec<str> need
 
 /// The fields that columns are read from as they are, by column.
 priv fn origins(p: Prepared) -> Map<u64, tabular.Field> {
-    let found: Map<u64, tabular.Field> = Map.new()
+    let out: Map<u64, tabular.Field> = Map.new()
+    for (id, t, i) in origin_places(p) { out.insert(id, p.tables[t].table.fields[i].clone()) }
+    out
+}
+
+/// The columns of the result that are read as they are, each with its table and the number of its field there.
+priv fn origin_places(p: Prepared) -> Vec<(u64, u64, u64)> {
+    let found: Map<u64, (u64, u64)> = Map.new()
     let same: Map<u64, u64> = Map.new()
     trace_back(p.statement.plan, p.tables, mut found, mut same)
     for q in p.statement.shared { trace_back(q, p.tables, mut found, mut same) }
+    let out: Vec<(u64, u64, u64)> = []
     for id in p.statement.output {
         let k: u64 = id
         let steps: u64 = 0
@@ -733,18 +834,15 @@ priv fn origins(p: Prepared) -> Map<u64, tabular.Field> {
             k = next
             steps += 1
         }
-        if found.lookup(k) is .Some(f) { found.insert(id, f.clone()) }
+        if found.lookup(k) is .Some(at) { out.push((id, at.0, at.1)) }
     }
-    found
+    out
 }
 
-priv fn trace_back(p: Plan, tables: Vec<TableInfo>, mut found: Map<u64, tabular.Field>, mut same: Map<u64, u64>) {
+priv fn trace_back(p: Plan, tables: Vec<TableInfo>, mut found: Map<u64, (u64, u64)>, mut same: Map<u64, u64>) {
     match p {
         // A row's number and the name of its file are columns of no field.
-        .Scan { table, ids, fields, .. } => {
-            let have: view Vec<tabular.Field> = tables[table].table.fields
-            for i in 0..ids.len() { if fields[i] < have.len() { found.insert(ids[i], have[fields[i]].clone()) } }
-        }
+        .Scan { table, ids, fields, .. } => { for i in 0..ids.len() { if fields[i] < tables[table].table.fields.len() { found.insert(ids[i], (table, fields[i])) } } }
         .Project { items, .. } => { for (id, e) in items { if e.op == .Col && e.v.to_u64() != id { same.insert(id, e.v.to_u64()) } } }
         .Aggregate { agg, .. } => { for (id, e) in agg.keys { if e.op == .Col && e.v.to_u64() != id { same.insert(id, e.v.to_u64()) } } }
         _ => {}
@@ -791,7 +889,9 @@ priv fn copied_fields(called: Vec<str>, types: Vec<exec.Type>, shapes: Vec<Vec<t
             .TimestampTz => .TimestampTz,
             .TimestampNs => .TimestampNs,
             .TimestampTzNs => .TimestampTzNs,
-            .Text | .Bit | .Vast | .TimeNs | .TimeTz | .Enum(_) | .Collated(_) => .Text,
+            .TimeNs => .TimeNs,
+            .TimeTz => .TimeTz,
+            .Text | .Bit | .Vast | .Enum(_) | .Collated(_) => .Text,
             .Json => .Json,
             .Blob => .Binary,
             .Uuid => .Uuid,
@@ -808,7 +908,7 @@ priv fn copied_fields(called: Vec<str>, types: Vec<exec.Type>, shapes: Vec<Vec<t
             nested[i].id = -1
             if nested[i].form == .Value && kind_named(nested[i].detail) is .Some(k) {
                 nested[i].typ = file_type(k) ?? nested[i].typ
-                nested[i].detail = ""
+                if !scan.is_number_name(nested[i].detail) { nested[i].detail = "" }
             }
         }
         out.push(tabular.Field { id: -1, name: move name, typ: t, required: false, initial: .Null, label: label, nested: move nested })
@@ -825,6 +925,8 @@ priv fn file_type(t: exec.Type) -> Option<tabular.Type> {
         .Whole(.I128) => .Some(.Decimal { precision: 38, scale: 0 }),
         .Single => .Some(.Float),
         .TimestampS | .TimestampMs => .Some(.Timestamp),
+        .TimeNs => .Some(.TimeNs),
+        .TimeTz => .Some(.TimeTz),
         _ => .None,
     }
 }
@@ -870,7 +972,7 @@ priv fn telling_type(t: exec.Type) -> tabular.Type {
 }
 
 /// Whether [[directory_named]] can name the directory of a value of type `t`. Of the others a value says too little by itself.
-priv fn names_directory(t: exec.Type) -> bool { t is .Bool | .Int | .Whole(_) | .Decimal { .. } | .Double | .Single | .Date | .Time | .Timestamp | .TimestampTz | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTzNs | .Text | .Json | .Uuid }
+priv fn names_directory(t: exec.Type) -> bool { t is .Bool | .Int | .Whole(_) | .Decimal { .. } | .Double | .Single | .Date | .Time | .Timestamp | .TimestampTz | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTzNs | .TimeNs | .TimeTz | .Text | .Json | .Uuid }
 
 /// The directory of partition `part` of columns `labels`, as [[directory_of]] names it by a row.
 fn directory_named(labels: Vec<(str, exec.Type)>, part: Vec<tabular.Datum>) -> str {
@@ -899,8 +1001,8 @@ fn directory_named(labels: Vec<(str, exec.Type)>, part: Vec<tabular.Datum>) -> s
 priv fn directory_value(v: Option<str>) -> str {
     match v {
         .None => NO_VALUE,
-        // A value that is the name for nulls has to look different.
-        .Some(x) => if x == NO_VALUE { "%5F${x[1..x.len()]}" } else { objstore.encode_part(x) },
+        // A value that is the name for nulls has to look different, also where file names have no case.
+        .Some(x) => if std.text.eq_ignore_ascii_case(x, NO_VALUE) { "%5F${x[1..x.len()]}" } else { objstore.encode_part(x) },
     }
 }
 
@@ -946,6 +1048,8 @@ priv struct Copying {
     priv head: Vec<u8> = [],
     /// Every file that may be there.
     priv sent: Vec<str> = [],
+    /// What is in them, if the statement asks for it.
+    priv told: Vec<FileTold> = [],
     /// Files that were there before.
     priv there: Vec<str> = [],
     /// Set when a number doesn't fit in its column of a schema that was made before there were rows.
@@ -983,6 +1087,7 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
     let plan: Option<exec.TextPlan> = w.plan.text.clone()
     let workers: u64 = w.workers
     let rows: u64 = a.rows_in(w.memory / 16)
+    let guess: std.sync.Atomic<u64> = opt.first_guess()
     let held: std.sync.Mutex<Option<Copying>> = std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank)))
     let bad: Option<Error> = .None
     // A task can't be given what it takes apart, so it takes it from here.
@@ -1005,8 +1110,8 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
         let (placed, made): (Result<(), Error>, Vec<Made>) = scope {
             let placing: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { place_made(held, before, a, batches, spread.order, s, pool) }
             let made: Vec<Made> = std.tasks.par_map_dynamic<u64, Made>(wave, 1, |k: u64| -> Made {
-                if plan is .Some(t) { return Made { batch: k, chunks: .Ok([]), text: text_batch(t, a, columns, spread.order, batches[k]) } }
-                Made { batch: k, chunks: try encode_batch(a, Picked {}, s[0], spread.order, batches[k], opt) }
+                if plan is .Some(t) { return Made { batch: k, groups: .Ok([]), text: text_batch(t, a, columns, spread.order, batches[k]) } }
+                Made { batch: k, groups: try encode_groups(a, Picked {}, s[0], spread.order, batches[k], opt, guess) }
             })
             (placing.join_ok(), move made)
         }
@@ -1020,10 +1125,10 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
     if bad is .Some(e) { fail e }
 }
 
-/// A batch of [[Copying.add]], as a row group or as text.
+/// A batch of [[Copying.add]], as row groups or as text.
 priv struct Made {
     batch: u64,
-    chunks: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>,
+    groups: Result<Vec<pqwrite.Group>, pqwrite.WriteError>,
     text: Vec<u8> = [],
 }
 
@@ -1042,15 +1147,27 @@ priv fn Copying.place(mut w: Copying, move made: Vec<Made>, a: Answer, batches: 
         let b: Batch = batches[m.batch]
         let last: bool = !w.pieces && (m.batch + 1 == batches.len() || batches[m.batch + 1].part != b.part)
         let dir: str = if w.plan.hive && w.parts.len() > 0 { directory_of(a, w.parts, exec.row_at(order, b.from)) } else { "" }
-        let o: u64 = w.file_for(dir, s, pool)?
-        if plan is .Some(t) { t.join(mut w.open[o].f, std.mem.take(mut m.text)) } else { match move m.chunks {
-            .Ok(chunks) => w.open[o].f.append_group(s[0], b.to - b.from, move chunks),
+        if plan is .Some(t) {
+            let o: u64 = w.file_for(dir, s, pool)?
+            t.join(mut w.open[o].f, std.mem.take(mut m.text))
+            if w.is_full(o) || last { w.end_file(o, s, pool)? }
+            continue
+        }
+        let groups: Vec<pqwrite.Group> = match move m.groups {
+            .Ok(gs) => move gs,
             .Err(e) => {
                 w.outgrown = w.plan.opt.count_digits && e is .Range { .. }
                 fail write_error(e)
             }
-        } }
-        if w.is_full(o) || last { w.end_file(o, s, pool)? }
+        }
+        let left: u64 = groups.len()
+        for g in move groups {
+            let pqwrite.Group { rows, chunks } = move g
+            let o: u64 = w.file_for(dir, s, pool)?
+            w.open[o].f.append_group(s[0], rows, move chunks)
+            left -= 1
+            if w.is_full(o) || last && left == 0 { w.end_file(o, s, pool)? }
+        }
     }
     w.trim(s, pool)?
 }
@@ -1062,6 +1179,7 @@ priv fn Copying.is_full(w: Copying, k: u64) -> bool { w.open[k].f.size() >= (w.p
 priv fn Copying.start_over(mut w: Copying, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
     for o in mut w.open { if std.mem.take(mut o.begun) is .Some(u) { u.drop(pool) } }
     pool.remove_all(std.mem.take(mut w.sent)) ?? ()
+    w.told.clear()
     w.open.clear()
     w.made.clear()
     w.ready.clear()
@@ -1138,6 +1256,7 @@ priv fn Copying.end_file(mut w: Copying, k: u64, s: Vec<pqwrite.Schema>, pool: o
     if w.open[k].begun is .Some(_) { w.write_out(k, pool)? }
     let o: OpenFile = w.open.remove(k) catch { _ => fail said("no such file is open") }
     if std.mem.take(mut o.begun) is .Some(u) {
+        if w.plan.stats_back { w.told.push(file_told(u.url, o.f, s[0], o.dir)) }
         w.note_sent(u.url, pool)
         u.finish(pool) catch {
             e => {
@@ -1148,6 +1267,7 @@ priv fn Copying.end_file(mut w: Copying, k: u64, s: Vec<pqwrite.Schema>, pool: o
         return
     }
     let url: str = w.next_name(o.dir)?
+    if w.plan.stats_back { w.told.push(file_told(url, o.f, s[0], o.dir)) }
     w.waiting += o.f.size()
     w.ready.push((move url, o.f.take()))
     if w.waiting >= SEND_BYTES || w.ready.len() >= 1_000 { w.send(pool)? }
@@ -1196,6 +1316,22 @@ pub fn Answer.fitted_types(a: Answer) -> Vec<exec.Type> {
         .Decimal { precision, scale } if exceeds(a.column(c), precision) => exec.Type.Decimal { precision: 38, scale: scale },
         t => t,
     } for c in 0..a.types.len()]
+}
+
+/// The same for an answer on disk, read in pieces of `rows` rows if any column can have such a number. Fails for one that no type has.
+pub fn Answer.types_on_disk(mut a: Answer, rows: u64) -> Vec<exec.Type> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let types: Vec<exec.Type> = a.types.clone()
+    let any: bool = false
+    for c in 0..types.len() { any = any || types[c].is_exact() || a.has_huge(c) }
+    if !any { return types }
+    let at = Piece { rows: rows, unordered: true }
+    while a.open_piece(mut at)? {
+        if a.too_wide(false) is .Some(c) { fail .Overflow { what: "column ${a.names[c]} has a number of more than 38 digits" } }
+        let here: Vec<exec.Type> = a.fitted_types()
+        for c in 0..types.len() { if here[c] != a.types[c] { types[c] = here[c] } }
+    }
+    a.rewind(at)
+    types
 }
 
 /// Whether the values of column `c`, a decimal, have no more digits than its type says.

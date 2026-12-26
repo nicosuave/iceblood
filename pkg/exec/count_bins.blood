@@ -5,8 +5,8 @@
 /// And if one worker's table alone has `n` groups with a share of `t`, no group with less than `t` matters. What a bin holds below
 /// that is dropped where it is, with its strings, so the merge only gets the groups that may win. `HAVING count(*) > x` gives `t` by itself.
 ///
-/// One worker's shares give a low `t` when the rows of the first groups are spread over all of them. So the groups that are the first
-/// `n` of some worker are looked up in the tables of all, which gives `n` groups with the sum of their shares, as the threshold
+/// One table's shares give a low `t` when the rows of the first groups are spread over all of them. So the groups that are among the first
+/// `n` of some table are added up, and those with the most are looked up in all tables, which gives `n` groups with the sum of their shares, as the threshold
 /// algorithm does for ranked lists (Fagin, Lotem and Naor).
 ///
 /// The bins are ClickHouse's (`AdaptiveTopKPruning`, 2^18 of them). It fills them while the workers scan and raises `t` as partitions
@@ -82,7 +82,6 @@ priv struct Weighed {
 @overflow(wrap)
 priv fn Worker.weigh(w: Worker, from: Shares, want: u64) -> Weighed {
     let out = Weighed { floor: 0, total: 0, negative: false }
-    let room: u64 = std.num.max(want * 2, LEAST_NEAR)
     let near: Vec<i64> = []
     for x in w.parts {
         let xs: [i64] = x.shares(from)
@@ -96,15 +95,22 @@ priv fn Worker.weigh(w: Worker, from: Shares, want: u64) -> Weighed {
         // Where nobody looked for equal keys, `want` groups may be fewer.
         let sure: u64 = if x.loose { x.alone } else { x.n }
         if want == 0 || sure < want { continue }
-        near.clear()
-        for v in xs[0..sure] {
-            if v <= out.floor { continue }
-            near.push(v)
-            if near.len() == room { out.floor = nth_most(mut near, want) }
-        }
-        if near.len() >= want { out.floor = nth_most(mut near, want) }
+        out.floor = reached_by(xs[0..sure], want, out.floor, mut near)
     }
     out
+}
+
+/// What `want` of `xs` reach, if that is more than `least`.
+priv fn reached_by(xs: [i64], want: u64, least: i64, mut near: Vec<i64>) -> i64 {
+    let room: u64 = std.num.max(want * 2, LEAST_NEAR)
+    let out: i64 = least
+    near.clear()
+    for v in xs {
+        if v <= out { continue }
+        near.push(v)
+        if near.len() == room { out = nth_most(mut near, want) }
+    }
+    if near.len() >= want { nth_most(mut near, want) } else { out }
 }
 
 /// Counts the pairs of state `s` that each group has.
@@ -127,7 +133,7 @@ priv fn Worker.weigh_pairs(w: Worker, s: u64, want: u64) -> Weighed {
         let sure: u64 = if x.loose { x.alone } else { x.n }
         // The same string may have several numbers.
         if want == 0 || sure < want || x.states[s].spec.names != .None { continue }
-        let first: Vec<u32> = best_places(x.pairs, sure, -1, want, true)
+        let first: Vec<u32> = best_places(x.pairs, sure, -1, want, true).sure
         let least: i64 = std.i64.MAX
         for g in first { least = std.num.min(least, x.pairs[g.to_u64()]) }
         if first.len() < want || least <= out.floor { continue }
@@ -162,17 +168,64 @@ priv fn nth_most(mut xs: Vec<i64>, n: u64) -> i64 requires n > 0 && n <= xs.len(
     xs[0]
 }
 
-/// The part and place of each of the groups with a share of at least `floor`, but no more than `most`.
-priv fn Worker.leaders(w: Worker, from: Shares, floor: i64, most: u64) -> Vec<(u64, u64)> {
+/// So many first groups of tables are added up at most, about.
+priv const ADDED_LEADERS: u64 = 16_384
+
+/// Where some groups are that are among the first ones of a table: worker, part and place.
+priv struct Leaders {
+    priv at: Vec<(u64, u64, u64)>,
+    /// What `want` of them are sure to have.
+    priv floor: i64,
+}
+
+/// The part and place of up to `most` of the first `want` groups of each table.
+priv fn Worker.leaders(w: Worker, from: Shares, want: u64, most: u64) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
-    if floor <= 0 { return out }
+    let near: Vec<i64> = []
     for q in 0..w.parts.len() {
         let xs: [i64] = w.parts[q].shares(from)
+        let least: i64 = std.num.max(reached_by(xs[0..w.parts[q].n], std.num.min(want, std.num.max(w.parts[q].n, 1)), 0, mut near), 1)
+        let some: u64 = 0
         for i in 0..w.parts[q].n {
-            if xs[i] < floor { continue }
-            if out.len() == most { return out }
+            if xs[i] < least { continue }
             out.push((q, i))
+            some += 1
+            if some == most { break }
         }
+    }
+    out
+}
+
+/// The first groups of all tables with the shares that they have where they are among the first ones. One table only has a part of a frequent key's
+/// rows, and a different one each time, so none of them tells how much its first groups have.
+priv fn find_leaders(p: Prog, ws: Vec<Worker>, from: Shares, want: u64, parts: u64) -> Leaders needs { std.tasks.Tasks } {
+    let most: u64 = std.num.min(want, std.num.max(ADDED_LEADERS / parts, 1))
+    let found: Vec<Vec<(u64, u64)>> = std.tasks.par_map<Worker, Vec<(u64, u64)>>(ws, |w: Worker| -> Vec<(u64, u64)> { w.leaders(from, want, most) })
+    let keys = parquet.StrTable.new()
+    let out = Leaders { at: [], floor: 0 }
+    let sums: Vec<i64> = []
+    let key: Vec<u8> = []
+    for k in 0..ws.len() {
+        for (q, i) in found[k] {
+            ws[k].put_key(p, q, i, mut key)
+            let g: u64 = keys.intern(key).to_u64()
+            if g == sums.len() {
+                sums.push(0)
+                out.at.push((k, q, i))
+            }
+            sums[g] = std.i64.saturating_add(sums[g], ws[k].parts[q].shares(from)[i])
+        }
+    }
+    if sums.len() < want { return out }
+    let sorted: Vec<i64> = sums.clone()
+    out.floor = nth_most(mut sorted, want)
+    let looked: u64 = want * 2 * ws.len()
+    if sums.len() > looked {
+        sorted = sums.clone()
+        let bar: i64 = nth_most(mut sorted, looked)
+        let kept: Vec<(u64, u64, u64)> = []
+        for g in 0..sums.len() { if sums[g] >= bar && kept.len() < looked { kept.push(out.at[g]) } }
+        out.at = move kept
     }
     out
 }
@@ -198,19 +251,17 @@ priv fn Worker.put_key(w: Worker, p: Prog, q: u64, i: u64, mut out: Vec<u8>) {
 
 priv fn put_eight(mut out: Vec<u8>, v: i64) { for b in 0..8i64 { out.push(((v >> (b * 8)) & 255).to_u8()) } }
 
-/// A count that `want` groups are sure to reach: the leaders of each worker with their shares in all tables, which are found by their
+/// A count that `want` groups are sure to reach: `leaders` with their shares in all tables, which are found by their
 /// `bins`. A share that is missed only lowers it.
-priv fn leaders_floor(p: Prog, ws: Vec<Worker>, from: Shares, found: Vec<Weighed>, bins: [Vec<Vec<u32>>], bits: u64, want: u64) -> i64 needs { std.tasks.Tasks } {
+priv fn leaders_floor(p: Prog, ws: Vec<Worker>, from: Shares, leaders: Leaders, bins: [Vec<Vec<u32>>], bits: u64, want: u64) -> i64 needs { std.tasks.Tasks } {
     let keys = parquet.StrTable.new()
     let marks: Vec<u64> = Vec.filled<u64>((1u64 << bits) / 64 + 1, 0)
     let key: Vec<u8> = []
-    for k in 0..ws.len() {
-        for (q, i) in ws[k].leaders(from, found[k].floor, want * 2) {
-            ws[k].put_key(p, q, i, mut key)
-            let _ = keys.intern(key)
-            let b: u64 = bins[k][q][i].to_u64()
-            marks[b / 64] = marks[b / 64] | (1u64 << (b % 64))
-        }
+    for (k, q, i) in leaders.at {
+        ws[k].put_key(p, q, i, mut key)
+        let _ = keys.intern(key)
+        let b: u64 = bins[k][q][i].to_u64()
+        marks[b / 64] = marks[b / 64] | (1u64 << (b % 64))
     }
     if keys.len() < want { return 0 }
     let each: Vec<u64> = [k for k in 0..ws.len()]
@@ -302,11 +353,14 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
         likely = std.i64.saturating_add(likely, f.floor)
     }
     let looks: bool = least is .None && !(from is .Pairs(_)) && want * 2 * ws.len() <= MOST_LEADERS
+    let leaders: Leaders = if looks { find_leaders(p, ws, from, want, parts) } else { Leaders { at: [], floor: 0 } }
+    floor = std.num.max(floor, leaders.floor)
     if !looks { likely = floor }
-    let bits: u64 = COUNT_BITS + if likely.to_u64() / 4 < total >> COUNT_BITS { MORE_BITS } else { 0 }
+    // By what is sure: the floors of the workers may add up to far more than any group has.
+    let bits: u64 = COUNT_BITS + if floor.to_u64() / 4 < total >> COUNT_BITS { MORE_BITS } else { 0 }
     // Most bins reach what the average one holds. Where workers have other groups first, the floor is well below what theirs add up to.
     let mean: u64 = total >> bits
-    if floor <= 0 || likely.to_u64() / (if looks && ws.len() > 1 { HOPED } else { 1 }) <= mean { return }
+    if floor <= 0 || floor.to_u64() <= mean + mean / 2 && likely.to_u64() / (if looks && ws.len() > 1 { HOPED } else { 1 }) <= mean { return }
     let size: u64 = 1u64 << bits
     let keyed: Vec<bool> = Vec.filled<bool>(used.len(), false)
     for r in p.outs { if p.meta[r.to_u64()].names is .Own(d) { keyed[d] = true } }
@@ -330,7 +384,7 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
         bins.push(move b)
         shares.push(move s)
     }
-    if looks { floor = std.num.max(floor, leaders_floor(p, ws, from, found, bins, bits, want)) }
+    if looks { floor = std.num.max(floor, leaders_floor(p, ws, from, leaders, bins, bits, want)) }
     if floor.to_u64() <= mean + mean / 2 { return }
     // A full bin may hold any number.
     let enough: u64 = std.num.min(floor.to_u64() >> shift, FULL)

@@ -7,6 +7,7 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
         if absent { return }
         fail .Catalog { error: .NoTable { name: name.clone() } }
     }
+    if alter_generated(o, a, mut lake, pool)? { return }
     match a {
         .AddColumn { column, absent: unless } => {
             if unless && column_called(o, column.name) is .Some(_) { return }
@@ -23,12 +24,23 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
             if column.name.contains(".") { fail .Unsupported { what: "such a default for a field inside a struct" } }
             with_default(j, name, column, mut lake, pool)?
         }
-        .DropColumn { name: c, absent: unless } => {
+        .DropColumn { name: c, absent: unless, cascade } => {
             if unless && column_called(o, c) is .None { return }
             keep_members(o, c)?
-            evolved(o, .Drop { name: c.clone() }, false, mut lake, pool)?
+            let own: Vec<str> = if column_called(o, c) is .Some(f) { ["${iceberg.RULE_KEY}$r" for r in rules_with(o, f)?] } else { [] }
+            own.append_cloned(generated_with(o, c, cascade)?)
+            if c.contains(".") { rules_of_struct(o, c)? }
+            evolved(o, .Drop { name: c.clone(), props: own }, false, mut lake, pool)?
         }
-        .RenameColumn { from, to } => evolved(o, .Rename { name: from.clone(), to: to.clone() }, false, mut lake, pool)?,
+        .AddConstraint { constraint, absent: unless } => {
+            if unless && o.table.rules.any(|r: tabular.Rule| -> bool { std.text.eq_ignore_ascii_case(r.name, constraint.name) }) { return }
+            add_constraint(j, name, constraint, mut lake, pool)?
+        }
+        .DropConstraint { name: c, absent: unless } => drop_constraint(o, c, unless, mut lake, pool)?,
+        .RenameColumn { from, to } => {
+            if from.contains(".") { rules_of_struct(o, from)? }
+            evolved(o, .Rename { name: from.clone(), to: to.clone() }, false, mut lake, pool)?
+        }
         .RenameTable { to } => {
             if !in_catalog(name, lake) { fail .Unsupported { what: "renaming a table outside a catalog, since its metadata names its files by their place" } }
             let full: Vec<str> = full_name(name, lake)
@@ -49,6 +61,17 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
                 // Metadata alone, where readers can widen what is stored.
                 let wider: bool = if whole is .Some(f) { f.nested.len() == 0 && (f.declared == own || holds_told(f, t, own)) && (f.label == t || ledger.can_become(f.label, t, o.table.version)) } else { true }
                 if wider {
+                    // A CHECK sees the SQL type and collation even when the data files stay the same.
+                    if c.contains(".") { rules_of_struct(o, c)? }
+                    if whole is .Some(f) {
+                        let before: str = of_id(o.table.collations, f.id) ?? ""
+                        let after: str = if text.len() > 0 { text[0].clone() } else { "" }
+                        if f.label != t || f.declared != own || before != after {
+                            for r in o.table.rules {
+                                if r.kind == .Check && r.columns.any(|x: (i32, str)| -> bool { x.0 == f.id }) { fail kept_by(f, r) }
+                            }
+                        }
+                    }
                     evolved(o, .Retype { name: c.clone(), typ: t.clone() }, false, mut lake, pool)?
                     let .Some(f) = whole else { return }
                     for (key, now) in [ledger.collation_prop(f.id, if text.len() > 0 { text[0] } else { "" }), ledger.type_prop(f.id, if own.len() > 0 { own[0] } else { "" })] {
@@ -60,9 +83,11 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
                 }
             }
             let .Some(f) = whole else { fail said(if c.contains(".") { "USING can't change a field inside a struct: change the whole column" } else { "there is no column $c" }) }
+            unruled(o, f, false)?
             rewritten(j, name, f, typ, collation, if by.len() > 0 { by[0].clone() } else { .Column { path: [f.name.clone()], at: 0 } }, mut lake, pool)?
         }
         .Required { name: c, required } => {
+            if !required && column_called(o, c) is .Some(f) { unruled(o, f, true)? }
             if required { all_have(j, name, c, "", o, mut lake, pool)? }
             evolved(o, .Require { name: c.clone(), required: required }, required, mut lake, pool)?
         }
@@ -122,7 +147,8 @@ priv fn rewritten(j: Job, name: Vec<str>, f: tabular.Field, typ: sql.TypeDef, co
     if !inside { lake.begin(false)? }
     let done: Result<(), Error> = try {
         alter(j, name, false, .AddColumn { column: sql.ColumnDef { name: MADE.clone(), typ: typ.clone(), collation: collation.clone(), required: false, initial: [], at: 0 }, absent: false }, mut lake, pool)?
-        let d: Done = amend(j, .Update { name: name.clone(), alias: "", sets: [sql.Assign { column: MADE.clone(), value: [by.clone()], at: 0 }], from: [], filter: [] }, mut lake, pool)?
+        let keyed: Option<ledger.Open> = .None
+        let d: Done = amend(j, .Update { name: name.clone(), alias: "", sets: [sql.Assign { column: MADE.clone(), value: [by.clone()], at: 0 }], from: [], filter: [] }, mut keyed, mut lake, pool)?
         for a in mut d.rows { a.close() }
         let o: ledger.Open = open_target(name, mut lake, pool)?
         if f.required { all_have(j, name, MADE, f.name, o, mut lake, pool)? }
@@ -149,7 +175,8 @@ priv fn with_default(j: Job, name: Vec<str>, c: sql.ColumnDef, mut lake: Lake, p
         plain.required = false
         alter(j, name, false, .AddColumn { column: move plain, absent: false }, mut lake, pool)?
         let o: ledger.Open = open_target(name, mut lake, pool)?
-        let d: Done = if o.table.snapshot is .None { Done {} } else { amend(j, .Update { name: name.clone(), alias: "", sets: [sql.Assign { column: c.name.clone(), value: c.initial.clone(), at: 0 }], from: [], filter: [] }, mut lake, pool)? }
+        let keyed: Option<ledger.Open> = .None
+        let d: Done = if o.table.snapshot is .None { Done {} } else { amend(j, .Update { name: name.clone(), alias: "", sets: [sql.Assign { column: c.name.clone(), value: c.initial.clone(), at: 0 }], from: [], filter: [] }, mut keyed, mut lake, pool)? }
         for a in mut d.rows { a.close() }
         alter(j, name, false, .Default { name: c.name.clone(), value: c.initial.clone(), written: c.written.clone() }, mut lake, pool)?
         if c.required { alter(j, name, false, .Required { name: c.name.clone(), required: true }, mut lake, pool)? }

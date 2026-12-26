@@ -3,7 +3,7 @@
 `damaged.py` changes a few bytes of real files and reads them: Parquet, CSV and JSON by path, ORC and Avro as the data file of an Iceberg
 table, and whole Iceberg tables with one of their files changed, metadata and manifests included. A damaged file has to be an error, or
 to give the rows of the sound one. Where it gives others, DuckDB and Arrow (fastavro for Avro) read it too, as many changes make another
-sound file: a digit in a CSV file, or a value in a page without a checksum.
+sound file: a digit in a CSV file, or a value in a page without a checksum. iceblood runs with `--verify-files`.
 
 ```sh
 python3 tests/damaged/damaged.py ./iceblood parquet parquet-testing/data/*.parquet --rounds 20 --seed 1
@@ -18,7 +18,7 @@ an end, where headers and footers are. The same seed makes the same changes. It 
 | `same` | The rows of the sound file, in any order |
 | `as DuckDB` | Other rows, and DuckDB has the same ones |
 | `as others` | DuckDB refuses the file, but Arrow or fastavro reads it, or DuckDB read the sound one differently already |
-| `odd values` | Others refuse a value: text that isn't UTF-8, or a decimal with more digits than its type. iceblood passes both on as they are |
+| `odd values` | Others refuse a value that iceblood passes on: a decimal of more than 18 digits or in an ORC file, or text or a decimal in a place that `--verify-files` doesn't look at |
 | `unlike DuckDB` | DuckDB has other rows. Listed, to look at: for CSV, mostly another guess at the dialect |
 | `nobody to ask` | DuckDB couldn't read the sound table either |
 | `alone` | All others refuse the file. **A failure** |

@@ -216,7 +216,7 @@ Options of `ATTACH` other than `TYPE`, `READ_ONLY`, `READ_WRITE`, `DEFAULT_SCHEM
 |---|---|
 | Columns | `tabular.Field` with an ID, name, and type. A struct is followed by its fields, named `struct.field`, with `inside` set. `tabular.parse_fields` reads them from an Iceberg schema in JSON. For a format with its own schema language, translate it to that JSON, nested types included, and number the fields if the format doesn't |
 | Data files with Parquet field IDs | Columns are matched by `Field.id` |
-| Data files without field IDs | Columns are matched by name, then by `aliases`, a list of names in files per field ID. This covers physical column names |
+| Data files without field IDs | Columns are matched by name, then by `aliases`, a list of names in files per field ID. This covers physical column names. `.` leads into a struct in them, so names with dots go through `tabular.path_name`; `tabular.parse_names` reads them from an Iceberg name mapping |
 | Matching by name only | With IDs from `tabular.PLAIN_ID` (-1001) down, columns are matched by name and `aliases` even if files have field IDs, and by name in any case if that finds none. Use them if the format doesn't define what field IDs in its files mean |
 | Partition columns | Field IDs in `partitioned_by`. Data files don't have to contain them |
 | Columns added later | Read as `NULL` from files that lack them, or as `Field.initial` |

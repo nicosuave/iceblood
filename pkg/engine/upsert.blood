@@ -1,0 +1,199 @@
+/// `INSERT .. ON CONFLICT`, `INSERT OR REPLACE` and `INSERT OR IGNORE`, written out as other statements.
+///
+/// The rows get the types of the table first, so that keys are compared as the table has them. `DO NOTHING` is then an INSERT
+/// of the first rows whose keys neither the table nor earlier accepted rows have, and `DO UPDATE` a MERGE. Both check
+/// the keys as every INSERT does, and start again if another writer was faster.
+namespace engine
+
+priv const GIVEN_ROWS: str = "\0given"
+priv const ROW_PLACE: str = "\0place"
+priv const EXCLUDED: str = "excluded"
+priv const ACCEPT_KEYS: str = "\0accept_keys"
+
+/// The statement that does what `s`, an INSERT with a conflict clause, says.
+priv fn upsert(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> sql.Statement needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Insert { name, columns, by_name, query, alias, conflict } = s else { return s.clone() }
+    let o: ledger.Open = open_rows(name, mut lake, pool)?
+    let f: Filling = filling(o, columns, by_name, lake)?
+    let c: view sql.Conflict = conflict[0]
+    let keys: Vec<Vec<u64>> = keys_meant(o, f.fields, c) catch { e => fail located(j.text, e) }
+    if c.act is .Update { .. } | .Replace && keys.len() > 1 { fail located(j.text, wrong("the table has several keys, so ON CONFLICT has to name the columns of one")) }
+    let (rows, given) = rows_as_stored(j, o, f, query, mut lake, pool)?
+    let all: Vec<str> = [x.name.clone() for x in f.fields]
+    let act: sql.ConflictAct = c.act.clone()
+    if act is .Nothing {
+        if j.with.any(|w: sql.Cte| -> bool { same_name(w.name, name[name.len() - 1]) }) { fail .Unsupported { what: "ON CONFLICT DO NOTHING with a query in WITH that is called like the table" } }
+        let new: Vec<sql.Expr> = []
+        for k in keys {
+            let same: sql.Expr = together([equals([GIVEN_ROWS, all[i].clone()], [TARGET, all[i].clone()]) for i in k])
+            let there: sql.Query = sql.select_from([named_item(.Number { text: "1" }, "")], [.Table { path: name.clone(), alias: TARGET, columns: [], at: 0 }], [move same])
+            new.push(.Not(.Exists { query: move there }))
+        }
+        rows = first_of_keys(rows, all, keys, [together(new)])
+        return .Insert { name: name.clone(), columns: all.clone(), by_name: false, query: [sql.select_from([named_item(column_at([n.clone()]), n) for n in all], [derived(rows, GIVEN_ROWS)], [])], alias: alias.clone() }
+    }
+    let t: str = called(name, alias)
+    let k: Vec<u64> = keys[0].clone()
+    let sets: Vec<sql.Assign> = match act {
+        .Update { sets: own } => {
+            let mine: sql.Swap = own_names(f.fields, t, own, c.filter)
+            [sql.Assign { column: a.column.clone(), value: [mine.over(e) for e in a.value], at: a.at } for a in own]
+        }
+        _ => {
+            // The key stays as it is. It is set only where there is nothing else, so that the row counts.
+            let other: Vec<u64> = [i for i in given if !k.contains(i)]
+            if other.len() == 0 { other = k.clone() }
+            [sql.Assign { column: all[i].clone(), value: [column_at([EXCLUDED, all[i].clone()])], at: 0 } for i in other]
+        }
+    }
+    let also: Vec<sql.Expr> = [own_names(f.fields, t, [], c.filter).over(e) for e in c.filter]
+    .Merge { merge: sql.Merge {
+        name: name.clone(), alias: alias.clone(), source: derived(first_of_keys(rows, all, keys, []), EXCLUDED), on: [together([equals([t.clone(), all[i].clone()], [EXCLUDED, all[i].clone()]) for i in k])], using: [],
+        whens: [
+            sql.When { kind: .Matched, also: move also, act: .Update { sets: move sets, by_name: false } },
+            sql.When { kind: .NotByTarget, also: [], act: .Insert { columns: all.clone(), values: [sql.Assign { column: "", value: [column_at([EXCLUDED, n.clone()])], at: 0 } for n in all], by_name: false } },
+        ],
+    } }
+}
+
+priv fn derived(q: sql.Query, name: str) -> sql.TableRef { .Derived { query: q.clone(), alias: name.clone(), columns: [] } }
+
+priv fn equals(a: Vec<str>, b: Vec<str>) -> sql.Expr { .Binary { op: .Eq, left: column_at(a), right: column_at(b) } }
+
+/// The keys that `c` is about, as places in `fields`.
+priv fn keys_meant(o: ledger.Open, fields: Vec<tabular.Field>, c: sql.Conflict) -> Vec<Vec<u64>> fails { exec.Error } {
+    let wanted: Vec<u64> = []
+    for n in c.columns {
+        let .Some(i) = place_named(fields, n) else { fail wrong("there is no column $n") }
+        if !wanted.contains(i) { wanted.push(i) }
+    }
+    let out: Vec<Vec<u64>> = []
+    for r in o.table.rules {
+        if !is_key(r) { continue }
+        let own: Vec<u64> = [i for i in 0..fields.len() if r.columns.any(|x: (i32, str)| -> bool { x.0 == fields[i].id })]
+        if own.len() != r.columns.len() { fail wrong("the constraint ${r.name} is about a column that is gone: ALTER TABLE .. DROP CONSTRAINT takes it off") }
+        if wanted.len() > 0 && (wanted.len() != own.len() || !own.all(|i: u64| -> bool { wanted.contains(i) })) { continue }
+        out.push(move own)
+        if wanted.len() > 0 { break }
+    }
+    if out.len() == 0 { fail wrong(if wanted.len() > 0 { "ON CONFLICT names columns that aren't a PRIMARY KEY or UNIQUE of the table" } else { "the table has no PRIMARY KEY or UNIQUE that a row could be in conflict with" }) }
+    out
+}
+
+/// What the columns of the table are in an expression of `DO UPDATE`, where a name alone is the row's that is there.
+priv fn own_names(fields: Vec<tabular.Field>, t: str, sets: Vec<sql.Assign>, filter: Vec<sql.Expr>) -> sql.Swap {
+    let out = sql.Swap { names: [(x.name.clone(), column_at([t.clone(), x.name.clone()])) for x in fields] }
+    let es: Vec<sql.Expr> = filter.clone()
+    for a in sets { es.append_cloned(a.value) }
+    for e in es {
+        for p in sql.paths_in(e) {
+            // A field of a struct.
+            if p.len() < 2 || same_name(p[0], t) || same_name(p[0], EXCLUDED) || place_named(fields, p[0]) is .None { continue }
+            let whole: Vec<str> = [t.clone()]
+            whole.append_cloned(p)
+            out.paths.push((p.clone(), column_at(whole)))
+        }
+    }
+    out
+}
+
+/// The rows to insert with a column for each of `f`'s fields in the type of that, and [[ROW_PLACE]], where each row was. Also which fields the
+/// statement gives.
+priv fn rows_as_stored(j: Job, o: ledger.Open, f: Filling, query: Vec<sql.Query>, mut lake: Lake, pool: objstore.Pool) -> (sql.Query, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let q: sql.Query = if query.len() > 0 { with_defaults(query[0], f) catch { e => fail located(j.text, e) } } else { one_row() }
+    let names: Vec<str> = []
+    let from: Vec<Option<u64>> = [.None for _ in f.fields]
+    if q.body is .Values { rows } && q.with.len() + q.order.len() + q.limit.len() + q.offset.len() == 0 {
+        // Each value becomes what its column takes by itself.
+        from = places_of(f, f.named, f.named.len() > 0, rows[0].len()) catch { e => fail located(j.text, e) }
+        let to: Vec<Option<sql.TypeName>> = [.None for _ in rows[0]]
+        for i in 0..from.len() { if from[i] is .Some(k) { to[k] = .Some(type_of_field(f.fields[i])?) } }
+        let all: Vec<Vec<sql.Expr>> = []
+        for r in rows { if r.len() != to.len() { fail said("the rows of VALUES have different lengths") }; all.push([cast_as(r[k], to[k]) for k in 0..r.len()]) }
+        q.body = .Values { rows: move all }
+        names = ["c$k" for k in 0..to.len()]
+    } else if query.len() > 0 {
+        names = query_names(q, j, mut lake, pool)?
+        from = places_of(f, if f.by_name { names } else { f.named }, f.by_name || f.named.len() > 0, names.len()) catch { e => fail located(j.text, e) }
+        names = ["c$k" for k in 0..names.len()]
+    }
+    let items: Vec<sql.SelectItem> = []
+    for i in 0..f.fields.len() {
+        let e: sql.Expr = if from[i] is .Some(k) { column_at([GIVEN_ROWS, names[k].clone()]) } else { f.others[i].clone() }
+        let typed: sql.Expr = cast_as(e, .Some(type_of_field(f.fields[i])?))
+        // Keys are compared with the collation of the column, whatever the source has.
+        if f.fields[i].typ == .Text && f.fields[i].declared.len() == 0 { typed = .Call { call: sql.Call { name: "collate", args: [move typed, .Text { value: key_collation(o.table, f.fields[i].id, j.collation) }], at: 0 } } }
+        items.push(named_item(typed, f.fields[i].name))
+    }
+    items.push(named_item(row_numbered([], []), ROW_PLACE))
+    (sql.select_from(move items, [.Derived { query: move q, alias: GIVEN_ROWS, columns: move names }], []), [i for i in 0..from.len() if from[i] is .Some(_)])
+}
+
+priv fn cast_as(e: sql.Expr, to: Option<sql.TypeName>) -> sql.Expr { if to is .Some(t) { .Cast { arg: e.clone(), to: t.clone() } } else { e.clone() } }
+
+/// The type of a column as a cast has it.
+priv fn type_of_field(f: tabular.Field) -> sql.TypeName fails { Error } {
+    let text: str = field_type_text(f)
+    let e: sql.Expr = sql.parse_condition("CAST(NULL AS $text)") catch { _ => fail .Unsupported { what: "ON CONFLICT for a table with a column of type $text" } }
+    if e is .Cast { to, .. } { to.clone() } else { fail .Unsupported { what: "ON CONFLICT for a table with a column of type $text" } }
+}
+
+/// `row_number()` over rows that are alike in `by`, in the order `order`.
+priv fn row_numbered(by: Vec<sql.Expr>, order: Vec<sql.OrderItem>) -> sql.Expr {
+    let w = sql.Window { partition: by.clone(), order: order.clone(), frame: sql.Frame { given: false, unit: .Range, from: .Start, to: .Current } }
+    .Call { call: sql.Call { name: "row_number", args: [], at: 0, over: [move w] } }
+}
+
+/// Of the rows that pass `filter`, keep the first to claim each key. A row skipped for one key leaves its others free.
+priv fn first_of_keys(rows: sql.Query, names: Vec<str>, keys: Vec<Vec<u64>>, filter: Vec<sql.Expr>) -> sql.Query {
+    let items: Vec<sql.SelectItem> = [named_item(column_at([GIVEN_ROWS, n.clone()]), n) for n in names]
+    let order: Vec<sql.OrderItem> = [sql.OrderItem { expr: column_at([GIVEN_ROWS, ROW_PLACE]), descending: false, nulls_first: .None }]
+    let pick: sql.Expr = if keys.len() == 1 {
+        let of: Vec<sql.Expr> = [column_at([GIVEN_ROWS, names[i].clone()]) for i in keys[0]]
+        let first: sql.Expr = .Binary { op: .Eq, left: row_numbered(of, order), right: .Number { text: "1" } }
+        for e in of { first = .Binary { op: .Or, left: .IsNull { arg: e.clone(), negated: false }, right: move first } }
+        move first
+    } else {
+        let args: Vec<sql.Expr> = [sql.Expr.Row { items: [column_at([GIVEN_ROWS, names[i].clone()]) for i in k] } for k in keys]
+        let w = sql.Window { partition: [], order: move order, frame: sql.Frame { given: false, unit: .Range, from: .Start, to: .Current } }
+        .Call { call: sql.Call { name: ACCEPT_KEYS, args: move args, at: 0, over: [move w] } }
+    }
+    let q: sql.Query = sql.select_from(move items, [derived(rows, GIVEN_ROWS)], filter.clone())
+    if q.body is .Select { select } {
+        let s: sql.Select = select.clone()
+        s.qualify = [move pick]
+        q.body = .Select { select: move s }
+    }
+    q
+}
+
+/// Each key gets a dense rank, as in a DISTINCT window aggregate, and a flag for any null part. The last window takes
+/// them in input order, after the anti joins against the table. Independent row numbers would let (2, 1) in
+/// (1, 1), (2, 1), (2, 2) keep (2, 2) out even though (1, 1) kept (2, 1) out.
+priv fn bind_accept_keys(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    let call: exec.WindowCall = window_over(mut b, c.over[0])?
+    call.kind = .AcceptKeys
+    for arg in c.args {
+        let .Row { items } = arg else { fail wrong("expected the columns of a key") }
+        let order: Vec<exec.SortKey> = []
+        let missing: Vec<exec.Ex> = []
+        for x in bind_all(mut b, items)? {
+            let by: u64 = window_input(mut b, key_of(b, x))
+            order.push(exec.SortKey { id: by, descending: false, nulls_first: true })
+            missing.push(is_null(x))
+        }
+        call.args.push(rank_column(mut b, .DenseRank, [], order))
+        call.args.push(window_input(mut b, any_of(missing)))
+    }
+    let id: u64 = new_column(mut b, "", .Bool)
+    call.id = id
+    let top: u64 = b.calls.len() - 1
+    b.calls[top].windows.push(move call)
+    exec.Ex.col(id, .Bool)
+}
+
+/// The collation of field `id`, as SQL calls it, where columns without one have that of the session.
+priv fn key_collation(t: tabular.Table, id: i32, usual: str) -> str {
+    for (i, c) in t.collations { if i == id { return c.clone() } }
+    if usual.len() > 0 { usual.clone() } else { "binary" }
+}
