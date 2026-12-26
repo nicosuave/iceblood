@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """TPC-H and TPC-DS under low memory limits, beside DuckDB with the same limit: failures, peak memory and time.
 
-usage: limits.py ICEBLOOD OUT.jsonl [--tpch LAKE] [--tpcds LAKE] [--memory MB..] [--only h1 ds23..] [--report]
+usage: limits.py ICEBLOOD OUT.jsonl [--tpch LAKE] [--tpcds LAKE] [--h2o DIR] [--memory MB..] [--only h1 ds23..] [--report]
 
 LAKE is a folder of Iceberg tables from sql-compare/tpch_sf10_mk.py or tpcds_sf10_mk.py. DuckDB reads the same data files through
-read_parquet. Every query runs in a process of its own with 4 threads and once unmeasured before, to fill the system's file cache.
+read_parquet. DIR has files of benchmark/more_suites_make.py: db-benchmark's groupings (g1 ..) and joins (j1 ..), each below an aggregate over every
+column of its result. Every query runs in a process of its own with 4 threads and once unmeasured before, to fill the system's file cache.
 iceblood's time is that of its process, DuckDB's that of the query alone. Peaks are private memory (RssAnon), less what DuckDB's Python
 process held before the query. Results are appended to OUT, and a run goes on where the last one ended. Linux only."""
 import argparse,glob,hashlib,json,math,os,re,shutil,subprocess,sys,tempfile,time
-ap=argparse.ArgumentParser(); ap.add_argument('bin'); ap.add_argument('out'); ap.add_argument('--tpch'); ap.add_argument('--tpcds'); ap.add_argument('--memory',type=int,nargs='*',default=[1000,2000]); ap.add_argument('--only',nargs='*',default=[]); ap.add_argument('--report',action='store_true'); ap.add_argument('--timeout',type=int,default=180); a=ap.parse_args()
+ap=argparse.ArgumentParser(); ap.add_argument('bin'); ap.add_argument('out'); ap.add_argument('--tpch'); ap.add_argument('--tpcds'); ap.add_argument('--h2o'); ap.add_argument('--memory',type=int,nargs='*',default=[1000,2000]); ap.add_argument('--only',nargs='*',default=[]); ap.add_argument('--report',action='store_true'); ap.add_argument('--timeout',type=int,default=180); a=ap.parse_args()
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','sql-compare'))
 CHILD='''
 import sys,time,json,duckdb,os
@@ -40,6 +41,19 @@ def duck(lake,sql,limit,tmp):
         p=subprocess.Popen([sys.executable,'-c',CHILD,lake,str(limit),tmp,sql,f],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=e,text=True); p.stdout.readline(); base=anon(p)
         p.stdin.write('\n'); p.stdin.flush(); most,_,bad=watch(p); s=p.stdout.read(); e.seek(0); err=e.read().strip().split('\n')[-1]
         return {'peak':most-base,'s':float(s) if s.strip() else _,'error':bad or ('' if s.strip() else err[:200]),'rows':open(f).read().split('\n') if s.strip() else []}
+def h2o(c,place):
+    """The queries that DIR has files for, with those written into them."""
+    import ast
+    tree=ast.parse(open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','benchmark','more_suites.py')).read())
+    sets={n.targets[0].id:{k.arg:ast.literal_eval(k.value) for k in n.value.keywords} for n in tree.body if isinstance(n,ast.Assign) and getattr(n.targets[0],'id','') in ('GROUP','JOIN')}
+    out=[]; empty=f'{place}/none'; os.makedirs(empty,exist_ok=True)
+    for kind,files in (('GROUP',{'x':f'{place}/G1_*.parquet'}),('JOIN',{n:f'{place}/J1_*_{n}.parquet' for n in ('x','small','medium','big')})):
+        if not all(glob.glob(f) for f in files.values()): continue
+        for n,q in sets[kind].items():
+            w='with '+', '.join(f"{t} as (select * from read_parquet('{os.path.abspath(glob.glob(f)[0])}'))" for t,f in files.items() if re.search(rf'\b{t}\b',q))
+            cols=c.execute(f'describe {w} {q}').fetchall()
+            out.append((f'{kind[0].lower()}{n[1:]}',empty,f"{w} select count(*), "+', '.join(f'max("{x}")' if t=='VARCHAR' else f'sum("{x}")' for x,t,*_ in cols)+f' from ({q}) ans'))
+    return out
 def key(rows):
     """Rows in any order, numbers to nine digits."""
     import csv
@@ -63,6 +77,7 @@ if not a.report:
     c=duckdb.connect(); extensions(c,'tpch','tpcds'); Q=[]
     for kind,lake in [('h',a.tpch),('ds',a.tpcds)]:
         if lake: Q+=[(f'{kind}{n}',lake,q.strip().rstrip(';')) for n,q in c.execute('select query_nr,query from '+('tpch' if kind=='h' else 'tpcds')+'_queries() order by 1').fetchall()]
+    if a.h2o: Q+=h2o(c,a.h2o)
     for q,lake,sql in Q:
         todo=[m for m in a.memory if (q,m) not in done]
         if not todo or (a.only and q not in a.only): continue

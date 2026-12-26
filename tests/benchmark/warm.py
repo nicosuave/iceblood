@@ -2,7 +2,7 @@
 
     warm.py SUITE LAKE --root DIR --ca FILE --iceblood BIN [--queries 1,2] [--workers 3] [--cores 0-2]
 
-SUITE is tpch or tpcds, LAKE the lake's path in the store, whose files are under DIR. Each query runs four times in one new process of each
+SUITE is tpch, tpcds or a folder of .sql files, LAKE the lake's path in the store, whose files are under DIR. Each query runs four times in one new process of each
 engine, with default data caches, and DuckDB with its metadata caches and views made beforehand. Prints the second run, and the best of
 the third and fourth. The second still decompresses pages that iceblood then keeps.
 """
@@ -29,8 +29,13 @@ for _ in range(4):
 """
 found = [f"SET extension_directory='{a.extensions}'"] if a.extensions else []
 con = duckdb.connect()
-for s in found + [f"LOAD {a.suite}"]: con.execute(s)
-queries = {n: q.strip().rstrip(";") + ";" for n, q in con.execute(f"SELECT query_nr, query FROM {a.suite}_queries()").fetchall()}
+if a.suite in ("tpch", "tpcds"):
+    for s in found + [f"LOAD {a.suite}"]: con.execute(s)
+    queries = {f"Q{n}": q for n, q in con.execute(f"SELECT query_nr, query FROM {a.suite}_queries() ORDER BY query_nr").fetchall()}
+else:
+    names = [os.path.basename(f)[:-4] for f in glob.glob(f"{a.suite}/*.sql")]
+    queries = {n: open(f"{a.suite}/{n}.sql").read() for n in sorted(names, key=lambda n: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", n)])}
+queries = {n: q.strip().rstrip(";") + ";" for n, q in queries.items()}
 setup = found + ["LOAD httpfs", f"SET threads={a.workers}", "SET enable_progress_bar=false", "SET enable_server_cert_verification=true", f"SET ca_cert_file='{a.ca}'",
                  f"CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT '{a.store}', URL_STYLE 'path', REGION 'us-east-1')",
                  "SET enable_http_metadata_cache=true", "SET parquet_metadata_cache=true"]
@@ -40,17 +45,17 @@ for t in sorted(os.listdir(f"{a.root}/{a.lake}")):
 
 times = {}
 with tempfile.TemporaryDirectory() as d:
-    for n in [int(q) for q in a.queries.split(",") if q] or sorted(queries):
+    for n in [q if q in queries else "Q" + q for q in a.queries.split(",") if q] or list(queries):
         with open(f"{d}/q.sql", "w") as f: f.write(queries[n])
         o = subprocess.run(pin + [a.iceblood, "--no-init", "--folder", f"s3://{a.lake}", "--workers", a.workers, "--repeat", "4", "--stats", "--file", f"{d}/q.sql"], capture_output=True, text=True, env=env)
         ours = [int(t) / 1000 for t in re.findall(r"time_us=(\d+)", o.stdout + o.stderr)]
         o2 = subprocess.run(pin + [sys.executable, "-c", DUCK], input=json.dumps({"setup": setup, "sql": queries[n]}), capture_output=True, text=True, env=env)
         theirs = [float(t) for t in o2.stdout.split()]
-        if len(ours) != 4 or len(theirs) != 4: sys.exit(f"Q{n} failed: {o.stderr[-300:]} {o2.stderr[-300:]}")
+        if len(ours) != 4 or len(theirs) != 4: sys.exit(f"{n} failed: {o.stderr[-300:]} {o2.stderr[-300:]}")
         times[n] = (ours, theirs)
 print("| Query | iceblood, second ms | later ms | DuckDB, second ms | later ms |\n|---|---:|---:|---:|---:|")
-for n, (x, y) in times.items(): print(f"| Q{n} | {x[1]:.0f} | {min(x[2:]):.0f} | {y[1]:.0f} | {min(y[2:]):.0f} |")
+for n, (x, y) in times.items(): print(f"| {n} | {x[1]:.0f} | {min(x[2:]):.0f} | {y[1]:.0f} | {min(y[2:]):.0f} |")
 for name, pick in (("second run", lambda t: t[1]), ("later runs", lambda t: min(t[2:]))):
     r = {n: pick(y) / pick(x) for n, (x, y) in times.items()}
-    slow = [f"Q{n} ({v:.2f})" for n, v in sorted(r.items(), key=lambda i: i[1]) if v < 1]
+    slow = [f"{n} ({v:.2f})" for n, v in sorted(r.items(), key=lambda i: i[1]) if v < 1]
     print(f"- {name}: {math.exp(sum(map(math.log, r.values())) / len(r)):.2f}x geomean, {sum(pick(x) for x, _ in times.values()) / 1000:.1f} s against {sum(pick(y) for _, y in times.values()) / 1000:.1f}, slower on {len(slow)}: {', '.join(slow) or 'none'}")

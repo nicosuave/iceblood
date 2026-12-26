@@ -21,18 +21,18 @@ Run the query with [`EXPLAIN ANALYZE`](#reading-explain-analyze) and find the st
 
 ## Table layout
 
-The layout sets the lower bound on what a scan has to read. The following measurements use 8 million events (six months, 200,000 users, about 190 MB) partitioned by `month(ts)`, on a simulated S3 store with 20 ms latency and 4 cores. All runs are cold and include planning, which takes 45 ms here:
+The layout sets the lower bound on what a scan has to read. The following measurements use 8 million events (six months, 200,000 users, about 190 MB) partitioned by `month(ts)`, read by a new process with nothing cached:
 
-| Query | Layout | Files | Row groups | Requests | Data read | Time |
-|---|---|---:|---:|---:|---:|---:|
-| One user: `WHERE user_id = 4242` | 600 small files | 600 | 600 | 1,300 | 57.1 MB | 334 ms |
-| | Compacted, unsorted | 6 | 34 | 64 | 21.4 MB | 121 ms |
-| | Compacted, sorted by `user_id` | 6 | 6 of 34 | 12 | 0.2 MB | 69 ms |
-| One day: `WHERE ts >= ... AND ts < ...` | 600 small files | 100 of 600 | 100 | 300 | 10.4 MB | 125 ms |
-| | Compacted, unsorted | 1 of 6 | 6 | 12 | 3.7 MB | 74 ms |
-| | Compacted, sorted by `user_id` | 1 of 6 | 6 | 14 | 11.2 MB | 87 ms |
-| Full scan: `GROUP BY country` | 600 small files | 600 | 600 | 1,300 | 35.6 MB | 336 ms |
-| | Compacted, unsorted | 6 | 34 | 34 | 21.5 MB | 108 ms |
+| Query | Layout | Files | Row groups | Requests | Data read |
+|---|---|---:|---:|---:|---:|
+| One user: `WHERE user_id = 4242` | 600 small files | 600 | 600 | 1,300 | 57.1 MB |
+| | Compacted, unsorted | 6 | 34 | 64 | 21.4 MB |
+| | Compacted, sorted by `user_id` | 6 | 6 of 34 | 12 | 0.2 MB |
+| One day: `WHERE ts >= ... AND ts < ...` | 600 small files | 100 of 600 | 100 | 300 | 10.4 MB |
+| | Compacted, unsorted | 1 of 6 | 6 | 12 | 3.7 MB |
+| | Compacted, sorted by `user_id` | 1 of 6 | 6 | 14 | 11.2 MB |
+| Full scan: `GROUP BY country` | 600 small files | 600 | 600 | 1,300 | 35.6 MB |
+| | Compacted, unsorted | 6 | 34 | 34 | 21.5 MB |
 
 Reproduce them with [`tests/docs/layouts.py`](../tests/docs/layouts.py).
 
@@ -127,9 +127,9 @@ Before fetching data pages, each scan eliminates work in stages. The names in pa
 
 1. **Manifest & file pruning** (`manifests_pruned`, `files_pruned`): Drops manifests and data files using Iceberg partition values and column min/max bounds.
 2. **Row-group & page skipping** (`groups_pruned`, `pages_pruned`, `dict_pruned`, `bloom_pruned`): Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters. Filters on functions of a column become ranges of the column: `date_trunc`, `time_bucket`, `epoch_ms`, date casts and arithmetic, all of these on `ts AT TIME ZONE 'America/New_York'`, and `lower(s) = 'x'`, `ILIKE 'x%'` and `LIKE 'x_y%'`.
-3. **Column projection & late materialization** (`early`, `late`): Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`. The literal of `LIKE '%abc%'` or `contains(s, 'abc')` is searched for in the decompressed pages, before strings are copied and other columns are decoded.
+3. **Column projection & late materialization** (`early`, `late`): Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`. A filter on a long column, such as text, waits for one on a column a quarter as long or less that asks for certain values: a constant, a list, or a join's keys. The literal of `LIKE '%abc%'` or `contains(s, 'abc')` is searched for in the decompressed pages, before strings are copied and other columns are decoded.
 4. **Metadata-only execution** (`counted`): Satisfies `count(*)` and eligible aggregates directly from Iceberg/Parquet metadata without scanning row data.
-5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans. Inequality joins push the range of the build side's bounds, so `s.day >= t.today - 16` prunes files, row groups and pages like a literal. Computed keys (`b.name = a.id::varchar`) are evaluated on the finished side first. When the scan's side is computed too (`b.text::bigint = a.id`) and grouped, up to 1,024 keys filter the rows below the grouping, and the scan reads its other columns only for pages with matches. If a finished input has no rows, the remaining scans of the join are skipped.
+5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans. A table that keeps at most one row in 50 is read before one at least eight times its size. Inequality joins push the range of the build side's bounds, so `s.day >= t.today - 16` prunes files, row groups and pages like a literal. Computed keys (`b.name = a.id::varchar`) are evaluated on the finished side first. When the scan's side is computed too (`b.text::bigint = a.id`) and grouped, up to 1,024 keys filter the rows below the grouping, and the scan reads its other columns only for pages with matches. If a finished input has no rows, the remaining scans of the join are skipped.
 
 ## Profiling with `EXPLAIN` and `EXPLAIN ANALYZE`
 
@@ -305,7 +305,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `late-texts` | Texts that a join is on beside a unique number are compared once that has found the row |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
-| `limit-order` | Files and row groups in which every row passes the filters are read first for a `LIMIT` without an order, and the others only if those have too few rows |
+| `limit-order` | A `LIMIT` without an order over one table takes rows in table order. Files and row groups behind those whose statistics, or without filters their row counts, prove enough rows aren't read. Under joins, where any rows do, those in which every row passes the filters are read first instead |
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
 | `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
 | `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place. Rows that don't fit in memory are split once by the keys that stacked windows share |
@@ -330,7 +330,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
 | `together` | The groupings that the sides of a union end in run side by side, and so do the small inputs of a join that can't filter each other. A small input of a left or anti join is read along with the build side before it |
-| `totals` | `SUM`, `AVG` and `COUNT` of whole-number and decimal columns without `GROUP BY` or a filter are made from the dictionary codes of a row group, a run of equal codes at once, without decoding batches of values |
+| `totals` | `SUM`, `AVG` and `COUNT` of whole-number and decimal columns without `GROUP BY` or a filter are made from the dictionary codes of a row group, a run of equal codes at once, without decoding batches of values. Distinct counts, minima, maxima and `SELECT DISTINCT` over one column of numbers get each value of the dictionary once |
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
 | `unique-keys` | A grouping by a column with another value in every row is left out, where one pass over a sorted column shows that |
 | `unread-keys` | Text keys that nothing above a grouping reads are only compared, not put in one table |
@@ -378,4 +378,4 @@ Independently of this, operators spill once what they count exceeds their budget
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [TPC-H SF100](benchmarks/local-parquet.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands, and the [benchmark harness](../apps/bench/README.md) for metrics and the simulator.
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [TPC-H SF100](benchmarks/local-parquet.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, and [Quixote on local Parquet](benchmarks/quixote.md) for comparisons against DuckDB, ClickHouse and Quixote, and [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands.

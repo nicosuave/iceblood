@@ -221,6 +221,15 @@ TRUNCATE sales.regions;
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). A new deletion vector replaces the earlier deletes of its data file. A new position delete file does so while they have at most 65,536 rows, and otherwise once there are 16 of them, so that the cost of a scan doesn't grow with the number of `DELETE`s. Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
 - **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
+- **Changes inside `WITH`**: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, and `COPY` can stand in the `WITH` clause that a statement begins with, and what follows reads the rows of their `RETURNING`, or else one row with a `Count`:
+
+  <!-- not run: changes two tables, which needs a catalog -->
+  ```sql
+  WITH moved AS (DELETE FROM sales.orders WHERE placed_at < DATE '2024-01-01' RETURNING *)
+  INSERT INTO sales.archive SELECT * FROM moved;
+  ```
+
+  As in DuckDB, they run one after another in the order of the clause, each once, even if nothing reads it, and each sees the changes of those before it; PostgreSQL gives all of them the same snapshot. A plain query of the clause that something reads after a later change has the rows from before that change. All of it is one [transaction](#transactions), with the same limit on several tables: either everything is committed or nothing. Returned rows are kept in a temporary table until the statement ends. A `MERGE` can't stand there, nor can any change in `WITH RECURSIVE`, a subquery, or a view.
 
 ### Upserts with `ON CONFLICT`
 

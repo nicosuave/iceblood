@@ -73,6 +73,13 @@ def retyped(name, new, row, what, column, to):
     if not good: print('WRONG', what, 'gives the column', f)
 
 
+def outside(what, want, *sql):
+    """A default that the specification has no place for: the engine keeps it in a property, and no schema has a default. `want` is table `t` afterwards."""
+    name = 'outside'; shutil.rmtree(f'{W}/{name}', ignore_errors=True); make(name, *sql); got = sorted(run(name, 'select * from t'))
+    good = got == want and not any(k in f for s in newest(name)[1]['schemas'] for f in s['fields'] for k in ('initial-default', 'write-default')); total['right' if good else 'WRONG'] += 1
+    if not good: print('WRONG', what, 'gives', got, newest(name)[1]['schemas'])
+
+
 def retype(old, new):
     """Another schema in which column `d` has type `new`, as another engine may have added it."""
     def change(m):
@@ -334,9 +341,14 @@ def forbidden():
                           'the last format again': f"alter table t set ('format-version' = {v - 1})", 'a format that is not known': "alter table t set ('format-version' = 5)"}.items(): refused(n, f'version {v}: {what}', sql)
         wide = [] if v == 3 else ['variant', 'geometry', 'geography', 'timestamp_ns']
         for typ in wide: refused(n, f'version {v}: a column of {typ}', f'alter table t add column q {typ}'); refused(n, f'version {v}: a new table with {typ}', f"create table u (k int, q {typ}) with ('format-version' = 2)")
-        if v == 2: refused(n, 'version 2: a default', 'alter table t add column q int default 3'); refused(n, 'version 2: a default set later', 'alter table t alter column i set default 3')
+        t = f"create table t (k int) with ('format-version' = {v})"
+        if v == 2:
+            outside('version 2: a default', [['1', '3'], ['2', '3']], t, 'insert into t values (1)', 'alter table t add column q int default 3', 'insert into t (k) values (2)')
+            outside('version 2: a default set later', [['1', 'NULL'], ['2', '3']], t, 'alter table t add column q int', 'insert into t (k) values (1)', 'alter table t alter column q set default 3', 'insert into t (k) values (2)')
         else:
-            for typ, x in (('variant', "'1'"), ('geometry', "'POINT(1 1)'"), ('geography', "'POINT(1 1)'")): refused(n, f'a default of {typ}', f'alter table t add column q {typ} default {x}'); refused(n, f'a default of {typ} in a new table', f"create table u (k int, q {typ} default {x}) with ('format-version' = 3)")
+            for typ, x, shown in (('variant', "'1'::json::variant", '1'), ('geometry', "'POINT(1 1)'", 'POINT (1 1)'), ('geography', "'POINT(1 1)'", 'POINT (1 1)')):
+                outside(f'a default of {typ}', [['1', shown], ['2', shown]], t, 'insert into t values (1)', f'alter table t add column q {typ} default {x}', 'insert into t (k) values (2)')
+                outside(f'a default of {typ} in a new table', [['1', shown]], t.replace('k int', f'k int, q {typ} default {x}'), 'insert into t (k) values (1)')
         for part in ('st', 'xs', 'm', 'xs.element', 'm.value', 'truncate(3, f)', 'truncate(3, day)', 'truncate(3, o)', 'truncate(0, i)', 'truncate(-1, i)', 'bucket(0, i)', 'bucket(-1, i)', 'bucket(4, f)', 'bucket(4, r)', 'bucket(4, o)', 'bucket(4, st)', 'year(i)', 'month(s)', 'day(l)', 'hour(day)', 'nothing', 'bucket(4, nothing)', 'i, i', 'year(ts), year(ts)', 'day(ts), i, day(ts)'):
             refused(n, f'version {v}: partitions by {part}', f'alter table t set partitioned by ({part})'); refused(n, f'version {v}: a new table partitioned by {part}', new('u', v, f'partitioned by ({part})'))
         for order in ('st', 'xs', 'm', 'nothing'): refused(n, f'version {v}: written ordered by {order}', f'alter table t write ordered by {order}')

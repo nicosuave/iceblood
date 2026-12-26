@@ -38,6 +38,10 @@ RECORDS = [
     ("wrong", "query I\nSELECT i, i FROM t WHERE i = 1\n----\n1"),
     # Order.
     ("order", "query I\nSELECT i FROM t ORDER BY i\n----\n3\n2\n1"),
+    # LIMIT without an order may pick other rows of the table, but no others, and as many.
+    ("order", "query I\nSELECT i FROM t LIMIT 1\n----\n3"),
+    ("wrong", "query I\nSELECT i + 1 FROM (FROM t ORDER BY i) LIMIT 1\n----\n9"),
+    ("wrong", "query I\nSELECT i FROM t LIMIT 1\n----\n3\n2"),
     ("passed", "query I rowsort\nSELECT i FROM t ORDER BY i DESC\n----\n1\n2\n3"),
     ("wrong", "query I rowsort\nSELECT i FROM t\n----\n1\n2\n2"),
     # Two rows whose values are the same ones, in other places.
