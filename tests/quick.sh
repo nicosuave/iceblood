@@ -189,6 +189,10 @@ writes/writers_random.py 1
 writes/writers_random.py 2
 writes/by_type.py
 writes/constraints_random.py 1
+writes/triggers_random.py 1 12
+sql-compare/unordered_deep.py 1 150
+sql-compare/frozen_groups.py 1 25
+server/streamed_random.py 1 20
 writes/constraints_random.py 2
 writes/generated_random.py 1
 writes/generated_random.py 2
