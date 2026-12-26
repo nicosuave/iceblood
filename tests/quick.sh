@@ -100,6 +100,8 @@ nested/struct_keys.py 1 200
 sql-compare/linear_sums.py 1 100
 sql-compare/early_unnest.py 1 100
 sql-compare/early_ranges.py 1 100
+sql-compare/early_distinct.py 1 20
+sql-compare/lateral_limits.py 1 100
 sql-compare/fewer_keys.py 1 100
 sql-compare/determined.py 2 150
 sql-compare/made_texts.py 1 200

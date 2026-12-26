@@ -1,0 +1,116 @@
+/// Rows that agree in all that a join and the aggregates above it read of their table, taken once, where nobody counts them:
+/// `SELECT count(DISTINCT a.user) FROM events a JOIN events b ON b.user = a.user AND b.ts::DATE = a.ts::DATE + 1`. Here the join gets one row for
+/// each user and date from both sides.
+///
+/// This is the rule for aggregates that ignore duplicates in Yan and Larson, "Eager Aggregation and Lazy Aggregation", VLDB 1995. How many rows
+/// agree isn't in any statistics, as columns of events depend on each other, so neighbouring rows of one file are looked at. DuckDB 2.0.1 joins
+/// every row.
+namespace engine
+
+/// From how many rows on, and how often each must come among neighbours. What agrees across the file comes on top.
+priv const MANY_REPEATED: f64 = 500_000.0
+priv const REPEATS: f64 = 3.0
+/// A table this many times larger than another is mostly filtered by the keys of that one, which costs less.
+priv const FAR_FEWER: f64 = 8.0
+
+/// `reg` under the aggregates `agg` with the repeated rows of its large tables taken once.
+priv fn taken_once(mut r: Runner, reg: Region, agg: AggInfo, pool: objstore.Pool) -> Option<(Region, AggInfo)> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if reg.made.len() > 0 || reg.spelled.len() > 0 || agg.aggs.len() == 0 || reg.parts.len() + reg.hung.len() < 2 { return .None }
+    if agg.aggs.any(|a: exec.Agg| -> bool { !(a.kind is .Min | .Max) && !(a.distinct && a.kind is .Count | .Sum) }) { return .None }
+    if reg.hung.any(|h: Hung| -> bool { !(h.join.kind is .Left | .Semi | .Anti) || h.join.stands() || h.join.single || h.join.null_aware }) { return .None }
+    let rest: AggInfo = agg.clone()
+    // All that is read of the tables.
+    let read: Vec<exec.Ex> = [e.clone() for e in reg.all]
+    for h in reg.hung { read.append_cloned(h.join.on) }
+    for (_, e) in agg.keys { read.push(e.clone()) }
+    for a in agg.aggs { read.append_cloned(joined_lists(a.arg, a.filter)) }
+    if read.any(|e: exec.Ex| -> bool { e.draws() }) { return .None }
+
+    let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let sides: Vec<Plan> = reg.parts.clone()
+    for h in reg.hung { sides.push(h.plan.clone()) }
+    let sizes: Vec<f64> = []
+    for q in sides {
+        let (n, _) = estimate(mut r, q)
+        sizes.push(n)
+    }
+    let least: f64 = sizes[0]
+    for n in sizes { least = std.num.min(least, n) }
+    r.known = move known
+    let out: Region = reg.clone()
+    // Those taken once so far, by their place among the sides.
+    let done: Vec<(u64, Plan)> = []
+    for i in 0..sides.len() {
+        if !(sides[i] is .Scan { .. } | .Filter { .. } | .Project { .. }) || sizes[i] < MANY_REPEATED || sizes[i] > least * FAR_FEWER { continue }
+        let mine: Vec<u64> = sides[i].outputs()
+        let what: Vec<exec.Ex> = []
+        for e in read { safe_within(e, mine, mut what) }
+        if what.len() == 0 || what.any(|e: exec.Ex| -> bool { !joins_by(e.typ) }) { continue }
+        let ids: Vec<u64> = []
+        for e in what { ids.push(new_id(mut r, e.typ)) }
+        let rows: Plan = .Project { input: sides[i].clone(), items: [(ids[k], what[k].clone()) for k in 0..what.len()] }
+        let once: Plan = .Aggregate { input: sides[i].clone(), agg: AggInfo { keys: [(ids[k], what[k].clone()) for k in 0..what.len()], aggs: [] } }
+        // Which it is, and its columns.
+        let as_before: Option<(u64, Vec<u64>)> = .None
+        for (k, q) in done {
+            let a = Alias {}
+            if is_same(q, once, r.columns, mut a) { as_before = .Some((k, names_before(a, ids))) }
+        }
+        if as_before is .Some((k, from)) {
+            // One scan is enough for a table joined to itself.
+            let first: Plan = joined_input(out, k)
+            if first is .Aggregate { input, agg: g } {
+                let mine: Vec<u64> = [id for (id, _) in g.keys]
+                let p: Pipe = lower(mut r, .Project { input: input.clone(), items: g.keys.clone() }, [], pool)?
+                first = .Stored { table: finish(mut r, p, .Aggregate { keys: mine.clone(), aggs: [], sets: [], grouping: [] }, pool)?, ids: move mine }
+                out = with_joined(out, k, first)
+            }
+            let .Stored { table: t, .. } = first else { continue }
+            once = .Stored { table: r.ctx.alias(t, from, ids), ids: ids.clone() }
+        } else {
+            let keys: Vec<(u64, exec.Ex)> = [(ids[k], exec.Ex.col(ids[k], what[k].typ)) for k in 0..what.len()]
+            if !comes_back(mut r, rows, keys, REPEATS, sizes[i], true, pool)? { continue }
+            done.push((i, once.clone()))
+        }
+        out = with_joined(out, i, once)
+        if i < reg.parts.len() || reg.hung[i - reg.parts.len()].join.kind == .Left {
+            out.ids = [id for id in out.ids if !mine.contains(id)]
+            out.ids.append_copy(ids)
+        }
+        out.all = [regroup(e, what, ids) for e in out.all]
+        out.hung = [Hung { join: JoinInfo { on: [regroup(e, what, ids) for e in h.join.on], ..h.join.clone() }, ..h.clone() } for h in out.hung]
+        rest.keys = [(id, regroup(e, what, ids)) for (id, e) in rest.keys]
+        rest.aggs = [exec.Agg { arg: [regroup(e, what, ids) for e in a.arg], filter: [regroup(e, what, ids) for e in a.filter], ..a.clone() } for a in rest.aggs]
+    }
+    if done.len() > 0 { .Some((move out, move rest)) } else { .None }
+}
+
+/// Input `i` of `reg`, those hung counted after its parts.
+priv fn joined_input(reg: Region, i: u64) -> Plan { if i < reg.parts.len() { reg.parts[i].clone() } else { reg.hung[i - reg.parts.len()].plan.clone() } }
+
+/// `reg` with `p` as input `i`.
+priv fn with_joined(reg: Region, i: u64, p: Plan) -> Region {
+    let out: Region = reg.clone()
+    if i < reg.parts.len() { out.parts[i] = p.clone() } else { out.hung[i - reg.parts.len()].plan = p.clone() }
+    out
+}
+
+/// Notes the largest parts of `e` that read `ids` and nothing else and can't fail. The join may drop a row that they would fail for.
+priv fn safe_within(e: exec.Ex, ids: Vec<u64>, mut out: Vec<exec.Ex>) {
+    if !e.touches(ids) { return }
+    if e.op == .Col || e.within(ids) && !(e.op is .And | .Or) && !can_fail(e) {
+        if !out.contains(e) { out.push(e.clone()) }
+        return
+    }
+    for a in e.args { safe_within(a, ids, mut out) }
+}
+
+/// [[taken_once]] for the input of a grouping.
+priv fn repeats_dropped(mut r: Runner, input: Plan, agg: AggInfo, pool: objstore.Pool) -> Option<(Plan, AggInfo)> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
+    let (below, mine) = past_projection(input, agg)
+    let .Region { inner: reg } = below else { return .None }
+    let .Some((x, y)) = taken_once(mut r, reg, mine, pool)? else { return .None }
+    r.trace.push("rows that agree in what a join and its aggregates read are taken once")
+    .Some((Plan.Region { inner: x.clone() }, y.clone()))
+}
