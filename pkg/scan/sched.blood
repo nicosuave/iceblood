@@ -823,6 +823,8 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     let opens: bool = s.next_file < plan.files.len() && s.footers < (if wait { std.num.min(FOOTERS_AHEAD, most) } else { FOOTERS_AHEAD }) && s.ready.len() < (if wait && !sooner { most } else { 4096 }) && (!wait || plan.files[s.next_file].best <= edge)
     // How finely [[cuts_of_few]] cuts depends on how many row groups the filters leave, so local files are opened until each worker has one.
     let counting: bool = cuts_local(plan) && s.begun + s.ready.len() < plan.opt.workers && s.next_file < plan.files.len() && plan.src[s.next_file].local
+    // The last of them are being opened, which takes less time than a row group cut too coarsely.
+    if cuts_local(plan) && s.begun == 0 && s.footers > 0 && s.ready.len() > 0 && s.ready.len() < plan.opt.workers && s.next_file == plan.files.len() && plan.src[s.next_file - 1].local { return .Wait }
     if !((sooner || counting) && opens) && share && s.memory < memory && s.ready.len() > 0 && going < (if wide { std.num.max(most, WIDE_UNITS) } else { most }) {
         let k: u64 = s.ready.len() - 1
         if !slow || wide || s.ready[k].places.0 <= edge {
@@ -1606,7 +1608,7 @@ priv fn queue_units<C, S: Sink<C>>(
     let from: view Source = plan.src[i]
     // Aim for a few parts per worker over the whole scan, but not for parts so small that
     // requests or shared pages cost more than they spread.
-    let least: u64 = if from.local { 1_048_576 } else { 4_194_304 }
+    let least: u64 = if from.local { LEAST_PIECE_BYTES } else { 4_194_304 }
     // Each part reads the dictionaries again, which for a local file is most of what a part costs.
     let each: u64 = if from.local { 1 } else { 4 }
     let want: u64 = plan.opt.workers * each / std.num.max(plan.files.len() * std.num.max(units.len(), 1), 1) + 1
@@ -1616,7 +1618,9 @@ priv fn queue_units<C, S: Sink<C>>(
         let u: Unit = move given
         if from.local && want > 1 { let _ = find_pages(mut u, bytes, objstore.ReadPlan.identity(bytes.len())) }
         let n: u64 = live_bytes(u, true) + live_bytes(u, false)
-        let parts: u64 = std.num.max(parts_of(n, plan.opt.part), std.num.min(want, n / least + 1))
+        // The worker that takes it cuts it then: see [[cuts_of_few]].
+        let later: bool = from.local && cuts_local(plan) && plan.files.len() * units_all < plan.opt.workers && u.rows >= LEAST_PIECE * 2
+        let parts: u64 = if later { 1 } else { std.num.max(parts_of(n, plan.opt.part), std.num.min(want, n / least + 1)) }
         // Pages of other columns don't end where a part does, so the parts on both sides read them.
         let few: bool = plan.files.len() * units_all < plan.opt.workers
         let extra: u64 = if from.local { std.u64.MAX } else { n / (if few { MOST_SHARED / 2 } else { MOST_SHARED }) }
@@ -1865,6 +1869,9 @@ priv fn start_unit<C, S: Sink<C>>(
 /// The fewest rows that are worth a piece of their own.
 priv const LEAST_PIECE: u64 = 65_536
 
+/// Fewer are if they have as many bytes as this in the file.
+priv const LEAST_PIECE_BYTES: u64 = 1_048_576
+
 /// Into how many pieces to cut `u`, whose bytes are in memory. [[queue_units]] makes parts that are worth a request, and with many
 /// workers there may be hardly more of these than workers, so that most wait for the last. Cutting costs no request here, but each
 /// piece decodes the dictionaries again. So a unit is cut only once fewer are left than there are workers, and finer the fewer they are.
@@ -1880,23 +1887,30 @@ priv fn cuts_for(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
 
 /// Whether row groups of local files are cut by [[cuts_of_few]].
 priv fn cuts_local(plan: Plan) -> bool {
-    plan.opt.workers > 1 && plan.files.len() > 1 && plan.spec.order is .None && !plan.spec.brief && !plan.spec.in_order && plan.opt.takes(.FewUnits)
+    plan.opt.workers > 1 && plan.spec.order is .None && !plan.spec.brief && !plan.spec.in_order && plan.opt.takes(.FewUnits)
 }
 
 /// Into how many pieces to cut `u`, a unit of a local file. [[queue_units]] knows only how many row groups its own file has left. Where
 /// the filters leave fewer than there are workers in all files, the scan takes as long as one row group, unless that is cut.
 priv fn cuts_of_few(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
     if !cuts_local(plan) || u.cut || u.split || u.rows < LEAST_PIECE * 2 { return 1 }
-    // `u` is among those begun. The files that other workers are opening are taken to have as many as those that are open.
+    let most: u64 = most_pieces(lock, plan)
+    if most < 2 { return 1 }
+    let live: u64 = 0
+    for x in u.live { live += std.u64.popcount(x) }
+    std.num.min(most, std.num.max(live / LEAST_PIECE, (live_bytes(u, true) + live_bytes(u, false)) / LEAST_PIECE_BYTES))
+}
+
+/// Into how many pieces the row group that a worker has taken should go for the workers to have one each. Rounded down, as the scan would
+/// take twice as long as a piece if there were a few more of them than workers. Those left over take a part of what runs longest: see [[shares_left]].
+priv fn most_pieces(lock: std.sync.Mutex<State>, plan: Plan) -> u64 {
+    // It is among those begun. The files that other workers are opening are taken to have as many as those that are open.
     let units: u64 = lock.with(|mut s: State| -> u64 {
         let found: u64 = s.begun + s.ready.len()
         let left: u64 = s.footers + plan.files.len() - s.next_file
         if left >= plan.files.len() { std.u64.MAX } else { found + found * left / (plan.files.len() - left) }
     })
-    if units == 0 || units >= plan.opt.workers { return 1 }
-    let live: u64 = 0
-    for x in u.live { live += std.u64.popcount(x) }
-    std.num.min((plan.opt.workers + units - 1) / units, live / LEAST_PIECE)
+    if units == 0 { 1 } else { std.num.max(plan.opt.workers / units, 1) }
 }
 
 /// Queues the pieces of a unit that a worker had taken.
@@ -2288,7 +2302,19 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
         if parts > 1 {
             map_file(mut net, path, pool)?
             let data: [u8] = net.map[0].view_of()
-            if find_pages(mut r, data, objstore.ReadPlan.identity(data.len())) {
+            let at: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
+            if find_pages(mut r, data, at) {
+                if filters_first(mut r, plan.spec, parts) {
+                    let src = parquet.Source { bytes: data, verify: always(plan), kept: pool.pages }
+                    let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.file].tallies, mut r, 0, src, at, src, at, .Filter)
+                    if ran is .Err(e) { fail parquet_error(path, e) }
+                    if !any_live(r.live, 0, r.rows) { return close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0) }
+                    filters_asked(mut r, plan.spec)
+                    // The pieces count these again.
+                    w.stats.rows_in -= count_bits(r.live)
+                    w.stats.early -= 1
+                    return share_out(lock, pool, split_rest(r, 0, std.num.clamp(worth_cutting(r), 1, most_pieces(lock, plan))))
+                }
                 w.stats.early -= 1
                 return share_out(lock, pool, split_unit(move r, parts, false))
             }
