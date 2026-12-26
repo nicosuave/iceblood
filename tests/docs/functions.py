@@ -101,7 +101,7 @@ index = """# Function index
 
 <!-- Written by tests/docs/functions.py from the pages of docs/functions. -->
 
-All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has all COUNT functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
+All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has COUNT functions of DuckDB 2.0.1, not counting collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what is missing or works differently.
 
 Table functions are described with their files: [`read_parquet`, `glob`, `read_text`, `read_blob`](parquet.md), [`read_csv`, `sniff_csv`](csv.md), [`read_json`, `read_ndjson`](json.md). Tables have [metadata tables](tables.md) and [maintenance procedures](maintenance.md).
 """
@@ -122,7 +122,8 @@ for page in PAGES:
 names = (ROOT / "pkg" / "engine" / "function_names.blood").read_text()
 built = set(re.search(r'= "(.*)"', names)[1].split())
 wrong += [f"{n} is in no page" for n in sorted(built - set(found))]
-not_duckdb = {"xxhash64", "from_big_endian_64"}
+# Those of Trino and of DuckDB's spatial extension, as in tests/functions/list.py.
+not_duckdb = {"xxhash64", "from_big_endian_64", "st_contains", "st_dwithin", "st_intersects", "st_makeenvelope", "st_point", "st_within", "st_x", "st_y"}
 index = index.replace("COUNT", str(len(built - not_duckdb)))
 listing = DOCS / "functions-list.md"
 if write:

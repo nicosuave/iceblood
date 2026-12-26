@@ -2,7 +2,7 @@
 
 <!-- Written by tests/docs/functions.py from the pages of docs/functions. -->
 
-All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has all 573 functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
+All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has 573 functions of DuckDB 2.0.1, not counting collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what is missing or works differently.
 
 Table functions are described with their files: [`read_parquet`, `glob`, `read_text`, `read_blob`](parquet.md), [`read_csv`, `sniff_csv`](csv.md), [`read_json`, `read_ndjson`](json.md). Tables have [metadata tables](tables.md) and [maintenance procedures](maintenance.md).
 
@@ -47,6 +47,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`substring_grapheme`](functions/text.md#grapheme-clusters) | `length` clusters from `start` |
 | [`strip_accents`](functions/text.md#strip_accents) | Removes accents and other diacritics |
 | [`nfc_normalize`](functions/text.md#nfc_normalize) | Converts to Unicode normalization form C, so that composed and decomposed forms of a character compare equal |
+| [`icu_sort_key`](functions/text.md#icu_sort_key) | Returns the sort key of a string in hexadecimal digits |
 | [`stem`](functions/text.md#stem) | Reduces a word to its stem with the Snowball stemmer of the language |
 | [`levenshtein`](functions/text.md#levenshtein), [`editdist3`](functions/text.md#levenshtein) | Minimum number of single-character insertions, deletions and substitutions that turn `a` into `b` |
 | [`damerau_levenshtein`](functions/text.md#damerau_levenshtein) | Like `levenshtein`, but swapping two adjacent characters counts as one edit |
@@ -514,11 +515,16 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`st_aswkb`](functions/geometry.md#st_aswkb), [`st_asbinary`](functions/geometry.md#st_aswkb) | Writes WKB |
 | [`st_asgeojson`](functions/geometry.md#st_asgeojson) | Writes a GeoJSON geometry object |
 | [`st_geometrytype`](functions/geometry.md#st_geometrytype) | Kind of geometry |
+| [`st_x`](functions/geometry.md#coordinates) | X coordinate of a point |
+| [`st_y`](functions/geometry.md#coordinates) | Y coordinate of a point |
+| [`st_z`](functions/geometry.md#coordinates), [`st_m`](functions/geometry.md#coordinates) | Z and M coordinate of a point |
+| [`st_xmin`](functions/geometry.md#coordinates), [`st_ymin`](functions/geometry.md#coordinates), [`st_zmin`](functions/geometry.md#coordinates), [`st_mmin`](functions/geometry.md#coordinates) | Least coordinate |
+| [`st_xmax`](functions/geometry.md#coordinates), [`st_ymax`](functions/geometry.md#coordinates), [`st_zmax`](functions/geometry.md#coordinates), [`st_mmax`](functions/geometry.md#coordinates) | Greatest coordinate |
 | [`st_intersects_extent`](functions/geometry.md#st_intersects_extent) | Whether the bounding boxes intersect |
-| [`st_intersects`](functions/geometry.md#st_intersects) | Whether the geometries have a place in common |
-| [`st_contains`](functions/geometry.md#st_contains) | Whether `a` contains `b` |
-| [`st_within`](functions/geometry.md#st_within) | Whether `a` is within `b` |
-| [`st_dwithin`](functions/geometry.md#st_dwithin) | Whether the geometries are within a distance |
+| [`st_intersects`](functions/geometry.md#st_intersects) | Whether the geometries have a place in common, boundaries included |
+| [`st_contains`](functions/geometry.md#st_contains) | Whether no place of `b` is outside `a`, and one is inside both |
+| [`st_within`](functions/geometry.md#st_within) | `st_contains(b, a)` |
+| [`st_dwithin`](functions/geometry.md#st_dwithin) | Whether the shortest distance between the geometries is `distance` or less |
 | [`st_crs`](functions/geometry.md#st_crs) | Coordinate reference system of the type, or `NULL` |
 | [`st_setcrs`](functions/geometry.md#st_setcrs) | Sets the coordinate reference system without transforming coordinates |
 

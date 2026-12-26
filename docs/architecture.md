@@ -67,19 +67,19 @@ LIMIT 10;
 | 2. Scan `customer` | 15,000 | 30,142 | |
 | 3. Scan `orders` | 728,798 | 147,126 | `o_custkey` in the keys of stage 2 |
 | 4. Scan `lineitem` | 3,223,866 | 30,519 | `l_orderkey` in the keys of stage 3 |
-| 5. Join and aggregate | 156,640 | 11,620 | |
+| 5. Join and aggregate | 156,640 | 10 | |
 | 6. Top 10 | | 10 | |
 
 - **Expected rows** of a scan count only the predicates in the query, not the keys from earlier stages.
 - **`customer`** runs first as the smallest input. No other column of it is needed and the scan of `orders` applies its unique keys exactly, so it is dropped from the join.
 - **`orders`** runs next: its estimate, reduced by the customer keys, is well below that of `lineitem`.
 - **`lineitem`** is filtered by `l_shipdate` and the order keys inside the scan. `l_extendedprice` and `l_discount` are payload, which the scheduler may defer until the filters have run.
-- **Join**: Few `lineitem` rows are left, so they become the build side, and the `orders` rows from stage 3 probe them. The same pipeline aggregates into groups. A bounded heap then keeps ten rows.
+- **Join**: Few `lineitem` rows are left, so they become the build side, and the `orders` rows from stage 3 probe them. The same pipeline aggregates into 11,620 groups. Each partition of the merge finalizes only its own ten groups with the greatest revenue, and the stage emits the ten best of these ([best_groups.blood](../pkg/exec/best_groups.blood)). Stage 6 orders them.
 
 The keys prune no row groups here, because the order keys and customer keys that qualify are spread over the whole key range. On a layout clustered by the join key they also prune files, row groups, and pages.
 
 > [!NOTE]
-> Row counts are from the [WebAssembly build](webassembly.md), which uses the same planner, on data from DuckDB's `dbgen`. Iceberg tables take their statistics from manifests instead of footers. Other scale factors and layouts can change the order of stages.
+> Row counts are from data of DuckDB's `dbgen`. Iceberg tables take their statistics from manifests instead of footers. Other scale factors and layouts can change the order of stages.
 
 ## Table metadata
 
@@ -91,7 +91,7 @@ Opening a table takes up to four dependent reads: catalog response, manifest lis
 - **Speculative reads**: For tables without a catalog, the newest manifest list and small manifests are read alongside the metadata file, and if there are few data files, their footers too ([table.blood](../pkg/scan/table.blood), [ends.blood](../pkg/scan/ends.blood)). For a table named by its metadata file, as in `iceberg_scan('.../v1.metadata.json')`, the data directory is listed alongside the manifest list, then manifests and footers are read together ([lists_and_ends.blood](../pkg/scan/lists_and_ends.blood)).
 - **Projected manifest decoding**: Manifests are decoded in parallel, by field ID, materializing only the fields and column bounds that the query needs ([listing.blood](../pkg/scan/listing.blood), [avro.blood](../pkg/iceberg/avro.blood)).
 - **Metadata cache**: Decoded manifests stay in memory in a compact columnar encoding ([packed.blood](../pkg/iceberg/packed.blood)). Manifests and data files are immutable, so only the table's current metadata location has to be revalidated.
-- **Speculative execution on cached metadata**: A repeated query starts on the cached snapshot while a conditional `loadTable` request is in flight. The result is released only once the catalog confirms the snapshot; otherwise execution is cancelled and restarts on the new one. Tables that keep changing back off exponentially. In a server, a confirmation that another engine requested after the query arrived counts too ([vouched.blood](../pkg/objstore/vouched.blood)). Plain Parquet files work alike: a query starts on the last listing of its patterns and on footers kept by ETag, while the store lists the patterns again. Transactions don't use this ([speculate.blood](../pkg/engine/speculate.blood)).
+- **Speculative execution on cached metadata**: A repeated query starts on the cached snapshot while a conditional `loadTable` request is in flight. The result is released only once the catalog confirms the snapshot; otherwise execution is cancelled and restarts on the new one. Tables that keep changing back off exponentially. In a server, a confirmation that another engine requested after the query arrived counts too ([vouched.blood](../pkg/objstore/vouched.blood)). Plain Parquet files work alike: a query starts on the last listing of its patterns and on footers kept by ETag, while the store lists the patterns again. Transactions and statements that take numbers from a sequence don't use this ([speculate.blood](../pkg/engine/speculate.blood)).
 - **Views made by a script**: The files of consecutive `CREATE VIEW` statements are listed and their footers read all at once, before the first of them runs (`foresee` in [files.blood](../pkg/engine/files.blood)).
 
 Other table formats plug in as [table sources](table-sources.md), called as table functions or [attached](../pkg/engine/attached.blood) under a name, which give the scan the same tables and file entries ([sources.blood](../pkg/engine/sources.blood), [source.blood](../pkg/scan/source.blood)). A session keeps their parsed metadata and file lists between statements; the source revalidates them for each statement.
@@ -104,20 +104,22 @@ Each statement reads one snapshot per table. In a transaction, the snapshot is p
 
 The binder resolves names and types and turns subqueries into joins; uncorrelated scalar subqueries run once, before their consumer ([bind.blood](../pkg/engine/bind.blood), [depend.blood](../pkg/engine/depend.blood), [subquery.blood](../pkg/engine/subquery.blood)). The logical plan is the `Plan` enum in [plan.blood](../pkg/engine/plan.blood).
 
-[rewrite.blood](../pkg/engine/rewrite.blood) then applies rules that need no cost model:
+The rewrites that follow, most of them called from [rewrite.blood](../pkg/engine/rewrite.blood), need no cost model. Two use estimates: the fusion of groupings compares the bytes read, and only build sides of few expected rows are shared:
 
 | Rewrite | Effect | Source |
 |---|---|---|
 | Predicate pushdown | Through projections, grouping and window partition keys, set operations, and `UNNEST` | [rewrite.blood](../pkg/engine/rewrite.blood) |
 | Joint bounds | Derives ranges of single columns from filters that compute with several, and drops queries whose filters contradict each other | [interval.blood](../pkg/engine/interval.blood) |
 | Range derivation | `date_trunc(...)`, casts, time zones, `lower(s) = 'x'`, and `LIKE` become ranges of the stored column | [span.blood](../pkg/engine/span.blood), [clock_span.blood](../pkg/engine/clock_span.blood), [text_span.blood](../pkg/engine/text_span.blood) |
-| Projection pushdown | Including single fields of JSON and nested columns | [extracts.blood](../pkg/engine/extracts.blood), [by_fields.blood](../pkg/engine/by_fields.blood) |
-| Outer-join simplification | Outer joins whose unmatched rows are filtered later become inner joins | [outer.blood](../pkg/engine/outer.blood) |
+| Projection pushdown | Including JSON values at constant paths and single fields of `VARIANT` and nested columns | [rewrite.blood](../pkg/engine/rewrite.blood), [extracts.blood](../pkg/engine/extracts.blood), [paths.blood](../pkg/engine/paths.blood) |
+| Struct keys | Groups by the fields of a struct that the query builds, and builds one struct per group | [by_fields.blood](../pkg/engine/by_fields.blood) |
+| Outer-join simplification | Outer joins whose unmatched rows are filtered later become inner joins, and full joins that lose those of one side become left joins | [outer.blood](../pkg/engine/outer.blood) |
 | Semi-join reduction | Joins that only test existence become semi joins | [thin.blood](../pkg/engine/thin.blood) |
 | Early aggregation | Groups the right side of a left join by the join key before joining | [early.blood](../pkg/engine/early.blood) |
 | Early arithmetic | Computes arithmetic over several columns of a join before an intermediate is stored, in place of the columns | [early_values.blood](../pkg/engine/early_values.blood) |
-| Aggregate fusion | Scalar aggregates over the same input run in one scan | [fuse.blood](../pkg/engine/fuse.blood), [sides_fused.blood](../pkg/engine/sides_fused.blood) |
-| Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood), [scanned_once.blood](../pkg/engine/scanned_once.blood), [built_once.blood](../pkg/engine/built_once.blood) |
+| Aggregate fusion | Scalar aggregates over the same joins with different filters run in one scan, as do groupings of the same tables that are joined on their keys | [fuse.blood](../pkg/engine/fuse.blood), [groups_fused.blood](../pkg/engine/groups_fused.blood) |
+| Union fusion | Sides of a `UNION` that scan the same table become one scan with `DISTINCT` | [sides_fused.blood](../pkg/engine/sides_fused.blood) |
+| Common subplans | Repeated groupings, scans whose filters are equal or imply each other, and equal build sides of semi and anti joins run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood), [scanned_once.blood](../pkg/engine/scanned_once.blood), [built_once.blood](../pkg/engine/built_once.blood) |
 | Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
 | Unrolled lambdas | Lambdas over lists of a known length, up to 64 elements, become plain expressions, as do `array_to_string` of such lists and the lowest 64 bits of `UHUGEINT` products and sums | [unrolled.blood](../pkg/engine/unrolled.blood), [kinds.blood](../pkg/engine/kinds.blood) |
 | Late materialization in windows | Stacked windows run on the columns they read and a row position; results are attached to the wide rows by position. Rows over the memory limit are split once, by the partition keys that all windows share, and each piece runs all of them | [narrow_windows.blood](../pkg/engine/narrow_windows.blood) |
@@ -161,7 +163,7 @@ Finished inputs filter the scans that haven't started. The representation depend
 | Sorted list | Up to 65,536 keys that are far apart, and up to 1,024 strings for large scans | Yes |
 | Blocked Bloom filter | Up to 4,194,304 keys that fit neither | No |
 
-The filters take effect before data is requested: on manifests and files, then row groups, pages, and finally rows. A worker stops probing a Bloom filter that rejects too few rows.
+The filters take effect before data is requested: on manifests and files, then row groups, pages, and finally rows. A worker stops probing a Bloom filter that rejects too few rows ([sieve.blood](../pkg/scan/sieve.blood)).
 
 ### Top-N
 
@@ -169,7 +171,7 @@ The filters take effect before data is requested: on manifests and files, then r
 - **Late joins**: A join on an apparent foreign key that only adds columns runs after the top-N, for the rows found and a few spare ones. If a key turns out to repeat, or too many rows have no match, the query runs as written ([late_joins.blood](../pkg/engine/late_joins.blood)).
 - **Dynamic threshold**: Files are read in order of their best bound. The current n-th value is shared by all workers and prunes files, row groups, pages, and rows. The scan starts with few row groups and widens, unless the bounds show that the threshold won't prune much ([sched.blood](../pkg/scan/sched.blood), [outlook.blood](../pkg/scan/outlook.blood)).
 
-In Q3 the order is on an aggregate, so neither applies.
+In Q3 the order is on an aggregate, so none of these apply; the merge of the groups keeps the first ten instead.
 
 ## Scan
 
@@ -230,7 +232,7 @@ For each unit the scheduler chooses between one round of requests (all columns) 
 
 - **Decision**: Two rounds pay off if the time to transfer the skipped payload bytes exceeds the extra latency, which concurrent units share. Latency and bandwidth are measured. Skipped bytes are estimated from selectivity and page layout, then from the units already finished, whether they took one round or two. Until enough have finished, bytes that other scans of the same step have under way shorten the extra latency, as they use the link during it. If they do and the filter columns were already read ahead, the payload waits for these.
 - **Within a unit**: Rows are processed in batches of up to 4,096 with a selection bitmap. Filter columns are decoded in order of measured cost and selectivity, which is re-evaluated during the scan ([order.blood](../pkg/scan/order.blood)). Numeric range filters expected to pass at least a quarter of the rows are read with the payload if a stronger filter exists.
-- **Filters from above**: Join probes and other conditions that need only some of the columns can reject rows before the others are fetched or decoded. The operators do this through the `screen` method of the `Sink` trait ([spec.blood](../pkg/scan/spec.blood)). A screen over several text columns looks twice: conditions that few rows are likely to meet, such as `LIKE`, run first, and the columns that only the others read, such as `NOT LIKE` and `<>`, are decoded for the rows that are left. A worker stops doing so when more than a quarter of 65,536 rows are left.
+- **Filters from above**: Join probes and other conditions that need only some of the columns can reject rows before the others are fetched or decoded. The operators do this through the `screen` method of the `Sink` trait ([spec.blood](../pkg/scan/spec.blood)). A screen over several text columns looks twice: conditions that few rows are likely to meet, such as `LIKE`, run first, and the columns that only the others read, such as `NOT LIKE` and `<>`, are decoded for the rows that are left. A worker stops probing joins this way when more than a quarter of 65,536 rows are left.
 
 `--payload early` and `--payload late` override the choice. The `early` and `late` counters of `--stats` show it.
 
@@ -247,7 +249,7 @@ For each unit the scheduler chooses between one round of requests (all columns) 
 
 ### File formats
 
-[pkg/parquet](../pkg/parquet) decodes Parquet directly into column vectors. ORC stripes, Avro blocks, and CSV and JSON splits are transcoded into in-memory Parquet pages and then take the same path ([orc.blood](../pkg/scan/orc.blood), [avro.blood](../pkg/scan/avro.blood), [csv.blood](../pkg/scan/csv.blood), [json.blood](../pkg/scan/json.blood)). ORC statistics map to row-group statistics. Standalone files are modeled as a table with one snapshot, pinned by ETag or version ([plain.blood](../pkg/scan/plain.blood)).
+[pkg/parquet](../pkg/parquet) decodes Parquet directly into column vectors. ORC stripes, Avro blocks, and CSV and JSON splits are transcoded into in-memory Parquet pages and then take the same path ([orc.blood](../pkg/scan/orc.blood), [avro.blood](../pkg/scan/avro.blood), [csv.blood](../pkg/scan/csv.blood), [json.blood](../pkg/scan/json.blood)). Simple filters on CSV text columns are tested on the bytes of the file, and a row that fails isn't converted. ORC statistics map to row-group statistics. Standalone files are modeled as a table with one snapshot, pinned by ETag or version ([plain.blood](../pkg/scan/plain.blood)).
 
 ## Object store client
 
@@ -259,7 +261,7 @@ Every worker that issues requests owns a non-blocking event loop with its own so
 
 [gate.blood](../pkg/objstore/gate.blood) searches for the knee of the throughput curve, following Polars' controller:
 
-- **Search**: The limit starts at 32 connections and rises while throughput rises with it. A higher limit that lowers throughput is reverted, and the result is probed again every 3 to 60 s.
+- **Search**: The limit starts at 32 connections, or two per requesting worker if that is more, and at up to 96 where a round trip takes over 40 ms. It rises while throughput rises with it. A higher limit that lowers throughput is reverted, and the result is probed again every 3 to 60 s.
 - **Latency-bound phases**: While requests mostly wait for the first byte, the limit doubles every round trip.
 - **Weights**: A request counts in proportion to its size, up to one connection at 1 MiB. Requests up to 64 KiB are exempt, so footers and page indexes never queue behind column data.
 - **Ceiling**: 256 connections per process.
@@ -316,7 +318,7 @@ The build side is an index from key to rows. Its structure depends on the keys:
 | Open-addressing hash table | All other keys, packed into one word where possible | [groups.blood](../pkg/exec/groups.blood) |
 
 - **Parallel build**: From 65,536 rows, the build is partitioned so that each worker writes a disjoint part, without atomics ([build.blood](../pkg/exec/build.blood)).
-- **Join types**: Inner, left, right, full, semi, anti, and mark joins; semi and anti joins can build on either side.
+- **Join types**: Inner, left, right, full, semi, anti, and mark joins; semi, anti, mark, and left joins can build on either side ([turned.blood](../pkg/engine/turned.blood)).
 - **Inequality, range, and `ASOF` joins**: Build rows are sorted within each equality key. Binary search finds the candidates on the first inequality, and a 16-ary max tree skips blocks on the second. The probe side is neither sorted nor materialized ([spans.blood](../pkg/exec/spans.blood)).
 - **`OR` of equalities**: One index per branch, with matches merged per probe row ([forks.blood](../pkg/exec/forks.blood)).
 
@@ -337,7 +339,7 @@ Two mechanisms enforce `--memory`:
 
 | Operator | Under memory pressure | Source |
 |---|---|---|
-| Aggregation | Partial groups are flushed into 64 hash partitions, merged one at a time. Top-N groupings may fill two thirds of the limit before that | [spill.blood](../pkg/exec/spill.blood) |
+| Aggregation | Partial groups are flushed into 64 hash partitions, merged one at a time. Top-N groupings may first fill three quarters of the limit, less 256 MB per worker | [spill.blood](../pkg/exec/spill.blood) |
 | Hash join | Both sides are partitioned; partitions that fit stay in memory and are probed directly (hybrid hash join). Oversized ones are repartitioned, up to 4 levels | [apart.blood](../pkg/exec/apart.blood), [beside.blood](../pkg/exec/beside.blood) |
 | Sort | Runs are clustered by the first sort key and merged by key range | [sort_runs.blood](../pkg/exec/sort_runs.blood) |
 | Scan | Fewer units are admitted | [sched.blood](../pkg/scan/sched.blood) |
@@ -366,12 +368,16 @@ sequenceDiagram
     C-->>L: Committed
 ```
 
-- **Streaming writes**: Each worker encodes a row group as soon as it has gathered one and streams it out as a multipart upload, so memory use doesn't grow with the result; rows that a window or join left on disk are read back and encoded by all workers too ([outlet.blood](../pkg/exec/outlet.blood), [sink.blood](../pkg/engine/sink.blood), [pkg/pqwrite](../pkg/pqwrite)). Large unsorted inserts into unpartitioned tables write up to 8 files at once ([sinks.blood](../pkg/engine/sinks.blood)).
+- **Streaming writes**: Each worker encodes a row group as soon as it has gathered one and streams it out as a multipart upload, so memory use doesn't grow with the result; rows that a window or join left on disk are read back and encoded by all workers too ([outlet.blood](../pkg/exec/outlet.blood), [sink.blood](../pkg/engine/sink.blood), [pkg/pqwrite](../pkg/pqwrite)). Large inserts write up to 8 files at once: of a partitioned table each task takes some of the partitions, and rows in an order are cut into stretches of a file each ([sinks.blood](../pkg/engine/sinks.blood)).
+- **Source order**: Writes into unpartitioned tables keep the order of their source unless `preserve_insertion_order` is `false`. Workers tag rows with their place in the source and encode full row groups without waiting for earlier ones; the footer lists them in source order. Rows that don't fill a row group wait until nothing can come between them and their neighbors, then join these. Past a [memory bound](performance.md#memory), the largest are encoded as row groups of their own ([line_up.blood](../pkg/exec/line_up.blood)).
 - **Row-level changes**: `UPDATE`, `DELETE`, and `MERGE` are merge-on-read. The statement runs as a query that yields row positions and new values. Positions are written as position delete files in v2 tables and deletion vectors in v3; files without remaining rows are dropped. iceblood reads equality deletes but doesn't write them ([amend.blood](../pkg/engine/amend.blood), [erase.blood](../pkg/engine/erase.blood)).
+- **`INSERT OVERWRITE`**: One snapshot drops the files of the table, or in dynamic mode those of the partitions that receive rows, and adds the new ones. A conflict runs the statement again ([overwrite.blood](../pkg/engine/overwrite.blood)).
 - **Optimistic concurrency**: Appends are rebased onto the new snapshot. Row-level changes are validated by the rules of Iceberg's `RowDelta`, under snapshot or serializable isolation. Without a conflict only manifests are rewritten; otherwise the statement runs again ([concurrent.blood](../pkg/ledger/concurrent.blood)).
 - **Concurrent deletes in one file**: If two writers deleted different rows of the same file, their deletes are merged instead of running the statement again ([joined.blood](../pkg/engine/joined.blood)).
 - **Lost responses**: If the outcome of a commit is unknown, it is determined from the table's metadata. Files are removed only if the commit certainly failed, and a 409 alone doesn't prove that: the request may have been delivered twice. If the snapshot that took the sequence number has expired, the older files of the `metadata-log` tell whose it was. A model test covers the orderings of requests, other writers, and expiry ([settle.blood](../pkg/ledger/settle.blood), [commit_model_tests.blood](../pkg/ledger/commit_model_tests.blood)).
 - **Transactions**: Statements stack their snapshots locally and `COMMIT` sends one request, for several tables if the catalog supports it ([turn.blood](../pkg/engine/turn.blood), [held.blood](../pkg/ledger/held.blood)). See [Transactions](tables.md#transactions).
+- **Tables without a catalog**: A commit creates the next `vN.metadata.json` only if it doesn't exist, by a conditional `PUT` in object stores and a hard link on local disks ([put.blood](../pkg/objstore/put.blood)). `RENAME TO` moves a local table's directory under an exclusive lock, which commits in the same schema hold shared ([rename.blood](../pkg/ledger/rename.blood)).
+- **Sequences**: A stored sequence is an empty table whose properties hold the last value. A statement takes numbers in memory and advances the sequence with one compare-and-swap commit before its own effects are visible ([numbers.blood](../pkg/ledger/numbers.blood)).
 - **Maintenance**: Compaction (binpack, sort, and space-filling curves), manifest rewriting, snapshot expiry, and orphan removal run through the same engine and commit path ([recast.blood](../pkg/engine/recast.blood), [expire.blood](../pkg/ledger/expire.blood), [orphans.blood](../pkg/ledger/orphans.blood)).
 
 ## Server
@@ -393,7 +399,7 @@ flowchart LR
 - **Trials**: While all turns are taken, each waiting query runs once on one of `--trials` spare turns, for at most 500 ms and with the smallest memory grant, so a short query passes long ones. The engine stops it after that (`Limits.trial`), and the front process puts it back at its place in the line. The line knows long queries by a hash of their text without constants and doesn't try them, nor those that wait already when the first of their kind fails its trial. A credit that grows with time limits failed trials.
 - **Quick queries**: A query whose text took less than 500 ms the last time gets one of further turns, one per core (4 to 16), while the usual ones are taken, without a credit. The time limit is that of a trial.
 - **Priority**: Threads get equal shares of the cores from the operating system, so eight long queries would leave a short one a few percent. The front process sets the threads of an engine whose query has run for 500 ms to nice 5 when quick queries arrive beside it ([priority.blood](../pkg/server/priority.blood)). Only a process with `CAP_SYS_NICE` can take that back; other engines stay low, run long queries from then on, and exit when idle. Not on Windows.
-- **Shares**: With each query the front process grants its engine a part of `--cache-memory`, half of what other queries leave of `--total-memory`, and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)). A running query's memory isn't changed, as its operators have planned with it.
+- **Shares**: With each query the front process grants its engine a part of `--cache-memory`, half of what other queries leave of `--total-memory` plus a quarter of an equal share that is reserved for each, and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)). A running query's memory isn't changed, as its operators have planned with it.
 - **Connections**: One poller waits on all idle connections and those of waiting queries, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)). At the limit on connections it stops accepting, unless one has been silent for a second, and workers close each connection after its answer, so the backlog moves in order of arrival. Each worker waits on a channel of its own, and the one that became idle last is called, so a request wakes one thread ([crew.blood](../pkg/server/crew.blood)). Workers start when none is idle, and how many may wait for slow clients follows the threads that the process may start ([threads.blood](../pkg/server/threads.blood)).
 - **Shared cache**: On Linux, engines share fetched blocks and large decompressed pages through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)). Each file counts for the memory pages that it and its inode take. An engine keeps at most 64 MB of metadata in its own heap beside that. The front process raises its limit by what running queries leave of `--total-memory`, and lowers it when they need more ([loan.blood](../pkg/objstore/loan.blood), [lending.blood](../pkg/server/lending.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).
@@ -419,11 +425,14 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 
 | Package | Responsibility |
 |---|---|
-| `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`, `notebook`, `pipe`) |
-| `python` | Python package: runs `iceblood pipe` as a subprocess and reads Arrow from it ([protocol](pipe.md)) |
+| `apps/iceblood` | Main CLI binary (`iceblood`, `serve`, `mcp`, `tables`, `fetch`, `notebook`, `pipe`) |
+| `python`, `node` | Python and Node.js packages: run `iceblood pipe` as a subprocess and read Arrow from it ([protocol](pipe.md)) |
+| `dbt` | The `dbt-iceblood` adapter, over the Python package (see [dbt](dbt.md)) |
 | `pkg/shell` | Interactive shell: line editor, completion, dot commands, and output formats |
 | `apps/web` | WebAssembly module and its JavaScript host for browsers (see [WebAssembly](webassembly.md)) |
+| `wasm` | The `iceblood-wasm` npm package around that module |
 | `apps/notebook`, `pkg/notebook` | The notebook's window, also for browsers (`web/`); its file format, text editing, and the messages between window and engine |
+| `apps/site` | Generator of the documentation site, from `docs/` |
 
 ### SQL and execution
 
@@ -460,7 +469,8 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 
 | Package | Responsibility |
 |---|---|
-| `pkg/iceberg` | Iceberg metadata JSON, manifests, partition transforms, schema evolution, and deletion vectors (pure, no I/O) |
+| `pkg/tabular` | Format-independent table model: schemas, partitioning, files with their statistics, deletion vectors, predicates, and file pruning (pure, no I/O) |
+| `pkg/iceberg` | Iceberg metadata JSON, manifests, partition specs, and schema evolution (pure, no I/O) |
 | `pkg/listing` | Reference table source: a table described by one JSON document |
 | `pkg/ledger` | Table/view mutations, snapshot commits, compaction, and maintenance procedures |
 | `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing, multi-catalog links) |
@@ -480,6 +490,9 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | Package | Responsibility |
 |---|---|
 | `pkg/server` | HTTP server, worker-process pool, concurrency limits, and query cancellation |
+| `pkg/mcp` | Model Context Protocol without transports: messages, tools, resources, skills, and tasks (see [MCP server](mcp.md)) |
+| `pkg/oauth` | Validation of an identity provider's access tokens for `/mcp` (pure, no I/O) |
+| `pkg/version` | Version and commit of the build |
 | `pkg/results` | Query result to Arrow record-batch conversion |
 | `pkg/desk` | Results that the engine keeps for the notebook's window: blocks of rows as Arrow, arrangements, queries, copies |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |

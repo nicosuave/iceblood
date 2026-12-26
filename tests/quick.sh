@@ -125,6 +125,7 @@ sql-compare/view_plans.py
 sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
+sql-compare/pair_texts.py 1 80
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
 sql-compare/dimensions.py 1 150

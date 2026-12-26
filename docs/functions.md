@@ -1,6 +1,6 @@
 # Differences from DuckDB
 
-iceblood implements all 573 functions of DuckDB 2.0.1. The [function index](functions-list.md) links to the signature and examples of each. This page lists what behaves differently. Return values, `NULL` propagation, and error behavior are verified against DuckDB using randomized differential tests in [tests/functions](../tests/functions).
+iceblood implements 573 functions of DuckDB 2.0.1: all but internal ones, `json_serialize_sql`, `json_serialize_plan`, `json_deserialize_sql`, `create_sort_key`, `sleep_ms`, and `write_log`. Collations, settings, and Postgres catalog functions aren't counted. The [function index](functions-list.md) links to the signature and examples of each. This page lists what behaves differently. Return values, `NULL` propagation, and error behavior are verified against DuckDB using randomized differential tests in [tests/functions](../tests/functions).
 
 ## Intentional differences from DuckDB
 

@@ -2,8 +2,8 @@
 
 How we write Blood in this repository, and the ways around what the compiler doesn't do yet. For everyone who changes the
 engine, people and agents alike. Blood's own guides come first: `blood guide list` names them, `blood guide traps` has the
-refusals, and its [style guide](https://github.com/anomalyco/blood/blob/v0.0.19/docs/blood-style.md) has the reasons.
-Checked against Blood v0.0.19.
+refusals, and its [style guide](https://github.com/anomalyco/blood/blob/v0.0.24/docs/guide/style.md) has the reasons.
+Checked against Blood v0.0.24.
 
 ## Habits
 
@@ -25,8 +25,6 @@ Checked against Blood v0.0.19.
 ## Mistakes that compile
 
 - **Integer conversions never trap.** `(-1i64).to_u64()` is a huge number. Check the sign before converting anything read from a file.
-- **A pattern can bind a copy.** `if c.items is .Some(list) { list.push(x) }` changes the copy and loses the change. Later
-  versions of Blood refuse it. Take the value out, change it and put it back.
 - **`f(p, g(mut p))`** may show `f` the changed `p`. Compute `g` first.
 - **`"$a.b"`** prints `a` and then `.b`. Write `"${a.b}"`.
 - **`@inline` is a hint.** Whether LLVM follows it, or inlines a function of `std` such as `std.i64.div_floor`, depends on the rest
@@ -39,17 +37,16 @@ Checked against Blood v0.0.19.
 
 | What you see | What to do |
 |---|---|
+| `cannot_mutate_immutable_borrow` in `if c.items is .Some(list) { list.push(x) }` | The pattern binds a copy. Take the value out, change it and put it back. |
 | "unverified BIR proof (index bounds)", in a release build only | A function indexes the same vector again and again across early returns, or several vectors in one loop. Read the element once into a local, or move the indexing to a small function. |
 | A private method isn't found from another file, or a `std` method of that name is | `priv fn Type.method` works with a dot only in its own file. Write a free `priv fn`, which the whole package sees. |
 | `service_wiring` in a helper | A helper can't `provide` a machine's service. Declare it in `needs`, and let `main` or the test provide it. |
-| `linear_not_consumed` at an `assert` | Outside tests, a linear value can't be open across an `assert`. Open and close it in the test, and lend it to the helper with `mut`. |
-| "host effects require native execution" for a test with a seed | A test with `(seed: u64)` can't use the real machine. Loop over seeds inside a plain test: `std.tape.fresh(seed)`. |
+| "host effects require native execution" for a test with a tape | A test with `(seed: u64, mut t: std.Tape)` runs in the VM and can't use the real machine. One with `(seed: u64)` alone can: make the tape there, `std.tape.fresh(seed)`. |
 | A trait method can't have `needs` | Pass what it needs as a value, or use a plain function. |
-| A trap inside a function that C calls returns 0 | See `pkg/adbc`: each call goes through a second function whose answer is never 0. |
-| C functions in a library | See `pkg/objstore/machine.blood`: `ffi` in both packages, `allow_ffi` on the dependency, and `main` provides it. |
+| A trap inside a function that C calls returns 0 | See `pkg/adbc`: each call goes through a second function whose answer is never 0. C code of our own can ask `blood_last_trap_code()` right after the call. |
+| C functions in a library | See `pkg/objstore/machine.blood`: `ffi` in the library, `allow_ffi` on the dependency, and `main` provides it. |
 | No 128-bit integers | `exec.Wide`, and `std.u64.mul_wide`. |
-| `view_escapes` for a view of an enum's payload | A function can return one for a small enum, not for a large one such as `Plan`. Match where the payload is used, or clone it. |
-| "unsupported link: bad_callback", in a release build only | A function that takes a callback was called recursively from a callback. `Vec.any` and the like may be, our own may not: write the recursion out. |
+| "unsupported link: bad_callback" in a build, not in `blood check` | A function that takes a callback was called recursively from a callback. `Vec.any` and the like may be, our own may not: write the recursion out. |
 
 ## Tests
 
