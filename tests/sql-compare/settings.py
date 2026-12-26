@@ -147,8 +147,8 @@ class Ask:
         skip = r.choice(['', ' AFTER MATCH SKIP TO NEXT ROW', ' AFTER MATCH SKIP PAST LAST ROW'])
         if part == 'PARTITION BY g ' or part == '': top = 'g' if part else 'NULL::BIGINT'
         else: top = 'NULL::BIGINT'
-        # Every row would match up to the last one: rows by the square of their number.
-        if '$' in p: skip = skip.replace('TO NEXT', 'PAST LAST')
+        # A match from every row up to the last one takes time, and rows, by the square of their number.
+        if '$' in p or not part: skip = skip.replace('TO NEXT', 'PAST LAST')
         src = s.some()
         if r.random() < .6: return f"(SELECT i AS id, {top} AS g, n, s FROM {src} MATCH_RECOGNIZE ({part}ORDER BY {r.choice(['ts, id', 'id', 'id DESC'])} MEASURES first(id) AS i, count(*) + sum({last}.id) AS n, {r.choice(['CLASSIFIER()', f'max({last}.price)::VARCHAR', 'last(c)', 'MATCH_NUMBER()::VARCHAR'])} AS s ONE ROW PER MATCH{skip} PATTERN ({p}) {define}))"
         rows = r.choice(['ALL ROWS PER MATCH', 'ALL ROWS PER MATCH OMIT EMPTY MATCHES', 'ALL ROWS PER MATCH WITH UNMATCHED ROWS'])

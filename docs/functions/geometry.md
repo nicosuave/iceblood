@@ -100,7 +100,7 @@ SELECT st_geometrytype('POINT (1 2)'::GEOMETRY);  -- 'POINT'
 
 `st_intersects_extent(a GEOMETRY, b GEOMETRY) → BOOLEAN`
 
-Whether the bounding boxes intersect. The operator form is `a && b`. With a constant geometry, it prunes files and row groups by their bounds. A `NaN` coordinate makes the box unbounded on that axis, and an empty geometry meets nothing.
+Whether the bounding boxes intersect. The operator form is `a && b`. With a constant geometry, it prunes files and row groups by their [bounding boxes](../sql.md#geometry-and-geography). A `NaN` coordinate makes the box unbounded on that axis, and an empty geometry meets nothing.
 
 ```sql
 SELECT st_intersects_extent('LINESTRING (0 0, 2 2)'::GEOMETRY, 'POINT (1 0)'::GEOMETRY);

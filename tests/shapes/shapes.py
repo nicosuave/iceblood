@@ -1,4 +1,4 @@
-# shapes.py BIN [--rows N] [--workers N] [--only TEXT] [--runs N]: times the queries of shapes.sql, one operator each, warm, against DuckDB
+# shapes.py BIN [--rows N] [--workers N] [--only TEXT] [--runs N] [--queries FILE]: times the queries of shapes.sql, or of FILE beside it, warm, against DuckDB
 # and ranks them by how many times as long iceblood takes. Says where results differ, too, but for the last digits of doubles.
 # Makes its tables in $SHAPES_DATA or a folder for temporary files, once for each N. Needs duckdb.
 import argparse, csv, io, os, re, subprocess, sys, tempfile, time
@@ -6,10 +6,10 @@ import duckdb
 
 a = argparse.ArgumentParser()
 a.add_argument('bin'); a.add_argument('--rows', type=int, default=10_000_000); a.add_argument('--workers', type=int, default=4)
-a.add_argument('--only', default=''); a.add_argument('--runs', type=int, default=5)
+a.add_argument('--only', default=''); a.add_argument('--queries', default='shapes.sql'); a.add_argument('--runs', type=int, default=5)
 a = a.parse_args()
 D = os.path.join(os.environ.get('SHAPES_DATA', os.path.join(tempfile.gettempdir(), 'iceblood-shapes')), str(a.rows))
-SQL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shapes.sql')
+SQL = os.path.join(os.path.dirname(os.path.abspath(__file__)), a.queries)
 TABLES = {
     'e': f"""select i id, (hash(i) % 200000)::bigint user_id, 'event_' || lpad(least(hash(i + 7) % 60, hash(i + 9) % 60)::varchar, 2, '0') event, timestamp '2026-01-01' + to_microseconds(i * (15552000000000 // {a.rows}) + (hash(i + 1) % 1000)::bigint) ts,
         (hash(i + 3) % 1000)::bigint amount, (hash(i + 4) % 40)::int country, (hash(i + 13) % 1000000007) / 1000000007.0::double score, 'https://example.com/p/' || (hash(i + 5) % 5000) || '?id=' || (hash(i + 6) % 1000) url,
@@ -20,11 +20,22 @@ TABLES = {
     'u': "select i::bigint user_id, date '2025-01-01' + (hash(i) % 400)::int signup, 'plan_' || (hash(i + 1) % 5) plan, 'user' || i || '@x.io' email from range(200000) t(i)",
     'p': "select (i % 40)::int country, timestamp '2025-12-31' + to_minutes((i // 40) * 30) ts, (hash(i) % 10000 / 100)::decimal(8, 2) price from range(350000) t(i)",
     'r': "select i id, (i % 40)::int country, timestamp '2026-01-01' + to_minutes(i * 259) lo, timestamp '2026-01-01' + to_minutes(i * 259 + 300) hi from range(1000) t(i)",
+    # A web shop: customers, their sessions of about eight events a few seconds apart, offers for products and changes of their prices.
+    's': f"""select i id, (hash(i // 8) % 200000)::int customer_id, (i // 8 + hash(i) % 2)::bigint session_id, ['page_view', 'page_view', 'page_view', 'product_view', 'product_view', 'product_view', 'search', 'add_to_cart', 'add_to_cart', 'checkout', 'purchase', 'signup'][(hash(i + 1) % 12)::int + 1] event,
+        timestamp '2026-01-01' + to_seconds((i // 8 * (15000000 // ({a.rows} // 8 + 1) + 1) * 8 + hash(i // 8 + 2) % 86400 + i % 8 * 40 + hash(i) % 30)::bigint % 15552000) ts, (hash(i + 3) % 5000)::int product_id, 'category_' || (hash(i + 3) % 5000 % 20) category, (hash(i + 4) % 30000 / 100)::decimal(10, 2) price, (1 + hash(i + 5) % 3)::int quantity,
+        ['direct', 'search', 'mail', 'social', 'partner'][(hash(i // 8 + 6) % 5)::int + 1] channel, ['web', 'ios', 'android'][(hash(i // 8 + 7) % 3)::int + 1] device, '/shop/' || (hash(i + 8) % 300) page,
+        list_transform(range((1 + hash(i + 9) % 4)::bigint), lambda x: (hash(i + x) % 5000)::int) items, list_transform(range((1 + hash(i + 9) % 3)::bigint), lambda x: {{'sku': (hash(i + x) % 5000)::int, 'n': x::int}}) lines,
+        '{{"campaign":"campaign_' || (hash(i // 8 + 10) % 50) || '","variant":"' || ['a', 'b'][(hash(hash(i // 8) % 200000) % 2)::int + 1] || '","discount":' || (hash(i + 11) % 40) / 2.0 || ',"cart":{{"size":' || (hash(i + 12) % 9) || '}},"tags":["t' || (hash(i + 13) % 10) || '","t' || (hash(i + 14) % 10) || '"]}}' props from range({a.rows}) t(i)""",
+    'c': "select i::int customer_id, timestamp '2025-07-01' + to_hours((hash(i) % 4320)::bigint) signed_up, 'country_' || (hash(i + 1) % 30) country from range(200000) t(i)",
+    'o': "select i id, (hash(i) % 5000)::int product_id, 'category_' || (hash(i) % 5000 % 20) category, timestamp '2026-01-01' + to_hours((hash(i + 1) % 4200)::bigint) starts, timestamp '2026-01-01' + to_hours((hash(i + 1) % 4200 + 72)::bigint) ends, (hash(i + 2) % 50)::int discount from range(20000) t(i)",
+    'f': "select (i % 5000)::int product_id, timestamp '2025-12-31' + to_hours((i // 5000 * 90 + hash(i) % 80)::bigint) ts, (hash(i + 1) % 30000 / 100)::decimal(10, 2) price from range(250000) t(i)",
 }
 db = duckdb.connect()
 db.execute(f"set threads = {a.workers}; set TimeZone = 'UTC'")
 os.makedirs(D + '/none', exist_ok=True)
+read = set(re.findall(r'\{([a-z])\}', re.sub(r'(?m)^--.*', '', open(SQL).read())))
 for t, q in TABLES.items():
+    if t not in read: continue
     if not os.path.exists(f'{D}/{t}.parquet'):
         db.execute(f"copy ({q}) to '{D}/{t}.part' (format parquet)")
         os.rename(f'{D}/{t}.part', f'{D}/{t}.parquet')
@@ -42,7 +53,7 @@ for line in open(SQL):
     if line.startswith('--') or ': ' not in line: continue
     name, q = line.strip().split(': ', 1)
     if a.only not in name: continue
-    q = re.sub(r'\{([eupr])\}', lambda m: f"'{D}/{m[1]}.parquet'", q)
+    q = re.sub(r'\{([a-z])\}', lambda m: f"'{D}/{m[1]}.parquet'", q)
     took = []
     try:
         for _ in range(a.runs):

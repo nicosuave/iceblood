@@ -19,7 +19,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Import / export | `COPY ... TO`, `COPY ... FROM`, [`COPY FROM DATABASE`](storage.md#copying-a-database-copy-from-database), [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | [Maintenance](maintenance.md) | `CALL system.<procedure>(...)`. `CHECKPOINT`, `VACUUM`, and `ANALYZE` are accepted for scripts written for DuckDB and do nothing: every commit is durable, and the procedures compact files and collect statistics |
-| Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
+| Indexes for lookups and search | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
 
 See [Tables](tables.md), [Table maintenance](maintenance.md), [Parquet files](parquet.md), [CSV files](csv.md), [JSON files](json.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
 
@@ -321,6 +321,6 @@ The `VARIANT` type stores arbitrary semi-structured values using the Parquet/Ice
 - **Formatting & casts**: Printed as Well-Known Text (`POINT (1 2)`), castable to and from WKT (`VARCHAR`) and WKB (`BLOB`), and comparable/sortable/groupable/joinable by WKB bytes (matching DuckDB).
 - **DDL**: `GEOMETRY`, `GEOMETRY('EPSG:3857')`, `GEOGRAPHY`, and `GEOGRAPHY('OGC:CRS84', 'karney')` (specifying the CRS and edge interpolation algorithm). When omitted, the default CRS is Iceberg's default (longitude/latitude, `OGC:CRS84`).
 - **Functions & operators**: `st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x`–`st_m`, `st_xmin`–`st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract`, and bounding-box intersection `&&` (`st_intersects_extent`).
-- **Pruning**: Parquet footers and Iceberg manifests record bounding boxes for `GEOMETRY` columns (and for point-only `GEOGRAPHY` columns, since spherical edges can extend outside endpoint bounding boxes). Filtering with `&&` against a constant prunes files and row groups.
+- **Pruning**: Parquet footers and Iceberg manifests record bounding boxes for `GEOMETRY` columns (and for point-only `GEOGRAPHY` columns, since spherical edges can extend outside endpoint bounding boxes). `&&` with a constant and comparisons of `st_x`, `st_y`, `st_xmin`, `st_xmax`, `st_ymin` and `st_ymax` with constants prune files and row groups by them, and row groups of GeoParquet files by their [covering columns](parquet.md). A comparison `st_x(g) > c` or `st_y(g) > c` prunes only beside an upper limit on the same coordinate, since `NaN` is above all numbers. A box over the antimeridian (`xmin > xmax`) prunes by `y` only.
 - **Arrow**: Exposed as GeoArrow `geoarrow.wkb` with CRS metadata.
 - **Limitation**: Geometric computations (such as distance, area, buffer, or exact topological predicates) are not implemented.

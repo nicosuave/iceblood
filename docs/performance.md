@@ -81,10 +81,16 @@ It took 4.9 s to compact and sort the 600 files above. See [Compaction](maintena
 A Bloom filter tells whether a row group may contain a value, without any order in the data. Use one for equality filters on ids that are in few row groups and can't be the sort column:
 
 ```sql
+CREATE INDEX by_request ON demo.events (request_id);
+```
+
+iceblood has no B-tree. `CREATE INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON t (a, b)`, also with `USING art` or `btree`, makes iceblood write a filter for each of the columns. The columns must be columns of the table, not expressions. `DROP INDEX name` ends that, `duckdb_indexes()` and `SHOW INDEXES FROM t` list the indexes, and `COPY FROM DATABASE` and `EXPORT DATABASE` keep them. A column with an index can't be dropped or rewritten to another type. For other engines to write the filters too, set Iceberg's own property, which wins over an index where both are there:
+
+```sql
 ALTER TABLE demo.events SET ('write.parquet.bloom-filter-enabled.column.request_id' = 'true');
 ```
 
-It applies to files written afterwards. A filter on a value that is in most row groups saves nothing: with 40 events per user spread over 34 row groups, one for `user_id` ruled out only 6 to 12 of them, and the query took as long as without.
+Both apply to files written afterwards; `CALL system.rewrite_data_files('demo.events', options => map('rewrite-all', 'true'))` rewrites those that are there. In a table of 3 million rows with random 64-bit ids, a lookup of one id reads 1 of 12 row groups, 2 MB instead of 24. A filter on a value that is in most row groups saves nothing: with 40 events per user spread over 34 row groups, one for `user_id` ruled out only 6 to 12 of them, and the query took as long as without.
 
 ## Predicates that prune
 

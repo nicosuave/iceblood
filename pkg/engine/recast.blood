@@ -44,6 +44,15 @@ struct Rewrite {
 fn Rewrite.origins(x: Rewrite, i: u64, mut held: HeldPart, mut out: Vec<i64>) needs { std.sys.Fs } fails { Error } {
     out.clear()
     for (from, to) in x.spans[i] {
+        for k in 0..x.places.lined.len() {
+            let s: view Stretch = x.places.lined[k]
+            let start: u64 = x.places.starts[k]
+            if start >= to { break }
+            if start + s.rows.len() <= from { continue }
+            let all: Vec<u64> = s.rows.to_vec()
+            for row in all[std.num.max(from, start) - start..std.num.min(to - start, all.len())] { out.push(scan.place_of(s.file, row)) }
+        }
+        if x.places.lined.len() > 0 { continue }
         for at in from..to {
             let k: u64 = if x.places.files.len() == 0 { 0 } else { std.num.min(at / x.places.most, x.places.files.len()) }
             if held.at != .Some(k) { held.rows = x.places.part(k)?; held.at = .Some(k) }
@@ -97,6 +106,9 @@ struct Places {
     priv most: u64 = PLACES_HELD,
     priv dir: str = "",
     priv files: Vec<str> = [],
+    /// All of them for rows that kept their order, and how many come before each stretch.
+    priv lined: Vec<Stretch> = [],
+    priv starts: Vec<u64> = [],
     /// How many of them in a row are of each partition.
     priv runs: Vec<(str, u64)> = [],
 }
@@ -104,6 +116,12 @@ struct Places {
 /// 64 MiB of them, or less where the query's limit is low.
 priv const PLACES_HELD: u64 = 8_388_608
 priv const LEAST_PLACES_HELD: u64 = 524_288
+
+priv fn Places.add_lined(mut p: Places, move s: Stretch) {
+    let k: u64 = p.lined.len()
+    p.starts.push(if k == 0 { 0 } else { p.starts[k - 1] + p.lined[k - 1].rows.len() })
+    p.lined.push(move s)
+}
 
 priv fn Places.add(mut p: Places, v: i64) needs { std.sys.Fs } fails { Error } {
     p.held.push(v)
@@ -281,18 +299,22 @@ priv fn recast_batch(j: Job, r: Recasting, o: ledger.Open, b: ledger.Batch, pool
     let fields: Vec<tabular.Field> = columns_in(o)
     let each: i64 = (b.rows + b.outputs - 1) / b.outputs
     let shape = Layout { base: base_name(o)?, opt: options_of(o)?, split: splits(o), blooms: blooms_of(o)?, most_bytes: r.by.most.to_u64(), most_rows: std.num.max(each, 1).to_u64(), order: r.order }
+    // Files of another spec have rows of many partitions.
+    let moved: bool = b.spec != o.spec_id() && !o.wide_specs().contains(o.spec_id())
+    let lined: bool = r.layout is .None && b.files.len() > 0 && (b.spec == o.spec_id() || splits_of(o, fields)?.len() == 0)
+    if lined { shape.opt.group_rows = std.num.min(shape.opt.group_rows, shape.most_rows) }
     // A piece becomes row groups of its own, which workers encode side by side.
     let piece: u64 = piece_rows(j, fields.len())
-    if piece < MOST_PIECE { shape.opt.group_rows = std.num.min(shape.opt.group_rows, std.num.max(piece / std.num.max(j.limits.scan.workers, 1), LEAST_GROUP)) }
+    if !lined && piece < MOST_PIECE { shape.opt.group_rows = std.num.min(shape.opt.group_rows, std.num.max(piece / std.num.max(j.limits.scan.workers, 1), LEAST_GROUP)) }
     let k: FileSink = FileSink.new(shape, fields, p)?
     k.fit(j)
     // Writing them out takes as much again, so both together get 1/32.
     let at = Places { urls: [], most: std.num.clamp(j.limits.memory / 512, LEAST_PLACES_HELD, PLACES_HELD), dir: j.limits.dir.clone() }
     let done: Result<Vec<iceberg.FileRecord>, Error> = try {
-        // Files of another spec have rows of many partitions.
-        let moved: bool = b.spec != o.spec_id() && !o.wide_specs().contains(o.spec_id())
         // Sorted rows come from all files at once. Otherwise some files at a time are enough.
-        for w in windows(b.files, fields.len(), j.limits, moved || r.layout is .Some(_)) { recast_window(j, r, o, w, moved, fields, mut k, mut at, pool)? }
+        if lined && k.shaped { recast_lined(j, o, b.files, fields, mut k, mut at, pool)? } else {
+            for w in windows(b.files, fields.len(), j.limits, moved || r.layout is .Some(_)) { recast_window(j, r, o, w, moved, fields, mut k, mut at, pool)? }
+        }
         k.finish(pool)?
     }
     match move done {
@@ -334,6 +356,51 @@ priv fn windows(fs: Vec<ledger.Held>, columns: u64, l: Limits, whole: bool) -> V
         out[out.len() - 1].push(f.clone())
     }
     out
+}
+
+/// Name for the column that has the sequence number of a row's file.
+priv const CAME_NAME: str = " came"
+
+/// Writes the live rows of `fs`, all of one partition, in order while they are read, as INSERT does: a row group for each worker is in memory,
+/// not a window of files.
+priv fn recast_lined(j: Job, o: ledger.Open, fs: Vec<ledger.Held>, fields: Vec<tabular.Field>, mut k: FileSink, mut at: Places, pool: objstore.Pool)
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let rows: bool = o.table.version >= 3
+    let t: tabular.Table = as_kept(o.table)
+    let items: Vec<sql.SelectItem> = [named_item(column_at(["t", PLACE_NAME]), "")]
+    for f in fields { items.push(named_item(column_at(["t", f.name.clone()]), f.name)) }
+    if rows {
+        for f in [row_id_field(ROW_NAME), row_seq_field(SEQ_NAME), virtual_field(tabular.FILE_SEQ_ID, CAME_NAME, .Long, "long")] { t.fields.push(tabular.Field { inside: true, ..f.clone() }) }
+        items.push(named_item(column_at(["t", ROW_NAME]), ""))
+        // When a row last changed is what its file says, or else when the file came.
+        items.push(named_item(sql_call("coalesce", [column_at(["t", SEQ_NAME]), column_at(["t", CAME_NAME])]), ""))
+    }
+    let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: move t, placed: true, only: .Some([entry_of(f) for f in fs]) }]
+    let p = Prepared { statement: optimize(bind(sql.select_from(move items, [target_ref("t")], []), tables, []) catch { e => fail located("", e) }), tables: move tables }
+    k.part = if splits_of(o, fields)?.len() == 0 { [] } else { fs[0].file.partition.clone() }
+    let (_, a): (u64, Answer) = run_lined(j, p, sinks_for(j), mut k, pool, true)?
+    let done: Result<(), Error> = try {
+        at.urls = places_in(a, p)
+        let n: u64 = 0
+        for x in move std.mem.take(mut k.origins) { for s in move x.rows { n += s.rows.len(); at.add_lined(move s) } }
+        // Rows that made no row group.
+        let here: Piece = Piece.of(piece_rows(j, fields.len()))
+        while a.open_piece(mut here)? {
+            if a.rows() == 0 { continue }
+            let q = Picked { base: 1 }
+            if rows {
+                q.ids = .Some(a.column(1 + fields.len()).to_owned())
+                q.seqs = .Some(a.column(2 + fields.len()).to_owned())
+            }
+            k.add(a, q, Spread { order: [], ends: [a.rows()], parts: [k.part.clone()] }, pool, j.limits.scan.workers)?
+            for s in move stretches(a.column(0).vals) { at.add_lined(move s) }
+            n += a.rows()
+        }
+        at.runs.push(("${k.part}", n))
+    }
+    a.close()
+    done?
 }
 
 /// Reads the live rows of `fs`, in order, and hands them on. With `moved` they are sorted by partition first.
