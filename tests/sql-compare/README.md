@@ -177,7 +177,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `inequality_joins.py BIN SEED N`: random inequality joins of every type, with and without equality keys, against DuckDB. It prints how many probed a sorted build side.
 - `text_bars.py BIN SEED N`: ORDER BY text with a LIMIT, `MIN` and `MAX` where many files, row groups and pages start with the same string, and over long URLs with little memory.
 - `rows_counted.py BIN SEED N`: aggregates over all rows that nearly all have a `FILTER` or a `CASE`, against DuckDB.
-- `lists_apart.py BIN SEED N`: lists and quantiles with a `FILTER` beside other aggregates, by up to two keys, against DuckDB. Counts the queries with a scan of their own for the lists.
+- `lists_apart.py BIN SEED N`: lists and quantiles with a `FILTER` or without beside other aggregates, by up to two keys, against DuckDB. Counts the queries with a scan of their own for the lists.
 - `latest.py BIN SEED N`: `max(b.t)`, `arg_max(b.v, (b.t, b.v))` and the like of a join on keys and `b.t <= a.t`, with ties, nulls, filters and aggregates that need all pairs, against DuckDB and `--without latest`. It prints how many ran as a latest join.
 - `approx_counts.py BIN SEED N`: `approx_count_distinct` by group with nulls, filters, `ROLLUP`, `HAVING` and small memory, against DuckDB's exact count: equal up to 512 values, within 10% above
 - `hashes.py BIN SEED N`: `hash` of one to three columns of 12 types with and without nulls, its remainder and quotient, filtered, grouped, and with MIN and MAX, against DuckDB

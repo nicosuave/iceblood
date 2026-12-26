@@ -71,9 +71,11 @@ def ask(method, path, body=b'', turn=None, **headers):
 
 
 class Said:
-    """A statement, when it was sent and answered, and the answer: how is ok, unknown or the SQLSTATE of an error."""
+    """A statement, when it was sent and answered, and the answer: how is ok, unknown or the SQLSTATE of an error. A mark like {a_whole} is sent as the
+    table's name with its schema, and means the same."""
     def __init__(self, text, turn=None, cancel=None):
-        self.text, headers = text, {}
+        self.text, headers = text.replace('_whole}', '}'), {}
+        text = re.sub(r'\{(\w)_whole\}', ('main' if FOLDER else 'default') + r'.\1', text)
         if cancel is not None:
             headers['Iceblood-Query-Id'] = f'q{number()}'
             stop = threading.Timer(cancel, ask, ('DELETE', '/v1/query/' + headers['Iceblood-Query-Id']))
@@ -129,6 +131,7 @@ def question(rnd):
         lambda: f'select count(*), sum(p.v - q.v) from {t} p join {t} q on p.id = q.id and p.tag = q.tag and p.g = q.g',
         lambda: f'select (select count(*) from {t}) - (select count(*) from {t} where v >= 0), (select sum(v) from {t}) - (select sum(s) from (select sum(v) s from {t} group by g))',
         lambda: f'select count(*) from (select * from {t} except all select * from {t})',
+        lambda: f'select count(*), sum(p.v - q.v) from {t} p join {t[:-1]}_whole}} q on p.id = q.id and p.tag = q.tag and p.g = q.g',
         lambda: 'select count(*), sum({a}.v), sum({b}.v) from {a} join {b} on {a}.id = {b}.id'.replace('{a}.', 'p.').replace('{b}.', 'q.').replace('{a} ', '{a} p ').replace('{b} ', '{b} q '),
         lambda: "select 'a' t, id, tag from {a} union all select 'b', id, tag from {b}",
         lambda: 'select g, count(*) from {a} where id in (select id from {b}) group by g',
@@ -369,7 +372,7 @@ def fits(said, right):
     return right is None
 
 
-def shown(said): return f"{said.text}\n      answer {said.error or said.rows is None and 'cut off' or (said.names, said.rows if len(said.rows or []) < 12 else f'{len(said.rows)} rows')}, {said.end - said.start:.3f} s from {said.start - states[0].first:.3f}"
+def shown(said): return f"{said.text}\n      answer {said.error or (said.names, said.rows if len(said.rows or []) < 12 else f'{len(said.rows)} rows')}, {said.end - said.start:.3f} s from {said.start - states[0].first:.3f}"
 
 
 def expired(said):

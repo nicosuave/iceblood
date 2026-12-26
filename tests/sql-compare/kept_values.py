@@ -2,7 +2,7 @@
 
 The aggregation keeps the values of these. The tables are Parquet in a temporary directory: 200,000 rows of whole numbers, decimals,
 doubles with NaN and infinities, dates and times, with nulls, and keys with few or many values. Random shares, FILTERs, other
-aggregates beside them, HAVING, joins below, ORDER BY with a limit, workers, memory limits that make it sort the rows instead,
+aggregates beside them, HAVING, joins below, approx_quantile against our own answer from sorted rows, ORDER BY with a limit, workers, memory limits that make it sort the rows instead,
 and `--without kept-values`."""
 import random
 import subprocess
@@ -69,7 +69,8 @@ with tempfile.TemporaryDirectory() as d:
         q = rng.choice(['0.5', '0', '1', '0.25', '0.99', '0.333'])
         return rng.choice([
             f'median({x})', f'median({x})', f'quantile_cont({x}, {q})', f'quantile_disc({x}, {q})', f'quantile_disc({x}, {q})', f'max({x}, {rng.choice([1, 2, 3, 16, 17])})',
-            f'min({x}, {rng.choice([1, 2, 5])})', f'quantile_cont({x}, [0.1, {q}])',
+            f'min({x}, {rng.choice([1, 2, 5])})', f'quantile_cont({x}, [0.1, {q}])', f'quantile_disc({x}, [{q}, 0.9, {q}])',
+            f'approx_quantile({x}, {q})', f'approx_quantile({x}, [{q}, 0.6])',
         ]) + only
 
     def others():
@@ -91,7 +92,13 @@ with tempfile.TemporaryDirectory() as d:
             f'select {key}, median(a) v from {t}{where} group by {key} order by v desc nulls last, {key} limit 7',
             f'select {key}, unnest(max(b, 2)) v from {t}{where} group by {key} order by all limit 400',
         ])
-        want = [','.join(shown(v) for v in r) for r in con.execute(q).fetchall()]
+        if 'approx' in q:
+            # DuckDB's are estimates, so ours by the other way.
+            r = subprocess.run([binary, '--no-init', '--without', 'kept-values', q], capture_output=True, text=True)
+            assert r.returncode == 0, (q, r.stderr)
+            want = [x for x in r.stdout.splitlines()[1:] if not x.startswith('time_us')]
+        else:
+            want = [','.join(shown(v) for v in r) for r in con.execute(q).fetchall()]
         options = rng.choice([[], [], [], ['--memory', '40'], ['--memory', '12']]) + ['--workers', rng.choice('1249')] + rng.choice([[], [], [], [], ['--without', 'kept-values']])
         r = subprocess.run([binary, '--no-init', *options, q], capture_output=True, text=True)
         got = [read(x) for x in r.stdout.splitlines()[1:] if not x.startswith('time_us')]
