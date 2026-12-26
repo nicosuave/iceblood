@@ -298,7 +298,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
 | `kept-sides` | A limit over left joins also limits their left side |
-| `kept-values` | Medians, other quantiles, `max(x, n)` and `min(x, n)` by group take their values from the hash aggregation, which keeps them in memory, instead of from the sorted rows |
+| `kept-values` | Medians, other quantiles, also several at once, `approx_quantile`, `max(x, n)` and `min(x, n)` by group take their values from the hash aggregation, which keeps them in memory, instead of from the sorted rows |
 | `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
 | `keys` | Finished inputs of a join filter the scans still to come by their keys |
 | `late-extremes` | The text that `arg_min`, `arg_max` or an ordered `first` and `last` give is read once a grouping has found the rows |
@@ -308,7 +308,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
 | `limit-order` | A `LIMIT` without an order over one table takes rows in table order. Files and row groups behind those whose statistics, or without filters their row counts, prove enough rows aren't read. Under joins, where any rows do, those in which every row passes the filters are read first instead |
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
-| `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
+| `lists-apart` | Lists and quantiles with a FILTER, or beside aggregates of texts, get a scan of their own |
 | `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place. Rows that don't fit in memory are split once by the keys that stacked windows share |
 | `one-scan` | A scan joined to a grouping of the same rows is read off the groups, if these fit in memory or the table is stored in the order of their key |
 | `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
