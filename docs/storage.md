@@ -281,6 +281,22 @@ Name resolution rules:
 - **Damaged files**: The CRC-32 of deletion vectors is verified, that of Parquet pages [on request](parquet.md#verifying-files). Row counts, offsets, and lengths have to agree. A query that reads a damaged part fails. Unless [`verify_files`](parquet.md#verifying-files) is on, these pass unnoticed: page checksums that differ, text that isn't UTF-8, and decimals beyond their precision in pages without a dictionary. Decimals of more than 18 digits and those of ORC and Avro files are never checked, and a changed value in a page without a checksum can't be detected.
 - **No catalog and no `--folder`**: Bare table names fail with `no catalog is attached`; standalone Parquet/JSON paths and catalog-less queries (such as `SELECT 1`) still work.
 
+## Copying a database (`COPY FROM DATABASE`)
+
+```sql
+ATTACH 'main' AS prod (TYPE iceberg, URI 'https://catalog.example.com', SECRET 'prod_catalog');
+COPY FROM DATABASE staging TO prod;           -- tables, rows and views
+COPY FROM DATABASE staging TO prod (SCHEMA);  -- without rows
+COPY FROM DATABASE staging TO prod (DATA);    -- only rows, into tables that exist
+```
+
+Each is a REST catalog, the directory of `--folder` (called `iceberg`), a database in memory (`ATTACH ':memory:' AS scratch`), or, as the source, [other table formats](#other-table-formats). Rows are read and written again, one `INSERT` per table.
+
+- **Copied**: schemas, tables with `NOT NULL`, defaults, generated columns, `PRIMARY KEY`, `UNIQUE`, and `CHECK`, partitioning, sort order, format version, comments, and views.
+- **Not copied**: other table properties, snapshots, branches, tags, search indexes, and temporary tables. Sequences, types, and macros belong to the session, so both databases have them already.
+- **Conflicts**: if any table or view is in the target already, nothing is copied. With `DATA`, the same goes for a table that isn't there.
+- **Atomicity**: Each statement commits by itself, and none of it can be part of a transaction. An error leaves what was copied before it.
+
 ## Object stores
 
 Tables and standalone files can reside in any of the following stores. All except plain HTTP/HTTPS web servers support writes:
@@ -337,6 +353,7 @@ CREATE SECRET (TYPE azure, CONNECTION_STRING getenv('AZURE_CONNECTION'));
 | `azure` | `abfss://`, `az://` | `CONNECTION_STRING`; or `ACCOUNT_NAME`, `ENDPOINT`, and a `PROVIDER`: `credential_chain`, `managed_identity` (`CLIENT_ID`), `service_principal` (`TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`), or `access_token` (`ACCESS_TOKEN`) |
 
 - **Precedence**: Credentials vended by a catalog come first, unless a secret has a longer `SCOPE`, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
+- **Which secret applies**: `FROM duckdb_secrets()` lists the session's secrets with their `SCOPE`s, and `FROM which_secret('s3://bucket/t.parquet', 's3')` names the one with the longest `SCOPE` for a URL. Keys, tokens, and key IDs in `secret_string` are shown as `redacted`. Neither works while `enable_external_access` is false.
 - **R2 tables**: Most tables on R2 refer to their files as `s3://`, so set `SCOPE` to the bucket's `s3://` URL. Other engines can't read a table created under an `r2://` URL.
 - **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
 - **Testing status**: Checked against local mock servers that verify signatures ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py)), not live services.

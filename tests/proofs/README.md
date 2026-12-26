@@ -62,16 +62,32 @@ has no semantics for are counted as unsupported, never as proved.
 
 Exhaustive rather than symbolic: `small/driver.blood` answers each query of `small.py` over every table of up to 1, 2, 3 or 4 rows of NULL and two
 or three values, and SQLite answers the same. For statements that write, the file or table is read afterwards. `changes.py` has the
-statements that change rows, and what they mean as queries for SQLite. The engine is built three
-times: with its own limits, with those of [`tiny.sh`](../sql-compare/tiny.sh) and `FEW`, and with those of `SPILLING` besides, where tables of two rows
-go to disk with 100 or 400 bytes of memory. `--part joins|cases|bounds|shared|windows|limits|writes|sets|changes|turns`, `--limits` and `-k TEXT` select queries.
-A wrong answer is printed with its tables. All of it takes about four and a half hours on 4 cores, the
-parts for one build and one amount of memory from 2 to 20 minutes, and `--breaks` about an hour. SQLite 3.55 is wrong about `FILTER` in frames
+statements that change rows, and what they mean as queries for SQLite. The engine is built eight
+times: with its own limits, with those of [`tiny.sh`](../sql-compare/tiny.sh) and `FEW`, with those of `steps` at 1, 2 and 3 besides, for joins, with
+those of `eager` at 1 and 2, for the planner's rewrites, and with those of `SPILLING`, where tables of two rows go to disk with 100 or 400 bytes of memory. `--part joins|chains|cases|bounds|shared|windows|limits|writes|sets|rewrites|changes|turns`, `--limits`, `-k TEXT` and
+`--every N` select queries; a part and a build named together run even if the build doesn't get that part otherwise.
+A wrong answer is printed with its tables. All of it takes about eight hours on 4 cores,
+three of them for the rewrites, the other parts for one build and one amount of memory from 2 to 40 minutes, and `--breaks` about two hours. SQLite 3.55 is wrong about `FILTER` in frames
 that start after the row, so it is asked with a `CASE`.
 
 A new rewrite, a new way to spill or one for large inputs needs queries here that it applies to, and a bug in `small/breaks.txt` that they
 find. A constant that isn't small enough keeps all tables off the way that is meant to be checked, and nothing else says so: the merge of
 grouping sets began at 65 groups on the build of `tiny.sh`, and tables of four rows never came to the bug in it.
+
+For joins the build looks after that itself. `steps` sets the pairs, rows, keys and partitions at which a join goes another way: how many pairs
+it tests and hands on at a time, from how many on a batch is put off, shared or given to idle workers, how many rows a row group and a batch of a
+table in memory have, and how keys are looked up. A size in the files of `JOINS` that no build changes has to be in `STAYS`, with the reason, or the
+build fails.
+
+`eager` does the same for the planner and the rest of the executor: `steps`, plus every threshold by which the planner takes or leaves a rewrite, set so
+that it takes each one it may, plus about 80 sizes in groupings, windows, first rows and the scanner. `ALWAYS` has those that are part of an expression.
+`--sizes` prints the numbers that no build changes. Most stand for encodings, bytes or caps, and a new one belongs in `eager` if it decides between two ways.
+Three traps:
+
+- A size can be invalid rather than small. `STRETCH_ROWS` must be a multiple of 64, and a window's `NEIGHBOURS` less than its rows: anything else
+  hangs or stops the engine in ways that no real build does.
+- A threshold may be what ends a recursion, as `EARLY_ROWS` does.
+- A lower threshold isn't yet a way that is taken. Seeded bugs show that: one that nothing finds is either the same for every query, or in code that no query comes to.
 
 ## Commits: `commits.py`
 
