@@ -10,6 +10,12 @@ times, scopes, tasks of others, and providers that are down, lie, or change thei
 `openssl`, takes 6 s, and is in `quick.sh` too. Signing in was tried by hand against Keycloak 26.4.7 with the client of the
 TypeScript SDK.
 
+`hostile.py ICEBLOOD SEED SECONDS [CLIENTS] [kill]` sends `/mcp` right, broken and huge messages, bad HTTP, writes, tasks that are
+cancelled or forgotten, and clients that leave at any moment, all at once. Right requests get right answers, others are answered at
+once, each write's outcome is reported truthfully, and memory, files and work don't grow. `kill` ends engines at random as well.
+`pipe.py ICEBLOOD SEED SECONDS [CLIENTS]` does the like over standard input and output: each request is answered once, and the program
+ends with its client. `quick.sh` has a short run of both.
+
 The protocol's own tests run against a server too:
 
 ```sh
