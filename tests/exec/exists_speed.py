@@ -27,6 +27,8 @@ def make(name, sql):
 for n, keys in (("k100", 100), ("k1000", 1000), ("k100k", 100000)):
     make(n, f"""SELECT (hash(i) % {keys})::BIGINT AS k, (hash(i, 1) % 3)::BIGINT AS s, (hash(i) % {keys} % 7)::BIGINT AS one, i AS t,
                 (hash(i, 2) % 1000000)::BIGINT AS r, 'state ' || (hash(i, 1) % 3) AS name, i::DOUBLE / 8 AS d FROM range(1000000) x(i)""")
+# Two keys that most rows share with no other.
+make("k5m", "SELECT (hash(i) % 500000)::INTEGER AS k, (hash(i, 3) % 40)::INTEGER AS j, (hash(i, 1) % 3)::BIGINT AS s, i AS t FROM range(5000000) x(i)")
 make("small", "SELECT (hash(i) % 100)::BIGINT AS k, (hash(i, 1) % 3)::BIGINT AS s, (hash(i) % 100 % 7)::BIGINT AS one, i * 100 AS t, (hash(i, 2) % 1000000)::BIGINT AS r, 'state ' || (hash(i, 1) % 3) AS name FROM range(20000) x(i)")
 
 E = "SELECT count(*) FROM {0} a WHERE {1} (SELECT 1 FROM {2} b WHERE b.k = a.k AND {3})"
@@ -38,6 +40,9 @@ for t in ("k100k", "k1000", "k100"):
     CASES[f"exists_within_{t}"] = E.format(t, "EXISTS", t, "b.r > a.r AND b.r <= a.r + 10")
     CASES[f"exists_two_{t}"] = E.format(t, "EXISTS", t, "b.s <> a.s AND b.r > a.r")
 CASES |= {
+    "exists_ne_many_keys": E.format("k5m", "EXISTS", "k5m", "b.j = a.j AND b.s <> a.s"),
+    "exists_other_row_many_keys": E.format("k5m", "EXISTS", "k5m", "b.j = a.j AND b.t <> a.t"),
+    "exists_ne_many_keys_few_rows": E.format("k5m", "EXISTS", "k5m", "b.j = a.j AND b.s <> a.s") + " AND a.t < 1000",
     "exists_text_ne": E.format("k100", "EXISTS", "k100", "b.name <> a.name"),
     "exists_computed": E.format("k100", "NOT EXISTS", "k100", "b.t + 1 > a.t + 5"),
     "exists_real": E.format("k100", "NOT EXISTS", "k100", "b.d > a.d"),
@@ -62,7 +67,7 @@ CASES |= {
 
 
 def named(sql):
-    for t in ("k100k", "k1000", "k100", "small"):
+    for t in ("k100k", "k1000", "k100", "k5m", "small"):
         for w in ("FROM", "JOIN"):
             sql = sql.replace(f"{w} {t} ", f"{w} '{home}/{t}.parquet' ")
     return sql
