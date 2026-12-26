@@ -486,7 +486,7 @@ def added(r, t, kinds, work, i):
             try: l.run(f"CALL system.add_files(table => 't', source_table => '`parquet`.`{work}/given{i}/{j}`')")
             except iceblood.Error as e: l.how.append(f'-- {str(e)[:90]}'); l.run(f"INSERT INTO t SELECT * FROM '{work}/given{i}/{j}/0.parquet'")
     else: l.run(f"CALL system.add_files(table => 't', source_table => '`parquet`.`{work}/given{i}`')")
-    if not OWN & set(kinds.values()) and not hides and r.random() < .7: l.how += turned(r, folder, kinds)
+    if not OWN & set(kinds.values()) and not hides and r.random() < .7: l.how += turned(r, folder, kinds); l.db.close(); l.open()  # a session keeps the manifests that it has read
     if equal: some = [x for x in keys if kinds[x] not in OWN]; also = ['k'] + r.sample(some, r.choice([0, min(len(some), 2)])); l.how.append(f'an equality delete by {also}'); delete_equal(r, folder, more.select(also))
     if not by and not hides and r.random() < .3: twice(r, l, t, kinds, [x for x in keys if kinds[x] != 'ubig'], work, i)
     if r.random() < .6:
