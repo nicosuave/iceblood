@@ -33,6 +33,13 @@ python tests/memory/order_by.py ./iceblood [SEED [ROUNDS [ROWS]]]
 `COPY` to Parquet, and compares the rows and their order with DuckDB. It prints how many of the queries spilled. 30 queries take 90 s.
 
 ```sh
+python tests/memory/hungry.py ./iceblood [--memory 8000 1000 600 300] [--clickhouse PROGRAM] [--duckdb] [--only sort] [--folder DIR]
+```
+
+`hungry.py` times a grouping by 10 million texts, a self-join and a full sort of 10 million rows under each limit, one at a time, and prints
+CPU time and peak memory beside those of ClickHouse and DuckDB. It fails if iceblood fails or an answer differs. One minute for iceblood alone.
+
+```sh
 sudo python tests/memory/pressure.py ./iceblood SEED SECONDS [CACHE_MB LIMIT_MB]
 ```
 

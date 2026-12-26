@@ -26,7 +26,7 @@ sed -i 's/^\(priv const PACK: u64 = \).*/\1512/; s/^\(priv const PACK_LEAST: u64
 sed -i 's/^\(priv const SPLIT_ROWS: u64 = \).*/\1128/' pkg/exec/sort.blood
 sed -i 's/^\(priv const WIDE_SAMPLED: u64 = \).*/\12/' pkg/exec/wide_order.blood
 sed -i 's/^\(priv const FEW_TEXTS: u64 = \).*/\14/; s/^\(priv const MOST_STEPS: u64 = \).*/\13/' pkg/exec/text_order.blood
-sed -i 's/^\(priv const RANKED: u64 = \).*/\164/' pkg/exec/sort.blood
+sed -i 's/^\(priv const RANKED: u64 = \).*/\164/; s/^\(priv const FEW_CODED: u64 = \).*/\11/' pkg/exec/sort.blood
 sed -i 's/^\(priv const SHARED_KEY: u64 = \).*/\1300/' pkg/exec/ordered_builds.blood
 sed -i 's/^\(priv const CLUSTER_ROWS: u64 = \).*/\164/; s/^\(priv const CLUSTER_FROM: u64 = \).*/\1128/' pkg/exec/cluster.blood
 sed -i 's/^\(priv const LEAST_PAGE: u64 = \).*/\14/; s/^\(priv const LEDGER_PAGES: u64 = \).*/\164/' pkg/exec/ledger.blood
@@ -112,7 +112,7 @@ sed -i -e 's/std.num.clamp(j.limits.memory \/ 8, 2 \* objstore.PART_BYTES, OPEN_
 sed -i 's/o.room \/ 2 \/ std.num.max(bytes/65_536 \/ std.num.max(bytes/' pkg/exec/sorted_piles.blood
 sed -i 's/^\(priv const LEAST_GATHERED: u64 = \).*/\14096/' pkg/exec/outlet.blood
 sed -i 's/^\(priv const PLACES_HELD: u64 = \).*/\1100/; s/^\(priv const LEAST_PLACES_HELD: u64 = \).*/\150/; s/^\(priv const MOST_PIECE: u64 = \).*/\13000/; s/^\(priv const LEAST_GROUP: u64 = \).*/\1500/; s/clamp(j.limits.memory \/ 8 \/ /clamp(1 \/ /' pkg/engine/recast.blood
-sed -i 's/^\(priv const JOINED_GROUPS: u64 = \).*/\1700/' pkg/exec/joined_parts.blood
+sed -i 's/^\(priv const JOINED_GROUPS: u64 = \).*/\1700/; s/^\(priv const LEAST_JOINED_GROUPS: u64 = \).*/\1100/' pkg/exec/joined_parts.blood
 sed -i 's/^\(priv const SHARE_ROWS: u64 = \).*/\11/' pkg/exec/spill.blood
 # Every instruction's result is checked, too: a null's value has to be 0.
 sed -i 's/^\(priv const CHECKS_NULLS: bool = \).*/\1true/' pkg/exec/worker.blood
