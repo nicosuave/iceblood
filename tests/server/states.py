@@ -227,6 +227,17 @@ def killer(me, rnd):
             tally['engines killed'] += 1
 
 
+# How far the clock of files was ahead of `clock`, and when: a new machine's is still being set.
+drift = []
+
+
+def watch():
+    while True:
+        drift.append((time.time(), time.time() - clock()))
+        time.sleep(.02)
+
+
+if FOLDER: threading.Thread(target=watch, daemon=True).start()
 tmp = tempfile.TemporaryDirectory(prefix='states-', delete=not os.environ.get('KEEP'))
 env = {k: v for k, v in os.environ.items() if not k.startswith('ICEBERG_')} | {'ICEBERG_CATALOG_URI': f'http://127.0.0.1:{CATALOG}', 'TOLD': tmp.name + '/told', 'KEPT': tmp.name + '/kept'}
 log = open(tmp.name + '/catalog.log', 'w')
@@ -299,10 +310,9 @@ class State:
 
 def told_by_files():
     """What the catalog would have told. The kernel's times of files are up to 10 ms behind."""
-    ahead = time.time() - clock()
     for f in pathlib.Path(tmp.name, 'lake').glob('*/metadata/v*.metadata.json'):
-        at = f.stat().st_ctime - ahead
-        yield str(f), at - .001, at + .011, f.parent.parent.name, str(f)
+        at = f.stat().st_ctime; ahead = [a for t, a in drift if abs(t - at) < 1] or [a for _, a in drift]
+        yield str(f), at - max(ahead) - .001, at - min(ahead) + .011, f.parent.parent.name, str(f)
 
 
 states, places = [], {'a': None, 'b': None, 'w': None}
@@ -362,7 +372,7 @@ def fits(said, right):
     return right is None
 
 
-def shown(said): return f"{said.text}\n      answer {said.error or (said.names, said.rows if len(said.rows) < 12 else f'{len(said.rows)} rows')}, {said.end - said.start:.3f} s from {said.start - states[0].first:.3f}"
+def shown(said): return f"{said.text}\n      answer {said.error or (said.names, said.rows if len(said.rows or []) < 12 else f'{len(said.rows)} rows')}, {said.end - said.start:.3f} s from {said.start - states[0].first:.3f}"
 
 
 def expired(said):
@@ -503,11 +513,16 @@ for t in turns:
     if single and t.how.startswith('42') and not t[0].text.startswith('call ') and not without(t): wrong(f'refused without a reason: {what}')
     if told(t.how) == 'failed' and not any(map(expired, t)): wrong(f'failed: {what}')
     if len(t) > 1 and not views(t): wrong(f'answers in a transaction from no moment: {what}')
+def around(said):
+    """The states before and after a statement, to tell a wrong answer from a wrong clock."""
+    return ', '.join(f"{s.first - states[0].first:.3f} {({t: (n, len(contents[n][1])) for t, n in s.tables.items() if n in contents})}" for s in states if said.start - .1 < s.first < said.end + .1)
+
+
 for r in reads:
     tally['queries ' + told(r.how)] += 1
     if r.how in ('unknown', '57014') or expired(r): continue
     if not r.how.startswith('42') and r.how != 'ok': wrong(f'{shown(r)}')
     elif not any(fits(r, answer(r.text, p)) for p in pairs(r.text, r.start, r.end)):
-        wrong(f"{shown(r)}\n      right {[(p, x if x is None or len(x[1]) < 12 else f'{len(x[1])} rows') for p in pairs(r.text, r.start, r.end) for x in [answer(r.text, p)]]}")
+        wrong(f"{shown(r)}\n      right {[(p, x if x is None or len(x[1]) < 12 else f'{len(x[1])} rows') for p in pairs(r.text, r.start, r.end) for x in [answer(r.text, p)]]}\n      states {around(r)}")
 print(f'seed {SEED}: {len(states)} commits, ' + ', '.join(f'{k} {n}' for k, n in sorted(tally.items())) + f', {len(bad)} wrong')
 sys.exit(bool(bad))
