@@ -47,7 +47,7 @@ for k in range(TABLES):
             lambda: f'select a.i, b.i j from {t} a {C(["join", "left join", "full join"])} {u} b on a.{x} = b.{x} and a.g = b.g', lambda: f'select a.i from {u} a {C(["semi", "anti"])} join {t} b on a.{x} = b.{x}', lambda: f'select i from {t} where {x} {C(["in", "not in"])} (select {x} from {u} where {x} is not null and i < 20)',
             lambda: f'select i from {t} order by {x} {C(["", "desc"])} {C(["nulls first", "nulls last"])}, i limit {C([5, 40])}', lambda: f'select i, dense_rank() over (order by {x}) r, count(*) over (partition by {x}) n from {t}', lambda: f'select {fold(x)} k from (select {x} from {t} {C(["union", "intersect", "except"])} select {x} from {u})',
             lambda: f'select {fold("k")} k, n from (select {x} k, count(*) n from {t} group by {x}) where k > {lit()}', lambda: f'select {fold("k")} k, count(*) n from (select {x} k from {t} union all select {x} from {u}) group by k', lambda: f'select distinct on ({x}) i from {t} order by {x}, i',
-            lambda: f'select a.i, (select count(*) from {t} b where b.{x} = a.{x}) n from {u} a', lambda: f'select g, {x} = lag({x}) over (partition by g order by i) e, i from {t}'])())
+            lambda: f'select a.i, (select count(*) from {t} b where b.{x} = a.{x}) n from {u} a', lambda: f'select g, {x} = lag({x}) over (partition by g order by i, s, t) e, i from {t}'])())
     for q in qs:
         try: want = sorted([show(v) for v in r] for r in db.execute(q).fetchall())
         except duckdb.Error: refused += 1; continue

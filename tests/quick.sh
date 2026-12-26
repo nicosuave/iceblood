@@ -16,6 +16,7 @@ sql-compare/fuzz.py 1 600
 security/places.py
 security/lockdown.py
 logic/suite.py
+sql-compare/layouts.py 1 6
 shell/check.py
 logic/selftest.py
 notebook/check.py
@@ -62,6 +63,7 @@ sql-compare/ranked_texts.py 1 40
 sql-compare/by_several.py 1 60
 sql-compare/huge_partitions.py 1 30
 sql-compare/window_carries.py 1 8
+sql-compare/range_ends.py 1 100
 sql-compare/month_frames.py 1 80
 sql-compare/kept_values.py 1 60
 sql-compare/computed_prefixes.py 1 60
