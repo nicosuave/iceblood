@@ -12,6 +12,8 @@
 - `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
   changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
   the end. With `--catalog` the catalog needs a namespace `default`.
+- `partition_paths.py ICEBLOOD [--seed N] [--rounds N]`: `COPY` with random expressions in `PARTITION_PATH`, up to 3,000 partitions. Every
+  directory has to hold the rows that it does in DuckDB, or both have to refuse the statement.
 - `whole_files.py ICEBLOOD SEED TABLES`: random `DELETE`s that take out whole files, compared with DuckDB. Each is tried
   with the data files moved away first, as metadata alone decides on most such files.
 - `listed_twice.py ICEBLOOD SEED ROUNDS`: tables whose snapshots list a data file more than once, and files that another
@@ -69,7 +71,7 @@
 - `many_files.py ICEBLOOD SEED ROUNDS`: `COPY` with `PER_THREAD_OUTPUT`, `INSERT` and `INSERT` from the table itself into tables with small target files, so that several grow side by side, with failing rows, signals, results that outgrow `BIGINT` and two writers at once, against DuckDB. The files on disk must be those that the table names. 20 rounds take 1 to 2 minutes.
 - `outside.py ICEBLOOD SEED ROUNDS`: one server queries partitioned tables of about 300 files while other processes insert, delete, update, add, drop, rename, widen and swap columns, or replace the table, against DuckDB. It checks what planning keeps between statements. 40 rounds, about 300 queries.
 - `spilled_windows.py ICEBLOOD SEED N`: `COPY`, `CREATE TABLE AS` and `INSERT` of windows whose partitions don't fit in `--memory`, against DuckDB: every row once, with the right values. For release builds.
-- `refused.py ICEBLOOD`: what `CREATE OR REPLACE TABLE` and `ALTER TABLE` say when the catalog answers 409 although no other writer changed the table. The error has to carry the catalog's message. Takes 3 seconds. Needs pyiceberg and boto3.
+- `refused.py ICEBLOOD`: what `CREATE OR REPLACE TABLE` and `ALTER TABLE` say when the catalog answers 409 although no other writer changed the table. The error has to carry the catalog's message, and a replacement with rows mustn't remove the branch `main`. Takes 4 seconds. Needs pyiceberg and boto3.
 - `stopped_commits.py ICEBLOOD [STOPS [SEED]]`: SIGINT and SIGTERM around the commit of small `INSERT`, `UPDATE`, `DELETE` and `MERGE` statements, in a directory and in the REST catalog of `rest_catalog.py`. A table must keep every file that it names, and a stopped statement must leave none in a directory. 400 stops take 30 seconds. Needs pyiceberg and boto3.
 - `stopping.py ICEBLOOD S3SIM [WORD]`: Ctrl-C at each request that a `SELECT`, `INSERT`, `DELETE`, `UPDATE`, `MERGE` and `CREATE TABLE AS`
   make to a catalog and a store. Reads must end at once, and what the statement says must be true of the table. It takes two minutes.

@@ -58,7 +58,8 @@ def compare(n,gone,ways):
             if got!=[want] and not (len(got)==1 and all(a==b or re.sub(r'\.?0+$','',a)==re.sub(r'\.?0+$','',b) for a,b in zip(got[0].split(','),want.split(',')))): bad+=1; print('DIFFERS',name,q,'\n  ',got,want)
 compare(N,'false',[('iceberg','t',[]),('without','t',['--without','bar']),('plain',plain,[])])
 for q in 'select max(id) from t','select max(id) from t where k<500':
-    got,said=ice(q,'--stats'); n=int(re.search(r'bytes_read: (\d+)',said)[1]); whole=int(re.search(r'bytes_read: (\d+)',ice(q,'--stats','--without','bar')[1])[1])
+    # Manifest bounds would answer the first one without a scan.
+    got,said=ice(q,'--stats','--without','counts'); n=int(re.search(r'bytes_read: (\d+)',said)[1]); whole=int(re.search(r'bytes_read: (\d+)',ice(q,'--stats','--without','counts,bar')[1])[1])
     if n*3>whole: bad+=1; print('READS',q,n,'of',whole)
 gone=f'id%7=3 or id>{F*ROWS-20000}'; _,said=ice(f'delete from t where {gone}')
 if ice('select count(*) from t')[0]!=[str(C.execute(f'select count(*) from t where not ({gone})').fetchone()[0])]: bad+=1; print('DELETE',said[:300])

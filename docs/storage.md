@@ -34,13 +34,14 @@ USE prod.shop;
 
 - **Override or skip `init.sql`**: Pass `--init PATH` (or set `ICEBLOOD_INIT=PATH`) to load a different file, or `--no-init` to skip startup files. Only `ATTACH`, `DETACH`, `USE`, `CREATE SECRET`, [session state](sql.md#session-state) (`SET`, `CREATE MACRO`, `PREPARE`), and `DROP SECRET` statements are permitted in `init.sql`.
 - **Inline session setup**: In the CLI (not the HTTP server), you can also run `ATTACH`, `CREATE SECRET`, and `USE` inline in a semicolon-separated statement list.
+- **Expressions**: The values in `ATTACH`, `CREATE SECRET`, and `SET` can be expressions over literals and [variables](sql.md#session-state), as in `ATTACH getvariable('warehouse') || '_dev' AS dev (...)`. They are computed without running a query, so subqueries and `random()` fail.
 - **Lazy connections**: Attached catalogs are not contacted until a query references them.
 - **Keep keys out of the file**: Use `getenv('VAR')` for client secrets, tokens, and storage keys. If a key has to be in `init.sql`, restrict its file permissions to your user. Errors, plans, and logs never show the values in a secret.
 - **Inspecting catalogs**: Run `SHOW DATABASES` to list attached catalogs and `SHOW SCHEMAS [FROM catalog]` to list namespaces.
 
 #### `ATTACH` and `CREATE SECRET` options
 
-Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure`, see [Storage secrets](#storage-secrets). Named secrets can be referenced via `SECRET 'name'`; if a single or unnamed `TYPE iceberg` secret exists and `ATTACH` specifies no inline auth options, it is applied automatically.
+Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, `azure`, and `http`, see [Storage secrets](#storage-secrets). Named secrets can be referenced via `SECRET 'name'`; if a single or unnamed `TYPE iceberg` secret exists and `ATTACH` specifies no inline auth options, it is applied automatically.
 
 | Option | Description |
 |---|---|
@@ -351,12 +352,16 @@ CREATE SECRET (TYPE azure, CONNECTION_STRING getenv('AZURE_CONNECTION'));
 | `r2` | `r2://` | As for `s3`, with `ACCOUNT_ID` instead of `ENDPOINT` |
 | `gcs` | `gs://` | `KEY_ID` and `SECRET` (an HMAC key) or `BEARER_TOKEN`, `USER_PROJECT`, `ENDPOINT`; or `PROVIDER credential_chain` |
 | `azure` | `abfss://`, `az://` | `CONNECTION_STRING`; or `ACCOUNT_NAME`, `ENDPOINT`, and a `PROVIDER`: `credential_chain`, `managed_identity` (`CLIENT_ID`), `service_principal` (`TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`), or `access_token` (`ACCESS_TOKEN`) |
+| `http` | none | `BEARER_TOKEN`, `EXTRA_HTTP_HEADERS` (`MAP {'X-Key': '...'}`), for files read over `https://` and `http://` |
 
-- **Precedence**: Credentials vended by a catalog come first, unless a secret has a longer `SCOPE`, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
+- **Web servers**: A `TYPE http` secret with a token or headers needs a `SCOPE`, such as `'https://huggingface.co/'`; `'https://'` means every server. DuckDB sends them to every server if there is no `SCOPE`. A request that is redirected out of the `SCOPE` goes on without them.
+- **Precedence**: Credentials vended by a catalog come first, unless a secret has a longer `SCOPE`, then the secret with the longest matching `SCOPE` (of two with the same one, the one whose name comes first), then environment variables and profiles.
+- **Several scopes**: `SCOPE` also takes a list, such as `['s3://lake/', 's3://raw/']`.
+- **Lifetime**: Every secret ends with the session, whether made `IN memory` or `IN connection`. `CREATE PERSISTENT SECRET` isn't supported; put the statement into `init.sql`.
 - **Which secret applies**: `FROM duckdb_secrets()` lists the session's secrets with their `SCOPE`s, and `FROM which_secret('s3://bucket/t.parquet', 's3')` names the one with the longest `SCOPE` for a URL. Keys, tokens, and key IDs in `secret_string` are shown as `redacted`. Neither works while `enable_external_access` is false.
 - **R2 tables**: Most tables on R2 refer to their files as `s3://`, so set `SCOPE` to the bucket's `s3://` URL. Other engines can't read a table created under an `r2://` URL.
-- **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
-- **Testing status**: Checked against local mock servers that verify signatures ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py)), not live services.
+- **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL false`, `HTTP_PROXY`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
+- **Testing status**: Checked against local mock servers that verify signatures and tokens ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py), [web_tokens.py](../tests/cloud-stores/web_tokens.py)), not live services.
 
 ### AWS credentials
 

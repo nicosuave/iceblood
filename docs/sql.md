@@ -62,6 +62,7 @@ EXECUTE recent(region := 'eu');
 | `threads` | `--workers` | Threads for each query |
 | `memory_limit` | `--memory` | Memory for each query before it spills to disk, such as `'4GB'` |
 | `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
+| `max_temp_directory_size` | `16383.9 PiB` | Bytes that the spilled data of one query may take (`'10GB'`, `0B` for none, `-1` for no limit), beyond which the query fails. Temporary tables and databases in memory don't count. DuckDB's default is 90% of the free space |
 | `default_order` | `ASC` | `ASC` or `DESC`, for `ORDER BY` keys that name no direction |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `immediate_transaction_mode` | `false` | With `true`, `BEGIN` fixes the snapshots of all tables in the current schema. Otherwise a transaction fixes each table's when it first reads it |
