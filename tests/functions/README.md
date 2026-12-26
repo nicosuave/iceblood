@@ -65,6 +65,8 @@ under `iceblood-functions` in the temporary directory.
 | `catalog_rows.py BINARY` | Writes `pkg/sql/function_rows.blood`, the rows of `duckdb_functions()`, from DuckDB's own table without the functions that iceblood lacks. |
 | `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the names that Tab completion offers, `pkg/engine/function_names.blood`. Run it on main after functions have merged, not in the pull request that adds them. [`tests/docs/functions.py`](../docs/functions.py) then reports those without documentation. |
 | `real_tables.py` | Writes the tables of `pkg/reals` and the answers that its tests compare with, worked out in 200 bits. Needs `mpmath`. |
+| `collation_keys.py` | Sort keys of all 140 collations over every character and random texts, and of language tags with every setting, against DuckDB's `icu_sort_key` |
+| `collation_tables.py` | Writes the tables of `pkg/collation` from DuckDB's sources |
 | `accent_tables.py` | Writes the tables of letters and accents of `pkg/exec/accents_table.blood`, from Python 3.13's Unicode 15.1, which is what DuckDB has. |
 | `ask.py < FILE` | Prints DuckDB's answer, types or error for each line of expressions. |
 
