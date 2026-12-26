@@ -1,0 +1,128 @@
+/// Keeps the machine or the container from running out of memory.
+///
+/// Engines hold their queries to a part of `--total-memory`, but some operators can't spill all that they hold, idle engines keep memory, and
+/// other programs take some. Once nothing is left, Linux ends a process of its own choice, and its query is told of a crash. So the server
+/// acts before that. Below a tenth of the memory, idle engines that hold much are ended, while busy ones spill ([[objstore.Pool.governed]]). Below a
+/// twentieth, a query is ended with 53200, and what it needed is remembered.
+///
+/// One query at a time, and the next only once memory was seen to be short after its engine had gone, as Trino's `ClusterMemoryManager`
+/// has it. While others take what `--total-memory` counts on, queries that start get less, or wait ([[Line.lack]]). The one that is furthest beyond its part goes first, as in ClickHouse's `OvercommitTracker`.
+namespace server
+
+/// How often the memory is looked at while a query runs, and otherwise. A query with a few threads takes about 1 GB in a second.
+priv const GUARD_NS: u64 = 50_000_000
+priv const QUIET_NS: u64 = 1_000_000_000
+/// How long memory that an engine had may take to come back.
+priv const BACK_NS: u64 = 300_000_000
+/// Parts of all memory: idle engines go when less than one of [[SHORT]] is left, and busy ones below one of [[SHORTEST]].
+priv const SHORT: u64 = 10
+priv const SHORTEST: u64 = 20
+/// What an idle engine may keep: it had that from the start, or takes it again with its next query.
+priv const IDLE_KEEPS: u64 = 64_000_000
+
+/// An engine as the guard sees it.
+@derive(Copy, Eq, Show)
+priv struct Tenant {
+    priv at: Seat,
+    priv pid: u32 = 0,
+    priv busy: bool = false,
+    /// Whether a transaction has it.
+    priv kept: bool = false,
+    /// Private memory that it holds.
+    priv held: u64 = 0,
+    /// What it may hold, with its caches.
+    priv part: u64 = 0,
+}
+
+/// Watches the memory until `stop` is closed.
+priv fn guard(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, objstore.Memory } {
+    let group: Option<objstore.MemoryGroup> = objstore.memory_group()
+    let (busy, again): (bool, u64) = (true, 0)
+    while std.sync.Channel.recv_timeout(stop, if busy { GUARD_NS } else { QUIET_NS }) is .Err(.Timeout) {
+        busy = s.fleet.with(|mut f: Fleet| -> bool { f.is_busy() })
+        let now: u64 = std.sys.Clock.now()
+        let .Left { bytes, all } = objstore.Memory.strain(group) else { continue }
+        // Enough for all queries, whatever they hold already.
+        if bytes >= s.cfg.divided + all / SHORT {
+            s.move_line { mut l => l.lack(0) }
+            continue
+        }
+        let there: Vec<Tenant> = s.fleet.with(|mut f: Fleet| -> Vec<Tenant> { f.tenants(s.queries.with(|mut q: Registry| -> Vec<Seat> { q.held() })) })
+        for x in mut there { x.held = objstore.own_memory(x.pid) }
+        let lack: u64 = missing(s.cfg.divided, there, bytes, all)
+        s.move_line { mut l => l.lack(lack) }
+        if now < again || bytes >= all / SHORT { continue }
+        if idle_to_end(there) is .Some(x) {
+            s.fleet.with(|mut f: Fleet| { if f.is_idle(x.at) { f.bury(x.at.engine) } })
+        } else if bytes < all / SHORTEST {
+            let .Some(x) = busy_to_end(there, all) else { continue }
+            s.fleet.with(|mut f: Fleet| { if f.is(x.at) { f.note_starved(x.at) } })
+            lose(s, x.at)
+        } else { continue }
+        again = now + BACK_NS
+    }
+}
+
+/// How much of the `divided` bytes the machine can't give, with `bytes` of `all` left: what engines hold is part of them, and a reserve isn't.
+priv fn missing(divided: u64, there: Vec<Tenant>, bytes: u64, all: u64) -> u64 {
+    let has: u64 = std.u64.saturating_sub(bytes, all / SHORT)
+    for x in there { has += x.held }
+    std.u64.saturating_sub(divided, has)
+}
+
+/// The idle engine that holds the most, if that is much.
+priv fn idle_to_end(all: Vec<Tenant>) -> Option<Tenant> {
+    let best: Option<Tenant> = .None
+    for x in all { if !x.busy && !x.kept && x.held > IDLE_KEEPS && (if best is .Some(y) { x.held > y.held } else { true }) { best = .Some(x) } }
+    best
+}
+
+/// The busy one to end, if that would help: `most` is all memory. Transactions are spared as long as there is another, since all that they did
+/// is lost.
+priv fn busy_to_end(all: Vec<Tenant>, most: u64) -> Option<Tenant> {
+    let best: Option<Tenant> = .None
+    for x in all {
+        if !x.busy || x.held < most / SHORTEST { continue }
+        if best is .Some(y) && !goes_before(x, y) { continue }
+        best = .Some(x)
+    }
+    best
+}
+
+priv fn goes_before(x: Tenant, y: Tenant) -> bool {
+    if x.kept != y.kept { return y.kept }
+    let (a, b): (u64, u64) = (std.u64.saturating_sub(x.held, x.part), std.u64.saturating_sub(y.held, y.part))
+    if a != b { a > b } else { x.held > y.held }
+}
+
+/// The engines that run, without those whose results in `held` clients still read, unless they are busy.
+priv fn Fleet.tenants(f: Fleet, held: Vec<Seat>) -> Vec<Tenant> {
+    let out: Vec<Tenant> = []
+    for k in 0..f.engines.len_linear() {
+        let (b, at): (Berth, Seat) = (f.berths[k], Seat { engine: k, life: f.berths[k].life })
+        if !(b.phase is .Up) || !b.busy && held.contains(at) { continue }
+        if f.engines[k].child is .Some(c) { out.push(Tenant { at: at, pid: c.pid(), busy: b.busy, kept: b.kept, part: b.cache + b.memory }) }
+    }
+    out
+}
+
+priv fn Fleet.is_busy(f: Fleet) -> bool { f.berths.any(|b: Berth| -> bool { b.busy }) }
+
+priv fn Fleet.is_idle(f: Fleet, at: Seat) -> bool { is_there(f.berths, at) && f.berths[at.engine].phase is .Up && !f.berths[at.engine].busy && !f.berths[at.engine].kept }
+
+test "idle engines go before busy ones, and of those the one furthest beyond its part" {
+    let at = Seat { engine: 0, life: 0 }
+    let (mb, all): (u64, u64) = (1_000_000, 2_000_000_000)
+    let idle = Tenant { at: at, held: 50 * mb }
+    assert idle_to_end([idle, Tenant { at: at, busy: true, held: 900 * mb }, Tenant { at: at, kept: true, held: 900 * mb }]) is .None
+    assert idle_to_end([idle, Tenant { at: at, held: 200 * mb }, Tenant { at: at, held: 300 * mb }]) is .Some(x) && x.held == 300 * mb
+    let large = Tenant { at: at, busy: true, held: 900 * mb, part: 1000 * mb }
+    let over = Tenant { at: at, busy: true, held: 500 * mb, part: 200 * mb }
+    assert busy_to_end([large, over, idle], all) == .Some(over) && busy_to_end([over, large], all) == .Some(over)
+    // Within their parts, the largest.
+    assert busy_to_end([Tenant { at: at, busy: true, held: 400 * mb, part: 500 * mb }, large], all) == .Some(large)
+    assert busy_to_end([Tenant { at: at, busy: true, kept: true, held: 1500 * mb }, large], all) == .Some(large)
+    assert missing(1200 * mb, [idle, large], 300 * mb, all) == 150 * mb && missing(1000 * mb, [idle, large], 300 * mb, all) == 0
+    // Small ones aren't what fills the memory.
+    assert busy_to_end([idle, Tenant { at: at, busy: true, held: 60 * mb }], all) is .None
+}

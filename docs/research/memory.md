@@ -4,7 +4,7 @@ As of 24 December 2026. How DuckDB, ClickHouse, Velox, Photon, Umbra, Trino, Sta
 
 **In short**
 
-- **One process-wide total.** Every engine read here compares a query-wide or process-wide total with the limit, and most count their cache in it. Iceblood gives each worker a fixed share of `--memory` and never compares a total with it.
+- **One process-wide total.** Every engine read here compares a query-wide or process-wide total with the limit, and most count their cache in it. Iceblood does since then: `Pool.govern` compares the private memory of the process with the limit every 10 ms.
 - **Tracked memory is corrected or given headroom.** ClickHouse overwrites its counter from resident memory every 50 to 100 ms. Trino keeps 30% of the heap for what it doesn't track. We do neither.
 - **Freed is not returned.** On macOS the system allocator keeps up to 64 large freed blocks, and `malloc_zone_pressure_relief` does nothing in the allocator that current versions use on Apple silicon. Only `munmap` works on every version.
 - **count(distinct) with few groups** should be partitioned by value, not by group. DuckDB partitions by both, and ClickHouse does it by value since 26.11 for a query without `GROUP BY`. Measured: one set per value partition, shared by all streams, takes a third of the memory of a set per stream with 10 groups, and 40% with 220.
@@ -89,7 +89,7 @@ By expected effect on peak memory for remote Iceberg scans. Rows with a figure w
 | DuckDB | Once freed but unreturned memory reaches a sixteenth of the limit and used plus freed exceeds the limit; also after a single request over 512 MB. A thread flushes its own cache after 0.5 s idle. jemalloc is built on Linux only. Otherwise `malloc_trim` with glibc, and nothing on macOS and Windows |
 | ClickHouse | jemalloc with a decay of 5 s. Purges when resident memory passes 90% of the limit or dirty pages 20%, and sets the decay to 0 while pressure lasts longer than 5 s |
 | Velox | `munmap` for large contiguous allocations, `MADV_DONTNEED` for the pages of its size classes. `MmapAllocator` requires 4 KB system pages, so not Apple silicon |
-| Iceblood | `malloc_trim` on Linux, between the queries of a server. Nothing during a query, nothing on macOS and Windows |
+| Iceblood | `malloc_trim` on Linux when the process nears its limit, also during a query; on macOS the large blocks that its allocator keeps. Nothing on Windows |
 
 **macOS.** libmalloc has two allocators for large blocks, and both keep what is freed:
 
@@ -307,7 +307,7 @@ Four threads grow and drop ten columns of 16 to 256 MB over 8 rounds:
 | ClickHouse overcommit | | One query is chosen by its overcommit ratio, the others wait up to 5 s for its memory |
 | Trino, with task retries | A task gets a quantile of the peaks of finished ones | Multiplied after a task runs out |
 | StarRocks | Slots by parallelism, or by estimated memory or CPU | Spills from 80% of a query's limit |
-| Iceblood | A fixed number of queries | Each has a fixed share of the memory, used or not |
+| Iceblood | A fixed number of queries, and memory: see [Many clients: memory](serve-memory.md) | Each has what its text needed before, or a part of what is left, until it ends |
 
 **Estimates fail exactly where memory matters.** All engines above that spill well decide from measured sizes. For admission, [MEMO](https://www.vldb.org/pvldb/vol20/p826-zhang.pdf) (Databricks) finds that remembering earlier runs beats predicting: about 60% of queries are exact repeats and templates cover 80%. [SafeLoad](https://www.vldb.org/pvldb/vol19/p713-li.pdf) (AnalyticDB) trains a classifier for queries that overload memory and reports a precision of 0.81 and a recall of 0.88.
 

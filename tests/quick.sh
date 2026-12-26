@@ -35,6 +35,7 @@ mcp/oauth.py
 mcp/hostile.py 1 12 6
 mcp/pipe.py 1 8 2
 server/streamed.py 1 15
+server/numbered.py
 python/check.py
 security/files.py
 plain-parquet/large_pages.py
@@ -234,6 +235,7 @@ writes/writes_within.py 1 60
 writes/triggers_random.py 1 20
 writes/union_order.py 8 150
 remote/dead_files.py --rows 300000
+remote/unlisted.py
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
 scan-random/proven_texts.py 1 150

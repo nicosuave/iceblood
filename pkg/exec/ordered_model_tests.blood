@@ -1,0 +1,161 @@
+/// Exhaust every completion order of two row groups on each of two UNION ALL branches. Finish a run,
+/// ask the writer for its watermark, and inspect each lane before allowing the next completion.
+/// The middle two groups can join across branches. A restart discards both queued and unfinished output.
+namespace exec
+
+/// One bit per group. Powers of two make a merged group's size identify its inputs.
+priv struct WrittenOrder {
+    priv seen: u64 = 0,
+    priv upto: u64 = 0,
+    priv failures: u64 = 0,
+    priv restarts: Vec<u64> = [0, 0],
+}
+
+priv fn order_at(i: u64) -> Place { unit_place(i / 2, i % 2) }
+
+/// Check the queue and both permit counts, including after an end signal.
+priv fn balanced_lanes(o: Outlet, room: u64) -> bool {
+    let (slots, bytes): (u64, u64) = (0, 0)
+    for i in 0..o.lanes.len() {
+        let (count, units) = o.lanes[i].queue.with(|mut q: Vec<(u64, Sent)>| -> (u64, u64) {
+            (q.len(), q.fold(0u64, |n: u64, x: (u64, Sent)| -> u64 { n + x.0 }))
+        })
+        slots += count
+        bytes += units
+    }
+    slots + o.free.available_permits() == room && bytes + o.space.available_permits() == o.units
+}
+
+/// Drain both lanes. An Upto sent to the first lane also covers groups already queued on the second.
+priv fn read_lanes(o: Outlet, move prior: WrittenOrder, ends: bool) -> Option<WrittenOrder> {
+    let w: WrittenOrder = move prior
+    for lane in 0..2u64 {
+        let ended: bool = false
+        while o.lanes[lane].full.available_permits() > 0 {
+            if ended { return .None }
+            let .Some(x) = o.next(lane) else { ended = true; break }
+            match x {
+                .Group { rows, at, .. } => {
+                    if !(rows is 1 | 2 | 4 | 6 | 8) || w.seen & rows != 0 { return .None }
+                    if at != order_at(std.u64.trailing_zeros(rows)) { return .None }
+                    if lane != (if rows == 8 { 1 } else { 0 }) { return .None }
+                    w.seen |= rows
+                }
+                .Again => {
+                    w.restarts[lane] += 1
+                    w.seen &= if lane == 0 { 8 } else { 7 }
+                    if lane == 0 { w.upto = 0 }
+                }
+                .Bad { .. } => { if lane != 0 { return .None }; w.failures += 1 }
+                .Upto { at } => {
+                    if lane != 0 || at.group <= w.upto { return .None }
+                    w.upto = at.group
+                }
+                .Cut { .. } => return .None,
+            }
+        }
+        if ended != ends { return .None }
+    }
+    for i in 0..4u64 {
+        if order_at(i).group < w.upto && w.seen & (1u64 << i) == 0 { return .None }
+    }
+    if !balanced_lanes(o, 8) { return .None }
+    .Some(move w)
+}
+
+/// Leave an old direct group on both lanes, a partial run and a watermark in the line, then discard them.
+/// A queued old group must be read before Again. A partial group must never reach the next attempt.
+priv fn old_attempt(o: Outlet) -> bool {
+    if !o.send_made(.Ok([]), 1, [], [.Int(0)], [], order_at(0)) { return false }
+    if !o.send_made(.Ok([]), 8, [], [.Int(1)], [], order_at(3)) { return false }
+    leave_some(o, 0, 1, 2)
+    o.ask_upto()
+    if !o.settle(0, 2, 1, false) { return false }
+    o.restart()
+    let .Some(w) = read_lanes(o, WrittenOrder {}, false) else { return false }
+    w.restarts == [1, 1] && w.seen == 0 && w.upto == 0 && w.failures == 0
+        && o.line_up.with(|mut l: LineUp| -> bool { l.waiting.len() + l.leaving.len() + l.runs.len() + l.settled.len() == 0 })
+}
+
+priv fn check_order(o: Outlet, order: Vec<u64>, fail_at: u64) -> bool needs { std.tasks.Tasks } {
+    if o.lane_of([.Int(0)]) != 0 || o.lane_of([.Int(1)]) != 1 || !old_attempt(o) { return false }
+    let w = WrittenOrder {}
+    let scans: Vec<scan.Settled> = [scan.Settled.new(1), scan.Settled.new(1)]
+    for s in mut scans { s.add(0, 1); s.add(1, 1); s.plan(0) }
+    let done: u64 = 0
+    for k in 0..order.len() {
+        let i: u64 = order[k]
+        let (b, r): (u64, u64) = (i / 2, i % 2)
+        if k == fail_at {
+            if o.send_made(.Err(.Missing { name: "i" }), 0, [], []) { return false }
+            o.shut()
+            break
+        }
+        let rows: u64 = 1u64 << i
+        if i == 0 || i == 3 {
+            o.note_sent(order_at(i))
+            if !o.send_made(.Ok([]), rows, [], [.Int(b.to_i64())], [], order_at(i)) { return false }
+        } else { leave_some(o, b, r, rows) }
+        scans[b].done(r)
+        done |= rows
+        if scans[b].news() is .Some(rank) {
+            o.ask_upto()
+            if !o.settle(b, rank, 1, false) { return false }
+        }
+        if !balanced_lanes(o, 8) { return false }
+        let .Some(next) = read_lanes(o, move w, false) else { return false }
+        w = move next
+        if w.seen & done != w.seen { return false }
+    }
+    if fail_at == order.len() { o.send_waiting(1) }
+    for lane in 0..2u64 { o.end(lane) }
+    let .Some(last) = read_lanes(o, move w, true) else { return false }
+    if last.restarts != [0, 0] { return false }
+    if fail_at < order.len() { last.failures == 1 && last.seen & done == last.seen }
+    else { last.failures == 0 && last.seen == 15 }
+}
+
+test "ordered branches keep both lane budgets and never pass an unfinished group, even after a restart" {
+    provide { std.tasks.PoolTasks } {
+        let schema: pqwrite.Schema = pqwrite.Schema.new([tabular.Field { id: 1, name: "i", typ: .Long, required: false, initial: .Null, label: "long" }])?
+        let checked: u64 = 0
+        for a in 0..4u64 {
+            for b in 0..4u64 {
+                if b == a { continue }
+                for c in 0..4u64 {
+                    if c == a || c == b { continue }
+                    let order: Vec<u64> = [a, b, c, 6 - a - b - c]
+                    for fail_at in 0..5u64 {
+                        let o: Outlet = Outlet.new(schema, pqwrite.Options { group_rows: 32 }, 8, 0, [], [], 1 << 30, .None, true, 6 * QUEUE_UNIT, std.u64.MAX, 2)
+                        o.keep_order()
+                        let ok: bool = check_order(o, order, fail_at)
+                        o.close()
+                        assert ok
+                        checked += 1
+                    }
+                }
+            }
+        }
+        assert checked == 120
+    }
+}
+
+test "two writers return exactly the slots and bytes their groups reserved at restart and end" {
+    // Force native execution in optimized tests that reach the semaphore operations.
+    dbg("two lanes, two byte units for the large group, one for every other entry")
+    let schema: pqwrite.Schema = pqwrite.Schema.new([])?
+    let o: Outlet = Outlet.new(schema, pqwrite.Options {}, 4, 0, [], [], 0, .None, false, 5 * QUEUE_UNIT, std.u64.MAX, 2)
+    o.put(.Group { rows: 1, chunks: [], lead: [], part: [.Int(0)], text: Vec.filled<u8>(QUEUE_UNIT + 1, 65) })
+    o.put(.Group { rows: 1, chunks: [], lead: [], part: [.Int(1)] })
+    o.restart()
+    assert o.space.available_permits() == 0 && o.free.available_permits() == 0
+    assert balanced_lanes(o, 4)
+    for i in [1u64, 0u64] {
+        o.end(i)
+        assert o.next(i) is .Some(.Group { .. })
+        assert o.next(i) is .Some(.Again)
+        assert o.next(i) is .None
+        assert balanced_lanes(o, 4)
+    }
+    o.close()
+}

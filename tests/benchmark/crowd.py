@@ -54,6 +54,7 @@ ap.add_argument("--slow", type=int, default=0)
 ap.add_argument("--leave", type=int, default=0)
 ap.add_argument("--options", default="", help="more options for `iceblood serve`, or settings for DuckDB as `name=value;..`")
 ap.add_argument("--cpus", default="0-2", help="cores for the engine; the clients get the others")
+ap.add_argument("--group", default="", help="a cgroup for the server, such as one with a memory limit: /sys/fs/cgroup/memory/box")
 ap.add_argument("--trace", default="", help="a file for the memory at each moment")
 a = ap.parse_args()
 LAKE = pathlib.Path(a.lake).resolve()
@@ -324,7 +325,8 @@ def started(folder, port):
         os.symlink(LAKE, folder + "/lake")
         args = [a.clickhouse, "server", "--", f"--http_port={port}", f"--tcp_port={free()}", f"--mysql_port=0", f"--path={folder}/", f"--user_files_path=/", "--listen_host=127.0.0.1", "--logger.level=error", "--logger.console=1", *shlex.split(a.options)]
     log = open(folder + "/log", "w")
-    p = subprocess.Popen(["taskset", "-c", a.cpus, *args], cwd=folder, stdout=log, stderr=log)
+    box = ["sh", "-c", f"echo $$ > {shlex.quote(a.group)}/cgroup.procs; exec \"$@\"", "sh"] if a.group else []
+    p = subprocess.Popen([*box, "taskset", "-c", a.cpus, *args], cwd=folder, stdout=log, stderr=log)
     for _ in range(300):
         try: socket.create_connection(("127.0.0.1", port), 1).close()
         except OSError: time.sleep(.1)

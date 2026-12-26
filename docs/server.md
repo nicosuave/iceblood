@@ -147,25 +147,33 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 
 - **`--init`** (Docker's) adds an init process. As process 1, iceblood ignores `SIGTERM`, and stopping the container would take until the kill timeout.
 - **`--shm-size`** has to hold `--cache-memory`, which the engine processes [share](#caching) in `/dev/shm`, with a third more as headroom. Docker's default is 64 MB. Give it room for the memory that queries [lend the cache](#caching) as well: the shared pool uses up to three quarters of `/dev/shm`.
-- **Limits**: The defaults of `--workers` respect the container's CPU quota. Set `--total-memory` and `--cache-memory` explicitly if the container's memory limit is below the machine's. Each process starts at most a quarter of the threads that the container's PID limit allows. Below a limit of about 1,000, fewer slow clients can be served at once.
+- **Limits**: The defaults of `--workers` respect the container's CPU quota. So do those of `--total-memory` and `--cache-memory` its memory limit, and the server [acts](#execution) before the kernel ends a process for it. Each process starts at most a quarter of the threads that the container's PID limit allows. Below a limit of about 1,000, fewer slow clients can be served at once.
 - **Health check**: `GET /v1/server`, with the token. It answers while all query slots are busy.
 
 ### Sizing
 
-`--queries` sets how many queries run at once. By default that is one per core, but at least 8 and at most 32, and fewer where each would have less than 250 MB. Others wait and start in the order in which they arrived. A query that waits holds a connection but no thread, and is refused only if `--max-waiting` or `--wait-timeout` says so.
+`--queries` sets how many queries run at once. By default that is one per core, but at least 8 and at most 32, and fewer where each would have less than 250 MB. Others wait. A turn goes to the client that has the fewest at that moment, then to the one whose queries took the least time lately, and among the queries of one client to the oldest. So a client with a thousand queries doesn't hold up one that has a single query. A client is an IPv4 address or an IPv6 /64 network, for `/mcp` with access tokens the token's user; clients behind one proxy count as one. A query that waits holds a connection but no thread, and is refused only if `--max-waiting` or `--wait-timeout` says so.
 
 While long queries have all those places, a short one would wait for as long as they take. So `--trials` more places, a quarter of `--queries` by default, are for queries that wait: each is tried there once, for half a second. If it hasn't ended by then, it is stopped, returns to its place in the queue and runs again from the start when its turn comes. Only queries are tried, not statements that write. The server remembers queries that took longer by their text without numbers and strings, and doesn't try those again until one is short. Failed trials take at most an eighth of the time of these places. A query whose text took less than half a second the last time doesn't need a trial: one more place per core, 4 to 16 and at most `--queries`, is for those. While such queries arrive, long ones run at a lower CPU priority (`nice` 5, not on Windows), at which they still get about a third of the cores. With `--trials 0`, never more than `--queries` run, and all at the same priority.
 
 64 clients with short queries beside 16 that sort and join a table of 10 million rows, on 3 cores and 16 GB with default settings: 890 short queries/s with a p99 latency of 200 ms, against 1,570/s and 57 ms without the others. DuckDB 2.0.1 (in process, one cursor per client) answers 386/s with a p99 of 626 ms, and ClickHouse 26.12.7 667/s and 481 ms, with 0.3% of the short queries failing at its memory limit. Local files, warm; measured with [crowd.py](../tests/benchmark/crowd.py).
 
-Running queries divide `--total-memory` and the cores. A query that starts gets half of the memory that isn't in use by others, plus a quarter of an equal share, which is reserved for each. It keeps that until it ends, so the sum never exceeds `--total-memory`. With `--memory`, every query gets that fixed amount instead. The defaults keep `--cache-memory` + `--total-memory` at 80% of RAM. On a machine with 16 cores and 64 GB:
+Running queries divide `--total-memory` and the cores. A quarter of an equal share is reserved for each query that may run, and the rest goes to those that start:
 
-| Queries running | Threads per query | Memory before it spills |
-|---|---|---|
-| 1 | 16 | 13.7 GB |
-| 2 | 16 | About 9 GB |
-| 4 | 8 | About 6 GB |
-| 16 | 2 | About 2 GB |
+- **Known text**: The server remembers how much memory each long query needed, by its text without numbers and strings, and what it wrote to temporary files counts too. The next one gets a quarter more than that, up to half of the rest, and waits until it is free, even if fewer than `--queries` run. Those behind it wait too, except those that need no more than what is reserved. With less memory it would spill, take several times as long and hold its small part all that time.
+- **Unknown text**: It gets half of the rest if nothing else runs, and otherwise a quarter of what is left and at least 1 GB (an eighth of the rest on small machines), for which it waits.
+
+A query keeps its part until it ends, so the sum never exceeds `--total-memory`. One that fails with `53200` has the next one with its text start with twice as much. What the server remembers is gone when it restarts. With `--memory`, every query gets that fixed amount instead and none waits for memory. The defaults keep `--cache-memory` + `--total-memory` at 80% of RAM.
+
+64 clients that send only such sorts, joins and groupings of 10 million rows, on the same machine: 1.2/s with at most 7.0 GB of private memory and no failure. When all that arrived got half of what was left at once, it was 0.5/s with 8.7 GB, and some failed for want of memory.
+
+On a machine with 16 cores and 64 GB:
+
+| Queries running | Threads per query |
+|---|---|
+| 1 or 2 | 16 |
+| 4 | 8 |
+| 16 | 2 |
 
 A smaller `--queries` suits large queries: with 32 clients on 3 cores that repeat TPC-H at SF10, 4 at once give 20% more throughput than 8. Short queries over remote tables wait for storage most of the time and need more: 4 at once give 30% less than 8.
 
@@ -210,7 +218,10 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 
 - **Process isolation**: Queries execute in managed engine subprocesses (up to `3 * --queries + --trials + 2`, plus `--transactions` with `--allow-writes`). If a query crashes an engine process, only unread results on that worker are lost; the server stays up and spawns a replacement. The backtrace goes to standard error; on Linux, engines write no core dump, since clients would wait for it. An engine that doesn't acknowledge a cancel within about 5 s (60 s if it buffers unread results of other queries) is terminated and respawned. Spill files are written to a new directory with mode `0700` (`iceblood-serve-*` in `--temp`) and are cleaned up on query completion, worker crash, or server exit.
 - **Memory limit**: Each engine holds its query to its part of `--total-memory` (or `--memory`) plus its share of `--cache-memory`, measured as private memory of the process: it evicts cached blocks, then spills, and fails a query that can do neither with SQLSTATE `53200` (see [memory and spilling](performance.md#memory)). An engine whose query keeps growing after that exits, which its clients see as `53200` too. On Linux, `--engine-memory` is a hard limit per engine process: exceeding it terminates the engine and fails its queries, and engines are preferred OOM-killer victims. Raise it if a legitimate query fails with "crashed". macOS and Windows have no equivalent; run the server in a container or VM if clients are untrusted.
+- **Memory runs short** (Linux): The server looks 20 times a second at what the machine, or the cgroup with the least limit, has left. Queries that start get no more than there is, whatever `--total-memory` says, and otherwise wait. Below a tenth, running queries spill what they hold, and idle engines that hold more than 64 MB end. Below a twentieth, the query furthest beyond its part ends with `53200`, one at a time, and transactions last. Should the kernel be faster, it ends an engine rather than the server (`oom_score_adj`).
 - **Connection limits**: At most 4,096 concurrent connections, or less if the hard `RLIMIT_NOFILE` is lower (the server raises the soft limit itself). At the limit, a connection that has been silent for a second makes room for a new one. If there is none, new clients wait in the backlog of the operating system (4,096 on Linux, less if `net.core.somaxconn` is), and the server closes connections after each answer until all have been let in. With 6,000 clients that ask for one row again and again (3 cores), the server gives 1,670 answers a second and refuses nobody. See [timeouts](protocol.md#timeouts-and-connection-limits).
+- **Clients that vanish**: A client that closes its connection ends its query at once. One whose machine or network fails says nothing, so on Linux and macOS the system asks after 30 s of silence, and the query ends when three questions, 10 s apart, had no answer.
+- **Idle connections** hold no buffers. 1,000 of them take 17 MB, over TLS 28 MB.
 
 ### Caching
 
