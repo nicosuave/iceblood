@@ -1,5 +1,6 @@
 # totals.py BIN SEED N: random SUM, AVG and COUNT without GROUP BY over whole numbers, decimals and floats against DuckDB, for the sums that
-# the scan makes from dictionary codes (pkg/parquet/totals.blood). Files with long and short runs, nulls, extreme values, unsigned types,
+# the scan makes from dictionary codes (pkg/parquet/totals.blood), and distinct counts, minima and groupings that take each number of a
+# dictionary once (pkg/parquet/met.blood). Files with long and short runs, nulls, extreme values, unsigned types,
 # plain and delta pages, and an Iceberg table with deleted rows, an added column and one that became wider. Each query also runs without
 # the shortcut. Needs duckdb and pyarrow.
 import csv, io, os, random, subprocess, sys, tempfile
@@ -77,10 +78,21 @@ def query(kinds):
     return f"SELECT {', '.join(out)} FROM {{}} {where}"
 
 
+def once(kinds):
+    # What repeated values don't change.
+    j = R.randrange(5)
+    c, whole = f'c{j}', kinds[j] in SUMMED and kinds[j] != 'DOUBLE'
+    aggs = [f'count(DISTINCT {c})', f'min({c})', f'max({c})'] + [f'{f}(DISTINCT {c})' for f in ('sum', 'avg') if whole]
+    if kinds[j] != 'DATE' and whole and kinds[j][:3] != 'DEC': aggs += [f'bit_and({c})', f'bit_or({c})']
+    some = ', '.join(R.sample(aggs, C([1, 1, 2, 3])))
+    extra = C([''] * 4 + [', count(*)', f', count({c})'])
+    return C([f'SELECT {some}{extra} FROM {{}}'] * 3 + [f'SELECT DISTINCT {c} FROM {{}}', f'SELECT {c}{extra} FROM {{}} GROUP BY {c}', f'SELECT {c}, {some}{extra} FROM {{}} GROUP BY {c}', f'SELECT {c}, {some} FROM {{}} GROUP BY ROLLUP ({c})', f'SELECT count(*), count({c}) FROM (SELECT DISTINCT {c} FROM {{}}) y'])
+
+
 bad = 0
 for _ in range(N):
     ours, theirs, kinds = C(tables[-1:] * 2 + tables)
-    q = query(kinds)
+    q = once(kinds) if R.random() < .5 else query(kinds)
     if R.random() < .2: q = f'{q} UNION ALL {q}' if R.random() < .5 else q.replace('{}', '(SELECT * FROM {} UNION ALL SELECT * FROM {}) x')
     want = sorted(tuple(plain(v) for v in r) for r in D.execute(q.replace('{}', theirs)).fetchall())
     for more in [], ['--without', 'totals'], ['--workers', '1']:
