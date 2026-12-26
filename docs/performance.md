@@ -21,18 +21,18 @@ Run the query with [`EXPLAIN ANALYZE`](#reading-explain-analyze) and find the st
 
 ## Table layout
 
-The layout sets the lower bound on what a scan has to read. The following measurements use 8 million events (six months, 200,000 users, about 190 MB) partitioned by `month(ts)`, on a simulated S3 store with 20 ms latency and 4 cores. All runs are cold and include planning, which takes 45 ms here:
+The layout sets the lower bound on what a scan has to read. The following measurements use 8 million events (six months, 200,000 users, about 190 MB) partitioned by `month(ts)`, read by a new process with nothing cached:
 
-| Query | Layout | Files | Row groups | Requests | Data read | Time |
-|---|---|---:|---:|---:|---:|---:|
-| One user: `WHERE user_id = 4242` | 600 small files | 600 | 600 | 1,300 | 57.1 MB | 334 ms |
-| | Compacted, unsorted | 6 | 34 | 64 | 21.4 MB | 121 ms |
-| | Compacted, sorted by `user_id` | 6 | 6 of 34 | 12 | 0.2 MB | 69 ms |
-| One day: `WHERE ts >= ... AND ts < ...` | 600 small files | 100 of 600 | 100 | 300 | 10.4 MB | 125 ms |
-| | Compacted, unsorted | 1 of 6 | 6 | 12 | 3.7 MB | 74 ms |
-| | Compacted, sorted by `user_id` | 1 of 6 | 6 | 14 | 11.2 MB | 87 ms |
-| Full scan: `GROUP BY country` | 600 small files | 600 | 600 | 1,300 | 35.6 MB | 336 ms |
-| | Compacted, unsorted | 6 | 34 | 34 | 21.5 MB | 108 ms |
+| Query | Layout | Files | Row groups | Requests | Data read |
+|---|---|---:|---:|---:|---:|
+| One user: `WHERE user_id = 4242` | 600 small files | 600 | 600 | 1,300 | 57.1 MB |
+| | Compacted, unsorted | 6 | 34 | 64 | 21.4 MB |
+| | Compacted, sorted by `user_id` | 6 | 6 of 34 | 12 | 0.2 MB |
+| One day: `WHERE ts >= ... AND ts < ...` | 600 small files | 100 of 600 | 100 | 300 | 10.4 MB |
+| | Compacted, unsorted | 1 of 6 | 6 | 12 | 3.7 MB |
+| | Compacted, sorted by `user_id` | 1 of 6 | 6 | 14 | 11.2 MB |
+| Full scan: `GROUP BY country` | 600 small files | 600 | 600 | 1,300 | 35.6 MB |
+| | Compacted, unsorted | 6 | 34 | 34 | 21.5 MB |
 
 Reproduce them with [`tests/docs/layouts.py`](../tests/docs/layouts.py).
 
@@ -378,4 +378,4 @@ Independently of this, operators spill once what they count exceeds their budget
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [TPC-H SF100](benchmarks/local-parquet.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands, and the [benchmark harness](../apps/bench/README.md) for metrics and the simulator.
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [TPC-H SF100](benchmarks/local-parquet.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, and [Quixote on local Parquet](benchmarks/quixote.md) for comparisons against DuckDB, ClickHouse and Quixote, and [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands.

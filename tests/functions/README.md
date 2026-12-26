@@ -41,6 +41,7 @@ under `iceblood-functions` in the temporary directory.
 | `given_schema.py BINARY SEED N` | `read_parquet`, `read_csv` and `read_json` with the option `schema`, by field id and by name, over files whose columns differ. |
 | `written_types.py BINARY [--seed N] [--files N]` | Whole numbers of every width, `TIMETZ` and `TIME_NS` that `COPY` writes to Parquet, read back by both engines: types, rows, directories, and counts for filters at the types' limits. |
 | `csv_inserts.py BINARY [--seed N] [--rounds N]` | `INSERT INTO .. SELECT` from random CSV files into columns of other types than are found in them, with and without `ignore_errors`: the same rows as in DuckDB. |
+| `parquet_intervals.py BINARY [--seed N] [--files N]` | `INTERVAL` columns, also in lists, structs and maps, through Parquet files in both directions: each engine reads what the other wrote, with filters and groups too. |
 | `copy_stats.py BINARY [--seed N] [--files N]` | What `COPY` with `RETURN_STATS` says of files of random nested rows with nulls and NaNs, also in directories: DuckDB says the same, and sizes are those of the files. |
 | `copy_options.py BINARY [--seed N] [--files N]` | `COPY` with random limits on row groups, pages and dictionaries, `PARQUET_VERSION`, `ORDER_BY`, `PARTITION_BY`, as Parquet, CSV and JSON: rows, order in each file and the size of row groups, checked by DuckDB. |
 | `repeated_names.py BINARY [--seed N] [--files N]` | Parquet files in which columns share a name, or are called like another's field: names, rows, filters and pairs of files. Needs `pyarrow`. |
