@@ -270,7 +270,7 @@ ORDER BY id;
 └───────┴──────────┴─────────┴────────────┴──────────────┘
 ```
 
-- **Frames**: `ROWS`, `RANGE`, and `GROUPS` with `BETWEEN ... AND ...`, and `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`. `RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW` covers a time span regardless of the number of rows.
+- **Frames**: `ROWS`, `RANGE`, and `GROUPS` with `BETWEEN ... AND ...`, and `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`. `RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW` covers a time span regardless of the number of rows. A `RANGE` bound past the last value of the key's type is past every key, so such a frame can be empty; DuckDB fails with an overflow there.
 - **Shared windows**: `WINDOW w AS (PARTITION BY a)`, then `OVER w` or `OVER (w ORDER BY b)`.
 - **`NULL`s and duplicates**: `lag(x IGNORE NULLS)`, and `count(DISTINCT x) OVER (...)`.
 - **Without an `ORDER BY`**: `row_number() OVER ()`, `lag`, and `ROWS` frames go through the rows of a table in the order in which they were inserted (that of [`rowid`](#queries-over-other-sources)), through files in the order of their lines or rows, and through an ordered subquery that is alone in `FROM` in its order. After joins and groupings the order is undefined. `row_number() OVER ()` over a whole table or one Parquet file needs no sort.
