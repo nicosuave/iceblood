@@ -11,6 +11,8 @@ xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" 
 remote/trips.py
 server/descriptor_table.py
 server/crashed.py
+server/states.py 12 12 4 6
+server/states.py --folder 2 6 4 6
 sql-compare/words.py
 sql-compare/logs.py
 sql-compare/fuzz.py 1 600
