@@ -99,6 +99,7 @@ def check_types():
         assert row[:8] == (last.date(), first.date(), last, first, last, "0044-03-15 (BC)", "10000-01-01 01:02:03.0405", "10000-02-29 00:00:00+00"), row
         assert row[8:] == ([last, None, moment], {"a": "10000-12-31", "b": "x"}, [(last.date(), 1)], None, "24:00:00"), row
         assert c.sql("SELECT row(1, 'a'), [row(1, {'b': row(null)})], {}").fetchone() == ((1, "a"), [(1, {"b": (None,)})], {}), "tuples"
+        assert c.sql(f"SELECT {(1 << 128) - 1}::uhugeint, null::uhugeint").fetchone() == ((1 << 128) - 1, None), "UHUGEINT"
 
 
 def check_parameters():

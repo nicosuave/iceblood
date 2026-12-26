@@ -109,6 +109,8 @@ class Result:
             found = values_of(values)
             if kind == "UUID":
                 found = [v if v is None else uuid.UUID(bytes=v) for v in found]
+            elif kind == "UHUGEINT":
+                found = [v if v is None else int(v) for v in found]
             elif pa.types.is_decimal(values.type) and not kind.startswith("DECIMAL"):
                 # Arrow has no integers of 128 bits.
                 found = [v if v is None else int(v) for v in found]

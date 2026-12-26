@@ -19,6 +19,7 @@ def t(name,typ,a,b,quote=True):
 t('bool','BOOLEAN','false','true',False)
 for n,ty,lo,hi in [('tinyint','TINYINT',-2**7,2**7-1),('smallint','SMALLINT',-2**15,2**15-1),('int','INTEGER',-2**31,2**31-1),('bigint','BIGINT',-2**63,2**63-1),('hugeint','HUGEINT',-2**127,2**127-1),('uhugeint','UHUGEINT',0,2**128-1),('utinyint','UTINYINT',0,255),('usmallint','USMALLINT',0,65535),('uint','UINTEGER',0,2**32-1),('ubigint','UBIGINT',0,2**64-1)]: t(n,ty,str(lo),str(hi))
 row=c.execute("select bignum::varchar from test_all_types()").fetchall()
+t('bignum','BIGNUM',row[0][0],row[1][0])
 for n,ty,a,b in [('date','DATE','5877642-06-25 (BC)','5881580-07-10'),('time','TIME','00:00:00','24:00:00'),('timestamp','TIMESTAMP','290309-12-22 (BC) 00:00:00','294247-01-10 04:00:54.775806'),
  ('timestamp_s','TIMESTAMP_S','290309-12-22 (BC) 00:00:00','294247-01-10 04:00:54'),('timestamp_ms','TIMESTAMP_MS','290309-12-22 (BC) 00:00:00','294247-01-10 04:00:54.775'),('timestamp_ns','TIMESTAMP_NS','1677-09-22 00:00:00','2262-04-11 23:47:16.854775806'),
  ('time_tz','TIMETZ','00:00:00+15:59:59','24:00:00-15:59:59'),('timestamp_tz','TIMESTAMPTZ','290309-12-22 (BC) 00:00:00+00','294247-01-10 04:00:54.775806+00'),('timestamp_tz_ns','TIMESTAMPTZ_NS','1677-09-22 00:00:00+00','2262-04-11 23:47:16.854775806+00'),
@@ -55,6 +56,10 @@ e('list_of_fixed_int_array','INTEGER[3][]',f"[{f0}, {f1}, {f0}]",f"[{f1}, {f0}, 
 t('time_ns','TIME_NS','00:00:00','24:00:00')
 g=c.execute("select geometry::varchar from test_all_types()").fetchall()
 t('geometry','GEOMETRY',g[0][0],g[1][0])
+
+def text_of(con):
+    names = [r[0] for r in con.execute('describe from test_all_types()').fetchall()]
+    return names, con.execute('select ' + ', '.join(f'"{n}"::varchar' for n in names) + ' from test_all_types()').fetchall()
 
 QUERIES = [
     'min(x)::varchar, max(x)::varchar, count(distinct x), count(x) from t',
@@ -137,5 +142,7 @@ for name, typ, low, high in C:
             bad += 1
             print('WRONG', form, name, '|', q, '\n  duck', str(want)[:200], '\n  ours', str(got)[:200])
             if isinstance(got, str) and ('ended' in got or 'closed' in got): ours = iceblood.connect(folder=folder + '/tables', init=False)
+asked += 1
+if text_of(c) != text_of(ours): bad += 1; print('WRONG test_all_types()')
 print(f'{asked} queries, {bad} wrong')
 sys.exit(bad > 0)
