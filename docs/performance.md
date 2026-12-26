@@ -330,7 +330,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
 | `together` | The groupings that the sides of a union end in run side by side, and so do the small inputs of a join that can't filter each other. A small input of a left or anti join is read along with the build side before it |
-| `totals` | `SUM`, `AVG` and `COUNT` of whole-number and decimal columns without `GROUP BY` or a filter are made from the dictionary codes of a row group, a run of equal codes at once, without decoding batches of values |
+| `totals` | `SUM`, `AVG` and `COUNT` of whole-number and decimal columns without `GROUP BY` or a filter are made from the dictionary codes of a row group, a run of equal codes at once, without decoding batches of values. Distinct counts, minima, maxima and `SELECT DISTINCT` over one column of numbers get each value of the dictionary once |
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
 | `unique-keys` | A grouping by a column with another value in every row is left out, where one pass over a sorted column shows that |
 | `unread-keys` | Text keys that nothing above a grouping reads are only compared, not put in one table |
