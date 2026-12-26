@@ -80,7 +80,7 @@ WIDE = ("integer", "uinteger", "bigint", "ubigint", "hugeint", "uhugeint", "bign
 def kept(call, t, ours, theirs):
     """Why the answers differ on purpose, or nothing."""
     name = re.match(r"\w+", call)[0]
-    if t == "interval" and name in ("min", "max", "mode", "arg_min", "arg_max", "arg_max_nulls_last", "quantile_disc", "median", "list_sort", "string_agg", "list", "histogram", "first"):
+    if t == "interval" and name in ("min", "max", "mode", "sum", "arg_min", "arg_max", "arg_max_nulls_last", "quantile_disc", "median", "list_sort", "string_agg", "list", "histogram", "first"):
         return "a month and 30 days are equal, and either stands for both"
     if t == "interval" and name == "avg":
         return "DuckDB divides months, days and time apart and drops what is left of the microseconds"
@@ -92,6 +92,8 @@ def kept(call, t, ours, theirs):
         return "nothing is left of sums that cancel out but rounding, and infinity comes and goes with the order"
     if t == "timestamp_ns" and name == "quantile_cont":
         return "DuckDB drops the nanoseconds"
+    if t in ("date", "timestamp", "timestamptz") and name == "mad":
+        return "infinity is no distance from -infinity"
     if t in ("date", "timestamp", "timestamptz") and name in ("quantile_cont", "median"):
         return "DuckDB rounds what lies between far moments to a double"
     if t == "float" and name in ("quantile_cont", "median", "mad"):
@@ -264,6 +266,9 @@ def main():
                     for unit, (lo, hi), exclude in random.Random(f"{a.seed} {number}").sample(frames, len(frames) if a.rows <= 200 else 10):
                         order = rng.choice(["o", "o DESC"]) if unit != "ROWS" else rng.choice(["o, n", "o DESC NULLS FIRST, n DESC"])
                         partition = rng.choice(["", "PARTITION BY g4 ", "PARTITION BY g4 "]) if a.rows > 200 or rng.random() < .8 else "PARTITION BY gu "
+                        if a.rows > 10000:
+                            # DuckDB goes through each frame of many rows anew.
+                            partition = "PARTITION BY g1000 "
                         form = f"({partition}ORDER BY {order} {unit} BETWEEN {lo} AND {hi}{exclude})"
 
                         def write(calls):
