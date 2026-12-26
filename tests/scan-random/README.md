@@ -8,6 +8,8 @@ makes a run repeatable. A script ends with an error when an answer differs.
 - `byt.py BIN N SEED`: strings, binaries, UUIDs and times, with statistics that writers cut short.
 - `uuid_prune.py BIN`: UUID predicates against `VARCHAR` literals, with the most rows each may read, so that page pruning is covered.
 - `bytpart.py BIN`: tables partitioned by those types, with every transform they allow.
+- `few_groups.py BIN [SEED [N]]`: plain files whose filters leave few large row groups, which workers cut by pages, with other columns, widths, codecs and encodings in each, and files
+  with thousands of row groups, whose footers are decoded in parts. Several statements in one process, against DuckDB.
 - `dec.py BIN N SEED`: decimals up to 38 digits, around the edges of 64 bits.
 - `decpart.py BIN`: tables partitioned by such decimals.
 - `eqbyt.py BIN`: equality deletes on UUIDs, binaries and times. Reads through the simulated store: build it with
