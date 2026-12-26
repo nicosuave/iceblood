@@ -22,6 +22,8 @@ and texts, ending in rows, totals, groups or first rows.
 `pairs_first_speed.py BIN LAKE [OPTIONS...]` times `count(DISTINCT v) GROUP BY k` with and without `pairs-first`, and in DuckDB,
 with the peak memory of iceblood's process.
 
+`word_joins_speed.py [BIN...]` times joins of 2.5M by 1.25M rows on short texts and UUIDs, and casts between UUID and text, in several builds and in DuckDB in turns.
+
 `uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` and `GROUP BY id` over UUIDs stored as text with and without `id-texts` and `id-keys`, and in DuckDB.
 
 `survey.py DATA BIN [NAME...]` times 104 joins, groupings, sorts, windows and set operations over 16 million sales, in a build and in DuckDB. `top_groups_speed.py DATA BIN...` times groupings with a top 10 by an aggregate in several builds. `set_groups_speed.py DATA BIN...` times `GROUPING SETS` and several groupings of the table that `survey.py` leaves in DATA.
