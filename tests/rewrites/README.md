@@ -30,7 +30,7 @@ commit it with the change. After a merge conflict in `expected/`, take either si
   the query. `EXPLAIN` alone shows none of that.
 - TPC-H and TPC-DS are at scale factor 1. At 0.1, 41 of the 99 TPC-DS queries fire other rewrites, and Q78 with its
   rewrite lost looks the same as with it.
-- `data.py` makes the tables with DuckDB on four threads, always the same bytes: 2 million rows for ClickBench's
+- `data.py SUITE FOLDER [--scale 10] [--rows 50000] [--codec zstd]` makes others for `tests/benchmark/builds.py`. For this check it makes the tables with DuckDB on four threads, always the same bytes: 2 million rows for ClickBench's
   table, and smaller event tables, with random values from hashes. DuckDB's sources, which `tests/logic` fetches at a pinned version, have the
   ClickBench queries.
 - Steps come from a run with one worker, rewrites from one with two, both with 4 GB of memory. With two workers a few top-N and

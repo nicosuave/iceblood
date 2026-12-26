@@ -1,4 +1,9 @@
-"""Makes the tables of rewrites.py as Iceberg tables with one version: the same bytes on every machine."""
+"""Makes the tables of rewrites.py as Iceberg tables with one version: the same bytes on every machine.
+
+data.py SUITE FOLDER [--scale 10] [--rows 50000] [--codec zstd]   makes others for tests/benchmark/builds.py: larger, with so many rows a file, or
+                                                                  compressed by another codec. The queries go to FOLDER.sql/
+"""
+import argparse
 import concurrent.futures
 import glob
 import os
@@ -21,7 +26,7 @@ HITS = 2_000_000
 DRAWN = {
     "WatchID": "h(1)", "UserID": "if(h(2) % 50 = 0, 435090932899640449, 435090932899640449 + sqrt(h(2) >> 24)::BIGINT % 400000)",
     # Sorted by site, as the real table. Site 62 has one row of a hundred.
-    "CounterID": f"case when i < {HITS} * 0.05 then i * 62 // {HITS // 20} when i < {HITS} * 0.06 then 62 else 63 + (pow(i / {HITS} - 0.06, 3) * 200000)::INTEGER end",
+    "CounterID": "case when i < {hits} * 0.05 then i * 62 // ({hits} // 20) when i < {hits} * 0.06 then 62 else 63 + (pow(i / {hits} - 0.06, 3) * 200000)::INTEGER end",
     "EventDate": "DATE '2013-07-01' + (h(3) % 31)::INTEGER", "EventTime": "(DATE '2013-07-01' + (h(3) % 31)::INTEGER)::TIMESTAMP + to_seconds(h(4) % 86400)",
     "ClientIP": "h(5) % 300000", "RegionID": "sqrt(h(6) % 25000000)", "ResolutionWidth": "[0, 1024, 1280, 1366, 1920][1 + h(7) % 5]",
     "AdvEngineID": "if(h(8) % 160 = 0, 2 + h(9) % 17, 0)", "SearchEngineID": "if(h(10) % 8 = 0, 1 + h(9) % 5, 0)",
@@ -67,39 +72,48 @@ def queries(suite):
     return {str(n): q for n, q in con.execute(f"select query_nr, query from {suite}_queries() order by 1").fetchall()}
 
 
-def connect():
+def connect(file=":memory:"):
     # Four threads on every machine: with one, dbgen gives rows in another order.
-    con = duckdb.connect(config={"threads": 4})
+    con = duckdb.connect(file, config={"threads": 4})
     con.execute("set timezone = 'UTC'")
     return con
 
 
-def copy(con, sql, folder, name, file=0):
+def copy(con, sql, folder, name, file=0, codec="snappy"):
     """Writes a data file. h(3) in the query stands for the third random number of row i."""
     sql = re.sub(r"\bh\((\d+)\)", r"(hash(i * 64 + \1) >> 1)::BIGINT", sql)
     os.makedirs(f"{folder}/{name}/data", exist_ok=True)
-    con.execute(f"copy ({sql}) to '{folder}/{name}/data/{file}.parquet'")
+    con.execute(f"copy ({sql}) to '{folder}/{name}/data/{file}.parquet' (codec {codec})")
 
 
-def make(suite, folder):
-    """The suite's tables in this folder, which is empty."""
-    con = connect()
+def make(suite, folder, scale=1, rows=None, codec="snappy"):
+    """The suite's tables in this folder, which is empty. Those of tests/events have files of their own size."""
+    # What dsdgen makes is larger than its Parquet files, so it stays on disk.
+    scratch = f"{folder}.duckdb"
+    con = connect(scratch if scale > 1 else ":memory:")
+    con.execute("set memory_limit = '5GB'")
     by = {}
     if suite == "clickbench":
         text = (logic.source() / CLICKBENCH / "load.sql").read_text()
         columns = re.findall(r"^    (\w+) ([A-Za-z]+)", text.split(");")[0], re.M)
         values = [f"({DRAWN.get(n) or {'TEXT': repr(''), 'VARCHAR': repr('x'), 'CHAR': repr('T'), 'TIMESTAMP': repr('2013-07-15 00:00:00')}.get(t.upper(), 'i % 7')})::{t} as {n}" for n, t in columns]
-        copy(con, f"select {', '.join(values)} from range({HITS}) t(i)", folder, "hits")
+        hits = HITS * scale
+        for k, at in enumerate(range(0, hits, rows or hits)):
+            copy(con, f"select {', '.join(values)} from range({at}, {min(hits, at + (rows or hits))}) t(i)".replace("{hits}", str(hits)), folder, "hits", k, codec)
     elif suite == "events":
         for name, (column, unit, files, sql) in EVENTS.items():
             by[name] = (column, unit)
             for k in range(files):
-                copy(con, sql.format(k=k, next=k + 1, start=START[unit].format(back=files - 1 - k, k=k)), folder, name, k)
+                copy(con, sql.format(k=k, next=k + 1, start=START[unit].format(back=files - 1 - k, k=k)), folder, name, k, codec)
     else:
         place.extensions(con, suite)
-        con.execute(f"call {'dbgen' if suite == 'tpch' else 'dsdgen'}(sf = 1)")
+        con.execute(f"call {'dbgen' if suite == 'tpch' else 'dsdgen'}(sf = {scale})")
         for (name,) in con.execute("select table_name from duckdb_tables() order by 1").fetchall():
-            copy(con, f"from {name}", folder, name)
+            n = con.execute(f"select count(*) from {name}").fetchone()[0]
+            for k, at in enumerate(range(0, n, rows)) if rows else [(0, 0)]:
+                copy(con, f"from {name}" + (f" where rowid between {at} and {at + rows - 1}" if rows else ""), folder, name, k, codec)
+    con.close()
+    pathlib.Path(scratch).unlink(missing_ok=True)
     register(folder, by)
 
 
@@ -140,3 +154,23 @@ def ensure(suites):
             job.result()
             (root / f"{s}.made").write_text(stamp)
     return root
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("suite", choices=SUITES)
+    ap.add_argument("folder")
+    ap.add_argument("--scale", type=int, default=1)
+    ap.add_argument("--rows", type=int)
+    ap.add_argument("--codec", default="snappy")
+    a = ap.parse_args()
+    folder = os.path.abspath(a.folder)
+    os.makedirs(folder)
+    make(a.suite, folder, a.scale, a.rows, a.codec)
+    os.makedirs(f"{folder}.sql", exist_ok=True)
+    for name, sql in queries(a.suite).items():
+        pathlib.Path(f"{folder}.sql/{name}.sql").write_text(sql)
+
+
+if __name__ == "__main__":
+    main()

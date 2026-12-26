@@ -19,9 +19,14 @@ for f in range(3):
 def query():
     rows = f"{R.choice(FILES)} q{R.choice(['', '', ' where k < 3', f' where i > {R.randrange(100000)}'])}"
     key = R.choice(['t', 't', "x::varchar || '-'", 'upper(t)', 't, k', 'k, t', 'left(t, 6)'])
+    by = ', '.join(str(i + 1) for i in range(key.count(', k') + key.count('k, ') + 1))
     agg = R.choice(['count(*)', 'sum(i)', 'count(distinct v)', 'count(distinct case when i between 100000 and 106000 then k end)', 'sum(distinct v)', 'count(v)', 'count(distinct i)', 'max(x)'])
+    if R.random() < 0.3:
+        # Only the first groups get names, and how many rows each has is the same whichever of those with as many are taken.
+        most = R.choice([1, 10, 300])
+        return f'select count(*), sum(c), max(c), min(c) from (select {key}, count(*) c from {rows} group by {by} order by c desc limit {most}) z'
     # Sums over the groups show one that is there twice, or a value that counted twice.
-    return f'select count(*), sum(d), max(d), count(d), sum(c), max(c) from (select {key}, {agg} d, count(*) c from {rows} group by {", ".join(str(i + 1) for i in range(key.count(", k") + key.count("k, ") + 1))}) z'
+    return f'select count(*), sum(d), max(d), count(d), sum(c), max(c) from (select {key}, {agg} d, count(*) c from {rows} group by {by}) z'
 
 
 ok = bad = 0
