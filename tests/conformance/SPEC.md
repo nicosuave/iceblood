@@ -136,14 +136,14 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 |---|---|---|---|
 | Parquet: physical types, decimals by precision | 1 2 3 | `spec:parquet.types`, `spec:parquet.decimal-physical` | foreign, `parquet_files.py` |
 | A data file has all columns of the schema it is written with, nulls included | 1 2 3 | `spec:parquet.all-columns` | does not apply |
-| Parquet: files without ids need a name mapping | 1 2 3 | `../maintenance/adopt.py` | duckdb |
+| Parquet: files without ids need a name mapping | 1 2 3 | `../maintenance/adopt.py`, names | duckdb, names |
 | Tables of version 1 | 1 | changes are refused until the table is upgraded | foreign, mixed |
 | Avro data files, with their logical types and maps as arrays | 1 2 3 | not written | foreign |
 | ORC data files, `iceberg.id` and attributes | 1 2 3 | not written | foreign |
 | ORC times before 1970 with a fraction | 1 2 3 | not written | skipped: the format is ambiguous |
 | Binary single values (Appendix D) | 1 2 3 | `spec:metrics.bounds-form`, `spec:manifest-list.bounds` | foreign |
 | JSON single values: defaults | 3 | writes | `pkg/tabular` "defaults as the spec writes them" |
-| Name mapping JSON | 1 2 3 | `pkg/ledger` "a name mapping follows" | duckdb |
+| Name mapping JSON | 1 2 3 | `pkg/ledger` "a name mapping follows" | duckdb, names |
 | Metadata compressed with gzip | 1 2 3 | not written | metadata |
 
 ## Tables in other engines
