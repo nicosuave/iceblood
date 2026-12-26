@@ -32,7 +32,7 @@ Cold times leave out opening the tables. iceblood's still include it, because it
 | DuckDB 2.0.1 | 2.12x | 9.74x | 2.00x | 1.16x |
 | DataFusion 56.0.0, Parquet files, filter pushdown | 2.38x | 28.39x | 2.24x | 3.37x |
 
-- **Cold** is the first query of a new process. Before it, the other engines open their tables with `CREATE VIEW` or `CREATE TABLE`, which already reads metadata in DuckDB, ClickHouse and DataFusion. That time isn't counted here; [the per-query results](#per-query-results) list it.
+- **Cold** is the first query of a new process. Before it, the other engines open their tables with `CREATE VIEW` or `CREATE TABLE`, which already reads metadata in DuckDB, ClickHouse and DataFusion. That time isn't counted here; [the per-query results](tpch-sf10.md#per-query-results) list it.
 - **Cold, iceblood is the fastest on 21 of the 22 queries.** DataFusion is faster on Q13 (760 ms vs. 935 ms). Without its data cache, iceblood is also slower than DataFusion on Q2 and Q16, and than DuckDB on the Parquet files on Q4 and Q18, by 10 ms or less.
 - **With the other engines' opening counted**, iceblood is the fastest cold on all 22 queries, with and without its data cache.
 - **Warm, the data cache decides.** iceblood keeps decompressed pages, and is the fastest on all 22 queries. DuckDB and ClickHouse cache file contents as stored.
