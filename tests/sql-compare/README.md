@@ -89,6 +89,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 ## Large-data paths on small tables
 
 - `tiny.sh OUT`: builds iceblood as OUT from the working tree with tiny size limits, so that split merges, parallel sorts and packed keys run on the small random tables.
+- `chains.py BIN SEED N`: chains of two to five steps that multiply rows (joins of every kind by `<`, `BETWEEN` and few keys, ASOF, cross joins, `unnest`) mixed with `EXISTS`, SEMI and ANTI joins. Many make over a million pairs per batch, which workers share. `SMALL=1` takes tables of a few rows, for a build of tiny.sh or one with even lower limits.
 - `joins.py BIN SEED N`: chains of joins of every kind, SEMI, ANTI and NATURAL ones too, with ON and USING.
 - `sides_fused.py BIN SEED N`: UNIONs of filters and projections over the same tables, with and without `--without fuse`, and how many scans some have.
 - `outer.py BIN SEED N`: trees of outer joins below filters, joins, `IN` and `EXISTS` that reject the nulls of either side, both or neither.
@@ -127,6 +128,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `matches_first.py BIN SEED N`: a large grouping left joined to two others of which a filter needs a match in one or either, with anti joins, `HAVING`, null and text keys, against DuckDB, and how many looked up matches among ungrouped rows
 - `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
 - `chains.py BIN SEED N`: two to four steps in a row that give more rows than they got (joins by `<`, `BETWEEN`, few keys, ASOF, cross joins, `unnest`), and `EXISTS`. The first makes many times the 65,536 pairs after which a join passes them on, so what follows runs before it is done. Six sessions with other numbers of workers, little memory and shortcuts off, against DuckDB. 70 queries take a minute.
+- `resumes.py BIN SEED N`: random chains of joins of every kind (keys, NULLs that are equal, inequalities, `OR`, ASOF, cross), `unnest`, `EXISTS`, `IN` and scalar subqueries over tables of 0 to 40 rows, all rows compared. Meant for a build of `resumes.sh OUT LIMIT [ROWS]`, whose joins hand on, share and put aside their pairs after 1 to 3 of them, so that small tables stop and resume every operator within a batch.
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
 - `text_groups.py BIN SEED N`: GROUP BY, DISTINCT and grouping sets on string keys that nearly all differ, repeat far apart or start to repeat, ordered, joined or grouped again.
 - `rare_firsts.py BIN SEED N`: `ORDER BY` one or two keys with small limits over filters that few rows pass, with ties, nulls, unions, joins and groupings, against DuckDB.
