@@ -142,7 +142,7 @@ The settings apply when a table is created or replaced. For an incremental model
 ## Tests, documentation, and freshness
 
 - **Tests**: Generic, singular, and unit tests, and `store_failures`.
-- **Contracts**: Column names and types are checked before the model runs. `not_null` constraints are enforced; Iceberg has no others, so dbt warns about `check`, `unique`, `primary_key`, and `foreign_key`.
+- **Contracts**: Column names and types are checked before the model runs. `not_null`, `check`, `unique`, and `primary_key` constraints become [constraints of the table](tables.md#constraints) when it is created or replaced, and iceblood enforces them on every write. A model that violates one fails and leaves the table as it was. The last three need iceblood 0.2; with an older engine dbt warns and leaves them out, as it does with `foreign_key` in any version.
 - **Documentation**: `dbt docs generate` lists column types, comments, and row counts. `persist_docs` writes descriptions to the table's metadata, where other engines see them.
 - **Source freshness**: Without a `loaded_at_field`, `dbt source freshness` takes the time of the table's last commit that changed rows. That reads metadata only.
 
