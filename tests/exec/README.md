@@ -30,6 +30,10 @@ with the peak memory of iceblood's process.
 
 `rare_rows_speed.py [BIN...]` times groupings of 10M rows that are joined to the few rows of a range filter on a `DOUBLE`, in several builds and in DuckDB in turns.
 
+`asof_few_speed.py [BIN...]` times ASOF joins of some or all of 10M rows to 2M rows in several builds and in DuckDB in turns.
+
+`filters_below_speed.py [BIN...]` times `LATERAL` queries and FULL joins over 10M rows of which `WHERE` keeps few, in several builds and in DuckDB in turns.
+
 `uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` and `GROUP BY id` over UUIDs stored as text with and without `id-texts` and `id-keys`, and in DuckDB.
 
 `window_speed.py BIN [--rows N] [--only NAME ...]` times 16 window functions over 10 million rows against DuckDB, half a minute, and compares the results.
