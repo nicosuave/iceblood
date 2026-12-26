@@ -18,7 +18,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 | | 5660047 | [WebAssembly](../webassembly.md#performance) |
 | DuckDB | 2.0.1 (8d78114e90), extensions `iceberg` f979b5b28a and `httpfs` f71cfdb4bf | All |
 | DuckDB-Wasm | 1.33.1-dev57.0 (`eh` bundle) | WebAssembly |
-| ClickHouse | `clickhouse-local` 26.12.2.9 | ClickBench |
+| ClickHouse | 26.12.2.9, server and `clickhouse-local` | ClickBench |
 | | `clickhouse-local` 26.12.7.8 | TPC-H SF10, TPC-DS SF10 |
 | Quixote | main at aed2abd9, reports 0.5.1 | TPC-H SF100, ClickBench |
 | | 0.5.1 from PyPI; for the laptop's first runs 0.5.1 (1c91c980) and main (aed2abd9), both from source | Quixote on local Parquet |
@@ -55,7 +55,7 @@ iceblood's versions are releases or commits of this repository.
 
 ## Local Parquet, laptop
 
-[Quixote](https://quixote.sh)'s own benchmark suite at commit aed2abd9, with iceblood, blood_sql and settings for DataFusion added. The other engines' settings and queries, and Quixote itself, are unchanged.
+[Quixote](https://quixote.sh)'s own benchmark suite at commit aed2abd9, with iceblood, blood_sql, a ClickHouse server and settings for DataFusion added. The other engines' settings and queries, and Quixote itself, are unchanged.
 
 | Parameter | Value |
 |---|---|
@@ -81,11 +81,12 @@ iceblood's versions are releases or commits of this repository.
 | DuckDB | PyPI | Default memory limit. The metadata cache row sets `parquet_metadata_cache = true` | Footers, with the metadata cache |
 | blood_sql | Built for macOS ARM64 with Blood 0.0.21, without two `mallopt` calls that macOS lacks | `BLOOD_THREADS=18`, `SET blood_sql.map_files = false`, no memory limit | Nothing between queries |
 | DataFusion | PyPI | Defaults, with `target_partitions` and `TOKIO_WORKER_THREADS` at 18. The filter pushdown row also sets `pushdown_filters` and `reorder_filters` | Not examined |
+| ClickHouse, server | Official release, the same program | As `clickhouse-local`, otherwise default. One process for all queries of a round, started with an empty state folder. Its times are from `system.query_log` | Footers, schemas, row counts, sizes of earlier hash tables and compiled expressions, but no file data and no results |
 | ClickHouse, `clickhouse-local` | Official release | `max_threads = 18, use_query_condition_cache = 0`, default memory limit. Its times are in whole milliseconds | Footers, schemas, row counts and join sizes, between the runs of one query |
 
 blood_sql reads the files instead of mapping them. Mapping is its default and takes the same time on Linux, by its author's measurements. On macOS it is much slower: 41.5 s instead of 21.8 s on TPC-H SF100, 9.53 s instead of 8.90 s on ClickBench.
 
-blood_sql and DataFusion ran in later sessions on the same day, under the same conditions, with engines of the first session as controls; their totals were within 1.7% of the first session, which is the one reported. DataFusion's settings are those of its own `benchmarks/bench.sh` for ClickBench (`clickbench_partitioned`, `clickbench_pushdown`). For TPC-H `bench.sh` has no filter pushdown row: that one is our addition, with the same two settings.
+blood_sql, the ClickHouse server and DataFusion ran in later sessions on the same day, under the same conditions, with engines of the first session as controls; their totals were within 1.7% of the first session, which is the one reported. DataFusion's settings are those of its own `benchmarks/bench.sh` for ClickBench (`clickbench_partitioned`, `clickbench_pushdown`). For TPC-H `bench.sh` has no filter pushdown row: that one is our addition, with the same two settings.
 
 TPC-H uses the suite's SQL text for iceblood and Quixote, and DuckDB's built-in text for DuckDB and DataFusion. ClickBench uses the suite's SQL for all, with ClickHouse's names for a few functions. Quixote has no hand-written plans for ClickBench.
 
