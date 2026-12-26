@@ -7,8 +7,9 @@ for m in mk text_mk late_mk deletes_mk; do python3 sql-compare/$m.py || exit 2; 
 one(){ s=$SECONDS; o=$ICEBLOOD_TESTS/$(basename $1).$3.out; if python3 $1 "$B" $2 > "$o" 2>&1; then r=ok; else r=FAILED; fi
 echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] || { grep -E '^(BAD|FAIL)' "$o" | head -10 | cut -c1-600; echo ...; tail -20 "$o" | cut -c1-600; false; }; }
 export -f one
-xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
-rewrites/rewrites.py
+# By itself, as it uses all cores for its few seconds.
+one rewrites/rewrites.py ""; first=$?
+xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" $2' <<X && [ $first = 0 ] && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
 server/descriptor_table.py
 server/crashed.py
@@ -199,6 +200,12 @@ writes/writers_random.py 1
 writes/writers_random.py 2
 writes/by_type.py
 writes/constraints_random.py 1
+writes/trigger_chains.py 1 12
+sql-compare/unordered_deep.py 1 150
+sql-compare/frozen_groups.py 1 25
+sql-compare/nearly_sorted.py 4 8
+sql-compare/fixed_keys.py 6 30
+sql-compare/fixed_keys.py 61 150 --fused
 writes/constraints_random.py 2
 writes/generated_random.py 1
 writes/generated_random.py 2
