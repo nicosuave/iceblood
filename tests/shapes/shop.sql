@@ -48,6 +48,9 @@ pivot of events by day: select * from (pivot (select ts::date d, event from {s})
 pivot of revenue by month: select * from (pivot (select category, month(ts) m, price from {s} where event = 'purchase') on m using sum(price) group by category)
 pivot by customer: select sum(web), sum(ios), max(android) from (select customer_id, count(*) filter (where device = 'web') web, count(*) filter (where device = 'ios') ios, count(*) filter (where device = 'android') android from {s} group by 1)
 unpivot: select n, sum(v) from (unpivot (select id, price::double a, quantity::double b, product_id::double c from {s}) on a, b, c into name n value v) group by 1
+unpivot by customer: select n, customer_id, sum(v) from (unpivot (select customer_id, price::double a, quantity::double b, product_id::double c from {s}) on a, b, c into name n value v) group by all order by 3 desc, 1, 2 limit 10
+unpivot of sparse columns: select n, id % 3000000 k, sum(v) from (unpivot (select id, case when id % 20 = 0 then quantity end a, case when id % 20 = 1 then quantity end b, case when id % 20 = 2 then quantity end c from {s}) on a, b, c into name n value v) group by all order by 3 desc, 1, 2 limit 10
+products below thresholds: select d, channel, count(*), sum(price) from {s} t, unnest([5, 50, 500]) u(d) where product_id < d group by 1, 2
 shares by cube: select category, device, channel, sum(price) from {s} group by cube (category, device, channel)
 unnest items with customers: select c.country, i, count(*) n from (select customer_id, unnest(items) i from {s} where event = 'purchase') s join {c} c using (customer_id) group by 1, 2 order by n desc, 1, 2 limit 10
 unnest items with offers: select o.category, count(*), sum(o.discount) from (select ts, unnest(items) i from {s} where event = 'purchase') s join {o} o on s.i = o.product_id and s.ts between o.starts and o.ends group by 1

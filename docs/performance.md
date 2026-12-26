@@ -291,7 +291,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them. Rows that settle that their group fails `MIN(x) = MAX(x)` stand for the whole group before it is grouped |
 | `counts` | Counts and columns of one value come from metadata, and filters that metadata proves for every row are dropped |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
-| `early-groups` | The right side of a left join is grouped before it is joined |
+| `early-groups` | The right side of a left join is grouped before it is joined, and rows that `UNPIVOT` or a constant list repeats before they are, if the keys tell the elements apart |
 | `early-values` | Arithmetic on several columns that only what is above a join reads is computed before a result of the join is stored |
 | `either` | A join on an OR of equalities gets a hash key, and the rows of a side once for each branch |
 | `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
