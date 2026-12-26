@@ -123,7 +123,7 @@ After each stage, the remaining joins are ordered again with the actual row coun
 
 ## SQL
 
-DuckDB's dialect and all 571 of its [functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
+DuckDB's dialect and all 573 of its [functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
 
 ### Attach a catalog
 
@@ -237,6 +237,10 @@ One binary with DuckDB-style dot commands and output formats, or a query as an a
 ### Server
 
 `iceblood serve` runs each query in an engine process of its own and streams Arrow over HTTP. On Linux the engines share fetched blocks in `/dev/shm`. [Server](../../docs/server.md)
+
+### MCP
+
+`iceblood mcp` offers tables and notebooks as tools to AI models, and `iceblood serve` does the same at `/mcp`. [MCP server](../../docs/mcp.md)
 
 ### ADBC
 

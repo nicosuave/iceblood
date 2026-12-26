@@ -75,13 +75,13 @@ SELECT st_aswkb('POINT (1 2)'::GEOMETRY);
 
 ### st_asgeojson
 
-`st_asgeojson(geom GEOMETRY) → VARCHAR`
+`st_asgeojson(geom GEOMETRY) → JSON`
 
 Writes a GeoJSON geometry object.
 
 ```sql
 SELECT st_asgeojson('POINT (1 2)'::GEOMETRY);
--- '{"type":"Point","coordinates":[1.0,2.0]}'
+-- {"type":"Point","coordinates":[1.0,2.0]}
 ```
 
 ## Properties and predicates

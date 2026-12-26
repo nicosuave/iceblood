@@ -75,7 +75,7 @@ def race(seed, writers, steps):
         for tag, sql in todo[w]:
             code, _, err = ice(sql)
             if not code: done[tag] = sql
-            elif "same time" in err or "since this transaction first read it" in err: failed.append(tag)
+            elif "same time" in err: failed.append(tag)
             else: failed.append(tag); wrong.append(f"{sql}: {err}")
 
     wrong = []
