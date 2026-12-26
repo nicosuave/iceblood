@@ -47,7 +47,7 @@ iceblood's versions are releases or commits of this repository.
 
 ## What favors the other engines
 
-- **Opening tables**: on local files, `CREATE VIEW` isn't part of the other engines' times. On R2 the main cold times include it, and the reports show both.
+- **Opening tables**: on local files, `CREATE VIEW` isn't part of the other engines' times. On R2 it isn't either, although it already reads metadata there; the per-query tables also list the cold times with it. iceblood opens its tables inside the query, so its times always include it.
 - **Threads**: on R2, DuckDB and ClickHouse get four threads per core, because they are mostly faster with them.
 - **Memory**: on R2, Polars and DataFusion run without a memory limit.
 - **Opened scans**: Quixote's SQL row in the laptop reports reads the files' footers before the timer starts.
@@ -120,7 +120,7 @@ iceblood --no-init --mode csv --workers 18 --temp DIR [--cache-memory 0]
 | Warm | The next runs in the same process: three for engines that cache data, one for iceblood without its data cache, Polars and DataFusion, which download the data again |
 | Rounds | 3. The engines take turns within each query, and the one that starts changes with the query and the round |
 | Reported | Medians over the 3 cold runs and over all warm runs |
-| Opening | The time for creating views or tables, part of the cold time. iceblood opens its tables inside the query, so it has no time without it. The reports show the other engines' without it as well |
+| Opening | The time for creating views or tables, not part of the cold time; the per-query tables list the cold time with it too. iceblood opens its tables inside the query, so its cold time includes it |
 | Received data | What the network interface received during the process |
 | Results | Compared with DuckDB on native tables: all rows, in any order, within a relative difference of 1e-9 or the rounding of the digits shown |
 
