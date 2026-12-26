@@ -423,6 +423,8 @@ Without `ORDER BY`, the order in which rows are returned is undefined and change
 
 Table order is that of `rowid`: data files by sequence number and then path, and rows by position in the file. For Parquet, CSV, JSON, Avro and ORC files it is the order of the list or of the sorted glob, and rows by position. An `INSERT` without `ORDER BY` whose source is scanned in parallel doesn't write rows in the order of that source, and compaction can change the order. With joins, groupings, `UNION` and `DISTINCT` below them, `LIMIT` and windows without an order take rows in any order. This differs from DuckDB, where `preserve_insertion_order` also determines the order of the output and covers more operators.
 
+`SET preserve_insertion_order = false` gives up table order for `LIMIT`, `OFFSET` and windows, which then take rows in the order in which the scan delivers them. A `LIMIT` with a selective filter stops at the first matches of any file, and windows don't sort.
+
 A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it.
 
 ## Text, time zones, and collations
