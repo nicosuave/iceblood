@@ -9,7 +9,7 @@ pip install -r tests/requirements.txt                    # pyarrow and fastavro 
 python3 apps/fuzz/run.py all --seconds 600               # every target for 10 minutes, one process per core
 python3 apps/fuzz/run.py parquet sql_run --asan          # with AddressSanitizer
 python3 apps/fuzz/run.py snappy lz4 zstd --asan          # after a change to a decompressor: builds in a minute
-python3 apps/fuzz/run.py mcp edits tokens --asan         # messages, edits and tokens: builds in a minute too
+python3 apps/fuzz/run.py mcp edits tokens notebook --asan # messages, edits, tokens and files: builds in a minute too
 python3 apps/fuzz/run.py parquet FILE                    # one input again, with the outcome of each statement
 ```
 
@@ -26,14 +26,18 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 | `one_manifest`, `list_of_manifests`, `table_metadata` | Iceberg metadata, read by queries and by the metadata tables |
 | `sql_text` | Lexer and parser |
 | `sql_run` | Statements over a table: binder, planner and operators |
+| `accents_text`, `accents_run` | A statement that is parsed or run again with characters of two to four bytes in, before, after and instead of each of its tokens. Where these are in a comment, the outcome must stay |
 | `csv`, `json` | Text files, with types detected and as text |
 | `arrow` | Arrow IPC streams and the parameters of a request |
 | `http` | Heads of HTTP requests |
 | `adbc` | What a server answers to the ADBC driver: heads, chunks, JSON and Arrow streams. The exported arrays are read as a C client would |
 | `mcp` | Messages of a client of the MCP server and its headers. Each request gets one answer: JSON, with its id |
 | `edits` | A notebook and a model's edits of it. The written file has to read as the same cells |
+| `notebook` | A notebook's file. What is saved has to read as the same cells, and charts are drawn over infinite, missing and odd values |
 | `tokens` | An access token, and a provider's keys. Only tokens that were signed are accepted |
 | `answers` | What happens to the answers of a REST catalog and a store while a table, a folder of files and a listing are read |
+| `catalog` | One answer of a REST catalog: its configuration, tokens, keys, listings, tables, views or errors |
+| `changes` | One file of metadata or deletes of a table that is changed, maintained and dropped. No file of another table may change |
 | `commits` | What a REST catalog and a store do while tables are written: lost, late, repeated and damaged answers, a failure or the end of the process at any request, and other writers in between |
 | `copies` | A Parquet, JSON or CSV file that is copied to Parquet and to an Iceberg table, inserted from and deleted from; the copies must have the rows of the source |
 | `snappy`, `lz4`, `zstd` | A compressed block, against a second decoder: the same bytes or both refuse it, and nothing written outside of the output |
@@ -53,8 +57,8 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
   folder of the store. After each statement and at the end, two sessions and a fresh one read the tables. A statement that succeeds must
   have its rows there once, one that fails must have left nothing, and only one that says that the outcome is unknown may have done
   either.
-- **Decompressors:** the last three targets are in `apps/fuzz_codecs`, without the engine, as those of the MCP server are in
-  `apps/fuzz_protocol`. They run 10,000 inputs a second and more,
+- **Decompressors:** the last three targets are in `apps/fuzz_codecs`, without the engine, as those of the MCP server and the notebook
+  are in `apps/fuzz_protocol`. They run 10,000 inputs a second and more,
   and their input has no spare capacity behind it, so AddressSanitizer sees any read past its end.
 - **Coverage:** `cc.sh` is Blood's C compiler for the build. Packages that parse bytes also record comparisons, so that libFuzzer
   finds magic numbers and lengths; the planner and operators only count edges, which makes runs 2 to 3 times faster.

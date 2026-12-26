@@ -46,6 +46,9 @@ class Server(BaseHTTPRequestHandler):
         if "/tables/" in path and path.startswith("/cat"):
             which = path.split("/")[1] + "." + path.rsplit("/", 1)[1]
             return self.answer(200, json.dumps(TABLES[which]).encode()) if which in TABLES else self.answer(404, b"{}")
+        if path == "/listing/v1/namespaces":
+            # Another page after every page, and nothing on any.
+            return self.answer(200, json.dumps({"namespaces": [], "next-page-token": f"p{len(SEEN)}"}).encode())
         if path == "/huge":
             self.send_response(200)
             self.send_header("Content-Length", "90000000000000000")
@@ -197,6 +200,8 @@ def cases(binary, work, http, https):
         TABLES["cat1.t"] = table("s3://b/t", at)
         code, said = run(binary, work, "SELECT * FROM evil.default.t", {}, one)
         check(name, code == 1 and want in said, (code, said[-300:]))
+    code, said = run(binary, work, "SELECT count(*) FROM duckdb_tables()", {}, [("evil", f"{evil}/listing")])
+    check("a listing without an end", code == 1 and "empty pages" in said, (code, said[-300:]))
     TABLES["cat1.t"] = table("s3://b/t", f"{evil}/l.avro?sig=USERSECRET")
     code, said = run(binary, work, "SELECT * FROM evil.default.t", {}, one)
     check("a signature in a message", code == 1 and "/l.avro?..." in said and "USERSECRET" not in said, (code, said))
