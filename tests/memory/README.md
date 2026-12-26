@@ -10,7 +10,7 @@ slack, if the answers differ, or if a query that can't spill (one `string_agg` o
 error. Linux only. About two minutes, and 2 GB of memory.
 
 ```sh
-python tests/memory/limits.py ./iceblood results.jsonl --tpch LAKE --tpcds LAKE --memory 1000 2000 [--only h1 ds23] [--report]
+python tests/memory/limits.py ./iceblood results.jsonl --tpch LAKE --tpcds LAKE [--clickbench queries.sql HITS] --memory 1000 2000 [--only h1 ds23 cb33] [--report]
 ```
 
 `limits.py` runs TPC-H and TPC-DS under each `--memory` in iceblood and in DuckDB with the same `memory_limit` and 4 threads, and

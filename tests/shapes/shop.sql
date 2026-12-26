@@ -93,3 +93,6 @@ running revenue by a self join: select a.d, sum(b.price) from (select distinct t
 revenue of the last 7 days by a self join: select a.d, count(*), sum(b.price) from (select distinct ts::date d from {s}) a join {s} b on b.ts::date between a.d - 6 and a.d group by 1
 running count by a subquery: select d, (select count(*) from {s} where ts::date <= d) from (select distinct ts::date d from {s})
 customers of the last 30 days: select a.d, count(distinct b.customer_id) from (select distinct ts::date d from {s}) a join {s} b on b.ts::date between a.d - 29 and a.d group by 1
+back the next day by a self join: select a.ts::date d, count(distinct a.customer_id) from {s} a join {s} b on a.customer_id = b.customer_id and b.ts::date = a.ts::date + 1 group by 1
+active and active a week later: select a.ts::date d, count(distinct a.customer_id), count(distinct b.customer_id) from {s} a left join {s} b on a.customer_id = b.customer_id and b.ts::date = a.ts::date + 7 group by 1
+latest price by a lateral limit: select count(*), sum(p) from {c} c, lateral (select price p from {s} s where s.customer_id = c.customer_id order by ts desc limit 1)

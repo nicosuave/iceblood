@@ -43,7 +43,7 @@ for t, q in TABLES.items():
 
 def plain(v):
     if v is None or v in ('', 'NULL'): return 'NULL'
-    v = str(v).lower().replace("'", '')
+    v = str(v).lower().replace("'", '').replace('days, ', 'days ').replace('day, ', 'day ')
     if v.endswith('+00:00') or v.endswith('+00'): v = v.rsplit('+', 1)[0]
     return re.sub(r'-?\d+(\.\d+)?(e[-+]?\d+)?', lambda m: '%.8g' % float(m[0]), v)
 

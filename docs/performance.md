@@ -291,13 +291,13 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them. Rows that settle that their group fails `MIN(x) = MAX(x)` stand for the whole group before it is grouped |
 | `counts` | Counts and columns of one value come from metadata, and filters that metadata proves for every row are dropped |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
-| `early-groups` | The right side of a left join is grouped before it is joined, and rows that `UNPIVOT` or a constant list repeats before they are, if the keys tell the elements apart. A table joined by ranges, as for running totals, is grouped by what the ranges read of it. `unnest([a, b])` takes elements by number instead of making lists |
+| `early-groups` | The right side of a left join is grouped before it is joined, and rows that `UNPIVOT` or a constant list repeats before they are, if the keys tell the elements apart. A table joined by ranges, as for running totals, is grouped by what the ranges read of it. Below `count(DISTINCT x)`, `min` and `max`, tables with repeated rows enter a join with one of each. `unnest([a, b])` takes elements by number instead of making lists |
 | `early-values` | Arithmetic on several columns that only what is above a join reads is computed before a result of the join is stored |
 | `either` | A join on an OR of equalities gets a hash key, and the rows of a side once for each branch |
 | `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
 | `extracts` | Values are extracted from JSON columns below joins, not above them |
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
-| `few-units` | Row groups of local files are cut into pieces where filters leave fewer row groups in all files than there are workers. Filters on short columns are asked first, so that each piece has as many rows that pass |
+| `few-units` | Row groups of local files are cut into pieces of at least 65,536 rows where filters leave fewer row groups in all files than there are workers |
 | `fewer-keys` | Group keys computed from other keys, or fixed by a filter, are computed after grouping, and texts made from columns with few values after a grouping by these |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones. Quantiles by group are computed from a count per value where file metadata shows a narrow range |

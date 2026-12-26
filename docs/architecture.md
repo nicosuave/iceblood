@@ -337,12 +337,12 @@ Two mechanisms enforce `--memory`:
 
 | Operator | Under memory pressure | Source |
 |---|---|---|
-| Aggregation | Partial groups are flushed into 64 hash partitions, merged one at a time | [spill.blood](../pkg/exec/spill.blood) |
+| Aggregation | Partial groups are flushed into 64 hash partitions, merged one at a time. Top-N groupings may fill two thirds of the limit before that | [spill.blood](../pkg/exec/spill.blood) |
 | Hash join | Both sides are partitioned; partitions that fit stay in memory and are probed directly (hybrid hash join). Oversized ones are repartitioned, up to 4 levels | [apart.blood](../pkg/exec/apart.blood), [beside.blood](../pkg/exec/beside.blood) |
 | Sort | Runs are clustered by the first sort key and merged by key range | [sort_runs.blood](../pkg/exec/sort_runs.blood) |
 | Scan | Fewer units are admitted | [sched.blood](../pkg/scan/sched.blood) |
 
-Spilled rows, partial groups and merged groups are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). Once a pipeline that partitions its rows spills, each worker flushes every 262,144 rows and reuses the buffers. Text that goes to a file is compressed with LZ4 where that saves at least a third ([packed_texts.blood](../pkg/exec/packed_texts.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
+Spilled rows, partial groups and merged groups are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). Once a pipeline that partitions its rows spills, each worker flushes every 262,144 rows and reuses the buffers. Text that goes to a file is compressed with LZ4 where that saves at least a third and the files are written slower than 500 MB/s by a worker, as each measures ([packed_texts.blood](../pkg/exec/packed_texts.blood)). Groups go out in partitions whose strings are copied in the order of the worker's table, not of the partitions, which avoids a cache miss for each. [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
 
 ## Writes and commits
 

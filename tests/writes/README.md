@@ -69,6 +69,7 @@
 - `many_files.py ICEBLOOD SEED ROUNDS`: `COPY` with `PER_THREAD_OUTPUT`, `INSERT` and `INSERT` from the table itself into tables with small target files, so that several grow side by side, with failing rows, signals, results that outgrow `BIGINT` and two writers at once, against DuckDB. The files on disk must be those that the table names. 20 rounds take 1 to 2 minutes.
 - `outside.py ICEBLOOD SEED ROUNDS`: one server queries partitioned tables of about 300 files while other processes insert, delete, update, add, drop, rename, widen and swap columns, or replace the table, against DuckDB. It checks what planning keeps between statements. 40 rounds, about 300 queries.
 - `spilled_windows.py ICEBLOOD SEED N`: `COPY`, `CREATE TABLE AS` and `INSERT` of windows whose partitions don't fit in `--memory`, against DuckDB: every row once, with the right values. For release builds.
+- `refused.py ICEBLOOD`: what `CREATE OR REPLACE TABLE` and `ALTER TABLE` say when the catalog answers 409 although no other writer changed the table. The error has to carry the catalog's message. Takes 3 seconds. Needs pyiceberg and boto3.
 - `stopped_commits.py ICEBLOOD [STOPS [SEED]]`: SIGINT and SIGTERM around the commit of small `INSERT`, `UPDATE`, `DELETE` and `MERGE` statements, in a directory and in the REST catalog of `rest_catalog.py`. A table must keep every file that it names, and a stopped statement must leave none in a directory. 400 stops take 30 seconds. Needs pyiceberg and boto3.
 - `stopping.py ICEBLOOD S3SIM [WORD]`: Ctrl-C at each request that a `SELECT`, `INSERT`, `DELETE`, `UPDATE`, `MERGE` and `CREATE TABLE AS`
   make to a catalog and a store. Reads must end at once, and what the statement says must be true of the table. It takes two minutes.
@@ -96,6 +97,7 @@
   snapshot isolation in Python says what each query must see and what the table has after each `COMMIT`.
 - `triggers_random.py ICEBLOOD SEED [ROUNDS] [-v]`: random triggers, before and after, for each statement and each row, with transition tables, that
   fire each other or fail, and random writes that fire them, alone or in transactions. All tables are compared with DuckDB's after each. Needs PyIceberg
+- `renames.py ICEBLOOD [SEED [ROUNDS]]`: `ALTER TABLE .. RENAME TO` in a folder. Random changes and renames against a model with all snapshots, a rename stopped between its two steps, renames killed at any moment, and renames beside another process that inserts.
 - `view_names.py ICEBLOOD SEED [VIEWS]`: which tables views read, made at random in several schemas whose tables have the same names, against DuckDB, in a folder and
   in a catalog. Takes 3 s.
 - `writes_within.py ICEBLOOD SEED [STEPS]`: statements with `INSERT`, `UPDATE` and `DELETE` inside `WITH`, made up at random over two

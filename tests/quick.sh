@@ -100,6 +100,8 @@ nested/struct_keys.py 1 200
 sql-compare/linear_sums.py 1 100
 sql-compare/early_unnest.py 1 100
 sql-compare/early_ranges.py 1 100
+sql-compare/early_distinct.py 1 20
+sql-compare/lateral_limits.py 1 100
 sql-compare/fewer_keys.py 1 100
 sql-compare/determined.py 2 150
 sql-compare/made_texts.py 1 200
@@ -219,6 +221,7 @@ writes/generated_random.py 2
 writes/turns_random.py 1 400
 writes/turns_random.py 5 400
 writes/view_names.py 1
+writes/renames.py 1 6
 writes/writes_within.py 1 60
 writes/triggers_random.py 1 20
 remote/dead_files.py --rows 300000

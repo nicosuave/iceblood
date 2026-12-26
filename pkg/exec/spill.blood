@@ -225,9 +225,12 @@ pub fn Context.room(cx: Context) -> u64 {
 /// What a worker reads into at most, about: a row group's chunks and the pages that it decompresses.
 priv const READ_ROOM: u64 = 256 << 20
 
+/// All workers together take no more than an eighth of a small limit for that: pages of 1 MB are common, not chunks of 100 MB.
+priv fn Context.read_room(cx: Context) -> u64 { std.num.min(cx.workers * READ_ROOM, cx.disk.memory / 8) }
+
 /// What a worker may gather where the merge keeps only the best groups of each partition, so that what comes after takes little.
 /// The rest is for tables that grow, which takes the old and the new one for a moment, and for what is being written.
-pub fn Context.best_room(cx: Context) -> u64 { std.u64.saturating_sub(cx.disk.memory, cx.held() + cx.workers * READ_ROOM) / 4 * 3 / cx.workers }
+pub fn Context.best_room(cx: Context) -> u64 { std.u64.saturating_sub(cx.disk.memory, cx.held() + cx.read_room()) / 4 * 3 / cx.workers }
 
 /// What tables that all workers share may take where nothing is merged or built from them afterwards.
 fn Context.shared_room(cx: Context) -> u64 {
@@ -778,6 +781,8 @@ pub struct Leaving {
 /// much memory again as the groups.
 pub struct Parting {
     priv parts: Vec<Part>,
+    /// How many groups to write together.
+    priv most: u64,
     priv own: Vec<parquet.StrTable>,
     /// As in [[Leaving]].
     priv place: Vec<i64> = [],
@@ -836,18 +841,39 @@ priv const FILE_ROOM: u64 = FILE_BYTES + FILE_BYTES / 2
 
 /// Whether the next groups that are due for a file stay in memory, as collected rows do. Distinct values are looked for before the workers
 /// give up what they hold.
-priv fn Worker.keeps_groups(w: Worker, cx: Context) -> bool { !w.pressed && !cx.progs[w.branch].states.any(|s: StateSpec| -> bool { s.distinct }) && cx.may_hold(FILE_BYTES, w.ended) }
+priv fn Worker.keeps_groups(w: Worker, cx: Context) -> bool {
+    if w.pressed || cx.progs[w.branch].states.any(|s: StateSpec| -> bool { s.distinct }) { return false }
+    // The strings of the groups stay until the last of them is written, so for a while they are there twice.
+    let now: u64 = std.u64.saturating_add(cx.gathered.load(.Relaxed), cx.disk.held.kept.load(.Relaxed))
+    now < cx.disk.memory / 4 * 3 && cx.may_hold(FILE_BYTES, w.ended)
+}
 
 /// Keeps `bytes`, which have the groups from number `from` of [[Worker.saved]] on.
-priv fn Worker.keep_groups(mut w: Worker, cx: Context, from: u64, bytes: Vec<u8>) {
+priv fn Worker.keep_groups(mut w: Worker, cx: Context, from: u64, move bytes: Vec<u8>) {
     for i in from..w.saved.len() { w.saved[i].held = .Some(w.held.len()) }
     let _ = cx.disk.held.kept.fetch_add(bytes.len(), .Relaxed)
     // Without the room it had to grow.
-    w.held.push(bytes.clone())
+    w.held.push(if bytes.cap() - bytes.len() <= bytes.len() / 8 { move bytes } else { bytes.clone() })
 }
+
+/// Picoseconds a byte from which on writing takes longer than compressing text first. LZ4 takes about 2 ns for one, and what it saves, a
+/// third at least and often two thirds, is written and read back. A disk whose writes stay in the system's cache takes less than 1 ns.
+priv const SLOW_WRITE: u64 = 2_000
+
+/// Notes how fast the last file went, which was written since [[Worker.next_file]] gave it out. DuckDB's temporary files measure it as well.
+fn Worker.note_pace(mut w: Worker) {
+    let .Some((from, n)) = std.mem.replace(mut w.writing, .None) else { return }
+    if n < PACK_LEAST { return }
+    let took: u64 = std.u64.saturating_sub(std.perf.now_ns(), from) * 1000 / n
+    w.pace = if w.pace == 0 { took } else { (w.pace * 3 + took) / 4 }
+}
+
+/// The columns whose text isn't to be compressed, by their bits, if that would save less than a third in those of `loose`.
+fn Worker.unpacked(w: Worker, loose: u64) -> u64 { if w.pace >= SLOW_WRITE { loose } else { std.u64.MAX } }
 
 /// The next file to write of what the worker has flushed.
 pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
+    w.note_pace()
     // What the last stretch that stays took.
     let last: u64 = 0
     while true {
@@ -868,13 +894,13 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
                     l.next += 1
                     l.at = 0
                 } else if l.list.len() == 0 {
-                    let x: Chunk = encode_stretch(l.rows, l.names, l.own, cx.dicts, from, n, path, mut place, mut bytes, l.widest, l.loose)
+                    let x: Chunk = encode_stretch(l.rows, l.names, l.own, cx.dicts, from, n, path, mut place, mut bytes, l.widest, w.unpacked(l.loose))
                     l.at += x.n
                     if l.words.len() > 0 { x.span = .Some(key_span(l.words[from..from + x.n], k + 2 == l.starts.len())) }
                     w.chunks.push((if l.words.len() > 0 { 0 } else { k }, move x))
                 } else {
                     let mine: Rows = l.rows.take_rows(l.list[from..from + n].to_vec())
-                    for x in encode_rows(mine, l.names, l.own, cx.dicts, path, mut place, mut bytes, l.widest, l.loose) { w.chunks.push((k, x.clone())) }
+                    for x in encode_rows(mine, l.names, l.own, cx.dicts, path, mut place, mut bytes, l.widest, w.unpacked(l.loose)) { w.chunks.push((k, x.clone())) }
                     l.at += n
                 }
             }
@@ -894,6 +920,7 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
                 continue
             }
             let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
+            w.writing = .Some((std.perf.now_ns(), bytes.len()))
             return .Some(scan.Write { path: move path, bytes: move bytes })
         }
         if w.parting.try_pop() is .Some(given) {
@@ -904,14 +931,18 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
             let bytes: Vec<u8> = Vec.with_capacity<u8>(if stays { 0 } else { FILE_ROOM })
             // The parts name strings by the tables that the worker had then.
             std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
-            while bytes.len() < FILE_BYTES && take_joined(mut l.parts) is .Some(x) { w.save_part(cx, mut x, 0, path, mut l.place, mut bytes) }
+            while bytes.len() < FILE_BYTES && take_joined(mut l.parts, l.most) is .Some(x) { w.save_part(cx, mut x, 0, path, mut l.place, mut bytes) }
             std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
-            if l.parts.len() > 0 { w.parting.push(move l) }
+            if l.parts.len() > 0 { w.parting.push(move l) } else {
+                let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
+                w.counted = 0
+            }
             if stays {
-                w.keep_groups(cx, before, bytes)
+                w.keep_groups(cx, before, move bytes)
                 continue
             }
             let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
+            w.writing = .Some((std.perf.now_ns(), bytes.len()))
             return .Some(scan.Write { path: move path, bytes: move bytes })
         }
         if w.unfolding.try_pop() is .Some(given) {
@@ -934,10 +965,11 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
             // Groups whose columns have one value each take no bytes, but their file is looked for.
             if w.saved.len() == before { continue }
             if stays {
-                w.keep_groups(cx, before, bytes)
+                w.keep_groups(cx, before, move bytes)
                 continue
             }
             let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
+            w.writing = .Some((std.perf.now_ns(), bytes.len()))
             return .Some(scan.Write { path: move path, bytes: move bytes })
         }
         if w.pressed { if w.put_out(cx) is .Some(x) { return .Some(move x) } }
@@ -1017,7 +1049,7 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
             if p.sets_of.len() == 0 {
                 let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [])
                 for _ in own { w.own.push(parquet.StrTable.new()) }
-                w.parting.push(Parting { parts: move parts, own: move own })
+                w.parting.push(Parting { most: groups_at_once(cx, parts, own), parts: move parts, own: move own })
                 w.forget(cx)
                 w.groups.clear(0)
                 w.floor = w.gathered(p)
@@ -1095,7 +1127,8 @@ priv fn moved_to(xs: [i64], to: Vec<u32>) -> Vec<i64> {
 
 /// Adds a column, whose rows go to the places `to`, to a file's bytes: rows `starts[k]..starts[k + 1]` as the next
 /// segment of piece `k`.
-priv fn encode_pieces(c: Col, to: Vec<u32>, starts: Vec<u64>, names: Option<view parquet.StrTable>, mut place: Vec<i64>, mut out: Vec<u8>, mut segs: Vec<Vec<Seg>>) {
+priv fn encode_pieces(c: Col, to: Vec<u32>, starts: Vec<u64>, names: Option<view parquet.StrTable>, mut place: Vec<i64>, mut out: Vec<u8>, mut segs: Vec<Vec<Seg>>, pack: bool) {
+    if names is .Some(t) { if !pack && !c.nulls && t.is_flat() && ascending(c.vals) { return spread_texts(c, to, starts, t, mut out, mut segs) } }
     let there = Col { typ: c.typ, vals: moved_to(c.vals, to), high: [], nulls: c.nulls, valid: [], dict: c.dict }
     if c.nulls {
         there.valid = Vec.filled<u64>((to.len() + 63) / 64, 0)
@@ -1105,7 +1138,67 @@ priv fn encode_pieces(c: Col, to: Vec<u32>, starts: Vec<u64>, names: Option<view
             there.valid[at >> 6] = there.valid[at >> 6] | (1u64 << (at & 63))
         }
     }
-    for k in 0..segs.len() { if starts[k] < starts[k + 1] { segs[k].push(encode(there, starts[k], starts[k + 1] - starts[k], names, mut place, mut out, true)) } }
+    for k in 0..segs.len() { if starts[k] < starts[k + 1] { segs[k].push(encode(there, starts[k], starts[k + 1] - starts[k], names, mut place, mut out, pack)) } }
+}
+
+/// [[encode_pieces]] for rows that each have a string of their own, numbered in the order of the rows. The strings are copied in the order in
+/// which they lie in memory, each to its piece, as taking them piece by piece would wait for memory at each one.
+@overflow(wrap)
+priv fn spread_texts(c: Col, to: Vec<u32>, starts: Vec<u64>, t: parquet.StrTable, mut out: Vec<u8>, mut segs: Vec<Vec<Seg>>) {
+    let stops: [u64] = t.stops()
+    let lens: Vec<u64> = Vec.filled<u64>(to.len(), 0)
+    for i in 0..to.len() {
+        let id: u64 = c.vals[i].to_u64()
+        lens[to[i].to_u64()] = stops[id] - (if id == 0 { 0 } else { stops[id - 1] })
+    }
+    // All at once, as doubling what is there would take as much again. Lengths and the columns to come hardly take more than 8 bytes.
+    let need: u64 = to.len() * 8
+    for x in lens { need += x }
+    if out.len() + need > out.cap() { out.reserve(need) }
+    // Where each place's string goes.
+    let spots: Vec<u64> = Vec.with_capacity<u64>(to.len())
+    for k in 0..segs.len() {
+        let n: u64 = starts[k + 1] - starts[k]
+        if n == 0 { continue }
+        let mine: Vec<u64> = lens[starts[k]..starts[k + 1]].to_vec()
+        let (least, most, size): (u64, u64, u64) = (std.u64.MAX, 0, 0)
+        for x in mine {
+            least = std.num.min(least, x)
+            most = std.num.max(most, x)
+            size += x
+        }
+        let seg = Seg { at: out.len(), typ: c.typ, base: 0, width: 0, high: false, nulls: false, strings: n, text: size, lo: 0, hi: n.to_i64() - 1 }
+        seg.rising = true
+        seg.len_width = put_lengths(mut out, mine, least, most, size)
+        seg.len_base = least
+        let at: u64 = out.len()
+        for x in mine {
+            spots.push(at)
+            at += x
+        }
+        out.resize_u8(at, 0)
+        segs[k].push(seg)
+    }
+    let text: [u8] = t.text()
+    for i in 0..to.len() {
+        let id: u64 = c.vals[i].to_u64()
+        let from: u64 = if id == 0 { 0 } else { stops[id - 1] }
+        copy_exactly(text, from, stops[id] - from, mut out, spots[to[i].to_u64()])
+    }
+}
+
+/// Copies `n` bytes and touches none after them. The last ones overlap with those before.
+@inline
+@overflow(wrap)
+priv fn copy_exactly(from: [u8], lo: u64, n: u64, mut out: [u8], at: u64) {
+    if n >= 16 {
+        let k: u64 = 0
+        while k + 16 < n {
+            std.simd.u8x16.store(std.simd.u8x16.load(from, lo + k), mut out, at + k)
+            k += 16
+        }
+        std.simd.u8x16.store(std.simd.u8x16.load(from, lo + n - 16), mut out, at + n - 16)
+    } else { for k in 0..n { out[at + k] = from[lo + k] } }
 }
 
 /// The segment of a column that isn't there, which reads as zeros.
@@ -1114,6 +1207,7 @@ priv fn no_column() -> Seg { Seg { at: 0, typ: .Int, base: 0, width: 0, high: fa
 /// Writes a part's groups out, as the pieces from number `first` on. Its distinct values are gone after this.
 pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, path: str, mut place: Vec<i64>, mut bytes: Vec<u8>) {
     let p: view Prog = cx.progs[w.branch]
+    let pack: bool = path.len() > 0 && w.unpacked(0) == 0
     let (r, names) = part_keys(p, mut x)
     for c in 0..x.keys.len() { if cx.lasting(p, c) is .Some(_) {
         r.cols[c].typ = .Int
@@ -1163,7 +1257,7 @@ pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, pat
                 while classes < CLASSES && some.n >= classes * 2 * CLASS_ROWS { classes *= 2 }
                 let (list, ends) = by_piece([c * classes.to_u32() / CLASSES.to_u32() for c in class_cut().place(some, names, w.own, cx.dicts)], classes)
                 for c in 0..classes {
-                    for x in encode_rows(some.take_rows(list[ends[c]..ends[c + 1]].to_vec()), names, w.own, cx.dicts, path, mut place, mut bytes) { mine[k].push(Classed { class: c, of: classes, chunk: x.clone() }) }
+                    for x in encode_rows(some.take_rows(list[ends[c]..ends[c + 1]].to_vec()), names, w.own, cx.dicts, path, mut place, mut bytes, std.u64.MAX, w.unpacked(0)) { mine[k].push(Classed { class: c, of: classes, chunk: x.clone() }) }
                 }
             }
         }
@@ -1173,13 +1267,13 @@ pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, pat
     for t in 0..x.n { to[list[t].to_u64()] = t.to_u32() }
     let segs: Vec<Vec<Seg>> = [[] for _ in 0..parts]
     for c in 0..r.cols.len() {
-        if c < x.keys.len() || x.marks.len() > 0 { encode_pieces(r.cols[c], to, starts, table_of(w.own, cx.dicts, names[c]), mut place, mut bytes, mut segs) }
+        if c < x.keys.len() || x.marks.len() > 0 { encode_pieces(r.cols[c], to, starts, table_of(w.own, cx.dicts, names[c]), mut place, mut bytes, mut segs, pack) }
         r.cols[c] = Col.new(.Int, 0)
     }
     if x.rows.len() > 0 {
         let c: Col = Col.new(.Int, 0)
         c.vals = x.rows.clone()
-        encode_pieces(c, to, starts, .None, mut place, mut bytes, mut segs)
+        encode_pieces(c, to, starts, .None, mut place, mut bytes, mut segs, pack)
     }
     let has: Vec<[bool; 7]> = [columns_in(s) for s in x.states]
     for s in 0..x.states.len() {
@@ -1191,7 +1285,7 @@ pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, pat
             let sketches: parquet.StrTable = parquet.StrTable.new()
             let c: Col = Col.new(.Blob, 0)
             for d in x.states[s].uniques { c.vals.push(sketches.gather(d.encode()).to_i64()) }
-            encode_pieces(c, to, starts, .Some(sketches), mut place, mut bytes, mut segs)
+            encode_pieces(c, to, starts, .Some(sketches), mut place, mut bytes, mut segs, pack)
             continue
         }
         for t in 0u64..STATE_COLUMNS {
@@ -1202,7 +1296,7 @@ pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, pat
                 let o: view State = x.states[s]
                 for i in 0..x.n { if c.vals[i] < 0 || (kind == .Any && o.lo[i] != 1) || (kind.is_by() && o.count[i] < 1) { c.put_null(i) } }
             }
-            encode_pieces(c, to, starts, table_of(w.own, cx.dicts, if text && t == 0 { from } else { .None }), mut place, mut bytes, mut segs)
+            encode_pieces(c, to, starts, table_of(w.own, cx.dicts, if text && t == 0 { from } else { .None }), mut place, mut bytes, mut segs, pack)
         }
     }
     for k in 0..parts {
@@ -1489,7 +1583,9 @@ fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool) -> bool 
     // Empty tables take some room too, and a write should be worth its while however little there is.
     // Collected rows go in pieces anyway, and the first ones have already taken all there is. Groups by several sets of keys
     // take as much again when they are written, see [[Unfolding]].
-    let most: u64 = if tight { p.room / 4 } else if p.sink is .Collect || p.sets_of.len() > 1 { p.room / 2 } else { p.room }
+    // What [[Context.best_room]] gives beyond the others' room is for groups that never go to disk. Those that do share it with what was
+    // written and stays in memory.
+    let most: u64 = if tight { p.room / 4 } else if p.sink is .Collect || p.sets_of.len() > 1 { p.room / 2 } else if p.best is .Some(_) { std.num.min(p.room, cx.room()) } else { p.room }
     // Each piece gets a stretch of its own, and what says where those are stays in memory. A hundred rows each would be too few.
     if p.cut is .Some(c) { if c.pieces() >= MANY_PIECES { most *= 2 } }
     if mine > std.num.max(most, w.floor * 2) { return true }
@@ -2000,12 +2096,20 @@ pub fn Context.piece(mut cx: Context, table: u64, from: u64, to: u64) -> u64 nee
 /// Renumbers a column's strings by another table, which gains those that it lacks and the column has.
 priv fn adopt(mut c: Col, from: parquet.StrTable, mut into: parquet.StrTable) {
     let map: Vec<i64> = Vec.filled<i64>(from.len(), -1)
+    let used: Vec<u64> = Vec.with_capacity<u64>(std.num.min(from.len(), c.vals.len()))
     for i in 0..c.vals.len() {
         if !c.has(i) { continue }
         let k: u64 = c.vals[i].to_u64()
-        if map[k] < 0 { map[k] = into.intern(from.at(k)).to_i64() }
+        if map[k] < 0 {
+            map[k] = used.len().to_i64()
+            used.push(k)
+        }
         c.vals[i] = map[k]
     }
+    // Many at once, as nearly every one waits for memory in a table of many.
+    let ids: Vec<i64> = Vec.with_capacity<i64>(used.len())
+    into.intern_from(from, used, mut ids)
+    for i in 0..c.vals.len() { if c.has(i) { c.vals[i] = ids[c.vals[i].to_u64()] } }
 }
 
 /// Adds another column's rows. Text must have the same dictionary.

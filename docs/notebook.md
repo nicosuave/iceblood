@@ -304,7 +304,7 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
 | Columns | Names and types. *Compute statistics* reads the whole table with `SUMMARIZE` |
 | Definition | The `CREATE VIEW` statement, or a `CREATE TABLE` statement with the current columns and partition spec. Table properties are not included |
 
-*Query in new cell* adds a cell with a `SELECT` of 100 rows. The menu renames the table or view, or drops it after a confirmation. Tables in a `--folder` cannot be renamed.
+*Query in new cell* adds a cell with a `SELECT` of 100 rows. The menu renames the table or view, or drops it after a confirmation. Tables in a `--folder` in object storage cannot be renamed.
 
 ### File import
 
