@@ -1,7 +1,7 @@
 """seeds.py TARGET DIR: writes small valid inputs for a fuzz target into DIR, always the same ones.
 
 Tables also get DIR.fixture, the other files, and SQL gets DIR.dict, words for libFuzzer to insert."""
-import datetime, decimal, hashlib, io, itertools, json, os, re, struct, sys
+import datetime, decimal, hashlib, io, itertools, json, os, re, struct, sys, zlib
 import fastavro, pyarrow as pa, pyarrow.orc as orc, pyarrow.parquet as pq
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')
@@ -280,6 +280,42 @@ def sql_run(put, lay):
     asked(fit)
     nested_sql(put, [30, 300])
 
+# Statements that keep text for later, or that cut it out of what was typed.
+CHANGES = [
+    "CREATE TABLE a (i INT PRIMARY KEY, s VARCHAR DEFAULT 'x' CHECK (s <> 'y'), n INT NOT NULL DEFAULT 1 + 2, UNIQUE (n)); INSERT INTO a (i, n) VALUES (1, 2), (2, 3); FROM a; INSERT INTO a VALUES (1, 'y', 5)",
+    "CREATE TABLE a (i INT, s VARCHAR, CONSTRAINT low CHECK (i < 10 AND s IS NOT NULL), CONSTRAINT k UNIQUE (i, s)); INSERT INTO a VALUES (1, 'x'); INSERT INTO a VALUES (11, 'x'); INSERT INTO a VALUES (1, 'x')",
+    "CREATE TABLE a (i INT PRIMARY KEY, s VARCHAR); INSERT INTO a VALUES (1, 'x'); INSERT INTO a VALUES (1, 'y'), (2, 'z') ON CONFLICT (i) DO UPDATE SET s = excluded.s || a.s WHERE a.i < 5; FROM a",
+    "CREATE TABLE a (i INT UNIQUE, s VARCHAR); INSERT INTO a VALUES (1, 'x'); INSERT OR REPLACE INTO a VALUES (1, 'y'); INSERT OR IGNORE INTO a VALUES (1, 'z'); INSERT INTO a VALUES (1, 'z') ON CONFLICT DO NOTHING; FROM a",
+    "CREATE TABLE a (i INT, j INT GENERATED ALWAYS AS (i * 2) VIRTUAL, s VARCHAR AS (i || 'x') STORED); INSERT INTO a (i) VALUES (1); FROM a", "CREATE TABLE a (i INT, j INT AS (i + 1)); INSERT INTO a VALUES (3); SELECT j FROM a",
+    "CREATE TABLE a AS SELECT i, s FROM t; UPDATE a SET s = 'x' || s WHERE i > 3 RETURNING s; DELETE FROM a WHERE s LIKE 'x%' RETURNING *; FROM a",
+    "CREATE TABLE a (i INT, s VARCHAR); MERGE INTO a USING t ON a.i = t.i WHEN MATCHED THEN UPDATE SET s = 'x' WHEN NOT MATCHED THEN INSERT (i, s) VALUES (t.i, 'n'); FROM a",
+    "CREATE TABLE a (i INT, s VARCHAR); ALTER TABLE a ADD COLUMN n VARCHAR DEFAULT 'x'; ALTER TABLE a RENAME COLUMN s TO r; ALTER TABLE a ALTER COLUMN i TYPE BIGINT; ALTER TABLE a DROP COLUMN n; DESCRIBE a; ALTER TABLE a RENAME TO b; FROM b",
+    "CREATE TABLE a (i INT); COMMENT ON TABLE a IS 'x'; COMMENT ON COLUMN a.i IS 'y'; SELECT comment FROM duckdb_tables(); SHOW TABLES", "ALTER TABLE t SET DEFAULT 1", "CREATE TABLE a (s VARCHAR); ALTER TABLE a ALTER s SET DEFAULT 'x'; INSERT INTO a DEFAULT VALUES; FROM a",
+    "CREATE VIEW v AS SELECT i AS \"a b\", 'x' AS c FROM t WHERE s <> 'y'; FROM v; SELECT sql FROM duckdb_views(); DROP VIEW v", "CREATE OR REPLACE VIEW v (a, b) AS SELECT i, s FROM t; SELECT a FROM v WHERE b = 'x'", "CREATE TEMP TABLE a AS SELECT 'x' s; FROM a",
+    "CREATE MACRO f(a, b := 'x') AS a || b; SELECT f('y'), f(s, b := 'z') FROM t", "CREATE MACRO f(a) AS TABLE SELECT i, a AS b FROM t; FROM f('x')", "CREATE SEQUENCE q START 5 INCREMENT 2; SELECT nextval('q'), currval('q'); DROP SEQUENCE q",
+    "CREATE TYPE m AS ENUM ('a', 'b'); SELECT 'a'::m; CREATE TABLE a (x m); INSERT INTO a VALUES ('b'); FROM a", "CREATE TYPE p AS STRUCT(a INT, b VARCHAR); SELECT {a: 1, b: 'x'}::p", "PREPARE p AS SELECT s FROM t WHERE s = $1; EXECUTE p('x'); DEALLOCATE p", "PREPARE p AS SELECT $a || 'x'; EXECUTE p(a := 'y')",
+    "SET VARIABLE v = 'x'; SELECT getvariable('v')", "SET TimeZone = 'Europe/Paris'; SELECT current_setting('TimeZone')", "CREATE SCHEMA n; CREATE TABLE n.a (i INT); INSERT INTO n.a VALUES (1); FROM n.a; DROP SCHEMA n CASCADE", "BEGIN; CREATE TABLE a (s VARCHAR); INSERT INTO a VALUES ('x'); ROLLBACK; FROM a",
+    "COPY (SELECT s, i FROM t) TO '/o.csv' (HEADER, DELIMITER '|', QUOTE '\"', NULL 'n'); FROM read_csv('/o.csv', delim = '|', nullstr = 'n')", "COPY t TO '/o.json' (FORMAT json); FROM '/o.json'", "COPY (SELECT s FROM t) TO '/o' (FORMAT parquet, PARTITION_BY (s)); FROM '/o/*/*.parquet'",
+    "CREATE TABLE a (s VARCHAR); COPY (SELECT 'x') TO '/o.csv'; COPY a FROM '/o.csv'; FROM a", "SELECT s AS a, count(*) FILTER (WHERE i > 1) b FROM t GROUP BY ALL HAVING count(*) > 0 ORDER BY a COLLATE NOCASE LIMIT 5", "SELECT * EXCLUDE (s) REPLACE (i + 1 AS i) RENAME (l AS m) FROM t", "SELECT COLUMNS('[il]') FROM t",
+    "PIVOT t ON s IN ('ab1', 'x') USING sum(i) AS n GROUP BY b", "UNPIVOT (SELECT i a, i b FROM t) ON a, b INTO NAME n VALUE v", "SELECT s SIMILAR TO 'a.*', s LIKE 'a#%' ESCAPE '#', s ILIKE '%B%', s GLOB 'a*' FROM t", "SELECT sum(i) OVER w FROM t WINDOW w AS (PARTITION BY s ORDER BY l)",
+    "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY i MEASURES last(x.i) AS e PATTERN (x y+) DEFINE y AS y.i > x.i)", "SELECT E'a\\n' || U&'\\0041' || $$b$$ || $q$c$q$ || x'41'::VARCHAR", "SELECT {'a': 1, \"b c\": 'x'}.\"b c\", map {'k': 'v'}['k'], [x || 'y' for x in ['a'] if x <> 'b']",
+    "SELECT list_transform(['a'], lambda x: x || 'b'), list_filter([1], x -> x > 0)", "SELECT '{\"a\": {\"b\": \"x\"}}'::JSON->'a'->>'b', json_extract('{\"a\": 1}', '$.\"a\"')", "SELECT a.s FROM t a JOIN t b USING (i) WHERE a.s = 'ab1' UNION ALL BY NAME SELECT 'x' AS s", "WITH RECURSIVE c(n, p) AS (SELECT 1, 'a' UNION ALL SELECT n + 1, p || 'b' FROM c WHERE n < 3) FROM c",
+    "SELECT DATE '2024-01-01', INTERVAL '1 day', TIMESTAMP '2024-01-01 10:00', TIME '10:00', strftime(DATE '2024-01-01', '%Y-%B'), strptime('2024-01-01', '%Y-%m-%d'), format('{} {:d}', 'x', 5), printf('%s', 'x')", "EXPLAIN SELECT s FROM t WHERE s = 'x'", "SUMMARIZE t", "DESCRIBE SELECT s AS a FROM t",
+    "CREATE INDEX x ON t USING fts (s) WITH (stemmer = 'english'); SELECT s FROM t WHERE match_bm25(s, 'ab1'); DROP INDEX x", "ATTACH '/w' AS w (TYPE iceberg); USE w; DETACH w", "CREATE SECRET k (TYPE s3, KEY_ID 'a', SECRET 'b', SCOPE 's3://b'); DROP SECRET k", "CALL rewrite_data_files('t', where := 'i > 3')",
+    "SELECT s FROM t FOR SYSTEM_VERSION AS OF 1", "SELECT s FROM t AT (VERSION => 1)", "SELECT s FROM t TABLESAMPLE 10%", "VALUES ('a', 1), ('b', 2)", "SELECT regexp_replace(s, '(a)(b)', '\\2\\1', 'g'), regexp_extract(s, '(?P<n>a)', 'n') FROM t", "CREATE TABLE a (s VARCHAR COLLATE NOCASE); INSERT INTO a VALUES ('X'); SELECT * FROM a WHERE s = 'x'",
+]
+
+def accents_text(put):
+    asked(put)
+    for k, text in enumerate([*documented(), *CHANGES]): put(f'd{k}', text.encode())
+    for name in sorted(os.listdir(DOCS)):
+        if not name.endswith('.md'): continue
+        for k, text in enumerate(re.findall(r'```sql\n(.*?)```', open(os.path.join(DOCS, name), encoding='utf-8').read(), re.S)): put(f'{name[:-3]}-{k}', text.encode())
+
+def accents_run(put, lay):
+    sql_run(lambda name, b: name.startswith(('deep-', 'where-', 'long-')) or put(name, b), lay)
+    for k, text in enumerate(CHANGES): put(f'c{k}', text.encode())
+
 def answers(put, lay):
     global PLACE, DATA, DELETES
     PLACE, DATA, DELETES = 's3://b/w/t', 's3://b/w/t/data/f', 's3://b/w/t/data/d'
@@ -307,6 +343,81 @@ def answers(put, lay):
     for nth, body in enumerate([config, loaded, spaces, tables, listed]):
         for k in range(24): put(f'b{nth}-{k}', b'\1' + deed(k, 15) + body)
     put('raw', b'\1' + deed(1, 15, 0, 1) + b'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nETag: x\r\nContent-Length: 10\r\n\r\n0123456789')
+
+def catalog(put, lay):
+    global PLACE, DATA
+    PLACE, DATA = 's3://b/w/t', 's3://b/w/t/data/f'
+    made = table(put, lambda parts: None, '', {f'{DATA}.parquet': as_parquet(data())}, {})
+    place = f'{PLACE}/metadata/v1.metadata.json'
+    keys = {'s3.endpoint': 'http://store:9000', 's3.access-key-id': 'a', 's3.secret-access-key': 'b', 's3.session-token': 'c', 'client.region': 'us-east-1', 's3.path-style-access': 'true'}
+    def ends(ms): return {**keys, 's3.session-token-expires-at-ms': str(ms), 'client.refresh-credentials-endpoint': '/v1/keys', 'token': 'x'}
+    def loaded(config=keys, given=(keys,), **more): return {'metadata-location': place, 'metadata': json.loads(made[place]), 'config': config, 'storage-credentials': [{'prefix': 's3://b/w', 'config': g} for g in given], **more}
+    signer = {'s3.remote-signing-enabled': 'true', 'signer.uri': 'http://store:9000', 'signer.endpoint': '/v1/sign', 's3.endpoint': 'http://store:9000', 'client.region': 'us-east-1'}
+    view = {'metadata-location': 's3://b/w/v/v1.json', 'metadata': {'view-uuid': '9c12d441-03fe-4693-9a96-a0705ddf69c1', 'format-version': 1, 'location': 's3://b/w/v', 'current-version-id': 1, 'properties': {'comment': 'é'}, 'version-log': [{'version-id': 1, 'timestamp-ms': 5}],
+        'schemas': [{'schema-id': 0, 'type': 'struct', 'fields': [{'id': 1, 'name': 'a', 'required': False, 'type': 'long', 'doc': 'x'}]}],
+        'versions': [{'version-id': 1, 'schema-id': 0, 'timestamp-ms': 5, 'summary': {}, 'default-catalog': 'c', 'default-namespace': ['default'], 'representations': [{'type': 'sql', 'sql': 'SELECT l AS a FROM t', 'dialect': 'duckdb'}, {'type': 'sql', 'sql': 'SELECT 1', 'dialect': 'spark'}]}]}}
+    answers = {
+        '/v1/config': [{'defaults': {}, 'overrides': {}}, {'defaults': {'prefix': 'a b', 'namespace-separator': '%2E', **keys}, 'overrides': {'uri': 'http://store:9000', 'header.X-A': 'b', 'oauth2-server-uri': 'http://store:9000/v1/oauth/tokens', 'token': 'y'},
+            'endpoints': ['GET /v1/{prefix}/namespaces', 'HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}', 'GET /v1/{prefix}/namespaces/{namespace}/views/{view}']}],
+        '/v1/oauth/tokens': [{'access_token': 't', 'token_type': 'bearer', 'expires_in': n, 'issued_token_type': 'x'} for n in [3600, 1, 0, -1, '3600', 2 ** 63 - 1, None]] + [{'access_token': 't', 'expires_on': '99999999999'}, {'error': 'invalid_client', 'error_description': 'é'}],
+        '/v1/namespaces': [{'namespaces': [['default']]}, {'namespaces': [['default'], ['é', 'b.c'], [''], []], 'next-page-token': 'p 2/é'}],
+        '/v1/namespaces/default/tables': [{'identifiers': [{'namespace': ['default'], 'name': 't'}]}, {'identifiers': [{'namespace': ['x', 'é'], 'name': 'a/b"\n'}, {'namespace': [], 'name': ''}], 'next-page-token': ''}],
+        '/v1/namespaces/default/views': [{'identifiers': [{'namespace': ['default'], 'name': 'v'}]}],
+        '/v1/namespaces/default/tables/t': [loaded(), loaded(ends(1), [ends(1)]), loaded(ends(99999999999999), []), loaded(signer, []), loaded({}, [], **{'remote-signing-config': {'endpoint': '/v1/sign', 'properties': {'a': 'b'}}}), loaded(keys, [{**keys, 's3.access-key-id': ''}, ends(5), keys])],
+        '/v1/namespaces/default/views/v': [view], '/v1/keys': [{'storage-credentials': [{'prefix': 's3://b', 'config': ends(99999999999999)}]}, {'storage-credentials': [{'prefix': 's3', 'config': ends(2)}]}],
+        '/v1/sign': [{'uri': 'http://store:9000/b/w/t/data/f.parquet?x=1', 'headers': {'Authorization': ['a'], 'x-amz-date': ['b', 'c']}}],
+    }
+    # As the target counts them.
+    paths = sorted(answers)
+    def fixture(change): return sorted({**{p.replace('s3://', '/'): b for p, b in made.items()}, **{p: json.dumps(change.get(p, a[0]), ensure_ascii=False).encode() for p, a in answers.items()}}.items())
+    # A table whose keys have run out, so that every answer is asked for.
+    lay(fixture({'/v1/namespaces/default/tables/t': answers['/v1/namespaces/default/tables/t'][1]}))
+    for k, p in enumerate(paths):
+        for j, a in enumerate(answers[p]): put(f'{k}-{j}', bytes([k]) + json.dumps(a, ensure_ascii=j % 2 == 0).encode())
+    put('none', b'\0{}')
+
+def changes(put, lay):
+    global PLACE, DATA
+    f, parts, inputs = as_parquet(data()), {'/keep.parquet': b'x', '/w/other/data/x.parquet': b'y'}, {}
+    for name, version in [('t', 3), ('u', 2)]:
+        PLACE, DATA = f'/w/{name}', f'/w/{name}/data/f'
+        pos = as_parquet(pa.table({'file_path': [f'{DATA}.parquet'] * 3, 'pos': pa.array([1, 4, 7], pa.int64())}, schema=pa.schema([
+            pa.field('file_path', pa.string(), False, {'PARQUET:field_id': '2147483546'}), pa.field('pos', pa.int64(), False, {'PARQUET:field_id': '2147483545'})])))
+        body = b'\xd1\xd3\x39\x64' + roaring([1, 4, 7])
+        blob = struct.pack('>I', len(body)) + body + struct.pack('>I', zlib.crc32(body))
+        foot = json.dumps({'blobs': [{'type': 'deletion-vector-v1', 'fields': [], 'snapshot-id': -1, 'sequence-number': -1, 'offset': 4, 'length': len(blob), 'properties': {'cardinality': '3', 'referenced-data-file': f'{DATA}.parquet'}}]}).encode()
+        names = {f'{DATA}.parquet': f, f'{PLACE}/data/dp.parquet': pos, f'{PLACE}/data/dq.parquet': as_parquet(data().select(['l'])[2:4]), f'{PLACE}/data/dv.puffin': b'PFA1' + blob + b'PFA1' + foot + struct.pack('<II', len(foot), 0) + b'PFA1',
+                 **{f'{PLACE}/metadata/{x}': b'' for x in ['m0.avro', 'm1.avro', 'snap.avro', 'v1.metadata.json', 'version-hint.text']}}
+        parts.update(names)
+        inputs[name] = version, len(blob)
+    order = sorted(parts)
+    def size(p): return sum((b & 127) << (7 * k) for k, b in enumerate([0xda, 0xdb, 0x80 | order.index(p), 0xdd, 5])) >> 1
+    for name, (version, blob) in inputs.items():
+        PLACE, DATA = f'/w/{name}', f'/w/{name}/data/f'
+        vector = [entry(f'{PLACE}/data/dv.puffin', 'PUFFIN', 3, size(f'{PLACE}/data/dv.puffin'), 1, content_offset=4, content_size_in_bytes=blob, referenced_data_file=f'{DATA}.parquet')]
+        drops = [entry(f'{PLACE}/data/dp.parquet', 'PARQUET', 3, size(f'{PLACE}/data/dp.parquet'), 1)] if version == 2 else vector
+        drops.append(entry(f'{PLACE}/data/dq.parquet', 'PARQUET', 2, size(f'{PLACE}/data/dq.parquet'), 2, equality_ids=[2]))
+        m0, m1 = f'{PLACE}/metadata/m0.avro', f'{PLACE}/metadata/m1.avro'
+        old = {'sequence-number': 1, 'snapshot-id': 5, 'timestamp-ms': 1600000000000, 'summary': {'operation': 'append'}, 'manifest-list': f'{PLACE}/metadata/old.avro', 'schema-id': 0}
+        meta = json.loads(metadata(version))
+        meta.update({'snapshots': meta['snapshots'], 'metadata-log': [{'timestamp-ms': 1600000000000, 'metadata-file': f'{PLACE}/metadata/v0.metadata.json'}]})
+        parts.update({m0: manifest([entry(f'{DATA}.parquet', 'PARQUET', 20, size(f'{DATA}.parquet'))]), m1: manifest(drops, content='deletes'), f'{PLACE}/metadata/snap.avro': listed([(m0, size(m0), 0), (m1, size(m1), 1)]),
+                      f'{PLACE}/metadata/v1.metadata.json': json.dumps(meta).encode(), f'{PLACE}/metadata/version-hint.text': b'1'})
+        away = {**meta, 'snapshots': meta['snapshots'] + [old]}
+        parts[f'{PLACE}/more'] = [json.dumps(x).encode() for x in [away, {**meta, 'location': '/w/' + 'ut'[name == 'u']}, {**meta, 'location': '/w'}, {**meta, 'location': f'{PLACE}/../other'}, {**meta, 'properties': {'write.data.path': '/w/other', 'write.metadata.path': '/', 'gc.enabled': 'true'}},
+            {**meta, 'metadata-log': [{'timestamp-ms': 1, 'metadata-file': '/keep.parquet'}, {'timestamp-ms': 2, 'metadata-file': f'{PLACE}/metadata/../../other/data/x.parquet'}]}, {**meta, 'statistics': [{'snapshot-id': 1, 'statistics-path': '/keep.parquet', 'file-size-in-bytes': 1, 'file-footer-size-in-bytes': 1, 'blob-metadata': []}]}]]
+    more = {p: parts.pop(p) for p in list(parts) if p.endswith('/more')}
+    lay(sorted(parts.items()))
+    slots = [p for p in sorted(parts) if '/metadata/' in p or '/data/d' in p]
+    for k, p in enumerate(slots):
+        put(f's{k}', bytes([k]) + parts[p])
+        if p.endswith('.json'):
+            for j, b in enumerate(more[p.split('/metadata/')[0] + '/more']): put(f's{k}-{j}', bytes([k]) + b)
+        # A manifest or a list of them that names files of others, one alone and one beside its own.
+        for j, away in enumerate(['/w/other/data/x.parquet', '/keep.parquet', p.split('/metadata/')[0] + '/data/../../other/data/x.parquet']):
+            own = p.split('/metadata/')[0] + '/metadata/m0.avro'
+            if p.endswith('m0.avro'): put(f's{k}-{j}', bytes([k]) + manifest([entry(away, 'PARQUET', 1, 1), {**entry(away, 'PARQUET', 1, 1), 'status': 2}]))
+            if p.endswith('snap.avro'): put(f's{k}-{j}', bytes([k]) + listed([(own, size(own), 0), (away, 1, 0)]))
 
 def commits(put):
     def ask(ops, *deeds, folder=0): return bytes([len(deeds), len(ops) + folder * 133]) + bytes(ops) + b''.join(struct.pack('<BBHB', *d) for d in deeds)
@@ -408,7 +519,8 @@ def http(put):
 
 def quoted_in(path):
     """The string literals of a file in Blood."""
-    with open(os.path.join(ROOT, path)) as f: return [json.loads(x, strict=False) for x in re.findall(r'"(?:[^"\\\n]|\\.)*"', re.sub(r'\\[$0]', '', f.read()))]
+    with open(os.path.join(ROOT, path)) as f: text = re.sub(r'\\u\{(\w+)\}', lambda m: chr(int(m[1], 16)), re.sub(r'\\[$0]', '', f.read()))
+    return [json.loads(x, strict=False) for x in re.findall(r'"(?:[^"\\\n]|\\[^x])*"', text)]
 
 def mcp(put):
     version = {'io.modelcontextprotocol/protocolVersion': '2026-07-28'}
@@ -433,6 +545,20 @@ def edits(put):
     put('all', b'-- About this\n\n' + book.encode() + b''.join(one.values()))
     for k, b in enumerate(x for f in ['book', 'agent'] for x in quoted_in(f'pkg/notebook/{f}_tests.blood') if '\n' in x): put(f'b{k}', b.encode() + one['insert'])
 
+def notebook(put):
+    seen = set()
+    for f in sorted(os.listdir(os.path.join(ROOT, 'pkg/notebook'))):
+        if f.endswith('_tests.blood'): seen |= {x for x in quoted_in(f'pkg/notebook/{f}') if 8 < len(x) < 2000}
+    for k, x in enumerate(sorted(seen)):
+        put(f't{k}', x.encode())
+        # A chart's fields and settings alone belong to a cell too.
+        if '\n' not in x and '{' in x: put(f'c{k}', f'-- {x}\nselect 1;\n'.encode())
+    fields = 'x: "é", y: ["b", "c d"], color: "k", yFormat: "$,.2f", xFormat: "%b %Y", referenceLines: [{ y: 5, label: "ü" }, { x: "2024-01-01" }], sort: "-y", maxSeries: 3, stacked: false, legend: "bottom", yScale: "log", bins: 7'
+    for shape in ['bar', 'line', 'area', 'scatter', 'pie', 'donut', 'radial', 'radial-line', 'radial-area', 'histogram', 'heatmap', 'calendar-heatmap', 'correlation', 'waterfall', 'range', 'bullet', 'control', 'ecdf', 'box', 'violin', 'ridgeline', 'metric', 'pivot', 'table']:
+        put(shape, f'-- @n [Tïtle]\n-- {shape} {{ {fields} }}\nselect 1;\n\n/* @m\n{shape}: {{ {fields} }}\ntime: "d"\n*/\nselect * from n where a = ${{r}};\n'.encode())
+    for kind in ['text', 'number', 'slider', 'dropdown', 'multiselect', 'date', 'daterange', 'checkbox', 'toggle', 'select']:
+        put(f'i-{kind}', f'/* input\nname: r\ntype: {kind}\nlabel: "é"\ndefault: "2024-01-01"\nmin: 0\nmax: 10\nstep: 0.1\noptions:\n- a\n- "b: é"\n*/\n;\n\nselect ${{r}}, $r, {{{{r}}}};\n'.encode())
+
 def tokens(put, lay):
     all = quoted_in('pkg/oauth/oauth_tests.blood')
     keys = next(x for x in all if x.startswith('{"keys": [{'))
@@ -456,8 +582,11 @@ if __name__ == '__main__':
         with open(f'{into}.fixture/parts', 'w') as f: f.write('\n'.join(p for p, _ in parts))
     make = globals()[{'json': 'json_'}.get(target, target)]
     make(*[put, lay][:make.__code__.co_argcount])
-    if target.startswith('sql_'):
+    if target.startswith(('sql_', 'accents_')):
         with open(into + '.dict', 'w') as f: f.write(words())
+    if target == 'catalog':
+        with open(into + '.dict', 'w') as f: f.write('\n'.join(f'"{w}"' for w in ['9223372036854775807', '18446744073709551615', '-1', 'null', '[]', '{}', '\\"\\"', '1e999', 'file:///', 'http://store:9000/', 'gs://', 'abfss://', '../', '%', '\\\\ud83d', '\\xc3\\xa9', 'next-page-token',
+            'gcs.oauth2.token', 'gcs.oauth2.token-expires-at', 'adls.sas-token.x', 'adls.sas-token-expires-at-ms.x', 'client.refresh-credentials-endpoint', 's3.signer.uri', 's3.remote-signing-enabled', 'write.data.path', 'expires_on', 'expires_in']))
     if target == 'adbc':
         with open(into + '.dict', 'w') as f: f.write('"\\x0a~~next~~\\x0a"\n"HTTP/1.1 200 OK\\x0d\\x0a"\n"Transfer-Encoding: chunked"\n"Iceblood-Streams: 2"\n"\\xff\\xff\\xff\\xff"\n')
     print(f'{target}: {len(os.listdir(into))} seeds')
