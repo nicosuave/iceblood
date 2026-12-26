@@ -97,6 +97,7 @@ sql-compare/lists_apart.py 1 100
 nested/short_lists.py 1 150
 nested/struct_keys.py 1 200
 sql-compare/linear_sums.py 1 100
+sql-compare/early_unnest.py 1 100
 sql-compare/fewer_keys.py 1 100
 sql-compare/determined.py 2 150
 sql-compare/made_texts.py 1 200

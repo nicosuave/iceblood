@@ -1,0 +1,212 @@
+/// Groupings of rows that a constant list repeats, as `UNPIVOT` makes them: `SELECT name, sum(value) ... GROUP BY name` over
+/// `UNPIVOT .. ON a, b, c`, or `SELECT d, count(*) FROM t, unnest([7, 30]) d WHERE age < d GROUP BY d`. If the keys tell the elements
+/// apart, each group has rows of one element only. So the rows are aggregated as they are, with each element put in for its column,
+/// `sum(a), sum(b), sum(c)`, and the list is unnested over the groups.
+///
+/// This is eager aggregation (Yan and Larson, "Eager Aggregation and Lazy Aggregation", VLDB 1995) below an unnest instead of a join.
+/// As no two elements share a group, nothing is added up twice, and any aggregate that takes a `FILTER` will do. DuckDB 2.0.1
+/// repeats the rows.
+namespace engine
+
+/// How many aggregates there may be. With keys of the table's own, each is a state in every group.
+priv const MOST_SIDE_BY_SIDE: u64 = 64
+priv const MOST_IN_GROUPS: u64 = 32
+
+/// Whether the statement groups what an unnest gives. Asked before CTEs are inlined, when no plan is deep.
+priv fn has_unnested(s: Statement) -> bool {
+    unnests_below(s.plan) || s.params.any(|q: Param| -> bool { unnests_below(q.plan) }) || s.shared.any(|p: Plan| -> bool { unnests_below(p) })
+}
+
+priv fn unnests_below(p: Plan) -> bool {
+    if p is .Unnest { .. } { return true }
+    p.inputs().any(|i: Plan| -> bool { unnests_below(i) })
+}
+
+/// `p` with such groupings below the unnest.
+priv fn early_unnest(p: Plan, shapes: Vec<Vec<tabular.Part>>, mut columns: Vec<ColumnInfo>) -> Plan {
+    let below: Vec<Plan> = p.inputs()
+    if below.len() == 0 { return p.clone() }
+    let out: Plan = p.over([early_unnest(i, shapes, mut columns) for i in below])
+    let .Aggregate { input, agg } = out else { return out }
+    grouped_by_element(input, agg, shapes, mut columns) ?? out
+}
+
+priv fn grouped_by_element(input: Plan, agg: AggInfo, shapes: Vec<Vec<tabular.Part>>, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
+    if agg.aggs.any(|a: exec.Agg| -> bool { !takes_elements(a) }) { return .None }
+    // The keys, the aggregates and what has to hold, said by the columns of the unnest.
+    let mine: AggInfo = agg.clone()
+    let conditions: Vec<exec.Ex> = []
+    let at: Plan = input.clone()
+    loop {
+        let next: Plan = match at {
+            .Filter { input: i, all } => {
+                conditions = joined_lists(all, conditions)
+                i.clone()
+            }
+            .Project { input: i, items } => {
+                let from: Vec<u64> = [id for (id, _) in items]
+                let to: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+                mine.keys = [(id, e.replace(from, to)) for (id, e) in mine.keys]
+                mine.aggs = [exec.Agg { arg: [e.replace(from, to) for e in a.arg], filter: [e.replace(from, to) for e in a.filter], ..a.clone() } for a in mine.aggs]
+                conditions = [e.replace(from, to) for e in conditions]
+                i.clone()
+            }
+            .Unnest { .. } => break,
+            _ => return .None,
+        }
+        at = move next
+    }
+    let .Unnest { input: rows, lists, ids, place, keep } = at else { return .None }
+    if lists.len() != 1 || place || keep || lists[0].op != .Const { return .None }
+    let .Nested(k) = lists[0].typ else { return .None }
+    let which: u64 = ids[0]
+    let typ: exec.Type = columns[which].typ
+    let parts: Vec<tabular.Part> = shapes[k.to_u64()].clone()
+    if parts.len() < 2 || parts[0].form != .List || !joins_by(typ) { return .None }
+    let items: Vec<exec.Ex> = exec.list_items(parts, typ, lists[0])
+    let most: u64 = if mine.keys.all(|x: (u64, exec.Ex)| -> bool { x.1.touches([which]) }) { MOST_SIDE_BY_SIDE } else { MOST_IN_GROUPS }
+    if items.len() * std.num.max(agg.aggs.len(), 1) > most || items.any(|x: exec.Ex| -> bool { x.op == .Null }) { return .None }
+    let read: Vec<exec.Ex> = conditions.clone()
+    for (_, e) in mine.keys { read.push(e.clone()) }
+    for a in mine.aggs {
+        read.append_cloned(a.arg)
+        read.append_cloned(a.filter)
+        // These were computed only for rows that meet the conditions.
+        if conditions.len() > 0 && (a.arg.any(|e: exec.Ex| -> bool { can_fail(e) }) || a.filter.any(|e: exec.Ex| -> bool { can_fail(e) })) { return .None }
+    }
+    if read.any(|e: exec.Ex| -> bool { e.draws() }) { return .None }
+
+    let made: AggInfo = AggInfo { keys: [], aggs: [] }
+    let out: Vec<(u64, exec.Ex)> = []
+    let telling: Vec<exec.Ex> = []
+    for (id, e) in mine.keys {
+        if !e.touches([which]) {
+            if conditions.len() > 0 && can_fail(e) { return .None }
+            made.keys.push((id, e.clone()))
+            out.push((id, exec.Ex.col(id, columns[id].typ)))
+            continue
+        }
+        if !e.within([which]) || !joins_by(e.typ) { return .None }
+        telling.push(e.clone())
+        out.push((id, e.clone()))
+    }
+    // No two elements may come to one group.
+    if telling.len() == 0 { return .None }
+    let seen: Vec<Vec<exec.Ex>> = []
+    for x in items {
+        let key: Vec<exec.Ex> = []
+        for e in telling {
+            let v: exec.Ex = with_element(e, which, x)?
+            if !v.is_const() { return .None }
+            key.push(move v)
+        }
+        if seen.contains(key) { return .None }
+        seen.push(move key)
+    }
+
+    // By element, how many rows it has, and then what each aggregate gives.
+    let counts: Vec<exec.Ex> = []
+    let each: Vec<exec.Ex> = []
+    let values: Vec<Vec<exec.Ex>> = [[] for _ in mine.aggs]
+    for x in items {
+        let is_it: exec.Ex = exec.Ex.call2(.Eq, .Bool, exec.Ex.col(which, typ), x.clone())
+        let asked: Vec<exec.Ex> = []
+        for e in conditions { with_element(e, which, x)?.conjuncts(mut asked) }
+        if asked.any(|e: exec.Ex| -> bool { e.is_false() || e.op == .Null }) { continue }
+        asked = [e.clone() for e in asked if !e.is_true()]
+        each.push(exec.Ex.all(asked.clone()))
+        let rows_of: exec.Ex = beside_others(exec.Agg { id: 0, kind: .Count, arg: [], filter: asked.clone() }, .Int, mut made.aggs, mut columns)
+        counts.push(is_it.clone())
+        counts.push(move rows_of)
+        for i in 0..mine.aggs.len() {
+            let a: exec.Agg = mine.aggs[i].clone()
+            let t: exec.Type = columns[a.id].typ
+            let one = exec.Agg { arg: [], filter: asked.clone(), ..a.clone() }
+            let nothing: bool = false
+            for e in a.arg {
+                let v: exec.Ex = with_element(e, which, x)?
+                if v.op == .Null { nothing = true } else if v.typ != e.typ { return .None }
+                one.arg.push(move v)
+            }
+            for e in a.filter { with_element(e, which, x)?.conjuncts(mut one.filter) }
+            let v: exec.Ex = if nothing { if is_null_over_none(a.kind) { exec.Ex.null(t) } else { constant(t, 0) } } else { beside_others(one, t, mut made.aggs, mut columns) }
+            values[i].push(is_it.clone())
+            values[i].push(move v)
+        }
+    }
+    if counts.len() == 0 { return .None }
+    for i in 0..mine.aggs.len() {
+        let t: exec.Type = columns[mine.aggs[i].id].typ
+        values[i].push(exec.Ex.null(t))
+        out.push((mine.aggs[i].id, exec.Ex { op: .Case, typ: t, args: values[i].clone() }))
+    }
+    counts.push(exec.Ex.null(.Int))
+    let some: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), exec.Ex { op: .Case, typ: .Int, args: move counts })
+    let kept: Plan = if made.keys.len() > 0 { of_any_element(rows, each, columns) } else { rows.clone() }
+    let groups: Plan = Plan.Unnest { input: .Aggregate { input: move kept, agg: move made }, lists: lists.clone(), ids: ids.clone(), place: false, keep: false }
+    .Some(.Project { input: .Filter { input: move groups, all: [move some] }, items: move out })
+}
+
+/// Whether `a` gives the same with a `FILTER` as over the rows that pass it.
+priv fn takes_elements(a: exec.Agg) -> bool {
+    !a.distinct && a.arg.len() < 2 && (a.kind is .Count | .Sum | .Min | .Max | .Avg | .StddevSamp | .VarSamp | .StddevPop | .VarPop | .BitAnd | .BitOr | .BitXor | .CloseSum | .CloseAvg | .AboutDistinct)
+}
+
+/// `e` where the column `which` is `x`.
+priv fn with_element(e: exec.Ex, which: u64, x: exec.Ex) -> Option<exec.Ex> { (try refold(e.replace([which], [x.clone()]))).ok() }
+
+/// The column of `a`, of type `t`, which `all` has or gets.
+priv fn beside_others(a: exec.Agg, t: exec.Type, mut all: Vec<exec.Agg>, mut columns: Vec<ColumnInfo>) -> exec.Ex {
+    let one: exec.Agg = a.clone()
+    // `count(x)` is the number of rows that have one, and nulls add nothing to the others.
+    if one.arg.len() == 0 && one.filter.len() == 1 && value_asked(one.filter[0]) is .Some(x) {
+        one.arg = [x]
+        one.filter = []
+    }
+    if one.arg.len() == 1 { one.filter = [e.clone() for e in one.filter if value_asked(e) != .Some(one.arg[0].clone())] }
+    for b in all { if b.kind == one.kind && b.arg == one.arg && b.filter == one.filter { return exec.Ex.col(b.id, t) } }
+    columns.push(ColumnInfo { name: "", typ: t })
+    one.id = columns.len() - 1
+    all.push(move one)
+    exec.Ex.col(columns.len() - 1, t)
+}
+
+/// `x`, if `e` is `x IS NOT NULL`.
+priv fn value_asked(e: exec.Ex) -> Option<exec.Ex> { if e.op == .Not && e.args[0].op == .IsNull { .Some(e.args[0].args[0].clone()) } else { .None } }
+
+/// The rows of `p` for which one of `each` holds. The others would only make groups that are dropped.
+priv fn of_any_element(p: Plan, each: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan {
+    if p is .Project { input, items } {
+        let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([x.0 for x in items], [x.1.clone() for x in items])
+        return .Project { input: of_any_element(input, [e.replace(from, to) for e in each], columns), items: items.clone() }
+    }
+    let some: Vec<exec.Ex> = []
+    for e in each {
+        let mine: Vec<exec.Ex> = []
+        e.conjuncts(mut mine)
+        let plain: exec.Ex = exec.Ex.all([column_asked(x) for x in mine])
+        if plain.is_true() || can_fail(plain) { return p.clone() }
+        if !some.contains(plain) { some.push(move plain) }
+    }
+    let any: exec.Ex = exec.Ex.truth(false)
+    for e in some { any = either(move any, e.clone()) }
+    rewrite(p, [move any], columns)
+}
+
+/// `e`, or for `x::DOUBLE + 1 IS NOT NULL` that `x` isn't null: columns that share `x` ask for it once then, and files without
+/// nulls answer it.
+priv fn column_asked(e: exec.Ex) -> exec.Ex {
+    let .Some(x) = value_asked(e) else { return e.clone() }
+    loop {
+        let read: Vec<exec.Ex> = [a.clone() for a in x.args if !a.is_const()]
+        if !(x.op is .Cast | .Add | .Sub | .Mul | .Neg | .Call(.Maths(.Within))) || read.len() != 1 { return not_null(x) }
+        x = read[0].clone()
+    }
+}
+
+priv fn joined_lists(a: Vec<exec.Ex>, b: Vec<exec.Ex>) -> Vec<exec.Ex> {
+    let out: Vec<exec.Ex> = a.clone()
+    out.append_cloned(b)
+    out
+}
