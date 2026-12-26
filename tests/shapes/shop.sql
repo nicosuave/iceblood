@@ -89,3 +89,7 @@ cart left behind: select count(*) from {s} a where a.event = 'add_to_cart' and n
 outliers by category: select count(*) from (select price, avg(price) over (partition by category) a, stddev(price) over (partition by category) d from {s}) where price > a + 2 * d
 hour of day by weekday: select dayname(ts) d, hour(ts) h, count(*), count(distinct session_id) from {s} group by 1, 2
 median of session revenue: select channel, median(r) from (select session_id, min(channel) channel, sum(price * quantity) r from {s} where event = 'purchase' group by 1) group by 1
+running revenue by a self join: select a.d, sum(b.price) from (select distinct ts::date d from {s}) a join {s} b on b.ts::date <= a.d group by 1
+revenue of the last 7 days by a self join: select a.d, count(*), sum(b.price) from (select distinct ts::date d from {s}) a join {s} b on b.ts::date between a.d - 6 and a.d group by 1
+running count by a subquery: select d, (select count(*) from {s} where ts::date <= d) from (select distinct ts::date d from {s})
+customers of the last 30 days: select a.d, count(distinct b.customer_id) from (select distinct ts::date d from {s}) a join {s} b on b.ts::date between a.d - 29 and a.d group by 1

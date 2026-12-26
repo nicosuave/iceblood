@@ -1,0 +1,160 @@
+/// Aggregates over a join by ranges that only read one of its tables, as in running and rolling totals:
+/// `SELECT d.day, sum(s.price) FROM days d JOIN sales s ON s.ts::DATE BETWEEN d.day - 6 AND d.day GROUP BY d.day`. All rows with the same
+/// `ts::DATE` join the same days. So the table is first grouped by what the conditions read of it, one row for each date, and the join and the
+/// aggregation put these together. For `count(DISTINCT s.customer)` it is one row for each date and customer.
+///
+/// This is eager aggregation (Yan and Larson, "Eager Aggregation and Lazy Aggregation", VLDB 1995), as in [[group_early]]. A join by a key
+/// is cheap without it, but one by ranges makes many pairs of each row. DuckDB 2.0.1 joins every row.
+namespace engine
+
+/// How many times fewer groups than rows there must be by what is known of the columns.
+priv const FEWER_ENDS: f64 = 8.0
+/// How many rows of the other side a row must find by the estimate if only the texts among the columns may have too many values, and what part of
+/// that side each range is taken to leave. Even if each row gets a group of its own, making those takes little beside the join then.
+priv const MANY_PAIRS: f64 = 16.0
+priv const RANGE_SHARE: f64 = 3.0
+
+/// `reg` under the aggregates `agg` with a table that it joins by ranges grouped first, and the aggregates that make up for it.
+priv fn grouped_by_ends(mut r: Runner, reg: Region, agg: AggInfo) -> Option<(Region, AggInfo)> {
+    if reg.made.len() > 0 || reg.spelled.len() > 0 || agg.grouping.len() > 0 { return .None }
+    for a in agg.aggs { if !(a.kind is .Count | .Sum | .Min | .Max) || a.arg.len() > 1 || a.filter.len() + a.arg.len() == 0 && a.kind != .Count { return .None } }
+    if reg.parts.len() > 1 {
+        // `count(*)` reads none of them: the largest first.
+        let sizes: Vec<(f64, u64)> = []
+        for i in 0..reg.parts.len() {
+            let (n, _) = estimate(mut r, reg.parts[i])
+            sizes.push((n, i))
+        }
+        sizes.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+        for (_, i) in sizes { if ends_first(mut r, reg, agg, i, false) is .Some((x, y)) { return .Some((x.clone(), y.clone())) } }
+    }
+    for i in 0..reg.hung.len() {
+        let j: JoinInfo = reg.hung[i].join.clone()
+        if j.kind != .Left || j.stands() || j.single || j.null_aware { continue }
+        if ends_first(mut r, reg, agg, i, true) is .Some((x, y)) { return .Some((x.clone(), y.clone())) }
+    }
+    .None
+}
+
+/// [[grouped_by_ends]] for part `i`, or for the one that is hung there.
+priv fn ends_first(mut r: Runner, reg: Region, agg: AggInfo, i: u64, hung: bool) -> Option<(Region, AggInfo)> {
+    let below: Plan = if hung { reg.hung[i].plan.clone() } else { reg.parts[i].clone() }
+    if !(below is .Scan { .. } | .Filter { .. } | .Project { .. }) { return .None }
+    let mine: Vec<u64> = below.outputs()
+    // Every aggregate reads this table or only counts, so there is one table at most.
+    for a in agg.aggs { for e in joined_lists(a.arg, a.filter) {
+        if !e.within(mine) || e.column_list().len() == 0 || can_fail(e) || e.draws() { return .None }
+        if hung && a.filter.len() > 0 || hung && !plain_value(e) { return .None }
+        // A sum of these can overflow, and here it would add up rows that the join leaves out.
+        if a.kind == .Sum && e.typ is .Decimal { precision, .. } { if precision > 18 { return .None } }
+    } }
+    let on: Vec<exec.Ex> = if hung { reg.hung[i].join.on.clone() } else { [e.clone() for e in reg.all if e.touches(mine)] }
+    if !on.any(|e: exec.Ex| -> bool { e.op is .Less | .LessEq && e.touches(mine) && !e.within(mine) }) { return .None }
+    for k in 0..reg.hung.len() { if !(hung && k == i) && reg.hung[k].join.on.any(|e: exec.Ex| -> bool { e.touches(mine) }) { return .None } }
+    if hung && (reg.all.any(|e: exec.Ex| -> bool { e.touches(mine) }) || agg.keys.any(|k: (u64, exec.Ex)| -> bool { k.1.touches(mine) })) { return .None }
+
+    // What the conditions and the keys read of it.
+    let ends: Vec<exec.Ex> = []
+    for e in on { ends_within(e, mine, mut ends) }
+    for (_, e) in agg.keys { ends_within(e, mine, mut ends) }
+    // Rows that differ in what is counted once stay apart. That is one expression, as each more multiplies the groups.
+    let apart: u64 = ends.len()
+    let once: Vec<exec.Ex> = []
+    for a in agg.aggs { if a.distinct { for e in a.arg { if !once.contains(e) { once.push(e.clone()) } } } }
+    if once.len() > 1 { return .None }
+    for a in agg.aggs { if a.distinct { for e in joined_lists(a.arg, a.filter) { if !ends.contains(e) { ends.push(e.clone()) } } } }
+    if ends.any(|e: exec.Ex| -> bool { can_fail(e) || e.draws() || !joins_by(e.typ) }) { return .None }
+    let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (rows, _) = estimate(mut r, below)
+    // How many texts there are is a guess in plain Parquet, so `sure` is without them.
+    let (groups, sure): (f64, f64) = (1.0, 1.0)
+    let guessed: bool = false
+    // Those cost no more than they save: each pair without them is looked up in a set, even if no two rows are equal.
+    for e in ends[..apart] {
+        let n: Option<f64> = most_values(r, e)
+        groups = groups * (n ?? rows)
+        if n is .Some(k) && !e.typ.is_bytes() { sure = sure * k } else { guessed = true }
+    }
+    let few: bool = rows >= groups * FEWER_ENDS
+    if !few && guessed && rows >= sure * FEWER_ENDS {
+        let pairs: f64 = 1.0
+        for k in 0..reg.parts.len() { if hung || k != i {
+            let (n, _) = estimate(mut r, reg.parts[k])
+            pairs = pairs * n
+        } }
+        let each: Vec<exec.Ex> = []
+        for e in on { e.conjuncts(mut each) }
+        for e in each { if !e.within(mine) { pairs = if e.op is .Less | .LessEq | .NotEq { pairs / RANGE_SHARE } else { 0.0 } } }
+        few = pairs >= MANY_PAIRS
+    }
+    r.known = move known
+    if !few { return .None }
+
+    let ids: Vec<u64> = []
+    for e in ends { ids.push(new_id(mut r, e.typ)) }
+    let (first, last): (Vec<exec.Agg>, Vec<exec.Agg>) = ([], [])
+    for a in agg.aggs {
+        if a.distinct {
+            last.push(exec.Agg { arg: [regroup(e, ends, ids) for e in a.arg], filter: [regroup(e, ends, ids) for e in a.filter], ..a.clone() })
+            continue
+        }
+        let t: exec.Type = r.columns[a.id].typ
+        let id: u64 = new_id(mut r, t)
+        first.push(exec.Agg { id: id, kind: a.kind, arg: a.arg.clone(), filter: a.filter.clone() })
+        let part: exec.Ex = exec.Ex.col(id, t)
+        // A row without a match counts as one where all rows are counted.
+        if a.kind == .Count && hung { part = exec.Ex.call2(.Coalesce, t, move part, exec.Ex.int(if a.arg.len() == 0 { 1 } else { 0 })) }
+        last.push(exec.Agg { kind: if a.kind == .Count { .Sum } else { a.kind }, arg: [move part], filter: [], ..a.clone() })
+    }
+    let out: Region = reg.clone()
+    out.ids = [id for id in reg.ids if !mine.contains(id)]
+    out.ids.append_copy(ids)
+    for a in first { out.ids.push(a.id) }
+    let grouped: Plan = Plan.Aggregate { input: move below, agg: AggInfo { keys: [(ids[k], ends[k].clone()) for k in 0..ends.len()], aggs: move first } }
+    if hung {
+        out.hung[i].plan = move grouped
+        out.hung[i].join.on = [regroup(e, ends, ids) for e in on]
+    } else {
+        out.parts[i] = move grouped
+        out.all = [regroup(e, ends, ids) for e in reg.all]
+    }
+    .Some((move out, AggInfo { keys: [(id, regroup(e, ends, ids)) for (id, e) in agg.keys], aggs: move last }))
+}
+
+/// Notes the largest parts of `e` that read `ids` and nothing else.
+priv fn ends_within(e: exec.Ex, ids: Vec<u64>, mut out: Vec<exec.Ex>) {
+    if !e.touches(ids) { return }
+    if e.within(ids) && !(e.op is .And | .Or) {
+        if !out.contains(e) { out.push(e.clone()) }
+        return
+    }
+    for a in e.args { ends_within(a, ids, mut out) }
+}
+
+/// The most values that `e` can have by the bounds of the column it is computed from, or by how many that has.
+priv fn most_values(r: Runner, e: exec.Ex) -> Option<f64> {
+    let read: Vec<u64> = e.column_list()
+    if read.len() != 1 { return .None }
+    let c: tabular.ColumnStats = r.known.lookup(read[0])?
+    let some: Option<f64> = if c.assumed { .None } else { .Some(std.num.max(c.distinct, 1.0)) }
+    if e.typ.is_bytes() || !c.bounded || c.reals { return some }
+    let typ: exec.Type = r.columns[read[0]].typ
+    if direction(e, read[0], typ, c.lo, c.hi) is .None { return some }
+    let .Ok(x) = try refold(e.replace(read, [constant(typ, c.lo)])) else { return some }
+    let .Ok(y) = try refold(e.replace(read, [constant(typ, c.hi)])) else { return some }
+    if x.op != .Const || y.op != .Const || x.s.len() > 0 || y.s.len() > 0 { return some }
+    let unit: f64 = match e.op {
+        .Call(.TruncYear) => 365.0,
+        .Call(.TruncQuarter) => 90.0,
+        .Call(.TruncMonth) => 28.0,
+        .Call(.TruncWeek) => 7.0,
+        // The start of an hour or a minute.
+        .Call(.Moment(_)) if e.typ is .Timestamp | .TimestampTz => if x.v % HOUR_MICROS == 0 && y.v % HOUR_MICROS == 0 { HOUR_MICROS.to_f64() } else if x.v % MINUTE_MICROS == 0 && y.v % MINUTE_MICROS == 0 { MINUTE_MICROS.to_f64() } else { 1.0 },
+        _ => 1.0,
+    }
+    // And one for null.
+    let wide: f64 = std.num.max(y.v.to_f64() - x.v.to_f64(), x.v.to_f64() - y.v.to_f64()) / unit + 2.0
+    .Some(if some is .Some(n) { std.num.min(n, wide) } else { wide })
+}
+priv const HOUR_MICROS: i64 = 3_600_000_000
+priv const MINUTE_MICROS: i64 = 60_000_000
