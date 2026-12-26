@@ -73,6 +73,10 @@ def words_of(sql):
     return set(re.findall(r"\w+", sql.lower()))
 
 
+# A query that ends with LIMIT, and what is before it.
+LIMITED = re.compile(r"\s*((?:select|from)\b.*?)\s+limit\s+\d+(?:\s+offset\s+\d+)?\s*;?\s*$", re.I | re.S)
+
+
 class Skipped(Exception):
     """The rest of the file isn't run."""
 
@@ -327,6 +331,8 @@ class FileRun:
         if how == "wrong" and " for the label " in why and re.search(r"\blimit\b", sql, re.I) and not re.search(r"\border\s+by\b", sql, re.I):
             # Any rows are right, not only those of the query before.
             how = "order"
+        elif how == "wrong" and self.are_some(sql, connection, rows, len(record.expected)):
+            how = "order"
         if how in ("yes", "near"):
             self.note(record, "passed", sql, "near" if how == "near" else "")
             self.mends(sql)
@@ -337,6 +343,16 @@ class FileRun:
             got = "\n".join("\t".join(row) for row in rows[:20])
             self.failed(record, how, sql, f"{why}\ngot:\n{got}")
         return None
+
+    def are_some(self, sql, connection, rows, expected):
+        """Whether `rows` are what a query with LIMIT and no order may give: as many of the rows without the LIMIT as it says."""
+        whole = LIMITED.match(sql)
+        if not whole or re.search(r"\b(order\s+by|limit|sample)\b", whole[1], re.I) or len(rows) != expected:
+            return False
+        answer, error = self.ask(None, whole[1], connection)
+        if error or answer is None:
+            return False
+        return not collections.Counter(map(tuple, rows)) - collections.Counter(map(tuple, compare.shown(*answer, None)))
 
     def require(self, record):
         name, *rest = [w.lower() for w in record.words]

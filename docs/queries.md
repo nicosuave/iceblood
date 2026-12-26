@@ -418,7 +418,7 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 
 Without `ORDER BY`, the order in which rows are returned is undefined and changes between runs, since files are scanned in parallel. Tables of up to 100,000 rows are an exception where a query only selects, filters or unnests their rows, or aggregates them: they are returned in table order, and `list`, `string_agg`, `first`, `last` and `any_value` without an `ORDER BY` go by it. Which rows are returned doesn't change where a query reads one table or one list of files, possibly through filters and expressions:
 
-- `LIMIT` and `OFFSET` count rows in table order, so `LIMIT 10` always selects the same rows of a snapshot.
+- `LIMIT` and `OFFSET` count rows in table order, so `LIMIT 10` always selects the same rows of a snapshot. Rows that `UPDATE`, `MERGE` or an upsert changes are written to new files, which moves them to the end, while DuckDB keeps their place.
 - Window functions without an `ORDER BY`, such as `row_number() OVER ()`, `lag` and `ROWS` frames, [go through the rows in table order](#window-functions).
 
 Table order is that of `rowid`: data files by sequence number and then path, and rows by position in the file. For Parquet, CSV, JSON, Avro and ORC files it is the order of the list or of the sorted glob, and rows by position. An `INSERT` without `ORDER BY` whose source is scanned in parallel doesn't write rows in the order of that source, and compaction can change the order. With joins, groupings, `UNION` and `DISTINCT` below them, `LIMIT` and windows without an order take rows in any order. This differs from DuckDB, where `preserve_insertion_order` also determines the order of the output and covers more operators.
