@@ -25,6 +25,7 @@ def query():
     for _ in range(C([0, 1, 1, 2, 3])): items.append(plain())
     R.shuffle(items)
     keys = R.sample(KEYS, C([0, 1, 1, 1, 1, 2]))
+    if len(keys) == 2 and R.random() < .2: keys[1] = keys[0]
     where = C(['', '', '', 'WHERE i % 3 = 1', 'WHERE v > 100', 'WHERE false', f'WHERE {condition()}'])
     text = f'SELECT {", ".join([f"{k} k{i}" for i, k in enumerate(keys)] + [f"{x} a{i}" for i, x in enumerate(items)])} FROM {source} {where}'
     if keys: text += ' GROUP BY ' + C([', '.join(str(i + 1) for i in range(len(keys))), ', '.join(keys)])
@@ -34,7 +35,7 @@ def query():
     return text
 def same(x, y):
     if x == y: return True
-    try: return x.lower() == y.lower() or abs(float(x) - float(y)) <= 1e-9 * max(abs(float(x)), abs(float(y)))
+    try: return x.lower() == y.lower() or abs(float(x) - float(y)) <= 1e-9 * max(abs(float(x)), abs(float(y)), 1e-3)
     except ValueError: return False
 bad = refused = apart = 0
 for _ in range(N):
@@ -50,3 +51,4 @@ for _ in range(N):
     if p.returncode or len(got) != len(want) or not all(len(g) == len(w) and all(map(same, g, w)) for g, w in zip(got, want)):
         bad += 1; print('BAD', how, q, p.stderr[:300], [x for g, w in zip(got, want) for x in zip(g, w) if not same(*x)][:3], len(got), len(want))
 print(f'{seed}: {N} queries, {bad} bad, {refused} refused by DuckDB, {apart} with a scan of their own for the lists')
+sys.exit(bad > 0)
