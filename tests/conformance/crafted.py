@@ -249,6 +249,20 @@ def keyed():
             rows_or_refused(n, f"equality deletes on {typ}{', denied by the summary' if lie else ''}", 't', ['true', 'k < 6', 'd = 3', 'd is null'], 'k, d', 'rows' if gone else 'refused')
 
 
+def void_keys():
+    """An equality delete of a spec whose fields are all void, as DROP PARTITION FIELD leaves them in version 1, is about every partition."""
+    n = 'void_keys'; make(n, 'create table t (k int, d int) partitioned by (d)', 'insert into t select i, i % 2 from range(10) r(i)')
+    metadata(n, lambda m: (m['partition-specs'].append({'spec-id': 1, 'fields': [{'source-id': 2, 'field-id': 1000, 'name': 'd', 'transform': 'void'}]}), m.update({'default-spec-id': 1})))
+    make(n, 'insert into t values (20, 0), (21, 1)', 'delete from t where k = 20'); size = {}
+    for p in glob.glob(f'{W}/{n}/t/**/*.parquet', recursive=True):
+        if 'file_path' in pq.read_schema(p).names: pq.write_table(pa.table([pa.array([1], pa.int32())], schema=pa.schema([pa.field('d', pa.int32(), True, {b'PARQUET:field_id': b'2'})])), p); size[p] = os.path.getsize(p)
+    def change(x):
+        f = x['data_file']
+        if f['file_path'] in size: f.update(dict.fromkeys(('lower_bounds', 'upper_bounds', 'value_counts', 'null_value_counts', 'nan_value_counts', 'column_sizes', 'referenced_data_file') & f.keys()), content=2, equality_ids=[2], record_count=1, file_size_in_bytes=size[f['file_path']], split_offsets=None)
+    manifests(n, change); D.execute('create or replace table t as select * from (values (0, 0), (2, 0), (4, 0), (6, 0), (8, 0), (20, 0)) v(k, d)')
+    same(n, 'equality deletes of a spec of void fields', 't', ['true', 'd = 1', 'k > 5'], 'k, d'); make(n, "call convert_equality_deletes(table => 't')"); same(n, 'the same as deletes by position', 't', ['true', 'd = 1', 'k > 5'], 'k, d')
+
+
 def missing():
     """Ids that name nothing, each of which would leave a reader guessing."""
     n = 'missing'; make(n, 'create table t (k int, g int) partitioned by (g)', 'alter table t write ordered by k', "insert into t values (1, 1), (2, 2)"); D.execute('create or replace table t as select * from (values (1, 1), (2, 2)) v(k, g)')
@@ -355,7 +369,7 @@ def forbidden():
         total['right' if state() == was else 'WRONG'] += 1
         if state() != was: print(f'WRONG version {v}: a refused change left something in the metadata')
 
-for f in (forbidden, promoted, unknown, with_rows, projected, sorted_otherwise, claims, summaries, keyed, missing, least, places, around):
+for f in (forbidden, promoted, unknown, with_rows, projected, sorted_otherwise, claims, summaries, keyed, void_keys, missing, least, places, around):
     if sys.argv[2:] and f.__name__ not in sys.argv[2:]: continue
     try: f()
     except (ValueError, Crash) as e: total['WRONG'] += 1; print('WRONG', f.__name__, 'stopped:', str(e)[:500])
