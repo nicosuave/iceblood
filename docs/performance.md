@@ -297,6 +297,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
 | `extracts` | Values are extracted from JSON columns below joins, not above them |
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
+| `few-units` | Row groups of local files are cut into pieces of at least 65,536 rows where filters leave fewer row groups in all files than there are workers |
 | `fewer-keys` | Group keys computed from other keys, or fixed by a filter, are computed after grouping, and texts made from columns with few values after a grouping by these |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones. Quantiles by group are computed from a count per value where file metadata shows a narrow range |
