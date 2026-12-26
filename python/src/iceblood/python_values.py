@@ -1,5 +1,7 @@
-"""Dates and times that Python's classes can't hold, as DuckDB's client gives them: `infinity` is the last value of the class, `-infinity`
-its first, and the others are text."""
+"""Python values of Arrow arrays, where pyarrow's aren't those of DuckDB's client.
+
+Structs without names are tuples. Of dates and times that Python's classes can't hold, `infinity` is the last value of the class,
+`-infinity` its first, and the others are text."""
 
 import datetime
 
@@ -43,11 +45,22 @@ def _timestamp(scalar):
     return f"{_date_text(day)} {_time_text(rest, unit)}" + ("+00" if zone else "")
 
 
+def _is_tuple(kind):
+    """Whether a struct has fields without names, as `ROW(1, 'a')` makes them."""
+    return pa.types.is_struct(kind) and kind.num_fields > 0 and all(kind.field(i).name == "" for i in range(kind.num_fields))
+
+
+def _has_tuples(kind):
+    return _is_tuple(kind) or any(_has_tuples(kind.field(i).type) for i in range(kind.num_fields))
+
+
 def _value(scalar):
     """The Python value of one Arrow scalar."""
     if not scalar.is_valid:
         return None
     kind = scalar.type
+    if _is_tuple(kind):
+        return tuple(_value(scalar[i]) for i in range(kind.num_fields))
     if pa.types.is_struct(kind):
         return {kind.field(i).name: _value(scalar[i]) for i in range(kind.num_fields)}
     if pa.types.is_map(kind):
@@ -69,8 +82,8 @@ def _value(scalar):
 
 def values_of(array):
     """The Python values of an Arrow array."""
-    # pyarrow makes midnight of 24:00:00.
-    if pa.types.is_time64(array.type) and (pc.max(array.cast(pa.int64())).as_py() or 0) >= DAY * PER_SECOND[array.type.unit]:
+    # pyarrow makes a dict of a struct without names, with its last value alone, and midnight of 24:00:00.
+    if _has_tuples(array.type) or pa.types.is_time64(array.type) and (pc.max(array.cast(pa.int64())).as_py() or 0) >= DAY * PER_SECOND[array.type.unit]:
         return [_value(v) for v in array]
     try:
         return array.to_pylist()

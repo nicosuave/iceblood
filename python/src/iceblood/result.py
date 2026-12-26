@@ -7,7 +7,7 @@ import pyarrow as pa
 
 from .display import table_text
 from .errors import InterfaceError
-from .moments import values_of
+from .python_values import values_of
 
 SHOWN_ROWS = 20
 
