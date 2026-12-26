@@ -262,7 +262,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | Flag | Default | Description |
 |---|---|---|
 | `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at four workers per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
-| `--cache-memory MB` | 25% of RAM or of `--memory`, whichever is less | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory` |
+| `--cache-memory MB` | 25% of RAM or of `--memory`, whichever is less | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory`. `0` keeps no data between statements |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
 | `--memory MB` | `80% RAM` | Memory limit of the process, cache included. On macOS, large joins can be [up to 17% slower](#memory) below 4000 |
@@ -346,6 +346,8 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: a quarter of system RAM or of `--memory`, whichever is less), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
 
 A statement that reads more than four times what the cache holds fills at most an eighth of it. Each range would be evicted before the next run gets to it, so keeping them all costs memory and copies without a single hit.
+
+With `--cache-memory 0`, a statement still holds what it reads ahead over object storage, such as small tables of a join and columns of later scans, and pages that it decompressed twice, in up to a tenth of `--memory` and at most 1 GiB. That memory is emptied when the statement ends, so the next one downloads its data again.
 
 Decoded footers of local Parquet files are kept as well, so later queries neither read nor parse them again. They take up to about 1/32 of `--memory`, within 128 to 512 MB, and one footer at most half of that: with 16 GB, a file of 16 columns and 32,000 row groups. This is separate from the data cache and also on with `--cache-memory 0`. An entry holds for one version of a file, told by size, modification and change time, device and inode.
 
