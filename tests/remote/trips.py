@@ -143,6 +143,13 @@ LOG.clear(); temp=(make+both).format('temp'); run_all(temp); made=len(waves())
 LOG.clear(); a=run_all(temp+ask_views); check('views: answer',a,total(4000)); check('views: waits',len(waves())-made,1)
 # The same kept in the folder: each depth is first looked for as tables, then as views in two waits, and the files come last.
 run_all((make+both).format(''),R+'wh'); LOG.clear(); a=run_all(ask_views); check('kept views: answer',a,total(4000)); check('kept views: waits',len(waves()),7)
+# Tables named by their metadata files, which making the views reads. The query then has a manifest list, with the listing of a small table's data
+# directory beside it, and manifests, with the footers beside them. With many files the footers come after, and where nothing may be listed too.
+def named(n): return f"create temp view n_{n} as select * from iceberg_scan('s3://wh/{n}/metadata/v1.metadata.json');"
+for n,rows,waits,DELAY in ('one',1000,2,.15),('few',5000,2,.15),('many',60000,3,.5):
+    a,w,p=run(named(n)+Q.format('n_'+n)); check(f'{n} by its metadata file: answer',a[-1:],total(rows)); check(f'{n} by its metadata file: waits before data',w,waits); check(f'{n} by its metadata file: nothing read twice',[x for x in set(p) if '/data/' not in x and 'v1.metadata' not in x and p.count(x)>1],[])
+DELAY=.15; a,w,_=run(named('one')+named('few')+"select (select count(b) from n_one where b<>'q'),(select count(b) from n_few where b<>'q')"); check('two by their metadata files: answer',a[-1:],['1000,5000']); check('two by their metadata files: waits before data',w,3)
+LISTS=False; a,w,_=run(named('few')+Q.format('n_few')); check('by its metadata file without listing: answer',a[-1:],total(5000)); check('by its metadata file without listing: waits before data',w,3); LISTS=True
 # Speculative execution: with cached metadata, validation runs concurrently with the scan.
 def ask(port,sql):
     LOG.clear(); b=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{port}/v1/query',data=sql.encode()).read()
@@ -164,6 +171,9 @@ try:
     for n in 'v1.metadata.json','v2.metadata.json','version-hint.text': os.remove(m+n)
     a,_=ask(port,q); check('no hint: answer',a,['1999002,2002']); a,w=ask(port,q); check('no hint, again: answer',a,['1999002,2002']); check('no hint, again: waits',len(w),1)
     t.append(more); a,_=ask(port,q); check('no hint, a new version: answer',a,['1999003,2003'])
+    # A metadata file named by the query, and another one written over it.
+    t=table('exact',1); n=R+'wh/exact/metadata/v1.metadata.json'; q=Q.format("iceberg_scan('s3://wh/exact/metadata/v1.metadata.json')"); ask(port,q); a,w=ask(port,q); check('named again: answer',a,total(1000)); check('named again: waits',len(w),1)
+    t.append(more); shutil.copy(R+t.metadata_location[5:],n); a,_=ask(port,q); check('a named file written over: answer',a,['499501,1001'])
     # Cached metadata, uncached data: validation and the data read share one round trip.
     LISTS=False; t=table('wide',1,600000); ask(port,'select count(b),1 from wide'); a,w=ask(port,'select sum(length(b)),1 from wide'); check('opened, not read: answer',a,[f'{sum(len(f"x{i}") for i in range(600000))},1']); check('opened, not read: waits',len(w),1); LISTS=True
     # Parquet file overwritten in place.
