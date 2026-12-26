@@ -1,0 +1,100 @@
+/// Fetching the columns below a grouping while the other side of its join runs. In `a LEFT JOIN (SELECT k, sum(v) FROM facts GROUP BY k)`
+/// the grouping waits for the keys of `a`, which filter its scan. Where `a` has rows enough for its keys to be in every page, the wait is a
+/// round trip that spares no bytes.
+namespace engine
+
+/// A row on the other side for this many below the grouping leaves a key for each page of 20,000 rows and more, even if every row has a key
+/// of its own.
+priv const ROWS_A_KEY: f64 = 1000.0
+
+/// The bytes of a text's bound that count, after those that all bounds share.
+priv const TEXT_DIGITS: u64 = 6
+
+/// Has the scan of inputs `next` fetch what groupings and left joined tables among the other inputs read, once it has no reads of its own
+/// left, unless keys may spare them some.
+priv fn note_grouped(mut r: Runner, w: Work, next: u64, pool: objstore.Pool) needs { std.tasks.Tasks, objstore.Host } {
+    if !r.opt.takes(.Ahead) || w.inputs.len() > 63 { return }
+    let fewest: f64 = std.f64.MAX
+    for x in w.inputs { if x.join is .None && !x.gone { fewest = std.num.min(fewest, x.rows) } }
+    for i in 0..w.inputs.len() {
+        let x: Input = w.inputs[i].clone()
+        if (next >> i) & 1 == 1 || x.table is .Some(_) || x.gone || (x.join is .None && scans(x.plan)) { continue }
+        let .Some((p, keys)) = scan_below(x.plan, [id for id in x.ids if is_compared(w, id)]) else { continue }
+        let .Scan { table, .. } = p else { continue }
+        if r.stats[table].partly || !keys.all(|f: u64| -> bool { f != PLACE && leaves_whole(r.stats[table].files, r.tables[table].table.fields[f]) }) { continue }
+        let rows: f64 = estimate(mut r, p).0
+        // With few rows left by filters, the scan can do without most pages of the other columns.
+        if fewest * ROWS_A_KEY < rows || rows * FEW_KEPT < rows_in_reach(r, table) { continue }
+        let .Scan(d) = lower_scan(r, p, w.keys).source else { continue }
+        if coming_from(r, d) is .Some(all) { r.waiting.append_cloned(all) }
+    }
+}
+
+/// How many rows the files of `table` have that some scan can want: filters on partitions and bounds rule out the rest for nothing.
+priv fn rows_in_reach(r: Runner, table: u64) -> f64 {
+    let n: f64 = 0.0
+    for e in r.stats[table].files { if e.content == .Data && !e.unwanted { n += e.rows.to_f64() } }
+    n
+}
+
+/// Whether a join of `w` compares column `id` with one of another input.
+priv fn is_compared(w: Work, id: u64) -> bool {
+    class_of(w, id) is .Some(_) || w.others.any(|x: (exec.Ex, u64)| -> bool { x.0.touches([id]) }) || w.inputs.any(|x: Input| -> bool {
+        if x.join is .Some(j) { j.on.any(|e: exec.Ex| -> bool { e.touches([id]) }) } else { false }
+    })
+}
+
+/// The scan that `p` groups or projects, and which of its fields the columns `ids` are made of. None if it reads anything else.
+priv fn scan_below(p: Plan, ids: Vec<u64>) -> Option<(Plan, Vec<u64>)> {
+    match p {
+        .Scan { ids: mine, fields, .. } => .Some((p.clone(), [fields[k] for k in 0..mine.len() if ids.contains(mine[k])])),
+        .Filter { input, .. } => scan_below(input, ids),
+        .Project { input, items } => scan_below(input, columns_under(items, ids)),
+        // Keys don't filter by what a grouping computes.
+        .Aggregate { input, agg } => if agg.sets.len() > 0 { .None } else { scan_below(input, columns_under(agg.keys, ids)) },
+        _ => .None,
+    }
+}
+
+/// The columns that `items` make those in `ids` of.
+priv fn columns_under(items: Vec<(u64, exec.Ex)>, ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for (id, e) in items { if ids.contains(id) { out.append_copy(e.column_list()) } }
+    out
+}
+
+/// Whether keys for `f` leave nearly all of `files`, by the files' bounds.
+priv fn leaves_whole(files: Vec<tabular.Entry>, f: tabular.Field) -> bool { if f.typ is .Text { texts_in_all(files, f) } else { leaves_files(files, f) } }
+
+/// Whether nearly all of `files` have the whole range of texts `f`, going by the start of their bounds. Whether rows with equal texts lie
+/// together within a file isn't known.
+priv fn texts_in_all(files: Vec<tabular.Entry>, f: tabular.Field) -> bool {
+    let ends: Vec<Vec<u8>> = []
+    for e in files {
+        if e.content != .Data || e.unwanted { continue }
+        let had: u64 = ends.len()
+        for b in e.bounds { if b.field_id == f.id { if b.lo is .Some(lo) && b.hi is .Some(hi) {
+            ends.push(lo.clone())
+            ends.push(hi.clone())
+        } } }
+        if ends.len() == had { return false }
+    }
+    if ends.len() < 4 { return false }
+    let same: u64 = 0
+    while ends.all(|b: Vec<u8>| -> bool { same < b.len() && b[same] == ends[0][same] }) { same += 1 }
+    let at: Vec<f64> = [start_as_number(b, same) for b in ends]
+    let (least, last, spans): (f64, f64, f64) = (std.f64.MAX, 0.0, 0.0)
+    for k in 0..at.len() / 2 {
+        least = std.num.min(least, at[2 * k])
+        last = std.num.max(last, at[2 * k + 1])
+        spans += at[2 * k + 1] - at[2 * k]
+    }
+    spans >= (at.len() / 2).to_f64() * (last - least) * WHOLE_RANGE
+}
+
+/// The bytes of `b` from `from` on as a number that sorts as they do.
+priv fn start_as_number(b: [u8], from: u64) -> f64 {
+    let n: u64 = 0
+    for i in from..from + TEXT_DIGITS { n = n * 256 + (if i < b.len() { b[i].to_u64() } else { 0 }) }
+    n.to_f64()
+}
