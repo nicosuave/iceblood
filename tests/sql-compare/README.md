@@ -89,6 +89,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 ## Large-data paths on small tables
 
 - `tiny.sh OUT`: builds iceblood as OUT from the working tree with tiny size limits, so that split merges, parallel sorts and packed keys run on the small random tables.
+- `chains.py BIN SEED N`: chains of two to five steps that multiply rows (joins of every kind by `<`, `BETWEEN` and few keys, ASOF, cross joins, `unnest`) mixed with `EXISTS`, SEMI and ANTI joins. Many make over a million pairs per batch, which workers share. `SMALL=1` takes tables of a few rows, for a build of tiny.sh or one with even lower limits.
 - `joins.py BIN SEED N`: chains of joins of every kind, SEMI, ANTI and NATURAL ones too, with ON and USING.
 - `sides_fused.py BIN SEED N`: UNIONs of filters and projections over the same tables, with and without `--without fuse`, and how many scans some have.
 - `outer.py BIN SEED N`: trees of outer joins below filters, joins, `IN` and `EXISTS` that reject the nulls of either side, both or neither.
