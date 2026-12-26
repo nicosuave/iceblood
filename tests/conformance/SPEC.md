@@ -127,6 +127,7 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | A vector goes when its data file goes | 3 | `spec:delete.no-vector-left-behind` | ignored |
 | Equality deletes apply to files with a lower sequence number, of the same partition or all | 2 3 | not written, compaction applies them: foreign; `spec:delete.equality-columns` | foreign (Flink), duckdb |
 | Equality deletes on columns dropped or promoted since, null equals null | 2 3 | does not apply | foreign, duckdb |
+| Equality deletes of a spec whose fields are all void apply to every partition | 2 3 | does not apply | crafted |
 | Equality deletes on `float`, `double` | 2 3 | does not apply | not allowed, refused: crafted |
 | Position deletes with the deleted row (`row`, id 2147483544) | 2 | not written | crafted |
 

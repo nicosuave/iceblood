@@ -1,0 +1,119 @@
+/// `arg_max(url, ts)` by group with the texts read last. The grouping keeps the place of the row that wins, a number, and a second scan
+/// reads the texts of those rows alone. A worker's table of texts otherwise takes in each one that leads for a while. DuckDB copies
+/// the text into the state whenever a row takes the lead (`ArgMinMaxBase`). StarRocks and ClickHouse read columns late above a top-N
+/// only, not above a grouping.
+namespace engine
+
+/// From this many bytes a row in the files on, a text waits. With fewer its dictionary is small, and the grouping keeps numbers anyway.
+priv const HEAVY_TEXT: f64 = 6.0
+
+/// The aggregates `at` of a grouping that choose by the same column and filters, so that one place serves them all.
+priv struct SameRow {
+    priv at: Vec<u64>,
+    priv place: u64,
+}
+
+/// Whether two aggregates find the same row for a group.
+priv fn is_same_row(a: exec.Agg, b: exec.Agg) -> bool { a.kind == b.kind && a.arg[1..].to_vec() == b.arg[1..].to_vec() && a.filter == b.filter && a.second == b.second && a.rest == b.rest }
+
+/// The scanned column that `a` gives of the row it chooses.
+priv fn chosen_column(a: exec.Agg) -> Option<u64> {
+    if !(a.kind is .LeastBy | .MostBy | .FirstBy(_) | .LastBy(_)) || a.distinct || a.arg.len() < 2 || a.arg[0].op != .Col { return .None }
+    if a.keep is .Some(_) || a.rival is .Some(_) || a.among is .Some(_) { return .None }
+    .Some(a.arg[0].v.to_u64())
+}
+
+/// The groups of `agg`, or `.None` if it has no text that is worth reading last.
+priv fn late_extremes(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.LateExtremes) || agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.keys.len() == 0 || !agg.aggs.any(|a: exec.Agg| -> bool { chosen_column(a) is .Some(_) }) { return .None }
+    let .Some(.Scan { table, ids, fields, .. }) = lone_scan(input) else { return .None }
+    let used: Vec<u64> = []
+    used_columns(input, mut used)
+    for (_, e) in agg.keys { e.columns(mut used) }
+    for a in agg.aggs {
+        for e in a.filter { e.columns(mut used) }
+        for k in 0..a.arg.len() { if k > 0 || chosen_column(a) is .None { a.arg[k].columns(mut used) } }
+    }
+    let sizes: Map<i32, f64> = column_sizes(mut r.stats[table])
+    let most: f64 = r.stats[table].rows
+    let (gone, from): (Vec<u64>, Vec<u64>) = ([], [])
+    let some: Vec<SameRow> = []
+    for i in 0..agg.aggs.len() {
+        let a: view exec.Agg = agg.aggs[i]
+        let .Some(x) = chosen_column(a) else { continue }
+        let .Some(k) = place_in(ids, x) else { return .None }
+        if fields[k] == PLACE { return .None }
+        if !gone.contains(x) {
+            let field: view tabular.Field = r.tables[table].table.fields[fields[k]]
+            // What isn't handed on as it is, and what is read anyway, stays. So does the rest, as one reader is enough.
+            if r.columns[x].typ != .Text || used.contains(x) || (sizes.lookup(field.id) ?? 0.0) < HEAVY_TEXT * most { return .None }
+            gone.push(x)
+            from.push(fields[k])
+        }
+        // A row without a text doesn't count for these.
+        if a.kind is .LeastBy | .MostBy { if !never_null(r.tables[table].table, r.stats[table], r.tables[table].table.fields[fields[k]]) { return .None } }
+        let known: Option<u64> = .None
+        for g in 0..some.len() { if is_same_row(agg.aggs[some[g].at[0]], a) { known = .Some(g) } }
+        if known is .Some(g) { some[g].at.push(i) } else { some.push(SameRow { at: [i], place: new_id(mut r, .Int) }) }
+    }
+    // Which of two outputs a column is can't be told by its number.
+    for g in some { for i in 0..g.at.len() { for k in 0..i { if agg.aggs[g.at[i]].arg[0] == agg.aggs[g.at[k]].arg[0] { return .None } } } }
+    let shared: Vec<Vec<u64>> = []
+    let first: Vec<u64> = [id for id in input.outputs() if !gone.contains(id)]
+    let (rows, _) = estimate(mut r, input)
+    if rows < SMALL || !comes_back(mut r, prune(input, first, mut shared), agg.keys, LEADER_ROWS, rows, false, pool)? { return .None }
+
+    let place: u64 = new_id(mut r, .Int)
+    let w = Waiting { part: 0, table: table, ids: gone.clone(), fields: from.clone(), place: place, first: place, last: place }
+    let few: AggInfo = agg.clone()
+    let late: Vec<u64> = []
+    for g in some { late.append_copy(g.at) }
+    few.aggs = [agg.aggs[i].clone() for i in 0..agg.aggs.len() if !late.contains(i)]
+    for g in some {
+        let a: exec.Agg = agg.aggs[g.at[0]].clone()
+        a.id = g.place
+        a.arg[0] = exec.Ex.col(place, .Int)
+        few.aggs.push(move a)
+    }
+    let t: u64 = aggregate(mut r, with_place_late(input, w), few, ks, .None, pool)?
+    r.ctx.load(t)?
+    r.trace.push("texts of ${late.len()} aggregates are read for the rows that they chose")
+
+    let (u, read): (u64, Vec<u64>) = fetch_places(mut r, t, [g.place for g in some], place, table, gone, from, pool)?
+    let out: Pipe = table_pipe(t)
+    for g in some {
+        // The same rows under the names of these aggregates.
+        let again: u64 = new_id(mut r, .Int)
+        let (old, new): (Vec<u64>, Vec<u64>) = ([read[read.len() - 1]], [again])
+        for i in g.at {
+            old.push(agg.aggs[i].arg[0].v.to_u64())
+            new.push(agg.aggs[i].id)
+        }
+        let v: u64 = r.ctx.rename(u, old, new)
+        let on: exec.Ex = exec.Ex.eq(exec.Ex.col(g.place, .Int), exec.Ex.col(again, .Int))
+        out = joined(mut r, move out, table_pipe(v), new, .Left, JoinInfo { kind: .Left, on: [on] }, pool)?
+    }
+    .Some(move out)
+}
+
+/// `p`, which has a [[lone_scan]], without the columns that wait and with the place of each row.
+priv fn with_place_late(p: Plan, w: Waiting) -> Plan {
+    match p {
+        .Scan { .. } => scan_places(p, w),
+        .Project { input, items } => {
+            let keep: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if !w.ids.contains(id)]
+            keep.push((w.place, exec.Ex.col(w.place, .Int)))
+            Plan.Project { input: with_place_late(input, w), items: move keep }
+        }
+        .Region { inner } => {
+            let reg: Region = inner.clone()
+            reg.ids = [i for i in inner.ids if !w.ids.contains(i)]
+            reg.ids.push(w.place)
+            reg.parts = [with_place_late(inner.parts[0], w)]
+            Plan.Region { inner: move reg }
+        }
+        _ => p.over([with_place_late(i, w) for i in p.inputs()]),
+    }
+}
