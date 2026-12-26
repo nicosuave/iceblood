@@ -21,7 +21,7 @@ def geometry(x, y, wide, odd):
     if R.random() < .06: return None, None
     if R.random() < .06: return R.choice([wkb(1, [(NAN, NAN)]), wkb(2, [])]), None
     near = lambda: (x + R.uniform(-wide, wide), y + R.uniform(-wide, wide))
-    kind = R.choice([1, 1, 2, 3]); places = [near() for _ in range(1 if kind == 1 else R.randint(2, 4))]
+    kind = R.choice([1, 1, 2, 3]); places = [near() for _ in range(1 if kind == 1 else R.randint(kind, 4))]
     if kind == 3: places.append(places[0])
     if R.random() < odd: i = R.randrange(len(places)); places[i] = R.choice([(NAN, places[i][1]), (places[i][0], NAN)]); return wkb(kind, places), None
     beyond = [abs(p[0]) > 180 for p in places]; places = [((p[0] + 540) % 360 - 180, p[1]) if o else p for p, o in zip(places, beyond)]
@@ -76,10 +76,11 @@ def filters(rows):
     some = [b for _, _, b in rows if b] or [(0, 0, 0, 0)]
     for _ in range(6):
         b = R.choice(some); x, y, w = b[0] + R.choice([0, 0, R.uniform(-30, 30)]), b[1] + R.choice([0, R.uniform(-9, 9)]), R.choice([0, .5, 5, 40])
-        around = f"'LINESTRING ({x!r} {y!r}, {x + w!r} {y + w!r})'::geometry"; other = R.choice(some); f = R.choice(["st_x", "st_xmin", "st_xmax", "st_y", "st_ymin", "st_ymax"]); v = x if "x" in f[3:4] else y
+        around = f"'LINESTRING ({x!r} {y!r}, {x + w!r} {y + w!r})'::geometry"; box, corner = f"st_makeenvelope({x!r}, {y!r}, {x + w + 1!r}, {y + w + 1!r})", f"st_point({b[0]!r}, {b[1]!r})"; other = R.choice(some); f = R.choice(["st_x", "st_xmin", "st_xmax", "st_y", "st_ymin", "st_ymax"]); v = x if "x" in f[3:4] else y
         yield R.choice([
             f"g && {around}", f"st_intersects_extent({around}, g)", f"g && {around} and g && 'POINT ({other[0]!r} {other[1]!r})'::geometry", f"st_x(g) between {x!r} and {x + w!r} and st_y(g) between {y!r} and {y + w!r}",
             f"st_xmin(g) <= {x + w!r} and st_xmax(g) >= {x!r} and st_ymin(g) <= {y + w!r} and st_ymax(g) >= {y!r}", f"{f}(g) {R.choice(['<', '<=', '>', '>=', '='])} {v!r}", f"{v!r} {R.choice(['<', '<=', '>', '>=', '='])} {f}(g)", f"{f}(g) > {v!r} and {f}(g) < {v + w!r}",
+            *[f"st_{r}" for r in (f"intersects(g, {around})", f"intersects({box}, g)", f"within(g, {box})", f"contains({box}, g)", f"contains(g, {R.choice([corner, around])})", f"within({corner}, g)", f"dwithin(g, {R.choice([corner, around, box])}, {R.choice([0, w, 3.5])!r})")],
             f"{f}(g) <= 'nan'::double and {f}(g) >= {v!r}"])
 
 

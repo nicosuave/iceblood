@@ -89,7 +89,7 @@
 - `constraints_random.py ICEBLOOD SEED [TABLES [STATEMENTS]]`: random changes of tables with PRIMARY KEY, UNIQUE and CHECK. Each also runs in DuckDB on a table without constraints: if that one then breaks one, iceblood must have refused the change, and otherwise not.
   At the end three sessions insert the same keys at once.
 - `merge_sources.py ICEBLOOD [SEED [N]]`: `MERGE`, `INSERT .. ON CONFLICT`, `UPDATE .. FROM`, `DELETE .. USING`, `CREATE TABLE AS` and `COPY` from random sources: windows in the order of a file,
-  groupings that share a scan, every kind of join, set operations, `LIMIT`, recursive queries, one below another. The tables and files must hold what DuckDB's do. `python3 merge_sources.py ./iceblood 1 150`
+  groupings that share a scan, every kind of join, set operations, `LIMIT`, recursive queries, `PIVOT`, `UNPIVOT`, range joins, `ENUM`s, stacked windows, one below another. The tables and files must hold what DuckDB's do. `python3 merge_sources.py ./iceblood 1 150`
 - `trigger_chains.py ICEBLOOD SEED [ROUNDS [STATEMENTS]] [--catalog]`: random triggers over a chain of tables with keys, CHECK constraints and generated columns, and the statements and
   transactions that fire them, against DuckDB. With `--catalog` transactions change several tables of the catalog that `ICEBERG_CATALOG_URI` names.
 - `turns_random.py ICEBLOOD SEED [STEPS [--catalog]]`: transactions of three sessions that interleave at random on one table. A model of
