@@ -103,6 +103,7 @@ def main():
         theirs = duckdb.connect()
         ours.run("set timezone = 'UTC'")
         theirs.execute("set timezone = 'UTC'")
+        theirs.execute("set memory_limit = '1GB'")
         for _ in range(a.rounds):
             q = query(rng)
             shown = f"select columns(*)::varchar from ({q})"
