@@ -232,7 +232,8 @@ def task(r):
     ask(message(r, 'tasks/cancel', {'taskId': id}, tasks=True))
     while time.time() < end:
         a = ask(message(r, 'tasks/get', {'taskId': id}, tasks=True))[1]
-        if a.get('result', {}).get('status') == 'cancelled': return
+        how = a.get('result', {}).get('status')
+        if how == 'cancelled' or KILL and how in ('completed', 'failed') and crowded(200, a): return        # its engine ended first
         time.sleep(.1)
     bad('a cancelled task goes on', a)
 
