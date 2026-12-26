@@ -273,7 +273,7 @@ ORDER BY id;
 - **Frames**: `ROWS`, `RANGE`, and `GROUPS` with `BETWEEN ... AND ...`, and `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`. `RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW` covers a time span regardless of the number of rows.
 - **Shared windows**: `WINDOW w AS (PARTITION BY a)`, then `OVER w` or `OVER (w ORDER BY b)`.
 - **`NULL`s and duplicates**: `lag(x IGNORE NULLS)`, and `count(DISTINCT x) OVER (...)`.
-- **Without an `ORDER BY`**: `row_number() OVER ()`, `lag`, and `ROWS` frames follow the order of an ordered subquery that is alone in `FROM`.
+- **Without an `ORDER BY`**: `row_number() OVER ()`, `lag`, and `ROWS` frames go through the rows of a table in the order in which they were inserted (that of [`rowid`](#queries-over-other-sources)), through files in the order of their lines or rows, and through an ordered subquery that is alone in `FROM` in its order. After joins and groupings the order is undefined. `row_number() OVER ()` over a whole table or one Parquet file needs no sort.
 - **An order of its own**: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)` ranks within the frame.
 - **Row patterns**: [`MATCH_RECOGNIZE`](sql.md#row-pattern-matching) finds sequences of rows that a window can't express.
 
@@ -419,7 +419,7 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 Without `ORDER BY`, the order in which rows are returned is undefined and changes between runs, since files are scanned in parallel. Which rows are returned doesn't change where a query reads one table or one list of files, possibly through filters and expressions:
 
 - `LIMIT` and `OFFSET` count rows in table order, so `LIMIT 10` always selects the same rows of a snapshot.
-- Window functions without an `ORDER BY`, such as `row_number() OVER ()`, `lag` and running frames, go through the rows in table order.
+- Window functions without an `ORDER BY`, such as `row_number() OVER ()`, `lag` and `ROWS` frames, [go through the rows in table order](#window-functions).
 
 Table order is that of `rowid`: data files by sequence number and then path, and rows by position in the file. For Parquet, CSV, JSON, Avro and ORC files it is the order of the list or of the sorted glob, and rows by position. An `INSERT` without `ORDER BY` whose source is scanned in parallel doesn't write rows in the order of that source, and compaction can change the order. With joins, groupings, `UNION` and `DISTINCT` below them, `LIMIT` and windows without an order take rows in any order. This differs from DuckDB, where `preserve_insertion_order` also determines the order of the output and covers more operators.
 

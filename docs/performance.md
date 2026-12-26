@@ -313,6 +313,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
 | `parts` | Partitions without a row that a match needs are dropped before `MATCH_RECOGNIZE` sorts them |
 | `picks` | Of lists and structs made from JSON only the elements that are read are extracted |
+| `pieces` | Groups that only another grouping reads stay in the partitions they were merged in, instead of being copied into one table |
 | `pivot` | Conditional aggregates that compare one column with constants are computed as a grouping by it and a pivot |
 | `plainly` | Filters said more plainly, so that they compare columns with constants |
 | `range-joins` | Inequality join predicates probe a build side sorted per key instead of filtering all pairs |
