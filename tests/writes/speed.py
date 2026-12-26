@@ -15,7 +15,7 @@ steps of one of these, plain, months or sorted, which saves space. --copies OUT 
 --shapes runs other statements on 20 million rows: texts, nested and wide rows, joins, windows, thousands of partitions, changes of most rows.
 
 --files DIR is where the catalog keeps its tables on this machine: the new data and delete files of each statement are counted there. With
-rest_catalog.py PORT DIR NAME and --open the tables are on a local disk. --any-order lets DuckDB change the order of rows, as iceblood does without
+rest_catalog.py PORT DIR NAME and --open the tables are on a local disk. --codec has both write Zstandard or Snappy, whose defaults differ. --any-order lets DuckDB change the order of rows, as iceblood does without
 ORDER BY. --rounds N takes the median of N runs of each COPY.
 """
 import argparse, glob, json, os, re, subprocess, sys, tempfile, time, urllib.request
@@ -24,7 +24,7 @@ from duckdb_ext_dir import connect
 a = argparse.ArgumentParser()
 a.add_argument("ice"); a.add_argument("dir");
 a.add_argument("--only"); a.add_argument("--steps", default=""); a.add_argument("--catalog", default="lake"); a.add_argument("--store"); a.add_argument("--memory", type=int, default=10); a.add_argument("--large", action="store_true"); a.add_argument("--shapes", action="store_true"); a.add_argument("--format", type=int, default=2)
-a.add_argument("--table", default=""); a.add_argument("--copies"); a.add_argument("--files"); a.add_argument("--open", action="store_true"); a.add_argument("--any-order", action="store_true"); a.add_argument("--rounds", type=int, default=1)
+a.add_argument("--table", default=""); a.add_argument("--copies"); a.add_argument("--files"); a.add_argument("--open", action="store_true"); a.add_argument("--any-order", action="store_true"); a.add_argument("--rounds", type=int, default=1); a.add_argument("--codec", default="")
 a = a.parse_args()
 URI = os.environ.get("POLARIS", "http://127.0.0.1:8191/api/catalog")
 SCOPE = "PRINCIPAL_ROLE:ALL"
@@ -194,10 +194,12 @@ def copies():
 if a.copies:
     if a.open or a.files: raise SystemExit("--copies has no catalog")
     Ice.init = ""; open(Ice.name_of.name, "w").close(); copies(); raise SystemExit
+WITH = f"'format-version' = '{a.format}'" + (f", 'write.parquet.compression-codec' = '{a.codec}'" if a.codec else "")
 ice = Ice()
 for s in ("speed_iceblood", "speed_duckdb"):
     ice.run(f"drop schema if exists c.{s} cascade"); ice.run(f"create schema c.{s}")
-    for t, how in (("lineitem", ""), ("sorted", ""), ("months", MONTHS), ("days", "partitioned by (l_shipdate)"), ("buckets", "partitioned by (bucket(64, l_orderkey))"), ("again", "")): ice.run(f"create table c.{s}.{t} ({COLS}) {how} with ('format-version' = '{a.format}')")
+    for t, how in (("lineitem", ""), ("sorted", ""), ("months", MONTHS), ("days", "partitioned by (l_shipdate)"), ("buckets", "partitioned by (bucket(64, l_orderkey))"), ("again", "")): ice.run(f"create table c.{s}.{t} ({COLS}) {how} with ({WITH})")
+if a.codec: SHAPES = [(x, re.sub(r"^(create table \{s\}\.\w+) as", rf"\1 with ({WITH}) as", q)) for x, q in SHAPES]
 engines = [e for e in (ice, Duck()) if a.only in (None, e.name)]
 print(f"{'':32}" + "".join(f"{e.name:>12} s  GB in  MB out  gets puts  peak  new MB files" for e in engines))
 for what, sql in [x for x in (SHAPES if a.shapes else LARGE if a.large else STEPS) if re.search(a.steps, x[0]) and "{s}." + a.table in x[1]]:

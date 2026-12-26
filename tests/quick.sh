@@ -101,6 +101,7 @@ sql-compare/far_keys.py 1 100
 sql-compare/far_join_keys.py 1 1000
 sql-compare/bignum.py 1 1000
 sql-compare/id_keys.py 1 80
+sql-compare/deleted_limits.py 11 200
 sql-compare/in_nulls.py 1 300
 sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100
@@ -183,6 +184,7 @@ functions/nested_calls.py 1 1000
 functions/remap_struct.py 1 300
 functions/nested_text.py 1 300
 functions/geometry_nan.py 1 100
+functions/geoparquet.py 1 60
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
