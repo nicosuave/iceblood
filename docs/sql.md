@@ -234,9 +234,11 @@ SELECT trigger_name, table_name, action_timing, event_manipulation, for_each FRO
 
 - **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
 - **`VARCHAR` operands**: Comparisons, `CASE`, and `COALESCE` cast a constant `VARCHAR` to the type of the other operand, even with an explicit `::VARCHAR`. DuckDB requires a cast.
-- **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error.
+- **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error. A product with a scale above 38 is a `DOUBLE`, where DuckDB refuses the multiplication.
 - **Errors in rows that are pruned**: Files, row groups, pages, and rows that a filter's bounds, a top-N query, `MIN`, or `MAX` rule out are not evaluated, so expressions that would fail for them raise no error. `WHERE x::TINYINT + 1 = 6` leaves out an `x` of 1000, `WHERE abs(x) < 10` the least value of an integer type, and `SELECT max(k) ... WHERE 100 // k >= 0` may skip the files where `k` is 0.
 - **`BIGNUM` arithmetic**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`, where DuckDB converts to `DOUBLE`, so its `//` returns a fraction. `BIGNUM` with `FLOAT` gives `DOUBLE`, where DuckDB rounds the `FLOAT` to a `BIGNUM`. Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB` work, and from `JSON` to `BIGNUM`; DuckDB has none.
+- **`DECIMAL` columns of mixed scale**: `CASE`, `COALESCE` and `UNION` keep every decimal place of their inputs and raise an error if a value then needs more than 38 digits. DuckDB lowers the scale and rounds.
+- **`TIMESTAMP` constants outside the range of `TIMESTAMP_NS`**: Compared as they are, where DuckDB raises an error.
 - **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`. Casts to such lists, maps, and structs check the names, casts to a `UNION` and inserts into a table don't.
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
