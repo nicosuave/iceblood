@@ -7,6 +7,7 @@ KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each sn
 the namespaces in a namespace, as S3 Tables does. GET /v1/stats counts tables sent, those that hadn't changed, and such listings.
 S3TABLES=yes has the paths of S3 Tables, below /iceberg, and its call for the place of a table's metadata, whose answers and refusals are counted
 too: see H.place. SNAPSHOTS are in the metadata file as well then, which has line breaks and indentation like the service's own, and a load with snapshots=refs leaves them out. LOAD_MS=N delays each table sent.
+TOLD=FILE gets a line for each change of the list of tables, in their order, see Told.
 ODD=SEED writes the metadata files as other writers might, see odd(), and sometimes the call for their place fails."""
 import gzip,sys,json,os,random,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
@@ -32,7 +33,18 @@ LOCAL=S3.startswith('/'); ROOT=f'{S3}/{BUCKET}' if LOCAL else f's3://{BUCKET}'
 s3=Disk() if LOCAL else boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
 FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0'))
 S3T=os.environ.get('S3TABLES',''); ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/lake'; PLACES=[0,0]; ODD=random.Random(os.environ['ODD']) if 'ODD' in os.environ else None; GZ=ODD and ODD.random()<.5; LOAD_MS=float(os.environ.get('LOAD_MS','0'))
-L=threading.Lock(); SPACES={('default',):{}}; T={}; V={}; STAGED={}; N=[0]
+class Told(dict):
+    """The tables. Lines of TOLD: the number of the request, the moment before the change and the one after it (CLOCK_MONOTONIC), the table, and where its
+    metadata is now. Nobody reads in between, as every request holds the lock."""
+    file=open(os.environ['TOLD'],'a',buffering=1) if 'TOLD' in os.environ else None; request=0
+    def tell(s,change,k):
+        a=time.monotonic(); r=change()
+        if s.file: s.file.write(json.dumps([Told.request,a,time.monotonic(),'.'.join(k),s[k][0] if k in s else None])+'\n')
+        return r
+    def __setitem__(s,k,v): s.tell(lambda: super(Told,s).__setitem__(k,v),k)
+    def __delitem__(s,k): s.tell(lambda: super(Told,s).__delitem__(k),k)
+    def pop(s,k): return s.tell(lambda: super(Told,s).pop(k),k)
+L=threading.Lock(); SPACES={('default',):{}}; T=Told(); V={}; STAGED={}; N=[0]
 def store(m,loc):
     u=f"{m.location}/metadata/{N[0]:05}-{uuid.uuid4()}.metadata.json"; N[0]+=1
     if ODD:
@@ -81,6 +93,7 @@ class H(BaseHTTPRequestHandler):
     def do(s):
         n=int(s.headers.get('Content-Length') or 0); body=json.loads(s.rfile.read(n) or b'{}'); p=[unquote(x) for x in urlsplit(s.path).path.strip('/').split('/')]
         with L:
+            Told.request+=1
             try:
                 if S3T and p[0]=='tables': s.place(p[1:])
                 elif S3T: s.go(s.command,[x for x in p[2:] if x!=ARN],body)
