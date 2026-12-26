@@ -11,19 +11,19 @@ C = duckdb.connect()
 C.execute(f'select setseed({R.random()})')
 gap = lambda e: f"case when random() < .08 then null else {e} end"
 for name, n, span in ('o', 3000, 9000), ('b', 20000, 9000), ('c', 9000, 9000):
-    C.execute(f"""create table {name} as select i id, k, d, p, t, w, x from (select i, {gap('(random() * %d)::bigint - 300' % span)} k from range({n}) r(i)),
+    C.execute(f"""create table {name} as select i id, k, d, p, t, w, x, m from (select i, {gap('(random() * %d)::bigint - 300' % span)} k from range({n}) r(i)),
         lateral (select date '2026-01-01' + (k % 400)::int d, (k / 4)::decimal(9, 2) p, {gap('k::varchar')} t,
-        case (i % 5)::int when 0 then '0' || k when 1 then ' ' || k when 2 then 'x' when 3 then (date '2026-01-01' + (k % 400)::int)::varchar else k::varchar end w, (i % 97)::int x) order by k""")
+        case (i % 5)::int when 0 then '0' || k when 1 then ' ' || k when 2 then 'x' when 3 then (date '2026-01-01' + (k % 400)::int)::varchar else k::varchar end w, (i % 97)::int x, {gap("timestamp '2026-01-01' + to_minutes(k * 50 + i % 7)")} m) order by k""")
     C.execute(f"copy {name} to '{T}/{name}.parquet' (row_group_size 2048)")
 
 
 def key(a, b):
     """An equality between a column or expression of `a` and one of `b`."""
     n = R.randrange(1, 9)
-    e = R.choice([('t', 'k::varchar'), ('w', 'k::varchar'), ('k::varchar', 'k::varchar'), ('k', f'k + {n}'), ('k', f'k // {n}'), ('k', 't::bigint'), ('t::bigint', 'k'), ('t::bigint', 't::bigint'), ('try_cast(w as bigint)', 'k'), (f'k // {n}', 'k'), ('k', f'k::int'), ('k::varchar', 't'), ('k::varchar', 'w'),
+    e = R.choice([('m::date', 'm::date'), ('d', 'm::date'), ('m::date', 'd'), ('x::double', 'x::double'), ('t', 'k::varchar'), ('w', 'k::varchar'), ('k::varchar', 'k::varchar'), ('k', f'k + {n}'), ('k', f'k // {n}'), ('k', 't::bigint'), ('t::bigint', 'k'), ('t::bigint', 't::bigint'), ('try_cast(w as bigint)', 'k'), (f'k // {n}', 'k'), ('k', f'k::int'), ('k::varchar', 't'), ('k::varchar', 'w'),
                   ('d', f'd + {n}'), ('d::varchar', 'd::varchar'), ('d::varchar', 'w'), ('w', 'd::varchar'), ('p', f'(p + {n})::decimal(9, 2)'), ('t', "coalesce(t, '7')"), ('t', "lower(w)"), ('k', 'coalesce(k, 5)'), ('k', 'k'), ('p::varchar', 'p::varchar'), ('t', "k || ''")])
     l, r = e if R.random() < .7 else e[::-1]
-    at = lambda s, x: re.sub(r'\b([kdptwx])\b(?!\()', s + r'.\1', x)
+    at = lambda s, x: re.sub(r'\b([kdptwxm])\b(?!\()', s + r'.\1', x)
     return f'{at(b, l)} = {at(a, r)}' + ('' if R.random() < .8 else f' and {b}.x < {R.randrange(97)}')
 
 
@@ -40,7 +40,7 @@ def query():
     if k == 4: return f"select o.id, count(z.id), sum(z.x) from o left join b z on {key('o', 'z')} where {few('o')} group by 1"
     if k == 5: return f"select count(*), sum(o.id) from o where {R.choice(['', 'not '])}exists (select 1 from b z where {key('o', 'z')}) and {few('o')}"
     if k == 6: return f"select count(*), sum(z.id) from b z where {R.choice(['k', 'k + 1', 't::bigint'])} {R.choice(['', 'not '])}in (select {R.choice(['k', 'k - 1', 't::bigint'])} from o where {few('o')})"
-    if k == 7: return f"select count(*), sum(o.id), sum(z.id), sum(y.x) from o join c y on {key('o', 'y')} left join (select t, k, d, p, w, x, count(*) id from b group by all) z on {key('o', 'z')} where {few('o')}"
+    if k == 7: return f"select count(*), sum(o.id), sum(z.id), sum(y.x) from o join c y on {key('o', 'y')} left join (select t, k, d, p, w, x, m, count(*) id from b group by all) z on {key('o', 'z')} where {few('o')}"
     return f"select count(*), sum(o.id), sum(z.id) from o full join b z on {key('o', 'z')} and {few('o')}"
 
 
