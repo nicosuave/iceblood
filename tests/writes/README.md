@@ -25,6 +25,7 @@
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
 - `sizes.py ICEBLOOD SEED TABLES`: tables with random limits for row groups, pages and dictionaries, filled, changed and compacted. Every page
   header is read and held against the limits, and PyArrow, DuckDB and PyIceberg read the rows. Ten tables take a minute.
+- `filed_orders.py ICEBLOOD SEED ROUNDS`: random `INSERT`, `COPY` and sorted compactions with an order. Each file has to declare the order that it has, and no other, by PyArrow's values.
 - `upkeep_speed.py ICEBLOOD DIR [--store URL] [--engines LIST] [--steps REGEX] [--memory GB]`: times `DELETE`, `UPDATE`, `MERGE` and upserts whose few rows lie in every
   file, compaction, `rewrite_manifests` and `expire_snapshots` on TPC-H's `lineitem` from DIR in iceblood, DuckDB and Spark, with peak memory, and with
   bytes and requests where `--store` names the simulator that `speed_catalog.sh` starts. All engines have to end with the same rows.

@@ -183,7 +183,7 @@ COPY sales.archive FROM 'incoming/orders.parquet';
 ```
 
 - **`BY NAME`** matches columns by name and fills missing ones with their default. Without it, columns are matched by position, as in `COPY ... FROM`.
-- **`ORDER BY`** in an `INSERT` is preserved within each partition and lets later queries [skip row groups and pages](performance.md#sorting).
+- **`ORDER BY`** in an `INSERT` is preserved within each partition and lets later queries [skip row groups and pages](performance.md#sorting). The files declare it, as `sorting_columns` in the Parquet footer and, if it covers the table's own order, as `sort_order_id`, so that an `ORDER BY` by the same columns can do [without a sort](performance.md#optimizations-for---without). `COPY` writes `sorting_columns` too.
 - **Batch size**: One `INSERT` of a million rows writes one file per partition; a thousand of 1,000 rows write a thousand files per partition, commit a thousand times, and need [compaction](maintenance.md#compaction).
 - **Existing Parquet files** can be added without copying them, with [`add_files`](maintenance.md#importing-and-moving-tables).
 
