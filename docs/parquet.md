@@ -92,7 +92,7 @@ COPY sales.orders FROM 'orders.parquet';
 
 | Option | Description |
 |---|---|
-| `compression`, `codec` | `snappy` (default), `zstd`, `gzip`, `lz4_raw`, or `uncompressed` |
+| `compression`, `codec` | `snappy` (default), `zstd`, `gzip`, `lz4_raw`, or `uncompressed`. Brotli is only read |
 | `row_group_size` | Maximum rows per row group (default: `122880`). Streamed row groups of wide rows end earlier, at 256 MB of uncompressed values |
 | `row_group_size_bytes` | Maximum bytes per row group, encoded but not compressed (`'64MB'`, at most 4 GB). The row count adapts to the bytes of the rows before. A row above the limit gets a row group of its own. DuckDB counts the bytes of values in memory, so the same limit gives other row groups there |
 | `parquet_version` | `V1` (default) writes plain and dictionary pages, which every reader takes. `V2` also uses `DELTA_BINARY_PACKED` and `DELTA_LENGTH_BYTE_ARRAY` where they are smaller |
@@ -149,5 +149,5 @@ It is off by default. On warm TPC-H and ClickBench queries checksums add 3% CPU 
 
 ## Unsupported formats and codecs
 
-- **Parquet**: Pages compressed with Brotli or LZO and Parquet Modular Encryption are not supported. A map without values is read as a list of its keys. `FLOAT16` is read as `FLOAT`, and a repeated field without a `LIST` or `MAP` annotation as a list. An unknown encoding or codec raises `UnsupportedEncoding` or `UnsupportedCodec` only in queries that read a column using it.
+- **Parquet**: Pages compressed with LZO and Parquet Modular Encryption are not supported. A map without values is read as a list of its keys. `FLOAT16` is read as `FLOAT`, and a repeated field without a `LIST` or `MAP` annotation as a list. An unknown encoding or codec raises `UnsupportedEncoding` or `UnsupportedCodec` only in queries that read a column using it.
 - **Other file formats**: For JSON/NDJSON files, see [JSON files](json.md). For CSV files, see [CSV files](csv.md).

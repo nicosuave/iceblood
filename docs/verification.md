@@ -92,7 +92,7 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 
 ## Same rows, other layouts
 
-`tests/sql-compare/layouts.py` writes the same random rows in ten layouts and requires every query to give the same answer over each: Parquet files of three writers with all encodings, dictionaries that overflow in the middle of a chunk, pages of a few rows, page indexes, and bounds that are cut short or missing, read from disk and by HTTP ranges; and Iceberg tables that reached these rows by inserts, position and equality deletes, `UPDATE`, `MERGE`, `add_files`, partitions, column changes, defaults, sort orders, and compaction. In December 2026, 180,000 comparisons over 330 tables found no difference. CI runs six tables.
+`tests/sql-compare/layouts.py` writes the same random rows in ten layouts and requires every query to give over each what DuckDB gives for them: Parquet files of three writers with all encodings, dictionaries that overflow in the middle of a chunk, pages of a few rows, page indexes, and bounds that are cut short or missing, read from disk and by HTTP ranges; and Iceberg tables that reached these rows by inserts, position and equality deletes, `UPDATE`, `MERGE`, `add_files`, partitions that change, column changes, defaults, sort orders, and compaction, with data files of Parquet, ORC, and Avro. Queries about the order of rows run over files only. In December 2026 the comparison with DuckDB found one wrong answer, joins on close `BIGINT` keys past 2^57, now fixed; the next 110,000 comparisons over 200 tables found no difference. Run on older commits, the script finds faults that were fixed since in the order of `LIMIT`, equality deletes, and shared scans. CI runs six tables.
 
 ## Fuzzing
 

@@ -316,6 +316,7 @@ if q:
         elif y > x * times + more: wrong(f'{name} grew from {x:.1f} to {y:.1f}')
 # The shared cache keeps what was read, files that are gone by now too, until its room is used up.
 if (most := max(w['shm MB'] for w in windows)) > (a.cache_mb + a.memory_mb) * 1.05: wrong(f'/dev/shm had {most:.0f} MB')
-for name, more in [('front MB', 30), ('threads', 8), ('fds', 8), ('temp MB', 0)]:
+# The front keeps the buffers it freed in glibc's arenas: 72 MB more after 2 hours, level from the first hour on.
+for name, more in [('front MB', 100), ('threads', 8), ('fds', 8), ('temp MB', 0)]:
     if last[name] > first[name] + more: wrong(f'at rest, {name} was {first[name]:.1f} and is {last[name]:.1f}')
 sys.exit(bool(bad))

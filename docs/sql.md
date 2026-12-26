@@ -11,11 +11,11 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | [Queries](queries.md) | `SELECT`, `FROM`, `WITH`, `VALUES`, `TABLE`, `PIVOT`, `UNPIVOT` |
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
 | [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] SEQUENCE`, `DROP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP [SECURE] VIEW` |
-| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
+| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE [OR REPLACE] TRIGGER`, `DROP TRIGGER`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
-| Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries, DML, `CREATE TABLE AS`, and `COPY`), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
-| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
+| Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries, DML, `CREATE TABLE AS`, and `COPY`), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version`, `PRAGMA enable_profiling`, `PRAGMA disable_profiling` |
+| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_triggers()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, `duckdb_extensions()`, `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM`, [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | [Maintenance](maintenance.md) | `CALL system.<procedure>(...)`. `CHECKPOINT`, `VACUUM`, and `ANALYZE` are accepted for scripts written for DuckDB and do nothing: every commit is durable, and the procedures compact files and collect statistics |
@@ -78,16 +78,18 @@ EXECUTE recent(region := 'eu');
 | `verify_files` | `false` | `true` [verifies](parquet.md#verifying-files) page checksums, UTF-8 text and decimals of data files, as `--verify-files` does |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
-| `enable_external_access` | `true` | `false` blocks external file, URL, `COPY`, `EXPORT`/`IMPORT DATABASE`, and external `ATTACH` access (`ATTACH ':memory:'` stays allowed), except paths permitted by `allowed_directories` or `allowed_paths`. Every file that a table's metadata names is held to the same places. `temp_directory`, secrets and catalogs with an `ENDPOINT` or `OAUTH2_SERVER_URI` elsewhere, `register_table` in a catalog, and the shell's `.read`, `.output` and `.once` of other files are refused, too. Tables of `--folder` and of catalogs attached before stay available. Monotonic: cannot be re-enabled or reset once `false` (`--safe-mode`) |
+| `enable_external_access` | `true` | `false` blocks external file, URL, `COPY`, `EXPORT`/`IMPORT DATABASE`, and external `ATTACH` access (`ATTACH ':memory:'` stays allowed), except paths permitted by `allowed_directories` or `allowed_paths`. Every file that a table's metadata names is held to the same places. `temp_directory`, secrets and catalogs with an `ENDPOINT` or `OAUTH2_SERVER_URI` elsewhere, `register_table` in a catalog, and log and profile files, and the shell's `.read`, `.output` and `.once` of other files are refused, too. Tables of `--folder` and of catalogs attached before stay available. Monotonic: cannot be re-enabled or reset once `false` (`--safe-mode`) |
 | `allowed_directories` | `[]` | Directory prefixes still permitted when `enable_external_access` is `false`, after canonicalization and symlink/traversal checks. Immutable once `enable_external_access` is `false` |
 | `allowed_paths` | `[]` | Exact file paths still permitted when `enable_external_access` is `false`. Immutable once `enable_external_access` is `false` |
 | `disabled_filesystems` | | Comma-separated disabled filesystems (`LocalFileSystem`, `HTTPFileSystem`, `S3FileSystem`, `GCSFileSystem`, `AzureFileSystem`, or aliases `local`, `http`, `https`, `s3`, `gcs`, `azure`). Internal temp and `:memory:` storage still work. Monotonic: disabled filesystems cannot be re-enabled |
-| `lock_configuration` | `false` | `true` blocks further `SET`, `RESET`, and `PRAGMA` changes except options in `allowed_configs`. Monotonic: cannot be disabled or reset once `true` |
+| `lock_configuration` | `false` | `true` blocks further `SET`, `RESET`, `PRAGMA`, `CALL enable_logging`, and `CALL enable_profiling` changes except options in `allowed_configs`. Monotonic: cannot be disabled or reset once `true` |
 | `allowed_configs` | `[]` | Option names still mutable after `lock_configuration` is `true` (case-insensitive). Immutable once `lock_configuration` is `true` |
+| `enable_logging`, `logging_level`, `logging_mode`, `logging_sink`, `enabled_log_types`, `disabled_log_types` | `false`, `INFO`, `LEVEL_ONLY`, `memory`, none, none | [Logging](tracing.md#sql-logging) of statements, file reads and requests, as in DuckDB |
+| `enable_profiling`, `profiling_output`, `profiling_mode`, `profiling_coverage`, `tracked_metrics` | none, none, `standard`, `SELECT`, `[*]` | [Profiles](tracing.md#sql-profiling) of queries in DuckDB's formats |
 
 `SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. `RESET` of `default_order`, `default_null_order`, `default_collation`, and `immediate_transaction_mode` goes back to the default instead, as in DuckDB. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `schema`, `search_path`, and the lockdown options have one value for both.
 
-Options about DuckDB's progress bar, caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW` returns one for `timezone`, `memory_limit`, `search_path`, `temp_directory`, `default_null_order`, and the six lockdown options. `SHOW` followed by any other name describes a table. All other options are errors.
+Options about DuckDB's progress bar, caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW` returns one for `timezone`, `memory_limit`, `search_path`, `temp_directory`, `default_null_order`, the six lockdown options, and the logging and profiling options. `SHOW` followed by any other name describes a table. All other options are errors.
 
 ## Names
 
@@ -199,13 +201,42 @@ WINDOW w AS (
 
 See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algorithm and benchmarks.
 
+## Triggers
+
+```sql
+CREATE TRIGGER trg_audit
+  AFTER UPDATE ON target
+  REFERENCING OLD TABLE AS o NEW TABLE AS n
+  FOR EACH STATEMENT
+  INSERT INTO audit SELECT n.id, o.val, n.val FROM o JOIN n ON o.id = n.id;
+
+CREATE TRIGGER trg_log
+  AFTER INSERT ON items
+  FOR EACH ROW
+  INSERT INTO log VALUES (NEW.id);
+
+DROP TRIGGER IF EXISTS trg_audit ON target;
+SELECT trigger_name, table_name, action_timing, event_manipulation, for_each FROM duckdb_triggers();
+```
+
+- **Only iceblood fires triggers**: Iceberg has no triggers, so iceblood keeps them in table properties (`iceblood.trigger.<name>`). Spark, Trino, DuckDB, and every other engine that writes to the table ignore them, and so do iceblood versions without triggers. If other engines write to a table, don't rely on its triggers for audit logs or derived tables: use [`table_changes`](tables.md#time-travel-and-branching), which sees the commits of every engine. Compaction and other [maintenance](maintenance.md) don't fire triggers.
+- **When they fire**: Once for each `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` (as `DELETE`), and `COPY ... FROM`, also if no row changes. Several triggers for the same event fire in the order of their names. `BEFORE` triggers can't change or skip rows. `UPDATE OF a, b` fires if the statement sets one of the columns, whether or not the value changes, and follows `RENAME COLUMN`.
+- **Transition tables**: `REFERENCING OLD TABLE [AS] <alias>` (`UPDATE`, `DELETE`) and `NEW TABLE [AS] <alias>` (`INSERT`, `UPDATE`) name the changed rows in `AFTER ... FOR EACH STATEMENT` triggers. The rows are kept in memory.
+- **`FOR EACH ROW`**: For `AFTER INSERT` with `NEW.<column>` and `AFTER DELETE` with `OLD.<column>`. The body is an `INSERT` or `DELETE` and runs as one statement over all changed rows, so it makes one commit. A table can't have `FOR EACH ROW` and `FOR EACH STATEMENT` triggers for the same event.
+- **Body**: One `INSERT`, `UPDATE`, `DELETE`, or `MERGE`, checked against its tables at `CREATE TRIGGER`. It can use temporary tables and tables in the same database, but no files and no other databases. It runs with the credentials of the session that changes the table, and unqualified names resolve in that session's current schema: qualify them if the table is written from several schemas.
+- **Errors and transactions**: An error in a trigger undoes the whole statement, and `ROLLBACK` undoes trigger writes and trigger DDL. A trigger that writes to another table makes the statement change two tables, so it needs what [a transaction over several tables](tables.md#transactions) needs. Triggers can fire each other up to 32 levels deep.
+- **Dropped tables**: `DROP TABLE` and `CREATE OR REPLACE TABLE` drop the table's triggers. Dropping or renaming a table that a body names is not refused, unlike in DuckDB: statements that fire the trigger then fail until it is dropped.
+- **Upserts and `MERGE`**: `INSERT ... ON CONFLICT` and `INSERT OR REPLACE` fire `INSERT` triggers only, as in DuckDB. `DO UPDATE` and `OR REPLACE` are refused if the table has `UPDATE` or `DELETE` triggers, or ones that read the new rows. `MERGE INTO` a table with triggers is refused.
+- **Not supported**: `INSTEAD OF`, `BEFORE ... FOR EACH ROW`, `UPDATE ... FOR EACH ROW`, `WHEN`, and temporary triggers.
+- **Introspection**: `duckdb_triggers()` lists the triggers with the statement that created them.
+
 ## Differences from DuckDB
 
 - **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
 - **`VARCHAR` operands**: Comparisons, `CASE`, and `COALESCE` cast a constant `VARCHAR` to the type of the other operand, even with an explicit `::VARCHAR`. DuckDB requires a cast.
 - **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error.
-- **`BIGNUM` arithmetic**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`, where DuckDB converts to `DOUBLE`, so its `//` returns a fraction. `BIGNUM` with `FLOAT` gives `DOUBLE`, where DuckDB rounds the `FLOAT` to a `BIGNUM`. Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB` work; DuckDB has none.
-- **Overflow in filters**: `WHERE abs(x) > k` compares the least value of an integer type instead of raising an error.
+- **Errors in rows that are pruned**: Files, row groups, pages, and rows that a filter's bounds, a top-N query, `MIN`, or `MAX` rule out are not evaluated, so expressions that would fail for them raise no error. `WHERE x::TINYINT + 1 = 6` leaves out an `x` of 1000, `WHERE abs(x) < 10` the least value of an integer type, and `SELECT max(k) ... WHERE 100 // k >= 0` may skip the files where `k` is 0.
+- **`BIGNUM` arithmetic**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`, where DuckDB converts to `DOUBLE`, so its `//` returns a fraction. `BIGNUM` with `FLOAT` gives `DOUBLE`, where DuckDB rounds the `FLOAT` to a `BIGNUM`. Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB` work, and from `JSON` to `BIGNUM`; DuckDB has none.
 - **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`. Casts to such lists, maps, and structs check the names, casts to a `UNION` and inserts into a table don't.
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
