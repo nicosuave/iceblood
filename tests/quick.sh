@@ -124,6 +124,7 @@ sql-compare/view_plans.py
 sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
+sql-compare/pair_texts.py 1 80
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
 sql-compare/dimensions.py 1 150
@@ -232,6 +233,7 @@ writes/writes_within.py 1 60
 writes/triggers_random.py 1 20
 writes/union_order.py 8 150
 remote/dead_files.py --rows 300000
+remote/unlisted.py
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
 scan-random/proven_texts.py 1 150
