@@ -48,12 +48,14 @@ The wrong results that the [notes of 0.1.5](https://github.com/nicosuave/icebloo
 - **Numbers**: `floor`, `ceil`, `round` and casts of `DECIMAL`s that drop 19 digits or more, `HUGEINT` arithmetic cast to `DECIMAL`, `AVG` of sums past 2^53, `approx_quantile` over `HUGEINT`, and `NaN` constants in lists and maps.
 - **Quoted numbers** beside `BIGINT` and `DOUBLE` values, such as `'1.5' IN (1, 1.5)` and `'1.5' BETWEEN 2 AND 1.5`, and `NOT IN` over a `UNION` column, which ended the process. Quoted values beside lists, structs, `UUID`s and times in `list_contains`, `lag`, `lead`, `date_diff` and lookups in maps are cast as in DuckDB.
 - **CSV and JSON files**: a column named like a partition key replaced the value from the directory's name, and `COPY` from CSV could load the header as data.
+- **`ENUM`** values in `median`, `mode`, `quantile_disc`, `histogram` and `min(e, n)` go by the order of the type, not by text.
 - **Times**: `INTERVAL`s of equal length as map keys and in `EXCEPT` and `INTERSECT`, times with time zones in nested `UNION`s, days across the date line, and `TIMESTAMP_NS` beside constants outside its range.
 - **`JSON` and `VARIANT`**: comparisons with numbers, dates and times, casts to and from nested types, and groups of `VARIANT`s, which changed `1.500` to `1.5`.
 - **`MATCH_RECOGNIZE`** that spills, and boxes of geometries with `NaN` coordinates.
 - **`rowid`** could differ from run to run after `UPDATE` and `MERGE`.
+- **Text search**: `ORDER BY bm25(..) DESC LIMIT n` with a filter could leave out better rows while the index didn't cover every row, such as after a small `INSERT`.
 - **Avro files with equality deletes**: later queries of a session could count or return deleted rows.
-- Recursive `UNION`s over intervals that ran forever, queries that spill and read a table twice, which failed with a missing file, and several crashes.
+- Recursive `UNION`s over intervals that ran forever, queries that spill and read a table twice, which failed with a missing file, results larger than `--memory` that ended as if complete, and several crashes.
 
 ## Changed
 
