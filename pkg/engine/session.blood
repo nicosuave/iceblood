@@ -50,6 +50,9 @@ pub fn missing_table(e: objstore.StoreError) -> Option<str> {
 
 priv fn located(text: str, e: exec.Error) -> Error {
     match e {
+        .Retry(.WideKey) => .Unsupported { what: exec.LARGE_KEY },
+        .Retry(.Quantile) => .Query { line: 0, column: 0, what: exec.NO_ROOM },
+        .Retry(.TextId) => .Value { what: exec.NO_ID },
         .Query { at: .Some(at), what } => {
             let (l, c) = sql.position(text, at)
             .Query { line: l, column: c, what: what.clone() }
@@ -150,14 +153,14 @@ pub fn Lake.restart(mut l: Lake) { if l.rest.len() > 0 { l.rest[0].restart() } }
 fn Lake.top(l: Lake) -> str fails { Error } { if l.root.len() > 0 { l.root.clone() } else { fail no_catalog() } }
 
 /// Where the seeds of a statement's random calls come from, unless `SETSEED` in it says so.
-priv fn chance() -> exec.Luck needs { objstore.Host } {
+priv fn chance() -> exec.Luck needs { std.sys.Clock, std.sys.Random } {
     // Without the system's random bytes the time is a good enough seed: nothing here is a secret.
     let b: Vec<u8> = std.sys.Random.bytes(8) catch { _ => return exec.Luck.seeded(std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now()) }
     exec.Luck.seeded(std.bytes.load_u64_le(b, 0))
 }
 
 /// Where the seeds of the next statement's random calls come from.
-fn Lake.lucky(l: Lake) -> exec.Luck needs { objstore.Host } { l.luck ?? chance() }
+fn Lake.lucky(l: Lake) -> exec.Luck needs { std.sys.Clock, std.sys.Random } { l.luck ?? chance() }
 
 /// Goes on after `s` with the sequence that `SETSEED` in it or before it chose. Clients that share `l` don't choose for each other.
 fn Lake.sow(mut l: Lake, s: Statement) { if l.follows && (s.sown || l.luck is .Some(_)) { l.luck = .Some(s.luck) } }
@@ -451,6 +454,9 @@ pub struct Order {
 
 pub fn Answer.rows(a: Answer) -> u64 { a.runner.ctx.rows(a.table) }
 
+/// Bytes that the statement wrote to temporary files.
+pub fn Answer.spilled(a: Answer) -> u64 { a.runner.ctx.spilled().0 }
+
 /// Whether a value is null.
 pub fn Answer.is_null(a: Answer, row: u64, column: u64) -> bool requires column < a.ids.len() { !a.column(column).has(row) }
 
@@ -691,9 +697,11 @@ priv fn run_flowing(s: Statement, mut r: Runner, pool: objstore.Pool, whole: boo
 
 /// What runs `s` in `ctx`.
 priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableStats>, move ctx: exec.Context, opt: scan.ScanOptions) -> Runner {
+    let uses: Vec<u64> = uses_of(s)
+    let once: Vec<bool> = read_once(s.plan, uses)
     Runner {
         ctx: move ctx, opt: opt, tables: tables.clone(), scans: [], trace: [], stats: move stats,
-        columns: s.columns.clone(), shared: s.shared.clone(), made: [.None for _ in s.shared], uses: uses_of(s), scanned: tables_scanned(s, tables.len()), once: read_once(s.plan, uses_of(s)), params: s.params.clone(),
+        columns: s.columns.clone(), shared: s.shared.clone(), made: [.None for _ in s.shared], uses: move uses, scanned: tables_scanned(s, tables.len()), once: move once, params: s.params.clone(),
         values: [], known: Map.new(), wholes: Map.new(), kept: [], ahead: [], sure: [], begun: false, twins: [], profile: [],
         unseen: if opt.table_order { lone_places(s) } else { [] },
     }
@@ -706,16 +714,20 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
     let every: Vec<u64> = [i for i in 0..r.shared.len()]
     let (_, vis_params) = visible_outside_secure(s.plan, r.shared, s.params)
     let main: Plan = if s.params.len() > 0 && r.opt.takes(.Together) { values_together(mut r, s.plan, vis_params, pool)? } else { s.plan.clone() }
+    let changed: Option<u64> = .None
     for k in 0..s.params.len() {
         if s.params[k].inner {
             r.values.push(exec.Ex { op: .Param, typ: s.params[k].typ, v: k.to_i64() })
             continue
         }
-        let v: exec.Ex = if vis_params[k] { param_value(mut r, k, r.values.clone(), every, pool)? } else { param_value_hidden(mut r, k, r.values.clone(), every, pool)? }
+        let query: Plan = r.params[k].plan.with_params(r.values)?
+        fill_shared(mut r.shared, r.made, every, r.values, changed)?
+        let v: exec.Ex = if vis_params[k] { param_value(mut r, k, query, pool)? } else { param_value_hidden(mut r, k, query, pool)? }
         r.values.push(move v)
+        changed = .Some(k)
     }
-    fill_shared(mut r, every, r.values.clone())?
-    let plan: Plan = main.with_params(r.values)?
+    fill_shared(mut r.shared, r.made, every, r.values, changed)?
+    let plan: Plan = substitute(move main, r.values)?
     if r.opt.takes(.Fuse) { plan = groups_fused(mut r, plan) }
     if r.opt.takes(.Split) { plan = readers_first(mut r, plan, pool)? }
     if r.opt.takes(.Share) { plan = built_once(mut r, plan) }
@@ -791,21 +803,23 @@ priv fn all_columns(items: Vec<(u64, exec.Ex)>) -> bool {
 }
 
 /// Puts `values` into those of the shared queries `which` that haven't run.
-priv fn fill_shared(mut r: Runner, which: Vec<u64>, values: Vec<exec.Ex>) fails { exec.Error } {
-    for i in which { if r.made[i] is .None { r.shared[i] = r.shared[i].with_params(values)? } }
+priv fn fill_shared(mut plans: Vec<Plan>, made: Vec<Option<u64>>, which: Vec<u64>, values: Vec<exec.Ex>, changed: Option<u64> = .None) fails { exec.Error } {
+    for i in which {
+        if made[i] is .Some(_) { continue }
+        // Always settle constants on the first pass. Later passes add just one scalar value.
+        if changed is .Some(k) && !depends(plans[i], [], [k]) { continue }
+        substitute_in(mut plans[i], values)?
+    }
 }
 
-/// Runs value `k`, given the values it may read. `shared` are the shared queries that may need them.
-priv fn param_value(mut r: Runner, k: u64, values: Vec<exec.Ex>, shared: Vec<u64>, pool: objstore.Pool) -> exec.Ex
+/// Runs the query for scalar value `k` after its inputs have been filled.
+priv fn param_value(mut r: Runner, k: u64, plan: Plan, pool: objstore.Pool) -> exec.Ex
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let q: Param = r.params[k].clone()
-    let plan: Plan = q.plan.with_params(values)?
-    fill_shared(mut r, shared, values)?
     let w: Pipe = lower(mut r, plan, [], pool)?
     let t: u64 = store(mut r, w, plan.outputs(), pool)?
     if r.ctx.rows(t) == 1 { r.ctx.load(t)? }
-    let v: exec.Ex = value_of(r.ctx, t, q)?
+    let v: exec.Ex = value_of(r.ctx, t, r.params[k])?
     r.trace.push("value $k is ${v.describe()}")
     v
 }

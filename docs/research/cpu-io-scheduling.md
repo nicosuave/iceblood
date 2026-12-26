@@ -1,5 +1,7 @@
 # CPU and I/O scheduling
 
+What this says of iceblood was so when it was written. Idle workers block since, units at a scan's end are split, and `iceblood serve` lowers the priority of long queries: H1, H2, H6 and H7 in [research.md](../research.md) are current. For many queries at once see [Many clients: scheduling](serve-scheduling.md).
+
 As of 24 December 2026. How other engines schedule CPU work apart from remote I/O, and what iceblood's scan scheduler (`pkg/scan/sched.blood`) lacks. Status per technique is in [research.md](../research.md#worker-and-io-scheduling). The controller for requests in flight has a write-up of its own; here it matters only where it meets the CPU side.
 
 **Conclusions**

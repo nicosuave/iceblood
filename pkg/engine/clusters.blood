@@ -77,9 +77,9 @@ priv fn more_vectors(j: Job, mut o: ledger.Open, move indexes: Vec<scan.VectorIn
 /// Whether an index of `files` would have about as many clusters as `m` has.
 priv fn suits(m: vector.Model, lists: Option<u64>, files: Vec<tabular.Entry>) -> bool {
     let rows: u64 = 0
-    for e in files { rows += e.rows }
+    for e in files { rows = std.u64.saturating_add(rows, e.rows) }
     let (now, wanted): (u64, u64) = (m.centroids.n, lists ?? lists_for(rows))
-    wanted * 2 <= now * 3 && now * 2 <= wanted * 3
+    wanted <= std.u64.saturating_add(now, now / 2) && now <= std.u64.saturating_add(wanted, wanted / 2)
 }
 
 priv fn lists_for(rows: u64) -> u64 { std.num.max(std.num.min(2 * std.f64.sqrt(rows.to_f64()).to_u64(), rows / ROWS_A_LIST), 1) }
@@ -90,22 +90,22 @@ priv fn parts_to_join(parts: Vec<scan.IndexPart>, files: Vec<tabular.Entry>, mor
     let at: Map<str, u64> = Map.new()
     for i in 0..files.len() { at.insert(files[i].url.clone(), i) }
     let (rows, taken): (u64, Map<str, bool>) = (0, Map.new())
-    for e in more { rows += e.rows }
+    for e in more { rows = std.u64.saturating_add(rows, e.rows) }
     // Each with the rows it has of files that are there, and of all.
     let sizes: Vec<(u64, u64, u64)> = []
     for i in 0..parts.len() {
         let (live, all): (u64, u64) = (0, 0)
         for f in parts[i].files {
-            all += f.rows
-            if at.contains(f.path) { live += f.rows }
+            all = std.u64.saturating_add(all, f.rows)
+            if at.contains(f.path) { live = std.u64.saturating_add(live, f.rows) }
         }
         sizes.push((live, i, all))
     }
     sizes.sort()
     let (out, old): (Vec<tabular.Entry>, Vec<str>) = (more.clone(), [])
     for (live, i, all) in sizes {
-        if parts[i].id.len() == 0 || (live > 2 * rows && live > all / 2 && !is_outdated(when, parts[i])) { continue }
-        rows += live
+        if parts[i].id.len() == 0 || (live > std.u64.saturating_mul(2, rows) && live > all / 2 && !is_outdated(when, parts[i])) { continue }
+        rows = std.u64.saturating_add(rows, live)
         old.push(parts[i].id.clone())
         for f in parts[i].files {
             if taken.contains(f.path) { continue }
@@ -116,22 +116,31 @@ priv fn parts_to_join(parts: Vec<scan.IndexPart>, files: Vec<tabular.Entry>, mor
     (move out, move old)
 }
 
+/// The training sample uses a 64-bit count. Row numbers in a part of the index are 32-bit.
+priv fn vector_rows(files: Vec<tabular.Entry>) -> u64 fails { Error } {
+    let rows: u64 = 0
+    for e in files {
+        if e.rows > 0xffff_ffff { fail .Unsupported { what: "a vector index of a data file with more than 4294967295 rows" } }
+        if e.rows > std.u64.MAX - rows { fail .Unsupported { what: "a vector index with more than 2^64 - 1 rows" } }
+        rows += e.rows
+    }
+    rows
+}
+
 /// Finds clusters for column `f`, or none if it has no vectors. `lists` 0 means as many as suit the rows.
-@overflow(wrap)
 priv fn find_clusters(j: Job, o: ledger.Open, f: tabular.Field, metric: vector.Metric, lists: u64, files: Vec<tabular.Entry>, pool: objstore.Pool) -> Option<vector.Model>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     if files.len() == 0 { return .None }
+    let rows: u64 = vector_rows(files)?
     let r: scan.ScanResult<scan.LengthSink> = scan.run<(), scan.LengthSink>(files_of(o, files), scan.length_spec(f.name), pool, j.limits.scan, (), scan.LengthSink { dims: .None }) catch { e => fail scan_error(e) }
     let .Some(dims) = r.sink.dims else { return .None }
     if dims > 65_536 { fail .Unsupported { what: "indexes of vectors with more than 65536 elements" } }
-    let rows: u64 = 0
-    for e in files { rows += e.rows }
     let k: u64 = lists
     if k == 0 { k = lists_for(rows) }
     // What the memory has room for.
     let most: u64 = std.num.max(j.limits.memory / 8 / (dims * 4), 256)
-    let every: u64 = std.num.max(rows / std.num.min(k * SAMPLE, most), 1)
+    let every: u64 = std.num.max(rows / std.num.min(std.u64.saturating_mul(k, SAMPLE), most), 1)
     let sampling: u64 = pool.trace.begin("sample vectors")
     let s: scan.ScanResult<scan.SampleSink> = scan.run<(), scan.SampleSink>(files_of(o, files), scan.vector_spec(f.name, dims), pool, j.limits.scan, (), scan.SampleSink { dims: dims, every: every, taken: [] }) catch { e => fail scan_error(e) }
     let xs: Vec<f32> = s.sink.finish()
@@ -164,6 +173,16 @@ priv struct Workshop {
     priv held: u64 = std.u64.MAX,
 }
 
+/// Take whole files up to the memory limit. A single file can exceed it, but must fit a part.
+priv fn vector_part_end(files: Vec<tabular.Entry>, from: u64, most: u64) -> (u64, u64) requires from < files.len() {
+    let (end, rows): (u64, u64) = (from + 1, files[from].rows)
+    while end < files.len() && rows <= most && files[end].rows <= most - rows {
+        rows += files[end].rows
+        end += 1
+    }
+    (end, rows)
+}
+
 /// Makes index parts for column `f` of data files `files`, and adds each to the table as soon as it is made.
 /// They have the vectors too if they should, unless those are doubles: distances from these
 /// rounded to floats wouldn't be exact. `props` are set with them. Files that a part with the same clusters covers already are taken from there,
@@ -171,10 +190,11 @@ priv struct Workshop {
 ///
 /// A part that is larger than the memory allows is made in temporary files. Without a place for those, parts are as small as they have to be,
 /// but of one data file at least.
-@overflow(wrap)
 priv fn attach_vectors(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, m: vector.Model, how: Making, files: Vec<tabular.Entry>, props: Vec<(str, str)>, moved: Vec<Rewrite>, before: tabular.Table, mut lake: Lake, pool: objstore.Pool)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
+    // Incremental additions can reuse the centroids without training. Check every file before publishing the first part.
+    let _ = vector_rows(files)?
     let keep: bool = how.whole && f.nested[1].typ == .Float
     let d: u64 = m.centroids.dims
     // Of each row two codes with their factors and maybe the vector, and all of it again when it is put in order.
@@ -186,14 +206,9 @@ priv fn attach_vectors(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, 
     for x in move blobs { if x.part.can_merge(m, keep) { fit.push(move x) } }
     let from: u64 = 0
     while from < files.len() {
-        let mine: Vec<tabular.Entry> = []
-        let rows: u64 = 0
-        while from < files.len() && (mine.len() == 0 || rows + files[from].rows <= most) {
-            rows += files[from].rows
-            mine.push(files[from].clone())
-            from += 1
-        }
-        if rows > 0xffff_ffff { fail .Unsupported { what: "an index of a data file with four billion rows or more" } }
+        let (end, rows) = vector_part_end(files, from, most)
+        let mine: Vec<tabular.Entry> = [e.clone() for e in files[from..end]]
+        from = end
         let at = Workshop {}
         if rows > fits && j.limits.dir.len() > 0 {
             let (pid, nonce) = std.sys.Fs.temp_seed(j.limits.dir)
@@ -217,7 +232,6 @@ fn new_scratch(root: str, dir: str) needs { std.sys.Fs } fails { Error } {
 }
 
 /// Makes the part of the data files `mine` and adds it to the table. `last` says that no more follow.
-@overflow(wrap)
 priv fn attach_part(j: Job, mut o: ledger.Open, f: tabular.Field, name: str, m: vector.Model, how: Making, keep: bool, mine: Vec<tabular.Entry>, last: bool, props: Vec<(str, str)>, fit: Vec<scan.VectorBlob>, moved: Vec<Rewrite>, before: tabular.Table, at: Workshop, mut lake: Lake, pool: objstore.Pool)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
