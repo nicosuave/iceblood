@@ -381,17 +381,16 @@ DROP SCHEMA archive CASCADE;
 - **Constraints**: `ALTER TABLE t ADD CONSTRAINT positive CHECK (total > 0)`, `ADD PRIMARY KEY (id)`, and `ADD UNIQUE (id, region)` check the existing rows first; `DROP CONSTRAINT positive` removes one. Before changing the type or collation of a column used in a `CHECK`, drop the constraint and add it back afterwards in the same transaction. See [Constraints](#constraints).
 - **Partitioning**: A new spec applies to new files. Existing files keep theirs, and queries prune both. `rewrite_data_files` moves old files to the current spec.
 - **`CREATE OR REPLACE TABLE`** keeps the old snapshots for time travel, unlike `DROP TABLE` followed by `CREATE TABLE`.
-- **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage (renaming tables without a catalog is not supported).
+- **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage. `RENAME TO` for a table on local disk moves its directory; since Iceberg metadata has absolute paths, the manifests, manifest lists, and position delete files of all snapshots are written again, while data files stay as they are. A rename that is interrupted is finished by the next statement that opens the table. Snapshots and time travel are kept, the metadata log starts anew. Tables in object storage without a catalog, tables of format version 1, and tables with a search index can't be renamed that way. A table with triggers can't be renamed anywhere: drop them first.
 
 ## Views
 
-<!-- not run: ALTER VIEW needs a catalog -->
 ```sql
 CREATE VIEW sales.recent (id, region) AS
   SELECT id, region FROM sales.orders WHERE placed_at > TIMESTAMP '2026-01-01';
 CREATE OR REPLACE VIEW sales.recent AS
   SELECT * FROM sales.orders WHERE region = 'eu';
-ALTER VIEW sales.recent RENAME TO european;   -- catalog only
+ALTER VIEW sales.recent RENAME TO european;
 DROP VIEW sales.european;
 ```
 
