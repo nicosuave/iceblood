@@ -14,8 +14,8 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
-| Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
-| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
+| Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version`, `PRAGMA enable_profiling`, `PRAGMA disable_profiling` |
+| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, `duckdb_extensions()`, `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM`, [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | [Maintenance](maintenance.md) | `CALL system.<procedure>(...)`. `CHECKPOINT`, `VACUUM`, and `ANALYZE` are accepted for scripts written for DuckDB and do nothing: every commit is durable, and the procedures compact files and collect statistics |
@@ -76,10 +76,12 @@ EXECUTE recent(region := 'eu');
 | `verify_files` | `false` | `true` [verifies](parquet.md#verifying-files) page checksums, UTF-8 text and decimals of data files, as `--verify-files` does |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
+| `enable_logging`, `logging_level`, `logging_mode`, `logging_storage`, `enabled_log_types`, `disabled_log_types` | `false`, `INFO`, `LEVEL_ONLY`, `memory`, `""`, `""` | Controls DuckDB-compatible SQL logging (`QueryLog`, `FileSystem`, `HTTP`, `UserLog`). See [Tracing and SQL profiling](tracing.md#sql-logging-and-profiling) |
+| `enable_profiling`, `profiling_output`, `profiling_mode`, `profiling_coverage`, `custom_profiling_settings`, `tracked_metrics` | `""`, `""`, `standard`, `SELECT`, `{}`, `[]` | Controls DuckDB-compatible SQL profiling output (`query_tree`, `query_tree_optimizer`, `json`, `html`, `graphviz`, `no_output`). See [Tracing and SQL profiling](tracing.md#sql-logging-and-profiling) |
 
 `SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. `RESET` of `default_order`, `default_null_order`, `default_collation`, and `immediate_transaction_mode` goes back to the default instead, as in DuckDB. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `schema`, and `search_path` have one value for both.
 
-Options about DuckDB's progress bar, caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW timezone`, `memory_limit`, `search_path`, `temp_directory`, or `default_null_order` returns one. `SHOW` followed by any other name describes a table. All other options are errors.
+Options about DuckDB's progress bar, caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW` works for `timezone`, `memory_limit`, `search_path`, `temp_directory`, `default_null_order`, and the logging and profiling options. `SHOW` followed by any other name describes a table. All other options are errors.
 
 ## Names
 

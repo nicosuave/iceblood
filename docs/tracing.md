@@ -78,5 +78,44 @@ The standard variables apply. Variables named `OTEL_EXPORTER_OTLP_TRACES_*` take
 
 ## Current limitations
 
-- Traces only. Metrics and logs aren't exported.
+- OTLP export covers traces only; metrics and logs are not exported over OTLP.
 - OTLP over HTTP with protobuf only: no gRPC, no JSON, and no client certificates.
+
+## SQL logging and profiling
+
+In addition to OTLP tracing and `--profile`, iceblood implements DuckDB's SQL logging and profiling interfaces for session-local inspection and file export.
+
+### Logging (`CALL enable_logging`, `duckdb_logs`)
+
+```sql
+CALL enable_logging('FileSystem');
+SELECT count(*) FROM 'orders.parquet';
+SELECT op, path, sum(bytes) FROM duckdb_logs_parsed('FileSystem') GROUP BY op, path;
+CALL disable_logging();
+CALL truncate_duckdb_logs();
+```
+
+- **Procedures**:
+  - `CALL enable_logging([type | types], [level := 'INFO'], [storage := 'memory'|'stdout'|'file'], [storage_path := '<path>'], [storage_config := {...}])`
+  - `CALL disable_logging()` — disables recording while preserving in-memory entries.
+  - `CALL truncate_duckdb_logs()` — clears in-memory entries and contexts (and truncates CSV log files when using file storage).
+  - `CALL write_log(message, [type := 'UserLog'], [level := 'INFO'])` — emits a log entry if enabled and accepted by level and type filters.
+- **Settings**: `enable_logging`, `logging_level` (`TRACE`..`FATAL`), `logging_mode` (`LEVEL_ONLY`, `ENABLE_SELECTED`, `DISABLE_SELECTED`), `logging_storage` (`memory`, `stdout`, `file`), `enabled_log_types`, and `disabled_log_types`.
+- **Views & functions**: `duckdb_logs()` / `duckdb_logs`, `duckdb_log_contexts()` / `duckdb_log_contexts`, `duckdb_logs_parsed([type])`, and `parse_duckdb_log_message(type, message)`.
+- **Recorded events**: `QueryLog` (executed SQL statements), `FileSystem` (local file `OPEN`, `READ`, `WRITE` operations with paths, byte counts, and offsets), `HTTP` (object-store and catalog requests from `pkg/trace`), and `UserLog`.
+- **File storage**: a `.csv` `storage_path` writes a single denormalized CSV file; a directory path (or `storage_config := {'normalize': true}`) writes `duckdb_log_contexts.csv` and `duckdb_log_entries.csv`.
+
+### Profiling output (`PRAGMA enable_profiling`, `profiling_output`)
+
+```sql
+PRAGMA enable_profiling = 'json';
+SET profiling_output = '/tmp/profile.json';
+SET custom_profiling_settings = '{"CPU_TIME": true, "LATENCY": true, "OPERATOR_TIMING": true, "OPERATOR_CARDINALITY": true}';
+SELECT region, sum(total) FROM orders GROUP BY region;
+PRAGMA disable_profiling;
+```
+
+- **Formats**: `query_tree` (default when `PRAGMA enable_profiling` has no value), `query_tree_optimizer` (includes planner/optimizer phase timings), `json`, `html`, `graphviz`, and `no_output`.
+- **Settings**: `enable_profiling` (`enable_profile`), `profiling_output` (`profile_output`, overwritten per profiled statement), `profiling_mode` (`standard`, `detailed`, `all`), `profiling_coverage` (`SELECT` or `ALL`), `custom_profiling_settings`, and `tracked_metrics`.
+- When `profiling_output` is empty and format is not `no_output`, the CLI prints the rendered profile to `stderr`.
+

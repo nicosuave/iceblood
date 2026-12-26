@@ -1,0 +1,666 @@
+/// DuckDB's SQL logging, as in 2.0.1: `CALL enable_logging(..)`, `disable_logging()`, `truncate_duckdb_logs()`, `duckdb_logs`,
+/// `duckdb_log_contexts()`, `duckdb_logs_parsed(..)` and `parse_duckdb_log_message(..)`.
+///
+/// A session logs its own statements. A server doesn't log: its clients share the sessions of its engines, so each would read the others'
+/// statements. It has `--profile` and traces for that.
+namespace engine
+
+@derive(Copy, Eq, Show)
+priv enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+    Fatal
+}
+
+@derive(Copy, Eq, Show)
+priv enum LogMode {
+    LevelOnly
+    EnableSelected
+    DisableSelected
+}
+
+@derive(Copy, Eq, Show)
+priv enum LogStorage {
+    Memory
+    Stdout
+    File
+}
+
+priv struct LogConfig {
+    priv enabled: bool = false,
+    priv level: LogLevel = .Info,
+    priv mode: LogMode = .LevelOnly,
+    priv storage: LogStorage = .Memory,
+    priv enabled_types: Vec<str> = [],
+    priv disabled_types: Vec<str> = [],
+    priv storage_path: str = "",
+    priv normalize: Option<bool> = .None,
+    priv delim: str = ",",
+}
+
+priv struct LogContext {
+    priv id: u64,
+    priv transaction_id: u64,
+    priv query_id: u64,
+}
+
+priv struct LogEntry {
+    priv context_id: u64,
+    priv time_us: i64,
+    priv typ: str,
+    priv level: str,
+    priv message: str,
+}
+
+/// How much a session keeps of its log. The older half goes once it is more, also when it is in a file.
+priv const MOST_LOGGED: u64 = 65_536
+priv const MOST_LOGGED_BYTES: u64 = 67_108_864
+
+/// A session's log.
+priv struct DuckLogs {
+    priv config: LogConfig = LogConfig {},
+    /// Those of `entries`, by their ids.
+    priv contexts: Vec<LogContext> = [],
+    priv entries: Vec<LogEntry> = [],
+    /// The bytes of the messages in `entries`.
+    priv bytes: u64 = 0,
+    priv next_context: u64 = 1,
+    priv next_query: u64 = 1,
+    priv next_tx: u64 = 1,
+    priv active_tx: u64 = 0,
+    /// So many of `entries` and `contexts` are in the file, or were taken for standard output.
+    priv said: u64 = 0,
+    priv said_contexts: u64 = 0,
+}
+
+/// Per-statement logging tracking handle.
+@derive(Copy)
+priv struct LogRun {
+    priv active: bool = false,
+    priv fs_started: bool = false,
+    priv http_wanted: bool = false,
+    priv query_id: u64 = 0,
+    priv context_id: u64 = 0,
+}
+
+priv fn log_level_rank(l: LogLevel) -> u64 {
+    match l {
+        .Trace => 0,
+        .Debug => 1,
+        .Info => 2,
+        .Warn => 3,
+        .Error => 4,
+        .Fatal => 5,
+    }
+}
+
+priv fn log_level_name(l: LogLevel) -> str {
+    match l {
+        .Trace => "TRACE",
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+        .Fatal => "FATAL",
+    }
+}
+
+priv fn parse_log_level(text: str) -> Result<LogLevel, Error> {
+    match std.text.upper(text.trim()) {
+        "TRACE" => .Ok(.Trace),
+        "DEBUG" => .Ok(.Debug),
+        "INFO" => .Ok(.Info),
+        "WARN" | "WARNING" => .Ok(.Warn),
+        "ERROR" => .Ok(.Error),
+        "FATAL" => .Ok(.Fatal),
+        _ => .Err(said("$text isn't a logging_level: there are TRACE, DEBUG, INFO, WARN, ERROR and FATAL")),
+    }
+}
+
+priv fn parse_log_mode(text: str) -> Result<LogMode, Error> {
+    match std.text.upper(text.trim()) {
+        "LEVEL_ONLY" => .Ok(.LevelOnly),
+        "ENABLE_SELECTED" => .Ok(.EnableSelected),
+        "DISABLE_SELECTED" => .Ok(.DisableSelected),
+        _ => .Err(said("$text isn't a logging_mode: there are LEVEL_ONLY, ENABLE_SELECTED and DISABLE_SELECTED")),
+    }
+}
+
+priv fn log_mode_name(m: LogMode) -> str {
+    match m {
+        .LevelOnly => "LEVEL_ONLY",
+        .EnableSelected => "ENABLE_SELECTED",
+        .DisableSelected => "DISABLE_SELECTED",
+    }
+}
+
+priv fn parse_log_storage(text: str) -> Result<LogStorage, Error> {
+    match std.text.lower(text.trim()) {
+        "memory" => .Ok(.Memory),
+        "stdout" => .Ok(.Stdout),
+        "file" => .Ok(.File),
+        _ => .Err(said("$text isn't a logging_sink: there are memory, stdout and file")),
+    }
+}
+
+priv fn log_storage_name(s: LogStorage) -> str {
+    match s {
+        .Memory => "memory",
+        .Stdout => "stdout",
+        .File => "file",
+    }
+}
+
+priv fn split_log_types(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let trimmed: str = part.trim().clone()
+        if trimmed.len() > 0 && !out.any(|x: str| -> bool { std.text.eq_ignore_ascii_case(x, trimmed) }) { out.push(move trimmed) }
+    }
+    out
+}
+
+priv fn has_type(types: Vec<str>, target: str) -> bool { types.any(|t: str| -> bool { std.text.eq_ignore_ascii_case(t, target) }) }
+
+/// The types that there are, with the level of their entries.
+priv const LOG_TYPES: [(str, LogLevel); 3] = [("QueryLog", .Info), ("HTTP", .Debug), ("FileSystem", .Trace)]
+
+/// Whether an entry of `typ` at `level` is logged.
+priv fn should_record_log(lake: Lake, typ: str, level: LogLevel) -> bool {
+    let cfg: view LogConfig = lake.logs.config
+    if !cfg.enabled || !lake.follows || log_level_rank(level) < log_level_rank(cfg.level) { return false }
+    match cfg.mode {
+        .LevelOnly => true,
+        .EnableSelected => has_type(cfg.enabled_types, typ),
+        .DisableSelected => !has_type(cfg.disabled_types, typ),
+    }
+}
+
+/// Validates and applies a logging option in `SET` / `PRAGMA`.
+priv fn apply_log_option(mut lake: Lake, name: str, value: str) -> str fails { Error } {
+    match name {
+        "enable_logging" => {
+            let on: bool = match std.text.lower(value) {
+                "true" | "1" | "on" | "t" | "yes" => true,
+                "false" | "0" | "off" | "f" | "no" => false,
+                _ => fail said("enable_logging is true or false"),
+            }
+            lake.logs.config.enabled = on
+            if on { "true" } else { "false" }
+        }
+        "logging_level" => {
+            let l: LogLevel = parse_log_level(value)?
+            lake.logs.config.level = l
+            log_level_name(l)
+        }
+        "logging_mode" => {
+            let m: LogMode = parse_log_mode(value)?
+            lake.logs.config.mode = m
+            log_mode_name(m)
+        }
+        "logging_sink" => {
+            let s: LogStorage = parse_log_storage(value)?
+            lake.logs.config.storage = s
+            log_storage_name(s)
+        }
+        "enabled_log_types" => {
+            let types: Vec<str> = split_log_types(value)
+            let joined: str = std.text.join(types, ",")
+            lake.logs.config.enabled_types = move types
+            joined
+        }
+        "disabled_log_types" => {
+            let types: Vec<str> = split_log_types(value)
+            let joined: str = std.text.join(types, ",")
+            lake.logs.config.disabled_types = move types
+            joined
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Resets one logging option back to its default.
+priv fn reset_log_option(mut lake: Lake, name: str) {
+    match name {
+        "enable_logging" => { lake.logs.config.enabled = false }
+        "logging_level" => { lake.logs.config.level = .Info }
+        "logging_mode" => { lake.logs.config.mode = .LevelOnly }
+        "logging_sink" => { lake.logs.config.storage = .Memory }
+        "enabled_log_types" => { lake.logs.config.enabled_types = [] }
+        "disabled_log_types" => { lake.logs.config.disabled_types = [] }
+        _ => {}
+    }
+}
+
+priv fn sync_log_options(mut lake: Lake) {
+    let pairs: [(str, str); 6] = [
+        ("enable_logging", if lake.logs.config.enabled { "true" } else { "false" }),
+        ("logging_level", log_level_name(lake.logs.config.level)),
+        ("logging_mode", log_mode_name(lake.logs.config.mode)),
+        ("logging_sink", log_storage_name(lake.logs.config.storage)),
+        ("enabled_log_types", std.text.join(lake.logs.config.enabled_types, ",")),
+        ("disabled_log_types", std.text.join(lake.logs.config.disabled_types, ",")),
+    ]
+    for (k, v) in pairs {
+        lake.kept.options = [o.clone() for o in lake.kept.options if o.0 != k]
+        lake.kept.options.push((k.clone(), v.clone()))
+    }
+}
+
+/// Whether `name` is a DuckDB session logging or profiling procedure.
+priv fn is_session_procedure(name: str) -> bool {
+    name is "enable_logging" | "disable_logging" | "truncate_duckdb_logs" | "enable_profiling" | "disable_profiling"
+}
+
+/// Runs a session-level DuckDB procedure (`CALL enable_logging(...)`, etc.).
+priv fn run_session_procedure(j: Job, call: sql.ProcCall, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if !lake.follows { fail said("a server's logging and profiling settings can't be changed by its clients") }
+    match call.name {
+        "enable_logging" => call_enable_logging(j, call, mut lake)?,
+        "disable_logging" => {
+            if call.args.len() > 0 { fail located(j.text, at_error(call.at, "disable_logging takes no arguments")) }
+            lake.logs.config.enabled = false
+            sync_log_options(mut lake)
+        }
+        "truncate_duckdb_logs" => {
+            if call.args.len() > 0 { fail located(j.text, at_error(call.at, "truncate_duckdb_logs takes no arguments")) }
+            truncate_logs(mut lake)?
+        }
+        "enable_profiling" => call_enable_profiling(j, call, mut lake)?,
+        "disable_profiling" => {
+            if call.args.len() > 0 { fail located(j.text, at_error(call.at, "disable_profiling takes no arguments")) }
+            disable_profiling_state(mut lake)
+        }
+        _ => fail located(j.text, at_error(call.at, "there is no procedure ${call.name}")),
+    }
+    let a: Answer = nothing(j, pool)?
+    a.silent = true
+    a
+}
+
+priv fn call_enable_logging(j: Job, call: sql.ProcCall, mut lake: Lake) needs { std.sys.Fs } fails { Error } {
+    let cfg: LogConfig = lake.logs.config.clone()
+    let level: Option<LogLevel> = .None
+    let typed: bool = false
+    for i in 0..call.args.len() {
+        let a: view sql.ProcArg = call.args[i]
+        if a.name.len() == 0 {
+            if i > 0 { fail located(j.text, at_error(a.at, "enable_logging takes at most one positional argument (the log type or list of types)")) }
+            apply_log_type_arg(j.text, a, mut cfg)?
+            typed = true
+            continue
+        }
+        match a.name {
+            "log_type" | "log_types" => {
+                apply_log_type_arg(j.text, a, mut cfg)?
+                typed = true
+            }
+            "level" => {
+                let .Text { text } = a.value else { fail located(j.text, at_error(a.at, "enable_logging: level should be text")) }
+                level = .Some(parse_log_level(text)?)
+            }
+            "storage" | "sink" => {
+                let .Text { text } = a.value else { fail located(j.text, at_error(a.at, "enable_logging: storage should be text")) }
+                cfg.storage = parse_log_storage(text)?
+            }
+            "storage_path" | "sink_path" => {
+                let .Text { text } = a.value else { fail located(j.text, at_error(a.at, "enable_logging: storage_path should be text")) }
+                cfg.storage_path = text.clone()
+                cfg.storage = .File
+            }
+            "storage_config" | "sink_config" => apply_storage_config(j.text, a, mut cfg)?,
+            _ => fail located(j.text, at_error(a.at, "enable_logging takes no argument ${a.name}")),
+        }
+    }
+    if cfg.storage == .File && cfg.storage_path.len() == 0 { fail located(j.text, at_error(call.at, "enable_logging: a file needs its storage_path")) }
+    if level is .Some(l) { cfg.level = l } else if typed {
+        // The lowest one at which each of the types is logged.
+        for (name, l) in LOG_TYPES { if has_type(cfg.enabled_types, name) && log_level_rank(l) < log_level_rank(cfg.level) { cfg.level = l } }
+    }
+    cfg.enabled = true
+    if cfg.storage != lake.logs.config.storage || cfg.storage_path != lake.logs.config.storage_path {
+        // Another place gets what comes from now on.
+        lake.logs.said = lake.logs.entries.len()
+        lake.logs.said_contexts = lake.logs.contexts.len()
+    }
+    let before: LogConfig = std.mem.replace<LogConfig>(mut lake.logs.config, move cfg)
+    // A path that can't be written is refused here and not by a later statement.
+    flush_logs(mut lake) catch { e => {
+        lake.logs.config = move before
+        fail e
+    } }
+    sync_log_options(mut lake)
+}
+
+priv fn apply_log_type_arg(text: str, a: sql.ProcArg, mut cfg: LogConfig) fails { Error } {
+    match a.value {
+        .Null => {}
+        .Text { text: t } => {
+            cfg.mode = .EnableSelected
+            cfg.enabled_types = split_log_types(t)
+            known_log_types(text, a.at, cfg.enabled_types)?
+        }
+        .List { items } => {
+            cfg.mode = .EnableSelected
+            let out: Vec<str> = []
+            for item in items {
+                let trimmed: str = item.trim().clone()
+                if trimmed.len() > 0 && !has_type(out, trimmed) { out.push(move trimmed) }
+            }
+            known_log_types(text, a.at, out)?
+            cfg.enabled_types = move out
+        }
+        _ => fail located(text, at_error(a.at, "enable_logging: log type should be text or a list of texts")),
+    }
+}
+
+priv fn known_log_types(text: str, at: u64, types: Vec<str>) fails { Error } {
+    for t in types { if !LOG_TYPES.any(|k: (str, LogLevel)| -> bool { std.text.eq_ignore_ascii_case(k.0, t) }) { fail located(text, at_error(at, "there is no log type $t: there are QueryLog, HTTP and FileSystem")) } }
+}
+
+priv fn apply_storage_config(text: str, a: sql.ProcArg, mut cfg: LogConfig) fails { Error } {
+    let .Pairs { items } = a.value else { fail located(text, at_error(a.at, "enable_logging: storage_config should be a map or struct")) }
+    for (k, v) in items {
+        match std.text.lower(k) {
+            "path" => {
+                cfg.storage_path = v.clone()
+                cfg.storage = .File
+            }
+            "normalize" => {
+                cfg.normalize = .Some(match std.text.lower(v) {
+                    "true" | "1" | "yes" | "on" => true,
+                    "false" | "0" | "no" | "off" => false,
+                    _ => fail located(text, at_error(a.at, "storage_config.normalize should be true or false")),
+                })
+            }
+            "delim" | "separator" => { if v.len() > 0 { cfg.delim = v.clone() } }
+            "buffer_size" => {}
+            _ => fail located(text, at_error(a.at, "storage_config has no $k: there are path, normalize and delim")),
+        }
+    }
+}
+
+priv fn arg_as_text(text: str, a: sql.ProcArg) -> str fails { Error } {
+    match a.value {
+        .Text { text: s } | .Number { text: s } => s.clone(),
+        .Flag { on } => if on { "true" } else { "false" },
+        .Null => "",
+        _ => fail located(text, at_error(a.at, "expected a text value")),
+    }
+}
+
+/// Logs a message of the statement that `run` stands for, or that starts now.
+priv fn log_entry(mut lake: Lake, mut run: LogRun, time_us: i64, typ: str, level: LogLevel, move message: str) {
+    if run.context_id == 0 {
+        run.context_id = lake.logs.next_context
+        lake.logs.next_context += 1
+        let tx: u64 = lake.logs.active_tx
+        if tx == 0 {
+            tx = lake.logs.next_tx
+            lake.logs.next_tx += 1
+        }
+        lake.logs.contexts.push(LogContext { id: run.context_id, transaction_id: tx, query_id: run.query_id })
+    }
+    lake.logs.bytes += message.len()
+    lake.logs.entries.push(LogEntry { context_id: run.context_id, time_us: time_us, typ: typ.clone(), level: log_level_name(level), message: move message })
+}
+
+/// Drops the older half of a log that has become too long.
+priv fn shorten_logs(mut l: DuckLogs) {
+    if l.entries.len() <= MOST_LOGGED && l.bytes <= MOST_LOGGED_BYTES { return }
+    let gone: u64 = (l.entries.len() + 1) / 2
+    l.entries = [e.clone() for e in l.entries[gone..]]
+    l.bytes = 0
+    for e in l.entries { l.bytes += e.message.len() }
+    l.said = std.u64.saturating_sub(l.said, gone)
+    let first: u64 = if l.entries.len() > 0 { l.entries[0].context_id } else { l.next_context }
+    let kept: Vec<LogContext> = [c.clone() for c in l.contexts if c.id >= first]
+    l.said_contexts = std.u64.saturating_sub(l.said_contexts, l.contexts.len() - kept.len())
+    l.contexts = move kept
+}
+
+/// Empties the log, and its files.
+priv fn truncate_logs(mut lake: Lake) needs { std.sys.Fs } fails { Error } {
+    lake.logs.entries = []
+    lake.logs.contexts = []
+    lake.logs.bytes = 0
+    lake.logs.said = 0
+    lake.logs.said_contexts = 0
+    if lake.logs.config.storage == .File { for (path, _) in log_files(lake.logs.config) { if std.sys.Fs.exists(path) ?? false { std.sys.Fs.write(path, []) catch { e => fail .Disk { what: "$e" } } } } }
+}
+
+/// Notes transaction start / end for `duckdb_log_contexts.transaction_id`.
+priv fn note_log_transaction(mut lake: Lake, s: sql.Statement) {
+    match s {
+        .Begin { .. } => {
+            lake.logs.active_tx = lake.logs.next_tx
+            lake.logs.next_tx += 1
+        }
+        .Commit | .Rollback => { lake.logs.active_tx = 0 }
+        _ => {}
+    }
+}
+
+/// Starts the log of a statement. One that can't be written any more fails the next statement before that does anything, except those that
+/// change the settings.
+priv fn begin_log_statement(mut lake: Lake, s: sql.Statement, text: str, pool: objstore.Pool) -> LogRun needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if !lake.logs.config.enabled || !lake.follows { return LogRun {} }
+    let run = LogRun { active: true, query_id: lake.logs.next_query }
+    lake.logs.next_query += 1
+    if should_record_log(lake, "QueryLog", .Info) { log_entry(mut lake, mut run, std.sys.Clock.wall().ns / 1000, "QueryLog", .Info, text.clone()) }
+    let settles: bool = s is .Keep { .. } || (if s is .Maintain { task: .Call { call } } { is_session_procedure(call.name) } else { false })
+    let done: Result<(), Error> = try flush_logs(mut lake)
+    if done is .Err(e) && !settles { fail e }
+    if should_record_log(lake, "FileSystem", .Trace) {
+        pool.fs_log_start()
+        run.fs_started = true
+    }
+    run.http_wanted = should_record_log(lake, "HTTP", .Debug)
+    run
+}
+
+/// Logs what the statement read, wrote and requested. It is over, so it doesn't fail for its log.
+priv fn finish_log_statement(mut lake: Lake, mut run: LogRun, rec: Option<trace.Recording>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    if !run.active { return }
+    let (wall, now): (i64, u64) = (std.sys.Clock.wall().ns / 1000, std.perf.now_ns())
+    if run.fs_started {
+        for ev in pool.fs_log_stop() {
+            let at: i64 = wall - (std.u64.saturating_sub(now, ev.perf_ns) / 1000).to_i64()
+            log_entry(mut lake, mut run, at, "FileSystem", .Trace, format_fs_message(ev))
+        }
+    }
+    if run.http_wanted { if rec is .Some(r) { for sp in r.spans {
+        if sp.kind != .Client || sp.get(trace.FIRST_BYTE) is .None { continue }
+        let at: i64 = wall - (std.u64.saturating_sub(now, sp.from_ns) / 1000).to_i64()
+        log_entry(mut lake, mut run, at, "HTTP", .Debug, format_http_message(sp, at))
+    } } }
+    let _ = try flush_logs(mut lake)
+    shorten_logs(mut lake.logs)
+}
+
+priv fn format_fs_message(ev: objstore.FsEvent) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"fs\":\"LocalFileSystem\",\"path\":")
+    std.json.push_str(mut out, ev.path)
+    out.push_str(",\"op\":")
+    std.json.push_str(mut out, ev.op)
+    if ev.op != "OPEN" { out.push_str(",\"bytes\":\"${ev.bytes}\",\"pos\":\"${ev.pos}\"") }
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_http_message(sp: trace.Span, at: i64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"request\":{\"type\":")
+    std.json.push_str(mut out, if sp.get("http.request.method") is .Some(.Text { s }) { s } else { sp.name.clone() })
+    out.push_str(",\"url\":")
+    std.json.push_str(mut out, if sp.get("url.full") is .Some(.Text { s }) { s } else { "" })
+    let us: u64 = sp.elapsed() / 1000
+    out.push_str(",\"start_time\":\"${format_log_timestamp(at)}\",\"duration_ms\":\"${us / 1000}\",\"duration_us\":\"$us\"},\"response\":{\"status\":\"${sp.number("http.response.status_code")}\"}}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- Storage flushing (stdout / file CSV) ----
+
+priv fn csv_cell(s: str, delim: str) -> str {
+    if !s.contains(delim) && !s.contains("\"") && !s.contains("\n") && !s.contains("\r") { return s.clone() }
+    "\"${s.replace("\"", "\"\"")}\""
+}
+
+priv fn format_log_timestamp(time_us: i64) -> str { "${exec.show_kind(.Timestamp, exec.Wide.of(time_us))}+00" }
+
+priv fn use_normalized_files(cfg: LogConfig) -> bool {
+    if cfg.normalize is .Some(b) { return b }
+    !std.text.lower(cfg.storage_path).ends_with(".csv")
+}
+
+/// The files of a log, and their first lines.
+priv fn log_files(cfg: LogConfig) -> Vec<(str, str)> {
+    let (contexts, entries): (Vec<str>, Vec<str>) = (["context_id", "scope", "connection_id", "transaction_id", "query_id", "thread_id"], ["timestamp", "type", "log_level", "message"])
+    if !use_normalized_files(cfg) {
+        contexts.append_cloned(entries)
+        return [(cfg.storage_path.clone(), std.text.join(contexts, cfg.delim))]
+    }
+    let sep: str = if cfg.storage_path.ends_with("/") { "" } else { "/" }
+    [("${cfg.storage_path}${sep}duckdb_log_contexts.csv", std.text.join(contexts, cfg.delim)), ("${cfg.storage_path}${sep}duckdb_log_entries.csv", "context_id${cfg.delim}${std.text.join(entries, cfg.delim)}")]
+}
+
+/// Adds to the files what they don't have yet. Standard output is for the program: see [[Lake.take_stdout_logs]].
+priv fn flush_logs(mut lake: Lake) needs { std.sys.Fs } fails { Error } {
+    let to: LogStorage = lake.logs.config.storage
+    if to == .File && lake.logs.config.storage_path.len() > 0 { add_to_files(lake.logs) catch { e => fail .Disk { what: "the log can't be written: $e" } } }
+    if to != .Stdout {
+        lake.logs.said = lake.logs.entries.len()
+        lake.logs.said_contexts = lake.logs.contexts.len()
+    }
+}
+
+priv fn add_to_files(l: DuckLogs) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d: str = l.config.delim.clone()
+    let files: Vec<(str, str)> = log_files(l.config)
+    let whole: bool = files.len() == 1
+    for i in 0..files.len() {
+        let lines: std.bytes.Bytes = std.bytes.Bytes.new()
+        if whole || i == 1 {
+            for e in l.entries[l.said..] {
+                if whole { lines.push_str("${context_cells(context_of(l, e.context_id), d)}$d") } else { lines.push_str("${e.context_id}$d") }
+                lines.push_str("${entry_cells(e, d)}\n")
+            }
+        } else { for c in l.contexts[l.said_contexts..] { lines.push_str("${context_cells(c, d)}\n") } }
+        let dir: str = parent_dir(files[i].0)
+        if dir.len() > 0 && !(std.sys.Fs.exists(dir)?) { std.sys.Fs.make_dir_all(dir)? }
+        let f: std.os.Fd = std.sys.Fs.open(files[i].0, .Append)?
+        let wrote: Result<(), std.sys.IoError> = try {
+            if std.sys.Fs.stat(files[i].0)?.len == 0 { std.sys.Fs.write_all(f, std.bytes.of_str("${files[i].1}\n"))? }
+            std.sys.Fs.write_all(f, lines.view_of())?
+        }
+        std.sys.Fs.close(move f)?
+        wrote?
+    }
+}
+
+priv fn context_cells(c: LogContext, d: str) -> str { "${c.id}${d}CONNECTION${d}1$d${c.transaction_id}$d${c.query_id}$d" }
+
+priv fn entry_cells(e: LogEntry, d: str) -> str { "${csv_cell(format_log_timestamp(e.time_us), d)}$d${e.typ}$d${e.level}$d${csv_cell(e.message, d)}" }
+
+/// Contexts are in the order of their ids, and none is missing.
+priv fn context_of(l: DuckLogs, id: u64) -> LogContext { l.contexts[id - l.contexts[0].id].clone() }
+
+priv fn parent_dir(path: str) -> str {
+    let k: u64 = path.rfind("/") catch { std.NotFound => return "" }
+    if k == 0 { "/" } else { path[0..k].clone() }
+}
+
+/// Takes the lines of a log to standard output that are new since the last call, for a program that has one.
+pub fn Lake.take_stdout_logs(mut l: Lake) -> Vec<str> {
+    if l.logs.config.storage != .Stdout { return [] }
+    let d: str = l.logs.config.delim.clone()
+    let out: Vec<str> = ["${e.context_id}$d${entry_cells(e, d)}" for e in l.logs.entries[l.logs.said..]]
+    l.logs.said = l.logs.entries.len()
+    out
+}
+
+// ---- Table functions & bare views ----
+
+priv fn is_log_table_fn(low: str) -> bool { low is "duckdb_logs" | "duckdb_log_contexts" | "duckdb_logs_parsed" }
+
+/// Opens calls to `duckdb_logs()`, `duckdb_log_contexts()`, and `duckdb_logs_parsed([type])`.
+priv fn open_log_calls(calls: Vec<sql.TableRef>, view: Vec<str>, text: str, known: Vec<exec.Ex>, lake: Lake, mut out: Vec<TableInfo>) fails { Error } {
+    for c in calls {
+        let .Function { name, args, named, at, .. } = c else { continue }
+        let low: str = std.text.lower(name)
+        if !is_log_table_fn(low) { continue }
+        if named.len() > 0 { fail located(text, at_error(at, "$low takes no named arguments")) }
+        let parsed: bool = low == "duckdb_logs_parsed"
+        if args.len() != (if parsed { 1 } else { 0 }) { fail located(text, at_error(at, "$low takes ${if parsed { "the log type" } else { "no arguments" }}")) }
+        let filter: Option<str> = if args.len() == 1 {
+            let b: Binder = new_binder([], known)
+            .Some(one_text(mut b, args[0], at) catch { e => fail located(text, e) })
+        } else { .None }
+        out.push(view_info(call_path(at, view), ViewInfo { query: log_calls_query(text, at, low, filter, lake)?, columns: [], space: [] }))
+    }
+}
+
+priv fn typed_values_query(cols: Vec<(str, str)>, move rows: Vec<Vec<sql.Expr>>) -> sql.Query {
+    let named: Vec<str> = ["c$i" for i in 0..cols.len()]
+    let empty: bool = rows.len() == 0
+    let data: Vec<Vec<sql.Expr>> = if empty { [[sql.Expr.Null for _ in cols]] } else { move rows }
+    let items: Vec<sql.SelectItem> = []
+    for i in 0..cols.len() {
+        let to = sql.TypeName { name: cols[i].1.clone(), params: [] }
+        items.push(sql.SelectItem { expr: sql.Expr.Cast { arg: sql.Expr.Column { path: [named[i].clone()], at: 0 }, to: to }, alias: cols[i].0.clone(), text: cols[i].0.clone() })
+    }
+    let values = sql.Query { with: [], body: sql.Body.Values { rows: move data }, order: [], limit: [], offset: [] }
+    let q: sql.Query = sql.select_from(move items, [sql.TableRef.Derived { query: move values, alias: "logs", columns: move named }], [])
+    if empty { q.limit = [sql.Expr.Number { text: "0" }] }
+    q
+}
+
+priv fn log_calls_query(text: str, at: u64, name: str, filter: Option<str>, lake: Lake) -> sql.Query fails { Error } {
+    let .Some(want) = filter else { return if name == "duckdb_logs" { log_entries_query(lake) } else { log_table_query(name, lake)? } }
+    let fields: str = match std.text.lower(want) {
+        "filesystem" => "p.fs, p.path, p.op, p.bytes, p.pos",
+        "http" => "p.request, p.response",
+        "querylog" => "p.message",
+        _ => fail located(text, at_error(at, "there is no log type $want: there are QueryLog, HTTP and FileSystem")),
+    }
+    let body: str = "SELECT * EXCLUDE (message, p), $fields FROM (SELECT *, parse_duckdb_log_message('$want', message) AS p FROM r WHERE type ILIKE '$want')"
+    let q: sql.Query = sql.parse(body) catch { sql.SyntaxError { at: k, what } => fail syntax_error(body, k, what) }
+    q.with = [sql.Cte { name: "r", columns: [], query: [log_table_query("duckdb_logs", lake)?], recursive: false }]
+    q
+}
+
+/// The query of the view `duckdb_logs` or of the contexts.
+priv fn log_table_query(name: str, lake: Lake) -> sql.Query fails { Error } {
+    if name == "duckdb_log_contexts" {
+        let rows: Vec<Vec<sql.Expr>> = [[number_of(c.id), word("CONNECTION"), number_of(1), number_of(c.transaction_id), number_of(c.query_id), sql.Expr.Null] for c in lake.logs.contexts]
+        return typed_values_query([("context_id", "ubigint"), ("scope", "varchar"), ("connection_id", "ubigint"), ("transaction_id", "ubigint"), ("query_id", "ubigint"), ("thread_id", "ubigint")], move rows)
+    }
+    let body: str = "SELECT c.*, e.* EXCLUDE (context_id) FROM e JOIN c USING (context_id)"
+    let q: sql.Query = sql.parse(body) catch { sql.SyntaxError { at, what } => fail syntax_error(body, at, what) }
+    q.with = [sql.Cte { name: "e", columns: [], query: [log_entries_query(lake)], recursive: false }, sql.Cte { name: "c", columns: [], query: [log_table_query("duckdb_log_contexts", lake)?], recursive: false }]
+    q
+}
+
+priv fn number_of(n: u64) -> sql.Expr { sql.Expr.Number { text: "$n" } }
+
+priv fn log_entries_query(lake: Lake) -> sql.Query {
+    let rows: Vec<Vec<sql.Expr>> = [[number_of(e.context_id), word(format_log_timestamp(e.time_us)), word(e.typ), word(e.level), word(e.message)] for e in lake.logs.entries]
+    typed_values_query([("context_id", "ubigint"), ("timestamp", "timestamptz"), ("type", "varchar"), ("log_level", "varchar"), ("message", "varchar")], move rows)
+}
+
+/// `parse_duckdb_log_message(type, message)`: the message as a struct.
+priv fn bind_parse_log_message(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fails { exec.Error } {
+    if args[0].op != .Const || args[0].typ != .Text { fail at_error(c.at, "parse_duckdb_log_message takes a constant log type as its first argument") }
+    let msg: exec.Ex = cast_any(mut b, args[1], .Text)?
+    let text: str = match std.text.lower(args[0].s) {
+        "filesystem" => "{'fs': m->>'$.fs', 'path': m->>'$.path', 'op': m->>'$.op', 'bytes': (m->>'$.bytes')::bigint, 'pos': (m->>'$.pos')::bigint}",
+        "http" => "{'request': {'type': m->>'$.request.type', 'url': m->>'$.request.url', 'start_time': (m->>'$.request.start_time')::timestamptz, 'duration_ms': (m->>'$.request.duration_ms')::bigint, 'duration_us': (m->>'$.request.duration_us')::bigint}, 'response': {'status': m->>'$.response.status'}}",
+        "querylog" => "{'message': m}",
+        _ => fail at_error(c.at, "there is no log type ${args[0].s}: there are QueryLog, HTTP and FileSystem"),
+    }
+    in_sql(mut b, ["m"], [move msg], "case when m is not null then $text end")?
+}

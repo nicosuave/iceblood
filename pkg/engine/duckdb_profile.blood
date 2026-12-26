@@ -1,0 +1,482 @@
+/// DuckDB's profiling settings, as in 2.0.1: `PRAGMA enable_profiling`, `profiling_output`, `profiling_coverage` and `tracked_metrics`,
+/// with the formats `query_tree`, `query_tree_optimizer`, `json`, `graphviz` and `no_output`. A server leaves them alone.
+namespace engine
+
+@derive(Copy, Eq, Show)
+priv enum ProfileFormat {
+    Off
+    QueryTree
+    Json
+    QueryTreeOptimizer
+    NoOutput
+    Graphviz
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProfileMode {
+    Standard
+    Detailed
+    All
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProfileCoverage {
+    Select
+    All
+}
+
+/// Session-scoped DuckDB profiling configuration and last rendered output, kept on [[Lake]].
+priv struct DuckProfiling {
+    priv format: ProfileFormat = .Off,
+    priv output: str = "",
+    priv mode: ProfileMode = .Standard,
+    priv coverage: ProfileCoverage = .Select,
+    /// Patterns such as `query.*`.
+    priv tracked_metrics: Vec<str> = ["*"],
+    priv pending_output: Option<str> = .None,
+}
+
+/// An operator, with those that it reads from.
+priv struct ProfileNode {
+    priv name: str,
+    priv typ: str,
+    priv seconds: f64,
+    priv rows: u64,
+    /// What a scan read, or `None` for another operator.
+    priv scanned: Option<Scanned>,
+    priv notes: Vec<(str, str)>,
+    priv children: Vec<ProfileNode>,
+}
+
+@derive(Copy)
+priv struct Scanned {
+    priv rows: u64,
+    priv bytes: u64,
+    priv groups: u64,
+    priv groups_there: u64,
+}
+
+priv struct QueryProfile {
+    priv sql: str,
+    priv seconds: f64,
+    priv rows: u64,
+    /// The metrics that belong to no operator: their group, their name and the value as JSON.
+    priv metrics: Vec<(str, str, str)>,
+    priv phases: Vec<(str, f64)>,
+    priv children: Vec<ProfileNode>,
+}
+
+// ---- Option parsing & validation ----
+
+priv fn parse_profile_format(value: str) -> Result<(ProfileFormat, str), Error> {
+    match std.text.lower(value.trim()) {
+        "" | "false" | "0" | "off" | "disabled" | "none" => .Ok((.Off, "")),
+        "true" | "1" | "on" | "query_tree" => .Ok((.QueryTree, "query_tree")),
+        "json" => .Ok((.Json, "json")),
+        "query_tree_optimizer" => .Ok((.QueryTreeOptimizer, "query_tree_optimizer")),
+        "no_output" => .Ok((.NoOutput, "no_output")),
+        "graphviz" => .Ok((.Graphviz, "graphviz")),
+        _ => .Err(said("$value isn't a profiling format: there are query_tree, json, query_tree_optimizer, no_output and graphviz")),
+    }
+}
+
+priv fn parse_profile_mode(value: str) -> Result<(ProfileMode, str), Error> {
+    match std.text.lower(value.trim()) {
+        "standard" => .Ok((.Standard, "standard")),
+        "detailed" => .Ok((.Detailed, "detailed")),
+        "all" => .Ok((.All, "all")),
+        _ => .Err(said("$value isn't a profiling_mode: there are standard, detailed and all")),
+    }
+}
+
+priv fn parse_profile_coverage(value: str) -> Result<(ProfileCoverage, str), Error> {
+    match std.text.lower(value.trim()) {
+        "select" => .Ok((.Select, "SELECT")),
+        "all" => .Ok((.All, "ALL")),
+        _ => .Err(said("$value isn't a profiling_coverage: there are SELECT and ALL")),
+    }
+}
+
+priv fn parse_tracked_metrics(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cleaned: str = value.trim().clone()
+    if cleaned.starts_with("[") && cleaned.ends_with("]") && cleaned.len() >= 2 { cleaned = cleaned[1..cleaned.len() - 1].clone() }
+    for part in cleaned.split(",") {
+        let item: str = std.text.lower(part.trim().replace("'", "").replace("\"", ""))
+        if item.len() > 0 && !out.contains(item) { out.push(move item) }
+    }
+    out
+}
+
+/// Validates and applies a profiling option in `SET` / `PRAGMA`.
+priv fn apply_profile_option(mut lake: Lake, name: str, value: str) -> str fails { Error } {
+    match name {
+        "enable_profiling" => {
+            let (fmt, shown) = parse_profile_format(value)?
+            lake.profiling.format = fmt
+            shown
+        }
+        "profiling_output" => {
+            lake.profiling.output = value.clone()
+            value.clone()
+        }
+        "profiling_mode" => {
+            let (m, shown) = parse_profile_mode(value)?
+            lake.profiling.mode = m
+            shown
+        }
+        "profiling_coverage" => {
+            let (c, shown) = parse_profile_coverage(value)?
+            lake.profiling.coverage = c
+            shown
+        }
+        "tracked_metrics" => {
+            let ms: Vec<str> = parse_tracked_metrics(value)
+            let shown: str = "[${std.text.join(ms, ", ")}]"
+            lake.profiling.tracked_metrics = move ms
+            shown
+        }
+        _ => value.clone(),
+    }
+}
+
+priv fn reset_profile_option(mut lake: Lake, name: str) {
+    match name {
+        "enable_profiling" => { lake.profiling.format = .Off }
+        "profiling_output" => { lake.profiling.output = "" }
+        "profiling_mode" => { lake.profiling.mode = .Standard }
+        "profiling_coverage" => { lake.profiling.coverage = .Select }
+        "tracked_metrics" => { lake.profiling.tracked_metrics = ["*"] }
+        _ => {}
+    }
+}
+
+priv fn sync_profile_option(mut lake: Lake, key: str, value: str) {
+    lake.kept.options = [o.clone() for o in lake.kept.options if o.0 != key]
+    lake.kept.options.push((key.clone(), value.clone()))
+}
+
+priv fn disable_profiling_state(mut lake: Lake) {
+    lake.profiling.format = .Off
+    sync_profile_option(mut lake, "enable_profiling", "")
+}
+
+priv fn call_enable_profiling(j: Job, call: sql.ProcCall, mut lake: Lake) fails { Error } {
+    let set: Vec<(str, str)> = []
+    for i in 0..call.args.len() {
+        let a: view sql.ProcArg = call.args[i]
+        let option: str = match a.name {
+            "" if i == 0 => "enable_profiling",
+            "format" => "enable_profiling",
+            "save_location" => "profiling_output",
+            "mode" => "profiling_mode",
+            "coverage" => "profiling_coverage",
+            "metrics" => "tracked_metrics",
+            _ => fail located(j.text, at_error(a.at, "enable_profiling takes format, save_location, mode, coverage and metrics")),
+        }
+        set.push((option, if a.value is .List { items } { std.text.join(items, ",") } else { arg_as_text(j.text, a)? }))
+    }
+    if !set.any(|x: (str, str)| -> bool { x.0 == "enable_profiling" }) { set.push(("enable_profiling", "query_tree")) }
+    for (option, value) in set {
+        let shown: str = apply_profile_option(mut lake, option, value)?
+        sync_profile_option(mut lake, option, shown)
+    }
+}
+
+/// Whether `s` is a profiling configuration statement (which should never overwrite the query profile output).
+priv fn is_profiling_config_stmt(s: sql.Statement) -> bool {
+    match s {
+        .Keep { keep: .Option { name, .. } } | .Keep { keep: .ResetOption { name, .. } } => {
+            name is "enable_profiling" | "enable_profile" | "disable_profiling" | "disable_profile"
+                | "profiling_output" | "profile_output" | "profiling_mode" | "profiling_coverage"
+                | "tracked_metrics"
+        }
+        .Maintain { task: .Call { call } } => call.name is "enable_profiling" | "disable_profiling",
+        _ => false,
+    }
+}
+
+/// Whether profiling should be recorded and emitted for statement `s`.
+priv fn should_profile_stmt(lake: Lake, s: sql.Statement) -> bool {
+    let p: view DuckProfiling = lake.profiling
+    if p.format is .Off | .NoOutput || !lake.follows || is_profiling_config_stmt(s) || s is .Explain { .. } { return false }
+    match p.coverage {
+        .Select => s is .Query { .. },
+        .All => true,
+    }
+}
+
+/// Takes pending console profile output (when `profiling_output` is empty) so a CLI can print it to stderr.
+pub fn Lake.take_profile_output(mut l: Lake) -> Option<str> { std.mem.replace<Option<str>>(mut l.profiling.pending_output, .None) }
+
+// ---- Building QueryProfile from execution & trace ----
+
+priv fn ns_to_sec(ns: u64) -> f64 { ns.to_f64() / 1_000_000_000.0 }
+
+priv fn operator_type_of(plain: str) -> str {
+    let low: str = std.text.lower(plain)
+    if low.starts_with("scan ") || low == "scan" {
+        if low.contains(".parquet") { return "PARQUET_SCAN" }
+        if low.contains(".csv") { return "CSV_SCAN" }
+        if low.contains(".json") { return "JSON_SCAN" }
+        return "TABLE_SCAN"
+    }
+    if low.starts_with("filter") { return "FILTER" }
+    if low.starts_with("compute") { return "PROJECTION" }
+    let words: Vec<str> = low.split(" ")
+    if words.len() > 1 && words[1].starts_with("join") { return "HASH_JOIN" }
+    if low.starts_with("into one group") { return "UNGROUPED_AGGREGATE" }
+    if low.starts_with("into groups") { return "HASH_GROUP_BY" }
+    if low.starts_with("into the first") { return "TOP_N" }
+    if low.starts_with("sort") { return "ORDER_BY" }
+    if low.starts_with("unnest") { return "UNNEST" }
+    if low.starts_with("into ") { return "RESULT_COLLECTOR" }
+    if low.contains("join") { return "HASH_JOIN" }
+    if low.contains("group") { return "HASH_GROUP_BY" }
+    if low.contains("sort") { return "ORDER_BY" }
+    "EXPRESSION_SCAN"
+}
+
+priv fn scan_notes(s: scan.ScanStats) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, n) in [("Total Files Read", s.files), ("Files Skipped", s.files_pruned), ("Row Groups Skipped", s.groups_pruned), ("Pages", s.cursors.pages)] { if n > 0 { out.push((name.clone(), "$n")) } }
+    out
+}
+
+/// The stages of a pipeline, from the last down to the one that reads.
+priv fn build_pipeline_node(p: Profile) -> ProfileNode {
+    let read = scan.ScanStats {}
+    for (_, sc) in p.scans { read.add(sc) }
+    let scanned: Option<Scanned> = if p.scans.len() > 0 { .Some(Scanned { rows: read.rows_in, bytes: read.cursors.bytes_read, groups: read.groups, groups_there: read.groups + read.groups_pruned }) } else { .None }
+    let under: Vec<ProfileNode> = []
+    if p.stages.len() == 0 {
+        let notes: Vec<(str, str)> = [("Step", p.what.clone())]
+        notes.append_cloned(scan_notes(read))
+        return ProfileNode { name: operator_type_of(p.what), typ: operator_type_of(p.what), seconds: ns_to_sec(p.ns), rows: p.rows, scanned: scanned, notes: move notes, children: [] }
+    }
+    for s in p.stages {
+        let ns: u64 = if s.is_alone() { s.alone_ns } else if s.busy_ns > 0 { s.busy_ns } else { p.ns / p.stages.len() }
+        let notes: Vec<(str, str)> = [("Step", s.what.clone())]
+        if s.guess is .Some(g) { notes.push(("Estimated Cardinality", "${rounded(g)}")) }
+        if is_source(s) { notes.append_cloned(scan_notes(read)) }
+        let typ: str = operator_type_of(s.plain)
+        let kids: Vec<ProfileNode> = std.mem.take<Vec<ProfileNode>>(mut under)
+        under.push(ProfileNode { name: typ.clone(), typ: typ, seconds: ns_to_sec(ns), rows: if s.is_alone() { p.rows } else { s.rows }, scanned: if is_source(s) { scanned } else { .None }, notes: move notes, children: move kids })
+    }
+    under.try_pop() ?? ProfileNode { name: "RESULT_COLLECTOR", typ: "RESULT_COLLECTOR", seconds: 0.0, rows: 0, scanned: .None, notes: [], children: [] }
+}
+
+priv fn rows_between(nodes: Vec<ProfileNode>) -> u64 {
+    let n: u64 = 0
+    for x in nodes { n += x.rows + rows_between(x.children) }
+    n
+}
+
+priv fn seconds_in(nodes: Vec<ProfileNode>) -> f64 {
+    let s: f64 = 0.0
+    for x in nodes { s += x.seconds + seconds_in(x.children) }
+    s
+}
+
+priv fn collect_phases(rec: trace.Recording) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for s in rec.spans {
+        if s.name is "parse" | "open tables" | "bind" | "optimize" | "read statistics" | "apply statistics" | "plan reads ahead" | "look for indexes" | "choose files" | "set up" | "run" {
+            out.push((s.name.clone(), ns_to_sec(s.elapsed())))
+        }
+    }
+    out
+}
+
+priv fn build_query_profile(text: str, a: Answer, total_ns: u64, rec: trace.Recording, peak: (u64, u64)) -> QueryProfile {
+    let steps: Vec<ProfileNode> = []
+    let read = Scanned { rows: 0, bytes: 0, groups: 0, groups_there: 0 }
+    let waited: u64 = 0
+    for p in a.runner.profile {
+        if p.what == "read metadata for statistics" && p.stages.len() == 0 && p.scans.len() == 0 { continue }
+        for (_, sc) in p.scans {
+            read.rows += sc.rows_in
+            read.bytes += sc.cursors.bytes_read
+            read.groups += sc.groups
+            read.groups_there += sc.groups + sc.groups_pruned
+            waited += sc.queued_ns
+        }
+        waited += p.wait_ns
+        steps.push(build_pipeline_node(p))
+    }
+    // The last pipeline makes the result. What the others made is below it.
+    let below: Vec<ProfileNode> = if steps.try_pop() is .Some(last) {
+        last.children.append_cloned(steps)
+        [move last]
+    } else { [] }
+    let children: Vec<ProfileNode> = [ProfileNode { name: "RESULT_COLLECTOR", typ: "RESULT_COLLECTOR", seconds: 0.0, rows: a.rows(), scanned: .None, notes: [], children: move below }]
+    let phases: Vec<(str, f64)> = collect_phases(rec)
+    let (wrote, again) = a.runner.ctx.spilled()
+    let metrics: Vec<(str, str, str)> = [("io", "total_bytes_read", "${read.bytes + again}"), ("io", "total_bytes_written", "$wrote")]
+    // In DuckDB's groups: its planner binds, and its physical planner makes the operators.
+    let groups: Vec<(str, Vec<str>)> = [("optimizer", ["optimize", "read statistics", "apply statistics", "look for indexes"]), ("physical_planner", ["choose files", "plan reads ahead", "set up"]), ("planner", ["open tables", "bind"])]
+    for (group, names) in groups {
+        let sum: f64 = 0.0
+        for (name, s) in phases {
+            if !names.contains(name) { continue }
+            sum += s
+            metrics.push((group.clone(), if name == "bind" { "binding_time" } else { name.replace(" ", "_") }, json_f64(s)))
+        }
+        metrics.push((group.clone(), "total_time", json_f64(sum)))
+    }
+    for (group, name, value) in [
+        ("query", "cpu_time", json_f64(seconds_in(children))), ("query", "sql", json_text(text)), ("query", "total_bytes_scanned", "${read.bytes}"), ("query", "total_intermediate_rows", "${rows_between(children) - a.rows()}"),
+        ("query", "total_row_groups_scanned", "${read.groups}"), ("query", "total_row_groups_to_scan", "${read.groups_there}"), ("query", "total_rows_scanned", "${read.rows}"), ("query", "total_time", json_f64(ns_to_sec(total_ns))),
+        ("system", "blocked_thread_time", json_f64(ns_to_sec(waited))), ("system", "peak_buffer_memory", "${most_held(a.runner, peak)}"), ("system", "total_bytes_spilled", "$wrote"),
+    ] { metrics.push((group.clone(), name.clone(), value.clone())) }
+    QueryProfile { sql: text.clone(), seconds: ns_to_sec(total_ns), rows: a.rows(), metrics: move metrics, phases: move phases, children: move children }
+}
+
+/// Writes the profile of a statement that is over, or keeps it for [[Lake.take_profile_output]].
+priv fn emit_duckdb_profile(mut lake: Lake, text: str, a: Answer, total_ns: u64, rec: trace.Recording, peak: (u64, u64)) needs { std.sys.Fs } fails { Error } {
+    let qp: QueryProfile = build_query_profile(text, a, total_ns, rec, peak)
+    let rendered: str = match lake.profiling.format {
+        .Json => render_profile_json(qp, lake.profiling.tracked_metrics),
+        .QueryTreeOptimizer => render_profile_query_tree(qp, true),
+        .Graphviz => render_profile_graphviz(qp),
+        _ => render_profile_query_tree(qp, false),
+    }
+    if lake.profiling.output.len() == 0 {
+        lake.profiling.pending_output = .Some(move rendered)
+        return
+    }
+    std.sys.Fs.write(lake.profiling.output, std.bytes.of_str(rendered)) catch { e => fail .Disk { what: "the profile can't be written: $e" } }
+}
+
+// ---- JSON ----
+
+/// Whether one of `patterns` names the metric: `*`, `query.*` or `query.sql`.
+priv fn tracks_metric(patterns: Vec<str>, group: str, name: str) -> bool { patterns.any(|p: str| -> bool { p == "*" || p == "$group.*" || p == "$group.$name" }) }
+
+priv fn json_f64(x: f64) -> str { if std.f64.is_finite(x) { json.real_text(x) } else { "0.0" } }
+
+priv fn metrics_json(fields: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for (k, v) in fields { out.push("\"$k\": $v") }
+    "{${std.text.join(out, ", ")}}"
+}
+
+priv fn node_json(n: ProfileNode, patterns: Vec<str>) -> str {
+    let all: Vec<(str, str)> = []
+    if n.scanned is .Some(s) { all.push(("bytes_scanned", "${s.bytes}")) }
+    all.push(("extra_info", metrics_json([(x.0.clone(), json_text(x.1)) for x in n.notes])))
+    all.push(("intermediate_rows", if n.typ == "RESULT_COLLECTOR" { "0" } else { "${n.rows}" }))
+    all.push(("name", json_text(n.name)))
+    if n.scanned is .Some(s) { for (k, v) in [("row_groups_scanned", s.groups), ("rows_scanned", s.rows), ("total_row_groups_to_scan", s.groups_there)] { all.push((k.clone(), "$v")) } }
+    all.push(("timing", json_f64(n.seconds)))
+    all.push(("type", json_text(n.typ)))
+    let shown: Vec<(str, str)> = [x.clone() for x in all if tracks_metric(patterns, "operator", x.0)]
+    if n.children.len() > 0 { shown.push(("children", "[${std.text.join([node_json(c, patterns) for c in n.children], ", ")}]")) }
+    metrics_json(shown)
+}
+
+/// DuckDB's JSON of version 2: metrics by group, the operators among them.
+priv fn render_profile_json(p: QueryProfile, patterns: Vec<str>) -> str {
+    let out: Vec<(str, str)> = []
+    for group in ["io", "operator", "optimizer", "physical_planner", "planner", "query", "system"] {
+        if group == "operator" {
+            if patterns.any(|x: str| -> bool { x == "*" || x.starts_with("operator.") }) { out.push((group.clone(), "[${std.text.join([node_json(c, patterns) for c in p.children], ", ")}]")) }
+            continue
+        }
+        let fields: Vec<(str, str)> = [(m.1.clone(), m.2.clone()) for m in p.metrics if m.0 == group && tracks_metric(patterns, group, m.1)]
+        if fields.len() > 0 { out.push((group.clone(), metrics_json(fields))) }
+    }
+    "${metrics_json(out)}\n"
+}
+
+// ---- Query Tree renderer ----
+
+priv fn format_secs(s: f64) -> str {
+    let us: u64 = if s > 0.0 && std.f64.is_finite(s) { (s * 1_000_000.0).to_u64() } else { 0 }
+    let whole: u64 = us / 1_000_000
+    let frac: u64 = (us % 1_000_000) / 100
+    let d0: u64 = frac / 1000
+    let d1: u64 = frac / 100 % 10
+    let d2: u64 = frac / 10 % 10
+    let d3: u64 = frac % 10
+    "$whole.$d0$d1$d2${d3}s"
+}
+
+priv fn box_center(text: str, width: u64) -> str {
+    let n: u64 = std.text.char_count(text)
+    let shown: str = if n > width { "${text[..std.text.floor_char_boundary(text, width - 3)]}..." } else { text.clone() }
+    let pad: u64 = width - std.num.min(n, width)
+    let left: u64 = pad / 2
+    let right: u64 = pad - left
+    "│${std.text.repeat(" ", left)}$shown${std.text.repeat(" ", right)}│"
+}
+
+priv fn push_tree_node(n: ProfileNode, indent: u64, mut lines: Vec<str>) {
+    let pad: str = std.text.repeat("  ", indent)
+    let w: u64 = 34
+    let bar: str = std.text.repeat("─", w)
+    lines.push("$pad┌$bar┐")
+    lines.push("$pad${box_center(n.name, w)}")
+    lines.push("$pad├$bar┤")
+    lines.push("$pad${box_center("${n.rows} rows / ${format_secs(n.seconds)}", w)}")
+    for (k, v) in n.notes {
+        if k == "Step" && v.len() > 0 { lines.push("$pad${box_center(v, w)}") }
+    }
+    lines.push("$pad└$bar┘")
+    for i in 0..n.children.len() {
+        lines.push("$pad        │")
+        push_tree_node(n.children[i], if n.children.len() > 1 { indent + 1 } else { indent }, mut lines)
+    }
+}
+
+priv fn render_profile_query_tree(p: QueryProfile, with_optimizer: bool) -> str {
+    let w: u64 = 48
+    let bar: str = std.text.repeat("─", w)
+    let lines: Vec<str> = [
+        "┌$bar┐",
+        box_center("Query Profiling Information", w),
+        "└$bar┘",
+        p.sql.clone(),
+        "┌$bar┐",
+        box_center("Total Time: ${format_secs(p.seconds)}  Rows: ${p.rows}", w),
+        "└$bar┘",
+    ]
+    for child in p.children { push_tree_node(child, 0, mut lines) }
+    if with_optimizer && p.phases.len() > 0 {
+        lines.push("")
+        lines.push("┌$bar┐")
+        lines.push(box_center("Optimizer / Planner Phases", w))
+        lines.push("├$bar┤")
+        for (name, sec) in p.phases {
+            let entry: str = "$name: ${format_secs(sec)}"
+            lines.push(box_center(entry, w))
+        }
+        lines.push("└$bar┘")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+// ---- Graphviz DOT renderer ----
+
+priv fn dot_escape(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") }
+
+priv fn push_dot_node(n: ProfileNode, parent_id: u64, mut next_id: u64, mut lines: Vec<str>) {
+    let id: u64 = next_id
+    next_id += 1
+    let label: str = "${dot_escape(n.name)}\\nTime: ${format_secs(n.seconds)}\\nRows: ${n.rows}"
+    lines.push("  node$id [label=\"$label\"];")
+    lines.push("  node$parent_id -> node$id;")
+    for c in n.children { push_dot_node(c, id, mut next_id, mut lines) }
+}
+
+priv fn render_profile_graphviz(p: QueryProfile) -> str {
+    let lines: Vec<str> = [
+        "digraph G {",
+        "  node [shape=box, style=rounded, fontname=\"monospace\"];",
+        "  node0 [label=\"QUERY\\nTotal Time: ${format_secs(p.seconds)}\\nRows: ${p.rows}\"];",
+    ]
+    let next_id: u64 = 1
+    for c in p.children { push_dot_node(c, 0, mut next_id, mut lines) }
+    lines.push("}\n")
+    std.text.join(lines, "\n")
+}
