@@ -4,7 +4,8 @@
 
 Every query in a transaction must see the snapshot that the transaction first read, with its own changes. A COMMIT may fail for
 a conflict, and then leaves nothing. One that comes through must not have changed a row that another commit changed since that
-snapshot, and the table must then have the changes of both. At the end three sessions at once add one to the same row, by UPDATE and
+snapshot, and the table must then have the changes of both. Some drop the table and make it again, and then no other change may come between.
+At the end three sessions at once add one to the same row, by UPDATE and
 by MERGE, each after it has read the row in its transaction: the row must have the sum of what was committed. With --catalog the table is in the REST catalog that
 ICEBERG_CATALOG_URI names.
 """
@@ -114,8 +115,9 @@ def main():
         parts = R.choice(["", " PARTITIONED BY (g)"])
         if CATALOG:
             sessions[0].ask("DROP TABLE IF EXISTS t")
-        sessions[0].ask(f"CREATE TABLE t (id BIGINT, g BIGINT, x BIGINT){parts} WITH ({props}, 'format-version' = '{R.choice([2, 3])}')")
-        now, following, counts = {}, 0, {"commits": 0, "conflicts": 0, "late": 0}
+        table = f"CREATE TABLE t (id BIGINT, g BIGINT, x BIGINT){parts} WITH ({props}, 'format-version' = '{R.choice([2, 3])}')"
+        sessions[0].ask(table)
+        now, following, counts = {}, 0, {"commits": 0, "conflicts": 0, "late": 0, "renewed": 0}
 
         def written(before, after):
             return {i for i in before.keys() | after.keys() if before.get(i) != after.get(i)}
@@ -137,6 +139,9 @@ def main():
                     counts["conflicts"] += 1
                 else:
                     if ours:
+                        assert s.renewals == counts["renewed"], (step, "a change of a table that is gone")
+                        assert not s.renews or s.base == now, (step, "dropped with another's changes")
+                        counts["renewed"] += s.renews
                         both = ours & written(s.base, now)
                         assert not both, (step, "changed by both", sorted(both)[:9])
                         counts["commits"] += 1
@@ -151,9 +156,21 @@ def main():
                 continue
             if s.open and s.base is None:
                 s.base, s.view, s.ours, s.late = now, now, set(), False
+                s.renews, s.renewals = False, counts["renewed"]
             seen = s.view if s.open else now
             if doing < 0.6:
                 assert s.rows() == seen, (step, "query")
+                continue
+            if s.open and doing < 0.63:
+                s.rows()
+                s.ask("DROP TABLE t")
+                assert ("t",) not in s.ask("SHOW TABLES"), (step, "after DROP")
+                s.ask(table)
+                s.ask(f"INSERT INTO t SELECT i, i % 4, {step} FROM range({following}, {following + 30}) r(i)")
+                s.view = {i: (i % 4, step) for i in range(following, following + 30)}
+                following += 30
+                s.ours |= set(s.base) | set(s.view)
+                s.renews = True
                 continue
             # Under snapshot isolation two MERGEs may both insert a row that neither found.
             kind = R.choice(["insert", "insert", "update", "add", "delete", "part", "match", "merge" if isolation == "serializable" else "match"])
@@ -167,7 +184,14 @@ def main():
             change = (kind, a, b, step)
             if s.open:
                 s.late = s.late or not s.ours and s.base != now
-            s.ask(spelled(change))
+            try:
+                s.ask(spelled(change))
+            except iceblood.Error as e:
+                # The table that the transaction read is no more.
+                assert s.open and s.renewals < counts["renewed"] and "since this transaction first read it" in str(e), (step, str(e))
+                s.ask("ROLLBACK")
+                s.open = False
+                continue
             after = model(seen, change)
             if s.open:
                 s.ours |= written(seen, after)
@@ -178,7 +202,7 @@ def main():
             if s.open:
                 s.ask("ROLLBACK")
         added, lost = race(sessions)
-        print(f"seed {SEED}: {counts['commits']} commits, {counts['late']} of a table that was behind when it was first changed, {counts['conflicts']} conflicts, {len(now)} rows, {isolation}{parts}; one added {added} times to one row, {lost} times refused")
+        print(f"seed {SEED}: {counts['commits']} commits, {counts['late']} of a table that was behind when it was first changed, {counts['conflicts']} conflicts, {counts['renewed']} times made again, {len(now)} rows, {isolation}{parts}; one added {added} times to one row, {lost} times refused")
 
 
 main()
