@@ -22,6 +22,8 @@ priv struct Worker<S> {
     priv bar: Option<i64>,
     /// The same strings when text orders the scan. `bar_text` is what `bar` is the place of.
     priv words: Vec<Vec<u8>>,
+    /// Room for the values of a wide column as its sieve knows them, see [[parquet.fold_wide]].
+    priv folded: Vec<i64>,
     priv bar_text: Vec<u8>,
     /// Whether the sink has enough rows up to `bar_text`, so that others level with it aren't wanted either.
     priv shut: bool = false,
@@ -43,6 +45,16 @@ priv struct Worker<S> {
     /// Of the bytes in the chunks of the last local units, how many were decoded. Older units count less.
     priv offered: u64 = 0,
     priv used: u64 = 0,
+    /// The rank of the part of a file that is run in windows, and how many of its rows were.
+    priv part: u64 = 0,
+    priv part_rows: u64 = 0,
+    /// The worker's number, how many row groups it should read in a row, and how the one it reads relates to those before.
+    priv me: u64 = 0,
+    priv stretch: u64 = 1,
+    priv now: Following = Following {},
+    /// The row groups of which the sink holds rows, and those of which it no longer does.
+    priv held: Vec<u64> = [],
+    priv freed: Vec<u64> = [],
 }
 
 /// Rows after which the selectivity of a costly screen is judged, and the share it may keep, one in this many.
@@ -196,7 +208,7 @@ priv fn new_worker<S>(spec: ScanSpec, move sink: S) -> Worker<S> {
         asked: Vec.filled<u64>(parquet.BATCH_WORDS, 0),
         firsts: [],
         bar: .None,
-        words: [],
+        words: [], folded: [],
         bar_text: [],
         stats: ScanStats {},
     }
@@ -445,12 +457,16 @@ priv fn run_unit<C, S: Sink<C>>(
     let pace = Pace { began: began }
     if u.rivals is .Some(_) && (pass is .Whole | .Deliver) { w.sink.begin_part(shared) }
     let base: u64 = 0
+    let in_order: bool = spec.emit_ordered && (pass is .Whole | .Deliver)
+    if in_order { begin_run(mut w, shared, u.seq_rank) }
+    w.batch.left = if in_order { count_bits(u.live) } else { 0 }
     while base < u.rows {
         let n: u64 = std.num.min(parquet.BATCH, u.rows - base)
         let w0: u64 = base >> 6
         if line_end(w, shared, spec) is .Some(b) { cut_line(mut u, b, base) }
         copy_words(u.live, w0, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
-        w.batch.unit_row = base
+        w.batch.unit_row = u.before + base
+        if in_order { w.batch.left -= count_bits(w.batch.sel) }
         base += n
         let any: bool = parquet.sel_any(w.batch.sel)
         let bar: Option<i64> = if spec.order is .None || pass == .Deliver { .None } else { lower_bar(w.bar, w.sink.bar(shared)) }
@@ -658,6 +674,7 @@ priv fn run_unit<C, S: Sink<C>>(
         }
     }
     if u.rivals is .Some(rs) && (pass is .Whole | .Deliver) { w.sink.end_part(shared, u.id, rs) }
+    if in_order { close_stretch(mut w, shared, u.seq_rank, u.left_at == 0) }
     close_cursors(mut w, mut cur, slot)
     for x in nears { w.stats.cursors.add(x.cur.stats()) }
     for j in nests { for l in j.leaves { w.stats.cursors.add(l.stats()) } }
@@ -870,7 +887,12 @@ priv fn filter_column<S>(
         if nulls { parquet.sel_and(mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS), w.batch.valid[c]) }
         if r.but is .Some(v) { drop_value(w.batch.ints[c], w.batch.high[c], n, v, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS)) }
         if sets { for m in spec.members { if m.col == c { m.keep(w.batch.ints[c], n, mut w.batch.sel) } } }
-        if sieve && w.batch.high[c].len() == 0 { sift(spec, c, w.batch.ints[c], n, mut w.sifted, mut w.batch.sel) }
+        if sieve {
+            if w.batch.high[c].len() == 0 { sift(spec, c, w.batch.ints[c], n, mut w.sifted, mut w.batch.sel) } else if !w.sifted.useless() {
+                parquet.fold_wide(w.batch.ints[c], w.batch.high[c], n, mut w.folded)
+                sift(spec, c, w.folded, n, mut w.sifted, mut w.batch.sel)
+            }
+        }
     } else {
         parquet.cursor_and_range(mut cur[k], bytes, n, r.lo, r.hi, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))?
     }
@@ -1060,10 +1082,9 @@ priv fn second_word(b: Batch, c: u64, i: u64) -> i64 { if b.high[c].len() > 0 { 
 
 /// Keeps the second words of column `c` beside its first.
 priv fn take_high(mut b: Batch, c: u64, high: [i64], n: u64) {
-    b.high[c].clear()
-    if high.len() == 0 { return }
-    b.high[c].reserve(n)
-    for i in 0..n { b.high[c].push(high[i]) }
+    if high.len() == 0 { return b.high[c].clear() }
+    if b.high[c].len() < n { b.high[c] = Vec.filled<i64>(n, 0) } else { b.high[c].truncate(n) }
+    let _ = std.slice.copy_from<i64>(mut b.high[c].slice_mut(0, n), high[0..n])
 }
 
 /// Clears the rows outside range `r`. A value past 64 bits is in no set, so `sets` clears it too.
@@ -1111,12 +1132,16 @@ priv fn deliver_known<C, S: Sink<C>>(mut w: Worker<S>, shared: C, file: u64, f: 
     w.stats.rows_out += rows
     w.batch.screened = false
     w.batch.file = file
+    w.batch.unit_rank = file << 32
+    if spec.emit_ordered { begin_run(mut w, shared, file << 32) }
     let done: u64 = 0
     while done < rows {
         let n: u64 = std.num.min(parquet.BATCH, rows - done)
         // Only the last batch can be short.
         if done == 0 || n < parquet.BATCH { parquet.sel_all(n, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS)) }
         w.batch.n = n
+        w.batch.unit_row = done
+        w.batch.left = rows - done - n
         for c in 0..spec.columns.len() {
             if !spec.columns[c].output { continue }
             let blank: u64 = if c < f.blanks.len() { std.num.min(std.u64.saturating_sub(f.blanks[c], done), n) } else { 0 }
@@ -1133,6 +1158,7 @@ priv fn deliver_known<C, S: Sink<C>>(mut w: Worker<S>, shared: C, file: u64, f: 
         if spec.brief && w.sink.full(shared) { return }
         done += n
     }
+    if spec.emit_ordered { close_stretch(mut w, shared, file << 32, false) }
 }
 
 /// The column of which `b` delivers a number past the ends of its type, which then another engine wrote.
@@ -1212,6 +1238,7 @@ priv fn fill_known<S>(mut w: Worker<S>, kind: ColKind, c: u64, v: Const, n: u64,
     let x: Option<i64> = match v {
         .Int(x) => .Some(x),
         .Long(_, low) => .Some(low),
+        .Text(t) if t.len() == 16 => .Some(std.bytes.load_u64_be(t, 8).to_i64()),
         _ => .None,
     }
     std.slice.fill(mut w.batch.ints[c].slice_mut(0, n), x ?? 0)
@@ -1219,5 +1246,6 @@ priv fn fill_known<S>(mut w: Worker<S>, kind: ColKind, c: u64, v: Const, n: u64,
     w.batch.has_nulls[c] = x is .None || blank > 0
     if blank > 0 { clear_rows(mut w.batch.valid[c], 0, blank) }
     w.batch.high[c].clear()
-    if v is .Long(high, _) { for _ in 0..n { w.batch.high[c].push(high) } }
+    let high: Option<i64> = if v is .Long(h, _) { .Some(h) } else if v is .Text(t) && t.len() == 16 { .Some(std.bytes.load_u64_be(t, 0).to_i64()) } else { .None }
+    if high is .Some(h) { for _ in 0..n { w.batch.high[c].push(h) } }
 }

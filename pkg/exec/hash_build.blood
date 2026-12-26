@@ -1,0 +1,283 @@
+/// The hash index of a large join side, a range of slots at a time. Rows are first split by the range that their hash falls in, so that
+/// whoever fills a range, numbers its keys and lists their rows stays in the cache: the build half of a radix join
+/// ([Manegold et al.](https://doi.org/10.1109/TKDE.2002.1019210)), for a table that is looked in as a whole.
+namespace exec
+
+/// A range of `1 << NEAR_SLOTS` slots fits the second level of the cache with the keys in it.
+priv const NEAR_SLOTS: u64 = 14
+
+/// The least slots of an index.
+priv const LEAST_BUILT: u64 = 16_384
+
+/// A stretch's rows by range: those of range `r` are `ends[r]..ends[r + 1]`, with their hashes.
+priv struct HashesApart {
+    codes: Vec<u64>,
+    rows: Vec<u32>,
+    ends: Vec<u32>,
+}
+
+@overflow(wrap)
+priv fn hashes_apart(codes: [u64], from: u64, mask: u64, bits: u64, ranges: u64) -> HashesApart {
+    let ends: Vec<u32> = Vec.filled<u32>(ranges + 2, 0)
+    for c in codes { ends[((c & mask) >> bits) + 2] = ends[((c & mask) >> bits) + 2] + 1 }
+    for r in 2..ends.len() { ends[r] = ends[r] + ends[r - 1] }
+    let out: Vec<u64> = Vec.filled<u64>(codes.len(), 0)
+    let rows: Vec<u32> = Vec.filled<u32>(codes.len(), 0)
+    for i in 0..codes.len() {
+        let r: u64 = ((codes[i] & mask) >> bits) + 1
+        let at: u64 = ends[r].to_u64()
+        out[at] = codes[i]
+        rows[at] = (from + i).to_u32()
+        ends[r] = ends[r] + 1
+    }
+    HashesApart { codes: move out, rows: move rows, ends: move ends }
+}
+
+fn HashesApart.span(a: HashesApart, r: u64) -> (u64, u64) { (a.ends[r].to_u64(), a.ends[r + 1].to_u64()) }
+
+/// The keys of a range of slots, which hold their numbers.
+priv struct RangeKeys {
+    range: u64,
+    /// Each key's hash and first row.
+    codes: Vec<u64>,
+    first: Vec<u32>,
+    /// The key of each of the range's rows, in the order they were split. Rows for which the rest of the range was full have
+    /// `NONE`, and are in `late`.
+    keys: Vec<u32>,
+    late: Vec<(u32, u64)>,
+    /// Late rows of ranges before it whose key ended up here, in order.
+    guests: Vec<(u32, u32)>,
+}
+
+/// What decides whether two rows with the same hash have the same key.
+@derive(Copy)
+priv struct KeyRows {
+    rows: view Rows,
+    cols: view Vec<u64>,
+    packed: bool,
+}
+
+@inline
+fn KeyRows.same(k: KeyRows, a: u32, b: u32) -> bool { k.packed || same_key(k.rows, k.cols, [], false, a.to_u64(), b.to_u64()) }
+
+@overflow(wrap)
+priv fn fill_range(split: Vec<HashesApart>, of: KeyRows, mask: u64, bits: u64, r: u64, mut slots: [u64]) -> RangeKeys {
+    std.slice.fill<u64>(mut slots, FREE)
+    let n: u64 = 0
+    for s in split { n += s.span(r).1 - s.span(r).0 }
+    let codes: Vec<u64> = Vec.with_capacity<u64>(n)
+    let first: Vec<u32> = Vec.with_capacity<u32>(n)
+    let keys: Vec<u32> = Vec.with_capacity<u32>(n)
+    let late: Vec<(u32, u64)> = []
+    let start: u64 = r << bits
+    for s in split {
+        let (from, to): (u64, u64) = s.span(r)
+        for j in from..to {
+            let h: u64 = s.codes[j]
+            let at: u64 = (h & mask) - start
+            let key: u32 = NONE
+            while at < slots.len() {
+                let e: u64 = slots[at]
+                if e == FREE {
+                    key = first.len().to_u32()
+                    slots[at] = (h & 0xffff_ffff_0000_0000) | key.to_u64()
+                    codes.push(h)
+                    first.push(s.rows[j])
+                    break
+                }
+                let k: u64 = e & 0xffff_ffff
+                if codes[k] == h && of.same(first[k], s.rows[j]) {
+                    key = k.to_u32()
+                    break
+                }
+                at += 1
+            }
+            if key == NONE { late.push((s.rows[j], h)) }
+            keys.push(key)
+        }
+    }
+    RangeKeys { range: r, codes: move codes, first: move first, keys: move keys, late: move late, guests: [] }
+}
+
+priv fn hand_range(all: std.sync.Mutex<Vec<RangeKeys>>, mut one: RangeKeys) {
+    all.with(|mut list: Vec<RangeKeys>| { list.push(std.mem.replace<RangeKeys>(mut one, RangeKeys { range: 0, codes: [], first: [], keys: [], late: [], guests: [] })) })
+}
+
+/// Puts the late rows of every range into the ranges after it. All rows of a key are late if one is, so the key's rows end up in one range.
+@overflow(wrap)
+priv fn seat_late(mut all: Vec<RangeKeys>, of: KeyRows, mask: u64, bits: u64, mut slots: [u64]) {
+    for r in 0..all.len() {
+        for (row, h) in std.mem.replace<Vec<(u32, u64)>>(mut all[r].late, []) {
+            let at: u64 = ((r + 1) << bits) & mask
+            loop {
+                let to: u64 = at >> bits
+                let e: u64 = slots[at]
+                if e == FREE {
+                    let k: u32 = all[to].first.len().to_u32()
+                    slots[at] = (h & 0xffff_ffff_0000_0000) | k.to_u64()
+                    all[to].codes.push(h)
+                    all[to].first.push(row)
+                    all[to].guests.push((k, row))
+                    break
+                }
+                let k: u64 = e & 0xffff_ffff
+                if all[to].codes[k] == h && of.same(all[to].first[k], row) {
+                    all[to].guests.push((k.to_u32(), row))
+                    break
+                }
+                at = (at + 1) & mask
+            }
+        }
+    }
+}
+
+/// Where each key of a range starts among the range's rows, and those by key.
+@overflow(wrap)
+priv fn range_lists(split: Vec<HashesApart>, x: RangeKeys) -> (Vec<u32>, Vec<u32>) {
+    let starts: Vec<u32> = Vec.filled<u32>(x.first.len(), 0)
+    for k in x.keys { if k != NONE { starts[k.to_u64()] = starts[k.to_u64()] + 1 } }
+    for (k, _) in x.guests { starts[k.to_u64()] = starts[k.to_u64()] + 1 }
+    let n: u32 = 0
+    for at in mut starts {
+        let k: u32 = at
+        at = n
+        n += k
+    }
+    let next: Vec<u32> = starts.clone()
+    let list: Vec<u32> = Vec.filled<u32>(n.to_u64(), 0)
+    let i: u64 = 0
+    for s in split {
+        let (from, to): (u64, u64) = s.span(x.range)
+        for j in from..to {
+            let k: u32 = x.keys[i]
+            i += 1
+            if k == NONE { continue }
+            list[next[k.to_u64()].to_u64()] = s.rows[j]
+            next[k.to_u64()] = next[k.to_u64()] + 1
+        }
+    }
+    for (k, row) in x.guests {
+        list[next[k.to_u64()].to_u64()] = row
+        next[k.to_u64()] = next[k.to_u64()] + 1
+    }
+    (move starts, move list)
+}
+
+/// The rows with the hashes that `g` gives their keys, by range of `1 << bits` slots.
+priv fn split_hashes(g: Groups, rows: Rows, cols: Vec<u64>, nulls: bool, mask: u64, bits: u64, ranges: u64) -> Vec<HashesApart> needs { std.tasks.Tasks } {
+    let n: u64 = rows.n
+    let stretches: Vec<u64> = [k * RANKED for k in 0..(n + RANKED - 1) / RANKED]
+    std.tasks.par_map_dynamic<u64, HashesApart>(stretches, 1, |from: u64| -> HashesApart {
+        let m: u64 = std.num.min(RANKED, n - from)
+        let codes: Vec<u64> = Vec.filled<u64>(m, 0)
+        code_rows(g, rows, cols, nulls, from, mut codes.slice_mut(0, m))
+        hashes_apart(codes, from, mask, bits, ranges)
+    })
+}
+
+/// The hash of each row's key, for keys that [[Groups.packs]] compares by them.
+priv fn all_hashes(g: Groups, rows: Rows, cols: Vec<u64>, nulls: bool) -> Vec<u64> needs { std.tasks.Tasks } {
+    let out: Vec<u64> = Vec.filled<u64>(rows.n, 0)
+    std.tasks.par_for_chunks_mut<u64>(mut out.slice_mut(0, rows.n), HASHED, |k: u64, mut some: [u64]| { code_rows(g, rows, cols, nulls, k * HASHED, mut some) })
+    out
+}
+
+/// Fills the index, whose layout is set and whose keys are hashed, with those of all rows.
+@overflow(wrap)
+fn Index.fill_hashed(mut ix: Index, rows: Rows) needs { std.tasks.Tasks } {
+    let n: u64 = rows.n
+    let cols: Vec<u64> = ix.cols.clone()
+    let nulls: bool = ix.nulls
+    // At most half full. Clearing the pages of a larger one takes longer than the look-ups that it spares.
+    let size: u64 = LEAST_BUILT
+    while !ix.groups.holds(size, n) { size *= 2 }
+    let mask: u64 = size - 1
+    let bits: u64 = std.num.max(std.u64.trailing_zeros(size), NEAR_SLOTS + 1) - NEAR_SLOTS
+    bits = std.u64.trailing_zeros(size) - std.num.min(bits, 9)
+    let ranges: u64 = size >> bits
+    let packed: bool = ix.groups.packed
+    let split: Vec<HashesApart> = split_hashes(ix.groups, rows, cols, nulls, mask, bits, ranges)
+    let of = KeyRows { rows: rows, cols: cols, packed: packed }
+    // Untouched pages, so that whoever fills a range also has its memory.
+    let slots: Vec<u64> = Vec.filled<u64>(size, 0)
+    let made: std.sync.Mutex<Vec<RangeKeys>> = std.sync.Mutex.new([])
+    std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+        let one: RangeKeys = fill_range(split, of, mask, bits, r, mut out)
+        hand_range(made, mut one)
+    })
+    let all: Vec<RangeKeys> = std.sync.Mutex.into_inner(move made)
+    all.sort_by { (a: RangeKeys, b: RangeKeys) -> Ordering => a.range.cmp(b.range) }
+    seat_late(mut all, of, mask, bits, mut slots.slice_mut(0, size))
+    let bases: Vec<u64> = [0]
+    for x in all { bases.push(bases[bases.len() - 1] + x.first.len()) }
+    let keys: u64 = bases[bases.len() - 1]
+    let once: bool = keys == n
+    std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+        let first: [u32] = all[r].first
+        let base: u64 = bases[r]
+        for e in mut out { if e != FREE { e = if once { (e & 0xffff_ffff_0000_0000) | first[e & 0xffff_ffff].to_u64() } else { e + base } } }
+    })
+    ix.groups.slots = move slots
+    ix.groups.n = keys
+    if once {
+        split = []
+        all = []
+        if packed {
+            let packs: Vec<u64> = all_hashes(ix.groups, rows, cols, nulls)
+            ix.groups.packs = move packs
+        } else {
+            ix.groups.keys = std.tasks.par_map<u64, Vec<i64>>(cols, |c: u64| -> Vec<i64> { rows.cols[c].vals.clone() })
+            if nulls { ix.groups.marks = stored_marks(rows, cols, 0, n) }
+        }
+        return
+    }
+    ix.unique = false
+    // The first row of each key, by the key's number.
+    let first: Vec<u32> = Vec.filled<u32>(keys, 0)
+    std.tasks.par_for_chunks_mut<u32>(mut first.slice_mut(0, keys), RANKED, |k: u64, mut out: [u32]| {
+        let from: u64 = k * RANKED
+        for r in 0..all.len() { if bases[r] < from + out.len() && bases[r + 1] > from { copy_part(all[r].first, bases[r], from, mut out) } }
+    })
+    if packed {
+        let packs: Vec<u64> = Vec.filled<u64>(keys, 0)
+        std.tasks.par_for_chunks_mut<u64>(mut packs.slice_mut(0, keys), RANKED, |k: u64, mut out: [u64]| {
+            let from: u64 = k * RANKED
+            for r in 0..all.len() { if bases[r] < from + out.len() && bases[r + 1] > from { copy_part(all[r].codes, bases[r], from, mut out) } }
+        })
+        ix.groups.packs = move packs
+    } else {
+        let made: Vec<Vec<i64>> = []
+        for c in cols {
+            let xs: [i64] = rows.cols[c].vals
+            let key: Vec<i64> = Vec.filled<i64>(keys, 0)
+            std.tasks.par_for_chunks_mut<i64>(mut key.slice_mut(0, keys), RANKED, |k: u64, mut out: [i64]| { for i in 0..out.len() { out[i] = xs[first[k * RANKED + i].to_u64()] } })
+            made.push(move key)
+        }
+        ix.groups.keys = move made
+        if nulls {
+            let marks: Vec<u64> = stored_marks(rows, cols, 0, n)
+            ix.groups.marks = [marks[i.to_u64()] for i in first]
+        }
+    }
+    if ix.bare { return }
+    let lists: Vec<(Vec<u32>, Vec<u32>)> = std.tasks.par_map_dynamic<RangeKeys, (Vec<u32>, Vec<u32>)>(all, 1, |x: RangeKeys| -> (Vec<u32>, Vec<u32>) { range_lists(split, x) })
+    split = []
+    all = []
+    let before: Vec<u64> = [0]
+    for x in lists { before.push(before[before.len() - 1] + x.1.len()) }
+    ix.plain = false
+    ix.list = Vec.filled<u32>(n, 0)
+    std.tasks.par_for_chunks_mut<u32>(mut ix.list.slice_mut(0, n), RANKED, |k: u64, mut out: [u32]| {
+        let from: u64 = k * RANKED
+        for r in 0..lists.len() { if before[r] < from + out.len() && before[r + 1] > from { copy_part(lists[r].1, before[r], from, mut out) } }
+    })
+    ix.starts = Vec.filled<u32>(keys + 1, n.to_u32())
+    std.tasks.par_for_chunks_mut<u32>(mut ix.starts.slice_mut(0, keys), RANKED, |k: u64, mut out: [u32]| {
+        let from: u64 = k * RANKED
+        for r in 0..lists.len() {
+            let base: u32 = before[r].to_u32()
+            for g in std.num.max(from, bases[r])..std.num.min(from + out.len(), bases[r + 1]) { out[g - from] = base + lists[r].0[g - bases[r]] }
+        }
+    })
+    ix.first = move first
+}
