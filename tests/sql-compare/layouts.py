@@ -333,5 +333,5 @@ def round_of(seed):
 QUERIES = 60; counts = {'answers': 0, 'refused': 0, 'compared': 0}; bad = 0
 for seed in range(SEED, SEED + ROUNDS):
     bad += round_of(seed)
-    if (seed - SEED) % 20 == 19: print(f'to {seed}: {counts}', flush=True)
+    if (seed - SEED) % 10 == 9: print(f'to {seed}: {counts}', flush=True)
 print(f'{ROUNDS} rounds, {counts["answers"]} queries ({counts["refused"]} refused), {counts["compared"]} comparisons, {bad} layouts with a wrong answer'); sys.exit(bad > 0)
