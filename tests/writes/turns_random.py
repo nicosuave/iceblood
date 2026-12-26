@@ -188,7 +188,7 @@ def main():
                 s.ask(spelled(change))
             except iceblood.Error as e:
                 # The table that the transaction read is no more.
-                assert s.open and s.renewals < counts["renewed"] and "since this transaction first read it" in str(e), (step, str(e))
+                assert s.open and s.renewals < counts["renewed"] and "at the same time" in str(e), (step, str(e))
                 s.ask("ROLLBACK")
                 s.open = False
                 continue
