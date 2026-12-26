@@ -509,11 +509,16 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`st_geomfromtext`](functions/geometry.md#st_geomfromtext) | Reads Well-Known Text |
 | [`st_geomfromgeojson`](functions/geometry.md#st_geomfromgeojson) | Reads a GeoJSON geometry object |
 | [`st_point`](functions/geometry.md#st_point) | A point |
+| [`st_makeenvelope`](functions/geometry.md#st_makeenvelope) | A rectangle |
 | [`st_astext`](functions/geometry.md#st_astext), [`st_aswkt`](functions/geometry.md#st_astext) | Writes Well-Known Text |
 | [`st_aswkb`](functions/geometry.md#st_aswkb), [`st_asbinary`](functions/geometry.md#st_aswkb) | Writes WKB |
 | [`st_asgeojson`](functions/geometry.md#st_asgeojson) | Writes a GeoJSON geometry object |
 | [`st_geometrytype`](functions/geometry.md#st_geometrytype) | Kind of geometry |
 | [`st_intersects_extent`](functions/geometry.md#st_intersects_extent) | Whether the bounding boxes intersect |
+| [`st_intersects`](functions/geometry.md#st_intersects) | Whether the geometries have a place in common |
+| [`st_contains`](functions/geometry.md#st_contains) | Whether `a` contains `b` |
+| [`st_within`](functions/geometry.md#st_within) | Whether `a` is within `b` |
+| [`st_dwithin`](functions/geometry.md#st_dwithin) | Whether the geometries are within a distance |
 | [`st_crs`](functions/geometry.md#st_crs) | Coordinate reference system of the type, or `NULL` |
 | [`st_setcrs`](functions/geometry.md#st_setcrs) | Sets the coordinate reference system without transforming coordinates |
 
