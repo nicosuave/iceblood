@@ -251,7 +251,7 @@ ON CONFLICT (id) DO UPDATE SET email = excluded.email WHERE customers.email IS N
 
 INSERT INTO sales.customers SELECT * FROM sales.new_customers ON CONFLICT DO NOTHING;
 INSERT OR IGNORE INTO sales.customers (id) VALUES (1);
-INSERT OR REPLACE INTO sales.regions (region, n) VALUES ('eu', 5);
+INSERT OR REPLACE INTO sales.quotas (region, n) VALUES ('eu', 5);
 ```
 
 - **`excluded`** is the row that was to be inserted, with defaults filled in. Names without a table mean the existing row.
