@@ -47,6 +47,8 @@
   DuckDB on tables that both wrote, over a fast and a slow link. `--sizes` counts the GETs by length, from the simulator's log (`GET /_sim/log`).
   Start `speed_catalog.sh` first.
 - `row_order.py ICEBLOOD [N]`: whether `UPDATE` and `MERGE` of small tables with several files write new versions of rows in one order, whichever worker is first.
+- `insertion_order.py ICEBLOOD [ROUNDS]`: whether `COPY` to Parquet, `CREATE TABLE AS` and `INSERT .. SELECT` keep the order of their source: random filters,
+  joins and unions over 1 to 60 files, target file sizes from 100 kB, 1 to 32 workers. DuckDB checks order and rows.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.
