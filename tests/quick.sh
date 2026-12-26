@@ -12,7 +12,9 @@ remote/trips.py
 server/descriptor_table.py
 server/crashed.py
 sql-compare/words.py
+sql-compare/logs.py
 sql-compare/fuzz.py 1 600
+sql-compare/equal_names.py 1 1500
 security/places.py
 security/lockdown.py
 logic/suite.py

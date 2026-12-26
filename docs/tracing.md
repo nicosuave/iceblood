@@ -78,5 +78,55 @@ The standard variables apply. Variables named `OTEL_EXPORTER_OTLP_TRACES_*` take
 
 ## Current limitations
 
-- Traces only. Metrics and logs aren't exported.
+- OTLP export covers traces only; metrics and logs are not exported over OTLP.
 - OTLP over HTTP with protobuf only: no gRPC, no JSON, and no client certificates.
+
+## SQL logging
+
+A session can log its statements, file reads and requests with DuckDB 2.0's procedures, views and settings:
+
+```sql
+CALL enable_logging('FileSystem');
+SELECT count(*) FROM 'orders.parquet';
+SELECT op, path, sum(bytes) FROM duckdb_logs_parsed('FileSystem') GROUP BY ALL;
+CALL disable_logging();
+```
+
+| Log type | Lowest level | Entries |
+| :--- | :--- | :--- |
+| `QueryLog` | `INFO` | The text of each statement, literals and secrets included |
+| `FileSystem` | `TRACE` | `OPEN`, `READ` and `WRITE` of local files, with path, bytes and position |
+| `HTTP` | `DEBUG` | Requests to object stores and catalogs, with URL, duration and status. Headers aren't logged |
+
+| Statement | Effect |
+| :--- | :--- |
+| `CALL enable_logging([types], level = .., storage = .., storage_path = .., storage_config = {..})` | Starts logging. Naming types selects them and sets `logging_level` to the lowest level they need, whatever `level` says |
+| `CALL disable_logging()` | Stops logging and keeps the entries |
+| `CALL truncate_duckdb_logs()` | Removes the entries, those in files too |
+| `FROM duckdb_logs` | Entries with their connection, transaction and query |
+| `FROM duckdb_logs()`, `FROM duckdb_log_contexts()` | Entries and contexts apart |
+| `FROM duckdb_logs_parsed('HTTP')` | Entries of one type, with the message's fields as columns |
+| `parse_duckdb_log_message('HTTP', message)` | A message as a struct |
+
+- **Storage**: `memory` (the default) keeps the last 65,536 entries or 64 MB, and drops the older half beyond either. `stdout` prints CSV lines. `file` appends to a `.csv` file, or to `duckdb_log_contexts.csv` and `duckdb_log_entries.csv` in a directory. If the log can't be written, the next statement fails before it does anything.
+- **Settings**: `logging_mode` is `LEVEL_ONLY`, `ENABLE_SELECTED` (only `enabled_log_types`) or `DISABLE_SELECTED` (all but `disabled_log_types`).
+- **Servers don't log**: clients of `iceblood serve` share sessions, so a log would show one client's statements to the others. Settings in `init.sql` have no effect there. Its queries have traces and [profiles](server.md) instead.
+
+## SQL profiling
+
+```sql
+PRAGMA enable_profiling = 'json';
+SET profiling_output = 'profile.json';
+SELECT region, sum(total) FROM orders GROUP BY region;
+PRAGMA disable_profiling;
+```
+
+| Setting | Values |
+| :--- | :--- |
+| `enable_profiling` | `query_tree` (`PRAGMA enable_profiling` alone), `query_tree_optimizer` (with the time of each planning phase), `json`, `graphviz`, `no_output` |
+| `profiling_output` | A file, overwritten by each profiled query. Without one, the CLI prints the profile to standard error |
+| `profiling_coverage` | `SELECT`, or `ALL` for other statements too |
+| `profiling_mode` | `standard`, `detailed`, `all` |
+| `tracked_metrics` | Patterns of the metrics in the JSON, such as `['query.*', 'operator.timing']`. The default is `[*]` |
+
+`CALL enable_profiling(format = .., save_location = .., mode = .., coverage = .., metrics = ..)` sets them in one statement. The JSON has DuckDB's groups (`io`, `operator`, `optimizer`, `physical_planner`, `planner`, `query`, `system`) with the metrics that iceblood measures. Operators are the steps of iceblood's own plan, and phases have its names. A server ignores these settings: its clients read profiles [over HTTP](server.md).
