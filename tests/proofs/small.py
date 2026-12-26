@@ -747,7 +747,7 @@ def eager(n):
 JOINS = 'bars build forks groups index latest ordered_builds parcels pieces ranks run sieve spans table vector witness worker'.split()
 STAYS = {
     'numbers that stand for something, or bits of a layout': 'NONE NONE_YET TWO_VALUES FREE PRIME MARK_ID NO_NAME WORDS IN_STRETCH MOST_RANKED MOST_UNTIL MAX_KEYS',
-    'for groupings, which other parts are about': 'FROZEN_GROUPS MOST_GROUPS LOCAL_BITS SLIDE_BITS RECENT MOST_WHOLE SKETCH_BITS SKETCH SAMPLED RUN_GROUPS RUN_ROWS RESTARTS HASHED_MARKS',
+    'for groupings, which other parts are about': 'FROZEN_GROUPS MOST_GROUPS LOCAL_BITS SLIDE_BITS SIEVE_BITS RECENT MOST_WHOLE SKETCH_BITS SKETCH SAMPLED RUN_GROUPS RUN_ROWS RESTARTS HASHED_MARKS',
     'room, where less of it means nothing for the rows': 'LEAST_ROOM LEAST_SLOTS YARD_BYTES MAX_SET_WORDS MAX_SPLIT_WORDS PLACES_PER_KEY',
     'the most that is tried or shared out, which small tables stay below': 'MOST_LEFT MOST_SPLIT TURNS MOST_SETS MOST_SIEVED',
     'taken apart by PAIRS_AT_ONCE and ROWS_AT_ONCE, or for tables that spill': 'BATCH WHOLE_ROWS FEW_FIT',
