@@ -12,7 +12,9 @@ remote/trips.py
 server/descriptor_table.py
 server/crashed.py
 sql-compare/words.py
+sql-compare/logs.py
 sql-compare/fuzz.py 1 600
+sql-compare/equal_names.py 1 1500
 security/places.py
 security/lockdown.py
 logic/suite.py
@@ -46,6 +48,7 @@ sql-compare/joined_totals.py 1 200
 sql-compare/late_texts.py 1 300
 sql-compare/recursion.py 1 200
 sql-compare/twins.py 1 150
+sql-compare/alike_joins.py 1 100
 sql-compare/passed_bounds.py 1 150
 sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
@@ -171,6 +174,7 @@ functions/type_pairs.py 10
 functions/nested_calls.py 1 1000
 functions/remap_struct.py 1 300
 functions/nested_text.py 1 300
+functions/geometry_nan.py 1 100
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
