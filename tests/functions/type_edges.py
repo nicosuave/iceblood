@@ -29,7 +29,10 @@ HUGE = 'try_cast(h as hugeint)'; SPAN = ['to_months(m)', 'to_days(e)', 'to_secon
 def number():
     j = R.randrange(len(SCALES)); p, s = SCALES[j]; x = f'd{j}'
     if R.random() < .3: x, p, s = C([(HUGE, 39, 0), ('b', 19, 0), (f'({HUGE} // 7)', 39, 0), ('(b::hugeint * 1000)', 22, 0), ('(b::hugeint - 1)', 39, 0), (f'case when b > 0 then {HUGE} else b end', 39, 0)])
-    k = R.randrange(9)
+    k = R.randrange(10)
+    if k == 9:
+        big = C(['try_cast(h as bignum)', f'{HUGE}::bignum', 'b::bignum']); big = C([big, f'({big} {C(["+", "-"])} b::bignum)', f'-({big})'])
+        return C([big, f'try_cast({big} as {C(["bigint", "int", "hugeint", "uhugeint", "ubigint"])})', f'({big} {C(["<", "=", ">="])} {C(["b", "b::bignum", "0"])})'])
     if k < 4:
         q = R.randint(1, 38); return f'try_cast({x} as decimal({q},{C([0, 0, min(q, 1), R.randint(0, q), R.randint(0, q)])}))'
     if k == 4 and s: return f"{C(['floor', 'ceil', 'round', 'trunc'])}({x})"
