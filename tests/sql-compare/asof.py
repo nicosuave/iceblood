@@ -69,7 +69,7 @@ def lost(q, names, got, want):
     for w in want:
         if w not in rest: return False
         rest.remove(w)
-    q = q.split(' where ')[0] if ') select' not in q.split(' where ')[-1] else q
+    q = q.rsplit(' where ', 1)[0] if ') select' not in q.split(' where ')[-1] else q
     head, tail = q.rsplit('select * from a asof', 1)
     taken = {r[0] for r in ask(f"{head} select x from a asof{tail.replace(f'{kind} join', 'join', 1)}")[1]}
     there = {r[0] for r in ask(f'{head} select x from b')[1]}

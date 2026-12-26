@@ -138,6 +138,115 @@ def joined():
             yield 'numbers2', 'numbers2', f'select a.k from A a where a.x = (select {c} from B b where {i})'
 
 
+def chained():
+    """Two and three joins in a row, each on a column of the one before it, with what SQLite is asked: each join over a query for those before it.
+
+    A join passes its pairs on in parts, and the joins after it run on each part before it goes on, so what one keeps between two parts,
+    another may not touch."""
+    # P is the table before, Q the one that is joined. The last two are for ASOF joins, which also ask for the nearest row.
+    conds = ['Q.k = P.k', 'Q.x < P.x', 'Q.x >= P.k', 'Q.x between P.k and P.x', 'P.x between Q.k and Q.x', 'Q.k = P.k and Q.x <= P.x', 'Q.k <> P.k', 'Q.x <= P.x', 'Q.k = P.k and Q.x > P.x']
+    nearest = conds[-2:]
+    kinds = ['join', 'left join', 'right join', 'full join', 'semi join', 'anti join', 'asof join', 'asof left join']
+    def chain(tables, steps):
+        """The text of a chain, the query for SQLite, and the columns that it has."""
+        text, cols, last = f'{tables[0]} t0', ['t0.k', 't0.x'], 't0'
+        flat = lambda c: c.replace('.', '_')
+        asked = f'select k t0_k, x t0_x from {tables[0]}'
+        for i, (kind, cond) in enumerate(steps, 1):
+            on = cond.replace('P.', f'{last}.').replace('Q.', f't{i}.')
+            before = re.sub(r'\bt(\d)\.', lambda m: f't{i}.' if int(m[1]) == i else f'p.t{m[1]}_', on)
+            text += f' {kind} {tables[i]} t{i} on {on}'
+            if kind in ('semi join', 'anti join'):
+                asked = f"select * from ({asked}) p where {'not ' if kind[0] == 'a' else ''}exists (select 1 from {tables[i]} t{i} where {before})"
+                continue
+            joined, how = tables[i], kind
+            if kind.startswith('asof'):
+                # Rows that are equal are one, as which of them it finds isn't said.
+                how = kind[5:]
+                near = f"select {'max' if '<=' in cond else 'min'}(x) from {tables[i]} z where {before.replace(f't{i}.', 'z.')}"
+                joined, before = f"(select distinct {'k' if 'Q.k' in cond else 'null k'}, x from {tables[i]})", f'{before} and t{i}.x = ({near})'
+            asked = f"select {', '.join('p.' + flat(c) for c in cols)}, t{i}.k t{i}_k, t{i}.x t{i}_x from ({asked}) p {how} {joined} t{i} on {before}"
+            cols, last = [*cols, f't{i}.k', f't{i}.x'], f't{i}'
+        return text, asked, cols
+    def told(kind):
+        return nearest if kind.startswith('asof') else conds
+    def known(cols, steps):
+        # ASOF without a key may find rows with other keys.
+        return [c for c in cols if not (c[-1] == 'k' and steps[int(c[1]) - 1 if c[1] != '0' else 0][0].startswith('asof') and c[1] != '0' and 'Q.k' not in steps[int(c[1]) - 1][1])]
+    n = 0
+    def sizes():
+        return {0: ('numbers2', 'numbers2'), 5: ('numbers1', 'numbers3')}.get(n % 11, (('numbers2', 'numbers1'), ('numbers1', 'numbers2'))[n % 2])
+    def whole(tables, steps):
+        text, asked, cols = chain(tables, steps)
+        some = known(cols, steps)
+        return f"select {', '.join(some)} from {text}", f"select {', '.join(c.replace('.', '_') for c in some)} from ({asked}) q"
+    def follows(steps):
+        # What an ASOF join found is only asked for its value.
+        loose = False
+        for kind, cond in steps:
+            if loose and 'P.k' in cond:
+                return False
+            if kind not in ('semi join', 'anti join'):
+                loose = kind.startswith('asof') and 'Q.k' not in cond
+        return True
+    two = [((j, c), (l, d)) for j in kinds for l in kinds for c in told(j) for d in told(l)]
+    for i, steps in enumerate(two):
+        if not follows(steps):
+            continue
+        n += 1
+        # Ranges twice in a row are asked in all ways, others in every third.
+        if i % 3 and ('=' in (steps[0][1][4], steps[1][1][4])):
+            continue
+        yield *sizes(), *whole([('A', 'B', 'A'), ('B', 'A', 'B'), ('A', 'B', 'B')][n % 3], steps)
+    for i in range(0, 8 ** 3 * 2):
+        steps = [(k, told(k)[(i // 8 ** m + i * (2 * m + 3)) % len(told(k))]) for m, k in enumerate((kinds[i % 8], kinds[i // 8 % 8], kinds[i // 64 % 8]))]
+        if i % 2 or not follows(steps):
+            continue
+        n += 1
+        yield *(('numbers2', 'numbers1') if n % 2 else ('numbers1', 'numbers2')), *whole([('A', 'B', 'A', 'B'), ('B', 'A', 'B', 'A'), ('A', 'B', 'B', 'A')][n % 3], steps)
+    # Joins on either of two keys, which look rows up in an index for each and pass pairs on in a way of their own.
+    either = 'Q.k = P.k or Q.x = P.x'
+    for j, l in itertools.product(kinds[:6], kinds):
+        for c, d in ((either, told(l)[0]), (told(l)[-1], either), (either, either)):
+            steps = [(j, c), (l, d)] if c == either else [(l, c), (j, d)]
+            if follows(steps) and not (c == d and l.startswith('asof')):
+                n += 1
+                yield *sizes(), *whole([('A', 'B', 'A'), ('B', 'A', 'B'), ('A', 'B', 'B')][n % 3], steps)
+    # A chain below EXISTS, IN and NOT IN, the outer row in its conditions or after it, and such a condition over a chain.
+    below = [c for c in conds if ' and ' not in c or 'between' in c]
+    for i, (j, c, d) in enumerate((j, c, d) for j in kinds[:4] for c in below for d in below):
+        n += 1
+        text, asked, cols = chain(('B', 'A'), [(j, c)])
+        a, b = sizes()
+        for k, q in enumerate(('select a.k, a.x from A a where {}exists (select 1 from {} where {})', 'select a.k, a.x from A a where a.x {}in (select t1.x from {} where {})', 'select a.k, a.x, a.k {}in (select t0.k from {} where {}) from A a')):
+            if (i + k) % 3 == 0:
+                for no in ('', 'not '):
+                    on = d.replace('P.', 'a.').replace('Q.', 't1.' if i % 2 else 't0.')
+                    yield a, b, q.format(no, text, on), q.replace('t1.x', 't1_x').replace('t0.k', 't0_k').format(no, f'({asked}) q', re.sub(r'\bt(\d)\.', r't\1_', on))
+        text, asked, cols = chain(('A', 'B'), [(j, c)])
+        on = d.replace('P.', 't1.').replace('Q.', 'e.')
+        flat = re.sub(r'\bt(\d)\.', r't\1_', on)
+        for k, q in enumerate(('where {}exists (select 1 from B e where {})', 'where t0.x {}in (select e.x from B e where {})', 'where t0.k = 1 or {}exists (select 1 from B e where {})')):
+            if (i + k) % 3 != 1:
+                for no in ('', 'not '):
+                    yield a, b, f"select {', '.join(cols)} from {text} {q.format(no, on)}", f"select * from ({asked}) q {q.replace('t0.', 't0_').format(no, flat)}"
+    # Rows of a table in memory, of which workers share the pairs of one batch, with an EXISTS that comes before the join.
+    first = '(select k, x from A order by x limit 9) a'
+    for j, n, c in itertools.product(['join', 'left join'], ['exists', 'not exists'], ['c.x < a.x', 'c.x < a.x and c.k = a.k', 'c.k = a.k', 'c.k = a.k and c.x + a.x = 1']):
+        yield 'numbers3', 'numbers2', f'select count(*), count(b.x), sum(a.x), sum(b.x) from {first} {j} B b on b.k = a.k where {n} (select 1 from A c where {c})'
+    for j, n, c in itertools.product(['join', 'left join'], ['exists', 'not exists'], 'AB'):
+        yield 'numbers3', 'numbers2', f'select a.k, a.x, b.k, b.x from A a {j} B b on b.k = a.k where {n} (select 1 from {c} c where c.k = a.k and c.x < a.x)'
+    # Tables list their rows in rising order, so here the rows of the build side come in falling order.
+    for j, c in itertools.product(kinds[:6], ['b.x < a.x', 'b.x >= a.k', 'b.k = a.k and b.x <= a.x', 'a.x between b.x and b.k']):
+        cols = 'a.k, a.x' if j[:4] in ('semi', 'anti') else 'a.k, a.x, b.k, b.x'
+        asked = f"select a.k, a.x from A a where {'not ' if j[0] == 'a' else ''}exists (select 1 from (select k, 2 - x x from B) b where {c})" if j[:4] in ('semi', 'anti') else None
+        yield ('numbers2', 'numbers3', f'select {cols} from A a {j} (select k, 2 - x x from B) b on {c}', *([asked] if asked else []))
+    # Conditions that no range of the build side stands for, so that its rows are tried one after the other.
+    for n, c in itertools.product(['exists', 'not exists'], ['b.x + a.x = 1', 'b.x <> a.x', '(b.x > a.x or b.x = 0)', 'b.x * a.x = b.x']):
+        yield 'numbers3', 'numbers2', f'select a.k, a.x from A a where {n} (select 1 from B b where b.k = a.k and {c})'
+        yield 'numbers3', 'numbers2', f'select a.k, a.x, {n} (select 1 from B b where b.k = a.k and {c}) from A a'
+
+
 FRAMES = ['', 'rows between 1 preceding and current row', 'rows between 1 preceding and 1 following', 'rows between current row and 1 following', 'rows between unbounded preceding and current row',
           'rows between unbounded preceding and unbounded following', 'rows between current row and unbounded following', 'rows between 2 preceding and 1 preceding', 'rows between 1 following and 2 following',
           'range between 1 preceding and current row', 'range between 1 preceding and 1 following', 'range between current row and unbounded following']
@@ -257,6 +366,177 @@ def grouped():
                 yield 'numbers3' if n % 2 else 'rows3', None, *both('A a', keys, sets, group, agg)
 
 
+def rewritten():
+    """Queries of the forms that the planner has another way for where tables are large."""
+    def first(q, columns, by, end):
+        # Which of the rows with equal keys come first is open. So each one has to be among all rows, and the keys right.
+        here = ' and '.join(f'z.{c} is not distinct from q.{c}' for c in columns)
+        keys = [c for c in columns if re.search(rf'\b{c}\b', by)]
+        return f"select {', '.join(f'q.{c}' for c in keys) or 1}, exists (select 1 from ({q}) z where {here}) from ({q}{by and ' order by ' + by}{end}) q"
+
+    ends = [' limit 1', ' limit 2', ' limit 1 offset 1']
+    orders = ['x nulls last', 'x desc nulls last', 'x desc nulls first', 'k nulls last, x desc nulls last', 's nulls last', 's desc nulls first']
+    for o, e, w in itertools.product(orders, ends, ['', ' where k = 1', " where s <> 'b'", ' where x > 0']):
+        yield 'rows3', None, first(f'select k, x, s from A{w}', 'kxs', o, e)
+        yield 'numbers3', None, first(f'select k, x, s from A{w}', 'kxs', o, e)
+    for e, w in itertools.product(ends + [' limit 5'], ['', ' where k = 1', ' where x > 0', " where s like '%b'"]):
+        yield 'numbers3', None, first(f'select k, x, s from A{w}', 'kxs', '', e)
+        for agg in ('count(*)', 'sum(x)', 'max(s)', 'count(distinct x)'):
+            yield 'numbers3', None, first(f'select k, {agg} n from A{w} group by k', 'kn', '', e)
+            for o in ('k nulls last', 'k desc nulls first', 'n desc nulls last', 'n nulls first'):
+                yield 'numbers3', None, first(f'select k, {agg} n from A{w} group by k', 'kn', o, e)
+    for w, a in itertools.product(['', ' where k = 1', ' where x > 0', " where s <> 'ab'"], ['min(x)', 'max(x)', 'min(x), max(x)', 'max(s)', 'min(s), max(k)', 'max(x) filter (where k = 1)', 'min(x), min(k)', 'min(x), count(*)']):
+        yield 'numbers3', None, f'select {a} from A{w}'
+        yield 'rows3', None, f'select {a} from A{w}'
+
+    # The first row of each partition, and how many are as low.
+    for p, o, r in itertools.product(['k', 's', 'k, s', 'x'], ['x nulls last', 'x desc nulls last', 's desc nulls last, x nulls first'], ['r = 1', 'r <= 2']):
+        for f in ('row_number()', 'rank()'):
+            q = f'select k, x, s, {f} over (partition by {p} order by {o}) r from A'
+            yield 'numbers3', None, f'select k, x, s, r from ({q}) q where {r}', f'select k, x, s, r from ({q}) q where {r}'
+            yield 'rows3', None, f'select {p}, count(*), min(r) from ({q}) q where {r} group by {p}'
+
+    # First rows over joins that add columns, and over groups of them.
+    on = ['a.k = b.k', 'a.x = b.x', 'a.k = b.k and a.x = b.x', 'a.s = b.s']
+    for j, c, o, e in itertools.product(['join', 'left join'], on, ['p nulls last', 'q desc nulls last', 'q nulls first, p nulls last', 'u desc nulls last'], ends):
+        yield 'numbers2', 'numbers2', first(f'select a.k p, a.x q, b.x u, b.s v, a.s w from A a {j} B b on {c}', 'pquvw', o, e)
+        yield 'rows2', 'rows2', first(f'select a.k p, a.x q, b.x u, b.s v, a.s w from A a {j} B b on {c}', 'pquvw', o, e)
+        # More rows on the left than are asked for, of which the first may find no match.
+        yield 'rows3', 'rows1', first(f'select a.k p, a.x q, b.x u, b.s v, a.s w from A a {j} B b on {c}', 'pquvw', o, e)
+        if o[0] != 'u':
+            yield 'numbers2', 'numbers2', first(f'select a.k p, a.s w, sum(b.x) q from A a {j} B b on {c} group by a.k, a.s', 'pwq', o, e)
+            yield 'rows2', 'rows2', first(f'select b.k p, b.s w, sum(a.x) q from A a {j} B b on {c} group by b.k, b.s', 'pwq', o, e)
+            yield 'rows2', 'rows2', first(f'select b.x p, b.s w, a.x q, count(*) n from A a {j} B b on {c} group by b.x, b.s, a.x', 'pwqn', o, e)
+
+    # Groupings below and beside joins.
+    aggs = ['count(b.x)', 'sum(b.x)', 'max(b.x)', 'count(distinct b.x)', "count(*) filter (where b.x = 1)", 'sum(b.x + 1), sum(b.x + 2)', 'min(b.s)', 'sum(a.x * b.x)', 'sum(a.x + b.x), max(a.x - b.x)', 'count(*)', 'avg(b.x)']
+    for j, c, g in itertools.product(['join', 'left join', 'right join'], on, aggs):
+        for k in ('a.k', 'a.k, a.x', 'b.s', 'b.k + 1', "a.k || '-' || a.x"):
+            yield 'numbers2', 'numbers2', f'select {k}, {g} from A a {j} B b on {c} group by {k}'
+        yield 'numbers2', 'numbers2', f'select {g} from A a {j} B b on {c}'
+    for c, d in itertools.product(['b.x = 1', 'b.x is not null', 'true', 'b.k is null'], repeat=2):
+        for g, h in itertools.product(['count(*)', 'sum(b.x)', 'max(b.x)'], repeat=2):
+            yield 'numbers2', 'numbers2', f'select a.k, (select {g} from B b where b.k = a.k and {c}), (select {h} from B b where b.k = a.k and {d}) from A a'
+            yield 'numbers2', 'numbers2', f'select a.k, p.v, q.v from A a left join (select b.k, {g} v from B b where {c} group by b.k) p on p.k = a.k left join (select b.k, {h} v from B b where {d} group by b.k) q on q.k = a.k'
+    for g in ('sum(x)', 'count(*)', 'max(s)'):
+        for l, m in itertools.product(['b.k', 'b.x'], repeat=2):
+            for j in ('join', 'left join'):
+                yield 'numbers2', 'numbers2', f'with g as (select k, {g} v from A group by k) select b.k, b.x, p.v, q.v from B b {j} g p on p.k = {l} {j} g q on q.k = {m}'
+        yield 'numbers2', 'numbers2', f'with g as (select k, x, {g} v from A group by k, x) select 1, b.x, p.v from B b join g p on p.k = b.k where b.x = 1 union all select 2, b.x, p.v from B b join g p on p.x = b.x where b.k = 1'
+
+    # A table joined to itself.
+    for w, n, y in itertools.product(['', 'and b.x > 0', 'and b.x = 1'], ['exists', 'not exists'], ['exists', 'not exists']):
+        yield 'rows4', None, f'select a.k, count(*) from A a where a.x > 0 and {n} (select 1 from A b where b.k = a.k and b.s <> a.s) and {y} (select 1 from A b where b.k = a.k and b.s <> a.s {w}) group by a.k'
+        yield 'numbers3', None, f'select a.k, count(*) from A a where a.x = 1 and {n} (select 1 from A b where b.k = a.k and b.x <> a.x) and {y} (select 1 from A b where b.k = a.k and b.x <> a.x {w}) group by a.k'
+    # Rows late alone among several of a key, as in TPC-H Q21. What the rows have to pass must read two columns.
+    for w, n, y in itertools.product(['q.x > q.k', 'q.x <= q.k', 'q.x + q.k = 1', 'length(q.s) > q.x'], ['exists', 'not exists'], ['exists', 'not exists']):
+        for t, g, c in (('numbers3', 'count(*)', '<>'), ('rows3', 'count(*), min(a.x)', '<>'), ('numbers3', 'max(a.x)', 'is distinct from')):
+            yield t, 'numbers1', f"select b.x, {g} from B b join A a on b.k = a.k where {w.replace('q.', 'a.')} and {n} (select 1 from A c where c.k = a.k and c.x {c} a.x) and {y} (select 1 from A c where c.k = a.k and c.x {c} a.x and {w.replace('q.', 'c.')}) group by b.x"
+    for o, g in itertools.product(['<', '>=', '='], ['avg(b.x)', 'max(b.x)', 'count(*)', '0.5 * sum(b.x)']):
+        yield 'numbers3', None, f'select a.k, a.x, a.s from A a where a.x {o} (select {g} from A b where b.k = a.k)'
+        yield 'numbers2', 'numbers2', f'select a.k, a.x, c.x from A a join B c on c.k = a.k where a.x {o} (select {g} from A b where b.k = a.k)'
+        yield 'numbers3', None, f'select a.k, a.x from A a join (select b.k, {g} v from A b group by b.k having count(*) {o} 1) q on q.k = a.k'
+    for c, d in itertools.product(['a.x = 1', 'a.x > 0', 'a.k = 1', 'a.k is not null'], repeat=2):
+        yield 'numbers3', None, f"select a.k, a.x, b.x, b.s from (select * from A a where {c}) a join (select * from A a where {d}) b on a.k = b.k"
+        yield 'numbers3', None, f"select a.k, a.x from (select * from A a where {c}) a where not exists (select 1 from (select * from A a where {d}) b where b.k = a.k and b.x <> a.x)"
+
+    for n in ('intersect', 'except', 'union'):
+        for c in ('k', 'x', 's', 'k, x', 'k, s'):
+            for w in ('', ' where k = 1', ' where x > 0'):
+                yield 'numbers2', 'numbers2', f'select {c} from A{w} {n} select {c} from B'
+                yield 'rows2', 'rows2', f'select {c} from A {n} select {c} from B{w}'
+    for c in ('a.k', 'a.k, a.x', 'a.s', 'a.k, b.k'):
+        for o in on:
+            yield 'numbers2', 'numbers2', f'select distinct {c} from A a join B b on {o}'
+            yield 'numbers2', 'numbers2', f'select {c}, max(a.x) from A a join B b on {o} group by {c}'
+    for o in ('b.k = a.k + 1', 'b.k + 1 = a.x', "b.s || 'x' = a.s || 'x'", 'abs(b.x) = a.x', 'a.k = b.k and a.s = b.s', 'a.x = b.x and a.s = b.s', 'a.x = b.x and a.s <> b.s', 'a.k = b.k and a.x = b.x and a.s = b.s'):
+        for j in ('join', 'left join', 'full join'):
+            yield 'numbers2', 'numbers2', f'select a.k, a.x, b.k, b.x, b.s from A a {j} B b on {o}'
+            yield 'rows2', 'rows2', f'select a.k, a.x, b.k, b.x, b.s from A a {j} B b on {o}'
+        yield 'rows2', 'rows2', f'select a.k, a.x, a.s from A a where exists (select 1 from B b where {o})'
+        yield 'rows2', 'rows2', f'select a.k, a.x, a.s from A a where not exists (select 1 from B b where {o})'
+    for w in ('b.x > 0', 'coalesce(b.x, 0) > 0', 'b.x is not null', "b.s like '%b'", 'b.k = a.x', 'coalesce(b.x, a.x) = 1', 'a.x > 0', 'coalesce(b.x, 1) > 0'):
+        for j, o in itertools.product(['left join', 'right join', 'full join'], on):
+            yield 'numbers2', 'numbers2', f'select a.k, a.x, b.k, b.x from A a {j} B b on {o} where {w}'
+
+    # The latest earlier row: SQLite is asked for it row by row.
+    for c, up in (('<=', 'desc'), ('<', 'desc'), ('>', 'asc')):
+        best = {'desc': 'max', 'asc': 'min'}[up]
+        for j in ('join', 'left join'):
+            found = '' if j[0] == 'l' else f'where exists (select 1 from B b where b.k = a.k and b.x {c} a.x)'
+            yield 'rows2', 'rows3', f'select a.x, {best}(b.x), arg_{best}(b.s, (b.x, b.s)) from A a {j} B b on b.k = a.k and b.x {c} a.x group by a.x', \
+                f'select a.x, (select {best}(b.x) from B b where b.k = a.k and b.x {c} a.x), (select b.s from B b where b.k = a.k and b.x {c} a.x and b.s is not null order by b.x {up} limit 1) from A a {found}'
+            # Which string arg_max takes is open where values tie, but not whether there is one.
+            yield 'rows2', 'rows3', f'select a.x, arg_{best}(b.s, b.x) is null from A a {j} B b on b.k = a.k and b.x {c} a.x group by a.x', f'select a.x, count(b.s) = 0 from A a {j} B b on b.k = a.k and b.x {c} a.x group by a.x'
+            yield 'rows2', 'rows3', f'select a.x, {best}(b.x) from A a {j} B b on b.k = a.k and b.x {c} a.x group by a.x'
+            yield 'rows2', 'rows3', f'select x, y, s from (select a.x, b.x y, b.s, row_number() over (partition by a.x order by b.x {up} nulls last) r from A a {j} B b on b.k = a.k and b.x {c} a.x) q where r = 1'
+
+    # Aggregates of values apart, conditional sums, and quantiles.
+    texts = ["string_agg(s, ',' order by s)", "string_agg(s, ',' order by x desc, s)", "string_agg(s, ',' order by s) filter (where x > 0)"]
+    for t, g in itertools.product(texts, ['', ', count(*)', ', sum(x), max(s)', ', count(distinct x)', ', ' + texts[2]]):
+        yield 'rows3', None, f'select k, {t}{g} from A group by k'
+        yield 'rows3', None, f'select {t}{g} from A'
+    when = lambda other, by, v='x': ', '.join(f'sum(case when {by} = {c} then {v}{other} end)' for c in ("'b'", "'ab'", "'a'", "'a text of many bytes'", "'z'"))
+    for other, g, v in itertools.product(['', ' else 0', ' else 1', ' else null', ' else x'], ['k', 'x', 'k, x'], ['x', '1', 'k']):
+        for by, to in (('s', 'rows3'), ('s', 'numbers3')):
+            yield to, None, f'select {g}, {when(other, by, v)} from A group by {g}'
+        yield 'numbers3', None, f"select {g}, " + ', '.join(f'sum(case when k = {c} then {v}{other} end), count(case when k = {c} then 1 end), max(case when k = {c} then x end)' for c in range(4)) + f' from A group by {g}'
+    # Sums of decimals too, as those of whole numbers have another type than what they add up. Constants, as a cast could fail.
+    for g, x, other in itertools.product(['k', 'x', 'k, x'], ['1.5', '-0.5'], ['', ' else 0.0', ' else 1.0', ' else null']):
+        yield 'rows3', None, f'select {g}, ' + ', '.join(f"cast(sum(case when s = {c} then {x}{other} end) as double)" for c in ("'b'", "'ab'", "'a'")) + f' from A group by {g}'
+    for q in ('median(x)', 'median(k)', 'quantile_disc(x, 0.5)', 'median(x), count(*), sum(x)', 'median(x), median(k)', 'mode(k) filter (where k = 1)'):
+        said = lambda c, disc: f'(select {"min(c)" if disc else "avg(c)"} from (select b.{c} c, row_number() over (order by b.{c}) r, count(*) over () n from A b where b.k is not distinct from a.k and b.{c} is not null) where r in ((n + 1) / 2, n / 2 + 1))'
+        want = q.replace('median(x)', said('x', False)).replace('median(k)', said('k', False)).replace('quantile_disc(x, 0.5)', said('x', True)).replace('mode(k)', 'max(k)')
+        yield 'numbers4', None, f'select k, {q} from A group by k', f'select k, {want} from A a group by k'
+
+    # Windows one after the other, and totals of partitions beside the rows.
+    over = ['partition by k order by x nulls last, s nulls last', 'partition by k', 'order by x nulls last, k nulls last, s nulls last', 'partition by s order by x nulls last, k nulls last']
+    for o, p in itertools.product(over, repeat=2):
+        for w in ('', ' where r > 1', ' where v is null or v > 0'):
+            yield 'numbers3', None, f'select k, x, s, r, v, count(*) over ({p}), sum(v) over ({o}) from (select k, x, s, row_number() over ({over[2]}) r, sum(x) over ({o}) v from A) q{w}'
+    for g, w in itertools.product(['sum(x)', 'count(*)', 'max(x)', 'avg(x)', 'min(s)'], ['', ' where x > 0', ' where k = 1']):
+        yield 'numbers3', None, f'select k, x, {g} over (partition by k) from A{w}'
+        yield 'numbers3', None, f'select k, x from (select k, x, {g} over (partition by k) v, count(*) over (partition by k) n from A{w}) q where n > 1 and v is not null'
+        yield 'numbers3', None, f'select k, count(*), max(v) from (select k, x, {g} over (partition by k) v from A{w}) q group by k'
+    for w, v in itertools.product(['x = 1', 'v = 1', 'side = 1', 'side = 2 and p.v > 0'], ['k', 'x']):
+        both = 'with q as (select 1 side, k, sum(x) v from A group by k union all select 2, k, sum(x) from B group by k)'
+        yield 'numbers2', 'numbers2', f'{both} select p.k, p.v, r.v from q p left join q r on p.k = r.k and r.side = 2 where p.{w.replace("x =", "v =")}'
+    for g, w in itertools.product(['', ' group by k'], ['', ' where x > 0', ' where k = 1']):
+        yield 'numbers3', None, f'select sum(x + 1), sum(x + 2), sum(x), count(x) from A{w}{g}'
+        yield 'numbers3', None, f'select sum(3 - x), sum(2 * x), sum(x + k), sum(x - k) from A{w}{g}'
+    for o, j in itertools.product(["a.s like '%' || b.s || '%'", "b.s like '%' || a.s || '%'", 'a.x > b.x', 'a.x + b.x = 1', "a.s = b.s or a.s = 'ab'", 'a.k = b.k or a.x > b.x'], ['join', 'left join', 'full join']):
+        yield 'numbers2', 'numbers2', f'select a.k, a.x, b.k, b.x from A a {j} B b on {o}'
+        yield 'texts2', 'texts2', f'select a.k, a.s, b.k, b.s from A a {j} B b on {o}'
+    # Windows that only one of many columns is read for.
+    for f in ('row_number() over (partition by k order by x)', 'sum(x) over (order by x)', 'max(x) over (partition by k)'):
+        yield 'rows4', None, f'select k, x, s, a, b, c, d, {f} r from (select *, k + 1 a, s b, x - 1 c, k + x d from A) q'
+        yield 'rows4', None, f'select a, b, c, d, r, sum(r) over (partition by k) from (select *, {f} r from (select *, k + 1 a, s b, x - 1 c, k + x d from A) q) p where r > 0'
+        yield 'rows4', None, f'select a, b, c, d, r, sum(r) over (partition by k order by x) from (select *, r0 + x r from (select *, {f} r0 from (select *, k + 1 a, s b, x - 1 c, k + x d from A) q) p) o'
+    # Arithmetic between joins, which only what can't fail is: doubles, or decimals of few digits.
+    for a, j, c in itertools.product(['double', 'decimal(4, 1)'], ['join', 'left join'], ['c.k = a.k', 'c.x = b.x', 'c.k = b.x']):
+        x, y = f'cast(a.x as {a})', f'cast(b.x as {a})'
+        for g in (f'sum({x} * {y})', f'sum({x} * (3 - {y})), count(*)', f'max({x} + {y}), sum({x})', f'sum({x} * {y} - {x})'):
+            # SQLite's decimals are whole numbers here, so both are asked for doubles in the end.
+            g = re.sub(r'(sum|max)\((.*?\)+)\)(?=,|$)', r'cast(\1(\2) as double)', g) if a[1] == 'e' and a[0] == 'd' and '(' in a else g
+            yield 'numbers2', 'numbers1', f'select {g} from A a join B b on a.k = b.k {j} B c on {c}'
+            yield 'numbers2', 'numbers1', f'select c.k, {g} from A a join B b on a.k = b.k {j} B c on {c} group by c.k'
+    # The text of the first or last row of a group, which is told apart by x.
+    for f, g in itertools.product(['arg_min(s, x)', 'arg_max(s, x)', 'first(s order by x)', 'last(s order by x)', 'arg_max(s, x), arg_min(s, x), sum(x)'], ['', ' where x > 0']):
+        one = lambda f: f"(select b.s from A b where b.k is not distinct from a.k{g.replace('where x', 'and b.x')}{' and b.s is not null' if f[:3] == 'arg' else ''} order by b.x{' desc' if f[:7] in ('arg_max', 'last(s ') else ''} limit 1)"
+        yield 'rows4', None, f'select k, {f} from A{g} group by k', f"select k, {', '.join(one(x) if x != 'sum(x)' else x for x in re.split(', (?=arg|sum)', f))} from A a{g} group by k"
+    # The first rows by a key that a window has partitions of.
+    for f, o, e in itertools.product(['row_number() over (partition by k order by x)', 'sum(x) over (partition by k)', 'count(*) over (partition by k, x)'], ['k nulls last', 'k desc nulls last', 'k nulls last, x nulls last'], [' limit 1', ' limit 2', ' limit 2 offset 1']):
+        yield 'rows4', None, first(f'select k, x, s, {f} r from A', 'kxsr', o, e)
+        yield 'rows2', 'rows2', first(f"select a.k k, a.x x, b.s s, {f.replace('(x)', '(a.x)').replace('by k, x', 'by a.k, a.x').replace('by k', 'by a.k').replace('order by x', 'order by a.x, b.x')} r from A a join B b on a.k = b.k", 'kxsr', o, e)
+    # Groups of which nothing reads the text, or only how many there are.
+    for g in ('s', 's, k', 'k, x'):
+        for a in ('count(*)', 'count(*), max(n)', 'count(*), sum(n)', 'n, count(*)'):
+            yield 'texts3', None, f"select {a} from (select {g}, count(*) n from A group by {g}) q{' group by n' if a[0] == 'n' else ''}"
+    for w in ("s like '%b'", "s like 'a%'", "s like '%e%'", "s > 'ab'", "s in ('b', 'ab')", "s = 'ab' and k = 1", "s <> 'ab' or k is null", "length(s) > 1 and s < 'b'"):
+        yield 'texts3', None, f'select k, s from A where {w}'
+        yield 'texts2', 'texts2', f'select a.k, b.s from A a join B b on a.s = b.s where b.{w}' if ' and ' not in w and ' or ' not in w else f'select a.k, a.s from A a where a.s in (select s from B where {w})'
+
+
 # How rows are written, and what is asked of them then. Each goes on where the rows of a query stand for Q.
 WRITES = {
     'copy': "copy (Q) to '{d}/f{u}.parquet' (format parquet) ;; select * from '{d}/f{u}.parquet'",
@@ -264,7 +544,7 @@ WRITES = {
     'insert': 'create table w{u} as select * from (Q) q where x = 0 ;; insert into w{u} select * from (Q) q where x > 0 ;; select * from w{u} ;; drop table w{u}',
 }
 
-KINDS = {'cases': with_cases, 'bounds': bounded, 'shared': together, 'joins': joined, 'windows': windowed, 'limits': limited, 'writes': written, 'sets': grouped, 'changes': changes.changed, 'turns': changes.turned}
+KINDS = {'cases': with_cases, 'bounds': bounded, 'shared': together, 'joins': joined, 'chains': chained, 'windows': windowed, 'limits': limited, 'writes': written, 'sets': grouped, 'rewrites': rewritten, 'changes': changes.changed, 'turns': changes.turned}
 
 
 def queries(part, text):
@@ -356,7 +636,7 @@ def compare(said, asked, rows, places):
         (first, n), (second, _) = places[a], places[b] if b else (0, 1)
         t, u = first + i % n, second + i // n
         right = told(db, want, t, u) if want else expected(db, texts[q].replace('{0}', str(t)).replace('{1}', str(u)), ordered(text))
-        if (MAY_FAIL.sub('error', got) if want else in_numbers(got)) != right and (q not in wrong or not wrong[q][3:] or wrong[q][0] > i):
+        if (MAY_FAIL.sub('error', got) if isinstance(want, tuple) else in_numbers(got)) != right and (q not in wrong or not wrong[q][3:] or wrong[q][0] > i):
             wrong[q] = (i, got, right, rows[t], rows[u] if b else None)
     return wrong, count
 
@@ -372,7 +652,7 @@ def run(driver, asked, rows, places, memory=0):
         for a, b, q, _ in asked:
             how, _, rest = q.partition(': ')
             text = WRITES[how].replace('Q', rest) if how in WRITES else q
-            lines.append(','.join(map(str, places[a] + (places[b] if b else (0, 1)) + (int(ordered(q)), memory))) + ' ' + for_iceblood(named(text)))
+            lines.append(','.join(map(str, places[a] + (places[b] if b else (0, 1)) + (int(ordered(q)), memory, 0))) + ' ' + for_iceblood(named(text)))
         (d / 'asked').write_text('\n'.join(lines))
         args = [driver, d / 'tables', d / 'made', d / 'asked']
         if any(isinstance(want, tuple) for *_, want in asked):
@@ -410,6 +690,97 @@ FEW = {
     'leading_groups': {'PIECE_ROWS': 1, 'COUNTED_ROWS': 1}, 'distinct': {'HANDED': 2, 'HANDED_LEAST': 1}, 'cluster': {'CLUSTER_ROWS': 1, 'CLUSTER_FROM': 2}, 'parcels': {'PARCEL_PAIRS': 1}, '../engine/window_limit': {'MIN_ROWS': 1},
 }
 
+def steps(n):
+    """The sizes at which a join goes another way, each 1, 2 or 3 for `n` of 1 to 3: constants of pkg/exec, or code and what takes its place.
+
+    Pairs and rows go out of step, as one pair at a time finds other bugs with whole tables in a batch than with a row in each."""
+    rows = n % 3 + 1
+    return {
+        'vector': {'PAIRS_AT_ONCE': n, 'ROWS_AT_ONCE': rows}, 'worker': {'MAX_PAIRS': n, 'HEAVY_PAIRS': n, 'SHARED_PAIRS': rows}, 'witness': {'FEW': n}, 'run': {'MORSEL': rows, 'FEW_ROWS': 0},
+        'parcels': {'PARCEL_PAIRS': n, 'PARCEL_MATCHES': 1}, 'index': {'SEARCH_TILE': n}, 'spans': {'LEAST_SPAN': 1, 'SPAN_BITS': 1, 'SAMPLE_ROWS': n, 'WINDOWS': 2, 'WINDOW': 1}, 'ordered_builds': {'SHARED_KEY': n},
+        'build': {'WIDE_BUILD': n, 'HASHED': rows}, 'ranks': {'RANK_WORDS': 0, 'NEAR_WORDS': 0}, 'table': {'LOOKED': 8, 'MAX_LISTED': n, 'RUNS': n}, 'sort': {'RANKED': rows, 'SPLIT_ROWS': rows}, 'pieces': {'LEFT_APART': 1},
+        'bars': {'TRIED_ROWS': n}, '../pqwrite/chunk': {'group_rows': rows},
+        # What the planner does only for large tables.
+        '../engine/lower': {'SORTED_BUILD': n, 'SMALL': 0.0 if n == 1 else 100.0}, '../engine/region': {'BIG_SCAN': 0.0}, '../engine/turned': {'NARROW_ROWS': 0.0},
+    }
+
+
+MANY = '1.0e18'
+# What the planner does only where a table is large, or where its guess says that it pays: here always. `n` of 1 has large tables only,
+# and `n` of 2 small ones only, which a few rewrites are for. The other sizes are those of `steps`.
+def eager(n):
+    out = steps(n)
+    for file, values in {
+        'lower': {'SORTED_BUILD': 1, 'SMALL': 0.0 if n == 1 else 100.0}, 'region': {'BIG_SCAN': 0.0, 'ONE_KEPT_OF': 0.0, 'FAR_SMALLER': 0.0 if n == 1 else 1000.0, 'WORTH_KEYS': 0.0, 'MOST_REFERENCES': MANY},
+        'turned': {'NARROW_ROWS': 0.0, 'WORTH_TURNING': 0.0}, 'scanned_once': {'HALF_KEPT': 0.0, 'WORTH_KEEPING': 0.0, 'FEW_OF_TABLE': MANY, 'MOST_WANTED': MANY}, 'extremes': {'LEAST_FOUND': MANY, 'NARROW': MANY},
+        'first_groups': {'MORE_VALUES': 0.0}, 'some_groups': {'MANY_ROWS': 0.0, 'WORTH_CHOOSING': 0.0, 'FIRST_ROWS': 2.0 * n - 1.0, 'SMALL_SIDES': MANY}, 'first_joined': {'LEAST_SAVED': 0, 'ROOM': 0.0, 'SPARE_KEYS': n},
+        'joined_totals': {'TOTAL_ROWS': 0.0}, 'made_texts': {'PAIR_ROWS': 0.0}, 'groups_fused': {'WORTH_FUSING': MANY}, 'set_keys': {'LEADS_BY': 0.0}, 'united_keys': {'FEW_KEYS': MANY},
+        'early': {'MANY_EARLY': MANY, 'FEW_LATE': MANY, 'FEWER_ROWS': 0.0}, 'leaders': {'LEADER_ROWS': 0.0, 'LIGHT_LEADERS': 0.0, 'LIGHT_ROWS': 0.0, 'SAMPLED_ROWS': 1, 'WORTH_SAMPLING': 0.0},
+        'readers_first': {'FEW_FIRST': MANY}, 'late_extremes': {'HEAVY_TEXT': 0.0}, 'counted_quantiles': {'COUNTED_ROWS': 0.0}, 'one_scan': {'KEYS_IN_ALL_PAGES': MANY, 'KEPT_FOR_ONE': 0.0},
+        'together': {'MUCH_SMALLER': MANY, 'LEAST_WAIT': MANY, 'MANY_GROUPS': 0.0, 'QUICK_TABLE': 0.0 if n == 1 else MANY}, 'twins': {'FEW': MANY}, 'matched': {'WORTH_MATCHING': 0.0, 'FEW_MATCHES': MANY},
+        'pairs_first': {'MANY_SETS': 0.0, 'MANY_SETS_BESIDE': 0.0}, 'late_texts': {'MANY_COMPARED': 0.0, 'NEARLY_UNIQUE': 0.0}, 'id_texts': {'MANY_SHORT': 0.0, 'MANY_IDS': 0.0, 'PLAIN_IDS': 0.0},
+        'joined_winners': {'DECODED': '1.0e-18'}, 'best': {'LEAST_LEFT': 0.0}, 'text_ends': {'WORTH_CUTTING': MANY}, 'tally': {'TALLY_ROWS': 1}, 'few_rows': {'FEWEST_TOGETHER': 1},
+        'unspared': {'WHOLE_RANGE': 0.0, 'OWN_VALUES': 0.0, 'MOST_ROWS_EACH': MANY}, 'fill': {'SURVEY_ROWS': 1}, 'window_limit': {'MIN_ROWS': 1, 'PREFIX': 2}, 'beside': {'FEW_KEPT': MANY},
+        'built_once': {'FEW_SHARED': MANY if n == 1 else 0.0}, 'computed_keys': {'WORTH_COMPUTING': 0.0}, 'dimensions': {'ALONG': MANY if n == 1 else 0.0}, 'either': {'LEAST_FORKED': 0}, 'steps': {'FEW_BUILT': MANY if n == 1 else 0.0},
+        'kept_side': {'MOST_FIRST': 100_000 if n == 1 else 0}, 'latest': {'FEW_SHARING': 0.0}, 'narrow_windows': {'FEW_BYTES': 0.0, 'MOST_BYTES': MANY}, 'pivots': {'FEW_VALUES': 1}, 'pivoted': {'LEAST_PIVOTED': 1, 'MOST_CELLS': MANY},
+        'key_runs': {'MOST_JOINED': MANY if n == 1 else 0.0},
+    }.items():
+        out[f'../engine/{file}'] = values
+    # The sizes of the executor and the scanner besides those of joins. An odd one stands for what is worth it only for many rows.
+    for file, values in {
+        'best_groups': {'LEAST_NEAR': 1, 'LEAST_THINNED': n + 1}, 'ceded_texts': {'CEDED_TRIED': n}, 'count_bins': {'HASHED_GROUPS': n}, 'counted': {'LOOKED_AT': n, 'SEEN_BEFORE': 0}, 'cutoff': {'FEW_WANTED': n},
+        'distinct': {'HANDED_MOST': 2, 'NEW_LEAST': 1, 'COMPARED': n}, 'doomed': {'DOOM_TRIED': n}, 'few_values': {'MOST_FEW': n, 'FEW_SAMPLED': n}, 'frame_values': {'SHORT_PIECE': n}, 'frames': {'VAN_HERK_MAX_W': 65_536 if n == 1 else 1},
+        'gather': {'FEW_RANKED': n - 1}, 'given_back': {'MANY_LEFT': 1, 'LEAST_BACK': n}, 'groups': {'RUN_GROUPS': n, 'RUN_ROWS': 16 if n == 1 else 1, 'RESTARTS': n, 'HASHED_MARKS': 0}, 'joined_parts': {'JOINED_GROUPS': n},
+        'leading_groups': {'HEAP_ROWS': 64 if n == 2 else 0}, 'leading': {'PART_BITS': 0 if n == 2 else 16}, 'left_rows': {'LOOKED_UP': 1}, 'make': {'FEW_TO_COMPARE': n - 1}, 'match': {'RARE': n, 'LONG': n}, 'merge': {'MANY_COLUMNS': 1, 'MOST_BESIDE': 256 if n == 1 else 0, 'SPARSEST_RANGE': 65_536 if n == 1 else 1},
+        'narrow': {'ADDED_AT_ONCE': n}, 'ranks': {'NEAR_DIRECT': n}, 'retrace': {'PATIENCE': n - 1, 'TRIAL': n}, 'runs': {'RUN_PARTS': n, 'LEAST_GAPS': 1_000_000}, 'seen': {'SEEN': n, 'SEEN_TRIED': n}, 'slot_order': {'SHORT_LIST': n - 1},
+        'sort': {'TOP_ROOM': n, 'BAR_ROOM': n}, 'sorted_reals': {'INSERTED_MOST': n}, 'state': {'LEAST_FIT': 0, 'MET_GROUPS': n, 'NEAR_TRIED': n, 'UNIQUE_FROM': n, 'STEM_TEXTS': n, 'LEAST_STEM': 1}, 'text_order': {'FEW_TEXTS': n + 1, 'PAR_TEXT_ROWS': n, 'PAR_SCATTER_ROWS': n},
+        'texts': {'FEW_KEYS': n, 'WASTED': 0 if n == 1 else 300, 'SHORT_PART': 1}, 'top_key': {'TOP_KEY_NEWS': 1_000_000}, 'top_runs': {'FEW_IN_RUNS': n + 1, 'SHORT_RUN': 1}, 'twos': {'LEAST_TWOS': n, 'COUNTED_TWOS': 1}, 'wide_order': {'WIDE_LOOKED': n},
+        'window': {'NEIGHBOURS': 1}, 'window_carries': {'MOST_AGAIN': n, 'MOST_AGAIN_ALONE': n}, 'window_rows': {'PICKED': n, 'NEAR_ROWS': 64, 'ROUND': 64}, 'witness': {'SHORT': n}, 'word_order': {'FEW_WORDS': 2}, 'worker': {'LOCAL_TEXTS': n, 'LOOSE_ROWS': n, 'FEW_FIT': 1, 'SCANNED_TEXTS': 1}, 'zones': {'KEPT_ZONES': n},
+        '../scan/exec': {'SCREEN_ROWS': n, 'COPIED_TEXTS': n, 'MOST_TESTS': n}, '../scan/sieve': {'JUDGED': n}, '../scan/dictionary': {'MAX_WANTED': n, 'MAX_RANGES': n}, '../scan/members': {'DENSE_ROWS': 1, 'FEW_KEYS': n},
+    }.items():
+        out[file] = {**out.get(file, {}), **values}
+    return out
+
+
+# The constants of the files that joins are made of that no build changes, and why. A build with the steps fails on any other, so that a
+# new one is either made small or named here.
+JOINS = 'bars build forks groups index latest ordered_builds parcels pieces ranks run sieve spans table vector witness worker'.split()
+STAYS = {
+    'numbers that stand for something, or bits of a layout': 'NONE NONE_YET TWO_VALUES FREE PRIME MARK_ID NO_NAME WORDS IN_STRETCH MOST_RANKED MOST_UNTIL MAX_KEYS',
+    'for groupings, which other parts are about': 'FROZEN_GROUPS MOST_GROUPS LOCAL_BITS SLIDE_BITS SIEVE_BITS RECENT MOST_WHOLE SKETCH_BITS SKETCH SAMPLED RUN_GROUPS RUN_ROWS RESTARTS HASHED_MARKS',
+    'room, where less of it means nothing for the rows': 'LEAST_ROOM LEAST_SLOTS YARD_BYTES MAX_SET_WORDS MAX_SPLIT_WORDS PLACES_PER_KEY',
+    'the most that is tried or shared out, which small tables stay below': 'MOST_LEFT MOST_SPLIT TURNS MOST_SETS MOST_SIEVED',
+    'taken apart by PAIRS_AT_ONCE and ROWS_AT_ONCE, or for tables that spill': 'BATCH WHOLE_ROWS FEW_FIT',
+}
+
+# How the keys of a join are looked up, for each of 1 to 3: in ranks of a set of bits, by hash, or in a direct table. With 1 and 3 in
+# `steps`, EXISTS and left joins look into the inner side however many rows it has, where the planner builds on the outer one if that is smaller.
+INNER = ('../engine/region.blood', 'if !left_first(w, i, j, ls) {', 'if true || !left_first(w, i, j, ls) {')
+BY_KEY = {
+    1: [INNER, ('index.blood', ', 4), 8) }', ', 0), 1) }')],
+    2: [('index.blood', ', 4), 8) }', ', 0), 1) }'), *[('ranks.blood', x + '{ .Some(places) }', x + '{ .None }') for x in ('n * 2 <= places) ', 'g.slots_for(n) * 8 ')]],
+    3: [INNER],
+}
+
+# The same in code, for [[eager]].
+ALWAYS = [
+    # What is grouped already isn't grouped below itself again, which is what the guess is for there.
+    ('../engine/early.blood', 'if rows < groups * EARLY_ROWS {', 'if h.plan is .Aggregate { .. } {'),
+    ('../engine/sets_apart.blood', '    if whole * FEW_ROWS_EACH < rows || each * FEW_ROWS_EACH > whole { return .None }\n', ''),
+    # What statistics suggest of keys is looked at again when the rows are there.
+    ('../engine/late_joins.blood', 'k.bounded && b.bounded && k.distinct >= rows * 0.9 && k.lo <= b.lo && b.hi <= k.hi && (b.nulls ?? 0.0) <= FEW_NULLS', 'k.distinct >= 0.0 && b.distinct >= 0.0 && rows >= 0.0'),
+    # Rows found besides those asked for, in case that some have no match. With 8 of them every small table is found whole.
+    ('../engine/late_joins.blood', '{ n + n / 8 + 8 }', '{ n }'),
+    ('../engine/some_groups.blood', '    if first * 8.0 > rows { return p.clone() }\n', ''),
+    ('../engine/one_scan.blood', 'if !keys_everywhere(mut r, reg, g, l) || is_unpacked(r, reg.parts[l], pool) {', 'if !keys_everywhere(mut r, reg, g, l) && is_unpacked(r, reg.parts[l], pool) && false {'),
+    # Leaving rows out before a window pays from a half or three quarters of them on.
+    ('leading.blood', 'if left > r.n / 4 {', 'if left > r.n {'),
+    ('leading.blood', 'if rows.len() > r.n / 2 {', 'if rows.len() > r.n {'),
+    ('leading_groups.blood', 'if !leaves_few(mut sample, one_in, r.n, n) {', 'if !leaves_few(mut sample, one_in, r.n, n) && r.n == 0 {'),
+    ('counted.blood', 'if n < LOOKED_AT * 8 || cx.on_disk(table)', 'if n < LOOKED_AT || cx.on_disk(table)'),
+    ('../engine/narrow_windows.blood', 'r.ctx.rows(t).to_f64() >= SMALL && copies * all.wide > 2 * all.made.len() + 2', 'copies * all.wide > 0'),
+]
+
 # What makes tables of a few rows go to disk and through it in pieces, with as little memory as MEMORY says: constants of pkg/exec
 # besides those of tiny.sh.
 SPILLING = [
@@ -430,9 +801,11 @@ SPILLING = [
     ('window.blood', 'if r.n < SPLIT_ROWS { return .None }', 'if r.n < 2 { return .None }'),
     ('../engine/change.blood', 'most.memory = pool.limit_memory(most.memory)', ''),
 ]
-LIMITS = {'normal': [0], 'tiny': [0], 'spilling': [100, 400]}
+LIMITS = {'normal': [0], 'tiny': [0], 'steps1': [0], 'steps2': [0], 'steps3': [0], 'eager1': [0], 'eager2': [0], 'spilling': [100, 400]}
 # The parts that a build runs with so much memory, where it isn't all of them. The build that spills has the limits of the tiny one too.
-ONLY = {('normal', 0): [k for k in KINDS if k != 'sets'], ('tiny', 0): ['cases', 'bounds', 'shared', 'joins', 'sets'], ('spilling', 100): ['windows', 'limits', 'writes']}
+# `--part` and `--limits` together ask a build whatever they say.
+ONLY = {('normal', 0): [k for k in KINDS if k not in ('sets', 'chains', 'rewrites')], ('spilling', 400): [k for k in KINDS if k not in ('chains', 'rewrites')], **{(f'steps{n}', 0): ['joins', 'chains'] for n in (1, 2, 3)},
+        **{(f'eager{n}', 0): ['rewrites'] for n in (1, 2)}, ('tiny', 0): ['cases', 'bounds', 'shared', 'joins', 'sets'], ('spilling', 100): ['windows', 'limits', 'writes']}
 
 
 def build(into, limits):
@@ -443,18 +816,51 @@ def build(into, limits):
         subprocess.run(['sh', '-ec', '\n'.join(small)], cwd=into, check=True)
         f = into / 'pkg/engine/id_texts.blood'
         f.write_text(re.sub(r'(?m)^(priv const LEAST_IDS: f64 = ).*', r'\g<1>0.0', f.read_text()))
-        for file, values in FEW.items():
-            f = into / 'pkg/exec' / f'{file}.blood'
-            for name, value in values.items():
-                text, n = re.subn(rf'(?m)^((?:priv |pub )?const {name}: u64 = ).*', rf'\g<1>{value}', f.read_text())
-                if n != 1:
-                    sys.exit(f'{file}.blood has no single {name}')
-                f.write_text(text)
-    for file, old, new in SPILLING if limits == 'spilling' else []:
+        for sizes in [FEW] + ([(steps if limits.startswith('steps') else eager)(int(limits[-1]))] if limits[-1].isdigit() else []):
+            for file, values in sizes.items():
+                f = into / 'pkg/exec' / f'{file}.blood'
+                for name, value in values.items():
+                    text, n = re.subn(rf'(?m)^((?:priv |pub )?const {name}: [uf]64 = |    pub {name}: u64 = )[^,\n]*', rf'\g<1>{value}', f.read_text())
+                    if n != 1:
+                        sys.exit(f'{file}.blood has no single {name}')
+                    f.write_text(text)
+    for file, old, new in SPILLING if limits == 'spilling' else ([x for x in BY_KEY[int(limits[-1])] if x is not INNER] + ALWAYS if limits.startswith('eager') else BY_KEY[int(limits[-1])]) if limits[-1].isdigit() else []:
         f = into / 'pkg/exec' / file
         if f.read_text().count(old) != 1:
             sys.exit(f'{file} has no single {old}')
         f.write_text(f.read_text().replace(old, new))
+    if limits.startswith('steps') and (new := unnoticed(into)):
+        sys.exit('no build makes these sizes small, and STAYS has no reason for it: ' + ', '.join(new))
+
+
+def unnoticed(tree):
+    """The sizes in the files of JOINS that are the same in `tree` as in the engine, and that STAYS doesn't name."""
+    known, out = {x for names in STAYS.values() for x in names.split()}, []
+    for file in JOINS:
+        said, now = ((x / 'pkg/exec' / f'{file}.blood').read_text().splitlines() for x in (ROOT, tree))
+        now = set(now)
+        out += [f'{file}.blood: {m[1]}' for x in said if (m := re.match(r'(?:priv |pub )?const (\w+): (?:u64|u32|i64|f64) = ', x)) and x in now and m[1] not in known]
+    return out
+
+
+def sizes_left():
+    """Prints the numbers in the engine's code that are the same in all builds: encodings, bytes, and limits that small tables stay below."""
+    def numbers(f):
+        return dict(re.findall(r'(?m)^(?:priv |pub )?const (\w+): (?:u64|u32|i64|f64) = (.*)$', f.read_text()))
+    files = {f.relative_to(ROOT): numbers(f) for p in ('exec', 'engine', 'scan') for f in sorted((ROOT / 'pkg' / p).glob('*.blood')) if not f.name.endswith('tests.blood')}
+    left = {(f, n) for f, said in files.items() for n in said}
+    known = len(left)
+    for limits in LIMITS:
+        with tempfile.TemporaryDirectory() as tmp:
+            build(pathlib.Path(tmp), limits)
+            for f, said in files.items():
+                now = numbers(pathlib.Path(tmp) / f)
+                left -= {(f, n) for n in said if now.get(n) != said[n]}
+    for f, said in files.items():
+        if names := [f'{n} = {v}' for n, v in said.items() if (f, n) in left]:
+            print(f'{f}: {", ".join(names)}')
+    print(f'{known} numbers, {known - len(left)} changed by a build, {len(left)} by none')
+    return 0
 
 
 def seeded(tmp, only):
@@ -501,11 +907,15 @@ def main():
     ap.add_argument('--limits', choices=LIMITS, help='only one of the builds, or the one that --driver is')
     ap.add_argument('--driver', help='a driver that is already built')
     ap.add_argument('--most', type=int, default=20, help='how many wrong queries to show')
+    ap.add_argument('--every', type=int, default=1, metavar='N', help='only every Nth query, over all tables')
+    ap.add_argument('--sizes', action='store_true', help='print the constants of planner, executor and scanner that no build changes')
     ap.add_argument('--breaks', action='store_true', help='check that seeded bugs are found')
     a = ap.parse_args()
     if a.breaks:
         with tempfile.TemporaryDirectory() as tmp:
             return seeded(pathlib.Path(tmp), a.k)
+    if a.sizes:
+        return sizes_left()
     rows, places = tables()
     bad = 0
     for limits in [a.limits or 'normal'] if a.limits or a.driver else LIMITS:
@@ -516,7 +926,7 @@ def main():
                 build(pathlib.Path(tmp), limits)
                 driver = plans.compile_driver(pathlib.Path(tmp), 'engine')
             for memory in LIMITS[limits]:
-                asked = [q for part in ONLY.get((limits, memory), KINDS) if a.part in part for q in queries(part, a.k)]
+                asked = [q for part in (KINDS if a.part and a.limits else ONLY.get((limits, memory), KINDS)) if a.part in part for q in queries(part, a.k)][::a.every]
                 wrong, count = run(driver, asked, rows, places, memory)
                 for q, (_, got, want, *over) in sorted(wrong.items(), key=lambda x: len(asked[x[0]][2]))[:a.most]:
                     print(f'{asked[q][2]}\n    over {over}\n    said {got}\n    not  {want}')
