@@ -75,6 +75,7 @@ sql-compare/groups_fused.py 1 60
 sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
+sql-compare/few_spans.py 1 60
 sql-compare/text_extremes.py 1 100
 sql-compare/ranked_texts.py 1 40
 sql-compare/by_several.py 1 60
