@@ -2,6 +2,9 @@
 ///
 /// Such a query keeps its engine and its turn until it is done, which is before its last rows are sent, or long before where a slow
 /// client's went to a file. Its engine is asked whether it still runs.
+///
+/// Such files may fill a part of the disk only ([[Config.keep_disk]]), and then the query waits for its clients, with its turn. If other
+/// queries wait for a turn meanwhile, the one that slow clients have held up longest is ended.
 namespace server
 
 /// How often engines are asked, and how often there is a look at whether there is any to ask.
@@ -15,15 +18,19 @@ priv struct Flowing {
     /// See [[Line.took]].
     priv text: u64,
     priv began_ns: u64,
-    /// When it was seen to be cancelled.
+    /// When it was seen to be cancelled, or was ended for its slow clients.
     priv since: Option<u64>,
 }
 
 /// What an engine says of a query.
 priv struct Told {
     priv runs: bool,
+    /// See [[exec.Flow.is_stuck]].
+    priv stuck: bool,
     priv fault: Option<Fault>,
 }
+
+priv fn too_slow() -> Fault { fault(503, "53100", "the query was ended for others that wait: its result was read too slowly, and --temp has no room for more of it") }
 
 /// Gives up the engines and the turns of queries that are done, until `stop` is closed.
 priv fn tend_flows(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
@@ -33,28 +40,43 @@ priv fn tend_flows(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std
     while std.sync.Channel.recv_timeout(stop, if any { ASK_NS } else { GLANCE_NS }) is .Err(.Timeout) {
         let all: Vec<Flowing> = s.flowing.with(|mut v: Vec<Flowing>| -> Vec<Flowing> { v.clone() })
         any = all.len() > 0
-        for x in all { let _ = look_after(mut d, s, x) }
+        let stuck: Option<str> = .None
+        for x in all { if look_after(mut d, s, x) == .Stuck && stuck is .None { stuck = .Some(x.id.clone()) } }
+        // One at a time, as it makes room for the rest.
+        if stuck is .Some(id) && all.all(|x: Flowing| -> bool { x.since is .None }) && s.line.with(|mut l: Line| -> bool { l.has_waiting() }) { end_stuck(mut d, s, id) }
     }
     close_desk(move d)
 }
 
-/// Asks after one of them. Returns whether it still runs.
-priv fn look_after(mut d: Desk, s: Site, x: Flowing) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
-    let runs: bool = if state_of(mut d, s, x.at, x.id) is .Some(y) { y.runs } else { s.fleet.with(|mut f: Fleet| -> bool { f.is(x.at) && f.alive(x.at.engine) }) }
+priv fn end_stuck(mut d: Desk, s: Site, id: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let now: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.end(id, too_slow(), now) })
+    s.flowing.with(|mut v: Vec<Flowing>| { for y in mut v { if y.id == id { y.since = .Some(now) } } })
+    front_cancel(mut d, s, id)
+}
+
+@derive(Copy, Eq)
+priv enum Looks { Runs, Stuck, Over }
+
+/// Asks after one of them.
+priv fn look_after(mut d: Desk, s: Site, x: Flowing) -> Looks needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let told: Option<Told> = state_of(mut d, s, x.at, x.id)
+    let runs: bool = if told is .Some(y) { y.runs } else { s.fleet.with(|mut f: Fleet| -> bool { f.is(x.at) && f.alive(x.at.engine) }) }
     if !runs {
         release_flow(s, x.id)
-        return false
+        return .Over
     }
     let now: u64 = std.sys.Clock.now()
-    if !s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(x.id) }) { return true }
+    let goes_on: Looks = if told is .Some(y) && y.stuck { .Stuck } else { .Runs }
+    if x.since is .None && !s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(x.id) }) { return goes_on }
     let .Some(t) = x.since else {
         s.flowing.with(|mut v: Vec<Flowing>| { for y in mut v { if y.id == x.id { y.since = .Some(now) } } })
-        return true
+        return .Runs
     }
-    if !s.queries.with(|mut q: Registry| -> bool { q.overdue(x.at, x.id, now - t) }) { return true }
+    if !s.queries.with(|mut q: Registry| -> bool { q.overdue(x.at, x.id, now - t) }) { return .Runs }
     lose(s, x.at)
     release_flow(s, x.id)
-    false
+    .Over
 }
 
 /// Gives up its engine and its turn, unless that was done.
@@ -87,7 +109,7 @@ priv fn note_reason(mut d: Desk, s: Site, at: Seat, id: str) needs { std.sys.Fs,
     let .Some(x) = state_of(mut d, s, at, id) else { return }
     let .Some(f) = x.fault else { return }
     let now: u64 = std.sys.Clock.now()
-    s.queries.with(|mut q: Registry| { if !q.is_cancelled(id) { q.end(id, f, now) } })
+    s.queries.with(|mut q: Registry| { if !q.is_cancelled(id) && !q.has_fault(id) { q.end(id, f, now) } })
 }
 
 /// Asks an engine about query `id`. None if it doesn't answer in time.
@@ -106,7 +128,7 @@ priv fn state_of(mut d: Desk, s: Site, at: Seat, id: str) -> Option<Told> needs 
     let text: Vec<u8> = l.rx.view_range(0, body.left).to_vec()
     l.rx.consume(body.left)
     put_link(s, at, move l)
-    if status != 200 { return .Some(Told { runs: false, fault: .None }) }
+    if status != 200 { return .Some(Told { runs: false, stuck: false, fault: .None }) }
     let failed: bool = std.text.contains(std.text.from_utf8_lossy(text), "\"error\":")
-    .Some(Told { runs: std.text.contains(std.text.from_utf8_lossy(text), "\"runs\":true"), fault: if failed { .Some(read_fault(500, text)) } else { .None } })
+    .Some(Told { runs: std.text.contains(std.text.from_utf8_lossy(text), "\"runs\":true"), stuck: std.text.contains(std.text.from_utf8_lossy(text), "\"stuck\":true"), fault: if failed { .Some(read_fault(500, text)) } else { .None } })
 }

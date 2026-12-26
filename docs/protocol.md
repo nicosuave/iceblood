@@ -192,6 +192,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 502 | `58030` | Storage or the catalog failed |
 | 502 | `08007` | Outcome unknown: the catalog's answer was lost, or the engine process during a commit or a statement that changes tables. Check the tables before running it again |
 | 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
+| 503 | `53100` | The result was read too slowly, `--temp` has no room for more of it, and other queries waited. Seen as the reason of a stream that ended early |
 | 503 | `53300` | More queries wait than `--max-waiting`, the query waited longer than `--wait-timeout`, or too many transactions are open. `Retry-After` says when to try again |
 
 Connections are kept alive after an error, except after a malformed request, a 401, or a 403 for a rejected origin. Those

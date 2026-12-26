@@ -15,6 +15,11 @@ priv const FLOW_BYTES: u64 = 16_777_216
 /// How long readers may hold up a query in all.
 priv const PATIENCE_NS: u64 = 1_000_000_000
 
+/// How long readers may hold up a query that can't set aside its batches before they count as too slow, and how much each second they have to
+/// take not to.
+priv const STUCK_NS: u64 = 10_000_000_000
+priv const LEAST_RATE: u64 = 16_000_000
+
 /// How often whoever waits looks around, should nobody wake it.
 priv const LOOK_MS: i64 = 50
 
@@ -72,6 +77,10 @@ priv struct FlowState {
     priv waiting: u64 = 0,
     priv since: u64 = 0,
     priv waited: u64 = 0,
+    /// Bytes that readers have taken.
+    priv sent: u64 = 0,
+    /// Since when readers hold up the query while there is no room on the disk, and what they had taken by then.
+    priv stuck: Option<(u64, u64)> = .None,
     /// Batches to encode in, so that each doesn't take new pages.
     priv spare: Vec<Message> = [],
 }
@@ -254,9 +263,13 @@ pub fn Flow.take(f: Flow, k: u64) -> Option<Got> requires k < f.wakes.len() {
         match std.mem.replace<Parked>(mut c.lanes[k].queue[at], .Leaving) {
             .Here(m) => {
                 c.held -= m.bytes()
+                c.sent += m.bytes()
                 .Some(.Batch(move m))
             }
-            .There { at, len } => .Some(.Filed { at: at, len: len }),
+            .There { at, len } => {
+                c.sent += len
+                .Some(.Filed { at: at, len: len })
+            }
             .Leaving => .None,
         }
     })
@@ -285,18 +298,52 @@ pub fn Flow.lose(f: Flow, k: u64) -> bool requires k < f.wakes.len() {
 /// may have begun to wait after `now`.
 fn FlowState.is_held_up(c: FlowState, now: u64) -> bool { c.waiting > 0 && c.waited + std.u64.saturating_sub(now, c.since) > PATIENCE_NS }
 
-/// Moves batches that wait to a file whenever readers hold up the query for too long, until the query is done. If the disk takes no more, the
-/// query waits after all.
-pub fn Flow.set_aside(f: Flow) needs { std.sys.Fs } {
+/// Whether the query has long been held up by readers that take little, while the disk has no room for the batches.
+pub fn Flow.is_stuck(f: Flow) -> bool {
+    let now: u64 = std.perf.now_ns()
+    f.now.with(|mut c: FlowState| -> bool { c.is_stuck(now) })
+}
+
+fn FlowState.is_stuck(c: FlowState, now: u64) -> bool {
+    let .Some((since, sent)) = c.stuck else { return false }
+    let past: u64 = std.u64.saturating_sub(now, since)
+    c.phase == .Running && past >= STUCK_NS && (c.sent - sent) / (past / 1_000_000) < LEAST_RATE / 1000
+}
+
+/// Notes that there is no room for batches on the disk. Forgets it once workers have stopped waiting.
+priv fn Flow.note_stuck(f: Flow, now: u64) { f.now.with(|mut c: FlowState| -> () { if c.stuck is .None { c.stuck = .Some((now, c.sent)) } }) }
+
+/// Moves batches that wait to a file whenever readers hold up the query for too long, until the query is done. While the disk has less than
+/// `keep` bytes left besides them, or takes no more, the query waits after all: other queries need that room to spill.
+pub fn Flow.set_aside(f: Flow, keep: u64) needs { std.sys.Fs, objstore.Memory } {
     if f.path.len() == 0 { return }
+    let dir: str = f.path[0..f.path.len() - f.path.split("/")[f.path.split("/").len() - 1].len()].clone()
     let end: u64 = 0
+    let calm: u64 = 0
     while !f.is_over() && !f.is_shut() {
+        let now: u64 = std.perf.now_ns()
+        let (held_up, waits, held): (bool, bool, u64) = f.now.with(|mut c: FlowState| -> (bool, bool, u64) { (c.is_held_up(now), c.waiting > 0, c.held) })
+        // Workers don't wait for a moment whenever a batch was taken.
+        calm = if waits { 0 } else { calm + 1 }
+        if calm == 4 { f.now.with(|mut c: FlowState| -> () { c.stuck = .None }) }
+        if held_up && objstore.Memory.free_disk(dir) is .Some(left) && left < std.u64.saturating_add(keep, held) {
+            f.note_stuck(now)
+            let _ = f.begun.acquire_timeout(1, std.time.millis(LOOK_MS))
+            continue
+        }
         let some: Vec<(u64, u64, Message)> = f.pick(std.perf.now_ns())
         if some.len() == 0 {
             let _ = f.begun.acquire_timeout(1, std.time.millis(LOOK_MS))
             continue
         }
-        let fd: std.os.Fd = std.sys.Fs.open(f.path, if end == 0 { std.sys.OpenHow.CreateNew } else { std.sys.OpenHow.WriteOnly }) catch { std.sys.IoError { .. } => return f.put_back(move some) }
+        let fd: std.os.Fd = std.sys.Fs.open(f.path, if end == 0 { std.sys.OpenHow.CreateNew } else { std.sys.OpenHow.WriteOnly }) catch {
+            std.sys.IoError { .. } => {
+                f.put_back(move some)
+                f.note_stuck(now)
+                f.rest()
+                continue
+            }
+        }
         let full: bool = false
         while !full && some.try_pop() is .Some((k, i, m)) {
             let len: u64 = m.bytes()
@@ -312,9 +359,16 @@ pub fn Flow.set_aside(f: Flow) needs { std.sys.Fs } {
             f.freed.release(1)
         }
         std.sys.Fs.close_quiet(move fd)
-        if full { return f.put_back(move some) }
+        f.put_back(move some)
+        if full {
+            f.note_stuck(now)
+            f.rest()
+        } else { f.now.with(|mut c: FlowState| -> () { c.stuck = .None }) }
     }
 }
+
+/// Waits before the disk is tried again.
+priv fn Flow.rest(f: Flow) { for _ in 0..20 { if !f.is_over() && !f.is_shut() { let _ = f.begun.acquire_timeout(1, std.time.millis(LOOK_MS)) } } }
 
 /// The batches in memory, by lane and place, if readers have held up the query for too long.
 priv fn Flow.pick(f: Flow, now: u64) -> Vec<(u64, u64, Message)> {
@@ -410,8 +464,19 @@ priv fn arrow_holds(t: Type, x: Col, n: u64) -> bool {
 
 priv fn outgrown() -> Error { .Overflow { what: "a number is too large for its column's type" } }
 
+/// A machine whose disk has so many bytes left.
+priv layer DiskOf(left: u64): objstore.Memory {
+    fn give_back(_most: u64) {}
+    fn keep_ends(_bytes: u32, _large: bool) {}
+    fn map_from(_bytes: u32) {}
+    fn held() -> u64 { 0 }
+    fn strain(_g: Option<objstore.MemoryGroup>) -> objstore.Strain { .Unknown }
+    fn give_up(_why: str) {}
+    fn free_disk(_dir: str) -> Option<u64> { .Some(left) }
+}
+
 test "readers get all batches in turn, from memory and from the file" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, objstore.Memory = DiskOf(1_000_000) } {
         let dir: str = std.sys.temp_dir()
         let (pid, nonce) = std.sys.Fs.temp_seed(dir)
         let path: str = "$dir/flow-$pid-$nonce"
@@ -430,7 +495,7 @@ test "readers get all batches in turn, from memory and from the file" {
                 f.end(true)
                 all
             }
-            let mover: std.tasks.Task<(), std.tasks.NoError> = fork { f.set_aside() }
+            let mover: std.tasks.Task<(), std.tasks.NoError> = fork { f.set_aside(0) }
             // Nobody reads until everything was made, which only the file has room for.
             assert f.wait_first()
             assert maker.join_ok()
@@ -508,4 +573,35 @@ test "a worker that begins to wait after a look at the clock holds nothing up ye
     assert !c.is_held_up(999)
     assert !c.is_held_up(1_001)
     assert c.is_held_up(std.u64.MAX)
+}
+
+test "a result stays in memory while the disk lacks room, and its readers count as slow in time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, objstore.Memory = DiskOf(5_000) } {
+        let path: str = "${std.sys.temp_dir()}/flow-none"
+        let f: Flow = Flow.new(1, 1000, path, .None)
+        f.open()
+        scope {
+            let maker: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let all: bool = true
+                for _ in 0..2 {
+                    let m: Message = f.blank()
+                    m.head.resize(800, 0)
+                    all = f.put(move m, 1) && all
+                }
+                all
+            }
+            let mover: std.tasks.Task<(), std.tasks.NoError> = fork { f.set_aside(4_500) }
+            while f.now.with(|mut c: FlowState| -> bool { c.stuck is .None }) { let _ = f.begun.acquire_timeout(1, std.time.millis(20)) }
+            assert !(std.sys.Fs.exists(path) ?? true)
+            assert !f.is_stuck()
+            let later: u64 = std.perf.now_ns() + STUCK_NS
+            assert f.now.with(|mut c: FlowState| -> bool { c.is_stuck(later) })
+            // One that takes enough isn't slow.
+            assert !f.now.with(|mut c: FlowState| -> bool { c.sent += LEAST_RATE * 20; c.is_stuck(later) })
+            f.shut()
+            assert !maker.join_ok()
+            mover.join_ok()
+        }
+        f.close()
+    }
 }
