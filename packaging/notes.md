@@ -41,6 +41,7 @@ The wrong results that the [notes of 0.1.5](https://github.com/nicosuave/icebloo
 
 - **Tables.** A `DELETE` after a `FLOAT` partition column was widened to `DOUBLE`, and `DATE` to `TIMESTAMP` on a column with a default, left tables that no engine could read. 0.2.0 reads tables of the second kind again, but other engines may still not. So did adding a `DATE` or `TIMESTAMP` column with the default `'infinity'` or a year past 9999 in format version 3. Defaults of fields inside structs, lists and maps, and time zone offsets in `TIMESTAMP AS OF`, are honoured.
 - **Transactions** that change a table after another session committed to it work from the snapshot that they read, and fail to commit if the changes conflict. Two clients that replace one view at once no longer lose one of the texts. A query that reads a table directly and through a view sees one version of it, also while others commit. Snapshots committed within one millisecond get times of their own, so `TIMESTAMP AS OF` finds each.
+- **Joined groupings**: where two groupings of one table were joined beside another join or an `EXISTS`, a join condition other than the grouping keys, such as `a.y = b.y`, was not asked, so rows were joined that don't match. 0.1.1 to 0.1.5 have this fault.
 - **Joins and rewrites**: `random()` in a filter on a join key, `ASOF RIGHT` and `FULL` beside other `ASOF` joins over the same inputs, `EXISTS` with `HAVING`, and four or more `sum(CASE .. ELSE c END)` with an `ELSE` other than 0 over millions of rows.
 - **Numbers**: `floor`, `ceil`, `round` and casts of `DECIMAL`s that drop 19 digits or more, `HUGEINT` arithmetic cast to `DECIMAL`, `AVG` of sums past 2^53, `approx_quantile` over `HUGEINT`, and `NaN` constants in lists and maps.
 - **Quoted numbers** beside `BIGINT` and `DOUBLE` values, such as `'1.5' IN (1, 1.5)` and `'1.5' BETWEEN 2 AND 1.5`, and `NOT IN` over a `UNION` column, which ended the process.
@@ -49,6 +50,7 @@ The wrong results that the [notes of 0.1.5](https://github.com/nicosuave/icebloo
 - **`JSON` and `VARIANT`**: comparisons with numbers, dates and times, casts to and from nested types, and groups of `VARIANT`s, which changed `1.500` to `1.5`.
 - **`MATCH_RECOGNIZE`** that spills, and boxes of geometries with `NaN` coordinates.
 - **`rowid`** could differ from run to run after `UPDATE` and `MERGE`.
+- **Avro files with equality deletes**: later queries of a session could count or return deleted rows.
 - Recursive `UNION`s over intervals that ran forever, queries that spill and read a table twice, which failed with a missing file, and several crashes.
 
 ## Changed
