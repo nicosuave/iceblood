@@ -3,7 +3,7 @@
 
     in_lists.py BINARY [--seed N] [--rounds N]
 
-A column of numbers, dates or texts is looked up in random lists of literals, typed values, quoted texts, nulls and another column, in
+A column of numbers, dates or texts, or a quoted text, is looked up in random lists of literals, typed values, quoted texts, nulls and another column, in
 the output and in WHERE. All of them are compared in the type that they have in common, which decides about rounding.
 """
 
@@ -38,8 +38,12 @@ def query(rng):
     y = "1"
     if rng.random() < 0.2:
         y, items[0] = items[0], "y"
+    left = rng.choice(["'1.5'", "'2'", "'2024-01-02'", "'2024-01-02 03:04:05'"][2 * moments :][:2]) if rng.random() < 0.15 else "x"
+    if left != "x":
+        # Of texts alone and numbers DuckDB makes the type of the numbers, so '1.5' IN ('2', 255) is true.
+        items = [i for i in items if not i.startswith("'") or "::" in i] or ["null"]
     rows = ", ".join(f"({v}::{typ})" for v in rng.sample(values, rng.randint(2, len(values))))
-    test = f"x {rng.choice(['in', 'not in'])} ({', '.join(items)})"
+    test = f"{left} {rng.choice(['in', 'not in'])} ({', '.join(items)})"
     src = f"(select x, {y} as y from (values {rows}) t(x))"
     return f"select x::varchar from {src} where {test}" if rng.random() < 0.3 else f"select x::varchar, ({test})::varchar from {src}"
 
