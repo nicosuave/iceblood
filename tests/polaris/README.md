@@ -21,5 +21,11 @@ could read: a commit whose answer got lost was taken for a failure, and its file
 `picks.py` races two cherry-picks of one snapshot with an expiry that wants to remove it, through the same proxy. The snapshot's rows
 must be added at most once and stay readable.
 
+`replaced.py ICEBLOOD SEED [ROUNDS [STEPS]] [--trino]` replaces tables again and again, alone and in transactions, with other columns, partitions and
+versions, between changes of their rows. DuckDB says what is right; iceblood and PyIceberg read each state, Trino and DuckDB's iceberg extension the
+last one. `replaced_race.py ICEBLOOD WRITERS EACH` has writers replace one table and insert into it at once, and follows each statement through
+the snapshots. Both take the environment that `all.sh` sets, with `AWS_ENDPOINT_URL=http://127.0.0.1:9210` and the keys `test`, and run with any other
+REST catalog too, such as that of `gravitino-iceberg-rest-server` from archive.apache.org. 45 tables take 3 minutes.
+
 The first run, on 2026-12-23, found two mistakes that other catalogs had let pass: `ALTER TABLE` back to columns that the table
 once had was refused, and so was `DROP SCHEMA IF EXISTS` of one that isn't there.
