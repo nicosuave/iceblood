@@ -608,6 +608,14 @@ def without(t):
     return False
 
 
+def untriggered(text, tables, start, end):
+    """A MERGE in a transaction goes by the triggers that its table has by now, too: DuckDB refuses it with any, so without them if another client dropped them."""
+    t = re.match(r'merge into \{(\w)\}', text)
+    if not t or not any(n and not fires[n] for n in moments(t[1], start, end)): return None
+    fires[tables[t[1]]] = {}
+    return run(text, tables)
+
+
 misfit = {}
 
 
@@ -628,7 +636,7 @@ def views(turn):
                 for y in texts: answers.pop(y, None)
                 if (x.how == 'ok' or x.how.startswith('42')) and not any(fits(x, answer(y, {})) for y in texts): break
             # A change goes to the columns that the table has by now, so one that another client added meanwhile is there for it.
-            elif x.how == 'ok' and not same(x, next((r for y in spellings(x)[:3] if '_any' not in y for r in [run(y, work)] if r is not None), None)): break
+            elif x.how == 'ok' and not same(x, next((r for y in spellings(x)[:3] if '_any' not in y for how in (run, lambda y, w: untriggered(y, w, turn.start, x.end)) for r in [how(y, work)] if r is not None), None)): break
             # A table that the transaction has read may be gone or have other columns by now, and then it can't change it any more.
             elif x.how.startswith('42') and run(x.text, work) is not None and all(run(x.text, copies(m)) is not None for m in pairs(x.text, turn.start, x.end)): break
         else: return True
