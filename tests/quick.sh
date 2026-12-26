@@ -37,6 +37,7 @@ server/streamed.py 1 15
 python/check.py
 security/files.py
 plain-parquet/large_pages.py
+plain-parquet/null_columns.py 1 40
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
@@ -75,6 +76,7 @@ sql-compare/groups_fused.py 1 60
 sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
+sql-compare/few_spans.py 1 60
 sql-compare/text_extremes.py 1 100
 sql-compare/ranked_texts.py 1 40
 sql-compare/by_several.py 1 60
@@ -222,6 +224,7 @@ parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
 scan-random/proven_texts.py 1 150
 scan-random/plainly.py 1 150
+scan-random/few_groups.py 7 25
 scan-random/text_lists.py 1 150
 history/past.py
 history/metadata.py
