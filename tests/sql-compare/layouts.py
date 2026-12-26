@@ -107,6 +107,8 @@ def by_duckdb(r, t, path, how):
     # DuckDB 2.0.1 fails for some variants of several types that it splits by itself.
     except duckdb.ConversionException: how = how.split(', shredding')[0] + f", shredding {{{', '.join(f'{v}: \'NULL\'' for v in vs)}}}"; db.execute(f"copy (from {src}) to '{path}' (format parquet, {how})")
     if rich(t): os.remove(path + '.tmp.parquet')
+    # It doesn't say that a column without a value is a geometry.
+    if any(n.startswith('geo') and t[n].null_count == len(t) for n in t.column_names): named(path)
     return f'duckdb {how}'
 
 
