@@ -16,12 +16,13 @@ SELECT * FROM glob('data/*');
 
 ### Path patterns and Hive partitioning
 
+- **Built names**: The path or list can be any constant expression, such as `read_parquet(list_transform(range(3), lambda i: 'part' || i || '.parquet'))`. This holds for `read_csv`, `read_json` and `glob` too.
 - **Globs**: `*` matches any characters within a path segment, `?` matches a single character, `[a-z]` / `[!a-z]` match character classes, and `**` matches across any number of directories. Globbing is not available over plain HTTP/HTTPS (web servers cannot list directories).
 - **Direct paths vs. `read_parquet`**: Any path or glob ending in `.parquet` can appear directly in `FROM` (behaving like `read_parquet`). Directories (which read all `.parquet` files inside) and patterns without a `.parquet` suffix require `read_parquet(...)`. As an extension beyond DuckDB, iceblood also accepts a path list and parenthesized options directly after `FROM`.
 - **Round trips**: Up to 16 remote files named by path are opened with two concurrent requests each, for the last 256 KiB and the first 1 MiB. Files up to 1.25 MiB are then in memory after one round trip. Longer files' first request is cancelled at the response headers.
 - **File structs**: `read_parquet`, `read_csv` and `read_json` also take a file, or list elements, as a struct with a `filename`, such as `[{'filename': 'a.parquet', 'etag': '..'}]`. The name can't be a glob. Other fields are accepted and unused: `file_size` and `footer_size` have to be unsigned integers, `footer_size` from 1 to 2147483647, but aren't compared with the file.
 - **Single files**: `read_single_parquet_file`, `read_single_csv_file` and `read_single_json_file` have the options of the functions above, and refuse globs and lists.
-- **Hive partitioning**: Directory segments like `year=2026` are exposed as virtual columns. Predicates on partition columns prune non-matching files before opening them.
+- **Hive partitioning**: Directory segments like `year=2026` are exposed as virtual columns. Predicates on partition columns prune non-matching files before opening them. A key replaces a column of the same name in the files.
 
 ### `read_parquet` options
 
@@ -115,6 +116,7 @@ COPY sales.orders FROM 'orders.parquet';
 
 - **Format**: Without a `format` option, targets ending in `.parquet` are written as Parquet, `.json`/`.jsonl`/`.ndjson` as JSON, and everything else as [CSV](csv.md#writing-csv-and-json-files-copy), as in DuckDB. Directories of Parquet files therefore need `FORMAT parquet`.
 - **Target semantics & atomicity**: When `partition_by` or a multi-file option is specified, the target is treated as a directory; otherwise it is a single file (overwritten if present). Files are written atomically. On failure, newly created files are cleaned up, though previously overwritten files remain replaced. `overwrite` deletes old files last and refuses to target an Iceberg table directory. `SIGINT`, `SIGTERM` and `SIGHUP` clean up too, spilled files included, but leave multipart uploads that were under way to the store's rule for incomplete ones.
+- **Computed file names**: an expression in parentheses names the target, such as `COPY t TO (getvariable('dir') || '/t.parquet')`.
 - **Inside `WITH`**: `WITH stats AS (COPY t TO 'f.parquet' (RETURN_STATS)) SELECT filename, count FROM stats` runs the `COPY` once, whether or not the query reads it. The clause has to come first in a statement or in the query of another `COPY`, and copies run in the order in which they are written.
 - **Ordering and types**: Without `ORDER BY`, one output file has its rows in the [order of the source](tables.md#order-of-rows), unless `preserve_insertion_order` is `false`. Below window functions without one, rows are written in the order of the window (`PARTITION BY`, then `ORDER BY`) when a sample of 16,384 neighboring rows repeats more bytes that way, which dictionary pages and compression turn into smaller files. See [Data types](sql.md#data-types) for how each type is written.
 - **Integer columns of different widths**: Without `union_by_name`, every file is read with the types of the first one, and a later file with a value outside that range raises an error.

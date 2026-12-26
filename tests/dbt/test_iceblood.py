@@ -3,6 +3,8 @@
 import json
 
 import pytest
+from dbt.adapters.base import impl as base_impl
+from dbt.adapters.iceblood import impl
 from dbt.adapters.iceblood.credentials import IcebloodCredentials
 from dbt.adapters.iceblood.script import split
 from dbt.tests.util import get_connection, run_dbt, write_file
@@ -17,6 +19,54 @@ def rows(project, sql):
 
 def snapshots(project, table):
     return rows(project, f"select operation from $s.{table}.snapshots order by committed_at")
+
+
+class TestConstraints:
+    """Incremental models keep the constraints that their table was made with, whatever the strategy."""
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        new = "select {{ var('id', 1) }} as id, '{{ var('mail', 'a') }}' as mail, {{ var('age', 30) }} as age"
+        names = {"added": "append", "merged": "merge", "swapped": "delete+insert"}
+        config = "{{{{ config(materialized='incremental', incremental_strategy='{}', unique_key={}) }}}}"
+        files = {f"{name}.sql": config.format(how, "none" if how == "append" else "'id'") + new for name, how in names.items()}
+        files["schema.yml"] = "models:" + "".join(
+            f"""
+  - name: {name}
+    config: {{contract: {{enforced: true}}, on_schema_change: append_new_columns}}
+    constraints: [{{type: primary_key, columns: [id]}}, {{type: unique, name: one_mail, columns: [mail]}}]
+    columns:
+      - {{name: id, data_type: integer}}
+      - {{name: mail, data_type: varchar}}
+      - {{name: age, data_type: integer, constraints: [{{type: check, expression: age >= 18}}]}}
+"""
+            for name in names
+        )
+        return files
+
+    def test_enforced(self, project):
+        def run(passed, **new):
+            results = run_dbt(["run", "--vars", json.dumps(new)], expect_pass=passed == 3)
+            assert sum(r.status == "success" for r in results) == passed, [r.message for r in results]
+            return [r.message for r in results]
+
+        run(3)
+        run(3, id=2, mail="b")
+        assert all("one_mail" in m for m in run(0, id=3, mail="b"))
+        assert all("age" in m for m in run(0, id=3, mail="c", age=17))
+        # The row of id 2 changes, except where it is only added.
+        assert len([m for m in run(2, id=2, mail="c") if "key" in m]) == 1
+        for table, mail in (("added", "b"), ("merged", "c"), ("swapped", "c")):
+            assert rows(project, f"select id, mail from $s.{table} order by id") == [(1, "a"), (2, mail)]
+
+    def test_engine_without_keys(self, project, monkeypatch):
+        monkeypatch.setattr(impl, "FIRST_WITH_KEYS", (10**6, 0))
+        warnings = []
+        monkeypatch.setattr(base_impl, "warn_or_error", lambda event: warnings.append(event.constraint))
+        assert len(run_dbt(["run", "--full-refresh", "-s", "added"])) == 1
+        assert sorted(warnings) == ["check", "primary_key", "unique"]
+        assert len(run_dbt(["run", "-s", "added"])) == 1
+        assert rows(project, "select id from $s.added") == [(1,), (1,)]
 
 
 class TestTableSettings:

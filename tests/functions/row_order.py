@@ -13,6 +13,7 @@ are compared as a set, as only LIMIT chooses by the order. Each query runs with 
 import argparse
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,13 +34,21 @@ def query(r, source, rows):
     columns = r.choice(["*", "id", "s, id", "id + 1 AS x, k"])
     limit = r.choice([1, 2, 10, 100, 3000, 70_000])
     tail = f" LIMIT {limit}" + r.choice(["", "", f" OFFSET {r.choice([1, 17, 2500, rows - 3])}"])
-    kind = r.randrange(10)
+    kind = r.randrange(13)
     if kind < 5:
         return f"SELECT {columns} FROM {source}{where}{tail}"
     if kind == 5:
         return f"SELECT id, row_number() OVER () AS n FROM {source}{where}"
     if kind == 6:
         return f"SELECT id, row_number() OVER (PARTITION BY g) AS n, lag(id) OVER (PARTITION BY g) AS p, first_value(id) OVER () AS f FROM {source}{where}"
+    if kind > 9:
+        value = r.choice(["k", "id", "s", "nullif(k % 5, 2)", "id::DECIMAL(38, 2) * 100000000000000000", "k / 8", "nullif(s, 'v5')"])
+        by = r.choice(["", "", "PARTITION BY g", "PARTITION BY k", "PARTITION BY g, k % 3", "PARTITION BY nullif(k % 4, 1)", "PARTITION BY s"])
+        off = r.choice([1, 1, 2, 7, 5000, 1_000_000, -1, -3, 0])
+        calls = [f"lag({value}, {off}) OVER ({by})", f"lead({value}, {off}) OVER ({by})", f"lag({value}) OVER ({by})", f"lead({value}, 2, {value}) OVER ({by})", f"max({value}) OVER ({by} ROWS UNBOUNDED PRECEDING)", f"sum(k) OVER ({by} ROWS UNBOUNDED PRECEDING)", f"count({value}) OVER ({by} ROWS 5 PRECEDING)", f"sum(id) OVER ({by} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)", f"row_number() OVER ({by})", "lag(id) OVER ()", f"first_value({value}) OVER ({by} ORDER BY id % 1000, id)"]
+        # Named, as DuckDB's own names for them hold the order that it gets.
+        named = [f"{c} AS c{i}" for i, c in enumerate(r.sample(calls, r.choice([1, 1, 2, 4])))]
+        return f"SELECT id, {', '.join(named)} FROM {source}{where}"
     if kind > 7:
         calls = ["lag(id) OVER ()", "lead(k, 2) OVER ()", "sum(k) OVER (ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING)", "count(*) OVER (ROWS UNBOUNDED PRECEDING)", "sum(k) OVER (RANGE UNBOUNDED PRECEDING)", "rank() OVER ()", "last_value(id) OVER ()"]
         return f"SELECT id, {', '.join(r.sample(calls, r.choice([1, 1, 3])))} FROM {source}{where}"
@@ -47,15 +56,17 @@ def query(r, source, rows):
 
 
 def goes_by(sql, column):
-    """`sql` with the order that windows with partitions go by, as DuckDB sorts partitions without regard to it."""
-    return sql.replace("PARTITION BY g)", f"PARTITION BY g ORDER BY {column})")
+    """`sql` with the order that windows go by spelled out where DuckDB may take another: in partitions, which it sorts without
+    regard to it, and in frames, for which it takes the order of another window of the query."""
+    sql = sql.replace("OVER ( ROWS", f"OVER (ORDER BY {column} ROWS")
+    return re.sub(r"OVER \((PARTITION BY (?:(?!ORDER BY|ROWS)[^()]|\([^()]*\))*)(\)|ROWS)", rf"OVER (\1 ORDER BY {column} \2", sql)
 
 
 def round_of(k, seed, folder, ours, duck):
     r = random.Random(seed * 100_003 + k)
     here = os.path.join(folder, str(k))
     os.makedirs(here)
-    rows = r.choice([50, 5000, 60_000])
+    rows = r.choice([50, 5000, 60_000, 150_000])
     parts = r.choice([1, 1, 3, 12])
     make = []
     for p in range(parts):

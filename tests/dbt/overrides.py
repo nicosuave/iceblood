@@ -138,7 +138,7 @@ class BaseCurrentTimestamps(BaseCurrentTimestamps):
         return None
 
 
-# ---- Constraints: NOT NULL is the only one that Iceberg has ----
+# ---- Constraints: FOREIGN KEY is the only one that iceblood refuses ----
 
 
 class Typed:
@@ -175,11 +175,7 @@ class BaseIncrementalConstraintsColumnsEqual(Typed, constraints.BaseIncrementalC
     pass
 
 
-class Unchecked:
-    @pytest.fixture(scope="class")
-    def expected_sql(self):
-        return """
-create or replace table <model_identifier> (id integer not null, color varchar, date_day varchar);
+INSERT = """;
 insert into <model_identifier> (id, color, date_day)
 select id, color, date_day from (
     -- depends_on: <foreign_key_model_identifier>
@@ -188,19 +184,31 @@ select id, color, date_day from (
 """
 
 
+class OnColumns:
+    @pytest.fixture(scope="class")
+    def expected_sql(self):
+        columns = "id integer not null primary key check ((id > 0)) check (id >= 1) unique, color varchar, date_day varchar"
+        return f"create or replace table <model_identifier> ({columns})" + INSERT
+
+
 @changed
-class BaseConstraintsRuntimeDdlEnforcement(Unchecked, constraints.BaseConstraintsRuntimeDdlEnforcement):
+class BaseConstraintsRuntimeDdlEnforcement(OnColumns, constraints.BaseConstraintsRuntimeDdlEnforcement):
     pass
 
 
 @changed
-class BaseIncrementalConstraintsRuntimeDdlEnforcement(Unchecked, constraints.BaseIncrementalConstraintsRuntimeDdlEnforcement):
+class BaseIncrementalConstraintsRuntimeDdlEnforcement(OnColumns, constraints.BaseIncrementalConstraintsRuntimeDdlEnforcement):
     pass
 
 
 @changed
-class BaseModelConstraintsRuntimeEnforcement(Unchecked, constraints.BaseModelConstraintsRuntimeEnforcement):
-    pass
+class BaseModelConstraintsRuntimeEnforcement(constraints.BaseModelConstraintsRuntimeEnforcement):
+    @pytest.fixture(scope="class")
+    def expected_sql(self):
+        return """
+create or replace table <model_identifier> (id integer not null, color varchar, date_day varchar,
+    check ((id > 0)), check (id >= 1), primary key (id), constraint strange_uniqueness_requirement unique (color, date_day))
+""" + INSERT
 
 
 @changed
@@ -208,7 +216,7 @@ class BaseConstraintQuotedColumn(constraints.BaseConstraintQuotedColumn):
     @pytest.fixture(scope="class")
     def expected_sql(self):
         return """
-create or replace table <model_identifier> (id integer not null, "from" varchar not null, date_day varchar);
+create or replace table <model_identifier> (id integer not null, "from" varchar not null, date_day varchar, check (("from" = 'blue')));
 insert into <model_identifier> (id, "from", date_day)
 select id, "from", date_day from (select 'blue' as "from", 1 as id, '2019-01-01' as date_day) as model_subq
 """
