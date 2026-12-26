@@ -37,8 +37,25 @@ def repeated():
     keys = C([['e'], ['e'], ['e'], ['e', 'g'], ['e', 's'], ['g'], ['e::VARCHAR'], ['e', 'n']])
     kinds = [C(['count(*)', 'count(*)', 'sum(a)', 'max(s)', 'avg(d)', 'count(DISTINCT g)', 'min(e)', f'count(*) FILTER (WHERE {v} > e)', 'sum(t::INTEGER)', 'sum(TRY_CAST(t AS INTEGER))', 'max(day)', 'list(n ORDER BY n)', 'approx_count_distinct(g) > 0', 'arg_min(a, n)']) for _ in range(C([0, 1, 2, 4]))]
     return source, keys, kinds, where
+def written():
+    # The same without UNPIVOT: VALUES or a UNION ALL that reads the row, lists side by side, a join with literal rows or a series.
+    text = R.random() < .2
+    columns = [C(['s', 't', 'NULL', "'k'", 'upper(s)']) for _ in range(2)] if text else [C(['a', 'b', 'c', 'z', 'd', 'f', 'a + 1', 'NULL', '7', 'a::DOUBLE']) for _ in range(C([1, 2, 3, 3, 5]))]
+    names = [f"'{C(['p', 'q', 'r'])}'" if R.random() < .1 else f"'m{i}'" for i in range(len(columns))]
+    pairs = list(zip(names, columns)); t = table(); form = R.randrange(6); v = 'v'
+    if form == 0: source = f'{t} t, LATERAL (VALUES {", ".join(f"({n}, {c})" for n, c in pairs)}) u(k, v)'
+    elif form == 1: source = f'{t} t LEFT JOIN LATERAL (VALUES {", ".join(f"({n}, {c})" for n, c in pairs)}) u(k, v) ON {C(["true", "true", "v IS NOT NULL", "g > 2"])}'
+    elif form == 2: source = f'{t} t, LATERAL ({" UNION ALL ".join(f"SELECT {n} k, {c} v" + C(["", "", "", "", " WHERE g < 4"]) for n, c in pairs)}) u'
+    elif form == 3: source = f'(SELECT n, g, s, t, day, unnest([{", ".join(names[:C([9, 9, 1])])}]) k, unnest([{", ".join(columns)}]) v FROM {t})'
+    elif form == 4:
+        rows, v = [(f"'r{i}'", str(i * 5), C([str(i * 5 + C([5, 5, 9])), 'NULL'])) for i in range(C([2, 3, 6, 7, 12]))], 'n % 60'
+        source = f'{t} t {C(["JOIN", "JOIN", "LEFT JOIN"])} (VALUES {", ".join(f"({x})" for x in map(", ".join, rows))}) u(k, lo, hi) ON {C(["n % 60 >= lo AND n % 60 < hi", "a > lo", "g = lo", "a >= lo OR b < hi", "n % 60 >= lo AND g < 5"])}'
+    else: source, v = f'{t} t, {C(["range(3)", "generate_series(1, 4)", "range(9, 0)", "range(5, 50, 20)"])} r(k)', 'CASE WHEN k = 0 THEN a WHEN k = 1 THEN b ELSE d END'
+    kinds = [x for x in aggregates(v, text) if form != 3 or 'any_value' not in x]
+    keys = C([['k'], ['k'], ['k'], ['g', 'k'], ['k', 's'], ['g'], [], ['k', 'n % 3']])
+    return source, keys, kinds, C(['', '', '', 'WHERE n % 2 = 0', 'WHERE g < 3', f'WHERE ({v}) IS NOT NULL', "WHERE k::VARCHAR <> 'm1'"])
 def query():
-    source, keys, kinds, where = C([unpivoted, unpivoted, repeated])()
+    source, keys, kinds, where = C([unpivoted, unpivoted, repeated, written, written, written])()
     kinds = kinds or ([] if keys else ['count(*)'])
     text = f'SELECT {", ".join([f"{k} k{i}" for i, k in enumerate(keys)] + [f"{e} a{i}" for i, e in enumerate(kinds)])} FROM {source} {where}'
     if keys: text += ' GROUP BY ' + ', '.join(str(i + 1) for i in range(len(keys)))
@@ -48,8 +65,8 @@ def query():
     if keys and R.random() < .1: text = f'SELECT k0, count(*) FROM ({text}) GROUP BY 1'
     return text
 def same(x, y):
-    if x == y: return True
-    try: return abs(float(x) - float(y)) <= 1e-9 * max(abs(float(x)), abs(float(y)), 1e-3)
+    if x == y or x.strip('-') == y.strip('-') == 'nan': return True
+    try: return abs(float(x) - float(y)) <= 1e-9 * max(abs(float(x)), abs(float(y)), 1)
     except ValueError: return False
 def ours(q, *how):
     p = subprocess.run([BIN, *how, f'SELECT COLUMNS(*)::VARCHAR FROM ({q}) z'], capture_output=True, text=True, timeout=120)

@@ -51,6 +51,11 @@ unpivot: select n, sum(v) from (unpivot (select id, price::double a, quantity::d
 unpivot by customer: select n, customer_id, sum(v) from (unpivot (select customer_id, price::double a, quantity::double b, product_id::double c from {s}) on a, b, c into name n value v) group by all order by 3 desc, 1, 2 limit 10
 unpivot of sparse columns: select n, id % 3000000 k, sum(v) from (unpivot (select id, case when id % 20 = 0 then quantity end a, case when id % 20 = 1 then quantity end b, case when id % 20 = 2 then quantity end c from {s}) on a, b, c into name n value v) group by all order by 3 desc, 1, 2 limit 10
 products below thresholds: select d, channel, count(*), sum(price) from {s} t, unnest([5, 50, 500]) u(d) where product_id < d group by 1, 2
+unpivot by lateral values: select n, sum(v) from {s} t, lateral (values ('a', price::double), ('b', quantity::double), ('c', product_id::double)) u(n, v) group by 1
+unpivot by lateral union: select n, sum(v) from {s} t, lateral (select 'a' n, price::double v union all select 'b', quantity::double union all select 'c', product_id::double) u group by 1
+unpivot by two unnests: select n, sum(v) from (select unnest(['a', 'b', 'c']) n, unnest([price::double, quantity::double, product_id::double]) v from {s}) group by 1
+unpivot by a series: select i, sum(case when i = 0 then price when i = 1 then quantity else product_id end) from {s}, range(3) r(i) group by 1
+price bands from values: select name, count(*), sum(price) from {s} t join (values ('low', 0, 100), ('mid', 100, 1000), ('high', 1000, 100000)) u(name, a, b) on product_id >= a and product_id < b group by 1
 shares by cube: select category, device, channel, sum(price) from {s} group by cube (category, device, channel)
 unnest items with customers: select c.country, i, count(*) n from (select customer_id, unnest(items) i from {s} where event = 'purchase') s join {c} c using (customer_id) group by 1, 2 order by n desc, 1, 2 limit 10
 unnest items with offers: select o.category, count(*), sum(o.discount) from (select ts, unnest(items) i from {s} where event = 'purchase') s join {o} o on s.i = o.product_id and s.ts between o.starts and o.ends group by 1
