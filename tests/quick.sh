@@ -14,6 +14,7 @@ server/crashed.py
 sql-compare/words.py
 sql-compare/fuzz.py 1 600
 security/places.py
+security/lockdown.py
 logic/suite.py
 sql-compare/layouts.py 1 6
 shell/check.py
@@ -87,6 +88,7 @@ sql-compare/far_keys.py 1 100
 sql-compare/in_nulls.py 1 300
 sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100
+sql-compare/view_plans.py
 sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
