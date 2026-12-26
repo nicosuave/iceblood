@@ -10,19 +10,19 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
     if alter_generated(o, a, mut lake, pool)? { return }
     match a {
         .AddColumn { column, absent: unless } => {
-            if unless && column_called(o, column.name) is .Some(_) { return }
+            if unless && (column_called(o, column.name) is .Some(_) || inner_field(o, column.name) is .Some(_)) { return }
             keep_members(o, column.name)?
             let c: ledger.NewColumn = new_column_of(j, column)?
             if needs_third(c.typ) && o.table.version < 3 { fail said("nanoseconds, variants and geometries need a table of format version 3, which ALTER TABLE .. SET ('format-version' = '3') makes of this one") }
             // The rows that are there have it too.
-            if c.preset.len() == 0 || c.typ is .One { .. } && c.write.len() > 0 && o.table.version >= 3 {
+            let deep: bool = column.name.contains(".")
+            if c.preset.len() == 0 || c.typ is .One { .. } && c.write.len() > 0 && o.table.version >= 3 && !(deep && needs_rewrite(o, column.name)) {
                 c.initial = c.write.clone()
                 c.preset = ""
                 evolved(o, .Add { column: move c }, false, mut lake, pool)?
                 return
             }
-            if column.name.contains(".") { fail .Unsupported { what: "such a default for a field inside a struct" } }
-            with_default(j, name, column, mut lake, pool)?
+            if deep { field_with_default(j, name, column, c.write, mut lake, pool)? } else { with_default(j, name, column, mut lake, pool)? }
         }
         .DropColumn { name: c, absent: unless, cascade } => {
             if unless && column_called(o, c) is .None { return }
@@ -96,7 +96,7 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
             let s: ledger.Shape = if f.nested.len() > 0 { shape_of_part(f.nested, 0, true)? } else { .One { name: f.label.clone() } }
             let (v, text): (str, str) = if value.len() == 0 { ("", "") } else { preset_of(j, value[0], written, s, f.declared)? }
             if v.len() > 0 { if f.nested.len() == 0 && o.table.version < 3 { v = "" } else { text = "" } }
-            if text.len() > 0 && c.contains(".") { fail .Unsupported { what: "such a default for a field inside a struct" } }
+            if text.len() > 0 && c.contains(".") { fail .Unsupported { what: "such a default for a field inside a struct, but the whole column can have one" } }
             if v.len() > 0 || o.write_defaults().any(|d: (i64, str, str)| -> bool { d.0 == f.id.to_i64() }) {
                 let e: ledger.Edit = if f.nested.len() == 0 { .Default { name: c.clone(), value: v } } else { o.nested_default(f.id, v) catch { _ => fail said("the metadata of the table can't be read") } }
                 evolved(o, e, false, mut lake, pool)?
@@ -186,6 +186,82 @@ priv fn with_default(j: Job, name: Vec<str>, c: sql.ColumnDef, mut lake: Lake, p
         fail e.clone()
     }
     if !inside { lake.end(true, pool)? }
+}
+
+/// The same for a field inside a struct, wherever that is. Rows get it unless their struct is null, and so does the default of the
+/// whole column. The field has none of its own, as a struct that is written without it has a null there, in DuckDB too.
+priv fn field_with_default(j: Job, name: Vec<str>, c: sql.ColumnDef, value: str, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if c.required { fail .Unsupported { what: "NOT NULL for a field inside a struct" } }
+    let inside: bool = lake.in_turn()
+    if !inside { lake.begin(false)? }
+    let done: Result<(), Error> = try {
+        let plain: sql.ColumnDef = c.clone()
+        plain.initial = []
+        plain.written = ""
+        alter(j, name, false, .AddColumn { column: move plain, absent: false }, mut lake, pool)?
+        let o: ledger.Open = open_target(name, mut lake, pool)?
+        let .Some((f, path)) = inner_field(o, c.name) else { fail said("there is no field ${c.name}") }
+        if o.table.snapshot is .Some(_) {
+            let whole: sql.Expr = sql.Expr.Column { path: [f.name.clone()], at: 0 }
+            let text: str = with_field(f.nested, path, 0, quoted_name(f.name), "(${c.written})")
+            let filled: sql.Expr = filled_expr(sql.parse_condition(text) catch { x => fail said("the default of ${c.name} can't be read: ${x.what}") }, text, lake)?
+            let keyed: Option<ledger.Open> = .None
+            let d: Done = amend(j, .Update { name: name.clone(), alias: "", sets: [sql.Assign { column: f.name.clone(), value: [move filled], at: 0 }], from: [], filter: [.IsNull { arg: move whole, negated: true }] }, mut keyed, mut lake, pool)?
+            for a in mut d.rows { a.close() }
+            o = open_target(name, mut lake, pool)?
+        }
+        if f.preset.len() > 0 { fail said("the default of ${f.name} is an expression that doesn't have the new field: drop that default first and set it again after") }
+        let e: Option<ledger.Edit> = o.wider_default(f.id, f.nested[path[path.len() - 1]].id, value) catch { _ => fail said("the metadata of the table can't be read") }
+        if e is .Some(x) {
+            if value.len() == 0 { fail said("the new field needs a constant default, as ${f.name} has a default") }
+            evolved(o, x, false, mut lake, pool)?
+        }
+    }
+    if done is .Err(e) {
+        if !inside { lake.break_turn(); lake.end(false, pool)? }
+        fail e.clone()
+    }
+    if !inside { lake.end(true, pool)? }
+}
+
+/// The column that `name`, as ALTER TABLE has it, begins with, and the parts of it that lead to the field, the field's own last.
+priv fn inner_field(o: ledger.Open, name: str) -> Option<(tabular.Field, Vec<u64>)> {
+    let words: Vec<str> = name.split(".")
+    for f in o.table.fields {
+        if f.inside || !same_name(f.name, words[0]) || f.nested.len() == 0 { continue }
+        let (at, path): (u64, Vec<u64>) = (0, [])
+        for w in words[1..words.len()] {
+            let next: Option<u64> = .None
+            for k in tabular.parts_of(f.nested, at) { if same_name(f.nested[k].name, w) { next = .Some(k) } }
+            at = next?
+            path.push(at)
+        }
+        if path.len() > 0 { return .Some((f.clone(), path)) }
+    }
+    .None
+}
+
+/// Whether the field that `name` adds to a struct can't have an initial default of its own: readers take none inside lists and maps,
+/// and a default of the whole column that is kept as an expression wouldn't have it.
+priv fn needs_rewrite(o: ledger.Open, name: str) -> bool {
+    let words: Vec<str> = name.split(".")
+    let .Some(f) = column_called(o, words[0]) else { return false }
+    if f.nested.len() == 0 { return false }
+    let path: Vec<u64> = if inner_field(o, std.text.join(words[0..words.len() - 1].to_vec(), ".")) is .Some((_, p)) { p } else { [] }
+    f.preset.len() > 0 || f.nested[0].form != .Struct || path.any(|k: u64| -> bool { f.nested[k].form != .Struct })
+}
+
+/// The value `x`, of what `path[..from]` leads to, with `value` in the field at the end of the path, as SQL.
+priv fn with_field(parts: Vec<tabular.Part>, path: Vec<u64>, from: u64, x: str, value: str) -> str {
+    let k: u64 = path[from]
+    let e: str = "e$from"
+    let own: str = quoted_name(parts[k].name)
+    let made: str = match parts[if from == 0 { 0 } else { path[from - 1] }].form {
+        .List => "list_transform($x, lambda $e: ${with_field(parts, path, from + 1, e, value)})",
+        .Map => "map(map_keys($x), list_transform(map_values($x), lambda $e: ${with_field(parts, path, from + 1, e, value)}))",
+        _ => "struct_update($x, $own := ${if from + 1 == path.len() { value.clone() } else { with_field(parts, path, from + 1, "struct_extract($x, '${parts[k].name.replace("'", "''")}')", value) }})",
+    }
+    "CASE WHEN $x IS NOT NULL THEN $made END"
 }
 
 /// Refuses to add or drop the field `name` if it is a member of a union.
