@@ -14,13 +14,26 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 
 [Getting started](https://github.com/nicosuave/iceblood/blob/main/docs/getting-started.md) · [Documentation](https://iceblood.org)
 
-**Upgrade if you chain joins by `<`, `<=`, `>` or `>=`.** Every earlier version could return too few or wrong rows, without an error, when such a join is followed by another one or by an `EXISTS` with such a condition, and the first makes more than 65,536 pairs from a batch of rows. A chain of `LEFT JOIN`s over two tables of 1,000 rows is enough.
+**Upgrade if you join by `<`, `<=`, `>` or `>=`.** Queries that combine such a join or `EXISTS` with another join could silently lose rows:
 
-0.1.5 is 0.1.4 with this and two more fixes for wrong results:
+- Versions 0.1.0 to 0.1.4, when a join by one of these is followed by another one, or by an `EXISTS` with such a condition, and makes more than 65,536 pairs from a batch of rows. A chain of `LEFT JOIN`s over two tables of 1,000 rows is enough.
+- Versions 0.1.2 to 0.1.4, when an `EXISTS`, `NOT EXISTS` or `IN` with such a condition comes before a join that makes more than 1,048,576 pairs from a batch, with more than one worker.
 
-- Plain Parquet files with several columns of one name, or with a column `a.b` beside a struct `a` that has a field `b`. Iceberg tables weren't affected.
+0.1.5 is 0.1.4 with fixes for these and for more wrong results:
+
+- An `INSERT` that commits after another writer has replaced the table is a conflict now. Its rows could read as `NULL`s. With `--folder`, a commit no longer goes on top of a table that another session dropped or made again, which left it unreadable.
+- Plain Parquet files with several columns of one name, or with a column `a.b` beside a struct `a` that has a field `b`.
+- Iceberg tables whose files have no field ids, with a name mapping and dots in the names of a struct's fields.
 - `FLOAT` values looked up among integers or `DECIMAL` values in a list or a map, map keys beyond 2^53 looked up by a `DOUBLE`, and `-0.0` in constant lists.
+- Quantiles in descending order whose share is written as `-0.0`.
 
-A known wrong result remains, to be fixed in the next version: `ROLLUP`, `CUBE` and `GROUPING SETS` over a key that is a constant, when the same constant is also selected or filtered on.
+Known wrong results that remain, all in 0.1.4 too and to be fixed in the next version:
+
+- `ROLLUP`, `CUBE` and `GROUPING SETS` over a key that is a constant, when a constant is also selected or filtered on.
+- `ORDER BY` of an expression with a name that several selected columns have, such as `ORDER BY -b`.
+- `GROUP BY ALL` with a key that is always the same, such as `b = NULL`, gives a row for no input.
+- `* EXCLUDE (a.i)` after a join with `USING (i)` leaves out `i` of both tables.
+- A recursive `UNION` keeps equal intervals that are written differently, such as 1 month and 30 days.
+- `'[1, null]'::JSON[]` makes the `null` a SQL `NULL`.
 
 **Coming from 0.1.2 or older**, see the [notes of 0.1.3](https://github.com/nicosuave/iceblood/releases/tag/v0.1.3) too, which fix `ROLLUP`, `CUBE` and `GROUPING SETS` over a join.
