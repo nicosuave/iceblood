@@ -243,8 +243,16 @@ In a third build tables of two rows spill: a stretch on disk has two rows, a tab
 | `ROLLUP`, `CUBE` and `GROUPING SETS` by columns of either side of 9 joins, with `GROUPING`, `HAVING`, `DISTINCT` and `FILTER` | 744 | Up to 2 rows, one row against up to 3, and up to 3 for single tables |
 | `UPDATE`, `DELETE` and `MERGE` with 0 to 7 `WHEN` branches, 10 `ON` conditions and sources that repeat keys, some with `RETURNING`: what the table holds within a transaction, and after `ROLLBACK` | 1,153 | Tables of up to 2 rows and sources of up to 1, and the other way round, some of up to 2 each; up to 3 rows for statements over one table |
 | Two or three of these and `INSERT`, in a transaction that is rolled back, committed at once, or committed one by one, with a compaction in between | 484 | The same |
+| Chains of two and three joins of all kinds, also over subqueries, below aggregates, `[NOT] EXISTS` and `[NOT] IN` | 3,794 | Up to 1, 2 and 3 rows each |
+| Queries for the planner's rewrites: early and shared grouping, `CASE` sums pivoted, keys computed late, joins after `LIMIT`, first rows of each group, several aggregates in one scan, repeated subqueries | 3,233 | Up to 2 and 3 rows |
 
-That makes 12,149 queries. The first build takes all but the grouping sets, the second those and the first four parts, the third all of them with 400 bytes and windows, `ORDER BY` and `COPY` with 100 bytes too: 24.0 million answers in all.
+That makes 19,176 queries. The first build takes all but the last two rows and the grouping sets, the second the grouping sets and the first four parts, the third all but the last two rows with 400 bytes and windows, `ORDER BY` and `COPY` with 100 bytes too.
+
+Three builds are for joins. They set every size at which a join changes its way to 1, 2 and 3: pairs tested and handed on at a time, pairs from which a batch is put off or split among workers, rows of a row group and of a batch, partitions, and how keys are looked up. The build fails if a size in these files is neither changed nor explained. Joins and chains run on them: 15.3 million answers.
+
+Two more builds are for the planner. Every threshold by which it takes or leaves a rewrite is set so that it takes each one that is allowed, and about 80 sizes in groupings, windows, first rows and the scanner are at their least. The rewrites run on these. Of the other parts only a sample did, 28,000 answers. Of 859 numeric constants in planner, executor and scanner, 289 are changed by some build; `small.py --sizes` prints the others, mostly encodings, byte sizes and caps.
+
+Not reached by these tables: the counted bins and sketches that need thousands of values, the text index, the order of files that replaces a sort, dictionaries that overflow, and memory limits other than the two above. NaN isn't covered, as SQLite has none, nor are `BIGINT` sums that are pivoted, which the planner leaves alone.
 
 SQLite has no `MERGE` and no grouping sets. `changes.py` therefore states what each statement means as a query over the table before it: the pairs that `ON` holds for, the rows of either side without one, and the first branch that fits each. A `MERGE` that updates a row twice must fail and change nothing. `GROUPING SETS` are a `UNION ALL` of groupings.
 
@@ -266,7 +274,7 @@ The decisions of the client are the answers of `standing`, `verdict` and `must_l
 
 ### Seeded bugs and findings
 
-`--breaks` puts bugs into the production code, one at a time: 29 in pruning, 8 in deletes, 18 in sorting and spilling, 38 in joins and aggregation, 10 in windows and `ORDER BY`, 7 in row changes, 3 in grouping sets, 25 in the planner and 6 in commits. All 144 are detected. Three of them were real: groups of a `ROLLUP` over a join that were merged under wrong keys, rows that moved while windows on disk carried them from range to range, so that `COPY` and `INSERT` duplicated some and lost others, and the one below.
+`--breaks` puts bugs into the production code, one at a time: 29 in pruning, 8 in deletes, 18 in sorting and spilling, 47 in joins and aggregation, 10 in windows and `ORDER BY`, 7 in row changes, 3 in grouping sets, 33 in the planner and 6 in commits. All 161 are detected. Six of them were real: groups of a `ROLLUP` over a join that were merged under wrong keys, rows that moved while windows on disk carried them from range to range, so that `COPY` and `INSERT` duplicated some and lost others, an `EXISTS` that saw only a part of its matches when workers shared a join after it, a join whose ranges were overwritten by the next one, `ELSE` values lost when `CASE` sums are pivoted, and the one below.
 
 The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two. Stating the theorems about row groups uncovered another: `x = 5 OR x IS NULL` skipped rows with NULL in files whose writer undercounts nulls (parquet-mr before 1.10, parquet-cpp before 1.3). The build that spills found a third: a partition that fits in memory, but not with what its window calls make, was split by the same keys until the stack was full.
 
