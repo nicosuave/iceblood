@@ -379,10 +379,13 @@ def check_orphans():
 
 
 def check_log():
-    """Lines of a log to standard output don't get between the frames of an answer."""
-    code = f"import sys; sys.path[:0] = {sys.path!r}; import iceblood; c = iceblood.connect(init=False); c.sql(\"CALL enable_logging(storage='stdout')\"); print([c.sql(f'SELECT {{i}}').fetchall()[0][0] for i in range(3)])"
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
-    assert out.stdout == "[0, 1, 2]\n" and "SELECT 1" in out.stderr, out
+    """Standard output is for answers, so a log can't go there. It can stay in memory."""
+    with connect() as c:
+        raises(iceblood.Error, lambda: c.sql("SET logging_sink = 'stdout'"), "stdout")
+        raises(iceblood.Error, lambda: c.sql("CALL enable_logging(storage = 'stdout')"), "stdout")
+        c.sql("CALL enable_logging('QueryLog')")
+        assert c.sql("SELECT 1").fetchall() == [(1,)]
+        assert ("SELECT 1",) in c.sql("SELECT message FROM duckdb_logs").fetchall()
 
 
 def check_dbapi():
