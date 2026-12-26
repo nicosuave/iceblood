@@ -40,6 +40,7 @@ import multiprocessing
 import os
 import random
 import re
+import shutil
 import signal
 import statistics
 import socket
@@ -209,6 +210,17 @@ for f in glob.glob(f"{a.data}/*/*.parquet"):  # Into the page cache.
             pass
 
 
+if any(kind == "pivot" for kind, _ in engines.values()):
+    # Pivot's hard links, on the file system of the data. Made once: a link changes a file's ctime, and iceblood doesn't cache files that
+    # changed in the last two seconds.
+    links = tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(a.data)))
+    for t in tables:
+        os.mkdir(f"{links.name}/{t}")
+        for f in glob.glob(f"{a.data}/{t}/*.parquet"):
+            os.link(f, f"{links.name}/{t}/{os.path.basename(f)}")
+    time.sleep(3)
+
+
 def process(command, env, given=""):
     """Runs a command to its end: its time and memory, or its error, and what it printed."""
     with tempfile.TemporaryFile("w+") as stdin, tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
@@ -311,12 +323,11 @@ def pivot(path, names, query, env):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     start = time.perf_counter()
-    # Hard links need the file system of the data.
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(a.data))) as home, tempfile.TemporaryFile("w+") as log:
-        for t in names:
-            os.makedirs(f"{home}/files/{t}")
-            for f in glob.glob(f"{os.path.abspath(a.data)}/{t}/*.parquet"):
-                os.link(f, f"{home}/files/{t}/{os.path.basename(f)}")
+    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile("w+") as log:
+        for t in names:  # The log of the server before.
+            for x in os.listdir(f"{links.name}/{t}"):
+                if not x.endswith(".parquet"):
+                    shutil.rmtree(f"{links.name}/{t}/{x}")
         with open(f"{home}/config.yaml", "w") as f:
             f.write(f"memory: {a.memory}g\nworkers: {a.threads}\nserver:\n  bind: 127.0.0.1:{port}\n"
                     f"datastores:\n  default:\n    kind: pivot\n    location: {home}/catalog\n    default: true\n    compact: false\n")
@@ -330,7 +341,7 @@ def pivot(path, names, query, env):
                     log.seek(0)
                     raise RuntimeError("the server didn't start: " + log.read()[-300:])
                 time.sleep(0.02)
-            made, text, bad = process([*psql, *(x for v in apart(pivot_tables, names, f"{home}/files") for x in ("-c", v))], env)
+            made, text, bad = process([*psql, *(x for v in apart(pivot_tables, names, links.name) for x in ("-c", v))], env)
             if "error" not in made:
                 made, text, bad = process([*psql, "-c", "\\timing", *["-c", query] * a.repeat], env)
             if "error" in made:
