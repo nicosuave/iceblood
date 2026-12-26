@@ -101,6 +101,7 @@ sql-compare/far_join_keys.py 1 1000
 sql-compare/bignum.py 1 1000
 sql-compare/id_keys.py 1 80
 sql-compare/deleted_limits.py 11 200
+sql-compare/groupings_joined.py 31 700
 sql-compare/in_nulls.py 1 300
 sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100
