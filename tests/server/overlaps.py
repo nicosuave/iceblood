@@ -35,6 +35,9 @@ CASES = [
     (ONE, "delete from t where id = 7", "alter table t add constraint c check (v > 0)", "ok", []),
     (ONE, "insert into t (id, v) values (8, 8)", "alter table t add column x integer default 5", "40001", [(7, 7, 5)]),
     (ONE, "insert into t (id, v) values (8, 8)", "alter table t add column x integer", "ok", [(7, 7, None), (8, 8, None)]),
+    ("create table t (id integer, v integer)", "alter table t add column x integer default 5", "insert into t values (8, 8)", "40001", [(8, 8)]),
+    ("create table t as select 7::integer id, 7::integer v where false", "alter table t add column x integer default 5", "insert into t values (8, 8)", "40001", [(8, 8)]),
+    ("create table t as select 7::integer id, 7::integer v where false", "alter table t alter column v type varchar", "insert into t values (8, 8)", "40001", [(8, 8)]),
     ("create table t (id integer, v integer) with ('format-version' = '3')", "insert into t (id, v) values (8, 8)", "alter table t add column x integer default 5", "ok", [(8, 8, 5)]),
 ]
 bad = []
