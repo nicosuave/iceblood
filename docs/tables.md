@@ -188,11 +188,12 @@ COPY sales.archive FROM 'incoming/orders.parquet';
 
 ### Order of rows
 
-`INSERT ... SELECT` and `CREATE TABLE AS` into an unpartitioned table without a sort order, and `COPY` to one Parquet file, keep the order of their source: files are read in the order in which the query lists them, those of a table by their sequence number, and each file's rows in the order that they have there. A source that is clustered by a column, such as a log by time, gives a table with row groups and files that [can be skipped](performance.md#table-layout) by that column. A month of 60 million TPC-H `lineitem` rows, made with `CREATE TABLE AS` from a file sorted by `l_shipdate`, takes 69 `GET` requests and 22 MB to read, and 627 requests and 52 MB if the table was made with `SET preserve_insertion_order = false`.
+`INSERT ... SELECT` and `CREATE TABLE AS` into an unpartitioned table without a sort order, and `COPY` to a Parquet, CSV or JSON file, keep the order of their source: files are read in the order in which the query lists them, those of a table by their sequence number, and each file's rows in the order that they have there. A source that is clustered by a column, such as a log by time, gives a table with row groups and files that [can be skipped](performance.md#table-layout) by that column. A month of 60 million TPC-H `lineitem` rows, made with `CREATE TABLE AS` from a file sorted by `l_shipdate`, takes 69 `GET` requests and 22 MB to read, and 627 requests and 52 MB if the table was made with `SET preserve_insertion_order = false`.
 
 - **Queries** keep it through filters, expressions, `UNION ALL`, and the larger side of a join. Groups have no order, nor do rows that have to be collected before the last step, such as those of a CTE that is read twice. Use `ORDER BY` where the order matters.
 - **`UNION ALL`** into files that reach their target size: a file of twice its size takes no more rows of an earlier branch, and those go to a later file.
-- **Text files, `partition_by`, and `per_thread_output`** in `COPY` don't keep it, nor do partitioned tables between row groups of a partition.
+- **CSV and JSON**: Text that a thread has formatted before the rows ahead of it are written waits in up to an eighth of `--memory`, and past that in temporary files. With `file_size_bytes` the files follow the order too.
+- **`partition_by` and `per_thread_output`** in `COPY` don't keep it, nor do partitioned tables between row groups of a partition.
 
 `SET preserve_insertion_order = false` turns this off. It costs little: with 4 cores, writing all rows, half of them, or a join of them takes the same time within a few percent, and a small result up to 0.1 s more.
 
