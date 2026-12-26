@@ -27,6 +27,9 @@ logic/selftest.py
 notebook/check.py
 mcp/check.py
 mcp/oauth.py
+mcp/hostile.py 1 12 6
+mcp/pipe.py 1 8 2
+server/streamed.py 1 15
 python/check.py
 security/files.py
 plain-parquet/large_pages.py
