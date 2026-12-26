@@ -22,7 +22,7 @@ SELECT * FROM glob('data/*');
 - **Round trips**: Up to 16 remote files named by path are opened with two concurrent requests each, for the last 256 KiB and the first 1 MiB. Files up to 1.25 MiB are then in memory after one round trip. Longer files' first request is cancelled at the response headers.
 - **File structs**: `read_parquet`, `read_csv` and `read_json` also take a file, or list elements, as a struct with a `filename`, such as `[{'filename': 'a.parquet', 'etag': '..'}]`. The name can't be a glob. Other fields are accepted and unused: `file_size` and `footer_size` have to be unsigned integers, `footer_size` from 1 to 2147483647, but aren't compared with the file.
 - **Single files**: `read_single_parquet_file`, `read_single_csv_file` and `read_single_json_file` have the options of the functions above, and refuse globs and lists.
-- **Hive partitioning**: Directory segments like `year=2026` are exposed as virtual columns. Predicates on partition columns prune non-matching files before opening them.
+- **Hive partitioning**: Directory segments like `year=2026` are exposed as virtual columns. Predicates on partition columns prune non-matching files before opening them. A key replaces a column of the same name in the files.
 
 ### `read_parquet` options
 

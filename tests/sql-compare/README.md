@@ -124,6 +124,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `late_limits.py BIN SEED N`: `LIMIT` without an order over files and row groups of which some hold only rows that pass and others few, with 25 kinds of filters and deleted rows.
 - `outer_subqueries.py BIN SEED N`: scalar, `EXISTS`, `IN`, `ANY` and `ALL` subqueries in the conditions of all joins, correlated with either side, both or neither, and above such joins, under lateral joins and in recursive CTEs, over small tables with NULLs, against DuckDB. 500 queries take 15 seconds.
 - `in_values.py BIN SEED N`: `IN` and `NOT IN` over a subquery as a value, in `WHERE`, `CASE` and `FILTER`, with nulls on either side, by one or two columns, correlated or not, against DuckDB.
+- `in_lists.py BIN [--seed N] [--rounds N]`: `IN` and `NOT IN` over lists that mix number types, dates, moments, quoted texts, nulls and a column, against DuckDB.
 - `days_mk.py OUT`: 6M rows over 98 days in three layouts, for timing scans that a small relation of dates bounds.
 - `scattered.py BIN SEED N`: joins on keys far apart, such as random numbers, times and texts. A build of `tiny.sh` filters by them with a Bloom filter from 17 keys on.
 - `apart.py BIN SEED N`: WITH queries that are nearly a table, each read in several places, with and without `--without apart`.
