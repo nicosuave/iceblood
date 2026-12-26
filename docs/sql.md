@@ -111,7 +111,7 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | Lists (`INT[]`), fixed-length lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) | Yes | Same type, elements as above | Same type, elements as above |
 | `UNION(...)` | Yes | Struct of `_member` (which one, from 0) and the members, declared | Struct of the same, as in DuckDB |
 | `VARIANT`, `GEOMETRY`, `GEOGRAPHY` | Yes | Same type | Same type |
-| `BIGNUM` | No | Error | Error |
+| `BIGNUM` (alias `VARINT`) | Yes | `VARCHAR`, declared | `VARCHAR` |
 
 Notes:
 - **Declared types**: The column is read as the type in the first column, which a table property keeps. See [Types that Iceberg lacks](tables.md#types-that-iceberg-lacks).
@@ -219,7 +219,6 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - `FOREIGN KEY` and `REFERENCES`. [`PRIMARY KEY`, `UNIQUE`, and `CHECK`](tables.md#constraints) are enforced on iceblood's own writes
 - `STORED` generated columns, and `ADD COLUMN` of a generated one. [Virtual ones](tables.md#generated-columns) work
 - Collations of a language (`COLLATE de`, `SET default_collation = 'de'`)
-- `BIGNUM`
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
 - `COMMENT ON` for columns of views and for sequences, types, and macros

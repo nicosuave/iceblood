@@ -128,7 +128,7 @@ CREATE TABLE sales.tickets (
 );
 ```
 
-Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `TIMETZ`, `TIME_NS`, `BIT`, `JSON`, `ENUM`, and `UNION` are stored as the Iceberg type that comes closest, and the table property `iceblood.type.<field_id>` keeps the declared type. DuckDB's Iceberg extension rejects such columns. `TINYINT`, `SMALLINT`, `UTINYINT`, and `USMALLINT` columns are stored as `int`, `UINTEGER` as `long`, and `UBIGINT` as `decimal(20, 0)`, with the same property.
+Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `BIGNUM`, `TIMETZ`, `TIME_NS`, `BIT`, `JSON`, `ENUM`, and `UNION` are stored as the Iceberg type that comes closest, and the table property `iceblood.type.<field_id>` keeps the declared type. DuckDB's Iceberg extension rejects such columns. `TINYINT`, `SMALLINT`, `UTINYINT`, and `USMALLINT` columns are stored as `int`, `UINTEGER` as `long`, and `UBIGINT` as `decimal(20, 0)`, with the same property.
 
 - **Other engines** ignore the property and see valid Iceberg columns: `string`, `decimal(38, 0)` for `HUGEINT`, and for `UNION` a struct of `_member`, the position of the member from 0, and all members, of which the others are null.
 - **Values are checked when they are read**, as another engine may have written them. Text that is not of the declared type (`'later'` for an `INTERVAL`, a name the `ENUM` does not have), a number outside the range of the declared type, and a union with no or several members fail the query that reads them. Filters on an `ENUM` or a number compare the stored value, so a query that does not return the value counts such rows.
