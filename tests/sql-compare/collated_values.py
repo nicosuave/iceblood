@@ -6,7 +6,7 @@ import duckdb
 
 BIN, SEED, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 rnd = random.Random(SEED)
-WORDS = ['a', 'A', 'á', 'Á', 'ab', 'AB', 'Áb', 'b', 'B', 'z', 'Z', 'É', 'é', 'e', 'Straße', 'strasse', '']
+WORDS = ['a', 'A', 'á', 'Á', 'ab', 'AB', 'Áb', 'b', 'B', 'z', 'Z', 'É', 'é', 'e', 'Straße', 'strasse', '', 'ä', 'å', 'aa', 'ch', 'coté', 'côte', 'a b', 'ab-']
 quoted = lambda: 'null' if rnd.random() < .1 else "'" + rnd.choice(WORDS) + "'"
 place = os.path.join(tempfile.mkdtemp(), 't.parquet')
 con = duckdb.connect()
@@ -15,7 +15,7 @@ for i in range(300):
     con.execute(f"insert into t values ({i}, {quoted()}, {quoted()}, [{', '.join(quoted() for _ in range(rnd.randint(0, 4)))}]::varchar[], {{'x': {quoted()}, 'n': {rnd.randint(0, 2)}}})")
 con.execute(f"copy t to '{place}' (format parquet)")
 STORED, DEFAULT = 'stored' in sys.argv, 'default' in sys.argv
-COLLATIONS = ['nocase', 'noaccent', 'nocase.noaccent']
+COLLATIONS = ['nocase', 'noaccent', 'nocase.noaccent', 'de', 'sv', 'icu_noaccent', 'fr_ca', 'da', 'nocase.cs']
 folder = tempfile.mkdtemp()
 for k, c in enumerate(COLLATIONS if STORED else []):
     make = f"create table t{k} as select i, s collate {c} as s, t, l, {{'x': r.x collate {c}, 'n': r.n}} as r from '{place}'"
@@ -62,6 +62,8 @@ for _ in range(N):
         f"select {bare(f'list(distinct {x} order by {x})')} from t",
         f"select i, list_sort([{text(True)}, {text()}, 'B'])::varchar from t order by i", f"select i, list_max([{text(True)}, {text()}, 'B']), greatest({text(True)}, 'B') from t order by i",
     ])
+    # DuckDB looks for a text in a list by its bytes there, although `=` takes the two as equal.
+    if COLLATION == 'icu_noaccent' and re.search(r'list_(contains|position|has)', q): continue
     if DEFAULT: con.execute(f"set default_collation = '{COLLATION}'")
     if STORED: q = re.sub(r'from t\b', f'from t{COLLATIONS.index(COLLATION)}', re.sub(r'\((s|r\.x) collate [a-z.]+\)', r'\1', q))
     try: want = [['NULL' if v is None else str(v).lower() if isinstance(v, bool) else str(v) for v in r] for r in con.execute(q).fetchall()]

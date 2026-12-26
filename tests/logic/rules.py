@@ -28,7 +28,7 @@ RULES = [
     (STORAGE, r"found `using` where", r"\busing\s+compression\b"),
     (INTERNAL, r"there is no (?:table )?function|there is no procedure", r"\b(?:__internal_\w+|test_all_types|test_vector_types|sleep_ms|json_\w*serialize\w*|"
      r"\w*external_resource\w*|duckdb_optimizers|duckdb_approx_database_count|duckdb_connection_count|pragma_user_agent|get_block_size|"
-     r"icu_sort_key|create_sort_key|variant_comparator|sql_auto_complete|check_peg_parser)\s*\("),
+     r"create_sort_key|variant_comparator|sql_auto_complete|check_peg_parser)\s*\("),
     (STATE, r"found `export_state`|to_aggregate_state|there is no function (?:finalize|combine)|aggregate_state", None),
     (TYPE, r"which Iceberg doesn't have", None),
     (TYPE, r"Iceberg can't turn a column|widens int to long", None),

@@ -68,7 +68,7 @@ EXECUTE recent(region := 'eu');
 | `preserve_insertion_order` | `true` | Whether `INSERT ... SELECT`, `CREATE TABLE AS`, and `COPY` to Parquet, CSV or JSON without `ORDER BY` [keep the order of their source](tables.md#order-of-rows). `false` writes rows in the order in which threads finish them. Also whether `LIMIT`, `OFFSET` and windows without `ORDER BY` go by [table order](queries.md#ordering-limits-and-samples): with `false` they take rows as the scan delivers them |
 | `max_execution_time` | `0` | Milliseconds after which a statement is stopped with an error, including the time to plan it. `0` is no limit. A commit that has been sent is not stopped |
 | `pivot_limit` | `100000` | A `PIVOT` has to make fewer columns than this |
-| `default_collation` | | The [collation](queries.md#text-time-zones-and-collations) of text that has none of its own: `NOCASE`, `NOACCENT`, `NFC`, or several with dots between |
+| `default_collation` | | The [collation](queries.md#text-time-zones-and-collations) of text that has none of its own: `NOCASE`, `NOACCENT`, `NFC`, a language such as `de`, or several with dots between |
 | `schema`, `search_path` | | The current schema, as with `USE`. `search_path` can list more schemas of the same catalog: a name without a schema that the first lacks is looked up in the next, and new tables go into the first. `RESET` goes back to `--folder` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
 | `scalar_subquery_error_on_multiple_rows` | `true` | `false` takes the first row of a scalar subquery that returns several |
@@ -249,7 +249,7 @@ SELECT trigger_name, table_name, action_timing, event_manipulation, for_each FRO
 - **`test_all_types()`**: A row with the smallest value of every type, one with the largest, and one of nulls, for testing clients. It takes no arguments.
 - **`duckdb_functions()`**: Lists DuckDB's overloads and types of the functions that iceblood has, and the session's macros, with `macro_definition` as written. Functions that only iceblood has are not listed.
 - **Catalog views**: Cover the current catalog, `--folder` and all databases in memory if one of those is current, and the session's temporary relations. Object ids are hashes of names, so they join but change when something is renamed; the database's is 0. `estimated_size` is `total-records` from the snapshot summary. As in DuckDB, `schema_name` is the last level of a nested namespace, `duckdb_schemas()` has the one above it as `parent_schema`, and tables at the root of `--folder` are in `main`.
-- **`COLLATE`**: `histogram` orders the keys of its map by their bytes, where DuckDB orders them by the collation.
+- **`COLLATE`**: `histogram` orders the keys of its map by their bytes, where DuckDB orders them by the collation. `list_contains`, `list_position`, and `list_has_any` follow the collation of a language, as `=` does; in DuckDB they compare bytes.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. See [`REPEATABLE`](queries.md) for when a seed gives the same rows again.
 - **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
@@ -263,7 +263,6 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 
 - `FOREIGN KEY` and `REFERENCES`. [`PRIMARY KEY`, `UNIQUE`, and `CHECK`](tables.md#constraints) are enforced on iceblood's own writes
 - `STORED` generated columns, and `ADD COLUMN` of a generated one. [Virtual ones](tables.md#generated-columns) work
-- Collations of a language (`COLLATE de`, `SET default_collation = 'de'`)
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
 - `COMMENT ON` for columns of views and for sequences, types, and macros

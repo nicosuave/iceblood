@@ -405,6 +405,16 @@ Converts to Unicode normalization form C, so that composed and decomposed forms 
 SELECT nfc_normalize('e' || chr(769)) = 'é';  -- true
 ```
 
+### icu_sort_key
+
+`icu_sort_key(string VARCHAR, language VARCHAR) → VARCHAR`
+
+Returns the sort key of a string in hexadecimal digits. Keys order as the language orders the strings. The language is a [collation](../queries.md#text-time-zones-and-collations) such as `sv`, or a language tag with collation settings.
+
+```sql
+SELECT icu_sort_key('zåb', 'sv');  -- '5D5E79042D01070107'
+```
+
 ### stem
 
 `stem(word VARCHAR, language VARCHAR) → VARCHAR`
