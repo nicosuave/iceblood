@@ -7,7 +7,7 @@ TARGETS = ['parquet', 'table_parquet', 'table_orc', 'table_avro', 'position_dele
            'sql_text', 'sql_run', 'accents_text', 'accents_run', 'csv', 'json', 'arrow', 'http', 'answers', 'catalog', 'changes', 'copies', 'commits', 'adbc']
 # These are in packages of their own, without the engine.
 CODECS = ['snappy', 'lz4', 'zstd']
-PROTOCOL = ['mcp', 'edits', 'notebook', 'tokens', 'http2', 'hpack']
+PROTOCOL = ['mcp', 'edits', 'notebook', 'tokens']
 # An input of a few kilobytes needs none of these.
 LIMITS = ['-timeout=10', '-rss_limit_mb=2500', '-malloc_limit_mb=1500']
 
@@ -66,14 +66,7 @@ def main():
     targets = TARGETS + CODECS + PROTOCOL if o.what == ['all'] else o.what[:1] if again else o.what
     if unknown := set(targets) - set(TARGETS + CODECS + PROTOCOL): sys.exit(f'no target {", ".join(unknown)}; there are {", ".join(TARGETS + CODECS + PROTOCOL)}')
     # Coverage counters and AddressSanitizer make frames several times as large, and what limits the depth of nesting goes by the usual ones.
-    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
-    for want in (128 << 20, 64 << 20):
-        if soft >= want: break
-        try:
-            resource.setrlimit(resource.RLIMIT_STACK, (want if hard == resource.RLIM_INFINITY else min(want, hard), hard))
-            break
-        except ValueError:
-            pass
+    resource.setrlimit(resource.RLIMIT_STACK, (128 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
     work = o.work.resolve() / ('asan' if o.asan else 'plain')
     work.mkdir(parents=True, exist_ok=True)
     for package in dict.fromkeys(program(work, t).name for t in targets):

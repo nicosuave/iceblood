@@ -131,7 +131,7 @@ Cold times leave out opening the tables. iceblood's still include it, because it
 
 ## Features
 
-- **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and all 573 [DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
+- **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and 573 [DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
 - **Object-storage-first execution**: Manifest pruning, Parquet statistics/page-index/dictionary/Bloom-filter skipping, adaptive join ordering, runtime filter pushdown, late materialization, and multi-tier caching (in-memory, shared memory, and optional disk cache).
 - **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, and REST catalogs with vended credentials or remote signing.
 - **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, AWS Glue, and S3 Tables.
@@ -246,8 +246,8 @@ Nothing runs in the background: schedule the calls with cron or an orchestrator.
 - **SQL**: No subqueries inside lambdas, or `SAVEPOINT`, and no geometric computations such as distance or area. See [Unsupported SQL features](docs/sql.md#unsupported-sql-features).
 - **DuckDB compatibility**: DuckDB's own SQL test suite does not pass in full yet. See [Differences from DuckDB](docs/sql.md#differences-from-duckdb).
 - **Memory**: Non-equi joins, `list()` without `GROUP BY`, and window partitions for some frames have to fit in memory. See [Memory](docs/performance.md#memory).
-- **File formats**: Parquet pages with Brotli, LZO, or legacy `LZ4` compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
-- **Platforms**: The notebook window runs on macOS and Windows; Blood cannot build it on Linux. The WebAssembly build is read-only and single-threaded.
+- **File formats**: Parquet pages with LZO compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
+- **Platforms**: The notebook window is released for macOS and Windows. On Linux it has to be [built from source](docs/notebook.md#build-from-source). The WebAssembly build is read-only and single-threaded.
 
 ## Documentation
 

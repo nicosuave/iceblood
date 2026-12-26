@@ -1,10 +1,11 @@
-"""merge_sources.py BIN [SEED [N]]: MERGE, INSERT .. ON CONFLICT, UPDATE .. FROM, DELETE .. USING, CTAS and COPY from many kinds of source against DuckDB.
+"""merge_sources.py BIN [SEED [N]]: MERGE, INSERT .. ON CONFLICT, INSERT OVERWRITE, UPDATE .. FROM, DELETE .. USING, CTAS and COPY from many kinds of source against DuckDB.
 
-Iceberg tables in a folder, in one or many files, with a key and without, are changed N times from Parquet files and from the table itself, through windows
+Iceberg tables in a folder, in one or many files, with a key and without, partitioned or not, are changed N times from Parquet files and from the table itself, through windows
 in the order of the file or not, QUALIFY, groupings (also two of one table, which share a scan), ROLLUP, arg_max, DISTINCT, every kind of join, set
 operations, LIMIT, recursive queries and unnest, one of them often below another. The table must then hold what DuckDB's does, RETURNING must give the same rows,
 and a file that COPY wrote as Parquet, CSV or JSON must read as DuckDB's rows. Sources with an id twice are left out, as DuckDB takes either
-row and iceblood refuses."""
+row and iceblood refuses. DuckDB has no INSERT OVERWRITE: what the table must hold after it is put together there from the source and the partitions that
+stay, and a statement that would leave a key twice or no key must be refused."""
 import random, subprocess, sys, tempfile
 import duckdb
 
@@ -111,6 +112,8 @@ def change(t, keyed):
         pass
     back = rng.choice(['', '', ' returning id, g, v, s'])
     kind = rng.randrange(8 if keyed else 7)
+    if rng.random() < .2:
+        return f'insert overwrite {t} (id, g, v, s) select id, g, v, s from {u} u' + back
     if kind < 3:
         on = rng.choice(['a.id = u.id', 'a.id = u.id', 'a.id = u.id and a.g = u.g', 'a.id = u.id and a.v < u.v'])
         with_ = [rng.choice(['when matched then update set v = u.v, s = u.s', 'when matched and u.v % 2 = 0 then update set g = u.g when matched and a.g = 3 then delete',
@@ -132,21 +135,48 @@ def change(t, keyed):
     return f'insert into {t} (id, g, v, s) select id, g, v, s from {u} u ' + rng.choice(['on conflict (id) do update set v = excluded.v, s = excluded.s', 'on conflict (id) do nothing', 'on conflict (id) do update set v = excluded.v + 1 where excluded.g > 3']) + back
 
 
-bad = same = refused = 0
+def overwritten(q, t, keyed, spot, dynamic):
+    """Does INSERT OVERWRITE `q` in DuckDB, whose table `t` is partitioned by the expression `spot` if there is one. What RETURNING gives, or an error."""
+    text, _, back = q.partition(' returning ')
+    try:
+        con.execute('create or replace temp table came (id int, g int, v int, s varchar)')
+        con.execute('insert into came ' + text[text.index(') select') + 2:])
+        con.execute('create or replace temp table then_ as from came')
+        if dynamic and spot:
+            con.execute(f'insert into then_ select id, g, v, s from {t} where not exists (from came where {spot.replace("x.", "came.")} is not distinct from {spot.replace("x.", t + ".")})')
+        elif dynamic and not con.execute('select count(*) from came').fetchone()[0]:
+            con.execute(f'insert into then_ select id, g, v, s from {t}')
+        if keyed and con.execute('select count(*) > count(distinct id) from then_').fetchone()[0]:
+            return None, 'a key twice, or none'
+        con.execute(f'delete from {t}')
+        con.execute(f'insert into {t} from then_')
+        return theirs('from came') if back else ([], '')
+    except duckdb.Error as e:
+        return None, str(e)[:300]
+
+
+bad = same = refused = over = 0
 for r in range(rounds):
     if r % 6 == 0:
         t, keyed = f't{r}', rng.random() < .5
         make = [f'create table {t} (id int{" primary key" if keyed else ""}, g int, v int, s varchar)']
+        by, spot = rng.choice([('', '')] * 3 + [('g', 'x.g'), ('truncate(1000, v)', 'floor(x.v / 1000)'), ('g, truncate(4000, v)', '(x.g, floor(x.v / 4000))')])
         for part in range(rng.choice([1, 1, 3])):
             make.append(f"insert into {t} select id, max(g), max(v), min(s) from '{F[0]}' where id % 3 = {part} group by id" + ('' if rng.random() < .7 else ' order by id'))
         for q in make:
-            a, b = ours(q)[1], theirs(q)[1]
+            a, b = ours(q + (f' partitioned by ({by})' if by and q.startswith('create') else ''))[1], theirs(q)[1]
             assert not a and not b, (q, a, b)
     q = change(t, keyed)
     if q is None:
         continue
-    (a, x), (b, y) = ours(q.replace('/WHO.', '/ours.')), theirs(q.replace('/WHO.', '/theirs.'))
-    if a is None and b is None:
+    if q.startswith('insert overwrite'):
+        dynamic = rng.random() < .6
+        (a, x), (b, y) = ours(("set iceberg_partition_overwrite_mode = 'dynamic'; " if dynamic else '') + q), overwritten(q, t, keyed, spot, dynamic)
+        over += 1
+        q += f' -- {"dynamic" if dynamic else "static"}, partitioned by ({by})'
+    else:
+        (a, x), (b, y) = ours(q.replace('/WHO.', '/ours.')), theirs(q.replace('/WHO.', '/theirs.'))
+    if a is None and b is None and ours(f'select id, g, v, s from {t}')[0] == theirs(f'select id, g, v, s from {t}')[0]:
         refused += 1
         continue
     look = f'select id, g, v, s from {"made" if q.startswith("create") else t}'
@@ -155,12 +185,12 @@ for r in range(rounds):
         name = q.rsplit("'", 2)[1]
         read = 'select id::bigint, g::bigint, v::bigint, s::varchar from ' + ("read_csv('%s', header = true, columns = {id: 'int', g: 'int', v: 'int', s: 'varchar'})" if name.endswith('csv') else "read_json('%s', columns = {id: 'int', g: 'int', v: 'int', s: 'varchar'})" if name.endswith('json') else "'%s'")
         c, d = (theirs(read % name.replace('/WHO.', f'/{who}.'))[0] for who in ('ours', 'theirs'))
-    if (a is None) != (b is None) or c != d or 'returning' in q and a != b:
+    if a is None or b is None or c != d or 'returning' in q and a != b:
         bad += 1
         print('BAD', q, '\n  ours  ', x or a[:3], len(c), [z for z in c if z not in d][:3], '\n  DuckDB', y or b[:3], len(d), [z for z in d if z not in c][:3], flush=True)
         con.execute(f'delete from {t}')
         con.execute(f"insert into {t} select id::int, g::int, v::int, s from (values {', '.join('(' + ', '.join('NULL' if v == 'NULL' else repr(v) for v in z) + ')' for z in c) or '(null, null, null, null)'}) x(id, g, v, s) where id is not null")
     else:
         same += 1
-print(f'{seed}: {rounds} changes, {same} the same, {refused} refused by both, {bad} bad')
+print(f'{seed}: {rounds} changes, {same} the same, {refused} refused by both, {over} overwrote, {bad} bad')
 sys.exit(bad > 0)

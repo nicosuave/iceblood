@@ -2,10 +2,7 @@
 
 Tables also get DIR.fixture, the other files, and SQL gets DIR.dict, words for libFuzzer to insert."""
 import datetime, decimal, hashlib, io, itertools, json, os, re, struct, sys, zlib
-try:
-    import fastavro, pyarrow as pa, pyarrow.orc as orc, pyarrow.parquet as pq
-except ImportError:
-    fastavro = pa = orc = pq = None
+import fastavro, pyarrow as pa, pyarrow.orc as orc, pyarrow.parquet as pq
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')
 
@@ -571,51 +568,6 @@ def tokens(put, lay):
     for k, x in enumerate(given): put(f't{k}', x.encode())
     put('keys', (given[0] + '\n' + keys).encode())
     for k, x in enumerate(json.loads(keys)['keys']): put(f'k{k}', (given[k] + '\n' + json.dumps({'keys': [x]})).encode())
-
-def h2_frame(kind, flags, stream, payload):
-    n = len(payload)
-    return struct.pack('>I', (n << 8) | kind) + bytes([flags]) + struct.pack('>I', stream & 0x7fffffff) + payload
-
-def http2(put):
-    settings = h2_frame(4, 0, 0, struct.pack('>HIHI', 3, 16, 4, 4096)) + h2_frame(4, 1, 0, b'')
-    # 1. Valid 200 OK with DATA + END_STREAM
-    put('ok-data', bytes([0x02, 0x35, 0x10, 0x00]) + settings
-        + h2_frame(1, 4, 1, b'\x88\x5f\x05hello')
-        + h2_frame(0, 1, 1, b'world'))
-    # 2. 103 Early Hints + HEADERS+CONTINUATION + padded DATA + trailers
-    put('cont-pad-trailers', bytes([0x03, 0x17, 0x20, 0x01]) + settings
-        + h2_frame(1, 4, 1, b'\x08\x03103')
-        + h2_frame(1, 0, 1, b'\x88')
-        + h2_frame(9, 4, 1, b'\x40\x05x-foo\x03bar')
-        + h2_frame(0, 8, 1, b'\x03abc\x00\x00\x00')
-        + h2_frame(1, 5, 1, b'\x00\x05x-end\x011'))
-    # 3. Cancelled stream with DATA + HEADERS + second stream reusing HPACK
-    put('cancel-hpack', bytes([0x13, 0x24, 0x08, 0x00]) + settings
-        + h2_frame(1, 4, 1, b'\x88\x40\x04x-ok\x03yes')
-        + h2_frame(0, 1, 1, b'discard-me-please')
-        + h2_frame(1, 5, 3, b'\x88\xbe'))
-    # 4. GOAWAY with unprocessed streams + PING + WINDOW_UPDATE + RST_STREAM
-    put('goaway-ctrl', bytes([0x0f, 0x42, 0x12, 0x00]) + settings
-        + h2_frame(6, 0, 0, b'12345678')
-        + h2_frame(8, 0, 0, struct.pack('>I', 1024))
-        + h2_frame(8, 0, 5, struct.pack('>I', 1024))
-        + h2_frame(3, 0, 3, struct.pack('>I', 8))
-        + h2_frame(7, 0, 0, struct.pack('>II', 1, 0) + b'bye')
-        + h2_frame(1, 5, 1, b'\x88'))
-    # 5. Malformed response header (CRLF) + HEAD response + 204
-    put('malformed-and-head', bytes([0x04, 0x11, 0x05, 0x01]) + settings
-        + h2_frame(1, 5, 1, b'\x88\x00\x03x-a\x05a\r\nb1')
-        + h2_frame(1, 5, 3, b'\x88\x5c\x03100')
-        + h2_frame(1, 5, 5, b'\x89'))
-
-def hpack(put):
-    # RFC 7541 Appendix C vectors (raw, Huffman, dynamic table, eviction, size updates)
-    put('c3-req', bytes.fromhex('828684410f7777772e6578616d706c652e636f6dff828684be58086e6f2d6361636865'))
-    put('c4-huff', bytes.fromhex('828684418cf1e3c2e5f23a6ba0ab90f4ffff828684be5886a8eb10649cbf'))
-    put('c6-resp', bytes.fromhex('488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3'))
-    put('size-upd', b'\x20\x3f\xe1\x1f\x40\x04test\x05value\xff\xbe')
-    put('roundtrip-fields', bytes([0x83, 0x40, 0x25]) + b'x-keyvalue123' + bytes([0x64]) + b':path/a/b')
-    put('bomb-small', b'\x40\x01a\x10' + b'x' * 16 + b'\xbe' * 40)
 
 if __name__ == '__main__':
     target, into = sys.argv[1:3]
