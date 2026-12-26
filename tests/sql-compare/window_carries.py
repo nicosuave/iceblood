@@ -38,7 +38,7 @@ def reach():
 
 
 def call():
-    by, order = C(['', '', '', 'partition by p ']), 'order by ' + C(['i', 'few, i', 'few desc nulls last, i desc', 'v nulls first, i', 's, i', 'd desc, i'])
+    by, order = C(['', '', '', 'partition by p ']), 'order by ' + C(['i', 'few, i', 'few desc nulls last, i desc', 'v nulls first, i', 's, i', 'd desc, i', 'few, s, i', 'few desc, v desc, i', 't, d desc nulls last, s, i'])
     x, how = C(['v', 's', 'd', 't', 'few']), R.randrange(7)
     if how > 4: return reach()
     if how == 0: return f'{C(["lag", "lead"])}({x}, {C([1, 2, 50, 1000, 5000])}{C(["", ", " + x])}) over ({by}{order})'
