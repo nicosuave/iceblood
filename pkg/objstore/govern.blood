@@ -28,6 +28,10 @@ pub struct Gauge {
     priv dirs: std.sync.Mutex<Vec<str>>,
     /// What the process held when [[Pool.tidy]] last had the allocator give memory back.
     priv kept: std.sync.Atomic<u64>,
+    /// For how many more statements the allocator keeps little of what is free at the ends of its heaps: see [[Pool.cut_ends]].
+    priv cutting: std.sync.Atomic<u64>,
+    /// Whether a statement had large blocks mapped on their own, which stays so.
+    priv mapped: std.sync.Atomic<bool>,
     /// Has a permit once the governor's task should end.
     priv over: std.sync.Semaphore,
 }
@@ -35,12 +39,12 @@ pub struct Gauge {
 fn Gauge.new(share: u64) -> Gauge {
     Gauge {
         limit: std.sync.Atomic.new(std.u64.MAX), peak: std.sync.Atomic.new(0u64), cached: std.sync.Atomic.new(0u64), caches: std.sync.Atomic.new(std.u64.MAX), share: std.sync.Atomic.new(share), yielded: std.sync.Mutex.new<Yield>(Yield {}),
-        tight: std.sync.Atomic.new(false), spent: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64), dirs: std.sync.Mutex.new<Vec<str>>([]), over: std.sync.Semaphore.new(0),
+        tight: std.sync.Atomic.new(false), spent: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64), cutting: std.sync.Atomic.new(0u64), mapped: std.sync.Atomic.new(false), dirs: std.sync.Mutex.new<Vec<str>>([]), over: std.sync.Semaphore.new(0),
     }
 }
 
 fn Gauge.close(move g: Gauge) {
-    let Gauge { dirs, limit: _, peak: _, cached: _, caches: _, share: _, yielded, tight: _, spent: _, kept: _, over: _ } = move g
+    let Gauge { dirs, limit: _, peak: _, cached: _, caches: _, share: _, yielded, tight: _, spent: _, kept: _, cutting: _, mapped: _, over: _ } = move g
     let _ = dirs.into_inner()
     let _ = yielded.into_inner()
 }
@@ -136,13 +140,34 @@ pub fn Pool.spills_to(p: Pool, dir: str) { p.gauge.dirs.with(|mut d: Vec<str>| {
 /// What data files left in memory: ranges as they were read, decompressed pages, and keys of equality deletes.
 priv fn Pool.cached(p: Pool) -> u64 { p.data.held() + p.pages[0].held() + p.keys.held() }
 
+/// For how many statements the ends of heaps are cut once an engine holds too much, and what an arena may keep at its end meanwhile
+/// and otherwise. The last is the most that glibc comes to by itself.
+priv const CUT_FOR: u64 = 64
+priv const ENDS_CUT: u32 = 1_048_576
+priv const ENDS_KEPT: u32 = 67_108_864
+
 /// Between two statements, hands freed memory back if the process holds more than `keep` bytes beside its caches. What couldn't be
 /// given back the last time doesn't count, up to half of `keep` more, since each try takes time.
 pub fn Pool.tidy(p: Pool, keep: u64) needs { Memory } {
-    let most: u64 = std.num.max(std.u64.saturating_add(p.cached() + p.cache.held(), keep), std.u64.saturating_add(p.gauge.kept.load(.Relaxed), keep / 2))
-    if Memory.held() <= most { return }
+    let (held, usual): (u64, u64) = (Memory.held(), std.u64.saturating_add(p.cached() + p.cache.held(), keep))
+    let left: u64 = p.gauge.cutting.load(.Relaxed)
+    if left > 0 {
+        p.gauge.kept.store(std.num.min(p.gauge.kept.load(.Relaxed), held), .Relaxed)
+        p.gauge.cutting.store(if held <= usual { 0 } else { left - 1 }, .Relaxed)
+        if held <= usual || left == 1 { Memory.keep_ends(ENDS_KEPT, !p.gauge.mapped.load(.Relaxed)) }
+    }
+    let most: u64 = std.num.max(usual, std.u64.saturating_add(p.gauge.kept.load(.Relaxed), keep / 2))
+    if held <= most { return }
     Memory.give_back(most)
     p.gauge.kept.store(Memory.held(), .Relaxed)
+    p.cut_ends()
+}
+
+/// Has arenas give back the free memory at their ends as blocks are freed in them, for the next statements. `malloc_trim` leaves it alone
+/// except in the main arena, and glibc by itself comes to keep up to 64 MB in each: 330 MB in 13 arenas of an engine that ran for half an
+/// hour. Kept up all the time, the system calls and page faults cost short queries 5%.
+priv fn Pool.cut_ends(p: Pool) needs { Memory } {
+    if p.gauge.cutting.swap(CUT_FOR, .Relaxed) == 0 { Memory.keep_ends(ENDS_CUT, !p.gauge.mapped.load(.Relaxed)) }
 }
 
 /// Runs `body`, a statement on the pool, and holds it to its limit meanwhile.
@@ -209,6 +234,7 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
             let v: Verdict = judge(held, cached, limit, cap)
             p.squeeze(v.cache)
             if !mapped { if maps_from(held - cached, limit) is .Some(bytes) {
+                p.gauge.mapped.store(true, .Relaxed)
                 Memory.map_from(bytes)
                 Memory.give_back(0)
                 mapped = true
@@ -218,6 +244,7 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
             // workers aren't told to spill before that.
             if cut { Memory.give_back(0) }
             if v.trim && since >= (if v.lost || v.tight && !was { TRIM_LOST } else { TRIM_EVERY }) {
+                if v.lost { p.cut_ends() }
                 p.trim(limit, cap)
                 since = 0
                 held = Memory.held()
