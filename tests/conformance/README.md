@@ -5,6 +5,7 @@ iceblood against the Iceberg specification and other engines, and against files,
 
 ```sh
 python3 tests/conformance/parquet_files.py ./iceblood
+python3 tests/conformance/brotli_pages.py ./iceblood
 python3 tests/conformance/variants.py ./iceblood
 python3 tests/conformance/duckdb_iceberg.py ./iceblood
 python3 tests/conformance/metadata_files.py ./iceblood
@@ -21,6 +22,7 @@ python3 tests/conformance/evolved.py ./iceblood
 | Script | What it checks |
 |---|---|
 | `parquet_files.py` | Every Parquet file of parquet-testing, valid and damaged: the rows are DuckDB's, or pyarrow's count where DuckDB can't read the file. Files with features that iceblood lacks are listed in `UNSUPPORTED` and counted apart |
+| `brotli_pages.py` | Random files with Brotli pages of every level, written by Arrow: the rows are those of the same file without compression, in iceblood and in DuckDB |
 | `variants.py` | Its variants: plain, shredded and damaged. The expected values are decoded by `variant_bytes.py`, a second reader of the binary format |
 | `duckdb_iceberg.py` | The queries of duckdb-iceberg's own tests over the tables it ships, with the answers written there. Tests that damage a table on purpose are prepared by DuckDB, and the tables are then read by iceblood |
 | `metadata_files.py` | The table metadata that Iceberg's Java, Rust and Go test their readers with, valid and damaged, and valid files without each of their members |
