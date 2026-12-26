@@ -30,6 +30,41 @@ priv struct Book {
     priv era: u64 = 0,
     /// How many row groups came that are from no place in a file.
     priv loose: u64 = 0,
+    priv origins: Vec<LinedRows> = [],
+}
+
+/// Where the rows of a row group were.
+struct LinedRows {
+    /// Where its file begins, and its own place.
+    priv from: exec.Place,
+    priv at: exec.Place,
+    priv rows: Vec<Stretch>,
+}
+
+/// Rows of file `file` that keep their order. Live rows of a file take a bit each at most.
+struct Stretch {
+    priv file: u64,
+    priv rows: bitmap.Roaring64,
+}
+
+/// `places`, numbers of [[scan.place_of]], as stretches.
+fn stretches(places: [i64]) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let from: u64 = 0
+    while from < places.len() {
+        let file: u64 = scan.split_place(places[from]).0
+        let rows: Vec<u64> = [scan.split_place(places[from]).1]
+        let to: u64 = from + 1
+        while to < places.len() && places[to] > places[to - 1] {
+            let (f, row) = scan.split_place(places[to])
+            if f != file { break }
+            rows.push(row)
+            to += 1
+        }
+        out.push(Stretch { file: file, rows: bitmap.Roaring64.from_sorted(rows) })
+        from = to
+    }
+    out
 }
 
 /// A file of up to so many parts is sent whole.
@@ -41,10 +76,18 @@ priv enum Outing {
     Send { at: exec.Place, era: u64, parts: objstore.Leaving }
 }
 
-/// [[run_pouring]] with `tasks` tasks that send parts.
-priv fn run_lined(j: Job, p: Prepared, tasks: u64, mut k: FileSink, pool: objstore.Pool) -> (u64, Answer) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+/// Bytes of rows that a worker gathers for a row group, and that rests of several may take together before they are encoded. All workers have as many
+/// again for what they encode.
+priv fn gathered_bytes(j: Job) -> u64 { std.num.max(j.limits.memory / 4 / std.num.max(j.limits.scan.workers, 1), LEAST_GATHERED_BYTES) }
+
+/// Fewer make row groups that readers prune and decode worse.
+priv const LEAST_GATHERED_BYTES: u64 = 16_777_216
+
+/// [[run_pouring]] with `tasks` tasks that send parts. With `placed` the first column has the places of the rows, which files don't get, and
+/// [[FileSink.origins]] has them afterwards.
+priv fn run_lined(j: Job, p: Prepared, tasks: u64, mut k: FileSink, pool: objstore.Pool, placed: bool = false) -> (u64, Answer) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
     let blank: FileSink = FileSink.new(k.shape, k.fields, Picked {})?
-    let o: exec.Outlet = exec.Outlet.new(k.s, k.shape.opt, j.limits.scan.workers * 2, 0, [], [], piles_room(j), .None, true, j.limits.memory / 8)
+    let o: exec.Outlet = exec.Outlet.new(k.s, k.shape.opt, j.limits.scan.workers * 2, if placed { 1 } else { 0 }, [], [], piles_room(j), .None, true, j.limits.memory / 8, gathered_bytes(j))
     o.keep_order()
     let book: std.sync.Mutex<Book> = std.sync.Mutex.new<Book>(Book { k: std.mem.replace<FileSink>(mut k, move blank), upto: exec.Place { group: 0 } })
     let turn: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
@@ -58,8 +101,10 @@ priv fn run_lined(j: Job, p: Prepared, tasks: u64, mut k: FileSink, pool: objsto
     }
     o.close()
     let _ = turn.into_inner()
-    let Book { k: back, open, rows, bad, .. } = book.into_inner()
+    let Book { k: back, open, rows, bad, origins, .. } = book.into_inner()
     k = move back
+    k.origins = move origins
+    k.origins.sort_by_key(|x: LinedRows| -> (u64, u64, u64, u64) { (x.from.group, x.from.row, x.at.group, x.at.row) })
     let left: Vec<Chapter> = move open
     let failed: Option<Error> = move bad
     // What the query left behind comes last, so the last file stays open for it.
@@ -120,7 +165,7 @@ priv fn Book.take(mut b: Book, move s: exec.Sent, o: exec.Outlet, pool: objstore
     if b.bad is .Some(_) { return .Nothing }
     let done: Result<Outing, Error> = try {
         match move s {
-            .Group { rows, chunks, at, .. } => if rows > 0 { b.put_at(at, rows, move chunks, o, pool)? } else { Outing.Nothing },
+            .Group { rows, chunks, at, lead, .. } => if rows > 0 { b.put_at(at, rows, move chunks, lead, o, pool)? } else { Outing.Nothing },
             .Upto { at } => {
                 if b.upto.is_before(at) { b.upto = at }
                 if b.open.len() > 1 && at.is_before(b.open[b.open.len() - 1].from) { o.ask_upto() }
@@ -130,6 +175,7 @@ priv fn Book.take(mut b: Book, move s: exec.Sent, o: exec.Outlet, pool: objstore
                 for c in move std.mem.take(mut b.open) { c.up.drop(pool) }
                 b.k.reset(pool)
                 b.rows = 0
+                b.origins.clear()
                 b.upto = exec.Place { group: 0 }
                 b.era += 1
                 Outing.Nothing
@@ -145,7 +191,7 @@ priv fn Book.take(mut b: Book, move s: exec.Sent, o: exec.Outlet, pool: objstore
 }
 
 /// Adds a row group to the file that has its place.
-priv fn Book.put_at(mut b: Book, given: exec.Place, rows: u64, move chunks: Vec<pqwrite.Chunk>, o: exec.Outlet, pool: objstore.Pool) -> Outing needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+priv fn Book.put_at(mut b: Book, given: exec.Place, rows: u64, move chunks: Vec<pqwrite.Chunk>, lead: Vec<exec.Col>, o: exec.Outlet, pool: objstore.Pool) -> Outing needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
     let at: exec.Place = given
     if at.group == exec.UNPLACED {
         b.loose += 1
@@ -170,6 +216,7 @@ priv fn Book.put_at(mut b: Book, given: exec.Place, rows: u64, move chunks: Vec<
     b.open[i].fresh += b.open[i].f.held() - before
     if b.open[i].last.is_before(at) { b.open[i].last = at }
     b.rows += rows
+    if lead.len() > 0 { b.origins.push(LinedRows { from: b.open[i].from, at: at, rows: stretches(lead[0].vals) }) }
     // A file that is small in the end goes with one request, beside the metadata.
     if b.open[i].fresh < (if b.open[i].up.is_new() { std.num.min(b.k.batch, part * WHOLE_UPTO) } else { part }) { return .Nothing }
     b.open[i].fresh = 0
@@ -215,13 +262,13 @@ priv fn Book.next_done(mut b: Book, _o: exec.Outlet) -> Option<(Chapter, u64)> {
 }
 
 /// A sink without files that ends some for `k`.
-priv fn FileSink.beside(k: FileSink) -> FileSink { FileSink { shape: k.shape.clone(), root: k.root.clone(), s: k.s.clone(), fields: k.fields.clone(), shaped: k.shaped } }
+priv fn FileSink.beside(k: FileSink) -> FileSink { FileSink { shape: k.shape.clone(), root: k.root.clone(), s: k.s.clone(), fields: k.fields.clone(), shaped: k.shaped, part: k.part.clone() } }
 
 /// Ends a file and makes it one of the sink's.
 priv fn FileSink.end_chapter(mut k: FileSink, move c: Chapter, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
     let x: Chapter = move c
     x.f.finish(k.s, k.shape.opt)
-    let r: iceberg.FileRecord = record_of(x.f, k.s, x.up.url, [])
+    let r: iceberg.FileRecord = record_of(x.f, k.s, x.up.url, k.part)
     r.order = .Some(k.shape.order)
     pool.count_on(r.url)
     let us: Vec<objstore.Upload> = []
@@ -242,7 +289,7 @@ priv fn FileSink.end_chapter(mut k: FileSink, move c: Chapter, pool: objstore.Po
 /// Goes on with a file as the one for all rows that follow.
 priv fn FileSink.keep_open(mut k: FileSink, move c: Chapter) {
     let Chapter { f, up, .. } = move c
-    let part: Vec<tabular.Datum> = []
+    let part: Vec<tabular.Datum> = k.part.clone()
     k.places.insert("$part", k.open.len())
     let begun: Option<objstore.Upload> = .None
     // It gets the same name again.
