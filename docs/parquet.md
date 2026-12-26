@@ -102,6 +102,7 @@ COPY sales.orders FROM 'orders.parquet';
 | `filename_pattern`, `file_extension`, `hive_file_pattern` | Customize output filenames (`{i}` = sequence number, `{uuid}` = random UUID). Set `hive_file_pattern false` to write flat files without partition directories |
 | `write_bloom_filter`, `bloom_filter_false_positive_ratio` | Dictionary-encoded columns get Bloom filters by default, all columns if either option is given, and none with `false`; share of absent values a filter may let through (default `0.01`) |
 | `field_ids` | Field ids of the columns: `'auto'` numbers them from 0, `{id: 1, s: {__duckdb_field_id: 2, x: 3}}` sets those of `id`, `s` and its field `x` |
+| `shredding` | Columns that a `VARIANT` is split into, by name: `{v: 'STRUCT(a BIGINT, b VARCHAR[])'}`. A value that doesn't fit its column stays in the binary `value` beside it. `'NULL'` splits nothing. By default the columns are chosen from up to 4,096 rows spread over the first ones written |
 | `kv_metadata` | Custom Parquet footer key-value metadata (e.g. `{source: 'crm'}`). A value can be a blob, `'\xC3\xB6'::BLOB`, whose bytes have to be UTF-8 |
 | `return_files` | Include written file paths in the statement result |
 | `return_stats` | Return a row for each file: `filename`, `count`, `file_size_bytes`, `footer_size_bytes`, `column_statistics` (for each column, list, map and struct a map of `num_values`, `null_count`, `min`, `max`, …), `partition_keys` and `extra_info` with `row_group_count`. Not for CSV or JSON |
