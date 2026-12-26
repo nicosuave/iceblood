@@ -433,6 +433,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/regex` | RE2-compatible regular expression engine |
 | `pkg/reals` | Correctly rounded transcendental math lookup tables and kernels |
 | `pkg/sequence` | Counters behind `CREATE SEQUENCE` and `NEXTVAL` (pure, no I/O) |
+| `pkg/collation` | Unicode collation algorithm and the tables of CLDR, for `COLLATE de` |
 | `pkg/zone` | IANA time zone rules built into the binary, for `AT TIME ZONE` |
 | `pkg/time` | IANA time zone rules (from the Blood repository; used by ORC file time zones) |
 

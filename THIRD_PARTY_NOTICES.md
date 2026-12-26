@@ -21,6 +21,7 @@ The notebook window is also linked with `pkg/ui`, `pkg/md`, `pkg/ansi` and `pkg/
 
 | File | Adapted from |
 | --- | --- |
+| `pkg/collation/` | Collation elements, sort keys and language tags: `extension/icu/collation/` |
 | `pkg/csv/machine.blood` | Dialect state machine and transition table: `csv_state_machine_cache.cpp` |
 | `pkg/csv/count.blood` | Dialect detection and candidate ranking: `dialect_detection.cpp`, `column_count_scanner.cpp` |
 | `pkg/engine/csv_shape.blood` | Type and header detection, name normalization and its keyword list: `csv_scanner/sniffer/` |
@@ -112,6 +113,9 @@ Copyright © 1991-2026 Unicode, Inc. [Unicode License V3](#unicode-license-v3).
 
 Tables derived from the Unicode Character Database: `pkg/exec/accents_table.blood`, `pkg/exec/case.blood`,
 `pkg/exec/graphemes.blood`, `pkg/regex/tables.blood`.
+
+Tables derived from CLDR 48 and the Unicode Character Database 17, by way of DuckDB's `collation_data.cpp`: `pkg/collation/names.blood`,
+`pkg/collation/root.blood`, `pkg/collation/languages.blood`, `pkg/collation/languages_long.blood`.
 
 ## Time zone database
 
