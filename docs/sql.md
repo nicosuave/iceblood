@@ -203,7 +203,9 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 
 - **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
 - **`VARCHAR` operands**: Comparisons, `CASE`, and `COALESCE` cast a constant `VARCHAR` to the type of the other operand, even with an explicit `::VARCHAR`. DuckDB requires a cast.
-- **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error.
+- **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error. A product with a scale above 38 is a `DOUBLE`, where DuckDB refuses the multiplication.
+- **`DECIMAL` columns of mixed scale**: `CASE`, `COALESCE` and `UNION` keep every decimal place of their inputs and raise an error if a value then needs more than 38 digits. DuckDB lowers the scale and rounds.
+- **`TIMESTAMP` constants outside the range of `TIMESTAMP_NS`**: Compared as they are, where DuckDB raises an error.
 - **Overflow in filters**: `WHERE abs(x) > k` compares the least value of an integer type instead of raising an error.
 - **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`.
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
