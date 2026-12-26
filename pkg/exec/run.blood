@@ -749,24 +749,34 @@ pub fn Context.run_table(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8>>, fl
     if items > n { some = std.num.clamp(MORSEL * n / items, 1, some) }
     let workers: u64 = if std.num.max(n, items) <= FEW_ROWS || cx.progs[branch].in_order() { 1 } else { std.num.min(cx.workers, (n + some - 1) / some) }
     let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    let passed: Passed = Passed.new((n + some - 1) / some, some, outlet, cx.progs[branch])
     let whole: Option<(u64, u64)> = if cx.workers > 1 { .Some((0, std.u64.MAX)) } else { .None }
     if workers <= 1 {
         let w: Worker = Worker.new(cx, branch, move spare)
         w.share = whole
         w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, 0, n, outlet)
-        return cx.run_heavy([move w], branch, but, flags, sets, outlet)
+        w.end_stretches(cx, outlet, passed, 0, 1)
+        passed.close()
+        let all: Vec<Worker> = cx.run_heavy([move w], branch, but, flags, sets, outlet)
+        cx.end_line(outlet, branch, mut all)
+        return all
     }
     let done: Vec<Worker> = std.tasks.run_workers<Worker>(workers, |_k: u64| -> Worker {
         let w: Worker = Worker.new(cx, branch)
         w.share = whole
         loop {
-            let from: u64 = next.fetch_add(some, .Relaxed)
-            if from >= n { break }
-            w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, from, std.num.min(n, from + some), outlet)
+            let first: u64 = next.fetch_add(passed.step, .Relaxed)
+            if first * some >= n { break }
+            w.stretch = first
+            w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, first * some, std.num.min(n, (first + passed.step) * some), outlet)
+            w.end_stretches(cx, outlet, passed, first, first + passed.step)
         }
         w
     })
-    cx.run_heavy(move done, branch, but, flags, sets, outlet)
+    passed.close()
+    let all: Vec<Worker> = cx.run_heavy(move done, branch, but, flags, sets, outlet)
+    cx.end_line(outlet, branch, mut all)
+    all
 }
 
 /// Runs the batches that were put off because their keys have very many rows on the build side. A key
@@ -799,26 +809,35 @@ pub fn Context.run_disk(cx: Context, table: u64, branch: u64, flags: Flags, sets
     let want: Vec<bool> = Vec.filled<bool>(cx.tables[table].ids.len(), false)
     for x in cx.progs[branch].ins { if x.op is .Fetch { from: .Chunk, col, .. } { want[col] = true } }
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-    std.tasks.run_workers<Worker>(if cx.progs[branch].in_order() { 1 } else { std.num.min(cx.workers, chunks.len()) }, |_k: u64| -> Worker {
+    let passed: Passed = Passed.new(chunks.len(), CHUNK, outlet, cx.progs[branch])
+    let done: Vec<Worker> = std.tasks.run_workers<Worker>(if cx.progs[branch].in_order() { 1 } else { std.num.min(cx.workers, chunks.len()) }, |_k: u64| -> Worker {
         let w: Worker = Worker.new(cx, branch)
         let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
         while w.error is .None {
-            let i: u64 = next.fetch_add(1u64, .Relaxed)
-            if i >= chunks.len() { break }
-            let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk(cx.disk, chunks[i], .Some(want))
-            match move got {
-                .Ok(both) => {
-                    let (rows, names) = move both
-                    w.chunk = move rows
-                    // Another stretch numbers its strings anew.
-                    w.renumbered(cx)
-                    w.run_rows(cx, flags.halt, flags.tight, sets, none, names, [], 0, chunks[i].n, outlet)
+            let first: u64 = next.fetch_add(passed.step, .Relaxed)
+            if first >= chunks.len() { break }
+            for i in first..std.num.min(first + passed.step, chunks.len()) {
+                if w.error is .Some(_) { break }
+                let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk(cx.disk, chunks[i], .Some(want))
+                match move got {
+                    .Ok(both) => {
+                        let (rows, names) = move both
+                        w.chunk = move rows
+                        w.stretch = i
+                        // Another stretch numbers its strings anew.
+                        w.renumbered(cx)
+                        w.run_rows(cx, flags.halt, flags.tight, sets, none, names, [], 0, chunks[i].n, outlet)
+                    }
+                    .Err(e) => { w.stop(e) }
                 }
-                .Err(e) => { w.stop(e) }
             }
+            w.end_stretches(cx, outlet, passed, first, first + passed.step)
         }
         w
     })
+    passed.close()
+    cx.end_line(outlet, branch, mut done)
+    done
 }
 
 /// Runs the program over rows `from` up to `to`, but those that one of `but` marks. `halt` and `tight` are those of [[Flags]].
@@ -838,10 +857,22 @@ pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, 
             continue
         }
         if halt.load(.Relaxed) { return w.stop(.Scan { error: .Cancelled }) }
+        if outlet is .Some(o) { if o.lines_up(p) {
+            w.in_run = true
+            // Rows of a batch that is put off would come out of order.
+            w.share = .None
+            if w.fed == 0 { w.from = Place { group: w.branch << RANK_BITS | w.stretch, row: base << BATCH_BITS } }
+            w.left = to - base - all
+        } }
         w.turn = w.share
         w.next_texts(cx)
         if w.ticks.len() > 0 { w.tick(0, n) }
+        let before: u64 = w.fed
         let _ = w.exec(cx, halt, none, names, 0, p.ins.len(), n)
+        if w.in_run {
+            w.seen_run += n
+            w.fed_run += w.fed - before
+        }
         if w.heavy > 0 { w.put_off.push((base, all, w.heavy)) }
         w.heavy = 0
         if outlet is .Some(o) { w.hand_over(cx, o, is_set(tight)) } else {

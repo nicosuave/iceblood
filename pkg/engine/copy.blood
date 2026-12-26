@@ -470,7 +470,7 @@ priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sc
         form = .Some(exec.TextForm { plan: t.clone(), columns: move columns })
     }
     let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], splits, piles_room(j), .None, form is .None, w.memory / 8, GATHERED_BYTES, lanes, 0, form)
-    if j.limits.in_order && splits.len() == 0 && w.plan.text is .None && !puts_in_order(q.statement.plan) { o.keep_order() }
+    if j.limits.in_order && splits.len() == 0 && !puts_in_order(q.statement.plan) { o.keep_order() }
     let memory: u64 = w.memory
     let given: Vec<std.sync.Mutex<Option<Copying>>> = []
     for _ in 1..lanes { given.push(std.sync.Mutex.new<Option<Copying>>(.Some(Copying { plan: w.plan.clone(), to: w.to.clone(), parts: w.parts.clone(), labels: w.labels.clone(), head: w.head.clone(), workers: w.workers, pieces: false, memory: memory / lanes, there: w.there.clone() }))) }
@@ -479,7 +479,7 @@ priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sc
     given.push(std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank))))
     let (each, ran): (Vec<Result<u64, Error>>, Result<Answer, Error>) = scope {
         let writers: Vec<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>>()
-        for i in 0..lanes { writers.push_linear(fork { copy_along(given[i], o, schema, pool, i) }) }
+        for i in 0..lanes { writers.push_linear(fork { copy_along(given[i], o, schema, pool, i, j.limits.dir) }) }
         let ran: Result<Answer, Error> = try {
             let a: Answer = run_out(j, q, o, pool)?
             // Without rows left over each task ends its own files.
@@ -669,18 +669,22 @@ priv fn SharedFiles.end(names: SharedFiles, mut open: Vec<(pqwrite.File, objstor
 /// Whether `f` is as large as a file may be, by what the statement says.
 priv fn CopyPlan.fills(p: CopyPlan, f: pqwrite.File) -> bool { f.size() >= (p.file_bytes ?? std.u64.MAX) || f.splits.len() >= (p.file_groups ?? std.u64.MAX) }
 
-priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
+priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
     let .Some(w) = held.with(|mut x: Option<Copying>| -> Option<Copying> { std.mem.take(mut x) }) else { return .Ok(0) }
-    let r: Result<u64, Error> = w.follow(o, s, pool, lane)
+    let r: Result<u64, Error> = w.follow(o, s, pool, lane, temp)
     let back: Vec<Copying> = [move w]
     held.with(|mut x: Option<Copying>| -> () { x = back.try_pop() })
     r
 }
 
-/// Takes the row groups that a query sends in lane `lane` until it ends. If one can't be written, the query is told to stop.
-priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
+/// Takes the row groups that a query sends in lane `lane` until it ends. If one can't be written, the query is told to stop. Text that comes too early waits,
+/// also in files in the directory `temp`.
+priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
     let rows: u64 = 0
     let bad: Option<Error> = .None
+    let early = InTurn { room: w.memory / 8, root: temp.clone() }
+    let waits: bool = w.plan.text is .Some(_) && o.keeps_order()
+    if waits { o.ask_upto() }
     while o.next(lane) is .Some(x) {
         // What is still on its way has to be taken, or its sender waits forever.
         if bad is .Some(_) { continue }
@@ -688,15 +692,29 @@ priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, p
             match move x {
                 .Group { rows: n, chunks, part, text, at, .. } => {
                     if n == 0 { continue }
-                    let k: u64 = w.file_for(if w.plan.hive { directory_named(w.labels, part) } else { "" }, s, pool)?
-                    if w.plan.text is .Some(t) { t.join(mut w.open[k].f, move text) } else { w.open[k].f.append_group(s[0], n, move chunks, .Some((at.group, at.row))) }
                     rows += n
+                    let dir: str = if w.plan.hive { directory_named(w.labels, part) } else { "" }
+                    if w.plan.text is .Some(_) {
+                        if waits && at.group != exec.UNPLACED { early.add(at, move text, pool)? } else { w.put_text(dir, move text, s, pool)? }
+                        continue
+                    }
+                    let k: u64 = w.file_for(dir, s, pool)?
+                    w.open[k].f.append_group(s[0], n, move chunks, .Some((at.group, at.row)))
                     if w.is_full(k) { w.end_file(k, s, pool)? }
                     w.trim(s, pool)?
                 }
-                .Again => { w.start_over(pool); rows = 0 }
+                .Again => {
+                    w.start_over(pool)
+                    early.clear()
+                    rows = 0
+                    if waits { o.ask_upto() }
+                }
+                .Upto { at } => {
+                    while early.next(.Some(at))? is .Some(text) { w.put_text("", move text, s, pool)? }
+                    o.ask_upto()
+                }
                 // Only an outlet with a size for stretches says so.
-                .Cut { .. } | .Upto { .. } => {}
+                .Cut { .. } => {}
                 .Bad { error } => {
                     w.outgrown = error is .Range { .. }
                     fail write_error(error)
@@ -705,8 +723,21 @@ priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, p
         }
         if done is .Err(e) { bad = .Some(e.clone()); o.shut() }
     }
+    if bad is .None {
+        let done: Result<(), Error> = try { while early.next(.None)? is .Some(text) { w.put_text("", move text, s, pool)? } }
+        if done is .Err(e) { bad = .Some(e.clone()) }
+    }
+    early.clear()
     if bad is .None && rows > 0 && o.is_whole() { if (try w.end_files(s, pool)) is .Err(e) { bad = .Some(e.clone()) } }
     if bad is .Some(e) { .Err(e) } else { .Ok(rows) }
+}
+
+/// Adds text to the open file of directory `dir`.
+priv fn Copying.put_text(mut w: Copying, dir: str, move text: Vec<u8>, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let k: u64 = w.file_for(dir, s, pool)?
+    if w.plan.text is .Some(t) { t.join(mut w.open[k].f, move text) }
+    if w.is_full(k) { w.end_file(k, s, pool)? }
+    w.trim(s, pool)?
 }
 
 /// Writes the rows of `a` behind those that were written while the query ran, and ends the files.
