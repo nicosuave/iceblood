@@ -128,7 +128,7 @@ CREATE TABLE sales.tickets (
 );
 ```
 
-Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `TIMETZ`, `TIME_NS`, `BIT`, `JSON`, `ENUM`, and `UNION` are stored as the Iceberg type that comes closest, and the table property `iceblood.type.<field_id>` keeps the declared type. DuckDB's Iceberg extension rejects such columns. `TINYINT`, `SMALLINT`, `UTINYINT`, and `USMALLINT` columns are stored as `int`, `UINTEGER` as `long`, and `UBIGINT` as `decimal(20, 0)`, with the same property.
+Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `BIGNUM`, `TIMETZ`, `TIME_NS`, `BIT`, `JSON`, `ENUM`, and `UNION` are stored as the Iceberg type that comes closest, and the table property `iceblood.type.<field_id>` keeps the declared type. DuckDB's Iceberg extension rejects such columns. `TINYINT`, `SMALLINT`, `UTINYINT`, and `USMALLINT` columns are stored as `int`, `UINTEGER` as `long`, and `UBIGINT` as `decimal(20, 0)`, with the same property.
 
 - **Other engines** ignore the property and see valid Iceberg columns: `string`, `decimal(38, 0)` for `HUGEINT`, and for `UNION` a struct of `_member`, the position of the member from 0, and all members, of which the others are null.
 - **Values are checked when they are read**, as another engine may have written them. Text that is not of the declared type (`'later'` for an `INTERVAL`, a name the `ENUM` does not have), a number outside the range of the declared type, and a union with no or several members fail the query that reads them. Filters on an `ENUM` or a number compare the stored value, so a query that does not return the value counts such rows.
@@ -343,7 +343,7 @@ COMMIT;
 | REST catalog with `POST /v1/{prefix}/transactions/commit` | Atomic, within one catalog |
 | REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error |
 
-Transactions support `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, and `ALTER TABLE` (except `RENAME TO`). Not supported inside a transaction: `DROP`, schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
+Transactions support `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
 
 > [!NOTE]
 > Apache Polaris 1.7 can't create a table and change others in one commit. A transaction that only creates and fills one table works.
@@ -370,9 +370,10 @@ DROP SCHEMA archive CASCADE;
 
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
 - **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. These change metadata alone.
-- **Other type changes**: `ALTER TABLE t ALTER COLUMN c TYPE VARCHAR`, or `TYPE INT USING length(c)` to compute the new values, rewrites the table: it adds a column, fills it like an `UPDATE`, and puts it in the place of the old one, in one commit. It fails if a value can't be cast, if the table is partitioned or sorted by the column, or if another writer changes the table meanwhile. Earlier snapshots keep the old column. Fields inside a struct can only change with the whole column.
+- **Other type changes**: `ALTER TABLE t ALTER COLUMN c TYPE VARCHAR`, or `TYPE INT USING length(c)` to compute the new values, rewrites the table: it adds a column, fills it like an `UPDATE`, and puts it in the place of the old one, in one commit. It fails if a value can't be cast, if the table is partitioned or sorted by the column, or if another writer changes the table meanwhile. Earlier snapshots keep the old column. Fields of a struct, elements of a list, and values of a map can only change with the whole column.
 - **Defaults** can be any expression without columns, subqueries, and aggregates: `DEFAULT 0`, `DEFAULT now()`, `DEFAULT uuid()`, `DEFAULT nextval('ids')`.
   - Constants are part of the Iceberg v3 schema, which other engines apply too. Existing rows get the default of a new column when they are read.
+  - A field of a struct can have one too, also inside lists and maps: `ALTER TABLE t ADD COLUMN items.element.unit VARCHAR DEFAULT 'kg'`. Structs that are written without the field get its default; a struct that is `NULL` stays so.
   - Other expressions, and constants in tables of format version 2, are kept as SQL in the table property `iceblood.default-sql.<field id>` and evaluated for each row that iceblood writes. Constant lists, maps, and structs written out as `[1, 2]`, `MAP {'k': 1}`, and `{'a': 1}` are kept in `iceblood.default.<field id>`, because Iceberg Java and PyIceberg reject a schema with a nested default. `ADD COLUMN` with one of these updates the existing rows. Other engines ignore the properties and write `NULL`.
   - Sequences belong to a session, so inserting with `DEFAULT nextval('ids')` fails in a session without a sequence `ids`.
 - **Constraints**: `ALTER TABLE t ADD CONSTRAINT positive CHECK (total > 0)`, `ADD PRIMARY KEY (id)`, and `ADD UNIQUE (id, region)` check the existing rows first; `DROP CONSTRAINT positive` removes one. Before changing the type or collation of a column used in a `CHECK`, drop the constraint and add it back afterwards in the same transaction. See [Constraints](#constraints).
@@ -433,7 +434,7 @@ SELECT * FROM orders AS o AT (VERSION => 5781947118336215154); -- alias before A
 SELECT * FROM orders.branch_nightly;                           -- also .tag_<name>, .snapshot_id_<id>, .at_timestamp_ms_<ms>
 ```
 
-- `FOR` before `VERSION AS OF` / `TIMESTAMP AS OF` is optional. Numeric timestamps are interpreted as Unix seconds; string timestamps without a zone default to UTC.
+- `FOR` before `VERSION AS OF` / `TIMESTAMP AS OF` is optional. Numeric timestamps are interpreted as Unix seconds; strings can end in an offset or a zone (`'2026-12-01 09:00:00+09:00'`), and are in UTC without one.
 - Queries against a snapshot ID, tag, or timestamp use the schema active at that snapshot; branch queries use the table's current schema. Expired snapshots cannot be read.
 - **Write-Audit-Publish (WAP) branching**: Any DML statement can target a branch directly without affecting `main`, then promote changes with `fast_forward`:
 

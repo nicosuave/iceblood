@@ -416,7 +416,7 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
 | `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again while the files are the same: Iceberg tables, Parquet files, `range()`, and joins of those. Over subqueries, views, temporary tables and text files only with `--workers 1` |
 
-Without `ORDER BY`, the order in which rows are returned is undefined and changes between runs, since files are scanned in parallel. Which rows are returned doesn't change where a query reads one table or one list of files, possibly through filters and expressions:
+Without `ORDER BY`, the order in which rows are returned is undefined and changes between runs, since files are scanned in parallel. Tables of up to 100,000 rows are an exception where a query only selects, filters or unnests their rows, or aggregates them: they are returned in table order, and `list`, `string_agg`, `first`, `last` and `any_value` without an `ORDER BY` go by it. Which rows are returned doesn't change where a query reads one table or one list of files, possibly through filters and expressions:
 
 - `LIMIT` and `OFFSET` count rows in table order, so `LIMIT 10` always selects the same rows of a snapshot. Rows that `UPDATE`, `MERGE` or an upsert changes are written to new files, which moves them to the end, while DuckDB keeps their place.
 - Window functions without an `ORDER BY`, such as `row_number() OVER ()`, `lag` and `ROWS` frames, [go through the rows in table order](#window-functions).

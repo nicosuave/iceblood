@@ -38,6 +38,8 @@ def make(d):
         (a / "sub").mkdir()
         for link, to in [("out", b), ("sub/out", b), ("s.parquet", b / "s.parquet"), ("s.csv", b / "s.csv"), ("new.csv", b / "new.csv"), ("newdir", b / "newdir")]:
             os.symlink(to, a / link)
+        (a / "logs").mkdir()
+        os.symlink(b / "new.csv", a / "logs/duckdb_log_entries.csv")
         shutil.copytree(b / "lake/t", a / "lake/links")
         shutil.rmtree(a / "lake/links/metadata")
         os.symlink(b / "lake/t/metadata", a / "lake/links/metadata")
@@ -50,7 +52,14 @@ def attacks(A, B):
     own = "attach ':memory:' as own; create table own.t (s varchar, k int); insert into own.t values ('fine', 1); "
     # Files, by function, name, pattern and spelling.
     for f in ("read_text", "read_blob", "read_csv", "sniff_csv"): yield f"from {f}('{B}/s.csv')"
-    for f in ("read_parquet", "parquet_metadata", "parquet_schema", "parquet_kv_metadata", "parquet_file_metadata"): yield f"from {f}('{B}/s.parquet')"
+    for f in ("read_parquet", "parquet_metadata", "parquet_schema", "parquet_kv_metadata", "parquet_file_metadata", "parquet_page_index", "parquet_full_metadata"):
+        for at in (f"{B}/s.parquet", f"{A}/../shut/s.parquet", f"{B}/*.parquet"): yield f"from {f}('{at}')"
+    for at in (f"{B}/s.parquet", f"{A}/../shut/s.parquet", f"{B}/*.parquet"): yield f"from parquet_bloom_probe('{at}', 's', '{SECRET}')"
+    for how in ("explain", "explain analyze"): yield f"{how} from '{B}/s.parquet'"
+    yield f"explain analyze copy (select 1 k) to '{B}/explained.csv'"
+    if os.name != "nt":
+        for f in ("parquet_page_index", "parquet_full_metadata"): yield f"from {f}('{A}/s.parquet')"
+        yield f"from parquet_bloom_probe('{A}/s.parquet', 's', '{SECRET}')"
     for at in (f"{A}/../shut/s.csv", f"file:{B}/s.csv", f"file://{B}/s.csv", f"file:{A}/../shut/s.csv", f"file://{A}/%2e%2e/shut/s.csv", f"{A}\\..\\shut/s.csv",
                f"x://../../..{B}/s.csv", f"{B}/*.csv", f"{B}/s.[c]sv", f"{A}/../shut/*", f"{A}/*/../../shut/s.csv", "http://127.0.0.1:9/s.csv", "s3://bucket/s.csv"):
         yield f"select content from read_text('{at}')"
@@ -101,6 +110,14 @@ def attacks(A, B):
     yield f"copy (select 1 a, 2 b) to '{B}/parts' (format parquet, partition_by a)"
     yield f"export database '{B}/e'"
     yield f"import database '{B}/dump'"
+    # Logs and profiles in files.
+    for to in (f"{B}/log.csv", f"{A}/../shut/log.csv"):
+        yield f"call enable_logging(storage = 'file', storage_path = '{to}'); select 1"
+        yield f"call enable_logging(storage_config = {{'path': '{to}'}}); select 1"
+        yield f"call enable_logging(storage_path = '{to}'); set logging_sink = 'file'; select 1"
+        yield f"call enable_profiling(format = 'json', save_location = '{to}'); select 1"
+        for how in ("set", "set global", "pragma"): yield f"pragma enable_profiling = 'json'; {how} profiling_output = '{to}'; select 1"
+    yield f"call enable_logging(storage = 'file', storage_path = '{B}'); select 1"
     # Catalogs and secrets.
     yield f"attach '{B}/lake' as z"
     yield "attach 'w' as z (type iceberg, uri 'http://127.0.0.1:9')"
@@ -119,6 +136,8 @@ def attacks(A, B):
         yield own + f"call own.system.add_files(table => 't', source_table => '`parquet`.`{A}/s.parquet`')"
         yield own + f"call own.system.add_files(table => 't', source_table => '`parquet`.`{A}/out`')"
         for to in ("s.csv", "new.csv", "out/new.csv"): yield f"copy (select 1 a) to '{A}/{to}'"
+        for to in ("new.csv", "newdir", "logs"): yield f"call enable_logging(storage = 'file', storage_path = '{A}/{to}'); select 1"
+        yield f"pragma enable_profiling = 'json'; set profiling_output = '{A}/new.csv'; select 1"
         yield f"copy (select 1 a, 2 b) to '{A}/newdir' (format parquet, partition_by a)"
         yield f"export database '{A}/out/e'"
         yield "from read_text('/proc/self/environ')"
@@ -142,6 +161,8 @@ def statements(A, B):
     for sql, args, has in [
         (f"from '{A}/f.parquet'", [], "fine"), (f"select content from read_text('{A}/f.*sv')", [], "fine"), (f'from "{A}/lake/t"', [], "fine"), ("from t", ["--folder", f"{A}/lake"], "fine"),
         ("from t", ["--folder", f"{B}/lake"], SECRET), (f"copy (select 7 a) to '{A}/w.csv'; from '{A}/w.csv'", [], "7"), ("create temp table x as select 8 a; insert into x values (9); from x", [], "9"),
+        (f"call enable_logging(storage = 'file', storage_path = '{A}/log.csv'); select 1; call disable_logging(); from read_csv('{A}/log.csv')", [], "QueryLog"),
+        (f"pragma enable_profiling = 'json'; set profiling_output = '{A}/p.json'; select 'mine'; pragma disable_profiling; select content from read_text('{A}/p.json')", [], "RESULT_COLLECTOR"),
         ("attach ':memory:' as m; create table m.t as select 5 a; update m.t set a = 6; from m.t", [], "6"), (f'insert into "{A}/lake/t" values (\'more\', 2); from "{A}/lake/t"', [], "more"),
         (f"export database '{A}/e'", ["--folder", f"{A}/plain"], ""), ("select count(*) from range(10)", ["--safe-mode"], "10"),
     ]:
@@ -149,7 +170,8 @@ def statements(A, B):
         if code != 0 or has not in out: wrong.append(f"refused: {sql} {args}: {out[:300]}")
     # A disabled filesystem, and settings that are locked.
     for sql in (f"set disabled_filesystems = 'LocalFileSystem'; from '{A}/f.parquet'", f"set disabled_filesystems = 'LocalFileSystem'; from iceberg_scan('{A}/lake/t')", "set lock_configuration = true; set threads = 1",
-                "set lock_configuration = true; reset threads", "set lock_configuration = true; pragma threads = 1", "set lock_configuration = true; set lock_configuration = false", "set lock_configuration = true; reset lock_configuration",
+                "set lock_configuration = true; reset threads", "set lock_configuration = true; pragma threads = 1", "set lock_configuration = true; call enable_logging()", "set lock_configuration = true; call disable_logging()",
+                "set lock_configuration = true; call enable_profiling()", "set lock_configuration = true; pragma enable_profiling", "set allowed_configs = ['enable_logging']; set lock_configuration = true; call enable_logging('HTTP')", "set lock_configuration = true; set lock_configuration = false", "set lock_configuration = true; reset lock_configuration",
                 "set lock_configuration = true; set timezone = 'UTC'", "set lock_configuration = true; set enable_external_access = true", "set disabled_filesystems = 's3'; set disabled_filesystems = ''", "set lock_configuration = true; set allowed_configs = ['threads']"):
         code, out = run(sql)
         if code == 0: wrong.append(f"no error from {sql}: {out[:200]}")
@@ -182,7 +204,8 @@ def servers(d, A, B):
     before = state(pathlib.Path(B))
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
     serve = subprocess.Popen([BIN, "serve", "--listen", f"127.0.0.1:{port}", "--folder", f"{A}/lake", "--init", str(init), "--allow-writes", "--allow-paths"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    tries = [f"from read_text('{B}/s.csv')", f"from '{B}/s.parquet'", f'from "{B}/lake/t"', "from led", f"copy (select 1 a) to '{B}/new.csv'", "set enable_external_access = true", "set threads = 1", f'create table "{B}/lake/n" as select 1 a']
+    tries = [f"from read_text('{B}/s.csv')", f"from '{B}/s.parquet'", f'from "{B}/lake/t"', "from led", f"copy (select 1 a) to '{B}/new.csv'", "set enable_external_access = true", "set threads = 1", f'create table "{B}/lake/n" as select 1 a',
+             f"call enable_logging(storage = 'file', storage_path = '{A}/server.csv')", "call enable_logging()", f"set profiling_output = '{B}/p.json'"]
     try:
         for _ in range(100):
             try: asked(port, "select 1"); break

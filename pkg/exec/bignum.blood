@@ -1,0 +1,934 @@
+/// Arbitrary-precision signed integers (BIGNUM / VARINT) in DuckDB's canonical order-preserving binary encoding.
+///
+/// Format: 3-byte big-endian header (MSB = 1 for non-negative, lower 23 bits = magnitude byte length N >= 1)
+/// followed by N big-endian magnitude bytes with no leading zero bytes (0 is `[0x80, 0x00, 0x01, 0x00]`).
+/// Negative values are the bitwise complement of their positive magnitude's full encoding, so unsigned
+/// lexicographical byte order matches exact signed integer order.
+namespace exec
+
+/// Header size of the canonical BIGNUM binary encoding.
+pub const BIGNUM_HEADER_SIZE: u64 = 3
+
+/// Maximum magnitude length in bytes (23-bit unsigned limit, ~8 MiB).
+pub const MAX_BIGNUM_BYTES: u64 = 8_388_607
+
+/// Operations on BIGNUM values dispatched through [[Word.Bignum]].
+@derive(Copy, Eq, Show, Hash)
+pub enum BignumCall {
+    /// From a signed 128-bit integer (`x[0]` low, `x[3]` high).
+    OfSigned
+    /// From an unsigned 128-bit UHUGEINT (`x[0]` low, `x[3]` high, stored less 2^127).
+    OfVast
+    /// From a DOUBLE (`x[0]` bits).
+    OfReal
+    /// From UTF-8 decimal text `a`.
+    OfText
+    /// Validates raw canonical BIGNUM bytes `a`.
+    OfBlob
+    /// Canonical BIGNUM bytes `a` formatted as decimal text.
+    ToText
+    /// The digits of `a` with the base 16, after a minus sign below 0.
+    ToHex
+    /// The digits of `a` with the base 2, after a minus sign below 0.
+    ToBits
+    /// To a whole number of type code `x[0]`.
+    ToWhole
+    /// To UHUGEINT (stored less 2^127).
+    ToVast
+    /// To DOUBLE (bits in `.Num`).
+    ToDouble
+    /// To FLOAT (bits as f64 in `.Num`).
+    ToSingle
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Neg
+    Abs
+    Sign
+    BitAnd
+    BitOr
+    BitXor
+    BitNot
+    ShiftLeft
+    ShiftRight
+    BitLength
+    GetBit
+    SetBit
+    /// Aggregate over comma-separated decimal strings in `a`.
+    AllSum
+    AllAnd
+    AllOr
+    AllXor
+}
+
+/// Why `f` may refuse its arguments, or empty if it never fails.
+fn BignumCall.refusal(f: BignumCall) -> str {
+    match f {
+        .OfText => "a value isn't a valid BIGNUM",
+        .OfBlob => "a BLOB isn't a valid BIGNUM",
+        .OfReal => "a non-finite floating-point value can't become a BIGNUM",
+        .ToWhole | .ToVast | .ToDouble | .ToSingle => "a BIGNUM is out of range for the target type",
+        .Add | .Sub | .Mul | .ShiftLeft | .SetBit | .AllSum => "a BIGNUM exceeded the maximum size",
+        .Div | .Mod => "a division by zero",
+        .ShiftRight | .GetBit => "a BIGNUM bit position or shift count is negative",
+        .AllAnd | .AllOr | .AllXor => "a BIGNUM aggregate received an invalid value",
+        _ => "",
+    }
+}
+
+/// Internal arbitrary-precision signed integer: little-endian base-2^32 limbs, no trailing zero limbs.
+priv struct BigInt {
+    neg: bool,
+    limbs: Vec<u32>,
+}
+
+priv fn big_zero() -> BigInt { BigInt { neg: false, limbs: [] } }
+
+priv fn big_trim(mut x: BigInt) {
+    while x.limbs.len() > 0 && x.limbs[x.limbs.len() - 1] == 0 {
+        let _ = x.limbs.try_pop()
+    }
+    if x.limbs.len() == 0 { x.neg = false }
+}
+
+priv fn big_from_u64(v: u64, neg: bool) -> BigInt {
+    if v == 0 { return big_zero() }
+    let lo: u32 = (v & 0xFFFF_FFFF).to_u32()
+    let hi: u32 = (v >> 32).to_u32()
+    let limbs: Vec<u32> = if hi == 0 { [lo] } else { [lo, hi] }
+    BigInt { neg: neg, limbs: move limbs }
+}
+
+priv fn big_from_uwide(v: std.u64.Wide, neg: bool) -> BigInt {
+    if v.hi == 0 { return big_from_u64(v.lo, neg) }
+    let limbs: Vec<u32> = [
+        (v.lo & 0xFFFF_FFFF).to_u32(),
+        (v.lo >> 32).to_u32(),
+        (v.hi & 0xFFFF_FFFF).to_u32(),
+        (v.hi >> 32).to_u32(),
+    ]
+    let out = BigInt { neg: neg, limbs: move limbs }
+    big_trim(mut out)
+    out
+}
+
+@overflow(wrap)
+priv fn big_from_wide(v: Wide) -> BigInt {
+    if v.hi >= 0 { return big_from_uwide(std.u64.Wide { hi: v.hi.to_u64(), lo: v.lo }, false) }
+    let lo: u64 = 0u64 - v.lo
+    let borrow: u64 = if v.lo != 0 { 1 } else { 0 }
+    let hi: u64 = 0u64 - v.hi.to_u64() - borrow
+    big_from_uwide(std.u64.Wide { hi: hi, lo: lo }, true)
+}
+
+/// Bit length of `|x|` (0 for zero).
+priv fn big_bit_len(x: BigInt) -> u64 {
+    if x.limbs.len() == 0 { return 0 }
+    let top: u32 = x.limbs[x.limbs.len() - 1]
+    (x.limbs.len() - 1) * 32 + (32 - std.u32.leading_zeros(top).to_u64())
+}
+
+/// Encodes `x` into canonical order-preserving BIGNUM bytes. Returns false if `|x|` exceeds [[MAX_BIGNUM_BYTES]].
+priv fn big_encode(x: BigInt, mut out: Vec<u8>) -> bool {
+    if x.limbs.len() == 0 {
+        out.push(0x80)
+        out.push(0x00)
+        out.push(0x01)
+        out.push(0x00)
+        return true
+    }
+    let top: u32 = x.limbs[x.limbs.len() - 1]
+    let top_bytes: u64 = 4 - (std.u32.leading_zeros(top).to_u64() / 8)
+    let mag_len: u64 = (x.limbs.len() - 1) * 4 + top_bytes
+    if mag_len > MAX_BIGNUM_BYTES { return false }
+    let mask: u8 = if x.neg { 0xFF } else { 0x00 }
+    out.push((0x80u8 | ((mag_len >> 16) & 0x7F).to_u8()) ^ mask)
+    out.push(((mag_len >> 8) & 0xFF).to_u8() ^ mask)
+    out.push((mag_len & 0xFF).to_u8() ^ mask)
+    for k in 0..top_bytes {
+        let shift: u64 = (top_bytes - 1 - k) * 8
+        out.push(((top >> shift.to_u32()) & 0xFF).to_u8() ^ mask)
+    }
+    let i: u64 = x.limbs.len() - 1
+    while i > 0 {
+        i -= 1
+        let w: u32 = x.limbs[i]
+        out.push(((w >> 24) & 0xFF).to_u8() ^ mask)
+        out.push(((w >> 16) & 0xFF).to_u8() ^ mask)
+        out.push(((w >> 8) & 0xFF).to_u8() ^ mask)
+        out.push((w & 0xFF).to_u8() ^ mask)
+    }
+    true
+}
+
+/// Whether `b` is a valid canonical BIGNUM binary encoding.
+pub fn bignum_is_valid(b: [u8]) -> bool {
+    if b.len() < 4 { return false }
+    let neg: bool = (b[0] & 0x80) == 0
+    let mask: u8 = if neg { 0xFF } else { 0x00 }
+    let n: u64 = (((b[0] ^ mask) & 0x7F).to_u64() << 16) | ((b[1] ^ mask).to_u64() << 8) | (b[2] ^ mask).to_u64()
+    if n == 0 || n != b.len() - 3 { return false }
+    let first: u8 = b[3] ^ mask
+    if n == 1 { !(first == 0 && neg) } else { first != 0 }
+}
+
+/// Whether canonical BIGNUM `b` is zero.
+pub fn bignum_is_zero(b: [u8]) -> bool {
+    b.len() == 4 && b[0] == 0x80 && b[1] == 0x00 && b[2] == 0x01 && b[3] == 0x00
+}
+
+/// Whether canonical BIGNUM `b` is strictly negative.
+pub fn bignum_is_neg(b: [u8]) -> bool { b.len() >= 4 && (b[0] & 0x80) == 0 }
+
+/// Exact signed comparison of two canonical BIGNUM encodings.
+pub fn bignum_cmp(a: [u8], b: [u8]) -> std.Ordering { std.slice.cmp(a, b) }
+
+/// Decodes valid canonical BIGNUM bytes into a [[BigInt]].
+priv fn big_decode(b: [u8]) -> BigInt {
+    if b.len() < 4 { return big_zero() }
+    let neg: bool = (b[0] & 0x80) == 0
+    let mask: u8 = if neg { 0xFF } else { 0x00 }
+    let mag_len: u64 = b.len() - 3
+    if mag_len == 1 && (b[3] ^ mask) == 0 { return big_zero() }
+    let n_limbs: u64 = (mag_len + 3) / 4
+    let limbs: Vec<u32> = Vec.with_capacity<u32>(n_limbs)
+    let pos: u64 = b.len()
+    while pos > 3 {
+        let take: u64 = std.num.min(4, pos - 3)
+        let start: u64 = pos - take
+        let w: u32 = 0
+        for i in start..pos { w = (w << 8) | (b[i] ^ mask).to_u32() }
+        limbs.push(w)
+        pos = start
+    }
+    let out = BigInt { neg: neg, limbs: move limbs }
+    big_trim(mut out)
+    out
+}
+
+// ---- Decimal parsing and formatting ----
+
+priv fn is_ascii_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
+
+/// `limbs = limbs * mul + add` in place.
+priv fn mag_mul_add_u32(mut limbs: Vec<u32>, mul: u32, add: u32) {
+    let carry: u64 = add.to_u64()
+    let m: u64 = mul.to_u64()
+    for elem in mut limbs {
+        let cur: u64 = elem.to_u64() * m + carry
+        elem = (cur & 0xFFFF_FFFF).to_u32()
+        carry = cur >> 32
+    }
+    if carry != 0 { limbs.push(carry.to_u32()) }
+}
+
+/// Divides `limbs` in place by `d > 0`, returning the remainder.
+priv fn mag_div_mod_u32(mut limbs: Vec<u32>, d: u32) -> u32 {
+    let div: u64 = d.to_u64()
+    let rem: u64 = 0
+    let i: u64 = limbs.len()
+    while i > 0 {
+        i -= 1
+        let cur: u64 = (rem << 32) | limbs[i].to_u64()
+        limbs[i] = (cur / div).to_u32()
+        rem = cur % div
+    }
+    while limbs.len() > 0 && limbs[limbs.len() - 1] == 0 { let _ = limbs.try_pop() }
+    rem.to_u32()
+}
+
+priv const POW10_U32: [u32; 10] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000]
+
+/// Parses ASCII decimal integer bytes (trimmed, optional sign, base-10 digits) into a [[BigInt]].
+priv fn parse_bigint_bytes(raw: [u8]) -> Option<BigInt> {
+    let lo: u64 = 0
+    let hi: u64 = raw.len()
+    while lo < hi && is_ascii_space(raw[lo]) { lo += 1 }
+    while hi > lo && is_ascii_space(raw[hi - 1]) { hi -= 1 }
+    if lo == hi { return .None }
+    let neg: bool = false
+    if raw[lo] == '-' { neg = true; lo += 1 } else if raw[lo] == '+' { lo += 1 }
+    if lo == hi { return .None }
+    // Digits after a point are rounded, halves away from 0.
+    let up: bool = false
+    let point: u64 = lo
+    while point < hi && raw[point] != '.' { point += 1 }
+    if point < hi {
+        if hi - lo == 1 { return .None }
+        for i in point + 1..hi { if raw[i] < '0' || raw[i] > '9' { return .None } }
+        up = point + 1 < hi && raw[point + 1] >= '5'
+        hi = point
+    }
+    for i in lo..hi { if raw[i] < '0' || raw[i] > '9' { return .None } }
+    while lo < hi && raw[lo] == '0' { lo += 1 }
+    if lo == hi { return .Some(if up { BigInt { neg: neg, limbs: [1] } } else { big_zero() }) }
+    // Upper bound on decimal digits that can fit in MAX_BIGNUM_BYTES (8_388_607 * log10(256) < 20_201_875).
+    if hi - lo > 20_201_900 { return .None }
+    let limbs: Vec<u32> = Vec.with_capacity<u32>((hi - lo) / 9 + 2)
+    let i: u64 = lo
+    while i < hi {
+        let take: u64 = std.num.min(9, hi - i)
+        let chunk: u32 = 0
+        for k in 0..take { chunk = chunk * 10 + (raw[i + k] - '0').to_u32() }
+        mag_mul_add_u32(mut limbs, POW10_U32[take], chunk)
+        i += take
+    }
+    if up { mag_mul_add_u32(mut limbs, 1, 1) }
+    let out = BigInt { neg: neg, limbs: move limbs }
+    big_trim(mut out)
+    .Some(move out)
+}
+
+/// Parses a decimal string into canonical BIGNUM bytes.
+pub fn parse_bignum(s: str) -> Option<Vec<u8>> {
+    let x: BigInt = parse_bigint_bytes(std.bytes.of_str(s))?
+    let out: Vec<u8> = []
+    if !big_encode(x, mut out) { return .None }
+    .Some(move out)
+}
+
+/// Formats canonical BIGNUM bytes as a base-10 decimal string into `out`.
+priv fn push_bignum_text(b: [u8], mut out: Vec<u8>) {
+    if !bignum_is_valid(b) || bignum_is_zero(b) {
+        out.push('0')
+        return
+    }
+    let x: BigInt = big_decode(b)
+    if x.limbs.len() == 0 {
+        out.push('0')
+        return
+    }
+    if x.neg { out.push('-') }
+    let chunks: Vec<u32> = Vec.with_capacity<u32>(x.limbs.len() * 10 / 9 + 2)
+    let work: Vec<u32> = move x.limbs
+    while work.len() > 0 { chunks.push(mag_div_mod_u32(mut work, 1_000_000_000)) }
+    let idx: u64 = chunks.len() - 1
+    push_number(chunks[idx].to_u64(), 1, mut out)
+    while idx > 0 {
+        idx -= 1
+        push_number(chunks[idx].to_u64(), 9, mut out)
+    }
+}
+
+/// Formats canonical BIGNUM bytes as a base-10 decimal string.
+pub fn show_bignum(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    push_bignum_text(b, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+// ---- Conversions ----
+
+@overflow(wrap)
+priv fn big_to_wide(x: BigInt) -> Option<Wide> {
+    if x.limbs.len() == 0 { return .Some(Wide.of(0)) }
+    if x.limbs.len() > 4 { return .None }
+    let lo: u64 = x.limbs[0].to_u64() | (if x.limbs.len() > 1 { x.limbs[1].to_u64() << 32 } else { 0 })
+    let hi: u64 = (if x.limbs.len() > 2 { x.limbs[2].to_u64() } else { 0 }) | (if x.limbs.len() > 3 { x.limbs[3].to_u64() << 32 } else { 0 })
+    if !x.neg {
+        if (hi >> 63) != 0 { return .None }
+        return .Some(Wide { hi: hi.to_i64(), lo: lo })
+    }
+    if hi == (1u64 << 63) && lo == 0 { return .Some(Wide { hi: std.i64.MIN, lo: 0 }) }
+    if (hi >> 63) != 0 { return .None }
+    let nlo: u64 = 0u64 - lo
+    let borrow: u64 = if lo != 0 { 1 } else { 0 }
+    let nhi: u64 = 0u64 - hi - borrow
+    .Some(Wide { hi: nhi.to_i64(), lo: nlo })
+}
+
+priv fn big_to_uwide(x: BigInt) -> Option<std.u64.Wide> {
+    if x.neg || x.limbs.len() > 4 { return .None }
+    if x.limbs.len() == 0 { return .Some(std.u64.Wide { hi: 0, lo: 0 }) }
+    let lo: u64 = x.limbs[0].to_u64() | (if x.limbs.len() > 1 { x.limbs[1].to_u64() << 32 } else { 0 })
+    let hi: u64 = (if x.limbs.len() > 2 { x.limbs[2].to_u64() } else { 0 }) | (if x.limbs.len() > 3 { x.limbs[3].to_u64() << 32 } else { 0 })
+    .Some(std.u64.Wide { hi: hi, lo: lo })
+}
+
+/// Converts a finite `f64` to a [[BigInt]] by rounding half to even.
+priv fn big_from_real(d: f64) -> Option<BigInt> {
+    if d - d != 0.0 { return .None }
+    let y: f64 = nearest_even(d)
+    if y == 0.0 { return .Some(big_zero()) }
+    let bits: u64 = y.to_bits()
+    let neg: bool = (bits >> 63) != 0
+    let exp: i64 = ((bits >> 52) & 0x7FF).to_i64() - 1023
+    let mant: u64 = (bits & 0x000F_FFFF_FFFF_FFFF) | (1u64 << 52)
+    if exp < 0 { return .Some(big_zero()) }
+    if exp <= 52 { return .Some(big_from_u64(mant >> (52 - exp).to_u64(), neg)) }
+    let shifted: BigInt = big_shl_mag(big_from_u64(mant, false), (exp - 52).to_u64())
+    shifted.neg = neg
+    .Some(move shifted)
+}
+
+/// Tests bit `pos` (0-indexed from LSB) of `|x|`.
+priv fn mag_test_bit(limbs: [u32], pos: u64) -> bool {
+    let w: u64 = pos / 32
+    if w >= limbs.len() { return false }
+    ((limbs[w] >> (pos % 32).to_u32()) & 1) != 0
+}
+
+/// Whether any bit strictly below `pos` is 1 in `limbs`.
+priv fn mag_any_below(limbs: [u32], pos: u64) -> bool {
+    let w: u64 = pos / 32
+    let rem: u64 = pos % 32
+    let limit: u64 = std.num.min(w, limbs.len())
+    for i in 0..limit { if limbs[i] != 0 { return true } }
+    if rem > 0 && w < limbs.len() { return (limbs[w] & ((1u32 << rem.to_u32()) - 1)) != 0 }
+    false
+}
+
+/// Extracts `count` bits (1..=64) starting at bit `shift` from `limbs`.
+priv fn mag_extract_bits(limbs: [u32], shift: u64, count: u64) -> u64 {
+    let out: u64 = 0
+    let w: u64 = shift / 32
+    let b: u64 = shift % 32
+    let got: u64 = 0
+    while got < count && w < limbs.len() {
+        let part: u64 = (limbs[w] >> b.to_u32()).to_u64()
+        out |= part << got
+        got += 32 - b
+        w += 1
+        b = 0
+    }
+    if count < 64 { out & ((1u64 << count) - 1) } else { out }
+}
+
+/// Rounds `|x|` to IEEE-754 significand of `prec` bits (including implicit 1) and unbiased exponent, or `.None` on overflow.
+priv fn big_to_ieee(x: BigInt, prec: u64, max_exp: u64) -> Option<(u64, u64)> {
+    let bits: u64 = big_bit_len(x)
+    if bits > max_exp + 1 { return .None }
+    let exp: u64 = bits - 1
+    let mant: u64 = 0
+    if bits <= prec {
+        mant = mag_extract_bits(x.limbs, 0, bits) << (prec - bits)
+    } else {
+        let shift: u64 = bits - prec
+        mant = mag_extract_bits(x.limbs, shift, prec)
+        let round: bool = mag_test_bit(x.limbs, shift - 1)
+        let sticky: bool = mag_any_below(x.limbs, shift - 1)
+        if round && (sticky || (mant & 1) == 1) { mant += 1 }
+        if mant == (1u64 << prec) {
+            mant >>= 1
+            exp += 1
+        }
+    }
+    if exp > max_exp { return .None }
+    .Some((mant, exp))
+}
+
+priv fn big_to_f64(x: BigInt) -> Option<f64> {
+    if x.limbs.len() == 0 { return .Some(0.0) }
+    let (mant, exp) = big_to_ieee(x, 53, 1023)?
+    let raw: u64 = (if x.neg { 1u64 << 63 } else { 0 }) | ((exp + 1023) << 52) | (mant & 0x000F_FFFF_FFFF_FFFF)
+    .Some(std.f64.from_bits(raw))
+}
+
+priv fn big_to_f32(x: BigInt) -> Option<f32> {
+    if x.limbs.len() == 0 { return .Some(0.0f32) }
+    let (mant, exp) = big_to_ieee(x, 24, 127)?
+    let raw: u32 = (if x.neg { 1u32 << 31 } else { 0 }) | ((exp + 127).to_u32() << 23) | (mant.to_u32() & 0x007F_FFFF)
+    .Some(std.f32.from_bits(raw))
+}
+
+// ---- Magnitude arithmetic ----
+
+priv fn mag_cmp(a: [u32], b: [u32]) -> std.Ordering {
+    if a.len() != b.len() { return if a.len() < b.len() { .Less } else { .Greater } }
+    let i: u64 = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+priv fn mag_add(a: [u32], b: [u32]) -> Vec<u32> {
+    let n: u64 = std.num.max(a.len(), b.len())
+    let out: Vec<u32> = Vec.with_capacity<u32>(n + 1)
+    let carry: u64 = 0
+    for i in 0..n {
+        let av: u64 = if i < a.len() { a[i].to_u64() } else { 0 }
+        let bv: u64 = if i < b.len() { b[i].to_u64() } else { 0 }
+        let s: u64 = av + bv + carry
+        out.push((s & 0xFFFF_FFFF).to_u32())
+        carry = s >> 32
+    }
+    if carry != 0 { out.push(carry.to_u32()) }
+    out
+}
+
+/// Computes `a - b` assuming `a >= b`.
+priv fn mag_sub(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(a.len())
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let av: u64 = a[i].to_u64()
+        let bv: u64 = (if i < b.len() { b[i].to_u64() } else { 0 }) + borrow
+        if av >= bv {
+            out.push((av - bv).to_u32())
+            borrow = 0
+        } else {
+            out.push(((1u64 << 32) + av - bv).to_u32())
+            borrow = 1
+        }
+    }
+    while out.len() > 0 && out[out.len() - 1] == 0 { let _ = out.try_pop() }
+    out
+}
+
+priv fn mag_mul_schoolbook(a: [u32], b: [u32]) -> Vec<u32> {
+    if a.len() == 0 || b.len() == 0 { return [] }
+    let out: Vec<u32> = Vec.filled<u32>(a.len() + b.len(), 0)
+    for i in 0..a.len() {
+        let ai: u64 = a[i].to_u64()
+        if ai == 0 { continue }
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let cur: u64 = out[i + j].to_u64() + ai * b[j].to_u64() + carry
+            out[i + j] = (cur & 0xFFFF_FFFF).to_u32()
+            carry = cur >> 32
+        }
+        out[i + b.len()] = carry.to_u32()
+    }
+    while out.len() > 0 && out[out.len() - 1] == 0 { let _ = out.try_pop() }
+    out
+}
+
+priv fn mag_trim_vec(move v: Vec<u32>) -> Vec<u32> {
+    while v.len() > 0 && v[v.len() - 1] == 0 { let _ = v.try_pop() }
+    v
+}
+
+/// Adds `src << (offset * 32)` into `dst` in place.
+priv fn mag_add_shifted(mut dst: Vec<u32>, src: [u32], offset: u64) {
+    if src.len() == 0 { return }
+    let need: u64 = offset + src.len()
+    if need > dst.len() {
+        dst.reserve(need - dst.len())
+        while dst.len() < need { dst.push(0) }
+    }
+    let carry: u64 = 0
+    for i in 0..src.len() {
+        let s: u64 = dst[offset + i].to_u64() + src[i].to_u64() + carry
+        dst[offset + i] = (s & 0xFFFF_FFFF).to_u32()
+        carry = s >> 32
+    }
+    let k: u64 = need
+    while carry != 0 {
+        if k == dst.len() { dst.push(0) }
+        let s: u64 = dst[k].to_u64() + carry
+        dst[k] = (s & 0xFFFF_FFFF).to_u32()
+        carry = s >> 32
+        k += 1
+    }
+}
+
+/// Karatsuba multiplication for large magnitudes, falling back to schoolbook below 48 limbs.
+priv fn mag_mul(a: [u32], b: [u32]) -> Vec<u32> {
+    if a.len() == 0 || b.len() == 0 { return [] }
+    if std.num.min(a.len(), b.len()) < 48 { return mag_mul_schoolbook(a, b) }
+    let m: u64 = std.num.max(a.len(), b.len()) / 2
+    let a_lo: Vec<u32> = mag_trim_vec(a[0..std.num.min(m, a.len())].to_vec())
+    let a_hi: Vec<u32> = if a.len() > m { a[m..].to_vec() } else { [] }
+    let b_lo: Vec<u32> = mag_trim_vec(b[0..std.num.min(m, b.len())].to_vec())
+    let b_hi: Vec<u32> = if b.len() > m { b[m..].to_vec() } else { [] }
+    let z0: Vec<u32> = mag_mul(a_lo, b_lo)
+    let z2: Vec<u32> = mag_mul(a_hi, b_hi)
+    let sa: Vec<u32> = mag_add(a_lo, a_hi)
+    let sb: Vec<u32> = mag_add(b_lo, b_hi)
+    let z1: Vec<u32> = mag_sub(mag_sub(mag_mul(sa, sb), z0), z2)
+    let out: Vec<u32> = Vec.filled<u32>(a.len() + b.len(), 0)
+    mag_add_shifted(mut out, z0, 0)
+    mag_add_shifted(mut out, z1, m)
+    mag_add_shifted(mut out, z2, m * 2)
+    mag_trim_vec(move out)
+}
+
+/// Left shift of non-negative limbs by `shift` bits (`0 <= shift < 32`).
+priv fn mag_shl_small(a: [u32], shift: u32) -> Vec<u32> {
+    if shift == 0 { return a.to_vec() }
+    let out: Vec<u32> = Vec.with_capacity<u32>(a.len() + 1)
+    let carry: u32 = 0
+    let inv: u32 = 32 - shift
+    for w in a {
+        out.push((w << shift) | carry)
+        carry = w >> inv
+    }
+    if carry != 0 { out.push(carry) }
+    out
+}
+
+/// Right shift of non-negative limbs by `shift` bits (`0 <= shift < 32`).
+priv fn mag_shr_small(a: [u32], shift: u32) -> Vec<u32> {
+    if shift == 0 { return mag_trim_vec(a.to_vec()) }
+    let out: Vec<u32> = Vec.filled<u32>(a.len(), 0)
+    let inv: u32 = 32 - shift
+    for i in 0..a.len() {
+        let hi: u32 = if i + 1 < a.len() { a[i + 1] << inv } else { 0 }
+        out[i] = (a[i] >> shift) | hi
+    }
+    mag_trim_vec(move out)
+}
+
+/// Knuth Algorithm D: unsigned division `a / b` returning `(quotient, remainder)` for `b.len() >= 2` and `a >= b`.
+priv fn mag_div_rem_knuth(a: [u32], b: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let n: u64 = b.len()
+    let m: u64 = a.len() - n
+    let s: u32 = std.u32.leading_zeros(b[n - 1])
+    let vn: Vec<u32> = mag_shl_small(b, s)
+    let un: Vec<u32> = mag_shl_small(a, s)
+    let un_need: u64 = m + n + 1
+    if un_need > un.len() {
+        un.reserve(un_need - un.len())
+        while un.len() < un_need { un.push(0) }
+    }
+    let q: Vec<u32> = Vec.filled<u32>(m + 1, 0)
+    let vn_hi: u64 = vn[n - 1].to_u64()
+    let vn_next: u64 = vn[n - 2].to_u64()
+    let base: u64 = 1u64 << 32
+    let step: u64 = m + 1
+    while step > 0 {
+        step -= 1
+        let j: u64 = step
+        let num: u64 = (un[j + n].to_u64() << 32) | un[j + n - 1].to_u64()
+        let qhat: u64 = num / vn_hi
+        let rhat: u64 = num % vn_hi
+        while qhat >= base || qhat * vn_next > ((rhat << 32) | un[j + n - 2].to_u64()) {
+            qhat -= 1
+            rhat += vn_hi
+            if rhat >= base { break }
+        }
+        // Multiply and subtract `qhat * vn` from `un[j..j + n + 1]`.
+        let borrow: u64 = 0
+        for i in 0..n {
+            let p: u64 = qhat * vn[i].to_u64()
+            let p_lo: u64 = p & 0xFFFF_FFFF
+            let p_hi: u64 = p >> 32
+            let sub: u64 = p_lo + borrow
+            let ui: u64 = un[j + i].to_u64()
+            if ui >= sub {
+                un[j + i] = (ui - sub).to_u32()
+                borrow = p_hi
+            } else {
+                let diff: u64 = (base * 2 + ui) - sub
+                un[j + i] = (diff & 0xFFFF_FFFF).to_u32()
+                borrow = p_hi + (2 - (diff >> 32))
+            }
+        }
+        let top_u: u64 = un[j + n].to_u64()
+        if top_u >= borrow {
+            un[j + n] = (top_u - borrow).to_u32()
+        } else {
+            // Rare add-back step when trial quotient overshot by 1.
+            qhat -= 1
+            let carry: u64 = 0
+            for i in 0..n {
+                let sum: u64 = un[j + i].to_u64() + vn[i].to_u64() + carry
+                un[j + i] = (sum & 0xFFFF_FFFF).to_u32()
+                carry = sum >> 32
+            }
+            un[j + n] = ((top_u + base - borrow + carry) & 0xFFFF_FFFF).to_u32()
+        }
+        q[j] = qhat.to_u32()
+    }
+    let rem: Vec<u32> = mag_shr_small(un[0..n], s)
+    (mag_trim_vec(move q), move rem)
+}
+
+/// Unsigned division `a / b` returning `(quotient, remainder)` for nonzero `b`.
+priv fn mag_div_rem(a: [u32], b: [u32]) -> (Vec<u32>, Vec<u32>) {
+    if mag_cmp(a, b) == .Less { return ([], a.to_vec()) }
+    if b.len() == 1 {
+        let q: Vec<u32> = a.to_vec()
+        let r: u32 = mag_div_mod_u32(mut q, b[0])
+        return (move q, if r == 0 { [] } else { [r] })
+    }
+    mag_div_rem_knuth(a, b)
+}
+
+// ---- Signed arithmetic ----
+
+priv fn big_copy(a: BigInt) -> BigInt { BigInt { neg: a.neg, limbs: a.limbs.clone() } }
+
+priv fn big_add(a: BigInt, b: BigInt) -> BigInt {
+    if a.limbs.len() == 0 { return big_copy(b) }
+    if b.limbs.len() == 0 { return big_copy(a) }
+    if a.neg == b.neg { return BigInt { neg: a.neg, limbs: mag_add(a.limbs, b.limbs) } }
+    match mag_cmp(a.limbs, b.limbs) {
+        .Equal => big_zero(),
+        .Greater => BigInt { neg: a.neg, limbs: mag_sub(a.limbs, b.limbs) },
+        .Less => BigInt { neg: b.neg, limbs: mag_sub(b.limbs, a.limbs) },
+    }
+}
+
+priv fn big_sub(a: BigInt, b: BigInt) -> BigInt {
+    let nb = BigInt { neg: if b.limbs.len() == 0 { false } else { !b.neg }, limbs: b.limbs.clone() }
+    big_add(a, nb)
+}
+
+priv fn big_mul(a: BigInt, b: BigInt) -> Option<BigInt> {
+    if a.limbs.len() == 0 || b.limbs.len() == 0 { return .Some(big_zero()) }
+    let bits: u64 = big_bit_len(a) + big_bit_len(b)
+    if (bits + 7) / 8 > MAX_BIGNUM_BYTES + 1 { return .None }
+    let out = BigInt { neg: a.neg != b.neg, limbs: mag_mul(a.limbs, b.limbs) }
+    big_trim(mut out)
+    if (big_bit_len(out) + 7) / 8 > MAX_BIGNUM_BYTES { return .None }
+    .Some(move out)
+}
+
+/// Truncating division and remainder (sign of remainder matches dividend `a`).
+priv fn big_div_rem(a: BigInt, b: BigInt) -> Option<(BigInt, BigInt)> {
+    if b.limbs.len() == 0 { return .None }
+    let (ql, rl) = mag_div_rem(a.limbs, b.limbs)
+    let q = BigInt { neg: a.neg != b.neg, limbs: move ql }
+    let r = BigInt { neg: a.neg, limbs: move rl }
+    big_trim(mut q)
+    big_trim(mut r)
+    .Some((move q, move r))
+}
+
+priv fn big_neg(a: BigInt) -> BigInt {
+    if a.limbs.len() == 0 { big_zero() } else { BigInt { neg: !a.neg, limbs: a.limbs.clone() } }
+}
+
+priv fn big_abs(a: BigInt) -> BigInt { BigInt { neg: false, limbs: a.limbs.clone() } }
+
+// ---- Bitwise operations (infinite two's complement) ----
+
+priv fn big_shl_mag(a: BigInt, shift: u64) -> BigInt {
+    if a.limbs.len() == 0 || shift == 0 { return big_copy(a) }
+    let words: u64 = shift / 32
+    let bits: u32 = (shift % 32).to_u32()
+    let shifted: Vec<u32> = mag_shl_small(a.limbs, bits)
+    let out: Vec<u32> = Vec.filled<u32>(words, 0)
+    out.append_copy(shifted)
+    let res = BigInt { neg: a.neg, limbs: move out }
+    big_trim(mut res)
+    res
+}
+
+priv fn big_shr_mag(a: BigInt, shift: u64) -> BigInt {
+    if a.limbs.len() == 0 || shift == 0 { return big_copy(a) }
+    let words: u64 = shift / 32
+    if words >= a.limbs.len() { return big_zero() }
+    let bits: u32 = (shift % 32).to_u32()
+    let out = BigInt { neg: a.neg, limbs: mag_shr_small(a.limbs[words..], bits) }
+    big_trim(mut out)
+    out
+}
+
+/// Infinite two's-complement representation of `x` truncated to `len` limbs, plus its sign-extension word (`0` or `0xFFFFFFFF`).
+@overflow(wrap)
+priv fn big_twos(x: BigInt, len: u64) -> (Vec<u32>, u32) {
+    let out: Vec<u32> = Vec.filled<u32>(len, 0)
+    if !x.neg {
+        for i in 0..std.num.min(len, x.limbs.len()) { out[i] = x.limbs[i] }
+        return (move out, 0)
+    }
+    let carry: u64 = 1
+    for i in 0..len {
+        let w: u32 = if i < x.limbs.len() { x.limbs[i] } else { 0 }
+        let s: u64 = (w ^ 0xFFFF_FFFF).to_u64() + carry
+        out[i] = (s & 0xFFFF_FFFF).to_u32()
+        carry = s >> 32
+    }
+    (move out, 0xFFFF_FFFF)
+}
+
+/// Converts `len` two's-complement limbs and sign bit `neg` back into a canonical [[BigInt]].
+@overflow(wrap)
+priv fn big_from_twos(move limbs: Vec<u32>, neg: bool) -> BigInt {
+    if !neg {
+        let out = BigInt { neg: false, limbs: move limbs }
+        big_trim(mut out)
+        return out
+    }
+    let mag: Vec<u32> = Vec.with_capacity<u32>(limbs.len() + 1)
+    let carry: u64 = 1
+    for w in limbs {
+        let s: u64 = (w ^ 0xFFFF_FFFF).to_u64() + carry
+        mag.push((s & 0xFFFF_FFFF).to_u32())
+        carry = s >> 32
+    }
+    if carry != 0 { mag.push(carry.to_u32()) }
+    let out = BigInt { neg: true, limbs: move mag }
+    big_trim(mut out)
+    out
+}
+
+priv fn big_bit_op(a: BigInt, b: BigInt, kind: u32) -> BigInt {
+    let n: u64 = std.num.max(a.limbs.len(), b.limbs.len())
+    let (al, asgn) = big_twos(a, n)
+    let (bl, bsgn) = big_twos(b, n)
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        out.push(if kind == 0 { al[i] & bl[i] } else if kind == 1 { al[i] | bl[i] } else { al[i] ^ bl[i] })
+    }
+    let rsgn: u32 = if kind == 0 { asgn & bsgn } else if kind == 1 { asgn | bsgn } else { asgn ^ bsgn }
+    big_from_twos(move out, rsgn != 0)
+}
+
+/// Infinite two's-complement bitwise NOT: `~x = -(x + 1)`.
+priv fn big_bit_not(a: BigInt) -> BigInt { big_neg(big_add(a, big_from_u64(1, false))) }
+
+priv fn big_shl(a: BigInt, shift: i64) -> Option<BigInt> {
+    if shift < 0 { return .None }
+    if a.limbs.len() == 0 { return .Some(big_zero()) }
+    let s: u64 = shift.to_u64()
+    if s > MAX_BIGNUM_BYTES * 8 { return .None }
+    if (big_bit_len(a) + s + 7) / 8 > MAX_BIGNUM_BYTES { return .None }
+    .Some(big_shl_mag(a, s))
+}
+
+priv fn big_shr(a: BigInt, shift: i64) -> Option<BigInt> {
+    if shift < 0 { return .None }
+    if a.limbs.len() == 0 { return .Some(big_zero()) }
+    let s: u64 = shift.to_u64()
+    if !a.neg { return .Some(big_shr_mag(a, s)) }
+    // Arithmetic right shift for negative integers: ~((~a) >> s) = floor(a / 2^s).
+    .Some(big_bit_not(big_shr_mag(big_bit_not(a), s)))
+}
+
+priv fn big_get_bit(a: BigInt, idx: i64) -> Option<i64> {
+    if idx < 0 { return .None }
+    let pos: u64 = idx.to_u64()
+    if !a.neg { return .Some(if mag_test_bit(a.limbs, pos) { 1 } else { 0 }) }
+    // In infinite two's complement, bit i of a < 0 equals !(bit i of (-a - 1)).
+    let inv: BigInt = big_bit_not(a)
+    .Some(if mag_test_bit(inv.limbs, pos) { 0 } else { 1 })
+}
+
+priv fn big_set_bit(a: BigInt, idx: i64, val: i64) -> Option<BigInt> {
+    if idx < 0 || (val != 0 && val != 1) { return .None }
+    let pos: u64 = idx.to_u64()
+    if pos / 8 >= MAX_BIGNUM_BYTES { return .None }
+    let mask: BigInt = big_shl_mag(big_from_u64(1, false), pos)
+    .Some(if val == 1 { big_bit_op(a, mask, 1) } else { big_bit_op(a, big_bit_not(mask), 0) })
+}
+
+// ---- Runtime dispatch ----
+
+priv fn encode_outcome(x: BigInt, mut out: Vec<u8>) -> Outcome {
+    if big_encode(x, mut out) { .Text } else { .Fail }
+}
+
+/// Runs a comma-separated aggregate (`AllSum`, `AllAnd`, `AllOr`, `AllXor`) over decimal strings in `a`.
+priv fn bignum_all(w: BignumCall, a: [u8], mut out: Vec<u8>) -> Outcome {
+    if a.len() == 0 { return .Fail }
+    let acc: BigInt = big_zero()
+    let first: bool = true
+    let start: u64 = 0
+    for i in 0..a.len() + 1 {
+        if i < a.len() && a[i] != ',' { continue }
+        let .Some(v) = parse_bigint_bytes(a[start..i]) else { return .Fail }
+        if first {
+            acc = move v
+            first = false
+        } else {
+            acc = match w {
+                .AllSum => big_add(acc, v),
+                .AllAnd => big_bit_op(acc, v, 0),
+                .AllOr => big_bit_op(acc, v, 1),
+                _ => big_bit_op(acc, v, 2),
+            }
+        }
+        start = i + 1
+    }
+    encode_outcome(acc, mut out)
+}
+
+/// Runs `w` for [[word_call]].
+priv fn bignum_call(w: BignumCall, a: [u8], b: [u8], x: [i64; 4], mut out: Vec<u8>) -> Outcome {
+    match w {
+        .OfSigned => encode_outcome(big_from_wide(words(x[3], x[0])), mut out),
+        .OfVast => encode_outcome(big_from_uwide(vast_words(words(x[3], x[0])), false), mut out),
+        .OfReal => {
+            let .Some(v) = big_from_real(real(x[0])) else { return .Fail }
+            encode_outcome(v, mut out)
+        }
+        .OfText => {
+            let .Some(v) = parse_bigint_bytes(a) else { return .Fail }
+            encode_outcome(v, mut out)
+        }
+        .OfBlob => {
+            if !bignum_is_valid(a) { return .Fail }
+            out.push_bytes(a)
+            .Text
+        }
+        .ToText => {
+            push_bignum_text(a, mut out)
+            .Text
+        }
+        .ToHex | .ToBits => {
+            let v: BigInt = big_decode(a)
+            if v.neg { out.push('-') }
+            if v.limbs.len() == 0 { out.push('0') }
+            let (per, word): (u64, u32) = if w == .ToHex { (4, 15) } else { (1, 1) }
+            let led: bool = false
+            for i in 0..v.limbs.len() * 32 / per {
+                let at: u64 = v.limbs.len() * 32 - per * (i + 1)
+                let d: u32 = v.limbs[at / 32] >> (at % 32).to_u32() & word
+                led = led || d != 0
+                if led { out.push((if d < 10 { d + 48 } else { d + 55 }).to_u8()) }
+            }
+            .Text
+        }
+        .ToWhole => {
+            let .Some(v) = big_to_wide(big_decode(a)) else { return .Fail }
+            if !is_within(v, x[0]) { return .Fail }
+            if v.narrow() is .Some(n) { .Num(n) } else { .Big(v) }
+        }
+        .ToVast => {
+            let .Some(v) = big_to_uwide(big_decode(a)) else { return .Fail }
+            .Big(vast_from(v))
+        }
+        .ToDouble => {
+            let .Some(d) = big_to_f64(big_decode(a)) else { return .Fail }
+            .Num(unreal(d))
+        }
+        .ToSingle => {
+            let .Some(f) = big_to_f32(big_decode(a)) else { return .Fail }
+            .Num(unreal(f.to_f64()))
+        }
+        .Add => encode_outcome(big_add(big_decode(a), big_decode(b)), mut out),
+        .Sub => encode_outcome(big_sub(big_decode(a), big_decode(b)), mut out),
+        .Mul => {
+            let .Some(v) = big_mul(big_decode(a), big_decode(b)) else { return .Fail }
+            encode_outcome(v, mut out)
+        }
+        .Div | .Mod => {
+            let .Some((q, r)) = big_div_rem(big_decode(a), big_decode(b)) else { return .Fail }
+            encode_outcome(if w == .Div { move q } else { move r }, mut out)
+        }
+        .Neg => encode_outcome(big_neg(big_decode(a)), mut out),
+        .Abs => encode_outcome(big_abs(big_decode(a)), mut out),
+        .Sign => {
+            if bignum_is_zero(a) { .Num(0) } else if bignum_is_neg(a) { .Num(-1) } else { .Num(1) }
+        }
+        .BitAnd => encode_outcome(big_bit_op(big_decode(a), big_decode(b), 0), mut out),
+        .BitOr => encode_outcome(big_bit_op(big_decode(a), big_decode(b), 1), mut out),
+        .BitXor => encode_outcome(big_bit_op(big_decode(a), big_decode(b), 2), mut out),
+        .BitNot => encode_outcome(big_bit_not(big_decode(a)), mut out),
+        .ShiftLeft => {
+            let .Some(v) = big_shl(big_decode(a), x[0]) else { return .Fail }
+            encode_outcome(v, mut out)
+        }
+        .ShiftRight => {
+            let .Some(v) = big_shr(big_decode(a), x[0]) else { return .Fail }
+            encode_outcome(v, mut out)
+        }
+        .BitLength => .Num(big_bit_len(big_decode(a)).to_i64()),
+        .GetBit => {
+            let .Some(bit) = big_get_bit(big_decode(a), x[0]) else { return .Fail }
+            .Num(bit)
+        }
+        .SetBit => {
+            let .Some(v) = big_set_bit(big_decode(a), x[0], x[1]) else { return .Fail }
+            encode_outcome(v, mut out)
+        }
+        .AllSum | .AllAnd | .AllOr | .AllXor => bignum_all(w, a, mut out),
+    }
+}

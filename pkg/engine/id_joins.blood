@@ -1,5 +1,5 @@
-/// Joins on UUID columns as joins on numbers of 128 bits. The scan reads the 16 bytes as it reads a `DECIMAL(38, 0)`, so no string table is
-/// filled, united or looked up on either side.
+/// Joins on UUIDs and short texts as joins on numbers of 128 bits. The scan reads the 16 bytes of a UUID as it reads a `DECIMAL(38, 0)`, and
+/// makes as many of a text, so no string table is filled, united or looked up on either side.
 namespace engine
 
 /// How many values of the first byte the UUIDs of a file span, if they are random. Those that begin with the time they were made at
@@ -9,25 +9,98 @@ priv const SPREAD: u64 = 192
 /// A UUID as a number. What the first bit makes negative stays so, as only equal ones are looked for.
 priv const ID_NUMBER: exec.Type = .Decimal { precision: 38, scale: 0 }
 
-/// `reg` with numbers in place of UUIDs that nothing but one equality of two of its scans reads, if there are any.
-priv fn ids_as_numbers_joined(mut r: Runner, reg: Region, ks: Vec<Keys>) -> Option<Region> {
+/// With fewer rows than this on a side, its texts are listed or in a small filter, which spare the other scan more than numbers do.
+priv const LEAST_JOINED: f64 = 65536.0
+
+/// Texts of files that each span less than this part of the texts of all are left as they are: scans skip files and pages by them.
+priv const NEAR_TEXTS: f64 = 0.5
+
+/// `reg` with numbers in place of UUIDs that nothing but one equality of two of its scans reads, if there are any. With `texts` that goes for
+/// UUIDs stored as text and texts of up to 15 bytes after a common prefix too. Of these the bounds only suggest which a column has. A side fails with
+/// [[parquet.Error.NoWords]] for more than 32,768 others, and whoever runs it takes the join as it was.
+priv fn ids_as_numbers_joined(mut r: Runner, reg: Region, ks: Vec<Keys>, texts: bool) -> Option<Region> {
     if !r.opt.takes(.IdKeys) { return .None }
     let out: Option<Region> = .None
     for i in 0..reg.all.len() {
         let .Some((a, b)) = column_pair(reg.all[i]) else { continue }
-        if r.columns[a].typ != .Uuid || r.columns[b].typ != .Uuid || is_read_beside(reg, i, ks, [a, b]) { continue }
+        let typ: exec.Type = r.columns[a].typ
+        if typ != r.columns[b].typ || !(typ == .Uuid || typ == .Text && texts) || is_read_beside(reg, i, ks, [a, b]) { continue }
         let .Some(pa) = scan_of_ids(r, reg.parts, a) else { continue }
         let .Some(pb) = scan_of_ids(r, reg.parts, b) else { continue }
         if pa == pb { continue }
+        let how: Option<parquet.TextWords> = .None
+        if typ == .Text {
+            how = words_of_both(mut r, reg.parts[pa], a, reg.parts[pb], b)
+            if how is .None || estimate(mut r, reg.parts[pa]).0 < LEAST_JOINED || estimate(mut r, reg.parts[pb]).0 < LEAST_JOINED { continue }
+            r.ctx.take_odd_ids()
+        }
         let (x, y): (u64, u64) = (id_number(mut r, a), id_number(mut r, b))
+        if how is .Some(h) {
+            r.columns[x].words = .Some((h, y))
+            r.columns[y].words = .Some((h, x))
+        }
         let now: Region = out.take() ?? reg.clone()
         now.parts[pa] = with_id(now.parts[pa], a, x)
         now.parts[pb] = with_id(now.parts[pb], b, y)
         now.all[i] = exec.Ex { op: .Eq, typ: .Bool, args: [exec.Ex.col(x, ID_NUMBER), exec.Ex.col(y, ID_NUMBER)] }
-        r.trace.push("a join on UUIDs compares numbers")
+        r.trace.push(if how is .None { "a join on UUIDs compares numbers" } else { "a join on texts compares numbers" })
         out = .Some(move now)
     }
     out
+}
+
+/// Which numbers can stand for the texts of column `a` of scan `pa` and column `b` of scan `pb`, if both have so many that most aren't in
+/// dictionaries.
+priv fn words_of_both(mut r: Runner, pa: Plan, a: u64, pb: Plan, b: u64) -> Option<parquet.TextWords> {
+    let (.Some(x), .Some(y)) = (field_below(pa, a), field_below(pb, b)) else { return .None }
+    let ids: bool = kind_of_texts(mut r, x.0, x.1) == .Uuid && kind_of_texts(mut r, y.0, y.1) == .Uuid
+    for (table, at) in [x, y] {
+        let field: i32 = r.tables[table].table.fields[at].id
+        if r.stats[table].files.all(|f: tabular.Entry| -> bool { f.spelled.contains(field) }) { continue }
+        let found: tabular.Estimates = estimates_in(mut r.stats[table])
+        let many: f64 = texts_by_size(column_of_files(r.stats[table], r.tables[table].table.fields[at], mut found))
+        r.stats[table].known = move found
+        if many < (if ids { PLAIN_IDS } else { MANY_SHORT }) { return .None }
+    }
+    if ids { return .Some(.Id) }
+    let ends: Vec<Vec<u8>> = []
+    for (table, at) in [x, y] { if !add_ends(r.stats[table].files, r.tables[table].table.fields[at].id, mut ends) { return .None } }
+    // What the least and the greatest start with, all between them do.
+    let same: u64 = std.num.min(ends[0].len(), 16)
+    for e in ends {
+        let n: u64 = 0
+        while n < same && n < e.len() && e[n] == ends[0][n] { n += 1 }
+        same = n
+    }
+    if ends.any(|e: Vec<u8>| -> bool { e.len() - same > 15 }) { return .None }
+    .Some(.Short { after: parquet.Prefix.of(ends[0][0..same]) })
+}
+
+/// Adds the bounds of field `field` in `files` to `to`, unless one is missing or its texts are long. Of an Iceberg table a bound of 16
+/// characters may be the start of a longer text.
+priv fn add_ends(files: Vec<tabular.Entry>, field: i32, mut to: Vec<Vec<u8>>) -> bool {
+    for f in files {
+        if f.long.contains(field) { return false }
+        let some: bool = false
+        for b in f.bounds { if b.field_id == field { if b.lo is .Some(x) { if b.hi is .Some(y) {
+            if field > tabular.PLAIN_ID && (x.len() >= 16 || y.len() >= 16) { return false }
+            some = true
+            to.push(x.clone())
+            to.push(y.clone())
+        } } } }
+        if !some { return false }
+    }
+    to.len() > 0
+}
+
+/// Before the last pipeline of `w` is planned: the scan it reads needn't give the texts a number that the finished side doesn't have.
+priv fn note_few_words(mut r: Runner, w: Work) {
+    for i in w.inputs {
+        if i.gone || i.table is .Some(_) { continue }
+        for id in i.ids { if r.columns[id].words is .Some((_, other)) {
+            r.columns[id].few_words = !w.inputs.any(|k: Input| -> bool { !k.gone && k.table is .None && k.ids.contains(other) })
+        } }
+    }
 }
 
 /// Whether anything but condition `i` of `reg` reads one of `ids`, within it or above.
@@ -46,9 +119,9 @@ priv fn scan_of_ids(r: Runner, parts: Vec<Plan>, id: u64) -> Option<u64> {
         if fields[at] == PLACE || filter.any(|e: exec.Ex| -> bool { e.column_list().contains(id) }) || extra.any(|x: (u64, u64)| -> bool { x.0 == id }) { return .None }
         let f: view tabular.Field = r.tables[table].table.fields[fields[at]]
         let s: view TableStats = r.stats[table]
-        // The keys of equality deletes are compared as texts.
-        if f.typ != .Uuid || s.deletes || s.partly || s.unread.len() > 0 || s.rows < LEAST_IDS || r.columns[id].paths.len() + r.columns[id].tally.len() > 0 { return .None }
-        return if s.files.len() > 0 && s.files.all(|e: tabular.Entry| -> bool { e.format == "parquet" }) && !are_near(s.files, f.id) { .Some(p) } else { .None }
+        // The keys of equality deletes are compared as texts, and so is what metadata has a file's only value from.
+        if !(f.typ is .Uuid | .Text) || f.initial != .Null || s.deletes || s.partly || s.unread.len() > 0 || s.rows < LEAST_IDS || r.columns[id].paths.len() + r.columns[id].tally.len() > 0 { return .None }
+        return if s.files.len() > 0 && s.files.all(|e: tabular.Entry| -> bool { e.format == "parquet" && !tabular.is_partition(r.tables[table].table, e, f) }) && !(if f.typ == .Text { are_texts_near(s.files, f.id) } else { are_near(s.files, f.id) }) { .Some(p) } else { .None }
     }
     .None
 }
@@ -63,7 +136,23 @@ priv fn are_near(files: Vec<tabular.Entry>, field: i32) -> bool {
     false
 }
 
-/// A column for the numbers of UUID column `id`, with what is known of it but its bounds.
+/// Whether the files' texts in field `field` lie apart: each file spans a small part of what all of them do.
+priv fn are_texts_near(files: Vec<tabular.Entry>, field: i32) -> bool {
+    let (lo, hi): (Option<Vec<u8>>, Option<Vec<u8>>) = (.None, .None)
+    for e in files { for b in e.bounds { if b.field_id == field {
+        if b.lo is .Some(x) { if lo is .None || lo is .Some(l) && std.slice.cmp(x, l) == .Less { lo = .Some(x.clone()) } }
+        if b.hi is .Some(x) { if hi is .None || hi is .Some(h) && std.slice.cmp(x, h) == .Greater { hi = .Some(x.clone()) } }
+    } } }
+    let (.Some(from), .Some(to)) = (lo, hi) else { return false }
+    let (spans, n): (f64, f64) = (0.0, 0.0)
+    for e in files { for b in e.bounds { if b.field_id == field { if b.lo is .Some(x) { if b.hi is .Some(y) {
+        spans += part_between(from, to, x, y)
+        n += 1.0
+    } } } } }
+    n > 0.0 && spans / n < NEAR_TEXTS
+}
+
+/// A column for the numbers of column `id`, with what is known of it but its bounds.
 priv fn id_number(mut r: Runner, id: u64) -> u64 {
     let out: u64 = new_id(mut r, ID_NUMBER)
     r.columns[out].name = r.columns[id].name.clone()
