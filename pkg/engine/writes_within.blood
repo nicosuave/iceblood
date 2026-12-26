@@ -1,0 +1,204 @@
+/// Statements that write inside WITH, as in `WITH moved AS (DELETE FROM a RETURNING *) INSERT INTO b FROM moved`.
+///
+/// As in DuckDB they run in the order of the WITH clause, each of them once, whether something reads it or not, and what comes later sees
+/// what they changed. PostgreSQL runs all parts on one snapshot instead. Together they are one transaction. The rows of a
+/// RETURNING go into a temporary table, which the rest of the statement reads in the place of the WITH query, so that they needn't fit in
+/// memory. So do those of a plain query that stands before a change and is read after it.
+namespace engine
+
+/// The name of those tables in the session's list, which nobody can write. Queries read them by their places.
+priv const STEP_TABLE: str = "\0with"
+
+/// Carries out `steps`, and then `of`, which reads their answers.
+priv fn run_steps(j: Job, steps: Vec<sql.Step>, of: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if steps.all(|s: sql.Step| -> bool { s.of is .Copy { .. } }) && of is .Query { .. } | .Copy { .. } { return take_steps(j, steps, of, mut lake, pool)? }
+    let own: bool = lake.turn is .None
+    if own { lake.begin(false)? }
+    let done: Result<Answer, Error> = try take_steps(j, steps, of, mut lake, pool)
+    let cleared: Result<(), Error> = try drop_step_tables(mut lake, pool)
+    match move done {
+        .Ok(a) => {
+            if cleared is .Err(e) { a.close(); fail e.clone() }
+            if own { lake.end(true, pool) catch { e => { a.close(); fail e } } }
+            a
+        }
+        .Err(e) => {
+            // The first mistake is the one to tell of.
+            if own { lake.end(false, pool) catch { _ => fail e } }
+            fail e
+        }
+    }
+}
+
+priv fn take_steps(j: Job, steps: Vec<sql.Step>, of: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let with: Vec<sql.Cte> = with_of(of)
+    // What the queries of the WITH clause are read from, where that isn't themselves.
+    let rows: Vec<Option<sql.Query>> = [.None for _ in with]
+    for i in 0..steps.len() {
+        let s: view sql.Step = steps[i]
+        if !(s.of is .Copy { .. }) {
+            for k in 0..s.place - 1 {
+                if rows[k] is .Some(_) || !is_read_later(with, k, steps[i + 1..].to_vec(), of) { continue }
+                let q: sql.Query = sql.select_from([sql.SelectItem { expr: sql.every_column(), alias: "", text: "*" }], [sql.TableRef.Table { path: [with[k].name.clone()], alias: "", columns: [], at: 0 }], [])
+                q.with = [sql.Cte { columns: [], ..c.clone() } for c in with[0..k + 1]]
+                let a: Answer = run_query(j, query_reading(q, rows), mut lake, pool)?
+                rows[k] = .Some(keep_rows(j, move a, mut lake, pool)?)
+            }
+        }
+        let now: sql.Statement = reading_in(s.of, rows)
+        lake.check_turn(now, pool)?
+        rows[s.place - 1] = .Some(match now {
+            .Copy { copy } => {
+                let (text, _, _) = copy_files(j, copy, mut lake, pool)?
+                answer_query(text)?
+            }
+            .Change { returning, .. } if returning.len() > 0 => {
+                let a: Answer = run_spelled(j, now, mut lake, pool)?
+                keep_rows(j, move a, mut lake, pool)?
+            }
+            _ => {
+                let a: Answer = run_spelled(j, now, mut lake, pool)?
+                let n: str = a.show(0, 0)
+                a.close()
+                answer_query("SELECT CAST($n AS BIGINT) AS \"Count\"")?
+            }
+        })
+    }
+    let last: sql.Statement = reading_in(of, rows)
+    lake.check_turn(last, pool)?
+    run_spelled(j, last, mut lake, pool)?
+}
+
+/// Whether query `k` of `with` is read once the change before `steps` is made.
+priv fn is_read_later(with: Vec<sql.Cte>, k: u64, steps: Vec<sql.Step>, of: sql.Statement) -> bool {
+    if names_in(with[k].query[0]).paths.len() == 0 { return false }
+    for s in steps { if reads_query(s.of, k + 1) { return true } }
+    reads_query(of, k + 1)
+}
+
+/// Whether `s` reads the query at `place` of its WITH clause, directly or through others. What nobody reads isn't even bound, see [[read_with]].
+priv fn reads_query(s: sql.Statement, place: u64) -> bool {
+    let q: sql.Query = match s {
+        .Query { query } => query.clone(),
+        .Copy { copy } => copy.query.clone(),
+        .CreateTable { make } if make.query.len() > 0 => make.query[0].clone(),
+        .Change { with, of, .. } => match of {
+            .Insert { query, .. } => if query.len() > 0 { sql.Query { with: joined_with(with, query[0].with), ..query[0].clone() } } else { return false },
+            .Delete { using, filter, .. } => sql.Query { with: with.clone(), ..sql.select_from([], using.clone(), filter.clone()) },
+            .Update { sets, from, filter, .. } => sql.Query { with: with.clone(), ..sql.select_from(set_values(sets), from.clone(), filter.clone()) },
+            _ => return true,
+        },
+        _ => return false,
+    }
+    read_with(q).any(|c: sql.Cte| -> bool { c.place == place })
+}
+
+priv fn set_values(sets: Vec<sql.Assign>) -> Vec<sql.SelectItem> {
+    let out: Vec<sql.SelectItem> = []
+    for a in sets { for x in a.value { out.push(sql.SelectItem { expr: x.clone(), alias: "", text: "" }) } }
+    out
+}
+
+priv fn joined_with(a: Vec<sql.Cte>, b: Vec<sql.Cte>) -> Vec<sql.Cte> {
+    let out: Vec<sql.Cte> = a.clone()
+    out.append_cloned(b)
+    out
+}
+
+/// The WITH clause that `s` begins with.
+priv fn with_of(s: sql.Statement) -> Vec<sql.Cte> {
+    match s {
+        .Query { query } => query.with.clone(),
+        .Copy { copy } => copy.query.with.clone(),
+        .Change { with, .. } => with.clone(),
+        .CreateTable { make } if make.query.len() > 0 => make.query[0].with.clone(),
+        _ => [],
+    }
+}
+
+priv fn reading_with(with: Vec<sql.Cte>, rows: Vec<Option<sql.Query>>) -> Vec<sql.Cte> {
+    let out: Vec<sql.Cte> = with.clone()
+    for c in mut out { if c.place > 0 && rows[c.place - 1] is .Some(q) { c.query = [q.clone()] } }
+    out
+}
+
+priv fn query_reading(q: sql.Query, rows: Vec<Option<sql.Query>>) -> sql.Query { sql.Query { with: reading_with(q.with, rows), ..q.clone() } }
+
+/// `s`, whose WITH reads `rows` where there are some.
+priv fn reading_in(s: sql.Statement, rows: Vec<Option<sql.Query>>) -> sql.Statement {
+    match s {
+        .Query { query } => .Query { query: query_reading(query, rows) },
+        .Copy { copy } => .Copy { copy: sql.CopyTo { query: query_reading(copy.query, rows), ..copy.clone() } },
+        .Change { with, returning, of } => .Change { with: reading_with(with, rows), returning: returning.clone(), of: of.clone() },
+        .CreateTable { make } if make.query.len() > 0 => .CreateTable { make: sql.CreateTable { query: [query_reading(make.query[0], rows)], ..make.clone() } },
+        _ => s.clone(),
+    }
+}
+
+/// Moves the rows of `a` to a temporary table, and gives the query that reads them.
+priv fn keep_rows(j: Job, move a: Answer, mut lake: Lake, pool: objstore.Pool) -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let own: Answer = move a
+    let done: Result<sql.Query, Error> = try store_answer(j, mut own, mut lake, pool)
+    own.close()
+    match move done { .Ok(q) => move q, .Err(e) => { fail e } }
+}
+
+priv fn store_answer(j: Job, mut a: Answer, mut lake: Lake, pool: objstore.Pool) -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    put_in_order(mut a)?
+    a.runner.ctx.hold(a.table)
+    let names: Vec<str> = a.names.clone()
+    let t: TableInfo = lent_table(a.face(), false, a.rows(), a.runner.ctx.shapes)
+    let q: sql.Query = answer_query("SELECT ${std.text.join(["c$i" for i in 0..names.len()], ", ")} FROM $LENT_NAME")?
+    let plain: Statement = bind(q, [t.clone()], [], [], lake.now(), chance()) catch { e => fail located("", e) }
+    let place: str = lake.temp_place("with", j.limits.dir)?
+    lake.kept.tables.push((STEP_TABLE.clone(), place.clone()))
+    let c: sql.CreateTable = uncompressed(sql.CreateTable { name: [place.clone()], replace: false, absent: false, columns: [], names: [], parts: [], options: [], query: [] })
+    let new: ledger.NewTable = new_table(j, c, columns_for(plain, Map.new(), [], false)?, mut lake, pool)?
+    let o: ledger.Open = coming_table(new, true, mut lake, pool)?
+    let f: Filling = filling(o, [], false, lake)?
+    let fields: Vec<tabular.Field> = f.fields.clone()
+    if a.rows() == 0 { commit_none(mut o, mut lake, pool)? } else {
+        let s: Statement = bind_into(q, [t.clone()], [], f, Returned { items: [], table: "" }, lake.now(), chance(), []) catch { e => fail located("", e) }
+        a.run_lent(Statement { by_number: .Some([]), ..optimize(s) }, t, "", pool, j.limits.scan) catch { e => fail stopped_or(e, pool) }
+        let added: Vec<iceberg.FileRecord> = write_rows(a, Picked {}, fields, o, pool, j.limits.scan.workers)?
+        commit_rows(j, mut o, move added, [], mut lake, pool)?
+    }
+    // The names of its columns are only names here. A table can't have one twice.
+    let items: Vec<sql.SelectItem> = [sql.SelectItem { expr: .Column { path: ["c$i"], at: 0 }, alias: names[i].clone(), text: names[i].clone() } for i in 0..names.len()]
+    sql.select_from(move items, [sql.TableRef.Table { path: [move place], alias: "", columns: [], at: 0 }], [])
+}
+
+/// Whether `name` is the place of such a table. A server's clients can't name places, but its own statements read these.
+fn Lake.is_step_table(l: Lake, name: Vec<str>) -> bool { name.len() == 1 && l.kept.tables.any(|t: (str, str)| -> bool { t.0 == STEP_TABLE && t.1 == name[0] }) }
+
+/// Removes the tables that [[keep_rows]] made. The open transaction forgets them, too.
+priv fn drop_step_tables(mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let places: Vec<str> = [place.clone() for (name, place) in lake.kept.tables if name == STEP_TABLE]
+    if places.len() == 0 { return }
+    lake.kept.tables = [x.clone() for x in lake.kept.tables if !places.contains(x.1)]
+    if std.mem.replace<Option<Turn>>(mut lake.turn, .None) is .Some(t) {
+        lake.turn = .Some(Turn { changed: [x.clone() for x in t.changed if !places.contains(x.0)], seen: [x.clone() for x in t.seen if !places.contains(x.0)], ..t })
+    }
+    for p in places { remove_dir(p, pool)? }
+    // Nobody closes the session of a server's client.
+    if !lake.follows { lake.close() }
+}
+
+/// `of` with queries without rows in the place of `steps`, which has the same columns.
+priv fn without_steps(steps: Vec<sql.Step>, of: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> sql.Statement needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let rows: Vec<Option<sql.Query>> = [.None for _ in with_of(of)]
+    for s in steps {
+        rows[s.place - 1] = .Some(match reading_in(s.of, rows) {
+            .Copy { copy } => answer_query(no_copy_answer(copy_plan(copy, text)?))?,
+            .Change { with, returning, of: change } if returning.len() > 0 => {
+                let j = Job { text: text.clone(), known: known.clone(), limits: Limits {}, with: with.clone(), returning: returning.clone() }
+                let (p, first): (Prepared, u64) = prepare_change(j, change, mut lake, pool)?
+                let all: Vec<str> = []
+                for i in first..p.statement.names.len() { all.push("CAST(NULL AS ${if p.statement.kinds[i] == .Null { "INTEGER" } else { p.statement.said[i] }}) AS ${sql_name(p.statement.names[i])}") }
+                answer_query("SELECT ${std.text.join(all, ", ")}")?
+            }
+            _ => answer_query("SELECT CAST(NULL AS BIGINT) AS \"Count\"")?,
+        })
+    }
+    reading_in(of, rows)
+}
