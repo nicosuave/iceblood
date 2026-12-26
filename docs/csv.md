@@ -28,7 +28,7 @@ Detection follows DuckDB's sniffer on a sample from the start of the file:
 
 | Option | Description |
 |---|---|
-| `delim` (`sep`), `quote`, `escape`, `comment`, `new_line` | Dialect characters. `delim` may have up to 4 bytes |
+| `delim` (`sep`), `quote`, `escape`, `comment`, `new_line` | Dialect characters. `delim` may have up to 4 bytes. For `delim`, `quote` and `escape`, `''` or `NULL` means none, and none is detected |
 | `header`, `skip` | Whether the first row holds column names, and lines to skip before it |
 | `columns` | Explicit column name-to-type map for the whole file. Types can be those of `CREATE TYPE`, as in `types` |
 | `names`, `types` (`dtypes`, `column_types`) | Column names, and types by position or by name |
@@ -76,7 +76,7 @@ COPY sales.orders TO 'gs://bucket/orders' (FORMAT json, PARTITION_BY (year), OVE
 COPY sales.orders FROM 'orders.csv' (HEADER);
 ```
 
-The format comes from the `format` option or the file name: `.json`, `.jsonl`, and `.ndjson` are JSON, `.parquet` is Parquet, and everything else is CSV. A trailing `.gz` or `.zst` compresses the file. `FORMAT blob` writes the bytes of a single `BLOB` column, one value after the other. The file name can be an expression in parentheses over literals and session variables: `COPY t TO (getvariable('dir') || '/t.csv')`. Options can also be written without parentheses, as in Postgres: `COPY t FROM 'x.csv' CSV HEADER DELIMITER '|' NULL AS 'NA'`.
+The format comes from the `format` option or the file name: `.json`, `.jsonl`, and `.ndjson` are JSON, `.geojson` and `.geojsonl` are [GeoJSON](json.md#geojson), `.parquet` is Parquet, and everything else is CSV. A trailing `.gz` or `.zst` compresses the file. `FORMAT blob` writes the bytes of a single `BLOB` column, one value after the other. The file name can be an expression in parentheses over literals and session variables: `COPY t TO (getvariable('dir') || '/t.csv')`. Options can also be written without parentheses, as in Postgres: `COPY t FROM 'x.csv' CSV HEADER DELIMITER '|' NULL AS 'NA'`.
 
 | Option | Format | Description |
 |---|---|---|
@@ -85,7 +85,8 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 | `nullstr` (`null`) | CSV | Text for `NULL` (default: empty) |
 | `force_quote` | CSV | Columns that are always quoted, or `*` |
 | `new_line`, `prefix`, `suffix` | CSV | Line ending, and text before and after the rows |
-| `array` | JSON | Write one JSON array instead of one object per line |
+| `array` | JSON | Write one JSON array instead of one object per line. With `geojson`, a `FeatureCollection` |
+| `geometry_column`, `id_column`, `bbox` | GeoJSON | See [GeoJSON](json.md#geojson) |
 | `dateformat`, `timestampformat` | Both | `strftime` format strings |
 | `compression` | Both | `auto` (by file name), `none`, `gzip`, or `zstd` |
 | `partition_by`, `order_by`, `file_size_bytes`, `per_thread_output`, `overwrite`, `append`, `filename_pattern`, `return_files`, … | Both | Same semantics as [Parquet](parquet.md#copy--to-options) |
