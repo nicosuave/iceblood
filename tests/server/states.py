@@ -227,6 +227,17 @@ def killer(me, rnd):
             tally['engines killed'] += 1
 
 
+# How far the clock of files was ahead of `clock`, and when: a new machine's is still being set.
+drift = []
+
+
+def watch():
+    while True:
+        drift.append((time.time(), time.time() - clock()))
+        time.sleep(.02)
+
+
+if FOLDER: threading.Thread(target=watch, daemon=True).start()
 tmp = tempfile.TemporaryDirectory(prefix='states-', delete=not os.environ.get('KEEP'))
 env = {k: v for k, v in os.environ.items() if not k.startswith('ICEBERG_')} | {'ICEBERG_CATALOG_URI': f'http://127.0.0.1:{CATALOG}', 'TOLD': tmp.name + '/told', 'KEPT': tmp.name + '/kept'}
 log = open(tmp.name + '/catalog.log', 'w')
@@ -298,15 +309,18 @@ class State:
 
 
 def told_by_files():
-    """What the catalog would have told. The kernel's times of files are up to 10 ms behind."""
-    ahead = time.time() - clock()
-    for f in pathlib.Path(tmp.name, 'lake').glob('*/metadata/v*.metadata.json'):
-        at = f.stat().st_ctime - ahead
-        yield str(f), at - .001, at + .011, f.parent.parent.name, str(f)
+    """What the catalog would have told. A metadata file is written, linked to its name and then unlinked from the first one: it appears between its two
+    times, and before a later version does. The kernel's times of files are up to 10 ms behind."""
+    for d in pathlib.Path(tmp.name, 'lake').glob('*/metadata'):
+        latest = float('inf')
+        for f in sorted(d.glob('v*.metadata.json'), key=lambda f: -int(f.name[1:].split('.')[0])):
+            at = f.stat(); latest = min(latest, at.st_ctime)
+            ahead = [a for t, a in drift if abs(t - latest) < 1] or [a for _, a in drift]
+            yield str(f), min(at.st_mtime, latest) - max(ahead) - .001, latest - min(ahead) + .011, d.parent.name, str(f)
 
 
 states, places = [], {'a': None, 'b': None, 'w': None}
-for request, first, sure, table, place in sorted(told_by_files(), key=lambda x: (x[1], len(x[0]), x[0])) if FOLDER else map(json.loads, open(tmp.name + '/told')):
+for request, first, sure, table, place in sorted(told_by_files(), key=lambda x: (x[2], len(x[0]), x[0])) if FOLDER else map(json.loads, open(tmp.name + '/told')):
     places[table.split('.')[-1]] = place
     if states and states[-1].request == request: states[-1] = State(states[-1].first, sure, places, states[-1].changed | {table[-1]})
     else: states.append(State(first, sure, places, {table[-1]}))
@@ -362,7 +376,7 @@ def fits(said, right):
     return right is None
 
 
-def shown(said): return f"{said.text}\n      answer {said.error or (said.names, said.rows if len(said.rows) < 12 else f'{len(said.rows)} rows')}, {said.end - said.start:.3f} s from {said.start - states[0].first:.3f}"
+def shown(said): return f"{said.text}\n      answer {said.error or (said.names, said.rows if len(said.rows or []) < 12 else f'{len(said.rows)} rows')}, {said.end - said.start:.3f} s from {said.start - states[0].first:.3f}"
 
 
 def expired(said):
@@ -371,7 +385,8 @@ def expired(said):
     return any(w[0].text.startswith('call system.expire') and w[0].start <= said.end and said.start <= w[0].end for w in writes if w)
 
 
-def told(how): return how if how == 'rolled back' else 'ok' if how == 'ok' else 'unknown' if how == 'unknown' else how if how[:2] in ('40', '57', '42') else 'failed'
+# 25P02: the engine that had the transaction was killed.
+def told(how): return how if how == 'rolled back' else 'ok' if how == 'ok' else 'unknown' if how == 'unknown' else how if how[:2] in ('40', '57', '42') or how == '25P02' else 'failed'
 
 
 def run(text, tables):
@@ -470,14 +485,19 @@ def without(t):
     return False
 
 
+misfit = {}
+
+
 def views(turn):
     """Whether the answers within a transaction come from one moment of each table, with its own changes."""
+    misfit.clear()
     read = ' '.join(x.text for x in turn)
     touched = {t: next((x.end for x in turn if '{' + t + '}' in x.text), turn.end) for t in 'ab'}
     for a in moments('a', turn.start, touched['a']) if '{a}' in read or '{w}' in read else [None]:
         for b in moments('b', turn.start, touched['b']) if '{b}' in read or '{w}' in read else [None]:
             work = copies({'a': a, 'b': b})
             for x in turn:
+                misfit[a, b] = x.text
                 if expired(x): continue
                 if x.text.startswith('select'):
                     # A transaction doesn't keep the text of a view.
@@ -485,11 +505,17 @@ def views(turn):
                     texts = [y.replace('{a}', 'now_a').replace('{b}', 'now_b') for y in texts]
                     for y in texts: answers.pop(y, None)
                     if (x.how == 'ok' or x.how.startswith('42')) and not any(fits(x, answer(y, {})) for y in texts): break
-                elif x.how == 'ok' and not same(x, run(x.text, work)): break
+                # A change goes to the columns that the table has by now, so one that another client added meanwhile is there for it.
+                elif x.how == 'ok' and not same(x, next((r for y in spellings(x) for r in [run(y, work)] if r is not None), None)): break
                 # A table that the transaction has read may be gone or have other columns by now, and then it can't change it any more.
                 elif x.how.startswith('42') and all(run(x.text, copies(m)) is not None for m in pairs(x.text, turn.start, x.end)): break
             else: return True
     return False
+
+
+def around(said):
+    """The states before and after a statement, to tell a wrong answer from a wrong clock."""
+    return ', '.join(f"{s.first - states[0].first:.3f} {({t: (n, len(contents[n][1])) for t, n in s.tables.items() if n in contents})}" for s in states if said.start - .1 < s.first < said.end + .1)
 
 
 for t in turns:
@@ -502,12 +528,12 @@ for t in turns:
     if t.how == 'ok' and not t.made and changes and not t[0].text.startswith('call ') and single and not without(t): wrong(f'succeeded, but there is no commit: {what}')
     if single and t.how.startswith('42') and not t[0].text.startswith('call ') and not without(t): wrong(f'refused without a reason: {what}')
     if told(t.how) == 'failed' and not any(map(expired, t)): wrong(f'failed: {what}')
-    if len(t) > 1 and not views(t): wrong(f'answers in a transaction from no moment: {what}')
+    if len(t) > 1 and not views(t): wrong(f'answers in a transaction from no moment: {what}\n      first misfits {misfit}\n      states {around(t)}')
 for r in reads:
     tally['queries ' + told(r.how)] += 1
     if r.how in ('unknown', '57014') or expired(r): continue
     if not r.how.startswith('42') and r.how != 'ok': wrong(f'{shown(r)}')
     elif not any(fits(r, answer(r.text, p)) for p in pairs(r.text, r.start, r.end)):
-        wrong(f"{shown(r)}\n      right {[(p, x if x is None or len(x[1]) < 12 else f'{len(x[1])} rows') for p in pairs(r.text, r.start, r.end) for x in [answer(r.text, p)]]}")
+        wrong(f"{shown(r)}\n      right {[(p, x if x is None or len(x[1]) < 12 else f'{len(x[1])} rows') for p in pairs(r.text, r.start, r.end) for x in [answer(r.text, p)]]}\n      states {around(r)}")
 print(f'seed {SEED}: {len(states)} commits, ' + ', '.join(f'{k} {n}' for k, n in sorted(tally.items())) + f', {len(bad)} wrong')
 sys.exit(bool(bad))
