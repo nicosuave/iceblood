@@ -8,6 +8,7 @@ one(){ s=$SECONDS; o=$ICEBLOOD_TESTS/$(basename $1).$3.out; if python3 $1 "$B" $
 echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] || { grep -E '^(BAD|FAIL)' "$o" | head -10 | cut -c1-600; echo ...; tail -20 "$o" | cut -c1-600; false; }; }
 export -f one
 xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
+rewrites/rewrites.py
 remote/trips.py
 server/descriptor_table.py
 server/crashed.py
