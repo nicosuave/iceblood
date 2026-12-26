@@ -167,6 +167,7 @@ functions/type_pairs.py 10
 functions/nested_calls.py 1 1000
 functions/remap_struct.py 1 300
 functions/nested_text.py 1 300
+functions/geometry_nan.py 1 100
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
