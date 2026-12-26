@@ -4,10 +4,10 @@ import argparse, collections, concurrent.futures, os, pathlib, re, resource, sub
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 TARGETS = ['parquet', 'table_parquet', 'table_orc', 'table_avro', 'position_deletes', 'equality_deletes', 'vector', 'list_of_manifests', 'one_manifest', 'table_metadata',
-           'sql_text', 'sql_run', 'csv', 'json', 'arrow', 'http', 'answers', 'copies', 'commits', 'adbc']
+           'sql_text', 'sql_run', 'accents_text', 'accents_run', 'csv', 'json', 'arrow', 'http', 'answers', 'catalog', 'changes', 'copies', 'commits', 'adbc']
 # These are in packages of their own, without the engine.
 CODECS = ['snappy', 'lz4', 'zstd']
-PROTOCOL = ['mcp', 'edits', 'tokens']
+PROTOCOL = ['mcp', 'edits', 'notebook', 'tokens']
 # An input of a few kilobytes needs none of these.
 LIMITS = ['-timeout=10', '-rss_limit_mb=2500', '-malloc_limit_mb=1500']
 

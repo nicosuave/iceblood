@@ -61,13 +61,15 @@ def updates(changes):
 rows = 0
 for version, mode, partition in [(2, "copy-on-write", ""), (2, "merge-on-read", "partitioned by (bucket(3, a))"), (3, "merge-on-read", ""), (3, "copy-on-write", "partitioned by (a)")]:
     t = f"t{rows}"
-    ice(f"create table {t} (a int, b text) {partition} with ('format-version' = {version}, 'write.delete.mode' = '{mode}', 'write.update.mode' = '{mode}', 'write.merge.mode' = '{mode}')")
+    # A changelog tells texts apart by their bytes, whatever the collation.
+    collated = " collate nocase" if R.random() < 0.5 else ""
+    ice(f"create table {t} (a int, b text{collated}) {partition} with ('format-version' = {version}, 'write.delete.mode' = '{mode}', 'write.update.mode' = '{mode}', 'write.merge.mode' = '{mode}')")
     # The snapshots that change rows, and the rows of each.
     states, wide = [("", Counter())], False
     for step in range(STEPS):
         k, n = R.random(), R.randint(0, 30)
         if k < 0.4:
-            q = f"insert into {t} (a, b) values " + ", ".join(f"({R.choice([R.randint(0, 30), 'null'])}, '{R.choice('xyz')}')" for _ in range(R.randint(1, 6)))
+            q = f"insert into {t} (a, b) values " + ", ".join(f"({R.choice([R.randint(0, 30), 'null'])}, '{R.choice('xXyz')}')" for _ in range(R.randint(1, 6)))
         elif k < 0.55:
             q = f"delete from {t} where a % 7 = {n % 7}"
         elif k < 0.75:
