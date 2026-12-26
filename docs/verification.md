@@ -5,33 +5,41 @@ Property, differential and model tests built on Blood's [`pkg/verify`](https://g
 ## Setup
 
 - **Dependency:** `cd pkg/NAME && blood pkg add verify --test` adds `verify` to the package's `test_deps`. `package.lock` pins its commit. It is not linked into any binary, but Blood verifies the lock on every build, so a new clone needs `blood pkg fetch` first.
-- **File names:** models are in `*_model_tests.blood`, property and differential tests in `*_props_tests.blood`, reference implementations in `naive_tests.blood`.
-- **Seeds:** every property has a fixed seed, so CI failures reproduce locally. Change `seed` or raise `trials` to search further.
+- **File names:** models are in `*_model_tests.blood`. Properties live beside unit tests or in `*_props_tests.blood`. The scalar reference decoders are in `naive_tests.blood`.
+- **Seeds:** CI runs fixed campaigns. Increase `trials` or change the seed to search further. A manual Compare run includes an additional sweep of object read plans. Reproduce the range with `blood test pkg/objstore -k "every wanted byte" --seeds 8:100` and reproduce a failure with `--seed S`. A root that takes a tape can also use `--fuzz 100` and `--replay TOKEN` in the VM.
+- **Replay:** `verify.property` shrinks a false result and `verify.compare` shrinks a mismatch. Copy the reported `bt1_` token into `replay: "TOKEN"` in that property's options to run just that input. For a regression, remove `replay` and add `regress: ["TOKEN"]` to run it before the generated cases. See [the histogram cutoff](../pkg/exec/cutoff_tests.blood) for a tape built from explicit choices. A change to the generator can invalidate a tape. Keep an explicit example when the data is easier to read than its choices.
+- **Witnesses:** draw each choice from the tape and start mutable state inside each trial. When testing reuse, draw the whole sequence in one trial. Return false on mismatches and use `t.show("name", value)` to include values in the final replay. A trap ends the test before the property can shrink it.
 - **Seeded bugs:** `verify.breaks` runs the generator of a property against an implementation with a known bug and fails if the bug goes undetected.
 
-## Decoders and deletes
+## Property and differential tests
 
-Each implementation is compared with a reference written from the format specification that decodes one value, bit or byte at a time. Inputs include streams no writer of ours produces and corrupted ones, which both sides must reject.
+Cases count fresh trials. Reference decoders read one value, bit or byte at a time. Round trips check our own encoders, and corrupt inputs with a known defect must return the expected error. An arbitrary byte change may still give a legal page, so those cursor tests only require that reading it finishes without a trap.
 
 | Code | Properties | Cases | Seeded bugs |
 |---|---|---|---|
 | Parquet RLE / bit-packed hybrid, definition levels (`pkg/parquet`) | Full decode, batched decode, skip and positional decode equal the reference at bit widths 0 to 32; varints of 1 to 11 bytes | 18,000 | Truncated run header, truncated run value, 32-bit load window, dropped partial group, unchecked maximum level |
 | Dictionary predicates and aggregates (`pkg/parquet`) | Equality, set membership, code marking and 128-bit sums equal row-at-a-time evaluation | 17,000 | Unchecked dictionary bound |
 | `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` (`pkg/parquet`) | Values and end offset equal the reference | 5,500 | Missing 32-bit wraparound |
+| ALP pages (`pkg/parquet`) | Floating-point bytes and exceptions agree with the bit-by-bit decoder | 2,000 | |
+| Text filters (`pkg/parquet`) | Prefix comparisons, multiple ranges and clipped endpoints agree with comparisons of complete strings | 8,000 | |
 | SIMD range filter and null spreading (`pkg/parquet`) | SIMD and scalar paths equal the reference | 4,000 | |
 | Snappy, LZ4 raw blocks (`pkg/parquet`, `pkg/lz4`) | SIMD and scalar decoders equal the reference on arbitrary token streams; LZ4 compression round-trips | 18,500 | Overlapping match copied in one load, truncated offset, truncated length, match before the start of the block, unchecked output size, missing final literals |
-| Zstandard frames (`pkg/zstd`) | Frames of `std` round-trip; on frames of `std` and libzstd, damaged, cut short, concatenated or given too little room, the decoder returns the bytes of `std.compress.zstd` or refuses with it, and writes nothing outside its output | 9,500 | |
+| Zstandard frames (`pkg/zstd`) | Round trips and sequences of concatenated, damaged and intact frames in shared scratch space agree with `std.compress.zstd`. Another 7,515 checks use five libzstd frames and their variants | 800 | |
 | Zstd, Gzip, LZ4 pages (`pkg/parquet`) | Round trip; a page whose size differs from its header is rejected | 800 | |
-| Column cursors (`pkg/parquet`) | Any sequence of read, selective read, range filter, dictionary filter and skip over chunks of mixed encodings, codecs, page versions and null patterns equals the input rows; corrupted chunks never trap; an offset index that contradicts the pages is rejected | 6,000 | Nulls read as values, skips that count values instead of rows, exclusive upper bound, filter that restores rows |
+| Column cursors (`pkg/parquet`) | Any sequence of read, selective read, range filter, dictionary filter and skip over chunks of mixed encodings, codecs, page versions and null patterns equals the input rows. Arbitrary changes must never trap. Wrong row counts and out-of-file spans must give `InvalidPage` and `Truncated` respectively | 6,100 | Nulls read as values, skips that count values instead of rows, exclusive upper bound, filter that restores rows |
+| String cursors (`pkg/parquet`) | Plain and delta-encoded strings agree with a list model. Arbitrary changes must never trap. Invalid lengths must give `Truncated` | 2,600 | |
 | Size limits (`pkg/parquet`) | No valid file within the [documented maximums](parquet.md) is refused: pages at the maximum compression ratio of each codec, pages past 64 MiB and 16,777,216 values, dictionaries of 9 million values, a row group of 2³¹ − 1 rows, footers past 128 MiB, 65,536 columns and 65,536 metadata keys | 500 | |
 | Roaring bitmaps (`pkg/bitmap`) | Construction, set algebra, range updates, rank, select and serialization equal a sorted list; decoding equals a reader written from [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec); unsorted arrays are rejected and adjacent runs merged at any position | 6,260 | Containers cut at 4,096 values, lost last container, rejected empty buckets, rejected adjacent runs |
-| Deletion vectors (`pkg/iceberg`) | Round trip; every single-byte change and truncation is rejected; a blob with a valid checksum and corrupted bitmap yields ascending positions or an error | 4,500 | |
-| Row deletes (`pkg/scan`) | Selection masks, position merging and delete file pruning equal a list of rows; a scan of a file with 5 row groups returns the rows that are not deleted, with and without page indexes and split row groups | 12,250 | Whole words cleared, last word ignored |
+| Deletion vectors (`pkg/tabular`) | Round trip, rejection of a sampled single-byte change and truncation, and ascending positions or an error for a changed bitmap with a valid checksum | 4,500 | |
+| Row deletes (`pkg/scan`) | Selection masks, position merging and delete file pruning equal a list of rows; a scan of a file with 5 row groups returns the rows that are not deleted, with and without page indexes and split row groups | 16,750 | Whole words cleared, last word ignored |
 | Position delete planning (`pkg/bitmap`, `pkg/scan`) | Clearing a selection mask by a bitmap, unions of partial bitmaps, and positions gathered by several workers with sequence numbers, partitions and deletion vectors equal a list | 860 | |
+| Packed document lengths (`pkg/fts`) | Lengths round-trip across block boundaries and a sampled byte change fails the checksum | 200 | |
+| Histograms and grouped distinct keys (`pkg/exec`) | Cutoffs equal a sorted prefix bound. Counts of distinct words agree with a list of pairs | 350 | |
+| HTTP/2 (`pkg/http2`) | Split input gives the same events and wire output. Flow control agrees with a window model. HPACK fields and table sizes round-trip across resizes | 210 | |
 
 ### Production mutants
 
-`verify.breaks` seeds bugs in the references. To measure how sensitive the properties are to the production code, 81 one-line mutants of the kernels, decoders and delete planning were run against the property tests of their package, without the other unit tests: wrong run lengths, short SIMD tails, dropped buckets, misplaced nulls, weakened bounds checks.
+`verify.breaks` seeds bugs in the references. In a separate experiment ([#347](https://github.com/nicosuave/iceblood/pull/347), [#362](https://github.com/nicosuave/iceblood/pull/362)), 81 one-line mutants of the kernels, decoders and delete planning were run against the property tests of their package, without the other unit tests: wrong run lengths, short SIMD tails, dropped buckets, misplaced nulls, weakened bounds checks.
 
 | Package | Mutants | Detected | Equivalent |
 |---|---|---|---|
@@ -71,7 +79,7 @@ The equivalent mutants cannot change a result: a refill threshold that no bit wi
 | Ties at a top-N limit, repeated keys, joins below a `UNION ALL` | 3 | 1 |
 | **Total** | **28** | **25** |
 
-21 are found in the first round. With ten rounds, 20,000 queries, the filter moved below `LIMIT` and the repeated key are found as well, both in the seventh. The last one is never found: joins below a `UNION ALL` that are taken for each other, a former bug that a unit test covers. The generators were extended after earlier counts, which had missed up to 8 of 17, so these mutants no longer say how many unknown bugs the oracles would miss.
+21 are found in the first round. With ten rounds, 20,000 queries, the filter moved below `LIMIT` and the repeated key are found as well, both in the seventh. The last one, confusing the joins under a `UNION ALL`, escaped all ten rounds. The `unionjoins` oracle now checks each constant branch against its own join cardinality in Python. The counts above predate this generator. The generators were extended after earlier counts, which had missed up to 8 of 17, so these mutants no longer say how many unknown bugs the oracles would miss.
 
 ### SQLite's sqllogictest corpus
 
@@ -96,7 +104,7 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 
 ## Fuzzing
 
-`apps/fuzz` mutates files, table metadata, SQL, notebooks, requests and answers with [libFuzzer](https://llvm.org/docs/LibFuzzer.html), guided by the coverage of the whole engine. An input must be read or refused: a trap, a crash, over 10 s or over 2.5 GB is a failure. It is run by hand, not in CI. [Targets, seeds and commands](../apps/fuzz/README.md).
+`apps/fuzz` mutates files, table metadata, SQL, notebooks, requests and answers with [libFuzzer](https://llvm.org/docs/LibFuzzer.html), guided by the coverage of the whole engine. An input must be read or refused: a trap, a crash, over 10 s or over 2.5 GB is a failure. The coverage-guided campaigns run by hand. Compare runs `blood test apps/fuzz` to replay late and repeated commits of single-table inserts and two-table transactions against the simulated catalog. [Targets, seeds and commands](../apps/fuzz/README.md).
 
 | Targets | Input |
 |---|---|

@@ -239,6 +239,31 @@ class Joins:
         same('Joins, semi and anti', bag(run(alone)), bag(run(semi)) + bag(run(anti)), alone, f'{semi}\nunion all {anti}')
 
 
+class UnionJoins:
+    """When a branch delivers only a constant, the join still decides its multiplicity."""
+    @staticmethod
+    def make(m):
+        known = [t for t in m.tables if t.data]
+        anchors = [t for t in known if len(t.data) >= 3]
+        if not anchors: return None
+        a = m.r.choice(anchors)
+        b, c = m.r.choices(known, k=2)
+        return [a, b, c, m.r.randrange(2, 12), m.r.choice(b.data)['id']]
+
+    @staticmethod
+    def check(case, run):
+        a, b, c, modulus, bound = case
+        sql = (f'select 1 k from (select id % {modulus} x, count(*) n from {a.sql} group by 1) g join {a.sql} a on g.x = a.id '
+               f'union all select 2 from {a.sql} a join {b.sql} b on a.id = b.id where b.id <= {bound} '
+               f'union all select 3 from {a.sql} a join {c.sql} c on a.id = c.id')
+        # Generated id columns are unique, even after updates and deletes.
+        ids = {x['id'] for x in a.data}
+        matches = [ids & {i % modulus for i in ids}, ids & {x['id'] for x in b.data if x['id'] <= bound},
+                   ids & {x['id'] for x in c.data}]
+        want = bag((k,) for k, group in enumerate(matches, 1) for _ in group)
+        same('UNION ALL join branches', bag(run(sql)), want, sql, 'Python, by branch')
+
+
 class Rewritten:
     """Equivalent expressions: a filter and results give the same when they are written in a roundabout way that no rule undoes."""
     @staticmethod
@@ -425,8 +450,8 @@ class Unnest:
         same('Unnest, engine and Python', bag(run(s)), bag(want), s, f'Python, over {t.name}')
 
 
-ORACLES = {'tlp': TLP, 'having': Having, 'norec': NoREC, 'pqs': PQS, 'plans': Plans, 'slices': Slices, 'joins': Joins, 'rewritten': Rewritten, 'windows': Windows, 'repeats': Repeats, 'recursive': Recursive, 'lateral': Lateral, 'unnest': Unnest}
-WEIGHTS = {'tlp': 4, 'having': 1, 'norec': 3, 'pqs': 5, 'plans': 8, 'slices': 2, 'joins': 2, 'rewritten': 2, 'windows': 2, 'repeats': 2, 'recursive': 2, 'lateral': 2, 'unnest': 1}
+ORACLES = {'tlp': TLP, 'having': Having, 'norec': NoREC, 'pqs': PQS, 'plans': Plans, 'slices': Slices, 'joins': Joins, 'unionjoins': UnionJoins, 'rewritten': Rewritten, 'windows': Windows, 'repeats': Repeats, 'recursive': Recursive, 'lateral': Lateral, 'unnest': Unnest}
+WEIGHTS = {'tlp': 4, 'having': 1, 'norec': 3, 'pqs': 5, 'plans': 8, 'slices': 2, 'joins': 2, 'unionjoins': 1, 'rewritten': 2, 'windows': 2, 'repeats': 2, 'recursive': 2, 'lateral': 2, 'unnest': 1}
 SESSIONS = 6
 
 

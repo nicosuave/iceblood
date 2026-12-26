@@ -396,7 +396,7 @@ This credential chain is verified against boto3 across 1,000+ configuration comb
 | `status 403, and no AWS credentials were found: ...` | No credentials were found; the message lists each checked location in order. |
 | `two catalogs have a table at ...` | See [several catalogs](#credential-vending-and-remote-signing). |
 | `the catalog names ... for this table, and your own keys go only to ...` | The catalog's endpoint is non-loopback `http://`. If you trust it, set it in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. |
-| `status 403` | Credentials were rejected or lack permissions for the bucket/prefix. Check for stale `AWS_ACCESS_KEY_ID` env vars shadowing a valid profile. |
+| `status 403` | Credentials were rejected or lack permissions for the bucket/prefix. Check for stale `AWS_ACCESS_KEY_ID` env vars shadowing a valid profile. Without `s3:ListBucket`, S3 also answers 403 for objects that don't exist: tables and views of a `--folder` can be read that way, but one that is missing gives this error instead of "not found". |
 | `status 400` | Usually a missing/expired session token or a region mismatch with the endpoint. |
 | `can't connect` | Check `AWS_ENDPOINT_URL`, `ICEBERG_CATALOG_URI`, proxy settings, or firewall rules. For self-signed/internal CAs, set `AWS_CA_BUNDLE`. |
 

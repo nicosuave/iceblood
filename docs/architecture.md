@@ -335,7 +335,7 @@ The build side is an index from key to rows. Its structure depends on the keys:
 Two mechanisms enforce `--memory`:
 
 - **Accounting**: Operators count their tables, hash tables, and strings, and spill when they exceed their budget.
-- **Governor**: Accounting misses read buffers, decoded pages, and allocator overhead. A task samples the private memory of the process every 10 ms. Near the limit it shrinks the caches, returns freed memory to the system, and then makes workers spill early ([govern.blood](../pkg/objstore/govern.blood)).
+- **Governor**: Accounting misses read buffers, decoded pages, and allocator overhead. A task samples the private memory of the process every 10 ms. Near the limit it shrinks the caches, returns freed memory to the system, and then makes workers spill early. They also do while less than a tenth of the memory of the machine or cgroup is available (Linux) and the query holds more than 256 MB beside the cache ([govern.blood](../pkg/objstore/govern.blood)).
 
 | Operator | Under memory pressure | Source |
 |---|---|---|
@@ -405,7 +405,7 @@ flowchart LR
 - **Shared cache**: On Linux, engines share fetched blocks and large decompressed pages through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)). Each file counts for the memory pages that it and its inode take. An engine keeps at most 64 MB of metadata in its own heap beside that. The front process raises its limit by what running queries leave of `--total-memory`, and lowers it when they need more ([loan.blood](../pkg/objstore/loan.blood), [lending.blood](../pkg/server/lending.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).
 - **Results**: Arrow record batches over one or several HTTP streams ([pkg/results](../pkg/results), [HTTP protocol](protocol.md)). The [ADBC driver](server.md) is built on the same client.
-- **Streamed results**: Workers encode their rows as record batches while the query runs and hand them to the streams round-robin ([flow.blood](../pkg/exec/flow.blood)), with at most 64 MB waiting in memory. The schema goes out before any row, so this needs output types that no value can outgrow, which interval arithmetic over column types and filters proves, and rows without an order ([streamed.blood](../pkg/engine/streamed.blood)). Batches of a speculative execution are held back until the catalog has confirmed the snapshot. Any other result is sent once the query is done, from spill files in pieces if it didn't fit in memory ([pour.blood](../pkg/results/pour.blood)). Results of fewer rows than a batch per worker take that path too, and their row count is known.
+- **Streamed results**: Workers encode their rows as record batches while the query runs and hand them to the streams round-robin ([flow.blood](../pkg/exec/flow.blood)), with at most 64 MB waiting in memory. The schema goes out before any row, so this needs output types that no value can outgrow, which interval arithmetic over column types and filters proves, rows without an order, and no numbers from a stored sequence, as a conflict on it restarts the query ([streamed.blood](../pkg/engine/streamed.blood)). Batches of a speculative execution are held back until the catalog has confirmed the snapshot. Any other result is sent once the query is done, from spill files in pieces if it didn't fit in memory ([pour.blood](../pkg/results/pour.blood)). Results of fewer rows than a batch per worker take that path too, and their row count is known.
 - **Slow readers**: Once clients have held up a query for 1 s in all, its waiting batches move to a file, so that it can finish and give back its engine, memory and turn. The front process asks the engine whether it is done ([flowing.blood](../pkg/server/flowing.blood)). An engine writes such a file only while the disk has more free than half of what it had at the server's start, asked with `statvfs` before each write, so engines need no common count. A query that is held up without room is ended when others wait for its turn. A query stops when all its readers have left.
 
 ## Current limitations
@@ -499,6 +499,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
 | `pkg/zstd` | Zstandard decompression of Parquet pages, adapted from Blood's `std.compress.zstd` |
 | `pkg/client` | Parallel HTTP Arrow stream client |
+| `pkg/sqlwire` | JSON messages of the [HTTP protocol](protocol.md), shared by client, front process, and engines |
 | `pkg/adbc` | Native C-ABI ADBC driver shared library |
 | `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |
 | `pkg/otlp` | OpenTelemetry settings, OTLP protobuf encoding, and the background exporter |
