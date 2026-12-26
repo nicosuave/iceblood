@@ -50,6 +50,9 @@ sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
 sql-compare/one_scan.py 1 150
 sql-compare/unique_keys.py 1 100
+sql-compare/hashed_joins.py 1 20
+sql-compare/uuid_tables.py 1 40
+sql-compare/uuid_casts.py 1
 sql-compare/nearly_whole.py 1 150
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
