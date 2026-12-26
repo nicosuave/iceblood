@@ -247,7 +247,7 @@ For each unit the scheduler chooses between one round of requests (all columns) 
 
 ### File formats
 
-[pkg/parquet](../pkg/parquet) decodes Parquet directly into column vectors. ORC stripes, Avro blocks, and CSV and JSON splits are transcoded into in-memory Parquet pages and then take the same path ([orc.blood](../pkg/scan/orc.blood), [avro.blood](../pkg/scan/avro.blood), [csv.blood](../pkg/scan/csv.blood), [json.blood](../pkg/scan/json.blood)). ORC statistics map to row-group statistics. Standalone files are modeled as a table with one snapshot, pinned by ETag or version ([plain.blood](../pkg/scan/plain.blood)).
+[pkg/parquet](../pkg/parquet) decodes Parquet directly into column vectors. ORC stripes, Avro blocks, and CSV and JSON splits are transcoded into in-memory Parquet pages and then take the same path ([orc.blood](../pkg/scan/orc.blood), [avro.blood](../pkg/scan/avro.blood), [csv.blood](../pkg/scan/csv.blood), [json.blood](../pkg/scan/json.blood)). Simple filters on CSV text columns are tested on the bytes of the file, and a row that fails isn't converted. ORC statistics map to row-group statistics. Standalone files are modeled as a table with one snapshot, pinned by ETag or version ([plain.blood](../pkg/scan/plain.blood)).
 
 ## Object store client
 
@@ -259,7 +259,7 @@ Every worker that issues requests owns a non-blocking event loop with its own so
 
 [gate.blood](../pkg/objstore/gate.blood) searches for the knee of the throughput curve, following Polars' controller:
 
-- **Search**: The limit starts at 32 connections and rises while throughput rises with it. A higher limit that lowers throughput is reverted, and the result is probed again every 3 to 60 s.
+- **Search**: The limit starts at 32 connections, or two per requesting worker if that is more, and at up to 96 where a round trip takes over 40 ms. It rises while throughput rises with it. A higher limit that lowers throughput is reverted, and the result is probed again every 3 to 60 s.
 - **Latency-bound phases**: While requests mostly wait for the first byte, the limit doubles every round trip.
 - **Weights**: A request counts in proportion to its size, up to one connection at 1 MiB. Requests up to 64 KiB are exempt, so footers and page indexes never queue behind column data.
 - **Ceiling**: 256 connections per process.
@@ -337,7 +337,7 @@ Two mechanisms enforce `--memory`:
 
 | Operator | Under memory pressure | Source |
 |---|---|---|
-| Aggregation | Partial groups are flushed into 64 hash partitions, merged one at a time. Top-N groupings may fill two thirds of the limit before that | [spill.blood](../pkg/exec/spill.blood) |
+| Aggregation | Partial groups are flushed into 64 hash partitions, merged one at a time. Top-N groupings may first fill three quarters of the limit, less 256 MB per worker | [spill.blood](../pkg/exec/spill.blood) |
 | Hash join | Both sides are partitioned; partitions that fit stay in memory and are probed directly (hybrid hash join). Oversized ones are repartitioned, up to 4 levels | [apart.blood](../pkg/exec/apart.blood), [beside.blood](../pkg/exec/beside.blood) |
 | Sort | Runs are clustered by the first sort key and merged by key range | [sort_runs.blood](../pkg/exec/sort_runs.blood) |
 | Scan | Fewer units are admitted | [sched.blood](../pkg/scan/sched.blood) |
@@ -366,12 +366,16 @@ sequenceDiagram
     C-->>L: Committed
 ```
 
-- **Streaming writes**: Each worker encodes a row group as soon as it has gathered one and streams it out as a multipart upload, so memory use doesn't grow with the result; rows that a window or join left on disk are read back and encoded by all workers too ([outlet.blood](../pkg/exec/outlet.blood), [sink.blood](../pkg/engine/sink.blood), [pkg/pqwrite](../pkg/pqwrite)). Large unsorted inserts into unpartitioned tables write up to 8 files at once ([sinks.blood](../pkg/engine/sinks.blood)).
+- **Streaming writes**: Each worker encodes a row group as soon as it has gathered one and streams it out as a multipart upload, so memory use doesn't grow with the result; rows that a window or join left on disk are read back and encoded by all workers too ([outlet.blood](../pkg/exec/outlet.blood), [sink.blood](../pkg/engine/sink.blood), [pkg/pqwrite](../pkg/pqwrite)). Large inserts write up to 8 files at once: of a partitioned table each task takes some of the partitions, and rows in an order are cut into stretches of a file each ([sinks.blood](../pkg/engine/sinks.blood)).
+- **Source order**: Writes into unpartitioned tables keep the order of their source unless `preserve_insertion_order` is `false`. Workers tag rows with their place in the source and encode full row groups without waiting for earlier ones; the footer lists them in source order. Rows that don't fill a row group wait until nothing can come between them and their neighbors, then join these. Past a [memory bound](performance.md#memory), the largest are encoded as row groups of their own ([line_up.blood](../pkg/exec/line_up.blood)).
 - **Row-level changes**: `UPDATE`, `DELETE`, and `MERGE` are merge-on-read. The statement runs as a query that yields row positions and new values. Positions are written as position delete files in v2 tables and deletion vectors in v3; files without remaining rows are dropped. iceblood reads equality deletes but doesn't write them ([amend.blood](../pkg/engine/amend.blood), [erase.blood](../pkg/engine/erase.blood)).
+- **`INSERT OVERWRITE`**: One snapshot drops the files of the table, or in dynamic mode those of the partitions that receive rows, and adds the new ones. A conflict runs the statement again ([overwrite.blood](../pkg/engine/overwrite.blood)).
 - **Optimistic concurrency**: Appends are rebased onto the new snapshot. Row-level changes are validated by the rules of Iceberg's `RowDelta`, under snapshot or serializable isolation. Without a conflict only manifests are rewritten; otherwise the statement runs again ([concurrent.blood](../pkg/ledger/concurrent.blood)).
 - **Concurrent deletes in one file**: If two writers deleted different rows of the same file, their deletes are merged instead of running the statement again ([joined.blood](../pkg/engine/joined.blood)).
 - **Lost responses**: If the outcome of a commit is unknown, it is determined from the table's metadata. Files are removed only if the commit certainly failed, and a 409 alone doesn't prove that: the request may have been delivered twice. If the snapshot that took the sequence number has expired, the older files of the `metadata-log` tell whose it was. A model test covers the orderings of requests, other writers, and expiry ([settle.blood](../pkg/ledger/settle.blood), [commit_model_tests.blood](../pkg/ledger/commit_model_tests.blood)).
 - **Transactions**: Statements stack their snapshots locally and `COMMIT` sends one request, for several tables if the catalog supports it ([turn.blood](../pkg/engine/turn.blood), [held.blood](../pkg/ledger/held.blood)). See [Transactions](tables.md#transactions).
+- **Tables without a catalog**: A commit creates the next `vN.metadata.json` only if it doesn't exist, by a conditional `PUT` in object stores and a hard link on local disks ([put.blood](../pkg/objstore/put.blood)). `RENAME TO` moves a local table's directory under an exclusive lock, which commits in the same schema hold shared ([rename.blood](../pkg/ledger/rename.blood)).
+- **Sequences**: A stored sequence is an empty table whose properties hold the last value. A statement takes numbers in memory and advances the sequence with one compare-and-swap commit before its own effects are visible ([numbers.blood](../pkg/ledger/numbers.blood)).
 - **Maintenance**: Compaction (binpack, sort, and space-filling curves), manifest rewriting, snapshot expiry, and orphan removal run through the same engine and commit path ([recast.blood](../pkg/engine/recast.blood), [expire.blood](../pkg/ledger/expire.blood), [orphans.blood](../pkg/ledger/orphans.blood)).
 
 ## Server
@@ -393,7 +397,7 @@ flowchart LR
 - **Trials**: While all turns are taken, each waiting query runs once on one of `--trials` spare turns, for at most 500 ms and with the smallest memory grant, so a short query passes long ones. The engine stops it after that (`Limits.trial`), and the front process puts it back at its place in the line. The line knows long queries by a hash of their text without constants and doesn't try them, nor those that wait already when the first of their kind fails its trial. A credit that grows with time limits failed trials.
 - **Quick queries**: A query whose text took less than 500 ms the last time gets one of further turns, one per core (4 to 16), while the usual ones are taken, without a credit. The time limit is that of a trial.
 - **Priority**: Threads get equal shares of the cores from the operating system, so eight long queries would leave a short one a few percent. The front process sets the threads of an engine whose query has run for 500 ms to nice 5 when quick queries arrive beside it ([priority.blood](../pkg/server/priority.blood)). Only a process with `CAP_SYS_NICE` can take that back; other engines stay low, run long queries from then on, and exit when idle. Not on Windows.
-- **Shares**: With each query the front process grants its engine a part of `--cache-memory`, half of what other queries leave of `--total-memory`, and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)). A running query's memory isn't changed, as its operators have planned with it.
+- **Shares**: With each query the front process grants its engine a part of `--cache-memory`, half of what other queries leave of `--total-memory` plus a quarter of an equal share that is reserved for each, and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)). A running query's memory isn't changed, as its operators have planned with it.
 - **Connections**: One poller waits on all idle connections and those of waiting queries, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)). At the limit on connections it stops accepting, unless one has been silent for a second, and workers close each connection after its answer, so the backlog moves in order of arrival. Each worker waits on a channel of its own, and the one that became idle last is called, so a request wakes one thread ([crew.blood](../pkg/server/crew.blood)). Workers start when none is idle, and how many may wait for slow clients follows the threads that the process may start ([threads.blood](../pkg/server/threads.blood)).
 - **Shared cache**: On Linux, engines share fetched blocks and large decompressed pages through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)). Each file counts for the memory pages that it and its inode take. An engine keeps at most 64 MB of metadata in its own heap beside that. The front process raises its limit by what running queries leave of `--total-memory`, and lowers it when they need more ([loan.blood](../pkg/objstore/loan.blood), [lending.blood](../pkg/server/lending.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).
@@ -419,11 +423,14 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 
 | Package | Responsibility |
 |---|---|
-| `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`, `notebook`, `pipe`) |
-| `python` | Python package: runs `iceblood pipe` as a subprocess and reads Arrow from it ([protocol](pipe.md)) |
+| `apps/iceblood` | Main CLI binary (`iceblood`, `serve`, `mcp`, `tables`, `fetch`, `notebook`, `pipe`) |
+| `python`, `node` | Python and Node.js packages: run `iceblood pipe` as a subprocess and read Arrow from it ([protocol](pipe.md)) |
+| `dbt` | The `dbt-iceblood` adapter, over the Python package (see [dbt](dbt.md)) |
 | `pkg/shell` | Interactive shell: line editor, completion, dot commands, and output formats |
 | `apps/web` | WebAssembly module and its JavaScript host for browsers (see [WebAssembly](webassembly.md)) |
+| `wasm` | The `iceblood-wasm` npm package around that module |
 | `apps/notebook`, `pkg/notebook` | The notebook's window, also for browsers (`web/`); its file format, text editing, and the messages between window and engine |
+| `apps/site` | Generator of the documentation site, from `docs/` |
 
 ### SQL and execution
 
@@ -460,7 +467,8 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 
 | Package | Responsibility |
 |---|---|
-| `pkg/iceberg` | Iceberg metadata JSON, manifests, partition transforms, schema evolution, and deletion vectors (pure, no I/O) |
+| `pkg/tabular` | Format-independent table model: schemas, partitioning, files with their statistics, deletion vectors, predicates, and file pruning (pure, no I/O) |
+| `pkg/iceberg` | Iceberg metadata JSON, manifests, partition specs, and schema evolution (pure, no I/O) |
 | `pkg/listing` | Reference table source: a table described by one JSON document |
 | `pkg/ledger` | Table/view mutations, snapshot commits, compaction, and maintenance procedures |
 | `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing, multi-catalog links) |
@@ -480,6 +488,9 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | Package | Responsibility |
 |---|---|
 | `pkg/server` | HTTP server, worker-process pool, concurrency limits, and query cancellation |
+| `pkg/mcp` | Model Context Protocol without transports: messages, tools, resources, skills, and tasks (see [MCP server](mcp.md)) |
+| `pkg/oauth` | Validation of an identity provider's access tokens for `/mcp` (pure, no I/O) |
+| `pkg/version` | Version and commit of the build |
 | `pkg/results` | Query result to Arrow record-batch conversion |
 | `pkg/desk` | Results that the engine keeps for the notebook's window: blocks of rows as Arrow, arrangements, queries, copies |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
