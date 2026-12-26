@@ -13,6 +13,7 @@ server/descriptor_table.py
 server/crashed.py
 sql-compare/words.py
 sql-compare/fuzz.py 1 600
+sql-compare/equal_names.py 1 1500
 security/places.py
 security/lockdown.py
 logic/suite.py
@@ -54,6 +55,7 @@ sql-compare/unique_keys.py 1 100
 sql-compare/hashed_joins.py 1 20
 sql-compare/uuid_tables.py 1 40
 sql-compare/uuid_casts.py 1
+sql-compare/word_joins.py 1 24
 sql-compare/nearly_whole.py 1 150
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150

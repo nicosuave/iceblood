@@ -143,6 +143,8 @@ class Table:
         if any(x in m for x in ('not yet supported', 'not yet support', 'Unsupported', 'not supported', 'Not implemented', "must have a non-negative 'sequence-number'")): m = re.sub(r'\d{6,}', '#', m); TALLY[who, "can't"] += 1; CANT[who, m] += 1
         # Trino writes the paths in position deletes so. Ours never are (`delete.path-encoding` in spec.py).
         elif who == 'PyIceberg' and 'DeltaLengthByteArrayDecoder' in m: TALLY[who, "can't"] += 1; CANT[who, m] += 1
+        # Files with dates of a column that became one of timestamps, which the specification allows.
+        elif (who, True) in (('Spark', 'TimeStampMicroVector cannot be cast' in m), ('PyIceberg', "no attribute 'tz'" in m)): TALLY[who, "can't"] += 1; CANT[who, 'dates in the files of a timestamp: ' + m[:60]] += 1
         else: s.say('REFUSED', who, f'{type(e).__name__} {m}')
 
     def ordered(s):
