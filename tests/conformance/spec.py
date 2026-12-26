@@ -47,11 +47,11 @@ def order_key(t, v):
 
 
 def decode(t, b):
-    """Appendix D's binary form."""
+    """Appendix D's binary form. Bounds of 4 bytes are from before the column was widened, those of a date still days, as its file's values are."""
     n = len(b)
     if t == 'boolean': assert n == 1; return b != b'\0'
     if t in ('int', 'date'): assert n == 4, n; return int.from_bytes(b, 'little', signed=True)
-    if t in ('long', 'time', 'timestamp', 'timestamptz', 'timestamp_ns', 'timestamptz_ns'): assert n == 8 or t == 'long' and n == 4, n; return int.from_bytes(b, 'little', signed=True)
+    if t in ('long', 'time', 'timestamp', 'timestamptz', 'timestamp_ns', 'timestamptz_ns'): assert n == 8 or t in ('long', 'timestamp', 'timestamp_ns') and n == 4, n; return int.from_bytes(b, 'little', signed=True)
     if t == 'float': assert n == 4, n; return struct.unpack('<f', b)[0]
     if t == 'double': assert n in (4, 8), n; return struct.unpack('<d' if n == 8 else '<f', b)[0]
     if t == 'string': return b.decode()
