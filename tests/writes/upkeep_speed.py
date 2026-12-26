@@ -4,7 +4,7 @@
 
 DIR has TPC-H's lineitem.parquet and orders.parquet. iceblood makes the tables, so that all engines begin with the same files, of --file-mb each: the order keys that a
 statement changes are spread over all of them. With --store the catalog is that of speed_catalog.sh, and requests and bytes are those that the simulator counted. Without it
-the tables are on the local disk, in Iceberg's own REST catalog (../spark/lab.py), and only the size of new files is known. DuckDB has no rewrite_manifests, and neither it nor Spark has
+the tables are on the local disk, in Iceberg's own REST catalog (../spark/lab.py), and only the size of new files is known, and how many files are gone. DuckDB has no rewrite_manifests, and neither it nor Spark has
 ON CONFLICT on Iceberg tables: they run the MERGE that means the same. Times are of the whole process for iceblood, and of the statement in a warm session for the others.
 At the end DuckDB compares the rows of all tables.
 Needs `pip install pyspark==4.1.4 duckdb==2.0.1 duckdb-core-ext-iceberg duckdb-core-ext-avro` and Java for Spark. The peak of the resident set is that since the statement began;
@@ -178,19 +178,20 @@ for e in ENGINES:
     ice.run(f"create table c.{s}.small with ({PROPS % (1 << 20)}) as select * from {L} where l_orderkey < {a.orders // 6}")
     ice.run(f"alter table c.{s}.small set ('write.target-file-size-bytes' = '{512 << 20}')")
 print("files: " + str(ice.run("select (select count(*) from c.{0}.lineitem.files), (select count(*) from c.{0}.orders.files), (select count(*) from c.{0}.small.files), (select sum(file_size_in_bytes) // 1000000 from c.{0}.lineitem.files), (select sum(file_size_in_bytes) // 1000000 from c.{0}.small.files)".format(f"up_{ENGINES[0].name}"))) + " (lineitem, orders, small, MB of lineitem and of small)", flush=True)
-print(f"{'':32}" + "".join(f"{e.name:>10} s  MB in MB out  gets  puts peak GB" for e in ENGINES), flush=True)
+print(f"{'':32}" + "".join(f"{e.name:>10} s  MB in MB out  gets  puts  gone peak GB" for e in ENGINES), flush=True)
 for what, sql in [x for x in STEPS if re.search(a.steps, x[0])]:
     line = f"{what:32}"
     for e in ENGINES:
         q = sql.get(e.name, sql.get("")) if isinstance(sql, dict) else sql
-        if q is None: line += f"{'none':>12}" + " " * 34; continue
+        if q is None: line += f"{'none':>12}" + " " * 40; continue
         os.sync(); store("reset"); old = files(e.name); peak, t = 0, time.time()
         try:
             for one in q if isinstance(q, list) else [q]: e.run(text(one, e)); peak = max(peak, e.peak)
             took = time.time() - t
         except Exception as x: line += f"{'failed':>12}   " + str(x).replace("\n", " ")[:300]; continue
         c = store("stats") or {"received": sum(n for f, n in files(e.name).items() if f not in old)}
-        line += f"{took:12.2f} {f"{c['bytes']/1e6:.0f}" if 'bytes' in c else '-':>6} {c.get('received', 0)/1e6:6.1f} {c['gets'] + c['heads'] if a.store else '-':>5} {c['writes'] if a.store else '-':>5} {peak:7.1f}"
+        now = files(e.name)
+        line += f"{took:12.2f} {f"{c['bytes']/1e6:.0f}" if 'bytes' in c else '-':>6} {c.get('received', 0)/1e6:6.1f} {c['gets'] + c['heads'] if a.store else '-':>5} {c['writes'] if a.store else '-':>5} {'-' if a.store else sum(f not in now for f in old):>5} {peak:7.1f}"
     print(line, flush=True)
 for t, x in (("lineitem", "sum(l_orderkey), sum(l_quantity), sum(l_tax), sum(l_discount), sum(hash(l_orderkey, l_linenumber, l_quantity, l_comment))"), ("orders", "sum(o_totalprice), sum(hash(o_orderkey, o_totalprice, o_comment))"), ("small", "sum(hash(l_orderkey, l_linenumber, l_comment))")):
     got = {e.name: judge.run(f"select count(*), {x} from c.up_{e.name}.{t}") for e in ENGINES}

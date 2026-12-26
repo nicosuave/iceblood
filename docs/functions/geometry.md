@@ -46,16 +46,6 @@ A point.
 SELECT st_point(1, 2);  -- POINT (1 2)
 ```
 
-### st_makeenvelope
-
-`st_makeenvelope(xmin DOUBLE, ymin DOUBLE, xmax DOUBLE, ymax DOUBLE) → GEOMETRY`
-
-A rectangle.
-
-```sql
-SELECT st_makeenvelope(0, 0, 2, 1)::VARCHAR;  -- 'POLYGON ((0 0, 0 1, 2 1, 2 0, 0 0))'
-```
-
 ## Conversion
 
 ### st_astext
@@ -115,47 +105,6 @@ Whether the bounding boxes intersect. The operator form is `a && b`. With a cons
 ```sql
 SELECT st_intersects_extent('LINESTRING (0 0, 2 2)'::GEOMETRY, 'POINT (1 0)'::GEOMETRY);
 -- true
-```
-
-### st_intersects
-
-`st_intersects(a GEOMETRY, b GEOMETRY) → BOOLEAN`
-
-Whether the geometries have a place in common, boundaries included. This and the next three functions compute on the plane, in the units of the coordinates, ignore `z` and `m`, and mean what they do in DuckDB's spatial extension. An empty geometry meets nothing, and neither does a `NaN` coordinate. A ring that isn't closed fails the query, unless the bounding boxes already say no. With a constant geometry they prune files and row groups by their [bounding boxes](../sql.md#geometry-and-geography).
-
-```sql
-SELECT st_intersects('LINESTRING (0 0, 2 2)'::GEOMETRY, 'LINESTRING (0 2, 2 0)'::GEOMETRY);
--- true
-```
-
-### st_contains
-
-`st_contains(a GEOMETRY, b GEOMETRY) → BOOLEAN`
-
-Whether no place of `b` is outside `a`, and one is inside both. So a polygon doesn't contain a point or a line on its boundary.
-
-```sql
-SELECT st_contains(st_makeenvelope(0, 0, 2, 2), 'POINT (1 1)'::GEOMETRY);  -- true
-```
-
-### st_within
-
-`st_within(a GEOMETRY, b GEOMETRY) → BOOLEAN`
-
-`st_contains(b, a)`.
-
-```sql
-SELECT st_within('POINT (0 1)'::GEOMETRY, st_makeenvelope(0, 0, 2, 2));  -- false
-```
-
-### st_dwithin
-
-`st_dwithin(a GEOMETRY, b GEOMETRY, distance DOUBLE) → BOOLEAN`
-
-Whether the shortest distance between the geometries is `distance` or less.
-
-```sql
-SELECT st_dwithin('POINT (0 0)'::GEOMETRY, 'POINT (3 4)'::GEOMETRY, 5);  -- true
 ```
 
 ### st_crs

@@ -17,8 +17,8 @@ def has(n):
         r=subprocess.run([B,'--folder',LAKE,'select '+call],capture_output=True,text=True)
         if not re.search(r'there is no function|there is no table|no table function|there is no column|not a window function|no window function',r.stderr): return True
     return False
-# Those of Trino and of DuckDB's spatial extension that DuckDB itself lacks.
-OWN=['from_big_endian_64','xxhash64','st_contains','st_dwithin','st_intersects','st_makeenvelope','st_point','st_within','st_x','st_y']
+# Those of Trino that DuckDB lacks.
+OWN=['from_big_endian_64','xxhash64']
 names=sorted(set(kinds)|set(OWN))
 with ThreadPoolExecutor(4) as ex: ok=dict(zip(names,ex.map(has,names)))
 print(sum(ok[n] for n in kinds),'of',len(kinds)); print('missing:',' '.join(n for n in names if not ok[n]))

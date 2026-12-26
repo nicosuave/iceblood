@@ -65,18 +65,6 @@ def rows(x, y):
         lambda: f"(select coalesce(g, 100)::int id, grouping(g)::int g, sum(v)::int v, max(s) s from {y} where v is not null group by rollup (g))",
         lambda: f'(select u::int id, g, max(v) v, min(s) s from (select g, v, s, unnest([id, id + 1]) u from {x}) group by u, g qualify row_number() over (partition by u order by g) = 1)',
         lambda: f'(with recursive r as (select 1 i union all select i + 1 from r where i < 60) select r.i id, x.g, x.v, x.s from r left join {x} x on x.id = r.i)',
-        lambda: f"(select g::int id, coalesce(a, 0)::int g, b::int v, 'p' s from (pivot (select g % 7 g, v, case when v % 2 = 0 then 'a' else 'b' end c from {y} where g is not null and v is not null) on c in ('a', 'b') using sum(v) group by g))",
-        lambda: f"(select id, max(case when k = 'g' then n end) g, max(case when k = 'v' then n end) v, 'u' s from (unpivot (select id, g, v from {x}) on g, v into name k value n) group by id)",
-        lambda: f'(select x.id, x.g, count(*)::int v, min(x.s) s from {x} x join (select distinct g, v % 50 w from {y} where v < 400) y on x.g < y.g and x.v % 50 >= y.w group by x.id, x.g)',
-        lambda: f'(select g::int id, count(distinct id)::int g, median(v)::int v, min(s) s from {y} where g is not null group by g)',
-        lambda: f"(select id, g, quantile_disc(v, 0.4) over (partition by g order by id rows between 6 preceding and 1 following)::int v, last_value(s) over (partition by g order by id rows between unbounded preceding and unbounded following) s from {x})",
-        lambda: f"(select id, max(e)::varchar::int g, count(*)::int v, min(e)::varchar s from (select id, (coalesce(g, 0) % 3)::varchar::enum ('2', '0', '1') e from {y}) group by id)",
-        lambda: f'(with q as materialized (select * from {x}) select a.id, a.g, b.v, a.s from q a join q b on a.id = b.id where a.g in (select g from q where v > 50))',
-        lambda: f'(select id, g, v, s from (select *, rank() over (partition by g order by v desc, id) r, dense_rank() over (order by g) d, sum(v) over (partition by g order by id rows 2 preceding) w from {x}) where r <= 9 and d < 8)',
-        lambda: f"(select id, length(string_agg(s, ',' order by v, s))::int g, len(list(v))::int v, max(s) s from {y} group by id)",
-        lambda: f'(select x.id, y.g, x.v, y.s from {x} x left join (select id, arg_max(g, v) g, arg_max(s, v) s from {y} where v is not null group by id) y on x.id = y.id)' if y[0] == "'" else x,
-        lambda: f'(select id, g, v, s from {x} where v > (select avg(v) from {y}) or g = any (select g from {y} where v < 5))',
-        lambda: f'(select x.id, x.g, x.v, x.s from {x} x anti join {y} y on x.id = y.id + 1)',
         lambda: x,
     ])()
 

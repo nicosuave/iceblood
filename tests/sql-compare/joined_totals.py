@@ -27,7 +27,7 @@ def gen():
     w=' where '+' and '.join(R.sample(W,R.choice([1,1,2]))) if R.random()<.4 else ''
     q=f"select {R.choice(['id','id,w','id,k,s','id,w,m,f','id,d,t'])}, {', '.join(v)} from '{R.choice(F)}'{w}"
     # Groups of doubles whose last digits differ aren't the same.
-    z=R.choice([0,1,3,4,6,7,8] if any(a in x for a in ('stddev','var','avg') for x in v) else range(10))
+    z=R.choice([0,1,3,4,6,7,8] if any(a in v[0] for a in ('stddev','var','avg')) else range(10))
     if z==0: q=f"select id, v0 from ({q}) where v0 is not null"
     if z==1: q=f"select a.*, b.v0 z from ({q}) a join (select id, v0 from ({q})) b using (id) where a.id%5=1"
     if z==2: q=f"select *, count(*) over (partition by v0) c from ({q})"

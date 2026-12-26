@@ -541,7 +541,7 @@ def makes(turn, before, state):
     # As in every snapshot isolation, a change that found no row in a transaction isn't one, whatever others added since.
     said = [s for s in turn if not s.text.startswith('select') and not (len(turn) > 1 and s.rows in ([(0,)], []))]
     texts = [s.text for s in said]
-    if not texts or any('{w}' in x for x in texts): return False
+    if any('{w}' in x for x in texts): return False
     if not state.changed <= {t for x in texts for t in re.findall(r"(?:into|update|from|table|truncate|files\('|table => '| on|rename to) ?\{(\w)\}", x)} | {'l'}: return False
     touched = set(re.findall(r'\{(\w)\}', ' '.join(texts))) | {'l'} & set(TABLES)
     # Defaults and triggers are the ones of when it began, as if it came before the statement that changed them.
