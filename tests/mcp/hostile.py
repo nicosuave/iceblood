@@ -355,7 +355,8 @@ there = collections.Counter(int(x[0]) for x in got)
 for n, how in writes.items():
     if there[n] > 1 or how == 'done' and not there[n] or how == 'failed' and there[n]: bad(f'a write that was {how} is there {there[n]} times', n)
 (f1, e1), (f2, e2) = all[0], all[-1]
-if f2[1] > f1[1] + 40: bad('open files grow', all)
+# Each engine takes about five, and slow machines start more of them: up to 6 for quick queries and trials.
+if f2[1] > f1[1] + 60: bad('open files grow', all)
 if f2[0] > f1[0] + 150: bad('the memory of the front process grows', all)
 server.terminate()
 try: server.wait(15)
