@@ -97,7 +97,25 @@ CREATE TABLE sales.customers (
 - **Concurrent writers**: A commit that loses to another one checks its keys again against the new snapshot, so two iceblood sessions can't both insert a key.
 - **Other engines don't enforce them**: Iceberg has no constraints. They are kept in the table properties `iceblood.constraint.<name>`, and a `PRIMARY KEY` also as the schema's `identifier-field-ids`, which Flink uses for upserts. Spark or Trino can write rows that violate them. iceblood never relies on them to plan a query, so results stay correct then. A later iceblood write only fails if its own rows are part of a violation. `add_files` is refused on tables with constraints.
 - **Cost**: A `CHECK` is evaluated with the rows. For a key, the statement looks up its new keys in the key columns of the table, so `INSERT` of a few rows into a large table reads those columns, pruned by the file and page statistics. `UPDATE` and `MERGE` that don't set a key column skip this.
+- **Unique indexes**: `CREATE UNIQUE INDEX [IF NOT EXISTS] name ON t (id, region)` adds a `UNIQUE` constraint of that name, and `DROP INDEX name [ON t]` removes it. Without `ON`, every table of the schema is opened to find it. Other B-tree indexes are refused.
 - **Limits**: Keys can't have nested, `VARIANT`, or spatial columns. A `CHECK` can't contain subqueries or aggregates. `ADD COLUMN` can't declare one; add it with `ADD CONSTRAINT` afterwards. `FOREIGN KEY` and `REFERENCES` are refused.
+
+### Generated columns
+
+```sql
+CREATE TABLE sales.lines (
+    price DECIMAL(9, 2),
+    amount INT,
+    total DECIMAL(18, 2) GENERATED ALWAYS AS (price * amount) VIRTUAL,
+    large AS (total > 1000)
+);
+```
+
+- **Evaluation**: As in DuckDB they are virtual: a query evaluates the expression for the columns that it reads, and nothing is stored. `STORED` is refused. The type is that of the expression if none is given, and one generated column can use another.
+- **Writes**: `INSERT`, `COPY ... FROM`, and `MERGE` skip them, `UPDATE` can't set them, and `RETURNING` has them. A statement fails if the expression fails for one of its rows, so that the table stays readable.
+- **Other engines don't see them**: They are kept in the table properties `iceblood.generated.<name>`, with the field ids of the columns they use, and not in the Iceberg schema. Other engines can write to the table without making them stale, and can rename columns. A generated column disappears if another engine drops a column that it needs. `CREATE TABLE ... AS SELECT` stores their values.
+- **Schema changes**: `RENAME COLUMN` works for them and for the columns that they use. A column that one uses can't change its type, and is only dropped with `DROP COLUMN ... CASCADE`, which drops both. `ADD COLUMN` can't add a generated column.
+- **Limits**: The expression can't contain subqueries, aggregates, window functions, sequences, or macros. Generated columns can't have constraints, defaults, or comments, and can't be partition or sort columns.
 
 ### Types that Iceberg lacks
 
@@ -220,7 +238,7 @@ INSERT OR REPLACE INTO sales.regions (region, n) VALUES ('eu', 5);
 - **`excluded`** is the row that was to be inserted, with defaults filled in. Names without a table mean the existing row.
 - **`INSERT OR REPLACE`** sets the columns that the statement gives, and leaves the others.
 - **Conflict target**: `DO UPDATE` and `OR REPLACE` need one if the table has several keys. A violation of another key is still an error. `DO NOTHING` without a target skips conflicts with any key.
-- **Repeated keys in one statement**: The first row counts and the others are ignored, as in DuckDB.
+- **Repeated keys in one statement**: The first row counts. With several keys and `DO NOTHING`, only rows that are inserted reserve their keys. For example, with a unique constraint on each column, `(1, 1), (2, 1), (2, 2)` inserts the first and last rows into an empty table. Use `ORDER BY` on an input query to choose which rows come first.
 - **Execution**: `DO NOTHING` runs as an `INSERT` with an anti join against the key columns, `DO UPDATE` as a `MERGE`. Without a constraint, use `MERGE`.
 
 ### Upserts with `MERGE`
@@ -338,7 +356,7 @@ DROP SCHEMA archive CASCADE;
   - Constants are part of the Iceberg v3 schema, which other engines apply too. Existing rows get the default of a new column when they are read.
   - Other expressions, and constants in tables of format version 2, are kept as SQL in the table property `iceblood.default-sql.<field id>` and evaluated for each row that iceblood writes. Constant lists, maps, and structs written out as `[1, 2]`, `MAP {'k': 1}`, and `{'a': 1}` are kept in `iceblood.default.<field id>`, because Iceberg Java and PyIceberg reject a schema with a nested default. `ADD COLUMN` with one of these updates the existing rows. Other engines ignore the properties and write `NULL`.
   - Sequences belong to a session, so inserting with `DEFAULT nextval('ids')` fails in a session without a sequence `ids`.
-- **Constraints**: `ALTER TABLE t ADD CONSTRAINT positive CHECK (total > 0)`, `ADD PRIMARY KEY (id)`, and `ADD UNIQUE (id, region)` check the existing rows first; `DROP CONSTRAINT positive` removes one. See [Constraints](#constraints).
+- **Constraints**: `ALTER TABLE t ADD CONSTRAINT positive CHECK (total > 0)`, `ADD PRIMARY KEY (id)`, and `ADD UNIQUE (id, region)` check the existing rows first; `DROP CONSTRAINT positive` removes one. Before changing the type or collation of a column used in a `CHECK`, drop the constraint and add it back afterwards in the same transaction. See [Constraints](#constraints).
 - **Partitioning**: A new spec applies to new files. Existing files keep theirs, and queries prune both. `rewrite_data_files` moves old files to the current spec.
 - **`CREATE OR REPLACE TABLE`** keeps the old snapshots for time travel, unlike `DROP TABLE` followed by `CREATE TABLE`.
 - **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage (renaming tables without a catalog is not supported).
@@ -418,7 +436,7 @@ SELECT * FROM table_changes('orders.branch_dev', identifier_columns => ['id']);
 CALL system.create_changelog_view(table => 'orders', options => map('start-snapshot-id', '5781947118336215154'));
 ```
 
-- Returns table columns plus `_change_type` (`INSERT`, `DELETE`, or `UPDATE_BEFORE`/`UPDATE_AFTER`), `_change_ordinal` (0-based snapshot step), and `_commit_snapshot_id`.
+- Returns table columns plus `_change_type` (`INSERT`, `DELETE`, or `UPDATE_BEFORE`/`UPDATE_AFTER`), `_change_ordinal` (0-based snapshot step), and `_commit_snapshot_id`. A table column with any of these three names, ignoring case, makes `table_changes` fail.
 - Ranges are half-open: `(start_snapshot_id, end_snapshot_id]` (defaulting to current snapshot if end is omitted). Compaction and file-rewrite snapshots are skipped.
 - `net_changes => true` cancels out rows inserted and deleted within the range.
 - `identifier_columns => [...]` pairs a single `DELETE` and `INSERT` with matching key values in the same snapshot into `UPDATE_BEFORE` / `UPDATE_AFTER` (ambiguous multi-row matches remain `DELETE`/`INSERT`).
