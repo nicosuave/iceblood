@@ -210,7 +210,7 @@ responses carry `Connection: close`.
 | Responses blocked on a slow client | 128. Beyond that, responses blocked for over 2 s per MB are cut off, first those of the client address with the most, longest blocked first. All IPv6 clients count as one address |
 | Waiting for a turn to run | None, unless `--wait-timeout` sets one. A client that disconnects or cancels leaves the line. The state is `running` meanwhile |
 | `GET /v1/query/ID/N` on a running query | 30 s, then 503. At most 64 at once |
-| Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, the oldest connection without an accepted request is evicted |
+| Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, one that has been silent for a second makes room for a new client. If there is none, new clients wait to connect, and connections are closed after each answer (`Connection: close`) so that all have their turn |
 
 **After a stream has started,** a failure can't change the status. A large result starts before its query has ended, so this can be any error of the query. The server then closes the
 connection without the last HTTP chunk and without Arrow's end-of-stream marker. A client must treat a

@@ -86,6 +86,12 @@ priv const SWEEP_NS: u64 = 2_000_000_000
 /// Room for the bodies that are on their way, over all connections.
 priv const BODIES: u64 = 1_073_741_824
 
+/// How long a connection is safe without a request when there is no room for new ones, and how often there is a look for room.
+priv const SPARED_NS: u64 = 1_000_000_000
+priv const REOPEN_NS: u64 = 100_000_000
+/// Clients let in before those that are connected already have their turn.
+priv const MOST_WELCOMED: u64 = 64
+
 priv const LISTENER: u64 = 0xffff_ffff_ffff_ffff
 priv const DOORBELL: u64 = 0xffff_ffff_ffff_fffe
 
@@ -110,6 +116,7 @@ priv fn hang_up(s: Site, hall: Hall, move c: Conn) needs { std.sys.Net, std.sys.
     give_room(s, mut c)
     c.close()
     let _ = hall.open.fetch_sub(1, .AcqRel)
+    if s.full.load(.Acquire) { hall.bell.wake() }
 }
 
 /// Gives back the room for a connection's body.
@@ -133,7 +140,7 @@ pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, 
     let temp: str = if fronts && cfg.memory != std.u64.MAX { cfg.temp.clone() } else { "" }
     let s = Site {
         cfg: cfg.clone(), slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([n - 1 - i for i in 0..n]), line: std.sync.Mutex.new<Line>(Line.new(n, if fronts { cfg.trials } else { 0 }, if fronts { cfg.quick } else { 0 })), bell: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
-        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(threads.slow)), threads: threads, queries: std.sync.Mutex.new<Registry>(Registry.new()), flowing: std.sync.Mutex.new<Vec<Flowing>>([]),
+        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(false), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(threads.slow)), threads: threads, queries: std.sync.Mutex.new<Registry>(Registry.new()), flowing: std.sync.Mutex.new<Vec<Flowing>>([]),
         fleet: std.sync.Mutex.new<Fleet>(Fleet.new(if fronts { fleet_size(n, cfg.trials + cfg.quick, cfg.max_transactions) } else { 0 }, temp)),
         transactions: std.sync.Mutex.new<Transactions>(Transactions.new(cfg.transaction_ns)), transaction_slots: std.sync.Semaphore.new(cfg.max_transactions), agent: Agent.new(cfg), out: move out,
     }
@@ -157,7 +164,7 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> (), parti
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory, objstore.Machine } fails { ServeError }
 {
     let at: std.sys.SocketAddr = std.sys.SocketAddr.parse(s.cfg.address) catch { _ => fail .Listen { why: "${s.cfg.address} isn't an address and a port" } }
-    let listener: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail listen_error(e) }
+    let listener: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 4096 }) catch { e => fail listen_error(e) }
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true) catch { e => fail listen_error(e) }
     let port: u16 = std.sys.Net.local_port(listener) catch { e => fail listen_error(e) }
@@ -216,26 +223,35 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut p
     let conns: Vec<Option<Conn>> = Vec.new_linear<Option<Conn>>()
     let end: Result<(), std.sys.IoError> = try {
         let free: Vec<u64> = []
+        // The places of connections that wait in line, by ticket, and some that are gone since.
+        let lined: Map<u64, u64> = Map.new()
+        // Whether new clients are let in, and otherwise when that is tried again.
+        let paused: Option<u64> = .None
         let events: Vec<std.sys.PollEvent> = []
         let swept: u64 = std.sys.Clock.now()
         while true {
-            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(SWEEP_NS))?
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if paused is .Some(_) { REOPEN_NS } else { SWEEP_NS }))?
             for e in events {
                 let t: u64 = e.token.raw
                 if t == LISTENER {
-                    welcome(s, hall, secret, listener, mut poller, mut conns, mut free)
+                    if paused is .None && !welcome(s, hall, secret, listener, mut poller, mut conns, mut free, mut lined) {
+                        std.sys.Poll.deregister_fd(mut poller, listener.borrow())?
+                        paused = .Some(std.sys.Clock.now() + REOPEN_NS)
+                    }
                     continue
                 }
                 if t == DOORBELL || t >= conns.len_linear() { continue }
-                if std.mem.replace(mut conns[t], .None) is .Some(c) {
-                    c.unwatch(mut poller)
-                    free.push(t)
+                if take_out(mut poller, mut conns, mut free, mut lined, t) is .Some(c) {
                     if hall.busy.give(move c) is .Some(left) { hang_up(s, hall, move left) }
                 }
             }
-            while hall.quiet.try_recv() is .Ok(c) { park(s, hall, mut poller, mut conns, mut free, move c) }
-            call(s, hall, mut poller, mut conns, mut free)
+            while hall.quiet.try_recv() is .Ok(c) { park(s, hall, mut poller, mut conns, mut free, mut lined, move c) }
+            call(s, hall, mut poller, mut conns, mut free, mut lined)
             let now: u64 = std.sys.Clock.now()
+            if paused is .Some(until) && (now >= until || hall.open.load(.Acquire) < s.cfg.max_conns) {
+                paused = .None
+                std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+            }
             if now < swept + SWEEP_NS { continue }
             swept = now
             let tick: u64 = std.perf.now_ns()
@@ -254,7 +270,7 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut p
                     s.move_line { mut l => l.call_off(t) }
                     continue
                 }
-                drop_parked(s, hall, mut poller, mut conns, mut free, i)
+                drop_parked(s, hall, mut poller, mut conns, mut free, mut lined, i)
             }
         }
     }
@@ -266,65 +282,68 @@ priv fn turn_away(s: Site, hall: Hall, move why: std.sync.SendError<Conn>) needs
     match move why { .Full { item } => hang_up(s, hall, move item), .Closed { item } => hang_up(s, hall, move item) }
 }
 
+/// Takes the connection at `i` from those that wait.
+priv fn take_out(mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, mut lined: Map<u64, u64>, i: u64) -> Option<Conn> needs { std.sys.Poll } {
+    let .Some(c) = std.mem.replace(mut conns[i], .None) else { return .None }
+    c.unwatch(mut poller)
+    free.push(i)
+    if c.turn is .Waits { ticket, .. } { let _ = lined.remove(ticket) }
+    .Some(move c)
+}
+
 /// Closes a connection that waits.
-priv fn drop_parked(s: Site, hall: Hall, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, i: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    if std.mem.replace(mut conns[i], .None) is .Some(c) {
-        c.unwatch(mut poller)
-        free.push(i)
-        hang_up(s, hall, move c)
-    }
+priv fn drop_parked(s: Site, hall: Hall, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, mut lined: Map<u64, u64>, i: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if take_out(mut poller, mut conns, mut free, mut lined, i) is .Some(c) { hang_up(s, hall, move c) }
 }
 
 /// Hands the connections whose wait in line is over to workers.
-priv fn call(s: Site, hall: Hall, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn call(s: Site, hall: Hall, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, mut lined: Map<u64, u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     // Those of [[stand]] are among them, and those that a worker has at the moment, which comes back here with them.
-    let called: Vec<Called> = s.line.with(|mut l: Line| -> Vec<Called> { l.called.clone() })
-    if called.len() == 0 { return }
-    for i in 0..conns.len_linear() {
-        let due: bool = if conns[i] is .Some(c) && c.turn is .Waits { ticket, .. } { called.any(|x: Called| -> bool { x.ticket == ticket }) } else { false }
-        if !due { continue }
-        if std.mem.replace(mut conns[i], .None) is .Some(c) {
-            c.unwatch(mut poller)
-            free.push(i)
-            if hall.busy.give(move c) is .Some(left) { hang_up(s, hall, move left) }
-        }
+    for x in s.line.with(|mut l: Line| -> Vec<Called> { l.called.clone() }) {
+        let .Ok(i) = try lined.get(x.ticket) else { continue }
+        if take_out(mut poller, mut conns, mut free, mut lined, i) is .Some(c) { if hall.busy.give(move c) is .Some(left) { hang_up(s, hall, move left) } }
     }
 }
 
 /// The connection to give up for a new one: the oldest of those that no request was let in from, or else the
-/// one that has been silent longest between requests.
-priv fn least_missed(conns: Vec<Option<Conn>>) -> Option<u64> {
+/// one that has been silent longest between requests. None is given up that had less than [[SPARED_NS]] for its request, which may be on
+/// its way.
+priv fn least_missed(conns: Vec<Option<Conn>>, now: u64) -> Option<u64> {
     let best: Option<(bool, u64, u64)> = .None
     for i in 0..conns.len_linear() {
         let .Some(this) = (match conns[i] {
             .Some(c) => if c.known && !(c.stage is .Idle) { .None } else { .Some((c.known, if c.known { c.due_ns } else { c.born_ns }, i)) }
             .None => .None
         }) else { continue }
+        if now < std.u64.saturating_sub(this.1, if this.0 { IDLE_NS } else { 0 }) + SPARED_NS { continue }
         let better: bool = match best { .Some((known, since, _)) => (known && !this.0) || (known == this.0 && this.1 < since), .None => true }
         if better { best = .Some(this) }
     }
     if best is .Some((_, _, i)) { .Some(i) } else { .None }
 }
 
-/// Takes every client that is waiting to connect.
-priv fn welcome(s: Site, hall: Hall, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>)
+/// Takes clients that are waiting to connect. Returns whether there may be room for more. Until then the rest wait where the system keeps
+/// them, in the order in which they came. As long as some do, connections are closed after each answer, so that all clients get theirs
+/// ([[Site.full]]).
+priv fn welcome(s: Site, hall: Hall, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, mut lined: Map<u64, u64>) -> bool
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    loop {
+    // The others have their turn after some.
+    for _ in 0..MOST_WELCOMED {
+        let full: bool = hall.open.load(.Acquire) >= s.cfg.max_conns
+        let least: Option<u64> = if full { least_missed(conns, std.sys.Clock.now()) } else { .None }
+        if full && least is .None {
+            s.full.store(true, .Release)
+            return false
+        }
         let fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch {
             e => {
-                // Out of descriptors, the listener stays ready, so don't spin on it.
-                if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(5)) }
-                return
+                // Without descriptors, say, it stays ready.
+                s.full.store(!(e.kind is .WouldBlock), .Release)
+                return e.kind is .WouldBlock
             }
         }
-        if hall.open.load(.Acquire) >= s.cfg.max_conns {
-            let .Some(i) = least_missed(conns) else {
-                std.sys.Net.close_quiet(move fd)
-                continue
-            }
-            drop_parked(s, hall, mut poller, mut conns, mut free, i)
-        }
+        if least is .Some(i) { drop_parked(s, hall, mut poller, mut conns, mut free, mut lined, i) }
         let c: Conn = Conn.new(.Gone)
         c.born_ns = std.sys.Clock.now()
         if !s.cfg.engine { c.meet(address_of(fd), s.crowd) }
@@ -340,12 +359,13 @@ priv fn welcome(s: Site, hall: Hall, secret: Option<tls.TlsServer>, listener: st
             c.set(.Shaking(tls.io.Handshake.server_manual(t, move fd, seed)))
         } else { c.set(.Plain(move fd)) }
         let _ = hall.open.fetch_add(1, .AcqRel)
-        park(s, hall, mut poller, mut conns, mut free, move c)
+        park(s, hall, mut poller, mut conns, mut free, mut lined, move c)
     }
+    true
 }
 
 /// Watches a connection until it has something to say.
-priv fn park(s: Site, hall: Hall, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn park(s: Site, hall: Hall, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, mut lined: Map<u64, u64>, move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let now: u64 = std.sys.Clock.now()
     c.rest(now)
     // The sweep may miss a client that keeps sending a little, since its connection is with a worker at that moment.
@@ -360,6 +380,7 @@ priv fn park(s: Site, hall: Hall, mut poller: std.sys.Poller, mut conns: Vec<Opt
         return
     }
     if i == conns.len_linear() { conns.push_linear(.None) }
+    if c.turn is .Waits { ticket, .. } { lined.insert(ticket, i) }
     if std.mem.replace(mut conns[i], .Some(move c)) is .Some(old) { hang_up(s, hall, move old) }
 }
 
@@ -430,6 +451,7 @@ priv fn attend(mut c: Conn, mut d: Desk, s: Site) -> bool
             give_room(s, mut c)
             // What comes next has its own time.
             c.due_ns = 0
+            if s.full.load(.Acquire) { q.close = true }
             let more: bool = answer(mut c, mut d, s, q)?
             if c.asked is .Some(_) {
                 // Its trial is over, and it waits again.
