@@ -16,6 +16,7 @@ SELECT * FROM glob('data/*');
 
 ### Path patterns and Hive partitioning
 
+- **Built names**: The path or list can be any constant expression, such as `read_parquet(list_transform(range(3), lambda i: 'part' || i || '.parquet'))`. This holds for `read_csv`, `read_json` and `glob` too.
 - **Globs**: `*` matches any characters within a path segment, `?` matches a single character, `[a-z]` / `[!a-z]` match character classes, and `**` matches across any number of directories. Globbing is not available over plain HTTP/HTTPS (web servers cannot list directories).
 - **Direct paths vs. `read_parquet`**: Any path or glob ending in `.parquet` can appear directly in `FROM` (behaving like `read_parquet`). Directories (which read all `.parquet` files inside) and patterns without a `.parquet` suffix require `read_parquet(...)`. As an extension beyond DuckDB, iceblood also accepts a path list and parenthesized options directly after `FROM`.
 - **Round trips**: Up to 16 remote files named by path are opened with two concurrent requests each, for the last 256 KiB and the first 1 MiB. Files up to 1.25 MiB are then in memory after one round trip. Longer files' first request is cancelled at the response headers.
