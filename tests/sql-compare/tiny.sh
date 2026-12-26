@@ -81,6 +81,8 @@ sed -i 's/^\(priv const MOST_LISTED: u64 = \).*/\12/' pkg/engine/twins.blood
 sed -i 's/^\(priv const LEAST_IDS: f64 = \).*/\110.0/' pkg/engine/id_texts.blood
 sed -i 's/^\(priv const MANY_SHORT: f64 = \).*/\11.0/' pkg/engine/id_texts.blood
 sed -i 's/^\(priv const [MP][A-Z]*_IDS: f64 = \)[0-9.e]*$/\11.0/' pkg/engine/id_texts.blood
+sed -i 's/^\(priv const LEAST_JOINED: f64 = \).*/\1100.0/' pkg/engine/id_joins.blood
+sed -i 's/^\(priv const ODD_SLOTS: u64 = \).*/\1128/; s/^\(priv const ODD_WORDS: u64 = \).*/\11024/' pkg/parquet/text_words.blood
 sed -i 's/^\(priv const MANY_LEFT: u64 = \).*/\164/' pkg/exec/given_back.blood
 sed -i 's/^\(priv const PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const PARCEL_MATCHES: u64 = \).*/\12/' pkg/exec/parcels.blood
 sed -i 's/^\(priv const LEAST_TWOS: u64 = \).*/\116/' pkg/exec/twos.blood

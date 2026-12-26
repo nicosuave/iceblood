@@ -119,7 +119,7 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | Lists (`INT[]`), fixed-length lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) | Yes | Same type, elements as above | Same type, elements as above |
 | `UNION(...)` | Yes | Struct of `_member` (which one, from 0) and the members, declared | Struct of the same, as in DuckDB |
 | `VARIANT`, `GEOMETRY`, `GEOGRAPHY` | Yes | Same type | Same type |
-| `BIGNUM` | No | Error | Error |
+| `BIGNUM` (alias `VARINT`) | Yes | `VARCHAR`, declared | `VARCHAR` |
 
 Notes:
 - **Declared types**: The column is read as the type in the first column, which a table property keeps. See [Types that Iceberg lacks](tables.md#types-that-iceberg-lacks).
@@ -233,6 +233,7 @@ SELECT trigger_name, table_name, action_timing, event_manipulation, for_each FRO
 - **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
 - **`VARCHAR` operands**: Comparisons, `CASE`, and `COALESCE` cast a constant `VARCHAR` to the type of the other operand, even with an explicit `::VARCHAR`. DuckDB requires a cast.
 - **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error.
+- **`BIGNUM` arithmetic**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`, where DuckDB converts to `DOUBLE`, so its `//` returns a fraction. `BIGNUM` with `FLOAT` gives `DOUBLE`, where DuckDB rounds the `FLOAT` to a `BIGNUM`. Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB` work; DuckDB has none.
 - **Overflow in filters**: `WHERE abs(x) > k` compares the least value of an integer type instead of raising an error.
 - **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`. Casts to such lists, maps, and structs check the names, casts to a `UNION` and inserts into a table don't.
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
@@ -257,7 +258,6 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - `FOREIGN KEY` and `REFERENCES`. [`PRIMARY KEY`, `UNIQUE`, and `CHECK`](tables.md#constraints) are enforced on iceblood's own writes
 - `STORED` generated columns, and `ADD COLUMN` of a generated one. [Virtual ones](tables.md#generated-columns) work
 - Collations of a language (`COLLATE de`, `SET default_collation = 'de'`)
-- `BIGNUM`
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
 - `COMMENT ON` for columns of views and for sequences, types, and macros
