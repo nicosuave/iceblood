@@ -1,5 +1,6 @@
 """remote.py RUNS.csv [LEFT_OUT_ENGINE..]: the tables of the SF10 reports in docs/benchmarks, from every run of the series on R2.
-Cold times are medians over the rounds, warm times over all warm runs; speedups are geometric means of the other engine's time divided by iceblood's."""
+Cold times leave out what the other engines do to open the tables; iceblood opens them inside the query, so its times include it.
+They are medians over the rounds, warm times over all warm runs; speedups are geometric means of the other engine's time divided by iceblood's."""
 import csv, statistics, sys
 from collections import defaultdict
 
@@ -19,8 +20,8 @@ for row in csv.DictReader(open(sys.argv[1])):
         failed.add((engine, query))
         continue
     warm = [float(row[f'warm_{k}_ms']) for k in (1, 2, 3) if row[f'warm_{k}_ms']]
-    runs[engine, query, 'cold'].append(float(row['cold_with_open_ms']))
-    runs[engine, query, 'opened'].append(float(row['cold_ms']))
+    runs[engine, query, 'cold'].append(float(row['cold_ms']))
+    runs[engine, query, 'with opening'].append(float(row['cold_with_open_ms']))
     runs[engine, query, 'warm'] += warm
     # Engines without a cache of data receive it again in every run of the process.
     again = engine in (PLAIN, 'polars', 'datafusion', 'datafusion-pushdown')
@@ -53,19 +54,17 @@ def ratio(engine, ours, kind):
 
 
 print(f'{len(common)} of {len(queries)} queries run in every engine; failed: {sorted(f for f in failed if f[0] in engines) or "none"}\n')
-print('| Engine | Cold | Cold without opening | Warm |\n|---|---:|---:|---:|')
+print('| Engine | Cold | Warm |\n|---|---:|---:|')
 for e in engines:
-    if e in (OURS, PLAIN):
-        print(f'| **{NAMES[e]}** | **{mean(e, "cold"):,.0f} ms** | **{mean(e, "cold"):,.0f} ms** (included) | **{mean(e, "warm"):,.0f} ms** |')
-    else:
-        print(f'| {NAMES[e]} | ' + ' | '.join(f'{mean(e, kind):,.0f} ms' for kind in ('cold', 'opened', 'warm')) + ' |')
+    bold = '**' if e in (OURS, PLAIN) else ''
+    print(f'| {bold}{NAMES[e]}{bold} | ' + ' | '.join(f'{bold}{mean(e, kind):,.0f} ms{bold}' for kind in ('cold', 'warm')) + ' |')
 
-print('\n| iceblood\'s speedup over | Cold | Cold without opening | Warm | Cold, no data cache | Warm, no data cache |\n|---|---:|---:|---:|---:|---:|')
+print('\n| iceblood\'s speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |\n|---|---:|---:|---:|---:|')
 for e in others:
-    print(f'| {NAMES[e]} | ' + ' | '.join([ratio(e, OURS, kind) for kind in ('cold', 'opened', 'warm')] + [ratio(e, PLAIN, kind) for kind in ('cold', 'warm')]) + ' |')
+    print(f'| {NAMES[e]} | ' + ' | '.join(ratio(e, ours, kind) for ours in (OURS, PLAIN) for kind in ('cold', 'warm')) + ' |')
 
 print('\nWhere iceblood is slower (its time, the other):')
-for kind in ('cold', 'opened', 'warm'):
+for kind in ('cold', 'with opening', 'warm'):
     for ours in (OURS, PLAIN):
         for e in others:
             lost = [q for q in common if time[e, q, kind] < time[ours, q, kind]]
@@ -77,9 +76,9 @@ for e in engines:
     each = [sum(r) / 1000 for r in zip(*(runs[e, q, 'cold'] for q in common))]
     print(f'| {NAMES[e]} | ' + ' | '.join(f'{t:.1f} s' for t in each) + f' | {sum(time[e, q, "warm"] for q in common) / 1000:.1f} s | {sum(statistics.median(received[e, q]) for q in common) / 1e9:.1f} GB |')
 
-print('\n| Query | Engine | Cold ms | Without opening ms | Warm ms | Received MB |\n|---|---|---:|---:|---:|---:|')
+print('\n| Query | Engine | Cold ms | With opening ms | Warm ms | Received MB |\n|---|---|---:|---:|---:|---:|')
 for q in queries:
     for e in engines:
         if (e, q) not in failed:
-            opened = '' if e in (OURS, PLAIN) else f'{time[e, q, "opened"]:,.0f}'
-            print(f'| Q{q} | {NAMES[e]} | {time[e, q, "cold"]:,.0f} | {opened} | {time[e, q, "warm"]:,.0f} | {statistics.median(received[e, q]) / 1e6:,.0f} |')
+            opening = '' if e in (OURS, PLAIN) else f'{time[e, q, "with opening"]:,.0f}'
+            print(f'| Q{q} | {NAMES[e]} | {time[e, q, "cold"]:,.0f} | {opening} | {time[e, q, "warm"]:,.0f} | {statistics.median(received[e, q]) / 1e6:,.0f} |')
