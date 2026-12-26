@@ -59,11 +59,13 @@ def file(k, seed, folder, binary):
     r = random.Random(seed * 1009 + k)
     db = duckdb.connect()
     db.execute("SET threads = 1")
-    db.execute(f"CREATE TABLE t AS SELECT id + {1000} * r AS id, i, l, s, m FROM (VALUES {rows(r, r.choice([1, 20, 120]))}) t(id, i, l, s, m), range({r.choice([1, 1, 30])}) x(r)")
+    made = f"SELECT id + 1000 * r AS id, i, l, s, m FROM (VALUES {rows(r, r.choice([1, 20, 120]))}) t(id, i, l, s, m), range({r.choice([1, 1, 30])}) x(r)"
     options = f"(COMPRESSION {r.choice(['snappy', 'zstd', 'uncompressed'])}, ROW_GROUP_SIZE {r.choice([2048, 100000])}, PARQUET_VERSION {r.choice(['v1', 'v2'])})"
     theirs, ours, bad = os.path.join(folder, f"d{k}.parquet"), os.path.join(folder, f"i{k}.parquet"), []
-    db.execute(f"COPY t TO '{theirs}' {options}")
-    wrote = ask(binary, f"COPY (SELECT * FROM '{theirs}') TO '{ours}' {options}")
+    db.execute(f"COPY ({made}) TO '{theirs}' {options}")
+    # What comes out of a file goes into the next one by another way than what a query made.
+    source = made if k % 2 == 0 else f"SELECT * FROM '{theirs}'"
+    wrote = ask(binary, f"COPY ({source}) TO '{ours}' {options}")
     if isinstance(wrote, str):
         return [f"{theirs} can't be copied: {wrote}"]
     for q in QUERIES:
