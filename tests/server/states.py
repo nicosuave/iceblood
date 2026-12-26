@@ -458,7 +458,7 @@ for s in states:
     new = tags(s) - tags(before)
     could = [t for t in turns if t.start <= s.sure and s.first <= t.end + LATE * (t.how == 'unknown') and (not t.made or t[0].text.startswith('call '))]
     named = [t for t in could if any(str(n) in re.findall(r'\d+', x.text) for n in new for x in t)]
-    order = named if new else sorted(could, key=lambda t: (t.how != 'ok', t.how != 'unknown', t.end))
+    order = named if new else sorted(could, key=lambda t: (t.how != 'ok', t.how != 'unknown', not t[0].text.startswith('call '), t.end))
     if s.changed == {'w'}:
         text = f"create or replace view {{w}} as {body(s.tables['w'])}" if s.tables['w'] else 'drop view {w}'
         by = next((t for t in sorted(could, key=lambda t: t.how != 'ok') if t[0].text == text), None)
@@ -522,8 +522,8 @@ for t in turns:
     changes = [x for x in t if not x.text.startswith('select')]
     what = '\n        '.join(shown(x) for x in t) + f'\n      ended {t.how} {t.error}'
     if len(t.made) > 1 and not t[0].text.startswith('call '): wrong(f'made twice: {what}')
-    # An expiry can find the table dropped once it is made, as it removes files afterwards.
-    if t.made and t.how not in ('ok', 'unknown') and not (t.how == '42P01' and t[0].text.startswith('call system.expire')): wrong(f'failed, but its commit is there: {what}')
+    # An expiry can find the table dropped once it is made, as it removes files afterwards, and a cancelled call keeps what it had committed.
+    if t.made and t.how not in ('ok', 'unknown') and not (t.how == '42P01' and t[0].text.startswith('call system.expire') or t.how == '57014' and t[0].text.startswith('call ')): wrong(f'failed, but its commit is there: {what}')
     single = len(t) == 1 and '; ' not in t[0].text and t.how != 'rolled back'
     if t.how == 'ok' and not t.made and changes and not t[0].text.startswith('call ') and single and not without(t): wrong(f'succeeded, but there is no commit: {what}')
     if single and t.how.startswith('42') and not t[0].text.startswith('call ') and not without(t): wrong(f'refused without a reason: {what}')
