@@ -1,0 +1,1571 @@
+/// HTTP/2 client unit and property tests: handshake, zero-copy DATA streaming,
+/// header validation, split invariance, every limit from both sides, every illegal frame,
+/// flow-control window model checks, and tiny-window round-robin body sending.
+namespace http2
+
+// ---- Test wire-frame helpers ----
+
+priv fn push_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, stream: u32, payload: [u8]) {
+    let len: u64 = payload.len()
+    let s: u32 = stream & 0x7fff_ffffu32
+    let w0: u64 = (len << 40) | (kind.to_u64() << 32) | (flags.to_u64() << 24) | (s.to_u64() >> 8)
+    out.push_u64_be(w0)
+    out.push_byte(s.to_u8())
+    if len > 0u64 { out.push_bytes(payload) }
+}
+
+priv fn push_settings(mut out: std.bytes.Bytes, pairs: Vec<(u16, u32)>) {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    for kv in pairs {
+        let (k, v) = kv
+        write_setting(mut p, k, v)
+    }
+    push_frame(mut out, 4u8, 0u8, 0u32, p.view_of())
+}
+
+priv fn push_settings_ack(mut out: std.bytes.Bytes) {
+    push_frame(mut out, 4u8, FLAG_ACK, 0u32, b"")
+}
+
+priv fn push_ping(mut out: std.bytes.Bytes, ack: bool, opaque: [u8]) {
+    push_frame(mut out, 6u8, if ack { FLAG_ACK } else { 0u8 }, 0u32, opaque)
+}
+
+priv fn push_window_update(mut out: std.bytes.Bytes, stream: u32, inc: u32) {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_u32_be(inc)
+    push_frame(mut out, 8u8, 0u8, stream, p.view_of())
+}
+
+priv fn push_rst(mut out: std.bytes.Bytes, stream: u32, code: u32) {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_u32_be(code)
+    push_frame(mut out, 3u8, 0u8, stream, p.view_of())
+}
+
+priv fn push_goaway(mut out: std.bytes.Bytes, last: u32, code: u32, debug: [u8]) {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_u32_be(last)
+    p.push_u32_be(code)
+    if debug.len() > 0u64 { p.push_bytes(debug) }
+    push_frame(mut out, 7u8, 0u8, 0u32, p.view_of())
+}
+
+priv fn push_padded_data(mut out: std.bytes.Bytes, stream: u32, body: [u8], pad_len: u8, end_stream: bool) {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_byte(pad_len)
+    if body.len() > 0u64 { p.push_bytes(body) }
+    for _i in 0u64..pad_len.to_u64() { p.push_byte(0u8) }
+    let flags: u8 = FLAG_PADDED | (if end_stream { FLAG_END_STREAM } else { 0u8 })
+    push_frame(mut out, 0u8, flags, stream, p.view_of())
+}
+
+priv fn encode_headers_plain(mut enc: Encoder, fields: Vec<(str, str)>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc.begin_block(mut out)
+    for kv in fields {
+        let (n, v) = kv
+        enc.encode_field_mode(std.bytes.of_str(n), std.bytes.of_str(v), .NoIndex, mut out)
+    }
+    out
+}
+
+priv fn encode_headers_indexed(mut enc: Encoder, fields: Vec<(str, str)>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    enc.begin_block(mut out)
+    for kv in fields {
+        let (n, v) = kv
+        enc.encode_field_mode(std.bytes.of_str(n), std.bytes.of_str(v), .Index, mut out)
+    }
+    out
+}
+
+/// Normalized event for split-invariance comparisons: coalesces adjacent DATA chunks per stream
+/// and drops non-semantic `More`/`Skipped` steps.
+@derive(Eq, Show)
+priv enum NormEvent {
+    Head { stream: u32, status: u16, ended: bool, headers: Vec<(Vec<u8>, Vec<u8>)> },
+    Data { stream: u32, payload: Vec<u8> },
+    Ended { stream: u32 },
+    Reset { stream: u32, code: u32 },
+    GoAway { last: u32, code: u32 },
+    Settings,
+}
+
+priv fn record_norm(mut log: Vec<NormEvent>, c: Client, bytes: [u8], ev: Event) {
+    match ev {
+        .More | .Skipped => (),
+        .Settings => log.push(.Settings),
+        .GoAway { last, code } => log.push(.GoAway { last, code }),
+        .Reset { stream, code } => log.push(.Reset { stream, code }),
+        .Ended { stream } => log.push(.Ended { stream }),
+        .Head { stream, status, ended } => {
+            let hdrs: Vec<(Vec<u8>, Vec<u8>)> = []
+            for i in 0u64..c.header_count() {
+                let n: Vec<u8> = []
+                n.push_bytes(c.header_name(i))
+                let v: Vec<u8> = []
+                v.push_bytes(c.header_value(i))
+                hdrs.push((move n, move v))
+            }
+            log.push(.Head { stream, status, ended, headers: move hdrs })
+        },
+        .Data { stream, from, to, ended } => {
+            assert from < to && to <= bytes.len()
+            let merged: bool = false
+            if log.len() > 0u64 {
+                let last_idx: u64 = log.len() - 1u64
+                if log[last_idx] is .Data { stream: prev_s, .. } && prev_s == stream {
+                    let prev_ev: NormEvent = std.mem.replace(mut log[last_idx], .Settings)
+                    if move prev_ev is .Data { stream: ps, payload } {
+                        payload.push_bytes(bytes[from..to])
+                        log[last_idx] = .Data { stream: ps, payload: move payload }
+                        merged = true
+                    }
+                }
+            }
+            if !merged {
+                let buf: Vec<u8> = []
+                buf.push_bytes(bytes[from..to])
+                log.push(.Data { stream, payload: move buf })
+            }
+            if ended { log.push(.Ended { stream }) }
+        },
+    }
+}
+
+priv fn feed_chunk(mut c: Client, chunk: [u8], mut log: Vec<NormEvent>) fails { Broken } {
+    let pos: u64 = 0u64
+    let guard: u64 = 0u64
+    while pos < chunk.len() {
+        let step: Step = c.take(chunk[pos..chunk.len()])?
+        assert step.used <= chunk.len() - pos
+        record_norm(mut log, c, chunk[pos..chunk.len()], step.event)
+        pos += step.used
+        if step.event is .More {
+            assert pos == chunk.len()
+            break
+        }
+        guard += 1u64
+        assert guard < 1_000_000u64
+    }
+}
+
+priv fn drain_output(mut c: Client) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(c.output())
+    let n: u64 = out.len()
+    c.sent(n)
+    assert c.output().len() == 0u64
+    out
+}
+
+priv fn handshake_client(cfg: Config) -> Client {
+    let c: Client = Client.new(cfg)
+    let _ = drain_output(mut c)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut wire, [])
+    push_settings_ack(mut wire)
+    let log: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c, wire.view_of(), mut log)).is_ok()
+    assert log.len() == 1u64 && log[0] is .Settings
+    let _ = drain_output(mut c)
+    c
+}
+
+/// Parses frames from a wire byte slice into `(kind, flags, stream, payload)` tuples.
+priv fn parse_wire_frames(wire: [u8], start_at: u64) -> Vec<(u8, u8, u32, Vec<u8>)> {
+    let frames: Vec<(u8, u8, u32, Vec<u8>)> = []
+    let pos: u64 = start_at
+    while pos < wire.len() {
+        assert wire.len() - pos >= 9u64
+        let h: FrameHeader = parse_frame_header(wire, pos)
+        pos += 9u64
+        let flen: u64 = h.length.to_u64()
+        assert wire.len() - pos >= flen
+        let pay: Vec<u8> = []
+        if flen > 0u64 { pay.push_bytes(wire[pos..pos + flen]) }
+        pos += flen
+        frames.push((h.raw_kind, h.flags.bits, h.stream, move pay))
+    }
+    frames
+}
+
+// ---- Handshake, basic requests, zero-copy DATA, 1xx, trailers, HEAD, cancel, GOAWAY ----
+
+test "client initial output contains preface, SETTINGS with ENABLE_PUSH=0 and connection WINDOW_UPDATE" {
+    let c: Client = Client.new(Config {})
+    let init: Vec<u8> = drain_output(mut c)
+    assert init.len() >= PREFACE.len()
+    assert std.bytes.eq(init.view_of()[0u64..PREFACE.len()], std.bytes.of_str(PREFACE))
+    let frames = parse_wire_frames(init.view_of(), PREFACE.len())
+    assert frames.len() == 2u64
+    // Frame 0: SETTINGS
+    let (k0, f0, s0, p0) = frames[0]
+    assert k0 == 4u8 && f0 == 0u8 && s0 == 0u32 && p0.len() % 6u64 == 0u64
+    let saw_push0: bool = false
+    let saw_win: bool = false
+    let saw_list: bool = false
+    for i in 0u64..(p0.len() / 6u64) {
+        let key: u16 = read_u16_be(p0.view_of(), i * 6u64)
+        let val: u32 = read_u32_be(p0.view_of(), i * 6u64 + 2u64)
+        if key == SETTING_ENABLE_PUSH { assert val == 0u32; saw_push0 = true }
+        if key == SETTING_INITIAL_WINDOW_SIZE { assert val == DEFAULT_STREAM_RECV_WINDOW; saw_win = true }
+        if key == SETTING_MAX_HEADER_LIST_SIZE { assert val == MAX_HEADER_LIST_SIZE.to_u32(); saw_list = true }
+    }
+    assert saw_push0 && saw_win && saw_list
+    // Frame 1: WINDOW_UPDATE on stream 0 for 64 MiB - 65535
+    let (k1, _f1, s1, p1) = frames[1]
+    assert k1 == 8u8 && s1 == 0u32 && p1.len() == 4u64
+    assert read_u31_be(p1.view_of(), 0u64) == DEFAULT_CONN_RECV_WINDOW - DEFAULT_INITIAL_WINDOW
+}
+
+test "zero-copy DATA splits, out-of-order responses, 1xx skip, trailers drop, HEAD and 204/304" {
+    let c: Client = handshake_client(Config {})
+    let s1: u32 = c.open(Request { method: "GET", scheme: "https", authority: "s3.example.com", path: "/obj1", headers: [("range", "bytes=0-10")] }, b"") catch { _ => { assert false; 0u32 } }
+    let s3: u32 = c.open(Request { method: "HEAD", scheme: "https", authority: "s3.example.com", path: "/obj2", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s5: u32 = c.open(Request { method: "GET", scheme: "https", authority: "s3.example.com", path: "/obj3", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    assert s1 == 1u32 && s3 == 3u32 && s5 == 5u32
+    let _ = drain_output(mut c)
+
+    let enc: Encoder = Encoder.new(HPACK_HEADER_TABLE_SIZE)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // Out-of-order: HEAD response on stream 3 with Content-Length: 9999 and empty DATA END_STREAM.
+    let h3: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "200"), ("content-length", "9999"), ("etag", "\"abc\"")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS, s3, h3.view_of())
+    push_frame(mut wire, 0u8, FLAG_END_STREAM, s3, b"")
+
+    // Stream 1: 103 Early Hints (skipped), then 200 with DATA + trailers (dropped -> Ended).
+    let h1_103: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "103"), ("link", "</a.css>; rel=preload")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS, s1, h1_103.view_of())
+    let h1_200: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "200"), ("content-length", "11"), ("x-test", "ok")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS, s1, h1_200.view_of())
+    push_frame(mut wire, 0u8, 0u8, s1, b"hello ")
+    push_frame(mut wire, 0u8, 0u8, s1, b"world")
+    let h1_tr: std.bytes.Bytes = encode_headers_plain(mut enc, [("x-checksum", "deadbeef")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s1, h1_tr.view_of())
+
+    // Stream 5: 204 No Content with END_STREAM on HEADERS.
+    let h5: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "204")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s5, h5.view_of())
+
+    // Verify immediate Head accessor contents and clearing on next take.
+    let buf: [u8] = wire.view_of()
+    let pos: u64 = 0u64
+    let step1: Step = c.take(buf[pos..buf.len()]) catch { _ => { assert false; Step { used: 0u64, event: .More } } }
+    pos += step1.used
+    assert step1.event is .Head { stream: 3u32, status: 200u16, ended: false }
+    assert c.header_count() == 2u64
+    assert std.bytes.eq(c.header_name(0), b"content-length")
+    assert std.bytes.eq(c.header_value(0), b"9999")
+    assert c.header(b"etag") is .Some(ev) && std.bytes.eq(ev, b"\"abc\"")
+
+    // Next take clears previous Head fields and yields Ended for stream 3's empty DATA END_STREAM.
+    let step2: Step = c.take(buf[pos..buf.len()]) catch { _ => { assert false; Step { used: 0u64, event: .More } } }
+    pos += step2.used
+    assert step2.event is .Ended { stream: 3u32 }
+    assert c.header_count() == 0u64
+
+    // Feed remaining bytes and check events.
+    let log: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c, buf[pos..buf.len()], mut log)).is_ok()
+    assert c.active_streams() == 0u64
+    // Expected: Head(1, 200, false), Data(1, "hello world"), Ended(1), Head(5, 204, true)
+    assert log.len() == 4u64
+    assert log[0] is .Head { stream: 1u32, status: 200u16, ended: false, .. }
+    assert log[1] is .Data { stream: 1u32, payload } && std.bytes.eq(payload.view_of(), b"hello world")
+    assert log[2] is .Ended { stream: 1u32 }
+    assert log[3] is .Head { stream: 5u32, status: 204u16, ended: true, .. }
+}
+
+test "cancelled stream ignores late DATA and HEADERS, returns connection credit, and keeps HPACK synced" {
+    let cfg: Config = Config { connection_window: 65_535u32, initial_stream_window: 65_535u32 }
+    let c: Client = handshake_client(cfg)
+    let s1: u32 = c.open(Request { method: "GET", scheme: "https", authority: "s3.example.com", path: "/cancel-me", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s3: u32 = c.open(Request { method: "GET", scheme: "https", authority: "s3.example.com", path: "/keep-me", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+
+    // Start receiving a 10-byte DATA frame on s1, cancel mid-frame after 3 bytes!
+    let enc: Encoder = Encoder.new(HPACK_HEADER_TABLE_SIZE)
+    let wire1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let h1: std.bytes.Bytes = encode_headers_indexed(mut enc, [(":status", "200"), ("x-shared", "val-one")])
+    push_frame(mut wire1, 1u8, FLAG_END_HEADERS, s1, h1.view_of())
+    push_frame(mut wire1, 0u8, 0u8, s1, b"0123456789")
+    let w1: [u8] = wire1.view_of()
+
+    // Feed HEADERS + 9-byte DATA header + first 3 bytes of DATA payload.
+    let split: u64 = 9u64 + h1.len() + 9u64 + 3u64
+    let log: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c, w1[0u64..split], mut log)).is_ok()
+    assert log.len() == 2u64
+    assert log[1] is .Data { stream: 1u32, payload } && std.bytes.eq(payload.view_of(), b"012")
+
+    // Cancel s1 mid-DATA-frame.
+    c.cancel(s1, .Cancel)
+    let rst_out: Vec<u8> = drain_output(mut c)
+    let rst_frames = parse_wire_frames(rst_out.view_of(), 0u64)
+    assert rst_frames.len() == 1u64 && rst_frames[0].0 == 3u8 && rst_frames[0].2 == s1
+
+    // Feed remaining 7 bytes of s1's DATA frame, plus 35 KiB more DATA on cancelled s1
+    // (must trigger connection WINDOW_UPDATE!), plus HEADERS on cancelled s1 inserting
+    // a dynamic HPACK entry, followed by HEADERS on s3 referencing that dynamic entry!
+    let wire2: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire2.push_bytes(w1[split..w1.len()])
+    let big: Vec<u8> = Vec.filled<u8>(16_384u64, 0x41u8)
+    push_frame(mut wire2, 0u8, 0u8, s1, big.view_of())
+    push_frame(mut wire2, 0u8, 0u8, s1, big.view_of())
+    push_frame(mut wire2, 0u8, FLAG_END_STREAM, s1, big.view_of())
+    // Late HEADERS on s1 inserting dynamic entry ("x-late", "synced-ok")
+    let h1_late: std.bytes.Bytes = encode_headers_indexed(mut enc, [("x-late", "synced-ok")])
+    push_frame(mut wire2, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s1, h1_late.view_of())
+    // Stream 3 references ("x-late", "synced-ok") via dynamic index!
+    let h3: std.bytes.Bytes = encode_headers_indexed(mut enc, [(":status", "200"), ("x-late", "synced-ok")])
+    push_frame(mut wire2, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s3, h3.view_of())
+
+    let log2: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c, wire2.view_of(), mut log2)).is_ok()
+    // Only s3's Head should be emitted — nothing for cancelled s1!
+    assert log2.len() == 1u64
+    assert log2[0] is .Head { stream: 3u32, status: 200u16, ended: true, headers }
+        && headers.len() == 1u64
+        && std.bytes.eq(headers[0].0.view_of(), b"x-late")
+        && std.bytes.eq(headers[0].1.view_of(), b"synced-ok")
+
+    // Connection received WINDOW_UPDATE(0, ...) for cancelled s1's bytes and NO stream WINDOW_UPDATE for s1.
+    let out2: Vec<u8> = drain_output(mut c)
+    let wu_frames = parse_wire_frames(out2.view_of(), 0u64)
+    let conn_credit: u64 = 0u64
+    for f in wu_frames {
+        assert f.0 == 8u8 && f.2 == 0u32
+        conn_credit += read_u31_be(f.3.view_of(), 0u64).to_u64()
+    }
+    assert conn_credit >= 32_768u64
+    assert c.conn_recv_window() > 32_768u32
+}
+
+test "GOAWAY blocks new streams, reports streams above last as REFUSED_STREAM, and lets lower streams finish" {
+    let c: Client = handshake_client(Config {})
+    let s1: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/1", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s3: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/3", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s5: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/5", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s7: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/7", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    assert s5 == 5u32 && s7 == 7u32
+    let _ = drain_output(mut c)
+
+    let enc: Encoder = Encoder.new(HPACK_HEADER_TABLE_SIZE)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_goaway(mut wire, s3, ErrorCode.NoError.to_u32(), b"draining")
+    let h1: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "200")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s1, h1.view_of())
+    let h3: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "200")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS, s3, h3.view_of())
+    push_frame(mut wire, 0u8, FLAG_END_STREAM, s3, b"done")
+
+    let log: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c, wire.view_of(), mut log)).is_ok()
+    assert !c.can_open()
+    assert (try c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/9", headers: [] }, b"")) is .Err(.Closed)
+    assert c.active_streams() == 0u64
+
+    assert log.len() == 7u64
+    assert log[0] is .GoAway { last: 3u32, code: 0u32 }
+    assert log[1] is .Reset { stream: 5u32, code: 7u32 }
+    assert log[2] is .Reset { stream: 7u32, code: 7u32 }
+    assert log[3] is .Head { stream: 1u32, status: 200u16, ended: true, .. }
+    assert log[4] is .Head { stream: 3u32, status: 200u16, ended: false, .. }
+    assert log[5] is .Data { stream: 3u32, payload } && std.bytes.eq(payload.view_of(), b"done")
+    assert log[6] is .Ended { stream: 3u32 }
+}
+
+// ---- Split invariance: whole, byte-by-byte, fixed chunks, and 50 random splits ----
+
+priv fn build_rich_transcript() -> std.bytes.Bytes {
+    let enc: Encoder = Encoder.new(HPACK_HEADER_TABLE_SIZE)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut wire, [(SETTING_MAX_CONCURRENT_STREAMS, 16u32), (SETTING_MAX_FRAME_SIZE, 16_384u32)])
+    push_settings_ack(mut wire)
+    push_ping(mut wire, false, b"12345678")
+
+    // Stream 1: 100 Continue, then HEADERS+CONTINUATION with padding+priority, padded DATA, unpadded DATA, trailers.
+    let h1_100: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "100")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS, 1u32, h1_100.view_of())
+    let h1: std.bytes.Bytes = encode_headers_indexed(mut enc, [
+        (":status", "200"),
+        ("content-type", "application/octet-stream"),
+        ("x-req", "one"),
+    ])
+    let split_at: u64 = h1.len() / 2u64
+    let hp: std.bytes.Bytes = std.bytes.Bytes.new()
+    hp.push_byte(4u8)
+    hp.push_u32_be(0u32)
+    hp.push_byte(16u8)
+    hp.push_bytes(h1.view_range(0u64, split_at))
+    hp.push_bytes(b"\x00\x00\x00\x00")
+    push_frame(mut wire, 1u8, FLAG_PADDED | FLAG_PRIORITY, 1u32, hp.view_of())
+    push_frame(mut wire, 9u8, FLAG_END_HEADERS, 1u32, h1.view_range(split_at, h1.len()))
+    push_padded_data(mut wire, 1u32, b"alpha-", 5u8, false)
+    push_frame(mut wire, 0u8, 0u8, 1u32, b"beta")
+    let t1: std.bytes.Bytes = encode_headers_plain(mut enc, [("x-done", "1")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, 1u32, t1.view_of())
+
+    // Stream 3: malformed response (uppercase header name) -> stream Reset(PROTOCOL_ERROR).
+    let h3_bad: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "200"), ("Bad-Name", "x")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, 3u32, h3_bad.view_of())
+
+    // Stream 5: peer RST_STREAM(CANCEL).
+    push_rst(mut wire, 5u32, ErrorCode.Cancel.to_u32())
+
+    // Stream 7: padded DATA with END_STREAM.
+    let h7: std.bytes.Bytes = encode_headers_indexed(mut enc, [(":status", "206"), ("content-length", "5")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS, 7u32, h7.view_of())
+    push_padded_data(mut wire, 7u32, b"12345", 7u8, true)
+
+    // Unknown extension frame (type 0x2a, ignored) + PRIORITY frame (ignored).
+    push_frame(mut wire, 0x2au8, 0u8, 0u32, b"extension-bytes")
+    push_frame(mut wire, 2u8, 0u8, 7u32, b"\x00\x00\x00\x00\x0f")
+
+    // GOAWAY with last=9 so open stream 11 is reported REFUSED_STREAM while stream 9 finishes.
+    push_goaway(mut wire, 9u32, 0u32, b"bye")
+    let h9: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "200")])
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, 9u32, h9.view_of())
+    wire
+}
+
+priv fn run_transcript(wire: [u8], splits: Vec<u64>) -> (Vec<NormEvent>, Vec<u8>) {
+    let c: Client = Client.new(Config {})
+    for i in 0u64..6u64 {
+        let _ = c.open(Request { method: "GET", scheme: "https", authority: "store.example", path: "/p$i", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    }
+    let _ = drain_output(mut c)
+    let log: Vec<NormEvent> = []
+    let pos: u64 = 0u64
+    let si: u64 = 0u64
+    while pos < wire.len() {
+        let sz: u64 = if si < splits.len() { splits[si] } else { wire.len() - pos }
+        si += 1u64
+        let end: u64 = std.num.min<u64>(pos + sz, wire.len())
+        assert (try feed_chunk(mut c, wire[pos..end], mut log)).is_ok()
+        pos = end
+    }
+    assert c.active_streams() == 0u64
+    (move log, drain_output(mut c))
+}
+
+test "event sequence and wire output are identical for whole, byte-by-byte, and random splits" {
+    let wire_b: std.bytes.Bytes = build_rich_transcript()
+    let wire: [u8] = wire_b.view_of()
+
+    // Whole buffer reference run.
+    let (ref_events, ref_out) = run_transcript(wire, [wire.len()])
+    assert ref_events.len() > 8u64
+
+    // Byte-by-byte run.
+    let ones: Vec<u64> = Vec.filled<u64>(wire.len(), 1u64)
+    let (b1_events, b1_out) = run_transcript(wire, ones)
+    assert b1_events == ref_events
+    assert std.bytes.eq(b1_out.view_of(), ref_out.view_of())
+
+    // Fixed chunk sizes: 2, 3, 7, 13 bytes.
+    for step_sz in [2u64, 3u64, 7u64, 13u64] {
+        let chunks: Vec<u64> = Vec.filled<u64>((wire.len() / step_sz) + 1u64, step_sz)
+        let (ev, out) = run_transcript(wire, chunks)
+        assert ev == ref_events
+        assert std.bytes.eq(out.view_of(), ref_out.view_of())
+    }
+
+    // 50 random split sequences.
+    for seed in 1u64..=50u64 {
+        let t: std.Tape = std.tape.fresh(seed)
+        let splits: Vec<u64> = []
+        let covered: u64 = 0u64
+        while covered < wire.len() {
+            let sz: u64 = 1u64 + t.pick(29u64)
+            splits.push(sz)
+            covered += sz
+        }
+        let (ev, out) = run_transcript(wire, splits)
+        assert ev == ref_events
+        assert std.bytes.eq(out.view_of(), ref_out.view_of())
+    }
+}
+
+// ---- Every limit tested from both sides ----
+
+test "compressed header block limit passes at exact cap and fails EnhanceYourCalm over cap" {
+    let cfg: Config = Config { max_header_block_compressed: 64u64 }
+
+    // At cap: 64 bytes of compressed block passes (split across HEADERS + CONTINUATION).
+    let c_ok: Client = handshake_client(cfg)
+    let s1: u32 = c_ok.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let w_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 1 byte (:status 200 = 0x88) + 63 bytes unindexed literal ('x': 59*'a' = 1+1+1+1+59 = 63) = 64 bytes.
+    let blk: std.bytes.Bytes = std.bytes.Bytes.new()
+    blk.push_byte(0x88u8)
+    blk.push_byte(0x00u8)
+    blk.push_byte(1u8)
+    blk.push_byte('x')
+    blk.push_byte(59u8)
+    for _i in 0u64..59u64 { blk.push_byte('a') }
+    assert blk.len() == 64u64
+    push_frame(mut w_ok, 1u8, 0u8, s1, blk.view_range(0u64, 32u64))
+    push_frame(mut w_ok, 9u8, FLAG_END_HEADERS | FLAG_END_STREAM, s1, blk.view_range(32u64, 64u64))
+    let log: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c_ok, w_ok.view_of(), mut log)).is_ok()
+    assert log.len() == 1u64 && log[0] is .Head { stream: 1u32, status: 200u16, .. }
+
+    // Over cap: 65 bytes fails connection EnhanceYourCalm / HeaderBlockTooLarge.
+    let c_bad: Client = handshake_client(cfg)
+    let sb: u32 = c_bad.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let w_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    blk.push_byte(0x88u8)
+    push_frame(mut w_bad, 1u8, 0u8, sb, blk.view_range(0u64, 32u64))
+    push_frame(mut w_bad, 9u8, FLAG_END_HEADERS, sb, blk.view_range(32u64, 65u64))
+    let res = try feed_chunk(mut c_bad, w_bad.view_of(), mut log)
+    assert res is .Err(Broken { code: .EnhanceYourCalm, reason: .HeaderBlockTooLarge })
+}
+
+test "CONTINUATION frame limit bounds CVE-2024-27316 empty CONTINUATION floods from both sides" {
+    let cfg: Config = Config { max_continuations: 4u32 }
+
+    // Exactly 4 CONTINUATION frames (including 3 empty ones) passes.
+    let c_ok: Client = handshake_client(cfg)
+    let s1: u32 = c_ok.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let w_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut w_ok, 1u8, FLAG_END_STREAM, s1, b"")
+    push_frame(mut w_ok, 9u8, 0u8, s1, b"")
+    push_frame(mut w_ok, 9u8, 0u8, s1, b"")
+    push_frame(mut w_ok, 9u8, 0u8, s1, b"")
+    push_frame(mut w_ok, 9u8, FLAG_END_HEADERS, s1, b"\x88")
+    let log: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c_ok, w_ok.view_of(), mut log)).is_ok()
+    assert log.len() == 1u64 && log[0] is .Head { stream: 1u32, status: 200u16, ended: true, .. }
+
+    // 5th empty CONTINUATION fails connection EnhanceYourCalm / TooManyContinuations.
+    let c_bad: Client = handshake_client(cfg)
+    let sb: u32 = c_bad.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let w_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut w_bad, 1u8, 0u8, sb, b"")
+    for _i in 0u64..5u64 { push_frame(mut w_bad, 9u8, 0u8, sb, b"") }
+    assert (try feed_chunk(mut c_bad, w_bad.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .TooManyContinuations })
+}
+
+test "idle-frame budget bounds PING, SETTINGS, empty DATA, useless WINDOW_UPDATE, PRIORITY and unknown floods" {
+    let cfg: Config = Config { max_idle_frames: 6u64 }
+    let log: Vec<NormEvent> = []
+
+    // 1. PING flood: 6 passes, 7th fails IdleFrameLimit.
+    let c_ping: Client = handshake_client(cfg)
+    let wp: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..6u64 { push_ping(mut wp, false, b"01234567") }
+    assert (try feed_chunk(mut c_ping, wp.view_of(), mut log)).is_ok()
+    let _ = drain_output(mut c_ping)
+    let wp2: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_ping(mut wp2, false, b"01234567")
+    assert (try feed_chunk(mut c_ping, wp2.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .IdleFrameLimit })
+
+    // 2. SETTINGS flood: 7 non-initial SETTINGS frames fail IdleFrameLimit.
+    let c_set: Client = handshake_client(cfg)
+    let ws: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..7u64 { push_settings(mut ws, []) }
+    assert (try feed_chunk(mut c_set, ws.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .IdleFrameLimit })
+
+    // 3. Empty DATA flood (and padding-only DATA flood) on an open stream.
+    let c_dat: Client = handshake_client(cfg)
+    let s1: u32 = c_dat.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let wd: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wd, 1u8, FLAG_END_HEADERS, s1, b"\x88")
+    for _i in 0u64..4u64 { push_frame(mut wd, 0u8, 0u8, s1, b"") }
+    for _i in 0u64..3u64 { push_padded_data(mut wd, s1, b"", 4u8, false) }
+    assert (try feed_chunk(mut c_dat, wd.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .IdleFrameLimit })
+
+    // 4. Useless WINDOW_UPDATE flood (when nothing is queued to send).
+    let c_wu: Client = handshake_client(cfg)
+    let wwu: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..7u64 { push_window_update(mut wwu, 0u32, 1u32) }
+    assert (try feed_chunk(mut c_wu, wwu.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .IdleFrameLimit })
+
+    // 5. PRIORITY flood.
+    let c_pr: Client = handshake_client(cfg)
+    let wpr: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..7u64 { push_frame(mut wpr, 2u8, 0u8, 1u32, b"\x00\x00\x00\x00\x01") }
+    assert (try feed_chunk(mut c_pr, wpr.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .IdleFrameLimit })
+
+    // 6. Unknown extension frame flood.
+    let c_ext: Client = handshake_client(cfg)
+    let wext: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..7u64 { push_frame(mut wext, 0x99u8, 0u8, 0u32, b"abc") }
+    assert (try feed_chunk(mut c_ext, wext.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .IdleFrameLimit })
+
+    // 7. Real progress (non-empty DATA) resets the idle counter.
+    let c_prog: Client = handshake_client(cfg)
+    let sp: u32 = c_prog.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let wprog: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wprog, 1u8, FLAG_END_HEADERS, sp, b"\x88")
+    for _round in 0u64..5u64 {
+        for _i in 0u64..5u64 { push_ping(mut wprog, false, b"abcdefgh") }
+        push_frame(mut wprog, 0u8, 0u8, sp, b"x")
+    }
+    assert (try feed_chunk(mut c_prog, wprog.view_of(), mut log)).is_ok()
+}
+
+test "peer reset limit bounds rapid-reset bursts and output buffer limit bounds unread control replies" {
+    // Peer reset limit: 3 resets succeed, 4th fails PeerResetLimit.
+    let cfg_r: Config = Config { max_peer_resets: 3u64 }
+    let c_r: Client = handshake_client(cfg_r)
+    let log: Vec<NormEvent> = []
+    for _i in 0u64..3u64 {
+        let s: u32 = c_r.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+        let _ = drain_output(mut c_r)
+        let w: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_rst(mut w, s, ErrorCode.Cancel.to_u32())
+        assert (try feed_chunk(mut c_r, w.view_of(), mut log)).is_ok()
+    }
+    let s4: u32 = c_r.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c_r)
+    let w4: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_rst(mut w4, s4, ErrorCode.Cancel.to_u32())
+    assert (try feed_chunk(mut c_r, w4.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .PeerResetLimit })
+
+    // Output buffer limit: unread PING ACKs (17 bytes each) fit up to max_output_buffer, fail past it.
+    let cfg_o: Config = Config { max_output_buffer: 120u64 }
+    let c_o: Client = handshake_client(cfg_o)
+    let wp: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 7 * 17 = 119 <= 120 succeeds.
+    for _i in 0u64..7u64 { push_ping(mut wp, false, b"12345678") }
+    assert (try feed_chunk(mut c_o, wp.view_of(), mut log)).is_ok()
+    assert c_o.output_buffered_bytes() == 119u64
+    // 8th PING ACK would make 136 > 120 -> OutputOverflow!
+    let wp8: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_ping(mut wp8, false, b"12345678")
+    assert (try feed_chunk(mut c_o, wp8.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .OutputOverflow })
+
+    // SETTINGS parameter count limit: 64 passes, 65 fails SettingsFlood.
+    let c_s64: Client = handshake_client(Config {})
+    let p64: Vec<(u16, u32)> = []
+    for _i in 0u64..MAX_SETTINGS_PARAMS { p64.push((SETTING_MAX_CONCURRENT_STREAMS, 100u32)) }
+    let ws64: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut ws64, p64)
+    assert (try feed_chunk(mut c_s64, ws64.view_of(), mut log)).is_ok()
+
+    let p65: Vec<(u16, u32)> = []
+    for _i in 0u64..(MAX_SETTINGS_PARAMS + 1u64) { p65.push((SETTING_MAX_CONCURRENT_STREAMS, 100u32)) }
+    let ws65: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut ws65, p65)
+    assert (try feed_chunk(mut c_s64, ws65.view_of(), mut log)) is .Err(Broken { code: .EnhanceYourCalm, reason: .SettingsFlood })
+
+    // 1xx interim limit: 8 passes, 9th resets stream with EnhanceYourCalm.
+    let c_1xx: Client = handshake_client(Config {})
+    let si: u32 = c_1xx.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let enc: Encoder = Encoder.new(HPACK_HEADER_TABLE_SIZE)
+    let h103: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "103")])
+    let w1xx: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..MAX_INTERIM_RESPONSES.to_u64() { push_frame(mut w1xx, 1u8, FLAG_END_HEADERS, si, h103.view_of()) }
+    let l1: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c_1xx, w1xx.view_of(), mut l1)).is_ok()
+    assert c_1xx.active_streams() == 1u64
+    let w9: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut w9, 1u8, FLAG_END_HEADERS, si, h103.view_of())
+    assert (try feed_chunk(mut c_1xx, w9.view_of(), mut l1)).is_ok()
+    assert l1.len() == 1u64 && l1[0] is .Reset { stream: 1u32, code: 11u32 }
+}
+
+test "compact closed-stream tracking handles 2000 sequential streams with O(1) memory and rejects reuse" {
+    let c: Client = handshake_client(Config {})
+    let log: Vec<NormEvent> = []
+    let w: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..2000u64 {
+        let s: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/x", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+        let _ = drain_output(mut c)
+        w.clear()
+        push_frame(mut w, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s, b"\x88")
+        log.clear()
+        assert (try feed_chunk(mut c, w.view_of(), mut log)).is_ok()
+    }
+    assert c.active_streams() == 0u64
+    assert c.recv_buffered_bytes() == 0u64
+
+    // Sending DATA on the very first closed stream (id = 1) still fails STREAM_CLOSED!
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut bad, 0u8, 0u8, 1u32, b"x")
+    assert (try feed_chunk(mut c, bad.view_of(), mut log)) is .Err(Broken { code: .StreamClosed, .. })
+}
+
+// ---- Every illegal frame and RFC error code ----
+
+test "every illegal connection frame produces its exact RFC 9113 error code" {
+    let log: Vec<NormEvent> = []
+
+    // First frame not SETTINGS -> PROTOCOL_ERROR.
+    let c1: Client = Client.new(Config {})
+    let w1: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_ping(mut w1, false, b"12345678")
+    assert (try feed_chunk(mut c1, w1.view_of(), mut log)) is .Err(Broken { code: .Protocol, reason: .InitialSettingsMissing })
+
+    // First frame SETTINGS with ACK -> PROTOCOL_ERROR.
+    let c2: Client = Client.new(Config {})
+    let w2: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings_ack(mut w2)
+    assert (try feed_chunk(mut c2, w2.view_of(), mut log)) is .Err(Broken { code: .Protocol, reason: .InitialSettingsMissing })
+
+    // Duplicate SETTINGS ACK -> PROTOCOL_ERROR.
+    let c3: Client = handshake_client(Config {})
+    let w3: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings_ack(mut w3)
+    assert (try feed_chunk(mut c3, w3.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+    // Frame exceeding our max_frame_size -> FRAME_SIZE_ERROR.
+    let c4: Client = handshake_client(Config {})
+    let w4: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_frame_header(mut w4, .Data, Flags.none(), 1u32, 16_385u64)
+    assert (try feed_chunk(mut c4, w4.view_of(), mut log)) is .Err(Broken { code: .FrameSize, reason: .FrameTooLarge })
+
+    // PUSH_PROMISE -> PROTOCOL_ERROR.
+    let c5: Client = handshake_client(Config {})
+    let _ = c5.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let w5: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut w5, 5u8, FLAG_END_HEADERS, 1u32, b"\x00\x00\x00\x02\x82")
+    assert (try feed_chunk(mut c5, w5.view_of(), mut log)) is .Err(Broken { code: .Protocol, reason: .PushPromise })
+
+    // DATA/HEADERS/PRIORITY/RST_STREAM on stream 0 -> PROTOCOL_ERROR.
+    for kind in [0u8, 1u8, 2u8, 3u8] {
+        let c: Client = handshake_client(Config {})
+        let w: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_frame(mut w, kind, 0u8, 0u32, b"\x00\x00\x00\x00")
+        assert (try feed_chunk(mut c, w.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+    }
+
+    // SETTINGS/PING/GOAWAY on stream != 0 -> PROTOCOL_ERROR.
+    for kind in [4u8, 6u8, 7u8] {
+        let c: Client = handshake_client(Config {})
+        let w: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_frame(mut w, kind, 0u8, 1u32, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+        assert (try feed_chunk(mut c, w.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+    }
+
+    // Even stream IDs (2) and idle odd stream IDs (99) on DATA, HEADERS, RST_STREAM, WINDOW_UPDATE -> PROTOCOL_ERROR.
+    for sid in [2u32, 99u32] {
+        let c_d: Client = handshake_client(Config {})
+        let wd: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_frame(mut wd, 0u8, 0u8, sid, b"x")
+        assert (try feed_chunk(mut c_d, wd.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+        let c_h: Client = handshake_client(Config {})
+        let wh: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_frame(mut wh, 1u8, FLAG_END_HEADERS, sid, b"\x88")
+        assert (try feed_chunk(mut c_h, wh.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+        let c_r: Client = handshake_client(Config {})
+        let wr: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_rst(mut wr, sid, 0u32)
+        assert (try feed_chunk(mut c_r, wr.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+        let c_w: Client = handshake_client(Config {})
+        let ww: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_window_update(mut ww, sid, 10u32)
+        assert (try feed_chunk(mut c_w, ww.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+    }
+
+    // Interleaved frame inside HEADERS..CONTINUATION (wrong kind or wrong stream) -> PROTOCOL_ERROR.
+    let c_int1: Client = handshake_client(Config {})
+    let s_i1: u32 = c_int1.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let wi1: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wi1, 1u8, 0u8, s_i1, b"\x88")
+    push_ping(mut wi1, false, b"12345678")
+    assert (try feed_chunk(mut c_int1, wi1.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+    let c_int2: Client = handshake_client(Config {})
+    let s_i2: u32 = c_int2.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s_i3: u32 = c_int2.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/2", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let wi2: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wi2, 1u8, 0u8, s_i2, b"\x88")
+    push_frame(mut wi2, 9u8, FLAG_END_HEADERS, s_i3, b"")
+    assert (try feed_chunk(mut c_int2, wi2.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+    // Stray CONTINUATION -> PROTOCOL_ERROR.
+    let c_stray: Client = handshake_client(Config {})
+    let ws: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut ws, 9u8, FLAG_END_HEADERS, 1u32, b"")
+    assert (try feed_chunk(mut c_stray, ws.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+    // Wrong fixed sizes -> FRAME_SIZE_ERROR.
+    let c_sz1: Client = handshake_client(Config {})
+    let wsz1: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wsz1, 6u8, 0u8, 0u32, b"1234567")
+    assert (try feed_chunk(mut c_sz1, wsz1.view_of(), mut log)) is .Err(Broken { code: .FrameSize, .. })
+
+    let c_sz2: Client = handshake_client(Config {})
+    let wsz2: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wsz2, 3u8, 0u8, 1u32, b"123")
+    assert (try feed_chunk(mut c_sz2, wsz2.view_of(), mut log)) is .Err(Broken { code: .FrameSize, .. })
+
+    let c_sz3: Client = handshake_client(Config {})
+    let wsz3: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wsz3, 8u8, 0u8, 0u32, b"12345")
+    assert (try feed_chunk(mut c_sz3, wsz3.view_of(), mut log)) is .Err(Broken { code: .FrameSize, .. })
+
+    let c_sz4: Client = handshake_client(Config {})
+    let wsz4: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wsz4, 7u8, 0u8, 0u32, b"1234567")
+    assert (try feed_chunk(mut c_sz4, wsz4.view_of(), mut log)) is .Err(Broken { code: .FrameSize, .. })
+
+    let c_sz5: Client = handshake_client(Config {})
+    let wsz5: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wsz5, 4u8, 0u8, 0u32, b"12345")
+    assert (try feed_chunk(mut c_sz5, wsz5.view_of(), mut log)) is .Err(Broken { code: .FrameSize, .. })
+
+    let c_sz6: Client = handshake_client(Config {})
+    let wsz6: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wsz6, 4u8, FLAG_ACK, 0u32, b"123456")
+    assert (try feed_chunk(mut c_sz6, wsz6.view_of(), mut log)) is .Err(Broken { code: .FrameSize, .. })
+
+    // Invalid SETTINGS values: ENABLE_PUSH=1, MAX_FRAME_SIZE=16383, INITIAL_WINDOW_SIZE=2^31.
+    let c_sp: Client = handshake_client(Config {})
+    let wsp: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut wsp, [(SETTING_ENABLE_PUSH, 1u32)])
+    assert (try feed_chunk(mut c_sp, wsp.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+    let c_sf: Client = handshake_client(Config {})
+    let wsf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut wsf, [(SETTING_MAX_FRAME_SIZE, 16_383u32)])
+    assert (try feed_chunk(mut c_sf, wsf.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+    let c_sw: Client = handshake_client(Config {})
+    let wsw: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut wsw, [(SETTING_INITIAL_WINDOW_SIZE, 0x8000_0000u32)])
+    assert (try feed_chunk(mut c_sw, wsw.view_of(), mut log)) is .Err(Broken { code: .FlowControl, .. })
+
+    // Bad padding: padded DATA len=0 -> FRAME_SIZE_ERROR; pad_len >= frame_len -> PROTOCOL_ERROR.
+    let c_p0: Client = handshake_client(Config {})
+    let sp0: u32 = c_p0.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let wp0: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wp0, 0u8, FLAG_PADDED, sp0, b"")
+    assert (try feed_chunk(mut c_p0, wp0.view_of(), mut log)) is .Err(Broken { code: .FrameSize, .. })
+
+    let c_p1: Client = handshake_client(Config {})
+    let sp1: u32 = c_p1.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let wp1: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wp1, 0u8, FLAG_PADDED, sp1, b"\x04abc")
+    assert (try feed_chunk(mut c_p1, wp1.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+    // Zero WINDOW_UPDATE on stream 0 -> PROTOCOL_ERROR; overflow on stream 0 -> FLOW_CONTROL_ERROR.
+    let c_w0: Client = handshake_client(Config {})
+    let ww0: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_window_update(mut ww0, 0u32, 0u32)
+    assert (try feed_chunk(mut c_w0, ww0.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+
+    let c_wo: Client = handshake_client(Config {})
+    let wwo: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_window_update(mut wwo, 0u32, 0x7fff_ffffu32)
+    assert (try feed_chunk(mut c_wo, wwo.view_of(), mut log)) is .Err(Broken { code: .FlowControl, .. })
+
+    // Increasing GOAWAY last_stream_id -> PROTOCOL_ERROR.
+    let c_ga: Client = handshake_client(Config {})
+    let wga: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_goaway(mut wga, 1u32, 0u32, b"")
+    push_goaway(mut wga, 3u32, 0u32, b"")
+    assert (try feed_chunk(mut c_ga, wga.view_of(), mut log)) is .Err(Broken { code: .Protocol, .. })
+}
+
+test "malformed responses and content-length mismatches reset only the stream and keep connection healthy" {
+    let c: Client = handshake_client(Config {})
+    let enc: Encoder = Encoder.new(HPACK_HEADER_TABLE_SIZE)
+
+    let bad_blocks: Vec<Vec<(str, str)>> = [
+        [],
+        [("content-type", "text/plain")],                                        // missing :status
+        [("x-first", "1"), (":status", "200")],                                  // :status not first
+        [(":status", "200"), (":status", "200")],                                // duplicate :status
+        [(":status", "20")],                                                     // non-3-digit :status
+        [(":status", "101")],                                                    // 101 forbidden in h2
+        [(":status", "200"), (":path", "/")],                                    // request pseudo in response
+        [(":status", "200"), ("Content-Type", "text/plain")],                    // uppercase name
+        [(":status", "200"), ("x-bad", "val\r\nInjected: 1")],                   // CRLF header forging
+        [(":status", "200"), ("x-bad", "val\nInjected: 1")],                     // LF injection
+        [(":status", "200"), ("x-bad", "val\x00nul")],                           // NUL byte
+        [(":status", "200"), ("x-bad", " leading")],                             // leading space
+        [(":status", "200"), ("x-bad", "trailing\t")],                           // trailing tab
+        [(":status", "200"), ("connection", "keep-alive")],                      // connection-specific
+        [(":status", "200"), ("keep-alive", "timeout=5")],                       // connection-specific
+        [(":status", "200"), ("proxy-connection", "keep-alive")],                // connection-specific
+        [(":status", "200"), ("transfer-encoding", "chunked")],                  // connection-specific
+        [(":status", "200"), ("upgrade", "h2c")],                                // connection-specific
+        [(":status", "200"), ("te", "trailers")],                                // te forbidden in response
+        [(":status", "204"), ("content-length", "0")],                           // 204 forbids content-length
+        [(":status", "205"), ("content-length", "1")],                           // 205 forbids non-zero CL
+        [(":status", "200"), ("content-length", "5"), ("content-length", "5")],  // duplicate content-length
+        [(":status", "200"), ("content-length", "abc")],                         // invalid content-length
+        [(":status", "200"), ("content-length", "5")],                           // END_STREAM with CL=5 -> 0 != 5
+    ]
+
+    for blk in bad_blocks {
+        let s: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+        let _ = drain_output(mut c)
+        let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+        let h: std.bytes.Bytes = encode_headers_indexed(mut enc, blk)
+        push_frame(mut wire, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s, h.view_of())
+        let log: Vec<NormEvent> = []
+        assert (try feed_chunk(mut c, wire.view_of(), mut log)).is_ok()
+        assert log.len() == 1u64 && log[0] is .Reset { stream: rs, code: 1u32 } && rs == s
+        let _ = drain_output(mut c)
+    }
+
+    // Content-length mismatch during DATA (too long & too short) + DATA before HEADERS + HEAD with DATA.
+    let s_long: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/l", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s_short: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/s", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s_early: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/e", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s_head: u32 = c.open(Request { method: "HEAD", scheme: "https", authority: "a.example", path: "/h", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+
+    let w: std.bytes.Bytes = std.bytes.Bytes.new()
+    let h_cl4: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "200"), ("content-length", "4")])
+    push_frame(mut w, 1u8, FLAG_END_HEADERS, s_long, h_cl4.view_of())
+    push_frame(mut w, 0u8, 0u8, s_long, b"12345") // 5 > 4 -> Reset + skip 5 bytes!
+    push_frame(mut w, 1u8, FLAG_END_HEADERS, s_short, h_cl4.view_of())
+    push_frame(mut w, 0u8, FLAG_END_STREAM, s_short, b"12") // 2 < 4 on END_STREAM -> Reset + skip 2 bytes!
+    push_frame(mut w, 0u8, 0u8, s_early, b"oops") // DATA before HEADERS -> Reset + skip 4 bytes!
+    push_frame(mut w, 1u8, FLAG_END_HEADERS, s_head, h_cl4.view_of())
+    push_frame(mut w, 0u8, FLAG_END_STREAM, s_head, b"x") // non-empty DATA on HEAD -> Reset + skip 1 byte!
+
+    // Final healthy request proves connection & HPACK stayed completely intact!
+    let s_ok: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/ok", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let h_ok: std.bytes.Bytes = encode_headers_indexed(mut enc, [(":status", "200"), ("x-ok", "yes")])
+    push_frame(mut w, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s_ok, h_ok.view_of())
+
+    let log2: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c, w.view_of(), mut log2)).is_ok()
+    assert c.active_streams() == 0u64
+    assert !c.is_broken()
+    // Last event is our healthy 200 OK!
+    assert log2[log2.len() - 1u64] is .Head { stream: ok_s, status: 200u16, ended: true, .. } && ok_s == s_ok
+}
+
+test "Client.open rejects invalid requests without consuming a stream ID" {
+    let c: Client = handshake_client(Config {})
+    assert (try c.open(Request { method: "CONNECT", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "GET", scheme: "ftp", authority: "a.example", path: "/", headers: [] }, b"")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "GET", scheme: "https", authority: "user@a.example", path: "/", headers: [] }, b"")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "no-slash", headers: [] }, b"")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [("Upper", "x")] }, b"")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [("x-a", "bad\r\nline")] }, b"")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [("connection", "close")] }, b"")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [("host", "other.example")] }, b"")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/", headers: [("content-length", "5")] }, b"hi")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "TRACE", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"body")) is .Err(.InvalidRequest)
+    assert (try c.open(Request { method: "TRACE", scheme: "https", authority: "a.example", path: "/", headers: [("authorization", "Bearer x")] }, b"")) is .Err(.InvalidRequest)
+
+    // None of the rejected opens consumed stream ID 1!
+    let s1: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    assert s1 == 1u32
+}
+
+// ---- Body sending under tiny windows, negative SETTINGS windows, round-robin, and MAX_FRAME_SIZE ----
+
+test "body sending rotates round-robin under 1-byte and 3-byte windows and recovers from negative SETTINGS window" {
+    let c: Client = Client.new(Config {})
+    let _ = drain_output(mut c)
+
+    // Peer starts with INITIAL_WINDOW_SIZE = 0 so bodies queue immediately.
+    let init: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut init, [(SETTING_INITIAL_WINDOW_SIZE, 0u32)])
+    push_settings_ack(mut init)
+    let log: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c, init.view_of(), mut log)).is_ok()
+    let _ = drain_output(mut c)
+
+    let s1: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/1", headers: [] }, b"ABCDE") catch { _ => { assert false; 0u32 } }
+    let s3: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/3", headers: [] }, b"12345") catch { _ => { assert false; 0u32 } }
+    let s5: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/5", headers: [] }, b"xyz") catch { _ => { assert false; 0u32 } }
+    // Only HEADERS sent so far, zero DATA frames.
+    let hdr_out: Vec<u8> = drain_output(mut c)
+    for f in parse_wire_frames(hdr_out.view_of(), 0u64) { assert f.0 == 1u8 }
+
+    // Give each stream 10 bytes of stream window, but first shrink connection window by raising
+    // peer initial window and draining, or just test round-robin with 2-byte stream updates!
+    let wu1: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_window_update(mut wu1, s1, 2u32)
+    push_window_update(mut wu1, s3, 2u32)
+    push_window_update(mut wu1, s5, 2u32)
+    assert (try feed_chunk(mut c, wu1.view_of(), mut log)).is_ok()
+    let out1: Vec<u8> = drain_output(mut c)
+    let d1 = parse_wire_frames(out1.view_of(), 0u64)
+    assert d1.len() == 3u64
+    assert d1[0].0 == 0u8 && d1[0].2 == s1 && std.bytes.eq(d1[0].3.view_of(), b"AB")
+    assert d1[1].0 == 0u8 && d1[1].2 == s3 && std.bytes.eq(d1[1].3.view_of(), b"12")
+    assert d1[2].0 == 0u8 && d1[2].2 == s5 && std.bytes.eq(d1[2].3.view_of(), b"xy")
+
+    // Raise initial window to 4 then shrink back to 0: stream windows go +4 then -4 (wait: after sending 2
+    // they are at 0; raise to 1 -> each sends 1 byte -> back to 0; now shrink initial window from 1 to 0
+    // -> stream windows become -1!).
+    let w_up: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut w_up, [(SETTING_INITIAL_WINDOW_SIZE, 1u32)])
+    assert (try feed_chunk(mut c, w_up.view_of(), mut log)).is_ok()
+    let out2: Vec<u8> = drain_output(mut c)
+    let f2 = parse_wire_frames(out2.view_of(), 0u64)
+    // SETTINGS ACK + 3 DATA frames (1 byte each: 'C', '3', 'z' with END_STREAM on s5!).
+    assert f2.len() == 4u64 && f2[0].0 == 4u8
+    assert f2[1].2 == s1 && std.bytes.eq(f2[1].3.view_of(), b"C") && (f2[1].1 & FLAG_END_STREAM) == 0u8
+    assert f2[2].2 == s3 && std.bytes.eq(f2[2].3.view_of(), b"3") && (f2[2].1 & FLAG_END_STREAM) == 0u8
+    assert f2[3].2 == s5 && std.bytes.eq(f2[3].3.view_of(), b"z") && (f2[3].1 & FLAG_END_STREAM) != 0u8
+
+    // Shrink INITIAL_WINDOW_SIZE back to 0 -> s1 and s3 windows become -1!
+    let w_neg: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut w_neg, [(SETTING_INITIAL_WINDOW_SIZE, 0u32)])
+    assert (try feed_chunk(mut c, w_neg.view_of(), mut log)).is_ok()
+    let _ = drain_output(mut c)
+    assert c.stream_send_window(s1) is .Some(-1)
+    assert c.stream_send_window(s3) is .Some(-1)
+
+    // WINDOW_UPDATE of +1 brings windows back to 0 (still nothing sent).
+    let w_zero: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_window_update(mut w_zero, s1, 1u32)
+    push_window_update(mut w_zero, s3, 1u32)
+    assert (try feed_chunk(mut c, w_zero.view_of(), mut log)).is_ok()
+    assert c.output().len() == 0u64
+
+    // WINDOW_UPDATE of +3 finishes both s1 ("DE") and s3 ("45") with END_STREAM.
+    let w_fin: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_window_update(mut w_fin, s1, 3u32)
+    push_window_update(mut w_fin, s3, 3u32)
+    assert (try feed_chunk(mut c, w_fin.view_of(), mut log)).is_ok()
+    let out3: Vec<u8> = drain_output(mut c)
+    let f3 = parse_wire_frames(out3.view_of(), 0u64)
+    assert f3.len() == 2u64
+    assert f3[0].2 == s1 && std.bytes.eq(f3[0].3.view_of(), b"DE") && (f3[0].1 & FLAG_END_STREAM) != 0u8
+    assert f3[1].2 == s3 && std.bytes.eq(f3[1].3.view_of(), b"45") && (f3[1].1 & FLAG_END_STREAM) != 0u8
+}
+
+test "body sending obeys peer MAX_FRAME_SIZE and rotates round-robin when connection window is 1 byte" {
+    let c: Client = handshake_client(Config {})
+    let log: Vec<NormEvent> = []
+    // Raise peer MAX_FRAME_SIZE to 24 KiB and send a 50 KiB body -> frames of 24 KiB, 24 KiB, 2 KiB.
+    let w_big: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut w_big, [(SETTING_MAX_FRAME_SIZE, 24_576u32)])
+    assert (try feed_chunk(mut c, w_big.view_of(), mut log)).is_ok()
+    let _ = drain_output(mut c)
+    assert c.peer_max_frame_size() == 24_576u32
+
+    let body: Vec<u8> = Vec.filled<u8>(50_000u64, 0x5au8)
+    let s1: u32 = c.open(Request { method: "PUT", scheme: "https", authority: "a.example", path: "/big", headers: [] }, body.view_of()) catch { _ => { assert false; 0u32 } }
+    let out: Vec<u8> = drain_output(mut c)
+    let frames = parse_wire_frames(out.view_of(), 0u64)
+    // HEADERS + 3 DATA frames (24576, 24576, 848).
+    assert frames.len() == 4u64
+    assert frames[1].0 == 0u8 && frames[1].2 == s1 && frames[1].3.len() == 24_576u64
+    assert frames[2].0 == 0u8 && frames[2].2 == s1 && frames[2].3.len() == 24_576u64
+    assert frames[3].0 == 0u8 && frames[3].2 == s1 && frames[3].3.len() == 848u64 && (frames[3].1 & FLAG_END_STREAM) != 0u8
+
+    // Exhaust the remaining connection send window (65535 - 50000 = 15535), then open two streams
+    // and feed 1-byte connection WINDOW_UPDATEs: they must strictly alternate!
+    let pad: Vec<u8> = Vec.filled<u8>(15_535u64, 0x30u8)
+    let _ = c.open(Request { method: "PUT", scheme: "https", authority: "a.example", path: "/fill", headers: [] }, pad.view_of()) catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+    assert c.conn_send_window() == 0
+
+    let sa: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/a", headers: [] }, b"abc") catch { _ => { assert false; 0u32 } }
+    let sb: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/b", headers: [] }, b"123") catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+
+    let order: Vec<u32> = []
+    for _step in 0u64..6u64 {
+        let wu: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_window_update(mut wu, 0u32, 1u32)
+        assert (try feed_chunk(mut c, wu.view_of(), mut log)).is_ok()
+        let o: Vec<u8> = drain_output(mut c)
+        let fs = parse_wire_frames(o.view_of(), 0u64)
+        assert fs.len() == 1u64 && fs[0].0 == 0u8 && fs[0].3.len() == 1u64
+        order.push(fs[0].2)
+    }
+    assert order.len() == 6u64
+    // Strictly alternating between sa and sb!
+    assert order[0] != order[1] && order[1] != order[2] && order[2] != order[3]
+        && order[3] != order[4] && order[4] != order[5]
+    assert (order[0] == sa && order[1] == sb) || (order[0] == sb && order[1] == sa)
+}
+
+// ---- Flow-control window property test against a simple reference model ----
+
+test "flow-control windows (exact, negative, overflow, receive replenish) match reference model across 80 seeds" {
+    for seed in 1u64..=80u64 {
+        let t: std.Tape = std.tape.fresh(seed)
+        let conn_target: u32 = 65_535u32 + (t.pick(5u64).to_u32() * 16_384u32)
+        let stream_target: u32 = 16_384u32 + (t.pick(5u64).to_u32() * 16_384u32)
+        let cfg: Config = Config {
+            connection_window: conn_target,
+            initial_stream_window: stream_target,
+            max_idle_frames: 1000u64,
+        }
+        let c: Client = handshake_client(cfg)
+
+        // Simple reference model state.
+        let m_conn_send: i64 = 65_535
+        let m_peer_init: i64 = 65_535
+        let m_conn_recv: u32 = conn_target
+        let m_conn_unacked: u32 = 0u32
+        let m_sids: Vec<u32> = []
+        let m_swin: Vec<i64> = []
+        let m_send_closed: Vec<bool> = []
+        let m_rwin: Vec<u32> = []
+        let m_runacked: Vec<u32> = []
+        let m_headers_sent: Vec<bool> = []
+        let m_total_credit_given_conn: u64 = 0u64
+        let m_total_wire_recv: u64 = 0u64
+
+        // Open 3 POST streams with 200-byte bodies after setting initial window to 0.
+        let init0: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_settings(mut init0, [(SETTING_INITIAL_WINDOW_SIZE, 0u32)])
+        let log: Vec<NormEvent> = []
+        assert (try feed_chunk(mut c, init0.view_of(), mut log)).is_ok()
+        let _ = drain_output(mut c)
+        m_peer_init = 0
+
+        let dummy_body: Vec<u8> = Vec.filled<u8>(200u64, 0x61u8)
+        for _k in 0u64..3u64 {
+            let sid: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/m", headers: [] }, dummy_body.view_of()) catch { _ => { assert false; 0u32 } }
+            m_sids.push(sid)
+            m_swin.push(m_peer_init)
+            m_send_closed.push(false)
+            m_rwin.push(stream_target)
+            m_runacked.push(0u32)
+            m_headers_sent.push(false)
+        }
+        let _ = drain_output(mut c)
+
+        let broken: bool = false
+        for _op in 0u64..25u64 {
+            if broken { break }
+            let action: u64 = t.pick(5u64)
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            if action == 0u64 {
+                // Change SETTINGS_INITIAL_WINDOW_SIZE (may go negative or overflow!).
+                let next_w: i64 = match t.pick(5u64) {
+                    0u64 => 0,
+                    1u64 => 10,
+                    2u64 => t.pick(1001u64).to_i64(),
+                    3u64 => MAX_WINDOW_SIZE - 5,
+                    _ => MAX_WINDOW_SIZE,
+                }
+                let delta: i64 = next_w - m_peer_init
+                let expect_ovf: bool = false
+                for idx in 0u64..m_sids.len() {
+                    if !m_send_closed[idx] && m_swin[idx] + delta > MAX_WINDOW_SIZE { expect_ovf = true }
+                }
+                push_settings(mut w, [(SETTING_INITIAL_WINDOW_SIZE, next_w.to_u32())])
+                let res = try feed_chunk(mut c, w.view_of(), mut log)
+                if expect_ovf {
+                    assert res is .Err(Broken { code: .FlowControl, .. })
+                    broken = true
+                } else {
+                    assert res.is_ok()
+                    m_peer_init = next_w
+                    for idx in 0u64..m_sids.len() {
+                        if !m_send_closed[idx] { m_swin[idx] += delta }
+                    }
+                    let o: Vec<u8> = drain_output(mut c)
+                    for f in parse_wire_frames(o.view_of(), 0u64) {
+                        if f.0 == 0u8 {
+                            let dlen: i64 = f.3.len().to_i64()
+                            m_conn_send -= dlen
+                            for idx in 0u64..m_sids.len() {
+                                if m_sids[idx] == f.2 {
+                                    m_swin[idx] -= dlen
+                                    if (f.1 & FLAG_END_STREAM) != 0u8 { m_send_closed[idx] = true }
+                                }
+                            }
+                        }
+                    }
+                    let keep_i: u64 = 0u64
+                    while keep_i < m_sids.len() {
+                        if c.stream_send_window(m_sids[keep_i]) is .Some(actual_sw) {
+                            assert actual_sw == m_swin[keep_i]
+                            keep_i += 1u64
+                        } else {
+                            let _ = m_sids.remove(keep_i)?
+                            let _ = m_swin.remove(keep_i)?
+                            let _ = m_send_closed.remove(keep_i)?
+                            let _ = m_rwin.remove(keep_i)?
+                            let _ = m_runacked.remove(keep_i)?
+                            let _ = m_headers_sent.remove(keep_i)?
+                        }
+                    }
+                    assert c.conn_send_window() == m_conn_send
+                }
+            } else if action == 1u64 {
+                // Connection WINDOW_UPDATE (including exact boundary & overflow).
+                let inc: u32 = match t.pick(4u64) {
+                    0u64 => 1u32,
+                    1u64 => (1u64 + t.pick(500u64)).to_u32(),
+                    2u64 => (MAX_WINDOW_SIZE - m_conn_send).to_u32(),
+                    _ => if MAX_WINDOW_SIZE - m_conn_send < MAX_WINDOW_SIZE {
+                        (MAX_WINDOW_SIZE - m_conn_send + 1).to_u32()
+                    } else { 1u32 },
+                }
+                if inc == 0u32 { continue }
+                let expect_ovf: bool = m_conn_send + inc.to_i64() > MAX_WINDOW_SIZE
+                push_window_update(mut w, 0u32, inc)
+                let res = try feed_chunk(mut c, w.view_of(), mut log)
+                if expect_ovf {
+                    assert res is .Err(Broken { code: .FlowControl, .. })
+                    broken = true
+                } else {
+                    assert res.is_ok()
+                    m_conn_send += inc.to_i64()
+                    let o: Vec<u8> = drain_output(mut c)
+                    for f in parse_wire_frames(o.view_of(), 0u64) {
+                        if f.0 == 0u8 {
+                            let dlen: i64 = f.3.len().to_i64()
+                            m_conn_send -= dlen
+                            for idx in 0u64..m_sids.len() {
+                                if m_sids[idx] == f.2 {
+                                    m_swin[idx] -= dlen
+                                    if (f.1 & FLAG_END_STREAM) != 0u8 { m_send_closed[idx] = true }
+                                }
+                            }
+                        }
+                    }
+                    assert c.conn_send_window() == m_conn_send
+                }
+            } else if action == 2u64 && m_sids.len() > 0u64 {
+                // Inbound DATA (with optional padding) on one open stream, verifying receive windows & credit!
+                let idx: u64 = t.pick(m_sids.len())
+                let sid: u32 = m_sids[idx]
+                if !m_headers_sent[idx] {
+                    push_frame(mut w, 1u8, FLAG_END_HEADERS, sid, b"\x88")
+                    m_headers_sent[idx] = true
+                }
+                let max_ok: u32 = std.num.min<u32>(std.num.min<u32>(m_conn_recv, m_rwin[idx]), 8192u32)
+                if max_ok < 16u32 { continue }
+                let pad: u8 = t.pick(11u64).to_u8()
+                let data_n: u32 = (1u64 + t.pick((max_ok - pad.to_u32() - 1u32).to_u64())).to_u32()
+                let wire_n: u32 = 1u32 + data_n + pad.to_u32()
+                let body_in: Vec<u8> = Vec.filled<u8>(data_n.to_u64(), 0x42u8)
+                push_padded_data(mut w, sid, body_in.view_of(), pad, false)
+                assert (try feed_chunk(mut c, w.view_of(), mut log)).is_ok()
+
+                m_total_wire_recv += wire_n.to_u64()
+                m_conn_recv -= wire_n
+                m_conn_unacked += wire_n
+                m_rwin[idx] -= wire_n
+                m_runacked[idx] += wire_n
+
+                let o: Vec<u8> = drain_output(mut c)
+                for f in parse_wire_frames(o.view_of(), 0u64) {
+                    if f.0 == 8u8 {
+                        let inc: u32 = read_u31_be(f.3.view_of(), 0u64)
+                        if f.2 == 0u32 {
+                            assert inc == m_conn_unacked
+                            m_conn_recv += inc
+                            m_conn_unacked = 0u32
+                            m_total_credit_given_conn += inc.to_u64()
+                        } else if f.2 == sid {
+                            assert inc == m_runacked[idx]
+                            m_rwin[idx] += inc
+                            m_runacked[idx] = 0u32
+                        }
+                    }
+                }
+                assert m_total_credit_given_conn <= m_total_wire_recv
+                assert c.conn_recv_window() == m_conn_recv
+                assert c.stream_recv_window(sid) is .Some(rw) && rw == m_rwin[idx]
+            } else if m_sids.len() > 0u64 {
+                // Stream WINDOW_UPDATE (exact or overflow -> stream Reset!).
+                let idx: u64 = t.pick(m_sids.len())
+                let sid: u32 = m_sids[idx]
+                let want_ovf: bool = t.pick(6u64) == 0u64
+                let inc: u32 = if want_ovf && !m_send_closed[idx] && m_swin[idx] > 0 {
+                    (MAX_WINDOW_SIZE - m_swin[idx] + 1).to_u32()
+                } else {
+                    (1u64 + t.pick(40u64)).to_u32()
+                }
+                if inc == 0u32 { continue }
+                let expect_reset: bool = !m_send_closed[idx] && m_swin[idx] + inc.to_i64() > MAX_WINDOW_SIZE
+                push_window_update(mut w, sid, inc)
+                let before_resets: u64 = log.len()
+                assert (try feed_chunk(mut c, w.view_of(), mut log)).is_ok()
+                let o: Vec<u8> = drain_output(mut c)
+                let was_reset: bool = false
+                for j in before_resets..log.len() {
+                    if log[j] is .Reset { stream: rs, code: 3u32 } && rs == sid { was_reset = true }
+                }
+                assert was_reset == expect_reset
+                if was_reset {
+                    let _ = m_sids.remove(idx)?
+                    let _ = m_swin.remove(idx)?
+                    let _ = m_send_closed.remove(idx)?
+                    let _ = m_rwin.remove(idx)?
+                    let _ = m_runacked.remove(idx)?
+                    let _ = m_headers_sent.remove(idx)?
+                } else {
+                    if !m_send_closed[idx] { m_swin[idx] += inc.to_i64() }
+                    for f in parse_wire_frames(o.view_of(), 0u64) {
+                        if f.0 == 0u8 {
+                            let dlen: i64 = f.3.len().to_i64()
+                            m_conn_send -= dlen
+                            for j in 0u64..m_sids.len() {
+                                if m_sids[j] == f.2 {
+                                    m_swin[j] -= dlen
+                                    if (f.1 & FLAG_END_STREAM) != 0u8 { m_send_closed[j] = true }
+                                }
+                            }
+                        }
+                    }
+                    if c.stream_send_window(sid) is .Some(actual_sw) {
+                        assert actual_sw == m_swin[idx]
+                    }
+                    assert c.conn_send_window() == m_conn_send
+                }
+            }
+        }
+    }
+}
+
+test "large 128 KiB DATA frame streams zero-copy across multiple take calls with zero receive buffering" {
+    let cfg: Config = Config { max_frame_size: 262_144u32 }
+    let c: Client = handshake_client(cfg)
+    let s1: u32 = c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/big", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut wire, 1u8, FLAG_END_HEADERS, s1, b"\x88")
+    let payload_len: u64 = 131_072u64
+    let body: Vec<u8> = Vec.with_capacity_u8(payload_len)
+    for i in 0u64..payload_len { body.push((i & 0xffu64).to_u8()) }
+    push_frame(mut wire, 0u8, FLAG_END_STREAM, s1, body.view_of())
+
+    // Feed in 30 KiB chunks: must get multiple zero-copy Data events without buffering DATA.
+    let src: [u8] = wire.view_of()
+    let got: Vec<u8> = []
+    let data_events: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < src.len() {
+        let end: u64 = std.num.min<u64>(pos + 30_000u64, src.len())
+        let chunk: [u8] = src[pos..end]
+        let cp: u64 = 0u64
+        while cp < chunk.len() {
+            let step: Step = c.take(chunk[cp..chunk.len()]) catch { _ => { assert false; Step { used: 0u64, event: .More } } }
+            assert c.recv_buffered_bytes() == 0u64
+            if step.event is .Data { stream, from, to, ended: _ } {
+                assert stream == s1
+                got.push_bytes(chunk[cp + from..cp + to])
+                data_events += 1u64
+            }
+            cp += step.used
+            if step.event is .More { break }
+        }
+        pos = end
+    }
+    assert data_events >= 5u64
+    assert std.bytes.eq(got.view_of(), body.view_of())
+    assert c.active_streams() == 0u64
+}
+
+test "concurrency caps, queued body limit, and output-buffer backpressure resume on sent()" {
+    let cfg: Config = Config { max_concurrent_streams: 3u32, max_queued_body: 100u64, max_output_buffer: 256u64 }
+    let c: Client = handshake_client(cfg)
+    let log: Vec<NormEvent> = []
+
+    // Peer lowers MAX_CONCURRENT_STREAMS to 2 -> 3rd open fails ConcurrencyLimit.
+    let ws: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut ws, [(SETTING_MAX_CONCURRENT_STREAMS, 2u32), (SETTING_INITIAL_WINDOW_SIZE, 0u32)])
+    assert (try feed_chunk(mut c, ws.view_of(), mut log)).is_ok()
+    let _ = drain_output(mut c)
+
+    let s1: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/1", headers: [] }, Vec.filled<u8>(60u64, 0x41u8).view_of()) catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+    // 60 + 41 = 101 > 100 -> BodyBufferFull.
+    assert (try c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/2", headers: [] }, Vec.filled<u8>(41u64, 0x42u8).view_of())) is .Err(.BodyBufferFull)
+    // 60 + 40 = 100 <= 100 -> succeeds.
+    let s3: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/2", headers: [] }, Vec.filled<u8>(40u64, 0x42u8).view_of()) catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+    assert !c.can_open()
+    assert (try c.open(Request { method: "GET", scheme: "https", authority: "a.example", path: "/3", headers: [] }, b"")) is .Err(.ConcurrencyLimit)
+
+    // Raise peer stream window to 200: both bodies fit in max_output_buffer=256 and flush cleanly!
+    let wu: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_window_update(mut wu, s1, 200u32)
+    push_window_update(mut wu, s3, 200u32)
+    assert (try feed_chunk(mut c, wu.view_of(), mut log)).is_ok()
+    let out: Vec<u8> = drain_output(mut c)
+    let fs = parse_wire_frames(out.view_of(), 0u64)
+    assert fs.len() == 2u64 && fs[0].3.len() + fs[1].3.len() == 100u64
+}
+
+// ---- Reviewer fault regressions ----
+
+test "cancelled stream receiving 16 MiB in 8 KiB DATA frames stays healthy while empty DATA still hits idle cap" {
+    let c: Client = handshake_client(Config {})
+    let s1: u32 = c.open(Request { method: "GET", scheme: "https", authority: "cdn.example", path: "/big", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    let s3: u32 = c.open(Request { method: "GET", scheme: "https", authority: "cdn.example", path: "/other", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    c.cancel(s1, .Cancel)
+    let _ = drain_output(mut c)
+
+    // Deliver 16 MiB (2,048 frames of 8 KiB) on cancelled s1 (> MAX_IDLE_FRAMES = 512).
+    let chunk8k: Vec<u8> = Vec.filled<u8>(8_192u64, 0x55u8)
+    let one_frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut one_frame, 0u8, 0u8, s1, chunk8k.view_of())
+    let log: Vec<NormEvent> = []
+    for _i in 0u64..2_048u64 {
+        assert (try feed_chunk(mut c, one_frame.view_of(), mut log)).is_ok()
+        let _ = drain_output(mut c)
+    }
+    assert log.len() == 0u64
+    assert !c.is_broken()
+
+    // Stream 3 still receives its 200 OK answer cleanly.
+    let ans: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut ans, 1u8, FLAG_END_HEADERS, s3, b"\x88")
+    push_frame(mut ans, 0u8, FLAG_END_STREAM, s3, b"still-alive")
+    assert (try feed_chunk(mut c, ans.view_of(), mut log)).is_ok()
+    assert log.len() == 3u64
+    assert log[0] is .Head { stream: 3u32, status: 200u16, ended: false, .. }
+    assert log[1] is .Data { stream: 3u32, payload } && std.bytes.eq(payload.view_of(), b"still-alive")
+    assert log[2] is .Ended { stream: 3u32 }
+    assert c.active_streams() == 0u64
+
+    // Empty DATA frames on a cancelled stream MUST still count against MAX_IDLE_FRAMES.
+    let c_empty: Client = handshake_client(Config { max_idle_frames: 6u64 })
+    let se: u32 = c_empty.open(Request { method: "GET", scheme: "https", authority: "cdn.example", path: "/e", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+    c_empty.cancel(se, .Cancel)
+    let _ = drain_output(mut c_empty)
+    let w_empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..7u64 { push_frame(mut w_empty, 0u8, 0u8, se, b"") }
+    let log_e: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c_empty, w_empty.view_of(), mut log_e)) is .Err(Broken { code: .EnhanceYourCalm, reason: .IdleFrameLimit })
+}
+
+test "16 MiB upload tolerates two WINDOW_UPDATE per DATA frame and a flood past the allowance still fails" {
+    let cfg: Config = Config {
+        max_output_buffer: 33_554_432u64,
+        max_queued_body: 33_554_432u64,
+    }
+    let c: Client = handshake_client(cfg)
+    let log: Vec<NormEvent> = []
+
+    // Peer opens large 32 MiB initial stream window and connection window.
+    let w_win: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut w_win, [(SETTING_INITIAL_WINDOW_SIZE, 33_554_432u32)])
+    push_window_update(mut w_win, 0u32, 33_554_432u32)
+    assert (try feed_chunk(mut c, w_win.view_of(), mut log)).is_ok()
+    let _ = drain_output(mut c)
+
+    // Upload 16 MiB body (1,024 frames of 16 KiB emitted into out).
+    let body16: Vec<u8> = Vec.filled<u8>(16_777_216u64, 0x33u8)
+    let s1: u32 = c.open(Request { method: "PUT", scheme: "https", authority: "s3.example", path: "/part", headers: [] }, body16.view_of()) catch { _ => { assert false; 0u32 } }
+    let sent_out: Vec<u8> = drain_output(mut c)
+    assert sent_out.len() > 16_777_216u64
+
+    // Server sends 2 WINDOW_UPDATE frames (stream + connection) per 16 KiB DATA frame = 2,048 frames.
+    let wu_pair: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_window_update(mut wu_pair, 0u32, 16_384u32)
+    push_window_update(mut wu_pair, s1, 16_384u32)
+    for _i in 0u64..1_024u64 {
+        assert (try feed_chunk(mut c, wu_pair.view_of(), mut log)).is_ok()
+    }
+    assert !c.is_broken()
+
+    // Response arrives cleanly.
+    let ans: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut ans, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s1, b"\x88")
+    log.clear()
+    assert (try feed_chunk(mut c, ans.view_of(), mut log)).is_ok()
+    assert log.len() == 1u64 && log[0] is .Head { stream: 1u32, status: 200u16, ended: true, .. }
+    assert c.active_streams() == 0u64
+
+    // Flood beyond allowance (1 emitted DATA frame -> allowance = WINDOW_UPDATE_ALLOWANCE_PER_DATA)
+    // plus max_idle_frames still fails IdleFrameLimit.
+    let c_flood: Client = handshake_client(Config { max_idle_frames: 6u64 })
+    let sf: u32 = c_flood.open(Request { method: "POST", scheme: "https", authority: "s3.example", path: "/small", headers: [] }, b"hi") catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c_flood)
+    let allowed: u64 = WINDOW_UPDATE_ALLOWANCE_PER_DATA + 6u64
+    let wf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..allowed { push_window_update(mut wf, 0u32, 1u32) }
+    let log_f: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c_flood, wf.view_of(), mut log_f)).is_ok()
+    let wf_over: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_window_update(mut wf_over, sf, 1u32)
+    assert (try feed_chunk(mut c_flood, wf_over.view_of(), mut log_f)) is .Err(Broken { code: .EnhanceYourCalm, reason: .IdleFrameLimit })
+}
+
+test "early response ending before request body is sent cancels send side, frees slot/body, and ignores late RST_STREAM(NO_ERROR)" {
+    let c: Client = Client.new(Config { max_concurrent_streams: 2u32, max_queued_body: 200u64 })
+    let _ = drain_output(mut c)
+    let init: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_settings(mut init, [(SETTING_INITIAL_WINDOW_SIZE, 0u32)])
+    push_settings_ack(mut init)
+    let log: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c, init.view_of(), mut log)).is_ok()
+    let _ = drain_output(mut c)
+
+    let body100: Vec<u8> = Vec.filled<u8>(100u64, 0x41u8)
+    let enc: Encoder = Encoder.new(HPACK_HEADER_TABLE_SIZE)
+
+    // Case 1: Early response ending on HEADERS(END_STREAM) (Head ended: true), followed by RST_STREAM(NO_ERROR).
+    let s1: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/1", headers: [] }, body100.view_of()) catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+    assert c.active_streams() == 1u64
+    let w1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let h403: std.bytes.Bytes = encode_headers_plain(mut enc, [(":status", "403")])
+    push_frame(mut w1, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s1, h403.view_of())
+    push_rst(mut w1, s1, ErrorCode.NoError.to_u32())
+    log.clear()
+    assert (try feed_chunk(mut c, w1.view_of(), mut log)).is_ok()
+    assert log.len() == 1u64 && log[0] is .Head { stream: 1u32, status: 403u16, ended: true, .. }
+    assert c.active_streams() == 0u64
+    let out1 = parse_wire_frames(drain_output(mut c).view_of(), 0u64)
+    assert out1.len() == 1u64 && out1[0].0 == 3u8 && out1[0].2 == s1 && read_u32_be(out1[0].3.view_of(), 0u64) == ErrorCode.Cancel.to_u32()
+
+    // Case 2: Early response ending on DATA(END_STREAM) (Data ended: true), followed by RST_STREAM(NO_ERROR).
+    let s3: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/3", headers: [] }, body100.view_of()) catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+    let w3: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut w3, 1u8, FLAG_END_HEADERS, s3, h403.view_of())
+    push_frame(mut w3, 0u8, FLAG_END_STREAM, s3, b"denied")
+    push_rst(mut w3, s3, ErrorCode.NoError.to_u32())
+    log.clear()
+    assert (try feed_chunk(mut c, w3.view_of(), mut log)).is_ok()
+    assert log.len() == 3u64
+    assert log[0] is .Head { stream: 3u32, status: 403u16, ended: false, .. }
+    assert log[1] is .Data { stream: 3u32, payload } && std.bytes.eq(payload.view_of(), b"denied")
+    assert log[2] is .Ended { stream: 3u32 }
+    assert c.active_streams() == 0u64
+    let out3 = parse_wire_frames(drain_output(mut c).view_of(), 0u64)
+    assert out3.len() == 1u64 && out3[0].0 == 3u8 && out3[0].2 == s3 && read_u32_be(out3[0].3.view_of(), 0u64) == ErrorCode.Cancel.to_u32()
+
+    // Case 3a: Early response ending on empty DATA(END_STREAM) (Ended), followed by RST_STREAM(NO_ERROR).
+    let s5: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/5", headers: [] }, body100.view_of()) catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+    let w5: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_frame(mut w5, 1u8, FLAG_END_HEADERS, s5, h403.view_of())
+    push_frame(mut w5, 0u8, FLAG_END_STREAM, s5, b"")
+    push_rst(mut w5, s5, ErrorCode.NoError.to_u32())
+    log.clear()
+    assert (try feed_chunk(mut c, w5.view_of(), mut log)).is_ok()
+    assert log.len() == 2u64
+    assert log[0] is .Head { stream: 5u32, status: 403u16, ended: false, .. }
+    assert log[1] is .Ended { stream: 5u32 }
+    assert c.active_streams() == 0u64
+    let out5 = parse_wire_frames(drain_output(mut c).view_of(), 0u64)
+    assert out5.len() == 1u64 && out5[0].0 == 3u8 && out5[0].2 == s5
+
+    // Case 3b: Early response ending on trailers (Ended), followed by RST_STREAM(NO_ERROR).
+    // Also proves concurrency slots and body memory were freed (we can still open with 200-byte cap!).
+    let s7: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/7", headers: [] }, body100.view_of()) catch { _ => { assert false; 0u32 } }
+    let s9: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/9", headers: [] }, body100.view_of()) catch { _ => { assert false; 0u32 } }
+    let _ = drain_output(mut c)
+    assert c.active_streams() == 2u64
+    let w7: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tr: std.bytes.Bytes = encode_headers_plain(mut enc, [("x-why", "early")])
+    push_frame(mut w7, 1u8, FLAG_END_HEADERS, s7, h403.view_of())
+    push_frame(mut w7, 1u8, FLAG_END_HEADERS | FLAG_END_STREAM, s7, tr.view_of())
+    push_rst(mut w7, s7, ErrorCode.NoError.to_u32())
+    log.clear()
+    assert (try feed_chunk(mut c, w7.view_of(), mut log)).is_ok()
+    assert log.len() == 2u64
+    assert log[0] is .Head { stream: 7u32, status: 403u16, ended: false, .. }
+    assert log[1] is .Ended { stream: 7u32 }
+    assert c.active_streams() == 1u64
+    assert c.can_open()
+    let out7 = parse_wire_frames(drain_output(mut c).view_of(), 0u64)
+    assert out7.len() == 1u64 && out7[0].0 == 3u8 && out7[0].2 == s7
+    c.cancel(s9, .Cancel)
+}

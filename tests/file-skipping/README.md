@@ -21,3 +21,22 @@ python tests/file-skipping/repeat.py ./iceblood [--questions N] [--seed N]
 Asks random questions of two small tables with many manifests, nulls, a later column and deletes, three times each in one process:
 first manifests are read as they are, then in the packed form that the cache keeps. What is skipped and the answers must be the same
 each time, and the same as without skipping and counting from metadata. 300 questions take about 15 seconds.
+
+```sh
+python tests/file-skipping/merge_requests.py ./iceblood [SEED ROUNDS] [--tpch-compare BASELINE]
+```
+
+Runs random and edge-case `MERGE` statements through a REST catalog over a logging S3 proxy: one key range, keys with a gap,
+partitioned tables with one day and late days, `VALUES`, `UNION ALL`, and real-table sources, and `WHEN NOT MATCHED BY SOURCE`.
+Compares results against a reference model and verifies that target data files ruled out by constant keys receive no `GET`.
+With `--tpch-compare`, also verifies that TPC-H request counts at SF 0.01 match `BASELINE`.
+
+```sh
+python tests/file-skipping/ends_told.py ./iceblood [SEED [ROUNDS]]
+```
+
+Writes random Iceberg tables with PyIceberg and with iceblood covering all types that metadata bounds may answer, types and shapes
+that must fall back (strings differing past 16 bytes, binaries, UUIDs, floats with NaN, booleans, wide decimals, nested fields,
+`none` and `counts` metrics, added columns, filters, and deletes removing the greatest row), all-null files, empty tables, widened
+columns, and time travel. Compares every column's `MIN` and `MAX` against DuckDB/PyArrow and `--without counts`, deleting data files
+for every case that must answer from metadata alone.

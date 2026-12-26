@@ -18,6 +18,8 @@ python writes.py ../../iceblood CUT=6                # every sixth write is done
 
 python keys_in_secrets.py ../../iceblood             # the keys in CREATE SECRET for every store, and that none is ever printed
 
+python web_tokens.py ../../iceblood                  # tokens of TYPE http secrets go to the servers in their SCOPE only, also after redirects
+
 python hostile.py ../../iceblood                     # credential scoping, endpoint validation, response size limits
 
 python copies.py ../../iceblood                      # COPY with little memory, so that files are sent in parts

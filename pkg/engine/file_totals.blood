@@ -1,8 +1,10 @@
 /// `COUNT`, `MIN` and `MAX` over whole tables from what is known of each file: its rows, its nulls and, for plain Parquet
-/// files, the bounds in its footer. No data is read, and no batch is made of rows that nobody looks at.
+/// footers and fixed-width or <=18-digit decimal columns of Iceberg tables, its column bounds. No data is read, and no batch
+/// is made of rows that nobody looks at.
 ///
-/// DuckDB does the same for counts and bounds of files that its catalog has statistics of. The bounds in Iceberg's
-/// manifests may lie outside of the values, so there the scan looks for the ends, see [[extreme_rows]].
+/// Matches Apache Iceberg's `MinAggregate`/`MaxAggregate`/`AggregateEvaluator` and Spark's `SparkScanBuilder.pushAggregation`
+/// for whole-table scans without deletes. Strings, binaries, UUIDs, floats, booleans, wider decimals, nested fields, and
+/// filtered or deleted scans fall back to scanning (see [[extreme_rows]]).
 namespace engine
 
 /// `agg` over all rows of a table: its number, and the aggregates by its columns, each with the column's field.
@@ -102,7 +104,7 @@ priv fn totals_in(p: Plan, tables: Vec<TableInfo>, stats: Vec<TableStats>, colum
             let rest: Vec<exec.Agg> = []
             for i in 0..o.aggs.len() {
                 let (a, typ): (exec.Agg, exec.Type) = (o.aggs[i].clone(), columns[o.aggs[i].id].typ)
-                let told: Option<exec.Ex> = if may_tell(a) { total_told(a, o, tables[o.table].table, st, typ)? } else { .None }
+                let told: Option<exec.Ex> = if may_tell(a) { total_told(a, o, tables[o.table], st, typ)? } else { .None }
                 if told is .None { rest.push(agg.aggs[i].clone()) }
                 items.push((a.id, told ?? exec.Ex.col(a.id, typ)))
             }
@@ -130,7 +132,7 @@ priv fn tells_rows(st: TableStats) -> bool {
 }
 
 /// The value of `a`, of type `typ`, if the files of `st` tell it.
-priv fn total_told(a: exec.Agg, o: OverFiles, t: tabular.Table, st: TableStats, typ: exec.Type) -> Option<exec.Ex> fails { exec.Error } {
+priv fn total_told(a: exec.Agg, o: OverFiles, info: TableInfo, st: TableStats, typ: exec.Type) -> Option<exec.Ex> fails { exec.Error } {
     if a.kind == .Count && a.arg.len() == 0 {
         let rows: u64 = 0
         for e in st.files { rows = std.u64.checked_add(rows, e.rows) ?? { return .None } }
@@ -139,6 +141,7 @@ priv fn total_told(a: exec.Agg, o: OverFiles, t: tabular.Table, st: TableStats, 
     let id: u64 = a.arg[0].column_list()[0]
     let .Ok(i) = try o.ids.index_of(id) else { return .None }
     if o.fields[i] == PLACE { return .None }
+    let t: view tabular.Table = info.table
     let f: view tabular.Field = t.fields[o.fields[i]]
     if f.nested.len() > 0 || f.inside { return .None }
     if a.kind == .Count {
@@ -150,20 +153,140 @@ priv fn total_told(a: exec.Agg, o: OverFiles, t: tabular.Table, st: TableStats, 
         }
         return if rows > std.i64.MAX.to_u64() { .None } else { .Some(cast(exec.Ex.int(rows.to_i64()), typ)?) }
     }
-    if f.id > tabular.PLAIN_ID { return .None }
-    let ends: Option<(i64, i64)> = .None
-    for e in st.files {
-        if e.rows == 0 || tabular.null_count(e, f.id) == .Some(e.rows) { continue }
-        let .Some((lo, hi)) = file_bounds(e, f) else { return .None }
-        ends = if ends is .Some((x, y)) { .Some((std.num.min(x, lo), std.num.max(y, hi))) } else { .Some((lo, hi)) }
+    // Table sources (docs/table-sources.md) may report bounds wider than the data, and `only` subsets omit deletes.
+    if info.source is .Some(_) || info.only is .Some(_) { return .None }
+    let ends: Option<(i64, i64)> = if f.id <= tabular.PLAIN_ID {
+        plain_ends(f, st)?
+    } else if info.files.len() == 0 && f.id > 0 && f.id < tabular.FILE_SEQ_ID {
+        iceberg_ends(t, f, st)?
+    } else {
+        return .None
     }
-    let .Some((lo, hi)) = ends else { return .Some(exec.Ex.null(typ)) }
     let e: view exec.Ex = a.arg[0]
     let from: exec.Type = type_in(e, id) ?? { return .None }
+    let .Some((lo, hi)) = ends else {
+        // `c IS NULL` and `coalesce(c, 0)` have a value where all of `c` is null.
+        if e.op == .Col { return .Some(exec.Ex.null(typ)) }
+        let .Ok(x) = try refold(e.replace([id], [exec.Ex.null(from)])) else { return .None }
+        return if x.op == .Null { .Some(exec.Ex.null(typ)) } else { .None }
+    }
     let .Some(way) = direction(unchecked(e), id, from, lo, hi) else { return .None }
     // What can be computed of both ends can be of all values between, so no row's failure is lost.
     let .Ok(x) = try refold(e.replace([id], [constant(from, lo)])) else { return .None }
     let .Ok(y) = try refold(e.replace([id], [constant(from, hi)])) else { return .None }
     if x.op != .Const || y.op != .Const { return .None }
     .Some(cast(if (a.kind == .Min) == (way >= 0) { x.clone() } else { y.clone() }, typ)?)
+}
+
+/// The overall `(min, max)` of plain-Parquet field `f` across `st.files`.
+/// `.None` means fall back to scanning; `.Some(.None)` means every row is null.
+priv fn plain_ends(f: tabular.Field, st: TableStats) -> Option<Option<(i64, i64)>> {
+    let ends: Option<(i64, i64)> = .None
+    for e in st.files {
+        if e.rows == 0 || tabular.null_count(e, f.id) == .Some(e.rows) { continue }
+        let .Some((lo, hi)) = file_bounds(e, f) else { return .None }
+        if lo > hi { return .None }
+        ends = if ends is .Some((x, y)) { .Some((std.num.min(x, lo), std.num.max(y, hi))) } else { .Some((lo, hi)) }
+    }
+    .Some(ends)
+}
+
+/// The last day whose midnight fits in signed 64-bit nanoseconds (`i64.MAX / 86_400_000_000_000`).
+priv const LAST_NS_DAY: i64 = 106_751
+
+/// The valid inclusive range of an Iceberg field whose manifest bounds may answer MIN/MAX,
+/// or `.None` if its type, schema evolution history, or declared narrower type rules them out.
+priv fn iceberg_bound_limits(t: tabular.Table, f: tabular.Field) -> Option<(i64, i64)> {
+    let (lo, hi): (i64, i64) = match f.typ {
+        .Int | .Date => (std.i32.MIN.to_i64(), std.i32.MAX.to_i64()),
+        .Long => (std.i64.MIN, std.i64.MAX),
+        .Time => (0, exec.DAY_MICROS - 1),
+        .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => (0 - exec.FAR, exec.FAR),
+        .Decimal { precision, .. } if precision >= 1 && precision <= 18 => {
+            let most: i64 = exec.pow10(precision) - 1
+            (0 - most, most)
+        }
+        _ => return .None,
+    }
+    for p in t.past {
+        if p.id != f.id { continue }
+        let ok: bool = match (f.typ, p.typ) {
+            (a, b) if a == b => true,
+            (.Long, .Int) | (.Timestamp, .Date) | (.TimestampNs, .Date) => true,
+            (.Decimal { precision: now_p, scale: now_s }, .Decimal { precision: old_p, scale: old_s }) => old_s == now_s && old_p <= now_p,
+            _ => false,
+        }
+        if !ok { return .None }
+    }
+    if f.declared.len() > 0 {
+        let .Some(wt) = whole_told(f) else { return .None }
+        let (dlo, dhi): (i64, i64) = match wt {
+            .Whole(.I8) => (-128, 127),
+            .Whole(.I16) => (-32768, 32767),
+            .Whole(.U8) => (0, 255),
+            .Whole(.U16) => (0, 65535),
+            .Whole(.U32) => (0, 4_294_967_295),
+            _ => return .None,
+        }
+        return .Some((std.num.max(lo, dlo), std.num.min(hi, dhi)))
+    }
+    .Some((lo, hi))
+}
+
+/// Decodes one Iceberg single-value bound for a fixed-width or <=18-digit decimal type,
+/// including pre-evolution bounds (`int` -> `long`, `date` -> `timestamp`/`timestamp_ns`).
+priv fn decode_iceberg_bound(t: tabular.Type, b: [u8]) -> Option<i64> {
+    match t {
+        .Int | .Date => if b.len() == 4 { .Some(std.bytes.load_i32_le(b, 0).to_i64()) } else { .None },
+        .Long => if b.len() == 8 { .Some(std.bytes.load_i64_le(b, 0)) } else if b.len() == 4 { .Some(std.bytes.load_i32_le(b, 0).to_i64()) } else { .None },
+        .Time | .TimestampTz | .TimestampTzNs => if b.len() == 8 { .Some(std.bytes.load_i64_le(b, 0)) } else { .None },
+        .Timestamp => {
+            if b.len() == 8 { return .Some(std.bytes.load_i64_le(b, 0)) }
+            if b.len() == 4 {
+                let day: i64 = std.bytes.load_i32_le(b, 0).to_i64()
+                if day > exec.LAST_MIDNIGHT || day < 0 - exec.LAST_MIDNIGHT { return .None }
+                return .Some(day * exec.DAY_MICROS)
+            }
+            .None
+        }
+        .TimestampNs => {
+            if b.len() == 8 { return .Some(std.bytes.load_i64_le(b, 0)) }
+            if b.len() == 4 {
+                let day: i64 = std.bytes.load_i32_le(b, 0).to_i64()
+                if day > LAST_NS_DAY || day < 0 - LAST_NS_DAY { return .None }
+                return .Some(day * (exec.DAY_MICROS * 1000))
+            }
+            .None
+        }
+        .Decimal { .. } => if b.len() > 0 && b.len() <= 16 { tabular.int_be(b) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The overall `(min, max)` of Iceberg field `f` across `st.files` in a single pass.
+/// `.None` means fall back to scanning; `.Some(.None)` means every file has 0 rows or only nulls.
+priv fn iceberg_ends(t: tabular.Table, f: tabular.Field, st: TableStats) -> Option<Option<(i64, i64)>> {
+    let (min_lim, max_lim) = iceberg_bound_limits(t, f)?
+    let ends: Option<(i64, i64)> = .None
+    for e in st.files {
+        if e.rows == 0 { continue }
+        let found: bool = false
+        for b in e.bounds {
+            if b.field_id != f.id { continue }
+            found = true
+            let all_null: bool = b.values > 0 && b.values.to_u64() == e.rows && b.nulls == b.values
+            if b.lo is .Some(l) && b.hi is .Some(h) {
+                if all_null || (b.values >= 0 && b.nulls > b.values) { return .None }
+                let lo: i64 = decode_iceberg_bound(f.typ, l)?
+                let hi: i64 = decode_iceberg_bound(f.typ, h)?
+                if lo > hi || lo < min_lim || hi > max_lim { return .None }
+                ends = if ends is .Some((x, y)) { .Some((std.num.min(x, lo), std.num.max(y, hi))) } else { .Some((lo, hi)) }
+            } else if !(all_null && b.lo is .None && b.hi is .None) {
+                return .None
+            }
+            break
+        }
+        if !found { return .None }
+    }
+    .Some(ends)
 }

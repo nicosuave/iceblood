@@ -1,7 +1,7 @@
-"""local_parquet.py SUITE DATA_DIR REFERENCE_DB NAME=ENGINE:PATH..: latency of iceblood, Quixote, blood_sql and DuckDB over the same local Parquet files.
+"""local_parquet.py SUITE DATA_DIR REFERENCE_DB NAME=ENGINE:PATH..: latency of iceblood, Quixote, blood_sql, ZeroDuck and DuckDB over the same local Parquet files.
 
 For engines without object store or Iceberg support. DATA_DIR has one directory of Parquet files per table, REFERENCE_DB is a DuckDB database with
-the same tables, whose results are the reference. ENGINE is `iceblood` (PATH is the binary, with extra arguments after spaces), `blood_sql` (PATH is its shell), or `quixote` or
+the same tables, whose results are the reference. ENGINE is `iceblood` (PATH is the binary, with extra arguments after spaces), `blood_sql` (PATH is its shell), `zeroduck` (PATH is its packed SQL reader, on Linux ARM64), or `quixote` or
 `duckdb` (PATH is a Python interpreter that has the package). This script's own interpreter needs duckdb.
 
 The queries are DuckDB's texts of SUITE, or with --sql the files DIR/q*.sql. A file of the same name in DIR/ENGINE replaces one for an engine
@@ -11,9 +11,14 @@ Every measurement is a new process that creates views over the tables a query re
 run, Warm the fastest of the rest, both without process startup and view creation in every engine. Files stay in the OS page cache. Engine order
 is random. Modules are imported before the clock starts, and a run that imports one fails. Results are fetched as Arrow (Quixote, DuckDB) or printed as CSV (iceblood). blood_sql's clock stops when the
 result is complete in memory, before it is printed, and it prints only the first run. It gets no
-memory limit, as in its author's benchmarks: with one it keeps less freed memory between runs. Writes every sample to --out as JSON lines."""
+memory limit, as in its author's benchmarks: with one it keeps less freed memory between runs.
+
+ZeroDuck runs one statement per process, so its time is that of the whole process, startup and output included, and every run is a new one. It always
+uses eight workers and has no memory setting. Its only table is `t`, bound to files on the command line, and it compares dates with day numbers:
+`zeroduck_text` changes both in the query text and nothing else. Queries it rejects are shown as failed. Writes every sample to --out as JSON lines."""
 import argparse
 import csv
+import datetime
 import glob
 import io
 import json
@@ -60,7 +65,13 @@ print(json.dumps({'times': times, 'rows': [[None if v is None else str(v) for v 
 """
 
 
-KINDS = ("iceblood", "quixote", "duckdb", "blood_sql")
+KINDS = ("iceblood", "quixote", "duckdb", "blood_sql", "zeroduck")
+
+
+def zeroduck_text(query, table):
+    """The query over ZeroDuck's table `t`, with days since 1970 for date literals."""
+    days = lambda m: str((datetime.date.fromisoformat(m[1]) - datetime.date(1970, 1, 1)).days)
+    return re.sub(r"(?:\bDATE\s*)?'(\d{4}-\d\d-\d\d)'", days, re.sub(rf"\bFROM\s+{table}\b", "FROM t", query, flags=re.I), flags=re.I)
 
 
 def same(a, b):
@@ -96,7 +107,7 @@ ap.add_argument("data")
 ap.add_argument("reference")
 ap.add_argument("engines", nargs="+", metavar="NAME=ENGINE:PATH")
 ap.add_argument("--extension", help="path of the suite's DuckDB extension, for the query texts")
-ap.add_argument("--commit", action="append", default=[], metavar="NAME=COMMIT", help="the source of a program whose --version doesn't say it, such as blood_sql")
+ap.add_argument("--commit", action="append", default=[], metavar="NAME=COMMIT", help="the source of a program whose --version doesn't say it, such as blood_sql or ZeroDuck")
 ap.add_argument("--sql", metavar="DIR", help="query texts, instead of the extension's")
 ap.add_argument("--threads", type=int, default=4)
 ap.add_argument("--memory", type=int, default=8, help="GiB")
@@ -177,6 +188,27 @@ for f in glob.glob(f"{a.data}/*/*.parquet"):  # Into the page cache.
             pass
 
 
+def process(command, env, given=""):
+    """Runs a command to its end: its time and memory, or its error, and what it printed."""
+    with tempfile.TemporaryFile("w+") as stdin, tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+        stdin.write(given)
+        stdin.seek(0)
+        t = time.perf_counter()
+        p = subprocess.Popen(command, stdin=stdin, stdout=out, stderr=err, start_new_session=True, env=env)
+        signal.signal(signal.SIGALRM, lambda *_: os.killpg(p.pid, signal.SIGKILL))
+        signal.alarm(a.timeout)
+        _, status, use = os.wait4(p.pid, 0)
+        wall = time.perf_counter() - t
+        signal.alarm(0)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        out.seek(0), err.seek(0)
+        text, bad = out.read(), err.read()
+    r = {"wall": wall, "cpu": use.ru_utime + use.ru_stime, "rss": use.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1024)}
+    if p.returncode:
+        r["error"] = f"timeout after {a.timeout} s" if p.returncode == -9 and wall >= a.timeout - 1 else f"exit {p.returncode}: {(bad.strip() or text.strip())[-300:]}"
+    return r, text, bad
+
+
 def measure(name, query):
     kind, path = engines[name]
     query = query[kind]
@@ -186,7 +218,20 @@ def measure(name, query):
     if kind == "blood_sql":
         views = [f"CREATE EXTERNAL TABLE {t} STORED AS PARQUET LOCATION '{os.path.abspath(a.data)}/{t}/'" for t in used]
         env["BLOOD_THREADS"] = str(a.threads)
-    with tempfile.NamedTemporaryFile("w", suffix=".sql") as f, tempfile.TemporaryFile("w+") as given, tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+    if kind == "zeroduck":
+        if len(used) != 1:
+            return {"wall": 0, "cpu": 0, "rss": 0, "error": f"reads one table, the query has {len(used)}"}
+        files = sorted(glob.glob(f"{os.path.abspath(a.data)}/{used[0]}/*.parquet"))
+        runs = []
+        for _ in range(a.repeat):
+            r, text, bad = process(path.split() + ["--sql", zeroduck_text(query, used[0]), "", ""] + files, env)
+            runs.append(r)
+            if "error" in r:
+                return r
+        rows = [[None if v == "NULL" else v for v in row] for row in csv.reader(io.StringIO(text))]
+        return {"wall": sum(r["wall"] for r in runs), "cpu": sum(r["cpu"] for r in runs), "rss": max(r["rss"] for r in runs), "times": [r["wall"] for r in runs], "rows": rows}
+    with tempfile.NamedTemporaryFile("w", suffix=".sql") as f:
+        given = ""
         if kind in ("iceblood", "blood_sql"):
             f.write(";\n".join(views + [query]) + ";\n")
             f.flush()
@@ -196,21 +241,10 @@ def measure(name, query):
             command = path.split() + ["--no-init", "--workers", str(a.threads), "--memory", str(a.memory * 1024), "--repeat", str(a.repeat), "--file", f.name]
         else:
             command = [path, "-c", HOST]
-            json.dump({"engine": kind, "threads": a.threads, "memory": a.memory, "repeat": a.repeat, "views": views, "query": query}, given)
-            given.seek(0)
-        t = time.perf_counter()
-        p = subprocess.Popen(command, stdin=given, stdout=out, stderr=err, start_new_session=True, env=env)
-        signal.signal(signal.SIGALRM, lambda *_: os.killpg(p.pid, signal.SIGKILL))
-        signal.alarm(a.timeout)
-        _, status, use = os.wait4(p.pid, 0)
-        signal.alarm(0)
-        wall = time.perf_counter() - t
-        p.returncode = os.waitstatus_to_exitcode(status)
-        out.seek(0), err.seek(0)
-        text, bad = out.read(), err.read()
-    r = {"wall": wall, "cpu": use.ru_utime + use.ru_stime, "rss": use.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1024)}
-    if p.returncode:
-        return r | {"error": f"timeout after {a.timeout} s" if p.returncode == -9 and wall >= a.timeout - 1 else f"exit {p.returncode}: {(bad.strip() or text.strip())[-300:]}"}
+            given = json.dumps({"engine": kind, "threads": a.threads, "memory": a.memory, "repeat": a.repeat, "views": views, "query": query})
+        r, text, bad = process(command, env, given)
+    if "error" in r:
+        return r
     if kind == "iceblood":
         times = [int(x) / 1e6 for x in re.findall(r"^time_us=(\d+)$", text + "\n" + bad, re.M)][-a.repeat:]
         body = re.sub(r"^time_us=\d+\n", "", text, flags=re.M).split("Success\n")[-1]
@@ -224,10 +258,10 @@ def measure(name, query):
     return r | {"times": times, "rows": rows}
 
 
-used = {n: versions.program(path) if kind in ("iceblood", "blood_sql") else versions.package(path, {"quixote": "quixote-engine"}.get(kind, kind)) for n, (kind, path) in engines.items()}
+used = {n: "ZeroDuck" if kind == "zeroduck" else versions.program(path) if kind in ("iceblood", "blood_sql") else versions.package(path, {"quixote": "quixote-engine"}.get(kind, kind)) for n, (kind, path) in engines.items()}
 for name, commit in (x.split("=", 1) for x in a.commit):
     used[name] += f" ({commit})"
-if missing := [n for n, (kind, _) in engines.items() if kind == "blood_sql" and "(" not in used[n]]:
+if missing := [n for n, (kind, _) in engines.items() if kind in ("blood_sql", "zeroduck") and "(" not in used[n]]:
     raise SystemExit(f"--commit is missing for {', '.join(missing)}")
 print(versions.line(used) + "\n")
 samples = {}

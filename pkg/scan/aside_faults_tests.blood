@@ -1,0 +1,352 @@
+/// Speculative side reads (`fetch_ahead`, `.Keep`, `.Vectors`, `read_aside`) against a simulated store that fails or stalls.
+namespace scan
+
+priv const SIM_PORT: u16 = 9101
+priv const SIM_NEVER: u64 = std.u64.MAX
+
+priv bundle SimHost = { std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Live, std.sys.SystemProcess, std.sys.SystemFs, objstore.NoFiles }
+
+@derive(Copy)
+priv enum ReplyKind {
+    Ok
+    Refuse(u32)
+    Stall
+}
+
+priv struct SimPeer {
+    priv fd: i32,
+    priv got: Vec<u8>,
+    priv out: Vec<u8>,
+    priv end: u64,
+    priv sent: u64,
+}
+
+/// A simulated S3-style HTTP store with named objects and per-path reply sequences.
+priv struct SimStore {
+    priv door: i32,
+    priv peers: Vec<SimPeer>,
+    priv bodies: Map<str, Vec<u8>>,
+    priv replies: Map<str, Vec<ReplyKind>>,
+    priv fallback: Map<str, ReplyKind>,
+    priv asks: Vec<str>,
+}
+
+priv fn open_sim_store(bodies: Map<str, Vec<u8>>, replies: Map<str, Vec<ReplyKind>>, fallback: Map<str, ReplyKind>) -> SimStore needs { std.sim.NetCtrl } fails { std.sys.IoError } {
+    SimStore {
+        door: std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(SIM_PORT), std.sys.ListenOptions { backlog: 64 })?,
+        peers: [], bodies: bodies.clone(), replies: replies.clone(), fallback: fallback.clone(), asks: [],
+    }
+}
+
+priv fn sim_config(seed: u64) -> objstore.StoreConfig needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.DnsTable } {
+    std.sim.Env.seed(seed)
+    std.sim.Env.advance(std.time.seconds(3600))
+    std.sys.DnsTable.set("store", ["127.0.0.1"])
+    objstore.StoreConfig { endpoint: "http://store:$SIM_PORT" }
+}
+
+priv fn SimStore.turn(mut s: SimStore) needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let now: u64 = std.sim.ClockCtrl.peek_ns()
+    while (try std.sim.NetCtrl.accept(s.door, true, now, false)) is .Ok(fd) {
+        s.peers.push(SimPeer { fd: fd, got: [], out: [], end: SIM_NEVER, sent: 0 })
+    }
+    let i: u64 = 0
+    while i < s.peers.len() {
+        if s.serve(i, now) { i += 1; continue }
+        std.sim.NetCtrl.close(s.peers[i].fd, now) ?? ()
+        s.peers[i] = s.peers[s.peers.len() - 1].clone()
+        s.peers.truncate(s.peers.len() - 1)
+    }
+}
+
+priv fn SimStore.serve(mut s: SimStore, i: u64, now: u64) -> bool needs { std.sim.NetCtrl } {
+    loop {
+        match (try std.sim.NetCtrl.recv_chunk(s.peers[i].fd, 65536, now, std.sim.NetDecision {})) {
+            .Ok(b) => {
+                if b.len() == 0 { return false }
+                s.peers[i].got.append_copy(b)
+            }
+            .Err(e) => { if e.kind is .WouldBlock { break } else { return false } }
+        }
+    }
+    let text: str = std.bytes.to_str(s.peers[i].got) ?? ""
+    if text.ends_with("\r\n\r\n") {
+        s.peers[i].got.clear()
+        s.answer(i, text)
+    }
+    s.send(i, now)
+    true
+}
+
+priv fn SimStore.send(mut s: SimStore, i: u64, now: u64) needs { std.sim.NetCtrl } {
+    let p: view SimPeer = s.peers[i]
+    let end: u64 = std.num.min(p.end, p.out.len())
+    if p.sent >= end { return }
+    let n: u64 = std.sim.NetCtrl.send_chunk(p.fd, p.out[p.sent..end].to_vec(), now, std.sim.NetDecision {}) catch { std.sys.IoError { .. } => return }
+    s.peers[i].sent += n
+}
+
+priv fn parse_range(text: str, size: u64) -> (u64, u64) {
+    let key: str = "range: bytes="
+    let lower: str = std.text.lower(text)
+    let .Ok(at) = try lower.find(key) else { return (0, size) }
+    let rest: str = lower[at + key.len()..lower.len()].clone()
+    let end: u64 = rest.find("\r\n") ?? rest.len()
+    let spec: str = rest[0..end].clone()
+    let .Ok(dash) = try spec.find("-") else { return (0, size) }
+    let from: u64 = std.num.parse_u64(spec[0..dash]) ?? 0
+    let to: u64 = (std.num.parse_u64(spec[dash + 1..spec.len()]) ?? size) + 1
+    (std.num.min(from, size), std.num.min(to, size))
+}
+
+priv fn SimStore.next_reply(mut s: SimStore, path: str) -> ReplyKind {
+    if s.replies.lookup(path) is .Some(seq) && seq.len() > 0 {
+        let first: ReplyKind = seq[0]
+        s.replies.insert(path.clone(), seq[1..seq.len()].to_vec())
+        return first
+    }
+    s.fallback.lookup(path) ?? .Ok
+}
+
+priv fn SimStore.answer(mut s: SimStore, i: u64, text: str) {
+    let line_end: u64 = text.find("\r\n") ?? text.len()
+    let line: str = text[0..line_end].clone()
+    let parts: Vec<str> = line.split(" ")
+    let path: str = if parts.len() >= 2 { parts[1].clone() } else { "" }
+    s.asks.push(path.clone())
+    let kind: ReplyKind = s.next_reply(path)
+    match kind {
+        .Stall => {
+            s.peers[i].out = []
+            s.peers[i].end = 0
+            s.peers[i].sent = 0
+        }
+        .Refuse(status) => {
+            let h: str = "HTTP/1.1 $status Nope\r\nContent-Length: 0\r\n\r\n"
+            s.peers[i].out = std.bytes.of_str(h)
+            s.peers[i].end = SIM_NEVER
+            s.peers[i].sent = 0
+        }
+        .Ok => {
+            let .Some(body) = s.bodies.lookup(path) else {
+                let h: str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                s.peers[i].out = std.bytes.of_str(h)
+                s.peers[i].end = SIM_NEVER
+                s.peers[i].sent = 0
+                return
+            }
+            let (from, to) = parse_range(text, body.len())
+            let slice: Vec<u8> = body[from..to].to_vec()
+            let h: str = "HTTP/1.1 206 Partial Content\r\nContent-Length: ${slice.len()}\r\nETag: \"v1\"\r\nContent-Range: bytes $from-${to - 1}/${body.len()}\r\n\r\n"
+            let out: Vec<u8> = std.bytes.of_str(h)
+            out.append_copy(slice)
+            s.peers[i].out = move out
+            s.peers[i].end = SIM_NEVER
+            s.peers[i].sent = 0
+        }
+    }
+}
+
+priv fn tiny_parquet(vals: Vec<i64>) -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [tabular.Field { id: 1, name: "id", typ: .Long, required: true, initial: .Null, nested: [] }]
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let opt = pqwrite.Options { page_rows: 100 }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let c0: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[0], pqwrite.Entries { rows: vals.len(), vals: vals.clone() }, words, opt, mut sc)?
+    let cols: Vec<pqwrite.Chunk> = []
+    cols.push(move c0)
+    f.add_group(s, vals.len(), cols, opt)
+    f.finish(s, opt)
+    f.take()
+}
+
+priv struct CollectIds {
+    priv ids: Vec<i64> = [],
+}
+
+impl Sink<()> for CollectIds {
+    fn batch(mut s: Self, _shared: (), b: Batch, _names: [parquet.StrTable]) {
+        for r in 0..b.n {
+            if b.sel.len() == 0 || ((b.sel[r >> 6] >> (r & 63)) & 1) != 0 { s.ids.push(b.ints[0][r]) }
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {
+        let o: CollectIds = move other
+        s.ids.append_copy(o.ids)
+    }
+    fn fork(_s: Self) -> Self { CollectIds {} }
+}
+
+/// Runs one `plan` on the single simulated loop while stepping `store` in lockstep.
+priv fn drive_sim_plan(move plan: Plan, pool: objstore.Pool, mut store: SimStore, stop_after: u64 = 0) -> (Vec<i64>, State, u64, u64) needs { objstore.Host, std.sys.Fs, std.sim.NetCtrl, std.sim.ClockCtrl } fails { ScanError } {
+    let locks: Vec<std.sync.Mutex<State>> = [std.sync.Mutex.new(start_state(plan)?)]
+    let w: Worker<CollectIds> = new_worker<CollectIds>(plan.spec, CollectIds {})
+    let (coming_left, asked_left): (u64, u64) = (0, 0)
+    pool.tend_all()
+    pool.with<()>(0, |mut io: objstore.Loop| {
+        let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: 8, file: Vec.new_linear<std.os.Fd>(), map: Vec.new_linear<std.ReadMap>() }
+        io.begin()
+        let turns: u64 = 0
+        for _ in 0..200_000 {
+            turns += 1
+            if stop_after > 0 && turns == stop_after { pool.stop() }
+            if pool.stopped() {
+                give_up(locks[0], .Cancelled)
+                break
+            }
+            store.turn()
+            if io.is_busy() {
+                try { land(mut io, mut net, locks, pool, 0)? } catch { e => { give_up(locks[0], .Store { error: e.clone() }); break } }
+            }
+            match step(mut w, (), mut io, mut net, locks[0], plan, pool, plan.opt.memory) {
+                .Ran => {}
+                .Over => { break }
+                .Idle => {
+                    if io.is_busy() {
+                        let most: u64 = if net.asked == 0 { ASIDE_WAIT_NS } else { LAND_WAIT_NS }
+                        try { land(mut io, mut net, locks, pool, most)? } catch { e => { give_up(locks[0], .Store { error: e.clone() }); break } }
+                    } else {
+                        std.sim.Env.advance(std.time.nanos(LOOK_AGAIN_NS))
+                    }
+                }
+            }
+        }
+        coming_left = net.coming
+        asked_left = net.asked
+        let Local { file, map, .. } = move net
+        map.drain_with(|move m: std.ReadMap| { close_map(move m) })
+        file.drain_with(|move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
+        io.reset()
+        io.tend(false)
+    })
+    let ends: Vec<State> = []
+    for l in move locks { ends.push(l.into_inner()) }
+    let .Some(end) = ends.try_pop() else { fail nothing_ran() }
+    if end.error is .Some(e) { fail e.clone() }
+    (w.sink.ids, move end, coming_left, asked_left)
+}
+
+priv fn plan_of(url: str, size: u64, ahead: Vec<Coming> = []) -> Plan {
+    let spec = ScanSpec { columns: [Column { field_id: 1, name: "id", kind: .Int }], ranges: [], ahead: ahead.clone() }
+    let p: Plan = Plan.new([DataFile { url: url.clone(), size: size }], move spec, ScanOptions { workers: 1, memory: 8_388_608 })
+    p.ahead = ahead.clone()
+    p
+}
+
+test "a failed side read for a pruned file does not fail the scan or leak counters" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, SimHost } {
+        let pool: objstore.Pool = objstore.Pool.open(sim_config(1), 1)?
+        defer pool.close()
+        let good: Vec<u8> = tiny_parquet([10, 20, 30])?
+        let corrupt: Vec<u8> = std.bytes.of_str("not a parquet file at all")
+        let bodies: Map<str, Vec<u8>> = Map.new()
+        bodies.insert("/bucket/good.parquet", good.clone())
+        bodies.insert("/bucket/corrupt.parquet", corrupt.clone())
+        let fallback: Map<str, ReplyKind> = Map.new()
+        fallback.insert("/bucket/missing.parquet", .Refuse(404))
+        fallback.insert("/bucket/missing.puffin", .Refuse(404))
+        let store: SimStore = open_sim_store(bodies, Map.new(), fallback)?
+        let ahead: Vec<Coming> = [
+            Coming { url: "s3://bucket/missing.parquet", size: 1024, beside: 1 },
+            Coming { url: "s3://bucket/corrupt.parquet", size: corrupt.len(), beside: 1 },
+            Coming { url: "s3://bucket/missing.puffin", size: 512, beside: 1, parts: [objstore.Range { off: 0, len: 64 }] },
+        ]
+        let (rows, end, coming_left, asked_left) = drive_sim_plan(plan_of("s3://bucket/good.parquet", good.len(), ahead), pool, mut store)?
+        assert rows == [10, 20, 30]
+        assert end.open == 0 && end.footers == 0 && end.in_flight == 0 && coming_left == 0 && asked_left == 0
+        assert !pool.cache.has("s3://bucket/missing.parquet")
+        assert !pool.cache.has("s3://bucket/corrupt.parquet")
+        assert pool.cache.missing("s3://bucket/missing.puffin", [objstore.Range { off: 0, len: 64 }]) == 64
+    }
+}
+
+test "a failed side read for a file that is needed fails when its own scan asks, or succeeds if transient" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, SimHost } {
+        let pool: objstore.Pool = objstore.Pool.open(sim_config(2), 1)?
+        defer pool.close()
+        let good: Vec<u8> = tiny_parquet([1, 2])?
+        let second: Vec<u8> = tiny_parquet([7, 8, 9])?
+        let bodies: Map<str, Vec<u8>> = Map.new()
+        bodies.insert("/bucket/good.parquet", good.clone())
+        bodies.insert("/bucket/transient.parquet", second.clone())
+        let replies: Map<str, Vec<ReplyKind>> = Map.new()
+        replies.insert("/bucket/transient.parquet", [.Refuse(404), .Ok])
+        let fallback: Map<str, ReplyKind> = Map.new()
+        fallback.insert("/bucket/dead.parquet", .Refuse(404))
+        let store: SimStore = open_sim_store(bodies, replies, fallback)?
+        let ahead: Vec<Coming> = [
+            Coming { url: "s3://bucket/dead.parquet", size: 1024, beside: 2 },
+            Coming { url: "s3://bucket/transient.parquet", size: second.len(), beside: 2 },
+        ]
+        // First scan succeeds even though both side reads returned 404.
+        let (rows1, end1, _, _) = drive_sim_plan(plan_of("s3://bucket/good.parquet", good.len(), ahead), pool, mut store)?
+        assert rows1 == [1, 2] && end1.open == 0 && end1.in_flight == 0
+        // Second scan needs transient.parquet: asks again and gets every row.
+        let (rows2, end2, _, _) = drive_sim_plan(plan_of("s3://bucket/transient.parquet", second.len()), pool, mut store)?
+        assert rows2 == [7, 8, 9] && end2.open == 0
+        // Third scan needs dead.parquet: asks once itself and reports HTTP 404 without endless retry.
+        let asks_before: u64 = store.asks.len()
+        let res: Result<(Vec<i64>, State, u64, u64), ScanError> = try drive_sim_plan(plan_of("s3://bucket/dead.parquet", 1024), pool, mut store)
+        assert res is .Err(.Store { error: .Http { status: 404, .. } })
+        assert store.asks.len() == asks_before + 1
+    }
+}
+
+test "a side read that never answers times out without failing or hanging the scan" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, SimHost } {
+        let pool: objstore.Pool = objstore.Pool.open(sim_config(3), 1)?
+        defer pool.close()
+        let good: Vec<u8> = tiny_parquet([42])?
+        let bodies: Map<str, Vec<u8>> = Map.new()
+        bodies.insert("/bucket/good.parquet", good.clone())
+        let fallback: Map<str, ReplyKind> = Map.new()
+        fallback.insert("/bucket/silent.parquet", .Stall)
+        let store: SimStore = open_sim_store(bodies, Map.new(), fallback)?
+        let ahead: Vec<Coming> = [Coming { url: "s3://bucket/silent.parquet", size: 1024, beside: 1 }]
+        let (rows, end, coming_left, asked_left) = drive_sim_plan(plan_of("s3://bucket/good.parquet", good.len(), ahead), pool, mut store)?
+        assert rows == [42] && end.open == 0 && end.footers == 0 && end.in_flight == 0 && coming_left == 0 && asked_left == 0
+        assert !pool.cache.has("s3://bucket/silent.parquet")
+    }
+}
+
+test "a waiter on a failing or stalled read_aside is woken and retries on its own" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, SimHost } {
+        for first_fault in [ReplyKind.Refuse(404), ReplyKind.Stall] {
+            let pool: objstore.Pool = objstore.Pool.open(sim_config(4), 1)?
+            defer pool.close()
+            let data: Vec<u8> = tiny_parquet([101, 102, 103])?
+            let bodies: Map<str, Vec<u8>> = Map.new()
+            bodies.insert("/bucket/f.parquet", data.clone())
+            // Keep footer cached so the next scan skips straight to column reads, where it sees the in-flight read_aside.
+            keep_end(pool, "s3://bucket/f.parquet", data.len(), data)
+            let replies: Map<str, Vec<ReplyKind>> = Map.new()
+            replies.insert("/bucket/f.parquet", [first_fault])
+            let store: SimStore = open_sim_store(bodies, replies, Map.new())?
+            // Start a read_aside covering the column chunk bytes before the scan runs.
+            let col_range = objstore.Range { off: 0, len: data.len() }
+            pool.with<()>(0, |mut io: objstore.Loop| {
+                pool.read_aside(mut io, "s3://bucket/f.parquet", objstore.plan_reads([col_range], 0, MAX_REQUEST)) catch { _ => assert false }
+            })
+            let (rows, end, coming_left, asked_left) = drive_sim_plan(plan_of("s3://bucket/f.parquet", data.len()), pool, mut store)?
+            assert rows == [101, 102, 103] && end.open == 0 && end.in_flight == 0 && coming_left == 0 && asked_left == 0
+        }
+    }
+}
+
+test "cancellation still stops a scan with a side read in flight" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, SimHost } {
+        let pool: objstore.Pool = objstore.Pool.open(sim_config(5), 1)?
+        defer pool.close()
+        let good: Vec<u8> = tiny_parquet([1])?
+        let bodies: Map<str, Vec<u8>> = Map.new()
+        bodies.insert("/bucket/good.parquet", good.clone())
+        let fallback: Map<str, ReplyKind> = Map.new()
+        fallback.insert("/bucket/silent.parquet", .Stall)
+        let store: SimStore = open_sim_store(bodies, Map.new(), fallback)?
+        let ahead: Vec<Coming> = [Coming { url: "s3://bucket/silent.parquet", size: 1024, beside: 1 }]
+        let res: Result<(Vec<i64>, State, u64, u64), ScanError> = try drive_sim_plan(plan_of("s3://bucket/good.parquet", good.len(), ahead), pool, mut store, 5)
+        assert res is .Err(.Cancelled)
+    }
+}

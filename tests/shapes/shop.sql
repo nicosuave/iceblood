@@ -96,3 +96,6 @@ customers of the last 30 days: select a.d, count(distinct b.customer_id) from (s
 back the next day by a self join: select a.ts::date d, count(distinct a.customer_id) from {s} a join {s} b on a.customer_id = b.customer_id and b.ts::date = a.ts::date + 1 group by 1
 active and active a week later: select a.ts::date d, count(distinct a.customer_id), count(distinct b.customer_id) from {s} a left join {s} b on a.customer_id = b.customer_id and b.ts::date = a.ts::date + 7 group by 1
 latest price by a lateral limit: select count(*), sum(p) from {c} c, lateral (select price p from {s} s where s.customer_id = c.customer_id order by ts desc limit 1)
+two lowest and highest prices: select category, count(*), min(price, 2), max(price, 2) from {s} group by 1
+last three visits by customer: select customer_id, max(ts, 3) from {s} group by 1
+channels of each category: select category, list_sort(list(distinct channel)) from {s} group by 1

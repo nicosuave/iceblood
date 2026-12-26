@@ -1,0 +1,851 @@
+/// HPACK header compression (RFC 7541): decoder and encoder.
+/// Static table, integer coding and dynamic-table name-work accounting vendored and trimmed
+/// from Blood v0.0.19/v0.0.23 `pkg/http/h2/hpack.blood` (gRPC fast paths removed; dynamic
+/// encoder with Huffman compression and credential indexing policy added).
+namespace http2
+
+/// `ListTooLarge` leaves the decoder's dynamic table synchronized with the peer.
+/// `Compression` and `WorkLimit` are terminal connection errors.
+@derive(Copy, Eq, Show)
+pub enum HpackError {
+    Compression,
+    ListTooLarge,
+    WorkLimit,
+}
+
+/// How the HPACK encoder represents a header field on the wire.
+@derive(Copy, Eq, Show)
+pub enum IndexMode {
+    /// Insert into the dynamic table when it fits.
+    Index,
+    /// Literal without indexing (per-request values that should not churn the table).
+    NoIndex,
+    /// Literal never-indexed (sensitive credentials that intermediaries must not index).
+    NeverIndex,
+}
+
+/// Indexing policy for outbound HTTP/2 requests:
+/// - Repeating headers (`authorization` Bearer tokens, `user-agent`, `accept`, `:authority`,
+///   catalog headers) are indexed in the dynamic table.
+/// - Per-request values (`:path`, `range`, `if-match`, `x-amz-date`, `x-amz-content-sha256`,
+///   etc.) are sent without indexing.
+/// - Per-request credentials (SigV4 `authorization` starting with `AWS4-`, `proxy-authorization`)
+///   are sent as never-indexed literals.
+pub fn default_index_mode(name: [u8], value: [u8]) -> IndexMode {
+    match name.len() {
+        5u64 => if std.bytes.eq(name, b":path") || std.bytes.eq(name, b"range") { return .NoIndex },
+        8u64 => if std.bytes.eq(name, b"if-match") || std.bytes.eq(name, b"if-range") { return .NoIndex },
+        10u64 => if std.bytes.eq(name, b"x-amz-date") { return .NoIndex },
+        13u64 => {
+            if std.bytes.eq(name, b"authorization") {
+                return if value.len() >= 5u64 && std.bytes.starts_with(value, b"AWS4-") {
+                    .NeverIndex
+                } else {
+                    .Index
+                }
+            }
+            if std.bytes.eq(name, b"if-none-match") { return .NoIndex }
+        },
+        14u64 => if std.bytes.eq(name, b"content-length") { return .NoIndex },
+        17u64 => if std.bytes.eq(name, b"if-modified-since") { return .NoIndex },
+        19u64 => {
+            if std.bytes.eq(name, b"proxy-authorization") { return .NeverIndex }
+            if std.bytes.eq(name, b"if-unmodified-since") { return .NoIndex }
+        },
+        20u64 => if std.bytes.eq(name, b"x-amz-content-sha256") { return .NoIndex },
+        _ => (),
+    }
+    .Index
+}
+
+@inline(always)
+priv fn vec_copy(src: [u8]) -> Vec<u8> {
+    if src.len() == 0u64 { return [] }
+    let v: Vec<u8> = Vec.with_capacity_u8(src.len())
+    v.push_bytes(src)
+    v
+}
+
+priv struct DynEntry {
+    priv name: Vec<u8>,
+    priv value: Vec<u8>,
+    priv size: u64,
+}
+
+priv fn dyn_entry_zeroize(mut e: DynEntry) {
+    std.crypto.Wipe.wipe_in_place(mut e.name)
+    std.crypto.Wipe.wipe_in_place(mut e.value)
+}
+
+/// Circular buffer implementing the RFC 7541 §4 dynamic table (FIFO eviction, O(1) insert/lookup).
+priv struct DynTable {
+    priv entries: Vec<Option<DynEntry>> = [],
+    priv head: u64 = 0,
+    priv count: u64 = 0,
+    priv used: u64 = 0,
+    priv capacity: u64 = HPACK_HEADER_TABLE_SIZE,
+}
+
+priv fn dyn_table_new(capacity: u64) -> DynTable {
+    DynTable { capacity }
+}
+
+priv fn dyn_evict(mut t: DynTable, spare: u64) {
+    while t.count > 0u64 && t.used + spare > t.capacity {
+        let idx: u64 = t.head
+        let old: Option<DynEntry> = std.mem.take(mut t.entries[idx])
+        if move old is .Some(entry) {
+            t.used -= entry.size
+            dyn_entry_zeroize(mut entry)
+        }
+        let mask: u64 = t.entries.len() - 1u64
+        t.head = (t.head + 1u64) & mask
+        t.count -= 1u64
+    }
+}
+
+@cold
+priv fn dyn_grow(mut t: DynTable) {
+    let old_cap: u64 = t.entries.len()
+    let new_cap: u64 = if old_cap == 0u64 { 8u64 } else { old_cap * 2u64 }
+    let next: Vec<Option<DynEntry>> = Vec.with_capacity(new_cap)
+    for _i in 0u64..new_cap { next.push(Option<DynEntry>.None) }
+    if old_cap > 0u64 {
+        let mask: u64 = old_cap - 1u64
+        for k in 0u64..t.count {
+            let idx: u64 = (t.head + k) & mask
+            let item: Option<DynEntry> = std.mem.take(mut t.entries[idx])
+            next[k] = move item
+        }
+    }
+    t.entries = move next
+    t.head = 0u64
+}
+
+priv fn dyn_insert(mut t: DynTable, move name: Vec<u8>, move value: Vec<u8>) {
+    let cost: u64 = 32u64 + name.len() + value.len()
+    dyn_evict(mut t, cost)
+    if cost > t.capacity {
+        std.crypto.Wipe.wipe_in_place(mut name)
+        std.crypto.Wipe.wipe_in_place(mut value)
+        return
+    }
+    if t.count == t.entries.len() { dyn_grow(mut t) }
+    let mask: u64 = t.entries.len() - 1u64
+    let tail: u64 = (t.head + t.count) & mask
+    t.entries[tail] = .Some(DynEntry { name: move name, value: move value, size: cost })
+    t.count += 1u64
+    t.used += cost
+}
+
+priv fn dyn_set_capacity(mut t: DynTable, cap: u64) {
+    t.capacity = cap
+    dyn_evict(mut t, 0u64)
+}
+
+priv fn dyn_zeroize(mut t: DynTable) {
+    let n: u64 = t.entries.len()
+    if n > 0u64 && t.count > 0u64 {
+        let mask: u64 = n - 1u64
+        for k in 0u64..t.count {
+            let idx: u64 = (t.head + k) & mask
+            let old: Option<DynEntry> = std.mem.take(mut t.entries[idx])
+            if move old is .Some(entry) { dyn_entry_zeroize(mut entry) }
+        }
+    }
+    t.head = 0u64
+    t.count = 0u64
+    t.used = 0u64
+}
+
+/// Returns 1-based HPACK index (>= 62) of an exact `(name, value)` entry in `t`, or 0 if absent.
+priv fn dyn_find_pair(t: DynTable, name: [u8], value: [u8]) -> u64 {
+    if t.count == 0u64 { return 0u64 }
+    let mask: u64 = t.entries.len() - 1u64
+    for row in 1u64..=t.count {
+        let idx: u64 = (t.head + t.count - row) & mask
+        if t.entries[idx] is .Some(entry) {
+            if std.bytes.eq(entry.name.view_of(), name) && std.bytes.eq(entry.value.view_of(), value) {
+                return HPACK_STATIC_LEN + row
+            }
+        }
+    }
+    0u64
+}
+
+/// Returns 1-based HPACK index (>= 62) of a matching `name` entry in `t`, or 0 if absent.
+priv fn dyn_find_name(t: DynTable, name: [u8]) -> u64 {
+    if t.count == 0u64 { return 0u64 }
+    let mask: u64 = t.entries.len() - 1u64
+    for row in 1u64..=t.count {
+        let idx: u64 = (t.head + t.count - row) & mask
+        if t.entries[idx] is .Some(entry) {
+            if std.bytes.eq(entry.name.view_of(), name) {
+                return HPACK_STATIC_LEN + row
+            }
+        }
+    }
+    0u64
+}
+
+// ---- RFC 7541 §5.1 integer coding ----
+
+@cold
+priv fn hpack_int_slow(src: [u8], mut at: u64, init: u64) -> u64 fails { HpackError } {
+    let n: u64 = init
+    for i in 0u64..5u64 {
+        if at >= src.len() { fail .Compression }
+        let b: u8 = src[at]
+        at += 1u64
+        n += (b & 127u8).to_u64() << (7u64 * i)
+        if n > HPACK_MAX_INT { fail .Compression }
+        if b < 128u8 { return n }
+    }
+    fail .Compression
+}
+
+/// Decodes a prefix-masked HPACK integer bounded by `HPACK_MAX_INT` (RFC 7541 §5.1).
+@inline(always)
+pub fn decode_int(src: [u8], mut at: u64, mask: u8) -> u64 fails { HpackError } {
+    if at >= src.len() { fail .Compression }
+    let n: u64 = (src[at] & mask).to_u64()
+    at += 1u64
+    if n < mask.to_u64() { return n }
+    hpack_int_slow(src, mut at, n)?
+}
+
+@cold
+priv fn hpack_w_int_cont(mut w: std.bytes.SpareWriter, init_left: u64) {
+    let left: u64 = init_left
+    while left >= 128u64 {
+        w.push(128u8 | (left & 127u64).to_u8())
+        left = left >> 7u64
+    }
+    w.push(left.to_u8())
+}
+
+@inline(always)
+priv fn hpack_w_int(mut w: std.bytes.SpareWriter, tag: u8, mask: u8, n: u64) {
+    if n < mask.to_u64() {
+        w.push(tag | n.to_u8())
+        return
+    }
+    w.push(tag | mask)
+    hpack_w_int_cont(mut w, n - mask.to_u64())
+}
+
+/// Encodes a prefix-masked HPACK integer into `out` (RFC 7541 §5.1).
+pub fn encode_int(mut out: std.bytes.Bytes, tag: u8, mask: u8, n: u64) {
+    let _ = out.write_spare(11u64, |mut w: std.bytes.SpareWriter| -> () {
+        hpack_w_int(mut w, tag, mask, n)
+    })
+}
+
+/// Bounds of one HPACK string at `at`: `(start, end)` and whether Huffman-coded.
+@inline(always)
+priv fn hpack_string_bounds(src: [u8], mut at: u64, mut coded: bool) -> (u64, u64) fails { HpackError } {
+    if at >= src.len() { fail .Compression }
+    coded = src[at] >= 128u8
+    let n: u64 = decode_int(src, mut at, 127u8)?
+    if n > src.len() - at { fail .Compression }
+    let start: u64 = at
+    at += n
+    (start, start + n)
+}
+
+@cold
+priv fn hpack_skip_string(src: [u8], mut at: u64) fails { HpackError } {
+    let coded: bool = false
+    let (start, end) = hpack_string_bounds(src, mut at, mut coded)?
+    if coded { hpack_huffman_check(src[start..end])? }
+}
+
+/// Encodes `bytes` as an HPACK string literal, using Huffman coding when strictly shorter.
+priv fn hpack_encode_string(bytes: [u8], mut out: std.bytes.Bytes) {
+    let raw_len: u64 = bytes.len()
+    let huff_len: u64 = huffman_encoded_len(bytes)
+    if huff_len < raw_len {
+        let _ = out.write_spare(11u64 + huff_len, |mut w: std.bytes.SpareWriter| -> () {
+            hpack_w_int(mut w, 0x80u8, 127u8, huff_len)
+            huffman_encode_spare(bytes, mut w)
+        })
+    } else {
+        let _ = out.write_spare(11u64 + raw_len, |mut w: std.bytes.SpareWriter| -> () {
+            hpack_w_int(mut w, 0u8, 127u8, raw_len)
+            if raw_len > 0u64 { w.push_bytes(bytes) }
+        })
+    }
+}
+
+// ---- HPACK Decoder ----
+
+/// Stateful HPACK decoder (RFC 7541). Lives as long as its connection, including across
+/// `ListTooLarge` stream errors.
+pub struct Decoder {
+    priv table: DynTable,
+    priv max_table_size: u64,
+    priv name_credit: u64 = HPACK_NAME_BURST,
+    priv huff_name: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv huff_val: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn Decoder.new(max_table_size: u64) -> Decoder {
+    Decoder {
+        table: dyn_table_new(max_table_size),
+        max_table_size,
+    }
+}
+
+pub fn Decoder.table_size(d: Decoder) -> u64 { d.table.used }
+pub fn Decoder.table_capacity(d: Decoder) -> u64 { d.table.capacity }
+pub fn Decoder.table_count(d: Decoder) -> u64 { d.table.count }
+
+pub fn Decoder.zeroize(mut d: Decoder) {
+    dyn_zeroize(mut d.table)
+    d.huff_name.zeroize()
+    d.huff_val.zeroize()
+}
+
+/// Credits one cleanly completed stream (4 KiB of dynamic-name work, capped at `HPACK_NAME_BURST`).
+/// Adapted from Blood v0.0.23.
+@inline(always)
+pub fn Decoder.credit_stream(mut d: Decoder) {
+    if d.name_credit < HPACK_NAME_BURST {
+        d.name_credit = std.num.min<u64>(HPACK_NAME_BURST, d.name_credit + HPACK_HEADER_TABLE_SIZE)
+    }
+}
+
+@inline(always)
+priv fn dec_begin_block(mut d: Decoder, wire_len: u64) {
+    let saved: u64 = std.num.min<u64>(d.name_credit, HPACK_NAME_BURST)
+    d.name_credit = saved.saturating_add(wire_len.saturating_mul(HPACK_NAME_RATIO))
+}
+
+@cold
+priv fn dec_size_update(mut d: Decoder, src: [u8], mut at: u64, size: u64, mut updates: u64) fails { HpackError } {
+    if size != 0u64 || updates == 2u64 { fail .Compression }
+    let cap: u64 = decode_int(src, mut at, 31u8)?
+    if cap > d.max_table_size || (updates != 0u64 && cap < d.table.capacity) { fail .Compression }
+    dyn_set_capacity(mut d.table, cap)
+    updates += 1u64
+}
+
+priv fn dec_copy_incremental_name(mut d: Decoder, name_idx: u64) -> Vec<u8> fails { HpackError } {
+    if name_idx <= HPACK_STATIC_LEN {
+        return vec_copy(std.bytes.of_str(hpack_static_name(name_idx - 1u64)))
+    }
+    let row: u64 = name_idx - HPACK_STATIC_LEN
+    if row > d.table.count { fail .Compression }
+    let idx: u64 = (d.table.head + d.table.count - row) & (d.table.entries.len() - 1u64)
+    if d.table.entries[idx] is .Some(entry) {
+        let len: u64 = entry.name.len()
+        if len > d.name_credit { fail .WorkLimit }
+        d.name_credit -= len
+        return vec_copy(entry.name.view_of())
+    }
+    fail .Compression
+}
+
+priv fn dec_string_vec(src: [u8], mut at: u64, mut scratch: std.bytes.Bytes) -> Vec<u8> fails { HpackError } {
+    let coded: bool = false
+    let (start, end) = hpack_string_bounds(src, mut at, mut coded)?
+    if coded {
+        hpack_huffman_into_bytes(src[start..end], mut scratch)?
+        return vec_copy(scratch.view_of())
+    }
+    vec_copy(src[start..end])
+}
+
+/// Synchronizes dynamic-table insertions for the remainder of an over-limit or ignored block
+/// without materializing any fields into `FieldList` (Blood v0.0.23).
+@cold
+priv fn dec_sync_remaining(mut d: Decoder, src: [u8], mut at: u64, mut scratch: std.bytes.Bytes) fails { HpackError } {
+    while at < src.len() {
+        let tag: u8 = src[at]
+        if (tag & 0xe0u8) == 0x20u8 {
+            fail .Compression
+        } else if tag >= 128u8 {
+            let n: u64 = decode_int(src, mut at, 127u8)?
+            if n == 0u64 || n > HPACK_STATIC_LEN + d.table.count { fail .Compression }
+        } else if tag < 64u8 {
+            let name_idx: u64 = decode_int(src, mut at, 15u8)?
+            if name_idx == 0u64 {
+                hpack_skip_string(src, mut at)?
+            } else if name_idx > HPACK_STATIC_LEN + d.table.count {
+                fail .Compression
+            }
+            hpack_skip_string(src, mut at)?
+        } else {
+            let name_idx: u64 = decode_int(src, mut at, 63u8)?
+            let name_vec: Vec<u8> = if name_idx == 0u64 {
+                dec_string_vec(src, mut at, mut scratch)?
+            } else {
+                dec_copy_incremental_name(mut d, name_idx)?
+            }
+            let val_vec: Vec<u8> = dec_string_vec(src, mut at, mut scratch)?
+            dyn_insert(mut d.table, move name_vec, move val_vec)
+        }
+    }
+}
+
+/// Decodes one complete HPACK header block into `out`, enforcing `max_fields` and `max_list`
+/// (RFC 7541 §4.1 size including 32 bytes per field).
+/// Stops materializing fields before spending memory past `max_list`, while still synchronizing
+/// the dynamic table (unless `WorkLimit` or `Compression` is hit).
+pub fn Decoder.decode_into(
+    mut d: Decoder,
+    src: [u8],
+    max_fields: u64,
+    max_list: u64,
+    mut out: FieldList,
+) fails { HpackError } {
+    out.clear()
+    let at: u64 = 0u64
+    let updates: u64 = 0u64
+    let size: u64 = 0u64
+    let over_list: bool = false
+    let slen: u64 = src.len()
+    dec_begin_block(mut d, slen)
+
+    let huff_name: std.bytes.Bytes = move d.huff_name
+    let huff_val: std.bytes.Bytes = move d.huff_val
+    d.huff_name = std.bytes.Bytes.new()
+    d.huff_val = std.bytes.Bytes.new()
+    defer {
+        if huff_name.cap() > 16_384u64 { huff_name.zeroize(); d.huff_name = std.bytes.Bytes.new() } else { d.huff_name = move huff_name }
+        if huff_val.cap() > 16_384u64 { huff_val.zeroize(); d.huff_val = std.bytes.Bytes.new() } else { d.huff_val = move huff_val }
+    }
+
+    while at < slen {
+        let tag: u8 = src[at]
+        if out.len() >= max_fields && (tag & 0xe0u8) != 0x20u8 { break }
+        if tag >= 128u8 {
+            let n: u64 = if tag != 255u8 {
+                at += 1u64
+                (tag & 127u8).to_u64()
+            } else {
+                decode_int(src, mut at, 127u8)?
+            }
+            if n == 0u64 { fail .Compression }
+            if n <= HPACK_STATIC_LEN {
+                let si: u64 = n - 1u64
+                let sname: [u8] = std.bytes.of_str(hpack_static_name(si))
+                let sval: [u8] = std.bytes.of_str(hpack_static_value(si))
+                let cost: u64 = 32u64 + sname.len() + sval.len()
+                if cost > max_list - size { over_list = true; break }
+                size += cost
+                out.push(sname, sval)
+            } else {
+                let row: u64 = n - HPACK_STATIC_LEN
+                if row > d.table.count { fail .Compression }
+                let idx: u64 = (d.table.head + d.table.count - row) & (d.table.entries.len() - 1u64)
+                if d.table.entries[idx] is .Some(entry) {
+                    if entry.size > max_list - size { over_list = true; break }
+                    size += entry.size
+                    out.push(entry.name.view_of(), entry.value.view_of())
+                } else {
+                    fail .Compression
+                }
+            }
+        } else if (tag & 0xe0u8) == 0x20u8 {
+            dec_size_update(mut d, src, mut at, size, mut updates)?
+        } else if tag < 64u8 {
+            let name_idx: u64 = decode_int(src, mut at, 15u8)?
+            if name_idx == 0u64 {
+                let nc: bool = false
+                let (ns, ne) = hpack_string_bounds(src, mut at, mut nc)?
+                if nc { hpack_huffman_into_bytes(src[ns..ne], mut huff_name)? }
+                let vc: bool = false
+                let (vs, ve) = hpack_string_bounds(src, mut at, mut vc)?
+                if vc { hpack_huffman_into_bytes(src[vs..ve], mut huff_val)? }
+                let nv: [u8] = if nc { huff_name.view_of() } else { src[ns..ne] }
+                let vv: [u8] = if vc { huff_val.view_of() } else { src[vs..ve] }
+                let cost: u64 = 32u64 + nv.len() + vv.len()
+                if cost > max_list - size { over_list = true; break }
+                size += cost
+                out.push(nv, vv)
+            } else if name_idx <= HPACK_STATIC_LEN {
+                let nv: [u8] = std.bytes.of_str(hpack_static_name(name_idx - 1u64))
+                let vc: bool = false
+                let (vs, ve) = hpack_string_bounds(src, mut at, mut vc)?
+                if vc { hpack_huffman_into_bytes(src[vs..ve], mut huff_val)? }
+                let vv: [u8] = if vc { huff_val.view_of() } else { src[vs..ve] }
+                let cost: u64 = 32u64 + nv.len() + vv.len()
+                if cost > max_list - size { over_list = true; break }
+                size += cost
+                out.push(nv, vv)
+            } else {
+                let row: u64 = name_idx - HPACK_STATIC_LEN
+                if row > d.table.count { fail .Compression }
+                let idx: u64 = (d.table.head + d.table.count - row) & (d.table.entries.len() - 1u64)
+                let vc: bool = false
+                let (vs, ve) = hpack_string_bounds(src, mut at, mut vc)?
+                if vc { hpack_huffman_into_bytes(src[vs..ve], mut huff_val)? }
+                let vv: [u8] = if vc { huff_val.view_of() } else { src[vs..ve] }
+                if d.table.entries[idx] is .Some(entry) {
+                    let nv: [u8] = entry.name.view_of()
+                    let cost: u64 = 32u64 + nv.len() + vv.len()
+                    if cost > max_list - size { over_list = true; break }
+                    size += cost
+                    out.push(nv, vv)
+                } else {
+                    fail .Compression
+                }
+            }
+        } else {
+            // Literal with incremental indexing (01xxxxxx).
+            let name_idx: u64 = decode_int(src, mut at, 63u8)?
+            let name_vec: Vec<u8> = if name_idx == 0u64 {
+                dec_string_vec(src, mut at, mut huff_name)?
+            } else {
+                dec_copy_incremental_name(mut d, name_idx)?
+            }
+            let val_vec: Vec<u8> = dec_string_vec(src, mut at, mut huff_val)?
+            let cost: u64 = 32u64 + name_vec.len() + val_vec.len()
+            let over: bool = cost > max_list - size
+            if !over {
+                size += cost
+                out.push(name_vec.view_of(), val_vec.view_of())
+            } else {
+                over_list = true
+            }
+            dyn_insert(mut d.table, move name_vec, move val_vec)
+            if over { break }
+        }
+    }
+
+    if at < slen || over_list {
+        dec_sync_remaining(mut d, src, mut at, mut huff_val)?
+        out.clear()
+        fail .ListTooLarge
+    }
+}
+
+// ---- HPACK Encoder ----
+
+/// Stateful HPACK encoder (RFC 7541) with static table, dynamic table, Huffman compression
+/// where shorter, and RFC 7541 §4.2 dynamic-table size update tracking.
+pub struct Encoder {
+    priv table: DynTable,
+    priv own_limit: u64,
+    priv pending_update: bool = false,
+    priv pending_min: u64 = 0,
+    priv pending_target: u64 = 0,
+}
+
+pub fn Encoder.new(max_table_size: u64) -> Encoder {
+    let cap: u64 = std.num.min<u64>(max_table_size, HPACK_HEADER_TABLE_SIZE)
+    Encoder {
+        table: dyn_table_new(cap),
+        own_limit: cap,
+    }
+}
+
+pub fn Encoder.table_size(e: Encoder) -> u64 { e.table.used }
+pub fn Encoder.table_capacity(e: Encoder) -> u64 { e.table.capacity }
+pub fn Encoder.table_count(e: Encoder) -> u64 { e.table.count }
+
+pub fn Encoder.zeroize(mut e: Encoder) {
+    dyn_zeroize(mut e.table)
+}
+
+/// Records a peer `SETTINGS_HEADER_TABLE_SIZE` update. Emits the required size update(s)
+/// at the start of the next header block per RFC 7541 §4.2.
+pub fn Encoder.set_peer_table_size(mut e: Encoder, peer_size: u64) {
+    let target: u64 = std.num.min<u64>(peer_size, e.own_limit)
+    if !e.pending_update {
+        if target != e.table.capacity {
+            e.pending_update = true
+            e.pending_min = target
+            e.pending_target = target
+        }
+    } else {
+        if target < e.pending_min { e.pending_min = target }
+        e.pending_target = target
+    }
+}
+
+/// Emits any pending RFC 7541 §4.2 dynamic-table size update(s) at the start of a header block.
+pub fn Encoder.begin_block(mut e: Encoder, mut out: std.bytes.Bytes) {
+    if !e.pending_update { return }
+    if e.pending_min < e.pending_target {
+        encode_int(mut out, 0x20u8, 31u8, e.pending_min)
+        dyn_set_capacity(mut e.table, e.pending_min)
+    }
+    encode_int(mut out, 0x20u8, 31u8, e.pending_target)
+    dyn_set_capacity(mut e.table, e.pending_target)
+    e.pending_update = false
+}
+
+/// Encodes one header field using the default HTTP/2 client indexing policy.
+pub fn Encoder.encode_field(mut e: Encoder, name: [u8], value: [u8], mut out: std.bytes.Bytes) {
+    let mode: IndexMode = default_index_mode(name, value)
+    e.encode_field_mode(name, value, mode, mut out)
+}
+
+/// Encodes one header field with an explicit [[IndexMode]].
+pub fn Encoder.encode_field_mode(
+    mut e: Encoder,
+    name: [u8],
+    value: [u8],
+    mode: IndexMode,
+    mut out: std.bytes.Bytes,
+) {
+    let static_name: u64 = hpack_name_index(name)
+    if !(mode is .NeverIndex) {
+        let static_pair: u64 = if static_name > 0u64 { hpack_static_pair(static_name, value) } else { 0u64 }
+        if static_pair > 0u64 {
+            out.push_byte(0x80u8 | static_pair.to_u8())
+            return
+        }
+        let dyn_pair: u64 = dyn_find_pair(e.table, name, value)
+        if dyn_pair > 0u64 {
+            encode_int(mut out, 0x80u8, 127u8, dyn_pair)
+            return
+        }
+    }
+    let name_idx: u64 = if static_name > 0u64 { static_name } else { dyn_find_name(e.table, name) }
+    let cost: u64 = 32u64 + name.len() + value.len()
+    let do_index: bool = mode is .Index && cost <= e.table.capacity
+    if do_index {
+        encode_int(mut out, 0x40u8, 63u8, name_idx)
+        if name_idx == 0u64 { hpack_encode_string(name, mut out) }
+        hpack_encode_string(value, mut out)
+        dyn_insert(mut e.table, vec_copy(name), vec_copy(value))
+    } else {
+        let tag: u8 = if mode is .NeverIndex { 0x10u8 } else { 0x00u8 }
+        encode_int(mut out, tag, 15u8, name_idx)
+        if name_idx == 0u64 { hpack_encode_string(name, mut out) }
+        hpack_encode_string(value, mut out)
+    }
+}
+
+// ---- RFC 7541 Appendix A static table ----
+
+priv const HPACK_STATIC_LEN: u64 = 61
+
+@inline(always)
+priv fn hpack_static_name(idx: u64) -> str {
+    match idx {
+        0 => ":authority",
+        1 => ":method",
+        2 => ":method",
+        3 => ":path",
+        4 => ":path",
+        5 => ":scheme",
+        6 => ":scheme",
+        7 => ":status",
+        8 => ":status",
+        9 => ":status",
+        10 => ":status",
+        11 => ":status",
+        12 => ":status",
+        13 => ":status",
+        14 => "accept-charset",
+        15 => "accept-encoding",
+        16 => "accept-language",
+        17 => "accept-ranges",
+        18 => "accept",
+        19 => "access-control-allow-origin",
+        20 => "age",
+        21 => "allow",
+        22 => "authorization",
+        23 => "cache-control",
+        24 => "content-disposition",
+        25 => "content-encoding",
+        26 => "content-language",
+        27 => "content-length",
+        28 => "content-location",
+        29 => "content-range",
+        30 => "content-type",
+        31 => "cookie",
+        32 => "date",
+        33 => "etag",
+        34 => "expect",
+        35 => "expires",
+        36 => "from",
+        37 => "host",
+        38 => "if-match",
+        39 => "if-modified-since",
+        40 => "if-none-match",
+        41 => "if-range",
+        42 => "if-unmodified-since",
+        43 => "last-modified",
+        44 => "link",
+        45 => "location",
+        46 => "max-forwards",
+        47 => "proxy-authenticate",
+        48 => "proxy-authorization",
+        49 => "range",
+        50 => "referer",
+        51 => "refresh",
+        52 => "retry-after",
+        53 => "server",
+        54 => "set-cookie",
+        55 => "strict-transport-security",
+        56 => "transfer-encoding",
+        57 => "user-agent",
+        58 => "vary",
+        59 => "via",
+        60 => "www-authenticate",
+        _ => "",
+    }
+}
+
+@inline(always)
+priv fn hpack_static_value(idx: u64) -> str {
+    match idx {
+        1 => "GET",
+        2 => "POST",
+        3 => "/",
+        4 => "/index.html",
+        5 => "http",
+        6 => "https",
+        7 => "200",
+        8 => "204",
+        9 => "206",
+        10 => "304",
+        11 => "400",
+        12 => "404",
+        13 => "500",
+        15 => "gzip, deflate",
+        _ => "",
+    }
+}
+
+/// First static name index for `name`, or 0 when absent.
+priv fn hpack_name_index(name: [u8]) -> u64 {
+    let n: u64 = name.len()
+    if n == 0u64 { return 0u64 }
+    match name[0] {
+        ':' => match n {
+            5 => if std.bytes.load_u32_le(name, 0) == 0x7461703au32 && name[4] == 104u8 { 4 } else { 0 },
+            7 => if std.bytes.load_u32_le(name, 0) == 0x74656d3au32 && std.bytes.load_u16_le(name, 4) == 0x6f68u16 && name[6] == 100u8 { 2 }
+                else if std.bytes.load_u32_le(name, 0) == 0x6863733au32 && std.bytes.load_u16_le(name, 4) == 0x6d65u16 && name[6] == 101u8 { 6 }
+                else if std.bytes.load_u32_le(name, 0) == 0x6174733au32 && std.bytes.load_u16_le(name, 4) == 0x7574u16 && name[6] == 115u8 { 8 } else { 0 },
+            10 => if std.bytes.load_u64_le(name, 0) == 0x69726f687475613au64 && std.bytes.load_u16_le(name, 8) == 0x7974u16 { 1 } else { 0 },
+            _ => 0,
+        },
+        'a' => match n {
+            3 => if std.bytes.load_u16_le(name, 0) == 0x6761u16 && name[2] == 101u8 { 21 } else { 0 },
+            5 => if std.bytes.load_u32_le(name, 0) == 0x6f6c6c61u32 && name[4] == 119u8 { 22 } else { 0 },
+            6 => if std.bytes.load_u32_le(name, 0) == 0x65636361u32 && std.bytes.load_u16_le(name, 4) == 0x7470u16 { 19 } else { 0 },
+            13 => if std.bytes.load_u64_le(name, 0) == 0x722d747065636361u64 && std.bytes.load_u32_le(name, 8) == 0x65676e61u32 && name[12] == 115u8 { 18 }
+                else if std.bytes.load_u64_le(name, 0) == 0x7a69726f68747561u64 && std.bytes.load_u32_le(name, 8) == 0x6f697461u32 && name[12] == 110u8 { 23 } else { 0 },
+            14 => if std.bytes.load_u64_le(name, 0) == 0x632d747065636361u64 && std.bytes.load_u32_le(name, 8) == 0x73726168u32 && std.bytes.load_u16_le(name, 12) == 0x7465u16 { 15 } else { 0 },
+            15 => if std.bytes.load_u64_le(name, 0) == 0x652d747065636361u64 && std.bytes.load_u32_le(name, 8) == 0x646f636eu32 && std.bytes.load_u16_le(name, 12) == 0x6e69u16 && name[14] == 103u8 { 16 }
+                else if std.bytes.load_u64_le(name, 0) == 0x6c2d747065636361u64 && std.bytes.load_u32_le(name, 8) == 0x75676e61u32 && std.bytes.load_u16_le(name, 12) == 0x6761u16 && name[14] == 101u8 { 17 } else { 0 },
+            27 => if std.bytes.eq(name, b"access-control-allow-origin") { 20 } else { 0 },
+            _ => 0,
+        },
+        'c' => match n {
+            6 => if std.bytes.load_u32_le(name, 0) == 0x6b6f6f63u32 && std.bytes.load_u16_le(name, 4) == 0x6569u16 { 32 } else { 0 },
+            12 => if std.bytes.load_u64_le(name, 0) == 0x2d746e65746e6f63u64 && std.bytes.load_u32_le(name, 8) == 0x65707974u32 { 31 } else { 0 },
+            13 => if std.bytes.load_u64_le(name, 0) == 0x6f632d6568636163u64 && std.bytes.load_u32_le(name, 8) == 0x6f72746eu32 && name[12] == 108u8 { 24 }
+                else if std.bytes.load_u64_le(name, 0) == 0x2d746e65746e6f63u64 && std.bytes.load_u32_le(name, 8) == 0x676e6172u32 && name[12] == 101u8 { 30 } else { 0 },
+            14 => if std.bytes.load_u64_le(name, 0) == 0x2d746e65746e6f63u64 && std.bytes.load_u32_le(name, 8) == 0x676e656cu32 && std.bytes.load_u16_le(name, 12) == 0x6874u16 { 28 } else { 0 },
+            16 => if std.bytes.load_u64_le(name, 0) == 0x2d746e65746e6f63u64 && std.bytes.load_u64_le(name, 8) == 0x676e69646f636e65u64 { 26 }
+                else if std.bytes.load_u64_le(name, 0) == 0x2d746e65746e6f63u64 && std.bytes.load_u64_le(name, 8) == 0x65676175676e616cu64 { 27 }
+                else if std.bytes.load_u64_le(name, 0) == 0x2d746e65746e6f63u64 && std.bytes.load_u64_le(name, 8) == 0x6e6f697461636f6cu64 { 29 } else { 0 },
+            19 => if std.bytes.eq(name, b"content-disposition") { 25 } else { 0 },
+            _ => 0,
+        },
+        'd' => if n == 4 && std.bytes.load_u32_le(name, 0) == 0x65746164u32 { 33 } else { 0 },
+        'e' => match n {
+            4 => if std.bytes.load_u32_le(name, 0) == 0x67617465u32 { 34 } else { 0 },
+            6 => if std.bytes.load_u32_le(name, 0) == 0x65707865u32 && std.bytes.load_u16_le(name, 4) == 0x7463u16 { 35 } else { 0 },
+            7 => if std.bytes.load_u32_le(name, 0) == 0x69707865u32 && std.bytes.load_u16_le(name, 4) == 0x6572u16 && name[6] == 115u8 { 36 } else { 0 },
+            _ => 0,
+        },
+        'f' => if n == 4 && std.bytes.load_u32_le(name, 0) == 0x6d6f7266u32 { 37 } else { 0 },
+        'h' => if n == 4 && std.bytes.load_u32_le(name, 0) == 0x74736f68u32 { 38 } else { 0 },
+        'i' => match n {
+            8 => if std.bytes.load_u64_le(name, 0) == 0x686374616d2d6669u64 { 39 }
+                else if std.bytes.load_u64_le(name, 0) == 0x65676e61722d6669u64 { 42 } else { 0 },
+            13 => if std.bytes.load_u64_le(name, 0) == 0x2d656e6f6e2d6669u64 && std.bytes.load_u32_le(name, 8) == 0x6374616du32 && name[12] == 104u8 { 41 } else { 0 },
+            17 => if std.bytes.eq(name, b"if-modified-since") { 40 } else { 0 },
+            19 => if std.bytes.eq(name, b"if-unmodified-since") { 43 } else { 0 },
+            _ => 0,
+        },
+        'l' => match n {
+            4 => if std.bytes.load_u32_le(name, 0) == 0x6b6e696cu32 { 45 } else { 0 },
+            8 => if std.bytes.load_u64_le(name, 0) == 0x6e6f697461636f6cu64 { 46 } else { 0 },
+            13 => if std.bytes.load_u64_le(name, 0) == 0x646f6d2d7473616cu64 && std.bytes.load_u32_le(name, 8) == 0x65696669u32 && name[12] == 100u8 { 44 } else { 0 },
+            _ => 0,
+        },
+        'm' => if n == 12 && std.bytes.load_u64_le(name, 0) == 0x77726f662d78616du64 && std.bytes.load_u32_le(name, 8) == 0x73647261u32 { 47 } else { 0 },
+        'p' => match n {
+            18 => if std.bytes.eq(name, b"proxy-authenticate") { 48 } else { 0 },
+            19 => if std.bytes.eq(name, b"proxy-authorization") { 49 } else { 0 },
+            _ => 0,
+        },
+        'r' => match n {
+            5 => if std.bytes.load_u32_le(name, 0) == 0x676e6172u32 && name[4] == 101u8 { 50 } else { 0 },
+            7 => if std.bytes.load_u32_le(name, 0) == 0x65666572u32 && std.bytes.load_u16_le(name, 4) == 0x6572u16 && name[6] == 114u8 { 51 }
+                else if std.bytes.load_u32_le(name, 0) == 0x72666572u32 && std.bytes.load_u16_le(name, 4) == 0x7365u16 && name[6] == 104u8 { 52 } else { 0 },
+            11 => if std.bytes.load_u64_le(name, 0) == 0x66612d7972746572u64 && std.bytes.load_u16_le(name, 8) == 0x6574u16 && name[10] == 114u8 { 53 } else { 0 },
+            _ => 0,
+        },
+        's' => match n {
+            6 => if std.bytes.load_u32_le(name, 0) == 0x76726573u32 && std.bytes.load_u16_le(name, 4) == 0x7265u16 { 54 } else { 0 },
+            10 => if std.bytes.load_u64_le(name, 0) == 0x6b6f6f632d746573u64 && std.bytes.load_u16_le(name, 8) == 0x6569u16 { 55 } else { 0 },
+            25 => if std.bytes.eq(name, b"strict-transport-security") { 56 } else { 0 },
+            _ => 0,
+        },
+        't' => if n == 17 && std.bytes.eq(name, b"transfer-encoding") { 57 } else { 0 },
+        'u' => if n == 10 && std.bytes.load_u64_le(name, 0) == 0x6567612d72657375u64 && std.bytes.load_u16_le(name, 8) == 0x746eu16 { 58 } else { 0 },
+        'v' => match n {
+            3 => if std.bytes.load_u16_le(name, 0) == 0x6976u16 && name[2] == 97u8 { 60 } else { 0 },
+            4 => if std.bytes.load_u32_le(name, 0) == 0x79726176u32 { 59 } else { 0 },
+            _ => 0,
+        },
+        'w' => if n == 16 && std.bytes.load_u64_le(name, 0) == 0x687475612d777777u64 && std.bytes.load_u64_le(name, 8) == 0x6574616369746e65u64 { 61 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// Static index of the exact `(name, value)` pair, or 0 when none matches.
+@inline(always)
+priv fn hpack_static_pair(name_idx: u64, value: [u8]) -> u64 {
+    let vlen: u64 = value.len()
+    if name_idx == 2u64 {
+        if vlen == 3u64 && std.bytes.load_u16_le(value, 0u64) == 0x4547u16 && value[2u64] == 84u8 { return 2u64 }
+        if vlen == 4u64 && std.bytes.load_u32_le(value, 0u64) == 0x5453_4f50u32 { return 3u64 }
+        return 0u64
+    }
+    if name_idx == 4u64 {
+        if vlen == 1u64 && value[0u64] == 47u8 { return 4u64 }
+        if vlen == 11u64 && std.bytes.load_u64_le(value, 0u64) == 0x682e_7865_646e_692fu64
+            && std.bytes.load_u16_le(value, 8u64) == 0x6d74u16 && value[10u64] == 108u8 { return 5u64 }
+        return 0u64
+    }
+    if name_idx == 6u64 {
+        if vlen == 4u64 && std.bytes.load_u32_le(value, 0u64) == 0x7074_7468u32 { return 6u64 }
+        if vlen == 5u64 && std.bytes.load_u32_le(value, 0u64) == 0x7074_7468u32 && value[4u64] == 115u8 { return 7u64 }
+        return 0u64
+    }
+    if name_idx == 8u64 {
+        if vlen != 3u64 { return 0u64 }
+        let p: u16 = std.bytes.load_u16_le(value, 0u64)
+        let c: u8 = value[2u64]
+        if p == 0x3032u16 {
+            if c == 48u8 { return 8u64 }
+            if c == 52u8 { return 9u64 }
+            if c == 54u8 { return 10u64 }
+        } else if p == 0x3033u16 {
+            if c == 52u8 { return 11u64 }
+        } else if p == 0x3034u16 {
+            if c == 48u8 { return 12u64 }
+            if c == 52u8 { return 13u64 }
+        } else if p == 0x3035u16 && c == 48u8 {
+            return 14u64
+        }
+        return 0u64
+    }
+    if name_idx == 16u64 {
+        if vlen == 13u64 && std.bytes.load_u64_le(value, 0u64) == 0x6564_202c_7069_7a67u64
+            && std.bytes.load_u32_le(value, 8u64) == 0x7461_6c66u32 && value[12u64] == 101u8 { return 16u64 }
+        return 0u64
+    }
+    if vlen == 0u64 { name_idx } else { 0u64 }
+}

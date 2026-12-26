@@ -10,8 +10,9 @@ REPLACE = "CREATE OR REPLACE TABLE cat.default.t AS SELECT 7::BIGINT AS id, 70::
 # What the catalog refuses, a statement, and whether it fails.
 CASES = [
     ("", REPLACE, False),
-    ("assert-default-sort-order-id", REPLACE, True),
-    ("remove-snapshot-ref", REPLACE, True),
+    # The new snapshot takes the place of the old one, so `main` needn't go first.
+    ("remove-snapshot-ref", REPLACE, False),
+    ("assert-last-assigned-field-id", REPLACE, True),
     ("add-schema", "ALTER TABLE cat.default.t ADD COLUMN w BIGINT", True),
 ]
 
