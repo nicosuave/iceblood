@@ -1,0 +1,245 @@
+/// Texts as numbers of 128 bits: UUIDs in their usual spelling, and texts of up to 15 bytes. Different texts have different numbers, so
+/// comparing one compares the other.
+///
+/// The few texts of a column that have none are numbered for all workers in [[OddIds]]. That table never grows: a column with more of them
+/// isn't one of such texts.
+namespace parquet
+
+/// How long the text of a UUID is.
+pub const ID_LEN: u64 = 36
+
+/// The low half of each byte, and the lowest bit of each.
+priv const HEX_LOW: u64 = 0x0f0f_0f0f_0f0f_0f0f
+priv const ONES: u64 = 0x0101_0101_0101_0101
+
+/// The 32 bits that eight lower case hex digits stand for, or `FREE` if they are anything else.
+@inline
+@overflow(wrap)
+pub fn hex_word(x: u64) -> u64 {
+    let v: u64 = (x & HEX_LOW) + ((x >> 6) & ONES) * 9
+    let letters: u64 = ((v + ONES * 6) >> 4) & ONES
+    if (v & ONES * 0xf0) != 0 || v + ONES * 0x30 + letters * 0x27 != x { return FREE }
+    let two: u64 = ((v << 4) | (v >> 8)) & 0x00ff_00ff_00ff_00ff
+    let four: u64 = (two | (two >> 8)) & 0x0000_ffff_0000_ffff
+    (four | (four >> 16)) & 0xffff_ffff
+}
+
+/// The two words of a UUID written as 8, 4, 4, 4 and 12 lower case digits. Different texts have different words, so counting
+/// one counts the other. Any other text has none, other spellings of a UUID too.
+@inline
+@overflow(wrap)
+pub fn id_words(s: [u8]) -> Option<(u64, u64)> {
+    if s.len() != ID_LEN || s[8] != 45 || s[13] != 45 || s[18] != 45 || s[23] != 45 { return .None }
+    let a: u64 = hex_word(std.bytes.load_u64_le(s, 0))
+    let b: u64 = hex_word(std.bytes.load_u32_le(s, 9).to_u64() | (std.bytes.load_u32_le(s, 14).to_u64() << 32))
+    let c: u64 = hex_word(std.bytes.load_u32_le(s, 19).to_u64() | (std.bytes.load_u32_le(s, 24).to_u64() << 32))
+    let d: u64 = hex_word(std.bytes.load_u64_le(s, 28))
+    if (a | b | c | d) >> 32 != 0 { return .None }
+    .Some((a | (b << 32), c | (d << 32)))
+}
+
+/// The bytes of `s`, of which there are at most 8, the first one lowest.
+@inline
+@overflow(wrap)
+pub fn few_bytes(s: [u8]) -> u64 requires s.len() <= 8 {
+    let n: u64 = s.len()
+    if n == 8 { return std.bytes.load_u64_le(s, 0) }
+    if n >= 4 { return std.bytes.load_u32_le(s, 0).to_u64() | (std.bytes.load_u32_le(s, n - 4).to_u64() << (8 * (n - 4))) }
+    if n == 0 { return 0 }
+    s[0].to_u64() | (s[n / 2].to_u64() << (8 * (n / 2))) | (s[n - 1].to_u64() << (8 * (n - 1)))
+}
+
+/// The two words of a text of up to 15 bytes.
+@inline
+@overflow(wrap)
+pub fn words_of_text(s: [u8]) -> Option<(u64, u64)> {
+    let n: u64 = s.len()
+    if n > 15 { return .None }
+    if n <= 8 { return .Some((few_bytes(s), n << 56)) }
+    .Some((std.bytes.load_u64_le(s, 0), (std.bytes.load_u64_le(s, n - 8) >> (8 * (16 - n))) | (n << 56)))
+}
+
+/// In place of a length in the numbers of the [[OddIds]].
+pub const ODD_LENGTH: u64 = 16
+
+/// How many different ones there may be, half of the slots, and the words that all of them may take.
+priv const ODD_SLOTS: u64 = 65536
+priv const ODD_WORDS: u64 = 262144
+
+/// The second word of such a text's number. A UUID that has it itself is numbered as if it were such a text.
+pub const ODD: u64 = 0xf0dd_f0dd_f0dd_f0dd
+
+/// A word that one worker writes while others read.
+priv struct OddWord { priv of: std.sync.Atomic<u64> }
+
+@inline
+priv fn OddWord.get(w: OddWord) -> u64 { w.of.load(.Acquire) }
+
+@inline
+priv fn OddWord.put(w: OddWord, x: u64) { w.of.store(x, .Release) }
+
+/// Words are written before the slot that names them is, and never again, so looking up takes no lock.
+pub struct OddIds {
+    /// Where each text starts in `words`, plus one. The first word there is its length.
+    priv slots: Vec<OddWord>,
+    priv words: Vec<OddWord>,
+    priv used: std.sync.Atomic<u64>,
+    priv count: std.sync.Atomic<u64>,
+    priv busy: std.sync.Atomic<bool>,
+}
+
+pub fn OddIds.new() -> OddIds {
+    OddIds {
+        slots: [OddWord { of: std.sync.Atomic.new(0u64) } for _ in 0..ODD_SLOTS], words: [OddWord { of: std.sync.Atomic.new(0u64) } for _ in 0..ODD_WORDS],
+        used: std.sync.Atomic.new(0u64), count: std.sync.Atomic.new(0u64), busy: std.sync.Atomic.new(false),
+    }
+}
+
+/// Up to eight bytes of `s` from `at`.
+@inline
+priv fn word_at(s: [u8], at: u64) -> u64 requires at <= s.len() {
+    if s.len() - at >= 8 { return std.bytes.load_u64_le(s, at) }
+    few_bytes(s[at..s.len()])
+}
+
+/// Whether the text at `at` is `s`.
+priv fn OddIds.is_at(o: OddIds, at: u64, s: [u8]) -> bool {
+    if o.words[at].get() != s.len() { return false }
+    for k in 0..(s.len() + 7) / 8 { if o.words[at + 1 + k].get() != word_at(s, k * 8) { return false } }
+    true
+}
+
+/// Where `s` is, or the slot that it would take.
+@overflow(wrap)
+priv fn OddIds.look(o: OddIds, s: [u8], h: u64) -> Result<u64, u64> {
+    let i: u64 = h & (ODD_SLOTS - 1)
+    loop {
+        let x: u64 = o.slots[i].get()
+        if x == 0 { return .Err(i) }
+        if o.is_at(x - 1, s) { return .Ok(x - 1) }
+        i = (i + 1) & (ODD_SLOTS - 1)
+    }
+}
+
+/// The number of `s`, or nothing if there is no room for it.
+pub fn OddIds.number(o: OddIds, s: [u8]) -> Option<u64> {
+    let h: u64 = hash_string(s)
+    if o.look(s, h) is .Ok(at) { return .Some(at) }
+    loop {
+        let (_, mine) = o.busy.compare_exchange(false, true, .Acquire, .Relaxed)
+        if mine { break }
+    }
+    let out: Option<u64> = o.put(s, h)
+    o.busy.store(false, .Release)
+    out
+}
+
+/// The number of `s` if it has one.
+pub fn OddIds.find(o: OddIds, s: [u8]) -> Option<u64> { if o.look(s, hash_string(s)) is .Ok(at) { .Some(at) } else { .None } }
+
+/// [[OddIds.number]] for the only worker that may write.
+priv fn OddIds.put(o: OddIds, s: [u8], h: u64) -> Option<u64> {
+    match o.look(s, h) {
+        .Ok(at) => .Some(at),
+        .Err(slot) => {
+            let at: u64 = o.used.load(.Relaxed)
+            let size: u64 = s.len() / 8 + 2
+            let n: u64 = o.count.load(.Relaxed)
+            if n >= ODD_SLOTS / 2 || size > ODD_WORDS - at { return .None }
+            o.words[at].put(s.len())
+            for k in 0..(s.len() + 7) / 8 { o.words[at + 1 + k].put(word_at(s, k * 8)) }
+            o.used.store(at + size, .Relaxed)
+            o.count.store(n + 1, .Relaxed)
+            o.slots[slot].put(at + 1)
+            .Some(at)
+        },
+    }
+}
+
+/// The text of number `at`, into `to`.
+pub fn OddIds.read(o: OddIds, at: u64, mut to: Vec<u8>) {
+    to.clear()
+    let n: u64 = o.words[at].get()
+    for i in 0..n { to.push(((o.words[at + 1 + i / 8].get() >> (i % 8 * 8)) & 255).to_u8()) }
+}
+
+/// The first `len` bytes of the texts of a column, at most 16.
+@derive(Copy, Eq, Show)
+pub struct Prefix {
+    pub len: u64,
+    lo: u64,
+    hi: u64,
+}
+
+pub fn Prefix.of(s: [u8]) -> Prefix requires s.len() <= 16 {
+    if s.len() <= 8 { return Prefix { len: s.len(), lo: few_bytes(s), hi: 0 } }
+    Prefix { len: s.len(), lo: std.bytes.load_u64_le(s, 0), hi: few_bytes(s[8..s.len()]) }
+}
+
+/// Whether `s` starts with it.
+@inline
+@overflow(wrap)
+fn Prefix.starts(p: Prefix, s: [u8]) -> bool {
+    if s.len() < p.len { return false }
+    if s.len() >= 16 {
+        let (lo, hi): (u64, u64) = if p.len > 8 { (std.u64.MAX, std.u64.MAX >> (128 - 8 * p.len)) } else { (if p.len == 0 { 0 } else { std.u64.MAX >> (64 - 8 * p.len) }, 0) }
+        return ((std.bytes.load_u64_le(s, 0) & lo) ^ p.lo) | ((std.bytes.load_u64_le(s, 8) & hi) ^ p.hi) == 0
+    }
+    let own: Prefix = Prefix.of(s[0..p.len])
+    own.lo == p.lo && own.hi == p.hi
+}
+
+/// As what numbers a scan reads a column of texts.
+@derive(Copy, Eq, Show)
+pub enum TextWords {
+    /// Those that go on for up to 15 bytes after a prefix, by the [[words_of_text]] of the rest.
+    Short { after: Prefix }
+    /// UUIDs, by [[id_words]].
+    Id
+}
+
+/// Turns the `n` plain strings of `src` into their numbers of 16 bytes, highest byte first, as a `DECIMAL(38, 0)` is stored. A text without
+/// one gets that of its place in `odd`, and fails `NoWords` if there is no room for it. With `few` it is only looked for there, and all that aren't
+/// in it get one number: that is for the last side of a join, whose other side has all its odd texts in `odd` by then.
+@overflow(wrap)
+priv fn even_texts(src: [u8], n: u64, how: TextWords, few: bool, odd: [OddIds], mut out: Vec<u8>) fails { Error } {
+    if n > src.len() / 4 { fail .Truncated }
+    size_buffer(mut out, n * 16)
+    let at: u64 = 0
+    for i in 0..n {
+        if src.len() - at < 4 { fail .Truncated }
+        let len: u64 = std.bytes.load_u32_le(src, at).to_u64()
+        at += 4
+        if len > src.len() - at { fail .Truncated }
+        let (lo, hi): (u64, u64) = (0, 0)
+        let known: bool = false
+        if how is .Short { after } {
+            // Mostly there are more bytes behind, which are masked out.
+            let from: u64 = at + after.len
+            if len >= after.len && len - after.len <= 15 && (after.len == 0 || after.starts(src[at..src.len()])) {
+                known = true
+                let rest: u64 = len - after.len
+                if rest <= 8 {
+                    lo = if src.len() - from >= 8 { if rest == 0 { 0 } else { std.bytes.load_u64_le(src, from) & (std.u64.MAX >> (64 - 8 * rest)) } } else { few_bytes(src[from..from + rest]) }
+                    hi = rest << 56
+                } else {
+                    lo = std.bytes.load_u64_le(src, from)
+                    hi = (std.bytes.load_u64_le(src, from + rest - 8) >> (8 * (16 - rest))) | (rest << 56)
+                }
+            }
+        } else if id_words(src[at..at + len]) is .Some((a, b)) {
+            known = b != ODD
+            lo = a
+            hi = b
+        }
+        if !known {
+            let number: Option<u64> = if odd.len() == 0 { .None } else if few { odd[0].find(src[at..at + len]) } else { odd[0].number(src[at..at + len]) }
+            if number is .None && !few { fail .NoWords }
+            lo = number ?? std.u64.MAX
+            hi = if how is .Short { .. } { ODD_LENGTH << 56 } else { ODD }
+        }
+        std.bytes.store_u64_be_slice(mut out, i * 16, hi)
+        std.bytes.store_u64_be_slice(mut out, i * 16 + 8, lo)
+        at += len
+    }
+}
