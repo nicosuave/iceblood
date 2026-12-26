@@ -38,10 +38,12 @@ pub struct Job {
     priv collation: str = "",
 }
 
-/// What came of a change: how many rows, and an answer if the statement asks for one.
+/// What came of a change: how many rows, an answer if the statement asks for one, and transition rows for triggers.
 priv struct Done {
     priv count: u64 = 0,
     priv rows: Vec<Answer> = [],
+    priv old_sheet: Option<Sheet> = .None,
+    priv new_sheet: Option<Sheet> = .None,
 }
 
 /// Runs one statement of any kind. One that changes rows answers with their number, called `Count`, and any
@@ -193,6 +195,8 @@ priv fn name_changed(s: sql.Statement) -> Option<Vec<str>> {
     match s {
         .Change { of, .. } => name_changed(of),
         .Merge { merge } => .Some(merge.name.clone()),
+        .CreateTrigger { make } => .Some(make.table.clone()),
+        .DropTrigger { table, .. } => .Some(table.clone()),
         .Insert { name, .. } | .Delete { name, .. } | .Update { name, .. } | .Truncate { name } | .Alter { name, .. } => .Some(name.clone()),
         _ => .None,
     }
@@ -285,8 +289,7 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
         }
         .Maintain { task } => maintain(j, task, mut lake, pool)?,
         .Truncate { name } => {
-            let n: u64 = empty_table(j, name, mut lake, pool)?
-            counted(j, n, pool)?
+            change_rows(j, sql.Statement.Delete { name: name.clone(), alias: "", using: [], filter: [] }, mut lake, pool)?
         }
         .CreateIndex { make } => {
             create_index(j, make, mut lake, pool)?
@@ -302,6 +305,14 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
                 lake.guard_table(t)?
                 drop_index(name, absent, t, mut lake, pool)?
             } else if !absent { fail said("no table there has an index $name") }
+            nothing(j, pool)?
+        }
+        .CreateTrigger { make } => {
+            create_trigger(j, make, mut lake, pool)?
+            nothing(j, pool)?
+        }
+        .DropTrigger { name, absent, table } => {
+            drop_trigger(name, absent, table, mut lake, pool)?
             nothing(j, pool)?
         }
         .Copy { copy } => copy_out(j, copy, mut lake, pool)?,
@@ -324,19 +335,27 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
 
 /// Carries out an INSERT, DELETE, UPDATE or MERGE.
 priv fn change_rows(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    if s is .Insert { conflict, .. } { if conflict.len() > 0 { return change_rows(j, upsert(j, s, mut lake, pool)?, mut lake, pool)? } }
-    let d: Done = if s is .Insert { name, columns, by_name, query, .. } {
-        let o: ledger.Open = open_rows(name, mut lake, pool)?
-        if lake.turn is .None && changes_keys(s, o.table) { return change_keyed(j, s, o, mut lake, pool)? }
-        fill(j, mut o, name, columns, by_name, query, mut lake, pool)?
-    } else {
-        let keyed: Option<ledger.Open> = .None
-        let done: Done = amend(j, s, mut keyed, mut lake, pool)?
-        if keyed is .Some(o) { return change_keyed(j, s, o, mut lake, pool)? }
-        move done
+    if s is .Insert { conflict, .. } { if conflict.len() > 0 { return change_rows_with_triggers(j, upsert(j, s, mut lake, pool)?, true, mut lake, pool)? } }
+    change_rows_with_triggers(j, s, false, mut lake, pool)?
+}
+
+/// Carries out an INSERT, DELETE, UPDATE or MERGE without trigger wrapping (called after triggers are checked or inside the trigger turn).
+priv fn change_rows_bare(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, capture: Capture = Capture {}, opened: Option<ledger.Open> = .None) -> Done needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if s is .Insert { name, columns, by_name, query, .. } {
+        let o: ledger.Open = if opened is .Some(have) { have.clone() } else { open_rows(name, mut lake, pool)? }
+        if lake.turn is .None && changes_keys(s, o.table) {
+            let a: Answer = change_keyed(j, s, o, mut lake, pool)?
+            return Done { count: 0, rows: [move a] }
+        }
+        return fill(j, mut o, name, columns, by_name, query, mut lake, pool, capture.new)?
     }
-    if d.rows.len() == 0 { return counted(j, d.count, pool)? }
-    d.rows.pop() catch { _ => fail said("there is no answer") }
+    let keyed: Option<ledger.Open> = .None
+    let done: Done = amend(j, s, mut keyed, mut lake, pool, capture, opened)?
+    if keyed is .Some(o) {
+        let a: Answer = change_keyed(j, s, o, mut lake, pool)?
+        return Done { count: 0, rows: [move a] }
+    }
+    done
 }
 
 /// The names and types of the columns that a statement answers with, without running it, and what nested types
@@ -479,6 +498,7 @@ priv fn open_fresh(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> ledge
 /// Opens `name`, a table or a branch of one as in `t.branch_dev`, to change its rows. A table that is really called
 /// that comes first.
 priv fn open_rows(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> ledger.Open needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_trigger_source(name, lake)?
     lake.give_way(name)
     let .Some((plain, m)) = by_suffix(name) else { return open_target(name, mut lake, pool)? }
     if found_table(name, mut lake, pool)? is .Some(o) { return o.clone() }
@@ -554,19 +574,20 @@ priv fn prepare_change(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.
 }
 
 /// Adds the rows of `query` to `o`.
-priv fn fill(j: Job, mut o: ledger.Open, name: Vec<str>, columns: Vec<str>, by_name: bool, query: Vec<sql.Query>, mut lake: Lake, pool: objstore.Pool) -> Done
+priv fn fill(j: Job, mut o: ledger.Open, name: Vec<str>, columns: Vec<str>, by_name: bool, query: Vec<sql.Query>, mut lake: Lake, pool: objstore.Pool, capture_new: bool = false) -> Done
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let f: Filling = filling(o, columns, by_name, lake)?
     let fields: Vec<tabular.Field> = f.fields.clone()
     let p: Prepared = prepare_fill(j, name, move f, query, mut lake, pool)?
-    if j.returning.len() == 0 {
+    if j.returning.len() == 0 && !capture_new {
         let n: u64 = pour(j, mut o, p, fields, mut lake, pool)?
         if n > 0 { follow_open(j, o, .Enough, mut lake, pool) }
         return Done { count: n }
     }
     let a: Answer = j.run(p, pool)?
     let d = Done { count: a.rows() }
+    if capture_new { d.new_sheet = .Some(sheet_from_answer(a, 0, fields.len(), .None)) }
     if d.count == 0 {
         if o.is_coming() { commit_none(mut o, mut lake, pool)? }
     } else {
@@ -574,7 +595,7 @@ priv fn fill(j: Job, mut o: ledger.Open, name: Vec<str>, columns: Vec<str>, by_n
         commit_rows(j, mut o, move added, [], mut lake, pool)?
         follow_open(j, o, .Enough, mut lake, pool)
     }
-    if j.returning.len() > 0 { d.rows.push(a.from(fields.len())) }
+    if j.returning.len() > 0 { d.rows.push(a.from(fields.len())) } else { a.close() }
     d
 }
 

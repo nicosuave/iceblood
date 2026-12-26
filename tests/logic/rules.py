@@ -11,6 +11,7 @@ TYPE = "a column type that Iceberg doesn't have"
 CONSTRAINT = "constraints and indexes, which Iceberg tables don't have"
 STATE = "the exported states of aggregates, a format of DuckDB's"
 EXTENSION = "DuckDB's extensions"
+MORE = "an error of DuckDB's for something that iceblood can do, see docs/sql.md"
 
 # (reason, pattern for the message, pattern for the SQL); the first match counts.
 RULES = [
@@ -34,9 +35,9 @@ RULES = [
     (CONSTRAINT, r"FOREIGN KEY isn't supported|indexes of kind", None),
     (CONSTRAINT, None, r"\A\s*create\s+(?:unique\s+)?index\b|\A\s*drop\s+index\b"),
     (CONSTRAINT, r"no function index_key", None),
-    (CONSTRAINT, r"found `trigger`|duckdb_triggers", None),
     (EXTENSION, r"found `(?:extension|install|load|resources)`|extension_repositories|duckdb_extensions", None),
     (EXTENSION, None, r"\A\s*(?:install|load|update\s+extensions)\b"),
+    (MORE, r"Cannot read a value of type BIGNUM from a json file", r"::JSON::BIGNUM\s*\Z"),
 ]  # fmt: skip
 
 # Options that change what later statements answer: once one of them is refused, what differs after it isn't the engine's fault.
