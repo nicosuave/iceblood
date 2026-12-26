@@ -185,6 +185,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `month_frames.py BIN SEED N`: calls over `RANGE` frames with offsets in months over timestamps, whose ends may go back from row to row, against DuckDB.
 - `join_forms.py BIN SEED N`: joins by every spelling, against DuckDB: `JOIN BY`, `USING`, `NATURAL`, ASOF by every type that sorts, conditions that name an earlier `FROM` item, a text beside a unique number, and subqueries with an `ORDER BY` below a `LIMIT` or `row_number()`.
 - `wide_sides.py BIN SEED N`: joins, `IN`, `EXISTS`, windows, set operations, groupings and functions where one side has numbers past 64 bits with small low words and the other doesn't, against DuckDB. A register or column is only read in two words if it says that it is wide.
+- `json_values.py BIN`: `json_transform` and `json_transform_strict` of 40 values into 25 types, as constants and as rows, against DuckDB.
 - `hidden_columns.py BIN SEED N`: filters, groupings, joins, windows and set operations by `filename`, `file_row_number`, `_row_id` and `_last_updated_sequence_number` of Iceberg tables after random writes, against DuckDB tables that hold a copy of them as ordinary columns.
 - `lookups.py BIN SEED N`: `list_contains`, `list_position`, `list_has_any`, `IN`, `= ANY`, map subscripts and `map_contains` with values of another type than the elements or keys: fractions among whole numbers, DOUBLE among FLOATs, numbers past the elements' range, times among dates. Needs no tables.
 - `unordered_windows.py BIN SEED N`: windows without an `ORDER BY` over Iceberg tables of several inserts and deletes, Parquet and CSV files, against DuckDB with the order of the rows written out.
@@ -240,6 +241,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `rest_stub.py LAKE`: the smallest REST catalog that serves a lake, on port 8181.
 - `events_day_mk.py OUT`: a wide events table partitioned by day and sorted by event, with the rows of an event in arbitrary or in time order.
 - `events_keys_mk.py LAKE [SHARE]`: adds an equality delete file on the text column `event_id` to `day_any` of `events_day_mk.py`, 1.4 million keys by default. Shows what a scan costs per worker.
+- `written_keys.py BIN [SEED [N]]`: grouping sets over keys that say the same in other words, and recursive queries that start from no rows with aggregates in the step.
   `events_day.sql` filters it by hour and event, and groups by two JSON fields.
 
 The TPC-H and TPC-DS queries come from DuckDB: `from tpch_queries()` and `from tpcds_queries()`, one file each, after `load tpch`
