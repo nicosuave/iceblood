@@ -265,7 +265,7 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 
 - `FOREIGN KEY` and `REFERENCES`. [`PRIMARY KEY`, `UNIQUE`, and `CHECK`](tables.md#constraints) are enforced on iceblood's own writes
 - `STORED` generated columns, and `ADD COLUMN` of a generated one. [Virtual ones](tables.md#generated-columns) work
-- Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
+- Fixed-length lists inside structs and maps, or more than three lists deep, as column types in `CREATE TABLE`
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
 - `COMMENT ON` for columns of views and for sequences, types, and macros
 - `SAVEPOINT`
