@@ -44,6 +44,8 @@ under `iceblood-functions` in the temporary directory.
 | `json_given_types.py BINARY SEED N` | `read_json` with given types, nested ones too, over values that often don't fit, cast to text and written back as JSON, with and without `ignore_errors`. |
 | `given_schema.py BINARY SEED N` | `read_parquet`, `read_csv` and `read_json` with the option `schema`, by field id and by name, over files whose columns differ. |
 | `written_types.py BINARY [--seed N] [--files N]` | Whole numbers of every width, `TIMETZ` and `TIME_NS` that `COPY` writes to Parquet, read back by both engines: types, rows, directories, and counts for filters at the types' limits. |
+| `csv_copies.py BINARY [--seed N] [--rounds N]` | `COPY FROM` random CSV files, with and without a header, into tables of given types, among them UUID, INTERVAL, ENUM, lists and structs: the same rows as in DuckDB. |
+| `hive_folders.py BINARY` | Filters, groups and joins by the keys of random `key=value` directories of Parquet, CSV and JSON files, with escaped, padded, null and mixed values, against DuckDB |
 | `csv_inserts.py BINARY [--seed N] [--rounds N]` | `INSERT INTO .. SELECT` from random CSV files into columns of other types than are found in them, with and without `ignore_errors`: the same rows as in DuckDB. |
 | `geojson_files.py BINARY [--seed N] [--files N]` | Random GeoJSON files, some not quite GeoJSON: types, rows, `COPY .. FROM`, and the bytes of `COPY .. TO`, against DuckDB. |
 | `parquet_intervals.py BINARY [--seed N] [--files N]` | `INTERVAL` columns, also in lists, structs and maps, through Parquet files in both directions: each engine reads what the other wrote, with filters and groups too. |
