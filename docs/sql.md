@@ -14,7 +14,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
-| Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
+| Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries, DML, `CREATE TABLE AS`, and `COPY`), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
 | Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM`, [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
@@ -196,7 +196,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
 - **`VARCHAR` operands**: Comparisons, `CASE`, and `COALESCE` cast a constant `VARCHAR` to the type of the other operand, even with an explicit `::VARCHAR`. DuckDB requires a cast.
 - **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error.
-- **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`.
+- **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`. Casts to such lists, maps, and structs check the names, casts to a `UNION` and inserts into a table don't.
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
 - **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always shown in UTC (`+00`), while text cast to them is read in the session's zone, as in DuckDB. Outside UTC, `generate_series` by days or months, and `date_part` with a list of parts are not supported for `TIMESTAMPTZ`.

@@ -133,7 +133,7 @@ Before fetching data pages, each scan eliminates work in stages. The names in pa
 
 ## Profiling with `EXPLAIN` and `EXPLAIN ANALYZE`
 
-`EXPLAIN <query>` prints the logical/physical plan without running it. `EXPLAIN ANALYZE <query>` executes the query and reports actual row counts, I/O volume, and operator timings:
+`EXPLAIN <statement>` prints the logical/physical plan without running it, for queries, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE TABLE AS`, and `COPY`. For a statement that writes, the first line names the target and the plan below it produces the rows. `EXPLAIN ANALYZE <query>` executes the query and reports actual row counts, I/O volume, and operator timings. `EXPLAIN ANALYZE` of a statement that writes executes it too, commit included, and reports the time of each phase and operator as a tree. For a query it prints:
 
 ```text
 7 rows in 91.73 ms, of which planning 32.58 ms, 1.39 MB in 17 requests

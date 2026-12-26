@@ -32,6 +32,8 @@ SELECT * FROM glob('data/*');
 | `hive_partitioning` | Explicitly enable/disable Hive partition columns (default: enabled automatically if all files share the same partition keys) |
 | `hive_types`, `hive_types_autocast` | Specify explicit Hive partition column types (e.g. `{'year': INTEGER}`): whole numbers of up to 64 bits, `VARCHAR`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `BOOLEAN` and control automatic type inference for unspecified partition columns |
 | `binary_as_string` | Treat untyped Parquet `BYTE_ARRAY` columns as `VARCHAR` instead of `BLOB` |
+| `int96_as` | `'timestamp_ns'` reads `INT96` columns as `TIMESTAMP_NS`; `'timestamp'` (default) truncates them to microseconds. `INT96` inside nested values and `'struct'` are unsupported |
+| `can_have_nan` | Accepted for compatibility: files whose statistics leave out `NaN` counts are never pruned wrongly, with or without it |
 | `allow_empty` | Return zero rows instead of an error when a glob matches no files |
 
 Without `union_by_name`, the schema of the first file governs the query; subsequent files missing a referenced column or using an incompatible type, nested ones included, fail the query, where DuckDB casts. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
@@ -59,12 +61,15 @@ The footers of all files are read. A struct that has no field in common with its
 
 ### File metadata
 
-Each function takes a path, a glob, or a list, and returns DuckDB's columns. Only footers are read.
+Each function takes a path, a glob, or a list, and returns DuckDB's columns. Only footers are read, and by the page index and Bloom filter functions these structures.
 
 | Function | One row per |
 |---|---|
 | `parquet_schema(...)` | Schema element: physical, converted, and logical type, repetition, field id, and the resulting SQL type (`duckdb_type`) |
 | `parquet_metadata(...)` | Column chunk: row group, statistics, codec, encodings, sizes, and offsets of pages, page indexes, and Bloom filters. `encoding_stats`, `geo_types`, and `key_value_metadata` are missing |
+| `parquet_page_index(...)` | Data page of the page index: offset, compressed size, first row, row count, `NULL` count, bounds, and boundary order |
+| `parquet_bloom_probe(files, column, value)` | Row group: whether its Bloom filter excludes `value`. Row groups without a filter return `false` |
+| `parquet_full_metadata(...)` | File: the rows of the four other metadata functions as lists of structs |
 | `parquet_file_metadata(...)` | File: writer, row and row group counts, file and footer size |
 | `parquet_kv_metadata(...)` | Key-value pair of the footer (`BLOB`; `decode(value)` for text) |
 
@@ -95,7 +100,7 @@ COPY sales.orders FROM 'orders.parquet';
 | `file_size_bytes`, `row_groups_per_file`, `per_thread_output` | File-splitting controls: rotate after a target size (e.g. `'500MB'`), after a row-group count, or write several files side by side: one per worker thread, up to 16, and one more for rows left at the end that are too few for a row group of their own. A fast local disk takes several files faster than one, since the kernel serializes buffered writes to a file |
 | `overwrite`, `overwrite_or_ignore`, `append` | Directory conflict modes (non-empty target directories error by default): replace **all** files in the directory, replace only colliding filenames, or add uniquely named files |
 | `filename_pattern`, `file_extension`, `hive_file_pattern` | Customize output filenames (`{i}` = sequence number, `{uuid}` = random UUID). Set `hive_file_pattern false` to write flat files without partition directories |
-| `write_bloom_filter`, `bloom_filter_false_positive_ratio` | Dictionary-encoded columns get Bloom filters unless set to `false`; share of absent values one may let through (default `0.01`) |
+| `write_bloom_filter`, `bloom_filter_false_positive_ratio` | Dictionary-encoded columns get Bloom filters by default, all columns if either option is given, and none with `false`; share of absent values a filter may let through (default `0.01`) |
 | `field_ids` | Field ids of the columns: `'auto'` numbers them from 0, `{id: 1, s: {__duckdb_field_id: 2, x: 3}}` sets those of `id`, `s` and its field `x` |
 | `kv_metadata` | Custom Parquet footer key-value metadata (e.g. `{source: 'crm'}`). A value can be a blob, `'\xC3\xB6'::BLOB`, whose bytes have to be UTF-8 |
 | `return_files` | Include written file paths in the statement result |
@@ -118,7 +123,7 @@ COPY sales.orders FROM 'orders.parquet';
 - **Streaming**: Row groups are encoded and written while the query runs, so a scan, filter, join or `UNION ALL` of these holds at most one row group per thread in memory, of up to 256 MB before encoding. Encoded row groups waiting for the disk or the store take up to an eighth of `--memory`; workers pause beyond that. With `partition_by`, rows wait per partition until they fill a row group, in up to a quarter of `--memory`, and up to 8 tasks write files, each for partitions of its own. `partition_by` on a nested, `BLOB`, `BIT`, `ENUM`, `INTERVAL` or `TIMETZ` column or together with `ORDER BY`, `per_thread_output` with `ORDER BY`, `variant` columns, and `overwrite` or `overwrite_or_ignore` into a non-empty directory collect the result first. So does a result with a number that outgrows its column's 64 bits or decimal precision: the query then runs a second time to find the wider type.
 - **Nested columns**: Lists, maps and structs read from files or built with `[...]`, `{...}`, `list_transform`, `list_filter`, `list_sort` or `list_distinct`, and `list(...)` per group, stay columnar up to the encoder, which derives repetition and definition levels from list lengths and validity bits. After `order by`, with `partition_by`, and for `variant` or `hugeint` elements, they are serialized per row and shredded again.
 - **Large writes & multipart uploads**: Collected rows exceeding `--memory` spill to temporary files and are flushed in chunks (each chunk starts a new row group per partition, so very low `--memory` with many partitions produces small row groups). On S3, GCS, and Azure, large files upload via 32 MB multipart uploads up to 320 GB per file (use multi-file options for larger exports; high-cardinality partitioned writes to object storage may emit multiple files per partition).
-- **`COPY ... FROM`**: Loads Parquet files into a table by column position (equivalent to `INSERT INTO ... SELECT * FROM read_parquet(...)`, which offers more options).
+- **`COPY ... FROM`**: Loads Parquet files into a table by column position (equivalent to `INSERT INTO ... SELECT * FROM read_parquet(...)`, which offers more options), with the options of `read_parquet` that keep the columns, such as `binary_as_string`.
 
 ### Verifying files
 
