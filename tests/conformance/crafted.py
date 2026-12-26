@@ -316,7 +316,9 @@ def places():
                     # What there is of each dimension, without NaN.
                     seen = [[p[d] for ps in rows for p in ps if p[d] == p[d]] for d in range(len(dims))]; at = {c: s for c, s in zip(dims, seen) if s}; want = (None, None)
                     globe = typ == 'geography' and (any(len(ps) != 1 for ps in rows) and lines or any(not -180 <= x <= 180 for x in at.get('x', [])) or any(not -90 <= y <= 90 for y in at.get('y', [])))
-                    if 'x' in at and 'y' in at and not globe:
+                    # A place with a number for only one of x and y may be anywhere on the other axis: no box then. One without any is empty.
+                    half = any((p[0] == p[0]) != (p[1] == p[1]) for ps in rows for p in ps)
+                    if 'x' in at and 'y' in at and not globe and not half:
                         last = 'm' if 'm' in at else 'z' if 'z' in at else 'y'; want = tuple([f(at[c]) if c in at else nan for c in 'xyzm'[:'xyzm'.index(last) + 1]] for f in (min, max))
                     p, = [p for p in glob.glob(f'{W}/{n}/t/metadata/*.avro') if not os.path.basename(p).startswith('snap-')]
                     with open(p, 'rb') as f: d, = [e['data_file'] for e in fastavro.reader(f)]
