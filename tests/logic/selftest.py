@@ -79,6 +79,16 @@ RECORDS = [
     ("error", "statement ok\nCREATE TABLE u AS SELECT nothing FROM t"),
     ("blocked", "query I\nSELECT count(*) FROM u\n----\n1"),
     ("passed", "query I\nSELECT count(*) FROM t\n----\n3"),
+    # A LIMIT may take any rows once the order of insertion doesn't count, but only rows that are there.
+    ("wrong", "query I\nSELECT i FROM t LIMIT 1\n----\n3"),
+    ("passed", "statement ok\nSET preserve_insertion_order = false"),
+    ("order", "query I\nSELECT i FROM t LIMIT 1\n----\n3"),
+    ("wrong", "query I\nSELECT i FROM t LIMIT 1\n----\n4"),
+    ("wrong", "query I\nSELECT i FROM t LIMIT 2\n----\n3\n3"),
+    ("wrong", "query I\nSELECT i FROM t LIMIT 2\n----\n3"),
+    ("wrong", "query I\nSELECT i FROM t ORDER BY i LIMIT 1\n----\n3"),
+    ("passed", "statement ok\nSET preserve_insertion_order = true"),
+    ("wrong", "query I\nSELECT i FROM t LIMIT 1\n----\n3"),
     ("skipped", "require something_else\n\nquery I\nSELECT 1\n----\n1"),
 ]
 
