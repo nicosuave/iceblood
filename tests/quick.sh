@@ -182,6 +182,7 @@ writes/dml_random.py 2 350
 writes/writers_race.py 20
 writes/writers_random.py 1
 writes/writers_random.py 2
+writes/by_type.py
 writes/constraints_random.py 1
 writes/constraints_random.py 2
 writes/generated_random.py 1
