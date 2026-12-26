@@ -16,7 +16,7 @@ that part of a profile from a YAML file instead, for a real catalog. Each run ta
 | REST catalog | 262 | 56 | 0 |
 | Folder | 262 | 56 | 0 |
 | Server | 260 | 58 | 0 |
-| Apache Polaris 1.7.0, started by [up.sh](../polaris/README.md) | 260 | 56 | 0 |
+| Apache Polaris 1.7.0, started by [up.sh](../polaris/README.md) | 262 | 56 | 0 |
 
 With dbt-core 1.12.8 and dbt-tests-adapter 1.21.0; 22 of the passed tests are those of `test_iceblood.py`. dbt-core 1.11.17 fails four on options that it doesn't have yet, `dbt seed --empty` and `dbt run-operation --sql`. Skipped are:
 
