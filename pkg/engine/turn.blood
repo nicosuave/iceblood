@@ -10,6 +10,10 @@ pub struct Turn {
     priv changed: Vec<(str, ledger.Open)> = [],
     /// Those it only read, or read before it changed them.
     priv seen: Vec<(str, tabular.Table)> = [],
+    /// The keys of those that it made.
+    priv made: Vec<str> = [],
+    /// The table that `COMMIT` drops, if any.
+    priv dropped: Vec<Dropped> = [],
     /// The session's temporary tables, temporary views and macros as they were at `BEGIN`.
     priv before: Option<Own> = .None,
     /// What `now()` gives in it: when it started, in microseconds.
@@ -18,6 +22,15 @@ pub struct Turn {
     priv reads: bool = false,
     /// Whether a statement failed, after which it can only be rolled back.
     priv broken: bool = false,
+}
+
+priv struct Dropped {
+    key: str,
+    /// The table as the transaction had it.
+    open: ledger.Open,
+    /// Its name with its schema, and the directory that it is in. `USE` may choose others before `COMMIT`.
+    name: Vec<str>,
+    root: str,
 }
 
 /// Runs `BEGIN`, `COMMIT` or `ROLLBACK`.
@@ -62,6 +75,7 @@ pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.
     let word: str = if commit { "commit" } else { "rollback" }
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { fail said("cannot $word - no transaction is active") }
     let os: Vec<ledger.Open> = [o.clone() for (_, o) in t.changed]
+    let gone: Vec<ledger.Open> = [d.open.clone() for d in t.dropped]
     if commit && !t.broken {
         // Only this session sees the temporary ones, so they can change by themselves, after what may be refused.
         let mine: Vec<ledger.Open> = [o.clone() for o in os if l.is_temp_place(o.name)]
@@ -69,7 +83,10 @@ pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.
         let done: Result<(), Error> = try {
             l.check_commit(os)?
             ledger.commit_held(mut os, mut l.rest, pool) catch { e => fail ledger_error(e) }
+            for d in t.dropped { l.drop_seen(d, t.seen, pool)? }
         }
+        // What the transaction wrote to a table that it dropped then.
+        ledger.forget_held(gone, pool)
         if done is .Err(e) {
             // The files may be in the tables.
             if e is .Ledger { error: .Unsure { .. } } { fail e.clone() }
@@ -85,9 +102,81 @@ pub fn Lake.end(mut l: Lake, commit: bool, pool: objstore.Pool) needs { std.sys.
         return
     }
     ledger.forget_held(os, pool)
+    ledger.forget_held(gone, pool)
     if t.before is .Some(b) { l.restore(b) }
     // DuckDB says nothing here, and then the changes are missing.
     if commit { fail said("nothing was committed: a statement of this transaction failed, so it was rolled back") }
+}
+
+/// Drops the table of `d` for `COMMIT`, unless another writer changed it since the transaction saw it.
+priv fn Lake.drop_seen(mut l: Lake, d: Dropped, seen: Vec<(str, tabular.Table)>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    l.check_commit([d.open.clone()])?
+    let was: (str, Vec<str>) = (l.root.clone(), l.inside.clone())
+    l.root = d.root.clone()
+    l.inside = []
+    let done: Result<(), Error> = try {
+        let now: Option<ledger.Open> = found_table(d.name, mut l, pool)?
+        for (k, t) in seen {
+            if k != d.key { continue }
+            let same: bool = if now is .Some(n) { snap_of(n.table) == snap_of(t) && n.table.location == t.location && n.table.fields == t.fields } else { false }
+            if !same { fail .Ledger { error: .Conflict { name: d.name.clone() } } }
+        }
+        let _ = drop_table(d.name, mut l, pool)?
+    }
+    l.root = was.0.clone()
+    l.inside = was.1.clone()
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// Drops table `name` for the open transaction and says whether there was one. One that the transaction made is forgotten, and any other is
+/// dropped by `COMMIT`. No catalog can do that in one step with changes of other tables, so they are refused.
+fn Lake.drop_in_turn(mut l: Lake, name: Vec<str>, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let .Some(o) = found_table(name, mut l, pool)? else {
+        if find_view(name, mut l, pool)? is .Some(_) { fail said("${std.text.join(name, ".")} is a view, not a table") }
+        return false
+    }
+    check_shared(o)?
+    let key: str = l.key(name)
+    let whole: Vec<str> = if in_catalog(name, l) { full_name(name, l) } else { l.really(l.placed(name)) }
+    let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return false }
+    let own: bool = t.made.contains(key)
+    let other: Option<str> = .None
+    for (k, x) in t.changed { if k != key && !l.is_temp_place(x.name) { other = .Some(std.text.join(x.name, ".")) } }
+    if !own && other is .Some(n) {
+        l.turn = .Some(move t)
+        fail said("COMMIT can't change $n and drop ${std.text.join(name, ".")} in one step: DROP it after COMMIT, or replace a table with CREATE OR REPLACE TABLE")
+    }
+    t.changed.retain(|c: (str, ledger.Open)| -> bool { c.0 != key })
+    if own {
+        t.made.retain(|k: str| -> bool { k != key })
+        t.seen.retain(|x: (str, tabular.Table)| -> bool { x.0 != key })
+        ledger.forget_held([o.clone()], pool)
+    } else { t.dropped.push(Dropped { key: key, open: o.clone(), name: whole.clone(), root: l.root.clone() }) }
+    l.turn = .Some(move t)
+    true
+}
+
+priv fn Lake.is_dropped(l: Lake, key: str) -> bool { l.turn is .Some(t) && t.dropped.any(|d: Dropped| -> bool { d.key == key }) }
+
+/// The table called `name` that the open transaction dropped, which a new one of that name replaces. It isn't dropped any more.
+fn Lake.take_dropped(mut l: Lake, name: Vec<str>) -> Option<ledger.Open> {
+    if l.turn is .None { return .None }
+    let key: str = l.key(name)
+    if !l.is_dropped(key) { return .None }
+    let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return .None }
+    let out: ledger.Open = t.dropped[0].open.clone()
+    t.dropped.clear()
+    l.turn = .Some(move t)
+    .Some(out)
+}
+
+/// Remembers that the open transaction, if there is one, makes table `name`.
+fn Lake.note_made(mut l: Lake, name: Vec<str>) {
+    if l.turn is .None { return }
+    let key: str = l.key(name)
+    let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return }
+    if !t.made.contains(key) { t.made.push(move key) }
+    l.turn = .Some(move t)
 }
 
 /// Rechecks write permissions at commit. Statements were checked too, but table locations come from the catalog.
@@ -104,6 +193,7 @@ priv fn Lake.check_commit(l: Lake, os: Vec<ledger.Open>) needs { std.sys.Fs } fa
 pub fn Lake.leave(mut l: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } {
     let .Some(t) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return false }
     ledger.forget_held([o.clone() for (_, o) in t.changed], pool)
+    ledger.forget_held([d.open.clone() for d in t.dropped], pool)
     true
 }
 
@@ -135,9 +225,10 @@ priv fn Lake.changed_one(l: Lake, key: str) -> Option<ledger.Open> {
 
 fn Lake.has_changed(l: Lake, name: Vec<str>) -> bool { l.turn is .Some(_) && l.changed_one(l.key(name)) is .Some(_) }
 
-/// The tables `found` in namespace `space`, and those that the open transaction made there.
+/// The tables `found` in namespace `space` as the open transaction has them: with those that it made, and without the one that it dropped.
 fn Lake.with_made(l: Lake, space: Vec<str>, move found: Vec<Vec<str>>) -> Vec<Vec<str>> {
     let .Some(t) = l.turn else { return found }
+    if t.dropped.len() > 0 { found.retain(|n: Vec<str>| -> bool { !l.is_dropped(l.key(n)) }) }
     for (key, o) in t.changed {
         let full: Vec<str> = space.clone()
         full.push(o.name[o.name.len() - 1].clone())
@@ -188,6 +279,7 @@ fn Lake.keep(mut l: Lake, o: ledger.Open) {
 priv fn target_in_turn(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> ledger.Open needs { std.sys.Fs, objstore.Host } fails { Error } {
     let key: str = lake.key(name)
     if lake.changed_one(key) is .Some(o) { return o }
+    if lake.is_dropped(key) { fail .Catalog { error: .NoTable { name: name.clone() } } }
     let o: ledger.Open = open_fresh(name, mut lake, pool)?
     if lake.seen_one(key) is .Some(x) {
         if snap_of(x) != snap_of(o.table) {
@@ -214,6 +306,7 @@ priv fn open_in_turn(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) 
     for n in names {
         lake.know_made(n)
         let key: str = lake.key(n)
+        if lake.is_dropped(key) { fail .Catalog { error: .NoTable { name: n.clone() } } }
         let known: Option<tabular.Table> = if lake.changed_one(key) is .Some(o) { .Some(o.table.clone()) } else { lake.seen_one(key) }
         if known is .Some(t) { out.push(TableInfo { path: n.clone(), table: t.clone() }) } else { new.push(n.clone()) }
     }
@@ -233,7 +326,8 @@ priv fn changed_by(s: sql.Statement) -> Vec<str> fails { Error } {
         .Merge { merge } => merge.name.clone(),
         .Alter { change: .RenameTable { .. }, .. } => fail not_in_turn("renaming a table"),
         .Insert { name, .. } | .Delete { name, .. } | .Update { name, .. } | .Truncate { name } | .Alter { name, .. } => name.clone(),
-        .Drop { .. } => fail not_in_turn("DROP"),
+        .Drop { kind: .Table, name, .. } => name.clone(),
+        .Drop { .. } => fail not_in_turn("DROP of a view or schema"),
         .CreateSchema { .. } => fail not_in_turn("CREATE SCHEMA"),
         .CreateView { .. } | .RenameView { .. } | .CommentView { .. } => fail not_in_turn("changing a view"),
         .CreateIndex { .. } | .DropIndex { .. } | .Reindex { .. } => fail not_in_turn("changing an index"),
@@ -243,17 +337,31 @@ priv fn changed_by(s: sql.Statement) -> Vec<str> fails { Error } {
 
 priv fn not_in_turn(what: str) -> Error { said("$what can't be rolled back, so it can't be part of a transaction: COMMIT or ROLLBACK first") }
 
+priv fn Lake.has_space(mut l: Lake, space: Vec<str>, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if l.is_main(space)? { return true }
+    let whole: Vec<str> = if space_in_catalog(space, l) { space.clone() } else { l.short_space(space) }
+    let last: str = whole[whole.len() - 1].clone()
+    let around: Vec<Vec<str>> = l.namespaces(whole[0..whole.len() - 1].to_vec(), pool) catch {
+        Error.Catalog { error: .NoSpace { .. } } => return false
+        e => fail e
+    }
+    around.any(|s: Vec<str>| -> bool { s[s.len() - 1] == last })
+}
+
 /// Fails if `s` can't be part of the transaction that is open.
 fn Lake.check_turn(mut l: Lake, s: sql.Statement, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
     let .Some(t) = l.turn.clone() else { return }
     if t.broken { fail said("Current transaction is aborted (please ROLLBACK)") }
     if session_only(s, l) { return }
+    // One that is there already isn't made.
+    if s is .CreateSchema { name: space, absent: true } && l.has_space(space, pool)? { return }
     let name: Vec<str> = changed_by(s)?
     if name.len() == 0 || l.is_temp_place(name) { return }
     if t.reads { fail said("Cannot write to ${std.text.join(name, ".")} - transaction is launched in read-only mode") }
     l.know_made(name)
     let key: str = l.key(name)
     if t.changed.any(|c: (str, ledger.Open)| -> bool { c.0 != key && std.text.eq_ignore_ascii_case(c.0, key) }) && l.look_up([name.clone()], pool) { key = l.key(name) }
+    for d in t.dropped { if d.key != key { fail said("COMMIT can't drop ${std.text.join(d.name, ".")} and change ${std.text.join(name, ".")} in one step: COMMIT the DROP first") } }
     for (k, o) in t.changed {
         if k == key || l.is_temp_place(o.name) { continue }
         let both: str = "${std.text.join(o.name, ".")} and ${std.text.join(name, ".")}"

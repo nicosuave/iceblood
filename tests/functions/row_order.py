@@ -33,13 +33,16 @@ def query(r, source, rows):
     columns = r.choice(["*", "id", "s, id", "id + 1 AS x, k"])
     limit = r.choice([1, 2, 10, 100, 3000, 70_000])
     tail = f" LIMIT {limit}" + r.choice(["", "", f" OFFSET {r.choice([1, 17, 2500, rows - 3])}"])
-    kind = r.randrange(8)
+    kind = r.randrange(10)
     if kind < 5:
         return f"SELECT {columns} FROM {source}{where}{tail}"
     if kind == 5:
         return f"SELECT id, row_number() OVER () AS n FROM {source}{where}"
     if kind == 6:
         return f"SELECT id, row_number() OVER (PARTITION BY g) AS n, lag(id) OVER (PARTITION BY g) AS p, first_value(id) OVER () AS f FROM {source}{where}"
+    if kind > 7:
+        calls = ["lag(id) OVER ()", "lead(k, 2) OVER ()", "sum(k) OVER (ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING)", "count(*) OVER (ROWS UNBOUNDED PRECEDING)", "sum(k) OVER (RANGE UNBOUNDED PRECEDING)", "rank() OVER ()", "last_value(id) OVER ()"]
+        return f"SELECT id, {', '.join(r.sample(calls, r.choice([1, 1, 3])))} FROM {source}{where}"
     return f"SELECT count(*), sum(id), min(k) FROM (SELECT * FROM {source}{where}{tail})"
 
 

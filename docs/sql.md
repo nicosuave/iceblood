@@ -14,7 +14,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] [SECURE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `COMMENT ON` (tables, columns, views, sequences, types, and macros), `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
-| Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
+| Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries, DML, `CREATE TABLE AS`, and `COPY`), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
 | Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `pg_timezone_names()`, `duckdb_functions()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM`, [`EXPORT DATABASE`, `IMPORT DATABASE`](csv.md#exporting-a-database-export-database) |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
@@ -65,7 +65,7 @@ EXECUTE recent(region := 'eu');
 | `default_order` | `ASC` | `ASC` or `DESC`, for `ORDER BY` keys that name no direction |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `immediate_transaction_mode` | `false` | With `true`, `BEGIN` fixes the snapshots of all tables in the current schema. Otherwise a transaction fixes each table's when it first reads it |
-| `preserve_insertion_order` | `true` | Whether `INSERT ... SELECT`, `CREATE TABLE AS`, and `COPY` to one Parquet file without `ORDER BY` [keep the order of their source](tables.md#order-of-rows). `false` writes row groups in the order in which threads finish them |
+| `preserve_insertion_order` | `true` | Whether `INSERT ... SELECT`, `CREATE TABLE AS`, and `COPY` to one Parquet file without `ORDER BY` [keep the order of their source](tables.md#order-of-rows). `false` writes row groups in the order in which threads finish them. Also whether `LIMIT`, `OFFSET` and windows without `ORDER BY` go by [table order](queries.md#ordering-limits-and-samples): with `false` they take rows as the scan delivers them |
 | `max_execution_time` | `0` | Milliseconds after which a statement is stopped with an error, including the time to plan it. `0` is no limit. A commit that has been sent is not stopped |
 | `pivot_limit` | `100000` | A `PIVOT` has to make fewer columns than this |
 | `default_collation` | | The [collation](queries.md#text-time-zones-and-collations) of text that has none of its own: `NOCASE`, `NOACCENT`, `NFC`, or several with dots between |
@@ -119,7 +119,7 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | Lists (`INT[]`), fixed-length lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) | Yes | Same type, elements as above | Same type, elements as above |
 | `UNION(...)` | Yes | Struct of `_member` (which one, from 0) and the members, declared | Struct of the same, as in DuckDB |
 | `VARIANT`, `GEOMETRY`, `GEOGRAPHY` | Yes | Same type | Same type |
-| `BIGNUM` | No | Error | Error |
+| `BIGNUM` (alias `VARINT`) | Yes | `VARCHAR`, declared | `VARCHAR` |
 
 Notes:
 - **Declared types**: The column is read as the type in the first column, which a table property keeps. See [Types that Iceberg lacks](tables.md#types-that-iceberg-lacks).
@@ -204,10 +204,11 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
 - **`VARCHAR` operands**: Comparisons, `CASE`, and `COALESCE` cast a constant `VARCHAR` to the type of the other operand, even with an explicit `::VARCHAR`. DuckDB requires a cast.
 - **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error. A product with a scale above 38 is a `DOUBLE`, where DuckDB refuses the multiplication.
+- **`BIGNUM` arithmetic**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`, where DuckDB converts to `DOUBLE`, so its `//` returns a fraction. `BIGNUM` with `FLOAT` gives `DOUBLE`, where DuckDB rounds the `FLOAT` to a `BIGNUM`. Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB` work; DuckDB has none.
 - **`DECIMAL` columns of mixed scale**: `CASE`, `COALESCE` and `UNION` keep every decimal place of their inputs and raise an error if a value then needs more than 38 digits. DuckDB lowers the scale and rounds.
 - **`TIMESTAMP` constants outside the range of `TIMESTAMP_NS`**: Compared as they are, where DuckDB raises an error.
 - **Overflow in filters**: `WHERE abs(x) > k` compares the least value of an integer type instead of raising an error.
-- **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`.
+- **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`. Casts to such lists, maps, and structs check the names, casts to a `UNION` and inserts into a table don't.
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
 - **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always shown in UTC (`+00`), while text cast to them is read in the session's zone, as in DuckDB. Outside UTC, `generate_series` by days or months, and `date_part` with a list of parts are not supported for `TIMESTAMPTZ`.
@@ -230,7 +231,6 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - `FOREIGN KEY` and `REFERENCES`. [`PRIMARY KEY`, `UNIQUE`, and `CHECK`](tables.md#constraints) are enforced on iceblood's own writes
 - `STORED` generated columns, and `ADD COLUMN` of a generated one. [Virtual ones](tables.md#generated-columns) work
 - Collations of a language (`COLLATE de`, `SET default_collation = 'de'`)
-- `BIGNUM`
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
 - `COMMENT ON` for columns of views and for sequences, types, and macros

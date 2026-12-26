@@ -55,6 +55,8 @@ priv struct CopyPlan {
     priv notes: Vec<(str, str)> = [],
     /// Ids for the columns in the files: none, one for each, or those given.
     priv ids: FieldIds = .None,
+    /// The columns that the variants of these names are taken apart into.
+    priv shredded: Vec<(str, pqwrite.Shape)> = [],
     /// The columns that are the geometry and the id of a feature of GeoJSON, empty for none and `.None` for the usual ones, and whether it has a box.
     priv place: Option<str> = .None,
     priv id: Option<str> = .None,
@@ -136,6 +138,7 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
         }
         "row_group_size" | "batch_size" => {
             p.opt.group_rows = whole_number(o)?
+            p.opt.full_groups = true
             if p.opt.group_rows == std.u64.MAX { fail at_error(o.at, "${std.text.upper(o.name)} is too large") }
         }
         // Row groups of more than 4 GB are more than a reader can take.
@@ -185,11 +188,15 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
             p.ending = one_value(o)?
             if p.ending.contains("/") { fail at_error(o.at, "FILE_EXTENSION is part of a file's name") }
         }
-        "write_bloom_filter" if p.text is .None => { p.bloom = if switched(o)? { .Some(p.bloom ?? pqwrite.Bloom { coded: true, most: BLOOM_BYTES }) } else { .None } }
+        "write_bloom_filter" if p.text is .None => { 
+            // One that was asked for covers every column, not only those with a dictionary.
+            p.bloom = if switched(o)? { .Some(pqwrite.Bloom { coded: false, ..(p.bloom ?? pqwrite.Bloom { most: BLOOM_BYTES }) }) } else { .None }
+        }
         "bloom_filter_false_positive_ratio" if p.text is .None => {
             let .Some(x) = share_of(one_value(o)?) else { fail at_error(o.at, "BLOOM_FILTER_FALSE_POSITIVE_RATIO is between 0 and 1") }
-            if p.bloom is .Some(b) { p.bloom = .Some(pqwrite.Bloom { false_share: x, most: b.most, coded: b.coded }) }
+            if p.bloom is .Some(b) { p.bloom = .Some(pqwrite.Bloom { false_share: x, most: b.most }) }
         }
+        "write_page_index" if p.text is .None => { p.opt.page_index = switched(o)? }
         "return_files" => { p.files_back = switched(o)? }
         "return_stats" => { p.stats_back = switched(o)?; p.opt.count_groups = p.stats_back }
         "return_column_types" => { p.types_back = switched(o)? }
@@ -199,11 +206,12 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
             p.notes = [(o.keys[i].clone(), o.values[i].clone()) for i in 0..o.values.len()]
         }
         "field_ids" if p.text is .None => { p.ids = field_ids(o)? }
+        "shredding" if p.text is .None => { p.shredded = shredding(o)? }
         // Files always appear whole.
         "use_tmp_file" => { let _ = switched(o)?; p.temporary = true }
         "preserve_order" => { p.in_order = switched(o)? }
         x if p.text is .Some(_) => fail at_error(o.at, "COPY has no option $x for text. ${text_options()}"),
-        x => fail at_error(o.at, "COPY has no option $x here. It has format, compression, row_group_size, row_group_size_bytes, row_groups_per_file, file_size_bytes, data_page_size_limit, dictionary_size_limit, string_dictionary_page_size_limit, parquet_version, per_thread_output, partition_by, order_by, write_partition_columns, hive_file_pattern, overwrite, overwrite_or_ignore, append, filename_pattern, file_extension, return_files, return_stats, return_column_types, write_empty_file, write_bloom_filter, bloom_filter_false_positive_ratio, field_ids, kv_metadata, use_tmp_file and preserve_order"),
+        x => fail at_error(o.at, "COPY has no option $x here. It has format, compression, row_group_size, row_group_size_bytes, row_groups_per_file, file_size_bytes, data_page_size_limit, dictionary_size_limit, string_dictionary_page_size_limit, parquet_version, write_page_index, per_thread_output, partition_by, order_by, write_partition_columns, hive_file_pattern, overwrite, overwrite_or_ignore, append, filename_pattern, file_extension, return_files, return_stats, return_column_types, write_empty_file, write_bloom_filter, bloom_filter_false_positive_ratio, field_ids, shredding, kv_metadata, use_tmp_file and preserve_order"),
     }
 }
 
@@ -340,6 +348,7 @@ priv fn copy_files(j: Job, c: sql.CopyTo, mut lake: Lake, pool: objstore.Pool) -
     let parts: Vec<u64> = lay_out(mut q.statement, p)?
     let width: u64 = q.statement.output.len() - if p.keep_parts { 0 } else { parts.len() }
     if width == 0 { fail said("every column is in PARTITION_BY, so that none is left to write. WRITE_PARTITION_COLUMNS writes those too") }
+    p.check_shredded(q.statement, width)?
     q.statement.by_number = .Some([q.statement.output[i] for i in parts])
     let to: str = if objstore.is_local(c.to) { objstore.slashed(c.to) } else { objstore.target(c.to) }
     let there: Vec<str> = []
@@ -383,7 +392,7 @@ priv fn schema_ahead(s: Statement, p: CopyPlan, parts: Vec<u64>, source: Map<u64
         return [pqwrite.Schema.new(some) catch { e => fail write_error(e) }]
     }
     let fields: Vec<tabular.Field> = copied_fields(s.names, s.types, s.shapes, s, source, width)
-    if fields.any(|f: tabular.Field| -> bool { f.typ == .Variant }) { return [] }
+    if fields.any(|f: tabular.Field| -> bool { f.typ == .Variant && p.shape_given(f.name) is .None }) { return [] }
     [file_schema(fields, [.None for _ in fields], p)?]
 }
 
@@ -399,7 +408,8 @@ fn puts_in_order(p: Plan) -> bool {
 priv fn file_schema(fields: Vec<tabular.Field>, shapes: Vec<Option<pqwrite.Shape>>, p: CopyPlan) -> pqwrite.Schema fails { Error } {
     let numbered: Vec<tabular.Field> = [f.clone() for f in fields]
     p.number(mut numbered) catch { e => fail located("", e) }
-    let made: pqwrite.Schema = pqwrite.Schema.shaped(numbered, shapes) catch { e => fail write_error(e) }
+    let picked: Vec<Option<pqwrite.Shape>> = [if fields[i].typ == .Variant && p.shape_given(fields[i].name) is .Some(x) { .Some(x) } else { shapes[i].clone() } for i in 0..fields.len()]
+    let made: pqwrite.Schema = pqwrite.Schema.shaped(numbered, picked) catch { e => fail write_error(e) }
     if p.bloom is .Some(b) { made.want_every_bloom(b) }
     move made
 }
@@ -886,7 +896,7 @@ priv fn copied_fields(called: Vec<str>, types: Vec<exec.Type>, shapes: Vec<Vec<t
             .TimestampTzNs => .TimestampTzNs,
             .TimeNs => .TimeNs,
             .TimeTz => .TimeTz,
-            .Text | .Bit | .Vast | .Enum(_) | .Collated(_) => .Text,
+            .Text | .Bit | .Vast | .Bignum | .Enum(_) | .Collated(_) => .Text,
             .Json => .Json,
             .Blob => .Binary,
             .Uuid => .Uuid,
@@ -958,7 +968,7 @@ priv fn spread_values(a: Answer, parts: Vec<u64>) -> Spread {
 /// A type whose values [[datum_at]] tells apart.
 priv fn telling_type(t: exec.Type) -> tabular.Type {
     match t {
-        .Text | .Json | .Bit => .Text,
+        .Text | .Json | .Bit | .Bignum => .Text,
         .Blob | .Uuid => .Binary,
         .Double | .Single => .Double,
         .Decimal { scale, .. } => .Decimal { precision: 38, scale: scale },

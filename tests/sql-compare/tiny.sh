@@ -17,6 +17,7 @@ sed -i 's/^\(priv const PARTITION_PAIRS: u64 = \).*/\164/; s/^\(priv const FEW_G
 sed -i 's/^\(priv const HEAVY_PAIRS: u64 = \).*/\1200/; s/^\(priv const SHARED_PAIRS: u64 = \).*/\1300/; s/^\(priv const SCANNED_TEXTS: u64 = \).*/\164/; s|shared.cx.disk.memory / shared.cx.workers / 16|0|' pkg/exec/worker.blood
 sed -i 's/^\(priv const UNIQUE_FROM: u64 = \).*/\164/; s/^\(priv const NEAR_TRIED: u64 = \).*/\1256/' pkg/exec/state.blood
 sed -i 's/^\(priv const WIDE_BUILD: u64 = \).*/\1100/; s/^\(priv const HASHED: u64 = \).*/\1256/' pkg/exec/build.blood
+sed -i 's/^\(priv const NEAR_SLOTS: u64 = \).*/\13/; s/^\(priv const LEAST_BUILT: u64 = \).*/\116/' pkg/exec/hash_build.blood
 sed -i 's/^\(priv const RANK_WORDS: u64 = \).*/\12/; s/^\(priv const NEAR_DIRECT: u64 = \).*/\164/' pkg/exec/ranks.blood
 sed -i 's/^\(priv const STEADY_ROWS: i64 = \).*/\164/' pkg/exec/steady.blood
 sed -i 's/^\(priv const FEW_KEYS: u64 = \).*/\18/; s/^\(priv const SKETCHED_KEYS: u32 = \).*/\11/' pkg/exec/texts.blood
@@ -80,6 +81,8 @@ sed -i 's/^\(priv const MOST_LISTED: u64 = \).*/\12/' pkg/engine/twins.blood
 sed -i 's/^\(priv const LEAST_IDS: f64 = \).*/\110.0/' pkg/engine/id_texts.blood
 sed -i 's/^\(priv const MANY_SHORT: f64 = \).*/\11.0/' pkg/engine/id_texts.blood
 sed -i 's/^\(priv const [MP][A-Z]*_IDS: f64 = \)[0-9.e]*$/\11.0/' pkg/engine/id_texts.blood
+sed -i 's/^\(priv const LEAST_JOINED: f64 = \).*/\1100.0/' pkg/engine/id_joins.blood
+sed -i 's/^\(priv const ODD_SLOTS: u64 = \).*/\1128/; s/^\(priv const ODD_WORDS: u64 = \).*/\11024/' pkg/parquet/text_words.blood
 sed -i 's/^\(priv const MANY_LEFT: u64 = \).*/\164/' pkg/exec/given_back.blood
 sed -i 's/^\(priv const PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const PARCEL_MATCHES: u64 = \).*/\12/' pkg/exec/parcels.blood
 sed -i 's/^\(priv const LEAST_TWOS: u64 = \).*/\116/' pkg/exec/twos.blood
