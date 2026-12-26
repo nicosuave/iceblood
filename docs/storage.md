@@ -353,6 +353,7 @@ CREATE SECRET (TYPE azure, CONNECTION_STRING getenv('AZURE_CONNECTION'));
 | `azure` | `abfss://`, `az://` | `CONNECTION_STRING`; or `ACCOUNT_NAME`, `ENDPOINT`, and a `PROVIDER`: `credential_chain`, `managed_identity` (`CLIENT_ID`), `service_principal` (`TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`), or `access_token` (`ACCESS_TOKEN`) |
 
 - **Precedence**: Credentials vended by a catalog come first, unless a secret has a longer `SCOPE`, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
+- **Which secret applies**: `FROM duckdb_secrets()` lists the session's secrets with their `SCOPE`s, and `FROM which_secret('s3://bucket/t.parquet', 's3')` names the one with the longest `SCOPE` for a URL. Keys, tokens, and key IDs in `secret_string` are shown as `redacted`. Neither works while `enable_external_access` is false.
 - **R2 tables**: Most tables on R2 refer to their files as `s3://`, so set `SCOPE` to the bucket's `s3://` URL. Other engines can't read a table created under an `r2://` URL.
 - **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
 - **Testing status**: Checked against local mock servers that verify signatures ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py)), not live services.
