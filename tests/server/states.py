@@ -558,6 +558,14 @@ def makes(turn, before, state):
     return False
 
 
+def again(turn, before, state):
+    """Whether a DROP TRIGGER made this commit, which changes nothing, as another client dropped that trigger or replaced its table while it ran. A catalog
+    takes the removal of a property that is gone, and Iceberg has no requirement that a property is there, so both are told that it's done."""
+    m = re.fullmatch(r'drop trigger (\w+) on \{(\w)\}', turn[0].text)
+    if not m or len(turn) > 1 or state.what[1:] != ['remove-properties'] or state.changed != {m[2]} or not state.tables[m[2]] or not before.tables[m[2]]: return False
+    return whole(state.tables[m[2]]) == whole(before.tables[m[2]]) and any(n and m[1] in fires[n] for n in moments(m[2], turn[0].start, state.sure))
+
+
 # Each commit belongs to one statement or transaction. Those whose number is new in the table come first.
 turns = []
 for w in writes:
@@ -584,6 +592,8 @@ for s in states:
     if s.changed == {'w'}:
         text = f"create or replace view {{w}} as {body(s.tables['w'])}" if s.tables['w'] else 'drop view {w}'
         by = next((t for t in sorted(could, key=lambda t: t.how != 'ok') if t[0].text == text), None)
+    # A compaction would do for a commit that changes nothing as well, but only this one lacks its commit then.
+    elif twice := next((t for t in order if again(t, before, s)), None): by = twice
     else: by = next((t for t in order if any(not x.text.startswith('select') for x in t) and makes(t, before, s)), None)
     if by: by.made.append(s)
     else:

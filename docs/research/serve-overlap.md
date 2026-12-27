@@ -4,7 +4,13 @@
 
 This is a report from reading sources, not from measurements, and its text about iceblood describes `main` of 26 December 2026, before the changes below. Labels such as *inferred* mark what nobody has checked.
 
-None of the gaps in the table had been closed when this was added.
+Since then:
+
+- **Gap 1, half of it:** equal queries that are in flight together run once (`pkg/server/twins.blood`, row H17 of [research.md](../research.md)). Unlike the design below, a query joins before anyone looks at the tables again, and the engine validates once for all of them after the run. Results aren't cached once those who wait have them.
+- **Gap 3, most of it:** claims on ranges are renewed twice a second while their engine lives and exclude overlapping ranges with other bounds (`pkg/objstore/disk.blood`, row C2). Tried and dropped: a lock around claiming, and fetching the unclaimed parts first ([request concurrency](request-concurrency.md)). Waiting still polls.
+- All engines share one limit on requests in flight (`pkg/objstore/hub.blood`, row R10), which the table doesn't list.
+
+The other gaps are open.
 
 Epistemic labels used throughout: **`[Source]`** (verified directly in pinned repository source), **`[Paper/Doc]`** (verified directly in a paper or official manual), **`[Vendor/Author]`** (claim reported by a vendor or paper authors without open source to inspect), and **`[Inference]`** (architectural deduction applied to `iceblood`).
 
