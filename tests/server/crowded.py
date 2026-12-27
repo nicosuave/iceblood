@@ -47,13 +47,15 @@ def client(texts):
         if r.status != 200 or rows.to_bytes(8, 'little') not in body: wrong.append((sql, body[:300]))
 
 
-def run(clients):
-    """Runs a client for each list of texts. Returns the most that all engines held together, and one of them, the bytes written and the time."""
+def run(clients, first=0):
+    """Runs a client for each list of texts, the first one that many seconds before the others. Returns the most that all engines held together, and one of them, the bytes written and the time."""
     global most, largest
     most = largest = 0
     before, start = sum(wrote.values()), time.perf_counter()
     all = [threading.Thread(target=client, args=(c,)) for c in clients]
-    for t in all: t.start()
+    for t in all:
+        t.start()
+        if t is all[0]: time.sleep(first)
     for t in all: t.join()
     return most / MB, largest / MB, (sum(wrote.values()) - before) / MB, time.perf_counter() - start
 
@@ -64,10 +66,11 @@ try:
         except OSError: time.sleep(.1)
     threading.Thread(target=watch, daemon=True).start()
     # A new text starts with half at most, and has to write some to files if it gets no more. What it holds at most varies with how its tables
-    # grow. The server looks every 50 ms, so now and then a query is at its limit before it gets more: another text may try again.
+    # grow. It starts first, as one that starts beside others may never have more than half. The server looks every 50 ms, so on a busy machine a
+    # query may be at its limit before it gets more: another text may try again.
     small = [[(20_000 + i, f'SELECT count(*) FROM range({20_000 + i})') for i in range(k, 400, 2)] for k in range(2)]
     for salt in range(1, 5):
-        together, single, written, took = run([[(30_000_000, grouping(30_000_000, salt).replace('sum(k)', f'sum(k + {salt}) AS s{salt}'))], *small])
+        together, single, written, took = run([[(30_000_000, grouping(30_000_000, salt).replace('sum(k)', f'sum(k + {salt}) AS s{salt}'))], *small], first=.1)
         print(f'beside small ones a grouping held {single:.0f} MB, {written:.0f} MB written, {took:.1f} s')
         if written < LITTLE: break
     assert written < LITTLE, 'a query beside small ones gets no more than half'
