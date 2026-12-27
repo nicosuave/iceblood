@@ -99,7 +99,7 @@ the [function index](functions-list.md), in the same pull request as code. A lis
 
 ```sh
 blood test pkg/NAME              # the packages you changed
-python3 tests/lint/run.py        # review changes to the counts per declaration in tests/lint/known.txt
+python3 tests/lint/run.py        # compares with the counts per declaration in tests/lint/known.txt
 ```
 
 ## Worth knowing about builds

@@ -1,0 +1,179 @@
+/// Where a catalog is kept, and how rows are asked of it.
+namespace ducklake
+
+/// A catalog that is open for one statement and doesn't change meanwhile: SQLite's is a copy in memory, and PostgreSQL's is a
+/// connection in a transaction of one snapshot.
+priv struct Store {
+    priv db: Option<SqliteDb> = .None,
+    priv conn: Option<pgclient.Conn> = .None,
+    /// The schema of PostgreSQL that has the tables, or empty for the ones on the search path.
+    priv schema: str = "",
+    /// Whether the transaction has started.
+    priv begun: bool = false,
+}
+
+/// What is wanted of a table.
+@derive(Copy, Eq)
+priv enum What {
+    Rows
+    /// One row with the number of them.
+    Count
+    /// One row that says whether there is such a table.
+    Exists
+}
+
+/// Rows wanted of a table: those that meet all conditions. SQLite, which needs no savings on the way, may give more than those of
+/// `named` and `among`, and more columns' than those of `ids`.
+priv struct Ask {
+    priv table: str,
+    priv what: What = .Rows,
+    /// A column and the number that it has to have.
+    priv only: Option<(str, i64)> = .None,
+    /// The snapshot that they have to hold in.
+    priv live: Option<i64> = .None,
+    /// The last snapshot that they may begin in.
+    priv begun: Option<i64> = .None,
+    /// A column and the name that it has to have in any case.
+    priv named: Option<(str, str)> = .None,
+    /// A column, and the rows of another table that it has to have the value of.
+    priv among: Option<Among> = .None,
+    /// Of the snapshots, only the one that is meant.
+    priv moment: Option<Moment> = .None,
+    /// What the names of the columns that say when a row holds start with.
+    priv prefix: str = "",
+    /// The numbers that `column_id` may have, if not any.
+    priv ids: Vec<i32> = [],
+}
+
+priv struct Among {
+    priv column: str,
+    priv table: str,
+    priv table_id: i64,
+    priv live: Option<i64> = .None,
+}
+
+/// What each of `asks` wants, in one round trip.
+priv fn read_all(mut s: Store, asks: Vec<Ask>, pool: objstore.Pool) -> Vec<Rows> needs { objstore.Host } fails { Bad } {
+    if s.db is .Some(db) { return [read_table(db, a)? for a in asks] }
+    let sql: str = std.text.join([query_of(s.schema, a) for a in asks], "; ")
+    let first: u64 = if s.begun { 0 } else { BEGIN.len() }
+    if !s.begun { sql = "${std.text.join(BEGIN.to_vec(), "; ")}; $sql" }
+    let got: Vec<Rows> = s.ask_postgres(sql, first, pool)?
+    s.begun = true
+    if got.len() != asks.len() { fail corrupt("PostgreSQL gave ${got.len()} results for ${asks.len()} queries") }
+    for i in 0..got.len() { got[i].table = asks[i].table.clone() }
+    got
+}
+
+priv fn close_store(move s: Store) needs { objstore.Host } { if move s.conn is .Some(c) { c.close() } }
+
+/// The number in the only row of a [[What.Count]] or [[What.Exists]].
+priv fn told(r: Rows) -> i64 fails { Bad } {
+    if r.rows.len() != 1 { fail corrupt("a query about ${r.table} gave ${r.rows.len()} rows") }
+    number_of(r, r.rows[0], column(r, "n")?)?
+}
+
+// ---- SQLite ----
+
+priv fn read_table(db: SqliteDb, a: Ask) -> Rows fails { Bad } {
+    if a.what == .Exists { return Rows { table: a.table.clone(), columns: ["n"], rows: [[.Int(if has_table(db, a.table) { 1 } else { 0 })]] } }
+    let all: Rows = rows_of(db, a.table, a.only)?
+    if a.live is .Some(_) || a.begun is .Some(_) {
+        let (begin, end): (Col, Col) = (column(all, "${a.prefix}begin_snapshot")?, maybe(all, "${a.prefix}end_snapshot"))
+        let some: Vec<Vec<Cell>> = []
+        for i in 0..all.rows.len() {
+            let life: Life = life_of(all, all.rows[i], begin, end)?
+            if a.live is .Some(at) && !holds(life, at) || a.begun is .Some(last) && life.begin > last { continue }
+            some.push(std.mem.take(mut all.rows[i]))
+        }
+        all.rows = move some
+    }
+    if a.what == .Count { Rows { table: all.table.clone(), columns: ["n"], rows: [[.Int(all.rows.len().to_i64())]] } } else { all }
+}
+
+// ---- PostgreSQL ----
+
+/// What starts the transaction. Values are written in one way whatever the server's or the role's settings are.
+priv const BEGIN: [str; 6] = [
+    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "SET LOCAL bytea_output = 'hex'", "SET LOCAL TimeZone = 'UTC'",
+    "SET LOCAL DateStyle = 'ISO, YMD'", "SET LOCAL IntervalStyle = 'postgres'", "SET LOCAL extra_float_digits = 1",
+]
+
+priv fn place_of(schema: str, table: str) -> str { if schema.len() > 0 { "${pgclient.quote_ident(schema)}.${pgclient.quote_ident(table)}" } else { pgclient.quote_ident(table) } }
+
+priv fn query_of(schema: str, a: Ask) -> str {
+    let place: str = place_of(schema, a.table)
+    if a.what == .Exists { return "SELECT CASE WHEN to_regclass(${pgclient.quote_str(place)}) IS NULL THEN 0 ELSE 1 END AS n" }
+    let all: Vec<str> = []
+    let last: str = ""
+    if a.only is .Some((name, n)) { all.push("${pgclient.quote_ident(name)} = $n") }
+    if a.live is .Some(at) { all.push(holds_in(a.prefix, at)) }
+    if a.begun is .Some(at) { all.push("${a.prefix}begin_snapshot <= $at") }
+    if a.named is .Some((name, is)) { all.push("lower(${pgclient.quote_ident(name)}) = lower(${pgclient.quote_str(is)})") }
+    if a.among is .Some(m) {
+        let when: str = if m.live is .Some(at) { " AND ${holds_in("", at)}" } else { "" }
+        all.push("${m.column} IN (SELECT ${m.column} FROM ${place_of(schema, m.table)} WHERE table_id = ${m.table_id}$when)")
+    }
+    if a.ids.len() > 0 { all.push("column_id IN (${std.text.join(["$id" for id in a.ids], ", ")})") }
+    if a.moment is .Some(m) {
+        last = " ORDER BY snapshot_id DESC LIMIT 1"
+        match m {
+            .Newest => {}
+            .Version(n) => all.push("snapshot_id = $n")
+            .Time(us) => all.push("snapshot_time <= timestamptz 'epoch' + $us * interval '1 microsecond'")
+        }
+    }
+    "SELECT ${if a.what == .Count { "count(*) AS n" } else { "*" }} FROM $place${if all.len() > 0 { " WHERE " } else { "" }}${std.text.join(all, " AND ")}$last"
+}
+
+priv fn holds_in(prefix: str, at: i64) -> str { "${prefix}begin_snapshot <= $at AND (${prefix}end_snapshot IS NULL OR ${prefix}end_snapshot > $at)" }
+
+/// PostgreSQL's number for the type `bytea`, in which DuckLake keeps strings too, as they may have zero bytes.
+priv const BYTEA: u32 = 17
+
+priv fn refused(e: pgclient.Error) -> Bad { if e is .Stopped { .Scan { error: .Cancelled } } else { .Refused { what: e.message() } } }
+
+/// The answers to `sql` after the `first` ones.
+priv fn Store.ask_postgres(mut s: Store, sql: str, first: u64, pool: objstore.Pool) -> Vec<Rows> needs { objstore.Host } fails { Bad } {
+    let .Some(conn) = std.mem.replace<Option<pgclient.Conn>>(mut s.conn, .None) else { fail corrupt("the connection is closed") }
+    let answer: Result<Vec<pgclient.Answer>, pgclient.Error> = try conn.query_until(sql, || pool.stopped())
+    let none: Option<pgclient.Conn> = std.mem.replace<Option<pgclient.Conn>>(mut s.conn, .Some(move conn))
+    if move none is .Some(c) { c.close() }
+    let got: Vec<pgclient.Answer> = match move answer {
+        .Ok(a) => move a
+        .Err(e) => fail refused(e)
+    }
+    let out: Vec<Rows> = []
+    let k: u64 = 0
+    for a in move got {
+        k += 1
+        if k <= first { continue }
+        let pgclient.Answer { columns, types, rows, .. } = move a
+        let r = Rows { table: "", columns: move columns, rows: Vec.with_capacity(rows.len()) }
+        for row in move rows {
+            let cells: Vec<Cell> = Vec.with_capacity(row.len())
+            let i: u64 = 0
+            for x in move row {
+                cells.push(match move x {
+                    .None => .Null
+                    .Some(t) => if types[i] == BYTEA { .Blob(bytes_in(t)?) } else { .Text(move t) }
+                })
+                i += 1
+            }
+            r.rows.push(move cells)
+        }
+        out.push(move r)
+    }
+    out
+}
+
+/// `bytea` as our connections get it: `\x` and hexadecimal digits.
+priv fn bytes_in(s: str) -> Vec<u8> fails { Bad } {
+    if !s.starts_with("\\x") { fail corrupt("PostgreSQL sent bytes that aren't in hexadecimal digits") }
+    std.text.from_hex(s[2..s.len()]) catch { _ => fail corrupt("PostgreSQL sent bytes that aren't in hexadecimal digits") }
+}
+
+/// Logs in. The first [[read_all]] starts a transaction, so that all that is read of the catalog is of one moment.
+priv fn open_postgres(config: pgclient.Config, schema: str, pool: objstore.Pool) -> Store needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    Store { conn: .Some(pgclient.Conn.open(config, || pool.stopped()) catch { e => fail refused(e) }), schema: schema.clone() }
+}

@@ -29,6 +29,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |
 | [conformance](conformance/README.md) | Test files, tables and expected answers of parquet-testing and the Iceberg projects; tables exchanged with Spark, Trino, Flink, PyIceberg and DuckDB, checked against the Iceberg specification |
 | [plain-parquet](plain-parquet/README.md) | Parquet files by path, URL and pattern, and writing them, against DuckDB |
+| [ducklake](ducklake/README.md) | DuckLake catalogs in SQLite and PostgreSQL: random ones, ones that change meanwhile, and servers that break the protocol, against DuckDB |
 | [table-sources](table-sources/README.md) | `ATTACH` of tables in another format over the simulated S3 store: names, lists, and requests |
 | [variant](variant/README.md) | Variants, shredded or not, and geometries, against DuckDB |
 | [fts](fts/README.md) | Full-text search with and without its index, against a second writing of the word rules |

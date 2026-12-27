@@ -111,15 +111,16 @@ def write_known(path, known):
     path.write_text("".join(f"{where} {rule} {n}\n" for (where, rule), n in sorted(known.items()) if n))
 
 
-def check(items, update=False, path=KNOWN):
+def check(items, mode=None, path=KNOWN):
     groups = collections.defaultdict(list)
     for f in items:
         groups[f["def_name"] or source(f), f["rule"]].append(f)
     found = collections.Counter({key: len(fs) for key, fs in groups.items()})
-    if update:
-        write_known(path, found)
-        return 0
     known = read_known(path)
+    if mode:
+        # Lines that a pull request drops conflict with what others change beside them, so only --tidy does it.
+        write_known(path, found if mode == "--tidy" else known | found)
+        return 0
     more, fewer = found - known, known - found
     for where, rule in sorted(more):
         print(f"{where}: {found[where, rule]} of {rule}, {known[where, rule]} allowed. One of these is new:")
@@ -129,14 +130,14 @@ def check(items, update=False, path=KNOWN):
             if os.environ.get("GITHUB_ACTIONS") and f.get("span"):
                 print(f"::error file={source(f)},line={f['span']['line']}::{rule}: {f['message']}")
     for (where, rule), n in sorted(fewer.items()):
-        print(f"{where}: remove {n} unused allowance(s) for {rule}")
+        print(f"{where}: {n} unused allowance(s) for {rule}")
     if fewer:
-        print("These don't fail the check. python3 tests/lint/run.py --write drops them.")
+        print("These don't fail the check. Leave them in: see tests/lint/README.md.")
     print(f"{sum(found.values())} findings, {sum(more.values())} new, {sum(fewer.values())} fewer.")
     return int(bool(more))
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--write"], ["--raise"]):
-        sys.exit("usage: run.py [--write | --raise]")
-    sys.exit(check(findings(), update=len(sys.argv) > 1))
+    if sys.argv[1:] not in ([], ["--write"], ["--tidy"]):
+        sys.exit("usage: run.py [--write | --tidy]")
+    sys.exit(check(findings(), mode=sys.argv[1] if len(sys.argv) > 1 else None))

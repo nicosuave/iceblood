@@ -1,0 +1,184 @@
+/// Which rows of data files are gone. DuckLake says so in files with positions, in deletion vectors, in a table of the catalog, and
+/// in files that hold rows of several snapshots, in the number of each.
+namespace ducklake
+
+/// What is deleted from a data file.
+priv enum Gone {
+    Nothing
+    /// A deletion vector that can be read when the scan gets to it.
+    Stored { url: str, at: u64, len: u64, rows: u64 }
+    Listed { bits: bitmap.Roaring64 }
+}
+
+/// The column that says of a row in a file which snapshot it came with.
+priv const SNAPSHOT_COLUMN: str = "_ducklake_internal_snapshot_id"
+
+/// The kind of blob in a Puffin file that is one.
+priv const VECTOR_BLOB: str = "deletion-vector-v1"
+
+priv struct DeleteFile {
+    /// The number of its data file in the list.
+    priv of: u64,
+    priv url: str,
+    priv size: u64,
+    /// 0 in a file that is just a vector.
+    priv footer: u64,
+    priv rows: u64,
+    /// Whether it has deletes of later snapshots too.
+    priv partial: bool,
+    priv is_vector: bool,
+}
+
+priv fn delete_files_in(r: Rows, by_id: Map<i64, u64>, k: Known, t: tabular.Table) -> Vec<DeleteFile> needs { std.sys.Fs } fails { Bad } {
+    let (data, path, relative, format): (Col, Col, Col, Col) = (column(r, "data_file_id")?, column(r, "path")?, column(r, "path_is_relative")?, column(r, "format")?)
+    let (rows, size, footer, key, last): (Col, Col, Col, Col, Col) = (column(r, "delete_count")?, column(r, "file_size_bytes")?, column(r, "footer_size")?, column(r, "encryption_key")?, column(r, "partial_max")?)
+    let out: Vec<DeleteFile> = []
+    for row in r.rows {
+        // One of a file that isn't of this snapshot has nothing to delete.
+        let .Some(of) = by_id.lookup(number_of(r, row, data)?) else { continue }
+        if (text_of(r, row, key)? ?? "").len() > 0 { fail unsupported("encrypted delete files") }
+        let kind: str = std.text.lower(text_of(r, row, format)? ?? "parquet")
+        if kind != "parquet" && kind != "puffin" { fail unsupported("delete files in $kind") }
+        let url: str = joined(k.dir, name_of(r, row, path)?, flag_of(r, row, relative)? ?? true)
+        scan.check_named(t, url) catch { e => fail .Scan { error: e } }
+        out.push(DeleteFile { of: of, url: url, size: count_of(r, row, size)?, footer: count_of(r, row, footer)?, rows: count_of(r, row, rows)?, partial: (int_of(r, row, last)? ?? k.at) > k.at, is_vector: kind == "puffin" })
+    }
+    out
+}
+
+/// What is deleted from each of `data`. All that takes reading is read here, side by side, but for vectors that are all there is.
+priv fn gone_of(k: Known, data: Vec<DataFile>, by_id: Map<i64, u64>, files: Rows, inlined: Option<Rows>, t: tabular.Table, pool: objstore.Pool) -> Vec<Gone> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Bad } {
+    let listed: Vec<Vec<bitmap.Roaring64>> = [[] for _ in data]
+    // Rows of later snapshots.
+    let late: Vec<u64> = [i for i in 0..data.len() if data[i].partial]
+    for i in late { scan.check_named(t, data[i].entry.url) catch { e => fail .Scan { error: e } } }
+    let numbers: Vec<Vec<Vec<scan.Cell>>> = read_columns([(data[i].entry.url.clone(), data[i].entry.size) for i in late], [SNAPSHOT_COLUMN], pool)?
+    for j in 0..late.len() {
+        let bits: bitmap.Roaring64 = bitmap.Roaring64.new()
+        for p in 0..numbers[j].len() {
+            let n: i64 = numbers[j][p][0].int() ?? fail corrupt("${objstore.shown_url(data[late[j]].entry.url)} doesn't say which snapshot its rows are of")
+            if n > k.at { let _ = bits.insert(p) }
+        }
+        listed[late[j]].push(move bits)
+    }
+    // Files of positions.
+    let all: Vec<DeleteFile> = delete_files_in(files, by_id, k, t)?
+    let some: Vec<u64> = [i for i in 0..all.len() if !all[i].is_vector]
+    let places: Vec<Vec<Vec<scan.Cell>>> = read_columns([(all[i].url.clone(), all[i].size) for i in some], ["pos", SNAPSHOT_COLUMN], pool)?
+    for j in 0..some.len() {
+        let d: view DeleteFile = all[some[j]]
+        let bits: bitmap.Roaring64 = bitmap.Roaring64.new()
+        for row in places[j] {
+            let p: i64 = row[0].int() ?? -1
+            if p < 0 || p.to_u64() >= data[d.of].entry.rows { fail corrupt("${objstore.shown_url(d.url)} deletes a row that its data file hasn't") }
+            // DuckLake writes these for deletes of rows that were still in the catalog, and `partial_max` is null then.
+            if row[1].int() is .Some(n) { if n > k.at { continue } } else if d.partial { fail corrupt("${objstore.shown_url(d.url)} doesn't say which snapshot its deletes are of") }
+            let _ = bits.insert(p.to_u64())
+        }
+        listed[d.of].push(move bits)
+    }
+    // Deletes in the catalog.
+    if inlined is .Some(r) {
+        let (file, row_id): (Col, Col) = (column(r, "file_id")?, column(r, "row_id")?)
+        let by_file: Map<u64, Vec<u64>> = Map.new()
+        for row in r.rows {
+            let .Some(i) = by_id.lookup(number_of(r, row, file)?) else { continue }
+            let p: u64 = count_of(r, row, row_id)?
+            if p >= data[i].entry.rows { fail corrupt("${r.table} deletes a row that its data file hasn't") }
+            let some: Vec<u64> = by_file.remove(i) ?? []
+            some.push(p)
+            by_file.insert(i, move some)
+        }
+        for i in 0..data.len() {
+            let .Some(some) = by_file.remove(i) else { continue }
+            some.sort()
+            some.dedup()
+            listed[i].push(bitmap.Roaring64.from_sorted(some))
+        }
+    }
+    let vectors: Vec<(u64, Vector)> = vectors_of([d.clone() for d in all if d.is_vector], k.at, pool)?
+    let out: Vec<Gone> = []
+    for xs in mut listed { out.push(if xs.len() > 0 { .Listed { bits: bitmap.Roaring64.union_all(mut xs) } } else { .Nothing }) }
+    let more: Vec<(u64, Vector)> = []
+    for (i, v) in vectors {
+        if out[i] is .Nothing { out[i] = .Stored { url: v.url.clone(), at: v.at, len: v.len, rows: v.rows } } else { more.push((i, v.clone())) }
+    }
+    // Two kinds of deletes from one file become one vector.
+    for i in 0..data.len() {
+        if out[i] is .Stored { url, at, len, rows } && more.any(|m: (u64, Vector)| -> bool { m.0 == i }) {
+            more.push((i, Vector { url: url.clone(), at: at, len: len, rows: rows }))
+            out[i] = .Nothing
+        }
+    }
+    let read: Vec<Vec<u8>> = read_ranges([v.url.clone() for (_, v) in more], [objstore.Range { off: v.at, len: v.len } for (_, v) in more], pool)?
+    for j in 0..more.len() {
+        let (i, v): (u64, Vector) = more[j].clone()
+        let bits: bitmap.Roaring64 = tabular.read_deletion_vector(read[j], data[i].entry.rows) catch { e => fail .Scan { error: .Table { url: objstore.shown_url(v.url), error: e } } }
+        if out[i] is .Listed { bits: other } { bits.union_with(other) }
+        out[i] = .Listed { bits: move bits }
+    }
+    out
+}
+
+/// Where a deletion vector lies.
+priv struct Vector {
+    priv url: str,
+    priv at: u64,
+    priv len: u64,
+    priv rows: u64,
+}
+
+/// The vector of each of `files` that holds at snapshot `at`, if one does, with the number of the data file.
+priv fn vectors_of(files: Vec<DeleteFile>, at: i64, pool: objstore.Pool) -> Vec<(u64, Vector)> needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    let out: Vec<(u64, Vector)> = [(d.of, Vector { url: d.url.clone(), at: 0, len: d.size, rows: d.rows }) for d in files if d.footer == 0]
+    let whole: Vec<DeleteFile> = [d.clone() for d in files if d.footer > 0]
+    // DuckLake's number leaves out the last bytes of the footer.
+    let lens: Vec<u64> = [std.num.min(d.size, std.num.max(d.footer, 512) + 512) for d in whole]
+    let ends: Vec<Vec<u8>> = read_ranges([d.url.clone() for d in whole], [objstore.Range { off: whole[i].size - lens[i], len: lens[i] } for i in 0..whole.len()], pool)?
+    for i in 0..whole.len() {
+        let d: view DeleteFile = whole[i]
+        let shown: str = objstore.shown_url(d.url)
+        let blobs: Vec<puffin.Blob> = match (puffin.read_footer(ends[i], d.size) catch { e => fail bad_puffin(shown, e) }) {
+            .Ok(bs) => move bs
+            .Err(need) => {
+                let more: Vec<Vec<u8>> = read_ranges([d.url.clone()], [objstore.Range { off: d.size - need, len: need }], pool)?
+                match (puffin.read_footer(more[0], d.size) catch { e => fail bad_puffin(shown, e) }) {
+                    .Ok(bs) => move bs
+                    .Err(_) => fail corrupt("the footer of $shown")
+                }
+            }
+        }
+        // Each has all deletes up to its snapshot.
+        let best: Option<(i64, puffin.Blob)> = .None
+        if !blobs.any(|b: puffin.Blob| -> bool { b.typ == VECTOR_BLOB }) { fail corrupt("$shown has no deletion vector") }
+        for b in blobs {
+            if b.typ != VECTOR_BLOB { continue }
+            if b.codec is .Some(_) { fail unsupported("a compressed deletion vector in $shown") }
+            let n: i64 = if b.prop("ducklake-snapshot-id") is .Some(s) { std.text.parse_i64(s.trim()) catch { _ => fail corrupt("the footer of $shown") } } else if d.partial { fail corrupt("$shown doesn't say which snapshot its deletes are of") } else { at }
+            if n <= at && (if best is .Some((m, _)) { n > m } else { true }) { best = .Some((n, b.clone())) }
+        }
+        let .Some((_, b)) = best else { continue }
+        let rows: u64 = if b.prop("cardinality") is .Some(s) { std.text.parse_u64(s.trim()) catch { _ => fail corrupt("the footer of $shown") } } else { d.rows }
+        out.push((d.of, Vector { url: d.url.clone(), at: b.offset, len: b.length, rows: rows }))
+    }
+    out
+}
+
+priv fn bad_puffin(shown: str, e: puffin.Error) -> Bad {
+    match e {
+        .Corrupt { what } => corrupt("$shown: $what")
+        .Unsupported { what } => unsupported("$shown: $what")
+    }
+}
+
+/// The columns `names`, which hold whole numbers, of each of `files`. One that a file hasn't is null.
+priv fn read_columns(files: Vec<(str, u64)>, names: Vec<str>, pool: objstore.Pool) -> Vec<Vec<Vec<scan.Cell>>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Bad } {
+    if files.len() == 0 { return [] }
+    let fields: Vec<tabular.Field> = [tabular.Field { id: tabular.PLAIN_ID - i.to_i32(), name: names[i].clone(), typ: .Long, required: false, initial: .Null } for i in 0..names.len()]
+    scan.read_rows(files, fields, pool) catch { e => fail .Scan { error: e } }
+}
+
+priv fn read_ranges(urls: Vec<str>, ranges: Vec<objstore.Range>, pool: objstore.Pool) -> Vec<Vec<u8>> needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    if urls.len() == 0 { return [] }
+    pool.read_frozen_ranges(urls, ranges) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+}

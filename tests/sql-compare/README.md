@@ -264,6 +264,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `kept_values.py BIN SEED N`: random quantiles, medians, `mad`, `max(x, n)` and `min(x, n)` by one to three keys beside other aggregates, with nulls, filters, `HAVING`, joins and memory limits, against DuckDB. 150 queries take 10 seconds.
 - `counted_values.py BIN SEED N`: `mode`, `entropy` and `histogram` of one to four columns in one query, by group and over all rows, beside counts, sums, averages and extremes, against DuckDB. 150 queries take 15 seconds.
 - `kinds_apart.py BIN SEED N`: statistics from counts, quantiles, distinct lists and distinct aggregates in one query, by group and over all rows, with nulls, `FILTER`, `HAVING`, grouping sets, windows and joins over them, against DuckDB. 200 queries take 40 seconds.
+- `numbered_rows.py BIN SEED N`: `row_number()` of which only the partition's columns are read, whose order is then dropped, beside queries that tell the order, against DuckDB. 250 queries take 10 seconds.
 - `windows_apart.py BIN SEED N`: medians, quantiles, modes and distinct aggregates `OVER (PARTITION BY ..)` of whole partitions, beside other windows, in arithmetic, below `QUALIFY`, limits, groupings and joins, against DuckDB. 150 queries take 30 seconds.
 - `wide_limits.py BIN SEED N`: `ORDER BY` with a `LIMIT` by `UBIGINT`, `HUGEINT`, `UUID` and long decimals and by hashes, with nulls, ties and further keys, against DuckDB. 100 queries take 15 seconds.
 - `firsts.py BIN SEED N [BIN2..]`: random queries for the first rows of 70,000 to 1.5 million partitions, by `rank`, `dense_rank` and `row_number`, and for the first groups of as many, by one or several aggregates with `HAVING` and `OFFSET`, against DuckDB. Some keys are in half of the rows while most are rare, and order keys have ties, NaN, infinities and nulls. `GROUPS=1` asks only for groups. Run it on a normal build: on one of `tiny.sh` a query takes 10 s. 100 queries take about 60 s.
@@ -277,7 +278,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `groups.py BIN SEED N`: joins grouped by keys computed from one table, with HAVING of all kinds.
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
 - `new_texts.py BIN SEED N`: text columns whose row groups have the same strings, new ones or some of both, against DuckDB, also with one worker and with 4 MB of memory.
-- `near_unique.py BIN SEED N`: groups by texts of which nearly all are new and a few repeat an earlier row, up to 4M rows, against DuckDB.
+- `near_unique.py BIN SEED N`: groups by texts of which nearly all are new and a few repeat an earlier row, up to 4M rows, against DuckDB, some of them joined, compared, ordered or grouped again.
 - `seen.py BIN SEED N`: texts made of several columns and of numbers whose values repeat, are all new, or change from one to the other, against DuckDB. Run it on a build of tiny.sh too.
 - `real_keys.py BIN SEED N`: `DOUBLE` keys in `GROUP BY`, joins and `DISTINCT`, and casts from `DOUBLE` to integers and decimals, against DuckDB. Run it on a build of tiny.sh too.
 - `unnests.py BIN SEED N`: `UNNEST` of lists made from texts and numbers that repeat or are all new, alone, side by side and with ordinality, against DuckDB. Run it on a build of tiny.sh too.

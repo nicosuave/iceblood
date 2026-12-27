@@ -1,0 +1,110 @@
+/// Rows that DuckLake keeps in the catalog instead of in files, as Parquet files in memory. Each version of a table's columns that has
+/// such rows has a table for them, with the names and the types of then, so what is made here is what DuckLake writes when it
+/// moves the rows to a file.
+namespace ducklake
+
+/// Names of the columns before the table's own: of version 1.1, and of 1.0.
+priv const OWN: [str; 6] = ["_ducklake_row_id", "_ducklake_begin_snapshot", "_ducklake_end_snapshot", "row_id", "begin_snapshot", "end_snapshot"]
+
+/// What those of the first three start with.
+priv const PREFIX: str = "_ducklake_"
+
+priv const OPTIONS: pqwrite.Options = pqwrite.Options { codec: .None, deltas: false }
+
+/// The rows `r` of columns `fields` as a Parquet file.
+priv fn file_of(r: Rows, fields: Vec<tabular.Field>) -> Vec<u8> fails { Bad } {
+    let tops: Vec<tabular.Field> = []
+    let from: Vec<Col> = []
+    for f in fields {
+        if f.inside { continue }
+        let c: Col = maybe(r, f.name)
+        if c.at is .None { fail corrupt("${r.table} has no column ${f.name}") }
+        if f.typ == .Unknown { continue }
+        tops.push(tabular.Field { required: false, nested: if f.nested.len() > 0 { f.nested.clone() } else { [tabular.Part { form: .Value, id: f.id, name: f.name.clone(), typ: f.typ }] }, ..f.clone() })
+        from.push(c)
+    }
+    // How many rows there are takes a column.
+    if tops.len() == 0 {
+        tops.push(tabular.Field { id: 2_147_483_000, name: "none", typ: .Bool, required: false, initial: .Null, nested: single(.Bool) })
+        from.push(Col { at: .None })
+    }
+    let plain: Vec<tabular.Field> = [tabular.Field { nested: if f.nested.len() == 1 && !(f.typ is .Variant | .Geometry | .Geography) { [] } else { f.nested.clone() }, ..f.clone() } for f in tops]
+    let schema: pqwrite.Schema = pqwrite.Schema.new(plain) catch { _ => fail unsupported("inlined rows of a table with such columns") }
+    let chunks: Vec<pqwrite.Chunk> = []
+    let scratch: pqwrite.Scratch = pqwrite.Scratch.new()
+    for k in 0..tops.len() {
+        let sh: pqwrite.Shredder = pqwrite.Shredder.new(tops[k])
+        for row in r.rows {
+            if !keeps(cell(row, from[k]), tops[k]) { fail unsupported("a value of column ${tops[k].name} that is still in the catalog. DuckLake rounds it when it moves the rows to a file, as ducklake_flush_inlined_data does") }
+            let body: Option<Vec<u8>> = body_of(cell(row, from[k]), tops[k]) ?? fail corrupt("${r.table} has a value in column ${tops[k].name} that isn't of its type")
+            let added: Result<(), pqwrite.WriteError> = match body {
+                .Some(b) => try sh.add(.Some(b))
+                .None => try sh.add(.None)
+            }
+            if added is .Err(_) { fail corrupt("${r.table} has a value in column ${tops[k].name} that can't be written to a file") }
+        }
+        for j in 0..sh.entries.len() {
+            if chunks.len() == schema.leaves.len() { fail unsupported("inlined rows of column ${tops[k].name}") }
+            chunks.push(pqwrite.encode_chunk(schema.leaves[chunks.len()], sh.entries[j], sh.words[j], OPTIONS, mut scratch) catch { _ => fail corrupt("${r.table} has a value in column ${tops[k].name} that can't be written to a file") })
+        }
+    }
+    if chunks.len() != schema.leaves.len() { fail unsupported("inlined rows of this table") }
+    let file: pqwrite.File = pqwrite.File.new(schema)
+    file.add_group(schema, r.rows.len(), chunks, OPTIONS)
+    file.finish(schema, OPTIONS)
+    file.take()
+}
+
+/// The value `c` of column `f` in the layout that pkg/scan/nested.blood describes, `.Some(.None)` for a null, or `.None` if it isn't of the type.
+priv fn body_of(c: Cell, f: tabular.Field) -> Option<Option<Vec<u8>>> {
+    let typ: tabular.Type = if f.nested.len() == 1 { f.typ } else { .Other }
+    let text: str = match c {
+        .Null => return .Some(.None)
+        // Strings too in PostgreSQL, since its own can't have zero bytes.
+        .Blob(b) => return if typ is .Text | .Json | .Binary | .Variant | .Geometry | .Geography { .Some(.Some(counted(b))) } else { .None }
+        .Text(s) => if typ is .Text | .Json { return .Some(.Some(counted(std.bytes.of_str(s)))) } else if typ is .TimeNs | .TimeTz | .Interval { return .Some(.Some(own_value(s, typ)?)) } else { s.clone() }
+        .Int(x) => if typ == .Bool { "${x != 0}" } else { "$x" }
+        .Float(x) => "$x"
+    }
+    let out: Vec<u8> = cast(text, f.nested)?
+    // The nearest `float`, as files have it.
+    if typ == .Float && out.len() == 8 { out = le_u64_bytes(std.f64.from_bits(std.bytes.load_u64_le(out, 0)).to_f32().to_f64().to_bits()) }
+    .Some(.Some(move out))
+}
+
+/// Whether the value `c` of column `f` is one that a file can have. Whole numbers of 128 bits are doubles there, times with a zone are
+/// in UTC, and intervals are in milliseconds and not below zero.
+priv fn keeps(c: Cell, f: tabular.Field) -> bool {
+    let .Text(s) = c else { return true }
+    if f.nested.len() == 1 && f.typ == .TimeTz { return s.ends_with("+00") }
+    if f.nested.len() == 1 && f.typ == .Interval { return if exec.parse_span(std.bytes.of_str(interval_text(s))) is .Some(v) { v.months >= 0 && v.days >= 0 && v.micros >= 0 && v.micros % 1000 == 0 } else { true } }
+    if f.nested.any(|p: tabular.Part| -> bool { p.typ is .TimeTz | .TimeNs | .Interval }) && f.nested.len() > 1 { return false }
+    if !f.declared.any(|d: str| -> bool { d is "HUGEINT" | "UHUGEINT" }) { return true }
+    // As they are, and by way of what the file has.
+    let exact: Vec<tabular.Part> = f.nested.clone()
+    for i in 0..exact.len() { if i < f.declared.len() && f.declared[i] is "HUGEINT" | "UHUGEINT" { exact[i].typ = .Decimal { precision: 38, scale: 0 } } }
+    let .Some(there) = cast(s, f.nested) else { return true }
+    let .Some(want) = cast(s, exact) else { return false }
+    exec.reshaped(f.nested, exact, there) == .Some(want)
+}
+
+/// The value `s` of type `typ` where only files have such a type, or `.None` if it isn't one.
+priv fn own_value(s: str, typ: tabular.Type) -> Option<Vec<u8>> {
+    match typ {
+        .TimeNs => .Some(le_i64_bytes(exec.parse_time_nanos(s)?)),
+        .TimeTz => .Some(le_i64_bytes(exec.parse_zoned(s)?)),
+        _ => {
+            let v: exec.Span = exec.parse_span(std.bytes.of_str(interval_text(s)))?
+            let out: Vec<u8> = le_i64_bytes(v.micros)
+            out.push_bytes(le_i64_bytes((v.months << 32) | (v.days & 0xffff_ffff)))
+            .Some(move out)
+        }
+    }
+}
+
+/// An interval as PostgreSQL writes it, `-1 mons +2 days -00:00:03`, with the names and the signs that `cast` knows.
+priv fn interval_text(s: str) -> str {
+    let out: Vec<str> = []
+    for w in std.text.split(s, " ") { out.push(match w { "mon" => "month", "mons" => "months", _ => w.replace("+", "") }) }
+    std.text.join(out, " ")
+}

@@ -1,0 +1,120 @@
+/// A copy of an SQLite file and its write-ahead log that is as it was at one moment, although others may be writing. SQLite's own
+/// readers lock parts of the files for that, which only works on one machine and leaves files behind. This one takes no locks:
+/// it reads, and reads again if what tells a change has changed meanwhile.
+///
+/// - With a rollback journal, a writer changes the file only while the journal is there, and each commit counts up a number on the
+///   first page.
+/// - With a write-ahead log, commits only add to the log. A checkpoint copies pages from it to the file, and the log keeps them
+///   until it starts over with another salt. So a file read first and a log read after it, whose salt was the same before,
+///   fit together: whatever a checkpoint wrote meanwhile is in the log.
+namespace ducklake
+
+/// What the files looked like.
+@derive(Eq, Show)
+priv struct Stamp {
+    /// SQLite's header, the length, and when it was changed. For an object in a store, its checksum.
+    priv head: Vec<u8>,
+    priv len: u64 = 0,
+    priv changed: str = "",
+    /// The header of the log, or empty if there is none.
+    priv log: Vec<u8> = [],
+    /// Where in the log the next commit will be.
+    priv next: u64 = 0,
+}
+
+priv struct Image {
+    priv file: Vec<u8>,
+    priv log: Vec<u8>,
+    priv stamp: Stamp,
+}
+
+priv const HEAD_BYTES: u64 = 100
+/// How often a file that is being changed is read again, and how long to wait before that. Together about as long as DuckDB waits.
+priv const TRIES: u64 = 100
+priv const WAIT_MS: i64 = 50
+
+priv fn piece(path: str, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let failed: Option<std.sys.IoError> = .None
+    while out.len() < n && failed is .None {
+        match move (try std.sys.Fs.read_at(fd, at + out.len(), n - out.len(), mut out)) {
+            .Ok(0) => break
+            .Ok(_) => {}
+            .Err(e) => { failed = .Some(e.clone()) }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed is .Some(e) { fail e }
+    out.into_vec()
+}
+
+priv fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    // Without a log, SQLite deletes it or cuts it to nothing.
+    let log: Vec<u8> = piece("$path-wal", 0, LOG_HEAD) ?? []
+    Stamp { head: piece(path, 0, HEAD_BYTES)?, len: st.len, changed: "${st.modified}", log: if log.len() == LOG_HEAD { log } else { [] } }
+}
+
+/// Whether a writer is changing the file, or was when it crashed: its journal is there and says something.
+priv fn has_journal(path: str) -> bool needs { std.sys.Fs } {
+    let b: Vec<u8> = piece("$path-journal", 0, 8) ?? []
+    b.len() == 8 && b.any(|x: u8| -> bool { x != 0 })
+}
+
+/// Whether the files are still those that `s` was taken of.
+priv fn is_fresh(path: str, s: Stamp) -> bool needs { std.sys.Fs } {
+    let Ok(now) = try stamp_of(path) else { return false }
+    if now.head != s.head || now.len != s.len || now.changed != s.changed || now.log != s.log { return false }
+    if s.log.len() == 0 { return true }
+    // A commit since would start with a frame of the same salt.
+    let frame: Vec<u8> = piece("$path-wal", s.next, FRAME_HEAD) ?? { return false }
+    frame.len() < FRAME_HEAD || frame[8..16] != s.log[16..24]
+}
+
+priv fn read_image(path: str) -> Image needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    for i in 0..TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(WAIT_MS)) }
+        let before: Stamp = stamp_of(path) catch { _ => fail .Scan { error: .Store { error: .Local { path: path.clone() } } } }
+        if has_journal(path) { continue }
+        let file: Vec<u8> = std.sys.Fs.read(path) catch { _ => fail .Scan { error: .Store { error: .Local { path: path.clone() } } } }
+        let log: Vec<u8> = []
+        if before.log.len() > 0 {
+            // It can be gone by now, and the next try says more.
+            let Ok(all) = try std.sys.Fs.read("$path-wal") else { continue }
+            log = move all
+        }
+        if has_journal(path) { continue }
+        let Ok(after) = try stamp_of(path) else { continue }
+        if after.log != before.log { continue }
+        if before.log.len() > 0 {
+            if log.len() < LOG_HEAD || log[0..LOG_HEAD] != before.log[0..LOG_HEAD] { continue }
+        } else if after != before { continue }
+        return Image { file: move file, log: move log, stamp: move after }
+    }
+    fail corrupt("another process is changing this SQLite file, or crashed while it did: opening the file with DuckDB or SQLite repairs that")
+}
+
+/// The catalog at `path`, and what tells later whether it has changed.
+priv fn open_sqlite(path: str, pool: objstore.Pool) -> (Store, Stamp) needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    let Image { file, log, stamp } = if objstore.is_local(path) { read_image(objstore.local_path(path).clone())? } else {
+        let docs: Vec<Vec<u8>> = pool.read_all([path.clone()]) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+        let file: Vec<u8> = std.mem.take(mut docs[0])
+        let sum: Vec<u8> = std.crypto.sha256(file).to_vec()
+        Image { file: move file, log: [], stamp: Stamp { head: move sum } }
+    }
+    let db: SqliteDb = open_db(move file, move log)?
+    stamp.next = db.log_end
+    (Store { db: .Some(move db) }, move stamp)
+}
+
+/// Whether the catalog is as it was, without reading more of it than that takes. An object in a store is read, and then used if it isn't.
+priv fn sqlite_since(path: str, had: Option<Stamp>, pool: objstore.Pool) -> Option<(Store, Stamp)> needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    if had is .Some(s) && objstore.is_local(path) && is_fresh(objstore.local_path(path).clone(), s) { return .None }
+    let (store, stamp) = open_sqlite(path, pool)?
+    if had == .Some(stamp.clone()) {
+        close_store(move store)
+        return .None
+    }
+    .Some((move store, move stamp))
+}
