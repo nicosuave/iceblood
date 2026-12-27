@@ -1,12 +1,12 @@
-# outer_values.py BIN SEED N: min(x, n), max(x, n) and list(DISTINCT x) by group over 100,000 to 600,000 rows, rising, falling and shuffled, of
+# outer_values.py BIN SEED N: min(x, n), max(x, n) and list(DISTINCT x) by group over 100,000 to 1,200,000 rows, rising, falling and shuffled, of
 # integers up to the ends of 64 bits, decimals, dates, timestamps and doubles with infinities, NaN and both zeros, with nulls, FILTER,
 # HAVING, joins, several in one query and beside other aggregates, by few and many groups, against DuckDB. A list(DISTINCT x) is compared sorted.
-import csv, io, os, random, subprocess, sys, tempfile
+import csv, io, os, random, re, subprocess, sys, tempfile
 import duckdb
 
 BIN, seed, N = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 csv.field_size_limit(1 << 30); R = random.Random(seed); C = R.choice; T = tempfile.mkdtemp(prefix='iceblood-outer-'); db = duckdb.connect()
-for k, (n, groups, at) in enumerate([(600_000, 20, 'n'), (500_000, 7, f'{600_000} - n'), (400_000, 3000, 'n * 7919 % 1000003'), (300_000, 90_000, 'n * 7919 % 1000003'), (100_000, 2, 'n * 7919 % 1000003'), (20_000, 50, 'n')]):
+for k, (n, groups, at) in enumerate([(1_200_000, 20, 'n'), (500_000, 7, f'{600_000} - n'), (1_100_000, 3000, 'n * 7919 % 1000003'), (300_000, 90_000, 'n * 7919 % 1000003'), (100_000, 2, 'n * 7919 % 1000003'), (20_000, 50, 'n')]):
     db.execute(f"""COPY (SELECT CASE WHEN g % 41 <> 5 THEN g::INTEGER END g, ('g' || g % 30) s, CASE WHEN g % 11 <> 3 THEN v END v, v::INTEGER i, CASE WHEN n % 3 <> 0 THEN (v % 40)::TINYINT END few,
         CASE WHEN n % 5000 = 1 THEN 9223372036854775807 WHEN n % 5000 = 2 THEN -9223372036854775808 WHEN n % 7 = 3 THEN NULL ELSE v * 1000003 END big, (v / 100)::DECIMAL(12, 2) m, (v / 100)::DECIMAL(28, 2) w,
         CASE WHEN n % 9000 = 1 THEN 'nan'::DOUBLE WHEN n % 9000 = 2 THEN 'inf'::DOUBLE WHEN n % 9000 = 3 THEN '-inf'::DOUBLE WHEN n % 50 = 4 THEN -0.0 WHEN n % 50 = 5 THEN 0.0 WHEN n % 13 = 6 THEN NULL ELSE (v - 300000) / 7.0 END x,
@@ -22,6 +22,7 @@ def one():
 def query():
     t = f"'{T}/t{C([0, 0, 1, 1, 2, 2, 3, 4, 5])}.parquet'"
     keys = C(['g', 'g', 'g', 's', 's', 'g, s', 'b', 'few', ''])
+    if R.random() < .1: return f'SELECT {C(["g", "g % 1000 k, s", "7 k", "few, s"])}, list_sort(list(DISTINCT {C(["few", "t", "month(d)", "b", "i % 3000"])})) c0 FROM {t} GROUP BY ALL'
     calls = [one() for _ in range(C([1, 1, 2, 2, 3]))]
     if R.random() < .3:
         x = value(); calls = [f'{f}({x}, {C([1, 2, 5])})' for f in ('min', 'max')] + calls[1:]
@@ -45,13 +46,15 @@ def same(x, y):
             if abs(float(p) - float(q)) > 1e-9 * max(abs(float(p)), abs(float(q)), 1): return False
         except ValueError: return False
     return True
+# The sign of a zero or NaN and the last digits of a double don't decide which of two rows with a NULL key comes first.
+place = lambda row: [re.sub(r'\d+\.\d{7,}', lambda m: f'{float(m[0]):.6f}', v.replace('-0.0', '0.0').replace('-nan', 'nan')) for v in row]
 bad = refused = 0
 for _ in range(N):
     q = f'SELECT COLUMNS(*)::VARCHAR FROM ({query()}) z'
-    try: want = sorted([plain(v) for v in r] for r in db.execute(q).fetchall())
+    try: want = sorted(([plain(v) for v in r] for r in db.execute(q).fetchall()), key=place)
     except duckdb.Error: refused += 1; continue
     p = subprocess.run([BIN, *C([[], [], ['--workers', '1'], ['--memory', '60']]), q], capture_output=True, text=True, timeout=300)
-    got = sorted(g or [''] for g in list(csv.reader(io.StringIO(p.stdout)))[1:] if not (g and g[0].startswith('time_us=')))
+    got = sorted((g or [""] for g in list(csv.reader(io.StringIO(p.stdout)))[1:] if not (g and g[0].startswith('time_us='))), key=place)
     if p.returncode or len(got) != len(want) or not all(len(g) == len(w) and all(map(same, g, w)) for g, w in zip(got, want)):
         bad += 1; print('BAD', q, p.stderr[:300], [(g, w) for g, w in zip(got, want) if not all(map(same, g, w))][:1], len(got), len(want))
 print(f'{seed}: {N} queries, {bad} bad, {refused} refused by DuckDB')
