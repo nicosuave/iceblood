@@ -18,6 +18,8 @@ priv struct Recasting {
     priv order: i64 = 0,
     /// The leading columns that files are sorted by.
     priv sorted: Vec<pqwrite.Sorted> = [],
+    /// See [[deletes_by_part]].
+    priv deletes: Option<Map<str, Vec<tabular.Entry>>> = .None,
 }
 
 /// What came of it.
@@ -199,6 +201,7 @@ priv fn recast_table(j: Job, g: CallArgs, mut o: ledger.Open, mut lake: Lake, po
     let c: ledger.Contents = ledger.contents(o, pool) catch { e => fail ledger_error(e) }
     let among: Option<Vec<str>> = if g.text("where")? is .Some(w) { .Some(files_matching(j, w, o, pool)?) } else { .None }
     let all: Vec<ledger.Batch> = ledger.choose(o, c, among, r.by)
+    r.deletes = deletes_by_part(c.deletes)
     // How many batches go into a commit.
     let each: u64 = if r.commits == 0 { std.num.max(all.len(), 1) } else { (all.len() + r.commits - 1) / r.commits }
     let done: Vec<Rewrite> = []
@@ -297,6 +300,41 @@ priv fn entry_of(h: ledger.Held) -> tabular.Entry {
     }
 }
 
+/// With more delete files than this in the table, a batch is handed those of its partitions. Otherwise its scan reads the
+/// manifests of all, which costs each batch time by the table's delete files, but fetches them along with the data.
+priv const FEW_DELETES: u64 = 256
+
+/// The delete files of a table by spec and partition, if there are many and all are about positions. Those by value may reach other partitions.
+priv fn deletes_by_part(all: Vec<ledger.Held>) -> Option<Map<str, Vec<tabular.Entry>>> {
+    if all.len() <= FEW_DELETES || all.any(|h: ledger.Held| -> bool { h.file.content != .PositionDeletes }) { return .None }
+    let out: Map<str, Vec<tabular.Entry>> = Map.new()
+    for h in all {
+        let f: view iceberg.FileRecord = h.file
+        let e = tabular.Entry { content: .PositionDeletes, referenced: f.referenced.clone(), blob_at: std.num.max(f.blob_at ?? 0, 0).to_u64(), blob_len: std.num.max(f.blob_len ?? 0, 0).to_u64(), ..entry_of(h) }
+        let key: str = ledger.partition_key(h)
+        let mine: Vec<tabular.Entry> = out.remove(key) ?? []
+        mine.push(move e)
+        out.insert(key, move mine)
+    }
+    .Some(move out)
+}
+
+/// The entries of data files `fs` for a scan of `t`. If [[Recasting.deletes]] are known, theirs come too and `t` names no manifests.
+priv fn entries_with_deletes(r: Recasting, fs: Vec<ledger.Held>, mut t: tabular.Table) -> Vec<tabular.Entry> {
+    let out: Vec<tabular.Entry> = [entry_of(f) for f in fs]
+    if r.deletes is .None { return out }
+    let .Some(s) = t.snapshot else { return out }
+    let seen: Map<str, bool> = Map.new()
+    for f in fs {
+        let key: str = ledger.partition_key(f)
+        if seen.contains(key) { continue }
+        if r.deletes is .Some(all) { if all.lookup(key) is .Some(some) { out.append_cloned(some) } }
+        seen.insert(move key, true)
+    }
+    t.snapshot = .Some(tabular.Snapshot { list: "", manifests: [], ..s.clone() })
+    out
+}
+
 /// Writes the rows of `b` again.
 priv fn recast_batch(j: Job, r: Recasting, o: ledger.Open, b: ledger.Batch, pool: objstore.Pool) -> Rewrite needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let rows: bool = o.table.version >= 3
@@ -318,7 +356,7 @@ priv fn recast_batch(j: Job, r: Recasting, o: ledger.Open, b: ledger.Batch, pool
     let at = Places { urls: [], most: std.num.clamp(j.limits.memory / 512, LEAST_PLACES_HELD, PLACES_HELD), dir: j.limits.dir.clone() }
     let done: Result<Vec<iceberg.FileRecord>, Error> = try {
         // Sorted rows come from all files at once. Otherwise some files at a time are enough.
-        if lined && k.shaped { recast_lined(j, o, b.files, fields, mut k, mut at, pool)? } else {
+        if lined && k.shaped { recast_lined(j, r, o, b.files, fields, mut k, mut at, pool)? } else {
             for w in windows(b.files, fields.len(), j.limits, moved || r.layout is .Some(_)) { recast_window(j, r, o, w, moved, fields, mut k, mut at, pool)? }
         }
         k.finish(pool)?
@@ -369,7 +407,7 @@ priv const CAME_NAME: str = " came"
 
 /// Writes the live rows of `fs`, all of one partition, in order while they are read, as INSERT does: a row group for each worker is in memory,
 /// not a window of files.
-priv fn recast_lined(j: Job, o: ledger.Open, fs: Vec<ledger.Held>, fields: Vec<tabular.Field>, mut k: FileSink, mut at: Places, pool: objstore.Pool)
+priv fn recast_lined(j: Job, r: Recasting, o: ledger.Open, fs: Vec<ledger.Held>, fields: Vec<tabular.Field>, mut k: FileSink, mut at: Places, pool: objstore.Pool)
     needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let rows: bool = o.table.version >= 3
@@ -382,7 +420,8 @@ priv fn recast_lined(j: Job, o: ledger.Open, fs: Vec<ledger.Held>, fields: Vec<t
         // When a row last changed is what its file says, or else when the file came.
         items.push(named_item(sql_call("coalesce", [column_at(["t", SEQ_NAME]), column_at(["t", CAME_NAME])]), ""))
     }
-    let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: move t, placed: true, only: .Some([entry_of(f) for f in fs]) }]
+    let files: Vec<tabular.Entry> = entries_with_deletes(r, fs, mut t)
+    let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: move t, placed: true, only: .Some(move files) }]
     let p = Prepared { statement: optimize(bind(sql.select_from(move items, [target_ref("t")], []), tables, []) catch { e => fail located("", e) }), tables: move tables }
     k.part = if splits_of(o, fields)?.len() == 0 { [] } else { fs[0].file.partition.clone() }
     let (_, a): (u64, Answer) = run_lined(j, p, sinks_for(j), mut k, pool, true)?
@@ -427,7 +466,8 @@ priv fn recast_window(j: Job, r: Recasting, o: ledger.Open, fs: Vec<ledger.Held>
     let q: sql.Query = sql.select_from(move items, [target_ref("t")], [])
     if moved { for x in partition_keys(o)? { q.order.push(x.clone()) } }
     if r.layout is .Some(l) { for x in layout_keys(j, o, l)? { q.order.push(x.clone()) } } else { q.order.push(sql.OrderItem { expr: move place, descending: false, nulls_first: .None }) }
-    let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: move t, placed: true, only: .Some([entry_of(f) for f in fs]) }]
+    let files: Vec<tabular.Entry> = entries_with_deletes(r, fs, mut t)
+    let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: move t, placed: true, only: .Some(move files) }]
     let bound: Statement = bind(q, tables, []) catch { e => fail located("", e) }
     if r.layout is .Some(.ZOrder { columns } | .Hilbert { columns }) && columns.len() > 1 {
         let rows: i64 = 0
