@@ -29,10 +29,7 @@ Versions: iceblood 6bc7bb15, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Po
 | DataFusion 56.0.0, filter pushdown | 39.64&nbsp;s | 4.52x | 3.04x |
 | DataFusion 56.0.0 | 49.73&nbsp;s | 4.94x | 3.32x |
 
-- **iceblood is the fastest on all 22 queries**, with its data cache and without. On a [first run](docs/benchmarks/local-parquet.md#first-runs), its build 0ea162d1 is slower than Quixote on Q4 and Q22, and than blood_sql on Q22.
-- **Data cache**: iceblood keeps decompressed data in memory between queries by default, which uses more memory; the other engines, except Lakeserve, read the files again from the OS page cache. The rows without it are the like-for-like comparison.
-- **Hand-written plans** skip SQL parsing and optimization. The other rows start from SQL text.
-- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 2.9% between rounds. **Speedup** is the engine's time divided by iceblood's, as a geometric mean over the queries; below 1x iceblood is slower. Lakeserve runs without its reuse of results. See [per-query times and setup](docs/benchmarks/local-parquet.md).
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/local-parquet.md)
 
 ### Local Parquet: ClickBench
 
@@ -59,15 +56,11 @@ Versions: iceblood 86904820, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixo
 | DuckDB 2.0.1 | 10.84&nbsp;s | 4.17x | 2.80x |
 | DataFusion 56.0.0 | 11.51&nbsp;s | 3.46x | 2.32x |
 
-- **Against Pivot**, iceblood's total is 12% lower, and per query the two are about level: iceblood is faster on 22 of 43. Without decompressed pages in either engine, it is 1.24x faster and slower on 11. Pivot's authors release it for Linux only; we built it for macOS.
-- **Against a ClickHouse server**, iceblood is slower on one query, and without its data cache on 8, mostly aggregations with many groups. On the 24 queries for which the server takes at least 30 ms, the speedup is 1.99x, and 1.19x without the data cache.
-- **Against the others**, it is slower than DataFusion on 2 of the shortest queries, and faster than Quixote, Lakeserve, DuckDB and blood_sql on all 43.
-- **`clickhouse-local`** starts a process for each query, as in Quixote's suite, and takes about 20 ms for the shortest ones. The server runs all queries in one process, as iceblood does.
-- **Method**: as above. The files are the suite's Zstandard version, not ClickHouse's originals; totals differ by at most 2.4% between rounds. iceblood and Pivot ran together on 2026-12-27, the other engines in earlier sessions from the 25th on. Quixote has no hand-written plans for ClickBench. Lakeserve runs without its reuse of results. See [per-query times and setup](docs/benchmarks/clickbench.md) and [TPC-H SF10 with the same engines](docs/benchmarks/tpch-sf10-local.md).
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/clickbench.md) · [TPC-H SF10 with the same engines](docs/benchmarks/tpch-sf10-local.md)
 
 ### Iceberg in R2: TPC-H SF10
 
-Geometric mean time per query over Iceberg tables in Cloudflare R2, on 64-core ARM with 16 cores and 32 GB per engine (iceblood 0.1.2, 2026-12-25; lower is better):
+Geometric mean time per query over Iceberg tables in Cloudflare R2, on 16 of 64 ARM cores, with 32 GB for every engine that has a memory limit (iceblood 0.1.2, 2026-12-25; cold: first query of a new process; lower is better):
 
 Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
 
@@ -84,8 +77,6 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 | DuckDB 2.0.1 | 2,023&nbsp;ms | 764&nbsp;ms |
 | DataFusion 56.0.0, Parquet files, filter pushdown | 2,269&nbsp;ms | 2,228&nbsp;ms |
 
-Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
-
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
 | DuckDB 2.0.1, Parquet files | 1.21x | 4.99x | 1.14x | 0.59x |
@@ -95,15 +86,11 @@ Cold times leave out opening the tables. iceblood's still include it, because it
 | DuckDB 2.0.1 | 2.12x | 9.74x | 2.00x | 1.16x |
 | DataFusion 56.0.0, Parquet files, filter pushdown | 2.38x | 28.39x | 2.24x | 3.37x |
 
-- **Cold** is a new process. iceblood is the fastest on 21 of 22 queries; DataFusion is faster on Q13 (760 ms vs. 935 ms).
-- **Warm**, iceblood's data cache keeps decompressed pages. Without it, iceblood downloads the data again, as Polars and DataFusion always do, and is faster than both on all 22 queries. DuckDB and ClickHouse keep their own caches and are then faster than iceblood: DuckDB on the Parquet files on 21 queries, ClickHouse on 20.
-- **Parquet files** rows read the tables' files directly, without Iceberg metadata. **Hand-written plans** skip SQL parsing and optimization.
-- **Memory**: Polars and DataFusion ran without a limit. **Quixote and blood_sql** are missing because the versions tested only read local files.
-- **Link**: 25 to 28 Gbit/s over 64 connections, 61 to 67 ms to the first byte. See [per-query times and setup](docs/benchmarks/tpch-sf10.md).
+Cold times leave out opening the tables, except iceblood's. [Per-query times and setup](docs/benchmarks/tpch-sf10.md)
 
 ### Iceberg in R2: TPC-DS SF10
 
-Geometric mean time per query on the same machine and link, over the 93 queries that every engine runs (iceblood 0.1.2, 2026-12-25; lower is better):
+Geometric mean time per query on the same machine and link, over the 93 queries that every engine runs (iceblood 0.1.2, 2026-12-25; cold: first query of a new process; lower is better):
 
 Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
 
@@ -120,8 +107,6 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 | ClickHouse 26.12.7.8 | 2,383&nbsp;ms | 614&nbsp;ms |
 | DuckDB 2.0.1 | 2,436&nbsp;ms | 1,114&nbsp;ms |
 
-Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
-
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
 | DataFusion 56.0.0, Parquet files | 1.35x | 11.50x | 1.04x | 1.59x |
@@ -131,10 +116,7 @@ Cold times leave out opening the tables. iceblood's still include it, because it
 | ClickHouse 26.12.7.8 | 3.17x | 7.36x | 2.44x | 1.02x |
 | DuckDB 2.0.1 | 3.24x | 13.34x | 2.50x | 1.84x |
 
-- **Cold**, iceblood is the fastest on 68 of 99 queries, DataFusion on 31. Without the data cache, the two are about equally fast on average.
-- **Warm**, iceblood is the fastest on all 99 with its data cache. Without it, iceblood downloads the data again on every run, as Polars and DataFusion do, and is faster than both on average. DuckDB and ClickHouse keep their caches in memory: DuckDB on the Parquet files is then faster on 73 of 99, ClickHouse on 54 of 93.
-- **All 99**: iceblood takes 758 ms cold and 84 ms warm. ClickHouse fails 6 queries (Q36, Q47, Q49, Q57, Q66, Q75).
-- **SQL**: every engine starts from SQL text here, Polars included. See [per-query times and setup](docs/benchmarks/tpcds-sf10.md).
+Cold times leave out opening the tables, except iceblood's. [Per-query times and setup](docs/benchmarks/tpcds-sf10.md) · [All reports](docs/benchmarks/README.md)
 
 ## Features
 
@@ -240,11 +222,6 @@ CALL system.remove_orphan_files(table => 'shop.orders', dry_run => true);    -- 
 | Import, move, repair | `add_files`, `register_table`, `rewrite_table_path`, `repair_table` |
 
 Nothing runs in the background: schedule the calls with cron or an orchestrator. See [Table maintenance](docs/maintenance.md) for a schedule, all options, and safety guards.
-
-## Benchmark details
-
-- **Local Parquet** (iceblood d0fc1b74): against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10 on 4 x86 cores, first-run speedup is 1.14x on TPC-H (slower on 6 of 22) and 2.92x on TPC-DS (slower on 3 of 94). Warm, it is 2.43x and 4.58x; most of the TPC-H lead comes from iceblood's data cache: without it, 1.13x. In Quixote's own suite on an Apple M5 Pro (18 threads), iceblood 2bb1fd09 is slower on the first run of TPC-H SF10 (0.82x vs. Quixote 0.5.1, 0.77x vs. its main branch at aed2abd9) and slower warm without its data cache. At SF100 on that laptop, see [warm runs of a newer build](docs/benchmarks/local-parquet.md).
-- **Methodology**: [versions, machines, settings and commands](docs/benchmarks/methodology.md) of every benchmark, and what favors which engine.
 
 ## Current limitations
 

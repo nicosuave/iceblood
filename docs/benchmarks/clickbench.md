@@ -26,12 +26,20 @@ Versions: iceblood 86904820, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixo
 | DataFusion 56.0.0 | 11.51&nbsp;s | 3.46x (slower&nbsp;on&nbsp;2) | 2.32x (slower&nbsp;on&nbsp;2) |
 
 - **Total** is the sum of the query times. **Speedup** is the geometric mean over the queries of the engine's time divided by iceblood's; below 1x iceblood is slower. In parentheses: the number of the 43 queries on which iceblood is slower.
-- **Pivot and iceblood are about level per query.** iceblood's total is 12% lower, it is faster on 22 of 43 queries, and the geometric mean of 1.08x is within [what Pivot's short queries vary by](#spread-between-rounds). iceblood gains most on Q17 (10 ms vs. 115 ms), Q18 (205 ms vs. 295 ms), Q13, Q9, Q4 and Q22, and loses most on Q28 (528 ms vs. 429 ms), Q14 (80 ms vs. 60 ms), Q30, Q39 and Q12.
-- **Without decompressed pages in either engine**, iceblood is 1.24x faster than Pivot in the geometric mean and slower on 11 queries, by the most on Q34 (471 ms vs. 399 ms) and Q33 (466 ms vs. 411 ms). The totals are 4.37 s and 5.00 s.
-- **With the data cache**, iceblood is slower than the ClickHouse server and `clickhouse-local` on Q35 (43 ms vs. 38 ms and 42 ms), and than DataFusion on Q0 and Q6, by less than 1 ms. It is faster than Quixote, Lakeserve, DuckDB and blood_sql on all 43.
-- **Without it, slower than the ClickHouse server on 8 queries**: Q28 (636 ms vs. 566 ms), Q35, Q13, Q32, Q5, Q15, Q4 and Q12, and than `clickhouse-local` on Q28, Q35, Q32 and Q5.
-- **Without it, slower on a few short queries** than DataFusion (Q0 and Q6) and Quixote (Q42), by less than 1 ms.
+- **Against Pivot**, 1.08x is within [what its short queries vary by](#spread-between-rounds): per query the two are about level.
 - **Short queries** raise the geometric mean. On the 24 queries for which the ClickHouse server takes at least 30 ms, iceblood's speedup is 1.99x, and 1.19x without the data cache. `clickhouse-local` takes about 20 ms for the shortest ones; on the 30 queries for which it takes at least 30 ms, it is 2.33x and 1.42x.
+
+Queries on which iceblood is slower, by the time it loses:
+
+| Engine | iceblood | iceblood, no data cache |
+|---|---|---|
+| Pivot | 21: Q28 (528 ms vs. 429 ms), Q14 (80 ms vs. 60 ms), Q30, Q39, Q12, Q27, Q31, and 14 by less than 4 ms | 29, see [per-query times](#warm) |
+| Pivot, no decompressed pages | Q39, Q37, Q0, Q1 | Q34 (471 ms vs. 399 ms), Q33 (466 ms vs. 411 ms), Q28, Q14, Q12, Q39, Q30, Q38, Q36, Q37, Q0 |
+| ClickHouse, server | Q35 (43 ms vs. 38 ms) | Q28 (636 ms vs. 566 ms), Q35, Q13, Q32, Q5, Q15, Q4, Q12 |
+| ClickHouse, `clickhouse-local` | Q35 (43 ms vs. 42 ms) | Q28 (636 ms vs. 592 ms), Q35, Q32, Q5 |
+| Quixote | none | Q42, by less than 0.1 ms |
+| DataFusion, both rows | Q6, Q0, by less than 1 ms | Q6, Q0, by 1 ms or less |
+| Lakeserve, DuckDB, blood_sql | none | none |
 
 ## First runs
 
