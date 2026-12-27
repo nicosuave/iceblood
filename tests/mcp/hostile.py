@@ -50,15 +50,15 @@ def children(p):
 
 
 def measure():
-    """Of the front process and of all engines: private memory in MB, open files and threads."""
-    front, engines = [0, 0, 0], [0, 0, 0]
+    """Of the front process and of all engines: private memory in MB, open files and threads. Then how many engines there are."""
+    front, engines, count = [0, 0, 0], [0, 0, 0], 0
     for p in children(server.pid):
         try:
             a = front if p == server.pid else engines
             a[0] += sum(int(x.split()[1]) for x in open(f'/proc/{p}/smaps_rollup') if x.startswith('Private_')) // 1024
-            a[1] += len(os.listdir(f'/proc/{p}/fd')); a[2] += len(os.listdir(f'/proc/{p}/task'))
+            a[1] += len(os.listdir(f'/proc/{p}/fd')); a[2] += len(os.listdir(f'/proc/{p}/task')); count += p != server.pid
         except OSError: pass
-    return front, engines
+    return front, engines, count
 
 
 def message(r, method, params, tasks=False, id=None, old=False, **meta):
@@ -348,15 +348,15 @@ def ticks():
 
 all = []
 for part in range(3):
-    run(SECONDS / 3); all.append(settle()); print(f'part {part + 1}: front MB, files, threads {all[-1][0]}, engines {all[-1][1]}; slowest look {slowest[0]:.2f} s', flush=True)
+    run(SECONDS / 3); all.append(settle()); print(f'part {part + 1}: front MB, files, threads {all[-1][0]}, {all[-1][2]} engines {all[-1][1]}; slowest look {slowest[0]:.2f} s', flush=True)
     if server.poll() is not None: bad('the server ended', server.returncode); break
 got = rows(ask(tool(random.Random(1), 'query', sql='SELECT a FROM w', max_rows=10000))[1]) or []
 there = collections.Counter(int(x[0]) for x in got)
 for n, how in writes.items():
     if there[n] > 1 or how == 'done' and not there[n] or how == 'failed' and there[n]: bad(f'a write that was {how} is there {there[n]} times', n)
-(f1, e1), (f2, e2) = all[0], all[-1]
-# Each engine takes about five, and slow machines start more of them: up to 6 for quick queries and trials.
-if f2[1] > f1[1] + 60: bad('open files grow', all)
+(f1, e1, n1), (f2, e2, n2) = all[0], all[-1]
+# Each engine takes 6 to 10 files of the front process, and slow machines start more engines later (see fleet_size).
+if f2[1] > f1[1] + 30 + 10 * max(0, n2 - n1): bad('open files grow', all)
 if f2[0] > f1[0] + 150: bad('the memory of the front process grows', all)
 server.terminate()
 try: server.wait(15)
