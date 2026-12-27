@@ -31,6 +31,11 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 | `arrow` | Arrow IPC streams and the parameters of a request |
 | `http` | Heads of HTTP requests |
 | `adbc` | What a server answers to the ADBC driver: heads, chunks, JSON and Arrow streams. The exported arrays are read as a C client would |
+| `ducklake` | A DuckLake catalog's SQLite file and its write-ahead log, whose checksums are made right |
+| `ducklake_rows` | What the tables of a DuckLake catalog in PostgreSQL say, as text: versions, paths, types, statistics, inlined rows |
+| `postgres` | All that a PostgreSQL server sends, from its login on |
+| `geo` | GeoParquet's metadata in a Parquet file with geometries and a covering column |
+| `collation` | A language tag and texts. A text has the same key whatever was compared before |
 | `mcp` | Messages of a client of the MCP server and its headers. Each request gets one answer: JSON, with its id |
 | `edits` | A notebook and a model's edits of it. The written file has to read as the same cells |
 | `notebook` | A notebook's file. What is saved has to read as the same cells, and charts are drawn over infinite, missing and odd values |
@@ -55,6 +60,8 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 - **Answers:** `answers.blood` is a catalog and a store in memory. The input says which requests get an answer that is cut, late,
   redirected, in chunks, of a wrong length or range, or has another body. If only the way was bad and not the bytes, rows must be
   those of a run without any fault, or the statement must fail. Time is simulated, so timeouts of minutes take milliseconds.
+- **Lakes:** `lakes.blood` answers as a PostgreSQL server that knows the few conditions of DuckLake's reader. DuckDB's extension
+  `ducklake` writes the catalogs that the seeds are made of, so `seeds.py` downloads it once.
 - **Commits:** `commits.blood` adds a catalog that applies commits and a store that takes conditional and multipart writes, or tables in a
   folder of the store. After each statement and at the end, two sessions and a fresh one read the tables. A statement that succeeds must
   have its rows there once, one that fails must have left nothing, and only one that says that the outcome is unknown may have done

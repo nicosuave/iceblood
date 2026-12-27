@@ -1,0 +1,310 @@
+/// DuckLake catalogs: SQLite's file and log, what a PostgreSQL server sends, and what the tables of a catalog say. Also the two other
+/// kinds of text that come with data and say how to read it: GeoParquet's metadata and tags of languages.
+namespace fuzz
+
+// ---- SQLite ----
+
+/// The sums that SQLite's log has of `b`, from those of what comes before it.
+@overflow(wrap)
+priv fn log_sums(b: [u8], from: (u32, u32)) -> (u32, u32) {
+    let (x, y): (u32, u32) = from
+    for i in 0..b.len() / 8 {
+        x = x + y + std.bytes.load_u32_le(b, i * 8)
+        y = y + x + std.bytes.load_u32_le(b, i * 8 + 4)
+    }
+    (x, y)
+}
+
+priv fn put_be32(mut b: Vec<u8>, at: u64, v: u32) { for k in 0..4 { b[at + k] = ((v >> (24 - k.to_u32() * 8)) & 0xff).to_u8() } }
+
+priv const LOG_HEAD: u64 = 32
+priv const FRAME_HEAD: u64 = 24
+
+/// Gives a log for pages of `size` bytes the right sums, or a change of any byte would end it there.
+priv fn sum_up(mut log: Vec<u8>, size: u64) {
+    if log.len() < LOG_HEAD { return }
+    // The kind whose sums are of little-endian numbers.
+    put_be32(mut log, 0, 0x377f_0682)
+    let s: (u32, u32) = log_sums(log[0..24], (0, 0))
+    put_be32(mut log, 24, s.0)
+    put_be32(mut log, 28, s.1)
+    let at: u64 = LOG_HEAD
+    while at + FRAME_HEAD + size <= log.len() {
+        for k in 0..8 { log[at + 8 + k] = log[16 + k] }
+        s = log_sums(log[at + FRAME_HEAD..at + FRAME_HEAD + size], log_sums(log[at..at + 8], s))
+        put_be32(mut log, at + 16, s.0)
+        put_be32(mut log, at + 20, s.1)
+        at += FRAME_HEAD + size
+    }
+}
+
+priv fn lake_reads() -> Vec<str> {
+    [
+        "SELECT * FROM lake.t", "SELECT count(*), min(COLUMNS(*)), max(COLUMNS(*)) FROM lake.t", "SELECT count(*) FROM lake.t WHERE id > 7 AND s <> 'row 9'",
+        "SELECT * FROM lake.t AT (VERSION => 3)", "SELECT id, count(*) FROM lake.other.u GROUP BY id", "SELECT * FROM lake.t AT (TIMESTAMP => '2200-01-01 00:00:00+00')", "SHOW ALL TABLES",
+    ]
+}
+
+/// The file, and after [[NEXT]] its write-ahead log.
+@export("fuzz_ducklake")
+pub fn fuzz_ducklake(b: [u8]) -> i32 {
+    let halves: Vec<Vec<u8>> = split(b)
+    let Ok(files) = provide { std.sys.SystemFs, std.sys.SystemEnv } { try fixture() } else { return 0 }
+    files.push(Part { path: "/w/c.sqlite", bytes: halves[0].clone() })
+    if halves.len() > 1 && halves[0].len() > 18 {
+        let size: u64 = halves[0][16].to_u64() * 256 + halves[0][17].to_u64()
+        sum_up(mut halves[1], if size < 512 { 65_536 } else { size })
+        files.push(Part { path: "/w/c.sqlite-wal", bytes: halves[1].clone() })
+    }
+    provide { Alone, Tell } { query_attached(files, "ATTACH 'ducklake:sqlite:/w/c.sqlite' AS lake", lake_reads()) }
+    1
+}
+
+// ---- PostgreSQL ----
+
+/// What answers as a PostgreSQL server.
+pub enum Backend {
+    /// The bytes after each message of the client, and how many of them arrive at once.
+    Said { answers: Vec<Vec<u8>>, piece: u64 }
+    /// Tables, whose rows it finds as far as DuckLake's reader asks for some of them.
+    Holds { tables: Vec<Held> }
+}
+
+pub struct Held { priv name: str, priv columns: Vec<str>, priv types: Vec<u32>, priv rows: Vec<Vec<Option<str>>> }
+
+/// Tables as text: a line `=name`, one with the columns between tabs, with `:17` after those of bytes, and one for each row, where `\N` is NULL.
+priv fn held_in(text: str) -> Vec<Held> {
+    let out: Vec<Held> = []
+    let named: bool = false
+    for l in text.split("\n") {
+        let n: u64 = out.len()
+        if l.starts_with("=") {
+            out.push(Held { name: l[1..l.len()].clone(), columns: [], types: [], rows: [] })
+            named = true
+        } else if named {
+            for c in l.split("\t") {
+                let bytes: bool = c.ends_with(":17")
+                out[n - 1].columns.push(if bytes { c[0..c.len() - 3].clone() } else { c.clone() })
+                out[n - 1].types.push(if bytes { 17 } else { 25 })
+            }
+            named = false
+        } else if n > 0 && l.len() > 0 {
+            let row: Vec<Option<str>> = [if v == "\\N" { .None } else { .Some(v.clone()) } for v in l.split("\t")]
+            while row.len() < out[n - 1].columns.len() { row.push(.None) }
+            row.truncate(out[n - 1].columns.len())
+            out[n - 1].rows.push(row)
+        }
+    }
+    out
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) { for shift in [24u32, 16, 8, 0] { out.push(((v >> shift) & 0xff).to_u8()) } }
+
+priv fn push_message(mut out: Vec<u8>, tag: u8, body: [u8]) {
+    out.push(tag)
+    push_be32(mut out, (body.len() + 4).to_u32())
+    out.push_bytes(body)
+}
+
+priv fn push_table(mut out: Vec<u8>, h: Held, rows: Vec<u64>) {
+    let head: Vec<u8> = [(h.columns.len() / 256).to_u8(), (h.columns.len() % 256).to_u8()]
+    for i in 0..h.columns.len() {
+        head.push_bytes(std.bytes.of_str(h.columns[i].replace("\0", "")))
+        for _ in 0..7 { head.push(0) }
+        push_be32(mut head, h.types[i])
+        for _ in 0..8 { head.push(0) }
+    }
+    push_message(mut out, 'T', head)
+    for r in rows {
+        let body: Vec<u8> = head[0..2].to_vec()
+        for v in h.rows[r] {
+            match v {
+                .None => push_be32(mut body, 0xffff_ffff)
+                .Some(s) => {
+                    push_be32(mut body, s.len().to_u32())
+                    body.push_bytes(s)
+                }
+            }
+        }
+        push_message(mut out, 'D', body)
+    }
+}
+
+/// What stands between `from` and `to` in `s`, or nothing.
+priv fn between(s: str, from: str, to: str) -> str {
+    let .Some(a) = (try s.find(from)).ok() else { return "" }
+    let rest: str = s[a + from.len()..s.len()].clone()
+    rest[0..rest.find(to) ?? rest.len()].clone()
+}
+
+/// Whether row `r` of `h` meets `condition`, as far as that is one of the kinds that matter for the answer.
+priv fn meets(h: Held, r: u64, condition: str) -> bool {
+    let c: str = condition.replace("\"", "").replace("(", "")
+    let words: Vec<str> = c.split(" ")
+    if words.len() < 3 { return true }
+    let k: u64 = 0
+    while k < h.columns.len() && h.columns[k] != words[0] { k += 1 }
+    if k == h.columns.len() { return true }
+    let v: Option<str> = h.rows[r][k].clone()
+    let number: i64 = std.text.parse_i64((v ?? "").clone()) ?? 0
+    match words[1] {
+        "=" => v == .Some(words[2].clone())
+        "<=" => number <= (std.text.parse_i64(words[2]) ?? std.i64.MAX)
+        "IS" => v is .None || number > (std.text.parse_i64(between(c, "> ", ")")) ?? 0)
+        _ => true
+    }
+}
+
+/// One row with a number.
+priv fn number(n: str) -> Held { Held { name: "", columns: ["n"], types: [25], rows: [[.Some(n.clone())]] } }
+
+/// The answer to one statement.
+priv fn reply_to(tables: Vec<Held>, sql: str, mut out: Vec<u8>) {
+    let done: Vec<u8> = std.bytes.of_str("SELECT 1\0")
+    if sql.contains("to_regclass") {
+        let name: str = between(sql, "'\"", "\"'")
+        push_table(mut out, number(if tables.any(|h: Held| -> bool { h.name == name }) { "1" } else { "0" }), [0])
+    } else if sql.starts_with("SELECT") {
+        let name: str = between(sql, " FROM \"", "\"")
+        let k: u64 = 0
+        while k < tables.len() && tables[k].name != name { k += 1 }
+        if k == tables.len() {
+            push_message(mut out, 'E', std.bytes.of_str("SERROR\0C42P01\0Mno such table\0\0"))
+            return
+        }
+        let conditions: Vec<str> = between(sql, " WHERE ", " ORDER BY ").split(" AND ")
+        let rows: Vec<u64> = [r for r in 0..tables[k].rows.len() if !conditions.any(|c: str| -> bool { !meets(tables[k], r, c) })]
+        if sql.ends_with("LIMIT 1") && rows.len() > 1 { rows = [rows[rows.len() - 1]] }
+        if sql.contains("count(*) AS n") { push_table(mut out, number("${rows.len()}"), [0]) } else { push_table(mut out, tables[k], rows) }
+    }
+    push_message(mut out, 'C', done)
+}
+
+/// Answers what a client of PostgreSQL has sent on connection `i`.
+pub fn World.serve(mut w: World, i: u64, b: [u8]) {
+    if b.len() == 0 { return }
+    w.peers[i].got.push_bytes(b)
+    let n: u64 = w.asked
+    w.asked += 1
+    let out: Vec<u8> = []
+    match w.backend[0] {
+        .Said { answers, piece } => {
+            w.peers[i].piece = piece
+            if n < answers.len() { out = answers[n].clone() }
+            w.peers[i].closes = n + 1 >= answers.len()
+        }
+        .Holds { tables } => {
+            if b[0] == 'Q' {
+                for s in std.text.from_utf8_lossy(b[5..b.len() - 1]).split("; ") { reply_to(tables, s, mut out) }
+                push_message(mut out, 'Z', b"I")
+            } else if b[0] == 0 {
+                push_message(mut out, 'R', [0u8, 0, 0, 0])
+                push_message(mut out, 'Z', b"I")
+            }
+        }
+    }
+    w.peers[i].out.push_bytes(out)
+}
+
+/// What the tables of a catalog in PostgreSQL say, as [[held_in]] has them.
+@export("fuzz_ducklake_rows")
+pub fn fuzz_ducklake_rows(b: [u8]) -> i32 {
+    let Ok(files) = provide { std.sys.SystemFs, std.sys.SystemEnv } { try fixture() } else { return 0 }
+    let wire: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World { parts: [], deeds: [], other: [], backend: [.Holds { tables: held_in(std.text.from_utf8_lossy(b)) }] })
+    defer std.sync.Shared.release_mutex<World>(move wire)
+    provide { Tell, std.sys.SystemStdio, std.tasks.PoolTasks, Around, OneAddress, Answers(wire), Waits(wire) } {
+        query_attached(files, "ATTACH 'ducklake:postgres:host=server user=u dbname=d sslmode=disable' AS lake", lake_reads())
+    }
+    1
+}
+
+/// All that a server says, with [[NEXT]] between what it says after each message. The first byte says whether the client has a
+/// password and how many bytes arrive at once. Its random numbers are always the same, so there are seeds that prove to know the password.
+@export("fuzz_postgres")
+pub fn fuzz_postgres(b: [u8]) -> i32 {
+    if b.len() == 0 { return 1 }
+    let piece: u64 = (b[0] & 127).to_u64()
+    let wire: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World { parts: [], deeds: [], other: [], backend: [.Said { answers: split(b[1..b.len()]), piece: if piece == 0 { std.u64.MAX } else { piece } }] })
+    defer std.sync.Shared.release_mutex<World>(move wire)
+    provide { Tell, std.sys.SystemStdio, Around, OneAddress, Answers(wire), Waits(wire) } {
+        let shows: bool = Tell.wanted(c"FUZZ_SHOW") is .Some(_)
+        let done: Result<(), pgclient.Error> = try {
+            let c: pgclient.Config = pgclient.Config.parse("host=server user=u dbname=d sslmode=${if b[0] >= 128 { "disable password=p" } else { "prefer" }}")?
+            let conn: pgclient.Conn = pgclient.Conn.connect(c)?
+            for q in ["SELECT 1", "SELECT 2; SELECT 3", "BEGIN"] {
+                let got: Result<Vec<pgclient.Answer>, pgclient.Error> = try conn.query_multi(q)
+                if shows { std.sys.Stdio.eprintln("$q: ${match got { .Ok(a) => "${a.len()} answers", .Err(e) => e.message() }}") }
+            }
+            conn.close()
+        }
+        if shows {
+            std.sys.Stdio.eprintln(match done { .Ok(_) => "connected", .Err(e) => e.message() })
+            std.sys.Stdio.eprintln("the client said ${std.sync.Shared.with_mutex<World, str>(wire, |mut w: World| -> str { std.text.from_utf8_lossy(w.peers[0].got) }).replace("\0", " ")}")
+        }
+    }
+    1
+}
+
+// ---- GeoParquet ----
+
+/// GeoParquet's metadata, in the place of the blanks that the fixture's file has for it.
+@export("fuzz_geo")
+pub fn fuzz_geo(b: [u8]) -> i32 {
+    let Ok(files) = provide { std.sys.SystemFs, std.sys.SystemEnv } { try fixture() } else { return 0 }
+    let blank: Vec<u8> = Vec.filled<u8>(64, ' ')
+    let at: u64 = std.bytes.find(files[0].bytes, 0, files[0].bytes.len(), blank)
+    for k in 0..b.len() {
+        if files[0].bytes[at + k] != ' ' { break }
+        files[0].bytes[at + k] = b[k]
+    }
+    provide { Alone, Tell } {
+        query(files, "/w", [
+            "SELECT * FROM '/w/g.parquet'", "DESCRIBE FROM '/w/g.parquet'", "SELECT count(*), min(i) FROM '/w/g.parquet' WHERE ST_Intersects(g, ST_GeomFromText('POINT (3 3)'))",
+            "SELECT count(*) FROM '/w/g.parquet' WHERE g && 'LINESTRING (1 1, 2 2)'::GEOMETRY", "SELECT count(*), min(xmin) FROM '/w/g.parquet' WHERE h && 'POINT (20 20)'::GEOMETRY",
+        ])
+    }
+    1
+}
+
+// ---- Languages ----
+
+/// A tag, or the number of a collation after `#`, and then texts, a line for each. What was compared before must not change a key.
+@export("fuzz_collation")
+pub fn fuzz_collation(b: [u8]) -> i32 {
+    let lines: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    let text: str = std.text.from_utf8_lossy(b)
+    let all: [u8] = text
+    while from <= all.len() {
+        let end: u64 = std.bytes.find(all, from, all.len(), b"\n")
+        lines.push(all[from..end].to_vec())
+        from = end + 1
+    }
+    let tag: str = std.text.from_utf8_lossy(lines[0])
+    let number: Option<u64> = if tag.starts_with("#") { .Some((std.text.parse_u64(tag[1..tag.len()]) ?? 0) % collation.names().len()) } else { .None }
+    let one: Result<u64, collation.BadTag> = try {
+        let k: collation.Collators = collation.Collators.new()
+        let at: u64 = if number is .Some(n) { k.numbered(n) } else { k.tagged(tag)? }
+        let keys: Vec<Vec<u8>> = []
+        for i in 1..lines.len() {
+            let key: Vec<u8> = []
+            k.push_key(at, lines[i], mut key)
+            keys.push(key)
+        }
+        // The other way around, among keys of another language.
+        let other: u64 = k.numbered(17)
+        for j in 0..keys.len() {
+            let i: u64 = keys.len() - 1 - j
+            let key: Vec<u8> = []
+            k.push_key(other, lines[i + 1], mut key)
+            key.clear()
+            k.push_key(at, lines[i + 1], mut key)
+            if key != keys[i] { return 2 }
+        }
+        keys.len()
+    }
+    provide { Tell, std.sys.SystemStdio } {
+        if Tell.wanted(c"FUZZ_SHOW") is .Some(_) { std.sys.Stdio.eprintln("$tag: ${match one { .Ok(n) => "$n keys", .Err(e) => e.what.clone() }}") }
+    }
+    1
+}

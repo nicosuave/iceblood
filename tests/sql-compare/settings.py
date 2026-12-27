@@ -158,7 +158,11 @@ class Ask:
 
     def windowed(s):
         r = s.r; p, define, used = s.pattern(True); end = r.choice(['UNBOUNDED FOLLOWING', '5 FOLLOWING', '100 FOLLOWING'])
-        return f"(SELECT id, g, {r.choice(['count(*)', 'sum(id)', 'max(id)'])} OVER w AS n, {r.choice(['m', 'NULL::BIGINT'])}{' OVER w' if False else ''}::VARCHAR AS s FROM (SELECT *, 0 AS m FROM {s.some()}) q WINDOW w AS ({r.choice(['PARTITION BY g ', 'PARTITION BY c ', ''])}ORDER BY ts, id ROWS BETWEEN CURRENT ROW AND {end} AFTER MATCH SKIP {r.choice(['PAST LAST ROW', 'TO NEXT ROW'])} PATTERN ({p}) {define}))"
+        what, as_text, part = r.choice(['count(*)', 'sum(id)', 'max(id)']), r.choice(['m', 'NULL::BIGINT']), r.choice(['PARTITION BY g ', 'PARTITION BY c ', ''])
+        skip = r.choice(['PAST LAST ROW', 'TO NEXT ROW'])
+        # As in match().
+        if not part and end[0] == 'U': skip = 'PAST LAST ROW'
+        return f"(SELECT id, g, {what} OVER w AS n, {as_text}::VARCHAR AS s FROM (SELECT *, 0 AS m FROM {s.some()}) q WINDOW w AS ({part}ORDER BY ts, id ROWS BETWEEN CURRENT ROW AND {end} AFTER MATCH SKIP {skip} PATTERN ({p}) {define}))"
 
     def ranked(s):
         r = s.r; k = r.choice([1, 10, 100, 3000]); q = text(r); f = r.choice(['', f' WHERE {s.where()}']); b = s.base()

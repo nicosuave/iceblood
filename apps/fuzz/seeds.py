@@ -1,7 +1,7 @@
 """seeds.py TARGET DIR: writes small valid inputs for a fuzz target into DIR, always the same ones.
 
 Tables also get DIR.fixture, the other files, and SQL gets DIR.dict, words for libFuzzer to insert."""
-import datetime, decimal, hashlib, io, itertools, json, os, re, struct, sys, zlib
+import base64, datetime, decimal, hashlib, hmac, io, itertools, json, os, re, struct, sys, zlib
 import fastavro, pyarrow as pa, pyarrow.orc as orc, pyarrow.parquet as pq
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')
@@ -107,6 +107,8 @@ def asked(put):
         for f in sorted(files):
             if f.endswith('_tests.blood') and ('/sql' in base or '/engine' in base):
                 for part in open(os.path.join(base, f), encoding='utf-8').read().split('"')[1::2]:
+                    # Those that test cancelling take minutes by themselves.
+                    if 'levenshtein(repeat(' in part or 'select i + 1 from t)' in part.lower(): continue
                     if 20 < len(part) < 400 and part.lower().startswith(('select', 'with', 'create', 'insert', 'merge', 'update', 'from', 'alter', 'call', 'copy', 'pivot')):
                         put(f'q{seen}', part.replace('\\n', '\n').encode())
                         seen += 1
@@ -454,6 +456,8 @@ def arrow(put):
     write('dict', pa.table({'s': pa.array(['x']).dictionary_encode()}))
 
 NEXT = b'\n~~next~~\n'
+# What the client of the target `postgres` always chooses.
+SCRAM_NONCE = b'4iCoOXsdza9ueJ5qobll9E/s'
 
 def adbc(put):
     """What a server says to the driver: about itself, a result, its catalog, two schemas and a transaction. Bodies alone, or whole answers."""
@@ -511,6 +515,126 @@ def lz4(put):
 def zstd(put):
     for k, b in enumerate(plains()):
         for level in [1, 3, 19]: put(f's{k}-{level}', b'\0\0' + pa.Codec('zstd', level).compress(b, asbytes=True))
+
+def lakes(into):
+    """DuckLake catalogs that DuckDB writes to directory `into`: rows in files and in the catalog, deletes, partitions, a table whose columns
+    changed, and one in another schema. Gives each one's file and those of its data, by their paths in the target."""
+    import duckdb, sqlite3
+    files, catalogs = [], {}
+    for name, version, how in [('files', '1.0', 'DATA_INLINING_ROW_LIMIT 0'), ('inlined', '1.1', 'DATA_INLINING_ROW_LIMIT 20'), ('both', '1.1', 'DATA_INLINING_ROW_LIMIT 5')]:
+        db = duckdb.connect()
+        at, data = f'{into}/{name}.sqlite', f'{into}/{name}'
+        db.sql(f"INSTALL ducklake; INSTALL sqlite; ATTACH 'ducklake:sqlite:{at}' AS lake (DATA_PATH '{data}', DUCKLAKE_VERSION '{version}', {how})")
+        db.sql('CREATE TABLE lake.t (id INTEGER, s VARCHAR, l BIGINT, d DATE, b BOOLEAN, x BLOB, m DECIMAL(9, 2), z TIMESTAMPTZ, a INTEGER[], r STRUCT(k INTEGER, v VARCHAR))')
+        row = "i, 'row ' || i, i * 1000003, DATE '2024-01-01' + i::INTEGER, i % 2 = 0, 'ab'::BLOB, i / 4, '2024-01-01 00:00:00+00'::TIMESTAMPTZ + i * INTERVAL 1 HOUR, [i, NULL], {k: i, v: 'x'}"
+        db.sql(f'INSERT INTO lake.t SELECT {row} FROM range(4) q(i)')
+        db.sql(f'INSERT INTO lake.t SELECT {row} FROM range(4, 16) q(i)')
+        db.sql('DELETE FROM lake.t WHERE id % 5 = 3')
+        db.sql('ALTER TABLE lake.t ADD COLUMN n INTEGER DEFAULT 7')
+        db.sql('ALTER TABLE lake.t RENAME COLUMN l TO big')
+        db.sql("CREATE SCHEMA lake.other; CREATE TABLE lake.other.u (id INTEGER, v DOUBLE)")
+        if name != 'inlined': db.sql('ALTER TABLE lake.other.u SET PARTITIONED BY (id)')
+        db.sql('INSERT INTO lake.other.u SELECT i % 2, i / 3 FROM range(8) q(i)')
+        if name == 'both': db.sql("DELETE FROM lake.t WHERE id = 6; UPDATE lake.t SET s = NULL WHERE id = 1")
+        db.close()
+        lite = sqlite3.connect(at)
+        lite.execute("UPDATE ducklake_metadata SET value = ? WHERE key = 'data_path'", (f'/w/{name}/',))
+        # Their own names are other ones in each run.
+        for kind in ['data', 'delete']:
+            for k, path in lite.execute(f'SELECT {kind}_file_id, path FROM ducklake_{kind}_file').fetchall():
+                new = os.path.join(os.path.dirname(path), f'{kind}-{k}.parquet')
+                d = next(d for d in [data + '/main/t', data + '/other/u'] if os.path.exists(os.path.join(d, path)))
+                os.rename(os.path.join(d, path), os.path.join(d, new))
+                lite.execute(f'UPDATE ducklake_{kind}_file SET path = ? WHERE {kind}_file_id = ?', (new, k))
+        lite.commit()
+        lite.execute('PRAGMA page_size = 512')
+        lite.execute('VACUUM')
+        lite.close()
+        catalogs[name] = at
+        for d, _, names in sorted(os.walk(data)): files += [(f'/w/{name}/{os.path.relpath(os.path.join(d, f), data)}', open(os.path.join(d, f), 'rb').read()) for f in sorted(names)]
+    return catalogs, files
+
+def ducklake(put, lay):
+    import sqlite3, tempfile
+    with tempfile.TemporaryDirectory() as into:
+        catalogs, files = lakes(into)
+        lay(files)
+        for name, at in catalogs.items():
+            put(name, open(at, 'rb').read())
+            # The rest is what a log says.
+            lite = sqlite3.connect(at)
+            lite.execute('PRAGMA journal_mode = WAL')
+            lite.execute('PRAGMA wal_autocheckpoint = 0')
+            for q in ["UPDATE ducklake_schema SET schema_name = 'another' WHERE schema_name = 'other'", 'DELETE FROM ducklake_file_column_stats']:
+                lite.execute(q)
+                lite.commit()
+                put(f'{name}-log-{len(q)}', open(at, 'rb').read() + NEXT + open(at + '-wal', 'rb').read())
+            lite.close()
+
+def ducklake_rows(put, lay):
+    import sqlite3, tempfile
+    def shown(v): return '\\N' if v is None else '\\x' + v.hex() if isinstance(v, bytes) else str(v)
+    with tempfile.TemporaryDirectory() as into:
+        catalogs, files = lakes(into)
+        lay(files)
+        for name, at in catalogs.items():
+            lite, out = sqlite3.connect(at), []
+            for t, in lite.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").fetchall():
+                q = lite.execute(f'SELECT * FROM "{t}"')
+                all = q.fetchall()
+                out += [f'={t}', '\t'.join(c[0] + (':17' if any(isinstance(r[k], bytes) for r in all) else '') for k, c in enumerate(q.description))]
+                out += ['\t'.join(shown(v) for v in r) for r in all]
+            lite.close()
+            put(name, '\n'.join(out).encode())
+
+def postgres(put):
+    def msg(kind, body=b''): return kind + struct.pack('>I', len(body) + 4) + body
+    def auth(kind, body=b''): return msg(b'R', struct.pack('>I', kind) + body)
+    ready = msg(b'Z', b'I')
+    known = msg(b'S', b'server_version\0' + b'16.1\0') + msg(b'K', bytes(8)) + ready
+    def table(names, *rows):
+        return (msg(b'T', struct.pack('>H', len(names)) + b''.join(n + b'\0' + struct.pack('>IHIhiH', 0, 0, t, -1, -1, 0) for n, t in names))
+                + b''.join(msg(b'D', struct.pack('>H', len(r)) + b''.join(b'\xff' * 4 if v is None else struct.pack('>I', len(v)) + v for v in r)) for r in rows) + msg(b'C', b'SELECT %d\0' % len(rows)))
+    one = table([(b'a', 23), (b'b', 25)], [b'1', None], [b'2', 'é'.encode()]) + ready
+    two = msg(b'N', b'SNOTICE\0Mhm\0\0') + table([(b'x', 17)], [b'\\x00ff']) + msg(b'I') + table([]) + ready
+    begun = msg(b'C', b'BEGIN\0') + msg(b'Z', b'T')
+    wrong = msg(b'E', b'SERROR\0VERROR\0C42P01\0Mno\0\0') + msg(b'Z', b'E')
+    trust = auth(0) + known
+    for k, step in enumerate([0, 1, 7]):
+        put(f'trust-{step}', bytes([step]) + NEXT.join([b'N', trust, one, two, begun]))
+        put(f'password-{step}', bytes([128 + step]) + NEXT.join([auth(3), trust, one, wrong, begun]))
+        put(f'md5-{step}', bytes([128 + step]) + NEXT.join([auth(5, b'salt'), trust, wrong, two, begun]))
+    put('refused', b'\x80' + msg(b'E', b'SFATAL\0C28P01\0Mwrong\0\0'))
+    put('tls', b'\0S' + NEXT + bytes(40))
+    offer = auth(10, b'SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0')
+    salt, rounds, nonce = b'salty', 2, SCRAM_NONCE + b'more'
+    first = b'r=' + nonce + b',s=' + base64.b64encode(salt) + b',i=%d' % rounds
+    key = hmac.digest(hashlib.pbkdf2_hmac('sha256', b'p', salt, rounds), b'Server Key', 'sha256')
+    said = b','.join([b'n=,r=' + SCRAM_NONCE, first, b'c=biws,r=' + nonce])
+    put('scram', b'\x80' + NEXT.join([offer, auth(11, first), auth(12, b'v=' + base64.b64encode(hmac.digest(key, said, 'sha256'))) + trust, one, two, begun]))
+
+def geo(put, lay):
+    def point(x, y): return struct.pack('<BIdd', 1, 1, x, y)
+    n = 12
+    side = lambda k: pa.array([float(i + k) for i in range(n)], pa.float32())
+    box = pa.StructArray.from_arrays([side(0), side(0), side(1), side(1)], ['xmin', 'ymin', 'xmax', 'ymax'])
+    t = pa.table({'i': range(n), 'g': pa.array([point(i, i) for i in range(n)], pa.binary()), 'h': pa.array([None if i % 5 == 1 else point(i * 2, 1) for i in range(n)], pa.binary()), 'bbox': box, 'xmin': side(0)})
+    sink = pa.BufferOutputStream()
+    with pq.ParquetWriter(sink, t.schema, compression='none', store_schema=False) as w:
+        w.add_key_value_metadata({'geo': ' ' * 1500})
+        w.write_table(t, row_group_size=4)
+    lay([('/w/g.parquet', sink.getvalue().to_pybytes())])
+    cover = {'bbox': {k: ['bbox', k] for k in ['xmin', 'ymin', 'xmax', 'ymax']}}
+    g = {'encoding': 'WKB', 'geometry_types': ['Point']}
+    for k, (columns, version) in enumerate([({'g': g}, '1.0.0'), ({'g': {**g, 'bbox': [0, 0, 11, 11], 'covering': cover}, 'h': {**g, 'bbox': [0, 1, 0, 22, 1, 0]}}, '1.1.0'),
+                                            ({'g': {**g, 'crs': None, 'covering': cover, 'edges': 'spherical'}}, '1.1.0'), ({'h': {**g, 'crs': {'id': {'authority': 'EPSG', 'code': 4326}}, 'geometry_types': []}}, '1.1.0'),
+                                            ({'g': {**g, 'encoding': 'point'}}, '2.0.0'), ({'g': {**g, 'bbox': [170, 0, -170, 11]}}, '1.1.0')]):
+        put(f'g{k}', json.dumps({'version': version, 'primary_column': 'g', 'columns': columns}).encode())
+
+def collation(put):
+    texts = 'co-op\ncoop\nCo Op\nÅngström\nangstrom\nza\u030ab\nczech\nChléb\nñandú\nij\nIJ\n갂각\nก็เ\n漢字かなカナ\nが\nか\u3099\nA\u0301\u0323\n1.5 €\n\U0001f600\n\u0378\n\nlljj'
+    tags = ['sv', 'en-u-ka-shifted', 'de-u-co-phonebk', 'und-u-ks-level1-kc-true', 'da-u-kf-upper', 'fr-CA-u-kb-true', 'zh-u-co-stroke', 'ja', 'en-u-kn-true', 'th-u-ks-level4-ka-shifted', 'ru-u-kr-latn-cyrl-digit', 'und-u-ks-identic-kk-true', 'sr-Latn', 'es-u-co-trad', 'no-tag-']
+    for k, x in enumerate(tags + [f'#{n}' for n in range(0, 141, 7)]): put(f't{k}', f'{x}\n{texts}'.encode())
 
 def http(put):
     head = 'Host: localhost\r\nUser-Agent: x\r\n'
@@ -587,6 +711,13 @@ if __name__ == '__main__':
     if target == 'catalog':
         with open(into + '.dict', 'w') as f: f.write('\n'.join(f'"{w}"' for w in ['9223372036854775807', '18446744073709551615', '-1', 'null', '[]', '{}', '\\"\\"', '1e999', 'file:///', 'http://store:9000/', 'gs://', 'abfss://', '../', '%', '\\\\ud83d', '\\xc3\\xa9', 'next-page-token',
             'gcs.oauth2.token', 'gcs.oauth2.token-expires-at', 'adls.sas-token.x', 'adls.sas-token-expires-at-ms.x', 'client.refresh-credentials-endpoint', 's3.signer.uri', 's3.remote-signing-enabled', 'write.data.path', 'expires_on', 'expires_in']))
+    if target == 'ducklake_rows':
+        with open(into + '.dict', 'w') as f: f.write('\n'.join(f'"{w}"' for w in ['9223372036854775807', '-9223372036854775808', '18446744073709551615', '-1', '\\x09', '\\x0a', '\\\\N', '\\\\x', '1e999', '../', '/w/', 's3://', 'NaN', 'int8', 'int128', 'decimal(38,38)', 'list', 'struct',
+            'map', 'variant', 'geometry', 'timestamptz_ns', 'uuid', 'time_tz', 'bucket(4)', 'month', 'hour', 'identity', 'parquet', 'puffin']))
+    if target == 'geo':
+        with open(into + '.dict', 'w') as f: f.write('\n'.join('"' + w.replace('"', '\\"') + '"' for w in ['1e999', '-0', 'null', '[]', '{}', '"covering"', '"bbox"', '"crs"', '"xmin"', '"ymax"', '"WKB"', '"multipolygon"', '"columns"', '"i"', '"version"', '"geometry_types"']))
+    if target == 'collation':
+        with open(into + '.dict', 'w') as f: f.write('\n'.join(f'"{w}"' for w in ['-u-', '-ka-shifted', '-ks-level1', '-ks-identic', '-kr-', '-kn-true', '-kv-symbol', '-kf-upper', '-co-', '-x-', '-t-', 'und', '\\xcc\\x81', '\\xcc\\xa3', '\\xe3\\x82\\x99', '\\xea\\xb0\\x80', '\\xe1\\x84\\x80', '\\xe1\\x85\\xa1', '\\xef\\xbf\\xbe', '\\xf0\\x9f\\x98\\x80']))
     if target == 'adbc':
         with open(into + '.dict', 'w') as f: f.write('"\\x0a~~next~~\\x0a"\n"HTTP/1.1 200 OK\\x0d\\x0a"\n"Transfer-Encoding: chunked"\n"Iceblood-Streams: 2"\n"\\xff\\xff\\xff\\xff"\n')
     print(f'{target}: {len(os.listdir(into))} seeds')
