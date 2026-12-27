@@ -65,14 +65,19 @@ class Lint(unittest.TestCase):
         other = finding("engine.second", "pkg/engine/bind.blood")
         with tempfile.TemporaryDirectory(dir=run.HERE) as tmp, contextlib.redirect_stdout(io.StringIO()) as output:
             path = pathlib.Path(tmp) / "known.txt"
-            self.assertEqual(run.check([original], update=True, path=path), 0)
+            self.assertEqual(run.check([original], mode="--write", path=path), 0)
             self.assertEqual(run.check([original], path=path), 0)
             self.assertEqual(run.check([other], path=path), 1)
             self.assertIn("engine.second: 1 of silent_catch", output.getvalue())
             self.assertEqual(run.check([], path=path), 0)
-            self.assertIn("engine.first: remove 1 unused allowance(s)", output.getvalue())
-            self.assertEqual(run.check([], update=True, path=path), 0)
-            self.assertEqual(run.check([], path=path), 0)
+            self.assertIn("engine.first: 1 unused allowance(s)", output.getvalue())
+            # --write only adds, so that pull requests don't conflict over lines that they drop.
+            self.assertEqual(run.check([other], mode="--write", path=path), 0)
+            self.assertEqual(path.read_text(), "engine.first silent_catch 1\nengine.second silent_catch 1\n")
+            self.assertEqual(run.check([original, other, other], path=path), 1)
+            self.assertEqual(run.check([other], mode="--tidy", path=path), 0)
+            self.assertEqual(path.read_text(), "engine.second silent_catch 1\n")
+            self.assertEqual(run.check([original], path=path), 1)
 
 
 if __name__ == "__main__":

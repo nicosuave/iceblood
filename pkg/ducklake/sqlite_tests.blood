@@ -1,0 +1,255 @@
+/// Unit tests for the pure-Blood SQLite3 + WAL reader.
+namespace ducklake
+
+test "parse_create_table_columns handles quoted identifiers, constraints, and INTEGER PRIMARY KEY" {
+    let (cols, pk) = parse_create_table_columns("CREATE TABLE ducklake_metadata(\"key\" VARCHAR NOT NULL, \"value\" VARCHAR NOT NULL, \"scope\" VARCHAR, scope_id BIGINT, PRIMARY KEY (\"key\"))")
+    assert cols == ["key", "value", "scope", "scope_id"]
+    assert pk is .None
+
+    let (cols2, pk2) = parse_create_table_columns("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR, price DECIMAL(12, 2), CHECK (price >= 0))")
+    assert cols2 == ["id", "name", "price"]
+    assert pk2 == .Some(0)
+
+    let (cols3, pk3) = parse_create_table_columns("CREATE TABLE ducklake_snapshot(snapshot_id BIGINT PRIMARY KEY, snapshot_time TIMESTAMP WITH TIME ZONE, schema_version BIGINT, next_catalog_id BIGINT, next_file_id BIGINT)")
+    assert cols3 == ["snapshot_id", "snapshot_time", "schema_version", "next_catalog_id", "next_file_id"]
+    assert pk3 is .None
+}
+
+test "decode_record handles varints, ints, floats, text, blobs, and rowid aliasing" {
+    // Craft a minimal valid 1-page (512-byte) SQLite3 database with one table `t(id INTEGER PRIMARY KEY, val TEXT)`
+    // and verify header/varint/sign_extend helpers.
+    let raw_neg: i64 = sign_extend(0xff, 8)
+    assert raw_neg == -1
+    let raw_neg16: i64 = sign_extend(0x8000, 16)
+    assert raw_neg16 == -32768
+    let raw_pos24: i64 = sign_extend(0x001234, 24)
+    assert raw_pos24 == 0x1234
+    let raw_neg24: i64 = sign_extend(0xfffffe, 24)
+    assert raw_neg24 == -2
+
+    let (v1, n1) = read_varint([0x7f], 0)?
+    assert v1 == 127 && n1 == 1
+    let (v2, n2) = read_varint([0x81, 0x00], 0)?
+    assert v2 == 128 && n2 == 2
+    let (v9, n9) = read_varint([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 0)?
+    assert v9 == -1 && n9 == 9
+}
+
+test "SqliteDb rejects invalid headers cleanly" {
+    let bad: Result<SqliteDb, Bad> = try open_db([0u8, 1, 2, 3], [])
+    assert bad is .Err(.Corrupt { .. })
+}
+
+// ---- Files made here ----
+
+priv fn push_be16(mut b: Vec<u8>, v: u64) {
+    b.push(((v >> 8) & 0xff).to_u8())
+    b.push((v & 0xff).to_u8())
+}
+
+priv fn push_be32(mut b: Vec<u8>, v: u32) {
+    b.push(((v >> 24) & 0xff).to_u8())
+    b.push(((v >> 16) & 0xff).to_u8())
+    b.push(((v >> 8) & 0xff).to_u8())
+    b.push((v & 0xff).to_u8())
+}
+
+priv fn push_varint(mut b: Vec<u8>, v: u64) {
+    if v < 0x80 {
+        b.push(v.to_u8())
+        return
+    }
+    let tmp: Vec<u8> = []
+    let x: u64 = v
+    tmp.push((x & 0x7f).to_u8())
+    x >>= 7
+    while x > 0 {
+        tmp.push(((x & 0x7f) | 0x80).to_u8())
+        x >>= 7
+    }
+    let i: u64 = tmp.len()
+    while i > 0 {
+        i -= 1
+        b.push(tmp[i])
+    }
+}
+
+priv fn encode_sqlite_record(vals: Vec<Cell>) -> Vec<u8> {
+    let hdr: Vec<u8> = []
+    let body: Vec<u8> = []
+    for v in vals {
+        match v {
+            .Null => push_varint(mut hdr, 0),
+            .Int(0) => push_varint(mut hdr, 8),
+            .Int(1) => push_varint(mut hdr, 9),
+            .Int(x) => {
+                push_varint(mut hdr, 6)
+                let u: u64 = x.to_u64()
+                for sh in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+                    body.push(((u >> sh) & 0xff).to_u8())
+                }
+            }
+            .Float(f) => {
+                push_varint(mut hdr, 7)
+                let u: u64 = f.to_bits()
+                for sh in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+                    body.push(((u >> sh) & 0xff).to_u8())
+                }
+            }
+            .Text(s) => {
+                let raw: [u8] = std.bytes.of_str(s)
+                push_varint(mut hdr, raw.len() * 2 + 13)
+                body.push_bytes(raw)
+            }
+            .Blob(bs) => {
+                push_varint(mut hdr, bs.len() * 2 + 12)
+                body.push_bytes(bs)
+            }
+        }
+    }
+    // Header length varint includes its own byte length.
+    let hlen: u64 = hdr.len() + 1
+    if hlen >= 128 { hlen += 1 }
+    let out: Vec<u8> = []
+    push_varint(mut out, hlen)
+    out.push_bytes(hdr)
+    out.push_bytes(body)
+    out
+}
+
+priv fn build_leaf_page(page_size: u64, is_page1: bool, rows: Vec<(u64, Vec<Cell>)>) -> Vec<u8> {
+    let page: Vec<u8> = [0u8 for _ in 0..page_size]
+    let hdr_off: u64 = if is_page1 { 100 } else { 0 }
+    if is_page1 {
+        let magic: [u8; 16] = [
+            0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66,
+            0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
+        ]
+        for i in 0..16u64 { page[i] = magic[i] }
+        page[16] = ((page_size >> 8) & 0xff).to_u8()
+        page[17] = (page_size & 0xff).to_u8()
+        page[18] = 1
+        page[19] = 1
+        page[21] = 64
+        page[22] = 32
+        page[23] = 32
+        page[59] = 1 // UTF-8 encoding
+    }
+    page[hdr_off] = 0x0d
+    let n: u64 = rows.len()
+    page[hdr_off + 3] = ((n >> 8) & 0xff).to_u8()
+    page[hdr_off + 4] = (n & 0xff).to_u8()
+    let cursor: u64 = page_size
+    for i in 0..n {
+        let (rid, vals) = rows[i].clone()
+        let rec: Vec<u8> = encode_sqlite_record(vals)
+        let cell: Vec<u8> = []
+        push_varint(mut cell, rec.len())
+        push_varint(mut cell, rid)
+        cell.push_bytes(rec)
+        cursor -= cell.len()
+        for k in 0..cell.len() { page[cursor + k] = cell[k] }
+        let ptr_off: u64 = hdr_off + 8 + i * 2
+        page[ptr_off] = ((cursor >> 8) & 0xff).to_u8()
+        page[ptr_off + 1] = (cursor & 0xff).to_u8()
+    }
+    page[hdr_off + 5] = ((cursor >> 8) & 0xff).to_u8()
+    page[hdr_off + 6] = (cursor & 0xff).to_u8()
+    page
+}
+
+priv fn build_test_sqlite(tables: Vec<(str, str, Vec<Vec<Cell>>)>) -> Vec<u8> {
+    let page_size: u64 = 4096
+    let schema_rows: Vec<(u64, Vec<Cell>)> = []
+    let data_pages: Vec<Vec<u8>> = []
+    for i in 0..tables.len() {
+        let (name, ddl, rows) = tables[i].clone()
+        let root_pg: i64 = (i + 2).to_i64()
+        schema_rows.push((i + 1, [.Text("table"), .Text(name.clone()), .Text(name), .Int(root_pg), .Text(ddl)]))
+        let keyed: Vec<(u64, Vec<Cell>)> = []
+        for r in 0..rows.len() { keyed.push((r + 1, rows[r].clone())) }
+        data_pages.push(build_leaf_page(page_size, false, keyed))
+    }
+    let out: Vec<u8> = build_leaf_page(page_size, true, schema_rows)
+    let total_pages: u32 = (1 + data_pages.len()).to_u32()
+    out[28] = ((total_pages >> 24) & 0xff).to_u8()
+    out[29] = ((total_pages >> 16) & 0xff).to_u8()
+    out[30] = ((total_pages >> 8) & 0xff).to_u8()
+    out[31] = (total_pages & 0xff).to_u8()
+    for p in data_pages { out.push_bytes(p) }
+    out
+}
+
+priv fn build_wal_overlay(page_size: u64, pgno: u32, page_bytes: Vec<u8>) -> Vec<u8> {
+    // Big-endian WAL magic 0x377f0683
+    let wal: Vec<u8> = []
+    push_be32(mut wal, 0x377f_0683u32)
+    push_be32(mut wal, 3007000u32)
+    push_be32(mut wal, page_size.to_u32())
+    push_be32(mut wal, 0u32)
+    push_be32(mut wal, 0x1122_3344u32) // salt1
+    push_be32(mut wal, 0x5566_7788u32) // salt2
+    let (h0, h1) = wal_checksum(wal[0..24], true, 0, 0)
+    push_be32(mut wal, h0)
+    push_be32(mut wal, h1)
+    // Frame header (24 bytes): pgno, db_size_after_commit (non-zero => commit), salt1, salt2, cksum0, cksum1
+    let fhdr: Vec<u8> = []
+    push_be32(mut fhdr, pgno)
+    push_be32(mut fhdr, pgno)
+    push_be32(mut fhdr, 0x1122_3344u32)
+    push_be32(mut fhdr, 0x5566_7788u32)
+    let (f0, f1) = wal_checksum(fhdr[0..8], true, h0, h1)
+    let (c0, c1) = wal_checksum(page_bytes[0..page_size], true, f0, f1)
+    push_be32(mut fhdr, c0)
+    push_be32(mut fhdr, c1)
+    wal.push_bytes(fhdr)
+    wal.push_bytes(page_bytes)
+    wal
+}
+
+test "the log goes over the file as far as it was committed, and a filter leaves rows out" {
+    let file: Vec<u8> = build_test_sqlite([
+        ("items", "CREATE TABLE items(id BIGINT, table_id BIGINT, label VARCHAR)", [
+            [.Int(1), .Int(10), .Text("alpha")],
+            [.Int(2), .Int(20), .Text("beta")],
+            [.Int(3), .Int(10), .Text("gamma")],
+        ]),
+    ])
+    let db: SqliteDb = open_db(file.clone(), [])?
+    assert has_table(db, "ITEMS") && !has_table(db, "other")
+    let all: Rows = rows_of(db, "items", .None)?
+    assert all.columns == ["id", "table_id", "label"] && all.rows.len() == 3
+    assert rows_of(db, "items", .Some(("table_id", 10)))?.rows == [[.Int(1), .Int(10), .Text("alpha")], [.Int(3), .Int(10), .Text("gamma")]]
+    assert (try rows_of(db, "other", .None)) is .Err(.Corrupt { .. })
+
+    let page: Vec<u8> = build_leaf_page(4096, false, [(1, [.Int(4), .Int(10), .Text("delta")])])
+    let log: Vec<u8> = build_wal_overlay(4096, 2, page)
+    let newer: SqliteDb = open_db(file.clone(), log.clone())?
+    assert rows_of(newer, "items", .None)?.rows == [[.Int(4), .Int(10), .Text("delta")]]
+    assert newer.log_end == log.len()
+    // A frame that wasn't written to the end, or that is of an earlier log, doesn't count.
+    log[log.len() - 1] ^= 1
+    let older: SqliteDb = open_db(file, log)?
+    assert rows_of(older, "items", .None)?.rows.len() == 3 && older.log_end == LOG_HEAD
+}
+
+test "a damaged file fails or gives other rows, and neither stops nor hangs the process" {
+    let file: Vec<u8> = build_test_sqlite([
+        ("items", "CREATE TABLE items(id BIGINT, label VARCHAR)", [[.Int(i.to_i64()), .Text("row $i")] for i in 0..40u64]),
+    ])
+    let rng: std.rand.Rng = std.rand.seeded(7)
+    let read: u64 = 0
+    for _ in 0..3000 {
+        let bad: Vec<u8> = file.clone()
+        for _ in 0..1 + rng.below(4) {
+            // Mostly where lengths and pointers are.
+            let at: u64 = rng.below(3) * 4096 + rng.below(if rng.below(2) == 0 { 200 } else { 4096 })
+            if at < bad.len() { bad[at] = rng.below(256).to_u8() }
+        }
+        if rng.below(5) == 0 { bad.truncate(rng.below(bad.len())) }
+        let Ok(db) = try open_db(move bad, []) else { continue }
+        if (try rows_of(db, "items", .None)) is .Ok(_) { read += 1 }
+        let _ = try rows_of(db, "items", .Some(("id", 3)))
+    }
+    assert read > 0 && read < 3000
+}

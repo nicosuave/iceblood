@@ -79,7 +79,7 @@ try:
     order, lines = [], []
     for i in range(40):
         def one(i=i):
-            assert ask('POST', '/v1/query', b'select count(*) from range(3000000) where range % 7 = 3', **{'Iceblood-Query-Id': f'o{i}'})[0] == 200
+            assert ask('POST', '/v1/query', b'select count(*) from range(3000000) where range %% 7 = 3 and range <> %d' % i, **{'Iceblood-Query-Id': f'o{i}'})[0] == 200
             order.append(i)
         lines.append(threading.Thread(target=one, daemon=True))
         lines[-1].start()

@@ -140,7 +140,9 @@ The table model that all formats share is [pkg/tabular](../pkg/tabular/table.blo
 |---|---|
 | Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
 | Values and schemas | `tabular.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
-| Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `no_version`, `Cell`, `ScanError` |
+| Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `inline_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `no_version`, `Cell`, `ScanError` |
+
+`Entry` has two more fields for sources that know more of a file. `footer_size` is the exact size of a Parquet footer, which is then read with one request. `by_name` says that the file was made elsewhere: its columns are found by name even if it has field ids. `scan.inline_file` makes an entry of a Parquet file in memory, for rows that a format keeps in its metadata.
 
 `pkg/iceberg`, which reads Iceberg's own metadata, isn't needed for another format.
 

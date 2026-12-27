@@ -85,7 +85,7 @@ ALTER TABLE demo.events ADD COLUMN request_id UUID;
 CREATE INDEX by_request ON demo.events (request_id);
 ```
 
-iceblood has no B-tree. `CREATE INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON t (a, b)`, also with `USING art` or `btree`, makes iceblood write a filter for each of the columns. The columns must be columns of the table, not expressions. `DROP INDEX name` ends that, `duckdb_indexes()` and `SHOW INDEXES FROM t` list the indexes, and `COPY FROM DATABASE` and `EXPORT DATABASE` keep them. A column with an index can't be dropped or rewritten to another type. For other engines to write the filters too, set Iceberg's own property, which wins over an index where both are there:
+iceblood has no B-tree. `CREATE INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON t (a, b)`, also with `USING art` or `btree`, makes iceblood write a filter for each of the columns. Expressions such as `(lower(name))` are accepted and listed, but get no filter, so they make no lookup faster. `DROP INDEX name` ends that, `duckdb_indexes()` and `SHOW INDEXES FROM t` list the indexes, and `COPY FROM DATABASE` and `EXPORT DATABASE` keep them. A column with an index can't be dropped or rewritten to another type. For other engines to write the filters too, set Iceberg's own property, which wins over an index where both are there:
 
 ```sql
 ALTER TABLE demo.events SET ('write.parquet.bloom-filter-enabled.column.request_id' = 'true');

@@ -1,0 +1,318 @@
+/// Columns, statistics and partition values: how DuckLake writes them, and what they are in our table model.
+namespace ducklake
+
+/// A column row from `ducklake_column` active at the target snapshot.
+@derive(Eq, Show)
+priv struct DlColumn {
+    priv column_id: i32,
+    priv column_order: i64,
+    priv column_name: str,
+    priv column_type: str,
+    priv initial_default: Option<str> = .None,
+    priv nulls_allowed: bool = true,
+    priv parent_column: Option<i32> = .None,
+}
+
+/// Maps a DuckLake primitive type string to `(iceberg_json_type, optional_declared_duckdb_type)`.
+/// Returns `.None` for nested types (`struct`, `list`, `map`) or unknown types.
+priv fn ducklake_primitive_type(raw: str) -> Option<(str, str)> {
+    let t: str = std.text.lower(raw.trim())
+    match t {
+        "boolean" | "bool" => .Some(("boolean", "")),
+        "null" => .Some(("unknown", "")),
+        "int8" | "tinyint" => .Some(("int", "TINYINT")),
+        "int16" | "smallint" => .Some(("int", "SMALLINT")),
+        "int32" | "int" | "integer" => .Some(("int", "")),
+        "int64" | "bigint" => .Some(("long", "")),
+        "uint8" | "utinyint" => .Some(("int", "UTINYINT")),
+        "uint16" | "usmallint" => .Some(("int", "USMALLINT")),
+        "uint32" | "uinteger" => .Some(("long", "UINTEGER")),
+        "uint64" | "ubigint" => .Some(("decimal(20, 0)", "UBIGINT")),
+        // What DuckLake writes to files.
+        "int128" | "hugeint" => .Some(("double", "HUGEINT")),
+        "uint128" | "uhugeint" => .Some(("double", "UHUGEINT")),
+        "float32" | "float" | "real" => .Some(("float", "")),
+        "float64" | "double" => .Some(("double", "")),
+        "date" => .Some(("date", "")),
+        "time" => .Some(("time", "")),
+        "time_ns" => .Some(("time", "TIME_NS")),
+        "timetz" => .Some(("time", "TIMETZ")),
+        "timestamp" | "timestamp_us" | "timestamp_s" | "timestamp_ms" => .Some(("timestamp", "")),
+        "timestamptz" | "timestamp with time zone" => .Some(("timestamptz", "")),
+        "timestamp_ns" => .Some(("timestamp_ns", "")),
+        "timestamptz_ns" => .Some(("timestamptz_ns", "")),
+        "interval" => .Some(("time", "INTERVAL")),
+        "varchar" | "string" | "text" => .Some(("string", "")),
+        "json" => .Some(("string", "JSON")),
+        "blob" | "binary" | "bytea" => .Some(("binary", "")),
+        "uuid" => .Some(("uuid", "")),
+        "variant" => .Some(("variant", "")),
+        "geometry" => .Some(("geometry", "")),
+        _ => {
+            if t.starts_with("decimal(") && t.ends_with(")") {
+                return .Some((t.clone(), ""))
+            }
+            if t.starts_with("geometry(") && t.ends_with(")") {
+                return .Some((t.clone(), ""))
+            }
+            if t.starts_with("geography") {
+                return .Some((t.clone(), ""))
+            }
+            .None
+        }
+    }
+}
+
+/// Converts active `ducklake_column` rows into Iceberg-compatible `tabular.Field`s and declared-type overrides.
+priv fn build_table_fields(cols: Vec<DlColumn>) -> (Vec<tabular.Field>, Vec<(i32, str)>) fails { Bad } {
+    let declared: Vec<(i32, str)> = []
+    let top: Vec<DlColumn> = [c.clone() for c in cols if c.parent_column is .None]
+    top.sort_by(|a: DlColumn, b: DlColumn| -> std.Ordering { a.column_order.cmp(b.column_order) })
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"fields\":[")
+    let first: bool = true
+    for c in top {
+        if !first { out.push_str(",") }
+        first = false
+        emit_field_json(c, cols, mut out, mut declared, 0)?
+    }
+    out.push_str("]}")
+    let json_bytes: [u8] = out.view_of()
+    let fields: Vec<tabular.Field> = tabular.parse_fields(std.json.Cursor.new(json_bytes)) catch {
+        std.json.Bad { at, .. } => fail corrupt("failed to parse DuckLake schema near byte $at")
+    }
+    // Types that files have and Iceberg hasn't.
+    for (id, name) in declared {
+        let .Some(own) = own_type(name) else { continue }
+        for f in mut fields {
+            if f.id == id && f.nested.len() == 0 { f.typ = own }
+            for p in mut f.nested { if p.id == id { p.typ = own } }
+        }
+    }
+    declared.retain(|d: (i32, str)| -> bool { own_type(d.1) is .None })
+    for c in cols {
+        let .Some(text) = c.initial_default else { continue }
+        let .Some(k) = fields.find_index(|f: tabular.Field| -> bool { f.id == c.column_id }) else { fail unsupported("the default of ${c.column_name}, which is inside a list or a map") }
+        fields[k].initial = default_of(c, text, fields[k].typ)?
+    }
+    (move fields, move declared)
+}
+
+priv fn own_type(name: str) -> Option<tabular.Type> {
+    match name {
+        "TIME_NS" => .Some(.TimeNs),
+        "TIMETZ" => .Some(.TimeTz),
+        "INTERVAL" => .Some(.Interval),
+        _ => .None,
+    }
+}
+
+priv fn emit_field_json(c: DlColumn, all: Vec<DlColumn>, mut out: std.bytes.Bytes, mut declared: Vec<(i32, str)>, depth: u64) fails { Bad } {
+    if depth > 32 { fail corrupt("DuckLake schema nested too deeply at column '${c.column_name}'") }
+    out.push_str("{\"id\":${c.column_id},\"name\":${std.json.encode<str>(c.column_name)},\"required\":${if c.nulls_allowed { "false" } else { "true" }},\"type\":")
+    let low: str = std.text.lower(c.column_type.trim())
+    emit_type_json(c.column_id, low, all, mut out, mut declared, depth)?
+    out.push_str("}")
+}
+
+priv fn emit_type_json(col_id: i32, low: str, all: Vec<DlColumn>, mut out: std.bytes.Bytes, mut declared: Vec<(i32, str)>, depth: u64) fails { Bad } {
+    if low == "struct" {
+        let kids: Vec<DlColumn> = children_of(all, col_id)
+        out.push_str("{\"type\":\"struct\",\"fields\":[")
+        let first: bool = true
+        for k in kids {
+            if !first { out.push_str(",") }
+            first = false
+            emit_field_json(k, all, mut out, mut declared, depth + 1)?
+        }
+        out.push_str("]}")
+        return
+    }
+    if low == "list" {
+        let kids: Vec<DlColumn> = children_of(all, col_id)
+        if kids.len() != 1 { fail corrupt("DuckLake list column $col_id has ${kids.len()} child columns") }
+        let elem: view DlColumn = kids[0]
+        let elem_low: str = std.text.lower(elem.column_type.trim())
+        out.push_str("{\"type\":\"list\",\"element-id\":${elem.column_id},\"element-required\":${if elem.nulls_allowed { "false" } else { "true" }},\"element\":")
+        emit_type_json(elem.column_id, elem_low, all, mut out, mut declared, depth + 1)?
+        out.push_str("}")
+        return
+    }
+    if low == "map" {
+        let kids: Vec<DlColumn> = children_of(all, col_id)
+        if kids.len() != 2 { fail corrupt("DuckLake map column $col_id has ${kids.len()} child columns") }
+        let key_c: view DlColumn = kids[0]
+        let val_c: view DlColumn = kids[1]
+        out.push_str("{\"type\":\"map\",\"key-id\":${key_c.column_id},\"key\":")
+        emit_type_json(key_c.column_id, std.text.lower(key_c.column_type.trim()), all, mut out, mut declared, depth + 1)?
+        out.push_str(",\"value-id\":${val_c.column_id},\"value-required\":${if val_c.nulls_allowed { "false" } else { "true" }},\"value\":")
+        emit_type_json(val_c.column_id, std.text.lower(val_c.column_type.trim()), all, mut out, mut declared, depth + 1)?
+        out.push_str("}")
+        return
+    }
+    if ducklake_primitive_type(low) is .Some((ice_typ, decl)) {
+        if decl.len() > 0 { declared.push((col_id, decl)) }
+        out.push_str(std.json.encode<str>(ice_typ))
+        return
+    }
+    fail unsupported("DuckLake column type '$low'")
+}
+
+priv fn children_of(all: Vec<DlColumn>, parent_id: i32) -> Vec<DlColumn> {
+    let kids: Vec<DlColumn> = [c.clone() for c in all if c.parent_column == .Some(parent_id)]
+    kids.sort_by(|a: DlColumn, b: DlColumn| -> std.Ordering { a.column_order.cmp(b.column_order) })
+    kids
+}
+
+/// The value that rows from before the column have, by the text that DuckLake keeps of it.
+priv fn default_of(c: DlColumn, text: str, typ: tabular.Type) -> tabular.Datum fails { Bad } {
+    if typ is .Float | .Double && std.text.lower(text.trim()) is "nan" | "-nan" { return .Raw(le_u64_bytes(std.f64.NAN.to_bits())) }
+    parse_ducklake_datum(text, typ) ?? fail unsupported("the default of column ${c.column_name}")
+}
+
+// ---- Statistics decoding ----
+
+/// Parses a DuckLake string-encoded statistic value into a `tabular.Datum`.
+priv fn parse_ducklake_datum(text: str, typ: tabular.Type) -> Option<tabular.Datum> {
+    match typ {
+        .Text | .Json => .Some(.Text(std.bytes.of_str(text))),
+        .Bool => match std.text.lower(text.trim()) {
+            "1" | "true" | "t" => .Some(.Int(1)),
+            "0" | "false" | "f" => .Some(.Int(0)),
+            _ => .None,
+        },
+        .Float | .Double => {
+            let low: str = std.text.lower(text.trim())
+            if low == "nan" || low == "-nan" || low == "+nan" { return .None }
+            let bits: u64 = match low {
+                "inf" | "+inf" | "infinity" | "+infinity" => 0x7ff0_0000_0000_0000u64,
+                "-inf" | "-infinity" => 0xfff0_0000_0000_0000u64,
+                _ => {
+                    let x: f64 = match (try std.num.parse_f64(low)) { .Ok(v) => v, .Err(_) => return .None }
+                    if x != x { return .None }
+                    (if typ == .Float { x.to_f32().to_f64() } else { x }).to_bits()
+                }
+            }
+            .Some(.Raw(le_u64_bytes(bits)))
+        }
+        // Printable characters as they are, and others like `\xFF`.
+        .Binary => .Some(.Raw(bytes_of_text(cast(text, single(typ))?))),
+        .Uuid => {
+            let hex: str = text.trim().replace("-", "")
+            if hex.len() != 32 { return .None }
+            let raw: Vec<u8> = match (try std.text.from_hex(hex)) { .Ok(v) => move v, .Err(_) => return .None }
+            .Some(.Raw(move raw))
+        }
+        .Date => {
+            let low: str = std.text.lower(text.trim())
+            if low == "infinity" { return .Some(.Int(std.i32.MAX.to_i64())) }
+            if low == "-infinity" { return .Some(.Int(0 - std.i32.MAX.to_i64())) }
+            if tabular.parse_text(text.trim(), .Date) is .Some(d) { .Some(d) } else { moment_of(text, .Date) }
+        }
+        .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => {
+            let low: str = std.text.lower(text.trim())
+            if low == "infinity" { return .Some(.Int(std.i64.MAX)) }
+            if low == "-infinity" { return .Some(.Int(0 - std.i64.MAX)) }
+            let norm: str = whole_zone(text.trim())
+            if tabular.parse_text(norm, typ) is .Some(d) { .Some(d) } else { moment_of(norm, typ) }
+        }
+        .TimeNs => .Some(.Int(exec.parse_time_nanos(text)?)),
+        .TimeTz => .Some(.Int(exec.parse_zoned(text)?)),
+        _ => tabular.parse_text(text.trim(), typ),
+    }
+}
+
+/// A date or a time as a query casts it, which knows years before the first one.
+priv fn moment_of(text: str, typ: tabular.Type) -> Option<tabular.Datum> {
+    let b: Vec<u8> = cast(text.trim(), single(typ))?
+    if b.len() == 8 { .Some(.Int(std.bytes.load_i64_le(b, 0))) } else { .None }
+}
+
+/// Encodes a DuckLake string-encoded stat bound into Iceberg/iceblood binary bound bytes.
+priv fn encode_ducklake_bound(text: str, typ: tabular.Type) -> Option<Vec<u8>> {
+    // Of bytes, DuckLake compares the texts.
+    if typ == .Binary { return .None }
+    let d: tabular.Datum = parse_ducklake_datum(text, typ)?
+    tabular.encode_value(typ, d)
+}
+
+/// Parses a DuckLake geometry `extra_stats` JSON bbox into `(lo, hi)` binary bounds for spatial pruning.
+priv fn parse_geometry_bbox(extra_json: str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(extra_json))
+    let bbox: std.json.Cursor = match (try cur.field("bbox")) { .Ok(c) => c, .Err(_) => return .None }
+    let xmin: f64 = json_f64(bbox, "xmin")?
+    let xmax: f64 = json_f64(bbox, "xmax")?
+    let ymin: f64 = json_f64(bbox, "ymin")?
+    let ymax: f64 = json_f64(bbox, "ymax")?
+    // Iceberg/iceblood geometry bounds: 16 bytes (x, y) little-endian f64.
+    let lo: Vec<u8> = le_u64_bytes(xmin.to_bits())
+    lo.push_bytes(le_u64_bytes(ymin.to_bits()))
+    let hi: Vec<u8> = le_u64_bytes(xmax.to_bits())
+    hi.push_bytes(le_u64_bytes(ymax.to_bits()))
+    .Some((move lo, move hi))
+}
+
+priv fn json_f64(obj: std.json.Cursor, key: str) -> Option<f64> {
+    let f: std.json.Cursor = match (try obj.field(key)) { .Ok(c) => c, .Err(_) => return .None }
+    let k: std.json.Kind = match (try f.kind()) { .Ok(v) => v, .Err(_) => return .None }
+    if k != .Number { return .None }
+    let raw: [u8] = match (try f.raw()) { .Ok(v) => v, .Err(_) => return .None }
+    match (try std.num.parse_f64(std.text.from_utf8_lossy(raw))) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+priv fn le_u64_bytes(x: u64) -> Vec<u8> {
+    [((x >> (i * 8).to_u32()) & 0xff).to_u8() for i in 0..8u64]
+}
+
+priv fn le_i64_bytes(x: i64) -> Vec<u8> { [((x >> (i * 8)) & 0xff).to_u8() for i in 0..8i64] }
+
+// ---- Casts ----
+
+/// `text` as a value of the type `to`, as `CAST` makes it, in the layout that pkg/scan/nested.blood describes. `.None` if it isn't one.
+priv fn cast(text: str, to: [tabular.Part]) -> Option<Vec<u8>> requires to.len() > 0 { exec.reshaped(single(.Text), to, counted(std.bytes.of_str(text))) }
+
+priv fn single(typ: tabular.Type) -> Vec<tabular.Part> { [tabular.Part { form: .Value, typ: typ }] }
+
+/// Bytes as the layout has them: after their number.
+priv fn counted(b: [u8]) -> Vec<u8> {
+    let n: u64 = b.len()
+    let out: Vec<u8> = [((n >> (i * 8).to_u32()) & 0xff).to_u8() for i in 0..4u64]
+    out.push_bytes(b)
+    out
+}
+
+/// The bytes that [[counted]] was given.
+priv fn bytes_of_text(b: Vec<u8>) -> Vec<u8> { b[std.num.min(4, b.len())..b.len()].to_vec() }
+
+// ---- Partitions ----
+
+/// What a transform is for pruning, of a column that DuckLake says is of type `raw`.
+priv fn transform_of(name: str, raw: str) -> tabular.Transform {
+    let t: str = std.text.lower(name.trim())
+    let typ: str = std.text.lower(raw.trim())
+    match t {
+        // The parts of a time in UTC depend on the zone of the session that wrote it. Months, days and hours are those of the calendar,
+        // which repeat.
+        "identity" => .Identity
+        "year" => if typ is "timestamptz" | "timestamptz_ns" | "timestamp with time zone" { .Unknown } else { .Year }
+        _ => {
+            if !(typ is "int32" | "int64" | "varchar") || !t.starts_with("bucket(") || !t.ends_with(")") { return .Unknown }
+            let n: Option<u64> = try std.num.parse_u64(t[7..t.len() - 1].trim())
+            if n is .Some(k) && k <= std.i32.MAX.to_u64() && tabular.TransformSize.check(k.to_u32()) is .Some(size) { .Bucket { n: size } } else { .Unknown }
+        }
+    }
+}
+
+/// A partition value as `by` has it, or `.Unsaid` where rows of the partition may have several.
+priv fn partition_value(text: Option<str>, by: tabular.Transform, typ: tabular.Type) -> tabular.Datum {
+    // Zeros of both signs share a partition.
+    if by == .Identity { return if typ is .Float | .Double { .Unsaid } else if text is .Some(s) { parse_ducklake_datum(s, typ) ?? .Unsaid } else { .Null } }
+    // Dates without an end have no year.
+    let .Some(s) = text else { return .Unsaid }
+    let n: Option<i64> = try std.text.parse_i64(s.trim())
+    match (by, n) {
+        (.Year, .Some(y)) => if y > -1_000_000 && y < 1_000_000 { .Int(y - 1970) } else { .Unsaid }
+        (.Bucket { .. }, .Some(b)) => .Int(b)
+        _ => .Unsaid
+    }
+}

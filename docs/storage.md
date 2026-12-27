@@ -238,7 +238,7 @@ iceblood tables
 
 ## Other table formats
 
-`ATTACH` also takes tables in formats that a [table source](table-sources.md) reads, without a catalog service. `TYPE` is the format's name in its table function: `TYPE listing` for `read_listing`, the only one built in so far. The path is one table, or a directory of tables, local or in any [object store](#object-stores):
+`ATTACH` also takes tables in formats that a [table source](table-sources.md) reads, without an Iceberg REST catalog service. `TYPE` is the format's name in its table function: `TYPE listing` for `read_listing` and `TYPE ducklake` for `read_ducklake`. For `listing`, the path is one table or a directory of tables, local or in any [object store](#object-stores):
 
 ```sql
 ATTACH 's3://bucket/orders.json' AS orders (TYPE listing);
@@ -263,6 +263,28 @@ SELECT * FROM lake.items;             -- s3://bucket/tables/items.json
 | Others | Passed to the format, which refuses those it doesn't know |
 
 Storage credentials come from the environment or the [storage secret](#storage-secrets) whose `SCOPE` matches the path; `SECRET` isn't accepted.
+
+### DuckLake
+
+[DuckLake](https://ducklake.select) 1.0 and 1.1 catalogs in SQLite or PostgreSQL can be read, not written:
+
+```sql
+ATTACH 'ducklake:sqlite:/data/catalog.sqlite' AS lake;
+ATTACH 's3://bucket/catalog.sqlite' AS shared (TYPE ducklake, DATA_PATH 's3://bucket/data/');
+ATTACH 'ducklake:postgres:host=db.example.com dbname=lake user=reader sslmode=verify-full' AS pg;
+
+SELECT * FROM lake.sales.orders AT (VERSION => 5);
+SELECT * FROM read_ducklake('/data/catalog.sqlite', table => 'sales.orders', timestamp => '2025-06-01 00:00:00+00');
+```
+
+- **Consistency**: A statement reads its tables from one state of the catalog: one transaction in PostgreSQL, one copy of the file and its write-ahead log in SQLite. DuckDB can write to the catalog meanwhile. No lock is taken.
+- **Rows**: Data files, rows and deletes that are inlined in the catalog, delete files, deletion vectors, files merged from several snapshots, and files that were added with `ducklake_add_data_files`.
+- **Pruning**: By column statistics, and by partitions of `identity`, `bucket`, and `year`. `month`, `day`, and `hour` repeat every year, so files are only skipped by their statistics.
+- **Options**: `DATA_PATH` in place of the catalog's own, `META_SCHEMA` for the PostgreSQL schema that holds the catalog, and `VERSION` or `TIMESTAMP` for the snapshot of every table.
+- **Data files**: Those of a local catalog can be anywhere. A catalog that comes from an object store can only name local files if `DATA_PATH` is local.
+- **PostgreSQL**: A connection string or a `postgres://` URL with [libpq's names](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS). `PGPASSWORD` and the other variables fill in what it leaves out. TLS is 1.3 only. `sslmode` is `prefer` unless set, as in libpq, which checks no certificate: use `verify-full` outside of a trusted network, with `sslrootcert` for a private authority. Messages and `duckdb_databases()` never show the password.
+- **Values that DuckLake rounds**: `HUGEINT` and `UHUGEINT` columns are doubles in DuckLake's files, `TIMETZ` is in UTC, and `INTERVAL` in milliseconds. A value that is still in the catalog and would change on the way to a file is refused, until `ducklake_flush_inlined_data` has moved it.
+- **Not supported**: Views, encrypted files, catalogs in DuckDB or MySQL, branches, and tags.
 
 ## Table name resolution and `--folder` mode
 

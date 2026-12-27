@@ -1,0 +1,267 @@
+/// End-to-end engine tests for the DuckLake table source (`ATTACH TYPE ducklake`, `ATTACH 'ducklake:...'`, `read_ducklake`).
+namespace engine
+
+priv enum DlVal {
+    Null
+    Int(i64)
+    Text(str)
+}
+
+priv fn dl_push_varint(mut b: Vec<u8>, v: u64) {
+    if v < 0x80 {
+        b.push(v.to_u8())
+        return
+    }
+    let tmp: Vec<u8> = []
+    let x: u64 = v
+    tmp.push((x & 0x7f).to_u8())
+    x >>= 7
+    while x > 0 {
+        tmp.push(((x & 0x7f) | 0x80).to_u8())
+        x >>= 7
+    }
+    let i: u64 = tmp.len()
+    while i > 0 {
+        i -= 1
+        b.push(tmp[i])
+    }
+}
+
+priv fn dl_encode_rec(vals: Vec<DlVal>) -> Vec<u8> {
+    let hdr: Vec<u8> = []
+    let body: Vec<u8> = []
+    for v in vals {
+        match v {
+            .Null => dl_push_varint(mut hdr, 0),
+            .Int(0) => dl_push_varint(mut hdr, 8),
+            .Int(1) => dl_push_varint(mut hdr, 9),
+            .Int(x) => {
+                dl_push_varint(mut hdr, 6)
+                let u: u64 = x.to_u64()
+                for sh in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+                    body.push(((u >> sh) & 0xff).to_u8())
+                }
+            }
+            .Text(s) => {
+                let raw: [u8] = std.bytes.of_str(s)
+                dl_push_varint(mut hdr, raw.len() * 2 + 13)
+                body.push_bytes(raw)
+            }
+        }
+    }
+    let hlen: u64 = hdr.len() + 1
+    if hlen >= 128 { hlen += 1 }
+    let out: Vec<u8> = []
+    dl_push_varint(mut out, hlen)
+    out.push_bytes(hdr)
+    out.push_bytes(body)
+    out
+}
+
+priv fn dl_leaf_page(page_size: u64, is_page1: bool, rows: Vec<(u64, Vec<DlVal>)>) -> Vec<u8> {
+    let page: Vec<u8> = [0u8 for _ in 0..page_size]
+    let hdr_off: u64 = if is_page1 { 100 } else { 0 }
+    if is_page1 {
+        let magic: [u8; 16] = [
+            0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66,
+            0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
+        ]
+        for i in 0..16u64 { page[i] = magic[i] }
+        page[16] = ((page_size >> 8) & 0xff).to_u8()
+        page[17] = (page_size & 0xff).to_u8()
+        page[18] = 1
+        page[19] = 1
+        page[21] = 64
+        page[22] = 32
+        page[23] = 32
+        page[59] = 1
+    }
+    page[hdr_off] = 0x0d
+    let n: u64 = rows.len()
+    page[hdr_off + 3] = ((n >> 8) & 0xff).to_u8()
+    page[hdr_off + 4] = (n & 0xff).to_u8()
+    let cursor: u64 = page_size
+    for i in 0..n {
+        let (rid, vals) = rows[i].clone()
+        let rec: Vec<u8> = dl_encode_rec(vals)
+        let cell: Vec<u8> = []
+        dl_push_varint(mut cell, rec.len())
+        dl_push_varint(mut cell, rid)
+        cell.push_bytes(rec)
+        cursor -= cell.len()
+        for k in 0..cell.len() { page[cursor + k] = cell[k] }
+        let ptr_off: u64 = hdr_off + 8 + i * 2
+        page[ptr_off] = ((cursor >> 8) & 0xff).to_u8()
+        page[ptr_off + 1] = (cursor & 0xff).to_u8()
+    }
+    page[hdr_off + 5] = ((cursor >> 8) & 0xff).to_u8()
+    page[hdr_off + 6] = (cursor & 0xff).to_u8()
+    page
+}
+
+priv fn dl_write_sqlite(path: str, tables: Vec<(str, str, Vec<Vec<DlVal>>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let page_size: u64 = 4096
+    let schema_rows: Vec<(u64, Vec<DlVal>)> = []
+    let data_pages: Vec<Vec<u8>> = []
+    for i in 0..tables.len() {
+        let (name, ddl, rows) = tables[i].clone()
+        let root_pg: i64 = (i + 2).to_i64()
+        schema_rows.push((i + 1, [.Text("table"), .Text(name.clone()), .Text(name), .Int(root_pg), .Text(ddl.replace(" BIGINT", "").replace(" VARCHAR", ""))]))
+        let keyed: Vec<(u64, Vec<DlVal>)> = []
+        for r in 0..rows.len() { keyed.push((r + 1, rows[r].clone())) }
+        data_pages.push(dl_leaf_page(page_size, false, keyed))
+    }
+    let out: Vec<u8> = dl_leaf_page(page_size, true, schema_rows)
+    let total_pages: u32 = (1 + data_pages.len()).to_u32()
+    out[28] = ((total_pages >> 24) & 0xff).to_u8()
+    out[29] = ((total_pages >> 16) & 0xff).to_u8()
+    out[30] = ((total_pages >> 8) & 0xff).to_u8()
+    out[31] = (total_pages & 0xff).to_u8()
+    for p in data_pages { out.push_bytes(p) }
+    std.sys.Fs.write(path, out)?
+}
+
+/// Builds a self-contained SQLite DuckLake 1.1 catalog in `d` with:
+/// - Schemas `main` and `sales`
+/// - Table `sales.orders` partitioned by `region`:
+///   - `a.parquet` (`region='eu'`, ids 0..9, 10 rows, active from snapshot 1, with bare Puffin DV deleting rows 0 and 9 at snapshot 2)
+///   - `b.parquet` (`region='us'`, ids 100..109, 10 rows, active from snapshot 1, with inlined delete on row 5 at snapshot 2)
+///   - `gone.parquet` (`region='ap'`, ids 1000..1009, missing on disk to verify stats/partition pruning never opens it!)
+///   - Inlined data table with 2 rows (ids 500, 501; active at snapshot 2)
+///   - Evolved column `note` added at snapshot 2 with `initial_default = 'legacy'`
+///   - Name mapping alias mapping `old_id` -> field 1 (`id`)
+priv fn ducklake_fixture(d: str) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError, std.sys.IoError } {
+    let tbl_dir: str = "$d/data/sales/orders"
+    std.sys.Fs.make_dir_all(tbl_dir)?
+    let _ = told_in(d, "copy (select i::bigint as \"old_id\", 'eu' as region, (i * 10)::bigint as amt from range(10) t(i)) to '$tbl_dir/a.parquet'")?
+    let _ = told_in(d, "copy (select (100 + i)::bigint as \"old_id\", 'us' as region, ((100 + i) * 10)::bigint as amt from range(10) t(i)) to '$tbl_dir/b.parquet'")?
+    let sz_a: i64 = std.sys.Fs.read("$tbl_dir/a.parquet")?.len().to_i64()
+    let sz_b: i64 = std.sys.Fs.read("$tbl_dir/b.parquet")?.len().to_i64()
+    // Bare Puffin deletion vector deleting positions 0 and 9 from a.parquet
+    let dv: Vec<u8> = tabular.write_deletion_vector([0, 9])
+    std.sys.Fs.write("$tbl_dir/a_del.puffin", dv)?
+    let sz_dv: i64 = dv.len().to_i64()
+
+    let cat: str = "$d/catalog.sqlite"
+    dl_write_sqlite(cat, [
+        ("ducklake_metadata", "CREATE TABLE ducklake_metadata(key VARCHAR, value VARCHAR, scope VARCHAR, scope_id BIGINT)", [
+            [.Text("version"), .Text("1.1"), .Null, .Null],
+            [.Text("data_path"), .Text("$d/data/"), .Null, .Null],
+        ]),
+        ("ducklake_snapshot", "CREATE TABLE ducklake_snapshot(snapshot_id BIGINT, snapshot_time VARCHAR, schema_version BIGINT, next_catalog_id BIGINT, next_file_id BIGINT)", [
+            [.Int(1), .Text("2025-01-01 00:00:00+00"), .Int(1), .Int(10), .Int(10)],
+            [.Int(2), .Text("2025-06-01 00:00:00+00"), .Int(2), .Int(20), .Int(20)],
+            [.Int(3), .Text("2025-09-01 00:00:00+00"), .Int(2), .Int(25), .Int(25)],
+        ]),
+        ("ducklake_schema", "CREATE TABLE ducklake_schema(schema_id BIGINT, schema_uuid VARCHAR, begin_snapshot BIGINT, end_snapshot BIGINT, schema_name VARCHAR, path VARCHAR, path_is_relative BIGINT, parent_schema_id BIGINT)", [
+            [.Int(1), .Text("s-main"), .Int(1), .Null, .Text("main"), .Text("main/"), .Int(1), .Null],
+            [.Int(2), .Text("s-sales"), .Int(1), .Null, .Text("sales"), .Text("sales/"), .Int(1), .Null],
+            [.Int(3), .Text("s-odd"), .Int(1), .Null, .Text("a/b"), .Text("s-odd/"), .Int(1), .Null],
+        ]),
+        ("ducklake_table", "CREATE TABLE ducklake_table(table_id BIGINT, table_uuid VARCHAR, begin_snapshot BIGINT, end_snapshot BIGINT, schema_id BIGINT, table_name VARCHAR, path VARCHAR, path_is_relative BIGINT)", [
+            [.Int(1), .Text("t-orders"), .Int(1), .Null, .Int(2), .Text("orders"), .Text("orders/"), .Int(1)],
+            [.Int(2), .Text("t-enc"), .Int(1), .Null, .Int(1), .Text("secret_tbl"), .Text("secret/"), .Int(1)],
+        ]),
+        ("ducklake_column", "CREATE TABLE ducklake_column(column_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, table_id BIGINT, column_order BIGINT, column_name VARCHAR, column_type VARCHAR, initial_default VARCHAR, default_value VARCHAR, nulls_allowed BIGINT, parent_column BIGINT)", [
+            [.Int(1), .Int(1), .Null, .Int(1), .Int(1), .Text("id"), .Text("int64"), .Null, .Null, .Int(0), .Null],
+            [.Int(2), .Int(1), .Null, .Int(1), .Int(2), .Text("region"), .Text("varchar"), .Null, .Null, .Int(1), .Null],
+            [.Int(3), .Int(1), .Null, .Int(1), .Int(3), .Text("amt"), .Text("int64"), .Null, .Null, .Int(1), .Null],
+            [.Int(4), .Int(2), .Null, .Int(1), .Int(4), .Text("note"), .Text("varchar"), .Text("legacy"), .Text("legacy"), .Int(1), .Null],
+            [.Int(5), .Int(2), .Null, .Int(1), .Int(5), .Text("big"), .Text("int128"), .Text("7"), .Text("7"), .Int(1), .Null],
+            [.Int(1), .Int(1), .Null, .Int(2), .Int(1), .Text("id"), .Text("int64"), .Null, .Null, .Int(0), .Null],
+        ]),
+        ("ducklake_schema_versions", "CREATE TABLE ducklake_schema_versions(begin_snapshot BIGINT, schema_version BIGINT, table_id BIGINT)", [
+            [.Int(1), .Int(1), .Int(1)],
+            [.Int(2), .Int(2), .Int(1)],
+        ]),
+        ("ducklake_tag", "CREATE TABLE ducklake_tag(object_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, key VARCHAR, value VARCHAR)", []),
+        ("ducklake_view", "CREATE TABLE ducklake_view(view_id BIGINT, view_uuid VARCHAR, begin_snapshot BIGINT, end_snapshot BIGINT, schema_id BIGINT, view_name VARCHAR)", []),
+        ("ducklake_column_mapping", "CREATE TABLE ducklake_column_mapping(mapping_id BIGINT, table_id BIGINT, type VARCHAR)", [
+            [.Int(1), .Int(1), .Text("map_by_name")],
+        ]),
+        ("ducklake_name_mapping", "CREATE TABLE ducklake_name_mapping(mapping_id BIGINT, column_id BIGINT, source_name VARCHAR, target_field_id BIGINT, parent_column BIGINT, is_partition BIGINT)", [
+            [.Int(1), .Int(1), .Text("old_id"), .Int(1), .Null, .Int(0)],
+        ]),
+        ("ducklake_partition_column", "CREATE TABLE ducklake_partition_column(partition_id BIGINT, table_id BIGINT, partition_key_index BIGINT, column_id BIGINT, transform VARCHAR)", [
+            [.Int(1), .Int(1), .Int(0), .Int(2), .Text("identity")],
+        ]),
+        ("ducklake_data_file", "CREATE TABLE ducklake_data_file(data_file_id BIGINT, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, file_order BIGINT, path VARCHAR, path_is_relative BIGINT, file_format VARCHAR, record_count BIGINT, file_size_bytes BIGINT, footer_size BIGINT, row_id_start BIGINT, partition_id BIGINT, encryption_key VARCHAR, mapping_id BIGINT, partial_max BIGINT, row_group_count BIGINT)", [
+            [.Int(1), .Int(1), .Int(1), .Null, .Int(1), .Text("a.parquet"), .Int(1), .Text("parquet"), .Int(10), .Int(sz_a), .Int(0), .Int(0), .Int(1), .Null, .Int(1), .Null, .Int(1)],
+            [.Int(2), .Int(1), .Int(1), .Null, .Int(2), .Text("b.parquet"), .Int(1), .Text("parquet"), .Int(10), .Int(sz_b), .Int(0), .Int(10), .Int(1), .Null, .Int(1), .Null, .Int(1)],
+            [.Int(3), .Int(1), .Int(3), .Null, .Int(3), .Text("gone.parquet"), .Int(1), .Text("parquet"), .Int(10), .Int(1024), .Int(0), .Int(20), .Int(1), .Null, .Int(1), .Null, .Int(1)],
+            [.Int(4), .Int(2), .Int(1), .Null, .Int(1), .Text("enc.parquet"), .Int(1), .Text("parquet"), .Int(1), .Int(128), .Int(0), .Int(0), .Null, .Text("deadbeef"), .Null, .Null, .Int(1)],
+        ]),
+        ("ducklake_delete_file", "CREATE TABLE ducklake_delete_file(delete_file_id BIGINT, table_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, data_file_id BIGINT, path VARCHAR, path_is_relative BIGINT, format VARCHAR, delete_count BIGINT, file_size_bytes BIGINT, footer_size BIGINT, encryption_key VARCHAR, partial_max BIGINT)", [
+            [.Int(1), .Int(1), .Int(2), .Null, .Int(1), .Text("a_del.puffin"), .Int(1), .Text("puffin"), .Int(2), .Int(sz_dv), .Int(0), .Null, .Null],
+        ]),
+        ("ducklake_file_partition_value", "CREATE TABLE ducklake_file_partition_value(data_file_id BIGINT, table_id BIGINT, partition_key_index BIGINT, partition_value VARCHAR)", [
+            [.Int(1), .Int(1), .Int(0), .Text("eu")],
+            [.Int(2), .Int(1), .Int(0), .Text("us")],
+            [.Int(3), .Int(1), .Int(0), .Text("ap")],
+        ]),
+        ("ducklake_file_column_stats", "CREATE TABLE ducklake_file_column_stats(data_file_id BIGINT, table_id BIGINT, column_id BIGINT, column_size_bytes BIGINT, value_count BIGINT, null_count BIGINT, min_value VARCHAR, max_value VARCHAR, contains_nan BIGINT, extra_stats VARCHAR, min_is_exact BIGINT, max_is_exact BIGINT)", [
+            [.Int(1), .Int(1), .Int(1), .Int(80), .Int(10), .Int(0), .Text("0"), .Text("9"), .Int(0), .Null, .Int(1), .Int(1)],
+            [.Int(2), .Int(1), .Int(1), .Int(80), .Int(10), .Int(0), .Text("100"), .Text("109"), .Int(0), .Null, .Int(1), .Int(1)],
+            [.Int(3), .Int(1), .Int(1), .Int(80), .Int(10), .Int(0), .Text("1000"), .Text("1009"), .Int(0), .Null, .Int(1), .Int(1)],
+        ]),
+        ("ducklake_inlined_delete_1", "CREATE TABLE ducklake_inlined_delete_1(file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT)", [
+            [.Int(2), .Int(5), .Int(2)],
+        ]),
+        ("ducklake_inlined_data_tables", "CREATE TABLE ducklake_inlined_data_tables(table_id BIGINT, table_name VARCHAR, schema_version BIGINT)", [
+            [.Int(1), .Text("ducklake_inlined_data_1_2"), .Int(2)],
+        ]),
+        ("ducklake_inlined_data_1_2", "CREATE TABLE ducklake_inlined_data_1_2(_ducklake_row_id BIGINT, _ducklake_begin_snapshot BIGINT, _ducklake_end_snapshot BIGINT, id BIGINT, region VARCHAR, amt BIGINT, note VARCHAR, big VARCHAR)", [
+            [.Int(30), .Int(2), .Null, .Int(500), .Text("eu"), .Int(5000), .Text("inlined"), .Text("12")],
+            [.Int(31), .Int(2), .Null, .Int(501), .Text("us"), .Int(5010), .Text("inlined"), .Text("12")],
+        ]),
+    ])?
+    cat
+}
+
+test "DuckLake catalog ATTACH, read_ducklake, pruning, deletes, inlined data, defaults, and time travel" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let cat: str = ducklake_fixture(d)?
+        let a_type: str = "attach '$cat' as lake (type ducklake)"
+        let a_uri: str = "attach 'ducklake:sqlite:$cat' as lake"
+
+        // Catalog browsing via both ATTACH syntaxes + INSTALL/LOAD no-op.
+        assert said_in("install ducklake; load ducklake; $a_uri; show schemas from lake")? == ["lake|a/b|false", "lake|main|true", "lake|sales|false"]
+        assert said_in("$a_type; show tables from lake.\"a/b\"")? == []
+        assert said_in("$a_type; show tables from lake.sales")? == ["orders"]
+
+        // Every shortcut ON (0) and OFF (MAX) on snapshots 1 and 2 (all files present on disk):
+        // answers must match identically with and without metadata shortcuts.
+        for off in [0u64, std.u64.MAX] {
+            // Snapshot 1: a.parquet (10 rows, ids 0..9) + b.parquet (10 rows, ids 100..109); no deletes, no inlined rows.
+            assert said_in("$a_type; select count(*), min(id), max(id) from lake.sales.orders at (version => 1)", false, off)? == ["20|0|109"]
+            // Timestamp time travel resolves to snapshot 1 (2025-01-01 <= 2025-03-01 < 2025-06-01).
+            assert said_in("$a_type; select count(*) from lake.sales.orders at (timestamp => '2025-03-01 00:00:00+00')", false, off)? == ["20"]
+            // Snapshot 2:
+            // a.parquet: 10 - 2 (Puffin DV: 0, 9) = 8 rows (ids 1..8)
+            // b.parquet: 10 - 1 (inlined delete: pos 5 => id 105) = 9 rows
+            // inlined: 2 rows (ids 500, 501 with note='inlined')
+            assert said_in("$a_type; select count(*), count(*) filter (where note = 'legacy'), count(*) filter (where note = 'inlined') from lake.sales.orders at (version => 2)", false, off)? == ["19|17|2"]
+            assert said_in("$a_type; select count(*), min(id), max(id) from lake.sales.orders at (version => 2) where region = 'eu'", false, off)? == ["9|1|500"]
+            assert said_in("$a_type; select count(*), sum(id) from lake.sales.orders at (version => 2) where region = 'us'", false, off)? == ["10|1441"]
+            // Files have doubles for these.
+            assert said_in("$a_type; select sum(big), typeof(any_value(big)), count(*) filter (where big > 7) from lake.sales.orders at (version => 2)", false, off)? == ["143|HUGEINT|2"]
+            // read_ducklake table function syntax.
+            assert said_in("select count(*) from read_ducklake('$cat', table => 'sales.orders', version => '1')", false, off)? == ["20"]
+        }
+
+        // Snapshot 3 adds missing `gone.parquet` (region='ap', id 1000..1009):
+        // with pruning enabled, queries that rule it out by column stats or partition never open it.
+        assert said_in("$a_type; select count(*) from lake.sales.orders where id < 600")? == ["19"]
+        assert said_in("$a_type; select count(*) from lake.sales.orders where region = 'eu'")? == ["9"]
+
+        // Unpruned data scan touching missing `gone.parquet` fails (whereas `count(*)` can answer from metadata alone).
+        assert said_in("$a_type; select sum(id) from lake.sales.orders where region = 'ap'")?[0].starts_with("! ")
+        assert said_in("$a_type; select * from lake.main.secret_tbl")?[0].contains("encrypted")
+        assert said_in("$a_type; select * from lake.sales.nope")?[0].contains("nope")
+        assert said_in("$a_type; insert into lake.sales.orders values (1, 'eu', 10, 'x')")?[0].contains("only be read")
+        assert said_in("select * from read_ducklake('$cat', table => 'sales.orders', bogus => '1')")?[0].contains("bogus")
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}

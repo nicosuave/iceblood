@@ -474,6 +474,8 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/tabular` | Format-independent table model: schemas, partitioning, files with their statistics, deletion vectors, predicates, and file pruning (pure, no I/O) |
 | `pkg/iceberg` | Iceberg metadata JSON, manifests, partition specs, and schema evolution (pure, no I/O) |
 | `pkg/listing` | Reference table source: a table described by one JSON document |
+| `pkg/ducklake` | DuckLake catalogs in SQLite files and PostgreSQL as a table source, with its own read-only SQLite file reader |
+| `pkg/pgclient` | PostgreSQL client: wire protocol 3.0, TLS, and SCRAM-SHA-256 login, for catalogs kept in a PostgreSQL database |
 | `pkg/ledger` | Table/view mutations, snapshot commits, compaction, and maintenance procedures |
 | `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing, multi-catalog links) |
 | `pkg/puffin` | Iceberg Puffin file reader/writer for statistics and search indexes |

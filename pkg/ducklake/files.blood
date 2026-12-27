@@ -1,0 +1,205 @@
+/// The files of a table at a snapshot, as the engine has them.
+namespace ducklake
+
+/// What is known of a table before its files are.
+priv struct Known {
+    priv table_id: i64,
+    priv uuid: str,
+    priv at: i64,
+    /// Where its files are.
+    priv dir: str,
+    priv partings: Vec<Parting>,
+    /// Columns that files have in their path, see [[Names]].
+    priv in_path: Vec<(i64, str, i32)>,
+    /// The columns that were `float` once and are `double` now. The bounds of a file say the shortest text of a `float`, and what is
+    /// read of it is that number as a `double`.
+    priv grown: Vec<i32>,
+    /// See [[Found]].
+    priv prefix: str,
+    /// Tables with inlined rows, and the columns that they have.
+    priv inlined: Vec<(str, Vec<tabular.Field>)>,
+    /// Whether there is a table of inlined deletes.
+    priv has_deletes: bool,
+}
+
+/// What it takes to list the files: [[entries_of]] gets the answers in this order. `ids` are the columns whose statistics are wanted, or none for
+/// those of all.
+priv fn asks_for(k: Known, ids: Vec<i32>) -> Vec<Ask> {
+    let mine: Option<(str, i64)> = .Some(("table_id", k.table_id))
+    let live: Option<Among> = .Some(Among { column: "data_file_id", table: "ducklake_data_file", table_id: k.table_id, live: .Some(k.at) })
+    let asks: Vec<Ask> = [
+        Ask { table: "ducklake_data_file", only: mine.clone(), live: .Some(k.at) },
+        Ask { table: "ducklake_file_column_stats", only: mine.clone(), among: live.clone(), ids: ids.clone() },
+        Ask { table: "ducklake_file_partition_value", only: mine.clone(), among: move live },
+        Ask { table: "ducklake_delete_file", only: move mine, live: .Some(k.at) },
+    ]
+    if k.has_deletes { asks.push(Ask { table: "ducklake_inlined_delete_${k.table_id}", begun: .Some(k.at) }) }
+    for (name, _) in k.inlined { asks.push(Ask { table: name.clone(), live: .Some(k.at), prefix: k.prefix.clone() }) }
+    asks
+}
+
+/// The data files of table `t` and the vectors of what is deleted from them, from the answers `got` to [[asks_for]].
+priv fn entries_of(k: Known, t: tabular.Table, got: Vec<Rows>, pool: objstore.Pool) -> Vec<tabular.Entry> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Bad } {
+    let data: Vec<DataFile> = data_files_in(got[0], k)?
+    let by_id: Map<i64, u64> = Map.new()
+    for i in 0..data.len() { by_id.insert(data[i].id, i) }
+    add_statistics(mut data, by_id, got[1], k, t)?
+    add_partitions(mut data, by_id, got[2], k, t)?
+    let gone: Vec<Gone> = gone_of(k, data, by_id, got[3], if k.has_deletes { .Some(got[4].clone()) } else { .None }, t, pool)?
+    let out: Vec<tabular.Entry> = []
+    for i in 0..data.len() {
+        match gone[i] {
+            .Nothing => {}
+            .Stored { url, at, len, rows } => out.push(scan.stored_vector(data[i].entry, url, at, len, rows))
+            .Listed { bits } => {
+                let n: u64 = bits.len()
+                if n > 0 { out.push(scan.inline_vector(data[i].entry, std.enc.base64_str(tabular.deletion_vector_of(bits.clone()), .Standard), n)) }
+            }
+        }
+    }
+    for d in move data {
+        let DataFile { entry, .. } = move d
+        out.push(move entry)
+    }
+    let first: u64 = if k.has_deletes { 5 } else { 4 }
+    for i in 0..k.inlined.len() {
+        let rows: view Rows = got[first + i]
+        if rows.rows.len() == 0 { continue }
+        let file: Vec<u8> = file_of(rows, k.inlined[i].1)?
+        // Footers are kept by URL, so another content has to have another one.
+        let sum: Vec<u8> = std.crypto.sha256(file).to_vec()
+        out.push(scan.inline_file("inline://ducklake/${k.uuid}/${k.inlined[i].0}/${std.text.to_hex(sum)}.parquet", move file, rows.rows.len(), []))
+    }
+    out
+}
+
+priv struct DataFile {
+    priv id: i64,
+    priv entry: tabular.Entry,
+    /// Whether it has rows of later snapshots too, each with the number of its own.
+    priv partial: bool,
+    priv parting: Option<i64>,
+}
+
+priv fn data_files_in(r: Rows, k: Known) -> Vec<DataFile> fails { Bad } {
+    let (id, path, relative, format): (Col, Col, Col, Col) = (column(r, "data_file_id")?, column(r, "path")?, column(r, "path_is_relative")?, column(r, "file_format")?)
+    let (rows, size, footer, groups): (Col, Col, Col, Col) = (column(r, "record_count")?, column(r, "file_size_bytes")?, column(r, "footer_size")?, maybe(r, "row_group_count"))
+    let (parting, key, mapping, last): (Col, Col, Col, Col) = (column(r, "partition_id")?, column(r, "encryption_key")?, column(r, "mapping_id")?, column(r, "partial_max")?)
+    let out: Vec<DataFile> = []
+    for row in r.rows {
+        if (text_of(r, row, key)? ?? "").len() > 0 { fail unsupported("encrypted data files") }
+        let kind: str = text_of(r, row, format)? ?? "parquet"
+        if !std.text.eq_ignore_ascii_case(kind, "parquet") { fail unsupported("data files in $kind") }
+        let url: str = joined(k.dir, name_of(r, row, path)?, flag_of(r, row, relative)? ?? true)
+        let e: tabular.Entry = scan.source_file(url, count_of(r, row, size)?, .Some(count_of(r, row, rows)?), [])
+        e.footer_size = count_of(r, row, footer)?
+        e.groups = count_of(r, row, groups)?
+        e.one_group = e.groups == 1
+        let map: Option<i64> = int_of(r, row, mapping)?
+        e.by_name = map is .Some(_)
+        out.push(DataFile { id: number_of(r, row, id)?, entry: move e, partial: (int_of(r, row, last)? ?? k.at) > k.at, parting: int_of(r, row, parting)? })
+        if map is .Some(m) { take_from_path(mut out[out.len() - 1].entry, k, m)? }
+    }
+    out
+}
+
+/// The spec of files that have columns in their path. All others come before it.
+priv fn spec_of_paths(k: Known) -> i32 { k.partings.len().to_i32() + 1 }
+
+/// The columns that some files have in their path, each once.
+priv fn columns_of_paths(k: Known) -> Vec<i32> {
+    let ids: Vec<i32> = [id for (_, _, id) in k.in_path]
+    ids.sort()
+    ids.dedup()
+    ids
+}
+
+/// Notes the values of columns that the path of a file has, as in `region=eu/x.parquet`. They are checked once the types are known, see [[add_partitions]].
+priv fn take_from_path(mut e: tabular.Entry, k: Known, mapping: i64) fails { Bad } {
+    let mine: Vec<(str, i32)> = [(name.clone(), id) for (m, name, id) in k.in_path if m == mapping]
+    if mine.len() == 0 { return }
+    e.spec_id = spec_of_paths(k)
+    for id in columns_of_paths(k) {
+        let name: Option<str> = for (n, i) in mine { if i == id { break .Some(n.clone()) } } else { .None }
+        let .Some(n) = name else { e.partition.push(.Unsaid); continue }
+        let value: Option<str> = for p in e.url.split("/") {
+            let part: str = p.clone()
+            if (try part.find("=")) is .Ok(at) && std.text.eq_ignore_ascii_case(objstore.decode_part(part[0..at].clone()), n) { break .Some(objstore.decode_part(part[at + 1..part.len()].clone())) }
+        } else { .None }
+        let .Some(v) = value else { fail corrupt("${objstore.shown_url(e.url)} has no column $n in its path") }
+        e.partition.push(if v == "__HIVE_DEFAULT_PARTITION__" { .Null } else { .Text(std.bytes.of_str(v)) })
+    }
+}
+
+/// The specs of the table: rows without one, those of the catalog, and columns in paths.
+priv fn specs_of(k: Known) -> Vec<tabular.PartSpec> {
+    let out: Vec<tabular.PartSpec> = [tabular.PartSpec { id: 0, fields: [] }]
+    for p in k.partings { out.push(tabular.PartSpec { id: out.len().to_i32(), fields: p.fields.clone() }) }
+    let ids: Vec<i32> = columns_of_paths(k)
+    out.push(tabular.PartSpec { id: spec_of_paths(k), fields: [tabular.PartField { source_id: ids[i], field_id: 1000 + i.to_i32(), transform: .Identity } for i in 0..ids.len()] })
+    out
+}
+
+priv fn add_partitions(mut data: Vec<DataFile>, by_id: Map<i64, u64>, r: Rows, k: Known, t: tabular.Table) fails { Bad } {
+    let (id, key, value): (Col, Col, Col) = (column(r, "data_file_id")?, column(r, "partition_key_index")?, column(r, "partition_value")?)
+    let said: Map<(u64, i64), Option<str>> = Map.new()
+    for row in r.rows {
+        let .Some(i) = by_id.lookup(number_of(r, row, id)?) else { continue }
+        said.insert((i, number_of(r, row, key)?), text_of(r, row, value)?)
+    }
+    let in_path: Vec<i32> = columns_of_paths(k)
+    for i in 0..data.len() {
+        if data[i].entry.spec_id == spec_of_paths(k) && in_path.len() > 0 {
+            for j in 0..in_path.len() {
+                let .Text(b) = data[i].entry.partition[j].clone() else { continue }
+                // One that has been dropped is never read.
+                let .Some(f) = t.field_by_id(in_path[j]) else { data[i].entry.partition[j] = .Unsaid; continue }
+                data[i].entry.partition[j] = parse_ducklake_datum(std.text.from_utf8_lossy(b), f.typ) ?? fail corrupt("${objstore.shown_url(data[i].entry.url)} has a value of ${f.name} in its path that isn't of its type")
+            }
+            continue
+        }
+        let .Some(n) = data[i].parting else { continue }
+        let at: u64 = k.partings.find_index(|p: Parting| -> bool { p.id == n }) ?? fail corrupt("a data file has the partitioning $n, which the table hasn't")
+        let p: view Parting = k.partings[at]
+        data[i].entry.spec_id = at.to_i32() + 1
+        for j in 0..p.keys.len() {
+            data[i].entry.partition.push(if said.lookup((i, p.keys[j])) is .Some(text) { partition_value(text, p.fields[j].transform, p.types[j]) } else { .Unsaid })
+        }
+    }
+}
+
+priv fn add_statistics(mut data: Vec<DataFile>, by_id: Map<i64, u64>, r: Rows, k: Known, t: tabular.Table) fails { Bad } {
+    let (id, col, size, values): (Col, Col, Col, Col) = (column(r, "data_file_id")?, column(r, "column_id")?, column(r, "column_size_bytes")?, column(r, "value_count")?)
+    let (nulls, least, most, nan): (Col, Col, Col, Col) = (column(r, "null_count")?, column(r, "min_value")?, column(r, "max_value")?, column(r, "contains_nan")?)
+    let (least_exact, most_exact, extra): (Col, Col, Col) = (maybe(r, "min_is_exact"), maybe(r, "max_is_exact"), maybe(r, "extra_stats"))
+    let fields: Map<i32, tabular.Field> = Map.new()
+    for f in t.fields { fields.insert(f.id, f.clone()) }
+    for row in r.rows {
+        let .Some(i) = by_id.lookup(number_of(r, row, id)?) else { continue }
+        let field: i32 = id_of(r, row, col)?
+        let .Some(f) = fields.get_view(field) else { continue }
+        if int_of(r, row, size)? is .Some(n) && n > 0 { data[i].entry.sizes.push((field, n.to_u64())) }
+        let (lo, hi): (Option<Vec<u8>>, Option<Vec<u8>>) = if f.typ == .Geometry {
+            if text_of(r, row, extra)? is .Some(js) && parse_geometry_bbox(js) is .Some((a, b)) { (.Some(a), .Some(b)) } else { (.None, .None) }
+        } else {
+            let wide: bool = k.grown.contains(field)
+            (bound(text_of(r, row, least)?, f.typ, wide, false), bound(text_of(r, row, most)?, f.typ, wide, true))
+        }
+        // Equal ones would count as the value of all rows.
+        if lo is .Some(_) && lo == hi && (flag_of(r, row, least_exact)? == .Some(false) || flag_of(r, row, most_exact)? == .Some(false)) { lo = .None; hi = .None }
+        let (rows, blank): (i64, Option<i64>) = (data[i].entry.rows.to_i64(), int_of(r, row, nulls)?)
+        // Of columns inside others, DuckLake doesn't count alike.
+        let counted: bool = !f.inside && blank is .Some(n) && n >= 0 && n + (int_of(r, row, values)? ?? 0) == rows
+        data[i].entry.bounds.push(tabular.Bounds { field_id: field, lo: lo, hi: hi, values: rows, nulls: if counted { blank ?? -1 } else { -1 }, nans: if flag_of(r, row, nan)? == .Some(false) { 0 } else { -1 } })
+    }
+}
+
+/// A bound of a column of type `typ` that isn't narrower than what `text` says. `wide` says that it was a `float` before.
+priv fn bound(text: Option<str>, typ: tabular.Type, wide: bool, upper: bool) -> Option<Vec<u8>> {
+    let s: str = text?
+    let b: Vec<u8> = encode_ducklake_bound(s, typ)?
+    if !wide || typ != .Double || b.len() != 8 { return .Some(b) }
+    let x: f64 = std.f64.from_bits(std.bytes.load_u64_le(b, 0))
+    let y: f64 = x.to_f32().to_f64()
+    .Some(le_u64_bytes((if upper == (y > x) { y } else { x }).to_bits()))
+}

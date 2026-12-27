@@ -1,0 +1,354 @@
+/// Equal queries of the same moment, which run once.
+///
+/// A query that waits for its turn while an equal one starts leaves the line, and gets that one's answer. One that comes while an equal one
+/// runs waits for it too, unless that one is known to be done in moments. It holds no turn, no memory and no engine meanwhile.
+///
+/// No client may get an answer that is older than its question, or one could miss its own commit. For those who asked before the
+/// query ran there is nothing to do. For the others the engine looks once more, after the query, whether the tables are still what it read
+/// ([[engine.Lake.still_holds]]). If not, they go back to their places in the line, where the first of them runs for the rest. That costs
+/// them the wait, so for some time nobody waits for a query like that ([[Habit]]).
+///
+/// Only answers are shared that the engine says are the same for everyone, that come in one stream and that aren't large. A failure is
+/// never shared. Nothing is kept once those who wait have it: this isn't a cache of results.
+///
+/// The query belongs to all who wait for it. If its own client leaves or cancels it, it goes on for the others, and stops with the last of them.
+namespace server
+
+/// An answer that several get.
+priv struct Kept {
+    /// The header lines, without the query's id, and the body with its framing.
+    priv lines: Vec<str>,
+    priv body: std.bytes.Bytes,
+}
+
+/// One that `ticket` hasn't taken yet.
+priv struct Gift {
+    priv ticket: u64,
+    priv kept: std.sync.Shared<Kept>,
+    priv bytes: u64,
+}
+
+/// A query that runs or is about to, and who waits for its answer, by their tickets.
+@derive(Eq, Hash, Show)
+priv struct Group {
+    priv same: str,
+    priv id: str,
+    /// Whether its engine may have looked at the tables.
+    priv begun: bool = false,
+    /// Whether nobody may join any more.
+    priv shut: bool = false,
+    /// Those who asked before that, and after it.
+    priv before: Vec<u64>,
+    priv later: Vec<u64> = [],
+    /// When the last of those came.
+    priv last_ns: u64 = 0,
+}
+
+/// What is known of queries that ask for the same.
+@derive(Copy, Eq, Hash, Show)
+priv struct Habit {
+    /// How long the last one took.
+    priv took_ns: u64,
+    /// Until when each runs for itself, since the last answer couldn't be shared, and until when none waits for one that runs already, since its
+    /// tables had changed.
+    priv alone_until: u64 = 0,
+    priv apart_until: u64 = 0,
+}
+
+pub struct Twins {
+    priv groups: Vec<Group>,
+    priv gifts: Vec<Gift>,
+    /// The size of those that were made and not all sent.
+    priv bytes: u64,
+    priv habits: Map<str, Habit>,
+}
+
+/// Whoever comes while a query runs that takes less than this doesn't wait for it: looking at the tables again would take as long.
+priv const WORTH_NS: u64 = 20_000_000
+/// How long a query is remembered as one whose answer can't be shared. It may be a smaller one next time.
+priv const ALONE_NS: u64 = 60_000_000_000
+/// How many times as long as it took nobody waits for a query whose tables had changed.
+priv const APART: u64 = 16
+/// The longest answer that is kept for others, and what all of them may take.
+priv const MOST_KEPT: u64 = 8_388_608
+priv const ALL_KEPT: u64 = 134_217_728
+priv const MOST_HABITS: u64 = 4096
+
+pub fn Twins.new() -> Twins { Twins { groups: [], gifts: Vec.new_linear<Gift>(), bytes: 0, habits: Map.new() } }
+
+pub fn Twins.close(move t: Twins) { Vec.drain_with<Gift>(move t.gifts) { move g => drop_kept(move g) } }
+
+priv fn drop_kept(move g: Gift) {
+    let Gift { kept, .. } = move g
+    std.sync.Shared.release<Kept>(move kept)
+}
+
+/// What request `r` with this body asks for, or empty if it is one whose answer isn't shared.
+fn same_of(r: Request, body: [u8]) -> str {
+    if r.old || r.profile || r.transaction.len() > 0 || !may_only_read(body) { return "" }
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    let codec: str = match codec_of(r) { .Zstd => "zstd", .Lz4Frame => "lz4", _ => "" }
+    all.push_str("$codec ${r.sql_len ?? body.len()} ${body.len()} ")
+    all.push_bytes(body)
+    for (name, value) in r.query { all.push_str("${name.len()} $name ${value.len()} $value ") }
+    std.enc.hex_str(std.crypto.sha256(all))
+}
+
+/// Whether the statement begins as a query does. The engine knows for sure, but equal changes shouldn't wait for each other first.
+priv fn may_only_read(text: [u8]) -> bool {
+    let i: u64 = 0
+    while i < text.len() && (text[i] == ' ' || text[i] == '\n' || text[i] == '\t' || text[i] == '\r' || text[i] == '(') { i += 1 }
+    let from: u64 = i
+    while i < text.len() && std.text.ascii_lower(text[i]) >= 'a' && std.text.ascii_lower(text[i]) <= 'z' { i += 1 }
+    // Behind a comment anything may come.
+    if i == from { return i + 1 < text.len() && (text[i] == '-' || text[i] == '/') }
+    std.text.lower(std.text.from_utf8_lossy(text[from..i])) is "select" | "with" | "from" | "values" | "table"
+}
+
+priv fn Twins.habit(t: Twins, same: str) -> Habit { (try t.habits.get(same)).ok() ?? Habit { took_ns: std.u64.MAX } }
+
+/// The query whose answer someone may wait for who comes now and asks for `same`.
+fn Twins.running(t: Twins, same: str, now: u64) -> Option<u64> {
+    let h: Habit = t.habit(same)
+    if now < h.alone_until { return .None }
+    for i in 0..t.groups.len() {
+        if t.groups[i].same != same || t.groups[i].shut { continue }
+        if !t.groups[i].begun || h.took_ns >= WORTH_NS && now >= h.apart_until { return .Some(i) }
+    }
+    .None
+}
+
+/// Has `ticket` wait for the answer of the query at `i`.
+fn Twins.join(mut t: Twins, i: u64, ticket: u64, now: u64) {
+    if !t.groups[i].begun {
+        t.groups[i].before.push(ticket)
+        return
+    }
+    t.groups[i].later.push(ticket)
+    t.groups[i].last_ns = now
+}
+
+/// Notes that query `id` has a turn, and that `before` wait for its answer.
+fn Twins.start(mut t: Twins, same: str, id: str, before: Vec<u64>) { t.groups.push(Group { same: same.clone(), id: id.clone(), before: before.clone() }) }
+
+/// Notes that the query is on its way to an engine.
+fn Twins.begin(mut t: Twins, id: str) { for g in mut t.groups { if g.id == id { g.begun = true } } }
+
+/// Takes the query out, so that nobody else joins.
+fn Twins.end(mut t: Twins, id: str) -> Option<Group> {
+    for i in 0..t.groups.len() { if t.groups[i].id == id { return t.groups.try_remove(i) } }
+    .None
+}
+
+/// Remembers how a query went.
+fn Twins.learn(mut t: Twins, same: str, h: Habit) {
+    if t.habits.len() >= MOST_HABITS { t.habits = Map.new() }
+    t.habits.insert(same.clone(), h)
+}
+
+// ---- The server's ----
+
+/// Has the query that `c` brought wait for an equal one, if there is one whose answer it may have.
+priv fn joins(mut c: Conn, s: Site, id: str) -> bool {
+    if c.same.len() == 0 { return false }
+    let now: u64 = std.perf.now_ns()
+    let ticket: Option<u64> = s.twins.with(|mut t: Twins| -> Option<u64> {
+        let i: u64 = t.running(c.same, now)?
+        let mine: u64 = s.line.with(|mut l: Line| -> u64 { l.set_aside(id, c.client.address, c.ticket, c.text, c.same) })
+        t.join(i, mine, now)
+        .Some(mine)
+    })
+    let .Some(mine) = ticket else { return false }
+    c.ticket = mine
+    c.turn = .Waits { ticket: mine, id: id.clone() }
+    // Whoever cancelled it in between didn't find it.
+    if s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { s.move_line { mut l => l.cancel(id) } }
+    true
+}
+
+/// Finds out whether query `id`, which has its turn, is to use it. If an equal one got its turn first, it gives it back and waits for that
+/// one. Otherwise all equal ones in the line wait for this one.
+priv fn leads(mut c: Conn, s: Site, id: str) -> bool needs { std.sys.Clock } {
+    if c.same.len() == 0 || c.leads.len() > 0 { return true }
+    let had: Share = c.share
+    if joins(mut c, s, id) {
+        c.share = Share {}
+        s.end_turn(had)
+        return false
+    }
+    let now: u64 = std.perf.now_ns()
+    s.twins.with(|mut t: Twins| {
+        let before: Vec<u64> = if now < t.habit(c.same).alone_until { [] } else { s.line.with(|mut l: Line| -> Vec<u64> { l.gather(c.same) }) }
+        t.start(c.same, id, before)
+    })
+    c.leads = id.clone()
+    true
+}
+
+/// Has those who wait for the answer of the query that `c` leads wait for a turn, if there are any: each for its own if they are to be `alone`.
+fn Site.leave_twins(s: Site, mut c: Conn, alone: bool) needs { std.sys.Clock } {
+    if c.leads.len() == 0 { return }
+    let id: str = c.leads.clone()
+    c.leads = ""
+    let g: Option<Group> = s.twins.with(|mut t: Twins| -> Option<Group> { t.end(id) })
+    if g is .Some(x) { s.send_back(x.before, alone); s.send_back(x.later, alone) }
+}
+
+/// Has `tickets` wait for a turn again.
+fn Site.send_back(s: Site, tickets: Vec<u64>, alone: bool) needs { std.sys.Clock } {
+    if tickets.len() == 0 { return }
+    let now: u64 = std.sys.Clock.now()
+    let spared: u64 = std.u64.saturating_add(now, s.cfg.wait_ns)
+    s.move_line { mut l => { for t in tickets { l.put_back(t, alone, spared, now) } } }
+}
+
+/// Whether query `id`, which its own client doesn't want any more, goes on for others. If not, nobody can join it from here on.
+fn Site.goes_on(s: Site, id: str) -> bool {
+    s.twins.with(|mut t: Twins| -> bool {
+        for g in mut t.groups {
+            if g.id != id { continue }
+            let all: Vec<u64> = g.before.clone()
+            all.append_cloned(g.later)
+            let any: bool = s.line.with(|mut l: Line| -> bool { all.any(|x: u64| -> bool { l.is_aside(x) }) })
+            if !any { g.shut = true }
+            return any
+        }
+        false
+    })
+}
+
+/// Gives those who wait for the answer `heard` of query `id` what they can have of it, and sends the others back. The query took `took`
+/// nanoseconds, and still has its engine. Returns the answer for its own client.
+priv fn share_out(mut c: Conn, mut d: Desk, s: Site, at: Seat, id: str, move heard: Result<Reply, Fault>, took: u64) -> Result<Reply, Fault> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    c.leads = ""
+    let .Some(g) = s.twins.with(|mut t: Twins| -> Option<Group> { t.end(id) }) else { return move heard }
+    let now: u64 = std.perf.now_ns()
+    match move heard {
+        .Err(f) => {
+            // The next one may do better if this one was only cancelled. Otherwise each finds out for itself, side by side.
+            s.send_back(g.before, f != cancelled())
+            s.send_back(g.later, f != cancelled())
+            .Err(f)
+        }
+        .Ok(x) => {
+            let p: Reply = move x
+            let h = Habit { took_ns: took }
+            let any: bool = g.before.len() + g.later.len() > 0
+            let can: bool = p.status == 200 && !p.flows && p.alike != .No && number_of(p, "Iceblood-Streams") == 1
+            if p.status == 200 && !can { h.alone_until = now + ALONE_NS }
+            if any && can && body_of(mut p, mut d) is .Some(size) {
+                let lines: Vec<str> = [l.clone() for l in p.lines if !l.starts_with("Iceblood-Query-Id:")]
+                let kept: std.sync.Shared<Kept> = std.sync.Shared.new<Kept>(Kept { lines: move lines, body: std.bytes.Bytes.from_vec(p.link.rx.view_range(0, size).to_vec()) })
+                s.hand_out(g.before, kept, size)
+                if g.later.len() > 0 {
+                    let holds: bool = p.alike == .While && is_unchanged_there(mut d, s, at, g.last_ns)
+                    if holds { s.hand_out(g.later, kept, size) } else {
+                        h.apart_until = now + if p.alike == .While { took * APART } else { ALONE_NS }
+                        s.send_back(g.later, false)
+                    }
+                }
+                std.sync.Shared.release<Kept>(move kept)
+            } else if any {
+                if p.status == 200 { h.alone_until = now + ALONE_NS }
+                // After a trial the first of them gets a longer turn, for all.
+                let over: bool = p.status == 503 && c.share.kind != .Usual
+                s.send_back(g.before, !over)
+                s.send_back(g.later, !over)
+            }
+            s.twins.with(|mut t: Twins| { t.learn(g.same, h) })
+            .Ok(move p)
+        }
+    }
+}
+
+/// Has the whole body in the buffer, and returns its size with its framing. None if it is too long, or the engine is gone.
+priv fn body_of(mut p: Reply, mut d: Desk) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let f: Frames = p.body
+    let at: u64 = 0
+    loop {
+        while at < p.link.rx.len() && !f.done { let _ = f.next(p.link.rx.view_of(), mut at) }
+        if f.done { return .Some(at) }
+        if p.link.rx.len() >= MOST_KEPT || (try hear(mut p.link, mut d)).is_err() { return .None }
+    }
+}
+
+/// Asks the engine at `at` whether the tables of its last query are still what that read, some time after `since`.
+priv fn is_unchanged_there(mut d: Desk, s: Site, at: Seat, since: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let r: Request = parse_request(std.bytes.of_str("GET /v1/unchanged?since=$since HTTP/1.1\r\n\r\n")) catch { BadRequest { .. } => return false } ?? { return false }
+    let .Some(p) = ask_shortly(mut d, s, at, r) else { return false }
+    let Reply { link, status, .. } = move p
+    put_link(s, at, move link)
+    status == 204
+}
+
+/// Answers that, on an engine.
+priv fn is_unchanged(s: Site, r: Request) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Fault } {
+    let since: u64 = std.text.parse_u64(r.param("since")) catch { _ => fail fault(400, "08P01", "since isn't a number") }
+    let k: u64 = enter(s)?
+    defer leave(s, k)
+    s.slots[k].pool.resume()
+    s.slots[k].lake.with(|mut l: engine.Lake| -> bool { l.still_holds(s.slots[k].pool, since) })
+}
+
+/// Keeps for the server of this engine who else may have the answer of query `id`, the last one on slot `k`.
+priv fn note_alike(s: Site, k: u64, id: str) {
+    let who: engine.ForOthers = s.slots[k].lake.with(|mut l: engine.Lake| -> engine.ForOthers { l.alike() })
+    s.queries.with(|mut q: Registry| { q.note_alike(id, who) })
+}
+
+/// Calls `tickets` to take the answer `kept`, or sends them back if there are too many answers.
+fn Site.hand_out(s: Site, tickets: Vec<u64>, kept: std.sync.Shared<Kept>, size: u64) needs { std.sys.Clock } {
+    if tickets.len() == 0 { return }
+    let given: bool = s.twins.with(|mut t: Twins| -> bool {
+        if t.bytes + size > ALL_KEPT { return false }
+        for x in tickets {
+            if !s.line.with(|mut l: Line| -> bool { l.give_answer(x) }) { continue }
+            t.gifts.push_linear(Gift { ticket: x, kept: kept.share(), bytes: size / tickets.len() })
+            t.bytes += size / tickets.len()
+        }
+        true
+    })
+    if given { s.ring() } else { s.send_back(tickets, true) }
+}
+
+fn Site.take_gift(s: Site, ticket: u64) -> Option<Gift> {
+    s.twins.with(|mut t: Twins| -> Option<Gift> {
+        for i in 0..t.gifts.len_linear() { if t.gifts[i].ticket == ticket {
+            t.gifts.swap(i, t.gifts.len_linear() - 1)
+            return t.gifts.try_pop()
+        } }
+        .None
+    })
+}
+
+/// Lets go of an answer that was sent, or that nobody wants.
+fn Site.end_gift(s: Site, move g: Gift) {
+    let size: u64 = g.bytes
+    drop_kept(move g)
+    s.twins.with(|mut t: Twins| { t.bytes -= size })
+}
+
+fn Site.drop_gift(s: Site, ticket: u64) { if s.take_gift(ticket) is .Some(g) { s.end_gift(move g) } }
+
+/// Answers the query of `r` with that of an equal one.
+priv fn send_gift(mut c: Conn, mut d: Desk, s: Site, r: Request, ticket: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost, Fault } {
+    let .Some(g) = s.take_gift(ticket) else { fail silent() }
+    c.turn = .None
+    let ready: u64 = std.sys.Clock.now()
+    if !s.queries.with(|mut q: Registry| -> bool { q.open(r.query_id, 1, ready) }) {
+        s.end_gift(move g)
+        fail s.queries.with(|mut q: Registry| -> Fault { q.why(r.query_id) })
+    }
+    d.head.clear()
+    d.head.push_str("HTTP/1.1 200 OK\r\nIceblood-Query-Id: ${r.query_id}\r\n")
+    let sent: Result<(), Lost> = g.kept.with(|k: Kept| -> Result<(), Lost> {
+        for x in k.lines { d.head.push_str("$x\r\n") }
+        d.head.push_str("${closing(r.close)}\r\n")
+        try c.send(mut d.poller, d.head, k.body)
+    })
+    s.end_gift(move g)
+    let now: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.finish(r.query_id, sent is .Ok(_), now) })
+    sent?
+    true
+}
