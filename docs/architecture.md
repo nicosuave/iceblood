@@ -456,6 +456,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/scan` | Table/file scan planner and executor: pruning, delete application, prefetching, late materialization, 4,096-row batches |
 | `pkg/keyset` | Hash sets of equality-delete keys with sequence numbers, kept between queries |
 | `pkg/pages` | Decompressed Parquet page cache, and pages that idle workers decompress ahead of a unit's decoder |
+| `pkg/pgclient` | PostgreSQL client: wire protocol 3.0, TLS, and SCRAM-SHA-256 login, for catalogs kept in a PostgreSQL database |
 | `pkg/parquet` | Parquet decoder: footers, page indexes, Bloom filters, and value encodings |
 | `pkg/pqwrite` | Parquet encoder: levels, adaptive encodings/dictionaries, page indexes, column bounds (pure, no I/O) |
 | `pkg/orc` | ORC reader (maps stripes/statistics to the Parquet scan model and decodes projected stripes into Parquet pages) |
