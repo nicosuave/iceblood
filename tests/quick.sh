@@ -9,6 +9,8 @@ echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] ||
 export -f one
 # By itself, as it uses all cores for its few seconds.
 one rewrites/rewrites.py ""; first=$?
+# This one measures memory, which others would take.
+one server/crowded.py "" || first=1
 xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" $2' <<X && [ $first = 0 ] && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
 server/descriptor_table.py
