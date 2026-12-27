@@ -31,7 +31,7 @@ def call():
     unit = R.choice(['rows', 'rows', 'rows', 'range', 'groups'])
     order = R.choice(['i', 'i desc', 'z desc nulls last, i', 'f, i']) if unit == 'rows' else R.choice(['r', 'r desc', 'i']) if unit == 'range' else R.choice(['r', 'x, r', 'z'])
     what = R.choice(['sum(x)', 'avg(x)', 'count(x)', 'count(*)', 'sum(f)', 'avg(f)', 'min(f)', 'max(f)', 'min(x)', 'max(z)', 'sum(z)', 'avg(z)', 'min(z)', 'sum(m)', 'avg(m)', 'max(m)', 'min(d)', 'max(d)', 'max(s)', 'sum(big)', 'min(e)', 'max(e)',
-        'avg(d)', 'bit_xor(i)', 'first_value(i)', 'last_value(i)', 'nth_value(i, 3)', 'sum(x) filter (where b)', 'max(distinct x)', 'stddev(x)', 'bool_or(x > 48)'])
+        'avg(d)', 'bit_xor(i)', 'first_value(i)', 'last_value(i)', 'nth_value(i, 3)', 'sum(x) filter (where b)', 'max(distinct x)', 'stddev(x)', 'stddev(m)', 'var_pop(z)', 'var_samp(i)', 'stddev_pop(big)', 'bool_or(x > 48)'])
     if unit != 'rows' and what in ('first_value(i)', 'last_value(i)', 'nth_value(i, 3)'): what = 'sum(z)'
     if ' filter ' in what: what = 'sum(x) filter (where x > 9)'
     if R.random() < 0.12:
@@ -55,6 +55,12 @@ def shown(v):
     return '%.8g' % x
 
 
+def same(x, y):
+    # Variances may round up in the last digit shown and down in the other engine.
+    try: return x == y or abs(float(x) - float(y)) <= 1.1e-7 * abs(float(y))
+    except ValueError: return False
+
+
 ok = bad = skipped = refused = 0
 for _ in range(N):
     q = query()
@@ -63,7 +69,7 @@ for _ in range(N):
     p = subprocess.run([BIN, '--no-init', q], capture_output=True, text=True)
     if 'supported' in p.stderr or "doesn't take" in p.stderr: refused += 1; continue
     got = {int(r[0]): [shown(v) for v in r] for r in list(csv.reader(io.StringIO(p.stdout)))[1:] if r}
-    if p.returncode or got != want:
+    if p.returncode or got.keys() != want.keys() or not all(all(map(same, got[k], want[k])) for k in want):
         bad += 1
         print('BAD', q.replace(home, ''), p.stderr[:900], len(got), len(want), next(((got.get(k), want[k]) for k in want if got.get(k) != want[k]), ''), flush=True)
     else: ok += 1
