@@ -1951,20 +1951,36 @@ priv fn cuts_local(plan: Plan) -> bool {
     plan.opt.workers > 1 && plan.files.len() > 1 && plan.spec.order is .None && !plan.spec.brief && !plan.spec.in_order && plan.opt.takes(.FewUnits)
 }
 
+/// The fewest rows of a piece where few row groups are left. Each piece decodes the dictionaries again, which costs less than idle workers.
+priv const LEAST_OF_FEW: u64 = 32_768
+
+/// How many pieces of `u` each worker should get where few row groups are left. They take unequal times, and with one each all wait for the
+/// slowest. But if the dictionaries outweigh the pages to read, most of the work is decoding them, which each piece does again.
+priv fn pieces_each(u: Unit) -> u64 {
+    let (dicts, data): (u64, u64) = (0, 0)
+    for c in u.columns {
+        if c.missing || !c.used { continue }
+        dicts += c.dict.len
+        data += column_bytes(u, c)
+    }
+    if dicts > data { 1 } else { 2 }
+}
+
 /// Into how many pieces to cut `u`, a unit of a local file. [[queue_units]] knows only how many row groups its own file has left. Where
-/// the filters leave fewer than there are workers in all files, the scan takes as long as one row group, unless that is cut.
+/// the filters leave few in all files, the scan takes as long as one row group, unless that is cut.
 priv fn cuts_of_few(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
-    if !cuts_local(plan) || u.cut || u.split || u.rows < LEAST_PIECE * 2 { return 1 }
+    if !cuts_local(plan) || u.cut || u.split || u.rows < LEAST_OF_FEW * 2 { return 1 }
     // `u` is among those begun. The files that other workers are opening are taken to have as many as those that are open.
     let units: u64 = lock.with(|mut s: State| -> u64 {
         let found: u64 = s.begun + s.ready.len()
         let left: u64 = s.footers + plan.files.len() - s.next_file
         if left >= plan.files.len() { std.u64.MAX } else { found + found * left / (plan.files.len() - left) }
     })
-    if units == 0 || units >= plan.opt.workers { return 1 }
+    let aim: u64 = plan.opt.workers * pieces_each(u)
+    if units == 0 || units >= aim { return 1 }
     let live: u64 = 0
     for x in u.live { live += std.u64.popcount(x) }
-    std.num.min((plan.opt.workers + units - 1) / units, live / LEAST_PIECE)
+    std.num.min((aim + units - 1) / units, live / LEAST_OF_FEW)
 }
 
 /// Queues the pieces of a unit that a worker had taken.
@@ -2344,10 +2360,13 @@ priv fn plan_mapped<C, S: Sink<C>>(
 /// together would take more than half of what payloads may for.
 priv const MOST_READ: u64 = 67_108_864
 
+/// So few bytes of a unit are always read, not mapped: removing a mapping blocks the page faults of all workers.
+priv const ALWAYS_READ: u64 = 1_048_576
+
 /// Runs a unit of a local file. Reading its chunks into a buffer that the worker reuses is cheaper than mapping them, as a
 /// mapping costs page faults and, once it is gone, an interrupt on every other core. But it reads pages that a filter, a
 /// limit or the page cache would have spared, so a worker's first unit is mapped if any of that may be, and so are all that follow units of which
-/// less than three quarters were used.
+/// less than three quarters were used. Up to [[ALWAYS_READ]] bytes are read in any case.
 priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, move u: Unit) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Unit = move u
     w.stats.early += 1
@@ -2356,7 +2375,11 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
         if parts > 1 {
             map_file(mut net, path, pool)?
             let data: [u8] = net.map[0].view_of()
-            if find_pages(mut r, data, objstore.ReadPlan.identity(data.len())) {
+            // Where the rows that count lie together, the pieces would otherwise have all of them or none.
+            narrow(mut r, plan.spec, pool.paged(plan.files[r.file].url, plan.files[r.file].frozen), parquet.Source { bytes: data, verify: always(plan), kept: pool.pages }, objstore.ReadPlan.identity(data.len()))
+            // Finding the pages tells how large the dictionaries are.
+            parts = if find_pages(mut r, data, objstore.ReadPlan.identity(data.len())) { cuts_of_few(lock, plan, r) } else { 1 }
+            if parts > 1 {
                 w.stats.early -= 1
                 return share_out(lock, pool, split_unit(move r, parts, false))
             }
@@ -2367,7 +2390,7 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
         let before: u64 = w.stats.cursors.bytes_used
         // Without a filter all is used, and only the page cache may have some of it.
         let sure: bool = live_bytes(r, true) == 0 && !may_stop(plan, r) && pool.paged(plan.files[r.file].url, plan.files[r.file].frozen) == 0
-        let done: bool = plan.opt.takes(.Reads) && (w.used > 0 || sure) && w.used >= w.offered / 4 * 3 && at.total <= std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1)) && run_read(mut w, shared, mut net, path, plan, pool, lock, mut r, at)?
+        let done: bool = plan.opt.takes(.Reads) && ((w.used > 0 || sure) && w.used >= w.offered / 4 * 3 || at.total <= ALWAYS_READ) && at.total <= std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1)) && run_read(mut w, shared, mut net, path, plan, pool, lock, mut r, at)?
         if !done { run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)? }
         if r.left_at > 0 { return hand_on(lock, plan, pool, r, 0, false) }
         w.offered = w.offered / 2 + at.total

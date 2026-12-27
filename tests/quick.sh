@@ -9,6 +9,8 @@ echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] ||
 export -f one
 # By itself, as it uses all cores for its few seconds.
 one rewrites/rewrites.py ""; first=$?
+# This one measures memory, which others would take.
+one server/crowded.py "" || first=1
 xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" $2' <<X && [ $first = 0 ] && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
 server/descriptor_table.py
@@ -129,6 +131,8 @@ sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
 sql-compare/pair_texts.py 1 80
+sql-compare/extremes.py 1 60
+sql-compare/most_texts.py 5 40
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
 sql-compare/dimensions.py 1 150
@@ -201,6 +205,7 @@ oracles/check.py 1 12
 reals/check.py 1 60
 functions/column_parts.py 1 12
 functions/type_pairs.py 10
+functions/in_between.py 3 300
 functions/nested_calls.py 1 1000
 functions/remap_struct.py 1 300
 functions/nested_text.py 1 300
