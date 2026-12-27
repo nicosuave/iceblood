@@ -17,14 +17,14 @@ pub fn Worker.spelled(mut w: Worker, cx: Context, names: [parquet.StrTable], cal
     let done: bool = match call.op {
         .Plain(.Cast) if call.typ == .Blob => w.read_blobs(cx, names, call, mut out, mut d, n),
         .Plain(.Cast) => call.typ == .Text && call.args[0].typ is .Int | .Double | .Decimal { .. } | .Time | .Interval && w.write_ints(call, mut out, mut d, n),
-        .Plain(.Concat) => w.join_pairs(cx, names, call, mut out, mut d, n),
+        .Plain(.Concat) => if call.args.len() == 2 && call.args[0].typ == .Text && call.args[1].typ == .Text { w.join_pairs(cx, names, call, mut out, mut d, n) } else { w.join_parts(cx, names, call, mut out, mut d, n) },
         .Plain(.Call(.JoinTexts)) => w.join_all(cx, names, call, mut out, mut d, n),
         .Plain(.Call(.Word(.Md5))) => w.hash_texts(cx, names, call, mut out, mut d, n),
         .Plain(.Call(.Word(f))) if f.appends() => w.append_words(cx, names, call, f, mut out, mut d, n),
         .Plain(.Call(.Json(.Make))) => w.write_objects(cx, names, call, mut out, mut d, n),
         _ => false,
     }
-    if done { w.store_run(call.out, out, mut d, n) }
+    if done { w.store_run(cx.progs[w.branch], call.out, out, mut d, n) }
     // Whoever takes it next expects it empty.
     out.clear()
     w.made = move out
@@ -186,13 +186,41 @@ priv fn Worker.join_pairs(mut w: Worker, cx: Context, names: [parquet.StrTable],
     true
 }
 
+/// The same for more than two, of which some are numbers, dates and times that are written in between.
+@overflow(wrap)
+priv fn Worker.join_parts(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, mut out: Vec<u8>, mut d: Reg, n: u64) -> bool {
+    let all: bool = !d.nulls && !d.bad
+    let from: u64 = 0
+    for i in 0..n {
+        if all || d.stands(i) {
+            for g in call.args {
+                let .Some(r) = g.reg else { out.push_bytes(g.s); continue }
+                let x: view Reg = w.regs[r.to_u64()]
+                if g.typ.is_bytes() { out.push_bytes(w.arg_text(cx, names, g, i)) }
+                else if x.wide { out.push_bytes(std.bytes.of_str(show_wide(g.typ, x.at(i)))) }
+                else { push_shown(g.typ, x.vals[i], mut out) }
+                // Whoever keeps the result refuses one this long.
+                if out.len() - from > LONGEST || out.len() - from > w.most { break }
+            }
+        }
+        d.vals[i] = (out.len() - from).to_i64()
+        if out.len() - from > LARGE && !w.fits(out.len() - from) || out.len() > w.most && !w.fits_all(out.len()) {
+            // The query fails.
+            for j in i..n { d.vals[j] = 0 }
+            break
+        }
+        from = out.len()
+    }
+    true
+}
+
 /// The same for what `concat` and `concat_ws` join, texts and numbers without those that are null, as [[Worker.join_row]] does.
 /// Combinations that come back are for [[Worker.eval_seen]].
 @overflow(wrap)
 priv fn Worker.join_all(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, mut out: Vec<u8>, mut d: Reg, n: u64) -> bool {
     for k in 0..call.args.len() {
         let g: view TextArg = call.args[k]
-        if g.typ != .Text && (k == 0 || !(g.typ is .Int | .Decimal { .. })) { return false }
+        if g.typ != .Text && (k == 0 || !(g.typ is .Int | .Decimal { .. } | .Double | .Date | .Timestamp)) { return false }
         if (if g.reg is .Some(r) { w.regs[r.to_u64()].wide } else { g.null }) { return false }
     }
     let all: bool = !d.nulls && !d.bad
@@ -237,7 +265,7 @@ priv fn lasts(w: Worker, names: [parquet.StrTable], from: Names) -> bool {
 
 /// Stores the `n` values that lie end to end in `all`, with the length of each in `d`, which gets their numbers.
 @overflow(wrap)
-pub fn Worker.store_run(mut w: Worker, into: u64, all: [u8], mut d: Reg, n: u64) {
+pub fn Worker.store_run(mut w: Worker, p: Prog, into: u64, all: [u8], mut d: Reg, n: u64) {
     if w.storing[into] == .Never {
         let first: i64 = w.own[into].add_all(all, d.vals[0..n]).to_i64()
         for i in 0..n { d.vals[i] = first + i.to_i64() }
@@ -246,10 +274,32 @@ pub fn Worker.store_run(mut w: Worker, into: u64, all: [u8], mut d: Reg, n: u64)
     }
     let from: u64 = 0
     let known: bool = !d.nulls && !d.bad
+    if w.text_bar is .Some(_) && p.sink is .Top && p.ranked is .None && p.order.len() > 0 && p.meta[p.outs[p.order_at[0]].to_u64()].names == .Own(into) { return w.store_ahead(p, into, all, mut d, n) }
     for i in 0..n {
         let end: u64 = from + d.vals[i].to_u64()
         d.vals[i] = if known || d.stands(i) { w.store_value(into, all[from..end]) } else { 0 }
         from = end
+    }
+}
+
+/// [[Worker.store_run]] for the first key of a top N that has rows enough. A text past the bar isn't looked up: such rows all get
+/// the first one of them, so that [[Worker.pass_text_bar]] drops them.
+priv fn Worker.store_ahead(mut w: Worker, p: Prog, into: u64, all: [u8], mut d: Reg, n: u64) {
+    let bar: Vec<u8> = w.text_bar.clone() ?? []
+    let (k, level): (view SortKey, bool) = (p.order[0], p.order.len() > 1)
+    let from: u64 = 0
+    let past: Option<i64> = .None
+    for i in 0..n {
+        let end: u64 = from + d.vals[i].to_u64()
+        let s: [u8] = all[from..end]
+        from = end
+        if !d.stands(i) { d.vals[i] = 0 }
+        else if ahead(k, s, bar) || level && parquet.compare_texts(s, bar) == .Equal { d.vals[i] = w.store_value(into, s) }
+        else {
+            let v: i64 = past ?? w.store_value(into, s)
+            past = .Some(v)
+            d.vals[i] = v
+        }
     }
 }
 
