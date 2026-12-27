@@ -1,0 +1,100 @@
+/// `SELECT DISTINCT *`, `EXCEPT` and `GROUP BY ALL` over tables of many columns. A table of groups keeps which keys of a row are
+/// null in one word, so it has room for 63. Past that the last keys become the fields of one struct, which is hashed and
+/// compared in one piece, and each group's are read from it afterwards. DuckDB has a validity byte for every eight columns
+/// of a row (`TupleDataLayout`) and so no such limit.
+namespace engine
+
+priv const MOST_WORDS: u64 = 63
+
+/// How many keys stay as they are where they don't all fit: any key can take two words.
+priv const MOST_KEPT: u64 = 30
+
+/// How many words a key takes at most.
+priv fn key_words(t: exec.Type) -> u64 { if t is .Int | .Bool | .Text | .Double | .Date | .Null { 1 } else { 2 } }
+
+/// How a key of type `t` is kept as a field, if reading it again gives the same value.
+priv fn field_kept(t: exec.Type) -> Option<tabular.Part> {
+    if t is .Interval | .Nested(_) | .Null { return .None }
+    let p = tabular.Part { form: .Value, typ: (try stored_type(t)).ok()?, detail: part_detail(t) }
+    if p.detail.len() == 0 && exec.type_of(p.typ) == .Some(t) { .Some(move p) } else { .None }
+}
+
+/// Which keys of these types go into a struct. None if all of them fit.
+priv fn keys_to_pack(types: Vec<exec.Type>) -> Vec<u64> {
+    let words: u64 = 0
+    for t in types { words += key_words(t) }
+    let out: Vec<u64> = []
+    if words <= MOST_WORDS { return out }
+    let i: u64 = types.len()
+    while i > 0 && types.len() - out.len() > MOST_KEPT {
+        i -= 1
+        if field_kept(types[i]) is .Some(_) { out.push(i) }
+    }
+    out.reverse()
+    out
+}
+
+/// The type of a struct with a field of each of `types`.
+priv fn packed_type(types: Vec<exec.Type>, mut s: Statement) -> exec.Type {
+    let shape: Vec<tabular.Part> = [tabular.Part { form: .Struct, size: types.len() + 1 }]
+    for i in 0..types.len() { if field_kept(types[i]) is .Some(p) { shape.push(tabular.Part { name: "k$i", ..p }) } }
+    for k in 0..s.shapes.len() { if s.shapes[k] == shape { return .Nested(k.to_u32()) } }
+    s.shapes.push(move shape)
+    .Nested((s.shapes.len() - 1).to_u32())
+}
+
+/// `p` with no more keys in a grouping or a comparison of rows than fit.
+priv fn packed_keys(p: Plan, mut s: Statement) -> Plan {
+    let below: Vec<Plan> = p.inputs()
+    if below.len() == 0 { return p.clone() }
+    let out: Plan = p.over([packed_keys(i, mut s) for i in below])
+    match out {
+        .Aggregate { input, agg } if agg.sets.len() == 0 && agg.grouping.len() == 0 => {
+            let types: Vec<exec.Type> = [e.typ for (_, e) in agg.keys]
+            let chosen: Vec<u64> = keys_to_pack(types)
+            if chosen.len() == 0 { return out.clone() }
+            let whole = exec.Ex { op: .Pack, typ: packed_type([types[i] for i in chosen], mut s), args: [agg.keys[i].1.clone() for i in chosen] }
+            s.columns.push(ColumnInfo { name: "", typ: whole.typ })
+            let id: u64 = s.columns.len() - 1
+            let items: Vec<(u64, exec.Ex)> = [(k, exec.Ex.col(k, e.typ)) for (k, e) in agg.keys]
+            for i in 0..chosen.len() { items[chosen[i]].1 = packed_field(id, whole.typ, i, types[chosen[i]]) }
+            for a in agg.aggs { items.push((a.id, exec.Ex.col(a.id, s.columns[a.id].typ))) }
+            let mine: AggInfo = agg.clone()
+            mine.keys = [agg.keys[i].clone() for i in 0..agg.keys.len() if !chosen.contains(i)]
+            mine.keys.push((id, move whole))
+            .Project { input: .Aggregate { input: input.clone(), agg: move mine }, items: move items }
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } if kind != .UnionAll => {
+            let (up, low): (Vec<exec.Type>, Vec<exec.Type>) = ([s.columns[c].typ for c in left_ids], [s.columns[c].typ for c in right_ids])
+            // A side of only nulls takes the type of the other.
+            let types: Vec<exec.Type> = [if up[i] == .Null { low[i] } else if low[i] == .Null || low[i] == up[i] { up[i] } else { .Interval } for i in 0..up.len()]
+            let chosen: Vec<u64> = keys_to_pack(types)
+            if chosen.len() == 0 { return out.clone() }
+            let whole: exec.Type = packed_type([types[i] for i in chosen], mut s)
+            let at: u64 = s.columns.len()
+            for _ in 0..3u64 { s.columns.push(ColumnInfo { name: "", typ: whole }) }
+            let rest: Vec<u64> = [i for i in 0..ids.len() if !chosen.contains(i)]
+            let items: Vec<(u64, exec.Ex)> = [(ids[i], exec.Ex.col(ids[i], types[i])) for i in 0..ids.len()]
+            for i in 0..chosen.len() { items[chosen[i]].1 = packed_field(at, whole, i, types[chosen[i]]) }
+            for i in rest { items[i].1 = exec.Ex.col(ids[i], s.columns[ids[i]].typ) }
+            let (all, l, r): (Vec<u64>, Vec<u64>, Vec<u64>) = ([ids[i] for i in rest], [left_ids[i] for i in rest], [right_ids[i] for i in rest])
+            let a: Plan = side_packed(left, left_ids, up, types, chosen, rest, at + 1, whole)
+            let b: Plan = side_packed(right, right_ids, low, types, chosen, rest, at + 2, whole)
+            all.push(at)
+            l.push(at + 1)
+            r.push(at + 2)
+            .Project { input: .Set { kind: kind, left: move a, right: move b, ids: move all, left_ids: move l, right_ids: move r }, items: move items }
+        }
+        _ => out.clone(),
+    }
+}
+
+priv fn packed_field(id: u64, whole: exec.Type, i: u64, t: exec.Type) -> exec.Ex { call_of(.FieldOf, t, [exec.Ex.col(id, whole), exec.Ex.int(i.to_i64())]) }
+
+/// One side of a comparison: columns `rest` of `ids`, and those of `chosen` as the struct `at`.
+priv fn side_packed(p: Plan, ids: Vec<u64>, has: Vec<exec.Type>, types: Vec<exec.Type>, chosen: Vec<u64>, rest: Vec<u64>, at: u64, whole: exec.Type) -> Plan {
+    let items: Vec<(u64, exec.Ex)> = []
+    for i in rest { if !items.any(|x: (u64, exec.Ex)| -> bool { x.0 == ids[i] }) { items.push((ids[i], exec.Ex.col(ids[i], has[i]))) } }
+    items.push((at, exec.Ex { op: .Pack, typ: whole, args: [if has[i] == .Null { exec.Ex.null(types[i]) } else { exec.Ex.col(ids[i], has[i]) } for i in chosen] }))
+    .Project { input: p.clone(), items: move items }
+}

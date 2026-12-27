@@ -51,6 +51,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [dbt](dbt/README.md) | dbt's own test suite for adapters, on a REST catalog, a folder and a server |
 | [polaris](polaris/README.md) | A real Apache Polaris: `init.sql`, views, maintenance and random changes |
 | [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, keys that run out during a query, and several catalogs at once |
+| [sql-catalog](sql-catalog/README.md) | SQL catalogs in a real PostgreSQL, shared with PyIceberg and Spark: turns, races, lost connections, logins and rights |
 | [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [wasm](wasm/README.md) | The WebAssembly build in Chromium: TPC-H and TPC-DS answers and times against DuckDB-Wasm, catalogs, files, errors and spilling |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |

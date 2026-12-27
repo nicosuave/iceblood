@@ -81,6 +81,7 @@ EXECUTE recent(region := 'eu');
 | `verify_files` | `false` | `true` [verifies](parquet.md#verifying-files) page checksums, UTF-8 text and decimals of data files, as `--verify-files` does |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
+| `home_directory` | `$HOME` | What a leading `~` stands for in the paths of files, `COPY`, `EXPORT`/`IMPORT DATABASE`, `ATTACH` and `allowed_directories`. The place of an Iceberg table is written in full |
 | `enable_external_access` | `true` | `false` blocks external file, URL, `COPY`, `EXPORT`/`IMPORT DATABASE`, and external `ATTACH` access (`ATTACH ':memory:'` stays allowed), except paths permitted by `allowed_directories` or `allowed_paths`. Every file that a table's metadata names is held to the same places. `temp_directory`, secrets and catalogs with an `ENDPOINT` or `OAUTH2_SERVER_URI` elsewhere, `register_table` in a catalog, and log and profile files, and the shell's `.read`, `.output` and `.once` of other files are refused, too. Tables of `--folder` and of catalogs attached before stay available. Monotonic: cannot be re-enabled or reset once `false` (`--safe-mode`) |
 | `allowed_directories` | `[]` | Directory prefixes still permitted when `enable_external_access` is `false`, after canonicalization and symlink/traversal checks. Immutable once `enable_external_access` is `false` |
 | `allowed_paths` | `[]` | Exact file paths still permitted when `enable_external_access` is `false`. Immutable once `enable_external_access` is `false` |
@@ -117,7 +118,7 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | `ENUM(...)` | Yes | `VARCHAR`, declared; in nested types plain `VARCHAR` | `VARCHAR` |
 | `BIT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` | Yes | Same type | Same type |
-| `TIMESTAMP_S`, `TIMESTAMP_MS` | Yes | `TIMESTAMP` | `TIMESTAMP` |
+| `TIMESTAMP_S`, `TIMESTAMP_MS` (`TIMESTAMP(0)`, `TIMESTAMP(3)`) | Yes | `TIMESTAMP`, declared | `TIMESTAMP` |
 | `TIME_NS` | Yes | `VARCHAR`, declared | Same type |
 | `TIMETZ` | Yes | `VARCHAR`, declared | Same type, at `+00` |
 | `INTERVAL` | Yes | `VARCHAR`, declared | Error |

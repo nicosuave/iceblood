@@ -131,6 +131,8 @@ sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
 sql-compare/pair_texts.py 1 80
+sql-compare/extremes.py 1 60
+sql-compare/most_texts.py 5 40
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
 sql-compare/dimensions.py 1 150
@@ -142,6 +144,7 @@ sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
 sql-compare/shared_groups.py 1 12
 sql-compare/wide_order.py 1 40
+sql-compare/wide_rows.py 1 4
 sql-compare/ordered_texts.py 1 25
 sql-compare/left_out.py 1 150
 sql-compare/totals.py 5 200
@@ -218,6 +221,7 @@ writes/by_type.py
 writes/constraints_random.py 1
 writes/trigger_chains.py 1 12
 writes/merge_sources.py 1 100
+functions/csv_parts.py 1 20
 writes/text_order.py 1 12
 writes/text_order.py 1 4 first
 sql-compare/unordered_deep.py 1 150

@@ -1,0 +1,346 @@
+/// Catalogs that are two tables of a database, as Iceberg's JdbcCatalog and PyIceberg's SqlCatalog keep them.
+///
+/// `iceberg_tables` has a row for each table and view, with the place of its current metadata file. A commit writes a new file and then puts
+/// its place into the row, if the row still has the old one. The database makes that atomic, and it is all that writers agree on.
+/// `iceberg_namespace_properties` has a row for each property of a namespace. One without properties has `exists`.
+/// Levels of a namespace are joined by dots.
+/// https://github.com/apache/iceberg/blob/main/core/src/main/java/org/apache/iceberg/jdbc/JdbcUtil.java
+namespace catalog
+
+/// A name's row.
+pub struct Entry {
+    space: str,
+    name: str,
+    place: str,
+    view: bool,
+}
+
+/// A name to be pointed at another metadata file.
+pub struct Swap {
+    pub name: Vec<str>,
+    /// Whether it is a view's.
+    pub view: bool = false,
+    /// The file that it must be at now, or empty if nothing may have the name yet.
+    pub old: str,
+    pub new: str,
+}
+
+pub fn Link.is_sql(c: Link) -> bool { c.given.database is .Some(_) }
+
+priv fn lit(s: str) -> str { pgclient.quote_str(s) }
+
+/// The condition that column `col` starts with `front`, whatever characters that has.
+priv fn starts(col: str, front: str) -> str { "left($col, length(${lit(front)})) = ${lit(front)}" }
+
+priv fn space_of(n: Vec<str>) -> str { std.text.join(n[0..n.len() - 1].to_vec(), ".") }
+
+/// The condition that a row of `iceberg_tables` is table or view `n` of this catalog. The first version of the schema has no column `iceberg_type`,
+/// and then all are tables.
+priv fn Link.row_is(c: Link, n: Vec<str>, view: bool) -> str requires n.len() > 0 {
+    "catalog_name = ${lit(c.given.sql_name)} AND table_namespace = ${lit(space_of(n))} AND table_name = ${lit(n[n.len() - 1])} AND coalesce(to_jsonb(iceberg_tables)->>'iceberg_type', 'TABLE') = '${if view { "VIEW" } else { "TABLE" }}'"
+}
+
+/// What a query for reading answers. A database in which nobody has made the tables yet has a catalog without any.
+priv fn Link.rows(c: Link, text: str, pool: objstore.Pool) -> Vec<Vec<str>> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let all: Vec<pgclient.Answer> = c.run(text, pool) catch {
+        Trouble.Said { code, .. } if code == NO_RELATION => return []
+        t => fail c.trouble(t)
+    }
+    if all.len() == 0 { return [] }
+    [[if v is .Some(x) { x.clone() } else { "" } for v in r] for r in all[0].rows]
+}
+
+/// The rows of `names`, all as of one moment, or none where there is neither a table nor a view.
+pub fn Link.find(c: Link, names: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<Option<Entry>> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let keys: Vec<str> = ["(${lit(space_of(n))}, ${lit(n[n.len() - 1])})" for n in names if n.len() > 1]
+    if keys.len() == 0 { return [.None for _ in names] }
+    let rows: Vec<Vec<str>> = c.rows("SELECT table_namespace, table_name, metadata_location, to_jsonb(t)->>'iceberg_type' FROM iceberg_tables t WHERE catalog_name = ${lit(c.given.sql_name)} AND (table_namespace, table_name) IN (${std.text.join(keys, ", ")})", pool)?
+    let all: Map<str, Entry> = Map.new()
+    for r in rows { all.insert("${r[0]}\0${r[1]}", Entry { space: r[0].clone(), name: r[1].clone(), place: r[2].clone(), view: r[3] == "VIEW" }) }
+    [if n.len() > 1 { all.lookup("${space_of(n)}\0${n[n.len() - 1]}") } else { .None } for n in names]
+}
+
+/// The error for a name that isn't there. Somebody who gave the wrong CATALOG_NAME finds no table at all.
+priv fn Link.not_there(c: Link, name: Vec<str>, pool: objstore.Pool) -> CatalogError needs { objstore.Host, std.sys.Fs } {
+    let other: Vec<Vec<str>> = c.rows("SELECT DISTINCT catalog_name FROM iceberg_tables WHERE NOT EXISTS (SELECT 1 FROM iceberg_tables WHERE catalog_name = ${lit(c.given.sql_name)}) AND NOT EXISTS (SELECT 1 FROM iceberg_namespace_properties WHERE catalog_name = ${lit(c.given.sql_name)}) ORDER BY 1 LIMIT 5", pool) catch { e => return e.clone() }
+    if other.len() == 0 { return .NoTable { name: name.clone() } }
+    .Database { place: c.given.uri.clone(), code: "", message: "iceberg_tables has no tables of a catalog called ${c.given.sql_name}, only of ${std.text.join([r[0].clone() for r in other], ", ")}. ATTACH with CATALOG_NAME says which one is meant" }
+}
+
+/// Reads metadata files side by side, as text. Those of a catalog elsewhere can't be on this machine: see [[Link.check_local]].
+priv fn Link.read_files(c: Link, names: Vec<Vec<str>>, places: Vec<str>, pool: objstore.Pool) -> Vec<Vec<u8>> needs { objstore.Host, std.sys.Fs } fails { CatalogError } requires names.len() == places.len() {
+    for i in 0..places.len() {
+        if places[i].len() == 0 { fail .Database { place: c.given.uri.clone(), code: "", message: "iceberg_tables has no metadata_location for ${std.text.join(names[i], ".")}" } }
+        c.check_place(names[i], places[i])?
+    }
+    if places.len() == 0 { return [] }
+    let got: Vec<Vec<u8>> = pool.read_all(places) catch { e => fail .Store { error: e.clone() } }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..got.len() { out.push(iceberg.plain_metadata(got[i]) catch { e => fail .Metadata { name: names[i].clone(), error: e.clone() } }) }
+    out
+}
+
+/// How often to look for metadata files that commits of others replace and remove in the meantime.
+priv const GONE_TRIES: u64 = 4
+
+/// Where the metadata of tables `names` is.
+priv fn Link.table_places(c: Link, names: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<str> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let found: Vec<Option<Entry>> = c.find(names, pool)?
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        let .Some(e) = found[i] else { fail c.not_there(names[i], pool) }
+        if e.view { fail .NoTable { name: names[i].clone() } }
+        out.push(e.place.clone())
+    }
+    out
+}
+
+/// [[Link.load_all]]. The places come from one query, so the tables are as they were at one moment. A metadata file never changes, so one that was
+/// read before isn't read again.
+pub fn Link.sql_load(mut c: Link, names: Vec<Vec<str>>, pool: objstore.Pool, with_body: bool) -> Vec<Loaded> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let places: Vec<str> = c.table_places(names, pool)?
+    let new: Vec<u64> = [i for i in 0..places.len() if c.find_kept(places[i]) is .None]
+    let texts: Vec<Vec<u8>> = []
+    for k in 0..GONE_TRIES {
+        match (try c.read_files([names[i].clone() for i in new], [places[i].clone() for i in new], pool)) {
+            .Ok(all) => {
+                texts = all.clone()
+                break
+            }
+            .Err(e) => {
+                // With `write.metadata.delete-after-commit.enabled` a few commits are enough for a file to be gone again.
+                let now: Vec<str> = c.table_places(names, pool)?
+                if k + 1 == GONE_TRIES || now == places { fail e.clone() }
+                places = move now
+                new = [i for i in 0..places.len() if c.find_kept(places[i]) is .None]
+            }
+        }
+    }
+    let out: Vec<Option<Loaded>> = [.None for _ in names]
+    for j in 0..new.len() {
+        let i: u64 = new[j]
+        let l: Loaded = c.take_table(names[i], places[i], as_loaded(places[i], texts[j], []), pool)?
+        l.body = as_loaded(places[i], texts[j], [])
+        out[i] = .Some(l.twin(with_body))
+        c.keep_file(places[i], move l)
+    }
+    let all: Vec<Loaded> = []
+    for i in 0..names.len() {
+        if out[i] is .Some(l) { all.push(l.clone()); continue }
+        let .Some(k) = c.find_kept(places[i]) else { fail .NoTable { name: names[i].clone() } }
+        let same: Loaded = c.kept[k].loaded.twin(with_body)
+        for g in same.grants { pool.grant(g) }
+        all.push(move same)
+    }
+    c.forget_old()
+    all
+}
+
+/// [[Link.load_views]].
+pub fn Link.sql_views(c: Link, names: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<Option<(str, str)>> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let found: Vec<Option<Entry>> = c.find(names, pool)?
+    let at: Vec<u64> = [i for i in 0..names.len() if found[i] is .Some(e) && e.view]
+    let places: Vec<str> = [if found[i] is .Some(e) { e.place.clone() } else { "" } for i in at]
+    let texts: Vec<Vec<u8>> = c.read_files([names[i].clone() for i in at], places, pool)?
+    let out: Vec<Option<(str, str)>> = [.None for _ in names]
+    for j in 0..at.len() { out[at[j]] = .Some((places[j].clone(), std.text.from_utf8_lossy(texts[j]))) }
+    out
+}
+
+/// The metadata files of those of `names` that are tables, each with what is in it.
+pub fn Link.sql_texts(c: Link, names: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<(str, Vec<u8>)> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let found: Vec<Option<Entry>> = c.find(names, pool)?
+    let at: Vec<u64> = [i for i in 0..names.len() if found[i] is .Some(e) && !e.view]
+    let places: Vec<str> = [if found[i] is .Some(e) { e.place.clone() } else { "" } for i in at]
+    let texts: Vec<Vec<u8>> = c.read_files([names[i].clone() for i in at], places, pool)?
+    [(places[j].clone(), texts[j].clone()) for j in 0..places.len()]
+}
+
+/// Every namespace there is, as it is written in the tables. One that only has tables in it counts, too.
+priv fn Link.all_spaces(c: Link, pool: objstore.Pool) -> Vec<str> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let who: str = lit(c.given.sql_name)
+    [r[0].clone() for r in c.rows("SELECT table_namespace FROM iceberg_tables WHERE catalog_name = $who UNION SELECT namespace FROM iceberg_namespace_properties WHERE catalog_name = $who ORDER BY 1", pool)?]
+}
+
+priv fn has_space(all: Vec<str>, space: Vec<str>) -> bool {
+    let own: str = std.text.join(space, ".")
+    all.any(|s: str| -> bool { s == own || s.starts_with("$own.") })
+}
+
+/// [[Link.namespaces]].
+pub fn Link.sql_spaces(c: Link, parent: Vec<str>, pool: objstore.Pool) -> Vec<Vec<str>> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let all: Vec<str> = c.all_spaces(pool)?
+    if parent.len() > 0 && !has_space(all, parent) { fail .NoSpace { name: parent.clone() } }
+    let front: str = if parent.len() > 0 { "${std.text.join(parent, ".")}." } else { "" }
+    let out: Vec<Vec<str>> = []
+    for s in all {
+        if !s.starts_with(front) || s.len() == front.len() { continue }
+        let rest: str = s[front.len()..s.len()].clone()
+        let n: Vec<str> = parent.clone()
+        n.push(rest[0..rest.find(".") ?? rest.len()].clone())
+        if !out.contains(n) { out.push(move n) }
+    }
+    out
+}
+
+/// The tables or the views of a namespace.
+pub fn Link.sql_names(c: Link, space: Vec<str>, views: bool, pool: objstore.Pool) -> Vec<Vec<str>> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let rows: Vec<Vec<str>> = c.rows("SELECT table_name, to_jsonb(t)->>'iceberg_type' FROM iceberg_tables t WHERE catalog_name = ${lit(c.given.sql_name)} AND table_namespace = ${lit(std.text.join(space, "."))} ORDER BY 1", pool)?
+    if rows.len() == 0 && !has_space(c.all_spaces(pool)?, space) { fail .NoSpace { name: space.clone() } }
+    let out: Vec<Vec<str>> = []
+    for r in rows {
+        if (r[1] == "VIEW") != views { continue }
+        let n: Vec<str> = space.clone()
+        n.push(r[0].clone())
+        out.push(move n)
+    }
+    out
+}
+
+// ---- Changes ----
+
+/// The tables as Iceberg makes them, in their second version, which can have views.
+priv const MAKE_TABLES: str = "CREATE TABLE IF NOT EXISTS iceberg_tables (catalog_name VARCHAR(255) NOT NULL, table_namespace VARCHAR(255) NOT NULL, table_name VARCHAR(255) NOT NULL, metadata_location VARCHAR(1000), previous_metadata_location VARCHAR(1000), iceberg_type VARCHAR(5), PRIMARY KEY (catalog_name, table_namespace, table_name)); CREATE TABLE IF NOT EXISTS iceberg_namespace_properties (catalog_name VARCHAR(255) NOT NULL, namespace VARCHAR(255) NOT NULL, property_key VARCHAR(255) NOT NULL, property_value VARCHAR(1000), PRIMARY KEY (catalog_name, namespace, property_key))"
+
+/// Makes the tables if they aren't there, and returns whether they have views.
+priv fn Link.prepare(c: Link, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let look: str = "SELECT to_regclass('iceberg_tables') IS NOT NULL AND to_regclass('iceberg_namespace_properties') IS NOT NULL, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('iceberg_tables') AND attname = 'iceberg_type' AND NOT attisdropped)"
+    let now: Vec<Vec<str>> = c.rows(look, pool)?
+    if now.len() > 0 && now[0][0] == "t" { return now[0][1] == "t" }
+    // Of two clients that do this at once one fails, and then finds them there.
+    let made: Result<Vec<pgclient.Answer>, Trouble> = try c.run(MAKE_TABLES, pool, true)
+    now = c.rows(look, pool)?
+    if now.len() > 0 && now[0][0] == "t" { return now[0][1] == "t" }
+    if made is .Err(t) { fail c.trouble(t) }
+    fail .Database { place: c.given.uri.clone(), code: "", message: "iceberg_tables and iceberg_namespace_properties aren't on the search_path of this user" }
+}
+
+/// Points names at other metadata files, all or none. The metadata files are there already.
+pub fn Link.swap(c: Link, xs: Vec<Swap>, pool: objstore.Pool) -> Outcome needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    // Clients that take the rows in one order don't wait for each other in a circle.
+    let order: Vec<Swap> = xs.clone()
+    order.sort_by(|a: Swap, b: Swap| -> std.Ordering { std.text.join(a.name, "\0").cmp(std.text.join(b.name, "\0")) })
+    let typed: bool = if xs.any(|x: Swap| -> bool { x.old.len() == 0 }) { c.prepare(pool)? } else { true }
+    let parts: Vec<str> = []
+    for x in order {
+        if x.view && !typed { fail c.no_views() }
+        parts.push(if x.old.len() > 0 {
+            "UPDATE iceberg_tables SET metadata_location = ${lit(x.new)}, previous_metadata_location = ${lit(x.old)} WHERE ${c.row_is(x.name, x.view)} AND metadata_location = ${lit(x.old)}"
+        } else {
+            let (more, kind): (str, str) = if typed { (", iceberg_type", if x.view { ", 'VIEW'" } else { ", 'TABLE'" }) } else { ("", "") }
+            "INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location$more) VALUES (${lit(c.given.sql_name)}, ${lit(space_of(x.name))}, ${lit(x.name[x.name.len() - 1])}, ${lit(x.new)}, NULL$kind)"
+        })
+    }
+    let all: bool = c.run_all(parts, pool) catch {
+        Trouble.Lost { .. } => return .Unknown
+        Trouble.Said { code, .. } if code == NOT_UNIQUE => return .Conflict { why: "" }
+        Trouble.Said { code, message } if is_in_the_way(code) => return .Conflict { why: message }
+        t => fail c.trouble(t)
+    }
+    if all { .Done } else { .Conflict { why: "" } }
+}
+
+priv fn Link.no_views(c: Link) -> CatalogError { .Database { place: c.given.uri.clone(), code: "", message: "views need a column that iceberg_tables doesn't have here, as an older client made it. ALTER TABLE iceberg_tables ADD COLUMN iceberg_type VARCHAR(5) adds it, and clients that don't know it go on as before" } }
+
+/// How often a change is sent again after its answer got lost.
+priv const LOST_TRIES: u64 = 3
+
+/// Makes a change that is the same made once or twice. Returns how many rows it changed, and whether an answer got lost before.
+priv fn Link.alter(c: Link, text: str, pool: objstore.Pool) -> (u64, bool) needs { objstore.Host, std.sys.Fs } fails { Trouble } {
+    for k in 0..LOST_TRIES {
+        match (try c.run("$LOCK_WAIT; $text", pool, true)) {
+            .Ok(all) => return (if all.len() == 2 { all[1].affected ?? 0 } else { 0 }, k > 0),
+            .Err(.Lost { what }) => if k + 1 == LOST_TRIES { fail .Lost { what: "$what, so the change may have been made" } },
+            .Err(.Unsent { what }) if k > 0 => fail .Lost { what: "$what, and an earlier answer got lost, so the change may have been made" },
+            .Err(t) => fail t.clone(),
+        }
+        std.sys.Clock.sleep(std.time.millis((100 << k).to_i64()))
+    }
+    fail .Lost { what: "no answer" }
+}
+
+/// [[Link.drop_table]] and [[Link.drop_view]].
+pub fn Link.sql_drop(c: Link, name: Vec<str>, view: bool, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let (n, lost) = c.alter("DELETE FROM iceberg_tables WHERE ${c.row_is(name, view)}", pool) catch {
+        Trouble.Said { code, .. } if code == NO_RELATION => return false
+        t => fail c.trouble(t)
+    }
+    n > 0 || lost
+}
+
+/// [[Link.rename_table]] and [[Link.rename_view]].
+pub fn Link.sql_rename(c: Link, from: Vec<str>, to: Vec<str>, view: bool, pool: objstore.Pool) -> Outcome needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    c.needs_space(to, pool)?
+    let (n, lost) = c.alter("UPDATE iceberg_tables SET table_namespace = ${lit(space_of(to))}, table_name = ${lit(to[to.len() - 1])} WHERE ${c.row_is(from, view)}", pool) catch {
+        Trouble.Said { code, .. } if code == NOT_UNIQUE => return .Conflict { why: "${std.text.join(to, ".")} exists already" }
+        t => fail c.trouble(t)
+    }
+    if n == 0 && !lost { fail .NoTable { name: from.clone() } }
+    .Done
+}
+
+/// Fails unless the namespace of `name` is there.
+priv fn Link.needs_space(c: Link, name: Vec<str>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let space: Vec<str> = name[0..name.len() - 1].to_vec()
+    if !has_space(c.all_spaces(pool)?, space) { fail .NoSpace { name: space } }
+}
+
+/// [[Link.create_space]].
+pub fn Link.sql_create_space(c: Link, space: Vec<str>, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    for s in space { if s.len() == 0 || s.contains(".") { fail .Database { place: c.given.uri.clone(), code: "", message: "a schema's name can't be empty or have a dot in it here, as dots join the levels of nested schemas" } } }
+    let _: bool = c.prepare(pool)?
+    if has_space(c.all_spaces(pool)?, space) { return false }
+    let (_, _) = c.alter("INSERT INTO iceberg_namespace_properties (catalog_name, namespace, property_key, property_value) VALUES (${lit(c.given.sql_name)}, ${lit(std.text.join(space, "."))}, 'exists', 'true')", pool) catch {
+        // Another client was faster, or an earlier try whose answer got lost.
+        Trouble.Said { code, .. } if code == NOT_UNIQUE => return false
+        t => fail c.trouble(t)
+    }
+    true
+}
+
+/// [[Link.drop_space]].
+pub fn Link.sql_drop_space(c: Link, space: Vec<str>, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    let (who, own): (str, str) = (lit(c.given.sql_name), std.text.join(space, "."))
+    let (n, lost) = c.alter("DELETE FROM iceberg_namespace_properties p WHERE catalog_name = $who AND namespace = ${lit(own)} AND NOT EXISTS (SELECT 1 FROM iceberg_tables t WHERE t.catalog_name = $who AND (t.table_namespace = ${lit(own)} OR ${starts("t.table_namespace", "$own.")})) AND NOT EXISTS (SELECT 1 FROM iceberg_namespace_properties q WHERE q.catalog_name = $who AND ${starts("q.namespace", "$own.")})", pool) catch {
+        Trouble.Said { code, .. } if code == NO_RELATION => return false
+        t => fail c.trouble(t)
+    }
+    if n > 0 || lost { return true }
+    if !has_space(c.all_spaces(pool)?, space) { return false }
+    fail .Database { place: c.given.uri.clone(), code: "", message: "schema $own isn't empty" }
+}
+
+/// Where a new table or view called `name` goes: to `given`, or else under the location of its namespace, if that has one, or else of the catalog. `.None` if the name
+/// is taken.
+pub fn Link.place_for(c: Link, name: Vec<str>, given: str, pool: objstore.Pool) -> Option<str> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    if c.find([name.clone()], pool)?[0] is .Some(_) { return .None }
+    c.needs_space(name, pool)?
+    if given.len() > 0 { return .Some(given.clone()) }
+    let own: Vec<Vec<str>> = c.rows("SELECT property_value FROM iceberg_namespace_properties WHERE catalog_name = ${lit(c.given.sql_name)} AND namespace = ${lit(space_of(name))} AND property_key = 'location'", pool)?
+    let last: str = name[name.len() - 1].clone()
+    let at: str = if own.len() > 0 && own[0][0].len() > 0 { "${trim_slash(own[0][0])}/$last" } else {
+        if c.given.warehouse.len() == 0 { fail .Database { place: c.given.uri.clone(), code: "", message: "new tables have no place to go. ATTACH 's3://bucket/warehouse' AS ${c.given.name} names one for all, and CREATE TABLE ... WITH (location = '...') for one" } }
+        "${trim_slash(c.given.warehouse)}/${std.text.join(name[0..name.len() - 1].to_vec(), "/")}/$last"
+    }
+    // A table that was renamed keeps its files where they are. Two tables in one place would take each other's for orphans.
+    let taken: Vec<Vec<str>> = c.rows("SELECT 1 FROM iceberg_tables WHERE ${starts("metadata_location", "$at/")} LIMIT 1", pool)?
+    if taken.len() == 0 { return .Some(at) }
+    let id: std.Uuid = std.Uuid.v4() catch { _ => fail .Database { place: c.given.uri.clone(), code: "", message: "there are no random numbers for a new table's place" } }
+    .Some("$at-${id.text()}")
+}
+
+/// [[Link.register_table]].
+pub fn Link.sql_register(mut c: Link, name: Vec<str>, file: str, pool: objstore.Pool) -> Option<Held> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    c.needs_space(name, pool)?
+    let text: Vec<u8> = c.read_files([name.clone()], [file.clone()], pool)?[0].clone()
+    let l: Loaded = c.take_table(name, file, as_loaded(file, text, []), pool)?
+    match c.swap([Swap { name: name.clone(), old: "", new: file.clone() }], pool)? {
+        .Done => {}
+        .Conflict { .. } => return .None,
+        .Unknown => {
+            let now: Option<Entry> = c.find([name.clone()], pool)?[0].clone()
+            if !(now is .Some(e) && e.place == file) { fail .Database { place: c.given.uri.clone(), code: "", message: "the answer got lost, so ${std.text.join(name, ".")} may be registered in a moment" } }
+        }
+    }
+    .Some(Held { table: l.table.clone(), text: move text, place: file.clone() })
+}

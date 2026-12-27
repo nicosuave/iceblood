@@ -39,7 +39,7 @@ SELECT * FROM glob('data/*');
 | `can_have_nan` | Accepted for compatibility: files whose statistics leave out `NaN` counts are never pruned wrongly, with or without it |
 | `allow_empty` | Return zero rows instead of an error when a glob matches no files |
 
-Without `union_by_name`, the schema of the first file governs the query; subsequent files missing a referenced column or using an incompatible type, nested ones included, fail the query, where DuckDB casts. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
+Without `union_by_name`, the schema of the first file governs the query, and a later file that lacks a referenced column fails it. Values of other types are cast to those of the first file, as in DuckDB, if there are at most 64 files. With more, or with types that have no cast or nested ones that differ, queries that read the column fail. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
 
 As in DuckDB, a column whose name an earlier one has in any case gets a number: `a`, `A`, `a` are read as `a`, `A_1`, `a_2`. `"a.b"` is the column of that name, and `a.b` the field `b` of the struct `a`.
 

@@ -24,7 +24,7 @@ def near(got, want):
 
 
 with tempfile.TemporaryDirectory() as d:
-    n, h = pick([3000, 200000, 400000]), lambda q: f"(hash(i * {rnd.randrange(1, 9999, 2)}) % {q})"
+    n, h = pick([3000, 200000, 400000, 1500000]), lambda q: f"(hash(i * {rnd.randrange(1, 9999, 2)}) % {q})"
     con.execute(f"""COPY (SELECT i, {h(pick([1, 7, 90]))}::BIGINT AS g, {h(pick([700, 5000, 60000]))}::INTEGER AS many, 'k' || {h(40)} AS name, DATE '2024-01-01' + {h(300)}::INTEGER AS day,
         {h(1 << 40)}::BIGINT AS a, CASE WHEN {h(3)} <> 0 THEN {h(9000)}::INTEGER END AS b, {h(300)}::BIGINT AS few, CASE WHEN {h(5)} <> 0 THEN 'text ' || {h(30000)} END AS s, {h(20000)}::DOUBLE / 4 - 100 AS d,
         {h(1 << 50)}::HUGEINT * 1000000007 * 4096 AS w, CASE WHEN {h(9)} < 0 THEN 1 END AS none FROM range({n}) r(i)) TO '{d}/t.parquet' (ROW_GROUP_SIZE {pick([20000, 122880])})""")

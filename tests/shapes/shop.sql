@@ -115,4 +115,6 @@ orders above the median of their category by a subquery: select count(*) from {s
 average of the customers' median prices by country: select country, avg((select median(price) from {s} s where s.customer_id = c.customer_id)) from {c} c group by 1
 customers with most kinds of products bought: select customer_id, count(*) from (select customer_id, product_id from {s} qualify row_number() over (partition by customer_id, product_id order by ts desc) = 1) group by 1 order by 2 desc, 1 limit 10
 last events of sessions by category: select category, sum(price) from {s} a where not exists (select 1 from {s} b where b.session_id = a.session_id and b.ts > a.ts) group by 1
+revenue of the first categories: select category, sum(price) from {s} group by all order by all limit 10
+events of the first categories by device: select category, device, count(*) from {s} group by all order by all limit 10
 customers never seen with a bad price: select category, sum(price) from {s} a where not exists (select 1 from {s} b where b.customer_id = a.customer_id and b.price < 0) group by 1
