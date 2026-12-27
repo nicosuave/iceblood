@@ -223,7 +223,8 @@ def ctrl_c():
 @check
 def progress():
     d = tempfile.mkdtemp()
-    t = Terminal(BIN, "--folder", d + "/lake", cols=60)
+    # One worker, so that the query lasts for enough redraws on any machine.
+    t = Terminal(BIN, "--folder", d + "/lake", "--workers", "1", cols=60)
     t.prompt()
     t.run("create table big as select range as a, hash(range) as h from range(3000000);")
     slow = "select count(distinct md5(h::varchar)) as n from big;"
