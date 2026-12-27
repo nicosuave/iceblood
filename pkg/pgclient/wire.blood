@@ -1,0 +1,158 @@
+/// The socket under a connection: never blocking, each wait bounded.
+namespace pgclient
+
+/// Everything the client asks of the machine.
+pub bundle pgclient.Host = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live
+}
+
+/// The most a wait lasts before the caller is asked whether to stop.
+priv const HEAR_NS: u64 = 20_000_000
+priv const READ_CHUNK: u64 = 65_536
+/// The most text of the server that is read before a login is complete.
+priv const MOST_BEFORE_LOGIN: u64 = 65_536
+
+pub enum Wire {
+    Gone
+    Plain { fd: std.os.Fd }
+    Tls { s: tls.io.Stream }
+}
+
+/// Why nothing more comes or goes.
+pub enum Broken {
+    Ended { what: str }
+    TimedOut
+    Stopped
+}
+
+/// A socket with what has arrived on it.
+pub struct Line {
+    priv wire: Wire,
+    priv poller: std.sys.Poller,
+    /// What has arrived and wasn't taken yet: `rx[at..]`.
+    priv rx: std.bytes.Bytes,
+    priv at: u64,
+}
+
+pub fn Line.put(mut l: Line, move w: Wire) needs { std.sys.Net } { drop_wire(std.mem.replace<Wire>(mut l.wire, move w)) }
+
+pub fn Line.take(mut l: Line) -> Wire { std.mem.replace<Wire>(mut l.wire, .Gone) }
+
+priv fn drop_wire(move w: Wire) needs { std.sys.Net } {
+    match move w {
+        .Gone => {}
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Tls { s } => s.close()
+    }
+}
+
+pub fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { wire, poller, .. } = move l
+    drop_wire(move wire)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+priv fn wants(writing: bool) -> std.sys.Interest {
+    let r: std.sys.Interest = std.sys.Interest.of(.Readable)
+    if writing { r.with(.Writable) } else { r }
+}
+
+/// Waits until `p` reports its socket, `until` has come, or `stopped` says so.
+priv fn await_event(mut p: std.sys.Poller, until: u64, stopped: || -> bool from {}) needs { std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if stopped() { fail .Stopped }
+        let now: u64 = std.sys.Clock.now()
+        if now >= until { fail .TimedOut }
+        let n: u64 = std.sys.Poll.wait(mut p, mut events, .Some(std.num.min(until - now, HEAR_NS))) catch { _ => fail .Ended { what: "the socket can't be polled" } }
+        if n > 0 { return }
+    }
+}
+
+pub fn Line.wait(mut l: Line, writing: bool, until: u64, stopped: || -> bool from {}) needs { std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let set: bool = match l.wire {
+        .Gone => false
+        .Plain { fd } => (try std.sys.Poll.modify_fd(mut l.poller, fd.borrow(), std.sys.Token { raw: 0 }, wants(writing))) is .Ok(_)
+        .Tls { s } => (try std.sys.Poll.modify_fd(mut l.poller, s.borrow_fd(), std.sys.Token { raw: 0 }, wants(writing))) is .Ok(_)
+    }
+    if !set { fail .Ended { what: "the connection is closed" } }
+    await_event(mut l.poller, until, stopped)?
+}
+
+/// Sends all of `bytes`. What the server says meanwhile is kept, or neither side could go on once both socket buffers are full.
+pub fn Line.send(mut l: Line, bytes: [u8], until: u64, stopped: || -> bool from {}) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let sent: u64 = 0
+    loop {
+        let more: bool = match l.take() {
+            .Gone => fail .Ended { what: "the connection is closed" }
+            .Plain { fd } => {
+                let broke: bool = false
+                while sent < tx.len() {
+                    let n: u64 = std.sys.Net.send_from(fd, tx, sent) catch { e => { broke = !(e.kind is .WouldBlock); break } }
+                    if n == 0 { break }
+                    sent += n
+                }
+                l.put(.Plain { fd: move fd })
+                if broke { fail .Ended { what: "the server closed the connection" } }
+                sent < tx.len()
+            }
+            .Tls { s } => {
+                let (t, flow): (tls.io.Stream, tls.io.Flow) = if sent < tx.len() { s.write(tx.view_of()) } else {
+                    let f: tls.io.Flush = s.flush()
+                    (move s, if f is .Failed { error } { tls.io.Flow.Failed { error: error } } else { tls.io.Flow.Blocked })
+                }
+                if flow is .Moved { .. } { sent = tx.len() }
+                let left: bool = t.wants_write() || sent < tx.len()
+                l.put(.Tls { s: move t })
+                if flow is .Failed { .. } { fail .Ended { what: "the server closed the connection" } }
+                left
+            }
+        }
+        if !more { return }
+        l.wait(true, until, stopped)?
+        let _ = l.receive()?
+    }
+}
+
+/// Reads what is there, and returns whether that was anything.
+pub fn Line.receive(mut l: Line) -> bool needs { std.sys.Net } fails { Broken } {
+    let before: u64 = l.rx.len()
+    match l.take() {
+        .Gone => fail .Ended { what: "the connection is closed" }
+        .Plain { fd } => {
+            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut l.rx, READ_CHUNK)
+            l.put(.Plain { fd: move fd })
+            match got {
+                .Ok(0) => fail .Ended { what: "the server closed the connection" }
+                .Ok(_) => {}
+                .Err(e) => if !(e.kind is .WouldBlock) { fail .Ended { what: "the connection broke" } }
+            }
+        }
+        .Tls { s } => {
+            let (t, flow): (tls.io.Stream, tls.io.Flow) = s.read(mut l.rx)
+            l.put(.Tls { s: move t })
+            match flow {
+                .Moved { .. } | .Blocked => {}
+                .Ended => fail .Ended { what: "the server closed the connection" }
+                .Failed { error } => fail .Ended { what: "TLS failed ($error)" }
+            }
+        }
+    }
+    l.rx.len() > before
+}
+
+/// Waits until `n` bytes are there. Memory grows with what arrives, not with what the server announces.
+pub fn Line.fill(mut l: Line, n: u64, until: u64, stopped: || -> bool from {}) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    if l.rx.len() - l.at >= n { return }
+    if l.at > 0 {
+        l.rx.consume(l.at)
+        l.at = 0
+    }
+    while l.rx.len() < n {
+        // Decrypted records may wait inside the stream, which the poller doesn't see, so read first.
+        if !l.receive()? { l.wait(false, until, stopped)? }
+        else if std.sys.Clock.now() >= until { fail .TimedOut }
+    }
+}

@@ -1,0 +1,203 @@
+/// One limit on bulk requests for all engines of a server.
+///
+/// The engines share one link. With a [[Gate]] each, eight cold queries opened up to eight times as many connections as the link takes,
+/// and each controller saw its bandwidth change with what the others did. So the gate is in a file in the memory that they share, and
+/// whoever moves its network along steps it with the sum of what all have in flight and what all received. An engine keeps a copy for
+/// its own loops, and looks at the file at most every [[MEET_NS]].
+///
+/// The limit is divided by need ([[part_for]]): each engine that has requests waiting may have an equal part, and what one leaves of its
+/// part is for the others. That is max-min fairness, as ClickHouse's `FairPolicy` has it, but over requests in flight, not bytes sent. An
+/// engine alone has all of it. One that comes later gets its part at once, and the others are over theirs until some of their requests end,
+/// since a request in flight can't be taken back.
+///
+/// An engine has a seat in the file, which it takes when it has something to report and which is anybody's once it is [[GONE_NS]] old.
+/// So an engine that was killed holds its part no longer than that, and the lock on the file goes with its process. If the lock is taken,
+/// or the file is gone with the server, an engine goes by what it knew last.
+namespace objstore
+
+/// The file: [[HUB_WORDS]] numbers for the gate, then [[SEAT_WORDS]] for each seat.
+priv const HUB: str = "gate"
+priv const HUB_WORDS: u64 = 24
+priv const SEAT_WORDS: u64 = 5
+priv const SEATS: u64 = 128
+
+/// How often an engine looks at the file while it has requests in flight, and how soon again if some wait for room or the lock was taken.
+priv const MEET_NS: u64 = 1_000_000
+priv const SOON_MEET_NS: u64 = 200_000
+/// A seat that wasn't renewed for so long counts for nothing. Its engine decodes, so what it asked for waits in its sockets and leaves
+/// the link alone, or it is gone.
+priv const GONE_NS: u64 = 500_000_000
+/// An engine is taken to want more for so long after a request had to wait.
+priv const WANT_NS: u64 = 20_000_000
+
+/// What a pool knows of the others.
+priv struct Hub {
+    priv path: str,
+    priv id: u64,
+    /// When it last looked, and what it said it has in flight.
+    priv at: u64 = 0,
+    priv told: u64 = 0,
+    /// Bytes received that the others don't know of.
+    priv came: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+priv struct GateSeat {
+    priv id: u64 = 0,
+    priv at: u64 = 0,
+    priv held: u64 = 0,
+    priv coming: u64 = 0,
+    priv denied_ns: u64 = 0,
+}
+
+priv fn GateSeat.is_fresh(s: GateSeat, now: u64) -> bool { s.id > 0 && now < s.at + GONE_NS }
+
+priv fn GateSeat.wants(s: GateSeat, now: u64) -> bool { s.denied_ns > 0 && now < s.denied_ns + WANT_NS }
+
+priv fn new_hub(dir: str) -> Option<Hub> needs { std.sys.Fs } {
+    if dir.len() == 0 { return .None }
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    .Some(Hub { path: "$dir/$HUB", id: std.hash.xxh64(std.bytes.of_str("$pid $nonce"), 0) | 1 })
+}
+
+priv fn with_news(h: Hub, came: u64) -> Hub {
+    let out: Hub = h.clone()
+    out.came += came
+    out
+}
+
+/// How much weight an engine may have in flight when `others` share `limit` with it.
+priv fn part_for(others: [GateSeat], limit: u64, now: u64) -> u64 {
+    let busy: u64 = 1
+    for s in others { if s.held > 0 || s.wants(now) { busy += 1 } }
+    let fair: u64 = std.num.max(limit / busy, FULL)
+    let taken: u64 = 0
+    for s in others { taken += if s.wants(now) { std.num.max(s.held, fair) } else { s.held } }
+    std.num.max(fair, std.u64.saturating_sub(limit, taken))
+}
+
+/// Tells the other engines what this one has in flight and what it received, and hears how much more it may ask for.
+priv fn meet(mut l: Loop, now: u64) needs { std.sys.Fs } {
+    let want: u64 = 0
+    for i in l.queue_at..l.queue.len() { if want < l.window * FULL { want += weight(l.queue[i]) } }
+    let waits: bool = want > 0 || l.later.len() > 0
+    let trip: u64 = l.stats.ttfb_ns
+    let due: Option<(Hub, Gate)> = Shared.with_mutex<Board, Option<(Hub, Gate)>>(l.board, |mut b: Board| -> Option<(Hub, Gate)> {
+        let .Some(h) = b.hub.clone() else { return .None }
+        if !waits && b.gate.held == 0 && h.told == 0 && h.came == 0 { return .None }
+        let short: bool = waits && b.gate.held + want > own_limit(b.gate) || b.gate.held == 0
+        if now < h.at + (if short { SOON_MEET_NS } else { MEET_NS }) { return .None }
+        let next: Hub = h.clone()
+        next.at = now
+        next.came = 0
+        next.told = b.gate.held
+        b.hub = .Some(move next)
+        .Some((h.clone(), b.gate.clone()))
+    })
+    let .Some((h, g)) = due else { return }
+    let met: Result<Gate, std.sys.IoError> = try meet_at(h, g, want, now, trip)
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| {
+        match met {
+            .Ok(x) => take_words(mut b.gate, gate_words(x), x.room),
+            .Err(_) => if b.hub.clone() is .Some(k) {
+                let back: Hub = with_news(k, h.came)
+                back.told = std.num.max(h.told, 1)
+                b.hub = .Some(move back)
+            }
+        }
+    })
+}
+
+/// The gate after `g`, this engine's copy, was added to the one in the file, with this engine's room.
+priv fn meet_at(h: Hub, g: Gate, want: u64, at: u64, trip: u64) -> Gate needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(h.path, .ReadWriteCreate)?
+    // Closing it ends the lock.
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, (HUB_WORDS + SEATS * SEAT_WORDS) * 8, mut b)?
+    let words: Vec<u64> = words_of(b.view_of())
+    let all: Gate = g.clone()
+    if words.len() >= HUB_WORDS && words[0] > 0 { take_words(mut all, words[0..HUB_WORDS], 0) }
+    // Others may have been here since `at`.
+    let now: u64 = if words.len() >= HUB_WORDS { std.num.max(at, words[HUB_WORDS - 1]) } else { at }
+    let others: Vec<GateSeat> = []
+    let mine: u64 = SEATS
+    let oldest: u64 = 0
+    let least: u64 = std.u64.MAX
+    for i in 0..SEATS {
+        let s: GateSeat = seat_at(words, i)
+        if s.id == h.id { mine = i } else if s.is_fresh(now) { others.push(s) }
+        if s.at < least {
+            least = s.at
+            oldest = i
+        }
+        if s.id == 0 { break }
+    }
+    if mine == SEATS { mine = oldest }
+    all.held = g.held
+    all.coming = g.coming
+    all.denied_ns = g.denied_ns
+    for s in others {
+        all.held += s.held
+        all.coming += s.coming
+        all.denied_ns = std.num.max(all.denied_ns, s.denied_ns)
+    }
+    all.bytes += h.came
+    step_gate(mut all, now, trip)
+    meter_gate(mut all, now)
+    all.room = part_for(others, all.limit, now)
+    // What it is about to start counts at once, so that two engines don't take the same room.
+    let claimed: u64 = std.num.max(g.held, std.num.min(g.held + want, all.room))
+    let out: Vec<u8> = []
+    let head: Vec<u64> = gate_words(all)
+    head[HUB_WORDS - 1] = now
+    for x in head { push_u64(mut out, x) }
+    let _ = std.sys.Fs.write_at(fd, 0, out)?
+    let seat: Vec<u8> = []
+    for x in [h.id, now, claimed, g.coming, g.denied_ns] { push_u64(mut seat, x) }
+    let _ = std.sys.Fs.write_at(fd, (HUB_WORDS + mine * SEAT_WORDS) * 8, seat)?
+    all
+}
+
+priv fn words_of(b: [u8]) -> Vec<u64> { [std.bytes.load_u64_le(b, i * 8) for i in 0..b.len() / 8] }
+
+/// Seat `i`, which is empty past the end of the file.
+priv fn seat_at(words: Vec<u64>, i: u64) -> GateSeat {
+    let k: u64 = HUB_WORDS + i * SEAT_WORDS
+    if k + SEAT_WORDS > words.len() { return GateSeat {} }
+    GateSeat { id: words[k], at: words[k + 1], held: words[k + 2], coming: words[k + 3], denied_ns: words[k + 4] }
+}
+
+/// What engines share of a gate: all but what each has in flight. The last word is for the time.
+priv fn gate_words(g: Gate) -> Vec<u64> {
+    let phase: u64 = match g.phase { .First => 0, .Up => 1, .Down => 2, .Hold => 3, .Probe => 4, .Dip => 5 }
+    let flags: u64 = (if g.exact { 1 } else { 0 }) | (if g.timing { 2 } else { 0 }) | (if g.found { 4 } else { 0 }) | (if g.dips { 8 } else { 0 })
+    [g.limit, g.most, g.least, g.bytes, g.trip_ns, g.trip_bytes, phase, flags, g.best, g.best_bps, g.tried, g.from_ns, g.from_bytes, g.bps, g.meter_ns, g.meter_bytes, g.probe_at, g.pause_ns, 0, 0, 0, 0, 0, 0]
+}
+
+/// Puts what [[gate_words]] gave into `g`.
+priv fn take_words(mut g: Gate, w: [u64], room: u64) requires w.len == 24 {
+    g.limit = w[0]
+    g.most = w[1]
+    g.least = w[2]
+    g.bytes = w[3]
+    g.trip_ns = w[4]
+    g.trip_bytes = w[5]
+    g.phase = match w[6] { 0 => .First, 1 => .Up, 2 => .Down, 3 => .Hold, 4 => .Probe, _ => .Dip }
+    g.exact = w[7] & 1 > 0
+    g.timing = w[7] & 2 > 0
+    g.found = w[7] & 4 > 0
+    g.dips = w[7] & 8 > 0
+    g.best = w[8]
+    g.best_bps = w[9]
+    g.tried = w[10]
+    g.from_ns = w[11]
+    g.from_bytes = w[12]
+    g.bps = w[13]
+    g.meter_ns = w[14]
+    g.meter_bytes = w[15]
+    g.probe_at = w[16]
+    g.pause_ns = w[17]
+    g.room = room
+}

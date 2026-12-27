@@ -8,19 +8,49 @@ import { encode } from './values.js'
 /** The names of `Client.open` for the options, which are named as in the package for Node.js. */
 const OPTIONS = { module: 'module', memory: 'memory', cacheMemory: 'cache', connections: 'connections', folder: 'folder', jspi: 'suspend' }
 
-/** The record batches of an Arrow stream that is all here. */
+// Iteration and cancel() release results deterministically. Also reclaim abandoned cursors.
+const abandoned = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(({ client, cursor }) => client.read(cursor, true).catch(() => {}))
+  : undefined
+
+/** Each reply is a separate IPC stream, so earlier batches can be collected as soon as the caller lets go. */
 class Batches {
-  constructor(stream) {
+  constructor(stream, client, cursor, lost) {
+    this.client = client
+    this.cursor = cursor
+    this.lost = lost
+    if (cursor) abandoned?.register(this, { client, cursor }, this)
     this.reader = arrow.RecordBatchReader.from(stream).open()
     this.schema = this.reader.schema
   }
 
-  next() {
-    return this.reader?.next().value ?? undefined
+  async next() {
+    const batch = this.reader?.next().value
+    if (batch) return batch
+    this.reader = undefined
+    if (!this.cursor) return undefined
+    try {
+      const { arrow: stream, more } = await this.client.read(this.cursor, false)
+      if (!more) this.release()
+      this.reader = arrow.RecordBatchReader.from(stream).open()
+      return this.reader.next().value
+    } catch (e) {
+      if (e.sqlstate === LOST) this.lost()
+      await this.cancel().catch(() => {})
+      throw e
+    }
   }
 
-  cancel() {
+  release() {
+    this.cursor = undefined
+    abandoned?.unregister(this)
+  }
+
+  async cancel() {
     this.reader = undefined
+    const cursor = this.cursor
+    this.release()
+    if (cursor) await this.client.read(cursor, true)
   }
 }
 
@@ -56,9 +86,9 @@ export class Connection {
     if (typeof sql !== 'string') throw new TypeError('the SQL is a string')
     if (options?.signal) throw new TypeError("a statement can't be cancelled in the browser: close() ends it with the connection")
     try {
-      const { arrow: stream, stats } = await this.#client.query(sql, encode(parameters))
+      const { arrow: stream, stats } = await this.#client.query(sql, encode(parameters), true)
       if (!stats?.types) return new Result()
-      const rows = new Batches(stream)
+      const rows = new Batches(stream, this.#client, stats.cursor, () => this.#end())
       return new Result(rows, { schema: rows.schema, types: stats.types, rowCount: stats.rows, bigint: this.#bigint })
     } catch (e) {
       if (e.sqlstate === LOST) this.#end()

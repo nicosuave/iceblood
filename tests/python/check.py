@@ -261,6 +261,53 @@ def check_attach():
         raises(iceblood.OperationalError, lambda: c.sql("SELECT * FROM lake.a.b"))
 
 
+def check_pipe_input_limits():
+    """No payload or EOF should be necessary to reject an impossible frame."""
+    from iceblood.engine import Engine
+    header = (2**64 - 1).to_bytes(8, "little")
+    for raw in (header, (2).to_bytes(8, "little") + b"{}" + header):
+        engine = Engine(["--no-init"])
+        try:
+            engine._process.stdin.write(raw)
+            assert engine._process.wait(timeout=10) == 1
+            engine._errors.seek(0)
+            assert b"too much input" in engine._errors.read()
+        finally:
+            engine.close()
+
+
+def check_pipe_without_reader():
+    """A broken reply cannot wait for another command, even if stdin is still open."""
+    from iceblood.engine import Engine
+    engine = Engine(["--no-init"])
+    try:
+        engine._process.stdout.close()
+        engine.ask(1, "select 1")
+        assert engine._process.wait(timeout=10) == 1
+    finally:
+        engine.close()
+
+
+def check_queued_stops():
+    """Both requests were sent before either stop. The second must not mask the first."""
+    from iceblood.engine import Engine
+    engine = Engine(["--no-init"])
+    timeout = threading.Timer(10, engine._process.kill)
+    timeout.start()
+    try:
+        engine.ask(1, LONG)
+        engine.ask(2, LONG)
+        engine.stop(1)
+        engine.stop(2)
+        for _ in range(2):
+            assert engine.read_json()["error"]["sqlstate"] == "57014"
+        engine.ask(3, "select 1")
+        assert engine.read_json()["rows"] == 1
+    finally:
+        timeout.cancel()
+        engine.close()
+
+
 def check_interrupt():
     with connect() as c:
         for _ in range(3):

@@ -1,9 +1,12 @@
 // The notebook's page: draws what the window presents on a canvas, passes it events, and carries messages between it and the
 // engine in engine.js.
-import { Canvas } from './canvas.js'
+import { Canvas, checkLayout } from './canvas.js'
+import { controls, editing } from './access.js'
 import { FILES } from './host.js'
 
 const canvas = document.querySelector('canvas')
+const editor = document.querySelector('#editor')
+const access = document.querySelector('#access')
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const mac = /Mac|iPhone|iPad/.test(navigator.platform)
@@ -130,6 +133,7 @@ const draw = {
 function fit(z = zoom) {
   zoom = z
   surface.fit(zoom)
+  access.style.transform = `scale(${zoom})`
   const [w, h] = [surface.width, surface.height]
   send(2, 0, w * 16, h * 16)
   api.notebook_resize(page, w, h)
@@ -149,6 +153,11 @@ const at = (e) => {
 }
 const button = (e) => ({ 0: 0, 1: 2, 2: 1 })[mac && e.ctrlKey && e.button === 0 ? 2 : e.button] << 16
 const KEYS = { Tab: 9, Enter: 13, Escape: 27, Backspace: 127, ArrowUp: 0xf700, ArrowDown: 0xf701, ArrowLeft: 0xf702, ArrowRight: 0xf703, Delete: 0xf728, Home: 0xf729, End: 0xf72b, PageUp: 0xf72c, PageDown: 0xf72d }
+
+function insert(text) {
+  if (text) lend(encoder.encode(text), (p, n) => api.notebook_paste(page, p, n))
+  draw.soon()
+}
 
 function listen() {
   // A finger that moves scrolls what is under it, and goes on for a while when it lifts. One that doesn't is a click.
@@ -206,8 +215,8 @@ function listen() {
     },
     { passive: false },
   )
-  canvas.onkeydown = (e) => {
-    if (e.isComposing) return
+  canvas.onkeydown = editor.onkeydown = (e) => {
+    if (e.isComposing || e.keyCode === 229 || (e.key === 'Tab' && e.target === canvas)) return
     const m = mods(e) | (e.repeat ? 16 : 0)
     if (KEYS[e.key]) {
       e.preventDefault()
@@ -225,9 +234,7 @@ function listen() {
   }
   addEventListener('paste', (e) => {
     e.preventDefault()
-    const text = e.clipboardData.getData('text/plain')
-    if (text) lend(encoder.encode(text), (p, n) => api.notebook_paste(page, p, n))
-    draw.soon()
+    insert(e.clipboardData.getData('text/plain'))
   })
   addEventListener('resize', () => fit())
   addEventListener('dragover', (e) => e.preventDefault())
@@ -262,7 +269,8 @@ async function open() {
   const given = linked()
   const text = given ?? load(notebook, 'text')
   const env = {
-    ...surface.imports(),
+    ...surface.imports(controls(access, () => api.memory.buffer, send)),
+    notebook_editor: editing(canvas, editor, bytesAt, insert, send),
     notebook_ask: (p, n) => engine.ask(decoder.decode(bytesAt(p, n))),
     notebook_copy: (p, n) => copy(decoder.decode(bytesAt(p, n))),
     notebook_link: (p, n) => copy(linkTo(decoder.decode(bytesAt(p, n)))),
@@ -271,6 +279,7 @@ async function open() {
   }
   api = (await WebAssembly.instantiate(module, { env })).exports
   api.__wasm_call_ctors?.()
+  checkLayout(api)
   surface.fit(1)
   const dark = matchMedia('(prefers-color-scheme: dark)').matches
   const [name, body] = [encoder.encode(given === null ? notebook : 'query.sql'), encoder.encode(await text)]

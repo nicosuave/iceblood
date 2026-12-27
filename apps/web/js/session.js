@@ -5,6 +5,18 @@ import { Host, canSuspend } from './host.js'
 const MB = 1_000_000
 const NOTHING = new Uint8Array()
 
+// Host already made independent copies of these slices before the engine reused its buffers.
+function join(rows) {
+  const arrow = new Uint8Array(rows.reduce((n, row) => n + row.length, 0))
+  let at = 0
+  for (const row of rows) {
+    arrow.set(row, at)
+    at += row.length
+  }
+  rows.length = 0
+  return arrow
+}
+
 export class Session {
   #host
   #exports
@@ -69,9 +81,26 @@ export class Session {
    * Uint8Array with an IPC stream, empty for ATTACH and the like. `values` is an IPC stream of one row, whose column k is the last
    * statement's parameter k.
    */
-  async query(sql, values = NOTHING) {
-    const { rows, stats } = await this.#next(sql, 0, values)
-    return { arrow: new Uint8Array(await new Blob(rows).arrayBuffer()), stats }
+  async query(sql, values = NOTHING, paged = false) {
+    const { rows, stats } = await this.#next(sql, 0, values, paged)
+    return { arrow: join(rows), stats }
+  }
+
+  /** Pull the next Arrow batch, or release the unread result. Serialize against a query suspended in JSPI. */
+  read(cursor, cancel) {
+    const turn = this.#last.then(() => {
+      const answer = (this.#host.answer = { rows: [], error: null })
+      let status
+      try {
+        status = this.#exports.web_read(this.#handle, BigInt(cursor), cancel)
+      } catch (e) {
+        throw this.#stopped(e)
+      }
+      if (status < 0) throw new QueryError(answer.error)
+      return { arrow: join(answer.rows), more: status > 0 }
+    })
+    this.#last = turn.catch(() => {})
+    return turn
   }
 
   /**
@@ -84,17 +113,17 @@ export class Session {
   }
 
   // Calls run one after another.
-  #next(sql, most, values) {
-    const turn = this.#last.then(() => this.#query(sql, most, values))
+  #next(sql, most, values, paged = false) {
+    const turn = this.#last.then(() => this.#query(sql, most, values, paged))
     this.#last = turn.catch(() => {})
     return turn
   }
 
-  async #query(sql, most, values) {
+  async #query(sql, most, values, paged) {
     const answer = (this.#host.answer = { rows: [], error: null, stats: null, text: null })
     let failed
     try {
-      failed = await this.#lend(sql, (at, n) => this.#lend(values, (from, size) => this.#run(this.#handle, at, n, from, size, most)))
+      failed = await this.#lend(sql, (at, n) => this.#lend(values, (from, size) => this.#run(this.#handle, at, n, from, size, most, paged)))
     } catch (e) {
       throw this.#stopped(e)
     }

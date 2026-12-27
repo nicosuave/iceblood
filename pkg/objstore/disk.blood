@@ -15,10 +15,11 @@
 /// speed don't matter there, and the directory is gone with the server.
 ///
 /// There a process also says what it is fetching, by an empty file `OFFSET-LENGTH-w`. Others that want the same
-/// do something else first and look again later, as with the downloader of a file segment in ClickHouse. After
-/// [[PATIENCE_NS]] they no longer wait, since the process may be stuck or gone. A claim lasts only while its bytes are
-/// in flight: a process that held one while it waited for another's could deadlock with it. `disk_model_tests.blood`
-/// checks this protocol.
+/// do something else first and look again later, as with the downloader of a file segment in ClickHouse. A process renews
+/// its claims while it waits for the network ([[Disk.renew_claims]]). One that wasn't renewed for [[PATIENCE_NS]] counts for
+/// nothing, since its process may be stuck or gone. A claim lasts only while its bytes are in flight: a process that held one
+/// while it waited for another's could deadlock with it. No two processes fetch overlapping bytes at once, whatever their
+/// bounds ([[Disk.claim]]). `disk_model_tests.blood` checks this protocol.
 ///
 /// Failures to read, list or remove a file are dropped on purpose: the range then comes from the store. Only
 /// writes that fail count, since they mean that the disk is full or broken.
@@ -76,6 +77,8 @@ pub struct Disk {
     priv shelf: std.sync.Mutex<Known>,
     /// Bytes a second that the store sends.
     priv rival: std.sync.Atomic<u64>,
+    /// When the claims were last renewed.
+    priv renewed: std.sync.Atomic<u64>,
 }
 
 /// Bytes at the end of a file that hold the checksum of the rest.
@@ -93,8 +96,15 @@ priv const TELLING: u64 = 33_554_432
 /// The same for reads, which hold up a query that waits for them.
 priv const TELLING_BACK: u64 = 16_777_216
 
-/// How long to wait for another process's fetch.
+/// How long to wait for another process that shows no sign of life.
 priv const PATIENCE_NS: i64 = 3_000_000_000
+
+/// How often a process renews its claims. Links on which a request takes longer than [[PATIENCE_NS]] are where fetching twice costs most.
+priv const RENEW_NS: u64 = 500_000_000
+
+/// How often, and how far apart, the first of two that claim overlapping ranges looks whether the other has left.
+priv const CLAIM_LOOKS: u64 = 3
+priv const CLAIM_PAUSE_NS: u64 = 50_000
 
 /// A slow disk is tried again after this many times what was judged.
 priv const REST: u64 = 16
@@ -105,13 +115,13 @@ pub fn Disk.open(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit,
 pub fn Disk.shared_memory(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit, salt, true) }
 
 priv fn new_disk(dir: str, limit: u64, salt: str, shared: bool) -> Disk {
-    Disk { shared: shared, held: std.sync.Atomic.new<u64>(0), rival: std.sync.Atomic.new<u64>(USUAL_LINK), dir: dir.clone(), limit: limit, more: std.sync.Atomic.new<u64>(0), salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, full: 0, claims: Map.new(), read: 0, wrote: 0 }) }
+    Disk { shared: shared, held: std.sync.Atomic.new<u64>(0), rival: std.sync.Atomic.new<u64>(USUAL_LINK), renewed: std.sync.Atomic.new<u64>(0), dir: dir.clone(), limit: limit, more: std.sync.Atomic.new<u64>(0), salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, full: 0, claims: Map.new(), read: 0, wrote: 0 }) }
 }
 
 /// Bytes read from it and written to it by this process.
 pub fn Disk.traffic(d: Disk) -> (u64, u64) { d.shelf.with(|mut s: Known| -> (u64, u64) { (s.read, s.wrote) }) }
 
-fn Disk.place(d: Disk, url: str) -> str {
+pub fn Disk.place(d: Disk, url: str) -> str {
     let h: str = hex(std.crypto.sha256(std.bytes.of_str("${d.salt}\n$url"))[0..16])
     "${d.dir}/${h[0..2]}/$h"
 }
@@ -426,7 +436,7 @@ priv fn push_u64(mut b: Vec<u8>, x: u64) { for k in 0..8 { b.push(((x >> (k * 8)
 
 /// Adds `n` to the count of bytes there, which all processes keep together, and makes room when that is due.
 /// The first that notices does it, and the others go on. With `tidy`, pages that nobody reads any more go too.
-fn Disk.say(d: Disk, n: u64, tidy: bool = false) needs { std.sys.Fs } {
+pub fn Disk.say(d: Disk, n: u64, tidy: bool = false) needs { std.sys.Fs } {
     let fd: std.os.Fd = std.sys.Fs.open("${d.dir}/count", if d.shared { .ReadWrite } else { .ReadWriteCreate }) catch { _ => return }
     defer std.sys.Fs.close_quiet(move fd)
     let locked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
@@ -456,9 +466,10 @@ fn Disk.say(d: Disk, n: u64, tidy: bool = false) needs { std.sys.Fs } {
     d.held.store(held, .Release)
 }
 
-/// Whether another process is fetching any of `wanted` for the shared memory now.
-pub fn Disk.is_coming(d: Disk, url: str, wanted: Vec<Range>) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if !d.shared { return false }
+/// The ranges that overlap `wanted` and that other processes are fetching for the shared memory now.
+priv fn Disk.claimed(d: Disk, url: str, wanted: Vec<Range>) -> Vec<Range> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Range> = []
+    if !d.shared { return out }
     let dir: str = d.place(url)
     for e in listed(dir) {
         if !e.name.ends_with("-w") { continue }
@@ -467,14 +478,30 @@ pub fn Disk.is_coming(d: Disk, url: str, wanted: Vec<Range>) -> bool needs { std
         let path: str = "$dir/${e.name}"
         if d.shelf.with(|mut k: Known| -> bool { k.claims.lookup(path) is .Some(_) }) { continue }
         let st: std.sys.Stat = std.sys.Fs.stat(path) catch { _ => continue }
-        if std.sys.Clock.wall().ns - st.modified.ns < PATIENCE_NS { return true }
-        std.sys.Fs.remove(path) ?? ()
+        if std.sys.Clock.wall().ns - st.modified.ns < PATIENCE_NS { out.push(Range { off: s.off, len: s.len }) } else { std.sys.Fs.remove(path) ?? () }
     }
-    false
+    out
+}
+
+/// Whether another process is fetching any of `wanted` for the shared memory now.
+pub fn Disk.is_coming(d: Disk, url: str, wanted: Vec<Range>) -> bool needs { std.sys.Fs, std.sys.Clock } { d.claimed(url, wanted).len() > 0 }
+
+/// Shows the others that this process still waits for what it claimed.
+pub fn Disk.renew_claims(d: Disk) needs { std.sys.Fs, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let last: u64 = d.renewed.load(.Acquire)
+    if now < last + RENEW_NS || !d.renewed.compare_exchange(last, now, .AcqRel, .Acquire).1 { return }
+    let mine: Vec<str> = d.shelf.with(|mut k: Known| -> Vec<str> { k.claims.keys() })
+    // One that was released meanwhile is no longer there to be renewed.
+    for p in mine { std.sys.Fs.set_times(p, .Omit, .Now) ?? () }
 }
 
 /// Says that this process fetches `at` now, until it stores that. False if another said so for a part first.
-pub fn Disk.claim(d: Disk, url: str, at: ReadPlan) -> bool needs { std.sys.Fs } {
+///
+/// Another may claim overlapping ranges with other bounds in the same moment. So each looks once more after its files are there, and goes on
+/// only if it sees nobody else's: of two that do so at once, at least one sees the other. The one whose range comes later then leaves, and the
+/// one before it looks again whether it did. A lock would be simpler, but on busy cores its holder is often not running.
+pub fn Disk.claim(d: Disk, url: str, at: ReadPlan) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !d.shared { return true }
     let dir: str = d.place(url)
     std.sys.Fs.make_dir_all(dir) ?? ()
@@ -494,7 +521,15 @@ pub fn Disk.claim(d: Disk, url: str, at: ReadPlan) -> bool needs { std.sys.Fs } 
             }
         }
     }
-    true
+    let all: Vec<Range> = [Range { off: at.offs[i], len: at.lens[i] } for i in 0..at.offs.len()]
+    for _ in 0..CLAIM_LOOKS {
+        let theirs: Vec<Range> = d.claimed(url, all)
+        if theirs.len() == 0 { return true }
+        if theirs.any(|t: Range| -> bool { all.any(|r: Range| -> bool { t.off < r.off + r.len && r.off < t.off + t.len && (t.off < r.off || t.off == r.off && t.len < r.len) }) }) { break }
+        std.sys.Clock.sleep(std.time.nanos(CLAIM_PAUSE_NS))
+    }
+    for p in mine { d.unclaim(p) }
+    false
 }
 
 priv fn Disk.unclaim(d: Disk, path: str) needs { std.sys.Fs } {

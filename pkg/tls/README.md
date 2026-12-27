@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Blood TLS is early pre-alpha and unaudited. Do not use it in production.** APIs will change.
 
-A copy of `pkg/tls` from Blood 0.0.19, with faster bulk reads and RS256 signatures added. The constant-time,
+A copy of `pkg/tls` from Blood 0.0.19, with faster bulk reads, RS256 signatures, and `ClientConfig.check` for clients that verify less than everything added. The constant-time,
 Wycheproof and certificate-path checks that Blood runs are run on its original, not on this copy.
 
 Caller supplies incoming bytes, verification time and 32 fresh random bytes per handshake.

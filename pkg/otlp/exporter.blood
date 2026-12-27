@@ -9,7 +9,7 @@ pub struct Exporter {
     /// Spans in the queue.
     priv waiting: std.sync.Atomic<u64>,
     priv dropped: std.sync.Atomic<u64>,
-    /// When to give up on what is left, by the recorder's clock, once [[Exporter.finish]] was called.
+    /// When to give up on what is left, by the monotonic clock, once [[Exporter.finish]] was called.
     priv until_ns: std.sync.Atomic<u64>,
     priv done: std.sync.Atomic<bool>,
 }
@@ -66,22 +66,26 @@ pub fn Exporter.send(e: Exporter, p: Place, r: trace.Recording) needs { std.sys.
     let _ = e.dropped.fetch_add(n, .AcqRel)
 }
 
+priv fn deadline(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(ms, 1_000_000))
+}
+
 /// Lets [[Exporter.run]] send what is left for at most `ms`, and end. Nothing can be sent any more.
-pub fn Exporter.finish(e: Exporter, ms: u64) {
-    e.until_ns.store(std.perf.now_ns() + ms * 1_000_000, .Release)
+pub fn Exporter.finish(e: Exporter, ms: u64) needs { std.sys.Clock } {
+    e.until_ns.store(deadline(ms), .Release)
     std.sync.Channel.close(e.queue)
 }
 
 /// Waits until [[Exporter.run]] has ended, or a little past the time that [[Exporter.finish]] gave it.
 pub fn Exporter.has_ended(e: Exporter) -> bool needs { std.sys.Clock } {
     while !e.done.load(.Acquire) {
-        if std.perf.now_ns() > std.u64.saturating_add(e.until_ns.load(.Acquire), 100_000_000) { return false }
+        if std.sys.Clock.now() >= std.u64.saturating_add(e.until_ns.load(.Acquire), 100_000_000) { return false }
         std.sys.Clock.sleep(std.time.millis(1))
     }
     true
 }
 
-priv fn Exporter.late(e: Exporter) -> bool { std.perf.now_ns() > e.until_ns.load(.Acquire) }
+priv fn Exporter.late(e: Exporter) -> bool needs { std.sys.Clock } { std.sys.Clock.now() >= e.until_ns.load(.Acquire) }
 
 /// Sends what [[Exporter.send]] queues until [[Exporter.finish]], on a thread of its own. `complain` hears when that
 /// starts to fail.
@@ -106,12 +110,15 @@ pub fn Exporter.run(e: Exporter, proxy: str, complain: |str| -> ()) needs { objs
         let which: Vec<(u64, u64)> = []
         for t in 0..held.len() { for i in 0..held[t].spans.len() { which.push((t, i)) } }
         let from: u64 = 0
-        while from < which.len() {
+        while from < which.len() && !e.late() {
             let to: u64 = std.num.min(from + e.settings.batch, which.len())
-            let why: str = e.post(mut l, encode(held, which[from..to], e.settings.resource, e.version))
+            let (why, lost): (str, u64) = match try encode(held, which[from..to], e.settings.resource, e.version) {
+                .Ok(body) => e.post(mut l, body, to - from),
+                .Err(_) => ("malformed trace or parent identifier", to - from),
+            }
             let _ = e.waiting.fetch_sub(to - from, .AcqRel)
             if why.len() > 0 {
-                let _ = e.dropped.fetch_add(to - from, .AcqRel)
+                let _ = e.dropped.fetch_add(lost, .AcqRel)
                 if !told { complain("can't send traces to ${trace.clean_url(e.settings.url)}: $why") }
             }
             told = why.len() > 0
@@ -122,28 +129,37 @@ pub fn Exporter.run(e: Exporter, proxy: str, complain: |str| -> ()) needs { objs
 }
 
 /// Waits for traces until there are enough for a batch, or the first has waited long enough. Returns whether more may come.
-priv fn Exporter.gather(e: Exporter, mut held: Vec<Trace>) -> bool {
+priv fn Exporter.gather(e: Exporter, mut held: Vec<Trace>) -> bool needs { std.sys.Clock } {
     let n: u64 = 0
     let until: u64 = std.u64.MAX
     while n < e.settings.batch {
-        let now: u64 = std.perf.now_ns()
+        let now: u64 = std.sys.Clock.now()
         if now >= until { return true }
         let wait: u64 = if until == std.u64.MAX { 3_600_000_000_000 } else { until - now }
         let got: Result<Trace, std.sync.RecvTimeoutError> = std.sync.Channel.recv_timeout(e.queue, wait)
+        // A timed receive can finish even if the supplied clock didn't advance.
+        if until != std.u64.MAX && got is .Err(.Timeout) { return true }
         let open: bool = got is .Ok(_) || got is .Err(.Timeout)
         if !open { return false }
         if move got is .Ok(t) {
             n += t.spans.len()
             held.push(move t)
-            if until == std.u64.MAX { until = std.perf.now_ns() + e.settings.delay_ms * 1_000_000 }
+            if until == std.u64.MAX { until = deadline(e.settings.delay_ms) }
         }
     }
     true
 }
 
-/// Sends one batch and says why it failed, or nothing.
-priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>) -> str needs { objstore.Host, std.sys.Fs } {
-    let until: u64 = std.perf.now_ns() + e.settings.timeout_ms * 1_000_000
+/// A partial success is final. Only the spans the collector rejected count as dropped.
+priv fn accepted(answer: [u8], sent: u64) -> (str, u64) {
+    let n: i64 = refused_spans(answer) catch { proto.Error { .. } => return ("malformed collector response", sent) }
+    if n < 0 || n.to_u64() > sent { return ("invalid rejected span count", sent) }
+    if n > 0 { ("it refused $n spans", n.to_u64()) } else { ("", 0) }
+}
+
+/// Sends one batch and reports why it failed and how many spans were lost.
+priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>, sent: u64) -> (str, u64) needs { objstore.Host, std.sys.Fs } {
+    let until: u64 = deadline(e.settings.timeout_ms)
     let r = objstore.Request { method: "POST", url: e.settings.url.clone(), headers: [("Content-Type", "application/x-protobuf"), ("Accept", "application/x-protobuf"), ("User-Agent", "OTel-OTLP-Exporter-Blood/${e.version}")], wait_ms: e.settings.timeout_ms, near: true }
     if e.settings.gzip {
         r.headers.push(("Content-Encoding", "gzip"))
@@ -154,14 +170,19 @@ priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>) -> str n
         r.headers.push((k.clone(), v.clone()))
     }
     let why: str = "no answer came in time"
+    let lost: u64 = sent
     try {
         l.submit_call(0, r)?
-        while std.perf.now_ns() < until && !e.late() {
-            let .Some(f) = l.next(LOOK_MS)? else { continue }
-            why = if f.status >= 200 && f.status < 300 {
-                let bad: u64 = refused_spans(f.bytes)
-                if bad > 0 { "it refused $bad spans" } else { "" }
-            } else { objstore.fault_text(f.status) }
+        loop {
+            let now: u64 = std.sys.Clock.now()
+            let stop: u64 = std.num.min(until, e.until_ns.load(.Acquire))
+            if now >= stop { break }
+            let .Some(f) = l.next_within(std.num.min(LOOK_MS * 1_000_000, stop - now))? else { continue }
+            if f.status >= 200 && f.status < 300 {
+                let result = accepted(f.bytes, sent)
+                why = result.0.clone()
+                lost = result.1
+            } else { why = objstore.fault_text(f.status) }
             break
         }
     } catch {
@@ -170,5 +191,36 @@ priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>) -> str n
         _ => { why = "the address or a header can't be used" }
     }
     l.reset()
-    why
+    (move why, lost)
+}
+
+test "the first trace leaves the queue when the batch delay expires" {
+    provide { std.sim.SimClockStore, std.sim.SimClock } {
+        let e: Exporter = Exporter.new(Settings { url: "", delay_ms: 100, batch: 2 }, "1")
+        let r = trace.Recording { spans: [trace.Span { id: 1, name: "a" }] }
+        for _ in 0..2 { e.send(Place { trace_id: "", base: 0 }, r) }
+        std.sim.ClockCtrl.set_step(100_000_000)
+        let held: Vec<Trace> = []
+        assert e.gather(mut held)
+        assert held.len() == 1
+        e.close()
+    }
+}
+
+test "a stalled collector cannot extend the shutdown deadline to the polling interval" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Empty, std.sys.Process.Test, objstore.NoFiles, std.sys.MemFs } {
+        std.sim.Env.seed(1)
+        std.sim.Env.advance(std.time.seconds(3600))
+        std.sys.DnsTable.set("collector", ["127.0.0.1"])
+        let door = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(4318), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sim.NetCtrl.close(door, std.sim.ClockCtrl.peek_ns()) ?? () }
+        let l: objstore.Loop = objstore.Loop.open(objstore.StoreConfig {}, 1)?
+        defer (move l).close()
+        let e: Exporter = Exporter.new(Settings { url: "http://collector:4318/v1/traces" }, "1")
+        let began: u64 = std.sim.ClockCtrl.peek_ns()
+        e.finish(5)
+        assert e.post(mut l, [], 1) == ("no answer came in time", 1u64)
+        assert std.sim.ClockCtrl.peek_ns() - began == 5_000_000
+        e.close()
+    }
 }

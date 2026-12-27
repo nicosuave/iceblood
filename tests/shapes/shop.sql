@@ -108,3 +108,9 @@ prices as text: select category, max(printf('%.2f', price)), max(format('{{}}-{{
 pairs of customer and category: select count(distinct (customer_id, category)) from {s}
 median price and channels of each category: select category, median(price), string_agg(distinct channel, ',' order by channel) from {s} group by 1
 median and most frequent quantity: select category, mode(quantity), median(quantity), count(distinct customer_id) from {s} group by 1
+orders above the median of their category: select category, count(*) from (select category, price, median(price) over (partition by category) m from {s}) where price > 2 * m group by 1
+outliers by quartiles: select category, count(*) from (select category, price, quantile_cont(price, 0.25) over (partition by category) a, quantile_cont(price, 0.75) over (partition by category) z from {s}) where price > z + 1.5 * (z - a) group by 1
+orders above the median of all: select category, count(*) filter (where price > m) from (select category, price, median(price) over () m from {s}) group by 1
+orders above the median of their category by a subquery: select count(*) from {s} a where price > (select median(price) from {s} b where b.category = a.category)
+average of the customers' median prices by country: select country, avg((select median(price) from {s} s where s.customer_id = c.customer_id)) from {c} c group by 1
+customers never seen with a bad price: select category, sum(price) from {s} a where not exists (select 1 from {s} b where b.customer_id = a.customer_id and b.price < 0) group by 1

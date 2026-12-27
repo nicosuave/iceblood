@@ -14,10 +14,17 @@ python tests/adbc/run.py
 `--driver` and `--iceblood` name builds in other places, and `--damaged SECONDS` runs the damaged results for longer than 20 seconds.
 `check_leaks.py` reads `/proc`, so it needs Linux.
 
+CI also runs `python tests/adbc/smoke.py DRIVER ICEBLOOD` on the shared library and executable it just built.
+It compiles `check_abi.c` with Clang against the pinned Apache ADBC header and calls the 1.0 and 1.1 driver
+tables directly. Pass `--header PATH/TO/adbc.h` to use a local copy instead of downloading it. Linux CI adds
+`--manager` to bind parameters, read an Arrow result after closing the connection and check option inheritance
+through the Python driver manager. It runs `check_cancel.py` too.
+
 Against `standin.py`, a small server that follows `docs/protocol.md`, answers with DuckDB and misbehaves on request:
 
 | Script | What it checks |
 | --- | --- |
+| `check_cancel.py` | Statement and connection cancellation during BEGIN and before the server knows the query id. Starts its own server |
 | `check_driver.py` | Every Arrow type, compression, 1 to 8 streams, errors, broken results, metadata, options, cancelling, threads, lifetimes |
 | `check_binding.py` | Parameters of every type and shape as the driver sends them, and those that it refuses |
 | `check_leaks.py` | Memory and descriptors stay level |
