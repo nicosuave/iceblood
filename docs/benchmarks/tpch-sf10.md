@@ -12,14 +12,14 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 
 | Engine | Cold | Warm |
 |---|---:|---:|
-| **iceblood 0.1.2** | **953 ms** | **78 ms** |
-| **iceblood 0.1.2, no data cache** | **1,014 ms** | **661 ms** |
-| DuckDB 2.0.1, Parquet files | 1,151 ms | 391 ms |
-| DataFusion 56.0.0, Parquet files | 1,369 ms | 1,317 ms |
-| Polars 2.2.0, hand-written plans | 1,796 ms | 1,203 ms |
-| ClickHouse 26.12.7.8 | 1,944 ms | 399 ms |
-| DuckDB 2.0.1 | 2,023 ms | 764 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,269 ms | 2,228 ms |
+| **iceblood 0.1.2** | **953&nbsp;ms** | **78&nbsp;ms** |
+| **iceblood 0.1.2, no data cache** | **1,014&nbsp;ms** | **661&nbsp;ms** |
+| DuckDB 2.0.1, Parquet files | 1,151&nbsp;ms | 391&nbsp;ms |
+| DataFusion 56.0.0, Parquet files | 1,369&nbsp;ms | 1,317&nbsp;ms |
+| Polars 2.2.0, hand-written plans | 1,796&nbsp;ms | 1,203&nbsp;ms |
+| ClickHouse 26.12.7.8 | 1,944&nbsp;ms | 399&nbsp;ms |
+| DuckDB 2.0.1 | 2,023&nbsp;ms | 764&nbsp;ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2,269&nbsp;ms | 2,228&nbsp;ms |
 
 Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
 
@@ -54,14 +54,14 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 
 | Engine | Round 1 | Round 2 | Round 3 | Warm, total | Received, cold |
 |---|---:|---:|---:|---:|---:|
-| iceblood 0.1.2 | 21.9 s | 22.0 s | 21.8 s | 1.7 s | 8.4 GB |
-| iceblood 0.1.2, no data cache | 23.5 s | 22.9 s | 22.5 s | 15.2 s | 8.4 GB |
-| DuckDB 2.0.1, Parquet files | 26.4 s | 27.3 s | 26.5 s | 9.5 s | 8.5 GB |
-| DataFusion 56.0.0, Parquet files | 33.6 s | 32.8 s | 33.9 s | 32.1 s | 10.4 GB |
-| Polars 2.2.0, hand-written plans | 40.6 s | 40.8 s | 40.4 s | 27.5 s | 9.3 GB |
-| ClickHouse 26.12.7.8 | 46.8 s | 46.4 s | 45.2 s | 9.5 s | 12.9 GB |
-| DuckDB 2.0.1 | 47.4 s | 46.8 s | 47.7 s | 18.7 s | 8.5 GB |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 57.4 s | 55.1 s | 55.0 s | 54.8 s | 10.0 GB |
+| iceblood 0.1.2 | 21.9&nbsp;s | 22.0&nbsp;s | 21.8&nbsp;s | 1.7&nbsp;s | 8.4 GB |
+| iceblood 0.1.2, no data cache | 23.5&nbsp;s | 22.9&nbsp;s | 22.5&nbsp;s | 15.2&nbsp;s | 8.4 GB |
+| DuckDB 2.0.1, Parquet files | 26.4&nbsp;s | 27.3&nbsp;s | 26.5&nbsp;s | 9.5&nbsp;s | 8.5 GB |
+| DataFusion 56.0.0, Parquet files | 33.6&nbsp;s | 32.8&nbsp;s | 33.9&nbsp;s | 32.1&nbsp;s | 10.4 GB |
+| Polars 2.2.0, hand-written plans | 40.6&nbsp;s | 40.8&nbsp;s | 40.4&nbsp;s | 27.5&nbsp;s | 9.3 GB |
+| ClickHouse 26.12.7.8 | 46.8&nbsp;s | 46.4&nbsp;s | 45.2&nbsp;s | 9.5&nbsp;s | 12.9 GB |
+| DuckDB 2.0.1 | 47.4&nbsp;s | 46.8&nbsp;s | 47.7&nbsp;s | 18.7&nbsp;s | 8.5 GB |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 57.4&nbsp;s | 55.1&nbsp;s | 55.0&nbsp;s | 54.8&nbsp;s | 10.0 GB |
 
 Received data is counted at the network interface, so it includes TLS and HTTP headers. For engines that download the data again when warm, it is the average of a process's runs.
 

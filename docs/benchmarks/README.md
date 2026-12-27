@@ -33,3 +33,5 @@ Add the page to this directory and a row to the table above. Measurements on the
 A paragraph above the comment that starts with `Versions:` names each engine's version and links to the methodology. It becomes the chart's caption wherever the site shows it.
 
 A comment is written as `<!-- chart: queries -->`. A chart that names a missing column fails the build.
+
+In table cells, write `&nbsp;` between a number and its unit (`7.85&nbsp;s`) and keep headers short: GitHub otherwise wraps the unit onto a line of its own.

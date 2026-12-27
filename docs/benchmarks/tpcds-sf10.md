@@ -12,14 +12,14 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 
 | Engine | Cold | Warm |
 |---|---:|---:|
-| **iceblood 0.1.2** | **752 ms** | **83 ms** |
-| **iceblood 0.1.2, no data cache** | **976 ms** | **604 ms** |
-| DataFusion 56.0.0, Parquet files | 1,014 ms | 960 ms |
-| DuckDB 2.0.1, Parquet files | 1,162 ms | 504 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 1,737 ms | 1,681 ms |
-| Polars 2.2.0 | 1,814 ms | 995 ms |
-| ClickHouse 26.12.7.8 | 2,383 ms | 614 ms |
-| DuckDB 2.0.1 | 2,436 ms | 1,114 ms |
+| **iceblood 0.1.2** | **752&nbsp;ms** | **83&nbsp;ms** |
+| **iceblood 0.1.2, no data cache** | **976&nbsp;ms** | **604&nbsp;ms** |
+| DataFusion 56.0.0, Parquet files | 1,014&nbsp;ms | 960&nbsp;ms |
+| DuckDB 2.0.1, Parquet files | 1,162&nbsp;ms | 504&nbsp;ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 1,737&nbsp;ms | 1,681&nbsp;ms |
+| Polars 2.2.0 | 1,814&nbsp;ms | 995&nbsp;ms |
+| ClickHouse 26.12.7.8 | 2,383&nbsp;ms | 614&nbsp;ms |
+| DuckDB 2.0.1 | 2,436&nbsp;ms | 1,114&nbsp;ms |
 
 Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
 
@@ -38,13 +38,13 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 
 | Engine | Cold | Warm |
 |---|---:|---:|
-| **iceblood 0.1.2** | **758 ms** | **84 ms** |
-| **iceblood 0.1.2, no data cache** | **974 ms** | **602 ms** |
-| DataFusion 56.0.0, Parquet files | 1,027 ms | 976 ms |
-| DuckDB 2.0.1, Parquet files | 1,170 ms | 507 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 1,773 ms | 1,716 ms |
-| Polars 2.2.0 | 1,824 ms | 1,003 ms |
-| DuckDB 2.0.1 | 2,446 ms | 1,119 ms |
+| **iceblood 0.1.2** | **758&nbsp;ms** | **84&nbsp;ms** |
+| **iceblood 0.1.2, no data cache** | **974&nbsp;ms** | **602&nbsp;ms** |
+| DataFusion 56.0.0, Parquet files | 1,027&nbsp;ms | 976&nbsp;ms |
+| DuckDB 2.0.1, Parquet files | 1,170&nbsp;ms | 507&nbsp;ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 1,773&nbsp;ms | 1,716&nbsp;ms |
+| Polars 2.2.0 | 1,824&nbsp;ms | 1,003&nbsp;ms |
+| DuckDB 2.0.1 | 2,446&nbsp;ms | 1,119&nbsp;ms |
 
 - **Cold** is the first query of a new process. Before it, the other engines open their tables with `CREATE VIEW` or `CREATE TABLE`, which already reads metadata in DuckDB, ClickHouse and DataFusion. That time isn't counted here; [the per-query results](tpcds-sf10.md#per-query-results) list it.
 - **Cold, iceblood is the fastest on 68 of the 99 queries.** DataFusion is faster on the other 31, by the most on Q76, Q5, Q33 and Q18 (0.2 to 0.3 s). On average iceblood is 1.35x faster than DataFusion and 1.54x faster than DuckDB on the Parquet files.
@@ -69,14 +69,14 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 
 | Engine | Round 1 | Round 2 | Round 3 | Warm, total | Received, cold |
 |---|---:|---:|---:|---:|---:|
-| iceblood 0.1.2 | 74.9 s | 73.9 s | 73.1 s | 8.0 s | 14.6 GB |
-| iceblood 0.1.2, no data cache | 98.1 s | 99.3 s | 95.7 s | 62.6 s | 15.7 GB |
-| DataFusion 56.0.0, Parquet files | 259.7 s | 263.0 s | 267.8 s | 262.6 s | 22.4 GB |
-| DuckDB 2.0.1, Parquet files | 118.0 s | 117.9 s | 116.0 s | 54.4 s | 14.4 GB |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 191.8 s | 191.0 s | 189.2 s | 184.1 s | 19.2 GB |
-| Polars 2.2.0 | 175.9 s | 176.9 s | 175.2 s | 104.0 s | 18.0 GB |
-| ClickHouse 26.12.7.8 | 251.5 s | 251.0 s | 251.9 s | 84.8 s | 29.8 GB |
-| DuckDB 2.0.1 | 241.1 s | 241.8 s | 240.0 s | 113.3 s | 14.4 GB |
+| iceblood 0.1.2 | 74.9&nbsp;s | 73.9&nbsp;s | 73.1&nbsp;s | 8.0&nbsp;s | 14.6 GB |
+| iceblood 0.1.2, no data cache | 98.1&nbsp;s | 99.3&nbsp;s | 95.7&nbsp;s | 62.6&nbsp;s | 15.7 GB |
+| DataFusion 56.0.0, Parquet files | 259.7&nbsp;s | 263.0&nbsp;s | 267.8&nbsp;s | 262.6&nbsp;s | 22.4 GB |
+| DuckDB 2.0.1, Parquet files | 118.0&nbsp;s | 117.9&nbsp;s | 116.0&nbsp;s | 54.4&nbsp;s | 14.4 GB |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 191.8&nbsp;s | 191.0&nbsp;s | 189.2&nbsp;s | 184.1&nbsp;s | 19.2 GB |
+| Polars 2.2.0 | 175.9&nbsp;s | 176.9&nbsp;s | 175.2&nbsp;s | 104.0&nbsp;s | 18.0 GB |
+| ClickHouse 26.12.7.8 | 251.5&nbsp;s | 251.0&nbsp;s | 251.9&nbsp;s | 84.8&nbsp;s | 29.8 GB |
+| DuckDB 2.0.1 | 241.1&nbsp;s | 241.8&nbsp;s | 240.0&nbsp;s | 113.3&nbsp;s | 14.4 GB |
 
 - **Totals** of DataFusion are dominated by Q72, which takes it 162 seconds with its default settings and 6 seconds with filter pushdown.
 - **The link** was weaker before the first round (7 Gbit/s) than before the others (14.5 and 21). The totals hardly show it.

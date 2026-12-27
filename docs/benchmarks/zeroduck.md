@@ -10,14 +10,14 @@ Versions: iceblood 6bc7bb15, ZeroDuck 5f97ac9, DuckDB 2.0.1 · [Methodology](met
 
 | Engine | Threads | First run | Warm | Speedup, first run | Speedup, warm |
 |---|---|---:|---:|---:|---:|
-| **iceblood 6bc7bb15** | 18 threads | **0.99 s** | **0.59 s** | | |
-| **iceblood 6bc7bb15, no data cache** | 18 threads | **0.98 s** | **0.91 s** | | |
-| ZeroDuck 5f97ac9 (uses 8) | 18 threads | 2.30 s | 2.27 s | 1.63x (slower on 2) | 2.97x (slower on 2) |
-| DuckDB 2.0.1 | 18 threads | 2.01 s | 1.74 s | 2.09x (slower on 0) | 2.35x (slower on 0) |
-| **iceblood 6bc7bb15** | 8 threads | **1.56 s** | **0.86 s** | | |
-| **iceblood 6bc7bb15, no data cache** | 8 threads | **1.55 s** | **1.48 s** | | |
-| ZeroDuck 5f97ac9 | 8 threads | 2.23 s | 2.19 s | 1.21x (slower on 3) | 2.15x (slower on 2) |
-| DuckDB 2.0.1 | 8 threads | 3.10 s | 2.87 s | 2.11x (slower on 0) | 2.40x (slower on 0) |
+| **iceblood 6bc7bb15** | 18 threads | **0.99&nbsp;s** | **0.59&nbsp;s** | | |
+| **iceblood 6bc7bb15, no data cache** | 18 threads | **0.98&nbsp;s** | **0.91&nbsp;s** | | |
+| ZeroDuck 5f97ac9 (uses 8) | 18 threads | 2.30&nbsp;s | 2.27&nbsp;s | 1.63x (slower&nbsp;on&nbsp;2) | 2.97x (slower&nbsp;on&nbsp;2) |
+| DuckDB 2.0.1 | 18 threads | 2.01&nbsp;s | 1.74&nbsp;s | 2.09x (slower&nbsp;on&nbsp;0) | 2.35x (slower&nbsp;on&nbsp;0) |
+| **iceblood 6bc7bb15** | 8 threads | **1.56&nbsp;s** | **0.86&nbsp;s** | | |
+| **iceblood 6bc7bb15, no data cache** | 8 threads | **1.55&nbsp;s** | **1.48&nbsp;s** | | |
+| ZeroDuck 5f97ac9 | 8 threads | 2.23&nbsp;s | 2.19&nbsp;s | 1.21x (slower&nbsp;on&nbsp;3) | 2.15x (slower&nbsp;on&nbsp;2) |
+| DuckDB 2.0.1 | 8 threads | 3.10&nbsp;s | 2.87&nbsp;s | 2.11x (slower&nbsp;on&nbsp;0) | 2.40x (slower&nbsp;on&nbsp;0) |
 
 - **First run** and **Warm** are sums of the query times. **Speedup** is iceblood's: the geometric mean over the queries of the engine's time divided by that of iceblood with its data cache and the same thread setting. In parentheses: the number of queries on which iceblood is slower.
 - **ZeroDuck is faster than iceblood** on Q1 and Q7, which take it 3 ms, and with 8 threads also on the first run of Q10 (58 ms vs. 45 ms).

@@ -14,25 +14,25 @@ Versions: iceblood 6bc7bb15, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Po
 
 <!-- chart: bars of Total -->
 
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
+| Engine | Total | Speedup | Speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 6bc7bb15** | **7.85 s** | | |
-| **iceblood 6bc7bb15, no data cache** | **11.97 s** | | |
-| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.89 s | 1.98x | 1.33x |
-| Quixote 0.5.1 (aed2abd9), SQL | 18.25 s | 2.28x | 1.53x |
-| blood_sql 0.1.0 (adf9c346) | 21.56 s | 2.57x | 1.72x |
-| Polars 2.2.0, hand-written plans | 23.39 s | 2.73x | 1.83x |
-| DuckDB 2.0.1, metadata cache | 25.64 s | 3.14x | 2.11x |
-| DuckDB 2.0.1 | 27.88 s | 3.41x | 2.29x |
-| Lakeserve 0.2.1, no data cache | 34.22 s | 4.02x | 2.70x |
-| Lakeserve 0.2.1 | 34.95 s | 4.08x | 2.74x |
-| DataFusion 56.0.0, filter pushdown | 39.64 s | 4.52x | 3.04x |
-| DataFusion 56.0.0 | 49.73 s | 4.94x | 3.32x |
+| **iceblood 6bc7bb15** | **7.85&nbsp;s** | | |
+| **iceblood 6bc7bb15, no data cache** | **11.97&nbsp;s** | | |
+| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.89&nbsp;s | 1.98x | 1.33x |
+| Quixote 0.5.1 (aed2abd9), SQL | 18.25&nbsp;s | 2.28x | 1.53x |
+| blood_sql 0.1.0 (adf9c346) | 21.56&nbsp;s | 2.57x | 1.72x |
+| Polars 2.2.0, hand-written plans | 23.39&nbsp;s | 2.73x | 1.83x |
+| DuckDB 2.0.1, metadata cache | 25.64&nbsp;s | 3.14x | 2.11x |
+| DuckDB 2.0.1 | 27.88&nbsp;s | 3.41x | 2.29x |
+| Lakeserve 0.2.1, no data cache | 34.22&nbsp;s | 4.02x | 2.70x |
+| Lakeserve 0.2.1 | 34.95&nbsp;s | 4.08x | 2.74x |
+| DataFusion 56.0.0, filter pushdown | 39.64&nbsp;s | 4.52x | 3.04x |
+| DataFusion 56.0.0 | 49.73&nbsp;s | 4.94x | 3.32x |
 
 - **iceblood is the fastest on all 22 queries**, with its data cache and without. On a [first run](docs/benchmarks/local-parquet.md#first-runs), its build 0ea162d1 is slower than Quixote on Q4 and Q22, and than blood_sql on Q22.
 - **Data cache**: iceblood keeps decompressed data in memory between queries by default, which uses more memory; the other engines, except Lakeserve, read the files again from the OS page cache. The rows without it are the like-for-like comparison.
 - **Hand-written plans** skip SQL parsing and optimization. The other rows start from SQL text.
-- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 2.9% between rounds. Speedups are geometric means over the queries. Lakeserve runs without its reuse of results. See [per-query times and setup](docs/benchmarks/local-parquet.md).
+- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 2.9% between rounds. **Speedup** is the engine's time divided by iceblood's, as a geometric mean over the queries; below 1x iceblood is slower. Lakeserve runs without its reuse of results. See [per-query times and setup](docs/benchmarks/local-parquet.md).
 
 ### Local Parquet: ClickBench
 
@@ -42,22 +42,22 @@ Versions: iceblood 86904820, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixo
 
 <!-- chart: bars of Total -->
 
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
+| Engine | Total | Speedup | Speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 86904820** | **2.64 s** | | |
-| **iceblood 86904820, no data cache** | **4.37 s** | | |
-| Pivot 0.1.1, our macOS build | 3.00 s | 1.08x | 0.72x |
-| Pivot 0.1.1, our macOS build, no decompressed pages | 5.00 s | 1.85x | 1.24x |
-| ClickHouse 26.12.2.9, server | 5.07 s | 2.24x | 1.50x |
-| ClickHouse 26.12.2.9, `clickhouse-local` | 5.40 s | 2.76x | 1.85x |
-| Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 2.59x | 1.74x |
-| Lakeserve 0.2.1 | 7.08 s | 3.39x | 2.27x |
-| Lakeserve 0.2.1, no data cache | 7.12 s | 3.40x | 2.28x |
-| blood_sql 0.1.0 (adf9c346) | 8.92 s | 3.21x | 2.15x |
-| DataFusion 56.0.0, filter pushdown | 9.49 s | 3.25x | 2.18x |
-| DuckDB 2.0.1, metadata cache | 10.72 s | 3.74x | 2.51x |
-| DuckDB 2.0.1 | 10.84 s | 4.17x | 2.80x |
-| DataFusion 56.0.0 | 11.51 s | 3.46x | 2.32x |
+| **iceblood 86904820** | **2.64&nbsp;s** | | |
+| **iceblood 86904820, no data cache** | **4.37&nbsp;s** | | |
+| Pivot 0.1.1, our macOS build | 3.00&nbsp;s | 1.08x | 0.72x |
+| Pivot 0.1.1, our macOS build, no decompressed pages | 5.00&nbsp;s | 1.85x | 1.24x |
+| ClickHouse 26.12.2.9, server | 5.07&nbsp;s | 2.24x | 1.50x |
+| ClickHouse 26.12.2.9, `clickhouse-local` | 5.40&nbsp;s | 2.76x | 1.85x |
+| Quixote 0.5.1 (aed2abd9), SQL | 6.95&nbsp;s | 2.59x | 1.74x |
+| Lakeserve 0.2.1 | 7.08&nbsp;s | 3.39x | 2.27x |
+| Lakeserve 0.2.1, no data cache | 7.12&nbsp;s | 3.40x | 2.28x |
+| blood_sql 0.1.0 (adf9c346) | 8.92&nbsp;s | 3.21x | 2.15x |
+| DataFusion 56.0.0, filter pushdown | 9.49&nbsp;s | 3.25x | 2.18x |
+| DuckDB 2.0.1, metadata cache | 10.72&nbsp;s | 3.74x | 2.51x |
+| DuckDB 2.0.1 | 10.84&nbsp;s | 4.17x | 2.80x |
+| DataFusion 56.0.0 | 11.51&nbsp;s | 3.46x | 2.32x |
 
 - **Against Pivot**, iceblood's total is 12% lower, and per query the two are about level: iceblood is faster on 22 of 43. Without decompressed pages in either engine, it is 1.24x faster and slower on 11. Pivot's authors release it for Linux only; we built it for macOS.
 - **Against a ClickHouse server**, iceblood is slower on one query, and without its data cache on 8, mostly aggregations with many groups. On the 24 queries for which the server takes at least 30 ms, the speedup is 1.99x, and 1.19x without the data cache.
@@ -75,14 +75,14 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 
 | Engine | Cold | Warm |
 |---|---:|---:|
-| **iceblood 0.1.2** | **953 ms** | **78 ms** |
-| **iceblood 0.1.2, no data cache** | **1,014 ms** | **661 ms** |
-| DuckDB 2.0.1, Parquet files | 1,151 ms | 391 ms |
-| DataFusion 56.0.0, Parquet files | 1,369 ms | 1,317 ms |
-| Polars 2.2.0, hand-written plans | 1,796 ms | 1,203 ms |
-| ClickHouse 26.12.7.8 | 1,944 ms | 399 ms |
-| DuckDB 2.0.1 | 2,023 ms | 764 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,269 ms | 2,228 ms |
+| **iceblood 0.1.2** | **953&nbsp;ms** | **78&nbsp;ms** |
+| **iceblood 0.1.2, no data cache** | **1,014&nbsp;ms** | **661&nbsp;ms** |
+| DuckDB 2.0.1, Parquet files | 1,151&nbsp;ms | 391&nbsp;ms |
+| DataFusion 56.0.0, Parquet files | 1,369&nbsp;ms | 1,317&nbsp;ms |
+| Polars 2.2.0, hand-written plans | 1,796&nbsp;ms | 1,203&nbsp;ms |
+| ClickHouse 26.12.7.8 | 1,944&nbsp;ms | 399&nbsp;ms |
+| DuckDB 2.0.1 | 2,023&nbsp;ms | 764&nbsp;ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 2,269&nbsp;ms | 2,228&nbsp;ms |
 
 Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
 
@@ -111,14 +111,14 @@ Versions: iceblood 0.1.2, DuckDB 2.0.1, ClickHouse 26.12.7.8, Polars 2.2.0, Data
 
 | Engine | Cold | Warm |
 |---|---:|---:|
-| **iceblood 0.1.2** | **752 ms** | **83 ms** |
-| **iceblood 0.1.2, no data cache** | **976 ms** | **604 ms** |
-| DataFusion 56.0.0, Parquet files | 1,014 ms | 960 ms |
-| DuckDB 2.0.1, Parquet files | 1,162 ms | 504 ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 1,737 ms | 1,681 ms |
-| Polars 2.2.0 | 1,814 ms | 995 ms |
-| ClickHouse 26.12.7.8 | 2,383 ms | 614 ms |
-| DuckDB 2.0.1 | 2,436 ms | 1,114 ms |
+| **iceblood 0.1.2** | **752&nbsp;ms** | **83&nbsp;ms** |
+| **iceblood 0.1.2, no data cache** | **976&nbsp;ms** | **604&nbsp;ms** |
+| DataFusion 56.0.0, Parquet files | 1,014&nbsp;ms | 960&nbsp;ms |
+| DuckDB 2.0.1, Parquet files | 1,162&nbsp;ms | 504&nbsp;ms |
+| DataFusion 56.0.0, Parquet files, filter pushdown | 1,737&nbsp;ms | 1,681&nbsp;ms |
+| Polars 2.2.0 | 1,814&nbsp;ms | 995&nbsp;ms |
+| ClickHouse 26.12.7.8 | 2,383&nbsp;ms | 614&nbsp;ms |
+| DuckDB 2.0.1 | 2,436&nbsp;ms | 1,114&nbsp;ms |
 
 Cold times leave out opening the tables. iceblood's still include it, because it opens them inside the query.
 

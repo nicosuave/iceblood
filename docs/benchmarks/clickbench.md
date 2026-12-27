@@ -8,22 +8,22 @@ Versions: iceblood 86904820, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixo
 
 <!-- chart: bars of Total -->
 
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
+| Engine | Total | Speedup | Speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 86904820** | **2.64 s** | | |
-| **iceblood 86904820, no data cache** | **4.37 s** | | |
-| Pivot 0.1.1, our macOS build | 3.00 s | 1.08x (slower on 21) | 0.72x (slower on 29) |
-| Pivot 0.1.1, our macOS build, no decompressed pages | 5.00 s | 1.85x (slower on 4) | 1.24x (slower on 11) |
-| ClickHouse 26.12.2.9, server | 5.07 s | 2.24x (slower on 1) | 1.50x (slower on 8) |
-| ClickHouse 26.12.2.9, `clickhouse-local` | 5.40 s | 2.76x (slower on 1) | 1.85x (slower on 4) |
-| Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 2.59x (slower on 0) | 1.74x (slower on 1) |
-| Lakeserve 0.2.1 | 7.08 s | 3.39x (slower on 0) | 2.27x (slower on 0) |
-| Lakeserve 0.2.1, no data cache | 7.12 s | 3.40x (slower on 0) | 2.28x (slower on 0) |
-| blood_sql 0.1.0 (adf9c346) | 8.92 s | 3.21x (slower on 0) | 2.15x (slower on 0) |
-| DataFusion 56.0.0, filter pushdown | 9.49 s | 3.25x (slower on 2) | 2.18x (slower on 2) |
-| DuckDB 2.0.1, metadata cache | 10.72 s | 3.74x (slower on 0) | 2.51x (slower on 0) |
-| DuckDB 2.0.1 | 10.84 s | 4.17x (slower on 0) | 2.80x (slower on 0) |
-| DataFusion 56.0.0 | 11.51 s | 3.46x (slower on 2) | 2.32x (slower on 2) |
+| **iceblood 86904820** | **2.64&nbsp;s** | | |
+| **iceblood 86904820, no data cache** | **4.37&nbsp;s** | | |
+| Pivot 0.1.1, our macOS build | 3.00&nbsp;s | 1.08x (slower&nbsp;on&nbsp;21) | 0.72x (slower&nbsp;on&nbsp;29) |
+| Pivot 0.1.1, our macOS build, no decompressed pages | 5.00&nbsp;s | 1.85x (slower&nbsp;on&nbsp;4) | 1.24x (slower&nbsp;on&nbsp;11) |
+| ClickHouse 26.12.2.9, server | 5.07&nbsp;s | 2.24x (slower&nbsp;on&nbsp;1) | 1.50x (slower&nbsp;on&nbsp;8) |
+| ClickHouse 26.12.2.9, `clickhouse-local` | 5.40&nbsp;s | 2.76x (slower&nbsp;on&nbsp;1) | 1.85x (slower&nbsp;on&nbsp;4) |
+| Quixote 0.5.1 (aed2abd9), SQL | 6.95&nbsp;s | 2.59x (slower&nbsp;on&nbsp;0) | 1.74x (slower&nbsp;on&nbsp;1) |
+| Lakeserve 0.2.1 | 7.08&nbsp;s | 3.39x (slower&nbsp;on&nbsp;0) | 2.27x (slower&nbsp;on&nbsp;0) |
+| Lakeserve 0.2.1, no data cache | 7.12&nbsp;s | 3.40x (slower&nbsp;on&nbsp;0) | 2.28x (slower&nbsp;on&nbsp;0) |
+| blood_sql 0.1.0 (adf9c346) | 8.92&nbsp;s | 3.21x (slower&nbsp;on&nbsp;0) | 2.15x (slower&nbsp;on&nbsp;0) |
+| DataFusion 56.0.0, filter pushdown | 9.49&nbsp;s | 3.25x (slower&nbsp;on&nbsp;2) | 2.18x (slower&nbsp;on&nbsp;2) |
+| DuckDB 2.0.1, metadata cache | 10.72&nbsp;s | 3.74x (slower&nbsp;on&nbsp;0) | 2.51x (slower&nbsp;on&nbsp;0) |
+| DuckDB 2.0.1 | 10.84&nbsp;s | 4.17x (slower&nbsp;on&nbsp;0) | 2.80x (slower&nbsp;on&nbsp;0) |
+| DataFusion 56.0.0 | 11.51&nbsp;s | 3.46x (slower&nbsp;on&nbsp;2) | 2.32x (slower&nbsp;on&nbsp;2) |
 
 - **Total** is the sum of the query times. **Speedup** is the geometric mean over the queries of the engine's time divided by iceblood's; below 1x iceblood is slower. In parentheses: the number of the 43 queries on which iceblood is slower.
 - **Pivot and iceblood are about level per query.** iceblood's total is 12% lower, it is faster on 22 of 43 queries, and the geometric mean of 1.08x is within [what Pivot's short queries vary by](#spread-between-rounds). iceblood gains most on Q17 (10 ms vs. 115 ms), Q18 (205 ms vs. 295 ms), Q13, Q9, Q4 and Q22, and loses most on Q28 (528 ms vs. 429 ms), Q14 (80 ms vs. 60 ms), Q30, Q39 and Q12.
@@ -41,19 +41,19 @@ Versions: iceblood 0ea162d1, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9
 
 <!-- chart: bars of Total -->
 
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
+| Engine | Total | Speedup | Speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 0ea162d1** | **4.87 s** | | |
-| **iceblood 0ea162d1, no data cache** | **4.87 s** | | |
-| ClickHouse 26.12.2.9, `clickhouse-local` | 6.00 s | 1.66x (slower on 5) | 1.67x (slower on 4) |
-| Quixote 0.5.1 (aed2abd9), SQL | 7.18 s | 1.39x (slower on 8) | 1.39x (slower on 8) |
-| Lakeserve 0.2.1 | 8.37 s | 2.42x (slower on 0) | 2.43x (slower on 0) |
-| Lakeserve 0.2.1, no data cache | 8.38 s | 2.42x (slower on 0) | 2.42x (slower on 0) |
-| DataFusion 56.0.0, filter pushdown | 9.90 s | 2.31x (slower on 0) | 2.32x (slower on 0) |
-| blood_sql 0.1.0 (adf9c346) | 10.18 s | 2.49x (slower on 0) | 2.50x (slower on 0) |
-| DuckDB 2.0.1, metadata cache | 10.77 s | 2.08x (slower on 0) | 2.09x (slower on 0) |
-| DuckDB 2.0.1 | 10.81 s | 2.12x (slower on 0) | 2.13x (slower on 0) |
-| DataFusion 56.0.0 | 11.76 s | 2.49x (slower on 0) | 2.49x (slower on 0) |
+| **iceblood 0ea162d1** | **4.87&nbsp;s** | | |
+| **iceblood 0ea162d1, no data cache** | **4.87&nbsp;s** | | |
+| ClickHouse 26.12.2.9, `clickhouse-local` | 6.00&nbsp;s | 1.66x (slower&nbsp;on&nbsp;5) | 1.67x (slower&nbsp;on&nbsp;4) |
+| Quixote 0.5.1 (aed2abd9), SQL | 7.18&nbsp;s | 1.39x (slower&nbsp;on&nbsp;8) | 1.39x (slower&nbsp;on&nbsp;8) |
+| Lakeserve 0.2.1 | 8.37&nbsp;s | 2.42x (slower&nbsp;on&nbsp;0) | 2.43x (slower&nbsp;on&nbsp;0) |
+| Lakeserve 0.2.1, no data cache | 8.38&nbsp;s | 2.42x (slower&nbsp;on&nbsp;0) | 2.42x (slower&nbsp;on&nbsp;0) |
+| DataFusion 56.0.0, filter pushdown | 9.90&nbsp;s | 2.31x (slower&nbsp;on&nbsp;0) | 2.32x (slower&nbsp;on&nbsp;0) |
+| blood_sql 0.1.0 (adf9c346) | 10.18&nbsp;s | 2.49x (slower&nbsp;on&nbsp;0) | 2.50x (slower&nbsp;on&nbsp;0) |
+| DuckDB 2.0.1, metadata cache | 10.77&nbsp;s | 2.08x (slower&nbsp;on&nbsp;0) | 2.09x (slower&nbsp;on&nbsp;0) |
+| DuckDB 2.0.1 | 10.81&nbsp;s | 2.12x (slower&nbsp;on&nbsp;0) | 2.13x (slower&nbsp;on&nbsp;0) |
+| DataFusion 56.0.0 | 11.76&nbsp;s | 2.49x (slower&nbsp;on&nbsp;0) | 2.49x (slower&nbsp;on&nbsp;0) |
 
 - **iceblood is slower than Quixote on 8 queries**, Q37, Q38, Q0, Q42, Q41, Q27, Q40 and Q39, by about 3 ms or less, and than `clickhouse-local` on 5: Q32 (319 ms vs. 252 ms), Q28 (649 ms vs. 637 ms), Q13, Q35 and Q33. It is faster than the other engines on all 43.
 - **The data cache** makes no difference to a first run.
@@ -85,30 +85,30 @@ Versions: iceblood 86904820, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixo
 
 | Engine | Round 1 | Round 2 | Round 3 |
 |---|---:|---:|---:|
-| iceblood | 2.69 s | 2.63 s | 2.62 s |
-| iceblood, no data cache | 4.38 s | 4.37 s | 4.37 s |
-| ClickHouse, server | 5.07 s | 5.08 s | 5.08 s |
-| ClickHouse, `clickhouse-local` | 5.37 s | 5.40 s | 5.39 s |
-| Quixote, SQL | 6.94 s | 6.95 s | 6.95 s |
-| blood_sql | 8.94 s | 8.89 s | 8.94 s |
-| DuckDB, metadata cache | 10.65 s | 10.78 s | 10.74 s |
-| DuckDB | 10.77 s | 10.87 s | 10.89 s |
-| DataFusion, filter pushdown | 9.47 s | 9.48 s | 9.57 s |
-| DataFusion | 11.48 s | 11.52 s | 11.57 s |
-| Pivot | 3.02 s | 3.04 s | 3.03 s |
-| Pivot, no decompressed pages | 5.05 s | 5.01 s | 5.04 s |
-| Lakeserve | 7.10 s | 7.06 s | 7.09 s |
-| Lakeserve, no data cache | 7.14 s | 7.11 s | 7.13 s |
+| iceblood | 2.69&nbsp;s | 2.63&nbsp;s | 2.62&nbsp;s |
+| iceblood, no data cache | 4.38&nbsp;s | 4.37&nbsp;s | 4.37&nbsp;s |
+| ClickHouse, server | 5.07&nbsp;s | 5.08&nbsp;s | 5.08&nbsp;s |
+| ClickHouse, `clickhouse-local` | 5.37&nbsp;s | 5.40&nbsp;s | 5.39&nbsp;s |
+| Quixote, SQL | 6.94&nbsp;s | 6.95&nbsp;s | 6.95&nbsp;s |
+| blood_sql | 8.94&nbsp;s | 8.89&nbsp;s | 8.94&nbsp;s |
+| DuckDB, metadata cache | 10.65&nbsp;s | 10.78&nbsp;s | 10.74&nbsp;s |
+| DuckDB | 10.77&nbsp;s | 10.87&nbsp;s | 10.89&nbsp;s |
+| DataFusion, filter pushdown | 9.47&nbsp;s | 9.48&nbsp;s | 9.57&nbsp;s |
+| DataFusion | 11.48&nbsp;s | 11.52&nbsp;s | 11.57&nbsp;s |
+| Pivot | 3.02&nbsp;s | 3.04&nbsp;s | 3.03&nbsp;s |
+| Pivot, no decompressed pages | 5.05&nbsp;s | 5.01&nbsp;s | 5.04&nbsp;s |
+| Lakeserve | 7.10&nbsp;s | 7.06&nbsp;s | 7.09&nbsp;s |
+| Lakeserve, no data cache | 7.14&nbsp;s | 7.11&nbsp;s | 7.13&nbsp;s |
 
 Totals differ by at most 2.4% between rounds.
 
 **Pivot's shortest queries vary from run to run**: Q6, Q7 and Q38 to Q42 take it between about 2 and 10 ms or more, so the speedup against it varies too. We measured it in two sessions and report the one with the lower total, 3.00 s against 3.07 s:
 
-| Pivot's times | Total | iceblood's speedup |
+| Pivot's times | Total | Speedup |
 |---|---:|---:|
-| Session beside iceblood 86904820, reported | 3.00 s | 1.08x (slower on 21) |
-| Session of the night before | 3.07 s | 1.08x (slower on 18) |
-| The better of the two for each query | 2.96 s | 0.98x (slower on 23) |
+| Session beside iceblood 86904820, reported | 3.00&nbsp;s | 1.08x (slower&nbsp;on&nbsp;21) |
+| Session of the night before | 3.07&nbsp;s | 1.08x (slower&nbsp;on&nbsp;18) |
+| The better of the two for each query | 2.96&nbsp;s | 0.98x (slower&nbsp;on&nbsp;23) |
 
 These are medians of nine runs, as everywhere on this page. The median of the three rounds' medians, which moves more with such queries, gives 1.16x for the first session and 1.10x for the second.
 
