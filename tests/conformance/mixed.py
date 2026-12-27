@@ -2,7 +2,7 @@
 
     python3 mixed.py ICEBLOOD [SEED [STEPS [part of a table's name ..]]]
 
-A step is a statement of one of them: inserts, deletes, updates, merges, transactions, columns added, renamed, widened, moved and dropped, new defaults, other partitions, compaction of data, deletes and manifests,
+A step is a statement of one of them: inserts, also in an order that the files declare, overwrites of a table or its partitions, indexes that are Bloom filters, deletes, updates, merges, transactions, columns added, renamed, widened, moved and dropped, new defaults, other partitions, compaction of data, deletes and manifests,
 statistics, expiry, rollback, a branch that is written to and then becomes main, and upgrades of the format. DuckDB gets the same change and says what the rows should be.
 `spec.py` and `history.py` check files and metadata against the specification, and states from before are read again until they expire.
 What an engine can't do is counted apart and leaves the table as it was; what iceblood can't is a fault. Without names it runs as up to four processes.
@@ -82,6 +82,8 @@ class Mixed(Table):
         if at('d18'): out += [(f"{at('d18')} < {-7 * a}", None)]
         if at('ts'): out += [(f"{at('ts')} < timestamp '1970-01-01 12:00:00'", None)]
         if at('st'): out += [(f"{at('st')}.a > {a}", None)]
+        # Trino 484 drops whole partitions for `i < -300`, also those where i is null, if they are by truncate(i).
+        if who == 'trino' and any(re.fullmatch(r'truncate\(\d+, i\)', x) for x in s.parts): out = [x for x in out if ' < -300' not in x[0]]
         out = [(q, p if q == p or p is None else q.replace(f'between {a} and', f'>= {a} and k <=')) for q, p in out]
         return R.choice([x for x in out if x[1]] if who == 'py' else out)
 
@@ -111,6 +113,41 @@ class Mixed(Table):
             x = D.execute(f"select {', '.join(f'{p} as {q}' for p, q in zip(s.split(s.picked('duck', c)), c))} from pool_{s.name} {w}").to_arrow_table(); return s.both(who, f'insert of {n}', lambda: s.table().append(s.fit(x)), put, still=True)
         if who == 'flink': return s.both(who, f'insert of {n}', f"insert into {{t}} ({', '.join('`' + x + '`' for x in c)}) select {s.picked('flink', c)} from {{pool}} {w}".replace('{pool}', f'l.d.pool_{s.name}').replace('{t}', 'l.d.' + s.name), put, still=True)
         s.both(who, f'insert of {n}', put, put, still=True)
+
+    def ordered_insert(s, who):
+        """Rows that iceblood writes in some order, which their files then declare."""
+        n = s.R.choice([5, 40, 120]); a = s.next; s.next += n; c = list(s.src); o = s.R.sample([x for x in c if s.src[x] not in ('l', 'm', 'st', 'u', 'x')], s.R.randint(1, 2)); o = ', '.join(x + s.R.choice(['', ' desc', ' nulls first']) for x in o)
+        put = f"insert into {{t}} ({', '.join(c)}) select * from (select {', '.join(f'{p} as {q}' for p, q in zip(s.split(s.picked('duck', c)), c))} from {{pool}} where k >= {a} and k < {a + n}) order by {o}"
+        s.both('ice', f'insert of {n} by {o}', put, put, still=True)
+
+    def overwrite(s, who):
+        """INSERT OVERWRITE of the whole table, or of the partitions that get rows."""
+        if who not in ('ice', 'spark') or s.v < 2: return
+        n = s.R.choice([3, 40, 120]); a = s.next; s.next += n; c = list(s.src) if who == 'spark' else s.given(who); w = f'where k >= {a} and k < {a + n}'; gone = 'delete from {t}'
+        at = {f['id']: f['name'] for x in s.meta['schemas'] if x['schema-id'] == s.meta['current-schema-id'] for f in x['fields']}; spec = next(x for x in s.meta['partition-specs'] if x['spec-id'] == s.meta['default-spec-id'])['fields']; keys = []
+        for f in spec:
+            x, h = at.get(f['source-id']), f['transform']
+            if h == 'void': continue
+            m = re.fullmatch(r'truncate\[(\d+)\]', h); keys.append({'identity': x, 'day': f'{x}::date', 'month': f"date_trunc('month', {x})", 'year': f'year({x})'}.get(h) if not m else f'left({x}, {m[1]})' if s.src.get(x) == 's' else None)
+        # DuckDB has no bucket(). iceblood refuses files of other specs, Spark counts them in where they fit.
+        dynamic = None not in keys and len(s.meta['partition-specs']) == 1 and s.R.random() < .75
+        put = f"insert into {{t}} ({', '.join(c)}) select {s.picked('duck', c)} from {{pool}} {w}"; mode = 'dynamic' if dynamic else 'static'
+        if dynamic and keys:
+            new = f"select {s.picked('duck', c)} from {{pool}} {w}"; D.execute(f'create or replace temp table fresh as select * from {s.name} limit 0'); D.execute(f"insert into fresh ({', '.join(c)}) {new}".replace('{pool}', 'pool_' + s.name))
+            gone = 'delete from {t} where ' + f"exists (select 1 from (select {', '.join(f'{k} as p{i}' for i, k in enumerate(keys))} from fresh) z where {' and '.join(f'z.p{i} is not distinct from {k}' for i, k in enumerate(keys))})"
+        q = put.replace('insert into', 'insert overwrite', 1)
+        if who == 'ice': s.both(who, f'overwrite of {n}, {mode}', f"set iceberg_partition_overwrite_mode = '{mode}'; {q}", gone, put, still=True)
+        else:
+            L.S.conf.set('spark.sql.sources.partitionOverwriteMode', mode)
+            s.both(who, f'overwrite of {n}, {mode}', q, gone, put, still=True)
+
+    def index(s, who):
+        """An index for lookups: files written from now on have Bloom filters. None is made for a column that can't have one."""
+        i = getattr(s, 'indexed', None)
+        if i: q = f'drop index {i} on {{t}}'; s.indexed = None
+        else:
+            c = s.R.sample([x for x in s.src if s.src[x] in ('k', 's', 'n', 'i', 'day', 'd18', None)], 1); s.indexed = f'ix{s.count}'; q = f"create index {s.indexed} on {{t}} ({', '.join(c)})"
+        s.both('ice', q, q, still=True)
 
     def split(s, q): return [x.strip() for x in re.split(r', (?![^()]*\))', q)]
 
@@ -265,9 +302,9 @@ class Mixed(Table):
     def life(s):
         s.what = '0 create'; s.check(); s.insert(s.maker if s.maker in ('trino', 'flink') else 'ice' if s.v > 1 else 'spark', 150)
         if s.v == 1: s.insert('spark', 40); s.update('spark'); s.upgrade('ice')
-        do = [(s.insert, 18), (s.delete, 16), (s.update, 16), (s.merge, 14), (s.transaction, 5), (s.alter, 12), (s.partitions, 6), (s.upkeep, 20), (s.upgrade, 1), (s.branch, 3), (s.rollback, 3)]
+        do = [(s.insert, 14), (s.ordered_insert, 8), (s.overwrite, 8), (s.index, 3), (s.delete, 16), (s.update, 16), (s.merge, 14), (s.transaction, 5), (s.alter, 12), (s.partitions, 6), (s.upkeep, 20), (s.upgrade, 1), (s.branch, 3), (s.rollback, 3)]
         while s.count < STEPS and s.next < POOL - 200:
-            f = s.R.choices([a for a, _ in do], [b for _, b in do])[0]; who = 'ice' if f == s.transaction or s.R.random() < .45 else s.R.choice(s.others); before = s.what
+            f = s.R.choices([a for a, _ in do], [b for _, b in do])[0]; who = 'ice' if f in (s.transaction, s.ordered_insert, s.index) or s.R.random() < .45 else s.R.choice(s.others); before = s.what
             if who == 'flink' and f not in (s.insert, s.merge): continue
             if who == 'py' and f in (s.update, s.partitions, s.upkeep): continue
             if f in (s.delete, s.update, s.merge) and D.execute(f'select count(*) from {s.name}').fetchone()[0] < 30: f = s.insert
