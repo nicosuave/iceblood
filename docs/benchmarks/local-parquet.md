@@ -1,33 +1,36 @@
 # TPC-H SF100 on local Parquet
 
-Warm and first-run latency on an Apple M5 Pro laptop (18 threads, 64 GB), warm with iceblood c9bea8d4 on 2026-12-25, first runs with 0ea162d1 on 2026-12-27, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood and [blood_sql](https://github.com/pauldix/blood_sql) added, on first runs also [Lakeserve](https://github.com/contrastdata/lakeserve). All engines read the same local Parquet files (600 million lineitem rows, 24.3 GB); no Iceberg metadata or object storage is involved. All 22 results are correct in every engine.
+Warm and first-run latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 6bc7bb15 warm and 0ea162d1 on first runs, 2026-12-27, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood, [Lakeserve](https://github.com/contrastdata/lakeserve) and [blood_sql](https://github.com/pauldix/blood_sql) added. All engines read the same local Parquet files (600 million lineitem rows, 24.3 GB); no Iceberg metadata or object storage is involved. All 22 results are correct in every engine. [Pivot](https://github.com/pivotlake/pivot) was measured at [SF10](tpch-sf10-local.md) only.
 
 ## Warm runs
 
-Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](methodology.md#local-parquet-laptop)
+Versions: iceblood 6bc7bb15, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
-| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache | Data cache | Peak memory |
-|---|---:|---:|---:|---|---:|
-| **iceblood c9bea8d4** | **9.7 s** | | | 25% of RAM | 21.3 GiB |
-| **iceblood c9bea8d4, no data cache** | **14.3 s** | | | off | 3.8 GiB |
-| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.8 s | 1.63x | 1.13x | | 1.9 GiB |
-| Quixote 0.5.1 (aed2abd9), SQL | 18.5 s | 1.90x | 1.32x | | 3.3 GiB |
-| blood_sql 0.1.0 (adf9c346) | 21.8 s | 2.15x | 1.50x | | 16.1 GiB |
-| Polars 2.2.0, hand-written plans | 23.2 s | 2.25x | 1.56x | | 13.3 GiB |
-| DuckDB 2.0.1, metadata cache | 25.6 s | 2.60x | 1.81x | | 7.9 GiB |
-| DuckDB 2.0.1 | 27.9 s | 2.83x | 1.97x | | 7.0 GiB |
-| DataFusion 56.0.0, filter pushdown | 40.9 s | 3.82x | 2.66x | | 24.6 GiB |
-| DataFusion 56.0.0 | 50.7 s | 4.15x | 2.89x | | 35.0 GiB |
+| Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
+|---|---:|---:|---:|
+| **iceblood 6bc7bb15** | **7.85 s** | | |
+| **iceblood 6bc7bb15, no data cache** | **11.97 s** | | |
+| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.89 s | 1.98x (slower on 0) | 1.33x (slower on 0) |
+| Quixote 0.5.1 (aed2abd9), SQL | 18.25 s | 2.28x (slower on 0) | 1.53x (slower on 0) |
+| blood_sql 0.1.0 (adf9c346) | 21.56 s | 2.57x (slower on 0) | 1.72x (slower on 0) |
+| Polars 2.2.0, hand-written plans | 23.39 s | 2.73x (slower on 0) | 1.83x (slower on 0) |
+| DuckDB 2.0.1, metadata cache | 25.64 s | 3.14x (slower on 0) | 2.11x (slower on 0) |
+| DuckDB 2.0.1 | 27.88 s | 3.41x (slower on 0) | 2.29x (slower on 0) |
+| Lakeserve 0.2.1, no data cache | 34.22 s | 4.02x (slower on 0) | 2.70x (slower on 0) |
+| Lakeserve 0.2.1 | 34.95 s | 4.08x (slower on 0) | 2.74x (slower on 0) |
+| DataFusion 56.0.0, filter pushdown | 39.64 s | 4.52x (slower on 0) | 3.04x (slower on 0) |
+| DataFusion 56.0.0 | 49.73 s | 4.94x (slower on 0) | 3.32x (slower on 0) |
+| Lakeserve 0.2.1, keeps join tables | 32.88 s | 3.68x (slower on 1) | 2.47x (slower on 1) |
 
-- **Total** is the sum of the query times. **Speedup** is the geometric mean over the queries of the engine's time divided by iceblood's; below 1x iceblood is slower.
-- **With the data cache**, iceblood is faster than every other engine on all 22 queries.
-- **Without it**, iceblood is slower than Quixote's hand-written plans on three queries, Q21 (1,636 ms vs. 1,455 ms), Q13 (824 ms vs. 814 ms) and Q16 (144 ms vs. 143 ms), and than blood_sql on two, Q20 (755 ms vs. 737 ms) and Q14 (677 ms vs. 675 ms). It is faster than the other engines on all 22.
+- **Total** is the sum of the query times. **Speedup** is the geometric mean over the queries of the engine's time divided by iceblood's; below 1x iceblood is slower. In parentheses: the number of the 22 queries on which iceblood is slower.
+- **iceblood is faster than every other engine on all 22 queries**, with its data cache and without. Only the last row beats it, on Q12. Without the cache, the closest are Q20 (697 ms vs. 724 ms) against blood_sql, Q16 (131 ms vs. 144 ms) against Quixote's hand-written plans, and Q22 (163 ms vs. 180 ms) against Polars'.
+- **Lakeserve, keeps join tables**, is the last row because it isn't comparable: it keeps the hash tables of joins between runs, so a repeated query skips building them. It is faster on Q12 (298 ms vs. 273 ms). Its authors publish their results with this setting, but with its condition cache on, which is off here.
 
 ## First runs
 
-Each query runs in a new process, or on a new server for Lakeserve, with the files in the OS page cache. The times include registering the tables, not starting the process. iceblood is main at 0ea162d1, a newer build than that of the warm runs.
+Each query runs in a new process, or on a new server for Lakeserve, with the files in the OS page cache. The times include registering the tables, not starting the process. iceblood is main at 0ea162d1, a build shortly before that of the warm runs.
 
 Versions: iceblood 0ea162d1, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](methodology.md#local-parquet-laptop)
 
@@ -58,39 +61,44 @@ Versions: iceblood 0ea162d1, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Po
 - **File reload**: before every engine in every round, the Parquet files are dropped from memory and read again in order. Where macOS keeps their pages otherwise changes scan times; see [Methodology](methodology.md#local-parquet-laptop).
 - **Runs**: each engine runs all queries in one process per round, blood_sql each query in its own; each query once untimed and then three times timed. Query times are medians of the nine timed runs.
 - **Files**: written by DuckDB 2.0.1 with ZSTD, 65,536 rows per row group, and no page index.
-- **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, up to a quarter of the machine's memory (`--cache-memory`). The other engines read the files again from the OS page cache. The rows without the data cache (`--cache-memory 0`) are the like-for-like comparison. Peak memory is 21.3 GiB with the data cache, and 3.8 GiB without it, twice that of Quixote's hand-written plans.
-- **Hand-written plans**: Quixote and Polars run query plans written by hand for TPC-H, which skips SQL parsing and optimization. iceblood, DuckDB, DataFusion, blood_sql and Quixote's SQL row start from SQL text and go through their planners.
-- **blood_sql**: its author runs it on Linux ARM64 only; the macOS build leaves out two glibc calls (`mallopt`) that macOS lacks. It runs with `map_files = false`, in a later session with iceblood as control (0.5% lower than in the first). With its defaults it maps the files, which is much slower on macOS: 41.5 s in total.
-- **DataFusion** ran in a later session on the same day, with iceblood and DuckDB as controls: their totals were 0.9% lower and 0.5% higher than in the first, which the tables show. The filter pushdown row comes from a repeat, because its rounds had differed by 8.2% (42.1 s); iceblood's total beside it was 1.0% lower than in the first. DataFusion's own benchmarks have no filter pushdown row for TPC-H; it is our addition.
+- **Data cache**: by default iceblood keeps data read from files in memory, decompressed pages included, up to a quarter of the machine's memory (`--cache-memory`), and uses more memory for it. Lakeserve keeps decompressed pages too, which makes no difference here. The other engines read the files again from the OS page cache. The rows without the data cache (`--cache-memory 0`) are the like-for-like comparison.
+- **Hand-written plans**: Quixote and Polars run query plans written by hand for TPC-H, which skips SQL parsing and optimization. The other rows start from SQL text and go through their planners.
+- **blood_sql**: its author runs it on Linux ARM64 only; the macOS build leaves out two glibc calls (`mallopt`) that macOS lacks. It runs with `map_files = false`. With its defaults it maps the files, which is much slower on macOS: 41.5 s in total in an earlier session.
+- **Lakeserve** ran in the hours before the other engines, with DuckDB as the control: its totals agree within 0.5%.
+- **DataFusion**: its own benchmarks have no filter pushdown row for TPC-H; it is our addition.
 - **First runs**: three rounds with three first runs of each query; the tables show the median of the nine. iceblood ran on 2026-12-27, the other engines on the 26th and 27th, with DuckDB as the control in both sessions: its totals agree within 0.4%. Totals differ by 3.8% between rounds for DataFusion and at most 1.3% for the others. In an earlier run at SF10 on this laptop, iceblood 2bb1fd09 was slower than Quixote on the first run (0.77x to 0.82x with opened scans), see [Quixote on local Parquet](quixote.md).
 
 ### Spread between rounds
 
 Total of the per-query medians in each round:
 
-Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](methodology.md#local-parquet-laptop)
+Versions: iceblood 6bc7bb15, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](methodology.md#local-parquet-laptop)
 
 | Engine | Round 1 | Round 2 | Round 3 |
 |---|---:|---:|---:|
-| iceblood | 9.90 s | 9.64 s | 9.60 s |
-| iceblood, no data cache | 14.33 s | 14.37 s | 14.35 s |
-| Quixote, hand-written plans | 15.85 s | 15.77 s | 15.96 s |
-| Quixote, SQL | 18.61 s | 18.34 s | 18.52 s |
-| blood_sql | 21.80 s | 21.69 s | 21.81 s |
-| Polars, hand-written plans | 23.21 s | 23.22 s | 23.29 s |
-| DuckDB, metadata cache | 25.58 s | 25.57 s | 25.78 s |
-| DuckDB | 27.80 s | 27.97 s | 27.89 s |
-| DataFusion, filter pushdown | 41.03 s | 40.10 s | 41.22 s |
-| DataFusion | 49.99 s | 50.39 s | 51.60 s |
+| iceblood | 8.01 s | 7.79 s | 7.80 s |
+| iceblood, no data cache | 11.94 s | 11.96 s | 12.07 s |
+| Quixote, hand-written plans | 15.94 s | 15.70 s | 16.14 s |
+| Quixote, SQL | 18.20 s | 18.24 s | 18.33 s |
+| blood_sql | 21.42 s | 21.84 s | 21.47 s |
+| Polars, hand-written plans | 23.65 s | 23.11 s | 23.43 s |
+| DuckDB, metadata cache | 25.87 s | 25.59 s | 25.63 s |
+| DuckDB | 28.24 s | 27.84 s | 27.70 s |
+| DataFusion, filter pushdown | 39.37 s | 39.74 s | 39.51 s |
+| DataFusion | 49.47 s | 49.47 s | 50.72 s |
+| Lakeserve | 35.27 s | 34.75 s | 34.78 s |
+| Lakeserve, no data cache | 34.86 s | 34.64 s | 34.44 s |
+| Lakeserve, keeps join tables | 32.69 s | 32.92 s | 32.99 s |
 
-Totals differ by 3.0% between rounds for iceblood, 3.2% for DataFusion, 2.8% for DataFusion with filter pushdown, and at most 1.5% for the other engines. Single queries can differ more: the largest gaps are 37% on Q20 (DataFusion with filter pushdown) and 23% on Q22 (DuckDB).
+Totals differ by at most 2.9% between rounds. Single queries can differ more: the largest gaps are 44% on Q22 (Lakeserve without its data cache) and 30% on Q22 (DuckDB).
 
 ## Setup
 
 | Engine | Version | Configuration |
 |---|---|---|
-| iceblood | main, c9bea8d4 | Defaults; `--cache-memory 0` without the data cache |
+| iceblood | main, 6bc7bb15 | Defaults; `--cache-memory 0` without the data cache |
 | Quixote | main, aed2abd9 (reports 0.5.1) | SQL over opened scans; one runtime, no memory limit |
+| Lakeserve | 0.2.1 | Parallelism 18, reuse and condition cache off; `parquet.decompressed_pages.enabled=false` without the data cache; `lakeserve.reuse.rows=false` instead of no reuse in the row that keeps join tables |
 | DuckDB | 2.0.1 | Defaults; the metadata cache row sets `parquet_metadata_cache = true` |
 | Polars | 2.2.0 | Hand-written plans |
 | DataFusion | 56.0.0 | Defaults; the filter pushdown row sets `pushdown_filters` and `reorder_filters` |
@@ -104,34 +112,34 @@ macOS 27.2.1.
 
 Medians of nine runs, ms:
 
-Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](methodology.md#local-parquet-laptop)
+Versions: iceblood 6bc7bb15, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](methodology.md#local-parquet-laptop)
 
 <!-- chart: queries -->
 
-| Query | iceblood | iceblood, no data cache | Quixote, hand-written plans | Quixote, SQL | blood_sql | Polars, hand-written plans | DuckDB, metadata cache | DuckDB | DataFusion, filter pushdown | DataFusion |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Q1 | 631 | 723 | 809 | 800 | 1,035 | 2,084 | 1,031 | 1,098 | 1,621 | 1,689 |
-| Q2 | 46 | 99 | 139 | 195 | 202 | 142 | 213 | 223 | 362 | 416 |
-| Q3 | 422 | 643 | 696 | 696 | 943 | 1,108 | 1,062 | 1,167 | 1,464 | 1,316 |
-| Q4 | 289 | 328 | 380 | 356 | 765 | 578 | 596 | 687 | 860 | 645 |
-| Q5 | 566 | 826 | 873 | 954 | 1,215 | 1,302 | 1,344 | 1,433 | 1,593 | 2,244 |
-| Q6 | 252 | 382 | 444 | 446 | 403 | 553 | 570 | 667 | 877 | 553 |
-| Q7 | 421 | 839 | 971 | 1,015 | 947 | 1,303 | 1,325 | 1,391 | 1,849 | 3,570 |
-| Q8 | 601 | 1,112 | 1,259 | 1,271 | 1,114 | 1,618 | 1,699 | 1,875 | 2,416 | 1,740 |
-| Q9 | 964 | 1,460 | 1,561 | 1,695 | 2,036 | 2,375 | 2,671 | 2,859 | 5,321 | 3,797 |
-| Q10 | 474 | 740 | 865 | 1,171 | 1,407 | 1,084 | 1,409 | 1,475 | 1,874 | 1,950 |
-| Q11 | 87 | 93 | 123 | 231 | 173 | 131 | 231 | 257 | 316 | 488 |
-| Q12 | 386 | 456 | 585 | 601 | 708 | 603 | 663 | 787 | 1,095 | 820 |
-| Q13 | 690 | 824 | 814 | 1,119 | 1,142 | 1,295 | 2,066 | 2,136 | 2,277 | 2,020 |
-| Q14 | 481 | 677 | 862 | 816 | 675 | 977 | 1,044 | 1,170 | 927 | 1,049 |
-| Q15 | 417 | 659 | 767 | 732 | 1,320 | 965 | 991 | 1,029 | 2,042 | 1,997 |
-| Q16 | 136 | 144 | 143 | 160 | 204 | 200 | 243 | 245 | 348 | 267 |
-| Q17 | 364 | 621 | 800 | 1,202 | 1,136 | 864 | 1,386 | 1,621 | 1,811 | 4,499 |
-| Q18 | 402 | 478 | 499 | 855 | 1,379 | 1,697 | 1,821 | 2,050 | 3,128 | 8,322 |
-| Q19 | 331 | 672 | 762 | 816 | 810 | 983 | 1,119 | 1,213 | 1,869 | 1,535 |
-| Q20 | 524 | 755 | 856 | 906 | 737 | 1,069 | 1,249 | 1,222 | 1,521 | 2,317 |
-| Q21 | 1,050 | 1,636 | 1,455 | 2,220 | 3,201 | 2,123 | 2,578 | 2,899 | 6,953 | 9,164 |
-| Q22 | 160 | 174 | 180 | 204 | 194 | 183 | 318 | 372 | 380 | 327 |
+| Query | iceblood | iceblood, no data cache | Quixote, hand-written plans | Quixote, SQL | blood_sql | Polars, hand-written plans | DuckDB, metadata cache | DuckDB | DataFusion, filter pushdown | DataFusion | Lakeserve | Lakeserve, no data cache | Lakeserve, keeps join tables |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q1 | 548 | 653 | 787 | 788 | 1,036 | 2,062 | 1,019 | 1,095 | 1,617 | 1,689 | 1,504 | 1,499 | 1,505 |
+| Q2 | 46 | 98 | 138 | 202 | 200 | 145 | 213 | 222 | 358 | 418 | 227 | 226 | 225 |
+| Q3 | 342 | 595 | 702 | 698 | 946 | 1,102 | 1,051 | 1,149 | 1,456 | 1,313 | 1,301 | 1,296 | 1,295 |
+| Q4 | 210 | 255 | 376 | 350 | 754 | 583 | 593 | 684 | 857 | 640 | 854 | 849 | 839 |
+| Q5 | 490 | 742 | 875 | 946 | 1,211 | 1,320 | 1,327 | 1,431 | 1,561 | 2,205 | 1,599 | 1,583 | 1,561 |
+| Q6 | 176 | 310 | 452 | 448 | 399 | 557 | 567 | 654 | 870 | 544 | 906 | 888 | 890 |
+| Q7 | 355 | 787 | 973 | 1,001 | 929 | 1,303 | 1,317 | 1,372 | 1,826 | 3,525 | 2,017 | 2,006 | 1,983 |
+| Q8 | 519 | 1,000 | 1,265 | 1,247 | 1,092 | 1,646 | 1,698 | 1,854 | 2,368 | 1,699 | 2,041 | 2,029 | 2,002 |
+| Q9 | 866 | 1,346 | 1,563 | 1,677 | 1,999 | 2,401 | 2,659 | 2,819 | 5,310 | 3,808 | 3,056 | 3,013 | 2,980 |
+| Q10 | 408 | 665 | 867 | 1,153 | 1,384 | 1,076 | 1,399 | 1,457 | 1,863 | 1,924 | 1,896 | 1,894 | 1,742 |
+| Q11 | 85 | 90 | 122 | 229 | 168 | 131 | 230 | 256 | 313 | 484 | 264 | 263 | 259 |
+| Q12 | 298 | 364 | 587 | 596 | 711 | 609 | 664 | 778 | 1,087 | 775 | 1,055 | 1,053 | 273 |
+| Q13 | 621 | 686 | 818 | 1,104 | 1,132 | 1,312 | 2,052 | 2,123 | 2,215 | 2,011 | 1,477 | 1,474 | 1,694 |
+| Q14 | 376 | 572 | 873 | 804 | 659 | 997 | 1,036 | 1,151 | 929 | 1,024 | 1,195 | 1,186 | 1,237 |
+| Q15 | 351 | 593 | 774 | 723 | 1,283 | 977 | 991 | 1,021 | 2,042 | 1,945 | 2,376 | 2,367 | 2,685 |
+| Q16 | 126 | 131 | 144 | 159 | 196 | 195 | 244 | 243 | 317 | 269 | 269 | 268 | 276 |
+| Q17 | 298 | 548 | 811 | 1,197 | 1,116 | 859 | 1,389 | 1,618 | 1,724 | 4,236 | 2,019 | 2,003 | 1,068 |
+| Q18 | 295 | 365 | 500 | 857 | 1,382 | 1,706 | 1,839 | 2,050 | 3,031 | 8,495 | 2,159 | 1,905 | 2,176 |
+| Q19 | 249 | 586 | 766 | 801 | 795 | 993 | 1,187 | 1,216 | 1,758 | 1,476 | 1,510 | 1,515 | 1,467 |
+| Q20 | 473 | 697 | 862 | 890 | 724 | 1,085 | 1,282 | 1,214 | 1,451 | 2,128 | 1,908 | 1,832 | 1,767 |
+| Q21 | 556 | 727 | 1,458 | 2,177 | 3,261 | 2,154 | 2,571 | 3,098 | 6,300 | 8,782 | 5,064 | 4,824 | 4,755 |
+| Q22 | 157 | 163 | 182 | 199 | 187 | 180 | 316 | 371 | 386 | 347 | 253 | 249 | 204 |
 
 ### First runs
 

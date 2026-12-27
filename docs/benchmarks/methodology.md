@@ -13,9 +13,8 @@ How the published numbers were measured, by setup. Each report names its build, 
 
 | Engine | Version | Reports |
 |---|---|---|
-| iceblood | c9bea8d4 | TPC-H SF100, warm |
-| | 0ea162d1 | TPC-H SF100 and ClickBench, first runs |
-| | 6bc7bb15 | ClickBench, warm, TPC-H SF10 (local), ZeroDuck |
+| iceblood | 0ea162d1 | TPC-H SF100 and ClickBench, first runs |
+| | 6bc7bb15 | TPC-H SF100 and ClickBench, warm, TPC-H SF10 (local), ZeroDuck |
 | | 0.1.2 (051bf2c6), a public release | TPC-H SF10 (R2), TPC-DS SF10 |
 | | d0fc1b74, and 2bb1fd09 for the laptop's first runs | Quixote on local Parquet |
 | | 5660047 | [WebAssembly](../webassembly.md#performance) |
@@ -29,7 +28,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 | DataFusion | 56.0.0, Python package | TPC-H SF100, ClickBench, TPC-H SF10, TPC-DS SF10 |
 | blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF100, TPC-H SF10 (local), ClickBench |
 | Pivot | [0.1.1](https://github.com/pivotlake/pivot) (9262fd69), built from source for macOS, which its authors have no release for | ClickBench, TPC-H SF10 (local) |
-| Lakeserve | [0.2.1](https://github.com/contrastdata/lakeserve), its macOS release | ClickBench, TPC-H SF10 (local), TPC-H SF100 first runs |
+| Lakeserve | [0.2.1](https://github.com/contrastdata/lakeserve), its macOS release | TPC-H SF100, TPC-H SF10 (local), ClickBench |
 | ZeroDuck | [5f97ac9](https://github.com/kamikaz1k/zeroduck), which has no releases | ZeroDuck |
 
 iceblood's versions are releases or commits of this repository.
@@ -77,7 +76,6 @@ iceblood's versions are releases or commits of this repository.
 | Caches | Before every engine in every round, a script drops the Parquet files from memory (`msync` with `MS_INVALIDATE`), reads them again in order, and waits 15 seconds. Where macOS keeps the pages of a file changes scan times: in the worst state seen, single iceblood queries were up to 24% slower. In the series before, without the reload, the other engines' totals on TPC-H were within 1.5% of these. The reload changes totals on ClickBench by 2% or less |
 | Time | iceblood: planning, execution and writing CSV to `/dev/null`, as it reports them itself. blood_sql: up to the complete result, by its own `--timing`, without printing it. Python packages: the call, up to a finished Arrow table, timed by the suite. Pivot and Lakeserve are servers on the same machine, asked over PostgreSQL's protocol and Spark Connect: the client's time up to the complete result |
 | Results | Every query of every engine is checked in every round against DuckDB 2.0.1 on the same files. All were correct. Lakeserve's Q28 of ClickBench is checked against DuckDB's answer under Java's rule for patterns, where a dot matches no carriage return: 5 of 100 million rows fall into other groups |
-| Peak memory | The highest physical footprint of the engine's process over the session |
 
 | Engine | Build | Settings (18 threads for all) | Kept in memory between queries |
 |---|---|---|---|
@@ -96,7 +94,7 @@ iceblood's versions are releases or commits of this repository.
 
 blood_sql reads the files instead of mapping them. Mapping is its default and takes the same time on Linux, by its author's measurements. On macOS it is much slower: 41.5 s instead of 21.8 s on TPC-H SF100, 9.53 s instead of 8.90 s on ClickBench.
 
-Not all engines of a report ran in one session. On TPC-H SF100, blood_sql and DataFusion ran in later sessions on the same day, with engines of the first session as controls; their totals were within 1.7% of the first session, which is the one reported. On ClickBench and TPC-H SF10, iceblood and Pivot ran together on 2026-12-27, the others on the 26th and 27th beside an earlier iceblood build, and the ClickHouse server on the 25th; DuckDB and `clickhouse-local`, as controls, were within 0.5%.
+Not all engines of a report ran in one session. On TPC-H SF100, warm, Lakeserve ran in the hours before the others, with DuckDB as the control, within 0.5%. On ClickBench and TPC-H SF10, iceblood and Pivot ran together on 2026-12-27, the others on the 26th and 27th beside an earlier iceblood build, and the ClickHouse server on the 25th; DuckDB and `clickhouse-local`, as controls, were within 0.5%.
 
 Lakeserve's condition cache remembers which blocks of 8,192 rows a filter matched nowhere, so that a repeated query skips them. That is part of a result, which the suite doesn't allow to be kept. ClickHouse's query condition cache does the same and is off as well. Pivot has no such cache. DataFusion's settings are those of its own `benchmarks/bench.sh` for ClickBench (`clickbench_partitioned`, `clickbench_pushdown`). For TPC-H `bench.sh` has no filter pushdown row: that one is our addition, with the same two settings.
 
