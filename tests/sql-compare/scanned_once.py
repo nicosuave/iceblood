@@ -22,6 +22,9 @@ MORE = ["day >= date '2026-03-01'", "day < date '2026-02-10'", 'shop < 5', 'shop
 def side(base):
     """A subquery over `e` with columns `usr` and `v`."""
     f = base + ''.join(' and ' + R.choice(MORE) for _ in range(R.choice([0, 0, 1, 1, 2])))
+    if R.random() < .25:
+        x = R.choice(['amount', 'usr', 'shop', 'id'])
+        f += f" and {x} {R.choice(['>', '<', '<>'])} (select {R.choice(['avg', 'median', 'count', 'max'])}({x}) from e where {base}{R.choice(['', ' and ' + R.choice(MORE)])})"
     return R.choice([
         f'select usr, id v from e where {f}',
         f'select usr, item v from e where {f}',
