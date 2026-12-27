@@ -1,0 +1,247 @@
+/// Lets running queries use the memory that others don't.
+///
+/// A query starts with the part of `--total-memory` that came with its turn ([[Line.book]]). Most need a fraction of theirs, while others write
+/// gigabytes to files with memory free. So on Linux, which says what a process holds, each engine's limit follows what all of them hold. The
+/// operators plan with the most that a query may come to have, and the engine's governor holds it to its aim ([[objstore.Pool.aim_at]]): near
+/// that it evicts, and has workers spill what they gathered.
+///
+/// While there is room, a query that comes near its aim gets a higher one, the oldest first. When room runs out, the youngest that has more than
+/// its part goes back to that and spills, and the oldest is the last to. That is the MinMax policy of Brown, Carey and Livny ("Managing Memory to Meet
+/// Multiclass Workload Response Time Goals") and of Pang, Carey and Livny ("Managing Memory for Real-Time Queries"): a few queries with all that they need and the others with the least get
+/// more done than all with a bit too little. DuckDB's `TemporaryMemoryManager` and ClickHouse's overcommit divide the memory of one process as it
+/// is used, too, but leave open whose turn it is.
+///
+/// The memory that queries divide may not be there: when it goes to them fast, Linux moves memory of programs to swap although it has files that it
+/// could drop, and then everything waits. `MemAvailable` doesn't show that, but Linux measures the waiting (pressure stall information, as in
+/// Weiner et al., "TMO: Transparent Memory Offloading in Datacenters"). So while programs wait, queries divide less ([[Ceiling]]).
+namespace server
+
+/// How often engines are looked at while a query runs, and otherwise. One with 16 cores may gather 200 MB between two looks.
+priv const BROKE_NS: u64 = 50_000_000
+priv const DOZE_NS: u64 = 250_000_000
+/// The part of the memory that is left for what engines take between two looks.
+priv const SPARE_PART: u64 = 16
+/// So long after its start a query's part is kept for it, used or not. Later only what it holds counts.
+priv const KEPT_NS: u64 = 1_000_000_000
+/// So long a query that had to give memory back gets no more, or it would write files again and again.
+priv const REST_AFTER_NS: u64 = 3_000_000_000
+
+/// The waiting is looked at this often, and is too much from this part of the time on.
+priv const WEIGH_NS: u64 = 500_000_000
+priv const WAITS_PART: u64 = 10
+
+/// What engines may hold together as long as nothing waits for memory. Falls by an eighth of what they hold when programs do, then rises
+/// slowly, as TCP finds out what a link carries.
+@derive(Copy, Eq, Show)
+priv struct Ceiling {
+    priv bytes: u64 = std.u64.MAX,
+    /// How long programs had waited at the last look, and when that was.
+    priv waited_us: u64 = 0,
+    priv at: u64 = 0,
+    /// Before then it doesn't fall again, as what queries give back takes a while to come.
+    priv rests_until: u64 = 0,
+}
+
+/// The ceiling at `now`, when programs have waited for `waited_us` in all, and engines hold `held` of the `budget`.
+priv fn Ceiling.next(c: Ceiling, budget: u64, held: u64, waited_us: u64, now: u64) -> Ceiling {
+    let (has, passed): (u64, u64) = (std.num.min(c.bytes, budget), std.u64.saturating_sub(now, c.at))
+    if passed < WEIGH_NS { return Ceiling { bytes: has, ..c } }
+    let waited: u64 = std.u64.saturating_sub(waited_us, c.waited_us) * 1000
+    // After a while without queries nobody looked.
+    let much: bool = passed < 4 * WEIGH_NS && waited >= passed / WAITS_PART
+    if much && now >= c.rests_until {
+        return Ceiling { bytes: std.num.min(held / 8 * 7, has), waited_us: waited_us, at: now, rests_until: now + REST_AFTER_NS }
+    }
+    // From nothing to all in half a minute.
+    Ceiling { bytes: if much { has } else { std.num.min(has + budget / 60, budget) }, waited_us: waited_us, at: now, ..c }
+}
+
+/// What queries divide, if what each has may change while it runs, and otherwise 0. `--engine-memory` is a limit that engines can't exceed, and
+/// was meant for less.
+fn Config.pooled(c: Config) -> u64 { if c.engine_memory is .None && std.os.target() is .Linux { c.divided } else { 0 } }
+
+/// The most that a query may come to have that starts with `memory`, when nobody has `room` of the `pooled` bytes. What is planned with it can't all be
+/// spilled, so it isn't everything while others run.
+fn most_for(memory: u64, pooled: u64, room: u64, alone: bool) -> u64 {
+    if alone { return pooled }
+    std.num.min(std.num.max(memory + room / 2, pooled / 2), pooled)
+}
+
+/// A query as the broker sees it.
+@derive(Copy, Eq, Show)
+priv struct Eater {
+    priv at: Seat,
+    /// Private memory of its engine.
+    priv held: u64,
+    /// What it started with, what it may hold now, and the most that this may become, all with its part of the cache.
+    priv part: u64,
+    priv aim: u64,
+    priv most: u64,
+    priv began: u64 = 0,
+    priv rests_until: u64 = 0,
+}
+
+/// What a query may hold for a while without coming near `aim`, from which on it spills: see [[objstore.Pool.aim_at]].
+priv fn room_in(aim: u64) -> u64 { aim / 10 * 7 }
+
+/// Changes what queries may hold at `now`. `all` are those that run, the oldest first, and `budget` is what they may hold together, `kept` of it by
+/// engines that rest. Returns whether there is too little.
+priv fn broke_up(mut all: Vec<Eater>, budget: u64, kept: u64, now: u64) -> bool {
+    let spare: u64 = budget / SPARE_PART
+    // What there will be once all have come down to what they may hold.
+    let used: u64 = kept
+    for x in all { used += std.num.max(std.num.min(x.held, x.aim), if now < x.began + KEPT_NS { x.part } else { 0 }) }
+    let over: u64 = std.u64.saturating_sub(used + spare, budget)
+    if over > 0 {
+        for i in 0..all.len() {
+            let k: u64 = all.len() - 1 - i
+            let (x, now_has): (Eater, u64) = (all[k], std.num.min(all[k].held, all[k].aim))
+            if over == 0 || x.aim <= x.part { continue }
+            all[k].aim = x.part
+            all[k].rests_until = now + REST_AFTER_NS
+            over = std.u64.saturating_sub(over, std.u64.saturating_sub(now_has, x.part))
+        }
+        return true
+    }
+    let left: u64 = budget - used - spare
+    for i in 0..all.len() {
+        let x: Eater = all[i]
+        if x.held < room_in(x.aim) / 4 * 3 || x.aim >= x.most || now < x.rests_until { continue }
+        let more: u64 = std.num.min(x.held / 2 + spare, left)
+        let aim: u64 = std.num.min((x.held + more) / 7 * 10, x.most)
+        // What it is told has to be worth a message.
+        if more == 0 || aim <= x.aim + x.aim / 16 { continue }
+        all[i].aim = aim
+        left -= more
+    }
+    false
+}
+
+/// Does that until `stop` is closed.
+priv fn broke(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
+    let d: Desk = open_desk(move poller)
+    let shared: objstore.Disk = objstore.Disk.shared_memory(s.cfg.shared, s.cfg.shared_bytes, "")
+    let (busy, top): (bool, Ceiling) = (false, Ceiling {})
+    while std.sync.Channel.recv_timeout(stop, if busy { BROKE_NS } else { DOZE_NS }) is .Err(.Timeout) {
+        busy = s.fleet.with(|mut f: Fleet| -> bool { f.is_busy() })
+        if !busy { continue }
+        let in_cache: u64 = if s.cfg.shared.len() > 0 { shared.look() } else { 0 }
+        let budget: u64 = std.u64.saturating_sub(s.cfg.divided + (s.cfg.cache ?? 0), in_cache)
+        let (now, held, out): (u64, u64, u64) = (std.sys.Clock.now(), s.fleet.with(|mut f: Fleet| -> u64 { f.held() }), objstore.stalled_us())
+        top = top.next(budget, held, out, now)
+        for (at, bytes) in s.fleet.with(|mut f: Fleet| -> Vec<(Seat, u64)> { f.divide_again(top.bytes, now) }) { tell(mut d, s, at, bytes) }
+    }
+    shared.close()
+    close_desk(move d)
+}
+
+/// Private memory of all engines.
+priv fn Fleet.held(f: Fleet) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for k in 0..f.engines.len_linear() { if f.engines[k].child is .Some(c) { n += objstore.owned_memory(c.pid()) } }
+    n
+}
+
+/// Looks at what all engines hold. Returns what to tell which: how much its query may hold beside its cache, or 0 to give back what it doesn't
+/// use.
+fn Fleet.divide_again(mut f: Fleet, budget: u64, now: u64) -> Vec<(Seat, u64)> needs { std.sys.Fs } {
+    let (all, idle, kept): (Vec<Eater>, Vec<Seat>, u64) = ([], [], 0)
+    for k in 0..f.engines.len_linear() {
+        let .Some(c) = f.engines[k].child else { continue }
+        let (b, y, at, held): (Berth, Scope, Seat, u64) = (f.berths[k], f.scopes[k], Seat { engine: k, life: f.berths[k].life }, objstore.owned_memory(c.pid()))
+        if b.busy && y.most > 0 { all.push(Eater { at: at, held: held, part: b.cache + b.memory, aim: b.cache + y.aim, most: b.cache + y.most, began: b.began_ns, rests_until: y.rests_until }) } else {
+            kept += held
+            if !b.busy && b.phase is .Up && !y.asked && held > 2 * IDLE_KEEPS { idle.push(at) }
+        }
+    }
+    all.sort_by_key { x => x.began }
+    let was: Vec<Eater> = all.clone()
+    let short: bool = broke_up(mut all, budget, kept, now)
+    let out: Vec<(Seat, u64)> = []
+    let used: u64 = kept
+    for i in 0..all.len() {
+        let x: Eater = all[i]
+        used += x.held
+        if x.aim == was[i].aim { continue }
+        let aim: u64 = x.aim - f.berths[x.at.engine].cache
+        f.scopes[x.at.engine].aim = aim
+        f.scopes[x.at.engine].rests_until = x.rests_until
+        out.push((x.at, aim))
+    }
+    f.room = std.u64.saturating_sub(budget, used)
+    if short || f.room < budget / 4 { for at in idle {
+        f.scopes[at.engine].asked = true
+        out.push((at, 0))
+    } }
+    out
+}
+
+priv fn tell(mut d: Desk, s: Site, at: Seat, bytes: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let r: Request = parse_request(std.bytes.of_str("POST /v1/memory/$bytes HTTP/1.1\r\nContent-Length: 0\r\n\r\n")) catch { BadRequest { .. } => return } ?? { return }
+    let .Some(p) = ask_shortly(mut d, s, at, r) else { return }
+    let Reply { link, .. } = move p
+    put_link(s, at, move link)
+}
+
+priv fn of(k: u64, held: u64, aim: u64) -> Eater { Eater { at: Seat { engine: k, life: 0 }, held: held, part: 1000, aim: aim, most: 8000, began: k } }
+
+test "a query that needs more gets it while there is room, and the youngest gives it back first" {
+    let s: u64 = 1_000_000_000
+    // 16,000 less 1,000 to spare. The one that is far from its aim stays there.
+    let all: Vec<Eater> = [of(0, 700, 1000), of(1, 100, 1000), of(2, 700, 1000)]
+    assert !broke_up(mut all, 16_000, 500, 9 * s)
+    assert all[0].aim > 2500 && all[1].aim == 1000 && all[2].aim == all[0].aim
+    // Little room: it is for the oldest.
+    all = [of(0, 4000, 5000), of(1, 4000, 5000)]
+    assert !broke_up(mut all, 10_000, 500, 9 * s)
+    assert all[0].aim > 5700 && all[1].aim == 5000
+    // None: the youngest goes back to its part, and stays there for a while.
+    all = [of(0, 5000, 6000), of(1, 4000, 5000), of(2, 800, 1000)]
+    assert broke_up(mut all, 10_000, 0, 9 * s)
+    assert all[0].aim == 6000 && all[1].aim == 1000 && all[1].rests_until == 12 * s && all[2].aim == 1000
+    // What it is about to give back counts as given back.
+    assert !broke_up(mut all, 10_000, 0, 9 * s) && all[0].aim > 6000
+    // The part of a new one is kept for it.
+    all = [of(0, 8500, 9000), Eater { began: 9 * s, held: 10, ..of(1, 0, 1000) }]
+    assert broke_up(mut all, 10_000, 0, 9 * s) && all[0].aim == 1000
+}
+
+test "queries divide less while programs wait for memory, and get it back slowly" {
+    let (s, us): (u64, u64) = (1_000_000_000, 1_000_000)
+    // What had been waited before the first look doesn't count.
+    let c: Ceiling = Ceiling {}.next(12 * s, 8 * s, 7 * us, 100 * s)
+    assert c.bytes == 12 * s
+    c = c.next(12 * s, 8 * s, 7 * us + us / 100, 101 * s)
+    assert c.bytes == 12 * s
+    c = c.next(12 * s, 8 * s, 8 * us, 102 * s)
+    assert c.bytes == 7 * s
+    // Not again before what was given back has come.
+    c = c.next(12 * s, 6 * s, 9 * us, 103 * s)
+    assert c.bytes == 7 * s
+    assert c.next(12 * s, 6 * s, 9 * us, 104 * s).bytes == 7 * s + 12 * s / 60
+    for k in 0..40u64 { c = c.next(12 * s, 6 * s, 9 * us, 104 * s + k * WEIGH_NS) }
+    assert c.bytes == 12 * s
+    // Less than that can also be all there is.
+    assert c.next(3 * s, 2 * s, 9 * us, 130 * s).bytes == 3 * s
+}
+
+test "what is held never settles above the budget, whatever queries want" {
+    let (budget, x): (u64, u64) = (16_000, 7)
+    let all: Vec<Eater> = [Eater { at: Seat { engine: k, life: 0 }, held: 0, part: 1000, aim: 1000, most: 12_000, began: k } for k in 0..8u64]
+    let worst: u64 = 0
+    for t in 0..20_000u64 {
+        for i in 0..all.len() {
+            x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+            // Up to a hundredth of the budget more between two looks, or down to the aim.
+            all[i].held = if all[i].held > all[i].aim / 10 * 8 { all[i].aim / 2 } else { all[i].held + x / 65_536 % (budget / 100) }
+            if x / 65_536 % 199 == 0 { all[i] = Eater { held: 0, aim: 1000, rests_until: 0, began: t * BROKE_NS, ..all[i] } }
+        }
+        all.sort_by_key { y => y.began }
+        let _ = broke_up(mut all, budget, 0, t * BROKE_NS)
+        let sum: u64 = 0
+        for y in all { sum += y.held }
+        worst = std.num.max(worst, sum)
+    }
+    assert worst < budget && worst > budget / 2
+}

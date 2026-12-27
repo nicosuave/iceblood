@@ -60,7 +60,7 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 
 ## Notebook app
 
-[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.2.1/iceblood-notebook-0.2.1-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.2.1/iceblood-notebook-0.2.1-windows-x86_64.zip)
+[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.2.2/iceblood-notebook-0.2.2-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.2.2/iceblood-notebook-0.2.2-windows-x86_64.zip)
 
 SQL and Markdown cells, charts, pivot tables and inputs in a native window, saved as a plain `.sql` file. The app contains the engine and attaches the catalogs of `~/.iceblood/init.sql`.
 
@@ -123,7 +123,7 @@ After each stage, the remaining joins are ordered again with the actual row coun
 
 ## SQL
 
-DuckDB's dialect and all 573 of its [functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
+DuckDB's dialect and 573 of its [functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
 
 ### Attach a catalog
 

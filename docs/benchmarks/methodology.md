@@ -5,7 +5,6 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Setup | Reports | Data | Machine |
 |---|---|---|---|
 | [Local Parquet, laptop](#local-parquet-laptop) | [TPC-H SF100](local-parquet.md), [ClickBench](clickbench.md) | Local Parquet files | Apple M5 Pro, 18 threads, 64 GB |
-| [Local Parquet, Linux VM](#local-parquet-linux-vm) | [Pivot and ZeroDuck](linux-vm.md) | Local Parquet files | Linux ARM64 VM on the laptop, 18 CPUs, 40 GB |
 | [Iceberg on R2](#iceberg-on-r2) | [TPC-H SF10](tpch-sf10.md), [TPC-DS SF10](tpcds-sf10.md) | Iceberg tables in Cloudflare R2 over HTTPS | 64-core ARM, 16 cores and 32 GB per engine |
 | [Local Parquet, x86](#local-parquet-x86) | [Quixote on local Parquet](quixote.md) | Local Parquet files | 4 x86 cores, 16 GB |
 
@@ -14,8 +13,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Engine | Version | Reports |
 |---|---|---|
 | iceblood | c9bea8d4 | TPC-H SF100, ClickBench |
-| | 0.2.0 (34db892a), a public release | Pivot and ZeroDuck |
-| | 0.1.2 (051bf2c6), a public release | TPC-H SF10, TPC-DS SF10 |
+| | 0.1.2 (051bf2c6), the public release | TPC-H SF10, TPC-DS SF10 |
 | | d0fc1b74, and 2bb1fd09 for the laptop's first runs | Quixote on local Parquet |
 | | 5660047 | [WebAssembly](../webassembly.md#performance) |
 | DuckDB | 2.0.1 (8d78114e90), extensions `iceberg` f979b5b28a and `httpfs` f71cfdb4bf | All |
@@ -27,8 +25,6 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Polars | 2.2.0 | TPC-H SF100, TPC-H SF10, TPC-DS SF10 |
 | DataFusion | 56.0.0, Python package | TPC-H SF100, ClickBench, TPC-H SF10, TPC-DS SF10 |
 | blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF100, ClickBench |
-| Pivot | [0.1.1](https://github.com/pivotlake/pivot), its authors' Linux ARM64 release | Pivot and ZeroDuck |
-| ZeroDuck | [5f97ac9](https://github.com/kamikaz1k/zeroduck), which has no releases | Pivot and ZeroDuck |
 
 iceblood's versions are releases or commits of this repository.
 
@@ -112,31 +108,6 @@ iceblood --no-init --mode csv --workers 18 --temp DIR [--cache-memory 0]
 ```
 
 **First runs at SF10** (iceblood 2bb1fd09, 2026-12-24): the same laptop and suite, three rounds with alternating engine order, but without cooldowns. Quixote was built from source: 0.5.1 is its release tag (1c91c980), main is aed2abd9.
-
-## Local Parquet, Linux VM
-
-Pivot and ZeroDuck have no macOS release, so they run beside iceblood and DuckDB in one container.
-
-| Parameter | Value |
-|---|---|
-| Machine | The laptop above; OrbStack's Linux ARM64 VM with 18 CPUs and 40 GB, Ubuntu 24.04 container. Docker's seccomp profile is off, because it blocks io_uring, which Pivot reads with |
-| Data | The laptop's ClickBench files, and TPC-H SF10 from the same generator, copied to the VM's own disk and in its page cache |
-| Rounds | 3. The engines take turns within each query, in random order |
-| Processes | A new one for each engine, query and round, which runs the query four times. ZeroDuck starts a process for every run |
-| Reported | Medians over the rounds of the first run, and of the fastest of the other three |
-| Limits | 18 threads and 22 GiB per engine. ZeroDuck always takes 8 threads and has no memory setting |
-
-| Engine | Settings | Clock |
-|---|---|---|
-| iceblood | `--workers 18`, `--cache-memory 0` without the data cache | Its own: planning, execution and output |
-| Pivot | `workers: 18`, `memory: 22g`, `compact: false`, so that it reads the same files; otherwise the configuration of its authors' ClickBench entry. `PIVOT_DECOMPRESSED_CACHE=false` in the row without decompressed pages. Tables adopt the files (`with_pre_existing_parquets`) | `psql`'s `\timing` over one connection |
-| ZeroDuck | Its default reader, `shared`. The table is renamed to `t` and dates are written as day numbers, which it requires | Its whole process |
-| DuckDB | `parquet_metadata_cache = true`, from Python | The call, up to the complete result |
-
-```sh
-python3 tests/benchmark/local_parquet.py clickbench DATA_DIR REFERENCE_DB --sql SQL_DIR iceblood=iceblood:./iceblood pivot=pivot:./pivot duckdb=duckdb:python3 \
-  --threads 18 --memory 22 --rounds 3 --repeat 4 --out samples.jsonl
-```
 
 ## Iceberg on R2
 

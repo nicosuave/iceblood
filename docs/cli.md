@@ -40,6 +40,7 @@ iceblood --mode trash --repeat 5 --cold --file q.sql             # time a query 
 | `0` | All statements succeeded |
 | `1` | A statement failed |
 | `2` | Unknown option or invalid value |
+| `53` | [Out of memory](performance.md#memory) in a step that can't be interrupted; temporary files are removed |
 
 ## Catalog and output options
 

@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import pathlib
+import select
 import socket
 import subprocess
 import sys
@@ -112,8 +113,10 @@ def in_catalog(folder):
 
 
 class Between(http.server.BaseHTTPRequestHandler):
-    """Hands requests on to the catalog at `port`. Before the load of table t with number `at`, counted from when `do` was set, it calls that."""
-    protocol_version, port, at, do, seen, lock = "HTTP/1.1", 0, 0, None, 0, threading.Lock()
+    """Hands requests on to the catalog at `port`. Before the load of table t with number `at`, counted from when `do` was set, it calls that. `done` is
+    set after that, and `late` says that the client no longer waited: a load that takes over 200 ms is sent once more, and that one may have been
+    answered before."""
+    protocol_version, port, at, do, seen, late, lock, done = "HTTP/1.1", 0, 0, None, 0, False, threading.Lock(), threading.Event()
 
     def hand_on(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -122,7 +125,11 @@ class Between(http.server.BaseHTTPRequestHandler):
             if Between.do and self.command == "GET" and self.path.split("?")[0].endswith("/tables/t"):
                 Between.seen += 1
                 if Between.seen == Between.at: do, Between.do = Between.do, None
-        if do: do()
+        if do:
+            do()
+            # Readable without a request means closed.
+            Between.late = bool(select.select([self.connection], [], [], 0)[0])
+            Between.done.set()
         c = http.client.HTTPConnection("127.0.0.1", Between.port, timeout=60)
         c.request(self.command, self.path, body, {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length", "connection")})
         r = c.getresponse()
@@ -154,13 +161,15 @@ def replaced(folder):
                     if trigger: server.need(f"create trigger x after {change[:6]} on t referencing old table as z for each statement insert into l select id from z")
                     turn = server.ask("POST", "/v1/transaction")[0]["id"]
                     server.need("from t", turn)
-                    Between.seen, Between.at, Between.do = 0, at, lambda: server.need("create or replace table t as select 7::integer id, 9::bigint v")
+                    Between.done.clear()
+                    Between.seen, Between.late, Between.at, Between.do = 0, False, at, lambda: server.need("create or replace table t as select 7::integer id, 9::bigint v")
                     try: how = server.run(change, turn)[1]
                     except TimeoutError: how = "no answer within 60 s"
                     met, Between.do = Between.do is None, None
+                    if met: Between.done.wait(60)
                     server.ask("POST", "/v1/transaction/rollback", turn=turn)
                     # A statement that looks only once isn't disturbed at the second look.
-                    if how != ("40001" if met else "ok"): bad.append(f"begin; from t; {change} [t replaced at look {at}, trigger: {trigger}]\n  {how}")
+                    if how not in (["40001"] + ["ok"] * Between.late if met else ["ok"]): bad.append(f"begin; from t; {change} [t replaced at look {at}, trigger: {trigger}]\n  {how}")
                     print(f"{change}, t replaced at look {at}{' of one with a trigger' if trigger else ''}: {how}")
     finally:
         if server: server.process.terminate()

@@ -11,6 +11,10 @@ namespace objstore
 pub struct Gauge {
     /// The bytes that the statement may hold with the block cache, or `u64.MAX` for no limit.
     priv limit: std.sync.Atomic<u64>,
+    /// The bytes that it should keep to now, at most `limit`: see [[Pool.aim_at]].
+    priv goal: std.sync.Atomic<u64>,
+    /// The same for the start of the next statements.
+    priv first: std.sync.Atomic<u64>,
     /// The most it was seen to hold since then, and of that the block cache.
     priv peak: std.sync.Atomic<u64>,
     priv cached: std.sync.Atomic<u64>,
@@ -42,13 +46,13 @@ pub struct Gauge {
 
 pub fn Gauge.new(share: u64) -> Gauge {
     Gauge {
-        limit: std.sync.Atomic.new(std.u64.MAX), peak: std.sync.Atomic.new(0u64), cached: std.sync.Atomic.new(0u64), caches: std.sync.Atomic.new(std.u64.MAX), share: std.sync.Atomic.new(share), yielded: std.sync.Mutex.new<Yield>(Yield {}),
+        limit: std.sync.Atomic.new(std.u64.MAX), goal: std.sync.Atomic.new(std.u64.MAX), first: std.sync.Atomic.new(std.u64.MAX), peak: std.sync.Atomic.new(0u64), cached: std.sync.Atomic.new(0u64), caches: std.sync.Atomic.new(std.u64.MAX), share: std.sync.Atomic.new(share), yielded: std.sync.Mutex.new<Yield>(Yield {}),
         tight: std.sync.Atomic.new(false), spent: std.sync.Atomic.new(0u64), finished: std.sync.Atomic.new(false), kept: std.sync.Atomic.new(0u64), cutting: std.sync.Atomic.new(0u64), mapped: std.sync.Atomic.new(false), governed: std.sync.Atomic.new(false), dirs: std.sync.Mutex.new<Vec<str>>([]), over: std.sync.Semaphore.new(0),
     }
 }
 
 pub fn Gauge.close(move g: Gauge) {
-    let Gauge { dirs, limit: _, peak: _, cached: _, caches: _, share: _, yielded, tight: _, spent: _, finished: _, kept: _, cutting: _, mapped: _, governed: _, over: _ } = move g
+    let Gauge { dirs, limit: _, goal: _, first: _, peak: _, cached: _, caches: _, share: _, yielded, tight: _, spent: _, finished: _, kept: _, cutting: _, mapped: _, governed: _, over: _ } = move g
     let _ = dirs.into_inner()
     let _ = yielded.into_inner()
 }
@@ -88,8 +92,14 @@ priv struct Verdict {
     priv lost: bool,
 }
 
-/// `held` is what the process holds, `cached` the block cache's part of it, and `most` the cache's configured size.
-priv fn judge(held: u64, cached: u64, limit: u64, most: u64) -> Verdict {
+/// `held` is what the process holds, `cached` the block cache's part of it, and `most` the cache's configured size. `goal` is what it should
+/// come down to, if that is less than `limit`.
+priv fn judge(held: u64, cached: u64, limit: u64, most: u64, goal: u64 = std.u64.MAX) -> Verdict {
+    if goal < limit {
+        let v: Verdict = judge(held, cached, goal, most)
+        v.lost = judge(held, cached, limit, most).lost
+        return v
+    }
     if limit == std.u64.MAX { return Verdict { cache: most, trim: false, tight: false, lost: false } }
     let rest: u64 = std.u64.saturating_sub(held, cached)
     // The cache gets what the statement leaves of nine tenths, so that it gives way before anything has to be spilled.
@@ -125,9 +135,17 @@ pub fn Pool.limit_memory(p: Pool, bytes: u64) -> u64 {
     p.gauge.cached.store(0, .Relaxed)
     p.gauge.dirs.with(|mut d: Vec<str>| { d.clear() })
     p.gauge.limit.store(bytes, .Release)
+    p.gauge.goal.store(std.num.min(bytes, p.gauge.first.load(.Acquire)), .Release)
     p.open_staging(bytes)
     if bytes == std.u64.MAX { bytes } else { std.num.max(bytes / 10 * 9, std.u64.saturating_sub(bytes, p.cache_share())) }
 }
+
+/// Has the statement that runs keep to `bytes`, up to its limit. If it holds more, the caches give way and workers spill as they would near
+/// that limit. It fails only for what it holds beyond the limit itself, as some of what it has may be impossible to spill.
+pub fn Pool.aim_at(p: Pool, bytes: u64) { p.gauge.goal.store(std.num.min(bytes, p.gauge.limit.load(.Acquire)), .Release) }
+
+/// Has the next statements start with that, whatever their limit is. `u64.MAX` ends that.
+pub fn Pool.start_at(p: Pool, bytes: u64) { p.gauge.first.store(bytes, .Release) }
 
 /// What the caches of data files may hold when memory isn't short: `cache_bytes` of the configuration, unless [[Pool.share_cache]] said otherwise.
 pub fn Pool.cache_share(p: Pool) -> u64 { p.gauge.share.load(.Acquire) }
@@ -266,7 +284,7 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
     loop {
         let held: u64 = Memory.held()
         if held > 0 {
-            let limit: u64 = p.gauge.limit.load(.Acquire)
+            let (limit, goal): (u64, u64) = (p.gauge.limit.load(.Acquire), p.gauge.goal.load(.Acquire))
             let cached: u64 = std.num.min(p.cached(), held)
             let cut: bool = false
             if looks {
@@ -279,9 +297,9 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
                 cut = short
                 cap = left
             } else { cap = std.num.min(cap_of(p), p.cache_share()) }
-            let v: Verdict = judge(held, cached, limit, cap)
+            let v: Verdict = judge(held, cached, limit, cap, goal)
             p.squeeze(v.cache)
-            if !mapped { if maps_from(held - cached, limit) is .Some(bytes) {
+            if !mapped { if maps_from(held - cached, goal) is .Some(bytes) {
                 p.gauge.mapped.store(true, .Relaxed)
                 Memory.map_from(bytes)
                 Memory.give_back(0)
@@ -294,12 +312,12 @@ priv fn Pool.govern(p: Pool) needs { std.sys.Fs, std.tasks.Tasks, Memory } {
             if v.trim && since >= (if v.lost || v.tight && !was { std.num.min(TRIM_LOST, every) } else { every }) {
                 if v.lost { p.cut_ends() }
                 let (from_ns, before): (u64, u64) = (std.perf.now_ns(), held)
-                p.trim(limit, cap)
+                p.trim(goal, cap)
                 since = 0
                 held = Memory.held()
-                every = trims_after(before, held, std.perf.now_ns() - from_ns, limit, hoards)
+                every = trims_after(before, held, std.perf.now_ns() - from_ns, goal, hoards)
                 cached = std.num.min(p.cached(), held)
-                v = judge(held, cached, limit, cap)
+                v = judge(held, cached, limit, cap, goal)
                 strikes = if v.lost { strikes + 1 } else { 0 }
                 if strikes >= STRIKES && !p.stopped() && !p.gauge.finished.load(.SeqCst) {
                     p.gauge.spent.store(held, .SeqCst)
@@ -381,6 +399,9 @@ test "the cache gives way before anything has to be spilled, and the query fails
     // Nothing of the cache is left to give.
     assert judge(10 * gb, 0, 10 * gb, 4 * gb) == Verdict { cache: 0, trim: true, tight: true, lost: false }
     assert judge(14 * gb, 0, 10 * gb, 4 * gb).lost
+    // Told to come down, it spills at once, but fails no sooner.
+    assert judge(9 * gb, 0, 10 * gb, 4 * gb, 5 * gb) == Verdict { cache: 0, trim: true, tight: true, lost: false }
+    assert judge(14 * gb, 0, 10 * gb, 4 * gb, 5 * gb).lost && judge(3 * gb, 0, 10 * gb, 4 * gb, 5 * gb) == Verdict { cache: gb / 2 * 3, trim: false, tight: false, lost: false }
     // Little limits leave room to work in.
     assert !judge(500_000_000, 0, 1_000_000, 4 * gb).lost
     assert judge(20 * gb, 4 * gb, std.u64.MAX, 4 * gb) == Verdict { cache: 4 * gb, trim: false, tight: false, lost: false }

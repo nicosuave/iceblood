@@ -1,6 +1,6 @@
 # Tables
 
-iceblood reads and writes standard Apache Iceberg tables (format versions 2 and 3), either through a REST catalog or in directory-backed `--folder` storage. Catalog-managed tables must be modified through their catalog. This page covers creating, loading, changing, and inspecting tables; [Table maintenance](maintenance.md) covers compaction, snapshot expiration, and the other `CALL` procedures.
+iceblood reads and writes standard Apache Iceberg tables (format versions 2 and 3), either through a catalog or in directory-backed `--folder` storage. Catalog-managed tables must be modified through their catalog. This page covers creating, loading, changing, and inspecting tables; [Table maintenance](maintenance.md) covers compaction, snapshot expiration, and the other `CALL` procedures.
 
 Tables of format version 1 can be read; changing them needs `ALTER TABLE t SET ('format-version' = '2')`. Metadata without a member that its version requires, encrypted tables, deletion vectors whose cardinality differs from the manifest's record count, and files whose nested columns have another shape than the schema's are errors, not empty or `NULL` results.
 
@@ -100,7 +100,7 @@ CREATE TABLE sales.customers (
 - **Cost**: A `CHECK` is evaluated with the rows. For a key, the statement looks up its new keys in the key columns of the table, so `INSERT` of a few rows into a large table reads those columns, pruned by the file and page statistics. `UPDATE` and `MERGE` that don't set a key column skip this.
 - **Unique indexes**: `CREATE UNIQUE INDEX [IF NOT EXISTS] name ON t (id, region)` adds a `UNIQUE` constraint of that name, and `DROP INDEX name [ON t]` removes it. Without `ON`, every table of the schema is opened to find it. `CREATE INDEX` without `UNIQUE` is for [lookups by value](performance.md#bloom-filters).
   - Expressions can be part of it: `CREATE UNIQUE INDEX i ON t (lower(name), (a + b))`. They have to give the same value in every session, so functions such as `now()`, casts that depend on the time zone, macros, and variables are refused, as are generated columns. Versions of iceblood that lack them (0.2.0 and older) refuse to write to a table with such an index. `ON CONFLICT` without columns, `INSERT OR REPLACE`, and `INSERT OR IGNORE` aren't supported on it. Columns that an index over expressions reads can be renamed, but not dropped or changed in type.
-- **Limits**: Keys can't have nested, `VARIANT`, or spatial columns. A `CHECK` can't contain subqueries or aggregates. `ADD COLUMN` can't declare one; add it with `ADD CONSTRAINT` afterwards. `FOREIGN KEY` and `REFERENCES` are refused.
+- **Limits**: Keys can't have nested, `VARIANT`, or spatial columns. A `CHECK` can't contain subqueries or aggregates. `ADD COLUMN` can declare `UNIQUE`; add others with `ADD CONSTRAINT` afterwards. `FOREIGN KEY` and `REFERENCES` are refused.
 
 ### Generated columns
 
@@ -259,6 +259,7 @@ INSERT OR REPLACE INTO sales.quotas (region, n) VALUES ('eu', 5);
 ```
 
 - **`excluded`** is the row that was to be inserted, with defaults filled in. Names without a table mean the existing row.
+- **`OVERRIDING SYSTEM VALUE`** and **`OVERRIDING USER VALUE`**, which `pg_dump --inserts` writes, are read and change nothing, as there are no identity columns.
 - **`INSERT OR REPLACE`** sets the columns that the statement gives, and leaves the others.
 - **Conflict target**: `DO UPDATE` and `OR REPLACE` need one if the table has several keys. A violation of another key is still an error. `DO NOTHING` without a target skips conflicts with any key.
 - **Repeated keys in one statement**: The first row counts. With several keys and `DO NOTHING`, only rows that are inserted reserve their keys. For example, with a unique constraint on each column, `(1, 1), (2, 1), (2, 2)` inserts the first and last rows into an empty table. Use `ORDER BY` on an input query to choose which rows come first.
@@ -363,6 +364,7 @@ COMMIT;
 | Tables | Changes to several tables |
 |---|---|
 | REST catalog with `POST /v1/{prefix}/transactions/commit` | Atomic, within one catalog |
+| [SQL catalog](storage.md#iceberg-sql-catalogs-postgresql) in PostgreSQL | Atomic, within one catalog |
 | REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error, except by [triggers](sql.md#triggers) in a folder, where the tables are committed one after another |
 
 Transactions support `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
