@@ -14,7 +14,7 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 <!-- results of README.md -->
 
-[Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md) · [TPC-H SF10 with the same engines](../../docs/benchmarks/tpch-sf10-local.md) · [ZeroDuck, on Linux](../../docs/benchmarks/zeroduck.md)
+[Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md) · [TPC-H SF10 with the same engines](../../docs/benchmarks/tpch-sf10-local.md)
 
 ### Iceberg in R2: TPC-H SF10
 

@@ -14,7 +14,8 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Engine | Version | Reports |
 |---|---|---|
 | iceblood | 0ea162d1 | TPC-H SF100 and ClickBench, first runs |
-| | 6bc7bb15 | TPC-H SF100 and ClickBench, warm, TPC-H SF10 (local), ZeroDuck |
+| | 6bc7bb15 | TPC-H SF100, warm, ZeroDuck |
+| | 86904820 | ClickBench, warm, TPC-H SF10 (local) |
 | | 0.1.2 (051bf2c6), a public release | TPC-H SF10 (R2), TPC-DS SF10 |
 | | d0fc1b74, and 2bb1fd09 for the laptop's first runs | Quixote on local Parquet |
 | | 5660047 | [WebAssembly](../webassembly.md#performance) |
@@ -94,7 +95,7 @@ iceblood's versions are releases or commits of this repository.
 
 blood_sql reads the files instead of mapping them. Mapping is its default and takes the same time on Linux, by its author's measurements. On macOS it is much slower: 41.5 s instead of 21.8 s on TPC-H SF100, 9.53 s instead of 8.90 s on ClickBench.
 
-Not all engines of a report ran in one session. On TPC-H SF100, warm, Lakeserve ran in the hours before the others, with DuckDB as the control, within 0.5%. On ClickBench and TPC-H SF10, iceblood and Pivot ran together on 2026-12-27, the others on the 26th and 27th beside an earlier iceblood build, and the ClickHouse server on the 25th; DuckDB and `clickhouse-local`, as controls, were within 0.5%.
+Not all engines of a report ran in one session. On TPC-H SF100, warm, Lakeserve ran in the hours before the others, with DuckDB as the control, within 0.5%. On ClickBench and TPC-H SF10, iceblood and Pivot ran together on 2026-12-27; DuckDB and the others were not run again beside them, their rows are from the 26th and 27th, and the ClickHouse server's from the 25th. DuckDB, `clickhouse-local` and an earlier iceblood build, as controls between the sessions, were within 1%.
 
 Lakeserve's condition cache remembers which blocks of 8,192 rows a filter matched nowhere, so that a repeated query skips them. That is part of a result, which the suite doesn't allow to be kept. ClickHouse's query condition cache does the same and is off as well. Pivot has no such cache. DataFusion's settings are those of its own `benchmarks/bench.sh` for ClickBench (`clickbench_partitioned`, `clickbench_pushdown`). For TPC-H `bench.sh` has no filter pushdown row: that one is our addition, with the same two settings.
 
