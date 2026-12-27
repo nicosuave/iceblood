@@ -4,7 +4,7 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 ## Benchmarks
 
-Each chart names the data size, the machine and the build. The other engines are DuckDB, ClickHouse, Quixote, Polars, DataFusion and blood_sql, all on the same files.
+Each chart names the data size, the machine and the build. The other engines are DuckDB, ClickHouse, Quixote, Polars, DataFusion, blood_sql, Pivot and Lakeserve, all on the same files.
 
 ### Local Parquet: TPC-H SF100
 
@@ -18,9 +18,9 @@ iceblood keeps decompressed pages in memory between queries, which takes more me
 
 <!-- results of README.md -->
 
-Without its data cache, iceblood is about level with a ClickHouse server: slower on 19 of 43 queries, mostly aggregations with many groups. With the cache it is slower on 7, and 1.49x faster on the 24 queries for which the server takes at least 30 ms. Quixote is faster on 6 queries, DataFusion on 4 and blood_sql on 3.
+Pivot is faster than iceblood on 25 of 43 queries. Both keep decompressed pages in memory between queries; without them in either engine, iceblood is 1.04x faster. Pivot's authors release it for Linux only, so we built it for macOS. A ClickHouse server is faster on 6 queries, and on 11 when iceblood runs without its data cache. DataFusion is faster on 4 of the shortest and Quixote on one.
 
-[Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
+[Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md) · [TPC-H SF10 with the same engines](../../docs/benchmarks/tpch-sf10-local.md) · [ZeroDuck, on Linux](../../docs/benchmarks/zeroduck.md)
 
 ### Iceberg in R2: TPC-H SF10
 

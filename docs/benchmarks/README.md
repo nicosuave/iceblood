@@ -9,7 +9,9 @@ SQL text and go through its planner.
 |---|---|---|---|
 | [Methodology](methodology.md) | Engine versions, settings and commands of every report, and what favors which engine | All | All |
 | [TPC-H SF100 on local Parquet](local-parquet.md) | 22 queries, 600M lineitem rows, 24 GB of Parquet; Quixote, Polars, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | c9bea8d4, 2026-12-25 |
-| [ClickBench on local Parquet](clickbench.md) | 43 queries, 100M rows; ClickHouse, Quixote, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | c9bea8d4, 2026-12-25 |
+| [TPC-H SF10 on local Parquet](tpch-sf10-local.md) | 22 queries, 60M lineitem rows; Pivot, Quixote, Lakeserve, Polars, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | 6bc7bb15, 2026-12-27 |
+| [ClickBench on local Parquet](clickbench.md) | 43 queries, 100M rows; Pivot, ClickHouse, Quixote, Lakeserve, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | 6bc7bb15, 2026-12-27 |
+| [ZeroDuck on local Parquet](zeroduck.md) | 13 ClickBench queries, 100M rows; ZeroDuck, DuckDB | Linux VM on an Apple M5 Pro, 18 CPUs, 40 GB | 6bc7bb15, 2026-12-27 |
 | [TPC-H SF10 on Iceberg in R2](tpch-sf10.md) | 22 queries on Iceberg tables in Cloudflare R2; DuckDB, ClickHouse, Polars, DataFusion | 64-core ARM, 16 cores and 32 GB per engine | 0.1.2, 2026-12-25 |
 | [TPC-DS SF10 on Iceberg in R2](tpcds-sf10.md) | 99 queries on Iceberg tables in Cloudflare R2; DuckDB, ClickHouse, Polars, DataFusion | 64-core ARM, 16 cores and 32 GB per engine | 0.1.2, 2026-12-25 |
 | [Quixote on local Parquet](quixote.md) | TPC-H and TPC-DS, SF1 and SF10; Quixote, DuckDB | 4 x86 cores, 16 GB | d0fc1b74, 2026-12-24 |

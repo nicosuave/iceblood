@@ -34,29 +34,34 @@ Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckD
 
 ### Local Parquet: ClickBench
 
-Total time of the 43 queries over 100M rows, warm, on the same laptop and build (iceblood c9bea8d4, 2026-12-25; lower is better):
+Total time of the 43 queries over 100M rows, warm, on the same laptop (iceblood 6bc7bb15, 2026-12-27; lower is better):
 
-Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 6bc7bb15, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood c9bea8d4** | **3.50 s** | | |
-| **iceblood c9bea8d4, no data cache** | **4.99 s** | | |
-| ClickHouse 26.12.2.9, server | 5.07 s | 1.58x | 1.15x |
-| ClickHouse 26.12.2.9, `clickhouse-local` | 5.37 s | 1.93x | 1.41x |
-| Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 1.83x | 1.33x |
-| blood_sql 0.1.0 (adf9c346) | 8.90 s | 2.26x | 1.65x |
-| DataFusion 56.0.0, filter pushdown | 9.53 s | 2.31x | 1.68x |
-| DuckDB 2.0.1, metadata cache | 10.67 s | 2.64x | 1.92x |
-| DuckDB 2.0.1 | 10.76 s | 2.94x | 2.14x |
-| DataFusion 56.0.0 | 11.47 s | 2.44x | 1.78x |
+| **iceblood 6bc7bb15** | **3.11 s** | | |
+| **iceblood 6bc7bb15, no data cache** | **4.47 s** | | |
+| Pivot 0.1.1, our macOS build | 3.07 s | 0.91x | 0.65x |
+| ClickHouse 26.12.2.9, server | 5.07 s | 1.88x | 1.36x |
+| Pivot 0.1.1, our macOS build, no decompressed pages | 5.11 s | 1.44x | 1.04x |
+| ClickHouse 26.12.2.9, `clickhouse-local` | 5.40 s | 2.32x | 1.67x |
+| Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 2.18x | 1.57x |
+| Lakeserve 0.2.1 | 7.08 s | 2.85x | 2.06x |
+| Lakeserve 0.2.1, no data cache | 7.12 s | 2.85x | 2.06x |
+| blood_sql 0.1.0 (adf9c346) | 8.92 s | 2.70x | 1.94x |
+| DataFusion 56.0.0, filter pushdown | 9.49 s | 2.73x | 1.97x |
+| DuckDB 2.0.1, metadata cache | 10.72 s | 3.14x | 2.26x |
+| DuckDB 2.0.1 | 10.80 s | 3.54x | 2.55x |
+| DataFusion 56.0.0 | 11.51 s | 2.90x | 2.09x |
 
-- **Without the data cache**, iceblood is about level with a ClickHouse server: slower on 19 of 43 queries, mostly aggregations with many groups, and 1.00x on the 24 queries for which the server takes at least 30 ms. It is slower than Quixote on 13, seven of them by 2 ms or less, than DataFusion on 6 and than blood_sql on 5.
-- **With the data cache**, it is slower than the ClickHouse server on 7 queries, than Quixote on 6, than DataFusion on 4 of the shortest, and than blood_sql on 3. On the 24 longer queries the speedup over the server is 1.49x.
+- **Pivot is faster than iceblood** on 25 of 43 queries, by the most on Q28 (639 ms vs. 438 ms), Q34 and Q33. Both keep decompressed pages in memory between queries. Without them in either engine, iceblood is 1.04x faster and slower on 19. Pivot's authors release it for Linux only; we built it for macOS.
+- **Against a ClickHouse server**, iceblood is slower on 6 queries, and without its data cache on 11, mostly aggregations with many groups. On the 24 queries for which the server takes at least 30 ms, the speedup is 1.79x, and 1.16x without the data cache.
+- **Against the others**, it is slower than DataFusion on 4 of the shortest queries and than Quixote on one, and faster than Lakeserve, DuckDB and blood_sql on all 43.
 - **`clickhouse-local`** starts a process for each query, as in Quixote's suite, and takes about 20 ms for the shortest ones. The server runs all queries in one process, as iceblood does.
-- **Method**: as above. The files are the suite's Zstandard version, not ClickHouse's originals; totals differ by at most 2.5% between rounds. Quixote has no hand-written plans for ClickBench. See [per-query times and setup](docs/benchmarks/clickbench.md).
+- **Method**: as above. The files are the suite's Zstandard version, not ClickHouse's originals; totals differ by at most 1.2% between rounds, Pivot's by 4.2%. Quixote has no hand-written plans for ClickBench. Lakeserve runs without its reuse of results. See [per-query times and setup](docs/benchmarks/clickbench.md), [TPC-H SF10 with the same engines](docs/benchmarks/tpch-sf10-local.md), and [ZeroDuck](docs/benchmarks/zeroduck.md), which runs on Linux only.
 
 ### Iceberg in R2: TPC-H SF10
 
