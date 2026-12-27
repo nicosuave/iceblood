@@ -1,4 +1,4 @@
-# windows_apart.py BIN SEED N: statistics, quantiles and distinct aggregates OVER (PARTITION BY ..) of whole partitions, beside other windows,
+# windows_apart.py BIN SEED N: statistics, quantiles, distinct aggregates, arg_max, arg_min, first, last and any_value OVER (PARTITION BY ..) of whole partitions, beside other windows,
 # in arithmetic, below filters, QUALIFY, ORDER BY with LIMIT, groupings and joins, and the same by correlated subqueries, with nulls in keys and
 # values, against DuckDB.
 import csv, io, os, random, subprocess, sys, tempfile
@@ -11,7 +11,15 @@ for k, n in enumerate([0, 2000, 20_000]):
     db.execute(f"""COPY (SELECT n i, CASE WHEN n % 7 <> 5 THEN n % 7 END g, 'g' || n % 9 h, CASE WHEN n % 11 <> 3 AND n % 7 <> 2 THEN CASE WHEN hash(n, 6) % 10 < 3 THEN 25 ELSE sqrt(hash(n) % 900)::INTEGER END END a, CASE WHEN n % 13 <> 3 THEN 'v' || CASE WHEN hash(n, 7) % 10 < 3 THEN 30 ELSE sqrt(hash(n, 1) % 2500)::INTEGER END END b,
         (hash(n, 2) % 100 < 70) c, (n // 3) few, (CASE WHEN hash(n, 9) % 10 < 3 THEN 50 ELSE sqrt(hash(n, 4) % 10000)::INTEGER END / 4)::DECIMAL(8, 2) m, (hash(n, 5) % 1000 / 8)::DOUBLE x FROM range({n}) r(n)) TO '{T}/t{k}.parquet'""")
 def over(): return C(['PARTITION BY g', 'PARTITION BY g', 'PARTITION BY h', 'PARTITION BY g, c', 'PARTITION BY i % 5', ''])
+# Without ties, and null for a few rows.
+def by(): return C(['i', 'i * 7919 % 20011', 'nullif(i * 7919 % 20011, i % 40)', "DATE '2020-01-01' + (i * 31 % 20011)::INTEGER", '-(i / 4)::DOUBLE', '(i / 8)::DECIMAL(12, 3)'])
+def picked(x, o):
+    keep = C(['', '', '', ' FILTER (c)', ' FILTER (a > 20)', ' FILTER (i < 0)'])
+    if R.random() < .15 and 'BY' in o: x = o.split('BY ')[1].split(',')[0]; return f'any_value({x}){keep} OVER ({o})'
+    f = C([f'arg_max({x}, {by()})', f'arg_min({x}, {by()})', f'max_by({x}, {by()})', f'first({x} ORDER BY {by()} {C(["", "DESC"])} NULLS {C(["FIRST", "LAST"])}, i)', f'last({x} ORDER BY i)', f'any_value({x} ORDER BY i DESC)'])
+    return f'{f}{keep} OVER ({o})'
 def number(o):
+    if R.random() < .3: return picked(C('amx'), o)
     keep = C(['', '', '', ' FILTER (c)', ' FILTER (a > 20)'])
     if 'few' in o or R.random() < .7: f = C(['median({})', 'quantile_cont({}, 0.9)', 'quantile_disc({}, 0.25)', 'mad({})']).format(C('amx')) + keep
     else: f = C(['mode(a)', 'mode(m)', 'entropy(b)', 'count(DISTINCT b)' + keep, 'sum(DISTINCT a)' + keep, 'avg(m)', 'count(*)' + keep, 'max(x)'])
@@ -21,7 +29,8 @@ def one():
     if p < .5: return number(o)
     if p < .65: return f'{C("amx")} - {number(o)}'
     if p < .75: return f'{number(o)} / 2 + {number(o)}'
-    if p < .85: return C(['mode(b) OVER ({})', 'histogram(a) OVER ({})', 'list_sort(list(DISTINCT b) OVER ({}))', 'quantile_disc(m, [0.1, 0.5]) OVER ({})', 'min(b) OVER ({})']).format(over())
+    if p < .8: return picked(C(['b', 'h', 'b', 'c', '(i % 3 = 0)', 'a::VARCHAR']), over())
+    if p < .87: return C(['mode(b) OVER ({})', 'histogram(a) OVER ({})', 'list_sort(list(DISTINCT b) OVER ({}))', 'quantile_disc(m, [0.1, 0.5]) OVER ({})', 'min(b) OVER ({})']).format(over())
     return C([f'row_number() OVER ({over()} ORDER BY i)', f'lag(a) OVER ({over()} ORDER BY i)', f'sum(a) OVER ({over()} ORDER BY i)', f'median(a) OVER ({over()} ORDER BY i ROWS 3 PRECEDING)'])
 def correlated(t):
     f = C(['median({})', 'quantile_cont({}, 0.9)', 'mad({})', 'median({}) + max(x)', 'coalesce(median({}), -1)', 'count(*) + median({})']).format(C(['v.a', 'v.m', 'v.x'])).replace('(x)', '(v.x)')

@@ -1,6 +1,6 @@
-/// Statistics over whole partitions, `median(x) OVER (PARTITION BY k)`, computed as groupings of a second scan and joined to the rows by the
+/// Statistics over whole partitions, `median(x) OVER (PARTITION BY k)`, and one row's value by another, `arg_max(x, y) OVER (PARTITION BY k)`, computed as groupings of a second scan and joined to the rows by the
 /// keys. As windows, the rows are stored and sorted by partition and every partition makes a list of its values; grouped, a mode comes from
-/// counts and a quantile from kept values, see [[kinds_apart]]. DuckDB computes such windows once a partition too, but over sorted partitions
+/// counts, a quantile from kept values, see [[kinds_apart]], and `arg_max` keeps one row a group. DuckDB computes such windows once a partition too, but over sorted partitions
 /// (`WindowConstantAggregator`). The join is that of [[totals_joined]], after Lindner et al., "Window Function Optimization".
 namespace engine
 
@@ -15,23 +15,91 @@ priv struct WindowsApart {
 /// Whether `c` makes a list of the values of its whole partition. `uses` are the expressions over the windows, which may then read it only by
 /// statistics.
 priv fn lists_partition(b: Binder, c: exec.WindowCall, uses: Vec<exec.Ex>) -> bool {
-    if c.kind != .List || c.distinct || c.n != std.i64.MAX || c.varies || c.skip || c.hole != .Nothing || c.from != .Start { return false }
-    if c.args.len() != 1 || c.rank.len() + c.fallback.len() + c.offsets.len() > 0 { return false }
-    let by_row: bool = c.order.len() == 1 && b.columns[c.order[0].id].name == TABLE_PLACE
-    if !(c.to == .End && by_row) && !(c.order.len() == 0 && (c.to == .End || c.to == .Peers)) { return false }
+    if c.n != std.i64.MAX || c.kind != .List || c.rank.len() > 0 || !takes_whole(b, c) { return false }
     let read: Vec<exec.Ex> = []
     for e in uses { note_calls(e, [c.id], mut read) }
-    if read.len() == 0 || !read.all(|e: exec.Ex| -> bool { e.op is .Call(.Statistic(_)) }) { return false }
+    if !read.all(|e: exec.Ex| -> bool { e.op is .Call(.Statistic(_)) }) { return false }
+    reads_only(uses, c.id, read)
+}
+
+/// Whether `c` is over its whole partition, in no order but that of the table.
+priv fn takes_whole(b: Binder, c: exec.WindowCall) -> bool {
+    if c.distinct || c.varies || c.skip || c.hole != .Nothing || c.from != .Start { return false }
+    if c.args.len() != 1 || c.fallback.len() + c.offsets.len() > 0 { return false }
+    let by_row: bool = c.order.len() == 1 && b.columns[c.order[0].id].name == TABLE_PLACE
+    c.to == .End && by_row || c.order.len() == 0 && (c.to == .End || c.to == .Peers)
+}
+
+/// `first(x ORDER BY y) OVER ..` and `last`, whose order is `keys`, as an aggregate for [[Calls.bests]].
+priv fn ranked_best(b: Binder, c: exec.WindowCall, keys: Vec<exec.SortKey>) -> Option<exec.Agg> {
+    if !(c.kind is .Ranked(.First | .Last)) || keys.len() != 1 || c.order.len() > 0 || b.columns[c.args[0]].typ == .Null || !goes_by(b.columns[keys[0].id].typ) { return .None }
+    let first: bool = c.kind == .Ranked(.First)
+    let nulls: bool = keys[0].nulls_first == first
+    .Some(exec.Agg { id: c.id, kind: if keys[0].descending == first { .LastBy(nulls) } else { .FirstBy(nulls) }, arg: [col(b, c.args[0]), col(b, keys[0].id)] })
+}
+
+/// Whether `uses` read column `id` by the calls `read` alone.
+priv fn reads_only(uses: Vec<exec.Ex>, id: u64, read: Vec<exec.Ex>) -> bool {
+    if read.len() == 0 { return false }
     let none: Vec<exec.Ex> = [exec.Ex.null(e.typ) for e in read]
-    !uses.any(|e: exec.Ex| -> bool { regroup_to(e, read, none).touches([c.id]) })
+    !uses.any(|e: exec.Ex| -> bool { regroup_to(e, read, none).touches([id]) })
+}
+
+/// The aggregate of `bests` that `c` is over its whole partition, and what `uses` read of it, if that is its value alone. Of equal rows the
+/// first in the table counts where the window goes by that.
+priv fn best_of_partition(b: Binder, c: exec.WindowCall, bests: Vec<exec.Agg>, uses: Vec<exec.Ex>) -> Option<(exec.Agg, exec.Ex)> {
+    let a: exec.Agg = for a in bests { if a.id == c.id { break a.clone() } } else { return .None }
+    if !takes_whole(b, c) { return .None }
+    let read: Vec<exec.Ex> = []
+    if c.kind == .List {
+        if c.n != 1 { return .None }
+        for e in uses { note_calls(e, [c.id], mut read) }
+        if read.len() != 1 || !(read[0].op is .Call(.ItemAt)) || !reads_only(uses, c.id, read) { return .None }
+    } else { read.push(col(b, c.id)) }
+    if c.order.len() > 0 {
+        a.arg.push(col(b, c.order[0].id))
+        if a.arg.len() == 3 { a.second = .Some((false, false)) }
+    }
+    if a.arg.len() < 2 { return .None }
+    .Some((move a, read[0].clone()))
+}
+
+/// The groups by `keys` of a copy of `p` with the aggregates `some`, which get names of their own in `made`.
+priv fn bests_apart(mut b: Binder, p: Plan, keys: Vec<u64>, some: Vec<(exec.Agg, exec.Ex)>, mut read: Vec<exec.Ex>, mut made: Vec<exec.Ex>) -> KindApart {
+    let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let from: Plan = copied(p, mut b.columns, mut old, mut new)
+    let (agg, on): (AggInfo, Vec<exec.Ex>) = (AggInfo { keys: [], aggs: [] }, [])
+    for k in keys {
+        let e: exec.Ex = col(b, k)
+        let key: u64 = new_column(mut b, "", e.typ)
+        agg.keys.push((key, e.replace(old, new)))
+        on.push(exec.Ex.call2(.Same, .Bool, move e, col(b, key)))
+    }
+    for (a, e) in some {
+        let id: u64 = new_column(mut b, "", e.typ)
+        agg.aggs.push(exec.Agg { id: id, arg: [x.replace(old, new) for x in a.arg], filter: [x.replace(old, new) for x in a.filter], ..a.clone() })
+        read.push(e.clone())
+        made.push(col(b, id))
+    }
+    KindApart { plan: .Aggregate { input: move from, agg: move agg }, on: move on, counts: .None }
 }
 
 /// Takes such calls over the rows of `p` out of `calls`. Nothing where `p` isn't cheap to read twice.
-priv fn windows_apart(mut b: Binder, p: Plan, mut calls: Vec<exec.WindowCall>, uses: Vec<exec.Ex>) -> Option<WindowsApart> fails { exec.Error } {
+priv fn windows_apart(mut b: Binder, p: Plan, mut calls: Vec<exec.WindowCall>, bests: Vec<exec.Agg>, uses: Vec<exec.Ex>) -> Option<WindowsApart> fails { exec.Error } {
     let (lists, rest): (Vec<exec.WindowCall>, Vec<exec.WindowCall>) = ([], [])
-    for c in calls { if lists_partition(b, c, uses) { lists.push(c.clone()) } else { rest.push(c.clone()) } }
-    if lists.len() == 0 || draws_in(p) || p.outer_columns().len() > 0 { return .None }
+    // By partition, each with the expression that reads it.
+    let ones: Vec<(Vec<u64>, Vec<(exec.Agg, exec.Ex)>)> = []
     let used: Vec<u64> = []
+    for c in calls {
+        if best_of_partition(b, c, bests, uses) is .Some((a, read)) {
+            if !c.partition.all(|k: u64| -> bool { joins_by(b.columns[k].typ) }) { return .None }
+            used.append_copy(c.partition)
+            for e in a.arg { e.columns(mut used) }
+            for e in a.filter { e.columns(mut used) }
+            if ones.find_index(|s: (Vec<u64>, Vec<(exec.Agg, exec.Ex)>)| -> bool { same_keys(s.0, c.partition) }) is .Some(i) { ones[i].1.push((a.clone(), read.clone())) } else { ones.push((c.partition.clone(), [(a.clone(), read.clone())])) }
+        } else if lists_partition(b, c, uses) { lists.push(c.clone()) } else { rest.push(c.clone()) }
+    }
+    if lists.len() + ones.len() == 0 || draws_in(p) || p.outer_columns().len() > 0 { return .None }
     for c in lists {
         if !c.partition.all(|k: u64| -> bool { joins_by(b.columns[k].typ) }) { return .None }
         used.append_copy(c.partition)
@@ -47,8 +115,8 @@ priv fn windows_apart(mut b: Binder, p: Plan, mut calls: Vec<exec.WindowCall>, u
         let g = GatherCall { id: c.id, kind: .List, value: move x, typ: c.typ, order: [], keep: [col(b, k) for k in c.keep] }
         if some.find_index(|s: (Vec<u64>, bool, Vec<GatherCall>)| -> bool { s.1 == counted && same_keys(s.0, c.partition) }) is .Some(i) { some[i].2.push(move g) } else { some.push((c.partition.clone(), counted, [move g])) }
     }
-    if some.len() > MOST_KINDS { return .None }
-    let place: Option<u64> = if lists[0].order.len() > 0 { .Some(lists[0].order[0].id) } else { .None }
+    if some.len() + ones.len() > MOST_KINDS { return .None }
+    let place: Option<u64> = if lists.len() > 0 && lists[0].order.len() > 0 { .Some(lists[0].order[0].id) } else { .None }
     let out = WindowsApart { parts: [], read: [], made: [] }
     for (keys, counted, gathers) in some {
         let part: KindApart = one_kind(mut b, p, [(k, col(b, k)) for k in keys], gathers, place, uses, counted)?
@@ -64,6 +132,7 @@ priv fn windows_apart(mut b: Binder, p: Plan, mut calls: Vec<exec.WindowCall>, u
         part.plan = with_items(b, part.plan, below)
         out.parts.push(move part)
     }
+    for (keys, aggs) in ones { out.parts.push(bests_apart(mut b, p, keys, aggs, mut out.read, mut out.made)) }
     calls = move rest
     .Some(move out)
 }
