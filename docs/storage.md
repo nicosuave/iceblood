@@ -318,14 +318,14 @@ SELECT * FROM read_ducklake('/data/catalog.sqlite', table => 'sales.orders', tim
 ```
 
 - **Consistency**: A statement reads its tables from one state of the catalog: one transaction in PostgreSQL, one copy of the file and its write-ahead log in SQLite. DuckDB can write to the catalog meanwhile. No lock is taken.
-- **Rows**: Data files, rows and deletes that are inlined in the catalog, delete files, deletion vectors, files merged from several snapshots, and files that were added with `ducklake_add_data_files`.
+- **Rows**: Data files (including AES-GCM encrypted Parquet files), rows and deletes that are inlined in the catalog, delete files (including encrypted Parquet delete files), deletion vectors, files merged from several snapshots, and files that were added with `ducklake_add_data_files`.
 - **Pruning**: By column statistics, and by partitions of `identity`, `bucket`, and `year`. `month`, `day`, and `hour` repeat every year, so files are only skipped by their statistics.
 - **Options**: `DATA_PATH` in place of the catalog's own, `META_SCHEMA` for the PostgreSQL schema that holds the catalog, and `VERSION` or `TIMESTAMP` for the snapshot of every table.
 - **Data files**: Those of a local catalog can be anywhere. A catalog that comes from an object store can only name local files if `DATA_PATH` is local.
 - **PostgreSQL**: A connection string or a `postgres://` URL with [libpq's names](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS). `PGPASSWORD` and the other variables fill in what it leaves out. TLS is 1.3 only. `sslmode` is `prefer` unless set, as in libpq, which checks no certificate: use `verify-full` outside of a trusted network, with `sslrootcert` for a private authority. Messages and `duckdb_databases()` never show the password.
 - **Values that DuckLake rounds**: `HUGEINT` and `UHUGEINT` columns are doubles in DuckLake's files, `TIMETZ` is in UTC, and `INTERVAL` in milliseconds. A value that is still in the catalog and would change on the way to a file is refused, until `ducklake_flush_inlined_data` has moved it.
 - **Views**: Views written in DuckDB SQL work, including explicit column aliases, comments, nested views, `SHOW TABLES`, `duckdb_views()`, `COPY FROM DATABASE`, and `AT (VERSION => ...)` / `AT (TIMESTAMP => ...)`.
-- **Not supported**: Encrypted files, catalogs in DuckDB or MySQL, branches, and tags.
+- **Not supported**: Catalogs in DuckDB or MySQL, branches, and tags.
 
 ## Table name resolution and `--folder` mode
 

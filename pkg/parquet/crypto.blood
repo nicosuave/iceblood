@@ -1,0 +1,282 @@
+/// Parquet Modular Encryption (AES-GCM-V1) uniform-key decryption for encrypted footers, page
+/// headers, page payloads, and page indexes (`PARE` magic).
+namespace parquet
+
+/// Per-module framing overhead: 4-byte LE length + 12-byte GCM nonce + 16-byte GCM tag.
+priv const CRYPTO_OVERHEAD: u64 = 32
+priv const GCM_NONCE_LEN: u64 = 12
+priv const GCM_TAG_LEN: u64 = 16
+
+/// Parquet Modular Encryption module types for AAD construction.
+priv const MOD_FOOTER: u8 = 0
+priv const MOD_DATA_PAGE: u8 = 2
+priv const MOD_DICT_PAGE: u8 = 3
+priv const MOD_DATA_PAGE_HDR: u8 = 4
+priv const MOD_DICT_PAGE_HDR: u8 = 5
+priv const MOD_COLUMN_INDEX: u8 = 6
+priv const MOD_OFFSET_INDEX: u8 = 7
+
+/// Encryption parameters for an encrypted Parquet file with uniform encryption (`PARE`).
+@derive(Eq)
+pub struct FileCrypto {
+    /// AES-128 (16 bytes) or AES-256 (32 bytes) key.
+    pub key: Vec<u8>,
+    /// `aad_prefix || aad_file_unique` from `FileCryptoMetaData`, or empty when omitted (DuckDB default).
+    pub file_aad: Vec<u8> = [],
+}
+
+impl std.Show for FileCrypto {
+    fn show(_x: Self, mut s: str) { s.push("FileCrypto(<REDACTED>)") }
+}
+
+/// Encryption parameters bound to a specific `(row_group, column)` chunk.
+@derive(Eq)
+pub struct ChunkCrypto {
+    pub file: FileCrypto,
+    pub row_group: u16,
+    pub column: u16,
+}
+
+impl std.Show for ChunkCrypto {
+    fn show(x: Self, mut s: str) { s.push("ChunkCrypto(rg=${x.row_group}, col=${x.column})") }
+}
+
+/// Checks that `bytes[at..at+4]` equals `PARE`.
+priv fn has_encrypted_magic(bytes: [u8], at: u64) -> bool {
+    if at > bytes.len() || bytes.len() - at < 4 {
+        return false
+    }
+    bytes[at] == 80 && bytes[at + 1] == 65 && bytes[at + 2] == 82 && bytes[at + 3] == 69
+}
+
+/// Validates key length (AES-128 or AES-256).
+priv fn check_key_len(key: [u8]) fails { Error } {
+    if key.len() != 16 && key.len() != 32 {
+        fail .UnsupportedSchema { msg: "Parquet encryption key must be 16 or 32 bytes (got ${key.len()})" }
+    }
+}
+
+/// Builds the Additional Authenticated Data for a Parquet encryption module.
+/// When `file_aad` is empty (DuckDB's default when neither `aad_prefix` nor `aad_file_unique` is set),
+/// DuckDB authenticates with empty AAD `""`. Otherwise uses standard PME layout:
+/// `file_aad || [mod_type] [|| le16(rg) || le16(col) [|| le16(page)]]`.
+priv fn module_aad(file_aad: [u8], mod_type: u8, rg: u16, col: u16, page: Option<u16>) -> Vec<u8> {
+    if file_aad.len() == 0 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(file_aad.len() + 7)
+    out.push_bytes(file_aad)
+    out.push(mod_type)
+    if mod_type != MOD_FOOTER {
+        out.push((rg & 0xff).to_u8())
+        out.push((rg >> 8).to_u8())
+        out.push((col & 0xff).to_u8())
+        out.push((col >> 8).to_u8())
+        if page is .Some(p) {
+            out.push((p & 0xff).to_u8())
+            out.push((p >> 8).to_u8())
+        }
+    }
+    out
+}
+
+/// Decodes a Thrift Compact `AesGcmV1` / `AesGcmCtrV1` struct.
+priv fn decode_aes_gcm(data: [u8], mut cur: ThriftCursor, depth: u64) -> Vec<u8> fails { Error } {
+    if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
+    let aad_prefix: Vec<u8> = []
+    let aad_unique: Vec<u8> = []
+    let supply_prefix: bool = false
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { break }
+        if fh.field_id == 1 && fh.wire_type == CT_BINARY {
+            aad_prefix = thrift_read_bytes(data, mut cur)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_BINARY {
+            aad_unique = thrift_read_bytes(data, mut cur)?
+        } else if fh.field_id == 3 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
+            supply_prefix = fh.wire_type == CT_BOOL_TRUE
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+    if supply_prefix && aad_prefix.len() == 0 {
+        fail .UnsupportedSchema { msg: "encrypted Parquet file requires an external AAD prefix" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(aad_prefix.len() + aad_unique.len())
+    out.push_bytes(aad_prefix)
+    out.push_bytes(aad_unique)
+    out
+}
+
+/// Decodes Thrift Compact `EncryptionAlgorithm` union. Returns `(file_aad, is_ctr)`.
+priv fn decode_encryption_algorithm(data: [u8], mut cur: ThriftCursor, depth: u64) -> (Vec<u8>, bool) fails { Error } {
+    if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
+    let file_aad: Vec<u8> = []
+    let is_ctr: bool = false
+    let saw_alg: bool = false
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { break }
+        if fh.field_id == 1 && fh.wire_type == CT_STRUCT {
+            file_aad = decode_aes_gcm(data, mut cur, depth + 1)?
+            is_ctr = false
+            saw_alg = true
+        } else if fh.field_id == 2 && fh.wire_type == CT_STRUCT {
+            file_aad = decode_aes_gcm(data, mut cur, depth + 1)?
+            is_ctr = true
+            saw_alg = true
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+    if !saw_alg { fail .InvalidThrift }
+    (move file_aad, is_ctr)
+}
+
+/// Decodes Thrift Compact `FileCryptoMetaData` starting at `cur`, returning `(file_aad, is_ctr)`.
+priv fn decode_file_crypto_metadata(data: [u8], mut cur: ThriftCursor) -> (Vec<u8>, bool) fails { Error } {
+    let file_aad: Vec<u8> = []
+    let is_ctr: bool = false
+    let has_alg: bool = false
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { break }
+        if fh.field_id == 1 && fh.wire_type == CT_STRUCT {
+            let (aad, ctr) = decode_encryption_algorithm(data, mut cur, 1)?
+            file_aad = move aad
+            is_ctr = ctr
+            has_alg = true
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, 1)?
+        }
+    }
+    if !has_alg { fail .InvalidThrift }
+    (move file_aad, is_ctr)
+}
+
+/// Decrypts one AES-GCM module `[u32 LE len][12B nonce][ciphertext][16B tag]` at `data[offset..]`.
+/// Writes plaintext into `out` (replacing any prior contents) and returns the offset after the module.
+priv fn decrypt_module_at(data: [u8], offset: u64, key: [u8], aad: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+    if offset > data.len() || data.len() - offset < 4 { fail .Truncated }
+    let mod_len: u64 = std.bytes.load_u32_le(data, offset).to_u64()
+    if mod_len < GCM_NONCE_LEN + GCM_TAG_LEN { fail .InvalidPage }
+    if mod_len > data.len() - offset - 4 { fail .Truncated }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { nonce[i] = data[offset + 4 + i] }
+    let sealed: [u8] = data[offset + 4 + GCM_NONCE_LEN..offset + 4 + mod_len]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mod_len - GCM_NONCE_LEN - GCM_TAG_LEN)
+    std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut buf) catch {
+        _ => fail .Foreign { what: "encrypted Parquet authentication failed (wrong encryption key or corrupt file)" }
+    }
+    out = buf.into_vec()
+    offset + 4 + mod_len
+}
+
+/// Encrypts `plain` with AES-GCM into `[u32 LE len][12B nonce][ciphertext][16B tag]` and appends to `out`.
+pub fn encrypt_module_into(key: [u8], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: Vec<u8>) fails { Error } {
+    check_key_len(key)?
+    let sealed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len() + GCM_TAG_LEN)
+    std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut sealed) catch {
+        _ => fail .Foreign { what: "Parquet AES-GCM encryption failed" }
+    }
+    let body: Vec<u8> = sealed.into_vec()
+    let mod_len: u32 = (GCM_NONCE_LEN + body.len()).to_u32()
+    out.push((mod_len & 0xff).to_u8())
+    out.push(((mod_len >> 8) & 0xff).to_u8())
+    out.push(((mod_len >> 16) & 0xff).to_u8())
+    out.push(((mod_len >> 24) & 0xff).to_u8())
+    for i in 0..12u64 { out.push(nonce[i]) }
+    out.push_bytes(body)
+}
+
+/// Parses `FileCryptoMetaData` and decrypts the encrypted footer module in `raw_footer`.
+priv fn decrypt_footer(raw_footer: [u8], key: [u8]) -> (Vec<u8>, FileCrypto) fails { Error } {
+    if key.len() == 0 {
+        fail .UnsupportedSchema { msg: "encrypted Parquet file requires an encryption key" }
+    }
+    check_key_len(key)?
+    let cur = ThriftCursor.new(0, raw_footer.len())
+    let (file_aad, is_ctr) = decode_file_crypto_metadata(raw_footer, mut cur)?
+    if is_ctr {
+        fail .UnsupportedSchema { msg: "AES_GCM_CTR_V1 Parquet encryption is not supported" }
+    }
+    let aad: Vec<u8> = module_aad(file_aad, MOD_FOOTER, 0, 0, .None)
+    let plain: Vec<u8> = []
+    let end: u64 = decrypt_module_at(raw_footer, cur.pos, key, aad, mut plain)?
+    if end != raw_footer.len() { fail .InvalidFooterLength }
+    (move plain, FileCrypto { key: key.to_vec(), file_aad: move file_aad })
+}
+
+/// Decrypts an encrypted `PageHeader` module starting at `data[offset..]` and validates the following
+/// encrypted page body module length. Returns `(header, body_offset, next_page_offset)`.
+/// `kind`: `0` = expecting dictionary page, `1` = expecting data page (`page_ord`), `2` = unknown (may be dict or data page 0).
+priv fn decrypt_page_header_at(
+    data: [u8],
+    offset: u64,
+    cc: ChunkCrypto,
+    kind: u8,
+    page_ord: u16,
+) -> (PageHeader, u64, u64) fails { Error } {
+    let hdr_bytes: Vec<u8> = []
+    let body_off: u64 = if kind == 0 {
+        let aad: Vec<u8> = module_aad(cc.file.file_aad, MOD_DICT_PAGE_HDR, cc.row_group, cc.column, .None)
+        decrypt_module_at(data, offset, cc.file.key, aad, mut hdr_bytes)?
+    } else if kind == 1 || cc.file.file_aad.len() == 0 {
+        let aad: Vec<u8> = module_aad(cc.file.file_aad, MOD_DATA_PAGE_HDR, cc.row_group, cc.column, .Some(page_ord))
+        decrypt_module_at(data, offset, cc.file.key, aad, mut hdr_bytes)?
+    } else {
+        // Sequential scan at start of chunk with non-empty file_aad: may be dictionary or data page 0.
+        let dict_aad: Vec<u8> = module_aad(cc.file.file_aad, MOD_DICT_PAGE_HDR, cc.row_group, cc.column, .None)
+        let tried: Result<u64, Error> = try decrypt_module_at(data, offset, cc.file.key, dict_aad, mut hdr_bytes)
+        match tried {
+            .Ok(pos) => pos
+            .Err(_) => {
+                let data_aad: Vec<u8> = module_aad(cc.file.file_aad, MOD_DATA_PAGE_HDR, cc.row_group, cc.column, .Some(page_ord))
+                decrypt_module_at(data, offset, cc.file.key, data_aad, mut hdr_bytes)?
+            }
+        }
+    }
+    let hdr: PageHeader = parse_page_header_bytes(hdr_bytes)?
+    let comp: u64 = hdr.compressed_page_size.to_u64()
+    if body_off > data.len() || data.len() - body_off < 4 { fail .Truncated }
+    let mod_len: u64 = std.bytes.load_u32_le(data, body_off).to_u64()
+    if mod_len != comp + GCM_NONCE_LEN + GCM_TAG_LEN { fail .InvalidPage }
+    if mod_len > data.len() - body_off - 4 { fail .Truncated }
+    (move hdr, body_off, body_off + 4 + mod_len)
+}
+
+/// Decrypts an encrypted page payload module at `data[body_off..]` into `out`.
+priv fn decrypt_page_body(
+    data: [u8],
+    body_off: u64,
+    comp_size: u64,
+    cc: ChunkCrypto,
+    is_dict: bool,
+    page_ord: u16,
+    mut out: Vec<u8>,
+) fails { Error } {
+    let mod_type: u8 = if is_dict { MOD_DICT_PAGE } else { MOD_DATA_PAGE }
+    let ord: Option<u16> = if is_dict { .None } else { .Some(page_ord) }
+    let aad: Vec<u8> = module_aad(cc.file.file_aad, mod_type, cc.row_group, cc.column, ord)
+    let _ = decrypt_module_at(data, body_off, cc.file.key, aad, mut out)?
+    if out.len() != comp_size { fail .InvalidPage }
+}
+
+/// Parses an `OffsetIndex` for column `col` of row group `rg`, decrypting first when `meta.crypto` is set.
+pub fn parse_offset_index_in(data: [u8], rows: u64, file_len: u64, meta: FileMetaData, rg: u64, col: u64) -> Vec<PageLocation> fails { Error } {
+    let .Some(fc) = meta.crypto else { return parse_offset_index(data, rows, file_len)? }
+    let aad: Vec<u8> = module_aad(fc.file_aad, MOD_OFFSET_INDEX, rg.to_u16(), col.to_u16(), .None)
+    let plain: Vec<u8> = []
+    let _ = decrypt_module_at(data, 0, fc.key, aad, mut plain)?
+    parse_offset_index(plain, rows, file_len)?
+}
+
+/// Parses a `ColumnIndex` for column `col` of row group `rg`, decrypting first when `meta.crypto` is set.
+pub fn parse_column_index_in(data: [u8], pages: u64, meta: FileMetaData, rg: u64, col: u64) -> ColumnIndex fails { Error } {
+    let .Some(fc) = meta.crypto else { return parse_column_index(data, pages)? }
+    let aad: Vec<u8> = module_aad(fc.file_aad, MOD_COLUMN_INDEX, rg.to_u16(), col.to_u16(), .None)
+    let plain: Vec<u8> = []
+    let _ = decrypt_module_at(data, 0, fc.key, aad, mut plain)?
+    parse_column_index(plain, pages)?
+}

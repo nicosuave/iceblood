@@ -71,7 +71,8 @@ class Round:
             extra = ""
         self.extra = extra
         version = self.r.choice(["1.0", "1.1"])
-        self.run(f"ATTACH '{self.target}' AS lake (DATA_PATH '{self.dir}/data', DATA_INLINING_ROW_LIMIT {inline}, DUCKLAKE_VERSION '{version}'{extra})")
+        enc = ", ENCRYPTED" if self.r.random() < 0.35 else ""
+        self.run(f"ATTACH '{self.target}' AS lake (DATA_PATH '{self.dir}/data', DATA_INLINING_ROW_LIMIT {inline}, DUCKLAKE_VERSION '{version}'{enc}{extra})")
         if self.r.random() < 0.5: self.try_run("CALL lake.set_option('write_deletion_vectors', true)")
         self.cols, self.views, self.n = {}, [], 0
         for t in ["t", "u"][: self.r.randint(1, 2)]:
