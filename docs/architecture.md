@@ -477,7 +477,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/ducklake` | DuckLake catalogs in SQLite files and PostgreSQL as a table source, with its own read-only SQLite file reader |
 | `pkg/pgclient` | PostgreSQL client: wire protocol 3.0, TLS, and SCRAM-SHA-256 login, for catalogs kept in a PostgreSQL database |
 | `pkg/ledger` | Table/view mutations, snapshot commits, compaction, and maintenance procedures |
-| `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing, multi-catalog links) |
+| `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing), SQL catalogs in PostgreSQL, multi-catalog links |
 | `pkg/puffin` | Iceberg Puffin file reader/writer for statistics and search indexes |
 | `pkg/fts` | Full-text tokenization, phrase/token matching, and BM25 scoring |
 | `pkg/vector` | Vector distance metrics, k-means clustering, 1-bit quantization, and IVF index structures (pure, no I/O) |

@@ -59,7 +59,7 @@ QUERIES = [
 ]
 # What differs on purpose: a type by its name, or the start of a query and the types.
 KNOWN = {
-    'typeof': {'timestamp_s', 'timestamp_ms', 'geometry', 'union'} | {n for n, t, _, _ in C if '3]' in t},
+    'typeof': {'geometry', 'union'} | {n for n, t, _, _ in C if '3]' in t},
     'n, x::variant::varchar': {'geometry'},  # VARIANT has no geometries in Parquet, so they are their bytes
     'n, x::variant::TYP': {'hugeint'},       # nor numbers of over 38 digits
     'hash(x)': {'geometry'},

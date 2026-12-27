@@ -1,6 +1,6 @@
 # Storage and catalogs
 
-A REST catalog maps table names to metadata files, commits writes atomically, and can issue short-lived storage credentials for each table. Use one if other engines write to the tables, or if clients should not hold storage keys. Without a catalog, [`--folder`](#table-name-resolution-and---folder-mode) reads and writes tables directly in a directory or bucket.
+A catalog maps table names to metadata files and commits writes atomically. Use one if other engines write to the tables. A REST catalog can also issue short-lived storage credentials for each table, so that clients don't hold storage keys; an [SQL catalog](#iceberg-sql-catalogs-postgresql) needs only a PostgreSQL database. Without a catalog, [`--folder`](#table-name-resolution-and---folder-mode) reads and writes tables directly in a directory or bucket.
 
 ## Iceberg REST catalogs
 
@@ -41,7 +41,7 @@ USE prod.shop;
 
 #### `ATTACH` and `CREATE SECRET` options
 
-Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, `azure`, and `http`, see [Storage secrets](#storage-secrets). Named secrets can be referenced via `SECRET 'name'`; if a single or unnamed `TYPE iceberg` secret exists and `ATTACH` specifies no inline auth options, it is applied automatically.
+Secrets for a REST catalog use `TYPE iceberg`, those for an [SQL catalog](#iceberg-sql-catalogs-postgresql) `TYPE postgres`; for `TYPE s3`, `r2`, `gcs`, `azure`, and `http`, see [Storage secrets](#storage-secrets). Named secrets can be referenced via `SECRET 'name'`; if a single or unnamed `TYPE iceberg` secret exists and `ATTACH` specifies no inline auth options, it is applied automatically.
 
 | Option | Description |
 |---|---|
@@ -217,8 +217,9 @@ iceblood tables
 
 | Environment variable | Description |
 |---|---|
-| `ICEBERG_CATALOG_URI` | Catalog REST endpoint URL (attaches a catalog named `iceberg` and sets it active) |
-| `ICEBERG_CATALOG_WAREHOUSE` | Warehouse identifier passed to the catalog |
+| `ICEBERG_CATALOG_URI` | Catalog REST endpoint URL, or a [PostgreSQL address](#iceberg-sql-catalogs-postgresql) (attaches a catalog named `iceberg` and sets it active) |
+| `ICEBERG_CATALOG_WAREHOUSE` | Warehouse identifier passed to the catalog. For PostgreSQL, where new tables go |
+| `ICEBERG_CATALOG_NAME` | For PostgreSQL, the `catalog_name` in its tables (default: `iceberg`) |
 | `ICEBERG_CATALOG_TOKEN` | Bearer token |
 | `ICEBERG_CATALOG_CREDENTIAL` | OAuth2 credentials (`client_id:client_secret`) |
 | `ICEBERG_CATALOG_OAUTH2_SERVER_URI` | Custom OAuth2 token endpoint |
@@ -235,6 +236,45 @@ iceblood tables
 - **User credentials with a catalog endpoint**: If a catalog returns an endpoint (`s3.endpoint`) without credentials, requests to it are signed with your S3 keys. SigV4 doesn't transmit the secret key, but it does expose the signature and session token, so the endpoint must be `https://` or loopback, or be set explicitly in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. Google and Azure credentials are bearer tokens or reusable signatures and are never sent to an endpoint supplied only by a catalog.
 - **Signer and refresh hosts**: A catalog may delegate request signing, credential refresh, or its API to another host, which then receives the catalog token. For an `https://` catalog, that host must use `https://` too, loopback included.
 - **Compatibility testing**: Tested against **Apache Polaris** and **Lakekeeper** (with and without OAuth, vended credentials, and remote signing), with results verified against DuckDB.
+
+## Iceberg SQL catalogs (PostgreSQL)
+
+An Iceberg SQL catalog is two tables in a database, `iceberg_tables` and `iceberg_namespace_properties`, with a row for each table that holds the location of its current metadata file. iceblood connects to PostgreSQL directly and uses the schema of PyIceberg's `SqlCatalog` and Iceberg Java's `JdbcCatalog` (Spark, Flink, Trino), so all of them can read and write the same tables, without a catalog service.
+
+```sql
+CREATE SECRET lake_db (
+    TYPE postgres,
+    HOST 'db.example.com',
+    DATABASE 'catalog',
+    USER 'lake',
+    PASSWORD getenv('LAKE_DB_PASSWORD'),
+    SSLMODE 'verify-full'
+);
+
+ATTACH 's3://bucket/warehouse' AS lake (TYPE iceberg, SECRET lake_db, CATALOG_NAME 'prod');
+CREATE TABLE lake.shop.orders AS SELECT 1 AS id;
+```
+
+The `ATTACH` path is where new tables go: `<path>/<namespace>/<table>`, or `<location>/<table>` if the namespace has the property `location`. It is a URL or an absolute path, and can be `''` for a catalog that gets no new tables. If the directory belongs to another table, such as one that was renamed, the new name gets a UUID as a suffix. The catalog can't vend storage credentials: use [storage secrets](#storage-secrets) or the environment.
+
+| Option | Description |
+|---|---|
+| `URI` | `postgresql://user:password@host:port/database?sslmode=...`. The forms of other clients work too: `postgres://`, `postgresql+psycopg2://`, and `jdbc:postgresql://` with `user` and `password` as parameters. Special characters in a password are percent-encoded |
+| `CATALOG_NAME` | Value of the column `catalog_name`: the first argument of `SqlCatalog(...)`, or the name in `spark.sql.catalog.<name>` (default: the name after `AS`) |
+| `SECRET` | A secret of `TYPE postgres`. Without this option, the unnamed or only such secret is used if it doesn't contradict the host, port, database, and user of `URI` |
+| `DEFAULT_SCHEMA`, `READ_ONLY`, `ALLOW_LOCAL_FILES` | As for [REST catalogs](#attach-and-create-secret-options) |
+
+`CREATE SECRET (TYPE postgres, ...)` takes `HOST`, `HOSTADDR`, `PORT`, `DATABASE`, `USER`, `PASSWORD`, `SSLMODE`, `SSLROOTCERT`, `CONNECT_TIMEOUT`, and `OPTIONS` (such as `'-c search_path=iceberg'`). What neither `URI` nor the secret says comes from `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, and `PGSSLROOTCERT`. [Environment variables](#configuring-a-catalog-with-environment-variables) work as well: a PostgreSQL address in `ICEBERG_CATALOG_URI`, and `ICEBERG_CATALOG_NAME` for `CATALOG_NAME` (default: `iceberg`).
+
+- **Connection**: SCRAM-SHA-256, MD5, and cleartext password logins, over TLS 1.3. `SSLMODE` defaults to `prefer`, as in libpq, which doesn't verify the server: use `verify-full` outside a trusted network. A session keeps up to 4 idle connections for a minute, and only connects once a query needs the catalog. Statements are simple queries in single transactions, so PgBouncer's transaction mode should work, but is untested.
+- **Commits**: iceblood writes the new metadata file, then runs `UPDATE iceberg_tables SET metadata_location = <new> ... WHERE ... AND metadata_location = <old>`. If another writer was first, no row matches, and the commit is validated against the new state and tried again, with the [conflict rules](tables.md#concurrent-writers) of every other catalog. If the connection breaks during a commit, iceblood looks up whether it was made.
+- **Transactions over several tables** are one database transaction: all rows of `iceberg_tables` change at once, or none. Other clients never see one of the tables without the other in a single `SELECT` from `iceberg_tables`. PyIceberg and Spark look up each table with a query of its own, so a job of theirs that loads two tables during the `COMMIT` can get one from before and one from after it. iceblood looks up all tables of a query at once.
+- **Schema**: Both versions of the tables work. The older one, which `JdbcCatalog` creates unless `jdbc.schema-version` is `V1`, lacks the column `iceberg_type`, without which there are no views; `ALTER TABLE iceberg_tables ADD COLUMN iceberg_type VARCHAR(5)` adds it. If the tables don't exist, the first statement that creates something creates them; queries see an empty catalog.
+- **Dropped tables**: `DROP TABLE` removes the row and leaves the files, so `PURGE_REQUESTED true` is refused.
+- **Rights**: Reading needs `SELECT` on both tables. Everything that commits needs `INSERT`, `UPDATE`, and `DELETE` too. The database doesn't know about rights to single tables, and storage permissions apply separately.
+
+> [!NOTE]
+> Tested with PostgreSQL 16, PyIceberg 0.12.0, and Spark 4.1.4 with Iceberg 1.12.0, writing to the same tables in turn and at the same time ([tests/sql-catalog](../tests/sql-catalog)). Unix sockets, client certificates, and TLS 1.2 aren't supported. SQL catalogs in SQLite or MySQL aren't either.
 
 ## Other table formats
 
@@ -313,7 +353,7 @@ COPY FROM DATABASE staging TO prod (SCHEMA);  -- without rows
 COPY FROM DATABASE staging TO prod (DATA);    -- only rows, into tables that exist
 ```
 
-Each is a REST catalog, the directory of `--folder` (called `iceberg`), a database in memory (`ATTACH ':memory:' AS scratch`), or, as the source, [other table formats](#other-table-formats). Rows are read and written again, one `INSERT` per table.
+Each is an Iceberg catalog, the directory of `--folder` (called `iceberg`), a database in memory (`ATTACH ':memory:' AS scratch`), or, as the source, [other table formats](#other-table-formats). Rows are read and written again, one `INSERT` per table.
 
 - **Copied**: schemas, tables with `NOT NULL`, defaults, generated columns, `PRIMARY KEY`, `UNIQUE`, and `CHECK`, partitioning, sort order, format version, comments, views, and sequences at their current position.
 - **Not copied**: other table properties, snapshots, branches, tags, search indexes, and temporary tables. Temporary sequences, types, and macros belong to the session, so both databases have them already.
@@ -419,6 +459,7 @@ This credential chain is verified against boto3 across 1,000+ configuration comb
 | `two catalogs have a table at ...` | See [several catalogs](#credential-vending-and-remote-signing). |
 | `the catalog names ... for this table, and your own keys go only to ...` | The catalog's endpoint is non-loopback `http://`. If you trust it, set it in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. |
 | `status 403` | Credentials were rejected or lack permissions for the bucket/prefix. Check for stale `AWS_ACCESS_KEY_ID` env vars shadowing a valid profile. Without `s3:ListBucket`, S3 also answers 403 for objects that don't exist: tables and views of a `--folder` can be read that way, but one that is missing gives this error instead of "not found". |
+| `iceberg_tables has no tables of a catalog called ...` | Several SQL catalogs can share the tables. Pass one of the names in the message as `CATALOG_NAME`. |
 | `status 400` | Usually a missing/expired session token or a region mismatch with the endpoint. |
 | `can't connect` | Check `AWS_ENDPOINT_URL`, `ICEBERG_CATALOG_URI`, proxy settings, or firewall rules. For self-signed/internal CAs, set `AWS_CA_BUNDLE`. |
 

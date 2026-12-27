@@ -188,6 +188,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `spilled_groups.py BIN SEED N`: random groupings with every kind of aggregate state under `--memory 1`, against DuckDB. It prints how many spilled.
 - `inequality_joins.py BIN SEED N`: random inequality joins of every type, with and without equality keys, against DuckDB. It prints how many probed a sorted build side.
 - `few_spans.py BIN SEED N`: joins of at most 17 rows by inequalities, over every ordered type with nulls, NaN and infinities, below `UNNEST` and filters or another such join, and `EXISTS` by `<>`, against DuckDB.
+- `first_texts.py BIN SEED N`: groups, distinct rows and top-N lists in the order of texts with a `LIMIT`, over sorted, clustered and scattered texts with nulls and common starts in several files, against DuckDB. 200 queries take 90 seconds.
 - `text_bars.py BIN SEED N`: ORDER BY text with a LIMIT, `MIN` and `MAX` where many files, row groups and pages start with the same string, and over long URLs with little memory.
 - `rows_counted.py BIN SEED N`: aggregates over all rows that nearly all have a `FILTER` or a `CASE`, against DuckDB.
 - `lists_apart.py BIN SEED N`: lists and quantiles with a `FILTER` or without beside other aggregates, by up to two keys, against DuckDB. Counts the queries with a scan of their own for the lists.
@@ -222,6 +223,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `json_values.py BIN`: `json_transform` and `json_transform_strict` of 40 values into 25 types, as constants and as rows, against DuckDB.
 - `hidden_columns.py BIN SEED N`: filters, groupings, joins, windows and set operations by `filename`, `file_row_number`, `_row_id` and `_last_updated_sequence_number` of Iceberg tables after random writes, against DuckDB tables that hold a copy of them as ordinary columns.
 - `lookups.py BIN SEED N`: `list_contains`, `list_position`, `list_has_any`, `IN`, `= ANY`, map subscripts and `map_contains` with values of another type than the elements or keys: fractions among whole numbers, DOUBLE among FLOATs, numbers past the elements' range, times among dates. Needs no tables.
+- `wide_rows.py BIN SEED [ROUNDS]`: `DISTINCT`, `GROUP BY`, `UNION`, `EXCEPT` and `INTERSECT` over tables of up to 200 columns, and Parquet files whose types differ from those of the first one, against DuckDB.
 - `unordered_windows.py BIN SEED N`: windows without an `ORDER BY` over Iceberg tables of several inserts and deletes, Parquet and CSV files, against DuckDB with the order of the rows written out.
 - `ordered_below.py BIN SEED N`: aggregates with and without an order of their own, groupings, windows, `UNNEST`, `DISTINCT`, `PIVOT` and subqueries over a subquery or CTE that ends in `ORDER BY`, with or without `LIMIT`, against DuckDB.
 - `having.py BIN SEED N`: `HAVING` and outer filters over distinct counts, and groupings by sums that may be NaN, over up to 400,000 rows, against DuckDB. Counts of distinct texts are split by how the texts are stored, so no limit may be asked of a part.

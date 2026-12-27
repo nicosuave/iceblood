@@ -1,4 +1,5 @@
-"""Spark, iceblood and DuckDB side by side, over tables in Iceberg's own REST catalog. For the other scripts here."""
+"""Spark, iceblood and DuckDB side by side, over tables in Iceberg's own REST catalog, or with LAB_CATALOG=postgres in a PostgreSQL database that
+Spark and iceblood both use directly. For the other scripts here."""
 import os,sys,subprocess,csv,io,json,re,glob,tempfile,time,atexit,socket,urllib.request,duckdb
 HERE=os.path.dirname(os.path.abspath(__file__))
 SPARK='4.1'; ICEBERG='1.12.0'
@@ -10,6 +11,7 @@ def jars():
         subprocess.run(['mvn','-q','-f',HERE+'/pom.xml','dependency:copy-dependencies',f'-DoutputDirectory={d}/catalog'],check=True)
         subprocess.run(['mvn','-q','dependency:copy',f'-Dartifact=org.apache.iceberg:iceberg-spark-runtime-{SPARK}_2.13:{ICEBERG}',f'-DoutputDirectory={d}'],check=True)
         open(done,'w').close()
+    if not glob.glob(d+'/postgresql-*.jar'): subprocess.run(['mvn','-q','dependency:copy','-Dartifact=org.postgresql:postgresql:42.7.7',f'-DoutputDirectory={d}'],check=True)
     return d
 def norm(v):
     if isinstance(v,float): return float(f'{v:.12g}')
@@ -25,8 +27,18 @@ def cell(v):
     return s
 def rows(rs): return sorted((tuple(cell(v) for v in r) for r in rs),key=lambda r:[(x is None,x or '') for x in r])
 class Lab:
-    def __init__(s,bin,mode='rest'):
+    def __init__(s,bin,mode=os.environ.get('LAB_CATALOG','rest')):
         J=jars(); s.bin=bin; s.W=tempfile.mkdtemp(prefix='spark-'); s.bad=0; s.D=duckdb.connect(); s.D.execute("set timezone='UTC'")
+        reach=s.postgres() if mode=='postgres' else s.rest(J)
+        import logging; from pyspark.sql import SparkSession
+        logging.getLogger('SQLQueryContextLogger').disabled=True
+        c={'spark.jars':','.join(glob.glob(J+'/iceberg-spark-runtime*.jar')+glob.glob(J+'/postgresql-*.jar')),'spark.sql.extensions':'org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions','spark.sql.catalog.l':'org.apache.iceberg.spark.SparkCatalog',
+           **{'spark.sql.catalog.l.'+k:v for k,v in reach.items()},'spark.sql.catalog.l.cache-enabled':'false','spark.sql.defaultCatalog':'l','spark.sql.shuffle.partitions':'2','spark.ui.enabled':'false','spark.sql.session.timeZone':'UTC',
+           'spark.driver.bindAddress':'127.0.0.1','spark.driver.host':'127.0.0.1','spark.sql.legacy.allowNegativeScaleOfDecimal':'false','spark.log.level':'OFF','spark.sql.geospatial.enabled':'true','spark.ui.showConsoleProgress':'false'}
+        b=SparkSession.builder.master('local[4]')
+        for k,v in c.items(): b=b.config(k,v)
+        s.S=b.getOrCreate(); s.S.sparkContext.setLogLevel('OFF'); s.ice('create schema if not exists d')
+    def rest(s,J):
         with socket.socket() as k: k.bind(('127.0.0.1',0)); port=k.getsockname()[1]
         env={**os.environ,'CATALOG_WAREHOUSE':s.W,'CATALOG_URI':f'jdbc:sqlite:{s.W}/catalog.db','CATALOG_JDBC_SCHEMA__VERSION':'V1','CATALOG_REST_PORT':str(port)}
         s.log=open(s.W+'/catalog.log','w'); s.server=subprocess.Popen(['java','-cp',J+'/catalog/*','org.apache.iceberg.rest.RESTCatalogServer'],env=env,stdout=s.log,stderr=s.log); atexit.register(s.server.kill)
@@ -35,16 +47,13 @@ class Lab:
             try: urllib.request.urlopen(s.uri+'/v1/config').read(); break
             except OSError: time.sleep(.2)
         else: sys.exit('the catalog did not start, see '+s.W)
-        import logging; from pyspark.sql import SparkSession
-        logging.getLogger('SQLQueryContextLogger').disabled=True
-        c={'spark.jars':glob.glob(J+'/iceberg-spark-runtime*.jar')[0],'spark.sql.extensions':'org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions','spark.sql.catalog.l':'org.apache.iceberg.spark.SparkCatalog',
-           'spark.sql.catalog.l.type':'rest','spark.sql.catalog.l.uri':s.uri,'spark.sql.catalog.l.cache-enabled':'false','spark.sql.defaultCatalog':'l','spark.sql.shuffle.partitions':'2','spark.ui.enabled':'false','spark.sql.session.timeZone':'UTC',
-           'spark.driver.bindAddress':'127.0.0.1','spark.driver.host':'127.0.0.1','spark.sql.legacy.allowNegativeScaleOfDecimal':'false','spark.log.level':'OFF','spark.sql.geospatial.enabled':'true','spark.ui.showConsoleProgress':'false'}
-        b=SparkSession.builder.master('local[4]')
-        for k,v in c.items(): b=b.config(k,v)
-        s.S=b.getOrCreate(); s.S.sparkContext.setLogLevel('OFF'); s.ice('create schema if not exists d')
+        s.env={'ICEBERG_CATALOG_URI':s.uri}; return {'type':'rest','uri':s.uri}
+    def postgres(s):
+        sys.path.insert(0,HERE+'/../sql-catalog'); import pg
+        s.server=None; s.db=pg.Postgres(); s.env={'ICEBERG_CATALOG_URI':s.db.uri(),'ICEBERG_CATALOG_NAME':'l','ICEBERG_CATALOG_WAREHOUSE':'file://'+s.W}
+        return {'type':'jdbc','uri':f'jdbc:postgresql://localhost:{s.db.port}/postgres','jdbc.user':'lake','jdbc.password':pg.PASSWORD,'jdbc.schema-version':'V1','warehouse':'file://'+s.W}
     def ice(s,q,*args):
-        r=subprocess.run([s.bin,*args,q],capture_output=True,text=True,env={**os.environ,'ICEBERG_CATALOG_URI':s.uri})
+        r=subprocess.run([s.bin,*args,q],capture_output=True,text=True,env={**os.environ,**s.env})
         if r.returncode: raise RuntimeError(r.stderr.strip()[:700])
         return [l for l in csv.reader(io.StringIO(r.stdout)) if l and not l[0].startswith('time_us')][1:]
     def spark(s,q):
@@ -60,6 +69,6 @@ class Lab:
         return all(x==k[0] for x in k)
     def fail(s,what,e): s.bad+=1; print('FAIL',what,'\n  ',str(e)[:700],flush=True)
     def end(s,said):
-        print(said,s.bad,'different'); s.S.stop(); s.server.kill()
+        print(said,s.bad,'different'); s.S.stop(); s.server and s.server.kill()
         if s.bad: print('tables kept in',s.W); sys.exit(1)
         import shutil; shutil.rmtree(s.W)
