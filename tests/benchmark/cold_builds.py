@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Cold-process latency of several iceblood builds, and of DuckDB, on TPC-DS over simulated S3.
+"""Cold-process latency of several iceblood builds, and of DuckDB, on TPC-H or TPC-DS over simulated S3.
 
 Usage: cold_builds.py ROUNDS QUERIES NAME=BINARY... [duck]     QUERIES is all, or numbers with commas
 
 Runs interleave in random order. Every ratio is against the last engine named. Set these:
-  ROOT  the folder that s3sim serves          LAKE  such as lake/tpcds-sf1-plain
+  ROOT  the folder that s3sim serves          LAKE  such as lake/tpcds-sf1-plain, or tpch-sf10-plain for TPC-H
   CA    the CA of tls.py                      STORE localhost:9443    SIM  http://127.0.0.1:9100
   EXT   DuckDB's extension directory          CPUS  0-2
 
@@ -97,8 +97,9 @@ def run(binary, n, sql):
 con = duckdb.connect()
 if EXT:
     con.execute(f"SET extension_directory='{EXT}'")
-con.execute("LOAD tpcds")
-queries = {n: q.strip().rstrip(";") for n, q in con.execute("SELECT query_nr, query FROM tpcds_queries()").fetchall()}
+suite = "tpch" if "tpch" in LAKE else "tpcds"
+con.execute(f"LOAD {suite}")
+queries = {n: q.strip().rstrip(";") for n, q in con.execute(f"SELECT query_nr, query FROM {suite}_queries()").fetchall()}
 chosen = sorted(queries) if WHICH == "all" else [int(n) for n in WHICH.split(",")]
 engines = {("duck" if s == "duck" else s.split("=")[0]): ("duck" if s == "duck" else os.path.realpath(s.split("=", 1)[1])) for s in SPECS}
 mid = {e: {} for e in engines}

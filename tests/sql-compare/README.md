@@ -171,6 +171,8 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `uuid_casts.py BIN [SEED [N]]`: texts cast to UUIDs and back, in every spelling that DuckDB takes and some that it doesn't.
 - `uuid_tables.py BIN [SEED [N]]`: joins on the UUID columns of Iceberg tables, partitioned by them or not, with deletes, NULLs and rows older than the column.
 - `text_joins.py BIN [SEED [N]]`: joins of every kind on text keys that 64-bit numbers stand for, and on UUIDs and longer texts, with keys of another kind on either side, NULLs, repeats and a second key.
+- `wide_first_rows.py BIN [SEED [N]]`: `ORDER BY` columns and expressions with limits of 1,025 to 60,000 rows and offsets, with texts, lists and structs beside the keys, below joins or not, a part under a memory limit. Every row is compared.
+- `list_keys.py BIN [SEED [N]]`: lists of numbers, structs, dates, texts and lists as keys of groupings, joins and set operations, with and without NULLs, and `list_has_any`, `list_has_all` and `list_intersect` with constant lists.
 - `late_extremes.py BIN [SEED [N]]`: `arg_min`, `arg_max`, `first` and `last` of long texts by group, with FILTER, NULLs, several of them side by side, joins and limits above, and a memory limit. Fails too if fewer than a fifth of the queries read the texts last.
 - `large_keys.py BIN [SEED [N]]`: groupings over a join by keys of which some are past 64 bits, on either side, in all rows or only in the last ones.
 - `short_texts.py BIN [SEED [N]]`: `count(DISTINCT)` of texts that 64- or 128-bit numbers stand for, with others among them, with FILTERs, over joins and beside other groupings, a part under a memory limit. Run it with a build of `tiny.sh` too.

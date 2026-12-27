@@ -1,5 +1,6 @@
-"""late_extremes.py BIN [SEED [N]]: N random groupings with arg_min, arg_max, first and last of texts against DuckDB, over one file or
-three. The texts are long and nearly unique, with and without NULLs, the columns that decide have no ties but NULLs. For
+"""late_extremes.py BIN [SEED [N]]: N random groupings with arg_min, arg_max, first, last and any_value of texts against DuckDB, over one
+file or three. `last` without an order is compared with DuckDB's ordered by file and row, any_value and first by the length of
+what they give. The texts are long and nearly unique, with and without NULLs, the columns that decide have no ties but NULLs. For
 pkg/engine/late_extremes.blood: at least a fifth of the queries must run differently with `--without late-extremes`."""
 import csv
 import io
@@ -26,12 +27,18 @@ con.execute(f"copy t to '{folder.name}/one.parquet' (row_group_size 20000)")
 for part in range(3):
     con.execute(f"copy (from t where id % 3 = {part}) to '{folder.name}/part{part}.parquet' (row_group_size 9000)")
 
+SCANNED = '/* as scanned */'
+
 
 def aggregate():
     text = rng.choice(['u', 'u', 'u', 'n'])
     by = rng.choice(['ts', 'r', 'd', 'id', '-id'])
     only = rng.choice(['', '', '', " filter (where c = 'v3')", ' filter (where s < 3)', ' filter (where id < 0)', ' filter (where r is null)'])
-    kind = rng.choice(['arg_min', 'arg_max', 'arg_max', 'first', 'last'])
+    kind = rng.choice(['arg_min', 'arg_max', 'arg_max', 'first', 'last', 'scan'])
+    if kind == 'scan':
+        if rng.random() < .3:
+            return f"length({rng.choice(['any_value', 'first'])}(u){only})"
+        return f"last({rng.choice(['u', 'u', 'n', 'c', 'd', 'r', 'r + 1', 'length(n)'])} {SCANNED}){only}"
     if kind in ('first', 'last'):
         return f"{kind}({text} order by {'id' if by == 'r' else by}){only}"
     return f'{kind}({text}, {by}){only}'
@@ -76,7 +83,7 @@ def run(text, *more):
 bad = late = 0
 for _ in range(rounds):
     text = query()
-    want = sorted([plain(v) for v in row] for row in con.execute(text).fetchall())
+    want = sorted([plain(v) for v in row] for row in con.execute(text.replace(SCANNED, 'order by id' if 'one.parquet' in text.split(' group by ')[0] else 'order by id % 3, id')).fetchall())
     more = ['--workers', str(rng.choice([1, 3, 4, 8]))] + rng.choice([[], [], ['--memory', '60']])
     got, said = run(text, *more)
     late += said.count('.parquet') > run(text, *more, '--without', 'late-extremes')[1].count('.parquet')
