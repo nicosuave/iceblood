@@ -1,0 +1,232 @@
+/// count(DISTINCT x) of few groups over values from a small range, as a bitmap: a bit for each value and group. Values are whole numbers, dates
+/// or the numbers that a worker's dictionary gives to texts, so pages, countries, products and days fit.
+///
+/// Noting a value takes one memory access, no hash and no branch. Workers' bitmaps are combined with OR once all rows are read
+/// ([[DistinctSets.count_grids]]). A worker whose bitmap would pass [[GRID_WORDS]] turns it into the pairs that a hash table has
+/// ([[State.leave_grid]]), so nobody has to know the range before. StarRocks and Doris have such bitmaps as a type and an aggregate that the
+/// query names, ClickHouse as `groupBitmap`, and DuckDB hashes every pair.
+namespace exec
+
+/// 4 MB, for which a random access costs a few nanoseconds.
+priv const GRID_WORDS: u64 = 524_288
+/// 16 MB, for a bitmap that has a bit set in each word on average: pairs would take more.
+priv const GRID_MOST: u64 = 2_097_152
+/// The groups of all workers get numbers in one table, one worker at a time, which takes too long for more.
+priv const GRID_GROUPS: u64 = 65_536
+/// With less memory for the pipeline, every byte goes to its groups.
+pub const GRID_ROOM: u64 = 268_435_456
+
+pub struct Grid {
+    /// `each` words, a power of two, for each group. The first bit stands for the value `base`, a multiple of 64.
+    priv bits: Vec<u64> = [],
+    priv each: u64 = 0,
+    priv base: i64 = 0,
+    /// Whether the state may note values here.
+    priv open: bool = false,
+}
+
+/// Lets the state try, before its first row.
+pub fn State.open_grid(mut s: State) { s.grid.open = true }
+
+pub fn State.has_grid(s: State) -> bool { s.grid.bits.len() > 0 }
+
+/// Whether it may have `want` words.
+priv fn Grid.may_have(g: Grid, want: u64) -> bool {
+    if want <= GRID_WORDS { return true }
+    if want > GRID_MOST { return false }
+    let n: u64 = 0
+    for w in g.bits { n += std.u64.popcount(w) }
+    n >= want
+}
+
+/// Whether values from `lo` to `hi` of `groups` groups have a place, which it makes for them.
+@overflow(wrap)
+priv fn Grid.reach(mut g: Grid, lo: i64, hi: i64, groups: u64) -> bool {
+    if groups > GRID_GROUPS || lo < std.i64.MIN / 2 || hi > std.i64.MAX / 2 { return false }
+    let (from, to): (i64, i64) = (lo & -64, hi)
+    if g.bits.len() > 0 {
+        let end: i64 = g.base + (g.each * 64 - 1).to_i64()
+        if from >= g.base && to <= end {
+            let want: u64 = groups * g.each
+            if want <= g.bits.len() { return true }
+            if !g.may_have(want) { return false }
+            let twice: u64 = g.bits.len() * 2
+            fill_up(mut g.bits, if want < twice && twice <= GRID_WORDS { twice } else { want })
+            return true
+        }
+        from = std.num.min(from, g.base)
+        to = std.num.max(to, end)
+    }
+    let words: u64 = (to - from).to_u64() / 64 + 1
+    if words > GRID_MOST { return false }
+    let each: u64 = if words == 1 { 1 } else { 1u64 << (64 - std.u64.leading_zeros(words - 1)) }
+    let want: u64 = std.num.max(groups, 1) * each
+    if !g.may_have(want) { return false }
+    // Room below as well, as values may go on falling.
+    let base: i64 = if g.bits.len() > 0 && from < g.base { (to & -64) - (each - 1).to_i64() * 64 } else { from }
+    let new: Vec<u64> = []
+    fill_up(mut new, want)
+    if g.bits.len() > 0 {
+        let off: u64 = (g.base - base).to_u64() / 64
+        for k in 0..std.num.min(g.bits.len() / g.each, std.num.max(groups, 1)) {
+            for w in 0..g.each { new[k * each + off + w] = g.bits[k * g.each + w] }
+        }
+    }
+    g.bits = move new
+    g.each = each
+    g.base = base
+    true
+}
+
+priv fn fill_up(mut v: Vec<u64>, n: u64) {
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(0) }
+}
+
+/// Notes the values of a batch. False, with nothing noted, if they don't fit.
+@overflow(wrap)
+pub fn State.note_grid(mut s: State, r: Reg, gid: Vec<u32>, n: u64, groups: u64) -> bool {
+    if r.is_wide(n) { return false }
+    let (lo, hi): (i64, i64) = (std.i64.MAX, std.i64.MIN)
+    if r.nulls {
+        for i in 0..n { if bit(r.valid, i) { lo = std.num.min(lo, r.vals[i]); hi = std.num.max(hi, r.vals[i]) } }
+    } else { for v in r.vals[0..n] { lo = std.num.min(lo, v); hi = std.num.max(hi, v) } }
+    if lo > hi { return true }
+    if !s.grid.reach(lo, hi, groups) { return false }
+    let (each, base, size): (u64, i64, u64) = (s.grid.each, s.grid.base, s.grid.bits.len())
+    if r.nulls {
+        for i in 0..n { if bit(r.valid, i) { note_bits(r.vals[i..i + 1], gid[i..i + 1], each, base, mut s.grid.bits.slice_mut(0, size)) } }
+    } else { note_bits(r.vals[0..n], gid[0..n], each, base, mut s.grid.bits.slice_mut(0, size)) }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn note_bits(vals: [i64], gid: [u32], each: u64, base: i64, mut bits: [u64]) requires vals.len() <= gid.len() {
+    for i in 0..vals.len() {
+        let v: u64 = (vals[i] - base).to_u64()
+        let at: u64 = gid[i].to_u64() * each + (v >> 6)
+        bits[at] = bits[at] | (1u64 << (v & 63))
+    }
+}
+
+/// Turns the bitmap into pairs of `seen`. With `more` to come, they get a table, unless they are so many that they move to the shared ones next.
+@overflow(wrap)
+pub fn State.leave_grid(mut s: State, more: bool) {
+    let g: Grid = std.mem.replace<Grid>(mut s.grid, Grid {})
+    if g.bits.len() == 0 { return }
+    let pair: Vec<Reg> = [Reg.new(), Reg.new()]
+    let k: u64 = 0
+    for w in 0..g.bits.len() {
+        let left: u64 = g.bits[w]
+        let (group, first): (i64, i64) = ((w / g.each).to_i64(), g.base + ((w % g.each) * 64).to_i64())
+        while left != 0 {
+            pair[0].vals[k] = group
+            pair[1].vals[k] = first + std.u64.trailing_zeros(left).to_i64()
+            left &= left - 1
+            k += 1
+            if k == BATCH {
+                s.seen[0].append(pair, k)
+                k = 0
+            }
+        }
+    }
+    s.seen[0].append(pair, k)
+    if !more || s.unique { return }
+    if s.seen[0].n < HANDED { s.look_up_seen() } else {
+        s.unique = true
+        s.probe = []
+        s.looked = 0
+    }
+}
+
+/// What a worker's values are in the bitmap of all: moved by whole words, or one by one if they are the numbers of its own texts.
+priv struct Shift {
+    priv words: u64,
+    priv ids: Vec<u32>,
+}
+
+/// The number of values that each group of result `r` has for those states of `ws` whose values are all in bitmaps. Other bitmaps turn into pairs.
+@overflow(wrap)
+pub fn DistinctSets.count_grids(d: DistinctSets, cx: Context, r: u64, mut ws: Vec<Worker>) -> Vec<(u64, Vec<u32>)> needs { std.tasks.Tasks } {
+    let out: Vec<(u64, Vec<u32>)> = []
+    let p: view Prog = cx.progs[0]
+    for s in 0..p.states.len() {
+        if !p.shares(s) || !ws.any(|w: Worker| -> bool { w.ready && w.states[s].has_grid() }) { continue }
+        let whole: bool = d.untouched(r, s) && ws.all(|w: Worker| -> bool {
+            !w.ready || w.error is .None && w.saved.len() == 0 && w.states[s].seen[0].n == 0 && w.parts.all(|x: Part| -> bool { x.states[s].seen[0].n == 0 })
+        })
+        let counts: Option<Vec<u32>> = if whole { d.count_grid(cx, r, s, mut ws) } else { .None }
+        if counts is .Some(c) { out.push((s, c.clone())) } else { for w in mut ws { if w.ready { w.states[s].leave_grid(false) } } }
+    }
+    out
+}
+
+/// Whether no worker moved values of state `s` of result `r` to the shared tables.
+priv fn DistinctSets.untouched(d: DistinctSets, r: u64, s: u64) -> bool { d.paces.with(|mut all: Vec<Pace>| -> bool { all[d.first[r] / PARTITIONS + s].came == 0 }) }
+
+/// [[DistinctSets.count_grids]] for one state. `.None` if the bitmap of all would be too large, as where every worker has another range.
+@overflow(wrap)
+priv fn DistinctSets.count_grid(d: DistinctSets, cx: Context, r: u64, s: u64, mut ws: Vec<Worker>) -> Option<Vec<u32>> needs { std.tasks.Tasks } {
+    let p: view Prog = cx.progs[0]
+    let names = parquet.StrTable.new()
+    let shifts: Vec<Shift> = [Shift { words: 0, ids: [] } for _ in ws]
+    let (base, end): (i64, i64) = (std.i64.MAX, std.i64.MIN)
+    for k in 0..ws.len() {
+        if !ws[k].ready || !ws[k].states[s].has_grid() { continue }
+        let g: view Grid = ws[k].states[s].grid
+        base = std.num.min(base, g.base)
+        end = std.num.max(end, g.base + (g.each * 64 - 1).to_i64())
+        let .Own(from) = p.states[s].names else { continue }
+        // Only the texts that some group has.
+        let some: Vec<u64> = Vec.filled<u64>(g.each, 0)
+        for w in 0..g.bits.len() { some[w % g.each] = some[w % g.each] | g.bits[w] }
+        shifts[k].ids = Vec.filled<u32>(g.each * 64, 0)
+        for v in 0..g.each * 64 { if bit(some, v) { shifts[k].ids[v] = names.intern(ws[k].own[from].at(g.base.to_u64() + v)) } }
+    }
+    let texts: bool = p.states[s].names is .Own(_)
+    let each: u64 = if texts { names.len() / 64 + 1 } else { (end - base).to_u64() / 64 + 1 }
+    for k in 0..ws.len() { if ws[k].ready && !texts && ws[k].states[s].has_grid() { shifts[k].words = (ws[k].states[s].grid.base - base).to_u64() / 64 } }
+    let most: u64 = 0
+    for w in ws { if w.ready { most = std.num.max(most, w.groups.n) } }
+    if each > GRID_WORDS || each * most > GRID_WORDS * 8 { return .None }
+    for w in mut ws { if w.ready && w.states[s].has_grid() { w.number_own(cx, d, r) } }
+    let groups: u64 = d.groups[r].with(|mut x: Numbered| -> u64 { x.groups.n })
+    let counts: Vec<u32> = Vec.filled<u32>(groups, 0)
+    let part: u64 = groups / cx.workers + 1
+    let all: view Vec<Worker> = ws
+    std.tasks.par_for_chunks_mut<u32>(mut counts.slice_mut(0, groups), part, |q: u64, mut to: [u32]| {
+        let from: u64 = q * part
+        let bits: Vec<u64> = []
+        fill_up(mut bits, to.len() * each)
+        for k in 0..all.len() {
+            if !all[k].ready || !all[k].states[s].has_grid() { continue }
+            let g: view Grid = all[k].states[s].grid
+            for j in 0..std.num.min(all[k].groups.n, g.bits.len() / g.each) {
+                let at: u64 = all[k].numbers[j].to_u64() - from
+                if at >= to.len() { continue }
+                let row: [u64] = g.bits[j * g.each..(j + 1) * g.each]
+                if texts {
+                    for w in 0..row.len() {
+                        let left: u64 = row[w]
+                        while left != 0 {
+                            let v: u64 = shifts[k].ids[w * 64 + std.u64.trailing_zeros(left)].to_u64()
+                            left &= left - 1
+                            bits[at * each + v / 64] = bits[at * each + v / 64] | (1u64 << (v % 64))
+                        }
+                    }
+                } else {
+                    let first: u64 = at * each + shifts[k].words
+                    for w in 0..row.len() { bits[first + w] = bits[first + w] | row[w] }
+                }
+            }
+        }
+        for g in 0..to.len() {
+            let n: u64 = 0
+            for w in bits[g * each..(g + 1) * each] { n += std.u64.popcount(w) }
+            to[g] = n.to_u32()
+        }
+    })
+    for w in mut ws { if w.ready { w.states[s].grid = Grid {} } }
+    .Some(move counts)
+}
