@@ -45,7 +45,7 @@ priv struct Local {
     /// Whether [[objstore.Crew]] counts this worker as asleep.
     priv resting: bool = false,
     /// The local file that [[run_read]] read last, still open, as the next unit is likely one of it. At most one.
-    priv file: Vec<std.os.Fd>,
+    priv file: Vec<std.sync.Shared<std.os.Fd>>,
     priv file_at: str = "",
     /// The local file mapped last, likewise. At most one. On macOS a mapping can take over a millisecond.
     priv map: Vec<std.ReadMap>,
@@ -55,8 +55,8 @@ priv struct Local {
 /// Closes the file that is still open.
 priv fn close_file(mut n: Local) needs { std.sys.Fs } {
     n.file_at = ""
-    let open: Vec<std.os.Fd> = std.mem.replace(mut n.file, Vec.new_linear<std.os.Fd>())
-    open.drain_with(|move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
+    let open: Vec<std.sync.Shared<std.os.Fd>> = std.mem.replace(mut n.file, Vec.new_linear<std.sync.Shared<std.os.Fd>>())
+    open.drain_with(|move f: std.sync.Shared<std.os.Fd>| { objstore.release_file(move f) })
 }
 
 /// Keeps `m`, a mapping of the file at `path`, in place of the one before.
@@ -424,13 +424,13 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
         let mine: Vec<Worker<S>> = []
         for i in 0..plans.len() { mine.push(new_worker<S>(plans[i].spec, sinks[i].fork())) }
         pool.with<()>(k, |mut io: objstore.Loop| {
-            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.os.Fd>(), map: Vec.new_linear<std.ReadMap>() }
+            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>() }
             io.begin()
             work(mut mine, shared, mut io, mut net, locks, plans, pool, k)
             pool.crew.wake_all()
             let Local { file, map, .. } = move net
             map.drain_with(|move m: std.ReadMap| { close_map(move m) })
-            file.drain_with(|move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
+            file.drain_with(|move f: std.sync.Shared<std.os.Fd>| { objstore.release_file(move f) })
             // After a failure there may be requests nobody waits for any more.
             io.reset()
             io.tend(false)
@@ -1668,7 +1668,7 @@ priv fn queue_units<C, S: Sink<C>>(
     let queue: Vec<Unit> = []
     for given in move units {
         let u: Unit = move given
-        if from.local && want > 1 { let _ = find_pages(mut u, bytes, objstore.ReadPlan.identity(bytes.len())) }
+        if from.local && want > 1 { let _ = find_pages(mut u, bytes, at) }
         let n: u64 = live_bytes(u, true) + live_bytes(u, false)
         let parts: u64 = std.num.max(parts_of(n, part), std.num.min(want, n / least + 1))
         // Pages of other columns don't end where a part does, so the parts on both sides read them.
@@ -2300,9 +2300,9 @@ priv fn close_map(move m: std.ReadMap) {
     let _: bool = try { std.ReadMap.close(move m)?; true } catch { std.os.Errno { .. } => false }
 }
 
-/// The footer of the local file number `i`, if it is in memory and all that is needed to plan its units. Mapping the file would cost more than the
-/// rest of the planning, on macOS about 0.6 ms.
-priv fn known_footer(mut last: Vec<Layout>, plan: Plan, pool: objstore.Pool, i: u64) -> Option<std.sync.Shared<parquet.FileMetaData>> {
+/// The footer of the local file number `i`, if it is in memory, and in `beside` what else planning its units reads, unless that is much. Mapping
+/// the file would cost more than the rest of the planning, on macOS about 0.6 ms.
+priv fn known_footer(mut last: Vec<Layout>, plan: Plan, pool: objstore.Pool, i: u64, mut beside: Vec<objstore.Range>) -> Option<std.sync.Shared<parquet.FileMetaData>> {
     let f: view DataFile = plan.files[i]
     if f.format != .Parquet || !f.frozen || f.size == 0 { return .None }
     let .Some(kept) = pool.footer(f.url) else { return .None }
@@ -2310,7 +2310,9 @@ priv fn known_footer(mut last: Vec<Layout>, plan: Plan, pool: objstore.Pool, i: 
     let enough: bool = kept.with(|m: parquet.FileMetaData| -> bool {
         if plan.files.len() * m.row_groups.len() <= plan.opt.workers { return false }
         laid_out(mut last, m, f, plan.spec)
-        m.has_leaves(.Some(leaves_wanted(m, last[0], plan.spec))) && footer_suffices(m, f, last[0], plan.spec, plan.opt)
+        if !m.has_leaves(.Some(leaves_wanted(m, last[0], plan.spec))) { return false }
+        beside = beside_footer(m, f, last[0], plan.spec, plan.opt)
+        beside.len() == 0 || plan.opt.takes(.Reads) && objstore.plan_reads(beside, 65_536, MOST_READ).total <= ALWAYS_READ
     })
     if enough { return .Some(move kept) }
     std.sync.Shared.release<parquet.FileMetaData>(move kept)
@@ -2321,9 +2323,18 @@ priv fn plan_local<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
-    if known_footer(mut w.layout, plan, pool, i) is .Some(kept) {
+    let beside: Vec<objstore.Range> = []
+    if known_footer(mut w.layout, plan, pool, i, mut beside) is .Some(kept) {
         let ran: Result<(), ScanError> = kept.with(|meta: parquet.FileMetaData| -> Result<(), ScanError> {
-            try plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, plan.files[i].size, meta, [], objstore.plan_reads([], 0, MOST_READ))
+            try {
+                let at: objstore.ReadPlan = objstore.plan_reads(beside, 65_536, MOST_READ)
+                let raw: Vec<u8> = []
+                if at.total > 0 {
+                    open_file(mut net, from.at, plan, pool, i)?
+                    if !read_into(mut raw, net, from.at, pool, at) { fail .Store { error: .Local { path: from.at.clone() } } }
+                }
+                plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, plan.files[i].size, meta, raw[0..at.total], at)?
+            }
         })
         std.sync.Shared.release<parquet.FileMetaData>(move kept)
         if ran is .Err(e) { fail e }
@@ -2373,12 +2384,26 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
     if r.avro is .None && r.orc.len() == 0 {
         let parts: u64 = cuts_of_few(lock, plan, r)
         if parts > 1 {
-            map_file(mut net, path, pool)?
-            let data: [u8] = net.map[0].view_of()
+            let f: view DataFile = plan.files[r.file]
+            let paged: u64 = pool.paged(f.url, f.frozen)
+            if f.frozen { recall_pages(mut r, f.url, pool) }
             // Where the rows that count lie together, the pieces would otherwise have all of them or none.
-            narrow(mut r, plan.spec, pool.paged(plan.files[r.file].url, plan.files[r.file].frozen), parquet.Source { bytes: data, verify: always(plan), kept: pool.pages }, objstore.ReadPlan.identity(data.len()))
-            // Finding the pages tells how large the dictionaries are.
-            parts = if find_pages(mut r, data, objstore.ReadPlan.identity(data.len())) { cuts_of_few(lock, plan, r) } else { 1 }
+            if has_pages(r) {
+                let few: objstore.ReadPlan = objstore.plan_reads(in_runs(r, plan.spec), 65_536, MOST_READ)
+                if few.total > 0 {
+                    open_file(mut net, path, plan, pool, r.file)?
+                    if read_into(mut w.raw, net, path, pool, few) { narrow(mut r, plan.spec, paged, parquet.Source { bytes: w.raw[0..few.total], verify: always(plan), kept: pool.pages }, few) }
+                }
+                parts = cuts_of_few(lock, plan, r)
+            } else {
+                map_file(mut net, path, pool)?
+                let data: [u8] = net.map[0].view_of()
+                let all: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
+                narrow(mut r, plan.spec, paged, parquet.Source { bytes: data, verify: always(plan), kept: pool.pages }, all)
+                // Finding the pages tells how large the dictionaries are.
+                parts = if find_pages(mut r, data, all) { cuts_of_few(lock, plan, r) } else { 1 }
+                if f.frozen { note_pages(r, f.url, pool) }
+            }
             if parts > 1 {
                 w.stats.early -= 1
                 return share_out(lock, pool, split_unit(move r, parts, false))
@@ -2425,21 +2450,37 @@ priv fn read_soon(fd: std.os.Fd, lock: std.sync.Mutex<State>, file: u64, most: u
     for i in 0..at.offs.len() { objstore.Files.expect(fd, at.offs[i], at.lens[i]) }
 }
 
+/// Opens the file number `file`, at `path`, unless it is the one that this worker has open.
+priv fn open_file(mut net: Local, path: str, plan: Plan, pool: objstore.Pool, file: u64) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if net.file_at == path { return }
+    close_file(mut net)
+    let url: str = plan.files[file].url
+    if pool.opened.file(url) is .Some(f) { net.file.push_linear(move f) } else {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail .Store { error: .Local { path: path.clone(), kind: .Some(e.kind) } } }
+        pool.note_fs("OPEN", path, 0, 0)
+        let f: std.sync.Shared<std.os.Fd> = std.sync.Shared.new<std.os.Fd>(move fd)
+        // Of more files than may stay open, none would still be when it is read again.
+        if plan.files.len() <= objstore.MOST_OPEN { pool.opened.keep(url, f) }
+        net.file.push_linear(move f)
+    }
+    net.file_at = path.clone()
+}
+
+/// Reads what `at` says of the open file, which is at `path`, into `raw`, which grows to hold it. Returns whether it got all.
+priv fn read_into(mut raw: Vec<u8>, net: Local, path: str, pool: objstore.Pool, at: objstore.ReadPlan) -> bool needs { std.sys.Fs, objstore.Host } {
+    if raw.len() < at.total { raw = Vec.filled(at.total + at.total / 4, 0) }
+    if !net.file[0].with(|fd: std.os.Fd| -> bool { read_all(fd, at, mut raw) }) { return false }
+    if pool.fs_log_on() { for i in 0..at.offs.len() { pool.note_fs("READ", path, at.lens[i], at.offs[i]) } }
+    true
+}
+
 /// Reads the chunks in `at` and runs a unit on them. Returns `false` if it needs a dictionary that isn't among them.
 priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut u: Unit, at: objstore.ReadPlan) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let raw: Vec<u8> = std.mem.take(mut w.raw)
-    if raw.len() < at.total { raw = Vec.filled(at.total + at.total / 4, 0) }
-    if net.file_at != path {
-        close_file(mut net)
-        let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail .Store { error: .Local { path: path.clone(), kind: .Some(e.kind) } } }
-        pool.note_fs("OPEN", path, 0, 0)
-        net.file.push_linear(move fd)
-        net.file_at = path.clone()
-    }
-    read_soon(net.file[0], lock, u.file, pool.workers())
+    open_file(mut net, path, plan, pool, u.file)?
+    net.file[0].with(|fd: std.os.Fd| { read_soon(fd, lock, u.file, pool.workers()) })
     let began: u64 = std.sys.Clock.now()
-    if !read_all(net.file[0], at, mut raw) { fail .Store { error: .Local { path: path.clone() } } }
-    if pool.fs_log_on() { for i in 0..at.offs.len() { pool.note_fs("READ", path, at.lens[i], at.offs[i]) } }
+    if !read_into(mut raw, net, path, pool, at) { fail .Store { error: .Local { path: path.clone() } } }
     if at.total >= 262_144 && (std.sys.Clock.now() - began) * 3 > at.total * 2 { lock.with(|mut s: State| { s.from_disk = true }) }
     let src = parquet.Source { bytes: raw[0..at.total], verify: always(plan), kept: pool.pages }
     let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, pool.paged(plan.files[u.file].url, plan.files[u.file].frozen), src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None })

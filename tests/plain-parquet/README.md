@@ -8,6 +8,7 @@ python3 compare.py path/to/iceblood                  # local files
 python3 large_pages.py path/to/iceblood              # pages and dictionaries of 80 MB, 20 million values in a page
 python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
 python3 changed_files.py path/to/iceblood path/to/s3sim [SEED [ROUNDS]]   # files added, replaced and deleted between and during queries
+python3 open_files.py path/to/iceblood [SEED [ROUNDS]]   # short queries of many local files that stay open and change between them
 python3 drifted.py path/to/iceblood [--seed N] [--sets N]   # files whose columns differ in type, order, case and nesting, against DuckDB
 python3 null_columns.py path/to/iceblood [SEED [N [path/to/s3sim]]]  # files in which some columns, or fields of structs, have the type of nulls, against DuckDB; where the first file has only nulls, against what DuckDB answers with union_by_name
 python3 write.py path/to/iceblood [path/to/s3sim]    # COPY .. TO

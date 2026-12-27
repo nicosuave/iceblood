@@ -44,6 +44,7 @@ python/check.py
 security/files.py
 plain-parquet/large_pages.py
 plain-parquet/null_columns.py 1 40
+plain-parquet/open_files.py 1 2
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
