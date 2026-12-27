@@ -1,4 +1,4 @@
-# new_texts.py BIN SEED N: text columns whose row groups have the same strings, new ones or some of both, as sessions do, against DuckDB.
+# new_texts.py BIN SEED N: text columns whose row groups have the same strings, new ones or some of both, as sessions do, many of them empty at times, against DuckDB.
 # One query in eight compares texts with a constant and counts their characters, which runs over a whole dictionary at once.
 import csv, io, os, random, subprocess, sys, tempfile, duckdb
 
@@ -12,7 +12,7 @@ for f in range(4):
     # The strings that a row can have move on with it: slowly, not at all, by whole row groups, or from halfway on.
     move = ['i // 5', '0', 'i // 20000 * 6000', 'greatest(i - 60000, 0) // 4'][f]
     width = R.choice([500, 3000, 6000])
-    text = lambda s, p: f"case when hash(i * 7 + {s}) % 100 < {p} then null else '{R.choice(['s_', 'é', 'a-long-prefix-of-a-session-'])}' || ({move} + hash(i + {s}) % {width}) end"
+    text = lambda s, p: f"case when hash(i * 7 + {s}) % 100 < {p} then null when hash(i * 11 + {s}) % 100 < {R.choice([0, 0, 60])} then '' else '{R.choice(['s_', 'é', 'a-long-prefix-of-a-session-'])}' || ({move} + hash(i + {s}) % {width}) end"
     db.execute(f"""copy (select i::bigint i, (hash(i) % 7)::int k, {text(1, 0)} s, {text(2, 10)} t, case when i % 50000 < 25000 then {text(3, 0)} else uuid_from(i) end u
         from range(120000) r(i)) to '{path}' (row_group_size {R.choice([20000, 40000])}, dictionary_size_limit 30000)""".replace('uuid_from(i)', "md5(i::varchar)"))
     FILES.append(f"'{path}'")
@@ -31,7 +31,7 @@ def test():
 
 
 def query():
-    rows = f"{R.choice(FILES)} q{R.choice(['', '', ' where k < 3', f' where i > {R.randrange(120000)}', ' where s > t', chr(32) + 'where s like ' + repr('%' + str(R.randrange(100)))])}"
+    rows = f"{R.choice(FILES)} q{R.choice(['', '', ' where ' + test(), f" where {R.choice('stu')} <> ''", ' where k < 3', f' where i > {R.randrange(120000)}', ' where s > t', chr(32) + 'where s like ' + repr('%' + str(R.randrange(100)))])}"
     a = made()
     kind = R.randrange(8)
     if kind == 7:
