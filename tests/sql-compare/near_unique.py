@@ -1,4 +1,5 @@
 # near_unique.py BIN SEED N: groups by texts of which nearly all are new and a few repeat a row shortly before or far away, against DuckDB.
+# Three in ten read the texts of the groups again.
 import os, random, subprocess, sys, tempfile, duckdb
 
 BIN, seed, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
@@ -16,7 +17,25 @@ for f in range(3):
     FILES.append(f"'{path}'")
 
 
+def later():
+    """The texts of the groups are read once more: looked for, compared, ordered or grouped again."""
+    a, b = R.sample(FILES, 2) if R.random() < 0.7 else [R.choice(FILES)] * 2
+    groups = f"(select t, {R.choice(['count(*)', 'sum(i)', 'max(k)'])} c from {a} q{R.choice(['', ' where k < 3'])} group by t)"
+    return R.choice([
+        f'select count(*), sum(z.c), sum(o.i) from {b} o join {groups} z on o.t = z.t',
+        f'select count(*), sum(o.i), max(o.t) from {b} o where o.t in (select t from {groups} z where c > 0)',
+        f'select count(*), sum(o.i), min(o.t) from {b} o where not exists (select 1 from {groups} z where z.t = o.t and c > {R.choice([0, 100000])})',
+        f'select count(*), sum(c), min(t), max(t) from {groups} z where t > {R.choice(["'5'", "'c0'"])}',
+        f'select count(*), sum(n), max(n) from (select t, count(*) n from (select t from {groups} z union all select t from {b} q where k = 1) y group by t) x',
+        f'select count(*), min(t), max(t) from (select t from {groups} z {R.choice(["intersect", "except"])} select t from {b} q where k <> 2) y',
+        f'select count(*), sum(r), max(t) from (select t, row_number() over (order by t) r from {groups} z) y where r % 7 = 1',
+        f'select count(*), sum(c), max(t), min(t) from (select * from {groups} z order by t desc limit {R.choice([5, 200000])}) y',
+        f'select count(*), sum(y.c - z.c) from {groups} z join {groups} y on y.t = z.t',
+    ])
+
+
 def query():
+    if R.random() < 0.3: return later()
     rows = f"{R.choice(FILES)} q{R.choice(['', '', ' where k < 3', f' where i > {R.randrange(100000)}'])}"
     key = R.choice(['t', 't', "x::varchar || '-'", 'upper(t)', 't, k', 'k, t', 'left(t, 6)'])
     by = ', '.join(str(i + 1) for i in range(key.count(', k') + key.count('k, ') + 1))
@@ -33,7 +52,7 @@ ok = bad = 0
 for _ in range(N):
     q = query()
     want = ['NULL' if v is None else str(v) for v in db.execute(q).fetchone()]
-    more = R.choice([['--workers', '1'], ['--workers', '2'], [], ['--memory', '64']])
+    more = R.choice([['--workers', '1'], ['--workers', '2'], [], ['--memory', '64'], ['--memory', '500']])
     p = subprocess.run([BIN, '--no-init', *more, q], capture_output=True, text=True)
     got = p.stdout.split('\n')[1].split(',') if p.returncode == 0 else []
     if ['NULL' if v == '' else v for v in got] != want:
