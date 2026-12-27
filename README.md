@@ -8,29 +8,31 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 
 ### Local Parquet: TPC-H SF100
 
-Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood c9bea8d4, 2026-12-25; lower is better):
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 6bc7bb15, 2026-12-27; lower is better):
 
-Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 6bc7bb15, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood c9bea8d4** | **9.7 s** | | |
-| **iceblood c9bea8d4, no data cache** | **14.3 s** | | |
-| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.8 s | 1.63x | 1.13x |
-| Quixote 0.5.1 (aed2abd9), SQL | 18.5 s | 1.90x | 1.32x |
-| blood_sql 0.1.0 (adf9c346) | 21.8 s | 2.15x | 1.50x |
-| Polars 2.2.0, hand-written plans | 23.2 s | 2.25x | 1.56x |
-| DuckDB 2.0.1, metadata cache | 25.6 s | 2.60x | 1.81x |
-| DuckDB 2.0.1 | 27.9 s | 2.83x | 1.97x |
-| DataFusion 56.0.0, filter pushdown | 40.9 s | 3.82x | 2.66x |
-| DataFusion 56.0.0 | 50.7 s | 4.15x | 2.89x |
+| **iceblood 6bc7bb15** | **7.85 s** | | |
+| **iceblood 6bc7bb15, no data cache** | **11.97 s** | | |
+| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.89 s | 1.98x | 1.33x |
+| Quixote 0.5.1 (aed2abd9), SQL | 18.25 s | 2.28x | 1.53x |
+| blood_sql 0.1.0 (adf9c346) | 21.56 s | 2.57x | 1.72x |
+| Polars 2.2.0, hand-written plans | 23.39 s | 2.73x | 1.83x |
+| DuckDB 2.0.1, metadata cache | 25.64 s | 3.14x | 2.11x |
+| DuckDB 2.0.1 | 27.88 s | 3.41x | 2.29x |
+| Lakeserve 0.2.1, no data cache | 34.22 s | 4.02x | 2.70x |
+| Lakeserve 0.2.1 | 34.95 s | 4.08x | 2.74x |
+| DataFusion 56.0.0, filter pushdown | 39.64 s | 4.52x | 3.04x |
+| DataFusion 56.0.0 | 49.73 s | 4.94x | 3.32x |
 
-- **Without the data cache**, iceblood is slower than Quixote's hand-written plans on Q21, Q13 and Q16, by the most on Q21 (1,636 ms vs. 1,455 ms), and than blood_sql on Q20 and Q14, by 19 ms and 3 ms. It is faster than the other engines on all 22 queries. With the cache on, it is the fastest on all 22.
-- **Data cache**: iceblood keeps decompressed data in memory between queries by default, which uses more memory; the other engines read the files again from the OS page cache. The rows without it are the like-for-like comparison.
-- **Hand-written plans** skip SQL parsing and optimization. iceblood, DuckDB, DataFusion, blood_sql and Quixote's SQL row start from SQL text.
-- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 3.2% between rounds. Speedups are geometric means over the queries. See [per-query times and setup](docs/benchmarks/local-parquet.md).
+- **iceblood is the fastest on all 22 queries**, with its data cache and without. On a [first run](docs/benchmarks/local-parquet.md#first-runs), its build 0ea162d1 is slower than Quixote on Q4 and Q22, and than blood_sql on Q22.
+- **Data cache**: iceblood keeps decompressed data in memory between queries by default, which uses more memory; the other engines, except Lakeserve, read the files again from the OS page cache. The rows without it are the like-for-like comparison.
+- **Hand-written plans** skip SQL parsing and optimization. The other rows start from SQL text.
+- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 2.9% between rounds. Speedups are geometric means over the queries. Lakeserve runs without its reuse of results. See [per-query times and setup](docs/benchmarks/local-parquet.md).
 
 ### Local Parquet: ClickBench
 

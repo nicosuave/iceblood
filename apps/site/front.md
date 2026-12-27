@@ -10,7 +10,7 @@ Each chart names the data size, the machine and the build. The other engines are
 
 <!-- results of README.md -->
 
-iceblood keeps decompressed pages in memory between queries, which takes more memory: 21 GiB at the peak, 4 GiB without. The row without this data cache is the like-for-like comparison; there Quixote's hand-written plans are faster on Q21, Q13 and Q16, and blood_sql on Q20 and Q14. iceblood, DuckDB, DataFusion, blood_sql and Quixote's SQL row start from SQL text.
+iceblood is the fastest on all 22 queries, also without its data cache. The cache keeps decompressed pages in memory between queries, which takes more memory, so the row without it is the like-for-like comparison. Quixote's and Polars' hand-written plans skip SQL parsing and optimization; the other rows start from SQL text.
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/local-parquet.md)
 
