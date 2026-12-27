@@ -282,7 +282,7 @@ Every worker that issues requests owns a non-blocking event loop with its own so
 | Cache | Contents | Replacement | Default |
 |---|---|---|---|
 | Block cache ([cache.blood](../pkg/objstore/cache.blood)) | Byte ranges as fetched | Segmented LRU: ranges read once are evicted first | 25% of RAM, shared with pages |
-| Page cache ([pages.blood](../pkg/pages/pages.blood)) | Decompressed Parquet pages, admitted on the second decompression | Frequency-based (TinyLFU) | Within the block cache's budget |
+| Page cache ([pages.blood](../pkg/pages/pages.blood)) | Decompressed Parquet pages, admitted on the second decompression | By the bytes asked for between two requests of a page (after LIRS) | Within the block cache's budget |
 | Shared pages ([shared_pages.blood](../pkg/objstore/shared_pages.blood)) | Pages of 64 KiB and more that the page cache of a server's engine admitted, in shared memory | No replacement while in use; evicted before byte ranges and after 60 s without a read | Within the block cache's budget |
 | Metadata | Table metadata, manifests, footers, equality-delete sets | See [Table metadata](#table-metadata) | On |
 | Disk cache ([disk.blood](../pkg/objstore/disk.blood)) | Byte ranges, checksummed | Ranges read once are evicted first; bypassed while the store is faster | Off |

@@ -1,6 +1,7 @@
 """null_columns.py BIN [SEED [N]]: Parquet files of one glob in which some columns have the type of nulls, as pyarrow and pandas write a column without any value,
 against DuckDB. The others have numbers, texts, times, lists, maps and structs for it. N sets of files, each read by several queries, in several orders of the files, with and without
-union_by_name. Where DuckDB refuses files, as the first has only nulls and another has values, iceblood must too."""
+union_by_name. Where the first has only nulls and another has values, DuckDB refuses files or leaves values out. iceblood may refuse them too, or answer
+as DuckDB does with union_by_name: no value may be left out."""
 import os, random, re, subprocess, sys, tempfile
 import duckdb, pyarrow as pa, pyarrow.parquet as pq
 
@@ -52,7 +53,7 @@ def theirs(q):
         return None, str(e)[:300]
 
 
-bad = same = refused = other = 0
+bad = same = refused = more = other = 0
 for r in range(rounds):
     os.makedirs(f'{folder.name}/{r}')
     at, files = 0, [f'{folder.name}/{r}/{i}.parquet' for i in range(rng.choice([2, 2, 3, 5]))]
@@ -64,18 +65,27 @@ for r in range(rounds):
         source = f"read_parquet({files}{', union_by_name = true' if union else ''})"
         c, d = rng.sample(sorted(TYPES), 2)
         q = rng.choice([f'select id, {c}, {d} from {source}', f'select id, {c} from {source} where {c} is null', f'select count(*), count({c}), count({d}) from {source}',
-                        f'select id, {c} from {source} where {d} is not null', f'select {c}, count(*) many from {source} group by all', f'select min({d}) x, max({c}) y from {source} where id > 2' if {c, d} <= set('igtdyn') else f'select id, {d} from {source} where id % 2 = 0',
+                        f'select id, {c} from {source} where {d} is not null', f'select {c}, count(*) many from {source} group by all', f'select distinct {c} from {source}', f'select count({c}) n from {source}', f'select max({c}) x from {source}' if c not in 'lsvm' else f'select count(distinct {c}) n from {source}',
+                        f'select count(l[1]) x, count(s.a) y, count({c}) n from {source}', f'select count({c}) n from (select * from {source}) where {d} is null', f'select min({d}) x, max({c}) y from {source} where id > 2' if {c, d} <= set('igtdyn') else f'select id, {d} from {source} where id % 2 = 0',
                         f'select id, s.b sb, {c} from {source} where s.a is null'])
         (a, x), (b, y) = ours(q), theirs(q)
         if b is None and a is None:
             refused += 1
         elif a == b:
             same += 1
-        elif not union and (b is None or a is None and re.search('type of nulls in the first file|NULL in the first file|where the table has a single value', x)) or a is None and 'no column s.a' in x:
+        elif a is not None and not union:
+            # DuckDB itself folds `l[1]` of a column that has only nulls in the first file.
+            whole, z = theirs(q.replace(source, source[:-1] + ', union_by_name = true)'))
+            if a == whole:
+                more += 1
+            else:
+                bad += 1
+                print('BAD', q.replace(folder.name, ''), '\n  ours  ', [v for v in a if v not in (whole or [])][:3], '\n  DuckDB', y or b[:3], '\n  with union_by_name', z or [v for v in whole if v not in a][:3], flush=True)
+        elif not union and (a is None and re.search('type of nulls in the first file|NULL in the first file|where the table has a single value', x)) or a is None and 'no column s.a' in x:
             # DuckDB asks for every type to be equal, but not in a file that it has no need to open. A field of a struct that is null in all files is null there.
             other += 1
         else:
             bad += 1
             print('BAD', q.replace(folder.name, ''), '\n  ours  ', x or [v for v in a if b and v not in b][:3], '\n  DuckDB', y or [v for v in b if a and v not in a][:3], flush=True)
-print(f'{seed}: {same} the same, {refused} refused by both, {other} by one, {bad} bad')
+print(f'{seed}: {same} the same, {refused} refused by both, {more} right where DuckDB is not, {other} by one, {bad} bad')
 sys.exit(bad > 0 or same < rounds)
