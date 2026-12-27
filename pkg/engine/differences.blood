@@ -1,0 +1,183 @@
+/// Comparisons of a difference between two sides of a join, with each side's columns on a side of the comparison: `a.x - b.y < 5` as
+/// `a.x < b.y + 5`, `date_diff('day', a.t, b.t) <= 7` as a comparison of days. A join can go by such a one, with a hash table for an
+/// equality and sorted rows for a range, where it had to look at every pair. `abs(a.x - b.y) < 5` is two of them by then ([[within_or_past]]).
+///
+/// SQL Server and Oracle seek an index for `a.x BETWEEN b.y - 5 AND b.y + 5`, a band join (DeWitt, Naughton, Schneider, "An Evaluation of
+/// Non-Equijoin Algorithms", VLDB 1991), but not for the difference, nor does DuckDB 2.0.1, which runs a nested loop over it.
+namespace engine
+
+/// What a comparison adds up on the left once all of the right is taken from it.
+priv struct Terms {
+    /// Each with whether it is taken away.
+    priv all: Vec<(exec.Ex, bool)> = [],
+    priv shift: i64 = 0,
+    /// Whether a sum of them may pass 64 bits or miss what the comparison makes of infinity, so that it has to be asked as well.
+    priv loose: bool = false,
+    /// The type of all of them.
+    priv typ: exec.Type = .Int,
+}
+
+/// Constants from here on are left alone, so that no sum of them passes 64 bits.
+priv const MOST_SHIFT: i64 = 1 << 53
+
+/// Separates the comparisons in `all` that are between two of `sides`, which are the columns of each input. A range that only says part of
+/// what its comparison does is left to [[joined]] where the two have an equality: few rows for each key are not put in order, and it would
+/// be one more condition for each pair of them.
+priv fn separate(mut all: Vec<exec.Ex>, sides: Vec<Vec<u64>>) {
+    for i in 0..all.len() {
+        let e: exec.Ex = all[i].clone()
+        if !(e.op is .Eq | .Less | .LessEq) || e.args.all(|a: exec.Ex| -> bool { a.op is .Col | .Const }) { continue }
+        let (mine, more): (Option<u64>, u64) = (.None, 0)
+        for s in 0..sides.len() { if e.touches(sides[s]) { mine = .Some(mine ?? s); more += 1 } }
+        let .Some(m) = mine else { continue }
+        if more > 2 || more == 1 && e.within(sides[m]) || by_sides(e, sides[m]) { continue }
+        if separated(e, sides[m], all) is .Some((x, exact)) {
+            if exact { all[i] = x.clone() } else if e.op == .Eq || !all.any(|o: exec.Ex| -> bool { o.op == .Eq && o.touches(sides[m]) && by_sides(o, sides[m]) && o.column_list().len() > 1 }) { add_new(mut all, x) }
+        }
+    }
+}
+
+/// Whether `e` has two arguments, of which one reads only the columns `mine`, and the other none of them.
+priv fn by_sides(e: exec.Ex, mine: Vec<u64>) -> bool {
+    if e.args.len() != 2 { return false }
+    e.args[0].within(mine) && !e.args[1].touches(mine) || e.args[1].within(mine) && !e.args[0].touches(mine)
+}
+
+/// `e` with the columns `mine` on one side alone, and whether that says the same. If not it is true wherever `e` is.
+priv fn separated(e: exec.Ex, mine: Vec<u64>, all: Vec<exec.Ex>) -> Option<(exec.Ex, bool)> {
+    if !(e.op is .Eq | .Less | .LessEq) || e.draws() { return .None }
+    if e.args[0].typ == .Double || e.args[1].typ == .Double { return .Some((separated_reals(e, mine, all)?, false)) }
+    let t = Terms { typ: if e.args[0].typ is .Decimal { .. } { e.args[0].typ } else { .Int } }
+    if !add_terms(e.args[0], false, false, mut t) || !add_terms(e.args[1], true, false, mut t) { return .None }
+    if t.shift > MOST_SHIFT || t.shift < -MOST_SHIFT { return .None }
+    let (own, others): (Vec<(exec.Ex, bool)>, Vec<(exec.Ex, bool)>) = ([], [])
+    for (x, less) in t.all {
+        if x.within(mine) { own.push((x.clone(), less)) } else if !x.touches(mine) { others.push((x.clone(), less)) } else { return .None }
+    }
+    if own.len() == 0 || others.len() == 0 { return .None }
+    // own + others + shift op 0
+    let down: bool = own[0].1
+    let near: exec.Ex = if t.loose { own[0].0.clone() } else { sum_of([(x.clone(), less != down) for (x, less) in own], 0, t.typ) }
+    if t.loose {
+        // Past the ends of 64 bits it stays at them, where nothing is left out as equal ones pass.
+        if own.len() != 1 || others.len() != 1 || others[0].1 == down { return .None }
+        let shift: i64 = t.shift + if e.op == .Less { 1 } else { 0 }
+        let far: exec.Ex = pushed(others[0].0, if down { shift } else { -shift })
+        let op: exec.Op = if e.op == .Eq { .Eq } else { .LessEq }
+        return .Some((exec.Ex.call2(op, .Bool, if down { far.clone() } else { near.clone() }, if down { near } else { far }), false))
+    }
+    let far: exec.Ex = sum_of([(x.clone(), less == down) for (x, less) in others], if down { t.shift } else { -t.shift }, t.typ)
+    .Some((exec.Ex.call2(e.op, .Bool, if down { far.clone() } else { near.clone() }, if down { near } else { far }), true))
+}
+
+/// The sum of `all` and `shift`, starting with one that is added if there is any.
+priv fn sum_of(all: Vec<(exec.Ex, bool)>, shift: i64, typ: exec.Type) -> exec.Ex {
+    let out: Option<exec.Ex> = .None
+    for (x, less) in all { if !less { out = .Some(if out is .Some(o) { exec.Ex.call2(.Add, typ, o.clone(), x.clone()) } else { x.clone() }) } }
+    let none: bool = out is .None
+    let sum: exec.Ex = out ?? constant(typ, shift)
+    for (x, less) in all { if less { sum = exec.Ex.call2(.Sub, typ, move sum, x.clone()) } }
+    if none || shift == 0 { return sum }
+    if shift < 0 { exec.Ex.call2(.Sub, typ, move sum, constant(typ, -shift)) } else { exec.Ex.call2(.Add, typ, move sum, constant(typ, shift)) }
+}
+
+/// `x + by`, or the last number of 64 bits that way.
+priv fn pushed(x: exec.Ex, by: i64) -> exec.Ex {
+    if by == 0 { return x.clone() }
+    let sum: exec.Ex = exec.Ex.call2(.Add, .Int, x.clone(), exec.Ex.int(by))
+    let (fits, end): (exec.Ex, i64) = if by > 0 { (exec.Ex.call2(.LessEq, .Bool, x.clone(), exec.Ex.int(std.i64.MAX - by)), std.i64.MAX) }
+        else { (exec.Ex.call2(.LessEq, .Bool, exec.Ex.int(std.i64.MIN - by), x.clone()), std.i64.MIN) }
+    // A null has no sum, so it goes the first way.
+    exec.Ex { op: .Case, typ: .Int, args: [either(move fits, is_null(x)), move sum, exec.Ex.int(end)] }
+}
+
+/// Adds the terms of `e` to `t`, or takes them away if `less`. `small` says that it was found to fit 32 bits. `false` if `e` isn't
+/// understood.
+priv fn add_terms(e: exec.Ex, less: bool, small: bool, mut t: Terms) -> bool {
+    if e.op == .Const && (e.typ == t.typ || e.typ == .Int && t.typ == .Int) {
+        if e.v > MOST_SHIFT || e.v < -MOST_SHIFT { return false }
+        t.shift += if less { -e.v } else { e.v }
+        return t.shift <= MOST_SHIFT && t.shift >= -MOST_SHIFT
+    }
+    if t.typ is .Decimal { precision, scale } {
+        let .Decimal { precision: digits, scale: places } = e.typ else { return false }
+        // The sum of four of 18 digits fits 64 bits.
+        if digits > 18 || precision > 18 || places != scale { return false }
+        if e.op is .Add | .Sub && e.args.all(|a: exec.Ex| -> bool { a.typ.scale() == scale && a.typ is .Decimal { .. } }) {
+            return add_terms(e.args[0], less, false, mut t) && add_terms(e.args[1], less != (e.op == .Sub), false, mut t)
+        }
+        t.all.push((e.clone(), less))
+        return e.op != .Const && t.all.len() <= 4
+    }
+    if e.typ != .Int { return false }
+    match e.op {
+        .Call(.Maths(.Within)) => {
+            let fits: bool = small || e.args[1].op == .Const && e.args[1].v >= 0 && e.args[1].v <= exec.Type.Whole(.I32).code()
+            return add_terms(e.args[0], less, fits, mut t)
+        }
+        .Sub if e.args[0].typ == .Date && e.args[1].typ == .Date => {
+            t.all.push((day_number(e.args[0]), less))
+            t.all.push((day_number(e.args[1]), !less))
+            return true
+        }
+        .Add | .Sub if e.args[0].typ == .Int && e.args[1].typ == .Int => {
+            return add_terms(e.args[0], less, small, mut t) && add_terms(e.args[1], less != (e.op == .Sub), small, mut t)
+        }
+        .Call(.Spans(.Apart)) if e.args[0].typ == .Timestamp && e.args[1].typ == .Timestamp => {
+            t.loose = true
+            t.all.push((moment(.Part(.SinceMicro), .Int, [e.args[0].clone()]), less))
+            t.all.push((moment(.Part(.SinceMicro), .Int, [e.args[1].clone()]), !less))
+            return true
+        }
+        .Call(.Moment(.Crossed(u))) => {
+            // Infinity is no distance from anything.
+            t.loose = true
+            let .Some(a) = unit_number(u, e.args[0]) else { return false }
+            let .Some(z) = unit_number(u, e.args[1]) else { return false }
+            t.all.push((a.clone(), !less))
+            t.all.push((z.clone(), less))
+            return true
+        }
+        _ => {}
+    }
+    if e.column_list().len() == 0 { return false }
+    if !small { t.loose = true }
+    t.all.push((e.clone(), less))
+    t.all.len() <= 4
+}
+
+/// The days from 1970 to date `d`.
+priv fn day_number(d: exec.Ex) -> exec.Ex { exec.Ex.call2(.Sub, .Int, d.clone(), constant(.Date, 0)) }
+
+/// Which of the units `u` since 1970 moment or date `x` is in.
+priv fn unit_number(u: exec.Unit, x: exec.Ex) -> Option<exec.Ex> {
+    if !(x.typ is .Date | .Timestamp) { return .None }
+    if u == .Day { return .Some(day_number(if x.typ == .Date { x.clone() } else { exec.Ex.call1(.Cast, .Date, x.clone()) })) }
+    if x.typ == .Date { return .None }
+    let micros: exec.Ex = moment(.Part(.SinceMicro), .Int, [if u == .Micro { x.clone() } else { moment(.Start(u), .Timestamp, [x.clone()]) }])
+    let per: i64 = match u { .Micro => 1, .Milli => 1000, .Second => 1_000_000, .Minute => 60_000_000, .Hour => 3_600_000_000, _ => return .None }
+    .Some(if per == 1 { move micros } else { exec.Ex.call2(.IntDiv, .Int, move micros, exec.Ex.int(per)) })
+}
+
+/// The same for `x - y < c` of floating point numbers. What is computed is the nearest one to the difference, so the difference is at most
+/// the next one after `c`. As rounding never swaps two numbers, `x <= y + next(c)` is then true as computed too.
+priv fn separated_reals(e: exec.Ex, mine: Vec<u64>, all: Vec<exec.Ex>) -> Option<exec.Ex> {
+    if e.op == .Eq { return .None }
+    let under: bool = e.args[1].op == .Const
+    let (d, c): (exec.Ex, exec.Ex) = if under { (e.args[0].clone(), e.args[1].clone()) } else { (e.args[1].clone(), e.args[0].clone()) }
+    if d.op != .Sub || c.op != .Const || d.typ != .Double || !by_sides(d, mine) || !d.args.all(|a: exec.Ex| -> bool { a.typ == .Double }) { return .None }
+    let end: f64 = double_of(c)?
+    if end != end || end > 1.0e300 || end < -1.0e300 { return .None }
+    // NaN is greater than any number, so this may pass where `x` or `y` is none. Not if the difference has an upper limit too.
+    if !under && !all.any(|o: exec.Ex| -> bool { o.op is .Less | .LessEq && o.args[0] == d && o.args[1].op == .Const && double_of(o.args[1]) is .Some(v) && v == v }) { return .None }
+    let to: exec.Ex = double_const(next_real(end, under))
+    let far: exec.Ex = exec.Ex.call2(.Add, .Double, d.args[1].clone(), move to)
+    .Some(if under { exec.Ex.call2(.LessEq, .Bool, d.args[0].clone(), move far) } else { exec.Ex.call2(.LessEq, .Bool, move far, d.args[0].clone()) })
+}
+
+/// The next floating point number after `x`, or before it.
+priv fn next_real(x: f64, up: bool) -> f64 {
+    if x == 0.0 { return if up { std.f64.from_bits(1) } else { -std.f64.from_bits(1) } }
+    let bits: u64 = x.to_bits()
+    std.f64.from_bits(if (x > 0.0) == up { bits + 1 } else { bits - 1 })
+}
