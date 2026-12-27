@@ -19,7 +19,7 @@ def joined():
     parts = [R.choice(COLUMNS) for _ in range(R.choice([1, 2, 2, 3, 3, 4, 6]))]
     match R.randrange(4):
         case 0: return f"concat({', '.join(parts)})"
-        case 1: return f"concat_ws({R.choice(QUOTED + ['s'])}, {', '.join(parts)})"
+        case 1: return f"concat_ws({R.choice(QUOTED * 2 + ['s', 'a::varchar', 'q::varchar', 'p::varchar', 'day::varchar'])}, {', '.join(parts)})"
         case _: return '(' + ' || '.join(["''" if R.random() < .3 else R.choice(QUOTED)] + [f'{p} || {R.choice(QUOTED)}' if R.random() < .4 else p for p in parts]) + ')'
 
 
