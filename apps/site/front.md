@@ -123,7 +123,7 @@ After each stage, the remaining joins are ordered again with the actual row coun
 
 ## SQL
 
-DuckDB's dialect and all 573 of its [functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
+DuckDB's dialect and 573 of its [functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
 
 ### Attach a catalog
 

@@ -268,7 +268,6 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - `STORED` generated columns, and `ADD COLUMN` of a generated one. [Virtual ones](tables.md#generated-columns) work
 - Fixed-length lists inside structs and maps, or more than three lists deep, as column types in `CREATE TABLE`
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list.
-- `COMMENT ON` for columns of views and for sequences, types, and macros
 - `SAVEPOINT`
 - Subqueries in the condition of an `ASOF` join
 - Subqueries inside lambdas

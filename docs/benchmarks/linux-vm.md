@@ -70,7 +70,7 @@ Versions: iceblood 0.2.0, ZeroDuck 5f97ac9, DuckDB 2.0.1 · [Methodology](method
 ## Method
 
 - **Rounds**: three, each query of each engine in a process of its own: the first run, then three more. **First run** is the median of the three first runs, **warm** the median of the rounds' fastest later runs. The files are in the VM's page cache.
-- **Memory**: 22 GiB per engine, so that ClickBench's files stay in the page cache of the 40 GB VM. Pivot allocates its whole limit when it starts, so its peak of 22.3 GiB says little about what a query needs. iceblood's peak on ClickBench is 12.5 GiB, 7.4 GiB without the data cache, and DuckDB's 9.0 GiB. ZeroDuck has no memory setting.
+- **Memory**: 22 GiB per engine, so that ClickBench's files stay in the page cache of the 40 GB VM. Pivot allocates its whole limit when it starts. ZeroDuck has no memory setting.
 - **What stays in memory**: iceblood keeps data read from files, decompressed pages included. Pivot keeps compressed and decompressed pages and query plans, no results. `PIVOT_DECOMPRESSED_CACHE=false`, a variable that its documentation doesn't mention, turns the decompressed pages off; the compressed ones stay in its memory.
 - **Clock**: iceblood reports its own time. Pivot is a server; its time is that of `psql` over one connection, round trip included, as in its authors' ClickBench entry. Starting it and declaring its tables isn't timed. DuckDB is called from Python and keeps footers (`parquet_metadata_cache`).
 - **Q28** on ClickBench calls Pivot's own `REGEXP_JIT_REPLACE`, as in its authors' entry.
