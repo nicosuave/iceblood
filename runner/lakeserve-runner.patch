@@ -1,0 +1,313 @@
+diff --git a/benchmarks/clickbench/bench_lakeserve.py b/benchmarks/clickbench/bench_lakeserve.py
+new file mode 100644
+index 00000000..01037ed9
+--- /dev/null
++++ b/benchmarks/clickbench/bench_lakeserve.py
+@@ -0,0 +1,86 @@
++# /// script
++# requires-python = ">=3.11"
++# dependencies = [
++#   "pyarrow==26.0.0",
++#   "pyspark-client==4.0.1",
++# ]
++# ///
++"""Benchmark Lakeserve on prepared ClickBench Parquet datasets.
++
++Usage:
++  uv run --no-project benchmarks/clickbench/bench_lakeserve.py \\
++    --data-dir build/clickbench-data/partitioned --threads 64 --runs 3 \\
++    --out lakeserve-64t.json
++"""
++from __future__ import annotations
++
++import argparse
++from pathlib import Path
++import sys
++
++import pyarrow as pa
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++if str(REPO_ROOT) not in sys.path:
++    sys.path.insert(0, str(REPO_ROOT))
++
++from benchmarks import first_run, lakeserve_server
++from benchmarks.clickbench import harness
++from benchmarks.engines import CONFIGURATIONS, configurations_of
++from benchmarks.clickbench.spec import query_sql
++
++
++def spark_sql(qid: int) -> str:
++    """The same SQL with names in backticks. Q28 writes the pattern as a raw string and its group as Java does."""
++    sql = query_sql(qid).replace("""'^https?://(?:www\\.)?([^/]+)/.*$', '\\1'""", """r'^https?://(?:www\\.)?([^/]+)/.*$', '$1'""")
++    return lakeserve_server.spark_text(sql)
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--data-dir", type=Path, required=True)
++    parser.add_argument("--threads", type=int, default=8)
++    parser.add_argument("--runs", type=int, default=3)
++    parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
++    parser.add_argument("--client", type=Path, help="Path to the lakeserve binary")
++    parser.add_argument("--configuration", choices=configurations_of("lakeserve"), default="lakeserve",
++                        help="Settings from benchmarks/engines.py")
++    parser.add_argument("--allow-failures", action="store_true")
++    parser.add_argument("--out", type=Path)
++    first_run.add_option(parser)
++    args = parser.parse_args()
++
++    data_dir = args.data_dir.resolve()
++    options = CONFIGURATIONS[args.configuration].options
++    with lakeserve_server.serve(args.threads, options, args.client) as session:
++        def register() -> None:
++            session.view("hits", harness.hits_parquet_glob(data_dir))
++
++        def execute(qid: int) -> pa.Table:
++            return session.execute(spark_sql(qid))
++
++        records = harness.time_queries(
++            data_dir,
++            execute,
++            register=register,
++            first_run=args.first_run,
++            runs=args.runs,
++            queries=harness.parse_queries(args.queries),
++            normalize=harness.normalize_sql_result,
++            require_all=not args.allow_failures,
++        )
++    report = harness.build_report(
++        engine=args.configuration,
++        version=session.version,
++        data_dir=data_dir,
++        threads=args.threads,
++        runs=args.runs,
++        records=records,
++        first_run=args.first_run,
++        settings={**lakeserve_server.MEMORY, "options": options},
++    )
++    harness.write_report(report, args.out)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/benchmarks/engines.py b/benchmarks/engines.py
+index 374f6593..6a1acb72 100644
+--- a/benchmarks/engines.py
++++ b/benchmarks/engines.py
+@@ -93,6 +93,29 @@ CONFIGURATIONS = {
+         "blood_sql",
+         link="https://github.com/pauldix/blood_sql/blob/main/docs/benchmarks.md",
+     ),
++    # Lakeserve reuses results and the hash tables of joins by default. Both are parts of a result, so they are off.
++    # `lakeserve-join-reuse` is what its authors publish: only complete results are off.
++    "lakeserve": Configuration(
++        "lakeserve",
++        "Lakeserve",
++        {"lakeserve.reuse.enabled": "false"},
++        keeps="footers and decompressed pages",
++        link="https://github.com/contrastdata/lakeserve/blob/main/docs/performance-tuning.md",
++    ),
++    "lakeserve-no-data-cache": Configuration(
++        "lakeserve",
++        "Lakeserve (no decompressed pages)",
++        {"lakeserve.reuse.enabled": "false", "parquet.decompressed_pages.enabled": "false"},
++        keeps="footers",
++        link="https://github.com/contrastdata/lakeserve/blob/main/docs/configuration.md",
++    ),
++    "lakeserve-join-reuse": Configuration(
++        "lakeserve",
++        "Lakeserve (reuses join tables)",
++        {"lakeserve.reuse.rows": "false"},
++        keeps="footers, decompressed pages and the hash tables of joins that recur",
++        link="https://github.com/contrastdata/lakeserve-benchmarks",
++    ),
+     # To repeat the comparisons above with another version.
+     "chdb-fresh-plans": Configuration(
+         "chdb",
+diff --git a/benchmarks/lakeserve_server.py b/benchmarks/lakeserve_server.py
+new file mode 100644
+index 00000000..d7dad334
+--- /dev/null
++++ b/benchmarks/lakeserve_server.py
+@@ -0,0 +1,94 @@
++"""A Lakeserve server for one benchmark session, queried over Spark Connect as in its authors' own harness.
++
++`lakeserve start` runs in a new, empty directory, on ports of its own, and stops with the session. Results come back as
++Arrow tables. Its HTTP endpoint would stop at 10,000 rows.
++"""
++from __future__ import annotations
++
++from collections.abc import Iterator
++from contextlib import contextmanager
++import os
++from pathlib import Path
++import re
++import shutil
++import socket
++import subprocess
++import tempfile
++import time
++
++import pyarrow as pa
++from pyspark.sql import SparkSession
++from pyspark.sql.connect.dataframe import DataFrame
++from pyspark.sql.connect.plan import SQL
++
++BUILD_DIR = Path(__file__).resolve().parents[1] / "build" / "clients"
++# As in the authors' setup of one machine (scripts/setup.sh in lakeserve-benchmarks): `start` alone would take half of the memory.
++MEMORY = {"memory.fraction": "0.85", "memory.query_fraction": "1"}
++
++
++def spark_text(sql: str) -> str:
++    """Names in backticks: text in double quotes is a string in Spark SQL."""
++    return "".join(part if k % 2 else part.replace('"', "`") for k, part in enumerate(re.split(r"('(?:[^']|'')*')", sql)))
++
++
++class Session:
++    def __init__(self, spark: SparkSession, version: str) -> None:
++        self.spark, self.version = spark, version
++
++    def execute(self, sql: str) -> pa.Table:
++        return DataFrame(SQL(sql), self.spark).toArrow()  # spark.sql() would send the statement twice.
++
++    def view(self, name: str, path: str) -> None:
++        self.spark.sql(f"CREATE OR REPLACE TEMPORARY VIEW {name} AS SELECT * FROM read_parquet('{path}')").collect()
++
++
++def _free_ports(count: int) -> list[int]:
++    sockets = [socket.socket() for _ in range(count)]
++    try:
++        for s in sockets:
++            s.bind(("127.0.0.1", 0))
++        return [s.getsockname()[1] for s in sockets]
++    finally:
++        for s in sockets:
++            s.close()
++
++
++@contextmanager
++def serve(threads: int, options: dict[str, str], program: Path | None = None) -> Iterator[Session]:
++    """Start the server. Options that begin with `lakeserve.` are set in the session, others when the server starts."""
++    found = program or (BUILD_DIR / "lakeserve" if (BUILD_DIR / "lakeserve").exists() else shutil.which("lakeserve"))
++    if not found:
++        raise FileNotFoundError("no lakeserve in build/clients or on the PATH")
++    server = {**MEMORY, "execution.default_parallelism": str(threads), **{k: v for k, v in options.items() if not k.startswith("lakeserve.")}}
++    environment = {k: v for k, v in os.environ.items() if not k.startswith("LAKESERVE_")} | \
++        {"LAKESERVE_" + k.upper().replace(".", "__"): v for k, v in server.items()}
++    version = subprocess.run([found, "--version"], capture_output=True, text=True, check=True).stdout.split()[-1]
++    spark_port, *others = _free_ports(3)
++    with tempfile.TemporaryDirectory(prefix="benchmark-lakeserve-") as home, tempfile.TemporaryFile("w+") as log:
++        command = [str(found), "start", "--data-dir", home, "--address", f"127.0.0.1:{spark_port}",
++                   "--http-address", f"127.0.0.1:{others[0]}", "--pg-address", f"127.0.0.1:{others[1]}"]
++        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=environment)
++        try:
++            deadline = time.monotonic() + 30
++            while True:
++                with socket.socket() as probe:
++                    if probe.connect_ex(("127.0.0.1", spark_port)) == 0:
++                        break
++                if process.poll() is not None or time.monotonic() > deadline:
++                    log.seek(0)
++                    raise RuntimeError("lakeserve did not start: " + log.read()[-2000:])
++                time.sleep(0.02)
++            spark = SparkSession.builder.remote(f"sc://127.0.0.1:{spark_port}").create()
++            for name, value in {"spark.sql.session.timeZone": "UTC", **{k: v for k, v in options.items() if k.startswith("lakeserve.")}}.items():
++                spark.sql(f"SET {name} = {value}").collect()
++            session = Session(spark, version)
++            session.execute("SELECT 1 AS one")  # Python and gRPC load what the first result needs.
++            yield session
++            spark.stop()
++        finally:
++            process.terminate()
++            try:
++                process.wait(20)
++            except subprocess.TimeoutExpired:
++                process.kill()
++                process.wait()
+diff --git a/benchmarks/tpch/bench_lakeserve.py b/benchmarks/tpch/bench_lakeserve.py
+new file mode 100644
+index 00000000..14f1224d
+--- /dev/null
++++ b/benchmarks/tpch/bench_lakeserve.py
+@@ -0,0 +1,81 @@
++# /// script
++# requires-python = ">=3.11"
++# dependencies = [
++#   "duckdb==2.0.1",
++#   "pyarrow==26.0.0",
++#   "pyspark-client==4.0.1",
++# ]
++# ///
++"""Benchmark Lakeserve on Quixote's generated TPC-H Parquet datasets.
++
++Usage:
++  uv run --no-project benchmarks/tpch/bench_lakeserve.py \\
++    --data-dir build/tpch-data/sf1.0 --threads 8 --runs 5 --out lakeserve-sf1.json
++
++Runs DuckDB's bundled TPC-H SQL over views of the dataset's Parquet files, receives
++each result as an Arrow table, and checks it against the golden output. DuckDB only
++provides the query text.
++"""
++from __future__ import annotations
++
++import argparse
++from collections.abc import Sequence
++from pathlib import Path
++import sys
++
++import pyarrow as pa
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++if str(REPO_ROOT) not in sys.path:
++    sys.path.insert(0, str(REPO_ROOT))
++# profile.py beside this file hides the standard library's module, which PySpark imports.
++sys.path = [p for p in sys.path if Path(p or ".").resolve() != Path(__file__).resolve().parent]
++
++from benchmarks import first_run, lakeserve_server
++from benchmarks.engines import CONFIGURATIONS, configurations_of
++from benchmarks.tpch import harness
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--data-dir", type=Path, required=True)
++    parser.add_argument("--threads", type=int, default=8)
++    parser.add_argument("--runs", type=int, default=5)
++    parser.add_argument("--queries", help="Comma-separated query numbers, e.g. 1,6")
++    parser.add_argument("--client", type=Path, help="Path to the lakeserve binary")
++    parser.add_argument("--configuration", choices=configurations_of("lakeserve"), default="lakeserve",
++                        help="Settings from benchmarks/engines.py")
++    parser.add_argument("--out", type=Path)
++    first_run.add_option(parser)
++    args = parser.parse_args()
++
++    data_dir = args.data_dir.resolve()
++    options = CONFIGURATIONS[args.configuration].options
++    sql = {qid: lakeserve_server.spark_text(text.strip().rstrip(";")) for qid, text in harness.load_tpch_sql_queries().items()}
++    with lakeserve_server.serve(args.threads, options, args.client) as session:
++        def register(tables: Sequence[str]) -> None:
++            for table in tables:
++                session.view(table, (data_dir / "tables" / f"{table}.parquet").as_posix())
++
++        def execute(qid: int) -> pa.Table:
++            return session.execute(sql[qid])
++
++        records = harness.time_queries(
++            data_dir, execute, register=register, first_run=args.first_run, runs=args.runs, queries=harness.parse_queries(args.queries),
++            normalize=harness.normalize_sql_result,
++        )
++    report = harness.build_report(
++        engine=args.configuration,
++        version=session.version,
++        data_dir=data_dir,
++        threads=args.threads,
++        runs=args.runs,
++        records=records,
++        first_run=args.first_run,
++        settings={**lakeserve_server.MEMORY, "options": options},
++    )
++    harness.write_report(report, args.out)
++
++
++if __name__ == "__main__":
++    main()
