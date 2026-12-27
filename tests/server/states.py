@@ -484,17 +484,19 @@ def run(text, tables):
 
 
 def seconds(before, start, end, touched):
-    """The defaults and triggers that the touched tables had at other moments than `before`, as dicts of tables' names."""
-    each = [[before.tables[t]] + [n for n in moments(t, start, end) if n and before.tables[t] and (defaults[n], fires[n]) != (defaults[before.tables[t]], fires[before.tables[t]])] if t in touched else [None] for t in TABLES]
+    """The defaults and triggers that the touched tables had at other moments than `before`, as dicts of pairs of tables' names. A change looks for
+    triggers once, before it reads, but for defaults each time that it tries to commit, so the two may be of different moments."""
+    def other(t, of): return [n for n in moments(t, start, end) if n and of[n] != of[before.tables[t]]]
+    each = [list(itertools.product(*([now, *other(t, of)] for of in (defaults, fires)))) if (now := before.tables[t]) and t in touched else [None] for t in TABLES]
     return [dict(zip(TABLES, ns)) for ns in itertools.product(*each)][1:]
 
 
 def ruled(tables, rules=None):
-    """Gives the copies of tables the defaults and triggers that the tables `rules` have, for columns that those have too."""
+    """Gives the copies of tables the defaults and triggers that the pairs of tables in `rules` have, or their own, for columns that those have too."""
     for t, name in tables.items():
-        at = (rules or tables).get(t)
-        if t not in TABLES or not name or not at: continue
-        fires[f'now_{t}'] = dict(fires[at])
+        if t not in TABLES or not name: continue
+        at, fired = rules and rules.get(t) or (name, name)
+        fires[f'now_{t}'] = dict(fires[fired])
         for c in contents[name][0]:
             if c in contents[at][0]: duck.execute(f'alter table now_{t} alter {c} ' + (f'set default {defaults[at][c]}' if c in defaults[at] else 'drop default'))
 
