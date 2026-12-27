@@ -1,4 +1,4 @@
-"""Random writes to tables with PRIMARY KEY, UNIQUE and CHECK, against DuckDB tables without them.
+"""Random writes to tables with PRIMARY KEY, UNIQUE, CHECK and unique indexes over expressions, against DuckDB tables without them.
 
     constraints_random.py ICEBLOOD SEED [TABLES [STATEMENTS]]
 
@@ -43,6 +43,10 @@ CHECKS = {
     "BIGINT": ["{c} < 10"], "TINYINT": ["{c} BETWEEN 0 AND 100"], "VARCHAR": ["length({c}) < 5", "{c} LIKE '%a%'", "{c} <> ''"], "DOUBLE": ["{c} < 2"],
     "DATE": ["{c} >= DATE '2000-01-01'"], "INTEGER[]": ["len({c}) > 0"], "STRUCT(p INTEGER, q VARCHAR)": ["{c}.p < 2"], "BOOLEAN": ["{c}"],
 }  # fmt: skip
+COMPUTED = {
+    "INTEGER": ["({c} % 3)", "({c} // 2)"], "BIGINT": ["({c} % 4)", "({c}::VARCHAR)"], "TINYINT": ["({c} % 3)"], "UBIGINT": ["({c} // 2)"], "VARCHAR": ["lower({c})", "length({c})", "(trim({c}) || 'x')"],
+    "DOUBLE": ["round({c})", "abs({c})"], "DECIMAL(9,2)": ["floor({c})"], "DATE": ["year({c})"], "TIMESTAMP": ["date_trunc('day', {c})", "({c}::DATE)"], "BOOLEAN": ["(NOT {c})"], "INTEGER[]": ["len({c})"], "STRUCT(p INTEGER, q VARCHAR)": ["({c}.p)", "(lower({c}.q))"],
+}  # fmt: skip
 
 
 class Table:
@@ -71,6 +75,14 @@ class Table:
         self.create += f" PARTITIONED BY ({R.choice(parts)})" if parts and R.random() < 0.3 else ""
         self.create += f" WITH ('format-version' = '{R.choice([2, 3])}')"
         self.plain = f"CREATE TABLE {self.name} ({', '.join(f'{c} {t}' for c, t in self.columns)})"
+
+    def index(self, n):
+        """A unique index over one to three expressions, and the constraint that it is."""
+        items = [R.choice(COMPUTED[t]).format(c=c) for c, t in R.sample(self.columns, R.randint(1, min(3, len(self.columns))))]
+        plain = [c for c, t in self.columns if t in ("INTEGER", "VARCHAR", "DATE", "DOUBLE")]
+        if plain and R.random() < 0.4:
+            items.insert(R.randrange(2), R.choice(plain))
+        return f"CREATE UNIQUE INDEX {self.name}_{n} ON {self.name} ({', '.join(items)})", ("unique", items)
 
     def broken(self, duck):
         """Which constraints the rows in DuckDB break."""
@@ -235,7 +247,27 @@ def main():
             duck.execute(table.plain)
             history = [table.create]
             step = 0
+            late = R.randrange(STATEMENTS)
+            for k in range(R.choice([0, 0, 1, 2])):
+                sql, rule = table.index(k)
+                ours.execute(sql)
+                table.rules.append(rule)
+                history.append(sql)
             while step < STATEMENTS:
+                if late <= step and R.random() < 0.5:
+                    # On the rows that are there.
+                    late = STATEMENTS
+                    sql, rule = table.index("late")
+                    table.rules.append(rule)
+                    broken = table.broken(duck)
+                    try:
+                        ours.execute(sql)
+                        history.append(sql)
+                        error = None
+                    except iceblood.Error as e:
+                        error = str(e)
+                        table.rules.pop()
+                    assert bool(broken) == (error is not None), ("\n".join(history), sql, broken, error)
                 together = R.choice([1, 1, 1, 3])
                 step += together
                 changes = [table.change() for _ in range(together)]
