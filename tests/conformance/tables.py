@@ -1,5 +1,5 @@
 """One table in Iceberg's REST catalog and its twin in DuckDB, read by every engine and checked against the specification. For the other scripts here."""
-import os, sys, re, time, logging, subprocess, threading, warnings, traceback
+import decimal, os, sys, re, time, logging, subprocess, threading, warnings, traceback
 from collections import Counter
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'spark'))
 from lab import Lab
@@ -97,7 +97,7 @@ class Table:
         n = len(BAD); want = s.text(s.name); t = P.load_table('d.' + s.name); meta = spec.local(t.metadata_location); s.meta = spec.metadata(meta); out = f'{L.W}/{s.name}.parquet'
         try: L.ice(f"copy (select * from d.{s.name}) to '{out}' (format parquet)"); s.compare('iceblood', f"'{out}'", want)
         except RuntimeError as e: s.say('REFUSED', 'iceblood', str(e))
-        fs, q = filters(s.names); s.pruned(fs, q); s.ordered()
+        fs, q = filters(s.names); s.pruned(fs, q); s.ordered(); s.extremes()
         if s.alone and len(BAD) == n: s.spec(meta); return
         s.compare('DuckDB', f"iceberg_scan('{meta}')", want)
         try: a = t.scan().to_arrow()
@@ -157,6 +157,20 @@ class Table:
         except RuntimeError as e: s.say('REFUSED', 'order', str(e)); return
         bad = [(q, a[:9], got.get(i, [])[:9]) for i, (q, a) in enumerate(zip(qs, want)) if got.get(i, []) != a]
         s.say('WRONG' if bad else 'right', 'order', f'{len(bad)} of {len(qs)}: {bad[:2]}')
+
+    def extremes(s):
+        """Least and greatest values, which may come from the bounds in manifests, whoever wrote those."""
+        cs = [c for c, y in s.columns if re.match(r'(TINY|SMALL|BIG)?INT|INTEGER|DATE|TIMESTAMP|DECIMAL|VARCHAR$', y) and not y.endswith(']')]
+        qs = [f"select '{c}' c, min({c}) lo, max({c}) hi, count({c}) n from {{t}}{w}" for c in cs for w in ('', ' where k > 60')]
+        def one(x):
+            x = 'NULL' if x is None else format(x, 'f') if isinstance(x, decimal.Decimal) else str(x)
+            return re.sub(r'\+00:00$', '+00', x) if '+' in x else x.rstrip('0').rstrip('.') if re.fullmatch(r'-?\d+\.\d+', x) else x
+        text = lambda r: tuple(map(one, r))
+        want = [text(D.execute(q.replace('{t}', s.name)).fetchone()) for q in qs]
+        try: got = [text(r) for r in L.ice('; '.join(qs).replace('{t}', 'd.' + s.name)) if r[0] != 'c']
+        except RuntimeError as e: s.say('REFUSED', 'extremes', str(e)); return
+        bad = [(q, a, b) for q, a, b in zip(qs, want, got) if a != b] if len(want) == len(got) else [('not as many answers', len(want), len(got))]
+        s.say('WRONG' if bad else 'right', 'extremes', f'{len(bad)} of {len(qs)}: {bad[:3]}')
 
     def places(s, tracked):
         """The virtual columns of iceblood are Spark's metadata columns, with filters on them too."""

@@ -5,17 +5,19 @@
 /// which it measured to make that read 24% slower, and it keeps nothing of a scan that is large. Here a
 /// page is kept when it is decompressed for the second time, so data that is read once costs a count.
 ///
-/// A page comes in only over pages that were asked for less often than it (after TinyLFU, Einziger et
-/// al. 2017). Queries that go round more data than fits then keep what is there, where dropping the
-/// page used least recently would throw out each one just before its turn.
+/// Which pages stay goes by how many bytes are asked for between two requests of the same page (after LIRS,
+/// Jiang and Zhang, SIGMETRICS 2002), as an average that follows the latest slowly. A page comes in over one
+/// that is asked for less often by that, that nobody has asked for in twice as long, or that is overdue by its own average while
+/// the newcomer was asked for lately. Queries that go round
+/// more data than fits then keep what is there, where dropping the page used least recently would throw out
+/// each one just before its turn. And what queries have turned away from leaves, however often they asked for
+/// it before: by counts, as in TinyLFU, it would keep out what they read now.
 namespace pages
 
 priv const SLOTS: u64 = 262_144
-/// Counts stop here, and are halved now and then, so that what was popular once can leave.
-priv const MOST: u64 = 15
-/// How often the cache's size is asked for before they are. TinyLFU counts entries, but while few pages are here their number
-/// says nothing of how many would fit.
-priv const AGED_AFTER: u64 = 8
+/// Bits of a slot that tell keys apart. The others have a time in units of `TICK` bytes, enough for an exabyte.
+priv const TAG_BITS: u32 = 10
+priv const TICK: u64 = 64
 
 /// A file, by its number in this cache, and a place in it.
 @derive(Copy, Eq, Hash)
@@ -28,7 +30,9 @@ priv linear struct Page {
     priv key: Key,
     priv bytes: Option<std.sync.Shared<Vec<u8>>>,
     priv size: u64,
-    priv asked: u64,
+    /// When it was last asked for, by [[Kept.now]], and how long that takes from one time to the next.
+    priv last: u64,
+    priv gap: u64,
 }
 
 priv struct Kept {
@@ -39,10 +43,12 @@ priv struct Kept {
     priv bytes: u64,
     /// Where the search for a page to drop goes on.
     priv hand: u64,
-    /// How often pages that aren't here were asked for: a tag of the key above `MOST`'s bits.
-    priv counts: Vec<u64>,
-    /// The bytes of all pages asked for since the counts were last halved.
-    priv asked: u64,
+    /// When pages that aren't here were last asked for, below a tag of the key, their [[Page.gap]], and the latest gap alone.
+    priv times: Vec<u64>,
+    priv gaps: Vec<u64>,
+    priv latest: Vec<u64>,
+    /// The bytes of all pages asked for, which is the time here.
+    priv now: u64,
     /// Pages whose checksums were right.
     priv verified: Set<Key>,
 }
@@ -68,7 +74,8 @@ pub struct Cache {
 pub fn Cache.new(cap: u64) -> Cache {
     let k = Kept {
         files: Map.new(), places: Map.new(), pages: Vec.new_linear<Page>(), free: [], bytes: 0, hand: 0,
-        counts: Vec<u64> { items: std.buf.filled<u64>(SLOTS, 0) }, asked: 0, verified: Set.new(),
+        times: Vec<u64> { items: std.buf.filled<u64>(SLOTS, 0) }, gaps: Vec<u64> { items: std.buf.filled<u64>(SLOTS, 0) },
+        latest: Vec<u64> { items: std.buf.filled<u64>(SLOTS, 0) }, now: TICK, verified: Set.new(),
     }
     Cache { state: std.sync.Mutex.new<Kept>(move k), cap: std.sync.Atomic.new(cap), most: std.sync.Atomic.new(std.u64.MAX), taken: std.sync.Atomic.new(0u64), parts: std.sync.Atomic.new(16u64), let_in: std.sync.Atomic.new(0u64), ahead: Ahead.new() }
 }
@@ -119,7 +126,7 @@ pub fn Cache.set_parts(c: Cache, parts: u64) { c.parts.store(std.num.max(parts, 
 pub fn Cache.trim(c: Cache) {
     let out: Vec<std.sync.Shared<Vec<u8>>> = c.state.with(|mut k: Kept| -> Vec<std.sync.Shared<Vec<u8>>> {
         let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-        let _: bool = make_room(mut k, c.cap.load(.Acquire), std.u64.MAX, std.u64.MAX, mut out)
+        let _: bool = make_room(mut k, c.cap.load(.Acquire), .None, std.u64.MAX, mut out)
         out
     })
     let_go(move out)
@@ -160,17 +167,20 @@ pub fn Cache.find(c: Cache, file: u64, at: u64, size: u64, mut out: Vec<u8>) -> 
     let cap: u64 = c.cap.load(.Relaxed)
     if size == 0 || size > cap / std.num.max(c.parts.load(.Relaxed), 1) { return .Unknown }
     let hit: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-    let seen: u64 = c.state.with(|mut k: Kept| -> u64 {
-        k.asked += size
-        if k.asked / AGED_AFTER > cap { age(mut k) }
+    let again: bool = c.state.with(|mut k: Kept| -> bool {
+        k.now += size
         if k.places.lookup(key) is .Some(i) {
-            k.pages[i].asked = std.num.min(k.pages[i].asked + 1, MOST)
+            touch(mut k, i)
             if k.pages[i].bytes is .Some(b) { hit.push_linear(b.share()) }
-            return 0
+            return false
         }
-        let n: u64 = std.num.min(counted(k, key) + 1, MOST)
-        set_count(mut k, key, n)
-        n
+        let before: Option<u64> = last_asked(k, key)
+        let latest: u64 = if before is .Some(t) { std.u64.saturating_sub(k.now, t) } else { ONCE }
+        let gap: u64 = if before is .Some(_) { mean_gap(k.gaps[mixed(key) % SLOTS], latest) } else { ONCE }
+        let now: u64 = k.now
+        note_asked(mut k, key, now, gap)
+        k.latest[mixed(key) % SLOTS] = latest
+        before is .Some(_)
     })
     let here: bool = hit.len() > 0 && hit[0].with(|b: Vec<u8>| -> bool {
         if b.len() != size { return false }
@@ -179,7 +189,7 @@ pub fn Cache.find(c: Cache, file: u64, at: u64, size: u64, mut out: Vec<u8>) -> 
         true
     })
     let_go(move hit)
-    if here { .Here } else if seen > 1 { .Wanted } else { .Unknown }
+    if here { .Here } else if again { .Wanted } else { .Unknown }
 }
 
 /// Lends the pages of `file` at `places` that are here, at most `most`, and tells the places of those. They count as asked
@@ -191,8 +201,8 @@ pub fn Cache.pin(c: Cache, file: u64, places: Vec<u64>, most: u64) -> (Vec<u64>,
         for p in places {
             if pins.len() == most { return }
             let .Some(i) = k.places.lookup(Key { file: file, at: p }) else { continue }
-            k.asked += k.pages[i].size
-            k.pages[i].asked = std.num.min(k.pages[i].asked + 1, MOST)
+            k.now += k.pages[i].size
+            touch(mut k, i)
             if k.pages[i].bytes is .Some(b) {
                 pins.push_linear(b.share())
                 at.push(p)
@@ -221,14 +231,14 @@ pub fn Cache.large(c: Cache, file: u64, places: Vec<u64>, least: u64) -> (Vec<u6
     (move at, move pins)
 }
 
-/// Drops the pages of `file` at `places`. How often they were asked for is still known.
+/// Drops the pages of `file` at `places`. When they were asked for is still known.
 pub fn Cache.forget(c: Cache, file: u64, places: Vec<u64>) {
     let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
     c.state.with(|mut k: Kept| { for p in places { if k.places.lookup(Key { file: file, at: p }) is .Some(i) { drop_page(mut k, i, mut out) } } })
     let_go(move out)
 }
 
-/// Keeps a page, if pages that were asked for less often make room for it.
+/// Keeps a page, if pages that were not asked for in as long make room for it.
 pub fn Cache.keep(c: Cache, file: u64, at: u64, bytes: [u8]) {
     // Room comes first, so that a page that isn't let in is never copied.
     if !c.admit(file, at, bytes.len()) { return }
@@ -246,8 +256,9 @@ pub fn Cache.admit(c: Cache, file: u64, at: u64, n: u64) -> bool {
         // Under the lock, so that a limit that was lowered and trimmed to isn't passed again.
         let cap: u64 = c.cap.load(.Acquire)
         if n == 0 || n > cap / std.num.max(c.parts.load(.Relaxed), 1) || k.places.lookup(key) is .Some(_) { return false }
-        let asked: u64 = counted(k, key)
-        let ok: bool = make_room(mut k, cap - n, asked, 32, mut out)
+        let by: (u64, u64) = if last_asked(k, key) is .Some(_) { (k.gaps[mixed(key) % SLOTS], k.latest[mixed(key) % SLOTS]) } else { (ONCE, ONCE) }
+        // A search takes a small part of the time that decompressing the page did.
+        let ok: bool = make_room(mut k, cap - n, .Some(by), 32 + n / 4096, mut out)
         if ok { k.bytes += n }
         ok
     })
@@ -267,10 +278,11 @@ pub fn Cache.land(c: Cache, file: u64, at: u64, move own: Vec<u8>) {
             return
         }
         let i: u64 = k.free.try_pop() ?? k.pages.len()
-        if i == k.pages.len() { k.pages.push_linear(Page { key: key, bytes: .None, size: 0, asked: 0 }) }
+        if i == k.pages.len() { k.pages.push_linear(Page { key: key, bytes: .None, size: 0, last: 0, gap: 0 }) }
         k.pages[i].key = key
         k.pages[i].size = n
-        k.pages[i].asked = counted(k, key)
+        k.pages[i].last = last_asked(k, key) ?? k.now
+        k.pages[i].gap = if last_asked(k, key) is .Some(_) { k.gaps[mixed(key) % SLOTS] } else { ONCE }
         if std.mem.replace(mut k.pages[i].bytes, .Some(b.share())) is .Some(old) { std.sync.Shared.release<Vec<u8>>(move old) }
         k.places.insert(key, i)
         let _ = c.let_in.fetch_add(1, .AcqRel)
@@ -282,16 +294,17 @@ priv fn let_go(move xs: Vec<std.sync.Shared<Vec<u8>>>) {
     xs.drain_with(|move b: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move b) })
 }
 
-/// Drops pages asked for less than `asked` times until at most `most` bytes are left. Looks at no more
-/// than `tries` pages. Returns whether that was enough.
-priv fn make_room(mut k: Kept, most: u64, asked: u64, tries: u64, mut out: Vec<std.sync.Shared<Vec<u8>>>) -> bool {
+/// Drops pages until at most `most` bytes are left, only those that are [[outdone]] by one with the gaps `by`, the average
+/// and the latest. Looks at no more than `tries` pages. Returns whether that was enough.
+priv fn make_room(mut k: Kept, most: u64, by: Option<(u64, u64)>, tries: u64, mut out: Vec<std.sync.Shared<Vec<u8>>>) -> bool {
     let looked: u64 = 0
     while k.bytes > most {
         if looked >= tries || looked >= 2 * k.pages.len() { return false }
         looked += 1
         k.hand = if k.hand + 1 < k.pages.len() { k.hand + 1 } else { 0 }
         let i: u64 = k.hand
-        if k.pages[i].size == 0 || k.pages[i].asked >= asked { continue }
+        if k.pages[i].size == 0 { continue }
+        if by is .Some((gap, latest)) && !outdone(k.now - k.pages[i].last, k.pages[i].gap, gap, latest) { continue }
         drop_page(mut k, i, mut out)
     }
     true
@@ -301,8 +314,8 @@ priv fn drop_page(mut k: Kept, i: u64, mut out: Vec<std.sync.Shared<Vec<u8>>>) {
     k.bytes -= k.pages[i].size
     k.pages[i].size = 0
     let key: Key = k.pages[i].key
-    let n: u64 = k.pages[i].asked
-    set_count(mut k, key, n)
+    let (last, gap): (u64, u64) = (k.pages[i].last, k.pages[i].gap)
+    note_asked(mut k, key, last, gap)
     let _ = k.places.remove(key)
     k.free.push(i)
     if std.mem.replace(mut k.pages[i].bytes, .None) is .Some(b) { out.push_linear(move b) }
@@ -315,20 +328,41 @@ priv fn mixed(key: Key) -> u64 {
     x ^ (x >> 32)
 }
 
-/// How often `key` was asked for, as far as is known.
-priv fn counted(k: Kept, key: Key) -> u64 {
+/// A slot's value for the key of hash `h` and a time.
+priv fn tagged(h: u64, at: u64) -> u64 { h >> (64 - TAG_BITS) << (64 - TAG_BITS) | at / TICK }
+
+/// When `key`, whose page isn't here, was last asked for, as far as is known.
+priv fn last_asked(k: Kept, key: Key) -> Option<u64> {
     let h: u64 = mixed(key)
-    let e: u64 = k.counts[h % SLOTS]
-    if e / (MOST + 1) == h / (MOST + 1) { e % (MOST + 1) } else { 0 }
+    let e: u64 = k.times[h % SLOTS]
+    if e == 0 || e >> (64 - TAG_BITS) != h >> (64 - TAG_BITS) { return .None }
+    .Some((e & ((1u64 << (64 - TAG_BITS)) - 1)) * TICK)
 }
 
-priv fn set_count(mut k: Kept, key: Key, n: u64) {
+/// Notes when `key`, whose page isn't here, was last asked for.
+priv fn note_asked(mut k: Kept, key: Key, at: u64, gap: u64) {
     let h: u64 = mixed(key)
-    k.counts[h % SLOTS] = h / (MOST + 1) * (MOST + 1) + n
+    k.times[h % SLOTS] = tagged(h, at)
+    k.gaps[h % SLOTS] = gap
 }
 
-priv fn age(mut k: Kept) {
-    k.asked = 0
-    for i in 0..k.pages.len() { k.pages[i].asked = k.pages[i].asked / 2 }
-    for i in 0..SLOTS { k.counts[i] = k.counts[i] / (MOST + 1) * (MOST + 1) + k.counts[i] % (MOST + 1) / 2 }
+/// The gap of a page that was asked for once.
+priv const ONCE: u64 = std.u64.MAX
+
+/// The average of gaps `had` with one more. Of the last one alone, popular pages of queries that go round lose to others by chance. One long
+/// gap counts as three times the average at most, so that a pause isn't remembered for long.
+priv fn mean_gap(had: u64, next: u64) -> u64 { if had == ONCE { next } else { had - had / 4 + std.num.min(next, std.u64.saturating_mul(had, 3)) / 4 } }
+
+priv fn touch(mut k: Kept, i: u64) {
+    k.pages[i].gap = mean_gap(k.pages[i].gap, k.now - k.pages[i].last)
+    k.pages[i].last = k.now
+}
+
+/// Whether a page that nobody has asked for in `idle` bytes, and before every `had` bytes, should make room for one that is asked for every
+/// `gap` bytes, and was after `latest` bytes this time. Workers take the pages of a scan in another order each time, so a gap that is a little
+/// longer says nothing. One short gap can be chance too: it is enough only against a page that is twice overdue.
+priv fn outdone(idle: u64, had: u64, gap: u64, latest: u64) -> bool {
+    if gap == ONCE { return false }
+    let more: u64 = std.u64.saturating_add(gap, gap / 4)
+    idle / 2 > gap || idle > more && had > more || idle > std.u64.saturating_add(latest, latest / 4) && (had == ONCE || idle / 2 > had)
 }

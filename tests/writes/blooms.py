@@ -41,7 +41,8 @@ for k in range(FILES):
     con.execute(f"CREATE OR REPLACE TABLE T AS FROM '{src}'")
     for f in files_of(out):
         groups=con.execute(f"SELECT count(DISTINCT row_group_id) FROM parquet_metadata('{f}')").fetchone()[0]
-        step=con.execute(f"SELECT max(row_group_num_rows) FROM parquet_metadata('{f}')").fetchone()[0]
+        # Groups of the same file differ in length, as several workers cut them.
+        con.execute(f"CREATE OR REPLACE TEMP TABLE of_group AS SELECT row_group_id grp, sum(n) OVER (ORDER BY row_group_id) - n AS from_row, sum(n) OVER (ORDER BY row_group_id) AS to_row FROM (SELECT DISTINCT row_group_id, row_group_num_rows n FROM parquet_metadata('{f}'))")
         have={c:(n,size) for c,n,size in con.execute(f"SELECT path_in_schema, count(bloom_filter_offset), sum(bloom_filter_length) FROM parquet_metadata('{f}') GROUP BY 1").fetchall()}; made+=sum(n for n,_ in have.values())
         if table and any(have[c][0]!=groups for c in TYPES if con.execute(f'SELECT count({c}) FROM T').fetchone()[0]): sys.exit(f'filters are missing in {f}: {have} of {groups} (seed {SEED})')
         for c,(t,e) in TYPES.items():
@@ -49,12 +50,12 @@ for k in range(FILES):
             there=con.execute(f"SELECT DISTINCT {c}::VARCHAR FROM '{f}' WHERE {c} IS NOT NULL USING SAMPLE 40 ROWS").fetchall()
             for (v,) in there:
                 lit=f"'{v}'::{t}"; left=con.execute(f"SELECT count(*) FROM parquet_bloom_probe('{f}', '{c}', {lit}) WHERE NOT bloom_filter_excludes").fetchone()[0]
-                real=con.execute(f"SELECT count(DISTINCT file_row_number // {step}) FROM read_parquet('{f}', file_row_number=true) WHERE {c} = {lit}").fetchone()[0]
+                real=con.execute(f"SELECT count(DISTINCT grp) FROM read_parquet('{f}', file_row_number=true), of_group WHERE file_row_number >= from_row AND file_row_number < to_row AND {c} = {lit}").fetchone()[0]
                 if left<real: sys.exit(f'{c} = {v} is in {real} row groups of {f}, but {left} filters let it through (seed {SEED})')
             data=open(f,'rb').read()
             for g,at,size in con.execute(f"SELECT row_group_id, bloom_filter_offset, bloom_filter_length FROM parquet_metadata('{f}') WHERE path_in_schema = '{c}' AND bloom_filter_offset IS NOT NULL").fetchall():
                 bits=data[at+size-(size-15)//32*32:at+size]
-                for (v,) in con.execute(f"SELECT DISTINCT {c} FROM (FROM read_parquet('{f}', file_row_number=true) WHERE file_row_number // {step} = {g}) WHERE {c} IS NOT NULL LIMIT 2000").fetchall():
+                for (v,) in con.execute(f"SELECT DISTINCT {c} FROM (FROM read_parquet('{f}', file_row_number=true) WHERE file_row_number >= (SELECT from_row FROM of_group WHERE grp = {g}) AND file_row_number < (SELECT to_row FROM of_group WHERE grp = {g})) WHERE {c} IS NOT NULL LIMIT 2000").fetchall():
                     if not lets_through(bits,xxhash.xxh64_intdigest(plain(c,v))): sys.exit(f'{c} = {v} is missing from the filter of row group {g} of {f} (seed {SEED})')
                 asked[c]+=2000*share; passed[c]+=sum(lets_through(bits,rnd.getrandbits(64)) for _ in range(2000))
     name=f't{k}' if table else f"'{out}'"

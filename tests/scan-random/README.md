@@ -26,6 +26,7 @@ makes a run repeatable. A script ends with an error when an answer differs.
 - `no_nulls.py BIN SEED N`: filters that ask about nulls, over columns that have none, some, or none in some files.
 - `proven_texts.py BIN SEED N`: filters on text at and around the bounds of files, which prove some of them for every row.
 - `plainly.py BIN SEED N`: filters said in a roundabout way (`CASE`, `abs`, `greatest`, rounding, casts to text, lists of days, rows of columns), and that they open only the files they need.
+- `dictionaries.py BIN SEED N`: filters on 15 types of numbers, dates and times in dictionaries, which may lack every value asked for, in long runs or not, in one large row group or many.
 - `weak.py BIN SEED N`: filters that pass most rows beside the keys of a join, with columns read at once, after the filters and as the engine likes. Reads through
   the simulated store, as `eqbyt.py` does.
 - `nest.py BIN N`: fields of structs, with nulls at each level.

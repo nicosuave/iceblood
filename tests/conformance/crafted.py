@@ -195,7 +195,7 @@ def rows_or_refused(name, what, table, filters, cols='*', must=None):
 def claims():
     """Counts, sizes, formats and offsets that aren't true of the files."""
     at = ['true', 'k < 20', "s = 's150'", 's is null']; D.execute("create or replace table t as select i::int k, case when i % 10 <> 0 then 's' || i end s from range(200) r(i) where i % 7 <> 3")
-    def table(n): make(n, 'create table t (k int, s varchar)', "insert into t select i, case when i % 10 <> 0 then 's' || i end from range(200) r(i)", 'delete from t where k % 7 = 3')
+    def table(n, v=2): make(n, f"create table t (k int, s varchar) with ('format-version' = '{v}')", "insert into t select i, case when i % 10 <> 0 then 's' || i end from range(200) r(i)", 'delete from t where k % 7 = 3')
     for what, change, must in (('fewer rows', lambda f: f.update(record_count=100), None), ('more rows', lambda f: f.update(record_count=1000), None), ('no rows', lambda f: f.update(record_count=0), None),
                                ('a size too small', lambda f: f.update(file_size_in_bytes=f['file_size_in_bytes'] - 9), None), ('a size too large', lambda f: f.update(file_size_in_bytes=f['file_size_in_bytes'] + 9), None),
                                ('no size', lambda f: f.update(file_size_in_bytes=0), None), ('a size below zero', lambda f: f.update(file_size_in_bytes=-1), None), ('a size of 2^62', lambda f: f.update(file_size_in_bytes=1 << 62), None),
@@ -204,6 +204,13 @@ def claims():
         for content in (0, 1):
             n = f"claim {what} {content}".replace(' ', '_'); table(n); manifests(n, lambda x: x['data_file']['content'] == content and change(x['data_file']))
             rows_or_refused(n, f"{what} claimed for {('data', 'deletes')[content]}", 't', at, 'k, s', must)
+    # Where a deletion vector is in its file, and what a manifest list counts.
+    for field in ('content_offset', 'content_size_in_bytes'):
+        for far in (1 << 27, 1 << 40, 1 << 62):
+            n = f'vector_{field}_{far}'; table(n, 3); manifests(n, lambda x: x['data_file']['content'] == 1 and x['data_file'].update({field: far})); rows_or_refused(n, f'{field} {far} claimed for a vector', 't', at, 'k, s', 'refused')
+    n = 'counted'; table(n)
+    for p in glob.glob(f'{W}/{n}/t/metadata/snap-*.avro'): avro(p, lambda x: x.update({c: (1 << 31) - 1 if 'files' in c else 1 << 62 for c in x if c.endswith('_count')}))
+    rows_or_refused(n, 'counts of a manifest list', 't', at, 'k, s', 'rows'); make(n, 'delete from t where k = 5'); D.execute('delete from t where k = 5'); rows_or_refused(n, 'counts of a manifest list, after a delete', 't', at, 'k, s', 'rows')
 
 
 def summaries():

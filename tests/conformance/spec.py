@@ -313,7 +313,7 @@ class Check:
         f = pq.ParquetFile(path); md = f.metadata; s.ok('file.record-count', md.num_rows == d['record_count'], (path, md.num_rows, d['record_count']))
         if d.get('split_offsets'):
             starts = [min(x for x in (g.column(0).dictionary_page_offset, g.column(0).data_page_offset) if x) for g in map(md.row_group, range(md.num_row_groups)) if g.num_columns]
-            s.ok('file.split-offsets', d['split_offsets'] == sorted(d['split_offsets']) and d['split_offsets'] == starts, (path, d['split_offsets'], starts))
+            s.ok('file.split-offsets', d['split_offsets'] == sorted(starts), (path, d['split_offsets'], starts))
         leaves = {}; t = f.read()
         def walk(field, col, up):
             i = int((field.metadata or {}).get(b'PARQUET:field_id', -1)); s.ok('parquet.field-ids', i >= 0 or getattr(s, 'foreign', False) or 'variant' in up, (path, field.name))

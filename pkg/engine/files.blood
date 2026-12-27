@@ -397,7 +397,7 @@ priv fn open_set(path: Vec<str>, patterns: Vec<str>, o: FileOptions, asked: Rows
     let all_here: bool = files.len() <= scan.EAGER_FILES && files.all(|f: scan.PlainFile| -> bool { f.end.len() > 0 || objstore.is_local(f.name) })
     let heads: Vec<scan.PlainFile> = []
     for f in files { if heads.len() == 0 || o.by_name || all_here { heads.push(scan.PlainFile { name: f.name.clone(), url: f.url.clone(), size: f.size, end: f.end.clone() }) } }
-    let metas: scan.OpenFooters = scan.open_footers(heads, pool, mentioned) catch { e => fail file_error(e) }
+    let metas: scan.OpenFooters = open_heads(files, mut heads, o, asked.bytes, mentioned, pool) catch { e => fail file_error(e) }
     defer metas.free()
     let s = FileSchema { fields: [], next: tabular.PLAIN_ID, own: [], shapes: [] }
     for i in 0..heads.len() {
@@ -414,8 +414,8 @@ priv fn open_set(path: Vec<str>, patterns: Vec<str>, o: FileOptions, asked: Rows
     let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..more.len()]
     let entries: Vec<tabular.Entry> = []
     for i in 0..files.len() { entries.push(files[i].entry([c.values[i].clone() for c in more])) }
-    // Without `union_by_name` the first file says what the columns are. Where the footers of all are here anyway, values of other types
-    // are cast to those, as in DuckDB. Otherwise the scan finds the difference and fails.
+    // Without `union_by_name` the first file that has more than nulls for a column says what it is. Where the footers
+    // of all are here anyway, values of other types are cast to those, as in DuckDB. Otherwise the scan finds the difference and fails.
     let groups: Vec<(str, Vec<u64>)> = if heads.len() == files.len() { s.groups() } else { [] }
     let all: Vec<tabular.Field> = with_constants(s.fields, more, made)
     if groups.len() < 2 {
@@ -448,6 +448,36 @@ priv fn open_set(path: Vec<str>, patterns: Vec<str>, o: FileOptions, asked: Rows
         path: path.clone(), table: scan.plain_table(place, [], [], [], false), instead: [sql.Query { with: [], body: move whole, order: [], limit: [], offset: [] }],
         hidden: [f.name.clone() for f in all if f.hidden],
     })
+}
+
+/// The footers of `heads`. Where a column that the query may read has only nulls in the first of `files`, a later one says its type, so all of
+/// them become `heads`.
+priv fn open_heads(files: Vec<scan.PlainFile>, mut heads: Vec<scan.PlainFile>, o: FileOptions, bytes: bool, mentioned: Option<Vec<str>>, pool: objstore.Pool) -> scan.OpenFooters
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError }
+{
+    let metas: scan.OpenFooters = scan.open_footers(heads, pool, mentioned)?
+    if heads.len() == files.len() || !metas.with<bool>(0, |m: parquet.FileMetaData| -> bool { lacks_types(scan.plain_fields(m, tabular.PLAIN_ID, scan.BytesAs { text: o.text, geo: !bytes }), mentioned) }) { return move metas }
+    metas.free()
+    for f in files[heads.len()..] { heads.push(scan.PlainFile { name: f.name.clone(), url: f.url.clone(), size: f.size, end: f.end.clone() }) }
+    scan.open_footers(heads, pool, mentioned)?
+}
+
+/// Whether `mentioned` may take in one of `fields` that has the type of nulls, or a part with it. A name that the file hasn't got can be that of
+/// a table or of a renamed column, and `*` stands for all of them: see [[Names.columns]].
+priv fn lacks_types(fields: Vec<tabular.Field>, mentioned: Option<Vec<str>>) -> bool {
+    if !fields.any(is_blank) { return false }
+    let .Some(names) = mentioned else { return true }
+    let own: Map<str, bool> = Map.new()
+    for f in fields {
+        let name: str = std.text.lower(f.name)
+        let parts: Vec<str> = std.text.split(name, ".")
+        parts.push(move name)
+        for n in parts {
+            let was: bool = own.lookup(n) == .Some(true)
+            own.insert(n.clone(), was || is_blank(f))
+        }
+    }
+    names.any(|n: str| -> bool { own.lookup(n) != .Some(false) })
 }
 
 priv fn file_names(files: Vec<scan.PlainFile>) -> Vec<tabular.Datum> { [.Text(std.bytes.of_str(f.name)) for f in files] }
@@ -627,15 +657,34 @@ priv fn can_cast(a: tabular.Type, b: tabular.Type) -> bool {
     (try cast(exec.Ex.col(0, from), to)) is .Ok(_)
 }
 
-/// Notes the columns of one more file whose values have to be cast to the types of the first one's.
+/// Notes the columns of one more file whose values have to be cast to the types of those before. What had only nulls so far gets its type
+/// from this one: DuckDB takes that of the first file and refuses the others, but nothing would be left of their values.
 priv fn FileSchema.follow(mut s: FileSchema, m: parquet.FileMetaData, o: FileOptions, bytes: bool) {
     let own: Vec<Option<FileColumn>> = [.None for _ in s.fields]
+    // Whether the ids of this file's fields are used from now on.
+    let fresh: bool = false
     for f in scan.plain_fields(m, s.next, scan.BytesAs { text: o.text, geo: !bytes }) {
-        if f.inside || f.nested.len() > 0 { continue }
+        if f.inside { continue }
         let .Some(i) = top_field(s.fields, f.name) else { continue }
-        let want: view tabular.Field = s.fields[i]
-        if want.nested.len() == 0 && want.typ != .Unknown && !scan.reads_as(f.typ, want.typ) && can_cast(f.typ, want.typ) { own[i] = .Some(FileColumn { typ: f.typ }) }
+        let had: tabular.Field = s.fields[i].clone()
+        if had.nested.len() == 0 && had.typ == .Unknown {
+            if f.nested.len() == 0 {
+                s.fields[i].typ = f.typ
+                s.fields[i].label = f.label.clone()
+            } else {
+                fresh = true
+                s.reshape(i, f.nested, mut own, f)
+            }
+        } else if had.nested.len() > 0 && f.nested.len() > 0 && had.nested.any(is_nulls) {
+            let parts: Vec<tabular.Part> = []
+            fill_parts(had.nested, 0, f.nested, 0, mut parts)
+            if parts != had.nested {
+                fresh = true
+                s.reshape(i, parts, mut own, had)
+            }
+        } else if had.nested.len() == 0 && f.nested.len() == 0 && !scan.reads_as(f.typ, had.typ) && can_cast(f.typ, had.typ) { own[i] = .Some(FileColumn { typ: f.typ }) }
     }
+    if fresh { s.next -= m.schema.len().to_i32() }
     s.own.push(move own)
 }
 
@@ -682,9 +731,16 @@ priv fn FileSchema.join(mut s: FileSchema, i: u64, f: tabular.Field, mut own: Ve
     let parts: Vec<tabular.Part> = []
     if bare { parts = f.nested.clone() } else if !join_parts(s.fields[i].nested, 0, f.nested, 0, mut parts) { return false }
     if parts == s.fields[i].nested { return true }
+    s.reshape(i, parts, mut own, if bare { f.clone() } else { s.fields[i].clone() })
+    true
+}
+
+/// Makes column `i` one of the nested type `parts`, called what `like` is. `own` is what the file being looked at has.
+priv fn FileSchema.reshape(mut s: FileSchema, i: u64, parts: Vec<tabular.Part>, mut own: Vec<Option<FileColumn>>, like: tabular.Field) {
+    let bare: bool = s.fields[i].nested.len() == 0
     let end: u64 = i + 1
     while end < s.fields.len() && s.fields[end].inside { end += 1 }
-    let whole: tabular.Field = tabular.Field { nested: parts.clone(), typ: if bare { f.typ } else { s.fields[i].typ }, label: if bare { f.label.clone() } else { s.fields[i].label.clone() }, ..s.fields[i].clone() }
+    let whole: tabular.Field = tabular.Field { nested: parts.clone(), typ: like.typ, label: like.label.clone(), ..s.fields[i].clone() }
     let fields: Vec<tabular.Field> = [g.clone() for g in s.fields[0..i]]
     let mine: Vec<Option<FileColumn>> = own[0..i].to_vec()
     // The files before have no more to say about the fields inside than about the column.
@@ -703,7 +759,27 @@ priv fn FileSchema.join(mut s: FileSchema, i: u64, f: tabular.Field, mut own: Ve
     for g in s.fields[end..s.fields.len()] { fields.push(g.clone()) }
     s.fields = move fields
     own = move mine
-    true
+}
+
+/// Adds part `i` of `a` to `out`, with part `j` of `b` where it is nothing but nulls. The fields of structs go by their names.
+priv fn fill_parts(a: Vec<tabular.Part>, i: u64, b: Vec<tabular.Part>, j: u64, mut out: Vec<tabular.Part>) {
+    let at: u64 = out.len()
+    if is_nulls(a[i]) {
+        for p in b[j..j + b[j].size] { out.push(p.clone()) }
+        out[at].name = a[i].name.clone()
+        return
+    }
+    if a[i].form != b[j].form || a[i].form == .Value {
+        for p in a[i..i + a[i].size] { out.push(p.clone()) }
+        return
+    }
+    out.push(a[i].clone())
+    let (xs, ys) = (tabular.parts_of(a, i), tabular.parts_of(b, j))
+    for k in 0..xs.len() {
+        let other: Option<u64> = if a[i].form == .Struct { field_among(b, ys, a[xs[k]].name) } else if k < ys.len() { .Some(ys[k]) } else { .None }
+        if other is .Some(y) { fill_parts(a, xs[k], b, y, mut out) } else { for p in a[xs[k]..xs[k] + a[xs[k]].size] { out.push(p.clone()) } }
+    }
+    out[at].size = out.len() - at
 }
 
 /// Adds the fields inside the struct that part `i` of `parts` is, which is called `name`.
@@ -718,6 +794,9 @@ priv fn add_inside(parts: Vec<tabular.Part>, i: u64, name: str, mut out: Vec<tab
         add_inside(parts, k, own, mut out)
     }
 }
+
+/// Whether nothing says what values of `f`, or of a part of it, could be.
+priv fn is_blank(f: tabular.Field) -> bool { f.typ == .Unknown || f.nested.any(is_nulls) }
 
 priv fn is_nulls(p: tabular.Part) -> bool { p.form == .Value && p.typ == .Unknown }
 
