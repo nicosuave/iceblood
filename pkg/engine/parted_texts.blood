@@ -1,0 +1,263 @@
+/// Texts that numbers can be read back from, as the surrogate keys of dbt models are: `a || '-' || b` for integers `a` and `b` is one text for
+/// each pair. So `GROUP BY a || '-' || b` is a grouping by `a` and `b` whose texts are made for each group, `count(DISTINCT a || '-' || b)`
+/// counts different pairs, and `x.a || '-' || x.b = y.a || '-' || y.b` is `x.a = y.a AND x.b = y.b`, which filters scans and has numbers as
+/// join keys. DuckDB makes, hashes and compares the texts.
+///
+/// Other expressions of few values are grouped twice, see made_texts.blood. Here once is enough, whatever the number of groups.
+namespace engine
+
+/// What a text is put together from, in order.
+@derive(Eq)
+priv enum TextPiece {
+    Said(str)
+    /// The text of an integer or a date.
+    Number(exec.Ex)
+    /// A text as it is.
+    Whole(exec.Ex)
+}
+
+/// A key made from more numbers and texts is hashed in one piece.
+priv const MOST_PIECES: u64 = 8
+
+/// Adds the pieces of `e` to `out`. False if it has others.
+priv fn pieces_of(e: exec.Ex, mut out: Vec<TextPiece>) -> bool {
+    if e.typ != .Text { return false }
+    match e.op {
+        .Concat => return e.args.len() == 2 && pieces_of(e.args[0], mut out) && pieces_of(e.args[1], mut out),
+        .Const => {
+            if out.len() > 0 && out[out.len() - 1] is .Said(s) { out[out.len() - 1] = .Said("$s${e.s}") } else if e.s.len() > 0 { out.push(.Said(e.s.clone())) }
+            return true
+        }
+        .Cast => if e.args.len() == 1 && e.args[0].typ is .Int | .Date && e.args[0].column_list().len() > 0 && !e.args[0].draws() && !can_fail(e.args[0]) {
+            out.push(.Number(e.args[0].clone()))
+            return true
+        },
+        .Col => {
+            out.push(.Whole(e.clone()))
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// The pieces of `e`, if at least one is a number and different values of them make different texts. A number before the only text ends where
+/// what comes after it begins, and one behind that text begins where what comes before it ends.
+priv fn readable_text(e: exec.Ex) -> Option<Vec<TextPiece>> {
+    if e.typ != .Text || !(e.op is .Concat | .Cast) { return .None }
+    let out: Vec<TextPiece> = []
+    if !pieces_of(e, mut out) || out.len() > MOST_PIECES * 2 { return .None }
+    let numbers: u64 = 0
+    let past: bool = false
+    for i in 0..out.len() {
+        match out[i] {
+            .Said(_) => {}
+            .Whole(_) => {
+                if past { return .None }
+                past = true
+            }
+            .Number(_) => {
+                numbers += 1
+                if past {
+                    let .Said(s) = out[i - 1] else { return .None }
+                    let c: u8 = std.bytes.of_str(s)[s.len() - 1]
+                    if (c >= '0' && c <= '9') || c == '-' { return .None }
+                } else if i + 1 < out.len() {
+                    let .Said(s) = out[i + 1] else { return .None }
+                    // A date may end in ` (BC)`.
+                    let c: u8 = std.bytes.of_str(s)[0]
+                    if (c >= '0' && c <= '9') || c == ' ' { return .None }
+                }
+            }
+        }
+    }
+    if numbers == 0 { .None } else { .Some(move out) }
+}
+
+/// What the pieces `all` hold, each once.
+priv fn held_in(all: Vec<TextPiece>) -> Vec<exec.Ex> {
+    let out: Vec<exec.Ex> = []
+    for p in all { if p is .Number(x) | .Whole(x) { if !out.contains(x) { out.push(x.clone()) } } }
+    out
+}
+
+/// `sources`, or nulls where one of them is null or `filter` doesn't hold: a text made from a null is null, whatever the others are.
+priv fn all_or_none(sources: Vec<exec.Ex>, filter: Vec<exec.Ex>) -> Vec<exec.Ex> {
+    let out: Vec<exec.Ex> = []
+    for i in 0..sources.len() {
+        let gone: Vec<exec.Ex> = [is_null(sources[k]) for k in 0..sources.len() if k != i]
+        let x: exec.Ex = sources[i].clone()
+        if gone.len() > 0 { x = exec.Ex { op: .Case, typ: x.typ, args: [if gone.len() == 1 { gone[0].clone() } else { exec.Ex { op: .Or, typ: .Bool, args: move gone } }, exec.Ex.null(x.typ), x.clone()] } }
+        if filter.len() > 0 { x = exec.Ex { op: .Case, typ: x.typ, args: [exec.Ex.all(filter.clone()), x.clone(), exec.Ex.null(x.typ)] } }
+        out.push(move x)
+    }
+    out
+}
+
+/// `a = b` for two such texts as the equalities of what they hold, where these are at the same places between the same words, or for one
+/// and a constant. Where it is null this is null or false.
+priv fn equal_pieces(a: exec.Ex, b: exec.Ex) -> Option<exec.Ex> {
+    if b.op == .Const { return pieces_told(readable_text(a)?, b.s) }
+    if a.op == .Const { return pieces_told(readable_text(b)?, a.s) }
+    let (x, y): (Vec<TextPiece>, Vec<TextPiece>) = (readable_text(a)?, readable_text(b)?)
+    if x.len() != y.len() { return .None }
+    let all: Vec<exec.Ex> = []
+    for i in 0..x.len() {
+        match (x[i], y[i]) {
+            (.Said(s), .Said(t)) => if s != t { return .None },
+            (.Number(s), .Number(t)) => {
+                if s.typ != t.typ { return .None }
+                all.push(exec.Ex.eq(s.clone(), t.clone()))
+            }
+            (.Whole(s), .Whole(t)) => all.push(exec.Ex.eq(s.clone(), t.clone())),
+            _ => return .None,
+        }
+    }
+    .Some(exec.Ex.all(all))
+}
+
+/// What makes the text of `all` be `said`, if they are integers and words.
+priv fn pieces_told(all: Vec<TextPiece>, said: str) -> Option<exec.Ex> {
+    let b: [u8] = std.bytes.of_str(said)
+    let from: u64 = 0
+    let out: Vec<exec.Ex> = []
+    for p in all {
+        match p {
+            .Whole(_) => return .None,
+            .Said(s) => {
+                let w: [u8] = std.bytes.of_str(s)
+                if from + w.len() > b.len() || b[from..from + w.len()] != w { return .Some(exec.Ex.truth(false)) }
+                from += w.len()
+            }
+            .Number(x) => {
+                if x.typ != .Int { return .None }
+                let to: u64 = if from < b.len() && b[from] == '-' { from + 1 } else { from }
+                while to < b.len() && b[to] >= '0' && b[to] <= '9' { to += 1 }
+                let text: str = std.text.from_utf8_lossy(b[from..to])
+                let v: i64 = (try std.text.parse_i64(text)).ok() ?? { return .Some(exec.Ex.truth(false)) }
+                // As it would have been written: not `07` or `-0`.
+                if "$v" != text { return .Some(exec.Ex.truth(false)) }
+                out.push(exec.Ex.eq(x.clone(), exec.Ex.int(v)))
+                from = to
+            }
+        }
+    }
+    .Some(if from == b.len() { exec.Ex.all(out) } else { exec.Ex.truth(false) })
+}
+
+/// Whether `agg` may group by such texts or count different ones.
+priv fn has_parted_text(agg: AggInfo) -> bool {
+    agg.keys.any(|k: (u64, exec.Ex)| -> bool { readable_text(k.1) is .Some(_) }) || agg.aggs.any(|a: exec.Agg| -> bool { a.distinct && a.kind == .Count && a.arg.len() == 1 && readable_text(a.arg[0]) is .Some(_) })
+}
+
+/// `p` with groupings by the pieces of such texts.
+priv fn by_readable(p: Plan, mut columns: Vec<ColumnInfo>) -> Plan {
+    let below: Vec<Plan> = p.inputs()
+    if below.len() == 0 { return p.clone() }
+    let out: Plan = p.over([by_readable(i, mut columns) for i in below])
+    if out is .Window { input, calls } { return partitions_in_pieces(input, calls, mut columns) ?? { return out.clone() } }
+    let .Aggregate { input, agg } = out else { return out }
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 { return out }
+    let (rows, asked): (Plan, AggInfo) = texts_inlined(input, agg)
+    let q: Plan = Plan.Aggregate { input: rows.clone(), agg: asked.clone() }
+    let some: bool = false
+    if different_pieces(rows, asked, mut columns) is .Some(x) {
+        q = move x
+        some = true
+    }
+    if keys_in_pieces(q, mut columns) is .Some(x) { return move x }
+    if some { q } else { out }
+}
+
+/// `agg` over `input` with such texts that a projection makes for it written where they are asked for, and what they are made from passed on.
+priv fn texts_inlined(input: Plan, agg: AggInfo) -> (Plan, AggInfo) {
+    let .Project { input: below, items } = input else { return (input.clone(), agg.clone()) }
+    let (out, passed): (AggInfo, Vec<(u64, exec.Ex)>) = (agg.clone(), items.clone())
+    let wanted: Vec<u64> = [e.v.to_u64() for (_, e) in agg.keys if e.op == .Col && e.typ == .Text]
+    for a in agg.aggs { if a.distinct && a.kind == .Count && a.arg.len() == 1 && a.arg[0].op == .Col && a.arg[0].typ == .Text { wanted.push(a.arg[0].v.to_u64()) } }
+    let some: bool = false
+    for (id, e) in items {
+        if !wanted.contains(id) { continue }
+        let .Some(parts) = readable_text(e) else { continue }
+        some = true
+        for i in 0..out.keys.len() { if out.keys[i].1.op == .Col && out.keys[i].1.v.to_u64() == id { out.keys[i].1 = e.clone() } }
+        for i in 0..out.aggs.len() { if out.aggs[i].distinct && out.aggs[i].arg.len() == 1 && out.aggs[i].arg[0].op == .Col && out.aggs[i].arg[0].v.to_u64() == id { out.aggs[i].arg[0] = e.clone() } }
+        for x in held_in(parts) { pass_columns(x, mut passed) }
+    }
+    if some { (Plan.Project { input: below.clone(), items: move passed }, move out) } else { (input.clone(), agg.clone()) }
+}
+
+/// Adds the columns that `e` reads to `items` as they are.
+priv fn pass_columns(e: exec.Ex, mut items: Vec<(u64, exec.Ex)>) {
+    if e.op == .Col && !items.any(|k: (u64, exec.Ex)| -> bool { k.0 == e.v.to_u64() }) { items.push((e.v.to_u64(), e.clone())) }
+    for a in e.args { pass_columns(a, mut items) }
+}
+
+/// `e`, a text of pieces, with those of `from` in the columns `to`.
+priv fn made_from(e: exec.Ex, from: Vec<exec.Ex>, to: Vec<exec.Ex>) -> exec.Ex {
+    if from.find_index(|x: exec.Ex| -> bool { x == e }) is .Some(i) { return to[i].clone() }
+    let out: exec.Ex = e.clone()
+    for i in 0..out.args.len() { out.args[i] = made_from(e.args[i], from, to) }
+    out
+}
+
+/// The grouping `p` with the pieces of such texts as keys, if it has some.
+priv fn keys_in_pieces(p: Plan, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    let .Aggregate { input, agg } = p else {
+        // Groupings of which this one counts the groups.
+        let .Project { input: q, items } = p else { return .None }
+        let .Aggregate { input: rows, agg: last } = q else { return .None }
+        return .Some(Plan.Project { input: .Aggregate { input: keys_in_pieces(rows, mut columns)?, agg: last.clone() }, items: items.clone() })
+    }
+    let mine = AggInfo { keys: [], aggs: agg.aggs.clone() }
+    let out: Vec<(u64, exec.Ex)> = [(a.id, exec.Ex.col(a.id, columns[a.id].typ)) for a in agg.aggs]
+    let some: bool = false
+    for (id, e) in agg.keys {
+        let .Some(parts) = readable_text(e) else {
+            mine.keys.push((id, e.clone()))
+            out.push((id, exec.Ex.col(id, e.typ)))
+            continue
+        }
+        some = true
+        let from: Vec<exec.Ex> = held_in(parts)
+        let to: Vec<exec.Ex> = []
+        for x in all_or_none(from, []) {
+            to.push(column_added(mut columns, x.typ))
+            mine.keys.push((columns.len() - 1, x.clone()))
+        }
+        out.push((id, made_from(e, from, to)))
+    }
+    if some && mine.keys.len() <= MOST_PIECES { .Some(Plan.Project { input: .Aggregate { input: input.clone(), agg: move mine }, items: move out }) } else { .None }
+}
+
+/// `agg` over `input` as two groupings, if its only distinct aggregates count the same such texts and the others can be taken in two steps.
+priv fn different_pieces(input: Plan, agg: AggInfo, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    let at: u64 = agg.aggs.find_index(|a: exec.Agg| -> bool { a.distinct })?
+    let one: exec.Agg = agg.aggs[at].clone()
+    if one.kind != .Count || one.arg.len() != 1 { return .None }
+    let parts: Vec<TextPiece> = readable_text(one.arg[0])?
+    if !agg.aggs.all(|a: exec.Agg| -> bool { if a.distinct { a.kind == .Count && a.arg == one.arg && a.filter == one.filter } else { in_two_steps(a) } }) { return .None }
+    counted_in_two(input, agg, all_or_none(held_in(parts), one.filter), |made: Vec<exec.Ex>| -> Vec<exec.Ex> { [made[0].clone()] }, mut columns)
+}
+
+/// The windows `calls` over `input` with the pieces of such texts in place of these in `PARTITION BY`.
+priv fn partitions_in_pieces(input: Plan, calls: Vec<exec.WindowCall>, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    let .Project { input: below, items } = input else { return .None }
+    let (given, asked): (Vec<(u64, exec.Ex)>, Vec<exec.WindowCall>) = (items.clone(), calls.clone())
+    for (id, e) in items {
+        if !calls.any(|c: exec.WindowCall| -> bool { c.partition.contains(id) }) { continue }
+        let .Some(parts) = readable_text(e) else { continue }
+        let new: Vec<u64> = []
+        for x in all_or_none(held_in(parts), []) {
+            new.push(added_column(mut columns, x.typ))
+            given.push((columns.len() - 1, x.clone()))
+        }
+        for k in 0..asked.len() {
+            if !asked[k].partition.contains(id) { continue }
+            asked[k].partition = [i for i in asked[k].partition if i != id]
+            asked[k].partition.append_copy(new)
+        }
+    }
+    if given.len() == items.len() || asked.any(|c: exec.WindowCall| -> bool { c.partition.len() > MOST_PIECES }) { return .None }
+    .Some(Plan.Window { input: .Project { input: below.clone(), items: move given }, calls: move asked })
+}

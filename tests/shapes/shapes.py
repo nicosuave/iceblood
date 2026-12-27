@@ -41,9 +41,19 @@ for t, q in TABLES.items():
         os.rename(f'{D}/{t}.part', f'{D}/{t}.parquet')
 
 
+def told(v):
+    """A value within a list or a struct as the shell writes it, not as Python does."""
+    if v is None: return 'NULL'
+    if isinstance(v, dict): return '{' + ', '.join(f'{told(k)}: {told(x)}' for k, x in v.items()) + '}'
+    if isinstance(v, (list, tuple)): return '[' + ', '.join(told(x) for x in v) + ']'
+    return str(v)
+
+
 def plain(v):
+    if isinstance(v, (dict, list)): v = told(v)
     if v is None or v in ('', 'NULL'): return 'NULL'
-    v = str(v).lower().replace("'", '').replace('days, ', 'days ').replace('day, ', 'day ')
+    # A map is {k=v} in the shell and a dict in Python.
+    v = str(v).lower().replace("'", '').replace('=', ': ').replace('days, ', 'days ').replace('day, ', 'day ')
     if v.endswith('+00:00') or v.endswith('+00'): v = v.rsplit('+', 1)[0]
     return re.sub(r'-?\d+(\.\d+)?(e[-+]?\d+)?', lambda m: '%.8g' % float(m[0]), v)
 

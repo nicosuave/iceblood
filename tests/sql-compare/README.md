@@ -212,6 +212,8 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `determined.py BIN SEED N`: GROUP BY, window and ORDER BY keys that are constant, equal to or determined by others, through filters, joins, set operations and windows, over sorted files, in order where the query has one.
 - `fewer_keys.py BIN SEED N`: group keys computed from other keys, constants and repeats, against DuckDB and `--without fewer-keys`, errors included.
 - `made_texts.py BIN SEED N`: `GROUP BY` of texts made from one to five columns, beside other keys, with counts, sums, averages and extremes, below `HAVING`, `LIMIT`, joins and unions, against DuckDB. Says for how many the columns were grouped first.
+- `parted_texts.py BIN SEED N`: texts put together from integers, dates and one text as `GROUP BY`, `PARTITION BY` and join keys, under `count(DISTINCT)` and compared with constants, against DuckDB.
+- `union_types.py BIN`: aggregates, groups and orders over `UNION ALL` of columns whose numeric types differ, against DuckDB. Lists the unions that ran one branch after the other.
 - `called_texts.py BIN SEED N`: results of text functions of one column as group, join and `DISTINCT` keys, over plain and dictionary pages, with NULLs, empty results and results longer than 64 KB, against DuckDB.
 - `many_texts.py BIN`: groupings, distinct counts and joins of 3M rows by over a million texts, with and without little memory, against DuckDB.
 - `made_extremes.py BIN SEED N`: `MIN`, `MAX`, `ARG_MIN` and `ARG_MAX` of texts that functions make, beside counts, lists and groups of the same texts. Run it on a build of tiny.sh too.
