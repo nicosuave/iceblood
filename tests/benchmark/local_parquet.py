@@ -21,7 +21,7 @@ uses eight workers and has no memory setting. Its only table is `t`, bound to fi
 Lakeserve is a server: `lakeserve start` in an empty directory, queried over Spark Connect as in its authors' benchmarks, which needs
 `pyspark[connect]` in this script's interpreter. Its times include the request and the result as an Arrow table. It keeps decompressed pages between
 runs, unless PATH is followed by LAKESERVE_PARQUET__DECOMPRESSED_PAGES__ENABLED=false. It may not reuse results or the hash tables of joins
-(`lakeserve.reuse.enabled = false`), and one query may use all of the memory. Spark SQL takes names in backticks: `spark_text` changes that and
+(`lakeserve.reuse.enabled = false`), nor remember which rows a filter kept in an earlier run (`parquet.condition_cache_size_limit = 0`), and one query may use all of the memory. Spark SQL takes names in backticks: `spark_text` changes that and
 nothing else. A query with other differences needs its own text in DIR/lakeserve.
 
 Pivot is a server too: `pivot server` with the configuration of its authors' ClickBench entry, asked over one connection of psql, whose \\timing
@@ -282,7 +282,8 @@ def lakeserve(path, views, query, env):
             s.bind(("127.0.0.1", 0))
         address, http, postgres = (f"127.0.0.1:{s.getsockname()[1]}" for s in (one, two, three))
     env |= {"LAKESERVE_MEMORY__LIMIT": str(a.memory << 30), "LAKESERVE_MEMORY__FRACTION": "1", "LAKESERVE_MEMORY__QUERY_FRACTION": "1",
-            "LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_EXECUTION__DEFAULT_PARALLELISM": str(a.threads)}
+            "LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__CONDITION_CACHE_SIZE_LIMIT": "0",
+            "LAKESERVE_EXECUTION__DEFAULT_PARALLELISM": str(a.threads)}
     env |= dict(x.split("=", 1) for x in settings)
     start = time.perf_counter()
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile("w+") as log:
