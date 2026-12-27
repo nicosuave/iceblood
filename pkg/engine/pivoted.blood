@@ -3,8 +3,11 @@
 /// plain aggregate in place of all that share an argument, and a second grouping puts each result in its column. A row
 /// then updates one state, not one a constant.
 ///
-/// The extra key numbers the constants and has one value for all others, so that the first grouping has at most a
-/// group more per key than there are constants, however many values the column has.
+/// The extra key is the column where it has few values. Otherwise it numbers the constants and has one value for all others,
+/// so that the first grouping has at most a group more per key than there are constants, however many values the column has.
+///
+/// Where a condition has more to it, as `channel = 'web' AND d = 'Mon'`, the rest of it stays with the first grouping. Often all
+/// aggregates share that rest and are one aggregate there.
 namespace engine
 
 /// Conditional aggregates per plain one below which the second grouping isn't worth it.
@@ -13,15 +16,20 @@ priv const LEAST_PIVOTED: u64 = 4
 /// to stay in the cache: with 100,000 keys and seven constants a pivot takes twice as long as seven sums.
 priv const MOST_CELLS: f64 = 100000.0
 priv const PIVOT_ROWS: f64 = 4.0
-/// Input rows below which the second grouping costs more than the saved updates: TPC-DS Q2 loses 5 ms with 2 million
-/// rows and gains 34 ms with 21 million.
+/// Input rows times the aggregates saved, below which the second grouping costs more than they do. With a number for each constant as the key
+/// it takes more: TPC-DS Q2 with 2 million rows and 7 sums loses 5 ms then.
 priv const LEAST_PIVOT_ROWS: f64 = 4000000.0
+priv const LEAST_NUMBERED_ROWS: f64 = 24000000.0
+/// Values that the column may have to be the key itself.
+priv const MOST_PIVOT_VALUES: f64 = 1024.0
 
-/// An aggregate as `kind(x)`, of the rows where `on` equals `value`, or of all. The others count as `other`.
+/// An aggregate as `kind(x)` of the rows that meet all `conditions`. The others count as `other`.
 priv struct Conditional {
     priv x: Vec<exec.Ex>,
-    priv on: Option<(exec.Ex, exec.Ex)>,
+    priv conditions: Vec<exec.Ex>,
     priv other: Option<exec.Ex>,
+    /// Whether they were in a FILTER, not a CASE.
+    priv filtered: bool,
 }
 
 /// The column and the constant that `e` compares.
@@ -34,75 +42,129 @@ priv fn equals_constant(e: exec.Ex) -> Option<(exec.Ex, exec.Ex)> {
     .None
 }
 
+/// Adds what `e` asks for to `out`, each condition on its own.
+priv fn conditions_in(e: exec.Ex, mut out: Vec<exec.Ex>) {
+    if e.op != .And { out.push(e.clone()); return }
+    for a in e.args { conditions_in(a, mut out) }
+}
+
 /// `a` taken apart, if its result can be computed from those of its rows in parts.
 priv fn conditional(a: exec.Agg) -> Option<Conditional> {
     if a.distinct || a.keep is .Some(_) || a.rival is .Some(_) || a.among is .Some(_) || a.second is .Some(_) || a.rest.len() > 0 || a.arg.len() > 1 { return .None }
     if !(a.kind is .Count | .Sum | .Min | .Max) { return .None }
-    // Doubles would be added in another order.
-    for e in a.arg { if e.typ == .Double || can_fail(e) || has_any_param(e) || e.op == .Case && e.args.len() > 3 { return .None } }
-    if a.filter.len() > 0 {
-        if a.filter.len() > 1 { return .None }
-        let on: (exec.Ex, exec.Ex) = equals_constant(a.filter[0])?
-        return .Some(Conditional { x: a.arg.clone(), on: .Some(move on), other: .None })
+    for e in a.arg {
+        // Doubles would be added in another order.
+        if e.typ == .Double && a.kind == .Sum || has_any_param(e) || e.draws() { return .None }
     }
-    if a.arg.len() == 1 && a.arg[0].op == .Case {
+    let out = Conditional { x: a.arg.clone(), conditions: [], other: .None, filtered: a.filter.len() > 0 }
+    if out.filtered {
+        for e in a.filter { conditions_in(e, mut out.conditions) }
+    } else if a.arg.len() == 1 && a.arg[0].op == .Case && a.arg[0].args.len() <= 3 {
         let c: view exec.Ex = a.arg[0]
-        let other: Option<exec.Ex> = .None
         if c.args.len() == 3 && c.args[2].op != .Null {
             // The second grouping adds it once for each other value, where the sum takes it once for each row. Only for 0 is that the same.
-            if a.kind != .Sum || c.args[2].op != .Const || c.args[2].value() != exec.Wide.of(0) { return .None }
-            other = .Some(c.args[2].clone())
+            if c.args[2].op != .Const || a.kind == .Count || a.kind == .Sum && c.args[2].value() != exec.Wide.of(0) { return .None }
+            out.other = .Some(c.args[2].clone())
         }
-        let on: (exec.Ex, exec.Ex) = equals_constant(c.args[0])?
-        return .Some(Conditional { x: [c.args[1].clone()], on: .Some(move on), other: move other })
+        if c.args[1].typ != c.typ { return .None }
+        conditions_in(c.args[0], mut out.conditions)
+        out.x = [c.args[1].clone()]
     }
-    .Some(Conditional { x: a.arg.clone(), on: .None, other: .None })
+    // The first grouping computes these for rows that the condition on the column leaves out.
+    if out.conditions.len() > 0 && (out.x.any(can_fail) || out.conditions.any(can_fail)) { return .None }
+    if out.conditions.any(has_any_param) || out.conditions.any(|e: exec.Ex| -> bool { e.draws() }) { return .None }
+    .Some(move out)
 }
 
-/// `agg` over `input` as a grouping over another one, if most of its aggregates are conditions on one column.
-priv fn pivoted(mut r: Runner, input: Plan, agg: AggInfo) -> Option<(Plan, AggInfo)> {
-    // Without keys there would be no row over no input.
-    if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() < LEAST_PIVOTED { return .None }
-    let all: Vec<Conditional> = []
-    for a in agg.aggs { all.push(conditional(a)?) }
-    let col: Option<exec.Ex> = .None
-    let values: Vec<exec.Ex> = []
-    let many: u64 = 0
+/// The column that these compare with the most constants, and the constants.
+priv fn pivot_of(all: Vec<Conditional>) -> Option<(exec.Ex, Vec<exec.Ex>)> {
+    let found: Vec<(exec.Ex, Vec<exec.Ex>)> = []
     for c in all {
-        let .Some((e, v)) = c.on else { continue }
-        if col is .Some(was) { if was != e { return .None } } else { col = .Some(e.clone()) }
-        if !values.contains(v) { values.push(v.clone()) }
-        many += 1
+        for e in c.conditions {
+            let .Some((col, v)) = equals_constant(e) else { continue }
+            let at: u64 = found.find_index(|f: (exec.Ex, Vec<exec.Ex>)| -> bool { f.0 == col }) ?? found.len()
+            if at == found.len() { found.push((move col, [])) }
+            if !found[at].1.contains(v) { found[at].1.push(move v) }
+        }
     }
-    let .Some(on) = col else { return .None }
-    if agg.keys.any(|k: (u64, exec.Ex)| -> bool { k.1 == on }) { return .None }
+    let best: u64 = 0
+    for i in 1..std.num.max(found.len(), 1) { if found[i].1.len() > found[best].1.len() { best = i } }
+    if found.len() == 0 { .None } else { .Some(found[best].clone()) }
+}
+
+/// The same without the condition that `on` equals a constant, as an aggregate of that kind, and the constant.
+priv fn without_pivot(c: Conditional, kind: exec.AggKind, on: exec.Ex) -> (exec.Agg, Option<exec.Ex>) {
+    let rest: Vec<exec.Ex> = []
+    let value: Option<exec.Ex> = .None
+    for e in c.conditions {
+        if value is .None { if equals_constant(e) is .Some((col, v)) { if col == on { value = .Some(move v); continue } } }
+        rest.push(e.clone())
+    }
+    if rest.len() == 0 { return (exec.Agg { id: 0, kind: kind, arg: c.x.clone() }, move value) }
+    let met: exec.Ex = exec.Ex.all(move rest)
+    if c.filtered { return (exec.Agg { id: 0, kind: kind, arg: c.x.clone(), filter: [move met] }, move value) }
+    let x = exec.Ex { op: .Case, typ: c.x[0].typ, args: [move met, c.x[0].clone()] }
+    if c.other is .Some(o) { x.args.push(o.clone()) }
+    (exec.Agg { id: 0, kind: kind, arg: [move x] }, move value)
+}
+
+/// `agg` over `input` as a grouping over another one, if most of its aggregates are conditions on one column, and what is to be computed
+/// from its results.
+priv fn pivoted(mut r: Runner, input: Plan, agg: AggInfo) -> Option<(Plan, AggInfo, Option<Sums>)> {
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() < LEAST_PIVOTED { return .None }
+    // Averages are divided last, and a count of no rows at all is 0.
+    let asked: Vec<exec.Agg> = []
+    let items: Vec<(u64, exec.Ex)> = []
+    for a in agg.aggs {
+        if means_numbers(a) && a.arg[0].typ != .Double {
+            let .Some(t) = (try aggregate_type(.Sum, a.arg[0].typ)).ok() else { return .None }
+            let (sum, count): (u64, u64) = (new_id(mut r, t), new_id(mut r, .Int))
+            asked.push(exec.Agg { id: sum, kind: .Sum, ..a.clone() })
+            asked.push(exec.Agg { id: count, kind: .Count, ..a.clone() })
+            items.push((a.id, mean_from(exec.Ex.col(sum, t), exec.Ex.col(count, .Int))))
+        } else if a.kind == .Count && agg.keys.len() == 0 {
+            let count: u64 = new_id(mut r, .Int)
+            asked.push(exec.Agg { id: count, ..a.clone() })
+            items.push((a.id, exec.Ex.call2(.Coalesce, .Int, exec.Ex.col(count, .Int), exec.Ex.int(0))))
+        } else { asked.push(a.clone()) }
+    }
+    let all: Vec<Conditional> = []
+    for a in asked { all.push(conditional(a)?) }
+    let .Some((on, values)) = pivot_of(all) else { return .None }
+    if values.len() < LEAST_PIVOTED || agg.keys.any(|k: (u64, exec.Ex)| -> bool { k.1 == on }) { return .None }
     // Each different aggregate once.
     let plain: Vec<exec.Agg> = []
-    let of: Vec<u64> = []
+    let types: Vec<exec.Type> = []
+    let of: Vec<(u64, Option<exec.Ex>)> = []
+    let many: u64 = 0
     for i in 0..all.len() {
-        let kind: exec.AggKind = agg.aggs[i].kind
-        let at: u64 = plain.len()
-        for k in 0..plain.len() { if plain[k].kind == kind && plain[k].arg == all[i].x { at = k } }
-        if at == plain.len() { plain.push(exec.Agg { id: 0, kind: kind, arg: all[i].x.clone() }) }
-        of.push(at)
+        let (a, value): (exec.Agg, Option<exec.Ex>) = without_pivot(all[i], asked[i].kind, on)
+        if value is .Some(_) { many += 1 }
+        let at: u64 = plain.find_index(|p: exec.Agg| -> bool { p.kind == a.kind && p.arg == a.arg && p.filter == a.filter }) ?? plain.len()
+        let t: exec.Type = r.columns[asked[i].id].typ
+        if at == plain.len() { plain.push(move a); types.push(t) }
+        if types[at] != t { return .None }
+        of.push((at, move value))
     }
-    if values.len() < LEAST_PIVOTED || many < plain.len() * LEAST_PIVOTED { return .None }
-    let types: Vec<exec.Type> = [if a.kind == .Count { .Int } else { exec.agg_type(a.kind, a.arg[0].typ) } for a in plain]
-    for i in 0..all.len() {
-        let kind: exec.AggKind = if agg.aggs[i].kind == .Count { .Sum } else { agg.aggs[i].kind }
-        if exec.agg_type(kind, types[of[i]]) != r.columns[agg.aggs[i].id].typ { return .None }
-    }
-    let groups: f64 = quiet_guess(mut r, .Aggregate { input: input.clone(), agg: AggInfo { keys: agg.keys.clone(), aggs: [] } })
+    if many < plain.len() * LEAST_PIVOTED { return .None }
+    let groups: f64 = if agg.keys.len() == 0 { 1.0 } else { quiet_guess(mut r, .Aggregate { input: input.clone(), agg: AggInfo { keys: agg.keys.clone(), aggs: [] } }) }
+    let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (rows, _) = estimate(mut r, input)
+    let held: f64 = held_values(r, input, on.v.to_u64(), rows)
+    r.known = move known
+    let direct: bool = held <= MOST_PIVOT_VALUES && groups * held <= MOST_CELLS && groups * held * PIVOT_ROWS <= rows
     let cells: f64 = groups * (values.len() + 1).to_f64()
-    let rows: f64 = quiet_guess(mut r, input)
-    if cells > MOST_CELLS || rows < LEAST_PIVOT_ROWS || cells * PIVOT_ROWS > rows { return .None }
+    if cells > MOST_CELLS || rows * (all.len() - plain.len()).to_f64() < (if direct { LEAST_PIVOT_ROWS } else { LEAST_NUMBERED_ROWS }) || cells * PIVOT_ROWS > rows { return .None }
 
-    let which = exec.Ex { op: .Case, typ: .Int, args: [] }
-    for i in 0..values.len() {
-        which.args.push(exec.Ex.eq(on.clone(), values[i].clone()))
-        which.args.push(exec.Ex.int(i.to_i64()))
+    let which: exec.Ex = on.clone()
+    if !direct {
+        which = exec.Ex { op: .Case, typ: .Int, args: [] }
+        for i in 0..values.len() {
+            which.args.push(exec.Ex.eq(on.clone(), values[i].clone()))
+            which.args.push(exec.Ex.int(i.to_i64()))
+        }
+        which.args.push(exec.Ex.int(-1))
     }
-    which.args.push(exec.Ex.int(-1))
     let first = AggInfo { keys: [], aggs: [] }
     let second = AggInfo { keys: [], aggs: [] }
     for (id, e) in agg.keys {
@@ -111,23 +173,28 @@ priv fn pivoted(mut r: Runner, input: Plan, agg: AggInfo) -> Option<(Plan, AggIn
         first.keys.push((new, e.clone()))
         second.keys.push((id, exec.Ex.col(new, e.typ)))
     }
-    let number: u64 = new_id(mut r, .Int)
-    first.keys.push((number, move which))
+    let key: exec.Ex = exec.Ex.col(new_id(mut r, which.typ), which.typ)
+    first.keys.push((key.v.to_u64(), move which))
     for i in 0..plain.len() {
         plain[i].id = new_id(mut r, types[i])
         first.aggs.push(plain[i].clone())
     }
     for i in 0..all.len() {
-        let t: exec.Type = types[of[i]]
-        let count: bool = agg.aggs[i].kind == .Count
-        let x: exec.Ex = exec.Ex.col(plain[of[i]].id, t)
-        if all[i].on is .Some((_, v)) {
-            let at: u64 = 0
-            for k in 0..values.len() { if values[k] == v { at = k } }
-            let none: exec.Ex = if count { exec.Ex.int(0) } else if all[i].other is .Some(o) { exec.Ex.number(t, o.value()) } else { exec.Ex.null(t) }
-            x = exec.Ex { op: .Case, typ: t, args: [exec.Ex.eq(exec.Ex.col(number, .Int), exec.Ex.int(at.to_i64())), move x, move none] }
+        let t: exec.Type = types[of[i].0]
+        let count: bool = asked[i].kind == .Count
+        let x: exec.Ex = exec.Ex.col(plain[of[i].0].id, t)
+        if of[i].1 is .Some(v) {
+            let at: exec.Ex = v.clone()
+            if !direct { at = exec.Ex.int((values.find_index(|w: exec.Ex| -> bool { w == v }) ?? 0).to_i64()) }
+            let none: exec.Ex = if count { exec.Ex.int(0) } else if all[i].other is .Some(o) { if o.typ == t { o.clone() } else { exec.Ex.number(t, o.value()) } } else { exec.Ex.null(t) }
+            x = exec.Ex { op: .Case, typ: t, args: [exec.Ex.eq(key.clone(), move at), move x, move none] }
         }
-        second.aggs.push(exec.Agg { id: agg.aggs[i].id, kind: if count { .Sum } else { agg.aggs[i].kind }, arg: [move x] })
+        second.aggs.push(exec.Agg { id: asked[i].id, kind: if count { .Sum } else { asked[i].kind }, arg: [move x] })
     }
-    .Some((.Aggregate { input: input.clone(), agg: move first }, move second))
+    let sums: Option<Sums> = if items.len() == 0 { .None } else {
+        let ids: Vec<u64> = [id for (id, _) in agg.keys]
+        for a in agg.aggs { ids.push(a.id) }
+        .Some(Sums { items: move items, ids: move ids })
+    }
+    .Some((.Aggregate { input: input.clone(), agg: move first }, move second, move sums))
 }

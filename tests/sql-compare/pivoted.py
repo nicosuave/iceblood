@@ -12,18 +12,22 @@ def gen():
     xs=R.sample(['m','id','b','k','n'],C([1,1,2])); keys=R.sample(['g','b','id%5','id//400','k','d'],C([1,1,2]))
     out=[]
     for x in xs:
-        kind=C(['sum','sum','sum','count','min','max']); style=C(['case','case0','filter','case'])
-        if style=='case0' and kind!='sum': style='case'
+        kind=C(['sum','sum','sum','count','min','max','avg']); style=C(['case','case0','filter','case'])
+        if style=='case0' and kind not in ('sum','min','max'): style='case'
+        # More of the condition, the same for all or not.
+        more=C([lambda: '']*2+[lambda: ' and g<5',lambda: C([' and g<5',' and m>20','']),lambda: C([f' and ({col}<>{vals[0]} or m>20)',' and s is not null'])])
         for v in R.sample(vals,R.randint(4,len(vals))):
-            cond=C([f'{col}={v}',f'{v}={col}'])
+            cond=C([f'{col}={v}',f'{v}={col}'])+more()
             out.append(f'{kind}({x}) filter (where {cond})' if style=='filter' else f"{kind}(case when {cond} then {x} {'else 0 ' if style=='case0' else C(['','else null '])}end)")
     out+=R.sample(['count(*)','sum(m)','max(s)',f"count(*) filter (where {col}={vals[0]})",'min(d)'],C([0,0,1,2])); R.shuffle(out)
+    if R.random()<.25: keys=[]
     ks=[f'k{i}' for i in range(len(keys))]; vs=[f'v{i}' for i in range(len(out))]
     cols=', '.join(f'{e} {n}' for e,n in zip(keys+out,ks+vs))
     frm=f'{src} a'+C(['','',' join (select g gg from t1 group by g) z on a.g=z.gg'])
     where=C(['','','where m>10','where false',f'where {col} is not null'])
     having=C(['','','',f' having {out[0]} is not null',f' having count(*)>3'])
-    return f"select {cols} from {frm} {where} group by {', '.join(map(str,range(1,len(keys)+1)))}{having} order by {', '.join(k+' nulls last' for k in ks)}"
+    by=f" group by {', '.join(map(str,range(1,len(keys)+1)))}" if keys else ''
+    return f"select {cols} from {frm} {where}{by}{having}"+(f" order by {', '.join(k+' nulls last' for k in ks)}" if keys else '')
 def norm(v):
     if v is None or v=='NULL': return 'NULL'
     if isinstance(v,bool): return str(v).lower()

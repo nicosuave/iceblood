@@ -1,0 +1,142 @@
+/// `CASE WHEN x BETWEEN a AND b AND … THEN y ELSE z END` in one loop: each stretch of 64 rows is compared, masked and written while it is in
+/// registers. A comparison, its conjunction with others and the choice each write 32 KB a batch otherwise, so that a dozen of these beside
+/// each other, one for each month, wait for the cache above the first. DuckDB makes two selection vectors and copies each branch.
+namespace exec
+
+/// The least and greatest number that `e` lets pass, and what it compares with a constant. Not for doubles, which don't sort as their bits, nor
+/// for texts.
+priv fn passing_range(e: Ex) -> Option<(Ex, i64, i64)> {
+    if !(e.op is .Eq | .Less | .LessEq) { return .None }
+    for k in 0..2u64 {
+        let x: Ex = e.args[k].clone()
+        let c: view Ex = e.args[1 - k]
+        if c.op != .Const || x.op == .Const || c.typ != x.typ && !(c.typ.is_whole() && x.typ.is_whole()) { continue }
+        if !(x.typ.is_whole() || x.typ is .Date | .Time | .Timestamp | .TimestampTz | .Decimal { .. }) || c.value() != Wide.of(c.v) { return .None }
+        // These stand for no limit.
+        if c.v == std.i64.MAX || c.v == std.i64.MIN { return .None }
+        let step: i64 = if e.op == .Less { 1 } else { 0 }
+        if e.op == .Eq { return .Some((move x, c.v, c.v)) }
+        return .Some((move x, if k == 0 { std.i64.MIN } else { c.v + step }, if k == 0 { c.v - step } else { std.i64.MAX }))
+    }
+    .None
+}
+
+/// Adds what `e` asks for to `out`, each condition on its own.
+priv fn conditions_of(e: Ex, mut out: Vec<Ex>) {
+    if e.op != .And { out.push(e.clone()); return }
+    for a in e.args { conditions_of(a, mut out) }
+}
+
+/// `then` where `cond` is true and `other` elsewhere, if the condition has a range of numbers in it.
+pub fn Compiler.within(mut c: Compiler, cond: Ex, then: Ex, other: Option<Ex>, t: Type) -> Option<u32> fails { Error } {
+    if cond.risky() || cond.draws() || t.is_bytes() || t is .Nested(_) { return .None }
+    let all: Vec<Ex> = []
+    conditions_of(cond, mut all)
+    let on: Option<Ex> = .None
+    let (low, high): (i64, i64) = (std.i64.MIN, std.i64.MAX)
+    let rest: Vec<Ex> = []
+    for e in all {
+        if passing_range(e) is .Some((x, from, to)) {
+            if on is .None { on = .Some(x.clone()) }
+            if on is .Some(was) && was == x {
+                low = std.num.max(low, from)
+                high = std.num.min(high, to)
+                continue
+            }
+        }
+        rest.push(e.clone())
+    }
+    let .Some(x) = on else { return .None }
+    let tested: u32 = c.expr(x)?
+    // What the constant is compared with elsewhere may be another type.
+    if c.typ(tested) != x.typ || c.fixed_of(tested) is .Some(_) { return .None }
+    let mask: Option<u32> = .None
+    if rest.len() > 0 {
+        let r: u32 = c.truth(Ex.all(move rest))?
+        if c.fixed_of(r) is .Some(_) { return .None }
+        mask = .Some(r)
+    }
+    let yes: u32 = c.expr(then)?
+    let no: u32 = if other is .Some(e) { c.expr(e)? } else { c.fixed(t, .None, .None) }
+    let u: Vec<u32> = c.unify([yes, no], t)?
+    let args: Vec<u32> = [tested, u[0], u[1]]
+    if mask is .Some(m) { args.push(m) }
+    .Some(c.emit(.Within { low: low, high: high }, args, t, c.unified_names(u)))
+}
+
+/// Marks the rows of `t` from `from` on with a value from `low` to `high`, by all bits.
+@inline(always)
+@overflow(wrap)
+priv fn mark_range(t: [i64], low: i64, high: i64, mut m: [i64; 64]) requires t.len() >= 64 {
+    for j in 0..64u64 { m[j] = (if t[j] >= low { -1i64 } else { 0i64 }) & (if t[j] <= high { -1i64 } else { 0i64 }) }
+}
+
+/// The same for one number of 128 bits, where the ends of 64 bits are no limits.
+priv fn wide_within(x: Wide, low: i64, high: i64) -> bool {
+    (low == std.i64.MIN || x.cmp(Wide.of(low)) != .Less) && (high == std.i64.MAX || x.cmp(Wide.of(high)) != .Greater)
+}
+
+/// [[Reg.within]] without nulls, failures and wide numbers.
+@inline(never)
+@overflow(wrap)
+priv fn pick_within(t: [i64], low: i64, high: i64, a: [i64], e: [i64], mut out: [i64])
+    requires out.len() <= t.len() && out.len() <= a.len() && out.len() <= e.len()
+{
+    for i in 0..out.len() {
+        let m: i64 = (if t[i] >= low { -1i64 } else { 0i64 }) & (if t[i] <= high { -1i64 } else { 0i64 })
+        out[i] = (a[i] & m) | (e[i] & (m ^ -1))
+    }
+}
+
+/// The same where `c` is true.
+@inline(never)
+@overflow(wrap)
+priv fn pick_within_true(t: [i64], low: i64, high: i64, c: [i64], a: [i64], e: [i64], mut out: [i64])
+    requires out.len() <= t.len() && out.len() <= a.len() && out.len() <= e.len() && out.len() <= c.len()
+{
+    for i in 0..out.len() {
+        let m: i64 = (if t[i] >= low { -1i64 } else { 0i64 }) & (if t[i] <= high { -1i64 } else { 0i64 }) & (0 - (c[i] & 1))
+        out[i] = (a[i] & m) | (e[i] & (m ^ -1))
+    }
+}
+
+/// `a` where `t` is from `low` to `high` and `also`, if there, is true, and `e` elsewhere. Neither condition fails in any row.
+@overflow(wrap)
+pub fn Reg.within(mut r: Reg, t: Reg, low: i64, high: i64, also: Option<view Reg>, a: Reg, e: Reg, n: u64) {
+    r.reset()
+    r.nulls = a.nulls || e.nulls
+    r.bad = a.bad || e.bad
+    r.why = a.why | e.why
+    if a.wide || e.wide { r.widen() }
+    let bits: bool = r.nulls || r.bad
+    if !bits && !r.wide && !t.wide && !t.nulls {
+        let out: [i64] = r.vals.slice_mut(0, n)
+        if also is .Some(c) { pick_within_true(t.vals[0..n], low, high, c.vals[0..n], a.vals[0..n], e.vals[0..n], mut out) } else { pick_within(t.vals[0..n], low, high, a.vals[0..n], e.vals[0..n], mut out) }
+        return
+    }
+    let m: [i64; 64] = [0; 64]
+    let w: u64 = 0
+    // Registers have whole words of rows, and what is past the last row is never read.
+    while w * 64 < n {
+        let at: u64 = w * 64
+        mark_range(t.vals[at..at + 64], low, high, mut m)
+        if t.wide { for j in 0..std.num.min(64u64, n - at) { m[j] = if wide_within(t.at(at + j), low, high) { -1i64 } else { 0i64 } } }
+        if t.nulls { for j in 0..64u64 { m[j] = m[j] & (0 - ((t.valid[w] >> j) & 1).to_i64()) } }
+        if also is .Some(c) {
+            let xs: [i64] = c.vals[at..at + 64]
+            for j in 0..64u64 { m[j] = m[j] & (0 - (xs[j] & 1)) }
+        }
+        let (xs, ys): ([i64], [i64]) = (a.vals[at..at + 64], e.vals[at..at + 64])
+        let out: [i64] = r.vals.slice_mut(at, at + 64)
+        for j in 0..64u64 { out[j] = (xs[j] & m[j]) | (ys[j] & (m[j] ^ -1)) }
+        if r.wide { for j in 0..std.num.min(64u64, n - at) { r.high[at + j] = if m[j] != 0 { a.at(at + j).hi } else { e.at(at + j).hi } } }
+        if bits {
+            let yes: u64 = 0
+            for j in 0..64u64 { yes |= (m[j] & 1).to_u64() << j }
+            let no: u64 = yes ^ std.u64.MAX
+            r.valid[w] = (yes & (if a.nulls { a.valid[w] } else { std.u64.MAX })) | (no & (if e.nulls { e.valid[w] } else { std.u64.MAX }))
+            r.err[w] = (yes & (if a.bad { a.err[w] } else { 0 })) | (no & (if e.bad { e.err[w] } else { 0 }))
+        }
+        w += 1
+    }
+}

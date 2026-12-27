@@ -92,7 +92,7 @@ sed -i 's/^\(priv const MANY_EARLY: f64 = \).*/\164.0/; s/^\(priv const FEW_LATE
 sed -i 's/^\(priv const FITS_FROM: u64 = \).*/\11/' pkg/exec/worker.blood
 sed -i 's/^\(priv const MOST_BESIDE: u64 = \).*/\1256/' pkg/exec/merge.blood
 sed -i 's/^\(priv const LEAST_FIT: u64 = \).*/\14/' pkg/exec/state.blood
-sed -i 's/^\(priv const PIVOT_ROWS: f64 = \).*/\10.0/; s/^\(priv const LEAST_PIVOT_ROWS: f64 = \).*/\10.0/' pkg/engine/pivoted.blood
+sed -i 's/^\(priv const PIVOT_ROWS: f64 = \).*/\10.0/; s/^\(priv const LEAST_\(PIVOT\|NUMBERED\)_ROWS: f64 = \).*/\10.0/' pkg/engine/pivoted.blood
 sed -i 's/^\(priv const WORTH_TURNING: f64 = \).*/\10.0/' pkg/engine/turned.blood
 sed -i 's/(most \* 2.0 < w.inputs/(most * 0.2 < w.inputs/' pkg/engine/region.blood
 sed -i 's/^\(priv const WORTH_SAMPLE: u64 = \).*/\1600/' pkg/exec/statistics.blood

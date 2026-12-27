@@ -288,7 +288,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `shared_groups.py BIN SEED N`: `GROUP BY` a dense whole number whose rows lie far apart, which workers add up in one array (`exec/ledger.blood`), against DuckDB. `shared` counts the queries that did. Run it on a build of tiny.sh as well.
 - `wide_order.py BIN SEED N`: windows and `ORDER BY` over numbers past 64 bits and UUIDs, in tables that all workers rank, against DuckDB.
 - `ordered_texts.py BIN SEED N`: comparisons, groupings and joins of nearly unique texts and UUIDs that an ordered subquery gives, against DuckDB.
-- `pivoted.py BIN SEED N`: conditional aggregates over one column (`CASE`, `FILTER`, `ELSE 0`) computed as a pivot, against DuckDB and `--without pivot`. A build of tiny.sh takes the pivot for every query it applies to.
+- `pivoted.py BIN SEED N`: conditional aggregates over one column (`CASE`, `FILTER`, `ELSE 0`, further conditions, with and without keys) computed as a pivot, against DuckDB and `--without pivot`. A build of tiny.sh takes the pivot for every query it applies to.
 - `groups.py BIN SEED N`: joins grouped by keys computed from one table, with HAVING of all kinds.
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
 - `new_texts.py BIN SEED N`: text columns whose row groups have the same strings, new ones or some of both, against DuckDB, also with one worker and with 4 MB of memory.
