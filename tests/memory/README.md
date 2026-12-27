@@ -36,8 +36,8 @@ python tests/memory/order_by.py ./iceblood [SEED [ROUNDS [ROWS]]]
 python tests/memory/hungry.py ./iceblood [--memory 8000 1000 600 300] [--clickhouse PROGRAM] [--duckdb] [--only sort] [--folder DIR]
 ```
 
-`hungry.py` times a grouping by 10 million texts, a self-join and a full sort of 10 million rows under each limit, one at a time, and prints
-CPU time and peak memory beside those of ClickHouse and DuckDB. It fails if iceblood fails or an answer differs. One minute for iceblood alone.
+`hungry.py` times groupings by 10 million texts (counted, the first ten, by two keys, all written to Parquet), a self-join and a full sort of 10 million rows under each limit, one at a time, and prints
+CPU time and peak memory beside those of ClickHouse and DuckDB. It fails if iceblood fails or an answer differs. Two minutes for iceblood alone.
 
 ```sh
 sudo python tests/memory/pressure.py ./iceblood SEED SECONDS [CACHE_MB LIMIT_MB]

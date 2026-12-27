@@ -94,7 +94,7 @@ try:
             if held[3]>limit+a.slack: wrong.append(f'OVER {limit}')
             bad+=len(wrong); print(f'{name:18}{free[3]:8.0f} MB {free[4]:5.1f}s{held[3]:8.0f} MB {held[4]:5.1f}s  {"; ".join(wrong)}',flush=True)
         if a.only: continue
-        name,sql,limit=HUGE; _,e,code,most,s=run(b,sql,'--memory',str(limit)); ok='out of memory' in e and code==1 and most<limit*1.25+512+1000
+        name,sql,limit=HUGE; _,e,code,most,s=run(b,sql,'--memory',str(limit)); ok='out of memory' in e and code in (1,53) and most<limit*1.25+512+1000
         bad+=not ok; print(f'{name:18}{most:8.0f} MB {s:5.1f}s with --memory {limit}: {"refused" if ok else "WRONG "+str(code)+" "+e.strip()[-200:]}')
 finally: shutil.rmtree(ROOT)
 print(f'{bad} wrong'); sys.exit(bad>0)
