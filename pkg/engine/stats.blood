@@ -46,10 +46,31 @@ priv fn store_error(e: objstore.StoreError) -> exec.Error { .Scan { error: .Stor
 
 priv fn table_error(url: str, e: tabular.Error) -> exec.Error { .Scan { error: .Table { url: url.clone(), error: e.clone() } } }
 
-/// What the scans of one table read: the filters of each, and every column.
+/// What the scans of one table read: the filters of each, every column, and any primary sort-key columns above them.
 priv struct Wants {
     priv specs: Vec<scan.ScanSpec>,
     priv ids: Vec<i32>,
+    priv order_ids: Vec<i32> = [],
+}
+
+/// Traces sort-key column `col` down through projections and filters to a base `Scan`, returning `(table, field_id)`.
+priv fn ordered_scan_field(p: Plan, col: u64, tables: Vec<TableInfo>) -> Option<(u64, i32)> {
+    match p {
+        .Scan { table, ids, fields, .. } => {
+            for i in 0..ids.len() {
+                if ids[i] == col && fields[i] != PLACE { return .Some((table, tables[table].table.fields[fields[i]].id)) }
+            }
+            .None
+        }
+        .Filter { input, .. } => ordered_scan_field(input, col, tables),
+        .Project { input, items } => {
+            for (id, e) in items {
+                if id == col { return if e.op == .Col { ordered_scan_field(input, e.v.to_u64(), tables) } else { .None } }
+            }
+            .None
+        }
+        _ => .None,
+    }
 }
 
 priv struct ObservedScans {
@@ -60,6 +81,11 @@ priv struct ObservedScans {
 
 impl PlanVisitor for ObservedScans {
     fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Sort { input, keys, .. } && keys.len() > 0 {
+            if ordered_scan_field(input, keys[0].id, v.tables) is .Some((table, id)) {
+                if !v.out[table].order_ids.contains(id) { v.out[table].order_ids.push(id) }
+            }
+        }
         if p is .Scan { table, ids, fields, filter, extra } {
             let rest: Vec<exec.Ex> = []
             let t: view tabular.Table = v.tables[table].table
@@ -244,7 +270,7 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
     let keyed: Vec<Option<Vec<i32>>> = [pool.last_keys(t.table.location) for t in tables]
     for k in 0..wants.len() { if keyed[k] is .Some(ids) { for id in ids { if !wants[k].ids.contains(id) { wants[k].ids.push(id) } } } }
     let counted: Vec<bool> = if counts { only_counted(s, tables.len()) } else { [false for _ in tables] }
-    let told: Vec<Telling> = if counts { telling(s, tables.len()) } else { [.Nothing for _ in tables] }
+    let told: Vec<Telling> = if counts { telling_to_spare(s, tables) } else { [.Nothing for _ in tables] }
     let out: Vec<TableStats> = [TableStats { rows: 0.0, files: [] } for _ in tables]
     let lists: Vec<str> = []
     let maybe: Vec<str> = []
@@ -418,21 +444,74 @@ priv fn iceberg_text_candidates(files: [tabular.Entry], asked: Vec<(i32, bool, b
 /// scan opens each as it gets to it.
 priv const FOOTERS_FIRST: u64 = 64
 
+/// [[telling]], downgrading `.Part` to `.Nothing` for tables where answering the footer-told aggregates neither
+/// drops a scan nor removes any column from a scan that still runs.
+priv fn telling_to_spare(s: Statement, tables: Vec<TableInfo>) -> Vec<Telling> {
+    let told: Vec<Telling> = telling(s, tables.len())
+    if !told.any(|t: Telling| -> bool { t == .Part }) { return told }
+    let spared: Vec<bool> = [false for _ in tables]
+    note_sparing_files(s.plan, tables, mut spared)
+    for q in s.params { note_sparing_files(q.plan, tables, mut spared) }
+    for q in s.shared { note_sparing_files(q, tables, mut spared) }
+    for k in 0..told.len() { if told[k] == .Part && !spared[k] { told[k] = .Nothing } }
+    told
+}
+
+/// Marks in `spared` each table that has a scan where footer totals either answer every aggregate or drop a scanned column.
+priv fn note_sparing_files(p: Plan, tables: Vec<TableInfo>, mut spared: Vec<bool>) {
+    if p is .Aggregate { input, agg } && over_files(input, agg) is .Some(o) {
+        if spares_scan_work(o, tables[o.table]) { spared[o.table] = true }
+        return
+    }
+    for i in p.inputs() { note_sparing_files(i, tables, mut spared) }
+}
+
+priv fn spares_scan_work(o: OverFiles, info: TableInfo) -> bool {
+    if o.aggs.all(|a: exec.Agg| -> bool { may_tell(a) }) { return true }
+    let kept: Vec<u64> = []
+    let kept_adds_up: bool = true
+    for a in o.aggs {
+        if may_tell(a) { continue }
+        if a.distinct || a.filter.len() > 0 || !(a.kind is .Sum | .Avg) || a.arg.len() != 1 || a.arg[0].op != .Col || !a.arg[0].typ.is_exact() { kept_adds_up = false }
+        for e in a.arg { kept.append_copy(e.column_list()) }
+        for e in a.filter { kept.append_copy(e.column_list()) }
+    }
+    let t: view tabular.Table = info.table
+    let can_bound: bool = info.source is .None && info.only is .None
+    for a in o.aggs {
+        if !may_tell(a) || a.arg.len() == 0 { continue }
+        if a.kind != .Count && !can_bound { continue }
+        let cols: Vec<u64> = a.arg[0].column_list()
+        if cols.len() != 1 { continue }
+        let .Ok(i) = try o.ids.index_of(cols[0]) else { continue }
+        if o.fields[i] == PLACE { continue }
+        let f: view tabular.Field = t.fields[o.fields[i]]
+        if f.nested.len() > 0 || f.inside { continue }
+        // Dropping this aggregate either removes a column from the scan, or removes a MIN/MAX that would disable
+        // dictionary-run summing (`Prog.adds_up`) on the remaining SUM/AVG aggregates.
+        if !kept.contains(cols[0]) || kept_adds_up && a.kind is .Min | .Max { return true }
+    }
+    false
+}
+
 /// The same of plain files, whose footers say it, and of files that a source lists without their rows. All of
 /// them are read if they are `told` to answer everything, or a part where that costs no request.
 priv fn file_stats(t: tabular.Table, move files: Vec<tabular.Entry>, w: Wants, told: Telling, pool: objstore.Pool) -> TableStats needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     // Row offsets take the row counts of every file.
     let all: bool = told == .All || told == .Part && files.all(|f: tabular.Entry| -> bool { objstore.is_local(f.url) }) || w.specs.any(|s: scan.ScanSpec| -> bool { s.counts() })
-    let filters: Vec<scan.FileFilter> = [scan.FileFilter.new(t, s, [], files.len()) for s in w.specs]
+    let bad: Vec<u64> = scan.fill_cached_bounds(t, mut files, w.specs, w.order_ids, if all { w.ids } else { [] }, all, pool)
     let open: Vec<u64> = []
-    for i in 0..files.len() {
-        if !files[i].counted && files[i].encryption_key.bytes.len() == 0 && scan.rows_guessed(files[i]) is .None && filters.any(|f: scan.FileFilter| -> bool { f.takes(t, files[i]) }) {
-            open.push(i)
-            if !all && open.len() > FOOTERS_FIRST { break }
+    if files.any(|f: tabular.Entry| -> bool { !f.counted }) {
+        let filters: Vec<scan.FileFilter> = [scan.FileFilter.new(t, s, [], files.len()) for s in w.specs]
+        for i in 0..files.len() {
+            if !files[i].counted && !bad.contains(i) && files[i].encryption_key.bytes.len() == 0 && scan.rows_guessed(files[i]) is .None && filters.any(|f: scan.FileFilter| -> bool { f.takes(t, files[i]) }) {
+                open.push(i)
+                if !all && open.len() > FOOTERS_FIRST { break }
+            }
         }
+        // Of many files, one says about how many rows a byte holds, unless it is known of others.
+        if !all && open.len() > FOOTERS_FIRST { open.truncate(if files.any(|f: tabular.Entry| -> bool { f.rows > 0 && f.content == .Data }) { 0 } else { 1 }) }
     }
-    // Of many files, one says about how many rows a byte holds, unless it is known of others.
-    if !all && open.len() > FOOTERS_FIRST { open.truncate(if files.any(|f: tabular.Entry| -> bool { f.rows > 0 && f.content == .Data }) { 0 } else { 1 }) }
     let out = TableStats { rows: 0.0, files: move files }
     if open.len() > 0 { scan.measure_all(t, mut out.files, open, w.ids, pool) catch { e => fail .Scan { error: e.clone() } } }
     let (rows, bytes): (f64, f64) = (0.0, 0.0)

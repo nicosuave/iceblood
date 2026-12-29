@@ -57,11 +57,63 @@ pub fn release_walked_map(move w: std.sync.Shared<WalkedMap>) {
     std.sync.Shared.release_with<WalkedMap>(move w, |move m: WalkedMap| { m.close() })
 }
 
+/// Key for cached per-file column bounds in a kept footer: leaf index plus an encoded target type/limits tag.
+@derive(Copy, Eq)
+pub struct BoundKey {
+    pub leaf: u64,
+    pub spec: u64,
+}
+
+/// Cached file-wide bounds of one leaf column in a kept footer, in Iceberg single-value form.
+@derive(Eq, Show)
+pub struct ColumnBound {
+    pub lo: Option<Vec<u8>>,
+    pub hi: Option<Vec<u8>>,
+    pub values: i64,
+    pub nulls: i64,
+    pub nans: i64,
+    pub lo_exact: bool = false,
+    pub hi_exact: bool = false,
+}
+
+/// Batch lookup result from [[Footers.lookup_bounds]]: either a fast cached hit or a borrowed `FileMetaData`
+/// for computing missing bounds outside the cache lock. Release with [[BoundsLookup.free]].
+pub linear struct BoundsLookup {
+    /// Per requested key: `0` = missing, `1` = fast hit (`slots[i]` indexes `hit_bounds`), `2` = need meta (`slots[i]` indexes `metas`).
+    priv kinds: Vec<u8>,
+    priv slots: Vec<u64>,
+    priv rows: Vec<u64>,
+    priv groups: Vec<u64>,
+    priv schema_ids: Vec<u64>,
+    priv hit_bounds: Vec<Vec<ColumnBound>>,
+    priv metas: Vec<std.sync.Shared<FileMetaData>>,
+}
+
+pub fn BoundsLookup.free(move b: BoundsLookup) {
+    let BoundsLookup { metas, .. } = move b
+    metas.drain_with(|move m: std.sync.Shared<FileMetaData>| { std.sync.Shared.release<FileMetaData>(move m) })
+}
+
+pub fn BoundsLookup.kind(b: BoundsLookup, i: u64) -> u8 { b.kinds[i] }
+pub fn BoundsLookup.rows(b: BoundsLookup, i: u64) -> u64 { b.rows[i] }
+pub fn BoundsLookup.groups(b: BoundsLookup, i: u64) -> u64 { b.groups[i] }
+pub fn BoundsLookup.schema_id(b: BoundsLookup, i: u64) -> u64 { b.schema_ids[i] }
+pub fn BoundsLookup.take_bounds(mut b: BoundsLookup, i: u64) -> Vec<ColumnBound> { std.mem.take(mut b.hit_bounds[b.slots[i]]) }
+pub fn BoundsLookup.with_meta<R>(b: BoundsLookup, i: u64, body: |FileMetaData| -> R from {}) -> R {
+    b.metas[b.slots[i]].with(|m: FileMetaData| -> R { body(m) })
+}
+
 priv linear struct KeptFooter {
     priv key: str,
     priv meta: std.sync.Shared<FileMetaData>,
     /// The pages of column chunks that the file has no index of, by where the chunk starts.
     priv walked: std.sync.Shared<WalkedMap>,
+    /// Equal for kept footers that share the exact same `schema` and `geo_fault`.
+    priv schema_id: u64,
+    priv num_rows: u64,
+    priv groups: u64,
+    /// Per-column file bounds computed lazily from `meta.row_groups` for filtered/ordered columns.
+    priv bounds: Vec<(BoundKey, ColumnBound)>,
     priv size: u64,
     priv used: u64,
 }
@@ -73,12 +125,13 @@ priv struct KeptFooters {
     priv room: u64,
     /// Counts what is asked for.
     priv turn: u64,
+    priv next_schema: u64,
 }
 
 pub struct Footers { priv state: std.sync.Mutex<KeptFooters> }
 
 pub fn Footers.new() -> Footers {
-    Footers { state: std.sync.Mutex.new<KeptFooters>(KeptFooters { places: Map.new(), all: Vec.new_linear<KeptFooter>(), bytes: 0, room: LEAST_ROOM, turn: 0 }) }
+    Footers { state: std.sync.Mutex.new<KeptFooters>(KeptFooters { places: Map.new(), all: Vec.new_linear<KeptFooter>(), bytes: 0, room: LEAST_ROOM, turn: 0, next_schema: 1 }) }
 }
 
 /// Lets them take `bytes` together, within bounds. What is kept already stays until something else needs room.
@@ -139,9 +192,91 @@ pub fn Footers.keep_walked(f: Footers, key: str, start: u64, w: Walked) {
 /// How many footers are kept.
 pub fn Footers.count(f: Footers) -> u64 { f.state.with(|mut k: KeptFooters| -> u64 { k.all.len() }) }
 
+/// Bytes currently accounted for by kept footers, walked maps, and cached column bounds.
+pub fn Footers.bytes_used(f: Footers) -> u64 { f.state.with(|mut k: KeptFooters| -> u64 { k.bytes }) }
+
+/// Returns `(schema_id, meta)` for the footer kept as `key`, if any. Caller releases `meta`.
+pub fn Footers.find_schema(f: Footers, key: str) -> Option<(u64, std.sync.Shared<FileMetaData>)> {
+    f.state.with(|mut k: KeptFooters| -> Option<(u64, std.sync.Shared<FileMetaData>)> {
+        let .Some(i) = k.places.lookup(key) else { return .None }
+        k.turn += 1
+        k.all[i].used = k.turn
+        .Some((k.all[i].schema_id, k.all[i].meta.share()))
+    })
+}
+
+/// Looks up cached column bounds for all `keys` under a single lock. Entries whose `schema_id` matches
+/// `fast_schema_id` and that already cache every `bk` in `fast_keys` return kind `1` without sharing `FileMetaData`.
+pub fn Footers.lookup_bounds(f: Footers, keys: Vec<str>, fast_schema_id: u64, fast_keys: Vec<BoundKey>) -> BoundsLookup {
+    f.state.with(|mut k: KeptFooters| -> BoundsLookup {
+        let n: u64 = keys.len()
+        let kinds: Vec<u8> = Vec.with_capacity<u8>(n)
+        let slots: Vec<u64> = Vec.with_capacity<u64>(n)
+        let rows: Vec<u64> = Vec.with_capacity<u64>(n)
+        let groups: Vec<u64> = Vec.with_capacity<u64>(n)
+        let schema_ids: Vec<u64> = Vec.with_capacity<u64>(n)
+        let hit_bounds: Vec<Vec<ColumnBound>> = []
+        let metas: Vec<std.sync.Shared<FileMetaData>> = Vec.new_linear<std.sync.Shared<FileMetaData>>()
+        for key in keys {
+            let .Some(i) = k.places.lookup(key) else {
+                kinds.push(0)
+                slots.push(0)
+                rows.push(0)
+                groups.push(0)
+                schema_ids.push(0)
+                continue
+            }
+            k.turn += 1
+            k.all[i].used = k.turn
+            rows.push(k.all[i].num_rows)
+            groups.push(k.all[i].groups)
+            schema_ids.push(k.all[i].schema_id)
+            if fast_schema_id != 0 && k.all[i].schema_id == fast_schema_id {
+                let got: Vec<ColumnBound> = Vec.with_capacity<ColumnBound>(fast_keys.len())
+                let all_hit: bool = for bk in fast_keys {
+                    let found: Option<u64> = for j in 0..k.all[i].bounds.len() {
+                        if k.all[i].bounds[j].0 == bk { break .Some(j) }
+                    } else { .None }
+                    let .Some(j) = found else { break false }
+                    got.push(k.all[i].bounds[j].1.clone())
+                } else { true }
+                if all_hit {
+                    kinds.push(1)
+                    slots.push(hit_bounds.len())
+                    hit_bounds.push(move got)
+                    continue
+                }
+            }
+            kinds.push(2)
+            slots.push(metas.len())
+            metas.push_linear(k.all[i].meta.share())
+        }
+        BoundsLookup { kinds: move kinds, slots: move slots, rows: move rows, groups: move groups, schema_ids: move schema_ids, hit_bounds: move hit_bounds, metas: move metas }
+    })
+}
+
+/// Stores computed per-column bounds beside kept footers, accounted against `room`.
+pub fn Footers.keep_bounds(f: Footers, entries: Vec<(str, BoundKey, ColumnBound)>) {
+    if entries.len() == 0 { return }
+    f.state.with(|mut k: KeptFooters| {
+        for (key, bk, b) in entries {
+            let .Some(i) = k.places.lookup(key) else { continue }
+            let exists: bool = for j in 0..k.all[i].bounds.len() { if k.all[i].bounds[j].0 == bk { break true } } else { false }
+            if exists { continue }
+            let size: u64 = 64 + (if b.lo is .Some(x) { x.len() } else { 0 }) + (if b.hi is .Some(x) { x.len() } else { 0 })
+            if k.bytes + size > k.room { continue }
+            k.all[i].bounds.push((bk, b.clone()))
+            k.bytes += size
+            k.all[i].size += size
+        }
+    })
+}
+
 /// Keeps `meta` as `key`, in place of what was there. The footers that weren't asked for the longest time make room.
 pub fn Footers.keep(f: Footers, key: str, meta: std.sync.Shared<FileMetaData>) {
-    let size: u64 = meta.with(|m: FileMetaData| -> u64 { (m.row_groups.len() * m.leaves.len() + m.schema.len() + 4) * CHUNK_BYTES }) + WALKED_SHARDS * 128
+    let (size, num_rows, groups): (u64, u64, u64) = meta.with(|m: FileMetaData| -> (u64, u64, u64) {
+        ((m.row_groups.len() * m.leaves.len() + m.schema.len() + 4) * CHUNK_BYTES + WALKED_SHARDS * 128, std.num.max(m.num_rows, 0).to_u64(), m.row_groups.len())
+    })
     // Freed without the lock, as they are large.
     let out: Vec<KeptFooter> = Vec.new_linear<KeptFooter>()
     f.state.with(|mut k: KeptFooters| {
@@ -152,10 +287,25 @@ pub fn Footers.keep(f: Footers, key: str, meta: std.sync.Shared<FileMetaData>) {
             for i in 1..k.all.len() { if k.all[i].used < k.all[oldest].used { oldest = i } }
             take_footer(mut k, oldest, mut out)
         }
+        // Assign an exact schema_id by checking recent kept footers so files with identical schemas share one id.
+        let sid: u64 = 0
+        let check_from: u64 = std.u64.saturating_sub(k.all.len(), 8)
+        let j: u64 = k.all.len()
+        while j > check_from {
+            j -= 1
+            let same: bool = k.all[j].meta.with(|old: FileMetaData| -> bool {
+                meta.with(|m: FileMetaData| -> bool { old.geo_fault == m.geo_fault && old.schema == m.schema })
+            })
+            if same { sid = k.all[j].schema_id; break }
+        }
+        if sid == 0 {
+            sid = k.next_schema
+            k.next_schema += 1
+        }
         k.turn += 1
         k.bytes += size
         k.places.insert(key.clone(), k.all.len())
-        k.all.push_linear(KeptFooter { key: key.clone(), meta: meta.share(), walked: std.sync.Shared.new<WalkedMap>(WalkedMap.new()), size: size, used: k.turn })
+        k.all.push_linear(KeptFooter { key: key.clone(), meta: meta.share(), walked: std.sync.Shared.new<WalkedMap>(WalkedMap.new()), schema_id: sid, num_rows: num_rows, groups: groups, bounds: [], size: size, used: k.turn })
     })
     out.drain_with(|move x: KeptFooter| { drop_footer(move x) })
 }

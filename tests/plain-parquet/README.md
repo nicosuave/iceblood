@@ -9,6 +9,7 @@ python3 large_pages.py path/to/iceblood              # pages and dictionaries of
 python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
 python3 changed_files.py path/to/iceblood path/to/s3sim [SEED [ROUNDS]]   # files added, replaced and deleted between and during queries
 python3 open_files.py path/to/iceblood [SEED [ROUNDS]]   # short queries of many local files that stay open and change between them
+python3 file_bounds.py path/to/iceblood [SEED [QUERIES]] # >64 local files with all types, filters, top-N, and in-place rewrites in a session and a server, against DuckDB
 python3 mixed_sources.py path/to/iceblood [SEED [ROUNDS]] # random lists of local and HTTP Parquet files with few and many row groups across 1, 4, 8 and 16 workers
 python3 pieces.py path/to/iceblood SEED N [CLIENTS]  # row groups that go to 2 to 32 workers in pieces, through a page cache of 0 to 200 MB, 4 queries at once, over files with odd row groups and pages
 python3 drifted.py path/to/iceblood [--seed N] [--sets N]   # files whose columns differ in type, order, case and nesting, against DuckDB

@@ -1,0 +1,388 @@
+/// Lazily cached per-file column bounds beside kept Parquet footers, so local `read_parquet`
+/// scans can prune and order files through the same Iceberg metadata path (`files_for` / `entry_places`).
+namespace scan
+
+/// Sentinel leaf index for a column that a file lacks under `union_by_name` (`!t.strict`).
+priv const MISSING_LEAF: u64 = std.u64.MAX
+
+/// Encodes `(f.typ, f.label)` bijectively into a non-zero `u64` tag for [[parquet.BoundKey.spec]],
+/// or `0` for types that Iceberg's `decode_value` / `entry_may_match` cannot prune on.
+priv fn bound_spec_tag(f: tabular.Field) -> u64 {
+    let typ_tag: u64 = match f.typ {
+        .Bool => 1,
+        .Int => 2,
+        .Long => 3,
+        .Float => 4,
+        .Double => 5,
+        .Date => 6,
+        .Time => 7,
+        .Timestamp => 8,
+        .TimestampTz => 9,
+        .TimestampNs => 10,
+        .TimestampTzNs => 11,
+        .Text => 12,
+        .Decimal { precision, scale } if precision >= 1 && precision <= 18 => 16 + precision.to_u64() * 64 + scale.to_u64(),
+        _ => return 0,
+    }
+    let label_tag: u64 = match f.label {
+        "TINYINT" => 1,
+        "SMALLINT" => 2,
+        "INTEGER" => 3,
+        "UTINYINT" => 4,
+        "USMALLINT" => 5,
+        "UINTEGER" => 6,
+        "UBIGINT" => 7,
+        _ => 0,
+    }
+    (typ_tag << 8) | label_tag
+}
+
+/// Encodes `v` in Iceberg's exact single-value byte width expected by `tabular.is_bound` and `tabular.decode_value`.
+@overflow(wrap)
+priv fn bound_bytes(t: tabular.Type, v: i64) -> Option<Vec<u8>> {
+    match t {
+        .Bool => .Some([(v & 1).to_u8()]),
+        .Int | .Date => {
+            if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() { return .None }
+            .Some(little4(v.to_i32()))
+        }
+        .Float => {
+            let bits64: u64 = (if v < 0 { (-v) | std.i64.MIN } else { v }).to_u64()
+            let d: f64 = std.f64.from_bits(bits64)
+            let f: f32 = d.to_f32()
+            if f.to_f64().to_bits() != bits64 && !(d == 0.0 && f == 0.0f32) { return .None }
+            .Some(little4(f.to_bits().to_i32()))
+        }
+        .Double => .Some(little8(if v < 0 { (-v) | std.i64.MIN } else { v })),
+        .Decimal { precision, .. } if precision >= 1 && precision <= 18 => .Some(tabular.number_bytes(v)),
+        .Long | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => .Some(little8(v)),
+        _ => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn little4(v: i32) -> Vec<u8> { [((v >> (8 * i)) & 255).to_u8() for i in 0i32..4] }
+
+@overflow(wrap)
+priv fn little8(v: i64) -> Vec<u8> { [((v >> (8 * i)) & 255).to_u8() for i in 0i64..8] }
+
+/// Computes file-wide bounds for leaf `k` of `meta`, interpreted as table field `f` / scan column `c`,
+/// taking values through the same `bounds_usable`, `ends_of`, and `all_null` checks as row-group pruning.
+/// Returns `.None` if any row group's column chunk metadata for leaf `k` is not decoded in `meta`.
+priv fn compute_leaf_bound(meta: parquet.FileMetaData, k: u64, c: Column, f: tabular.Field, rows: u64) -> Option<parquet.ColumnBound> {
+    let leaf: view parquet.LeafColumn = meta.leaves[k]
+    // Find schema element of leaf `k` to verify type compatibility (`reads_as`) and narrow integer limits.
+    let at: u64 = 0
+    let seen: u64 = 0
+    for i in 0..meta.schema.len() {
+        if meta.schema[i].phys_type is .None { continue }
+        if seen == k { at = i; break }
+        seen += 1
+    }
+    let out = parquet.ColumnBound { lo: .None, hi: .None, values: rows.to_i64(), nulls: if leaf.levels == 0 { 0 } else { -1 }, nans: -1 }
+    if !reads_as(plain_type(meta.schema[at], f.typ == .Text), f.typ) { return .Some(move out) }
+    if limits_of(f.label) is .Some(ends) && !within_limits(meta, k, c, ends) { return .Some(move out) }
+    let nulls: i64 = 0
+    let counted: bool = leaf.levels == 0 || meta.counts_nulls
+    let nans: i64 = 0
+    let nans_known: bool = f.typ is .Float | .Double
+    let scale: i64 = if leaf.unit == .Millis && c.unit is .Micros | .Clock && leaf.phys_type is .Int32 | .Int64 && !leaf.is_unsigned { 1000 } else { 1 }
+    let bounded: bool = scale > 1 || bounds_usable(leaf, c)
+    let lo_ok: bool = bounded && c.kind == .Str && leaf.phys_type is .ByteArray
+    let hi_ok: bool = lo_ok
+    let ends: Option<(i64, i64)> = .None
+    let text_lo: Option<(Vec<u8>, bool)> = .None
+    let text_hi: Option<(Vec<u8>, bool)> = .None
+    for g in 0..meta.row_groups.len() {
+        let rg: view parquet.RowGroup = meta.row_groups[g]
+        let .Some(cm) = rg.columns[k].meta_data else { return .None }
+        if rg.num_rows <= 0 { continue }
+        let .Some(st) = cm.statistics else { return .Some(move out) }
+        if leaf.levels > 0 {
+            if st.null_count is .Some(n) && n >= 0 { nulls += n } else { counted = false }
+        }
+        if nans_known {
+            if st.nan_count is .Some(nc) && nc >= 0 { nans += nc } else { nans_known = false }
+        }
+        if st.null_count is .Some(n) && meta.counts_nulls && all_null(meta, g, cm, n) { continue }
+        if c.kind == .Str {
+            if !lo_ok && !hi_ok { continue }
+            if st.has_min_value && st.has_max_value && std.slice.cmp(st.min_value, st.max_value) == .Greater {
+                lo_ok = false
+                hi_ok = false
+                continue
+            }
+            if lo_ok {
+                if !st.has_min_value { lo_ok = false } else {
+                    text_lo = tabular.merge_min_text(move text_lo, st.min_value, f.typ == .Text && st.is_min_value_exact == .Some(true))
+                }
+            }
+            if hi_ok {
+                if !st.has_max_value { hi_ok = false } else {
+                    text_hi = tabular.merge_max_text(move text_hi, st.max_value, f.typ == .Text && st.is_max_value_exact == .Some(true))
+                }
+            }
+            continue
+        }
+        if !bounded || !st.has_min_value || !st.has_max_value { bounded = false; continue }
+        if st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) { bounded = false; continue }
+        let .Some((lo, hi)) = ends_of(st.min_value, st.max_value, leaf, false) else { bounded = false; continue }
+        if lo > hi { bounded = false; continue }
+        ends = if ends is .Some((a, z)) { .Some((std.num.min(a, lo), std.num.max(z, hi))) } else { .Some((lo, hi)) }
+    }
+    if counted { out.nulls = nulls }
+    if nans_known { out.nans = nans }
+    if c.kind == .Str {
+        if lo_ok { if move text_lo is .Some((a, ex)) { out.lo = .Some(move a); out.lo_exact = ex } }
+        if hi_ok { if move text_hi is .Some((z, ex)) { out.hi = .Some(move z); out.hi_exact = ex } }
+        return .Some(move out)
+    }
+    if !bounded { return .Some(move out) }
+    let .Some((a, z)) = ends else { return .Some(move out) }
+    if !leaf.takes(c.unit, a) || !leaf.takes(c.unit, z) { return .Some(move out) }
+    if a < std.i64.MIN / scale || z > std.i64.MAX / scale { return .Some(move out) }
+    out.lo = bound_bytes(f.typ, a * scale)
+    out.hi = bound_bytes(f.typ, z * scale)
+    .Some(move out)
+}
+
+/// What was checked once for a distinct `schema_id` during a single [[fill_cached_bounds]] call.
+priv struct SchemaPlan {
+    priv schema_id: u64,
+    /// Whether `check_kinds` passed for every `spec` in `specs` without needing per-file value limit checks.
+    priv ok: bool,
+    /// Whether every file with this schema needs per-file `check_kinds` (e.g., narrower declared integer limits or `.Unknown`).
+    priv per_file_check: bool,
+    /// Resolved `(leaf, bound_key)` for each requested field.
+    priv keys: Vec<parquet.BoundKey>,
+}
+
+/// Checks whether `meta` satisfies `check_kinds` for every `spec` in `specs`, resolves `fields` into
+/// [[parquet.BoundKey]]s from the layouts already computed (avoiding a second `leaf_names` pass), and reports
+/// whether `check_kinds` depends on per-file values.
+priv fn plan_schema_for_specs(
+    meta: parquet.FileMetaData, e: tabular.Entry, t: tabular.Table, specs: Vec<ScanSpec>, sfs: Vec<SpecFields>,
+    fields: Vec<tabular.Field>, cols: Vec<Column>, tags: Vec<u64>,
+) -> (bool, bool, Vec<parquet.BoundKey>) {
+    let per_file: bool = false
+    let found_leaves: Vec<Option<u64>> = [.None for _ in fields]
+    let matched: Vec<bool> = [false for _ in fields]
+    for s in 0..specs.len() {
+        let df = DataFile { url: e.url.clone(), size: e.size, format: .Parquet, absent: absent_values(e, t, specs[s], sfs[s]), by_name: e.by_name }
+        let l: Layout = layout_for(meta, df, specs[s])
+        if (try check_kinds(meta, df, l, specs[s])) is .Err(_) { return (false, false, []) }
+        for c in 0..l.cols.len() {
+            let want: view Column = specs[s].columns[c]
+            for f_idx in 0..fields.len() {
+                if !matched[f_idx] && fields[f_idx].id == want.field_id {
+                    found_leaves[f_idx] = l.cols[c]
+                    matched[f_idx] = true
+                }
+            }
+            if want.of == .Some(.Unknown) { per_file = true; continue }
+            if want.limits is .Some(ends) {
+                if l.cols[c] is .Some(k) {
+                    let at: u64 = 0
+                    let seen: u64 = 0
+                    for i in 0..meta.schema.len() {
+                        if meta.schema[i].phys_type is .None { continue }
+                        if seen == k { at = i; break }
+                        seen += 1
+                    }
+                    let el: view parquet.SchemaElement = meta.schema[at]
+                    if !(limits_of(number_name(el) ?? type_name(plain_type(el, false))) is .Some((lo, hi)) && lo >= ends.0 && hi <= ends.1) {
+                        per_file = true
+                    }
+                }
+            }
+        }
+    }
+    if matched.any(|m: bool| -> bool { !m }) {
+        let resolved: Vec<Option<u64>> = resolve_columns(meta, DataFile { url: "", size: 0 }, ScanSpec { columns: cols.clone(), ranges: [] })
+        for f_idx in 0..fields.len() {
+            if !matched[f_idx] { found_leaves[f_idx] = resolved[f_idx] }
+        }
+    }
+    let keys: Vec<parquet.BoundKey> = Vec.with_capacity<parquet.BoundKey>(fields.len())
+    for c in 0..fields.len() { keys.push(parquet.BoundKey { leaf: found_leaves[c] ?? MISSING_LEAF, spec: tags[c] }) }
+    (true, per_file, move keys)
+}
+
+priv fn check_specs_only(meta: parquet.FileMetaData, e: tabular.Entry, t: tabular.Table, specs: Vec<ScanSpec>, sfs: Vec<SpecFields>) -> bool {
+    for s in 0..specs.len() {
+        let df = DataFile { url: e.url.clone(), size: e.size, format: .Parquet, absent: absent_values(e, t, specs[s], sfs[s]), by_name: e.by_name }
+        let l: Layout = layout_for(meta, df, specs[s])
+        if (try check_kinds(meta, df, l, specs[s])) is .Err(_) { return false }
+    }
+    true
+}
+
+/// Collects the plain-column field ids that are filtered or ordered in `specs` / `order_ids`, plus `extra_ids`.
+/// Also returns whether every plain non-nested `extra_id` is supported by [[bound_spec_tag]].
+priv fn needed_bound_fields(t: tabular.Table, specs: Vec<ScanSpec>, order_ids: Vec<i32>, extra_ids: Vec<i32>) -> (Vec<tabular.Field>, Vec<Column>, Vec<u64>, bool) {
+    let ids: Vec<i32> = []
+    for s in specs {
+        for p in predicates(s, t) {
+            for id in p.fields() { if !ids.contains(id) { ids.push(id) } }
+        }
+        if s.order is .Some(o) {
+            let id: i32 = s.columns[o.col].field_id
+            if !ids.contains(id) { ids.push(id) }
+        }
+    }
+    for id in order_ids { if !ids.contains(id) { ids.push(id) } }
+    for id in extra_ids { if !ids.contains(id) { ids.push(id) } }
+    let fields: Vec<tabular.Field> = []
+    let cols: Vec<Column> = []
+    let tags: Vec<u64> = []
+    let all_extra_supported: bool = true
+    for f in t.fields {
+        if f.id > tabular.PLAIN_ID || f.nested.len() > 0 || f.inside || f.typ == .Other || !ids.contains(f.id) { continue }
+        let tag: u64 = bound_spec_tag(f)
+        if tag == 0 {
+            if extra_ids.contains(f.id) { all_extra_supported = false }
+            continue
+        }
+        fields.push(f.clone())
+        cols.push(Column { field_id: f.id, name: f.name.clone(), inside: .Some(f.inside), kind: kind_of(f.typ), aliases: t.aliases_of(f.id), unit: unit_of(f.typ) })
+        tags.push(tag)
+    }
+    (move fields, move cols, move tags, all_extra_supported)
+}
+
+/// Attaches `cb` for `field_id` onto `e.bounds`, replacing any existing entry for `field_id`.
+priv fn put_bound(mut e: tabular.Entry, field_id: i32, cb: parquet.ColumnBound) {
+    let b = tabular.Bounds { field_id: field_id, lo: cb.lo.clone(), hi: cb.hi.clone(), values: cb.values, nulls: cb.nulls, nans: cb.nans, lo_exact: cb.lo_exact, hi_exact: cb.hi_exact }
+    for i in 0..e.bounds.len() {
+        if e.bounds[i].field_id == field_id { e.bounds[i] = move b; return }
+    }
+    e.bounds.push(move b)
+}
+
+/// Populates `files[i]` (`rows`, `groups`, `one_group`, `counted`, `bounds`) for local Parquet files whose
+/// versioned URLs already have a kept footer in `pool`, computing and caching bounds lazily for filtered/ordered
+/// columns (and `extra_ids` when full statistics were requested).
+///
+/// Files not in `Footers` (cold runs, replaced/rewritten files, or damaged files on first use) are left untouched.
+/// Returns indices of files whose kept footer failed `check_kinds` for `specs`: callers must not call `measure_all`
+/// on them (which would attach bounds for other columns and prune them before the scan reports the schema error).
+pub fn fill_cached_bounds(t: tabular.Table, mut files: Vec<tabular.Entry>, specs: Vec<ScanSpec>, order_ids: Vec<i32>, extra_ids: Vec<i32>, need_rows: bool, pool: objstore.Pool) -> Vec<u64> {
+    let bad: Vec<u64> = []
+    let want_all: bool = extra_ids.len() > 0
+    let (fields, cols, tags, all_extra_supported) = needed_bound_fields(t, specs, order_ids, extra_ids)
+    let mark_counted: bool = !want_all || all_extra_supported
+    // Skip when no filter/order/totals column needs bounds and caller doesn't need row counts of all files.
+    if fields.len() == 0 && !need_rows { return bad }
+    let targets: Vec<u64> = []
+    let urls: Vec<str> = []
+    let fix_narrow: bool = fields.any(|f: tabular.Field| -> bool { f.typ is .Int | .Date | .Float })
+    for i in 0..files.len() {
+        let e: view tabular.Entry = files[i]
+        if e.content != .Data || e.format != "parquet" || e.inline.len() > 0 || e.encryption_key.bytes.len() > 0 { continue }
+        if !objstore.is_local(e.url) || !e.url.contains("\0") { continue }
+        // Already counted files only need bounds fixed up if they lack a needed `.Int`/`.Date`/`.Float` valid bound.
+        if e.counted && !fix_narrow { continue }
+        targets.push(i)
+        urls.push(e.url.clone())
+    }
+    if targets.len() == 0 { return bad }
+    let bound: Vec<ScanSpec> = Vec.with_capacity<ScanSpec>(specs.len())
+    for s in specs {
+        let .Ok(bs) = try bind(s.clone(), t) else { return bad }
+        bound.push(move bs)
+    }
+    let sfs: Vec<SpecFields> = [spec_fields(t, s) for s in bound]
+    let plans: Vec<SchemaPlan> = []
+    let fast_sid: u64 = 0
+    let fast_keys: Vec<parquet.BoundKey> = []
+    // Prime the fast-path schema plan from the first file that has a kept footer (usually file 0).
+    for ti in 0..targets.len() {
+        let .Some((sid, m0)) = pool.footer_schema(urls[ti]) else { continue }
+        let idx0: u64 = targets[ti]
+        let (ok, per_file, keys): (bool, bool, Vec<parquet.BoundKey>) = m0.with(|meta: parquet.FileMetaData| -> (bool, bool, Vec<parquet.BoundKey>) {
+            plan_schema_for_specs(meta, files[idx0], t, bound, sfs, fields, cols, tags)
+        })
+        std.sync.Shared.release<parquet.FileMetaData>(move m0)
+        plans.push(SchemaPlan { schema_id: sid, ok: ok, per_file_check: per_file, keys: keys.clone() })
+        if ok && !per_file {
+            fast_sid = sid
+            fast_keys = move keys
+        }
+        break
+    }
+    let hits: parquet.BoundsLookup = pool.lookup_footer_bounds(urls, fast_sid, fast_keys)
+    defer hits.free()
+    let to_keep: Vec<(str, parquet.BoundKey, parquet.ColumnBound)> = []
+    for ti in 0..targets.len() {
+        let kind: u8 = hits.kind(ti)
+        if kind == 0 { continue }
+        let i: u64 = targets[ti]
+        let num_rows: u64 = hits.rows(ti)
+        let groups: u64 = hits.groups(ti)
+        if kind == 1 {
+            let bounds: Vec<parquet.ColumnBound> = hits.take_bounds(ti)
+            for c in 0..fields.len() { put_bound(mut files[i], fields[c].id, bounds[c]) }
+            if !files[i].counted && mark_counted {
+                files[i].rows = num_rows
+                files[i].groups = groups
+                files[i].one_group = groups == 1
+                files[i].counted = true
+            }
+            continue
+        }
+        let schema_id: u64 = hits.schema_id(ti)
+        let url: str = urls[ti].clone()
+        let plan_idx: Option<u64> = .None
+        for p in 0..plans.len() { if plans[p].schema_id == schema_id { plan_idx = .Some(p); break } }
+        let (ok, keys): (bool, Vec<parquet.BoundKey>) = if plan_idx is .Some(p) {
+            if !plans[p].ok {
+                (false, [])
+            } else if plans[p].per_file_check {
+                let ok_one: bool = hits.with_meta<bool>(ti, |m: parquet.FileMetaData| -> bool { check_specs_only(m, files[i], t, bound, sfs) })
+                (ok_one, if ok_one { plans[p].keys.clone() } else { [] })
+            } else {
+                (true, plans[p].keys.clone())
+            }
+        } else {
+            let (ok_new, pf_new, ks_new): (bool, bool, Vec<parquet.BoundKey>) = hits.with_meta<(bool, bool, Vec<parquet.BoundKey>)>(ti, |m: parquet.FileMetaData| -> (bool, bool, Vec<parquet.BoundKey>) {
+                plan_schema_for_specs(m, files[i], t, bound, sfs, fields, cols, tags)
+            })
+            plans.push(SchemaPlan { schema_id: schema_id, ok: ok_new, per_file_check: pf_new, keys: ks_new.clone() })
+            (ok_new, move ks_new)
+        }
+        if !ok { bad.push(i); continue }
+        let computed: Vec<Option<parquet.ColumnBound>> = hits.with_meta<Vec<Option<parquet.ColumnBound>>>(ti, |m: parquet.FileMetaData| -> Vec<Option<parquet.ColumnBound>> {
+            let res: Vec<Option<parquet.ColumnBound>> = Vec.with_capacity<Option<parquet.ColumnBound>>(fields.len())
+            for c in 0..fields.len() {
+                let bk: parquet.BoundKey = keys[c]
+                if bk.leaf == MISSING_LEAF {
+                    if !t.strict {
+                        res.push(.Some(parquet.ColumnBound { lo: .None, hi: .None, values: num_rows.to_i64(), nulls: num_rows.to_i64(), nans: 0 }))
+                    } else {
+                        res.push(.None)
+                    }
+                } else {
+                    res.push(compute_leaf_bound(m, bk.leaf, cols[c], fields[c], num_rows))
+                }
+            }
+            res
+        })
+        let complete_for_all: bool = true
+        for c in 0..fields.len() {
+            if computed[c] is .Some(b) {
+                put_bound(mut files[i], fields[c].id, b)
+                to_keep.push((url.clone(), keys[c], b.clone()))
+            } else if want_all && extra_ids.contains(fields[c].id) {
+                complete_for_all = false
+            }
+        }
+        if !files[i].counted && mark_counted && (!want_all || complete_for_all) {
+            files[i].rows = num_rows
+            files[i].groups = groups
+            files[i].one_group = groups == 1
+            files[i].counted = true
+        }
+    }
+    if to_keep.len() > 0 { pool.keep_footer_bounds(to_keep) }
+    bad
+}

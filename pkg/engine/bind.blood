@@ -117,6 +117,10 @@ priv struct ScopeColumn {
 /// What names mean at one level of nesting.
 priv struct Scope {
     priv columns: Vec<ScopeColumn>,
+    /// Indices into `columns` by lowercased `name` and `also`, built once `FROM` finishes for wide scopes.
+    priv by_name: Map<str, Vec<u64>> = Map.new(),
+    priv by_also: Map<str, Vec<u64>> = Map.new(),
+    priv indexed: bool = false,
     /// How many queries in its `FROM` have no alias.
     priv unnamed: u64 = 0,
     /// The select list's own names, which other clauses may use where no column has them.
@@ -128,6 +132,24 @@ priv struct Scope {
     priv select: bool = false,
     /// How many SELECTs around it are passed over by names that aren't found up to here: see [[sql.Query.aside]].
     priv aside: u64 = 0,
+}
+
+/// Indexes `s.columns` by the [[name_key]] of each column once a wide `FROM` scope is complete.
+priv fn index_scope(mut s: Scope) {
+    if s.indexed || s.columns.len() < 16 { return }
+    for i in 0..s.columns.len() {
+        let key: str = name_key(s.columns[i].name)
+        let list: Vec<u64> = s.by_name.lookup(key) ?? []
+        list.push(i)
+        s.by_name.insert(move key, move list)
+        if s.columns[i].also.len() > 0 {
+            let akey: str = name_key(s.columns[i].also)
+            let alist: Vec<u64> = s.by_also.lookup(akey) ?? []
+            alist.push(i)
+            s.by_also.insert(move akey, move alist)
+        }
+    }
+    s.indexed = true
 }
 
 priv struct CteName {
@@ -176,6 +198,8 @@ priv struct Attach {
 /// Aggregates and window calls found while binding one `SELECT`'s expressions.
 priv struct Calls {
     priv aggs: Vec<exec.Agg>,
+    /// Indices into `aggs` by structural hash of `(kind, distinct, arg, filter)`.
+    priv agg_index: Map<u64, Vec<u64>> = Map.new(),
     priv windows: Vec<exec.WindowCall>,
     /// The row patterns of windows, each with the place of the window in the text.
     priv patterns: Vec<(u64, Matcher, exec.Matching)> = [],
@@ -1022,6 +1046,7 @@ priv fn ends_so(whole: Vec<str>, path: Vec<str>) -> bool {
 
 /// The column that each item of a select list reads as it is, with its table.
 priv fn paths_read(b: Binder, items: Vec<sql.SelectItem>) -> Vec<Vec<KnownAs>> {
+    if !items.any(|i: sql.SelectItem| -> bool { i.expr is .Column { .. } }) { return [[] for _ in items] }
     let columns: Vec<ScopeColumn> = b.scopes[b.scopes.len() - 1].columns.clone()
     // What `expand_stars` wrote names a column by its id, and there can be thousands.
     let places: Map<str, u64> = Map.new()
@@ -1715,7 +1740,7 @@ priv fn add_columns(mut b: Binder, table: str, made: Vec<Output>, names: Vec<str
     for i in 0..made.len() {
         let name: str = if i < names.len() { names[i].clone() } else { made[i].name.clone() }
         // A name that is there already gets a number, as in DuckDB.
-        let low: str = std.text.lower(name)
+        let low: str = name_key(name)
         if !seen.contains(low) {
             seen.insert(move low, 0)
             b.scopes[top].columns.push(ScopeColumn { table: table.clone(), name: move name, id: made[i].id, merged: false })
@@ -1728,7 +1753,7 @@ priv fn add_columns(mut b: Binder, table: str, made: Vec<Output>, names: Vec<str
         while seen.contains(cur_low) {
             n = std.num.max(n, seen.lookup(whole_low) ?? 0) + 1
             name = "${whole}_$n"
-            cur_low = std.text.lower(name)
+            cur_low = name_key(name)
         }
         seen.insert(move whole_low, n - 1)
         seen.insert(move cur_low, 0)
@@ -2297,11 +2322,30 @@ priv fn fields_of_keys(mut b: Binder, all: Vec<ScopeColumn>, keys: Vec<exec.Ex>)
     (move ids, move out)
 }
 
+/// Whether `e` reads any column in `ids`, without cloning `ids` on recursion.
+priv fn touches_set(e: exec.Ex, ids: Set<u64>) -> bool {
+    if e.op == .Col { return ids.contains(e.v.to_u64()) }
+    for a in e.args { if touches_set(a, ids) { return true } }
+    false
+}
+
 /// Refuses columns of the input that a grouped query can no longer see.
 priv fn check_grouped(b: Binder, e: exec.Ex, input: Vec<u64>) fails { exec.Error } {
-    for c in e.column_list() {
+    if e.op == .Col {
+        let c: u64 = e.v.to_u64()
         if input.contains(c) { fail wrong("${b.columns[c].name} must be in GROUP BY or inside an aggregate") }
+        return
     }
+    for a in e.args { check_grouped(b, a, input)? }
+}
+
+priv fn check_grouped_set(b: Binder, e: exec.Ex, input: Set<u64>) fails { exec.Error } {
+    if e.op == .Col {
+        let c: u64 = e.v.to_u64()
+        if input.contains(c) { fail wrong("${b.columns[c].name} must be in GROUP BY or inside an aggregate") }
+        return
+    }
+    for a in e.args { check_grouped_set(b, a, input)? }
 }
 
 priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Plan, Vec<Output>) fails { exec.Error } {
@@ -2347,30 +2391,37 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
         }
     }
     // The select list's names, for the clauses that may use them. They are bound where they are used.
+    index_scope(mut b.scopes[top])
     let items: Vec<sql.SelectItem> = expand_stars(mut b, s.items)?
     let order: Vec<sql.OrderItem> = numbered_order(each_order(mut b, by)?, items.len())
     let on: Vec<sql.Expr> = each_of(mut b, s.on)?
-    let all: sql.Select = s.clone()
-    all.items = items.clone()
     b.calls.push(Calls { scope: .Some(top), ..new_calls("WHERE") })
-    let preds: Vec<exec.Ex> = []
-    let named: Aliases = if s.filter.len() > 0 { names_of(b, items) } else { Aliases {} }
-    for f in each_of(mut b, s.filter)? {
-        let e: sql.Expr = named.put(f)?
+    let keys: Vec<exec.Ex> = []
+    let sets: Vec<Vec<u64>> = []
+    if s.filter.len() > 0 || s.group.len() > 0 {
+        let all: sql.Select = s.clone()
+        all.items = items.clone()
+        let preds: Vec<exec.Ex> = []
+        let named: Aliases = if s.filter.len() > 0 { names_of(b, items) } else { Aliases {} }
+        for f in each_of(mut b, s.filter)? {
+            let e: sql.Expr = named.put(f)?
+            note_aliases(mut b, all)
+            condition(mut b, e)?.conjuncts(mut preds)
+        }
+        plan = filtered(mut b, plan, preds)
+        b.calls[b.calls.len() - 1].refuse = "GROUP BY"
         note_aliases(mut b, all)
-        condition(mut b, e)?.conjuncts(mut preds)
+        if s.group.len() > 0 { b.calls[b.calls.len() - 1].keyed_from = .Some(b.params.len()) }
+        let (ks, ss) = bind_groups(mut b, all)?
+        keys = move ks
+        sets = move ss
+        if keys.len() > 0 { plan = attached(mut b, plan) }
+        // Reading the names of the select list has bound its UNNESTs. Only those that rows are grouped by come before windows.
+        let used: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in b.calls[b.calls.len() - 1].spreads if keys.any(|k: exec.Ex| -> bool { k.touches([id]) })]
+        b.calls[b.calls.len() - 1].spreads = move used
+        plan = spread(mut b, plan, b.calls[b.calls.len() - 1].spreads.clone(), b.calls[b.calls.len() - 1].levels.clone())?
     }
-    plan = filtered(mut b, plan, preds)
-    b.calls[b.calls.len() - 1].refuse = "GROUP BY"
-    note_aliases(mut b, all)
-    if s.group.len() > 0 { b.calls[b.calls.len() - 1].keyed_from = .Some(b.params.len()) }
-    let (keys, sets) = bind_groups(mut b, all)?
-    if keys.len() > 0 { plan = attached(mut b, plan) }
-    // Reading the names of the select list has bound its UNNESTs. Only those that rows are grouped by come before windows.
-    let used: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in b.calls[b.calls.len() - 1].spreads if keys.any(|k: exec.Ex| -> bool { k.touches([id]) })]
-    let early: u64 = used.len()
-    b.calls[b.calls.len() - 1].spreads = move used
-    plan = spread(mut b, plan, b.calls[b.calls.len() - 1].spreads.clone(), b.calls[b.calls.len() - 1].levels.clone())?
+    let early: u64 = b.calls[b.calls.len() - 1].spreads.len()
     let input: Vec<u64> = plan.outputs()
     // Everything computed after grouping.
     b.calls[b.calls.len() - 1].keys = keys.clone()
@@ -2407,10 +2458,16 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     let calls: Calls = b.calls[b.calls.len() - 1].clone()
     b.calls.truncate(b.calls.len() - 1)
     // An alias can stand for one of the calls too.
-    let made: Vec<u64> = [w.id for w in calls.windows]
-    if made.len() > 0 && calls.inputs.any(|i: (u64, exec.Ex)| -> bool { i.1.touches(made) }) { fail wrong("a window call can't be used in another one") }
-    let summed: Vec<u64> = [a.id for a in calls.aggs]
-    if calls.aggs.any(|a: exec.Agg| -> bool { a.arg.any(|e: exec.Ex| -> bool { e.touches(summed) }) || a.filter.any(|e: exec.Ex| -> bool { e.touches(summed) }) }) { fail wrong("an aggregate can't be used in another one") }
+    if calls.windows.len() > 0 && calls.inputs.len() > 0 {
+        let made: Set<u64> = Set.new()
+        for w in calls.windows { let _ = made.insert(w.id) }
+        if calls.inputs.any(|i: (u64, exec.Ex)| -> bool { touches_set(i.1, made) }) { fail wrong("a window call can't be used in another one") }
+    }
+    if calls.aggs.len() > 0 {
+        let summed: Set<u64> = Set.new()
+        for a in calls.aggs { let _ = summed.insert(a.id) }
+        if calls.aggs.any(|a: exec.Agg| -> bool { a.arg.any(|e: exec.Ex| -> bool { touches_set(e, summed) }) || a.filter.any(|e: exec.Ex| -> bool { touches_set(e, summed) }) }) { fail wrong("an aggregate can't be used in another one") }
+    }
     // The number of each element that UNNEST gives within its row, where rows keep the order of a query below.
     let elements: Option<u64> = .None
     // Grouping, and everything after it in terms of its output.
@@ -2562,20 +2619,24 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
         }
         plan = with_items(b, Plan.Aggregate { input: move plan, agg: move agg }, after)
         for a in apart { plan = Plan.Join { left: move plan, right: a.plan.clone(), join: JoinInfo { kind: .Left, on: a.on.clone() } } }
-        let (read, fields): (Vec<u64>, Vec<exec.Ex>) = fields_of_keys(mut b, b.scopes[top].columns.clone(), keys)
-        if read.len() > 0 {
-            for e in mut exprs { e = e.replace(read, fields) }
-            for e in mut having { e = e.replace(read, fields) }
-            for e in mut qualify { e = e.replace(read, fields) }
-            for e in mut sort { e = e.replace(read, fields) }
+        if keys.len() > 0 {
+            let (read, fields): (Vec<u64>, Vec<exec.Ex>) = fields_of_keys(mut b, b.scopes[top].columns.clone(), keys)
+            if read.len() > 0 {
+                for e in mut exprs { e = e.replace(read, fields) }
+                for e in mut having { e = e.replace(read, fields) }
+                for e in mut qualify { e = e.replace(read, fields) }
+                for e in mut sort { e = e.replace(read, fields) }
+            }
+            for i in 0..exprs.len() { exprs[i] = regroup(exprs[i], keys, ids) }
+            for i in 0..having.len() { having[i] = regroup(having[i], keys, ids) }
+            for i in 0..qualify.len() { qualify[i] = regroup(qualify[i], keys, ids) }
+            for i in 0..sort.len() { sort[i] = regroup(sort[i], keys, ids) }
         }
-        for i in 0..exprs.len() { exprs[i] = regroup(exprs[i], keys, ids) }
-        for i in 0..having.len() { having[i] = regroup(having[i], keys, ids) }
-        for i in 0..qualify.len() { qualify[i] = regroup(qualify[i], keys, ids) }
-        for i in 0..sort.len() { sort[i] = regroup(sort[i], keys, ids) }
-        for e in exprs { check_grouped(b, e, input)? }
-        for e in having { check_grouped(b, e, input)? }
-        for e in sort { check_grouped(b, e, input)? }
+        let input_set: Set<u64> = Set.new()
+        for id in input { let _ = input_set.insert(id) }
+        for e in exprs { check_grouped_set(b, e, input_set)? }
+        for e in having { check_grouped_set(b, e, input_set)? }
+        for e in sort { check_grouped_set(b, e, input_set)? }
     }
     plan = if having.len() > 0 { filtered(mut b, plan, having) } else { attached(mut b, plan) }
     if calls.windows.len() + calls.patterns.len() > 0 {
