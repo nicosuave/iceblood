@@ -1,0 +1,232 @@
+/// Metadata-only external file tables (`CREATE TABLE ... [PARTITIONED BY (...)] WITH (format = 'csv', location = '...')`).
+/// Table metadata is stored in the database folder without writing into `location`, and `DROP TABLE` leaves files in `location` intact.
+namespace engine
+
+priv const EXT_OPTION_PREFIX: str = "option."
+
+/// Whether `options` declares an external file format (anything other than `iceberg`).
+priv fn has_external_format(options: Vec<(str, str)>) -> bool {
+    for (k, v) in options {
+        if std.text.lower(k) == "format" && std.text.lower(v) != "iceberg" { return true }
+    }
+    false
+}
+
+/// Normalizes and validates an external table format name.
+priv fn external_format_name(raw: str) -> str fails { Error } {
+    let low: str = std.text.lower(raw.trim())
+    if low is "csv" | "tsv" | "parquet" | "json" | "ndjson" { return low }
+    fail .Unsupported { what: "external table format '$raw'; supported formats are csv, tsv, parquet, json and ndjson" }
+}
+
+/// Validates `CREATE TABLE ... WITH (format = '...', location = '...')` and builds the `iceblood.external.*` table properties.
+priv fn external_table_props(j: Job, c: sql.CreateTable, columns: Vec<ledger.NewColumn>, own: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> Vec<(str, str)> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if c.query.len() > 0 { fail said("an external table can't be created from a query") }
+    if in_catalog(c.name, lake) { fail .Unsupported { what: "external file tables in an Iceberg catalog; attach a local or :memory: database, or use CREATE TEMP TABLE" } }
+    may_open(lake)?
+    let fmt: str = ""
+    let location: str = ""
+    let extra: Vec<(str, str)> = []
+    for (k, v) in c.options {
+        let low: str = std.text.lower(k)
+        match low {
+            "format" => { fmt = external_format_name(v)? }
+            "location" => { location = v.clone() }
+            key if key == CODEC_KEY => {}
+            _ => {
+                if extra.any(|x: (str, str)| -> bool { x.0 == low }) { fail said("CREATE TABLE has the option $k twice") }
+                extra.push((move low, v.clone()))
+            }
+        }
+    }
+    if location.len() == 0 { fail said("CREATE TABLE with format '$fmt' requires a location option") }
+    check_place(mut lake, "location", location, own, pool)?
+    let parts: Vec<ledger.NewPart> = parts_of(j, c.parts)?
+    for p in parts {
+        if p.transform != .Identity { fail said("external tables support only identity PARTITIONED BY columns") }
+    }
+    let part_names: Vec<str> = [p.column.clone() for p in parts]
+    let data_count: u64 = 0
+    for col in columns {
+        let is_part: bool = part_names.any(|n: str| -> bool { std.text.eq_ignore_ascii_case(n, col.name) })
+        if is_part {
+            let t_sql: str = external_column_sql(col)
+            if type_called(t_sql) is .None { fail said("external table partition column ${col.name} can't have the type $t_sql") }
+        } else { data_count += 1 }
+    }
+    if data_count == 0 { fail said("an external table needs at least one non-partition column") }
+    validate_external_options(fmt, extra) catch { e => fail located(j.text, e) }
+    let resolved: str = whole_path(location)?
+    let out: Vec<(str, str)> = [
+        ("${iceberg.EXTERNAL_KEY}format", fmt),
+        ("${iceberg.EXTERNAL_KEY}location", resolved),
+    ]
+    for (k, v) in extra { out.push(("${iceberg.EXTERNAL_KEY}${EXT_OPTION_PREFIX}$k", v.clone())) }
+    out
+}
+
+/// SQL type string for a `ledger.NewColumn` during CREATE TABLE validation.
+priv fn external_column_sql(col: ledger.NewColumn) -> str {
+    if col.declared.len() == 1 { return col.declared[0].clone() }
+    match col.typ {
+        .One { name } => match name {
+            "string" => "VARCHAR",
+            "long" => "BIGINT",
+            "int" => "INTEGER",
+            "boolean" => "BOOLEAN",
+            "date" => "DATE",
+            "timestamp" => "TIMESTAMP",
+            "timestamptz" => "TIMESTAMPTZ",
+            other => other.clone(),
+        },
+        _ => "",
+    }
+}
+
+/// Options that conflict with schema / partitioning declared in `CREATE TABLE`.
+priv fn is_ddl_owned_option(key: str) -> bool {
+    key is "columns" | "names" | "column_names" | "types" | "dtypes" | "column_types" | "schema"
+        | "hive_partitioning" | "hive_types" | "hive_types_autocast" | "filename" | "union_by_name"
+        | "store_rejects" | "rejects_table" | "rejects_scan" | "rejects_limit" | "rejects_line_size_limit"
+}
+
+/// Validates format-specific options by applying them to the corresponding reader option struct.
+priv fn validate_external_options(fmt: str, options: Vec<(str, str)>) fails { exec.Error } {
+    let b: Binder = new_binder([], [])
+    for (k, _) in options {
+        if is_ddl_owned_option(k) { fail wrong("option $k can't be set on an external table; declare columns and PARTITIONED BY in CREATE TABLE") }
+    }
+    match fmt {
+        "csv" | "tsv" => {
+            let o = CsvOptions {}
+            apply_csv_external_options(mut o, mut b, fmt, options)?
+            check_csv_options(o, "CREATE TABLE", 0)?
+        }
+        "json" | "ndjson" => {
+            let o = JsonOptions { layout: if fmt == "ndjson" { .Lines } else { .Auto } }
+            for (k, v) in options { set_json_option(mut o, mut b, k, .Text { value: v.clone() }, "CREATE TABLE", 0)? }
+        }
+        "parquet" => {
+            let o = FileOptions {}
+            for (k, v) in options { set_file_option(mut o, mut b, k, .Text { value: v.clone() }, "CREATE TABLE", 0)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn apply_csv_external_options(mut o: CsvOptions, mut b: Binder, fmt: str, options: Vec<(str, str)>) fails { exec.Error } {
+    for (k, v) in options { set_csv_option(mut o, mut b, k, .Text { value: v.clone() }, "CREATE TABLE", 0)? }
+    if fmt == "tsv" && o.told.given.delim is .None { o.told.given.delim = .Some(b"\t".to_vec()) }
+}
+
+/// Fails if `o`, called `name`, reads files that iceblood doesn't own.
+priv fn refuse_external(o: ledger.Open, name: Vec<str>) fails { Error } { if o.table.external is .Some(_) { fail said("external table ${name[name.len() - 1]} is read-only") } }
+
+/// Adds `t` to `out`, expanding external file tables through [[open_external_table]].
+priv fn push_opened_table(t: TableInfo, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if t.table.external is .Some(ext) {
+        // Whoever can write to a catalog could otherwise have any file read here.
+        if in_catalog(t.path, lake) { fail .Unsupported { what: "external file tables in an Iceberg catalog" } }
+        open_external_table(t.path, t.table, ext, mut lake, pool, mut out)?
+    } else { out.push(t.clone()) }
+}
+
+/// Discovers files for an external table location according to its format, deduplicated and sorted by path.
+priv fn find_external_files(patterns: Vec<str>, format: str, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let endings: Vec<str> = match format {
+        "csv" => [".csv"],
+        "tsv" => [".tsv"],
+        "parquet" => [".parquet"],
+        "json" | "ndjson" => [".ndjson", ".jsonl", ".json"],
+        _ => [""],
+    }
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    for ending in endings {
+        let found: Vec<scan.PlainFile> = scan.find_files(patterns, ending, true, pool) catch { e => fail located("", file_error(e)) }
+        for f in found {
+            if seen.insert(f.name.clone()) { paths.push(f.name.clone()) }
+        }
+    }
+    paths.sort()
+    paths
+}
+
+/// Opens the external file table `table` (`ext`) at `path`, adding its backing scan and projection to `out`.
+priv fn open_external_table(path: Vec<str>, table: tabular.Table, ext: tabular.External, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if out.any(|x: TableInfo| -> bool { x.path == path }) { return }
+    may_open(lake)?
+    let patterns: Vec<str> = allowed_patterns(lake.lockdown, [ext.location.clone()]) catch { e => fail located("", e) }
+    let top: Vec<tabular.Field> = [f.clone() for f in table.fields if !f.inside && !f.hidden]
+    let part_ids: Vec<i32> = if table.specs.len() > 0 { [pf.source_id for pf in table.specs[0].fields] } else { [] }
+    let data_cols: Vec<(str, str)> = []
+    let hive_types: Vec<(str, tabular.Type, str)> = []
+    for f in top {
+        let typ_sql: str = field_type_text(f)
+        if part_ids.contains(f.id) {
+            let .Some(ht) = type_called(typ_sql) else { fail said("external table partition column ${f.name} can't have the type $typ_sql") }
+            hive_types.push((f.name.clone(), ht, width_called(typ_sql)))
+        } else {
+            data_cols.push((f.name.clone(), csv_type_name(typ_sql)))
+        }
+    }
+    let files: Vec<str> = find_external_files(patterns, ext.format, pool)?
+    if files.len() == 0 {
+        let empty: sql.Query = empty_external_query(top) catch { e => fail located("", e) }
+        out.push(TableInfo { path: path.clone(), table: table.clone(), instead: [move empty] })
+        return
+    }
+    // Prefix with `\0external` so `ViewInfo.front` leaves it unqualified when queried inside a view.
+    let inner: Vec<str> = ["\0external"]
+    inner.append_cloned(path)
+    let fopt = FileOptions {
+        hive: .Some(hive_types.len() > 0),
+        hive_types: hive_types.clone(),
+        hive_guess: false,
+        allow_empty: true,
+    }
+    let b: Binder = new_binder([], [])
+    match ext.format {
+        "csv" | "tsv" => {
+            let o = CsvOptions { files: move fopt, columns: move data_cols }
+            apply_csv_external_options(mut o, mut b, ext.format, ext.options) catch { e => fail located("", e) }
+            open_csv(inner, files, o, pool, mut out, lake.lockdown) catch { e => fail located("", e) }
+        }
+        "json" | "ndjson" => {
+            let o = JsonOptions { files: move fopt, columns: move data_cols, layout: if ext.format == "ndjson" { .Lines } else { .Auto } }
+            for (k, v) in ext.options { set_json_option(mut o, mut b, k, .Text { value: v.clone() }, "CREATE TABLE", 0) catch { e => fail located("", e) } }
+            let _ = open_json(inner, files, o, pool, mut out, lake.lockdown) catch { e => fail located("", e) }
+        }
+        "parquet" => {
+            for (k, v) in ext.options { set_file_option(mut fopt, mut b, k, .Text { value: v.clone() }, "CREATE TABLE", 0) catch { e => fail located("", e) } }
+            let sets: Vec<FileSet> = []
+            open_set(inner, patterns, fopt, RowsAsked { number: false, group: false, bytes: lake.reads_bytes() }, scan.Sighted.none(), lake.mentioned, pool, mut sets, mut out, lake.lockdown) catch { e => fail located("", e) }
+        }
+        other => fail .Unsupported { what: "external table format '$other'" },
+    }
+    let projected: sql.Query = project_external_query(inner, top, part_ids, ext.format == "parquet") catch { e => fail located("", e) }
+    out.push(TableInfo { path: path.clone(), table: table.clone(), instead: [move projected] })
+}
+
+/// Empty result with the exact declared columns and types when no files exist at `location` yet.
+priv fn empty_external_query(fields: Vec<tabular.Field>) -> sql.Query fails { exec.Error } {
+    let items: Vec<sql.SelectItem> = []
+    for f in fields {
+        let to: sql.TypeName = type_of_text(csv_type_name(field_type_text(f)))?
+        items.push(sql.SelectItem { expr: .Cast { arg: .Null, to: move to }, alias: f.name.clone(), text: "" })
+    }
+    sql.select_from(move items, [], [.Bool(false)])
+}
+
+/// Projects columns of the opened external reader in the exact order declared by `CREATE TABLE`.
+priv fn project_external_query(inner: Vec<str>, fields: Vec<tabular.Field>, part_ids: Vec<i32>, cast_data: bool) -> sql.Query fails { exec.Error } {
+    let items: Vec<sql.SelectItem> = []
+    for f in fields {
+        let col: sql.Expr = .Column { path: [f.name.clone()], at: 0 }
+        let expr: sql.Expr = if cast_data && !part_ids.contains(f.id) {
+            .Cast { arg: move col, to: type_of_text(csv_type_name(field_type_text(f)))? }
+        } else { move col }
+        items.push(sql.SelectItem { expr: move expr, alias: f.name.clone(), text: "" })
+    }
+    sql.select_from(move items, [.Table { path: inner.clone(), alias: "t", columns: [], at: 0 }], [])
+}

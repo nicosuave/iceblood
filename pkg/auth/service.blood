@@ -1,0 +1,195 @@
+/// Finds out who sends a credential, and which scopes the rules give them.
+namespace auth
+
+/// Cached JWKS per configured OIDC issuer, supplied by the server's background refresh ring.
+@derive(Eq, Show)
+pub struct IssuerKeys {
+    pub issuer: str,
+    pub keys: Vec<oauth.Key>,
+}
+
+/// Maximum bearer token length (16 KiB).
+priv const MAX_BEARER_LEN: u64 = 16_384
+/// Clock skew allowance for `nbf` and `iat` only. Expiry (`exp`) has zero grace skew.
+priv const CLOCK_SKEW_SECS: i64 = 60
+
+/// Evaluates server-side conjunctive `PolicyRule`s against `principal`, returning granted scopes.
+pub fn evaluate_policy(principal: Principal, rules: Vec<PolicyRule>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rules {
+        if r.provider.len() > 0 && r.provider != principal.provider_id { continue }
+        if r.subject.len() > 0 && r.subject != principal.subject { continue }
+        if r.tenant.len() > 0 && r.tenant != principal.tenant_id { continue }
+        if r.group.len() > 0 && !principal.groups.contains(r.group) { continue }
+        for s in r.scopes { if !out.contains(s) { out.push(s.clone()) } }
+    }
+    out
+}
+
+/// Disjoint bearer authentication (zero fallback across profiles).
+/// - 3-part JWT -> peek unverified `iss` -> capability issuer OR exact configured OIDC profile.
+/// - Without dots -> API key.
+pub fn authenticate_bearer(config: Config, token: str, keys: Vec<IssuerKeys>, now: i64) -> SecurityContext fails { Error } {
+    if token.len() == 0 { fail .Missing { why: "bearer token is required" } }
+    if token.len() > MAX_BEARER_LEN { fail .Unauthenticated { why: "bearer token is too long" } }
+    // The server's own token may have any form.
+    if config.static_token.len() > 0 && std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(config.static_token)) {
+        return static_token_context()
+    }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() == 3 {
+        let iss: str = oauth.peek_issuer(token) ?? fail .Unauthenticated { why: "JWT has no issuer claim" }
+        if config.capability is .Some(cap) && cap.issuer == iss {
+            return verify_capability(cap, token, now)?
+        }
+        for p in config.oidc {
+            if p.issuer == iss {
+                return verify_oidc(config, p, token, keys_for(p, keys), "", now)?
+            }
+        }
+        fail .Unauthenticated { why: "unknown token issuer" }
+    }
+    if parts.len() > 1 { fail .Unauthenticated { why: "unsupported token envelope" } }
+    let digest: str = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    for k in config.api_keys {
+        if std.crypto.ct_eq(std.bytes.of_str(digest), std.bytes.of_str(k.sha256_hex)) {
+            let p = Principal {
+                id: "api-key~${k.subject}", subject: k.subject.clone(), provider_id: "api-key",
+                kind: .Service, tenant_id: k.tenant_id.clone(), groups: k.groups.clone(), auth_method: .ApiKey,
+            }
+            let scopes: Vec<str> = k.scopes.clone()
+            for s in evaluate_policy(p, config.rules) { if !scopes.contains(s) { scopes.push(s.clone()) } }
+            return SecurityContext { principal: p, grant: ExecutionGrant { scopes: scopes }, binding_id: derive_binding_id("api-key", k.subject) }
+        }
+    }
+    fail .Unauthenticated { why: "invalid bearer token" }
+}
+
+/// Verifies an OIDC ID token (for Browser SSO callback/renewal) including exact `nonce` check when provided.
+pub fn authenticate_oidc_id_token(config: Config, profile_name: str, token: str, keys: Vec<IssuerKeys>, expected_nonce: str, now: i64) -> SecurityContext fails { Error } {
+    let bare: str = if profile_name.starts_with("oidc:") { profile_name[5..profile_name.len()].clone() } else { profile_name.clone() }
+    for p in config.oidc {
+        if p.name == bare {
+            return verify_oidc(config, p, token, keys_for(p, keys), expected_nonce, now)?
+        }
+    }
+    fail .Unauthenticated { why: "unknown OIDC profile $profile_name" }
+}
+
+priv fn keys_for(p: OidcProfile, fetched: Vec<IssuerKeys>) -> Vec<oauth.Key> {
+    let out: Vec<oauth.Key> = p.inline_jwks.clone()
+    for f in fetched {
+        if f.issuer == p.issuer {
+            for k in f.keys { out.push(k.clone()) }
+        }
+    }
+    out
+}
+
+priv fn verify_oidc(config: Config, p: OidcProfile, token: str, keys: Vec<oauth.Key>, expected_nonce: str, now: i64) -> SecurityContext fails { Error } {
+    let types: Vec<str> = if p.access_token_type.len() > 0 { [p.access_token_type.clone()] } else { ["jwt", "at+jwt", "application/at+jwt"] }
+    let raw: Vec<u8> = oauth.verify_raw(token, keys, p.algorithms, types) catch {
+        oauth.Refused.NewKey => fail .UnknownKey { issuer: p.issuer.clone() },
+        oauth.Refused.Bad { what } => fail .Unauthenticated { why: what },
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    if json_str(c, "iss") != .Some(p.issuer.clone()) { fail .Unauthenticated { why: "token issuer mismatch" } }
+    let auds: Vec<str> = json_strs(c, "aud")
+    if !auds.any(|a: str| -> bool { p.audiences.contains(a) }) { fail .Unauthenticated { why: "token audience mismatch" } }
+    let exp: i64 = json_i64(c, "exp") ?? fail .Unauthenticated { why: "token has no exp claim" }
+    // Hard expiry check (zero grace skew on exp).
+    if now >= exp { fail .Unauthenticated { why: "token has expired" } }
+    if json_i64(c, "nbf") is .Some(nbf) && now + CLOCK_SKEW_SECS < nbf { fail .Unauthenticated { why: "token is not valid yet" } }
+    if json_i64(c, "iat") is .Some(iat) && now + CLOCK_SKEW_SECS < iat { fail .Unauthenticated { why: "token issued in the future" } }
+    if p.token_use.len() > 0 && json_str(c, "token_use") != .Some(p.token_use.clone()) {
+        fail .Unauthenticated { why: "token_use claim mismatch" }
+    }
+    if expected_nonce.len() > 0 && json_str(c, "nonce") != .Some(expected_nonce.clone()) {
+        fail .Unauthenticated { why: "ID token nonce mismatch" }
+    }
+    for pair in p.required_claims { check_required_claim(c, pair.0, pair.1)? }
+    let sub: str = ""
+    for sc in p.subject_claims {
+        if json_str(c, sc) is .Some(v) && v.len() > 0 { sub = v; break }
+    }
+    if sub.len() == 0 && !p.trust_token_scopes { fail .Unauthenticated { why: "token missing subject claim" } }
+    let groups: Vec<str> = []
+    if p.groups_claim.len() > 0 {
+        for g in json_strs(c, p.groups_claim) {
+            if !valid_group_name(g) { fail .Unauthenticated { why: "token contains invalid group name" } }
+            // Only the provider's roles are called that.
+            if g.starts_with("role:") { continue }
+            if !groups.contains(g) { groups.push(g.clone()) }
+        }
+    }
+    if p.roles_claim.len() > 0 {
+        for r in json_strs(c, p.roles_claim) {
+            let prefixed: str = "role:$r"
+            if !valid_group_name(prefixed) { fail .Unauthenticated { why: "token contains invalid role name" } }
+            if !groups.contains(prefixed) { groups.push(prefixed) }
+        }
+    }
+    let provider_id: str = "oidc:${p.name}"
+    let principal = Principal {
+        id: "oidc~${p.name}~$sub", subject: sub.clone(), provider_id: provider_id.clone(),
+        kind: .Human, tenant_id: if p.tenant_claim.len() > 0 { json_str(c, p.tenant_claim) ?? "" } else { "" },
+        email: if p.email_claim.len() > 0 { json_str(c, p.email_claim) ?? "" } else { "" },
+        groups: groups, auth_method: .OidcToken,
+    }
+    // Policy-driven by default; external token scopes are ignored unless trust_token_scopes (legacy MCP mode).
+    let scopes: Vec<str> = evaluate_policy(principal, config.rules)
+    if p.trust_token_scopes {
+        for key in ["scope", "scp"] {
+            for t in json_strs(c, key) {
+                for s in t.split(" ") { if (s == SCOPE_MCP_READ || s == SCOPE_MCP_WRITE) && !scopes.contains(s) { scopes.push(s.clone()) } }
+            }
+        }
+    }
+    let sid: str = json_str(c, "sid") ?? ""
+    let client_id: str = json_str(c, "client_id") ?? json_str(c, "azp") ?? ""
+    let jti: str = json_str(c, "jti") ?? ""
+    let bind_sub: str = if sub.len() > 0 { sub } else if sid.len() > 0 { "sid:$sid" } else { token.clone() }
+    SecurityContext {
+        principal: principal,
+        grant: ExecutionGrant { scopes: scopes, expires_at: .Some(exp), token_id: jti, mcp_only: p.mcp_only },
+        binding_id: derive_binding_id(provider_id, bind_sub),
+        client_id: client_id,
+        session_id: sid,
+    }
+}
+
+/// What user `username`'s password is checked with, and who they are. An unknown user gets a verifier that nothing passes, made from
+/// `process_secret`, so that checking takes as long and says as much as with a wrong password.
+pub fn lookup_scram_user(
+    config: Config,
+    mut temp_scram: TempScramStore,
+    process_secret: [u8],
+    username: str,
+    now: i64,
+) -> (ScramVerifier, Option<SecurityContext>) {
+    if username.starts_with(TEMP_PREFIX) {
+        if temp_scram.lookup(username, now) is .Some((v, ctx)) { return (v, .Some(ctx)) }
+    }
+    for u in config.users {
+        if u.username == username { return (u.verifier.clone(), .Some(local_user_context(config, u))) }
+    }
+    let usual: u32 = if config.users.len() > 0 { config.users[0].verifier.iterations } else { DEFAULT_SCRAM_ITERATIONS }
+    (synthetic_verifier(process_secret, username, usual), .None)
+}
+
+priv fn local_user_context(config: Config, u: ScramUser) -> SecurityContext {
+    let p = Principal {
+        id: "local~${u.username}", subject: u.username.clone(), provider_id: "local",
+        kind: .Human, tenant_id: u.tenant_id.clone(), email: u.email.clone(),
+        groups: u.groups.clone(), auth_method: .LocalPassword,
+    }
+    let scopes: Vec<str> = u.scopes.clone()
+    for s in evaluate_policy(p, config.rules) { if !scopes.contains(s) { scopes.push(s.clone()) } }
+    SecurityContext { principal: p, grant: ExecutionGrant { scopes: scopes }, binding_id: derive_binding_id("local", u.username) }
+}
+
+priv fn check_required_claim(c: std.json.Cursor, rk: str, rv: str) fails { Error } {
+    let got: Result<Option<std.json.Cursor>, std.json.Bad> = try c.get_field(rk)
+    let .Ok(.Some(field)) = got else { fail .Unauthenticated { why: "missing required claim $rk" } }
+    if json_scalar_str(field) != .Some(rv.clone()) { fail .Unauthenticated { why: "required claim $rk mismatch" } }
+}

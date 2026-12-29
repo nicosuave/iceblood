@@ -1,0 +1,386 @@
+/// Who gets in with what, and what they may do then.
+namespace auth
+
+priv fn test_key(byte: u8) -> ([u8; 32], oauth.Key) fails { Error } {
+    let d: [u8; 32] = [0; 32]
+    d[31] = byte
+    let .Some(k) = oauth.key_from_p256_scalar("k$byte", d) else { fail .Unauthenticated { why: "bad test key" } }
+    (d, k)
+}
+
+priv fn make_test_config() -> (Config, [u8; 32], [u8; 32]) fails { Error } {
+    let (idp_d, idp_k) = test_key(7)?
+    let (cap_d, cap_k) = test_key(11)?
+    let cfg = Config {
+        static_token: "static-secret",
+        oidc: [OidcProfile {
+            name: "corp",
+            issuer: "https://idp.example.com",
+            audiences: ["iceblood"],
+            inline_jwks: [idp_k],
+            algorithms: ["ES256"],
+            subject_claims: ["oid", "sub"],
+            groups_claim: "groups",
+            roles_claim: "roles",
+            tenant_claim: "hd",
+            email_claim: "email",
+            required_claims: [("email_verified", "true")],
+        }],
+        api_keys: [ApiKeyEntry {
+            sha256_hex: std.enc.hex_str(std.crypto.sha256("ak_live_12345")),
+            subject: "ci-bot",
+            tenant_id: "acme",
+            groups: ["deploy"],
+            scopes: [SCOPE_EXECUTE.clone()],
+        }],
+        users: [ScramUser {
+            username: "alice",
+            verifier: ScramVerifier.from_password("hunter2", [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], MIN_SCRAM_ITERATIONS) catch { _ => fail .Unauthenticated { why: "bad test user" } },
+            tenant_id: "acme",
+            email: "alice@acme.test",
+            groups: ["analysts"],
+            scopes: [SCOPE_EXECUTE.clone(), SCOPE_TRANSACTION.clone()],
+        }],
+        rules: [
+            PolicyRule { provider: "oidc:corp", group: "analytics", scopes: [SCOPE_EXECUTE.clone()] },
+            PolicyRule { provider: "oidc:corp", group: "role:writer", scopes: [SCOPE_MUTATE.clone(), SCOPE_TRANSACTION.clone()] },
+        ],
+        capability: .Some(CapabilityConfig {
+            issuer: "https://sql.example.com/cap",
+            audience: "iceblood-cap",
+            kid: "k11",
+            signing_d: .Some(cap_d),
+            verify_keys: [cap_k],
+            ttl_seconds: 60,
+        }),
+        browser_sso: .Some(BrowserSsoConfig {
+            profile: "oidc:corp",
+            client_id: "iceblood-cli",
+            authorization_endpoint: "https://idp.example.com/authorize",
+            token_endpoint: "https://idp.example.com/token",
+            redirect_uri: "https://sql.example.com/auth/browser/callback",
+        }),
+        temp_scram: TempScramConfig { enabled: true, ttl_seconds: 300, max_credentials: 10, max_per_binding: 2 },
+    }
+    (cfg, idp_d, cap_d)
+}
+
+test "OIDC policy separation ignores external scope claims and maps groups and roles" {
+    let (cfg, idp_d, _) = make_test_config()?
+    // Token claims an external admin scope, which MUST be ignored.
+    let claims: str = "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"oid\":\"oid-1\",\"hd\":\"acme\",\"email\":\"a@acme.test\",\"email_verified\":true,\"groups\":[\"analytics\"],\"roles\":[\"writer\"],\"scope\":\"query:admin iceblood.write\",\"iat\":1000,\"nbf\":1000,\"exp\":2000}"
+    let tok: str = oauth.sign_es256("k7", "at+jwt", claims, idp_d)
+    let ctx: SecurityContext = authenticate_bearer(cfg, tok, [], 1500)?
+    assert ctx.principal.id == "oidc~corp~oid-1"
+    assert ctx.principal.subject == "oid-1"
+    assert ctx.principal.tenant_id == "acme"
+    assert ctx.principal.groups.contains("analytics") && ctx.principal.groups.contains("role:writer")
+    assert ctx.can_read() && ctx.can_write() && ctx.can_transact()
+    // Hard expiry: now == exp is expired (no grace skew).
+    assert (try authenticate_bearer(cfg, tok, [], 2000)).is_err()
+    // Header round-trip for front -> engine principal seam.
+    let encoded: str = ctx.encode_header()
+    let decoded: SecurityContext = decode_header(encoded) ?? { assert false; return }
+    assert decoded.principal.id == ctx.principal.id && decoded.binding_id == ctx.binding_id && decoded.principal.tenant_id == "acme"
+}
+
+test "a group of the provider that looks like a role isn't one" {
+    let (cfg, idp_d, _) = make_test_config()?
+    let claims: str = "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"oid\":\"o\",\"email_verified\":true,\"groups\":[\"analytics\",\"role:writer\"],\"exp\":2000}"
+    let ctx: SecurityContext = authenticate_bearer(cfg, oauth.sign_es256("k7", "at+jwt", claims, idp_d), [], 1500)?
+    assert ctx.can_read() && !ctx.can_write() && !ctx.principal.groups.contains("role:writer")
+}
+
+test "keys, capabilities that make no capabilities, and the server's own token" {
+    let (cfg, idp_d, _) = make_test_config()?
+    let api_ctx: SecurityContext = authenticate_bearer(cfg, "ak_live_12345", [], 1500)?
+    assert api_ctx.principal.id == "api-key~ci-bot" && api_ctx.can_read() && !api_ctx.can_write()
+    assert (try authenticate_bearer(cfg, "ak_live_12346", [], 1500)).is_err()
+    // A capability ends no later than what it was made from.
+    let .Some(cap_cfg) = cfg.capability else { assert false; return }
+    let soon: SecurityContext = api_ctx.clone()
+    soon.grant.expires_at = .Some(1530)
+    let minted: MintedCapability = mint_capability(cap_cfg, soon, "jti-1", 1500)?
+    assert minted.expires_at == 1530 && minted.expires_in == 30
+    let cap_ctx: SecurityContext = authenticate_bearer(cfg, minted.access_token, [], 1510)?
+    assert cap_ctx.principal.auth_method == .Capability && cap_ctx.principal.id == "api-key~ci-bot"
+    assert (try mint_capability(cap_cfg, cap_ctx, "jti-2", 1510)).is_err()
+    // Nobody vouches for another issuer.
+    let bad_tok: str = oauth.sign_es256("k7", "at+jwt", "{\"iss\":\"https://evil.example\",\"aud\":\"iceblood\",\"sub\":\"x\",\"exp\":2000}", idp_d)
+    assert (try authenticate_bearer(cfg, bad_tok, [], 1500)).is_err()
+    // ICEBLOOD_TOKEN may look like anything.
+    for own in ["static-secret", "with.two.dots", "one.dot"] {
+        cfg.static_token = own.clone()
+        assert authenticate_bearer(cfg, own, [], 1500)?.principal.auth_method == .StaticToken
+        assert (try authenticate_bearer(cfg, "${own}x", [], 1500)).is_err()
+    }
+}
+
+test "passwords, and those for a few minutes" {
+    let (cfg, _, _) = make_test_config()?
+    let secret: [u8] = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let temp: TempScramStore = TempScramStore.new(cfg.temp_scram)
+    let (v, who) = lookup_scram_user(cfg, mut temp, secret, "alice", 1000)
+    let .Some(alice) = who else { assert false; return }
+    assert alice.principal.id == "local~alice" && v.verify_password("hunter2") && !v.verify_password("hunter3") && !v.verify_password("")
+    // Nothing is right for someone who isn't there, and the answer is the same each time.
+    let (none, nobody) = lookup_scram_user(cfg, mut temp, secret, "ghost", 1000)
+    let (again, _) = lookup_scram_user(cfg, mut temp, secret, "ghost", 1001)
+    assert nobody is .None && !none.verify_password("") && !none.verify_password("ghost") && none.salt == again.salt
+    let t1: IssuedTempScram = temp.issue(alice, [1u8, 2, 3, 4], [5u8, 6, 7, 8, 9, 10], [1u8; 16], 1500)?
+    assert t1.username.starts_with(TEMP_PREFIX)
+    let _ = temp.issue(alice, [2u8, 2, 3, 4], [5u8, 6, 7, 8, 9, 11], [2u8; 16], 1500)?
+    assert (try temp.issue(alice, [3u8, 2, 3, 4], [5u8, 6, 7, 8, 9, 12], [3u8; 16], 1500)) is .Err(.Throttled { .. })
+    let (tv, tw) = lookup_scram_user(cfg, mut temp, secret, t1.username, 1500)
+    let .Some(same) = tw else { assert false; return }
+    assert tv.verify_password(t1.password) && same.binding_id == alice.binding_id
+    let (_, late) = lookup_scram_user(cfg, mut temp, secret, t1.username, 1500 + 300)
+    assert late is .None
+}
+
+test "a password that was right counts for a minute, for nobody else and no longer than its user" {
+    let (cfg, _, _) = make_test_config()?
+    let ctx: SecurityContext = authenticate_bearer(cfg, "ak_live_12345", [], 1000)?
+    let l: LoginLimiter = LoginLimiter.new()
+    let mark: [u8; 32] = password_mark("key", "alice", "pw")
+    assert l.passed(mark, 1000) is .None
+    l.keep(mark, ctx, 1000)
+    assert l.passed(mark, 1059) is .Some(_) && l.passed(mark, 1060) is .None
+    assert l.passed(password_mark("key", "alicep", "w"), 1000) is .None && l.passed(password_mark("yek", "alice", "pw"), 1000) is .None
+    let short: SecurityContext = ctx.clone()
+    short.grant.expires_at = .Some(1010)
+    l.keep(mark, short, 1000)
+    assert l.passed(mark, 1009) is .Some(_) && l.passed(mark, 1010) is .None
+    for i in 0..1100u64 { l.keep(password_mark("key", "u$i", "pw"), ctx, 1000) }
+    assert l.passed(password_mark("key", "u1099", "pw"), 1001) is .Some(_) && l.passed(password_mark("key", "u1", "pw"), 1001) is .None
+}
+
+test "Browser SSO PKCE double-binding and confirmation code" {
+    let (cfg, _, _) = make_test_config()?
+    let .Some(bcfg) = cfg.browser_sso else { assert false; return }
+    let broker: BrowserBroker = BrowserBroker.new()
+    let verifier: str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
+    let challenge: str = pkce_s256(verifier)
+    let started: BrowserStarted = broker.start(bcfg, challenge, "198.51.100.10:12345", 0, BrowserStartEntropy { login_id: "lid-1", state: "st-1", nonce: "nc-1", provider_verifier: "prov-ver-123456789012345678901234567890123456" }, 1000)?
+    assert started.authorization_url.contains("code_challenge_method=S256")
+    assert broker.poll_or_renew("lid-1", verifier, "", 1005) is .Pending
+    let consumed: ConsumedCallback = broker.consume_callback("st-1", 1010) ?? { assert false; return }
+    // State consumed once (replay refused).
+    assert broker.consume_callback("st-1", 1010) is .None
+    let code: str = broker.finish_callback(consumed, "id-token-jwt", 2500, [0x12u8, 0x34, 0x56, 0x78, 0x9a], 1010)
+    assert code.len() == 9 && code[4..5] == "-"
+    // Wrong confirmation code rejected; valid code (case/hyphen insensitive) succeeds; renewal works without code.
+    assert broker.poll_or_renew("lid-1", verifier, "0000-0000", 1015) is .Denied { status: 401, .. }
+    assert broker.poll_or_renew("lid-1", verifier, std.text.lower(code).replace("-", " "), 1016) is .Ready { id_token: "id-token-jwt", .. }
+    assert broker.poll_or_renew("lid-1", verifier, "", 1050) is .Ready { id_token: "id-token-jwt", .. }
+}
+
+test "a browser login begins only with a challenge that is one" {
+    assert is_s256(pkce_s256("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"))
+    for bad in ["", "short", "</script><script>alert(1)</script>aaaaaaaaaa", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        assert !is_s256(bad)
+        let (cfg, _, _) = make_test_config()?
+        let .Some(bcfg) = cfg.browser_sso else { assert false; return }
+        let broker: BrowserBroker = BrowserBroker.new()
+        assert (try broker.start(bcfg, bad, "198.51.100.10:1", 0, BrowserStartEntropy { login_id: "l", state: "s", nonce: "n", provider_verifier: "p" }, 1000)).is_err()
+    }
+}
+
+test "config validation fails closed on every unsafe invariant" {
+    let keys: str = "\"salt\":\"AAECAwQFBgcICQoLDA0ODw==\",\"stored_key\":\"abababababababababababababababababababababababababababababababab\",\"server_key\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\""
+    let bad_configs: Vec<str> = [
+        // Malformed JSON
+        "{not json",
+        // Duplicate OIDC profile name
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://a.example\",\"audiences\":[\"x\"]},{\"name\":\"a\",\"issuer\":\"https://b.example\",\"audiences\":[\"x\"]}]}",
+        // Duplicate OIDC issuer
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://dup.example\",\"audiences\":[\"x\"]},{\"name\":\"b\",\"issuer\":\"https://dup.example\",\"audiences\":[\"x\"]}]}",
+        // Plain HTTP OIDC issuer without allow_http
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"http://idp.example\",\"audiences\":[\"x\"]}]}",
+        // Unsupported JWT algorithm (alg=none / HS256)
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://idp.example\",\"audiences\":[\"x\"],\"algorithms\":[\"HS256\"]}]}",
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://idp.example\",\"audiences\":[\"x\"],\"algorithms\":[\"none\"]}]}",
+        // API key containing a dot (must remain disjoint from JWT envelopes)
+        "{\"api_keys\":{\"a.key.with.dots.in.it\":{\"subject\":\"s\",\"scopes\":[\"query:execute\"]}}}",
+        // Temp SCRAM TTL out of bounds (0 and > 600)
+        "{\"temporary_passwords\":{\"ttl_seconds\":0}}",
+        "{\"temporary_passwords\":{\"ttl_seconds\":601}}",
+        // Capability TTL out of bounds (0 and > 300) and missing keys
+        "{\"capability\":{\"issuer\":\"cap:1\",\"audience\":\"api\",\"ttl_seconds\":0}}",
+        "{\"capability\":{\"issuer\":\"cap:1\",\"audience\":\"api\",\"ttl_seconds\":301}}",
+        // Browser SSO missing capability signing config
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://idp.example\",\"audiences\":[\"x\"]}],\"browser_sso\":{\"profile\":\"a\",\"client_id\":\"c\",\"authorization_endpoint\":\"https://idp.example/auth\",\"token_endpoint\":\"https://idp.example/tok\",\"redirect_uri\":\"https://srv.example/auth/browser/callback\"}}",
+        // A user whose name is one of a temporary password, has too few iterations, or no verifier but a password
+        "{\"users\":{\"tmp_static\":{$keys,\"iterations\":4096}}}",
+        "{\"users\":{\"bob\":{$keys,\"iterations\":100}}}",
+        "{\"users\":{\"bob\":{\"password\":\"pass\"}}}",
+        // What isn't known, or of another type
+        "{\"acl\":{}}",
+        "{\"rule\":[]}",
+        "{\"rules\":{}}",
+        "{\"rules\":[{\"group\":\"a\",\"scope\":[\"query:execute\"]}]}",
+        "{\"rules\":[{\"group\":7,\"scopes\":[\"query:execute\"]}]}",
+        "{\"rules\":[{\"group\":\"a\",\"scopes\":\"query:execute\"}]}",
+        "{\"rules\":[{\"group\":\"a\",\"scopes\":[\"query:everything\"]}]}",
+        "{\"rules\":[{\"group\":\"a\"}]}",
+        "{\"rules\":[{\"provider\":\"oidc:nobody\",\"scopes\":[\"query:execute\"]}]}",
+        "{\"rules\":[],\"rules\":[]}",
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://a.example\"}]}",
+        // Keys that are short or no hash
+        "{\"api_keys\":{\"short\":{\"subject\":\"s\"}}}",
+        "{\"api_keys\":{\"sha256:abcd\":{\"subject\":\"s\"}}}",
+        "{\"api_keys\":{\"long-enough-as-a-key\":{}}}",
+    ]
+    for raw in bad_configs {
+        assert (try parse_config(std.bytes.of_str(raw))).is_err()
+    }
+    let good: Config = parse_config(std.bytes.of_str("{\"users\":{\"bob\":{$keys,\"iterations\":4096}},\"api_keys\":{\"long-enough-as-a-key\":{\"subject\":\"s\",\"scopes\":[\"query:execute\"]}},\"rules\":[{\"provider\":\"local\",\"scopes\":[\"query:mutate\"]}],\"temporary_passwords\":{}}"))?
+    assert good.users.len() == 1 && good.api_keys[0].sha256_hex == std.enc.hex_str(std.crypto.sha256("long-enough-as-a-key")) && good.rules.len() == 1 && good.temp_scram.enabled
+    // Capability issuer colliding with OIDC issuer fails validate_config.
+    let (cfg, _, _) = make_test_config()?
+    let dup: Config = cfg.clone()
+    if dup.capability is .Some(c) {
+        let collided: CapabilityConfig = c.clone()
+        collided.issuer = "https://idp.example.com"
+        dup.capability = .Some(collided)
+    }
+    assert (try validate_config(dup)).is_err()
+    // Browser SSO redirect_uri not ending in /auth/browser/callback fails validate_config.
+    let bad_redir: Config = cfg.clone()
+    if bad_redir.browser_sso is .Some(b) {
+        let nb: BrowserSsoConfig = b.clone()
+        nb.redirect_uri = "https://sql.example.com/callback"
+        bad_redir.browser_sso = .Some(nb)
+    }
+    assert (try validate_config(bad_redir)).is_err()
+}
+
+test "tokens and keys go over HTTPS, or over HTTP on this machine" {
+    for good in ["https://idp.example.com", "https://idp.example.com:8443/x?y", "http://127.0.0.1:9/x", "http://localhost", "http://LOCALHOST:80", "http://[::1]:9/x"] { assert url_ok(good, false) }
+    for bad in ["", "idp.example.com", "ftp://a", "https://", "https://:80", "http://idp.example.com", "http://127.0.0.1.example.com", "http://localhost.example.com/", "http://127.0.0.1@example.com", "http://localhost:80@example.com/", "https://a.example/\r\nX: y", "http://[::1].example.com", "http://127.0.0.1:x"] { assert !url_ok(bad, false) }
+    assert url_ok("http://idp.example.com", true) && !url_ok("http://", true)
+}
+
+test "JWT and multi-provider OIDC reject forgery, alg downgrade, cross-issuer keys, and bad claims" {
+    let (cfg, idp_d, cap_d) = make_test_config()?
+    let (idp2_d, idp2_k) = test_key(13)?
+    cfg.oidc.push(OidcProfile {
+        name: "partner",
+        issuer: "https://partner.example.com",
+        audiences: ["iceblood"],
+        inline_jwks: [idp2_k],
+        algorithms: ["ES256"],
+        groups_claim: "groups",
+    })
+    let good_claims: str = "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"groups\":[\"analytics\"],\"iat\":1000,\"nbf\":1000,\"exp\":2000}"
+    let good_tok: str = oauth.sign_es256("k7", "at+jwt", good_claims, idp_d)
+    assert (try authenticate_bearer(cfg, good_tok, [], 1500)).is_ok()
+
+    // alg=none unsigned token rejected.
+    let none_hdr: str = oauth.base64url_encode(std.bytes.of_str("{\"alg\":\"none\",\"typ\":\"JWT\"}"))
+    let pay_b64: str = oauth.base64url_encode(std.bytes.of_str(good_claims))
+    assert (try authenticate_bearer(cfg, "$none_hdr.$pay_b64.", [], 1500)).is_err()
+
+    // HS256 downgrade rejected.
+    let hs_hdr: str = oauth.base64url_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"kid\":\"k7\",\"typ\":\"JWT\"}"))
+    assert (try authenticate_bearer(cfg, "$hs_hdr.$pay_b64.AAAA", [], 1500)).is_err()
+
+    // Tampered signature rejected.
+    let parts: Vec<str> = good_tok.split(".")
+    let flipped_sig: str = if parts[2].starts_with("A") { "B${parts[2][1..parts[2].len()]}" } else { "A${parts[2][1..parts[2].len()]}" }
+    assert (try authenticate_bearer(cfg, "${parts[0]}.${parts[1]}.$flipped_sig", [], 1500)).is_err()
+
+    // Tampered payload rejected.
+    let evil_pay: str = oauth.base64url_encode(std.bytes.of_str("{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"admin\",\"email_verified\":true,\"groups\":[\"analytics\"],\"iat\":1000,\"nbf\":1000,\"exp\":2000}"))
+    assert (try authenticate_bearer(cfg, "${parts[0]}.$evil_pay.${parts[2]}", [], 1500)).is_err()
+
+    // Cross-issuer key substitution: partner's key signs a token claiming corp's issuer -> UnknownKey.
+    let cross_tok: str = oauth.sign_es256("k13", "at+jwt", good_claims, idp2_d)
+    assert (try authenticate_bearer(cfg, cross_tok, [], 1500)) is .Err(.UnknownKey { .. })
+
+    // Missing exp, future nbf (>60s), future iat (>60s), wrong aud, failed required_claims, invalid group name.
+    let bad_claim_sets: Vec<str> = [
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"iat\":1000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"nbf\":1600,\"exp\":2000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"iat\":1600,\"exp\":2000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"wrong-aud\",\"sub\":\"u1\",\"email_verified\":true,\"exp\":2000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":false,\"exp\":2000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"groups\":[\"bad\\ngroup\"],\"exp\":2000}",
+    ]
+    for bc in bad_claim_sets {
+        let bt: str = oauth.sign_es256("k7", "at+jwt", bc, idp_d)
+        assert (try authenticate_bearer(cfg, bt, [], 1500)).is_err()
+    }
+
+    // Verifier-only capability config verifies capabilities with frozen scopes but cannot mint new ones.
+    let .Some(cap_cfg) = cfg.capability else { assert false; return }
+    let src_ctx: SecurityContext = authenticate_bearer(cfg, good_tok, [], 1500)?
+    let minted: MintedCapability = mint_capability(cap_cfg, src_ctx, "jti-frozen", 1500)?
+    let vo_cfg: Config = cfg.clone()
+    vo_cfg.rules = [] // Policy rules cleared after minting -> capability scopes remain frozen!
+    let vo_cap: CapabilityConfig = cap_cfg.clone()
+    vo_cap.signing_d = .None
+    vo_cfg.capability = .Some(vo_cap.clone())
+    let verified_cap: SecurityContext = authenticate_bearer(vo_cfg, minted.access_token, [], 1510)?
+    assert verified_cap.can_read() && verified_cap.principal.auth_method == .Capability
+    assert (try mint_capability(vo_cap, src_ctx, "jti-vo", 1510)) is .Err(.Forbidden { .. })
+    let _ = cap_d
+}
+
+test "LoginLimiter buckets IPv6 /64, caps private backoff at 30s, and resets on success" {
+    let lim: LoginLimiter = LoginLimiter.new()
+    // Two IPv6 addresses in the same /64 share one bucket; a different /64 is unaffected.
+    for _ in 0..6 { lim.record_failure("alice", "[2001:db8:abcd:1::1]:5432", 1000) }
+    assert lim.check("alice", "[2001:db8:abcd:1::ff]:5432", 1000) is .Some(_)
+    assert lim.check("alice", "[2001:db8:abcd:2::1]:5432", 1000) is .None
+    // Success clears throttle immediately.
+    lim.record_success("alice", "[2001:db8:abcd:1::ff]:5432")
+    assert lim.check("alice", "[2001:db8:abcd:1::1]:5432", 1000) is .None
+
+    // Private/loopback backoff caps at <= 30s even after 15 failures; public exceeds 30s.
+    for _ in 0..15 {
+        lim.record_failure("bob", "127.0.0.1:1234", 2000)
+        lim.record_failure("bob", "198.51.100.7:1234", 2000)
+    }
+    let priv_wait: u64 = lim.check("bob", "127.0.0.1:9999", 2000) ?? 0
+    let pub_wait: u64 = lim.check("bob", "198.51.100.7:9999", 2000) ?? 0
+    assert priv_wait > 0 && priv_wait <= 30
+    assert pub_wait > 30
+    // After backoff window elapses, check returns None.
+    assert lim.check("bob", "127.0.0.1:9999", 2000 + priv_wait.to_i64()) is .None
+}
+
+test "Browser SSO rejects PKCE mismatch, confirmation brute-force lockout, expiry, and peer floods" {
+    let (cfg, _, _) = make_test_config()?
+    let .Some(bcfg) = cfg.browser_sso else { assert false; return }
+    let broker: BrowserBroker = BrowserBroker.new()
+    let v1: str = "verifier_one_0123456789abcdefghijklmnopqrstuvwxyz"
+    let c1: str = pkce_s256(v1)
+    let _ = broker.start(bcfg, c1, "198.51.100.5:1111", 0, BrowserStartEntropy { login_id: "l1", state: "s1", nonce: "n1", provider_verifier: "pv1_0123456789012345678901234567890123456789" }, 1000)?
+
+    // Wrong PKCE verifier rejected while pending.
+    assert broker.poll_or_renew("l1", "wrong_verifier_0123456789abcdefghijklmnopqrstuvwxyz", "", 1005) is .Denied { status: 401, .. }
+
+    // Complete callback, then brute-force confirmation code 3 times -> session discarded!
+    let cons: ConsumedCallback = broker.consume_callback("s1", 1010) ?? { assert false; return }
+    let real_code: str = broker.finish_callback(cons, "id-tok", 5000, [1u8, 2, 3, 4, 5], 1010)
+    // Wrong PKCE verifier rejected after callback too.
+    assert broker.poll_or_renew("l1", "wrong_verifier_0123456789abcdefghijklmnopqrstuvwxyz", real_code, 1011) is .Denied { status: 401, .. }
+    // Missing confirmation code before first redemption -> 400.
+    assert broker.poll_or_renew("l1", v1, "", 1011) is .Denied { status: 400, .. }
+    // 3 wrong codes discard the session so even the real code afterward gets 404.
+    for _ in 0..3 { assert broker.poll_or_renew("l1", v1, "0000-0000", 1012) is .Denied { status: 401, .. } }
+    assert broker.poll_or_renew("l1", v1, real_code, 1013) is .Denied { status: 404, .. }
+
+    // Expired pending state cannot be consumed.
+    let _ = broker.start(bcfg, c1, "198.51.100.6:1111", 0, BrowserStartEntropy { login_id: "l_exp", state: "s_exp", nonce: "n_exp", provider_verifier: "pv2_0123456789012345678901234567890123456789" }, 2000)?
+    assert broker.consume_callback("s_exp", 5000) is .None
+
+    // Per-peer pending flood limit returns Throttled.
+    let throttled: bool = false
+    for k in 0..20u64 {
+        let r: Result<BrowserStarted, Error> = try broker.start(bcfg, c1, "198.51.100.99:1234", 0, BrowserStartEntropy { login_id: "fl_$k", state: "fs_$k", nonce: "fn_$k", provider_verifier: "pv_flood_012345678901234567890123456789012345" }, 6000)
+        if r is .Err(.Throttled { .. }) { throttled = true; break }
+    }
+    assert throttled
+}

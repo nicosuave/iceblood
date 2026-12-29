@@ -150,6 +150,20 @@ Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `BIGNUM`, `TIMETZ`, `TIME_NS`
 
 See [Table layout](performance.md#table-layout) for how to choose a partitioning and sort order, with measurements.
 
+### Tables over existing files
+
+`format` and `location` make a table that reads the CSV, TSV, Parquet, JSON or NDJSON files under a path, local or in object storage:
+
+```sql
+CREATE TABLE events (id BIGINT, v DOUBLE, dt DATE)
+PARTITIONED BY (dt)
+WITH (format = 'csv', location = 's3://bucket/events', header = 'true');
+```
+
+The files are listed at each query. `PARTITIONED BY` names the columns that come from `key=value` directories, and filters on them skip files. CSV columns are read by position, those of Parquet and JSON by name. The other options are those of [`read_csv`](csv.md), `read_json` and `read_parquet`, except those that declare columns, partitions or rejected rows.
+
+Such a table is read-only: only `DROP TABLE`, which leaves the files alone, `RENAME TO` and `COMMENT ON COLUMN` change it. Constraints aren't checked against the files. It has no snapshots, so there is no time travel. It can be in a folder, an attached `:memory:` database or a session's temporary tables, not in an Iceberg catalog.
+
 ### Table properties
 
 Set them with `WITH (...)` in `CREATE TABLE` or `ALTER TABLE ... SET (...)`. Properties that iceblood does not use are stored for other engines. That includes `write.parquet.compression-level` (Zstd has one level here) and `write.parquet.page-version` (pages are v1). Sizes must be positive integers, at most 2147483647 except for file sizes, as Iceberg's Java library requires.

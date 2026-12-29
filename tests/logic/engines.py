@@ -24,8 +24,39 @@ class Crashed(Exception):
     pass
 
 
+class InternalLeak(Crashed):
+    """An internal NUL-prefixed token leaked into query output, column names, types, or error messages."""
+
+
 class Hung(Exception):
     pass
+
+
+# Synthetic names prefixed with \0 in pkg/engine, pkg/sql, and pkg/scan.
+INTERNAL_TOKEN = re.compile(
+    r"(?:\x00|\\0|\\u0000)(?:"
+    r"function|past|at|external|deletes|made(?:_rows|\d+)?|changed_rows|name|file|"
+    r"given|place|accept_keys|with|ready|is_value|on\d+_\d+|which|rows|into|"
+    r"csv|start|fault|json|show|out|over|item|variable|#\d+"
+    r")(?![a-z_])"
+)
+# Queries or files that intentionally construct or read NUL bytes in user data (including AFL/fuzz binary CSV inputs).
+NUL_INPUT = re.compile(
+    r"\x00|\\x00|\\0|chr\s*\(\s*0\s*\)|char\s*\(\s*0\s*\)|null_?byte|nul_field|null_terminator"
+    r"|decode\s*\(|from_hex\s*\(|unhex\s*\(|[/\\]afl[/\\]|fuzz",
+    re.I,
+)
+
+
+def _leak_in(text, allow_raw_nul=False):
+    if text is None:
+        return None
+    if m := INTERNAL_TOKEN.search(text):
+        return text[max(0, m.start() - 20) : m.end() + 40]
+    if not allow_raw_nul and "\x00" in text:
+        at = text.index("\x00")
+        return text[max(0, at - 20) : at + 40]
+    return None
 
 
 class Iceblood:
@@ -44,6 +75,7 @@ class Iceblood:
         self.connection = iceblood.connect(folder=None if in_memory else folder, init=False, memory=memory, workers=workers, temp=temp)
         self.zone = None
         self.in_memory = in_memory
+        self._has_nul_input = False
         if in_memory:
             self.run("ATTACH ':memory:' AS memory")
             self.run("USE memory")
@@ -53,6 +85,8 @@ class Iceblood:
         # The database of a directory of tables is called iceberg, and that of DuckDB's tests memory.
         if not self.in_memory:
             sql = re.sub(r"\bmemory\.(?=main\.[\w\"])", "", sql)
+        if not self._has_nul_input and NUL_INPUT.search(sql):
+            self._has_nul_input = True
         engine = self.connection._engine
         late = []
 
@@ -71,14 +105,27 @@ class Iceblood:
                 raise Hung(f"no answer in {self.timeout} s") from e
             if self.connection.closed:
                 raise Crashed(str(e)) from e
+            if hit := _leak_in(str(e), allow_raw_nul=self._has_nul_input):
+                raise InternalLeak(f"internal token leak in error: {hit!r} ({str(e)[:400]!r})") from e
             raise Failed(str(e), e.sqlstate) from e
         finally:
             timer.cancel()
         if re.match(r"\s*(set|reset|pragma|call)\b.*time[_\s]*zone", sql, re.I | re.S):
             self.zone = None
+        for name in result.columns:
+            if hit := _leak_in(name, allow_raw_nul=self._has_nul_input):
+                raise InternalLeak(f"internal token leak in column name: {hit!r}")
         if not types:
             return None
-        return types, self._columns(table, types)
+        for kind in types:
+            if hit := _leak_in(kind, allow_raw_nul=self._has_nul_input):
+                raise InternalLeak(f"internal token leak in type: {hit!r}")
+        columns = self._columns(table, types)
+        for col_name, col in zip(result.columns, columns):
+            for cell in col:
+                if hit := _leak_in(cell, allow_raw_nul=self._has_nul_input):
+                    raise InternalLeak(f"internal token leak in column {col_name!r}: {hit!r}")
+        return types, columns
 
     def _columns(self, table, types):
         if self.zone is None and texts.zoned(types):

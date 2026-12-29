@@ -49,6 +49,8 @@ pub struct Site {
     priv transaction_slots: std.sync.Semaphore,
     /// What models may do, and their calls.
     priv agent: Agent,
+    /// Who may come in: see [[AuthState]].
+    priv auth_state: AuthState,
     /// Where traces go, if anywhere.
     priv out: Option<std.sync.Shared<otlp.Exporter>>,
 }
@@ -90,29 +92,53 @@ priv struct Batch {
     priv failed: bool,
 }
 
-priv fn permitted(s: Site, r: Request) -> bool { s.cfg.token.len() == 0 || std.crypto.ct_eq(std.bytes.of_str(r.token), std.bytes.of_str(s.cfg.token)) }
+priv fn caller_binding(r: Request) -> str { if r.caller is .Some(ctx) { ctx.binding_id.clone() } else { "" } }
 
 /// Whether to go on with a request whose head has come. If not, the client was told why and the connection must
 /// close: a refused client's body isn't worth waiting for, and one that isn't let in gets no second try for free.
-priv fn admit(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
-    if s.cfg.issuer.len() > 0 && (r.path.len() == 1 && r.path[0] == "mcp" || asks_for_metadata(s.cfg, r)) {
-        if !asks_for_metadata(s.cfg, r) && (try s.settled_caller(r)) is .Err(no) {
+priv fn admit(mut c: Conn, mut d: Desk, s: Site, mut r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    if !s.cfg.engine && (asks_for_metadata(s.cfg, r) || is_public_auth_route(r)) {
+        return let_in(mut c, mut d, s, r)?
+    }
+    let is_mcp: bool = !s.cfg.engine && r.path.len() == 1 && r.path[0] == "mcp"
+    if is_mcp && s.cfg.issuer.len() > 0 && !s.cfg.auth.has_auth() {
+        // Legacy MCP-only OAuth path keeps exact existing RFC 9728/6750 challenge behavior.
+        if (try s.settled_caller(r)) is .Err(no) {
             send_text(mut c, mut d, Request { close: true, ..r.clone() }, no.status, denial(no), challenge(s.cfg, no))?
             return false
         }
         return let_in(mut c, mut d, s, r)?
     }
-    if s.cfg.token.len() == 0 && s.cfg.issuer.len() > 0 {
-        send_fault(mut c, mut d, fault(401, "28000", "only /mcp takes tokens of an identity provider: set ICEBLOOD_TOKEN for the rest"), true)?
+    if !s.cfg.engine && r.stray && !s.auth_state.config.has_auth() {
+        send_fault(mut c, mut d, fault(403, "28000", STRAY), true)?
         return false
     }
-    let no: Option<Fault> = if !permitted(s, r) { .Some(fault(401, "28000", "the token is missing or wrong")) } else if s.cfg.token.len() == 0 && r.stray {
-        .Some(fault(403, "28000", STRAY))
-    } else { .None }
-    if no is .Some(f) {
-        send_fault(mut c, mut d, f, true)?
+    // A browser sends the password that it knows along with requests that other sites make it send.
+    if !s.cfg.engine && r.basic && r.foreign {
+        send_fault(mut c, mut d, fault(403, "28000", "web pages of other sites can't use a password"), true)?
         return false
     }
+    let ctx: auth.SecurityContext = s.authenticate(r, peer_text(c.client.address)) catch { no => {
+        if is_mcp {
+            send_text(mut c, mut d, Request { close: true, ..r.clone() }, no.status, denial(no), challenge(s.cfg, no))?
+        } else {
+            send_fault(mut c, mut d, fault(no.status, if no.status == 429 { "53300" } else { "28000" }, no.why), true)?
+        }
+        return false
+    } }
+    if !s.cfg.engine && !is_mcp && ctx.grant.mcp_only {
+        send_fault(mut c, mut d, fault(401, "28000", "only /mcp takes tokens of the provider of --oauth-issuer"), true)?
+        return false
+    }
+    if !s.cfg.engine && !is_mcp && !is_exchange_auth_route(r) && ctx.is_authenticated() {
+        let need_tx: bool = r.path.len() >= 2 && r.path[0] == "v1" && r.path[1] == "transaction"
+        let scope_ok: bool = if need_tx { ctx.can_transact() } else { ctx.can_read() }
+        if !scope_ok {
+            send_fault(mut c, mut d, fault(403, "42501", if need_tx { "this takes the scope transaction:manage" } else { "this takes the scope query:execute" }), true)?
+            return false
+        }
+    }
+    r.caller = .Some(ctx)
     let_in(mut c, mut d, s, r)?
 }
 
@@ -185,6 +211,9 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
         send_text(mut c, mut d, r, 200, metadata(s.cfg))?
         return true
     }
+    if !s.cfg.engine && (is_public_auth_route(r) || is_exchange_auth_route(r)) {
+        return serve_auth_route(mut c, mut d, s, r, body)?
+    }
     if s.fronts() && p.len() == 1 && p[0] == "mcp" { return converse(mut c, mut d, s, r, body)? }
     if p.len() < 2 || p[0] != "v1" { fail fault(404, "08P01", "there is nothing here") }
     // From [[broke]]: `bytes` is the engine's total private memory aim, or 0 to tidy an idle engine.
@@ -252,6 +281,10 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
     }
     if p[1] != "query" || p.len() > 4 { fail fault(404, "08P01", "there is nothing here") }
     let id: str = p[2].clone()
+    let owner: str = caller_binding(r)
+    if !s.cfg.engine && !s.queries.with(|mut q: Registry| -> bool { q.owns(id, owner) }) {
+        fail fault(404, "02000", "there is no query $id")
+    }
     if p.len() == 4 {
         if !(r.method is .Get) { fail wrong_method() }
         if p[3] == "profile" { return send_profile(mut c, mut d, s, r, id)? }
@@ -347,6 +380,8 @@ priv fn list(d: Desk, s: Site, r: Request, name: str, tables: bool) -> Vec<Vec<s
     check_affinity(s, k, r)?
     let w: Watched = begin_watch(s, k, r, "", d.place, if tables { "list tables" } else { "list namespaces" }, "")
     let got: Result<Vec<Vec<str>>, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<Vec<Vec<str>>, engine.Error> {
+        l.bind_caller(r.caller)
+        defer l.clear_caller()
         try browse(mut l, space, tables, s.slots[k].pool)
     })
     end_watch(s, k, w, if got is .Err(e) { sqlstate(e) } else { "" }, .None)
@@ -354,7 +389,8 @@ priv fn list(d: Desk, s: Site, r: Request, name: str, tables: bool) -> Vec<Vec<s
     got.ok() ?? []
 }
 
-priv fn browse(mut l: engine.Lake, space: Vec<str>, tables: bool, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { engine.Error } {
+priv fn browse(mut l: engine.Lake, space: Vec<str>, tables: bool, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock, objstore.Host } fails { engine.Error } {
+    l.check_caller()?
     if tables { l.tables(space, pool)? } else { l.namespaces(space, pool)? }
 }
 
@@ -373,13 +409,17 @@ priv const LEAST_PIECE: u64 = 16_777_216
 priv const MOST_PIECE: u64 = 268_435_456
 
 /// Runs a statement. Also says whether all of its rows went to `flow`.
-priv fn run_on(slot: Slot, text: str, values: Vec<engine.Value>, most: engine.Limits, flow: Option<view std.sync.Shared<exec.Flow>>) -> Result<(engine.Answer, bool), engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+priv fn run_on(slot: Slot, caller: Option<auth.SecurityContext>, text: str, values: Vec<engine.Value>, most: engine.Limits, flow: Option<view std.sync.Shared<exec.Flow>>) -> Result<(engine.Answer, bool), engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     slot.lake.with(|mut l: engine.Lake| -> Result<(engine.Answer, bool), engine.Error> {
-        let a: engine.Answer = engine.execute(text, values, mut l, slot.pool, most, flow) catch { e => return .Err(e) }
-        let .Some(f) = flow else { return .Ok((move a, false)) }
-        let gone: Result<bool, engine.Error> = f.with(|x: exec.Flow| -> Result<bool, engine.Error> { try results.pour(mut a, x, std.num.clamp(most.memory / 8, LEAST_PIECE, MOST_PIECE), most.scan.workers) })
-        a.close()
-        match gone { .Ok(g) => .Ok((move a, g)), .Err(e) => .Err(e.clone()) }
+        l.bind_caller(caller)
+        defer l.clear_caller()
+        try {
+            let a: engine.Answer = engine.execute(text, values, mut l, slot.pool, most, flow)?
+            let .Some(f) = flow else { return .Ok((move a, false)) }
+            let gone: Result<bool, engine.Error> = f.with(|x: exec.Flow| -> Result<bool, engine.Error> { try results.pour(mut a, x, std.num.clamp(most.memory / 8, LEAST_PIECE, MOST_PIECE), most.scan.workers) })
+            a.close()
+            match gone { .Ok(g) => (move a, g), .Err(e) => fail e.clone() }
+        }
     })
 }
 
@@ -420,7 +460,7 @@ priv fn execute(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str
     if s.cfg.engine { s.slots[k].pool.start_at(std.u64.saturating_add(memory_for(s.cfg, r), own)) }
     let w: Watched = begin_watch(s, k, r, id, within, "", text)
     // Without engines queries share the process, so what it holds says nothing about any of them.
-    let got: Result<(engine.Answer, bool), engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<(engine.Answer, bool), engine.Error> { run_on(s.slots[k], text, values, most, flow) }) } else { run_on(s.slots[k], text, values, most, flow) }
+    let got: Result<(engine.Answer, bool), engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<(engine.Answer, bool), engine.Error> { run_on(s.slots[k], r.caller, text, values, most, flow) }) } else { run_on(s.slots[k], r.caller, text, values, most, flow) }
     match move got {
         .Ok(x) => {
             let (a, gone) = move x
@@ -464,6 +504,8 @@ priv fn plan_columns(d: Desk, s: Site, r: Request, text: str, values: Vec<engine
     check_affinity(s, k, r)?
     let w: Watched = begin_watch(s, k, r, "", d.place, "describe the result", text)
     let got: Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> {
+        l.bind_caller(r.caller)
+        defer l.clear_caller()
         try engine.columns_of(text, values, mut l, s.slots[k].pool)
     })
     end_watch(s, k, w, if got is .Err(e) { sqlstate(e) } else { "" }, .None)
@@ -477,7 +519,7 @@ priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: 
 {
     let id: str = if r.query_id.len() > 0 { r.query_id.clone() } else { new_id()? }
     let now: u64 = std.sys.Clock.now()
-    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now)).err() }) is .Some(f) {
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now, caller_binding(r))).err() }) is .Some(f) {
         // An engine may hear of a cancelled query late.
         let late: bool = s.cfg.engine && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) })
         fail if late { cancelled() } else { f.clone() }

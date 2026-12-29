@@ -1,0 +1,264 @@
+/// CLI commands `iceblood login` (Browser SSO client) and `iceblood auth` (SCRAM / ES256 JWK utilities).
+namespace server
+
+priv const LOGIN_USAGE: str = "usage: iceblood login --endpoint URL --output PATH [--no-open] [--ca-cert PATH]
+
+Signs in to an iceblood server with Browser SSO (OIDC Auth Code + PKCE + confirmation code)
+and writes the session proof and short-lived capability token to PATH (must not exist).
+
+  --endpoint URL    server base URL (e.g. https://sql.example.com)
+  --output PATH     new file to write the session JSON to
+  --no-open         print the sign-in URL and prompt for the confirmation code instead of opening a browser
+  --ca-cert PATH    PEM CA bundle to trust for the server endpoint
+"
+
+priv const AUTH_USAGE: str = "usage: iceblood auth <subcommand> [options]
+
+Subcommands:
+  hash-password [--iterations N]   read a password from standard input and print what --auth-config keeps of it
+  gen-key [--kid NAME]             generate an ES256 P-256 signing_jwk and verify_jwks for capability tokens
+"
+
+/// Runs `iceblood login ...`.
+pub fn login_command(xs: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, objstore.Host }
+{
+    try {
+        if xs.len() == 0 || xs.contains("--help") {
+            std.sys.Stdio.eprintln(LOGIN_USAGE)
+            return 0
+        }
+        let endpoint: str = ""
+        let output: str = ""
+        let ca_cert: str = ""
+        let no_open: bool = false
+        let i: u64 = 0
+        while i < xs.len() {
+            let x: str = xs[i].clone()
+            i += 1
+            if x == "--no-open" { no_open = true; continue }
+            if i >= xs.len() { fail BadArg { msg: "$x needs a value" } }
+            let v: str = xs[i].clone()
+            i += 1
+            match x {
+                "--endpoint" => { endpoint = if v.ends_with("/") { v[0..v.len() - 1].clone() } else { v } }
+                "--output" => { output = v }
+                "--ca-cert" => { ca_cert = v }
+                _ => fail BadArg { msg: "unknown option $x" },
+            }
+        }
+        if endpoint.len() == 0 || output.len() == 0 { fail BadArg { msg: "--endpoint and --output are required" } }
+        if !auth.url_ok(endpoint, false) { fail BadArg { msg: "--endpoint must be an https:// URL (or loopback http://)" } }
+        if (std.sys.Fs.exists(output) ?? false) { fail BadArg { msg: "$output already exists: choose a new file path" } }
+
+        let ca_pem: str = if ca_cert.len() > 0 {
+            std.sys.Fs.read_text(ca_cert) catch { _ => fail BadArg { msg: "can't read $ca_cert" } }
+        } else { "" }
+        let target = LoginServer { endpoint: endpoint.clone(), ca_pem: ca_pem.clone() }
+        let vbytes: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail BadArg { msg: "no random numbers" } }
+        let verifier: str = oauth.base64url_encode(vbytes)
+        let challenge: str = auth.pkce_s256(verifier)
+
+        // Optional ephemeral loopback listener for automatic confirmation code delivery.
+        let loop_fd: Option<std.os.Fd> = if !no_open {
+            (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })).ok()
+        } else { .None }
+        defer { if move loop_fd is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+        let loop_port: u16 = if loop_fd is .Some(fd) { (try std.sys.Net.local_port(fd)).ok() ?? 0 } else { 0 }
+
+        let start_body: str = "{\"code_challenge\":${mcp.quoted(challenge)},\"loopback_port\":$loop_port}"
+        let start_resp: Vec<u8> = login_post(target, "/auth/browser/start", start_body) catch { e => fail BadArg { msg: e.what } }
+        let sc: std.json.Cursor = std.json.Cursor.new(start_resp)
+        let login_id: str = mcp.text_at(sc, "login_id") ?? fail BadArg { msg: "server response missing login_id" }
+        let auth_url: str = mcp.text_at(sc, "authorization_url") ?? fail BadArg { msg: "server response missing authorization_url" }
+
+        std.sys.Stdio.eprintln("Open this URL in your browser to sign in:\n  $auth_url")
+        if !no_open {
+            let cmd: std.sys.Command = std.sys.command("xdg-open")
+            cmd.args = [auth_url.clone()]
+            cmd.timeout_ns = 2_000_000_000
+            if (try std.sys.Process.run_status(cmd)).is_err() {
+                let mac: std.sys.Command = std.sys.command("open")
+                mac.args = [auth_url.clone()]
+                mac.timeout_ns = 2_000_000_000
+                if (try std.sys.Process.run_status(mac)).is_err() {
+                    std.sys.Stdio.eprintln("iceblood: could not launch browser automatically; open the URL above manually")
+                }
+            }
+        }
+
+        let confirm_code: str = if loop_fd is .Some(fd) {
+            let got: str = wait_loopback_code(fd, challenge)
+            if got.len() > 0 { got } else { prompt_code()? }
+        } else { prompt_code()? }
+        if confirm_code.trim().len() == 0 { fail BadArg { msg: "aborted: no confirmation code entered" } }
+
+        let tok_body: str = "{\"login_id\":${mcp.quoted(login_id)},\"code_verifier\":${mcp.quoted(verifier)},\"confirmation_code\":${mcp.quoted(confirm_code.trim())}}"
+        let tok_resp: Vec<u8> = login_post(target, "/auth/browser/token", tok_body) catch { e => fail BadArg { msg: e.what } }
+        let tc: std.json.Cursor = std.json.Cursor.new(tok_resp)
+        let access_token: str = mcp.text_at(tc, "access_token") ?? fail BadArg { msg: "token exchange did not return access_token" }
+        let exp: i64 = (try { tc.field("expires_at")?.as_i64()? }).ok() ?? 0
+        let sexp: i64 = (try { tc.field("session_expires_at")?.as_i64()? }).ok() ?? 0
+
+        let out_json: std.bytes.Bytes = std.bytes.Bytes.new()
+        out_json.push_str("{\"endpoint\":")
+        std.json.push_str(mut out_json, endpoint)
+        out_json.push_str(",\"login_id\":")
+        std.json.push_str(mut out_json, login_id)
+        out_json.push_str(",\"code_verifier\":")
+        std.json.push_str(mut out_json, verifier)
+        out_json.push_str(",\"access_token\":")
+        std.json.push_str(mut out_json, access_token)
+        out_json.push_str(",\"expires_at\":$exp,\"session_expires_at\":$sexp")
+        if ca_pem.len() > 0 {
+            out_json.push_str(",\"ca_pem\":")
+            std.json.push_str(mut out_json, ca_pem)
+        }
+        out_json.push_str("}\n")
+        try {
+            let af: std.sys.AtomicFile = std.sys.AtomicFile.create(output, 0o600)?
+            let wrote: Result<(), std.sys.IoError> = try af.write_all(out_json.view_of())
+            if wrote is .Err(e) {
+                af.abort()
+                fail e
+            }
+            af.commit()?
+        } catch {
+            e => fail BadArg { msg: "can't write $output: $e" }
+        }
+        std.sys.Stdio.eprintln("iceblood: signed in; session saved to $output")
+        0
+    } catch {
+        BadArg { msg } => { complain(msg); 2 }
+    }
+}
+
+priv fn prompt_code() -> str needs { std.sys.Stdio } fails { BadArg } {
+    std.sys.Stdio.eprintln("Enter the confirmation code shown in your browser (e.g. 7KQ2-M9XD):")
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !std.bytes.ends_with(line.view_of(), "\n") {
+        let n: u64 = std.sys.Stdio.read_in(mut line) catch { _ => fail BadArg { msg: "can't read confirmation code" } }
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(line.view_of()).trim()
+}
+
+priv fn wait_loopback_code(listener: std.os.Fd, challenge: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() { return "" }
+    let deadline: u64 = std.sys.Clock.now() + 180_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let conn: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = move conn else {
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        if (try std.sys.Net.recv(fd, mut buf)).is_err() { continue }
+        let text: str = std.text.from_utf8_lossy(buf.view_of())
+        let want_path: str = "POST /iceblood/$challenge "
+        if !text.starts_with(want_path) {
+            if (try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))).is_err() { continue }
+            continue
+        }
+        let body_idx: u64 = (try text.find("\r\n\r\n")).ok() ?? text.len()
+        let code: str = if body_idx + 4 < text.len() { text[body_idx + 4..text.len()].trim() } else { "" }
+        if (try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\n\r\nOK"))).is_err() {
+            if code.len() > 0 { return code }
+            continue
+        }
+        if code.len() > 0 { return code }
+    }
+    ""
+}
+
+priv struct LoginServer {
+    priv endpoint: str,
+    priv ca_pem: str,
+}
+
+priv fn login_post(target: LoginServer, path: str, body: str) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs, objstore.Host } fails { oauth.BadDocument } {
+    let url: str = "${target.endpoint}$path"
+    let l: objstore.Loop = objstore.Loop.open(objstore.StoreConfig { ca_pem: target.ca_pem.clone() }, 1) catch { e => fail oauth.BadDocument { what: objstore.error_text(e) } }
+    let got: Result<Vec<u8>, oauth.BadDocument> = try l.post_json(url, body)
+    l.close()
+    got?
+}
+
+priv fn objstore.Loop.post_json(mut l: objstore.Loop, url: str, body: str) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs, objstore.Host } fails { oauth.BadDocument } {
+    let until: u64 = std.sys.Clock.now() + 15_000_000_000
+    l.submit_call(0, objstore.Request {
+        method: "POST",
+        url: url.clone(),
+        headers: [("Accept", "application/json"), ("Content-Type", "application/json")],
+        body: std.bytes.of_str(body),
+        wait_ms: 15_000,
+        tries: 1,
+    }) catch { e => fail oauth.BadDocument { what: objstore.error_text(e) } }
+    loop {
+        if std.sys.Clock.now() >= until { fail oauth.BadDocument { what: "$url timed out" } }
+        let got: Option<objstore.Fetched> = l.next(100) catch { e => fail oauth.BadDocument { what: objstore.error_text(e) } }
+        let .Some(f) = got else { continue }
+        if f.status != 200 { fail oauth.BadDocument { what: "$url returned HTTP ${f.status}: ${std.text.from_utf8_lossy(f.bytes)}" } }
+        return f.bytes.clone()
+    }
+}
+
+/// Runs `iceblood auth <hash-password|gen-key> ...`.
+pub fn auth_command(xs: Vec<str>) -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    try {
+        if xs.len() == 0 || xs.contains("--help") {
+            std.sys.Stdio.eprintln(AUTH_USAGE)
+            return 0
+        }
+        match xs[0] {
+            "hash-password" => {
+                let iter: u32 = auth.DEFAULT_SCRAM_ITERATIONS
+                if xs.len() == 3 && xs[1] == "--iterations" {
+                    let n: u64 = (try std.text.parse_u64(xs[2])).ok() ?? 0
+                    if n < auth.MIN_SCRAM_ITERATIONS.to_u64() || n > auth.MAX_SCRAM_ITERATIONS.to_u64() { fail BadArg { msg: "--iterations goes from ${auth.MIN_SCRAM_ITERATIONS} to ${auth.MAX_SCRAM_ITERATIONS}" } }
+                    iter = n.to_u32()
+                } else if xs.len() > 1 { fail BadArg { msg: "hash-password takes only --iterations N: the password comes in on standard input" } }
+                // Not as an argument, which other users of the machine could see.
+                let heard: std.bytes.Bytes = std.bytes.Bytes.new()
+                while !std.bytes.ends_with(heard.view_of(), "\n") { if (std.sys.Stdio.read_in(mut heard) ?? 0) == 0 { break } }
+                let line: str = std.bytes.to_str(heard.view_of()) catch { _ => fail BadArg { msg: "the password isn't UTF-8" } }
+                let pw: str = if line.ends_with("\r\n") { line[0..line.len() - 2].clone() } else if line.ends_with("\n") { line[0..line.len() - 1].clone() } else { line.clone() }
+                if pw.len() == 0 { fail BadArg { msg: "the password comes in on standard input, as one line" } }
+                let salt: Vec<u8> = std.sys.Random.bytes(16) catch { _ => fail BadArg { msg: "no random numbers" } }
+                let v: auth.ScramVerifier = auth.ScramVerifier.from_password(pw, salt, iter) catch { _ => fail BadArg { msg: "can't hash that" } }
+                let json: str = "{\"salt\":${mcp.quoted(std.enc.base64_str(v.salt, .Standard))},\"iterations\":${v.iterations},\"stored_key\":${mcp.quoted(std.enc.hex_str(v.stored_key))},\"server_key\":${mcp.quoted(std.enc.hex_str(v.server_key))}}\n"
+                std.sys.Stdio.write_out(std.bytes.of_str(json)) catch { e => fail BadArg { msg: "can't write stdout: $e" } }
+                0
+            }
+            "gen-key" => {
+                let kid: str = "cap-1"
+                let i: u64 = 1
+                while i < xs.len() {
+                    if xs[i] == "--kid" && i + 1 < xs.len() { kid = xs[i + 1].clone(); i += 2 }
+                    else { fail BadArg { msg: "unknown option ${xs[i]}" } }
+                }
+                let d: [u8; 32] = [0; 32]
+                loop {
+                    let raw: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail BadArg { msg: "no random numbers" } }
+                    if raw.len() == 32 {
+                        for k in 0..32 { d[k] = raw[k] }
+                        if tls.p256_scalar_valid(d) { break }
+                    }
+                }
+                let pt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65)
+                tls.p256_public(d, mut pt)
+                let pvec: Vec<u8> = pt.into_vec()
+                let x_b64: str = oauth.base64url_encode(pvec[1..33])
+                let y_b64: str = oauth.base64url_encode(pvec[33..65])
+                let d_b64: str = oauth.base64url_encode(d)
+                let json: str = "{\"signing_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":${mcp.quoted(kid)},\"x\":${mcp.quoted(x_b64)},\"y\":${mcp.quoted(y_b64)},\"d\":${mcp.quoted(d_b64)}},\"verify_jwks\":{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":${mcp.quoted(kid)},\"x\":${mcp.quoted(x_b64)},\"y\":${mcp.quoted(y_b64)}}]}}\n"
+                std.sys.Stdio.write_out(std.bytes.of_str(json)) catch { e => fail BadArg { msg: "can't write stdout: $e" } }
+                0
+            }
+            _ => fail BadArg { msg: "unknown subcommand ${xs[0]}\n\n$AUTH_USAGE" },
+        }
+    } catch {
+        BadArg { msg } => { complain(msg); 2 }
+    }
+}

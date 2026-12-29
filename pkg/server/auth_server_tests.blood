@@ -1,0 +1,290 @@
+/// The server with several ways to sign in, asked over connections.
+namespace server
+
+priv fn auth_site(cfg: auth.Config, requires_caller: bool = false, issuer: str = "") -> Site needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs } fails { objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+    let base: engine.Lake = engine.Lake.folder(".").closed()
+    let lake: engine.Lake = if requires_caller { base.requiring_principals() } else { move base }
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    slots.push_linear(Slot.new(move pool, move lake))
+    let scfg = Config { workers: 2, auth: cfg.clone(), requires_caller: requires_caller, issuer: issuer.clone() }
+    Site {
+        cfg: scfg.clone(), slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([0]), line: std.sync.Mutex.new<Line>(Line.new(1, 0, 0)), bell: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(false), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(MAX_SLOW)), threads: front_threads(8, 0, 256), queries: std.sync.Mutex.new<Registry>(Registry.new()), twins: std.sync.Mutex.new<Twins>(Twins.new()), flowing: std.sync.Mutex.new<Vec<Flowing>>([]),
+        fleet: std.sync.Mutex.new<Fleet>(Fleet.new(1, "")),
+        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(1)), transaction_slots: std.sync.Semaphore.new(0), agent: Agent.new(scfg.clone()), auth_state: AuthState.new(scfg, [7u8; 32].to_vec()), out: .None,
+    }
+}
+
+priv fn ask_auth(first: str, auth_hdr: str, headers: str, body: str) -> str {
+    let a: str = if auth_hdr.len() > 0 { "Authorization: $auth_hdr\r\n" } else { "" }
+    "$first HTTP/1.1\r\n$a${headers}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn http_body(raw: str) -> str {
+    let sep: Option<u64> = (try raw.find("\r\n\r\n")).ok()
+    let .Some(i) = sep else { return "" }
+    raw[i + 4..raw.len()].clone()
+}
+
+priv fn test_p256_key(seed: u8, kid: str) -> ([u8; 32], oauth.Key) fails { oauth.BadDocument } {
+    let d: [u8; 32] = [0u8; 32]
+    d[31] = seed
+    d[0] = 1
+    let k: oauth.Key = oauth.key_from_p256_scalar(kid, d) ?? fail oauth.BadDocument { what: "bad test scalar" }
+    (d, k)
+}
+
+test "a token of a provider, and one of the server made from it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let (idp_d, idp_k) = test_p256_key(11, "idp-1")?
+        let (cap_d, cap_k) = test_p256_key(22, "cap-1")?
+        let cfg = auth.Config {
+            oidc: [auth.OidcProfile {
+                name: "corp",
+                issuer: "https://idp.example.com",
+                audiences: ["https://sql.example.com"],
+                inline_jwks: [idp_k],
+                algorithms: ["ES256"],
+                groups_claim: "groups",
+                tenant_claim: "tenant_id",
+                email_claim: "email",
+            }],
+            rules: [auth.PolicyRule {
+                provider: "oidc:corp",
+                group: "analysts",
+                scopes: [auth.SCOPE_EXECUTE],
+            }],
+            capability: .Some(auth.CapabilityConfig {
+                issuer: "iceblood:test-cap",
+                audience: "https://sql.example.com",
+                kid: "cap-1",
+                signing_d: .Some(cap_d),
+                verify_keys: [cap_k],
+                ttl_seconds: 60,
+            }),
+        }
+        let s: Site = auth_site(cfg, true)?
+        defer shut(move s)
+
+        let now: i64 = (wall_ms() / 1000).to_i64()
+        let pay: str = "{\"iss\":\"https://idp.example.com\",\"sub\":\"alice\",\"aud\":\"https://sql.example.com\",\"exp\":${now + 300},\"iat\":$now,\"tenant_id\":\"acme\",\"email\":\"alice@acme.com\",\"groups\":[\"analysts\"],\"scope\":\"query:admin\"}"
+        let jwt: str = oauth.sign_es256("idp-1", "JWT", pay, idp_d)
+
+        // Unauthenticated request is rejected with 401.
+        let no_auth: str = talk(s, ask_auth("GET /v1/auth/whoami", "", "", ""))?.to_str()?
+        assert no_auth.starts_with("HTTP/1.1 401 ")
+
+        // Policy-driven OIDC ignores external `scope: "query:admin"` and grants only rule scopes.
+        let who: str = talk(s, ask_auth("GET /v1/auth/whoami", "Bearer $jwt", "", ""))?.to_str()?
+        assert who.starts_with("HTTP/1.1 200 OK\r\n")
+        assert who.contains("\"subject\":\"alice\"") && who.contains("\"provider\":\"oidc:corp\"") && who.contains("\"tenant_id\":\"acme\"")
+        assert who.contains("\"query:execute\"") && !who.contains("\"query:admin\"")
+
+        // Principal Seam SQL functions resolve the HTTP caller inside pkg/engine.
+        let qraw: std.bytes.Bytes = talk(s, ask_auth("POST /v1/query", "Bearer $jwt", "Iceblood-Query-Id: qa1\r\n", "select current_user as u, iceblood_principal_tenant() as t"))?
+        let qhead: str = std.text.from_utf8_lossy(qraw.view_range(0, 200))
+        assert qhead.starts_with("HTTP/1.1 200 OK\r\n")
+        let (sch, batches) = arrow.read_stream(unchunk(qraw))?
+        assert batches.len() == 1 && batches[0].num_rows() == 1
+        assert value_of(batches[0].column(0), sch.fields[0].data_type, 1)? == engine.Value.Text("alice")
+        assert value_of(batches[0].column(1), sch.fields[1].data_type, 2)? == engine.Value.Text("acme")
+
+        // Exchange OIDC JWT for short-lived ES256 capability token via POST /auth/token.
+        let tok_res: str = talk(s, ask_auth("POST /auth/token", "Bearer $jwt", "", ""))?.to_str()?
+        assert tok_res.starts_with("HTTP/1.1 200 OK\r\n") && tok_res.contains("Cache-Control: no-store")
+        let tok_cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(http_body(tok_res)))
+        let cap_tok: str = mcp.text_at(tok_cur, "access_token") ?? ""
+        assert cap_tok.len() > 20
+
+        // Capability authenticates whoami, and cannot mint another capability (non-chaining).
+        let cap_who: str = talk(s, ask_auth("GET /v1/auth/whoami", "Bearer $cap_tok", "", ""))?.to_str()?
+        assert cap_who.starts_with("HTTP/1.1 200 OK\r\n") && cap_who.contains("\"auth_method\":\"capability\"") && cap_who.contains("\"subject\":\"alice\"")
+        let re_mint: str = talk(s, ask_auth("POST /auth/token", "Bearer $cap_tok", "", ""))?.to_str()?
+        assert re_mint.starts_with("HTTP/1.1 403 ")
+    }
+}
+
+test "API keys, passwords, and queries that only their caller sees" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let key_alice: str = "ib_alice_secret_key"
+        let key_bob: str = "ib_bob_secret_key"
+        let cfg = auth.Config {
+            api_keys: [
+                auth.ApiKeyEntry {
+                    sha256_hex: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key_alice))),
+                    subject: "alice",
+                    tenant_id: "acme",
+                    scopes: [auth.SCOPE_EXECUTE],
+                },
+                auth.ApiKeyEntry {
+                    sha256_hex: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key_bob))),
+                    subject: "bob",
+                    tenant_id: "beta",
+                    scopes: [auth.SCOPE_EXECUTE],
+                },
+            ],
+            temp_scram: auth.TempScramConfig { enabled: true, ttl_seconds: 120, max_credentials: 16, max_per_binding: 2 },
+        }
+        let s: Site = auth_site(cfg, true)?
+        defer shut(move s)
+
+        // Alice gets a user and a password for a few minutes.
+        let scram_res: str = talk(s, ask_auth("POST /auth/temporary-password", "Bearer $key_alice", "", ""))?.to_str()?
+        assert scram_res.starts_with("HTTP/1.1 200 OK\r\n") && scram_res.contains("Cache-Control: no-store")
+        let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(http_body(scram_res)))
+        let u: str = mcp.text_at(cur, "username") ?? ""
+        let p: str = mcp.text_at(cur, "password") ?? ""
+        assert u.starts_with("tmp_") && p.len() >= 16
+
+        // Temporary credential works over HTTP Basic and preserves Alice's identity & tenant.
+        let b64_ok: str = std.enc.base64_str(std.bytes.of_str("$u:$p"), .Standard)
+        let basic_who: str = talk(s, ask_auth("GET /v1/auth/whoami", "Basic $b64_ok", "", ""))?.to_str()?
+        assert basic_who.starts_with("HTTP/1.1 200 OK\r\n") && basic_who.contains("\"subject\":\"alice\"") && basic_who.contains("\"tenant_id\":\"acme\"")
+
+        // Wrong password returns 401.
+        let b64_bad: str = std.enc.base64_str(std.bytes.of_str("$u:wrongpass"), .Standard)
+        let basic_fail: str = talk(s, ask_auth("GET /v1/auth/whoami", "Basic $b64_bad", "", ""))?.to_str()?
+        assert basic_fail.starts_with("HTTP/1.1 401 ")
+
+        // Query ownership isolation: Alice runs q_iso; Bob gets 404 on GET /v1/query/q_iso; Alice gets 200.
+        let _ = talk(s, ask_auth("POST /v1/query", "Bearer $key_alice", "Iceblood-Query-Id: q_iso\r\n", "select 1"))?
+        let bob_check: str = talk(s, ask_auth("GET /v1/query/q_iso", "Bearer $key_bob", "", ""))?.to_str()?
+        assert bob_check.starts_with("HTTP/1.1 404 ")
+        let alice_check: str = talk(s, ask_auth("GET /v1/query/q_iso", "Bearer $key_alice", "", ""))?.to_str()?
+        assert alice_check.starts_with("HTTP/1.1 200 OK\r\n") && alice_check.contains("\"id\":\"q_iso\"")
+        // Bob cannot read Alice's query profile either (404).
+        let bob_prof: str = talk(s, ask_auth("GET /v1/query/q_iso/profile", "Bearer $key_bob", "", ""))?.to_str()?
+        assert bob_prof.starts_with("HTTP/1.1 404 ")
+    }
+}
+
+test "a client can't say who it is, try passwords for long, or do what its scopes lack" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let (idp_d, idp_k) = test_p256_key(31, "idp-31")?
+        let (cap_d, cap_k) = test_p256_key(32, "cap-32")?
+        let key_alice: str = "ib_alice_readonly"
+        let cfg = auth.Config {
+            oidc: [auth.OidcProfile {
+                name: "corp",
+                issuer: "https://idp.example.com",
+                audiences: ["api"],
+                inline_jwks: [idp_k],
+                algorithms: ["ES256"],
+            }],
+            api_keys: [auth.ApiKeyEntry {
+                sha256_hex: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key_alice))),
+                subject: "alice",
+                tenant_id: "acme",
+                scopes: [auth.SCOPE_EXECUTE],
+            }],
+            users: [auth.ScramUser {
+                username: "carol",
+                verifier: auth.ScramVerifier.from_password("goodpass", [5u8; 16].to_vec(), auth.MIN_SCRAM_ITERATIONS)?,
+                scopes: [auth.SCOPE_EXECUTE],
+            }],
+            capability: .Some(auth.CapabilityConfig {
+                issuer: "iceblood:cap-32",
+                audience: "api",
+                kid: "cap-32",
+                signing_d: .Some(cap_d),
+                verify_keys: [cap_k],
+                ttl_seconds: 60,
+            }),
+            browser_sso: .Some(auth.BrowserSsoConfig {
+                profile: "corp",
+                client_id: "cli",
+                authorization_endpoint: "https://idp.example.com/authorize",
+                token_endpoint: "https://idp.example.com/token",
+                redirect_uri: "https://sql.example.com/auth/browser/callback",
+            }),
+        }
+        let s: Site = auth_site(cfg, true)?
+        defer shut(move s)
+
+        // Forge an admin Iceblood-Principal header.
+        let forged_admin = auth.SecurityContext {
+            principal: auth.Principal { id: "local~root", subject: "root", provider_id: "local", kind: .Human, tenant_id: "all", auth_method: .LocalPassword },
+            grant: auth.ExecutionGrant { scopes: [auth.SCOPE_EXECUTE, auth.SCOPE_MUTATE] },
+            binding_id: auth.derive_binding_id("local", "root"),
+        }
+        let spoof_hdr: str = "Iceblood-Principal: ${forged_admin.encode_header()}\r\n"
+
+        // Forged Iceblood-Principal without credentials -> 401.
+        let no_cred: str = talk(s, ask_auth("GET /v1/auth/whoami", "", spoof_hdr, ""))?.to_str()?
+        assert no_cred.starts_with("HTTP/1.1 401 ")
+
+        // Forged Iceblood-Principal alongside Alice's API key -> server ignores forged header and reports Alice.
+        let with_key: str = talk(s, ask_auth("GET /v1/auth/whoami", "Bearer $key_alice", spoof_hdr, ""))?.to_str()?
+        assert with_key.starts_with("HTTP/1.1 200 OK\r\n") && with_key.contains("\"subject\":\"alice\"") && !with_key.contains("\"root\"")
+
+        // Duplicate Authorization header -> 400.
+        let dup_auth: str = talk(s, "GET /v1/auth/whoami HTTP/1.1\r\nAuthorization: Bearer $key_alice\r\nAuthorization: Bearer $key_alice\r\nContent-Length: 0\r\n\r\n")?.to_str()?
+        assert dup_auth.starts_with("HTTP/1.1 400 ")
+
+        // Duplicate query params on /auth/browser/callback -> 400.
+        let dup_cb: str = talk(s, ask_auth("GET /auth/browser/callback?code=a&code=b&state=s", "", "", ""))?.to_str()?
+        assert dup_cb.starts_with("HTTP/1.1 400 ")
+
+        // Repeated wrong Basic password triggers 429 Too Many Requests.
+        let bad_basic: str = std.enc.base64_str(std.bytes.of_str("carol:wrong"), .Standard)
+        let got_429: bool = false
+        for _ in 0..8 {
+            let r: str = talk(s, ask_auth("GET /v1/auth/whoami", "Basic $bad_basic", "", ""))?.to_str()?
+            if r.starts_with("HTTP/1.1 429 ") { got_429 = true; break }
+        }
+        assert got_429
+
+        // Read-only caller cannot open a transaction (missing transaction:manage scope -> 403).
+        let no_tx: str = talk(s, ask_auth("POST /v1/transaction", "Bearer $key_alice", "", ""))?.to_str()?
+        assert no_tx.starts_with("HTTP/1.1 403 ")
+        let _ = idp_d
+    }
+}
+
+test "requests share an answer only with those of the same caller" {
+    let text: [u8] = std.bytes.of_str("select current_user")
+    let head: str = "POST /v1/query HTTP/1.1\r\nContent-Length: ${text.len()}\r\n\r\n"
+    let one: Request = parse_request(std.bytes.of_str(head))? ?? { assert false; return }
+    let two: Request = parse_request(std.bytes.of_str(head))? ?? { assert false; return }
+    let ctx: auth.SecurityContext = auth.static_token_context()
+    one.caller = .Some(ctx.clone())
+    two.caller = .Some(ctx.clone())
+    assert same_of(one, text) == same_of(two, text)
+    ctx.principal.tenant_id = "beta"
+    two.caller = .Some(ctx)
+    assert same_of(one, text) != same_of(two, text)
+}
+
+test "a query belongs to its caller while it waits and runs too" {
+    let r: Registry = Registry.new()
+    defer r.close()
+    r.add("q", 0, "ann")?
+    assert r.owns("q", "ann") && !r.owns("q", "bob") && !r.owns("q", "")
+}
+
+test "tokens of --oauth-issuer open nothing but /mcp" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let s: Site = auth_site(auth.Config {}, false, "https://idp.example.com")?
+        defer shut(move s)
+        for who in ["", "Bearer x"] { assert std.text.from_utf8_lossy(talk(s, ask_auth("POST /v1/query", who, "", "select 1"))?.view_of()).starts_with("HTTP/1.1 401 ") }
+    }
+}
+
+test "a browser sends a password only for pages of the server" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let cfg = auth.Config {
+            users: [auth.ScramUser { username: "carol", verifier: auth.ScramVerifier.from_password("goodpass", [5u8; 16].to_vec(), auth.MIN_SCRAM_ITERATIONS)?, scopes: [auth.SCOPE_EXECUTE] }],
+        }
+        let s: Site = auth_site(cfg, true)?
+        defer shut(move s)
+        let basic: str = "Basic ${std.enc.base64_str(std.bytes.of_str("carol:goodpass"), .Standard)}"
+        // The second time the password is known.
+        for _ in 0..2 { assert std.text.from_utf8_lossy(talk(s, ask_auth("POST /v1/query", basic, "", "select 1"))?.view_of()).starts_with("HTTP/1.1 200 ") }
+        assert std.text.from_utf8_lossy(talk(s, ask_auth("POST /v1/query", basic, "Sec-Fetch-Site: cross-site\r\nOrigin: https://evil.example\r\n", "select 1"))?.view_of()).starts_with("HTTP/1.1 403 ")
+        // Knowing one password says nothing about another, and an empty user is no user.
+        for bad in ["carol:goodpas", "carol:", ":goodpass", ":"] {
+            assert std.text.from_utf8_lossy(talk(s, ask_auth("POST /v1/query", "Basic ${std.enc.base64_str(std.bytes.of_str(bad), .Standard)}", "", "select 1"))?.view_of()).starts_with("HTTP/1.1 401 ")
+        }
+    }
+}

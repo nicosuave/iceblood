@@ -23,6 +23,28 @@ class Broken(Exception):
     """A crash, a hang or an internal error: always a finding."""
 
 
+INTERNAL_LEAK = re.compile(r'\x00|\\0(?:function|past|at|external)\b|\\u0000')
+# In rows a zero byte may be the table's own (id_keys.py makes such keys), so there only the names that the engine makes count.
+INTERNAL_NAME = re.compile(r'\x00(?:function|past|at|external|made\w*|changed_rows|name|file|given|place|which|rows|into|show|with|out|over|item|variable|#\d+)(?![a-z_])')
+
+
+def _internal_leak(value, leak=INTERNAL_LEAK):
+    """A short snippet if an internal NUL-prefixed token leaked into `value`, else None. Skips bytes (BLOBs)."""
+    if isinstance(value, str):
+        if m := leak.search(value):
+            return value[max(0, m.start() - 20):m.end() + 40]
+        return None
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if hit := _internal_leak(item, leak): return hit
+        return None
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if hit := _internal_leak(k, leak): return hit
+            if hit := _internal_leak(v, leak): return hit
+    return None
+
+
 def shortcuts(binary):
     """The names that --without takes, from the table in docs/performance.md, without those that `binary` is too old for."""
     with open(f'{ROOT}/docs/performance.md') as f: text = f.read()
@@ -53,7 +75,9 @@ class Session:
             if named is None: del os.environ['ICEBLOOD_BINARY']
             else: os.environ['ICEBLOOD_BINARY'] = named
         for q in self.setup:
-            try: self.live.execute(q)
+            try:
+                result = self.live.execute(q)
+                if hit := _internal_leak(result.columns): raise Broken(f'internal token leak in setup column [{self.name}]: {hit!r}\n{q[:2000]}')
             except errors.Error as e: raise Broken(f'setup failed [{self.name}]: {str(e)[:400]}\n{q[:2000]}') from e
 
     def rows(self, sql):
@@ -67,13 +91,20 @@ class Session:
             if live and live._engine._process: live._engine._process.kill()
         timer = threading.Timer(LIMIT, stop)
         timer.start()
-        try: return self.live.execute(sql).fetchall()
+        try:
+            result = self.live.execute(sql)
+            rows = result.fetchall()
+            if hit := _internal_leak(result.columns): raise Broken(f'internal token leak in column name [{self.name}]: {hit!r}\n{sql}')
+            if hit := _internal_leak(result.types): raise Broken(f'internal token leak in type [{self.name}]: {hit!r}\n{sql}')
+            if hit := _internal_leak(rows, INTERNAL_NAME): raise Broken(f'internal token leak in output [{self.name}]: {hit!r}\n{sql}')
+            return rows
         except errors.Error as e:
             state = e.sqlstate or ''
             if late.is_set() or not self.live._engine.usable:
                 self.live = None
                 if late.is_set() and idle == [False] and self.slow_for_memory(sql): raise Refused('slow', str(e)) from e
                 raise Broken(f'{"hung" if late.is_set() else "crashed"} [{self.name}]: {str(e)[:400]}\n{sql}') from e
+            if hit := _internal_leak(str(e)): raise Broken(f'internal token leak in error [{self.name}]: {hit!r} in {str(e)[:400]!r}\n{sql}') from e
             # No SQL should reach these.
             if 'in the pipeline' in str(e): raise Broken(f'internal error [{self.name}]: {str(e)[:400]}\n{sql}') from e
             if state[:2] == '22': raise Refused('value', str(e)) from e

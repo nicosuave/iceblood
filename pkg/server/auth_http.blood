@@ -1,0 +1,278 @@
+/// HTTP authentication endpoints:
+/// - `POST /auth/token` (short-lived ES256 capability exchange)
+/// - `POST /auth/temporary-password` (a user and a password for a few minutes)
+/// - `POST /auth/browser/start`, `GET /auth/browser/callback`, `POST /auth/browser/token` (Browser SSO)
+/// - `GET /auth/whoami` & `GET /v1/auth/whoami` (inspect verified caller identity)
+namespace server
+
+/// Whether `r` targets a public `/auth/browser/*` route that does not carry a bearer token.
+priv fn is_public_auth_route(r: Request) -> bool {
+    let p: view Vec<str> = r.path
+    p.len() == 3 && p[0] == "auth" && p[1] == "browser" && (p[2] is "start" | "callback" | "token")
+}
+
+/// Whether `r` targets an authenticated `/auth/*` exchange or introspection route.
+priv fn is_exchange_auth_route(r: Request) -> bool {
+    let p: view Vec<str> = r.path
+    if p.len() == 2 && p[0] == "auth" && (p[1] is "token" | "temporary-password" | "whoami") { return true }
+    p.len() == 3 && p[0] == "v1" && p[1] == "auth" && p[2] == "whoami"
+}
+
+priv fn send_no_store_json(mut c: Conn, mut d: Desk, r: Request, status: u64, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    d.told = status
+    c.send(mut d.poller, "HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Length: ${body.len()}\r\n${closing(r.close)}\r\n", std.bytes.of_str(body))?
+}
+
+priv fn send_no_store_html(mut c: Conn, mut d: Desk, r: Request, status: u64, html: str, csp: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    d.told = status
+    c.send(mut d.poller, "HTTP/1.1 $status ${reason(status)}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Security-Policy: $csp\r\nContent-Length: ${html.len()}\r\n${closing(r.close)}\r\n", std.bytes.of_str(html))?
+}
+
+priv fn serve_auth_route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, objstore.Host } fails { Lost, Fault }
+{
+    let p: view Vec<str> = r.path
+    if p.len() == 2 && p[0] == "auth" && p[1] == "token" {
+        if !(r.method is .Post) { fail wrong_method() }
+        return serve_capability_exchange(mut c, mut d, s, r)?
+    }
+    if p.len() == 2 && p[0] == "auth" && p[1] == "temporary-password" {
+        if !(r.method is .Post) { fail wrong_method() }
+        return serve_temp_scram(mut c, mut d, s, r)?
+    }
+    if (p.len() == 2 && p[0] == "auth" && p[1] == "whoami") || (p.len() == 3 && p[0] == "v1" && p[1] == "auth" && p[2] == "whoami") {
+        if !(r.method is .Get) { fail wrong_method() }
+        return serve_whoami(mut c, mut d, r)?
+    }
+    if p.len() == 3 && p[0] == "auth" && p[1] == "browser" {
+        match p[2] {
+            "start" => {
+                if !(r.method is .Post) { fail wrong_method() }
+                return serve_browser_start(mut c, mut d, s, r, body, peer_text(c.client.address))?
+            }
+            "callback" => {
+                if !(r.method is .Get) { fail wrong_method() }
+                return serve_browser_callback(mut c, mut d, s, r)?
+            }
+            "token" => {
+                if !(r.method is .Post) { fail wrong_method() }
+                return serve_browser_token(mut c, mut d, s, r, body)?
+            }
+            _ => {}
+        }
+    }
+    fail fault(404, "08P01", "there is nothing here")
+}
+
+priv fn serve_whoami(mut c: Conn, mut d: Desk, r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let ctx: auth.SecurityContext = r.caller ?? auth.anonymous_context()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"principal_id\":")
+    std.json.push_str(mut out, ctx.principal.id)
+    out.push_str(",\"subject\":")
+    std.json.push_str(mut out, ctx.principal.subject)
+    out.push_str(",\"provider\":")
+    std.json.push_str(mut out, ctx.principal.provider_id)
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, auth.kind_name(ctx.principal.kind))
+    out.push_str(",\"auth_method\":")
+    std.json.push_str(mut out, auth.method_name(ctx.principal.auth_method))
+    out.push_str(",\"tenant_id\":")
+    std.json.push_str(mut out, ctx.principal.tenant_id)
+    out.push_str(",\"email\":")
+    std.json.push_str(mut out, ctx.principal.email)
+    out.push_str(",\"binding_id\":")
+    std.json.push_str(mut out, ctx.binding_id)
+    out.push_str(",\"groups\":[")
+    for i in 0..ctx.principal.groups.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, ctx.principal.groups[i])
+    }
+    out.push_str("],\"scopes\":[")
+    for i in 0..ctx.grant.scopes.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, ctx.grant.scopes[i])
+    }
+    out.push_str("]")
+    if ctx.grant.expires_at is .Some(exp) { out.push_str(",\"expires_at\":$exp") }
+    out.push_str("}")
+    send_no_store_json(mut c, mut d, r, 200, out.to_str() ?? "{}")?
+    true
+}
+
+priv fn serve_capability_exchange(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Lost, Fault } {
+    let .Some(cap_cfg) = s.cfg.auth.capability else { fail fault(501, "0A000", "capability exchange is not configured") }
+    let .Some(ctx) = r.caller else { fail fault(401, "28000", "authentication required for capability exchange") }
+    if !ctx.is_authenticated() { fail fault(401, "28000", "authentication required for capability exchange") }
+    let jti: str = new_id()?
+    let now: i64 = (wall_ms() / 1000).to_i64()
+    let minted: auth.MintedCapability = auth.mint_capability(cap_cfg, ctx, jti, now) catch { e => fail auth_fault(e) }
+    let json: str = "{\"access_token\":${mcp.quoted(minted.access_token)},\"token_type\":\"Bearer\",\"expires_in\":${minted.expires_in},\"expires_at\":${minted.expires_at}}"
+    send_no_store_json(mut c, mut d, r, 200, json)?
+    true
+}
+
+priv fn serve_temp_scram(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Lost, Fault } {
+    if !s.cfg.auth.temp_scram.enabled { fail fault(501, "0A000", "temporary passwords are not enabled") }
+    let .Some(ctx) = r.caller else { fail fault(401, "28000", "authentication required") }
+    if !ctx.is_authenticated() { fail fault(401, "28000", "authentication required") }
+    let ru: Vec<u8> = std.sys.Random.bytes(12) catch { _ => fail fault(500, "XX000", "no random numbers") }
+    let rp: Vec<u8> = std.sys.Random.bytes(24) catch { _ => fail fault(500, "XX000", "no random numbers") }
+    let rs: Vec<u8> = std.sys.Random.bytes(16) catch { _ => fail fault(500, "XX000", "no random numbers") }
+    let now: i64 = (wall_ms() / 1000).to_i64()
+    let issued_res: Result<auth.IssuedTempScram, auth.Error> = s.auth_state.temp_scram.with(|mut ts: auth.TempScramStore| -> Result<auth.IssuedTempScram, auth.Error> {
+        try ts.issue(ctx, ru, rp, rs, now)
+    })
+    let issued: auth.IssuedTempScram = match issued_res { .Ok(v) => v, .Err(e) => fail auth_fault(e) }
+    let json: str = "{\"username\":${mcp.quoted(issued.username)},\"password\":${mcp.quoted(issued.password)},\"expires_in\":${issued.expires_in},\"expires_at\":${issued.expires_at}}"
+    send_no_store_json(mut c, mut d, r, 200, json)?
+    true
+}
+
+priv fn serve_browser_start(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8], peer: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Lost, Fault } {
+    let .Some(bcfg) = s.cfg.auth.browser_sso else { fail fault(501, "0A000", "browser SSO is not configured") }
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    let challenge: str = mcp.text_at(cur, "code_challenge") ?? fail fault(400, "08P01", "missing code_challenge")
+    let port_raw: i64 = (try { cur.field("loopback_port")?.as_i64()? }).ok() ?? 0i64
+    let port_u64: u64 = if port_raw > 0 && port_raw <= 65535 { port_raw.to_u64() } else { 0 }
+    let login_id: str = new_id()?
+    let state: str = new_id()?
+    let nonce: str = new_id()?
+    let pver_bytes: Vec<u8> = std.sys.Random.bytes(32) catch { _ => fail fault(500, "XX000", "no random numbers") }
+    let prov_verifier: str = oauth.base64url_encode(pver_bytes)
+    let now: i64 = (wall_ms() / 1000).to_i64()
+    let entropy = auth.BrowserStartEntropy { login_id: login_id, state: state, nonce: nonce, provider_verifier: prov_verifier }
+    let started_res: Result<auth.BrowserStarted, auth.Error> = s.auth_state.browser.with(|mut br: auth.BrowserBroker| -> Result<auth.BrowserStarted, auth.Error> {
+        try br.start(bcfg, challenge, peer, port_u64.to_u16(), entropy, now)
+    })
+    let started: auth.BrowserStarted = match started_res { .Ok(v) => v, .Err(e) => fail auth_fault(e) }
+    let json: str = "{\"login_id\":${mcp.quoted(started.login_id)},\"authorization_url\":${mcp.quoted(started.authorization_url)},\"expires_in\":${started.expires_in}}"
+    send_no_store_json(mut c, mut d, r, 200, json)?
+    true
+}
+
+priv fn serve_browser_callback(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, objstore.Host } fails { Lost, Fault } {
+    let .Some(bcfg) = s.cfg.auth.browser_sso else { fail fault(501, "0A000", "browser SSO is not configured") }
+    // Reject duplicate query parameters to prevent parameter pollution.
+    let code: str = ""
+    let state: str = ""
+    let seen_code: bool = false
+    let seen_state: bool = false
+    for pair in r.query {
+        if pair.0 == "code" {
+            if seen_code { fail fault(400, "08P01", "duplicate code parameter") }
+            seen_code = true
+            code = pair.1.clone()
+        } else if pair.0 == "state" {
+            if seen_state { fail fault(400, "08P01", "duplicate state parameter") }
+            seen_state = true
+            state = pair.1.clone()
+        }
+    }
+    if code.len() == 0 || state.len() == 0 {
+        send_no_store_html(mut c, mut d, r, 400, "<html><body><h1>Sign-in failed</h1><p>Missing authorization code or state.</p></body></html>", "default-src 'none'")?
+        return true
+    }
+    let now: i64 = (wall_ms() / 1000).to_i64()
+    // Consume state BEFORE calling the IdP token endpoint.
+    let consumed_opt: Option<auth.ConsumedCallback> = s.auth_state.browser.with(|mut br: auth.BrowserBroker| -> Option<auth.ConsumedCallback> { br.consume_callback(state, now) })
+    let .Some(consumed) = consumed_opt else {
+        send_no_store_html(mut c, mut d, r, 400, "<html><body><h1>Sign-in failed</h1><p>Login session expired or already used.</p></body></html>", "default-src 'none'")?
+        return true
+    }
+    let id_token: str = exchange_browser_code(s.cfg, bcfg, code, consumed.provider_verifier) catch { _ => {
+        send_no_store_html(mut c, mut d, r, 502, "<html><body><h1>Sign-in failed</h1><p>Identity provider token exchange failed.</p></body></html>", "default-src 'none'")?
+        return true
+    } }
+    let jwks: Vec<auth.IssuerKeys> = s.jwks_snapshot()
+    let verified: Result<auth.SecurityContext, auth.Error> = try auth.authenticate_oidc_id_token(s.auth_state.config, bcfg.profile, id_token, jwks, consumed.nonce, (wall_ms() / 1000).to_i64())
+    let .Ok(ctx) = verified else {
+        send_no_store_html(mut c, mut d, r, 401, "<html><body><h1>Sign-in failed</h1><p>Identity token verification failed.</p></body></html>", "default-src 'none'")?
+        return true
+    }
+    let id_exp: i64 = ctx.grant.expires_at ?? (now + 300)
+    let rand5: Vec<u8> = std.sys.Random.bytes(5) catch { _ => fail fault(500, "XX000", "no random numbers") }
+    let display_code: str = s.auth_state.browser.with(|mut br: auth.BrowserBroker| -> str {
+        br.finish_callback(consumed, id_token, id_exp, rand5, (wall_ms() / 1000).to_i64())
+    })
+    let csp: str = if consumed.loopback_port > 0 {
+        let nonce_b: Vec<u8> = std.sys.Random.bytes(16) catch { _ => fail fault(500, "XX000", "no random numbers") }
+        let snonce: str = oauth.base64url_encode(nonce_b)
+        let target: str = "http://127.0.0.1:${consumed.loopback_port}/iceblood/${consumed.client_challenge}"
+        let html: str = "<!doctype html><html><body><h1>iceblood sign-in complete</h1><p>Confirmation code: <strong>$display_code</strong></p><p>You may close this tab once your CLI confirms.</p><script nonce=\"$snonce\">fetch(\"$target\",{method:\"POST\",body:\"$display_code\"}).catch(function(){});</script></body></html>"
+        send_no_store_html(mut c, mut d, r, 200, html, "default-src 'none'; script-src 'nonce-$snonce'; connect-src $target")?
+        return true
+    } else { "default-src 'none'" }
+    let html: str = "<!doctype html><html><body><h1>iceblood sign-in complete</h1><p>Enter this confirmation code in your CLI: <strong>$display_code</strong></p></body></html>"
+    send_no_store_html(mut c, mut d, r, 200, html, csp)?
+    true
+}
+
+priv fn serve_browser_token(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Lost, Fault } {
+    let .Some(bcfg) = s.cfg.auth.browser_sso else { fail fault(501, "0A000", "browser SSO is not configured") }
+    let .Some(cap_cfg) = s.cfg.auth.capability else { fail fault(501, "0A000", "capability signing is not configured") }
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    let login_id: str = mcp.text_at(cur, "login_id") ?? fail fault(400, "08P01", "missing login_id")
+    let verifier: str = mcp.text_at(cur, "code_verifier") ?? fail fault(400, "08P01", "missing code_verifier")
+    let confirm: str = mcp.text_at(cur, "confirmation_code") ?? ""
+    let now: i64 = (wall_ms() / 1000).to_i64()
+    let polled: auth.BrowserPoll = s.auth_state.browser.with(|mut br: auth.BrowserBroker| -> auth.BrowserPoll {
+        br.poll_or_renew(login_id, verifier, confirm, now)
+    })
+    match polled {
+        .Pending => send_no_store_json(mut c, mut d, r, 202, "{\"status\":\"pending\"}")?,
+        .Denied { status, why } => send_no_store_json(mut c, mut d, r, status, "{\"error\":\"access_denied\",\"error_description\":${mcp.quoted(why)}}")?,
+        .Ready { id_token, session_deadline } => {
+            let jwks: Vec<auth.IssuerKeys> = s.jwks_snapshot()
+            let ctx: auth.SecurityContext = auth.authenticate_oidc_id_token(s.auth_state.config, bcfg.profile, id_token, jwks, "", now) catch { e => fail auth_fault(e) }
+            let cap_ctx: auth.SecurityContext = ctx.clone()
+            let eff_exp: i64 = if cap_ctx.grant.expires_at is .Some(e) { std.num.min(e, session_deadline) } else { session_deadline }
+            cap_ctx.grant.expires_at = .Some(eff_exp)
+            let jti: str = new_id()?
+            let minted: auth.MintedCapability = auth.mint_capability(cap_cfg, cap_ctx, jti, now) catch { e => fail auth_fault(e) }
+            let json: str = "{\"access_token\":${mcp.quoted(minted.access_token)},\"token_type\":\"Bearer\",\"expires_in\":${minted.expires_in},\"expires_at\":${minted.expires_at},\"session_expires_at\":$session_deadline}"
+            send_no_store_json(mut c, mut d, r, 200, json)?
+        }
+    }
+    true
+}
+
+priv fn exchange_browser_code(cfg: Config, bcfg: auth.BrowserSsoConfig, code: str, verifier: str) -> str needs { std.sys.Clock, std.sys.Fs, objstore.Host } fails { oauth.BadDocument } {
+    let form: str = "grant_type=authorization_code&code=${auth.url_encode(code)}&redirect_uri=${auth.url_encode(bcfg.redirect_uri)}&client_id=${auth.url_encode(bcfg.client_id)}&code_verifier=${auth.url_encode(verifier)}"
+    if bcfg.client_secret.len() > 0 { form = "$form&client_secret=${auth.url_encode(bcfg.client_secret)}" }
+    let l: objstore.Loop = objstore.Loop.open(objstore.StoreConfig { proxy: cfg.proxy.clone(), ca_pem: cfg.trusted.clone() }, 1) catch { e => fail oauth.BadDocument { what: objstore.error_text(e) } }
+    let got: Result<Vec<u8>, oauth.BadDocument> = try l.post_form(bcfg.token_endpoint, form)
+    l.close()
+    let bytes: Vec<u8> = got?
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes)
+    mcp.text_at(cur, "id_token") ?? fail oauth.BadDocument { what: "token response has no id_token" }
+}
+
+priv fn objstore.Loop.post_form(mut l: objstore.Loop, url: str, form: str) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs, objstore.Host } fails { oauth.BadDocument } {
+    let until: u64 = std.sys.Clock.now() + FETCH_MS * 1_000_000
+    l.submit_call(0, objstore.Request {
+        method: "POST",
+        url: url.clone(),
+        headers: [("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded")],
+        body: std.bytes.of_str(form),
+        wait_ms: FETCH_MS,
+        tries: 1,
+    }) catch { e => fail oauth.BadDocument { what: objstore.error_text(e) } }
+    loop {
+        if std.sys.Clock.now() >= until { fail oauth.BadDocument { what: "token endpoint timed out" } }
+        let got: Option<objstore.Fetched> = l.next(100) catch { e => fail oauth.BadDocument { what: objstore.error_text(e) } }
+        let .Some(f) = got else { continue }
+        if f.status != 200 { fail oauth.BadDocument { what: "token endpoint returned ${f.status}" } }
+        if f.bytes.len() > 65_536 { fail oauth.BadDocument { what: "token response too large" } }
+        return f.bytes.clone()
+    }
+}
+
+priv fn auth_fault(e: auth.Error) -> Fault {
+    match e {
+        .Missing { why } | .Unauthenticated { why } => fault(401, "28000", why),
+        .UnknownKey { issuer } => fault(401, "28000", "unknown signing key from $issuer"),
+        .Forbidden { why, .. } => fault(403, "42501", why),
+        .Throttled { retry_after } => fault(429, "53300", "too many attempts; retry after $retry_after seconds"),
+    }
+}

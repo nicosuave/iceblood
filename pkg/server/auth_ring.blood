@@ -1,0 +1,242 @@
+/// Lets the clients of a server with `--auth-config` in: the keys of its identity providers, passwords and browser logins.
+namespace server
+
+priv struct IssuerSlot {
+    priv issuer: str,
+    priv keys: Vec<oauth.Key>,
+    priv got_ns: u64,
+    priv tried_ns: u64,
+}
+
+priv struct MultiHeld {
+    priv slots: Vec<IssuerSlot> = [],
+    priv waiting: u64 = 0,
+}
+
+/// How many passwords are checked at once. Each takes a core for milliseconds, and anyone can send some.
+priv const PASSWORD_CHECKS: u64 = 4
+priv const PASSWORD_WAIT_MS: u64 = 1000
+
+pub struct AuthState {
+    /// What counts, with the server's own token and `--oauth-issuer`.
+    priv config: auth.Config,
+    priv checks: std.sync.Semaphore,
+    priv held: std.sync.Mutex<MultiHeld>,
+    priv pokes: std.sync.Channel<u64>,
+    priv limiter: std.sync.Mutex<auth.LoginLimiter>,
+    priv temp_scram: std.sync.Mutex<auth.TempScramStore>,
+    priv browser: std.sync.Mutex<auth.BrowserBroker>,
+    /// Random numbers of this process, for what mustn't be guessed.
+    priv secret: Vec<u8>,
+}
+
+fn AuthState.new(config: Config, secret: Vec<u8>) -> AuthState {
+    let full: auth.Config = whole_config(config)
+    let slots: Vec<IssuerSlot> = [IssuerSlot { issuer: p.issuer.clone(), keys: [], got_ns: 0, tried_ns: 0 } for p in full.oidc]
+    AuthState {
+        config: full,
+        checks: std.sync.Semaphore.new(PASSWORD_CHECKS),
+        held: std.sync.Mutex.new<MultiHeld>(MultiHeld { slots: slots, waiting: 0 }),
+        pokes: std.sync.Channel.unbounded<u64>(),
+        limiter: std.sync.Mutex.new<auth.LoginLimiter>(auth.LoginLimiter.new()),
+        temp_scram: std.sync.Mutex.new<auth.TempScramStore>(auth.TempScramStore.new(config.auth.temp_scram)),
+        browser: std.sync.Mutex.new<auth.BrowserBroker>(auth.BrowserBroker.new()),
+        secret: secret.clone(),
+    }
+}
+
+fn AuthState.close(move a: AuthState) {
+    let AuthState { held, pokes, limiter, temp_scram, browser, secret: _, config: _, checks: _ } = move a
+    let _ = held.into_inner()
+    pokes.release()
+    let _ = limiter.into_inner()
+    let _ = temp_scram.into_inner()
+    let _ = browser.into_inner()
+}
+
+/// Formats a connection's numeric IPv4 peer address for the login throttler and Browser SSO rate limits.
+priv fn peer_text(addr: u64) -> str {
+    if addr == 0 { return "unknown" }
+    "${(addr >> 24) & 0xff}.${(addr >> 16) & 0xff}.${(addr >> 8) & 0xff}.${addr & 0xff}"
+}
+
+/// Snapshot of non-stale fetched JWKS across all configured OIDC issuers.
+fn Site.jwks_snapshot(s: Site) -> Vec<auth.IssuerKeys> needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    s.auth_state.held.with(|mut h: MultiHeld| -> Vec<auth.IssuerKeys> {
+        let out: Vec<auth.IssuerKeys> = []
+        for sl in h.slots {
+            if sl.got_ns > 0 && now - sl.got_ns < STALE_NS {
+                out.push(auth.IssuerKeys { issuer: sl.issuer.clone(), keys: sl.keys.clone() })
+            }
+        }
+        out
+    })
+}
+
+/// Triggers a bounded, rate-limited background JWKS refresh for `issuer` when a token arrives with an unknown `kid`.
+priv fn Site.wait_for_keys(s: Site, issuer: str) needs { std.sys.Clock } {
+    let from: u64 = std.sys.Clock.now()
+    let waits: Option<u64> = s.auth_state.held.with(|mut h: MultiHeld| -> Option<u64> {
+        if h.waiting >= MOST_WAITING { return .None }
+        for sl in h.slots {
+            if sl.issuer == issuer {
+                if sl.tried_ns > 0 && from - sl.tried_ns < AGAIN_NS { return .None }
+                h.waiting += 1
+                return .Some(sl.tried_ns)
+            }
+        }
+        .None
+    })
+    let .Some(last) = waits else { return }
+    let _ = s.auth_state.pokes.try_send(from)
+    while std.sys.Clock.now() - from < KEYS_WAIT_NS && s.auth_state.held.with(|mut h: MultiHeld| -> bool {
+        for sl in h.slots { if sl.issuer == issuer { return sl.tried_ns == last } }
+        false
+    }) { std.sys.Clock.sleep(std.time.millis(5)) }
+    s.auth_state.held.with(|mut h: MultiHeld| { if h.waiting > 0 { h.waiting -= 1 } })
+}
+
+/// Finds out who sent `r`. An engine knows the server that started it by its secret, and is told by it who the client is.
+fn Site.authenticate(s: Site, r: Request, peer: str) -> auth.SecurityContext needs { std.sys.Clock } fails { Denied } {
+    let now: i64 = (wall_ms() / 1000).to_i64()
+    if s.cfg.engine {
+        if s.cfg.token.len() > 0 && !std.crypto.ct_eq(std.bytes.of_str(r.token), std.bytes.of_str(s.cfg.token)) {
+            fail Denied { status: 401, error: "invalid_token", why: "the token is missing or wrong", scope: "" }
+        }
+        if r.principal_header.len() > 0 {
+            return auth.decode_header(r.principal_header) ?? fail Denied { status: 401, error: "invalid_token", why: "malformed internal principal header", scope: "" }
+        }
+        return auth.anonymous_context()
+    }
+
+    let cfg: view auth.Config = s.auth_state.config
+    if !cfg.has_auth() {
+        // The provider of --oauth-issuer lets clients in only at /mcp, see admit.
+        if s.cfg.issuer.len() > 0 { fail Denied { status: 401, error: "", why: "only /mcp takes tokens here: set ICEBLOOD_TOKEN or --auth-config for the rest", scope: every_scope(s.cfg) } }
+        return auth.anonymous_context()
+    }
+    if r.token.len() > 0 {
+        let jwks: Vec<auth.IssuerKeys> = s.jwks_snapshot()
+        let first: Result<auth.SecurityContext, auth.Error> = try auth.authenticate_bearer(cfg, r.token, jwks, now)
+        match first {
+            .Ok(ctx) => return ctx,
+            .Err(.UnknownKey { issuer }) => {
+                s.wait_for_keys(issuer)
+                let jwks2: Vec<auth.IssuerKeys> = s.jwks_snapshot()
+                return auth.authenticate_bearer(cfg, r.token, jwks2, (wall_ms() / 1000).to_i64()) catch { e => fail denied_of(s.cfg, e) }
+            }
+            .Err(e) => fail denied_of(s.cfg, e),
+        }
+    }
+    if r.basic { return s.check_password(r, peer, now) catch { e => fail denied_of(s.cfg, e) } }
+    fail Denied { status: 401, error: "", why: "a token is needed", scope: every_scope(s.cfg) }
+}
+
+/// Checks a user's password. That happens outside of every lock, as it takes long.
+priv fn Site.check_password(s: Site, r: Request, peer: str, now: i64) -> auth.SecurityContext fails { auth.Error } {
+    let a: view AuthState = s.auth_state
+    let mark: [u8; 32] = auth.password_mark(a.secret, r.basic_user, r.basic_pass)
+    let known: Result<Option<auth.SecurityContext>, auth.Error> = a.limiter.with(|mut l: auth.LoginLimiter| -> Result<Option<auth.SecurityContext>, auth.Error> {
+        if l.check(r.basic_user, peer, now) is .Some(wait) { return .Err(.Throttled { retry_after: wait }) }
+        .Ok(l.passed(mark, now))
+    })
+    if known? is .Some(ctx) { return ctx }
+    let (verifier, who): (auth.ScramVerifier, Option<auth.SecurityContext>) = a.temp_scram.with(|mut t: auth.TempScramStore| -> (auth.ScramVerifier, Option<auth.SecurityContext>) {
+        auth.lookup_scram_user(a.config, mut t, a.secret, r.basic_user, now)
+    })
+    if !a.checks.acquire_timeout(1, std.time.millis(PASSWORD_WAIT_MS.to_i64())) { fail .Throttled { retry_after: 1 } }
+    let right: bool = verifier.verify_password(r.basic_pass)
+    a.checks.release(1)
+    a.limiter.with(|mut l: auth.LoginLimiter| {
+        if right && who is .Some(ctx) {
+            l.record_success(r.basic_user, peer)
+            l.keep(mark, ctx, now)
+        } else { l.record_failure(r.basic_user, peer, now) }
+    })
+    if right && who is .Some(ctx) { ctx } else { fail .Unauthenticated { why: "the user or the password is wrong" } }
+}
+
+/// `--auth-config` with the server's own token and, beside other ways to sign in, the provider of `--oauth-issuer`, whose tokens count only
+/// at `/mcp`. Without others that one is looked after in identity.blood.
+priv fn whole_config(cfg: Config) -> auth.Config {
+    let all: auth.Config = cfg.auth.clone()
+    all.static_token = cfg.token.clone()
+    if cfg.issuer.len() > 0 && cfg.auth.has_auth() && !all.oidc.any(|p: auth.OidcProfile| -> bool { p.issuer == cfg.issuer }) {
+        all.oidc.push(auth.OidcProfile {
+            name: "mcp",
+            issuer: cfg.issuer.clone(),
+            audiences: cfg.audiences.clone(),
+            algorithms: ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384"],
+            allow_http: !cfg.issuer.starts_with("https://"),
+            trust_token_scopes: true,
+            mcp_only: true,
+        })
+    }
+    all
+}
+
+priv fn denied_of(cfg: Config, e: auth.Error) -> Denied {
+    match e {
+        .Missing { why } => Denied { status: 401, error: "", why: why.clone(), scope: every_scope(cfg) },
+        .Unauthenticated { why } => Denied { status: 401, error: "invalid_token", why: why.clone(), scope: every_scope(cfg) },
+        .UnknownKey { issuer } => Denied { status: 401, error: "invalid_token", why: "the token is signed with a key that $issuer doesn't have", scope: every_scope(cfg) },
+        .Forbidden { why, scope } => Denied { status: 403, error: "insufficient_scope", why: why.clone(), scope: scope.clone() },
+        .Throttled { retry_after } => Denied { status: 429, error: "slow_down", why: "too many failed attempts; retry after $retry_after seconds", scope: "" },
+    }
+}
+
+/// Gets the keys of all providers, now and again.
+priv fn keep_all_keys(s: Site, complain: |str| -> ()) needs { std.sys.Clock, std.sys.Fs, objstore.Host } {
+    let profiles: Vec<auth.OidcProfile> = [p.clone() for p in s.auth_state.config.oidc if p.inline_jwks.len() == 0 || p.jwks_uri.len() > 0 || p.discovery_url.len() > 0]
+    if profiles.len() == 0 { return }
+    let warned: Vec<bool> = [false for _ in 0..profiles.len()]
+    loop {
+        let any_err: bool = false
+        for i in 0..profiles.len() {
+            let p: view auth.OidcProfile = profiles[i]
+            let got: Result<Vec<oauth.Key>, oauth.BadDocument> = try fetch_profile_keys(s.cfg, p)
+            let now: u64 = std.sys.Clock.now()
+            if got is .Err(e) {
+                any_err = true
+                if !warned[i] { complain("no new keys from ${p.issuer}: ${e.what}") }
+                warned[i] = true
+            } else {
+                warned[i] = false
+            }
+            s.auth_state.held.with(|mut h: MultiHeld| {
+                for k in 0..h.slots.len() {
+                    if h.slots[k].issuer != p.issuer { continue }
+                    h.slots[k].tried_ns = now
+                    if got is .Ok(keys) {
+                        h.slots[k].keys = keys.clone()
+                        h.slots[k].got_ns = now
+                    }
+                }
+            })
+        }
+        let left: Result<u64, std.sync.RecvTimeoutError> = std.sync.Channel.recv_timeout(s.auth_state.pokes, if any_err { AGAIN_NS } else { REFRESH_NS })
+        if !(left is .Ok(_) || left is .Err(.Timeout)) { return }
+    }
+}
+
+priv fn fetch_profile_keys(cfg: Config, p: auth.OidcProfile) -> Vec<oauth.Key> needs { std.sys.Clock, std.sys.Fs, objstore.Host } fails { oauth.BadDocument } {
+    if p.jwks_uri.len() > 0 {
+        if !auth.url_ok(p.jwks_uri, p.allow_http) { fail oauth.BadDocument { what: "jwks_uri is not https" } }
+        return oauth.read_keys_strict(fetch(cfg, p.jwks_uri)?)?
+    }
+    let urls: Vec<str> = if p.discovery_url.len() > 0 { [p.discovery_url.clone()] } else { described_at(p.issuer) }
+    let why: oauth.BadDocument = oauth.BadDocument { what: "it doesn't describe itself" }
+    for at in urls {
+        let text: Vec<u8> = fetch(cfg, at) catch { e => {
+            why = e.clone()
+            continue
+        } }
+        let c: std.json.Cursor = std.json.Cursor.new(text)
+        if mcp.text_at(c, "issuer") != .Some(p.issuer.clone()) { fail oauth.BadDocument { what: "$at names another issuer" } }
+        let jwks_url: str = mcp.text_at(c, "jwks_uri") ?? fail oauth.BadDocument { what: "$at has no jwks_uri" }
+        if !auth.url_ok(jwks_url, p.allow_http) { fail oauth.BadDocument { what: "its keys aren't at an https address" } }
+        return oauth.read_keys(fetch(cfg, jwks_url)?)?
+    }
+    fail why
+}

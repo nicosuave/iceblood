@@ -68,6 +68,7 @@ def one(seed):
         if 'out of range' in g or 'overflow' in g.lower() or 'query is too large' in g: large+=1
         elif g!=w: bad.append((made,q,w,g))
     return len(asked),large,bad
+sys.set_int_max_str_digits(0)
 n=large=wrong=0
 with F.ThreadPoolExecutor(4) as ex:
     for k,l,bad in ex.map(one,range(SEED*100000,SEED*100000+N)):

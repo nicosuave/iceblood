@@ -27,6 +27,8 @@ pub enum Error {
     ReadOnly
     /// Other sessions took numbers from the sequence `name` while a statement did, which took `used`.
     Numbers { name: str, used: u64 }
+    /// Who the statement runs for may not do it.
+    Forbidden { what: str }
 }
 
 /// What such an error says.
@@ -145,6 +147,11 @@ pub struct Lake {
     priv logs: DuckLogs = DuckLogs {},
     /// DuckDB-compatible SQL profiling configuration and output (`PRAGMA enable_profiling`, `profiling_output`, etc.).
     priv profiling: DuckProfiling = DuckProfiling {},
+    /// Who the statement runs for, and whether there has to be somebody: see caller.blood.
+    priv caller: Option<auth.SecurityContext> = .None,
+    priv requires_caller: bool = false,
+    /// Whether `writes` is off only for this caller.
+    priv lent_writes: bool = false,
     /// Reusable immutable hash join builds across queries: see join_cache.blood.
     priv join_cache: Option<Box<JoinCache>> = .None,
 }
@@ -178,7 +185,7 @@ priv fn open_places(urls: Vec<str>, pool: objstore.Pool) -> Vec<tabular.Table> n
 }
 
 /// Opens the tables, files and views that `names` has, and what the views read.
-priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     // What the views of this session read is known already, so it is looked for with the rest.
     let queries: Vec<Names> = lake.inside_temp_views(names)
     lake.mentioned = .Some(names.columns.clone())
@@ -192,7 +199,7 @@ priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, p
     open_catalog_calls(names.calls, [], text, known, mut lake, pool, mut out)?
     open_transitions(mut todo, lake, mut out)
     open_log_calls(names.calls, [], text, known, lake, mut out)?
-    open_temp_views(mut todo, seen, mut lake, pool, mut out)?
+    open_temp_views(mut todo, text, limits, seen, mut lake, pool, mut out)?
     for x in names.past { if x is .Past { path, .. } { check_trigger_source(path, lake)? } }
     while todo.len() > 0 {
         for n in todo { check_trigger_source(n, lake)? }
@@ -203,7 +210,7 @@ priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, p
         let found: Result<Vec<TableInfo>, Error> = try open_tables(todo, mut lake, pool)
         match found {
             .Ok(ts) => {
-                for t in ts { out.push(t.clone()) }
+                for t in ts { push_opened_table(t, mut lake, pool, mut out)? }
                 todo = []
             }
             .Err(e) => {
@@ -273,13 +280,13 @@ priv fn open_inside(v: TableInfo, seen: scan.Sighted, mut lake: Lake, pool: objs
 }
 
 /// [[open_all]], as a step of its own in a profile.
-priv fn open_noted(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn open_noted(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let id: u64 = pool.trace.begin("open tables")
     defer pool.trace.end(id)
     if id > 0 { for n in names.paths { pool.trace.table(std.text.join(n, ".")) } }
     pool.heed()
     defer pool.unheed()
-    open_all(names, text, known, mut lake, pool) catch { e => fail stopped_or(e, pool) }
+    open_all(names, text, known, mut lake, pool, limits) catch { e => fail stopped_or(e, pool) }
 }
 
 /// Opens the tables called `names`, side by side.
@@ -369,8 +376,9 @@ pub fn prepare_with(text: str, values: Vec<Value>, mut lake: Lake, pool: objstor
     lake.sources.next_statement()
     let (q, wanted) = sql.parse_counting(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
     lake.forget_numbers()
-    let .Query { query: q } = lake.filled(.Query { query: move q }, text, [], Limits { scan: opt }, pool)? else { fail said("this isn't a query") }
-    prepare_query(q, text, constants_of(values, wanted)?, mut lake, pool, opt)?
+    let lim: Limits = Limits { scan: opt }
+    let .Query { query: q } = lake.filled(.Query { query: move q }, text, [], lim, pool)? else { fail said("this isn't a query") }
+    prepare_query(q, text, constants_of(values, wanted)?, mut lake, pool, opt, false, lim)?
 }
 
 priv fn syntax_error(text: str, at: u64, what: str) -> Error {
@@ -394,21 +402,21 @@ priv fn check_stopped(pool: objstore.Pool) fails { Error } { if pool.stopped() {
 priv fn stopped_or(e: Error, pool: objstore.Pool) -> Error { if pool.stopped() { .Scan { error: .Cancelled } } else { e.clone() } }
 
 /// Plans `q`, which was read from `text`. TIMETZ and TIME_NS are given out as text unless whoever reads the answer knows `clocks`.
-priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions = scan.ScanOptions {}, clocks: bool = false) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions = scan.ScanOptions {}, clocks: bool = false, limits: Limits = Limits {}) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     pool.heed()
     defer pool.unheed()
-    plan_query(q, text, known, mut lake, pool, opt, clocks) catch { e => fail stopped_or(e, pool) }
+    plan_query(q, text, known, mut lake, pool, opt, clocks, limits) catch { e => fail stopped_or(e, pool) }
 }
 
-priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool, limits: Limits) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     check_stopped(pool)?
     let names: Names = names_in(q)
-    let tables: Vec<TableInfo> = open_noted(names, text, known, mut lake, pool)?
+    let tables: Vec<TableInfo> = open_noted(names, text, known, mut lake, pool, limits)?
     let binding: u64 = pool.trace.begin("bind")
     defer pool.trace.end(binding)
     let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, lake, pool, opt)?
     let luck: exec.Luck = lake.lucky()
-    let s: Statement = bind(q, tables, known, pivots, lake.now(), luck, clocks) catch { e => fail located(text, e) }
+    let s: Statement = bind(q, tables, known, pivots, lake.now(), luck, clocks, lake.caller) catch { e => fail located(text, e) }
     let drew: bool = s.sown || s.luck != luck
     if lake.recalls { lake.recall_query(names, text, known, tables, drew) }
     let views_timed: bool = tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).timed })

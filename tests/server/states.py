@@ -573,6 +573,15 @@ def again(turn, before, state):
     return whole(state.tables[m[2]]) == whole(before.tables[m[2]]) and any(n and m[1] in fires[n] for n in moments(m[2], turn[0].start, state.sure))
 
 
+def too_late(turn, before, state):
+    """Whether a default was set or dropped here for a column that another client dropped meanwhile. In format 2 it is a property under the column's
+    number, which needs no schema to be the current one, so the commit may follow the one that dropped the column, and changes nothing."""
+    m = re.fullmatch(r'alter table \{(\w)\} alter column (\w+) (?:set default \d+|drop default)', turn[0].text)
+    if not m or len(turn) > 1 or state.changed != {m[1]} or not state.tables[m[1]] or not before.tables[m[1]]: return False
+    if state.what[1:] not in ([], ['set-properties'], ['remove-properties']) or whole(state.tables[m[1]]) != whole(before.tables[m[1]]): return False
+    return m[2] not in whole(state.tables[m[1]])[0][0] and any(n and m[2] in whole(n)[0][0] for n in moments(m[1], turn[0].start, state.sure))
+
+
 def once_more(turn, before, state):
     """Whether a CREATE OR REPLACE TRIGGER that has its commit made this one, too. If the answer to the first was lost and another client replaced
     the trigger meanwhile, the table doesn't tell that it was made, so it is asked for again. Iceberg can't require what a property is."""
@@ -607,7 +616,7 @@ for s in states:
         text = f"create or replace view {{w}} as {body(s.tables['w'])}" if s.tables['w'] else 'drop view {w}'
         by = next((t for t in sorted(could, key=lambda t: t.how != 'ok') if t[0].text == text), None)
     # A compaction would do for a commit that changes nothing as well, but only this one lacks its commit then.
-    elif twice := next((t for t in order if again(t, before, s)), None): by = twice
+    elif twice := next((t for t in order if again(t, before, s) or too_late(t, before, s)), None): by = twice
     else: by = next((t for t in order if any(not x.text.startswith('select') for x in t) and makes(t, before, s)), None)
     if by: by.made.append(s)
     elif any(once_more(t, before, s) for t in turns): pass
