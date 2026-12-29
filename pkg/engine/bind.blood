@@ -318,6 +318,10 @@ priv struct Binder {
     priv pl_vars: Vec<PlBinding> = [],
     /// Typed parameter values for PL/pgSQL `EXECUTE ... USING`.
     priv pl_params: Vec<PlValue> = [],
+    /// Serialized visible-relations table for `to_regclass` / `::regclass`, or `.None` where relation lookup isn't wired.
+    priv regclasses: Option<str> = .None,
+    /// Whether this statement runs for a PostgreSQL wire-protocol session (`format_type()` uses PostgreSQL names).
+    priv pg_wire: bool = false,
 }
 
 priv fn new_column(mut b: Binder, name: str, t: exec.Type) -> u64 {
@@ -342,19 +346,27 @@ priv fn empty_scope() -> Scope { Scope { columns: [], aliases: [], ctes: [] } }
 
 /// Binds `q` against `tables`, which hold every table it names, with `values` for its parameters. `now` is the time in
 /// microseconds since 1970.
-pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = []) -> Statement fails { exec.Error } {
+pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], regclasses: Option<str> = .None) -> Statement fails { exec.Error } {
     let owned: Vec<TableInfo> = tables.clone()
-    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller, pl_vars, pl_params)?
+    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller, pl_vars, pl_params, regclasses, false)?
+}
+
+/// Like [[bind]], for internal engine callers that pass session flags such as `pg_wire`.
+priv fn bind_for(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], regclasses: Option<str> = .None, pg_wire: bool = false) -> Statement fails { exec.Error } {
+    let owned: Vec<TableInfo> = tables.clone()
+    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller, pl_vars, pl_params, regclasses, pg_wire)?
 }
 
 /// Like [[bind]], borrowing `tables` in place without cloning them.
-priv fn bind_with_tables(q: sql.Query, mut tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = []) -> Statement fails { exec.Error } {
+priv fn bind_with_tables(q: sql.Query, mut tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], regclasses: Option<str> = .None, pg_wire: bool = false) -> Statement fails { exec.Error } {
     let owned: Vec<TableInfo> = std.mem.take(mut tables)
     let b: Binder = new_binder_owned(move owned, values, now, luck, pivots)
     b.clocks = clocks
     b.caller = caller.clone()
     b.pl_vars = pl_vars.clone()
     b.pl_params = pl_params.clone()
+    b.regclasses = regclasses.clone()
+    b.pg_wire = pg_wire
     let res: Statement = try {
         let (bound, output) = bind_query(mut b, q)?
         let plan: Plan = independent(mut b, bound)?
@@ -398,7 +410,7 @@ priv fn finished(mut b: Binder, move plan: Plan, output: Vec<Output>) -> Stateme
     // Those that are given as text are text by now.
     let types: Vec<exec.Type> = [if ids[i] == output[i].id { kinds[i] } else { columns[ids[i]].typ } for i in 0..ids.len()]
     for c in mut columns { c.typ = erased_type(c.typ, plain_shapes) }
-    let s = Statement { plan: erased(top, plain_shapes), output: move ids, names: move names, columns: move columns, shared: move shared, params: move params, shapes: std.mem.take(mut b.shapes), types: move types, kinds: move kinds, collations: move collations, declared: move declared, said: move said, luck: b.luck, sown: b.sown }
+    let s = Statement { plan: erased(top, plain_shapes), output: move ids, names: move names, columns: move columns, shared: move shared, params: move params, shapes: std.mem.take(mut b.shapes), types: move types, kinds: move kinds, collations: move collations, declared: move declared, said: move said, luck: b.luck, sown: b.sown, regclasses: b.regclasses.clone() ?? "" }
     check_deep(s)?
     s
 }
@@ -1607,6 +1619,57 @@ priv fn unnest_call(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } 
     let id: u64 = new_column(mut b, "unnest", t)
     b.calls[top].spreads.push((id, move e))
     if levels > 1 { b.calls[top].levels.push((id, levels)) }
+    exec.Ex.col(id, t)
+}
+
+/// Binds `generate_subscripts(arr, dim)` when `dim` is not the literal `1` rewritten by the parser.
+/// Refuses constant dimensions other than `1` with the old message; for non-constant dimensions,
+/// returns `1..len(arr)` for `dim = 1`, no rows for `NULL`/`<= 0`/`> ndims`, and a runtime error for `2..ndims`.
+priv fn generate_subscripts_call(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    if c.args.len() != 2 || c.named.len() > 0 || c.over.len() > 0 {
+        fail at_error(c.at, "there is no function generate_subscripts")
+    }
+    let top: u64 = b.calls.len() - 1
+    if b.calls[top].refuse.len() > 0 && b.calls[top].refuse != "GROUP BY" { fail at_error(c.at, "UNNEST can't be used in ${b.calls[top].refuse}") }
+    outside_lambdas(b, "UNNEST")?
+    let was: str = b.calls[top].refuse.clone()
+    if was.len() > 0 { b.calls[top].refuse = "UNNEST" }
+    let dim_res: Result<exec.Ex, exec.Error> = try {
+        let d: exec.Ex = bind_expr(mut b, c.args[1])?
+        cast_any(mut b, plain(mut b, d)?, .Int)?
+    }
+    let arr_res: Result<exec.Ex, exec.Error> = try bind_expr(mut b, c.args[0])
+    b.calls[top].refuse = move was
+    let dim: exec.Ex = dim_res?
+    let arr_e: exec.Ex = arr_res?
+    if dim.op == .Const {
+        if dim.v != 1 { fail at_error(c.at, "there is no function generate_subscripts") }
+        let count: sql.Expr = .Call { call: sql.Call { name: "len", args: [c.args[0].clone()], at: c.at } }
+        let series: sql.Expr = .Call { call: sql.Call { name: "generate_series", args: [.Number { text: "1" }, move count], at: c.at } }
+        return unnest_call(mut b, sql.Call { name: "unnest", args: [move series], at: c.at })?
+    }
+    let empty_expr: sql.Expr = .Cast { arg: .Call { call: sql.Call { name: "list_value", args: [], at: c.at } }, to: sql.TypeName { name: "bigint", params: [], lists: 1 } }
+    if dim.op == .Null {
+        return unnest_call(mut b, sql.Call { name: "unnest", args: [move empty_expr], at: c.at })?
+    }
+    let ndims: i64 = list_levels(b, arr_e.typ).to_i64()
+    let count: sql.Expr = .Call { call: sql.Call { name: "len", args: [c.args[0].clone()], at: c.at } }
+    let series: sql.Expr = .Call { call: sql.Call { name: "generate_series", args: [.Number { text: "1" }, move count], at: c.at } }
+    let empty_ex: exec.Ex = bind_expr(mut b, empty_expr)?
+    let series_ex: exec.Ex = bind_expr(mut b, series)?
+    let arr_null: exec.Ex = exec.Ex.call1(.IsNull, .Bool, arr_e.clone())
+    let dim_eq_1: exec.Ex = exec.Ex.eq(dim.clone(), exec.Ex.int(1))
+    let dim_null: exec.Ex = exec.Ex.call1(.IsNull, .Bool, dim.clone())
+    let dim_le_0: exec.Ex = exec.Ex.call2(.LessEq, .Bool, dim.clone(), exec.Ex.int(0))
+    let dim_gt_n: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(ndims), dim.clone())
+    let out_of_range: exec.Ex = exec.Ex.call2(.Or, .Bool, move dim_null, exec.Ex.call2(.Or, .Bool, move dim_le_0, move dim_gt_n))
+    let boom: exec.Ex = call_of(.Word(.Raise), series_ex.typ, [exec.Ex.text("generate_subscripts only supports dimension 1")])
+    let list_ex: exec.Ex = choose([move arr_null, empty_ex.clone(), move dim_eq_1, move series_ex, move out_of_range, move empty_ex, move boom])?
+    for (id, _) in b.calls[top].spreads { if list_ex.touches([id]) { fail at_error(c.at, "UNNEST can't be used in UNNEST") } }
+    let t: exec.Type = element_type(mut b, list_ex)?
+    for (id, x) in b.calls[top].spreads { if x == list_ex && levels_of(b.calls[top].levels, id) == 1 { return exec.Ex.col(id, t) } }
+    let id: u64 = new_column(mut b, "unnest", t)
+    b.calls[top].spreads.push((id, move list_ex))
     exec.Ex.col(id, t)
 }
 

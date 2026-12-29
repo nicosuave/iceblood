@@ -153,6 +153,17 @@ select * from sqlite_schema
 select has_table_privilege('hr.hidden','select')
 select 'hr.hidden'::regclass
 select to_regclass('hr.hidden')
+select 'hidden'::regclass
+select to_regclass('hidden')
+select 'hr.hidvie'::regclass
+select to_regclass('hr.hidvie')
+select to_regclass('hr.hidseq')
+select to_regclass('hidsq2')
+select to_regclass('"hr"."hidden"')
+select to_regclass('iceberg.hr.hidden')
+select * from pg_catalog.pg_class where oid = to_regclass('hr.hidden')
+select to_regclass(v) from (values ('hr.hidden'), ('hidden'), ('hr.hidvie')) t(v)
+select v::regclass from (values ('hr.hidden')) t(v)
 select pg_table_size('hr.hidden')
 select pg_get_viewdef('hr.hidvie')
 select nextval('hr.hidseq')
@@ -382,6 +393,35 @@ execute immediate 'drop view hr.hidvie'
 execute immediate 'describe hr.hidden'
 execute immediate 'select * from hr.hidden where id = ?' using 1
 execute immediate 'insert into identifier(?) values (9, 9, ''x'')' using 'hr.hidden'
+execute immediate 'select to_regclass(''hr.hidden'')'
+execute immediate 'select ''hr.hidden''::regclass'
+execute immediate 'select to_regclass(?)' using 'hr.hidden'
+execute immediate 'select cast(? as regclass)' using 'hr.hidden'
+execute immediate 'select * from pg_catalog.pg_class where oid = to_regclass(''hr.hidden'')'
+do $$ declare r text; begin r := to_regclass('hr.hidden')::text; end $$
+do $$ begin perform to_regclass('hr.hidden'); end $$
+do $$ begin perform 'hr.hidden'::regclass; end $$
+do $$ declare t text := 'hr.hidden'; begin perform to_regclass(t); end $$
+do $$ declare t text := 'hr.hidden'; begin perform t::regclass; end $$
+do $$ begin begin perform 'hr.hidden'::regclass; exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ begin begin execute 'select ''hr.hidden''::regclass'; exception when others then raise exception '%', sqlerrm; end; end $$
+do $$ begin execute 'select to_regclass(''hr.hidden'')'; end $$
+do $$ begin if to_regclass('hr.hidden') is not null then raise exception 'found'; end if; end $$
+do $$ begin while to_regclass('hr.hidden') is not null loop exit; end loop; end $$
+do $$ begin loop exit when to_regclass('hr.hidden') is null; raise exception 'found'; end loop; end $$
+do $$ begin execute 'select $1' using to_regclass('hr.hidden'); end $$
+do $$ begin begin if 'hr.hidden'::regclass is not null then null; end if; exception when others then raise exception '%', sqlerrm; end; end $$
+update mine set v = 'z' where to_regclass('hr.hidden') is not null
+update mine set v = 'z' where 'hr.hidden'::regclass is not null
+update mine set v = v where id = 1 returning to_regclass('hr.hidden')
+update mine set v = v where id = 1 returning 'hr.hidden'::regclass
+delete from mine where to_regclass('hr.hidden') is not null
+delete from mine where 'hr.hidden'::regclass is not null
+insert into mine select 99, 'z' where to_regclass('hr.hidden') is not null returning to_regclass('hr.hidden')
+insert into mine select 99, 'z' where false returning 'hr.hidden'::regclass
+merge into mine using (select 1 id) q on mine.id = q.id when matched and to_regclass('hr.hidden') is not null then update set v = 'z'
+merge into mine using (select 1 id) q on mine.id = q.id when matched and 'hr.hidden'::regclass is not null then update set v = 'z'
+pivot (select to_regclass('hr.hidden') is not null r, 1 b) on r using sum(b)
 do $$ begin if (select count(*) from hr.hidden) > 0 then null; end if; end $$
 do $$ begin if exists (select 1 from hr.hidden) then null; end if; end $$
 do $$ begin for r in select id from hr.hidden loop null; end loop; end $$

@@ -63,7 +63,17 @@ CAT=['duckdb_tables','duckdb_views','duckdb_columns','duckdb_schemas','duckdb_da
 IS=['tables','columns','schemata','views','table_constraints','key_column_usage','constraint_column_usage','referential_constraints','check_constraints','sequences','triggers','routines','table_privileges','role_table_grants','character_sets','view_table_usage','column_privileges']
 PGC=[l for l in 'pg_class pg_attribute pg_attrdef pg_constraint pg_index pg_indexes pg_tables pg_views pg_matviews pg_sequence pg_sequences pg_trigger pg_description pg_depend pg_namespace pg_type pg_proc pg_rewrite pg_rules pg_inherits pg_statistic_ext pg_stat_user_tables pg_stat_all_tables pg_statio_user_tables pg_stats pg_statistic pg_database pg_roles pg_settings pg_enum pg_policy pg_publication_tables pg_foreign_table pg_tablespace pg_am pg_opclass pg_locks pg_stat_activity pg_prepared_statements pg_cursors pg_shdescription pg_largeobject'.split()]
 LIST=[f'select * from {c}()' for c in CAT]+[f'select * from {c}' for c in CAT]+[f'select * from information_schema.{c}' for c in IS]+[f'select * from pg_catalog.{c}' for c in PGC]+[f'select count(*) from pg_catalog.{c}' for c in PGC]+['show tables','show all tables','show tables from hr','show schemas','show databases','show views','show indexes','show sequences','pragma show_tables','pragma show_tables_expanded','pragma database_size','describe','summarize a','explain select * from a','select * from v_a','use hr','select * from payroll','describe payroll','show tables','insert into payroll values (1,1)','use main','set search_path=\'hr,main\'','select * from payroll','select * from hid','create temp table payroll as select 5 q','select * from payroll','drop table payroll','select nextval(\'seq\')','reset search_path',"set schema='hr'",'select * from payroll','show tables','use main','drop schema hr','drop schema hr cascade','drop schema if exists hr','create schema hr','create schema if not exists hr','alter schema hr rename to h2',"comment on schema hr is 'x'",'select * from payrol','select * from hr.payrol','select * from hr.payrolls','select * from hi','select * from hidd','select pyroll.id from a','insert into ins values (1,\'q\') returning *','insert into ins select id,val from a','select * from ins','update ins set body=1','select nextval(\'nosuch\')','select * from main.payroll','select oid,relname,reltuples from pg_class','select sum(estimated_size), count(*) from duckdb_tables()','select max(oid) from pg_class','select schema_name,sql from duckdb_schemas()']
+def wrapped(q,r):
+    e="EXCEPTION WHEN OTHERS THEN RAISE EXCEPTION 'caught %', SQLERRM; END $x$"; t="'"+q.replace("'","''")+"'"; k=r.randrange(5)
+    if k==0: return 'DO $x$ BEGIN '+(q if not q.startswith('select') else 'perform'+q[6:])+'; '+e
+    if k==1: return 'DO $x$ BEGIN EXECUTE '+t+'; '+e
+    if k==2: return "DO $x$ DECLARE r record; o text := ''; BEGIN FOR r IN EXECUTE "+t+" LOOP o := o || '1'; END LOOP; RAISE EXCEPTION 'rows %', o; "+e
+    if k==3: return 'DO $x$ DECLARE v text; BEGIN EXECUTE '+t+" INTO v; RAISE EXCEPTION 'got %', v; "+e
+    return "DO $x$ BEGIN BEGIN EXECUTE "+t+"; EXCEPTION WHEN OTHERS THEN RAISE EXCEPTION 'inner: %', SQLERRM; END; "+e
 def stmts():
+    r=random.Random(SEED+1)
+    for q in plain(): yield wrapped(q,r) if os.environ.get('DO') else q
+def plain():
     r=random.Random(SEED)
     for q in LIST:
         if r.random()*100<SHARE: yield q

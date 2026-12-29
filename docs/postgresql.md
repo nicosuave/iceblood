@@ -16,7 +16,7 @@ with psycopg.connect("postgresql://me:secret@127.0.0.1:5432/iceblood", autocommi
     print(conn.execute("SELECT id, total FROM shop.orders WHERE id > %s", (1,)).fetchall())
 ```
 
-Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy on psycopg 2 (`postgresql+psycopg2://`). SQLAlchemy on psycopg 3 can't connect yet.
+Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy (`postgresql+psycopg2://`, `postgresql+psycopg://`, `postgresql+asyncpg://`). Supports `to_regtype`, `to_regclass`, and `::regtype`/`::regclass` casts (stored and returned as numeric OIDs in Arrow IPC, Parquet, and Iceberg tables; shown as names in text outputs).
 
 ## Signing in
 
@@ -43,7 +43,7 @@ Both take the formats `text`, `csv` and `binary`, and the options `DELIMITER`, `
 
 ## Differences from PostgreSQL
 
-- `LISTEN`, `NOTIFY`, `DECLARE`, `PREPARE TRANSACTION` and replication don't exist. Portals with a row limit (`fetch_size`) do.
+- `LISTEN`, `NOTIFY`, `PREPARE TRANSACTION`, replication, and `SCROLL`/`WITH HOLD` cursors don't exist. Forward-only `DECLARE`/`FETCH`/`CLOSE` cursors inside a transaction and portals with a row limit (`fetch_size`) do.
 - [`DO` blocks](sql.md#do-blocks) return command tag `DO`, emit `RAISE NOTICE`/`INFO`/`WARNING`/`DEBUG`/`LOG` as `NoticeResponse` and `RAISE EXCEPTION` as `P0001`, and commit each statement individually outside an explicit transaction.
 - Rows of a portal that are fetched in parts wait in the server: 64 MiB for each client, 256 MiB together. Beyond that the statement fails with `53200`.
 - A message has 16 MiB at most, a row in `COPY` 48 MiB, and a connection keeps 4,096 prepared statements.
