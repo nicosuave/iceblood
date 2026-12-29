@@ -5,7 +5,8 @@ their temporary credentials, and a web server that redirects.
 
 Reads come from WORK/lake, or from WORK/written with WRITE=1. More settings from the environment: LIFE, the seconds
 a token lasts; SLOW, the seconds a request takes; FAIL, every nth request is answered 503; HANG, every nth read
-hangs; CUT, every nth answer breaks off, for a write after it was done."""
+hangs; CUT, every nth answer breaks off, for a write after it was done; FOLDERS=1, directories are objects without bytes
+in Azure, listed among the blobs, as in OneLake and with a hierarchical namespace."""
 import base64
 import glob
 import hashlib
@@ -30,6 +31,7 @@ PORT, WORK = int(sys.argv[1]), sys.argv[2]
 SETTING = lambda name: float(os.environ.get(name, 0))
 LIFE, SLOW = SETTING("LIFE") or 3600, SETTING("SLOW")
 FAIL, HANG, CUT = int(SETTING("FAIL")), int(SETTING("HANG")), int(SETTING("CUT"))
+FOLDERS = "FOLDERS" in os.environ
 ROOT = f"{WORK}/written" if "WRITE" in os.environ else f"{WORK}/lake"
 ACCOUNT_KEY = serialization.load_pem_public_key(open(f"{WORK}/account.pub", "rb").read())
 BASE = f"http://127.0.0.1:{PORT}"
@@ -227,7 +229,8 @@ class Handler(BaseHTTPRequestHandler):
         if query.get("comp") == "list" or query.get("list-type") == "2":
             return self.list(store, query)
         file = f"{ROOT}/{store}/{path}"
-        if not os.path.isfile(file):
+        folder = FOLDERS and store == "az" and os.path.isdir(file)
+        if not os.path.isfile(file) and not folder:
             return self.answer(404, b"none")
         n = self.next()
         count("read")
@@ -237,8 +240,10 @@ class Handler(BaseHTTPRequestHandler):
         if HANG and n % HANG == 0:
             count("hang")
             time.sleep(6)
-        with open(file, "rb") as f:
-            body = f.read()
+        body = b""
+        if not folder:
+            with open(file, "rb") as f:
+                body = f.read()
         tag = f'"{hashlib.md5(file.encode()).hexdigest()}"'
         if self.headers.get("If-Match") not in (None, tag):
             return self.answer(412)
@@ -269,6 +274,9 @@ class Handler(BaseHTTPRequestHandler):
         is one name that ends in a slash."""
         top = f"{ROOT}/{store}/lake/"
         names = sorted(f[len(top):] for f in glob.glob(f"{top}**", recursive=True) if os.path.isfile(f))
+        folders = {os.path.relpath(f, top) for f in glob.glob(f"{top}**", recursive=True) if os.path.isdir(f)} - {"."} if FOLDERS and store == "az" else set()
+        if "delimiter" not in query:
+            names = sorted({*names, *folders})
         after = query.get("marker") or query.get("continuation-token") or ""
         start = len(query.get("prefix", ""))
         names = [n for n in names if n.startswith(query.get("prefix", ""))]
@@ -284,7 +292,9 @@ class Handler(BaseHTTPRequestHandler):
         text = lambda n: n.replace("&", "&amp;")
         if store == "az":
             assert query["restype"] == "container"
-            blobs = "".join(f"<Blob><Name>{text(n)}</Name><Properties><Content-Length>{os.path.getsize(top + n)}</Content-Length></Properties></Blob>" for n in page) + "".join(f"<BlobPrefix><Name>{text(n)}</Name></BlobPrefix>" for n in dirs)
+            size = lambda n: 0 if n in folders else os.path.getsize(top + n)
+            kind = lambda n: f"<ResourceType>{'directory' if n in folders else 'file'}</ResourceType>" if FOLDERS else ""
+            blobs = "".join(f"<Blob><Name>{text(n)}</Name><Properties><Content-Length>{size(n)}</Content-Length>{kind(n)}</Properties></Blob>" for n in page) + "".join(f"<BlobPrefix><Name>{text(n)}</Name></BlobPrefix>" for n in dirs)
             end = f"<NextMarker>{text(page_end)}</NextMarker>" if more else "<NextMarker />"
             return self.answer(200, f'<?xml version="1.0"?><EnumerationResults><Blobs>{blobs}</Blobs>{end}</EnumerationResults>'.encode())
         keys = "".join(f"<Contents><Key>{text(n)}</Key><Size>{os.path.getsize(top + n)}</Size></Contents>" for n in page) + "".join(f"<CommonPrefixes><Prefix>{text(n)}</Prefix></CommonPrefixes>" for n in dirs)

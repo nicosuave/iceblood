@@ -390,6 +390,7 @@ Additional storage settings:
 - **Public buckets**: Anonymous access works when no credentials are configured.
 - **Custom endpoints & emulators**: Use `AWS_ENDPOINT_URL` (R2 or S3-compatible stores), `STORAGE_EMULATOR_HOST` (GCS), and `AZURE_STORAGE_ENDPOINT` (Azure).
 - **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores). A bundle without certificates is an error.
+- **Directories by name**: `read_csv('abfss://…/dir')` and an external table's `location` read the files in a directory, also in OneLake and accounts with a hierarchical namespace, where directories are objects. Reading an empty object therefore takes one or two more list requests.
 - **Link-local addresses**: `169.254.0.0/16`, `fe80::/10`, and `fd00:ec2::/32` (cloud instance metadata) are refused as table, file, and catalog endpoints, before and after DNS resolution, unless set in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`.
 - **Token refresh**: Expiring credentials are refreshed automatically during long scans.
 - **Testing status**: GCS and Azure were tested against `fake-gcs-server` (reads only, as it lacks XML API uploads), Azurite, and a local signature/token-expiry mock server ([tests/cloud-stores](../tests/cloud-stores)), not live GCS/Azure accounts. Google Workload Identity Federation (`external_account` credential files) is not supported.

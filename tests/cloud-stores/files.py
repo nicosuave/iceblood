@@ -22,6 +22,7 @@ S3_KEYS = {"AWS_ACCESS_KEY_ID": "AKSTATICA", "AWS_SECRET_ACCESS_KEY": "secret/A+
 CASES = {
     "s3": ("aws_stores.py", "s3/new/files", "s3://new/files", S3_KEYS | {"AWS_ENDPOINT_URL_S3": "@/s3"}),
     "google": ("stores.py", "gs/lake/files", "gs://lake/files", {"CLOUDSDK_API_ENDPOINT_OVERRIDES_STORAGE": "@/gs", "GCE_METADATA_HOST": "@"}),
+    "onelake": ("stores.py", "az/lake/files", f"abfss://lake@{AZURE_ACCOUNT}.dfs.core.windows.net/files", {"AZURE_STORAGE_ACCOUNT": AZURE_ACCOUNT, "AZURE_STORAGE_KEY": AZURE_KEY, "AZURE_STORAGE_ENDPOINT": "@/az"}),
     "azure": ("stores.py", "az/lake/files", f"abfss://lake@{AZURE_ACCOUNT}.dfs.core.windows.net/files", {"AZURE_STORAGE_ACCOUNT": AZURE_ACCOUNT, "AZURE_STORAGE_KEY": AZURE_KEY, "AZURE_STORAGE_ENDPOINT": "@/az"}),
 }
 QUERIES = [
@@ -37,6 +38,17 @@ QUERIES = [
     "attach '$D/attached' as l (type listing); select sum(id), min(name) from l.\"a & b\".old.\"50%\"",
     "attach '$D/attached' as l (type listing); select min(table_schema), string_agg(table_schema || '.' || table_name, ' ' order by table_schema || '.' || table_name) from information_schema.tables",
     "attach '$D/attached' as l (type listing); use l.many; select sum(id) from t3",
+    # Directories by name. One of them is called like a file.
+    "select count(*), sum(id), min(name) from read_csv('$D/flat')",
+    "select count(*), sum(id), min(name) from read_csv('$D/flat/')",
+    "select count(*), sum(id), min(name) from '$D/flat/*'",
+    "select count(*), sum(id), min(name) from '$D/flat/**/*.csv'",
+    "select count(*), sum(id) from '$D/flat/part.csv'",
+    "select year, count(*), sum(id) from read_csv('$D/days_csv', hive_partitioning = true) group by 1 order by 1",
+    "attach ':memory:' as m; use m; create table t (id bigint, name varchar, w bigint) with (format = 'csv', location = '$D/flat', header = 'true'); select count(*), sum(id), min(name) from t",
+    "attach ':memory:' as m; use m; create table t (id bigint, name varchar, w bigint) with (format = 'csv', location = '$D/hollow'); select count(*), coalesce(sum(id), 0) from t",
+    "attach ':memory:' as m; use m; create table t (id bigint, name varchar, w bigint) with (format = 'csv', location = '$D/hollow/empty.csv'); select count(*), coalesce(sum(id), 0) from t",
+    "select count(*) from read_csv('$D/hollow/none', allow_empty = false)",
     "select count(*) from '$D/none/*.csv'",
     "select count(*) from '$D/none/*.json'",
 ]
@@ -60,6 +72,14 @@ def make(to):
         open(f"{to}/tables/year={year}/0.csv", "wb").write(table(range(year, year + 50)))
         with gzip.open(f"{to}/tables/year={year}/more.csv.gz", "wb") as f:
             f.write(table(range(20000)))
+    for year in (2025, 2026):
+        os.makedirs(f"{to}/days_csv/year={year}")
+        open(f"{to}/days_csv/year={year}/0.csv", "wb").write(table(range(year, year + 50)))
+    os.makedirs(f"{to}/flat/part.csv")
+    open(f"{to}/flat/1.csv", "wb").write(table(range(10)))
+    open(f"{to}/flat/part.csv/2.csv", "wb").write(table(range(10, 30)))
+    os.makedirs(f"{to}/hollow/none")
+    open(f"{to}/hollow/empty.csv", "wb").close()
     for i, name in enumerate(["one", "two", "a & b/x", "a & b/old/50%", "_kept/x", *(f"many/t{n}" for n in range(8))]):
         file = f"{to}/attached/{name}"
         os.makedirs(os.path.dirname(file), exist_ok=True)
@@ -75,7 +95,7 @@ fine = True
 for name, (script, kept, there, env) in CASES.items():
     here = f"{a.work}/written/{kept}"
     make(here)
-    with Server(script, a.work, WRITE=1, **settings_of(a.settings)) as s:
+    with Server(script, a.work, WRITE=1, **({"FOLDERS": 1} if name == "onelake" else {}), **settings_of(a.settings)) as s:
         host = f"127.0.0.1:{s.port}"
         env = {k: v.replace("@", host if k == "GCE_METADATA_HOST" else f"http://{host}") for k, v in env.items()}
         for q in QUERIES:
