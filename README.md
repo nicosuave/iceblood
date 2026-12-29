@@ -102,28 +102,27 @@ Speedup: geometric mean over the queries. [Per-query times and setup](docs/bench
 
 ### Local Parquet: ClickBench
 
-Total time of the 43 queries over 100M rows, warm, on the same laptop (iceblood 86904820, 2026-12-27; lower is better):
+Total time of the 43 queries over 100M rows, warm, on the same laptop (iceblood 0.4.0, 2026-12-29; lower is better):
 
-Versions: iceblood 86904820, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 0.4.0, Pivot 0.1.2, ClickHouse 26.12.10.4, Quixote 0.6.0, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | Speedup | Speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 86904820** | **2.64&nbsp;s** | | |
-| **iceblood 86904820, no data cache** | **4.37&nbsp;s** | | |
-| Pivot 0.1.1, our macOS build | 3.00&nbsp;s | 1.08x | 0.72x |
-| Pivot 0.1.1, our macOS build, no decompressed pages | 5.00&nbsp;s | 1.85x | 1.24x |
-| ClickHouse 26.12.2.9, server | 5.07&nbsp;s | 2.24x | 1.50x |
-| ClickHouse 26.12.2.9, `clickhouse-local` | 5.40&nbsp;s | 2.76x | 1.85x |
-| Quixote 0.5.1 (aed2abd9), SQL | 6.95&nbsp;s | 2.59x | 1.74x |
-| Lakeserve 0.2.1 | 7.08&nbsp;s | 3.39x | 2.27x |
-| Lakeserve 0.2.1, no data cache | 7.12&nbsp;s | 3.40x | 2.28x |
-| blood_sql 0.1.0 (adf9c346) | 8.92&nbsp;s | 3.21x | 2.15x |
-| DataFusion 56.0.0, filter pushdown | 9.49&nbsp;s | 3.25x | 2.18x |
-| DuckDB 2.0.1, metadata cache | 10.72&nbsp;s | 3.74x | 2.51x |
-| DuckDB 2.0.1 | 10.84&nbsp;s | 4.17x | 2.80x |
-| DataFusion 56.0.0 | 11.51&nbsp;s | 3.46x | 2.32x |
+| **iceblood 0.4.0** | **2.43&nbsp;s** | | |
+| **iceblood 0.4.0, no data cache** | **4.11&nbsp;s** | | |
+| Pivot 0.1.2, our macOS build | 2.79&nbsp;s | 1.00x | 0.64x |
+| Pivot 0.1.2, our macOS build, no decompressed pages | 4.57&nbsp;s | 1.55x | 1.00x |
+| ClickHouse 26.12.10.4, `clickhouse-local` | 5.44&nbsp;s | 3.10x | 2.01x |
+| Quixote 0.6.0, SQL | 6.31&nbsp;s | 2.63x | 1.70x |
+| Lakeserve 0.2.1, no data cache | 7.19&nbsp;s | 3.87x | 2.51x |
+| Lakeserve 0.2.1 | 7.23&nbsp;s | 3.88x | 2.52x |
+| blood_sql 0.1.0 (adf9c346) | 9.10&nbsp;s | 3.67x | 2.37x |
+| DataFusion 56.0.0, filter pushdown | 9.66&nbsp;s | 3.75x | 2.43x |
+| DuckDB 2.0.1, metadata cache | 10.74&nbsp;s | 4.25x | 2.75x |
+| DuckDB 2.0.1 | 10.86&nbsp;s | 4.72x | 3.06x |
+| DataFusion 56.0.0 | 11.77&nbsp;s | 4.00x | 2.59x |
 
 Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/clickbench.md) · [TPC-H SF10 with the same engines](docs/benchmarks/tpch-sf10-local.md)
 

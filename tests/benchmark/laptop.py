@@ -1,103 +1,110 @@
-"""laptop.py RUNS.csv PEAKS.csv [LATER.csv LATER_PEAKS.csv]..: the tables of the laptop reports in docs/benchmarks, from every timed run
-(engine,version,round,query,run,ms); `-` for PEAKS.csv leaves peak memory out. Later sessions add engines or replace their rows. Runs of CONTROLS in them are controls and only show how far the sessions agree.
-Query times are medians over all runs; speedups are geometric means of the other engine's time divided by iceblood's."""
+"""laptop.py [--short] SAMPLES.csv..: the tables of the laptop reports in docs/benchmarks, as Markdown, from every timed run
+(engine,version,round,query,run,ms). --short prints only the README's table: no counts, and one row where an engine has two builds or settings.
+A query's time is the median over the rounds of each round's median; speedups are geometric means of the other engine's time divided by iceblood's."""
 import csv, statistics, sys
 from collections import defaultdict
 
-NAMES = {
-    'iceblood': 'iceblood', 'iceblood-no-data-cache': 'iceblood, no data cache', 'clickhouse-server': 'ClickHouse, server', 'clickhouse-local': 'ClickHouse, clickhouse-local', 'quixote': 'Quixote, hand-written plans',
-    'quixote-sql-open': 'Quixote, SQL', 'blood-sql': 'blood_sql', 'polars': 'Polars, hand-written plans',
-    'duckdb-metadata-cache': 'DuckDB, metadata cache', 'duckdb': 'DuckDB', 'datafusion-own-pushdown': 'DataFusion, filter pushdown', 'datafusion': 'DataFusion',
-    'pivot': 'Pivot', 'pivot-no-data-cache': 'Pivot, no decompressed pages', 'lakeserve': 'Lakeserve', 'lakeserve-no-data-cache': 'Lakeserve, no data cache', 'lakeserve-join-reuse': 'Lakeserve, keeps join tables'}
-OURS, PLAIN = 'iceblood', 'iceblood-no-data-cache'
-RENAMED = {'blood-sql-read-files': 'blood-sql'}  # with SET blood_sql.map_files = false
+OURS, PLAIN = 'iceblood', 'iceblood, no data cache'
+# The row's name with its version, the short name of the other tables.
+ROWS = {
+    OURS: ('**iceblood {}**', 'iceblood'),
+    PLAIN: ('**iceblood {}, no data cache**', 'iceblood, no data cache'),
+    'clickhouse-server': ('ClickHouse {}, server', 'ClickHouse, server'),
+    'clickhouse-local': ('ClickHouse {}, `clickhouse-local`', 'ClickHouse, `clickhouse-local`'),
+    'quixote hand-written plans': ('Quixote {}, hand-written plans', 'Quixote, hand-written plans'),
+    'quixote sql, from source': ('Quixote {}, SQL', 'Quixote, SQL'),
+    'quixote sql, PyPI package': ('Quixote {}, SQL, PyPI package', 'Quixote, SQL, PyPI package'),
+    'blood-sql-read-files': ('blood_sql {}', 'blood_sql'),
+    'polars': ('Polars {}, hand-written plans', 'Polars, hand-written plans'),
+    'duckdb-metadata-cache': ('DuckDB {}, metadata cache', 'DuckDB, metadata cache'),
+    'duckdb': ('DuckDB {}', 'DuckDB'),
+    'datafusion-pushdown': ('DataFusion {}, filter pushdown', 'DataFusion, filter pushdown'),
+    'datafusion-own-pushdown': ('DataFusion {}, filter pushdown and reordering', 'DataFusion, filter pushdown and reordering'),
+    'datafusion': ('DataFusion {}', 'DataFusion'),
+    'pivot': ('Pivot {}, our macOS build', 'Pivot'),
+    'pivot, no data cache': ('Pivot {}, our macOS build, no decompressed pages', 'Pivot, no decompressed pages'),
+    'lakeserve': ('Lakeserve {}', 'Lakeserve'),
+    'lakeserve, no data cache': ('Lakeserve {}, no data cache', 'Lakeserve, no data cache'),
+    'lakeserve-join-reuse': ('Lakeserve {}, keeps join tables', 'Lakeserve, keeps join tables')}
+NOT_COMPARABLE = 'lakeserve-join-reuse'  # the last row
+REPORTS_ONLY = ('quixote sql, PyPI package', 'datafusion-own-pushdown', NOT_COMPARABLE)  # the slower one of two rows
+RELEASES = {'fed70725': '0.4.0'}
 
-
-
-def read(path):
-    into = defaultdict(list)
+short = '--short' in sys.argv
+runs, versions = defaultdict(list), {}
+for path in (a for a in sys.argv[1:] if a != '--short'):
     for row in csv.DictReader(open(path)):
-        into[RENAMED.get(row['engine'], row['engine']), row['query'], int(row['round'])].append(float(row['ms']))
-    return into
-
-
-CONTROLS = (OURS, PLAIN, 'duckdb', 'clickhouse-local')
-REPEATED = 'duckdb-control'  # DuckDB again, in the second session of a file that joins two
-runs, peaks, again = {}, {}, []
-for path, peak_path in zip(sys.argv[1::2], sys.argv[2::2]):
-    session = read(path)
-    if control := {('duckdb', q, r): v for (e, q, r), v in session.items() if e == REPEATED}:
-        session = {key: v for key, v in session.items() if key[0] != REPEATED}
-        again.append((path, control))
-    new = {e for e, _, _ in session} - (set(CONTROLS) & {e for e, _, _ in runs})
-    if runs:
-        again.append((path, session))
-    runs = {key: v for key, v in runs.items() if key[0] not in new} | {key: v for key, v in session.items() if key[0] in new}
-    highest = defaultdict(float)
-    for row in csv.DictReader(open(peak_path)) if peak_path != '-' else ():
-        engine = RENAMED.get(row['engine'], row['engine'])
-        highest[engine] = max(highest[engine], float(row['peak_memory_gib']))
-    peaks |= {e: highest[e] for e in new if e in highest}
+        runs[row['engine'], row['query'], int(row['round'])].append(float(row['ms']))
+        versions[row['engine']] = RELEASES.get(row['version'], row['version'])
+assert set(versions) <= set(ROWS), set(versions) - set(ROWS)
 queries = sorted({q for _, q, _ in runs}, key=lambda q: int(q[1:]))
-rounds = sorted({r for _, _, r in runs})
-engines = [e for e in NAMES if (e, queries[0], rounds[0]) in runs]
-unknown = {e for e, _, _ in runs} - set(engines)
-assert not unknown, unknown
+engines = [e for e in ROWS if e in versions]
+rounds = {e: sorted({r for other, _, r in runs if other == e}) for e in engines}
+most_rounds = range(max(map(len, rounds.values())))
 for e in engines:
     for q in queries:
-        assert {len(runs[e, q, r]) for r in rounds} == {3}, (e, q)
+        assert {len(runs[e, q, r]) for r in rounds[e]} == {3}, (e, q)
 
-time = {(e, q): statistics.median(ms for r in rounds for ms in runs[e, q, r]) for e in engines for q in queries}
+median = {(e, q, r): statistics.median(runs[e, q, r]) for e in engines for q in queries for r in rounds[e]}
+time = {(e, q): statistics.median(median[e, q, r] for r in rounds[e]) for e in engines for q in queries}
 total = {e: sum(time[e, q] for q in queries) / 1000 for e in engines}
 
+
+def table(header, rows, column='---:|'):
+    print('| ' + ' | '.join(header) + ' |\n|---|' + column * (len(header) - 1))
+    for row in rows:
+        print(('| ' + ' | '.join(row) + ' |').replace('  ', ' '))
+    print()
+
+
+def lost(other, ours):
+    """Queries on which iceblood is slower, the largest loss first."""
+    return sorted((q for q in queries if time[other, q] < time[ours, q]), key=lambda q: time[other, q] - time[ours, q])
+
+
 def speedup(other, ours):
-    slower = [q for q in queries if time[other, q] < time[ours, q]]
-    return statistics.geometric_mean(time[other, q] / time[ours, q] for q in queries), slower
+    if other in (OURS, PLAIN):
+        return ''
+    mean = '%.2fx' % statistics.geometric_mean(time[other, q] / time[ours, q] for q in queries)
+    return mean if short else f'{mean} (slower&nbsp;on&nbsp;{len(lost(other, ours))})'
 
 
-print('| Engine | Total | Speedup | Speedup, no data cache |' + (' Peak memory |' if peaks else '') + '\n|---|---:|---:|---:|' + ('---:|' if peaks else ''))
-for e in sorted(engines, key=total.get):
-    cells = ['', ''] if e in (OURS, PLAIN) else ['%.2fx (slower on %d)' % (s, len(q)) for s, q in (speedup(e, OURS), speedup(e, PLAIN))]
-    print(f'| {NAMES[e]} | {total[e]:.2f} s | {cells[0]} | {cells[1]} |' + (f' {peaks[e]:.1f} GiB |' if e in peaks else ' |' if peaks else ''))
+def results():
+    shown = [e for e in engines if not (short and e in REPORTS_ONLY)]
+    for e in sorted(shown, key=lambda e: (e not in (OURS, PLAIN), e == NOT_COMPARABLE, total[e])):
+        seconds = f'{total[e]:.2f}&nbsp;s'
+        yield ROWS[e][0].format(versions[e]), f'**{seconds}**' if e in (OURS, PLAIN) else seconds, speedup(e, OURS), speedup(e, PLAIN)
 
-print('\nWhere iceblood is slower, by the time it loses:')
-for ours in (OURS, PLAIN):
-    for e in engines:
-        if e not in (OURS, PLAIN):
-            lost = sorted(speedup(e, ours)[1], key=lambda q: time[e, q] - time[ours, q])
-            print(f'- {NAMES[ours]} against {NAMES[e]}: ' + (', '.join(f'{q} ({time[ours, q]:.1f} against {time[e, q]:.1f} ms)' for q in lost) or 'none'))
 
-print('\n| Engine | ' + ' | '.join(f'Round {r}' for r in rounds) + ' | Spread |\n|---|' + '---:|' * (len(rounds) + 1))
-for e in engines:
-    each = [sum(statistics.median(runs[e, q, r]) for q in queries) / 1000 for r in rounds]
-    print(f'| {NAMES[e]} | ' + ' | '.join(f'{t:.2f} s' for t in each) + f' | {100 * (max(each) / min(each) - 1):.1f}% |')
-gaps = []
-for e in engines:
-    for q in queries:
-        each = [statistics.median(runs[e, q, r]) for r in rounds]
-        gaps.append((max(each) / min(each) - 1, NAMES[e], q))
-print('\nLargest gaps between rounds: ' + ', '.join(f'{e} {q} {100 * g:.0f}%' for g, e, q in sorted(gaps, reverse=True)[:5]))
+def losses(other, ours, least=5, most=10):
+    """The losses of at least `least` ms with both times, the rest counted; only the number where more than `most` would be named."""
+    all_lost = lost(other, ours)
+    named = [q for q in all_lost if time[ours, q] - time[other, q] >= least]
+    if len(named) > most:
+        return f'{len(all_lost)}, see the per-query times'
+    cells = [f'Q{int(q[1:])} ({time[ours, q]:.0f} ms vs. {time[other, q]:.0f} ms)' for q in named]
+    small = all_lost[len(named):]
+    if small:
+        cells.append((f'{len(small)}' if len(small) > 4 else ', '.join(f'Q{int(q[1:])}' for q in small)) + f' by less than {least} ms')
+    return ', '.join(cells) or 'none'
 
-for path, session in again:
-    for e in sorted({e for e, _, _ in session} & set(CONTROLS)):
-        later = sum(statistics.median(ms for r in rounds for ms in session[e, q, r]) for q in queries) / 1000
-        print(f'{NAMES[e]} as a control in {path}: {later:.2f} s, {100 * (later / total[e] - 1):+.1f}%')
+
+table(('Engine', 'Total', 'Speedup', 'Speedup, no data cache'), results())
+if short:
+    sys.exit()
+
+print('Slower on:\n')
+table(('Engine', 'iceblood', 'iceblood, no data cache'), ((ROWS[e][1], losses(e, OURS), losses(e, PLAIN)) for e in engines if e not in (OURS, PLAIN)), '---|')
+
+each = {e: [sum(median[e, q, r] for q in queries) / 1000 for r in rounds[e]] for e in engines}
+table(('Engine', *(f'Round {i + 1}' for i in most_rounds)), ((ROWS[e][1], *(f'{each[e][i]:.2f}&nbsp;s' if i < len(each[e]) else '' for i in most_rounds)) for e in engines))
+print('Totals differ by at most %.1f%% between rounds.\n' % max(100 * (max(t) / min(t) - 1) for t in each.values()))
 
 fine = min(time.values()) < 10  # three digits where whole milliseconds are too coarse
-
-
-def ms(t):
-    return f'{t:,.0f}' if t >= 100 or not fine else f'{t:.1f}'
-
-
-print('\n| Query | ' + ' | '.join(NAMES[e] for e in engines) + ' |\n|---|' + '---:|' * len(engines))
-for q in queries:
-    print(f'| Q{int(q[1:])} | ' + ' | '.join(ms(time[e, q]) for e in engines) + ' |')
+table(('Query', *(ROWS[e][1].replace('`', '') for e in engines)), ((f'Q{int(q[1:])}', *(f'{t:,.0f}' if t >= 100 or not fine else f'{t:.1f}' for t in (time[e, q] for e in engines))) for q in queries))
 
 # ClickHouse's times for the shortest queries are mostly overhead that a longer query hides.
 for e in ('clickhouse-server', 'clickhouse-local'):
     if e in engines:
-        for ours in (OURS, PLAIN):
-            longer = [q for q in queries if time[e, q] >= 30]
-            print(f'\n{NAMES[ours]} against {NAMES[e]} on the {len(longer)} queries of 30 ms or more: {statistics.geometric_mean(time[e, q] / time[ours, q] for q in longer):.2f}x', end='')
-print()
+        longer = [q for q in queries if time[e, q] >= 30]
+        print(f'Against {e} on the {len(longer)} queries of 30 ms or more: ' + ', '.join('%.2fx' % statistics.geometric_mean(time[e, q] / time[ours, q] for q in longer) for ours in (OURS, PLAIN)))
