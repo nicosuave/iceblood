@@ -250,6 +250,7 @@ sql-compare/fixed_keys.py 6 30
 sql-compare/filtered_joins.py 1 200
 sql-compare/fixed_keys.py 61 150 --fused
 sql-compare/type_ends.py 1 200
+sql-compare/outer_chains.py 1 500
 writes/constraints_random.py 2
 writes/generated_random.py 1
 writes/generated_random.py 2

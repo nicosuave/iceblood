@@ -1456,7 +1456,7 @@ pub fn Worker.forget(mut w: Worker, cx: Context) {
     w.listed = []
     w.apart = []
     let none: Spare = Spare {}
-    w.fix(cx, mut none)
+    if w.regs.len() > 0 { w.fix(cx, mut none) }
 }
 
 /// Bytes of strings a worker holds before it looks for ones to drop.
@@ -1482,10 +1482,9 @@ pub fn Worker.drop_strings(mut w: Worker, cx: Context, maps: Option<[std.ReadMap
 
 /// [[Worker.drop_strings]] within a batch, after some of the rows that the join or list before instruction `from` makes of it.
 /// A batch can make millions of those. The registers from before it still stand for strings, so their dictionaries stay.
-pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64, maps: Option<[std.ReadMap]> = .None) {
-    let size: u64 = 0
-    for t in w.own { size += t.size() }
-    if size < w.strings { return }
+/// With `shrink`, before rows go to disk, whatever the size: also collected columns are copied without the texts that no row says.
+pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64, maps: Option<[std.ReadMap]> = .None, shrink: bool = false) {
+    if !shrink && w.made() < w.strings { return }
     let p: view Prog = cx.progs[w.branch]
     // Which dictionaries belong to what only grows.
     let kept: Vec<bool> = Vec.filled<bool>(w.own.len(), false)
@@ -1504,7 +1503,13 @@ pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64, maps: Option<[std
         }
     }
     let some: bool = p.sink is .Top || p.sink is .Collect && p.order.len() > 0
-    if !some { for r in p.outs { if p.meta[r.to_u64()].names is .Own(d) && !w.has_strays(p, d) { kept[d] = true } } }
+    if !some {
+        for r in p.outs {
+            if p.meta[r.to_u64()].names is .Own(d) && !(if shrink { p.sink is .Collect && (w.own[d].len() > w.fed || w.own[d].size() > w.own[d].used() * 2) } else { w.has_strays(p, d) }) {
+                kept[d] = true
+            }
+        }
+    }
     // Whose strings the gathered rows say.
     let by_row: bool = p.sink is .Top | .Collect
     // Not those of pairs that were moved to the table of all workers.
@@ -1521,7 +1526,7 @@ pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64, maps: Option<[std
             for x in w.parts { mark_live(x.states[s].a, mut live) }
         }
         // A new one would grow through all sizes again, which many workers at once make the system wait for.
-        let room_cap: u64 = std.num.min(FRONT_BYTES * 2, p.room / 8)
+        let room_cap: u64 = if shrink { 0 } else { std.num.min(FRONT_BYTES * 2, p.room / 8) }
         if !live.contains(0) && w.own[d].size() <= room_cap {
             w.own[d].clear()
             if d == w.replace_scratch.recent_out { clear_replace_recent(mut w.replace_scratch) }
@@ -1555,16 +1560,31 @@ pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64, maps: Option<[std
     w.past_bar = []
     w.forget_states_compared()
     let none: Spare = Spare {}
-    w.fix(cx, mut none)
-    let left: u64 = 0
-    for t in w.own { left += t.size() }
-    w.strings = std.num.max(left * 3, STRING_ROOM)
+    if w.regs.len() > 0 { w.fix(cx, mut none) }
+    w.strings = std.num.max(w.made() * 3, STRING_ROOM)
+}
+
+/// The same before rows would go to disk, unless pages of other processes hold the strings.
+pub fn Worker.shrink_made(mut w: Worker, cx: Context) {
+    if w.own.len() == 0 || w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() }) { return }
+    w.drop_made(cx, 0, .None, true)
+}
+
+/// Whether copying its strings pays: a quarter or more was added to those that the last copy left.
+priv fn Worker.may_shrink(w: Worker) -> bool { w.own.len() > 0 && w.made() / 5 * 4 >= w.strings / 3 }
+
+/// Bytes of the strings that the worker made or copied, without the room that their tables have to grow: right after they were copied that
+/// room is nothing, and then it doubles.
+priv fn Worker.made(w: Worker) -> u64 {
+    let n: u64 = 0
+    for t in w.own { n += t.used() }
+    n
 }
 
 /// What the worker has gathered, in private bytes, with the room that its tables have to grow.
 /// Shared `/dev/shm` page mappings are tracked separately in [[Context.mapped]] so live cached pages aren't charged against private RAM.
 pub fn Worker.gathered(w: Worker, p: Prog) -> u64 {
-    let out: u64 = w.parted + replace_scratch_size(w.replace_scratch)
+    let out: u64 = w.parted
     for t in w.own { out += t.size() - t.mapped_bytes() }
     match p.sink {
         .Collect => {
@@ -1651,6 +1671,19 @@ pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extr
             w.counted = weight
             return false
         }
+        // Texts of rows that a filter dropped are no reason to go to disk.
+        if !tight && w.may_shrink() {
+            w.shrink_made(cx)
+            let before: u64 = weight
+            mine = w.gathered(p)
+            weight = w.weight(p, mine)
+            let now: u64 = cx.gathered.fetch_add(weight, .Relaxed)
+            let _ = cx.gathered.fetch_sub(before, .Relaxed)
+            if !cx.spilling.load(.Relaxed) && std.u64.saturating_sub(std.u64.saturating_add(now, weight), before) + extra_mapped <= cx.budget(p) {
+                w.counted = weight
+                return false
+            }
+        }
         cx.spilling.store(true, .Relaxed)
     }
     w.counted = weight
@@ -1662,7 +1695,17 @@ pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extr
     let most: u64 = if tight { p.room / 4 } else if p.sink is .Collect || p.sets_of.len() > 1 { p.room / 2 } else if p.best is .Some(_) { std.num.min(p.room, cx.room()) } else { p.room }
     // Each piece gets a stretch of its own, and what says where those are stays in memory. A hundred rows each would be too few.
     if p.cut is .Some(c) { if c.pieces() >= MANY_PIECES { most *= 2 } }
-    if mine > std.num.max(most, w.floor * 2) { return true }
+    if mine > std.num.max(most, w.floor * 2) {
+        // Least and greatest texts that others replaced don't make a worker write its groups out either.
+        if tight || !w.may_shrink() { return true }
+        w.shrink_made(cx)
+        let left: u64 = w.gathered(p)
+        weight = w.weight(p, left)
+        let _ = cx.gathered.fetch_add(weight, .Relaxed)
+        let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
+        w.counted = weight
+        if left > std.num.max(most, w.floor * 2) { return true }
+    }
     let .Some(c) = cx.cut_of(p, weight / std.num.max(w.fed, 1)) else { return false }
     p.sink is .Collect && p.order.len() == 0 && w.fed >= std.num.max(FLUSH_ROWS, c.pieces() * LEAST_SHARE)
 }

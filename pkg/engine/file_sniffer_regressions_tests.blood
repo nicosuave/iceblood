@@ -1,0 +1,119 @@
+/// Regressions for Hive/CSV timestamp sniffers, a partition named filename,
+/// multi-file Parquet narrowing casts, and `\0` sanitization in traces, profiles, and view errors.
+namespace engine
+
+test "hive partition sniffer keeps timezone offsets and trailing tokens as VARCHAR" {
+    assert guess_type(["2026-01-01%2012%3A00%3A00%2B05", "2026-01-01%2012%3A00%3A00-05"]) == .Text
+    assert guess_type(["2026-01-01%2012%3A00%3A00Z"]) == .Text
+    assert guess_type(["2026-01-01%2012%3A00%3A00%20UTC"]) == .Text
+    assert guess_type(["2026-01-01%2012%3A00%3A00%20America%2FNew_York"]) == .Text
+    assert guess_type(["2026-01-01%2012%3A00%3A00%20prod", "2026-01-01%2012%3A00%3A00%20dev"]) == .Text
+    assert guess_type(["2026-01-01%2012%3A00%3A00%20v1", "2026-01-01%2012%3A00%3A00%20shard_2"]) == .Text
+    assert guess_type(["2026-01-01%2012%3A00%3A00", "2026-01-01%2012%3A00%3A00.5"]) == .Timestamp
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        told_in(d, "copy (select 1 as id) to '$d/seed.parquet'")?
+        let body: Vec<u8> = std.sys.Fs.read("$d/seed.parquet")?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        for ts in ["2026-01-01%2012%3A00%3A00%2B05", "2026-01-01%2012%3A00%3A00-05"] { pool.put("$d/tz/ts=$ts/x.parquet", body)? }
+        assert told_in(d, "select typeof(ts), ts from read_parquet('$d/tz/*/*.parquet') order by ts")? == [
+            "VARCHAR|2026-01-01 12:00:00+05",
+            "VARCHAR|2026-01-01 12:00:00-05",
+        ]
+        for tag in ["2026-01-01%2012%3A00%3A00%20prod", "2026-01-01%2012%3A00%3A00%20dev"] { pool.put("$d/tag/tag=$tag/x.parquet", body)? }
+        assert told_in(d, "select typeof(tag), tag from read_parquet('$d/tag/*/*.parquet') order by tag")? == [
+            "VARCHAR|2026-01-01 12:00:00 dev",
+            "VARCHAR|2026-01-01 12:00:00 prod",
+        ]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "CSV sniffer keeps arbitrary timestamp suffixes as VARCHAR and offsets as TIMESTAMPTZ" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        std.sys.Fs.make_dir_all(d)?
+        std.sys.Fs.write("$d/tags.csv", std.bytes.of_str("tag\n2026-01-01 12:00:00 v1\n2026-01-01 12:00:00 shard_2\n2026-01-01 12:00:00 01\n"))?
+        assert told_in(d, "select typeof(tag), tag from read_csv('$d/tags.csv') order by tag")? == [
+            "VARCHAR|2026-01-01 12:00:00 01",
+            "VARCHAR|2026-01-01 12:00:00 shard_2",
+            "VARCHAR|2026-01-01 12:00:00 v1",
+        ]
+        std.sys.Fs.write("$d/zoned.csv", std.bytes.of_str("ts\n2026-01-01 12:00:00+05\n2026-01-01 12:00:00-05\n"))?
+        assert told_in(d, "select typeof(ts), ts::varchar from read_csv('$d/zoned.csv') order by ts")? == [
+            "TIMESTAMP WITH TIME ZONE|2026-01-01 07:00:00+00",
+            "TIMESTAMP WITH TIME ZONE|2026-01-01 17:00:00+00",
+        ]
+        assert told_in(d, "select try_cast('2026-01-01 12:00:00 prod' as timestamp), try_cast('2026-01-01 12:00:00 v1' as timestamptz), cast('2026-01-01 12:00:00 Europe/Berlin' as timestamp)")? == [
+            "2026-01-01 12:00:00|NULL|2026-01-01 12:00:00",
+        ]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "the filename column can't have the name of a Hive partition" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        told_in(d, "copy (select 1 as v) to '$d/seed.parquet'")?
+        let body: Vec<u8> = std.sys.Fs.read("$d/seed.parquet")?
+        pool.put("$d/hit/filename=foo/x.parquet", body)?
+        assert refused(d, "select * from read_parquet('$d/hit/*/*.parquet', filename = true)")?.contains("have one already")
+        assert refused(d, "select * from read_parquet('$d/hit/*/*.parquet', filename = 'FILENAME')")?.contains("have one already")
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "multi-file read_parquet enforces narrowing checks for BIGINT->DECIMAL and DOUBLE->FLOAT" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        told_in(d, "copy (select 1::decimal(5, 0) as x) to '$d/dec.parquet'")?
+        told_in(d, "copy (select 1234567890::bigint as x) to '$d/big.parquet'")?
+        told_in(d, "copy (select 42::bigint as x) to '$d/small.parquet'")?
+        assert told_in(d, "select x from read_parquet(['$d/dec.parquet', '$d/small.parquet']) order by x")? == ["1", "42"]
+        let dec_overflow: Option<Vec<str>> = try told_in(d, "select x from read_parquet(['$d/dec.parquet', '$d/big.parquet'])")
+        assert dec_overflow is .None
+        told_in(d, "copy (select 1.0::float as x) to '$d/flt.parquet'")?
+        told_in(d, "copy (select 2.5::double as x) to '$d/dbl_ok.parquet'")?
+        told_in(d, "copy (select 1e200::double as x) to '$d/dbl_big.parquet'")?
+        assert told_in(d, "select x from read_parquet(['$d/flt.parquet', '$d/dbl_ok.parquet']) order by x")? == ["1.0", "2.5"]
+        let flt_overflow: Option<Vec<str>> = try told_in(d, "select x from read_parquet(['$d/flt.parquet', '$d/dbl_big.parquet'])")
+        assert flt_overflow is .None
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "synthetic NUL names are sanitized in EXPLAIN ANALYZE, traces, profiles, and view errors" {
+    assert clean_table_name(["\0function", "14"]) == "files"
+    assert clean_table_name(["\0function", "14", "\0rows"]) == "files"
+    assert clean_table_name(["\0function", "14", "\00"]) == "files"
+    assert clean_table_name(["\0past", "22"]) == "past"
+    assert clean_table_name(["\0at", "v1", "sales", "orders"]) == "sales.orders"
+    assert clean_table_name(["\0deletes", "/tmp/t", "1"]) == "deletes"
+    assert clean_table_name(["\0external", "ext"]) == "ext"
+    assert clean_table_name(["t", "\0rows"]) == "t"
+    assert clean_table_name(["main", "t"]) == "main.t"
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        std.sys.Fs.make_dir_all(d)?
+        std.sys.Fs.write("$d/a.csv", std.bytes.of_str("k,v\n1,10\n2,20\n"))?
+        let csv_plan: str = std.text.join(told_in(d, "explain analyze select a.k, b.v from read_csv('$d/a.csv') a join read_csv('$d/a.csv') b on a.k = b.k")?, "\n")
+        assert !csv_plan.contains("\0")
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let a: Answer = execute("select (select sum(v) from read_csv('$d/a.csv') where k = 1), (select sum(v) from read_csv('$d/a.csv') where k = 2)", [], mut lake, pool, Limits {})?
+        for line in a.trace() { assert !line.contains("\0") }
+        let err: str = refused(d, "select * from query('select nonexistent_col')")?
+        assert !err.contains("\0") && !err.contains("in view ")
+        assert err.contains("nonexistent_col")
+        told_in(d, "create table t (id int)")?
+        told_in(d, "insert into t values (1)")?
+        let snap: str = told_in(d, "select snapshot_id from t.snapshots limit 1")?[0].clone()
+        let past_plan: str = std.text.join(told_in(d, "explain analyze select * from t at (version => $snap)")?, "\n")
+        assert !past_plan.contains("\0")
+        std.sys.Fs.remove_tree(d)?
+    }
+}
