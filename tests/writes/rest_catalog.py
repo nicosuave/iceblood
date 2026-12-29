@@ -1,5 +1,6 @@
 """A small Iceberg REST catalog for tests that write, over any S3. Its metadata comes from pyiceberg, so a commit
-that pyiceberg finds wrong is refused. rest_catalog.py PORT S3_ENDPOINT BUCKET ; needs keys test/test.
+that pyiceberg finds wrong is refused. rest_catalog.py PORT S3_ENDPOINT BUCKET ; needs keys test/test. Port 0 is any free one,
+which it prints as `Running on http://127.0.0.1:PORT`.
 With a folder in place of S3_ENDPOINT, tables are in its subfolder BUCKET, for writers on the same machine.
 FLAKY=N in the environment: every Nth commit is made but answered with 500.
 Tables have ETags. ETAG=weak makes them weak ones, ETAG=bare has no quotes around them, ETAG=none leaves them out. KEYS=N gives keys that last N seconds, and
@@ -226,4 +227,6 @@ class H(BaseHTTPRequestHandler):
         if k not in T: return s.err(404,'NoSuchTableException','no table')
         if m=='DELETE': del T[k]; return s.out(204)
         s.table(k)
-ThreadingHTTPServer(('127.0.0.1',PORT),H).serve_forever()
+SERVER=ThreadingHTTPServer(('127.0.0.1',PORT),H)
+if PORT==0: print(f'Running on http://127.0.0.1:{SERVER.server_port}',flush=True)
+SERVER.serve_forever()

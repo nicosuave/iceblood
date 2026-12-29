@@ -2,7 +2,7 @@
 overwrites.py ICEBLOOD SEED ROUNDS. Covers unpartitioned, identity, day, bucket, truncate partitions (with nulls),
 format v2 and v3, position and equality deletes, time travel to the snapshot before, self-reading queries,
 two concurrent writers, transactions with rollback, empty queries in both modes, and every refusal."""
-import atexit, concurrent.futures, csv, datetime as dt, io, json, os, random, shutil, socket, subprocess, sys, tempfile, time, uuid
+import atexit, concurrent.futures, csv, datetime as dt, io, json, os, random, re, shutil, subprocess, sys, tempfile, time, uuid
 import boto3, pyarrow as pa, pyarrow.parquet as pq
 from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry, ManifestEntryStatus, ManifestWriterV2, write_manifest_list
@@ -19,24 +19,24 @@ GOOD = False
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rest_catalog.py")
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def serving(name, *command, **options):
+    """Starts a server on port 0 and returns it with the address it prints: a port picked here could be another test's by then."""
+    log = os.path.join(W, name + ".log")
+    with open(log, "w") as f:
+        server = subprocess.Popen([sys.executable, *command], stdout=f, stderr=subprocess.STDOUT, **options)
+    atexit.register(server.kill)
+    for _ in range(600):
+        with open(log) as f:
+            at = re.search(r"Running on (http://127\.0\.0\.1:\d+)", f.read())
+        if at:
+            return at[1]
+        if server.poll() is not None:
+            break
+        time.sleep(0.05)
+    with open(log) as f:
+        raise SystemExit(f"{name} didn't start: {f.read()[-2000:]}")
 
 
-def wait_port(p):
-    for _ in range(200):
-        try:
-            socket.create_connection(("127.0.0.1", p), 1).close()
-            return
-        except OSError:
-            time.sleep(0.05)
-    raise SystemExit(f"nothing listens on {p}")
-
-
-SP, CP = free_port(), free_port()
-S3, URI = f"http://127.0.0.1:{SP}", f"http://127.0.0.1:{CP}"
 BASE_ENV = dict(
     os.environ,
     AWS_ACCESS_KEY_ID="test",
@@ -45,12 +45,10 @@ BASE_ENV = dict(
     NO_PROXY="127.0.0.1",
     no_proxy="127.0.0.1",
 )
-CAT_ENV = dict(BASE_ENV, ICEBERG_CATALOG_URI=URI)
-MOTO = subprocess.Popen([sys.executable, "-m", "moto.server", "-p", str(SP)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-wait_port(SP)
+S3 = serving("moto", "-m", "moto.server", "-p", "0")
 boto3.client("s3", endpoint_url=S3, aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1").create_bucket(Bucket="bucket")
-CAT_PROC = subprocess.Popen([sys.executable, SCRIPT, str(CP), S3, "bucket"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=BASE_ENV)
-wait_port(CP)
+URI = serving("catalog", SCRIPT, "0", S3, "bucket", env=BASE_ENV)
+CAT_ENV = dict(BASE_ENV, ICEBERG_CATALOG_URI=URI)
 CATALOG = RestCatalog("c", uri=URI, **{"s3.endpoint": S3, "s3.access-key-id": "test", "s3.secret-access-key": "test", "s3.region": "us-east-1"})
 try:
     CATALOG.create_namespace("default")
@@ -59,8 +57,6 @@ except Exception:
 
 
 def cleanup():
-    CAT_PROC.kill()
-    MOTO.kill()
     if GOOD:
         shutil.rmtree(W, ignore_errors=True)
     else:
