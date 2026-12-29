@@ -2,7 +2,7 @@
 
 A fast, Iceberg-native analytical SQL engine, written in pure [Blood](https://blood-lang.org).
 
-iceblood queries Apache Iceberg tables where they are, in S3, R2, GCS or Azure, with DuckDB's SQL dialect. On TPC-DS over the same Iceberg tables in R2, it is 3.2x faster than DuckDB cold and 13x warm. It has the lowest overall time in [all four benchmarks below](#benchmarks), ahead of DuckDB, ClickHouse, Polars and DataFusion.
+iceblood queries Apache Iceberg tables where they are, in S3, R2, GCS or Azure, with DuckDB's SQL dialect. On TPC-DS over the same Iceberg tables in R2, it is 3.2x faster than DuckDB cold and 13x warm. It has the lowest overall time in [all benchmarks below](#benchmarks), ahead of DuckDB, ClickHouse, Polars and DataFusion.
 
 The whole stack is Blood: SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, Iceberg, object storage clients and TLS, in one binary with zero C, C++ or Rust dependencies.
 
@@ -77,53 +77,53 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 ### Local Parquet: TPC-H SF100
 
-Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 6bc7bb15, 2026-12-27; lower is better):
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
 
-Versions: iceblood 6bc7bb15, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 0.4.0, Pivot 0.1.2, Quixote 0.6.0, Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | Speedup | Speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 6bc7bb15** | **7.85&nbsp;s** | | |
-| **iceblood 6bc7bb15, no data cache** | **11.97&nbsp;s** | | |
-| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.89&nbsp;s | 1.98x | 1.33x |
-| Quixote 0.5.1 (aed2abd9), SQL | 18.25&nbsp;s | 2.28x | 1.53x |
-| blood_sql 0.1.0 (adf9c346) | 21.56&nbsp;s | 2.57x | 1.72x |
-| Polars 2.2.0, hand-written plans | 23.39&nbsp;s | 2.73x | 1.83x |
-| DuckDB 2.0.1, metadata cache | 25.64&nbsp;s | 3.14x | 2.11x |
-| DuckDB 2.0.1 | 27.88&nbsp;s | 3.41x | 2.29x |
-| Lakeserve 0.2.1, no data cache | 34.22&nbsp;s | 4.02x | 2.70x |
-| Lakeserve 0.2.1 | 34.95&nbsp;s | 4.08x | 2.74x |
-| DataFusion 56.0.0, filter pushdown | 39.64&nbsp;s | 4.52x | 3.04x |
-| DataFusion 56.0.0 | 49.73&nbsp;s | 4.94x | 3.32x |
+| **iceblood 0.4.0** | **5.42&nbsp;s** | | |
+| **iceblood 0.4.0, no data cache** | **11.14&nbsp;s** | | |
+| Quixote 0.6.0, hand-written plans | 15.27&nbsp;s | 3.03x | 1.38x |
+| Quixote 0.6.0, SQL | 17.91&nbsp;s | 3.57x | 1.63x |
+| Pivot 0.1.2, our macOS build | 21.18&nbsp;s | 2.78x | 1.27x |
+| blood_sql 0.1.0 (adf9c346) | 21.73&nbsp;s | 4.08x | 1.86x |
+| Polars 2.2.0, hand-written plans | 23.35&nbsp;s | 4.38x | 2.00x |
+| Pivot 0.1.2, our macOS build, no decompressed pages | 24.56&nbsp;s | 4.45x | 2.04x |
+| DuckDB 2.0.1, metadata cache | 25.47&nbsp;s | 5.00x | 2.28x |
+| DuckDB 2.0.1 | 28.00&nbsp;s | 5.38x | 2.46x |
+| DataFusion 56.0.0, filter pushdown | 37.51&nbsp;s | 6.94x | 3.17x |
+| Lakeserve 0.2.1, no data cache | 37.59&nbsp;s | 6.83x | 3.12x |
+| Lakeserve 0.2.1 | 38.74&nbsp;s | 6.95x | 3.18x |
+| DataFusion 56.0.0 | 54.67&nbsp;s | 8.31x | 3.80x |
 
-Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/local-parquet.md)
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/local-parquet.md) · [TPC-H SF10](docs/benchmarks/tpch-sf10-local.md)
 
 ### Local Parquet: ClickBench
 
-Total time of the 43 queries over 100M rows, warm, on the same laptop (iceblood 86904820, 2026-12-27; lower is better):
+Total time of the 43 queries over 100M rows, warm, on the same laptop (10.9 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
 
-Versions: iceblood 86904820, Pivot 0.1.1 (9262fd69), ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 0.4.0, Pivot 0.1.2, Quixote 0.6.0, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | Speedup | Speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 86904820** | **2.64&nbsp;s** | | |
-| **iceblood 86904820, no data cache** | **4.37&nbsp;s** | | |
-| Pivot 0.1.1, our macOS build | 3.00&nbsp;s | 1.08x | 0.72x |
-| Pivot 0.1.1, our macOS build, no decompressed pages | 5.00&nbsp;s | 1.85x | 1.24x |
-| ClickHouse 26.12.2.9, server | 5.07&nbsp;s | 2.24x | 1.50x |
-| ClickHouse 26.12.2.9, `clickhouse-local` | 5.40&nbsp;s | 2.76x | 1.85x |
-| Quixote 0.5.1 (aed2abd9), SQL | 6.95&nbsp;s | 2.59x | 1.74x |
-| Lakeserve 0.2.1 | 7.08&nbsp;s | 3.39x | 2.27x |
-| Lakeserve 0.2.1, no data cache | 7.12&nbsp;s | 3.40x | 2.28x |
-| blood_sql 0.1.0 (adf9c346) | 8.92&nbsp;s | 3.21x | 2.15x |
-| DataFusion 56.0.0, filter pushdown | 9.49&nbsp;s | 3.25x | 2.18x |
-| DuckDB 2.0.1, metadata cache | 10.72&nbsp;s | 3.74x | 2.51x |
-| DuckDB 2.0.1 | 10.84&nbsp;s | 4.17x | 2.80x |
-| DataFusion 56.0.0 | 11.51&nbsp;s | 3.46x | 2.32x |
+| **iceblood 0.4.0** | **2.43&nbsp;s** | | |
+| **iceblood 0.4.0, no data cache** | **4.11&nbsp;s** | | |
+| Pivot 0.1.2, our macOS build | 2.79&nbsp;s | 1.00x | 0.64x |
+| Pivot 0.1.2, our macOS build, no decompressed pages | 4.57&nbsp;s | 1.55x | 1.00x |
+| Quixote 0.6.0, SQL | 6.31&nbsp;s | 2.63x | 1.70x |
+| Lakeserve 0.2.1, no data cache | 7.19&nbsp;s | 3.87x | 2.51x |
+| Lakeserve 0.2.1 | 7.23&nbsp;s | 3.88x | 2.52x |
+| blood_sql 0.1.0 (adf9c346) | 9.10&nbsp;s | 3.67x | 2.37x |
+| DataFusion 56.0.0, filter pushdown | 9.66&nbsp;s | 3.75x | 2.43x |
+| DuckDB 2.0.1, metadata cache | 10.74&nbsp;s | 4.25x | 2.75x |
+| DuckDB 2.0.1 | 10.86&nbsp;s | 4.72x | 3.06x |
+| DataFusion 56.0.0 | 11.77&nbsp;s | 4.00x | 2.59x |
 
 Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/clickbench.md) · [TPC-H SF10 with the same engines](docs/benchmarks/tpch-sf10-local.md)
 

@@ -8,13 +8,13 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 <!-- results of README.md -->
 
-[Method, spread between rounds, per-query times](../../docs/benchmarks/local-parquet.md)
+[Method, spread between rounds, per-query times](../../docs/benchmarks/local-parquet.md) · [TPC-H SF10](../../docs/benchmarks/tpch-sf10-local.md)
 
 ### Local Parquet: ClickBench
 
 <!-- results of README.md -->
 
-[Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md) · [TPC-H SF10 with the same engines](../../docs/benchmarks/tpch-sf10-local.md)
+[Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 
 ### Iceberg in R2: TPC-H SF10
 
@@ -274,6 +274,5 @@ Iceberg tables are exchanged with other engines: Spark, Trino and PyIceberg read
 - **Cloud services**: AWS S3 Tables has been tested live, read-only. GCS and Azure have only been tested against emulators.
 - **Operators that can't spill**: non-equi joins, `list()` without `GROUP BY`, and some window functions over whole partitions.
 - **Writes**: always merge-on-read. No copy-on-write, no equality deletes.
-- **First runs**: from local files, iceblood was slower than Quixote on the first run of TPC-H SF10 when last measured, with an older build. At SF100 it is [faster on 20 of 22 queries](../../docs/benchmarks/local-parquet.md#first-runs).
 
 [All limitations](../../README.md#current-limitations)

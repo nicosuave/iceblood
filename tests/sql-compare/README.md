@@ -319,6 +319,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `events_keys_mk.py LAKE [SHARE]`: adds an equality delete file on the text column `event_id` to `day_any` of `events_day_mk.py`, 1.4 million keys by default. Shows what a scan costs per worker.
 - `written_keys.py BIN [SEED [N]]`: grouping sets over keys that say the same in other words, and recursive queries that start from no rows with aggregates in the step.
 - `delta_pages.py BIN [SEED [N]]`: INT32, INT64, DATE, TIMESTAMP and DECIMAL(15,2) columns with nulls written as `DELTA_BINARY_PACKED` pages by PyArrow (small V1/V2 pages) and DuckDB 2.0.1 (`PARQUET_VERSION v2`, one page per row group), comparing filters, sums, joins, `LIMIT`, `OFFSET`, cache on/off, `--verify-files` and mid-page corruption errors against DuckDB 2.0.1.
+- `top_n.py BIN SEED N [--main MAIN_BIN]`: random top-N queries with 1 to 3 sort keys (ASC/DESC, NULLS FIRST/LAST, many ties), LIMIT 1 to 5000 with OFFSET, filters, 1 to 100 local files with and without row-group statistics, and cache on/off, comparing sort keys against DuckDB and optionally a baseline binary.
   `events_day.sql` filters it by hour and event, and groups by two JSON fields.
 
 The TPC-H and TPC-DS queries come from DuckDB: `from tpch_queries()` and `from tpcds_queries()`, one file each, after `load tpch`

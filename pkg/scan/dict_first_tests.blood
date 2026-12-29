@@ -1,0 +1,415 @@
+/// Tests for dictionary-first pruning of local Parquet units.
+namespace scan
+
+/// Writes a Parquet file with fields `fields` and row groups `groups`, each group holding per-column entries.
+priv fn write_parquet_groups(fields: Vec<tabular.Field>, groups: Vec<(u64, Vec<pqwrite.Entries>)>, opt: pqwrite.Options) -> Vec<u8> fails { pqwrite.WriteError } {
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let words: parquet.StrTable = parquet.StrTable.new()
+    for (rows, entries) in groups {
+        let chunks: Vec<pqwrite.Chunk> = []
+        for c in 0..entries.len() {
+            chunks.push(pqwrite.encode_chunk(s.leaves[c], entries[c], words, opt, mut sc)?)
+        }
+        f.add_group(s, rows, chunks, opt)
+    }
+    f.finish(s, opt)
+    f.take()
+}
+
+/// Counts rows delivered by a scan without keeping their values.
+@derive(Copy)
+priv struct RowCount { priv n: u64 = 0 }
+
+impl Sink<()> for RowCount {
+    fn fork(_s: Self) -> Self { RowCount {} }
+    fn batch(mut s: Self, _shared: (), b: Batch, _names: [parquet.StrTable]) {
+        for i in 0..b.n { if ((b.sel[i >> 6] >> (i & 63)) & 1) != 0 { s.n += 1 } }
+    }
+    fn merge(mut s: Self, move other: Self, mut _mine: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) { s.n += other.n }
+}
+
+priv fn push_zigzag_i32(mut out: Vec<u8>, v: i32) {
+    let u: u32 = ((v << 1) ^ (v >> 31)).to_u32()
+    loop {
+        if u < 0x80 { out.push(u.to_u8()); return }
+        out.push(((u & 0x7f) | 0x80).to_u8())
+        u = u >> 7
+    }
+}
+
+/// Builds a minimal valid local Parquet file with one INT64 dictionary-encoded column (with `encoding_stats`
+/// proving every data page is dictionary-encoded) and an explicit CRC32 field on the dictionary page header.
+priv fn dict_file_with_crc(vals: Vec<i64>, crc_val: i32, with_encoding_stats: bool = true) -> Vec<u8> {
+    let out: Vec<u8> = [0x50, 0x41, 0x52, 0x31] // PAR1
+    let dict_off: u64 = out.len()
+    // Uncompressed PLAIN dictionary body: vals as LE i64
+    let dict_body: Vec<u8> = []
+    for v in vals {
+        let u: u64 = v.to_u64()
+        for b in 0..8 { dict_body.push(((u >> (b * 8)) & 0xff).to_u8()) }
+    }
+    let dict_hdr: Vec<u8> = []
+    dict_hdr.push(0x15); push_zigzag_i32(mut dict_hdr, 2) // page_type = DICTIONARY_PAGE
+    dict_hdr.push(0x15); push_zigzag_i32(mut dict_hdr, dict_body.len().to_i32())
+    dict_hdr.push(0x15); push_zigzag_i32(mut dict_hdr, dict_body.len().to_i32())
+    dict_hdr.push(0x15); push_zigzag_i32(mut dict_hdr, crc_val) // field 4: crc
+    dict_hdr.push(0x3c) // field 7: dictionary_page_header
+    dict_hdr.push(0x15); push_zigzag_i32(mut dict_hdr, vals.len().to_i32())
+    dict_hdr.push(0x15); push_zigzag_i32(mut dict_hdr, 0) // PLAIN
+    dict_hdr.push(0x00)
+    dict_hdr.push(0x00)
+    for b in dict_hdr { out.push(b) }
+    for b in dict_body { out.push(b) }
+
+    // One RLE_DICTIONARY data page with `vals.len()` rows pointing to codes 0, 1, ...
+    let data_off: u64 = out.len()
+    // Required column: no def/rep levels; RLE body: bit_width = 8, literal run of `vals.len()` bytes
+    let data_body: Vec<u8> = [8u8] // bit width = 8
+    // Literal run header: (1 << 1) | 1 = 3 for 8 codes (padded with 0s)
+    data_body.push(3)
+    for i in 0..8 { data_body.push(if i < vals.len() { i.to_u8() } else { 0u8 }) }
+    let data_hdr: Vec<u8> = []
+    data_hdr.push(0x15); push_zigzag_i32(mut data_hdr, 0) // DATA_PAGE
+    data_hdr.push(0x15); push_zigzag_i32(mut data_hdr, data_body.len().to_i32())
+    data_hdr.push(0x15); push_zigzag_i32(mut data_hdr, data_body.len().to_i32())
+    data_hdr.push(0x2c) // field 5 (delta +2): data_page_header
+    data_hdr.push(0x15); push_zigzag_i32(mut data_hdr, vals.len().to_i32()) // num_values
+    data_hdr.push(0x15); push_zigzag_i32(mut data_hdr, 8) // RLE_DICTIONARY
+    data_hdr.push(0x15); push_zigzag_i32(mut data_hdr, 3) // def_level_encoding = RLE
+    data_hdr.push(0x15); push_zigzag_i32(mut data_hdr, 3) // rep_level_encoding = RLE
+    data_hdr.push(0x00)
+    data_hdr.push(0x00)
+    for b in data_hdr { out.push(b) }
+    for b in data_body { out.push(b) }
+
+    let total_size: u64 = out.len() - dict_off
+    let foot_start: u64 = out.len()
+    // Build Thrift FileMetaData
+    let f: Vec<u8> = []
+    // 1: version = 2
+    f.push(0x15); push_zigzag_i32(mut f, 2)
+    // 2: schema (list of 2 SchemaElements: root + required int64 `k`)
+    f.push(0x19); f.push(0x2c) // list<struct> len 2
+    // root: field 4 (name = "r"), field 5 (num_children = 1)
+    f.push(0x48); f.push(1); f.push(0x72)
+    f.push(0x15); push_zigzag_i32(mut f, 1)
+    f.push(0x00)
+    // leaf: field 1 (type = INT64 = 2), field 3 (repetition = REQUIRED = 0), field 4 (name = "k")
+    f.push(0x15); push_zigzag_i32(mut f, 2)
+    f.push(0x25); push_zigzag_i32(mut f, 0)
+    f.push(0x18); f.push(1); f.push(0x6b)
+    f.push(0x00)
+    // 3: num_rows
+    f.push(0x16); push_zigzag_i64(mut f, vals.len().to_i64())
+    // 4: row_groups (list of 1 RowGroup)
+    f.push(0x19); f.push(0x1c)
+    // RowGroup: 1: columns (list of 1 ColumnChunk)
+    f.push(0x19); f.push(0x1c)
+    // ColumnChunk: 2: file_offset = 0, 3: meta_data
+    f.push(0x26); push_zigzag_i64(mut f, 0)
+    f.push(0x1c)
+    // ColumnMetaData:
+    f.push(0x15); push_zigzag_i32(mut f, 2) // 1: INT64
+    // 2: encodings = [PLAIN_DICTIONARY] when no encoding_stats (so `dictionary_only` is true via fallback,
+    // but `dictionary_proven()` must stay false without `encoding_stats`).
+    if with_encoding_stats {
+        f.push(0x19); f.push(0x25); push_zigzag_i32(mut f, 0); push_zigzag_i32(mut f, 8)
+    } else {
+        f.push(0x19); f.push(0x15); push_zigzag_i32(mut f, 2)
+    }
+    f.push(0x19); f.push(0x18); f.push(1); f.push(0x6b) // 3: path_in_schema = ["k"]
+    f.push(0x15); push_zigzag_i32(mut f, 0) // 4: UNCOMPRESSED
+    f.push(0x16); push_zigzag_i64(mut f, vals.len().to_i64()) // 5: num_values
+    f.push(0x16); push_zigzag_i64(mut f, total_size.to_i64()) // 6: total_uncompressed_size
+    f.push(0x16); push_zigzag_i64(mut f, total_size.to_i64()) // 7: total_compressed_size
+    f.push(0x26); push_zigzag_i64(mut f, data_off.to_i64()) // 9: data_page_offset
+    f.push(0x26); push_zigzag_i64(mut f, dict_off.to_i64()) // 11: dictionary_page_offset
+    // 13: encoding_stats = [(DATA_PAGE=0, RLE_DICTIONARY=8, count=1)]
+    if with_encoding_stats {
+        f.push(0x29); f.push(0x1c)
+        f.push(0x15); push_zigzag_i32(mut f, 0)
+        f.push(0x15); push_zigzag_i32(mut f, 8)
+        f.push(0x15); push_zigzag_i32(mut f, 1)
+        f.push(0x00)
+    }
+    f.push(0x00) // end ColumnMetaData
+    f.push(0x00) // end ColumnChunk
+    // RowGroup 2: total_byte_size, 3: num_rows
+    f.push(0x16); push_zigzag_i64(mut f, total_size.to_i64())
+    f.push(0x16); push_zigzag_i64(mut f, vals.len().to_i64())
+    f.push(0x00) // end RowGroup
+    f.push(0x00) // end FileMetaData
+    for b in f { out.push(b) }
+    let flen: u64 = out.len() - foot_start
+    for b in 0..4 { out.push(((flen >> (b * 8)) & 0xff).to_u8()) }
+    out.push(0x50); out.push(0x41); out.push(0x52); out.push(0x31)
+    out
+}
+
+priv fn push_zigzag_i64(mut out: Vec<u8>, v: i64) {
+    let u: u64 = ((v << 1) ^ (v >> 63)).to_u64()
+    loop {
+        if u < 0x80 { out.push(u.to_u8()); return }
+        out.push(((u & 0x7f) | 0x80).to_u8())
+        u = u >> 7
+    }
+}
+
+/// Simple deterministic hash so values are non-periodic and pqwrite chooses dictionary encoding with ZSTD.
+@overflow(wrap)
+priv fn mix_u64(x: u64) -> u64 {
+    let h: u64 = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+    let h2: u64 = (h ^ (h >> 27)) * 0x94d049bb133111ebu64
+    h2 ^ (h2 >> 31)
+}
+
+test "dictionary-first pruning reads only the dictionary page and skips data pages and other columns" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-dictfirst-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        // Row group 0 has keys in {0, 100, 200, 300} (so min=0, max=300; value 150 passes min/max stats
+        // but is absent from the dictionary) plus a wide payload column `pay`.
+        let keys: Vec<i64> = [((mix_u64(i) % 4) * 100).to_i64() for i in 0u64..4096]
+        let pay: Vec<i64> = [mix_u64(i + 10000).to_i64() for i in 0u64..4096]
+        let opt = pqwrite.Options { codec: .Zstd, deltas: false, page_rows: 256, page_index: false }
+        let data: Vec<u8> = write_parquet_groups(
+            [tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null, nested: [] }, tabular.Field { id: 2, name: "pay", typ: .Long, required: true, initial: .Null, nested: [] }],
+            [(4096, [pqwrite.Entries { rows: 4096, vals: keys }, pqwrite.Entries { rows: 4096, vals: pay }])],
+            opt,
+        )?
+        let path: str = "$dir/t.parquet"
+        pool.put(path, data)?
+        let meta: parquet.FileMetaData = parquet.read_metadata_slice(data)?
+        assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && cm.dictionary_proven()
+        let .Some(dict_len) = parquet.dictionary_length(meta, 0, 0) else { assert false; return }
+        let .Some(cm0) = meta.row_groups[0].columns[0].meta_data else { assert false; return }
+        let .Some(dict_off) = cm0.dictionary_page_offset else { assert false; return }
+        // First run: populate footer cache so only data reads show up below.
+        let spec = ScanSpec {
+            columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "pay", kind: .Int }],
+            ranges: [IntRange { col: 0, lo: 150, hi: 150 }],
+        }
+        let p0: Plan = Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: false }], spec.clone(), ScanOptions { workers: 1 })
+        pool.fs_log_start()
+        let r0: ScanResult<RowCount> = run_plan<(), RowCount>(move p0, pool, (), RowCount {})?
+        let ev0: Vec<objstore.FsEvent> = pool.fs_log_stop()
+        assert r0.sink.n == 0
+        assert r0.stats.dict_pruned == 1
+        assert r0.stats.cursors.pages == 0
+        // Every READ after the initial footer map must be solely the dictionary page (no data pages, no payload column).
+        let dict_reads: u64 = 0
+        for e in ev0 {
+            if e.op == "READ" && e.pos == dict_off.to_u64() && e.bytes == dict_len { dict_reads += 1 }
+            // Must never read the payload chunk.
+            let .Some(cm1) = meta.row_groups[0].columns[1].meta_data else { continue }
+            assert !(e.op == "READ" && e.pos == cm1.data_page_offset.to_u64())
+        }
+        assert dict_reads == 1
+
+        // Frozen file with page cache: warm through 2-hit admission, then verify subsequent run reads ZERO bytes from disk.
+        for _ in 0..2 {
+            let pw: Plan = Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec.clone(), ScanOptions { workers: 1 })
+            let rw: ScanResult<RowCount> = run_plan<(), RowCount>(move pw, pool, (), RowCount {})?
+            assert rw.sink.n == 0 && rw.stats.dict_pruned == 1
+        }
+        let p2: Plan = Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], spec, ScanOptions { workers: 1 })
+        pool.fs_log_start()
+        let r2: ScanResult<RowCount> = run_plan<(), RowCount>(move p2, pool, (), RowCount {})?
+        let ev2: Vec<objstore.FsEvent> = pool.fs_log_stop()
+        assert r2.sink.n == 0 && r2.stats.dict_pruned == 1
+        assert !ev2.any(|e: objstore.FsEvent| -> bool { e.op == "READ" })
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a chunk with fallback to plain pages is never pruned by its dictionary" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-dictfall-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        // First 64 rows use 4 distinct values (dictionary page), next 64 rows exceed dict_values=4 and fall back to PLAIN,
+        // holding value 500 which is NOT in the dictionary!
+        let vals: Vec<i64> = []
+        for i in 0u64..64 { vals.push(((i % 4) * 1000).to_i64()) }
+        for i in 0u64..64 { vals.push(if i == 10 { 500 } else { (100 + i).to_i64() }) }
+        let opt = pqwrite.Options { codec: .Zstd, deltas: false, page_rows: 64, dict_values: 4, page_index: false }
+        let data: Vec<u8> = write_parquet_groups(
+            [tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null, nested: [] }],
+            [(128, [pqwrite.Entries { rows: 128, vals: vals }])],
+            opt,
+        )?
+        let path: str = "$dir/fallback.parquet"
+        pool.put(path, data)?
+        let meta: parquet.FileMetaData = parquet.read_metadata_slice(data)?
+        assert meta.row_groups[0].columns[0].meta_data is .Some(cm) && !cm.dictionary_proven()
+        let spec = ScanSpec {
+            columns: [Column { field_id: 1, name: "k", kind: .Int }],
+            ranges: [IntRange { col: 0, lo: 500, hi: 500 }],
+        }
+        let p: Plan = Plan.new([DataFile { url: path, size: data.len(), frozen: true }], spec, ScanOptions { workers: 1 })
+        let r: ScanResult<RowCount> = run_plan<(), RowCount>(move p, pool, (), RowCount {})?
+        assert r.sink.n == 1
+        assert r.stats.dict_pruned == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "multiple filtered columns check the cheapest dictionary first and stop at the first prune" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-dictcheap-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        // Column 0 (`big`) has 1000 distinct even values (large dictionary); column 1 (`small`) has only 4 distinct values (tiny dictionary).
+        let big: Vec<i64> = [((mix_u64(i) % 1000) * 2).to_i64() for i in 0u64..4096]
+        let small: Vec<i64> = [((mix_u64(i + 5000) % 4) * 100).to_i64() for i in 0u64..4096]
+        let opt = pqwrite.Options { codec: .Zstd, deltas: false, page_rows: 512, page_index: false }
+        let data: Vec<u8> = write_parquet_groups(
+            [tabular.Field { id: 1, name: "big", typ: .Long, required: true, initial: .Null, nested: [] }, tabular.Field { id: 2, name: "small", typ: .Long, required: true, initial: .Null, nested: [] }],
+            [(4096, [pqwrite.Entries { rows: 4096, vals: big }, pqwrite.Entries { rows: 4096, vals: small }])],
+            opt,
+        )?
+        let path: str = "$dir/two.parquet"
+        pool.put(path, data)?
+        let meta: parquet.FileMetaData = parquet.read_metadata_slice(data)?
+        let .Some(big_len) = parquet.dictionary_length(meta, 0, 0) else { assert false; return }
+        let .Some(small_len) = parquet.dictionary_length(meta, 0, 1) else { assert false; return }
+        assert small_len < big_len
+        let .Some(cm0) = meta.row_groups[0].columns[0].meta_data else { assert false; return }
+        let .Some(cm1) = meta.row_groups[0].columns[1].meta_data else { assert false; return }
+        let .Some(big_off) = cm0.dictionary_page_offset else { assert false; return }
+        let .Some(small_off) = cm1.dictionary_page_offset else { assert false; return }
+        // Warm footer cache first with a matching query, then test pruning on `small`.
+        let warm_spec = ScanSpec {
+            columns: [Column { field_id: 1, name: "big", kind: .Int }, Column { field_id: 2, name: "small", kind: .Int }],
+            ranges: [IntRange { col: 0, lo: 2, hi: 2 }],
+        }
+        let _ = run_plan<(), RowCount>(Plan.new([DataFile { url: path.clone(), size: data.len(), frozen: true }], warm_spec, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        // Now filter on BOTH `big = 3` (absent) AND `small = 150` (absent). `small` has the smaller dictionary,
+        // so it must be checked first and stop without reading `big`'s dictionary.
+        let spec = ScanSpec {
+            columns: [Column { field_id: 1, name: "big", kind: .Int }, Column { field_id: 2, name: "small", kind: .Int }],
+            ranges: [IntRange { col: 0, lo: 3, hi: 3 }, IntRange { col: 1, lo: 150, hi: 150 }],
+        }
+        let p: Plan = Plan.new([DataFile { url: path, size: data.len(), frozen: false }], spec, ScanOptions { workers: 1 })
+        pool.fs_log_start()
+        let r: ScanResult<RowCount> = run_plan<(), RowCount>(move p, pool, (), RowCount {})?
+        let evs: Vec<objstore.FsEvent> = pool.fs_log_stop()
+        assert r.sink.n == 0 && r.stats.dict_pruned == 1 && r.stats.dicts == 1
+        assert evs.any(|e: objstore.FsEvent| -> bool { e.op == "READ" && e.pos == small_off.to_u64() && e.bytes == small_len })
+        assert !evs.any(|e: objstore.FsEvent| -> bool { e.op == "READ" && e.pos == big_off.to_u64() && e.bytes == big_len })
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "dictionary-first check matches existing decisions for NULLs, IS NULL, <>, NOT IN, and OR" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-dictnull-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        // 1024 rows: half NULL (def=0), half present (def=1) in {10, 30} non-periodically so ZSTD uses dictionary.
+        let vals: Vec<i64> = []
+        let defs: Vec<u32> = []
+        let count_30: u64 = 0
+        for i in 0u64..1024 {
+            if mix_u64(i) % 2 == 0 {
+                defs.push(0)
+            } else {
+                defs.push(1)
+                let v: i64 = if mix_u64(i + 999) % 2 == 0 { 10 } else { 30 }
+                if v == 30 { count_30 += 1 }
+                vals.push(v)
+            }
+        }
+        let opt = pqwrite.Options { codec: .Zstd, deltas: false, page_rows: 128, page_index: false }
+        let data: Vec<u8> = write_parquet_groups(
+            [tabular.Field { id: 1, name: "k", typ: .Long, required: false, initial: .Null, nested: [] }],
+            [(1024, [pqwrite.Entries { rows: 1024, defs: defs, vals: vals }])],
+            opt,
+        )?
+        let path: str = "$dir/nulls.parquet"
+        pool.put(path, data)?
+        let df = DataFile { url: path, size: data.len(), frozen: false }
+        // 1. k = 20 -> 0 rows, pruned by dictionary (NULLs must not match k = 20).
+        let r_eq = run_plan<(), RowCount>(Plan.new([df.clone()], ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [IntRange { col: 0, lo: 20, hi: 20 }] }, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_eq.sink.n == 0 && r_eq.stats.dict_pruned == 1
+        // 2. k IS NULL (`only_null`) -> never pruned by dictionary.
+        let r_null = run_plan<(), RowCount>(Plan.new([df.clone()], ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int, only_null: true }], ranges: [] }, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_null.sink.n == 1024 && r_null.stats.dict_pruned == 0
+        // 3. k = 20 OR k IS NULL (`either` with `or_null`) -> never pruned by dictionary.
+        let r_or = run_plan<(), RowCount>(Plan.new([df.clone()], ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [], either: [[[IntRange { col: 0, lo: 20, hi: 20, or_null: true }]]] }, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_or.sink.n == 1024 && r_or.stats.dict_pruned == 0
+        // 4. k BETWEEN 10 AND 20 AND k <> 10 (`but = Some(10)`) -> passes stats (min=10, max=30), pruned by dictionary (only 10 and 30 exist).
+        let r_ne_miss = run_plan<(), RowCount>(Plan.new([df.clone()], ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [IntRange { col: 0, lo: 10, hi: 20, but: .Some(10) }] }, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_ne_miss.sink.n == 0 && r_ne_miss.stats.dict_pruned == 1
+        // 5. k BETWEEN 10 AND 30 AND k <> 10 -> all rows equal to 30.
+        let r_ne_hit = run_plan<(), RowCount>(Plan.new([df.clone()], ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [IntRange { col: 0, lo: 10, hi: 30, but: .Some(10) }] }, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_ne_hit.sink.n == count_30 && r_ne_hit.stats.dict_pruned == 0
+        // 6. k IN (15, 25) via Members -> 0 rows, pruned by dictionary.
+        let r_mem_miss = run_plan<(), RowCount>(Plan.new([df.clone()], ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [], members: [Members.of(0, [15, 25])] }, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_mem_miss.sink.n == 0 && r_mem_miss.stats.dict_pruned == 1
+        // 7. k IN (15, 30) via Members -> all rows equal to 30.
+        let r_mem_hit = run_plan<(), RowCount>(Plan.new([df], ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [], members: [Members.of(0, [15, 30])] }, ScanOptions { workers: 1 }), pool, (), RowCount {})?
+        assert r_mem_hit.sink.n == count_30 && r_mem_hit.stats.dict_pruned == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "damaged or bad-checksum dictionary pages fail with the same error instead of pruning" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-dictbad-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        // 1. Corrupt compressed ZSTD dictionary body.
+        let keys: Vec<i64> = [((mix_u64(i) % 8) * 100).to_i64() for i in 0u64..1024]
+        let opt = pqwrite.Options { codec: .Zstd, deltas: false, page_rows: 256, page_index: false }
+        let good: Vec<u8> = write_parquet_groups(
+            [tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null, nested: [] }],
+            [(1024, [pqwrite.Entries { rows: 1024, vals: keys }])],
+            opt,
+        )?
+        let meta: parquet.FileMetaData = parquet.read_metadata_slice(good)?
+        let .Some(cm) = meta.row_groups[0].columns[0].meta_data else { assert false; return }
+        let .Some(dict_off) = cm.dictionary_page_offset else { assert false; return }
+        let (body_at, _, _) = parquet.page_header_bounds(good, dict_off.to_u64())?
+        let corrupt: Vec<u8> = good.clone()
+        corrupt[body_at] = corrupt[body_at] ^ 0xff
+        corrupt[body_at + 1] = corrupt[body_at + 1] ^ 0xff
+        let bad_path: str = "$dir/corrupt.parquet"
+        pool.put(bad_path, corrupt)?
+        let spec = ScanSpec {
+            columns: [Column { field_id: 1, name: "k", kind: .Int }],
+            ranges: [IntRange { col: 0, lo: 150, hi: 150 }],
+        }
+        let r_bad = try run_plan<(), RowCount>(Plan.new([DataFile { url: bad_path, size: corrupt.len(), frozen: false }], spec.clone(), ScanOptions { workers: 1 }), pool, (), RowCount {})
+        assert r_bad is .Err(.Parquet { .. })
+
+        // 2. Valid dictionary with a WRONG CRC32 checksum:
+        //    - verify: false -> prunes cleanly (0 rows)
+        //    - verify: true  -> fails with WrongChecksum, NEVER prunes!
+        let bad_crc: Vec<u8> = dict_file_with_crc([10, 30, 50, 70], 7)
+        let crc_meta: parquet.FileMetaData = parquet.read_metadata_slice(bad_crc)?
+        assert crc_meta.row_groups[0].columns[0].meta_data is .Some(cm2) && cm2.dictionary_proven()
+        let crc_path: str = "$dir/badcrc.parquet"
+        pool.put(crc_path, bad_crc)?
+        let crc_spec = ScanSpec {
+            columns: [Column { field_id: -1, name: "k", kind: .Int }],
+            ranges: [IntRange { col: 0, lo: 20, hi: 20 }],
+        }
+        let r_noverify = run_plan<(), RowCount>(Plan.new([DataFile { url: crc_path.clone(), size: bad_crc.len(), frozen: false }], crc_spec.clone(), ScanOptions { workers: 1, verify: false }), pool, (), RowCount {})?
+        assert r_noverify.sink.n == 0 && r_noverify.stats.dict_pruned == 1
+        let r_verify = try run_plan<(), RowCount>(Plan.new([DataFile { url: crc_path, size: bad_crc.len(), frozen: false }], crc_spec.clone(), ScanOptions { workers: 1, verify: true }), pool, (), RowCount {})
+        assert r_verify is .Err(.Parquet { error: .WrongChecksum { .. }, .. })
+
+        // 3. Without `encoding_stats`, `dictionary_proven()` is false even when `dictionary_only` is true,
+        //    so `group_dictionaries` leaves `DictHint.page` empty (falls back to existing full-chunk path).
+        let no_stats: Vec<u8> = dict_file_with_crc([10, 30, 50, 70], 7, false)
+        let ns_meta: parquet.FileMetaData = parquet.read_metadata_slice(no_stats)?
+        assert ns_meta.row_groups[0].columns[0].meta_data is .Some(cm3) && cm3.dictionary_only && !cm3.dictionary_proven()
+        let hints: Vec<DictHint> = group_dictionaries(ns_meta, 0, [.Some(0)], crc_spec, [.Some([20])])
+        assert hints.len() == 1 && hints[0].page.len == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

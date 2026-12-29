@@ -133,25 +133,6 @@ apps/notebook/web/build.sh dist/demo
 - **Links**: *Copy link* in a cell's menu copies an address with the cell and what it reads, as `#sql=` and percent-encoded text, which servers don't see. `?sql=` works too. The page then opens with these cells instead of the sample notebook, after the statements of `sample.json`, and runs them.
 - **Not available**: Notebook files, version history, export, and changes to a catalog. Edits are lost when the page closes.
 
-## Performance
-
-TPC-H and TPC-DS at SF1 in headless Chromium (iceblood 5660047) against DuckDB-Wasm 1.33.1-dev57.0 (`eh` bundle), 2026-12-24, on a 4-core machine with a local HTTP server. iceblood reads Iceberg tables and DuckDB-Wasm one Parquet file per table; answers match native DuckDB 2.0.1. Totals over all queries, without loading either module:
-
-| Suite | iceblood | DuckDB-Wasm | Speedup (geometric mean) | Data read (iceblood / DuckDB-Wasm) |
-|---|---:|---:|---:|---:|
-| TPC-H cold | 14.3 s | 35.2 s | 2.5x | 0.94 GB / 3.22 GB |
-| TPC-H warm | 3.2 s | 10.5 s | 3.4x | |
-| TPC-DS cold | 51.6 s | 170.6 s | 3.2x | 1.94 GB / 12.38 GB |
-| TPC-DS warm | 10.2 s | 34.4 s | 3.0x | |
-
-iceblood is faster on all queries except TPC-DS Q41 and Q66 warm. A later build (#467) takes 89 ms for Q66, DuckDB-Wasm 187 ms; Q41 takes 28 ms and 22 ms.
-
-- **Cold**: a new session per query and 30 ms per request, without a bandwidth limit, which favors DuckDB-Wasm: by default it downloads whole files. Its range requests go out one after another, which takes TPC-H Q1 from about 2 s to 14.9 s. `LOAD parquet`, which it fetches over the network, is not counted.
-- **Warm**: best of two runs in one session.
-- **Against native**: warm TPC-H takes about twice as long as the native binary with `--workers 1`.
-
-See [tests/wasm](../tests/wasm/README.md) to reproduce.
-
 ## Current limitations
 
 - **Read-only**: Statements that write tables or files fail with SQLSTATE `25006`.

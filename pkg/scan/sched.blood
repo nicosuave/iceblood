@@ -89,6 +89,10 @@ priv struct Local {
     priv held: Vec<std.ReadMap>,
     priv held_count: std.sync.Shared<std.sync.Atomic<u64>>,
     priv multi_plan: bool = false,
+    /// Per-column pre-check outcomes for [[pruned_by_dictionary]] on `dict_scan`.
+    priv dict_scan: u64 = 0xffff_ffff_ffff_ffff,
+    priv dict_tried: Vec<u64> = [],
+    priv dict_pruned: Vec<u64> = [],
 }
 
 priv fn new_scan_metas() -> std.sync.Shared<std.sync.Mutex<Vec<ScanMeta>>> {
@@ -286,8 +290,18 @@ priv struct State {
     priv words: Vec<Vec<u8>>,
     /// Files left out by the sink's bar.
     priv barred: u64,
-    /// Planned units, next one last.
+    /// Queued units dropped in [[prune_ready]] because they were past the bar.
+    priv pruned_units: u64 = 0,
+    /// Planned units, next one last (or min-heap at index 0 when `plan.spec.order` is set and `ready_heap` holds).
     priv ready: Vec<Unit>,
+    /// Whether `ready` currently satisfies the min-heap invariant for `plan.spec.order`.
+    priv ready_heap: bool = false,
+    /// Whether `ready` may hold units pushed since the last bar prune.
+    priv ready_unpruned: bool = false,
+    /// The last bar pruned against `ready`.
+    priv pruned_bar: Option<i64> = .None,
+    priv pruned_text: Vec<u8> = [],
+    priv pruned_shut: bool = false,
     /// Unplanned row-group ranges of local Parquet files, next one last.
     priv ranges: Vec<LocalRange> = [],
     /// Fetches that landed faster than their worker could decode them. Any worker takes one.
@@ -397,6 +411,8 @@ pub struct Plan {
     priv merged: Vec<str>,
     /// What the files' bounds say of an ordered scan's bar.
     priv outlook: Outlook = Outlook {},
+    /// Whether every file of the scan is on the local filesystem.
+    priv all_local: bool = false,
 }
 
 /// Has `other`, a scan of this one's deletes, fetch this one's footers on the side. That saves a
@@ -449,7 +465,8 @@ priv fn plan_bound(move files: Vec<DataFile>, move full: ScanSpec, opt: ScanOpti
     full.blind = full.blind || !opt.takes(.Skip)
     for c in 0..full.columns.len() { full.columns[c].sort_names() }
     let outlook: Outlook = if full.order is .Some(o) && o.reach > 0 { outlook_of(read, o.reach) } else { Outlook {} }
-    Plan { files: move read, spec: move full, sets: KeySets {}, opt: opt, stats: ScanStats {}, whole: [], src: move src, ahead: [], lent: false, merged: [], outlook: outlook }
+    let all_local: bool = src.len() > 0 && src.all(|x: Source| -> bool { x.local })
+    Plan { files: move read, spec: move full, sets: KeySets {}, opt: opt, stats: ScanStats {}, whole: [], src: move src, ahead: [], lent: false, merged: [], outlook: outlook, all_local: all_local }
 }
 
 /// How many files its scan is about, some of which may be counted together.
@@ -913,7 +930,10 @@ priv fn step<C, S: Sink<C>>(
     // Until it is known how much the sink wants, only a little is read ahead of it: a small piece
     // for each of a few workers at first, and more and larger ones as those get done. An order goes on that way,
     // because the first bar is far from the last, and what promises most brings it down fastest.
+    // On local ordered scans, only the number of units under way (`going`) grows once a bar exists;
+    // `start`, `first_piece`, `slow`, `wait` and `edge` stay as on remote scans.
     let start: u64 = if plan.spec.brief && (bar is .None || plan.spec.order is .Some(_)) { std.num.min(pool.workers(), units_for(plan.spec)) } else { std.u64.MAX }
+    let lift_going: bool = plan.all_local && plan.spec.order is .Some(_) && bar is .Some(_)
     let budget: u64 = plan.opt.budget(io.pool_bps)
     // Units stay with who asked for them. More than its connections get to soon would wait there while others have some to spare.
     let share: bool = net.coming < std.num.max((if net.asked < net.slots * 2 { budget } else { plan.opt.memory }) / pool.callers(), 1)
@@ -921,17 +941,34 @@ priv fn step<C, S: Sink<C>>(
     let leave: bool = !net.helper && io.is_busy() && pool.crew.has_sleepers()
     let turn: Turn = turn_of(w)
     let room: bool = plan.ahead.len() > 0 && !io.link_full && io.unused() > 0
-    let (job, more, waited, done_now, now): (Job, bool, bool, bool, Following) = lock.with(|mut s: State| -> (Job, bool, bool, bool, Following) {
+    let (job, wake_n, wake_c, waited, done_now, now, pruned_now): (Job, u64, bool, bool, bool, Following, u64) = lock.with(|mut s: State| -> (Job, u64, bool, bool, bool, Following, u64) {
         let was_open: bool = s.open > 0
+        let before_pruned: u64 = s.pruned_units
         // With a unit ready for each worker, decoding is what takes the time, and more data would only take memory.
         let within: u64 = if s.landed.len() < pool.workers() { memory } else { std.u64.saturating_sub(memory, budget - plan.opt.memory) }
         let j: Job = next_job(mut s, plan, within, share, bar, w.bar_text, w.shut, start, net.helper, leave, turn, room)
         let now: Following = if plan.spec.emit_ordered { following(s, j, turn, plan) } else { Following {} }
-        (move j, s.landed.len() > 0 || (s.warm && (s.ready.len() > 0 || s.ranges.len() > 0)), s.waiting.len() > 0, was_open && s.open == 0, now)
+        let pruned: u64 = s.pruned_units - before_pruned
+        let done: bool = was_open && s.open == 0
+        let wake_c: bool = !done && pruned > 0 && (s.in_line.len() > 0 || s.put_off.len() > 0 || (!s.warm && (s.ready.len() > 0 || s.open > std.u64.saturating_sub(s.begun, s.past))))
+        let ready_more: u64 = if s.warm { s.ready.len() + s.ranges.len() } else { 0 }
+        let wake_n: u64 = if s.landed.len() > 0 { 1 } else if ready_more == 0 { 0 } else if lift_going { std.num.min(ready_more, pool.workers()) } else { 1 }
+        (move j, wake_n, wake_c, s.waiting.len() > 0, done, now, pruned)
     })
     w.now = now
+    if pruned_now > 0 {
+        w.stats.past_bar += pruned_now
+        for _ in 0..pruned_now { pool.progress.finish(0) }
+    }
     if !(job is .Done | .Wait) { rouse(mut net, pool.crew) }
-    if done_now { pool.crew.wake_all() } else if !(job is .Done | .Wait) && more { pool.crew.wake() } else if job is .Wait && leave && more { pool.crew.wake_helper() }
+    if done_now {
+        pool.crew.wake_all()
+    } else {
+        if wake_c { pool.crew.wake_caller() }
+        if !(job is .Done | .Wait) && wake_n > 0 { pool.crew.wake_some(wake_n) }
+        else if job is .Wait && pruned_now > 0 && !wake_c && wake_n > 0 { pool.crew.wake_some(wake_n) }
+        else if job is .Wait && leave && wake_n > 0 { pool.crew.wake_helper() }
+    }
     match move job {
         .Done => { return .Over }
         .Landed(p) => {
@@ -1050,6 +1087,9 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
             s.open -= 1
             s.barred += 1
         }
+        if s.ready.len() > 0 && (s.ready_unpruned || bar != s.pruned_bar || shut != s.pruned_shut || text != s.pruned_text) {
+            let _ = prune_ready(mut s, o, b, text, shut)
+        }
     }
     if bar is .Some(b) && plan.spec.in_order {
         while s.next_file < plan.files.len() && place_of(plan.files[s.next_file].number ?? s.next_file, 0) > b {
@@ -1080,7 +1120,8 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     if helper && !s.warm { return .Wait }
     // Without a bar there is no telling yet whether what comes later is needed at all.
     let slow: bool = start != std.u64.MAX && bar is .None
-    let most: u64 = std.u64.saturating_add(start, s.past)
+    let finished: u64 = std.u64.saturating_sub(s.past, s.pruned_units)
+    let most: u64 = std.u64.saturating_add(start, finished)
     // A unit that was put off counts as past, and again when it is read to the end.
     let going: u64 = std.u64.saturating_sub(s.begun, s.past)
     // With nothing under way there is nothing to wait for, whatever the bounds of files and row groups say.
@@ -1092,19 +1133,30 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
         s.footers += 1
         return .Ahead(0)
     }
-    if s.ready.len() > 0 { if plan.spec.order is .Some(o) { best_last(mut s.ready, o) } else if plan.spec.in_order { first_last(mut s.ready) } else if plan.spec.brief && plan.opt.takes(.LimitOrder) { full_match_last(mut s.ready) } else if plan.spec.emit_ordered { stretch_last(mut s, turn) } }
+    if s.ready.len() > 0 {
+        if plan.spec.order is .Some(o) {
+            if !s.ready_heap {
+                heap_build(mut s.ready, o)
+                s.ready_heap = true
+            }
+        } else if plan.spec.in_order { first_last(mut s.ready) }
+        else if plan.spec.brief && plan.opt.takes(.LimitOrder) { full_match_last(mut s.ready) }
+        else if plan.spec.emit_ordered { stretch_last(mut s, turn) }
+    }
+    let top: u64 = if plan.spec.order is .Some(_) { 0 } else if s.ready.len() > 0 { s.ready.len() - 1 } else { 0 }
     // A bar that leaves most pages of the best unit isn't worth waiting for: the last one won't rule out many either.
-    let wide: bool = start != std.u64.MAX && s.ready.len() > 0 && full_speed(plan, s.ready[s.ready.len() - 1], bar)
+    let wide: bool = start != std.u64.MAX && s.ready.len() > 0 && full_speed(plan, s.ready[top], bar)
     let wait: bool = slow && !(s.next_file < plan.files.len() && needed_by(plan.outlook, plan.files[s.next_file].best))
     // A file that isn't open yet may have earlier rows than the best unit. Else its row groups would be read after all those of the open ones.
-    let sooner: bool = plan.spec.order is .Some(_) && s.ready.len() > 0 && s.next_file < plan.files.len() && plan.files[s.next_file].best < s.ready[s.ready.len() - 1].places.0
+    let sooner: bool = plan.spec.order is .Some(_) && s.ready.len() > 0 && s.next_file < plan.files.len() && plan.files[s.next_file].best < s.ready[top].places.0
     let opens: bool = s.next_file < plan.files.len() && s.footers < (if wait { std.num.min(FOOTERS_AHEAD, most) } else { FOOTERS_AHEAD }) && s.ready.len() < (if wait && !sooner { most } else { 4096 }) && (!wait || plan.files[s.next_file].best <= edge)
     // How finely [[cuts_of_few]] cuts depends on how many row groups the filters leave, so local files are opened until each worker has one.
     let counting: bool = cuts_local(plan) && s.begun + s.ready.len() + s.ranges.len() < plan.opt.workers && s.next_file < plan.files.len() && plan.src[s.next_file].local
-    if !((sooner || counting) && opens) && share && s.memory < memory && s.ready.len() > 0 && going < (if wide { std.num.max(most, WIDE_UNITS) } else { most }) {
-        let k: u64 = s.ready.len() - 1
-        if !slow || wide || s.ready[k].places.0 <= edge {
-            if s.ready.try_pop() is .Some(u) {
+    let max_going: u64 = if plan.all_local && plan.spec.order is .Some(_) && bar is .Some(_) { std.u64.MAX } else if wide { std.num.max(most, WIDE_UNITS) } else { most }
+    if !((sooner || counting) && opens) && share && s.memory < memory && s.ready.len() > 0 && going < max_going {
+        if !slow || wide || s.ready[top].places.0 <= edge {
+            let popped: Option<Unit> = if plan.spec.order is .Some(o) { heap_pop(mut s.ready, o) } else { s.ready.try_pop() }
+            if move popped is .Some(u) {
                 s.begun += 1
                 s.rows_queued = std.u64.saturating_sub(s.rows_queued, u.counted_rows)
                 s.edge = std.num.min(s.edge, u.places.1)
@@ -1112,7 +1164,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
             }
         }
     }
-    if !((sooner || counting) && opens) && s.warm && share && s.memory < memory && s.ranges.len() > 0 && going < (if wide { std.num.max(most, WIDE_UNITS) } else { most }) {
+    if !((sooner || counting) && opens) && s.warm && share && s.memory < memory && s.ranges.len() > 0 && going < max_going {
         if s.ranges.try_pop() is .Some(r) {
             s.begun += 1
             s.rows_queued = std.u64.saturating_sub(s.rows_queued, r.rows)
@@ -1218,14 +1270,126 @@ priv fn share_words<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.M
     bar
 }
 
-/// Moves the unit that can hold the first row in the scan's order to the end, to be next.
-priv fn best_last(mut ready: Vec<Unit>, o: ScanOrder) {
-    let best: u64 = 0
-    for i in 1..ready.len() {
-        let (a, b): (i64, i64) = (ready[i].places.0, ready[best].places.0)
-        if a < b || (a == b && o.compare(ready[i].best_text, ready[best].best_text) == .Less) { best = i }
+/// Compares a unit's best place `(a_place, a_text)` with `(b_place, b_text)` in `o`,
+/// used by both the ordered queue and bulk bar pruning so place/text ordering lives in one spot.
+/// When the first 8 bytes match (`a_place == b_place`) and either text bound is absent, they tie
+/// so the unit stays queued.
+@inline
+priv fn compare_place(o: ScanOrder, a_place: i64, a_text: [u8], b_place: i64, b_text: [u8]) -> Ordering {
+    let by: Ordering = a_place.cmp(b_place)
+    if by != .Equal { return by }
+    if a_text.len() == 0 || b_text.len() == 0 { return .Equal }
+    o.compare(a_text, b_text)
+}
+
+/// Whether unit `a` can hold an earlier row than `b` in `o`.
+/// Ties break by file and row offset so tied row groups run in deterministic file order.
+@inline
+priv fn unit_before(a: Unit, b: Unit, o: ScanOrder) -> bool {
+    let by: Ordering = compare_place(o, a.places.0, a.best_text, b.places.0, b.best_text)
+    if by != .Equal { return by == .Less }
+    if a.file != b.file { a.file < b.file } else { a.first < b.first }
+}
+
+/// Whether every row of `u` is ruled out by `(bar, text, shut)` in `o`.
+/// Shared by [[within_bar]] and [[prune_ready]]; with equal places and an empty bar text the unit stays.
+@inline
+priv fn past_order_bar(u: Unit, o: ScanOrder, bar: i64, text: [u8], shut: bool) -> bool {
+    if u.places.0 > bar { return true }
+    if u.places.0 < bar || text.len() == 0 { return false }
+    o.past(u.best_text, text, shut)
+}
+
+priv fn heap_sift_up(mut ready: Vec<Unit>, start: u64, o: ScanOrder) {
+    let i: u64 = start
+    while i > 0 {
+        let p: u64 = (i - 1) / 2
+        if !unit_before(ready[i], ready[p], o) { break }
+        ready.swap(i, p)
+        i = p
     }
-    ready.swap(best, ready.len() - 1)
+}
+
+priv fn heap_sift_down(mut ready: Vec<Unit>, start: u64, o: ScanOrder) {
+    let i: u64 = start
+    let n: u64 = ready.len()
+    loop {
+        let l: u64 = i * 2 + 1
+        if l >= n { break }
+        let best: u64 = l
+        let r: u64 = l + 1
+        if r < n && unit_before(ready[r], ready[best], o) { best = r }
+        if !unit_before(ready[best], ready[i], o) { break }
+        ready.swap(i, best)
+        i = best
+    }
+}
+
+priv fn heap_build(mut ready: Vec<Unit>, o: ScanOrder) {
+    if ready.len() <= 1 { return }
+    let i: u64 = ready.len() / 2
+    while i > 0 {
+        i -= 1
+        heap_sift_down(mut ready, i, o)
+    }
+}
+
+priv fn heap_push(mut ready: Vec<Unit>, move u: Unit, o: ScanOrder) {
+    ready.push(move u)
+    heap_sift_up(mut ready, ready.len() - 1, o)
+}
+
+priv fn heap_pop(mut ready: Vec<Unit>, o: ScanOrder) -> Option<Unit> {
+    let n: u64 = ready.len()
+    if n == 0 { return .None }
+    if n > 1 { ready.swap(0, n - 1) }
+    let out: Option<Unit> = ready.try_pop()
+    if ready.len() > 1 { heap_sift_down(mut ready, 0, o) }
+    out
+}
+
+/// Pushes `u` onto `s.ready`, maintaining `s.rows_queued` and the min-heap for ordered scans.
+priv fn push_ready_order(mut s: State, order: Option<ScanOrder>, move u: Unit) {
+    s.rows_queued += u.counted_rows
+    if order is .Some(o) {
+        s.ready_unpruned = true
+        if s.ready_heap { heap_push(mut s.ready, move u, o) } else { s.ready.push(move u) }
+    } else {
+        s.ready.push(move u)
+    }
+}
+
+/// Drops every queued unit in `s.ready` ruled out by `(bar, text, shut)` in one pass, keeping every
+/// counter identical to popping and dropping each unit through `next_job` and `close_unit`.
+priv fn prune_ready(mut s: State, o: ScanOrder, bar: i64, text: [u8], shut: bool) -> u64 {
+    let write: u64 = 0
+    let dropped: u64 = 0
+    let dropped_rows: u64 = 0
+    for i in 0..s.ready.len() {
+        if past_order_bar(s.ready[i], o, bar, text, shut) {
+            s.settled.done(s.ready[i].seq_rank)
+            dropped_rows += s.ready[i].counted_rows
+            dropped += 1
+        } else {
+            if write != i { s.ready.swap(write, i) }
+            write += 1
+        }
+    }
+    if dropped > 0 {
+        s.ready.truncate(write)
+        s.open -= dropped
+        s.begun += dropped
+        s.past += dropped
+        s.rows_queued = std.u64.saturating_sub(s.rows_queued, dropped_rows)
+        s.edge = std.i64.MAX
+        s.pruned_units += dropped
+        s.ready_heap = false
+    }
+    s.pruned_bar = .Some(bar)
+    s.pruned_shut = shut
+    if text.len() > 0 || s.pruned_text.len() > 0 { s.pruned_text = text.to_vec() }
+    s.ready_unpruned = false
+    dropped
 }
 
 /// Ends the scan with `e`, unless its sink has all it wants: then the read that failed isn't needed.
@@ -1316,7 +1480,7 @@ priv const DICT_SHARE: u64 = 4
 /// Cuts a small piece off `u`, larger the more is done, and gives the rest back. It is from the front,
 /// or for a scan with an order the pages that promise the first rows.
 priv fn first_piece(lock: std.sync.Mutex<State>, pool: objstore.Pool, move u: Unit, order: Option<ScanOrder>) -> Option<Unit> {
-    let done: u64 = lock.with(|mut s: State| -> u64 { s.past })
+    let done: u64 = lock.with(|mut s: State| -> u64 { std.u64.saturating_sub(s.past, s.pruned_units) })
     let n: u64 = live_bytes(u, true) + live_bytes(u, false)
     let parts: Vec<Unit> = []
     if order is .Some(o) && u.page_best.len() > 0 {
@@ -1328,21 +1492,14 @@ priv fn first_piece(lock: std.sync.Mutex<State>, pool: objstore.Pool, move u: Un
         if n < want * 2 { return .Some(move u) }
         parts = split_unit(move u, n / want + 1, true)
     }
-    let child_rows: u64 = 0
-    for p in mut parts {
-        let rows: u64 = live_count(p)
-        p.counted_rows = rows
-        child_rows += rows
-    }
+    for p in mut parts { p.counted_rows = live_count(p) }
     parts.reverse()
     let first: Option<Unit> = parts.try_pop()
-    let queued_rows: u64 = std.u64.saturating_sub(child_rows, if first is .Some(f) { f.counted_rows } else { 0 })
     let extra: u64 = parts.len()
     pool.progress.plan(extra, false)
     let warm: bool = lock.with(|mut s: State| -> bool {
         s.open += extra
-        s.rows_queued += queued_rows
-        while parts.try_pop() is .Some(p) { s.ready.push(move p) }
+        while parts.try_pop() is .Some(p) { push_ready_order(mut s, order, move p) }
         s.warm
     })
     if extra > 0 { if warm { pool.crew.wake_some(extra) } else { pool.crew.wake_callers(extra) } }
@@ -2068,7 +2225,6 @@ priv fn queue_units<C, S: Sink<C>>(
     let (done, warm, ready, wake_rest): (bool, bool, u64, bool) = lock.with(|mut s: State| -> (bool, bool, u64, bool) {
         s.open += queue.len()
         s.rows_total += total_rows
-        s.rows_queued += added_rows
         for u in queue { s.settled.add(u.seq_rank, 1) }
         if last { s.settled.plan(i) }
         if last {
@@ -2077,11 +2233,17 @@ priv fn queue_units<C, S: Sink<C>>(
             if queue.len() == 0 { s.edge = std.i64.MAX }
         }
         // The next one is last. What was planned before stays in front of what comes later in the same file.
-        let before: Vec<Unit> = if at_end { std.mem.replace<Vec<Unit>>(mut s.ready, []) } else { [] }
-        make_room(mut s.ready, queue.len() + before.len())
-        while queue.try_pop() is .Some(u) { s.ready.push(move u) }
-        for u in move before { s.ready.push(move u) }
-        if plan.spec.emit_ordered { s.ready.sort_by_key(|u: Unit| -> u64 { std.u64.MAX - u.seq_rank }) }
+        if plan.spec.order is .Some(o) {
+            make_room(mut s.ready, queue.len())
+            while queue.try_pop() is .Some(u) { push_ready_order(mut s, .Some(o), move u) }
+        } else {
+            s.rows_queued += added_rows
+            let before: Vec<Unit> = if at_end { std.mem.replace<Vec<Unit>>(mut s.ready, []) } else { [] }
+            make_room(mut s.ready, queue.len() + before.len())
+            while queue.try_pop() is .Some(u) { s.ready.push(move u) }
+            for u in move before { s.ready.push(move u) }
+            if plan.spec.emit_ordered { s.ready.sort_by_key(|u: Unit| -> u64 { std.u64.MAX - u.seq_rank }) }
+        }
         (s.open == 0, s.warm, s.ready.len(), last && s.put_off.len() > 0)
     })
     if done { pool.crew.wake_all() } else if ready > 0 {
@@ -2240,10 +2402,7 @@ priv fn start_unit<C, S: Sink<C>>(
                 lock.with(|mut s: State| {
                     // [[next_job]] counts it again when it is taken again.
                     s.begun -= 1
-                    if std.mem.replace(mut slot, .None) is .Some(x) {
-                        s.rows_queued += x.counted_rows
-                        s.ready.push(move x)
-                    }
+                    if std.mem.replace(mut slot, .None) is .Some(x) { push_ready_order(mut s, plan.spec.order, move x) }
                 })
                 return
             }
@@ -2383,6 +2542,8 @@ priv fn share_out(lock: std.sync.Mutex<State>, pool: objstore.Pool, move parts: 
         s.begun -= 1
         s.rows_queued += child_rows
         while queue.try_pop() is .Some(p) { s.ready.push(move p) }
+        s.ready_heap = false
+        s.ready_unpruned = true
     })
     pool.crew.wake_some(n - 1)
 }
@@ -3001,13 +3162,215 @@ priv fn learn_pages(mut u: Unit, url: str, pool: objstore.Pool, bytes: [u8], at:
     note_pages(u, url, pool)
 }
 
+/// Checks a single footer-proven dictionary hint for a local unit without reading any data pages.
+/// Returns `.Some(true)` if the dictionary rules out the row group, `.Some(false)` if it may match,
+/// or `.None` if the pre-check cannot decide (e.g. damaged/truncated page or exceeds memory budget)
+/// so the normal path runs and reports any error.
+priv fn check_local_dictionary<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, file: u64, rows: u64,
+    h: DictHint, spec: parquet.ChunkSpec, paged: u64, room: u64,
+) -> Option<bool> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let nc: u64 = plan.spec.columns.len()
+    if w.unpackers.len() < nc { for _ in w.unpackers.len()..nc { w.unpackers.push(.None) } }
+    // Check the page cache first: zero reads when both unpacked dictionary and header are cached.
+    if paged != 0 && !plan.opt.verify && spec.codec != .Uncompressed && spec.crypto is .None && pool.pages.len() > 0 && pool.pages[0].held() > 0 {
+        let head_buf: Vec<u8> = []
+        let (own, buffers, head_spans) = pool.pages[0].pin_with_heads(paged, [h.page.off], 1, mut head_buf)
+        if buffers.len() == 1 {
+            let size: u64 = buffers[0].with(|b: Vec<u8>| -> u64 { b.len() })
+            let has_head: bool = head_spans[0].1 > 0
+            let raw: Vec<u8> = []
+            let ran: Result<Option<bool>, ScanError> = try {
+                let head_ok: bool = has_head
+                let head_only: bool = true
+                let hlen: u64 = head_spans[0].1
+                if !has_head {
+                    let want: u64 = std.num.min(h.page.len, PAGE_HEAD)
+                    let head_at: objstore.ReadPlan = objstore.plan_reads([objstore.Range { off: h.page.off, len: want }], 0, MOST_READ)
+                    open_file(mut net, path, plan, pool, file)?
+                    raw = std.mem.take(mut w.raw)
+                    head_ok = read_into(mut raw, net, path, pool, head_at)
+                    if head_ok {
+                        hlen = want
+                        if !parquet.page_is_told(raw[0..want], size) && h.page.len > want {
+                            if h.page.len > room {
+                                head_ok = false
+                            } else {
+                                let full_at: objstore.ReadPlan = objstore.plan_reads([h.page], 0, MOST_READ)
+                                head_ok = read_into(mut raw, net, path, pool, full_at)
+                                hlen = h.page.len
+                                head_only = false
+                            }
+                        }
+                    }
+                }
+                if head_ok {
+                    let header_bytes: [u8] = if has_head { head_buf[head_spans[0].0..head_spans[0].0 + hlen] } else { raw[0..hlen] }
+                    buffers[0].with(|b: Vec<u8>| -> Option<bool> {
+                        let pin_one: [parquet.Pinned; 1] = [parquet.Pinned { bytes: b.view_of() }]
+                        let row0 = parquet.PinRow { pins: pin_one[0..1] }
+                        let rows_arr: [parquet.PinRow; 1] = [row0]
+                        let homes_arr: [parquet.Home; 1] = [parquet.Home { home: own[0], pin: 0, at: 0, size: b.len() }]
+                        let lent = parquet.Lent { rows: rows_arr[0..1], homes: homes_arr[0..1], maps: .None }
+                        run_dict_check(mut w, shared, plan, pool, rows, h.col, spec, header_bytes, 0, hlen, head_only, .Some(lent))
+                    })
+                } else { .None }
+            }
+            if !has_head && raw.len() > 0 { w.raw = move raw }
+            pool.pages[0].unpin(move buffers)
+            return ran?
+        }
+        pool.pages[0].unpin(move buffers)
+    }
+    // Not pinned: one read of this dictionary page alone.
+    if h.page.len > room { return .None }
+    let at: objstore.ReadPlan = objstore.plan_reads([h.page], 0, MOST_READ)
+    open_file(mut net, path, plan, pool, file)?
+    let raw: Vec<u8> = std.mem.take(mut w.raw)
+    if !read_into(mut raw, net, path, pool, at) {
+        w.raw = move raw
+        fail .Store { error: .Local { path: path.clone() } }
+    }
+    let out: Option<bool> = run_dict_check(mut w, shared, plan, pool, rows, h.col, spec, raw[0..at.total], 0, at.total, false, .None)
+    w.raw = move raw
+    out
+}
+
+/// Runs the existing [[misses_dictionary]] check over a cursor opened on the dictionary page alone.
+priv fn run_dict_check<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, plan: Plan, pool: objstore.Pool, rows: u64, col: u64,
+    spec: parquet.ChunkSpec, bytes: [u8], at: u64, len: u64, head_only: bool, pinned: Option<parquet.Lent>,
+) -> Option<bool> {
+    let .Ok(cur) = try parquet.cursor_open_dictionary(bytes, spec, at, len, head_only) else { return .None }
+    if col < w.unpackers.len() { if std.mem.take(mut w.unpackers[col]) is .Some(by) { parquet.cursor_unpack_with(mut cur, move by) } }
+    let room: Vec<parquet.Room> = [parquet.Room.new()]
+    defer room[0].close(pool.pages)
+    let src: parquet.Source = parquet.Source { bytes: bytes, verify: always(plan), kept: pool.pages, pinned: pinned }.counted(room, w.sink.odd_texts(shared))
+    let missed: bool = misses_dictionary(mut cur, src, plan.spec, col, rows)
+    let loaded: bool = parquet.cursor_has_dictionary(cur)
+    if missed {
+        w.stats.cursors.add(cur.stats)
+    } else if loaded {
+        if parquet.cursor_take_pre_dict(mut cur, true) is .Some(pd) {
+            if w.pre_dicts.len() <= col {
+                w.pre_dicts.reserve(col + 1 - w.pre_dicts.len())
+                while w.pre_dicts.len() <= col { w.pre_dicts.push(.None) }
+            }
+            w.pre_dicts[col] = .Some(move pd)
+        }
+    }
+    if col < MOST_UNPACKERS && col < w.unpackers.len() {
+        let left: u64 = KEPT_PAGES
+        w.unpackers[col] = .Some(parquet.cursor_unpacker(mut cur, mut left))
+    }
+    // If the check did not prune and the dictionary failed to load (e.g. bad checksum or corrupt body),
+    // abort pre-checking so the normal read path reports the exact error.
+    if !missed && !loaded { return .None }
+    .Some(missed)
+}
+
+/// Whether dictionary pre-checking has already tried column `col` several times with too low a prune rate.
+/// Without the page cache, skip once fewer than half of tried row groups were ruled out; with the cache,
+/// skip once none were ruled out.
+priv fn dict_skip(net: Local, col: u64, paged: u64) -> bool {
+    if col >= net.dict_tried.len() || net.dict_tried[col] < 4 { return false }
+    if paged == 0 { net.dict_pruned[col] * 2 < net.dict_tried[col] } else { net.dict_pruned[col] == 0 }
+}
+
+/// Priority tier for multi-hint pre-checking: columns that have pruned come first, untried next,
+/// columns with misses and no prunes last. Within a tier, cheapest dictionary (`page.len`) goes first.
+priv fn dict_tier(net: Local, col: u64) -> u64 {
+    if col < net.dict_pruned.len() && net.dict_pruned[col] > 0 { 0 }
+    else if col >= net.dict_tried.len() || net.dict_tried[col] == 0 { 1 }
+    else { 2 }
+}
+
+priv fn dict_note(mut net: Local, col: u64, pruned: bool) {
+    while net.dict_tried.len() <= col {
+        net.dict_tried.push(0)
+        net.dict_pruned.push(0)
+    }
+    net.dict_tried[col] += 1
+    if pruned { net.dict_pruned[col] += 1 }
+}
+
+/// Checks a local unit's footer-proven dictionary hints before reading any data pages, neighbouring
+/// chunks, or mapping the file. Checks the cheapest dictionary first and stops at the first that
+/// rules the row group out.
+priv fn pruned_by_dictionary<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, mut u: Unit, paged: u64,
+) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if u.hints.len() == 0 { return false }
+    if net.dict_scan != net.scan {
+        net.dict_tried.clear()
+        net.dict_pruned.clear()
+        net.dict_scan = net.scan
+    }
+    let room: u64 = std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1))
+    // Fast path for a single hint: avoid allocating a sorting index vector.
+    if u.hints.len() == 1 {
+        let h: DictHint = u.hints[0].clone()
+        if h.page.len == 0 || h.col >= u.columns.len() || dict_skip(net, h.col, paged) { return false }
+        let col: view UnitColumn = u.columns[h.col]
+        if col.missing || !col.used || !col.filter || col.spec.leveled || !is_filtered(plan.spec, h.col) { return false }
+        if h.page.off < col.start || h.page.off - col.start > col.len || h.page.len > col.len - (h.page.off - col.start) { return false }
+        let spec: parquet.ChunkSpec = col.spec
+        spec.file = if plan.opt.verify { 0 } else { paged }
+        spec.home = h.page.off
+        let .Some(ruled_out) = check_local_dictionary(mut w, shared, mut net, path, plan, pool, u.file, u.rows, h, spec, paged, room)? else { return false }
+        dict_note(mut net, h.col, ruled_out)
+        if !ruled_out { return false }
+        w.stats.dicts += 1
+        w.stats.dict_pruned += 1
+        clear_rows(mut u.live, 0, u.rows)
+        return true
+    }
+    let order: Vec<u64> = []
+    for i in 0..u.hints.len() {
+        let h: view DictHint = u.hints[i]
+        if h.page.len == 0 || h.col >= u.columns.len() || dict_skip(net, h.col, paged) { continue }
+        let col: view UnitColumn = u.columns[h.col]
+        if col.missing || !col.used || !col.filter || col.spec.leveled || !is_filtered(plan.spec, h.col) { continue }
+        if h.page.off < col.start || h.page.off - col.start > col.len || h.page.len > col.len - (h.page.off - col.start) { continue }
+        order.push(i)
+    }
+    if order.len() == 0 { return false }
+    if order.len() > 1 {
+        order.sort_by { (a: u64, b: u64) -> Ordering =>
+            let by_tier: Ordering = dict_tier(net, u.hints[a].col).cmp(dict_tier(net, u.hints[b].col))
+            if by_tier != .Equal { return by_tier }
+            let by: Ordering = u.hints[a].page.len.cmp(u.hints[b].page.len)
+            if by != .Equal { by } else { u.hints[a].col.cmp(u.hints[b].col) }
+        }
+    }
+    let checked: u64 = 0
+    for idx in order {
+        let h: DictHint = u.hints[idx].clone()
+        let spec: parquet.ChunkSpec = u.columns[h.col].spec
+        spec.file = if plan.opt.verify { 0 } else { paged }
+        spec.home = h.page.off
+        let .Some(ruled_out) = check_local_dictionary(mut w, shared, mut net, path, plan, pool, u.file, u.rows, h, spec, paged, room)? else { return false }
+        dict_note(mut net, h.col, ruled_out)
+        checked += 1
+        if ruled_out {
+            w.stats.dicts += checked
+            w.stats.dict_pruned += 1
+            clear_rows(mut u.live, 0, u.rows)
+            return true
+        }
+    }
+    false
+}
+
 /// Runs the body of one local Parquet unit, returning `.Some(r)` if it stopped early with remaining rows at `r.left_at`.
 priv fn run_local_body<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, move u: Unit,
 ) -> Option<Unit> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Unit = move u
+    defer w.pre_dicts.clear()
     w.stats.early += 1
     let paged: u64 = local_paged(mut net, pool, plan.files[r.file].url, plan.files[r.file].frozen)
+    if pruned_by_dictionary(mut w, shared, mut net, path, plan, pool, mut r, paged)? { return .None }
     if paged != 0 { local_recall_pages(mut net, mut r, plan.files[r.file].url, pool) }
     let chunks: Vec<objstore.Range> = []
     for c in 0..r.columns.len() { let _ = want_column(r, c, mut chunks) }
