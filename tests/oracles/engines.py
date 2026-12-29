@@ -24,22 +24,24 @@ class Broken(Exception):
 
 
 INTERNAL_LEAK = re.compile(r'\x00|\\0(?:function|past|at|external)\b|\\u0000')
+# In rows a zero byte may be the table's own (id_keys.py makes such keys), so there only the names that the engine makes count.
+INTERNAL_NAME = re.compile(r'\x00(?:function|past|at|external|made\w*|changed_rows|name|file|given|place|which|rows|into|show|with|out|over|item|variable|#\d+)(?![a-z_])')
 
 
-def _internal_leak(value):
+def _internal_leak(value, leak=INTERNAL_LEAK):
     """A short snippet if an internal NUL-prefixed token leaked into `value`, else None. Skips bytes (BLOBs)."""
     if isinstance(value, str):
-        if m := INTERNAL_LEAK.search(value):
+        if m := leak.search(value):
             return value[max(0, m.start() - 20):m.end() + 40]
         return None
     if isinstance(value, (list, tuple)):
         for item in value:
-            if hit := _internal_leak(item): return hit
+            if hit := _internal_leak(item, leak): return hit
         return None
     if isinstance(value, dict):
         for k, v in value.items():
-            if hit := _internal_leak(k): return hit
-            if hit := _internal_leak(v): return hit
+            if hit := _internal_leak(k, leak): return hit
+            if hit := _internal_leak(v, leak): return hit
     return None
 
 
@@ -94,7 +96,7 @@ class Session:
             rows = result.fetchall()
             if hit := _internal_leak(result.columns): raise Broken(f'internal token leak in column name [{self.name}]: {hit!r}\n{sql}')
             if hit := _internal_leak(result.types): raise Broken(f'internal token leak in type [{self.name}]: {hit!r}\n{sql}')
-            if hit := _internal_leak(rows): raise Broken(f'internal token leak in output [{self.name}]: {hit!r}\n{sql}')
+            if hit := _internal_leak(rows, INTERNAL_NAME): raise Broken(f'internal token leak in output [{self.name}]: {hit!r}\n{sql}')
             return rows
         except errors.Error as e:
             state = e.sqlstate or ''
