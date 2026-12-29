@@ -168,7 +168,7 @@ psql -h 127.0.0.1 -U me iceblood -c "SELECT count(*) FROM shop.orders"
 psql -h 127.0.0.1 -U me iceblood -c "\copy shop.orders FROM 'orders.csv' WITH (FORMAT csv, HEADER)"
 ```
 
-The port is closed by default. Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy on psycopg 2. See [PostgreSQL clients](docs/postgresql.md) for types, settings, and differences from PostgreSQL.
+The port is closed by default. Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy on psycopg 2, psycopg 3 and asyncpg. See [PostgreSQL clients](docs/postgresql.md) for types, settings, and differences from PostgreSQL.
 
 ## Authentication and access control
 
