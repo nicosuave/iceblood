@@ -1,0 +1,1118 @@
+/// Apache Arrow Flight and Flight SQL: gRPC over HTTP/2, at an address of its own.
+///
+/// A connection has one worker while there is something to do. Calls start one after another, in the order in which they came, and the
+/// answers of all of them go out side by side, as the client makes room for each. Statements run on engines, which already send Arrow
+/// batches, so only the framing changes on the way through.
+///
+/// Who calls is settled as soon as the headers of a call have come, before anything after them is looked at. Until a connection has made one
+/// call that is let in, it can't have more than 64 KB on its way, and only [[FLIGHT_MOST_SIGNING]] connections may be at that stage.
+namespace server
+
+priv const FLIGHT_SVC: str = "/arrow.flight.protocol.FlightService/"
+/// The bodies of all calls that a connection is sending. One may have [[MAX_BODY]].
+priv const FLIGHT_MOST_BODIES: u64 = 33_554_432
+/// The most of an answer that is gathered here, for what isn't sent on as it comes.
+priv const FLIGHT_MOST_GATHERED: u64 = 67_108_864
+/// The answer of a change goes into the ticket for it, if it isn't larger.
+priv const FLIGHT_MOST_IN_TICKET: u64 = 8_388_608
+/// Sent for one call before the others have their turn.
+priv const FLIGHT_ROUND: u64 = 1_048_576
+/// Frames that bring nothing are counted anew so often.
+priv const FLIGHT_CALM_NS: u64 = 10_000_000_000
+/// What is still read from a client that was told to go.
+priv const FLIGHT_MOST_IGNORED: u64 = 1_048_576
+/// Clients keep a connection for their next call.
+priv const FLIGHT_IDLE_NS: u64 = 3_600_000_000_000
+
+/// A call that was let in and hasn't started.
+priv struct FlightCall {
+    priv id: u32,
+    priv method: str,
+    priv caller: auth.SecurityContext,
+}
+
+priv struct FlightConn {
+    priv h2: flight.H2Conn,
+    priv calls: Vec<FlightCall>,
+    /// The stream of the call that starts at the moment, or 0.
+    priv serving: u32,
+    /// Whether it counts as one that is signing in.
+    priv signing: bool,
+    /// Whether the client was told to go. What it still sends is ignored, so that it gets to read why.
+    priv leaving: bool,
+    /// How much was ignored since.
+    priv ignored: u64,
+    priv calm_ns: u64,
+}
+
+fn FlightConn.new(now: u64) -> FlightConn { FlightConn { h2: flight.H2Conn.new(MAX_BODY), calls: [], serving: 0, signing: true, leaving: false, ignored: 0, calm_ns: now } }
+
+/// Where the rest of an answer comes from.
+priv struct FlightSource {
+    priv link: Conn,
+    priv frames: Frames,
+    priv id: str,
+    priv at: Seat,
+    priv flows: bool,
+}
+
+/// An answer on its way.
+priv struct FlightOut {
+    priv id: u32,
+    /// Messages in their frames, or the start of one, and how much of that is gone.
+    priv ready: std.bytes.Bytes,
+    priv gone: u64,
+    /// An Arrow stream that is still to be put into messages from `at` on, of which `body` belongs to the message in `ready`.
+    priv ipc: std.bytes.Bytes,
+    priv at: u64,
+    priv body: u64,
+    priv source: Option<FlightSource>,
+    /// How long the client has let it wait.
+    priv waited_ns: u64,
+}
+
+/// What became of an answer in its turn.
+@derive(Copy, Eq)
+priv enum FlightStep {
+    Moved
+    /// The client has to make room.
+    Client
+    /// The engine has to go on.
+    Engine
+    Over
+}
+
+priv fn close_source(move x: Option<FlightSource>) needs { std.sys.Net } {
+    if move x is .Some(y) {
+        let FlightSource { link, .. } = move y
+        link.close()
+    }
+}
+
+/// Gives back what a connection holds.
+priv fn flight_disconnect(s: Site, mut c: Conn) {
+    if c.flight.len() > 0 && c.flight[0].signing { s.flight_state.with(|mut fs: FlightState| { fs.leave() }) }
+    c.flight.clear()
+}
+
+/// How long a Flight connection may wait for its next bytes, and for what.
+fn Conn.flight_stage(c: Conn) -> Stage {
+    if c.turn is .Waits { .. } { .Turn } else if c.sock is .Shaking(_) || !c.known || c.flight[0].leaving { .Handshake } else if c.rx.len() > 0 || c.flight[0].h2.streams.len() > 0 { .Body } else { .Idle }
+}
+
+/// Handles what has come on a connection, until nothing is left to do. Returns false once it must close.
+priv fn attend_flight(mut c: Conn, mut d: Desk, s: Site) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
+    let outs = Vec.new_linear<FlightOut>()
+    let keep: bool = flight_loop(mut c, mut d, s, mut outs) catch { Lost {} => false }
+    outs.drain_with(|move x: FlightOut| { flight_drop(mut d, s, move x, .Client) })
+    give_room(s, mut c)
+    keep && flight_take_room(mut c, s)
+}
+
+/// Accounts for the bodies that wait here. Returns false if there is no room for them.
+priv fn flight_take_room(mut c: Conn, s: Site) -> bool {
+    let held: u64 = c.flight[0].h2.held()
+    held <= FLIGHT_MOST_BODIES && pg_take_room(mut c, s, held)
+}
+
+priv fn flight_loop(mut c: Conn, mut d: Desk, s: Site, mut outs: Vec<FlightOut>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Lost }
+{
+    let now: u64 = std.sys.Clock.now()
+    if now > c.flight[0].calm_ns + FLIGHT_CALM_NS {
+        c.flight[0].h2.calm_down()
+        c.flight[0].calm_ns = now
+    }
+    c.pace = new_pace(PATIENCE_NS)
+    loop {
+        let fresh: bool = c.receive()?
+        // Nothing can be sent yet.
+        if c.sock is .Shaking(_) { return true }
+        flight_read(mut c, mut d, s)?
+        if c.flight[0].leaving {
+            if c.flight[0].ignored > FLIGHT_MOST_IGNORED { return false }
+            if !fresh { return true }
+            continue
+        }
+        let i: u64 = 0
+        while i < outs.len_linear() { if c.flight[0].h2.is_gone(outs[i].id) { flight_drop_at(mut d, s, mut outs, i, .Client) } else { i += 1 } }
+        c.flight[0].h2.forget_gone()
+        flight_cancels(mut c, mut d, s)?
+        if outs.len_linear() == 0 {
+            let had: u64 = c.rx.len()
+            if flight_waits(mut c, s)? {
+                // Something may have come since it was looked at.
+                if c.rx.len() == had { return true }
+                continue
+            }
+        }
+        // While others wait for a turn, the next call would wait in this worker. So what can be sent goes out first.
+        let first: bool = outs.len_linear() > 0 && s.has_line()
+        if !first && flight_go(mut c, mut d, s, mut outs)? { continue }
+        let (moved, waits): (bool, bool) = (false, false)
+        i = 0
+        while i < outs.len_linear() {
+            let step: FlightStep = flight_step(mut c, mut d, s, mut outs[i])
+            flight_flush(mut c, mut d)?
+            match step {
+                .Over => {
+                    moved = true
+                    flight_drop_at(mut d, s, mut outs, i, .Whole)
+                    continue
+                }
+                .Moved => { moved = true; outs[i].waited_ns = 0 }
+                .Engine => waits = true,
+                .Client => {}
+            }
+            i += 1
+        }
+        if moved || fresh { continue }
+        // Its client may read the rest only once it has the next answer.
+        if first && !waits && flight_go(mut c, mut d, s, mut outs)? { continue }
+        if outs.len_linear() == 0 { return true }
+        flight_wait(mut c, mut d, s, mut outs, waits)?
+    }
+}
+
+/// Starts the next call. Returns false if there is none.
+priv fn flight_go(mut c: Conn, mut d: Desk, s: Site, mut outs: Vec<FlightOut>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Lost }
+{
+    let .Some((call, body)) = flight_next(mut c) else { return false }
+    c.flight[0].serving = call.id
+    // What comes next has its own time.
+    c.due_ns = 0
+    if flight_start(mut c, mut d, s, call, body) is .Some(x) { outs.push_linear(move x) }
+    settle_turn(mut c, s)
+    c.flight[0].serving = 0
+    flight_flush(mut c, mut d)?
+    true
+}
+
+/// Waits until a client or an engine has something to say.
+priv fn flight_wait(mut c: Conn, mut d: Desk, s: Site, mut outs: Vec<FlightOut>, engines: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost } {
+    let from: u64 = std.sys.Clock.now()
+    let longest: u64 = 0
+    for i in 0..outs.len_linear() { longest = std.num.max(longest, outs[i].waited_ns) }
+    // One that waits for nothing but its client is one of a crowd: see [[Crowd]].
+    let ticket: Option<u64> = if engines { .None } else if c.client.crowd is .Some(x) { .Some(x.with_mutex(|mut w: Crowd| -> u64 { w.join(c.client.address, std.u64.saturating_sub(from, longest)) })) } else { .None }
+    if !c.watch(mut d.poller, 0, c.hearing()) { fail Lost {} }
+    let heard: Vec<bool> = []
+    for i in 0..outs.len_linear() {
+        // Only what has nothing left to send waits for its engine.
+        heard.push(if outs[i].ready.len() == 0 && outs[i].source is .Some(x) { x.link.watch(mut d.poller, i + 1, x.link.hearing()) } else { false })
+    }
+    let end: Result<(), Lost> = try pause(mut d.poller, from + LOOK_NS)
+    c.unwatch(mut d.poller)
+    for i in 0..outs.len_linear() { if heard[i] && outs[i].source is .Some(x) { x.link.unwatch(mut d.poller) } }
+    let now: u64 = std.sys.Clock.now()
+    let surplus: bool = if ticket is .Some(t) && c.client.crowd is .Some(x) {
+        x.with_mutex(|mut w: Crowd| -> bool {
+            let over: bool = w.surplus(t, w.most, now)
+            w.leave(t)
+            over
+        })
+    } else { false }
+    end?
+    if surplus { fail Lost {} }
+    let i: u64 = 0
+    while i < outs.len_linear() {
+        if outs[i].ready.len() > 0 { outs[i].waited_ns += now - from }
+        if outs[i].waited_ns < PATIENCE_NS {
+            i += 1
+            continue
+        }
+        c.flight[0].h2.reset_stream(outs[i].id, flight.H2_CANCEL)
+        flight_drop_at(mut d, s, mut outs, i, .Client)
+    }
+}
+
+/// Looks at what has come, lets calls in, and sends what HTTP/2 itself has to answer.
+priv fn flight_read(mut c: Conn, mut d: Desk, s: Site) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    while !c.flight[0].leaving {
+        let got: Result<Option<u32>, flight.H2Error> = try c.flight[0].h2.feed(mut c.rx)
+        match got {
+            .Ok(.Some(id)) => flight_let_in(mut c, s, id),
+            .Ok(.None) => {
+                if flight_take_room(mut c, s) { break }
+                c.flight[0].h2.say_goodbye(flight.H2_ENHANCE_YOUR_CALM)
+                c.flight[0].leaving = true
+            }
+            .Err(e) => {
+                c.flight[0].h2.say_goodbye(e.code)
+                c.flight[0].leaving = true
+            }
+        }
+    }
+    if c.flight[0].leaving {
+        c.flight[0].ignored += c.rx.len()
+        c.rx = std.bytes.Bytes.new()
+    }
+    flight_flush(mut c, mut d)?
+}
+
+priv fn flight_flush(mut c: Conn, mut d: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    if c.flight[0].h2.tx.len() == 0 { return }
+    let out: std.bytes.Bytes = std.mem.replace(mut c.flight[0].h2.tx, std.bytes.Bytes.new())
+    c.send(mut d.poller, out, "")?
+    // Its memory serves again, unless it was for a lot.
+    if out.cap() <= 2 * FLIGHT_ROUND {
+        out.clear()
+        c.flight[0].h2.tx = move out
+    }
+}
+
+/// Keeps an ear on the client while the call that starts waits for something else. Returns whether it still wants the answer. It may cancel
+/// others meanwhile.
+priv fn flight_listen(mut c: Conn, mut d: Desk, s: Site) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let heard: Result<(), Lost> = try {
+        while c.receive()? && !c.flight[0].leaving { flight_read(mut c, mut d, s)? }
+        flight_read(mut c, mut d, s)?
+        flight_cancels(mut c, mut d, s)?
+    }
+    heard is .Ok(_) && !c.flight[0].leaving && !c.flight[0].h2.is_gone(c.flight[0].serving)
+}
+
+/// Carries out what cancels queries, ahead of the calls that came before it.
+priv fn flight_cancels(mut c: Conn, mut d: Desk, s: Site) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost } {
+    let i: u64 = 0
+    while i < c.flight[0].calls.len() {
+        let id: u32 = c.flight[0].calls[i].id
+        let act: Option<flight.Action> = if c.flight[0].calls[i].method == "DoAction" && c.flight[0].h2.find_stream(id) is .Some(k) && c.flight[0].h2.streams[k].end_stream {
+            if (try first_message(c.flight[0].h2.streams[k].body.view_of())) is .Ok(m) { (try flight.decode_action(m)).ok() } else { .None }
+        } else { .None }
+        let .Some(a) = act else { i += 1; continue }
+        if !a.kind.starts_with("Cancel") { i += 1; continue }
+        let call: FlightCall = c.flight[0].calls[i].clone()
+        let _ = c.flight[0].calls.try_remove(i)
+        match (try flight_cancel(mut d, s, call, a)) {
+            .Ok(said) => flight_say(mut c, id, said),
+            .Err(f) => flight_refuse(mut c, id, f),
+        }
+        flight_flush(mut c, mut d)?
+    }
+}
+
+/// Whether the call that is next has to wait for its turn, for which its connection has to be put aside. One that is sending other answers
+/// can't be: that one waits in its worker, see [[flight_ask]].
+priv fn flight_waits(mut c: Conn, s: Site) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Lost } {
+    if c.turn is .Waits { .. } {
+        let id: u32 = c.flight[0].serving
+        if c.flight[0].h2.find_stream(id) is .Some(i) && !c.flight[0].h2.streams[i].reset {
+            let owner: str = c.flight[0].calls[0].caller.binding_id.clone()
+            return !may_start(mut c, s, owner)?
+        }
+        // The client has given up on it.
+        drop_turn(s, mut c)
+        settle_turn(mut c, s)
+        c.flight[0].serving = 0
+        return false
+    }
+    if !s.has_line() { return false }
+    let i: u64 = 0
+    while i < c.flight[0].calls.len() && !(c.flight[0].h2.find_stream(c.flight[0].calls[i].id) is .Some(k) && c.flight[0].h2.streams[k].end_stream && !c.flight[0].h2.streams[k].reset) { i += 1 }
+    if i == c.flight[0].calls.len() { return false }
+    let call: FlightCall = c.flight[0].calls[i].clone()
+    let at: u64 = c.flight[0].h2.find_stream(call.id) ?? { return false }
+    // One that can't be read is told so as it starts.
+    let asks: Option<Option<Option<str>>> = try flight_turn_of(s, call, c.flight[0].h2.streams[at].body.view_of())
+    let .Some(.Some(name)) = asks else { return false }
+    // It is first from now on, whatever comes in the meantime.
+    while i > 0 {
+        c.flight[0].calls.swap(i - 1, i)
+        i -= 1
+    }
+    c.flight[0].serving = call.id
+    !may_start(mut c, s, call.caller.binding_id, name)?
+}
+
+/// Whether a call takes a turn, and then the name of its query, if it is one. Calls in a transaction have an engine already.
+priv fn flight_turn_of(s: Site, call: FlightCall, body: [u8]) -> Option<Option<str>> needs { std.sys.Clock } fails { Fault, flight.ProtoError } {
+    let free: Option<Option<str>> = .Some(.None)
+    let first: Vec<u8> = first_message(body)?
+    let cmd: Vec<u8> = match call.method {
+        "ListFlights" => return free,
+        "GetFlightInfo" | "GetSchema" => flight.decode_descriptor(first)?.cmd,
+        "DoPut" => (flight.decode_flight_data(first)?.descriptor ?? { return .None }).cmd,
+        "DoGet" => flight.decode_ticket(first)?.ticket,
+        "DoAction" => {
+            let act: flight.Action = flight.decode_action(first)?
+            if act.kind != "CreatePreparedStatement" { return .None }
+            let inner: Vec<u8> = if flight.unpack_any(act.body) is .Some(a) { a.value } else { act.body.clone() }
+            return if flight.decode_cmd_statement(inner)?.transaction_id.len() == 0 { free } else { .None }
+        }
+        _ => return .None,
+    }
+    let .Some(any) = flight.unpack_any(cmd) else { return free }
+    match flight.command_of(any) {
+        "CommandStatementQuery" | "CommandStatementUpdate" => if flight.decode_cmd_statement(any.value)?.transaction_id.len() == 0 { free } else { .None },
+        "CommandPreparedStatementQuery" if call.method == "DoPut" => .None,
+        "CommandPreparedStatementQuery" | "CommandPreparedStatementUpdate" => if flight_prepared(s, call, flight.decode_cmd_prepared(any.value)?.handle)?.transaction.len() == 0 { free } else { .None },
+        "TicketStatementQuery" => {
+            let q: flight.StatementTicket = flight.decode_statement_ticket(any.value)?
+            if q.transaction.len() > 0 || q.answer.len() > 0 { return .None }
+            let used: bool = !is_id(q.id) || s.queries.with(|mut x: Registry| -> bool { x.find(q.id) is .Some(_) })
+            .Some(.Some(if used { "" } else { q.id }))
+        }
+        "CommandGetTables" | "CommandGetDbSchemas" => free,
+        _ => .None,
+    }
+}
+
+/// Whether the client of a connection is still there, for whoever waits on its behalf.
+fn Conn.is_there(mut c: Conn, mut d: Desk, s: Site) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    if c.flight.len() > 0 { return flight_listen(mut c, mut d, s) }
+    // What it sends meanwhile is its next request, of which there needn't be much.
+    c.rx.len() >= 65_536 || (try c.receive()).is_ok()
+}
+
+// ---- Who calls ----
+
+priv fn cut_at(s: str, mark: str) -> Option<(str, str)> {
+    let i: u64 = (try s.find(mark)).ok()?
+    .Some((s[0..i].clone(), s[i + mark.len()..s.len()].clone()))
+}
+
+/// The token, or the user and password, in the `authorization` of a call. Clients that signed in with [[flight_handshake]] have a token made
+/// of a user and password.
+priv fn flight_credentials(s: Site, head: str, mut r: Request) {
+    let (kind, rest): (str, str) = cut_at(head, " ") ?? (head.clone(), "")
+    let value: str = rest.trim()
+    let coded: str = if lower(kind) == "basic" { value.clone() } else if value.starts_with("basic.") && lower(kind) == "bearer" && !std.crypto.ct_eq(std.bytes.of_str(value), std.bytes.of_str(s.cfg.token)) { value[6..value.len()].clone() } else {
+        if lower(kind) == "bearer" { r.token = value.clone() }
+        return
+    }
+    // The driver for ADBC leaves the padding out.
+    while coded.len() % 4 != 0 { coded.push("=") }
+    let raw = std.buf.new<u8>()
+    let _ = std.enc.base64_decode(std.bytes.of_str(coded), std.enc.Base64.Standard, mut raw) catch { std.Malformed { .. } => return }
+    let both: str = std.bytes.to_str(Vec { items: raw }) catch { std.Malformed { .. } => return }
+    let .Some((user, pass)) = cut_at(both, ":") else { return }
+    // Drivers that only know passwords send the server's token as one, as those for PostgreSQL do.
+    if s.cfg.token.len() > 0 && std.crypto.ct_eq(std.bytes.of_str(pass), std.bytes.of_str(s.cfg.token)) {
+        r.token = pass
+        return
+    }
+    r.basic = true
+    r.basic_user = user
+    r.basic_pass = pass
+}
+
+/// Finds out who makes a call, and whether they may. A connection on which nobody was let in yet gets no second try.
+priv fn flight_let_in(mut c: Conn, s: Site, id: u32) needs { std.sys.Clock } {
+    let .Some(i) = c.flight[0].h2.find_stream(id) else { return }
+    let head: Vec<flight.Header> = c.flight[0].h2.streams[i].headers.clone()
+    let path: str = flight.header_of(head, ":path")
+    let asked: Result<auth.SecurityContext, Fault> = try {
+        if flight.header_of(head, ":method") != "POST" || !flight.header_of(head, "content-type").starts_with("application/grpc") { fail fault(400, "08P01", "only gRPC calls are answered here") }
+        // Nobody but a web page has one, and those don't speak gRPC.
+        if flight.header_of(head, "origin").len() > 0 { fail fault(403, "28000", "web pages can't call this") }
+        let r: Request = flight_request(.Post, [], [], .None, "")
+        flight_credentials(s, flight.header_of(head, "authorization"), mut r)
+        if !s.auth_state.config.has_auth() && !is_local(flight.header_of(head, ":authority")) { fail fault(403, "28000", STRAY) }
+        let who: auth.SecurityContext = s.authenticate(r, peer_text(c.client.address)) catch { no => fail fault(no.status, if no.status == 429 { "53300" } else { "28000" }, no.why) }
+        if who.grant.mcp_only { fail fault(401, "28000", "only /mcp takes tokens of the provider of --oauth-issuer") }
+        if who.is_authenticated() && !who.can_read() { fail fault(403, "42501", "this takes the scope ${auth.SCOPE_EXECUTE}") }
+        who
+    }
+    match asked {
+        .Err(f) => {
+            flight_refuse(mut c, id, f)
+            if c.known { return }
+            c.flight[0].h2.say_goodbye(flight.H2_NO_ERROR)
+            c.flight[0].leaving = true
+        }
+        .Ok(who) => {
+            if !c.known {
+                c.known = true
+                c.flight[0].h2.widen()
+            }
+            if c.flight[0].signing {
+                c.flight[0].signing = false
+                s.flight_state.with(|mut fs: FlightState| { fs.leave() })
+            }
+            if !path.starts_with(FLIGHT_SVC) { return flight_refuse(mut c, id, fault(501, "0A000", "there is no service $path here")) }
+            let method: str = path[FLIGHT_SVC.len()..path.len()].clone()
+            match method {
+                "Handshake" => {
+                    // The client may wait for the answer before it ends its side. The call itself ends after that: pyarrow fails otherwise.
+                    flight_handshake(mut c, id, flight.header_of(head, "authorization"))
+                    c.flight[0].calls.push(FlightCall { id: id, method: method, caller: who })
+                }
+                "ListFlights" | "GetFlightInfo" | "GetSchema" | "DoGet" | "DoPut" | "DoAction" | "ListActions" => {
+                    c.flight[0].h2.widen_stream(id)
+                    c.flight[0].calls.push(FlightCall { id: id, method: method, caller: who })
+                }
+                _ => flight_refuse(mut c, id, fault(501, "0A000", "$method isn't supported")),
+            }
+        }
+    }
+}
+
+/// Answers a client that signs in once and wants a token for its calls. It gets back what it sent, as nothing is kept here.
+priv fn flight_handshake(mut c: Conn, id: u32, head: str) {
+    let (kind, rest): (str, str) = cut_at(head, " ") ?? ("", "")
+    let extra: Vec<flight.Header> = if rest.len() == 0 { [] } else { [flight.Header { name: "authorization", value: if lower(kind) == "basic" { "Bearer basic.${rest.trim()}" } else { head.clone() } }] }
+    c.flight[0].h2.write_headers(id, flight.grpc_response_headers(extra), false)
+}
+
+// ---- What is said ----
+
+/// Ends a call. The client needn't send the rest of its body.
+priv fn flight_end(mut c: Conn, id: u32, trailers: [u8]) {
+    let .Some(i) = c.flight[0].h2.find_stream(id) else { return }
+    if c.flight[0].h2.streams[i].reset { return }
+    let halfway: bool = !c.flight[0].h2.streams[i].end_stream
+    c.flight[0].h2.write_headers(id, trailers, true)
+    if halfway { c.flight[0].h2.reset_stream(id, flight.H2_NO_ERROR) } else { c.flight[0].h2.remove_stream(id) }
+}
+
+/// Fails a call of which nothing was answered yet.
+priv fn flight_refuse(mut c: Conn, id: u32, f: Fault) { flight_end(mut c, id, flight.grpc_trailers_only(flight.grpc_status_of(f.status, f.sqlstate), f.message)) }
+
+/// Answers a call with messages that are small enough for any client's window, unless it made that smaller. Then the call fails.
+priv fn flight_say(mut c: Conn, id: u32, said: Vec<Vec<u8>>) {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    for m in said { flight.grpc_frame(mut all, m) }
+    if c.flight[0].h2.send_allowance(id) < all.len() { return flight_refuse(mut c, id, fault(503, "53300", "the client leaves no room for the answer")) }
+    c.flight[0].h2.write_headers(id, flight.grpc_ok_headers(), false)
+    let _ = c.flight[0].h2.write_data(id, all, all.len())
+    flight_end(mut c, id, flight.grpc_trailers(flight.GRPC_OK))
+}
+
+/// An answer that is all here: messages, or an Arrow stream.
+priv fn flight_out(id: u32, said: Vec<Vec<u8>>, move ipc: std.bytes.Bytes) -> FlightOut {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    for m in said { flight.grpc_frame(mut all, m) }
+    FlightOut { id: id, ready: move all, gone: 0, ipc: move ipc, at: 0, body: 0, source: .None, waited_ns: 0 }
+}
+
+/// The first message in the body of a call, which has at least one.
+priv fn first_message(body: [u8]) -> Vec<u8> fails { Fault } {
+    let pos: u64 = 0
+    let got: Option<Vec<u8>> = flight.grpc_next_message(body, mut pos) catch { _ => fail fault(400, "08P01", "the call isn't framed as gRPC has it") }
+    got ?? []
+}
+
+/// Takes the next call that is all there.
+priv fn flight_next(mut c: Conn) -> Option<(FlightCall, std.bytes.Bytes)> {
+    let i: u64 = 0
+    while i < c.flight[0].calls.len() {
+        let call: FlightCall = c.flight[0].calls[i].clone()
+        let k: u64 = c.flight[0].h2.find_stream(call.id) ?? c.flight[0].h2.streams.len()
+        if k < c.flight[0].h2.streams.len() && !c.flight[0].h2.streams[k].reset && !c.flight[0].h2.streams[k].end_stream {
+            i += 1
+            continue
+        }
+        let _ = c.flight[0].calls.try_remove(i)
+        // The client may have given up on it.
+        if k == c.flight[0].h2.streams.len() || c.flight[0].h2.streams[k].reset { continue }
+        return .Some((call, std.mem.replace(mut c.flight[0].h2.streams[k].body, std.bytes.Bytes.new())))
+    }
+    .None
+}
+
+// ---- Calls ----
+
+/// Carries out a call as far as its answer begins, which is returned if it isn't all sent.
+priv fn flight_start(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, body: [u8]) -> Option<FlightOut>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
+    if call.method == "Handshake" {
+        flight_end(mut c, call.id, flight.grpc_trailers(flight.GRPC_OK))
+        return .None
+    }
+    let none: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: Result<FlightOut, Fault> = try {
+        if !s.fronts() { fail fault(501, "0A000", "Arrow Flight needs engine processes") }
+        match call.method {
+            "ListFlights" => {
+                let want: flight.Criteria = flight.decode_criteria(first_message(body)?) catch { _ => fail bad_message("Criteria") }
+                flight_out(call.id, flight_list(mut c, mut d, s, call, std.text.from_utf8_lossy(want.expression))?, move none)
+            }
+            "GetFlightInfo" | "GetSchema" => {
+                let desc: flight.Descriptor = flight.decode_descriptor(first_message(body)?) catch { _ => fail bad_message("FlightDescriptor") }
+                let only_schema: bool = call.method == "GetSchema"
+                let info: flight.Info = flight_info(mut c, mut d, s, call, desc, !only_schema)?
+                flight_out(call.id, [if only_schema { flight.encode_schema_result(info.schema).into_vec() } else { flight.encode_flight_info(info).into_vec() }], move none)
+            }
+            "DoGet" => {
+                let t: flight.Ticket = flight.decode_ticket(first_message(body)?) catch { _ => fail bad_message("Ticket") }
+                flight_get(mut c, mut d, s, call, t.ticket)?
+            }
+            "DoPut" => flight_out(call.id, [flight.encode_put_result(flight_put(mut c, mut d, s, call, body)?).into_vec()], move none),
+            "DoAction" => {
+                let act: flight.Action = flight.decode_action(first_message(body)?) catch { _ => fail bad_message("Action") }
+                flight_out(call.id, flight_act(mut c, mut d, s, call, act)?, move none)
+            }
+            _ => flight_out(call.id, [flight.encode_action_type(k, what).into_vec() for (k, what) in FLIGHT_ACTIONS], move none),
+        }
+    }
+    match move got {
+        .Ok(x) => {
+            c.flight[0].h2.write_headers(call.id, flight.grpc_ok_headers(), false)
+            .Some(move x)
+        }
+        .Err(f) => {
+            flight_refuse(mut c, call.id, f)
+            .None
+        }
+    }
+}
+
+priv fn bad_message(what: str) -> Fault { fault(400, "08P01", "the $what can't be read") }
+
+priv fn encoding(e: arrow.Error) -> Fault { fault(500, "XX000", "the answer can't be written as Arrow: $e") }
+
+priv const FLIGHT_ACTIONS: [(str, str); 6] = [
+    ("CreatePreparedStatement", "Prepares a statement."),
+    ("ClosePreparedStatement", "Forgets a prepared statement."),
+    ("BeginTransaction", "Begins a transaction."),
+    ("EndTransaction", "Commits a transaction or rolls it back."),
+    ("CancelFlightInfo", "Cancels a query."),
+    ("CancelQuery", "Cancels a query. Newer clients use CancelFlightInfo."),
+]
+
+/// A request to an engine on behalf of a caller.
+priv fn flight_request(method: Method, move path: Vec<str>, move query: Vec<(str, str)>, caller: Option<auth.SecurityContext>, transaction: str) -> Request {
+    Request {
+        method: method, path: path, query: query, token: "", caller: caller.clone(), stray: false, codecs: [], max_streams: 1, query_id: "",
+        transaction: transaction.clone(), body_len: 0, sql_len: .None, expects: false, old: false, close: false, size: 0,
+    }
+}
+
+/// Has an engine work on a request, and returns its answer once that begins. With an `id` it is a query, for which
+/// [[flight_finish]] must follow.
+priv fn flight_ask(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, r: Request, id: str, body: [u8]) -> (Seat, Reply)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let now: u64 = std.sys.Clock.now()
+    c.asked_ns = std.perf.now_ns()
+    c.text = 0
+    if r.transaction.len() == 0 {
+        let who: u64 = party_of(Caller { owner: call.caller.binding_id.clone(), address: c.client.address })
+        if c.turn is .None {
+            // Few wait like this: those that send other answers meanwhile, and calls that take several turns.
+            s.begin_wait()?
+            defer s.end_wait()
+            c.share = stand(s, id, who, now, s.cfg.max_waiting, || -> bool { !c.is_there(mut d, s) })?
+        } else { c.share = turn_for(mut c, s, id, who, s.cfg.max_waiting, |mut _: Conn| -> bool { false })? }
+    }
+    if id.len() > 0 { return run_on_engine(mut c, mut d, s, r, id, body)? }
+    let at: Seat = seat_for(mut c, mut d, s, r, "")?
+    let got: Result<Reply, Fault> = try {
+        let l: Conn = send_ask(mut d, s, at, r, "", body)?
+        if watch_client(mut l, mut c, mut d, s, at, "") {
+            l.close()
+            fail cancelled()
+        }
+        reply(mut d, s, at, move l)?
+    }
+    release_seat(s, r, at, c.share)
+    let p: Reply = got?
+    if p.status != 200 { fail told(mut d, s, at, move p) }
+    (at, move p)
+}
+
+/// The same for a query, whose answer comes as an Arrow stream.
+priv fn flight_run(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, wanted: str, q: flight.StatementTicket) -> FlightSource
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_str(q.sql)
+    body.push_bytes(q.params)
+    let r: Request = flight_request(.Post, ["v1", "query"], [], .Some(call.caller.clone()), q.transaction)
+    if q.params.len() > 0 { r.sql_len = .Some(q.sql.len()) }
+    r.body_len = body.len()
+    // A ticket names its query, so that this can be cancelled. Nobody has to use it only once.
+    let now: u64 = std.sys.Clock.now()
+    let owner: str = call.caller.binding_id.clone()
+    let id: str = c.take_name()
+    if id.len() == 0 {
+        id = if is_id(wanted) && s.queries.with(|mut x: Registry| -> bool { x.find(wanted) is .None }) { wanted.clone() } else { new_id()? }
+        s.queries.with(|mut x: Registry| { x.add(id, now, owner)? })
+    }
+    r.query_id = id.clone()
+    let (at, p) = flight_ask(mut c, mut d, s, call, r, id, body) catch { f => {
+        let end: u64 = std.sys.Clock.now()
+        s.queries.with(|mut x: Registry| { x.end(id, f, end) })
+        fail f
+    } }
+    let ready: u64 = std.sys.Clock.now()
+    let streams: u64 = std.num.max(number_of(p, "Iceblood-Streams"), 1)
+    let Reply { link, body: frames, flows, .. } = move p
+    if !s.queries.with(|mut x: Registry| -> bool { x.open(id, streams, ready) }) {
+        link.close()
+        fail begun(s.cfg, r, body, s.queries.with(|mut x: Registry| -> Fault { x.why(id) }))
+    }
+    FlightSource { link: move link, frames: frames, id: id, at: at, flows: flows }
+}
+
+/// Follows up on a query whose answer has ended like `how`.
+priv fn flight_finish(mut d: Desk, s: Site, move x: FlightSource, how: Passed) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let FlightSource { link, id, at, flows, .. } = move x
+    if how == .Whole { put_link(s, at, move link) } else { link.close() }
+    if flows { end_flow(mut d, s, at, id, how) }
+    if how == .Engine { let _ = hung_up(s, at) }
+    let now: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.finish(id, how == .Whole, now) })
+}
+
+priv fn flight_drop_at(mut d: Desk, s: Site, mut outs: Vec<FlightOut>, i: u64, how: Passed) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    if (try outs.swap_remove(i)) is .Ok(x) { flight_drop(mut d, s, move x, how) }
+}
+
+/// Lets go of an answer.
+priv fn flight_drop(mut d: Desk, s: Site, move x: FlightOut, how: Passed) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let FlightOut { source, .. } = move x
+    if move source is .Some(y) { flight_finish(mut d, s, move y, how) }
+}
+
+/// All that an engine answers.
+priv fn flight_gather(mut c: Conn, mut d: Desk, s: Site, mut link: Conn, mut frames: Frames) -> Result<std.bytes.Bytes, Passed> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let used: u64 = 0
+        while used < link.rx.len() && !frames.done {
+            let (from, to) = frames.next(link.rx.view_of(), mut used)
+            out.push_bytes(link.rx.view_range(from, to))
+        }
+        link.rx.consume(used)
+        if frames.done { return .Ok(move out) }
+        if out.len() > FLIGHT_MOST_GATHERED || !c.is_there(mut d, s) { return .Err(.Client) }
+        let heard: Result<(), Lost> = try { if !link.receive()? { link.wait(mut d.poller, std.sys.Clock.now() + LOOK_NS)? } }
+        if heard is .Err(_) && link.rx.len() == 0 { return .Err(.Engine) }
+    }
+}
+
+/// Asks an engine for something short.
+priv fn flight_fetch(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, r: Request, body: [u8]) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let (at, p) = flight_ask(mut c, mut d, s, call, r, "", body)?
+    let Reply { link, body: frames, .. } = move p
+    let l: Conn = move link
+    let f: Frames = frames
+    match flight_gather(mut c, mut d, s, mut l, mut f) {
+        .Ok(out) => {
+            put_link(s, at, move l)
+            out
+        }
+        .Err(how) => {
+            l.close()
+            fail if how == .Engine { hung_up(s, at) } else { cancelled() }
+        }
+    }
+}
+
+/// Runs a statement, and returns its whole answer.
+priv fn flight_run_whole(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, q: flight.StatementTicket) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let x: FlightSource = flight_run(mut c, mut d, s, call, "", q)?
+    let id: str = x.id.clone()
+    let got: Result<std.bytes.Bytes, Passed> = flight_gather(mut c, mut d, s, mut x.link, mut x.frames)
+    flight_finish(mut d, s, move x, match got { .Ok(_) => .Whole, .Err(how) => how })
+    match move got {
+        .Ok(out) => move out,
+        .Err(how) => {
+            let f: Fault = if how == .Engine { s.queries.with(|mut r: Registry| -> Fault { r.why(id) }) } else { cancelled() }
+            fail begun(s.cfg, flight_request(.Post, ["v1", "query"], [], .None, ""), std.bytes.of_str(q.sql), f)
+        }
+    }
+}
+
+/// Sends the next part of an answer.
+priv fn flight_step(mut c: Conn, mut d: Desk, s: Site, mut x: FlightOut) -> FlightStep needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let left: u64 = FLIGHT_ROUND
+    loop {
+        if x.gone < x.ready.len() {
+            let n: u64 = c.flight[0].h2.write_data(x.id, x.ready.view_range(x.gone, x.ready.len()), left)
+            x.gone += n
+            left -= n
+            if x.gone < x.ready.len() { return if left < FLIGHT_ROUND { .Moved } else { .Client } }
+        }
+        if x.body > 0 {
+            let n: u64 = c.flight[0].h2.write_data(x.id, x.ipc.view_range(x.at, x.at + x.body), left)
+            x.at += n
+            x.body -= n
+            left -= n
+            if x.body > 0 { return if left < FLIGHT_ROUND { .Moved } else { .Client } }
+        }
+        x.ready.clear()
+        x.gone = 0
+        if x.at > 0 && x.at >= x.ipc.len() / 2 {
+            x.ipc.consume(x.at)
+            x.at = 0
+        }
+        // The next message, if all of it is there.
+        let next: Result<Option<arrow.EncapsulatedMessage>, arrow.Error> = try arrow.parse_encapsulated_message(x.ipc.view_of(), x.at, arrow.IpcReadOptions {})
+        if next is .Ok(.Some(m)) {
+            flight.push_flight_data(mut x.ready, x.ipc.view_range(m.fb_start, m.fb_start + m.fb_len), m.body_len)
+            x.at = m.body_start
+            x.body = m.body_len
+            continue
+        }
+        let done: bool = if x.source is .Some(y) { y.frames.done } else { true }
+        if done {
+            flight_end(mut c, x.id, flight.grpc_trailers(flight.GRPC_OK))
+            return .Over
+        }
+        let .Some(from) = std.mem.replace(mut x.source, .None) else { return .Over }
+        let y: FlightSource = move from
+        let heard: Result<bool, Lost> = if s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(y.id) }) { .Err(Lost {}) } else { try y.link.receive() }
+        while heard is .Ok(true) && y.link.rx.len() < GATHER { if !((try y.link.receive()) is .Ok(true)) { break } }
+        let used: u64 = 0
+        while used < y.link.rx.len() && !y.frames.done {
+            let (a, b) = y.frames.next(y.link.rx.view_of(), mut used)
+            x.ipc.push_bytes(y.link.rx.view_range(a, b))
+        }
+        y.link.rx.consume(used)
+        if heard is .Err(_) && !y.frames.done {
+            let id: str = y.id.clone()
+            flight_finish(mut d, s, move y, .Engine)
+            let why: Fault = s.queries.with(|mut q: Registry| -> Fault { q.why(id) })
+            flight_end(mut c, x.id, flight.grpc_trailers(flight.grpc_status_of(why.status, why.sqlstate), why.message))
+            return .Over
+        }
+        close_source(std.mem.replace(mut x.source, .Some(move y)))
+        if used == 0 { return if left < FLIGHT_ROUND { .Moved } else { .Engine } }
+    }
+}
+
+// ---- Statements ----
+
+/// The columns of a statement, as an Arrow schema message.
+priv fn flight_columns(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, q: flight.StatementTicket) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_str(q.sql)
+    body.push_bytes(q.params)
+    let r: Request = flight_request(.Post, ["v1", "schema"], [], .Some(call.caller.clone()), q.transaction)
+    if q.params.len() > 0 { r.sql_len = .Some(q.sql.len()) }
+    r.body_len = body.len()
+    first_part(flight_fetch(mut c, mut d, s, call, r, body)?)
+}
+
+/// The schema at the start of an Arrow stream.
+priv fn first_part(ipc: [u8]) -> Vec<u8> {
+    let got: Result<Option<arrow.EncapsulatedMessage>, arrow.Error> = try arrow.parse_encapsulated_message(ipc, 0, arrow.IpcReadOptions {})
+    if got is .Ok(.Some(m)) { ipc[0..m.next_pos].to_vec() } else { [] }
+}
+
+/// What a client gets to know of a statement, with the ticket for its rows. A statement that changes something is carried out right here if it `may`
+/// be: many clients never fetch the answer of one, and it must not happen again if one fetches it twice.
+priv fn flight_statement(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, desc: flight.Descriptor, move q: flight.StatementTicket, may: bool) -> flight.Info
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let t: flight.StatementTicket = move q
+    if may && engine.may_change(t.sql) {
+        let out: std.bytes.Bytes = flight_run_whole(mut c, mut d, s, call, t)?
+        if out.len() > FLIGHT_MOST_IN_TICKET { fail fault(413, "54000", "the statement has made its change, but its answer of ${out.len()} bytes is too large for Arrow Flight") }
+        let schema: Vec<u8> = first_part(out)
+        return described(schema, desc, flight.encode_statement_ticket(flight.StatementTicket { answer: out.into_vec() }).into_vec())
+    }
+    let schema: Vec<u8> = flight_columns(mut c, mut d, s, call, t)?
+    t.id = new_id()?
+    described(schema, desc, flight.encode_statement_ticket(t).into_vec())
+}
+
+priv fn described(schema: Vec<u8>, desc: flight.Descriptor, ticket: Vec<u8>) -> flight.Info {
+    flight.Info { schema: schema.clone(), descriptor: .Some(desc.clone()), endpoints: [flight.Endpoint { ticket: flight.Ticket { ticket: ticket.clone() } }], total_records: -1, total_bytes: -1 }
+}
+
+/// A prepared statement of the caller.
+priv fn flight_prepared(s: Site, call: FlightCall, handle: [u8]) -> flight.StatementTicket needs { std.sys.Clock } fails { Fault } {
+    let name: str = text_of(handle)?
+    let now: u64 = std.sys.Clock.now()
+    let owner: str = call.caller.binding_id.clone()
+    let k: FlightKept = s.flight_state.with(|mut fs: FlightState| -> Option<FlightKept> { fs.get(name, owner, now) }) ?? fail no_statement()
+    flight.StatementTicket { sql: k.sql, transaction: k.transaction, params: k.params }
+}
+
+priv fn no_statement() -> Fault { fault(404, "26000", "there is no such prepared statement, or nobody has used it for an hour") }
+
+/// What is known of the flight that `desc` asks for: a table, SQL, or one of the commands of Flight SQL.
+priv fn flight_info(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, desc: flight.Descriptor, may: bool) -> flight.Info
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    if desc.kind == flight.DESC_PATH { return flight_statement(mut c, mut d, s, call, desc, flight.StatementTicket { sql: path_to_sql(desc.path)? }, false)? }
+    if desc.kind != flight.DESC_CMD { fail bad_message("FlightDescriptor") }
+    let .Some(any) = flight.unpack_any(desc.cmd) else { return flight_statement(mut c, mut d, s, call, desc, flight.StatementTicket { sql: text_of(desc.cmd)? }, may)? }
+    let schema: arrow.Schema = match flight.command_of(any) {
+        "CommandStatementQuery" => {
+            let cmd: flight.CmdStatementQuery = flight.decode_cmd_statement(any.value) catch { _ => fail bad_message("CommandStatementQuery") }
+            return flight_statement(mut c, mut d, s, call, desc, flight.StatementTicket { sql: cmd.query, transaction: text_of(cmd.transaction_id)? }, may)?
+        }
+        "CommandPreparedStatementQuery" => {
+            let cmd: flight.CmdPreparedQuery = flight.decode_cmd_prepared(any.value) catch { _ => fail bad_message("CommandPreparedStatementQuery") }
+            return flight_statement(mut c, mut d, s, call, desc, flight_prepared(s, call, cmd.handle)?, may)?
+        }
+        "CommandGetSqlInfo" => return described(flight.sql_info_schema_ipc(), desc, desc.cmd),
+        "CommandGetTables" => flight.schema_get_tables((flight.decode_cmd_get_tables(any.value) catch { _ => fail bad_message("CommandGetTables") }).include_schema),
+        other => flight.metadata_schema(other) ?? fail fault(501, "0A000", "$other isn't supported"),
+    }
+    described(flight.schema_ipc_bytes(schema) catch { e => fail encoding(e) }, desc, desc.cmd)
+}
+
+/// Starts to send the rows for a ticket. That is one from here, or plain SQL.
+priv fn flight_get(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, ticket: [u8]) -> FlightOut
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let q: flight.StatementTicket = if flight.unpack_any(ticket) is .Some(any) {
+        if flight.command_of(any) != "TicketStatementQuery" { return flight_out(call.id, [], flight_metadata(mut c, mut d, s, call, any)?) }
+        flight.decode_statement_ticket(any.value) catch { _ => fail bad_message("TicketStatementQuery") }
+    } else { flight.StatementTicket { sql: text_of(ticket)? } }
+    if q.answer.len() > 0 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_bytes(q.answer)
+        return flight_out(call.id, [], move out)
+    }
+    let from: FlightSource = flight_run(mut c, mut d, s, call, q.id, q)?
+    let x: FlightOut = flight_out(call.id, [], std.bytes.Bytes.new())
+    close_source(std.mem.replace(mut x.source, .Some(move from)))
+    x
+}
+
+/// Carries out a change that comes with `DoPut`, or takes the parameters of a prepared statement. Returns what the client is told.
+priv fn flight_put(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, body: [u8]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let parts: Vec<flight.Data> = []
+    let pos: u64 = 0
+    loop {
+        let m: Vec<u8> = (flight.grpc_next_message(body, mut pos) catch { _ => fail bad_message("FlightData") }) ?? { break }
+        parts.push(flight.decode_flight_data(m) catch { _ => fail bad_message("FlightData") })
+    }
+    if parts.len() == 0 { fail bad_message("FlightData") }
+    let desc: flight.Descriptor = parts[0].descriptor.clone() ?? fail bad_message("FlightDescriptor")
+    let any: flight.AnyMsg = flight.unpack_any(desc.cmd) ?? fail fault(501, "0A000", "rows can't be loaded with DoPut: use INSERT, or COPY from files")
+    let params: Vec<u8> = if parts.any(|x: flight.Data| -> bool { x.data_header.len() > 0 }) { flight.flight_data_to_ipc_stream(parts).into_vec() } else { [] }
+    let kind: str = flight.command_of(any)
+    let q: flight.StatementTicket = match kind {
+        "CommandStatementUpdate" => {
+            let cmd: flight.CmdStatementQuery = flight.decode_cmd_statement(any.value) catch { _ => fail bad_message(kind) }
+            flight.StatementTicket { sql: cmd.query, transaction: text_of(cmd.transaction_id)? }
+        }
+        "CommandPreparedStatementQuery" | "CommandPreparedStatementUpdate" => {
+            let cmd: flight.CmdPreparedQuery = flight.decode_cmd_prepared(any.value) catch { _ => fail bad_message(kind) }
+            let old: flight.StatementTicket = flight_prepared(s, call, cmd.handle)?
+            if params.len() > 0 {
+                let _ = values_in(params)?
+                old.params = params
+            }
+            if kind == "CommandPreparedStatementQuery" {
+                let name: str = text_of(cmd.handle)?
+                let now: u64 = std.sys.Clock.now()
+                if !s.flight_state.with(|mut fs: FlightState| -> bool { fs.bind(name, call.caller.binding_id, old.params, now) }) { fail too_many_statements() }
+                return flight.encode_do_put_prepared_result(cmd.handle).into_vec()
+            }
+            old
+        }
+        _ => fail fault(501, "0A000", "$kind isn't supported"),
+    }
+    let out: std.bytes.Bytes = flight_run_whole(mut c, mut d, s, call, q)?
+    flight.encode_do_put_update_result(extract_update_count(out)).into_vec()
+}
+
+priv fn too_many_statements() -> Fault { fault(503, "53300", "too many prepared statements are open") }
+
+/// How many rows a change says it changed, or -1.
+priv fn extract_update_count(ipc: [u8]) -> i64 {
+    let .Ok((sch, batches)) = (try arrow.read_stream(ipc)) else { return -1 }
+    if sch.fields.len() != 1 || sch.fields[0].name != "Count" || batches.len() == 0 || batches[0].num_rows() == 0 { return -1 }
+    match batches[0].column(0) {
+        .Primitive(p) => {
+            if p.null_count() > 0 { return -1 }
+            let raw: [u8] = p.raw_values()
+            if raw.len() >= 8 { return std.bytes.load_i64_le(raw, 0) }
+            if raw.len() >= 4 { return std.bytes.load_i32_le(raw, 0).to_i64() }
+            -1
+        }
+        _ => -1,
+    }
+}
+
+/// Cancels queries by their tickets.
+priv fn flight_cancel(mut d: Desk, s: Site, call: FlightCall, act: flight.Action) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let old: bool = act.kind == "CancelQuery"
+    // Newer clients send the flight as it is, older ones in a wrapper.
+    let inner: Vec<u8> = if old && flight.unpack_any(act.body) is .Some(a) { a.value } else { act.body.clone() }
+    let tickets: Vec<Vec<u8>> = flight.decode_cancel_flight_info_request(inner) catch { _ => fail bad_message(act.kind) }
+    let known: bool = false
+    for t in tickets {
+        let .Some(any) = flight.unpack_any(t) else { continue }
+        let .Ok(q) = (try flight.decode_statement_ticket(any.value)) else { continue }
+        if flight.command_of(any) != "TicketStatementQuery" || !s.queries.with(|mut x: Registry| -> bool { x.find(q.id) is .Some(_) && x.owns(q.id, call.caller.binding_id) }) { continue }
+        front_cancel(mut d, s, q.id)
+        known = true
+    }
+    let status: u64 = if known { flight.CANCEL_CANCELLED } else { flight.CANCEL_NOT_CANCELLABLE }
+    let said: std.bytes.Bytes = if old { flight.encode_cancel_query_result_any(status) } else { flight.encode_cancel_flight_info_result(status) }
+    [flight.encode_action_result(said).into_vec()]
+}
+
+/// Carries out an action, and returns the bodies of its results.
+priv fn flight_act(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, act: flight.Action) -> Vec<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let inner: Vec<u8> = if flight.unpack_any(act.body) is .Some(a) { a.value } else { act.body.clone() }
+    let owner: str = call.caller.binding_id.clone()
+    let now: u64 = std.sys.Clock.now()
+    let said: std.bytes.Bytes = match act.kind {
+        "CreatePreparedStatement" => {
+            let ask: flight.CmdStatementQuery = flight.decode_cmd_statement(inner) catch { _ => fail bad_message(act.kind) }
+            let tx: str = text_of(ask.transaction_id)?
+            let (_, n) = sql.parse_statement(ask.query) catch { sql.SyntaxError { what, .. } => fail fault(400, "42601", what) }
+            // What the columns are can depend on the parameters.
+            let columns: Vec<u8> = if n > 0 { [] } else { flight_columns(mut c, mut d, s, call, flight.StatementTicket { sql: ask.query.clone(), transaction: tx.clone() })? }
+            let params: Vec<u8> = if n == 0 { [] } else { flight.schema_ipc_bytes(arrow.Schema.new([arrow.Field.new("$${i + 1}", .Null, true) for i in 0..n])) catch { e => fail encoding(e) } }
+            let name: str = new_id()?
+            if !s.flight_state.with(|mut fs: FlightState| -> bool { fs.put(FlightKept { handle: name.clone(), owner: owner, sql: ask.query, transaction: tx, touched_ns: now }) }) { fail too_many_statements() }
+            flight.encode_create_prepared_result_any(std.bytes.of_str(name), columns, params)
+        }
+        "ClosePreparedStatement" => {
+            let ask: flight.CmdPreparedQuery = flight.decode_cmd_prepared(inner) catch { _ => fail bad_message(act.kind) }
+            let name: str = text_of(ask.handle)?
+            s.flight_state.with(|mut fs: FlightState| { fs.forget(name, owner) })
+            return []
+        }
+        "BeginTransaction" => {
+            if s.cfg.max_transactions == 0 { fail fault(403, "25006", "transactions require --allow-writes") }
+            let id: str = begin_for(mut c, mut d, s, .Some(call.caller.clone()))?
+            flight.encode_begin_transaction_result_any(std.bytes.of_str(id))
+        }
+        "EndTransaction" => {
+            let ask: flight.ActEndTransaction = flight.decode_act_end_transaction(inner) catch { _ => fail bad_message(act.kind) }
+            let id: str = text_of(ask.transaction_id)?
+            if id.len() == 0 || (ask.action != flight.END_TX_COMMIT && ask.action != flight.END_TX_ROLLBACK) { fail bad_message(act.kind) }
+            if call.caller.is_authenticated() && !call.caller.can_transact() { fail fault(403, "42501", "this takes the scope ${auth.SCOPE_TRANSACTION}") }
+            let commit: bool = ask.action == flight.END_TX_COMMIT
+            let end: End = end_transaction(mut c, mut d, s, id, commit, owner, .Some(call.caller.clone())) catch { Lost {} => fail cancelled(), f => fail f }
+            if refusal_of(end, commit) is .Some(f) { fail f.clone() }
+            return []
+        }
+        "CancelFlightInfo" | "CancelQuery" => return flight_cancel(mut d, s, call, act)?,
+        other => fail fault(501, "0A000", "there is no action $other"),
+    }
+    [flight.encode_action_result(said).into_vec()]
+}
+
+// ---- What tables there are ----
+
+/// The namespaces, or the tables in `parent`, each with the parts of its name.
+priv fn flight_names(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, parent: Vec<str>, tables: bool) -> Vec<Vec<str>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let what: str = if tables { "tables" } else { "namespaces" }
+    let within: Vec<(str, str)> = []
+    if parent.len() > 0 { within.push((if tables { "namespace" } else { "parent" }, std.text.join(parent, "\u{1f}"))) }
+    let r: Request = flight_request(.Get, ["v1", what.clone()], move within, .Some(call.caller.clone()), "")
+    let raw: std.bytes.Bytes = flight_fetch(mut c, mut d, s, call, r, "")?
+    let out: Vec<Vec<str>> = []
+    try {
+        let all: std.json.Cursor = std.json.Cursor.new(raw)
+        let names: std.json.Cursor = all.field(what)?
+        while names.next_elem()? is .Some(p) {
+            let parts: std.json.Cursor = p
+            let name: Vec<str> = []
+            while parts.next_elem()? is .Some(part) { name.push(part.as_str()?) }
+            if name.len() > 0 { out.push(move name) }
+        }
+    } catch { std.json.Bad { .. } => fail fault(500, "XX000", "the engine's list of $what can't be read") }
+    out
+}
+
+/// Every table whose namespace fits `space`, with that.
+priv fn flight_tables(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, space: Option<str>) -> Vec<(str, Vec<str>)>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let spaces: Vec<Vec<str>> = [[]]
+    spaces.append_cloned(flight_names(mut c, mut d, s, call, [], false)?)
+    let out: Vec<(str, Vec<str>)> = []
+    for x in spaces {
+        let dotted: str = std.text.join(x, ".")
+        if fits(dotted, space) { for t in flight_names(mut c, mut d, s, call, x, true)? { out.push((dotted.clone(), t.clone())) } }
+    }
+    out
+}
+
+/// Every table as a flight, or those with `part` in their names.
+priv fn flight_list(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, part: str) -> Vec<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let out: Vec<Vec<u8>> = []
+    for (_, name) in flight_tables(mut c, mut d, s, call, .None)? {
+        if part.len() > 0 && !std.text.join(name, ".").contains(part) { continue }
+        let desc = flight.Descriptor { kind: flight.DESC_PATH, cmd: [], path: name.clone() }
+        // A table that can't be read isn't one for the list.
+        match (try flight_info(mut c, mut d, s, call, desc, false)) {
+            .Ok(info) => out.push(flight.encode_flight_info(info).into_vec()),
+            .Err(f) => if f == cancelled() { fail f },
+        }
+    }
+    out
+}
+
+priv fn path_to_sql(path: [str]) -> str fails { Fault } {
+    if path.len() == 0 { fail bad_message("FlightDescriptor") }
+    "SELECT * FROM ${std.text.join(["\"${p.replace("\"", "\"\"")}\"" for p in path], ".")}"
+}
+
+/// The rows of a Flight SQL command that asks what there is.
+priv fn flight_metadata(mut c: Conn, mut d: Desk, s: Site, call: FlightCall, any: flight.AnyMsg) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let kind: str = flight.command_of(any)
+    let made: Result<std.bytes.Bytes, arrow.Error> = match kind {
+        "CommandGetCatalogs" => try flight.build_catalogs_ipc([""]),
+        "CommandGetTableTypes" => try flight.build_table_types_ipc(["TABLE"]),
+        "CommandGetDbSchemas" => {
+            let cmd: flight.CmdGetDbSchemas = flight.decode_cmd_get_db_schemas(any.value) catch { _ => fail bad_message(kind) }
+            let rows: Vec<(Option<str>, str)> = []
+            if fits("", cmd.catalog) {
+                if fits("", cmd.schema_pattern) && flight_names(mut c, mut d, s, call, [], true)?.len() > 0 { rows.push((.Some(""), "")) }
+                for x in flight_names(mut c, mut d, s, call, [], false)? {
+                    let dotted: str = std.text.join(x, ".")
+                    if fits(dotted, cmd.schema_pattern) { rows.push((.Some(""), dotted)) }
+                }
+            }
+            try flight.build_db_schemas_ipc(rows)
+        }
+        "CommandGetTables" => {
+            let cmd: flight.CmdGetTables = flight.decode_cmd_get_tables(any.value) catch { _ => fail bad_message(kind) }
+            let rows: Vec<flight.TableRow> = []
+            if fits("", cmd.catalog) && (cmd.table_types.len() == 0 || cmd.table_types.any(|t: str| -> bool { lower(t) == "table" })) {
+                for (space, name) in flight_tables(mut c, mut d, s, call, cmd.schema_pattern)? {
+                    let last: str = name[name.len() - 1].clone()
+                    if !fits(last, cmd.table_pattern) { continue }
+                    let columns: Vec<u8> = if cmd.include_schema { flight_columns(mut c, mut d, s, call, flight.StatementTicket { sql: path_to_sql(name)? }) catch { f => if f == cancelled() { fail f } else { [] } } } else { [] }
+                    rows.push(flight.TableRow { catalog: .Some(""), schema: space.clone(), name: last, kind: "TABLE", table_schema: columns })
+                }
+            }
+            try flight.build_tables_ipc(rows, cmd.include_schema)
+        }
+        "CommandGetSqlInfo" => {
+            let cmd: flight.CmdGetSqlInfo = flight.decode_cmd_get_sql_info(any.value) catch { _ => fail bad_message(kind) }
+            let writes: bool = s.cfg.max_transactions > 0
+            .Ok(flight.build_sql_info_ipc(flight.default_sql_info(flight.SqlInfoConfig { version: version.NUMBER.clone(), read_only: !writes, transactions: writes }, cmd.info)))
+        }
+        // There are no keys to tell of.
+        other => {
+            let schema: arrow.Schema = flight.metadata_schema(other) ?? fail fault(501, "0A000", "$other isn't supported")
+            try {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                let _ = arrow.write_schema_message(mut out, schema, arrow.IpcWriteOptions {})?
+                arrow.write_end_of_stream(mut out)
+                move out
+            }
+        }
+    }
+    match move made { .Ok(x) => move x, .Err(e) => fail encoding(e) }
+}
+
+/// Whether a name fits a pattern of `LIKE`, if there is one.
+priv fn fits(name: str, pattern: Option<str>) -> bool { if pattern is .Some(p) { flight.sql_like_match(name, p) } else { true } }

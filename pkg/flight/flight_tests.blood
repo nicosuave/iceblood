@@ -1,0 +1,251 @@
+/// Unit tests for Protobuf, HPACK (incl. RFC 7541 Huffman), HTTP/2, gRPC, Arrow Flight, and Flight SQL codecs.
+namespace flight
+
+test "protobuf roundtrips FlightInfo, FlightData, and Any" {
+    let schema_bytes: Vec<u8> = schema_ipc_bytes(schema_get_table_types()) catch { _ => { assert false; [] } }
+    let ticket: std.bytes.Bytes = encode_ticket_statement_any(std.bytes.of_str("handle-42"))
+    let desc = Descriptor { kind: DESC_CMD, cmd: std.bytes.of_str("SELECT 1"), path: [] }
+    let info = Info {
+        schema: schema_bytes.clone(),
+        descriptor: .Some(desc),
+        endpoints: [Endpoint { ticket: Ticket { ticket: ticket.view_of().to_vec() } }],
+        total_records: -1,
+        total_bytes: -1,
+    }
+    let raw: std.bytes.Bytes = encode_flight_info(info)
+    let tickets: Vec<Vec<u8>> = decode_flight_info_tickets(raw) catch { _ => { assert false; [] } }
+    assert tickets.len() == 1
+    let .Some(any) = unpack_any(tickets[0]) else { assert false; return }
+    assert any.type_url == URL_TICKET_STATEMENT_QUERY
+    let handle: Vec<u8> = decode_ticket_statement(any.value) catch { _ => { assert false; [] } }
+    assert std.bytes.eq(handle, std.bytes.of_str("handle-42"))
+
+    let framed: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_flight_data(mut framed, std.bytes.of_str("hdr"), 12)
+    framed.push_str("body-payload")
+    let pos: u64 = 0
+    let message: Vec<u8> = grpc_next_message(framed, mut pos)? ?? []
+    let fd: Data = decode_flight_data(message) catch { _ => { assert false; Data {} } }
+    assert std.bytes.eq(fd.data_header, std.bytes.of_str("hdr"))
+    assert std.bytes.eq(fd.data_body, std.bytes.of_str("body-payload"))
+}
+
+test "HPACK decodes static, dynamic, and RFC 7541 Appendix C.4 Huffman headers" {
+    let dec: HpackDecoder = HpackDecoder.new()
+    // RFC 7541 C.4.1 First Request:
+    // :method: GET, :scheme: http, :path: /, :authority: www.example.com (Huffman)
+    let block1: Vec<u8> = [
+        0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+    ]
+    let h1: Vec<Header> = dec.decode(block1) catch { _ => { assert false; [] } }
+    assert h1.len() == 4
+    assert header_of(h1, ":method") == "GET"
+    assert header_of(h1, ":scheme") == "http"
+    assert header_of(h1, ":path") == "/"
+    assert header_of(h1, ":authority") == "www.example.com"
+
+    // RFC 7541 C.4.2 Second Request reuses dynamic entry 62 (:authority: www.example.com) + cache-control: no-cache (Huffman)
+    let block2: Vec<u8> = [
+        0x82, 0x86, 0x84, 0xbe, 0x58, 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf,
+    ]
+    let h2: Vec<Header> = dec.decode(block2) catch { _ => { assert false; [] } }
+    assert header_of(h2, ":authority") == "www.example.com"
+    assert header_of(h2, "cache-control") == "no-cache"
+
+    // Roundtrip our own encoder
+    let encoded: std.bytes.Bytes = grpc_response_headers([Header { name: "authorization", value: "Bearer tok" }])
+    let dec2: HpackDecoder = HpackDecoder.new()
+    let h3: Vec<Header> = dec2.decode(encoded) catch { _ => { assert false; [] } }
+    assert header_of(h3, ":status") == "200"
+    assert header_of(h3, "content-type") == "application/grpc"
+    assert header_of(h3, "authorization") == "Bearer tok"
+}
+
+/// What a client sends first.
+priv fn hello() -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(H2_PREFACE)
+    write_frame(mut out, FRAME_SETTINGS, 0, 0, "")
+    out
+}
+
+priv fn call_headers() -> std.bytes.Bytes {
+    hpack_encode([Header { name: ":method", value: "POST" }, Header { name: ":path", value: "/arrow.flight.protocol.FlightService/GetFlightInfo" }, Header { name: "content-type", value: "application/grpc" }])
+}
+
+/// What a connection makes of `rx`: the streams that were opened, or its error.
+priv fn fed(mut c: H2Conn, mut rx: std.bytes.Bytes) -> Result<Vec<u32>, u32> {
+    let ids: Vec<u32> = []
+    loop {
+        match (try c.feed(mut rx)) {
+            .Ok(.Some(id)) => ids.push(id),
+            .Ok(.None) => return .Ok(ids),
+            .Err(e) => return .Err(e.code),
+        }
+    }
+}
+
+test "a call arrives in any pieces" {
+    let all: std.bytes.Bytes = hello()
+    write_frame(mut all, FRAME_PING, 0, 0, std.bytes.of_str("12345678"))
+    let head: std.bytes.Bytes = call_headers()
+    write_frame(mut all, FRAME_HEADERS, 0, 1, head.view_range(0, 5))
+    write_frame(mut all, FRAME_CONTINUATION, FLAG_END_HEADERS, 1, head.view_range(5, head.len()))
+    let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    grpc_frame(mut msg, std.bytes.of_str("hello"))
+    write_frame(mut all, FRAME_DATA, FLAG_END_STREAM, 1, msg)
+    for piece in [1u64, 7, 1_000] {
+        let c: H2Conn = H2Conn.new()
+        c.tx.clear()
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ids: Vec<u32> = []
+        let at: u64 = 0
+        while at < all.len() {
+            rx.push_bytes(all.view_range(at, std.num.min(all.len(), at + piece)))
+            at += piece
+            match fed(mut c, mut rx) { .Ok(x) => ids.append_copy(x), .Err(_) => assert false }
+        }
+        assert ids == [1u32] && rx.len() == 0 && c.held() == 10
+        // SETTINGS and PING are acknowledged.
+        assert c.tx.len() == 26
+        assert c.streams[0].end_stream && header_of(c.streams[0].headers, "content-type") == "application/grpc"
+        let pos: u64 = 0
+        assert (try grpc_next_message(c.streams[0].body, mut pos)) is .Ok(.Some(m)) && std.bytes.eq(m, std.bytes.of_str("hello"))
+    }
+}
+
+test "a client that hasn't signed in can't send more than its first window" {
+    let c: H2Conn = H2Conn.new()
+    let rx: std.bytes.Bytes = hello()
+    write_frame(mut rx, FRAME_HEADERS, FLAG_END_HEADERS, 1, call_headers())
+    let full: Vec<u8> = [0u8 for _ in 0..16_384]
+    for _ in 0..3 { write_frame(mut rx, FRAME_DATA, 0, 1, full) }
+    assert fed(mut c, mut rx) is .Ok(_) && c.held() == 49_152
+    write_frame(mut rx, FRAME_DATA, 0, 1, full)
+    assert fed(mut c, mut rx) == .Err(H2_FLOW_CONTROL_ERROR)
+    // Once let in, it may.
+    let d: H2Conn = H2Conn.new(1_000_000)
+    let more: std.bytes.Bytes = hello()
+    write_frame(mut more, FRAME_HEADERS, FLAG_END_HEADERS, 1, call_headers())
+    assert fed(mut d, mut more) is .Ok(_)
+    d.widen()
+    d.widen_stream(1)
+    for _ in 0..61 {
+        write_frame(mut more, FRAME_DATA, 0, 1, full)
+        assert fed(mut d, mut more) is .Ok(_)
+    }
+    // But not more than a request may have.
+    write_frame(mut more, FRAME_DATA, 0, 1, full)
+    assert fed(mut d, mut more) == .Err(H2_ENHANCE_YOUR_CALM)
+}
+
+/// The same for a client that says hello and then these `frames`.
+priv fn after(frames: |mut std.bytes.Bytes| -> ()) -> Result<Vec<u32>, u32> {
+    let c: H2Conn = H2Conn.new()
+    let rx: std.bytes.Bytes = hello()
+    frames(mut rx)
+    fed(mut c, mut rx)
+}
+
+test "a connection ends over what breaks the rules of HTTP/2" {
+    let head: std.bytes.Bytes = call_headers()
+    let c: H2Conn = H2Conn.new()
+    let other: std.bytes.Bytes = std.bytes.Bytes.new()
+    other.push_str("GET / HTTP/1.1\r\n")
+    assert fed(mut c, mut other) == .Err(H2_PROTOCOL_ERROR)
+    // More than 100 streams are refused one by one, which is no error.
+    assert after(|mut x: std.bytes.Bytes| { for i in 0u32..120 { write_frame(mut x, FRAME_HEADERS, FLAG_END_HEADERS, 2 * i + 1, head) } }) is .Ok(ids) && ids.len() == 100
+    // A stream of the server's, data for a stream that isn't there, and other frames within a header block.
+    assert after(|mut x: std.bytes.Bytes| { write_frame(mut x, FRAME_HEADERS, FLAG_END_HEADERS, 2, head) }) == .Err(H2_PROTOCOL_ERROR)
+    assert after(|mut x: std.bytes.Bytes| { write_frame(mut x, FRAME_DATA, 0, 5, "") }) == .Err(H2_PROTOCOL_ERROR)
+    assert after(|mut x: std.bytes.Bytes| {
+        write_frame(mut x, FRAME_HEADERS, 0, 1, head)
+        write_frame(mut x, FRAME_PING, 0, 0, std.bytes.of_str("12345678"))
+    }) == .Err(H2_PROTOCOL_ERROR)
+    // Data after the end of a request.
+    assert after(|mut x: std.bytes.Bytes| {
+        write_frame(mut x, FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, head)
+        write_frame(mut x, FRAME_DATA, 0, 1, "abc")
+    }) == .Err(H2_STREAM_CLOSED)
+    // Header blocks without end, and headers that a few bytes blow up.
+    let part: Vec<u8> = [0u8 for _ in 0..16_384]
+    assert after(|mut x: std.bytes.Bytes| {
+        write_frame(mut x, FRAME_HEADERS, 0, 1, part)
+        for _ in 0..4 { write_frame(mut x, FRAME_CONTINUATION, 0, 1, part) }
+    }) == .Err(H2_ENHANCE_YOUR_CALM)
+    let bomb: std.bytes.Bytes = std.bytes.Bytes.new()
+    bomb.push_byte(0x40)
+    bomb.push_byte(1)
+    bomb.push_str("x")
+    // A length of 3,000 in seven bits and more.
+    bomb.push_byte(127)
+    bomb.push_byte(((3_000u64 - 127) & 127 | 128).to_u8())
+    bomb.push_byte(((3_000u64 - 127) >> 7).to_u8())
+    for _ in 0..3_000 { bomb.push_byte('a') }
+    for _ in 0..1_000 { bomb.push_byte(0xbe) }
+    assert after(|mut x: std.bytes.Bytes| { write_frame(mut x, FRAME_HEADERS, FLAG_END_HEADERS, 1, bomb) }) == .Err(H2_ENHANCE_YOUR_CALM)
+    // Frames that only make work.
+    for kind in [FRAME_PING, FRAME_SETTINGS] {
+        assert after(|mut x: std.bytes.Bytes| { for _ in 0..1_001 { write_frame(mut x, kind, 0, 0, if kind == FRAME_PING { "12345678" } else { "" }) } }) == .Err(H2_ENHANCE_YOUR_CALM)
+    }
+    assert after(|mut x: std.bytes.Bytes| {
+        for i in 0u32..600 {
+            write_frame(mut x, FRAME_HEADERS, FLAG_END_HEADERS, 2 * i + 1, head)
+            write_frame(mut x, FRAME_RST_STREAM, 0, 2 * i + 1, [0u8, 0, 0, 8])
+        }
+    }) == .Err(H2_ENHANCE_YOUR_CALM)
+}
+
+test "answers keep to the room that the client gives" {
+    let c: H2Conn = H2Conn.new()
+    let rx: std.bytes.Bytes = hello()
+    write_frame(mut rx, FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, call_headers())
+    assert fed(mut c, mut rx) is .Ok(_)
+    let much: Vec<u8> = [7u8 for _ in 0..100_000]
+    assert c.write_data(1, much, 1_000_000) == 65_535 && c.write_data(1, much, 1_000_000) == 0
+    let more: Vec<u8> = [0u8, 0, 1, 0]
+    write_frame(mut rx, FRAME_WINDOW_UPDATE, 0, 1, more)
+    assert fed(mut c, mut rx) is .Ok(_) && c.send_allowance(1) == 0
+    write_frame(mut rx, FRAME_WINDOW_UPDATE, 0, 0, more)
+    assert fed(mut c, mut rx) is .Ok(_) && c.send_allowance(1) == 256
+    write_frame(mut rx, FRAME_WINDOW_UPDATE, 0, 0, [0x7fu8, 0xff, 0xff, 0xff])
+    assert fed(mut c, mut rx) == .Err(H2_FLOW_CONTROL_ERROR)
+}
+
+test "a ticket says all about its statement" {
+    let t = StatementTicket { id: "abc", sql: "SELECT ?", transaction: "t1", params: [1u8, 2], answer: [] }
+    let .Some(any) = unpack_any(encode_statement_ticket(t)) else { assert false; return }
+    assert command_of(any) == "TicketStatementQuery"
+    let back: StatementTicket = decode_statement_ticket(any.value) catch { _ => { assert false; StatementTicket {} } }
+    assert back.id == "abc" && back.sql == "SELECT ?" && back.transaction == "t1" && back.params == [1u8, 2] && back.answer.len() == 0
+}
+
+test "SQL LIKE matcher handles wildcards and escapes" {
+    assert sql_like_match("orders", "ord%")
+    assert sql_like_match("orders", "o_de_s")
+    assert !sql_like_match("orders", "ord_")
+    assert sql_like_match("a%b", "a\\%b")
+    assert !sql_like_match("axxb", "a\\%b")
+}
+
+test "GetSqlInfo builds well-formed encapsulated IPC schema and batch" {
+    let entries: Vec<SqlInfoEntry> = default_sql_info(SqlInfoConfig { version: "0.1.0", read_only: false, transactions: true }, [])
+    assert entries.len() == 18
+    let ipc: std.bytes.Bytes = build_sql_info_ipc(entries)
+    let (first, second): (u64, u64) = (0, 0)
+    if (try arrow.parse_encapsulated_message(ipc, 0, arrow.IpcReadOptions {})) is .Ok(.Some(m)) { first = m.next_pos }
+    if (try arrow.parse_encapsulated_message(ipc, first, arrow.IpcReadOptions {})) is .Ok(.Some(m)) { second = m.next_pos }
+    assert first > 0 && second > first && (try arrow.parse_encapsulated_message(ipc, second, arrow.IpcReadOptions {})) is .Ok(.None)
+}
+
+test "gRPC percent encoding escapes non-ASCII and percent signs" {
+    assert grpc_percent_encode("ok 100%!") == "ok 100%25!"
+    assert grpc_percent_encode("line1\nline2") == "line1%0Aline2"
+}
+
+/// Encodes a list of headers into an HPACK header block.
+priv fn hpack_encode(headers: [Header]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for h in headers { hpack_push(mut out, h.name, h.value) }
+    out
+}

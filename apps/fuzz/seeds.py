@@ -860,6 +860,23 @@ def tokens(put, lay):
     put('keys', (given[0] + '\n' + keys).encode())
     for k, x in enumerate(json.loads(keys)['keys']): put(f'k{k}', (given[k] + '\n' + json.dumps({'keys': [x]})).encode())
 
+def flight(put):
+    # An HTTP/2 client with a call, header compression with its table, and messages of Flight SQL.
+    def frame(kind, flags, stream, body=b''): return struct.pack('>I', len(body))[1:] + bytes([kind, flags]) + struct.pack('>I', stream) + body
+    def text(s): return bytes([len(s)]) + s
+    def field(n, x): return bytes([n << 3 | 2, len(x)]) + x
+    head = b'\x83\x86' + b'\x44' + text(b'/arrow.flight.protocol.FlightService/DoGet') + b'\x40' + text(b'authorization') + text(b'Bearer x')
+    ask = field(1, b'SELECT 1')
+    call = frame(4, 0, 0, struct.pack('>HI', 4, 65535)) + frame(1, 4, 1, head) + frame(0, 1, 1, b'\0' + struct.pack('>I', len(ask)) + ask)
+    more = frame(1, 0, 3, b'\x83\x86') + frame(9, 4, 3, b'\xbe\xbf') + frame(8, 0, 3, struct.pack('>I', 100)) + frame(6, 0, 0, b'12345678') + frame(3, 0, 3, struct.pack('>I', 8))
+    for k in (0, 1, 60, 127): put(f'call-{k}', bytes([k]) + call + more)
+    kinds = {'CommandStatementQuery': field(1, b'SELECT 1') + field(2, b'tx'), 'CommandGetTables': field(2, b'a%') + field(4, b'TABLE') + b'\x28\x01', 'CommandGetSqlInfo': field(1, b'\x00\x01\x02'),
+             'TicketStatementQuery': field(1, field(1, b'0123') + field(2, b'SELECT 1')), 'ActionEndTransactionRequest': field(1, b'tx') + b'\x10\x01'}
+    for k, x in kinds.items():
+        m = field(1, b'type.googleapis.com/arrow.flight.protocol.sql.' + k.encode()) + field(2, x)
+        put(k, b'\x80' + m)
+        put(k + '-descriptor', b'\x80\0' + struct.pack('>I', len(m) + 4) + b'\x08\x02' + field(2, m))
+
 def pgwire(put):
     # Startup v3.0, v3.2, SSLRequest, CancelRequest, Simple Query, Extended Parse/Bind/Describe/Execute/Sync, SCRAM, binary numeric/array
     put('ssl-req', struct.pack('>II', 8, 80877103))

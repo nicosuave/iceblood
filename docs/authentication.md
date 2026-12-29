@@ -6,7 +6,7 @@ By default `iceblood serve` knows no users: whoever has `ICEBLOOD_TOKEN` may do 
 |---|---|---|
 | [Identity provider](#identity-providers) (OIDC) | People and services that already have tokens | `Authorization: Bearer <JWT>` |
 | [API key](#api-keys) | Programs | `Authorization: Bearer <key>` |
-| [User and password](#users-and-passwords) | Clients that know nothing else, [PostgreSQL's](postgresql.md) among them | `Authorization: Basic` |
+| [User and password](#users-and-passwords) | Clients that know nothing else, those for [PostgreSQL](postgresql.md) and [Arrow Flight](flight.md) among them | `Authorization: Basic` |
 | [Browser](#signing-in-with-a-browser) | People at a terminal | `iceblood login` |
 | `ICEBLOOD_TOKEN` | The administrator: every scope | `Authorization: Bearer <token>` |
 

@@ -22,6 +22,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | [Server and ADBC](server.md) | `iceblood serve`: Python and JavaScript clients, the ADBC driver, systemd and container deployment, sizing, and security |
 | [Authentication](authentication.md) | Users, API keys, identity providers and browser logins for `iceblood serve`, and what each may do |
 | [PostgreSQL clients](postgresql.md) | `iceblood serve --pg-listen`: psql, drivers and `COPY` over PostgreSQL's wire protocol |
+| [Arrow Flight SQL](flight.md) | `iceblood serve --flight-listen`: Flight SQL and ADBC drivers, `pyarrow.flight`, supported calls and limits |
 | [MCP server](mcp.md) | `iceblood mcp`: tables and notebooks as tools for AI models, tasks, skills, and security |
 | [WebAssembly](webassembly.md) | The `iceblood-wasm` npm package: the engine in web pages, bundlers, CORS, browser support, and benchmarks against DuckDB-Wasm |
 

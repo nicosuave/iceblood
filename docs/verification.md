@@ -121,6 +121,7 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 | `geo`, `collation` | GeoParquet metadata; language tags and the sort keys of texts |
 | `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
 | `mcp`, `edits`, `tokens`, `notebook` | MCP messages, edits of notebooks, access tokens, notebook files |
+| `pgwire`, `flight` | PostgreSQL's messages and values, HTTP/2 and the messages of Arrow Flight SQL |
 | `answers` | What a REST catalog and S3 send: cut, late, mislabeled or replaced answers. While the bytes themselves are right, a query gives the right rows or an error |
 | `copies` | Parquet, JSON and CSV files written to Parquet and to an Iceberg table, which must give back the same rows |
 | `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |

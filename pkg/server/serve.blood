@@ -74,6 +74,8 @@ pub struct Config {
     pub requires_caller: bool = false,
     /// Optional PostgreSQL wire protocol listen address (empty to disable).
     pub pg_address: str = "",
+    /// The same for Arrow Flight.
+    pub flight_address: str = "",
 }
 
 /// How many queries may run at once.
@@ -101,6 +103,7 @@ priv const MOST_WELCOMED: u64 = 64
 priv const LISTENER: u64 = 0xffff_ffff_ffff_ffff
 priv const DOORBELL: u64 = 0xffff_ffff_ffff_fffe
 priv const PG_LISTENER: u64 = 0xffff_ffff_ffff_fffd
+priv const FLIGHT_LISTENER: u64 = 0xffff_ffff_ffff_fffc
 
 /// Where workers and the waiting thread pass connections to each other.
 priv struct Hall {
@@ -120,6 +123,7 @@ priv struct Hall {
 /// Closes a client's connection.
 priv fn hang_up(s: Site, hall: Hall, move c: Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, objstore.Host } {
     pg_disconnect(s, mut c)
+    flight_disconnect(s, mut c)
     drop_turn(s, mut c)
     give_room(s, mut c)
     c.close()
@@ -141,7 +145,7 @@ priv fn close_opt_fd(move f: Option<std.os.Fd>) needs { std.sys.Net } {
 
 /// Listens and serves. Each of `slots` runs one query at a time, and traces go to `out`. `ready` is called with the port once
 /// clients can connect. Returns only by failing.
-pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, move out: Option<std.sync.Shared<otlp.Exporter>>, ready: |u16| -> (), parting: Option<view Parting> = .None, pg_secret: Option<tls.TlsServer> = .None, pg_cert_hash: Option<Vec<u8>> = .None)
+pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, move out: Option<std.sync.Shared<otlp.Exporter>>, ready: |u16| -> (), parting: Option<view Parting> = .None, pg_secret: Option<tls.TlsServer> = .None, pg_cert_hash: Option<Vec<u8>> = .None, flight_secret: Option<tls.TlsServer> = .None)
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory, objstore.Machine } fails { ServeError }
 {
     let fronts: bool = cfg.program.len() > 0
@@ -160,14 +164,15 @@ pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, 
         cfg: cfg.clone(), slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([n - 1 - i for i in 0..n]), line: std.sync.Mutex.new<Line>(Line.new(n, if fronts { cfg.trials } else { 0 }, if fronts { cfg.quick } else { 0 })), bell: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
         waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(false), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(threads.slow)), threads: threads, queries: std.sync.Mutex.new<Registry>(Registry.new()), twins: std.sync.Mutex.new<Twins>(Twins.new()), flowing: std.sync.Mutex.new<Vec<Flowing>>([]),
         fleet: std.sync.Mutex.new<Fleet>(Fleet.new(if fronts { fleet_size(n, cfg.trials + cfg.quick, cfg.max_transactions) } else { 0 }, temp)),
-        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(cfg.transaction_ns)), transaction_slots: std.sync.Semaphore.new(cfg.max_transactions), agent: Agent.new(cfg), auth_state: AuthState.new(cfg, rand_secret), pg: move pg, out: move out,
+        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(cfg.transaction_ns)), transaction_slots: std.sync.Semaphore.new(cfg.max_transactions), agent: Agent.new(cfg), auth_state: AuthState.new(cfg, rand_secret), pg: move pg, flight_state: std.sync.Mutex.new<FlightState>(FlightState.new()), out: move out,
     }
     if fronts && cfg.divided > 0 { s.line.with(|mut l: Line| { l.divide(cfg.divided, cfg.turns()) }) }
-    let end: Result<(), ServeError> = try { if cfg.stdio { chat(s)? } else { listen(s, secret, pg_secret, ready, parting)? } }
-    let Site { slots: old, out: traces, queries, twins, flowing, free, fleet, crowd, cfg: _, line, bell: old_bell, waiting: _, bodies: _, threads: _, transactions, transaction_slots: _, agent, auth_state, pg: old_pg } = move s
+    let end: Result<(), ServeError> = try { if cfg.stdio { chat(s)? } else { listen(s, secret, pg_secret, flight_secret, ready, parting)? } }
+    let Site { slots: old, out: traces, queries, twins, flowing, free, fleet, crowd, cfg: _, line, bell: old_bell, waiting: _, bodies: _, threads: _, transactions, transaction_slots: _, agent, auth_state, pg: old_pg, flight_state } = move s
     auth_state.close()
     old_pg.close()
     agent.close()
+    let _ = flight_state.into_inner()
     fleet.into_inner().close()
     crowd.release_mutex()
     close_traces(move traces)
@@ -182,7 +187,19 @@ pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, 
     end?
 }
 
-priv fn listen(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsServer>, ready: |u16| -> (), parting: Option<view Parting>)
+/// Listens at another address too, if there is one.
+priv fn listen_beside(address: str) -> Option<std.os.Fd> needs { std.sys.Net } fails { ServeError } {
+    if address.len() == 0 { return .None }
+    let at: std.sys.SocketAddr = std.sys.SocketAddr.parse(address) catch { _ => fail .Listen { why: "$address isn't an address and a port" } }
+    let fd: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail listen_error(e) }
+    std.sys.Net.set_nonblocking(fd, true) catch { e => {
+        std.sys.Net.close_quiet(move fd)
+        fail listen_error(e)
+    } }
+    .Some(move fd)
+}
+
+priv fn listen(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsServer>, flight_secret: Option<tls.TlsServer>, ready: |u16| -> (), parting: Option<view Parting>)
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory, objstore.Machine } fails { ServeError }
 {
     let at: std.sys.SocketAddr = std.sys.SocketAddr.parse(s.cfg.address) catch { _ => fail .Listen { why: "${s.cfg.address} isn't an address and a port" } }
@@ -190,18 +207,10 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.Tls
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true) catch { e => fail listen_error(e) }
     let port: u16 = std.sys.Net.local_port(listener) catch { e => fail listen_error(e) }
-    let pg_listener: Option<std.os.Fd> = if s.cfg.pg_address.len() > 0 {
-        let pg_at: std.sys.SocketAddr = std.sys.SocketAddr.parse(s.cfg.pg_address) catch { _ => fail .Listen { why: "${s.cfg.pg_address} isn't an address and a port" } }
-        let fd: std.os.Fd = std.sys.Net.listen(pg_at, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail listen_error(e) }
-        std.sys.Net.set_nonblocking(fd, true) catch { e => {
-            std.sys.Net.close_quiet(move fd)
-            fail listen_error(e)
-        } }
-        .Some(move fd)
-    } else {
-        .None
-    }
+    let pg_listener: Option<std.os.Fd> = listen_beside(s.cfg.pg_address)?
     defer close_opt_fd(move pg_listener)
+    let flight_listener: Option<std.os.Fd> = listen_beside(s.cfg.flight_address)?
+    defer close_opt_fd(move flight_listener)
     if s.cfg.program.len() > 0 {
         // Finds out now if engines can't start, and has one ready for the first query.
         let first: Share = if s.line.with(|mut l: Line| -> Entered { l.enter("", 0, .Never, 0) }) is .Turn(share) { share } else { Share {} }
@@ -216,6 +225,9 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.Tls
     defer close_pending(move started)
     if pg_listener is .Some(fd) {
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: PG_LISTENER }, std.sys.Interest.of(.Readable)) catch { e => fail listen_error(e) }
+    }
+    if flight_listener is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: FLIGHT_LISTENER }, std.sys.Interest.of(.Readable)) catch { e => fail listen_error(e) }
     }
     let bell: std.sys.Waker = poller.waker(std.sys.Token { raw: DOORBELL }) catch { e => fail listen_error(e) }
     s.hang_bell(bell)
@@ -240,7 +252,7 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.Tls
         crew.push_linear(fork { hire(s, hall, started) })
         recruit(hall)
         let e: Option<std.sys.IoError> = try {
-            greet(s, secret, pg_secret, listener, pg_listener, mut poller, hall)?
+            greet(s, secret, pg_secret, flight_secret, listener, pg_listener, flight_listener, mut poller, hall)?
             .None
         } catch { e => .Some(e) }
         hall.busy.dismiss()
@@ -265,7 +277,7 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.Tls
 }
 
 /// Waits on the listener and on every quiet connection.
-priv fn greet(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsServer>, listener: std.os.Fd, pg_listener: Option<std.os.Fd>, mut poller: std.sys.Poller, hall: Hall)
+priv fn greet(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsServer>, flight_secret: Option<tls.TlsServer>, listener: std.os.Fd, pg_listener: Option<std.os.Fd>, flight_listener: Option<std.os.Fd>, mut poller: std.sys.Poller, hall: Hall)
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, objstore.Host } fails { std.sys.IoError }
 {
     let conns: Vec<Option<Conn>> = Vec.new_linear<Option<Conn>>()
@@ -276,10 +288,11 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsS
         // Whether new clients are let in, and otherwise when that is tried again.
         let paused: Option<u64> = .None
         let pg_paused: Option<u64> = .None
+        let flight_paused: Option<u64> = .None
         let events: Vec<std.sys.PollEvent> = []
         let swept: u64 = std.sys.Clock.now()
         while true {
-            let poll_wait: u64 = if paused is .Some(_) || pg_paused is .Some(_) { REOPEN_NS } else { SWEEP_NS }
+            let poll_wait: u64 = if paused is .Some(_) || pg_paused is .Some(_) || flight_paused is .Some(_) { REOPEN_NS } else { SWEEP_NS }
             let now_pre: u64 = std.sys.Clock.now()
             for i in 0..if pg_listener is .Some(_) { conns.len_linear() } else { 0 } {
                 if conns[i] is .Some(c) && c.pg is .Some(p) && p.idle_tx_timeout_ns() > 0 {
@@ -301,6 +314,13 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsS
                     if pg_listener is .Some(pfd) && pg_paused is .None && !welcome_pg(s, hall, pfd, mut poller, mut conns, mut free, mut lined) {
                         std.sys.Poll.deregister_fd(mut poller, pfd.borrow())?
                         pg_paused = .Some(std.sys.Clock.now() + REOPEN_NS)
+                    }
+                    continue
+                }
+                if t == FLIGHT_LISTENER {
+                    if flight_listener is .Some(fd) && flight_paused is .None && !welcome_flight(s, hall, flight_secret, fd, mut poller, mut conns, mut free, mut lined) {
+                        std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+                        flight_paused = .Some(std.sys.Clock.now() + REOPEN_NS)
                     }
                     continue
                 }
@@ -329,6 +349,10 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsS
                 pg_paused = .None
                 std.sys.Poll.register_fd(mut poller, pfd.borrow(), std.sys.Token { raw: PG_LISTENER }, std.sys.Interest.of(.Readable))?
             }
+            if flight_listener is .Some(fd) && flight_paused is .Some(until) && now >= until {
+                flight_paused = .None
+                std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: FLIGHT_LISTENER }, std.sys.Interest.of(.Readable))?
+            }
             // Check PG idle_in_transaction_session_timeout promptly even before the next general sweep.
             for i in 0..if pg_listener is .Some(_) { conns.len_linear() } else { 0 } {
                 let is_idle_tx_due: bool = if conns[i] is .Some(c) && c.pg is .Some(p) {
@@ -350,6 +374,7 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsS
                 q.sweep(now)
                 q.held()
             })
+            s.flight_state.with(|mut fs: FlightState| { fs.sweep(now) })
             s.clear_litter()
             s.fleet.with(|mut f: Fleet| { f.tidy(s.cfg.queries, held, now) })
             for i in 0..conns.len_linear() {
@@ -402,7 +427,7 @@ priv fn least_missed(conns: Vec<Option<Conn>>, now: u64) -> Option<u64> {
     let best: Option<(bool, u64, u64)> = .None
     for i in 0..conns.len_linear() {
         let .Some(this) = (match conns[i] {
-            .Some(c) => if c.known && (!(c.stage is .Idle) || c.in_pg_transaction()) { .None } else { .Some((c.known, if !c.known { c.born_ns } else if c.pg is .Some(_) { c.idle_from + IDLE_NS } else { c.due_ns }, i)) }
+            .Some(c) => if c.known && (!(c.stage is .Idle) || c.in_pg_transaction()) { .None } else { .Some((c.known, if !c.known { c.born_ns } else if c.idle_from > 0 { c.idle_from + IDLE_NS } else { c.due_ns }, i)) }
             .None => .None
         }) else { continue }
         if now < std.u64.saturating_sub(this.1, if this.0 { IDLE_NS } else { 0 }) + SPARED_NS { continue }
@@ -455,28 +480,35 @@ priv fn welcome(s: Site, hall: Hall, secret: Option<tls.TlsServer>, listener: st
             c.meet(address_of(fd), s.crowd)
             ask_whether_there(fd)
         }
-        if secret is .Some(t) {
-            let got: Vec<u8> = std.sys.Random.bytes(32) ?? []
-            if got.len() != 32 {
-                std.sys.Net.close_quiet(move fd)
-                c.close()
-                continue
-            }
-            let seed: [u8; 32] = [0; 32]
-            for i in 0..32 { seed[i] = got[i] }
-            c.set(.Shaking(tls.io.Handshake.server_manual(t, move fd, seed)))
-        } else { c.set(.Plain(move fd)) }
+        if !c.take_socket(secret, move fd) {
+            c.close()
+            continue
+        }
         let _ = hall.open.fetch_add(1, .AcqRel)
         park(s, hall, mut poller, mut conns, mut free, mut lined, move c)
     }
     true
 }
 
-/// The PostgreSQL connection that has taken longest to sign in, if that is over [[SPARED_NS]].
-priv fn least_signed(conns: Vec<Option<Conn>>, now: u64) -> Option<u64> {
+/// Gives a connection its socket, over TLS if there is a `secret`. Returns false without random numbers for that.
+priv fn Conn.take_socket(mut c: Conn, secret: Option<tls.TlsServer>, move fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Random } {
+    let .Some(t) = secret else {
+        c.set(.Plain(move fd))
+        return true
+    }
+    let .Some(seed) = random_seed32() else {
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    c.set(.Shaking(tls.io.Handshake.server_manual(t, move fd, seed)))
+    true
+}
+
+/// The connection of PostgreSQL or Arrow Flight that has taken longest to sign in, if that is over [[SPARED_NS]].
+priv fn least_signed(conns: Vec<Option<Conn>>, flights: bool, now: u64) -> Option<u64> {
     let best: Option<(u64, u64)> = .None
     for i in 0..conns.len_linear() {
-        let born: u64 = if conns[i] is .Some(c) && !c.known && c.pg is .Some(_) { c.born_ns } else { continue }
+        let born: u64 = if conns[i] is .Some(c) && !c.known && (if flights { c.flight.len() > 0 } else { c.pg is .Some(_) }) { c.born_ns } else { continue }
         if now < born + SPARED_NS { continue }
         if match best { .Some((since, _)) => born < since, .None => true } { best = .Some((born, i)) }
     }
@@ -490,7 +522,7 @@ priv fn welcome_pg(s: Site, hall: Hall, listener: std.os.Fd, mut poller: std.sys
 {
     for _ in 0..MOST_WELCOMED {
         if !s.pg.cancels.with(|mut reg: PgCancels| -> bool { reg.try_acquire_handshake() }) {
-            let .Some(i) = least_signed(conns, std.sys.Clock.now()) else { return false }
+            let .Some(i) = least_signed(conns, false, std.sys.Clock.now()) else { return false }
             // That gives its permit back.
             drop_parked(s, hall, mut poller, mut conns, mut free, mut lined, i)
             continue
@@ -515,6 +547,43 @@ priv fn welcome_pg(s: Site, hall: Hall, listener: std.os.Fd, mut poller: std.sys
         c.pg = .Some(PgConn.new(true))
         let _ = hall.open.fetch_add(1, .AcqRel)
         park(s, hall, mut poller, mut conns, mut free, mut lined, move c)
+    }
+    true
+}
+
+/// The same for Arrow Flight, where TLS comes first if there is any.
+priv fn welcome_flight(s: Site, hall: Hall, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, mut lined: Map<u64, u64>) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, objstore.Host }
+{
+    for _ in 0..MOST_WELCOMED {
+        if !s.flight_state.with(|mut fs: FlightState| -> bool { fs.enter() }) {
+            let .Some(i) = least_signed(conns, true, std.sys.Clock.now()) else { return false }
+            drop_parked(s, hall, mut poller, mut conns, mut free, mut lined, i)
+            continue
+        }
+        let c: Conn = Conn.new(.Gone)
+        c.born_ns = std.sys.Clock.now()
+        let full: bool = hall.open.load(.Acquire) >= s.cfg.max_conns
+        let least: Option<u64> = if full { least_missed(conns, c.born_ns) } else { .None }
+        let got: Option<std.os.Fd> = .None
+        let more: bool = !full || least is .Some(_)
+        if more {
+            match (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(fd) => close_opt_fd(std.mem.replace(mut got, .Some(move fd))),
+                .Err(e) => more = e.kind is .WouldBlock,
+            }
+        }
+        let .Some(fd) = move got else {
+            c.close()
+            s.flight_state.with(|mut fs: FlightState| { fs.leave() })
+            return more
+        }
+        if least is .Some(i) { drop_parked(s, hall, mut poller, mut conns, mut free, mut lined, i) }
+        c.meet(address_of(fd), s.crowd)
+        ask_whether_there(fd)
+        c.flight.push(FlightConn.new(c.born_ns))
+        let _ = hall.open.fetch_add(1, .AcqRel)
+        if c.take_socket(secret, move fd) { park(s, hall, mut poller, mut conns, mut free, mut lined, move c) } else { hang_up(s, hall, move c) }
     }
     true
 }
@@ -578,6 +647,7 @@ priv fn attend(mut c: Conn, mut d: Desk, s: Site) -> bool
     if c.pg is .Some(_) {
         return attend_pg(mut c, mut d, s)
     }
+    if c.flight.len() > 0 { return attend_flight(mut c, mut d, s) }
     try {
         loop {
             let missing: u64 = if c.asked is .Some(r) { r.body_len } else {

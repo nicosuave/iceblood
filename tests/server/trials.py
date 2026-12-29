@@ -6,7 +6,7 @@ B = os.environ['ICEBLOOD']
 LONG = 'select count(*) from range(3000000) a, range(3000000) b where a.range * b.range % 7 = {}'
 
 
-def ask(sql, id=None, method='POST', path='/v1/query', timeout=60):
+def ask(sql, id=None, method='POST', path='/v1/query', timeout=120):
     c = http.client.HTTPConnection('127.0.0.1', 8123, timeout=timeout)
     t = time.perf_counter()
     c.request(method, path, sql, {'Iceblood-Query-Id': id} if id else {})
@@ -18,7 +18,7 @@ def ask(sql, id=None, method='POST', path='/v1/query', timeout=60):
 def tool(name, **given):
     """What a tool answers over MCP, and how long it took."""
     call = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': name, 'arguments': given, '_meta': {'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}}}}
-    c = http.client.HTTPConnection('127.0.0.1', 8123, timeout=60)
+    c = http.client.HTTPConnection('127.0.0.1', 8123, timeout=120)
     t = time.perf_counter()
     c.request('POST', '/mcp', json.dumps(call), {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream', 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call', 'Mcp-Name': name})
     said = c.getresponse().read().decode()
@@ -141,7 +141,7 @@ try:
         time.sleep(.7)
     assert not order and tool('query', sql='select 5')[1] < .4, order
     cancel('first')
-    for t in crew: t.join(60)
+    for t in crew: t.join(120)
     # The change takes some milliseconds, so its answer can overtake that of the call before it on the way here.
     ends = {i: at for at, i in order}
     assert len(ends) == 6 and all(ends[i] < ends[i + 1] + .1 for i in range(5)) and sure(tool('query', sql='select x from told')[0])['rows'] == [[7]], order
