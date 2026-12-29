@@ -1,0 +1,130 @@
+/// Per-(username, network) exponential-backoff login throttler.
+/// Checked before PBKDF2/SCRAM work; keyed from TCP peer address, never from `X-Forwarded-For`.
+namespace auth
+
+priv const FREE_FAILURES: u64 = 5
+priv const MAX_BACKOFF_SECS: u64 = 900
+priv const PRIVATE_CAP_SECS: u64 = 30
+priv const MAX_ENTRIES: u64 = 4_096
+
+priv struct Bucket {
+    priv key: str,
+    priv failures: u64,
+    priv blocked_until: i64,
+    priv touched: i64,
+}
+
+/// A password that was right a moment ago.
+priv struct Passed {
+    /// Its hash, with a key that only this process knows.
+    priv mark: [u8; 32],
+    priv context: SecurityContext,
+    priv until: i64,
+}
+
+/// How long a password counts without being checked again, which takes milliseconds, and clients send it with every request.
+priv const PASSED_SECS: i64 = 60
+priv const MOST_PASSED: u64 = 1024
+
+pub struct LoginLimiter {
+    priv entries: Vec<Bucket> = [],
+    priv passed: Vec<Passed> = [],
+}
+
+/// What [[LoginLimiter.passed]] knows a user and their password by.
+pub fn password_mark(process_secret: [u8], username: str, password: str) -> [u8; 32] {
+    std.crypto.hmac_sha256(process_secret, "password ${username.len()} $username$password")
+}
+
+/// Who came with these a moment ago.
+pub fn LoginLimiter.passed(l: LoginLimiter, mark: [u8; 32], now: i64) -> Option<SecurityContext> {
+    for p in l.passed { if std.crypto.ct_eq(p.mark, mark) { return if p.until > now && !p.context.is_expired(now) { .Some(p.context.clone()) } else { .None } } }
+    .None
+}
+
+/// Keeps that for [[LoginLimiter.passed]].
+pub fn LoginLimiter.keep(mut l: LoginLimiter, mark: [u8; 32], ctx: SecurityContext, now: i64) {
+    l.passed.retain { p => p.until > now && !std.crypto.ct_eq(p.mark, mark) }
+    if l.passed.len() >= MOST_PASSED { let _ = l.passed.try_remove(0) }
+    l.passed.push(Passed { mark: mark, context: ctx.clone(), until: now + PASSED_SECS })
+}
+
+pub fn LoginLimiter.new() -> LoginLimiter { LoginLimiter { entries: [] } }
+
+/// Normalizes a peer address into an IPv4 address or IPv6 /64 bucket, and whether it is loopback/private.
+pub fn peer_bucket(peer: str) -> (str, bool) {
+    let bare: str = strip_port(peer)
+    if bare.len() == 0 { return ("unknown", true) }
+    if bare == "::1" || bare.starts_with("127.") || bare.starts_with("10.") || bare.starts_with("192.168.") || bare.starts_with("169.254.") || bare.starts_with("100.64.") || bare.starts_with("fc") || bare.starts_with("fd") || bare.starts_with("fe80:") {
+        return (ipv6_prefix(bare), true)
+    }
+    if bare.starts_with("172.") {
+        let parts: Vec<str> = bare.split(".")
+        if parts.len() == 4 {
+            let second: u64 = (try std.text.parse_u64(parts[1])).ok() ?? 0
+            if second >= 16 && second <= 31 { return (bare, true) }
+        }
+    }
+    (ipv6_prefix(bare), false)
+}
+
+priv fn strip_port(peer: str) -> str {
+    if peer.starts_with("[") {
+        let end: u64 = (try peer.find("]")).ok() ?? peer.len()
+        return peer[1..end].clone()
+    }
+    let parts: Vec<str> = peer.split(":")
+    if parts.len() == 2 { return parts[0].clone() }
+    peer.clone()
+}
+
+priv fn ipv6_prefix(addr: str) -> str {
+    if !addr.contains(":") { return addr.clone() }
+    let groups: Vec<str> = addr.split(":")
+    let take: u64 = std.num.min(4u64, groups.len())
+    let out: Vec<str> = [groups[i].clone() for i in 0..take]
+    "${std.text.join(out, ":")}::/64"
+}
+
+/// Checks if `(username, peer)` is currently blocked. Returns remaining seconds if blocked.
+pub fn LoginLimiter.check(l: LoginLimiter, username: str, peer: str, now: i64) -> Option<u64> {
+    let (net, _) = peer_bucket(peer)
+    let key: str = "${std.text.lower(username)}\x00$net"
+    for e in l.entries {
+        if e.key == key && e.blocked_until > now { return .Some((e.blocked_until - now).to_u64()) }
+    }
+    .None
+}
+
+/// Records a failed password attempt and updates the backoff window.
+pub fn LoginLimiter.record_failure(mut l: LoginLimiter, username: str, peer: str, now: i64) {
+    let (net, is_priv) = peer_bucket(peer)
+    let key: str = "${std.text.lower(username)}\x00$net"
+    let cap: u64 = if is_priv { PRIVATE_CAP_SECS } else { MAX_BACKOFF_SECS }
+    for i in 0..l.entries.len() {
+        if l.entries[i].key == key {
+            l.entries[i].failures += 1
+            l.entries[i].touched = now
+            if l.entries[i].failures > FREE_FAILURES {
+                let shift: u64 = std.num.min(l.entries[i].failures - FREE_FAILURES - 1, 10)
+                let delay: u64 = std.num.min(1u64 << shift, cap)
+                l.entries[i].blocked_until = now + delay.to_i64()
+            }
+            return
+        }
+    }
+    if l.entries.len() >= MAX_ENTRIES { evict_oldest(mut l, now) }
+    l.entries.push(Bucket { key: key, failures: 1, blocked_until: 0, touched: now })
+}
+
+/// Clears failure state after a successful password authentication.
+pub fn LoginLimiter.record_success(mut l: LoginLimiter, username: str, peer: str) {
+    let (net, _) = peer_bucket(peer)
+    let key: str = "${std.text.lower(username)}\x00$net"
+    l.entries.retain { e => e.key != key }
+}
+
+priv fn evict_oldest(mut l: LoginLimiter, now: i64) {
+    l.entries.retain { e => e.blocked_until > now || now - e.touched < 900 }
+    if l.entries.len() >= MAX_ENTRIES && l.entries.len() > 0 { let _ = l.entries.try_remove(0) }
+}

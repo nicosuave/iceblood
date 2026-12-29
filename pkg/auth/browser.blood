@@ -1,0 +1,242 @@
+/// Server-owned Browser SSO state machine (`/auth/browser/start`, `/auth/browser/callback`, `/auth/browser/token`).
+/// Double-bound PKCE + 40-bit Crockford base32 anti-phishing confirmation code.
+namespace auth
+
+priv const PENDING_TTL_SECS: i64 = 180
+priv const SESSION_MAX_SECS: i64 = 900
+priv const MAX_BROWSER_SESSIONS: u64 = 1024
+priv const MAX_PENDING_PER_PEER: u64 = 16
+priv const MAX_CODE_TRIES: u64 = 3
+priv const CROCKFORD: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+@derive(Eq, Show)
+pub struct BrowserStarted {
+    pub login_id: str,
+    pub authorization_url: str,
+    pub expires_in: u64,
+}
+
+/// Consumed callback entry handed to the HTTP server to perform the IdP token exchange.
+@derive(Eq, Show)
+pub struct ConsumedCallback {
+    pub login_id: str,
+    pub provider_verifier: str,
+    pub nonce: str,
+    pub client_challenge: str,
+    pub loopback_port: u16,
+}
+
+/// Outcome of `POST /auth/browser/token`.
+@derive(Eq, Show)
+pub enum BrowserPoll {
+    /// Browser callback has not completed yet (HTTP 202).
+    Pending
+    /// Ready to mint a capability from the stored ID token, capped at `session_deadline`.
+    Ready { id_token: str, session_deadline: i64 }
+    /// Rejected (expired, bad verifier, bad/exhausted confirmation code, unknown login_id).
+    Denied { status: u64, why: str }
+}
+
+priv struct PendingLogin {
+    priv login_id: str,
+    priv state: str,
+    priv nonce: str,
+    priv provider_verifier: str,
+    priv client_challenge: str,
+    priv peer_net: str,
+    priv loopback_port: u16,
+    priv expires_at: i64,
+}
+
+priv struct ActiveSession {
+    priv login_id: str,
+    priv client_challenge: str,
+    /// Raw verified ID token held only in memory for bounded renewals (re-verified on each renewal).
+    priv id_token: str,
+    /// Normalized 8-char Crockford confirmation code (empty once redeemed).
+    priv confirm_code: str,
+    priv wrong_tries: u64,
+    priv confirmed: bool,
+    priv deadline: i64,
+}
+
+pub struct BrowserBroker {
+    priv pending: Vec<PendingLogin> = [],
+    priv active: Vec<ActiveSession> = [],
+}
+
+pub fn BrowserBroker.new() -> BrowserBroker { BrowserBroker { pending: [], active: [] } }
+
+/// Computes S256 PKCE code challenge: `base64url(sha256(verifier))`.
+pub fn pkce_s256(verifier: str) -> str { oauth.base64url_encode(std.crypto.sha256(std.bytes.of_str(verifier))) }
+
+/// Whether `text` can be the hash that [[pkce_s256]] makes.
+fn is_s256(text: str) -> bool {
+    if text.len() != 43 { return false }
+    for c in std.bytes.of_str(text) { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false } }
+    true
+}
+
+/// Formats 5 random bytes (40 bits) into a Crockford base32 code `XXXX-XXXX`.
+pub fn format_confirm_code(rand5: [u8]) -> str {
+    let bits: u64 = 0
+    let n: u64 = std.num.min(5u64, rand5.len())
+    for i in 0..n { bits = (bits << 8) | rand5[i].to_u64() }
+    let alpha: [u8] = std.bytes.of_str(CROCKFORD)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9)
+    for k in 0..8u64 {
+        if k == 4 { out.push_byte('-') }
+        let idx: u64 = (bits >> ((7 - k) * 5)) & 31
+        out.push_byte(alpha[idx])
+    }
+    out.to_str() ?? ""
+}
+
+/// Normalizes a user-typed confirmation code (uppercase, strips spaces/hyphens, maps I/L->1, O->0).
+pub fn normalize_confirm_code(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(raw) {
+        if b == '-' || b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue }
+        let u: u8 = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        let mapped: u8 = if u == 'O' { '0' } else if u == 'I' || u == 'L' { '1' } else { u }
+        out.push_byte(mapped)
+    }
+    out.to_str() ?? ""
+}
+
+/// Evicts expired pending logins and active sessions.
+pub fn BrowserBroker.sweep(mut b: BrowserBroker, now: i64) {
+    b.pending.retain { x => x.expires_at > now }
+    b.active.retain { x => x.deadline > now }
+}
+
+/// Random per-attempt tokens supplied by the caller to [[BrowserBroker.start]].
+@derive(Eq, Show)
+pub struct BrowserStartEntropy {
+    pub login_id: str,
+    pub state: str,
+    pub nonce: str,
+    pub provider_verifier: str,
+}
+
+/// Begins a Browser SSO attempt (`POST /auth/browser/start`).
+pub fn BrowserBroker.start(
+    mut b: BrowserBroker,
+    config: BrowserSsoConfig,
+    client_challenge: str,
+    peer: str,
+    loopback_port: u16,
+    entropy: BrowserStartEntropy,
+    now: i64,
+) -> BrowserStarted fails { Error } {
+    b.sweep(now)
+    // It goes into the page and the headers of the answer to the browser, so nothing but a hash may get here.
+    if !is_s256(client_challenge) { fail .Unauthenticated { why: "invalid PKCE code_challenge" } }
+    if b.pending.len() + b.active.len() >= MAX_BROWSER_SESSIONS {
+        fail .Throttled { retry_after: 5 }
+    }
+    let (net, _) = peer_bucket(peer)
+    let mine: u64 = 0
+    for p in b.pending { if p.peer_net == net { mine += 1 } }
+    if mine >= MAX_PENDING_PER_PEER { fail .Throttled { retry_after: 5 } }
+
+    let prov_challenge: str = pkce_s256(entropy.provider_verifier)
+    let scope_str: str = std.text.join(config.scopes, " ")
+    let sep: str = if config.authorization_endpoint.contains("?") { "&" } else { "?" }
+    let url: str = "${config.authorization_endpoint}${sep}response_type=code&client_id=${url_encode(config.client_id)}&redirect_uri=${url_encode(config.redirect_uri)}&scope=${url_encode(scope_str)}&state=${url_encode(entropy.state)}&nonce=${url_encode(entropy.nonce)}&code_challenge=${url_encode(prov_challenge)}&code_challenge_method=S256"
+
+    b.pending.push(PendingLogin {
+        login_id: entropy.login_id.clone(), state: entropy.state.clone(), nonce: entropy.nonce.clone(),
+        provider_verifier: entropy.provider_verifier.clone(), client_challenge: client_challenge.clone(),
+        peer_net: net, loopback_port: loopback_port, expires_at: now + PENDING_TTL_SECS,
+    })
+    BrowserStarted { login_id: entropy.login_id.clone(), authorization_url: url, expires_in: PENDING_TTL_SECS.to_u64() }
+}
+
+/// Atomically consumes a pending login by `state` BEFORE calling the IdP token endpoint (prevents replay).
+pub fn BrowserBroker.consume_callback(mut b: BrowserBroker, state: str, now: i64) -> Option<ConsumedCallback> {
+    b.sweep(now)
+    let found: Option<u64> = .None
+    for i in 0..b.pending.len() {
+        if std.crypto.ct_eq(std.bytes.of_str(b.pending[i].state), std.bytes.of_str(state)) { found = .Some(i) }
+    }
+    let i: u64 = found?
+    let p: PendingLogin = b.pending.try_remove(i)?
+    .Some(ConsumedCallback {
+        login_id: p.login_id, provider_verifier: p.provider_verifier, nonce: p.nonce,
+        client_challenge: p.client_challenge, loopback_port: p.loopback_port,
+    })
+}
+
+/// Records the verified ID token after a successful callback and returns the displayed confirmation code (`XXXX-XXXX`).
+pub fn BrowserBroker.finish_callback(mut b: BrowserBroker, consumed: ConsumedCallback, id_token: str, id_exp: i64, rand5: [u8], now: i64) -> str {
+    b.sweep(now)
+    let display_code: str = format_confirm_code(rand5)
+    let norm: str = normalize_confirm_code(display_code)
+    let deadline: i64 = std.num.min(id_exp, now + SESSION_MAX_SECS)
+    b.active.push(ActiveSession {
+        login_id: consumed.login_id.clone(), client_challenge: consumed.client_challenge.clone(),
+        id_token: id_token.clone(), confirm_code: norm, wrong_tries: 0,
+        confirmed: false, deadline: deadline,
+    })
+    display_code
+}
+
+/// Redeems or renews a browser login (`POST /auth/browser/token`).
+/// First redemption requires `confirmation_code` (3 wrong tries discard the session). Renewals need only `code_verifier`.
+pub fn BrowserBroker.poll_or_renew(mut b: BrowserBroker, login_id: str, code_verifier: str, confirmation_code: str, now: i64) -> BrowserPoll {
+    b.sweep(now)
+    let want_challenge: str = pkce_s256(code_verifier)
+    for p in b.pending {
+        if std.crypto.ct_eq(std.bytes.of_str(p.login_id), std.bytes.of_str(login_id)) {
+            if !std.crypto.ct_eq(std.bytes.of_str(p.client_challenge), std.bytes.of_str(want_challenge)) {
+                return .Denied { status: 401, why: "invalid login proof" }
+            }
+            return .Pending
+        }
+    }
+    let idx: Option<u64> = .None
+    for i in 0..b.active.len() {
+        if std.crypto.ct_eq(std.bytes.of_str(b.active[i].login_id), std.bytes.of_str(login_id)) { idx = .Some(i) }
+    }
+    let .Some(i) = idx else { return .Denied { status: 404, why: "unknown or expired browser login" } }
+    if !std.crypto.ct_eq(std.bytes.of_str(b.active[i].client_challenge), std.bytes.of_str(want_challenge)) {
+        return .Denied { status: 401, why: "invalid login proof" }
+    }
+    if b.active[i].deadline <= now {
+        let _ = b.active.try_remove(i)
+        return .Denied { status: 401, why: "browser session expired" }
+    }
+    if !b.active[i].confirmed {
+        if confirmation_code.len() == 0 {
+            return .Denied { status: 400, why: "confirmation_code is required to complete browser login" }
+        }
+        let given: str = normalize_confirm_code(confirmation_code)
+        if !std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(b.active[i].confirm_code)) {
+            b.active[i].wrong_tries += 1
+            if b.active[i].wrong_tries >= MAX_CODE_TRIES {
+                let _ = b.active.try_remove(i)
+                return .Denied { status: 401, why: "too many invalid confirmation codes; login discarded" }
+            }
+            return .Denied { status: 401, why: "invalid confirmation code" }
+        }
+        b.active[i].confirmed = true
+        b.active[i].confirm_code = ""
+    }
+    .Ready { id_token: b.active[i].id_token.clone(), session_deadline: b.active[i].deadline }
+}
+
+/// Percent-encodes a query parameter value (RFC 3986 unreserved characters preserved).
+pub fn url_encode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    out.to_str() ?? ""
+}

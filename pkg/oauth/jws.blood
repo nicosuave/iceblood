@@ -1,0 +1,178 @@
+/// Low-level JWS helpers for multi-provider OIDC verification and ES256 capability signing.
+namespace oauth
+
+/// Base64url encoding without padding (RFC 7515).
+pub fn base64url_encode(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+/// Base64url decoding without padding (RFC 7515).
+pub fn base64url_decode(text: str) -> Option<Vec<u8>> { unpadded(text) }
+
+/// Reads the unverified `iss` claim of a compact 3-part JWS solely to select a configured profile.
+/// Returns `.None` if `token` is not a 3-part JWS, exceeds the size bound, or has no string `iss`.
+pub fn peek_issuer(token: str) -> Option<str> {
+    if token.len() == 0 || token.len() > MOST_TOKEN { return .None }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3 { return .None }
+    let claims: Vec<u8> = unpadded(parts[1])?
+    text_at(std.json.Cursor.new(claims), "iss")
+}
+
+/// Verifies the header and cryptographic signature of `token` and returns its decoded claims JSON.
+/// `allowed_algs`: if non-empty, `alg` must be listed.
+/// `allowed_types`: if non-empty, lowercase `typ` must be listed (defaulting to `"jwt"` when absent).
+pub fn verify_raw(token: str, keys: Vec<Key>, allowed_algs: Vec<str>, allowed_types: Vec<str>) -> Vec<u8> fails { Refused } {
+    if token.len() > MOST_TOKEN { fail bad("the token is too long") }
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3 { fail bad("the token isn't a signed JWT") }
+    let head: Vec<u8> = unpadded(parts[0]) ?? fail bad("the token's header can't be read")
+    let claims: Vec<u8> = unpadded(parts[1]) ?? fail bad("the token's claims can't be read")
+    let sig: Vec<u8> = unpadded(parts[2]) ?? fail bad("the token's signature can't be read")
+    let h: std.json.Cursor = std.json.Cursor.new(head)
+    let alg: str = text_at(h, "alg") ?? fail bad("the token's header has no algorithm")
+    if allowed_algs.len() > 0 && !allowed_algs.contains(alg) { fail bad("the token's algorithm $alg isn't allowed") }
+    let kind: str = std.text.lower(text_at(h, "typ") ?? "jwt")
+    if allowed_types.len() > 0 {
+        if !allowed_types.contains(kind) { fail bad("the token type isn't accepted here") }
+    } else if kind != "jwt" && kind != "at+jwt" && kind != "application/at+jwt" {
+        fail bad("the token is no access token")
+    }
+    if !((try h.get_field("crit")) is .Ok(.None)) { fail bad("the token's header has extensions that aren't known") }
+    verify_sig(h, alg, std.bytes.of_str(token)[0..parts[0].len() + 1 + parts[1].len()], sig, keys)?
+    claims
+}
+
+priv fn verify_sig(h: std.json.Cursor, alg: str, signed: [u8], sig: [u8], keys: Vec<Key>) fails { Refused } {
+    let hash: tls.HashAlg = match alg {
+        "RS256" | "PS256" | "ES256" => .Sha256,
+        "RS384" | "PS384" | "ES384" => .Sha384,
+        "RS512" | "PS512" => .Sha512,
+        _ => fail bad("the token's algorithm isn't supported"),
+    }
+    let digest: Vec<u8> = digest_of(hash, signed)
+    let id: str = text_at(h, "kid") ?? ""
+    let tried: bool = false
+    for k in keys {
+        if id.len() > 0 && k.id != id || k.alg.len() > 0 && k.alg != alg { continue }
+        let good: Option<bool> = match k.is {
+            .Rsa { n, e } => if alg.starts_with("RS") { .Some((try tls.rsa_pkcs1_verify(n, e, hash, digest, sig)).is_ok()) } else if alg.starts_with("PS") { .Some((try tls.rsa_pss_verify(n, e, hash, digest, sig)).is_ok()) } else { .None },
+            .Ec { curve, point } => if alg == (match curve { .P256 => "ES256", .P384 => "ES384" }) { .Some(verify_ec(curve, point, digest, sig)) } else { .None },
+        }
+        if good == .Some(true) { return }
+        tried = tried || good is .Some(_)
+    }
+    if tried && id.len() > 0 { fail bad("the token's signature is wrong") }
+    fail .NewKey
+}
+
+/// Strict JWKS parser: enforces `key_ops` (if present) includes `"verify"` and rejects duplicate non-empty `kid`.
+pub fn read_keys_strict(json: [u8]) -> Vec<Key> fails { BadDocument } {
+    let out: Vec<Key> = []
+    let seen: Vec<str> = []
+    let c: std.json.Cursor = std.json.Cursor.new(json)
+    try {
+        let all: std.json.Cursor = c.field("keys")?
+        while all.next_elem()? is .Some(k) {
+            if !key_ops_allow_verify(k) { continue }
+            if read_key(k) is .Some(key) && out.len() < MOST_KEYS {
+                if key.id.len() > 0 && seen.contains(key.id) { fail BadDocument { what: "the provider's JWKS has duplicate kid ${key.id}" } }
+                if key.id.len() > 0 { seen.push(key.id.clone()) }
+                out.push(key)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadDocument { what: "the provider's keys can't be read" }
+        e => fail e
+    }
+    if out.len() == 0 { fail BadDocument { what: "the provider has no usable RSA or EC signing key" } }
+    out
+}
+
+priv fn key_ops_allow_verify(k: std.json.Cursor) -> bool {
+    let .Ok(.Some(ops)) = try k.get_field("key_ops") else { return true }
+    let at: std.json.Cursor = ops
+    while (try at.next_elem()) is .Ok(.Some(x)) {
+        if (try x.as_str()) is .Ok(v) && v == "verify" { return true }
+    }
+    false
+}
+
+/// Derives the public verification [[Key]] from a P-256 private scalar `d`.
+pub fn key_from_p256_scalar(kid: str, d: [u8; 32]) -> Option<Key> {
+    if !tls.p256_scalar_valid(d) { return .None }
+    let pt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65)
+    tls.p256_public(d, mut pt)
+    let point: Vec<u8> = pt.into_vec()
+    if !tls.ec_point_valid(.P256, point) { return .None }
+    .Some(Key { id: kid.clone(), alg: "ES256", is: .Ec { curve: .P256, point: point } })
+}
+
+/// Parses a private P-256 EC JWK (`{"kty":"EC","crv":"P-256","kid":"...","d":"..."}`) into `(kid, d)`.
+pub fn p256_private_from_jwk(json: [u8]) -> Option<(str, [u8; 32])> {
+    let c: std.json.Cursor = std.json.Cursor.new(json)
+    if text_at(c, "kty") != .Some("EC") || text_at(c, "crv") != .Some("P-256") { return .None }
+    let kid: str = text_at(c, "kid") ?? ""
+    if kid.len() == 0 { return .None }
+    let raw: Vec<u8> = unpadded(text_at(c, "d")?)?
+    if raw.len() != 32 { return .None }
+    let d: [u8; 32] = [0; 32]
+    for i in 0..32 { d[i] = raw[i] }
+    if !tls.p256_scalar_valid(d) { return .None }
+    .Some((kid, d))
+}
+
+/// Signs `claims_json` as a compact ES256 JWS using deterministic RFC 6979 ECDSA on P-256.
+pub fn sign_es256(kid: str, typ: str, claims_json: str, d: [u8; 32]) -> str {
+    let h: std.bytes.Bytes = std.bytes.Bytes.new()
+    h.push_str("{\"alg\":\"ES256\",\"typ\":")
+    std.json.push_str(mut h, typ)
+    if kid.len() > 0 {
+        h.push_str(",\"kid\":")
+        std.json.push_str(mut h, kid)
+    }
+    h.push_str("}")
+    let head_b64: str = base64url_encode(h.view_of())
+    let body_b64: str = base64url_encode(std.bytes.of_str(claims_json))
+    let input: str = "$head_b64.$body_b64"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(input))
+    let der: Vec<u8> = tls.ecdsa_p256_sign(d, digest)
+    let raw: Vec<u8> = der_to_raw_p256(der)
+    "$input.${base64url_encode(raw)}"
+}
+
+/// Converts a DER-encoded ECDSA P-256 signature (`SEQUENCE { INTEGER r, INTEGER s }`) to RFC 7518 64-byte `r || s`.
+priv fn der_to_raw_p256(der: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0u8 for _ in 0..64]
+    if der.len() < 8 || der[0] != 0x30 { return out }
+    let at: u64 = if (der[1] & 0x80) != 0 { 2 + (der[1] & 0x7f).to_u64() } else { 2 }
+    if at + 2 > der.len() || der[at] != 0x02 { return out }
+    let rlen: u64 = der[at + 1].to_u64()
+    at += 2
+    if at + rlen > der.len() { return out }
+    copy_be_32(der[at..at + rlen], mut out, 0)
+    at += rlen
+    if at + 2 > der.len() || der[at] != 0x02 { return out }
+    let slen: u64 = der[at + 1].to_u64()
+    at += 2
+    if at + slen > der.len() { return out }
+    copy_be_32(der[at..at + slen], mut out, 32)
+    out
+}
+
+priv fn copy_be_32(src: [u8], mut dst: Vec<u8>, offset: u64) {
+    let i: u64 = 0
+    while i < src.len() && src[i] == 0 { i += 1 }
+    let n: u64 = src.len() - i
+    if n > 32 { return }
+    let pad: u64 = 32 - n
+    for k in 0..n { dst[offset + pad + k] = src[i + k] }
+}
+
+test "ES256 sign and verify round trip" {
+    let d: [u8; 32] = [0; 32]
+    d[31] = 7
+    let .Some(k) = key_from_p256_scalar("cap-1", d) else { assert false; return }
+    let tok: str = sign_es256("cap-1", "iceblood-capability+jwt", "{\"iss\":\"iceblood\",\"sub\":\"alice\",\"exp\":2000}", d)
+    assert peek_issuer(tok) == .Some("iceblood")
+    let raw: Vec<u8> = verify_raw(tok, [k], ["ES256"], ["iceblood-capability+jwt"])?
+    assert std.text.from_utf8_lossy(raw).contains("\"sub\":\"alice\"")
+}
