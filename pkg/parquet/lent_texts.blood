@@ -5,19 +5,38 @@ namespace parquet;
 
 /// [[cursor_read_some_ids]] for a batch that `names` has no strings of yet. If its rows have long strings in one page of plain values, `names`
 /// takes that page over instead of copying them. [[cursor_take_back]] has to follow before anything else is read.
-@overflow(wrap)
 pub fn cursor_lend_ids(mut c: ColumnCursor, file: Source, n: u64, mut names: StrTable, mut out: [u32], sel: [u64]) fails { Error }
     requires n <= BATCH && n <= out.len()
+{ cursor_lend_holding(mut c, file, n, mut names, mut out, sel, false)? }
+
+/// [[cursor_read_holding]] for a batch whose strings can stay in plain pages instead of being copied into `names`.
+/// Supports unfiltered plain pages and non-empty filters (`filled` or `c.wants` being `x <> ''`).
+/// [[cursor_take_back]] has to follow before anything else is read.
+@overflow(wrap)
+pub fn cursor_lend_holding(mut c: ColumnCursor, file: Source, n: u64, mut names: StrTable, mut out: [u32], sel: [u64], filled: bool) fails { Error }
+    requires n <= BATCH && n <= out.len()
 {
-    if n == 0 || !names.copied || names.ceded || c.pt != .ByteArray || c.once || c.wants is .Some(_) || names.kept != names.ends.len() || names.places.len() > 0 {
-        return cursor_read_some_ids(mut c, file, n, mut names, mut out, sel, [])?
+    let non_empty: bool = filled || (if c.wants is .Some(t) { is_non_empty_test(t) } else { false })
+    let other_test: bool = c.wants is .Some(_) && !non_empty
+    if n == 0 || !names.copied || names.ceded || c.pt != .ByteArray || c.once || other_test || names.kept != names.ends.len() + names.kept_places || names.places.len() != names.kept_places || names.splits.len() != names.kept_splits {
+        return cursor_read_holding(mut c, file, n, mut names, mut out, sel, [], .None, filled, .None)?
     }
     let rows: u64 = lent_segment(mut c, file, n)?
     let words: [u64; 64] = [0u64; 64]
-    if !lends(c) || rows < n && !all_wanted(sel, 0, n) { return cursor_read_some_ids(mut c, file, n, mut names, mut out, sel, [])? }
+    if !lends(c, non_empty) || rows < n && !all_wanted(sel, 0, n) {
+        return cursor_read_holding(mut c, file, n, mut names, mut out, sel, [], .None, filled, .None)?
+    }
     let at: u64 = 0
     let maps: Option<[std.ReadMap]> = if file.pinned is .Some(p) { p.maps } else { .None }
     let held_mode: bool = c.out is .Some(_) || c.out_mapped is .Some(_)
+    let split0: u64 = names.splits.len()
+    let places0: u64 = names.places.len()
+    let maps0: u64 = names.mapped_spans.len()
+    if held_mode && names.lent_pages.len() < split0 {
+        names.lent_pages.reserve(split0 - names.lent_pages.len())
+        while names.lent_pages.len() < split0 { names.lent_pages.push((0, 0)) }
+    }
+    let track_lent: bool = held_mode || names.lent_pages.len() > 0
     loop {
         let nn: u64 = cursor_non_null(c, rows)
         let some: bool = rows == n && wanted_values(c, sel, 0, n, mut words)
@@ -27,14 +46,20 @@ pub fn cursor_lend_ids(mut c: ColumnCursor, file: Source, n: u64, mut names: Str
         // A page from the cache isn't in the processor's caches yet.
         if c.out is .Some(_) || mapped is .Some(_) { c.warmth += warm(src, c.val_at, c.val_at + std.num.min((c.val_end - c.val_at) / std.num.max(c.page_left, 1) * rows, c.val_end - c.val_at)) }
         if !c.zstd_frame.is_done() {
-            c.val_at = place_strings_streaming(mut c, file, nn, if some { words[0..64] } else { words[0..0] }, names.kept, mut names.places, mut out[at..at + rows])?
+            c.val_at = place_strings_streaming(mut c, file, nn, if some { words[0..64] } else { words[0..0] }, names.ends.len(), non_empty, mut names.places, mut out[at..at + rows])?
             if rows == c.page_left { cursor_zstd_finish(mut c, file)? }
+        } else if non_empty {
+            c.val_at = place_non_empty(src[0..c.val_end], c.val_at, nn, if some { words[0..64] } else { words[0..0] }, names.ends.len(), mut names.places, mut out[at..at + rows])?
         } else {
-            c.val_at = place_strings(src[0..c.val_end], c.val_at, nn, if some { words[0..64] } else { words[0..0] }, names.kept, mut names.places, mut out[at..at + rows])?
+            c.val_at = place_strings(src[0..c.val_end], c.val_at, nn, if some { words[0..64] } else { words[0..0] }, names.ends.len(), mut names.places, mut out[at..at + rows])?
         }
         if split > 0 { for i in before..names.places.len() { names.places[i] = names.places[i] | split << PLACE_BITS } }
         if !c.all_valid { spread_ids(c.sc.def_bits, c.page_row, nn, rows, mut out[at..at + rows]) }
-        if c.out is .Some(h) { names.lent_pages.push((c.file, h)) } else if mapped is .Some(mp) { names.lent_pages.push((c.file, mp.home)) }
+        if track_lent {
+            if c.out is .Some(h) { names.lent_pages.push((c.file, h)) }
+            else if mapped is .Some(mp) { names.lent_pages.push((c.file, mp.home)) }
+            else { names.lent_pages.push((0, 0)) }
+        }
         cursor_advance(mut c, rows)
         at += rows
         if at == n { break }
@@ -53,21 +78,30 @@ pub fn cursor_lend_ids(mut c: ColumnCursor, file: Source, n: u64, mut names: Str
             }
         }
         let next_held: bool = c.out is .Some(_) || c.out_mapped is .Some(_)
-        if !lends(c) || next_held != held_mode {
-            copy_lent(mut names, maps)
-            for k in 0..names.splits.len() {
+        if !lends(c, non_empty) || next_held != held_mode {
+            let lent_end: u64 = names.splits.len()
+            copy_lent(mut names, maps, split0, places0)
+            for k in split0..lent_end {
                 let slot: u32 = names.splits[k].map_slot
-                if held_mode && slot != NO_SPLIT {
-                    let (m, off, len): (u64, u64, u64) = names.mapped_spans[slot.to_u64()]
-                    c.done_mapped.push(MappedPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, map: m, at: off, len: len })
-                } else if held_mode {
-                    c.done.push(HeldPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, bytes: std.mem.take(mut names.splits[k].bytes) })
+                if held_mode && k < names.lent_pages.len() && names.lent_pages[k].0 != 0 {
+                    if slot != NO_SPLIT {
+                        let (m, off, len): (u64, u64, u64) = names.mapped_spans[slot.to_u64()]
+                        c.done_mapped.push(MappedPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, map: m, at: off, len: len })
+                    } else {
+                        c.done.push(HeldPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, bytes: std.mem.take(mut names.splits[k].bytes) })
+                    }
                 }
             }
-            names.splits.clear()
-            names.mapped_spans.clear()
-            names.lent_pages.clear()
-            return cursor_read_some_ids(mut c, file, n - at, mut names, mut out[at..n], [], [])?
+            if places0 == 0 {
+                names.splits.truncate(split0)
+                names.mapped_spans.truncate(maps0)
+                if names.lent_pages.len() > split0 { names.lent_pages.truncate(split0) }
+            } else {
+                // `copy_lent` appended copied strings into `apart` splits after `lent_end`; drop only the raw lent page buffers.
+                for k in split0..lent_end { names.splits[k] = Split {} }
+                if names.lent_pages.len() > split0 { names.lent_pages.truncate(split0) }
+            }
+            return cursor_read_holding(mut c, file, n - at, mut names, mut out[at..n], [], [], .None, filled, .None)?
         }
     }
     if c.out_mapped is .Some(mp) {
@@ -75,49 +109,98 @@ pub fn cursor_lend_ids(mut c: ColumnCursor, file: Source, n: u64, mut names: Str
         names.mapped_spans.push((mp.map, mp.at, mp.len))
         names.splits.push(Split { map_slot: slot })
     } else { names.splits.push(Split { bytes: std.mem.take(mut c.sc.page_buf) }) }
+    c.batch_lent = true
 }
 
-/// Whether the cursor is on a page of long plain strings in its own buffer or a kept shared mapping.
-priv fn lends(c: ColumnCursor) -> bool { c.mode == .Plain && (c.in_buf || c.out_mapped is .Some(_)) && c.val_end - c.val_at > c.page_left * SHORT_COPIED }
+/// Whether the cursor is on a plain string page that should be lent without copying: always for held cached
+/// pages and non-empty-filtered pages (where many empty strings lower average bytes/row), otherwise long strings.
+priv fn lends(c: ColumnCursor, non_empty: bool) -> bool {
+    c.mode == .Plain && (c.in_buf || c.out_mapped is .Some(_)) && (c.out is .Some(_) || c.out_mapped is .Some(_) || non_empty || c.val_end - c.val_at > c.page_left * SHORT_COPIED)
+}
 
 /// Copies the strings of the batch that are in pages into the table, for a batch that ends on another kind of page.
-priv fn copy_lent(mut names: StrTable, maps: Option<[std.ReadMap]>) {
-    // Each keeps its number, which counts on from the strings that stay.
-    let places: Vec<u64> = std.mem.take(mut names.places)
-    for x in places {
+priv fn copy_lent(mut names: StrTable, maps: Option<[std.ReadMap]>, split0: u64, places0: u64) {
+    if places0 == 0 {
+        // Each keeps its number, which counts on from the strings that stay.
+        let places: Vec<u64> = std.mem.take(mut names.places)
+        for x in places {
+            let k: u64 = x >> PLACE_BITS
+            let slot: u32 = names.splits[k].map_slot
+            let buf: [u8] = if slot != NO_SPLIT {
+                let (m, at, len): (u64, u64, u64) = names.mapped_spans[slot.to_u64()]
+                let .Some(ms) = maps else { assert false; return }
+                assert m < ms.len()
+                ms[m].view_of()[at..at + len]
+            } else { names.splits[k].bytes }
+            names.bytes.push_bytes(text_at(buf, x & PLACE_MASK))
+            names.ends.push(names.bytes.len())
+        }
+        return
+    }
+    let _ = split0
+    // Keep existing lasting `places[0..places0]` IDs intact by copying `places[places0..]` into `apart` splits.
+    let copy_buf: Vec<u8> = []
+    for i in places0..names.places.len() {
+        let x: u64 = names.places[i]
         let k: u64 = x >> PLACE_BITS
         let slot: u32 = names.splits[k].map_slot
-        let buf: [u8] = if slot != NO_SPLIT {
+        let s: [u8] = if slot != NO_SPLIT {
             let (m, at, len): (u64, u64, u64) = names.mapped_spans[slot.to_u64()]
             let .Some(ms) = maps else { assert false; return }
             assert m < ms.len()
-            ms[m].view_of()[at..at + len]
-        } else { names.splits[k].bytes }
-        names.bytes.push_bytes(text_at(buf, x & PLACE_MASK))
-        names.ends.push(names.bytes.len())
+            text_at(ms[m].view_of()[at..at + len], x & PLACE_MASK)
+        } else { text_at(names.splits[k].bytes, x & PLACE_MASK) }
+        copy_buf.clear()
+        copy_buf.push_bytes(s)
+        names.places[i] = names.put_apart(copy_buf)
     }
 }
 
 /// Ends the batch of [[cursor_lend_ids]]: `names` loses the strings that it had only for that batch, and `c` gets its page again. Pages that
 /// it is done with wait for [[cursor_done_pages]] or [[cursor_done_mapped]].
 pub fn cursor_take_back(mut c: ColumnCursor, mut names: StrTable) {
-    if !names.copied || names.splits.len() == 0 { return }
-    let last: u64 = names.splits.len() - 1
-    let held_mode: bool = names.lent_pages.len() > 0
-    for k in 0..last {
-        let slot: u32 = names.splits[k].map_slot
-        if held_mode && slot != NO_SPLIT {
-            let (m, off, len): (u64, u64, u64) = names.mapped_spans[slot.to_u64()]
-            c.done_mapped.push(MappedPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, map: m, at: off, len: len })
-        } else if held_mode {
-            c.done.push(HeldPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, bytes: std.mem.take(mut names.splits[k].bytes) })
+    if !names.copied { return }
+    let split0: u64 = names.kept_splits
+    if c.batch_lent && names.splits.len() > split0 {
+        let last: u64 = names.splits.len() - 1
+        for k in split0..last {
+            if k < names.lent_pages.len() && names.lent_pages[k].0 != 0 {
+                let slot: u32 = names.splits[k].map_slot
+                if slot != NO_SPLIT {
+                    let (m, off, len): (u64, u64, u64) = names.mapped_spans[slot.to_u64()]
+                    c.done_mapped.push(MappedPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, map: m, at: off, len: len })
+                } else {
+                    c.done.push(HeldPage { file: names.lent_pages[k].0, home: names.lent_pages[k].1, bytes: std.mem.take(mut names.splits[k].bytes) })
+                }
+            }
         }
+        if names.splits[last].map_slot == NO_SPLIT { c.sc.page_buf = std.mem.take(mut names.splits[last].bytes) }
+        c.batch_lent = false
     }
-    if names.splits[last].map_slot == NO_SPLIT { c.sc.page_buf = std.mem.take(mut names.splits[last].bytes) }
-    names.splits.clear()
-    names.mapped_spans.clear()
-    names.places.clear()
-    names.lent_pages.clear()
+    if names.splits.len() > split0 || names.places.len() > names.kept_places {
+        names.splits.truncate(split0)
+        names.mapped_spans.truncate(names.kept_maps)
+        names.places.truncate(names.kept_places)
+        if names.lent_pages.len() > split0 { names.lent_pages.truncate(split0) }
+        names.apart = NO_PAGE
+    }
+}
+
+/// Reclaims a dictionary page lent to `names` at the end of a unit. Returns whether a dictionary was reclaimed.
+pub fn cursor_take_back_dict(mut c: ColumnCursor, mut names: StrTable) -> bool {
+    if !c.dict_lent { return false }
+    let split: u64 = c.dict_lent_split
+    if c.dict_out_mapped is .Some(mp) {
+        c.done_mapped.push(mp)
+        c.dict_out_mapped = .None
+    } else if c.dict_out is .Some(h) {
+        c.done.push(HeldPage { file: c.file, home: h, bytes: std.mem.take(mut names.splits[split].bytes), head: std.mem.take(mut c.dict_out_head) })
+        c.dict_out = .None
+    } else if split < names.splits.len() && names.splits[split].map_slot == NO_SPLIT {
+        c.sc.dict_buf = std.mem.take(mut names.splits[split].bytes)
+    }
+    c.dict_lent = false
+    true
 }
 
 /// Notes where the `n` plain strings at `from` in `src` are and numbers them from `first`, the empty ones as the first of them. Those that `wanted` leaves
@@ -146,6 +229,74 @@ priv fn place_strings(src: [u8], from: u64, n: u64, wanted: [u64], first: u64, m
             places.push(p)
         }
         p += size
+    }
+    p
+}
+
+/// [[place_strings]] for non-empty-filtered plain pages (`x <> ''`): empty strings and unwanted rows get [[NO_ID]]
+/// without copying or pushing to `places`. Skips runs of 4 consecutive empty strings (16 zero bytes) at a time.
+@overflow(wrap)
+priv fn place_non_empty(src: [u8], from: u64, n: u64, wanted: [u64], first: u64, mut places: Vec<u64>, mut out: [u32]) -> u64 fails { Error }
+    requires n <= out.len()
+{
+    let p: u64 = from
+    let end: u64 = src.len()
+    let id: u64 = first + places.len()
+    std.slice.fill<u32>(mut out[0..n], NO_ID)
+    if wanted.len() == 0 {
+        let i: u64 = 0
+        while i < n {
+            while i + 4 <= n && p + 16 <= end && (std.bytes.load_u64_le(src, p) | std.bytes.load_u64_le(src, p + 8)) == 0 {
+                p += 16
+                i += 4
+            }
+            if i >= n { break }
+            if end < 4 || p > end - 4 {
+                places.clear()
+                fail .Truncated
+            }
+            let size: u64 = std.bytes.load_u32_le(src, p).to_u64()
+            p += 4
+            if size > end - p {
+                places.clear()
+                fail .Truncated
+            }
+            if size > 0 {
+                out[i] = id.to_u32()
+                id += 1
+                places.push(p)
+                p += size
+            }
+            i += 1
+        }
+        return p
+    }
+    let i: u64 = 0
+    while i < n {
+        while i + 4 <= n && p + 16 <= end && (std.bytes.load_u64_le(src, p) | std.bytes.load_u64_le(src, p + 8)) == 0 {
+            p += 16
+            i += 4
+        }
+        if i >= n { break }
+        if end < 4 || p > end - 4 {
+            places.clear()
+            fail .Truncated
+        }
+        let size: u64 = std.bytes.load_u32_le(src, p).to_u64()
+        p += 4
+        if size > end - p {
+            places.clear()
+            fail .Truncated
+        }
+        if size > 0 {
+            if bitset_test(wanted, i) {
+                out[i] = id.to_u32()
+                id += 1
+                places.push(p)
+            }
+            p += size
+        }
+        i += 1
     }
     p
 }
@@ -303,7 +454,7 @@ priv fn cursor_zstd_finish(mut c: ColumnCursor, file: Source) fails { Error } {
 /// so each batch's string bytes stay hot in L2 cache for subsequent hashing and interning.
 @overflow(wrap)
 priv fn place_strings_streaming(
-    mut c: ColumnCursor, file: Source, n: u64, wanted: [u64], first: u64, mut places: Vec<u64>, mut out: [u32],
+    mut c: ColumnCursor, file: Source, n: u64, wanted: [u64], first: u64, non_empty: bool, mut places: Vec<u64>, mut out: [u32],
 ) -> u64 fails { Error }
     requires n <= out.len()
 {
@@ -320,11 +471,18 @@ priv fn place_strings_streaming(
                 let size: u64 = std.bytes.load_u32_le(buf, p).to_u64()
                 let next: u64 = p + 4 + size
                 if next > decoded { break }
-                if size == 0 && empty != NO_ID {
-                    out[i] = empty
+                if size == 0 {
+                    if non_empty {
+                        out[i] = NO_ID
+                    } else if empty != NO_ID {
+                        out[i] = empty
+                    } else {
+                        out[i] = (first + places.len()).to_u32()
+                        empty = out[i]
+                        places.push(p + 4)
+                    }
                 } else {
                     out[i] = (first + places.len()).to_u32()
-                    if size == 0 { empty = out[i] }
                     places.push(p + 4)
                 }
                 p = next
@@ -357,11 +515,18 @@ priv fn place_strings_streaming(
                     fail .Truncated
                 }
             }
-            if size == 0 && empty != NO_ID {
-                out[i] = empty
+            if size == 0 {
+                if non_empty {
+                    out[i] = NO_ID
+                } else if empty != NO_ID {
+                    out[i] = empty
+                } else {
+                    out[i] = (first + places.len()).to_u32()
+                    empty = out[i]
+                    places.push(p)
+                }
             } else {
                 out[i] = (first + places.len()).to_u32()
-                if size == 0 { empty = out[i] }
                 places.push(p)
             }
             p += size
@@ -396,7 +561,7 @@ priv fn place_strings_streaming(
                 fail .Truncated
             }
         }
-        if !bitset_test(wanted, i) { out[i] = NO_ID } else if size == 0 && empty != NO_ID { out[i] = empty } else {
+        if !bitset_test(wanted, i) || (non_empty && size == 0) { out[i] = NO_ID } else if size == 0 && empty != NO_ID { out[i] = empty } else {
             out[i] = (first + places.len()).to_u32()
             if size == 0 { empty = out[i] }
             places.push(p)

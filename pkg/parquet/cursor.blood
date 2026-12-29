@@ -294,12 +294,25 @@ pub struct ColumnCursor {
     priv held: Held = Held {},
     /// Whether to take pages of plain texts out of the cache, see [[HeldPage]].
     pub holds: bool = false,
+    /// Whether to lend BYTE_ARRAY dictionary pages directly into the scan's `StrTable` without copying.
+    pub lends_dict: bool = false,
     /// Where the page in the buffer is in the file, if it was taken out.
     priv out: Option<u64> = .None,
     priv done: Vec<HeldPage> = [],
     /// The mapped shared page held in place, and finished ones waiting for [[cursor_done_mapped]].
     priv out_mapped: Option<MappedPage> = .None,
     priv done_mapped: Vec<MappedPage> = [],
+    /// Whether the current batch has a plain page buffer lent into `names.splits`.
+    priv batch_lent: bool = false,
+    /// Zero-copy BYTE_ARRAY dictionary state: raw `[u32 len][bytes]` offsets in `sc.dict_buf` or `dict_out_mapped`.
+    priv dict_in_buf: bool = false,
+    priv dict_places: Vec<u64> = [],
+    priv dict_out: Option<u64> = .None,
+    priv dict_out_head: Vec<u8> = [],
+    priv dict_out_mapped: Option<MappedPage> = .None,
+    priv dict_pin: u64 = NO_PIN,
+    priv dict_lent: bool = false,
+    priv dict_lent_split: u64 = 0,
     /// Whether the reader takes a page's strings while it is being decompressed. Only [[cursor_lend_ids]] does.
     priv streams: bool = false,
     /// The frame of a page that is decompressed as its strings are read, see [[cursor_open_zstd_stream]].
@@ -609,7 +622,10 @@ priv fn open_dict(mut c: ColumnCursor, file: Source, dh: PageHeader) -> (u64, bo
         let most: u64 = dh.uncompressed_page_size.to_u64() * 2 + d.num_values.to_u64() * (if c.loose { 24 } else { 8 })
         c.held.dict = file.take(c.held.dict, most, c.name, c.dict_home)?
     }
-    if pin != NO_PIN { return (pin, false, false) }
+    if pin != NO_PIN {
+        if c.holds && !(c.text && file.verify != .Never) { let _ = hold_mapped_dict(mut c, file, dh, pin) }
+        return (pin, false, false)
+    }
     if c.pre_dict is .Some(_) && c.codec != .Uncompressed && c.crypto is .None {
         if std.mem.take(mut c.pre_dict) is .Some(pd) {
             if !pd.loaded && pd.dict_buf.len() == size && pd.home == c.dict_home {
@@ -620,6 +636,7 @@ priv fn open_dict(mut c: ColumnCursor, file: Source, dh: PageHeader) -> (u64, bo
             c.pre_dict = .Some(move pd)
         }
     }
+    if c.holds && !(c.text && file.verify != .Never) && check_out_dict(mut c, file, dh) { return (NO_PIN, false, false) }
     let wanted: bool = ask_kept(file, c.codec, c.file, c.dict_home, packed, size, true, mut c.sc, mut c.stats)
     (NO_PIN, wanted, !c.sc.unpacked && file.verify != .Never)
 }
@@ -627,6 +644,95 @@ priv fn open_dict(mut c: ColumnCursor, file: Source, dh: PageHeader) -> (u64, bo
 priv fn note_dict_open(mut c: ColumnCursor, dt: u64, from_cache: bool, kept_now: bool) {
     c.open_ns += dt
     if !from_cache && !kept_now { c.dict_reopen_ns += dt }
+}
+
+/// High bit in [[ColumnCursor.dict_places]] marking an empty string so [[lend_dictionary]] skips reading the page bytes.
+priv const DICT_EMPTY_BIT: u64 = 1u64 << 63
+
+/// Validates and indexes a raw plain `BYTE_ARRAY` dictionary payload in place without copying string bytes.
+@overflow(wrap)
+priv fn index_dict_payload(payload: [u8], count: u64, mut places: Vec<u64>) fails { Error } {
+    let plen: u64 = payload.len()
+    if count > plen / 4 { fail .InvalidDictionary }
+    places.clear()
+    places.reserve(count)
+    let pos: u64 = 0
+    for _ in 0..count {
+        if plen - pos < 4 { fail .InvalidDictionary }
+        let slen: u64 = std.bytes.load_u32_le(payload, pos).to_u64()
+        pos += 4
+        if slen > plen - pos { fail .InvalidDictionary }
+        places.push(if slen == 0 { pos | DICT_EMPTY_BIT } else { pos })
+        pos += slen
+    }
+}
+
+/// Copies an in-place indexed dictionary into `sc.dict_str_data` / `sc.dict_str_off` when a fallback reader needs flat dictionary bytes.
+priv fn materialize_dict_str(mut c: ColumnCursor, file: Source) {
+    if !c.dict_in_buf || c.dict_lent { return }
+    let src: [u8] = if c.dict_out_mapped is .Some(_) { page_bytes(false, [], file, c.dict_pin) } else { c.sc.dict_buf }
+    let n: u64 = c.dict_len
+    c.sc.dict_str_data.clear()
+    c.sc.dict_str_off.clear()
+    c.sc.dict_str_off.reserve(n + 1)
+    c.sc.dict_str_off.push(0)
+    for i in 0..n {
+        let p: u64 = c.dict_places[i] & PLACE_MASK
+        let slen: u64 = std.bytes.load_u32_le(src, p - 4).to_u64()
+        c.sc.dict_str_data.push_bytes(src[p..p + slen])
+        c.sc.dict_str_off.push(c.sc.dict_str_data.len())
+    }
+    c.dict_in_buf = false
+}
+
+/// Lends an in-place indexed dictionary buffer directly into `names` as a lasting split, avoiding copies into `dict_str_data` and `names.bytes`.
+@overflow(wrap)
+priv fn lend_dictionary(mut c: ColumnCursor, mut names: StrTable, drop_empty: bool) {
+    let split_idx: u64 = names.splits.len()
+    let split_hi: u64 = split_idx << PLACE_BITS
+    let base_id: u64 = names.ends.len()
+    let n: u64 = c.dict_len
+    c.remap.reserve(n)
+    names.places.reserve(n)
+    if drop_empty {
+        for i in 0..n {
+            let p: u64 = c.dict_places[i]
+            if (p & DICT_EMPTY_BIT) != 0 {
+                c.remap.push(NO_ID)
+            } else {
+                c.remap.push((base_id + names.places.len()).to_u32())
+                names.places.push(split_hi | p)
+            }
+        }
+    } else {
+        for i in 0..n {
+            c.remap.push((base_id + names.places.len()).to_u32())
+            names.places.push(split_hi | (c.dict_places[i] & PLACE_MASK))
+        }
+    }
+    let is_held: bool = c.dict_out is .Some(_) || c.dict_out_mapped is .Some(_)
+    if is_held && names.lent_pages.len() < split_idx {
+        names.lent_pages.reserve(split_idx - names.lent_pages.len())
+        while names.lent_pages.len() < split_idx { names.lent_pages.push((0, 0)) }
+    }
+    if c.dict_out_mapped is .Some(mp) {
+        let slot: u32 = names.mapped_spans.len().to_u32()
+        names.mapped_spans.push((mp.map, mp.at, mp.len))
+        names.splits.push(Split { map_slot: slot })
+        names.lent_pages.push((c.file, mp.home))
+    } else if c.dict_out is .Some(h) {
+        names.splits.push(Split { bytes: std.mem.take(mut c.sc.dict_buf) })
+        names.lent_pages.push((c.file, h))
+    } else {
+        names.splits.push(Split { bytes: std.mem.take(mut c.sc.dict_buf) })
+        if names.lent_pages.len() > 0 { names.lent_pages.push((0, 0)) }
+    }
+    names.kept_splits = names.splits.len()
+    names.kept_places = names.places.len()
+    names.kept_maps = names.mapped_spans.len()
+    names.kept = names.ends.len() + names.kept_places
+    c.dict_lent = true
+    c.dict_lent_split = split_idx
 }
 
 priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
@@ -708,6 +814,27 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
         if c.change == .FromSpans { spans_of_words(mut c.sc.dict_i64.slice_mut(0, n), mut c.dict_high) }
         if c.change == .FromHalves { convert_units(c.change, mut c.sc.dict_i64.slice_mut(0, n))? }
         c.dict_len = n
+    } else if c.pt == .ByteArray && !c.raw && !c.loose && !(c.text && file.verify != .Never) && (c.dict_out is .Some(_) || c.dict_out_mapped is .Some(_) || (c.lends_dict && pin == NO_PIN && (if c.wants is .Some(t) { is_non_empty_test(t) } else { false }))) {
+        let .Some(d) = dh.dictionary else { fail .InvalidDictionary }
+        if d.encoding != .Plain && d.encoding != .PlainDictionary { fail .UnsupportedEncoding { code: encoding_code(d.encoding) } }
+        let cnt: u64 = d.num_values.to_u64()
+        if cnt > MAX_PAGE_VALUES { fail .SizeLimit { what: "values in a page", size: cnt, most: MAX_PAGE_VALUES } }
+        let uncomp: u64 = dh.uncompressed_page_size.to_u64()
+        if uncomp > MAX_PAGE_BYTES { fail .SizeLimit { what: "bytes in a page", size: uncomp, most: MAX_PAGE_BYTES } }
+        if c.dict_out is .None && c.dict_out_mapped is .None {
+            if c.codec == .Uncompressed {
+                if body.len() != uncomp { fail .InvalidDictionary }
+                c.sc.dict_buf.clear()
+                c.sc.dict_buf.push_bytes(body)
+            } else if !c.sc.unpacked {
+                if uncomp > most_unpacked(c.codec, body.len()) { fail .InvalidDictionary }
+                unpack(c.codec, body, uncomp, true, mut c.sc)?
+            }
+        }
+        let payload: [u8] = if c.dict_out_mapped is .Some(_) { page_bytes(false, [], file, pin) } else { c.sc.dict_buf[0..uncomp] }
+        index_dict_payload(payload, cnt, mut c.dict_places)?
+        c.dict_len = cnt
+        c.dict_in_buf = true
     } else {
         c.dict_len = if pin == NO_PIN { load_dictionary_page(dh, body, c.codec, c.pt, mut c.sc)? } else { load_dictionary_page(dh, page_bytes(false, [], file, pin), .Uncompressed, c.pt, mut c.sc)? }
         if c.text && file.verify != .Never { check_texts(c.name, c.sc.dict_str_data[0..c.sc.dict_str_off[c.dict_len]], c.sc.dict_str_off[0..c.dict_len + 1])? }
@@ -1610,12 +1737,19 @@ pub fn cursor_read_valid(mut c: ColumnCursor, file: Source, n: u64, mut valid: [
 priv const UNASKED: u32 = 0xffff_fffd
 
 /// Numbers all strings of the chunk's dictionary, unless that is done. With `filled`, the empty one reads as [[NO_ID]].
-priv fn number_dictionary(mut c: ColumnCursor, given: Option<view StrTable>, mut names: StrTable, among: [u64], what: Option<view Needle>, filled: bool, edge: Option<view Edge>) {
+priv fn number_dictionary(mut c: ColumnCursor, file: Source, given: Option<view StrTable>, mut names: StrTable, among: [u64], what: Option<view Needle>, filled: bool, edge: Option<view Edge>) {
     if c.remap_ready { return }
     // Those that were asked for alone may get a second number. A table that isn't loose finds the first again.
     c.remap.clear()
     c.remap_ready = true
-    if what is .Some(_) || edge is .Some(_) || c.wants is .Some(_) || names.measured || names.dull_without is .Some(_) {
+    let non_empty_wants: bool = if c.wants is .Some(t) { is_non_empty_test(t) } else { false }
+    let dict_held: bool = c.dict_out is .Some(_) || c.dict_out_mapped is .Some(_)
+    if c.dict_in_buf && (dict_held || filled || non_empty_wants) && names.copied && !names.ceded && names.loose && !names.measured && names.dull_without is .None && given is .None && among.len() == 0 && what is .None && edge is .None && (c.wants is .None || non_empty_wants) && c.dict_len > LONG_DICT && names.kept == names.ends.len() + names.kept_places && names.places.len() == names.kept_places && names.splits.len() == names.kept_splits {
+        lend_dictionary(mut c, mut names, filled || non_empty_wants)
+        return
+    }
+    if c.dict_in_buf { materialize_dict_str(mut c, file) }
+    if what is .Some(_) || edge is .Some(_) || (c.wants is .Some(_) && !non_empty_wants) || names.measured || names.dull_without is .Some(_) {
         number_wanted(mut c, given, mut names, among, what, filled, edge)
         return
     }
@@ -1623,12 +1757,26 @@ priv fn number_dictionary(mut c: ColumnCursor, given: Option<view StrTable>, mut
     // A dictionary with nearly as many strings as rows holds few that others do. Nor is it worth finding those that will be
     // looked up again anyway, in a table that is often smaller.
     if given is .Some(t) { t.find_run(c.sc.dict_str_data, ends, among, mut c.remap) } else if names.loose && c.dict_len > LONG_DICT && (names.copied || c.dict_len * 8 > c.rows_left) { names.add_run(c.sc.dict_str_data, ends, among, mut c.remap) } else if names.loose { names.load_run(c.sc.dict_str_data, ends, among, mut c.remap) } else { names.intern_run(c.sc.dict_str_data, ends, among, mut c.remap) }
-    if filled { for i in 0..c.dict_len { if ends[i] == ends[i + 1] { c.remap[i] = NO_ID } } }
+    if filled || non_empty_wants { for i in 0..c.dict_len { if ends[i] == ends[i + 1] { c.remap[i] = NO_ID } } }
 }
 
 /// Numbers the strings of the first `m` codes that were picked, and leaves the rest of the dictionary alone.
-priv fn number_picked(mut c: ColumnCursor, m: u64, given: Option<view StrTable>, mut names: StrTable, among: [u64], what: Option<view Needle>, filled: bool, edge: Option<view Edge>) {
+@overflow(wrap)
+priv fn number_picked(mut c: ColumnCursor, file: Source, m: u64, given: Option<view StrTable>, mut names: StrTable, among: [u64], what: Option<view Needle>, filled: bool, edge: Option<view Edge>) {
     if c.remap.len() == 0 { c.remap = Vec.filled<u32>(c.dict_len, UNASKED) }
+    if c.dict_in_buf {
+        let src: [u8] = if c.dict_out_mapped is .Some(_) { page_bytes(false, [], file, c.dict_pin) } else { c.sc.dict_buf }
+        for k in 0..m {
+            let code: u64 = c.codes[k].to_u64()
+            if c.remap[code] != UNASKED { continue }
+            let raw: u64 = c.dict_places[code]
+            let p: u64 = raw & PLACE_MASK
+            let slen: u64 = if (raw & DICT_EMPTY_BIT) != 0 { 0 } else { std.bytes.load_u32_le(src, p - 4).to_u64() }
+            let x: [u8] = src[p..p + slen]
+            c.remap[code] = if (filled && slen == 0) || (if c.wants is .Some(t) { !t.wants(x) } else { false }) || !bloom_has_text(among, x) || (if what is .Some(w) { !w.is_in(x) } else { false }) || (if edge is .Some(e) { e.is_passed_by(x) } else { false }) { NO_ID } else if given is .Some(t) { t.find(x) ?? NO_ID } else { names.number(x) }
+        }
+        return
+    }
     for k in 0..m {
         let code: u64 = c.codes[k].to_u64()
         if c.remap[code] != UNASKED { continue }
@@ -1718,22 +1866,22 @@ priv fn number_strings(
         if c.mode == .Dict {
             // Few rows of a long dictionary need few of its strings.
             let long: bool = !c.remap_ready && c.dict_len > LONG_DICT
-            if !long { number_dictionary(mut c, given, mut names, among, what, filled, edge) }
+            if !long { number_dictionary(mut c, file, given, mut names, among, what, filled, edge) }
             if cursor_pick(mut c, file, rows, sel, at, mut unused)? is .Some(m) {
                 for i in at..at + rows { out[i] = NULL_ID }
-                if long { number_picked(mut c, m, given, mut names, among, what, filled, edge) }
+                if long { number_picked(mut c, file, m, given, mut names, among, what, filled, edge) }
                 scatter_u32(c.codes[0..m], c.remap, c.picked, mut out)
                 cursor_advance(mut c, rows)
                 at += rows
                 continue
             }
-            if long && c.by_need == 0 { number_dictionary(mut c, given, mut names, among, what, filled, edge) }
+            if long && c.by_need == 0 { number_dictionary(mut c, file, given, mut names, among, what, filled, edge) }
         }
         let nn: u64 = cursor_non_null(c, rows)
         if c.mode == .Dict {
             cursor_codes(mut c, file, nn)?
             if !c.remap_ready && c.dict_len > LONG_DICT {
-                number_picked(mut c, nn, given, mut names, among, what, filled, edge)
+                number_picked(mut c, file, nn, given, mut names, among, what, filled, edge)
                 c.by_need -= 1
             }
             gather_u32(c.codes[0..nn], c.remap, mut out[at..at + nn])
@@ -1746,7 +1894,7 @@ priv fn number_strings(
         } else {
             let words: [u64; 64] = [0u64; 64]
             let some: bool = wanted_values(c, sel, at, rows, mut words)
-            if c.mode == .Lengths && names.loose && !names.measured && names.dull_without is .None && among.len() == 0 && what is .None && edge is .None && c.wants is .None && !some {
+            if c.mode == .Lengths && names.loose && names.is_flat() && !names.measured && names.dull_without is .None && among.len() == 0 && what is .None && edge is .None && c.wants is .None && !some {
                 let from: u64 = c.len_at
                 let p: u64 = c.val_at
                 let end: u64 = use_lengths(mut c, nn)?
