@@ -3,7 +3,7 @@ Only on Linux, which says what a process holds. Starts its own server."""
 import glob, http.client, os, socket, subprocess, sys, tempfile, time
 
 if sys.platform != 'linux': sys.exit('skipped: only on Linux')
-B = os.environ['ICEBLOOD']
+B = sys.argv[1] if len(sys.argv) > 1 else os.environ['ICEBLOOD']
 SQL = 'SELECT count(*), sum(n) FROM (SELECT i * 7919 % 100000007 AS k, count(*) AS n FROM range(30000000) t(i) GROUP BY ALL)'
 MB = 1_000_000
 
