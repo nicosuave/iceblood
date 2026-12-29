@@ -18,3 +18,4 @@ The scripts make their own small tables in the temporary directory.
 - `rowid.py BIN SEED N`: randomized differential test of `rowid` in `SELECT`, `DELETE`, `UPDATE`, and `MERGE` over a multi-file table with file pruning.
 - `session.py BIN`: scripts with `SET`, variables, macros, types, sequences, prepared statements, temporary tables, and `DESCRIBE` or `query()` in `FROM` against DuckDB, and what has to be refused. `-v` shows the errors.
 - `lambda_syntax.py BIN`: lambdas written `x -> body` and the `->` of JSON against DuckDB in each mode of `SET lambda_syntax`, with the setting's values and errors.
+- `macro_names.py BIN SEED N`: random macros whose parameters, lambdas, subqueries and callers share four names. Each call has to give what lexical scoping gives, worked out in the script, because DuckDB 2.0.1 mixes up names in nested calls. 12 s per 150 (next seed 3).

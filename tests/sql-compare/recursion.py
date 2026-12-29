@@ -6,6 +6,11 @@ import random,subprocess,sys,csv,io,duckdb,tempfile
 from concurrent.futures import ThreadPoolExecutor
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); D=tempfile.TemporaryDirectory(); F=f'{D.name}/g.parquet'
 c.execute(f"select setseed({seed%100/100})"); c.execute(f"copy (select i id, if(random()<.1,null,(random()*i)::int) up, if(random()<.2,null,'n'||(random()*20)::int) s, (random()*100)::decimal(9,2) d from range(400) t(i)) to '{F}'")
+E=f'{D.name}/edges.parquet'
+# Directed graph with cycles and multiple paths to nodes (for UNION reachability).
+c.execute(f"copy (select i::bigint src, ((i+1)%300)::bigint dst, 'e'||(i%17) tag, (date '2020-01-01' + (i%23)::int) dt, (i%19)::decimal(12,2)/4.0 dec, case when i%13=0 then null when i%13=1 then 'nan'::double when i%13=2 then -0.0::double else (i%11)::double/2.0 end dbl from range(300) t(i) "
+          f"union all select i::bigint, ((i*7+13)%300)::bigint, 'c'||(i%11), (date '2020-01-01' + (i%17)::int), (i%13)::decimal(12,2)/2.0, case when i%7=0 then 0.0::double else (i%9)::double end from range(300) t(i) "
+          f"union all select i::bigint, ((i+297)%300)::bigint, null, null, null, 'nan'::double from range(150) t(i)) to '{E}'")
 # An expression for the next value of each column: a number, a text, a decimal, a double.
 X=['x+1','x*3%101','if(i%3=0,null,x)','coalesce(x,i)','case when x>50 then x-50 else x+i end','nullif(x,7)','-x','x+length(t)','i']
 T=["t","left(t||i,8)","t||'x'","if(i%4=1,null,t)","coalesce(t,'none')","upper(t)","case when i%2=0 then 'even' else t end","'c'||x","replace(t,'1','2')","reverse(t)"]
@@ -13,7 +18,18 @@ M=['m','m+1.25','round(m,1)','if(x>3,m,null)','coalesce(m,0.5)','abs(m-i)']
 Y=['y*1.5','y+x','sqrt(abs(y))','if(i%5=0,null,y)','coalesce(y,1)','y/2']
 def num(e): return f'({e})::bigint'
 def gen_spill():
-    kind=R.randrange(5)
+    kind=R.randrange(7)
+    if kind==5:
+        # UNION recursion exceeding 1-2 MB across turns (forces Known -> disk fallback).
+        rows=R.choice([400,800,1500]); turns=R.choice([60,120])
+        return (f"with recursive r(i,n,s) as (select 0::bigint, i::bigint, 'u'||(i%29) from range({rows}) q(i) "
+                f"union select i+1, n+1, case when i%5=0 then null else left(coalesce(s,'')||'x', 24) end from r where i<{turns}) "
+                f"select count(*), sum(n), sum(length(s)) from r")
+    if kind==6:
+        # Growing-text UNION recursion whose dict crosses 1-2 MB in ~100 turns (forces Known -> disk fallback).
+        turns=R.choice([80,140])
+        return (f"with recursive r(i,s) as (select 0::bigint, repeat('a', 12000) union select i+1, s||repeat('x', 100) from r where i<{turns}) "
+                f"select count(*), sum(length(s)), max(length(s)) from r")
     if kind==0:
         # Multi-row integer recursion exceeding 1-2 MB across turns.
         rows=R.choice([500,1000,2000,3500]); turns=R.choice([120,200,350])
@@ -45,7 +61,56 @@ def gen_spill():
             f"from r join '{F}' g on g.id=(r.x*7+r.i)%400 where r.i<{turns}) "
             f"select count(*), sum(x), min(t), max(t), sum(m) from r")
 def gen():
-    mode=R.randrange(12)
+    mode=R.randrange(17)
+    if mode==12:
+        # Cyclic graph reachability with multiple paths per node (1 to 4 key columns, UNION).
+        ncols=R.choice([1,2,3,4]); seeds=R.choice([1,3,12])
+        bcols=['(i*17%300)::bigint',"case when i%3=0 then null else 'e'||(i%5) end","(date '2020-01-01' + (i%7)::int)","case when i%4=0 then -0.0::double when i%4=1 then 'nan'::double when i%4=2 then null else 0.0::double end"]
+        scols=['e.dst','e.tag','e.dt','e.dbl']
+        aggs=['count(*), sum(c0)','count(*), sum(c0), min(c1), max(c1)','count(*), sum(c0), count(c1), min(c2), max(c2)','count(*), sum(c0), count(c1), min(c2), count(c3)']
+        names=','.join(f'c{j}' for j in range(ncols))
+        extra=R.choice(['',' and random()>=0.0'])
+        return (f"with recursive r({names}) as (select {','.join(bcols[:ncols])} from range({seeds}) q(i) "
+                f"union select {','.join(scols[:ncols])} from r join '{E}' e on e.src=r.c0 where true{extra}) "
+                f"select {aggs[ncols-1]} from r")
+    if mode==13:
+        # UNION keys of 1-4 columns mixing numbers, texts, decimals, dates, doubles with nulls, NaN, -0.0.
+        ncols=R.choice([1,2,3,4]); lim=R.choice([20,80,300]); mod=R.choice([17,43,97])
+        pool_cols=[
+            ('0::bigint', lambda col: f'(c0+1)%{mod}'),
+            ("case when i%3=0 then null else 't'||(i%5) end", lambda col: f"case when c0%5=0 then null when c0%5=1 then 't'||(c0%7) else left(coalesce({col},'z')||'a', 12) end"),
+            ("1.25::decimal(18,2)", lambda col: f"case when c0%4=0 then null else ((c0%11)*0.25)::decimal(18,2) end"),
+            ("date '2024-01-01'", lambda col: f"case when c0%6=0 then null else date '2024-01-01' + ((c0%15)::int) end"),
+            ("case when i%3=0 then -0.0::double when i%3=1 then 'nan'::double else null end",
+             lambda col: "case when c0%5=0 then 0.0::double when c0%5=1 then -0.0::double when c0%5=2 then 0.0/0.0 when c0%5=3 then null else (c0%7)::double/2.0 end"),
+        ]
+        chosen=[pool_cols[0]]+R.sample(pool_cols[1:], ncols-1)
+        names=','.join(f'c{j}' for j in range(ncols))
+        base_exprs=','.join(x[0] for x in chosen)
+        step_exprs=','.join(x[1](f'c{j}') for j, x in enumerate(chosen))
+        dup_base=R.choice([True,False])
+        base_q=f"select {base_exprs} from range({R.choice([4,12])}) q(i)"
+        if dup_base: base_q=f"({base_q} union all {base_q})"
+        filt=R.choice([f'where c0<{lim}',f'where c0<{lim} and random()>=0.0'])
+        return f"with recursive r({names}) as ({base_q} union select {step_exprs} from r {filt}) select count(*), sum(c0) from r"
+    if mode==14:
+        # Deep UNION counter / modular cycle up to 3,000 turns.
+        n=R.choice([500,1500,3000]); cyc=R.choice([True,False])
+        if cyc:
+            return f"with recursive r(i,s) as (select 0::bigint, 'k0'::varchar union select (i+1)%{n}, 'k'||((i+1)%{n}) from r) select count(*), sum(i), max(s) from r"
+        return f"with recursive r(i,d,y) as (select 0::bigint, 0.50::decimal(18,2), -0.0::double union select i+1, (d+0.25)::decimal(18,2), case when i%2=0 then 0.0::double else 'nan'::double end from r where i<{n}) select count(*), sum(i), sum(d) from r"
+    if mode==15:
+        # UNION with wide 128-bit hugeints/decimals crossing 64 bits and repeating back into known values.
+        n=R.choice([8,40,150])
+        return (f"with recursive r(i,h,d) as (select 0::bigint, 5000000000000000000::hugeint, 1.50::decimal(28,2) "
+                f"union select (i+1)%{n}, case when i%5=0 then null else (5000000000000000000::hugeint + ((i+1)%{n})*3000000000000000000::hugeint) end, "
+                f"(1.50::decimal(28,2) + ((i+1)%{n})*100000000000000000.25::decimal(28,2))::decimal(28,2) from r) "
+                f"select count(*), count(h), max(h), sum(d) from r")
+    if mode==16:
+        # UNION with LIMIT / WHERE + LIMIT over duplicate base rows (single unique seed so LIMIT order is deterministic).
+        lim=R.choice([0,1,5,30,120]); filt=R.choice(['',f' where i%{R.choice([2,3,5])}=0'])
+        return (f"with recursive r(i,s) as (select 0::bigint, 'p0'::varchar from range(5) t(q) "
+                f"union select i+1, 'p'||(i+1) from r where i<500) select i, s from r{filt} limit {lim}")
     if mode==5:
         # Grow and shrink across BATCH (4096 rows), up to 10,000 rows per step.
         start=R.choice([1,500,5000,9000]); mid=R.choice([5,200,4096,6000]); lim=R.choice([3,5,7])

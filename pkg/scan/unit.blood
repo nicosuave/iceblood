@@ -450,13 +450,15 @@ priv fn check_kind(meta: parquet.FileMetaData, leaf: u64, want: Column) fails { 
 /// The part of `lo..=hi` that values in `min..=max` can reach, in millionths of `min..=max`,
 /// taking values as spread evenly. Bounds the wrong way round say nothing.
 @overflow(wrap)
-priv fn overlap_ppm(min: i64, max: i64, lo: i64, hi: i64) -> u64 {
+priv fn overlap_ppm(min: i64, max: i64, lo: i64, hi: i64, but: Option<i64> = .None) -> u64 {
     if max < min { return 1000000 }
     if max < lo || min > hi { return 0 }
     let a: i64 = if lo > min { lo } else { min }
     let b: i64 = if hi < max { hi } else { max }
     let all: f64 = (max - min).to_u64().to_f64() + 1.0
-    let part: f64 = (b - a).to_u64().to_f64() + 1.0
+    let drop: f64 = if but is .Some(v) && v >= a && v <= b { 1.0 } else { 0.0 }
+    let part: f64 = (b - a).to_u64().to_f64() + 1.0 - drop
+    if part <= 0.0 { return 0 }
     std.num.clamp((part / all * 1000000.0).to_u64(), 1, 1000000)
 }
 
@@ -934,10 +936,13 @@ priv fn all_null(meta: parquet.FileMetaData, g: u64, cm: parquet.ColumnMetaData,
 priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, df: DataFile, spec: ScanSpec, r: IntRange) -> Option<u64> {
     let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return .None }
     let .Some(st) = cm.statistics else { return .None }
-    if st.null_count is .Some(n) && all_null(meta, g, cm, n) { return .Some(0) }
+    if st.null_count is .Some(n) && all_null(meta, g, cm, n) { return .Some(if r.or_null { 1000000 } else { 0 }) }
     if !st.has_min_value || !st.has_max_value || !bounds_usable(meta.leaves[k], spec.columns[r.col]) { return .None }
-    let .Some((min, max)) = ends_of(st.min_value, st.max_value, meta.leaves[k], r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, st.nan_count)) else { return .None }
-    .Some(if members_meet(spec, r.col, min, max) { overlap_ppm(min, max, r.lo, r.hi) } else { 0 })
+    let but: Option<i64> = if st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) { .None } else { r.but }
+    let .Some((min, max)) = ends_of(st.min_value, st.max_value, meta.leaves[k], (r.hi == tabular.NAN_KEY || but is .Some(_)) && may_have_nans(df, r.col, st.nan_count)) else { return .None }
+    if !members_meet(spec, r.col, min, max) { return .Some(0) }
+    let ppm: u64 = overlap_ppm(min, max, r.lo, r.hi, but)
+    .Some(if ppm == 0 && r.or_null && may_have_nulls(meta, k, st) { 1 } else { ppm })
 }
 
 /// Whether bounds show that all values are the same one of `names`. Truncating can only pull bounds
@@ -1460,9 +1465,11 @@ priv fn open_column(u: Unit, c: u64, file: u64, bytes: parquet.Source, at: objst
         let head_only: bool = false
         let where_at: Option<u64> = at.locate(col.pages[i].offset, plen)
         if where_at is .None && bytes.has_pin(col.pages[i].offset) {
-            plen = std.num.min(plen, PAGE_HEAD)
-            where_at = at.locate(col.pages[i].offset, plen)
-            head_only = where_at is .Some(_)
+            if at.locate_prefix(col.pages[i].offset, plen) is .Some((p, have)) {
+                where_at = .Some(p)
+                plen = have
+                head_only = true
+            }
         }
         let wanted: bool = where_at is .Some(_) && any_live(u.live, from, to)
         refs.push(parquet.PageRef { rows: to - from, at: where_at ?? 0, len: plen, fetched: wanted, home: col.pages[i].offset, head_only: head_only })
@@ -1472,11 +1479,10 @@ priv fn open_column(u: Unit, c: u64, file: u64, bytes: parquet.Source, at: objst
     let dict: (u64, u64) = match at.locate(col.dict.off, col.dict.len) {
         .Some(p) => (p, col.dict.len),
         .None => if col.dict.len > 0 && bytes.has_pin(col.dict.off) {
-            let dlen: u64 = std.num.min(col.dict.len, PAGE_HEAD)
-            match at.locate(col.dict.off, dlen) {
-                .Some(p) => {
+            match at.locate_prefix(col.dict.off, col.dict.len) {
+                .Some((p, have)) => {
                     dict_head_only = true
-                    (p, dlen)
+                    (p, have)
                 }
                 .None => (0, 0),
             }
@@ -1642,9 +1648,21 @@ priv const PAGE_HEAD: u64 = 256
 /// Shorter parts of a page are read along, as a read of its own for what follows costs more.
 priv const LEAST_HOLE: u64 = 4096
 
-/// What of `at` has to be read of the file: all but what follows the header of the `wanted` pages that are decompressed at `homes`. Pages
-/// that no row is wanted of are read as well where `at` spans them, since a reader may look at them too.
-priv fn beside_homes(at: objstore.ReadPlan, wanted: Vec<objstore.Range>, homes: Vec<parquet.Home>) -> Vec<objstore.Range> {
+/// What of `at` has to be read of the file: all but what follows the header of the `wanted` pages that are decompressed at `homes`,
+/// and none of the pages whose header bytes are cached in `heads`.
+priv fn beside_homes(at: objstore.ReadPlan, wanted: Vec<objstore.Range>, homes: Vec<parquet.Home>, heads: Vec<(u64, u64, u64)> = []) -> Vec<objstore.Range> {
+    if heads.len() > 0 {
+        let out: Vec<objstore.Range> = []
+        for r in wanted {
+            if heads.any(|h: (u64, u64, u64)| -> bool { h.0 == r.off }) { continue }
+            if r.len >= PAGE_HEAD + LEAST_HOLE && homes.any(|h: parquet.Home| -> bool { h.home == r.off }) {
+                out.push(objstore.Range { off: r.off, len: PAGE_HEAD })
+            } else {
+                out.push(r)
+            }
+        }
+        return out
+    }
     let holes: Vec<objstore.Range> = [objstore.Range { off: r.off + PAGE_HEAD, len: r.len - PAGE_HEAD } for r in wanted if r.len >= PAGE_HEAD + LEAST_HOLE && homes.any(|h: parquet.Home| -> bool { h.home == r.off })]
     holes.sort_by { a, b => a.off.cmp(b.off) }
     let out: Vec<objstore.Range> = []

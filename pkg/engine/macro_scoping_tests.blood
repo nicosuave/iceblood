@@ -1,0 +1,281 @@
+/// Regression tests for macro table/scalar guards, lambda hygiene, default scoping, SQL COALESCE precedence, and catalog/schema scoping.
+namespace engine
+
+test "calling a scalar macro in FROM fails cleanly instead of panicking" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        assert complaint(["create macro add1(x) as x + 1", "select * from add1(1)"])?.contains("scalar macro")
+        assert complaint(["create macro add1(x) as x + 1", "select * from add1(1, 2)"])?.contains("scalar macro")
+        assert complaint(["create macro s.add1(x) as x + 1", "select * from s.add1(1)"])?.contains("scalar macro")
+        // A scalar macro with the same name as a built-in table macro or session view does not break FROM.
+        assert after(["create macro duckdb_functions() as 1", "select count(*) > 100 from duckdb_functions()"])? == "true"
+        assert after(["create macro histogram(x) as x + 1", "with t as (select i from range(10) r(i)) select count(*) > 0 from histogram(t, i)"])? == "true"
+        // Scalar and table macros of the same name remain independent.
+        assert after(["create macro f(x) as x + 1", "create macro f(x) as table select x * 2 as v", "select f(3), v from f(3)"])? == "4,6"
+        assert complaint(["create macro f(x) as table select x * 2 as v", "select f(3)"])?.contains("makes a table")
+    }
+}
+
+test "macro expansion is hygienic across lambdas and default arguments" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        // Caller column x is not captured by inner macro lambda parameter x.
+        assert after(["create macro add_each(a) as list_transform([1, 2], lambda x: a + x)", "select add_each(x) from (values (10)) t(x)"])? == "[11, 12]"
+        // Caller outer lambda parameter x is not captured by inner macro lambda parameter x.
+        assert after(["create macro add_each(a) as list_transform([1, 2], lambda x: a + x)", "select list_transform([10, 20], lambda x: add_each(x))"])? == "[[11, 12], [21, 22]]"
+        // Nested macros each introducing lambdas preserve both caller column and outer macro lambda parameter.
+        assert after([
+            "create macro inner_m(a) as list_transform([1, 2], lambda x: a + x)",
+            "create macro outer_m(p) as list_transform([100], lambda y: inner_m(p + y))",
+            "select outer_m(x) from (values (10)) t(x)",
+        ])? == "[[111, 112]]"
+        // Caller argument containing its own lambda keeps its local binding and shifts free variables past macro lambdas.
+        assert after([
+            "create macro add_each(a) as list_transform([1, 2], lambda x: a + x)",
+            "select add_each(list_transform([100], lambda y: x + y)[1]) from (values (10)) t(x)",
+        ])? == "[111, 112]"
+        // Macro containing both a subquery SELECT and a lambda skips both scopes for caller arguments.
+        assert after([
+            "create macro m(a) as (select list_transform([1, 2], lambda x: a + x) from (values (99)) u(x))",
+            "select m(x) from (values (10)) t(x)",
+        ])? == "[11, 12]"
+        // Aggregates inside a macro lambda still bind caller columns outside the lambda.
+        assert after([
+            "create macro m(a) as list_transform([1, 2], lambda x: sum(a) + x)",
+            "select m(x) from (values (10), (20)) t(x)",
+        ])? == "[31, 32]"
+        // A macro lambda parameter shadowing one macro parameter still keeps another macro parameter hygienic.
+        assert after([
+            "create macro m(a, b) as list_transform([1, 2], lambda a: a + b)",
+            "select m(100, a) from (values (10)) t(a)",
+        ])? == "[11, 12]"
+        // List comprehension inside a macro is hygienic.
+        assert after([
+            "create macro comp(a) as [a + x for x in [1, 2] if x > 0]",
+            "select comp(x) from (values (10)) t(x)",
+        ])? == "[11, 12]"
+        // Table macro lambda does not capture caller column argument.
+        assert after([
+            "create macro tm(a) as table select list_transform([1, 2], lambda x: a + x) as r from (values (10)) u(x)",
+            "select r from tm(x)",
+        ])? == "[11, 12]"
+        // Omitted macro default arguments are evaluated outside the caller macro's parameter scope.
+        assert after([
+            "create macro inner_m(x := current_schema) as x",
+            "create macro outer_m(current_schema) as inner_m()",
+            "select outer_m('HIJACKED')",
+        ])? == "main"
+    }
+}
+
+test "user macro named coalesce does not hijack SQL COALESCE or method-chained coalesce" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let made: Vec<str> = ["create macro \"coalesce\"(a, b) as 999"]
+        assert after(then(made, "select coalesce(null, 5)"))? == "5"
+        assert after(then(made, "select (null::integer).coalesce(1)"))? == "1"
+        assert after(then(made, "select (null::integer).\"coalesce\"(1)"))? == "1"
+        assert after(then(made, "select x.coalesce(1) from (values (null::integer)) t(x)"))? == "1"
+        assert after(then(made, "select \"coalesce\"(null, 5), main.\"coalesce\"(null, 5), main.coalesce(null, 5)"))? == "999,999,999"
+        assert after(then(made, "select array(select 1)"))? == "[1]"
+        assert after([
+            "create macro \"coalesce\"(a, b) as 999",
+            "create macro s.\"coalesce\"(a, b) as 888",
+            "select s.\"coalesce\"(null, 5), s.coalesce(null, 5), coalesce(null, 5)",
+        ])? == "888,888,5"
+    }
+}
+
+test "macros honor USE schema, search_path, TEMP, and attached databases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        // USE schema: CREATE MACRO, lookup, duckdb_functions(), DROP MACRO, and COMMENT ON MACRO.
+        assert one_by_one(d, [
+            "create schema s",
+            "create macro f() as 'from_main'",
+            "use s",
+            "create macro f() as 'from_s'",
+            "select f(), main.f(), s.f()",
+            "select database_name, schema_name, function_name from duckdb_functions() where function_name = 'f' order by 1, 2",
+            "comment on macro f is 'in s'",
+            "select schema_name, comment from duckdb_functions() where function_name = 'f' order by 1",
+            "use main",
+            "select f(), s.f()",
+            "use s",
+            "drop macro f",
+            "select f()",
+            "drop macro f",
+        ])?[4..].to_vec() == [
+            "from_s,from_main,from_s",
+            "iceberg,main,f;iceberg,s,f",
+            "",
+            "main,NULL;s,in s",
+            "",
+            "from_main,from_s",
+            "",
+            "",
+            "from_main",
+            "",
+        ]
+        // Unqualified macro in schema s does not leak to main, and s.f(5) is not misparsed as method chain f(t.s, 5).
+        let got_s: Vec<str> = one_by_one(d, [
+            "use s",
+            "create macro only_s(x) as x * 10",
+            "use main",
+            "select only_s(5)",
+            "select s.only_s(5)",
+            "create macro only_s(x) as x + 100",
+            "select s.only_s(5) from (values (1)) t(s)",
+            "drop schema s cascade",
+            "select count(*) from duckdb_functions() where function_name = 'only_s'",
+        ])?[3..].to_vec()
+        if got_s[0].starts_with("there is no function only_s") { got_s[0] = "no_fn" }
+        assert got_s == ["no_fn", "50", "", "50", "", "1"]
+        // CREATE TEMP MACRO stays in temp.main across schema/database switches.
+        let got_t: Vec<str> = one_by_one(d, [
+            "create schema s",
+            "use s",
+            "create temp macro tf() as 'temp_val'",
+            "create macro sf() as 's_val'",
+            "select database_name, schema_name, function_name from duckdb_functions() where function_name in ('tf', 'sf') order by 3",
+            "use main",
+            "select tf()",
+            "select sf()",
+            "create macro tf() as 'main_val'",
+            "select tf(), main.tf(), temp.tf()",
+            "drop macro temp.tf",
+            "select tf()",
+        ])?[4..].to_vec()
+        if got_t[3].starts_with("there is no function sf") { got_t[3] = "no_fn" }
+        assert got_t == ["iceberg,s,sf;temp,main,tf", "", "temp_val", "no_fn", "", "temp_val,main_val,temp_val", "", "main_val"]
+        // SET search_path controls lookup order, default creation schema, and DROP MACRO target.
+        assert one_by_one(d, [
+            "create schema s1",
+            "create schema s2",
+            "create macro p() as 'main_p'",
+            "create macro s1.p() as 's1_p'",
+            "create macro s2.p() as 's2_p'",
+            "create macro s2.only2() as 's2_only2'",
+            "set search_path = 's1,s2'",
+            "select p(), only2()",
+            "set search_path = 's2,s1'",
+            "select p(), only2()",
+            "create macro created_in_path() as 'where'",
+            "select schema_name from duckdb_functions() where function_name = 'created_in_path'",
+            "drop macro only2",
+            "drop macro p",
+            "select p()",
+        ])?[7..].to_vec() == [
+            "s1_p,s2_only2",
+            "",
+            "s2_p,s2_only2",
+            "",
+            "s2",
+            "",
+            "",
+            "s1_p",
+        ]
+        // Table macros honor USE schema and explicit main./s. qualifiers.
+        assert one_by_one(d, [
+            "create macro tm() as table select 'main' as v",
+            "use s",
+            "create macro tm() as table select 's' as v",
+            "select v from tm()",
+            "select v from main.tm()",
+            "select v from s.tm()",
+            "use main",
+            "select v from tm()",
+            "select v from s.tm()",
+        ])?[3..].to_vec() == ["s", "main", "s", "", "main", "s"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "macros are isolated across attached databases and report database_name" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let got: Vec<str> = one_by_one(d, [
+            "attach ':memory:' as lab1",
+            "attach ':memory:' as lab2",
+            "create schema lab1.s",
+            "create macro f() as 'from_default'",
+            "use lab1",
+            "create macro f() as 'from_lab1'",
+            "create macro s.g() as 'from_lab1_s'",
+            "select f(), s.g(), lab1.f(), lab1.main.f(), lab1.s.g(), iceberg.f()",
+            "select database_name, schema_name, function_name from duckdb_functions() where function_name in ('f', 'g') order by 1, 2, 3",
+            "use lab2",
+            "select f()",
+            "drop macro f",
+            "select lab1.f(), lab1.s.g()",
+            "use lab1.s",
+            "create macro h() as 'in_lab1_s'",
+            "select h(), f(), g()",
+            "select database_name, schema_name, function_name from duckdb_functions() where function_name = 'h'",
+            "use iceberg",
+            "create macro lab1.s.k(x) as x + 1",
+            "select database_name, schema_name, function_name from duckdb_functions() where function_name = 'k'",
+            "select lab1.s.k(4)",
+            "detach lab1",
+            "select count(*) from duckdb_functions() where database_name = 'lab1'",
+        ])?[7..].to_vec()
+        if got[3].starts_with("there is no function f") { got[3] = "no_fn" }
+        assert got == [
+            "from_lab1,from_lab1_s,from_lab1,from_lab1,from_lab1_s,from_default",
+            "iceberg,main,f;lab1,main,f;lab1,s,g",
+            "",
+            "no_fn",
+            "there is no macro called f",
+            "from_lab1,from_lab1_s",
+            "",
+            "",
+            "in_lab1_s,from_lab1,from_lab1_s",
+            "lab1,s,h",
+            "",
+            "",
+            "lab1,s,k",
+            "5",
+            "",
+            "0",
+        ]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "DROP SCHEMA on attached database preserves local schema types, sequences, comments, and macros" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let got: Vec<str> = one_by_one(d, [
+            "create schema s",
+            "create type s.e as enum ('local')",
+            "create temp sequence s.seq start 10",
+            "comment on type s.e is 'local type'",
+            "comment on sequence s.seq is 'local seq'",
+            "create macro s.m() as 'local_macro'",
+            "comment on macro s.m is 'local macro'",
+            "attach ':memory:' as lab",
+            "create schema lab.s",
+            "create type lab.s.e as enum ('remote')",
+            "create temp sequence lab.s.seq start 100",
+            "comment on type lab.s.e is 'remote type'",
+            "comment on sequence lab.s.seq is 'remote seq'",
+            "create macro lab.s.m() as 'remote_macro'",
+            "comment on macro lab.s.m is 'remote macro'",
+            "drop schema lab.s cascade",
+            "select 'local'::s.e, nextval('s.seq'), s.m()",
+            "select sequence_name, comment from duckdb_sequences() where sequence_name = 'seq' order by 1",
+            "select schema_name, type_name, comment from duckdb_types() where type_name = 'e' order by 1",
+            "select database_name, schema_name, function_name, comment from duckdb_functions() where function_name = 'm' order by 1, 2",
+            "select 'remote'::lab.s.e",
+            "select nextval('lab.s.seq')",
+            "drop macro lab.s.m",
+            "select lab.s.m()",
+        ])?[16..].to_vec()
+        assert got[0] == "local,10,local_macro"
+        assert got[1] == "seq,local seq"
+        assert got[2] == "s,e,local type"
+        assert got[3] == "iceberg,s,m,local macro"
+        assert got[4].contains("lab.s.e")
+        assert got[5].contains("no sequence")
+        assert got[6] == "there is no macro called lab.s.m"
+        assert got[7] != "remote_macro" && got[7].len() > 0
+        std.sys.Fs.remove_tree(d)?
+    }
+}

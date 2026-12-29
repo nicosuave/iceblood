@@ -13,10 +13,18 @@
 /// are merged, which spares it reading what it staged. Here `t` is known before the merge begins. Sums that aren't negative work as counts do.
 namespace exec
 
+/// Fewer integer-only groups than this merge directly faster than bin pruning can filter them.
+priv const INT_BOUNDED_GROUPS: u64 = 262_144
 /// So many bins, by bits.
 priv const COUNT_BITS: u64 = 18
+/// Fewest bins, by bits, so small tables fit in L1/L2 cache.
+priv const MIN_COUNT_BITS: u64 = 12
 /// So many more if those would hold too much each.
 priv const MORE_BITS: u64 = 2
+/// Average bin mass stays at least this many times below `floor`.
+priv const BIN_HEADROOM: u64 = 16
+/// Collateral groups allowed to share the winning bins before widening `bits`.
+priv const COLLATERAL_CAP: u64 = 256
 /// With more groups than this the first ones of each worker aren't looked up in the tables of all.
 priv const MOST_LEADERS: u64 = 2_048
 
@@ -216,14 +224,23 @@ pub fn joined_stock(shares: [StockShare], want: u64) -> Stock {
 /// Takes stock of the last tables of the workers, see [[Part.take_stock]]. Their bins wait until they are known to be of use.
 priv fn stock_last(p: Prog, mut ws: Vec<Worker>, from: Shares, want: u64) needs { std.tasks.Tasks } {
     let jobs: Vec<TableRun> = table_runs(ws, |x: Part| -> bool { x.stock is .None })
-    let found: Vec<StockShare> = std.tasks.par_map_dynamic<TableRun, StockShare>(jobs, 1, |j: TableRun| -> StockShare { ws[j.worker].parts[j.part].stock_share(from, want, j.from, j.to) })
+    if jobs.len() == 0 { return }
+    let found: Vec<StockShare> = if jobs.len() == 1 {
+        [ws[jobs[0].worker].parts[jobs[0].part].stock_share(from, want, jobs[0].from, jobs[0].to)]
+    } else {
+        std.tasks.par_map_dynamic<TableRun, StockShare>(jobs, 1, |j: TableRun| -> StockShare { ws[j.worker].parts[j.part].stock_share(from, want, j.from, j.to) })
+    }
     // The jobs of each table, which follow each other.
     let runs: Vec<(u64, u64)> = []
     for i in 0..jobs.len() {
         if i == 0 || jobs[i].worker != jobs[i - 1].worker || jobs[i].part != jobs[i - 1].part { runs.push((i, i)) }
         runs[runs.len() - 1].1 = i + 1
     }
-    let stocks: Vec<Stock> = std.tasks.par_map_dynamic<(u64, u64), Stock>(runs, 1, |x: (u64, u64)| -> Stock { joined_stock(found[x.0..x.1], want) })
+    let stocks: Vec<Stock> = if runs.len() <= 1 {
+        [joined_stock(found[x.0..x.1], want) for x in runs]
+    } else {
+        std.tasks.par_map_dynamic<(u64, u64), Stock>(runs, 1, |x: (u64, u64)| -> Stock { joined_stock(found[x.0..x.1], want) })
+    }
     for k in 0..runs.len() {
         let j: TableRun = jobs[runs[k].0]
         ws[j.worker].parts[j.part].stock = .Some(std.mem.replace<Stock>(mut stocks[k], Stock { low: 0, total: 0, floor: 0, first: [] }))
@@ -233,6 +250,8 @@ priv fn stock_last(p: Prog, mut ws: Vec<Worker>, from: Shares, want: u64) needs 
 /// Whether the keys of all tables pass the guards of [[BestGroups]], see [[Part.is_safe]].
 pub fn all_safe(p: Prog, ws: Vec<Worker>) -> bool needs { std.tasks.Tasks } {
     let jobs: Vec<TableRun> = table_runs(ws, |x: Part| -> bool { !x.safe })
+    if jobs.len() == 0 { return true }
+    if jobs.len() == 1 { return ws[jobs[0].worker].parts[jobs[0].part].passes(p, jobs[0].from, jobs[0].to) }
     let safe: Vec<bool> = std.tasks.par_map_dynamic<TableRun, bool>(jobs, 1, |j: TableRun| -> bool { ws[j.worker].parts[j.part].passes(p, j.from, j.to) })
     safe.all(|x: bool| -> bool { x })
 }
@@ -368,44 +387,56 @@ priv fn Worker.best_leaders(w: Worker, from: Shares, move at: Vec<(u64, u64)>, m
     kept
 }
 
+priv fn fetch_worker_leaders(p: Prog, w: Worker, from: Shares, most: u64, want: u64, maps: Option<[std.ReadMap]>) -> Fetched {
+    let f = Fetched { at: w.best_leaders(from, w.leaders(most), std.num.max(want, SHARE_LEADERS)), keys: [], ends: [], hashes: [] }
+    let key: Vec<u8> = []
+    for (q, i) in f.at {
+        w.put_key(p, q, i, mut key, maps)
+        f.hashes.push(parquet.hash_string(key))
+        f.keys.push_bytes(key)
+        f.ends.push(f.keys.len())
+    }
+    f
+}
+
+priv fn meet_leader_share(ws: Vec<Worker>, found: Vec<Fetched>, from: Shares, shares: u64, s: u64) -> Met {
+    let m = Met { at: [], keys: parquet.StrTable.new(), sums: [] }
+    for k in 0..ws.len() {
+        let f: view Fetched = found[k]
+        for e in 0..f.at.len() {
+            if shares > 1 && (f.hashes[e] >> 32) % shares != s { continue }
+            let (q, i) = f.at[e]
+            let g: u64 = m.keys.intern_hashed(f.key(e), f.hashes[e]).to_u64()
+            if g == m.sums.len() {
+                m.sums.push(0)
+                m.at.push((k, q, i))
+            }
+            m.sums[g] = std.i64.saturating_add(m.sums[g], ws[k].parts[q].shares(from)[i])
+        }
+    }
+    m
+}
+
 /// The first groups of all tables with the shares that they have where they are among the first ones. One table only has a part of a frequent key's
 /// rows, and a different one each time, so none of them tells how much its first groups have.
 priv fn find_leaders(p: Prog, ws: Vec<Worker>, from: Shares, want: u64, parts: u64, maps: Option<[std.ReadMap]> = .None) -> Leaders needs { std.tasks.Tasks } {
     let most: u64 = std.num.min(want, std.num.max(ADDED_LEADERS / parts, 1))
-    // Each key is a few reads from memory that no cache holds, so the workers fetch them.
-    let found: Vec<Fetched> = std.tasks.par_map<Worker, Fetched>(ws, |w: Worker| -> Fetched {
-        let f = Fetched { at: w.best_leaders(from, w.leaders(most), std.num.max(want, SHARE_LEADERS)), keys: [], ends: [], hashes: [] }
-        let key: Vec<u8> = []
-        for (q, i) in f.at {
-            w.put_key(p, q, i, mut key, maps)
-            f.hashes.push(parquet.hash_string(key))
-            f.keys.push_bytes(key)
-            f.ends.push(f.keys.len())
-        }
-        f
-    })
+    // Each key is a few reads from memory that no cache holds, so workers fetch them when there are many.
+    let found: Vec<Fetched> = if parts * most <= 256 {
+        [fetch_worker_leaders(p, w, from, most, want, maps) for w in ws]
+    } else {
+        std.tasks.par_map<Worker, Fetched>(ws, |w: Worker| -> Fetched { fetch_worker_leaders(p, w, from, most, want, maps) })
+    }
     let total: u64 = 0
     for f in found { total += f.at.len() }
     // Equal keys are in one share.
     let shares: u64 = std.num.clamp(total / SHARE_LEADERS, 1, ws.len())
-    let each: Vec<u64> = [s for s in 0..shares]
-    let met: Vec<Met> = std.tasks.par_map_dynamic<u64, Met>(each, 1, |s: u64| -> Met {
-        let m = Met { at: [], keys: parquet.StrTable.new(), sums: [] }
-        for k in 0..ws.len() {
-            let f: view Fetched = found[k]
-            for e in 0..f.at.len() {
-                if (f.hashes[e] >> 32) % shares != s { continue }
-                let (q, i) = f.at[e]
-                let g: u64 = m.keys.intern_hashed(f.key(e), f.hashes[e]).to_u64()
-                if g == m.sums.len() {
-                    m.sums.push(0)
-                    m.at.push((k, q, i))
-                }
-                m.sums[g] = std.i64.saturating_add(m.sums[g], ws[k].parts[q].shares(from)[i])
-            }
-        }
-        m
-    })
+    let met: Vec<Met> = if shares <= 1 {
+        [meet_leader_share(ws, found, from, 1, 0)]
+    } else {
+        let each: Vec<u64> = [s for s in 0..shares]
+        std.tasks.par_map_dynamic<u64, Met>(each, 1, |s: u64| -> Met { meet_leader_share(ws, found, from, shares, s) })
+    }
     let out = Leaders { at: [], keys: parquet.StrTable.new(), floor: 0 }
     let sums: Vec<i64> = []
     for m in met { for x in m.sums { sums.push(x) } }
@@ -462,22 +493,67 @@ priv fn leaders_floor(p: Prog, ws: Vec<Worker>, from: Shares, leaders: Leaders, 
         marks[b / 64] = marks[b / 64] | (1u64 << (b % 64))
     }
     if keys.len() < want { return 0 }
-    let each: Vec<u64> = [i for i in 0..jobs.len()]
-    let found: Vec<Vec<(u64, i64)>> = std.tasks.par_map_dynamic<u64, Vec<(u64, i64)>>(each, 1, |i: u64| -> Vec<(u64, i64)> {
-        let j: TableRun = jobs[i]
-        let mine: Vec<(u64, i64)> = []
-        let some: Vec<u8> = []
-        let xs: [i64] = ws[j.worker].parts[j.part].shares(from)
-        for e in in_marked(bins[i], marks) {
-            let g: u64 = j.from + e.to_u64()
-            ws[j.worker].put_key(p, j.part, g, mut some, maps)
-            if keys.find(some) is .Some(at) { mine.push((at.to_u64(), xs[g])) }
-        }
-        mine
-    })
+    let found: Vec<Vec<(u64, i64)>> = if jobs.len() <= 1 {
+        [leader_hits(p, ws, from, keys, jobs[i], bins[i], marks, maps) for i in 0..jobs.len()]
+    } else {
+        let each: Vec<u64> = [i for i in 0..jobs.len()]
+        std.tasks.par_map_dynamic<u64, Vec<(u64, i64)>>(each, 1, |i: u64| -> Vec<(u64, i64)> { leader_hits(p, ws, from, keys, jobs[i], bins[i], marks, maps) })
+    }
     let all: Vec<i64> = Vec.filled<i64>(keys.len(), 0)
     for mine in found { for (g, v) in mine { all[g] = std.i64.saturating_add(all[g], v) } }
     nth_most(mut all, want)
+}
+
+/// Shares of `keys` found in stretch `j` whose bins are marked.
+priv fn leader_hits(p: Prog, ws: Vec<Worker>, from: Shares, keys: parquet.StrTable, j: TableRun, bin: Vec<u32>, marks: Vec<u64>, maps: Option<[std.ReadMap]>) -> Vec<(u64, i64)> {
+    let mine: Vec<(u64, i64)> = []
+    let some: Vec<u8> = []
+    let xs: [i64] = ws[j.worker].parts[j.part].shares(from)
+    for e in in_marked(bin, marks) {
+        let g: u64 = j.from + e.to_u64()
+        ws[j.worker].put_key(p, j.part, g, mut some, maps)
+        if keys.find(some) is .Some(at) { mine.push((at.to_u64(), xs[g])) }
+    }
+    mine
+}
+
+/// Fills one worker's bins directly (computing its own string hashes when `any_keyed`), avoiding a separate `halves` barrier.
+priv fn fill_worker_bins(p: Prog, w: Worker, keyed: Vec<bool>, any_keyed: bool, from: Shares, bits: u64, shift: u64, size: u64, part_starts: Vec<u64>) -> (Vec<(u64, Vec<u32>)>, Vec<u16>) {
+    let sums: Vec<u16> = Vec.filled<u16>(size, 0)
+    let done: Vec<(u64, Vec<u32>)> = []
+    if w.parts.len() == 0 { return (move done, move sums) }
+    let halves: Vec<Vec<u32>> = if any_keyed { [if keyed[d] { w.own[d].halves() } else { [] } for d in 0..keyed.len()] } else { [] }
+    for q in 0..w.parts.len() {
+        let x: view Part = w.parts[q]
+        let b: u64 = part_starts[q]
+        let from_g: u64 = 0
+        let s: u64 = 0
+        while from_g < x.n {
+            let to_g: u64 = std.num.min(from_g + STRETCH_GROUPS, x.n)
+            let of: Vec<u32> = x.bins_at(p, halves, bits, from_g, to_g)
+            add_shares(of, x.shares(from)[from_g..to_g], shift, mut sums.slice_mut(0, size))
+            done.push((b + s, move of))
+            from_g = to_g
+            s += 1
+        }
+    }
+    (move done, move sums)
+}
+
+/// Fills one lane's bin totals by claiming stretches from `turn`.
+priv fn fill_bin_lane(p: Prog, ws: Vec<Worker>, halves: Vec<Vec<Vec<u32>>>, jobs: Vec<TableRun>, from: Shares, bits: u64, shift: u64, size: u64, turn: std.sync.Atomic<u64>) -> (Vec<(u64, Vec<u32>)>, Vec<u16>) {
+    let sums: Vec<u16> = Vec.filled<u16>(size, 0)
+    let done: Vec<(u64, Vec<u32>)> = []
+    while true {
+        let i: u64 = turn.fetch_add(1u64, .Relaxed)
+        if i >= jobs.len() { break }
+        let j: TableRun = jobs[i]
+        let x: view Part = ws[j.worker].parts[j.part]
+        let of: Vec<u32> = x.bins_at(p, halves[j.worker], bits, j.from, j.to)
+        add_shares(of, x.shares(from)[j.from..j.to], shift, mut sums.slice_mut(0, size))
+        done.push((i, move of))
+    }
+    (move done, move sums)
 }
 
 /// The groups whose bin is marked.
@@ -527,6 +603,35 @@ priv fn Part.bins(x: Part, p: Prog, halves: Vec<Vec<u32>>, bits: u64, first: u64
 @overflow(wrap)
 priv fn Part.is_null(x: Part, e: u64, k: u64) -> bool { x.marks.len() > 0 && (x.marks[e] >> k) & 1 != 0 }
 
+/// Smallest power-of-two bin count in `[MIN_COUNT_BITS, COUNT_BITS + MORE_BITS]` that keeps average bin mass well
+/// below `floor` and bounds collateral survivors sharing winning bins.
+priv fn bin_bits(groups: u64, total: u64, floor: u64, want: u64, has_least: bool) -> u64 {
+    let bits: u64 = MIN_COUNT_BITS
+    let max_bits: u64 = COUNT_BITS + if floor / 4 < total >> COUNT_BITS { MORE_BITS } else { 0 }
+    let cap: u64 = std.num.max(std.u64.saturating_mul(want, 4), COLLATERAL_CAP)
+    let headroom: u64 = if has_least { CLEAR_OF * 4 } else { BIN_HEADROOM }
+    let want_bins: u64 = std.u64.saturating_mul(want, 32)
+    let want_groups: u64 = std.u64.saturating_mul(want, groups)
+    while bits < max_bits {
+        let bins: u64 = 1u64 << bits
+        let mean: u64 = total >> bits
+        if std.u64.saturating_mul(mean, headroom) > floor {
+            bits += 1
+            continue
+        }
+        if want > 0 && (bins < want_bins || want_groups / bins > cap) {
+            bits += 1
+            continue
+        }
+        if has_least && bins < groups / 4 {
+            bits += 1
+            continue
+        }
+        break
+    }
+    bits
+}
+
 /// Drops the groups of all workers that the bounds rule out, and the strings that only they had.
 priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>, maps: Option<[std.ReadMap]> = .None) needs { std.tasks.Tasks } {
     if p.sets_of.len() > 0 || p.outs.len() == 0 { return }
@@ -540,7 +645,14 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>, maps: Option
             if !x.states.all(|s: State| -> bool { if s.spec.distinct { s.spec.kind == .Count && !s.marks } else { s.sure(p.aggs) && !s.wide } }) { return }
         }
     }
-    if parts < 2 || groups < SPLIT_GROUPS { return }
+    let keyed: Vec<bool> = Vec.filled<bool>(used.len(), false)
+    let any_keyed: bool = false
+    for r in p.outs { if p.meta[r.to_u64()].names is .Own(d) { keyed[d] = true; any_keyed = true } }
+    let plain_ints: bool = !any_keyed && !(from is .Pairs(_)) && (p.best is .Some(b) && b.plain_keys) && p.outs.all(|r: u32| -> bool {
+        let m: view Meta = p.meta[r.to_u64()]
+        m.names is .None && m.typ is .Int | .Bool | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs
+    })
+    if parts < 2 || groups < (if plain_ints { INT_BOUNDED_GROUPS } else { SPLIT_GROUPS }) { return }
     for s in 0..p.states.len() {
         if p.states[s].kind != .SumInt { continue }
         let bound: u64 = 0
@@ -553,7 +665,11 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>, maps: Option
     } else {
         stock_last(p, mut ws, from, want)
     }
-    let found: Vec<Weighed> = std.tasks.par_map<Worker, Weighed>(ws, |w: Worker| -> Weighed { if from is .Pairs(s) { w.weigh_pairs(s, want) } else { w.weigh() } })
+    let found: Vec<Weighed> = if from is .Pairs(s) {
+        std.tasks.par_map<Worker, Weighed>(ws, |w: Worker| -> Weighed { w.weigh_pairs(s, want) })
+    } else {
+        [w.weigh() for w in ws]
+    }
     let floor: i64 = least ?? 0
     let (total, likely): (u64, i64) = (0, 0)
     for f in found {
@@ -567,36 +683,45 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>, maps: Option
     floor = std.num.max(floor, leaders.floor)
     if !looks { likely = floor }
     // By what is sure: the floors of the workers may add up to far more than any group has.
-    let bits: u64 = COUNT_BITS + if floor.to_u64() / 4 < total >> COUNT_BITS { MORE_BITS } else { 0 }
+    let bits: u64 = bin_bits(groups, total, if floor > 0 { floor.to_u64() } else { 0 }, want, least is .Some(_))
     // Most bins reach what the average one holds. Where workers have other groups first, the floor is well below what theirs add up to.
     let mean: u64 = total >> bits
     if floor <= 0 || floor.to_u64() <= mean + mean / 2 && likely.to_u64() / (if looks && ws.len() > 1 { HOPED } else { 1 }) <= mean { return }
     if least is .Some(_) && (floor.to_u64() <= mean * CLEAR_OF || !spares_enough(ws, from, total, floor.to_u64())) { return }
     let size: u64 = 1u64 << bits
-    let keyed: Vec<bool> = Vec.filled<bool>(used.len(), false)
-    for r in p.outs { if p.meta[r.to_u64()].names is .Own(d) { keyed[d] = true } }
     // Shares are rounded up to multiples of a power of two, so that what will likely decide fits a bin.
     let shift: u64 = 0
     while std.num.max(floor, likely).to_u64() >> shift > FULL { shift += 1 }
-    let halves: Vec<Vec<Vec<u32>>> = std.tasks.par_map<Worker, Vec<Vec<u32>>>(ws, |w: Worker| -> Vec<Vec<u32>> { [if keyed[d] { w.own[d].halves() } else { [] } for d in 0..keyed.len()] })
     let jobs: Vec<TableRun> = table_runs(ws, |_x: Part| -> bool { true })
-    // Bins can't be shared without locks, and one set for each stretch would take too much memory, so whoever has one takes the next stretch.
-    let turn: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-    let lanes: Vec<u64> = [k for k in 0..ws.len()]
-    let filled: Vec<(Vec<(u64, Vec<u32>)>, Vec<u16>)> = std.tasks.par_map_dynamic<u64, (Vec<(u64, Vec<u32>)>, Vec<u16>)>(lanes, 1, |_k: u64| -> (Vec<(u64, Vec<u32>)>, Vec<u16>) {
-        let sums: Vec<u16> = Vec.filled<u16>(size, 0)
-        let done: Vec<(u64, Vec<u32>)> = []
-        while true {
-            let i: u64 = turn.fetch_add(1u64, .Relaxed)
-            if i >= jobs.len() { break }
-            let j: TableRun = jobs[i]
-            let x: view Part = ws[j.worker].parts[j.part]
-            let of: Vec<u32> = x.bins_at(p, halves[j.worker], bits, j.from, j.to)
-            add_shares(of, x.shares(from)[j.from..j.to], shift, mut sums.slice_mut(0, size))
-            done.push((i, move of))
+    let part_starts: Vec<Vec<u64>> = [[0u64 for _ in w.parts] for w in ws]
+    for i in 0..jobs.len() { if jobs[i].from == 0 { part_starts[jobs[i].worker][jobs[i].part] = i } }
+    let filled: Vec<(Vec<(u64, Vec<u32>)>, Vec<u16>)> = if groups <= STRETCH_GROUPS * ws.len() {
+        let active: Vec<u64> = [k for k in 0..ws.len() if ws[k].parts.len() > 0]
+        if active.len() <= 1 {
+            [fill_worker_bins(p, ws[k], keyed, any_keyed, from, bits, shift, size, part_starts[k]) for k in active]
+        } else {
+            std.tasks.par_map<u64, (Vec<(u64, Vec<u32>)>, Vec<u16>)>(active, |k: u64| -> (Vec<(u64, Vec<u32>)>, Vec<u16>) {
+                fill_worker_bins(p, ws[k], keyed, any_keyed, from, bits, shift, size, part_starts[k])
+            })
         }
-        (move done, move sums)
-    })
+    } else {
+        let halves: Vec<Vec<Vec<u32>>> = if !any_keyed {
+            [[[] for _ in keyed] for _ in ws]
+        } else {
+            std.tasks.par_map<Worker, Vec<Vec<u32>>>(ws, |w: Worker| -> Vec<Vec<u32>> { [if keyed[d] { w.own[d].halves() } else { [] } for d in 0..keyed.len()] })
+        }
+        // Bins can't be shared without locks, and one set for each stretch would take too much memory, so whoever has one takes the next stretch.
+        let lane_count: u64 = std.num.min(ws.len(), jobs.len())
+        let turn: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        if lane_count <= 1 {
+            [fill_bin_lane(p, ws, halves, jobs, from, bits, shift, size, turn)]
+        } else {
+            let lanes: Vec<u64> = [k for k in 0..lane_count]
+            std.tasks.par_map_dynamic<u64, (Vec<(u64, Vec<u32>)>, Vec<u16>)>(lanes, 1, |_k: u64| -> (Vec<(u64, Vec<u32>)>, Vec<u16>) {
+                fill_bin_lane(p, ws, halves, jobs, from, bits, shift, size, turn)
+            })
+        }
+    }
     // By stretch.
     let bins: Vec<Vec<u32>> = [[] for _ in jobs]
     let shares: Vec<Vec<u16>> = []
@@ -604,20 +729,50 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>, maps: Option
         for (i, of) in move b { bins[i] = move of }
         shares.push(move s)
     }
-    if looks { floor = std.num.max(floor, leaders_floor(p, ws, from, leaders, jobs, bins, bits, want, maps)) }
+    // By Markov's inequality, at most `total / floor` bins can reach `floor`; skip the second pass when that bound is already small.
+    if looks && (floor <= 0 || total / floor.to_u64() > std.num.max(std.u64.saturating_mul(want, 16), 256)) {
+        floor = std.num.max(floor, leaders_floor(p, ws, from, leaders, jobs, bins, bits, want, maps))
+    }
     if floor.to_u64() <= mean + mean / 2 { return }
     // A full bin may hold any number.
     let enough: u64 = std.num.min(floor.to_u64() >> shift, FULL)
-    let live: Vec<u64> = Vec.filled<u64>(size / 64, 0)
-    std.tasks.par_for_chunks_mut<u64>(mut live.slice_mut(0, size / 64), LIVE_WORDS, |k: u64, mut to: [u64]| {
-        let bound: Vec<u64> = Vec.filled<u64>(to.len() * 64, 0)
-        let at: u64 = k * LIVE_WORDS * 64
-        for sums in shares { add_bins(sums[at..at + bound.len()], mut bound.slice_mut(0, bound.len())) }
-        for i in 0..bound.len() { if bound[i] >= enough { to[i >> 6] = to[i >> 6] | (1u64 << (i & 63)) } }
-    })
+    let words: u64 = size / 64
+    let live: Vec<u64> = Vec.filled<u64>(words, 0)
+    if words <= LIVE_WORDS {
+        let bound: Vec<u64> = Vec.filled<u64>(size, 0)
+        for sums in shares { add_bins(sums[0..size], mut bound.slice_mut(0, size)) }
+        for i in 0..size { if bound[i] >= enough { live[i >> 6] = live[i >> 6] | (1u64 << (i & 63)) } }
+    } else {
+        std.tasks.par_for_chunks_mut<u64>(mut live.slice_mut(0, words), LIVE_WORDS, |k: u64, mut to: [u64]| {
+            let bound: Vec<u64> = Vec.filled<u64>(to.len() * 64, 0)
+            let at: u64 = k * LIVE_WORDS * 64
+            for sums in shares { add_bins(sums[at..at + bound.len()], mut bound.slice_mut(0, bound.len())) }
+            for i in 0..bound.len() { if bound[i] >= enough { to[i >> 6] = to[i >> 6] | (1u64 << (i & 63)) } }
+        })
+    }
     // Distinct strings go by the numbers that they have.
     let anew: Vec<bool> = used.clone()
     for s in p.states { if s.distinct && s.names is .Own(d) { anew[d] = false } }
+    if groups <= STRETCH_GROUPS * ws.len() {
+        std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |k: u64, mut some: [Worker]| {
+            if some[0].parts.len() == 0 { return }
+            for q in 0..some[0].parts.len() {
+                let was: view Part = some[0].parts[q]
+                let b: u64 = part_starts[k][q]
+                let at: Vec<u32> = []
+                for i in b..b + (was.n + STRETCH_GROUPS - 1) / STRETCH_GROUPS { reaching_into(bins[i], live, jobs[i].from, mut at) }
+                if at.len() * 4 > was.n * 3 { continue }
+                let x: Part = was.choose(at)
+                x.loose = was.loose
+                x.alone = 0
+                x.sorted = was.sorted
+                some[0].parts[q] = move x
+            }
+            some[0].drop_empty()
+            for d in 0..used.len() { if anew[d] { some[0].keep_strings(p, d, maps) } }
+        })
+        return
+    }
     let each: Vec<u64> = [i for i in 0..jobs.len()]
     let left: Vec<Vec<u32>> = std.tasks.par_map_dynamic<u64, Vec<u32>>(each, 1, |i: u64| -> Vec<u32> { reaching(bins[i], live, jobs[i].from) })
     let begins: Vec<u64> = [i for i in 0..jobs.len() if jobs[i].from == 0]
@@ -701,14 +856,18 @@ priv fn add_shares(bins: [u32], xs: [i64], shift: u64, mut sums: [u16]) requires
 priv fn add_bins(sums: [u16], mut bound: [u64]) requires sums.len() == bound.len() { for i in 0..bound.len() { bound[i] = bound[i] + sums[i].to_u64() } }
 
 /// The groups from `first` on whose bin is in the bitmap `live`, which fits the cache, unlike the sums.
-@overflow(wrap)
 priv fn reaching(bins: [u32], live: [u64], first: u64) -> Vec<u32> {
     let out: Vec<u32> = []
+    reaching_into(bins, live, first, mut out)
+    out
+}
+
+@overflow(wrap)
+priv fn reaching_into(bins: [u32], live: [u64], first: u64, mut out: Vec<u32>) {
     for i in 0..bins.len() {
         let b: u64 = bins[i].to_u64()
         if (live[b >> 6] >> (b & 63)) & 1 != 0 { out.push((first + i).to_u32()) }
     }
-    out
 }
 
 /// So many times more strings than groups are left make a new dictionary for those worth it.

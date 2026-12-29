@@ -57,6 +57,7 @@ python/check.py
 security/files.py
 plain-parquet/large_pages.py
 plain-parquet/null_columns.py 1 40
+plain-parquet/not_equal_pruning.py
 plain-parquet/open_files.py 1 2
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
@@ -173,6 +174,7 @@ syntax/queries.py 1 400
 syntax/samples.py
 syntax/session.py
 syntax/lambda_syntax.py
+syntax/macro_names.py 1 40
 syntax/expressions.py
 syntax/collate.py 1 300
 zones/clocks.py 1 100
