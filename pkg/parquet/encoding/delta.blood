@@ -1,29 +1,43 @@
 /// Parquet V2 `DELTA_BINARY_PACKED` integer decoder.
 namespace parquet
 
-/// [[decode_delta_prefix_i64]] for a stream with nothing after it.
-priv fn decode_delta_binary_packed_i64(src: [u8], expected_count: u64, is_i32: bool, mut out: Vec<i64>) fails { Error } {
-    let _ = decode_delta_prefix_i64(src, expected_count, is_i32, mut out)?
+/// Resumable state for a `DELTA_BINARY_PACKED` stream over a page slice `src`.
+/// Offsets (`pos`, `mini_start`, `bw_off`) are relative to the start of `src`.
+priv struct DeltaState {
+    priv pos: u64,
+    priv mini_start: u64,
+    priv mini_pos: u64,
+    priv mini_left: u64,
+    priv bw: u64,
+    priv min_delta: i64,
+    priv bw_off: u64,
+    priv mini_idx: u64,
+    priv minis: u64,
+    priv vals_per_mini: u64,
+    priv cur_val: i64,
+    priv left: u64,
+    priv first_pending: bool,
+    priv narrow: bool,
 }
 
-/// Decode `DELTA_BINARY_PACKED` integers (Parquet V2) into `out_i64` (resized to `count`).
-///
-/// Works for both `INT32` (values fit in signed 32-bit, wrapped in `i64`) and `INT64`.
-/// Clears `out` on failure. Returns where the values end in `src`.
+priv fn delta_empty() -> DeltaState {
+    DeltaState {
+        pos: 0, mini_start: 0, mini_pos: 0, mini_left: 0, bw: 0, min_delta: 0, bw_off: 0,
+        mini_idx: 0, minis: 0, vals_per_mini: 0, cur_val: 0, left: 0, first_pending: false, narrow: false,
+    }
+}
+
+/// Parses the header of a `DELTA_BINARY_PACKED` stream expecting `expected_count` values.
 @overflow(wrap)
-priv fn decode_delta_prefix_i64(
-    src: [u8],
-    expected_count: u64,
-    is_i32: bool,
-    mut out: Vec<i64>,
-) -> u64 fails { Error } {
-    errdefer out.clear()
+priv fn delta_open(src: [u8], expected_count: u64, is_i32: bool) -> DeltaState fails { Error } {
     if expected_count > MAX_PAGE_VALUES {
         fail .SizeLimit { what: "values in a page", size: expected_count, most: MAX_PAGE_VALUES }
     }
     if expected_count == 0 {
-        out.clear()
-        return src.len()
+        let st: DeltaState = delta_empty()
+        st.pos = src.len()
+        st.narrow = is_i32
+        return st
     }
     let (block_size, p1) = read_uleb128(src, 0)?
     let (miniblocks_per_block, p2) = read_uleb128(src, p1)?
@@ -45,42 +59,121 @@ priv fn decode_delta_prefix_i64(
     if total_count != expected_count {
         fail .InvalidDelta
     }
-    // A few bytes can claim any number up to the limit, which is why cursors take memory for a page's values before this.
-    size_words(mut out, total_count)
-    let cur_val: i64 = if is_i32 { zigzag_to_i64(first_zz).to_i32().to_i64() } else { zigzag_to_i64(first_zz) }
-    out[0] = cur_val
-    let emitted: u64 = 1
-    let pos: u64 = p4
-    let slen: u64 = src.len()
-    while emitted < total_count {
-        let (md_zz, p_md) = read_uleb128(src, pos)?
-        let min_delta: i64 = zigzag_to_i64(md_zz)
-        pos = p_md
-        if miniblocks_per_block > slen - pos {
-            fail .Truncated
-        }
-        let bw_off: u64 = pos
-        pos += miniblocks_per_block
-        let m: u64 = 0
-        while m < miniblocks_per_block && emitted < total_count {
-            let bw: u64 = src[bw_off + m].to_u64()
-            // DuckDB takes the differences of INT32 values in 64 bits, so that they can be up to 34 bits wide.
-            if bw > 64 {
-                fail .InvalidBitWidth { width: bw }
-            }
-            let mini_bytes: u64 = (vals_per_mini / 8) * bw
-            if mini_bytes > slen - pos {
-                fail .Truncated
-            }
-            let rem: u64 = total_count - emitted
-            let take: u64 = if vals_per_mini < rem { vals_per_mini } else { rem }
-            cur_val = add_deltas(src, pos, bw, min_delta, cur_val, is_i32, mut out.slice_mut(emitted, emitted + take))
-            pos += mini_bytes
-            emitted += take
-            m += 1
-        }
+    let first: i64 = if is_i32 { zigzag_to_i64(first_zz).to_i32().to_i64() } else { zigzag_to_i64(first_zz) }
+    DeltaState {
+        pos: p4,
+        mini_start: p4,
+        mini_pos: 0,
+        mini_left: 0,
+        bw: 0,
+        min_delta: 0,
+        bw_off: 0,
+        mini_idx: miniblocks_per_block,
+        minis: miniblocks_per_block,
+        vals_per_mini: vals_per_mini,
+        cur_val: first,
+        left: total_count,
+        first_pending: true,
+        narrow: is_i32,
     }
-    pos
+}
+
+/// Advances `st` to the next miniblock, reading a new block header when the current block is exhausted.
+@overflow(wrap)
+priv fn delta_next_mini(src: [u8], mut st: DeltaState) fails { Error } {
+    let slen: u64 = src.len()
+    if st.mini_idx >= st.minis {
+        let (md_zz, p_md) = read_uleb128(src, st.pos)?
+        st.min_delta = zigzag_to_i64(md_zz)
+        if st.minis > slen - p_md { fail .Truncated }
+        st.bw_off = p_md
+        st.pos = p_md + st.minis
+        st.mini_idx = 0
+    }
+    let bw: u64 = src[st.bw_off + st.mini_idx].to_u64()
+    // DuckDB takes the differences of INT32 values in 64 bits, so that they can be up to 34 bits wide.
+    if bw > 64 { fail .InvalidBitWidth { width: bw } }
+    let mini_bytes: u64 = (st.vals_per_mini / 8) * bw
+    if mini_bytes > slen - st.pos { fail .Truncated }
+    st.mini_start = st.pos
+    st.pos += mini_bytes
+    st.mini_idx += 1
+    st.bw = bw
+    st.mini_pos = 0
+    st.mini_left = if st.vals_per_mini < st.left { st.vals_per_mini } else { st.left }
+}
+
+/// Decodes the next `n` values into `out[0..n]`.
+@overflow(wrap)
+priv fn delta_next(src: [u8], mut st: DeltaState, n: u64, mut out: [i64]) fails { Error } requires n <= out.len() {
+    if n > st.left { fail .Truncated }
+    let done: u64 = 0
+    if st.first_pending && n > 0 {
+        out[0] = st.cur_val
+        st.first_pending = false
+        st.left -= 1
+        done = 1
+    }
+    while done < n {
+        if st.mini_left == 0 { delta_next_mini(src, mut st)? }
+        let rem: u64 = n - done
+        let take: u64 = if st.mini_left < rem { st.mini_left } else { rem }
+        st.cur_val = add_deltas(src, st.mini_start, st.mini_pos, st.bw, st.min_delta, st.cur_val, st.narrow, mut out[done..done + take])
+        st.mini_pos += take
+        st.mini_left -= take
+        st.left -= take
+        done += take
+    }
+}
+
+/// Advances past the next `n` values, summing deltas without storing them.
+@overflow(wrap)
+priv fn delta_skip(src: [u8], mut st: DeltaState, n: u64) fails { Error } {
+    if n > st.left { fail .Truncated }
+    let done: u64 = 0
+    if st.first_pending && n > 0 {
+        st.first_pending = false
+        st.left -= 1
+        done = 1
+    }
+    while done < n {
+        if st.mini_left == 0 { delta_next_mini(src, mut st)? }
+        let rem: u64 = n - done
+        let take: u64 = if st.mini_left < rem { st.mini_left } else { rem }
+        st.cur_val = sum_deltas(src, st.mini_start, st.mini_pos, take, st.bw, st.min_delta, st.cur_val)
+        st.mini_pos += take
+        st.mini_left -= take
+        st.left -= take
+        done += take
+    }
+}
+
+/// [[decode_delta_prefix_i64]] for a stream with nothing after it.
+priv fn decode_delta_binary_packed_i64(src: [u8], expected_count: u64, is_i32: bool, mut out: Vec<i64>) fails { Error } {
+    let _ = decode_delta_prefix_i64(src, expected_count, is_i32, mut out)?
+}
+
+/// Decode `DELTA_BINARY_PACKED` integers (Parquet V2) into `out` (resized to `expected_count`).
+///
+/// Works for both `INT32` (values fit in signed 32-bit, wrapped in `i64`) and `INT64`.
+/// Clears `out` on failure. Returns where the values end in `src`.
+@overflow(wrap)
+priv fn decode_delta_prefix_i64(
+    src: [u8],
+    expected_count: u64,
+    is_i32: bool,
+    mut out: Vec<i64>,
+) -> u64 fails { Error } {
+    errdefer out.clear()
+    let st: DeltaState = delta_open(src, expected_count, is_i32)?
+    if expected_count == 0 {
+        out.clear()
+        return st.pos
+    }
+    // A few bytes can claim any number up to the limit, which is why cursors take memory for a page's values before this.
+    size_words(mut out, expected_count)
+    delta_next(src, mut st, expected_count, mut out.slice_mut(0, expected_count))?
+    st.pos
 }
 
 /// Makes `out` `n` numbers long, to be overwritten: what it holds is left there.
@@ -88,7 +181,8 @@ priv fn size_words(mut out: Vec<i64>, n: u64) {
     if out.len() >= n {
         out.truncate(n)
     } else if out.cap() < n {
-        out = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
+        out = Vec<i64> { items: std.buf.filled<i64>(n + n / 16, 0) }
+        out.truncate(n)
     } else {
         out.reserve(n - out.len())
         while out.len() < n { out.push(0) }
@@ -96,32 +190,313 @@ priv fn size_words(mut out: Vec<i64>, n: u64) {
 }
 
 /// Fills `out` with running sums from `last` on: each value is the one before plus `least` plus the next `w` bits of
-/// `src[at..]`, which holds as many. Returns the last one. Unpacking and adding in one loop (Velox 17728) leaves one
-/// addition for each value to wait for. Sums of 32-bit integers are kept in 64 bits, and only their lower half counts.
+/// `src` from miniblock `mini_start` at value `mini_pos`. Returns the last one. Unpacking and adding in one loop
+/// (Velox 17728) loads up to 8 values per 64-bit load and combines 4-value delta trees to break the serial add chain.
+/// Sums of 32-bit integers are kept in 64 bits, and only their lower half counts.
 @overflow(wrap)
-priv fn add_deltas(src: [u8], at: u64, w: u64, least: i64, last: i64, narrow: bool, mut out: [i64]) -> i64 {
+priv fn add_deltas(src: [u8], mini_start: u64, mini_pos: u64, w: u64, least: i64, last: i64, narrow: bool, mut out: [i64]) -> i64 {
     let n: u64 = out.len()
+    if n == 0 { return last }
     let sum: i64 = last
     if w == 0 {
         for i in 0..n { out[i] = last + least * (i + 1).to_i64() }
-        if n > 0 { sum = out[n - 1] }
-    } else if w <= 57 && at + (n * w >> 3) + 8 <= src.len() {
-        // Any value of up to 57 bits lies in the 8 bytes from its first on.
-        let from: [u8] = src[at..at + (n * w >> 3) + 8]
-        let mask: u64 = (1u64 << w) - 1
-        for i in 0..n {
-            let bit: u64 = i * w
-            sum += least + ((std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask).to_i64()
-            out[i] = sum
-        }
+        sum = out[n - 1]
     } else {
-        for i in 0..n {
-            sum += least + load_bits(src, at * 8 + i * w, w).to_i64()
-            out[i] = sum
+        let bit0: u64 = mini_pos * w
+        let byte0: u64 = mini_start + (bit0 >> 3)
+        let rem0: u64 = bit0 & 7
+        let need: u64 = ((rem0 + (n - 1) * w) >> 3) + 8
+        if w <= 57 && byte0 <= src.len() && need <= src.len() - byte0 {
+            let from: [u8] = src[byte0..byte0 + need]
+            if w <= 7 {
+                sum = add_deltas_8(from, rem0, w, least, last, mut out)
+            } else if w <= 14 {
+                sum = add_deltas_4(from, rem0, w, least, last, mut out)
+            } else if w <= 28 {
+                sum = add_deltas_2(from, rem0, w, least, last, mut out)
+            } else {
+                sum = add_deltas_1(from, rem0, w, least, last, mut out)
+            }
+        } else {
+            for i in 0..n {
+                sum += least + load_bits(src, mini_start * 8 + (mini_pos + i) * w, w).to_i64()
+                out[i] = sum
+            }
         }
     }
     if narrow { for i in 0..n { out[i] = out[i].to_i32().to_i64() } }
     sum
+}
+
+/// Prefix-sums 4 deltas onto `sum`, writing `out[i..i+4]` with one loop-carried add on `sum`.
+@inline(always)
+@overflow(wrap)
+priv fn emit4(sum: i64, d0: i64, d1: i64, d2: i64, d3: i64, mut out: [i64], i: u64) -> i64 {
+    let s01: i64 = d0 + d1
+    let s23: i64 = d2 + d3
+    let s03: i64 = s01 + s23
+    let p0: i64 = sum + d0
+    let p1: i64 = sum + s01
+    let p2: i64 = p1 + d2
+    let p3: i64 = sum + s03
+    out[i] = p0
+    out[i + 1] = p1
+    out[i + 2] = p2
+    out[i + 3] = p3
+    p3
+}
+
+/// `add_deltas` for `1 <= w <= 7`: 8 values from each unaligned 64-bit load (`7 + 8 * 7 = 63 < 64`).
+@overflow(wrap)
+priv fn add_deltas_8(from: [u8], rem0: u64, w: u64, least: i64, last: i64, mut out: [i64]) -> i64 {
+    let n: u64 = out.len()
+    let mask: u64 = (1u64 << w) - 1
+    let (w2, w3, w4, w8): (u64, u64, u64, u64) = (w * 2, w * 3, w * 4, w * 8)
+    let sum: i64 = last
+    let bit: u64 = rem0
+    let i: u64 = 0
+    if least == 0 {
+        while i + 8 <= n {
+            let lo: u64 = std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)
+            let hi: u64 = lo >> w4
+            sum = emit4(sum, (lo & mask).to_i64(), ((lo >> w) & mask).to_i64(), ((lo >> w2) & mask).to_i64(), ((lo >> w3) & mask).to_i64(), mut out, i)
+            sum = emit4(sum, (hi & mask).to_i64(), ((hi >> w) & mask).to_i64(), ((hi >> w2) & mask).to_i64(), ((hi >> w3) & mask).to_i64(), mut out, i + 4)
+            bit += w8
+            i += 8
+        }
+    } else {
+        while i + 8 <= n {
+            let lo: u64 = std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)
+            let hi: u64 = lo >> w4
+            sum = emit4(sum, least + (lo & mask).to_i64(), least + ((lo >> w) & mask).to_i64(), least + ((lo >> w2) & mask).to_i64(), least + ((lo >> w3) & mask).to_i64(), mut out, i)
+            sum = emit4(sum, least + (hi & mask).to_i64(), least + ((hi >> w) & mask).to_i64(), least + ((hi >> w2) & mask).to_i64(), least + ((hi >> w3) & mask).to_i64(), mut out, i + 4)
+            bit += w8
+            i += 8
+        }
+    }
+    while i < n {
+        sum += least + ((std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask).to_i64()
+        out[i] = sum
+        bit += w
+        i += 1
+    }
+    sum
+}
+
+/// `add_deltas` for `8 <= w <= 14`: 4 values from each unaligned 64-bit load (`7 + 4 * 14 = 63 < 64`).
+@overflow(wrap)
+priv fn add_deltas_4(from: [u8], rem0: u64, w: u64, least: i64, last: i64, mut out: [i64]) -> i64 {
+    let n: u64 = out.len()
+    let mask: u64 = (1u64 << w) - 1
+    let (w2, w3, w4): (u64, u64, u64) = (w * 2, w * 3, w * 4)
+    let sum: i64 = last
+    let bit: u64 = rem0
+    let i: u64 = 0
+    while i + 4 <= n {
+        let word: u64 = std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)
+        let d0: i64 = least + (word & mask).to_i64()
+        let d1: i64 = least + ((word >> w) & mask).to_i64()
+        let d2: i64 = least + ((word >> w2) & mask).to_i64()
+        let d3: i64 = least + ((word >> w3) & mask).to_i64()
+        sum = emit4(sum, d0, d1, d2, d3, mut out, i)
+        bit += w4
+        i += 4
+    }
+    while i < n {
+        sum += least + ((std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask).to_i64()
+        out[i] = sum
+        bit += w
+        i += 1
+    }
+    sum
+}
+
+/// `add_deltas` for `15 <= w <= 28`: 2 values from each unaligned 64-bit load (`7 + 2 * 28 = 63 < 64`).
+@overflow(wrap)
+priv fn add_deltas_2(from: [u8], rem0: u64, w: u64, least: i64, last: i64, mut out: [i64]) -> i64 {
+    let n: u64 = out.len()
+    let mask: u64 = (1u64 << w) - 1
+    let w2: u64 = w * 2
+    let sum: i64 = last
+    let bit: u64 = rem0
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a: u64 = std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)
+        bit += w2
+        let b: u64 = std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)
+        bit += w2
+        let d0: i64 = least + (a & mask).to_i64()
+        let d1: i64 = least + ((a >> w) & mask).to_i64()
+        let d2: i64 = least + (b & mask).to_i64()
+        let d3: i64 = least + ((b >> w) & mask).to_i64()
+        sum = emit4(sum, d0, d1, d2, d3, mut out, i)
+        i += 4
+    }
+    while i < n {
+        sum += least + ((std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask).to_i64()
+        out[i] = sum
+        bit += w
+        i += 1
+    }
+    sum
+}
+
+/// `add_deltas` for `29 <= w <= 57`: 1 value from each unaligned 64-bit load.
+@overflow(wrap)
+priv fn add_deltas_1(from: [u8], rem0: u64, w: u64, least: i64, last: i64, mut out: [i64]) -> i64 {
+    let n: u64 = out.len()
+    let mask: u64 = (1u64 << w) - 1
+    let sum: i64 = last
+    let bit: u64 = rem0
+    for i in 0..n {
+        sum += least + ((std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask).to_i64()
+        out[i] = sum
+        bit += w
+    }
+    sum
+}
+
+/// Sums `n` deltas from `mini_pos` in the miniblock at `mini_start` onto `last` without storing them.
+@overflow(wrap)
+priv fn sum_deltas(src: [u8], mini_start: u64, mini_pos: u64, n: u64, w: u64, least: i64, last: i64) -> i64 {
+    let base: i64 = last + least * n.to_i64()
+    if w == 0 || n == 0 { return base }
+    let bit0: u64 = mini_pos * w
+    let byte0: u64 = mini_start + (bit0 >> 3)
+    let rem0: u64 = bit0 & 7
+    let need: u64 = ((rem0 + (n - 1) * w) >> 3) + 8
+    if w <= 57 && byte0 <= src.len() && need <= src.len() - byte0 {
+        let from: [u8] = src[byte0..byte0 + need]
+        if w == 1 { return base + sum_deltas_w1(from, rem0, n).to_i64() }
+        if w <= 7 { return base + sum_deltas_8(from, rem0, n, w).to_i64() }
+        if w <= 14 { return base + sum_deltas_4(from, rem0, n, w).to_i64() }
+        if w <= 28 { return base + sum_deltas_2(from, rem0, n, w).to_i64() }
+        return base + sum_deltas_1(from, rem0, n, w).to_i64()
+    }
+    let sum: u64 = 0
+    for i in 0..n {
+        sum += load_bits(src, mini_start * 8 + (mini_pos + i) * w, w)
+    }
+    base + sum.to_i64()
+}
+
+/// Sums `n` 1-bit deltas with popcount (up to 56 values per 64-bit load).
+@overflow(wrap)
+priv fn sum_deltas_w1(from: [u8], rem0: u64, n: u64) -> u64 {
+    let sum: u64 = 0
+    let bit: u64 = rem0
+    let i: u64 = 0
+    let mask56: u64 = (1u64 << 56) - 1
+    while i + 56 <= n {
+        sum += popcount64((std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask56)
+        bit += 56
+        i += 56
+    }
+    if i < n {
+        let rem: u64 = n - i
+        sum += popcount64((std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & ((1u64 << rem) - 1))
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn sum_deltas_8(from: [u8], rem0: u64, n: u64, w: u64) -> u64 {
+    let mask: u64 = (1u64 << w) - 1
+    let (w2, w3, w4, w8): (u64, u64, u64, u64) = (w * 2, w * 3, w * 4, w * 8)
+    let (s0, s1, s2, s3): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let bit: u64 = rem0
+    let i: u64 = 0
+    while i + 8 <= n {
+        let lo: u64 = std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)
+        let hi: u64 = lo >> w4
+        s0 += (lo & mask) + (hi & mask)
+        s1 += ((lo >> w) & mask) + ((hi >> w) & mask)
+        s2 += ((lo >> w2) & mask) + ((hi >> w2) & mask)
+        s3 += ((lo >> w3) & mask) + ((hi >> w3) & mask)
+        bit += w8
+        i += 8
+    }
+    while i < n {
+        s0 += (std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask
+        bit += w
+        i += 1
+    }
+    s0 + s1 + s2 + s3
+}
+
+@overflow(wrap)
+priv fn sum_deltas_4(from: [u8], rem0: u64, n: u64, w: u64) -> u64 {
+    let mask: u64 = (1u64 << w) - 1
+    let (w2, w3, w4): (u64, u64, u64) = (w * 2, w * 3, w * 4)
+    let (s0, s1, s2, s3): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let bit: u64 = rem0
+    let i: u64 = 0
+    while i + 4 <= n {
+        let word: u64 = std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)
+        s0 += word & mask
+        s1 += (word >> w) & mask
+        s2 += (word >> w2) & mask
+        s3 += (word >> w3) & mask
+        bit += w4
+        i += 4
+    }
+    while i < n {
+        s0 += (std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask
+        bit += w
+        i += 1
+    }
+    s0 + s1 + s2 + s3
+}
+
+@overflow(wrap)
+priv fn sum_deltas_2(from: [u8], rem0: u64, n: u64, w: u64) -> u64 {
+    let mask: u64 = (1u64 << w) - 1
+    let w2: u64 = w * 2
+    let (s0, s1, s2, s3): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let bit: u64 = rem0
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a: u64 = std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)
+        bit += w2
+        let b: u64 = std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)
+        bit += w2
+        s0 += a & mask
+        s1 += (a >> w) & mask
+        s2 += b & mask
+        s3 += (b >> w) & mask
+        i += 4
+    }
+    while i < n {
+        s0 += (std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask
+        bit += w
+        i += 1
+    }
+    s0 + s1 + s2 + s3
+}
+
+@overflow(wrap)
+priv fn sum_deltas_1(from: [u8], rem0: u64, n: u64, w: u64) -> u64 {
+    let mask: u64 = (1u64 << w) - 1
+    let (s0, s1, s2, s3): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let bit: u64 = rem0
+    let i: u64 = 0
+    while i + 4 <= n {
+        s0 += (std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask
+        bit += w
+        s1 += (std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask
+        bit += w
+        s2 += (std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask
+        bit += w
+        s3 += (std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask
+        bit += w
+        i += 4
+    }
+    while i < n {
+        s0 += (std.bytes.load_u64_le(from, bit >> 3) >> (bit & 7)) & mask
+        bit += w
+        i += 1
+    }
+    s0 + s1 + s2 + s3
 }
 
 /// The `w` bits of `src` from bit `bit` on, byte by byte.

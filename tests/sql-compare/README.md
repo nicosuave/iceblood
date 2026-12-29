@@ -214,6 +214,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `determined.py BIN SEED N`: GROUP BY, window and ORDER BY keys that are constant, equal to or determined by others, through filters, joins, set operations and windows, over sorted files, in order where the query has one.
 - `fewer_keys.py BIN SEED N`: group keys computed from other keys, constants and repeats, against DuckDB and `--without fewer-keys`, errors included.
 - `made_texts.py BIN SEED N`: `GROUP BY` of texts made from one to five columns, beside other keys, with counts, sums, averages and extremes, below `HAVING`, `LIMIT`, joins and unions, against DuckDB. Says for how many the columns were grouped first.
+- `made_arguments.py BIN [SEED [N]]`: `MIN`, `MAX` and `COUNT(DISTINCT)` of texts made from columns (`md5`, `sha256`, casts, `concat`, `lpad`), with and without `GROUP BY`, `FILTER`, `HAVING`, joins and empty inputs, beside `COUNT`, `SUM` and `AVG`, against DuckDB. Says for how many the source columns were grouped first.
 - `parted_texts.py BIN SEED N`: texts put together from integers, dates and one text as `GROUP BY`, `PARTITION BY` and join keys, under `count(DISTINCT)` and compared with constants, against DuckDB.
 - `joined_texts.py BIN SEED N`: texts joined by `||`, `concat` and `concat_ws` from texts, numbers, dates and times, as results, group and `ORDER BY` keys with and without `LIMIT`, below functions and extremes, against DuckDB.
 - `union_types.py BIN`: aggregates, groups and orders over `UNION ALL` of columns whose numeric types differ, against DuckDB. Lists the unions that ran one branch after the other.
@@ -311,6 +312,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `events_day_mk.py OUT`: a wide events table partitioned by day and sorted by event, with the rows of an event in arbitrary or in time order.
 - `events_keys_mk.py LAKE [SHARE]`: adds an equality delete file on the text column `event_id` to `day_any` of `events_day_mk.py`, 1.4 million keys by default. Shows what a scan costs per worker.
 - `written_keys.py BIN [SEED [N]]`: grouping sets over keys that say the same in other words, and recursive queries that start from no rows with aggregates in the step.
+- `delta_pages.py BIN [SEED [N]]`: INT32, INT64, DATE, TIMESTAMP and DECIMAL(15,2) columns with nulls written as `DELTA_BINARY_PACKED` pages by PyArrow (small V1/V2 pages) and DuckDB 2.0.1 (`PARQUET_VERSION v2`, one page per row group), comparing filters, sums, joins, `LIMIT`, `OFFSET`, cache on/off, `--verify-files` and mid-page corruption errors against DuckDB 2.0.1.
   `events_day.sql` filters it by hour and event, and groups by two JSON fields.
 
 The TPC-H and TPC-DS queries come from DuckDB: `from tpch_queries()` and `from tpcds_queries()`, one file each, after `load tpch`

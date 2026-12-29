@@ -1,0 +1,176 @@
+/// `MIN`, `MAX` and `DISTINCT` aggregates over texts made from non-text columns or several columns, such as
+/// `SELECT max(md5(product_id::varchar))` or `SELECT count(DISTINCT md5(product_id::varchar))`, grouped by the
+/// source columns first where these have few distinct tuples. The text expression runs once per distinct tuple
+/// instead of once per input row, and the second grouping produces the final aggregates.
+///
+/// Counterpart of [[texts_made_late]] for aggregate arguments (eager aggregation, Yan and Larson, VLDB 1995).
+///
+/// Cost thresholds (from 10M-row and 1M-row sweeps over 1k..2.5M first groups, 4 workers):
+/// - Hash tables up to [[CACHED_ARG_GROUPS]] (65,536) groups stay in per-core cache.
+/// - Cheap texts (casts and concatenations only) require `pairs <= 65,536` and at least [[CHEAP_ARG_ROWS]] (16)
+///   rows per first group; above 65,536 groups, partitioning and merging cost more than evaluating casts/concats per row.
+/// - Other calls (hashes, padding, formatting, etc.) require at least [[PAIR_ROWS]] (4) rows per group up to 65,536
+///   groups and at least [[LARGE_ARG_ROWS]] (16) rows per group above 65,536 groups.
+/// - Carrying partial aggregates through the first grouping doubles the required rows per group ([[CARRIED_ARG_FACTOR]],
+///   so 32 for cheap texts, 8 for in-cache calls, and 32 for out-of-cache calls).
+namespace engine
+
+/// First-grouping cardinality up to which hash tables stay in per-core cache.
+priv const CACHED_ARG_GROUPS: f64 = 65536.0
+/// Minimum rows per first group for cheap texts (casts and concatenations only), alone.
+priv const CHEAP_ARG_ROWS: f64 = 16.0
+/// Minimum rows per first group for non-trivial calls when the first grouping exceeds [[CACHED_ARG_GROUPS]], alone.
+priv const LARGE_ARG_ROWS: f64 = 16.0
+/// Multiplier on the required rows per group when other aggregates are carried through the first grouping.
+priv const CARRIED_ARG_FACTOR: f64 = 2.0
+
+/// Whether `a` ignores multiplicity and evaluates a made-text expression that benefits from pre-aggregation.
+priv fn is_made_argument(a: exec.Agg, arg: Vec<exec.Ex>) -> bool {
+    (a.kind is .Min | .Max || a.distinct) && arg.len() == 1 && makes_texts(arg[0])
+}
+
+/// Whether `e` constructs text using only casts and concatenations (`||`, `concat`, `concat_ws`), with no other function calls.
+priv fn cheap_made_text(e: exec.Ex) -> bool {
+    if e.op is .Call(f) && f != .JoinTexts { return false }
+    e.args.all(cheap_made_text)
+}
+
+/// Whether `e` reads a column from an unwrapped projection whose expression can fail.
+priv fn reads_risky(e: exec.Ex, from: Vec<u64>, to: Vec<exec.Ex>) -> bool {
+    if e.op == .Col {
+        for i in 0..from.len() { if from[i] == e.v.to_u64() { return can_fail(to[i]) } }
+        return false
+    }
+    e.args.any(|a: exec.Ex| -> bool { reads_risky(a, from, to) })
+}
+
+/// Whether every column read by `es` is in `held` and has a type whose equal values always share one text.
+priv fn safe_late_exprs(es: Vec<exec.Ex>, held: Vec<u64>) -> bool {
+    let cols: Vec<exec.Ex> = []
+    for e in es {
+        if !e.within(held) { return false }
+        sources_in(e, mut cols)
+    }
+    cols.all(|c: exec.Ex| -> bool { same_value_text(c.typ) })
+}
+
+/// Whether pre-aggregating `all` rows into `pairs` first groups pays for `cheap` vs call expressions, with or without `carried` aggregates.
+priv fn worth_making_late(all: f64, pairs: f64, cheap: bool, carried: bool) -> bool {
+    if cheap && pairs > CACHED_ARG_GROUPS { return false }
+    let need: f64 = if cheap { CHEAP_ARG_ROWS } else if pairs <= CACHED_ARG_GROUPS { PAIR_ROWS } else { LARGE_ARG_ROWS }
+    if carried { need = need * CARRIED_ARG_FACTOR }
+    pairs * need <= all
+}
+
+/// Estimates distinct tuples of `ids` in `below` from two stretches of its largest file, as [[often_in_samples]] does.
+priv fn sampled_pairs(mut r: Runner, below: Plan, ids: Vec<u64>, pool: objstore.Pool) -> Option<f64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if lone_scan(below) is .None { return .None }
+    let shared: Vec<Vec<u64>> = []
+    let thin: Plan = prune(below, ids, mut shared)
+    let first: u64 = 0
+    let stretches: Vec<f64> = [0.25, 0.75]
+    for k in 1..3 {
+        let .Some(p) = samples_of(mut r, thin, stretches[0..k], pool)? else { return .None }
+        let t: u64 = finish(mut r, p, .Aggregate { keys: ids.clone(), aggs: [], sets: [], grouping: [] }, pool)?
+        let n: u64 = r.ctx.rows(t)
+        if n == 0 { return .None }
+        if k == 2 {
+            let new: f64 = n.to_f64() / first.to_f64() - 1.0
+            if new <= 0.0 { return .Some(n.to_f64()) }
+            if new > MOST_NEW { return .None }
+            return .Some(std.num.max(n.to_f64(), SAMPLED_ROWS.to_f64() / (0.0 - new.ln())))
+        }
+        first = n
+    }
+    .None
+}
+
+/// Whether grouping `below` by `read` meets [[worth_making_late]], using statistics or, for text columns without distinct counts, a sample.
+priv fn few_argument_pairs(mut r: Runner, below: Plan, read: Vec<exec.Ex>, cheap: bool, carried: bool, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let (all, pairs) = estimate_pairs(mut r, below, read)
+    if worth_making_late(all, pairs, cheap, carried) { return true }
+    if all < WORTH_SAMPLING || !read.any(|c: exec.Ex| -> bool { c.typ == .Text }) { return false }
+    let .Some(seen) = sampled_pairs(mut r, below, [c.v.to_u64() for c in read], pool)? else { return false }
+    worth_making_late(all, std.num.max(seen, 1.0), cheap, carried)
+}
+
+/// `input` grouped by the keys of `agg` together with the source columns of made-text arguments (and their filters),
+/// followed by `agg` evaluating those arguments over the smaller set of rows, plus any post-projection `Sums`.
+priv fn arguments_made_late(mut r: Runner, input: Plan, agg: AggInfo, pool: objstore.Pool) -> Option<(Plan, AggInfo, Option<Sums>)>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if agg.aggs.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || !can_split_aggs(agg) { return .None }
+    let (below, from, to) = inline_project(input)
+    if below is .Aggregate { .. } { return .None }
+    let keys: Vec<(u64, exec.Ex)> = [(id, e.replace(from, to)) for (id, e) in agg.keys]
+    let args: Vec<Vec<exec.Ex>> = []
+    let filters: Vec<Vec<exec.Ex>> = []
+    let target: Vec<bool> = []
+    let late: Vec<bool> = []
+    let cheap: bool = true
+    for a in agg.aggs {
+        let arg: Vec<exec.Ex> = [e.replace(from, to) for e in a.arg]
+        let filter: Vec<exec.Ex> = [e.replace(from, to) for e in a.filter]
+        if arg.any(|e: exec.Ex| -> bool { e.draws() }) || filter.any(|e: exec.Ex| -> bool { e.draws() }) { return .None }
+        let hit: bool = is_made_argument(a, arg)
+        if hit && !cheap_made_text(arg[0]) { cheap = false }
+        target.push(hit)
+        late.push(hit || a.distinct)
+        args.push(move arg)
+        filters.push(move filter)
+    }
+    if !target.any(|x: bool| -> bool { x }) { return .None }
+    let sources: Vec<exec.Ex> = []
+    let read: Vec<exec.Ex> = []
+    for (_, e) in keys {
+        if e.draws() { return .None }
+        sources_in(e, mut read)
+        if !sources.any(|x: exec.Ex| -> bool { x == e }) { sources.push(e.clone()) }
+    }
+    for i in 0..agg.aggs.len() {
+        if !target[i] { continue }
+        if filters[i].len() > 0 {
+            if agg.aggs[i].arg.any(|e: exec.Ex| -> bool { reads_risky(e, from, to) }) || agg.aggs[i].filter.any(|e: exec.Ex| -> bool { reads_risky(e, from, to) }) { return .None }
+            let fcols: Vec<exec.Ex> = []
+            for f in filters[i] { sources_in(f, mut fcols) }
+            if !fcols.all(|c: exec.Ex| -> bool { same_value_text(c.typ) }) { return .None }
+            for f in filters[i] {
+                sources_in(f, mut read)
+                sources_in(f, mut sources)
+            }
+        }
+        sources_in(args[i][0], mut read)
+        sources_in(args[i][0], mut sources)
+    }
+    if read.len() > MOST_MADE_FROM { return .None }
+    let held: Vec<u64> = [x.v.to_u64() for x in sources if x.op == .Col]
+    for i in 0..agg.aggs.len() {
+        if !late[i] || target[i] { continue }
+        if filters[i].len() > 0 && (agg.aggs[i].arg.any(|e: exec.Ex| -> bool { reads_risky(e, from, to) }) || agg.aggs[i].filter.any(|e: exec.Ex| -> bool { reads_risky(e, from, to) })) { return .None }
+        if !safe_late_exprs(args[i], held) || !safe_late_exprs(filters[i], held) { return .None }
+    }
+    let carried: bool = late.any(|x: bool| -> bool { !x })
+    if !few_argument_pairs(mut r, below, read, cheap, carried, pool)? { return .None }
+    let first = AggInfo { keys: [], aggs: [] }
+    let last = AggInfo { keys: [], aggs: [] }
+    let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    for x in sources {
+        let id: u64 = new_id(mut r, x.typ)
+        first.keys.push((id, x.clone()))
+        if x.op == .Col {
+            old.push(x.v.to_u64())
+            new.push(exec.Ex.col(id, x.typ))
+        }
+    }
+    for (id, e) in keys {
+        let .Some(at) = first.keys.find_index(|k: (u64, exec.Ex)| -> bool { k.1 == e }) else { return .None }
+        last.keys.push((id, exec.Ex.col(first.keys[at].0, e.typ)))
+    }
+    let sums: Option<Sums> = split_aggs(mut r, agg, from, to, old, new, late, mut first, mut last)?
+    r.trace.push("text arguments of aggregates are made after a grouping by what they are made from")
+    .Some((Plan.Aggregate { input: move below, agg: move first }, move last, move sums))
+}

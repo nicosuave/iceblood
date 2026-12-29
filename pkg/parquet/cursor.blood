@@ -18,7 +18,10 @@ pub const NULL_ID: u32 = 0xffff_fffe
 priv enum PageMode {
     Plain
     Dict
+    /// `DELTA_BINARY_PACKED` integers streamed batch by batch through `c.delta`.
     Delta
+    /// Whole-page materialized 64-bit words in `sc.delta_vals[val_at..val_end]` (with optional `page_high`).
+    Words
     /// Strings end to end from `val_at` on, with their lengths in `sc.delta_vals` from `len_at` on.
     Lengths
     /// The page wasn't fetched: its rows read as zeros that match nothing.
@@ -236,6 +239,7 @@ pub struct ColumnCursor {
     /// which later batches want few rows.
     pub by_need: u64 = 0,
     priv rle: RleState,
+    priv delta: DeltaState,
     // The chunk's dictionary, decoded on first use.
     priv dict_hdr: Option<PageHeader>,
     priv dict_head_at: u64 = 0,
@@ -377,6 +381,7 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
         val_at: 0,
         val_end: 0,
         rle: RleState { pos: 0, bw: 0, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 },
+        delta: delta_empty(),
         dict_hdr: .None,
         dict_body: 0,
         dict_loaded: false,
@@ -412,6 +417,7 @@ pub struct Unpacker {
     priv dict: Vec<u8>,
     priv words: Vec<i64>,
     priv ints: Vec<i32>,
+    priv delta: Vec<i64>,
     priv zstd: zstd.Room,
     /// The batch's, see [[ColumnCursor]].
     priv codes: Vec<u32>,
@@ -421,11 +427,12 @@ pub struct Unpacker {
 
 /// Has `c`, just opened, unpack pages with `by`.
 pub fn cursor_unpack_with(mut c: ColumnCursor, move by: Unpacker) {
-    let Unpacker { page, dict, words, ints, zstd, codes, dense, hit } = by
+    let Unpacker { page, dict, words, ints, delta, zstd, codes, dense, hit } = by
     c.sc.page_buf = move page
     c.sc.dict_buf = move dict
     c.sc.dict_i64 = move words
     c.sc.dict_i32 = move ints
+    c.sc.delta_vals = move delta
     c.sc.zstd = move zstd
     c.codes = move codes
     c.dense = move dense
@@ -438,6 +445,7 @@ pub fn cursor_unpacker(mut c: ColumnCursor, mut left: u64) -> Unpacker {
     Unpacker {
         page: kept_room<u8>(mut c.sc.page_buf, 1, mut left), dict: kept_room<u8>(mut c.sc.dict_buf, 1, mut left),
         words: kept_room<i64>(mut c.sc.dict_i64, 8, mut left), ints: kept_room<i32>(mut c.sc.dict_i32, 4, mut left),
+        delta: kept_room<i64>(mut c.sc.delta_vals, 8, mut left),
         zstd: std.mem.replace<zstd.Room>(mut c.sc.zstd, zstd.Room.new()),
         codes: std.mem.take(mut c.codes), dense: std.mem.take(mut c.dense), hit: std.mem.take(mut c.hit),
     }
@@ -720,6 +728,12 @@ priv fn packed_size(h: PageHeader) -> u64 {
     std.u64.saturating_sub(n, v.rep_levels_byte_length.to_u64() + v.def_levels_byte_length.to_u64())
 }
 
+/// Whether `how` can be applied per batch on a streamed `DELTA_BINARY_PACKED` page.
+@inline
+priv fn delta_streams_change(how: UnitChange) -> bool {
+    how is .None | .Times(_) | .Over(_) | .Unsign | .UnsignLong | .ToReal | .OfDay { .. } | .Scale(_)
+}
+
 /// Decompresses the current page and positions the value stream at `c.page_row`.
 @overflow(wrap)
 priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
@@ -752,9 +766,12 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     }
     let .Some(hdr) = c.hdr else { fail .InvalidPage }
     // Encodings that are rewritten as plain values, and those that become numbers of 8 bytes, booleans by way of codes.
+    let nvals: u64 = data_page_num_values(hdr)?
     let twice: bool = page_encoding(hdr) is .Some(.DeltaByteArray | .DeltaLengthByteArray | .ByteStreamSplit | .Alp)
-    let words: bool = c.rowed || page_encoding(hdr) is .Some(.Rle | .DeltaBinaryPacked | .DeltaByteArray | .DeltaLengthByteArray) || c.pt == .Boolean || c.change != .None
-    let need: u64 = (if c.codec == .Uncompressed { 0 } else { hdr.uncompressed_page_size.to_u64() }) + (if twice { hdr.uncompressed_page_size.to_u64() } else { 0 }) + (if words { data_page_num_values(hdr)? * 12 } else { 0 }) + (if c.loose { data_page_num_values(hdr)? * 16 } else { 0 })
+    let streamed_delta: bool = !c.loose && page_encoding(hdr) == .Some(.DeltaBinaryPacked) && (c.pt == .Int32 || c.pt == .Int64) && delta_streams_change(c.change)
+    let words: bool = c.rowed || c.pt == .Boolean || (!streamed_delta && (page_encoding(hdr) is .Some(.Rle | .DeltaBinaryPacked | .DeltaByteArray | .DeltaLengthByteArray) || c.change != .None))
+    let delta_defs: u64 = if streamed_delta && c.optional { (nvals + 7) / 8 + (if c.sc.levels > 1 { nvals * 4 } else { 0 }) } else { 0 }
+    let need: u64 = (if c.codec == .Uncompressed { 0 } else { hdr.uncompressed_page_size.to_u64() }) + (if twice { hdr.uncompressed_page_size.to_u64() } else { 0 }) + (if words { nvals * 12 } else { delta_defs }) + (if c.loose { nvals * 16 } else { 0 })
     c.held.page = file.take(c.held.page, need, c.name, c.home)?
     end_page(mut c)
     // The levels of other pages are elsewhere, or read by other code.
@@ -804,7 +821,8 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     if c.pt == .Boolean && (pp.encoding == .Plain || pp.encoding == .Rle) {
         let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
         ints_from_bools(src, pp.encoding == .Plain, pp.non_null, mut c.sc.codes, mut c.sc.delta_vals)?
-        c.mode = .Delta
+        c.page_high.clear()
+        c.mode = .Words
         c.val_at = 0
         c.val_end = c.sc.delta_vals.len()
     } else if c.loose && !(pp.encoding is .RleDictionary | .PlainDictionary) {
@@ -876,28 +894,34 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
             c.rle = RleState { pos: c.val_at + 1, bw: rle_width(bw)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
         }
     } else if pp.encoding == .DeltaBinaryPacked && (c.pt == .Int32 || c.pt == .Int64) {
-        c.mode = .Delta
         let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
-        let _ = decode_delta_binary_packed_i64(src, pp.non_null, c.pt == .Int32, mut c.sc.delta_vals)?
-        c.val_at = 0
-        c.val_end = c.sc.delta_vals.len()
+        c.page_high.clear()
+        if delta_streams_change(c.change) {
+            c.delta = delta_open(src, pp.non_null, c.pt == .Int32)?
+            c.mode = .Delta
+        } else {
+            let _ = decode_delta_binary_packed_i64(src, pp.non_null, c.pt == .Int32, mut c.sc.delta_vals)?
+            c.mode = .Words
+            c.val_at = 0
+            c.val_end = c.sc.delta_vals.len()
+        }
     } else {
         fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
     }
     if file.verify != .Never { check_page(c, file, pp.non_null)? }
-    if c.change != .None && c.mode is .Plain | .Delta {
+    if c.change != .None && c.mode is .Plain | .Words {
         c.page_high.clear()
         if c.mode == .Plain {
             let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
             let wide: bool = is_wide(c)
             if wide { c.page_high = Vec<i64> { items: std.buf.filled<i64>(pp.non_null, 0) } }
-            c.sc.delta_vals = Vec<i64> { items: std.buf.filled<i64>(pp.non_null, 0) }
+            size_words(mut c.sc.delta_vals, pp.non_null)
             let out: [i64] = c.sc.delta_vals.slice_mut(0, pp.non_null)
             if c.change is .FromDays { nanos } { times_of_days(src, pp.non_null, nanos, mut out)? } else if wide {
                 if pp.non_null > src.len() / c.width { fail .Truncated }
                 if !plain_be_words(src, c.width, pp.non_null, mut out, mut c.page_high.slice_mut(0, pp.non_null)) { c.page_high.clear() }
             } else { plain_values(c.pt, plain_width(c.pt, c.width)?, src, pp.non_null, mut out)? }
-            c.mode = .Delta
+            c.mode = .Words
             c.val_at = 0
             c.val_end = pp.non_null
         }
@@ -936,6 +960,9 @@ priv fn cursor_drop_values(mut c: ColumnCursor, file: Source, rows: u64) fails {
             rle_skip(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn)?
         }
         .Delta => {
+            delta_skip(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end], mut c.delta, nn)?
+        }
+        .Words => {
             if nn > c.val_end - c.val_at { fail .Truncated }
             c.val_at += nn
         }
@@ -1113,6 +1140,23 @@ priv fn cursor_ints(mut c: ColumnCursor, file: Source, nn: u64, mut out: [i64]) 
             }
         }
         .Delta => {
+            let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
+            delta_next(src, mut c.delta, nn, mut out[0..nn])?
+            if c.change != .None {
+                if c.change is .Scale(k) {
+                    let high: Vec<i64> = []
+                    scale_words(k, mut out[0..nn], mut high)?
+                    if high.len() > 0 {
+                        c.over = true
+                        if c.high.len() == 0 { c.high = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) } }
+                        copy_i64(high[0..nn], mut c.high.slice_mut(0, nn))
+                    }
+                } else {
+                    convert_units(c.change, mut out[0..nn])?
+                }
+            }
+        }
+        .Words => {
             if nn > c.val_end - c.val_at { fail .Truncated }
             copy_i64(c.sc.delta_vals[c.val_at..c.val_at + nn], mut out)
             if c.page_high.len() > 0 {
@@ -1185,6 +1229,8 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out: 
             scatter_ints(c, m, mut out)
         } else if pick_plain(mut c, file, rows, sel, at, mut out)? {
             c.over = false
+        } else if pick_delta(mut c, file, rows, sel, at, mut out)? {
+            c.over = false
         } else if c.all_valid {
             cursor_ints(mut c, file, rows, mut out[at..at + rows])?
         } else {
@@ -1198,6 +1244,66 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out: 
         at += rows
     }
     nulls
+}
+
+/// Whether the next `rows` are streamed delta integers without nulls or unit changes, of which so few are wanted
+/// that skipping unselected miniblocks and single-hit spans avoids storing unselected values and breaks the prefix-sum chain.
+@overflow(wrap)
+priv fn pick_delta(mut c: ColumnCursor, file: Source, rows: u64, sel: [u64], at: u64, mut out: [i64]) -> bool fails { Error }
+    requires rows <= BATCH && at + rows <= BATCH && at + rows <= out.len()
+{
+    if sel.len() < BATCH_WORDS || c.mode != .Delta || !c.all_valid || c.change != .None { return false }
+    let wanted: u64 = 0
+    let i: u64 = 0
+    if at == 0 {
+        for w in sel[0..rows / 64] { wanted += popcount64(w) }
+        i = rows / 64 * 64
+    }
+    while i < rows {
+        let take: u64 = std.num.min(64, rows - i)
+        wanted += popcount64(bits_at(sel, at + i, take))
+        i += take
+    }
+    if wanted * PICK_FRACTION > rows { return false }
+    let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
+    if wanted == 0 {
+        delta_skip(src, mut c.delta, rows)?
+        return true
+    }
+    if rows > c.delta.left { fail .Truncated }
+    let done: u64 = 0
+    if c.delta.first_pending && rows > 0 {
+        if bitset_test(sel, at) { out[at] = c.delta.cur_val }
+        c.delta.first_pending = false
+        c.delta.left -= 1
+        done = 1
+    }
+    while done < rows {
+        if c.delta.mini_left == 0 { delta_next_mini(src, mut c.delta)? }
+        let rem: u64 = rows - done
+        let take: u64 = std.num.min(std.num.min(c.delta.mini_left, rem), 64)
+        let mask: u64 = bits_at(sel, at + done, take)
+        if mask == 0 {
+            c.delta.cur_val = sum_deltas(src, c.delta.mini_start, c.delta.mini_pos, take, c.delta.bw, c.delta.min_delta, c.delta.cur_val)
+        } else {
+            let lo: u64 = std.u64.trailing_zeros(mask)
+            let hi: u64 = 64 - std.u64.leading_zeros(mask)
+            if lo + 1 == hi {
+                let v: i64 = sum_deltas(src, c.delta.mini_start, c.delta.mini_pos, hi, c.delta.bw, c.delta.min_delta, c.delta.cur_val)
+                out[at + done + lo] = if c.delta.narrow { v.to_i32().to_i64() } else { v }
+                c.delta.cur_val = if hi < take { sum_deltas(src, c.delta.mini_start, c.delta.mini_pos + hi, take - hi, c.delta.bw, c.delta.min_delta, v) } else { v }
+            } else {
+                let cur: i64 = if lo > 0 { sum_deltas(src, c.delta.mini_start, c.delta.mini_pos, lo, c.delta.bw, c.delta.min_delta, c.delta.cur_val) } else { c.delta.cur_val }
+                cur = add_deltas(src, c.delta.mini_start, c.delta.mini_pos + lo, c.delta.bw, c.delta.min_delta, cur, c.delta.narrow, mut out[at + done + lo..at + done + hi])
+                c.delta.cur_val = if hi < take { sum_deltas(src, c.delta.mini_start, c.delta.mini_pos + hi, take - hi, c.delta.bw, c.delta.min_delta, cur) } else { cur }
+            }
+        }
+        c.delta.mini_pos += take
+        c.delta.mini_left -= take
+        c.delta.left -= take
+        done += take
+    }
+    true
 }
 
 /// [[cursor_read_i64]] for decimals of over 8 bytes, and numbers of 64 bits without a sign.
