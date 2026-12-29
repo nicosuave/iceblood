@@ -31,6 +31,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `make_local.py SUITE SF DIR EXTENSION` | Writes the Parquet files and reference database for `local_parquet.py` |
 | `estimates.py BIN QUERIES --folder TABLES\|--views PARQUET` | How far the planner's row counts of joins are off, from `EXPLAIN ANALYZE`, for one build or two |
 | `stages.py BINARY QUERY.sql [WORKERS]` | CPU time per package and function, and idle cores during serial parts, from `perf` samples |
+| `kept_pages.py BIN [BIN]` | Warm latency of a filtered sum over a file with 39,000 pages that all fit in the page cache, for one build or two |
 | `memory.py` | Resident memory of `iceblood serve` after each query |
 
 Full SF10 run on four cores, with the store on the last core:
