@@ -6,7 +6,7 @@ trap 'git worktree remove --force "$tree"' EXIT
 git worktree add -q --detach "$tree" HEAD
 for f in $(git diff --name-only --diff-filter=d HEAD; git ls-files -o --exclude-standard pkg); do mkdir -p "$tree/$(dirname $f)"; cp $f "$tree/$f"; done
 cd "$tree"
-sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
+sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const MIN_LOCAL_TEXTS: u64 = \).*/\18/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
 sed -i 's/^\(priv const LEAST_COUNTED_ROWS: u64 = \).*/\1100/' pkg/engine/sets_counted.blood
 sed -i 's/^\(priv const LEFT_APART: u64 = \).*/\1200/' pkg/exec/pieces.blood
 sed -i 's/^\(priv const RECENT_KEYS: u64 = \).*/\132/' pkg/exec/groups.blood
@@ -64,7 +64,7 @@ sed -i 's/^\(priv const SMALL: f64 = \).*/\1100.0/' pkg/engine/lower.blood
 sed -i 's/^\(priv const RESCAN: f64 = \).*/\10.0/; s/^\(priv const PLACES_WORTH: f64 = \).*/\10.0/; s/^\(priv const TIED: f64 = \).*/\11000000.0/; s/ttfb_ns.to_f64() + RESCAN/ttfb_ns.to_f64() * RESCAN/' pkg/engine/joined_winners.blood
 sed -i 's/^\(priv const LEADER_ROWS: f64 = \).*/\11.5/; s/^\(priv const SAMPLED_ROWS: u64 = \).*/\164/; s/^\(priv const WORTH_SAMPLING: f64 = \).*/\10.0/; s/^\(priv const LIGHT_[A-Z]*: f64 = \).*/\10.0/' pkg/engine/leaders.blood
 sed -i 's/^\(priv const LAZY_PART: u64 = \).*/\11/; s/^\(priv const LEAST_NEAR: u64 = \).*/\14/; s/^\(priv const LEAST_THINNED: u64 = \).*/\18/' pkg/exec/best_groups.blood
-sed -i 's/^\(priv const COUNT_BITS: u64 = \).*/\16/; s/^\(priv const MIN_COUNT_BITS: u64 = \).*/\16/; s/^\(priv const FULL: u64 = \).*/\115/; s/^\(priv const STRINGS_LEFT: u64 = \).*/\11/; s/^\(priv const STOCKED_GROUPS: u64 = \).*/\11/' pkg/exec/count_bins.blood
+sed -i 's/^\(priv const COUNT_BITS: u64 = \).*/\16/; s/^\(priv const MIN_COUNT_BITS: u64 = \).*/\16/; s/^\(priv const FULL: u64 = \).*/\115/; s/^\(priv const STRINGS_LEFT: u64 = \).*/\11/; s/^\(priv const STOCKED_GROUPS: u64 = \).*/\11/; s/^\(priv const STRETCH_GROUPS: u64 = \).*/\1100/; s/^\(priv const STOCK_HIST: u64 = \).*/\116/; s/^\(priv const SHARE_LEADERS: u64 = \).*/\14/; s/^\(priv const INT_BOUNDED_GROUPS: u64 = \).*/\164/; s/^\(priv const COLLATERAL_CAP: u64 = \).*/\18/' pkg/exec/count_bins.blood
 sed -i 's/^\(priv const TRIED_ROWS: u64 = \).*/\1256/' pkg/exec/bars.blood
 sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/; s/^\(priv const PART_BITS: u64 = \).*/\12/' pkg/exec/leading.blood
 sed -i 's/^\(priv const PIECE_ROWS: u64 = \).*/\18/; s/^\(priv const COUNTED_ROWS: u64 = \).*/\164/; s/^\(priv const LEAST_COUNTED: u64 = \).*/\12/' pkg/exec/leading_groups.blood
