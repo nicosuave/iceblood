@@ -33,6 +33,7 @@ sql-compare/uneven.py 1 60
 sql-compare/top_texts.py 1 15
 sql-compare/top_ints.py 1 15
 sql-compare/pair_keys.py 1 15
+sql-compare/held_phrases.py 1 6
 sql-compare/equal_names.py 1 1500
 security/places.py
 security/lockdown.py
