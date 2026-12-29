@@ -10,6 +10,24 @@ priv const LEAST_RUN_NS: u64 = 2_000_000
 /// row group of 250,000 rows and wide texts was hardly cut at all.
 priv const SETUP_PARTS: u64 = 2
 
+/// Measured opening cost of one column of a unit so far.
+@derive(Copy)
+priv struct ColumnOpen {
+    /// Total measured time spent opening pages and dictionaries of this column (ns).
+    priv open_ns: u64 = 0,
+    /// Measured time (ns), unpacked bytes, and count of data page openings a future piece will repeat.
+    priv reopen_ns: u64 = 0,
+    priv reopen_bytes: u64 = 0,
+    priv reopen_pages: u64 = 0,
+    /// Data pages visited by this column's cursor so far (opened or skipped).
+    priv pages_seen: u64 = 0,
+    /// Measured time (ns) of a dictionary opening a future piece will repeat, and its unpacked size.
+    priv dict_reopen_ns: u64 = 0,
+    priv dict_unpacked: u64 = 0,
+    /// Whether this column's pages are served from or kept in the page cache, or skipped by this pass.
+    priv cached: bool = false,
+}
+
 /// How long a unit has been running, to estimate what is left of it.
 @derive(Copy)
 priv struct Pace {
@@ -17,22 +35,83 @@ priv struct Pace {
     /// Batches with rows, and those rows, before any filter.
     priv batches: u64 = 0,
     priv rows: u64 = 0,
-    /// When the first was done, and what it took longer than the second: opening columns and decoding dictionaries.
+    /// When the first was done, the opening time included in it, and what it took longer than the second
+    /// aside from opening pages and dictionaries.
     priv first: u64 = 0,
+    priv first_open: u64 = 0,
     priv setup: u64 = 0,
     /// When to look at the others again.
     priv next: u64 = 0,
 }
 
+/// Whether column `c`'s page at `base` (and its dictionary, if any) is already pinned in `src`.
+priv fn col_pinned(c: UnitColumn, base: u64, src: parquet.Source) -> bool {
+    if src.pinned is .None { return false }
+    if c.dict.len > 0 && !src.has_pin(c.dict.off) { return false }
+    if c.pages.len() == 0 { return src.has_pin(c.start) }
+    let at: u64 = 0
+    for i in 1..c.pages.len() {
+        if c.pages[i].first_row <= base { at = i } else { break }
+    }
+    src.has_pin(c.pages[at].offset)
+}
+
+/// Sum of measured opening time (ns) across active cursors of this pass.
+priv fn cur_open_ns(u: Unit, slot: Vec<Option<std.NonMaxU64>>, cur: Vec<parquet.ColumnCursor>, filters: bool) -> u64 {
+    let n: u64 = 0
+    for c in 0..slot.len() {
+        let .Some(k) = slot[c] else { continue }
+        let col: view UnitColumn = u.columns[c]
+        if !col.missing && col.used && (col.filter || !filters) { n += cur[k].open_ns }
+    }
+    n
+}
+
+/// Copies the measured opening counters of the active cursors. Called only when idle workers exist and `u`'s pages are known.
+priv fn collect_opens(
+    u: Unit, slot: Vec<Option<std.NonMaxU64>>, cur: Vec<parquet.ColumnCursor>,
+    base: u64, first: Vec<bool>, early: parquet.Source, late: parquet.Source,
+) -> Vec<ColumnOpen> {
+    let out: Vec<ColumnOpen> = Vec.with_capacity(slot.len())
+    for c in 0..slot.len() {
+        let .Some(k) = slot[c] else {
+            out.push(ColumnOpen { cached: true })
+            continue
+        }
+        let x: view parquet.ColumnCursor = cur[k]
+        let cached: bool = x.page_cached || (x.reopen_bytes == 0 && col_pinned(u.columns[c], base, if first[c] { early } else { late }))
+        out.push(ColumnOpen {
+            open_ns: x.open_ns,
+            reopen_ns: x.reopen_ns,
+            reopen_bytes: x.reopen_bytes,
+            reopen_pages: x.reopen_pages,
+            pages_seen: x.stats.pages,
+            dict_reopen_ns: x.dict_reopen_ns,
+            dict_unpacked: x.dict_unpacked,
+            cached: cached,
+        })
+    }
+    out
+}
+
 /// After a batch: into how many pieces to cut the rows from `base` on, for others to take. 0 to go on. `bytes` hold what `at` says of the file,
 /// which is all that this pass over `u` reads: with `filters`, only those columns.
-priv fn shares_left(mut p: Pace, lock: std.sync.Mutex<State>, mut u: Unit, base: u64, filters: bool, bytes: [u8], at: objstore.ReadPlan) -> u64 {
+priv fn shares_left(
+    mut p: Pace, lock: std.sync.Mutex<State>, mut u: Unit, base: u64, filters: bool, bytes: [u8], at: objstore.ReadPlan,
+    slot: Vec<Option<std.NonMaxU64>>, cur: Vec<parquet.ColumnCursor>, first: Vec<bool>, early: parquet.Source, late: parquet.Source,
+) -> u64 {
     let now: u64 = std.perf.now_ns()
     if p.batches == 1 {
         p.first = now
+        p.first_open = cur_open_ns(u, slot, cur, filters)
         return 0
     }
-    if p.batches == 2 { p.setup = std.u64.saturating_sub(p.first - p.began, now - p.first) }
+    if p.batches == 2 {
+        let opened: u64 = cur_open_ns(u, slot, cur, filters)
+        let b1: u64 = std.u64.saturating_sub(p.first - p.began, p.first_open)
+        let b2: u64 = std.u64.saturating_sub(now - p.first, std.u64.saturating_sub(opened, p.first_open))
+        p.setup = std.u64.saturating_sub(b1, b2)
+    }
     if now - p.began < LEAST_RUN_NS + p.setup || now < p.next { return 0 }
     p.next = now + LEAST_RUN_NS / 4
     let most: u64 = lock.with(|mut s: State| -> u64 { idle_shares(s) })
@@ -41,30 +120,76 @@ priv fn shares_left(mut p: Pace, lock: std.sync.Mutex<State>, mut u: Unit, base:
         p.next = std.u64.MAX
         return 0
     }
-    let n: u64 = std.num.min(most, pieces_worth(p, u, base, filters, now))
+    let opens: Vec<ColumnOpen> = collect_opens(u, slot, cur, base, first, early, late)
+    let n: u64 = std.num.min(most, pieces_worth(p, u, base, filters, now, opens))
     if n < 2 { 0 } else { n }
 }
 
-/// What it takes about to decompress and pass over a byte, counted decompressed. A piece begins anywhere in its first pages.
+/// What it takes about to decompress and pass over a byte, counted decompressed, for columns not opened yet.
 priv const SKIP_NS: u64 = 1
 
-/// About how long it takes to open a page of each column that `u` reads, or that its filters do. The first batch doesn't tell: a column is
-/// opened at the first row that needs it, which may come much later.
-priv fn page_ns(u: Unit, filters: bool) -> u64 {
-    let n: u64 = 0
-    for c in u.columns {
-        if !c.missing && c.used && (c.filter || !filters) && c.pages.len() > 0 { n += std.num.max(c.len, c.unpacked) / c.pages.len() }
+/// Whether every page of `c` starts on a batch boundary and is at most one batch long, so pieces cut
+/// between batches never open a data page twice.
+priv fn batch_aligned_pages(c: UnitColumn, rows: u64) -> bool {
+    if c.pages.len() < 2 { return false }
+    for i in 0..c.pages.len() {
+        let (from, to) = page_rows(c, i, rows)
+        if (from & (parquet.BATCH - 1)) != 0 || to - from > parquet.BATCH { return false }
     }
-    n * SKIP_NS
+    true
 }
 
-/// How many pieces the rest of `u` is worth. Pages that are open cost the rest nothing more, but each piece opens them again.
-priv fn pieces_worth(p: Pace, u: Unit, base: u64, filters: bool, now: u64) -> u64 {
+/// Live pages of `c` that begin at or after `base` and have not been opened yet.
+priv fn pages_after(u: Unit, c: UnitColumn, base: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.pages.len() {
+        let (from, to) = page_rows(c, i, u.rows)
+        if from >= base && any_live(u.live, from, to) { n += 1 }
+    }
+    n
+}
+
+/// Measured opening time (ns) of this pass so far, per-piece reopen cost (ns), and expected opening time
+/// of remaining unopened pages (ns).
+priv fn open_costs(u: Unit, base: u64, filters: bool, opens: [ColumnOpen]) -> (u64, u64, u64) {
+    let (opened, reopen, rest_pages): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..u.columns.len() {
+        let c: view UnitColumn = u.columns[i]
+        if c.missing || !c.used || (!c.filter && filters) || c.pages.len() == 0 { continue }
+        let o: ColumnOpen = if i < opens.len() { opens[i] } else { ColumnOpen {} }
+        opened += o.open_ns
+        reopen += o.dict_reopen_ns
+        let data_unpacked: u64 = std.u64.saturating_sub(std.num.max(c.len, c.unpacked), o.dict_unpacked)
+        let avg_page: u64 = data_unpacked / c.pages.len()
+        let per_page: u64 = if o.reopen_bytes > 0 {
+            (o.reopen_ns.to_f64() / o.reopen_bytes.to_f64() * avg_page.to_f64()).to_u64()
+        } else if o.cached {
+            0
+        } else {
+            avg_page * SKIP_NS
+        }
+        if !batch_aligned_pages(c, u.rows) { reopen += per_page }
+        if o.reopen_bytes > 0 && c.pages.len() > 1 {
+            let more: u64 = pages_after(u, c, base)
+            if more > 0 {
+                let seen: u64 = std.num.max(o.pages_seen, o.reopen_pages)
+                let expected: f64 = if seen > 0 { more.to_f64() * o.reopen_pages.to_f64() / seen.to_f64() } else { more.to_f64() }
+                rest_pages += (expected * per_page.to_f64()).to_u64()
+            }
+        }
+    }
+    (opened, reopen, rest_pages)
+}
+
+/// How many pieces the rest of `u` is worth. Pages already open cost the rest nothing more, but each piece opens its first pages again.
+priv fn pieces_worth(p: Pace, u: Unit, base: u64, filters: bool, now: u64, opens: [ColumnOpen] = []) -> u64 {
     let left: u64 = 0
     for i in base >> 6..u.live.len() { left += std.u64.popcount(u.live[i]) }
-    let spent: u64 = std.u64.saturating_sub(now - p.began, std.num.max(p.setup, page_ns(u, filters)))
-    let rest: u64 = (spent.to_f64() / std.num.max(p.rows, 1).to_f64() * left.to_f64()).to_u64()
-    rest / std.num.max(LEAST_RUN_NS + (p.setup + page_ns(u, filters)) * SETUP_PARTS, 1)
+    let (opened, reopen, rest_pages) = open_costs(u, base, filters, opens)
+    let overhead: u64 = if opens.len() > 0 { p.setup + opened } else { std.num.max(p.setup, reopen) }
+    let spent: u64 = std.u64.saturating_sub(now - p.began, overhead)
+    let rest: u64 = (spent.to_f64() / std.num.max(p.rows, 1).to_f64() * left.to_f64()).to_u64() + rest_pages
+    rest / std.num.max(LEAST_RUN_NS + (p.setup + reopen) * SETUP_PARTS, 1)
 }
 
 /// Into how many pieces each unit that runs should go for all workers to have one. 1 while there is other work.

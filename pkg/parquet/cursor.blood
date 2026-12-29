@@ -304,8 +304,22 @@ pub struct ColumnCursor {
     priv zstd_body_len: u64 = 0,
     priv zstd_decoded: u64 = 0,
     priv zstd_expected: u64 = 0,
+    /// Measured time (ns) spent opening pages and dictionaries of this cursor.
+    pub open_ns: u64 = 0,
+    /// Measured time (ns), unpacked bytes, and count of data page openings that a future piece will repeat.
+    pub reopen_ns: u64 = 0,
+    pub reopen_bytes: u64 = 0,
+    pub reopen_pages: u64 = 0,
+    /// Measured time (ns) of a dictionary opening that a future piece will repeat, and its unpacked size.
+    pub dict_reopen_ns: u64 = 0,
+    pub dict_unpacked: u64 = 0,
+    /// Whether any data page of this cursor was served from or kept in the page cache.
+    pub page_cached: bool = false,
     pub stats: CursorStats,
 }
+
+/// Pages smaller than this (uncompressed) skip the clock when opened; opening them takes microseconds.
+priv const MIN_TIMED_PAGE: u64 = 65_536
 
 /// The footer facts for column `col` of row group `rg`.
 pub fn chunk_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { Error } {
@@ -596,11 +610,21 @@ priv fn open_dict(mut c: ColumnCursor, file: Source, dh: PageHeader) -> (u64, bo
     (NO_PIN, wanted, !c.sc.unpacked && file.verify != .Never)
 }
 
+priv fn note_dict_open(mut c: ColumnCursor, dt: u64, from_cache: bool, kept_now: bool) {
+    c.open_ns += dt
+    if !from_cache && !kept_now { c.dict_reopen_ns += dt }
+}
+
 priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
     if c.dict_loaded { return }
     let .Some(dh) = c.dict_hdr else { fail .InvalidDictionary }
+    let dict_unpacked: u64 = dh.uncompressed_page_size.to_u64()
+    c.dict_unpacked = dict_unpacked
+    let timed: bool = dict_unpacked >= MIN_TIMED_PAGE
+    let t0: u64 = if timed { std.perf.now_ns() } else { 0 }
     let blen: u64 = dh.compressed_page_size.to_u64()
     let (pin, wanted, check) = open_dict(mut c, file, dh)?
+    let from_cache: bool = pin != NO_PIN || c.sc.unpacked
     let need_body: bool = (pin == NO_PIN && (!c.sc.unpacked || c.codec == .Uncompressed)) || c.crypto is .Some(_)
     let dec: Vec<u8> = []
     if need_body {
@@ -629,6 +653,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
             c.dict_loaded = true
             c.stats.bytes_read += blen
             if wanted { file.kept[0].keep(c.file, c.dict_home, c.sc.dict_buf, head_slice(file, c.crypto, c.dict_head_at, c.dict_body)) }
+            if timed { note_dict_open(mut c, std.u64.saturating_sub(std.perf.now_ns(), t0), from_cache, wanted) }
             return
         }
         size_words(mut c.sc.dict_i64, n)
@@ -662,6 +687,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
     c.stats.bytes_read += blen
     c.dict_loaded = true
     if wanted { file.kept[0].keep(c.file, c.dict_home, c.sc.dict_buf, head_slice(file, c.crypto, c.dict_head_at, c.dict_body)) }
+    if timed { note_dict_open(mut c, std.u64.saturating_sub(std.perf.now_ns(), t0), from_cache, wanted) }
 }
 
 /// Raw header (and optional V2 levels) slice in `file.bytes`, or empty if encrypted or out of range.
@@ -775,6 +801,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         c.hdr = .Some(move h)
     }
     let .Some(hdr) = c.hdr else { fail .InvalidPage }
+    let page_unpacked: u64 = hdr.uncompressed_page_size.to_u64()
     // Encodings that are rewritten as plain values, and those that become numbers of 8 bytes, booleans by way of codes.
     let nvals: u64 = data_page_num_values(hdr)?
     let twice: bool = page_encoding(hdr) is .Some(.DeltaByteArray | .DeltaLengthByteArray | .ByteStreamSplit | .Alp)
@@ -791,7 +818,12 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         if !c.rowed && !c.leveled { let _ = hold_mapped_pin(mut c, file, hdr) }
         c.stats.bytes_kept += unpacked_size(hdr)
     }
-    let wanted: bool = c.pin == NO_PIN && !own && ask_kept(file, c.codec, c.file, c.home, packed_size(hdr), unpacked_size(hdr), false, mut c.sc, mut c.stats)
+    let from_pin: bool = c.pin != NO_PIN || own
+    let timed: bool = page_unpacked >= MIN_TIMED_PAGE && (!from_pin || twice)
+    let t0: u64 = if timed { std.perf.now_ns() } else { 0 }
+    let open_before: u64 = c.open_ns
+    let wanted: bool = !from_pin && ask_kept(file, c.codec, c.file, c.home, packed_size(hdr), unpacked_size(hdr), false, mut c.sc, mut c.stats)
+    let from_cache: bool = from_pin || c.sc.unpacked
     let need_body: bool = (c.pin == NO_PIN && !c.sc.unpacked) || c.crypto is .Some(_)
     let dec: Vec<u8> = []
     if need_body {
@@ -827,7 +859,8 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         c.sc.page_buf = move dec
         pp.in_page_buf = true
     }
-    if wanted && pp.in_page_buf {
+    let kept_now: bool = wanted && pp.in_page_buf
+    if kept_now {
         let levels: u64 = if hdr.data_v2 is .Some(v) {
             std.num.max(v.rep_levels_byte_length, 0).to_u64() + std.num.max(v.def_levels_byte_length, 0).to_u64()
         } else { 0 }
@@ -956,6 +989,19 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         c.page_row = 0
         cursor_drop_values(mut c, file, r)?
         c.page_row = r
+    }
+    if timed {
+        let dt: u64 = std.u64.saturating_sub(std.u64.saturating_sub(std.perf.now_ns(), t0), c.open_ns - open_before)
+        c.open_ns += dt
+        if (!from_cache && !kept_now) || (from_cache && (twice || c.mode == .Lengths)) {
+            c.reopen_ns += dt
+            c.reopen_bytes += page_unpacked
+            c.reopen_pages += 1
+        } else {
+            c.page_cached = true
+        }
+    } else if from_cache || kept_now {
+        c.page_cached = true
     }
 }
 
