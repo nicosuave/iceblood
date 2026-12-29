@@ -13,9 +13,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 |---|---|---|
 | iceblood | 0.4.0 (fed70725), a public release | ClickBench, TPC-H SF10 (local) |
 | | 0.1.2 (051bf2c6), a public release | TPC-H SF10 (R2), TPC-DS SF10 |
-| | 5660047 | [WebAssembly](../webassembly.md#performance) |
 | DuckDB | 2.0.1 (8d78114e90), extensions `iceberg` f979b5b28a and `httpfs` f71cfdb4bf | All |
-| DuckDB-Wasm | 1.33.1-dev57.0 (`eh` bundle) | WebAssembly |
 | ClickHouse | `clickhouse-local` 26.12.7.8 | TPC-H SF10, TPC-DS SF10 |
 | Quixote | 0.6.0, from source (61c1107c) and from PyPI | ClickBench, TPC-H SF10 (local) |
 | Polars | 2.2.0 | TPC-H SF10, TPC-DS SF10 |
