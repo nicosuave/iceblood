@@ -198,7 +198,7 @@ with tempfile.TemporaryDirectory(prefix='iceblood-narrow-') as d:
             )
             rfiles.append(path)
         rsrc = '[' + ', '.join(f"'{p}'" for p in rfiles) + ']'
-        mode = C(['all', 'topn_tied', 'topn_only_check'])
+        mode = C(['all', 'topn_tied', 'topn_by_other', 'topn_only_check'])
         if mode == 'all':
             q = f"select k1, k2, count(*) c, sum(v1) s1, min(v2) mn2, max(v2) mx2, count(v2) c2 from read_parquet({rsrc}) group by k1, k2"
             run_case(d, f'seed-{s}-all', rsrc, q, False, [1, 4, 18], [[], [], []])
@@ -206,6 +206,12 @@ with tempfile.TemporaryDirectory(prefix='iceblood-narrow-') as d:
             lim = C([1, 5, 10, 32])
             q = f"select k1, k2, count(*) c, sum(v1) s1, avg(v2) a2 from read_parquet({rsrc}) group by k1, k2 order by c desc, k1 nulls first, k2 nulls first limit {lim}"
             run_case(d, f'seed-{s}-topn', rsrc, q, True, [1, 4, 18], [[], [], []])
+        elif mode == 'topn_by_other':
+            # First groups by another aggregate: the other states are merged late, straight from the narrow parts, and only some of the
+            # files have nulls, so that a counted state meets one that isn't.
+            f0 = f"(select *, case when v1 % 3 = 0 and k1 % 2 = 0 then null else v1 end v3 from read_parquet({rfiles[0]!r}) union all select *, v1 from read_parquet({rfiles[1:]}))"
+            q = f"select k1, k2, {C(['sum(v1)', 'max(v1)', 'min(v2)', 'count(v2)'])} o, avg(v3) a3, min(v2) mn2, count(v3) c3, sum(v3) s3 from {f0} group by k1, k2 order by o {C(['desc', 'asc'])} nulls last, k1 nulls first, k2 nulls first limit {C([1, 5, 32])}"
+            run_case(d, f'seed-{s}-other', rsrc, q, True, [1, 4, 18], [[], [], []])
         else:
             # Verify no-tiebreaker ORDER BY COUNT(*) DESC LIMIT k returns exact top counts and valid sums
             lim = C([1, 10, 20])
