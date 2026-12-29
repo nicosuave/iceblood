@@ -1,9 +1,9 @@
-"""End-to-end checks for table-level access rules (`--auth-config` `access`) across HTTP, MCP, and PostgreSQL wire.
+"""End-to-end checks for table-level access rules (`--auth-config` `access`) across HTTP, MCP, PostgreSQL wire, and Arrow Flight.
 
 Usage: python3 tests/server/access.py /path/to/iceblood
-Uses Python stdlib only.
 """
 import atexit, base64, concurrent.futures, hashlib, hmac, http.client, json, os, socket, struct, subprocess, sys, tempfile, time
+import pyarrow.flight as fl
 
 BIN = os.path.abspath(sys.argv[1])
 failed = 0
@@ -217,6 +217,37 @@ class PgConn:
             elif t == "Z":
                 return param_oids, err
 
+    def exec_extended(self, sql):
+        # Parse(''), Bind('', ''), Execute('', 0), Sync
+        self._send("P", b"\x00" + sql.encode() + b"\x00" + struct.pack("!H", 0))
+        self._send("B", b"\x00\x00" + struct.pack("!HHH", 0, 0, 0))
+        self._send("E", b"\x00" + struct.pack("!I", 0))
+        self._send("S", b"")
+        rows = []
+        tag = None
+        err = None
+        while True:
+            t, p = self._read_msg()
+            if t == "D":
+                ncols = struct.unpack("!H", p[:2])[0]
+                off = 2
+                row = []
+                for _ in range(ncols):
+                    clen = struct.unpack("!i", p[off:off + 4])[0]
+                    off += 4
+                    if clen < 0:
+                        row.append(None)
+                    else:
+                        row.append(p[off:off + clen].decode(errors="replace"))
+                        off += clen
+                rows.append(row)
+            elif t == "C":
+                tag = p.rstrip(b"\x00").decode(errors="replace")
+            elif t == "E":
+                err = self._parse_error(p)
+            elif t == "Z":
+                return rows, tag, err
+
     def copy_to_stdout(self, sql):
         self._send("Q", sql.encode() + b"\x00")
         chunks = []
@@ -243,6 +274,19 @@ def wait_ready(port, token):
     raise RuntimeError("server did not become ready")
 
 
+def flight_query(port, token, sql):
+    c = fl.FlightClient(f"grpc://127.0.0.1:{port}", generic_options=[("grpc.use_local_subchannel_pool", 1)])
+    opts = fl.FlightCallOptions(headers=[(b"authorization", f"Bearer {token}".encode())])
+    try:
+        info = c.get_flight_info(fl.FlightDescriptor.for_command(sql.encode()), opts)
+        tbl = c.do_get(info.endpoints[0].ticket, opts).read_all()
+        return tbl.to_pydict(), None
+    except Exception as e:
+        return None, str(e)
+    finally:
+        c.close()
+
+
 def norm_missing(msg, actual, expected):
     return msg.replace(actual, expected).replace(actual.lower(), expected)
 
@@ -263,6 +307,9 @@ def run():
         INSERT INTO a VALUES (1, 'a1'), (2, 'a2');
         INSERT INTO a VALUES (3, 'a3');
         CREATE INDEX idx_a ON a (id);
+
+        CREATE TABLE b (id BIGINT, val VARCHAR);
+        INSERT INTO b VALUES (1, 'b1');
 
         CREATE TABLE merge_ins (id BIGINT, val VARCHAR);
         INSERT INTO merge_ins VALUES (1, 'm1');
@@ -295,6 +342,7 @@ def run():
         return json.loads(out.stdout)
 
     alice_pw = hp("alice-pass-123")
+    alice_ro_pw = hp("alice-ro-pass-123")
     bob_pw = hp("bob-pass-123")
     boss_pw = hp("boss-pass-123")
 
@@ -315,10 +363,12 @@ def run():
         )
         check(f"startup refuses: {label}", r.returncode != 0 and len(r.stderr.strip()) > 0, (r.returncode, r.stderr))
 
-    # 3. Start server with HTTP, MCP, PG wire, --allow-writes, --allow-paths, and access rules.
+    # 3. Start server with HTTP, MCP, PG wire, Flight, --allow-writes, --allow-paths, and access rules.
     http_port = free_port()
     pg_port = free_port()
+    flight_port = free_port()
     alice_key = "ak_alice_access_key_0001"
+    alice_ro_key = "ak_alice_ro_key_00000004"
     bob_key = "ak_bob_access_key_0002"
     boss_key = "ak_boss_access_key_0003"
     static_tok = "static-root-admin-token"
@@ -326,16 +376,19 @@ def run():
     auth_cfg = {
         "api_keys": {
             alice_key: {"subject": "alice", "groups": ["eng"], "scopes": ["query:execute", "query:mutate", "transaction:manage"]},
+            alice_ro_key: {"subject": "alice_ro", "groups": ["eng"], "scopes": ["query:execute"]},
             bob_key: {"subject": "bob", "groups": ["hrteam"], "scopes": ["query:execute", "query:mutate", "transaction:manage"]},
             boss_key: {"subject": "boss", "admin": True},
         },
         "users": {
             "alice": {**alice_pw, "groups": ["eng"], "scopes": ["query:execute", "query:mutate", "transaction:manage"]},
+            "alice_ro": {**alice_ro_pw, "groups": ["eng"], "scopes": ["query:execute"]},
             "bob": {**bob_pw, "groups": ["hrteam"], "scopes": ["query:execute", "query:mutate", "transaction:manage"]},
             "boss": {**boss_pw, "admin": True},
         },
         "access": [
             {"subject": "alice", "tables": ["iceberg.main.a", "iceberg.main.v_a", "iceberg.main.alice_copy"], "rights": ["select", "insert", "change", "own"]},
+            {"subject": "alice_ro", "tables": ["iceberg.main.a"], "rights": ["select", "insert", "change", "own"]},
             {"group": "eng", "tables": ["iceberg.sales.*"], "rights": ["select"]},
             {"subject": "alice", "tables": ["iceberg.main.v_secret", "iceberg.main.v_join"], "rights": ["select"]},
             {"subject": "alice", "tables": ["iceberg.shared.notes"], "rights": ["insert"]},
@@ -356,6 +409,7 @@ def run():
             "--folder", data_dir, "--auth-config", cfg_path,
             "--listen", f"127.0.0.1:{http_port}",
             "--pg-listen", f"127.0.0.1:{pg_port}",
+            "--flight-listen", f"127.0.0.1:{flight_port}",
             "--queries", "4", "--workers", "2",
         ],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -675,11 +729,101 @@ def run():
         bad = [r for r in results if (r[0] and r[1] != 200) or (not r[0] and (r[1] != 404 or r[2] != "42P01"))]
         check(f"concurrent allowed/denied isolation: {sql[:40]}", len(bad) == 0, bad[:5])
 
-    # 9. Confirm hr.payroll is completely unchanged after all denied write attempts
+    # 9. Dynamic SQL (IDENTIFIER and EXECUTE IMMEDIATE) across HTTP, PG simple, PG extended, and Flight
+    dyn_denied_on_b = [
+        ("FROM IDENTIFIER('b')", "SELECT * FROM IDENTIFIER('b')"),
+        ("INSERT IDENTIFIER('b')", "INSERT INTO IDENTIFIER('b') VALUES (9, 'x')"),
+        ("UPDATE IDENTIFIER('b')", "UPDATE IDENTIFIER('b') SET val = 'x'"),
+        ("DELETE IDENTIFIER('b')", "DELETE FROM IDENTIFIER('b')"),
+        ("DROP IDENTIFIER('b')", "DROP TABLE IDENTIFIER('b')"),
+        ("EXECUTE IMMEDIATE SELECT b", "EXECUTE IMMEDIATE 'SELECT * FROM b'"),
+        ("EXECUTE IMMEDIATE INSERT b", "EXECUTE IMMEDIATE 'INSERT INTO b VALUES (9, ''x'')'"),
+        ("EXECUTE IMMEDIATE DROP b", "EXECUTE IMMEDIATE 'DROP TABLE b'"),
+        ("EXECUTE IMMEDIATE DESCRIBE b", "EXECUTE IMMEDIATE 'DESCRIBE b'"),
+    ]
+    for label, sql in dyn_denied_on_b:
+        st, _, _, err = http_query(http_port, alice_key, sql)
+        check(f"HTTP denied on b for alice: {label}", st == 404 and (err or {}).get("sqlstate") == "42P01", (st, err))
+        _, pg_err = pg_alice.query(sql)
+        check(f"PG simple denied on b for alice: {label}", pg_err is not None and pg_err["sqlstate"] == "42P01", pg_err)
+        _, _, ext_err = pg_alice.exec_extended(sql)
+        check(f"PG extended denied on b for alice: {label}", ext_err is not None and ext_err["sqlstate"] == "42P01", ext_err)
+        _, fl_err = flight_query(flight_port, alice_key, sql)
+        check(f"Flight denied on b for alice: {label}", fl_err is not None, fl_err)
+
+    # Alice CAN use IDENTIFIER('a') and EXECUTE IMMEDIATE on `a` across all protocols.
+    st, _, _, err = http_query(http_port, alice_key, "EXECUTE IMMEDIATE 'SELECT count(*) FROM a'")
+    check("HTTP EXECUTE IMMEDIATE on a allowed for alice", st == 200, (st, err))
+    rows_pg, err_pg = pg_alice.query("EXECUTE IMMEDIATE 'SELECT count(*) FROM a'")
+    check("PG simple EXECUTE IMMEDIATE on a returns rows", err_pg is None and len(rows_pg) == 1, (rows_pg, err_pg))
+    rows_ext, tag_ext, err_ext = pg_alice.exec_extended("EXECUTE IMMEDIATE 'SELECT count(*) FROM a'")
+    check("PG extended EXECUTE IMMEDIATE on a returns rows & SELECT tag", err_ext is None and len(rows_ext) == 1 and tag_ext == "SELECT 1", (rows_ext, tag_ext, err_ext))
+    rows_fl, err_fl = flight_query(flight_port, alice_key, "EXECUTE IMMEDIATE 'SELECT count(*) AS c FROM a'")
+    check("Flight EXECUTE IMMEDIATE on a allowed for alice", err_fl is None and rows_fl is not None and len(rows_fl["c"]) == 1, (rows_fl, err_fl))
+
+    # Caller without write scope (alice_ro) cannot run EXECUTE IMMEDIATE (even SELECT) or write IDENTIFIER('a').
+    pg_ro = PgConn(pg_port, "alice_ro", "alice-ro-pass-123")
+    atexit.register(pg_ro.close)
+    st, _, _, err = http_query(http_port, alice_ro_key, "SELECT count(*) FROM IDENTIFIER('a')")
+    check("HTTP FROM IDENTIFIER('a') allowed without write scope", st == 200, (st, err))
+    for label, sql in [
+        ("INSERT IDENTIFIER('a')", "INSERT INTO IDENTIFIER('a') VALUES (99, 'no')"),
+        ("EXECUTE IMMEDIATE SELECT a", "EXECUTE IMMEDIATE 'SELECT * FROM a'"),
+        ("EXECUTE IMMEDIATE INSERT a", "EXECUTE IMMEDIATE 'INSERT INTO a VALUES (99, ''no'')'"),
+    ]:
+        st, _, _, err = http_query(http_port, alice_ro_key, sql)
+        check(f"HTTP denied without write scope: {label}", st == 403 and (err or {}).get("sqlstate") == "42501", (st, err))
+        _, pg_err = pg_ro.query(sql)
+        check(f"PG simple denied without write scope: {label}", pg_err is not None and pg_err["sqlstate"] == "42501", pg_err)
+        _, _, ext_err = pg_ro.exec_extended(sql)
+        check(f"PG extended denied without write scope: {label}", ext_err is not None and ext_err["sqlstate"] == "42501", ext_err)
+        _, fl_err = flight_query(flight_port, alice_ro_key, sql)
+        check(f"Flight denied without write scope: {label}", fl_err is not None, fl_err)
+
+    # Read-only server (no --allow-writes) refuses IDENTIFIER writes and EXECUTE IMMEDIATE (even SELECT) across all protocols.
+    ro_http = free_port()
+    ro_pg = free_port()
+    ro_flight = free_port()
+    ro_srv = subprocess.Popen(
+        [
+            BIN, "serve", "--no-init", "--folder", data_dir, "--auth-config", cfg_path,
+            "--listen", f"127.0.0.1:{ro_http}",
+            "--pg-listen", f"127.0.0.1:{ro_pg}",
+            "--flight-listen", f"127.0.0.1:{ro_flight}",
+            "--queries", "2", "--workers", "1",
+        ],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    atexit.register(lambda: (ro_srv.terminate(), ro_srv.wait()))
+    wait_ready(ro_http, boss_key)
+    pg_on_ro = PgConn(ro_pg, "alice", "alice-pass-123")
+    atexit.register(pg_on_ro.close)
+
+    st, _, _, err = http_query(ro_http, alice_key, "SELECT count(*) FROM IDENTIFIER('a')")
+    check("RO server HTTP FROM IDENTIFIER('a') allowed", st == 200, (st, err))
+    for label, sql in [
+        ("INSERT IDENTIFIER('a')", "INSERT INTO IDENTIFIER('a') VALUES (99, 'ro')"),
+        ("EXECUTE IMMEDIATE SELECT a", "EXECUTE IMMEDIATE 'SELECT * FROM a'"),
+        ("EXECUTE IMMEDIATE INSERT a", "EXECUTE IMMEDIATE 'INSERT INTO a VALUES (99, ''ro'')'"),
+    ]:
+        st, _, _, err = http_query(ro_http, alice_key, sql)
+        check(f"RO server HTTP denied: {label}", st in (400, 403) and (err or {}).get("sqlstate") == "25006", (st, err))
+        _, pg_err = pg_on_ro.query(sql)
+        check(f"RO server PG simple denied: {label}", pg_err is not None and pg_err["sqlstate"] == "25006", pg_err)
+        _, _, ext_err = pg_on_ro.exec_extended(sql)
+        check(f"RO server PG extended denied: {label}", ext_err is not None and ext_err["sqlstate"] == "25006", ext_err)
+        _, fl_err = flight_query(ro_flight, alice_key, sql)
+        check(f"RO server Flight denied: {label}", fl_err is not None, fl_err)
+
+    # 10. Confirm hr.payroll and b are completely unchanged after all denied write attempts
     rows_after, err_after = pg_boss.query("SELECT id, salary FROM hr.payroll ORDER BY id")
     check("hr.payroll completely unchanged after denied writes",
           err_after is None and rows_after == [["1", "90000"], ["2", "120000"], ["3", "150000"]],
           (rows_after, err_after))
+    rows_b, err_b = pg_boss.query("SELECT id, val FROM b ORDER BY id")
+    check("b completely unchanged after denied dynamic writes",
+          err_b is None and rows_b == [["1", "b1"]],
+          (rows_b, err_b))
 
     print(f"access: {'all passed' if failed == 0 else f'{failed} failed'}", flush=True)
     sys.exit(1 if failed else 0)

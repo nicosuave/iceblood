@@ -106,7 +106,7 @@ Speedup: geometric mean over the queries. [Per-query times and setup](docs/bench
 
 Total time of the 43 queries over 100M rows, warm, on the same laptop (10.9 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
 
-Versions: iceblood 0.4.0, Pivot 0.1.2, Quixote 0.6.0, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 0.4.0, Pivot 0.1.2, ClickHouse 26.12.11.7, Quixote 0.6.0, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
@@ -116,6 +116,8 @@ Versions: iceblood 0.4.0, Pivot 0.1.2, Quixote 0.6.0, Lakeserve 0.2.1, DuckDB 2.
 | **iceblood 0.4.0, no data cache** | **4.11&nbsp;s** | | |
 | Pivot 0.1.2, our macOS build | 2.79&nbsp;s | 1.00x | 0.64x |
 | Pivot 0.1.2, our macOS build, no decompressed pages | 4.57&nbsp;s | 1.55x | 1.00x |
+| ClickHouse 26.12.11.7, server | 5.09&nbsp;s | 2.53x | 1.64x |
+| ClickHouse 26.12.11.7, `clickhouse-local` | 5.38&nbsp;s | 3.08x | 1.99x |
 | Quixote 0.6.0, SQL | 6.31&nbsp;s | 2.63x | 1.70x |
 | Lakeserve 0.2.1, no data cache | 7.19&nbsp;s | 3.87x | 2.51x |
 | Lakeserve 0.2.1 | 7.23&nbsp;s | 3.88x | 2.52x |

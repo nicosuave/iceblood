@@ -344,6 +344,44 @@ insert into hr.hidden select * from zz_none
 create table new1 as select * from hr.hidden, zz_none
 select nextval('zz_none'), nextval('hidsq2')
 select nextval('hidsq2'), nextval('zz_none')
+select * from identifier('hr.hidden')
+select * from identifier('hr.hidvie')
+select * from mine join identifier('hr.hidden') h on mine.id = h.id
+delete from mine using identifier('hr.hidden') h where mine.id = h.id
+update mine set v = 'z' from identifier('hr.hidden') h where mine.id = h.id
+merge into mine t using identifier('hr.hidden') s on t.id = s.id when matched then delete
+insert into identifier('hr.hidden') values (9,9,'x')
+insert into identifier('hr.' || 'hidden') values (9,9,'x')
+insert overwrite identifier('hr.hidden') select 1,2,'x'
+update identifier('hr.hidden') set id = 0
+delete from identifier('hr.hidden')
+merge into identifier('hr.hidden') t using mine s on t.id = s.id when matched then delete
+truncate identifier('hr.hidden')
+truncate table identifier('hidden')
+create table identifier('hr.hidden') (id bigint)
+create table if not exists identifier('hr.hidden') (id bigint)
+create or replace table identifier('hr.hidden') (id bigint)
+create view identifier('hr.hidvie') as select 1
+create view if not exists identifier('hr.hidvie') as select 1
+create schema identifier('hr')
+create schema if not exists identifier('hr')
+drop table identifier('hr.hidden')
+drop table if exists identifier('hr.hidden')
+drop view identifier('hr.hidvie')
+drop schema identifier('hr')
+alter table identifier('hr.hidden') add column q bigint
+alter table identifier('hr.hidden') rename to hidde2
+alter view identifier('hr.hidvie') rename to x2
+comment on table identifier('hr.hidden') is 'x'
+comment on view identifier('hr.hidvie') is 'x'
+execute immediate 'select * from hr.hidden'
+execute immediate 'select zzsalary from hr.hidden'
+execute immediate 'insert into hr.hidden values (9, 9, ''x'')'
+execute immediate 'drop table hr.hidden'
+execute immediate 'drop view hr.hidvie'
+execute immediate 'describe hr.hidden'
+execute immediate 'select * from hr.hidden where id = ?' using 1
+execute immediate 'insert into identifier(?) values (9, 9, ''x'')' using 'hr.hidden'
 """.strip().split("\n")
 
 

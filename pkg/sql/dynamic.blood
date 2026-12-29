@@ -1,0 +1,236 @@
+/// Dynamic SQL syntax: `IDENTIFIER(expr)` as a statement target and `EXECUTE IMMEDIATE expr [USING ...]`.
+namespace sql
+
+/// Where a target name appears, which decides whether `(` after `identifier` could be its old meaning.
+@derive(Copy, Eq)
+priv enum TargetContext {
+    Plain
+    Insert
+    CreateTable
+    CreateView
+}
+
+/// Reads one statement, optionally treating `$name` as a named parameter, and returns `(statement, param_count, param_names)`.
+pub fn parse_statement_named(text: str, naming: bool) -> (Statement, u64, Vec<str>) fails { SyntaxError } {
+    let p = Parser { text: text.clone(), tokens: tokens(text)?, i: 0, depth: 0, naming: naming }
+    if p.is_word("create") || p.is_word("replace") { for i in 1..std.num.min(p.tokens.len(), 5) { if std.text.lower(p.tokens[i].text).starts_with("secret") { p.hush = true } } }
+    let s: Statement = p.statement()?
+    p.take_ends()
+    if p.tokens[p.i].kind != .End { fail p.unexpected("the end of the statement") }
+    (move s, p.values, move p.names)
+}
+
+/// Reads a dotted SQL identifier (`a`, `s.t`, `"a b"."c"`), each part bare or double-quoted, with nothing after it.
+/// Rejects empty strings, empty parts, single-quoted strings, reserved first words, and trailing tokens.
+pub fn parse_identifier(text: str) -> Vec<str> fails { SyntaxError } {
+    if text.trim().len() == 0 { fail SyntaxError { at: 0, what: "IDENTIFIER can't be empty" } }
+    let p = Parser { text: text.clone(), tokens: tokens(text)?, i: 0, depth: 0 }
+    if p.tokens[p.i].kind == .End { fail SyntaxError { at: 0, what: "IDENTIFIER can't be empty" } }
+    let out: Vec<str> = [if p.is_word("default") { p.any_name("an identifier")? } else { p.name("an identifier")? }]
+    while p.take_symbol(".") { out.push(p.any_name("an identifier")?) }
+    if p.tokens[p.i].kind != .End { fail p.unexpected("the end of the identifier") }
+    for part in out { if part.len() == 0 { fail SyntaxError { at: 0, what: "IDENTIFIER can't have an empty part" } } }
+    out
+}
+
+/// Builds the wrapped query and SQL text of `CREATE RECURSIVE VIEW name (columns) AS body_text`.
+pub fn wrap_recursive_view(name: Vec<str>, columns: Vec<str>, body_text: str) -> (Query, str) fails { SyntaxError } {
+    let own: str = quoted_name(name[name.len() - 1])
+    let text: str = "WITH RECURSIVE $own (${std.text.join([quoted_name(c) for c in columns], ", ")}) AS ($body_text) SELECT * FROM $own"
+    (parse(text)?, move text)
+}
+
+/// Whether `s` contains an unresolved `DynamicName` target anywhere.
+pub fn has_dynamic_name(s: Statement) -> bool {
+    match s {
+        .DynamicName { .. } => true,
+        .Explain { of, .. } | .Change { of, .. } => has_dynamic_name(of),
+        .Stepped { steps, of } => has_dynamic_name(of) || steps.any(|x: Step| -> bool { has_dynamic_name(x.of) }),
+        _ => false,
+    }
+}
+
+/// Whether `s` is or contains an `ExecuteImmediate` statement.
+pub fn contains_execute_immediate(s: Statement) -> bool {
+    match s {
+        .ExecuteImmediate { .. } => true,
+        .Explain { of, .. } | .DynamicName { of, .. } | .Change { of, .. } => contains_execute_immediate(of),
+        .Stepped { steps, of } => contains_execute_immediate(of) || steps.any(|x: Step| -> bool { contains_execute_immediate(x.of) }),
+        _ => false,
+    }
+}
+
+/// Wraps `s` in `Statement.DynamicName` when `dyn` is `.Some((expr, at))`.
+priv fn wrap_dynamic(dyn: Option<(Expr, u64)>, move s: Statement) -> Statement {
+    match dyn {
+        .Some((expr, at)) => Statement.DynamicName { expr: expr.clone(), at: at, of: move s },
+        .None => move s,
+    }
+}
+
+/// Reads either an ordinary target path or `IDENTIFIER(expr)` where `kind` permits it.
+/// Fast path: ordinary names pay a single word comparison and fall directly through to `p.path()`.
+priv fn target_path(mut p: Parser, kind: TargetContext) -> (Vec<str>, Option<(Expr, u64)>) fails { SyntaxError } {
+    if !(p.tokens[p.i].kind == .Word && p.tokens[p.i].text == "identifier" && p.symbol_at(1, "(")) || !at_dynamic_target(p, kind) {
+        return (p.path()?, .None)
+    }
+    let at: u64 = p.tokens[p.i].at
+    p.i += 2
+    if p.is_symbol(")") { fail SyntaxError { at: at, what: "IDENTIFIER takes an expression" } }
+    let expr: Expr = p.expr()?
+    if p.is_symbol(",") { fail SyntaxError { at: p.tokens[p.i].at, what: "IDENTIFIER takes one expression" } }
+    p.expect_symbol(")")?
+    ([], .Some((move expr, at)))
+}
+
+/// Finds the matching `)` for `(` at `open_idx`, returning `(close_idx, has_top_level_comma)`.
+priv fn find_matching_rparen(tokens: [Token], open_idx: u64) -> Option<(u64, bool)> {
+    let depth: u64 = 0
+    let comma: bool = false
+    let k: u64 = open_idx
+    while k < tokens.len() {
+        let t: view Token = tokens[k]
+        if t.kind == .End { return .None }
+        if t.kind == .Symbol {
+            if t.text == "(" {
+                depth += 1
+            } else if t.text == ")" {
+                depth -= 1
+                if depth == 0 { return .Some((k, comma)) }
+            } else if t.text == "," && depth == 1 {
+                comma = true
+            }
+        }
+        k += 1
+    }
+    .None
+}
+
+/// Whether token index `idx` (skipping leading `(`) starts a query.
+priv fn starts_query_at(tokens: [Token], idx: u64) -> bool {
+    let k: u64 = idx
+    while k < tokens.len() && tokens[k].kind == .Symbol && tokens[k].text == "(" { k += 1 }
+    k < tokens.len() && tokens[k].kind == .Word && tokens[k].text is "select" | "from" | "values" | "with" | "table" | "pivot" | "unpivot"
+}
+
+/// Whether `identifier (` at `p.i` unambiguously means `IDENTIFIER(expr)` in context `kind`.
+priv fn at_dynamic_target(p: Parser, kind: TargetContext) -> bool {
+    if kind == .Plain { return true }
+    let .Some((close, has_comma)) = find_matching_rparen(p.tokens, p.i + 1) else { return false }
+    let first: u64 = p.i + 2
+    // Empty `()` is never a valid column list or column definition.
+    if first == close { return true }
+    // `IDENTIFIER(expr)` takes one expression, never a comma-separated list.
+    if has_comma { return false }
+    let after: u64 = close + 1
+    let t0: view Token = p.tokens[first]
+    let single: bool = close == first + 1
+    let next_is_lparen: bool = after < p.tokens.len() && p.tokens[after].kind == .Symbol && p.tokens[after].text == "("
+    match kind {
+        .CreateTable => {
+            if next_is_lparen { return true }
+            if single { return is_single_non_name(t0) }
+            is_unambiguous_expr_in_create_table(p.tokens, first)
+        }
+        .CreateView => {
+            if next_is_lparen { return true }
+            if single { return is_single_non_name(t0) }
+            true
+        }
+        .Insert => {
+            if single { return is_single_non_name(t0) }
+            if starts_query_at(p.tokens, first) {
+                // `INSERT INTO identifier (SELECT 1)` vs `INSERT INTO identifier ((SELECT 't')) VALUES (1)`.
+                return after < p.tokens.len() && (
+                    p.tokens[after].kind == .Symbol && p.tokens[after].text == "("
+                    || p.tokens[after].kind == .Word && p.tokens[after].text is "values" | "select" | "from" | "with" | "table" | "by" | "default" | "overriding" | "as"
+                )
+            }
+            true
+        }
+        .Plain => true,
+    }
+}
+
+/// Whether a single token inside `(...)` cannot be an ordinary bare or double-quoted column name.
+priv fn is_single_non_name(t: Token) -> bool {
+    match t.kind {
+        .Text | .Parameter | .Number => true,
+        .Word => t.text is "null" | "true" | "false",
+        _ => false,
+    }
+}
+
+/// Whether a multi-token parenthesized item (without top-level comma) in `CREATE TABLE identifier (...)` is unambiguously
+/// an expression rather than a column definition (`a INT`) or table constraint (`PRIMARY KEY (a)` / `CHECK (a > 0)`).
+priv fn is_unambiguous_expr_in_create_table(tokens: [Token], first: u64) -> bool {
+    let t0: view Token = tokens[first]
+    let t1: view Token = tokens[first + 1]
+    match t0.kind {
+        .Text | .Parameter | .Number => true,
+        .Symbol => t0.text is "(" | "-" | "+",
+        .Word => {
+            if t0.text is "case" | "cast" | "try_cast" | "coalesce" | "not" { return true }
+            if t1.kind == .Symbol && t1.text == "(" {
+                return !(t0.text is "check" | "unique" | "primary" | "foreign" | "constraint")
+            }
+            t1.kind == .Symbol && t1.text is "||" | "+" | "-" | "*" | "/" | "%" | "::" | "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="
+        }
+        .Quoted => t1.kind == .Symbol && t1.text is "||" | "+" | "-" | "*" | "/" | "%" | "::" | "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=",
+        _ => false,
+    }
+}
+
+/// Whether `EXECUTE` (already consumed) followed by `p.tokens[p.i]` is `EXECUTE IMMEDIATE` rather than
+/// calling a prepared statement named `immediate` (`EXECUTE immediate` or `EXECUTE immediate(...)`).
+priv fn at_execute_immediate(p: Parser) -> bool {
+    if !p.is_word("immediate") { return false }
+    let next: u64 = p.i + 1
+    if next >= p.tokens.len() { return false }
+    let t: view Token = p.tokens[next]
+    if t.kind == .End || (t.kind == .Symbol && t.text == ";") { return false }
+    if t.kind == .Symbol && t.text == "(" {
+        let .Some((close, _)) = find_matching_rparen(p.tokens, next) else { return false }
+        let after: u64 = close + 1
+        // `EXECUTE immediate(1)` ends right after `)`. Anything following `)` (such as `USING` or `||`)
+        // cannot be a prepared statement call and belongs to `EXECUTE IMMEDIATE`.
+        if after >= p.tokens.len() || p.tokens[after].kind == .End || (p.tokens[after].kind == .Symbol && p.tokens[after].text == ";") {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `IMMEDIATE expr [USING value [AS name], ...]` after `EXECUTE` has been consumed.
+priv fn parse_execute_immediate(mut p: Parser) -> Statement fails { SyntaxError } {
+    p.expect_word("immediate")?
+    let at: u64 = p.tokens[p.i].at
+    let expr: Expr = p.expr()?
+    if p.is_word("into") { fail SyntaxError { at: p.tokens[p.i].at, what: "EXECUTE IMMEDIATE does not support INTO" } }
+    let using: Vec<(Expr, str)> = []
+    if p.take_word("using") {
+        let seen_named: bool = false
+        let seen_positional: bool = false
+        loop {
+            let item_at: u64 = p.tokens[p.i].at
+            let val: Expr = p.expr()?
+            let name: str = ""
+            if p.take_word("as") {
+                name = std.text.lower(p.any_name("a parameter name")?)
+                if using.any(|u: (Expr, str)| -> bool { u.1 == name }) {
+                    fail SyntaxError { at: item_at, what: "USING names $name more than once" }
+                }
+                seen_named = true
+            } else {
+                seen_positional = true
+            }
+            if seen_named && seen_positional {
+                fail SyntaxError { at: item_at, what: "either all USING values have AS names or none" }
+            }
+            using.push((move val, move name))
+            if !p.take_symbol(",") { break }
+        }
+    }
+    if p.is_word("into") { fail SyntaxError { at: p.tokens[p.i].at, what: "EXECUTE IMMEDIATE does not support INTO" } }
+    Statement.ExecuteImmediate { expr: move expr, using: move using, at: at }
+}

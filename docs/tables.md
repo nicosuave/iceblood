@@ -471,7 +471,7 @@ SELECT column_name, data_type FROM information_schema.columns WHERE table_name =
 SELECT table_name, estimated_size, column_count FROM duckdb_tables();
 ```
 
-`pg_catalog.pg_class`, `pg_attribute`, `pg_namespace`, `pg_type`, and the other views that DuckDB has there, `sqlite_master`, and `duckdb_tables` without parentheses read the same catalog. A table of that name comes first.
+`pg_catalog.pg_class`, `pg_attribute`, `pg_namespace`, `pg_type`, and the other views that DuckDB has there, `sqlite_master`, and `duckdb_tables` without parentheses read the same catalog. A table of that name comes first. Object ids are hashes of names, so they change when something is renamed. `estimated_size` is `total-records` of the snapshot summary.
 
 `iceberg_scan('t')` and `iceberg_snapshots('t')` take a table name or location as in DuckDB's Iceberg extension. `iceberg_scan` accepts `snapshot_from_id` and `snapshot_from_timestamp`; `allow_moved_paths` has no effect.
 

@@ -39,4 +39,5 @@ Both take the formats `text`, `csv` and `binary`, and the options `DELIMITER`, `
 - `LISTEN`, `NOTIFY`, `DECLARE`, `PREPARE TRANSACTION` and replication don't exist. Portals with a row limit (`fetch_size`) do.
 - Rows of a portal that are fetched in parts wait in the server: 64 MiB for each client, 256 MiB together. Beyond that the statement fails with `53200`.
 - A message has 16 MiB at most, a row in `COPY` 48 MiB, and a connection keeps 4,096 prepared statements.
+- Lists are arrays; structs, maps and `TIME_NS` are text. `TIMESTAMP_NS` loses what is below microseconds.
 - At most 128 clients sign in at once; others wait.

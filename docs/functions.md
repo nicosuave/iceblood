@@ -4,33 +4,32 @@ iceblood implements 573 functions of DuckDB 2.0.1: all but internal ones, `json_
 
 ## Intentional differences from DuckDB
 
-- **Integer arguments**: Functions that only take `INTEGER` or `HUGEINT` in DuckDB (`chr`, `lpad`, `to_base`, `factorial`) accept integers of any width.
-- **Floating-point math precision**: `sin`, `ln`, `exp`, `pow`, and related transcendental functions return the correctly rounded `DOUBLE` (within 0.5 ULP, except `lgamma` and ~1 in 5,000 inputs to `pow`, which may be within 1 ULP). DuckDB delegates to the platform C math library (`glibc` matches on most `sin`/`cos`/`exp`/`ln` inputs but can differ by 3–5 ULP on `sinh`, `cbrt`, `gamma`, etc.).
+### Different results
+
+- **Floating-point math**: `sin`, `ln`, `exp`, `pow`, and the like are correctly rounded (`lgamma`, and `pow` for about 1 in 5,000 inputs, within 1 ULP). DuckDB uses the platform's C library, so the last digits can differ.
 - **Zero and NaN normalization**: Negative zero is canonicalized to `0.0` (`signbit(-0.0)` is `false`), and `NaN` has no sign bit.
-- **Decimal rounding**: `trunc` and `round_even` on `DECIMAL` values require a constant scale argument.
-- **String slicing bounds**: `left`, `right`, and `substring` accept lengths greater than `4,294,967,295` without failing (unlike DuckDB), allowing safe predicate pushdown.
-- **Enums and unions**: `union_tag` returns `VARCHAR` instead of `ENUM`. An `ENUM` in a list, struct or map is a `VARCHAR`, also in what `list` and `histogram` return.
-- **String-to-nested casts**: Strings cast to lists, structs, and maps follow DuckDB's parser (including quotes, escapes, and tuple-style struct syntax `(1, 'a')`). Casting strings into a list of `UNION` requires a `VARCHAR` union member.
-- **Lists and structs**: `element_at` accepts both lists and maps. Casting to a `STRUCT` preserves the field casing declared in the target type. `list_distinct` and `list_intersect` preserve input order (DuckDB returns hash-table order).
-- **Bitwise aggregates & `FILTER`**: `bit_and`, `bit_or`, and `bit_xor` accept integers up to 64 bits and reject wider values. `geomean`, `wavg`, and `regr_*` aggregates support `FILTER`, and `wavg` also works as a window function.
-- **`BIT` strings**: `BIT` values support up to 100,000,000 bits, are stored as text in tables, and are written as `VARCHAR` by `COPY`. Without `min` and `max`, `bitstring_agg` takes the least and greatest value of the rows and groups that `WHERE` and `HAVING` leave, where DuckDB takes those of the column's statistics.
-- **`lttb`**: `lttb` always returns `DOUBLE` for the y-coordinate.
-- **Temporal clamping**: `date_trunc`, `date_diff`, `date_sub`, and `time_bucket` clamp out-of-range timestamps (beyond year 294,000) to the `TIMESTAMP` boundary instead of throwing an error, keeping them non-failing for pushdown.
-- **Intervals**: [`INTERVAL`](../pkg/exec/intervals.blood) stores `(months, days, microseconds)` with 30-day-month equality matching DuckDB (an arbitrary representative is returned among equal intervals in groups, `min`, or `greatest`). `avg` is accurate to the microsecond (where DuckDB can drift by up to $N$ microseconds), and `greatest`/`least` compare total duration rather than months-first. Intervals cannot be stored in tables or Parquet files, serialize as strings in JSON and `VARIANT`, cannot be hashed, and map to Arrow `month_day_nano`.
-- **Time zones**: A `strptime` format cannot have both `%Z` and `%n`. See [Time zone](sql.md#data-types) for the session time zone, UTC by default.
-- **JSON**: Matches DuckDB's JSON extension (key ordering, duplicate keys, and error messages) with a few exceptions: `json_pretty` indents >64-bit integers consistently; lists containing nulls serialize as `[null]` (DuckDB writes unparseable `[NULL]`); `json_group_array` and related aggregates support `ORDER BY`, `DISTINCT`, and `FILTER`; invalid constant JSON paths fail even on empty inputs; full-document operations reject nesting deeper than 1,000 levels; unsigned and 128-bit target types in `from_json` map to `DECIMAL`; `FLOAT` is formatted as `DOUBLE`; and `json_each` omits `rowid`. For `read_json` and related table functions, see [JSON files](json.md).
-- **`->` operator precedence**: `j -> 'a' = 1` parses as `j -> ('a' = 1)` (matching DuckDB's historical lambda precedence); `->>` binds tighter.
-- **Regular expressions**: Implemented in [`pkg/regex`](../pkg/regex) following RE2 semantics (matching DuckDB). `\C` is not supported. Invalid patterns always error, and a leading `(?:)` does not anchor the match to the start of the string (fixing a DuckDB quirk).
-- **Order-statistic & frequency aggregates**: `median`, `quantile`, and `mad` materialize per-group lists ([`pkg/exec/statistics.blood`](../pkg/exec/statistics.blood)). Where file metadata shows a narrow value range, quantiles by group are computed from a count per value instead ([`pkg/engine/counted_quantiles.blood`](../pkg/engine/counted_quantiles.blood)). `mode`, `entropy`, `histogram`, and `approx_top_k` pre-aggregate value frequencies ([`pkg/engine/counts.blood`](../pkg/engine/counts.blood)) when compatible with other aggregates in the query (falling back to slower list materialization alongside `avg`, `stddev`, or `DISTINCT`). Quantile fractions must be constants. `mode` breaks ties arbitrarily (matching DuckDB) unless inputs are ordered, and `entropy` may differ in the last ULP due to hash-table summation order.
-- **Approximate sketches**: [`approx_count_distinct` and `approx_quantile`](../pkg/exec/sketch.blood) have tighter error bounds than DuckDB: `approx_count_distinct` is exact up to 512 distinct values and ~1.6% standard error thereafter (vs. DuckDB's ~13%), and exact with `GROUP BY` where more than about 1,000 groups are expected; `approx_quantile` stays within ~0.1% rank error, and is exact with `GROUP BY`. `approx_top_k` and `reservoir_quantile` are exact.
-- **Series generators**: `range` and `generate_series` produce lists up to 50M elements and tables up to 200 billion rows. A step of `0` returns zero rows (DuckDB raises an error for table functions). Temporal steps must be constant intervals.
-- **Value size limits**: A function or aggregate that would produce a string or list larger than 512 MB fails, as do `format` and `printf` with a width or precision above 1,000,000. Function output per batch is limited to the larger of `--memory / --workers` and 256 MB.
-- **Hashing**: `hash` uses DuckDB's hash algorithm. Unions, variants and geometries are not hashable, and an `ENUM` in a list or struct hashes as its text. `xxhash64(value)` gives the XXH64 of a `BLOB` or text as 8 bytes, the highest first, and `from_big_endian_64(blob)` reads such bytes as a `BIGINT`, both as in Trino; DuckDB has neither. `from_big_endian_64(xxhash64(x))` hashes straight to a number. A macro of the same name takes precedence.
-- **PRNG and UUIDs**: `random`, `uuid`, and `uuidv7` use the same PRNG as DuckDB with per-worker streams. `setseed` applies to subsequent calls in the statement and the session; the HTTP server, whose clients share one, keeps it to the statement. With `--workers 1`, output matches single-threaded DuckDB; with multiple workers, row assignment depends on scheduling. Without `setseed`, seeds come from OS entropy. `uuidv7` embeds the query start timestamp.
-- **Formatting**: `format` and `printf` output exact decimal digits (fixing DuckDB's `{:f}` digit artifacts above `1e45` and duplicate decimal points with `#`). Non-numeric types format via their string representation.
-- **Out-of-range parts**: `make_timestamptz` with a time zone rejects parts out of range, such as minute -5, which DuckDB carries over. `time_bucket` with a time zone accepts any width but one of both days and hours.
-- **Infinite dates**: `'infinity'` and `'-infinity'` work as in DuckDB (see [Date and time functions](functions/datetime.md#infinite-dates-and-timestamps)). `mad` over them returns the greatest interval of 64 bits for a deviation that DuckDB refuses as an overflow.
-- **Other**: `switch` accepts column-valued maps.
+- **Approximate aggregates**: `approx_count_distinct` is exact up to 512 distinct values, with about 1.6% standard error beyond (DuckDB about 13%). `approx_quantile` stays within about 0.1% rank error. `approx_top_k` and `reservoir_quantile` are exact.
+- **Intervals**: `greatest` and `least` compare the total duration, where DuckDB compares months first. `avg` is exact to the microsecond.
+- **Order in lists**: `list_distinct` keeps the order of the input. DuckDB's is arbitrary.
+- **Struct casts**: Fields take the case of the target type, where DuckDB keeps that of the source.
+- **`range` and `generate_series` in `FROM`**: A step of 0 gives no rows, where DuckDB raises an error.
+- **`random` and `uuid`**: `setseed` gives DuckDB's numbers with `--workers 1`. With more workers, the row that gets a number depends on scheduling.
+- **`COLLATE`**: `histogram` orders its keys by their bytes, where DuckDB follows the collation. `list_contains`, `list_position`, and `list_has_any` follow the collation of a language, where DuckDB compares bytes.
+- **`version()`**: See [below](#version).
+
+### Not supported
+
+- `hash` of a `VARIANT` or `GEOMETRY`
+- `strptime` formats with both `%Z` and `%n`
+- `rowid` of `json_each`
+
+### Accepted here, refused by DuckDB
+
+- `BIGINT` arguments where DuckDB takes only `INTEGER` (`chr`, `lpad`, `factorial`)
+- `FILTER`, `DISTINCT`, and `ORDER BY` in `geomean`, `wavg`, and the `json_group_` aggregates
+- `element_at` on lists
+- `bitstring_agg` without `min` and `max` over any input
+- `left`, `right`, and `substring` with lengths above 4,294,967,295
 
 ## Version
 

@@ -1,0 +1,258 @@
+/// Runtime resolution of `IDENTIFIER(expr)` targets and `EXECUTE IMMEDIATE expr [USING ...]`.
+/// Also provides [[resolve_text_statement]] and [[run_text_statement]] as the single reusable path
+/// for executing dynamic SQL text (used by `EXECUTE IMMEDIATE` and future `DO` blocks).
+namespace engine
+
+/// Whether `e` contains any unbound `sql.Expr.Parameter`.
+priv fn has_parameter(e: sql.Expr) -> bool {
+    if e is .Parameter { .. } { return true }
+    for x in sql.inside(e) { if has_parameter(x) { return true } }
+    false
+}
+
+/// Expands and validates a constant scalar expression `e` against `l` without running a query or opening any table.
+/// Rejects columns, subqueries, remaining query parameters, aggregates, windows, and random/sequence functions.
+priv fn eval_constant_expr(l: Lake, e: sql.Expr, text: str, at: u64, values: Vec<sql.Expr>, limits: Limits, now: i64, what: str) -> (sql.Expr, exec.Ex) fails { Error } {
+    if has_query(e) { fail located(text, at_error(at, "$what can't contain a subquery")) }
+    let asked: sql.Statement = .Query { query: sql.select_from([sql.SelectItem { expr: e.clone(), alias: "v", text: "" }], [], []) }
+    let filled_stmt: sql.Statement = expand_statement(l, asked, text, values, limits, true) catch { u => fail u.error.clone() }
+    let .Query { query } = move filled_stmt else { fail located(text, at_error(at, "$what has to be a constant expression")) }
+    let .Select { select } = move query.body else { fail located(text, at_error(at, "$what has to be a constant expression")) }
+    let expr: sql.Expr = select.items[0].expr.clone()
+    if has_parameter(expr) { fail located(text, at_error(at, "$what can't use a query parameter: use a literal, a variable, or a prepared statement")) }
+    if has_query(expr) { fail located(text, at_error(at, "$what can't contain a subquery")) }
+    let b: Binder = new_binder([], [], now)
+    b.caller = l.caller.clone()
+    b.zone = l.kept.zone.clone()
+    b.arrows = l.kept.arrows
+    b.calls.push(new_calls(what))
+    let x: exec.Ex = bind_expr(mut b, expr) catch { err => fail located(text, err) }
+    if b.params.len() > 0 || b.pending.len() > 0 { fail located(text, at_error(at, "$what can't contain a subquery")) }
+    if x.draws() || b.sown { fail located(text, at_error(at, "$what can't use random or sequence functions")) }
+    (move expr, move x)
+}
+
+/// Evaluates `e` to a constant non-null string for `IDENTIFIER(...)` or `EXECUTE IMMEDIATE`.
+priv fn eval_constant_text(l: Lake, e: sql.Expr, text: str, at: u64, values: Vec<sql.Expr>, limits: Limits, now: i64, what: str) -> str fails { Error } {
+    let (_, x): (sql.Expr, exec.Ex) = eval_constant_expr(l, e, text, at, values, limits, now, what)?
+    if x.op == .Null || x.typ == .Null { fail located(text, at_error(at, "$what can't be NULL")) }
+    let plain: exec.Ex = if is_collated(x.typ) { uncollated(x) } else { move x }
+    if plain.typ != .Text { fail located(text, at_error(at, "$what takes a text expression, not ${plain.typ.name()}")) }
+    if plain.op != .Const { fail located(text, at_error(at, "$what has to be a constant text expression")) }
+    plain.s.clone()
+}
+
+/// Evaluates one `USING` value to a constant `sql.Expr` safe to substitute into the inner statement.
+priv fn eval_using_value(l: Lake, e: sql.Expr, text: str, at: u64, limits: Limits, now: i64) -> sql.Expr fails { Error } {
+    let (expr, x): (sql.Expr, exec.Ex) = eval_constant_expr(l, e, text, at, [], limits, now, "USING")?
+    if x.op == .Null && x.typ == .Null { return .Null }
+    if x.op == .Const {
+        if x.typ == .Text { return .Text { value: x.s.clone() } }
+        if x.typ == .Bool { return .Bool(x.v != 0) }
+        // Ambient words like `current_date` are `.Column` nodes; materialize them so an inner table column can't shadow them.
+        if !(x.typ is .Nested(_)) && sql.paths_in(expr).len() > 0 {
+            let shown: str = if x.typ.is_bytes() { x.s.clone() } else { exec.show_wide(x.typ, x.value()) }
+            return cast_to(.Text { value: move shown }, x.typ.name())?
+        }
+    }
+    move expr
+}
+
+/// Resolves every `Statement.DynamicName` in `s` before `Lake.filled` computes `database_of` or expands statements.
+priv fn resolve_dynamic_names(l: Lake, s: sql.Statement, text: str, values: Vec<sql.Expr>, limits: Limits, now: i64) -> sql.Statement fails { Error } {
+    if !sql.has_dynamic_name(s) { return s.clone() }
+    resolve_dynamic_step(l, s, text, values, limits, now)?
+}
+
+priv fn resolve_dynamic_step(l: Lake, s: sql.Statement, text: str, values: Vec<sql.Expr>, limits: Limits, now: i64) -> sql.Statement fails { Error } {
+    match s {
+        .DynamicName { expr, at, of } => {
+            let raw: str = eval_constant_text(l, expr, text, at, values, limits, now, "IDENTIFIER")?
+            let path: Vec<str> = sql.parse_identifier(raw) catch { sql.SyntaxError { what, .. } => fail located(text, at_error(at, "invalid IDENTIFIER: $what")) }
+            apply_dynamic_name(of, move path, text, at)?
+        }
+        .Explain { analyze, json, of } => .Explain { analyze: analyze, json: json, of: resolve_dynamic_step(l, of, text, values, limits, now)? },
+        .Change { with, returning, of } => .Change { with: with.clone(), returning: returning.clone(), of: resolve_dynamic_step(l, of, text, values, limits, now)? },
+        .Stepped { steps, of } => {
+            let out: Vec<sql.Step> = []
+            for x in steps { out.push(sql.Step { place: x.place, of: resolve_dynamic_step(l, x.of, text, values, limits, now)? }) }
+            .Stepped { steps: move out, of: resolve_dynamic_step(l, of, text, values, limits, now)? }
+        }
+        _ => s.clone(),
+    }
+}
+
+/// Places the resolved target `path` into `of`. Fails closed on any statement shape that doesn't accept a target name.
+priv fn apply_dynamic_name(of: sql.Statement, move path: Vec<str>, text: str, at: u64) -> sql.Statement fails { Error } {
+    match of {
+        .Insert { columns, by_name, query, alias, conflict, overwrite, .. } => .Insert { name: move path, columns: columns.clone(), by_name: by_name, query: query.clone(), alias: alias.clone(), conflict: conflict.clone(), overwrite: overwrite },
+        .Update { alias, sets, from, filter, .. } => .Update { name: move path, alias: alias.clone(), sets: sets.clone(), from: from.clone(), filter: filter.clone() },
+        .Delete { alias, using, filter, .. } => .Delete { name: move path, alias: alias.clone(), using: using.clone(), filter: filter.clone() },
+        .Merge { merge } => .Merge { merge: sql.Merge { name: move path, ..merge.clone() } },
+        .Truncate { .. } => .Truncate { name: move path },
+        .CreateTable { make } => .CreateTable { make: sql.CreateTable { name: move path, ..make.clone() } },
+        .CreateSchema { absent, .. } => .CreateSchema { name: move path, absent: absent },
+        .CreateView { replace, absent, columns, query, text: body_text, temp, secure, recursive, .. } => {
+            if recursive {
+                let (wrapped, full_text): (sql.Query, str) = sql.wrap_recursive_view(path, columns, body_text) catch { sql.SyntaxError { what, .. } => fail located(text, at_error(at, what)) }
+                return .CreateView { name: move path, replace: replace, absent: absent, columns: columns.clone(), query: move wrapped, text: move full_text, temp: temp, secure: secure, recursive: false }
+            }
+            .CreateView { name: move path, replace: replace, absent: absent, columns: columns.clone(), query: query.clone(), text: body_text.clone(), temp: temp, secure: secure, recursive: false }
+        }
+        .Drop { kind, absent, cascade, .. } => .Drop { kind: kind, name: move path, absent: absent, cascade: cascade },
+        .Alter { absent, change, .. } => .Alter { name: move path, absent: absent, change: change.clone() },
+        .RenameView { absent, to, .. } => .RenameView { name: move path, absent: absent, to: to.clone() },
+        .CommentView { text: note, .. } => .CommentView { name: move path, text: note.clone() },
+        .Maintain { task } => .Maintain { task: match task {
+            .MakeRef { make } => .MakeRef { make: sql.MakeRef { name: move path, ..make.clone() } },
+            .DropRef { branch, ref, absent, .. } => .DropRef { name: move path, branch: branch, ref: ref.clone(), absent: absent },
+            .Order { keys, .. } => .Order { name: move path, keys: keys.clone() },
+            _ => fail located(text, at_error(at, "IDENTIFIER is not allowed in this statement")),
+        } },
+        _ => fail located(text, at_error(at, "IDENTIFIER is not allowed in this statement")),
+    }
+}
+
+/// Formats an inner-text error with `in this statement's text, at L:C: ..` at the outer position `at`.
+priv fn inner_text_error(outer_text: str, at: u64, line: u64, column: u64, what: str) -> Error {
+    located(outer_text, at_error(at, "in this statement's text, at $line:$column: $what"))
+}
+
+/// Resolves a dynamic SQL text `inner_text` with `USING` items to a filled `sql.Statement` and its own text.
+/// Refuses transactions (`BEGIN`/`COMMIT`/`ROLLBACK`) and nested `EXECUTE IMMEDIATE`.
+priv fn resolve_text_statement(
+    inner_text: str,
+    using_items: Vec<(sql.Expr, str)>,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> (sql.Statement, str) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let now: i64 = lake.now()
+    let has_names: bool = false
+    let has_positional: bool = false
+    let evaled: Vec<(sql.Expr, str)> = []
+    for (expr, name) in using_items {
+        if name.len() > 0 {
+            if evaled.any(|u: (sql.Expr, str)| -> bool { u.1 == name }) { fail located(outer_text, at_error(at, "USING names $name more than once")) }
+            has_names = true
+        } else {
+            has_positional = true
+        }
+        if has_names && has_positional { fail located(outer_text, at_error(at, "either all USING values have AS names or none")) }
+        evaled.push((eval_using_value(lake, expr, outer_text, at, limits, now)?, name.clone()))
+    }
+    if inner_text.trim().len() == 0 {
+        fail inner_text_error(outer_text, at, 1, 1, "the query ends where a statement should be")
+    }
+    let (inner, wanted, param_names): (sql.Statement, u64, Vec<str>) = sql.parse_statement_named(inner_text, has_names) catch {
+        sql.SyntaxError { at: there, what } => {
+            let (l, c) = sql.position(inner_text, there)
+            fail inner_text_error(outer_text, at, l, c, what)
+        }
+    }
+    if inner is .Begin { .. } | .Commit | .Rollback {
+        fail located(outer_text, at_error(at, "transactions can't be started or ended inside EXECUTE IMMEDIATE"))
+    }
+    if sql.contains_execute_immediate(inner) {
+        fail located(outer_text, at_error(at, "EXECUTE IMMEDIATE can't run another EXECUTE IMMEDIATE"))
+    }
+    let given: u64 = evaled.len()
+    if given < wanted { fail .MissingValues { wanted: wanted, given: given } }
+    if given > wanted { fail .ExtraValues { wanted: wanted, given: given } }
+    let bound: Vec<sql.Expr> = []
+    if has_names {
+        if param_names.len() == 0 { fail located(outer_text, at_error(at, "the parameters of this statement have no names")) }
+        for n in param_names {
+            let found: Option<sql.Expr> = .None
+            for (v, uname) in evaled { if uname == n { found = .Some(v.clone()); break } }
+            bound.push(found ?? fail located(outer_text, at_error(at, "$n has no value")))
+        }
+    } else {
+        for (v, _) in evaled { bound.push(v.clone()) }
+    }
+    if lists_sequences(inner_text) { lake.learn_all(pool)? }
+    let filled: sql.Statement = lake.filled(inner, inner_text, bound, limits, pool) catch {
+        Error.Query { line, column, what } if line > 0 && !what.starts_with("in this statement's text,") => {
+            fail inner_text_error(outer_text, at, line, column, what)
+        }
+        e => fail e,
+    }
+    if filled is .Execute { call, immediate_fallback } {
+        if immediate_fallback && !lake.ready.any(|r: sql.Ready| -> bool { std.text.eq_ignore_ascii_case(r.name, "immediate") }) {
+            fail located(outer_text, at_error(at, "EXECUTE IMMEDIATE can't run another EXECUTE IMMEDIATE"))
+        }
+        let (of, own) = lake.executing(call, inner_text, limits, pool)?
+        return (move of, move own)
+    }
+    (move filled, inner_text.clone())
+}
+
+/// Resolves `s` (filling variables/macros/sequences, `IDENTIFIER(...)`, `EXECUTE IMMEDIATE`, and `EXECUTE`)
+/// before `run_numbered`, `check_statement`, and `check_write_access`.
+/// Returns `(resolved_statement, effective_text, was_indirect)`.
+priv fn resolve_statement(
+    s: sql.Statement,
+    text: str,
+    limits: Limits,
+    for_exec: bool,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> (sql.Statement, str, bool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if s is .ExecuteImmediate { expr, using, at } {
+        check_statement(lake, s)?
+        if for_exec && !lake.writes { fail .ReadOnly }
+        let inner_text: str = eval_constant_text(lake, expr, text, at, [], limits, lake.now(), "EXECUTE IMMEDIATE")?
+        let (inner, own) = resolve_text_statement(inner_text, using, text, at, limits, mut lake, pool)?
+        return (move inner, move own, true)
+    }
+    if s is .Explain { analyze, json, of } && of is .ExecuteImmediate { expr, using, at } {
+        check_statement(lake, s)?
+        if for_exec && analyze && !lake.writes { fail .ReadOnly }
+        let inner_text: str = eval_constant_text(lake, expr, text, at, [], limits, lake.now(), "EXECUTE IMMEDIATE")?
+        let (inner, own) = resolve_text_statement(inner_text, using, text, at, limits, mut lake, pool)?
+        return (.Explain { analyze: analyze, json: json, of: move inner }, move own, false)
+    }
+    if s is .Execute { call, immediate_fallback } && immediate_fallback && !lake.ready.any(|r: sql.Ready| -> bool { std.text.eq_ignore_ascii_case(r.name, "immediate") }) {
+        let imm: sql.Statement = .ExecuteImmediate { expr: call.args[0].clone(), using: [], at: call.at }
+        return resolve_statement(imm, text, limits, for_exec, mut lake, pool)?
+    }
+    let filled: sql.Statement = lake.filled(s, text, [], limits, pool)?
+    if filled is .Execute { call, .. } {
+        let (of, own) = lake.executing(call, text, limits, pool)?
+        return (move of, move own, true)
+    }
+    (move filled, text.clone(), false)
+}
+
+/// Runs an already-resolved statement through the full standard pipeline (`run_numbered`, scopes, access,
+/// guard, `check_turn`, triggers, sequences). Sets `Answer.pg_kind` when `set_pg_kind` is true.
+priv fn run_resolved_statement(
+    s: sql.Statement,
+    text: str,
+    known: Vec<exec.Ex>,
+    set_pg_kind: bool,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    most: Limits,
+    flow: Option<view std.sync.Shared<exec.Flow>> = .None,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = shown_there(run_numbered(s, text, known, mut lake, pool, most, flow)?, lake)
+    if set_pg_kind { a.pg_kind = .Some(kind_of_statement(s)) }
+    a
+}
+
+/// Resolves a SQL text and runs it through the exact same path as a sent statement (reusable for `DO` blocks).
+priv fn run_text_statement(
+    inner_text: str,
+    using_items: Vec<(sql.Expr, str)>,
+    outer_text: str,
+    at: u64,
+    limits: Limits,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (resolved, own_text) = resolve_text_statement(inner_text, using_items, outer_text, at, limits, mut lake, pool)?
+    run_resolved_statement(resolved, own_text, [], true, mut lake, pool, limits, .None)?
+}

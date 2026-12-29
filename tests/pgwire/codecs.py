@@ -354,6 +354,39 @@ def run(binary: str):
             assert [struct.unpack("!i", x)[0] if x is not None else None for x in items] == [1, 2, 3, None]
             print("[OK] Codecs: 2D arrays (INT[][], VARCHAR[][]) with NULLs in text & binary")
 
+            # 11. Elements of every type, as PostgreSQL writes them
+            q, b, bs = "it''s, a \"q\" \\", b"it's, a \"q\" \\", struct.pack
+            for value, oid, text, raw in [
+                (f"'{q}'", 25, b, b), ("'NULL'", 25, b"NULL", b"NULL"), ("'[1, 2]'", 25, b"[1, 2]", b"[1, 2]"),
+                ("'\\x00\\xFFa\\x5C\\x27,'::BLOB", 17, b"\\x00ff615c272c", b"\x00\xffa\\',"),
+                ("INTERVAL '1 month 2 days 3.5 seconds'", 1186, b"1 mon 2 days 00:00:03.5", bs("!qii", 3_500_000, 2, 1)),
+                ("""'{"a": "it''s, ] \\\\"}'::JSON""", 114, b"""{"a": "it's, ] \\\\"}""", b"""{"a": "it's, ] \\\\"}"""), ("'[1, [2]]'::JSON", 114, b"[1, [2]]", b"[1, [2]]"),
+                ("'-inf'::DOUBLE", 701, b"-Infinity", bs("!d", float("-inf"))), ("1e-40::REAL", 700, b"1e-40", bs("!f", 1e-40)), ("'nan'::DOUBLE", 701, b"NaN", bs("!Q", 0x7FF8 << 48)),
+                ("'2024-01-01 10:11:12'::TIMESTAMP_S", 1114, b"2024-01-01 10:11:12", bs("!q", 757_419_072_000_000)),
+                ("'2024-01-01 10:11:12.5'::TIMESTAMP_MS", 1114, b"2024-01-01 10:11:12.5", bs("!q", 757_419_072_500_000)),
+                ("'2024-01-01 10:11:12.123456789'::TIMESTAMP_NS", 1114, b"2024-01-01 10:11:12.123456", bs("!q", 757_419_072_123_456)),
+            ]:
+                quoted = b'"' + text.replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
+                plain = quoted if any(x in text for x in b' ,{}"\\') or text == b"NULL" else text
+                rd, got = ext_exec(c, f"SELECT {value}, [{value}, NULL], [[{value}], [{value}]]", res_fmts=[0])
+                assert rd[0]["type_oid"] == oid and got[0] == [text, b"{" + plain + b",NULL}", b"{{" + plain + b"},{" + plain + b"}}"], f"{value} as text: {rd[0]['type_oid']} {got[0]}"
+                _, got = ext_exec(c, f"SELECT {value}, [{value}, NULL], [[{value}], [{value}]]", res_fmts=[1])
+                one, two = decode_pg_array_bin(got[0][1]), decode_pg_array_bin(got[0][2])
+                assert got[0][0] == raw and one[2] == two[2] == oid and one[4] == [raw, None] and two[4] == [raw, raw], f"{value} in binary: {got[0]}"
+            rd, got = ext_exec(c, "SELECT '10:11:12.5+02'::TIMETZ, ['10:11:12+02'::TIMETZ], '10:11:12.123456789'::TIME_NS", res_fmts=[0])
+            assert [f["type_oid"] for f in rd] == [1266, 1009, 25] and got[0] == [b"10:11:12.5+02", b"{10:11:12+02}", b"10:11:12.123456789"], f"times: {rd} {got}"
+            _, got = ext_exec(c, "SELECT '10:11:12.5+02'::TIMETZ", res_fmts=[1])
+            assert got[0] == [bs("!qi", 36_672_500_000, -7200)], f"TIMETZ in binary: {got}"
+            c.query("SET TimeZone = 'Asia/Tokyo'; SET bytea_output = 'escape'")
+            _, got = ext_exec(c, "SELECT ['2024-01-01 00:00:00+00'::TIMESTAMPTZ], ['a\\x00'::BLOB]", res_fmts=[0])
+            assert got[0] == [b'{"2024-01-01 09:00:00+09"}', b'{"a\\\\000"}'], f"arrays under settings: {got}"
+            c.query("RESET ALL")
+            rows = [p for t, p in c.query("COPY (SELECT ['it''s', NULL], 'inf'::DOUBLE, 1e-40::REAL) TO STDOUT") if t == b"d"]
+            assert rows == [b"{it's,NULL}\tInfinity\t1e-40\n"], f"COPY: {rows}"
+            _, got = ext_exec(c, "SELECT [[], []]::INT[][]", res_fmts=[1])
+            assert decode_pg_array_bin(got[0][0])[0] == 0, f"an array of empty arrays: {got}"
+            print("[OK] Codecs: elements of every type, moments of every unit, COPY of arrays")
+
     print("codecs.py: ALL PASSED")
 
 

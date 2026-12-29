@@ -459,7 +459,7 @@ SELECT 1 + floor(random() * 6) AS die;
 
 `setseed(seed DOUBLE) → NULL`
 
-Seeds `random` and `uuid`, with a number from -1 to 1. Results repeat across runs only with `--workers 1`, since with more the rows are distributed by scheduling.
+Seeds `random` and `uuid`, with a number from -1 to 1. Results repeat across runs only with `--workers 1`, since with more the rows are distributed by scheduling. The HTTP server keeps the seed to the statement.
 
 ```sql
 SELECT setseed(0.5), random();
