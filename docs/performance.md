@@ -304,6 +304,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones. Quantiles by group are computed from a count per value where file metadata shows a narrow range |
 | `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits, and joins on columns that no other condition reads, of type `UUID`, UUIDs stored as text or texts of up to 15 bytes after a common prefix, compare numbers of 128 bits that the scan decodes. So does a `GROUP BY` such texts and other keys, if a `LIMIT` in the order of an aggregate leaves few of the groups or nothing reads the texts |
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
+| `join-cache` | Immutable hash join build tables and their equijoin indexes are reused across queries over the same Iceberg snapshot and deterministic build subplan |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
 | `kept-sides` | A limit over left joins also limits their left side |
 | `kept-values` | Medians, other quantiles, also several at once, `approx_quantile`, `max(x, n)` and `min(x, n)` by group take their values from the hash aggregation, which keeps them in memory, instead of from the sorted rows |

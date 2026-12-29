@@ -29,7 +29,7 @@ STEPS, REWRITES = 1, 2
 # The lines of a changed query that are printed.
 MOST = 40
 # Lines of --stats that tell no rewrite: times, counts, and the join order, which the steps show too.
-OTHER = re.compile(r"time_us|TransportStats|U rows |join order |value \d+ is |\S+: ScanStats|(scan .*|table|union of \d+|\d+ side by side|read .*): .*\b(rows read|steps|out)\b")
+OTHER = re.compile(r"join build cache miss: |time_us|TransportStats|U rows |join order |value \d+ is |\S+: ScanStats|(scan .*|table|union of \d+|\d+ side by side|read .*): .*\b(rows read|steps|out)\b")
 ROWS = re.compile(r"  = (\d+)$")
 
 
