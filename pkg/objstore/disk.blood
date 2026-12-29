@@ -79,6 +79,10 @@ pub struct Disk {
     priv rival: std.sync.Atomic<u64>,
     /// When the claims were last renewed.
     priv renewed: std.sync.Atomic<u64>,
+    /// How many sweeps removed a shared `-p` page file, as of the last look.
+    priv page_evicts: std.sync.Atomic<u64>,
+    /// Monotonic ns when `count` was last polled during page reads.
+    priv heard_at: std.sync.Atomic<u64>,
 }
 
 /// Bytes at the end of a file that hold the checksum of the rest.
@@ -115,7 +119,7 @@ pub fn Disk.open(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit,
 pub fn Disk.shared_memory(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit, salt, true) }
 
 priv fn new_disk(dir: str, limit: u64, salt: str, shared: bool) -> Disk {
-    Disk { shared: shared, held: std.sync.Atomic.new<u64>(0), rival: std.sync.Atomic.new<u64>(USUAL_LINK), renewed: std.sync.Atomic.new<u64>(0), dir: dir.clone(), limit: limit, more: std.sync.Atomic.new<u64>(0), salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, full: 0, claims: Map.new(), read: 0, wrote: 0 }) }
+    Disk { shared: shared, held: std.sync.Atomic.new<u64>(0), rival: std.sync.Atomic.new<u64>(USUAL_LINK), renewed: std.sync.Atomic.new<u64>(0), page_evicts: std.sync.Atomic.new<u64>(0), heard_at: std.sync.Atomic.new<u64>(0), dir: dir.clone(), limit: limit, more: std.sync.Atomic.new<u64>(0), salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, full: 0, claims: Map.new(), read: 0, wrote: 0 }) }
 }
 
 /// Bytes read from it and written to it by this process.
@@ -282,6 +286,21 @@ priv fn Disk.used(d: Disk, url: str, s: Stored) needs { std.sys.Fs } {
 /// Bytes that are there, of any process, as of the last look.
 pub fn Disk.held_bytes(d: Disk) -> u64 { d.held.load(.Acquire) }
 
+/// Count of sweeps that evicted at least one `-p` page file, as of the last look.
+pub fn Disk.page_evicts_count(d: Disk) -> u64 { d.page_evicts.load(.Acquire) }
+
+/// Atomic byte count of this directory.
+pub fn Disk.held_atomic(d: Disk) -> view std.sync.Atomic<u64> from { d } { d.held }
+
+/// Atomic count of page-evicting sweeps on this directory.
+pub fn Disk.evicts_atomic(d: Disk) -> view std.sync.Atomic<u64> from { d } { d.page_evicts }
+
+/// Refreshes `count` from `/dev/shm` at most once every `every` ns.
+pub fn Disk.maybe_hear(d: Disk, now: u64, every: u64) needs { std.sys.Fs } {
+    let prev: u64 = d.heard_at.load(.Relaxed)
+    if now >= prev + every && d.heard_at.compare_exchange(prev, now, .AcqRel, .Relaxed).1 { d.hear() }
+}
+
 /// Has the disk compete with a store that sends `bps` bytes a second.
 pub fn Disk.race(d: Disk, bps: u64) { d.rival.store(bps, .Release) }
 
@@ -445,25 +464,31 @@ pub fn Disk.say(d: Disk, n: u64, tidy: bool = false) needs { std.sys.Fs } {
         return
     }
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(fd, 0, 16, mut b) ?? 0
+    let _ = std.sys.Fs.read_at(fd, 0, 24, mut b) ?? 0
     let old: [u8] = b.view_of()
     let held: u64 = n
     let since: u64 = n
-    if old.len() == 16 {
+    let evicts: u64 = 0
+    if old.len() >= 16 {
         held += std.bytes.load_u64_le(old, 0)
         since += std.bytes.load_u64_le(old, 8)
     }
+    if old.len() == 24 { evicts = std.bytes.load_u64_le(old, 16) }
     // A process that was killed didn't say what it wrote last, so now and then everything is counted.
     if held > d.most() - d.most() / 16 || since > d.limit / 2 || tidy {
         d.hear()
-        held = sweep(d.dir, d.most(), d.shared)
+        let (left, dropped_pages) = sweep(d.dir, d.most(), d.shared)
+        held = left
+        if dropped_pages { evicts += 1 }
         since = 0
     }
     let now: Vec<u8> = []
     push_u64(mut now, held)
     push_u64(mut now, since)
+    push_u64(mut now, evicts)
     let _ = std.sys.Fs.write_at(fd, 0, now) ?? 0
     d.held.store(held, .Release)
+    d.page_evicts.store(evicts, .Release)
 }
 
 /// The ranges that overlap `wanted` and that other processes are fetching for the shared memory now.
@@ -567,8 +592,8 @@ priv struct Old {
 
 /// Removes files until the rest takes seven eighths of `limit`: first pages (`shared_pages.blood`), then those read only once, then those that
 /// were read again, each time the ones used least recently. Those read again are safe only up to three
-/// fifths of the limit, as in ClickHouse. Nothing else in the directory is touched. Returns the bytes that are left.
-priv fn sweep(dir: str, limit: u64, shared: bool) -> u64 needs { std.sys.Fs } {
+/// fifths of the limit, as in ClickHouse. Nothing else in the directory is touched. Returns the bytes that are left and whether any `-p` page file was removed.
+priv fn sweep(dir: str, limit: u64, shared: bool) -> (u64, bool) needs { std.sys.Fs } {
     let files: Vec<Old> = []
     let total: u64 = 0
     let newest: i64 = std.i64.MIN
@@ -598,14 +623,16 @@ priv fn sweep(dir: str, limit: u64, shared: bool) -> u64 needs { std.sys.Fs } {
     for p in parts { if p.used < newest - 3_600_000_000_000 { std.sys.Fs.remove(p.path) ?? () } }
     let most: u64 = limit - limit / 8
     let room: u64 = most_with_pages(limit)
-    if total <= room { return total }
+    if total <= room { return (total, false) }
     files.sort_by { a, b => b.used.cmp(a.used) }
+    let dropped_pages: bool = false
     for i in 0..files.len() {
         let f: view Old = files[files.len() - 1 - i]
         if !f.pages { continue }
         if total <= room || total <= most && f.used > newest - PAGES_IDLE_NS { break }
         std.sys.Fs.remove(f.path) ?? ()
         total -= f.size
+        dropped_pages = true
     }
     let safe: u64 = 0
     for i in 0..files.len() {
@@ -616,13 +643,13 @@ priv fn sweep(dir: str, limit: u64, shared: bool) -> u64 needs { std.sys.Fs } {
     for again in [false, true] {
         for i in 0..files.len() {
             let f: view Old = files[files.len() - 1 - i]
-            if total <= most { return total }
+            if total <= most { return (total, dropped_pages) }
             if f.pages || f.again != again { continue }
             std.sys.Fs.remove(f.path) ?? ()
             total -= f.size
         }
     }
-    total
+    (total, dropped_pages)
 }
 
 priv fn listed(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { std.sys.Fs.list(dir) catch { _ => [] } }

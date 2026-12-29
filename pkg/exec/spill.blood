@@ -1581,10 +1581,11 @@ priv fn Worker.made(w: Worker) -> u64 {
     n
 }
 
-/// What the worker has gathered, in bytes, with the room that its tables have to grow.
+/// What the worker has gathered, in private bytes, with the room that its tables have to grow.
+/// Shared `/dev/shm` page mappings are tracked separately in [[Context.mapped]] so live cached pages aren't charged against private RAM.
 pub fn Worker.gathered(w: Worker, p: Prog) -> u64 {
     let out: u64 = w.parted
-    for t in w.own { out += t.size() }
+    for t in w.own { out += t.size() - t.mapped_bytes() }
     match p.sink {
         .Collect => {
             for c in w.cols { out += (c.vals.cap() + c.high.cap() + c.valid.cap()) * 8 }
@@ -1627,7 +1628,7 @@ priv fn Worker.weight(w: Worker, p: Prog, gathered: u64) -> u64 {
     }
     if !(p.sink is .Collect) { return gathered }
     let used: u64 = w.parted
-    for t in w.own { used += t.used() }
+    for t in w.own { used += t.used() - t.mapped_bytes() }
     for c in w.cols { used += c.bytes() }
     for k in w.apart { used += k.size(false) }
     if p.early is .Some(_) { used + w.fed * INDEX_BYTES } else { std.num.min(gathered, used + used / 8) }
@@ -1660,13 +1661,13 @@ priv const MANY_PIECES: u64 = 32
 /// Counts what the worker gathered, and says whether it should write that out. Rows spread unevenly over workers, so each may
 /// take what others leave until all together have more than the budget. From then on everything goes to disk in the end, what
 /// is still in memory too, so holding more than a worker's share gains nothing. While the process is near its limit, `tight`, a quarter of it is enough.
-pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool) -> bool {
+pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool, extra_mapped: u64 = 0) -> bool {
     let mine: u64 = w.gathered(p)
     let weight: u64 = w.weight(p, mine)
     let was: u64 = cx.gathered.fetch_add(weight, .Relaxed)
     let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
     if !cx.spilling.load(.Relaxed) {
-        if !tight && std.u64.saturating_sub(std.u64.saturating_add(was, weight), w.counted) <= cx.budget(p) {
+        if !tight && std.u64.saturating_sub(std.u64.saturating_add(was, weight), w.counted) + extra_mapped <= cx.budget(p) {
             w.counted = weight
             return false
         }
@@ -1678,7 +1679,7 @@ pub fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool) -> b
             weight = w.weight(p, mine)
             let now: u64 = cx.gathered.fetch_add(weight, .Relaxed)
             let _ = cx.gathered.fetch_sub(before, .Relaxed)
-            if !cx.spilling.load(.Relaxed) && std.u64.saturating_sub(std.u64.saturating_add(now, weight), before) <= cx.budget(p) {
+            if !cx.spilling.load(.Relaxed) && std.u64.saturating_sub(std.u64.saturating_add(now, weight), before) + extra_mapped <= cx.budget(p) {
                 w.counted = weight
                 return false
             }
@@ -1734,14 +1735,29 @@ priv const PAGES_PART: u64 = 2
 /// Once they have gathered this part, each tells how much it will be. Texts are better copied out while there are few.
 priv const TELLING_PART: u64 = 16
 
+/// Updates [[Context.mapped]] with this worker's current shared-mapping bytes and returns the total across all workers.
+priv fn Worker.update_mapped(mut w: Worker, cx: Context) -> u64 {
+    let now: u64 = 0
+    for t in w.own { now += t.mapped_bytes() }
+    if now == w.counted_mapped { return cx.mapped.load(.Relaxed) }
+    let was: u64 = cx.mapped.fetch_add(now, .Relaxed)
+    let _ = cx.mapped.fetch_sub(w.counted_mapped, .Relaxed)
+    let total: u64 = std.u64.saturating_sub(std.u64.saturating_add(was, now), w.counted_mapped)
+    w.counted_mapped = now
+    total
+}
+
+/// Whether this worker holds any private decompressed pages checked out from `pages.Cache`.
+priv fn Worker.has_own_pages(w: Worker, p: Prog) -> bool { p.held.any(|h: (u64, u64)| -> bool { w.own[h.1].has_own_pages() }) }
+
 /// Whether the pages that all workers hold take more than [[PAGES_PART]], or are likely to by the end of the scan.
-priv fn Worker.outgrows_pages(mut w: Worker, cx: Context, p: Prog) -> bool {
-    let (gathered, all): (u64, u64) = (cx.gathered.load(.Relaxed), cx.budget(p))
+priv fn Worker.outgrows_pages(mut w: Worker, cx: Context, p: Prog, extra_mapped: u64 = 0) -> bool {
+    let (gathered, all): (u64, u64) = (cx.gathered.load(.Relaxed) + extra_mapped, cx.budget(p))
     let more: u64 = std.u64.saturating_sub(w.passed + w.fed, w.told_rows)
     let seen: u64 = cx.holding_rows.fetch_add(more, .Relaxed) + more
     w.told_rows += more
     if gathered <= all / TELLING_PART { return false }
-    if w.pages_fit is .None {
+    if w.pages_fit is .None || extra_mapped > 0 {
         // What workers had gathered of ClickBench's URLs by then was about a third too little for the rows seen.
         w.pages_fit = .Some(gathered.to_f64() / std.num.max(seen, 1).to_f64() * p.given.to_f64() <= (all / PAGES_PART / 8 * 5).to_f64())
     }
@@ -1749,7 +1765,8 @@ priv fn Worker.outgrows_pages(mut w: Worker, cx: Context, p: Prog) -> bool {
 }
 
 /// Makes room between batches when the workers have gathered what they may, or memory is `tight`.
-pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std.ReadMap]> = .None) {
+/// Live shared `/dev/shm` mappings that fit within `shared_room` without cache evictions stay zero-copy instead of being copied into private RAM.
+pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std.ReadMap]> = .None, shared_room: u64 = 0) {
     let p: view Prog = cx.progs[w.branch]
     if w.own.len() > 0 { w.drop_strings(cx, maps) }
     if p.room == std.u64.MAX || w.error is .Some(_) { return }
@@ -1761,13 +1778,18 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std
     }
     // What it kept goes to files too then, see [[Worker.put_out]].
     w.pressed = tight
-    // Pages take more than the strings in them, so those are copied before anything goes to disk.
-    if w.holds_pages(p) && (tight || cx.spilling.load(.Relaxed) || w.outgrows_pages(cx, p)) {
+    let mapped: u64 = w.update_mapped(cx)
+    let live_shared: bool = shared_room > 0 && mapped <= shared_room
+    let extra: u64 = if live_shared { 0 } else { mapped }
+    // Private pages (and shared mappings under eviction pressure) take more than the strings in them, so those are copied before anything goes to disk.
+    if w.holds_pages(p) && (tight || cx.spilling.load(.Relaxed) || ((!live_shared || w.has_own_pages(p)) && w.outgrows_pages(cx, p, extra))) {
         w.stalled = w.awaits_pages(p)
         if w.stalled { return }
         w.end_holding(maps)
+        let _ = w.update_mapped(cx)
     }
-    if !able || !w.over_budget(cx, p, tight) { return }
+    let post_extra: u64 = if live_shared { 0 } else { w.update_mapped(cx) }
+    if !able || !w.over_budget(cx, p, tight, post_extra) { return }
     // Whoever runs the pipeline has another way, which sorts the rows and goes to disk with them.
     if w.states.any(|s: State| -> bool { s.spec.keeps() }) { return w.stop(.Retry(.Quantile)) }
     if p.sink is .Collect && p.order.len() > 0 {
@@ -1781,6 +1803,7 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool, maps: Option<[std
         w.stalled = w.awaits_pages(p)
         if w.stalled { return }
         w.end_holding(maps)
+        let _ = w.update_mapped(cx)
     }
     w.flush(cx)
 }
