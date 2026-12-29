@@ -11,8 +11,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
-from wire import PgServer, make_bind, make_copy_data, make_copy_done, make_execute, make_msg, make_parse, make_query, make_startup, make_sync, PgConn, parse_command_tag, parse_data_row, parse_error_fields
+from wire import PgServer, make_bind, make_cancel_request, make_copy_data, make_copy_done, make_describe, make_execute, make_msg, make_parse, make_query, make_startup, make_sync, PgConn, parse_command_tag, parse_data_row, parse_error_fields
 
 failed = 0
 
@@ -240,6 +241,54 @@ def crowds(srv):
     check("300 clients at once all sign in", came == [[["5"]]] * 300, len(came))
 
 
+def lines(binary):
+    """More clients wait for their turn than the server has threads."""
+    with PgServer(binary, tls=False, queries=1) as srv:
+        clients = [srv.connect() for _ in range(400)]
+        first = srv.connect()
+        first.settimeout(60)
+        first.sendall(make_query("SELECT count(*) FROM generate_series(1, 100000000000) AS a(i) WHERE i % 7 = 3"))
+        time.sleep(0.5)
+        for i, c in enumerate(clients):
+            c.settimeout(60)
+            # Every third one sends its next statement ahead, and every fourth asks with the extended protocol.
+            q = f"SELECT {i} + count(*) FROM generate_series(1, 1000)"
+            c.sendall(make_parse("", q) + make_bind("", "", [], []) + make_describe(b"P", "") + make_execute("") + make_sync() if i % 4 == 1 else make_query(q))
+            if i % 3 == 0:
+                c.sendall(make_query(f"SELECT {i}"))
+        time.sleep(0.5)
+        began = time.time()
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv.http_port}/v1/server", timeout=10) as r:
+            r.read()
+        c = srv.connect()
+        c.query("SET application_name = 'x'")
+        check("400 clients that wait hold up nobody else", time.time() - began < 1, time.time() - began)
+        c.close()
+        with socket.create_connection(("127.0.0.1", srv.pg_port), timeout=10) as k:
+            k.sendall(make_cancel_request(clients[7].pid, clients[7].secret))
+        began = time.time()
+        got = error(clients[7].read_until_rfq())
+        check("one that waits can be cancelled", got == "57014" and time.time() - began < 2, (got, time.time() - began))
+        clients[8].close()
+        with socket.create_connection(("127.0.0.1", srv.pg_port), timeout=10) as k:
+            k.sendall(make_cancel_request(first.pid, first.secret))
+        first.read_until_rfq()
+        wrong = []
+        for i, c in enumerate(clients):
+            if i not in (7, 8):
+                got = [rows(c.read_until_rfq())] + ([rows(c.read_until_rfq())] if i % 3 == 0 else [])
+                if got != [[[str(i + 1000)]]] + ([[[str(i)]]] if i % 3 == 0 else []):
+                    wrong.append((i, got))
+                c.close()
+        check("and all get their answers", not wrong, wrong[:3])
+        c = srv.connect()
+        check("no turn is lost", rows(c.query("SELECT 1")) == [["1"]])
+        for q in ("SET x.y = 1", "BEGIN", "INSERT INTO nothing VALUES (1); SELECT 1", "ROLLBACK", "CREATE TABLE l (a INT); INSERT INTO l VALUES (1)", ""):
+            c.query(q)
+        check("nor by statements that need none, or several", rows(c.query("SELECT a FROM l")) == [["1"]])
+        c.close()
+
+
 def hashed(binary, password):
     return json.loads(subprocess.run([binary, "auth", "hash-password"], input=password, capture_output=True, text=True, check=True).stdout)
 
@@ -294,6 +343,7 @@ def main():
     with PgServer(binary, token="session-token", tls=False, queries=4) as srv:
         for part in (settings, transactions, copies, limits, crowds):
             part(srv)
+    lines(binary)
     logins(binary)
     with PgServer(binary, token=None, tls=False, allow_writes=False) as srv:
         c = srv.connect()
