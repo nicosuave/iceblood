@@ -85,6 +85,12 @@ def open_shm_maps(server_pid):
     return count
 
 
+def said(folder):
+    """The end of what the server and its engines wrote to stderr, which says why an engine crashed."""
+    with open(os.path.join(folder, "stderr"), errors="replace") as f:
+        return f.read()[-6000:]
+
+
 def start_server(extra):
     with socket.create_server(("127.0.0.1", 0)) as s:
         port = s.getsockname()[1]
@@ -92,15 +98,16 @@ def start_server(extra):
     proc = subprocess.Popen(
         [BIN, "serve", "--no-init", "--allow-paths", "--folder", folder, "--listen", f"127.0.0.1:{port}", *extra],
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=open(os.path.join(folder, "stderr"), "wb"),
     )
     for _ in range(200):
         try:
             socket.create_connection(("127.0.0.1", port), 1).close()
+            proc.said = lambda: said(folder)
             return proc, port
         except OSError:
             if proc.poll() is not None:
-                raise RuntimeError(f"server exited early: {proc.stderr.read().decode('utf-8', 'replace')}")
+                raise RuntimeError(f"server exited early: {said(folder)}")
             time.sleep(0.05)
     proc.kill()
     raise RuntimeError("server start timeout")
@@ -269,7 +276,7 @@ try:
                     ok += 1
                 else:
                     bad += 1
-                    print("BAD phase1", msg, flush=True)
+                    print("BAD phase1", msg, srv.said(), flush=True)
 
         # Early LIMIT without ORDER BY (two held text columns).
         st, _ = ask(port, f"select s, r, count(*) from {paths[0]} group by s, r limit 5")
@@ -330,7 +337,7 @@ try:
                 st, body = fu.result()
                 if st != 200:
                     bad += 1
-                    print("BAD phase2", st, body[:200], flush=True)
+                    print("BAD phase2", st, body[:200], srv2.said(), flush=True)
                     continue
                 got = rows_of(body)
                 if check_answer(got, want, groups, k_cols, by, has_one, has_ties):
