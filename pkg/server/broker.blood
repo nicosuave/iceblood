@@ -13,7 +13,8 @@
 ///
 /// The memory that queries divide may not be there: when it goes to them fast, Linux moves memory of programs to swap although it has files that it
 /// could drop, and then everything waits. `MemAvailable` doesn't show that, but Linux measures the waiting (pressure stall information, as in
-/// Weiner et al., "TMO: Transparent Memory Offloading in Datacenters"). So while programs wait, queries divide less ([[Ceiling]]).
+/// Weiner et al., "TMO: Transparent Memory Offloading in Datacenters"). So while programs wait and queries are swapped out, those divide less
+/// ([[Ceiling]]). Waiting alone says too little: dropping pages of files counts too, with half of the memory available.
 namespace server
 
 /// How often engines are looked at while a query runs, and otherwise. One with 16 cores may gather 200 MB between two looks.
@@ -29,6 +30,9 @@ priv const REST_AFTER_NS: u64 = 3_000_000_000
 /// The waiting is looked at this often, and is too much from this part of the time on.
 priv const WEIGH_NS: u64 = 500_000_000
 priv const WAITS_PART: u64 = 10
+/// The parts of all memory below which what is left is little, and beyond which what engines have in swap is much.
+priv const SCARCE: u64 = 5
+priv const SWAPPED: u64 = 100
 
 /// What engines may hold together as long as nothing waits for memory. Falls by an eighth of what they hold when programs do, then rises
 /// slowly, as TCP finds out what a link carries.
@@ -42,18 +46,29 @@ priv struct Ceiling {
     priv rests_until: u64 = 0,
 }
 
-/// The ceiling at `now`, when programs have waited for `waited_us` in all, and engines hold `held` of the `budget`.
-priv fn Ceiling.next(c: Ceiling, budget: u64, held: u64, waited_us: u64, now: u64) -> Ceiling {
+/// The ceiling at `now`, when programs have waited for `waited_us` in all, and engines hold `held` of the `budget`. It only falls if memory `is_short`:
+/// see [[runs_short]].
+priv fn Ceiling.next(c: Ceiling, budget: u64, held: u64, waited_us: u64, now: u64, is_short: bool = true) -> Ceiling {
     let (has, passed): (u64, u64) = (std.num.min(c.bytes, budget), std.u64.saturating_sub(now, c.at))
     if passed < WEIGH_NS { return Ceiling { bytes: has, ..c } }
     let waited: u64 = std.u64.saturating_sub(waited_us, c.waited_us) * 1000
     // After a while without queries nobody looked.
-    let much: bool = passed < 4 * WEIGH_NS && waited >= passed / WAITS_PART
+    let much: bool = is_short && passed < 4 * WEIGH_NS && waited >= passed / WAITS_PART
     if much && now >= c.rests_until {
         return Ceiling { bytes: std.num.min(held / 8 * 7, has), waited_us: waited_us, at: now, rests_until: now + REST_AFTER_NS }
     }
     // From nothing to all in half a minute.
     Ceiling { bytes: if much { has } else { std.num.min(has + budget / 60, budget) }, waited_us: waited_us, at: now, ..c }
+}
+
+/// Whether waiting for memory means that queries hold too much: some of the `held` bytes of engines aren't among the `resident` ones, so they were
+/// swapped out, or little is left. Otherwise Linux only drops pages of files that nobody reads now to make room for others. Programs wait for that
+/// too, but a query that spills instead waits longer.
+priv fn runs_short(strain: objstore.Strain, held: u64, resident: u64) -> bool {
+    match strain {
+        .Left { bytes, all } => bytes < all / SCARCE || std.u64.saturating_sub(held, resident) > all / SWAPPED,
+        _ => true,
+    }
 }
 
 /// What queries divide, if what each has may change while it runs, and otherwise 0. `--engine-memory` is a limit that engines can't exceed, and
@@ -170,9 +185,10 @@ priv fn broke(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.
         if has_shared && s.cfg.cache is .Some(all) { s.fleet.with(|mut f: Fleet| { f.spare_ppm = std.u64.saturating_sub(all, in_cache) / (all / 1_000_000 + 1) }) }
         let configured: u64 = std.u64.saturating_sub(s.cfg.divided + (s.cfg.cache ?? 0), in_cache)
         let (held, resident): (u64, u64) = s.fleet.with(|mut f: Fleet| -> (u64, u64) { f.held_and_resident() })
-        let budget: u64 = machine_budget(configured, resident, objstore.Memory.strain(group), free_swap())
+        let strain: objstore.Strain = objstore.Memory.strain(group)
+        let budget: u64 = machine_budget(configured, resident, strain, free_swap())
         let (now, out): (u64, u64) = (std.sys.Clock.now(), objstore.stalled_us())
-        top = top.next(budget, held, out, now)
+        top = top.next(budget, held, out, now, runs_short(strain, held, resident))
         for (at, bytes) in s.fleet.with(|mut f: Fleet| -> Vec<(Seat, u64)> { f.divide_again(top.bytes, now, has_shared) }) { tell(mut d, s, at, bytes) }
     }
     shared.close()
@@ -253,6 +269,19 @@ test "a query that needs more gets it while there is room, and the youngest give
     // The part of a new one is kept for it.
     all = [of(0, 8500, 9000), Eater { began: 9 * s, held: 10, ..of(1, 0, 1000) }]
     assert broke_up(mut all, 10_000, 0, 9 * s) && all[0].aim == 1000
+}
+
+test "waiting for memory lowers limits only while queries are swapped out or little is left" {
+    let gb: u64 = 1_000_000_000
+    // Linux drops pages of files, with half of the memory available.
+    assert !runs_short(.Left { bytes: 8 * gb, all: 16 * gb }, 7 * gb, 7 * gb)
+    assert runs_short(.Left { bytes: 8 * gb, all: 16 * gb }, 7 * gb, 6 * gb)
+    assert runs_short(.Left { bytes: 3 * gb, all: 16 * gb }, 7 * gb, 7 * gb)
+    assert runs_short(.Unknown, 7 * gb, 7 * gb)
+    let (s, us): (u64, u64) = (gb, 1_000_000)
+    let c: Ceiling = Ceiling {}.next(12 * s, 8 * s, 7 * us, 100 * s)
+    assert c.next(12 * s, 8 * s, 8 * us, 101 * s, false).bytes == 12 * s
+    assert c.next(12 * s, 8 * s, 8 * us, 101 * s, true).bytes == 7 * s
 }
 
 test "queries divide less while programs wait for memory, and get it back slowly" {
