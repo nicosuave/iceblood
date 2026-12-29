@@ -193,6 +193,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 | Option | Default | Description |
 |---|---|---|
 | `--listen ADDRESS` | `127.0.0.1:8123` | Bind address and port. Non-loopback addresses require `ICEBLOOD_TOKEN`, `--oauth-issuer`, or `--auth-config` |
+| `--pg-listen ADDRESS` | Off | Bind address and port for [PostgreSQL clients](postgresql.md). Non-loopback addresses require `ICEBLOOD_TOKEN` or `--auth-config` |
 | `--init PATH` | `~/.iceblood/init.sql` | Startup SQL file attaching catalogs (also configurable via `ICEBLOOD_INIT`) |
 | `--no-init` | off | Skip loading `init.sql` |
 | `--namespace NAME` | from `USE` | Override default namespace for unqualified table names |

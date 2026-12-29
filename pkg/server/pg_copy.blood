@@ -1,0 +1,656 @@
+/// COPY to and from PostgreSQL clients: the statement, and the rows of `FROM STDIN` in text, CSV and binary. Formats and options are
+/// those of PostgreSQL's `copy.c` and `copyfromparse.c`, and what isn't supported is refused.
+namespace server
+
+/// How the rows of a COPY look.
+@derive(Eq, Show)
+pub struct PgCopyShape {
+    pub format: PgCopyFormat = .Text
+    pub delimiter: u8 = '\t'
+    pub header: bool = false
+    pub null_str: str = "\\N"
+    pub quote: u8 = '"'
+    pub escape: u8 = '"'
+}
+
+/// Rows and bytes of values that become one INSERT.
+priv const PG_COPY_ROWS: u64 = 1_000_000
+priv const PG_COPY_BYTES: u64 = 8_388_608
+/// The longest row.
+priv const PG_COPY_LONGEST: u64 = 50_331_648
+
+@derive(Eq)
+priv enum CopyToken {
+    /// A word, or a name in double quotes with these.
+    Word(str)
+    Text(str)
+    Mark(u8)
+}
+
+priv struct CopyPart { is: CopyToken, from: u64, to: u64 }
+
+priv fn copy_wrong(what: str) -> pgwire.ErrorInfo { pgwire.ErrorInfo.error("42601", "COPY: $what") }
+
+priv fn copy_lacks(what: str) -> pgwire.ErrorInfo { pgwire.ErrorInfo.error("0A000", "COPY: $what is not supported") }
+
+/// The words, strings and marks of a statement.
+priv fn copy_parts(text: str) -> Vec<CopyPart> fails { pgwire.ErrorInfo } {
+    let b: [u8] = std.bytes.of_str(text)
+    let out: Vec<CopyPart> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let from: u64 = i
+        let c: u8 = b[i]
+        if is_sql_ws(c) || c == 12u8 {
+            i += 1
+            continue
+        }
+        if c == '-' && i + 1 < b.len() && b[i + 1] == '-' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            let depth: u64 = 1
+            i += 2
+            while depth > 0 {
+                if i + 1 >= b.len() { fail copy_wrong("a comment has no end") }
+                if b[i] == '/' && b[i + 1] == '*' { depth += 1; i += 2 }
+                else if b[i] == '*' && b[i + 1] == '/' { depth -= 1; i += 2 }
+                else { i += 1 }
+            }
+            continue
+        }
+        if (c == 'E' || c == 'e') && i + 1 < b.len() && b[i + 1] == '\'' {
+            i += 1
+            out.push(CopyPart { is: .Text(quoted_part(b, mut i, '\'', true)?), from: from, to: i })
+            continue
+        }
+        if c == '\'' {
+            out.push(CopyPart { is: .Text(quoted_part(b, mut i, '\'', false)?), from: from, to: i })
+            continue
+        }
+        if c == '"' {
+            let _ = quoted_part(b, mut i, '"', false)?
+            out.push(CopyPart { is: .Word(text[from..i].clone()), from: from, to: i })
+            continue
+        }
+        if c == '$' {
+            let j: u64 = i + 1
+            while j < b.len() && is_sql_ident_char(b[j]) { j += 1 }
+            if j < b.len() && b[j] == '$' && (j == i + 1 || b[i + 1] < '0' || b[i + 1] > '9') {
+                let tag: [u8] = b[i..j + 1]
+                let at: u64 = j + 1
+                while at + tag.len() <= b.len() && !std.bytes.starts_with(b[at..b.len()], tag) { at += 1 }
+                if at + tag.len() > b.len() { fail copy_wrong("a string has no end") }
+                out.push(CopyPart { is: .Text(text[j + 1..at].clone()), from: from, to: at + tag.len() })
+                i = at + tag.len()
+                continue
+            }
+        }
+        if is_sql_ident_char(c) || c >= 128u8 {
+            while i < b.len() && (is_sql_ident_char(b[i]) || b[i] >= 128u8 || b[i] == '$') { i += 1 }
+            out.push(CopyPart { is: .Word(text[from..i].clone()), from: from, to: i })
+            continue
+        }
+        i += 1
+        out.push(CopyPart { is: .Mark(c), from: from, to: i })
+    }
+    out
+}
+
+/// What is between two of `mark` from `i` on, where two in a row are one.
+priv fn quoted_part(b: [u8], mut i: u64, mark: u8, escapes: bool) -> str fails { pgwire.ErrorInfo } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    i += 1
+    loop {
+        if i >= b.len() { fail copy_wrong("a string has no end") }
+        if b[i] == mark {
+            i += 1
+            if i >= b.len() || b[i] != mark { break }
+        } else if escapes && b[i] == '\\' {
+            unescape(b, mut i, mut out)
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    let s: str = std.bytes.to_str(out.view_of()) catch { _ => fail pgwire.ErrorInfo.error("22021", "COPY: a string isn't UTF-8") }
+    s.clone()
+}
+
+/// Takes the backslash at `i` and what belongs to it, as COPY's text format and strings with `E` have it.
+priv fn unescape(b: [u8], mut i: u64, mut out: std.bytes.Bytes) {
+    i += 1
+    if i >= b.len() {
+        out.push_byte('\\')
+        return
+    }
+    let c: u8 = b[i]
+    i += 1
+    if c >= '0' && c <= '7' {
+        let v: u64 = (c - '0').to_u64()
+        for _ in 0..2 {
+            if i >= b.len() || b[i] < '0' || b[i] > '7' { break }
+            v = v * 8 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        out.push_byte((v & 0xff).to_u8())
+        return
+    }
+    if c == 'x' && i < b.len() && hex_digit(b[i]) is .Some(first) {
+        let v: u8 = first
+        i += 1
+        if i < b.len() && hex_digit(b[i]) is .Some(next) {
+            v = v * 16u8 + next
+            i += 1
+        }
+        out.push_byte(v)
+        return
+    }
+    out.push_byte(match c { 'b' => 8u8, 'f' => 12u8, 'n' => '\n', 'r' => '\r', 't' => '\t', 'v' => 11u8, _ => c })
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10u8) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10u8) }
+    else { .None }
+}
+
+/// The word at `i` in capitals, or empty.
+priv fn word_at(p: [CopyPart], i: u64) -> str { if i < p.len() && p[i].is is .Word(w) { std.text.upper(w) } else { "" } }
+
+priv fn mark_at(p: [CopyPart], i: u64, c: u8) -> bool { i < p.len() && p[i].is is .Mark(m) && m == c }
+
+priv fn handle_pg_copy(rest: str) -> PgCompatAction {
+    read_copy(rest) catch { ei => .Forbidden { sqlstate: ei.code.clone(), message: ei.message.clone() } }
+}
+
+priv fn read_copy(text: str) -> PgCompatAction fails { pgwire.ErrorInfo } {
+    let p: Vec<CopyPart> = copy_parts(text)?
+    let i: u64 = 0
+    let query: str = ""
+    let table: str = ""
+    let columns: Vec<str> = []
+    if mark_at(p, 0, '(') {
+        let depth: u64 = 0
+        loop {
+            if i >= p.len() { fail copy_wrong("a parenthesis has no end") }
+            if mark_at(p, i, '(') { depth += 1 }
+            if mark_at(p, i, ')') { depth -= 1 }
+            if depth == 0 { break }
+            i += 1
+        }
+        query = text[p[0].to..p[i].from].trim().clone()
+        i += 1
+    } else {
+        // Up to three parts of a name.
+        loop {
+            if word_at(p, i).len() == 0 { fail copy_wrong("the name of a table is missing") }
+            i += 1
+            if !mark_at(p, i, '.') { break }
+            i += 1
+        }
+        table = text[p[0].from..p[i - 1].to].clone()
+        if mark_at(p, i, '(') {
+            loop {
+                i += 1
+                if word_at(p, i).len() == 0 { fail copy_wrong("the name of a column is missing") }
+                columns.push(text[p[i].from..p[i].to].clone())
+                i += 1
+                if mark_at(p, i, ')') { break }
+                if !mark_at(p, i, ',') { fail copy_wrong("columns need commas between them") }
+            }
+            i += 1
+        }
+    }
+    let way: str = word_at(p, i)
+    let there: str = word_at(p, i + 1)
+    if way != "TO" && way != "FROM" { fail copy_wrong("TO STDOUT or FROM STDIN is missing") }
+    if way == "TO" && there != "STDOUT" || way == "FROM" && there != "STDIN" {
+        fail pgwire.ErrorInfo.error("42501", "COPY to or from files and programs of the server isn't allowed: use TO STDOUT or FROM STDIN")
+    }
+    if way == "FROM" && table.len() == 0 { fail copy_wrong("FROM needs a table") }
+    let shape: PgCopyShape = copy_options(p, i + 2)?
+    if way == "FROM" { return .CopyIn { table: table, columns: columns, shape: shape } }
+    .CopyOut { query_sql: if query.len() > 0 { query } else { "SELECT ${if columns.len() > 0 { std.text.join(columns, ", ") } else { "*" }} FROM $table" }, shape: shape }
+}
+
+priv fn copy_options(p: [CopyPart], start: u64) -> PgCopyShape fails { pgwire.ErrorInfo } {
+    let i: u64 = start
+    let format: Option<PgCopyFormat> = .None
+    let delimiter: Option<str> = .None
+    let nulls: Option<str> = .None
+    let quote: Option<str> = .None
+    let escape: Option<str> = .None
+    let header: bool = false
+    if word_at(p, i) == "WITH" { i += 1 }
+    let listed: bool = mark_at(p, i, '(')
+    if listed { i += 1 }
+    while i < p.len() {
+        let name: str = word_at(p, i)
+        i += 1
+        if !listed && word_at(p, i) == "AS" { i += 1 }
+        // A string, or a word where words are values.
+        let value: Option<str> = if i < p.len() && p[i].is is .Text(s) { .Some(s.clone()) } else if listed && word_at(p, i).len() > 0 { .Some(word_at(p, i)) } else { .None }
+        let takes: bool = true
+        match name {
+            "FORMAT" if listed => {
+                format = .Some(match std.text.upper(value ?? "") {
+                    "TEXT" => .Text,
+                    "CSV" => .Csv,
+                    "BINARY" => .Binary,
+                    _ => fail pgwire.ErrorInfo.error("22023", "COPY: formats are text, csv and binary"),
+                })
+            }
+            "CSV" if !listed => { format = .Some(.Csv); takes = false }
+            "BINARY" if !listed => { format = .Some(.Binary); takes = false }
+            "DELIMITER" => { delimiter = .Some(value ?? fail copy_wrong("DELIMITER needs a string")) }
+            "NULL" => { nulls = .Some(value ?? fail copy_wrong("NULL needs a string")) }
+            "QUOTE" => { quote = .Some(value ?? fail copy_wrong("QUOTE needs a string")) }
+            "ESCAPE" => { escape = .Some(value ?? fail copy_wrong("ESCAPE needs a string")) }
+            "HEADER" => {
+                header = if !listed { true } else { match std.text.upper(value ?? "TRUE") {
+                    "TRUE" | "ON" | "1" => true,
+                    "FALSE" | "OFF" | "0" => false,
+                    _ => fail copy_lacks("this kind of HEADER"),
+                } }
+                takes = listed && value is .Some(_)
+            }
+            "ENCODING" => if !(std.text.upper(value ?? "") == "UTF8" || std.text.upper(value ?? "") == "UTF-8") { fail copy_lacks("an encoding other than UTF8") }
+            "ON_ERROR" if listed => if std.text.upper(value ?? "") != "STOP" { fail copy_lacks("ON_ERROR other than stop") }
+            "" => fail copy_wrong("the options are malformed"),
+            _ => fail copy_lacks(name),
+        }
+        if takes { i += 1 }
+        if listed {
+            if mark_at(p, i, ')') {
+                i += 1
+                break
+            }
+            if !mark_at(p, i, ',') { fail copy_wrong("options need commas between them") }
+            i += 1
+        }
+    }
+    if i < p.len() { fail if word_at(p, i) == "WHERE" { copy_lacks("WHERE") } else { copy_wrong("more follows after the options") } }
+    if listed && !mark_at(p, p.len() - 1, ')') { fail copy_wrong("a parenthesis has no end") }
+    let f: PgCopyFormat = format ?? .Text
+    if f == .Binary && (delimiter is .Some(_) || nulls is .Some(_) || header) { fail copy_wrong("DELIMITER, NULL and HEADER don't go with binary") }
+    if f != .Csv && (quote is .Some(_) || escape is .Some(_)) { fail copy_wrong("QUOTE and ESCAPE need CSV") }
+    let q: u8 = copy_byte("QUOTE", quote, '"')?
+    let out = PgCopyShape {
+        format: f,
+        delimiter: copy_byte("DELIMITER", delimiter, if f == .Csv { ',' } else { '\t' })?,
+        header: header,
+        null_str: nulls ?? if f == .Csv { "" } else { "\\N" },
+        quote: q,
+        escape: copy_byte("ESCAPE", escape, q)?,
+    }
+    let d: u8 = out.delimiter
+    if f == .Text && (is_sql_ident_char(d) && d != '_' && !(d >= 'A' && d <= 'Z') || d == '\\' || d == '.') { fail pgwire.ErrorInfo.error("22023", "COPY: that DELIMITER doesn't go with the text format") }
+    if f == .Csv && d == q { fail pgwire.ErrorInfo.error("22023", "COPY: DELIMITER and QUOTE must differ") }
+    if std.bytes.find_byte_opt(out.null_str, d) is .Some(_) || std.bytes.find_byte_opt(out.null_str, '\n') is .Some(_) || std.bytes.find_byte_opt(out.null_str, '\r') is .Some(_) { fail pgwire.ErrorInfo.error("22023", "COPY: NULL must not contain the delimiter or the end of a line") }
+    out
+}
+
+priv fn copy_byte(name: str, given: Option<str>, otherwise: u8) -> u8 fails { pgwire.ErrorInfo } {
+    let .Some(s) = given else { return otherwise }
+    if s.len() != 1 || s.byte(0) == '\n' || s.byte(0) == '\r' || s.byte(0) == 0u8 { fail pgwire.ErrorInfo.error("22023", "COPY: $name must be a single character of one byte") }
+    s.byte(0)
+}
+
+// ---- COPY TO STDOUT ----
+
+priv fn pg_begin_copy_out(shape: PgCopyShape, fields: [pgwire.FieldDesc], mut out: std.bytes.Bytes, mut lines: std.bytes.Bytes) {
+    let code: u8 = if shape.format == .Binary { 1u8 } else { 0u8 }
+    pgwire.encode_copy_out_response(code, [code.to_i16() for _ in fields], mut out)
+    if shape.format == .Binary { return pgwire.encode_copy_binary_header(mut lines) }
+    if !shape.header { return }
+    for i in 0..fields.len() {
+        if i > 0 { lines.push_byte(shape.delimiter) }
+        push_copy_text(std.bytes.of_str(fields[i].name), shape, mut lines)
+    }
+    lines.push_byte('\n')
+}
+
+/// A value that isn't NULL.
+priv fn push_copy_text(v: [u8], shape: PgCopyShape, mut out: std.bytes.Bytes) {
+    if shape.format != .Csv { return pgwire.encode_copy_text_field(v, shape.delimiter, mut out) }
+    let plain: bool = v != std.bytes.of_str(shape.null_str) && v != std.bytes.of_str("\\.")
+    if plain { for b in v { if b == shape.delimiter || b == shape.quote || b == '\n' || b == '\r' {
+        plain = false
+        break
+    } } }
+    if plain { return out.push_bytes(v) }
+    out.push_byte(shape.quote)
+    for b in v {
+        if b == shape.quote || b == shape.escape { out.push_byte(shape.escape) }
+        out.push_byte(b)
+    }
+    out.push_byte(shape.quote)
+}
+
+// ---- COPY FROM STDIN ----
+
+/// The rows that a client sends, on their way into INSERTs.
+struct PgCopyIn {
+    table: str
+    columns: Vec<str>
+    oids: Vec<u32>
+    shape: PgCopyShape
+    /// Whether the transaction is only for this.
+    own_tx: bool
+    /// What came and isn't taken yet, how much of it was looked at, and whether that ends in quotes.
+    carry: std.bytes.Bytes = std.bytes.Bytes.new()
+    seen: u64 = 0
+    quoted: bool = false
+    /// Whether the first line, which has names, or the header of the binary format was read.
+    begun: bool = false
+    /// Whether lines end in CR and LF, once one has.
+    crlf: Option<bool> = .None
+    ended: bool = false
+    values: std.bytes.Bytes = std.bytes.Bytes.new()
+    rows: u64 = 0
+    total: u64 = 0
+}
+
+fn PgCopyIn.full(ci: PgCopyIn) -> bool { ci.rows >= PG_COPY_ROWS || ci.values.len() >= PG_COPY_BYTES }
+
+/// Takes rows until there are enough for an INSERT or none is whole. `last` says that no more will come.
+fn PgCopyIn.take(mut ci: PgCopyIn, last: bool) fails { pgwire.ErrorInfo } {
+    if ci.shape.format == .Binary {
+        return match pg_copy_in_drain_binary(ci.oids, mut ci.begun, mut ci.ended, mut ci.carry, mut ci.values, mut ci.rows, last) { .Ok(_) => {}, .Err(ei) => fail ei }
+    }
+    // What was taken goes at the end, since the rest moves then.
+    let from: u64 = 0
+    defer ci.carry.consume(from)
+    while !ci.full() {
+        if ci.ended {
+            from = ci.carry.len()
+            return
+        }
+        let end: Option<u64> = ci.line_end(from)
+        let left: u64 = ci.carry.len() - from
+        if end is .None && (!last || left == 0) {
+            if left > PG_COPY_LONGEST { fail pgwire.ErrorInfo.error("54000", "COPY: a row is longer than ${PG_COPY_LONGEST / 1_048_576} MiB") }
+            return
+        }
+        if end is .None && ci.quoted { fail copy_bad("a quoted value has no end") }
+        let to: u64 = end ?? left
+        ci.line(from, to)?
+        from += std.num.min(to + 1, left)
+        ci.seen = 0
+    }
+}
+
+priv fn copy_bad(what: str) -> pgwire.ErrorInfo { pgwire.ErrorInfo.error("22P04", "COPY: $what") }
+
+/// Where the line that begins at `from` ends, counted from there. Looks at each byte once, in however many parts it comes.
+priv fn PgCopyIn.line_end(mut ci: PgCopyIn, from: u64) -> Option<u64> {
+    let b: [u8] = ci.carry.view_of()[from..]
+    let csv: bool = ci.shape.format == .Csv
+    let i: u64 = ci.seen
+    while i < b.len() {
+        let c: u8 = b[i]
+        if !csv {
+            if c == '\n' { return .Some(i) }
+            // What follows a backslash is data, even the end of a line.
+            if c == '\\' {
+                if i + 1 >= b.len() { break }
+                i += 1
+            }
+        } else if ci.quoted && c == ci.shape.escape {
+            if i + 1 >= b.len() { break }
+            if b[i + 1] == ci.shape.quote || b[i + 1] == ci.shape.escape { i += 1 } else if c == ci.shape.quote { ci.quoted = false }
+        } else if c == ci.shape.quote {
+            ci.quoted = !ci.quoted
+        } else if c == '\n' && !ci.quoted { return .Some(i) }
+        i += 1
+    }
+    ci.seen = i
+    .None
+}
+
+priv fn PgCopyIn.line(mut ci: PgCopyIn, start: u64, end: u64) fails { pgwire.ErrorInfo } {
+    let b: [u8] = ci.carry.view_of()[start..]
+    let ends: bool = end < b.len()
+    let cr: bool = end > 0 && b[end - 1] == '\r'
+    if ends {
+        if ci.crlf is .Some(x) && x != cr { fail copy_bad("lines end in different ways") }
+        ci.crlf = .Some(cr)
+    }
+    let to: u64 = if cr && ci.crlf == .Some(true) { end - 1 } else { end }
+    let csv: bool = ci.shape.format == .Csv
+    if !csv && to == 2 && b[0] == '\\' && b[1] == '.' {
+        ci.ended = true
+        return
+    }
+    if !ci.begun {
+        ci.begun = true
+        if ci.shape.header { return }
+    }
+    if ci.rows > 0 { ci.values.push_byte(COPY_ROW) }
+    let n: u64 = 0
+    let i: u64 = 0
+    let v: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        v.clear()
+        let from: u64 = i
+        let plain: bool = true
+        while i < to && b[i] != ci.shape.delimiter {
+            let c: u8 = b[i]
+            if c == '\r' || c == '\n' { fail copy_bad("an end of a line is within a value, where it must be ${if csv { "quoted" } else { "escaped" }}") }
+            if !csv && c == '\\' {
+                unescape(b[0..to], mut i, mut v)
+                continue
+            }
+            i += 1
+            if csv && c == ci.shape.quote {
+                plain = false
+                while i < to {
+                    if b[i] == ci.shape.escape && i + 1 < to && (b[i + 1] == ci.shape.quote || b[i + 1] == ci.shape.escape) { i += 1 } else if b[i] == ci.shape.quote { break }
+                    v.push_byte(b[i])
+                    i += 1
+                }
+                i += 1
+                continue
+            }
+            v.push_byte(c)
+        }
+        if n >= ci.oids.len() { fail copy_bad("a row has more than ${ci.oids.len()} values") }
+        if n > 0 { ci.values.push_byte(COPY_CELL) }
+        if plain && b[from..std.num.min(i, to)] == std.bytes.of_str(ci.shape.null_str) { ci.values.push_byte(COPY_NULL) } else { push_copied(v.view_of(), ci.oids[n], mut ci.values)? }
+        n += 1
+        if i >= to { break }
+        i += 1
+        // After the last delimiter there is one more value, which is empty.
+        if i == to {
+            v.clear()
+            if n >= ci.oids.len() { fail copy_bad("a row has more than ${ci.oids.len()} values") }
+            ci.values.push_byte(COPY_CELL)
+            if ci.shape.null_str.len() == 0 { ci.values.push_byte(COPY_NULL) }
+            n += 1
+            break
+        }
+    }
+    if n != ci.oids.len() { fail copy_bad("a row has $n values instead of ${ci.oids.len()}") }
+    ci.rows += 1
+}
+
+priv fn push_copied(v: [u8], oid: u32, mut out: std.bytes.Bytes) fails { pgwire.ErrorInfo } {
+    if (try std.bytes.to_str(v)) is .Err(_) { fail pgwire.ErrorInfo.error("22021", "COPY: a value isn't UTF-8") }
+    if oid == pgwire.OID_BYTEA {
+        // PostgreSQL's notation isn't the engine's.
+        let raw: engine.Value = pg_decode_param(.Some(v.to_vec()), oid, pgwire.FORMAT_TEXT) catch { we => fail we.to_error_info() }
+        let .Blob(x) = raw else { return }
+        let t: std.bytes.Bytes = std.bytes.Bytes.new()
+        pg_copied_text(x, oid, mut t) catch { we => fail we.to_error_info() }
+        copy_cell(t.view_of(), mut out)
+        return
+    }
+    if holds_byte(v, 0u8) { fail pgwire.ErrorInfo.error("22021", "COPY: a value has a zero byte") }
+    copy_cell(v, mut out)
+}
+
+priv fn holds_byte(v: [u8], b: u8) -> bool {
+    for x in v { if x == b { return true } }
+    false
+}
+
+/// What is between rows and between values, what stands for NULL, and what comes before the digit of one of these four that is data.
+priv const COPY_ROW: u8 = 1
+priv const COPY_CELL: u8 = 2
+priv const COPY_NULL: u8 = 3
+priv const COPY_ESCAPE: u8 = 4
+
+/// Adds a value to a text of rows that is within quotes.
+priv fn copy_cell(v: [u8], mut out: std.bytes.Bytes) {
+    for c in v {
+        if c >= COPY_ROW && c <= COPY_ESCAPE {
+            out.push_byte(COPY_ESCAPE)
+            out.push_byte('0' + c)
+            continue
+        }
+        if c == '\'' { out.push_byte(c) }
+        out.push_byte(c)
+    }
+}
+
+/// The INSERT for the rows so far, which are then gone from here. They are one text, which the engine takes apart and turns into what the
+/// columns hold a column at a time, many times faster than it reads a VALUES of as many rows.
+fn PgCopyIn.insert(mut ci: PgCopyIn) -> str {
+    let odd: bool = holds_byte(ci.values.view_of(), COPY_ESCAPE)
+    let cells: Vec<str> = []
+    for i in 1..=ci.oids.len() {
+        let cell: str = "nullif(v[$i], chr($COPY_NULL))"
+        // The escape itself comes last, as what it makes could look like another's.
+        if odd { for c in COPY_ROW..=COPY_ESCAPE { cell = "replace($cell, chr($COPY_ESCAPE) || '$c', chr($c))" } }
+        cells.push(cell)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("INSERT INTO ${ci.table}${if ci.columns.len() > 0 { " (${std.text.join(ci.columns, ", ")})" } else { "" }} SELECT ${std.text.join(cells, ", ")} FROM (SELECT string_split(r, chr($COPY_CELL)) AS v FROM (SELECT unnest(string_split('")
+    out.push_bytes(ci.values.view_of())
+    out.push_str("', chr($COPY_ROW))) AS r))")
+    ci.values.clear()
+    ci.total += ci.rows
+    ci.rows = 0
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Drains complete tuples from a PostgreSQL `COPY ... FROM STDIN (FORMAT BINARY)` stream in `carry`
+/// into `pending_values`. Validates the 19-byte `PGCOPY\n\xff\r\n\0` header, per-row `i16` field
+/// count, `i32` field lengths, and `-1i16` EOF trailer.
+priv fn pg_copy_in_drain_binary(
+    col_oids: [u32],
+    mut header_parsed: bool,
+    mut binary_eof_seen: bool,
+    mut carry: std.bytes.Bytes,
+    mut pending_values: std.bytes.Bytes,
+    mut pending_rows: u64,
+    final_eof: bool,
+) -> Result<(), pgwire.ErrorInfo> {
+    if !header_parsed {
+        let raw: [u8] = carry.view_of()
+        if raw.len() < 19 {
+            if final_eof {
+                return .Err(pgwire.ErrorInfo.error("22P04", "truncated PGCOPY binary header"))
+            }
+            return .Ok(())
+        }
+        let ext_len_i: i32 = read_be32(raw, 15).to_i32()
+        if ext_len_i < 0 {
+            return .Err(pgwire.ErrorInfo.error("22P04", "negative header extension length in COPY binary header"))
+        }
+        let need: u64 = 19 + ext_len_i.to_u64()
+        if raw.len() < need {
+            if final_eof {
+                return .Err(pgwire.ErrorInfo.error("22P04", "truncated COPY binary header extension"))
+            }
+            return .Ok(())
+        }
+        let start_off: u64 = pgwire.parse_copy_binary_header(raw[0..need]) catch { we => return .Err(pgwire.ErrorInfo.error("22P04", we.to_error_info().message)) }
+        carry.consume(start_off)
+        header_parsed = true
+    }
+
+    let from: u64 = 0
+    defer carry.consume(from)
+    while !binary_eof_seen && !(pending_rows >= PG_COPY_ROWS || pending_values.len() >= PG_COPY_BYTES) {
+        let raw: [u8] = carry.view_of()[from..]
+        if raw.len() == 0 {
+            if final_eof {
+                // PostgreSQL accepts CopyDone cleanly at a tuple boundary even without an explicit -1i16 trailer (used by pgx/v5 CopyFrom).
+                binary_eof_seen = true
+            }
+            break
+        }
+        if raw.len() < 2 {
+            if final_eof {
+                return .Err(pgwire.ErrorInfo.error("22P04", "unexpected EOF in COPY binary data (truncated tuple header)"))
+            }
+            break
+        }
+        let nfields: i16 = read_be16(raw, 0).to_i16()
+        if nfields == -1i16 {
+            from += 2
+            binary_eof_seen = true
+            break
+        }
+        if nfields < 0i16 || nfields.to_u64() != col_oids.len() {
+            return .Err(pgwire.ErrorInfo.error("22P04", "COPY binary row field count $nfields does not match table column count ${col_oids.len()}"))
+        }
+        // Scan ahead to check if the entire tuple is buffered in `carry`.
+        let at: u64 = 2
+        let complete: bool = true
+        let nf: u64 = nfields.to_u64()
+        for _ in 0..nf {
+            if at + 4 > raw.len() {
+                complete = false
+                break
+            }
+            let flen: i32 = read_be32(raw, at).to_i32()
+            at += 4
+            if flen == -1i32 { continue }
+            if flen < -1i32 {
+                return .Err(pgwire.ErrorInfo.error("22P04", "invalid negative field length $flen in COPY binary tuple"))
+            }
+            if at + flen.to_u64() > raw.len() {
+                complete = false
+                break
+            }
+            at += flen.to_u64()
+        }
+        if !complete {
+            if final_eof {
+                return .Err(pgwire.ErrorInfo.error("22P04", "unexpected EOF in COPY binary tuple"))
+            }
+            break
+        }
+        if pending_rows > 0 { pending_values.push_byte(COPY_ROW) }
+        let pos: u64 = 2
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        for fi in 0..nf {
+            if fi > 0 { pending_values.push_byte(COPY_CELL) }
+            let flen: i32 = read_be32(raw, pos).to_i32()
+            pos += 4
+            if flen == -1i32 {
+                pending_values.push_byte(COPY_NULL)
+                continue
+            }
+            let n: u64 = flen.to_u64()
+            text.clear()
+            pg_copied_text(raw[pos..pos + n], col_oids[fi], mut text) catch { we => return .Err(we.to_error_info()) }
+            copy_cell(text.view_of(), mut pending_values)
+            pos += n
+        }
+        pending_rows += 1
+        from += pos
+    }
+
+    if final_eof && binary_eof_seen {
+        if carry.len() > from {
+            return .Err(pgwire.ErrorInfo.error("22P04", "trailing data after COPY binary EOF trailer"))
+        }
+    }
+    .Ok(())
+}

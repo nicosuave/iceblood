@@ -1,0 +1,719 @@
+/// PostgreSQL wire protocol v3.0 & v3.2 message framing, decoding, and encoding.
+///
+/// Security invariants:
+/// - All signed wire lengths (`i32`) and counts (`i16`/`u16`) are validated BEFORE
+///   casting to `u64` or allocating buffers.
+/// - Every frame is sliced to its exact declared body before parsing fields so a
+///   malformed message cannot bleed into subsequent pipelined frames.
+/// - All cursor checks use subtraction (`end - at < n`) so addition cannot trap.
+namespace pgwire
+
+pub const PROTOCOL_MAJOR: u16 = 3u16
+pub const PROTOCOL_MINOR_3_0: u16 = 0u16
+pub const PROTOCOL_MINOR_3_2: u16 = 2u16
+pub const PROTOCOL_3_0: u32 = 196608u32
+pub const PROTOCOL_3_2: u32 = 196610u32
+
+pub const CANCEL_REQUEST_CODE: u32 = 80877102u32
+pub const SSL_REQUEST_CODE: u32 = 80877103u32
+pub const GSS_ENC_REQUEST_CODE: u32 = 80877104u32
+
+pub const MAX_STARTUP_LEN: u64 = 10_000u64
+pub const MAX_SMALL_LEN: u64 = 10_000u64
+pub const DEFAULT_MAX_LARGE_LEN: u64 = 64u64 * 1024u64 * 1024u64
+pub const MIN_CANCEL_SECRET_LEN: u64 = 4u64
+pub const MAX_CANCEL_SECRET_LEN: u64 = 256u64
+
+/// Negotiated protocol minor version (3.0 or 3.2).
+@derive(Copy, Eq)
+pub enum ProtocolVersion {
+    V3_0
+    V3_2
+}
+
+pub fn ProtocolVersion.as_u32(v: ProtocolVersion) -> u32 {
+    match v {
+        .V3_0 => PROTOCOL_3_0
+        .V3_2 => PROTOCOL_3_2
+    }
+}
+
+/// Decoding phase controlling untagged startup frames vs tagged v3 frames.
+@derive(Copy, Eq)
+pub enum DecodePhase {
+    /// Fresh plaintext TCP socket: accepts 0x16 (Direct TLS), SSLRequest, GSSENCRequest,
+    /// CancelRequest, or StartupMessage.
+    PreStartup
+    /// Already inside TLS (or after TLS refused/completed): accepts CancelRequest or StartupMessage only.
+    PostTlsStartup
+    /// After StartupMessage has been received: standard `[tag: u8][len: i32][body]` messages.
+    Normal
+}
+
+/// Target object kind for `Describe` ('D') and `Close` ('C').
+@derive(Copy, Eq)
+pub enum TargetKind {
+    Statement
+    Portal
+}
+
+/// Transaction status byte in `ReadyForQuery` ('Z').
+@derive(Copy, Eq)
+pub enum TxStatus {
+    Idle
+    InTransaction
+    Failed
+}
+
+pub fn TxStatus.wire_byte(s: TxStatus) -> u8 {
+    match s {
+        .Idle => 'I'
+        .InTransaction => 'T'
+        .Failed => 'E'
+    }
+}
+
+/// A decoded startup parameter pair.
+pub struct StartupParam {
+    pub key: str
+    pub value: str
+}
+
+/// Decoded frontend (client -> server) message.
+pub enum FrontendMsg {
+    SslRequest
+    GssEncRequest
+    CancelRequest { pid: i32, secret: Vec<u8> }
+    Startup { major: u16, minor: u16, params: Vec<StartupParam> }
+    /// Tag 'p' — context-dependent (Cleartext password, MD5, SASLInitialResponse, SASLResponse).
+    PasswordRaw { payload: Vec<u8> }
+    Query { sql: str }
+    Parse { name: str, sql: str, param_oids: Vec<u32> }
+    Bind {
+        portal: str
+        statement: str
+        param_formats: Vec<i16>
+        params: Vec<Option<Vec<u8>>>
+        result_formats: Vec<i16>
+    }
+    Describe { target: TargetKind, name: str }
+    Execute { portal: str, max_rows: i32 }
+    Close { target: TargetKind, name: str }
+    Flush
+    Sync
+    Terminate
+    CopyData { data: Vec<u8> }
+    CopyDone
+    CopyFail { message: str }
+}
+
+/// Result of attempting to decode one frame from `src[at..]`.
+pub enum DecodeOutcome {
+    /// Not enough bytes yet; wait for more socket data.
+    NeedMore
+    /// Byte 0 in `PreStartup` is 0x16 (TLS ClientHello for PG 17 `sslnegotiation=direct`).
+    /// No bytes are consumed so the caller can hand the buffered bytes to `pkg/tls`.
+    DirectTls
+    /// A complete frame was decoded; `consumed` bytes should be advanced from `at`.
+    Frame { msg: FrontendMsg, consumed: u64 }
+}
+
+/// Decoded `SASLInitialResponse` payload from a `'p'` message.
+pub struct SaslInitial {
+    pub mechanism: str
+    pub data: Option<Vec<u8>>
+}
+
+// ---------------------------------------------------------------------------
+// Internal bounded frame reader
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct FrameReader {
+    at: u64
+    end: u64
+}
+
+priv fn reader_rem(r: FrameReader) -> u64 {
+    r.end - r.at
+}
+
+priv fn read_u8(src: [u8], mut r: FrameReader) -> u8 fails { WireError } {
+    if r.end - r.at < 1 {
+        fail WireError.Protocol { fatal: true, what: "truncated message body" }
+    }
+    let v: u8 = src[r.at]
+    r.at = r.at + 1
+    v
+}
+
+priv fn read_u16_be(src: [u8], mut r: FrameReader) -> u16 fails { WireError } {
+    if r.end - r.at < 2 {
+        fail WireError.Protocol { fatal: true, what: "truncated u16 in message body" }
+    }
+    let v: u16 = std.bytes.load_u16_be(src, r.at)
+    r.at = r.at + 2
+    v
+}
+
+priv fn read_i16_be(src: [u8], mut r: FrameReader) -> i16 fails { WireError } {
+    read_u16_be(src, mut r)?.to_i16()
+}
+
+priv fn read_u32_be(src: [u8], mut r: FrameReader) -> u32 fails { WireError } {
+    if r.end - r.at < 4 {
+        fail WireError.Protocol { fatal: true, what: "truncated u32 in message body" }
+    }
+    let v: u32 = std.bytes.load_u32_be(src, r.at)
+    r.at = r.at + 4
+    v
+}
+
+priv fn read_i32_be(src: [u8], mut r: FrameReader) -> i32 fails { WireError } {
+    read_u32_be(src, mut r)?.to_i32()
+}
+
+priv fn read_cstring(src: [u8], mut r: FrameReader) -> str fails { WireError } {
+    let nul: u64 = std.bytes.find_byte(src, r.at, r.end, 0u8)
+    if nul >= r.end {
+        fail WireError.Protocol { fatal: true, what: "unterminated string in message body" }
+    }
+    let s: str = try {
+        std.text.from_utf8_slice(src[r.at..nul])?
+    } catch {
+        std.Malformed { .. } => fail WireError.InvalidEncoding { what: "invalid UTF-8 sequence in protocol string" }
+    }
+    r.at = nul + 1
+    s
+}
+
+priv fn read_bytes_vec(src: [u8], mut r: FrameReader, n: u64) -> Vec<u8> fails { WireError } {
+    if r.end - r.at < n {
+        fail WireError.Protocol { fatal: true, what: "truncated byte slice in message body" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(src[r.at + i])
+        i = i + 1
+    }
+    r.at = r.at + n
+    out
+}
+
+priv fn ensure_count(r: FrameReader, count: u64, min_elem_bytes: u64) fails { WireError } {
+    let rem: u64 = r.end - r.at
+    if min_elem_bytes > 0 && count > rem / min_elem_bytes {
+        fail WireError.Protocol { fatal: true, what: "element count exceeds remaining message bytes" }
+    }
+}
+
+priv fn ensure_eof(r: FrameReader) fails { WireError } {
+    if r.at != r.end {
+        fail WireError.Protocol { fatal: true, what: "unexpected trailing bytes in message body" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frontend decoder
+// ---------------------------------------------------------------------------
+
+/// Decodes one PostgreSQL frontend message from `src[from..]` using `max_large_len`
+/// as the upper bound for `Query`, `Parse`, `Bind`, and `CopyData`.
+pub fn decode_frontend(
+    src: [u8],
+    from: u64,
+    phase: DecodePhase,
+    max_large_len: u64,
+) -> DecodeOutcome fails { WireError } {
+    if from >= src.len {
+        return .NeedMore
+    }
+    let avail: u64 = src.len - from
+    match phase {
+        .PreStartup => decode_startup_phase(src, from, avail, true)?
+        .PostTlsStartup => decode_startup_phase(src, from, avail, false)?
+        .Normal => decode_normal_frame(src, from, avail, max_large_len)?
+    }
+}
+
+priv fn decode_startup_phase(
+    src: [u8],
+    from: u64,
+    avail: u64,
+    allow_tls_probe: bool,
+) -> DecodeOutcome fails { WireError } {
+    // Byte 0 == 0x16 is unambiguously a TLS ClientHello (valid PG startup lengths <= 10000 start with 0x00).
+    if allow_tls_probe && src[from] == 0x16u8 {
+        return .DirectTls
+    }
+    if avail < 4 {
+        return .NeedMore
+    }
+    let raw_len: i32 = std.bytes.load_i32_be(src, from)
+    if raw_len < 8 {
+        fail WireError.Protocol { fatal: true, what: "invalid startup packet length: $raw_len" }
+    }
+    let pkt_len: u64 = raw_len.to_u64()
+    if pkt_len > MAX_STARTUP_LEN {
+        fail WireError.Protocol { fatal: true, what: "startup packet too large: $pkt_len bytes" }
+    }
+    if avail < pkt_len {
+        return .NeedMore
+    }
+    let code: u32 = std.bytes.load_u32_be(src, from + 4)
+    if code == SSL_REQUEST_CODE {
+        if !allow_tls_probe {
+            fail WireError.Protocol { fatal: true, what: "SSLRequest not allowed after TLS negotiation" }
+        }
+        if pkt_len != 8 {
+            fail WireError.Protocol { fatal: true, what: "invalid SSLRequest length: $pkt_len" }
+        }
+        return .Frame { msg: .SslRequest, consumed: 8 }
+    }
+    if code == GSS_ENC_REQUEST_CODE {
+        if !allow_tls_probe {
+            fail WireError.Protocol { fatal: true, what: "GSSENCRequest not allowed after TLS negotiation" }
+        }
+        if pkt_len != 8 {
+            fail WireError.Protocol { fatal: true, what: "invalid GSSENCRequest length: $pkt_len" }
+        }
+        return .Frame { msg: .GssEncRequest, consumed: 8 }
+    }
+    if code == CANCEL_REQUEST_CODE {
+        if pkt_len < 12 + MIN_CANCEL_SECRET_LEN || pkt_len > 12 + MAX_CANCEL_SECRET_LEN {
+            fail WireError.Protocol { fatal: true, what: "invalid CancelRequest length: $pkt_len" }
+        }
+        let pid: i32 = std.bytes.load_i32_be(src, from + 8)
+        let r: FrameReader = FrameReader { at: from + 12, end: from + pkt_len }
+        let secret: Vec<u8> = read_bytes_vec(src, mut r, pkt_len - 12)?
+        return .Frame { msg: .CancelRequest { pid, secret }, consumed: pkt_len }
+    }
+    // Standard StartupMessage: [len: i32][major: u16][minor: u16][(k\0 v\0)*][\0]
+    let major: u16 = std.bytes.load_u16_be(src, from + 4)
+    let minor: u16 = std.bytes.load_u16_be(src, from + 6)
+    if major != PROTOCOL_MAJOR {
+        fail WireError.Protocol { fatal: true, what: "unsupported frontend protocol $major.$minor" }
+    }
+    let r: FrameReader = FrameReader { at: from + 8, end: from + pkt_len }
+    let params: Vec<StartupParam> = []
+    let saw_end: bool = false
+    while reader_rem(r) > 0 {
+        if src[r.at] == 0u8 {
+            r.at = r.at + 1
+            saw_end = true
+            break
+        }
+        let key: str = read_cstring(src, mut r)?
+        let value: str = read_cstring(src, mut r)?
+        params.push(StartupParam { key, value })
+    }
+    if !saw_end {
+        fail WireError.Protocol { fatal: true, what: "unterminated StartupMessage parameter list" }
+    }
+    ensure_eof(r)?
+    .Frame { msg: .Startup { major, minor, params }, consumed: pkt_len }
+}
+
+priv fn max_len_for_tag(tag: u8, max_large_len: u64) -> u64 {
+    match tag {
+        'Q' | 'P' | 'B' | 'd' => max_large_len
+        _ => MAX_SMALL_LEN
+    }
+}
+
+priv fn decode_normal_frame(
+    src: [u8],
+    from: u64,
+    avail: u64,
+    max_large_len: u64,
+) -> DecodeOutcome fails { WireError } {
+    if avail < 5 {
+        return .NeedMore
+    }
+    let tag: u8 = src[from]
+    let raw_len: i32 = std.bytes.load_i32_be(src, from + 1)
+    if raw_len < 4 {
+        fail WireError.Protocol { fatal: true, what: "invalid message length: $raw_len" }
+    }
+    let msg_len: u64 = raw_len.to_u64()
+    let cap: u64 = max_len_for_tag(tag, max_large_len)
+    if msg_len > cap {
+        fail WireError.Protocol { fatal: true, what: "message length $msg_len exceeds limit $cap" }
+    }
+    let frame_len: u64 = 1 + msg_len
+    if avail < frame_len {
+        return .NeedMore
+    }
+    let r: FrameReader = FrameReader { at: from + 5, end: from + frame_len }
+    let msg: FrontendMsg = decode_body(tag, src, mut r)?
+    .Frame { msg, consumed: frame_len }
+}
+
+priv fn decode_target_kind(b: u8) -> TargetKind fails { WireError } {
+    match b {
+        'S' => .Statement
+        'P' => .Portal
+        _ => fail WireError.Protocol { fatal: true, what: "invalid Describe/Close target type: $b" }
+    }
+}
+
+priv fn decode_body(tag: u8, src: [u8], mut r: FrameReader) -> FrontendMsg fails { WireError } {
+    match tag {
+        'p' => {
+            let n: u64 = reader_rem(r)
+            let payload: Vec<u8> = read_bytes_vec(src, mut r, n)?
+            .PasswordRaw { payload }
+        }
+        'Q' => {
+            let sql: str = read_cstring(src, mut r)?
+            ensure_eof(r)?
+            .Query { sql }
+        }
+        'P' => decode_parse(src, mut r)?
+        'B' => decode_bind(src, mut r)?
+        'D' => {
+            let tb: u8 = read_u8(src, mut r)?
+            let target: TargetKind = decode_target_kind(tb)?
+            let name: str = read_cstring(src, mut r)?
+            ensure_eof(r)?
+            .Describe { target, name }
+        }
+        'E' => {
+            let portal: str = read_cstring(src, mut r)?
+            let max_rows: i32 = read_i32_be(src, mut r)?
+            ensure_eof(r)?
+            .Execute { portal, max_rows }
+        }
+        'C' => {
+            let tb: u8 = read_u8(src, mut r)?
+            let target: TargetKind = decode_target_kind(tb)?
+            let name: str = read_cstring(src, mut r)?
+            ensure_eof(r)?
+            .Close { target, name }
+        }
+        'H' => {
+            ensure_eof(r)?
+            .Flush
+        }
+        'S' => {
+            ensure_eof(r)?
+            .Sync
+        }
+        'X' => {
+            ensure_eof(r)?
+            .Terminate
+        }
+        'd' => {
+            let n: u64 = reader_rem(r)
+            let data: Vec<u8> = read_bytes_vec(src, mut r, n)?
+            .CopyData { data }
+        }
+        'c' => {
+            ensure_eof(r)?
+            .CopyDone
+        }
+        'f' => {
+            let message: str = read_cstring(src, mut r)?
+            ensure_eof(r)?
+            .CopyFail { message }
+        }
+        _ => fail WireError.Protocol { fatal: true, what: "unknown frontend message type: $tag" }
+    }
+}
+
+priv fn decode_parse(src: [u8], mut r: FrameReader) -> FrontendMsg fails { WireError } {
+    let name: str = read_cstring(src, mut r)?
+    let sql: str = read_cstring(src, mut r)?
+    let count: u64 = read_u16_be(src, mut r)?.to_u64()
+    ensure_count(r, count, 4)?
+    let param_oids: Vec<u32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        param_oids.push(read_u32_be(src, mut r)?)
+        i = i + 1
+    }
+    ensure_eof(r)?
+    .Parse { name, sql, param_oids }
+}
+
+priv fn decode_bind(src: [u8], mut r: FrameReader) -> FrontendMsg fails { WireError } {
+    let portal: str = read_cstring(src, mut r)?
+    let statement: str = read_cstring(src, mut r)?
+
+    let pfmt_count: u64 = read_u16_be(src, mut r)?.to_u64()
+    ensure_count(r, pfmt_count, 2)?
+    let param_formats: Vec<i16> = Vec.with_capacity(pfmt_count)
+    let i: u64 = 0
+    while i < pfmt_count {
+        param_formats.push(read_i16_be(src, mut r)?)
+        i = i + 1
+    }
+
+    let param_count: u64 = read_u16_be(src, mut r)?.to_u64()
+    ensure_count(r, param_count, 4)?
+    let params: Vec<Option<Vec<u8>>> = Vec.with_capacity(param_count)
+    i = 0
+    while i < param_count {
+        let raw_len: i32 = read_i32_be(src, mut r)?
+        if raw_len == -1 {
+            params.push(.None)
+        } else if raw_len < -1 {
+            fail WireError.Protocol { fatal: true, what: "negative Bind parameter length: $raw_len" }
+        } else {
+            let n: u64 = raw_len.to_u64()
+            let val: Vec<u8> = read_bytes_vec(src, mut r, n)?
+            params.push(.Some(val))
+        }
+        i = i + 1
+    }
+
+    let rfmt_count: u64 = read_u16_be(src, mut r)?.to_u64()
+    ensure_count(r, rfmt_count, 2)?
+    let result_formats: Vec<i16> = Vec.with_capacity(rfmt_count)
+    i = 0
+    while i < rfmt_count {
+        result_formats.push(read_i16_be(src, mut r)?)
+        i = i + 1
+    }
+
+    ensure_eof(r)?
+    .Bind { portal, statement, param_formats, params, result_formats }
+}
+
+// ---------------------------------------------------------------------------
+// Context-dependent 'p' payload decoders
+// ---------------------------------------------------------------------------
+
+/// Parses a `PasswordMessage` ('p') payload as a NUL-terminated cleartext/MD5 password.
+pub fn parse_cleartext_password(payload: [u8]) -> str fails { WireError } {
+    let r: FrameReader = FrameReader { at: 0, end: payload.len }
+    let pw: str = read_cstring(payload, mut r)?
+    ensure_eof(r)?
+    pw
+}
+
+/// Parses a `SASLInitialResponse` ('p') payload.
+pub fn parse_sasl_initial_response(payload: [u8]) -> SaslInitial fails { WireError } {
+    let r: FrameReader = FrameReader { at: 0, end: payload.len }
+    let mechanism: str = read_cstring(payload, mut r)?
+    let raw_len: i32 = read_i32_be(payload, mut r)?
+    if raw_len == -1 {
+        ensure_eof(r)?
+        return SaslInitial { mechanism, data: .None }
+    }
+    if raw_len < -1 {
+        fail WireError.Protocol { fatal: true, what: "negative SASLInitialResponse length: $raw_len" }
+    }
+    let n: u64 = raw_len.to_u64()
+    let data: Vec<u8> = read_bytes_vec(payload, mut r, n)?
+    ensure_eof(r)?
+    SaslInitial { mechanism, data: .Some(data) }
+}
+
+// ---------------------------------------------------------------------------
+// Backend encoders (all append directly into `out: std.bytes.Bytes`)
+// ---------------------------------------------------------------------------
+
+/// Single-byte unframed response to `SSLRequest` ('S' accept, 'N' refuse).
+pub fn encode_ssl_response(accept: bool, mut out: std.bytes.Bytes) {
+    out.push_byte(if accept { 'S' } else { 'N' })
+}
+
+/// Single-byte unframed response to `GSSENCRequest` ('G' accept, 'N' refuse).
+pub fn encode_gss_response(accept: bool, mut out: std.bytes.Bytes) {
+    out.push_byte(if accept { 'G' } else { 'N' })
+}
+
+pub fn encode_auth_ok(mut out: std.bytes.Bytes) {
+    out.push_byte('R')
+    out.push_u32_be(8u32)
+    out.push_u32_be(0u32)
+}
+
+pub fn encode_auth_cleartext(mut out: std.bytes.Bytes) {
+    out.push_byte('R')
+    out.push_u32_be(8u32)
+    out.push_u32_be(3u32)
+}
+
+pub fn encode_auth_md5(salt: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('R')
+    out.push_u32_be(12u32)
+    out.push_u32_be(5u32)
+    out.push_bytes(salt[0..4])
+}
+
+pub fn encode_auth_sasl(mechanisms: [str], mut out: std.bytes.Bytes) {
+    out.push_byte('R')
+    let len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_u32_be(10u32)
+    for m in mechanisms {
+        out.push_str(m)
+        out.push_byte(0u8)
+    }
+    out.push_byte(0u8)
+    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
+}
+
+pub fn encode_auth_sasl_continue(data: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('R')
+    out.push_u32_be((8 + data.len).to_u32())
+    out.push_u32_be(11u32)
+    out.push_bytes(data)
+}
+
+pub fn encode_auth_sasl_final(data: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('R')
+    out.push_u32_be((8 + data.len).to_u32())
+    out.push_u32_be(12u32)
+    out.push_bytes(data)
+}
+
+pub fn encode_parameter_status(name: str, value: str, mut out: std.bytes.Bytes) {
+    out.push_byte('S')
+    let len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_str(name)
+    out.push_byte(0u8)
+    out.push_str(value)
+    out.push_byte(0u8)
+    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
+}
+
+/// Encodes `BackendKeyData` ('K') for v3.0 (4-byte secret) or v3.2 (4..=256-byte secret).
+pub fn encode_backend_key_data(pid: i32, secret: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('K')
+    out.push_u32_be((8 + secret.len).to_u32())
+    out.push_u32_be(pid.to_u32())
+    out.push_bytes(secret)
+}
+
+/// Encodes `NegotiateProtocolVersion` ('v').
+/// PG 18+ sets `newest_version` to the full 32-bit protocol version (`196610` for 3.2, `196608` for 3.0).
+pub fn encode_negotiate_protocol_version(
+    newest_version: u32,
+    unrecognized_options: [str],
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte('v')
+    let len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_u32_be(newest_version)
+    out.push_u32_be(unrecognized_options.len.to_u32())
+    for opt in unrecognized_options {
+        out.push_str(opt)
+        out.push_byte(0u8)
+    }
+    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
+}
+
+pub fn encode_ready_for_query(status: TxStatus, mut out: std.bytes.Bytes) {
+    out.push_byte('Z')
+    out.push_u32_be(5u32)
+    out.push_byte(status.wire_byte())
+}
+
+pub fn encode_parse_complete(mut out: std.bytes.Bytes) {
+    out.push_byte('1')
+    out.push_u32_be(4u32)
+}
+
+pub fn encode_bind_complete(mut out: std.bytes.Bytes) {
+    out.push_byte('2')
+    out.push_u32_be(4u32)
+}
+
+pub fn encode_close_complete(mut out: std.bytes.Bytes) {
+    out.push_byte('3')
+    out.push_u32_be(4u32)
+}
+
+pub fn encode_no_data(mut out: std.bytes.Bytes) {
+    out.push_byte('n')
+    out.push_u32_be(4u32)
+}
+
+pub fn encode_portal_suspended(mut out: std.bytes.Bytes) {
+    out.push_byte('s')
+    out.push_u32_be(4u32)
+}
+
+pub fn encode_empty_query_response(mut out: std.bytes.Bytes) {
+    out.push_byte('I')
+    out.push_u32_be(4u32)
+}
+
+pub fn encode_command_complete(tag: str, mut out: std.bytes.Bytes) {
+    out.push_byte('C')
+    let len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_str(tag)
+    out.push_byte(0u8)
+    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
+}
+
+pub fn encode_parameter_description(oids: [u32], mut out: std.bytes.Bytes) {
+    out.push_byte('t')
+    let len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_u16_be(oids.len.to_u16())
+    for oid in oids {
+        out.push_u32_be(oid)
+    }
+    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
+}
+
+pub fn encode_row_description(fields: [FieldDesc], mut out: std.bytes.Bytes) {
+    out.push_byte('T')
+    let len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_u16_be(fields.len.to_u16())
+    for f in fields {
+        out.push_str(f.name)
+        out.push_byte(0u8)
+        out.push_u32_be(f.table_oid)
+        out.push_u16_be(f.column_id.to_u16())
+        out.push_u32_be(f.type_oid)
+        out.push_u16_be(f.type_size.to_u16())
+        out.push_u32_be(f.type_modifier.to_u32())
+        out.push_u16_be(f.format_code.to_u16())
+    }
+    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
+}
+
+pub fn encode_copy_in_response(overall_format: u8, col_formats: [i16], mut out: std.bytes.Bytes) {
+    out.push_byte('G')
+    let len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_byte(overall_format)
+    out.push_u16_be(col_formats.len.to_u16())
+    for f in col_formats {
+        out.push_u16_be(f.to_u16())
+    }
+    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
+}
+
+pub fn encode_copy_out_response(overall_format: u8, col_formats: [i16], mut out: std.bytes.Bytes) {
+    out.push_byte('H')
+    let len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_byte(overall_format)
+    out.push_u16_be(col_formats.len.to_u16())
+    for f in col_formats {
+        out.push_u16_be(f.to_u16())
+    }
+    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
+}
+
+pub fn encode_copy_data(data: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('d')
+    out.push_u32_be((4 + data.len).to_u32())
+    out.push_bytes(data)
+}
+
+pub fn encode_copy_done(mut out: std.bytes.Bytes) {
+    out.push_byte('c')
+    out.push_u32_be(4u32)
+}

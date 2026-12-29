@@ -1,0 +1,368 @@
+/// Integration tests for the PostgreSQL wire protocol server (`pkg/server/pg*.blood`).
+namespace server
+
+priv fn pg_test_site(dir: str, token: str) -> Site needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { objstore.StoreError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    slots.push_linear(Slot.new(move pool, engine.Lake.folder(dir).closed()))
+    let cfg = Config { workers: 2, token: token.clone(), max_transactions: 2 }
+    let pg: PgShared = PgShared.new()
+    let who: AuthState = AuthState.new(cfg, [1u8; 32].to_vec())
+    Site {
+        cfg: cfg, slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([0]), line: std.sync.Mutex.new<Line>(Line.new(1, 0, 0)), bell: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), full: std.sync.Atomic.new(false), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(MAX_SLOW)), threads: front_threads(8, 0, 256), queries: std.sync.Mutex.new<Registry>(Registry.new()), twins: std.sync.Mutex.new<Twins>(Twins.new()), flowing: std.sync.Mutex.new<Vec<Flowing>>([]),
+        fleet: std.sync.Mutex.new<Fleet>(Fleet.new(1, "")),
+        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(60_000_000_000)), transaction_slots: std.sync.Semaphore.new(2), agent: Agent.new(Config {}), auth_state: move who, pg: move pg, out: .None,
+    }
+}
+
+priv fn pg_build_startup(major: u16, minor: u16, kvs: [(str, str)]) -> Vec<u8> {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    pg_put_be16(mut body, major)
+    pg_put_be16(mut body, minor)
+    for (k, v) in kvs {
+        body.push_str(k)
+        body.push_byte(0u8)
+        body.push_str(v)
+        body.push_byte(0u8)
+    }
+    body.push_byte(0u8)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pg_put_be32(mut out, (4 + body.len()).to_u32())
+    out.push_bytes(body.view_of())
+    out.view_of().to_vec()
+}
+
+priv fn pg_build_msg(tag: u8, payload: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    pg_put_be32(mut out, (4 + payload.len()).to_u32())
+    out.push_bytes(payload)
+    out.view_of().to_vec()
+}
+
+priv fn pg_build_query(sql: str) -> Vec<u8> {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str(sql)
+    p.push_byte(0u8)
+    pg_build_msg('Q', p.view_of())
+}
+
+priv fn pg_build_parse(name: str, sql: str, oids: [u32]) -> Vec<u8> {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str(name)
+    p.push_byte(0u8)
+    p.push_str(sql)
+    p.push_byte(0u8)
+    pg_put_be16(mut p, oids.len().to_u16())
+    for o in oids { pg_put_be32(mut p, o) }
+    pg_build_msg('P', p.view_of())
+}
+
+priv fn pg_build_bind(portal: str, stmt: str, pfmts: [i16], params: [Option<Vec<u8>>], rfmts: [i16]) -> Vec<u8> {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str(portal)
+    p.push_byte(0u8)
+    p.push_str(stmt)
+    p.push_byte(0u8)
+    pg_put_be16(mut p, pfmts.len().to_u16())
+    for f in pfmts { pg_put_be16(mut p, f.to_u16()) }
+    pg_put_be16(mut p, params.len().to_u16())
+    for par in params {
+        match par {
+            .None => pg_put_be32(mut p, 0xffff_ffffu32),
+            .Some(v) => {
+                pg_put_be32(mut p, v.len().to_u32())
+                p.push_bytes(v)
+            }
+        }
+    }
+    pg_put_be16(mut p, rfmts.len().to_u16())
+    for f in rfmts { pg_put_be16(mut p, f.to_u16()) }
+    pg_build_msg('B', p.view_of())
+}
+
+priv fn pg_build_describe(kind: u8, name: str) -> Vec<u8> {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_byte(kind)
+    p.push_str(name)
+    p.push_byte(0u8)
+    pg_build_msg('D', p.view_of())
+}
+
+priv fn pg_build_execute(portal: str, max_rows: i32) -> Vec<u8> {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str(portal)
+    p.push_byte(0u8)
+    pg_put_be32(mut p, max_rows.to_u32())
+    pg_build_msg('E', p.view_of())
+}
+
+priv fn pg_build_sync() -> Vec<u8> { pg_build_msg('S', []) }
+priv fn pg_build_terminate() -> Vec<u8> { pg_build_msg('X', []) }
+
+priv struct PgBackendMsg {
+    priv tag: u8
+    priv body: Vec<u8>
+}
+
+/// Parses all backend frames from a captured TCP stream.
+priv fn pg_parse_backend_stream(raw: [u8]) -> Vec<PgBackendMsg> {
+    let out: Vec<PgBackendMsg> = []
+    let at: u64 = 0
+    while at + 5 <= raw.len() {
+        let tag: u8 = raw[at]
+        let len: u64 = read_be32(raw, at + 1).to_u64()
+        if len < 4 || at + 1 + len > raw.len() { break }
+        out.push(PgBackendMsg { tag: tag, body: raw[at + 5..at + 1 + len].to_vec() })
+        at += 1 + len
+    }
+    out
+}
+
+/// Exchanges a scripted client byte sequence against `attend_pg_one` over a loopback socket.
+priv fn pg_talk(s: Site, req: [u8]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { std.sys.IoError }
+{
+    let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, req)?
+    std.sys.Net.shutdown_write(client)?
+    attend_pg_one(l, s)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv(client, mut out)? > 0 {}
+    out.view_of().to_vec()
+}
+
+priv fn pg_has_tag(msgs: [PgBackendMsg], tag: u8) -> bool {
+    for m in msgs { if m.tag == tag { return true } }
+    false
+}
+
+priv fn pg_count_tag(msgs: [PgBackendMsg], tag: u8) -> u64 {
+    let n: u64 = 0
+    for m in msgs { if m.tag == tag { n += 1 } }
+    n
+}
+
+priv fn pg_cstr(b: [u8]) -> str {
+    let end: u64 = b.len()
+    for i in 0..b.len() { if b[i] == 0u8 { end = i; break } }
+    std.text.from_utf8_lossy(b[0..end])
+}
+
+test "pg wire: simple query, driver probes, GUCs, and empty query" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-pg-test-simple"
+        let s: Site = pg_test_site(dir, "")?
+        defer shut(move s)
+
+        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+        req.push_bytes(pg_build_startup(3, 0, [("user", "alice"), ("database", "analytics"), ("application_name", "psql")]))
+        req.push_bytes(pg_build_query("SELECT 40 + 2 AS ans, 'hi' AS msg; SELECT version();"))
+        req.push_bytes(pg_build_query("SET TimeZone = 'America/New_York'; SHOW TimeZone;"))
+        req.push_bytes(pg_build_query("  ;  "))
+        req.push_bytes(pg_build_terminate())
+
+        let resp: Vec<u8> = pg_talk(s, req.view_of())?
+        let msgs: Vec<PgBackendMsg> = pg_parse_backend_stream(resp)
+
+        // AuthenticationOk ('R' with 4-byte 0), BackendKeyData ('K'), ReadyForQuery ('Z')
+        assert pg_has_tag(msgs, 'R') && pg_has_tag(msgs, 'K')
+        assert pg_count_tag(msgs, 'Z') == 4
+        assert pg_has_tag(msgs, 'I') // EmptyQueryResponse for "  ;  "
+        assert pg_count_tag(msgs, 'T') == 3 // RowDescription for SELECT 42, version(), SHOW TimeZone
+        assert pg_count_tag(msgs, 'D') == 3 // 3 DataRows
+        // Verify version() contains PostgreSQL 16.6 (iceblood ...) and TimeZone ParameterStatus was emitted
+        let saw_version: bool = false
+        let saw_tz_ps: bool = false
+        for m in msgs {
+            if m.tag == 'D' && std.text.from_utf8_lossy(m.body).contains("PostgreSQL 16.6 (iceblood") {
+                saw_version = true
+            }
+            if m.tag == 'S' && pg_cstr(m.body) == "TimeZone" && std.text.from_utf8_lossy(m.body).contains("America/New_York") {
+                saw_tz_ps = true
+            }
+        }
+        assert saw_version && saw_tz_ps
+    }
+}
+
+test "pg wire: extended query binary codec, portal pagination, and DML NoData" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-pg-test-ext"
+        let s: Site = pg_test_site(dir, "")?
+        defer shut(move s)
+
+        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+        req.push_bytes(pg_build_startup(3, 0, [("user", "alice"), ("database", "iceblood")]))
+        req.push_bytes(pg_build_query("CREATE OR REPLACE TABLE pg_items (id INT, name VARCHAR); INSERT INTO pg_items VALUES (1, 'a'), (2, 'b'), (3, 'c');"))
+        // Parse + Describe parameterized INSERT -> ParameterDescription + NoData ('n'), NOT RowDescription!
+        req.push_bytes(pg_build_parse("s_ins", "INSERT INTO pg_items VALUES ($1, $2)", [pgwire.OID_INT4, pgwire.OID_TEXT]))
+        req.push_bytes(pg_build_describe('S', "s_ins"))
+        // Parse + Describe + Bind (binary param & binary result) + paginated Execute(max_rows=2) + Execute(max_rows=2) + re-Execute
+        req.push_bytes(pg_build_parse("s_sel", "SELECT id, name FROM pg_items WHERE id >= $1 ORDER BY id", [pgwire.OID_INT4]))
+        req.push_bytes(pg_build_describe('S', "s_sel"))
+        let p1_bin: std.bytes.Bytes = std.bytes.Bytes.new()
+        pg_put_be32(mut p1_bin, 1u32)
+        req.push_bytes(pg_build_bind("p1", "s_sel", [1i16], [.Some(p1_bin.view_of().to_vec())], [1i16]))
+        req.push_bytes(pg_build_execute("p1", 2i32))
+        req.push_bytes(pg_build_execute("p1", 2i32))
+        req.push_bytes(pg_build_execute("p1", 2i32))
+        req.push_bytes(pg_build_sync())
+        req.push_bytes(pg_build_terminate())
+
+        let resp: Vec<u8> = pg_talk(s, req.view_of())?
+        let msgs: Vec<PgBackendMsg> = pg_parse_backend_stream(resp)
+
+        assert pg_count_tag(msgs, '1') == 2 // 2 ParseComplete
+        assert pg_count_tag(msgs, '2') == 1 // 1 BindComplete
+        assert pg_count_tag(msgs, 't') == 2 // 2 ParameterDescription
+        assert pg_count_tag(msgs, 'n') == 1 // NoData for parameterized INSERT!
+        assert pg_count_tag(msgs, 's') == 1 // PortalSuspended after first 2 rows
+        assert pg_count_tag(msgs, 'D') == 3 // 2 rows + 1 row
+        assert !pg_has_tag(msgs, 'E')       // Zero errors
+
+        // Check command tags include INSERT 0 3, SELECT 1 (last page), SELECT 0 (re-execute)
+        let tags: Vec<str> = [pg_cstr(m.body) for m in msgs if m.tag == 'C']
+        assert tags.contains("CREATE TABLE")
+        assert tags.contains("INSERT 0 3")
+        assert tags.contains("SELECT 1")
+        assert tags.contains("SELECT 0")
+    }
+}
+
+test "pg wire: transactions I/T/E, 25P02 aborted gate, COMMIT in E -> ROLLBACK, and GUC rollback" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-pg-test-tx"
+        let s: Site = pg_test_site(dir, "")?
+        defer shut(move s)
+
+        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+        req.push_bytes(pg_build_startup(3, 0, [("user", "alice"), ("database", "iceblood")]))
+        req.push_bytes(pg_build_query("BEGIN"))
+        req.push_bytes(pg_build_query("SET TimeZone = 'Asia/Tokyo'"))
+        req.push_bytes(pg_build_query("SELECT * FROM no_such_pg_table_404"))
+        req.push_bytes(pg_build_query("SELECT 1"))
+        req.push_bytes(pg_build_query("COMMIT"))
+        req.push_bytes(pg_build_terminate())
+
+        let resp: Vec<u8> = pg_talk(s, req.view_of())?
+        let msgs: Vec<PgBackendMsg> = pg_parse_backend_stream(resp)
+
+        // ReadyForQuery sequence: 'I' (startup), 'T' (BEGIN), 'T' (SET), 'E' (42P01), 'E' (25P02), 'I' (COMMIT->ROLLBACK)
+        let rfq: Vec<u8> = [m.body[0] for m in msgs if m.tag == 'Z' && m.body.len() == 1]
+        assert rfq == ['I', 'T', 'T', 'E', 'E', 'I']
+
+        // Verify 25P02 was emitted and COMMIT completed with "ROLLBACK" + TimeZone reverted to UTC
+        let saw_25p02: bool = false
+        let saw_rollback_tag: bool = false
+        let saw_tz_revert: bool = false
+        for m in msgs {
+            if m.tag == 'E' && std.text.from_utf8_lossy(m.body).contains("25P02") { saw_25p02 = true }
+            if m.tag == 'C' && pg_cstr(m.body) == "ROLLBACK" { saw_rollback_tag = true }
+            if m.tag == 'S' && pg_cstr(m.body) == "TimeZone" && std.text.from_utf8_lossy(m.body).contains("UTC") { saw_tz_revert = true }
+        }
+        assert saw_25p02 && saw_rollback_tag && saw_tz_revert
+    }
+}
+
+test "pg wire: COPY TO STDOUT, COPY FROM STDIN, and forbidden server file COPY" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-pg-test-copy"
+        let s: Site = pg_test_site(dir, "")?
+        defer shut(move s)
+
+        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+        req.push_bytes(pg_build_startup(3, 0, [("user", "alice"), ("database", "iceblood")]))
+        req.push_bytes(pg_build_query("CREATE OR REPLACE TABLE cp_t (id INT, label VARCHAR)"))
+        req.push_bytes(pg_build_query("COPY cp_t (id, label) FROM STDIN"))
+        req.push_bytes(pg_build_msg('d', std.bytes.of_str("10\talpha\n20\tbeta\n")))
+        req.push_bytes(pg_build_msg('c', []))
+        req.push_bytes(pg_build_query("COPY (SELECT id, label FROM cp_t ORDER BY id) TO STDOUT (FORMAT CSV, HEADER)"))
+        req.push_bytes(pg_build_query("COPY cp_t TO '/tmp/forbidden.csv'"))
+        req.push_bytes(pg_build_terminate())
+
+        let resp: Vec<u8> = pg_talk(s, req.view_of())?
+        let msgs: Vec<PgBackendMsg> = pg_parse_backend_stream(resp)
+
+        assert pg_has_tag(msgs, 'G') // CopyInResponse
+        assert pg_has_tag(msgs, 'H') // CopyOutResponse
+        assert pg_has_tag(msgs, 'c') // CopyDone
+        let copy_out_text: std.bytes.Bytes = std.bytes.Bytes.new()
+        let saw_42501: bool = false
+        for m in msgs {
+            if m.tag == 'd' { copy_out_text.push_bytes(m.body) }
+            if m.tag == 'E' && std.text.from_utf8_lossy(m.body).contains("42501") { saw_42501 = true }
+        }
+        let csv_out: str = std.text.from_utf8_lossy(copy_out_text.view_of())
+        assert csv_out == "id,label\n10,alpha\n20,beta\n"
+        assert saw_42501
+    }
+}
+
+test "pg wire: SCRAM-SHA-256 auth rejects wrong password with FATAL 28P01 and no ReadyForQuery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-pg-test-scram"
+        let s: Site = pg_test_site(dir, "top-secret-token")?
+        defer shut(move s)
+
+        // Interactive client/server over loopback sockets so client can read SCRAM challenge
+        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let port: u16 = std.sys.Net.local_port(l)?
+
+        // Send startup + bogus SCRAM initial + wrong final -> expect FATAL 28P01 with zero ReadyForQuery ('Z')
+        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+        req.push_bytes(pg_build_startup(3, 0, [("user", "alice"), ("database", "iceblood")]))
+        // SASLInitialResponse: "SCRAM-SHA-256\0" + len(15) + "n,,n=alice,r=ab"
+        let sasl_init: std.bytes.Bytes = std.bytes.Bytes.new()
+        sasl_init.push_str("SCRAM-SHA-256")
+        sasl_init.push_byte(0u8)
+        let cf: str = "n,,n=alice,r=clientnonce1234"
+        pg_put_be32(mut sasl_init, cf.len().to_u32())
+        sasl_init.push_str(cf)
+        req.push_bytes(pg_build_msg('p', sasl_init.view_of()))
+        // Bogus SASLResponse proof (wrong password)
+        req.push_bytes(pg_build_msg('p', std.bytes.of_str("c=biws,r=wrongnonce,p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")))
+
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, req.view_of())?
+        std.sys.Net.shutdown_write(client)?
+        attend_pg_one(l, s)?
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while std.sys.Net.recv(client, mut out)? > 0 {}
+
+        let msgs: Vec<PgBackendMsg> = pg_parse_backend_stream(out.view_of())
+        assert pg_has_tag(msgs, 'R') // AuthenticationSASL + SASLContinue
+        assert pg_has_tag(msgs, 'E') // FATAL ErrorResponse
+        assert !pg_has_tag(msgs, 'Z') // FATAL must NEVER be followed by ReadyForQuery!
+    }
+}
+
+test "pg wire: PgCancels constant-time secret check, rate limit, and HandshakeLimiter" {
+    let reg: PgCancels = PgCancels.new(2)
+    assert reg.try_acquire_handshake()
+    assert reg.try_acquire_handshake()
+    assert !reg.try_acquire_handshake()
+    reg.release_handshake()
+    assert reg.try_acquire_handshake()
+
+    let (pid, cid) = reg.register([1u8, 2u8, 3u8, 4u8])
+    reg.set_active_query(cid, "q-live", .Some(0))
+    // Wrong secret fails
+    assert reg.request_cancel(42, pid, [9u8, 9u8, 9u8, 9u8], 1_000) is .None
+    // Correct secret succeeds
+    let hit: Option<PgCancelTarget> = reg.request_cancel(42, pid, [1u8, 2u8, 3u8, 4u8], 2_000)
+    assert hit is .Some(t) && t.query_id == "q-live" && t.slot_idx == .Some(0)
+    // Exceeding failed-cancel rate limit blocks even valid secrets from same addr during window
+    for i in 0..12u64 {
+        let _ = reg.request_cancel(99, pid, [0u8, 0u8, 0u8, 0u8], 10_000 + i)
+    }
+    assert reg.request_cancel(99, pid, [1u8, 2u8, 3u8, 4u8], 20_000) is .None
+    reg.unregister(cid)
+}

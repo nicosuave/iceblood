@@ -1,0 +1,810 @@
+/// How statements of PostgreSQL clients run: on an engine process that this one asks over loopback, or on a slot of this process if it
+/// has no engines. Either way rows leave as soon as they are encoded, so an answer is never whole in memory, except for clients that
+/// fetch it in parts ([[PG_MOST_KEPT]]).
+namespace server
+
+/// Result of describing a SQL statement for PG `Parse` / `Describe`.
+pub struct PgDescribeResult {
+    pub kind: pgwire.StmtKind
+    pub command_tag: str
+    pub include_count: bool
+    pub param_oids: Vec<u32>
+    pub fields: Vec<pgwire.FieldDesc>
+}
+
+/// What a client wants done, and how it wants the rows.
+struct PgAsk {
+    sql: str
+    oids: Vec<u32> = []
+    formats: pgwire.FormatSpec = .Unified { code: 0i16 }
+    params: Vec<Option<Vec<u8>>> = []
+    results: pgwire.FormatSpec = .Unified { code: 0i16 }
+    format: PgFormatOpts = PgFormatOpts {}
+    timeout_ms: u64 = 0
+    /// Whether the client knows the columns already.
+    described: bool = false
+    copy: Option<PgCopyShape> = .None
+}
+
+/// What came of it. The rows are in `kept` if they were to stay here.
+struct PgDone {
+    tag: str
+    /// Whether the tag has the number of rows.
+    counted: bool
+    rows: u64
+    kept: std.bytes.Bytes
+}
+
+fn PgDone.said(d: PgDone) -> str { if d.counted { "${d.tag} ${d.rows}" } else { d.tag.clone() } }
+
+/// Where encoded rows go: to the server of this engine, to the client, or into memory.
+@derive(Copy, Eq)
+priv enum PgSink {
+    Server
+    Client
+    Memory
+}
+
+/// Encoded rows that leave together.
+priv const PG_STREAM_FLUSH_BYTES: u64 = 65_536
+/// Rows that are in memory at a time if the answer is on disk.
+priv const PG_PIECE_ROWS: u64 = 16_384
+/// What an engine sends: each is one of these, the length in four bytes, and then the content.
+priv const PG_REC_ROWS: u8 = 1u8
+priv const PG_REC_DONE: u8 = 2u8
+priv const PG_REC_ERROR: u8 = 3u8
+
+priv fn pg_error_of(e: engine.Error) -> pgwire.ErrorInfo {
+    let (code, msg) = engine.pg_sqlstate_of(e)
+    pgwire.ErrorInfo.error(code, msg)
+}
+
+priv fn pg_error_from(f: Fault) -> pgwire.ErrorInfo { pgwire.ErrorInfo.error(if f.sqlstate.len() == 5 { f.sqlstate.clone() } else { "XX000" }, f.message) }
+
+priv fn too_much_kept() -> pgwire.ErrorInfo {
+    pgwire.ErrorInfo.error("53200", "too many rows wait to be fetched in parts: fetch them all at once, or fewer with LIMIT")
+}
+
+// ---- In the engine ----
+
+/// `POST /v1/pg`, for the server that started this engine.
+priv fn pg_engine_endpoint(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost, Fault }
+{
+    let id: str = if r.query_id.len() > 0 { r.query_id.clone() } else { new_id()? }
+    let now: u64 = std.sys.Clock.now()
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now, caller_binding(r))).err() }) is .Some(f) {
+        fail if s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { cancelled() } else { f.clone() }
+    }
+    let done: Result<bool, Failed> = try {
+        if r.param("do") == "describe" { pg_engine_describe(mut c, mut d, s, r, id, body)? } else { pg_engine_run(mut c, mut d, s, r, id, body)? }
+    }
+    match done {
+        .Ok(whole) => whole,
+        .Err(.Gone) => fail Lost {},
+        .Err(.Bad(f)) => {
+            note_failure(s, id, f)
+            fail f.clone()
+        }
+    }
+}
+
+priv fn pg_engine_describe(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, body: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Failed }
+{
+    let (sql, oids) = decode_describe_req(body) catch { f => fail .Bad(f) }
+    let k: u64 = take_slot(s, r, id) catch { f => fail .Bad(f) }
+    let got: Result<PgDescribeResult, pgwire.ErrorInfo> = pg_slot_describe(s, k, r, sql, oids)
+    let_go(s, id, k)
+    let said: PgDescribeResult = match got { .Ok(x) => x, .Err(ei) => fail .Bad(fault(400, ei.code, ei.message)) }
+    let at: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { if q.open(id, 1, at) { q.finish(id, true, at) } })
+    let out: std.bytes.Bytes = encode_describe_resp(said)
+    c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${out.len()}\r\n${closing(r.close)}\r\n", out) catch { Lost {} => fail .Gone }
+    true
+}
+
+priv fn pg_engine_run(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, body: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Failed }
+{
+    let ask: PgAsk = decode_ask(body) catch { f => fail .Bad(f) }
+    let mine: Request = r.clone()
+    mine.zone = ask.format.timezone.clone()
+    let k: u64 = take_slot(s, r, id) catch { f => fail .Bad(f) }
+    let got: Result<engine.PgExecAnswer, pgwire.ErrorInfo> = pg_carry_out(d.place, s, k, mine, id, ask)
+    // Whoever reads slowly must not hold the engine.
+    let_go(s, id, k)
+    let ans: engine.PgExecAnswer = match move got { .Ok(x) => move x, .Err(ei) => fail .Bad(fault(400, ei.code, ei.message)) }
+    let at: u64 = std.sys.Clock.now()
+    // What a change did is told even if it was cancelled meanwhile.
+    if !s.queries.with(|mut q: Registry| -> bool { q.open(id, 1, at) }) && !engine.may_change(ask.sql) {
+        if move ans.rows is .Some(a) { a.close() }
+        fail .Bad(cancelled())
+    }
+    let need: u64 = s.queries.with(|mut q: Registry| -> u64 { q.need_of(id) })
+    let whole: Result<(), Lost> = try {
+        c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n${if need > 0 { "Iceblood-Need: $need\r\n" } else { "" }}${closing(r.close)}\r\n", "")?
+        match pg_pour(mut c, mut d, s, .Server, move ans, ask)? {
+            .Ok(done) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                pg_put_be64(mut out, done.rows)
+                out.push_byte(if done.counted { 1u8 } else { 0u8 })
+                out.push_str(done.tag)
+                pg_send_record(mut c, mut d, PG_REC_DONE, out.view_of())?
+            }
+            .Err(ei) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                push_len_str(ei.code, mut out)
+                push_len_str(ei.message, mut out)
+                pg_send_record(mut c, mut d, PG_REC_ERROR, out.view_of())?
+            }
+        }
+        c.send(mut d.poller, "0\r\n\r\n", "")?
+    }
+    let end: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.finish(id, whole is .Ok(_), end) })
+    if whole is .Err(_) { fail .Gone }
+    true
+}
+
+priv fn pg_send_record(mut c: Conn, mut d: Desk, kind: u8, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head.push_hex(5 + payload.len(), 1, .Lower)
+    head.push_str("\r\n")
+    head.push_byte(kind)
+    pg_put_be32(mut head, payload.len().to_u32())
+    c.send(mut d.poller, head, payload)?
+    c.send(mut d.poller, "\r\n", "")?
+}
+
+// ---- On a slot ----
+
+/// Carries out a statement on slot `k`, within the memory and the workers that any other query would get there.
+priv fn pg_carry_out(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, ask: PgAsk) -> Result<engine.PgExecAnswer, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory }
+{
+    if (try check_affinity(s, k, r)) is .Err(f) { return .Err(pg_error_from(f)) }
+    let values: Vec<engine.Value> = []
+    for i in 0..ask.params.len() {
+        let v: engine.Value = pg_decode_param(ask.params[i].clone(), if i < ask.oids.len() { ask.oids[i] } else { pgwire.OID_TEXT }, ask.formats.code_at(i)) catch { we => return .Err(we.to_error_info()) }
+        values.push(v)
+    }
+    let (kind, _) = engine.classify_statement(ask.sql) catch { e => return .Err(pg_error_of(e)) }
+    // The session knows about transactions, so they begin and end there.
+    if kind is .Begin { .. } | .Commit | .Rollback { return .Err(pgwire.ErrorInfo.error("0A000", "a transaction begins and ends with a statement of its own")) }
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let got: Result<engine.Answer, engine.Error> = if ask.timeout_ms == 0 { pg_through(within, s, k, r, id, ask.sql, values) } else {
+        let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        scope {
+            let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if !done.wait_timeout(std.u64.saturating_mul(ask.timeout_ms, 1_000_000)) {
+                    over.store(true, .Release)
+                    s.slots[k].pool.stop()
+                }
+            }
+            let a: Result<engine.Answer, engine.Error> = pg_through(within, s, k, r, id, ask.sql, values)
+            done.notify_all()
+            timer.join_ok()
+            move a
+        }
+    }
+    match move got {
+        .Ok(a) => .Ok(engine.pg_answer(kind, move a)),
+        // A statement that was done before it heard of the end of its time is done.
+        .Err(e) => .Err(if over.load(.Acquire) { pgwire.ErrorInfo.error("57014", "canceling statement due to statement timeout") } else { pg_error_of(e) }),
+    }
+}
+
+priv fn pg_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>) -> Result<engine.Answer, engine.Error>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory }
+{
+    try {
+        let (a, _) = carry_through(within, s, k, r, id, text, values, .None, false)?
+        move a
+    }
+}
+
+/// Encodes an answer, and sends it on piece by piece.
+priv fn pg_pour(mut c: Conn, mut d: Desk, s: Site, to: PgSink, move ans: engine.PgExecAnswer, ask: PgAsk) -> Result<PgDone, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, objstore.Host } fails { Lost }
+{
+    let engine.PgExecAnswer { tag, include_count, rows } = move ans
+    let kept: std.bytes.Bytes = std.bytes.Bytes.new()
+    let .Some(a) = move rows else {
+        if ask.copy is .Some(_) { return .Err(pgwire.ErrorInfo.error("42601", "COPY needs a query that returns rows")) }
+        return .Ok(PgDone { tag: tag, counted: false, rows: 0, kept: move kept })
+    }
+    defer a.close()
+    let ctx: PgFormatCtx = pg_format_ctx_from_options(ask.format)
+    let fields: Vec<pgwire.FieldDesc> = pg_fields_from_answer(a, if ask.copy is .Some(_) { .Unified { code: pgwire.FORMAT_TEXT } } else { ask.results })
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Rows of a COPY, which go into messages in any number.
+    let lines: std.bytes.Bytes = std.bytes.Bytes.new()
+    if ask.copy is .Some(shape) {
+        pg_begin_copy_out(shape, fields, mut out, mut lines)
+    } else if !ask.described { pgwire.encode_row_description(fields, mut out) }
+    let n: u64 = 0
+    let piece: engine.Piece = engine.Piece.of(PG_PIECE_ROWS)
+    loop {
+        let more: bool = a.open_piece(mut piece) catch { e => return .Err(pg_error_of(e)) }
+        if !more { break }
+        for i in 0..a.rows() {
+            let wrong: Result<(), pgwire.WireError> = try {
+                if ask.copy is .Some(shape) {
+                    if shape.format == .Binary { pg_encode_copy_row_binary(a, i, fields, mut lines)? }
+                    else { pg_encode_copy_row_text(a, i, fields, ctx, shape, mut lines) }
+                } else { pg_encode_answer_row(a, i, fields, ctx, mut out)? }
+            }
+            if wrong is .Err(we) { return .Err(we.to_error_info()) }
+            n += 1
+            if out.len() + lines.len() >= PG_STREAM_FLUSH_BYTES {
+                if lines.len() > 0 { pgwire.encode_copy_data(lines.view_of(), mut out) }
+                lines.clear()
+                if !pg_pass_on(mut c, mut d, s, to, mut out, mut kept)? { return .Err(too_much_kept()) }
+            }
+        }
+    }
+    if ask.copy is .Some(shape) {
+        if shape.format == .Binary { pgwire.encode_copy_binary_trailer(mut lines) }
+        if lines.len() > 0 { pgwire.encode_copy_data(lines.view_of(), mut out) }
+        pgwire.encode_copy_done(mut out)
+        tag = "COPY"
+        include_count = true
+    }
+    if !pg_pass_on(mut c, mut d, s, to, mut out, mut kept)? { return .Err(too_much_kept()) }
+    .Ok(PgDone { tag: tag, counted: include_count, rows: n, kept: move kept })
+}
+
+/// Empties `out`. Returns whether there was room.
+priv fn pg_pass_on(mut c: Conn, mut d: Desk, s: Site, to: PgSink, mut out: std.bytes.Bytes, mut kept: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    if out.len() == 0 { return true }
+    match to {
+        .Server => pg_send_record(mut c, mut d, PG_REC_ROWS, out.view_of())?,
+        .Client => c.send(mut d.poller, out.view_of(), "")?,
+        .Memory => if !pg_keep(s, out.view_of(), mut kept) { return false },
+    }
+    out.clear()
+    true
+}
+
+/// Adds rows to those that a client will fetch, unless they are too many.
+priv fn pg_keep(s: Site, more: [u8], mut kept: std.bytes.Bytes) -> bool {
+    let all: u64 = kept.len() + more.len()
+    if all > PG_MOST_KEPT || s.pg.kept.load(.Relaxed) + all > PG_MOST_KEPT_BY_ALL { return false }
+    kept.push_bytes(more)
+    true
+}
+
+priv fn pg_slot_describe(s: Site, k: u64, r: Request, sql: str, param_oids: [u32]) -> Result<PgDescribeResult, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    if (try check_affinity(s, k, r)) is .Err(f) { return .Err(pg_error_from(f)) }
+    let hints: Vec<Option<exec.Type>> = [pg_oid_to_exec_type(o) for o in param_oids]
+    let got: Result<engine.PgStatementMeta, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<engine.PgStatementMeta, engine.Error> {
+        l.bind_caller(r.caller)
+        defer l.clear_caller()
+        try engine.describe_for_pg(sql, hints, mut l, s.slots[k].pool)
+    })
+    let meta: engine.PgStatementMeta = match move got { .Ok(x) => move x, .Err(e) => return .Err(pg_error_of(e)) }
+    let out_param_oids: Vec<u32> = []
+    for i in 0..meta.param_count {
+        let hinted: u32 = if i < param_oids.len() { param_oids[i] } else { pgwire.OID_UNSPECIFIED }
+        if hinted != pgwire.OID_UNSPECIFIED {
+            out_param_oids.push(hinted)
+        } else if i < meta.param_types.len() {
+            let (oid, _) = pg_oid_of_exec(meta.param_types[i], meta.param_types[i], "", [])
+            out_param_oids.push(if oid == pgwire.OID_UNKNOWN { pgwire.OID_TEXT } else { oid })
+        } else {
+            out_param_oids.push(pgwire.OID_TEXT)
+        }
+    }
+    let fields: Vec<pgwire.FieldDesc> = pg_fields_from_meta(meta.columns)
+    let (kind, tag, include_count): (pgwire.StmtKind, str, bool) = match meta.kind {
+        .Rows { tag, include_count } => (.Rows, tag, include_count),
+        .Counted { tag } => (.Utility, tag, false),
+        .Utility { tag } => (.Utility, tag, false),
+        .Begin { .. } => (.Utility, "BEGIN", false),
+        .Commit => (.Utility, "COMMIT", false),
+        .Rollback => (.Utility, "ROLLBACK", false),
+    }
+    .Ok(PgDescribeResult {
+        kind: kind,
+        command_tag: tag,
+        include_count: include_count,
+        param_oids: out_param_oids,
+        fields: fields,
+    })
+}
+
+// ---- In the server ----
+
+/// A request to an engine, for the client of this session.
+priv fn pg_request(pg: PgConn, op: str, length: u64) -> Request fails { Fault } {
+    let r: Request = parse_request(std.bytes.of_str("POST /v1/pg?do=$op HTTP/1.1\r\nContent-Length: $length\r\n\r\n")) catch { _ => fail fault(500, "XX000", "no request to the engine") } ?? fail fault(500, "XX000", "no request to the engine")
+    r.caller = pg.caller.clone()
+    r.transaction = pg.tx_id.clone()
+    r
+}
+
+/// The slot for a statement: the transaction's, or else a free one, which [[pg_step_out]] gives back.
+priv fn pg_step_in(pg: PgConn, s: Site) -> u64 needs { std.sys.Clock } fails { Fault } {
+    let k: u64 = match pg.tx_slot { .Some(held) => held, .None => enter(s)? }
+    s.slots[k].pool.resume()
+    s.pg.cancels.with(|mut reg: PgCancels| { reg.set_active_query(pg.conn_id, "", .Some(k)) })
+    k
+}
+
+priv fn pg_step_out(pg: PgConn, s: Site, k: u64) needs { std.sys.Clock } {
+    s.pg.cancels.with(|mut reg: PgCancels| { reg.clear_active_query(pg.conn_id) })
+    if pg.tx_slot is .None { leave(s, k) }
+}
+
+priv fn pg_run_describe(mut c: Conn, mut d: Desk, s: Site, pg: PgConn, sql: str, param_oids: [u32]) -> Result<PgDescribeResult, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host }
+{
+    if !s.fronts() {
+        let r: Request = pg_request(pg, "describe", 0) catch { f => return .Err(pg_error_from(f)) }
+        if pg.tx_slot is .Some(_) { r.transaction = "here" }
+        let k: u64 = pg_step_in(pg, s) catch { f => return .Err(pg_error_from(f)) }
+        let got: Result<PgDescribeResult, pgwire.ErrorInfo> = pg_slot_describe(s, k, r, sql, param_oids)
+        pg_step_out(pg, s, k)
+        return got
+    }
+    let body: std.bytes.Bytes = encode_describe_req(sql, param_oids)
+    let (id, at, p) = pg_front_call(mut c, mut d, s, pg, "describe", body.view_of())?
+    let raw: Option<Vec<u8>> = whole_body_bytes(mut d, s, at, move p)
+    pg_front_end(s, pg, id, raw is .Some(_))
+    let .Some(said) = raw else { return .Err(pg_error_from(hung_up(s, at))) }
+    decode_describe_resp(said)
+}
+
+/// Carries out a statement. Its rows go to the client, or with `keep` into what is returned.
+priv fn pg_run(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, ask: PgAsk, keep: bool) -> Result<PgDone, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    if !s.fronts() {
+        let r: Request = pg_request(pg, "run", 0) catch { f => return .Err(pg_error_from(f)) }
+        if pg.tx_slot is .Some(_) { r.transaction = "here" }
+        r.zone = ask.format.timezone.clone()
+        let k: u64 = pg_step_in(pg, s) catch { f => return .Err(pg_error_from(f)) }
+        let got: Result<engine.PgExecAnswer, pgwire.ErrorInfo> = pg_carry_out(d.place, s, k, r, "", ask)
+        pg_step_out(pg, s, k)
+        match move got {
+            .Err(ei) => return .Err(ei),
+            .Ok(ans) => {
+                if !keep { if (try pg_flush_out(mut c, mut pg, mut d)) is .Err(_) {
+                    if move ans.rows is .Some(a) { a.close() }
+                    fail Lost {}
+                } }
+                return pg_pour(mut c, mut d, s, if keep { .Memory } else { .Client }, move ans, ask)?
+            }
+        }
+    }
+    let body: std.bytes.Bytes = encode_ask(ask)
+    let asked: Result<(str, Seat, Reply), pgwire.ErrorInfo> = pg_front_call(mut c, mut d, s, pg, "run", body.view_of())
+    match move asked {
+        .Err(ei) => .Err(ei),
+        .Ok(x) => {
+            let (id, at, p) = move x
+            let got: Result<Result<PgDone, pgwire.ErrorInfo>, Lost> = try pg_pass_through(mut c, mut pg, mut d, s, id, at, move p, keep)
+            pg_front_end(s, pg, id, got is .Ok(.Ok(_)))
+            match move got {
+                .Ok(done) => move done,
+                .Err(_) => fail Lost {},
+            }
+        }
+    }
+}
+
+/// Has an engine work on a request, and returns its answer once that begins. [[pg_front_end]] must follow.
+priv fn pg_front_call(mut c: Conn, mut d: Desk, s: Site, pg: PgConn, op: str, body: [u8]) -> Result<(str, Seat, Reply), pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
+    let r: Request = pg_request(pg, op, body.len()) catch { f => return .Err(pg_error_from(f)) }
+    let id: str = new_id() catch { f => return .Err(pg_error_from(f)) }
+    let now: u64 = std.sys.Clock.now()
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now, caller_binding(r))).err() }) is .Some(f) { return .Err(pg_error_from(f)) }
+    s.pg.cancels.with(|mut reg: PgCancels| { reg.set_active_query(pg.conn_id, id, .None) })
+    c.asked_ns = std.perf.now_ns()
+    let started: Result<(Seat, Reply), Fault> = try {
+        if pg.tx_id.len() == 0 {
+            let who: u64 = party_of(Caller { owner: caller_binding(r), address: c.client.address })
+            c.share = stand(s, id, who, now, s.cfg.max_waiting, || -> bool { c.rx.len() < 65_536 && (try c.receive()).is_err() })?
+        }
+        let (at, p) = run_on_engine(mut c, mut d, s, r, id, body)?
+        let ready: u64 = std.sys.Clock.now()
+        if !s.queries.with(|mut q: Registry| -> bool { q.open(id, 1, ready) }) {
+            let Reply { link, .. } = move p
+            link.close()
+            fail s.queries.with(|mut q: Registry| -> Fault { q.why(id) })
+        }
+        (at, move p)
+    }
+    match move started {
+        .Ok(x) => {
+            let (at, p) = move x
+            .Ok((id, at, move p))
+        }
+        .Err(f) => {
+            let end: u64 = std.sys.Clock.now()
+            s.queries.with(|mut q: Registry| { q.end(id, f, end) })
+            s.pg.cancels.with(|mut reg: PgCancels| { reg.clear_active_query(pg.conn_id) })
+            .Err(pg_error_from(f))
+        }
+    }
+}
+
+priv fn pg_front_end(s: Site, pg: PgConn, id: str, whole: bool) needs { std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now()
+    s.pg.cancels.with(|mut reg: PgCancels| { reg.clear_active_query(pg.conn_id) })
+    s.queries.with(|mut q: Registry| { q.finish(id, whole, end) })
+}
+
+/// Hands on what an engine sends as it comes.
+priv fn pg_pass_through(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, id: str, at: Seat, move p: Reply, keep: bool) -> Result<PgDone, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost }
+{
+    let Reply { link, body: f, .. } = move p
+    let l: Conn = move link
+    let had: std.bytes.Bytes = std.bytes.Bytes.new()
+    let kept: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: Option<Result<PgDone, pgwire.ErrorInfo>> = .None
+    let there: bool = keep || (try pg_flush_out(mut c, mut pg, mut d)).is_ok()
+    let heard: bool = true
+    while there && heard && !f.done {
+        let used: u64 = 0
+        while used < l.rx.len() && !f.done {
+            let (from, to) = f.next(l.rx.view_of(), mut used)
+            if to > from { had.push_bytes(l.rx.view_range(from, to)) }
+        }
+        l.rx.consume(used)
+        while there && had.len() >= 5 {
+            let n: u64 = read_be32(had.view_of(), 1).to_u64()
+            if had.len() < 5 + n { break }
+            let part: [u8] = had.view_range(5, 5 + n)
+            match had.view_of()[0] {
+                PG_REC_ROWS => {
+                    if !keep { there = (try c.send(mut d.poller, part, "")).is_ok() }
+                    else if !pg_keep(s, part, mut kept) { done = .Some(.Err(too_much_kept())) }
+                }
+                PG_REC_DONE if n >= 9 => {
+                    done = .Some(.Ok(PgDone { tag: std.text.from_utf8_lossy(part[9..n]), counted: part[8] == 1u8, rows: read_be64(part, 0), kept: std.bytes.Bytes.new() }))
+                }
+                _ => {
+                    let i: u64 = 0
+                    let code: str = (try read_len_str(part, mut i)).ok() ?? "XX000"
+                    done = .Some(.Err(pgwire.ErrorInfo.error(code, (try read_len_str(part, mut i)).ok() ?? "the engine sent something else")))
+                }
+            }
+            had.consume(5 + n)
+        }
+        // It may be asked to stop while it sends.
+        if done is .None && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { done = .Some(.Err(pgwire.ErrorInfo.error("57014", "canceling statement due to user request"))) }
+        if done is .Some(.Err(_)) && !f.done && keep || done is .Some(.Err(x)) && x.code == "57014" { break }
+        if there && !f.done { heard = (try hear(mut l, mut d)).is_ok() }
+    }
+    if f.done && there { put_link(s, at, move l) } else { l.close() }
+    if !there { fail Lost {} }
+    match move done {
+        .Some(.Ok(x)) => .Ok(PgDone { kept: move kept, ..x }),
+        .Some(.Err(ei)) => .Err(ei),
+        .None => .Err(pg_error_from(hung_up(s, at))),
+    }
+}
+
+priv fn whole_body_bytes(mut d: Desk, s: Site, at: Seat, move p: Reply) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Reply { link, body, .. } = move p
+    let l: Conn = move link
+    let ok: bool = true
+    while ok && l.rx.len() < body.left { ok = (try hear(mut l, mut d)).is_ok() }
+    if !ok {
+        l.close()
+        return .None
+    }
+    let out: Vec<u8> = l.rx.view_range(0, body.left).to_vec()
+    l.rx.consume(body.left)
+    put_link(s, at, move l)
+    .Some(out)
+}
+
+// ---- Multi-process PG transaction begin/end helpers ----
+
+/// Opens a transaction for a session, which holds an engine from then on. Returns its id.
+priv fn pg_front_tx_begin(mut c: Conn, mut d: Desk, s: Site, caller: Option<auth.SecurityContext>) -> Result<str, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
+    if caller is .Some(x) && x.is_authenticated() && !x.can_transact() { return .Err(pgwire.ErrorInfo.error("42501", "a transaction takes the scope ${auth.SCOPE_TRANSACTION}")) }
+    let id: str = new_id() catch { f => return .Err(pg_error_from(f)) }
+    reserve_transaction(mut d, s) catch { f => return .Err(pg_error_from(f)) }
+    let at: Seat = begin_board(mut c, mut d, s) catch { f => {
+        s.transaction_slots.release(1)
+        return .Err(pg_error_from(f))
+    } }
+    s.fleet.with(|mut f: Fleet| { f.keep(at, true) })
+    alight(s, at, c.share)
+    let now: u64 = std.sys.Clock.now()
+    let owner: str = if caller is .Some(x) { x.binding_id.clone() } else { "" }
+    s.transactions.with(|mut t: Transactions| { t.add(id, at, now, owner) })
+    match call_engine(mut d, s, at, "/v1/transaction", ENGINE_CALL_NS, caller) {
+        .Yes => .Ok(id),
+        .No(f) | .Unheard(f) => {
+            lose(s, at)
+            close_transaction(s, id, .Failed(f.clone()))
+            .Err(pg_error_from(f))
+        }
+        .Nothing => {
+            close_transaction(s, id, .Failed(engine_lost()))
+            .Err(pgwire.ErrorInfo.error("08006", "the engine of the transaction was lost as it began"))
+        }
+    }
+}
+
+/// Commits a session's transaction, or takes it back.
+priv fn pg_front_tx_end(mut c: Conn, mut d: Desk, s: Site, id: str, commit: bool, caller: Option<auth.SecurityContext>) -> Result<(), pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+{
+    if id.len() == 0 { return .Ok(()) }
+    let owner: str = if caller is .Some(x) { x.binding_id.clone() } else { "" }
+    let end: Result<End, Fault> = try { end_transaction(mut c, mut d, s, id, commit, owner, caller) catch { Lost {} => fail engine_lost(), f => fail f } }
+    match end {
+        .Ok(.Failed(f)) if commit => .Err(pg_error_from(f)),
+        .Ok(_) => .Ok(()),
+        .Err(f) => .Err(pg_error_from(f)),
+    }
+}
+
+// ---- Compact internal binary codecs between front and engine ----
+
+priv fn read_be16(b: [u8], at: u64) -> u16 {
+    ((b[at].to_u16() << 8) | b[at + 1].to_u16())
+}
+
+priv fn read_be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn read_be64(b: [u8], at: u64) -> u64 {
+    (read_be32(b, at).to_u64() << 32) | read_be32(b, at + 4).to_u64()
+}
+
+priv fn push_len_str(s: str, mut out: std.bytes.Bytes) {
+    let b: [u8] = std.bytes.of_str(s)
+    pg_put_be32(mut out, b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn read_len_str(b: [u8], mut at: u64) -> str fails { Fault } {
+    if at + 4 > b.len() { fail fault(400, "08P01", "truncated length-prefixed string") }
+    let n: u64 = read_be32(b, at).to_u64()
+    at += 4
+    if at + n > b.len() { fail fault(400, "08P01", "corrupt length-prefixed string") }
+    let s: str = std.bytes.to_str(b[at..at + n]) catch { _ => fail fault(400, "08P01", "non-utf8 string") }
+    at += n
+    s
+}
+
+priv fn push_format_opts(opts: PgFormatOpts, mut out: std.bytes.Bytes) {
+    push_len_str(opts.timezone, mut out)
+    push_len_str(opts.datestyle, mut out)
+    push_len_str(opts.intervalstyle, mut out)
+    push_len_str(opts.bytea_output, mut out)
+}
+
+priv fn read_format_opts(b: [u8], mut at: u64) -> PgFormatOpts fails { Fault } {
+    let tz: str = read_len_str(b, mut at)?
+    let ds: str = read_len_str(b, mut at)?
+    let ist: str = read_len_str(b, mut at)?
+    let bo: str = read_len_str(b, mut at)?
+    PgFormatOpts { timezone: tz, datestyle: ds, intervalstyle: ist, bytea_output: bo }
+}
+
+priv fn encode_describe_req(sql: str, param_oids: [u32]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_len_str(sql, mut out)
+    pg_put_be32(mut out, param_oids.len().to_u32())
+    for o in param_oids { pg_put_be32(mut out, o) }
+    out
+}
+
+priv fn decode_describe_req(b: [u8]) -> (str, Vec<u32>) fails { Fault } {
+    let at: u64 = 0
+    let sql: str = read_len_str(b, mut at)?
+    if at + 4 > b.len() { fail fault(400, "08P01", "bad describe param count") }
+    let n: u64 = read_be32(b, at).to_u64()
+    at += 4
+    if at + n * 4 > b.len() { fail fault(400, "08P01", "bad describe param_oids length") }
+    let oids: Vec<u32> = []
+    for _ in 0..n {
+        oids.push(read_be32(b, at))
+        at += 4
+    }
+    (sql, oids)
+}
+
+priv fn encode_describe_resp(res: PgDescribeResult) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let kbyte: u8 = match res.kind { .Empty => 0u8, .Rows => 1u8, .Utility => 2u8 }
+    out.push_byte(kbyte)
+    out.push_byte(if res.include_count { 1u8 } else { 0u8 })
+    push_len_str(res.command_tag, mut out)
+    pg_put_be32(mut out, res.param_oids.len().to_u32())
+    for o in res.param_oids { pg_put_be32(mut out, o) }
+    pg_put_be32(mut out, res.fields.len().to_u32())
+    for f in res.fields {
+        push_len_str(f.name, mut out)
+        pg_put_be32(mut out, f.type_oid)
+        pg_put_be16(mut out, f.type_size.to_u16())
+        pg_put_be32(mut out, f.type_modifier.to_u32())
+        pg_put_be16(mut out, f.format_code.to_u16())
+    }
+    out
+}
+
+priv fn decode_describe_resp(b: [u8]) -> Result<PgDescribeResult, pgwire.ErrorInfo> {
+    if b.len() < 10 { return .Err(pgwire.ErrorInfo.error("XX000", "truncated describe response")) }
+    let kind: pgwire.StmtKind = match b[0] { 0u8 => .Empty, 1u8 => .Rows, _ => .Utility }
+    let include_count: bool = b[1] != 0u8
+    let at: u64 = 2
+    let tlen: u64 = read_be32(b, at).to_u64()
+    at += 4
+    if at + tlen + 4 > b.len() { return .Err(pgwire.ErrorInfo.error("XX000", "corrupt describe tag")) }
+    let tag: str = std.text.from_utf8_lossy(b[at..at + tlen])
+    at += tlen
+    let np: u64 = read_be32(b, at).to_u64()
+    at += 4
+    if at + np * 4 + 4 > b.len() { return .Err(pgwire.ErrorInfo.error("XX000", "corrupt describe params")) }
+    let param_oids: Vec<u32> = []
+    for _ in 0..np {
+        param_oids.push(read_be32(b, at))
+        at += 4
+    }
+    let nf: u64 = read_be32(b, at).to_u64()
+    at += 4
+    let fields: Vec<pgwire.FieldDesc> = []
+    for _ in 0..nf {
+        if at + 4 > b.len() { return .Err(pgwire.ErrorInfo.error("XX000", "corrupt describe field")) }
+        let nlen: u64 = read_be32(b, at).to_u64()
+        at += 4
+        if at + nlen + 12 > b.len() { return .Err(pgwire.ErrorInfo.error("XX000", "corrupt describe field body")) }
+        let name: str = std.text.from_utf8_lossy(b[at..at + nlen])
+        at += nlen
+        let oid: u32 = read_be32(b, at)
+        let tsize: i16 = read_be16(b, at + 4).to_i16()
+        let tmod: i32 = read_be32(b, at + 6).to_i32()
+        let fmt: i16 = read_be16(b, at + 10).to_i16()
+        at += 12
+        fields.push(pgwire.FieldDesc {
+            name: name,
+            table_oid: 0u32,
+            column_id: 0i16,
+            type_oid: oid,
+            type_size: tsize,
+            type_modifier: tmod,
+            format_code: fmt,
+        })
+    }
+    .Ok(PgDescribeResult {
+        kind: kind,
+        command_tag: tag,
+        include_count: include_count,
+        param_oids: param_oids,
+        fields: fields,
+    })
+}
+
+priv fn push_format_spec(spec: pgwire.FormatSpec, mut out: std.bytes.Bytes) {
+    match spec {
+        .Unified { code } => {
+            out.push_byte(1u8)
+            pg_put_be16(mut out, code.to_u16())
+        }
+        .PerItem { codes } => {
+            out.push_byte(2u8)
+            pg_put_be32(mut out, codes.len().to_u32())
+            for c in codes { pg_put_be16(mut out, c.to_u16()) }
+        }
+    }
+}
+
+priv fn read_format_spec(b: [u8], mut at: u64) -> pgwire.FormatSpec fails { Fault } {
+    if at >= b.len() { fail fault(400, "08P01", "truncated format spec") }
+    let tag: u8 = b[at]
+    at += 1
+    match tag {
+        1u8 => {
+            if at + 2 > b.len() { fail fault(400, "08P01", "truncated single format") }
+            let c: i16 = read_be16(b, at).to_i16()
+            at += 2
+            .Unified { code: c }
+        }
+        2u8 => {
+            if at + 4 > b.len() { fail fault(400, "08P01", "truncated per-column format count") }
+            let n: u64 = read_be32(b, at).to_u64()
+            at += 4
+            if at + n * 2 > b.len() { fail fault(400, "08P01", "truncated per-column formats") }
+            let cs: Vec<i16> = []
+            for _ in 0..n {
+                cs.push(read_be16(b, at).to_i16())
+                at += 2
+            }
+            .PerItem { codes: cs }
+        }
+        _ => fail fault(400, "08P01", "invalid format spec tag"),
+    }
+}
+
+priv fn encode_ask(ask: PgAsk) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_len_str(ask.sql, mut out)
+    pg_put_be32(mut out, ask.oids.len().to_u32())
+    for o in ask.oids { pg_put_be32(mut out, o) }
+    push_format_spec(ask.formats, mut out)
+    pg_put_be32(mut out, ask.params.len().to_u32())
+    for p in ask.params {
+        out.push_byte(if p is .Some(_) { 1u8 } else { 0u8 })
+        if p is .Some(v) {
+            pg_put_be32(mut out, v.len().to_u32())
+            out.push_bytes(v)
+        }
+    }
+    push_format_spec(ask.results, mut out)
+    push_format_opts(ask.format, mut out)
+    pg_put_be64(mut out, ask.timeout_ms)
+    out.push_byte(if ask.described { 1u8 } else { 0u8 })
+    out.push_byte(if ask.copy is .Some(_) { 1u8 } else { 0u8 })
+    if ask.copy is .Some(x) {
+        out.push_byte(match x.format { .Text => 0u8, .Csv => 1u8, .Binary => 2u8 })
+        out.push_byte(x.delimiter)
+        out.push_byte(if x.header { 1u8 } else { 0u8 })
+        out.push_byte(x.quote)
+        out.push_byte(x.escape)
+        push_len_str(x.null_str, mut out)
+    }
+    out
+}
+
+priv fn read_byte(b: [u8], mut at: u64) -> u8 fails { Fault } {
+    if at >= b.len() { fail fault(400, "08P01", "the request ends early") }
+    at += 1
+    b[at - 1]
+}
+
+priv fn read_count(b: [u8], mut at: u64) -> u64 fails { Fault } {
+    if at + 4 > b.len() { fail fault(400, "08P01", "the request ends early") }
+    at += 4
+    read_be32(b, at - 4).to_u64()
+}
+
+priv fn decode_ask(b: [u8]) -> PgAsk fails { Fault } {
+    let at: u64 = 0
+    let sql: str = read_len_str(b, mut at)?
+    let oids: Vec<u32> = []
+    for _ in 0..read_count(b, mut at)? { oids.push(read_count(b, mut at)?.to_u32()) }
+    let formats: pgwire.FormatSpec = read_format_spec(b, mut at)?
+    let params: Vec<Option<Vec<u8>>> = []
+    for _ in 0..read_count(b, mut at)? {
+        if read_byte(b, mut at)? == 0u8 {
+            params.push(.None)
+            continue
+        }
+        let n: u64 = read_count(b, mut at)?
+        if at + n > b.len() { fail fault(400, "08P01", "the request ends early") }
+        params.push(.Some(b[at..at + n].to_vec()))
+        at += n
+    }
+    let results: pgwire.FormatSpec = read_format_spec(b, mut at)?
+    let opts: PgFormatOpts = read_format_opts(b, mut at)?
+    if at + 8 > b.len() { fail fault(400, "08P01", "the request ends early") }
+    let timeout_ms: u64 = read_be64(b, at)
+    at += 8
+    let described: bool = read_byte(b, mut at)? != 0u8
+    let copy: Option<PgCopyShape> = if read_byte(b, mut at)? == 0u8 { .None } else {
+        let format: PgCopyFormat = match read_byte(b, mut at)? { 1u8 => .Csv, 2u8 => .Binary, _ => .Text }
+        let delimiter: u8 = read_byte(b, mut at)?
+        let header: bool = read_byte(b, mut at)? != 0u8
+        let quote: u8 = read_byte(b, mut at)?
+        let escape: u8 = read_byte(b, mut at)?
+        .Some(PgCopyShape { format: format, delimiter: delimiter, header: header, quote: quote, escape: escape, null_str: read_len_str(b, mut at)? })
+    }
+    PgAsk { sql: sql, oids: oids, formats: formats, params: params, results: results, format: opts, timeout_ms: timeout_ms, described: described, copy: copy }
+}

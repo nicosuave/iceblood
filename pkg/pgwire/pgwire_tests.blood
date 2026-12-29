@@ -1,0 +1,418 @@
+/// Unit tests for `pkg/pgwire`: framing, chunk-boundary isolation, SCRAM-SHA-256(-PLUS),
+/// text/binary codecs (all 10 formatting traps), COPY framing, and Extended Query state invariants.
+namespace pgwire
+
+priv fn build_startup(major: u16, minor: u16, pairs: [(str, str)]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_be(0u32)
+    b.push_u16_be(major)
+    b.push_u16_be(minor)
+    for (k, v) in pairs {
+        b.push_str(k)
+        b.push_byte(0u8)
+        b.push_str(v)
+        b.push_byte(0u8)
+    }
+    b.push_byte(0u8)
+    b.put_u32_be(0, b.len().to_u32())
+    b
+}
+
+priv fn build_tagged(tag: u8, body: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(tag)
+    b.push_u32_be((4 + body.len).to_u32())
+    b.push_bytes(body)
+    b
+}
+
+test "framing decodes SSLRequest, GSSENCRequest, DirectTls, CancelRequest and Startup at every prefix" {
+    // 1. Direct TLS byte 0x16
+    let tls_hello: [u8; 5] = [0x16u8, 0x03u8, 0x01u8, 0x00u8, 0x20u8]
+    let d_tls: DecodeOutcome = decode_frontend(tls_hello, 0, .PreStartup, DEFAULT_MAX_LARGE_LEN)?
+    assert d_tls is .DirectTls
+
+    // 2. SSLRequest (len=8, code=80877103)
+    let ssl: std.bytes.Bytes = std.bytes.Bytes.new()
+    ssl.push_u32_be(8u32)
+    ssl.push_u32_be(SSL_REQUEST_CODE)
+    let p: u64 = 0
+    while p < 8 {
+        let r: DecodeOutcome = decode_frontend(ssl.view_range(0, p), 0, .PreStartup, DEFAULT_MAX_LARGE_LEN)?
+        assert r is .NeedMore
+        p = p + 1
+    }
+    let ssl_ok: DecodeOutcome = decode_frontend(ssl.view_of(), 0, .PreStartup, DEFAULT_MAX_LARGE_LEN)?
+    assert ssl_ok is .Frame { msg: .SslRequest, consumed: 8 }
+    // SSLRequest must be rejected in PostTlsStartup
+    let ssl_after = try decode_frontend(ssl.view_of(), 0, .PostTlsStartup, DEFAULT_MAX_LARGE_LEN)
+    assert ssl_after.is_err()
+
+    // 3. CancelRequest v3.2 with 32-byte secret
+    let cancel: std.bytes.Bytes = std.bytes.Bytes.new()
+    cancel.push_u32_be(44u32)
+    cancel.push_u32_be(CANCEL_REQUEST_CODE)
+    cancel.push_u32_be(4242u32)
+    let k: u64 = 0
+    while k < 32 {
+        cancel.push_byte(k.to_u8())
+        k = k + 1
+    }
+    let cancel_ok: DecodeOutcome = decode_frontend(cancel.view_of(), 0, .PostTlsStartup, DEFAULT_MAX_LARGE_LEN)?
+    assert cancel_ok is .Frame { msg: .CancelRequest { pid: 4242, .. }, consumed: 44 }
+
+    // 4. StartupMessage v3.9999 with _pq_.test_protocol_negotiation
+    let startup: std.bytes.Bytes = build_startup(3u16, 9999u16, [
+        ("user", "alice"),
+        ("database", "lake"),
+        ("_pq_.test_protocol_negotiation", "1"),
+        ("is_superuser", "on"),
+        ("options", "-c search_path=analytics --TimeZone=America/New_York"),
+    ])
+    let st_ok: DecodeOutcome = decode_frontend(startup.view_of(), 0, .PostTlsStartup, DEFAULT_MAX_LARGE_LEN)?
+    let .Frame { msg: .Startup { major, minor, params }, consumed } = st_ok else {
+        assert false
+        return
+    }
+    assert consumed == startup.len()
+    let info: StartupInfo = negotiate_startup(major, minor, params)?
+    assert info.version == .V3_2
+    assert info.user == "alice"
+    assert info.database == "lake"
+    assert info.needs_negotiate
+    assert info.unrecognized_pq_options.len() == 1
+    assert info.unrecognized_pq_options[0] == "_pq_.test_protocol_negotiation"
+    // Server-owned `is_superuser` must be stripped; options `-c` / `--` must be parsed.
+    let saw_super: bool = false
+    let saw_sp: bool = false
+    let saw_tz: bool = false
+    for cp in info.client_params {
+        if cp.key == "is_superuser" { saw_super = true }
+        if cp.key == "search_path" && cp.value == "analytics" { saw_sp = true }
+        if cp.key == "TimeZone" && cp.value == "America/New_York" { saw_tz = true }
+    }
+    assert !saw_super && saw_sp && saw_tz
+}
+
+test "framing rejects malformed lengths, oversized counts, and isolates pipelined frames" {
+    // Length < 4 must fail with Protocol error, never trap on unsigned conversion
+    let bad_neg: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_neg.push_byte('Q')
+    bad_neg.push_u32_be((-1i32).to_u32())
+    assert (try decode_frontend(bad_neg.view_of(), 0, .Normal, DEFAULT_MAX_LARGE_LEN)).is_err()
+
+    let bad_3: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_3.push_byte('Q')
+    bad_3.push_u32_be(3u32)
+    assert (try decode_frontend(bad_3.view_of(), 0, .Normal, DEFAULT_MAX_LARGE_LEN)).is_err()
+
+    // Forged Bind claiming 65535 parameters in a tiny body must fail BEFORE allocating
+    let bind_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bind_body.push_byte(0u8) // portal ""
+    bind_body.push_byte(0u8) // stmt ""
+    bind_body.push_u16_be(0u16) // pfmt count
+    bind_body.push_u16_be(65535u16) // forged param count
+    let forged: std.bytes.Bytes = build_tagged('B', bind_body.view_of())
+    assert (try decode_frontend(forged.view_of(), 0, .Normal, DEFAULT_MAX_LARGE_LEN)).is_err()
+
+    // Frame isolation: unterminated Query followed by valid Sync must NOT read across frame boundary
+    let pipe: std.bytes.Bytes = std.bytes.Bytes.new()
+    pipe.push_byte('Q')
+    pipe.push_u32_be(6u32)
+    pipe.push_str("hi") // missing NUL!
+    pipe.push_byte('S')
+    pipe.push_u32_be(4u32)
+    assert (try decode_frontend(pipe.view_of(), 0, .Normal, DEFAULT_MAX_LARGE_LEN)).is_err()
+}
+
+test "SCRAM-SHA-256 and SCRAM-SHA-256-PLUS verify proofs, reject downgrade, and mock unknown users" {
+    let salt: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let pw: [u8] = std.bytes.of_str("s3cr3t-pass")
+    let v: auth.ScramVerifier = auth.ScramVerifier.from_password("s3cr3t-pass", salt.to_vec(), 4096u32)?
+    let snonce_raw: [u8; 18] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8, 110u8, 120u8, 130u8, 140u8, 150u8, 160u8, 170u8, 180u8]
+    let cert_hash: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+
+    // 1. SCRAM-SHA-256-PLUS end-to-end proof check (tests raw gs2 || cert_hash base64!)
+    let srv: ScramServer = ScramServer.new("alice", move v, false, snonce_raw, .Some(move cert_hash))
+    let mechs: Vec<str> = srv.mechanisms()
+    assert mechs.len() == 2 && mechs[0] == SCRAM_PLUS_MECH && mechs[1] == SCRAM_MECH
+
+    let gs2: str = "p=tls-server-end-point,,"
+    let bare: str = "n=,r=clientnonce123"
+    let init_bytes: Vec<u8> = []
+    for b in std.bytes.of_str("${gs2}${bare}") { init_bytes.push(b) }
+    let sfirst: str = srv.step_initial(move SaslInitial { mechanism: SCRAM_PLUS_MECH, data: .Some(move init_bytes) })?
+
+    // Client computes proof
+    let cb_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    cb_raw.push_str(gs2)
+    cb_raw.push_bytes([0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+    let cb_b64: str = std.enc.base64_str(cb_raw.view_of(), .Standard)
+    let full_nonce: str = "clientnonce123${std.enc.base64_str(snonce_raw, .Standard)}"
+    let without_proof: str = "c=$cb_b64,r=$full_nonce"
+    let auth_msg: str = "$bare,$sfirst,$without_proof"
+
+    let salted: Vec<u8> = std.crypto.pbkdf2_hmac_sha256(pw, salt, 4096u32, 32)?
+    let ckey: [u8; 32] = [0u8; 32]
+    std.crypto.hmac_sha256_into(salted, std.bytes.of_str("Client Key"), mut ckey)
+    let skey: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(ckey, mut skey)
+    let csig: [u8; 32] = [0u8; 32]
+    std.crypto.hmac_sha256_into(skey, std.bytes.of_str(auth_msg), mut csig)
+    let proof: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        proof[i] = ckey[i] ^ csig[i]
+        i = i + 1
+    }
+    let cfinal: str = "$without_proof,p=${std.enc.base64_str(proof, .Standard)}"
+    let sfinal: str = srv.step_final(std.bytes.of_str(cfinal))?
+    assert sfinal.starts_with("v=")
+
+    // 2. Downgrade attack: client sends `y,,` on SCRAM-SHA-256 when server advertised -PLUS
+    let v2: auth.ScramVerifier = auth.ScramVerifier.from_password("s3cr3t-pass", salt.to_vec(), 4096u32)?
+    let srv2: ScramServer = ScramServer.new("alice", move v2, false, snonce_raw, .Some([0xAAu8]))
+    let dg: Vec<u8> = []
+    for b in std.bytes.of_str("y,,n=,r=abc") { dg.push(b) }
+    assert (try srv2.step_initial(move SaslInitial { mechanism: SCRAM_MECH, data: .Some(move dg) })).is_err()
+
+    // 3. Mock user runs full challenge-response and fails with 28P01
+    let mv: auth.ScramVerifier = auth.synthetic_verifier(std.bytes.of_str("server-key"), "ghost", 4096u32)
+    let msrv: ScramServer = ScramServer.new("ghost", move mv, true, snonce_raw, .None)
+    let minit: Vec<u8> = []
+    for b in std.bytes.of_str("n,,n=,r=xyz") { minit.push(b) }
+    let _msf: str = msrv.step_initial(move SaslInitial { mechanism: SCRAM_MECH, data: .Some(move minit) })?
+    let fake_proof: [u8; 32] = [0u8; 32]
+    let mfinal: str = "c=biws,r=xyz${std.enc.base64_str(snonce_raw, .Standard)},p=${std.enc.base64_str(fake_proof, .Standard)}"
+    assert (try msrv.step_final(std.bytes.of_str(mfinal))).is_err()
+}
+
+test "codecs handle all 10 PostgreSQL text and binary wire traps" {
+    // 1. Bool text `t`/`f` & reject empty string
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bool_text(true, mut b)
+    assert b.to_str()? == "t"
+    assert decode_bool_text(std.bytes.of_str("t"))? == true
+    assert decode_bool_text(std.bytes.of_str("FALSE"))? == false
+    assert (try decode_bool_text(std.bytes.of_str(""))).is_err()
+
+    // 2. Float text NaN / Infinity / -Infinity / -0
+    b.clear()
+    encode_f64_text(std.f64.from_bits(0x7FF8_0000_0000_0000u64), mut b)
+    assert b.to_str()? == "NaN"
+    b.clear()
+    encode_f64_text(std.f64.from_bits(0xFFF0_0000_0000_0000u64), mut b)
+    assert b.to_str()? == "-Infinity"
+    b.clear()
+    encode_f64_text(std.f64.from_bits(0x8000_0000_0000_0000u64), mut b)
+    assert b.to_str()? == "-0"
+
+    // 3. Numeric text leading zero & binary base-10000 round-trip (incl. >28 digits & 0.00050)
+    b.clear()
+    encode_numeric_text(".25", mut b)
+    assert b.to_str()? == "0.25"
+    for sample in ["0", "0.00", "0.25", "-0.000050", "123456789012345678901234567890123456.78", "-99999.00010", "NaN", "Infinity", "-Infinity"] {
+        b.clear()
+        encode_numeric_bin_from_str(sample, mut b)?
+        let rt: str = decode_numeric_bin_to_str(b.view_of())?
+        assert rt == sample
+    }
+    assert numeric_typmod(12u32, 2) == ((12 << 16) | 2) + 4
+    assert numeric_typmod(0u32, 0) == -1
+
+    // 4. Bytea hex + escape decode
+    b.clear()
+    encode_bytea_text_hex([0x00u8, 0xDEu8, 0xADu8, 0xFFu8], mut b)
+    assert b.to_str()? == "\\x00deadff"
+    let dec_b: Vec<u8> = decode_bytea_text(b.view_of())?
+    assert dec_b.len() == 4 && dec_b[1] == 0xDEu8 && dec_b[3] == 0xFFu8
+
+    // 5. JSONB binary 0x01 prefix
+    b.clear()
+    encode_jsonb_bin(std.bytes.of_str("{\"a\":1}"), mut b)
+    assert b.view_of()[0] == 1u8
+    assert decode_jsonb_bin(b.view_of())? == "{\"a\":1}"
+    assert (try decode_jsonb_bin(std.bytes.of_str("{\"a\":1}"))).is_err()
+
+    // 6. Date/Timestamp epoch shift + ±infinity (-FAR -> i64.MIN) + BC suffix
+    b.clear()
+    encode_date_bin(10_957, 2_147_483_647, mut b)
+    assert std.bytes.load_i32_be(b.view_of(), 0) == 0
+    assert decode_date_bin(b.view_of(), 2_147_483_647)? == 10_957
+    b.clear()
+    encode_timestamp_bin(-9_223_372_036_854_775_807, 9_223_372_036_854_775_807, mut b)
+    assert std.bytes.load_i64_be(b.view_of(), 0) == PG_TS_NEG_INF
+    assert decode_timestamp_bin(b.view_of(), 9_223_372_036_854_775_807)? == -9_223_372_036_854_775_807
+    b.clear()
+    encode_pg_bc_text("0044-03-15 (BC)", mut b)
+    assert b.to_str()? == "0044-03-15 BC"
+
+    // 7. TimeTz binary sign flip (east -> west on wire -> east on decode)
+    b.clear()
+    encode_timetz_bin(3_600_000_000, 7200, mut b) // +02:00 east
+    assert std.bytes.load_i32_be(b.view_of(), 8) == -7200 // -7200 west in PG wire!
+    let (tt_us, tt_east) = decode_timetz_bin(b.view_of())?
+    assert tt_us == 3_600_000_000 && tt_east == 7200
+
+    // 8. Interval text `mon`/`mons` & binary field order (micros, days, months)
+    b.clear()
+    encode_interval_text(14, 3, 3_661_500_000, mut b)
+    assert b.to_str()? == "1 year 2 mons 3 days 01:01:01.5"
+    b.clear()
+    encode_interval_bin(14, 3, 500, mut b)
+    assert std.bytes.load_i64_be(b.view_of(), 0) == 500
+    assert std.bytes.load_i32_be(b.view_of(), 8) == 3
+    assert std.bytes.load_i32_be(b.view_of(), 12) == 14
+    let (im, id, ius) = decode_interval_bin(b.view_of())?
+    assert im == 14 && id == 3 && ius == 500
+
+    // 9. Array text quoting & NULL vs "NULL" decoding + binary array round-trip
+    b.clear()
+    b.push_byte('{')
+    encode_array_text_elem("a,b", mut b)
+    b.push_str(",NULL,")
+    encode_array_text_elem("null", mut b)
+    b.push_byte(',')
+    encode_array_text_elem("", mut b)
+    b.push_byte('}')
+    assert b.to_str()? == "{\"a,b\",NULL,\"null\",\"\"}"
+    let arr: Vec<Option<str>> = decode_array_text_1d(b.view_of())?
+    assert arr.len() == 4
+    assert arr[0] == .Some("a,b")
+    assert arr[1] == .None
+    assert arr[2] == .Some("null")
+    assert arr[3] == .Some("")
+    assert (try decode_array_text_1d(std.bytes.of_str("{1,2,}"))).is_err()
+
+    b.clear()
+    encode_array_bin_header(OID_INT4, 2, true, 1, mut b)
+    datarow_push_bytes([0u8, 0u8, 0u8, 42u8], mut b)
+    datarow_push_null(mut b)
+    let barr: BinaryArray1D = decode_array_bin_1d(b.view_of())?
+    assert barr.elem_oid == OID_INT4 && barr.lower_bound == 1 && barr.elems.len() == 2
+    assert barr.elems[1].is_none()
+
+    // 10. COPY binary header + trailer
+    b.clear()
+    encode_copy_binary_header(mut b)
+    encode_copy_binary_trailer(mut b)
+    assert parse_copy_binary_header(b.view_of())? == 19
+}
+
+test "parameter scanner handles quotes, comments, dollar-quotes, and sparse slots" {
+    let scan1: ParamScan = scan_and_validate_params("SELECT '$99', $$$$ $88 $$$$, /* $77 */ $1 + $2 -- $66\n", [])?
+    assert !scan1.is_empty && scan1.max_param == 2
+    assert (try scan_and_validate_params("SELECT $0", [])).is_err()
+    assert (try scan_and_validate_params("SELECT $2", [])).is_err()
+    // Sparse gap WITH explicit OID hint is valid
+    let scan2: ParamScan = scan_and_validate_params("SELECT $2", [OID_INT4, OID_INT4])?
+    assert scan2.max_param == 2
+    // Empty / comment-only SQL detected
+    let scan_empty: ParamScan = scan_and_validate_params("  -- hi\n ; /* nested /* c */ */ ; ", [])?
+    assert scan_empty.is_empty
+}
+
+test "extended query, transaction and COPY state machine invariants hold" {
+    provide { std.sys.Random.Live } {
+        // 1. Named duplicate Parse (42P05), Describe parameterized DML -> NoData (fixing pgwire bug!)
+        let sess: SessionState = SessionState.new(.V3_2, "alice", "lake")?
+        let dml: PreparedStmt = PreparedStmt {
+            name: "ins1",
+            sql: "INSERT INTO t VALUES ($1)",
+            kind: .Utility,
+            param_oids: [OID_INT4],
+            fields: [],
+            command_tag: "INSERT 0",
+            byte_cost: 64,
+        }
+        sess.put_statement(move dml)?
+        let dup: PreparedStmt = PreparedStmt {
+            name: "ins1",
+            sql: "SELECT 1",
+            kind: .Rows,
+            param_oids: [],
+            fields: [],
+            command_tag: "SELECT",
+            byte_cost: 32,
+        }
+        let dup_res = try sess.put_statement(move dup)
+        assert dup_res.is_err()
+
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        sess.describe_statement("ins1", mut out)?
+        // Must emit 't' (ParameterDescription, 11 bytes: 1+4+2+4) followed by 'n' (NoData, 5 bytes)!
+        let dv: [u8] = out.view_of()
+        assert dv.len == 16 && dv[0] == 't' && dv[11] == 'n'
+
+        // 2. Deferred invalid result format code in Bind -> echoed in Describe('P')
+        let sel: PreparedStmt = PreparedStmt {
+            name: "",
+            sql: "SELECT 1 AS x",
+            kind: .Rows,
+            param_oids: [],
+            fields: [FieldDesc.simple("x", OID_INT4)],
+            command_tag: "SELECT",
+            byte_cost: 48,
+        }
+        sess.put_statement(move sel)?
+        let pfmt0: Vec<i16> = []
+        let params0: Vec<Option<Vec<u8>>> = []
+        let rfmt_bad: Vec<i16> = [2i16]
+        sess.bind_portal("", "", move pfmt0, move params0, move rfmt_bad)?
+        out.clear()
+        sess.describe_portal("", mut out)?
+        // Check RowDescription has format_code == 2 at the last 2 bytes
+        let pv: [u8] = out.view_of()
+        assert pv[0] == 'T' && std.bytes.load_u16_be(pv, pv.len - 2) == 2u16
+
+        // 3. Missing portal -> 34000, missing statement -> 26000
+        let mp = try sess.describe_portal("no_such_portal", mut out)
+        assert mp.is_err()
+        let ms = try sess.describe_statement("no_such_stmt", mut out)
+        assert ms.is_err()
+
+        // 4. Transaction 'I' -> 'T' -> 'E', COMMIT in 'E' returns "ROLLBACK", transactional GUC rollback
+        sess.init_guc("TimeZone", "UTC")
+        sess.on_begin()
+        assert sess.tx_status == .InTransaction
+        sess.set_reportable_guc("TimeZone", "America/New_York")
+        assert sess.get_guc("TimeZone") == .Some("America/New_York")
+        out.clear()
+        sess.handle_error(ErrorInfo.error("22012", "division by zero"), true, mut out)
+        assert sess.tx_status == .Failed
+        assert sess.awaiting_sync
+        assert sess.get_guc("TimeZone") == .Some("UTC")
+        assert sess.should_skip_message(.Query { sql: "SELECT 1" })
+        assert !sess.should_skip_message(.Sync)
+        out.clear()
+        sess.handle_sync(mut out)
+        assert !sess.awaiting_sync
+        // Rolled-back TimeZone equals base "UTC", so no ParameterStatus emitted; only ReadyForQuery('E')
+        assert out.len() == 6 && out.view_of()[0] == 'Z' && out.view_of()[5] == 'E'
+        let end_tag: str = sess.on_tx_end(true)
+        assert end_tag == "ROLLBACK" && sess.tx_status == .Idle
+
+        // 5. SET LOCAL reverts on COMMIT unless superseded by non-local SET
+        sess.set_reportable_guc("application_name", "outer")
+        sess.on_begin()
+        sess.set_local_guc("application_name", "local_only")
+        assert sess.get_guc("application_name") == .Some("local_only")
+        let _ = sess.on_tx_end(true)
+        assert sess.get_guc("application_name") == .Some("outer")
+
+        sess.on_begin()
+        sess.set_local_guc("application_name", "local_first")
+        sess.set_reportable_guc("application_name", "persisted")
+        let _ = sess.on_tx_end(true)
+        assert sess.get_guc("application_name") == .Some("persisted")
+
+        // 6. Extended CopyIn ignores Sync/Flush and enters AwaitingSync on finish
+        sess.enter_copy_in(true)
+        assert sess.should_skip_message(.Sync)
+        assert sess.should_skip_message(.Flush)
+        assert !sess.should_skip_message(.CopyDone)
+        out.clear()
+        sess.finish_copy_in(3, mut out)
+        assert !sess.copy_in_active && sess.awaiting_sync
+    }
+}

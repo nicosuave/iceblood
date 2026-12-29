@@ -1,0 +1,734 @@
+/// PostgreSQL wire protocol helpers on top of `engine`:
+/// - Statement classification into PG `CommandComplete` tags (suppressing DuckDB's synthetic Count/Success tables)
+/// - Pure non-executing `Describe` (`describe_for_pg`) supporting unbound `$1..$N` parameters and preserving `Statement.kinds`/`said`
+/// - PG-aware execution (`execute_for_pg`) returning structured tags + optional row sets
+/// - Granular PostgreSQL SQLSTATE mapping from `engine.Error`
+namespace engine
+
+/// How a SQL statement maps onto PostgreSQL wire result semantics.
+@derive(Eq, Show)
+pub enum PgCommandKind {
+    /// Returns rows (`RowDescription` + `DataRow`s + `"<tag> <rows>"`, or bare `"<tag>"` for EXPLAIN/SHOW).
+    Rows { tag: str, include_count: bool }
+    /// Non-returning DML / CTAS / COPY whose `Answer` holds a 1x1 `"Count"` column.
+    Counted { tag: str }
+    /// DDL / TCL / SET / RESET / PREPARE / DEALLOCATE returning no rows (`NoData` in `Describe`).
+    Utility { tag: str }
+    /// `BEGIN` / `START TRANSACTION`.
+    Begin { reads: bool }
+    /// `COMMIT` / `END`.
+    Commit
+    /// `ROLLBACK` / `ABORT`.
+    Rollback
+}
+
+/// Column metadata exposed for PostgreSQL `RowDescription` (preserving `kinds` and `said` alongside `types`).
+pub struct PgColumnMeta {
+    pub name: str
+    pub typ: exec.Type
+    pub kind: exec.Type
+    pub said: str
+    pub shape: Vec<tabular.Part>
+}
+
+/// Result of non-executing `describe_for_pg`.
+pub struct PgStatementMeta {
+    pub kind: PgCommandKind
+    pub param_count: u64
+    pub param_types: Vec<exec.Type>
+    pub columns: Vec<PgColumnMeta>
+}
+
+/// Result of `execute_for_pg`: exact PG command tag and optional row-bearing `Answer`.
+pub struct PgExecAnswer {
+    pub tag: str
+    pub include_count: bool
+    pub rows: Option<Answer>
+}
+
+/// Classifies a single SQL statement into its PostgreSQL command kind and `$n` parameter count.
+pub fn classify_statement(given: str) -> (PgCommandKind, u64) fails { Error } {
+    let (s, wanted) = sql.parse_statement(given) catch { sql.SyntaxError { at, what } => fail syntax_error(given, at, what) }
+    (kind_of_statement(s), wanted)
+}
+
+priv fn kind_of_statement(s: sql.Statement) -> PgCommandKind {
+    match s {
+        .Query { .. } => .Rows { tag: "SELECT", include_count: true },
+        .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas | .ShowDatabases | .ShowIndexes { .. } => .Rows { tag: "SELECT", include_count: true },
+        .Explain { .. } => .Rows { tag: "EXPLAIN", include_count: false },
+        .Insert { .. } => .Counted { tag: "INSERT 0" },
+        .Update { .. } => .Counted { tag: "UPDATE" },
+        .Delete { .. } => .Counted { tag: "DELETE" },
+        .Merge { .. } => .Counted { tag: "MERGE" },
+        .Truncate { .. } => .Utility { tag: "TRUNCATE TABLE" },
+        .Change { returning, of, .. } => {
+            let base: str = match of {
+                .Insert { .. } => "INSERT 0",
+                .Update { .. } => "UPDATE",
+                .Delete { .. } => "DELETE",
+                .Merge { .. } => "MERGE",
+                _ => "SELECT",
+            }
+            if returning.len() > 0 {
+                .Rows { tag: base, include_count: true }
+            } else {
+                .Counted { tag: base }
+            }
+        }
+        .Stepped { of, .. } => kind_of_statement(of),
+        .CreateTable { make } => if make.query.len() > 0 { .Counted { tag: "SELECT" } } else { .Utility { tag: "CREATE TABLE" } },
+        .CreateSchema { .. } => .Utility { tag: "CREATE SCHEMA" },
+        .CreateView { .. } => .Utility { tag: "CREATE VIEW" },
+        .CreateIndex { .. } => .Utility { tag: "CREATE INDEX" },
+        .Reindex { .. } => .Utility { tag: "REINDEX" },
+        .DropIndex { .. } => .Utility { tag: "DROP INDEX" },
+        .CreateTrigger { .. } => .Utility { tag: "CREATE TRIGGER" },
+        .DropTrigger { .. } => .Utility { tag: "DROP TRIGGER" },
+        .RenameView { .. } => .Utility { tag: "ALTER VIEW" },
+        .CommentView { .. } => .Utility { tag: "COMMENT" },
+        .Drop { kind, .. } => match kind {
+            .Table => .Utility { tag: "DROP TABLE" },
+            .View => .Utility { tag: "DROP VIEW" },
+            .Schema => .Utility { tag: "DROP SCHEMA" },
+        },
+        .Alter { .. } => .Utility { tag: "ALTER TABLE" },
+        .Copy { .. } => .Counted { tag: "COPY" },
+        .Begin { reads } => .Begin { reads: reads },
+        .Commit => .Commit,
+        .Rollback => .Rollback,
+        .Keep { keep } => match keep {
+            .Option { .. } | .Variable { .. } => .Utility { tag: "SET" },
+            .ResetOption { .. } | .ResetVariable { .. } => .Utility { tag: "RESET" },
+            .Prepare { .. } => .Utility { tag: "PREPARE" },
+            .Deallocate { .. } => .Utility { tag: "DEALLOCATE" },
+            .CreateMacro { .. } => .Utility { tag: "CREATE FUNCTION" },
+            .DropMacro { .. } => .Utility { tag: "DROP FUNCTION" },
+            .CreateType { .. } => .Utility { tag: "CREATE TYPE" },
+            .DropType { .. } => .Utility { tag: "DROP TYPE" },
+            .CreateSequence { .. } => .Utility { tag: "CREATE SEQUENCE" },
+            .DropSequence { .. } => .Utility { tag: "DROP SEQUENCE" },
+            .OwnSequence { .. } => .Utility { tag: "ALTER SEQUENCE" },
+            .Comment { .. } => .Utility { tag: "COMMENT" },
+        },
+        .Maintain { .. } => .Rows { tag: "CALL", include_count: false },
+        _ => .Utility { tag: "OK" },
+    }
+}
+
+priv fn columns_from_prepared(p: Prepared) -> Vec<PgColumnMeta> {
+    let s: view Statement = p.statement
+    let out: Vec<PgColumnMeta> = []
+    let n: u64 = s.names.len()
+    let i: u64 = 0
+    while i < n {
+        let t: exec.Type = s.types[i]
+        let k: exec.Type = if i < s.kinds.len() { s.kinds[i] } else { t }
+        let said: str = if i < s.said.len() { s.said[i].clone() } else { t.name() }
+        let shape: Vec<tabular.Part> = match t {
+            .Nested(idx) => if idx.to_u64() < s.shapes.len() { s.shapes[idx.to_u64()].clone() } else { [] },
+            _ => [],
+        }
+        out.push(PgColumnMeta {
+            name: s.names[i].clone(),
+            typ: t,
+            kind: k,
+            said: said,
+            shape: shape,
+        })
+        i = i + 1
+    }
+    out
+}
+
+priv fn columns_from_tuples(names: Vec<str>, types: Vec<exec.Type>, shapes: Vec<Vec<tabular.Part>>) -> Vec<PgColumnMeta> {
+    let out: Vec<PgColumnMeta> = []
+    let i: u64 = 0
+    while i < names.len() {
+        let t: exec.Type = types[i]
+        let shape: Vec<tabular.Part> = match t {
+            .Nested(idx) => if idx.to_u64() < shapes.len() { shapes[idx.to_u64()].clone() } else { [] },
+            _ => [],
+        }
+        out.push(PgColumnMeta {
+            name: names[i].clone(),
+            typ: t,
+            kind: t,
+            said: t.name(),
+            shape: shape,
+        })
+        i = i + 1
+    }
+    out
+}
+
+priv fn pg_type_from_sql_name(t: sql.TypeName) -> Option<exec.Type> {
+    if t.lists > 0 { return .None }
+    let low: str = std.text.lower(t.name)
+    match low {
+        "bool" | "boolean" => .Some(.Bool),
+        "tinyint" | "int1" => .Some(.Whole(.I8)),
+        "smallint" | "int2" | "short" => .Some(.Whole(.I16)),
+        "int" | "integer" | "int4" | "signed" => .Some(.Whole(.I32)),
+        "bigint" | "int8" | "long" => .Some(.Int),
+        "utinyint" | "uint1" => .Some(.Whole(.U8)),
+        "usmallint" | "uint2" => .Some(.Whole(.U16)),
+        "uinteger" | "uint4" => .Some(.Whole(.U32)),
+        "ubigint" | "uint8" => .Some(.Whole(.U64)),
+        "real" | "float" | "float4" => .Some(.Single),
+        "double" | "double precision" | "float8" => .Some(.Double),
+        "decimal" | "numeric" | "dec" => {
+            let p: u32 = if t.params.len() >= 1 && t.params[0] <= 38 { t.params[0].to_u32() } else { 38u32 }
+            let sc: u32 = if t.params.len() >= 2 && t.params[1] <= 38 { t.params[1].to_u32() } else { 0u32 }
+            .Some(.Decimal { precision: p, scale: sc })
+        }
+        "date" => .Some(.Date),
+        "time" => .Some(.Time),
+        "timetz" | "time with time zone" => .Some(.TimeTz),
+        "timestamp" | "datetime" | "timestamp without time zone" => .Some(.Timestamp),
+        "timestamptz" | "timestamp with time zone" => .Some(.TimestampTz),
+        "interval" => .Some(.Interval),
+        "uuid" => .Some(.Uuid),
+        "bytea" | "blob" | "binary" | "varbinary" => .Some(.Blob),
+        "json" | "jsonb" => .Some(.Json),
+        "bit" | "varbit" => .Some(.Bit),
+        "text" | "varchar" | "char" | "bpchar" | "character varying" | "string" | "name" => .Some(.Text),
+        _ => .None,
+    }
+}
+
+priv struct PgTableCols {
+    priv name: str
+    priv cols: Vec<(str, exec.Type)>
+}
+
+priv fn pg_collect_paths_ref(r: sql.TableRef, mut out: Vec<Vec<str>>) {
+    match r {
+        .Table { path, .. } | .Past { path, .. } => out.push(path.clone()),
+        .Derived { query, .. } => pg_collect_paths_query(query, mut out),
+        .Join { left, right, .. } => {
+            pg_collect_paths_ref(left, mut out)
+            pg_collect_paths_ref(right, mut out)
+        }
+        .Pivot { source, .. } | .Unpivot { source, .. } | .Sampled { source, .. } => pg_collect_paths_ref(source, mut out),
+        .Match { spec } => pg_collect_paths_ref(spec.input, mut out),
+        _ => {}
+    }
+}
+
+priv fn pg_collect_paths_body(b: sql.Body, mut out: Vec<Vec<str>>) {
+    match b {
+        .Select { select } => {
+            for f in select.from { pg_collect_paths_ref(f, mut out) }
+        }
+        .Set { left, right, .. } => {
+            pg_collect_paths_body(left, mut out)
+            pg_collect_paths_body(right, mut out)
+        }
+        .Nested { query } => pg_collect_paths_query(query, mut out),
+        .Values { .. } => {}
+    }
+}
+
+priv fn pg_collect_paths_query(q: sql.Query, mut out: Vec<Vec<str>>) {
+    for cte in q.with {
+        for cq in cte.query { pg_collect_paths_query(cq, mut out) }
+    }
+    pg_collect_paths_body(q.body, mut out)
+}
+
+priv fn pg_collect_paths_stmt(s: sql.Statement, mut out: Vec<Vec<str>>) {
+    match s {
+        .Query { query } | .Describe { query } | .Summarize { query } => pg_collect_paths_query(query, mut out),
+        .Explain { of, .. } => pg_collect_paths_stmt(of, mut out),
+        .Change { with, of, .. } => {
+            for cte in with {
+                for cq in cte.query { pg_collect_paths_query(cq, mut out) }
+            }
+            pg_collect_paths_stmt(of, mut out)
+        }
+        .Insert { name, query, .. } => {
+            out.push(name.clone())
+            for q in query { pg_collect_paths_query(q, mut out) }
+        }
+        .Update { name, from, .. } => {
+            out.push(name.clone())
+            for f in from { pg_collect_paths_ref(f, mut out) }
+        }
+        .Delete { name, using, .. } => {
+            out.push(name.clone())
+            for u in using { pg_collect_paths_ref(u, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn pg_load_table_cols(s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Vec<PgTableCols>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    let paths: Vec<Vec<str>> = []
+    pg_collect_paths_stmt(s, mut paths)
+    let out: Vec<PgTableCols> = []
+    for p in paths {
+        if p.len() == 0 { continue }
+        let opened: Result<Vec<TableInfo>, Error> = try open_tables([p.clone()], mut lake, pool)
+        if opened is .Ok(infos) {
+            for ti in infos {
+                let cols: Vec<(str, exec.Type)> = []
+                for f in ti.table.fields {
+                    if f.inside || f.hidden { continue }
+                    let narrow: Option<exec.Type> = if f.typ is .Decimal { .. } { .None } else { whole_told(f) }
+                    let ct_opt: Option<exec.Type> = if f.id <= FIRST_CONSTANT && kind_named(f.label) is .Some(kind) {
+                        .Some(kind)
+                    } else if narrow is .Some(kind) {
+                        .Some(kind)
+                    } else {
+                        logical_type(f.typ)
+                    }
+                    if ct_opt is .Some(ct) {
+                        cols.push((std.text.lower(f.name), ct))
+                    }
+                }
+                let tname: str = std.text.lower(p[p.len() - 1])
+                out.push(PgTableCols { name: tname, cols: cols })
+            }
+        }
+    }
+    out
+}
+
+priv fn pg_lookup_col(tables: [PgTableCols], path: [str]) -> Option<exec.Type> {
+    if path.len == 0 { return .None }
+    let col: str = std.text.lower(path[path.len - 1])
+    if path.len >= 2 {
+        let tbl: str = std.text.lower(path[path.len - 2])
+        for t in tables {
+            if t.name == tbl {
+                for (cn, ct) in t.cols {
+                    if cn == col { return .Some(ct) }
+                }
+            }
+        }
+    }
+    for t in tables {
+        for (cn, ct) in t.cols {
+            if cn == col { return .Some(ct) }
+        }
+    }
+    .None
+}
+
+priv fn pg_lookup_table_cols(tables: [PgTableCols], name: [str]) -> Vec<(str, exec.Type)> {
+    if name.len == 0 { return [] }
+    let tname: str = std.text.lower(name[name.len - 1])
+    for t in tables {
+        if t.name == tname { return t.cols.clone() }
+    }
+    []
+}
+
+priv fn pg_expr_type(e: sql.Expr, tables: [PgTableCols]) -> Option<exec.Type> {
+    match e {
+        .Column { path, .. } => pg_lookup_col(tables, path),
+        .Cast { to, .. } => pg_type_from_sql_name(to),
+        .Bool(_) => .Some(.Bool),
+        .Text { .. } => .Some(.Text),
+        .Number { text } => if text.contains(".") || text.contains("e") || text.contains("E") { .Some(.Double) } else { .Some(.Whole(.I32)) },
+        .Interval { .. } => .Some(.Interval),
+        .Negate(x) => pg_expr_type(x, tables),
+        _ => .None,
+    }
+}
+
+priv fn pg_record_param(index: u64, typ: Option<exec.Type>, mut inferred: Vec<Option<exec.Type>>) {
+    if index < inferred.len() && inferred[index] is .None && typ is .Some(t) {
+        inferred[index] = .Some(t)
+    }
+}
+
+priv fn pg_infer_expr(e: sql.Expr, expected: Option<exec.Type>, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    match e {
+        .Parameter { index, .. } => pg_record_param(index, expected, mut inferred),
+        .Cast { arg, to } => {
+            let target: Option<exec.Type> = pg_type_from_sql_name(to)
+            pg_infer_expr(arg, target, tables, mut inferred)
+        }
+        .Not(x) => pg_infer_expr(x, .Some(.Bool), tables, mut inferred),
+        .Negate(x) => pg_infer_expr(x, expected, tables, mut inferred),
+        .IsNull { arg, .. } => pg_infer_expr(arg, .None, tables, mut inferred),
+        .Binary { op, left, right } => {
+            if op is .And | .Or {
+                pg_infer_expr(left, .Some(.Bool), tables, mut inferred)
+                pg_infer_expr(right, .Some(.Bool), tables, mut inferred)
+            } else if op == .Concat {
+                pg_infer_expr(left, .Some(.Text), tables, mut inferred)
+                pg_infer_expr(right, .Some(.Text), tables, mut inferred)
+            } else {
+                let lt: Option<exec.Type> = pg_expr_type(left, tables)
+                let rt: Option<exec.Type> = pg_expr_type(right, tables)
+                pg_infer_expr(left, rt, tables, mut inferred)
+                pg_infer_expr(right, lt, tables, mut inferred)
+            }
+        }
+        .Between { arg, lo, hi, .. } => {
+            let at: Option<exec.Type> = pg_expr_type(arg, tables)
+            let lt: Option<exec.Type> = pg_expr_type(lo, tables)
+            let ht: Option<exec.Type> = pg_expr_type(hi, tables)
+            let target: Option<exec.Type> = if at is .Some(_) { at } else if lt is .Some(_) { lt } else { ht }
+            pg_infer_expr(arg, target, tables, mut inferred)
+            pg_infer_expr(lo, target, tables, mut inferred)
+            pg_infer_expr(hi, target, tables, mut inferred)
+        }
+        .InList { arg, items, .. } => {
+            let at: Option<exec.Type> = pg_expr_type(arg, tables)
+            pg_infer_expr(arg, .None, tables, mut inferred)
+            for it in items {
+                pg_infer_expr(it, at, tables, mut inferred)
+            }
+        }
+        .Like { arg, pattern, .. } => {
+            pg_infer_expr(arg, .Some(.Text), tables, mut inferred)
+            pg_infer_expr(pattern, .Some(.Text), tables, mut inferred)
+        }
+        .Case { operand, whens, other } => {
+            let op_t: Option<exec.Type> = if operand.len() > 0 { pg_expr_type(operand[0], tables) } else { .None }
+            for o in operand { pg_infer_expr(o, .None, tables, mut inferred) }
+            let k: u64 = 0
+            while k + 1 < whens.len() {
+                let cond_t: Option<exec.Type> = if operand.len() > 0 { op_t } else { .Some(.Bool) }
+                pg_infer_expr(whens[k], cond_t, tables, mut inferred)
+                pg_infer_expr(whens[k + 1], expected, tables, mut inferred)
+                k = k + 2
+            }
+            for o in other { pg_infer_expr(o, expected, tables, mut inferred) }
+        }
+        .Call { call } => {
+            for a in call.args { pg_infer_expr(a, .None, tables, mut inferred) }
+            for (_, a) in call.named { pg_infer_expr(a, .None, tables, mut inferred) }
+            for f in call.filter { pg_infer_expr(f, .Some(.Bool), tables, mut inferred) }
+        }
+        .Row { items } => {
+            for it in items { pg_infer_expr(it, .None, tables, mut inferred) }
+        }
+        .InQuery { arg, query, .. } => {
+            pg_infer_expr(arg, .None, tables, mut inferred)
+            pg_infer_query(query, tables, mut inferred)
+        }
+        .Exists { query } | .Scalar { query } => pg_infer_query(query, tables, mut inferred),
+        _ => {}
+    }
+}
+
+priv fn pg_infer_ref(r: sql.TableRef, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    match r {
+        .Derived { query, .. } => pg_infer_query(query, tables, mut inferred),
+        .Join { left, right, on, .. } => {
+            pg_infer_ref(left, tables, mut inferred)
+            pg_infer_ref(right, tables, mut inferred)
+            for e in on { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+        }
+        .Function { args, named, .. } => {
+            for a in args { pg_infer_expr(a, .None, tables, mut inferred) }
+            for (_, a) in named { pg_infer_expr(a, .None, tables, mut inferred) }
+        }
+        .Pivot { source, .. } | .Unpivot { source, .. } | .Sampled { source, .. } => pg_infer_ref(source, tables, mut inferred),
+        .Match { spec } => pg_infer_ref(spec.input, tables, mut inferred),
+        _ => {}
+    }
+}
+
+priv fn pg_infer_body(b: sql.Body, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    match b {
+        .Select { select } => {
+            for f in select.from { pg_infer_ref(f, tables, mut inferred) }
+            for item in select.items { pg_infer_expr(item.expr, .None, tables, mut inferred) }
+            for e in select.filter { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+            for e in select.having { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+            for e in select.qualify { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+        }
+        .Set { left, right, .. } => {
+            pg_infer_body(left, tables, mut inferred)
+            pg_infer_body(right, tables, mut inferred)
+        }
+        .Values { rows } => {
+            for row in rows {
+                for e in row { pg_infer_expr(e, .None, tables, mut inferred) }
+            }
+        }
+        .Nested { query } => pg_infer_query(query, tables, mut inferred),
+    }
+}
+
+priv fn pg_infer_query(q: sql.Query, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    for cte in q.with {
+        for cq in cte.query { pg_infer_query(cq, tables, mut inferred) }
+    }
+    pg_infer_body(q.body, tables, mut inferred)
+    for o in q.order { pg_infer_expr(o.expr, .None, tables, mut inferred) }
+    for l in q.limit { pg_infer_expr(l, .Some(.Int), tables, mut inferred) }
+    for off in q.offset { pg_infer_expr(off, .Some(.Int), tables, mut inferred) }
+}
+
+priv fn pg_infer_stmt(s: sql.Statement, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    match s {
+        .Query { query } | .Describe { query } | .Summarize { query } => pg_infer_query(query, tables, mut inferred),
+        .Explain { of, .. } => pg_infer_stmt(of, tables, mut inferred),
+        .Change { with, returning, of } => {
+            for cte in with {
+                for cq in cte.query { pg_infer_query(cq, tables, mut inferred) }
+            }
+            pg_infer_stmt(of, tables, mut inferred)
+            for item in returning { pg_infer_expr(item.expr, .None, tables, mut inferred) }
+        }
+        .Insert { name, columns, query, .. } => {
+            let tcols: Vec<(str, exec.Type)> = pg_lookup_table_cols(tables, name)
+            let target_types: Vec<Option<exec.Type>> = []
+            if columns.len() > 0 {
+                for cn in columns {
+                    let low: str = std.text.lower(cn)
+                    let found: Option<exec.Type> = for (tc, tt) in tcols {
+                        if tc == low { break .Some(tt) }
+                    } else { .None }
+                    target_types.push(found)
+                }
+            } else {
+                for (_, tt) in tcols { target_types.push(.Some(tt)) }
+            }
+            for q in query {
+                if q.body is .Values { rows } {
+                    for row in rows {
+                        for j in 0..row.len() {
+                            let exp: Option<exec.Type> = if j < target_types.len() { target_types[j] } else { .None }
+                            pg_infer_expr(row[j], exp, tables, mut inferred)
+                        }
+                    }
+                } else {
+                    pg_infer_query(q, tables, mut inferred)
+                }
+            }
+        }
+        .Update { name, sets, from, filter, .. } => {
+            let tcols: Vec<(str, exec.Type)> = pg_lookup_table_cols(tables, name)
+            for f in from { pg_infer_ref(f, tables, mut inferred) }
+            for a in sets {
+                let low: str = std.text.lower(a.column)
+                let col_t: Option<exec.Type> = for (tc, tt) in tcols {
+                    if tc == low { break .Some(tt) }
+                } else { .None }
+                for v in a.value { pg_infer_expr(v, col_t, tables, mut inferred) }
+            }
+            for e in filter { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+        }
+        .Delete { using, filter, .. } => {
+            for u in using { pg_infer_ref(u, tables, mut inferred) }
+            for e in filter { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+        }
+        _ => {}
+    }
+}
+
+/// Pure non-executing `Describe` for PostgreSQL Extended Query (`Parse` / `Describe('S')`).
+/// Accepts unbound `$1..$N` parameters with optional OID-derived `param_hints` and never
+/// executes side-effecting statements.
+pub fn describe_for_pg(
+    given: str,
+    param_hints: Vec<Option<exec.Type>>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PgStatementMeta needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let text: str = given.clone()
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let kind: PgCommandKind = kind_of_statement(s)
+
+    let total_params: u64 = std.num.max(wanted, param_hints.len())
+    let inferred: Vec<Option<exec.Type>> = [if idx < param_hints.len() { param_hints[idx] } else { .None } for idx in 0..total_params]
+
+    s = lake.fill_in(s, text, [], Limits {})?
+    if s is .Execute { call } {
+        let (of, own) = lake.executed(call, text, Limits {})?
+        s = move of
+        text = move own
+    }
+
+    if total_params > 0 {
+        let needs_infer: bool = for h in inferred {
+            if h is .None { break true }
+        } else { false }
+        if needs_infer {
+            let table_cols: Vec<PgTableCols> = pg_load_table_cols(s, mut lake, pool)
+            pg_infer_stmt(s, table_cols, mut inferred)
+        }
+    }
+
+    let known: Vec<exec.Ex> = []
+    let param_types: Vec<exec.Type> = []
+    for i in 0..total_params {
+        let pt: exec.Type = inferred[i] ?? .Null
+        known.push(exec.Ex.null(pt))
+        param_types.push(if pt == .Null { .Text } else { pt })
+    }
+
+    if s is .Stepped { steps, of } {
+        s = without_steps(steps, of, text, known, mut lake, pool)?
+    }
+
+    let columns: Vec<PgColumnMeta> = match s {
+        .Query { query } => columns_from_prepared(prepare_query(query, text, known, mut lake, pool, scan.ScanOptions {}, true)?),
+        .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas | .ShowDatabases | .ShowIndexes { .. } => {
+            let (ns, ts, sh) = shape_shown(s)
+            columns_from_tuples(ns, ts, sh)
+        }
+        .Change { with, returning, of } => {
+            if returning.len() == 0 {
+                []
+            } else {
+                let j = Job { text: text.clone(), known: move known, limits: Limits {}, with: with.clone(), returning: returning.clone() }
+                let (p, first): (Prepared, u64) = prepare_change(j, of, mut lake, pool)?
+                let all: Vec<PgColumnMeta> = columns_from_prepared(p)
+                let slice: Vec<PgColumnMeta> = []
+                let k: u64 = first
+                while k < all.len() {
+                    slice.push(PgColumnMeta {
+                        name: all[k].name.clone(),
+                        typ: all[k].typ,
+                        kind: all[k].kind,
+                        said: all[k].said.clone(),
+                        shape: all[k].shape.clone(),
+                    })
+                    k = k + 1
+                }
+                slice
+            }
+        }
+        .Explain { .. } => [
+            PgColumnMeta { name: "explain_key", typ: .Text, kind: .Text, said: "VARCHAR", shape: [] },
+            PgColumnMeta { name: "explain_value", typ: .Text, kind: .Text, said: "VARCHAR", shape: [] },
+        ],
+        .Maintain { task } => {
+            let (ns, ts) = upkeep_columns(task)?
+            columns_from_tuples(ns, ts, [])
+        }
+        // Non-returning DML, DDL, TCL, SET/RESET/PREPARE/DEALLOCATE -> NoData!
+        _ => [],
+    }
+
+    PgStatementMeta {
+        kind: kind,
+        param_count: total_params,
+        param_types: param_types,
+        columns: columns,
+    }
+}
+
+/// Executes a single SQL statement for PostgreSQL wire clients, separating row-bearing results
+/// from counted DML (`INSERT 0 N`, `UPDATE N`, `DELETE N`, `MERGE N`) and utility tags.
+pub fn execute_for_pg(
+    given: str,
+    values: Vec<Value>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    lim: Limits = Limits {},
+) -> PgExecAnswer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (kind, _wanted) = classify_statement(given)?
+    match kind {
+        .Begin { reads } => {
+            lake.begin(reads)?
+            return PgExecAnswer { tag: "BEGIN", include_count: false, rows: .None }
+        }
+        .Commit => {
+            let tag: str = lake.end_pg(true, pool)?
+            return PgExecAnswer { tag: tag, include_count: false, rows: .None }
+        }
+        .Rollback => {
+            let tag: str = lake.end_pg(false, pool)?
+            return PgExecAnswer { tag: tag, include_count: false, rows: .None }
+        }
+        _ => {}
+    }
+
+    pg_answer(kind, execute_within(given, values, mut lake, pool, lim, .None)?)
+}
+
+/// The answer to a statement of this kind as PostgreSQL tells it.
+pub fn pg_answer(kind: PgCommandKind, move a: Answer) -> PgExecAnswer needs { std.sys.Fs, std.tasks.Tasks } {
+    match kind {
+        .Rows { tag, include_count } => return PgExecAnswer { tag: tag.clone(), include_count: include_count, rows: .Some(move a) },
+        _ => {}
+    }
+    let n: i64 = if a.rows() > 0 && a.ids.len() > 0 && a.column(0).has(0) { a.column(0).vals[0] } else { 0 }
+    a.close()
+    PgExecAnswer { tag: match kind { .Counted { tag } => "$tag $n", .Utility { tag } => tag.clone(), _ => "OK" }, include_count: false, rows: .None }
+}
+
+/// Maps an `engine.Error` to a granular 5-character PostgreSQL SQLSTATE code and message.
+pub fn pg_sqlstate_of(e: Error) -> (str, str) {
+    match e {
+        .Query { what, .. } => {
+            let low: str = std.text.lower(what)
+            let code: str = if low.contains("current transaction is aborted") {
+                "25P02"
+            } else if low.contains("no column") || low.contains("unknown column") || low.contains("doesn't have a column") {
+                "42703"
+            } else if low.contains("ambiguous") {
+                "42702"
+            } else if low.contains("no function") || low.contains("unknown function") {
+                "42883"
+            } else if low.contains("expected ") || low.contains("unexpected ") || low.contains("unterminated ") || low.contains("syntax") {
+                "42601"
+            } else if low.contains("no table") || low.contains("doesn't exist") {
+                "42P01"
+            } else {
+                "42601"
+            }
+            (code, what.clone())
+        }
+        .Unsupported { what } => ("0A000", "not supported yet: $what"),
+        .Overflow { what } => ("22003", "out of range: $what"),
+        .Value { what } => {
+            let low: str = std.text.lower(what)
+            let code: str = if low.contains("division by zero") || low.contains("divide by zero") {
+                "22012"
+            } else if low.contains("json") {
+                "22032"
+            } else {
+                "22P02"
+            }
+            (code, what.clone())
+        }
+        .MissingValues { wanted, given } => ("42P02", values_text(wanted, given)),
+        .ExtraValues { wanted, given } => ("08P01", values_text(wanted, given)),
+        .ReadOnly => ("25006", "this server is read-only"),
+        .Memory { what } => ("53200", what.clone()),
+        .Disk { what } => ("58030", what.clone()),
+        .Trial => ("57014", "statement trial expired"),
+        .Catalog { error } => match error {
+            .NoTable { .. } => ("42P01", reason(e)),
+            .NoSpace { .. } => ("3F000", reason(e)),
+            .ReadOnly => ("25006", reason(e)),
+            _ => ("58030", reason(e)),
+        },
+        .Scan { error } => match error {
+            .Cancelled => ("57014", "canceling statement due to user request"),
+            .NoVersion { .. } => ("42P01", reason(e)),
+            .Column { .. } => ("0A000", reason(e)),
+            .Json { .. } => ("22032", reason(e)),
+            .Store { error: se } => match se {
+                .Unwritten { .. } => ("53100", reason(e)),
+                .TooLarge { .. } => ("54000", reason(e)),
+                _ => if missing_table(se) is .Some(_) { ("42P01", reason(e)) } else { ("58030", reason(e)) },
+            },
+            _ => ("58030", reason(e)),
+        },
+        .Ledger { error } => match error {
+            .Conflict { .. } => ("40001", reason(e)),
+            .Exists { .. } => ("42P07", reason(e)),
+            .NoTable { .. } => ("42P01", reason(e)),
+            .Unsupported { .. } => ("0A000", reason(e)),
+            .Unsure { .. } | .Partly { .. } => ("08007", reason(e)),
+            .Wrong { .. } => ("42601", reason(e)),
+            _ => ("58030", reason(e)),
+        },
+        .Numbers { .. } => ("40001", reason(e)),
+        .Forbidden { .. } => ("42501", reason(e)),
+    }
+}

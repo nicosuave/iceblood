@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Who may sign in, what a session may do, which settings are refused, how COPY reads its rows, and what a client can hold.
+
+Usage: python3 tests/pgwire/sessions.py ICEBLOOD_BINARY
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from wire import PgServer, make_bind, make_copy_data, make_copy_done, make_execute, make_msg, make_parse, make_query, make_startup, make_sync, PgConn, parse_command_tag, parse_data_row, parse_error_fields
+
+failed = 0
+
+
+def check(what, ok, got=""):
+    global failed
+    if not ok:
+        failed += 1
+    print(("ok    " if ok else "WRONG ") + what + ("" if ok else f": {str(got)[:500]}"), flush=True)
+
+
+def rows(msgs):
+    return [[None if v is None else v.decode() for v in parse_data_row(b)] for t, b in msgs if t == b"D"]
+
+
+def error(msgs):
+    return next((parse_error_fields(b).get("C") for t, b in msgs if t == b"E"), None)
+
+
+def tags(msgs):
+    return [parse_command_tag(b) for t, b in msgs if t == b"C"]
+
+
+def copy_in(c, statement, *parts):
+    c.sendall(make_query(statement))
+    t, b = c.read_msg()
+    if t == b"E":
+        return [(t, b)] + c.read_until_rfq()
+    assert t == b"G", (t, b)
+    for p in parts:
+        c.sendall(make_copy_data(p))
+    c.sendall(make_copy_done())
+    return c.read_until_rfq()
+
+
+def settings(srv):
+    c = srv.connect()
+    for text, code in [
+        ("SET search_path = other", "0A000"), ("SET search_path TO \"$user\", public", None), ("SET search_path = main, pg_catalog", None),
+        ("SET no_such_setting = 1", "42704"), ("SET jit = off", None), ("SET my.own = 'x'", None), ("SET standard_conforming_strings = off", "0A000"),
+        ("SET NAMES 'LATIN1'", "0A000"), ("SET NAMES 'UTF8'", None), ("SET client_encoding TO latin1", "0A000"), ("SET ROLE admin", "42501"), ("SET ROLE NONE", None),
+        ("SET SESSION AUTHORIZATION admin", "42501"), ("SET server_version = '1'", "55P02"), ("SET TimeZone", "42601"), ("SET TimeZone = ", "42601"),
+        ("SET TIME ZONE 'Nowhere/Else'", "22023"), ("LISTEN x", "0A000"), ("COMMIT AND CHAIN", "0A000"), ("COMMIT PREPARED 'x'", "0A000"), ("COMMIT nonsense", "42601"),
+        ("BEGIN ISOLATION LEVEL SERIALIZABLE", "0A000"), ("SAVEPOINT a", "25P01"), ("SET transaction_timeout = '5s'", "0A000"), ("SET transaction_timeout = 0", None),
+        ("SELECT set_config('search_path', 'other', false)", "0A000"), ("SELECT set_config('search_path', '', false)", None), ("SET DateStyle = 'ISO', 'DMY'", None),
+        ("SET /* a */ TimeZone /* b */ = 'UTC' -- c", None),
+    ]:
+        got = error(c.query(text))
+        check(text, got == code, got)
+    c.query("SELECT set_config('application_name', 'here', false)")
+    check("set_config sets", rows(c.query("SHOW application_name")) == [["here"]])
+    c.query("RESET application_name")
+    check("RESET goes back", rows(c.query("SHOW application_name")) == [[""]])
+    c.query("SET TimeZone = 'America/New_York'")
+    got = rows(c.query("SELECT CAST(TIMESTAMPTZ '2024-01-15 12:00:00+00' AS DATE), hour(TIMESTAMPTZ '2024-01-15 03:00:00+00'), TIMESTAMPTZ '2024-01-15 12:00:00'"))
+    check("a session's zone counts in the engine", got == [["2024-01-15", "22", "2024-01-15 12:00:00-05"]], got)
+    other = srv.connect()
+    got = rows(other.query("SELECT hour(TIMESTAMPTZ '2024-01-15 03:00:00+00')"))
+    check("and in no other session", got == [["3"]], got)
+    other.close()
+    c.close()
+    for params, code in [([("search_path", "other")], "0A000"), ([("TimeZone", "Nowhere/Else")], "22023"), ([("options", "-c search_path=other")], "0A000")]:
+        k = PgConn("127.0.0.1", srv.pg_port)
+        got = error(k.startup_and_auth(password=srv.token, extra_params=params))
+        check(f"startup with {params[0]}", got == code, got)
+        k.close()
+
+
+def transactions(srv):
+    c = srv.connect()
+    c.query("CREATE TABLE tx (a INT)")
+    for begin in ["BEGIN READ ONLY", "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ,\n READ  /* x */ ONLY", "START TRANSACTION READ ONLY"]:
+        c.query(begin)
+        got = error(c.query("INSERT INTO tx VALUES (1)"))
+        check(f"{begin!r} refuses a change", got == "25006", got)
+        c.query("ROLLBACK")
+    for text in ["SET TRANSACTION READ ONLY", "SET transaction_read_only = on"]:
+        c.query("BEGIN")
+        c.query(text)
+        got = [error(c.query("DELETE FROM tx"))]
+        c.query("ROLLBACK")
+        check(f"{text} refuses a change", got == ["25006"], got)
+    c.query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+    got = [error(c.query("INSERT INTO tx VALUES (1)")), error(copy_in(c, "COPY tx FROM STDIN", b"1\n")), error(c.query("COPY (DELETE FROM tx RETURNING a) TO STDOUT")), error(c.query("EXPLAIN ANALYZE DELETE FROM tx"))]
+    check("a read-only session changes nothing", got == ["25006"] * 4, got)
+    c.query("BEGIN READ WRITE")
+    got = error(c.query("INSERT INTO tx VALUES (1)"))
+    check("READ WRITE overrides that", got is None, got)
+    c.query("COMMIT")
+    c.query("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+    c.query("BEGIN")
+    c.query("INSERT INTO tx VALUES (2)")
+    got = [error(c.query("SAVEPOINT s")), error(c.query("ROLLBACK WORK TO s"))]
+    check("ROLLBACK WORK TO is refused and rolls nothing back by itself", got == [None, "0A000"], got)
+    got = c.query("COMMIT")
+    check("then the transaction has failed", tags(got) == ["ROLLBACK"], got)
+    check("and only the committed row is there", rows(c.query("SELECT a FROM tx")) == [["1"]])
+    c.close()
+
+
+def copies(srv):
+    c = srv.connect()
+    c.query("CREATE TABLE cp (a INT, b VARCHAR)")
+    c.query('CREATE TABLE "od,d" ("x,y" INT, "t(" VARCHAR)')
+
+    def loaded(statement, data, table="cp", order="ALL"):
+        c.query(f"DELETE FROM {table}")
+        # In parts of three bytes, so that everything is cut somewhere.
+        msgs = copy_in(c, statement, *[data[i:i + 3] for i in range(0, len(data), 3)])
+        return error(msgs) or rows(c.query(f"SELECT * FROM {table} ORDER BY {order}"))
+
+    for what, statement, data, want in [
+        ("text escapes", "COPY cp FROM STDIN", b"1\ta\\tb\\\\c\\x41\\101\n2\t\\N\n3\tline\\\nbreak\n\\.\nignored\n", [["1", "a\tb\\cAA"], ["2", None], ["3", "line\nbreak"]]),
+        ("a backslash that isn't an escape", "COPY cp FROM STDIN", b"1\t\\q\n", [["1", "q"]]),
+        ("legacy options", "COPY cp FROM stdin WITH DELIMITER AS E'\\t' NULL AS E'\\\\N'", b"1\t\\N\n", [["1", None]]),
+        ("a delimiter in quotes", "COPY cp FROM STDIN (FORMAT csv)", b'1,"a,b"\n2,"say ""hi"""\n3,\n4,""\n', [["1", "a,b"], ["2", 'say "hi"'], ["3", None], ["4", ""]]),
+        ("quotes within a value", "COPY cp FROM STDIN CSV", b'1,ab"c,d"ef\n', [["1", "abc,def"]]),
+        ("line breaks in quotes", "COPY cp FROM STDIN CSV", b'1,"a\nb"\r\n2,x\r\n', [["1", "a\nb"], ["2", "x"]]),
+        ("an escape of its own", "COPY cp FROM STDIN (FORMAT csv, ESCAPE '\\')", b'1,"a\\"b\\\\"\n', [["1", 'a"b\\']]),
+        ("bytes that the server uses itself", "COPY cp FROM STDIN", b"1\t\x01\x02\x03\x04\n2\t\x03\n3\t\x044\x041\x01\n4\t\\N\n5\tit's '' \n", [["1", "\1\2\3\4"], ["2", "\3"], ["3", "\x044\x041\1"], ["4", None], ["5", "it's '' "]]),
+        ("a header", "COPY cp FROM STDIN WITH CSV HEADER", b"a,b\n1,x\n", [["1", "x"]]),
+        ("no last line break", "COPY cp (b, a) FROM STDIN (DELIMITER '|')", b"x|1", [["1", "x"]]),
+        ("an empty line", "COPY cp FROM STDIN", b"1\ta\n\n2\tb\n", "22P04"),
+        ("too few values", "COPY cp FROM STDIN", b"1\n", "22P04"), ("too many values", "COPY cp FROM STDIN", b"1\ta\tb\n", "22P04"),
+        ("a trailing delimiter", "COPY cp FROM STDIN", b"1\t\n", [["1", ""]]), ("bad UTF-8", "COPY cp FROM STDIN", b"1\t\\xff\n", "22021"), ("an open quote", "COPY cp FROM STDIN CSV", b'1,"a\n', "22P04"),
+        ("an unknown option", "COPY cp FROM STDIN (FORCE_NULL (b))", b"", "0A000"), ("WHERE", "COPY cp FROM STDIN WHERE a > 1", b"", "0A000"), ("a file", "COPY cp FROM '/etc/passwd'", b"", "42501"),
+        ("a program", "COPY cp FROM PROGRAM 'id'", b"", "42501"), ("another encoding", "COPY cp FROM STDIN (ENCODING 'latin1')", b"", "0A000"),
+    ]:
+        got = loaded(statement, data)
+        check(f"COPY: {what}", got == want, got)
+    got = loaded('COPY "od,d" ("t(", "x,y") FROM STDIN CSV', b"v,7\n", '"od,d"')
+    check("COPY: names in quotes", got == [["7", "v"]], got)
+    c.query("DELETE FROM cp")
+    c.query("INSERT INTO cp VALUES (1, ''), (2, NULL), (3, 'q\"t'), (4, '\\.')")
+    msgs = c.query("COPY (SELECT * FROM cp ORDER BY a) TO STDOUT (FORMAT csv, HEADER)")
+    got = b"".join(b for t, b in msgs if t == b"d")
+    check("COPY TO: NULL and empty texts differ", got == b'a,b\n1,""\n2,\n3,"q""t"\n4,"\\."\n', got)
+    n = 600_000
+    data = b"".join(b"%d\tvalue %d\n" % (i, i) for i in range(n))
+    c.query("DELETE FROM cp")
+    began = time.time()
+    msgs = copy_in(c, "COPY cp FROM STDIN", *[data[i:i + 65536] for i in range(0, len(data), 65536)])
+    took = time.time() - began
+    got = [tags(msgs), rows(c.query("SELECT count(*), sum(a) FROM cp"))]
+    check(f"COPY: {n} rows in {took:.1f} s", got == [[f"COPY {n}"], [[str(n), str(n * (n - 1) // 2)]]], got)
+    msgs = copy_in(c, "COPY cp FROM STDIN", data, b"bad\n")
+    check("COPY: all rows or none", error(msgs) == "22P04" and rows(c.query("SELECT count(*) FROM cp")) == [[str(n)]], msgs)
+    c.close()
+
+
+def limits(srv):
+    c = srv.connect()
+    c.sendall(make_parse("", "SELECT i, repeat('x', 1000) FROM range(200000) t(i)") + make_bind("", "") + make_execute("", 10) + make_sync())
+    got = error(c.read_until_rfq())
+    check("rows that wait to be fetched are bounded", got == "53200", got)
+    check("the session goes on", rows(c.query("SELECT 1")) == [["1"]])
+    c.query("SET statement_timeout = '300ms'")
+    began = time.time()
+    got = error(c.query("SELECT count(*) FROM range(3000000000) a(i) WHERE i % 7 = 3"))
+    check("statement_timeout", got == "57014" and time.time() - began < 5, got)
+    check("then the next statement runs", rows(c.query("SELECT 2")) == [["2"]])
+    c.close()
+    gone = [srv.connect() for _ in range(8)]
+    for g in gone:
+        g.sendall(make_query("SELECT count(*) FROM range(300000000000) a(i) WHERE i % 7 = 3"))
+    time.sleep(1)
+    for g in gone:
+        g.close()
+    c = srv.connect()
+    began = time.time()
+    got = rows(c.query("SELECT 3"))
+    check("queries of clients that left stop", got == [["3"]] and time.time() - began < 8, (got, time.time() - began))
+    c.close()
+    slow = [srv.connect() for _ in range(6)]
+    for g in slow:
+        g.sendall(make_query("SELECT i, repeat('x', 100) FROM range(300000) t(i)"))
+    time.sleep(1)
+    c = srv.connect()
+    began = time.time()
+    got = rows(c.query("SELECT 4"))
+    check("clients that don't read hold no engine", got == [["4"]] and time.time() - began < 8, (got, time.time() - began))
+    c.close()
+    for g in slow:
+        g.close()
+    k = PgConn("127.0.0.1", srv.pg_port)
+    k.sendall(b"Q\x00\x00\x00")
+    k.close()
+    k = PgConn("127.0.0.1", srv.pg_port)
+    k.sendall(make_startup(3, 0, [("user", "x")]) + b"p\x3f\xff\xff\xff")
+    try:
+        seen = b""
+        while True:
+            part = k.sock.recv(65536)
+            if not part:
+                break
+            seen += part
+        closed = True
+    except Exception as e:
+        closed = f"{type(e).__name__}"
+    check("a long message before the password ends the connection", closed is True or srv.token is None, closed)
+    k.close()
+
+
+def crowds(srv):
+    silent = [socket.create_connection(("127.0.0.1", srv.pg_port), timeout=10) for _ in range(600)]
+    time.sleep(1.2)
+    began = time.time()
+    c = srv.connect()
+    check("silent connections make room for a client", rows(c.query("SELECT 1")) == [["1"]] and time.time() - began < 5, time.time() - began)
+    c.close()
+    for k in silent:
+        k.close()
+    came = []
+
+    def client():
+        k = srv.connect()
+        came.append(rows(k.query("SELECT 5")))
+        k.close()
+
+    crowd = [threading.Thread(target=client) for _ in range(300)]
+    for t in crowd:
+        t.start()
+    for t in crowd:
+        t.join()
+    check("300 clients at once all sign in", came == [[["5"]]] * 300, len(came))
+
+
+def hashed(binary, password):
+    return json.loads(subprocess.run([binary, "auth", "hash-password"], input=password, capture_output=True, text=True, check=True).stdout)
+
+
+def logins(binary):
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "auth.json")
+        users = {
+            "reader": {**hashed(binary, "read it"), "scopes": ["query:execute"]},
+            "writer": {**hashed(binary, "write it"), "scopes": ["query:execute", "query:mutate", "transaction:manage"]},
+        }
+        with open(path, "w") as f:
+            json.dump({"users": users}, f)
+        with PgServer(binary, token="the server's own", tls=False, extra_args=["--auth-config", path]) as srv:
+            def sign_in(user, password):
+                k = PgConn("127.0.0.1", srv.pg_port)
+                msgs = k.startup_and_auth(user=user, password=password)
+                return k, error(msgs)
+            w, got = sign_in("writer", "write it")
+            check("a user signs in", got is None, got)
+            check("current_user", rows(w.query("SELECT current_user")) == [["writer"]], rows(w.query("SELECT current_user")))
+            check("a writer writes", error(w.query("CREATE TABLE u (a INT)")) is None)
+            w.query("BEGIN")
+            w.query("INSERT INTO u VALUES (1)")
+            check("in a transaction too", error(w.query("COMMIT")) is None and rows(w.query("SELECT a FROM u")) == [["1"]])
+            r, got = sign_in("reader", "read it")
+            check("a reader signs in", got is None, got)
+            check("a reader reads", rows(r.query("SELECT a FROM u")) == [["1"]])
+            got = [error(r.query(q)) for q in ["INSERT INTO u VALUES (2)", "DROP TABLE u", "BEGIN", "EXPLAIN ANALYZE DELETE FROM u", "COPY (DELETE FROM u RETURNING a) TO STDOUT"]]
+            check("a reader changes nothing", got == ["42501"] * 5, got)
+            got = error(copy_in(r, "COPY u FROM STDIN", b"3\n"))
+            check("a reader's COPY neither", got == "42501", got)
+            t, got = sign_in("anyone", "the server's own")
+            check("the server's token is a password", got is None and error(t.query("SELECT 1")) is None, got)
+            for k in (w, r, t):
+                k.close()
+            first = [sign_in("writer", "read it")[1], sign_in("nobody", "read it")[1], sign_in("reader", "")[1]]
+            check("wrong passwords", first == ["28P01"] * 3, first)
+            for _ in range(20):
+                k, got = sign_in("reader", "guess")
+                k.close()
+            check("guessing is slowed down", got == "53300", got)
+        with PgServer(binary, token=None, tls=False, extra_args=["--auth-config", path]) as srv:
+            k = PgConn("127.0.0.1", srv.pg_port)
+            got = error(k.startup_and_auth(user="nobody", password="x"))
+            check("without a token nobody else comes in", got == "28P01", got)
+            k.close()
+
+
+def main():
+    binary = os.path.abspath(sys.argv[1])
+    with PgServer(binary, token="session-token", tls=False, queries=4) as srv:
+        for part in (settings, transactions, copies, limits, crowds):
+            part(srv)
+    logins(binary)
+    with PgServer(binary, token=None, tls=False, allow_writes=False) as srv:
+        c = srv.connect()
+        c.query("BEGIN")
+        got = [error(c.query("CREATE TABLE no (a INT)")), error(c.query("ROLLBACK")), error(c.query("CREATE TABLE no (a INT)")), error(c.query("BEGIN READ WRITE"))]
+        check("a server that only reads", got == ["25006", None, "25006", "25006"], got)
+        c.close()
+    print("sessions.py: " + ("ALL PASSED" if failed == 0 else f"{failed} WRONG"))
+    sys.exit(failed != 0)
+
+
+if __name__ == "__main__":
+    main()

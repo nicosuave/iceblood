@@ -1,0 +1,1310 @@
+/// PostgreSQL wire protocol connection handler (`--pg-listen`).
+/// Integrates STARTTLS + PG 17 direct TLS (ALPN `"postgresql"`), SCRAM-SHA-256(-PLUS),
+/// CancelRequest, Simple & Extended Query, portal pagination, transactions, and COPY.
+namespace server
+
+/// What the sessions of PostgreSQL clients share. Who may come in is in [[AuthState]].
+pub struct PgShared {
+    pub cancels: std.sync.Mutex<PgCancels>
+    /// Bytes of rows that wait in this process for clients that fetch them in parts.
+    pub kept: std.sync.Atomic<u64>
+    pub cert_hash: Option<Vec<u8>>
+    pub has_tls: bool
+}
+
+pub fn PgShared.new(has_tls: bool = false, cert_hash: Option<Vec<u8>> = .None) -> PgShared {
+    PgShared { cancels: std.sync.Mutex.new<PgCancels>(PgCancels.new()), kept: std.sync.Atomic.new(0u64), cert_hash: cert_hash.clone(), has_tls: has_tls }
+}
+
+pub fn PgShared.close(move p: PgShared) {
+    let PgShared { cancels, .. } = move p
+    let _ = cancels.into_inner()
+}
+
+/// The longest message of a client that has signed in. An engine takes no longer request, and this is a part of one.
+priv const PG_MOST_MESSAGE: u64 = MAX_BODY - 65_536
+/// Bytes of rows that may wait for one client that fetches them in parts, and for all.
+pub const PG_MOST_KEPT: u64 = 67_108_864
+priv const PG_MOST_KEPT_BY_ALL: u64 = 268_435_456
+
+/// Lifecycle phase of a PG client connection.
+@derive(Copy, Eq, Show)
+priv enum PgPhase {
+    Startup
+    SaslInitial
+    SaslFinal
+    Ready
+    Closing
+}
+
+/// Rows that a client hasn't fetched yet (`Execute` with a limit).
+priv struct PgPendingPortal {
+    portal_name: str
+    tag: str
+    counted: bool
+    /// Messages, of which those before `at` were sent.
+    rows: std.bytes.Bytes
+    at: u64
+}
+
+/// Per-connection PostgreSQL wire state stored on `Conn.pg`.
+pub struct PgConn {
+    priv phase: PgPhase
+    priv decode_phase: pgwire.DecodePhase
+    priv direct_tls: bool
+    priv direct_tls_checked: bool
+    /// Set by worker when STARTTLS (`[]`) or Direct TLS (`pre_read` ClientHello) needs `greet()` to attach `pg_secret`.
+    priv need_tls: Option<Vec<u8>>
+    priv handshake_held: bool
+    priv idle_tx_expired: bool
+    priv conn_id: u64
+    priv pid: i32
+    priv cancel_secret: Vec<u8>
+    priv scram: Option<pgwire.ScramServer>
+    /// Who comes in if the password is right, and then who it is.
+    priv caller: Option<auth.SecurityContext>
+    priv startup: Option<pgwire.StartupInfo>
+    priv sess: Option<pgwire.SessionState>
+    priv tx_id: str
+    priv tx_slot: Option<u64>
+    priv pending_portal: Option<PgPendingPortal>
+    priv copy_in: Option<PgCopyIn>
+    /// Bytes of [[pending_portal]] as [[PgShared.kept]] counts them.
+    priv kept: u64
+    /// The settings as the session began, for RESET.
+    priv first: Vec<(str, str)>
+    priv tx_buf: std.bytes.Bytes
+}
+
+pub fn PgConn.new(handshake_held: bool) -> PgConn {
+    PgConn {
+        phase: .Startup,
+        decode_phase: .PreStartup,
+        direct_tls: false,
+        direct_tls_checked: false,
+        need_tls: .None,
+        handshake_held: handshake_held,
+        idle_tx_expired: false,
+        conn_id: 0,
+        pid: 0,
+        cancel_secret: [],
+        scram: .None,
+        caller: .None,
+        startup: .None,
+        sess: .None,
+        tx_id: "",
+        tx_slot: .None,
+        pending_portal: .None,
+        copy_in: .None,
+        kept: 0,
+        first: [],
+        tx_buf: std.bytes.Bytes.new(),
+    }
+}
+
+/// Has [[PgShared.kept]] count what this session holds now.
+priv fn PgConn.count_kept(mut pg: PgConn, s: Site) {
+    let now: u64 = if pg.pending_portal is .Some(p) { p.rows.len() } else { 0 }
+    if now > pg.kept { let _ = s.pg.kept.fetch_add(now - pg.kept, .AcqRel) }
+    if now < pg.kept { let _ = s.pg.kept.fetch_sub(pg.kept - now, .AcqRel) }
+    pg.kept = now
+}
+
+/// Bytes of a COPY that wait to be inserted.
+priv fn PgConn.copied(pg: PgConn) -> u64 { if pg.copy_in is .Some(x) { x.carry.len() + x.values.len() } else { 0 } }
+
+fn Conn.in_pg_transaction(c: Conn) -> bool { if c.pg is .Some(p) && p.sess is .Some(x) { x.tx_status != .Idle } else { false } }
+
+/// Has [[Site.bodies]] count `room` bytes for this connection. Returns whether there is that much.
+priv fn pg_take_room(mut c: Conn, s: Site, room: u64) -> bool {
+    if room > c.room {
+        let more: u64 = room - c.room
+        if s.bodies.fetch_add(more, .AcqRel) + more > BODIES {
+            let _ = s.bodies.fetch_sub(more, .AcqRel)
+            return false
+        }
+    } else { let _ = s.bodies.fetch_sub(c.room - room, .AcqRel) }
+    c.room = room
+    true
+}
+
+/// Returns the active `idle_in_transaction_session_timeout` in nanoseconds if this PG session
+/// is currently parked inside a transaction block, or `0` when disabled or idle outside a transaction.
+pub fn PgConn.idle_tx_timeout_ns(pg: PgConn) -> u64 {
+    let .Some(sess) = pg.sess else { return 0u64 }
+    if sess.tx_status == .Idle { return 0u64 }
+    let raw: str = sess.get_guc("idle_in_transaction_session_timeout") ?? "0"
+    let ms: u64 = pg_parse_duration_ms(raw) ?? 0u64
+    std.u64.saturating_mul(ms, 1_000_000u64)
+}
+
+priv fn pg_statement_timeout_ms(sess: pgwire.SessionState) -> u64 {
+    let raw: str = sess.get_guc("statement_timeout") ?? "0"
+    pg_parse_duration_ms(raw) ?? 0u64
+}
+
+/// Upgrades a PG connection's socket to TLS on the `greet()` thread when `pg.need_tls` was requested
+/// by a worker (either STARTTLS with empty `pre` or PG 17 direct TLS with buffered ClientHello bytes).
+/// Returns `(ok, dispatch_immediately)`.
+priv fn pg_maybe_upgrade_tls(mut c: Conn, pg_secret: Option<tls.TlsServer>) -> (bool, bool) needs { std.sys.Net, std.sys.Random } {
+    let .Some(pg) = std.mem.replace(mut c.pg, .None) else { return (true, false) }
+    let .Some(pre) = std.mem.replace(mut pg.need_tls, .None) else {
+        c.pg = .Some(move pg)
+        return (true, false)
+    }
+    let .Some(t) = pg_secret else {
+        c.pg = .Some(move pg)
+        return (false, false)
+    }
+    let .Some(seed) = random_seed32() else {
+        c.pg = .Some(move pg)
+        return (false, false)
+    }
+    let has_pre: bool = pre.len() > 0
+    let old_sock: Sock = std.mem.replace(mut c.sock, .Gone)
+    match move old_sock {
+        .Plain(fd) => {
+            if has_pre {
+                c.set(.Shaking(tls.io.Handshake.server_manual_buffered(t, move fd, pre, seed)))
+            } else {
+                c.set(.Shaking(tls.io.Handshake.server_manual(t, move fd, seed)))
+            }
+        }
+        other => {
+            close_sock(move other)
+            c.pg = .Some(move pg)
+            return (false, false)
+        }
+    }
+    c.pg = .Some(move pg)
+    (true, has_pre)
+}
+
+/// Cleans up PG session state on disconnect (releases handshake slot, unregisters cancel key, rolls back open tx).
+priv fn pg_disconnect(s: Site, mut c: Conn)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, objstore.Host }
+{
+    let .Some(pg) = std.mem.replace(mut c.pg, .None) else { return }
+    pg.pending_portal = .None
+    pg.count_kept(s)
+    if pg.handshake_held {
+        s.pg.cancels.with(|mut reg: PgCancels| { reg.release_handshake() })
+    }
+    if pg.conn_id > 0 {
+        s.pg.cancels.with(|mut reg: PgCancels| { reg.unregister(pg.conn_id) })
+    }
+    if pg.tx_slot is .Some(k) {
+        let _ = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<str, engine.Error> {
+            try l.end_pg(false, s.slots[k].pool)
+        })
+        leave(s, k)
+    }
+    if pg.tx_id.len() > 0 && s.fronts() {
+        if (try std.sys.Poll.open()) is .Ok(p) {
+            let tmp = open_desk(move p)
+            let _ = pg_front_tx_end(mut c, mut tmp, s, pg.tx_id, false, pg.caller)
+            close_desk(move tmp)
+        }
+    }
+}
+
+/// Best-effort sends a FATAL ErrorResponse before closing the connection.
+priv fn pg_send_fatal(mut c: Conn, mut d: Desk, info: pgwire.ErrorInfo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pgwire.encode_error_response(info, mut buf)
+    match (try c.send(mut d.poller, buf.view_of(), "")) {
+        .Ok(_) => {}
+        .Err(Lost {}) => {}
+    }
+}
+
+/// Handles all ready input on a PostgreSQL connection. Returns `false` when the connection must close.
+priv fn attend_pg(mut c: Conn, mut d: Desk, s: Site) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory }
+{
+    let .Some(pg) = std.mem.replace(mut c.pg, .None) else { return false }
+    if pg.idle_tx_expired {
+        pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal("25P03", "terminating connection due to idle-in-transaction timeout"))
+        c.pg = .Some(move pg)
+        return false
+    }
+    let keep: bool = try {
+        attend_pg_loop(mut c, mut pg, mut d, s)?
+    } catch { Lost {} => false }
+    c.pg = .Some(move pg)
+    keep
+}
+
+priv fn attend_pg_loop(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    loop {
+        // 1. If a TLS handshake (STARTTLS or Direct TLS) is in progress, advance it first.
+        if c.sock is .Shaking(_) {
+            if !c.receive()? { return true }
+            if c.sock is .Secure(stream) {
+                if pg.direct_tls && !pg.direct_tls_checked {
+                    pg.direct_tls_checked = true
+                    if stream.alpn() != .Some("postgresql") {
+                        pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal("08P01", "direct SSL connection requires ALPN protocol \"postgresql\""))
+                        return false
+                    }
+                }
+                pg.decode_phase = .PostTlsStartup
+            }
+            continue
+        }
+
+        // 2. Decode next PG frame from `c.rx` (or read from socket if incomplete).
+        let dec: Result<pgwire.DecodeOutcome, pgwire.WireError> = try pgwire.decode_frontend(c.rx.view_of(), 0, pg.decode_phase, if pg.phase == .Ready { PG_MOST_MESSAGE } else { pgwire.MAX_SMALL_LEN })
+        match dec {
+            .Err(we) => {
+                pg_send_fatal(mut c, mut d, we.to_error_info())
+                return false
+            }
+            .Ok(.NeedMore) => {
+                if pg.phase == .Ready && c.rx.len() >= 5 {
+                    let want: u64 = read_be32(c.rx.view_of(), 1).to_u64()
+                    if want > 65_536 && c.room < want && !pg_take_room(mut c, s, want + pg.copied()) {
+                        pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal("53200", "the server receives as much as it has room for: try again"))
+                        return false
+                    }
+                }
+                if !c.receive()? { return true }
+                continue
+            }
+            .Ok(.DirectTls) => {
+                if !s.pg.has_tls { return false }
+                let pre: Vec<u8> = c.rx.view_of().to_vec()
+                c.rx.clear()
+                pg.direct_tls = true
+                pg.direct_tls_checked = false
+                pg.need_tls = .Some(move pre)
+                // Hand back to `greet()` so it attaches `pg_secret` on the listener thread.
+                return true
+            }
+            .Ok(.Frame { msg, consumed }) => {
+                c.rx.consume(consumed)
+                let keep_open: bool = pg_handle_frame(mut c, mut pg, mut d, s, msg)?
+                pg.count_kept(s)
+                // What is left was counted as it came.
+                let left: u64 = pg.copied()
+                if left < c.room { let _ = pg_take_room(mut c, s, left) } else if left > c.room + 65_536 && !pg_take_room(mut c, s, left) {
+                    pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal("53200", "the server receives as much as it has room for: try again"))
+                    return false
+                }
+                if !keep_open { return false }
+                if pg.need_tls is .Some(_) { return true }
+            }
+        }
+    }
+}
+
+priv fn random_seed32() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let got: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    if got.len() != 32 { return .None }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { seed[i] = got[i] }
+    .Some(seed)
+}
+
+/// Flushes `pg.tx_buf` over `c` and clears it.
+priv fn pg_flush_out(mut c: Conn, mut pg: PgConn, mut d: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    if pg.tx_buf.len() == 0 { return }
+    let payload: Vec<u8> = pg.tx_buf.view_of().to_vec()
+    pg.tx_buf.clear()
+    c.send(mut d.poller, payload, "")?
+}
+
+/// Dispatches a single decoded PG frontend frame. Returns `false` if connection should close.
+priv fn pg_handle_frame(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, msg: pgwire.FrontendMsg) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    // ---- Startup & Pre-Auth Phase ----
+    if pg.phase == .Startup {
+        match msg {
+            .SslRequest => {
+                // CVE-2021-23222: reject any pipelined bytes trailing SSLRequest before TLS switch.
+                if c.rx.len() > 0 { return false }
+                if s.pg.has_tls {
+                    let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+                    pgwire.encode_ssl_response(true, mut resp)
+                    c.send(mut d.poller, resp.view_of(), "")?
+                    pg.direct_tls = false
+                    pg.decode_phase = .PostTlsStartup
+                    pg.need_tls = .Some([])
+                    return true
+                }
+                let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+                pgwire.encode_ssl_response(false, mut resp)
+                c.send(mut d.poller, resp.view_of(), "")?
+                return true
+            }
+            .GssEncRequest => {
+                if c.rx.len() > 0 { return false }
+                let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+                pgwire.encode_gss_response(false, mut resp)
+                c.send(mut d.poller, resp.view_of(), "")?
+                return true
+            }
+            .CancelRequest { pid, secret } => {
+                let now: u64 = std.sys.Clock.now()
+                let target_opt: Option<PgCancelTarget> = s.pg.cancels.with(|mut reg: PgCancels| -> Option<PgCancelTarget> {
+                    reg.request_cancel(c.client.address, pid, secret, now)
+                })
+                if target_opt is .Some(target) {
+                    if s.fronts() && target.query_id.len() > 0 {
+                        front_cancel(mut d, s, target.query_id)
+                    } else if target.slot_idx is .Some(k) {
+                        s.slots[k].pool.stop()
+                    }
+                }
+                return false
+            }
+            .Startup { major, minor, params } => {
+                let info: pgwire.StartupInfo = pgwire.negotiate_startup(major, minor, params) catch { we => {
+                    pg_send_fatal(mut c, mut d, we.to_error_info())
+                    return false
+                } }
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                if info.needs_negotiate {
+                    pgwire.encode_negotiate_protocol_version(info.version.as_u32(), info.unrecognized_pq_options, mut out)
+                }
+                let a: view AuthState = s.auth_state
+                if a.config.has_auth() {
+                    let cb_hash: Option<Vec<u8>> = if c.sock is .Secure(_) { s.pg.cert_hash.clone() } else { .None }
+                    let nonce: Vec<u8> = std.sys.Random.bytes(18) ?? []
+                    if nonce.len() != 18 { return false }
+                    let (verifier, who) = s.pg_verifier(info.user, peer_text(c.client.address)) catch { ei => {
+                        pg_send_fatal(mut c, mut d, ei)
+                        return false
+                    } }
+                    let scram: pgwire.ScramServer = pgwire.ScramServer.new(info.user, move verifier, who is .None, nonce, move cb_hash)
+                    pgwire.encode_auth_sasl(scram.mechanisms(), mut out)
+                    c.send(mut d.poller, out.view_of(), "")?
+                    pg.phase = .SaslInitial
+                    pg.decode_phase = .Normal
+                    pg.scram = .Some(scram)
+                    pg.caller = who
+                    pg.startup = .Some(info)
+                    return true
+                }
+                if s.cfg.issuer.len() > 0 {
+                    pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal("28000", "only /mcp is open here: set ICEBLOOD_TOKEN or --auth-config for the rest"))
+                    return false
+                }
+                pg.caller = .Some(auth.anonymous_context())
+                return pg_finish_auth(mut c, mut pg, mut d, s, info, mut out)?
+            }
+            _ => {
+                pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal("08P01", "unexpected message before startup"))
+                return false
+            }
+        }
+    }
+
+    // ---- SCRAM SASL Authentication Phases ----
+    if pg.phase == .SaslInitial {
+        let .PasswordRaw { payload } = msg else {
+            pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal("08P01", "expected SASLInitialResponse"))
+            return false
+        }
+        let init_res: Result<pgwire.SaslInitial, pgwire.WireError> = try pgwire.parse_sasl_initial_response(payload)
+        let init: pgwire.SaslInitial = match init_res {
+            .Ok(x) => x,
+            .Err(we) => {
+                pg_send_fatal(mut c, mut d, we.to_error_info())
+                return false
+            }
+        }
+        let .Some(sc) = std.mem.replace(mut pg.scram, .None) else { return false }
+        let step_res: Result<str, pgwire.WireError> = try sc.step_initial(move init)
+        pg.scram = .Some(move sc)
+        match step_res {
+            .Ok(server_first) => {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                pgwire.encode_auth_sasl_continue(std.bytes.of_str(server_first), mut buf)
+                c.send(mut d.poller, buf.view_of(), "")?
+                pg.phase = .SaslFinal
+                return true
+            }
+            .Err(we) => {
+                pg_send_fatal(mut c, mut d, we.to_error_info())
+                return false
+            }
+        }
+    }
+
+    if pg.phase == .SaslFinal {
+        let .PasswordRaw { payload } = msg else {
+            pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal("08P01", "expected SASLResponse"))
+            return false
+        }
+        let .Some(sc) = std.mem.replace(mut pg.scram, .None) else { return false }
+        let step_res: Result<str, pgwire.WireError> = try sc.step_final(payload)
+        match step_res {
+            .Ok(server_final) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                pgwire.encode_auth_sasl_final(std.bytes.of_str(server_final), mut out)
+                let .Some(info) = std.mem.replace(mut pg.startup, .None) else { return false }
+                s.auth_state.limiter.with(|mut l: auth.LoginLimiter| { l.record_success(info.user, peer_text(c.client.address)) })
+                return pg_finish_auth(mut c, mut pg, mut d, s, info, mut out)?
+            }
+            .Err(we) => {
+                if we is .Auth { .. } && pg.startup is .Some(info) {
+                    let now: i64 = (wall_ms() / 1000).to_i64()
+                    s.auth_state.limiter.with(|mut l: auth.LoginLimiter| { l.record_failure(info.user, peer_text(c.client.address), now) })
+                }
+                pg_send_fatal(mut c, mut d, we.to_error_info())
+                return false
+            }
+        }
+    }
+
+    // ---- Authenticated Ready Phase ----
+    if msg is .Terminate { return false }
+
+    let .Some(sess) = std.mem.replace(mut pg.sess, .None) else { return false }
+    let keep: bool = pg_handle_ready_msg(mut c, mut pg, mut sess, mut d, s, msg)?
+    pg.sess = .Some(move sess)
+    keep
+}
+
+priv fn pg_handle_ready_msg(
+    mut c: Conn,
+    mut pg: PgConn,
+    mut sess: pgwire.SessionState,
+    mut d: Desk,
+    s: Site,
+    msg: pgwire.FrontendMsg,
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    if sess.should_skip_message(msg) {
+        if msg is .Flush { pg_flush_out(mut c, mut pg, mut d)? }
+        return true
+    }
+    if sess.copy_in_active {
+        return pg_handle_copy_in_msg(mut c, mut pg, mut sess, mut d, s, msg)?
+    }
+
+    match msg {
+        .Query { sql } => pg_handle_simple_query(mut c, mut pg, mut sess, mut d, s, sql)?,
+        .Parse { name, sql, param_oids } => pg_handle_parse(mut c, mut pg, mut sess, mut d, s, name, sql, param_oids),
+        .Bind { portal, statement, param_formats, params, result_formats } => pg_handle_bind(mut pg, mut sess, portal, statement, param_formats, params, result_formats),
+        .Describe { target, name } => pg_handle_describe(mut pg, mut sess, target, name),
+        .Execute { portal, max_rows } => pg_handle_execute(mut c, mut pg, mut sess, mut d, s, portal, max_rows)?,
+        .Close { target, name } => pg_handle_close(mut pg, mut sess, target, name),
+        .Flush => pg_flush_out(mut c, mut pg, mut d)?,
+        .Sync => {
+            sess.handle_sync(mut pg.tx_buf)
+            pg_flush_out(mut c, mut pg, mut d)?
+        }
+        // What was under way when a COPY failed. PostgreSQL ignores these too.
+        .CopyData { .. } | .CopyDone | .CopyFail { .. } => {}
+        _ => {
+            sess.handle_error(pgwire.ErrorInfo.fatal("08P01", "unexpected message in Ready phase"), false, mut pg.tx_buf)
+            pg_flush_out(mut c, mut pg, mut d)?
+            return false
+        }
+    }
+    true
+}
+
+/// What the password of `user` is checked against, and who that is. Everyone who may not come in gets something to fail at, so that
+/// nobody finds out which users there are. The server's own token is a password for any other name.
+priv fn Site.pg_verifier(s: Site, user: str, peer: str) -> (auth.ScramVerifier, Option<auth.SecurityContext>) needs { std.sys.Clock } fails { pgwire.ErrorInfo } {
+    let a: view AuthState = s.auth_state
+    let now: i64 = (wall_ms() / 1000).to_i64()
+    if a.limiter.with(|mut l: auth.LoginLimiter| -> Option<u64> { l.check(user, peer, now) }) is .Some(wait) {
+        fail pgwire.ErrorInfo.fatal("53300", "too many failed attempts; retry after $wait seconds")
+    }
+    let (v, who): (auth.ScramVerifier, Option<auth.SecurityContext>) = a.temp_scram.with(|mut t: auth.TempScramStore| -> (auth.ScramVerifier, Option<auth.SecurityContext>) {
+        auth.lookup_scram_user(a.config, mut t, a.secret, user, now)
+    })
+    if who is .Some(_) || a.config.static_token.len() == 0 { return (v, who) }
+    // With the salt that this name would have anyway. That takes a core for milliseconds, as checking a password does.
+    if !a.checks.acquire_timeout(1, std.time.millis(PASSWORD_WAIT_MS.to_i64())) { fail pgwire.ErrorInfo.fatal("53300", "too many clients are signing in; retry") }
+    let made: Result<auth.ScramVerifier, std.crypto.Pbkdf2Error> = try auth.ScramVerifier.from_password(a.config.static_token, v.salt, v.iterations)
+    a.checks.release(1)
+    match made { .Ok(own) => (own, .Some(auth.static_token_context())), .Err(_) => (v, .None) }
+}
+
+/// Completes authentication: releases HandshakeLimiter, registers CancelRequest secret, emits
+/// `AuthenticationOk` + startup `ParameterStatus` + `BackendKeyData` + `ReadyForQuery('I')`.
+priv fn pg_finish_auth(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, info: pgwire.StartupInfo, mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Lost }
+{
+    let secret_len: u64 = if info.version == .V3_2 { 32 } else { 4 }
+    let secret: Vec<u8> = std.sys.Random.bytes(secret_len) ?? []
+    if secret.len() != secret_len { return false }
+    let held: bool = pg.handshake_held
+    let (pid, conn_id) = s.pg.cancels.with(|mut reg: PgCancels| -> (i32, u64) {
+        if held { reg.release_handshake() }
+        reg.register(secret.clone())
+    })
+    let sess_res: Result<pgwire.SessionState, std.sys.IoError> = try pgwire.SessionState.new(info.version, info.user, info.database)
+    let sess: pgwire.SessionState = match move sess_res {
+        .Ok(st) => st,
+        .Err(std.sys.IoError { .. }) => {
+            s.pg.cancels.with(|mut reg: PgCancels| { reg.unregister(conn_id) })
+            return false
+        }
+    }
+    pg_init_session_gucs(mut sess, info, s.cfg.max_transactions == 0 && s.fronts()) catch { ei => {
+        s.pg.cancels.with(|mut reg: PgCancels| { reg.unregister(conn_id) })
+        pg.handshake_held = false
+        pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal(ei.code, ei.message))
+        return false
+    } }
+    pg.first = sess.settings()
+    pgwire.encode_auth_ok(mut out)
+    pg_emit_startup_parameters(sess, mut out)
+    pgwire.encode_backend_key_data(pid, secret, mut out)
+    pgwire.encode_ready_for_query(.Idle, mut out)
+    c.known = true
+    pg.phase = .Ready
+    pg.decode_phase = .Normal
+    pg.handshake_held = false
+    pg.conn_id = conn_id
+    pg.pid = pid
+    pg.cancel_secret = secret
+    pg.sess = .Some(move sess)
+    c.send(mut d.poller, out.view_of(), "")?
+    true
+}
+
+priv fn pg_handle_simple_query(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionState, mut d: Desk, s: Site, raw_sql: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    sess.begin_simple_query()
+    pg.pending_portal = .None
+    let stmts: Vec<(u64, str)> = sql.split(raw_sql) catch { sql.SyntaxError { what, .. } => {
+        sess.handle_error(pgwire.ErrorInfo.error("42601", what), false, mut pg.tx_buf)
+        pg_flush_out(mut c, mut pg, mut d)?
+        return
+    } }
+    let non_empty: Vec<str> = []
+    for (_, st) in stmts {
+        if strip_leading_sql_trivia(st).len() > 0 {
+            non_empty.push(st.clone())
+        }
+    }
+    if non_empty.len() == 0 {
+        pgwire.encode_empty_query_response(mut pg.tx_buf)
+        sess.flush_parameter_status(mut pg.tx_buf)
+        pgwire.encode_ready_for_query(sess.tx_status, mut pg.tx_buf)
+        pg_flush_out(mut c, mut pg, mut d)?
+        return
+    }
+
+    for st in non_empty {
+        let entered_copy: bool = pg_exec_one_stmt(mut c, mut pg, mut sess, mut d, s, st, [], .Unified { code: pgwire.FORMAT_TEXT }, [], .Unified { code: pgwire.FORMAT_TEXT }, false, 0, "")?
+        if entered_copy {
+            pg_flush_out(mut c, mut pg, mut d)?
+            return
+        }
+        if sess.awaiting_sync { break }
+    }
+    sess.awaiting_sync = false
+    sess.flush_parameter_status(mut pg.tx_buf)
+    pgwire.encode_ready_for_query(sess.tx_status, mut pg.tx_buf)
+    pg_flush_out(mut c, mut pg, mut d)?
+}
+
+/// Executes one statement for either Simple Query (`is_extended == false`) or Extended Query `Execute`.
+/// Returns `true` if the statement transitioned the session into `COPY FROM STDIN`.
+priv fn pg_exec_one_stmt(
+    mut c: Conn,
+    mut pg: PgConn,
+    mut sess: pgwire.SessionState,
+    mut d: Desk,
+    s: Site,
+    st_sql: str,
+    param_oids: [u32],
+    param_fmts: pgwire.FormatSpec,
+    params: [Option<Vec<u8>>],
+    res_fmts: pgwire.FormatSpec,
+    is_extended: bool,
+    max_rows: i32,
+    portal_name: str,
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let action: PgCompatAction = pg_classify_compat(st_sql, sess, pg.pid)
+
+    // Aborted-transaction (`25P02`) gate: only COMMIT/ROLLBACK/END/ABORT are allowed in TxStatus.Failed!
+    if sess.tx_status == .Failed {
+        let is_tx_end: bool = match action {
+            .Engine { sql: norm } => norm == "COMMIT" || norm == "ROLLBACK",
+            _ => false,
+        }
+        if !is_tx_end {
+            sess.handle_error(pgwire.ErrorInfo.error("25P02", "current transaction is aborted, commands ignored until end of transaction block"), true, mut pg.tx_buf)
+            return false
+        }
+    }
+
+    let fmt_opts: PgFormatOpts = pg_format_options_from_session(sess)
+    let timeout_ms: u64 = pg_statement_timeout_ms(sess)
+
+    let changes: bool = match action {
+        .CopyIn { .. } => true,
+        .CopyOut { query_sql, .. } => engine.may_change(query_sql),
+        .Engine { sql: x } => !(x == "COMMIT") && engine.may_change(x),
+        _ => false,
+    }
+    if changes && (sess.get_guc(if sess.tx_status == .Idle { "default_transaction_read_only" } else { "transaction_read_only" }) == .Some("on")) {
+        sess.handle_error(pgwire.ErrorInfo.error("25006", if s.cfg.max_transactions == 0 { "this server is read-only" } else { "this changes something, which a read-only transaction can't" }), true, mut pg.tx_buf)
+        return false
+    }
+
+    match action {
+        .Forbidden { sqlstate, message } => {
+            sess.handle_error(pgwire.ErrorInfo.error(sqlstate, message), true, mut pg.tx_buf)
+            false
+        }
+        .LocalUtility { tag, set_guc, set_local, reset_guc, reset_all, deallocate_all, deallocate_name, close_all_portals, close_portal_name } => {
+            if set_guc is .Some((k, v)) {
+                if set_local { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) }
+            }
+            for (k, v) in pg.first {
+                if reset_all && !(k is "transaction_read_only" | "transaction_isolation") || (reset_guc is .Some(g) && g == k) { if set_local { sess.set_local_guc(k.clone(), v.clone()) } else { sess.set_reportable_guc(k.clone(), v.clone()) } }
+            }
+            if deallocate_all { sess.clear_statements() }
+            if deallocate_name is .Some(nm) { sess.close_statement(nm) }
+            if close_all_portals {
+                sess.clear_portals()
+                pg.pending_portal = .None
+            }
+            if close_portal_name is .Some(nm) {
+                sess.close_portal(nm)
+                if pg.pending_portal is .Some(pp) && pp.portal_name == nm { pg.pending_portal = .None }
+            }
+            pgwire.encode_command_complete(tag, mut pg.tx_buf)
+            false
+        }
+        .LocalRows { tag, fields, rows, set_guc, set_local } => {
+            if set_guc is .Some((k, v)) { if set_local { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) } }
+            let adj_fields: Vec<pgwire.FieldDesc> = []
+            for i in 0..fields.len() {
+                let f: pgwire.FieldDesc = fields[i].clone()
+                let code: i16 = res_fmts.code_at(i)
+                if (try pgwire.check_format_code(code)) is .Err(we) {
+                    sess.handle_error(we.to_error_info(), true, mut pg.tx_buf)
+                    return false
+                }
+                adj_fields.push(pgwire.FieldDesc { format_code: code, ..f })
+            }
+            if !is_extended {
+                pgwire.encode_row_description(adj_fields, mut pg.tx_buf)
+            }
+            let frames: std.bytes.Bytes = std.bytes.Bytes.new()
+            let rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            for row in rows {
+                rbuf.clear()
+                let mark: pgwire.DataRowMark = pgwire.datarow_begin(adj_fields.len().to_u16(), mut rbuf)
+                for col_i in 0..adj_fields.len() {
+                    match row[col_i] {
+                        .None => pgwire.datarow_push_null(mut rbuf),
+                        .Some(val) => pgwire.datarow_push_str(val, mut rbuf),
+                    }
+                }
+                pgwire.datarow_end(mark, mut rbuf)
+                frames.push_bytes(rbuf.view_of())
+            }
+            pg_emit_rows_or_suspend(mut pg, mut sess, PgDone { counted: tag == "SELECT", tag: tag, rows: rows.len(), kept: move frames }, max_rows, portal_name)
+            false
+        }
+        .AsyncpgTypeIntro => {
+            let fields: Vec<pgwire.FieldDesc> = pg_asyncpg_typeinfo_fields()
+            let adj_fields: Vec<pgwire.FieldDesc> = []
+            for i in 0..fields.len() {
+                let f: pgwire.FieldDesc = fields[i].clone()
+                let code: i16 = res_fmts.code_at(i)
+                if (try pgwire.check_format_code(code)) is .Err(we) {
+                    sess.handle_error(we.to_error_info(), true, mut pg.tx_buf)
+                    return false
+                }
+                adj_fields.push(pgwire.FieldDesc { format_code: code, ..f })
+            }
+            if !is_extended {
+                pgwire.encode_row_description(adj_fields, mut pg.tx_buf)
+            }
+            let frames: std.bytes.Bytes = std.bytes.Bytes.new()
+            let all: Vec<Vec<u8>> = pg_asyncpg_typeinfo_encode_rows(param_fmts, params, res_fmts)
+            for f in all { frames.push_bytes(f) }
+            pg_emit_rows_or_suspend(mut pg, mut sess, PgDone { tag: "SELECT", counted: true, rows: all.len(), kept: move frames }, max_rows, portal_name)
+            false
+        }
+        .CopyOut { query_sql, shape } => {
+            match pg_run(mut c, mut pg, mut d, s, PgAsk { sql: query_sql, format: fmt_opts, timeout_ms: timeout_ms, described: true, copy: .Some(shape) }, false)? {
+                .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
+                .Ok(done) => pgwire.encode_command_complete(done.said(), mut pg.tx_buf),
+            }
+            false
+        }
+        .CopyIn { table, columns, shape } => {
+            // Describe target table/columns first so we fail early on invalid relation/columns
+            // and capture exact column OIDs for COPY BINARY decoding and CopyInResponse column count.
+            let proj: str = if columns.len() > 0 { std.text.join(columns, ", ") } else { "*" }
+            let probe_sql: str = "SELECT $proj FROM $table LIMIT 0"
+            let desc: PgDescribeResult = match pg_run_describe(mut c, mut d, s, pg, probe_sql, []) {
+                .Ok(dr) => dr,
+                .Err(ei) => {
+                    sess.handle_error(ei, true, mut pg.tx_buf)
+                    return false
+                }
+            }
+            let col_oids: Vec<u32> = [f.type_oid for f in desc.fields]
+            // Open an implicit backend transaction when not already inside explicit BEGIN so
+            // multi-batch streaming COPY FROM STDIN commits or rolls back atomically.
+            let implicit_tx: bool = false
+            if sess.tx_status == .Idle {
+                if !s.fronts() {
+                    let k: u64 = enter(s) catch { f => {
+                        sess.handle_error(pgwire.ErrorInfo.error(f.sqlstate, f.message), true, mut pg.tx_buf)
+                        return false
+                    } }
+                    s.slots[k].pool.resume()
+                    let begin_res: Result<(), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(), engine.Error> {
+                        l.bind_caller(pg.caller)
+            defer l.clear_caller()
+            try { l.check_caller()?; l.begin(false)? }
+                    })
+                    match begin_res {
+                        .Ok(_) => {
+                            pg.tx_slot = .Some(k)
+                            implicit_tx = true
+                        }
+                        .Err(e) => {
+                            leave(s, k)
+                            let (code, msg) = engine.pg_sqlstate_of(e)
+                            sess.handle_error(pgwire.ErrorInfo.error(code, msg), true, mut pg.tx_buf)
+                            return false
+                        }
+                    }
+                } else {
+                    // Rows go in many statements, of which all or none must count.
+                    if s.cfg.max_transactions == 0 {
+                        sess.handle_error(pgwire.ErrorInfo.error("25006", "COPY FROM needs --allow-writes, and transactions"), true, mut pg.tx_buf)
+                        return false
+                    }
+                    match pg_front_tx_begin(mut c, mut d, s, pg.caller) {
+                        .Ok(id) => {
+                            pg.tx_id = id
+                            implicit_tx = true
+                        }
+                        .Err(ei) => {
+                            sess.handle_error(ei, true, mut pg.tx_buf)
+                            return false
+                        }
+                    }
+                }
+            }
+            let overall: u8 = if shape.format == .Binary { 1u8 } else { 0u8 }
+            let col_fmts: Vec<i16> = [if shape.format == .Binary { 1i16 } else { 0i16 } for _ in 0..col_oids.len()]
+            pgwire.encode_copy_in_response(overall, col_fmts, mut pg.tx_buf)
+            sess.enter_copy_in(is_extended)
+            pg.copy_in = .Some(PgCopyIn { table: table, columns: columns, oids: col_oids, shape: shape, own_tx: implicit_tx })
+            true
+        }
+        .Engine { sql: exec_sql } => {
+            if exec_sql is "BEGIN" | "BEGIN READ ONLY" | "BEGIN READ WRITE" {
+                pg_handle_begin(mut c, mut pg, mut sess, mut d, s, if exec_sql == "BEGIN" { .None } else { .Some(exec_sql == "BEGIN READ ONLY") })
+                return false
+            }
+            if exec_sql == "COMMIT" || exec_sql == "ROLLBACK" {
+                pg_handle_tx_end(mut c, mut pg, mut sess, mut d, s, exec_sql == "COMMIT")
+                return false
+            }
+            let ask = PgAsk {
+                sql: exec_sql, oids: param_oids.to_vec(), formats: param_fmts.clone(), params: [x.clone() for x in params], results: res_fmts.clone(),
+                format: fmt_opts, timeout_ms: timeout_ms, described: is_extended,
+            }
+            let part: bool = is_extended && max_rows > 0
+            match move pg_run(mut c, mut pg, mut d, s, ask, part)? {
+                .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
+                .Ok(done) => if part { pg_emit_rows_or_suspend(mut pg, mut sess, move done, max_rows, portal_name) } else {
+                    pgwire.encode_command_complete(done.said(), mut pg.tx_buf)
+                    if is_extended { sess.set_portal_phase(portal_name, .Finished) }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Where the message ends that is `n` further than `at`, or the last one, and how many that were.
+priv fn pg_after(b: [u8], at: u64, n: u64) -> (u64, u64) {
+    let i: u64 = at
+    let k: u64 = 0
+    while k < n && i + 5 <= b.len() {
+        i += 1 + read_be32(b, i + 1).to_u64()
+        k += 1
+    }
+    (std.num.min(i, b.len()), k)
+}
+
+/// Sends as many rows as the client wants, or all if that is 0, and keeps the rest.
+priv fn pg_emit_rows_or_suspend(mut pg: PgConn, mut sess: pgwire.SessionState, move done: PgDone, max_rows: i32, portal_name: str) {
+    let PgDone { tag, counted, rows: _, kept } = move done
+    pg_emit_part(mut pg, mut sess, PgPendingPortal { portal_name: portal_name.clone(), tag: tag, counted: counted, rows: move kept, at: 0 }, max_rows)
+}
+
+priv fn pg_emit_part(mut pg: PgConn, mut sess: pgwire.SessionState, move p: PgPendingPortal, max_rows: i32) {
+    let (to, n): (u64, u64) = pg_after(p.rows.view_of(), p.at, if max_rows > 0 { max_rows.to_u64() } else { std.u64.MAX })
+    pg.tx_buf.push_bytes(p.rows.view_range(p.at, to))
+    p.at = to
+    // As PostgreSQL has it, even if that was the last row.
+    if max_rows > 0 && n == max_rows.to_u64() {
+        pgwire.encode_portal_suspended(mut pg.tx_buf)
+        sess.set_portal_phase(p.portal_name, .Suspended)
+        pg.pending_portal = .Some(move p)
+        return
+    }
+    pgwire.encode_command_complete(if p.counted { "${p.tag} $n" } else { p.tag.clone() }, mut pg.tx_buf)
+    sess.set_portal_phase(p.portal_name, .Finished)
+}
+
+priv fn pg_handle_begin(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionState, mut d: Desk, s: Site, want: Option<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, objstore.Host }
+{
+    if want == .Some(false) && s.fronts() && s.cfg.max_transactions == 0 {
+        sess.handle_error(pgwire.ErrorInfo.error("25006", "this server is read-only"), true, mut pg.tx_buf)
+        return
+    }
+    let read_only: bool = want ?? (sess.get_guc("default_transaction_read_only") == .Some("on"))
+    if sess.tx_status != .Idle {
+        pgwire.encode_notice_response(pgwire.ErrorInfo.warning("25001", "there is already a transaction in progress"), mut pg.tx_buf)
+        pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
+        return
+    }
+    if !s.fronts() {
+        let k: u64 = enter(s) catch { f => {
+            sess.handle_error(pgwire.ErrorInfo.error(f.sqlstate, f.message), true, mut pg.tx_buf)
+            return
+        } }
+        s.slots[k].pool.resume()
+        let begin_res: Result<(), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(), engine.Error> {
+            l.bind_caller(pg.caller)
+            defer l.clear_caller()
+            try { l.check_caller()?; l.begin(read_only)? }
+        })
+        match begin_res {
+            .Ok(_) => {
+                pg.tx_slot = .Some(k)
+                sess.on_begin()
+                sess.set_local_guc("transaction_read_only", if read_only || s.fronts() && pg.tx_id.len() == 0 { "on" } else { "off" })
+                pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
+            }
+            .Err(e) => {
+                leave(s, k)
+                let (code, msg) = engine.pg_sqlstate_of(e)
+                sess.handle_error(pgwire.ErrorInfo.error(code, msg), true, mut pg.tx_buf)
+            }
+        }
+        return
+    }
+    if s.cfg.max_transactions > 0 && !read_only {
+        match pg_front_tx_begin(mut c, mut d, s, pg.caller) {
+            .Ok(id) => {
+                pg.tx_id = id
+                sess.on_begin()
+                sess.set_local_guc("transaction_read_only", if read_only || s.fronts() && pg.tx_id.len() == 0 { "on" } else { "off" })
+                pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
+            }
+            .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
+        }
+    } else {
+        sess.on_begin()
+                sess.set_local_guc("transaction_read_only", if read_only || s.fronts() && pg.tx_id.len() == 0 { "on" } else { "off" })
+        pgwire.encode_command_complete("BEGIN", mut pg.tx_buf)
+    }
+}
+
+priv fn pg_handle_tx_end(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionState, mut d: Desk, s: Site, commit: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, objstore.Host }
+{
+    if sess.tx_status == .Idle {
+        pgwire.encode_notice_response(pgwire.ErrorInfo.warning("25P01", "there is no transaction in progress"), mut pg.tx_buf)
+        pgwire.encode_command_complete(if commit { "COMMIT" } else { "ROLLBACK" }, mut pg.tx_buf)
+        return
+    }
+    let effective_commit: bool = commit && sess.tx_status != .Failed
+    if !s.fronts() {
+        let slot_opt: Option<u64> = std.mem.replace(mut pg.tx_slot, .None)
+        if slot_opt is .Some(k) {
+            let end_res: Result<str, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<str, engine.Error> {
+                try l.end_pg(effective_commit, s.slots[k].pool)
+            })
+            leave(s, k)
+            match end_res {
+                .Ok(tag) => {
+                    let _ = sess.on_tx_end(effective_commit)
+                    pgwire.encode_command_complete(tag, mut pg.tx_buf)
+                }
+                .Err(e) => {
+                    let (code, msg) = engine.pg_sqlstate_of(e)
+                    let _ = sess.on_tx_end(false)
+                    sess.handle_error(pgwire.ErrorInfo.error(code, msg), true, mut pg.tx_buf)
+                }
+            }
+            return
+        }
+    }
+    let tx_id: str = std.mem.replace(mut pg.tx_id, "")
+    if tx_id.len() > 0 && s.fronts() {
+        match pg_front_tx_end(mut c, mut d, s, tx_id, effective_commit, pg.caller) {
+            .Ok(_) => {
+                let tag: str = sess.on_tx_end(effective_commit)
+                pgwire.encode_command_complete(tag, mut pg.tx_buf)
+            }
+            .Err(ei) => {
+                let _ = sess.on_tx_end(false)
+                sess.handle_error(ei, true, mut pg.tx_buf)
+            }
+        }
+        return
+    }
+    let tag: str = sess.on_tx_end(effective_commit)
+    pgwire.encode_command_complete(tag, mut pg.tx_buf)
+}
+
+priv fn pg_handle_parse(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionState, mut d: Desk, s: Site, name: str, raw_sql: str, param_oids: Vec<u32>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host }
+{
+    let trimmed: str = strip_leading_sql_trivia(raw_sql)
+    let scan: pgwire.ParamScan = pgwire.scan_and_validate_params(raw_sql, param_oids) catch { we => {
+        sess.handle_error(we.to_error_info(), true, mut pg.tx_buf)
+        return
+    } }
+
+    if trimmed.len() == 0 {
+        let stmt = pgwire.PreparedStmt {
+            name: name.clone(),
+            sql: raw_sql.clone(),
+            kind: .Empty,
+            param_oids: param_oids.clone(),
+            fields: [],
+            command_tag: "",
+            byte_cost: raw_sql.len() + 64,
+        }
+        match (try sess.put_statement(move stmt)) {
+            .Ok(_) => pgwire.encode_parse_complete(mut pg.tx_buf),
+            .Err(we) => sess.handle_error(we.to_error_info(), true, mut pg.tx_buf),
+        }
+        return
+    }
+
+    let action: PgCompatAction = pg_classify_compat(raw_sql, sess, pg.pid)
+    if sess.tx_status == .Failed {
+        let is_tx_end: bool = match action {
+            .Engine { sql: norm } => norm == "COMMIT" || norm == "ROLLBACK",
+            _ => false,
+        }
+        if !is_tx_end {
+            sess.handle_error(pgwire.ErrorInfo.error("25P02", "current transaction is aborted, commands ignored until end of transaction block"), true, mut pg.tx_buf)
+            return
+        }
+    }
+
+    let described: Result<PgDescribeResult, pgwire.ErrorInfo> = match action {
+        .Forbidden { sqlstate, message } => .Err(pgwire.ErrorInfo.error(sqlstate, message)),
+        .LocalUtility { tag, .. } => .Ok(PgDescribeResult {
+            kind: .Utility,
+            command_tag: tag,
+            include_count: false,
+            param_oids: param_oids.clone(),
+            fields: [],
+        }),
+        .LocalRows { tag, fields, .. } => {
+            let inc: bool = tag == "SELECT"
+            .Ok(PgDescribeResult {
+                kind: .Rows,
+                command_tag: tag,
+                include_count: inc,
+                param_oids: param_oids.clone(),
+                fields: fields,
+            })
+        }
+        .AsyncpgTypeIntro => .Ok(PgDescribeResult {
+            kind: .Rows,
+            command_tag: "SELECT",
+            include_count: true,
+            param_oids: [pgwire.OID_OID_ARRAY],
+            fields: pg_asyncpg_typeinfo_fields(),
+        }),
+        .CopyOut { .. } | .CopyIn { .. } => .Ok(PgDescribeResult {
+            kind: .Utility,
+            command_tag: "COPY",
+            include_count: false,
+            param_oids: param_oids.clone(),
+            fields: [],
+        }),
+        .Engine { sql: norm_sql } => {
+            if norm_sql is "BEGIN" | "BEGIN READ ONLY" | "BEGIN READ WRITE" || norm_sql == "COMMIT" || norm_sql == "ROLLBACK" {
+                .Ok(PgDescribeResult {
+                    kind: .Utility,
+                    command_tag: if norm_sql.starts_with("BEGIN") { "BEGIN" } else { norm_sql.clone() },
+                    include_count: false,
+                    param_oids: [],
+                    fields: [],
+                })
+            } else {
+                let hinted: Vec<u32> = param_oids.clone()
+                if scan.max_param > hinted.len() {
+                    let extra: u64 = scan.max_param - hinted.len()
+                    hinted.reserve(extra)
+                    for _ in 0..extra { hinted.push(pgwire.OID_UNSPECIFIED) }
+                }
+                pg_run_describe(mut c, mut d, s, pg, norm_sql, hinted)
+            }
+        }
+    }
+
+    match described {
+        .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
+        .Ok(desc) => {
+            let cost: u64 = raw_sql.len() + desc.fields.len() * 64 + desc.param_oids.len() * 8 + 64
+            let stmt = pgwire.PreparedStmt {
+                name: name.clone(),
+                sql: raw_sql.clone(),
+                kind: desc.kind,
+                param_oids: desc.param_oids,
+                fields: desc.fields,
+                command_tag: desc.command_tag,
+                byte_cost: cost,
+            }
+            match (try sess.put_statement(move stmt)) {
+                .Ok(_) => pgwire.encode_parse_complete(mut pg.tx_buf),
+                .Err(we) => sess.handle_error(we.to_error_info(), true, mut pg.tx_buf),
+            }
+        }
+    }
+}
+
+priv fn pg_handle_bind(
+    mut pg: PgConn,
+    mut sess: pgwire.SessionState,
+    portal: str,
+    statement: str,
+    param_formats: Vec<i16>,
+    params: Vec<Option<Vec<u8>>>,
+    result_formats: Vec<i16>,
+) {
+    if sess.tx_status == .Failed {
+        let is_tx_end: bool = match (try sess.get_statement(statement)) {
+            .Ok(st) => st.command_tag == "COMMIT" || st.command_tag == "ROLLBACK",
+            .Err(_) => false,
+        }
+        if !is_tx_end {
+            sess.handle_error(pgwire.ErrorInfo.error("25P02", "current transaction is aborted, commands ignored until end of transaction block"), true, mut pg.tx_buf)
+            return
+        }
+    }
+    if pg.pending_portal is .Some(pp) && pp.portal_name == portal {
+        pg.pending_portal = .None
+    }
+    match (try sess.bind_portal(portal, statement, param_formats.clone(), params.clone(), result_formats.clone())) {
+        .Ok(_) => pgwire.encode_bind_complete(mut pg.tx_buf),
+        .Err(we) => sess.handle_error(we.to_error_info(), true, mut pg.tx_buf),
+    }
+}
+
+priv fn pg_handle_describe(mut pg: PgConn, mut sess: pgwire.SessionState, target: pgwire.TargetKind, name: str) {
+    let res: Result<(), pgwire.WireError> = match target {
+        .Statement => try sess.describe_statement(name, mut pg.tx_buf),
+        .Portal => try sess.describe_portal(name, mut pg.tx_buf),
+    }
+    if res is .Err(we) {
+        sess.handle_error(we.to_error_info(), true, mut pg.tx_buf)
+    }
+}
+
+priv fn pg_handle_execute(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionState, mut d: Desk, s: Site, portal_name: str, max_rows: i32)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let portal: pgwire.BoundPortal = match (try sess.get_portal(portal_name)) {
+        .Ok(bp) => bp,
+        .Err(we) => {
+            sess.handle_error(we.to_error_info(), true, mut pg.tx_buf)
+            return
+        }
+    }
+
+    if portal.phase == .Finished {
+        if (try pgwire.finish_reexecute_portal(portal, mut pg.tx_buf)) is .Err(we) {
+            sess.handle_error(we.to_error_info(), true, mut pg.tx_buf)
+        }
+        return
+    }
+
+    if portal.phase == .Suspended {
+        let pend_opt: Option<PgPendingPortal> = std.mem.replace(mut pg.pending_portal, .None)
+        if move pend_opt is .Some(pp) {
+            if pp.portal_name == portal_name {
+                pg_emit_part(mut pg, mut sess, move pp, max_rows)
+                return
+            }
+            pg.pending_portal = .Some(move pp)
+        }
+    }
+
+    if portal.kind == .Empty {
+        pgwire.encode_empty_query_response(mut pg.tx_buf)
+        sess.set_portal_phase(portal_name, .Finished)
+        return
+    }
+
+    let entered_copy: bool = pg_exec_one_stmt(
+        mut c, mut pg, mut sess, mut d, s,
+        portal.sql,
+        portal.param_oids,
+        portal.param_formats,
+        portal.params,
+        portal.result_formats,
+        true,
+        max_rows,
+        portal_name,
+    )?
+    if entered_copy {
+        pg_flush_out(mut c, mut pg, mut d)?
+    } else if pg.pending_portal is .None {
+        sess.set_portal_phase(portal_name, .Finished)
+    }
+}
+
+priv fn pg_handle_close(mut pg: PgConn, mut sess: pgwire.SessionState, target: pgwire.TargetKind, name: str) {
+    match target {
+        .Statement => sess.close_statement(name),
+        .Portal => {
+            sess.close_portal(name)
+            if pg.pending_portal is .Some(pp) && pp.portal_name == name {
+                pg.pending_portal = .None
+            }
+        }
+    }
+    pgwire.encode_close_complete(mut pg.tx_buf)
+}
+
+/// Rolls back (or commits) an implicit backend transaction opened for a standalone streaming `COPY FROM STDIN`.
+priv fn pg_copy_in_end_implicit_tx(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, commit: bool) -> Result<(), pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, objstore.Host }
+{
+    if !s.fronts() {
+        let slot_opt: Option<u64> = std.mem.replace(mut pg.tx_slot, .None)
+        if slot_opt is .Some(k) {
+            let end_res: Result<str, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<str, engine.Error> {
+                try l.end_pg(commit, s.slots[k].pool)
+            })
+            leave(s, k)
+            if end_res is .Err(e) {
+                let (code, msg) = engine.pg_sqlstate_of(e)
+                return .Err(pgwire.ErrorInfo.error(code, msg))
+            }
+        }
+        return .Ok(())
+    }
+    let tx_id: str = std.mem.replace(mut pg.tx_id, "")
+    if tx_id.len() > 0 {
+        return pg_front_tx_end(mut c, mut d, s, tx_id, commit, pg.caller)
+    }
+    .Ok(())
+}
+
+/// Inserts the rows that came whole. With `last` no more come.
+priv fn pg_copy_in_rows(mut c: Conn, mut pg: PgConn, mut d: Desk, s: Site, mut ci: PgCopyIn, timeout_ms: u64, last: bool) -> Result<(), pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    loop {
+        if (try ci.take(last)) is .Err(ei) { return .Err(ei) }
+        let full: bool = ci.full()
+        if ci.rows == 0 || !full && !last { return .Ok(()) }
+        let done: Result<PgDone, pgwire.ErrorInfo> = pg_run(mut c, mut pg, mut d, s, PgAsk { sql: ci.insert(), timeout_ms: timeout_ms }, true)?
+        if done is .Err(ei) { return .Err(ei) }
+        if !full { return .Ok(()) }
+    }
+}
+
+priv fn pg_handle_copy_in_msg(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionState, mut d: Desk, s: Site, msg: pgwire.FrontendMsg) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let timeout_ms: u64 = pg_statement_timeout_ms(sess)
+    match msg {
+        .CopyData { data } => {
+            let ci_opt: Option<PgCopyIn> = std.mem.replace(mut pg.copy_in, .None)
+            let .Some(ci) = move ci_opt else { return true }
+            ci.carry.push_bytes(data)
+            if pg_copy_in_rows(mut c, mut pg, mut d, s, mut ci, timeout_ms, false)? is .Err(ei) {
+                if ci.own_tx { let _ = pg_copy_in_end_implicit_tx(mut c, mut pg, mut d, s, false) }
+                let was_ext: bool = sess.copy_in_extended
+                sess.copy_in_active = false
+                sess.handle_error(ei, was_ext, mut pg.tx_buf)
+                pg_flush_out(mut c, mut pg, mut d)?
+                return true
+            }
+            pg.copy_in = .Some(move ci)
+            true
+        }
+        .CopyFail { message } => {
+            let ci_opt: Option<PgCopyIn> = std.mem.replace(mut pg.copy_in, .None)
+            if move ci_opt is .Some(ci) && ci.own_tx {
+                let _ = pg_copy_in_end_implicit_tx(mut c, mut pg, mut d, s, false)
+            }
+            let was_ext: bool = sess.copy_in_extended
+            sess.copy_in_active = false
+            let msg_text: str = if message.len() > 0 { "COPY from stdin failed: $message" } else { "COPY from stdin failed" }
+            sess.handle_error(pgwire.ErrorInfo.error("57014", msg_text), was_ext, mut pg.tx_buf)
+            pg_flush_out(mut c, mut pg, mut d)?
+            true
+        }
+        .CopyDone => {
+            let was_ext: bool = sess.copy_in_extended
+            let .Some(ci) = std.mem.replace(mut pg.copy_in, .None) else { return true }
+            let err_opt: Option<pgwire.ErrorInfo> = pg_copy_in_rows(mut c, mut pg, mut d, s, mut ci, timeout_ms, true)?.err()
+            if err_opt is .None && ci.own_tx { err_opt = pg_copy_in_end_implicit_tx(mut c, mut pg, mut d, s, true).err() }
+            match err_opt {
+                .Some(ei) => {
+                    if ci.own_tx { let _ = pg_copy_in_end_implicit_tx(mut c, mut pg, mut d, s, false) }
+                    sess.copy_in_active = false
+                    sess.handle_error(ei, was_ext, mut pg.tx_buf)
+                }
+                .None => sess.finish_copy_in(ci.total, mut pg.tx_buf),
+            }
+            pg_flush_out(mut c, mut pg, mut d)?
+            true
+        }
+        _ => {
+            let ci_opt: Option<PgCopyIn> = std.mem.replace(mut pg.copy_in, .None)
+            if move ci_opt is .Some(ci) && ci.own_tx {
+                let _ = pg_copy_in_end_implicit_tx(mut c, mut pg, mut d, s, false)
+            }
+            let was_ext: bool = sess.copy_in_extended
+            sess.copy_in_active = false
+            sess.handle_error(pgwire.ErrorInfo.fatal("08P01", "unexpected message during COPY FROM STDIN"), was_ext, mut pg.tx_buf)
+            pg_flush_out(mut c, mut pg, mut d)?
+            false
+        }
+    }
+}
+
+/// Drives a single accepted PostgreSQL connection to completion (helper for unit and `std.sim` tests).
+pub fn attend_pg_one(l: std.os.Fd, s: Site)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { std.sys.IoError }
+{
+    let d: Desk = open_desk(std.sys.Poll.open()?)
+    defer close_desk(move d)
+    let fd: std.os.Fd = std.sys.Net.accept_nonblocking(l)?
+    let held: bool = s.pg.cancels.with(|mut reg: PgCancels| -> bool { reg.try_acquire_handshake() })
+    let c: Conn = Conn.new(.Plain(move fd))
+    c.pg = .Some(PgConn.new(held))
+    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+    while attend_pg(mut c, mut d, s) {
+        c.wait(mut d.poller, until) catch { Lost {} => break }
+    }
+    pg_disconnect(s, mut c)
+    c.close()
+}

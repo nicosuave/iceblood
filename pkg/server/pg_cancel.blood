@@ -1,0 +1,186 @@
+/// PostgreSQL CancelRequest registry, handshake concurrency cap, and failed-cancel rate limiting.
+namespace server
+
+/// Maximum concurrent unauthenticated PG handshakes (separate from authenticated `max_conns`).
+priv const PG_MAX_HANDSHAKES: u64 = 128
+/// Failed cancel attempts permitted per source address per 60-second window.
+priv const PG_MAX_FAILED_CANCELS: u64 = 10
+priv const PG_CANCEL_WINDOW_NS: u64 = 60_000_000_000
+priv const PG_MAX_RATE_TRACKED: u64 = 1024
+
+priv struct PgCancelEntry {
+    priv conn_id: u64
+    priv pid: i32
+    priv secret: Vec<u8>
+    priv query_id: str
+    priv slot_idx: Option<u64>
+    priv cancelled: bool
+}
+
+@derive(Copy)
+priv struct PgCancelRate {
+    priv addr: u64
+    priv count: u64
+    priv window_start_ns: u64
+}
+
+/// Action returned when a valid CancelRequest matches an active PG connection.
+pub struct PgCancelTarget {
+    pub query_id: str
+    pub slot_idx: Option<u64>
+}
+
+/// Registry of live PG sessions for `CancelRequest` routing plus bounded unauthenticated handshake admission.
+pub struct PgCancels {
+    priv next_pid: i32
+    priv next_conn_id: u64
+    priv inflight_handshakes: u64
+    priv max_handshakes: u64
+    priv entries: Vec<PgCancelEntry>
+    priv failed: Vec<PgCancelRate>
+}
+
+pub fn PgCancels.new(max_handshakes: u64 = PG_MAX_HANDSHAKES) -> PgCancels {
+    PgCancels {
+        next_pid: 1000i32,
+        next_conn_id: 1u64,
+        inflight_handshakes: 0u64,
+        max_handshakes: if max_handshakes == 0 { PG_MAX_HANDSHAKES } else { max_handshakes },
+        entries: [],
+        failed: [],
+    }
+}
+
+/// Admits an unauthenticated PG connection into startup/TLS/auth handshake.
+pub fn PgCancels.try_acquire_handshake(mut c: PgCancels) -> bool {
+    if c.inflight_handshakes >= c.max_handshakes {
+        return false
+    }
+    c.inflight_handshakes += 1
+    true
+}
+
+/// Releases an unauthenticated handshake permit once authentication succeeds or the connection closes.
+pub fn PgCancels.release_handshake(mut c: PgCancels) {
+    if c.inflight_handshakes > 0 {
+        c.inflight_handshakes -= 1
+    }
+}
+
+/// Registers an authenticated PG session and allocates its `(pid, conn_id)` pair.
+pub fn PgCancels.register(mut c: PgCancels, secret: Vec<u8>) -> (i32, u64) {
+    let pid: i32 = c.next_pid
+    c.next_pid = if c.next_pid >= 2_000_000_000i32 { 1000i32 } else { c.next_pid + 1i32 }
+    let conn_id: u64 = c.next_conn_id
+    c.next_conn_id += 1
+    c.entries.push(PgCancelEntry {
+        conn_id: conn_id,
+        pid: pid,
+        secret: secret.clone(),
+        query_id: "",
+        slot_idx: .None,
+        cancelled: false,
+    })
+    (pid, conn_id)
+}
+
+/// Removes a PG session on disconnect (by unique `conn_id`, preventing ephemeral PID reuse races).
+pub fn PgCancels.unregister(mut c: PgCancels, conn_id: u64) {
+    c.entries.retain { e => e.conn_id != conn_id }
+}
+
+/// Marks `query_id` (and optional local `slot_idx`) as actively executing on `conn_id`.
+pub fn PgCancels.set_active_query(mut c: PgCancels, conn_id: u64, query_id: str, slot_idx: Option<u64>) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].conn_id == conn_id {
+            c.entries[i].query_id = query_id.clone()
+            c.entries[i].slot_idx = slot_idx
+            c.entries[i].cancelled = false
+            return
+        }
+    }
+}
+
+/// Clears the active query for `conn_id` once execution completes.
+pub fn PgCancels.clear_active_query(mut c: PgCancels, conn_id: u64) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].conn_id == conn_id {
+            c.entries[i].query_id = ""
+            c.entries[i].slot_idx = .None
+            c.entries[i].cancelled = false
+            return
+        }
+    }
+}
+
+/// Checks whether a cancel was requested for `conn_id` while its query is running.
+pub fn PgCancels.was_cancelled(c: PgCancels, conn_id: u64) -> bool {
+    for i in 0..c.entries.len() {
+        if c.entries[i].conn_id == conn_id {
+            return c.entries[i].cancelled
+        }
+    }
+    false
+}
+
+/// Processes a `CancelRequest(pid, secret)` from source `addr`.
+/// Uses constant-time secret verification and per-source failed-attempt rate limiting.
+pub fn PgCancels.request_cancel(mut c: PgCancels, addr: u64, pid: i32, secret: [u8], now_ns: u64) -> Option<PgCancelTarget> {
+    if is_rate_limited(mut c.failed, addr, now_ns) {
+        return .None
+    }
+    let matched: Option<u64> = for i in 0..c.entries.len() {
+        if c.entries[i].pid == pid && c.entries[i].secret.len() == secret.len() && std.crypto.ct_eq(c.entries[i].secret, secret) {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(idx) = matched else {
+        note_failed_cancel(mut c.failed, addr, now_ns)
+        return .None
+    }
+    c.entries[idx].cancelled = true
+    if c.entries[idx].query_id.len() == 0 && c.entries[idx].slot_idx is .None {
+        return .None
+    }
+    .Some(PgCancelTarget {
+        query_id: c.entries[idx].query_id.clone(),
+        slot_idx: c.entries[idx].slot_idx,
+    })
+}
+
+priv fn is_rate_limited(mut list: Vec<PgCancelRate>, addr: u64, now_ns: u64) -> bool {
+    for i in 0..list.len() {
+        if list[i].addr == addr {
+            if now_ns >= std.u64.saturating_add(list[i].window_start_ns, PG_CANCEL_WINDOW_NS) {
+                list[i].count = 0
+                list[i].window_start_ns = now_ns
+                return false
+            }
+            return list[i].count >= PG_MAX_FAILED_CANCELS
+        }
+    }
+    false
+}
+
+priv fn note_failed_cancel(mut list: Vec<PgCancelRate>, addr: u64, now_ns: u64) {
+    for i in 0..list.len() {
+        if list[i].addr == addr {
+            if now_ns >= std.u64.saturating_add(list[i].window_start_ns, PG_CANCEL_WINDOW_NS) {
+                list[i].count = 1
+                list[i].window_start_ns = now_ns
+            } else {
+                list[i].count += 1
+            }
+            return
+        }
+    }
+    if list.len() >= PG_MAX_RATE_TRACKED {
+        list.retain { r => now_ns < std.u64.saturating_add(r.window_start_ns, PG_CANCEL_WINDOW_NS) }
+        if list.len() >= PG_MAX_RATE_TRACKED {
+            let _ = list.try_pop()
+        }
+    }
+    list.push(PgCancelRate { addr: addr, count: 1, window_start_ns: now_ns })
+}

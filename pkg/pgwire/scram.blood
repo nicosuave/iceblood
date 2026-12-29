@@ -1,0 +1,317 @@
+/// The server's side of SCRAM-SHA-256 and SCRAM-SHA-256-PLUS (RFC 5802, RFC 7677, RFC 5929). What it checks against comes from `auth`.
+///
+/// All secret comparisons use `std.crypto.ct_eq` and all intermediate key material is
+/// wiped with `std.mem.volatile_zero` / `HmacSha256.wipe()`.
+namespace pgwire
+
+pub const SCRAM_MECH: str = "SCRAM-SHA-256"
+pub const SCRAM_PLUS_MECH: str = "SCRAM-SHA-256-PLUS"
+
+priv fn wipe_vec(mut v: Vec<u8>) {
+    let raw: Vec<u8> = std.mem.take(mut v)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move raw)
+    buf.zeroize()
+}
+
+@derive(Copy, Eq)
+priv enum ScramPhase {
+    AwaitInitial
+    AwaitFinal
+    Done
+}
+
+/// Sans-I/O SCRAM-SHA-256 / SCRAM-SHA-256-PLUS server state machine.
+pub struct ScramServer {
+    priv phase: ScramPhase
+    priv username: str
+    priv verifier: auth.ScramVerifier
+    priv mock: bool
+    priv server_nonce: str
+    /// Raw RFC 5929 `tls-server-end-point` leaf certificate digest when TLS is active.
+    priv channel_binding: Option<Vec<u8>>
+    priv gs2_header: str
+    priv use_channel_binding: bool
+    priv client_first_bare: str
+    priv server_first: str
+    priv full_nonce: str
+}
+
+/// Constructs a `ScramServer`. `server_nonce_raw` should be >= 18 CSPRNG bytes.
+pub fn ScramServer.new(
+    username: str,
+    move verifier: auth.ScramVerifier,
+    mock: bool,
+    server_nonce_raw: [u8],
+    move channel_binding: Option<Vec<u8>>,
+) -> ScramServer {
+    let server_nonce: str = std.enc.base64_str(server_nonce_raw, .Standard)
+    ScramServer {
+        phase: .AwaitInitial,
+        username: username.clone(),
+        verifier,
+        mock,
+        server_nonce,
+        channel_binding,
+        gs2_header: "",
+        use_channel_binding: false,
+        client_first_bare: "",
+        server_first: "",
+        full_nonce: "",
+    }
+}
+
+/// Lists advertised SASL mechanisms in preference order.
+pub fn ScramServer.mechanisms(s: ScramServer) -> Vec<str> {
+    if s.channel_binding.is_some() {
+        [SCRAM_PLUS_MECH, SCRAM_MECH]
+    } else {
+        [SCRAM_MECH]
+    }
+}
+
+/// Processes `SASLInitialResponse` and returns `server-first-message` for `AuthenticationSASLContinue`.
+pub fn ScramServer.step_initial(mut s: ScramServer, move init: SaslInitial) -> str fails { WireError } {
+    if s.phase != .AwaitInitial {
+        fail WireError.Protocol { fatal: true, what: "unexpected SCRAM initial message" }
+    }
+    let has_cb: bool = s.channel_binding.is_some()
+    let wants_plus: bool = if init.mechanism == SCRAM_PLUS_MECH {
+        if !has_cb {
+            fail WireError.Auth { code: "08P01", what: "SCRAM-SHA-256-PLUS is not available on this connection" }
+        }
+        true
+    } else if init.mechanism == SCRAM_MECH {
+        false
+    } else {
+        fail WireError.Protocol { fatal: true, what: "unsupported SASL mechanism: ${init.mechanism}" }
+    }
+
+    let raw_data: Vec<u8> = match move init.data {
+        .Some(d) => d
+        .None => fail WireError.Protocol { fatal: true, what: "missing SCRAM client-first-message" }
+    }
+    let msg: str = try {
+        std.text.from_utf8(raw_data)?
+    } catch {
+        std.Malformed { .. } => fail WireError.Protocol { fatal: true, what: "invalid UTF-8 in SCRAM client-first-message" }
+    }
+
+    // Parse GS2 header: ("n" | "y" | "p=<cb-name>") "," [authzid] ","
+    let c1: u64 = try { msg.find(",")? } catch { std.NotFound { .. } => fail WireError.Protocol { fatal: true, what: "malformed SCRAM GS2 header" } }
+    let c2: u64 = try { msg.find_from(",", c1 + 1)? } catch { std.NotFound { .. } => fail WireError.Protocol { fatal: true, what: "malformed SCRAM GS2 header" } }
+    let flag: view str = msg[0..c1]
+    let authzid: view str = msg[c1 + 1..c2]
+    if authzid.len() > 0 {
+        fail WireError.Unsupported { fatal: true, what: "SCRAM authorization identity is not supported" }
+    }
+    if flag == "n" {
+        if wants_plus {
+            fail WireError.Auth { code: "08P01", what: "SCRAM-SHA-256-PLUS requires channel binding" }
+        }
+        s.use_channel_binding = false
+    } else if flag == "y" {
+        if wants_plus {
+            fail WireError.Auth { code: "08P01", what: "SCRAM-SHA-256-PLUS requires channel binding" }
+        }
+        // RFC 5802 §6 downgrade defense: client thinks server lacked -PLUS while server advertised it.
+        if has_cb {
+            fail WireError.Auth { code: "28P01", what: "SCRAM channel binding downgrade detected" }
+        }
+        s.use_channel_binding = false
+    } else if flag == "p=tls-server-end-point" {
+        if !wants_plus {
+            fail WireError.Auth { code: "08P01", what: "channel binding used without SCRAM-SHA-256-PLUS" }
+        }
+        s.use_channel_binding = true
+    } else {
+        fail WireError.Auth { code: "08P01", what: "unsupported SCRAM channel binding flag" }
+    }
+
+    let gs2_end: u64 = c2 + 1
+    s.gs2_header = msg[0..gs2_end].clone()
+    let bare: str = msg[gs2_end..msg.len()].clone()
+    let c_nonce: str = parse_client_first_bare(bare)?
+
+    let full_nonce: str = "${c_nonce}${s.server_nonce}"
+    let salt_b64: str = std.enc.base64_str(s.verifier.salt, .Standard)
+    let server_first: str = "r=$full_nonce,s=$salt_b64,i=${s.verifier.iterations}"
+
+    s.client_first_bare = bare
+    s.full_nonce = full_nonce
+    s.server_first = server_first.clone()
+    s.phase = .AwaitFinal
+    server_first
+}
+
+priv fn parse_client_first_bare(bare: str) -> str fails { WireError } {
+    if bare.is_empty() {
+        fail WireError.Protocol { fatal: true, what: "empty SCRAM client-first-message-bare" }
+    }
+    let parts: Vec<str> = bare.split(",")
+    if parts.len() < 2 {
+        fail WireError.Protocol { fatal: true, what: "malformed SCRAM client-first-message" }
+    }
+    let saw_user: bool = false
+    let c_nonce: str = ""
+    let idx: u64 = 0
+    while idx < parts.len() {
+        let p: view str = parts[idx]
+        if p.len() < 2 || p.byte(1) != '=' {
+            fail WireError.Protocol { fatal: true, what: "malformed SCRAM attribute" }
+        }
+        let k: u8 = p.byte(0)
+        if k == 'm' {
+            fail WireError.Unsupported { fatal: true, what: "SCRAM mandatory extensions are not supported" }
+        } else if k == 'n' {
+            if idx != 0 {
+                fail WireError.Protocol { fatal: true, what: "misplaced SCRAM username attribute" }
+            }
+            // Per PostgreSQL §54.3.1, username in client-first-message is ignored in favor of StartupMessage user.
+            saw_user = true
+        } else if k == 'r' {
+            if c_nonce.len() > 0 {
+                fail WireError.Protocol { fatal: true, what: "duplicate SCRAM client nonce" }
+            }
+            let val: view str = p[2..p.len()]
+            if !is_valid_scram_nonce(val) {
+                fail WireError.Protocol { fatal: true, what: "invalid SCRAM client nonce" }
+            }
+            c_nonce = val.to_owned()
+        }
+        idx = idx + 1
+    }
+    if !saw_user || c_nonce.is_empty() {
+        fail WireError.Protocol { fatal: true, what: "SCRAM client-first-message missing required attributes" }
+    }
+    c_nonce
+}
+
+priv fn is_valid_scram_nonce(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 {
+        return false
+    }
+    let b: [u8] = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        // RFC 5802 printable ASCII excluding ','
+        if c < 0x21u8 || c > 0x7Eu8 || c == ',' {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Processes `SASLResponse` (`client-final-message`) and returns `server-final-message`
+/// (`v=<base64(ServerSignature)>`) for `AuthenticationSASLFinal`.
+pub fn ScramServer.step_final(mut s: ScramServer, payload: [u8]) -> str fails { WireError } {
+    if s.phase != .AwaitFinal {
+        fail WireError.Protocol { fatal: true, what: "unexpected SCRAM final message" }
+    }
+    s.phase = .Done
+
+    let msg: str = try {
+        std.text.from_utf8_slice(payload)?
+    } catch {
+        std.Malformed { .. } => fail WireError.Protocol { fatal: true, what: "invalid UTF-8 in SCRAM client-final-message" }
+    }
+
+    // Find ",p=" proof suffix; everything before it is `client-final-message-without-proof`.
+    let proof_sep: u64 = find_proof_prefix(msg)?
+    let without_proof: str = msg[0..proof_sep].clone()
+    let proof_b64: str = msg[proof_sep + 3..msg.len()].clone()
+    if proof_b64.contains(",") {
+        fail WireError.Protocol { fatal: true, what: "unexpected attributes after SCRAM proof" }
+    }
+
+    // Parse c= and r= from without_proof.
+    let parts: Vec<str> = without_proof.split(",")
+    if parts.len() < 2 {
+        fail WireError.Protocol { fatal: true, what: "malformed SCRAM client-final-message" }
+    }
+    let p0: view str = parts[0]
+    let p1: view str = parts[1]
+    if !p0.starts_with("c=") || !p1.starts_with("r=") {
+        fail WireError.Protocol { fatal: true, what: "SCRAM client-final-message must begin with c= and r=" }
+    }
+    let cbind_b64: view str = p0[2..p0.len()]
+    let nonce: view str = p1[2..p1.len()]
+
+    // Build expected channel-binding input: RAW concatenation of gs2-header || cbind-data, THEN base64.
+    let expected_cb_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.gs2_header.len() + 64)
+    expected_cb_raw.push_str(s.gs2_header)
+    if s.use_channel_binding {
+        if s.channel_binding is .Some(cb) {
+            expected_cb_raw.push_bytes(cb)
+        }
+    }
+    let expected_cb_b64: str = std.enc.base64_str(expected_cb_raw.view_of(), .Standard)
+    if !std.crypto.ct_eq(std.bytes.of_str(cbind_b64), std.bytes.of_str(expected_cb_b64)) {
+        fail WireError.Auth { code: "28P01", what: "SCRAM channel binding mismatch for user \"${s.username}\"" }
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(nonce), std.bytes.of_str(s.full_nonce)) {
+        fail WireError.Auth { code: "28P01", what: "SCRAM nonce mismatch for user \"${s.username}\"" }
+    }
+
+    let proof: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(proof_b64), .Standard)?
+    } catch {
+        std.Malformed { .. } => fail WireError.Protocol { fatal: true, what: "invalid base64 in SCRAM proof" }
+    }
+    defer wipe_vec(mut proof)
+    if proof.len() != 32 {
+        fail WireError.Auth { code: "28P01", what: "password authentication failed for user \"${s.username}\"" }
+    }
+
+    // AuthMessage = client-first-message-bare + "," + server-first-message + "," + client-final-without-proof
+    let auth_msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        s.client_first_bare.len() + s.server_first.len() + without_proof.len() + 2
+    )
+    auth_msg.push_str(s.client_first_bare)
+    auth_msg.push_byte(',')
+    auth_msg.push_str(s.server_first)
+    auth_msg.push_byte(',')
+    auth_msg.push_str(without_proof)
+
+    let client_sig: [u8; 32] = [0u8; 32]
+    let candidate_key: [u8; 32] = [0u8; 32]
+    let candidate_stored: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut client_sig)
+    defer std.mem.volatile_zero(mut candidate_key)
+    defer std.mem.volatile_zero(mut candidate_stored)
+
+    std.crypto.hmac_sha256_into(s.verifier.stored_key, auth_msg.view_of(), mut client_sig)
+    let i: u64 = 0
+    while i < 32 {
+        candidate_key[i] = proof[i] ^ client_sig[i]
+        i = i + 1
+    }
+    std.crypto.sha256_into(candidate_key, mut candidate_stored)
+
+    let matched: bool = std.crypto.ct_eq(candidate_stored, s.verifier.stored_key)
+    if s.mock || !matched {
+        fail WireError.Auth { code: "28P01", what: "password authentication failed for user \"${s.username}\"" }
+    }
+
+    let server_sig: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut server_sig)
+    std.crypto.hmac_sha256_into(s.verifier.server_key, auth_msg.view_of(), mut server_sig)
+    let sig_b64: str = std.enc.base64_str(server_sig, .Standard)
+    "v=$sig_b64"
+}
+
+priv fn find_proof_prefix(msg: str) -> u64 fails { WireError } {
+    let b: [u8] = std.bytes.of_str(msg)
+    if b.len < 4 {
+        fail WireError.Protocol { fatal: true, what: "truncated SCRAM client-final-message" }
+    }
+    let i: u64 = 0
+    while i + 3 <= b.len {
+        if b[i] == ',' && b[i + 1] == 'p' && b[i + 2] == '=' {
+            return i
+        }
+        i = i + 1
+    }
+    fail WireError.Protocol { fatal: true, what: "SCRAM client-final-message missing proof" }
+}

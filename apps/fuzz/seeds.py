@@ -860,6 +860,21 @@ def tokens(put, lay):
     put('keys', (given[0] + '\n' + keys).encode())
     for k, x in enumerate(json.loads(keys)['keys']): put(f'k{k}', (given[k] + '\n' + json.dumps({'keys': [x]})).encode())
 
+def pgwire(put):
+    # Startup v3.0, v3.2, SSLRequest, CancelRequest, Simple Query, Extended Parse/Bind/Describe/Execute/Sync, SCRAM, binary numeric/array
+    put('ssl-req', struct.pack('>II', 8, 80877103))
+    put('cancel-v32', struct.pack('>IIi', 44, 80877102, 1234) + b'\xaa' * 32)
+    body = struct.pack('>HH', 3, 2) + b'user\x00postgres\x00database\x00iceblood\x00_pq_.opt\x001\x00\x00'
+    put('startup-v32', struct.pack('>I', 4 + len(body)) + body)
+    put('direct-tls', b'\x16\x03\x01\x00\x05hello')
+    put('simple-query', b'Q' + struct.pack('>I', 13) + b'SELECT 1\x00')
+    p = b's1\x00SELECT $1::int, $2::numeric\x00' + struct.pack('>HII', 2, 23, 1700)
+    b = b'p1\x00s1\x00' + struct.pack('>HHHiIH', 1, 1, 1, 4, 42, 0)
+    put('extended', b'P' + struct.pack('>I', 4 + len(p)) + p + b'B' + struct.pack('>I', 4 + len(b)) + b + b'D' + struct.pack('>I', 7) + b'Sp1\x00' + b'S' + struct.pack('>I', 4))
+    put('scram-init', b'SCRAM-SHA-256\x00' + struct.pack('>I', 18) + b'n,,n=u,r=abc123xyz')
+    put('bin-numeric', struct.pack('>HhHHH', 1, 0, 0x4000, 2, 1234))
+    put('bin-array', struct.pack('>iiiiiiiii', 1, 1, 23, 2, 1, 4, 7, -1, 0))
+
 if __name__ == '__main__':
     target, into = sys.argv[1:3]
     os.makedirs(into, exist_ok=True)

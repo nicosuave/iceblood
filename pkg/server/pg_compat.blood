@@ -1,0 +1,1290 @@
+/// PostgreSQL wire-protocol-only compatibility layer (GUC SET/SHOW/RESET, DISCARD/DEALLOCATE,
+/// PG startup parameters, transaction syntax normalization, driver probes, and COPY classification).
+/// Isolated strictly to the PG wire ingress path so DuckDB HTTP/CLI semantics are unaffected.
+namespace server
+
+/// Server version string reported to PostgreSQL clients (`SHOW server_version`, `SELECT version()`).
+pub const PG_SERVER_VERSION: str = "16.6"
+pub const PG_SERVER_VERSION_NUM: str = "160006"
+
+/// COPY wire format negotiated in `COPY ... TO STDOUT` / `COPY ... FROM STDIN`.
+@derive(Copy, Eq, Show)
+pub enum PgCopyFormat {
+    Text
+    Csv
+    Binary
+}
+
+/// Action returned by `pg_classify_compat` for a single SQL statement received over PG wire.
+pub enum PgCompatAction {
+    /// Forward (possibly syntax-normalized) SQL to `engine`.
+    Engine { sql: str }
+    /// Handled purely in the PG session layer without touching `engine`.
+    LocalUtility {
+        tag: str
+        set_guc: Option<(str, str)> = .None
+        set_local: bool = false
+        reset_guc: Option<str> = .None
+        reset_all: bool = false
+        deallocate_all: bool = false
+        deallocate_name: Option<str> = .None
+        close_all_portals: bool = false
+        close_portal_name: Option<str> = .None
+    }
+    /// Handled purely in the PG session layer and returns synthetic rows.
+    LocalRows {
+        tag: str
+        fields: Vec<pgwire.FieldDesc>
+        rows: Vec<Vec<Option<str>>>
+        /// What `set_config` sets.
+        set_guc: Option<(str, str)> = .None
+        set_local: bool = false
+    }
+    /// `COPY (<query> | <table>) TO STDOUT ...`
+    CopyOut { query_sql: str, shape: PgCopyShape }
+    /// `COPY <table> [(cols)] FROM STDIN ...`
+    CopyIn { table: str, columns: Vec<str>, shape: PgCopyShape }
+    /// Forbidden operation (e.g., server-side file/PROGRAM COPY).
+    Forbidden { sqlstate: str, message: str }
+    /// `asyncpg` `WITH RECURSIVE typeinfo_tree(...)` built-in type introspection query.
+    AsyncpgTypeIntro
+}
+
+/// Initializes the 15 standard PostgreSQL startup `ParameterStatus` GUCs on a new session
+/// and applies any client startup parameters (`DateStyle`, `IntervalStyle`, `TimeZone`, etc.).
+pub fn pg_init_session_gucs(mut sess: pgwire.SessionState, startup: pgwire.StartupInfo, read_only: bool) fails { pgwire.ErrorInfo } {
+    sess.init_guc("server_version", "$PG_SERVER_VERSION (iceblood ${version.NUMBER})")
+    sess.init_guc("server_version_num", PG_SERVER_VERSION_NUM)
+    sess.init_guc("server_encoding", "UTF8")
+    sess.init_guc("client_encoding", "UTF8")
+    sess.init_guc("DateStyle", "ISO, MDY")
+    sess.init_guc("IntervalStyle", "postgres")
+    sess.init_guc("TimeZone", "UTC")
+    sess.init_guc("integer_datetimes", "on")
+    sess.init_guc("standard_conforming_strings", "on")
+    sess.init_guc("is_superuser", "off")
+    sess.init_guc("session_authorization", startup.user)
+    sess.init_guc("application_name", "")
+    sess.init_guc("default_transaction_read_only", if read_only { "on" } else { "off" })
+    sess.init_guc("in_hot_standby", "off")
+    sess.init_guc("scram_iterations", "${auth.DEFAULT_SCRAM_ITERATIONS}")
+    sess.init_guc("search_path", "\"$$user\", public")
+    sess.init_guc("transaction_read_only", if read_only { "on" } else { "off" })
+    sess.init_guc("transaction_isolation", "repeatable read")
+    sess.init_guc("default_transaction_isolation", "repeatable read")
+    sess.init_guc("extra_float_digits", "1")
+    sess.init_guc("bytea_output", "hex")
+    sess.init_guc("max_identifier_length", "63")
+    sess.init_guc("statement_timeout", "0")
+    sess.init_guc("idle_in_transaction_session_timeout", "0")
+    sess.init_guc("client_min_messages", "notice")
+
+    for p in startup.client_params {
+        let (name, value) = pg_check_setting(p.key, p.value, sess)?
+        sess.init_guc(name, value)
+    }
+}
+
+/// Settings of PostgreSQL that change neither results nor what is allowed here, so any value of theirs is taken and remembered. Those
+/// that end in `_` stand for all that begin so.
+priv const PG_HARMLESS: [str; 47] = [
+    "jit", "jit_", "work_mem", "maintenance_work_mem", "logical_decoding_work_mem", "temp_buffers", "effective_cache_size", "effective_io_concurrency", "hash_mem_multiplier",
+    "random_page_cost", "seq_page_cost", "cpu_", "parallel_", "enable_", "geqo", "geqo_", "from_collapse_limit", "join_collapse_limit",
+    "max_parallel_", "min_parallel_", "force_parallel_mode", "debug_", "plan_cache_mode", "constraint_exclusion", "cursor_tuple_fraction", "default_statistics_target",
+    "synchronous_commit", "commit_", "lock_timeout", "deadlock_timeout", "row_security", "check_function_bodies", "default_table_access_method", "default_tablespace",
+    "temp_tablespaces", "default_with_oids", "default_toast_compression", "xmloption", "tcp_", "client_min_messages", "client_connection_check_interval", "log_", "track_",
+    "lc_", "extra_float_digits", "vacuum_", "gin_",
+]
+
+/// Settings that say what the server is.
+priv const PG_FIXED: [str; 12] = [
+    "server_version", "server_version_num", "server_encoding", "integer_datetimes", "is_superuser", "in_hot_standby", "scram_iterations", "max_identifier_length",
+    "block_size", "max_connections", "lc_collate", "lc_ctype",
+]
+
+priv fn pg_switch(value: str) -> Option<str> {
+    match std.text.lower(value.trim()) {
+        "on" | "true" | "yes" | "1" | "t" | "y" => .Some("on"),
+        "off" | "false" | "no" | "0" | "f" | "n" => .Some("off"),
+        _ => .None,
+    }
+}
+
+/// The name of a setting as the session has it, and its value once checked. What this server can't do is refused, never ignored.
+priv fn pg_check_setting(given: str, value: str, sess: pgwire.SessionState) -> (str, str) fails { pgwire.ErrorInfo } {
+    let low: str = std.text.lower(given.trim())
+    let bad: pgwire.ErrorInfo = pgwire.ErrorInfo.error("22023", "invalid value for parameter \"$low\": \"$value\"")
+    let v: str = std.text.lower(value.trim())
+    match low {
+        "timezone" => ("TimeZone", pg_validate_timezone(value) ?? fail bad),
+        "datestyle" => ("DateStyle", pg_normalize_datestyle(sess.get_guc("DateStyle") ?? "ISO, MDY", value) ?? fail bad),
+        "intervalstyle" => ("IntervalStyle", if v is "postgres" | "iso_8601" | "sql_standard" | "postgres_verbose" { v } else { fail bad }),
+        "bytea_output" => (low, if v is "hex" | "escape" { v } else { fail bad }),
+        "client_encoding" => {
+            // PostgreSQL ignores all but letters and digits too, such as the quotes that asyncpg sends.
+            let plain: str = v.replace("-", "").replace("_", "").replace("'", "").replace(" ", "")
+            if !(plain is "utf8" | "unicode" | "sqlascii" | "auto") { fail pgwire.ErrorInfo.error("0A000", "unsupported client_encoding \"$value\": only UTF8 is supported") }
+            (low, "UTF8")
+        }
+        "application_name" => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            for c in std.bytes.of_str(value) { if out.len() < 63 { out.push_byte(if c >= 32u8 && c < 127u8 { c } else { '?' }) } }
+            (low, std.text.from_utf8_lossy(out.view_of()))
+        }
+        "statement_timeout" | "idle_in_transaction_session_timeout" => (low, pg_format_duration_ms(pg_parse_duration_ms(value) ?? fail bad)),
+        "idle_session_timeout" | "transaction_timeout" => {
+            if (pg_parse_duration_ms(value) ?? fail bad) != 0 { fail pgwire.ErrorInfo.error("0A000", "$low is not supported: only 0") }
+            (low, "0")
+        }
+        "standard_conforming_strings" => {
+            if (pg_switch(value) ?? fail bad) != "on" { fail pgwire.ErrorInfo.error("0A000", "standard_conforming_strings can only be on") }
+            (low, "on")
+        }
+        "default_transaction_read_only" | "transaction_read_only" => (low, pg_switch(value) ?? fail bad),
+        "default_transaction_isolation" | "transaction_isolation" => {
+            check_isolation(v)?
+            (low, "repeatable read")
+        }
+        "search_path" => {
+            if !pg_usual_path(value) { fail pgwire.ErrorInfo.error("0A000", PG_NO_PATHS) }
+            (low, value.trim().clone())
+        }
+        "session_authorization" | "role" => {
+            if !(v is "none" | "default") && value != (sess.get_guc("session_authorization") ?? "") { fail pgwire.ErrorInfo.error("42501", "permission denied to set $low") }
+            (low, value.clone())
+        }
+        _ => {
+            for x in PG_FIXED { if x == low { fail pgwire.ErrorInfo.error("55P02", "parameter \"$low\" cannot be changed") } }
+            // Names with a dot are the client's own.
+            if low.contains(".") { return (low, value.clone()) }
+            for x in PG_HARMLESS { if x == low || x.ends_with("_") && low.starts_with(x) { return (low, value.clone()) } }
+            fail pgwire.ErrorInfo.error("42704", "unrecognized configuration parameter \"$low\"")
+        }
+    }
+}
+
+pub const PG_NO_PATHS: str = "search_path can only name main, public, pg_catalog and \"$$user\": write the namespace before the table"
+
+/// Whether tables without a namespace would be looked for where they are anyway.
+priv fn pg_usual_path(value: str) -> bool {
+    for part in value.split(",") {
+        let name: str = part.trim().replace("\"", "").replace("'", "")
+        if !(name is "main" | "public" | "pg_catalog" | "$$user" | "") { return false }
+    }
+    true
+}
+
+/// Transactions here see one snapshot from beginning to end, which is more than the lower levels ask for and less than the highest.
+priv fn check_isolation(level: str) fails { pgwire.ErrorInfo } {
+    if level is "serializable" { fail pgwire.ErrorInfo.error("0A000", "transactions are repeatable read, not serializable") }
+    if !(level is "repeatable read" | "read committed" | "read uncommitted" | "default") { fail pgwire.ErrorInfo.error("22023", "unknown isolation level \"$level\"") }
+}
+
+/// Emits the initial PostgreSQL startup `ParameterStatus` frames after `AuthenticationOk`.
+pub fn pg_emit_startup_parameters(sess: pgwire.SessionState, mut out: std.bytes.Bytes) {
+    let keys: Vec<str> = [
+        "server_version",
+        "server_encoding",
+        "client_encoding",
+        "DateStyle",
+        "IntervalStyle",
+        "TimeZone",
+        "integer_datetimes",
+        "standard_conforming_strings",
+        "is_superuser",
+        "session_authorization",
+        "application_name",
+        "default_transaction_read_only",
+        "in_hot_standby",
+        "scram_iterations",
+        "search_path",
+    ]
+    for k in keys {
+        let v: str = sess.get_guc(k) ?? ""
+        pgwire.encode_parameter_status(k, v, mut out)
+    }
+}
+
+priv fn canonical_guc_name(low: str) -> Option<str> {
+    match low {
+        "timezone" | "time zone" => .Some("TimeZone"),
+        "datestyle" => .Some("DateStyle"),
+        "intervalstyle" => .Some("IntervalStyle"),
+        "client_encoding" => .Some("client_encoding"),
+        "application_name" => .Some("application_name"),
+        "search_path" => .Some("search_path"),
+        "standard_conforming_strings" => .Some("standard_conforming_strings"),
+        "extra_float_digits" => .Some("extra_float_digits"),
+        "bytea_output" => .Some("bytea_output"),
+        "statement_timeout" => .Some("statement_timeout"),
+        "lock_timeout" => .Some("lock_timeout"),
+        "idle_in_transaction_session_timeout" => .Some("idle_in_transaction_session_timeout"),
+        "client_min_messages" => .Some("client_min_messages"),
+        "default_transaction_read_only" => .Some("default_transaction_read_only"),
+        "default_transaction_isolation" => .Some("default_transaction_isolation"),
+        "transaction_isolation" => .Some("transaction_isolation"),
+        "session_authorization" => .Some("session_authorization"),
+        _ => .None,
+    }
+}
+
+priv fn local_utility(tag: str) -> PgCompatAction {
+    .LocalUtility { tag: tag.clone() }
+}
+
+/// Strips leading SQL line/block comments and whitespace to find the first keyword.
+priv fn strip_leading_sql_trivia(raw: str) -> str {
+    let b: [u8] = std.bytes.of_str(raw)
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1 }
+        if i + 1 < b.len() && b[i] == '-' && b[i + 1] == '-' {
+            i += 2
+            while i < b.len() && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < b.len() && b[i] == '/' && b[i + 1] == '*' {
+            i += 2
+            let depth: u64 = 1
+            while i + 1 < b.len() && depth > 0 {
+                if b[i] == '/' && b[i + 1] == '*' { depth += 1; i += 2 }
+                else if b[i] == '*' && b[i + 1] == '/' { depth -= 1; i += 2 }
+                else { i += 1 }
+            }
+            continue
+        }
+        break
+    }
+    let end: u64 = b.len()
+    while end > i && (b[end - 1] == ' ' || b[end - 1] == '\t' || b[end - 1] == '\r' || b[end - 1] == '\n' || b[end - 1] == ';') {
+        end -= 1
+    }
+    raw[i..end].clone()
+}
+
+priv fn unquote_sql_val(raw: str) -> str {
+    let s: str = raw.trim().clone()
+    if s.len() >= 2 && s.byte(0) == '\'' && s.byte(s.len() - 1) == '\'' {
+        return s[1..s.len() - 1].clone().replace("''", "'")
+    }
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        return s[1..s.len() - 1].clone().replace("\"\"", "\"")
+    }
+    s
+}
+
+/// Splits leading ASCII word token and remainder.
+priv fn split_first_word(s: str) -> (str, str) {
+    let trimmed: str = s.trim().clone()
+    let b: [u8] = std.bytes.of_str(trimmed)
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { break }
+        i += 1
+    }
+    (trimmed[0..i].clone(), trimmed[i..trimmed.len()].trim().clone())
+}
+
+/// Classifies a single PG SQL statement into either a PG-local utility/compat response,
+/// a COPY TO STDOUT / FROM STDIN operation, or pass-through SQL for `engine`.
+pub fn pg_classify_compat(raw_sql: str, sess: pgwire.SessionState, pid: i32) -> PgCompatAction {
+    let s: str = strip_leading_sql_trivia(raw_sql)
+    if s.len() == 0 {
+        return .Engine { sql: raw_sql.clone() }
+    }
+    let (w0, rest0) = split_first_word(s)
+    let kw0: str = std.text.upper(w0)
+
+    if kw0 is "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "SET" | "RESET" | "PREPARE" {
+        let got: Option<PgCompatAction> = pg_control(kw0, s, sess) catch { ei => return .Forbidden { sqlstate: ei.code.clone(), message: ei.message.clone() } }
+        if got is .Some(act) { return act }
+    }
+    if kw0 == "SHOW" {
+        if handle_pg_show(rest0, sess) is .Some(act) {
+            return act
+        }
+    }
+    if kw0 == "DISCARD" {
+        return match std.text.upper(rest0.trim()) {
+            "ALL" => .LocalUtility { tag: "DISCARD ALL", reset_all: true, deallocate_all: true, close_all_portals: true },
+            // Prepared statements stay in PostgreSQL too.
+            "PLANS" => local_utility("DISCARD PLANS"),
+            "SEQUENCES" => local_utility("DISCARD SEQUENCES"),
+            "TEMP" | "TEMPORARY" => local_utility("DISCARD TEMP"),
+            _ => .Forbidden { sqlstate: "42601", message: "DISCARD needs ALL, PLANS, SEQUENCES or TEMP" },
+        }
+    }
+    if kw0 == "DEALLOCATE" {
+        let (dw1, drest) = split_first_word(rest0)
+        let target_raw: str = if std.text.upper(dw1) == "PREPARE" && drest.len() > 0 { drest } else { rest0 }
+        if std.text.upper(target_raw.trim()) == "ALL" { return .LocalUtility { tag: "DEALLOCATE ALL", deallocate_all: true } }
+        return .LocalUtility { tag: "DEALLOCATE", deallocate_name: .Some(pg_name_of(target_raw)) }
+    }
+    if kw0 == "UNLISTEN" { return local_utility("UNLISTEN") }
+    if kw0 is "LISTEN" | "NOTIFY" { return .Forbidden { sqlstate: "0A000", message: "LISTEN and NOTIFY are not supported" } }
+    if kw0 == "CLOSE" {
+        if std.text.upper(rest0.trim()) == "ALL" { return .LocalUtility { tag: "CLOSE CURSOR ALL", close_all_portals: true } }
+        return .LocalUtility { tag: "CLOSE CURSOR", close_portal_name: .Some(pg_name_of(rest0)) }
+    }
+
+    // 3. COPY TO STDOUT / COPY FROM STDIN (forbid server filesystem / PROGRAM COPY over PG wire)
+    if kw0 == "COPY" {
+        return handle_pg_copy(rest0)
+    }
+
+    // 4. Common PostgreSQL driver handshake / probe SELECTs & asyncpg type introspection
+    if kw0 == "SELECT" {
+        if handle_pg_probe_select(rest0, sess, pid) is .Some(act) {
+            return act
+        }
+    }
+    if kw0 == "WITH" && collapse_spaces_lower(s).starts_with("with recursive typeinfo_tree(") {
+        return .AsyncpgTypeIntro
+    }
+
+    .Engine { sql: pg_normalize_sql(raw_sql) }
+}
+
+/// A name as PostgreSQL reads it: in lower case unless it is quoted.
+priv fn pg_name_of(raw: str) -> str { if raw.trim().starts_with("\"") { unquote_sql_val(raw) } else { std.text.lower(raw.trim()) } }
+
+/// Statements about transactions and settings. `.None` if the engine is to deal with it.
+priv fn pg_control(word: str, text: str, sess: pgwire.SessionState) -> Option<PgCompatAction> fails { pgwire.ErrorInfo } {
+    let p: Vec<CopyPart> = copy_parts(text)?
+    let i: u64 = 1
+    match word {
+        "BEGIN" | "START" => {
+            if word_at(p, i) is "WORK" | "TRANSACTION" { i += 1 } else if word == "START" { fail pgwire.ErrorInfo.error("42601", "START needs TRANSACTION") }
+            .Some(.Engine { sql: match transaction_modes(p, i)? { .Some(true) => "BEGIN READ ONLY", .Some(false) => "BEGIN READ WRITE", .None => "BEGIN" } })
+        }
+        "COMMIT" | "END" | "ROLLBACK" | "ABORT" => {
+            let back: bool = word is "ROLLBACK" | "ABORT"
+            if word_at(p, i) == "PREPARED" { fail pgwire.ErrorInfo.error("0A000", "prepared transactions are not supported") }
+            if word_at(p, i) is "WORK" | "TRANSACTION" { i += 1 }
+            if back && word_at(p, i) == "TO" { fail pgwire.ErrorInfo.error("0A000", "ROLLBACK TO SAVEPOINT is not supported: roll back the whole transaction") }
+            if word_at(p, i) == "AND" && word_at(p, i + 1) == "NO" && word_at(p, i + 2) == "CHAIN" { i += 3 }
+            if word_at(p, i) == "AND" { fail pgwire.ErrorInfo.error("0A000", "AND CHAIN is not supported") }
+            if i < p.len() { fail pgwire.ErrorInfo.error("42601", "$word: more follows than belongs there") }
+            .Some(.Engine { sql: if back { "ROLLBACK" } else { "COMMIT" } })
+        }
+        "PREPARE" => if word_at(p, 1) == "TRANSACTION" { fail pgwire.ErrorInfo.error("0A000", "prepared transactions are not supported") } else { .None }
+        "SAVEPOINT" | "RELEASE" => {
+            if sess.tx_status == .Idle { fail pgwire.ErrorInfo.error("25P01", "$word can only be used in transaction blocks") }
+            .Some(local_utility(word))
+        }
+        "RESET" => {
+            if p.len() == 2 && word_at(p, 1) == "ALL" { return .Some(.LocalUtility { tag: "RESET", reset_all: true }) }
+            let (name, _) = setting_name(p, 1)?
+            .Some(.LocalUtility { tag: "RESET", reset_guc: .Some(name) })
+        }
+        _ => .Some(pg_set(p, sess)?),
+    }
+}
+
+/// `ISOLATION LEVEL …`, `READ ONLY`, `READ WRITE` and `DEFERRABLE` from `i` to the end. Returns whether it is to be read-only, if that is said.
+priv fn transaction_modes(p: [CopyPart], start: u64) -> Option<bool> fails { pgwire.ErrorInfo } {
+    let i: u64 = start
+    let only: Option<bool> = .None
+    while i < p.len() {
+        if i > start && mark_at(p, i, ',') { i += 1 }
+        let a: str = word_at(p, i)
+        let b: str = word_at(p, i + 1)
+        if a == "READ" && b is "ONLY" | "WRITE" {
+            only = .Some(b == "ONLY")
+            i += 2
+        } else if a == "ISOLATION" && b == "LEVEL" {
+            let c: str = word_at(p, i + 2)
+            if c == "SERIALIZABLE" { check_isolation("serializable")? }
+            check_isolation(std.text.lower("$c ${word_at(p, i + 3)}"))?
+            i += 4
+        } else if a == "DEFERRABLE" { i += 1 } else if a == "NOT" && b == "DEFERRABLE" { i += 2 } else { fail pgwire.ErrorInfo.error("42601", "unknown mode of a transaction") }
+    }
+    only
+}
+
+/// The name of a setting at `i`, as the session has it, and where it ends.
+priv fn setting_name(p: [CopyPart], start: u64) -> (str, u64) fails { pgwire.ErrorInfo } {
+    let i: u64 = start
+    if word_at(p, i) == "TIME" && word_at(p, i + 1) == "ZONE" { return ("TimeZone", i + 2) }
+    if word_at(p, i) == "TRANSACTION" && word_at(p, i + 1) == "ISOLATION" && word_at(p, i + 2) == "LEVEL" { return ("transaction_isolation", i + 3) }
+    let name: str = ""
+    loop {
+        if word_at(p, i).len() == 0 { fail pgwire.ErrorInfo.error("42601", "the name of a setting is missing") }
+        if p[i].is is .Word(w) { name = "$name${std.text.lower(unquote_sql_val(w))}" }
+        i += 1
+        if !mark_at(p, i, '.') { break }
+        name = "$name."
+        i += 1
+    }
+    (canonical_guc_name(name) ?? name, i)
+}
+
+priv fn pg_set(p: [CopyPart], sess: pgwire.SessionState) -> PgCompatAction fails { pgwire.ErrorInfo } {
+    let i: u64 = 1
+    let local: bool = word_at(p, i) == "LOCAL"
+    if word_at(p, i) == "SESSION" && word_at(p, i + 1) == "CHARACTERISTICS" {
+        if word_at(p, i + 2) != "AS" || word_at(p, i + 3) != "TRANSACTION" { fail pgwire.ErrorInfo.error("42601", "SET SESSION CHARACTERISTICS needs AS TRANSACTION") }
+        return match transaction_modes(p, i + 4)? {
+            .Some(only) => .LocalUtility { tag: "SET", set_guc: .Some(("default_transaction_read_only", if only { "on" } else { "off" })) },
+            .None => local_utility("SET"),
+        }
+    }
+    if local || word_at(p, i) == "SESSION" && word_at(p, i + 1) != "AUTHORIZATION" { i += 1 }
+    match word_at(p, i) {
+        "TRANSACTION" => {
+            if word_at(p, i + 1) == "SNAPSHOT" { fail pgwire.ErrorInfo.error("0A000", "SET TRANSACTION SNAPSHOT is not supported") }
+            let only: bool = transaction_modes(p, i + 1)? ?? { return local_utility("SET") }
+            if !only && sess.get_guc("transaction_read_only") == .Some("on") { fail pgwire.ErrorInfo.error("25001", "a read-only transaction can't become one that writes") }
+            return .LocalUtility { tag: "SET", set_guc: .Some(("transaction_read_only", if only { "on" } else { "off" })), set_local: true }
+        }
+        "CONSTRAINTS" => return local_utility("SET CONSTRAINTS"),
+        "NAMES" | "ROLE" => {
+            let name: str = if word_at(p, i) == "ROLE" { "role" } else { "client_encoding" }
+            let v: str = setting_value(p, i + 1)?
+            return pg_setting(name, v, local, sess)?
+        }
+        "SESSION" => return pg_setting("session_authorization", setting_value(p, i + 2)?, local, sess)?,
+        _ => {}
+    }
+    let (name, next) = setting_name(p, i)?
+    if name != "TimeZone" || mark_at(p, next, '=') || word_at(p, next) == "TO" {
+        if !mark_at(p, next, '=') && word_at(p, next) != "TO" { fail pgwire.ErrorInfo.error("42601", "SET needs = or TO after the name") }
+        next += 1
+    }
+    let v: str = setting_value(p, next)?
+    pg_setting(name, v, local, sess)?
+}
+
+priv fn pg_setting(name: str, value: str, local: bool, sess: pgwire.SessionState) -> PgCompatAction fails { pgwire.ErrorInfo } {
+    if value == "\u{0}default" { return .LocalUtility { tag: "SET", reset_guc: .Some(name.clone()) } }
+    .LocalUtility { tag: "SET", set_guc: .Some(pg_check_setting(name, value, sess)?), set_local: local }
+}
+
+/// The rest of a statement as the value of a setting. The word DEFAULT comes back behind a zero byte.
+priv fn setting_value(p: [CopyPart], start: u64) -> str fails { pgwire.ErrorInfo } {
+    if start >= p.len() { fail pgwire.ErrorInfo.error("42601", "the value of a setting is missing") }
+    if p.len() == start + 1 && word_at(p, start) == "DEFAULT" { return "\u{0}default" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Whether a value ended, so that a comma has to come before the next one.
+    let full: bool = false
+    for i in start..p.len() {
+        match p[i].is {
+            .Mark(',') if full => {
+                out.push_str(", ")
+                full = false
+            }
+            // Signs and points of numbers.
+            .Mark(c) if c == '-' || c == '+' || c == '.' => {
+                out.push_byte(c)
+                full = false
+            }
+            .Word(w) if !full => {
+                out.push_str(if w.starts_with("\"") && w != "\"$$user\"" { unquote_sql_val(w) } else { w })
+                full = i + 1 >= p.len() || !mark_at(p, i + 1, '.')
+            }
+            .Text(s) if !full => {
+                out.push_str(s)
+                full = true
+            }
+            _ => fail pgwire.ErrorInfo.error("42601", "the value of a setting is malformed"),
+        }
+    }
+    if !full { fail pgwire.ErrorInfo.error("42601", "the value of a setting is malformed") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn handle_pg_show(rest: str, sess: pgwire.SessionState) -> Option<PgCompatAction> {
+    let target_raw: str = unquote_sql_val(rest)
+    let low: str = collapse_spaces_lower(target_raw)
+    if low.len() == 0 { return .None }
+    // Don't hijack DuckDB `SHOW TABLES` / `SHOW DATABASES` / `SHOW SCHEMAS` / `SHOW <table_name>`
+    if low == "tables" || low == "databases" || low == "schemas" || low == "indexes" || low.starts_with("all tables") {
+        return .None
+    }
+    if low == "all" {
+        let names: Vec<str> = [
+            "server_version", "server_version_num", "server_encoding", "client_encoding",
+            "DateStyle", "IntervalStyle", "TimeZone", "integer_datetimes",
+            "standard_conforming_strings", "is_superuser", "session_authorization",
+            "application_name", "default_transaction_read_only", "search_path",
+            "transaction_isolation", "extra_float_digits", "bytea_output",
+            "statement_timeout", "idle_in_transaction_session_timeout",
+        ]
+        let rows: Vec<Vec<Option<str>>> = []
+        for n in names {
+            let v: str = sess.get_guc(n) ?? ""
+            rows.push([.Some(n.clone()), .Some(v), .Some("")])
+        }
+        return .Some(.LocalRows {
+            tag: "SHOW",
+            fields: [
+                pgwire.FieldDesc.simple("name", pgwire.OID_TEXT),
+                pgwire.FieldDesc.simple("setting", pgwire.OID_TEXT),
+                pgwire.FieldDesc.simple("description", pgwire.OID_TEXT),
+            ],
+            rows: rows,
+        })
+    }
+    let key: str = canonical_guc_name(low) ?? low.clone()
+    let val: Option<str> = match low {
+        "server_version" => sess.get_guc("server_version"),
+        "server_version_num" => .Some(PG_SERVER_VERSION_NUM),
+        "server_encoding" => .Some("UTF8"),
+        "integer_datetimes" => .Some("on"),
+        "max_identifier_length" => .Some("63"),
+        "transaction isolation level" => sess.get_guc("transaction_isolation"),
+        "time zone" => sess.get_guc("TimeZone"),
+        "transaction_read_only" if sess.tx_status == .Idle => sess.get_guc("default_transaction_read_only"),
+        _ => sess.get_guc(key),
+    }
+    let .Some(found) = val else { return .None }
+    let col_name: str = match low {
+        "transaction isolation level" => "transaction_isolation",
+        "time zone" => "TimeZone",
+        _ => low,
+    }
+    .Some(.LocalRows {
+        tag: "SHOW",
+        fields: [pgwire.FieldDesc.simple(col_name, pgwire.OID_TEXT)],
+        rows: [[.Some(found)]],
+    })
+}
+
+priv fn handle_pg_probe_select(rest: str, sess: pgwire.SessionState, pid: i32) -> Option<PgCompatAction> {
+    let compact: str = collapse_spaces_lower(rest)
+    if compact == "version()" || compact == "pg_catalog.version()" {
+        let ver: str = sess.get_guc("server_version") ?? "$PG_SERVER_VERSION (iceblood ${version.NUMBER})"
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("version", pgwire.OID_TEXT)],
+            rows: [[.Some("PostgreSQL $ver")]],
+        })
+    }
+    if compact == "pg_advisory_unlock_all()" || compact == "pg_catalog.pg_advisory_unlock_all()" {
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("pg_advisory_unlock_all", pgwire.OID_VOID)],
+            rows: [[.Some("")]],
+        })
+    }
+    if compact == "current_database()" || compact == "pg_catalog.current_database()" {
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("current_database", pgwire.OID_NAME)],
+            rows: [[.Some(sess.database.clone())]],
+        })
+    }
+    if compact == "current_schema()" || compact == "current_schema" || compact == "pg_catalog.current_schema()" {
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("current_schema", pgwire.OID_NAME)],
+            rows: [[.Some("main")]],
+        })
+    }
+    if compact == "pg_backend_pid()" || compact == "pg_catalog.pg_backend_pid()" {
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("pg_backend_pid", pgwire.OID_INT4)],
+            rows: [[.Some("$pid")]],
+        })
+    }
+    if compact == "current_schemas(false)" || compact == "pg_catalog.current_schemas(false)" {
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("current_schemas", pgwire.OID_NAME_ARRAY)],
+            rows: [[.Some("{main}")]],
+        })
+    }
+    if compact == "current_schemas(true)" || compact == "pg_catalog.current_schemas(true)" {
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("current_schemas", pgwire.OID_NAME_ARRAY)],
+            rows: [[.Some("{pg_catalog,main}")]],
+        })
+    }
+    // `SELECT current_setting('...')`
+    if compact.starts_with("current_setting('") && compact.ends_with("')") {
+        let inner: str = compact[17..compact.len() - 2].clone()
+        let key: str = canonical_guc_name(inner) ?? inner.clone()
+        let v: str = sess.get_guc(key)?
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("current_setting", pgwire.OID_TEXT)],
+            rows: [[.Some(v)]],
+        })
+    }
+    // `SELECT current_setting('jit') AS cur, set_config('jit', 'off', false) AS new` (asyncpg type introspection)
+    if compact.contains("current_setting('jit')") && compact.contains("set_config('jit'") {
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [
+                pgwire.FieldDesc.simple("cur", pgwire.OID_TEXT),
+                pgwire.FieldDesc.simple("new", pgwire.OID_TEXT),
+            ],
+            rows: [[.Some("off"), .Some("off")]],
+        })
+    }
+    // `SELECT set_config('name', 'value', is_local)` (used by asyncpg and PG clients)
+    if (compact.starts_with("set_config(") || compact.starts_with("pg_catalog.set_config(")) && compact.ends_with(")") {
+        let lp: u64 = find_byte_ascii(rest, '(')
+        let rp: u64 = rest.len()
+        if lp < rp && rp > 0 && rest.byte(rp - 1) == ')' {
+            let got: Option<(str, str, bool)> = set_config_args(rest[lp + 1..rp - 1])
+            if got is .Some((name, value, local)) {
+                let set: (str, str) = pg_check_setting(name, value, sess) catch { ei => return .Some(.Forbidden { sqlstate: ei.code.clone(), message: ei.message.clone() }) }
+                return .Some(.LocalRows {
+                    tag: "SELECT",
+                    fields: [pgwire.FieldDesc.simple("set_config", pgwire.OID_TEXT)],
+                    rows: [[.Some(set.1.clone())]],
+                    set_guc: .Some(set),
+                    set_local: local,
+                })
+            }
+        }
+    }
+    // `SELECT oid, typname FROM pg_catalog.pg_type` / `pg_type` probe
+    if compact.contains("from pg_catalog.pg_type") || compact.contains("from pg_type") {
+        if compact.starts_with("oid, typname ") || compact.starts_with("oid,typname ") {
+            return .Some(pg_type_catalog_rows())
+        }
+    }
+    // `SELECT datname FROM pg_catalog.pg_database`
+    if compact.starts_with("datname from pg_catalog.pg_database") || compact.starts_with("datname from pg_database") {
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("datname", pgwire.OID_NAME)],
+            rows: [[.Some(sess.database.clone())]],
+        })
+    }
+    .None
+}
+
+priv fn pg_type_catalog_rows() -> PgCompatAction {
+    let entries: Vec<(u32, str)> = [
+        (pgwire.OID_BOOL, "bool"),
+        (pgwire.OID_BYTEA, "bytea"),
+        (pgwire.OID_CHAR, "char"),
+        (pgwire.OID_NAME, "name"),
+        (pgwire.OID_INT8, "int8"),
+        (pgwire.OID_INT2, "int2"),
+        (pgwire.OID_INT4, "int4"),
+        (pgwire.OID_TEXT, "text"),
+        (pgwire.OID_OID, "oid"),
+        (pgwire.OID_JSON, "json"),
+        (pgwire.OID_FLOAT4, "float4"),
+        (pgwire.OID_FLOAT8, "float8"),
+        (pgwire.OID_BPCHAR, "bpchar"),
+        (pgwire.OID_VARCHAR, "varchar"),
+        (pgwire.OID_DATE, "date"),
+        (pgwire.OID_TIME, "time"),
+        (pgwire.OID_TIMESTAMP, "timestamp"),
+        (pgwire.OID_TIMESTAMPTZ, "timestamptz"),
+        (pgwire.OID_INTERVAL, "interval"),
+        (pgwire.OID_TIMETZ, "timetz"),
+        (pgwire.OID_BIT, "bit"),
+        (pgwire.OID_VARBIT, "varbit"),
+        (pgwire.OID_NUMERIC, "numeric"),
+        (pgwire.OID_UUID, "uuid"),
+        (pgwire.OID_JSONB, "jsonb"),
+    ]
+    let rows: Vec<Vec<Option<str>>> = []
+    for (oid, name) in entries {
+        rows.push([.Some("$oid"), .Some(name.clone())])
+    }
+    .LocalRows {
+        tag: "SELECT",
+        fields: [
+            pgwire.FieldDesc.simple("oid", pgwire.OID_OID),
+            pgwire.FieldDesc.simple("typname", pgwire.OID_NAME),
+        ],
+        rows: rows,
+    }
+}
+
+/// The arguments of `set_config` if they are plain: two strings and whether it is for the transaction.
+priv fn set_config_args(text: str) -> Option<(str, str, bool)> {
+    let p: Vec<CopyPart> = (try copy_parts(text)).ok()?
+    if p.len() != 5 || !mark_at(p, 1, ',') || !mark_at(p, 3, ',') { return .None }
+    let local: str = pg_switch(word_at(p, 4))?
+    if p[0].is is .Text(name) && p[2].is is .Text(value) { .Some((name.clone(), value.clone(), local == "on")) } else { .None }
+}
+
+priv fn find_byte_ascii(s: str, target: u8) -> u64 {
+    let b: [u8] = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        if b[i] == target { return i }
+    }
+    b.len()
+}
+
+priv fn collapse_spaces_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev_space: bool = true
+    for c in std.bytes.of_str(s) {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(std.text.ascii_lower(c))
+            prev_space = false
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+/// Validates a PostgreSQL `TimeZone` GUC value via `pkg/zone` and returns its normalized name.
+pub fn pg_validate_timezone(raw: str) -> Option<str> {
+    let s: str = raw.trim().clone()
+    let up: str = std.text.upper(s)
+    if up == "DEFAULT" || up == "LOCAL" || up == "UTC" || up == "GMT" {
+        return .Some("UTC")
+    }
+    if zone.find(s) is .Some(z) {
+        return .Some(if z.name.len() > 0 { z.name.clone() } else { s })
+    }
+    .None
+}
+
+/// Parses and merges a PostgreSQL `DateStyle` value (`ISO`/`SQL`/`Postgres`/`German` + `MDY`/`DMY`/`YMD`).
+pub fn pg_normalize_datestyle(current: str, raw: str) -> Option<str> {
+    let low_all: str = std.text.lower(raw.trim())
+    if low_all == "default" { return .Some("ISO, MDY") }
+    let style: str = "ISO"
+    let order: str = "MDY"
+    let cur_up: str = std.text.upper(current)
+    if cur_up.contains("SQL") { style = "SQL" }
+    else if cur_up.contains("POSTGRES") { style = "Postgres" }
+    else if cur_up.contains("GERMAN") { style = "German" }
+    if cur_up.contains("DMY") { order = "DMY" }
+    else if cur_up.contains("YMD") { order = "YMD" }
+
+    let saw_any: bool = false
+    for part in raw.replace(",", " ").split(" ") {
+        let tok: str = part.trim().clone()
+        if tok.len() == 0 { continue }
+        saw_any = true
+        let up: str = std.text.upper(tok)
+        match up {
+            "ISO" => { style = "ISO" }
+            "SQL" => { style = "SQL" }
+            "POSTGRES" => { style = "Postgres" }
+            "GERMAN" => {
+                style = "German"
+                order = "DMY"
+            }
+            "MDY" | "US" | "NONEURO" | "NONEUROPEAN" => { order = "MDY" }
+            "DMY" | "EURO" | "EUROPEAN" => { order = "DMY" }
+            "YMD" => { order = "YMD" }
+            _ => return .None,
+        }
+    }
+    if !saw_any { return .None }
+    .Some("$style, $order")
+}
+
+/// Parses a PostgreSQL millisecond-based duration GUC (`statement_timeout`, `idle_in_transaction_session_timeout`):
+/// bare integer (ms), or integer + unit (`us`, `ms`, `s`, `min`, `h`, `d`). Returns `0` for disabled, `.None` on invalid input.
+pub fn pg_parse_duration_ms(raw: str) -> Option<u64> {
+    let s: str = raw.trim().clone()
+    if s.len() == 0 { return .None }
+    let b: [u8] = std.bytes.of_str(s)
+    let i: u64 = 0
+    if b[0] == '+' { i = 1 }
+    if i >= b.len() || b[i] < '0' || b[i] > '9' { return .None }
+    let num_start: u64 = i
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    let num: u64 = std.num.parse_u64(s[num_start..i]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let unit: str = std.text.lower(s[i..s.len()].trim())
+    let mult: u64 = match unit {
+        "" | "ms" => 1u64,
+        "s" => 1_000u64,
+        "min" => 60_000u64,
+        "h" => 3_600_000u64,
+        "d" => 86_400_000u64,
+        "us" => return .Some(if num == 0 { 0u64 } else { std.num.max(num / 1000u64, 1u64) }),
+        _ => return .None,
+    }
+    if num > 2_147_483_647u64 / mult { return .None }
+    .Some(num * mult)
+}
+
+/// Formats a duration in milliseconds matching PostgreSQL `SHOW statement_timeout` output.
+pub fn pg_format_duration_ms(ms: u64) -> str {
+    if ms == 0 { return "0" }
+    if ms % 86_400_000u64 == 0 { return "${ms / 86_400_000u64}d" }
+    if ms % 3_600_000u64 == 0 { return "${ms / 3_600_000u64}h" }
+    if ms % 60_000u64 == 0 { return "${ms / 60_000u64}min" }
+    if ms % 1_000u64 == 0 { return "${ms / 1_000u64}s" }
+    "${ms}ms"
+}
+
+priv fn is_sql_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn is_sql_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn skip_sql_ws(b: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < b.len() && is_sql_ws(b[i]) { i += 1 }
+    i
+}
+
+/// Scans an optionally `pg_catalog.`-qualified type name (with optional `[]`) at `start`.
+/// Returns `(end_index, lower_base_name, is_array, had_pg_catalog)`.
+priv fn scan_pg_type_name(raw: str, b: [u8], start: u64) -> (u64, str, bool, bool) {
+    let i: u64 = skip_sql_ws(b, start)
+    let w1s: u64 = i
+    while i < b.len() && is_sql_ident_char(b[i]) { i += 1 }
+    let name: str = std.text.lower(raw[w1s..i])
+    let had_pg: bool = false
+    if name == "pg_catalog" && i < b.len() && b[i] == '.' {
+        had_pg = true
+        i += 1
+        let w2s: u64 = i
+        if i < b.len() && b[i] == '"' {
+            i += 1
+            let qs: u64 = i
+            while i < b.len() && b[i] != '"' { i += 1 }
+            name = std.text.lower(raw[qs..i])
+            if i < b.len() { i += 1 }
+        } else {
+            while i < b.len() && is_sql_ident_char(b[i]) { i += 1 }
+            name = std.text.lower(raw[w2s..i])
+        }
+    }
+    let is_arr: bool = false
+    if i + 1 < b.len() && b[i] == '[' && b[i + 1] == ']' {
+        is_arr = true
+        i += 2
+    }
+    (i, name, is_arr, had_pg)
+}
+
+/// Maps PG-only OID/reg* type names (and any `pg_catalog.<type>` cast) to DuckDB/iceblood equivalents.
+priv fn map_pg_type_cast(name: str, is_arr: bool, had_pg: bool) -> Option<(str, bool)> {
+    let (mapped, use_try): (str, bool) = match name {
+        "regclass" => ("BIGINT", true),
+        "oid" => ("BIGINT", true),
+        "regtype" | "regnamespace" | "regproc" | "regprocedure" | "regrole" | "regconfig" => ("VARCHAR", false),
+        "text" | "varchar" | "bpchar" | "char" | "name" if had_pg => ("VARCHAR", false),
+        "bool" if had_pg => ("BOOLEAN", false),
+        "int2" if had_pg => ("SMALLINT", false),
+        "int4" if had_pg => ("INTEGER", false),
+        "int8" if had_pg => ("BIGINT", false),
+        "float4" if had_pg => ("REAL", false),
+        "float8" if had_pg => ("DOUBLE", false),
+        "bytea" if had_pg => ("BLOB", false),
+        _ if had_pg && name.len() > 0 => (name.clone(), false),
+        _ => return .None,
+    }
+    .Some((if is_arr { "${mapped}[]" } else { mapped }, use_try))
+}
+
+/// If `b[open_paren..]` is `( <expr> AS <pg_only_type> )`, returns `(close_paren_after, inner_expr, target_type, use_try)`.
+priv fn match_pg_cast_parens(raw: str, b: [u8], open_paren: u64) -> Option<(u64, str, str, bool)> {
+    if open_paren >= b.len() || b[open_paren] != '(' { return .None }
+    let i: u64 = open_paren + 1
+    let depth: i64 = 1
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let as_pos: Option<u64> = .None
+    let as_after: u64 = 0
+    while i < b.len() && depth > 0 {
+        let c: u8 = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < b.len() && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '(' { depth += 1; i += 1; continue }
+        if c == ')' {
+            depth -= 1
+            if depth == 0 { break }
+            i += 1
+            continue
+        }
+        if depth == 1 && is_sql_ident_char(c) {
+            let ws: u64 = i
+            while i < b.len() && is_sql_ident_char(b[i]) { i += 1 }
+            if std.text.eq_ignore_ascii_case(raw[ws..i], "AS") {
+                as_pos = .Some(ws)
+                as_after = i
+            }
+            continue
+        }
+        i += 1
+    }
+    if depth != 0 { return .None }
+    let close_pos: u64 = i
+    let .Some(ap) = as_pos else { return .None }
+    let (after_type, tname, is_arr, had_pg) = scan_pg_type_name(raw, b, as_after)
+    let tail: u64 = skip_sql_ws(b, after_type)
+    if tail != close_pos { return .None }
+    let .Some((mapped, use_try)) = map_pg_type_cast(tname, is_arr, had_pg) else { return .None }
+    .Some((close_pos + 1, raw[open_paren + 1..ap].trim().clone(), mapped, use_try))
+}
+
+/// Checks if `b[after_collate..]` is `pg_catalog."default"`, `pg_catalog.default`, or `"default"`,
+/// returning the byte index immediately after the collation token if so.
+priv fn match_pg_default_collate(raw: str, b: [u8], after_collate: u64) -> Option<u64> {
+    let i: u64 = skip_sql_ws(b, after_collate)
+    if i >= b.len() { return .None }
+    if b[i] == '"' {
+        let qs: u64 = i + 1
+        let j: u64 = qs
+        while j < b.len() && b[j] != '"' { j += 1 }
+        if j < b.len() && std.text.eq_ignore_ascii_case(raw[qs..j], "default") {
+            return .Some(j + 1)
+        }
+        return .None
+    }
+    let ws: u64 = i
+    while i < b.len() && is_sql_ident_char(b[i]) { i += 1 }
+    let w: str = std.text.lower(raw[ws..i])
+    if w == "default" { return .Some(i) }
+    if w == "pg_catalog" && i < b.len() && b[i] == '.' {
+        i += 1
+        if i < b.len() && b[i] == '"' {
+            let qs: u64 = i + 1
+            let j: u64 = qs
+            while j < b.len() && b[j] != '"' { j += 1 }
+            if j < b.len() && std.text.eq_ignore_ascii_case(raw[qs..j], "default") {
+                return .Some(j + 1)
+            }
+            return .None
+        }
+        let w2s: u64 = i
+        while i < b.len() && is_sql_ident_char(b[i]) { i += 1 }
+        if std.text.eq_ignore_ascii_case(raw[w2s..i], "default") {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Normalizes PostgreSQL-only catalog query syntax (`COLLATE pg_catalog."default"`, `REGCLASS`/`OID`
+/// casts, `::pg_catalog.<type>`, `json_build_object(...)`) on the PG wire ingress path without affecting DuckDB HTTP/CLI.
+pub fn pg_normalize_sql(raw: str) -> str {
+    let low: str = std.text.lower(raw)
+    if !low.contains("collate") && !low.contains("regclass") && !low.contains("regtype")
+        && !low.contains("regnamespace") && !low.contains("regproc") && !low.contains("json_build_object")
+        && !low.contains("::oid") && !low.contains("pg_catalog.") && !low.contains(" as oid")
+    {
+        return raw.clone()
+    }
+    let b: [u8] = std.bytes.of_str(raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        // Preserve single-quoted string literals verbatim
+        if c == '\'' {
+            let start: u64 = i
+            i += 1
+            while i < b.len() {
+                if b[i] == '\'' {
+                    i += 1
+                    if i < b.len() && b[i] == '\'' { i += 1; continue }
+                    break
+                }
+                i += 1
+            }
+            out.push_bytes(b[start..i])
+            continue
+        }
+        // Preserve double-quoted identifiers verbatim
+        if c == '"' {
+            let start: u64 = i
+            i += 1
+            while i < b.len() {
+                if b[i] == '"' {
+                    i += 1
+                    if i < b.len() && b[i] == '"' { i += 1; continue }
+                    break
+                }
+                i += 1
+            }
+            out.push_bytes(b[start..i])
+            continue
+        }
+        // Preserve line comments
+        if c == '-' && i + 1 < b.len() && b[i + 1] == '-' {
+            let start: u64 = i
+            while i < b.len() && b[i] != '\n' { i += 1 }
+            out.push_bytes(b[start..i])
+            continue
+        }
+        // Preserve block comments
+        if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            let start: u64 = i
+            i += 2
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            if i + 1 < b.len() { i += 2 }
+            out.push_bytes(b[start..i])
+            continue
+        }
+        // Rewrite `::[pg_catalog.]<type>`
+        if c == ':' && i + 1 < b.len() && b[i + 1] == ':' {
+            let (after_t, tname, is_arr, had_pg) = scan_pg_type_name(raw, b, i + 2)
+            if map_pg_type_cast(tname, is_arr, had_pg) is .Some((mapped, _)) {
+                out.push_str("::$mapped")
+                i = after_t
+                continue
+            }
+            out.push_str("::")
+            i += 2
+            continue
+        }
+        // Identifiers / keywords
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+            let ws: u64 = i
+            while i < b.len() && is_sql_ident_char(b[i]) { i += 1 }
+            let word: str = raw[ws..i].clone()
+            let wl: str = std.text.lower(word)
+            if wl == "collate" {
+                if match_pg_default_collate(raw, b, i) is .Some(after_c) {
+                    i = after_c
+                    continue
+                }
+            } else if wl == "json_build_object" {
+                let next_i: u64 = skip_sql_ws(b, i)
+                if next_i < b.len() && b[next_i] == '(' {
+                    out.push_str("json_object")
+                    continue
+                }
+            } else if wl == "cast" {
+                let open_i: u64 = skip_sql_ws(b, i)
+                if match_pg_cast_parens(raw, b, open_i) is .Some((after_close, inner, mapped, use_try)) {
+                    let norm_inner: str = pg_normalize_sql(inner)
+                    let fn_name: str = if use_try { "TRY_CAST" } else { "CAST" }
+                    out.push_str("$fn_name($norm_inner AS $mapped)")
+                    i = after_close
+                    continue
+                }
+            }
+            out.push_bytes(b[ws..i])
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of()).clone()
+}
+
+/// Exact 14-column `RowDescription` schema expected by `asyncpg` `INTRO_LOOKUP_TYPES`.
+pub fn pg_asyncpg_typeinfo_fields() -> Vec<pgwire.FieldDesc> {
+    [
+        pgwire.FieldDesc.simple("oid", pgwire.OID_OID),
+        pgwire.FieldDesc.simple("ns", pgwire.OID_NAME),
+        pgwire.FieldDesc.simple("name", pgwire.OID_NAME),
+        pgwire.FieldDesc.simple("kind", pgwire.OID_CHAR),
+        pgwire.FieldDesc.simple("basetype", pgwire.OID_OID),
+        pgwire.FieldDesc.simple("elemtype", pgwire.OID_OID),
+        pgwire.FieldDesc.simple("elemdelim", pgwire.OID_CHAR),
+        pgwire.FieldDesc.simple("range_subtype", pgwire.OID_OID),
+        pgwire.FieldDesc.simple("attrtypoids", pgwire.OID_OID_ARRAY),
+        pgwire.FieldDesc.simple("attrnames", pgwire.OID_TEXT_ARRAY),
+        pgwire.FieldDesc.simple("depth", pgwire.OID_INT4),
+        pgwire.FieldDesc.simple("basetype_name", pgwire.OID_TEXT),
+        pgwire.FieldDesc.simple("elemtype_name", pgwire.OID_TEXT),
+        pgwire.FieldDesc.simple("range_subtype_name", pgwire.OID_TEXT),
+    ]
+}
+
+priv fn pg_builtin_type_info(oid: u32) -> Option<(str, str)> {
+    match oid {
+        16 => .Some(("bool", "boolean")),
+        17 => .Some(("bytea", "bytea")),
+        18 => .Some(("char", "\"char\"")),
+        19 => .Some(("name", "name")),
+        20 => .Some(("int8", "bigint")),
+        21 => .Some(("int2", "smallint")),
+        23 => .Some(("int4", "integer")),
+        25 => .Some(("text", "text")),
+        26 => .Some(("oid", "oid")),
+        114 => .Some(("json", "json")),
+        700 => .Some(("float4", "real")),
+        701 => .Some(("float8", "double precision")),
+        1042 => .Some(("bpchar", "character")),
+        1043 => .Some(("varchar", "character varying")),
+        1082 => .Some(("date", "date")),
+        1083 => .Some(("time", "time without time zone")),
+        1114 => .Some(("timestamp", "timestamp without time zone")),
+        1184 => .Some(("timestamptz", "timestamp with time zone")),
+        1186 => .Some(("interval", "interval")),
+        1266 => .Some(("timetz", "time with time zone")),
+        1560 => .Some(("bit", "bit")),
+        1562 => .Some(("varbit", "bit varying")),
+        1700 => .Some(("numeric", "numeric")),
+        2950 => .Some(("uuid", "uuid")),
+        3802 => .Some(("jsonb", "jsonb")),
+        199 => .Some(("_json", "json[]")),
+        1000 => .Some(("_bool", "boolean[]")),
+        1001 => .Some(("_bytea", "bytea[]")),
+        1002 => .Some(("_char", "\"char\"[]")),
+        1003 => .Some(("_name", "name[]")),
+        1005 => .Some(("_int2", "smallint[]")),
+        1007 => .Some(("_int4", "integer[]")),
+        1009 => .Some(("_text", "text[]")),
+        1014 => .Some(("_bpchar", "character[]")),
+        1015 => .Some(("_varchar", "character varying[]")),
+        1016 => .Some(("_int8", "bigint[]")),
+        1021 => .Some(("_float4", "real[]")),
+        1022 => .Some(("_float8", "double precision[]")),
+        1028 => .Some(("_oid", "oid[]")),
+        1115 => .Some(("_timestamp", "timestamp without time zone[]")),
+        1182 => .Some(("_date", "date[]")),
+        1183 => .Some(("_time", "time without time zone[]")),
+        1185 => .Some(("_timestamptz", "timestamp with time zone[]")),
+        1187 => .Some(("_interval", "interval[]")),
+        1231 => .Some(("_numeric", "numeric[]")),
+        1270 => .Some(("_timetz", "time with time zone[]")),
+        1561 => .Some(("_bit", "bit[]")),
+        1563 => .Some(("_varbit", "bit varying[]")),
+        2951 => .Some(("_uuid", "uuid[]")),
+        3807 => .Some(("_jsonb", "jsonb[]")),
+        _ => .None,
+    }
+}
+
+priv fn decode_oid_array_param(raw: [u8], is_bin: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if is_bin {
+        if raw.len() < 12 { return out }
+        let ndim: i32 = read_be32(raw, 0).to_i32()
+        if ndim <= 0 || raw.len() < 12 + ndim.to_u64() * 8 { return out }
+        let total: u64 = 1
+        let at: u64 = 12
+        for _ in 0..ndim.to_u64() {
+            let d: i32 = read_be32(raw, at).to_i32()
+            if d < 0 { return out }
+            total *= d.to_u64()
+            at += 8
+        }
+        for _ in 0..total {
+            if at + 4 > raw.len() { break }
+            let flen: i32 = read_be32(raw, at).to_i32()
+            at += 4
+            if flen == -1 { continue }
+            if flen == 4 && at + 4 <= raw.len() {
+                out.push(read_be32(raw, at))
+                at += 4
+            } else {
+                break
+            }
+        }
+        return out
+    }
+    let s: str = std.text.from_utf8_lossy(raw).trim().clone()
+    let inner: str = if s.starts_with("{") && s.ends_with("}") { s[1..s.len() - 1].clone() } else { s }
+    for part in inner.split(",") {
+        let p: str = part.trim().clone()
+        if p.len() == 0 { continue }
+        let parsed: Option<u64> = try std.num.parse_u64(p)
+        if parsed is .Some(v) {
+            out.push(v.to_u32())
+        }
+    }
+    out
+}
+
+priv fn push_u32_cell(val: u32, fmt: i16, mut rbuf: std.bytes.Bytes) {
+    if fmt == pgwire.FORMAT_BINARY {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+        pg_put_be32(mut tmp, val)
+        pgwire.datarow_push_bytes(tmp.view_of(), mut rbuf)
+    } else {
+        pgwire.datarow_push_str("$val", mut rbuf)
+    }
+}
+
+priv fn encode_asyncpg_typeinfo_row(
+    oid: u32,
+    typname: str,
+    elemtype: u32,
+    elemdelim: Option<str>,
+    depth: u32,
+    elemtype_name: str,
+    res_fmts: pgwire.FormatSpec,
+) -> Vec<u8> {
+    let rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let mark: pgwire.DataRowMark = pgwire.datarow_begin(14u16, mut rbuf)
+    push_u32_cell(oid, res_fmts.code_at(0), mut rbuf)
+    pgwire.datarow_push_str("pg_catalog", mut rbuf)
+    pgwire.datarow_push_str(typname, mut rbuf)
+    pgwire.datarow_push_str("b", mut rbuf)
+    pgwire.datarow_push_null(mut rbuf)
+    push_u32_cell(elemtype, res_fmts.code_at(5), mut rbuf)
+    match elemdelim {
+        .Some(d) => pgwire.datarow_push_str(d, mut rbuf),
+        .None => pgwire.datarow_push_null(mut rbuf),
+    }
+    pgwire.datarow_push_null(mut rbuf)
+    pgwire.datarow_push_null(mut rbuf)
+    pgwire.datarow_push_null(mut rbuf)
+    push_u32_cell(depth, res_fmts.code_at(10), mut rbuf)
+    pgwire.datarow_push_null(mut rbuf)
+    pgwire.datarow_push_str(elemtype_name, mut rbuf)
+    pgwire.datarow_push_null(mut rbuf)
+    pgwire.datarow_end(mark, mut rbuf)
+    rbuf.view_of().to_vec()
+}
+
+/// Encodes the `DataRow` frames for `asyncpg`'s `INTRO_LOOKUP_TYPES` query (`$1::oid[]`),
+/// ordered by `depth DESC` (element scalars first, then requested array/scalar types).
+pub fn pg_asyncpg_typeinfo_encode_rows(
+    param_fmts: pgwire.FormatSpec,
+    params: [Option<Vec<u8>>],
+    res_fmts: pgwire.FormatSpec,
+) -> Vec<Vec<u8>> {
+    let req_oids: Vec<u32> = []
+    if params.len() >= 1 {
+        if params[0] is .Some(raw) {
+            req_oids = decode_oid_array_param(raw, param_fmts.code_at(0) == pgwire.FORMAT_BINARY)
+        }
+    }
+    let elem_rows: Vec<Vec<u8>> = []
+    let top_rows: Vec<Vec<u8>> = []
+    let seen_elem: Vec<u32> = []
+    let seen_top: Vec<u32> = []
+    for o in req_oids {
+        if seen_top.any(|x: u32| -> bool { x == o }) { continue }
+        let .Some((tname, _reg)) = pg_builtin_type_info(o) else { continue }
+        seen_top.push(o)
+        if pgwire.elem_oid_of(o) is .Some(elem) {
+            let (ename, ereg): (str, str) = pg_builtin_type_info(elem) ?? ("text", "text")
+            if !seen_elem.any(|x: u32| -> bool { x == elem }) {
+                seen_elem.push(elem)
+                elem_rows.push(encode_asyncpg_typeinfo_row(elem, ename, 0u32, .None, 1u32, "-", res_fmts))
+            }
+            top_rows.push(encode_asyncpg_typeinfo_row(o, tname, elem, .Some(","), 0u32, ereg, res_fmts))
+        } else {
+            top_rows.push(encode_asyncpg_typeinfo_row(o, tname, 0u32, .None, 0u32, "-", res_fmts))
+        }
+    }
+    let out: Vec<Vec<u8>> = []
+    for r in elem_rows { out.push(r.clone()) }
+    for r in top_rows { out.push(r.clone()) }
+    out
+}
+

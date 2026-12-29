@@ -1,0 +1,1644 @@
+/// Zero-allocation PostgreSQL text and binary wire codecs, `DataRowBuilder`, and COPY framing.
+///
+/// Handles every PostgreSQL wire formatting requirement explicitly:
+/// - Bool text: `t` / `f` (rejects empty string on decode)
+/// - Float text: `NaN`, `Infinity`, `-Infinity`, `-0`
+/// - Numeric text & binary: leading `0` (`0.25`), exact `dscale`, full arbitrary base-10000 binary
+/// - Bytea text: `\x<lowerhex>` (and escape decode)
+/// - Date/Timestamp: epoch shift 1970->2000 (`10_957` days / `946_684_800_000_000` us),
+///   `±infinity` (`i32.MAX`/`i32.MIN` and `i64.MAX`/`i64.MIN`), ` BC` without parens
+/// - TimeTz binary: 8B us + 4B **negated** zone seconds (PG is west of UTC; iceblood is east)
+/// - Interval: `mon`/`mons` text; 16B binary order `(i64 micros, i32 days, i32 months)`
+/// - JSONB binary: `0x01` version prefix + UTF-8 JSON
+/// - Arrays: `{...}` quoting + PG binary array header `(ndim, has_null, elem_oid, dim, lbound)`
+namespace pgwire
+
+pub const PG_DATE_EPOCH_OFFSET: i64 = 10_957
+pub const PG_TS_EPOCH_OFFSET_US: i64 = 946_684_800_000_000
+pub const PG_DATE_POS_INF: i32 = 2_147_483_647
+pub const PG_DATE_NEG_INF: i32 = -2_147_483_648
+pub const PG_TS_POS_INF: i64 = 9_223_372_036_854_775_807
+pub const PG_TS_NEG_INF: i64 = -9_223_372_036_854_775_808
+pub const MAX_NUMERIC_GROUPS: u64 = 10_000u64
+pub const MAX_ARRAY_ELEMS: u64 = 1_000_000u64
+
+pub const NUMERIC_POS: u16 = 0x0000u16
+pub const NUMERIC_NEG: u16 = 0x4000u16
+pub const NUMERIC_NAN: u16 = 0xC000u16
+pub const NUMERIC_PINF: u16 = 0xD000u16
+pub const NUMERIC_NINF: u16 = 0xF000u16
+
+// ---------------------------------------------------------------------------
+// DataRowBuilder: in-place length backpatching into a reusable Bytes buffer
+// ---------------------------------------------------------------------------
+
+/// Builds one PostgreSQL `DataRow` ('D') message directly in `out` with zero per-field copies.
+@derive(Copy)
+pub struct DataRowMark {
+    priv msg_len_at: u64
+}
+
+pub fn datarow_begin(ncols: u16, mut out: std.bytes.Bytes) -> DataRowMark {
+    out.push_byte('D')
+    let msg_len_at: u64 = out.len()
+    out.push_u32_be(0u32)
+    out.push_u16_be(ncols)
+    DataRowMark { msg_len_at }
+}
+
+pub fn datarow_end(mark: DataRowMark, mut out: std.bytes.Bytes) {
+    let total: u64 = out.len() - mark.msg_len_at
+    out.put_u32_be(mark.msg_len_at, total.to_u32())
+}
+
+pub fn datarow_push_null(mut out: std.bytes.Bytes) {
+    out.push_u32_be((-1i32).to_u32())
+}
+
+pub fn datarow_push_bytes(data: [u8], mut out: std.bytes.Bytes) {
+    out.push_u32_be(data.len.to_u32())
+    out.push_bytes(data)
+}
+
+pub fn datarow_push_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_u32_be(s.len().to_u32())
+    out.push_str(s)
+}
+
+/// Reserves a 4-byte field length prefix and returns its offset for `datarow_field_end`.
+pub fn datarow_field_begin(mut out: std.bytes.Bytes) -> u64 {
+    let at: u64 = out.len()
+    out.push_u32_be(0u32)
+    at
+}
+
+pub fn datarow_field_end(len_at: u64, mut out: std.bytes.Bytes) {
+    let n: u64 = out.len() - len_at - 4
+    out.put_u32_be(len_at, n.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Bool
+// ---------------------------------------------------------------------------
+
+pub fn encode_bool_text(v: bool, mut out: std.bytes.Bytes) {
+    out.push_byte(if v { 't' } else { 'f' })
+}
+
+pub fn encode_bool_bin(v: bool, mut out: std.bytes.Bytes) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn decode_bool_text(raw: [u8]) -> bool fails { WireError } {
+    let s: str = decode_utf8(raw)?
+    let t: str = std.text.lower(s.trim())
+    if t == "t" || t == "true" || t == "y" || t == "yes" || t == "on" || t == "1" {
+        return true
+    }
+    if t == "f" || t == "false" || t == "n" || t == "no" || t == "off" || t == "0" {
+        return false
+    }
+    fail WireError.InvalidText { what: "invalid input syntax for type boolean: \"$s\"" }
+}
+
+pub fn decode_bool_bin(raw: [u8]) -> bool fails { WireError } {
+    if raw.len != 1 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for bool: expected 1 byte, got ${raw.len}" }
+    }
+    raw[0] != 0u8
+}
+
+// ---------------------------------------------------------------------------
+// Integers & OID
+// ---------------------------------------------------------------------------
+
+pub fn encode_i16_bin(v: i16, mut out: std.bytes.Bytes) {
+    out.push_u16_be(v.to_u16())
+}
+
+pub fn encode_i32_bin(v: i32, mut out: std.bytes.Bytes) {
+    out.push_u32_be(v.to_u32())
+}
+
+pub fn encode_i64_bin(v: i64, mut out: std.bytes.Bytes) {
+    out.push_u64_be(v.to_u64())
+}
+
+pub fn encode_u32_bin(v: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_be(v)
+}
+
+pub fn decode_i16_bin(raw: [u8]) -> i16 fails { WireError } {
+    if raw.len != 2 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for int2: got ${raw.len} bytes" }
+    }
+    std.bytes.load_u16_be(raw, 0).to_i16()
+}
+
+pub fn decode_i32_bin(raw: [u8]) -> i32 fails { WireError } {
+    if raw.len != 4 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for int4: got ${raw.len} bytes" }
+    }
+    std.bytes.load_i32_be(raw, 0)
+}
+
+pub fn decode_i64_bin(raw: [u8]) -> i64 fails { WireError } {
+    if raw.len != 8 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for int8: got ${raw.len} bytes" }
+    }
+    std.bytes.load_i64_be(raw, 0)
+}
+
+pub fn decode_u32_bin(raw: [u8]) -> u32 fails { WireError } {
+    if raw.len != 4 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for oid: got ${raw.len} bytes" }
+    }
+    std.bytes.load_u32_be(raw, 0)
+}
+
+pub fn decode_i64_text(raw: [u8]) -> i64 fails { WireError } {
+    let s: str = decode_utf8(raw)?
+    let t: str = s.trim()
+    try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Overflow { .. } => fail WireError.OutOfRange { what: "value \"$t\" is out of range for type bigint" }
+        std.Malformed { .. } => fail WireError.InvalidText { what: "invalid input syntax for type bigint: \"$s\"" }
+    }
+}
+
+pub fn decode_i32_text(raw: [u8]) -> i32 fails { WireError } {
+    let v: i64 = decode_i64_text(raw)?
+    if v < -2_147_483_648 || v > 2_147_483_647 {
+        fail WireError.OutOfRange { what: "value \"$v\" is out of range for type integer" }
+    }
+    v.to_i32()
+}
+
+pub fn decode_i16_text(raw: [u8]) -> i16 fails { WireError } {
+    let v: i64 = decode_i64_text(raw)?
+    if v < -32_768 || v > 32_767 {
+        fail WireError.OutOfRange { what: "value \"$v\" is out of range for type smallint" }
+    }
+    v.to_i16()
+}
+
+pub fn decode_u32_text(raw: [u8]) -> u32 fails { WireError } {
+    let s: str = decode_utf8(raw)?
+    let t: str = s.trim()
+    let v: u64 = try {
+        std.num.parse_u64(t)?
+    } catch {
+        std.Overflow { .. } => fail WireError.OutOfRange { what: "value \"$t\" is out of range for type oid" }
+        std.Malformed { .. } => fail WireError.InvalidText { what: "invalid input syntax for type oid: \"$s\"" }
+    }
+    if v > 4_294_967_295u64 {
+        fail WireError.OutOfRange { what: "value \"$t\" is out of range for type oid" }
+    }
+    v.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Floats (IEEE-754 BE + PG NaN / Infinity / -Infinity text)
+// ---------------------------------------------------------------------------
+
+pub fn encode_f32_bin(v: f32, mut out: std.bytes.Bytes) {
+    out.push_u32_be(std.f32.to_bits(v))
+}
+
+pub fn encode_f64_bin(v: f64, mut out: std.bytes.Bytes) {
+    out.push_u64_be(std.f64.to_bits(v))
+}
+
+pub fn encode_f64_text(v: f64, mut out: std.bytes.Bytes) {
+    let bits: u64 = std.f64.to_bits(v)
+    let exp: u64 = (bits >> 52u64) & 0x7FFu64
+    let frac: u64 = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if exp == 0x7FFu64 {
+        if frac != 0 {
+            out.push_str("NaN")
+        } else if (bits >> 63u64) != 0 {
+            out.push_str("-Infinity")
+        } else {
+            out.push_str("Infinity")
+        }
+        return
+    }
+    if bits == 0x8000_0000_0000_0000u64 {
+        out.push_str("-0")
+        return
+    }
+    let s: str = std.text.show(v)
+    // Strip trailing ".0" only when PostgreSQL float8out omits it for whole numbers.
+    if s.ends_with(".0") {
+        out.push_str(s[0..s.len() - 2])
+    } else {
+        out.push_str(s)
+    }
+}
+
+pub fn encode_f32_text(v: f32, mut out: std.bytes.Bytes) {
+    let bits: u32 = std.f32.to_bits(v)
+    let exp: u32 = (bits >> 23u32) & 0xFFu32
+    let frac: u32 = bits & 0x007F_FFFFu32
+    if exp == 0xFFu32 {
+        if frac != 0 {
+            out.push_str("NaN")
+        } else if (bits >> 31u32) != 0 {
+            out.push_str("-Infinity")
+        } else {
+            out.push_str("Infinity")
+        }
+        return
+    }
+    if bits == 0x8000_0000u32 {
+        out.push_str("-0")
+        return
+    }
+    let s: str = std.text.show(v)
+    if s.ends_with(".0") {
+        out.push_str(s[0..s.len() - 2])
+    } else {
+        out.push_str(s)
+    }
+}
+
+pub fn decode_f32_bin(raw: [u8]) -> f32 fails { WireError } {
+    if raw.len != 4 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for float4: got ${raw.len} bytes" }
+    }
+    std.f32.from_bits(std.bytes.load_u32_be(raw, 0))
+}
+
+pub fn decode_f64_bin(raw: [u8]) -> f64 fails { WireError } {
+    if raw.len != 8 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for float8: got ${raw.len} bytes" }
+    }
+    std.f64.from_bits(std.bytes.load_u64_be(raw, 0))
+}
+
+pub fn decode_f64_text(raw: [u8]) -> f64 fails { WireError } {
+    let s: str = decode_utf8(raw)?
+    let t: str = s.trim()
+    let low: str = std.text.lower(t)
+    if low == "nan" {
+        return std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    }
+    if low == "infinity" || low == "+infinity" || low == "inf" || low == "+inf" {
+        return std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+    }
+    if low == "-infinity" || low == "-inf" {
+        return std.f64.from_bits(0xFFF0_0000_0000_0000u64)
+    }
+    let v: f64 = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => fail WireError.InvalidText { what: "invalid input syntax for type double precision: \"$s\"" }
+    }
+    // Reject finite-looking input that overflowed to infinity.
+    let bits: u64 = std.f64.to_bits(v)
+    if ((bits >> 52u64) & 0x7FFu64) == 0x7FFu64 {
+        fail WireError.OutOfRange { what: "value \"$t\" is out of range for type double precision" }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// NUMERIC (arbitrary precision decimal string <-> PG base-10000 binary)
+// ---------------------------------------------------------------------------
+
+/// Normalizes a decimal text string for PostgreSQL `NUMERIC` output (ensures leading `0`
+/// before `.`, e.g. `".25"` -> `"0.25"`, `"-.25"` -> `"-0.25"`).
+pub fn encode_numeric_text(s: str, mut out: std.bytes.Bytes) {
+    if s.starts_with(".") {
+        out.push_byte('0')
+        out.push_str(s)
+    } else if s.starts_with("-.") {
+        out.push_str("-0.")
+        out.push_str(s[2..s.len()])
+    } else {
+        out.push_str(s)
+    }
+}
+
+/// Encodes a base-10 decimal string (e.g. `"-12345.670"`, `"0.25"`, `"NaN"`, `"Infinity"`)
+/// into PostgreSQL binary `NUMERIC` format (`ndigits, weight, sign, dscale, base-10000 digits`).
+pub fn encode_numeric_bin_from_str(raw: str, mut out: std.bytes.Bytes) fails { WireError } {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        fail WireError.InvalidText { what: "invalid input syntax for type numeric: \"\"" }
+    }
+    let low: str = std.text.lower(s)
+    if low == "nan" {
+        out.push_u16_be(0u16)
+        out.push_u16_be(0u16)
+        out.push_u16_be(NUMERIC_NAN)
+        out.push_u16_be(0u16)
+        return
+    }
+    if low == "infinity" || low == "+infinity" || low == "inf" || low == "+inf" {
+        out.push_u16_be(0u16)
+        out.push_u16_be(0u16)
+        out.push_u16_be(NUMERIC_PINF)
+        out.push_u16_be(0u16)
+        return
+    }
+    if low == "-infinity" || low == "-inf" {
+        out.push_u16_be(0u16)
+        out.push_u16_be(0u16)
+        out.push_u16_be(NUMERIC_NINF)
+        out.push_u16_be(0u16)
+        return
+    }
+
+    let b: [u8] = std.bytes.of_str(s)
+    let at: u64 = 0
+    let sign: u16 = NUMERIC_POS
+    if b[at] == '-' {
+        sign = NUMERIC_NEG
+        at = at + 1
+    } else if b[at] == '+' {
+        at = at + 1
+    }
+
+    // Split integer and fractional ASCII digits.
+    let int_digits: Vec<u8> = []
+    let frac_digits: Vec<u8> = []
+    let in_frac: bool = false
+    while at < b.len {
+        let c: u8 = b[at]
+        if c == '.' {
+            if in_frac {
+                fail WireError.InvalidText { what: "invalid numeric literal: \"$s\"" }
+            }
+            in_frac = true
+        } else if c >= '0' && c <= '9' {
+            let d: u8 = c - '0'
+            if in_frac {
+                frac_digits.push(d)
+            } else {
+                int_digits.push(d)
+            }
+        } else {
+            fail WireError.InvalidText { what: "invalid numeric literal: \"$s\"" }
+        }
+        at = at + 1
+    }
+    if int_digits.len() == 0 && frac_digits.len() == 0 {
+        fail WireError.InvalidText { what: "invalid numeric literal: \"$s\"" }
+    }
+    if frac_digits.len() > MAX_NUMERIC_GROUPS {
+        fail WireError.OutOfRange { what: "numeric scale exceeds limit" }
+    }
+    let dscale: u16 = frac_digits.len().to_u16()
+
+    // Strip leading zeros from integer part.
+    let int_start: u64 = 0
+    while int_start < int_digits.len() && int_digits[int_start] == 0u8 {
+        int_start = int_start + 1
+    }
+    let int_len: u64 = int_digits.len() - int_start
+
+    // Build base-10000 groups for integer part (right-aligned to decimal point).
+    let groups: Vec<u16> = []
+    let weight: i32 = -1
+    if int_len > 0 {
+        let first_rem: u64 = int_len % 4
+        let first_len: u64 = if first_rem == 0 { 4 } else { first_rem }
+        let p: u64 = int_start
+        groups.push(digits_group(int_digits, p, first_len))
+        p = p + first_len
+        while p < int_digits.len() {
+            groups.push(digits_group(int_digits, p, 4))
+            p = p + 4
+        }
+        weight = (groups.len() - 1).to_i32()
+    }
+
+    // Build base-10000 groups for fractional part (left-aligned, right-padded with zeros).
+    let fp: u64 = 0
+    while fp < frac_digits.len() {
+        let take: u64 = std.num.min(4u64, frac_digits.len() - fp)
+        let g: u16 = 0u16
+        let j: u64 = 0
+        while j < 4 {
+            let d: u16 = if j < take { frac_digits[fp + j].to_u16() } else { 0u16 }
+            g = g * 10u16 + d
+            j = j + 1
+        }
+        groups.push(g)
+        fp = fp + 4
+    }
+
+    // Strip leading zero groups (adjusting weight) and trailing zero groups.
+    let g_start: u64 = 0
+    while g_start < groups.len() && groups[g_start] == 0u16 {
+        g_start = g_start + 1
+        weight = weight - 1
+    }
+    let g_end: u64 = groups.len()
+    while g_end > g_start && groups[g_end - 1] == 0u16 {
+        g_end = g_end - 1
+    }
+
+    if g_start == g_end {
+        // Exact zero: ndigits = 0, weight = 0, sign = POS, dscale preserved.
+        out.push_u16_be(0u16)
+        out.push_u16_be(0u16)
+        out.push_u16_be(NUMERIC_POS)
+        out.push_u16_be(dscale)
+        return
+    }
+    let ndigits: u64 = g_end - g_start
+    if ndigits > MAX_NUMERIC_GROUPS {
+        fail WireError.OutOfRange { what: "numeric value exceeds maximum digit groups" }
+    }
+    out.push_u16_be(ndigits.to_u16())
+    out.push_u16_be(weight.to_i16().to_u16())
+    out.push_u16_be(sign)
+    out.push_u16_be(dscale)
+    let gi: u64 = g_start
+    while gi < g_end {
+        out.push_u16_be(groups[gi])
+        gi = gi + 1
+    }
+}
+
+priv fn digits_group(digits: [u8], at: u64, count: u64) -> u16 {
+    let v: u16 = 0u16
+    let i: u64 = 0
+    while i < count {
+        v = v * 10u16 + digits[at + i].to_u16()
+        i = i + 1
+    }
+    v
+}
+
+/// Decodes PostgreSQL binary `NUMERIC` into a canonical base-10 decimal string.
+pub fn decode_numeric_bin_to_str(raw: [u8]) -> str fails { WireError } {
+    if raw.len < 8 {
+        fail WireError.InvalidBinary { what: "truncated binary numeric header" }
+    }
+    let ndigits_i: i16 = std.bytes.load_u16_be(raw, 0).to_i16()
+    let weight: i16 = std.bytes.load_u16_be(raw, 2).to_i16()
+    let sign: u16 = std.bytes.load_u16_be(raw, 4)
+    let dscale_u: u16 = std.bytes.load_u16_be(raw, 6)
+
+    if ndigits_i < 0 {
+        fail WireError.InvalidBinary { what: "negative ndigits in binary numeric" }
+    }
+    let ndigits: u64 = ndigits_i.to_u64()
+    let dscale: u64 = dscale_u.to_u64()
+    if ndigits > MAX_NUMERIC_GROUPS || dscale > MAX_NUMERIC_GROUPS {
+        fail WireError.OutOfRange { what: "binary numeric exceeds precision/scale cap" }
+    }
+    if raw.len != 8 + ndigits * 2 {
+        fail WireError.InvalidBinary { what: "binary numeric length mismatch" }
+    }
+    if sign == NUMERIC_NAN {
+        return "NaN"
+    }
+    if sign == NUMERIC_PINF {
+        return "Infinity"
+    }
+    if sign == NUMERIC_NINF {
+        return "-Infinity"
+    }
+    if sign != NUMERIC_POS && sign != NUMERIC_NEG {
+        fail WireError.InvalidBinary { what: "invalid sign in binary numeric: $sign" }
+    }
+
+    let digits: Vec<u16> = Vec.with_capacity(ndigits)
+    let i: u64 = 0
+    while i < ndigits {
+        let d: u16 = std.bytes.load_u16_be(raw, 8 + i * 2)
+        if d > 9999u16 {
+            fail WireError.InvalidBinary { what: "binary numeric base-10000 digit out of range: $d" }
+        }
+        digits.push(d)
+        i = i + 1
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ndigits * 4 + dscale + 8)
+    if sign == NUMERIC_NEG && ndigits > 0 {
+        out.push_byte('-')
+    }
+
+    let w: i64 = weight.to_i64()
+    if ndigits == 0 || w < 0 {
+        out.push_byte('0')
+    } else {
+        if w.to_u64() > MAX_NUMERIC_GROUPS {
+            fail WireError.OutOfRange { what: "binary numeric weight exceeds cap" }
+        }
+        let int_groups: u64 = w.to_u64() + 1
+        let gi: u64 = 0
+        while gi < int_groups {
+            let g: u16 = if gi < ndigits { digits[gi] } else { 0u16 }
+            if gi == 0 {
+                out.push_u64(g.to_u64())
+            } else {
+                push_4digits(g, mut out)
+            }
+            gi = gi + 1
+        }
+    }
+
+    if dscale > 0 {
+        out.push_byte('.')
+        let emitted: u64 = 0
+        let frac_idx: i64 = -1
+        while emitted < dscale {
+            // Group index in `digits` corresponding to 10000^frac_idx is `w - frac_idx`.
+            let pos: i64 = w - frac_idx
+            let g: u16 = if pos >= 0 && pos.to_u64() < ndigits { digits[pos.to_u64()] } else { 0u16 }
+            let buf: [u8; 4] = [
+                ('0' + (g / 1000u16).to_u8()),
+                ('0' + ((g / 100u16) % 10u16).to_u8()),
+                ('0' + ((g / 10u16) % 10u16).to_u8()),
+                ('0' + (g % 10u16).to_u8()),
+            ]
+            let take: u64 = std.num.min(4u64, dscale - emitted)
+            out.push_bytes(buf[0..take])
+            emitted = emitted + take
+            frac_idx = frac_idx - 1
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => fail WireError.InvalidBinary { what: "failed to format binary numeric" }
+    }
+}
+
+priv fn push_4digits(g: u16, mut out: std.bytes.Bytes) {
+    out.push_byte('0' + (g / 1000u16).to_u8())
+    out.push_byte('0' + ((g / 100u16) % 10u16).to_u8())
+    out.push_byte('0' + ((g / 10u16) % 10u16).to_u8())
+    out.push_byte('0' + (g % 10u16).to_u8())
+}
+
+// ---------------------------------------------------------------------------
+// Bytea, UUID, JSONB, Bit
+// ---------------------------------------------------------------------------
+
+pub fn encode_bytea_text_hex(data: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("\\x")
+    let i: u64 = 0
+    while i < data.len {
+        let b: u8 = data[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()))
+        i = i + 1
+    }
+}
+
+/// Encodes `BYTEA` using PostgreSQL `bytea_output = 'escape'` (`\\` and `\ooo` octal for non-printable bytes).
+pub fn encode_bytea_text_escape(data: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < data.len {
+        let b: u8 = data[i]
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('\\')
+            out.push_byte('0' + ((b >> 6u8) & 7u8))
+            out.push_byte('0' + ((b >> 3u8) & 7u8))
+            out.push_byte('0' + (b & 7u8))
+        }
+        i = i + 1
+    }
+}
+
+pub fn decode_bytea_text(raw: [u8]) -> Vec<u8> fails { WireError } {
+    if raw.len >= 2 && raw[0] == '\\' && (raw[1] == 'x' || raw[1] == 'X') {
+        let out: Vec<u8> = Vec.with_capacity((raw.len - 2) / 2)
+        let i: u64 = 2
+        let have_hi: bool = false
+        let hi: u8 = 0u8
+        while i < raw.len {
+            let c: u8 = raw[i]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                i = i + 1
+                continue
+            }
+            let nib: u8 = parse_hex_nibble(c)?
+            if !have_hi {
+                hi = nib
+                have_hi = true
+            } else {
+                out.push((hi << 4u8) | nib)
+                have_hi = false
+            }
+            i = i + 1
+        }
+        if have_hi {
+            fail WireError.InvalidText { what: "invalid hexadecimal data: odd number of digits" }
+        }
+        return out
+    }
+    // Escape format: \\ or \ooo (3 octal digits)
+    let out: Vec<u8> = Vec.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        if raw[i] == '\\' {
+            if i + 1 < raw.len && raw[i + 1] == '\\' {
+                out.push('\\')
+                i = i + 2
+            } else if i + 3 < raw.len
+                && raw[i + 1] >= '0' && raw[i + 1] <= '3'
+                && raw[i + 2] >= '0' && raw[i + 2] <= '7'
+                && raw[i + 3] >= '0' && raw[i + 3] <= '7'
+            {
+                let v: u8 = (raw[i + 1] - '0') * 64u8 + (raw[i + 2] - '0') * 8u8 + (raw[i + 3] - '0')
+                out.push(v)
+                i = i + 4
+            } else {
+                fail WireError.InvalidText { what: "invalid input syntax for type bytea" }
+            }
+        } else {
+            out.push(raw[i])
+            i = i + 1
+        }
+    }
+    out
+}
+
+priv fn parse_hex_nibble(c: u8) -> u8 fails { WireError } {
+    if c >= '0' && c <= '9' {
+        return c - '0'
+    }
+    if c >= 'a' && c <= 'f' {
+        return c - 'a' + 10u8
+    }
+    if c >= 'A' && c <= 'F' {
+        return c - 'A' + 10u8
+    }
+    fail WireError.InvalidText { what: "invalid hexadecimal digit" }
+}
+
+pub fn encode_uuid_text(bytes16: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < 16 && i < bytes16.len {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let b: u8 = bytes16[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()))
+        i = i + 1
+    }
+}
+
+pub fn decode_uuid_bin(raw: [u8]) -> [u8; 16] fails { WireError } {
+    if raw.len != 16 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for uuid: got ${raw.len} bytes" }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0
+    while i < 16 {
+        out[i] = raw[i]
+        i = i + 1
+    }
+    out
+}
+
+pub fn decode_uuid_text(raw: [u8]) -> [u8; 16] fails { WireError } {
+    let s: str = decode_utf8(raw)?
+    let t: view str = s.trim()
+    if t.starts_with("{") && t.ends_with("}") && t.len() >= 2 {
+        t = t[1..t.len() - 1]
+    }
+    let b: [u8] = std.bytes.of_str(t)
+    let out: [u8; 16] = [0u8; 16]
+    let pos: u64 = 0
+    let i: u64 = 0
+    let have_hi: bool = false
+    let hi: u8 = 0u8
+    while i < b.len {
+        if b[i] == '-' {
+            i = i + 1
+            continue
+        }
+        let nib: u8 = parse_hex_nibble(b[i])?
+        if !have_hi {
+            hi = nib
+            have_hi = true
+        } else {
+            if pos >= 16 {
+                fail WireError.InvalidText { what: "invalid input syntax for type uuid: \"$s\"" }
+            }
+            out[pos] = (hi << 4u8) | nib
+            pos = pos + 1
+            have_hi = false
+        }
+        i = i + 1
+    }
+    if have_hi || pos != 16 {
+        fail WireError.InvalidText { what: "invalid input syntax for type uuid: \"$s\"" }
+    }
+    out
+}
+
+pub fn encode_jsonb_bin(json_utf8: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(1u8)
+    out.push_bytes(json_utf8)
+}
+
+pub fn decode_jsonb_bin(raw: [u8]) -> str fails { WireError } {
+    if raw.len < 1 || raw[0] != 1u8 {
+        fail WireError.InvalidBinary { what: "unsupported jsonb binary version" }
+    }
+    decode_utf8(raw[1..raw.len])?
+}
+
+/// Encodes an ASCII `'0'`/`'1'` bit string into PostgreSQL binary `varbit`/`bit` format.
+pub fn encode_bit_bin(bits_ascii: [u8], mut out: std.bytes.Bytes) {
+    out.push_u32_be(bits_ascii.len.to_u32())
+    let i: u64 = 0
+    while i < bits_ascii.len {
+        let byte: u8 = 0u8
+        let bit: u64 = 0
+        while bit < 8 && i + bit < bits_ascii.len {
+            if bits_ascii[i + bit] == '1' {
+                byte = byte | (1u8 << (7u64 - bit).to_u8())
+            }
+            bit = bit + 1
+        }
+        out.push_byte(byte)
+        i = i + 8
+    }
+}
+
+pub fn decode_bit_bin(raw: [u8]) -> str fails { WireError } {
+    if raw.len < 4 {
+        fail WireError.InvalidBinary { what: "truncated binary bit string" }
+    }
+    let bit_len_i: i32 = std.bytes.load_i32_be(raw, 0)
+    if bit_len_i < 0 {
+        fail WireError.InvalidBinary { what: "negative binary bit length" }
+    }
+    let bit_len: u64 = bit_len_i.to_u64()
+    let byte_len: u64 = (bit_len + 7) / 8
+    if raw.len != 4 + byte_len {
+        fail WireError.InvalidBinary { what: "binary bit string length mismatch" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bit_len)
+    let idx: u64 = 0
+    while idx < bit_len {
+        let byte: u8 = raw[4 + idx / 8]
+        let shift: u8 = (7u64 - (idx % 8)).to_u8()
+        out.push_byte(if ((byte >> shift) & 1u8) != 0u8 { '1' } else { '0' })
+        idx = idx + 1
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => fail WireError.InvalidBinary { what: "failed to decode bit string" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Temporal codecs (1970 <-> 2000 epoch shifts, ±infinity, TimeTz sign flip, Interval order)
+// ---------------------------------------------------------------------------
+
+/// Encodes days since `1970-01-01` (with `±far_day` sentinels for `±infinity`) into PG binary DATE.
+pub fn encode_date_bin(days_1970: i64, far_day: i64, mut out: std.bytes.Bytes) {
+    if days_1970 >= far_day {
+        out.push_u32_be(PG_DATE_POS_INF.to_u32())
+    } else if days_1970 <= -far_day {
+        out.push_u32_be(PG_DATE_NEG_INF.to_u32())
+    } else {
+        out.push_u32_be((days_1970 - PG_DATE_EPOCH_OFFSET).to_i32().to_u32())
+    }
+}
+
+pub fn decode_date_bin(raw: [u8], far_day: i64) -> i64 fails { WireError } {
+    if raw.len != 4 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for date: got ${raw.len} bytes" }
+    }
+    let pg_days: i32 = std.bytes.load_i32_be(raw, 0)
+    if pg_days == PG_DATE_POS_INF {
+        return far_day
+    }
+    if pg_days == PG_DATE_NEG_INF {
+        return -far_day
+    }
+    pg_days.to_i64() + PG_DATE_EPOCH_OFFSET
+}
+
+pub fn encode_time_bin(us_since_midnight: i64, mut out: std.bytes.Bytes) {
+    out.push_u64_be(us_since_midnight.to_u64())
+}
+
+pub fn decode_time_bin(raw: [u8]) -> i64 fails { WireError } {
+    if raw.len != 8 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for time: got ${raw.len} bytes" }
+    }
+    let us: i64 = std.bytes.load_i64_be(raw, 0)
+    if us < 0 || us > 86_400_000_000 {
+        fail WireError.OutOfRange { what: "binary time out of range" }
+    }
+    us
+}
+
+/// Encodes `TIMETZ` binary: 8B BE microseconds + 4B BE zone seconds **WEST** of UTC.
+/// Caller passes `ahead_east_sec` (seconds EAST of UTC, iceblood's convention); this function negates it.
+pub fn encode_timetz_bin(us_since_midnight: i64, ahead_east_sec: i32, mut out: std.bytes.Bytes) {
+    out.push_u64_be(us_since_midnight.to_u64())
+    let west_sec: i32 = -ahead_east_sec
+    out.push_u32_be(west_sec.to_u32())
+}
+
+/// Decodes `TIMETZ` binary into `(us_since_midnight, ahead_east_sec)`.
+pub fn decode_timetz_bin(raw: [u8]) -> (i64, i32) fails { WireError } {
+    if raw.len != 12 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for timetz: got ${raw.len} bytes" }
+    }
+    let us: i64 = std.bytes.load_i64_be(raw, 0)
+    let west_sec: i32 = std.bytes.load_i32_be(raw, 8)
+    if us < 0 || us > 86_400_000_000 || west_sec < -57_599 || west_sec > 57_599 {
+        fail WireError.OutOfRange { what: "binary timetz out of range" }
+    }
+    (us, -west_sec)
+}
+
+/// Encodes microseconds since `1970-01-01` (with `±far_us` sentinels for `±infinity`) into PG binary TIMESTAMP/TIMESTAMPTZ.
+pub fn encode_timestamp_bin(us_1970: i64, far_us: i64, mut out: std.bytes.Bytes) {
+    if us_1970 >= far_us {
+        out.push_u64_be(PG_TS_POS_INF.to_u64())
+    } else if us_1970 <= -far_us {
+        out.push_u64_be(PG_TS_NEG_INF.to_u64())
+    } else {
+        out.push_u64_be((us_1970 - PG_TS_EPOCH_OFFSET_US).to_u64())
+    }
+}
+
+pub fn decode_timestamp_bin(raw: [u8], far_us: i64) -> i64 fails { WireError } {
+    if raw.len != 8 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for timestamp: got ${raw.len} bytes" }
+    }
+    let pg_us: i64 = std.bytes.load_i64_be(raw, 0)
+    if pg_us == PG_TS_POS_INF {
+        return far_us
+    }
+    if pg_us == PG_TS_NEG_INF {
+        return -far_us
+    }
+    if pg_us > PG_TS_POS_INF - PG_TS_EPOCH_OFFSET_US {
+        fail WireError.OutOfRange { what: "binary timestamp out of range" }
+    }
+    pg_us + PG_TS_EPOCH_OFFSET_US
+}
+
+/// Normalizes iceblood date/timestamp BC suffix `" (BC)"` to PostgreSQL `" BC"`.
+pub fn encode_pg_bc_text(s: str, mut out: std.bytes.Bytes) {
+    if s.ends_with(" (BC)") {
+        out.push_str(s[0..s.len() - 5])
+        out.push_str(" BC")
+    } else {
+        out.push_str(s)
+    }
+}
+
+/// Formats an ISO-formatted `DATE`/`TIMESTAMP`/`TIMESTAMPTZ` text string according to PG `DateStyle`.
+/// Handles `ISO`, `SQL` (`MDY`/`DMY`), `German` (`DD.MM.YYYY`), and `Postgres` (`MDY`/`DMY`),
+/// while preserving `infinity`/`-infinity`/`BC`.
+pub fn encode_date_text_style(iso_raw: str, datestyle: str, is_date_only: bool, mut out: std.bytes.Bytes) {
+    let bc: bool = iso_raw.ends_with(" (BC)") || iso_raw.ends_with(" BC")
+    let clean: str = if iso_raw.ends_with(" (BC)") {
+        iso_raw[0..iso_raw.len() - 5].clone()
+    } else if iso_raw.ends_with(" BC") {
+        iso_raw[0..iso_raw.len() - 3].clone()
+    } else {
+        iso_raw.clone()
+    }
+    let up_ds: str = std.text.upper(datestyle)
+    if up_ds.len() == 0 || up_ds.starts_with("ISO") || clean == "infinity" || clean == "-infinity" || clean.len() < 10 {
+        out.push_str(clean)
+        if bc { out.push_str(" BC") }
+        return
+    }
+    // Parse `YYYY-MM-DD[ HH:MM:SS[.f]][+HH[:MM]]`
+    let b: [u8] = std.bytes.of_str(clean)
+    let d1: u64 = 0
+    while d1 < b.len && b[d1] != '-' { d1 = d1 + 1 }
+    if d1 + 6 > b.len || b[d1] != '-' || b[d1 + 3] != '-' {
+        out.push_str(clean)
+        if bc { out.push_str(" BC") }
+        return
+    }
+    let year_s: str = clean[0..d1].clone()
+    let mon_s: str = clean[d1 + 1..d1 + 3].clone()
+    let day_s: str = clean[d1 + 4..d1 + 6].clone()
+    let rest: str = if d1 + 6 < b.len && b[d1 + 6] == ' ' { clean[d1 + 7..b.len].clone() } else { "" }
+    let dmy: bool = up_ds.contains("DMY") || up_ds.contains("GERMAN")
+
+    // Split optional timezone suffix from `rest` (`+HH[:MM]` or `-HH[:MM]`)
+    let time_part: str = rest.clone()
+    let tz_part: str = ""
+    if rest.len() >= 8 {
+        let rb: [u8] = std.bytes.of_str(rest)
+        let ti: u64 = 8
+        while ti < rb.len {
+            if rb[ti] == '+' || rb[ti] == '-' {
+                time_part = rest[0..ti].clone()
+                tz_part = rest[ti..rb.len].clone()
+                break
+            }
+            ti = ti + 1
+        }
+    }
+    let tz_label: str = if tz_part == "+00" || tz_part == "+00:00" { "UTC" } else { tz_part.clone() }
+
+    if up_ds.starts_with("GERMAN") {
+        out.push_str("$day_s.$mon_s.$year_s")
+        if !is_date_only && time_part.len() > 0 {
+            out.push_byte(' ')
+            out.push_str(time_part)
+            if tz_label.len() > 0 {
+                out.push_byte(' ')
+                out.push_str(tz_label)
+            }
+        }
+    } else if up_ds.starts_with("SQL") {
+        if dmy {
+            out.push_str("$day_s/$mon_s/$year_s")
+        } else {
+            out.push_str("$mon_s/$day_s/$year_s")
+        }
+        if !is_date_only && time_part.len() > 0 {
+            out.push_byte(' ')
+            out.push_str(time_part)
+            if tz_label.len() > 0 {
+                out.push_byte(' ')
+                out.push_str(tz_label)
+            }
+        }
+    } else if up_ds.starts_with("POSTGRES") {
+        if is_date_only || time_part.len() == 0 {
+            if dmy {
+                out.push_str("$day_s-$mon_s-$year_s")
+            } else {
+                out.push_str("$mon_s-$day_s-$year_s")
+            }
+        } else {
+            let y: i64 = std.num.parse_i64(year_s) catch { std.Malformed { .. } | std.Overflow { .. } => 2000 }
+            let m: i64 = std.num.parse_i64(mon_s) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+            let d: i64 = std.num.parse_i64(day_s) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+            let dow: str = pg_weekday_abbr(if bc { 1 - y } else { y }, m, d)
+            let mon_abbr: str = pg_month_abbr(m)
+            if dmy {
+                out.push_str("$dow $day_s $mon_abbr $time_part $year_s")
+            } else {
+                out.push_str("$dow $mon_abbr $day_s $time_part $year_s")
+            }
+            if tz_label.len() > 0 {
+                out.push_byte(' ')
+                out.push_str(tz_label)
+            }
+        }
+    } else {
+        out.push_str(clean)
+    }
+    if bc { out.push_str(" BC") }
+}
+
+priv fn pg_weekday_abbr(year: i64, month: i64, day: i64) -> str {
+    let y: i64 = if month <= 2 { year - 1 } else { year }
+    let era: i64 = std.i64.div_floor(y, 400)
+    let yoe: i64 = y - era * 400
+    let doy: i64 = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    let days: i64 = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+    // 1970-01-01 was Thursday (4)
+    let w: i64 = ((days + 4) % 7 + 7) % 7
+    match w {
+        0 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        _ => "Sat",
+    }
+}
+
+priv fn pg_month_abbr(m: i64) -> str {
+    match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+}
+
+/// Encodes PostgreSQL `INTERVAL` binary in exact wire order: `i64 micros, i32 days, i32 months`.
+pub fn encode_interval_bin(months: i32, days: i32, micros: i64, mut out: std.bytes.Bytes) {
+    out.push_u64_be(micros.to_u64())
+    out.push_u32_be(days.to_u32())
+    out.push_u32_be(months.to_u32())
+}
+
+/// Decodes PostgreSQL `INTERVAL` binary into `(months, days, micros)`.
+pub fn decode_interval_bin(raw: [u8]) -> (i32, i32, i64) fails { WireError } {
+    if raw.len != 16 {
+        fail WireError.InvalidBinary { what: "incorrect binary data format for interval: got ${raw.len} bytes" }
+    }
+    let micros: i64 = std.bytes.load_i64_be(raw, 0)
+    let days: i32 = std.bytes.load_i32_be(raw, 8)
+    let months: i32 = std.bytes.load_i32_be(raw, 12)
+    (months, days, micros)
+}
+
+/// Formats PostgreSQL `INTERVAL` according to `IntervalStyle`:
+/// `postgres`, `iso_8601`, `sql_standard`, or `postgres_verbose`.
+pub fn encode_interval_text_style(months: i32, days: i32, micros: i64, style: str, mut out: std.bytes.Bytes) {
+    let low: str = std.text.lower(style)
+    if low == "iso_8601" {
+        encode_interval_iso8601(months, days, micros, mut out)
+    } else if low == "sql_standard" {
+        encode_interval_sql_standard(months, days, micros, mut out)
+    } else if low == "postgres_verbose" {
+        encode_interval_postgres_verbose(months, days, micros, mut out)
+    } else {
+        encode_interval_text(months, days, micros, mut out)
+    }
+}
+
+priv fn push_frac_us(frac_us: u64, mut out: std.bytes.Bytes) {
+    if frac_us == 0u64 { return }
+    out.push_byte('.')
+    let f: [u8; 6] = [
+        '0' + ((frac_us / 100_000u64) % 10u64).to_u8(),
+        '0' + ((frac_us / 10_000u64) % 10u64).to_u8(),
+        '0' + ((frac_us / 1_000u64) % 10u64).to_u8(),
+        '0' + ((frac_us / 100u64) % 10u64).to_u8(),
+        '0' + ((frac_us / 10u64) % 10u64).to_u8(),
+        '0' + (frac_us % 10u64).to_u8(),
+    ]
+    let flen: u64 = 6
+    while flen > 0 && f[flen - 1] == '0' {
+        flen = flen - 1
+    }
+    out.push_bytes(f[0..flen])
+}
+
+priv fn abs_micros(micros: i64) -> u64 {
+    if micros < 0 {
+        if micros == PG_TS_NEG_INF { 9_223_372_036_854_775_808u64 } else { (-micros).to_u64() }
+    } else {
+        micros.to_u64()
+    }
+}
+
+priv fn encode_interval_iso8601(months: i32, days: i32, micros: i64, mut out: std.bytes.Bytes) {
+    if months == 0i32 && days == 0i32 && micros == 0 {
+        out.push_str("PT0S")
+        return
+    }
+    out.push_byte('P')
+    let years: i64 = months.to_i64() / 12
+    let rem_mons: i64 = months.to_i64() % 12
+    if years != 0 { out.push_i64(years); out.push_byte('Y') }
+    if rem_mons != 0 { out.push_i64(rem_mons); out.push_byte('M') }
+    if days != 0i32 { out.push_i64(days.to_i64()); out.push_byte('D') }
+    if micros != 0 {
+        out.push_byte('T')
+        let neg: bool = micros < 0
+        let abs_us: u64 = abs_micros(micros)
+        let total_sec: u64 = abs_us / 1_000_000u64
+        let frac_us: u64 = abs_us % 1_000_000u64
+        let hrs: u64 = total_sec / 3600u64
+        let mins: u64 = (total_sec % 3600u64) / 60u64
+        let secs: u64 = total_sec % 60u64
+        if hrs != 0u64 {
+            if neg { out.push_byte('-') }
+            out.push_u64(hrs)
+            out.push_byte('H')
+        }
+        if mins != 0u64 {
+            if neg { out.push_byte('-') }
+            out.push_u64(mins)
+            out.push_byte('M')
+        }
+        if secs != 0u64 || frac_us != 0u64 {
+            if neg { out.push_byte('-') }
+            out.push_u64(secs)
+            push_frac_us(frac_us, mut out)
+            out.push_byte('S')
+        }
+    }
+}
+
+priv fn encode_interval_sql_standard(months: i32, days: i32, micros: i64, mut out: std.bytes.Bytes) {
+    if months == 0i32 && days == 0i32 && micros == 0 {
+        out.push_byte('0')
+        return
+    }
+    let has_ym: bool = months != 0i32
+    let has_dt: bool = days != 0i32 || micros != 0
+    let explicit_plus: bool = has_ym && has_dt
+    let years: i64 = months.to_i64() / 12
+    let rem_mons: i64 = months.to_i64() % 12
+    let wrote: bool = false
+    if has_ym {
+        let neg: bool = months < 0i32
+        let ay: u64 = if years < 0 { (-years).to_u64() } else { years.to_u64() }
+        let am: u64 = if rem_mons < 0 { (-rem_mons).to_u64() } else { rem_mons.to_u64() }
+        if neg { out.push_byte('-') } else if explicit_plus { out.push_byte('+') }
+        out.push_u64(ay)
+        out.push_byte('-')
+        out.push_u64(am)
+        wrote = true
+    }
+    if days != 0i32 {
+        if wrote { out.push_byte(' ') }
+        if days < 0i32 {
+            out.push_byte('-')
+            out.push_u64((-days.to_i64()).to_u64())
+        } else {
+            if explicit_plus || (wrote && micros < 0) { out.push_byte('+') }
+            out.push_u64(days.to_i64().to_u64())
+        }
+        wrote = true
+    }
+    if micros != 0 {
+        if wrote { out.push_byte(' ') }
+        let neg: bool = micros < 0
+        let abs_us: u64 = abs_micros(micros)
+        let total_sec: u64 = abs_us / 1_000_000u64
+        let frac_us: u64 = abs_us % 1_000_000u64
+        let hrs: u64 = total_sec / 3600u64
+        let mins: u64 = (total_sec % 3600u64) / 60u64
+        let secs: u64 = total_sec % 60u64
+        if neg && !(days < 0i32 && !has_ym) {
+            out.push_byte('-')
+        } else if !neg && (explicit_plus || days < 0i32) {
+            out.push_byte('+')
+        }
+        out.push_u64(hrs)
+        out.push_byte(':')
+        if mins < 10u64 { out.push_byte('0') }
+        out.push_u64(mins)
+        out.push_byte(':')
+        if secs < 10u64 { out.push_byte('0') }
+        out.push_u64(secs)
+        push_frac_us(frac_us, mut out)
+    }
+}
+
+priv fn encode_interval_postgres_verbose(months: i32, days: i32, micros: i64, mut out: std.bytes.Bytes) {
+    if months == 0i32 && days == 0i32 && micros == 0 {
+        out.push_str("@ 0")
+        return
+    }
+    let all_non_pos: bool = months <= 0i32 && days <= 0i32 && micros <= 0
+    let m: i64 = if all_non_pos { -months.to_i64() } else { months.to_i64() }
+    let d: i64 = if all_non_pos { -days.to_i64() } else { days.to_i64() }
+    let us: i64 = if all_non_pos { if micros == PG_TS_NEG_INF { micros } else { -micros } } else { micros }
+    out.push_byte('@')
+    let years: i64 = m / 12
+    let rem_mons: i64 = m % 12
+    if years != 0 {
+        out.push_byte(' ')
+        out.push_i64(years)
+        out.push_str(if years == 1 || years == -1 { " year" } else { " years" })
+    }
+    if rem_mons != 0 {
+        out.push_byte(' ')
+        out.push_i64(rem_mons)
+        out.push_str(if rem_mons == 1 || rem_mons == -1 { " mon" } else { " mons" })
+    }
+    if d != 0 {
+        out.push_byte(' ')
+        out.push_i64(d)
+        out.push_str(if d == 1 || d == -1 { " day" } else { " days" })
+    }
+    if us != 0 {
+        let neg: bool = us < 0
+        let abs_us: u64 = abs_micros(us)
+        let total_sec: u64 = abs_us / 1_000_000u64
+        let frac_us: u64 = abs_us % 1_000_000u64
+        let hrs: u64 = total_sec / 3600u64
+        let mins: u64 = (total_sec % 3600u64) / 60u64
+        let secs: u64 = total_sec % 60u64
+        if hrs != 0u64 {
+            out.push_byte(' ')
+            if neg { out.push_byte('-') }
+            out.push_u64(hrs)
+            out.push_str(if hrs == 1u64 { " hour" } else { " hours" })
+        }
+        if mins != 0u64 {
+            out.push_byte(' ')
+            if neg { out.push_byte('-') }
+            out.push_u64(mins)
+            out.push_str(if mins == 1u64 { " min" } else { " mins" })
+        }
+        if secs != 0u64 || frac_us != 0u64 {
+            out.push_byte(' ')
+            if neg { out.push_byte('-') }
+            out.push_u64(secs)
+            push_frac_us(frac_us, mut out)
+            out.push_str(if secs == 1u64 && frac_us == 0u64 { " sec" } else { " secs" })
+        }
+    }
+    if all_non_pos {
+        out.push_str(" ago")
+    }
+}
+
+/// Formats PostgreSQL `IntervalStyle = postgres` (`mon`/`mons`, not `month`/`months`).
+pub fn encode_interval_text(months: i32, days: i32, micros: i64, mut out: std.bytes.Bytes) {
+    let wrote: bool = false
+    let years: i64 = months.to_i64() / 12
+    let rem_mons: i64 = months.to_i64() % 12
+    if years != 0 {
+        out.push_i64(years)
+        out.push_str(if years == 1 { " year" } else { " years" })
+        wrote = true
+    }
+    if rem_mons != 0 {
+        if wrote { out.push_byte(' ') }
+        out.push_i64(rem_mons)
+        out.push_str(if rem_mons == 1 { " mon" } else { " mons" })
+        wrote = true
+    }
+    if days != 0i32 {
+        if wrote { out.push_byte(' ') }
+        out.push_i64(days.to_i64())
+        out.push_str(if days == 1i32 { " day" } else { " days" })
+        wrote = true
+    }
+    if micros != 0 || !wrote {
+        if wrote { out.push_byte(' ') }
+        let neg: bool = micros < 0
+        let abs_us: u64 = abs_micros(micros)
+        if neg { out.push_byte('-') }
+        let total_sec: u64 = abs_us / 1_000_000u64
+        let frac_us: u64 = abs_us % 1_000_000u64
+        let hrs: u64 = total_sec / 3600u64
+        let mins: u64 = (total_sec % 3600u64) / 60u64
+        let secs: u64 = total_sec % 60u64
+        if hrs < 10u64 { out.push_byte('0') }
+        out.push_u64(hrs)
+        out.push_byte(':')
+        if mins < 10u64 { out.push_byte('0') }
+        out.push_u64(mins)
+        out.push_byte(':')
+        if secs < 10u64 { out.push_byte('0') }
+        out.push_u64(secs)
+        push_frac_us(frac_us, mut out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arrays (PG text `{...}` & PG binary array header/elements)
+// ---------------------------------------------------------------------------
+
+/// Writes one element inside a PostgreSQL text array literal `{...}`, quoting with `"` and
+/// escaping `"` and `\` whenever required by PostgreSQL's `array_out` rules.
+pub fn encode_array_text_elem(elem: str, mut out: std.bytes.Bytes) {
+    if needs_pg_array_quote(elem) {
+        out.push_byte('"')
+        let b: [u8] = std.bytes.of_str(elem)
+        let i: u64 = 0
+        while i < b.len {
+            let c: u8 = b[i]
+            if c == '"' || c == '\\' {
+                out.push_byte('\\')
+            }
+            out.push_byte(c)
+            i = i + 1
+        }
+        out.push_byte('"')
+    } else {
+        out.push_str(elem)
+    }
+}
+
+priv fn needs_pg_array_quote(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    if std.text.lower(s) == "null" {
+        return true
+    }
+    let b: [u8] = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        if c == ',' || c == '{' || c == '}' || c == '"' || c == '\\'
+            || c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Parses a 1D PostgreSQL text array literal (`{...}`, optional `[lo:hi]=` prefix).
+/// Distinguishes unquoted `NULL` (`None`) from quoted `"NULL"` / `""` (`Some`).
+pub fn decode_array_text_1d(raw: [u8]) -> Vec<Option<str>> fails { WireError } {
+    let s: str = decode_utf8(raw)?
+    let t: view str = s.trim()
+    // Strip optional dimension prefix `[lo:hi]=`
+    if t.starts_with("[") {
+        let eq: u64 = try { t.find("=")? } catch { std.NotFound { .. } => fail WireError.InvalidText { what: "malformed array dimension prefix" } }
+        t = t[eq + 1..t.len()]
+    }
+    if t.len() < 2 || t.byte(0) != '{' || t.byte(t.len() - 1) != '}' {
+        fail WireError.InvalidText { what: "malformed array literal: \"$s\"" }
+    }
+    let inner: view str = t[1..t.len() - 1]
+    if inner.trim().is_empty() {
+        return []
+    }
+
+    let b: [u8] = std.bytes.of_str(inner)
+    let elems: Vec<Option<str>> = []
+    let at: u64 = 0
+    while true {
+        while at < b.len && is_ascii_ws(b[at]) {
+            at = at + 1
+        }
+        if at >= b.len {
+            fail WireError.InvalidText { what: "malformed array literal: trailing comma" }
+        }
+        if b[at] == '"' {
+            at = at + 1
+            let val: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            while at < b.len {
+                let c: u8 = b[at]
+                if c == '\\' {
+                    if at + 1 >= b.len {
+                        fail WireError.InvalidText { what: "unterminated escape in array literal" }
+                    }
+                    val.push_byte(b[at + 1])
+                    at = at + 2
+                } else if c == '"' {
+                    at = at + 1
+                    closed = true
+                    break
+                } else {
+                    val.push_byte(c)
+                    at = at + 1
+                }
+            }
+            if !closed {
+                fail WireError.InvalidText { what: "unterminated quoted string in array literal" }
+            }
+            let elem_str: str = try {
+                std.bytes.Bytes.into_str(move val)?
+            } catch {
+                std.Malformed { .. } => fail WireError.InvalidEncoding { what: "invalid UTF-8 in array element" }
+            }
+            elems.push(.Some(elem_str))
+            while at < b.len && is_ascii_ws(b[at]) {
+                at = at + 1
+            }
+        } else {
+            let start: u64 = at
+            while at < b.len && b[at] != ',' {
+                if b[at] == '{' || b[at] == '}' || b[at] == '"' {
+                    fail WireError.InvalidText { what: "malformed unquoted element in array literal" }
+                }
+                at = at + 1
+            }
+            let raw_elem: str = inner[start..at].trim()
+            if raw_elem.is_empty() {
+                fail WireError.InvalidText { what: "malformed array literal: empty element" }
+            }
+            if std.text.lower(raw_elem) == "null" {
+                elems.push(.None)
+            } else {
+                elems.push(.Some(raw_elem))
+            }
+        }
+        if elems.len() > MAX_ARRAY_ELEMS {
+            fail WireError.LimitExceeded { what: "array exceeds maximum element limit" }
+        }
+        if at == b.len {
+            break
+        }
+        if b[at] != ',' {
+            fail WireError.InvalidText { what: "expected ',' in array literal" }
+        }
+        at = at + 1
+    }
+    elems
+}
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+/// Writes a 1D PostgreSQL binary array header (`ndim=0` for empty, else `ndim=1, lbound`).
+pub fn encode_array_bin_header(
+    elem_oid: u32,
+    count: u64,
+    has_null: bool,
+    lower_bound: i32,
+    mut out: std.bytes.Bytes,
+) {
+    if count == 0 {
+        out.push_u32_be(0u32)
+        out.push_u32_be(0u32)
+        out.push_u32_be(elem_oid)
+        return
+    }
+    out.push_u32_be(1u32)
+    out.push_u32_be(if has_null { 1u32 } else { 0u32 })
+    out.push_u32_be(elem_oid)
+    out.push_u32_be(count.to_u32())
+    out.push_u32_be(lower_bound.to_u32())
+}
+
+/// Writes an N-dimensional PostgreSQL binary array header (`ndim=0` when empty, else `ndim`, `has_null`, `elem_oid`, and `(dim_len, 1)` per dimension).
+pub fn encode_array_bin_nd_header(
+    elem_oid: u32,
+    dims: [u64],
+    has_null: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let empty: bool = dims.len == 0 || dims[0] == 0
+    if empty {
+        out.push_u32_be(0u32)
+        out.push_u32_be(0u32)
+        out.push_u32_be(elem_oid)
+        return
+    }
+    out.push_u32_be(dims.len.to_u32())
+    out.push_u32_be(if has_null { 1u32 } else { 0u32 })
+    out.push_u32_be(elem_oid)
+    let i: u64 = 0
+    while i < dims.len {
+        out.push_u32_be(dims[i].to_u32())
+        out.push_u32_be(1u32)
+        i = i + 1
+    }
+}
+
+/// Decoded 1D PostgreSQL binary array.
+pub struct BinaryArray1D {
+    pub elem_oid: u32
+    pub lower_bound: i32
+    pub elems: Vec<Option<Vec<u8>>>
+}
+
+/// Decodes a 1D PostgreSQL binary array (`ndim == 0` or `ndim == 1`).
+pub fn decode_array_bin_1d(raw: [u8]) -> BinaryArray1D fails { WireError } {
+    if raw.len < 12 {
+        fail WireError.InvalidBinary { what: "truncated binary array header" }
+    }
+    let ndim: i32 = std.bytes.load_i32_be(raw, 0)
+    let _flags: i32 = std.bytes.load_i32_be(raw, 4)
+    let elem_oid: u32 = std.bytes.load_u32_be(raw, 8)
+    if ndim == 0 {
+        if raw.len != 12 {
+            fail WireError.InvalidBinary { what: "trailing bytes in empty binary array" }
+        }
+        return BinaryArray1D { elem_oid, lower_bound: 1, elems: [] }
+    }
+    if ndim != 1 {
+        fail WireError.Unsupported { fatal: false, what: "multidimensional binary arrays (ndim=$ndim) are not supported" }
+    }
+    if raw.len < 20 {
+        fail WireError.InvalidBinary { what: "truncated binary array dimension header" }
+    }
+    let dim_i: i32 = std.bytes.load_i32_be(raw, 12)
+    let lbound: i32 = std.bytes.load_i32_be(raw, 16)
+    if dim_i < 0 {
+        fail WireError.InvalidBinary { what: "negative binary array dimension" }
+    }
+    let count: u64 = dim_i.to_u64()
+    if count > MAX_ARRAY_ELEMS || count > (raw.len - 20) / 4 {
+        fail WireError.InvalidBinary { what: "binary array element count exceeds buffer" }
+    }
+    let elems: Vec<Option<Vec<u8>>> = Vec.with_capacity(count)
+    let at: u64 = 20
+    let i: u64 = 0
+    while i < count {
+        if raw.len - at < 4 {
+            fail WireError.InvalidBinary { what: "truncated binary array element length" }
+        }
+        let elen_i: i32 = std.bytes.load_i32_be(raw, at)
+        at = at + 4
+        if elen_i == -1 {
+            elems.push(.None)
+        } else if elen_i < -1 {
+            fail WireError.InvalidBinary { what: "negative binary array element length" }
+        } else {
+            let n: u64 = elen_i.to_u64()
+            if raw.len - at < n {
+                fail WireError.InvalidBinary { what: "truncated binary array element payload" }
+            }
+            let v: Vec<u8> = Vec.with_capacity(n)
+            let j: u64 = 0
+            while j < n {
+                v.push(raw[at + j])
+                j = j + 1
+            }
+            at = at + n
+            elems.push(.Some(v))
+        }
+        i = i + 1
+    }
+    if at != raw.len {
+        fail WireError.InvalidBinary { what: "trailing bytes in binary array" }
+    }
+    BinaryArray1D { elem_oid, lower_bound: lbound, elems }
+}
+
+// ---------------------------------------------------------------------------
+// COPY binary & text framing helpers
+// ---------------------------------------------------------------------------
+
+/// Appends the 19-byte PostgreSQL `COPY (FORMAT binary)` header (`PGCOPY\n\377\r\n\0` + flags=0 + ext_len=0).
+pub fn encode_copy_binary_header(mut out: std.bytes.Bytes) {
+    let sig: [u8; 11] = ['P', 'G', 'C', 'O', 'P', 'Y', '\n', 0xFFu8, '\r', '\n', 0u8]
+    out.push_bytes(sig)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+}
+
+/// Appends the 2-byte PostgreSQL `COPY (FORMAT binary)` EOF trailer (`-1i16` = `0xFFFF`).
+pub fn encode_copy_binary_trailer(mut out: std.bytes.Bytes) {
+    out.push_u16_be(0xFFFFu16)
+}
+
+/// Validates a `COPY (FORMAT binary)` header and returns the byte offset where tuple data begins.
+pub fn parse_copy_binary_header(raw: [u8]) -> u64 fails { WireError } {
+    if raw.len < 19 {
+        fail WireError.InvalidBinary { what: "truncated PGCOPY binary header" }
+    }
+    let sig: [u8; 11] = ['P', 'G', 'C', 'O', 'P', 'Y', '\n', 0xFFu8, '\r', '\n', 0u8]
+    let i: u64 = 0
+    while i < 11 {
+        if raw[i] != sig[i] {
+            fail WireError.InvalidBinary { what: "COPY file signature not recognized" }
+        }
+        i = i + 1
+    }
+    let flags: u32 = std.bytes.load_u32_be(raw, 11)
+    if (flags & 0xFFFF_0000u32) != 0u32 {
+        fail WireError.InvalidBinary { what: "unrecognized critical flags in COPY binary header" }
+    }
+    let ext_len_i: i32 = std.bytes.load_i32_be(raw, 15)
+    if ext_len_i < 0 {
+        fail WireError.InvalidBinary { what: "negative header extension length in COPY binary header" }
+    }
+    let ext_len: u64 = ext_len_i.to_u64()
+    if raw.len - 19 < ext_len {
+        fail WireError.InvalidBinary { what: "truncated COPY binary header extension" }
+    }
+    19 + ext_len
+}
+
+/// Escapes one field for PostgreSQL `COPY (FORMAT text)` (tab-delimited, backslash escapes).
+pub fn encode_copy_text_field(val: [u8], delim: u8, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < val.len {
+        let c: u8 = val[i]
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c == 11u8 {
+            out.push_str("\\v")
+        } else if c == delim {
+            out.push_byte('\\')
+            out.push_byte(delim)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+}
+
+priv fn decode_utf8(raw: [u8]) -> str fails { WireError } {
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail WireError.InvalidEncoding { what: "invalid byte sequence for encoding \"UTF8\"" }
+    }
+}
