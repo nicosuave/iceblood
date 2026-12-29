@@ -22,6 +22,10 @@ while [ $# -gt 0 ]; do
     shift
 done
 if [ -n "$demo" ] && [ ! -f "$demo/index.html" ]; then echo "build.sh: $demo has no index.html" >&2; exit 1; fi
+if [ -n "$clean" ] && ! grep -qx "checked $(date -u +%Y-%m-%d)" apps/site/versions.txt; then
+    echo "build.sh: look up the newest release of every engine and correct apps/site/versions.txt, then set its date to today" >&2
+    exit 1
+fi
 mkdir -p "$into/apps/site"
 rm -f "$into"/apps/site/*.blood
 cp apps/site/*.blood "$into/apps/site/"

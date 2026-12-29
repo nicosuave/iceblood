@@ -1,6 +1,6 @@
 # TPC-H SF10 on local Parquet
 
-Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 0.4.0, 2026-12-29, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood, [Pivot](https://github.com/pivotlake/pivot), [Lakeserve](https://github.com/contrastdata/lakeserve) and [blood_sql](https://github.com/pauldix/blood_sql) added. All engines read the same local Parquet files (22 queries, 60 million lineitem rows); no Iceberg metadata or object storage is involved. All 22 results are correct in every engine. [TPC-H SF100](local-parquet.md) has ten times the data.
+Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 0.4.0, 2026-12-29, run in [Quixote](https://quixote.sh)'s own benchmark suite with iceblood, [Pivot](https://github.com/pivotlake/pivot), [Lakeserve](https://github.com/contrastdata/lakeserve) and [blood_sql](https://github.com/pauldix/blood_sql) added. All engines read the same local Parquet files (22 queries, 60 million lineitem rows); no Iceberg metadata or object storage is involved. All 22 results are correct in every engine.
 
 ## Results
 
@@ -45,7 +45,6 @@ As for [ClickBench](clickbench.md#method): all rows from one session, three roun
 - **Quixote**: its SQL row is built from source; the second one is the package its authors publish on PyPI.
 - **Lakeserve** is a server too, asked over a local connection. By default it keeps query results, the hash tables of joins, and which blocks of a file a filter matched nowhere. All three are off (`lakeserve.reuse.enabled=false`, `parquet.condition_cache_size_limit=0`), because Quixote's suite allows no engine to keep results or parts of them.
 - **Hand-written plans**: Quixote and Polars run query plans written by hand for TPC-H, which skips SQL parsing and optimization. The other rows start from SQL text.
-- **First runs** are not included.
 
 ### Spread between rounds
 

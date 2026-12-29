@@ -19,7 +19,8 @@ apps/site/build.sh --test                             # runs the generator's tes
 | Diagrams | Mermaid flowcharts, state diagrams and sequence diagrams, as SVG |
 | Search | An index of all headings and the text below each, loaded and searched in the browser |
 
-The build fails on links to files, pages or headings that don't exist, on charts that name a missing column, and on diagrams that don't parse.
+The build fails on links to files, pages or headings that don't exist, on charts that name a missing column, and on diagrams that don't parse. It also fails when a benchmark names an engine's
+version that isn't the newest in [versions.txt](versions.txt). Exceptions are listed there with their reason, and a build for iceblood.org needs that list checked on the same day.
 
 Pages are plain HTML with one style sheet and one script ([static/](static)), which adds search, the theme switch and the charts by query. Without the script everything
 but these three works. The fonts come from Google Fonts, with the system's as fallback.
