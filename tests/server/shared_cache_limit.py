@@ -1,6 +1,7 @@
-"""With a shared `/dev/shm` block cache, an engine's private memory limit counts only its own small page cache, not the full `--cache-memory` pool in `/dev/shm`.
+"""A query may hold the part of `--cache-memory` that `/dev/shm` doesn't hold, and spills rather than hold what is there a second time.
 
-Fails on 0.3.0 (which adds `--cache-memory` to the engine's private limit and never spills under `--total-memory 400 --cache-memory 1000`) and passes once shared `/dev/shm` cache is no longer double-counted. Only on Linux with `/dev/shm`. Starts its own server."""
+Fails on 0.3.0, which counts the whole cache towards the limit even when `/dev/shm` is full of it, and on 0.4.0, which spills with an empty `/dev/shm`.
+Only on Linux with `/dev/shm`. Starts its own server."""
 import glob, http.client, os, shutil, socket, subprocess, sys, tempfile, threading, time
 
 if sys.platform != 'linux':
@@ -42,30 +43,47 @@ p = subprocess.Popen(
     stderr=subprocess.DEVNULL,
 )
 
-peak_anon, max_temp, stop = 0, 0, False
 
+def run():
+    """Peak private memory of an engine and peak bytes of temporary files during the query."""
+    anon, temp, stop = [0], [0], threading.Event()
 
-def watch():
-    global peak_anon, max_temp
-    while not stop:
-        for stat in glob.glob('/proc/[0-9]*/stat'):
-            try:
-                if int(open(stat).read().rsplit(')', 1)[1].split()[1]) != p.pid:
-                    continue
-                for line in open(stat[:-4] + 'status'):
-                    if line.startswith('RssAnon:'):
-                        peak_anon = max(peak_anon, int(line.split()[1]) * 1024)
-            except (OSError, IndexError, ValueError):
-                pass
-        size = 0
-        for root, _, files in os.walk(tmp):
-            for fn in files:
+    def watch():
+        while not stop.is_set():
+            for stat in glob.glob('/proc/[0-9]*/stat'):
                 try:
-                    size += os.path.getsize(os.path.join(root, fn))
-                except OSError:
+                    if int(open(stat).read().rsplit(')', 1)[1].split()[1]) != p.pid:
+                        continue
+                    for line in open(stat[:-4] + 'status'):
+                        if line.startswith('RssAnon:'):
+                            anon[0] = max(anon[0], int(line.split()[1]) * 1024)
+                except (OSError, IndexError, ValueError):
                     pass
-        max_temp = max(max_temp, size)
-        time.sleep(0.02)
+            size = 0
+            for root, _, files in os.walk(tmp):
+                for name in files:
+                    try:
+                        size += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        pass
+            temp[0] = max(temp[0], size)
+            time.sleep(0.02)
+
+    t = threading.Thread(target=watch, daemon=True)
+    t.start()
+    began = time.monotonic()
+    c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=120)
+    c.request('POST', '/v1/query', SQL)
+    r = c.getresponse()
+    body = r.read()
+    c.close()
+    took = time.monotonic() - began
+    stop.set()
+    t.join()
+    assert r.status == 200, (r.status, body[:300])
+    assert (10).to_bytes(8, 'little') in body and (20).to_bytes(8, 'little') in body, 'wrong result'
+    print(f'private {anon[0] / MB:.0f} MB, temporary files {temp[0] / MB:.0f} MB, {took:.2f} s')
+    return anon[0], temp[0]
 
 
 try:
@@ -75,24 +93,17 @@ try:
             break
         except OSError:
             time.sleep(0.05)
-    t = threading.Thread(target=watch, daemon=True)
-    t.start()
-    t0 = time.monotonic()
-    c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=120)
-    c.request('POST', '/v1/query', SQL)
-    r = c.getresponse()
-    body = r.read()
-    c.close()
-    dt = time.monotonic() - t0
-    stop = True
-    t.join()
-    assert r.status == 200, (r.status, body[:300])
-    assert (10).to_bytes(8, 'little') in body and (20).to_bytes(8, 'little') in body, 'wrong result'
-    print(f'peak_anon={peak_anon / MB:.0f} MB, max_temp={max_temp / MB:.0f} MB, {dt:.2f} s')
-    assert max_temp >= 50 * MB, f'expected spilling under --total-memory 400 with /dev/shm --cache-memory 1000, got max_temp={max_temp / MB:.0f} MB'
-    assert peak_anon < 800 * MB, f'private memory {peak_anon / MB:.0f} MB exceeded budget (shared /dev/shm cache double-counted)'
+    _, temp = run()
+    assert temp < 10 * MB, f'spilled {temp / MB:.0f} MB with an empty cache of 1000 MB'
+    # As if engines had shared 950 MB of what they read. All of them go by this number.
+    shared, = glob.glob(f'/dev/shm/iceblood-cache-{p.pid}-*')
+    with open(f'{shared}/count', 'wb') as f:
+        f.write((950 * MB).to_bytes(8, 'little') + bytes(16))
+    run()  # During this the server notices.
+    anon, temp = run()
+    assert temp >= 50 * MB, f'spilled only {temp / MB:.0f} MB beside a full cache'
+    assert anon < 800 * MB, f'held {anon / MB:.0f} MB beside a full cache'
 finally:
-    stop = True
     p.terminate()
     p.wait()
     shutil.rmtree(tmp, ignore_errors=True)
