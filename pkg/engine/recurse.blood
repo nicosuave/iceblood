@@ -130,17 +130,97 @@ priv fn unseen(mut r: Runner, c: Cycle, i: u64, work: u64, ids: Vec<u64>, pool: 
     r.ctx.alias(t, out, ids)
 }
 
+/// Runs a `UNION` recursion on the general lowering path while keeping one persistent [[exec.Known]] table.
+/// Falls back to `exec.set_op(.Except, ...)` once memory approaches `--memory`.
+priv fn recurse_known(mut r: Runner, raw_base: u64, move seen: exec.Known, move prep: exec.Prepared, fixed: Plan, ids: Vec<u64>, step_ids: Vec<u64>, c: Cycle, shared: Vec<Plan>, move known: Vec<exec.Ex>, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if r.ctx.is_alone(raw_base) { r.ctx.empty(raw_base) }
+    let out_table: u64 = prep.out
+    let base_work: u64 = prep.work
+    let work: u64 = base_work
+    let total: u64 = r.ctx.rows(work)
+    let m: exec.Mark = r.ctx.mark()
+    let kept: u64 = if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { total }
+    let active: Option<exec.Known> = .Some(move seen)
+    let parts: Vec<u64> = []
+    if r.ctx.on_disk(out_table) || (if active is .Some(k) { k.over_limit(r.ctx, pool.tight()) } else { false }) {
+        if std.mem.replace<Option<exec.Known>>(mut active, .None) is .Some(k) { k.release() }
+        r.ctx.detach_dicts(work)
+        if r.ctx.rows(out_table) > 0 && !r.ctx.on_disk(out_table) { r.ctx.put_away(out_table)? }
+        parts.push(out_table)
+    }
+    let turns: u64 = 0
+    while turns == 0 || r.ctx.rows(work) > 0 {
+        if c.limit is .Some(n) && kept >= n { break }
+        turns += 1
+        r.made[c.work] = .Some(work)
+        let values: Vec<exec.Ex> = turn_values(mut r, c, shared, known, pool)?
+        let next: Pipe = lower(mut r, fixed.with_params(values)?, [], pool)?
+        let t: u64 = finish(mut r, next, .Collect { ids: step_ids.clone() }, pool)?
+        let raw: u64 = r.ctx.alias(t, step_ids, ids)
+        if turns == 1 { r.ctx.empty(base_work) }
+        if std.mem.replace<Option<exec.Known>>(mut active, .None) is .Some(k) {
+            let fresh: Option<u64> = if !r.ctx.on_disk(out_table) && !r.ctx.on_disk(raw) {
+                if r.ctx.has_pieces(raw) { r.ctx.join_pieces_up(raw) }
+                k.filter_into(mut r.ctx, raw, ids, out_table, pool.tight())
+            } else { .None }
+            if fresh is .Some(new_work) {
+                work = new_work
+                total += r.ctx.rows(work)
+                kept += if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { r.ctx.rows(work) }
+                if k.over_limit(r.ctx, pool.tight()) || r.ctx.on_disk(out_table) {
+                    k.release()
+                    r.ctx.detach_dicts(work)
+                    if r.ctx.rows(out_table) > 0 && !r.ctx.on_disk(out_table) { r.ctx.put_away(out_table)? }
+                    parts.push(out_table)
+                    let kept_t: Vec<u64> = drop_turn(mut r, c, m, [parts[0], work])
+                    parts[0] = kept_t[0]
+                    work = kept_t[1]
+                } else {
+                    active = .Some(move k)
+                    let kept_t: Vec<u64> = drop_turn(mut r, c, m, [work])
+                    work = kept_t[0]
+                }
+                continue
+            }
+            k.release()
+            r.ctx.detach_dicts(raw)
+            if r.ctx.rows(out_table) > 0 && !r.ctx.on_disk(out_table) { r.ctx.put_away(out_table)? }
+            parts.push(out_table)
+        }
+        work = exec.set_op(mut r.ctx, .Except, raw, parts[0])?
+        total += r.ctx.rows(work)
+        kept += if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { r.ctx.rows(work) }
+        parts[0] = exec.set_op(mut r.ctx, .UnionAll, parts[0], work)?
+        let kept_t: Vec<u64> = drop_turn(mut r, c, m, [parts[0], work])
+        parts[0] = kept_t[0]
+        work = kept_t[1]
+    }
+    if std.mem.replace<Option<exec.Known>>(mut active, .None) is .Some(k) { k.release() }
+    if turns == 0 { r.ctx.empty(base_work) }
+    r.trace.push("recursion: $turns turns, $total rows")
+    restore(mut r, c, shared, move known)
+    if parts.len() > 0 { parts[0] } else { out_table }
+}
+
 priv fn recurse(mut r: Runner, base: Plan, step: Plan, ids: Vec<u64>, step_ids: Vec<u64>, c: Cycle, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let first: Pipe = lower(mut r, base, [], pool)?
     let work: u64 = finish(mut r, first, .Collect { ids: base.outputs() }, pool)?
     if c.keyed is .Some(k) { return recurse_keyed(mut r, work, step, ids, step_ids, c, k.view(), pool)? }
-    if !c.all { work = if c.unseen.len() > 0 { unseen(mut r, c, 0, work, ids, pool)? } else { exec.set_op(mut r.ctx, .Intersect, work, work)? } }
     let fixed: Plan = settled(mut r, step, c, pool)?
     let shared: Vec<Plan> = [r.shared[q].clone() for q in c.shared]
     let known: Vec<exec.Ex> = r.values.clone()
     if recurse_repeated(mut r, work, fixed, ids, step_ids, c, shared, known, pool)? is .Some(out) { return out }
+    if !c.all && c.unseen.len() == 0 && c.whole is .None {
+        let col_types: Vec<exec.Type> = [r.columns[id].typ for id in ids]
+        if r.ctx.start_known(work, ids, col_types, pool.tight()) is .Some((seen, prep)) {
+            return recurse_known(mut r, work, move seen, move prep, fixed, ids, step_ids, c, shared, move known, pool)?
+        }
+    }
+    if !c.all { work = if c.unseen.len() > 0 { unseen(mut r, c, 0, work, ids, pool)? } else { exec.set_op(mut r.ctx, .Intersect, work, work)? } }
     // What there is so far. Under `UNION ALL` in parts, each over twice as long as the next, so that
     // many small turns don't copy all of it each time.
     let parts: Vec<u64> = [work]

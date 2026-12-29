@@ -1,0 +1,539 @@
+/// Persistent set of known rows across turns of a `UNION` recursive CTE, backed by [[Groups]].
+namespace exec
+
+/// Maximum key columns tracked by [[Known]], matching [[Groups]]'s null-mask width.
+pub const MAX_KNOWN_KEYS: u64 = MAX_KEYS
+
+/// Rows seen so far across recursive turns, deduplicated with `UNION` equality
+/// (nulls equal, NaN equal to NaN, -0.0 equal to 0.0, texts unified by content).
+pub struct Known {
+    priv groups: Groups,
+    priv col_types: Vec<Type>,
+    priv col_dicts: Vec<u64>,
+    /// Key slot in `groups` holding the second word of each widened column, if any.
+    priv high_slot: Vec<Option<u64>>,
+    priv regs: Vec<Reg>,
+    priv ks: Vec<u32>,
+    priv gid: Vec<u32>,
+    priv fresh: Vec<u32>,
+    priv max_bits: u64,
+}
+
+/// Whether `Known` can compare values of type `t` directly by canonical words/dictionary ids.
+pub fn can_know_type(t: Type) -> bool { !(t is .Interval | .Collated(_)) }
+
+/// Memory cap for in-memory tables plus `Known`, matching [[Context.settle]]'s half-memory threshold.
+priv fn known_cap(cx: Context, tight: std.sync.Atomic<bool>) -> u64 {
+    if cx.disk.memory == std.u64.MAX { std.u64.MAX } else if is_set(tight) { cx.disk.memory / 4 } else { cx.disk.memory / 2 }
+}
+
+/// Maximum bit width for [[Groups]]'s direct table; kept smaller under tight `--memory`.
+priv fn known_direct_bits(cx: Context) -> u64 { if cx.disk.memory < 4_194_304 { 12 } else { 16 } }
+
+/// Clears store-level derived metadata after a store's rows are replaced in place.
+priv fn forget_store_meta(mut cx: Context, store: u64) {
+    cx.drop_indexes(store)
+    cx.highs = [h for h in cx.highs if h.0 != store]
+    cx.grouped = [g for g in cx.grouped if g.0 != store]
+    cx.numbered = [h for h in cx.numbered if h.0 != store]
+}
+
+/// Sign-extends `vals[0..n]` into `out[0..n]` as 128-bit high words.
+@overflow(wrap)
+priv fn sign_extend(vals: [i64], n: u64, mut out: [i64]) requires n <= vals.len() && n <= out.len() {
+    for i in 0..n { out[i] = vals[i] >> 63 }
+}
+
+/// Unpacks bit `k` of `marks[from..from + n]` into a register validity bitmap.
+/// Returns whether any row in the slice is null.
+@overflow(wrap)
+priv fn unpack_null_bit(marks: [u64], from: u64, n: u64, k: u64, mut valid: [u64]) -> bool
+    requires from + n <= marks.len() && (n + 63) / 64 <= valid.len()
+{
+    let any: bool = false
+    let words: u64 = (n + 63) / 64
+    for w in 0..words {
+        let m: u64 = std.num.min(64, n - w * 64)
+        let bits: u64 = 0
+        for j in 0..m {
+            let is_null: u64 = (marks[from + w * 64 + j] >> k) & 1
+            bits |= (is_null ^ 1) << j
+        }
+        if bits != low_mask(m) { any = true }
+        valid[w] = bits
+    }
+    any
+}
+
+/// Collects indices `i in 0..n` whose group id first reaches `next`, returning how many are new.
+@overflow(wrap)
+priv fn collect_fresh(gid: [u32], n: u64, had: u64, mut out: [u32]) -> u64
+    requires n <= gid.len() && n <= out.len()
+{
+    let next: u64 = had
+    let kept: u64 = 0
+    for i in 0..n {
+        if gid[i].to_u64() == next {
+            out[kept] = i.to_u32()
+            kept += 1
+            next += 1
+        }
+    }
+    kept
+}
+
+/// Reserves space geometrically in `v` for `more` extra items.
+priv fn reserve_more(mut v: Vec<i64>, more: u64) {
+    let at: u64 = v.len()
+    if at + more > v.cap() { v.reserve(std.num.max(at + more, v.cap() * 2) - at) }
+}
+
+/// Appends selected rows `from + rows[j]` of `src` into `dst`. When `mapped` is present, its
+/// `rows[j]` entries supply the low words (used for strings renumbered into `dst.dict`).
+@overflow(wrap)
+priv fn append_picked(mut dst: Col, src: Col, from: u64, rows: [u32], mapped: Option<[i64]>) {
+    let k: u64 = rows.len()
+    if k == 0 { return }
+    let base_n: u64 = dst.vals.len()
+    reserve_more(mut dst.vals, k)
+    if mapped is .Some(xs) {
+        for r in rows { dst.vals.push(xs[r.to_u64()]) }
+    } else {
+        for r in rows { dst.vals.push(src.vals[from + r.to_u64()]) }
+    }
+    if src.high.len() > 0 || dst.high.len() > 0 {
+        if dst.high.len() < base_n {
+            reserve_more(mut dst.high, base_n - dst.high.len() + k)
+            for i in dst.high.len()..base_n { dst.high.push(dst.vals[i] >> 63) }
+        } else { reserve_more(mut dst.high, k) }
+        if src.high.len() > 0 {
+            for r in rows { dst.high.push(src.high[from + r.to_u64()]) }
+        } else {
+            for j in 0..k { dst.high.push(dst.vals[base_n + j] >> 63) }
+        }
+    }
+    if !src.nulls && !dst.nulls { return }
+    let to: u64 = base_n + k
+    if !dst.nulls {
+        dst.nulls = true
+        dst.valid = ones(base_n)
+    }
+    let words: u64 = (to + 63) / 64
+    if dst.valid.len() < words {
+        dst.valid.reserve(words - dst.valid.len())
+        while dst.valid.len() < words { dst.valid.push(0) }
+    }
+    if !src.nulls {
+        set_bits(mut dst.valid, base_n, k)
+    } else {
+        for j in 0..k {
+            if bit(src.valid, from + rows[j].to_u64()) {
+                let p: u64 = base_n + j
+                dst.valid[p >> 6] = dst.valid[p >> 6] | (1u64 << (p & 63))
+            }
+        }
+    }
+}
+
+/// Appends rows `from..from + n` of `src` into `dst`, using `mapped[0..n]` when provided.
+@overflow(wrap)
+priv fn append_range(mut dst: Col, src: Col, from: u64, n: u64, mapped: Option<[i64]>) {
+    if n == 0 { return }
+    let base_n: u64 = dst.vals.len()
+    if mapped is .Some(xs) { append_slice(mut dst.vals, xs[0..n]) } else { append_slice(mut dst.vals, src.vals[from..from + n]) }
+    if src.high.len() > 0 || dst.high.len() > 0 {
+        if dst.high.len() < base_n {
+            reserve_more(mut dst.high, base_n - dst.high.len() + n)
+            for i in dst.high.len()..base_n { dst.high.push(dst.vals[i] >> 63) }
+        }
+        if src.high.len() > 0 { append_slice(mut dst.high, src.high[from..from + n]) } else {
+            reserve_more(mut dst.high, n)
+            for j in 0..n { dst.high.push(dst.vals[base_n + j] >> 63) }
+        }
+    }
+    if !src.nulls && !dst.nulls { return }
+    let to: u64 = base_n + n
+    if !dst.nulls {
+        dst.nulls = true
+        dst.valid = ones(base_n)
+    }
+    let words: u64 = (to + 63) / 64
+    if dst.valid.len() < words {
+        dst.valid.reserve(words - dst.valid.len())
+        while dst.valid.len() < words { dst.valid.push(0) }
+    }
+    if !src.nulls {
+        set_bits(mut dst.valid, base_n, n)
+    } else {
+        for j in 0..n {
+            if bit(src.valid, from + j) {
+                let p: u64 = base_n + j
+                dst.valid[p >> 6] = dst.valid[p >> 6] | (1u64 << (p & 63))
+            }
+        }
+    }
+}
+
+/// Creates an empty [[Known]] table for columns `types` backed by canonical dictionaries `dicts`.
+priv fn Known.empty(cx: Context, types: Vec<Type>, dicts: Vec<u64>, initial_wide: Vec<bool>) -> Option<Known> {
+    let width: u64 = types.len()
+    if width == 0 || width > MAX_KEYS { return .None }
+    let high_slot: Vec<Option<u64>> = []
+    let nk: u64 = width
+    for c in 0..width {
+        if !can_know_type(types[c]) { return .None }
+        if initial_wide[c] {
+            high_slot.push(.Some(nk))
+            nk += 1
+        } else { high_slot.push(.None) }
+    }
+    if nk > MAX_KEYS { return .None }
+    let max_bits: u64 = known_direct_bits(cx)
+    let regs: Vec<Reg> = [Reg.new() for _ in 0..nk]
+    let ks: Vec<u32> = [i.to_u32() for i in 0..nk]
+    .Some(Known {
+        groups: Groups.new(nk, max_bits), col_types: types.clone(), col_dicts: dicts.clone(),
+        high_slot: move high_slot, regs: move regs, ks: move ks,
+        gid: Vec.filled<u32>(BATCH, 0), fresh: Vec.filled<u32>(BATCH, 0), max_bits: max_bits,
+    })
+}
+
+/// Distinct rows currently recorded.
+pub fn Known.count(k: Known) -> u64 { k.groups.n }
+
+/// Bytes held directly by [[Known]] outside `cx.stores` and `cx.dicts`.
+pub fn Known.bytes(k: Known) -> u64 {
+    k.groups.size() + k.regs.len() * (BATCH * 8 + WORDS * 16) + (k.gid.cap() + k.fresh.cap()) * 4
+}
+
+/// Frees the hash table and scratch buffers immediately.
+pub fn Known.release(mut k: Known) {
+    k.groups.release()
+    k.regs = []
+    k.ks = []
+    k.gid = []
+    k.fresh = []
+}
+
+/// Whether in-memory tables plus [[Known]] currently exceed the memory budget.
+pub fn Known.over_limit(k: Known, cx: Context, tight: std.sync.Atomic<bool>) -> bool {
+    let cap: u64 = known_cap(cx, tight)
+    cap != std.u64.MAX && cx.held() + k.bytes() > cap
+}
+
+/// Conservative estimate of whether adding `more_rows` could push memory past the limit.
+pub fn Known.would_exceed(k: Known, cx: Context, more_rows: u64, tight: std.sync.Atomic<bool>) -> bool {
+    let cap: u64 = known_cap(cx, tight)
+    if cap == std.u64.MAX { return false }
+    let cur: u64 = cx.held() + k.bytes()
+    if cur > cap { return true }
+    let next_n: u64 = k.groups.n + more_rows
+    let add: u64 = more_rows * k.col_types.len() * 8
+    if k.groups.keys.len() > 0 && next_n > k.groups.keys[0].cap() {
+        let grown: u64 = std.num.max(next_n, k.groups.keys[0].cap() * 2)
+        add += (grown - k.groups.keys[0].cap()) * k.groups.nk * 8
+    }
+    if !k.groups.direct {
+        if !k.groups.holds(k.groups.slots.len(), next_n) {
+            let need: u64 = k.groups.slots_for(next_n)
+            if need > k.groups.slots.cap() { add += (need - k.groups.slots.cap()) * 8 }
+        }
+    } else {
+        if k.groups.table.len() == 0 { add += (1u64 << k.max_bits) * 4 }
+        if next_n > (1u64 << k.max_bits) / 2 { add += k.groups.slots_for(next_n) * 8 }
+    }
+    cur + add > cap
+}
+
+/// Rebuilds `k.groups` with extra key slots for columns that just widened past 64 bits.
+@overflow(wrap)
+priv fn Known.widen_groups(mut k: Known, old_nk: u64, added: Vec<u64>) {
+    let new_nk: u64 = old_nk + added.len()
+    let old_g: Groups = std.mem.replace<Groups>(mut k.groups, Groups.new(new_nk, k.max_bits))
+    while k.regs.len() < new_nk { k.regs.push(Reg.new()) }
+    while k.ks.len() < new_nk { k.ks.push(k.ks.len().to_u32()) }
+    if old_g.n == 0 { return }
+    let has_marks: bool = old_g.marks.len() > 0
+    let from: u64 = 0
+    while from < old_g.n {
+        let m: u64 = std.num.min(BATCH, old_g.n - from)
+        for j in 0..old_nk {
+            k.regs[j].reset()
+            let _ = std.slice.copy_from<i64>(mut k.regs[j].vals.slice_mut(0, m), old_g.keys[j][from..from + m])
+            if has_marks { k.regs[j].nulls = unpack_null_bit(old_g.marks, from, m, j, mut k.regs[j].valid.slice_mut(0, WORDS)) }
+            k.regs[j].clean(m)
+        }
+        for idx in 0..added.len() {
+            let c: u64 = added[idx]
+            let slot: u64 = old_nk + idx
+            let r: Reg = std.mem.replace<Reg>(mut k.regs[slot], Reg.empty())
+            r.reset()
+            r.nulls = k.regs[c].nulls
+            if r.nulls {
+                let words: u64 = (m + 63) / 64
+                let _ = std.slice.copy_from<u64>(mut r.valid.slice_mut(0, words), k.regs[c].valid[0..words])
+            }
+            sign_extend(k.regs[c].vals, m, mut r.vals.slice_mut(0, m))
+            r.clean(m)
+            k.regs[slot] = move r
+        }
+        let _ = k.groups.assign(k.regs, k.ks, m, mut k.gid)
+        from += m
+    }
+}
+
+/// Ensures every column of `cols` at `places` that currently carries `high` words has a key slot.
+priv fn Known.ensure_wide(mut k: Known, cols: Vec<Col>, places: Vec<u64>) -> bool {
+    let added: Vec<u64> = []
+    for c in 0..k.col_types.len() {
+        if cols[places[c]].high.len() > 0 && k.high_slot[c] is .None { added.push(c) }
+    }
+    if added.len() == 0 { return true }
+    let old_nk: u64 = k.groups.nk
+    if old_nk + added.len() > MAX_KEYS { return false }
+    for idx in 0..added.len() { k.high_slot[added[idx]] = .Some(old_nk + idx) }
+    k.widen_groups(old_nk, added)
+    true
+}
+
+/// Loads `cols[places[c]]` rows `from..from + n` into `k.regs`, canonicalizing doubles, nulls,
+/// wide high words, and (when `renumber`) interning foreign byte dictionaries into `k.col_dicts`.
+@overflow(wrap)
+priv fn Known.load_key_regs(mut k: Known, mut cx: Context, cols: Vec<Col>, places: Vec<u64>, from: u64, n: u64, renumber: bool) {
+    for c in 0..k.col_types.len() {
+        let src: view Col = cols[places[c]]
+        k.regs[c].load(src, from, n)
+        if renumber && k.col_types[c].is_bytes() && src.typ.is_bytes() && src.dict != k.col_dicts[c] {
+            let dst_dict: u64 = k.col_dicts[c]
+            let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut cx.dicts[dst_dict], parquet.StrTable.gone())
+            let r: Reg = std.mem.replace<Reg>(mut k.regs[c], Reg.empty())
+            renumber_strings(mut r.vals.slice_mut(0, n), r.nulls, r.valid, n, cx.dicts[src.dict], mut into)
+            k.regs[c] = move r
+            cx.dicts[dst_dict] = move into
+        }
+        if k.col_types[c] == .Double { tidy(mut k.regs[c].vals.slice_mut(0, n), n) }
+        k.regs[c].clean(n)
+        if k.high_slot[c] is .Some(slot) {
+            let hr: Reg = std.mem.replace<Reg>(mut k.regs[slot], Reg.empty())
+            hr.reset()
+            hr.nulls = k.regs[c].nulls
+            if hr.nulls {
+                let words: u64 = (n + 63) / 64
+                let _ = std.slice.copy_from<u64>(mut hr.valid.slice_mut(0, words), k.regs[c].valid[0..words])
+            }
+            if src.high.len() > 0 {
+                let _ = std.slice.copy_from<i64>(mut hr.vals.slice_mut(0, n), src.high[from..from + n])
+            } else { sign_extend(k.regs[c].vals, n, mut hr.vals.slice_mut(0, n)) }
+            hr.clean(n)
+            k.regs[slot] = move hr
+        }
+    }
+}
+
+/// Inserts the loaded `n` rows into `k.groups` and populates `k.fresh[0..kept]` with newly seen row indices.
+priv fn Known.assign_chunk(mut k: Known, n: u64) -> u64 {
+    let had: u64 = k.groups.n
+    let _ = k.groups.assign(k.regs, k.ks, n, mut k.gid)
+    collect_fresh(k.gid, n, had, mut k.fresh.slice_mut(0, n))
+}
+
+/// Deduplicates `src_cols` (`out_n` rows, already unified to `k.col_dicts`) against `k`,
+/// appending new rows to `out_store` and replacing `work_store` with those new rows.
+/// Returns `.None` only if widening exceeds [[MAX_KNOWN_KEYS]].
+priv fn filter_worker(mut k: Known, mut cx: Context, mut src_cols: Vec<Col>, out_n: u64, work_store: u64, out_store: u64) -> Option<u64> {
+    let width: u64 = k.col_types.len()
+    let places: Vec<u64> = [c for c in 0..width]
+    if !k.ensure_wide(src_cols, places) { return .None }
+    forget_store_meta(mut cx, work_store)
+    if out_n <= BATCH {
+        k.load_key_regs(mut cx, src_cols, places, 0, out_n, false)
+        let kept: u64 = k.assign_chunk(out_n)
+        if kept == 0 {
+            clear_store(mut cx, work_store)
+            return .Some(0)
+        }
+        if kept == out_n {
+            for c in 0..width {
+                cx.stores[out_store].cols[c].append(src_cols[c].vals, src_cols[c].nulls, src_cols[c].valid, out_n)
+                cx.stores[out_store].cols[c].append_high(src_cols[c].high, out_n)
+                std.mem.swap<Col>(mut cx.stores[work_store].cols[c], mut src_cols[c])
+            }
+            cx.stores[out_store].n += out_n
+            cx.stores[work_store].n = out_n
+            cx.peak = std.num.max(cx.peak, cx.held() + k.bytes())
+            return .Some(out_n)
+        }
+        clear_store(mut cx, work_store)
+        let rows: [u32] = k.fresh[0..kept]
+        for c in 0..width {
+            append_picked(mut cx.stores[work_store].cols[c], src_cols[c], 0, rows, .None)
+            append_picked(mut cx.stores[out_store].cols[c], src_cols[c], 0, rows, .None)
+        }
+        cx.stores[out_store].n += kept
+        cx.stores[work_store].n = kept
+        cx.peak = std.num.max(cx.peak, cx.held() + k.bytes())
+        return .Some(kept)
+    }
+    clear_store(mut cx, work_store)
+    let total: u64 = 0
+    let from: u64 = 0
+    while from < out_n {
+        let chunk: u64 = std.num.min(BATCH, out_n - from)
+        k.load_key_regs(mut cx, src_cols, places, from, chunk, false)
+        let kept: u64 = k.assign_chunk(chunk)
+        if kept > 0 {
+            if kept == chunk {
+                for c in 0..width {
+                    append_range(mut cx.stores[work_store].cols[c], src_cols[c], from, chunk, .None)
+                    append_range(mut cx.stores[out_store].cols[c], src_cols[c], from, chunk, .None)
+                }
+            } else {
+                let rows: [u32] = k.fresh[0..kept]
+                for c in 0..width {
+                    append_picked(mut cx.stores[work_store].cols[c], src_cols[c], from, rows, .None)
+                    append_picked(mut cx.stores[out_store].cols[c], src_cols[c], from, rows, .None)
+                }
+            }
+            total += kept
+        }
+        from += chunk
+    }
+    cx.stores[out_store].n += total
+    cx.stores[work_store].n = total
+    cx.peak = std.num.max(cx.peak, cx.held() + k.bytes())
+    .Some(total)
+}
+
+/// Deduplicates in-memory `table` (columns `ids`) against `k`, writing new rows into `work_store`
+/// and appending them to `out_store`. Returns `.None` if `table` is on disk, incompatible, or
+/// inserting it would exceed the memory limit (leaving `k`, `work_store`, and `out_store` unchanged).
+pub fn Known.filter_table(mut k: Known, mut cx: Context, table: u64, ids: Vec<u64>, work_store: u64, out_store: u64, tight: std.sync.Atomic<bool>) -> Option<u64> {
+    if cx.on_disk(table) || cx.has_pieces(table) { return .None }
+    let n: u64 = cx.rows(table)
+    if n == 0 {
+        forget_store_meta(mut cx, work_store)
+        clear_store(mut cx, work_store)
+        return .Some(0)
+    }
+    if k.would_exceed(cx, n, tight) { return .None }
+    let src_store: u64 = cx.tables[table].store
+    let width: u64 = k.col_types.len()
+    if ids.len() != width || src_store == work_store || src_store == out_store { return .None }
+    let places: Vec<u64> = []
+    for c in 0..width {
+        let p: u64 = cx.place(table, ids[c])?
+        let col: view Col = cx.stores[src_store].cols[p]
+        if cx.nest_of(col) is .Some(_) || !compatible_type(col.typ, k.col_types[c]) { return .None }
+        places.push(p)
+    }
+    let src_rows: Rows = std.mem.replace<Rows>(mut cx.stores[src_store], Rows { n: 0, cols: [] })
+    if !k.ensure_wide(src_rows.cols, places) {
+        cx.stores[src_store] = move src_rows
+        return .None
+    }
+    forget_store_meta(mut cx, work_store)
+    clear_store(mut cx, work_store)
+    let total: u64 = 0
+    let from: u64 = 0
+    while from < n {
+        let chunk: u64 = std.num.min(BATCH, n - from)
+        k.load_key_regs(mut cx, src_rows.cols, places, from, chunk, true)
+        let kept: u64 = k.assign_chunk(chunk)
+        if kept > 0 {
+            if kept == chunk {
+                for c in 0..width {
+                    let src: view Col = src_rows.cols[places[c]]
+                    let remapped: bool = k.col_types[c].is_bytes() && src.typ.is_bytes() && src.dict != k.col_dicts[c]
+                    let mapped: Option<[i64]> = if remapped { .Some(k.regs[c].vals[0..chunk]) } else { .None }
+                    append_range(mut cx.stores[work_store].cols[c], src, from, chunk, mapped)
+                    append_range(mut cx.stores[out_store].cols[c], src, from, chunk, mapped)
+                }
+            } else {
+                let rows: [u32] = k.fresh[0..kept]
+                for c in 0..width {
+                    let src: view Col = src_rows.cols[places[c]]
+                    let remapped: bool = k.col_types[c].is_bytes() && src.typ.is_bytes() && src.dict != k.col_dicts[c]
+                    let mapped: Option<[i64]> = if remapped { .Some(k.regs[c].vals[0..chunk]) } else { .None }
+                    append_picked(mut cx.stores[work_store].cols[c], src, from, rows, mapped)
+                    append_picked(mut cx.stores[out_store].cols[c], src, from, rows, mapped)
+                }
+            }
+            total += kept
+        }
+        from += chunk
+    }
+    cx.stores[src_store] = move src_rows
+    cx.stores[out_store].n += total
+    cx.stores[work_store].n = total
+    cx.peak = std.num.max(cx.peak, cx.held() + k.bytes())
+    .Some(total)
+}
+
+/// Deduplicates in-memory `table` (columns `ids`) against `k`, appending new rows to `out_table`
+/// and returning a new table holding only those new rows. Returns `.None` on fallback.
+pub fn Known.filter_into(mut k: Known, mut cx: Context, table: u64, ids: Vec<u64>, out_table: u64, tight: std.sync.Atomic<bool>) -> Option<u64> {
+    if cx.on_disk(out_table) || cx.on_disk(table) || cx.has_pieces(table) { return .None }
+    let work_cols: Vec<Col> = [Col.new(k.col_types[c], k.col_dicts[c]) for c in 0..k.col_types.len()]
+    let work: u64 = cx.add(Rows { n: 0, cols: move work_cols }, ids)
+    let work_store: u64 = cx.tables[work].store
+    let out_store: u64 = cx.tables[out_table].store
+    if k.filter_table(mut cx, table, ids, work_store, out_store, tight) is .Some(_) {
+        return .Some(work)
+    }
+    cx.empty(work)
+    .None
+}
+
+/// Starts a [[Known]] set plus dedicated `work` and `out` tables from raw `base_table`,
+/// deduplicating `base_table` in a single pass. Returns `.None` to use the current path.
+pub fn Context.start_known(mut cx: Context, base_table: u64, ids: Vec<u64>, types: Vec<Type>, tight: std.sync.Atomic<bool>) -> Option<(Known, Prepared)> {
+    if ids.len() == 0 || ids.len() != types.len() || ids.len() > MAX_KEYS { return .None }
+    if cx.on_disk(base_table) || cx.has_pieces(base_table) || cx.too_large(base_table) { return .None }
+    let base_store: u64 = cx.tables[base_table].store
+    let width: u64 = ids.len()
+    let initial_wide: Vec<bool> = []
+    for c in 0..width {
+        if !can_know_type(types[c]) { return .None }
+        let p: u64 = cx.place(base_table, ids[c])?
+        let col: view Col = cx.stores[base_store].cols[p]
+        if cx.nest_of(col) is .Some(_) || !compatible_type(col.typ, types[c]) { return .None }
+        initial_wide.push(col.high.len() > 0)
+    }
+    let col_dicts: Vec<u64> = [if types[c].is_bytes() { cx.add_dict(parquet.StrTable.new()) } else { 0 } for c in 0..width]
+    let known: Known = Known.empty(cx, types, col_dicts, initial_wide)?
+    let work_cols: Vec<Col> = [Col.new(types[c], col_dicts[c]) for c in 0..width]
+    let out_cols: Vec<Col> = [Col.new(types[c], col_dicts[c]) for c in 0..width]
+    let work: u64 = cx.add(Rows { n: 0, cols: move work_cols }, ids)
+    let out: u64 = cx.add(Rows { n: 0, cols: move out_cols }, ids)
+    let work_store: u64 = cx.tables[work].store
+    let out_store: u64 = cx.tables[out].store
+    if known.filter_table(mut cx, base_table, ids, work_store, out_store, tight) is .None {
+        known.release()
+        cx.empty(work)
+        cx.empty(out)
+        return .None
+    }
+    .Some((move known, Prepared { work: work, out: out, dicts: move col_dicts, types: types.clone() }))
+}
+
+/// Copies an in-memory table's byte columns onto fresh dictionaries so it stops pinning large shared
+/// dictionaries when falling back to disk past `--memory`.
+pub fn Context.detach_dicts(mut cx: Context, table: u64) {
+    if cx.on_disk(table) || cx.has_pieces(table) { return }
+    let store: u64 = cx.tables[table].store
+    let n: u64 = cx.stores[store].n
+    if n == 0 { return }
+    for c in 0..cx.stores[store].cols.len() {
+        if !cx.stores[store].cols[c].typ.is_bytes() { continue }
+        let old_dict: u64 = cx.stores[store].cols[c].dict
+        if cx.dicts[old_dict].len() == 0 { continue }
+        let fresh: parquet.StrTable = parquet.StrTable.new()
+        let vals: Vec<i64> = cx.stores[store].cols[c].vals.clone()
+        let nulls: bool = cx.stores[store].cols[c].nulls
+        let valid: Vec<u64> = cx.stores[store].cols[c].valid.clone()
+        renumber_strings(mut vals.slice_mut(0, n), nulls, valid, n, cx.dicts[old_dict], mut fresh)
+        let new_dict: u64 = cx.add_dict(move fresh)
+        cx.stores[store].cols[c].vals = move vals
+        cx.stores[store].cols[c].dict = new_dict
+    }
+}

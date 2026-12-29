@@ -9,7 +9,15 @@ pub struct Prepared {
     pub types: Vec<Type>,
 }
 
-/// A compiled pipeline and its single worker kept alive across turns of a `UNION ALL` recursion.
+/// Outcome of one compiled recursive step: rows added, or raw un-deduplicated rows when `Known`
+/// would exceed the memory budget and the caller should fall back to the general path.
+@derive(Copy)
+pub enum StepOut {
+    Rows(u64)
+    OverLimit(u64)
+}
+
+/// A compiled pipeline and its single worker kept alive across turns of a recursive CTE.
 pub struct Rerun {
     priv prog: Prog,
     priv worker: Worker,
@@ -22,6 +30,8 @@ pub struct Rerun {
     priv col_types: Vec<Type>,
     priv wide_keys: bool,
     priv pipe: Pipeline,
+    priv known: Option<Known> = .None,
+    priv has_join: bool = false,
     priv budget: u64 = std.u64.MAX,
     priv spilled: bool = false,
 }
@@ -39,7 +49,7 @@ priv const OWN_RESET_STRINGS: u64 = 8_192
 priv fn compatible_type(have: Type, want: Type) -> bool {
     if have == want || have == .Null { return true }
     if have is .Text | .Json && want is .Text | .Json { return true }
-    !have.is_bytes() && !want.is_bytes() && have.is_number() && want.is_number() && have.scale() == want.scale()
+    have.is_exact() && want.is_exact() && have.scale() == want.scale()
 }
 
 /// Interns non-null string ids of `vals` from `src` into `dst`.
@@ -178,12 +188,13 @@ priv fn make_worker(mut cx: Context, move prog: Prog) -> (Prog, Worker) {
 }
 
 /// Compiles a recursive step once for repeated execution over `prep.work`, appending to `prep.out`.
-pub fn Rerun.new(mut cx: Context, move prep: Prepared, move p: Pipeline, halt: std.sync.Atomic<bool>) -> Option<Rerun>
+priv fn build_rerun(mut cx: Context, move prep: Prepared, move known: Option<Known>, move p: Pipeline, halt: std.sync.Atomic<bool>) -> Option<Rerun>
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
 {
     let work_store: u64 = cx.tables[prep.work].store
     let out_store: u64 = cx.tables[prep.out].store
     if !check_pipeline(cx, p, work_store, .Some(prep.types.len())) { return .None }
+    let has_join: bool = p.steps.any(|s: Step| -> bool { s is .Join { .. } })
     cx.load_builds(p)?
     cx.unify_for(p)
     let (made, wide) = compile_once(mut cx, p, false, halt)?
@@ -194,9 +205,19 @@ pub fn Rerun.new(mut cx: Context, move prep: Prepared, move p: Pipeline, halt: s
         prog: move kept, worker: move w, none: scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] }),
         work_table: prep.work, work_store: work_store, out_table: prep.out, out_store: out_store,
         col_dicts: move prep.dicts, col_types: move prep.types, wide_keys: wide, pipe: move p,
-        budget: budget, spilled: false,
+        known: move known, has_join: has_join, budget: budget, spilled: false,
     })
 }
+
+/// Compiles a `UNION ALL` recursive step once for repeated execution over `prep.work`.
+pub fn Rerun.new(mut cx: Context, move prep: Prepared, move p: Pipeline, halt: std.sync.Atomic<bool>) -> Option<Rerun>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
+{ build_rerun(mut cx, move prep, .None, move p, halt)? }
+
+/// Compiles a `UNION` recursive step once for repeated execution with persistent deduplication `known`.
+pub fn Rerun.new_union(mut cx: Context, move prep: Prepared, move known: Known, move p: Pipeline, halt: std.sync.Atomic<bool>) -> Option<Rerun>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
+{ build_rerun(mut cx, move prep, .Some(move known), move p, halt)? }
 
 /// Compiles a `Cycle.reader` filter/projection once to count surviving rows per turn.
 pub fn Rerun.for_count(mut cx: Context, work_table: u64, move p: Pipeline, halt: std.sync.Atomic<bool>) -> Option<Rerun>
@@ -220,16 +241,36 @@ pub fn Rerun.out_table(r: Rerun) -> u64 { r.out_table }
 
 pub fn Rerun.work_table(r: Rerun) -> u64 { r.work_table }
 
-/// Clears per-turn worker state and runs the compiled program currently in `cx.progs[0]` over `n` rows.
+pub fn Rerun.has_joins(r: Rerun) -> bool { r.has_join }
+
+/// Whether memory is constrained enough that multi-batch steps should take the parallel turn path.
+pub fn Rerun.near_limit(r: Rerun, cx: Context, tight: std.sync.Atomic<bool>) -> bool {
+    let cap: u64 = known_cap(cx, tight)
+    if cap == std.u64.MAX { return false }
+    let known_bytes: u64 = if r.known is .Some(k) { k.bytes() } else { 0 }
+    cx.held() + known_bytes > cap / 2
+}
+
+/// Whether `Known` plus held tables have crossed the memory budget.
+pub fn Rerun.over_known_limit(r: Rerun, cx: Context, tight: std.sync.Atomic<bool>) -> bool {
+    if r.known is .Some(k) { k.over_limit(cx, tight) } else { false }
+}
+
+/// Releases `Known` immediately (when falling back past the memory limit or finishing).
+pub fn Rerun.drop_known(mut r: Rerun) {
+    if std.mem.replace<Option<Known>>(mut r.known, .None) is .Some(k) { k.release() }
+}
+
+/// Runs `n` rows starting at `offset` of `work_store` through `cx.progs[0]`.
+/// Resets worker output buffers when `reset_out` is true; otherwise appends to them.
 @overflow(wrap)
-priv fn Rerun.exec_batch(mut r: Rerun, cx: Context, halt: std.sync.Atomic<bool>, n: u64) -> u64
+priv fn Rerun.exec_batch(mut r: Rerun, cx: Context, halt: std.sync.Atomic<bool>, offset: u64, n: u64, reset_out: bool) -> u64
     fails { Error }
 {
     let at: u64 = cx.progs[0].rows.to_u64()
     r.worker.regs[at].reset()
     let row_ids: [i64] = r.worker.regs[at].vals.slice_mut(0, n)
-    for i in 0..n { row_ids[i] = i.to_i64() }
-    r.worker.fed = 0
+    for i in 0..n { row_ids[i] = (offset + i).to_i64() }
     r.worker.error = .None
     r.worker.full = false
     r.worker.why = ""
@@ -239,13 +280,16 @@ priv fn Rerun.exec_batch(mut r: Rerun, cx: Context, halt: std.sync.Atomic<bool>,
     r.worker.all_rows = false
     r.worker.passing = 0
     r.worker.heavy = 0
-    for c in mut r.worker.cols {
-        c.vals.clear()
-        c.high.clear()
-        c.valid.clear()
-        c.nulls = false
+    if reset_out {
+        r.worker.fed = 0
+        for c in mut r.worker.cols {
+            c.vals.clear()
+            c.high.clear()
+            c.valid.clear()
+            c.nulls = false
+        }
+        if r.worker.own.len() > 0 { r.worker.next_texts(cx) }
     }
-    if r.worker.own.len() > 0 { r.worker.next_texts(cx) }
     let _ = r.worker.exec(cx, halt, r.none, [], 0, cx.progs[0].ins.len(), n)
     if r.worker.error is .Some(e) {
         let err: Error = e.clone()
@@ -322,8 +366,8 @@ priv fn Rerun.compact_dicts(mut r: Rerun, mut cx: Context) {
     if compacted { r.reset_caches() }
 }
 
-/// Hands the filled output rows over as a finished on-disk part, starts an empty output store,
-/// and compacts working dictionaries so dead strings are freed.
+/// Hands the filled output rows over as a finished on-disk part and starts an empty output store.
+/// Compacts working dictionaries only when `Known` is absent (`UNION ALL`), since `Known` holds dictionary ids.
 priv fn Rerun.spill_out(mut r: Rerun, mut cx: Context) -> u64
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
 {
@@ -332,7 +376,7 @@ priv fn Rerun.spill_out(mut r: Rerun, mut cx: Context) -> u64
     let part: u64 = cx.add(move filled, cx.tables[r.out_table].ids.clone())
     cx.make_room(r.pipe)?
     if !cx.on_disk(part) { cx.put_away(part)? }
-    r.compact_dicts(mut cx)
+    if r.known is .None { r.compact_dicts(mut cx) }
     r.spilled = true
     r.prog.room = cx.room()
     r.budget = budget_of(cx, r.prog)
@@ -357,7 +401,7 @@ pub fn Rerun.absorb_evicted(mut r: Rerun, mut cx: Context) -> Option<u64> {
     let fresh_cols: Vec<Col> = [Col.new(r.col_types[k], r.col_dicts[k]) for k in 0..r.col_types.len()]
     let evicted: Rows = std.mem.replace<Rows>(mut cx.stores[r.out_store], Rows { n: 0, cols: move fresh_cols })
     let part: u64 = cx.add(move evicted, cx.tables[r.out_table].ids.clone())
-    r.compact_dicts(mut cx)
+    if r.known is .None { r.compact_dicts(mut cx) }
     r.spilled = true
     r.prog.room = cx.room()
     r.budget = budget_of(cx, r.prog)
@@ -405,19 +449,54 @@ priv fn Rerun.unify_out_col(mut r: Rerun, mut cx: Context, k: u64, out_n: u64) {
     r.worker.cols[k].dict = dst_dict
 }
 
-/// Runs one turn over `work_store` (which must have at most `BATCH` rows), appends to `out_store`, and swaps into `work_store`.
-priv fn Rerun.step_once(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>, n: u64) -> u64
+/// Moves `r.worker.cols` (`out_n` rows) into a standalone table and restores empty worker columns.
+priv fn Rerun.take_worker_table(mut r: Rerun, mut cx: Context, out_n: u64) -> u64 {
+    let fresh: Vec<Col> = [Col.new(r.col_types[k], r.col_dicts[k]) for k in 0..r.col_types.len()]
+    let cols: Vec<Col> = std.mem.replace<Vec<Col>>(mut r.worker.cols, move fresh)
+    cx.add(Rows.of(out_n, move cols), cx.tables[r.out_table].ids.clone())
+}
+
+/// Runs one turn over `work_store` in `BATCH`-sized chunks, filters through `Known` when present,
+/// appends to `out_store`, and updates `work_store`.
+priv fn Rerun.step_once(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>, n: u64) -> StepOut
     fails { Error }
 {
-    let out_n: u64 = r.exec_batch(cx, halt, n)?
+    let out_n: u64 = 0
+    let offset: u64 = 0
+    while offset < n {
+        let chunk: u64 = std.num.min(BATCH, n - offset)
+        out_n = r.exec_batch(cx, halt, offset, chunk, offset == 0)?
+        offset += chunk
+    }
     if out_n == 0 {
+        forget_store_meta(mut cx, r.work_store)
         clear_store(mut cx, r.work_store)
         if r.worker.own.len() > 0 { r.trim_own(cx) }
-        return 0
+        return .Rows(0)
     }
     for k in 0..r.col_types.len() {
         r.unify_out_col(mut cx, k, out_n)
         r.worker.cols[k].typ = r.col_types[k]
+    }
+    if std.mem.replace<Option<Known>>(mut r.known, .None) is .Some(known) {
+        if known.would_exceed(cx, out_n, tight) {
+            r.known = .Some(move known)
+            let raw: u64 = r.take_worker_table(mut cx, out_n)
+            if r.worker.own.len() > 0 { r.trim_own(cx) }
+            return .OverLimit(raw)
+        }
+        let filtered: Option<u64> = filter_worker(mut known, mut cx, mut r.worker.cols, out_n, r.work_store, r.out_store)
+        r.known = .Some(move known)
+        if filtered is .Some(kept) {
+            if r.worker.own.len() > 0 { r.trim_own(cx) }
+            return .Rows(kept)
+        }
+        let raw: u64 = r.take_worker_table(mut cx, out_n)
+        if r.worker.own.len() > 0 { r.trim_own(cx) }
+        return .OverLimit(raw)
+    }
+    forget_store_meta(mut cx, r.work_store)
+    for k in 0..r.col_types.len() {
         cx.stores[r.out_store].cols[k].append(r.worker.cols[k].vals, r.worker.cols[k].nulls, r.worker.cols[k].valid, out_n)
         cx.stores[r.out_store].cols[k].append_high(r.worker.cols[k].high, out_n)
         std.mem.swap<Col>(mut cx.stores[r.work_store].cols[k], mut r.worker.cols[k])
@@ -425,18 +504,19 @@ priv fn Rerun.step_once(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<boo
     cx.stores[r.out_store].n += out_n
     cx.stores[r.work_store].n = out_n
     if r.worker.own.len() > 0 { r.trim_own(cx) }
-    out_n
+    .Rows(out_n)
 }
 
-/// Executes one fast turn. Recompiles once with wide join keys if a probe key first overflows 64 bits.
-pub fn Rerun.step(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>) -> u64
+/// Executes one fast turn, returning `.OverLimit(raw)` when `Known` would pass `--memory`.
+/// Recompiles once with wide join keys if a probe key first overflows 64 bits.
+pub fn Rerun.step_union(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>) -> StepOut
     needs { std.tasks.Tasks } fails { Error }
 {
     if halt.load(.Relaxed) { fail .Scan { error: .Cancelled } }
     let n: u64 = cx.stores[r.work_store].n
-    if n == 0 { return 0 }
+    if n == 0 { return .Rows(0) }
     let saved: Prog = std.mem.replace<Prog>(mut cx.progs[0], std.mem.replace<Prog>(mut r.prog, Prog.empty()))
-    let tried: Result<u64, Error> = try r.step_once(mut cx, halt, n)
+    let tried: Result<StepOut, Error> = try r.step_once(mut cx, halt, tight, n)
     r.prog = std.mem.replace<Prog>(mut cx.progs[0], move saved)
     if !r.wide_keys && met_large_key(tried) {
         let (made, wide) = compile_once(mut cx, r.pipe, true, halt)?
@@ -445,9 +525,19 @@ pub fn Rerun.step(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>) ->
         r.worker = move w
         r.wide_keys = wide
         r.budget = budget_of(cx, r.prog)
-        return r.step(mut cx, halt)?
+        return r.step_union(mut cx, halt, tight)?
     }
     tried?
+}
+
+/// Executes one fast `UNION ALL` turn.
+pub fn Rerun.step(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>) -> u64
+    needs { std.tasks.Tasks } fails { Error }
+{
+    match r.step_union(mut cx, halt, std.sync.Atomic.new(false))? {
+        .Rows(n) => n,
+        .OverLimit(_) => 0,
+    }
 }
 
 /// Counts rows of `work_store` surviving a compiled `Cycle.reader` without modifying `work_store` or `out_store`.
@@ -459,7 +549,7 @@ pub fn Rerun.count(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>) -
     if n == 0 { return 0 }
     let saved: Prog = std.mem.replace<Prog>(mut cx.progs[0], std.mem.replace<Prog>(mut r.prog, Prog.empty()))
     let tried: Result<u64, Error> = try {
-        let out_n: u64 = r.exec_batch(cx, halt, n)?
+        let out_n: u64 = r.exec_batch(cx, halt, 0, n, true)?
         if r.worker.own.len() > 0 { r.trim_own(cx) }
         out_n
     }
@@ -467,8 +557,19 @@ pub fn Rerun.count(mut r: Rerun, mut cx: Context, halt: std.sync.Atomic<bool>) -
     tried?
 }
 
+/// Deduplicates a fallback turn's in-memory `table` against `Known`, updating `work_store` and `out_store`.
+/// Returns `.None` to fall back past the memory limit.
+pub fn Rerun.take_table_union(mut r: Rerun, mut cx: Context, table: u64, tight: std.sync.Atomic<bool>) -> Option<u64> {
+    let .Some(known) = std.mem.replace<Option<Known>>(mut r.known, .None) else { return .None }
+    let ids: Vec<u64> = cx.tables[r.out_table].ids.clone()
+    let got: Option<u64> = known.filter_table(mut cx, table, ids, r.work_store, r.out_store, tight)
+    r.known = .Some(move known)
+    got
+}
+
 /// Appends an in-memory fallback turn's `table` into `out_store` and loads it into `work_store`.
 pub fn Rerun.take_table(mut r: Rerun, mut cx: Context, table: u64) needs { std.tasks.Tasks } {
+    forget_store_meta(mut cx, r.work_store)
     let next_n: u64 = cx.rows(table)
     if next_n == 0 {
         clear_store(mut cx, r.work_store)
