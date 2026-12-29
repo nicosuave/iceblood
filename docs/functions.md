@@ -12,15 +12,13 @@ iceblood implements 573 functions of DuckDB 2.0.1: all but internal ones, `json_
 - **Intervals**: `greatest` and `least` compare the total duration, where DuckDB compares months first. `avg` is exact to the microsecond.
 - **Order in lists**: `list_distinct` keeps the order of the input. DuckDB's is arbitrary.
 - **Struct casts**: Fields take the case of the target type, where DuckDB keeps that of the source.
-- **`range` and `generate_series` in `FROM`**: A step of 0 gives no rows, where DuckDB raises an error.
 - **`random` and `uuid`**: `setseed` gives DuckDB's numbers with `--workers 1`. With more workers, the row that gets a number depends on scheduling.
 - **`COLLATE`**: `histogram` orders its keys by their bytes, where DuckDB follows the collation. `list_contains`, `list_position`, and `list_has_any` follow the collation of a language, where DuckDB compares bytes.
 - **`version()`**: See [below](#version).
 
 ### Not supported
 
-- `hash` of a `VARIANT` or `GEOMETRY`
-- `strptime` formats with both `%Z` and `%n`
+- `hash` of a `VARIANT`
 - `rowid` of `json_each`
 
 ### Accepted here, refused by DuckDB
