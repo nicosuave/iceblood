@@ -352,7 +352,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 
 ### In-memory cache
 
-Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: a quarter of system RAM or of `--memory`, whichever is less), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
+Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: a quarter of system RAM or of `--memory`, whichever is less), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. On Linux, that part shrinks while a statement reads local files that fit in memory without it but not beside it, down to a sixteenth of `--cache-memory`: the system would otherwise read those files from disk in every run. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
 
 A statement that reads more than four times what the cache holds fills at most an eighth of it. Each range would be evicted before the next run gets to it, so keeping them all costs memory and copies without a single hit.
 
