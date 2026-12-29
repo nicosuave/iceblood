@@ -16,18 +16,6 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 
-### Iceberg in R2: TPC-H SF10
-
-<!-- results of README.md -->
-
-[Link, settings, per-query times](../../docs/benchmarks/tpch-sf10.md)
-
-### Iceberg in R2: TPC-DS SF10
-
-<!-- results of README.md -->
-
-[Link, settings, per-query times](../../docs/benchmarks/tpcds-sf10.md)
-
 ## Every query
 
 Time of the other engine divided by iceblood's, for each query, on a logarithmic scale.
@@ -40,14 +28,6 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 
 <!-- by query: docs/benchmarks/local-parquet.md -->
 
-### TPC-H SF10, Iceberg in R2
-
-<!-- by query: docs/benchmarks/tpch-sf10.md -->
-
-### TPC-DS SF10, Iceberg in R2
-
-<!-- by query: docs/benchmarks/tpcds-sf10.md -->
-
 ## Notebook app
 
 [Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.4.0/iceblood-notebook-0.4.0-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.4.0/iceblood-notebook-0.4.0-windows-x86_64.zip)
@@ -59,41 +39,6 @@ With Homebrew: `brew install --cask nicosuave/tap/iceblood-notebook`
 The macOS app is notarized by Apple and requires Apple Silicon and macOS 15. The Windows build requires x86-64 with AVX2. [Install and use](../../docs/notebook.md)
 
 <!-- picture of the notebook -->
-
-## One query from SQL to pages
-
-TPC-H Q3 at SF10, on the Iceberg tables in R2, in a new process with nothing cached. `customer` has 1.5 million rows, `orders` 15 million and `lineitem` 60 million. The query reads 434 MB of them.
-
-```sql
-SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority
-FROM customer, orders, lineitem
-WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey
-  AND o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15'
-GROUP BY l_orderkey, o_orderdate, o_shippriority
-ORDER BY revenue DESC, o_orderdate
-LIMIT 10;
-```
-
-### Where the 1.2 seconds go
-
-Median of 7 runs, iceblood 0.1.2, 2026-12-25, 16 of 64 ARM cores, 62 ms to the first byte. The numbers are from [`EXPLAIN ANALYZE`](../../docs/performance.md#reading-explain-analyze). [Machine and link](../../docs/benchmarks/methodology.md#iceberg-on-r2)
-
-<!-- chart: timeline of Time -->
-
-| Stage | Time | Files | Rows read | Rows left | Fetched | Filtered by |
-|---|---:|---:|---:|---:|---:|---|
-| Open and plan | 291 ms | | | | | |
-| Scan `customer` | 92 ms | 1 | 1,500,000 | 300,276 | 2.9 MB | `c_mktsegment` |
-| Scan `orders` | 380 ms | 3 | 15,000,000 | 1,461,923 | 86.0 MB | `o_orderdate`, customer keys |
-| Scan `lineitem`, join, group | 468 ms | 11 | 59,986,052 | 302,114 | 345.5 MB | `l_shipdate`, order keys |
-
-### What the plan does
-
-- **Waiting, not computing**: opening takes a few round trips of 62 ms each, one after the other. In every scan, the workers wait for the network for longer than they decode.
-- **Smallest input first**: `customer` runs alone. Its 300,276 keys become an exact filter of the `orders` scan, so `customer` drops out of the join.
-- **Keys move down**: 1,461,923 order keys filter `lineitem` inside its scan. Of 60 million rows, 302,114 pass them and `l_shipdate`.
-- **One pipeline**: scan, join, aggregation and top 10 of the last stage run on each worker without materializing the join.
-- **Estimates are corrected**: `orders` was expected to return 7.3 million rows. The joins that remain are ordered with the actual number.
 
 ## How it works
 
