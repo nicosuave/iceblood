@@ -611,10 +611,20 @@ def hostile(folder):
         alive("600 clients that never sign in", 10)
         for r in idle:
             r.close()
+        # Only sockets count, since the threads have files of their own, more of them on larger machines.
+        def sockets():
+            n = 0
+            for x in os.listdir(f"/proc/{srv.p.pid}/fd"):
+                try:
+                    n += os.readlink(f"/proc/{srv.p.pid}/fd/{x}").startswith("socket:")
+                except FileNotFoundError:
+                    pass
+            return n
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and len(os.listdir(f"/proc/{srv.p.pid}/fd")) > 200:
+        while time.monotonic() < deadline and sockets() > 50:
             time.sleep(0.1)
-        check("nothing stays behind", len(os.listdir(f"/proc/{srv.p.pid}/fd")) <= 200, len(os.listdir(f"/proc/{srv.p.pid}/fd")))
+        left = sockets()
+        check("nothing stays behind", left <= 50, left)
         check("the server is still the same", srv.p.poll() is None and "panic" not in srv.said(), srv.said()[-600:])
 
     # Without a token, a page whose name leads to this machine must not get in.
