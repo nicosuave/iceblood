@@ -50,7 +50,7 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 
 ## Notebook app
 
-[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.3.0/iceblood-notebook-0.3.0-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.3.0/iceblood-notebook-0.3.0-windows-x86_64.zip)
+[Download for macOS](https://github.com/nicosuave/iceblood/releases/download/v0.4.0/iceblood-notebook-0.4.0-macos-arm64.zip) [Download for Windows](https://github.com/nicosuave/iceblood/releases/download/v0.4.0/iceblood-notebook-0.4.0-windows-x86_64.zip)
 
 SQL and Markdown cells, charts, pivot tables and inputs in a native window, saved as a plain `.sql` file. The app contains the engine and attaches the catalogs of `~/.iceblood/init.sql`.
 
