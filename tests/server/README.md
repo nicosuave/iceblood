@@ -53,6 +53,9 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `transactions.py` | Transactions over HTTP: isolation, ownership, conflicts, idle timeout, slots, engine crashes before and after commit, repeated commits and their limits, outcome retention, maximum duration, ten concurrent clients. Starts its own servers |
 | `wakeups.py [RUNS]` | Lost-wakeup stress test: thousands of concurrent short queries on few (2) and many (16) workers, plus back-to-back CLI batches with cache on and off, verifying answers against DuckDB with tight timeouts so no query hangs. Starts its own servers |
 | `perf.py` | Prints transfer speed for each codec and number of streams. Checks nothing |
+| `auth.py` | OIDC, API keys, local/temporary passwords, capability exchange, Browser SSO and principal isolation. Starts its own server |
+| `access.py` | Table-level access rules across HTTP, MCP and PostgreSQL wire, listings, error indistinguishability, admin-only features and concurrent cache isolation. Starts its own server |
+| `hidden_tables.py ICEBLOOD` | 317 statements about tables that the caller has no right on, over HTTP, `/v1/schema` and MCP, in a folder and in a REST catalog: they answer as for tables that don't exist, show no names or values, and change nothing. Needs `pyiceberg`. Starts its own server |
 
 Some of `hard.py` and `check.py` only prints answers for a person to read, such as those to malformed requests.
 

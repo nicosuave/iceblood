@@ -52,6 +52,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `one_scan.py BIN SEED N`: tables joined to a grouping of themselves that leaves one value of a column per key (TPC-H Q21), with repeated and null keys, other filters and other joins, against DuckDB, and how many plans had a scan less than `--without one-scan`.
 - `two_exists.py BIN SEED N`: pairs of `EXISTS` and `NOT EXISTS` over one table that differ in their filters (TPC-H Q21), with repeated and null keys, against DuckDB and `--without fuse`.
 - `grouping_levels.py BIN SEED N`: a `WITH` query that two to five groupings read, by keys that include each other, are the same or unrelated, against DuckDB, with and without `--without fuse`.
+- `literal_rows.py BIN SEED N`: 1 to 200 rows of `VALUES` with constants of all types, lists, structs and computed cells, in a query and through `INSERT`, against DuckDB.
 - `early_values.py BIN SEED N`: joins with sums, filters and groups that compute from columns of several tables, against DuckDB, with and without `--without early-values`, and with 4 MB of memory.
 - `equal_columns.py BIN SEED N`: three to five tables joined by keys that several of them share, with repeated and null keys, outer, semi and anti joins, reading any of the equal columns, against DuckDB. Run it on a build of tiny.sh too.
 - `averages.py BIN SEED N`: averages beside counts, sums and extremes of the same columns in any order, over left joins and beside distinct counts, with filters, nulls, decimals and `HAVING`, against DuckDB. Run it on a build of tiny.sh too.

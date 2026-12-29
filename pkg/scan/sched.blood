@@ -22,6 +22,25 @@ priv struct Fill {
     priv at: objstore.ReadPlan,
 }
 
+/// A decoded Parquet footer and file-wide planning state kept once for a scan's parallel local range planners.
+priv linear struct ScanMeta {
+    priv scan: u64,
+    priv file: u64,
+    priv meta: std.sync.Shared<parquet.FileMetaData>,
+    priv prep: std.sync.Shared<FilePrep>,
+}
+
+/// A slice of surviving row groups of a local Parquet file to be planned and run by any worker.
+/// When `groups` is empty, the slice is the contiguous range `lo..hi` starting at `first_row`.
+priv struct LocalRange {
+    priv file: u64,
+    priv lo: u64,
+    priv hi: u64,
+    priv first_row: u64,
+    priv size: u64,
+    priv groups: Vec<(u64, u64)> = [],
+}
+
 /// One worker's outstanding requests, over all scans of [[run_plans]].
 priv struct Local {
     priv parked: Vec<Option<Parked>>,
@@ -52,10 +71,85 @@ priv struct Local {
     /// The local file mapped last, likewise. At most one. On macOS a mapping can take over a millisecond.
     priv map: Vec<std.ReadMap>,
     priv map_at: str = "",
+    /// Decoded footer and file-wide planning state cached by this worker for [[LocalRange]] jobs. At most one.
+    priv meta: Vec<std.sync.Shared<parquet.FileMetaData>>,
+    priv meta_prep: Vec<std.sync.Shared<FilePrep>>,
+    priv meta_scan: u64 = 0xffff_ffff_ffff_ffff,
+    priv meta_file: u64 = 0xffff_ffff_ffff_ffff,
+    /// Scan-wide decoded footers for parallel [[LocalRange]] planning.
+    priv scan_metas: std.sync.Shared<std.sync.Mutex<Vec<ScanMeta>>>,
     /// Shared-page mappings kept alive while the worker's sink refers to them, and the scan-wide count.
     priv held: Vec<std.ReadMap>,
     priv held_count: std.sync.Shared<std.sync.Atomic<u64>>,
     priv multi_plan: bool = false,
+}
+
+priv fn new_scan_metas() -> std.sync.Shared<std.sync.Mutex<Vec<ScanMeta>>> {
+    std.sync.Shared.new<std.sync.Mutex<Vec<ScanMeta>>>(std.sync.Mutex.new<Vec<ScanMeta>>(Vec.new_linear<ScanMeta>()))
+}
+
+priv fn release_scan_metas(move sm: std.sync.Shared<std.sync.Mutex<Vec<ScanMeta>>>) {
+    std.sync.Shared.release_mutex_with<Vec<ScanMeta>>(move sm, |move xs: Vec<ScanMeta>| {
+        xs.drain_with(|move x: ScanMeta| {
+            let ScanMeta { meta, prep, .. } = move x
+            std.sync.Shared.release<parquet.FileMetaData>(move meta)
+            std.sync.Shared.release<FilePrep>(move prep)
+        })
+    })
+}
+
+priv fn store_scan_meta(mut net: Local, scan: u64, file: u64, meta: std.sync.Shared<parquet.FileMetaData>, move prep: FilePrep) {
+    let dup: std.sync.Shared<parquet.FileMetaData> = meta.share()
+    let prep_shared: std.sync.Shared<FilePrep> = std.sync.Shared.new<FilePrep>(move prep)
+    let prep_local: std.sync.Shared<FilePrep> = prep_shared.share()
+    let entry: Option<ScanMeta> = .Some(ScanMeta { scan: scan, file: file, meta: move dup, prep: move prep_shared })
+    net.scan_metas.with(|m: std.sync.Mutex<Vec<ScanMeta>>| {
+        m.with(|mut xs: Vec<ScanMeta>| {
+            if std.mem.replace(mut entry, .None) is .Some(e) { xs.push_linear(move e) }
+        })
+    })
+    if move entry is .Some(e) {
+        let ScanMeta { meta: leftover, prep: leftover_prep, .. } = move e
+        std.sync.Shared.release<parquet.FileMetaData>(move leftover)
+        std.sync.Shared.release<FilePrep>(move leftover_prep)
+    }
+    let old: Vec<std.sync.Shared<parquet.FileMetaData>> = std.mem.replace(mut net.meta, Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>())
+    old.drain_with(|move x: std.sync.Shared<parquet.FileMetaData>| { std.sync.Shared.release<parquet.FileMetaData>(move x) })
+    let old_prep: Vec<std.sync.Shared<FilePrep>> = std.mem.replace(mut net.meta_prep, Vec.new_linear<std.sync.Shared<FilePrep>>())
+    old_prep.drain_with(|move x: std.sync.Shared<FilePrep>| { std.sync.Shared.release<FilePrep>(move x) })
+    net.meta.push_linear(meta.share())
+    net.meta_prep.push_linear(move prep_local)
+    net.meta_scan = scan
+    net.meta_file = file
+}
+
+priv fn load_scan_meta(mut net: Local, scan: u64, file: u64) -> bool {
+    if net.meta_scan == scan && net.meta_file == file && net.meta.len() > 0 && net.meta_prep.len() > 0 { return true }
+    let found: Vec<std.sync.Shared<parquet.FileMetaData>> = Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>()
+    let found_prep: Vec<std.sync.Shared<FilePrep>> = Vec.new_linear<std.sync.Shared<FilePrep>>()
+    net.scan_metas.with(|m: std.sync.Mutex<Vec<ScanMeta>>| {
+        m.with(|mut xs: Vec<ScanMeta>| {
+            for i in 0..xs.len() {
+                if xs[i].scan == scan && xs[i].file == file {
+                    found.push_linear(xs[i].meta.share())
+                    found_prep.push_linear(xs[i].prep.share())
+                    return
+                }
+            }
+        })
+    })
+    if found.len() == 0 {
+        found.drain_with(|move x: std.sync.Shared<parquet.FileMetaData>| { std.sync.Shared.release<parquet.FileMetaData>(move x) })
+        found_prep.drain_with(|move x: std.sync.Shared<FilePrep>| { std.sync.Shared.release<FilePrep>(move x) })
+        return false
+    }
+    let old: Vec<std.sync.Shared<parquet.FileMetaData>> = std.mem.replace(mut net.meta, move found)
+    old.drain_with(|move x: std.sync.Shared<parquet.FileMetaData>| { std.sync.Shared.release<parquet.FileMetaData>(move x) })
+    let old_prep: Vec<std.sync.Shared<FilePrep>> = std.mem.replace(mut net.meta_prep, move found_prep)
+    old_prep.drain_with(|move x: std.sync.Shared<FilePrep>| { std.sync.Shared.release<FilePrep>(move x) })
+    net.meta_scan = scan
+    net.meta_file = file
+    true
 }
 
 /// Closes the file that is still open.
@@ -159,6 +253,8 @@ priv struct State {
     priv barred: u64,
     /// Planned units, next one last.
     priv ready: Vec<Unit>,
+    /// Unplanned row-group ranges of local Parquet files, next one last.
+    priv ranges: Vec<LocalRange> = [],
     /// Fetches that landed faster than their worker could decode them. Any worker takes one.
     priv landed: Vec<Parked>,
     /// Units with rows that may be among the first in the scan's order, but whose other columns are
@@ -212,6 +308,7 @@ priv enum Job {
     File(u64)
     Ahead(u64)
     Unit(Unit)
+    LocalRange(LocalRange)
     Landed(Parked)
     Again(Run)
     /// The columns of a unit that its filters didn't need. There is room for them now.
@@ -453,6 +550,7 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
     pool.crew.drain()
     let nw: u64 = useful_workers(plans, pool)
     let held_count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new(0u64))
+    let scan_metas: std.sync.Shared<std.sync.Mutex<Vec<ScanMeta>>> = new_scan_metas()
     let map_slots: Vec<std.sync.Mutex<Vec<std.ReadMap>>> = Vec.new_linear<std.sync.Mutex<Vec<std.ReadMap>>>()
     for _ in 0..nw { map_slots.push_linear(std.sync.Mutex.new<Vec<std.ReadMap>>(Vec.new_linear<std.ReadMap>())) }
     let done: Vec<Vec<Worker<S>>> = std.tasks.run_workers<Vec<Worker<S>>>(nw, |k: u64| -> Vec<Worker<S>> {
@@ -461,11 +559,14 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
         let mine: Vec<Worker<S>> = []
         for i in 0..plans.len() { mine.push(new_worker<S>(plans[i].spec, sinks[i].fork())) }
         pool.with<()>(k, |mut io: objstore.Loop| {
-            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
+            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.sync.Shared<std.os.Fd>>(), map: Vec.new_linear<std.ReadMap>(), meta: Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>(), meta_prep: Vec.new_linear<std.sync.Shared<FilePrep>>(), scan_metas: scan_metas.share(), held: Vec.new_linear<std.ReadMap>(), held_count: held_count.share(), multi_plan: plans.len() > 1 }
             io.begin()
             work(mut mine, shared, mut io, mut net, locks, plans, pool, k)
             pool.crew.wake_all()
-            let Local { file, map, held, held_count: hc, .. } = move net
+            let Local { file, map, meta, meta_prep, scan_metas: sm, held, held_count: hc, .. } = move net
+            meta.drain_with(|move m: std.sync.Shared<parquet.FileMetaData>| { std.sync.Shared.release<parquet.FileMetaData>(move m) })
+            meta_prep.drain_with(|move p: std.sync.Shared<FilePrep>| { std.sync.Shared.release<FilePrep>(move p) })
+            release_scan_metas(move sm)
             map.drain_with(|move m: std.ReadMap| { close_map(move m) })
             file.drain_with(|move f: std.sync.Shared<std.os.Fd>| { objstore.release_file(move f) })
             std.sync.Shared.release<std.sync.Atomic<u64>>(move hc)
@@ -498,6 +599,7 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
         mine
     })
     std.sync.Shared.release<std.sync.Atomic<u64>>(move held_count)
+    release_scan_metas(move scan_metas)
     // A scan that ends early, by its limit or an error, leaves what it was fetching.
     pool.data.release_claims()
     let ends: Vec<State> = []
@@ -763,7 +865,7 @@ priv fn step<C, S: Sink<C>>(
         let within: u64 = if s.landed.len() < pool.workers() { memory } else { std.u64.saturating_sub(memory, budget - plan.opt.memory) }
         let j: Job = next_job(mut s, plan, within, share, bar, w.bar_text, w.shut, start, net.helper, leave, turn, room)
         let now: Following = if plan.spec.emit_ordered { following(s, j, turn, plan) } else { Following {} }
-        (move j, s.landed.len() > 0 || (s.warm && s.ready.len() > 0), s.waiting.len() > 0, was_open && s.open == 0, now)
+        (move j, s.landed.len() > 0 || (s.warm && (s.ready.len() > 0 || s.ranges.len() > 0)), s.waiting.len() > 0, was_open && s.open == 0, now)
     })
     w.now = now
     if !(job is .Done | .Wait) { rouse(mut net, pool.crew) }
@@ -816,6 +918,9 @@ priv fn step<C, S: Sink<C>>(
             try { fetch_ahead(mut io, mut net, lock, pool, f, plan.opt)? } catch { e => {
                 if stops_scan(e, pool) { abort_scan(lock, pool.crew, e) } else { done_ahead(lock, pool) }
             } }
+        }
+        .LocalRange(r) => {
+            try { run_local_range(mut w, shared, mut net, lock, plan, pool, move r)? } catch { e => abort_scan(lock, pool.crew, e) }
         }
         .Unit(next) => {
             let whole: Unit = move next
@@ -930,7 +1035,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     let sooner: bool = plan.spec.order is .Some(_) && s.ready.len() > 0 && s.next_file < plan.files.len() && plan.files[s.next_file].best < s.ready[s.ready.len() - 1].places.0
     let opens: bool = s.next_file < plan.files.len() && s.footers < (if wait { std.num.min(FOOTERS_AHEAD, most) } else { FOOTERS_AHEAD }) && s.ready.len() < (if wait && !sooner { most } else { 4096 }) && (!wait || plan.files[s.next_file].best <= edge)
     // How finely [[cuts_of_few]] cuts depends on how many row groups the filters leave, so local files are opened until each worker has one.
-    let counting: bool = cuts_local(plan) && s.begun + s.ready.len() < plan.opt.workers && s.next_file < plan.files.len() && plan.src[s.next_file].local
+    let counting: bool = cuts_local(plan) && s.begun + s.ready.len() + s.ranges.len() < plan.opt.workers && s.next_file < plan.files.len() && plan.src[s.next_file].local
     if !((sooner || counting) && opens) && share && s.memory < memory && s.ready.len() > 0 && going < (if wide { std.num.max(most, WIDE_UNITS) } else { most }) {
         let k: u64 = s.ready.len() - 1
         if !slow || wide || s.ready[k].places.0 <= edge {
@@ -941,17 +1046,23 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
             }
         }
     }
+    if !((sooner || counting) && opens) && s.warm && share && s.memory < memory && s.ranges.len() > 0 && going < (if wide { std.num.max(most, WIDE_UNITS) } else { most }) {
+        if s.ranges.try_pop() is .Some(r) {
+            s.begun += 1
+            return .LocalRange(move r)
+        }
+    }
     if opens {
         s.edge = std.num.min(s.edge, plan.files[s.next_file].worst)
         s.next_file += 1
         s.footers += 1
         return .File(s.next_file - 1)
     }
-    let looking: bool = s.next_file < plan.files.len() || s.footers > 0 || s.ready.len() > 0 || going > 0
+    let looking: bool = s.next_file < plan.files.len() || s.footers > 0 || s.ready.len() > 0 || s.ranges.len() > 0 || going > 0
     // What was put off holds memory that this scan, or another one, needs to go on.
     if !looking || s.memory >= memory { if s.put_off.try_pop() is .Some(r) { return .Again(move r) } }
     // Whole columns would compete with this scan's own requests for bandwidth, unless the link has `room` for more.
-    let busy: bool = (s.in_flight > 0 && !room) || s.next_file < plan.files.len() || s.ready.len() > 0
+    let busy: bool = (s.in_flight > 0 && !room) || s.next_file < plan.files.len() || s.ready.len() > 0 || s.ranges.len() > 0
     // And another worker that is about to ask for the same file's first columns isn't seen before it has.
     if s.next_ahead < plan.ahead.len() && s.footers < FOOTERS_AHEAD && !((busy || s.footers > 0) && plan.ahead[s.next_ahead].again) {
         s.next_ahead += 1
@@ -1079,7 +1190,7 @@ priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, rank: u64, 
         finish_state(mut s, rank, bytes, paid)
         let done: bool = s.open == 0
         let wake_c: bool = !done && (s.in_line.len() > 0 || s.put_off.len() > 0 || (!s.warm && (s.ready.len() > 0 || s.open > std.u64.saturating_sub(s.begun, s.past))))
-        let wake_any: bool = !done && !wake_c && s.warm && s.ready.len() > 0
+        let wake_any: bool = !done && !wake_c && s.warm && (s.ready.len() > 0 || s.ranges.len() > 0)
         (done, wake_c, wake_any)
     })
     pool.progress.finish(read)
@@ -2108,7 +2219,7 @@ priv fn cuts_of_few(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
     if !cuts_local(plan) || u.cut || u.split || u.rows < LEAST_OF_FEW * 2 { return 1 }
     // `u` is among those begun. The files that other workers are opening are taken to have as many as those that are open.
     let units: u64 = lock.with(|mut s: State| -> u64 {
-        let found: u64 = s.begun + s.ready.len()
+        let found: u64 = s.begun + s.ready.len() + s.ranges.len()
         let left: u64 = s.footers + plan.files.len() - s.next_file
         if left >= plan.files.len() { std.u64.MAX } else { found + found * left / (plan.files.len() - left) }
     })
@@ -2480,10 +2591,193 @@ priv fn known_footer(mut last: Vec<Layout>, plan: Plan, pool: objstore.Pool, i: 
     .None
 }
 
+/// Whether a local Parquet file can hand its row groups out in parallel ranges for every worker to plan and run.
+/// Requires all sources of the scan to be local so [[State.warm]] stays true throughout and helpers/callers always drain `s.ranges`.
+priv fn plans_in_ranges(plan: Plan, i: u64, row_groups: u64) -> bool {
+    plan.files.len() < plan.opt.workers
+        && plan.src.all(|s: Source| -> bool { s.local })
+        && plan.files[i].format == .Parquet
+        && plan.spec.order is .None
+        && !plan.spec.brief
+        && !plan.spec.emit_ordered
+        && !plan.spec.in_order
+        && plan.opt.takes(.Reads)
+        && row_groups > std.num.max(plan.opt.workers, 3)
+}
+
+/// Slices surviving row groups of a local Parquet file into guided ranges (up to 8 at the start, tapering to 1 at the tail)
+/// and wakes the other workers immediately so planning and decoding both run in parallel.
+priv fn queue_local_ranges(
+    lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64, size: u64, survivors: Vec<(u64, u64)>,
+) {
+    let ng: u64 = survivors.len()
+    let nw: u64 = std.num.max(plan.opt.workers, 1)
+    let chunks: Vec<LocalRange> = []
+    let k: u64 = 0
+    while k < ng {
+        let left: u64 = ng - k
+        let step: u64 = std.num.clamp(left / (nw * 4), 1, 8)
+        let end: u64 = std.num.min(k + step, ng)
+        let first_g: u64 = survivors[k].0
+        let last_g: u64 = survivors[end - 1].0
+        if last_g - first_g + 1 == end - k {
+            chunks.push(LocalRange { file: i, lo: first_g, hi: last_g + 1, first_row: survivors[k].1, size: size })
+        } else {
+            chunks.push(LocalRange { file: i, lo: 0, hi: 0, first_row: 0, size: size, groups: survivors[k..end].to_vec() })
+        }
+        k = end
+    }
+    let m: u64 = chunks.len()
+    pool.progress.plan(m, true)
+    let (done, wake_rest): (bool, bool) = lock.with(|mut s: State| -> (bool, bool) {
+        s.open += m
+        s.footers -= 1
+        s.open -= 1
+        make_room(mut s.ranges, m)
+        while chunks.try_pop() is .Some(r) { s.ranges.push(move r) }
+        (s.open == 0, m == 0 && s.put_off.len() > 0)
+    })
+    if done { pool.crew.wake_all() } else if m > 1 {
+        let extra: u64 = std.num.min(m - 1, std.u64.saturating_sub(plan.opt.workers, 1))
+        if extra > 0 { pool.crew.wake_some(extra) }
+    } else if wake_rest { pool.crew.wake_caller() }
+}
+
+/// Plans and runs one [[LocalRange]] of a local Parquet file.
+priv fn run_local_range<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, move r: LocalRange,
+) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let range: LocalRange = move r
+    let from: view Source = plan.src[range.file]
+    let f: view DataFile = plan.files[range.file]
+    if !load_scan_meta(mut net, net.scan, range.file) { fail .Store { error: .Local { path: from.at.clone() } } }
+    let meta_ref: std.sync.Shared<parquet.FileMetaData> = net.meta[0].share()
+    let prep_ref: std.sync.Shared<FilePrep> = net.meta_prep[0].share()
+    let do_blooms: bool = !(w.stats.blooms >= 16 && w.stats.bloom_pruned == 0)
+    let raw: Vec<u8> = std.mem.take(mut w.raw)
+    let planned: Result<Vec<Unit>, ScanError> = meta_ref.with(|meta: parquet.FileMetaData| -> Result<Vec<Unit>, ScanError> {
+        prep_ref.with(|prep: FilePrep| -> Result<Vec<Unit>, ScanError> {
+            try {
+                let beside: Vec<objstore.Range> = beside_range(meta, f, prep, plan.spec, plan.opt, range.lo, range.hi, range.first_row, do_blooms, range.groups)
+                if beside.len() == 0 {
+                    plan_units_prepared(range.file, f, range.size, meta, [], objstore.plan_reads([], 0, MOST_READ), plan.spec, plan.sets, plan.opt, mut w.stats, prep.layout.cols, prep.layout.nests, prep.small, prep.inside, prep.rivals, prep.has_blooms, prep.has_dicts, range.lo, range.hi, .Some(range.first_row), do_blooms, range.groups) catch { e => fail parquet_error(from.at, e) }
+                } else {
+                    let at: objstore.ReadPlan = objstore.plan_reads(beside, 4096, MOST_READ)
+                    if at.total <= ALWAYS_READ {
+                        open_file(mut net, from.at, plan, pool, range.file)?
+                        if !read_into(mut raw, net, from.at, pool, at) { fail .Store { error: .Local { path: from.at.clone() } } }
+                        plan_units_prepared(range.file, f, range.size, meta, raw[0..at.total], at, plan.spec, plan.sets, plan.opt, mut w.stats, prep.layout.cols, prep.layout.nests, prep.small, prep.inside, prep.rivals, prep.has_blooms, prep.has_dicts, range.lo, range.hi, .Some(range.first_row), do_blooms, range.groups) catch { e => fail parquet_error(from.at, e) }
+                    } else {
+                        map_file(mut net, from.at, pool)?
+                        let data: [u8] = net.map[0].view_of()
+                        plan_units_prepared(range.file, f, range.size, meta, data, objstore.ReadPlan.identity(data.len()), plan.spec, plan.sets, plan.opt, mut w.stats, prep.layout.cols, prep.layout.nests, prep.small, prep.inside, prep.rivals, prep.has_blooms, prep.has_dicts, range.lo, range.hi, .Some(range.first_row), do_blooms, range.groups) catch { e => fail parquet_error(from.at, e) }
+                    }
+                }
+            }
+        })
+    })
+    std.sync.Shared.release<FilePrep>(move prep_ref)
+    std.sync.Shared.release<parquet.FileMetaData>(move meta_ref)
+    w.raw = move raw
+    let units: Vec<Unit> = planned?
+    let part: std.NonZeroU64 = unit_bytes(plan.opt)?
+    let todo: Vec<Unit> = []
+    for given in move units {
+        let u: Unit = move given
+        let n: u64 = live_bytes(u, true) + live_bytes(u, false)
+        let parts: u64 = parts_of(n, part)
+        let cut: Vec<Unit> = if parts > 1 {
+            if f.frozen { recall_pages(mut u, f.url, pool) }
+            if has_pages(u) { split_within(move u, parts, std.u64.MAX) } else { [move u] }
+        } else { [move u] }
+        for p in move cut {
+            let q: Unit = move p
+            drop_proven(mut q, plan.spec, mut w.stats)
+            todo.push(move q)
+        }
+    }
+    let idx: u64 = 0
+    while idx < todo.len() {
+        if pool.stopped() { break }
+        let u: Unit = std.mem.replace<Unit>(mut todo[idx], empty_unit())
+        idx += 1
+        let left: Option<Unit> = run_local_body(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
+        if move left is .Some(rest) {
+            if idx < todo.len() {
+                let more: Vec<Unit> = split_rest(rest, rest.left_at, rest.pieces)
+                while idx < todo.len() {
+                    more.push(std.mem.replace<Unit>(mut todo[idx], empty_unit()))
+                    idx += 1
+                }
+                share_out(lock, pool, move more)
+            } else {
+                hand_on(lock, plan, pool, rest, 0, false)
+            }
+            return
+        }
+    }
+    close_unit(lock, pool, 0, 0, 0)
+}
+
+priv fn empty_unit() -> Unit {
+    Unit {
+        file: 0, first: 0, start: 0, group: 0, first_row: .None, rows: 0, live: [], columns: [], pass_ppm: 1,
+        keyed: [], seq: 0, fars: [], probes: [], hints: [], places: ANY_PLACE, page_best: [], best_text: [],
+        nests: [], id: 0, rivals: .None, seq_rank: 0,
+    }
+}
+
 priv fn plan_local<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
+    let f: view DataFile = plan.files[i]
+    if plan.files.len() < plan.opt.workers && plan.src.all(|s: Source| -> bool { s.local }) && f.format == .Parquet && f.frozen && f.size > 0 && f.encryption_key.len() == 0 && plan.spec.order is .None && !plan.spec.brief && !plan.spec.emit_ordered && !plan.spec.in_order && plan.opt.takes(.Reads) {
+        if pool.footer(f.url) is .Some(kept) {
+            let ready: Result<bool, ScanError> = kept.with(|meta: parquet.FileMetaData| -> Result<bool, ScanError> {
+                try {
+                    if !plans_in_ranges(plan, i, meta.row_groups.len()) {
+                        false
+                    } else {
+                        laid_out(mut w.layout, meta, f, plan.spec)
+                        if !meta.has_leaves(.Some(leaves_wanted(meta, w.layout[0], plan.spec))) {
+                            false
+                        } else {
+                            check_kinds(meta, f, w.layout[0], plan.spec)?
+                            let inside: Option<Inside> = look_inside(w.layout[0].cols, w.layout[0].nests, plan.spec)
+                            let (survivors, pruned) = surviving_groups(meta, f, w.layout[0], inside, plan.spec)
+                            if survivors.len() > std.num.max(plan.opt.workers, 3) {
+                                w.stats.groups += pruned
+                                w.stats.groups_pruned += pruned
+                                let prep: FilePrep = build_file_prep(meta, i, f, w.layout[0], plan.spec, plan.opt, move inside, mut w.stats)
+                                store_scan_meta(mut net, net.scan, i, kept, move prep)
+                                queue_local_ranges(lock, plan, pool, i, f.size, survivors)
+                                true
+                            } else {
+                                // Few or zero row groups survive: take the existing `plan_file` path without re-locking `pool.footer`
+                                // so `queue_units` and `cuts_of_few` can split the survivors across all workers.
+                                let beside: Vec<objstore.Range> = beside_footer(meta, f, w.layout[0], plan.spec, plan.opt)
+                                let at: objstore.ReadPlan = objstore.plan_reads(beside, 65_536, MOST_READ)
+                                if at.total <= ALWAYS_READ {
+                                    let raw: Vec<u8> = []
+                                    if at.total > 0 {
+                                        open_file(mut net, from.at, plan, pool, i)?
+                                        if !read_into(mut raw, net, from.at, pool, at) { fail .Store { error: .Local { path: from.at.clone() } } }
+                                    }
+                                    plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, f.size, meta, raw[0..at.total], at)?
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            std.sync.Shared.release<parquet.FileMetaData>(move kept)
+            if ready? { return }
+        }
+    }
     let beside: Vec<objstore.Range> = []
     if known_footer(mut w.layout, plan, pool, i, mut beside) is .Some(kept) {
         let ran: Result<(), ScanError> = kept.with(|meta: parquet.FileMetaData| -> Result<(), ScanError> {
@@ -2522,7 +2816,25 @@ priv fn plan_mapped<C, S: Sink<C>>(
     }
     let footer: std.sync.Shared<parquet.FileMetaData> = local_footer_for(data, plan.files[i], plan.spec, pool) catch { e => fail parquet_error(from.at, e) }
     let done: Result<(), ScanError> = footer.with(|meta: parquet.FileMetaData| -> Result<(), ScanError> {
-        try plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, data.len(), meta, data, objstore.ReadPlan.identity(data.len()))
+        try {
+            if plans_in_ranges(plan, i, meta.row_groups.len()) {
+                laid_out(mut w.layout, meta, plan.files[i], plan.spec)
+                check_kinds(meta, plan.files[i], w.layout[0], plan.spec)?
+                let inside: Option<Inside> = look_inside(w.layout[0].cols, w.layout[0].nests, plan.spec)
+                let (survivors, pruned) = surviving_groups(meta, plan.files[i], w.layout[0], inside, plan.spec)
+                if survivors.len() > std.num.max(plan.opt.workers, 3) {
+                    w.stats.groups += pruned
+                    w.stats.groups_pruned += pruned
+                    let prep: FilePrep = build_file_prep(meta, i, plan.files[i], w.layout[0], plan.spec, plan.opt, move inside, mut w.stats)
+                    store_scan_meta(mut net, net.scan, i, footer, move prep)
+                    queue_local_ranges(lock, plan, pool, i, data.len(), survivors)
+                } else {
+                    plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, data.len(), meta, data, objstore.ReadPlan.identity(data.len()))?
+                }
+            } else {
+                plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, data.len(), meta, data, objstore.ReadPlan.identity(data.len()))?
+            }
+        }
     })
     std.sync.Shared.release<parquet.FileMetaData>(move footer)
     if done is .Err(e) { fail e }
@@ -2542,13 +2854,35 @@ priv fn learn_pages(mut u: Unit, url: str, pool: objstore.Pool, bytes: [u8], at:
     note_pages(u, url, pool)
 }
 
+/// Runs the body of one local Parquet unit, returning `.Some(r)` if it stopped early with remaining rows at `r.left_at`.
+priv fn run_local_body<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, move u: Unit,
+) -> Option<Unit> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let r: Unit = move u
+    w.stats.early += 1
+    let paged: u64 = pool.paged(plan.files[r.file].url, plan.files[r.file].frozen)
+    if paged != 0 { recall_pages(mut r, plan.files[r.file].url, pool) }
+    let chunks: Vec<objstore.Range> = []
+    for c in 0..r.columns.len() { let _ = want_column(r, c, mut chunks) }
+    let at: objstore.ReadPlan = objstore.plan_reads(chunks, 65_536, MOST_READ)
+    let before: u64 = w.stats.cursors.bytes_used
+    let sure: bool = live_bytes(r, true) == 0 && !may_stop(plan, r) && paged == 0
+    let fits: bool = plan.opt.takes(.Reads) && at.total <= std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1))
+    let done: bool = plan.opt.takes(.Reads) && paged != 0 && has_pages(r) && run_lent(mut w, shared, mut net, path, plan, pool, lock, mut r, at, chunks, paged)?
+    if !done { done = fits && ((w.used > 0 || sure) && w.used >= w.offered / 4 * 3 || at.total <= ALWAYS_READ) && run_read(mut w, shared, mut net, path, plan, pool, lock, mut r, at)? }
+    if !done { run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)? }
+    if r.left_at > 0 { return .Some(move r) }
+    w.offered = w.offered / 2 + at.total
+    w.used = w.used / 2 + (w.stats.cursors.bytes_used - before)
+    .None
+}
+
 /// Runs a unit of a local file. Reading its chunks into a buffer that the worker reuses is cheaper than mapping them, as a
 /// mapping costs page faults and, once it is gone, an interrupt on every other core. But it reads pages that a filter, a
 /// limit or the page cache would have spared, so a worker's first unit is mapped if any of that may be, and so are all that follow units of which
 /// less than three quarters were used. Up to [[ALWAYS_READ]] bytes are read in any case.
 priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, move u: Unit) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Unit = move u
-    w.stats.early += 1
     if r.avro is .None && r.orc.len() == 0 {
         let parts: u64 = cuts_of_few(lock, plan, r)
         if parts > 1 {
@@ -2573,27 +2907,16 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
                 if f.frozen { note_pages(r, f.url, pool) }
             }
             if parts > 1 {
-                w.stats.early -= 1
                 return share_out(lock, pool, split_unit(move r, parts, false))
             }
         }
-        let paged: u64 = pool.paged(plan.files[r.file].url, plan.files[r.file].frozen)
-        if paged != 0 { recall_pages(mut r, plan.files[r.file].url, pool) }
-        let chunks: Vec<objstore.Range> = []
-        for c in 0..r.columns.len() { let _ = want_column(r, c, mut chunks) }
-        let at: objstore.ReadPlan = objstore.plan_reads(chunks, 65_536, MOST_READ)
-        let before: u64 = w.stats.cursors.bytes_used
-        // Without a filter all is used, and only the page cache may have some of it.
-        let sure: bool = live_bytes(r, true) == 0 && !may_stop(plan, r) && paged == 0
-        let fits: bool = plan.opt.takes(.Reads) && at.total <= std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1))
-        let done: bool = plan.opt.takes(.Reads) && paged != 0 && has_pages(r) && run_lent(mut w, shared, mut net, path, plan, pool, lock, mut r, at, chunks, paged)?
-        if !done { done = fits && ((w.used > 0 || sure) && w.used >= w.offered / 4 * 3 || at.total <= ALWAYS_READ) && run_read(mut w, shared, mut net, path, plan, pool, lock, mut r, at)? }
-        if !done { run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)? }
-        if r.left_at > 0 { return hand_on(lock, plan, pool, r, 0, false) }
-        w.offered = w.offered / 2 + at.total
-        w.used = w.used / 2 + (w.stats.cursors.bytes_used - before)
-        return close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0)
+        let rank: u64 = r.seq_rank
+        if run_local_body(mut w, shared, mut net, path, plan, pool, lock, move r)? is .Some(rest) {
+            return hand_on(lock, plan, pool, rest, 0, false)
+        }
+        return close_unit(lock, pool, closing(mut w, rank), 0, 0)
     }
+    w.stats.early += 1
     run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)?
     close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0)
 }

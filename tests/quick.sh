@@ -42,6 +42,8 @@ mcp/check.py
 mcp/oauth.py
 server/auth.py
 server/flight.py
+server/access.py
+server/hidden_tables.py
 mcp/hostile.py 1 12 6
 ducklake/compare.py --rounds 6
 ducklake/codecs.py
@@ -63,6 +65,7 @@ security/files.py
 plain-parquet/large_pages.py
 plain-parquet/null_columns.py 1 40
 plain-parquet/not_equal_pruning.py
+plain-parquet/mixed_sources.py 1 12
 plain-parquet/open_files.py 1 2
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100

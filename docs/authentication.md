@@ -10,7 +10,7 @@ By default `iceblood serve` knows no users: whoever has `ICEBLOOD_TOKEN` may do 
 | [Browser](#signing-in-with-a-browser) | People at a terminal | `iceblood login` |
 | `ICEBLOOD_TOKEN` | The administrator: every scope | `Authorization: Bearer <token>` |
 
-There are no permissions per table. Whoever has `query:execute` reads everything that the server's catalog credentials can.
+Without an `access` section, whoever has `query:execute` reads everything that the server's catalog credentials can. Add `access` to restrict tables and views by caller.
 
 ## Quick start
 
@@ -103,11 +103,11 @@ The key of each entry is the API key itself, with at least 16 characters and no 
 key=ib_$(openssl rand -hex 24); echo $key; printf %s $key | sha256sum
 ```
 
-An entry takes `subject`, `scopes`, `tenant_id` and `groups`.
+An entry takes `subject`, `scopes`, `tenant_id`, `groups` and `admin`.
 
 ## Users and passwords
 
-`iceblood auth hash-password` reads a password from standard input and prints what the file needs. It can't be turned back into the password. An entry takes `scopes`, `tenant_id`, `email` and `groups` too.
+`iceblood auth hash-password` reads a password from standard input and prints what the file needs. It can't be turned back into the password. An entry takes `scopes`, `tenant_id`, `email`, `groups` and `admin` too.
 
 After 5 wrong passwords for a user from one address, further tries wait: a second at first, 15 minutes at most (30 seconds from private addresses). They get status 429.
 
@@ -165,6 +165,35 @@ The server needs `capability`, the provider in `oidc`, and a client registered t
 ```
 
 `client_secret` and `scopes` (`openid`, `profile`, `email`) are optional.
+
+## Table access
+
+An optional `access` list in `--auth-config` restricts which tables and views each caller may read or change. Without `access`, nothing changes. When `access` is present (including `[]`), access defaults to deny; rules only allow.
+
+```json
+"access": [
+  {"group": "analysts", "tables": ["iceberg.sales.*"], "rights": ["select"]},
+  {"provider": "oidc:corp", "group": "role:etl", "tables": ["iceberg.sales.events"], "rights": ["select", "insert", "change"]},
+  {"subject": "schema-owner", "tables": ["iceberg.staging.*"], "rights": ["select", "insert", "change", "own"]}
+]
+```
+
+Each rule matches callers with the same fields as `rules` (`provider`, `subject`, `tenant`, `group`, where OIDC roles are `role:NAME`), a list of `tables` patterns, and a list of `rights`:
+
+| Right | Allows |
+|---|---|
+| `select` | Reading rows, views, time travel (`AT`), `table_changes`, metadata tables, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN`, `SHOW INDEXES` |
+| `insert` | `INSERT INTO` |
+| `change` | `UPDATE`, `DELETE`, `MERGE` (`UPDATE`/`DELETE` clauses), `TRUNCATE`, `INSERT OVERWRITE` |
+| `own` | `CREATE`, `ALTER`, `DROP`, `RENAME`, `COMMENT`, indexes, triggers, branch/tag/sort-order DDL, stored sequences |
+
+`change` operations and `MERGE` also require `select` on the target table. `MERGE` requires `insert` and `change` for the clauses it uses, plus `select` on its source. `INSERT ... SELECT` and `CREATE TABLE AS` require `select` on every table they read. `nextval` requires `insert` or `change` on the sequence and `setval` requires `change`, with patterns matching sequences as they do tables. Views run with invoker rights: reading a view requires `select` on the view and on every table it reads. `CREATE SCHEMA` and `DROP SCHEMA` require `own` via a wildcard covering that schema (`catalog.schema.*`).
+
+Table patterns match fully resolved `catalog.namespace.table` names ASCII case-insensitively after filling in the current catalog, schema, and `search_path`. `*` matches a single name part, or the rest of the name when it is the final part (`iceberg.sales.*` covers nested schemas under `sales`; `*` covers all tables). Unknown keys, partial wildcards, short patterns without `*`, deny rules, row filters and column masks are rejected at startup.
+
+`ICEBLOOD_TOKEN` and callers with `"admin": true` (on a user, API key, or matched `rules` entry) bypass `access`. When `access` is configured, files, URLs, `read_parquet`/`read_csv`/`read_json`/`glob`, `COPY` to or from a path, `EXPORT`/`IMPORT`/`COPY FROM DATABASE`, `ATTACH`/`DETACH`, `CREATE SECRET`/`DROP SECRET`, `duckdb_secrets()`, `SET`/`RESET`/`PRAGMA` options reaching storage, extensions, logging or profiling, `CALL`, log tables (`duckdb_logs*`), and HTTP profiling (`Iceblood-Profile`, `/v1/query/<id>/profile`) are admin-only.
+
+Listings (`SHOW TABLES`, `SHOW ALL TABLES`, `information_schema`, `duckdb_tables()` and siblings, `pg_catalog`, `GET /v1/tables`, MCP `list_tables`, Arrow Flight `ListFlights` and `CommandGetTables`) omit tables on which the caller holds no right. Statements naming a table on which the caller holds no right return the same error (HTTP 404, SQLSTATE `42P01`, `there is no table <name>`) as a nonexistent table.
 
 ## Who is asking
 

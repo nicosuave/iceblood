@@ -328,7 +328,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `plainly` | Filters said more plainly, so that they compare columns with constants |
 | `range-joins` | Inequality join predicates, also on differences such as `abs(a.x - b.x) < 5` and `date_diff('day', a.t, b.t) <= 7`, probe a build side sorted per key instead of filtering all pairs |
 | `ranks` | Rows whose rank can't be low enough are dropped before a window sorts them, or a list of the first few is made |
-| `reads` | Chunks of local files that are used nearly whole are read into a buffer, of pages that the cache has only the headers, and page indexes and Bloom filters of files whose footer is in memory. Without it all of them are mapped |
+| `reads` | Chunks of local files that are used nearly whole are read into a buffer, of pages that the cache has only the headers, and page indexes and Bloom filters of files whose footer is in memory; unordered local Parquet scans with fewer files than workers also plan and decode guided row-group ranges in parallel from the shared footer. Without it all of them are mapped |
 | `screen` | Filters that aren't ranges or sets are asked before other columns are fetched or decoded |
 | `semi` | Joins that only check for a match become semi joins |
 | `sets-apart` | Grouping sets with few keys in common are groupings of their own, if nearly every row has other keys in all of them together |

@@ -1,0 +1,153 @@
+/// Unit tests for table-level access rules, config validation, admin flags, and wire round-trips.
+namespace auth
+
+priv fn alice_ctx() -> SecurityContext {
+    SecurityContext {
+        principal: Principal {
+            id: "api-key~alice",
+            subject: "alice",
+            provider_id: "api-key",
+            kind: .Service,
+            tenant_id: "acme",
+            groups: ["analysts", "role:reader"],
+            auth_method: .ApiKey,
+        },
+        grant: ExecutionGrant { scopes: [SCOPE_EXECUTE.clone(), SCOPE_MUTATE.clone(), SCOPE_TRANSACTION.clone()] },
+        binding_id: derive_binding_id("api-key", "alice"),
+    }
+}
+
+priv fn admin_ctx() -> SecurityContext {
+    SecurityContext {
+        principal: Principal {
+            id: "api-key~boss",
+            subject: "boss",
+            provider_id: "api-key",
+            kind: .Service,
+            auth_method: .ApiKey,
+        },
+        grant: ExecutionGrant { scopes: [SCOPE_EXECUTE.clone(), SCOPE_MUTATE.clone(), SCOPE_TRANSACTION.clone()], admin: true },
+        binding_id: derive_binding_id("api-key", "boss"),
+    }
+}
+
+test "table pattern matching covers full names, single-part *, trailing *, and ASCII case folding" {
+    assert pattern_matches("iceberg.main.orders", ["iceberg", "main", "orders"])
+    assert pattern_matches("ICEBERG.Main.ORDERS", ["iceberg", "main", "orders"])
+    assert !pattern_matches("iceberg.main.orders", ["iceberg", "main", "users"])
+    assert !pattern_matches("iceberg.main.orders", ["iceberg", "main", "orders", "extra"])
+    // Single-part * in middle
+    assert pattern_matches("iceberg.*.orders", ["iceberg", "sales", "orders"])
+    assert !pattern_matches("iceberg.*.orders", ["iceberg", "a", "b", "orders"])
+    assert pattern_matches("*.main.orders", ["warehouse", "main", "orders"])
+    // Trailing * matches one part or the rest
+    assert pattern_matches("iceberg.sales.*", ["iceberg", "sales", "orders"])
+    assert pattern_matches("iceberg.sales.*", ["iceberg", "sales", "eu", "orders"])
+    assert !pattern_matches("iceberg.sales.*", ["iceberg", "sales"])
+    assert pattern_matches("iceberg.*", ["iceberg", "main", "orders"])
+    assert pattern_matches("*", ["iceberg", "main", "orders"])
+    assert !pattern_matches("", ["iceberg", "main", "orders"])
+}
+
+test "AccessPolicy default-allow when disabled, default-deny when enabled, and admin bypass" {
+    let alice: SecurityContext = alice_ctx()
+    let boss: SecurityContext = admin_ctx()
+    let tok: SecurityContext = static_token_context()
+    let anon: SecurityContext = anonymous_context()
+
+    // Disabled policy allows everything.
+    let off = AccessPolicy {}
+    assert off.allows(alice, ["iceberg", "main", "secret"], .Select)
+    assert off.allows(alice, ["iceberg", "main", "secret"], .Own)
+
+    // Enabled empty policy denies non-admins and anonymous, allows admins and ICEBLOOD_TOKEN.
+    let empty = AccessPolicy { enabled: true, rules: [] }
+    assert !empty.allows(alice, ["iceberg", "main", "t"], .Select)
+    assert !empty.has_any_right(alice, ["iceberg", "main", "t"])
+    assert !empty.allows(anon, ["iceberg", "main", "t"], .Select)
+    assert empty.allows(boss, ["iceberg", "main", "t"], .Own)
+    assert empty.allows(tok, ["iceberg", "main", "t"], .Own)
+
+    // Rule matching with provider, tenant, group, role:X.
+    let pol = AccessPolicy {
+        enabled: true,
+        rules: [
+            AccessRule { provider: "api-key", tenant: "acme", group: "role:reader", tables: ["iceberg.sales.*"], rights: [.Select] },
+            AccessRule { subject: "alice", tables: ["iceberg.work.scratch"], rights: [.Select, .Insert, .Change, .Own] },
+        ],
+    }
+    assert pol.allows(alice, ["iceberg", "sales", "orders"], .Select)
+    assert !pol.allows(alice, ["iceberg", "sales", "orders"], .Insert)
+    assert pol.has_any_right(alice, ["iceberg", "sales", "orders"])
+    assert !pol.has_any_right(alice, ["iceberg", "hr", "payroll"])
+    assert pol.allows(alice, ["iceberg", "work", "scratch"], .Own)
+    // Schema ownership requires wildcard covering tables in schema.
+    assert !pol.allows_schema(alice, ["iceberg", "work"], .Own)
+    assert pol.allows_schema(alice, ["iceberg", "sales"], .Select)
+    assert pol.allows_schema(boss, ["iceberg", "work"], .Own)
+}
+
+test "config parses access rules, admin flags, and rejects unsupported keys and bad patterns" {
+    let ok_json: str = "{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\",\"groups\":[\"team\"],\"scopes\":[\"query:execute\"]},\"key_boss_12345678901\":{\"subject\":\"boss\",\"admin\":true}},\"access\":[{\"subject\":\"alice\",\"tables\":[\"iceberg.main.t1\",\"iceberg.pub.*\"],\"rights\":[\"select\",\"insert\"]}]}"
+    let cfg: Config = parse_config(ok_json)?
+    assert cfg.access.enabled
+    assert cfg.access.rules.len() == 1
+    let boss: SecurityContext = authenticate_bearer(cfg, "key_boss_12345678901", [], 1000)?
+    assert boss.is_admin() && boss.can_read() && boss.can_write() && boss.can_transact()
+    let alice: SecurityContext = authenticate_bearer(cfg, "key_alice_1234567890", [], 1000)?
+    assert !alice.is_admin()
+    assert cfg.access.allows(alice, ["iceberg", "main", "t1"], .Select)
+    assert cfg.access.allows(alice, ["iceberg", "main", "t1"], .Insert)
+    assert !cfg.access.allows(alice, ["iceberg", "main", "t1"], .Change)
+
+    // Empty access array enables default-deny.
+    let empty_cfg: Config = parse_config("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\",\"scopes\":[\"query:execute\"]}},\"access\":[]}")?
+    assert empty_cfg.access.enabled && empty_cfg.access.rules.len() == 0
+
+    // Without access key, disabled.
+    let no_access: Config = parse_config("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\",\"scopes\":[\"query:execute\"]}}}")?
+    assert !no_access.access.enabled
+
+    // Reject masks, row filters, deny, unknown keys, partial wildcards, short patterns, unknown rights.
+    let bad_configs: Vec<(str, str)> = [
+        ("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\"}},\"access\":[{\"subject\":\"alice\",\"tables\":[\"iceberg.main.t\"],\"rights\":[\"select\"],\"masks\":{\"ssn\":\"hash\"}}]}", "column masks"),
+        ("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\"}},\"access\":[{\"subject\":\"alice\",\"tables\":[\"iceberg.main.t\"],\"rights\":[\"select\"],\"row_filter\":\"tenant = 1\"}]}", "row filters"),
+        ("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\"}},\"access\":[{\"subject\":\"alice\",\"tables\":[\"iceberg.main.t\"],\"rights\":[\"select\"],\"deny\":true}]}", "deny"),
+        ("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\"}},\"access\":[{\"subject\":\"alice\",\"tables\":[\"iceberg.main.t\"],\"rights\":[\"select\"],\"effect\":\"deny\"}]}", "deny"),
+        ("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\"}},\"access\":[{\"subject\":\"alice\",\"tables\":[\"iceberg.main.t\"],\"rights\":[\"select\"],\"extra_key\":1}]}", "expected"),
+        ("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\"}},\"access\":[{\"subject\":\"alice\",\"tables\":[\"iceberg.main.foo*\"],\"rights\":[\"select\"]}]}", "partial wildcard"),
+        ("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\"}},\"access\":[{\"subject\":\"alice\",\"tables\":[\"main.t\"],\"rights\":[\"select\"]}]}", "full name"),
+        ("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\"}},\"access\":[{\"subject\":\"alice\",\"tables\":[\"iceberg.main.t\"],\"rights\":[\"delete\"]}]}", "unknown right"),
+        ("{\"api_keys\":{\"key_alice_1234567890\":{\"subject\":\"alice\"}},\"access\":[{\"provider\":\"oidc:missing\",\"tables\":[\"iceberg.main.t\"],\"rights\":[\"select\"]}]}", "oidc:missing"),
+    ]
+    for (raw, want) in bad_configs {
+        let got: Result<Config, ConfigError> = try parse_config(raw)
+        match got {
+            .Ok(_) => assert false,
+            .Err(ConfigError { what }) => assert what.contains(want),
+        }
+    }
+}
+
+test "admin flag survives header and capability round-trip and policy wire round-trip" {
+    let boss: SecurityContext = admin_ctx()
+    let hdr: str = boss.encode_header()
+    let dec: SecurityContext = decode_header(hdr) ?? { assert false; return }
+    assert dec.is_admin()
+
+    let (cap_d, cap_k) = test_key(13)?
+    let cap_cfg = CapabilityConfig { issuer: "https://cap.example", audience: "ib", kid: "k13", signing_d: .Some(cap_d), verify_keys: [cap_k], ttl_seconds: 60 }
+    let minted: MintedCapability = mint_capability(cap_cfg, boss, "j1", 1000)?
+    let verified: SecurityContext = verify_capability(cap_cfg, minted.access_token, 1010)?
+    assert verified.is_admin()
+
+    let pol = AccessPolicy {
+        enabled: true,
+        rules: [
+            AccessRule { provider: "local", subject: "alice", tenant: "t1", group: "g1", tables: ["iceberg.main.a", "iceberg.s.*"], rights: [.Select, .Insert, .Change, .Own] },
+        ],
+    }
+    let wire: str = pol.encode_wire()
+    let round: AccessPolicy = decode_access_wire(wire) ?? { assert false; return }
+    assert round == pol
+}

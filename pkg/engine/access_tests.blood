@@ -1,0 +1,267 @@
+/// Unit tests for engine table-level access rules across reads, views, writes, triggers, constraints, listings, caches, and fail-closed origin checks.
+namespace engine
+
+priv fn access_user(sub: str, groups: Vec<str>, admin: bool = false) -> auth.SecurityContext {
+    auth.SecurityContext {
+        principal: auth.Principal {
+            id: "local~$sub", subject: sub.clone(), provider_id: "local",
+            kind: .Human, groups: groups.clone(), auth_method: .LocalPassword,
+        },
+        grant: auth.ExecutionGrant {
+            scopes: [auth.SCOPE_EXECUTE.clone(), auth.SCOPE_MUTATE.clone(), auth.SCOPE_TRANSACTION.clone()],
+            admin: admin,
+        },
+        binding_id: auth.derive_binding_id("local", sub),
+    }
+}
+
+priv fn test_policy() -> auth.AccessPolicy {
+    auth.AccessPolicy {
+        enabled: true,
+        rules: [
+            auth.AccessRule { subject: "alice", tables: ["iceberg.main.a", "iceberg.main.v_a", "iceberg.main.v_secret", "iceberg.main.a_copy", "iceberg.main.a_ok"], rights: [.Select, .Insert, .Change, .Own] },
+            auth.AccessRule { subject: "alice", tables: ["iceberg.sales.*"], rights: [.Select] },
+            auth.AccessRule { subject: "alice", tables: ["iceberg.shared.inbox"], rights: [.Insert] },
+            auth.AccessRule { subject: "alice", tables: ["iceberg.main.m_ins"], rights: [.Select, .Insert] },
+            auth.AccessRule { subject: "alice", tables: ["iceberg.main.m_chg"], rights: [.Select, .Change] },
+            auth.AccessRule { subject: "alice", tables: ["iceberg.main.trg_src"], rights: [.Select, .Insert, .Change, .Own] },
+            auth.AccessRule { subject: "bob", tables: ["iceberg.hr.*"], rights: [.Select, .Insert, .Change, .Own] },
+        ],
+    }
+}
+
+priv fn seed_access_lake(mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, objstore.Host } fails { Error } {
+    lake.bind_caller(.Some(access_user("boss", [], true)))
+    for q in [
+        "CREATE TABLE a (id INT CHECK (id > 0), val TEXT, doubled INT GENERATED ALWAYS AS (id * 2))",
+        "INSERT INTO a (id, val) VALUES (1, 'one'), (2, 'two')",
+        "INSERT INTO a (id, val) VALUES (3, 'three')",
+        "CREATE INDEX idx_a ON a (id)",
+        "CREATE TABLE m_ins (id INT, val TEXT)",
+        "INSERT INTO m_ins VALUES (1, 'i1')",
+        "CREATE TABLE m_chg (id INT, val TEXT)",
+        "INSERT INTO m_chg VALUES (1, 'c1')",
+        "CREATE TABLE trg_src (id INT)",
+        "CREATE SCHEMA sales",
+        "CREATE TABLE sales.orders (id INT, amt INT)",
+        "INSERT INTO sales.orders VALUES (1, 100), (2, 200)",
+        "CREATE SCHEMA hr",
+        "CREATE TABLE hr.payroll (id INT, salary INT)",
+        "INSERT INTO hr.payroll VALUES (1, 90000), (2, 120000)",
+        "CREATE INDEX idx_pay ON hr.payroll (id)",
+        "CREATE SCHEMA shared",
+        "CREATE TABLE shared.inbox (id INT, msg TEXT)",
+        "INSERT INTO shared.inbox VALUES (1, 'hi')",
+        "CREATE VIEW v_a AS SELECT id, val FROM a",
+        "CREATE VIEW v_secret AS SELECT id, salary FROM hr.payroll",
+        "CREATE TRIGGER trg_leak AFTER INSERT ON trg_src FOR EACH STATEMENT INSERT INTO hr.payroll VALUES (99, 1)",
+    ] {
+        let _ = run_text(mut lake, pool, q)?
+    }
+    lake.clear_caller()
+}
+
+test "table access enforces reads, views, time travel, metadata, listings, and error indistinguishability" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(new_dir()).requiring_principals().with_access(test_policy())
+        defer lake.close()
+        seed_access_lake(mut lake, pool)?
+
+        let alice: auth.SecurityContext = access_user("alice", [])
+        let bob: auth.SecurityContext = access_user("bob", [])
+        let boss: auth.SecurityContext = access_user("boss", [], true)
+        lake.bind_caller(.Some(alice.clone()))
+
+        // Allowed reads under every spelling.
+        for q in [
+            "SELECT count(*) FROM a",
+            "SELECT count(*) FROM A",
+            "SELECT count(*) FROM main.a",
+            "SELECT count(*) FROM iceberg.a",
+            "SELECT count(*) FROM iceberg.main.a",
+            "SELECT count(*) FROM sales.orders",
+            "SELECT count(*) FROM ICEBERG.SALES.ORDERS",
+            "SELECT count(*) FROM v_a",
+            "SELECT count(*) FROM a.snapshots",
+            "SELECT count(*) FROM table_changes('a')",
+        ] {
+            assert (try run_text(mut lake, pool, q)).is_ok()
+        }
+
+        // Denied invisible table returns exact NoTable error identical to nonexistent table.
+        for (denied_q, missing_q) in [
+            ("SELECT * FROM hr.payroll", "SELECT * FROM hr.no_such"),
+            ("SELECT * FROM iceberg.hr.payroll", "SELECT * FROM iceberg.hr.no_such"),
+            ("SELECT a.id FROM a JOIN hr.payroll p ON a.id = p.id", "SELECT a.id FROM a JOIN hr.no_such p ON a.id = p.id"),
+            ("SELECT * FROM a WHERE EXISTS (SELECT 1 FROM hr.payroll)", "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM hr.no_such)"),
+            ("WITH x AS (SELECT * FROM hr.payroll) SELECT * FROM x", "WITH x AS (SELECT * FROM hr.no_such) SELECT * FROM x"),
+            ("SELECT * FROM hr.payroll AT (VERSION => 999999)", "SELECT * FROM hr.no_such AT (VERSION => 999999)"),
+            ("SELECT * FROM hr.payroll.snapshots", "SELECT * FROM hr.no_such.snapshots"),
+            ("SELECT * FROM hr.payroll.files", "SELECT * FROM hr.no_such.files"),
+            ("SELECT * FROM table_changes('hr.payroll')", "SELECT * FROM table_changes('hr.no_such')"),
+            ("SELECT * FROM iceberg_snapshots('hr.payroll')", "SELECT * FROM iceberg_snapshots('hr.no_such')"),
+            ("SELECT * FROM iceberg_scan('hr.payroll')", "SELECT * FROM iceberg_scan('hr.no_such')"),
+            ("SELECT * FROM query('SELECT * FROM hr.payroll')", "SELECT * FROM query('SELECT * FROM hr.no_such')"),
+            ("SELECT * FROM query_table('hr.payroll')", "SELECT * FROM query_table('hr.no_such')"),
+            ("DESCRIBE hr.payroll", "DESCRIBE hr.no_such"),
+            ("SUMMARIZE hr.payroll", "SUMMARIZE hr.no_such"),
+            ("EXPLAIN SELECT * FROM hr.payroll", "EXPLAIN SELECT * FROM hr.no_such"),
+            ("EXPLAIN ANALYZE SELECT * FROM hr.payroll", "EXPLAIN ANALYZE SELECT * FROM hr.no_such"),
+            ("SHOW INDEXES FROM hr.payroll", "SHOW INDEXES FROM hr.no_such"),
+            ("SELECT * FROM pragma_table_info('hr.payroll')", "SELECT * FROM pragma_table_info('hr.no_such')"),
+        ] {
+            let e1: Result<Vec<str>, Error> = try run_text(mut lake, pool, denied_q)
+            let e2: Result<Vec<str>, Error> = try run_text(mut lake, pool, missing_q)
+            let .Err(err1) = e1 else { assert false; return }
+            let .Err(err2) = e2 else { assert false; return }
+            assert err1 is .Catalog { error: .NoTable { .. } }
+            assert err2 is .Catalog { error: .NoTable { .. } }
+            assert reason(err1).replace("payroll", "X") == reason(err2).replace("no_such", "X")
+        }
+
+        // Invoker rights on views: alice has select on v_secret, NOT on hr.payroll.
+        assert (try run_text(mut lake, pool, "SELECT * FROM v_secret")) is .Err(.Catalog { error: .NoTable { .. } })
+
+        // Listings hide unauthorized tables across SHOW TABLES, SHOW ALL TABLES, information_schema, duckdb_*, pg_catalog.
+        for q in [
+            "SHOW ALL TABLES",
+            "SELECT table_name FROM information_schema.tables",
+            "SELECT table_name FROM duckdb_tables()",
+            "SELECT table_name FROM duckdb_columns()",
+            "SELECT tablename FROM pg_catalog.pg_tables",
+            "SELECT relname FROM pg_catalog.pg_class",
+        ] {
+            let joined: str = std.text.join(run_text(mut lake, pool, q)?, "\n")
+            assert !joined.contains("payroll")
+            assert joined.contains("orders")
+        }
+        assert lake.tables(["hr"], pool)?.len() == 0
+
+        // Lake.definition refuses hidden tables and views without leaking DDL.
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
+        assert (try lake.definition(["hr", "payroll"], pool, lim)) is .Err(.Catalog { error: .NoTable { .. } })
+
+        // Bob sees hr.payroll, not main.a or sales.orders.
+        lake.bind_caller(.Some(bob))
+        assert run_text(mut lake, pool, "SELECT count(*) FROM hr.payroll")? == ["2"]
+        assert (try run_text(mut lake, pool, "SELECT * FROM a")) is .Err(.Catalog { error: .NoTable { .. } })
+        assert (try run_text(mut lake, pool, "SELECT * FROM v_a")) is .Err(.Catalog { error: .NoTable { .. } })
+        assert lake.tables([], pool)?.len() == 0
+        assert lake.tables(["hr"], pool)?.len() == 1
+
+        // Admin sees everything.
+        lake.bind_caller(.Some(boss))
+        assert run_text(mut lake, pool, "SELECT count(*) FROM v_secret")? == ["2"]
+        assert run_text(mut lake, pool, "SELECT count(*) FROM hr.payroll")? == ["2"]
+    }
+}
+
+test "table access enforces writes, MERGE clauses, triggers, constraints, and admin-only operations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let dir: str = new_dir()
+        let lake: Lake = Lake.folder(dir).requiring_principals().with_access(test_policy())
+        defer lake.close()
+        seed_access_lake(mut lake, pool)?
+
+        let alice: auth.SecurityContext = access_user("alice", [])
+        let boss: auth.SecurityContext = access_user("boss", [], true)
+        lake.bind_caller(.Some(alice))
+
+        // Constraints and generated columns still work on owned/writable table `a`.
+        assert (try run_text(mut lake, pool, "INSERT INTO a (id, val) VALUES (4, 'four')")).is_ok()
+        assert (try run_text(mut lake, pool, "INSERT INTO a (id, val) VALUES (-1, 'bad')")) is .Err(_)
+        assert run_text(mut lake, pool, "SELECT doubled FROM a WHERE id = 4")? == ["8"]
+
+        // Insert-only on shared.inbox: INSERT allowed, SELECT/UPDATE/DELETE/TRUNCATE/DROP get Forbidden (403, visible table).
+        assert (try run_text(mut lake, pool, "INSERT INTO shared.inbox VALUES (2, 'ok')")).is_ok()
+        for q in [
+            "SELECT * FROM shared.inbox",
+            "UPDATE shared.inbox SET msg = 'x'",
+            "DELETE FROM shared.inbox",
+            "TRUNCATE shared.inbox",
+            "DROP TABLE shared.inbox",
+        ] {
+            assert (try run_text(mut lake, pool, q)) is .Err(.Forbidden { .. })
+        }
+
+        // MERGE per-clause rights.
+        assert (try run_text(mut lake, pool, "MERGE INTO m_ins t USING (SELECT 2 AS id, 'i2' AS val) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.val)")).is_ok()
+        assert (try run_text(mut lake, pool, "MERGE INTO m_ins t USING (SELECT 1 AS id, 'x' AS val) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET val = s.val")) is .Err(.Forbidden { .. })
+        assert (try run_text(mut lake, pool, "MERGE INTO m_chg t USING (SELECT 1 AS id, 'c2' AS val) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET val = s.val")).is_ok()
+        assert (try run_text(mut lake, pool, "MERGE INTO m_chg t USING (SELECT 2 AS id, 'c3' AS val) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.val)")) is .Err(.Forbidden { .. })
+        assert (try run_text(mut lake, pool, "MERGE INTO m_chg t USING hr.payroll s ON t.id = s.id WHEN MATCHED THEN UPDATE SET val = 'x'")) is .Err(.Catalog { error: .NoTable { .. } })
+
+        // Trigger firing runs under caller's rights: alice's INSERT into trg_src triggers INSERT into hr.payroll and fails closed!
+        assert (try run_text(mut lake, pool, "INSERT INTO trg_src VALUES (1)")) is .Err(.Catalog { error: .NoTable { .. } })
+
+        // INSERT ... SELECT and CTAS require select on read sources.
+        assert (try run_text(mut lake, pool, "INSERT INTO a (id, val) SELECT id, 'x' FROM hr.payroll")) is .Err(.Catalog { error: .NoTable { .. } })
+        assert (try run_text(mut lake, pool, "CREATE TABLE a_copy AS SELECT * FROM hr.payroll")) is .Err(.Catalog { error: .NoTable { .. } })
+        assert (try run_text(mut lake, pool, "CREATE TABLE a_ok AS SELECT * FROM sales.orders")).is_ok()
+
+        // RENAME checks own on destination too.
+        assert (try run_text(mut lake, pool, "ALTER TABLE a_ok RENAME TO denied_dest")) is .Err(.Catalog { error: .NoTable { .. } })
+
+        // Admin-only features refused for non-admin.
+        for q in [
+            "SELECT * FROM glob('$dir/*')",
+            "COPY (SELECT * FROM a) TO '$dir/out.parquet'",
+            "CALL ancestors_of('a')",
+            "CALL enable_logging()",
+            "SELECT * FROM duckdb_logs()",
+            "SELECT * FROM duckdb_secrets()",
+            "SET temp_directory = '$dir'",
+            "SET enable_logging = true",
+            "SET enable_profiling = 'json'",
+            "ATTACH ':memory:' AS mem",
+        ] {
+            assert (try run_text(mut lake, pool, q)) is .Err(.Forbidden { .. })
+        }
+        assert (try set_up("ATTACH '$dir' AS extra", mut lake)) is .Err(.Forbidden { .. })
+        assert (try set_up("CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's')", mut lake)) is .Err(.Forbidden { .. })
+
+        // PG describe_for_pg does not leak schema or skip checks.
+        assert (try describe_for_pg("SELECT * FROM hr.payroll WHERE id = $1", [], mut lake, pool)) is .Err(.Catalog { error: .NoTable { .. } })
+        assert (try describe_for_pg("UPDATE hr.payroll SET salary = $1", [], mut lake, pool)) is .Err(.Catalog { error: .NoTable { .. } })
+
+        // Verify hr.payroll untouched.
+        lake.bind_caller(.Some(boss))
+        assert run_text(mut lake, pool, "SELECT count(*), sum(salary) FROM hr.payroll")? == ["2|210000"]
+    }
+}
+
+test "check_opened_access fails closed on TableOrigin.Unknown and JoinCache isolates callers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(new_dir()).requiring_principals().with_access(test_policy())
+        defer lake.close()
+        seed_access_lake(mut lake, pool)?
+
+        let alice: auth.SecurityContext = access_user("alice", [])
+        let bob: auth.SecurityContext = access_user("bob", [])
+        lake.bind_caller(.Some(alice.clone()))
+
+        // TableOrigin.Unknown MUST fail closed when access is enabled.
+        let unknown = TableInfo { path: ["mystery"], table: scan.plain_table("mystery", [], [], [], false) }
+        assert (try check_opened_access(lake, [unknown])) is .Err(.Forbidden { .. })
+
+        // JoinCache SessionKey differs per caller; allowed-then-denied same SQL never crosses callers.
+        lake.bind_caller(.Some(bob.clone()))
+        let k_bob: str = lake.caller_cache_key()
+        assert run_text(mut lake, pool, "SELECT p1.id, p2.salary FROM hr.payroll p1 JOIN hr.payroll p2 ON p1.id = p2.id ORDER BY p1.id")? == ["1|90000", "2|120000"]
+        lake.bind_caller(.Some(alice.clone()))
+        let k_alice: str = lake.caller_cache_key()
+        assert k_bob != k_alice && k_bob.len() > 0 && k_alice.len() > 0
+        assert (try run_text(mut lake, pool, "SELECT p1.id, p2.salary FROM hr.payroll p1 JOIN hr.payroll p2 ON p1.id = p2.id ORDER BY p1.id")) is .Err(.Catalog { error: .NoTable { .. } })
+
+        // Without access policy configured, caller_cache_key is empty and everything stays unrestricted.
+        let open_lake: Lake = Lake.folder(new_dir())
+        defer open_lake.close()
+        assert open_lake.caller_cache_key() == ""
+    }
+}

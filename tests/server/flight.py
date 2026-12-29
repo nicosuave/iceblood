@@ -133,6 +133,19 @@ def with_pyarrow(srv):
     said = list(c.do_action(fl.Action("CancelFlightInfo", b"\x0a" + varint(len(raw)) + raw)))[0].body.to_pybytes()
     check("and says so again", said == b"\x08\x01", said)
 
+    # Another answer may have taken all the room that the client gives. Then the word comes later.
+    act = b"\x0a" + varint(len(raw)) + raw
+    act = b"\x0a\x10CancelFlightInfo\x12" + varint(len(act)) + act
+    r = Raw(srv.port)
+    r.send(frame(SETTINGS, 0, 0, struct.pack(">HI", 4, 0)) + frame(HEADERS, 4, 1, block("DoAction")) + frame(DATA, 1, 1, grpc(act)))
+    f = r.until(HEADERS)
+    check("a cancelled query for a client without room", isinstance(f, tuple) and not f[1] & 1 and r.until(HEADERS, DATA, timeout=0.5) == "silence", f)
+    r.send(frame(WINDOW, 0, 1, struct.pack(">I", 4)))
+    r.send(frame(WINDOW, 0, 1, struct.pack(">I", 1000)))
+    part, rest, end = r.until(HEADERS, DATA), r.until(HEADERS, DATA), r.until(HEADERS, DATA)
+    check("is answered once it has some", part[3] + rest[3] == grpc(b"\x0a\x02\x08\x01") and end[0] == HEADERS and end[1] & 1, (part, rest, end))
+    r.close()
+
     def many(k, out):
         me = srv.client()
         out[k] = all(read(me, f"SELECT {k} * 1000 + {i} AS a")["a"][0].as_py() == k * 1000 + i for i in range(20))
@@ -173,6 +186,13 @@ def with_adbc(srv):
         objs = conn.adbc_get_objects(depth="tables").read_all().to_pylist()
         names = [t["table_name"] for o in objs for s in o["catalog_db_schemas"] or [] for t in s["db_schema_tables"] or []]
         check("ADBC: tables", names == ["items"], objs)
+        cur.execute("CREATE TABLE going AS SELECT 1 AS a")
+        cur.execute("CREATE VIEW broken AS SELECT a FROM going")
+        cur.execute("DROP TABLE going")
+        objs = conn.adbc_get_objects(depth="columns").read_all().to_pylist()
+        names = {t["table_name"]: [c["column_name"] for c in t["table_columns"]] for o in objs for s in o["catalog_db_schemas"] or [] for t in s["db_schema_tables"] or []}
+        check("ADBC: columns, beside a view that can't be read", names.get("items") == ["id", "name"], objs)
+        cur.execute("DROP VIEW broken")
         check("ADBC: a table's columns", conn.adbc_get_table_schema("items").names == ["id", "name"])
         check("ADBC: table types", conn.adbc_get_table_types() == ["TABLE"], conn.adbc_get_table_types())
 

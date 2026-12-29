@@ -65,6 +65,7 @@ priv struct ScanState {
     priv edge: i64,
     priv bar: Option<i64>,
     priv ready: Vec<Held>,
+    priv ranges: Vec<Held> = [],
     priv landed: Vec<Held>,
     priv put_off: Vec<Held>,
     priv waiting: Vec<Held>,
@@ -123,6 +124,7 @@ priv enum Outcome {
     /// The first half is done, and the other goes back.
     Cut
     Units(u8)
+    Ranges(u8)
     Fail
 }
 
@@ -161,6 +163,8 @@ priv enum PoolBug {
     NobodyThere
     /// A unit waits for room for its payload even when no other has one.
     StayInLine
+    /// Ranges are queued even when the scan mixes local and remote files.
+    MixedRanges
 }
 
 @derive(Copy, Eq)
@@ -203,6 +207,10 @@ priv struct PoolModel {
     priv helpers: u64 = 0,
     /// The most units a file has.
     priv units: u8 = 2,
+    /// The most local ranges a local file queues (0 disables range exploration).
+    priv ranges: u8 = 0,
+    /// Whether a non-brief scan may still end via `enough` while ranges or units are queued.
+    priv stop_early: bool = false,
     /// Whether a sink that is full says so for all workers, as `exec`'s do, and not each for itself.
     priv shared_full: bool = false,
     priv failures: u8 = 1,
@@ -218,6 +226,13 @@ priv fn model_plan(kind: Kind, files: Vec<(i64, i64)>, memory: u64) -> Plan {
     let order: Option<ScanOrder> = if kind == .Ordered || kind == .First { .Some(ScanOrder { col: 0, descending: false, nulls_first: false, want: 1 }) } else { .None }
     let spec = ScanSpec { columns: [Column { field_id: 1, name: "a", kind: .Int }], ranges: [], order: order, brief: kind == .Brief || kind == .First }
     Plan.new([DataFile { url: "s3://b/f", size: 1, best: f.0, worst: f.1 } for f in files], spec, ScanOptions { workers: 2, memory: memory })
+}
+
+/// A scan of files with explicit URLs (local paths or remote URLs) and worker count.
+priv fn mixed_plan(kind: Kind, urls: Vec<str>, workers: u64, memory: u64) -> Plan {
+    let order: Option<ScanOrder> = if kind == .Ordered || kind == .First { .Some(ScanOrder { col: 0, descending: false, nulls_first: false, want: 1 }) } else { .None }
+    let spec = ScanSpec { columns: [Column { field_id: 1, name: "a", kind: .Int }], ranges: [], order: order, brief: kind == .Brief || kind == .First }
+    Plan.new([DataFile { url: u.clone(), size: 1, best: 0, worst: 1 } for u in urls], spec, ScanOptions { workers: workers, memory: memory })
 }
 
 /// The [[DataFile.seq]] of a file whose units lie outside of what metadata says about it.
@@ -254,7 +269,9 @@ priv fn ScanState.real(s: ScanState, plan: Plan) -> State {
     }
     State {
         next_file: s.next_file.to_u64(), next_ahead: 0, begun: s.begun.to_u64(), past: s.past.to_u64(), edge: s.edge, bar: s.bar, firsts: [], bar_text: [], words: [], barred: 0,
-        ready: [model_unit(p, plan) for p in s.ready], landed: move landed, put_off: [model_run(p, plan) for p in s.put_off],
+        ready: [model_unit(p, plan) for p in s.ready],
+        ranges: [LocalRange { file: p.file.to_u64(), lo: 0, hi: 1, first_row: 0, size: 1 } for p in s.ranges],
+        landed: move landed, put_off: [model_run(p, plan) for p in s.put_off],
         waiting: [Waiting { run: model_run(p, plan), wanted: [], at_ns: if p.side { LATER } else { 0 } } for p in s.waiting], warm: s.warm,
         errands: [if p.stage == .Footer { Errand.Fetch { url: "", what: Parked { into: nothing(), then: .Footer { file: p.file.to_u64(), had: nothing(), tail: 0 } } } } else { .Read { run: model_run(p, plan), wanted: [] } } for p in s.errands],
         in_line: [model_run(p, plan) for p in s.in_line], paying: s.paying.to_u64(),
@@ -276,6 +293,7 @@ priv fn ScanState.take(mut s: ScanState, r: State, scan: u8) {
     s.past = r.past.to_u8()
     s.edge = r.edge
     s.ready = [Held { stage: .Unit, scan: scan, file: u.file.to_u8(), held: 0 } for u in r.ready]
+    s.ranges = [Held { stage: .Unit, scan: scan, file: q.file.to_u8(), held: 0 } for q in r.ranges]
     s.landed.truncate(r.landed.len())
     s.put_off.truncate(r.put_off.len())
     s.errands.truncate(r.errands.len())
@@ -326,7 +344,7 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
     for i in 0..n.scans.len() {
         if n.workers[w].over[i] { continue }
         let plan: view Plan = m.plans[i]
-        if plan.spec.brief && n.workers[w].full[i] {
+        if (plan.spec.brief || m.stop_early) && n.workers[w].full[i] {
             if m.bug != .LeaveQuietly { n.scans[i].enough = true }
             n.workers[w].over[i] = true
             changed = true
@@ -363,6 +381,7 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
             .Again(_) => if put_off is .Some(p) { .Some(Held { stage: .Rest, scan: p.scan, file: p.file, held: p.held }) } else { .None },
             .File(f) => .Some(Held { stage: .Footer, scan: i.to_u8(), file: f.to_u8(), held: 0 }),
             .Unit(u) => .Some(Held { stage: .Unit, scan: i.to_u8(), file: u.file.to_u8(), held: 0 }),
+            .LocalRange(r) => .Some(Held { stage: .Unit, scan: i.to_u8(), file: r.file.to_u8(), held: 0 }),
             .Ahead(_) => .None,
             .Errand(_) => errand,
             .Payload(r) => .Some(piece_of(r, i.to_u8())),
@@ -450,11 +469,24 @@ priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
             if k == 0 { n.scans[i].edge = std.i64.MAX }
             return true
         }
+        .Ranges(k) => {
+            if p.stage != .Footer || k == 0 { return false }
+            let f: u64 = p.file.to_u64()
+            if !m.plans[i].src[f].local { return false }
+            if m.bug != .MixedRanges && !plans_in_ranges(m.plans[i], f, 100) { return false }
+            for _ in 0..k { n.scans[i].ranges.push(p.at(.Unit)) }
+            n.scans[i].open += k
+            n.scans[i].footers -= 1
+            n.scans[i].open -= 1
+            return true
+        }
         _ => {}
     }
     match p.stage {
         .Footer => { return false }
         .Unit => {
+            let local: bool = m.plans[i].src[p.file.to_u64()].local
+            if local && out is .Read | .ReadWhole | .ReadTogether | .Wait | .WaitSide { return false }
             if out is .Read | .ReadWhole | .ReadTogether | .Wait | .WaitSide { n.scans[i].warm = false }
             if out == .Close { n.scans[i].warm = true }
             match out {
@@ -483,6 +515,10 @@ priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
                 n.scans[i].waiting.push(q)
             }
             .Close => { n.close(m, w, p, false) }
+            .CloseFull => {
+                if !m.stop_early { return false }
+                n.close(m, w, p, true)
+            }
             .Cut => {
                 if n.cuts >= m.cuts || !spec.brief { return false }
                 n.cuts += 1
@@ -576,7 +612,7 @@ priv fn pool_steps(s: PoolState) -> Vec<PoolStep> {
     for w in 0..s.workers.len() {
         out.push(.Next { w: w })
         if s.side is .Some(_) { for a in [PoolStep.LandSide { w: w }, .TakeSide { w: w }, .Untend { w: w }] { out.push(a) } }
-        for o in [Outcome.Read, .ReadWhole, .ReadTogether, .Wait, .WaitSide, .Close, .CloseFull, .PutOff, .PutOffBar, .Cut, .Units(0), .Units(1), .Units(2), .Fail] { if s.workers[w].hand is .Some(_) { out.push(.Do { w: w, out: o }) } }
+        for o in [Outcome.Read, .ReadWhole, .ReadTogether, .Wait, .WaitSide, .Close, .CloseFull, .PutOff, .PutOffBar, .Cut, .Units(0), .Units(1), .Units(2), .Ranges(1), .Ranges(2), .Ranges(3), .Fail] { if s.workers[w].hand is .Some(_) { out.push(.Do { w: w, out: o }) } }
         for k in 0..s.workers[w].flying.len() { for f in [false, true] { out.push(.Land { w: w, k: k, fails: f }) } }
     }
     out
@@ -586,7 +622,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
     fn init(m: Self, mut out: Vec<PoolState>) {
         let scans: Vec<ScanState> = []
         for p in m.plans {
-            scans.push(ScanState { next_file: 0, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, ready: [], landed: [], put_off: [], waiting: [], errands: [], warm: false, in_flight: 0, footers: 0, open: p.files.len().to_u8(), memory: 0, enough: false, failed: false })
+            scans.push(ScanState { next_file: 0, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, ready: [], landed: [], put_off: [], waiting: [], errands: [], warm: p.src.all(|x: Source| -> bool { x.local }), in_flight: 0, footers: 0, open: p.files.len().to_u8(), memory: 0, enough: false, failed: false })
         }
         let none: Vec<bool> = [false for _ in m.plans]
         out.push(PoolState { scans: move scans, workers: [WorkerState { hand: .None, flying: [], over: none.clone(), full: none.clone(), gone: false } for _ in 0..m.workers], cuts: 0, failures: 0, late: false })
@@ -600,6 +636,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
     fn actions(m: Self, s: PoolState, mut out: Vec<PoolStep>) {
         for a in pool_steps(s) {
             if a is .Do { out: .Units(k), .. } && k > m.units { continue }
+            if a is .Do { out: .Ranges(k), .. } && k > m.ranges { continue }
             if pool_step(m, s, a) is .Some(_) { out.push(a) }
         }
     }
@@ -609,6 +646,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
             let x: view ScanState = s.scans[i]
             if s.scans.any(|y: ScanState| -> bool { y.failed }) || x.enough || s.workers.any(|w: WorkerState| -> bool { w.full[i] }) { continue }
             let all: Vec<Held> = [p for p in x.ready]
+            for p in x.ranges { all.push(p) }
             for p in x.landed { all.push(p) }
             for p in x.put_off { all.push(p) }
             for p in x.waiting { all.push(p) }
@@ -743,6 +781,7 @@ test "the model of the scheduler finds seeded bugs" {
         verify.breaks("nobody at the loop", try_pool(PoolModel { bug: .NobodyThere, sides: true, plans: [model_plan(.All, [(0, 1)], 2)] }), kind: .Some(.Deadlock)),
         verify.breaks("memory not returned", try_pool(PoolModel { bug: .KeepMemory, plans: [model_plan(.All, [(0, 1)], 2)] }), op: .Some("memory")),
         verify.breaks("waiting for room that nobody makes", try_pool(PoolModel { bug: .StayInLine, plans: [tight(model_plan(.All, [(0, 1)], 2), 1)] }), kind: .Some(.Deadlock)),
+        verify.breaks("local ranges in a mixed scan", try_pool(PoolModel { bug: .MixedRanges, workers: 3, units: 1, ranges: 2, failures: 0, plans: [mixed_plan(.All, ["/local/a.parquet", "s3://b/f"], 3, 2)] }), kind: .Some(.Deadlock)),
     ])
 }
 
@@ -773,4 +812,13 @@ test "a disabled scan fails before workers split files, even with no columns" {
     assert parts_of(std.u64.MAX, 1) == std.u64.MAX
     assert parts_of(std.u64.MAX, 2) == 9_223_372_036_854_775_808u64
     assert parts_of(std.u64.MAX, std.NonZeroU64(std.u64.MAX)) == 1
+}
+
+test "local ranges finish across mixed scans, more ranges than workers, errors, and early stop" {
+    // Mixed local + remote scan with fewer files than workers must not deadlock on ranges.
+    prove_pool(PoolModel { workers: 3, units: 1, ranges: 2, failures: 0, plans: [mixed_plan(.All, ["/local/a.parquet", "s3://b/f"], 3, 2)] })
+    // All-local scan with more ranges than workers, a helper, and a failure.
+    prove_pool(PoolModel { workers: 2, helpers: 1, units: 1, ranges: 3, failures: 1, plans: [mixed_plan(.All, ["/local/a.parquet"], 2, 2)] })
+    // All-local scan stopped early by `enough` while ranges remain queued.
+    prove_pool(PoolModel { workers: 2, helpers: 1, units: 1, ranges: 3, failures: 0, stop_early: true, shared_full: true, plans: [mixed_plan(.All, ["/local/a.parquet"], 2, 2)] })
 }

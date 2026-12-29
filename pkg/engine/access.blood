@@ -1,0 +1,409 @@
+/// Table-level access rule enforcement for the engine.
+///
+/// Reading passes through one fail-closed choke point at the exit of [[open_all]]: [[check_opened_access]] inspects
+/// every returned [[TableInfo.origin]]. Writing passes through [[check_write_access]] at [[Lake.guard]] (and
+/// non-executing plan/describe entry points) plus commit-boundary checks in [[check_commit_access]].
+namespace engine
+
+/// Provenance of a [[TableInfo]] returned by [[open_all]]. Defaults to [[TableOrigin.Unknown]], which fails closed
+/// when access rules are enabled.
+@derive(Eq, Show)
+pub enum TableOrigin {
+    Unknown
+    /// A persistent catalog, directory, or mounted table or view (including past, metadata, changelog, and external views of it).
+    Relation { path: Vec<str> }
+    /// Session-local temporary table, temporary view, trigger transition table, writable-CTE step table, or lent answer.
+    Temp
+    /// Built-in system/catalog view or synthetic wrapper view (its own inner reads are checked separately).
+    Builtin
+    /// Operation restricted to admins when access rules are configured (files, URLs, logs, secrets).
+    AdminOnly { what: str }
+}
+
+/// Attaches table access rules to `l`.
+pub fn Lake.with_access(move l: Lake, policy: auth.AccessPolicy) -> Lake {
+    l.access = policy.clone()
+    l
+}
+
+/// Whether `l`'s current caller bypasses table access rules (disabled policy, `ICEBLOOD_TOKEN`, or `admin: true`).
+pub fn Lake.is_access_admin(l: Lake) -> bool {
+    if !l.access.enabled { return true }
+    if l.caller is .Some(ctx) { ctx.is_admin() } else { false }
+}
+
+/// Stable cache partition key for cross-query caches (`JoinCache`) when access rules are active. Empty when disabled.
+fn Lake.caller_cache_key(l: Lake) -> str {
+    if !l.access.enabled { return "" }
+    let .Some(ctx) = l.caller else { return "none" }
+    if ctx.is_admin() { return "admin" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(ctx.principal.provider_id)
+    out.push_byte(0)
+    out.push_str(ctx.principal.subject)
+    out.push_byte(0)
+    out.push_str(ctx.principal.tenant_id)
+    out.push_byte(0)
+    out.push_str(std.text.join(ctx.principal.groups, "\u{1f}"))
+    std.enc.hex_str(std.crypto.sha256(out.view_of()))
+}
+
+/// Strips synthetic version-pinned view prefixes (`["\0at", tag, ...]`) from a relation path.
+priv fn clean_relation_path(path: Vec<str>) -> Vec<str> {
+    if path.len() > 2 && path[0] == VIEW_VERSION_MARK { path[2..path.len()].to_vec() } else { path.clone() }
+}
+
+/// Classifies `path` into its [[TableOrigin]] for `open_each` / `open_in_turn` / `open_pasts` / `open_suffixed`.
+priv fn origin_for_path(path: Vec<str>, lake: Lake) -> TableOrigin {
+    let clean: Vec<str> = clean_relation_path(path)
+    if lake.is_temp_place(clean) || lake.is_step_table(clean) { return .Temp }
+    if is_place(clean) || !stays_inside(clean) { return .AdminOnly { what: "reading a table by path or URL" } }
+    .Relation { path: move clean }
+}
+
+/// Resolves `path` to its canonical full name `[catalog, namespace..., table]` as the engine resolves it.
+pub fn resolve_full_name(lake: Lake, raw: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let path: Vec<str> = clean_relation_path(raw)
+    if path.len() == 0 { return [] }
+    if lake.mounted(path) is .Some((k, inner)) {
+        let out: Vec<str> = [lake.mounts[k].name.clone()]
+        if inner.len() == 1 { out.push(MAIN.clone()) }
+        out.append_cloned(inner)
+        return out
+    }
+    if in_catalog(path, lake) {
+        return lake.rest[0].whole_name(full_name(path, lake))
+    }
+    let real: Vec<str> = lake.really(lake.placed(path))
+    let short: Vec<str> = lake.short_space(real)
+    let (db, rest): (str, Vec<str>) = if lake.in_folder(short) is .Some(k) {
+        (lake.folders[k].name.clone(), short[1..short.len()].to_vec())
+    } else {
+        (lake.database(), short)
+    }
+    // Remote folder roots skip `short_space`; strip redundant leading database/main prefixes there too.
+    if rest.len() >= 2 && std.text.eq_ignore_ascii_case(rest[0], db) { rest = rest[1..rest.len()].to_vec() }
+    if rest.len() >= 2 && std.text.eq_ignore_ascii_case(rest[0], MAIN) {
+        let dir_check: bool = lake.root.len() > 0 && objstore.is_local(lake.root) && is_schema_dir("${objstore.local_path(lake.root)}/${rest[0]}")
+        if !dir_check { rest = rest[1..rest.len()].to_vec() }
+    }
+    let out: Vec<str> = [move db]
+    if rest.len() == 1 { out.push(MAIN.clone()) }
+    out.append_cloned(rest)
+    out
+}
+
+/// Resolves schema `space` to its canonical `[catalog, namespace...]` form.
+priv fn resolve_schema_full_name(lake: Lake, space: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    if lake.mounted_space(space) is .Some((k, inner)) {
+        let out: Vec<str> = [lake.mounts[k].name.clone()]
+        if inner.len() == 0 { out.push(MAIN.clone()) } else { out.append_cloned(inner) }
+        return out
+    }
+    if space_in_catalog(space, lake) {
+        let front: Vec<str> = lake.rest[0].named_in(space, 1)
+        let db: str = if front.len() > 0 {
+            let found: str = front[0].clone()
+            for n in lake.rest[0].names() { if std.text.eq_ignore_ascii_case(n, front[0]) { found = n.clone(); break } }
+            found
+        } else { lake.rest[0].current() }
+        let out: Vec<str> = [move db]
+        let rest: Vec<str> = space[front.len()..space.len()].to_vec()
+        if rest.len() == 0 { out.push(MAIN.clone()) } else { out.append_cloned(rest) }
+        return out
+    }
+    let short: Vec<str> = lake.short_space(space)
+    let (db, rest): (str, Vec<str>) = if lake.space_in_folder(short) is .Some(k) {
+        (lake.folders[k].name.clone(), short[1..short.len()].to_vec())
+    } else {
+        (lake.database(), short)
+    }
+    if rest.len() >= 1 && std.text.eq_ignore_ascii_case(rest[0], db) { rest = rest[1..rest.len()].to_vec() }
+    let out: Vec<str> = [move db]
+    if rest.len() == 0 { out.push(MAIN.clone()) } else { out.append_cloned(rest) }
+    out
+}
+
+/// Fails with [[Error.Catalog]] `NoTable` if the caller has no right at all on `full` (indistinguishable from a missing table),
+/// or [[Error.Forbidden]] if the caller can see `full` but lacks `right`.
+priv fn deny_table_access(lake: Lake, ctx: auth.SecurityContext, full: Vec<str>, shown: Vec<str>, right: auth.Right) fails { Error } {
+    if !lake.access.has_any_right(ctx, full) {
+        fail .Catalog { error: .NoTable { name: shown.clone() } }
+    }
+    fail .Forbidden { what: "no ${auth.right_name(right)} right on ${std.text.join(full, ".")}" }
+}
+
+/// Checks whether `lake`'s caller holds `right` on `path`.
+pub fn check_table_right(lake: Lake, path: Vec<str>, right: auth.Right) needs { std.sys.Fs } fails { Error } {
+    if !lake.access.enabled { return }
+    let .Some(ctx) = lake.caller else { fail .Forbidden { what: "nobody is signed in" } }
+    if ctx.is_admin() { return }
+    let clean: Vec<str> = clean_relation_path(path)
+    if lake.is_temp_place(clean) || lake.is_step_table(clean) { return }
+    if is_place(clean) || !stays_inside(clean) { fail .Forbidden { what: "path or URL access requires admin privileges when access rules are configured" } }
+    let full: Vec<str> = resolve_full_name(lake, clean)
+    if lake.access.allows(ctx, full, right) { return }
+    deny_table_access(lake, ctx, full, clean, right)?
+}
+
+/// Checks whether `lake`'s caller holds `right` on every table under schema `space`.
+priv fn check_schema_right(lake: Lake, space: Vec<str>, right: auth.Right) needs { std.sys.Fs } fails { Error } {
+    if !lake.access.enabled { return }
+    let .Some(ctx) = lake.caller else { fail .Forbidden { what: "nobody is signed in" } }
+    if ctx.is_admin() { return }
+    let full: Vec<str> = resolve_schema_full_name(lake, space)
+    if lake.access.allows_schema(ctx, full, right) { return }
+    fail .Forbidden { what: "no ${auth.right_name(right)} right on schema ${std.text.join(full, ".")}" }
+}
+
+/// Fails unless `lake` has no `access` policy or the caller is an admin.
+pub fn check_admin_only(lake: Lake, what: str) fails { Error } {
+    if !lake.access.enabled { return }
+    let .Some(ctx) = lake.caller else { fail .Forbidden { what: "nobody is signed in" } }
+    if ctx.is_admin() { return }
+    fail .Forbidden { what: "$what requires admin privileges when access rules are configured" }
+}
+
+/// Whether `lake`'s caller has at least one right on `path` (for listing filters).
+pub fn can_see_table(lake: Lake, path: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !lake.access.enabled { return true }
+    let .Some(ctx) = lake.caller else { return false }
+    if ctx.is_admin() { return true }
+    let clean: Vec<str> = clean_relation_path(path)
+    if lake.is_temp_place(clean) || lake.is_step_table(clean) { return true }
+    lake.access.has_any_right(ctx, resolve_full_name(lake, clean))
+}
+
+/// Whether `lake`'s caller has at least one right on relation `(db, space, name)`.
+priv fn can_see_relation(lake: Lake, db: str, space: str, name: str) -> bool {
+    if !lake.access.enabled || db == "temp" { return true }
+    let .Some(ctx) = lake.caller else { return false }
+    if ctx.is_admin() { return true }
+    let full: Vec<str> = [db.clone()]
+    if space.len() == 0 {
+        full.push(MAIN.clone())
+    } else {
+        full.append_cloned(space.split("."))
+    }
+    full.push(name.clone())
+    lake.access.has_any_right(ctx, full)
+}
+
+/// Whether `lake`'s caller holds `Select` on `path` (non-failing helper for PG parameter type inference).
+priv fn can_read_path(lake: Lake, path: Vec<str>) -> bool needs { std.sys.Fs } { has_table_right(lake, path, .Select) }
+
+/// [[check_table_right]] as a question.
+fn has_table_right(lake: Lake, path: Vec<str>, right: auth.Right) -> bool needs { std.sys.Fs } {
+    if !lake.access.enabled { return true }
+    let .Some(ctx) = lake.caller else { return false }
+    if ctx.is_admin() { return true }
+    let clean: Vec<str> = clean_relation_path(path)
+    if lake.is_temp_place(clean) || lake.is_step_table(clean) { return true }
+    if is_place(clean) || !stays_inside(clean) { return false }
+    lake.access.allows(ctx, resolve_full_name(lake, clean), right)
+}
+
+// ---- Reading choke point (at the exit of `open_all`) ----
+
+/// Enforces table access rules over every [[TableInfo]] produced by [[open_all]]. Fails closed on [[TableOrigin.Unknown]].
+priv fn check_opened_access(lake: Lake, tables: Vec<TableInfo>) needs { std.sys.Fs } fails { Error } {
+    if !lake.access.enabled { return }
+    let .Some(ctx) = lake.caller else { fail .Forbidden { what: "nobody is signed in" } }
+    if ctx.is_admin() { return }
+    for t in tables {
+        match t.origin {
+            .Temp | .Builtin => {}
+            .AdminOnly { what } => fail .Forbidden { what: "$what requires admin privileges when access rules are configured" },
+            .Relation { path } => check_table_right(lake, path, .Select)?,
+            .Unknown => fail .Forbidden { what: "refused table with unknown origin (${std.text.join(t.path, ".")})" },
+        }
+    }
+}
+
+// ---- Writing choke point (at `Lake.guard`, `plan_told`, `columns_of`, `describe_for_pg`) ----
+
+/// Whether `options` sets an external storage path or external format (admin-only when `access` is configured).
+priv fn has_admin_table_option(options: Vec<(str, str)>) -> bool {
+    if has_external_format(options) { return true }
+    for (k, _) in options {
+        if is_one_of(PLACE_KEYS, std.text.lower(k)) { return true }
+    }
+    false
+}
+
+/// Destination path of `ALTER TABLE name RENAME TO to` / `ALTER VIEW name RENAME TO to`.
+priv fn renamed_target(name: Vec<str>, to: str) -> Vec<str> {
+    if name.len() == 0 { return [to.clone()] }
+    let out: Vec<str> = name[0..name.len() - 1].to_vec()
+    out.push(to.clone())
+    out
+}
+
+/// Checks table-level write, DDL, and admin-only rules for `s`.
+pub fn check_write_access(lake: Lake, s: sql.Statement) needs { std.sys.Fs } fails { Error } {
+    if !lake.access.enabled { return }
+    if lake.is_access_admin() { return }
+    match s {
+        .Query { .. } | .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } | .Begin { .. } | .Commit | .Rollback | .Execute { .. } => {}
+        .Explain { of, .. } => check_write_access(lake, of)?,
+        .Change { of, .. } => check_write_access(lake, of)?,
+        .Stepped { steps, of } => {
+            for step in steps { check_write_access(lake, step.of)? }
+            check_write_access(lake, of)?
+        }
+        .AttachMemory { .. } => check_admin_only(lake, "ATTACH")?,
+        .Copy { .. } => check_admin_only(lake, "COPY to a path")?,
+        .Export { .. } => check_admin_only(lake, "EXPORT DATABASE")?,
+        .Import { .. } => check_admin_only(lake, "IMPORT DATABASE")?,
+        .CopyDatabase { .. } => check_admin_only(lake, "COPY FROM DATABASE")?,
+        .Keep { keep } => check_keep_access(lake, keep)?,
+        .CreateTable { make } => {
+            if make.temp { return }
+            if has_admin_table_option(make.options) { check_admin_only(lake, "creating a table with external format or storage path")? }
+            check_table_right(lake, make.name, .Own)?
+        }
+        .CreateView { name, temp, .. } => {
+            if temp { return }
+            check_table_right(lake, name, .Own)?
+        }
+        .CreateSchema { name, .. } => check_schema_right(lake, name, .Own)?,
+        .Drop { kind, name, .. } => {
+            if kind == .Schema {
+                check_schema_right(lake, name, .Own)?
+                return
+            }
+            if kind == .Table && (lake.temp_table(name) is .Some(_) || lake.temp_view(name) is .Some(_)) { return }
+            if kind == .View && lake.temp_view(name) is .Some(_) { return }
+            check_table_right(lake, name, .Own)?
+        }
+        .Alter { name, change, .. } => {
+            if lake.temp_table(name) is .Some(_) || lake.temp_view(name) is .Some(_) { return }
+            if change is .SetOptions { items } && has_admin_table_option(items) {
+                check_admin_only(lake, "setting storage path table properties")?
+            }
+            check_table_right(lake, name, .Own)?
+            if change is .RenameTable { to } { check_table_right(lake, renamed_target(name, to), .Own)? }
+        }
+        .RenameView { name, to, .. } => {
+            if lake.temp_view(name) is .Some(_) { return }
+            check_table_right(lake, name, .Own)?
+            check_table_right(lake, renamed_target(name, to), .Own)?
+        }
+        .CommentView { name, .. } => {
+            if lake.temp_view(name) is .Some(_) { return }
+            check_table_right(lake, name, .Own)?
+        }
+        .CreateIndex { make } => check_table_right(lake, make.table, .Own)?,
+        .DropIndex { table, .. } => if table.len() > 0 { check_table_right(lake, table, .Own)? },
+        .Reindex { name } => check_table_right(lake, name, .Own)?,
+        .CreateTrigger { make } => {
+            if lake.temp_table(make.table) is .Some(_) { return }
+            check_table_right(lake, make.table, .Own)?
+        }
+        .DropTrigger { table, .. } => {
+            if lake.temp_table(table) is .Some(_) { return }
+            check_table_right(lake, table, .Own)?
+        }
+        .Insert { name, overwrite, conflict, .. } => {
+            if lake.temp_table(name) is .Some(_) { return }
+            check_table_right(lake, name, .Insert)?
+            if overwrite {
+                check_table_right(lake, name, .Select)?
+                check_table_right(lake, name, .Change)?
+            }
+            for c in conflict {
+                check_table_right(lake, name, .Select)?
+                if !(c.act is .Nothing) { check_table_right(lake, name, .Change)? }
+            }
+        }
+        .Update { name, .. } | .Delete { name, .. } | .Truncate { name } => {
+            if lake.temp_table(name) is .Some(_) { return }
+            check_table_right(lake, name, .Select)?
+            check_table_right(lake, name, .Change)?
+        }
+        .Merge { merge } => {
+            if lake.temp_table(merge.name) is .Some(_) { return }
+            check_table_right(lake, merge.name, .Select)?
+            let wants_insert: bool = false
+            let wants_change: bool = false
+            for w in merge.whens {
+                match w.act {
+                    .Insert { .. } => { wants_insert = true }
+                    .Update { .. } | .Delete => { wants_change = true }
+                    .Nothing | .Error { .. } => {}
+                }
+            }
+            if wants_insert { check_table_right(lake, merge.name, .Insert)? }
+            if wants_change { check_table_right(lake, merge.name, .Change)? }
+        }
+        .Maintain { task } => match task {
+            .MakeRef { make } => check_table_right(lake, make.name, .Own)?,
+            .DropRef { name, .. } | .Order { name, .. } => check_table_right(lake, name, .Own)?,
+            .Call { .. } => check_admin_only(lake, "CALL")?,
+        },
+    }
+}
+
+/// Whether `SET`/`RESET`/`PRAGMA` option `name` reaches storage, extensions, logging, or profiling (admin-only when `access` is configured).
+pub fn is_admin_only_option(name: str) -> bool {
+    let low: str = std.text.lower(name)
+    if is_lockdown_option(low) { return true }
+    low is "temp_directory" | "home_directory" | "extension_directory" | "custom_extension_repository"
+        | "autoinstall_extension_repository" | "autoinstall_known_extensions" | "autoload_known_extensions" | "allow_unsigned_extensions"
+        | "enable_logging" | "logging_level" | "logging_mode" | "logging_sink" | "logging_storage" | "enabled_log_types" | "disabled_log_types"
+        | "enable_profiling" | "enable_profile" | "disable_profiling" | "disable_profile" | "profiling_output" | "profile_output"
+        | "profiling_mode" | "profiling_coverage" | "tracked_metrics"
+}
+
+/// Checks `SET`/`RESET`/`PRAGMA` and stored sequence operations in `Keep`.
+priv fn check_keep_access(lake: Lake, k: sql.Keeping) needs { std.sys.Fs } fails { Error } {
+    if !lake.access.enabled || lake.is_access_admin() { return }
+    match k {
+        .Option { name, .. } | .ResetOption { name, .. } => {
+            if is_admin_only_option(name) { check_admin_only(lake, "SET/RESET $name")? }
+        }
+        .CreateSequence { path, temp, .. } => {
+            if !temp && lake.stores_numbers() { check_table_right(lake, path, .Own)? }
+        }
+        .DropSequence { path, .. } => {
+            if lake.stores_numbers() && lake.own_numbers(sql.kept_name(path)).len() == 0 { check_table_right(lake, path, .Own)? }
+        }
+        .OwnSequence { path, owner, .. } => {
+            if lake.stores_numbers() && lake.own_numbers(sql.kept_name(path)).len() == 0 {
+                check_table_right(lake, path, .Own)?
+                if owner.len() > 0 { check_table_right(lake, owner, .Own)? }
+            }
+        }
+        .Comment { note } if note.kind == .Sequence => {
+            if lake.stores_numbers() && lake.own_numbers(note.name).len() == 0 { check_table_right(lake, sql.parse_name(note.name), .Own)? }
+        }
+        _ => {}
+    }
+}
+
+// ---- Commit-boundary defense-in-depth ----
+
+/// Defense-in-depth check at row-data commit sites (`commit_once`, `commit_none`, `Lake.check_commit`):
+/// caller must hold at least one write right (`insert`, `change`, or `own`) on `name`.
+priv fn check_commit_write(lake: Lake, name: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if !lake.access.enabled { return }
+    let .Some(ctx) = lake.caller else { fail .Forbidden { what: "nobody is signed in" } }
+    if ctx.is_admin() { return }
+    let clean: Vec<str> = clean_relation_path(name)
+    if lake.is_temp_place(clean) || lake.is_step_table(clean) { return }
+    let full: Vec<str> = resolve_full_name(lake, clean)
+    if lake.access.allows(ctx, full, .Insert) || lake.access.allows(ctx, full, .Change) || lake.access.allows(ctx, full, .Own) { return }
+    deny_table_access(lake, ctx, full, clean, .Change)?
+}
+
+/// Defense-in-depth check at DDL commit sites (`coming_table`, `evolved`, `drop_table`, `put_view`, `drop_view`, `rename_view`).
+priv fn check_commit_own(lake: Lake, name: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if !lake.access.enabled { return }
+    let clean: Vec<str> = clean_relation_path(name)
+    if lake.is_temp_place(clean) || lake.is_step_table(clean) { return }
+    // Internal sequence tables (`__iceblood_sequence_<name>`) are checked by their logical sequence name.
+    if is_numbers(clean) {
+        return check_table_right(lake, numbered_path(clean), .Own)?
+    }
+    check_table_right(lake, clean, .Own)?
+}
