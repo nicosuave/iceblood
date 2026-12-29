@@ -1,0 +1,881 @@
+/// Cross-query cache for immutable hash join build tables and their equijoin indexes.
+///
+/// Repeated queries over the same table snapshot and deterministic build subplan (e.g., filtering
+/// a dimension table the same way while scanning different fact partitions) skip both scanning /
+/// filtering the build side and constructing its hash join index. Probe state remains private to
+/// each query. Bypassed on volatile expressions, active transactions, temporary/unversioned
+/// tables, secure views, narrowed scans, spilled builds, or `--without join-cache`.
+namespace engine
+
+/// Default total memory cap for cached hash join builds per Lake (64 MiB).
+pub const DEFAULT_JOIN_CACHE_BYTES: u64 = 67_108_864
+/// Default cap for a single cached build entry (32 MiB).
+pub const MAX_JOIN_CACHE_ENTRY: u64 = 33_554_432
+
+/// Counters and current footprint of a [[Lake]]'s join build cache.
+@derive(Copy, Eq, Show)
+pub struct JoinCacheStats {
+    pub hits: u64 = 0,
+    pub misses: u64 = 0,
+    pub entries: u64 = 0,
+    pub bytes: u64 = 0,
+    pub evictions: u64 = 0,
+}
+
+/// Session settings that can alter build filter evaluation, expression semantics, or key hashing.
+@derive(Eq)
+priv struct SessionKey {
+    priv zone: str = "",
+    priv collation: str = "",
+    priv dividing: sql.Dividing = sql.Dividing {},
+    priv numbers_keys: bool = true,
+}
+
+/// Exact Iceberg table identity, schema, snapshot, collation, and access-restriction metadata.
+@derive(Eq)
+priv struct TableKey {
+    priv location: str,
+    priv version: i64,
+    priv snapshot: tabular.Snapshot,
+    priv fields: Vec<tabular.Field>,
+    priv past: Vec<tabular.Field>,
+    priv specs: Vec<tabular.PartSpec>,
+    priv aliases: Vec<(i32, Vec<str>)>,
+    priv mapped: bool,
+    priv collations: Vec<(i32, str)>,
+    priv reach: tabular.Reach,
+    priv strict: bool,
+    priv typed: bool,
+}
+
+/// Canonical scan column description, independent of query-local column IDs.
+@derive(Eq)
+priv struct CanonCol {
+    priv field_id: i32,
+    priv name: str,
+    priv kind: scan.ColKind,
+    priv one_of: Vec<Vec<u8>>,
+    priv inherits: bool,
+    priv scale: u32,
+    priv wide: bool,
+    priv uuid: bool,
+    priv unit: parquet.TimeUnit,
+    priv aliases: Vec<str>,
+    priv mapped: bool,
+    priv inside: Option<bool>,
+    priv within: Vec<tabular.TextRange>,
+    priv within_or_null: bool,
+    priv holds: Option<parquet.Needle>,
+    priv dull_without: Option<parquet.Needle>,
+    priv filled: bool,
+    priv only_null: bool,
+    priv limits: Option<(i64, i64)>,
+    priv step: i64,
+    priv system: str,
+    priv typ: exec.Type,
+}
+
+/// Canonical key identifying an immutable hash join build subplan and its join key semantics.
+@derive(Eq)
+priv struct BuildCacheKey {
+    priv session: SessionKey,
+    priv table: TableKey,
+    /// Scan columns in canonical order (`0..cols.len()`).
+    priv cols: Vec<CanonCol>,
+    /// Scan-level filters remapped to canonical column indices, sorted.
+    priv ranges: Vec<scan.IntRange>,
+    priv members: Vec<scan.Members>,
+    priv either: Vec<Vec<Vec<scan.IntRange>>>,
+    /// Post-scan filter predicates remapped to canonical column indices, sorted.
+    priv filters: Vec<exec.Ex>,
+    /// Projected/computed output expressions in canonical order.
+    priv outputs: Vec<exec.Ex>,
+    /// Join key NULL semantics (`Distinct` vs `Equal` vs `In`) and canonical build key expressions.
+    priv key_nulls: exec.JoinNulls,
+    priv key_exprs: Vec<exec.Ex>,
+}
+
+priv struct CacheEntry {
+    priv key: BuildCacheKey,
+    /// `canon_order[phys]` is the canonical output index stored at physical column `phys` of `build`.
+    priv canon_order: Vec<u64>,
+    priv build: exec.CachedBuild,
+    priv bytes: u64 = 0,
+    priv last_used: u64,
+}
+
+/// Bounded LRU cache of immutable hash join builds kept on a [[Lake]].
+pub struct JoinCache {
+    priv enabled: bool = true,
+    priv max_bytes: u64 = DEFAULT_JOIN_CACHE_BYTES,
+    priv max_entry_bytes: u64 = MAX_JOIN_CACHE_ENTRY,
+    priv used_bytes: u64 = 0,
+    priv clock: u64 = 0,
+    priv hits: u64 = 0,
+    priv misses: u64 = 0,
+    priv evictions: u64 = 0,
+    priv entries: Vec<CacheEntry> = [],
+}
+
+/// Query-level join build caching metadata boxed on [[Prepared]] to keep stack frames small.
+priv struct JoinMeta {
+    priv cacheable: Vec<bool> = [],
+    priv session: SessionKey = SessionKey {},
+}
+
+/// Per-query join build caching state boxed on [[Runner]] to keep stack frames small.
+priv struct JoinRunState {
+    priv cache: JoinCache = JoinCache {},
+    priv cacheable: Vec<bool> = [],
+    priv session: SessionKey = SessionKey {},
+    priv candidates: Vec<JoinCandidate> = [],
+    /// Bytes of the rows of `candidates`.
+    priv held: u64 = 0,
+    priv borrowed: Vec<BorrowedBuild> = [],
+    priv hits: u64 = 0,
+    priv misses: u64 = 0,
+    priv settled: bool = false,
+}
+
+/// A build materialized on a cache miss during the current query, eligible for export once indexed.
+priv struct JoinCandidate {
+    priv key: BuildCacheKey,
+    priv canon_order: Vec<u64>,
+    priv table: u64,
+    priv base_cols: u64,
+}
+
+/// A cached build borrowed into the current query's `exec.Context` on a cache hit.
+priv struct BorrowedBuild {
+    priv key: BuildCacheKey,
+    priv canon_order: Vec<u64>,
+    priv table: u64,
+    priv base_cols: u64,
+    priv last_used: u64,
+    /// Column IDs assigned to physical columns `0..base_cols` of `table` in this query.
+    priv table_ids: Vec<u64>,
+}
+
+/// Lazily initializes `l`'s boxed join cache when first needed.
+priv fn ensure_join_cache(mut l: Lake) {
+    if l.join_cache is .None { l.join_cache = .Some(Box.new(JoinCache {})) }
+}
+
+/// Clears all cached join builds on `l` and frees their memory.
+pub fn Lake.clear_join_cache(mut l: Lake) {
+    if std.mem.take(mut l.join_cache) is .Some(boxed) {
+        let c: JoinCache = boxed.take()
+        c.entries.clear()
+        c.used_bytes = 0
+        boxed.set(move c)
+        l.join_cache = .Some(move boxed)
+    }
+}
+
+/// Configures the memory cap of `l`'s join build cache (and evicts if currently above `max_bytes`).
+/// A `max_entry_bytes` of 0 defaults to `max_bytes`.
+pub fn Lake.set_join_cache_limit(mut l: Lake, max_bytes: u64, max_entry_bytes: u64 = 0) {
+    ensure_join_cache(mut l)
+    if std.mem.take(mut l.join_cache) is .Some(boxed) {
+        let c: JoinCache = boxed.take()
+        c.max_bytes = max_bytes
+        c.max_entry_bytes = if max_entry_bytes > 0 { std.num.min(max_entry_bytes, max_bytes) } else { max_bytes }
+        c.trim(max_bytes, c.max_entry_bytes)
+        boxed.set(move c)
+        l.join_cache = .Some(move boxed)
+    }
+}
+
+/// Returns hit/miss/eviction counters and current size of `l`'s join build cache.
+pub fn Lake.join_cache_stats(l: Lake) -> JoinCacheStats {
+    let .Some(b) = l.join_cache else { return JoinCacheStats {} }
+    let c: view JoinCache = b.view()
+    JoinCacheStats {
+        hits: c.hits,
+        misses: c.misses,
+        entries: c.entries.len(),
+        bytes: c.used_bytes,
+        evictions: c.evictions,
+    }
+}
+
+/// Number of hash join build cache hits during this query.
+pub fn Answer.join_cache_hits(a: Answer) -> u64 {
+    if a.runner.join_state is .Some(st) { st.view().hits } else { 0 }
+}
+
+/// Number of cacheable hash join build misses during this query.
+pub fn Answer.join_cache_misses(a: Answer) -> u64 {
+    if a.runner.join_state is .Some(st) { st.view().misses } else { 0 }
+}
+
+/// Number of equijoin indexes constructed during this query.
+pub fn Answer.indexes_built(a: Answer) -> u64 { a.runner.ctx.indexes_built }
+
+/// Number of equijoin index lookups satisfied by an existing or cached index during this query.
+pub fn Answer.indexes_reused(a: Answer) -> u64 { a.runner.ctx.indexes_reused }
+
+/// Moves `cache` into `r.join_state` when caching is enabled and the query has cacheable tables.
+priv fn init_join_run(mut r: Runner, meta: Option<Box<JoinMeta>>, mut cache: Option<Box<JoinCache>>, opt: scan.ScanOptions) {
+    if !opt.takes(.JoinCache) || opt.verify { return }
+    let .Some(m) = meta else { return }
+    let .Some(boxed) = std.mem.take(mut cache) else { return }
+    let c: JoinCache = boxed.take()
+    if !c.enabled || c.max_bytes == 0 {
+        boxed.set(move c)
+        cache = .Some(move boxed)
+        return
+    }
+    // A later request on the same slot may have a smaller grant. Enforce it before any hit.
+    let (total, each) = cache_caps(r, c)
+    c.trim(total, each)
+    let mv: view JoinMeta = m.view()
+    r.join_state = .Some(Box.new(JoinRunState {
+        cache: move c,
+        cacheable: mv.cacheable.clone(),
+        session: SessionKey { numbers_keys: opt.takes(.IdKeys), ..mv.session.clone() },
+    }))
+}
+
+/// Reclaims any borrowed builds and moves the updated `JoinCache` back into `cache`.
+priv fn finish_join_run(mut r: Runner, mut cache: Option<Box<JoinCache>>) {
+    reclaim_join_cache(mut r)
+    let .Some(boxed) = std.mem.take(mut r.join_state) else { return }
+    let st: JoinRunState = boxed.take()
+    let returned: JoinCache = std.mem.replace<JoinCache>(mut st.cache, JoinCache { enabled: false })
+    cache = .Some(Box.new(move returned))
+    boxed.set(move st)
+    r.join_state = .Some(move boxed)
+}
+
+/// A smaller per-entry limit can invalidate even the most recently used build.
+priv fn JoinCache.trim(mut c: JoinCache, total: u64, each: u64) {
+    if c.used_bytes > each {
+        let entries: Vec<CacheEntry> = std.mem.replace(mut c.entries, [])
+        for e in move entries {
+            if e.bytes > each {
+                c.used_bytes -= e.bytes
+                c.evictions += 1
+            } else { c.entries.push(move e) }
+        }
+    }
+    c.evict_to(total)
+}
+
+/// Evicts least-recently-used entries until `used_bytes <= limit`.
+priv fn JoinCache.evict_to(mut c: JoinCache, limit: u64) {
+    while c.used_bytes > limit && c.entries.len() > 0 {
+        let oldest: u64 = 0
+        for i in 1..c.entries.len() {
+            if c.entries[i].last_used < c.entries[oldest].last_used { oldest = i }
+        }
+        if (try c.entries.remove(oldest)).ok() is .Some(gone) {
+            c.used_bytes = std.u64.saturating_sub(c.used_bytes, gone.bytes)
+            c.evictions += 1
+        } else { break }
+    }
+}
+
+/// Inserts or replaces an entry under `max_bytes` / `max_entry_bytes`, evicting LRU entries as needed.
+priv fn JoinCache.put(mut c: JoinCache, move entry: CacheEntry, max_bytes: u64, max_entry: u64) {
+    entry.bytes = entry.build.bytes + join_key_bytes(entry.key, entry.canon_order)
+    if !c.enabled || max_bytes == 0 || entry.bytes > max_entry || entry.bytes > max_bytes { return }
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == entry.key {
+            let old_bytes: u64 = c.entries[i].bytes
+            c.used_bytes = std.u64.saturating_sub(c.used_bytes, old_bytes)
+            c.used_bytes += entry.bytes
+            c.entries[i] = move entry
+            c.evict_to(max_bytes)
+            return
+        }
+    }
+    let room: u64 = std.u64.saturating_sub(max_bytes, entry.bytes)
+    c.evict_to(room)
+    if c.used_bytes + entry.bytes > max_bytes { return }
+    c.used_bytes += entry.bytes
+    c.entries.push(move entry)
+}
+
+/// Whether `t` is a lasting, snapshot-versioned, non-temporary Iceberg table safe for build reuse.
+priv fn is_cacheable_table(t: TableInfo, lake: Lake) -> bool {
+    if !is_lasting(t) || t.view.len() > 0 || t.placed || t.whole { return false }
+    if t.table.snapshot is .None { return false }
+    if lake.temp_table(t.path) is .Some(_) || lake.is_step_table(t.path) { return false }
+    if lake.kept.tables.any(|x: (str, str)| -> bool { x.1 == t.table.location }) { return false }
+    if lake.transitions.any(|x: (str, TableInfo)| -> bool { x.1.path == t.path }) { return false }
+    true
+}
+
+/// Effective cache limits for this query, respecting both configured caps and the query memory limit.
+priv fn cache_caps(r: Runner, c: JoinCache) -> (u64, u64) {
+    let mem: u64 = r.ctx.memory()
+    let total: u64 = if mem == std.u64.MAX { c.max_bytes } else { std.num.min(c.max_bytes, mem / 8) }
+    let each: u64 = std.num.min(c.max_entry_bytes, total)
+    (total, each)
+}
+
+/// Whether cross-query join build caching is active for `r`.
+priv fn join_cache_on(r: Runner) -> bool {
+    let .Some(b) = r.join_state else { return false }
+    let st: view JoinRunState = b.view()
+    st.cache.enabled && st.cache.max_bytes > 0 && r.opt.takes(.JoinCache) && !r.opt.verify && !r.within
+}
+
+// ---- Canonicalization ----
+
+priv fn table_key_of(t: tabular.Table) -> Option<TableKey> {
+    let .Some(snap) = t.snapshot else { return .None }
+    .Some(TableKey {
+        location: t.location.clone(),
+        version: t.version,
+        snapshot: snap.clone(),
+        fields: t.fields.clone(),
+        past: t.past.clone(),
+        specs: t.specs.clone(),
+        aliases: t.aliases.clone(),
+        mapped: t.mapped,
+        collations: t.collations.clone(),
+        reach: t.reach.clone(),
+        strict: t.strict,
+        typed: t.typed,
+    })
+}
+
+priv fn expr_has_param(e: exec.Ex) -> bool { e.op == .Param || e.args.any(|a: exec.Ex| -> bool { expr_has_param(a) }) }
+
+/// Extracts the hung input index from an [[Asked]] when it represents a hung join build.
+priv fn asked_hung(w: Work, what: Asked) -> Option<u64> {
+    match what {
+        .Hung { at } => .Some(at),
+        .Input { at, .. } if w.inputs[at].join is .Some(_) => .Some(at),
+        _ => .None,
+    }
+}
+
+/// Extracts the build-side join key expressions and NULL semantics for a region input.
+priv fn build_join_spec(r: Runner, w: Work, ids: Vec<u64>, hung_at: Option<u64>) -> Option<(Vec<exec.Ex>, exec.JoinNulls)> {
+    if hung_at is .Some(at) {
+        let .Some(j) = w.inputs[at].join else { return .None }
+        if j.nearest { return .None }
+        let nulls: exec.JoinNulls = if j.null_aware { .In } else if j.on.any(|e: exec.Ex| -> bool { e.op == .Same }) { .Equal } else { .Distinct }
+        let keys: Vec<exec.Ex> = extract_eq_keys(j.on, ids)
+        if keys.len() == 0 { return .None }
+        return .Some((move keys, nulls))
+    }
+    let nulls: exec.JoinNulls = if w.alike.any(|e: exec.Ex| -> bool { e.touches(ids) }) { .Equal } else { .Distinct }
+    let keys: Vec<exec.Ex> = []
+    for c in w.classes {
+        let has_in: Option<u64> = .None
+        let has_out: bool = false
+        for id in c {
+            if ids.contains(id) {
+                if has_in is .None { has_in = .Some(id) }
+            } else { has_out = true }
+        }
+        if has_in is .Some(id) && has_out {
+            let e: exec.Ex = exec.Ex.col(id, r.columns[id].typ)
+            if !keys.contains(e) { keys.push(move e) }
+        }
+    }
+    let others: Vec<exec.Ex> = [e.clone() for (e, _) in w.others]
+    for e in extract_eq_keys(others, ids) { if !keys.contains(e) { keys.push(e.clone()) } }
+    if keys.len() == 0 {
+        for inp in w.inputs {
+            let .Some(j) = inp.join else { continue }
+            if j.nearest { continue }
+            let more: Vec<exec.Ex> = extract_eq_keys(j.on, ids)
+            if more.len() == 0 { continue }
+            if j.null_aware { nulls = .In } else if j.on.any(|e: exec.Ex| -> bool { e.op == .Same }) { nulls = .Equal }
+            for e in move more { if !keys.contains(e) { keys.push(move e) } }
+        }
+    }
+    if keys.len() == 0 { return .None }
+    .Some((move keys, nulls))
+}
+
+priv fn extract_eq_keys(on: Vec<exec.Ex>, ids: Vec<u64>) -> Vec<exec.Ex> {
+    let out: Vec<exec.Ex> = []
+    for raw in on {
+        for e in key_parts(raw) {
+            if e.op != .Eq || e.args.len() != 2 { continue }
+            if e.args[0].column_list().len() == 0 || e.args[1].column_list().len() == 0 { continue }
+            if e.args[0].within(ids) && !e.args[1].touches(ids) {
+                if !out.contains(e.args[0]) { out.push(e.args[0].clone()) }
+            } else if e.args[1].within(ids) && !e.args[0].touches(ids) {
+                if !out.contains(e.args[1]) { out.push(e.args[1].clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Canonicalizes a single-table scan build pipeline `p` with output columns `ids` and optional
+/// computed key expressions `near`. Returns `(key, canon_order, query_by_canon)` where:
+/// - `canon_order[phys]` is the canonical output index at physical column `phys` of `[ids..., near...]`
+/// - `query_by_canon[c]` is the physical position in `[ids..., near...]` for canonical output `c`.
+priv fn canonical_build_key(
+    r: Runner,
+    p: Pipe,
+    ids: Vec<u64>,
+    near: Vec<exec.Ex>,
+    key_exprs: Vec<exec.Ex>,
+    key_nulls: exec.JoinNulls,
+) -> Option<(BuildCacheKey, Vec<u64>, Vec<u64>)> {
+    if !join_cache_on(r) || ids.len() == 0 || has_twice(ids) || key_exprs.len() == 0 { return .None }
+    let .Some(sb) = r.join_state else { return .None }
+    let st: view JoinRunState = sb.view()
+    if p.leading is .Some(_) || p.ranked is .Some(_) || p.best.len() > 0 { return .None }
+    let .Scan(d) = p.source else { return .None }
+    if d.narrowed || d.cut { return .None }
+    if d.table >= st.cacheable.len() || !st.cacheable[d.table] { return .None }
+    if !scan_is_cacheable(d) { return .None }
+    let tkey: TableKey = table_key_of(r.tables[d.table].table)?
+
+    // Canonicalize scan column ordering independent of query-local column IDs.
+    let n_scan: u64 = d.ids.len()
+    let col_keys: Vec<(str, u64)> = []
+    for i in 0..n_scan { col_keys.push((scan_col_sort_key(d.spec.columns[i], d.types[i]), i)) }
+    col_keys.sort_by(|a: (str, u64), b: (str, u64)| -> std.Ordering { a.0.cmp(b.0) })
+    let canon_of: Vec<u64> = Vec.filled<u64>(n_scan, 0)
+    let canon_cols: Vec<CanonCol> = []
+    for c in 0..n_scan {
+        let orig: u64 = col_keys[c].1
+        canon_of[orig] = c
+        canon_cols.push(make_canon_col(d.spec.columns[orig], d.types[orig]))
+    }
+
+    // Remap and sort scan-level ranges, members, and OR-range clauses.
+    let ranges: Vec<scan.IntRange> = [scan.IntRange { col: canon_of[x.col], ..x } for x in d.spec.ranges]
+    ranges.sort_by(|a: scan.IntRange, b: scan.IntRange| -> std.Ordering { range_sort_key(a).cmp(range_sort_key(b)) })
+    let members: Vec<scan.Members> = [m.for_col(canon_of[m.col]) for m in d.spec.members]
+    members.sort_by(|a: scan.Members, b: scan.Members| -> std.Ordering { a.col.cmp(b.col) })
+    let either: Vec<Vec<Vec<scan.IntRange>>> = []
+    for clause in d.spec.either {
+        let branches: Vec<Vec<scan.IntRange>> = []
+        for branch in clause {
+            let rs: Vec<scan.IntRange> = [scan.IntRange { col: canon_of[x.col], ..x } for x in branch]
+            rs.sort_by(|a: scan.IntRange, b: scan.IntRange| -> std.Ordering { range_sort_key(a).cmp(range_sort_key(b)) })
+            branches.push(move rs)
+        }
+        branches.sort_by(|a: Vec<scan.IntRange>, b: Vec<scan.IntRange>| -> std.Ordering { ranges_sort_key(a).cmp(ranges_sort_key(b)) })
+        either.push(move branches)
+    }
+    either.sort_by(|a: Vec<Vec<scan.IntRange>>, b: Vec<Vec<scan.IntRange>>| -> std.Ordering { clause_sort_key(a).cmp(clause_sort_key(b)) })
+
+    // Flattening filters and substituting computed columns loses evaluation order.
+    // A guard may be the only reason a subsequent cast or division succeeds.
+    let from_ids: Vec<u64> = d.ids.clone()
+    let to_exprs: Vec<exec.Ex> = [exec.Ex.col(canon_of[i], d.types[i]) for i in 0..n_scan]
+    let filters: Vec<exec.Ex> = []
+    for step in p.steps {
+        match step {
+            .Filter { all } => {
+                for e in all {
+                    if e.risky() || e.draws() || expr_has_param(e) { return .None }
+                    let ce: exec.Ex = e.replace(from_ids, to_exprs)
+                    if !all_cols_within(ce, n_scan) { return .None }
+                    filters.push(move ce)
+                }
+            }
+            .Compute { items } => {
+                for (id, e) in items {
+                    if e.risky() || e.draws() || expr_has_param(e) { return .None }
+                    let ce: exec.Ex = e.replace(from_ids, to_exprs)
+                    if !all_cols_within(ce, n_scan) { return .None }
+                    set_mapping(mut from_ids, mut to_exprs, id, move ce)
+                }
+            }
+            _ => return .None,
+        }
+    }
+    filters.sort_by(|a: exec.Ex, b: exec.Ex| -> std.Ordering { expr_sort_key(a).cmp(expr_sort_key(b)) })
+
+    // Canonicalize output columns `[ids..., near...]`.
+    let raw_outputs: Vec<exec.Ex> = []
+    for id in ids {
+        let ce: exec.Ex = lookup_mapping(from_ids, to_exprs, id)?
+        if ce.typ is .Nested(_) { return .None }
+        raw_outputs.push(move ce)
+    }
+    for e in near {
+        if e.risky() || e.draws() || expr_has_param(e) || e.typ is .Nested(_) { return .None }
+        let ce: exec.Ex = e.replace(from_ids, to_exprs)
+        if !all_cols_within(ce, n_scan) { return .None }
+        raw_outputs.push(move ce)
+    }
+    let n_out: u64 = raw_outputs.len()
+    let out_pairs: Vec<(str, u64)> = [(expr_sort_key(raw_outputs[i]), i) for i in 0..n_out]
+    out_pairs.sort_by(|a: (str, u64), b: (str, u64)| -> std.Ordering { a.0.cmp(b.0) })
+    let canon_outputs: Vec<exec.Ex> = []
+    let canon_order: Vec<u64> = Vec.filled<u64>(n_out, 0)
+    let query_by_canon: Vec<u64> = []
+    for c in 0..n_out {
+        let phys: u64 = out_pairs[c].1
+        canon_order[phys] = c
+        query_by_canon.push(phys)
+        canon_outputs.push(raw_outputs[phys].clone())
+    }
+
+    // Canonicalize join key expressions.
+    let canon_keys: Vec<exec.Ex> = []
+    for e in key_exprs {
+        if e.risky() || e.draws() || expr_has_param(e) || e.typ is .Nested(_) { return .None }
+        let ce: exec.Ex = e.replace(from_ids, to_exprs)
+        if !all_cols_within(ce, n_scan) { return .None }
+        canon_keys.push(move ce)
+    }
+    canon_keys.sort_by(|a: exec.Ex, b: exec.Ex| -> std.Ordering { expr_sort_key(a).cmp(expr_sort_key(b)) })
+
+    let key = BuildCacheKey {
+        session: st.session.clone(),
+        table: move tkey,
+        cols: move canon_cols,
+        ranges: move ranges,
+        members: move members,
+        either: move either,
+        filters: move filters,
+        outputs: move canon_outputs,
+        key_nulls: key_nulls,
+        key_exprs: move canon_keys,
+    }
+    .Some((move key, move canon_order, move query_by_canon))
+}
+
+priv fn scan_is_cacheable(d: ScanDraft) -> bool {
+    let s: view scan.ScanSpec = d.spec
+    if s.sieves.len() > 0 || s.inside.len() > 0 || s.among.len() > 0 || s.search.len() > 0 || s.nearest is .Some(_) { return false }
+    if s.all_rows || s.order is .Some(_) || s.parted is .Some(_) || s.place is .Some(_) || s.whole || s.only is .Some(_) { return false }
+    if s.numbers is .Some(_) || s.emit_ordered || s.reverse_rows || s.only_groups is .Some(_) || s.emit_trim is .Some(_) || s.limit_exact > 0 { return false }
+    for i in 0..s.columns.len() {
+        let c: view scan.Column = s.columns[i]
+        if c.known is .Some(_) || c.counted || c.once || c.measured || c.sought || c.tally.len() > 0 || c.areas.len() > 0 { return false }
+        if c.nested.len() > 0 || c.apart || c.levels || c.near is .Some(_) || c.flat is .Some(_) || c.part is .Some(_) || c.paths.len() > 0 || c.of is .Some(_) { return false }
+        if d.types[i] is .Nested(_) { return false }
+    }
+    true
+}
+
+priv fn make_canon_col(c: scan.Column, typ: exec.Type) -> CanonCol {
+    let one_of: Vec<Vec<u8>> = c.one_of.clone()
+    one_of.sort()
+    CanonCol {
+        field_id: c.field_id,
+        name: c.name.clone(),
+        kind: c.kind,
+        one_of: move one_of,
+        inherits: c.inherits,
+        scale: c.scale,
+        wide: c.wide,
+        uuid: c.uuid,
+        unit: c.unit,
+        aliases: c.aliases.clone(),
+        mapped: c.mapped,
+        inside: c.inside,
+        within: c.within.clone(),
+        within_or_null: c.within_or_null,
+        holds: c.holds.clone(),
+        dull_without: c.dull_without.clone(),
+        filled: c.filled,
+        only_null: c.only_null,
+        limits: c.limits,
+        step: c.step,
+        system: c.system.clone(),
+        typ: typ,
+    }
+}
+
+priv fn scan_col_sort_key(c: scan.Column, typ: exec.Type) -> str {
+    "${c.field_id}|${c.name}|${c.kind}|${c.scale}|${c.wide}|${c.uuid}|${typ.name()}|${c.only_null}|${c.one_of.len()}"
+}
+
+priv fn range_sort_key(x: scan.IntRange) -> str { "${x.col}|${x.lo}|${x.hi}|${x.or_null}|${x.but}" }
+
+priv fn ranges_sort_key(xs: Vec<scan.IntRange>) -> str { std.text.join([range_sort_key(x) for x in xs], ";") }
+
+priv fn clause_sort_key(xs: Vec<Vec<scan.IntRange>>) -> str { std.text.join([ranges_sort_key(b) for b in xs], "||") }
+
+priv fn expr_sort_key(e: exec.Ex) -> str { "${e.typ}|${e.op}|${e.v}|${e.w}|${e.s}|${e.describe()}" }
+
+priv fn all_cols_within(e: exec.Ex, limit: u64) -> bool {
+    if e.op == .Col { return e.v >= 0 && e.v.to_u64() < limit }
+    for a in e.args { if !all_cols_within(a, limit) { return false } }
+    true
+}
+
+priv fn set_mapping(mut from: Vec<u64>, mut to: Vec<exec.Ex>, id: u64, move e: exec.Ex) {
+    for i in 0..from.len() {
+        if from[i] == id {
+            to[i] = move e
+            return
+        }
+    }
+    from.push(id)
+    to.push(move e)
+}
+
+priv fn lookup_mapping(from: Vec<u64>, to: Vec<exec.Ex>, id: u64) -> Option<exec.Ex> {
+    for i in 0..from.len() { if from[i] == id { return .Some(to[i].clone()) } }
+    .None
+}
+
+// ---- Lookup, Capture, Settle & Reclaim ----
+
+/// A hit replaces the scan before it can consume its speculative reads. A second
+/// scan of this table can still need the same files.
+priv fn skip_build_reads(mut r: Runner, p: Pipe) {
+    let .Scan(d) = p.source else { return }
+    if r.stats[d.table].reads != 1 || r.ahead.len() + r.beside.len() + r.waiting.len() == 0 { return }
+    let files: Map<str, bool> = Map.new()
+    for e in r.stats[d.table].files { files.insert(e.url.clone(), true) }
+    r.ahead = without_build_files(std.mem.take(mut r.ahead), files)
+    r.beside = without_build_files(std.mem.take(mut r.beside), files)
+    r.waiting = without_build_files(std.mem.take(mut r.waiting), files)
+}
+
+priv fn without_build_files(move reads: Vec<scan.Coming>, files: Map<str, bool>) -> Vec<scan.Coming> {
+    let out: Vec<scan.Coming> = []
+    for c in move reads { if !files.contains(c.url) { out.push(move c) } }
+    out
+}
+
+/// Attempts to satisfy a region build `(p, ids, near)` from the cross-query join build cache.
+/// On a hit, installs the cached rows + equijoin indexes into `r.ctx` under the current query's
+/// column IDs (skipping both scanning and index construction) and returns `.Some(table)`.
+priv fn try_reuse_build(
+    mut r: Runner,
+    w: Work,
+    p: Pipe,
+    ids: Vec<u64>,
+    near: Vec<exec.Ex>,
+    hung_at: Option<u64>,
+    pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Clock } {
+    if !join_cache_on(r) { return .None }
+    let (key_exprs, key_nulls) = build_join_spec(r, w, ids, hung_at)?
+    try_reuse_with_spec(mut r, p, ids, near, key_exprs, key_nulls, pool)
+}
+
+/// Same as [[try_reuse_build]] for direct `joined(...)` builds with explicit key columns and NULL semantics.
+priv fn try_reuse_joined_build(
+    mut r: Runner,
+    p: Pipe,
+    ids: Vec<u64>,
+    key_cols: Vec<u64>,
+    nulls: exec.JoinNulls,
+    pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Clock } {
+    if !join_cache_on(r) || key_cols.len() == 0 { return .None }
+    let key_exprs: Vec<exec.Ex> = [exec.Ex.col(id, r.columns[id].typ) for id in key_cols]
+    try_reuse_with_spec(mut r, p, ids, [], key_exprs, nulls, pool)
+}
+
+priv fn try_reuse_with_spec(
+    mut r: Runner,
+    p: Pipe,
+    ids: Vec<u64>,
+    near: Vec<exec.Ex>,
+    key_exprs: Vec<exec.Ex>,
+    key_nulls: exec.JoinNulls,
+    pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Clock } {
+    let (key, _, query_by_canon) = canonical_build_key(r, p, ids, near, key_exprs, key_nulls)?
+    let label: str = if p.source is .Scan(d) { r.table_name(d) } else { "build" }
+    let .Some(boxed) = std.mem.take(mut r.join_state) else { return .None }
+    let st: JoinRunState = boxed.take()
+
+    // First check if an earlier join in this same query already borrowed the identical build.
+    for i in 0..st.borrowed.len() {
+        if st.borrowed[i].key != key { continue }
+        let begin: Since = begun(r, "reuse join build $label", pool)
+        let new_items: Vec<(u64, exec.Ex)> = [(new_id(mut r, e.typ), e.clone()) for e in near]
+        let all_query_ids: Vec<u64> = ids.clone()
+        for (id, _) in new_items { all_query_ids.push(id) }
+        let to_ids: Vec<u64> = [all_query_ids[query_by_canon[c]] for c in st.borrowed[i].canon_order]
+        let t: u64 = r.ctx.rename(st.borrowed[i].table, st.borrowed[i].table_ids.clone(), to_ids)
+        if new_items.len() > 0 { note_keyed(mut r, new_items, t) }
+        keep(mut r, p, ids, t)
+        skip_build_reads(mut r, p)
+        st.hits += 1
+        st.cache.hits += 1
+        boxed.set(move st)
+        r.join_state = .Some(move boxed)
+        let nrows: u64 = r.ctx.rows(t)
+        let nidx: u64 = r.ctx.index_count_for(t)
+        r.trace.push("join build cache hit: $label ($nrows rows, $nidx indexes)")
+        noted(mut r, "reuse join build $label", begin, nrows, [], pool)
+        return .Some(t)
+    }
+
+    // Look up in the cross-query cache.
+    let found: Option<u64> = .None
+    for i in 0..st.cache.entries.len() {
+        if st.cache.entries[i].key == key { found = .Some(i); break }
+    }
+    let .Some(slot) = found else {
+        boxed.set(move st)
+        r.join_state = .Some(move boxed)
+        return .None
+    }
+    let .Some(entry) = (try st.cache.entries.remove(slot)).ok() else {
+        boxed.set(move st)
+        r.join_state = .Some(move boxed)
+        return .None
+    }
+    st.cache.used_bytes = std.u64.saturating_sub(st.cache.used_bytes, entry.bytes)
+    st.cache.clock += 1
+    let used_at: u64 = st.cache.clock
+
+    let begin: Since = begun(r, "reuse join build $label", pool)
+    let new_items: Vec<(u64, exec.Ex)> = [(new_id(mut r, e.typ), e.clone()) for e in near]
+    let all_query_ids: Vec<u64> = ids.clone()
+    for (id, _) in new_items { all_query_ids.push(id) }
+    let table_ids: Vec<u64> = [all_query_ids[query_by_canon[c]] for c in entry.canon_order]
+    let base_cols: u64 = table_ids.len()
+    let (t, _) = r.ctx.import_build(move entry.build, table_ids)
+    if new_items.len() > 0 { note_keyed(mut r, new_items, t) }
+    keep(mut r, p, ids, t)
+    skip_build_reads(mut r, p)
+    st.borrowed.push(BorrowedBuild {
+        key: move entry.key,
+        canon_order: move entry.canon_order,
+        table: t,
+        base_cols: base_cols,
+        last_used: used_at,
+        table_ids: move table_ids,
+    })
+    st.hits += 1
+    st.cache.hits += 1
+    boxed.set(move st)
+    r.join_state = .Some(move boxed)
+    let nrows: u64 = r.ctx.rows(t)
+    let nidx: u64 = r.ctx.index_count_for(t)
+    r.trace.push("join build cache hit: $label ($nrows rows, $nidx indexes)")
+    noted(mut r, "reuse join build $label", begin, nrows, [], pool)
+    .Some(t)
+}
+
+/// Records a cacheable build that missed so [[settle_join_cache]] can export it once its index is built.
+priv fn note_build_candidate(
+    mut r: Runner,
+    w: Work,
+    p: Pipe,
+    ids: Vec<u64>,
+    near: Vec<exec.Ex>,
+    hung_at: Option<u64>,
+    table: u64,
+) {
+    if !join_cache_on(r) { return }
+    let .Some((key_exprs, key_nulls)) = build_join_spec(r, w, ids, hung_at) else { return }
+    note_candidate_with_spec(mut r, p, ids, near, key_exprs, key_nulls, table)
+}
+
+/// Same as [[note_build_candidate]] for direct `joined(...)` builds.
+priv fn note_joined_candidate(
+    mut r: Runner,
+    p: Pipe,
+    ids: Vec<u64>,
+    key_cols: Vec<u64>,
+    nulls: exec.JoinNulls,
+    table: u64,
+) {
+    if !join_cache_on(r) || key_cols.len() == 0 { return }
+    let key_exprs: Vec<exec.Ex> = [exec.Ex.col(id, r.columns[id].typ) for id in key_cols]
+    note_candidate_with_spec(mut r, p, ids, [], key_exprs, nulls, table)
+}
+
+priv fn note_candidate_with_spec(
+    mut r: Runner,
+    p: Pipe,
+    ids: Vec<u64>,
+    near: Vec<exec.Ex>,
+    key_exprs: Vec<exec.Ex>,
+    key_nulls: exec.JoinNulls,
+    table: u64,
+) {
+    let .Some((key, canon_order, _)) = canonical_build_key(r, p, ids, near, key_exprs, key_nulls) else { return }
+    let .Some(boxed) = std.mem.take(mut r.join_state) else { return }
+    let st: JoinRunState = boxed.take()
+    if st.borrowed.any(|x: BorrowedBuild| -> bool { x.key == key }) || st.candidates.any(|c: JoinCandidate| -> bool { c.key == key }) {
+        boxed.set(move st)
+        r.join_state = .Some(move boxed)
+        return
+    }
+    let label: str = if p.source is .Scan(d) { r.table_name(d) } else { "build" }
+    st.misses += 1
+    st.cache.misses += 1
+    r.trace.push("join build cache miss: $label")
+    let (total, max_entry) = cache_caps(r, st.cache)
+    let bytes: u64 = r.ctx.table_row_bytes(table)
+    // Held rows can't be spilled, so all candidates of a query together stay within the cache's own limit.
+    if bytes <= std.u64.saturating_sub(max_entry, join_key_bytes(key, canon_order)) && bytes <= std.u64.saturating_sub(total, st.held) {
+        st.held += bytes
+        r.ctx.hold(table)
+        st.candidates.push(JoinCandidate {
+            key: move key,
+            canon_order: move canon_order,
+            table: table,
+            base_cols: ids.len() + near.len(),
+        })
+    }
+    boxed.set(move st)
+    r.join_state = .Some(move boxed)
+}
+
+/// Called right before `r.ctx.keep_only(answer_table)`: returns borrowed cached builds and exports
+/// newly indexed candidate builds into `r.join_state`'s cache.
+priv fn settle_join_cache(mut r: Runner, answer_table: u64) {
+    let .Some(boxed) = std.mem.take(mut r.join_state) else { return }
+    let st: JoinRunState = boxed.take()
+    if st.settled {
+        boxed.set(move st)
+        r.join_state = .Some(move boxed)
+        return
+    }
+    st.settled = true
+    let (max_bytes, max_entry) = cache_caps(r, st.cache)
+    let borrowed: Vec<BorrowedBuild> = std.mem.replace<Vec<BorrowedBuild>>(mut st.borrowed, [])
+    for x in move borrowed {
+        let take: bool = !r.ctx.shares_store(x.table, answer_table)
+        r.ctx.unhold(x.table)
+        if r.ctx.export_build(x.table, x.base_cols, max_entry, take) is .Some(built) {
+            st.cache.put(move CacheEntry { key: move x.key, canon_order: move x.canon_order, build: move built, last_used: x.last_used }, max_bytes, max_entry)
+        }
+    }
+    let candidates: Vec<JoinCandidate> = std.mem.replace<Vec<JoinCandidate>>(mut st.candidates, [])
+    for c in move candidates {
+        let take: bool = !r.ctx.shares_store(c.table, answer_table)
+        r.ctx.unhold(c.table)
+        if r.ctx.export_build(c.table, c.base_cols, max_entry, take) is .Some(built) {
+            st.cache.clock += 1
+            let stamp: u64 = st.cache.clock
+            st.cache.put(move CacheEntry { key: move c.key, canon_order: move c.canon_order, build: move built, last_used: stamp }, max_bytes, max_entry)
+        }
+    }
+    boxed.set(move st)
+    r.join_state = .Some(move boxed)
+}
+
+/// Called on error/cancellation paths so borrowed cached builds are cleanly returned to `r.join_state`'s cache.
+priv fn reclaim_join_cache(mut r: Runner) {
+    let .Some(boxed) = std.mem.take(mut r.join_state) else { return }
+    let st: JoinRunState = boxed.take()
+    if st.settled {
+        boxed.set(move st)
+        r.join_state = .Some(move boxed)
+        return
+    }
+    st.settled = true
+    let (max_bytes, max_entry) = cache_caps(r, st.cache)
+    let borrowed: Vec<BorrowedBuild> = std.mem.replace<Vec<BorrowedBuild>>(mut st.borrowed, [])
+    for x in move borrowed {
+        r.ctx.unhold(x.table)
+        if r.ctx.export_build(x.table, x.base_cols, max_entry, true) is .Some(built) {
+            st.cache.put(move CacheEntry { key: move x.key, canon_order: move x.canon_order, build: move built, last_used: x.last_used }, max_bytes, max_entry)
+        }
+    }
+    let candidates: Vec<JoinCandidate> = std.mem.replace<Vec<JoinCandidate>>(mut st.candidates, [])
+    for c in move candidates { r.ctx.unhold(c.table) }
+    boxed.set(move st)
+    r.join_state = .Some(move boxed)
+}

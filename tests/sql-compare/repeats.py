@@ -38,9 +38,9 @@ def query():
     if r<.85: return f'select count(*), sum(a.k), max(b.c{c}) from rp a join rp b on a.k = b.k + 1 where a.{where.replace(" and c"," and a.c").replace(" and k"," and a.k").replace(" and p"," and a.p")}'
     return f'select count(*), max(c{c}), min(c{c}) from rp'
 some=[query() for _ in range(max(N//3,1))]; asked=[R.choice(some) if R.random()<.8 else query() for _ in range(N)]
-def ours(qs):
+def ours(qs,*options):
     with tempfile.NamedTemporaryFile() as f:
-        r=subprocess.run([B,'--folder',W,'--profile-output',f.name,'; '.join(qs)],capture_output=True,text=True,timeout=300)
+        r=subprocess.run([B,*options,'--folder',W,'--profile-output',f.name,'; '.join(qs)],capture_output=True,text=True,timeout=300)
         if r.returncode: sys.exit(r.stderr)
         files=[]
         for l in open(f.name):
@@ -52,12 +52,15 @@ def ours(qs):
             walk(json.loads(l)['spans'][0]); files.append(sorted(seen))
     # A header and a row for each.
     return [l.split(',') for l in r.stdout.strip().split('\n')[1::2]],files
-answers,files=ours(asked); bad=0; alone={}
+# Reuse may omit a build scan. Compare every answer with and without reuse,
+# and keep the exact manifest pruning check on the run that performs every scan.
+answers,_=ours(asked)
+uncached,files=ours(asked,'--without','join-cache'); bad=0; alone={}
 for i,q in enumerate(asked):
     want=['' if v is None else str(v) for v in con.execute(q).fetchone()]
     got=['' if v=='NULL' else v for v in answers[i]]
-    if q not in alone and len(alone)<25: alone[q]=ours([q])[1][0]
-    if got!=want or files[i]!=alone.get(q,files[i]):
+    if q not in alone and len(alone)<25: alone[q]=ours([q],'--without','join-cache')[1][0]
+    if got!=want or answers[i]!=uncached[i] or files[i]!=alone.get(q,files[i]):
         bad+=1
-        if bad<5: print('BAD',i,q,want,got,files[i],alone.get(q))
+        if bad<5: print('BAD',i,q,want,got,uncached[i],files[i],alone.get(q))
 print(f'{SEED}: {N} queries, {len(alone)} also alone, {bad} bad'); sys.exit(bad>0)

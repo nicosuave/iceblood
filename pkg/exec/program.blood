@@ -2593,9 +2593,66 @@ pub fn Prog.number_rows(mut p: Prog, cx: Context) needs { std.tasks.Tasks } {
 
 pub fn Codes.number(mut c: Codes, cx: Context) needs { std.tasks.Tasks } {
     let rows: view Rows = cx.stores[c.store]
+    if rows.n >= WIDE_BUILD && cx.workers > 1 && c.cols.len() == 1 {
+        let col: view Col = rows.cols[c.cols[0]]
+        if col.typ.is_bytes() && !col.nulls && col.dict < cx.dicts.len() && !cx.dicts[col.dict].repeats {
+            let dlen: u64 = cx.dicts[col.dict].len()
+            if dlen > 0 && dlen <= 16_384 {
+                let (codes, first): (Vec<i64>, Vec<i64>) = codes_dict_small(col.vals, dlen, cx.workers)
+                c.codes = move codes
+                c.rows = move first
+                return
+            }
+        }
+    }
     let (codes, first): (Vec<i64>, Vec<i64>) = if rows.n >= WIDE_BUILD && cx.workers > 1 { codes_wide(rows, c.cols, cx.workers) } else { make_codes(rows, c.cols) }
     c.codes = move codes
     c.rows = move first
+}
+
+/// Stretch length for small-table numbering: at most `workers * 4` stretches (or `workers` when the table is large), rounded up to `HASHED`.
+priv fn code_stretch(n: u64, table: u64, workers: u64) -> u64 {
+    let mult: u64 = if table > 2_048 { 1 } else { 4 }
+    let parts: u64 = std.num.max(workers, 1) * mult
+    let raw: u64 = (n + parts - 1) / parts
+    std.num.max((raw + HASHED - 1) / HASHED, 1) * HASHED
+}
+
+/// Numbers a single non-null unified dictionary column (`vals` in `0..dlen`) without a bounds scan or packing pass.
+@overflow(wrap)
+priv fn codes_dict_small(vals: [i64], dlen: u64, workers: u64) -> (Vec<i64>, Vec<i64>) needs { std.tasks.Tasks } {
+    let n: u64 = vals.len()
+    let stretch: u64 = code_stretch(n, dlen, workers)
+    let stretches: Vec<u64> = [k * stretch for k in 0..(n + stretch - 1) / stretch]
+    let parts: Vec<Vec<u32>> = std.tasks.par_map_dynamic<u64, Vec<u32>>(stretches, 1, |from: u64| -> Vec<u32> {
+        let end: u64 = std.num.min(n, from + stretch)
+        let local: Vec<u32> = Vec.filled<u32>(dlen, NONE)
+        for i in from..end {
+            let c: u64 = vals[i].to_u64()
+            if local[c] == NONE { local[c] = i.to_u32() }
+        }
+        local
+    })
+    let earliest: Vec<u32> = Vec.filled<u32>(dlen, NONE)
+    for loc in parts {
+        for c in 0..dlen { if earliest[c] == NONE && loc[c] != NONE { earliest[c] = loc[c] } }
+    }
+    let present: Vec<(u32, u64)> = []
+    for c in 0..dlen { if earliest[c] != NONE { present.push((earliest[c], c)) } }
+    present.sort_by { (a: (u32, u64), b: (u32, u64)) -> Ordering => a.0.cmp(b.0) }
+    let first: Vec<i64> = Vec.with_capacity<i64>(present.len())
+    let remap: Vec<i64> = Vec.filled<i64>(dlen, 0)
+    for r in 0..present.len() {
+        let (row, c): (u32, u64) = present[r]
+        first.push(row.to_i64())
+        remap[c] = r.to_i64()
+    }
+    let codes: Vec<i64> = Vec.filled<i64>(n, 0)
+    std.tasks.par_for_chunks_mut<i64>(mut codes.slice_mut(0, n), stretch, |k: u64, mut out: [i64]| {
+        let from: u64 = k * stretch
+        for i in 0..out.len() { out[i] = remap[vals[from + i].to_u64()] }
+    })
+    (move codes, move first)
 }
 
 /// Numbers the different values of `cols`, in the order they first come in, and returns each row's number and each number's
@@ -2628,11 +2685,32 @@ priv fn make_codes(rows: Rows, cols: Vec<u64>) -> (Vec<i64>, Vec<i64>) {
 /// [[make_codes]] with every worker.
 @overflow(wrap)
 priv fn codes_wide(rows: Rows, cols: Vec<u64>, workers: u64) -> (Vec<i64>, Vec<i64>) needs { std.tasks.Tasks } {
-    let g: Groups = Groups.new(cols.len(), direct_bits(rows.n, false))
-    g.expect(std.tasks.par_map<u64, (i64, i64)>(cols, |c: u64| -> (i64, i64) { bounds(rows.cols[c]) }), rows.n, false)
-    let gid: Vec<u32> = g.fill_wide(rows, cols, workers)
     let n: u64 = rows.n
-    if gid.len() == 0 { return ([i.to_i64() for i in 0..n], [i.to_i64() for i in 0..n]) }
+    let g: Groups = Groups.new(cols.len(), direct_bits(n, false))
+    let jobs: Vec<(u64, u64)> = []
+    for c in cols { for k in 0..(n + RANKED - 1) / RANKED { jobs.push((c, k * RANKED)) } }
+    let ends: Vec<(i64, i64)> = std.tasks.par_map_dynamic<(u64, u64), (i64, i64)>(jobs, 1, |j: (u64, u64)| -> (i64, i64) { rows.cols[j.0].bounds_in(j.1, std.num.min(j.1 + RANKED, n)) })
+    let whole: Vec<(i64, i64)> = [(std.i64.MAX, std.i64.MIN) for _ in cols]
+    for q in 0..ends.len() {
+        let at: u64 = q * cols.len() / ends.len()
+        whole[at] = (std.num.min(whole[at].0, ends[q].0), std.num.max(whole[at].1, ends[q].1))
+    }
+    g.expect(whole, n, false)
+    if g.direct {
+        let size: u64 = 1
+        for w in g.width { size <<= w }
+        if size <= 16_384 { return codes_direct_small(g, rows, cols, size, workers) }
+    }
+    let gid: Vec<u32> = g.fill_wide(rows, cols, workers)
+    if gid.len() == 0 {
+        let out: Vec<i64> = Vec.filled<i64>(n, 0)
+        std.tasks.par_for_chunks_mut<i64>(mut out.slice_mut(0, n), HASHED, |k: u64, mut dst: [i64]| {
+            let from: u64 = k * HASHED
+            for i in 0..dst.len() { dst[i] = (from + i).to_i64() }
+        })
+        let first: Vec<i64> = out.clone()
+        return (move out, move first)
+    }
     let codes: Vec<i64> = Vec.filled<i64>(n, 0)
     std.tasks.par_for_chunks_mut<i64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [i64]| { for i in 0..out.len() { out[i] = gid[k * HASHED + i].to_i64() } })
     // Numbers go up in the order of the first rows, so each stretch has those of a range.
@@ -2640,6 +2718,58 @@ priv fn codes_wide(rows: Rows, cols: Vec<u64>, workers: u64) -> (Vec<i64>, Vec<i
     for i in 0..n {
         if first.len() == g.n { break }
         if gid[i].to_u64() == first.len() { first.push(i.to_i64()) }
+    }
+    (move codes, move first)
+}
+
+/// Numbers rows whose packed keys fit in a small direct table (`<= 16_384` places) in at most two parallel passes.
+@overflow(wrap)
+priv fn codes_direct_small(g: Groups, rows: Rows, cols: Vec<u64>, size: u64, workers: u64) -> (Vec<i64>, Vec<i64>) needs { std.tasks.Tasks } {
+    let n: u64 = rows.n
+    let stretch: u64 = code_stretch(n, size, workers)
+    let nulls: bool = false
+    for c in cols { nulls = nulls || rows.cols[c].nulls }
+    let codes: Vec<i64> = Vec.filled<i64>(n, 0)
+    let seen_box: std.sync.Mutex<Vec<(u64, Vec<u32>)>> = std.sync.Mutex.new([])
+    std.tasks.par_for_chunks_mut<i64>(mut codes.slice_mut(0, n), stretch, |k: u64, mut out: [i64]| {
+        let from: u64 = k * stretch
+        let buf: Vec<u64> = Vec.filled<u64>(std.num.min(HASHED, out.len()), 0)
+        let local: Vec<u32> = Vec.filled<u32>(size, NONE)
+        let at: u64 = 0
+        while at < out.len() {
+            let m: u64 = std.num.min(HASHED, out.len() - at)
+            code_rows(g, rows, cols, nulls, from + at, mut buf.slice_mut(0, m))
+            for i in 0..m {
+                let c: u64 = buf[i]
+                out[at + i] = c.to_i64()
+                if local[c] == NONE { local[c] = (from + at + i).to_u32() }
+            }
+            at += m
+        }
+        seen_box.with(|mut list: Vec<(u64, Vec<u32>)>| { list.push((k, std.mem.take(mut local))) })
+    })
+    let parts: Vec<(u64, Vec<u32>)> = std.sync.Mutex.into_inner(move seen_box)
+    parts.sort_by { (a: (u64, Vec<u32>), b: (u64, Vec<u32>)) -> Ordering => a.0.cmp(b.0) }
+    let earliest: Vec<u32> = Vec.filled<u32>(size, NONE)
+    for (_, loc) in parts {
+        for c in 0..size { if earliest[c] == NONE && loc[c] != NONE { earliest[c] = loc[c] } }
+    }
+    let present: Vec<(u32, u64)> = []
+    for c in 0..size { if earliest[c] != NONE { present.push((earliest[c], c)) } }
+    present.sort_by { (a: (u32, u64), b: (u32, u64)) -> Ordering => a.0.cmp(b.0) }
+    let first: Vec<i64> = Vec.with_capacity<i64>(present.len())
+    let remap: Vec<i64> = Vec.filled<i64>(size, 0)
+    let identity: bool = true
+    for r in 0..present.len() {
+        let (row, c): (u32, u64) = present[r]
+        first.push(row.to_i64())
+        remap[c] = r.to_i64()
+        if c != r { identity = false }
+    }
+    if !identity {
+        std.tasks.par_for_chunks_mut<i64>(mut codes.slice_mut(0, n), stretch, |_k: u64, mut out: [i64]| {
+            for x in mut out { x = remap[x.to_u64()] }
+        })
     }
     (move codes, move first)
 }

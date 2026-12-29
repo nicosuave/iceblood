@@ -1,0 +1,295 @@
+/// Export and import of immutable hash join build tables and their equijoin indexes across queries.
+///
+/// A cached build owns its stored rows, private copies of the string dictionaries its columns
+/// reference, any auxiliary key columns (`highs` for 128-bit keys and `numbered` for short-text
+/// integer keys), and pre-built equijoin [[Index]]es. Probe state (`Worker.touched`, probe
+/// registers, `Context.told`) remains strictly private to each consuming query.
+namespace exec
+
+/// An immutable hash join build table and its equijoin index(es), extracted from a [[Context]].
+pub struct CachedBuild {
+    /// Stored rows (in-memory only: `chunks` and `pieces` are empty).
+    priv rows: Rows,
+    /// Dedicated string dictionaries referenced by `rows.cols`, indexed `0..dicts.len()`.
+    priv dicts: Vec<parquet.StrTable>,
+    /// Projected column count (`0..base_cols`); columns from `base_cols` on are auxiliary.
+    priv base_cols: u64,
+    /// Auxiliary high-word columns as `(source_col, high_col)` within `rows.cols`.
+    priv highs: Vec<(u64, u64)>,
+    /// Auxiliary text-as-number key columns as `(source_col, number_col)` within `rows.cols`.
+    priv numbered: Vec<(u64, u64)>,
+    /// Pre-built equijoin indexes (`by is .None`, `second is .None`) over `rows`, with `store = 0`.
+    priv indexes: Vec<Index>,
+    /// Whether `numbered` columns and any indexes over them were built with `numbers_keys` enabled.
+    priv numbers_keys: bool,
+    /// Memory footprint in bytes (columns, dictionaries, and indexes).
+    pub bytes: u64,
+}
+
+pub fn CachedBuild.rows(b: CachedBuild) -> u64 { b.rows.n }
+
+pub fn CachedBuild.index_count(b: CachedBuild) -> u64 { b.indexes.len() }
+
+/// Whether two tables in `cx` share the same underlying row store.
+pub fn Context.shares_store(cx: Context, a: u64, b: u64) -> bool {
+    a < cx.tables.len() && b < cx.tables.len() && cx.tables[a].store == cx.tables[b].store
+}
+
+/// Releases one hold placed by [[Context.hold]] on `table`'s store without dropping its rows.
+pub fn Context.unhold(mut cx: Context, table: u64) {
+    if table >= cx.tables.len() { return }
+    let store: u64 = cx.tables[table].store
+    for i in 0..cx.held_on.len() {
+        if cx.held_on[i] == store {
+            let _ = (try cx.held_on.remove(i)).ok()
+            return
+        }
+    }
+}
+
+/// Counts equijoin indexes (`by is .None`, `second is .None`) built over `table`'s store.
+pub fn Context.index_count_for(cx: Context, table: u64) -> u64 {
+    if table >= cx.tables.len() { return 0 }
+    let store: u64 = cx.tables[table].store
+    let n: u64 = 0
+    for ix in cx.indexes { if ix.store == store && ix.by is .None && ix.second is .None { n += 1 } }
+    n
+}
+
+/// Estimated in-memory bytes of `table`'s stored columns and referenced dictionaries, or `u64.MAX` if spilled.
+pub fn Context.table_row_bytes(cx: Context, table: u64) -> u64 {
+    if table >= cx.tables.len() { return std.u64.MAX }
+    let store: u64 = cx.tables[table].store
+    if store >= cx.stores.len() || cx.stores[store].chunks.len() > 0 || cx.stores[store].pieces.len() > 0 { return std.u64.MAX }
+    let out: u64 = 0
+    let seen: Vec<u64> = []
+    for c in cx.stores[store].cols {
+        out += c.bytes()
+        if c.typ.is_bytes() && c.dict < cx.dicts.len() && !seen.contains(c.dict) {
+            seen.push(c.dict)
+            out += cx.dicts[c.dict].size()
+        }
+    }
+    out
+}
+
+/// Exports `table`'s in-memory rows (`0..base_cols` plus auxiliary key columns) and equijoin
+/// indexes when at least one equijoin index exists and total memory fits `max_bytes`.
+/// When `take` is true, moves columns, indexes, and unshared dictionaries out without copying.
+pub fn Context.export_build(mut cx: Context, table: u64, base_cols: u64, max_bytes: u64, take: bool) -> Option<CachedBuild> {
+    if table >= cx.tables.len() { return .None }
+    let store: u64 = cx.tables[table].store
+    if store >= cx.stores.len() { return .None }
+    if cx.stores[store].chunks.len() > 0 || cx.stores[store].pieces.len() > 0 { return .None }
+    let total_cols: u64 = cx.stores[store].cols.len()
+    if total_cols < base_cols { return .None }
+    for c in 0..base_cols {
+        if cx.stores[store].cols[c].typ is .Nested(_) { return .None }
+    }
+    let idx_slots: Vec<u64> = select_equi_indexes(cx, store)
+    if idx_slots.len() == 0 { return .None }
+    let (kept_cols, col_map, highs, numbered) = collect_kept_cols(cx, store, base_cols, total_cols, idx_slots)?
+    // Verify no indexed text column still has un-unified duplicate dictionary entries.
+    for i in idx_slots {
+        for c in cx.indexes[i].cols {
+            let col: view Col = cx.stores[store].cols[c]
+            if col.typ.is_bytes() && (col.dict >= cx.dicts.len() || cx.dicts[col.dict].repeats) { return .None }
+        }
+    }
+    let (dict_ids, dict_map) = collect_dicts(cx, store, kept_cols)?
+    let bytes: u64 = estimate_build_bytes(cx, store, kept_cols, dict_ids, idx_slots) + (highs.cap() + numbered.cap()) * 16
+    if bytes > max_bytes { return .None }
+
+    let out_dicts: Vec<parquet.StrTable> = []
+    for d in dict_ids {
+        if take && dict_sole_owner(cx, store, d) {
+            out_dicts.push(std.mem.replace<parquet.StrTable>(mut cx.dicts[d], parquet.StrTable.new()))
+        } else {
+            out_dicts.push(cx.dicts[d].clone())
+        }
+    }
+    let out_cols: Vec<Col> = []
+    for orig in kept_cols {
+        let col: Col = if take {
+            std.mem.replace<Col>(mut cx.stores[store].cols[orig], Col.new(.Int, 0))
+        } else {
+            cx.stores[store].cols[orig].clone()
+        }
+        if col.typ.is_bytes() { col.dict = dict_map.lookup(col.dict) ?? 0 }
+        out_cols.push(move col)
+    }
+    let row_count: u64 = cx.stores[store].n
+    if take { cx.stores[store] = Rows { n: 0, cols: [] } }
+
+    let out_indexes: Vec<Index> = []
+    if take {
+        let prev: Vec<Index> = std.mem.replace<Vec<Index>>(mut cx.indexes, [])
+        let pos: u64 = 0
+        for ix in move prev {
+            if idx_slots.contains(pos) {
+                let moved: Index = move ix
+                moved.store = 0
+                moved.cols = [col_map[c] ?? 0 for c in moved.cols]
+                out_indexes.push(move moved)
+            } else {
+                cx.indexes.push(move ix)
+            }
+            pos += 1
+        }
+    } else {
+        for i in idx_slots {
+            let cloned: Index = cx.indexes[i].clone()
+            cloned.store = 0
+            cloned.cols = [col_map[c] ?? 0 for c in cloned.cols]
+            out_indexes.push(move cloned)
+        }
+    }
+
+    .Some(CachedBuild {
+        rows: Rows { n: row_count, cols: move out_cols },
+        dicts: move out_dicts,
+        base_cols: base_cols,
+        highs: move highs,
+        numbered: move numbered,
+        indexes: move out_indexes,
+        numbers_keys: cx.numbers_keys,
+        bytes: bytes,
+    })
+}
+
+/// Installs a cached build into `cx` under column numbers `ids` (`ids.len() == b.base_cols`),
+/// marks its store held so operators cannot mutate or discard it, and restores its compatible
+/// equijoin indexes. Returns `(table_id, store_id)`.
+pub fn Context.import_build(mut cx: Context, move b: CachedBuild, ids: Vec<u64>) -> (u64, u64) requires ids.len() == b.base_cols {
+    let CachedBuild { rows, dicts, base_cols: _, highs, numbered, indexes, numbers_keys, bytes: _ } = move b
+    let dict_base: u64 = cx.dicts.len()
+    for d in move dicts { cx.dicts.push(move d) }
+    let r: Rows = move rows
+    for c in mut r.cols {
+        if c.typ.is_bytes() { c.dict += dict_base }
+    }
+    let store: u64 = cx.stores.len()
+    cx.stores.push(move r)
+    cx.tables.push(Table { store: store, ids: ids.clone() })
+    let table: u64 = cx.tables.len() - 1
+    cx.held_on.push(store)
+
+    for (src, dst) in highs { cx.highs.push((store, src, dst)) }
+    let allow_numbered: bool = cx.numbers_keys && numbers_keys
+    let numbered_cols: Vec<u64> = []
+    if allow_numbered {
+        for (src, dst) in numbered {
+            cx.numbered.push((store, src, dst))
+            numbered_cols.push(dst)
+        }
+    } else {
+        for (_, dst) in numbered { numbered_cols.push(dst) }
+    }
+    for ix in move indexes {
+        if !allow_numbered && ix.cols.any(|c: u64| -> bool { numbered_cols.contains(c) }) { continue }
+        let installed: Index = move ix
+        installed.store = store
+        cx.indexes.push(move installed)
+    }
+    (table, store)
+}
+
+/// Equijoin index positions in `cx.indexes` for `store`, preferring non-bare over bare when both exist for the same key columns.
+priv fn select_equi_indexes(cx: Context, store: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..cx.indexes.len() {
+        let ix: view Index = cx.indexes[i]
+        if ix.store != store || ix.by is .Some(_) || ix.second is .Some(_) { continue }
+        if ix.bare && has_full_index(cx, store, ix.cols) { continue }
+        let dup: bool = false
+        for prev in out { if cx.indexes[prev].cols == ix.cols && cx.indexes[prev].bare == ix.bare { dup = true } }
+        if !dup { out.push(i) }
+    }
+    out
+}
+
+priv fn has_full_index(cx: Context, store: u64, cols: Vec<u64>) -> bool {
+    for ix in cx.indexes {
+        if ix.store == store && ix.by is .None && ix.second is .None && !ix.bare && ix.cols == cols { return true }
+    }
+    false
+}
+
+/// Collects `0..base_cols` plus any `highs`/`numbered` columns referenced by `idx_slots`, compacting their positions.
+priv fn collect_kept_cols(cx: Context, store: u64, base_cols: u64, total_cols: u64, idx_slots: Vec<u64>) -> Option<(Vec<u64>, Vec<Option<u64>>, Vec<(u64, u64)>, Vec<(u64, u64)>)> {
+    let kept: Vec<u64> = [c for c in 0..base_cols]
+    let map: Vec<Option<u64>> = Vec.filled<Option<u64>>(total_cols, .None)
+    for c in 0..base_cols { map[c] = .Some(c) }
+    let highs: Vec<(u64, u64)> = []
+    let numbered: Vec<(u64, u64)> = []
+    for i in idx_slots {
+        for c in cx.indexes[i].cols {
+            if c >= total_cols { return .None }
+            if map[c] is .Some(_) { continue }
+            if find_pair(cx.highs, store, c) is .Some(src) && src < base_cols {
+                let dst: u64 = kept.len()
+                kept.push(c)
+                map[c] = .Some(dst)
+                highs.push((src, dst))
+                continue
+            }
+            if find_pair(cx.numbered, store, c) is .Some(src) && src < base_cols {
+                let dst: u64 = kept.len()
+                kept.push(c)
+                map[c] = .Some(dst)
+                numbered.push((src, dst))
+                continue
+            }
+            return .None
+        }
+    }
+    .Some((move kept, move map, move highs, move numbered))
+}
+
+priv fn find_pair(pairs: Vec<(u64, u64, u64)>, store: u64, dst: u64) -> Option<u64> {
+    for (s, src, d) in pairs { if s == store && d == dst { return .Some(src) } }
+    .None
+}
+
+/// Unique dictionary indices used by `kept_cols` and their remapping to `0..dicts.len()`.
+priv fn collect_dicts(cx: Context, store: u64, kept_cols: Vec<u64>) -> Option<(Vec<u64>, Map<u64, u64>)> {
+    let ids: Vec<u64> = []
+    let map: Map<u64, u64> = Map.new()
+    for c in kept_cols {
+        let col: view Col = cx.stores[store].cols[c]
+        if !col.typ.is_bytes() { continue }
+        if col.dict >= cx.dicts.len() { return .None }
+        if map.contains(col.dict) { continue }
+        map.insert(col.dict, ids.len())
+        ids.push(col.dict)
+    }
+    .Some((move ids, move map))
+}
+
+priv fn estimate_build_bytes(cx: Context, store: u64, kept_cols: Vec<u64>, dict_ids: Vec<u64>, idx_slots: Vec<u64>) -> u64 {
+    let out: u64 = kept_cols.len() * std.mem.size_of<Col>() + dict_ids.len() * std.mem.size_of<parquet.StrTable>() + idx_slots.len() * std.mem.size_of<Index>()
+    for c in kept_cols {
+        let col: view Col = cx.stores[store].cols[c]
+        out += (col.vals.cap() + col.high.cap() + col.valid.cap()) * 8
+    }
+    for d in dict_ids { out += cx.dicts[d].size() }
+    for i in idx_slots {
+        let ix: view Index = cx.indexes[i]
+        out += ix.groups.size() + (ix.cols.cap() + ix.values.cap()) * 8
+        out += (ix.first.cap() + ix.starts.cap() + ix.list.cap() + ix.ends.cap()) * 4
+    }
+    out
+}
+
+/// Whether no store other than `store` and no `nest` references dictionary `dict`.
+priv fn dict_sole_owner(cx: Context, store: u64, dict: u64) -> bool {
+    if dict == 0 { return false }
+    if cx.nests.any(|x: Nest| -> bool { x.dict == dict || x.names.contains(.Shared(dict)) }) { return false }
+    for s in 0..cx.stores.len() {
+        if s == store { continue }
+        for c in cx.stores[s].cols {
+            if c.typ.is_bytes() && c.dict == dict && (c.vals.len() > 0 || cx.stores[s].pieces.len() > 0) { return false }
+        }
+    }
+    true
+}

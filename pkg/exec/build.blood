@@ -10,6 +10,9 @@ priv const WIDE_BUILD: u64 = 65_536
 /// Rows hashed at a time.
 priv const HASHED: u64 = 16_384
 
+/// Above this size [[Groups.fill_wide]] scans `codes` per range instead of holding 12 bytes a row in `HashesApart`.
+priv const APART_MAX: u64 = 4_194_304
+
 /// Rows that a range couldn't settle itself.
 priv struct Leftover {
     /// How many rows have the key of an earlier one.
@@ -115,6 +118,37 @@ priv fn fill_slots(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, packed: bool, ma
             }
         }
         from += n
+    }
+}
+
+/// Puts rows in range `r` of the hash table, from stretches already split by range.
+@overflow(wrap)
+priv fn fill_slots_apart(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, split: Vec<HashesApart>, packed: bool, mask: u64, bits: u64, r: u64, mut slots: [u64], mut out: Leftover) {
+    std.slice.fill<u64>(mut slots, FREE)
+    let start: u64 = r << bits
+    for s in split {
+        let (from, to): (u64, u64) = (s.ends[r].to_u64(), s.ends[r + 1].to_u64())
+        for j in from..to {
+            let i: u64 = s.rows[j].to_u64()
+            let h: u64 = s.codes[j]
+            let at: u64 = (h & mask) - start
+            loop {
+                if at == slots.len() {
+                    out.late.push(i.to_u32())
+                    break
+                }
+                let e: u64 = slots[at]
+                if e == FREE {
+                    slots[at] = (h & 0xffff_ffff_0000_0000) | i
+                    break
+                }
+                if (e ^ h) >> 32 == 0 && same_key(rows, cols, codes, packed, e & 0xffff_ffff, i) {
+                    out.same += 1
+                    break
+                }
+                at += 1
+            }
+        }
     }
 }
 
@@ -225,14 +259,19 @@ pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64)
     }
     let codes: Vec<u64> = Vec.filled<u64>(n, 0)
     let shape: view Groups = g
-    std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| { code_rows(shape, rows, cols, nulls, k * HASHED, mut out) })
     let bits: u64 = std.u64.trailing_zeros(size)
     let split: u64 = std.num.min(bits_for(workers - 1), std.u64.saturating_sub(bits, 10))
     bits -= split
     let left: std.sync.Mutex<Vec<Leftover>> = std.sync.Mutex.new([])
     if g.direct {
-        let stretches: Vec<u64> = [k * HASHED for k in 0..(n + HASHED - 1) / HASHED]
-        let reach: Vec<CodeSpan> = std.tasks.par_map_dynamic<u64, CodeSpan>(stretches, 1, |from: u64| -> CodeSpan { reach_of(codes[from..std.num.min(n, from + HASHED)], from) })
+        let spans_box: std.sync.Mutex<Vec<CodeSpan>> = std.sync.Mutex.new([])
+        std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| {
+            code_rows(shape, rows, cols, nulls, k * HASHED, mut out)
+            let sp: CodeSpan = reach_of(out, k * HASHED)
+            spans_box.with(|mut list: Vec<CodeSpan>| { list.push(sp) })
+        })
+        let reach: Vec<CodeSpan> = std.sync.Mutex.into_inner(move spans_box)
+        reach.sort_by { (a: CodeSpan, b: CodeSpan) -> Ordering => a.from.cmp(b.from) }
         let table: Vec<u32> = std.mem.replace<Vec<u32>>(mut g.table, [])
         std.tasks.par_for_chunks_mut<u32>(mut table.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u32]| {
             let mine = Leftover { same: 0, late: [] }
@@ -241,13 +280,27 @@ pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64)
         })
         g.table = move table
     } else {
+        std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| { code_rows(shape, rows, cols, nulls, k * HASHED, mut out) })
         let slots: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.slots, [])
         let packed: bool = g.packed
-        std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
-            let mine = Leftover { same: 0, late: [] }
-            fill_slots(rows, cols, codes, packed, size - 1, bits, r, mut out, mut mine)
-            hand_in(left, mut mine)
-        })
+        if n <= APART_MAX {
+            let ranges: u64 = size >> bits
+            let stretches: Vec<u64> = [k * HASHED for k in 0..(n + HASHED - 1) / HASHED]
+            let apart: Vec<HashesApart> = std.tasks.par_map_dynamic<u64, HashesApart>(stretches, 1, |from: u64| -> HashesApart {
+                hashes_apart(codes[from..std.num.min(n, from + HASHED)], from, size - 1, bits, ranges)
+            })
+            std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+                let mine = Leftover { same: 0, late: [] }
+                fill_slots_apart(rows, cols, codes, apart, packed, size - 1, bits, r, mut out, mut mine)
+                hand_in(left, mut mine)
+            })
+        } else {
+            std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+                let mine = Leftover { same: 0, late: [] }
+                fill_slots(rows, cols, codes, packed, size - 1, bits, r, mut out, mut mine)
+                hand_in(left, mut mine)
+            })
+        }
         g.slots = move slots
     }
     let rest: Vec<Leftover> = std.sync.Mutex.into_inner(move left)

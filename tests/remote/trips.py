@@ -86,6 +86,24 @@ for n,rows,waits,DELAY in ('one',1000,1,.15),('few',5000,1,.15),('many',60000,3,
 DELAY=.15
 a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,1)
 _,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),2)
+# With no data cache a second probe must fetch its own files, but even speculative
+# read-ahead must leave the reused build alone. The uncached pair is the control.
+def join_reads():
+    # Small files would be held in full by the separate footer cache.
+    table("dim", 1, 80000)
+    table("fact", 1, 400000)
+    first = "select sum(o.a),max(c.b) from fact o join dim c on o.a % 80000 = c.a where c.b <> 'q' and o.a >= 0"
+    both = first + "; " + first.replace(">= 0", ">= 1000")
+    def reads(sql, *opts):
+        rows, _, paths = run(sql, "--cache-memory", "0", *opts)
+        return rows, sum("/dim/data/" in p for p in paths), sum("/fact/data/" in p for p in paths)
+    _, builds, probes = reads(first)
+    rows, warm, again = reads(both)
+    reference, cold, _ = reads(both, "--without", "join-cache")
+    check("cached join answers", rows, reference)
+    check("remote build was read once", builds > 0 and warm == builds and cold > warm, True)
+    check("second probe read its own files", again > probes, True)
+join_reads()
 # Concurrent scans of large tables: after the footers, column requests of every table are sent before any of them is answered.
 import numpy as np
 want=[]

@@ -152,6 +152,8 @@ pub struct Lake {
     priv requires_caller: bool = false,
     /// Whether `writes` is off only for this caller.
     priv lent_writes: bool = false,
+    /// Reusable immutable hash join builds across queries: see join_cache.blood.
+    priv join_cache: Option<Box<JoinCache>> = .None,
 }
 
 pub fn Lake.folder(root: str) -> Lake { Lake { root: root.clone(), space: [], rest: [], open: true } }
@@ -362,6 +364,8 @@ priv fn open_each(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> 
 pub struct Prepared {
     pub statement: Statement,
     pub tables: Vec<TableInfo>,
+    /// Join build caching metadata when the query is deterministic and reads cacheable tables.
+    priv join_meta: Option<Box<JoinMeta>> = .None,
 }
 
 /// Parses `text`, opens its tables in `lake`, and plans it.
@@ -412,14 +416,24 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, lake, pool, opt)?
     let luck: exec.Luck = lake.lucky()
     let s: Statement = bind(q, tables, known, pivots, lake.now(), luck, clocks, lake.caller) catch { e => fail located(text, e) }
-    if lake.recalls { lake.recall_query(names, text, known, tables, s.sown || s.luck != luck) }
+    let drew: bool = s.sown || s.luck != luck
+    if lake.recalls { lake.recall_query(names, text, known, tables, drew) }
+    let views_timed: bool = tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).timed })
+    let volatile: bool = names.timed || views_timed || drew || lake.numbers.len() > 0 || names.pivots.len() > 0
+    let cacheable: Vec<bool> = if volatile { [] } else { [is_cacheable_table(t, lake) for t in tables] }
+    let join_meta: Option<Box<JoinMeta>> = if !volatile && cacheable.any(|b: bool| -> bool { b }) {
+        .Some(Box.new(JoinMeta {
+            cacheable: move cacheable,
+            session: SessionKey { zone: lake.kept.zone.clone(), collation: lake.kept.collation.clone(), dividing: lake.kept.dividing, numbers_keys: opt.takes(.IdKeys) },
+        }))
+    } else { .None }
     lake.sow(s)
     s.numbers = lake.numbering()
     pool.trace.end(binding)
     check_stopped(pool)?
     let better: u64 = pool.trace.begin("optimize")
     defer pool.trace.end(better)
-    let p = Prepared { statement: optimize(s, opt), tables: move tables }
+    let p = Prepared { statement: optimize(s, opt), tables: move tables, join_meta: move join_meta }
     pool.trace.end(better)
     check_stopped(pool)?
     lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) }
@@ -603,7 +617,8 @@ pub fn Prepared.run(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions) -> 
 pub fn Prepared.run_within(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, measure: bool = false) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    p.run_as(pool, opt, memory, dir, true, measure)?
+    let none: Option<Box<JoinCache>> = .None
+    p.run_as(mut none, pool, opt, memory, dir, true, measure)?
 }
 
 /// The same, but unless it is to be `whole` the answer may stay on disk, for [[Answer.open_piece]]. Then
@@ -611,18 +626,26 @@ pub fn Prepared.run_within(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptio
 pub fn Prepared.run_keeping(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    p.run_as(pool, opt, memory, dir, whole, false, outlet, flow)?
+    let none: Option<Box<JoinCache>> = .None
+    p.run_as(mut none, pool, opt, memory, dir, whole, false, outlet, flow)?
 }
 
-priv fn Prepared.run_as(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+/// Like [[Prepared.run_keeping]], borrowing and updating `cache` for cross-query hash join build reuse.
+priv fn run_prepared_with_cache(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool = false, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    p.run_as(mut cache, pool, opt, memory, dir, whole, measure, outlet, flow)?
+}
+
+priv fn Prepared.run_as(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     pool.heed()
     defer pool.unheed()
-    p.run_heeding(pool, opt, memory, dir, whole, measure, outlet, flow) catch { e => fail stopped_or(e, pool) }
+    p.run_heeding(mut cache, pool, opt, memory, dir, whole, measure, outlet, flow) catch { e => fail stopped_or(e, pool) }
 }
 
-priv fn Prepared.run_heeding(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet>, flow: Option<view std.sync.Shared<exec.Flow>>) -> Answer
+priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, outlet: Option<view exec.Outlet>, flow: Option<view std.sync.Shared<exec.Flow>>) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     // What a recording asks for costs a look at the clock for each batch and step.
@@ -645,8 +668,8 @@ priv fn Prepared.run_heeding(p: Prepared, pool: objstore.Pool, opt: scan.ScanOpt
     else if with_small_order(settled ?? asked, stats) is .Some(x) { settled = .Some(move x) }
     pool.trace.end(applying)
     match settled {
-        .Some(s) => run_bound(s, p.tables, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
-        .None => run_bound(asked, p.tables, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
+        .Some(s) => run_bound(s, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
+        .None => run_bound(asked, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow)?,
     }
 }
 
@@ -656,7 +679,7 @@ priv const LEAST_FETCHED: u64 = 67_108_864
 /// About what two encoded row groups take, which is how many may wait for each worker.
 priv const ENCODED_BYTES: u64 = 16_777_216
 
-priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
+priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<JoinMeta>>, mut cache: Option<Box<JoinCache>>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let setting: u64 = pool.trace.begin("set up")
@@ -676,6 +699,7 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
         pool.spills_to(ctx.temporary())
     }
     let r: Runner = new_runner(s, tables, move stats, move ctx, within)
+    init_join_run(mut r, join_meta, mut cache, opt)
     if watched {
         r.ctx.measure = true
         r.opt.measure = true
@@ -688,6 +712,7 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
     let heading: Option<exec.Heading> = if flow is .Some(_) && outlet is .None { heading_of(s, tables) } else { .None }
     let done: Result<(u64, Vec<u64>), exec.Error> = if flow is .Some(f) && heading is .Some(h) { try run_flowing(s, mut r, pool, whole, f, h, mut order) } else { try run_statement(s, mut r, pool, whole, outlet, mut order) }
     pool.trace.end(running)
+    finish_join_run(mut r, mut cache)
     // Numbers that were taken stay so, whatever became of the statement.
     if numbered { pool.sequences.with(|mut s: Vec<sequence.Sequence>| { s = r.ctx.lent() }) }
     // Numbers that a statement took before it failed are gone too, as in Postgres.
@@ -705,6 +730,12 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
         }
         .Err(e) => { fail located("", e) }
     }
+}
+
+/// Settles cached join builds before `keep_only` drops intermediate tables and indexes.
+priv fn finish_statement(mut r: Runner, t: u64) {
+    settle_join_cache(mut r, t)
+    r.ctx.keep_only(t)
 }
 
 /// [[run_statement]] with rows that may leave through `f` meanwhile.
@@ -766,14 +797,14 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
     }
     if plan is .Sort { input, keys, limit: .None, offset: 0 } && keys.len() > 0 && !has_twice(ids) && r.opt.takes(.SortElim) {
         if sort_elim(mut r, input, keys, .None, 0, pool)? is .Some(t) {
-            r.ctx.keep_only(t)
+            finish_statement(mut r, t)
             return (t, move ids)
         }
     }
     if outlet is .Some(o) && plan is .Sort { input, keys, limit: .None, offset: 0 } && !has_twice(ids) {
         let from: Pipe = lower(mut r, input, [], pool)?
         if in_file_order(mut r, from, input.outputs(), keys, .None, 0, pool)? is .Some(t) {
-            r.ctx.keep_only(t)
+            finish_statement(mut r, t)
             return (t, move ids)
         }
         let t: u64 = store(mut r, from, input.outputs(), pool, .None, .Some([k.id for k in keys]), if keys.len() > 0 { .Some(keys[0].clone()) } else { .None })?
@@ -782,13 +813,13 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
             noted(mut r, "sort and write", begin, r.ctx.rows(t), [], pool)
             t = literal_rows(mut r, ids, [], pool)?
         } else { t = exec.sort(mut r.ctx, t, keys, .None, 0, .Some(pool.halted()))? }
-        r.ctx.keep_only(t)
+        finish_statement(mut r, t)
         return (t, move ids)
     }
     if !whole && outlet is .None && plan is .Sort { input, keys, limit: .None, offset: 0 } && keys.len() > 0 && !has_twice(ids) {
         let from: Pipe = lower(mut r, input, [], pool)?
         if in_file_order(mut r, from, input.outputs(), keys, .None, 0, pool)? is .Some(t) {
-            r.ctx.keep_only(t)
+            finish_statement(mut r, t)
             return (t, move ids)
         }
         let t: u64 = store(mut r, from, input.outputs(), pool, .None, .None, .Some(keys[0].clone()))?
@@ -798,7 +829,7 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
             t = exec.sort(mut r.ctx, t, keys, .None, 0, .Some(pool.halted()))?
             noted(mut r, "sort", begin, r.ctx.rows(t), [], pool)
         }
-        r.ctx.keep_only(t)
+        finish_statement(mut r, t)
         return (t, move ids)
     }
     if plan is .Project { input, items } && input is .Cut { .. } && all_columns(items) {
@@ -817,7 +848,7 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
         let w: Pipe = lower(mut r, plan, [], pool)?
         store(mut r, w, ids, pool, to, s.by_number)?
     }
-    r.ctx.keep_only(t)
+    finish_statement(mut r, t)
     if whole { r.ctx.load(t)? }
     (t, move ids)
 }

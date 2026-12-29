@@ -1,0 +1,366 @@
+/// Cross-query hash join build cache tests: hit/miss, scan & index skipping, invalidation,
+/// eviction, canonicalization, safety bypasses, and equivalence with `--without join-cache`.
+namespace engine
+
+priv struct RunNote {
+    priv text: str,
+    priv hits: u64,
+    priv misses: u64,
+    priv built: u64,
+    priv reused: u64,
+    priv scans: Vec<str>,
+    priv trace: Vec<str>,
+}
+
+priv fn run_note(
+    mut lake: Lake,
+    pool: objstore.Pool,
+    sql_text: str,
+    off: u64 = 0,
+    memory: u64 = std.u64.MAX,
+) -> RunNote needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = execute(sql_text, [], mut lake, pool, Limits { memory: memory, dir: lake.root.clone(), scan: scan.ScanOptions { workers: 2, off: off } })?
+    defer a.close()
+    let rows: Vec<str> = [std.text.join([a.show(r, c) for c in 0..a.names.len()], ",") for r in 0..a.rows()]
+    RunNote {
+        text: std.text.join(rows, ";"),
+        hits: a.join_cache_hits(),
+        misses: a.join_cache_misses(),
+        built: a.indexes_built(),
+        reused: a.indexes_reused(),
+        scans: [name.clone() for (name, _) in a.scans()],
+        trace: a.trace(),
+    }
+}
+
+priv fn make_orders_customers(d: str) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let _ = told_in(d, "CREATE TABLE customers AS SELECT i AS id, CASE WHEN i % 4 = 0 THEN 'enterprise' ELSE 'retail' END AS segment, CASE i % 3 WHEN 0 THEN 'west' WHEN 1 THEN 'east' ELSE 'eu' END AS region, i % 5 AS tier, TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (i % 24) HOUR AS created_at FROM range(400) r(i)")?
+    let _ = told_in(d, "CREATE TABLE orders AS SELECT i AS id, i % 400 AS customer_id, DATE '2026-01-01' + CAST((i % 90) AS INTEGER) AS order_date, (i % 100) + 1 AS amount FROM range(20000) r(i)")?
+}
+
+test "repeated hash join across date windows skips build scan and index build and matches without join-cache" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_orders_customers(d)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let off: u64 = scan.shortcut_bit("join-cache") ?? 0
+        assert off != 0
+
+        let q_jan: str = "SELECT c.region, sum(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+        let q_feb: str = "SELECT c.region, sum(o.amount) AS total FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-02-01' AND o.order_date < DATE '2026-03-01' GROUP BY c.region ORDER BY c.region"
+
+        // First query: cache miss — scans both tables and builds the hash index.
+        let r1: RunNote = run_note(mut lake, pool, q_jan)?
+        assert r1.misses == 1 && r1.hits == 0
+        assert r1.built >= 1
+        assert r1.scans.any(|s: str| -> bool { s.contains("customers") })
+        assert r1.scans.any(|s: str| -> bool { s.contains("orders") })
+        assert r1.trace.any(|t: str| -> bool { t.contains("join build cache miss") })
+
+        // Second query (February): cache hit — skips scanning customers AND skips rebuilding its index.
+        let r2: RunNote = run_note(mut lake, pool, q_feb)?
+        assert r2.hits == 1 && r2.misses == 0
+        assert r2.built == 0 && r2.reused >= 1
+        assert !r2.scans.any(|s: str| -> bool { s.contains("customers") })
+        assert r2.scans.any(|s: str| -> bool { s.contains("orders") })
+        assert r2.trace.any(|t: str| -> bool { t.contains("join build cache hit") })
+        assert r1.text != r2.text
+
+        // Compare bit-for-bit against `--without join-cache`.
+        let r1_off: RunNote = run_note(mut lake, pool, q_jan, off)?
+        let r2_off: RunNote = run_note(mut lake, pool, q_feb, off)?
+        assert r1.text == r1_off.text
+        assert r2.text == r2_off.text
+        assert r1_off.hits == 0 && r2_off.hits == 0
+        assert r2_off.scans.any(|s: str| -> bool { s.contains("customers") })
+        assert r2_off.built >= 1
+
+        // EXPLAIN ANALYZE reports the reused build step on a cache hit.
+        let exp: RunNote = run_note(mut lake, pool, "EXPLAIN ANALYZE $q_feb")?
+        assert exp.text.contains("reuse join build")
+
+        let st: JoinCacheStats = lake.join_cache_stats()
+        assert st.misses == 1 && st.hits >= 2 && st.entries == 1 && st.bytes > 0
+    }
+}
+
+test "join build cache misses on build filter change and build table commit, but still hits after probe table commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_orders_customers(d)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let off: u64 = scan.shortcut_bit("join-cache") ?? 0
+
+        let q_ent: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+        let q_ret: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'retail' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+
+        let a1: RunNote = run_note(mut lake, pool, q_ent)?
+        assert a1.misses == 1 && a1.hits == 0
+
+        // Different filter on customers -> miss.
+        let a2: RunNote = run_note(mut lake, pool, q_ret)?
+        assert a2.misses == 1 && a2.hits == 0
+        assert a2.text == run_note(mut lake, pool, q_ret, off)?.text
+
+        // Commit to orders only -> customers snapshot is unchanged, so customers build STILL hits.
+        let _ = run_note(mut lake, pool, "INSERT INTO orders VALUES (99999, 0, DATE '2026-01-15', 5000)")?
+        let a3: RunNote = run_note(mut lake, pool, q_ent)?
+        assert a3.hits == 1 && a3.misses == 0 && a3.built == 0
+        assert !a3.scans.any(|s: str| -> bool { s.contains("customers") })
+        assert a3.text != a1.text
+        assert a3.text == run_note(mut lake, pool, q_ent, off)?.text
+
+        // Commit to customers -> snapshot ID advances, so customers build MUST miss and reflect new data.
+        let _ = run_note(mut lake, pool, "UPDATE customers SET region = 'apac' WHERE id = 0")?
+        let a4: RunNote = run_note(mut lake, pool, q_ent)?
+        assert a4.misses == 1 && a4.hits == 0
+        assert a4.scans.any(|s: str| -> bool { s.contains("customers") })
+        assert a4.text.contains("apac")
+        assert a4.text == run_note(mut lake, pool, q_ent, off)?.text
+
+        // Subsequent query on the updated snapshot hits again.
+        let q_mar: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-03-01' AND o.order_date < DATE '2026-04-01' GROUP BY c.region ORDER BY c.region"
+        let a5: RunNote = run_note(mut lake, pool, q_mar)?
+        assert a5.hits == 1 && a5.misses == 0 && a5.built == 0
+        assert a5.text == run_note(mut lake, pool, q_mar, off)?.text
+    }
+}
+
+test "join build cache canonicalizes column IDs and query shapes, and misses on projection, null semantics, or timezone change" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_orders_customers(d)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let off: u64 = scan.shortcut_bit("join-cache") ?? 0
+
+        // Query 1: sum(o.amount) with one orders predicate.
+        let q1: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+        let r1: RunNote = run_note(mut lake, pool, q1)?
+        assert r1.misses == 1 && r1.hits == 0
+
+        // Query 2: different binder column IDs, different aggregate, extra orders predicate, reversed join & WHERE order -> HIT.
+        let q2: str = "SELECT count(*), c.region, max(o.amount) FROM customers c JOIN orders o ON c.id = o.customer_id WHERE o.amount > 10 AND o.order_date >= DATE '2026-02-01' AND c.segment = 'enterprise' GROUP BY c.region ORDER BY c.region"
+        let r2: RunNote = run_note(mut lake, pool, q2)?
+        assert r2.hits == 1 && r2.misses == 0 && r2.built == 0
+        assert r2.text == run_note(mut lake, pool, q2, off)?.text
+
+        // Different projected column from customers (`c.tier`) -> MISS.
+        let q_proj: str = "SELECT c.region, c.tier, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region, c.tier ORDER BY c.region, c.tier"
+        let r_proj: RunNote = run_note(mut lake, pool, q_proj)?
+        assert r_proj.misses == 1 && r_proj.hits == 0
+        assert r_proj.text == run_note(mut lake, pool, q_proj, off)?.text
+
+        // Different join key NULL semantics (`IS NOT DISTINCT FROM` vs `=`) -> MISS, and second IS NOT DISTINCT FROM -> HIT.
+        let _ = run_note(mut lake, pool, "INSERT INTO customers VALUES (NULL, 'enterprise', 'nullreg', 0, TIMESTAMP '2026-01-01 00:00:00')")?
+        let _ = run_note(mut lake, pool, "INSERT INTO orders VALUES (88888, NULL, DATE '2026-01-10', 777), (88889, NULL, DATE '2026-02-10', 333)")?
+        let q_eq: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+        let q_ndf1: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id IS NOT DISTINCT FROM c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+        let q_ndf2: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id IS NOT DISTINCT FROM c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-02-01' AND o.order_date < DATE '2026-03-01' GROUP BY c.region ORDER BY c.region"
+        let r_eq: RunNote = run_note(mut lake, pool, q_eq)?
+        assert r_eq.misses == 1 && r_eq.hits == 0 && !r_eq.text.contains("nullreg")
+        let r_ndf1: RunNote = run_note(mut lake, pool, q_ndf1)?
+        assert r_ndf1.misses == 1 && r_ndf1.hits == 0 && r_ndf1.text.contains("nullreg,777")
+        assert r_ndf1.text == run_note(mut lake, pool, q_ndf1, off)?.text
+        let r_ndf2: RunNote = run_note(mut lake, pool, q_ndf2)?
+        assert r_ndf2.hits == 1 && r_ndf2.misses == 0 && r_ndf2.built == 0 && r_ndf2.text.contains("nullreg,333")
+        assert r_ndf2.text == run_note(mut lake, pool, q_ndf2, off)?.text
+
+        // Session timezone change -> MISS.
+        let _ = run_note(mut lake, pool, "SET TimeZone = 'America/New_York'")?
+        let r_tz: RunNote = run_note(mut lake, pool, q_eq)?
+        assert r_tz.misses == 1 && r_tz.hits == 0
+        assert r_tz.text == run_note(mut lake, pool, q_eq, off)?.text
+    }
+}
+
+test "join build cache bypasses volatile expressions, transactions, and temporary tables" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_orders_customers(d)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        // Prime cache with a deterministic query.
+        let q_det: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+        let r0: RunNote = run_note(mut lake, pool, q_det)?
+        assert r0.misses == 1
+
+        // Volatile expressions bypass the cache completely.
+        let q_rand: str = "SELECT c.region, count(*) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND random() >= 0.0 GROUP BY c.region ORDER BY c.region"
+        let q_now: str = "SELECT c.region, count(*) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND CAST(c.created_at AS TIMESTAMPTZ) <= now() GROUP BY c.region ORDER BY c.region"
+        let q_today: str = "SELECT c.region, count(*) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date <= current_date GROUP BY c.region ORDER BY c.region"
+        let r_rand: RunNote = run_note(mut lake, pool, q_rand)?
+        let r_now: RunNote = run_note(mut lake, pool, q_now)?
+        let r_today: RunNote = run_note(mut lake, pool, q_today)?
+        assert r_rand.hits == 0 && r_rand.misses == 0
+        assert r_now.hits == 0 && r_now.misses == 0
+        assert r_today.hits == 0 && r_today.misses == 0
+
+        // Active transaction bypasses the cache.
+        let _ = run_note(mut lake, pool, "BEGIN")?
+        let r_tx: RunNote = run_note(mut lake, pool, q_det)?
+        assert r_tx.hits == 0 && r_tx.misses == 0
+        let _ = run_note(mut lake, pool, "ROLLBACK")?
+
+        // Temporary table as build side bypasses the cache.
+        let _ = run_note(mut lake, pool, "SET temp_directory = '$d/tmp'")?
+        let _ = run_note(mut lake, pool, "CREATE TEMP TABLE tmp_c AS SELECT id, region FROM customers WHERE segment = 'enterprise'")?
+        let q_tmp: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN tmp_c c ON o.customer_id = c.id WHERE o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+        let r_tmp1: RunNote = run_note(mut lake, pool, q_tmp)?
+        let r_tmp2: RunNote = run_note(mut lake, pool, q_tmp)?
+        assert r_tmp1.hits == 0 && r_tmp1.misses == 0
+        assert r_tmp2.hits == 0 && r_tmp2.misses == 0
+    }
+}
+
+test "join build cache respects memory cap with LRU eviction and rebuilds cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_orders_customers(d)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let off: u64 = scan.shortcut_bit("join-cache") ?? 0
+
+        let q_a: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'enterprise' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+        let q_b: str = "SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE c.segment = 'retail' AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region"
+
+        // Populate build A and measure its exact footprint.
+        let a1: RunNote = run_note(mut lake, pool, q_a)?
+        assert a1.misses == 1
+        let st1: JoinCacheStats = lake.join_cache_stats()
+        assert st1.entries == 1 && st1.bytes > 0
+
+        // Cap cache to fit one larger build (retail has 3x as many rows as enterprise) but not both.
+        let b1: RunNote = run_note(mut lake, pool, q_b)?
+        assert b1.misses == 1
+        let st2: JoinCacheStats = lake.join_cache_stats()
+        assert st2.entries == 2 && st2.bytes > st1.bytes
+        let tight: u64 = st2.bytes - st1.bytes + 1
+        lake.set_join_cache_limit(tight)
+        let st_ev: JoinCacheStats = lake.join_cache_stats()
+        assert st_ev.entries == 1 && st_ev.evictions >= 1 && st_ev.bytes <= tight
+
+        // Build A was LRU and got evicted: re-running A cleanly misses, rebuilds, and evicts B.
+        let a2: RunNote = run_note(mut lake, pool, q_a)?
+        assert a2.misses == 1 && a2.hits == 0 && a2.built >= 1
+        assert a2.text == run_note(mut lake, pool, q_a, off)?.text
+        assert lake.join_cache_stats().evictions >= 2
+
+        // Explicit clear empties the cache.
+        lake.clear_join_cache()
+        let st_clr: JoinCacheStats = lake.join_cache_stats()
+        assert st_clr.entries == 0 && st_clr.bytes == 0
+    }
+}
+
+test "join build cache keeps probe state private across LEFT, SEMI, ANTI, and RIGHT joins and never caches narrowed builds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_orders_customers(d)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let off: u64 = scan.shortcut_bit("join-cache") ?? 0
+
+        // LEFT, RIGHT, SEMI, ANTI joins sharing the same filtered customers build across different order windows.
+        let pairs: Vec<(str, str)> = [
+            (
+                "SELECT c.region, count(o.id) FROM orders o LEFT JOIN customers c ON o.customer_id = c.id AND c.segment = 'enterprise' WHERE o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' GROUP BY c.region ORDER BY c.region NULLS FIRST",
+                "SELECT c.region, count(o.id) FROM orders o LEFT JOIN customers c ON o.customer_id = c.id AND c.segment = 'enterprise' WHERE o.order_date >= DATE '2026-02-01' AND o.order_date < DATE '2026-03-01' GROUP BY c.region ORDER BY c.region NULLS FIRST",
+            ),
+            (
+                "SELECT c.region, count(o.id), max(o.amount + c.tier) FROM orders o RIGHT JOIN customers c ON o.customer_id = c.id AND o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-01-05' WHERE c.segment = 'enterprise' GROUP BY c.region ORDER BY c.region",
+                "SELECT c.region, count(o.id), max(o.amount + c.tier) FROM orders o RIGHT JOIN customers c ON o.customer_id = c.id AND o.order_date >= DATE '2026-02-01' AND o.order_date < DATE '2026-02-05' WHERE c.segment = 'enterprise' GROUP BY c.region ORDER BY c.region",
+            ),
+            (
+                "SELECT count(*), sum(o.amount) FROM orders o WHERE o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' AND EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer_id AND c.segment = 'enterprise' AND c.tier < o.amount)",
+                "SELECT count(*), sum(o.amount) FROM orders o WHERE o.order_date >= DATE '2026-02-01' AND o.order_date < DATE '2026-03-01' AND EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer_id AND c.segment = 'enterprise' AND c.tier < o.amount)",
+            ),
+            (
+                "SELECT count(*), sum(o.amount) FROM orders o WHERE o.order_date >= DATE '2026-01-01' AND o.order_date < DATE '2026-02-01' AND NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer_id AND c.segment = 'enterprise' AND c.tier < o.amount)",
+                "SELECT count(*), sum(o.amount) FROM orders o WHERE o.order_date >= DATE '2026-02-01' AND o.order_date < DATE '2026-03-01' AND NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer_id AND c.segment = 'enterprise' AND c.tier < o.amount)",
+            ),
+        ]
+        for (q1, q2) in pairs {
+            lake.clear_join_cache()
+            let r1: RunNote = run_note(mut lake, pool, q1)?
+            let r2: RunNote = run_note(mut lake, pool, q2)?
+            assert r1.misses == 1 && r1.built >= 1
+            assert r2.hits == 1 && r2.misses == 0 && r2.built == 0 && r2.reused >= 1
+            assert !r2.scans.any(|s: str| -> bool { s.contains("customers") })
+            assert r1.text != r2.text
+            assert r1.text == run_note(mut lake, pool, q1, off)?.text
+            assert r2.text == run_note(mut lake, pool, q2, off)?.text
+        }
+
+        // Narrowed scan safety: tiny selective probe table forces runtime key pushdown into the larger table.
+        // The narrowed larger table must NEVER pollute the cache for a later query with different keys.
+        told_in(d, "CREATE TABLE tiny_a AS SELECT i AS id, i AS customer_id FROM range(3) r(i)")?
+        told_in(d, "CREATE TABLE tiny_b AS SELECT i + 100 AS id, i + 100 AS customer_id FROM range(3) r(i)")?
+        lake.clear_join_cache()
+        let qa: str = "SELECT c.id, c.region FROM tiny_a t JOIN customers c ON t.customer_id = c.id ORDER BY c.id"
+        let qb: str = "SELECT c.id, c.region FROM tiny_b t JOIN customers c ON t.customer_id = c.id ORDER BY c.id"
+        let ra: RunNote = run_note(mut lake, pool, qa)?
+        let rb: RunNote = run_note(mut lake, pool, qb)?
+        assert !ra.trace.any(|s: str| -> bool { s.contains("join build cache miss: customers") })
+        assert rb.hits == 0 && rb.scans.any(|s: str| -> bool { s.contains("customers") })
+        assert ra.text == run_note(mut lake, pool, qa, off)?.text
+        assert rb.text == run_note(mut lake, pool, qb, off)?.text
+        assert ra.text != rb.text
+    }
+}
+
+test "a cached join cannot hide a failing cast before a guard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_orders_customers(d)?
+        told_in(d, "create table guards as select i as id, case when i%2=0 then 'bad' else '42' end as s from range(400) r(i)")?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let q: str = "select max(c.s), sum(o.amount) from orders o join guards c on o.customer_id=c.id where"
+        let safe: RunNote = run_note(mut lake, pool, "$q lower(c.s) <> 'bad' and cast(c.s as bigint) > 0")?
+        assert safe.text == "42,510000" && safe.built > 0 && lake.join_cache_stats().entries == 0
+        let bad: str = "$q cast(c.s as bigint) > 0 and lower(c.s) <> 'bad'"
+        assert (try run_note(mut lake, pool, bad)) is .Err(.Value { what }) && what.contains("bad")
+    }
+}
+
+test "join builds pay for large predicates and respect a smaller grant on the next query" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_orders_customers(d)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig { cache_bytes: 0 }, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let wide: str = "z".repeat(524288)
+        let q: str = "select c.region, sum(o.amount) from orders o join customers c on o.customer_id=c.id where c.segment in ('enterprise', '$wide') group by c.region order by c.region"
+        let first: RunNote = run_note(mut lake, pool, q)?
+        let st: JoinCacheStats = lake.join_cache_stats()
+        assert st.entries == 1 && st.bytes >= wide.len()
+        assert run_note(mut lake, pool, q)?.hits == 1
+        let small: RunNote = run_note(mut lake, pool, q, 0, 2 << 20)?
+        assert small.text == first.text && small.hits == 0 && small.built > 0
+        assert lake.join_cache_stats().entries == 0 && lake.join_cache_stats().evictions == 1
+        assert run_note(mut lake, pool, q)?.misses == 1
+        lake.set_join_cache_limit(DEFAULT_JOIN_CACHE_BYTES, wide.len() - 1)
+        assert lake.join_cache_stats().entries == 0
+        assert run_note(mut lake, pool, q)?.hits == 0 && lake.join_cache_stats().bytes == 0
+    }
+}
