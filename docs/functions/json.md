@@ -12,7 +12,7 @@ A **path** is a JSONPath (`'$.a.b[0]'`), a JSON Pointer (`'/a/b/0'`), or just a 
 
 **Aliases**: `json_extract_path`
 
-The value at a path as `JSON`. The operator form is `json -> path`, which needs parentheses in comparisons because of its [low precedence](../functions.md#intentional-differences-from-duckdb).
+The value at a path as `JSON`. The operator form is `json -> path`, which needs parentheses in comparisons because of its low precedence, as in DuckDB: `j -> 'a' = 1` is `j -> ('a' = 1)`.
 
 ```sql
 SELECT json_extract('{"a": {"b": [1, 2]}}', '$.a.b');     -- [1,2]

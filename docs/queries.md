@@ -524,7 +524,7 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 | Generated rows | `FROM range(10)`, `FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL 1 MONTH)` |
 | Names in variables | `FROM query_table('orders')`, `FROM query_table(['a', 'b'])`, `FROM query('SELECT 42')` |
 
-`rowid` numbers the rows of a table within a snapshot, starting at 0. Range predicates on it prune data files and row groups.
+`rowid` numbers the rows of a table within a snapshot, starting at 0. Range predicates on it prune data files and row groups. Values are stable under appends and merge-on-read deletes. `UPDATE` gives modified rows new ones, and compaction or dropping a fully deleted data file renumbers later rows.
 
 Iceberg tables also have these virtual columns, which `*` leaves out. A column of the table with the same name takes precedence.
 

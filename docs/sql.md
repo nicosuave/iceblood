@@ -203,6 +203,8 @@ WINDOW w AS (
 | `PREV`, `NEXT` | Reach any row of the partition, as in PostgreSQL's proposed patch. In Trino they stop at the frame |
 | Unsupported | `SEEK`, `MATCH_NUMBER()`, `^`, `$`, `{- a -}`, and aggregates such as `median` and `list` |
 
+A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`.
+
 See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algorithm and benchmarks.
 
 ## Triggers
@@ -236,30 +238,33 @@ SELECT trigger_name, table_name, action_timing, event_manipulation, for_each FRO
 
 ## Differences from DuckDB
 
-- **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
-- **`VARCHAR` operands**: Comparisons, `CASE`, and `COALESCE` cast a constant `VARCHAR` to the type of the other operand, even with an explicit `::VARCHAR`. DuckDB requires a cast.
-- **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error. A product with a scale above 38 is a `DOUBLE`, where DuckDB refuses the multiplication.
-- **Errors in rows that are pruned**: Files, row groups, pages, and rows that a filter's bounds, a top-N query, `MIN`, or `MAX` rule out are not evaluated, so expressions that would fail for them raise no error. `WHERE x::TINYINT + 1 = 6` leaves out an `x` of 1000, `WHERE abs(x) < 10` the least value of an integer type, and `SELECT max(k) ... WHERE 100 // k >= 0` may skip the files where `k` is 0.
-- **`BIGNUM` arithmetic**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`, where DuckDB converts to `DOUBLE`, so its `//` returns a fraction. `BIGNUM` with `FLOAT` gives `DOUBLE`, where DuckDB rounds the `FLOAT` to a `BIGNUM`. Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB` work, and from `JSON` to `BIGNUM`; DuckDB has none.
-- **Negative zero**: `DOUBLE` and `FLOAT` have one zero and one `NaN`. A stored or computed `-0.0` is `0.0`, so `signbit` of it is false and `atan2(-0.0, -1)` is π, where DuckDB returns -π.
-- **`DECIMAL` columns of mixed scale**: `CASE`, `COALESCE` and `UNION` keep every decimal place of their inputs and raise an error if a value then needs more than 38 digits. DuckDB lowers the scale and rounds.
-- **`TIMESTAMP` constants outside the range of `TIMESTAMP_NS`**: Compared as they are, where DuckDB raises an error.
-- **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`. Casts to such lists, maps, and structs check the names, casts to a `UNION` and inserts into a table don't.
-- **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
-- **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
-- **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always shown in UTC (`+00`), while text cast to them is read in the session's zone, as in DuckDB. Outside UTC, `generate_series` by days or months, and `date_part` with a list of parts are not supported for `TIMESTAMPTZ`.
-- **`CREATE TYPE`**: Lasts for the session, while DuckDB stores types in the database file. A column of an `ENUM` type keeps the names itself, not the type's name.
-- **`rowid`**: Computed as file row offset plus position, with data files ordered by sequence number. Values are deterministic within a snapshot and stable under appends and merge-on-read deletes. `UPDATE` assigns new values to modified rows, in the order of the old ones unless they fill row groups, which workers write as they finish; compaction, or dropping a fully deleted data file, renumbers later rows.
-- **`test_all_types()`**: A row with the smallest value of every type, one with the largest, and one of nulls, for testing clients. It takes no arguments.
-- **`duckdb_functions()`**: Lists DuckDB's overloads and types of the functions that iceblood has, and the session's macros, with `macro_definition` as written. Functions that only iceblood has are not listed.
-- **Catalog views**: Cover the current catalog, `--folder` and all databases in memory if one of those is current, and the session's temporary relations. Object ids are hashes of names, so they join but change when something is renamed; the database's is 0. `estimated_size` is `total-records` from the snapshot summary. As in DuckDB, `schema_name` is the last level of a nested namespace, `duckdb_schemas()` has the one above it as `parent_schema`, and tables at the root of `--folder` are in `main`.
-- **`COLLATE`**: `histogram` orders the keys of its map by their bytes, where DuckDB orders them by the collation. `list_contains`, `list_position`, and `list_has_any` follow the collation of a language, as `=` does; in DuckDB they compare bytes.
-- **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. See [`REPEATABLE`](queries.md) for when a seed gives the same rows again.
-- **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
-- **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
-- **`COMMIT` after an error**: Fails and rolls the transaction back. DuckDB rolls back without an error.
+What a DuckDB user may notice. See [Functions](functions.md#intentional-differences-from-duckdb) for single functions.
 
-See [Functions](functions.md#intentional-differences-from-duckdb) for function-level differences.
+### From Iceberg and Parquet
+
+- **`CREATE TYPE`**: Lasts for the session. A column of an `ENUM` type keeps the names itself.
+- **`HUGEINT` in files**: `COPY` writes `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
+- **Errors in pruned rows**: Files, row groups, and rows that a filter, a top-N query, `MIN`, or `MAX` rules out are not evaluated, so an expression that would fail for them raises no error.
+- **`MERGE`**: Raises an error if several source rows match one target row. DuckDB takes one of them.
+
+### Different results
+
+- **Time zone**: The default is UTC, where DuckDB takes the system's zone. `COPY` to CSV and JSON writes `TIMESTAMPTZ` in UTC.
+- **`COMMIT` after an error**: Fails and rolls the transaction back. DuckDB rolls back without an error.
+- **`DECIMAL` of mixed scale**: `CASE`, `COALESCE`, and `UNION` keep every decimal place, and a value that then needs more than 38 digits raises an error. DuckDB lowers the scale and rounds.
+- **`BIGNUM`**: `*`, `//`, `%`, `abs`, and `trunc` are exact and return `BIGNUM`. DuckDB computes them as `DOUBLE`.
+- **Negative zero**: `DOUBLE` and `FLOAT` have one zero and one `NaN`. A stored or computed `-0.0` is `0.0`, so `signbit` of it is false and `atan2(-0.0, -1)` is π, where DuckDB returns -π.
+- **`ENUM` in lists, structs, maps, and unions**: Becomes `VARCHAR`, and sorts as text.
+- **Fixed-length lists**: `INT[2]` is checked on cast, but the result's type is `INT[]`.
+- **`lag` and `lead` with `IGNORE NULLS` and their own `ORDER BY`**: The position and the offset count only rows with a value. DuckDB counts the position among all rows.
+- **`SYSTEM` samples**: Draw single rows, where DuckDB draws blocks of 2,048.
+
+### Accepted here, refused by DuckDB
+
+- `VARCHAR` constants with a cast (`'2'::VARCHAR`) beside other types in comparisons, `CASE`, and `COALESCE`
+- `DECIMAL` sums and products past 38 digits that fit in 128 bits, and products with a scale above 38, as `DOUBLE`
+- Casts between `BIGNUM` and `DECIMAL`, `FLOAT`, `BOOLEAN`, and `BLOB`
+- `TIMESTAMP_NS` compared with a `TIMESTAMP` outside of its range
 
 ## Unsupported SQL features
 
@@ -273,7 +278,7 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - Subqueries in the condition of an `ASOF` join
 - Subqueries inside lambdas
 
-### Planner limits
+### Query limits
 
 A query that exceeds one of these fails with an error that names the limit.
 
@@ -288,6 +293,9 @@ A query that exceeds one of these fails with an error that names the limit.
 | Plan depth, with CTEs and views inlined | About 500 operators other than projections |
 | Chained CTEs that each aggregate, sort, or join | About 80 to 120 |
 | Nested list and struct levels | 60 |
+| String or list made by a function or aggregate | 512 MB |
+| Width or precision in `format` and `printf` | 1,000,000 |
+| `range` and `generate_series` | 50 million elements as a list, 200 billion rows in `FROM` |
 
 ## `VARIANT`
 
