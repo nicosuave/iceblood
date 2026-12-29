@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory(prefix='iceblood-phrase-') as d:
                         bad += 1
                         if bad < 4: print('seed', s, 'run', at, 'workers', w, q, 'got', len(mine), 'want', len(want[j]), list((Counter(mine) - Counter(want[j])).items())[:3], list((Counter(want[j]) - Counter(mine)).items())[:3], sep='\n  ')
                     got = []
-                else: got.append(r)
+                else: got.append(r if r else [''])
             if p.returncode or at != len(order): bad += 1; print('seed', s, 'workers', w, 'answers', at, 'of', len(order), p.returncode, p.stderr[-500:])
         for f in range(files): os.unlink(f'{d}/{f}.parquet')
 print('bad', bad, 'of', runs)
