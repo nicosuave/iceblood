@@ -1,4 +1,7 @@
-"""More clients than the server takes connections: the rest wait to connect, and all get their answers. Starts its own server."""
+"""More clients than the server takes connections: the rest wait to connect, and all get their answers. Starts its own server.
+
+A server that is full may close a connection that was silent for a second. On a busy machine a thread here can take longer than that between
+two requests, so a client that lost its connection before any of the answer came asks again on a new one, as RFC 9112, 9.3.1 has it."""
 import collections, http.client, os, resource, socket, subprocess, sys, tempfile, threading, time
 
 B = sys.argv[1] if len(sys.argv) > 1 else os.environ['ICEBLOOD']
@@ -9,17 +12,25 @@ p = subprocess.Popen([B, 'serve', '--listen', '127.0.0.1:0', '--folder', tempfil
                      preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (480, 480)))  # a quarter for clients
 try:
     port = int(p.stderr.readline().rsplit(':', 1)[1])
-    said, most = collections.Counter(), []
+    said, most, again = collections.Counter(), [], []
 
     def client():
         c, t = http.client.HTTPConnection('127.0.0.1', port, timeout=60), time.time()
         for _ in range(EACH):
-            try:
-                c.request('POST', '/v1/query', 'select 1')
-                r = c.getresponse()
-                r.read()
-                said[r.status] += 1
-            except OSError as e: said[type(e).__name__] += 1; c.close()
+            for left in range(3, -1, -1):
+                r = None
+                try:
+                    c.request('POST', '/v1/query', 'select 1')
+                    r = c.getresponse()
+                    r.read()
+                    said[r.status] += 1
+                    break
+                except (OSError, http.client.HTTPException) as e:
+                    c.close()
+                    if r or not left or isinstance(e, TimeoutError):
+                        said[type(e).__name__] += 1
+                        break
+                    again.append(e)
         most.append(time.time() - t)
         c.close()
 
@@ -27,6 +38,8 @@ try:
         ts = [threading.Thread(target=client) for _ in range(CLIENTS)]
         for t in ts: t.start()
         for t in ts: t.join()
+        assert len(again) <= CLIENTS * EACH // 10, collections.Counter(type(e).__name__ for e in again)
+        again.clear()
 
     crowd()
     assert said == {200: CLIENTS * EACH}, said
