@@ -75,9 +75,36 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 ## Benchmarks
 
+### Local Parquet: TPC-H SF100
+
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
+
+Versions: iceblood 0.4.0, Pivot 0.1.2, Quixote 0.6.0, Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+
+<!-- chart: bars of Total -->
+
+| Engine | Total | Speedup | Speedup, no data cache |
+|---|---:|---:|---:|
+| **iceblood 0.4.0** | **5.42&nbsp;s** | | |
+| **iceblood 0.4.0, no data cache** | **11.14&nbsp;s** | | |
+| Quixote 0.6.0, hand-written plans | 15.27&nbsp;s | 3.03x | 1.38x |
+| Quixote 0.6.0, SQL | 17.91&nbsp;s | 3.57x | 1.63x |
+| Pivot 0.1.2, our macOS build | 21.18&nbsp;s | 2.78x | 1.27x |
+| blood_sql 0.1.0 (adf9c346) | 21.73&nbsp;s | 4.08x | 1.86x |
+| Polars 2.2.0, hand-written plans | 23.35&nbsp;s | 4.38x | 2.00x |
+| Pivot 0.1.2, our macOS build, no decompressed pages | 24.56&nbsp;s | 4.45x | 2.04x |
+| DuckDB 2.0.1, metadata cache | 25.47&nbsp;s | 5.00x | 2.28x |
+| DuckDB 2.0.1 | 28.00&nbsp;s | 5.38x | 2.46x |
+| DataFusion 56.0.0, filter pushdown | 37.51&nbsp;s | 6.94x | 3.17x |
+| Lakeserve 0.2.1, no data cache | 37.59&nbsp;s | 6.83x | 3.12x |
+| Lakeserve 0.2.1 | 38.74&nbsp;s | 6.95x | 3.18x |
+| DataFusion 56.0.0 | 54.67&nbsp;s | 8.31x | 3.80x |
+
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/local-parquet.md) · [TPC-H SF10](docs/benchmarks/tpch-sf10-local.md)
+
 ### Local Parquet: ClickBench
 
-Total time of the 43 queries over 100M rows, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (10.9 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
+Total time of the 43 queries over 100M rows, warm, on the same laptop (10.9 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
 
 Versions: iceblood 0.4.0, Pivot 0.1.2, Quixote 0.6.0, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 

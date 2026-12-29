@@ -4,23 +4,23 @@ How the published numbers were measured, by setup. Each report names its build, 
 
 | Setup | Reports | Data | Machine |
 |---|---|---|---|
-| [Local Parquet, laptop](#local-parquet-laptop) | [TPC-H SF10](tpch-sf10-local.md), [ClickBench](clickbench.md) | Local Parquet files | Apple M5 Pro, 18 threads, 64 GB |
+| [Local Parquet, laptop](#local-parquet-laptop) | [TPC-H SF100](local-parquet.md), [TPC-H SF10](tpch-sf10-local.md), [ClickBench](clickbench.md) | Local Parquet files | Apple M5 Pro, 18 threads, 64 GB |
 | [Iceberg on R2](#iceberg-on-r2) | [TPC-H SF10](tpch-sf10.md), [TPC-DS SF10](tpcds-sf10.md) | Iceberg tables in Cloudflare R2 over HTTPS | 64-core ARM, 16 cores and 32 GB per engine |
 
 ## Engine versions
 
 | Engine | Version | Reports |
 |---|---|---|
-| iceblood | 0.4.0 (fed70725), a public release | ClickBench, TPC-H SF10 (local) |
+| iceblood | 0.4.0 (fed70725), a public release | TPC-H SF100, TPC-H SF10 (local), ClickBench |
 | | 0.1.2 (051bf2c6), a public release | TPC-H SF10 (R2), TPC-DS SF10 |
 | DuckDB | 2.0.1 (8d78114e90), extensions `iceberg` f979b5b28a and `httpfs` f71cfdb4bf | All |
 | ClickHouse | `clickhouse-local` 26.12.7.8 | TPC-H SF10, TPC-DS SF10 |
-| Quixote | 0.6.0, from source (61c1107c) and from PyPI | ClickBench, TPC-H SF10 (local) |
+| Quixote | 0.6.0, from source (61c1107c) and from PyPI | TPC-H SF100, TPC-H SF10 (local), ClickBench |
 | Polars | 2.2.0 | TPC-H SF10, TPC-DS SF10 |
 | DataFusion | 56.0.0, Python package | ClickBench, TPC-H SF10, TPC-DS SF10 |
-| blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF10 (local), ClickBench |
-| Pivot | [0.1.2](https://github.com/pivotlake/pivot) (5ea1eb68), built from source for macOS without profile-guided optimization, as its authors have no macOS release | ClickBench, TPC-H SF10 (local) |
-| Lakeserve | [0.2.1](https://github.com/contrastdata/lakeserve), its macOS release | TPC-H SF10 (local), ClickBench |
+| blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF100, TPC-H SF10 (local), ClickBench |
+| Pivot | [0.1.2](https://github.com/pivotlake/pivot) (5ea1eb68), built from source for macOS without profile-guided optimization, as its authors have no macOS release | TPC-H SF100, TPC-H SF10 (local), ClickBench |
+| Lakeserve | [0.2.1](https://github.com/contrastdata/lakeserve), its macOS release | TPC-H SF100, TPC-H SF10 (local), ClickBench |
 
 iceblood's versions are releases or commits of this repository.
 
@@ -55,6 +55,7 @@ iceblood's versions are releases or commits of this repository.
 | Parameter | Value |
 |---|---|
 | Machine | Apple M5 Pro laptop (Mac17,9), 18 cores, 64 GB, macOS 27.2.1, on AC power, lid closed. CPU clocks weren't recorded |
+| TPC-H SF100 | 600 million lineitem rows; 24.3 GB of Parquet, one file per table, written by DuckDB 2.0.1: Zstandard, 65,536 rows per row group, no page index |
 | TPC-H SF10 | 60 million lineitem rows, from the same generator |
 | ClickBench | 99,997,497 rows; ClickHouse's official 100-file Parquet set, converted once by the suite with PyArrow 26.0.0 (text as UTF-8, real dates and timestamps): 10.9 GB, Zstandard, 250,000 rows per row group, no page index |
 | Runs, warm | Per round, each query once untimed and three times timed. Reported: the median of the three rounds' medians |

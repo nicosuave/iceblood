@@ -44,7 +44,7 @@ Cold times leave out opening the tables. iceblood's still include it, because it
 - **iceblood, DuckDB, ClickHouse and Polars** read the Iceberg tables. **DuckDB, Parquet files** and both **DataFusion** rows read the tables' Parquet files directly, without Iceberg metadata. The tables have one snapshot and no deletes, so the rows are the same.
 - **Hand-written plans**: Polars runs plans written by hand for TPC-H, which skips SQL parsing and optimization. All others start from SQL text.
 - **Filter pushdown**: DataFusion with `pushdown_filters` and `reorder_filters`, which are off by default. It reads slightly less and is slower here.
-- **Quixote and blood_sql** are missing because the versions tested only read local files. See [TPC-H SF10 on local Parquet](tpch-sf10-local.md) for both.
+- **Quixote and blood_sql** are missing because the versions tested only read local files. See [TPC-H SF100 on local Parquet](local-parquet.md) for both.
 
 ## Spread between rounds
 
