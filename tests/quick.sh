@@ -35,6 +35,7 @@ sql-compare/top_ints.py 1 15
 sql-compare/text_ends.py 1 6
 sql-compare/dict_groups.py 1 10
 sql-compare/pair_keys.py 1 15
+sql-compare/narrow_parts.py 1 3
 sql-compare/held_phrases.py 1 6
 sql-compare/equal_names.py 1 1500
 security/places.py

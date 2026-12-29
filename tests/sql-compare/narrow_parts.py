@@ -189,7 +189,7 @@ with tempfile.TemporaryDirectory(prefix='iceblood-narrow-') as d:
             ])
             k2_expr = f"case when hash(i, 3) % 50 = 0 then null else ({k_base}::bigint + (hash(i, 2) % {k_span})::bigint) end"
             if k_span > U32_MAX:
-                k2_expr = f"case when hash(i, 3) % 5 = 0 then {I64_MIN}::bigint when hash(i, 3) % 5 = 1 then {I64_MAX}::bigint else (hash(i, 2) % 300)::bigint end"
+                k2_expr = f"case when hash(i, 3) % 5 = 0 then ({I64_MIN})::bigint when hash(i, 3) % 5 = 1 then {I64_MAX}::bigint else (hash(i, 2) % 300)::bigint end"
             v1_expr = f"({v_base}::bigint + (hash(i, 4) % {v_span})::bigint)"
             v2_expr = f"case when hash(i, 5) % 13 = 0 then null else (({v_base // 10}::bigint) + (hash(i, 6) % {C([1, 255, 256, 65536])})::bigint) end"
             db.execute(
