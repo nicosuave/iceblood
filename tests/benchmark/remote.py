@@ -1,4 +1,4 @@
-"""remote.py RUNS.csv [LEFT_OUT_ENGINE..]: the tables of the SF10 reports in docs/benchmarks, from every run of the series on R2.
+"""remote.py RUNS.csv [LEFT_OUT_ENGINE..]: the tables of the R2 reports in docs/benchmarks, from every run of a series, tests/benchmark/r2/*.csv.
 Cold times leave out opening the tables; the per-query table has the times with it as well.
 They are medians over the rounds, warm times over all warm runs; speedups are geometric means of the other engine's time divided by iceblood's."""
 import csv, statistics, sys

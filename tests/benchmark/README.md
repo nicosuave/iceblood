@@ -11,7 +11,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `rank.py RESULT.md` | Ranks the queries of a `bench run` by latency ratio per baseline |
 | `summary.py [RESULT.md..]` | Geometric mean times per engine from a page's per-query results: the tables of the README and `docs/benchmarks` |
 | `laptop.py [--short] SAMPLES.csv` | Totals, speedups, spread between rounds and per-query times of the laptop reports, from every timed run |
-| `remote.py RUNS.csv` | The tables of the SF10 reports on R2, from the record of every run |
+| `remote.py RUNS.csv [LEFT_OUT_ENGINE..]` | The tables of the reports on R2, from the record of every run in `r2/`. The reports leave `clickhouse` out until its newest release is measured |
 | `builds.py LAKE QUERIES NAME=BINARY..` | Wall and CPU time of each query with several builds of iceblood on local Parquet files, to find plans that became worse, and where the last build is behind the fastest. `tests/rewrites/data.py` makes tables for it |
 | `concurrent.py ENGINE STREAMS` | TPC-H throughput with concurrent query streams, with result verification and bytes read |
 | `clients.py ENGINE MIX CLIENTS..` | Throughput, latency percentiles, CPU use and memory with many clients that repeat short queries or TPC-H, on `iceblood serve`, a ClickHouse server or one DuckDB process, with result verification. `--beside tpch`, `insert` or `merge` keeps other clients busy meanwhile |

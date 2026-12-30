@@ -28,6 +28,18 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 [Link, settings, per-query times](../../docs/benchmarks/tpcds-sf10.md)
 
+### Iceberg in R2: TPC-H SF100
+
+<!-- results of README.md -->
+
+[Link, settings, per-query times](../../docs/benchmarks/tpch-sf100.md)
+
+### Iceberg in R2: TPC-DS SF100
+
+<!-- results of README.md -->
+
+[Link, settings, per-query times](../../docs/benchmarks/tpcds-sf100.md)
+
 ## Every query
 
 Time of the other engine divided by iceblood's, for each query, on a logarithmic scale.
