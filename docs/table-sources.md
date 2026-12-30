@@ -277,7 +277,18 @@ Statistics prune files, and equal bounds or exact null counts also replace readi
 
 The bytes are those of Iceberg's `deletion-vector-v1` blob: length (4 bytes, big-endian), magic number `D1 D3 39 64`, a portable 64-bit Roaring bitmap, and CRC-32 (4 bytes, big-endian). `offset` and `length` include all of them. Length, magic number, and checksum are verified. `tabular.framed_vector(bytes)` adds length and checksum to a magic number and bitmap that a format stores without them, and `tabular.deletion_vector_of(bitmap)` encodes a bitmap.
 
-`deleted` is the exact cardinality: `count(*)` subtracts it without reading the vector.
+List at most one deletion vector per data file URL. The engine rejects duplicate descriptors before pruning, including a mix of inline and stored vectors.
+
+By default the source guarantees that `deleted` is exact. The scan can subtract it for `count(*)` or skip a fully deleted file without reading the vector.
+
+For an untrusted count, pass `true` as the last argument (`validate`, default `false`) for that vector:
+
+```blood
+scan.inline_vector(data, base64, deleted, true)
+scan.stored_vector(data, url, offset, length, deleted, true)
+```
+
+The scan decodes the bitmap and requires exactly `deleted` positions. Before reading row groups it checks that the largest position, if any, is less than the physical row count in the Parquet footer. Either mismatch fails the query. Even `count(*)` and files declared fully deleted take this path. Counts, filters, aggregates and `LIMIT` use the same bitmap. Nearest-neighbor queries scan distances without the vector index when a surviving file requires validation. Files pruned independently of the vector need no validation. Pass `.None` to `source_file` if the physical row count is unknown.
 
 ## Reading metadata
 
@@ -351,7 +362,7 @@ For a format that keeps checkpoints and a log of commits in a directory such as 
 | The engine | The source |
 |---|---|
 | Calls `open` at most once per table and statement, for one or more tables at a time, and `list` at most once per table and statement, after `open` | Pins one snapshot in `open`. `list` describes the same one |
-| Returns every row of the listed files that no deletion vector has, exactly once | Lists each live file once, by the same URL that its deletion vectors name |
+| Returns every row of the listed files that no deletion vector has, exactly once | Lists each live file once, with at most one deletion vector naming that URL |
 | Treats data files, deletion vectors, and files read with `read_frozen` as immutable, and may cache them by URL | Never lists a URL whose content can change |
 | Applies all predicates to the rows again, however the source pruned | May list more than needed, but marks a file `unwanted` only if `Demand.allows` is false |
 | Uses exact statistics instead of data | Leaves out what it doesn't know: no bounds, `nulls` of -1, `rows` of `.None` |
@@ -411,3 +422,4 @@ The path of a JSON document. Schema, name mapping, and values are written as in 
 | `files[].partition` | If partitioned | Value of each partition column |
 | `files[].stats` | No | `min`, `max`, and `nulls` by column |
 | `files[].deleted` | No | Deletion vector: `rows`, and `path`, `offset`, `length`, or `inline` with base64 |
+| `files[].deleted.validate` | No | Set to `true` to [validate the vector](#deletion-vectors) against its declared count and the Parquet footer |
