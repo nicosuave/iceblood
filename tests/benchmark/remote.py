@@ -1,13 +1,14 @@
 """remote.py RUNS.csv [LEFT_OUT_ENGINE..]: the tables of the SF10 reports in docs/benchmarks, from every run of the series on R2.
-Cold times leave out what the other engines do to open the tables; iceblood opens them inside the query, so its times include it.
+Cold times leave out opening the tables; the per-query table has the times with it as well.
 They are medians over the rounds, warm times over all warm runs; speedups are geometric means of the other engine's time divided by iceblood's."""
 import csv, statistics, sys
 from collections import defaultdict
 
 NAMES = {
-    'iceblood': 'iceblood 0.1.2', 'iceblood-nocache': 'iceblood 0.1.2, no data cache', 'duckdb-parquet': 'DuckDB 2.0.1, Parquet files',
-    'datafusion': 'DataFusion 56.0.0, Parquet files', 'polars': 'Polars 2.2.0', 'duckdb': 'DuckDB 2.0.1', 'clickhouse': 'ClickHouse 26.12.7.8',
-    'datafusion-pushdown': 'DataFusion 56.0.0, Parquet files, filter pushdown'}
+    'iceblood': 'iceblood 0.4.1', 'iceblood-nocache': 'iceblood 0.4.1, no data cache', 'duckdb-parquet': 'DuckDB 2.0.1, Parquet files',
+    'datafusion': 'DataFusion 56.0.0, Parquet files', 'polars': 'Polars 2.2.0', 'duckdb': 'DuckDB 2.0.1', 'clickhouse': 'ClickHouse 26.12.11.7',
+    'datafusion-pushdown': 'DataFusion 56.0.0, Parquet files, filter pushdown',
+    'pivot': 'Pivot 0.1.2', 'lakeserve': 'Lakeserve 0.2.1'}
 PLANS = ', hand-written plans'  # Polars has them for TPC-H; it runs the SQL text of TPC-DS
 OURS, PLAIN = 'iceblood', 'iceblood-nocache'
 
@@ -80,5 +81,4 @@ print('\n| Query | Engine | Cold ms | With opening ms | Warm ms | Received MB |\
 for q in queries:
     for e in engines:
         if (e, q) not in failed:
-            opening = '' if e in (OURS, PLAIN) else f'{time[e, q, "with opening"]:,.0f}'
-            print(f'| Q{q} | {NAMES[e]} | {time[e, q, "cold"]:,.0f} | {opening} | {time[e, q, "warm"]:,.0f} | {statistics.median(received[e, q]) / 1e6:,.0f} |')
+            print(f'| Q{q} | {NAMES[e]} | {time[e, q, "cold"]:,.0f} | {time[e, q, "with opening"]:,.0f} | {time[e, q, "warm"]:,.0f} | {statistics.median(received[e, q]) / 1e6:,.0f} |')
