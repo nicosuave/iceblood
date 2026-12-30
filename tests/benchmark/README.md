@@ -21,6 +21,9 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `group_phases.py BIN CLICKHOUSE FILES` | Core-ms by phase (decode, probe, stage, merge) of ClickBench groupings in iceblood and ClickHouse, from `perf` call stacks |
 | `clickbench_entries.py` | ClickBench on one `hits.parquet`, several builds of iceblood against other engines' own ClickBench entries, in turns, with a new server and a dropped page cache for each query |
 | `clickbench_vm.sh NAME=GIT_REF..` | Prepares a fresh x86 Ubuntu 24.04 VM, builds the refs, runs `clickbench_entries.py` with CtrlB and Pivot, then each query with 1 to 16 workers |
+| `clickbench_many_cores.sh NAME=GIT_REF..` | The same on a VM with many cores, against Pivot on the partitioned files and through ClickBench's Iceberg entry: repeated and first runs, busy cores and system calls of the queries that are most behind, 10 clients |
+| `clickbench_clients.py URL QUERIES NAME` | Best warm time of each ClickBench query on a running server, then queries a second with 10 clients |
+| `cores_busy.py ICEBLOOD LAKE QUERIES Q..` | How many cores a warm query keeps busy, and what runs while few are |
 | `conditions.py SUITE LAKE` | Cold latency vs. DuckDB across table sources (Iceberg, Parquet) and metadata cache states |
 | `warm.py SUITE LAKE` | Repeated queries in one process vs. DuckDB with its metadata and data caches. For both scripts, `SUITE` can be a folder of `.sql` files |
 | `cold_builds.py ROUNDS QUERIES NAME=BINARY... [duck]` | Cold-process TPC-H or TPC-DS latency, CPU time, requests and bytes of several builds, interleaved, and of DuckDB with warm metadata |

@@ -13,13 +13,14 @@ import argparse, json, math, os, shutil, signal, subprocess, sys, tempfile, time
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 p.add_argument("--clickbench", required=True)
-p.add_argument("--file", required=True)
+p.add_argument("--file", required=True, help="hits.parquet, or a pattern for the partitioned files")
 p.add_argument("--out", required=True)
 p.add_argument("--build", action="append", default=[], metavar="NAME=PATH")
 p.add_argument("--entry", action="append", default=[], metavar="DIRECTORY")
 p.add_argument("--runs", type=int, default=6)
 p.add_argument("--queries", default="")
 p.add_argument("--pause", type=float, default=8, help="seconds between dropping the page cache and starting the server")
+p.add_argument("--warm", action="store_true", help="only repeated runs: the page cache stays, and so does each server from one query to the next")
 p.add_argument("--port", type=int, default=8123)
 a = p.parse_args()
 
@@ -100,20 +101,37 @@ class Entry:
 
 engines = {n: Build(b) for n, b in builds.items()} | {n: Entry(n) for n in a.entry}
 seconds = {n: {} for n in engines}
-for i in [int(q) for q in a.queries.split(",")] if a.queries else range(len(SQL)):
-    for name, e in engines.items():
-        try:
+numbers = [int(q) for q in a.queries.split(",")] if a.queries else range(len(SQL))
+
+
+def run(name, e, i):
+    """The runs of one query, after what ClickBench's driver does before it."""
+    try:
+        if not a.warm:
             e.stop()
             subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null", shell=True, check=True)
             # AWS's gp2 disks give the first 300 MB after a moment of rest at 900 MB/s, then 260: without this, a server that starts slowly reads faster.
             time.sleep(a.pause)
             e.start()
-            seconds[name][i] = [e.query(i) for _ in range(a.runs)]
-        except (RuntimeError, ValueError) as x:
-            seconds[name][i] = None
-            print(f"Q{i} {name}: {x}", flush=True)
-        finally:
+        return [e.query(i) for _ in range(a.runs)]
+    except (RuntimeError, ValueError) as x:
+        print(f"Q{i} {name}: {x}", flush=True)
+        return None
+    finally:
+        if not a.warm:
             e.stop()
+
+
+if a.warm:
+    # One server at a time: engines keep threads and memory.
+    for name, e in engines.items():
+        e.start()
+        seconds[name] = {i: run(name, e, i) for i in numbers}
+        e.stop()
+for i in numbers:
+    if not a.warm:
+        for name, e in engines.items():
+            seconds[name][i] = run(name, e, i)
     print(f"Q{i:<3}", *(f"{n} {s[i][0]:.3f}/{min(s[i][1:]):.3f}" if s[i] else f"{n} failed" for n, s in seconds.items()), flush=True)
     with open(a.out, "w") as f:
         json.dump(seconds, f)
