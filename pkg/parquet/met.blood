@@ -7,6 +7,7 @@ namespace parquet
 /// Which values of a chunk's dictionary the rows so far have.
 pub struct Met {
     priv used: Vec<u8> = [],
+    priv used_len: u64 = 0,
     /// Whether any of the rows is null.
     pub nulls: bool = false,
     /// The first code that [[cursor_met_values]] hasn't given yet.
@@ -15,8 +16,134 @@ pub struct Met {
 
 pub fn Met.new() -> Met { Met {} }
 
+/// Clears `m` for the next row group while keeping its `used` buffer.
+pub fn Met.reset(mut m: Met) {
+    m.used_len = 0
+    m.nulls = false
+    m.at = 0
+}
+
 /// Whether the column's values are numbers of 64 bits and its rows all count, so that [[cursor_meet]] may read it.
 pub fn cursor_has_words(c: ColumnCursor) -> bool { c.pt != .ByteArray && !c.raw && !c.leveled && !c.rowed && c.wants is .None && !is_wide(c) }
+
+/// Marks every code of `codes` in `used`, checking against `dict_len` unless `safe_width` already guarantees every code fits.
+@inline
+@overflow(wrap)
+priv fn mark_codes(codes: [u32], dict_len: u64, safe_width: bool, mut used: [u8]) fails { Error } requires used.len() >= dict_len {
+    let m: u64 = codes.len()
+    if m == 0 { return }
+    if !safe_width && codes_max(codes).to_u64() >= dict_len { fail .InvalidDictionary }
+    let i: u64 = 0
+    while i + 4 <= m {
+        used[codes[i].to_u64()] = 1
+        used[codes[i + 1].to_u64()] = 1
+        used[codes[i + 2].to_u64()] = 1
+        used[codes[i + 3].to_u64()] = 1
+        i += 4
+    }
+    while i < m {
+        used[codes[i].to_u64()] = 1
+        i += 1
+    }
+}
+
+/// Marks the codes of the next `n` rows in `used`, touching each RLE run once instead of unpacking every repeat.
+@overflow(wrap)
+priv fn rle_meet(src: [u8], mut st: RleState, n: u64, dict_len: u64, mut codes: [u32], mut used: [u8]) fails { Error } requires codes.len() >= BATCH && used.len() >= dict_len {
+    if n == 0 { return }
+    if st.bw == 0 {
+        if dict_len == 0 { fail .InvalidDictionary }
+        used[0] = 1
+        return
+    }
+    let w: u64 = st.bw
+    let width: u64 = (w + 7) / 8
+    let keep: u32 = std.u32.MAX >> (32 - width * 8).to_u32()
+    let safe_width: bool = w < 32 && (1u64 << w) <= dict_len
+    let has_by: bool = w <= 25
+    let by: Unpacking = if has_by { unpacking_of(w) } else { unpacking_of(1) }
+    let done: u64 = 0
+    let slen: u64 = src.len()
+    while done < n {
+        if st.run_left > 0 {
+            let take: u64 = if n - done < st.run_left { n - done } else { st.run_left }
+            let v: u64 = st.run_val.to_u64()
+            if v >= dict_len { fail .InvalidDictionary }
+            used[v] = 1
+            st.run_left -= take
+            done += take
+            continue
+        }
+        if st.lit_left == 0 {
+            if has_by {
+                let pos: u64 = st.pos
+                while pos + 5 <= slen && done < n {
+                    let b0: u64 = src[pos].to_u64()
+                    let hdr: u64 = b0
+                    let hlen: u64 = 1
+                    if b0 >= 128 {
+                        if pos + 6 > slen { break }
+                        let b1: u64 = src[pos + 1].to_u64()
+                        if b1 >= 128 { break }
+                        hdr = (b0 & 127) | (b1 << 7)
+                        hlen = 2
+                    }
+                    let k: u64 = hdr >> 1
+                    if k == 0 { break }
+                    if hdr & 1 == 0 {
+                        if done + k > n { break }
+                        let v: u64 = (std.bytes.load_u32_le(src, pos + hlen) & keep).to_u64()
+                        if v >= dict_len { fail .InvalidDictionary }
+                        used[v] = 1
+                        pos += hlen + width
+                        done += k
+                    } else {
+                        if pos + hlen + k * w + 28 > slen || done + k * 8 > n { break }
+                        let at: u64 = pos + hlen
+                        let rem_g: u64 = k
+                        while rem_g > 0 {
+                            let g: u64 = if rem_g > BATCH / 8 { BATCH / 8 } else { rem_g }
+                            unpack_with(by, src, at, w, g, mut codes, 0)
+                            mark_codes(codes[0..g * 8], dict_len, safe_width, mut used)?
+                            at += g * w
+                            rem_g -= g
+                        }
+                        pos += hlen + k * w
+                        done += k * 8
+                    }
+                }
+                st.pos = pos
+            }
+            if done < n { rle_next_run(src, mut st)? }
+            continue
+        }
+        let take: u64 = std.num.min(std.num.min(n - done, st.lit_left), BATCH)
+        let base: u64 = st.pos
+        let idx: u64 = st.lit_idx
+        let k: u64 = 0
+        while k < take && ((idx + k) & 7) != 0 {
+            codes[k] = unpack1(src, base, (idx + k) * w, w)
+            k += 1
+        }
+        if has_by {
+            let at: u64 = base + (idx + k) / 8 * w
+            let room: u64 = if slen - at > 28 { (slen - at - 28) / w } else { 0 }
+            let want: u64 = (take - k) / 8
+            let g: u64 = if want < room { want } else { room }
+            if g > 0 {
+                unpack_with(by, src, at, w, g, mut codes, k)
+                k += g * 8
+            }
+        }
+        while k < take {
+            codes[k] = unpack1(src, base, (idx + k) * w, w)
+            k += 1
+        }
+        mark_codes(codes[0..take], dict_len, safe_width, mut used)?
+        rle_use_literals(mut st, take)
+        done += take
+    }
+}
 
 /// Notes the values of the next rows, at most `n` and as many as the page has, and returns how many rows that were. Zero, without
 /// reading any, if the page has no dictionary.
@@ -24,24 +151,62 @@ pub fn cursor_has_words(c: ColumnCursor) -> bool { c.pt != .ByteArray && !c.raw 
 pub fn cursor_meet(mut c: ColumnCursor, file: Source, n: u64, mut m: Met) -> u64 fails { Error } requires cursor_has_words(c) && n > 0 {
     let rows: u64 = cursor_segment(mut c, file, n)?
     if c.mode != .Dict || c.dict_high.len() > 0 { return 0 }
-    if m.used.len() == 0 { m.used = Vec.filled<u8>(c.dict_len, 0) }
+    if m.used_len == 0 {
+        let dl: u64 = c.dict_len
+        if m.used.len() < dl { m.used = Vec.filled<u8>(dl, 0) } else { std.slice.fill<u8>(mut m.used.slice_mut(0, dl), 0) }
+        m.used_len = dl
+    }
     let left: u64 = cursor_non_null(c, rows)
     if left < rows { m.nulls = true }
-    while left > 0 {
-        let k: u64 = std.num.min(left, BATCH)
-        cursor_codes(mut c, file, k)?
-        for code in c.codes[0..k] { m.used[code.to_u64()] = 1 }
-        left -= k
+    if left > 0 {
+        let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+        rle_meet(src, mut c.rle, left, c.dict_len, mut c.codes.slice_mut(0, BATCH), mut m.used.slice_mut(0, m.used_len))?
     }
     cursor_advance(mut c, rows)
     rows
 }
 
+/// Whether every byte of `bs` is 1.
+@inline
+@overflow(wrap)
+priv fn all_ones_bytes(bs: [u8]) -> bool {
+    let i: u64 = 0
+    let acc: u64 = 0x0101_0101_0101_0101
+    while i + 8 <= bs.len() {
+        acc &= std.bytes.load_u64_le(bs, i)
+        i += 8
+    }
+    if acc != 0x0101_0101_0101_0101 { return false }
+    while i < bs.len() {
+        if bs[i] != 1 { return false }
+        i += 1
+    }
+    true
+}
+
 /// Puts more of the values noted into `out`, and returns how many. Zero after the last one.
 @overflow(wrap)
 pub fn cursor_met_values(mut c: ColumnCursor, mut m: Met, mut out: [i64]) -> u64 requires out.len() >= BATCH {
-    let (k, at): (u64, u64) = (0, m.at)
-    while at < m.used.len() && k < BATCH {
+    let at: u64 = m.at
+    let len: u64 = m.used_len
+    if at >= len { return 0 }
+    let take: u64 = std.num.min(BATCH, len - at)
+    if all_ones_bytes(m.used[at..at + take]) {
+        m.at = at + take
+        if dict_in_words(c) {
+            let _ = std.slice.copy_from<i64>(mut out[0..take], c.sc.dict_i64[at..at + take])
+        } else {
+            let src: [i32] = c.sc.dict_i32[at..at + take]
+            for i in 0..take { out[i] = src[i].to_i64() }
+        }
+        return take
+    }
+    let k: u64 = 0
+    while at < len && k < BATCH {
+        if at + 8 <= len && std.bytes.load_u64_le(m.used, at) == 0 {
+            at += 8
+            continue
+        }
         c.codes[k] = at.to_u32()
         k += m.used[at].to_u64()
         at += 1

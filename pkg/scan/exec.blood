@@ -68,6 +68,8 @@ priv struct Worker<S> {
     /// Reusable per-code count histogram and batch weight buffer for dictionary code-run grouping.
     priv hist: Vec<u32> = [],
     priv weights: Vec<u64> = [],
+    /// Reusable dictionary-used tracker for [[deliver_once_each]].
+    priv met: parquet.Met = parquet.Met.new(),
 }
 
 /// Rows after which the selectivity of a costly screen is judged, and the share it may keep, one in this many.
@@ -1297,6 +1299,27 @@ priv fn deliver_weighted_batch<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec:
     write_due<C, S>(mut w.sink, shared)
 }
 
+/// Compacts adjacent equal values of `vals[0..n]` in place into `vals[0..kept]`, returning `(kept, last)`.
+@overflow(wrap)
+priv fn compact_adjacent_i64(mut vals: [i64], n: u64, has_prev: bool, prev: i64) -> (u64, i64) requires n <= vals.len() {
+    if n == 0 { return (0, prev) }
+    let k: u64 = 0
+    let p: i64 = prev
+    let start: u64 = 0
+    if !has_prev {
+        p = vals[0]
+        k = 1
+        start = 1
+    }
+    for i in start..n {
+        let v: i64 = vals[i]
+        vals[k] = v
+        k += if v != p { 1 } else { 0 }
+        p = v
+    }
+    (k, p)
+}
+
 /// Gives the sink the values of the only column, each value of the dictionary once, and those of pages without one as they come.
 @overflow(wrap)
 priv fn deliver_once_each<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: ScanSpec, u: Unit, mut cur: Vec<parquet.ColumnCursor>, bytes: parquet.Source, maps: Option<[std.ReadMap]> = .None) needs { std.sys.Fs } fails { parquet.Error } {
@@ -1304,8 +1327,14 @@ priv fn deliver_once_each<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: Scan
     w.batch.unit_rank = u.seq_rank
     w.batch.unit_row = 0
     w.stats.rows_in += u.rows
-    let met: parquet.Met = parquet.Met.new()
+    let met: parquet.Met = std.mem.replace<parquet.Met>(mut w.met, parquet.Met.new())
+    met.reset()
     let left: u64 = u.rows
+    // Coalesce adjacent-deduplicated non-null PLAIN values into `w.scratch` while runs drop >= 12.5%.
+    let coalescing: bool = true
+    let held_n: u64 = 0
+    let has_prev: bool = false
+    let prev_v: i64 = 0
     while left > 0 {
         let rows: u64 = parquet.cursor_meet(mut cur[0], bytes, left, mut met)?
         if rows == 0 {
@@ -1313,9 +1342,69 @@ priv fn deliver_once_each<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: Scan
             parquet.sel_all(rows, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
             let lag: u64 = 0
             read_column(mut w, spec.columns[0].kind, 0, false, u.columns[0].absent, mut cur, std.NonMaxU64.new(0), bytes, mut lag, rows, false)?
-            deliver_values(mut w, shared, spec, rows, maps)?
+            if coalescing && !w.batch.has_nulls[0] && w.batch.high[0].len() == 0 {
+                let (kept, last) = compact_adjacent_i64(mut w.batch.ints[0].slice_mut(0, rows), rows, has_prev, prev_v)
+                prev_v = last
+                has_prev = true
+                if kept * 8 > rows * 7 {
+                    // Too few adjacent repeats: deliver buffered + current values and stop compacting this RG.
+                    coalescing = false
+                    if held_n > 0 {
+                        let tmp: Vec<i64> = w.batch.ints[0][0..kept].to_vec()
+                        let _ = std.slice.copy_from<i64>(mut w.batch.ints[0].slice_mut(0, held_n), w.scratch[0..held_n])
+                        deliver_values(mut w, shared, spec, held_n, maps)?
+                        held_n = 0
+                        let _ = std.slice.copy_from<i64>(mut w.batch.ints[0].slice_mut(0, kept), tmp[0..kept])
+                    }
+                    if kept > 0 { deliver_values(mut w, shared, spec, kept, maps)? }
+                } else if kept > 0 {
+                    if w.scratch.len() < parquet.BATCH { w.scratch = Vec.filled<i64>(parquet.BATCH, 0) }
+                    if held_n + kept < parquet.BATCH {
+                        let _ = std.slice.copy_from<i64>(mut w.scratch.slice_mut(held_n, held_n + kept), w.batch.ints[0][0..kept])
+                        held_n += kept
+                    } else {
+                        let take: u64 = parquet.BATCH - held_n
+                        let _ = std.slice.copy_from<i64>(mut w.scratch.slice_mut(held_n, parquet.BATCH), w.batch.ints[0][0..take])
+                        let rem: u64 = kept - take
+                        let tail: Vec<i64> = if rem > 0 { w.batch.ints[0][take..kept].to_vec() } else { [] }
+                        let _ = std.slice.copy_from<i64>(mut w.batch.ints[0].slice_mut(0, parquet.BATCH), w.scratch[0..parquet.BATCH])
+                        deliver_values(mut w, shared, spec, parquet.BATCH, maps)?
+                        if rem > 0 { let _ = std.slice.copy_from<i64>(mut w.scratch.slice_mut(0, rem), tail[0..rem]) }
+                        held_n = rem
+                    }
+                }
+            } else {
+                if held_n > 0 {
+                    let saved_vals: Vec<i64> = w.batch.ints[0][0..rows].to_vec()
+                    let saved_valid: Vec<u64> = if w.batch.has_nulls[0] { w.batch.valid[0].clone() } else { [] }
+                    let saved_nulls: bool = w.batch.has_nulls[0]
+                    w.batch.has_nulls[0] = false
+                    let _ = std.slice.copy_from<i64>(mut w.batch.ints[0].slice_mut(0, held_n), w.scratch[0..held_n])
+                    deliver_values(mut w, shared, spec, held_n, maps)?
+                    held_n = 0
+                    w.batch.has_nulls[0] = saved_nulls
+                    if saved_nulls { let _ = std.slice.copy_from<u64>(mut w.batch.valid[0].slice_mut(0, saved_valid.len()), saved_valid[0..saved_valid.len()]) }
+                    let _ = std.slice.copy_from<i64>(mut w.batch.ints[0].slice_mut(0, rows), saved_vals[0..rows])
+                }
+                has_prev = false
+                deliver_values(mut w, shared, spec, rows, maps)?
+            }
+        } else if held_n > 0 {
+            w.batch.has_nulls[0] = false
+            w.batch.high[0].clear()
+            let _ = std.slice.copy_from<i64>(mut w.batch.ints[0].slice_mut(0, held_n), w.scratch[0..held_n])
+            deliver_values(mut w, shared, spec, held_n, maps)?
+            held_n = 0
+            has_prev = false
         }
         left -= rows
+    }
+    if held_n > 0 {
+        w.batch.has_nulls[0] = false
+        w.batch.high[0].clear()
+        let _ = std.slice.copy_from<i64>(mut w.batch.ints[0].slice_mut(0, held_n), w.scratch[0..held_n])
+        deliver_values(mut w, shared, spec, held_n, maps)?
+        held_n = 0
     }
     w.batch.has_nulls[0] = false
     w.batch.high[0].clear()
@@ -1324,7 +1413,9 @@ priv fn deliver_once_each<C, S: Sink<C>>(mut w: Worker<S>, shared: C, spec: Scan
         if n == 0 { break }
         deliver_values(mut w, shared, spec, n, maps)?
     }
-    if met.nulls {
+    let has_nulls: bool = met.nulls
+    w.met = move met
+    if has_nulls {
         w.batch.has_nulls[0] = true
         w.batch.valid[0][0] = 0
         w.batch.ints[0][0] = 0
