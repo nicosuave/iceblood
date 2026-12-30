@@ -1,4 +1,5 @@
-"""Heavy queries against iceblood serve: public_tables.py URL TOKENFILE OUT.json [--explain] [--together N] [NAME ...]"""
+"""Heavy queries against iceblood serve, or duckflight's HTTP listener with --duckflight:
+heavy.py URL TOKENFILE OUT.json [--duckflight] [--explain] [--together N] [NAME ...]"""
 import json, sys, time, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 import pyarrow as pa
@@ -7,7 +8,7 @@ Q, A, U = "google.stackoverflow.posts_questions", "google.stackoverflow.posts_an
 N, O = "google.public_data.nyc_taxicab", "google.geo_openstreetmap.planet_features"
 QUERIES = {
     "so_join3_top_answerers": f"SELECT u.display_name, count(*) AS answers, sum(a.score) AS score FROM {A} a JOIN {Q} q ON a.parent_id = q.id JOIN {U} u ON a.owner_user_id = u.id WHERE q.tags LIKE '%python%' GROUP BY u.id, u.display_name ORDER BY score DESC LIMIT 5",
-    "so_median_hours_to_accept_by_tag": f"SELECT tag, count(*) AS n, median(date_diff('minute', q.creation_date, a.creation_date)) / 60 AS hours FROM (SELECT id, accepted_answer_id, creation_date, unnest(string_split(tags, '|')) AS tag FROM {Q}) q JOIN {A} a ON a.id = q.accepted_answer_id GROUP BY tag HAVING count(*) > 50000 ORDER BY hours LIMIT 5",
+    "so_median_hours_to_accept_by_tag": f"SELECT tag, count(*) AS n, median(date_diff('minute', q.creation_date, a.creation_date)) / 60 AS hours FROM (SELECT id, accepted_answer_id, creation_date, unnest(string_split(tags, '|')) AS tag FROM {Q}) q JOIN {A} a ON a.id = q.accepted_answer_id GROUP BY tag HAVING count(*) > 50000 ORDER BY hours, tag LIMIT 5",
     "so_tag_pairs": f"WITH t AS (SELECT id, unnest(string_split(tags, '|')) AS tag FROM {Q}) SELECT x.tag AS tag1, y.tag AS tag2, count(*) AS n FROM t x JOIN t y ON x.id = y.id AND x.tag < y.tag GROUP BY 1, 2 ORDER BY n DESC LIMIT 5",
     "so_window_best_answers_per_user": f"SELECT count(*) AS n, sum(score) AS score FROM (SELECT score, row_number() OVER (PARTITION BY owner_user_id ORDER BY score DESC, id) AS r FROM {A} WHERE owner_user_id IS NOT NULL) WHERE r <= 3",
     "so_text_search_all_bodies": f"SELECT 'questions' AS part, count(*) AS n FROM {Q} WHERE body ILIKE '%segmentation fault%' UNION ALL SELECT 'answers', count(*) FROM {A} WHERE body ILIKE '%segmentation fault%'",
@@ -26,7 +27,8 @@ QUERIES = {
 def run(url, token, sql, timeout=600):
     start = time.time()
     try:
-        request = urllib.request.Request(url + "/v1/query", data=sql.encode(), headers={"Authorization": "Bearer " + token, "User-Agent": "curl/8"})
+        path, body = ("/streaming-query", json.dumps({"query": sql, "useCache": False})) if duckflight else ("/v1/query", sql)
+        request = urllib.request.Request(url + path, data=body.encode(), headers={"Authorization": "Bearer " + token, "User-Agent": "curl/8", "Content-Type": "application/json" if duckflight else "text/plain"})
         rows = pa.ipc.open_stream(urllib.request.urlopen(request, timeout=timeout)).read_all().to_pylist()
         return {"seconds": round(time.time() - start, 2), "rows": rows[:6]}
     except urllib.error.HTTPError as error:
@@ -36,9 +38,9 @@ def run(url, token, sql, timeout=600):
 
 
 args = sys.argv[1:]
-explain = "--explain" in args
+explain, duckflight = "--explain" in args, "--duckflight" in args
 together = 1
-if explain: args.remove("--explain")
+args = [arg for arg in args if arg not in ("--explain", "--duckflight")]
 if "--together" in args:
     i = args.index("--together"); together = int(args[i + 1]); del args[i:i + 2]
 url, token, out = args[0], open(args[1]).read().strip(), args[2]
@@ -52,6 +54,8 @@ def one(name):
     json.dump(results, open(out, "w"), indent=1, default=str)
 
 
+# The start of the container isn't part of the first query.
+print(f"{run(url, token, 'SELECT 1')['seconds']:8.2f} s  start", flush=True)
 start = time.time()
 with ThreadPoolExecutor(together) as pool: list(pool.map(one, names))
 print(f"all: {time.time() - start:.1f} s, {together} at once")
