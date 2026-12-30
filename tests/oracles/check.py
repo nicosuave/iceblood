@@ -1,11 +1,16 @@
 """check.py BIN SEED DATABASES [TINY]: SQLancer's oracles on random databases and queries, which need no other engine. See README.md.
 
 QUERIES=150 sets how many queries a database gets, JOBS=3 how many databases run at once, ONLY=tlp,pqs picks oracles, SHOW=1 prints every query, SHRINK=0 leaves findings as they are.
+CAMPAIGN=random or guided enables profiles. ORACLE_REPORT and REPLAY take JSON paths. CPU_SECONDS caps CPU time per database on Linux.
 AT=17 runs one database. TINY is a build of ../sql-compare/tiny.sh, which takes the ways of large tables."""
 import collections
 import concurrent.futures
 import copy
+import json
+import math
+import multiprocessing
 import os
+from pathlib import Path
 import random
 import re
 import shutil
@@ -15,22 +20,14 @@ import time
 import zoneinfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from comparison import Wrong, bag, same, same_types
 from engines import Broken, Refused, Session, shortcuts
 from exprs import Col, CantEvaluate, E, Gen, Lit, compare
+from feedback import Feedback, cpu_used
 from queries import KnownSubs, Maker, Q, Rel, smaller, smaller_query, walk
 from tables import Database
+from targeted import TARGETED
 from values import KINDS, ZONES, norm, row
-
-
-class Wrong(Exception): pass
-
-
-def bag(rows): return collections.Counter(map(row, rows))
-
-
-def same(name, a, b, qa, qb):
-    """`a` and `b` are Counters of rows."""
-    if a != b: raise Wrong(f'{name}: {sum(a.values())} and {sum(b.values())} rows; only the first {list((a - b).items())[:3]}, only the second {list((b - a).items())[:3]}\n-- first\n{qa}\n-- second\n{qb}')
 
 
 def is_true(p): return E('bool', '({0} is true)', [p])
@@ -452,6 +449,8 @@ class Unnest:
 
 ORACLES = {'tlp': TLP, 'having': Having, 'norec': NoREC, 'pqs': PQS, 'plans': Plans, 'slices': Slices, 'joins': Joins, 'unionjoins': UnionJoins, 'rewritten': Rewritten, 'windows': Windows, 'repeats': Repeats, 'recursive': Recursive, 'lateral': Lateral, 'unnest': Unnest}
 WEIGHTS = {'tlp': 4, 'having': 1, 'norec': 3, 'pqs': 5, 'plans': 8, 'slices': 2, 'joins': 2, 'unionjoins': 1, 'rewritten': 2, 'windows': 2, 'repeats': 2, 'recursive': 2, 'lateral': 2, 'unnest': 1}
+ORACLES.update(TARGETED)
+EXPANDED = {**WEIGHTS, **dict.fromkeys(TARGETED, 2)}
 SESSIONS = 6
 
 
@@ -490,7 +489,13 @@ def shrink(oracle, case, error, run, seconds=20):
 
 
 def database(args):
-    """Runs one database. Returns counts and the texts of findings."""
+    return campaign(args)[:3]
+
+
+def campaign(args, mode=None, budget=None, replay=None):
+    start = cpu_used()
+    feedback, findings = Feedback(), []
+    weights = EXPANDED if mode else WEIGHTS
     binary, tiny, seed, at, queries, only = args
     r = random.Random(f'{seed}/{at}')
     folder = tempfile.mkdtemp(prefix=f'oracles-{seed}-{at}-')
@@ -504,14 +509,24 @@ def database(args):
     options = [('default', binary, []), ('all shortcuts off', binary, ['--without', ','.join(names)]), ('some off', binary, ['--without', ','.join(sorted(r.sample(names, r.randrange(1, 12))))]),
                ('memory 1', binary, ['--memory', '1', '--workers', str(r.choice([1, 2, 4]))]), ('tiny', tiny or binary, ['--workers', str(r.choice([1, 3, 7]))]),
                ('tiny, some off, memory 4', tiny or binary, ['--memory', '4', '--payload', r.choice(['early', 'late']), '--without', ','.join(sorted(r.sample(names, r.randrange(1, 6))))])]
-    sessions = [Session(f"{n}: {' '.join(o)}", b, base + o, db.each) for n, b, o in options]
-    def run(sql, i=0): return sessions[i].rows(sql)
+    sessions = [Session(f"{n}: {' '.join(o)}", b, base + o, db.each, profile=f'{folder}/session{i}.jsonl' if mode else None)
+                for i, (n, b, o) in enumerate(options)]
+    def run(sql, i=0):
+        rows = sessions[i].rows(sql)
+        if i: same_types(i, sessions[0].types, sessions[i].types, sql)
+        return rows
+    def finding(e, name, n):
+        kind = 'WRONG' if isinstance(e, Wrong) else 'BROKEN'
+        count[kind] += 1
+        findings.append(dict(kind=kind, oracle=name, database=at, query=n, timeout=str(e).startswith('hung ['),
+                             folder=folder, database_cpu_seconds=cpu_used(sessions if Path('/proc/self/stat').exists() else ()) - start))
     try:
         writer = Session('setup', binary, base, [])
-        for q in db.setup:
-            try: writer.rows(q)
-            except Refused as e: raise Broken(f'setup refused: {e}\n{q[:1000]}') from e
-        writer.close()
+        try:
+            for q in db.setup:
+                try: writer.rows(q)
+                except Refused as e: raise Broken(f'setup refused: {e}\n{q[:1000]}') from e
+        finally: writer.close()
         db.finish()
         for t in db.tables:
             # The rows that the model has, before anything is asked about them.
@@ -521,22 +536,34 @@ def database(args):
             for x in r.sample(t.data or [], min(len(t.data or []), 8)):
                 for c, ty in t.columns:
                     if x[c] is not None: Gen.stored.setdefault(KINDS[ty], []).append((ty, x[c]))
-        for n in range(queries):
-            r = random.Random(f'{seed}/{at}/{n}')
-            name = r.choices(list(WEIGHTS), WEIGHTS.values())[0] if not only else r.choice(only)
+        for n in range(len(replay) if replay is not None else queries):
+            if budget and cpu_used(sessions) - start >= budget:
+                count['budget reached'] += 1
+                break
+            name, r = feedback.choose(f'{seed}/{at}/{n}', weights, only, mode == 'guided', replay)
+            count['attempted'] += 1
             oracle = ORACLES[name]
             case = oracle.make(Maker(r, db.tables))
             if case is None:
                 count['no case'] += 1
                 continue
-            asked = []
+            asked, profiles = [], []
             def spy(sql, i=0):
+                if 'SHOW' in os.environ: print(f'#{at}/{n} {name} session {i}\n{sql}', flush=True)
                 out = run(sql, i)
                 asked.append(len(out))
+                if mode: profiles.append(sessions[i].signals())
                 return out
-            if 'SHOW' in os.environ: print(f'#{at}/{n} {name}', *(x.sql() for x in case if isinstance(x, (Q, E))), sep='\n', flush=True)
             try:
                 oracle.check(case, spy)
+                if not asked:
+                    count['no SQL'] += 1
+                    continue
+                if mode and feedback.record(name, profiles):
+                    count['different profiles'] += 1
+                    if name == 'plans': count['plans differed'] += 1
+                feedback.passed.append(n)
+                count['compared'] += 1
                 count[name] += 1
                 count['with rows'] += any(asked)
             except CantEvaluate: count['Python has no answer'] += 1
@@ -545,36 +572,67 @@ def database(args):
                 if e.why == 'rejected' and 'REFUSED' in os.environ: print(f'#{at}/{n} {name} rejected: {e}\n{e.sql}\n', flush=True)
                 if e.why in ('rejected', 'unsupported'): refused[re.sub(r"\d+|r\w+\.c\w+|'[^']*'", '_', str(e))[:110]] += 1
             except (Wrong, Broken) as e:
-                count['WRONG' if isinstance(e, Wrong) else 'BROKEN'] += 1
+                finding(e, name, n)
                 if os.environ.get('SHRINK') != '0': case, e = shrink(oracle, case, e, run)
                 found.append((told(e), f'#{at}/{n} {name}\n{e}'))
     except (Wrong, Broken) as e:
-        count['WRONG' if isinstance(e, Wrong) else 'BROKEN'] += 1
+        finding(e, 'setup', None)
         found.append((told(e), f'#{at} setup\n{e}'))
     finally:
         for s in sessions: s.close()
     if found:
+        Path(folder, 'findings.txt').write_text('\n\n'.join(text for _, text in found) + '\n')
+        if mode:
+            Path(folder, 'replay.json').write_text(json.dumps(dict(seed=seed, mode=mode, only=only, schedules={at: feedback.schedule})))
         with open(f'{folder}/setup.sql', 'w') as f: f.write(';\n'.join(db.setup + db.each) + ';\n')
         found = [(k, f'{t}\ntables in {folder}, equality deletes {db.equality}, sessions {[s.name for s in sessions]}') for k, t in found]
     else: shutil.rmtree(folder)
-    return count, found, refused
+    return count, found, refused, findings, feedback
 
 
 def main():
     binary, seed, n = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
     tiny = os.path.abspath(sys.argv[4]) if len(sys.argv) > 4 else None
     only = os.environ['ONLY'].split(',') if 'ONLY' in os.environ else None
-    work = [(binary, tiny, seed, i, int(os.environ.get('QUERIES', 150)), only) for i in ([int(os.environ['AT'])] if 'AT' in os.environ else range(n))]
-    total, refused, findings, start = collections.Counter(), collections.Counter(), 0, time.time()
-    with concurrent.futures.ProcessPoolExecutor(int(os.environ.get('JOBS', 3))) as pool:
-        for count, found, no in pool.map(database, work):
+    mode = os.environ.get('CAMPAIGN') or None
+    budget = float(os.environ['CPU_SECONDS']) if 'CPU_SECONDS' in os.environ else None
+    if budget is not None and not (0 < budget < math.inf and Path('/proc/self/stat').exists()):
+        sys.exit('CPU_SECONDS needs a positive finite value and Linux /proc')
+    indices = [int(os.environ['AT'])] if 'AT' in os.environ else list(range(n))
+    schedules = {}
+    if 'REPLAY' in os.environ:
+        data = json.loads(Path(os.environ['REPLAY']).read_text())
+        if data['seed'] != seed or budget is not None: sys.exit('use the recorded seed without CPU_SECONDS')
+        mode, only, schedules = data['mode'], data['only'], data['schedules']
+        if any(str(i) not in schedules for i in indices): sys.exit('missing replay schedule, select a recorded database with AT')
+        if any(name not in (only or ORACLES) for names in schedules.values() for name in names): sys.exit('invalid replay schedule')
+    if mode not in (None, 'random', 'guided'): sys.exit('CAMPAIGN must be random or guided')
+    if only and set(only) - ORACLES.keys(): sys.exit('unknown oracle in ONLY')
+    total, refused, findings, start = collections.Counter(), collections.Counter(), [], time.time()
+    observed, contrasts, saved = collections.Counter(), collections.Counter(), {}
+    passed = {}
+    # os.times() counts reaped children. A forkserver would be the workers' parent.
+    context = multiprocessing.get_context()
+    if context.get_start_method() == 'forkserver': context = multiprocessing.get_context('spawn')
+    with concurrent.futures.ProcessPoolExecutor(int(os.environ.get('JOBS', 3)), mp_context=context) as pool:
+        jobs = [pool.submit(campaign, (binary, tiny, seed, i, int(os.environ.get('QUERIES', 150)), only),
+                            mode, budget, schedules.get(str(i))) for i in indices]
+        for i, job in zip(indices, jobs):
+            count, found, no, events, feedback = job.result()
             total += count
             refused += no
-            findings += len(found)
+            findings.extend(events)
+            observed.update(feedback.observed)
+            contrasts.update(feedback.contrasts)
+            saved[i], passed[i] = feedback.schedule, feedback.passed
             for _, text in found: print(text + '\n', flush=True)
+    if 'ORACLE_REPORT' in os.environ:
+        report = dict(seed=seed, mode=mode, only=only, schedules=saved, passed=passed, counts=total, findings=findings,
+                      observed=observed, contrasts=contrasts, cpu_seconds=cpu_used())
+        Path(os.environ['ORACLE_REPORT']).write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
     if 'REFUSED' in os.environ:
         for text, k in refused.most_common(40): print(f'{k:6} {text}')
-    print(f'seed {seed}, {n} databases, {time.time() - start:.0f} s:', dict(total))
+    print(f'seed {seed}, {len(indices)} databases, {time.time() - start:.0f} s:', dict(total))
     sys.exit(bool(findings))
 
 

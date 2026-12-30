@@ -108,7 +108,7 @@ def norm(v):
     if isinstance(v, D): return f'{v.normalize():f}' if v else '0'
     if isinstance(v, Span): return f'span {v.length()}'
     if hasattr(v, 'nanoseconds'): return f'span {Span(v.months, v.days, v.nanoseconds // 1000).length()}'
-    if isinstance(v, (bytes, bytearray)): return bytes(v).hex()
+    if isinstance(v, (bytes, bytearray)): return 'blob ' + bytes(v).hex()
     if isinstance(v, dict): return '{' + ','.join(f'{k}:{norm(x)}' for k, x in v.items()) + '}'
     if isinstance(v, (list, tuple)): return '[' + ','.join(norm(x) for x in v) + ']'
     if isinstance(v, dt.datetime) and v.tzinfo: return repr(v.astimezone(UTC).replace(tzinfo=None))

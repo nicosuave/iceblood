@@ -11,6 +11,7 @@ export -f one
 one rewrites/rewrites.py ""; first=$?
 # This one measures memory, which others would take.
 one server/crowded.py "" || first=1
+one server/keeps.py "" || first=1
 one server/shared_cache_limit.py "" || first=1
 xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" $2' <<X && [ $first = 0 ] && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
@@ -36,6 +37,7 @@ sql-compare/text_ends.py 1 6
 sql-compare/dict_groups.py 1 10
 sql-compare/pair_keys.py 1 15
 sql-compare/narrow_parts.py 1 3
+sql-compare/repeated_rows.py 1 40
 sql-compare/held_phrases.py 1 6
 sql-compare/equal_names.py 1 1500
 security/places.py
@@ -123,10 +125,13 @@ sql-compare/spilled_groups.py 1 60
 sql-compare/spilled_lists.py 1 20
 sql-compare/unnest_shapes.py 1 8
 sql-compare/unnest_joins.py 1 60
+sql-compare/in_line.py 2 60
 sql-compare/struct_keys.py 1 200
 sql-compare/inequality_joins.py 1 100
 sql-compare/few_spans.py 1 60
 sql-compare/cte_tags.py 1 200
+sql-compare/code_mix.py 1 150
+sql-compare/code_runs.py 1 60
 sql-compare/rare_tops.py 1 12 600000
 sql-compare/shared_unnests.py 2 20 200000
 sql-compare/text_extremes.py 1 100

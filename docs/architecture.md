@@ -14,7 +14,7 @@ A cold query over object storage is bounded by round trips and bytes before it i
 - **One scan pipeline**: Parquet, ORC, Avro, CSV, and JSON share pruning, scheduling, filtering, and delete handling.
 - **Exact results**: Pruning rules and rewrites are conservative. Most can be disabled with [`--without`](performance.md#cli-tuning-flags), and differential tests require identical results with and without them.
 
-The [benchmarks](benchmarks/README.md) compare it with other engines, with setup and caveats.
+[TPC-H SF10](benchmarks/tpch-sf10.md) and [TPC-DS SF10](benchmarks/tpcds-sf10.md) report the measured effect against DuckDB and ClickHouse, with setup and caveats.
 
 ## Query path
 

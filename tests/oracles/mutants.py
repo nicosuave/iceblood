@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""mutants.py [NAME..]: how many wrong rewrites the oracles find. Each is one change to the engine, built in a throwaway worktree of HEAD
-and given to check.py with seeds that no other run uses. ROUNDS (3) is after how many seeds one counts as missed, JOBS (3) as in check.py.
+"""mutants.py [--paired] [NAME..]: how many wrong rewrites the oracles find. Each is one change to the engine, built in a throwaway
+worktree of HEAD. ROUNDS (3) is after how many seeds one counts as missed, JOBS (3) as in check.py. In paired runs both campaigns run
+all rounds. Otherwise the original seeded mix stops at the first round that finds a wrong query answer.
 
 The changes are mistakes that an optimizer can have: a condition of a rewrite left out, a bound off by one, a case forgotten. Some
-undo fixes of real bugs. They never go anywhere but the worktree. The unchanged engine runs first, on every seed: what the oracles
-report there would count as found for every change."""
+undo fixes of real bugs. They never go anywhere but the worktree. Findings on the unchanged engine invalidate the experiment."""
 import argparse
+from collections import Counter
+import json
+import math
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -55,30 +56,94 @@ MUTANTS = {
 def run(*command, **more): return subprocess.run(command, capture_output=True, text=True, **more)
 
 
-def ask(build, seed):
-    """The oracles that report something."""
+def ask(build, seed, campaign, cpu_seconds):
+    """One check.py process. Read its CPU time, including workers and their engines, separately from the build."""
     env = {**os.environ, 'QUERIES': os.environ.get('QUERIES', '100'), 'JOBS': os.environ.get('JOBS', '3'), 'SHRINK': '0'}
+    if campaign != 'default': env['CAMPAIGN'] = campaign
+    else: env.pop('CAMPAIGN', None)
     env.pop('REFUSED', None)
-    p = run(sys.executable, f'{HERE}/check.py', build, str(seed), os.environ.get('DATABASES', '12'), env=env)
-    if f'seed {seed}, ' not in p.stdout: raise SystemExit('check.py failed: ' + p.stderr[-2000:])
-    return sorted(set(re.findall(r'^#\d+/\d+ (\w+)', p.stdout, re.M)) | ({'tables'} if re.search(r'^#\d+ setup', p.stdout, re.M) else set()))
+    if cpu_seconds is not None: env['CPU_SECONDS'] = str(cpu_seconds)
+    with tempfile.TemporaryDirectory(prefix='oracles-report-') as folder:
+        report = Path(folder) / 'report.json'
+        env['ORACLE_REPORT'] = str(report)
+        p = run(sys.executable, f'{HERE}/check.py', build, str(seed), env.get('DATABASES', '12'), env=env)
+        try:
+            result = json.loads(report.read_text())
+            found, counts, cpu = result['findings'], result['counts'], result['cpu_seconds']
+            kinds = Counter(f['kind'] for f in found)
+            mode = env.get('CAMPAIGN')
+            if result['seed'] != seed or result['mode'] != mode: raise ValueError('wrong seed or campaign')
+            if p.returncode != int(bool(found)): raise ValueError('exit status disagrees with findings')
+            if not math.isfinite(cpu) or cpu < 0: raise ValueError('invalid CPU time')
+            if set(kinds) - {'WRONG', 'BROKEN'} or any(kinds[k] != counts.get(k, 0) for k in ('WRONG', 'BROKEN')):
+                raise ValueError('finding counts disagree')
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            raise SystemExit(f'check.py failed ({campaign}, seed {seed}, exit {p.returncode}): {e}\n' + (p.stdout + p.stderr)[-2000:]) from e
+    return dict(result, seed=seed)
+
+
+def category(f):
+    if f['oracle'] == 'setup' or f['query'] is None: return 'setup'
+    if f.get('timeout'): return 'timeout'
+    return f['kind'].lower()
+
+
+def summary(rounds):
+    events = Counter(category(f) for r in rounds for f in r['findings'])
+    cpu = sum(r['cpu_seconds'] for r in rounds)
+    counts = sum((Counter(r['counts']) for r in rounds), Counter())
+    status = next((k for k in ('wrong', 'setup', 'timeout', 'broken') if events[k]), 'missed' if counts['compared'] else 'unchecked')
+    return dict(status=status, events=dict(events), cpu_seconds=cpu, counts=dict(counts), rounds=rounds)
+
+
+def describe(result):
+    text = f"{result['status']} ({result['cpu_seconds']:.2f} CPU s)"
+    for r in result['rounds']:
+        for f in r['findings']:
+            if category(f) == result['status']:
+                query = '' if f['query'] is None else f"/{f['query']}"
+                return f"{text}, seed {r['seed']} #{f['database']}{query} {f['oracle']}, {result['events']}"
+    return text
 
 
 def seeds(): return range(9001, 9001 + int(os.environ.get('ROUNDS', 3)))
 
 
-def try_out(name, tree, build):
-    what, path, old, new = MUTANTS[name]
+def measure(build, campaigns, cpu_seconds, control=False):
+    rounds = {c: [] for c in campaigns}
+    for i, seed in enumerate(seeds()):
+        for c in (campaigns if i % 2 == 0 else campaigns[::-1]):
+            result = ask(build, seed, c, cpu_seconds)
+            rounds[c].append(result)
+            if control and result['findings']:
+                raise SystemExit(f'the unchanged engine fails in {c}: {describe(summary([result]))}')
+        if len(campaigns) == 1 and any(category(f) == 'wrong' for f in result['findings']): break
+    results = {c: summary(rs) for c, rs in rounds.items()}
+    if control:
+        for c, result in results.items():
+            if result['status'] == 'unchecked': raise SystemExit(f'no comparisons on the unchanged engine in {c}')
+            result['status'] = 'clean'
+    return results
+
+
+def compile_engine(tree, build, dev):
+    # A preexisting BLOOD_DB may bind blood to the source of a different checkout.
+    # Share the store only across builds in this throwaway worktree.
+    env = {**os.environ, 'BLOOD_DB': str(Path(tree).parent / 'store')}
+    flags = ['--dev'] if dev else []
+    return run('blood', 'build', 'iceblood.main', '-o', build, *flags, cwd=tree, env=env)
+
+
+def try_out(name, tree, build, campaigns, cpu_seconds, dev):
+    _, path, old, new = MUTANTS[name]
     file = f'{tree}/{path}'
     with open(file) as f: text = f.read()
-    if text.count(old) != 1: return 'stale', f'{path} has its text {text.count(old)} times'
+    if text.count(old) != 1: raise SystemExit(f'{path} has its text {text.count(old)} times')
     with open(file, 'w') as f: f.write(text.replace(old, new))
     try:
-        made = run('blood', 'build', 'iceblood.main', '-o', build, cwd=tree)
-        if made.returncode: return 'stale', 'does not build: ' + (made.stdout + made.stderr)[-600:]
-        for seed in seeds():
-            if by := ask(build, seed): return 'found', f'round {seed - 9000}, by {", ".join(by)}'
-        return 'missed', ''
+        made = compile_engine(tree, build, dev)
+        if made.returncode: return {'build_error': (made.stdout + made.stderr)[-600:]}
+        return measure(build, campaigns, cpu_seconds)
     finally:
         with open(file, 'w') as f: f.write(text)
 
@@ -96,9 +161,33 @@ def preflight(tree, names):
     if stale: raise SystemExit('stale mutations:\n' + '\n'.join(stale))
 
 
+def totals(results, campaigns):
+    built = {name: r for name, r in results.items() if 'build_error' not in r}
+    out = {'build_errors': sorted(results.keys() - built.keys())}
+    for c in campaigns:
+        status = Counter(r[c]['status'] for r in built.values())
+        cpu = sum(r[c]['cpu_seconds'] for r in built.values())
+        counts = sum((Counter(r[c]['counts']) for r in built.values()), Counter())
+        out[c] = {'mutants': dict(status), 'cpu_seconds': cpu, 'counts': dict(counts)}
+        print(f"{c}: {dict(status)}, {counts['compared']}/{counts['attempted']} compared, {cpu:.2f} CPU s excluding builds and controls")
+    if len(campaigns) == 2:
+        pairs = {k: [] for k in ('both', 'random only', 'guided only', 'neither')}
+        for name, r in built.items():
+            hits = [c for c in campaigns if r[c]['status'] == 'wrong']
+            pairs['both' if len(hits) == 2 else hits[0] + ' only' if hits else 'neither'].append(name)
+        out['paired'] = pairs
+        print('Wrong query results: ' + ', '.join(f'{k} {len(v)}' for k, v in pairs.items()))
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='check the source patterns without building or editing')
+    parser.add_argument('--dev', action='store_true', help='build both the unchanged engine and mutations with blood build --dev')
+    parser.add_argument('--paired', action='store_true', help='run random and guided on the same seeds and builds')
+    parser.add_argument('--cpu-seconds', type=float, default=os.environ.get('CPU_SECONDS'),
+                        help='CPU budget per database in each round, checked between cases (default CPU_SECONDS)')
+    parser.add_argument('--report', type=Path, help='write controls, per-seed counts and mutant outcomes as JSON')
     parser.add_argument('names', nargs='*')
     args = parser.parse_args()
     names = args.names or MUTANTS
@@ -107,26 +196,33 @@ def main():
     if args.check:
         preflight(SOURCE, names)
         return
+    campaigns = ['random', 'guided'] if args.paired else [os.environ.get('CAMPAIGN', 'default')]
+    if campaigns[0] not in ('default', 'random', 'guided'): parser.error('CAMPAIGN must be random or guided')
+    if 'REPLAY' in os.environ: parser.error('use check.py directly for REPLAY')
+    if args.cpu_seconds is not None and not (0 < args.cpu_seconds < math.inf): parser.error('expected positive finite CPU seconds')
+    if not seeds(): parser.error('ROUNDS must be positive')
+    if len(set(names)) != len(names): parser.error('duplicate mutation')
     place = tempfile.mkdtemp(prefix='mutants-')
-    tree, totals = f'{place}/tree', {}
+    tree, results = f'{place}/tree', {}
     subprocess.run(['git', 'worktree', 'add', '-q', '--detach', tree, 'HEAD'], cwd=SOURCE, check=True)
     try:
         preflight(tree, names)
-        made = run('blood', 'build', 'iceblood.main', '-o', f'{place}/iceblood', cwd=tree)
+        made = compile_engine(tree, f'{place}/iceblood', args.dev)
         if made.returncode: raise SystemExit(made.stdout + made.stderr)
-        for seed in seeds():
-            if by := ask(f'{place}/iceblood', seed): raise SystemExit(f'the unchanged engine fails with seed {seed} already, by {", ".join(by)}')
-        print('the unchanged engine passes', flush=True)
+        controls = measure(f'{place}/iceblood', campaigns, args.cpu_seconds, control=True)
+        print('the unchanged engine passes: ' + ', '.join(f"{c} {r['cpu_seconds']:.2f} CPU s" for c, r in controls.items()), flush=True)
         for name in names:
-            start = time.time()
-            how, more = try_out(name, tree, f'{place}/iceblood')
-            totals.setdefault(how, []).append(name)
-            print(f'{how:6} {name}: {MUTANTS[name][0]}. {more} ({time.time() - start:.0f} s)', flush=True)
+            result = results[name] = try_out(name, tree, f'{place}/iceblood', campaigns, args.cpu_seconds, args.dev)
+            more = 'build failed: ' + result['build_error'] if 'build_error' in result else ', '.join(f'{c} {describe(r)}' for c, r in result.items())
+            print(f'{name}: {MUTANTS[name][0]}. {more}', flush=True)
     finally:
         subprocess.run(['git', 'worktree', 'remove', '--force', tree], cwd=SOURCE)
         shutil.rmtree(place, ignore_errors=True)
-    print(', '.join(f'{len(names)} {how}' for how, names in totals.items()))
-    sys.exit('missed' in totals or 'stale' in totals)
+    overall = totals(results, campaigns)
+    if args.report:
+        args.report.write_text(json.dumps(dict(cpu_seconds_per_database=args.cpu_seconds, controls=controls,
+                                               results=results, totals=overall), indent=2) + '\n')
+    sys.exit(any(overall[c]['mutants'].get('wrong', 0) != len(names) for c in campaigns))
 
 
 if __name__ == '__main__': main()

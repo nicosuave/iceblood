@@ -1,0 +1,188 @@
+/// Unit tests for dictionary-code adjacent deduplication, single-pass passing code collection,
+/// and 2-byte varint header support in RLE skip and pick kernels.
+namespace parquet
+
+priv fn make_test_cursor(codes: Vec<u32>, dict_i64: Vec<i64>) -> ColumnCursor {
+    let c: ColumnCursor = cursor_new(ChunkSpec {
+        codec: .Uncompressed,
+        phys_type: .Int64,
+        optional: false,
+        rows: codes.len(),
+    })
+    c.mode = .Dict
+    c.all_valid = true
+    c.dict_len = dict_i64.len()
+    c.sc.dict_i64 = dict_i64.clone()
+    c.codes = Vec.filled<u32>(BATCH, 0)
+    for i in 0..codes.len() { c.codes[i] = codes[i] }
+    c
+}
+
+test "dedup_codes_1, 2, 3 and many match scalar reference across edge lengths and SIMD runs" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed + 401)
+    let keep: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    for m in [0u64, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 513, BATCH] {
+        // Generate columns with a mix of long uniform runs (>= 8) and random diffs.
+        let cs: Vec<ColumnCursor> = []
+        let raw: Vec<Vec<u32>> = []
+        for col in 0..4u64 {
+            let v: Vec<u32> = []
+            let cur: u32 = r.below(5).to_u32()
+            while v.len() < m {
+                let run: u64 = if r.below(3) == 0 { 1 + r.below(20) } else { 1 }
+                for _ in 0..run {
+                    if v.len() == m { break }
+                    v.push(cur)
+                }
+                cur = r.below(6).to_u32()
+            }
+            raw.push(v.clone())
+            cs.push(make_test_cursor(v, [0, 1, 2, 3, 4, 5]))
+        }
+        // Check 1, 2, 3, and 4 columns against reference.
+        for ncols in 1..5u64 {
+            let want: Vec<u32> = []
+            if m > 0 {
+                want.push(0)
+                for i in 1..m {
+                    let diff: bool = false
+                    for col in 0..ncols { if raw[col][i] != raw[col][i - 1] { diff = true } }
+                    if diff { want.push(i.to_u32()) }
+                }
+            }
+            let got: u64 = if ncols == 1 {
+                dedup_codes_1(cs[0], m, mut keep.slice_mut(0, BATCH))
+            } else if ncols == 2 {
+                dedup_codes_2(cs[0], cs[1], m, mut keep.slice_mut(0, BATCH))
+            } else if ncols == 3 {
+                dedup_codes_3(cs[0], cs[1], cs[2], m, mut keep.slice_mut(0, BATCH))
+            } else {
+                let slots: Vec<std.NonMaxU64> = [std.NonMaxU64(0), std.NonMaxU64(1), std.NonMaxU64(2), std.NonMaxU64(3)]
+                dedup_codes_many(cs, slots, m, mut keep.slice_mut(0, BATCH))
+            }
+            assert got == want.len()
+            for j in 0..got { assert keep[j] == want[j] }
+        }
+    }
+}
+
+test "sel_places and late-code compaction preserve exact row order" {
+    let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    let want: Vec<u32> = [0, 1, 63, 64, 65, 127, 128, 255, 256, 2046, 2047]
+    for p in want { sel[p.to_u64() >> 6] |= 1u64 << (p.to_u64() & 63) }
+    let places: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let m: u64 = sel_places(sel, BATCH, mut places.slice_mut(0, BATCH))
+    assert m == want.len()
+    for i in 0..m { assert places[i] == want[i] }
+
+    // Tail truncation: n = 100 should only emit places < 100.
+    let m100: u64 = sel_places(sel, 100, mut places.slice_mut(0, BATCH))
+    assert m100 == 5
+    assert places[0..5].to_vec() == [0u32, 1, 63, 64, 65]
+
+    // cursor_compact_late_picked keeps only rows still set in sel.
+    let c: ColumnCursor = make_test_cursor([10, 20, 30, 40, 50], [100, 200])
+    c.picked = Vec.filled<u32>(BATCH, 0)
+    c.picked[0] = 0; c.picked[1] = 2; c.picked[2] = 63; c.picked[3] = 70; c.picked[4] = 128
+    c.late_picked = 5
+    let copied: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    assert cursor_copy_late_picked(c, mut copied.slice_mut(0, BATCH)) == 5
+    assert copied[0..5].to_vec() == [0u32, 2, 63, 70, 128]
+    cursor_compact_late_picked(mut c, sel)
+    assert c.codes[0..3].to_vec() == [10u32, 30, 50]
+}
+
+test "cursor_gather_kept_i64 validates dictionary bounds on surviving codes" {
+    let c: ColumnCursor = make_test_cursor([0, 1, 2, 99], [100, 200, 300])
+    let out: Vec<i64> = Vec.filled<i64>(4, 0)
+    cursor_gather_kept_i64(mut c, [0u32, 2, 1], mut out.slice_mut(0, 3))?
+    assert out[0..3].to_vec() == [100, 300, 200]
+    let bad: Result<(), Error> = try cursor_gather_kept_i64(mut c, [0u32, 3], mut out.slice_mut(0, 2))
+    assert bad is .Err(.InvalidDictionary)
+}
+
+test "rle_passing_collect matches rle_fill across widths, 2-byte headers, sparse sel, and cap bailout" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed + 719)
+    for (w, dict_len) in [(0u64, 1u64), (1, 2), (3, 7), (6, 60), (8, 200), (12, 3000), (16, 40000)] {
+        let n: u64 = 1500
+        let (src, want) = random_dict_runs(seed + w * 31 + dict_len, n, w, dict_len, 160)
+        // Sparse passes (~5% passing) so collection succeeds below cap, plus dense passes to test bailout.
+        let sparse_passes: Vec<u8> = [if r.below(20) == 0 { 1u8 } else { 0u8 } for _ in 0..dict_len]
+        let dense_passes: Vec<u8> = Vec.filled<u8>(dict_len, 1)
+        let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, std.u64.MAX)
+        // Clear some bits in sel to verify sel masking.
+        sel[0] = 0xaaaa_aaaa_aaaa_aaaa
+        sel[5] = 0
+        let hits: Vec<u64> = Vec.filled<u64>(BATCH_WORDS + 1, 0)
+        let picked: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+        let codes: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+
+        let st = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+        let cap: u64 = n / PICK_FRACTION
+        let res: Option<u64> = rle_passing_collect(src, mut st, n, sparse_passes, dict_len, sel, mut hits.slice_mut(0, BATCH_WORDS + 1), mut picked.slice_mut(0, BATCH), mut codes.slice_mut(0, BATCH), cap)?
+        let expected_picked: Vec<u32> = []
+        let expected_codes: Vec<u32> = []
+        for i in 0..n {
+            let pass: bool = sparse_passes[want[i].to_u64()] != 0
+            let live: bool = ((sel[i >> 6] >> (i & 63)) & 1) != 0
+            if pass && live {
+                expected_picked.push(i.to_u32())
+                expected_codes.push(want[i])
+            }
+        }
+        if expected_picked.len() <= cap {
+            let .Some(got) = res else { assert false; return }
+            assert got == expected_picked.len()
+            for j in 0..got {
+                assert picked[j] == expected_picked[j]
+                assert codes[j] == expected_codes[j]
+            }
+            for i in 0..n {
+                let pass: u64 = sparse_passes[want[i].to_u64()].to_u64()
+                let live: u64 = (sel[i >> 6] >> (i & 63)) & 1
+                assert ((hits[i >> 6] >> (i & 63)) & 1) == (pass & live)
+            }
+        } else {
+            assert res is .None
+        }
+
+        // Dense passes with small cap must bail out returning .None.
+        let st2 = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+        let bail: Option<u64> = rle_passing_collect(src, mut st2, n, dense_passes, dict_len, sel, mut hits.slice_mut(0, BATCH_WORDS + 1), mut picked.slice_mut(0, BATCH), mut codes.slice_mut(0, BATCH), 10)?
+        assert bail is .None
+    }
+}
+
+test "rle_pick_max and rle_skip match rle_fill across 1- and 2-byte varint headers" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed + 991)
+    for w in [1u64, 4, 8, 13, 17] {
+        let n: u64 = 1800
+        let dict_len: u64 = if w >= 16 { 50000 } else { 1u64 << w }
+        let (src, want) = random_dict_runs(seed + w * 73, n, w, dict_len, 180)
+        // Pick ascending indices across the stream.
+        let places: Vec<u32> = []
+        let i: u64 = r.below(7)
+        while i < n {
+            places.push(i.to_u32())
+            i += 1 + r.below(23)
+        }
+        let out: Vec<u32> = Vec.filled<u32>(places.len(), 0)
+        let st = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+        let hi: u32 = rle_pick_max(src, mut st, n, places, mut out.slice_mut(0, places.len()))?
+        let want_hi: u32 = 0
+        for j in 0..places.len() {
+            let v: u32 = want[places[j].to_u64()]
+            assert out[j] == v
+            if v > want_hi { want_hi = v }
+        }
+        assert hi == want_hi
+
+        // Skip in chunks and verify remaining values match `want`.
+        let st_skip = RleState { pos: 0, bw: rle_width(w)?, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+        rle_skip(src, mut st_skip, 517)?
+        rle_skip(src, mut st_skip, 483)?
+        let tail: Vec<u32> = Vec.filled<u32>(n - 1000, 0)
+        rle_fill(src, mut st_skip, n - 1000, mut tail.slice_mut(0, n - 1000))?
+        for j in 0..(n - 1000) { assert tail[j] == want[1000 + j] }
+    }
+}

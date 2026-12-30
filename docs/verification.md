@@ -67,7 +67,9 @@ The equivalent mutants cannot change a result: a refill threshold that no bit wi
 
 ### Wrong rewrites
 
-`tests/oracles/mutants.py` measures the oracles: it builds the engine with one wrong rewrite or operator at a time and runs three rounds of 20 databases with 100 queries each. The unchanged engine passes the same rounds first.
+The historical run below built the engine with one wrong rewrite or operator at a time and ran three rounds of 20 databases with 100 queries each. The unchanged engine passed the same rounds first.
+
+[`tests/oracles/mutants.py`](../tests/oracles/README.md#do-they-find-anything) now defaults to 12 databases per round and counts only wrong query answers as detections. The earlier runner also accepted crashes and hangs. Use `--paired` to compare random and profile-guided scheduling on the same seeds and builds.
 
 | Kind of wrong rewrite | Built | Found in 3 rounds |
 |---|---|---|

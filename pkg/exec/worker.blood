@@ -324,10 +324,14 @@ pub struct Worker {
     priv spread_rows: u64 = 0,
     /// Whether every group in the active table has row count 1 so far.
     priv all_single: bool = true,
+    /// Whether this bare-key part already ran its early loose-mode check.
+    priv bare_checked: bool = false,
 }
 
 /// More groups than this no longer fit the cache.
 priv const LOCAL_GROUPS: u64 = 65_536
+/// Minimum per-worker group count for the early bare-key loose-mode check across many workers.
+priv const MIN_BARE_CHECK: u64 = 8_192
 /// The same where strings are among the keys, which take the cache too.
 priv const LOCAL_TEXTS: u64 = 16_384
 /// Minimum per-worker pre-freeze text-key limit on the first part when scaled down across many workers.
@@ -2588,6 +2592,19 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             w.fed += added
             w.batch_fed += added
             w.took += n
+            // On bare integer-key groupings, check hit rate early (scaled by worker count so aggregate hash tables stay
+            // cache-sized across many cores) to switch high-cardinality scans into loose mode without hashing 65k rows per worker.
+            if w.states.len() == 0 && !p.counts && w.loose == 0 && w.groups.frozen == 0 && !w.groups.rising && !w.bare_checked && groups < w.limit {
+                let check_at: u64 = std.num.clamp(LOCAL_GROUPS * 4 / std.num.max(cx.workers, 1), MIN_BARE_CHECK, LOCAL_GROUPS / 2)
+                if groups >= check_at {
+                    w.bare_checked = true
+                    let asked: u64 = if w.groups.asked < groups { w.fed } else { w.groups.asked }
+                    if !w.stores_texts(groups) && (asked - groups) * 8 < asked {
+                        w.set_aside(cx)
+                        groups = w.groups.n
+                    }
+                }
+            }
             // [[Worker.next_texts]] sets a full one aside, if there is another batch.
             if groups >= w.limit { if w.took > MOST_TAKEN { w.set_aside(cx) } } else if w.half == 0 && groups > w.limit / 2 { w.half = w.groups.asked }
         }
@@ -2698,6 +2715,8 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
     // The end of the row group may drop nearly all.
     if w.whole && w.groups.rising && n < std.num.max(w.limit, MOST_WHOLE) { return }
     let distinct: bool = cx.progs[w.branch].states.any({ (s: StateSpec) -> bool => s.distinct })
+    let asked: u64 = if w.groups.asked < n { w.fed } else { w.groups.asked }
+    let bare_keys: bool = w.states.len() == 0 && !cx.progs[w.branch].counts
     if w.groups.frozen == 0 {
         let texts: bool = w.stores_texts(n)
         // The limit for strings is for those that come with most groups. A few hundred leave the cache to the groups.
@@ -2708,7 +2727,7 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
         }
         // Rows in a run of equal keys are one look, and a table of any size would do for them. A larger table of texts leaves the cache, and
         // a look then costs what adding the text once more does. The ones that keep coming back are among the first ones or the recent ones.
-        if (if w.groups.asked < n { w.fed } else { w.groups.asked }) > n * (if texts { REPEATED_TEXTS } else { REPEATED }) {
+        if asked > n * (if texts { REPEATED_TEXTS } else { REPEATED }) {
             w.limit *= 2
             w.half = w.groups.asked
             return
@@ -2723,7 +2742,9 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
         }
         // Keys that come back mostly are among the first ones, as frequent keys are.
         // With distinct values, keys that aren't found leave more groups to unite, which only pays if texts are copied for the others.
-        if w.loose == 0 && (!distinct || w.storing.contains(.Keys)) && (w.fed - n) * 20 >= w.fed && w.groups.can_freeze(w.storing.contains(.Keys)) && !w.froze_keys() {
+        // For bare integer keys (no states, no counts), probing a frozen table only pays when at least 20% of post-run lookups hit.
+        let enough_hits: bool = if bare_keys && !texts { asked * 4 >= n * 5 } else { asked * 19 >= n * 20 }
+        if w.loose == 0 && (!distinct || w.storing.contains(.Keys)) && enough_hits && w.groups.can_freeze(w.storing.contains(.Keys)) && !w.froze_keys() {
             w.groups.freeze()
             for d in 0..w.own.len() { if w.storing[d] == .Keys { w.own[d].freeze() } }
             w.make_frozen_room(cx)
@@ -2731,7 +2752,7 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
         }
     } else if n < (if w.parts.len() == 0 && w.limit < LOCAL_TEXTS { LOCAL_GROUPS } else { std.num.max(w.limit, LOCAL_GROUPS) * FROZEN_GROUPS }) { return }
     // Rising keys cost no look, and the merge can pass by tables that share none.
-    let few: bool = !w.groups.rising && w.groups.frozen == 0 && (w.fed - n) * 20 < w.fed
+    let few: bool = !w.groups.rising && w.groups.frozen == 0 && (if bare_keys && !w.stores_texts(n) { asked * 4 < n * 5 } else { asked * 19 < n * 20 })
     // Once a worker fills its first part, it is in a large scan and ramps back up to full [[LOCAL_TEXTS]].
     if w.limit < LOCAL_TEXTS { w.limit = LOCAL_TEXTS }
     else if w.limit == LOCAL_GROUPS && w.stores_texts(n) { w.limit = LOCAL_TEXTS }
@@ -2873,6 +2894,7 @@ pub fn Worker.finish_part_with(mut w: Worker, p: Prog, cx: Context, then: PartEn
     let n: u64 = w.groups.n
     w.fed = 0
     w.half = 0
+    w.bare_checked = false
     if n == 0 { return }
     w.whole = false
     // [[losing_dicts]] needs all tables (including the last) when any aggregate state owns winner strings;
@@ -3197,6 +3219,13 @@ impl scan.Sink<Work> for Worker {
     fn screen_mapped(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>, maps: [std.ReadMap]) { s.run_screen(shared, b, names, mut sel, .Some(maps)) }
     fn again(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], times: u64) -> bool { s.run_again(shared, b, names, times, .None) }
     fn again_mapped(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], times: u64, maps: [std.ReadMap]) -> bool { s.run_again(shared, b, names, times, .Some(maps)) }
+    fn drops_repeats(s: Self, shared: Work) -> bool {
+        shared.outlet is .None && shared.cx.progs.len() == 1 && shared.cx.progs[s.branch].drops_repeats()
+    }
+    fn screen_skipped(s: Self, shared: Work, b: scan.Batch) -> bool {
+        let p: view Prog = shared.cx.progs[s.branch]
+        all_skipped(p, b, p.screen)
+    }
     fn totals(mut s: Self, shared: Work, rows: u64, group: scan.RowGroupTotals) -> bool {
         if s.error is .Some(_) || shared.outlet is .Some(_) || shared.cx.progs[s.branch].summed.len() == 0 { return false }
         let .Values(of) = group else { return true }

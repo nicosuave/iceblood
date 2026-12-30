@@ -5,6 +5,9 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
+
+from signals import read_signals
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, f'{ROOT}/python/src')
@@ -66,11 +69,21 @@ def is_idle(pid):
 
 class Session:
     """One engine. After a crash or a hang the next query starts another."""
-    def __init__(self, name, path, options, setup): self.name, self.path, self.options, self.setup, self.live = name, path, options, setup, None
+    def __init__(self, name, path, options, setup, profile=None):
+        self.name, self.path, self.options, self.setup, self.live = name, path, options, setup, None
+        self.profile = Path(profile) if profile is not None else None
+        self.types = ()
+        self._last = None
 
     def start(self):
+        options = ['--no-init', *self.options]
+        if self.profile is not None:
+            # A new pipe starts its JSON lines over. Each session owns one file.
+            try: self.profile.write_bytes(b'')
+            except OSError as e: raise Broken(f'cannot start profile [{self.name}]: {e}') from e
+            options.extend(['--profile-output', str(self.profile)])
         named, os.environ['ICEBLOOD_BINARY'] = os.environ.get('ICEBLOOD_BINARY'), self.path
-        try: self.live = Connection(['--no-init', *self.options])
+        try: self.live = Connection(options)
         finally:
             if named is None: del os.environ['ICEBLOOD_BINARY']
             else: os.environ['ICEBLOOD_BINARY'] = named
@@ -80,8 +93,21 @@ class Session:
                 if hit := _internal_leak(result.columns): raise Broken(f'internal token leak in setup column [{self.name}]: {hit!r}\n{q[:2000]}')
             except errors.Error as e: raise Broken(f'setup failed [{self.name}]: {str(e)[:400]}\n{q[:2000]}') from e
 
+    def signals(self):
+        """Execution features of the last query, without running it again."""
+        if self.profile is None: return frozenset()
+        if self._last is None: raise Broken(f'no successful query to profile [{self.name}]')
+        try: return read_signals(self.profile, *self._last)
+        except (OSError, KeyError, TypeError, ValueError) as e:
+            raise Broken(f'invalid execution profile [{self.name}]: {e}') from e
+
     def rows(self, sql):
+        self._last = None
         if self.live is None: self.start()
+        if self.profile is not None:
+            # SET may write nothing, setup and refused statements can write lines.
+            try: offset = self.profile.stat().st_size
+            except OSError as e: raise Broken(f'cannot read profile [{self.name}]: {e}') from e
         late = threading.Event()
         idle = []
         def stop():
@@ -97,6 +123,8 @@ class Session:
             if hit := _internal_leak(result.columns): raise Broken(f'internal token leak in column name [{self.name}]: {hit!r}\n{sql}')
             if hit := _internal_leak(result.types): raise Broken(f'internal token leak in type [{self.name}]: {hit!r}\n{sql}')
             if hit := _internal_leak(rows, INTERNAL_NAME): raise Broken(f'internal token leak in output [{self.name}]: {hit!r}\n{sql}')
+            self.types = tuple(result.types)
+            if self.profile is not None: self._last = (offset, len(rows))
             return rows
         except errors.Error as e:
             state = e.sqlstate or ''

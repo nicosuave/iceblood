@@ -23,7 +23,8 @@ AUTH = {
 }
 # What is there, and its twin that isn't.
 TWINS = {"hidden": "absent", "hidvie": "absvie", "hidseq": "absseq", "hidsq2": "abssq2", "zzidx": "zxidx"}
-SECRET = re.compile("7770|7771|7772|SECRET|zzs|zzn|zzidx")
+# Whole numbers: the server's own process id, which its temporary folder is named after, can have these digits in it.
+SECRET = re.compile(r"(?<!\d)777[012]\d\d(?!\d)|SECRET|zzs|zzn|zzidx")
 UNTOUCHED = ["select * from hr.hidden order by id", "select * from hidden", "select * from ro", "select count(*) from hr.hidden.snapshots", "select * from duckdb_sequences()", "select * from duckdb_indexes() where schema_name = 'hr'"]
 
 STATEMENTS = """

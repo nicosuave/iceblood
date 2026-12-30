@@ -1,0 +1,416 @@
+/// Early adjacent-duplicate dropping in the scan for sinks that ignore repeated identical rows.
+///
+/// When all output columns lie in non-null dictionary pages, adjacent equal rows are dropped on
+/// 32-bit codes before any dictionary gather and surviving rows are packed densely into `0..kept`.
+/// Non-dictionary, nullable or wide batches fall back to value comparison and dense packing.
+namespace scan
+
+/// Precomputed per-unit column layout for adjacent-duplicate collapsing (avoids per-batch allocations).
+priv struct DedupPlan {
+    priv active: bool = false,
+    /// Output columns backed by a Parquet cursor.
+    priv cols: Vec<u64> = [],
+    priv slots: Vec<std.NonMaxU64> = [],
+    priv filtered: Vec<bool> = [],
+    /// Output columns absent from the file (constant per batch).
+    priv absent: Vec<u64> = [],
+    /// All active output columns (both cursor-backed and absent), for value-level fallback.
+    priv all_out: Vec<u64> = [],
+    /// Reusable batch-sized scratch buffers.
+    priv places: Vec<u32> = [],
+    priv keep: Vec<u32> = [],
+    /// Coalesced small deduped batches accumulated before delivering to the sink.
+    priv acc_ints: Vec<Vec<i64>> = [],
+    priv acc_ids: Vec<Vec<u32>> = [],
+    priv acc_n: u64 = 0,
+    priv acc_tested: Vec<bool> = [],
+}
+
+/// Builds a [[DedupPlan]] for unit `u` in `pass` when the unit and sink allow adjacent-duplicate dropping.
+priv fn build_dedup_plan(spec: ScanSpec, u: Unit, tallies: Vec<Tally>, pass: Pass, drops: bool, nests: Vec<Joiner>, nears: Vec<Near>, tested: Vec<bool>, slot: Vec<Option<std.NonMaxU64>>) -> DedupPlan {
+    let empty = DedupPlan {}
+    if !(pass is .Whole | .Deliver) || spec.emit_ordered || spec.in_order || spec.order is .Some(_) || spec.brief || drops || nests.len() > 0 || nears.len() > 0 || u.fars.len() > 0 || spec.place is .Some(_) {
+        return empty
+    }
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        if col.part is .Some(_) || col.inherits || col.field_id == tabular.GROUP_ID || col.field_id == tabular.COUNT_ID || col.apart || col.nested.len() > 0 || col.near is .Some(_) || col.flat is .Some(_) {
+            return empty
+        }
+        if c < tallies.len() && tallies[c].of.len() > 0 { return empty }
+    }
+    let cols: Vec<u64> = []
+    let slots: Vec<std.NonMaxU64> = []
+    let filtered: Vec<bool> = []
+    let absent: Vec<u64> = []
+    let all_out: Vec<u64> = []
+    for c in 0..spec.columns.len() {
+        if !spec.columns[c].output || (u.asks && spec.columns[c].screened_only) { continue }
+        all_out.push(c)
+        if slot[c] is .Some(k) {
+            cols.push(c)
+            slots.push(k)
+            filtered.push(if pass == .Deliver { u.columns[c].after } else { tested[c] })
+        } else {
+            absent.push(c)
+        }
+    }
+    if all_out.len() == 0 { return empty }
+    DedupPlan {
+        active: true,
+        cols: move cols,
+        slots: move slots,
+        filtered: move filtered,
+        absent: move absent,
+        all_out: move all_out,
+        places: Vec<u32> { items: std.buf.filled<u32>(parquet.BATCH, 0) },
+        keep: Vec<u32> { items: std.buf.filled<u32>(parquet.BATCH, 0) },
+    }
+}
+
+/// Whether every bit in `0..n` of `sel` is set.
+@inline
+@overflow(wrap)
+priv fn is_all_live(sel: [u64], n: u64) -> bool requires n <= parquet.BATCH && sel.len() >= parquet.BATCH_WORDS {
+    let words: u64 = n / 64
+    for w in 0..words { if sel[w] != std.u64.MAX { return false } }
+    let rem: u64 = n & 63
+    if rem > 0 {
+        let mask: u64 = (1u64 << rem) - 1
+        if (sel[words] & mask) != mask { return false }
+    }
+    true
+}
+
+/// Saved `Batch` state for a mid-batch coalesced flush while the next batch is already partially decoded.
+priv struct SavedBatch {
+    priv nulls: Vec<bool> = [],
+    priv high: Vec<Vec<i64>> = [],
+    priv sel: Vec<u64> = [],
+    priv tested: Vec<bool> = [],
+}
+
+/// Swaps coalesced deduped rows from `plan` into `batch` (`0..acc_n`), optionally saving `batch`'s
+/// in-progress state when `preserve` is true.
+@inline(never)
+priv fn swap_dedup_acc_in(
+    mut batch: Batch, mut tables: Vec<parquet.StrTable>, spec: ScanSpec, u: Unit, mut plan: DedupPlan, acc_n: u64, preserve: bool,
+) -> SavedBatch {
+    let ncols: u64 = plan.cols.len()
+    let saved = SavedBatch {}
+    if preserve {
+        saved.sel = zero_words()
+        copy_words(batch.sel, 0, mut saved.sel.slice_mut(0, parquet.BATCH_WORDS))
+        saved.tested = [batch.tested[c] for c in 0..spec.columns.len()]
+        for idx in 0..ncols {
+            let c: u64 = plan.cols[idx]
+            saved.nulls.push(batch.has_nulls[c])
+            saved.high.push(std.mem.take(mut batch.high[c]))
+        }
+    }
+    for idx in 0..ncols {
+        let c: u64 = plan.cols[idx]
+        batch.has_nulls[c] = false
+        batch.high[c].clear()
+        if spec.columns[c].kind == .Str {
+            std.mem.swap<Vec<u32>>(mut plan.acc_ids[idx], mut batch.ids[c])
+        } else {
+            std.mem.swap<Vec<i64>>(mut plan.acc_ints[idx], mut batch.ints[c])
+        }
+    }
+    for c in plan.absent { fill_known_batch(mut batch, mut tables, spec.columns[c].kind, c, u.columns[c].absent, acc_n, 0) }
+    parquet.sel_all(acc_n, mut batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+    batch.n = acc_n
+    batch.screened = u.asks
+    saved
+}
+
+/// Swaps coalesced buffers back out of `batch` and restores `saved` state after a preserved flush.
+@inline(never)
+priv fn restore_dedup_acc(mut batch: Batch, spec: ScanSpec, mut plan: DedupPlan, mut saved: SavedBatch) {
+    let ncols: u64 = plan.cols.len()
+    for idx in 0..ncols {
+        let c: u64 = plan.cols[idx]
+        if spec.columns[c].kind == .Str {
+            std.mem.swap<Vec<u32>>(mut plan.acc_ids[idx], mut batch.ids[c])
+        } else {
+            std.mem.swap<Vec<i64>>(mut plan.acc_ints[idx], mut batch.ints[c])
+        }
+        batch.has_nulls[c] = saved.nulls[idx]
+        batch.high[c] = std.mem.take(mut saved.high[idx])
+    }
+    copy_words(saved.sel, 0, mut batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+    for c in 0..saved.tested.len() { batch.tested[c] = saved.tested[c] }
+}
+
+/// Prepares dictionary-code adjacent-duplicate collapsing across all output columns of the current batch.
+/// Returns `.Some((came, kept))` with surviving indices in `plan.keep[0..kept]` without touching `batch`,
+/// or `.None` without advancing any cursor past the current batch so the caller can fall back cleanly.
+@inline(never)
+@overflow(wrap)
+priv fn prepare_dedup_codes(
+    batch: Batch, tables: [parquet.StrTable], spec: ScanSpec, mut plan: DedupPlan, skims: Vec<bool>, exact: Vec<bool>, first: Vec<bool>,
+    key_read: Vec<u64>, base: u64,
+    mut cur: Vec<parquet.ColumnCursor>, early: parquet.Source, late: parquet.Source, mut lag: Vec<u64>,
+    n: u64, single_filter_exact: bool,
+) -> Option<(u64, u64)> fails { parquet.Error } {
+    let ncols: u64 = plan.cols.len()
+    if ncols == 0 { return .None }
+    for idx in 0..ncols {
+        let c: u64 = plan.cols[idx]
+        let k: std.NonMaxU64 = plan.slots[idx]
+        let text: bool = spec.columns[c].kind == .Str
+        if plan.filtered[idx] {
+            if !parquet.cursor_is_late_dict(cur[k], n, text) { return .None }
+        } else {
+            if key_read[c] == base { return .None }
+            let col: view Column = spec.columns[c]
+            if skims[c] || col.filled || col.measured || col.dull_without is .Some(_) || col.holds is .Some(_) || (text && col.once) || skips_texts(spec, c, exact[c], tables[c].loose) {
+                return .None
+            }
+            let from: parquet.Source = if first[c] { early } else { late }
+            if lag[c] > 0 {
+                parquet.cursor_skip(mut cur[k], from, lag[c])?
+                lag[c] = 0
+            }
+            if !parquet.cursor_can_dedup_codes(mut cur[k], from, n, text)? { return .None }
+        }
+    }
+    let late_src: Option<u64> = .None
+    if single_filter_exact {
+        for idx in 0..ncols {
+            if plan.filtered[idx] && parquet.cursor_late_picked(cur[plan.slots[idx]]) > 0 {
+                late_src = .Some(idx)
+                break
+            }
+        }
+    }
+    let all_live: bool = if late_src is .Some(_) { false } else { is_all_live(batch.sel, n) }
+    let m: u64 = if late_src is .Some(fi) {
+        parquet.cursor_copy_late_picked(cur[plan.slots[fi]], mut plan.places.slice_mut(0, parquet.BATCH))
+    } else if all_live { n } else { parquet.sel_places(batch.sel, n, mut plan.places.slice_mut(0, parquet.BATCH)) }
+    if m == 0 { return .None }
+    let places: [u32] = plan.places[0..m]
+    for idx in 0..ncols {
+        let c: u64 = plan.cols[idx]
+        let k: std.NonMaxU64 = plan.slots[idx]
+        if plan.filtered[idx] {
+            if late_src == .Some(idx) { continue }
+            if parquet.cursor_late_picked(cur[k]) > 0 {
+                parquet.cursor_compact_late_picked(mut cur[k], batch.sel)
+            } else if !all_live {
+                parquet.cursor_compact_late_codes(mut cur[k], places)
+            }
+        } else {
+            let from: parquet.Source = if first[c] { early } else { late }
+            parquet.cursor_read_codes_for(mut cur[k], from, n, all_live, places)?
+            lag[c] = 0 - n
+        }
+    }
+    let kept: u64 = if ncols == 1 {
+        parquet.dedup_codes_1(cur[plan.slots[0]], m, mut plan.keep.slice_mut(0, parquet.BATCH))
+    } else if ncols == 2 {
+        parquet.dedup_codes_2(cur[plan.slots[0]], cur[plan.slots[1]], m, mut plan.keep.slice_mut(0, parquet.BATCH))
+    } else if ncols == 3 {
+        parquet.dedup_codes_3(cur[plan.slots[0]], cur[plan.slots[1]], cur[plan.slots[2]], m, mut plan.keep.slice_mut(0, parquet.BATCH))
+    } else {
+        parquet.dedup_codes_many(cur, plan.slots, m, mut plan.keep.slice_mut(0, parquet.BATCH))
+    }
+    .Some((m, kept))
+}
+
+/// Gathers `plan.keep[0..kept]` directly into `batch[0..kept]` and marks `0..kept` live.
+@inline(never)
+@overflow(wrap)
+priv fn gather_dedup_codes_batch(
+    mut batch: Batch, mut tables: Vec<parquet.StrTable>, spec: ScanSpec, u: Unit, plan: DedupPlan, first: Vec<bool>,
+    mut cur: Vec<parquet.ColumnCursor>, early: parquet.Source, late: parquet.Source, kept: u64,
+) fails { parquet.Error } {
+    let keep: [u32] = plan.keep[0..kept]
+    for idx in 0..plan.cols.len() {
+        let c: u64 = plan.cols[idx]
+        let k: std.NonMaxU64 = plan.slots[idx]
+        let from: parquet.Source = if first[c] { early } else { late }
+        batch.has_nulls[c] = false
+        batch.high[c].clear()
+        if spec.columns[c].kind == .Str {
+            parquet.cursor_gather_kept_ids(mut cur[k], from, keep, mut tables[c], mut batch.ids[c].slice_mut(0, kept))?
+        } else {
+            parquet.cursor_gather_kept_i64(mut cur[k], keep, mut batch.ints[c].slice_mut(0, kept))?
+        }
+    }
+    for c in plan.absent { fill_known_batch(mut batch, mut tables, spec.columns[c].kind, c, u.columns[c].absent, kept, 0) }
+    parquet.sel_all(kept, mut batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+}
+
+/// Lazily initializes `plan`'s accumulation buffers and appends `plan.keep[0..kept]` at `plan.acc_n`,
+/// dropping a cross-batch adjacent duplicate at the boundary when present.
+@inline(never)
+@overflow(wrap)
+priv fn gather_dedup_codes_acc(
+    mut tables: Vec<parquet.StrTable>, spec: ScanSpec, mut plan: DedupPlan, first: Vec<bool>,
+    mut cur: Vec<parquet.ColumnCursor>, early: parquet.Source, late: parquet.Source, kept: u64,
+) fails { parquet.Error } requires plan.acc_n + kept <= parquet.BATCH {
+    let ncols: u64 = plan.cols.len()
+    if plan.acc_ints.len() == 0 {
+        for idx in 0..ncols {
+            let c: u64 = plan.cols[idx]
+            if spec.columns[c].kind == .Str {
+                plan.acc_ints.push([])
+                plan.acc_ids.push(Vec<u32> { items: std.buf.filled<u32>(parquet.BATCH, 0) })
+            } else {
+                plan.acc_ints.push(Vec<i64> { items: std.buf.filled<i64>(parquet.BATCH, 0) })
+                plan.acc_ids.push([])
+            }
+        }
+    }
+    let at: u64 = plan.acc_n
+    let keep: [u32] = plan.keep[0..kept]
+    for idx in 0..ncols {
+        let c: u64 = plan.cols[idx]
+        let k: std.NonMaxU64 = plan.slots[idx]
+        let from: parquet.Source = if first[c] { early } else { late }
+        if spec.columns[c].kind == .Str {
+            parquet.cursor_gather_kept_ids(mut cur[k], from, keep, mut tables[c], mut plan.acc_ids[idx].slice_mut(at, at + kept))?
+        } else {
+            parquet.cursor_gather_kept_i64(mut cur[k], keep, mut plan.acc_ints[idx].slice_mut(at, at + kept))?
+        }
+    }
+    if at > 0 && kept > 0 {
+        let same: bool = for idx in 0..ncols {
+            if spec.columns[plan.cols[idx]].kind == .Str {
+                if plan.acc_ids[idx][at] != plan.acc_ids[idx][at - 1] { break false }
+            } else if plan.acc_ints[idx][at] != plan.acc_ints[idx][at - 1] { break false }
+        } else { true }
+        if same {
+            if kept > 1 {
+                for idx in 0..ncols {
+                    if spec.columns[plan.cols[idx]].kind == .Str {
+                        let dst: [u32] = plan.acc_ids[idx].slice_mut(at, at + kept)
+                        for j in 1..kept { dst[j - 1] = dst[j] }
+                    } else {
+                        let dst: [i64] = plan.acc_ints[idx].slice_mut(at, at + kept)
+                        for j in 1..kept { dst[j - 1] = dst[j] }
+                    }
+                }
+            }
+            plan.acc_n = at + kept - 1
+            return
+        }
+    }
+    plan.acc_n = at + kept
+}
+
+@inline(always)
+priv fn one_if_i64(x: i64) -> u64 { if x == 0 { 0 } else { 1 } }
+
+/// Value-level adjacent-duplicate collapsing fallback after normal decoding.
+/// Compares live rows across all output columns (including NULL bits and 128-bit `high` words),
+/// packs surviving rows densely into `0..kept` when rows were dropped or sparse, and returns `(came, kept, packed)`.
+@inline(never)
+@overflow(wrap)
+priv fn dedup_batch_values(mut batch: Batch, spec: ScanSpec, mut plan: DedupPlan, n: u64) -> (u64, u64, bool) {
+    let all_live: bool = is_all_live(batch.sel, n)
+    let m: u64 = if all_live { n } else { parquet.sel_places(batch.sel, n, mut plan.places.slice_mut(0, parquet.BATCH)) }
+    if m == 0 || plan.all_out.len() == 0 { return (m, m, false) }
+    let places: [u32] = plan.places[0..m]
+    let keep: [u32] = plan.keep.slice_mut(0, parquet.BATCH)
+    let kept: u64 = 1
+    if all_live && plan.all_out.len() == 1 {
+        let c0: u64 = plan.all_out[0]
+        if spec.columns[c0].kind != .Str && !batch.has_nulls[c0] && batch.high[c0].len() == 0 {
+            let a0: [i64] = batch.ints[c0][0..m]
+            keep[0] = 0
+            for i in 1..m {
+                keep[kept] = i.to_u32()
+                kept += one_if_i64(a0[i] ^ a0[i - 1])
+            }
+            if kept == m { return (m, kept, false) }
+            let dst0: [i64] = batch.ints[c0].slice_mut(0, parquet.BATCH)
+            for j in 0..kept { dst0[j] = dst0[keep[j].to_u64()] }
+            parquet.sel_all(kept, mut batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+            return (m, kept, true)
+        }
+    } else if all_live && plan.all_out.len() == 2 {
+        let c0: u64 = plan.all_out[0]
+        let c1: u64 = plan.all_out[1]
+        if spec.columns[c0].kind != .Str && spec.columns[c1].kind != .Str && !batch.has_nulls[c0] && !batch.has_nulls[c1] && batch.high[c0].len() == 0 && batch.high[c1].len() == 0 {
+            let a0: [i64] = batch.ints[c0][0..m]
+            let a1: [i64] = batch.ints[c1][0..m]
+            keep[0] = 0
+            for i in 1..m {
+                keep[kept] = i.to_u32()
+                kept += one_if_i64((a0[i] ^ a0[i - 1]) | (a1[i] ^ a1[i - 1]))
+            }
+            if kept == m { return (m, kept, false) }
+            let dst0: [i64] = batch.ints[c0].slice_mut(0, parquet.BATCH)
+            for j in 0..kept { dst0[j] = dst0[keep[j].to_u64()] }
+            let dst1: [i64] = batch.ints[c1].slice_mut(0, parquet.BATCH)
+            for j in 0..kept { dst1[j] = dst1[keep[j].to_u64()] }
+            parquet.sel_all(kept, mut batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+            return (m, kept, true)
+        }
+    }
+    keep[0] = if all_live { 0 } else { places[0] }
+    let prev: u64 = keep[0].to_u64()
+    for j in 1..m {
+        let row: u64 = if all_live { j } else { places[j].to_u64() }
+        let same: bool = for c in plan.all_out {
+            if spec.columns[c].kind == .Str {
+                if batch.ids[c][row] != batch.ids[c][prev] { break false }
+            } else {
+                let nulls: bool = batch.has_nulls[c]
+                if nulls {
+                    let vp: u64 = (batch.valid[c][prev >> 6] >> (prev & 63)) & 1
+                    let vr: u64 = (batch.valid[c][row >> 6] >> (row & 63)) & 1
+                    if vp != vr { break false }
+                    if vr == 0 { continue }
+                }
+                if batch.ints[c][row] != batch.ints[c][prev] { break false }
+                if batch.high[c].len() > 0 && batch.high[c][row] != batch.high[c][prev] { break false }
+            }
+        } else { true }
+        if !same {
+            keep[kept] = row.to_u32()
+            kept += 1
+            prev = row
+        }
+    }
+    if all_live && kept == m { return (m, kept, false) }
+    // Pack surviving rows densely into 0..kept (keep[j] >= j always).
+    let nv: [u64; 64] = [0u64; 64]
+    for c in plan.all_out {
+        if spec.columns[c].kind == .Str {
+            let ids: [u32] = batch.ids[c].slice_mut(0, parquet.BATCH)
+            for j in 0..kept { ids[j] = ids[keep[j].to_u64()] }
+        } else {
+            let ints: [i64] = batch.ints[c].slice_mut(0, parquet.BATCH)
+            for j in 0..kept { ints[j] = ints[keep[j].to_u64()] }
+            if batch.high[c].len() > 0 {
+                let hi: [i64] = batch.high[c].slice_mut(0, batch.high[c].len())
+                for j in 0..kept { hi[j] = hi[keep[j].to_u64()] }
+                batch.high[c].truncate(kept)
+            }
+            if batch.has_nulls[c] {
+                let words: u64 = (kept + 63) / 64
+                for x in 0..words { nv[x] = 0 }
+                let old_v: [u64] = batch.valid[c]
+                let any_null: bool = false
+                for j in 0..kept {
+                    let src: u64 = keep[j].to_u64()
+                    let bit: u64 = (old_v[src >> 6] >> (src & 63)) & 1
+                    nv[j >> 6] |= bit << (j & 63)
+                    if bit == 0 { any_null = true }
+                }
+                batch.has_nulls[c] = any_null
+                if any_null {
+                    let dst_v: [u64] = batch.valid[c].slice_mut(0, parquet.BATCH_WORDS)
+                    for x in 0..words { dst_v[x] = nv[x] }
+                    for x in words..parquet.BATCH_WORDS { dst_v[x] = 0 }
+                }
+            }
+        }
+    }
+    parquet.sel_all(kept, mut batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+    (m, kept, true)
+}
