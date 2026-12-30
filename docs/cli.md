@@ -60,7 +60,7 @@ iceblood --mode trash --repeat 5 --cold --file q.sql             # time a query 
 
 | Option | Default | Description |
 |---|---|---|
-| `--workers N` | available cores | Worker threads. At most four per GB of `--memory` by default |
+| `--workers N` | available cores, at most 64 | Worker threads. At most four per GB of `--memory` by default |
 | `--memory MB` | 80% of RAM | [Memory limit](performance.md#memory) of the process, cache included. On macOS, large joins and groupings can be up to 10% slower below 4000 |
 | `--temp DIR` | system temp dir | Directory of spilled data |
 | `--cache-memory MB` | 25% of RAM, or of `--memory` if less | [In-memory cache](performance.md#caching) of data files, within `--memory` |

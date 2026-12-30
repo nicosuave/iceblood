@@ -209,7 +209,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 | `--oauth-issuer URL`, `--public-url URL` | none | Accept access tokens of this identity provider at `/mcp`, and the address at which clients reach the server. See [OAuth](mcp.md#oauth) |
 | `--oauth-audience NAME` | none | Accept tokens for this audience too, beside `<public URL>/mcp` |
 | `--auth-config FILE` | none | Who may sign in and what they may do: identity providers, API keys, users with passwords. Also `ICEBLOOD_AUTH_CONFIG`. See [authentication](authentication.md) |
-| `--workers N` | `min(cores, 2 * cores / running queries)` | Worker threads per query, set when it starts. `cores` respects CPU affinity and cgroup quotas. Capped at four per GB of the query's memory, but at least 4 |
+| `--workers N` | `min(cores, 2 * cores / running queries, 64)` | Worker threads per query, set when it starts. `cores` respects CPU affinity and cgroup quotas. Capped at four per GB of the query's memory, but at least 4 |
 | `--queries N` | cores, 8 to 32 | Maximum concurrent queries, at most 32. See [sizing](#sizing) |
 | `--trials N` | a quarter of `--queries` | Waiting queries that are tried for half a second beside the running ones, at most 32. `0` turns that off, and the places for queries known to be short. See [sizing](#sizing) |
 | `--max-waiting N` | connection limit | Queries that may wait for their turn. Those on trial count too. More are refused with 503 `53300`. `0` refuses all that can't start at once |

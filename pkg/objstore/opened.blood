@@ -1,4 +1,4 @@
-/// Local data files that stay open from one statement to the next.
+/// Local data files that stay open, and mapped, from one statement to the next.
 namespace objstore
 
 /// The most files kept open.
@@ -8,10 +8,17 @@ pub const MOST_OPEN: u64 = 128
 /// space on disk is only free once it is closed.
 priv const LEFT_NS: u64 = 60_000_000_000
 
+/// The most bytes of files to keep mapped, those that are mapped several times counted as often. If all were read, the page tables would
+/// take a 512th of it.
+priv const MOST_MAPPED: u64 = 137_438_953_472
+
 /// A file under the URL that names its version.
 priv linear struct Opened {
     priv url: str,
-    priv file: Shared<std.os.Fd>,
+    /// At most one, and none if the file was only mapped.
+    priv file: Vec<Shared<std.os.Fd>>,
+    /// Mappings of all of it that no worker has. One that takes a mapping gives it back.
+    priv maps: Vec<std.ReadMap>,
     /// When it was last asked for.
     priv used: u64,
 }
@@ -20,9 +27,12 @@ priv struct AllOpened {
     /// By path.
     priv places: Map<str, u64>,
     priv all: Vec<Opened>,
+    /// The bytes in all `maps`.
+    priv mapped: u64 = 0,
 }
 
-/// Opening a file and closing it can cost more than reading a small column from it, and workers that do so wait for each other.
+/// Opening a file and closing it can cost more than reading a small column from it, and workers that do so wait for each other. So they do
+/// when they map files and unmap them, which also interrupts every core that runs one of them, and a new mapping faults its pages in again.
 pub struct OpenFiles { priv state: Mutex<AllOpened> }
 
 pub fn OpenFiles.new() -> OpenFiles { OpenFiles { state: Mutex.new<AllOpened>(AllOpened { places: Map.new(), all: Vec.new_linear<Opened>() }) } }
@@ -38,6 +48,7 @@ pub fn OpenFiles.close(move o: OpenFiles) needs { std.sys.Fs } {
 pub fn OpenFiles.clear(o: OpenFiles) needs { std.sys.Fs } {
     let gone: Vec<Opened> = o.state.with(|mut a: AllOpened| -> Vec<Opened> {
         a.places.clear()
+        a.mapped = 0
         std.mem.replace(mut a.all, Vec.new_linear<Opened>())
     })
     gone.drain_with(|move x: Opened| { shut(move x) })
@@ -47,8 +58,9 @@ pub fn OpenFiles.clear(o: OpenFiles) needs { std.sys.Fs } {
 pub fn release_file(move f: Shared<std.os.Fd>) needs { std.sys.Fs } { Shared.release_with<std.os.Fd>(move f, |move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) }) }
 
 priv fn shut(move x: Opened) needs { std.sys.Fs } {
-    let Opened { file, .. } = move x
-    release_file(move file)
+    let Opened { file, maps, .. } = move x
+    file.drain_with(|move f: Shared<std.os.Fd>| { release_file(move f) })
+    maps.drain_with(|move m: std.ReadMap| { unmap(move m) })
 }
 
 /// Whether the file at `url` may stay open: one that a query names, whose URL tells its version, as each statement asks for that
@@ -59,7 +71,18 @@ priv fn may_stay(url: str) -> bool { is_local(url) && url.contains("\0") && !std
 pub fn OpenFiles.file(o: OpenFiles, url: str) -> Option<Shared<std.os.Fd>> needs { std.sys.Clock } {
     o.state.with(|mut a: AllOpened| -> Option<Shared<std.os.Fd>> {
         let .Some(i) = open_place(mut a, url) else { return .None }
-        .Some(a.all[i].file.share())
+        if a.all[i].file.len() == 0 { return .None }
+        .Some(a.all[i].file[0].share())
+    })
+}
+
+/// Takes a mapping of the file at `url`, if there is one that no worker has. [[OpenFiles.give_map]] brings it back.
+pub fn OpenFiles.take_map(o: OpenFiles, url: str) -> Option<std.ReadMap> needs { std.sys.Clock } {
+    o.state.with(|mut a: AllOpened| -> Option<std.ReadMap> {
+        let .Some(i) = open_place(mut a, url) else { return .None }
+        let .Some(m) = a.all[i].maps.try_pop() else { return .None }
+        a.mapped -= m.view_of().len()
+        .Some(move m)
     })
 }
 
@@ -75,20 +98,53 @@ priv fn open_place(mut a: AllOpened, url: str) -> Option<u64> needs { std.sys.Cl
 /// oldest if there are too many.
 pub fn OpenFiles.keep(o: OpenFiles, url: str, f: Shared<std.os.Fd>) needs { std.sys.Fs, std.sys.Clock } {
     if !may_stay(url) { return }
-    let path: str = local_path(url).clone()
-    let now: u64 = std.sys.Clock.now()
     let gone: Vec<Opened> = o.state.with(|mut a: AllOpened| -> Vec<Opened> {
         let out: Vec<Opened> = Vec.new_linear<Opened>()
-        if a.places.lookup(path) is .Some(i) { take_out(mut a, i, mut out) }
-        while oldest(a) is .Some(k) {
-            if a.all.len() < MOST_OPEN && std.u64.saturating_sub(now, a.all[k].used) < LEFT_NS { break }
-            take_out(mut a, k, mut out)
-        }
-        a.places.insert(path.clone(), a.all.len())
-        a.all.push_linear(Opened { url: url.clone(), file: f.share(), used: now })
+        let i: u64 = place_for(mut a, url, mut out)
+        if a.all[i].file.len() == 0 { a.all[i].file.push_linear(f.share()) }
         out
     })
     gone.drain_with(|move x: Opened| { shut(move x) })
+}
+
+/// Keeps `m`, a mapping of all of the file at `url`, for the next worker that reads it. Unmaps it if too much is mapped already.
+pub fn OpenFiles.give_map(o: OpenFiles, url: str, move m: std.ReadMap) needs { std.sys.Fs, std.sys.Clock } {
+    let n: u64 = m.view_of().len()
+    if !may_stay(url) || n > MOST_MAPPED {
+        unmap(move m)
+        return
+    }
+    let extra: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+    let gone: Vec<Opened> = o.state.with(|mut a: AllOpened| -> Vec<Opened> {
+        let out: Vec<Opened> = Vec.new_linear<Opened>()
+        let i: u64 = place_for(mut a, url, mut out)
+        if a.mapped <= MOST_MAPPED - n {
+            a.all[i].maps.push_linear(move m)
+            a.mapped += n
+        } else {
+            extra.push_linear(move m)
+        }
+        out
+    })
+    // Nothing is unmapped while others wait for the lock.
+    gone.drain_with(|move x: Opened| { shut(move x) })
+    extra.drain_with(|move x: std.ReadMap| { unmap(move x) })
+}
+
+/// The number of the file at `url`, which is added if it isn't there. What gives way for it goes to `out`.
+priv fn place_for(mut a: AllOpened, url: str, mut out: Vec<Opened>) -> u64 needs { std.sys.Clock } {
+    if open_place(mut a, url) is .Some(i) { return i }
+    let path: str = local_path(url).clone()
+    let now: u64 = std.sys.Clock.now()
+    if a.places.lookup(path) is .Some(i) { take_out(mut a, i, mut out) }
+    while oldest(a) is .Some(k) {
+        if a.all.len() < MOST_OPEN && std.u64.saturating_sub(now, a.all[k].used) < LEFT_NS { break }
+        take_out(mut a, k, mut out)
+    }
+    let i: u64 = a.all.len()
+    a.places.insert(path, i)
+    a.all.push_linear(Opened { url: url.clone(), file: Vec.new_linear<Shared<std.os.Fd>>(), maps: Vec.new_linear<std.ReadMap>(), used: now })
+    i
 }
 
 /// The one that wasn't asked for the longest time.
@@ -100,6 +156,7 @@ priv fn oldest(a: AllOpened) -> Option<u64> {
 
 /// Moves to `out` the file numbered `i`, whose place the last one gets.
 priv fn take_out(mut a: AllOpened, i: u64, mut out: Vec<Opened>) {
+    for m in a.all[i].maps { a.mapped -= m.view_of().len() }
     let last: u64 = a.all.len() - 1
     let _ = a.places.remove(local_path(a.all[i].url))
     if i < last { a.places.insert(local_path(a.all[last].url).clone(), i) }
