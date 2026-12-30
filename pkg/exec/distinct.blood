@@ -572,6 +572,12 @@ pub struct Lot {
     priv hashes: Vec<u64>,
     /// Afterwards, in the lot's order: numbers, or the upper halves of strings' hashes, and their ids in `names` unless that has them in the same order.
     priv words: Vec<i64>,
+    /// Narrowed 32-bit offsets above `word_base` when all values of a single-group 64-bit lot span at most `u32::MAX`.
+    priv words32: Vec<u32> = [],
+    priv word_base: i64 = 0,
+    priv word_max: i64 = 0,
+    /// Whether this is a single-group 64-bit word lot (possibly narrowed into `words32`).
+    priv flat_words: bool = false,
     priv ids: Vec<u32>,
     priv tags: Vec<u32>,
     priv names: parquet.StrTable,
@@ -597,6 +603,8 @@ priv struct Pace {
     priv new: u64,
     priv keeps: bool,
     priv unique: bool,
+    /// Number of lots submitted for this state, used to stride [[SHOWN]] sampling after warmup.
+    priv lots: u64 = 0,
     /// Whether any pair came to any partition. A few pairs may all miss those that [[SHOWN]] picks.
     pub any: bool,
 }
@@ -613,12 +621,12 @@ priv const KEPT_SHARE: u64 = 4
 priv const STAY_LEAST: u64 = 2
 
 /// What it takes. The room that its strings leave was never written to, so that isn't counted.
-pub fn Lot.size(l: Lot) -> u64 { l.names.used() + l.words.cap() * 8 + (l.ids.cap() + l.tags.cap() + l.gids.cap() + l.starts.cap()) * 4 }
+pub fn Lot.size(l: Lot) -> u64 { l.names.used() + l.words.cap() * 8 + (l.words32.cap() + l.ids.cap() + l.tags.cap() + l.gids.cap() + l.starts.cap()) * 4 }
 
 /// Whether partition `k` of those from `base` on still has to get pairs from it.
 pub fn Lot.owes(l: Lot, k: u64) -> bool { !(l.shown && k % SHOWN == 0) && l.starts[k * VALUE_CLASSES] < l.starts[(k + 1) * VALUE_CLASSES] }
 
-pub fn Lot.blank() -> Lot { Lot { base: 0, list: [], hashes: [], words: [], ids: [], tags: [], names: parquet.StrTable.gone(), text: false, two: false, gids: [], sole: 0, starts: [], shown: true } }
+pub fn Lot.blank() -> Lot { Lot { base: 0, list: [], hashes: [], words: [], words32: [], word_base: 0, word_max: 0, flat_words: false, ids: [], tags: [], names: parquet.StrTable.gone(), text: false, two: false, gids: [], sole: 0, starts: [], shown: true } }
 
 /// The lot of a worker's pairs `seen`, which stay where they are. `noted` has the upper halves of the values' hashes, unless it is empty.
 @overflow(wrap)
@@ -666,6 +674,14 @@ priv fn Lot.gather(mut l: Lot, seen: Groups, numbers: Vec<u32>, move names: parq
 @overflow(wrap)
 pub fn Partition.pour(mut p: Partition, l: Lot, from: u64, to: u64) {
     if l.real { p.real = true }
+    if l.words32.len() > 0 {
+        let base_u: u64 = l.word_base.to_u64()
+        for i in l.starts[from].to_u64()..l.starts[to].to_u64() {
+            let v: i64 = (base_u + l.words32[i].to_u64()).to_i64()
+            p.add_word(v, scatter(v.to_u64()), l.sole)
+        }
+        return
+    }
     for i in l.starts[from].to_u64()..l.starts[to].to_u64() {
         let g: u32 = if l.gids.len() > 0 { l.gids[i] } else { l.sole }
         if l.text { p.add_text(l.names.at(l.id(i)), l.tags[i].to_u64() << 32, g.to_u64()) } else if l.two {
@@ -1025,23 +1041,60 @@ priv fn DistinctSets.add(d: DistinctSets, cx: Context, r: u64, s: u64, seen: Gro
     let real: bool = d.types[at] == .Double && seen.active != 0
     let plain: bool = numbers.len() == 1 && names is .None && !two
     let l: Lot = if plain { lot_of_words(base, seen.keys[1], numbers[0], real) } else { Lot.of(base, seen, names, two, noted, real) }
-    let (new, values) = d.pour(l, [k for k in 0..PARTITIONS if k % SHOWN == 0 && l.owes(k)], seen, numbers, names, cx, mut outbox)
-    l.shown = true
-    let came: u64 = 0
-    for k in 0..PARTITIONS / SHOWN { came += (l.starts[(k * SHOWN + 1) * VALUE_CLASSES] - l.starts[k * SHOWN * VALUE_CLASSES]).to_u64() }
+    d.submit_lot(cx, at, move l, plain, seen, numbers, own, mut mine, takes, mut outbox)
+}
+
+/// Direct single-group 64-bit submission from a `one_only` state, reusing its partition-index scratch and tracked bounds.
+priv fn DistinctSets.add_one_words(d: DistinctSets, cx: Context, r: u64, s: u64, mut st: State, sole: u32, mut outbox: Vec<scan.Write>) -> Option<u64> {
+    if st.seen[0].n == 0 { return .Some(0) }
+    let base: u64 = d.first[r] + s * PARTITIONS
+    let at: u64 = base / PARTITIONS
+    let real: bool = d.types[at] == .Double && st.seen[0].active != 0
+    let of: Vec<u16> = std.mem.replace<Vec<u16>>(mut st.lot_of, [])
+    let l: Lot = lot_of_words_flat(base, st.seen[0].keys[1][0..st.seen[0].n], sole, real, st.one_min, st.one_max, mut of)
+    st.lot_of = move of
+    let empty_mine: Vec<parquet.StrTable> = []
+    d.submit_lot(cx, at, move l, true, Groups.blank(), [sole], .None, mut empty_mine, false, mut outbox)
+}
+
+/// Samples [[SHOWN]] partitions when due, then either keeps `l` in `d.lots` or pours all partitions into `d.parts`.
+priv fn DistinctSets.submit_lot(d: DistinctSets, cx: Context, at: u64, move l: Lot, plain: bool, seen: Groups, numbers: Vec<u32>, own: Names, mut mine: Vec<parquet.StrTable>, takes: bool, mut outbox: Vec<scan.Write>) -> Option<u64> {
+    let names: Option<view parquet.StrTable> = table_of(mine, cx.dicts, own)
     let most: u64 = std.num.min(KEPT_BYTES, d.room / KEPT_SHARE)
     let full: bool = d.kept() > most
-    // Values that come back often take less room in the partitions, where that decides how much goes to disk.
     let tight: bool = d.held.load(.Relaxed) > d.room / 2
-    let (keeps, stay): (bool, bool) = d.paces.with(|mut all: Vec<Pace>| -> (bool, bool) {
+    let (was_keeps, sample_now, prev_stay): (bool, bool, bool) = d.paces.with(|mut all: Vec<Pace>| -> (bool, bool, bool) {
         all[at].any = true
-        all[at].came += came
-        all[at].new += values
-        // Neither comes back once too many repeat.
-        all[at].unique = all[at].unique && all[at].new * 4 >= all[at].came * 3
-        all[at].keeps = all[at].keeps && (all[at].unique || all[at].new * NEW_LEAST >= all[at].came && !full && !tight)
-        (all[at].keeps, all[at].new * STAY_LEAST >= all[at].came)
+        let n: u64 = all[at].lots
+        all[at].lots = n + 1
+        let k: bool = all[at].keeps
+        // Stride SHOWN sampling for single-group flat lots when memory is ample; keep every lot sampled under tight limits
+        // so `unique` turns false promptly before spilling.
+        let stride_ok: bool = plain && d.room >= 1_073_741_824
+        let sample: bool = k && (!stride_ok || n < 8 || (n & 15) == 0 || tight || full || d.held.load(.Relaxed) > d.room / 4)
+        (k, sample, all[at].new * STAY_LEAST >= all[at].came)
     })
+    let (new, keeps, stay): (u64, bool, bool) = (0, was_keeps, prev_stay)
+    if sample_now {
+        let (p_new, values) = d.pour(l, [k for k in 0..PARTITIONS if k % SHOWN == 0 && l.owes(k)], seen, numbers, names, cx, mut outbox)
+        new = p_new
+        l.shown = true
+        let came: u64 = 0
+        for q in 0..PARTITIONS / SHOWN {
+            let k: u64 = q * SHOWN
+            came += (l.starts[(k + 1) * VALUE_CLASSES] - l.starts[k * VALUE_CLASSES]).to_u64()
+        }
+        let (k2, s2) = d.paces.with(|mut all: Vec<Pace>| -> (bool, bool) {
+            all[at].came += came
+            all[at].new += values
+            // Neither comes back once too many repeat.
+            all[at].unique = all[at].unique && all[at].new * 4 >= all[at].came * 3
+            all[at].keeps = all[at].keeps && (all[at].unique || all[at].new * NEW_LEAST >= all[at].came && !full && !tight)
+            (all[at].keeps, all[at].new * STAY_LEAST >= all[at].came)
+        })
+        keeps = k2
+        stay = s2
+    }
     let fresh: Option<u64> = .None
     if keeps {
         // Strings of one group are only counted, see [[count_part]], so they can stay in the order they came. Otherwise a partition takes
@@ -1238,7 +1291,7 @@ priv fn DistinctSets.spill_kept(d: DistinctSets, cx: Context, mut outbox: Vec<sc
                         buf.push_u64_le(l.words[i * 2].to_u64())
                         buf.push_u64_le(l.words[i * 2 + 1].to_u64())
                         r.names.keep(buf).to_i64()
-                    } else { l.words[i] })
+                    } else if l.words32.len() > 0 { (l.word_base.to_u64() + l.words32[i].to_u64()).to_i64() } else { l.words[i] })
                     r.rows.n += 1
                 }
             }
@@ -1344,6 +1397,20 @@ pub fn Worker.move_pairs(mut w: Worker, cx: Context, d: DistinctSets, r: u64, mo
     for s in 0..p.states.len() {
         if !p.shares(s) || w.states[s].seen[0].n == 0 { continue }
         w.number_own(cx, d, r)
+        if w.states[s].one_only && w.numbers.len() == 1 && p.states[s].names == .None && !p.states[s].two {
+            let keep_one: bool = false
+            if d.add_one_words(cx, r, s, mut w.states[s], w.numbers[0], mut w.outbox) is .Some(new) {
+                fresh += new
+                w.store_unique(p.states[s].names, s, false)
+            } else {
+                kept = true
+                keep_one = true
+                w.store_unique(p.states[s].names, s, more)
+            }
+            clear_one_vals(mut w.states[s], more, keep_one)
+            continue
+        }
+        w.states[s].materialize_one_zeros()
         let takes: bool = w.only_pairs(p.states[s].names) && !(p.states[s].names is .Own(k) && kept_dicts[k])
         if d.add_state(cx, r, s, p.states[s], mut w.states[s].seen[0], w.numbers, mut w.own, takes, mut w.outbox) is .Some(new) {
             fresh += new
@@ -1453,7 +1520,10 @@ pub fn DistinctSets.settle(d: DistinctSets, mut cx: Context, r: u64, mut ws: Vec
     let grid_ns: u64 = if cx.measure { std.perf.now_ns() } else { 0 }
     let grids: Vec<(u64, Vec<u32>)> = d.count_grids(cx, r, mut ws)
     if grids.len() > 0 { cx.took("count values in bitmaps", grid_ns) }
-    if grids.len() == 0 && !d.used() && !split && !ws.any(|w: Worker| -> bool { w.has_repeats() }) { return }
+    if grids.len() == 0 && !d.used() && !split && !ws.any(|w: Worker| -> bool { w.has_repeats() }) {
+        for w in mut ws { for st in mut w.states { st.materialize_one_zeros() } }
+        return
+    }
     if grids.len() == 0 && !split && d.used() && d.gives_back(cx.progs[0], r, ws) {
         let back_ns: u64 = if cx.measure { std.perf.now_ns() } else { 0 }
         d.give_back(cx, r, mut ws)
@@ -1483,12 +1553,13 @@ pub fn DistinctSets.settle(d: DistinctSets, mut cx: Context, r: u64, mut ws: Vec
     let made: Vec<Counted> = std.tasks.run_workers<Counted>(c.workers, |_k: u64| -> Counted {
         let out = Counted { settled: [[Settled.new(x) for _ in ns] for x in p.states], error: .None }
         let files: SpillFiles = SpillFiles.new(c.workers)
+        let scratch = CountScratch {}
         while out.error is .None {
             let j: u64 = next.fetch_add(1u64, .Relaxed)
             if j >= jobs.len() { break }
             let (s, k) = jobs[j]
             for i in 0..ns.len() { out.settled[s][i].start(ns[i]) }
-            d.count_with(c, lots, from + s * PARTITIONS, k, levels, mut out.settled[s], mut files) catch { e => { out.error = .Some(e.clone()) } }
+            d.count_with(c, lots, from + s * PARTITIONS, k, levels, mut out.settled[s], mut files, mut scratch) catch { e => { out.error = .Some(e.clone()) } }
         }
         files.close()
         for t in mut out.settled { for x in mut t { x.flush() } }
@@ -1699,34 +1770,66 @@ priv fn no_values(s: StateSpec, n: u64) -> State {
 /// memory. Lots are deduplicated so too.
 pub fn DistinctSets.count(d: DistinctSets, cx: Context, lots: Vec<Lot>, base: u64, k: u64, levels: Vec<Rolled>, mut to: Vec<Settled>) needs { std.sys.Fs } fails { Error } {
     let files: SpillFiles = SpillFiles.new(cx.workers)
-    let got: Result<(), Error> = try d.count_with(cx, lots, base, k, levels, mut to, mut files)
+    let scratch = CountScratch {}
+    let got: Result<(), Error> = try d.count_with(cx, lots, base, k, levels, mut to, mut files, mut scratch)
     files.close()
     got?
 }
 
-/// [[DistinctSets.count]] reusing cached spill file descriptors from `files`.
-priv fn DistinctSets.count_with(d: DistinctSets, cx: Context, lots: Vec<Lot>, base: u64, k: u64, levels: Vec<Rolled>, mut to: Vec<Settled>, mut files: SpillFiles) needs { std.sys.Fs } fails { Error } {
+/// [[DistinctSets.count]] reusing cached spill file descriptors from `files` and hash-table scratch from `scratch`.
+priv fn DistinctSets.count_with(d: DistinctSets, cx: Context, lots: Vec<Lot>, base: u64, k: u64, levels: Vec<Rolled>, mut to: Vec<Settled>, mut files: SpillFiles, mut scratch: CountScratch) needs { std.sys.Fs } fails { Error } {
     let p: Partition = d.parts[base + k].with(|mut p: Partition| -> Partition {
         let real: bool = p.real
         std.mem.replace<Partition>(mut p, Partition.new(real))
     })
-    let mine: Vec<u64> = [i for i in 0..lots.len() if lots[i].base == base && lots[i].owes(k)]
+    let mine: Vec<u64> = std.mem.replace<Vec<u64>>(mut scratch.mine, [])
+    mine.clear()
+    for i in 0..lots.len() { if lots[i].base == base && lots[i].owes(k) { mine.push(i) } }
+    let one: bool = mine.len() > 0 && !mine.any(|i: u64| -> bool { lots[i].gids.len() > 0 || lots[i].sole != lots[mine[0]].sole })
+    let all_flat: bool = mine.len() > 0 && mine.all(|i: u64| -> bool { lots[i].flat_words })
+    if all_flat && p.runs.len() == 0 && !to[0].adds && one && (p.n == 0 || p.owners.len() > 0) {
+        let g: u64 = lots[mine[0]].sole.to_u64()
+        let any_real: bool = p.real || mine.any(|i: u64| -> bool { lots[i].real })
+        let same_owner: bool = true
+        let has_extra: bool = p.n > 0
+        if has_extra {
+            for c in 0..VALUE_CLASSES { scratch.extra[c].clear() }
+            let sole_u32: u32 = lots[mine[0]].sole
+            for i in 0..p.owners.len() {
+                let ow: u32 = p.owners[i]
+                if ow == NONE { continue }
+                if ow != sole_u32 {
+                    same_owner = false
+                    break
+                }
+                let v: i64 = p.words[i]
+                let nv: i64 = if any_real { norm_zero(v) } else { v }
+                let fc: u64 = class_of_hash(scatter(nv.to_u64()))
+                scratch.extra[fc].push(v)
+            }
+        }
+        if same_owner {
+            let some: i64 = count_flat_partition(lots, mine, k, any_real, has_extra, mut scratch).to_i64()
+            scratch.mine = move mine
+            for i in 0..to.len() { to[i].add_count(if levels.len() > 0 { levels[i].whole[g].to_u64() } else { g }, some) }
+            return
+        }
+    }
     // Grouping sets replace the groups of pairs, and classes come from strings' hashes.
     if levels.len() > 0 || p.runs.len() > 0 || p.n == 0 && mine.len() > 0 { p.list_twos() }
     if p.runs.len() == 0 && (p.n > 0 || mine.len() == 0) {
         for i in mine { p.pour(lots[i], k * VALUE_CLASSES, (k + 1) * VALUE_CLASSES) }
+        scratch.mine = move mine
         return take_levels(mut to, p, levels)
     }
     let left: ByClass = if p.owners.len() == 0 { p.sorted() } else { ByClass { order: [], ends: [], starts: [], list: [] } }
     let any_real: bool = p.real || mine.any(|i: u64| -> bool { lots[i].real })
-    let one: bool = !mine.any(|i: u64| -> bool { lots[i].gids.len() > 0 || lots[i].sole != lots[mine[0]].sole })
-    let slots: Vec<i64> = []
     for c in 0..VALUE_CLASSES {
         let part: u64 = k * VALUE_CLASSES + c
         let most: u64 = 0
         for i in mine { most += (lots[i].starts[part + 1] - lots[i].starts[part]).to_u64() }
         if p.n == 0 && p.runs.len() == 0 && most > 0 && !to[0].adds && one {
-            let (g, some): (u64, i64) = (lots[mine[0]].sole.to_u64(), (if lots[mine[0]].text { count_part(lots, mine, part, most) } else { count_numbers(lots, mine, part, most, mut slots) }).to_i64())
+            let (g, some): (u64, i64) = (lots[mine[0]].sole.to_u64(), (if lots[mine[0]].text { count_part(lots, mine, part, most) } else { count_numbers(lots, mine, part, most, mut scratch.slots) }).to_i64())
             for i in 0..to.len() { to[i].add_count(if levels.len() > 0 { levels[i].whole[g].to_u64() } else { g }, some) }
             continue
         }
@@ -1762,6 +1865,7 @@ priv fn DistinctSets.count_with(d: DistinctSets, cx: Context, lots: Vec<Lot>, ba
         }
         take_levels(mut to, all, levels)
     }
+    scratch.mine = move mine
 }
 
 /// Takes the per-key string tables of result `r`.

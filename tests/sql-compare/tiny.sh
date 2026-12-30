@@ -83,6 +83,7 @@ sed -i 's/^\(priv const SORTED_BUILD: u64 = \).*/\1100/' pkg/engine/lower.blood
 sed -i 's/^\(priv const MIN_SLIDE: u64 = \).*/\164/' pkg/exec/groups.blood
 sed -i 's/^\(priv const HANDED: u64 = \).*/\164/; s/^\(priv const HANDED_LEAST: u64 = \).*/\116/; s/^\(priv const HANDED_MOST: u64 = \).*/\1512/; s/^\(priv const PAIRS_A_GROUP: u64 = \).*/\12/' pkg/exec/distinct.blood
 sed -i 's/^\(priv const LEAST_SHARED: u64 = \).*/\1262_144/; s/^\(priv const BLOCK: u64 = \).*/\1512/; s/^\(priv const SHORT_BITS: u64 = \).*/\18/; s/^\(priv const KEPT_BYTES: u64 = \).*/\116_384/' pkg/exec/distinct.blood
+sed -i 's/^\(priv const DIRECT_I64_MAX: u64 = \).*/\164/; s/^\(priv const DIRECT_U32_MAX: u64 = \).*/\164/' pkg/exec/one_group.blood
 sed -i 's/^\(priv const MOST_LISTED: u64 = \).*/\12/' pkg/engine/twins.blood
 sed -i 's/^\(priv const LEAST_IDS: f64 = \).*/\110.0/' pkg/engine/id_texts.blood
 sed -i 's/^\(priv const MANY_SHORT: f64 = \).*/\11.0/' pkg/engine/id_texts.blood
