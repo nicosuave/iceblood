@@ -9,7 +9,7 @@ The first run is the cold one, the best of the others the hot one. Entries run t
 must be installed and loaded before. iceblood runs as `iceblood serve` with default settings, and curl measures it up to the last byte, as
 in its entry. Results are written after each query, so a run that is cut short keeps what it has. Needs sudo for the page cache.
 """
-import argparse, json, math, os, shutil, signal, subprocess, tempfile, time
+import argparse, json, math, os, shutil, signal, subprocess, sys, tempfile, time
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 p.add_argument("--clickbench", required=True)
@@ -37,9 +37,14 @@ class Build:
         subprocess.run([self.path, "--no-init", "--folder", self.folder, view], check=True, capture_output=True)
 
     def start(self):
+        if subprocess.run(["curl", "-s", "-o", os.devnull, URL]).returncode == 0:
+            sys.exit(f"another server listens on port {a.port}")
         self.server = subprocess.Popen([self.path, "serve", "--no-init", "--folder", self.folder, "--allow-paths", "--listen", f"127.0.0.1:{a.port}"],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         for _ in range(600):
+            # It ends where the port is taken, and then another server would answer in its place.
+            if self.server.poll() is not None:
+                break
             try:
                 return self.ask("SELECT 1")
             except RuntimeError:
