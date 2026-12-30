@@ -35,7 +35,7 @@ def available():
     return x['MemAvailable'] / x['MemTotal']
 
 
-p = subprocess.Popen([B, 'serve', '--folder', tempfile.mkdtemp()], stderr=subprocess.DEVNULL)
+p = subprocess.Popen([B, 'serve', '--folder', tempfile.mkdtemp(), '--total-memory', '8000'], stderr=subprocess.DEVNULL)
 try:
     for _ in range(100):
         try: socket.create_connection(('127.0.0.1', 8123), 1).close(); break
