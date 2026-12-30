@@ -70,5 +70,5 @@ COPY (SELECT id, name, geom FROM places) TO 'places.geojson' (BBOX true);
 ## Performance notes
 
 - Uncompressed newline-delimited JSON files are split into chunks and parsed in parallel across worker threads. Compressed files (`.gz`, `.zst`) and array/unstructured JSON files are parsed on a single worker.
-- Filters on Hive partition columns, `filename`, or other per-file constants prune excluded files before opening, sniffing, or decompressing them when `columns` is given, with `read_json_objects` / `read_ndjson_objects`, or on [external tables](tables.md#tables-over-existing-files).
+- Filters on Hive partition columns, `filename`, or other per-file constants, including expressions over them, prune excluded files before opening, sniffing, or decompressing them when `columns` is given, with `read_json_objects` / `read_ndjson_objects`, or on [external tables](tables.md#tables-over-existing-files).
 - Scalar values with standard JSON formatting are decoded directly into typed columns, and only projected keys are extracted (while still validating full JSON syntax per row). Benchmarks against DuckDB live in [`tests/functions/json_files_speed.py`](../tests/functions/json_files_speed.py).

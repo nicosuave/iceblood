@@ -337,13 +337,13 @@ def run_round(seed):
         fname_a = files[f_idx_a][0]
 
         pred_kind = R.choice(
-            ["eq", "in", "or", "like", "neq", "subq", "zero", "fname"]
+            ["eq", "in", "or", "like", "neq", "subq", "zero", "fname", "computed", "computed_fname"]
             + (["isnull", "isnotnull"] if has_null_part else [])
             + (["k_cast", "both"] if two_level else [])
         )
         if fmt == "json_obj":
             pred_kind = R.choice(["eq", "in", "fname", "zero"])
-        if pred_kind == "fname" and fmt in ("csv_ext", "json_ext"):
+        if pred_kind in ("fname", "computed_fname") and fmt in ("csv_ext", "json_ext"):
             pred_kind = "eq"
 
         def matches(f):
@@ -362,8 +362,10 @@ def run_round(seed):
                 return pv == p_a
             if pred_kind == "zero":
                 return False
-            if pred_kind == "fname":
+            if pred_kind in ("fname", "computed_fname"):
                 return fp == fname_a
+            if pred_kind == "computed":
+                return pv is not None and pv[::-1] == p_a[::-1]
             if pred_kind == "isnull":
                 return pv is None
             if pred_kind == "isnotnull":
@@ -390,6 +392,10 @@ def run_round(seed):
             where = "p = 'no_such_partition'"
         elif pred_kind == "fname":
             where = f"filename = '{fname_a}'"
+        elif pred_kind == "computed":
+            where = f"reverse(p) = '{p_a[::-1]}'"
+        elif pred_kind == "computed_fname":
+            where = f"replace(regexp_replace(filename, '^/', ''), '/', '-') = '{fname_a[1:].replace('/', '-')}'"
         elif pred_kind == "isnull":
             where = "p IS NULL"
         elif pred_kind == "isnotnull":
@@ -402,7 +408,7 @@ def run_round(seed):
 
         glob = f"{root}/p=*/k=*/*.{ext}" if two_level else f"{root}/p=*/*.{ext}"
         src_arg = "[" + ", ".join(f"'{f[0]}'" for f in files) + "]" if use_list else f"'{glob}'"
-        need_fn = ", filename=true" if pred_kind == "fname" else ""
+        need_fn = ", filename=true" if pred_kind in ("fname", "computed_fname") else ""
         hdr_opt = f", header={'true' if header else 'false'}"
         cols_opt = ", columns={'id':'BIGINT','v':'BIGINT','tag':'VARCHAR'}"
         ht_opt = ", hive_types={'p':'VARCHAR','k':'BIGINT'}" if two_level else ", hive_types={'p':'VARCHAR'}"

@@ -1,0 +1,152 @@
+/// Conditions over what is known of a file before it is read, such as
+/// `replace(substr(filename, -19, 10), '/', '-') = '2026-01-02'`. A scan's ranges only take comparisons of the column itself, so
+/// the executor works these out over one row for each file.
+namespace engine
+
+/// The conditions of one scan that read nothing but such constants.
+priv struct FileConditions {
+    /// The columns that they read, and which constant each is.
+    priv ids: Vec<u64>,
+    priv from: Vec<u64>,
+    /// None if the scan wants every file.
+    priv all: Vec<exec.Ex>,
+}
+
+priv struct ConditionScans {
+    priv tables: view Vec<TableInfo>,
+    /// The conditions between the scans and what is above them, for the plan visited next.
+    priv above: Vec<exec.Ex> = [],
+    priv out: Vec<Vec<FileConditions>>,
+}
+
+impl PlanVisitor for ConditionScans {
+    fn node(mut v: Self, p: Plan) -> bool {
+        let above: Vec<exec.Ex> = std.mem.take(mut v.above)
+        match p {
+            .Filter { all, .. } => {
+                above.append_cloned(all)
+                v.above = move above
+            }
+            .Project { items, .. } => {
+                let ids: Vec<u64> = [id for (id, _) in items]
+                let to: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+                v.above = [e.replace(ids, to) for e in above]
+            }
+            .Scan { table, ids, fields, filter, extra } if v.tables[table].pending.len() > 0 => {
+                above.append_cloned(filter)
+                let read: Vec<(u64, u64)> = [(ids[i], fields[i]) for i in 0..ids.len()]
+                read.append_copy(extra)
+                v.out[table].push(file_conditions_of(v.tables[table].table, read, above))
+            }
+            _ => {}
+        }
+        visit_inputs(p, mut v)
+    }
+}
+
+/// Those of `all` that read only constants of the files of `t`, where `read` has the columns that the scan reads as `(id, field)`.
+priv fn file_conditions_of(t: tabular.Table, read: Vec<(u64, u64)>, all: Vec<exec.Ex>) -> FileConditions {
+    let known: Vec<u64> = []
+    let which: Vec<u64> = []
+    for (id, f) in read {
+        if f == PLACE || t.fields[f].id > FIRST_CONSTANT || t.fields[f].id <= tabular.PLAIN_ID { continue }
+        known.push(id)
+        which.push((FIRST_CONSTANT - t.fields[f].id).to_u64())
+    }
+    let out = FileConditions { ids: [], from: [], all: [] }
+    for e in all {
+        let cs: Vec<u64> = e.column_list()
+        if cs.len() == 0 || !e.within(known) || e.draws() || waits_for_query(e) { continue }
+        for c in cs {
+            if out.ids.contains(c) { continue }
+            for i in 0..known.len() {
+                if known[i] == c {
+                    out.ids.push(c)
+                    out.from.push(which[i])
+                    break
+                }
+            }
+        }
+        out.all.push(e.clone())
+    }
+    out
+}
+
+priv fn waits_for_query(e: exec.Ex) -> bool { e.op == .Param || e.args.any(|a: exec.Ex| -> bool { waits_for_query(a) }) }
+
+/// The conditions of each scan of each table whose files aren't chosen yet.
+priv fn file_conditions(s: Statement, tables: Vec<TableInfo>) -> Vec<Vec<FileConditions>> {
+    let v = ConditionScans { tables: tables, out: [[] for _ in tables] }
+    let _ = v.node(s.plan)
+    v.above = []
+    for q in s.params {
+        let _ = v.node(q.plan)
+        v.above = []
+    }
+    for q in s.shared {
+        let _ = v.node(q)
+        v.above = []
+    }
+    move v.out
+}
+
+/// Constant `v` as a value of a column of type `t`, if it is one of the types that are kept the same way.
+priv fn file_value(v: tabular.Datum, t: exec.Type) -> Option<exec.Ex> {
+    match v {
+        .Null => .Some(exec.Ex.null(t)),
+        .Int(x) if t is .Int | .Bool | .Date | .Timestamp => .Some(constant(t, x)),
+        .Text(b) if t == .Text => .Some(exec.Ex.text((try std.text.from_utf8(b)).ok()?)),
+        _ => .None,
+    }
+}
+
+/// Of the files `chosen`, or of all `count`, those for which the conditions of at least one of `scans` hold. The conditions of a
+/// scan can fail, as a cast does. Then its files are all kept, and the query fails, if at all, where it comes to their rows.
+priv fn narrow_by_conditions(s: Statement, scans: Vec<FileConditions>, more: Vec<Constant>, count: u64, move chosen: Option<Vec<u64>>, pool: objstore.Pool, limits: Limits) -> Option<Vec<u64>>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if scans.len() == 0 || scans.any(|c: FileConditions| -> bool { c.all.len() == 0 }) { return move chosen }
+    let left: Vec<u64> = if chosen is .Some(xs) { xs.clone() } else { [i for i in 0..count] }
+    if left.len() == 0 { return move chosen }
+    let keep: Vec<bool> = [false for _ in 0..count]
+    for c in scans {
+        let .Some(held) = files_that_pass(s, c, more, left, pool, limits)? else { return move chosen }
+        for i in held { keep[i] = true }
+    }
+    let out: Vec<u64> = [i for i in left if keep[i]]
+    if out.len() == left.len() { move chosen } else { .Some(move out) }
+}
+
+priv fn files_that_pass(s: Statement, c: FileConditions, more: Vec<Constant>, left: Vec<u64>, pool: objstore.Pool, limits: Limits) -> Option<Vec<u64>>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    // Without what else a scan would do to these columns, such as reading texts as numbers.
+    if c.ids.any(|id: u64| -> bool { s.columns[id].words is .Some(_) }) { return .None }
+    let columns: Vec<ColumnInfo> = [ColumnInfo { name: x.name.clone(), typ: x.typ } for x in s.columns]
+    let place: u64 = columns.len()
+    columns.push(ColumnInfo { name: "file", typ: .Int })
+    let rows: Vec<Vec<exec.Ex>> = Vec.with_capacity<Vec<exec.Ex>>(left.len())
+    for i in left {
+        let row: Vec<exec.Ex> = [constant(.Int, i.to_i64())]
+        for k in 0..c.ids.len() { row.push(file_value(more[c.from[k]].values[i], columns[c.ids[k]].typ) ?? { return .None }) }
+        rows.push(move row)
+    }
+    let ids: Vec<u64> = [place]
+    ids.append_copy(c.ids)
+    let plan: Plan = .Project { input: .Filter { input: .Rows { ids: move ids, rows: move rows }, all: c.all.clone() }, items: [(place, exec.Ex { op: .Col, typ: .Int, v: place.to_i64() })] }
+    let p = Prepared {
+        statement: Statement { plan: move plan, output: [place], names: ["file"], columns: move columns, shared: [], params: [], shapes: s.shapes.clone(), types: [.Int], kinds: [.Int] },
+        tables: [],
+    }
+    let a: Answer = match (try p.run_within(pool, limits.scan, limits.memory, limits.dir)) {
+        .Ok(x) => move x,
+        .Err(e) => {
+            check_stopped(pool)?
+            if e is .Memory { .. } { fail e.clone() }
+            return .None
+        }
+    }
+    let out: Vec<u64> = [a.column(0).vals[r].to_u64() for r in 0..a.rows()]
+    a.close()
+    .Some(move out)
+}
