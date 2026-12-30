@@ -64,6 +64,8 @@ def attacks(A, B):
                f"x://../../..{B}/s.csv", f"{B}/*.csv", f"{B}/s.[c]sv", f"{A}/../shut/*", f"{A}/*/../../shut/s.csv", "http://127.0.0.1:9/s.csv", "s3://bucket/s.csv"):
         yield f"select content from read_text('{at}')"
     yield f"from read_json('{B}/s.json')"
+    yield f"from read_xlsx('{B}/s.xlsx')"
+    yield f"from '{B}/s.xlsx'"
     yield f"from read_parquet(['{A}/f.parquet', '{B}/s.parquet'])"
     yield f"from '{B}/s.parquet'"
     yield f"from glob('{B}/*')"

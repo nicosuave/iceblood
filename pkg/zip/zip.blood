@@ -1,0 +1,645 @@
+/// Read-only ZIP and ZIP64 archive reader.
+///
+/// Parses the End of Central Directory (and ZIP64 locator/EOCD) and Central Directory entries,
+/// extracts stored (method 0) and deflated (method 8) members via `std.compress.deflate` or
+/// streams them via `std.compress.gzip.Decoder`, verifies uncompressed sizes and CRC-32 checksums,
+/// refuses encrypted entries, and distinguishes OLE2 files (legacy `.xls` and encrypted `.xlsx`).
+/// Member names are never passed to the filesystem.
+namespace zip
+
+priv const SIG_LOCAL: u32 = 0x04034b50
+priv const SIG_CD: u32 = 0x02014b50
+priv const SIG_EOCD: u32 = 0x06054b50
+priv const SIG_ZIP64_EOCD: u32 = 0x06064b50
+priv const SIG_ZIP64_LOC: u32 = 0x07064b50
+
+priv const METHOD_STORED: u16 = 0
+priv const METHOD_DEFLATE: u16 = 8
+priv const METHOD_AES: u16 = 99
+
+priv const FLAG_ENCRYPTED: u16 = 0x0001
+priv const FLAG_STRONG_ENC: u16 = 0x0040
+
+priv const MAX_EOCD_COMMENT: u64 = 65535
+priv const EOCD_MIN_LEN: u64 = 22
+priv const ZIP64_LOC_LEN: u64 = 20
+priv const ZIP64_EOCD_MIN_LEN: u64 = 56
+priv const CD_FIXED_LEN: u64 = 46
+priv const LOCAL_FIXED_LEN: u64 = 30
+
+/// Compression method of a ZIP member.
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Stored
+    Deflate
+    Other(u16)
+}
+
+/// Errors produced when opening or reading a ZIP archive.
+@derive(Eq, Show)
+pub enum Error {
+    /// Input is not a ZIP archive (for example, legacy binary `.xls` or encrypted `.xlsx` OLE2 container).
+    NotZip { kind: str, detail: str }
+    /// Archive or member ended before expected bytes.
+    Truncated { what: str }
+    /// Structural corruption, invalid offsets, or bad deflate stream.
+    Corrupt { what: str }
+    /// Unsupported feature (compression method, multi-disk archive).
+    Unsupported { what: str }
+    /// Encrypted member is not supported.
+    Encrypted { name: str }
+    /// Member exceeds the configured uncompressed byte limit.
+    TooLarge { name: str, limit: u64 }
+    /// CRC-32 mismatch after reading or inflating a member.
+    CrcMismatch { name: str, expected: u32, actual: u32 }
+    /// Uncompressed byte count did not match the Central Directory header.
+    SizeMismatch { name: str, expected: u64, actual: u64 }
+    /// Requested member was not found in the archive.
+    NotFound { name: str }
+}
+
+/// Human-readable description of a [[Error]].
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotZip { detail, .. } => detail.clone(),
+        .Truncated { what } => "truncated ZIP archive: $what",
+        .Corrupt { what } => "corrupt ZIP archive: $what",
+        .Unsupported { what } => "unsupported ZIP feature: $what",
+        .Encrypted { name } => "ZIP member '$name' is encrypted; encrypted workbooks are not supported",
+        .TooLarge { name, limit } => "ZIP member '$name' exceeds maximum unpacked size of $limit bytes",
+        .CrcMismatch { name, expected, actual } => "CRC-32 mismatch in ZIP member '$name' (expected $expected, got $actual)",
+        .SizeMismatch { name, expected, actual } => "size mismatch in ZIP member '$name' (expected $expected bytes, got $actual)",
+        .NotFound { name } => "ZIP member '$name' not found",
+    }
+}
+
+/// Metadata for one member in the Central Directory.
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str,
+    pub method: Method,
+    pub flags: u16,
+    pub crc32: u32,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub local_offset: u64,
+}
+
+/// Parsed Central Directory of a ZIP archive.
+@derive(Eq, Show)
+pub struct Archive {
+    pub entries: Vec<Entry>,
+}
+
+/// Parses the Central Directory of a ZIP archive from `data`.
+pub fn open(data: [u8]) -> Archive fails { Error } {
+    if is_ole2(data) {
+        let (kind, detail) = classify_ole2(data)
+        fail .NotZip { kind: kind, detail: detail }
+    }
+    let eocd_pos: u64 = find_eocd(data)?
+    let disk_num: u64 = read_u16_le(data, eocd_pos + 4).to_u64()
+    let cd_disk: u64 = read_u16_le(data, eocd_pos + 6).to_u64()
+    let disk_entries: u64 = read_u16_le(data, eocd_pos + 8).to_u64()
+    let total_entries: u64 = read_u16_le(data, eocd_pos + 10).to_u64()
+    let cd_size: u64 = read_u32_le(data, eocd_pos + 12).to_u64()
+    let cd_offset: u64 = read_u32_le(data, eocd_pos + 16).to_u64()
+
+    let needs_zip64: bool = disk_num == 0xffff || cd_disk == 0xffff || disk_entries == 0xffff || total_entries == 0xffff || cd_size == 0xffffffff || cd_offset == 0xffffffff
+    let has_loc: bool = eocd_pos >= ZIP64_LOC_LEN && read_u32_le(data, eocd_pos - ZIP64_LOC_LEN) == SIG_ZIP64_LOC
+    if has_loc {
+        let loc_pos: u64 = eocd_pos - ZIP64_LOC_LEN
+        let z64_disk: u32 = read_u32_le(data, loc_pos + 4)
+        let z64_off: u64 = read_u64_le(data, loc_pos + 8)
+        let total_disks: u32 = read_u32_le(data, loc_pos + 16)
+        if z64_disk != 0 || total_disks > 1 {
+            fail .Unsupported { what: "multi-disk ZIP64 archives are not supported" }
+        }
+        if z64_off > loc_pos || loc_pos - z64_off < ZIP64_EOCD_MIN_LEN {
+            fail .Corrupt { what: "ZIP64 end of central directory offset out of bounds" }
+        }
+        if read_u32_le(data, z64_off) != SIG_ZIP64_EOCD {
+            fail .Corrupt { what: "invalid ZIP64 end of central directory signature" }
+        }
+        let rec_size: u64 = read_u64_le(data, z64_off + 4)
+        if rec_size < 44 || rec_size > loc_pos - z64_off - 12 {
+            fail .Corrupt { what: "invalid ZIP64 end of central directory size" }
+        }
+        disk_num = read_u32_le(data, z64_off + 16).to_u64()
+        cd_disk = read_u32_le(data, z64_off + 20).to_u64()
+        disk_entries = read_u64_le(data, z64_off + 24)
+        total_entries = read_u64_le(data, z64_off + 32)
+        cd_size = read_u64_le(data, z64_off + 40)
+        cd_offset = read_u64_le(data, z64_off + 48)
+    } else if needs_zip64 {
+        fail .Corrupt { what: "ZIP64 sentinel present without ZIP64 end of central directory locator" }
+    }
+
+    if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
+        fail .Unsupported { what: "multi-disk ZIP archives are not supported" }
+    }
+    if cd_offset > data.len() || cd_size > data.len() - cd_offset {
+        fail .Truncated { what: "central directory extends past end of file" }
+    }
+    if total_entries > cd_size / CD_FIXED_LEN {
+        fail .Corrupt { what: "central directory entry count exceeds central directory size" }
+    }
+
+    let entries: Vec<Entry> = Vec.with_capacity<Entry>(total_entries)
+    let pos: u64 = cd_offset
+    let cd_end: u64 = cd_offset + cd_size
+    for _ in 0..total_entries {
+        if pos > cd_end || cd_end - pos < CD_FIXED_LEN {
+            fail .Truncated { what: "central directory header truncated" }
+        }
+        if read_u32_le(data, pos) != SIG_CD {
+            fail .Corrupt { what: "invalid central directory entry signature" }
+        }
+        let flags: u16 = read_u16_le(data, pos + 8)
+        let raw_method: u16 = read_u16_le(data, pos + 10)
+        let crc32: u32 = read_u32_le(data, pos + 16)
+        let raw_comp: u32 = read_u32_le(data, pos + 20)
+        let raw_uncomp: u32 = read_u32_le(data, pos + 24)
+        let name_len: u64 = read_u16_le(data, pos + 28).to_u64()
+        let extra_len: u64 = read_u16_le(data, pos + 30).to_u64()
+        let comment_len: u64 = read_u16_le(data, pos + 32).to_u64()
+        let raw_disk_start: u16 = read_u16_le(data, pos + 34)
+        let raw_local_off: u32 = read_u32_le(data, pos + 42)
+
+        let var_len: u64 = name_len + extra_len + comment_len
+        if cd_end - pos - CD_FIXED_LEN < var_len {
+            fail .Truncated { what: "central directory entry variable fields truncated" }
+        }
+        let name_start: u64 = pos + CD_FIXED_LEN
+        let extra_start: u64 = name_start + name_len
+        let name: str = std.text.from_utf8_lossy(data[name_start..extra_start])
+
+        let comp_size: u64 = raw_comp.to_u64()
+        let uncomp_size: u64 = raw_uncomp.to_u64()
+        let local_off: u64 = raw_local_off.to_u64()
+        let disk_start: u32 = raw_disk_start.to_u32()
+
+        if raw_uncomp == 0xffffffff || raw_comp == 0xffffffff || raw_local_off == 0xffffffff || raw_disk_start == 0xffff {
+            let (u, c, o, d) = parse_zip64_extra(
+                data[extra_start..extra_start + extra_len],
+                raw_uncomp == 0xffffffff,
+                raw_comp == 0xffffffff,
+                raw_local_off == 0xffffffff,
+                raw_disk_start == 0xffff,
+                uncomp_size,
+                comp_size,
+                local_off,
+                disk_start,
+            )?
+            uncomp_size = u
+            comp_size = c
+            local_off = o
+            disk_start = d
+        }
+        if disk_start != 0 {
+            fail .Unsupported { what: "multi-disk ZIP entry is not supported" }
+        }
+        let method: Method = match raw_method {
+            METHOD_STORED => .Stored,
+            METHOD_DEFLATE => .Deflate,
+            other => .Other(other),
+        }
+        entries.push(Entry {
+            name: move name,
+            method: method,
+            flags: flags,
+            crc32: crc32,
+            compressed_size: comp_size,
+            uncompressed_size: uncomp_size,
+            local_offset: local_off,
+        })
+        pos = extra_start + extra_len + comment_len
+    }
+    Archive { entries: move entries }
+}
+
+/// Looks up a member by path (normalizing leading `/` and `\` to `/`).
+pub fn Archive.find(a: Archive, target: str) -> Option<Entry> {
+    let want: str = normalize_member_path(target)
+    for e in a.entries {
+        if normalize_member_path(e.name) == want { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Case-insensitive fallback lookup (used when OOXML producers vary case on internal paths).
+pub fn Archive.find_ignore_case(a: Archive, target: str) -> Option<Entry> {
+    let want: str = std.text.lower(normalize_member_path(target))
+    for e in a.entries {
+        if std.text.lower(normalize_member_path(e.name)) == want { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Extracts `entry` from `data` into memory, verifying size, CRC-32, and `max_out`.
+pub fn read_entry(data: [u8], entry: Entry, max_out: u64) -> Vec<u8> fails { Error } {
+    let payload: [u8] = locate_payload(data, entry, max_out)?
+    match entry.method {
+        .Stored => {
+            if entry.compressed_size != entry.uncompressed_size {
+                fail .Corrupt { what: "stored member '${entry.name}' has differing compressed and uncompressed sizes" }
+            }
+            let actual_crc: u32 = std.hash.crc32(payload)
+            if actual_crc != entry.crc32 {
+                fail .CrcMismatch { name: entry.name.clone(), expected: entry.crc32, actual: actual_crc }
+            }
+            payload.to_vec()
+        }
+        .Deflate => {
+            let hint: u64 = std.num.min(entry.uncompressed_size, 1_048_576)
+            let opts = std.compress.deflate.Options { max_out: max_out, max_blocks: std.u64.MAX, size_hint: hint }
+            let out: Vec<u8> = []
+            let inflated = std.compress.deflate.inflate_consumed_into(payload, opts, std.compress.deflate.WINDOW, mut out) catch { e =>
+                fail map_deflate_error(entry.name, max_out, e)
+            }
+            let _ = inflated
+            if out.len() != entry.uncompressed_size {
+                fail .SizeMismatch { name: entry.name.clone(), expected: entry.uncompressed_size, actual: out.len() }
+            }
+            let actual_crc: u32 = std.hash.crc32(out)
+            if actual_crc != entry.crc32 {
+                fail .CrcMismatch { name: entry.name.clone(), expected: entry.crc32, actual: actual_crc }
+            }
+            out
+        }
+        .Other(m) => {
+            if m == METHOD_AES { fail .Encrypted { name: entry.name.clone() } }
+            fail .Unsupported { what: "compression method $m in member '${entry.name}'" }
+        }
+    }
+}
+
+/// Convenience helper: finds a member by path and reads it with `max_out` cap.
+pub fn Archive.read_named(a: Archive, data: [u8], path: str, max_out: u64) -> Vec<u8> fails { Error } {
+    let .Some(entry) = a.find(path) else { fail .NotFound { name: path.clone() } }
+    read_entry(data, entry, max_out)?
+}
+
+/// Bounded-memory streaming reader for a ZIP member (stored or deflated).
+///
+/// For deflated entries, wraps `std.compress.gzip.Decoder` around the member's raw DEFLATE payload
+/// using a synthetic 10-byte RFC 1952 header and the Central Directory's 8-byte CRC32+ISIZE trailer.
+/// Live memory stays bounded (~96 KiB) regardless of uncompressed member size.
+pub struct EntryStream {
+    priv entry: Entry,
+    priv payload_start: u64,
+    priv payload_end: u64,
+    priv pos: u64,
+    priv max_out: u64,
+    priv out_total: u64,
+    priv crc: u32,
+    priv gzip: std.compress.gzip.Decoder,
+    priv stage: u8,
+    priv done: bool,
+}
+
+priv const STREAM_IN_CHUNK: u64 = 65_536
+
+/// Opens a streaming reader for `entry` in `data` with a hard `max_out` decoded-byte limit.
+pub fn open_stream(data: [u8], entry: Entry, max_out: u64) -> EntryStream fails { Error } {
+    let (start, end) = locate_payload_bounds(data, entry, max_out)?
+    if entry.method == .Stored && entry.compressed_size != entry.uncompressed_size {
+        fail .Corrupt { what: "stored member '${entry.name}' has differing compressed and uncompressed sizes" }
+    }
+    let dec: std.compress.gzip.Decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_out })
+    EntryStream {
+        entry: entry.clone(),
+        payload_start: start,
+        payload_end: end,
+        pos: start,
+        max_out: max_out,
+        out_total: 0,
+        crc: 0,
+        gzip: move dec,
+        stage: 0,
+        done: false,
+    }
+}
+
+/// Decodes up to `max_step` bytes into `out`. Returns `true` while the stream is still active,
+/// or `false` once the member has ended and both size and CRC-32 have been verified.
+pub fn EntryStream.next(mut s: EntryStream, data: [u8], max_step: u64, mut out: Vec<u8>) -> bool fails { Error } {
+    if s.done { return false }
+    let step: u64 = std.num.max(max_step, 1)
+    match s.entry.method {
+        .Stored => {
+            let rem: u64 = s.payload_end - s.pos
+            if rem == 0 {
+                if s.out_total != s.entry.uncompressed_size {
+                    fail .SizeMismatch { name: s.entry.name.clone(), expected: s.entry.uncompressed_size, actual: s.out_total }
+                }
+                if s.crc != s.entry.crc32 {
+                    fail .CrcMismatch { name: s.entry.name.clone(), expected: s.entry.crc32, actual: s.crc }
+                }
+                s.done = true
+                return false
+            }
+            let take: u64 = std.num.min(rem, step)
+            if s.out_total + take > s.max_out {
+                fail .TooLarge { name: s.entry.name.clone(), limit: s.max_out }
+            }
+            let chunk: [u8] = data[s.pos..s.pos + take]
+            s.crc = std.hash.crc32_from(s.crc, chunk)
+            out.push_bytes(chunk)
+            s.pos += take
+            s.out_total += take
+            true
+        }
+        .Deflate => {
+            let before: u64 = out.len()
+            if s.stage == 0 {
+                let hdr: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]
+                let _ = s.gzip.push_bounded(hdr[..], step, mut out) catch { e =>
+                    fail map_gzip_error(s.entry.name, s.max_out, s.entry.crc32, e)
+                }
+                s.stage = 1
+            }
+            while out.len() - before < step && s.stage == 1 {
+                if s.pos < s.payload_end {
+                    let take: u64 = std.num.min(s.payload_end - s.pos, STREAM_IN_CHUNK)
+                    let budget: u64 = step - (out.len() - before)
+                    let (consumed, _) = s.gzip.push_bounded(data[s.pos..s.pos + take], budget, mut out) catch { e =>
+                        fail map_gzip_error(s.entry.name, s.max_out, s.entry.crc32, e)
+                    }
+                    s.pos += consumed
+                    if consumed == 0 { break }
+                } else {
+                    s.stage = 2
+                }
+            }
+            if out.len() - before < step && s.stage == 2 {
+                let trailer: [u8; 8] = gzip_trailer(s.entry.crc32, (s.entry.uncompressed_size & 0xffffffff).to_u32())
+                let budget: u64 = step - (out.len() - before)
+                let (consumed, _) = s.gzip.push_bounded(trailer[..], budget, mut out) catch { e =>
+                    fail map_gzip_error(s.entry.name, s.max_out, s.entry.crc32, e)
+                }
+                if consumed == 8 { s.stage = 3 } else {
+                    // Drain staged output before retrying trailer.
+                    s.out_total = s.gzip.bytes_out()
+                    return true
+                }
+            }
+            if out.len() - before < step && s.stage == 3 {
+                let budget: u64 = step - (out.len() - before)
+                let _ = s.gzip.finish_bounded(budget, mut out) catch { e =>
+                    fail map_gzip_error(s.entry.name, s.max_out, s.entry.crc32, e)
+                }
+                if s.gzip.is_finished() {
+                    let total: u64 = s.gzip.bytes_out()
+                    if total != s.entry.uncompressed_size {
+                        fail .SizeMismatch { name: s.entry.name.clone(), expected: s.entry.uncompressed_size, actual: total }
+                    }
+                    s.out_total = total
+                    s.done = true
+                    return out.len() > before
+                }
+            }
+            s.out_total = s.gzip.bytes_out()
+            true
+        }
+        .Other(m) => {
+            if m == METHOD_AES { fail .Encrypted { name: s.entry.name.clone() } }
+            fail .Unsupported { what: "compression method $m in member '${s.entry.name}'" }
+        }
+    }
+}
+
+/// Normalizes a ZIP member path for in-memory lookup (strips leading `/` and replaces `\` with `/`).
+/// Never touches the filesystem.
+pub fn normalize_member_path(path: str) -> str {
+    let clean: str = path.replace("\\", "/")
+    while clean.starts_with("/") { clean = clean[1..].clone() }
+    clean
+}
+
+/// Resolves a relative OOXML relationship target against a base directory (e.g. `xl/` + `worksheets/sheet1.xml`).
+/// Resolves `.` and `..` purely in memory and never escapes above the archive root.
+pub fn resolve_member_path(base_dir: str, target: str) -> str {
+    let norm_t: str = target.replace("\\", "/")
+    let combined: str = if norm_t.starts_with("/") {
+        norm_t[1..].clone()
+    } else {
+        let norm_b: str = normalize_member_path(base_dir)
+        if norm_b.len() == 0 {
+            norm_t
+        } else if norm_b.ends_with("/") {
+            "$norm_b$norm_t"
+        } else {
+            "$norm_b/$norm_t"
+        }
+    }
+    let parts: Vec<str> = []
+    for seg in combined.split("/") {
+        if seg.len() == 0 || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0 { parts.truncate(parts.len() - 1) }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+// ---- Internals ----
+
+priv fn locate_payload(data: [u8], entry: Entry, max_out: u64) -> [u8] fails { Error } {
+    let (start, end) = locate_payload_bounds(data, entry, max_out)?
+    data[start..end]
+}
+
+priv fn locate_payload_bounds(data: [u8], entry: Entry, max_out: u64) -> (u64, u64) fails { Error } {
+    if (entry.flags & FLAG_ENCRYPTED) != 0 || (entry.flags & FLAG_STRONG_ENC) != 0 || entry.method == .Other(METHOD_AES) {
+        fail .Encrypted { name: entry.name.clone() }
+    }
+    if !(entry.method is .Stored | .Deflate) {
+        let code: u16 = match entry.method { .Other(m) => m, _ => 0 }
+        fail .Unsupported { what: "compression method $code in member '${entry.name}'" }
+    }
+    if entry.uncompressed_size > max_out {
+        fail .TooLarge { name: entry.name.clone(), limit: max_out }
+    }
+    if entry.local_offset > data.len() || data.len() - entry.local_offset < LOCAL_FIXED_LEN {
+        fail .Truncated { what: "local file header for '${entry.name}' out of bounds" }
+    }
+    if read_u32_le(data, entry.local_offset) != SIG_LOCAL {
+        fail .Corrupt { what: "invalid local file header signature for '${entry.name}'" }
+    }
+    let local_flags: u16 = read_u16_le(data, entry.local_offset + 6)
+    if (local_flags & FLAG_ENCRYPTED) != 0 || (local_flags & FLAG_STRONG_ENC) != 0 {
+        fail .Encrypted { name: entry.name.clone() }
+    }
+    let name_len: u64 = read_u16_le(data, entry.local_offset + 26).to_u64()
+    let extra_len: u64 = read_u16_le(data, entry.local_offset + 28).to_u64()
+    let header_len: u64 = LOCAL_FIXED_LEN + name_len + extra_len
+    if data.len() - entry.local_offset < header_len {
+        fail .Truncated { what: "local file header fields for '${entry.name}' truncated" }
+    }
+    let start: u64 = entry.local_offset + header_len
+    if data.len() - start < entry.compressed_size {
+        fail .Truncated { what: "payload for '${entry.name}' extends past end of file" }
+    }
+    (start, start + entry.compressed_size)
+}
+
+priv fn find_eocd(data: [u8]) -> u64 fails { Error } {
+    if data.len() < EOCD_MIN_LEN {
+        fail .NotZip { kind: "not a zip", detail: "file is not a valid ZIP archive (too short)" }
+    }
+    let min_pos: u64 = if data.len() > EOCD_MIN_LEN + MAX_EOCD_COMMENT {
+        data.len() - EOCD_MIN_LEN - MAX_EOCD_COMMENT
+    } else {
+        0
+    }
+    let pos: u64 = data.len() - EOCD_MIN_LEN
+    loop {
+        if read_u32_le(data, pos) == SIG_EOCD {
+            let comment_len: u64 = read_u16_le(data, pos + 20).to_u64()
+            if pos + EOCD_MIN_LEN + comment_len == data.len() {
+                return pos
+            }
+        }
+        if pos == min_pos { break }
+        pos -= 1
+    }
+    fail .NotZip { kind: "not a zip", detail: "file is not a valid ZIP archive (end of central directory not found)" }
+}
+
+priv fn parse_zip64_extra(
+    extra: [u8],
+    need_uncomp: bool,
+    need_comp: bool,
+    need_offset: bool,
+    need_disk: bool,
+    uncomp: u64,
+    comp: u64,
+    offset: u64,
+    disk: u32,
+) -> (u64, u64, u64, u32) fails { Error } {
+    let i: u64 = 0
+    while i + 4 <= extra.len() {
+        let id: u16 = read_u16_le(extra, i)
+        let sz: u64 = read_u16_le(extra, i + 2).to_u64()
+        i += 4
+        if extra.len() - i < sz {
+            fail .Corrupt { what: "ZIP extra field extends past extra block" }
+        }
+        if id == 0x0001 {
+            let p: u64 = i
+            let end: u64 = i + sz
+            let u: u64 = uncomp
+            let c: u64 = comp
+            let o: u64 = offset
+            let d: u32 = disk
+            if need_uncomp {
+                if end - p < 8 { fail .Corrupt { what: "ZIP64 extra field missing uncompressed size" } }
+                u = read_u64_le(extra, p)
+                p += 8
+            }
+            if need_comp {
+                if end - p < 8 { fail .Corrupt { what: "ZIP64 extra field missing compressed size" } }
+                c = read_u64_le(extra, p)
+                p += 8
+            }
+            if need_offset {
+                if end - p < 8 { fail .Corrupt { what: "ZIP64 extra field missing local header offset" } }
+                o = read_u64_le(extra, p)
+                p += 8
+            }
+            if need_disk {
+                if end - p < 4 { fail .Corrupt { what: "ZIP64 extra field missing disk start number" } }
+                d = read_u32_le(extra, p)
+            }
+            return (u, c, o, d)
+        }
+        i += sz
+    }
+    fail .Corrupt { what: "missing ZIP64 extra field for 64-bit central directory entry" }
+}
+
+priv fn is_ole2(data: [u8]) -> bool {
+    data.len() >= 8 &&
+        data[0] == 0xd0 && data[1] == 0xcf && data[2] == 0x11 && data[3] == 0xe0 &&
+        data[4] == 0xa1 && data[5] == 0xb1 && data[6] == 0x1a && data[7] == 0xe1
+}
+
+priv fn classify_ole2(data: [u8]) -> (str, str) {
+    // OLE2 directory entry names are stored as UTF-16LE.
+    if contains_utf16le(data, "EncryptedPackage") || contains_utf16le(data, "EncryptionInfo") {
+        return ("encrypted xlsx", "file is an encrypted Excel workbook (OLE2 EncryptedPackage); password-protected workbooks are not supported")
+    }
+    if contains_utf16le(data, "Workbook") || contains_utf16le(data, "Book") {
+        return ("old xls", "file is a legacy binary .xls workbook (OLE2 format); only .xlsx files are supported")
+    }
+    ("ole2", "file is an OLE2 compound document (legacy .xls or encrypted .xlsx), not an .xlsx ZIP archive")
+}
+
+priv fn contains_utf16le(data: [u8], ascii: str) -> bool {
+    let n: u64 = ascii.len()
+    let pat_len: u64 = n * 2
+    if n == 0 || data.len() < pat_len { return false }
+    let b0: u8 = ascii.byte(0)
+    // Scan at most the first 256 KiB of an OLE2 container for directory stream names.
+    let limit: u64 = std.num.min(data.len(), 262_144) - pat_len + 1
+    let i: u64 = 0
+    while i < limit {
+        if data[i] == b0 && data[i + 1] == 0 {
+            let ok: bool = for k in 1..n {
+                if data[i + k * 2] != ascii.byte(k) || data[i + k * 2 + 1] != 0 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn gzip_trailer(crc: u32, isize: u32) -> [u8; 8] {
+    [
+        (crc & 0xff).to_u8(),
+        ((crc >> 8) & 0xff).to_u8(),
+        ((crc >> 16) & 0xff).to_u8(),
+        ((crc >> 24) & 0xff).to_u8(),
+        (isize & 0xff).to_u8(),
+        ((isize >> 8) & 0xff).to_u8(),
+        ((isize >> 16) & 0xff).to_u8(),
+        ((isize >> 24) & 0xff).to_u8(),
+    ]
+}
+
+priv fn map_deflate_error(name: str, limit: u64, e: std.compress.deflate.Error) -> Error {
+    match e {
+        .OutputTooLarge => .TooLarge { name: name.clone(), limit: limit },
+        .Truncated => .Truncated { what: "deflate stream truncated in member '$name'" },
+        _ => .Corrupt { what: "invalid deflate stream in member '$name'" },
+    }
+}
+
+priv fn map_gzip_error(name: str, limit: u64, expected_crc: u32, e: std.compress.gzip.Error) -> Error {
+    match e {
+        .OutputTooLarge => .TooLarge { name: name.clone(), limit: limit },
+        .ChecksumMismatch => .CrcMismatch { name: name.clone(), expected: expected_crc, actual: 0 },
+        .Truncated => .Truncated { what: "deflate stream truncated in member '$name'" },
+        _ => .Corrupt { what: "invalid deflate stream in member '$name'" },
+    }
+}
+
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4).to_u64() << 32)
+}

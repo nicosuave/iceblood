@@ -1,0 +1,672 @@
+/// Streaming worksheet reader: sniffs schema and converts rows to canonical NDJSON.
+namespace xlsx
+
+/// Result of sniffing one worksheet.
+@derive(Eq, Show)
+pub struct Sniffed {
+    pub sheet_name: str,
+    pub columns: Vec<SheetColumn>,
+    pub date_1904: bool,
+    pub has_header: bool,
+    /// The row that names the columns, if one does.
+    pub header_row: Option<u64>,
+    pub start_col: u64,
+    pub end_col: u64,
+    pub start_row: u64,
+    pub end_row: Option<u64>,
+    pub sheet_xml_bytes: u64,
+}
+
+/// Decoded single worksheet row.
+priv struct SheetRow {
+    priv num: u64,
+    priv cells: Vec<RawCell>,
+}
+
+/// Produces well-formed `<sheetData>...</sheetData>` XML chunks from a worksheet ZIP entry
+/// in bounded memory (direct read for small sheets, `zip.EntryStream` split at `</row>` for large ones).
+priv struct SheetChunks {
+    priv entry: zip.Entry,
+    priv max_bytes: u64,
+    priv direct: bool,
+    priv direct_done: bool,
+    priv stream: Option<zip.EntryStream>,
+    priv buf: Vec<u8>,
+    priv started: bool,
+    priv finished_data: bool,
+    priv eof: bool,
+}
+
+priv fn SheetChunks.open(data: [u8], entry: zip.Entry, max_bytes: u64) -> SheetChunks fails { Error } {
+    let direct: bool = entry.uncompressed_size <= STREAM_THRESHOLD
+    let stream: Option<zip.EntryStream> = if direct {
+        .None
+    } else {
+        let s: zip.EntryStream = zip.open_stream(data, entry, max_bytes) catch { e => fail .Zip { error: e } }
+        .Some(move s)
+    }
+    SheetChunks {
+        entry: entry.clone(),
+        max_bytes: max_bytes,
+        direct: direct,
+        direct_done: false,
+        stream: move stream,
+        buf: [],
+        started: false,
+        finished_data: false,
+        eof: false,
+    }
+}
+
+/// Fills `chunk` with the next well-formed XML slice containing worksheet rows.
+/// Returns `false` when no more rows remain.
+priv fn SheetChunks.next_chunk(
+    mut c: SheetChunks,
+    data: [u8],
+    ss_bytes: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+    mut chunk: Vec<u8>,
+) -> bool fails { Error } {
+    chunk.clear()
+    if c.direct {
+        if c.direct_done { return false }
+        c.direct_done = true
+        check_halt(halt)?
+        let raw: Vec<u8> = zip.read_entry(data, c.entry, c.max_bytes) catch { e => fail .Zip { error: e } }
+        chunk = move raw
+        return true
+    }
+    if c.eof { return false }
+    let .Some(st) = std.mem.take(mut c.stream) else { return false }
+    let produced: bool = false
+    loop {
+        check_halt(halt)?
+        let more: bool = st.next(data, STREAM_CHUNK, mut c.buf) catch { e => {
+            c.stream = .Some(move st)
+            fail .Zip { error: e }
+        } }
+        if !c.started {
+            if find_open_tag_end(c.buf, "sheetData") is .Some(after_sd) {
+                drop_prefix(mut c.buf, after_sd)
+                c.started = true
+            } else if !more {
+                c.eof = true
+                break
+            } else {
+                if c.buf.len() > c.max_bytes {
+                    c.stream = .Some(move st)
+                    fail .TooLarge { what: "worksheet header exceeds memory limit" }
+                }
+                continue
+            }
+        }
+        if !c.finished_data {
+            if find_close_tag(c.buf, "sheetData") is .Some(end_at) {
+                chunk.push_bytes("<sheetData>")
+                chunk.push_bytes(c.buf[..end_at])
+                chunk.push_bytes("</sheetData>")
+                c.buf.clear()
+                c.finished_data = true
+                if !more { c.eof = true }
+                produced = true
+                break
+            }
+            if find_last_close_tag_end(c.buf, "row") is .Some(cut) {
+                chunk.push_bytes("<sheetData>")
+                chunk.push_bytes(c.buf[..cut])
+                chunk.push_bytes("</sheetData>")
+                drop_prefix(mut c.buf, cut)
+                if !more { c.eof = true }
+                produced = true
+                break
+            }
+            if c.buf.len() + ss_bytes > c.max_bytes {
+                c.stream = .Some(move st)
+                fail .TooLarge { what: "worksheet row exceeds memory limit" }
+            }
+            if !more {
+                if c.buf.len() > 0 {
+                    chunk.push_bytes("<sheetData>")
+                    chunk.push_bytes(c.buf)
+                    chunk.push_bytes("</sheetData>")
+                    c.buf.clear()
+                    produced = true
+                }
+                c.eof = true
+                break
+            }
+        } else {
+            // Drain remaining stream bytes so EntryStream verifies full size and CRC-32.
+            c.buf.clear()
+            if !more {
+                c.eof = true
+                break
+            }
+        }
+    }
+    c.stream = .Some(move st)
+    produced
+}
+
+/// Drains the remainder of a streaming entry (when reading all rows finished at `</sheetData>` or `end_row`)
+/// so CRC-32 and uncompressed size are verified before returning rows.
+priv fn SheetChunks.verify_eof(mut c: SheetChunks, data: [u8], halt: Option<view std.sync.Atomic<bool>>) fails { Error } {
+    if c.direct || c.eof { return }
+    let .Some(st) = std.mem.take(mut c.stream) else { return }
+    loop {
+        check_halt(halt)?
+        c.buf.clear()
+        let more: bool = st.next(data, STREAM_CHUNK, mut c.buf) catch { e => {
+            c.stream = .Some(move st)
+            fail .Zip { error: e }
+        } }
+        if !more {
+            c.eof = true
+            break
+        }
+    }
+    c.stream = .Some(move st)
+}
+
+/// Shared XML row parser state across chunks of one worksheet.
+priv struct RowParser {
+    priv part: str,
+    priv wb: Workbook,
+    priv shared_strings: Vec<str>,
+    priv ss_loaded: bool,
+    priv ss_bytes: u64,
+    priv max_bytes: u64,
+    priv prev_row: u64,
+}
+
+priv fn RowParser.new(part: str, move wb: Workbook, max_bytes: u64) -> RowParser {
+    RowParser {
+        part: part.clone(),
+        wb: move wb,
+        shared_strings: [],
+        ss_loaded: false,
+        ss_bytes: 0,
+        max_bytes: max_bytes,
+        prev_row: 0,
+    }
+}
+
+priv fn RowParser.ensure_ss(mut p: RowParser, data: [u8], halt: Option<view std.sync.Atomic<bool>>) fails { Error } {
+    if p.ss_loaded { return }
+    let (ss, used) = p.wb.load_shared_strings(data, p.max_bytes, halt)?
+    p.shared_strings = move ss
+    p.ss_bytes = used
+    p.ss_loaded = true
+}
+
+/// Parses all `<row>` elements in `chunk` into `rows`.
+priv fn RowParser.parse_chunk(
+    mut p: RowParser,
+    chunk: [u8],
+    data: [u8],
+    halt: Option<view std.sync.Atomic<bool>>,
+    mut rows: Vec<SheetRow>,
+) fails { Error } {
+    rows.clear()
+    let r: xmlread.Reader = xmlread.Reader.new(chunk) catch { err =>
+        fail .Xml { part: p.part.clone(), what: "line ${err.line}: ${err.what}" }
+    }
+    let in_row: bool = false
+    let row_num: u64 = 0
+    let row_cells: Vec<RawCell> = []
+    let prev_col: u64 = 0
+
+    let in_cell: bool = false
+    let cell_col: u64 = 0
+    let cell_t: u8 = 0
+    let cell_style: u64 = 0
+    let has_v: bool = false
+    let in_v: bool = false
+    let in_is: bool = false
+    let in_t: bool = false
+    let ph_depth: u64 = 0
+    let v_buf: Vec<u8> = []
+    let rows_seen: u64 = 0
+
+    // Cell type codes: 0=n (default), 1=s, 2=inlineStr, 3=str, 4=b, 5=e, 6=d
+    loop {
+        match r.next() catch { err => fail .Xml { part: p.part.clone(), what: "line ${err.line}: ${err.what}" } } {
+            .Start { name, .. } => {
+                if std.bytes.eq(name, "row") {
+                    in_row = true
+                    row_num = p.prev_row + 1
+                    row_cells.clear()
+                    prev_col = 0
+                } else if in_row && std.bytes.eq(name, "c") {
+                    in_cell = true
+                    cell_col = prev_col + 1
+                    cell_t = 0
+                    cell_style = 0
+                    has_v = false
+                    in_v = false
+                    in_is = false
+                    in_t = false
+                    ph_depth = 0
+                    v_buf.clear()
+                } else if in_cell && std.bytes.eq(name, "v") {
+                    in_v = true
+                    has_v = true
+                    v_buf.clear()
+                } else if in_cell && std.bytes.eq(name, "is") {
+                    in_is = true
+                    v_buf.clear()
+                } else if in_is && std.bytes.eq(name, "rPh") {
+                    ph_depth += 1
+                } else if in_is && ph_depth == 0 && std.bytes.eq(name, "t") {
+                    in_t = true
+                }
+            }
+            .Attr { name, value, .. } => {
+                if in_cell {
+                    if std.bytes.eq(name, "r") {
+                        if parse_cell_ref(value) is .Some((col, _)) { cell_col = col }
+                    } else if std.bytes.eq(name, "t") {
+                        if std.bytes.eq(value, "s") { cell_t = 1 }
+                        else if std.bytes.eq(value, "inlineStr") { cell_t = 2 }
+                        else if std.bytes.eq(value, "str") { cell_t = 3 }
+                        else if std.bytes.eq(value, "b") { cell_t = 4 }
+                        else if std.bytes.eq(value, "e") { cell_t = 5 }
+                        else if std.bytes.eq(value, "d") { cell_t = 6 }
+                        else { cell_t = 0 }
+                    } else if std.bytes.eq(name, "s") {
+                        cell_style = (try std.text.parse_u64(std.text.from_utf8_lossy(value))).ok() ?? 0
+                    }
+                } else if in_row && std.bytes.eq(name, "r") {
+                    if (try std.text.parse_u64(std.text.from_utf8_lossy(value))).ok() is .Some(rn) && rn > 0 {
+                        row_num = rn
+                    }
+                }
+            }
+            .Text(t) => {
+                if in_v || (in_t && ph_depth == 0) {
+                    v_buf.push_bytes(t)
+                }
+            }
+            .End { name, .. } => {
+                if in_v && std.bytes.eq(name, "v") {
+                    in_v = false
+                } else if in_t && std.bytes.eq(name, "t") {
+                    in_t = false
+                } else if ph_depth > 0 && std.bytes.eq(name, "rPh") {
+                    ph_depth -= 1
+                } else if in_is && std.bytes.eq(name, "is") {
+                    in_is = false
+                } else if in_cell && std.bytes.eq(name, "c") {
+                    in_cell = false
+                    prev_col = cell_col
+                    let cell_opt: Option<RawCell> = p.decode_cell(data, halt, cell_col, row_num, cell_t, cell_style, has_v, v_buf)?
+                    if cell_opt is .Some(rc) { row_cells.push(move rc) }
+                } else if in_row && std.bytes.eq(name, "row") {
+                    in_row = false
+                    p.prev_row = row_num
+                    rows_seen += 1
+                    if (rows_seen & 2047) == 0 { check_halt(halt)? }
+                    rows.push(SheetRow { num: row_num, cells: std.mem.take(mut row_cells) })
+                }
+            }
+            .Finish => break,
+        }
+    }
+}
+
+priv fn RowParser.decode_cell(
+    mut p: RowParser,
+    data: [u8],
+    halt: Option<view std.sync.Atomic<bool>>,
+    col: u64,
+    row: u64,
+    cell_t: u8,
+    style: u64,
+    has_v: bool,
+    buf: [u8],
+) -> Option<RawCell> fails { Error } {
+    match cell_t {
+        1 => {
+            if !has_v || buf.len() == 0 { return .None }
+            p.ensure_ss(data, halt)?
+            let idx_str: str = std.text.from_utf8_lossy(buf)
+            let .Some(idx) = (try std.text.parse_u64(trim_ascii_spaces(idx_str))).ok() else {
+                fail .ParseCell { cell: cell_ref(col, row), what: "invalid shared string index" }
+            }
+            if idx >= p.shared_strings.len() {
+                fail .ParseCell { cell: cell_ref(col, row), what: "shared string index $idx out of range" }
+            }
+            .Some(RawCell { col: col, kind: .Text, text: p.shared_strings[idx].clone() })
+        }
+        2 => {
+            let txt: str = unescape_ooxml(std.text.from_utf8_lossy(buf))
+            .Some(RawCell { col: col, kind: .Text, text: move txt })
+        }
+        3 => {
+            if buf.len() == 0 { return .Some(RawCell { col: col, kind: .NoText, text: "" }) }
+            let txt: str = unescape_ooxml(std.text.from_utf8_lossy(buf))
+            .Some(RawCell { col: col, kind: .Text, text: move txt })
+        }
+        4 => {
+            if !has_v || buf.len() == 0 { return .None }
+            .Some(RawCell { col: col, kind: .Bool, text: std.text.from_utf8_lossy(buf) })
+        }
+        5 => {
+            if !has_v || buf.len() == 0 { return .None }
+            .Some(RawCell { col: col, kind: .Error, text: std.text.from_utf8_lossy(buf) })
+        }
+        6 => {
+            if !has_v || buf.len() == 0 { return .None }
+            .Some(RawCell { col: col, kind: .IsoDate, text: std.text.from_utf8_lossy(buf) })
+        }
+        _ => {
+            if !has_v || buf.len() == 0 { return .None }
+            .Some(RawCell {
+                col: col,
+                kind: .Number,
+                text: std.text.from_utf8_lossy(buf),
+                num_kind: p.wb.style_kind(style),
+            })
+        }
+    }
+}
+
+/// Sniffs schema (column names, types, bounds) from an `.xlsx` workbook without reading the full sheet
+/// unless an open column range (such as `8:10`) requires scanning the selected rows for column bounds.
+pub fn sniff(
+    data: [u8],
+    options: Options,
+    max_bytes: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+    norm_fn: fn(str) -> str,
+) -> Sniffed fails { Error } {
+    let range_opt: Option<CellRange> = match options.range {
+        .Some(r) if r.len() > 0 => .Some(parse_range(r)?),
+        _ => .None,
+    }
+    let wb: Workbook = open_workbook(data, max_bytes, halt)?
+    let date_1904: bool = wb.date_1904
+    let (sheet_name, entry) = wb.resolve_sheet(options.sheet)?
+    let sheet_xml_bytes: u64 = entry.uncompressed_size
+    let chunks: SheetChunks = SheetChunks.open(data, entry, max_bytes)?
+    let parser: RowParser = RowParser.new(entry.name, move wb, max_bytes)
+    let has_range: bool = range_opt is .Some(_)
+
+    let need_col_scan: bool = match range_opt {
+        .Some(rg) => rg.start_col is .None || rg.end_col is .None,
+        .None => false,
+    }
+
+    let eff_start_col: u64 = match range_opt { .Some(rg) => rg.start_col ?? MAX_COL, .None => 0 }
+    let eff_end_col: u64 = match range_opt { .Some(rg) => rg.end_col ?? 0, .None => 0 }
+    let eff_start_row: u64 = match range_opt { .Some(rg) => rg.start_row ?? 1, .None => 0 }
+    let eff_end_row: Option<u64> = match range_opt { .Some(rg) => rg.end_row, .None => .None }
+
+    let first_nonempty: Option<SheetRow> = .None
+    let second_row: Option<SheetRow> = .None
+    let saw_first_in_range: bool = false
+    let done: bool = false
+
+    let chunk_buf: Vec<u8> = []
+    let rows_buf: Vec<SheetRow> = []
+    while !done && chunks.next_chunk(data, parser.ss_bytes, halt, mut chunk_buf)? {
+        parser.parse_chunk(chunk_buf, data, halt, mut rows_buf)?
+        for row in rows_buf {
+            if has_range {
+                if row.num < eff_start_row { continue }
+                if eff_end_row is .Some(er) && row.num > er { done = true; break }
+            }
+            let filtered: Vec<RawCell> = []
+            for c in row.cells {
+                if range_opt is .Some(rg) {
+                    if rg.start_col is .Some(sc) && c.col < sc { continue }
+                    if rg.end_col is .Some(ec) && c.col > ec { continue }
+                }
+                filtered.push(c.clone())
+            }
+            // In a range, a row that the sheet has counts even if it is blank there, as in DuckDB.
+            if !has_range && !saw_first_in_range && is_blank(filtered) { continue }
+            if need_col_scan {
+                for c in filtered {
+                    if range_opt is .Some(rg) {
+                        if rg.start_col is .None && c.col < eff_start_col { eff_start_col = c.col }
+                        if rg.end_col is .None && c.col > eff_end_col { eff_end_col = c.col }
+                    }
+                }
+            }
+            if !saw_first_in_range {
+                saw_first_in_range = true
+                if !has_range {
+                    eff_start_row = row.num
+                    eff_start_col = MAX_COL
+                    eff_end_col = 1
+                    for c in filtered {
+                        if blank_cell(c) { continue }
+                        if c.col < eff_start_col { eff_start_col = c.col }
+                        if c.col > eff_end_col { eff_end_col = c.col }
+                    }
+                }
+                first_nonempty = .Some(SheetRow { num: row.num, cells: move filtered })
+                if !need_col_scan && options.header == .Some(false) {
+                    done = true
+                    break
+                }
+                continue
+            }
+            if second_row is .None {
+                second_row = .Some(SheetRow { num: row.num, cells: move filtered })
+                if !need_col_scan { done = true; break }
+            }
+        }
+    }
+
+    if !saw_first_in_range {
+        if !has_range {
+            fail .EmptySheet { sheet: sheet_name.clone() }
+        }
+        if eff_start_col > eff_end_col || eff_start_col == 0 {
+            fail .EmptySheet { sheet: sheet_name.clone() }
+        }
+        let names: Vec<str> = resolve_column_names(eff_start_col, eff_end_col, eff_start_row, false, .None, options.normalize_names, norm_fn)
+        let default_typ: ColType = if options.all_varchar || options.empty_as_varchar { .Varchar } else { .Double }
+        let cols: Vec<SheetColumn> = [SheetColumn { name: n.clone(), typ: default_typ } for n in names]
+        return Sniffed {
+            sheet_name: move sheet_name,
+            columns: move cols,
+            date_1904: date_1904,
+            has_header: false,
+            header_row: .None,
+            start_col: eff_start_col,
+            end_col: eff_end_col,
+            start_row: eff_start_row,
+            end_row: eff_end_row,
+            sheet_xml_bytes: sheet_xml_bytes,
+        }
+    }
+
+    let .Some(first_r) = first_nonempty else { fail .EmptySheet { sheet: sheet_name.clone() } }
+    let has_header: bool = match options.header {
+        .Some(h) => h,
+        .None => row_looks_like_header(first_r.cells, eff_start_col, eff_end_col),
+    }
+
+    let header_cells: Option<Vec<RawCell>> = if has_header { .Some(first_r.cells.clone()) } else { .None }
+    let col_names: Vec<str> = resolve_column_names(
+        eff_start_col,
+        eff_end_col,
+        first_r.num,
+        has_range,
+        header_cells,
+        options.normalize_names,
+        norm_fn,
+    )
+
+    let first_data_cells: Vec<RawCell> = if has_header {
+        match second_row { .Some(sr) => sr.cells.clone(), .None => [] }
+    } else {
+        first_r.cells.clone()
+    }
+
+    let width: u64 = eff_end_col - eff_start_col + 1
+    let first_by_col: Vec<Option<RawCell>> = [.None for _ in 0..width]
+    for c in first_data_cells {
+        if c.col >= eff_start_col && c.col <= eff_end_col {
+            first_by_col[c.col - eff_start_col] = .Some(c.clone())
+        }
+    }
+
+    let columns: Vec<SheetColumn> = Vec.with_capacity<SheetColumn>(width)
+    for i in 0..width {
+        let typ: ColType = infer_cell_type(first_by_col[i].clone(), options.all_varchar, options.empty_as_varchar)
+        columns.push(SheetColumn { name: col_names[i].clone(), typ: typ })
+    }
+
+    Sniffed {
+        sheet_name: move sheet_name,
+        columns: move columns,
+        date_1904: date_1904,
+        has_header: has_header,
+        header_row: if has_header { .Some(first_r.num) } else { .None },
+        start_col: eff_start_col,
+        end_col: eff_end_col,
+        start_row: eff_start_row,
+        end_row: eff_end_row,
+        sheet_xml_bytes: sheet_xml_bytes,
+    }
+}
+
+/// Converts the selected worksheet/range of `data` into canonical newline-delimited JSON objects.
+pub fn convert_to_ndjson(
+    data: [u8],
+    options: Options,
+    fixed_names: Vec<str>,
+    fixed_types: Vec<ColType>,
+    max_bytes: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+) -> Vec<u8> fails { Error } {
+    let info: Sniffed = sniff(data, options, max_bytes, halt, identity_name)?
+    let width: u64 = info.columns.len()
+    let keys: Vec<str> = if fixed_names.len() == width {
+        fixed_names.clone()
+    } else {
+        [c.name.clone() for c in info.columns]
+    }
+    let types: Vec<ColType> = if fixed_types.len() == width {
+        fixed_types.clone()
+    } else {
+        [c.typ for c in info.columns]
+    }
+
+    let prefixes: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(width)
+    for i in 0..width {
+        let p: Vec<u8> = []
+        p.push(if i == 0 { '{' } else { ',' })
+        push_json_str(mut p, std.bytes.of_str(keys[i]))
+        p.push(':')
+        prefixes.push(move p)
+    }
+
+    let null_line: Vec<u8> = []
+    for i in 0..width {
+        null_line.push_bytes(prefixes[i])
+        null_line.push_bytes("null")
+    }
+    null_line.push_bytes("}\n")
+
+    let wb: Workbook = open_workbook(data, max_bytes, halt)?
+    let date_1904: bool = wb.date_1904
+    let (_, entry) = wb.resolve_sheet(options.sheet)?
+    let chunks: SheetChunks = SheetChunks.open(data, entry, max_bytes)?
+    let parser: RowParser = RowParser.new(entry.name, move wb, max_bytes)
+
+    let stops: bool = options.stops_at_empty()
+    let start_col: u64 = info.start_col
+    let end_col: u64 = info.end_col
+    let start_row: u64 = info.start_row
+    let end_row: Option<u64> = info.end_row
+
+    let out: Vec<u8> = []
+    let data_started: bool = false
+    let first_row: u64 = match info.header_row { .Some(h) => h + 1, .None => start_row }
+    let next_expected_row: u64 = first_row
+    let row_slots: Vec<Option<RawCell>> = [.None for _ in 0..width]
+    let chunk_buf: Vec<u8> = []
+    let rows_buf: Vec<SheetRow> = []
+    let stop_reading: bool = false
+
+    while !stop_reading && chunks.next_chunk(data, parser.ss_bytes, halt, mut chunk_buf)? {
+        parser.parse_chunk(chunk_buf, data, halt, mut rows_buf)?
+        for row in rows_buf {
+            if row.num < first_row { continue }
+            if end_row is .Some(er) && row.num > er {
+                stop_reading = true
+                break
+            }
+
+            for i in 0..width { row_slots[i] = .None }
+            let blank: bool = true
+            for c in row.cells {
+                if c.col < start_col || c.col > end_col { continue }
+                if !blank_cell(c) { blank = false }
+                row_slots[c.col - start_col] = .Some(c.clone())
+            }
+
+            if blank && stops {
+                if data_started || info.has_header {
+                    stop_reading = true
+                    break
+                }
+                continue
+            }
+
+            if row.num > next_expected_row {
+                if stops {
+                    stop_reading = true
+                    break
+                }
+                let gap: u64 = row.num - next_expected_row
+                for _ in 0..gap {
+                    out.push_bytes(null_line)
+                    if out.len() + parser.ss_bytes > max_bytes {
+                        fail .TooLarge { what: "unpacked xlsx exceeds memory limit of ${max_bytes / 1_000_000} MB" }
+                    }
+                }
+            }
+
+            data_started = true
+            for i in 0..width {
+                out.push_bytes(prefixes[i])
+                write_cell_json(
+                    mut out,
+                    row_slots[i].clone(),
+                    types[i],
+                    date_1904,
+                    options.ignore_errors,
+                    start_col + i,
+                    row.num,
+                )?
+            }
+            out.push_bytes("}\n")
+            if out.len() + parser.ss_bytes > max_bytes {
+                fail .TooLarge { what: "unpacked xlsx exceeds memory limit of ${max_bytes / 1_000_000} MB" }
+            }
+            next_expected_row = row.num + 1
+        }
+    }
+
+    chunks.verify_eof(data, halt)?
+
+    if !stops {
+        if end_row is .Some(er) && next_expected_row <= er {
+            let tail: u64 = er - next_expected_row + 1
+            for _ in 0..tail {
+                out.push_bytes(null_line)
+                if out.len() + parser.ss_bytes > max_bytes {
+                    fail .TooLarge { what: "unpacked xlsx exceeds memory limit of ${max_bytes / 1_000_000} MB" }
+                }
+            }
+        }
+    }
+
+    out
+}

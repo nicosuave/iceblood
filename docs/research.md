@@ -22,6 +22,7 @@ Every technique from our research, with what the source engine really does, its 
 - [Full-text and vector search, second review](research/search-second-review.md)
 - [Table maintenance](research/table-maintenance.md)
 - [Refreshing tables ahead of the query](research/refreshing-tables.md)
+- [Materialized views](research/materialized-views.md)
 - [Aggregates kept per data file](research/file-aggregates.md)
 - [Row patterns](research/match-recognize.md)
 - [JIT and SQL functions](research/jit.md)

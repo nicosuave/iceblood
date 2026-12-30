@@ -1,4 +1,5 @@
 """A single engine keeps decompressed pages in its own cache instead of moving them to /dev/shm; once another engine reads the same chunks, they move to /dev/shm so engines share one copy. Only on Linux."""
+import contextlib
 import glob
 import http.client
 import os
@@ -74,6 +75,28 @@ def ask(port, sql):
         c.close()
 
 
+@contextlib.contextmanager
+def server(td):
+    """A server over the tables in `td`: its process and port."""
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+    srv = subprocess.Popen(
+        [B, "serve", "--no-init", "--folder", td, "--cache-memory", "400", "--total-memory", "1200", "--queries", "4", "--listen", f"127.0.0.1:{port}"],
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), 1).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        yield srv, port
+    finally:
+        srv.terminate()
+        srv.wait()
+
+
 with tempfile.TemporaryDirectory(prefix="iceblood-shared-pages-") as td:
     # Make an Iceberg table with 4 files (~130 MB uncompressed text, >1 MB compressed per chunk so scans use run_mapped/run_lent).
     r = subprocess.run([B, "--no-init", "--folder", td, "CREATE TABLE t (i BIGINT, url VARCHAR)"], capture_output=True, text=True)
@@ -89,36 +112,30 @@ with tempfile.TemporaryDirectory(prefix="iceblood-shared-pages-") as td:
 
     q1 = "SELECT count(*) FROM t WHERE url LIKE '%999%'"
 
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        port = s.getsockname()[1]
-
-    srv = subprocess.Popen(
-        [B, "serve", "--no-init", "--folder", td, "--cache-memory", "400", "--total-memory", "1200", "--queries", "4", "--listen", f"127.0.0.1:{port}"],
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        for _ in range(100):
-            try:
-                socket.create_connection(("127.0.0.1", port), 1).close()
-                break
-            except OSError:
+    # Phase 1: one client runs q1 six times. Pages must stay in the single engine's private cache, not move to /dev/shm.
+    # An engine is passed over while a client is still reading its answer. On a busy machine the next query can come before
+    # the server has seen the end of that and go to a second engine, which rightly shares pages. Then try again with a new server.
+    for _ in range(5):
+        with server(td) as (srv, port):
+            want = None
+            for _ in range(6):
+                body = ask(port, q1)
+                if want is None:
+                    want = body
+                else:
+                    assert body == want, "inconsistent result in single-client phase"
                 time.sleep(0.05)
+            pids = child_pids(srv.pid)
+            priv = sum(own_bytes(pid) for pid in pids)
+            pbytes, pfiles = shm_pages(srv.pid)
+            print(f"single client: engines={len(pids)} priv={priv / MB:.0f} MB shm_pages={pbytes / MB:.0f} MB ({pfiles}f)")
+        if len(pids) == 1:
+            break
+    assert len(pids) == 1, f"{len(pids)} engines for one client, five times"
+    assert pfiles == 0 and pbytes == 0, f"single engine moved {pbytes / MB:.0f} MB ({pfiles} files) to /dev/shm"
+    assert priv >= 80 * MB, f"single engine kept only {priv / MB:.0f} MB of decompressed pages"
 
-        # Phase 1: one client runs q1 six times. Pages must stay in the single engine's private cache, not move to /dev/shm.
-        want = None
-        for _ in range(6):
-            body = ask(port, q1)
-            if want is None:
-                want = body
-            else:
-                assert body == want, "inconsistent result in single-client phase"
-        pids = child_pids(srv.pid)
-        priv = sum(own_bytes(pid) for pid in pids)
-        pbytes, pfiles = shm_pages(srv.pid)
-        print(f"single client: engines={len(pids)} priv={priv / MB:.0f} MB shm_pages={pbytes / MB:.0f} MB ({pfiles}f)")
-        assert pfiles == 0 and pbytes == 0, f"single engine moved {pbytes / MB:.0f} MB ({pfiles} files) to /dev/shm"
-        assert priv >= 80 * MB, f"single engine kept only {priv / MB:.0f} MB of decompressed pages"
-
+    with server(td) as (srv, port):
         # Phase 2: concurrent clients read the same table across multiple engines (distinct predicates so twins don't coalesce them).
         # Pages must move to /dev/shm so engines share them.
         errors = []
@@ -147,6 +164,3 @@ with tempfile.TemporaryDirectory(prefix="iceblood-shared-pages-") as td:
         priv2 = sum(own_bytes(pid) for pid in pids2)
         print(f"multi client:  engines={len(pids2)} priv={priv2 / MB:.0f} MB shm_pages={pbytes2 / MB:.0f} MB ({pfiles2}f)")
         assert pfiles2 > 0 and pbytes2 >= 40 * MB, f"multiple engines shared only {pbytes2 / MB:.0f} MB ({pfiles2} files) in /dev/shm"
-    finally:
-        srv.terminate()
-        srv.wait()

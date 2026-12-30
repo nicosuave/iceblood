@@ -237,7 +237,7 @@ def clients(d):
                 f"create table {t}2 (a int) with ('write.data.path' = '{at}/y')", f"alter table {t} set ('write.data.path' = '{at}/data')", f"alter table {t} set ('write.metadata.path' = '{at}/../y')",
                 f"call {system}.rewrite_table_path(table => '{t}', source_prefix => '{d.as_posix()}', target_prefix => '/new', staging_location => '{at}/stage')",
                 f"copy (select 1) to '{at}/c.csv'", f"copy {t} to '{at}/data' (format parquet, per_thread_output, overwrite)", f"copy {t} to '{at}/c.json'", f"select * from read_csv('{init.as_posix()}')",
-                f"select * from read_json('{newest(other)}')", f"select * from '{at}/data/*.parquet'", f"select * from glob('{at}/*')", f"create table {t}2 as select * from read_json('{newest(other)}')",
+                f"select * from read_json('{newest(other)}')", f"select * from read_xlsx('{at}/s.xlsx')", f"select * from '{at}/s.xlsx'", f"select * from '{at}/data/*.parquet'", f"select * from glob('{at}/*')", f"create table {t}2 as select * from read_json('{newest(other)}')",
                 f"insert into {t} select a from read_parquet('{at}/data/*.parquet')", f"create table {t}2 with (location = '{at}/y') as select 1 a",
             ]:
                 assert "--allow-paths" in ask(q), q

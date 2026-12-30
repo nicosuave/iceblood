@@ -516,7 +516,7 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 
 | Source | Example |
 |---|---|
-| Files and URLs | `FROM 's3://bucket/logs/*.parquet'`, see [Parquet](parquet.md), [CSV](csv.md), [JSON](json.md), and [XML](xml.md) |
+| Files and URLs | `FROM 's3://bucket/logs/*.parquet'`, see [Parquet](parquet.md), [CSV](csv.md), [JSON](json.md), [XML](xml.md), and [Excel](xlsx.md) |
 | Earlier table states | `FROM orders TIMESTAMP AS OF '2026-12-01'`, see [Time travel](tables.md#time-travel-and-branching) |
 | Table metadata | `FROM orders.files`, see [Metadata tables](tables.md#metadata-tables) |
 | Results of statements | `FROM (DESCRIBE orders)`, `FROM (SUMMARIZE orders)`, `FROM (SHOW TABLES)` |

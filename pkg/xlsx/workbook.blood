@@ -1,0 +1,627 @@
+/// OOXML workbook metadata, relationships, styles, and shared strings parsing.
+namespace xlsx
+
+/// One worksheet declared in `workbook.xml`.
+@derive(Eq, Show)
+pub struct SheetInfo {
+    pub name: str,
+    pub rel_id: str,
+    pub visible: bool,
+}
+
+/// Parsed workbook structure (before reading a specific sheet).
+pub struct Workbook {
+    pub archive: zip.Archive,
+    pub wb_dir: str,
+    pub date_1904: bool,
+    pub sheets: Vec<SheetInfo>,
+    pub rel_targets: Map<str, str>,
+    pub styles_path: Option<str>,
+    pub shared_strings_path: Option<str>,
+    pub xf_kinds: Vec<NumKind>,
+}
+
+/// Threshold above which `sharedStrings.xml` or sheet XML is streamed in chunks via `zip.EntryStream`.
+priv const STREAM_THRESHOLD: u64 = 2_097_152
+priv const STREAM_CHUNK: u64 = 262_144
+
+/// Opens an `.xlsx` archive and parses workbook metadata, relationships, and styles (not shared strings yet).
+pub fn open_workbook(data: [u8], max_bytes: u64, halt: Option<view std.sync.Atomic<bool>>) -> Workbook fails { Error } {
+    check_halt(halt)?
+    let archive: zip.Archive = zip.open(data) catch { e => fail .Zip { error: e } }
+    let wb_path: str = find_workbook_path(archive, data, max_bytes)?
+    let wb_entry: zip.Entry = find_entry(archive, wb_path) ?? {
+        fail .InvalidWorkbook { what: "missing workbook part '$wb_path'" }
+    }
+    let wb_bytes: Vec<u8> = zip.read_entry(data, wb_entry, max_bytes) catch { e => fail .Zip { error: e } }
+    check_halt(halt)?
+    let (date_1904, sheets) = parse_workbook_xml(wb_path, wb_bytes)?
+
+    let (wb_dir, wb_file) = split_dir_file(wb_path)
+    let rels_path: str = if wb_dir.len() > 0 { "$wb_dir/_rels/$wb_file.rels" } else { "_rels/$wb_file.rels" }
+    let rel_targets: Map<str, str> = Map.new()
+    let styles_path: Option<str> = .None
+    let shared_strings_path: Option<str> = .None
+    if find_entry(archive, rels_path) is .Some(re) {
+        let rels_bytes: Vec<u8> = zip.read_entry(data, re, max_bytes) catch { e => fail .Zip { error: e } }
+        parse_workbook_rels(rels_path, wb_dir, rels_bytes, mut rel_targets, mut styles_path, mut shared_strings_path)?
+    }
+    if styles_path is .None {
+        let def: str = zip.resolve_member_path(wb_dir, "styles.xml")
+        if find_entry(archive, def) is .Some(_) { styles_path = .Some(move def) }
+    }
+    if shared_strings_path is .None {
+        let def: str = zip.resolve_member_path(wb_dir, "sharedStrings.xml")
+        if find_entry(archive, def) is .Some(_) { shared_strings_path = .Some(move def) }
+    }
+
+    let xf_kinds: Vec<NumKind> = []
+    if styles_path is .Some(sp) {
+        if find_entry(archive, sp) is .Some(se) {
+            let st_bytes: Vec<u8> = zip.read_entry(data, se, max_bytes) catch { e => fail .Zip { error: e } }
+            check_halt(halt)?
+            xf_kinds = parse_styles_xml(sp, st_bytes)?
+        }
+    }
+
+    Workbook {
+        archive: move archive,
+        wb_dir: move wb_dir,
+        date_1904: date_1904,
+        sheets: move sheets,
+        rel_targets: move rel_targets,
+        styles_path: move styles_path,
+        shared_strings_path: move shared_strings_path,
+        xf_kinds: move xf_kinds,
+    }
+}
+
+/// Resolves the target worksheet entry for `sheet_name` (`.None` selects the first sheet).
+pub fn Workbook.resolve_sheet(wb: Workbook, sheet_name: Option<str>) -> (str, zip.Entry) fails { Error } {
+    if wb.sheets.len() == 0 {
+        fail .InvalidWorkbook { what: "workbook contains no worksheets" }
+    }
+    let chosen: Option<SheetInfo> = match sheet_name {
+        .None => .Some(wb.sheets[0].clone()),
+        .Some(want) => {
+            if want.len() == 0 {
+                .Some(wb.sheets[0].clone())
+            } else {
+                let hit: Option<SheetInfo> = .None
+                for s in wb.sheets {
+                    if s.name == want {
+                        hit = .Some(s.clone())
+                        break
+                    }
+                }
+                if hit is .None {
+                    let visible: Vec<str> = [s.name.clone() for s in wb.sheets if s.visible]
+                    let suggestions: Vec<str> = suggest_sheets(want, visible)
+                    fail .SheetNotFound { name: want.clone(), visible: move visible, suggestions: move suggestions }
+                }
+                hit
+            }
+        }
+    }
+    let .Some(sh) = chosen else { fail .InvalidWorkbook { what: "workbook contains no worksheets" } }
+    let target: str = match wb.rel_targets.lookup(sh.rel_id) {
+        .Some(p) => p,
+        .None => zip.resolve_member_path(wb.wb_dir, "worksheets/sheet1.xml"),
+    }
+    let .Some(entry) = find_entry(wb.archive, target) else {
+        fail .InvalidWorkbook { what: "worksheet part '$target' for sheet '${sh.name}' not found in archive" }
+    }
+    (sh.name.clone(), entry)
+}
+
+/// Loads `sharedStrings.xml` (if present) bounded by `max_bytes` and checking `halt`.
+/// Returns `(strings, approx_bytes)`.
+pub fn Workbook.load_shared_strings(
+    wb: Workbook,
+    data: [u8],
+    max_bytes: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+) -> (Vec<str>, u64) fails { Error } {
+    let .Some(path) = wb.shared_strings_path else { return ([], 0) }
+    let .Some(entry) = find_entry(wb.archive, path) else { return ([], 0) }
+    check_halt(halt)?
+    if entry.uncompressed_size <= STREAM_THRESHOLD {
+        let raw: Vec<u8> = zip.read_entry(data, entry, max_bytes) catch { e => fail .Zip { error: e } }
+        let out: Vec<str> = []
+        let used: u64 = 0
+        parse_shared_strings_chunk(path, raw, mut out, mut used, max_bytes, halt)?
+        return (move out, used)
+    }
+    // Stream large sharedStrings.xml in bounded chunks split at `</si>` boundaries.
+    let stream: zip.EntryStream = zip.open_stream(data, entry, max_bytes) catch { e => fail .Zip { error: e } }
+    let buf: Vec<u8> = []
+    let out: Vec<str> = []
+    let used: u64 = 0
+    let started: bool = false
+    let finished_sst: bool = false
+    let wrap: Vec<u8> = []
+    loop {
+        check_halt(halt)?
+        let before: u64 = buf.len()
+        let more: bool = stream.next(data, STREAM_CHUNK, mut buf) catch { e => fail .Zip { error: e } }
+        if !started {
+            if find_open_tag_end(buf, "sst") is .Some(after_sst) {
+                drop_prefix(mut buf, after_sst)
+                started = true
+            } else if !more {
+                break
+            } else {
+                if buf.len() > max_bytes { fail .TooLarge { what: "sharedStrings.xml header exceeds memory limit" } }
+                continue
+            }
+        }
+        if !finished_sst {
+            if find_close_tag(buf, "sst") is .Some(end_at) {
+                parse_wrapped_si(path, buf[..end_at], mut wrap, mut out, mut used, max_bytes, halt)?
+                buf.clear()
+                finished_sst = true
+            } else if find_last_close_tag_end(buf, "si") is .Some(cut) {
+                parse_wrapped_si(path, buf[..cut], mut wrap, mut out, mut used, max_bytes, halt)?
+                drop_prefix(mut buf, cut)
+            } else if buf.len() + used > max_bytes {
+                fail .TooLarge { what: "sharedStrings.xml exceeds memory limit" }
+            }
+        } else {
+            buf.clear()
+        }
+        if !more && buf.len() == before { break }
+        if !more { break }
+    }
+    (move out, used)
+}
+
+/// Looks up the [[NumKind]] of a cell's style index `s`.
+pub fn Workbook.style_kind(wb: Workbook, style_idx: u64) -> NumKind {
+    if style_idx < wb.xf_kinds.len() { wb.xf_kinds[style_idx] } else { .Number }
+}
+
+// ---- XML part parsers ----
+
+priv fn find_workbook_path(archive: zip.Archive, data: [u8], max_bytes: u64) -> str fails { Error } {
+    if find_entry(archive, "_rels/.rels") is .Some(e) {
+        let rels_bytes: Vec<u8> = zip.read_entry(data, e, max_bytes) catch { err => fail .Zip { error: err } }
+        let r: xmlread.Reader = xmlread.Reader.new(rels_bytes) catch { err =>
+            fail .Xml { part: "_rels/.rels", what: "line ${err.line}: ${err.what}" }
+        }
+        let in_rel: bool = false
+        let rel_type: str = ""
+        let rel_target: str = ""
+        loop {
+            match r.next() catch { err => fail .Xml { part: "_rels/.rels", what: "line ${err.line}: ${err.what}" } } {
+                .Start { name, .. } => {
+                    if std.bytes.eq(name, "Relationship") {
+                        in_rel = true
+                        rel_type = ""
+                        rel_target = ""
+                    }
+                }
+                .Attr { name, value, .. } => {
+                    if in_rel {
+                        if std.bytes.eq(name, "Type") { rel_type = std.text.from_utf8_lossy(value) }
+                        else if std.bytes.eq(name, "Target") { rel_target = std.text.from_utf8_lossy(value) }
+                    }
+                }
+                .End { name, .. } => {
+                    if in_rel && std.bytes.eq(name, "Relationship") {
+                        in_rel = false
+                        if rel_type.ends_with("/officeDocument") && rel_target.len() > 0 {
+                            return zip.resolve_member_path("", rel_target)
+                        }
+                    }
+                }
+                .Text(_) => {}
+                .Finish => break,
+            }
+        }
+    }
+    "xl/workbook.xml"
+}
+
+priv fn parse_workbook_xml(part: str, bytes: [u8]) -> (bool, Vec<SheetInfo>) fails { Error } {
+    let r: xmlread.Reader = xmlread.Reader.new(bytes) catch { err =>
+        fail .Xml { part: part.clone(), what: "line ${err.line}: ${err.what}" }
+    }
+    let date_1904: bool = false
+    let sheets: Vec<SheetInfo> = []
+    let in_wb_pr: bool = false
+    let in_sheet: bool = false
+    let s_name: str = ""
+    let s_rid: str = ""
+    let s_visible: bool = true
+    loop {
+        match r.next() catch { err => fail .Xml { part: part.clone(), what: "line ${err.line}: ${err.what}" } } {
+            .Start { name, .. } => {
+                if std.bytes.eq(name, "workbookPr") {
+                    in_wb_pr = true
+                } else if std.bytes.eq(name, "sheet") {
+                    in_sheet = true
+                    s_name = ""
+                    s_rid = ""
+                    s_visible = true
+                }
+            }
+            .Attr { name, value, .. } => {
+                if in_wb_pr && std.bytes.eq(name, "date1904") {
+                    let v: str = std.text.from_utf8_lossy(value)
+                    if v == "1" || std.text.eq_ignore_ascii_case(v, "true") { date_1904 = true }
+                } else if in_sheet {
+                    if std.bytes.eq(name, "name") {
+                        s_name = std.text.from_utf8_lossy(value)
+                    } else if std.bytes.eq(name, "id") {
+                        s_rid = std.text.from_utf8_lossy(value)
+                    } else if std.bytes.eq(name, "state") {
+                        let st: str = std.text.from_utf8_lossy(value)
+                        if st == "hidden" || st == "veryHidden" { s_visible = false }
+                    }
+                }
+            }
+            .End { name, .. } => {
+                if in_wb_pr && std.bytes.eq(name, "workbookPr") {
+                    in_wb_pr = false
+                } else if in_sheet && std.bytes.eq(name, "sheet") {
+                    in_sheet = false
+                    sheets.push(SheetInfo { name: move s_name, rel_id: move s_rid, visible: s_visible })
+                    s_name = ""
+                    s_rid = ""
+                    s_visible = true
+                }
+            }
+            .Text(_) => {}
+            .Finish => break,
+        }
+    }
+    (date_1904, move sheets)
+}
+
+priv fn parse_workbook_rels(
+    part: str,
+    wb_dir: str,
+    bytes: [u8],
+    mut targets: Map<str, str>,
+    mut styles_path: Option<str>,
+    mut shared_strings_path: Option<str>,
+) fails { Error } {
+    let r: xmlread.Reader = xmlread.Reader.new(bytes) catch { err =>
+        fail .Xml { part: part.clone(), what: "line ${err.line}: ${err.what}" }
+    }
+    let in_rel: bool = false
+    let id: str = ""
+    let rel_type: str = ""
+    let target: str = ""
+    loop {
+        match r.next() catch { err => fail .Xml { part: part.clone(), what: "line ${err.line}: ${err.what}" } } {
+            .Start { name, .. } => {
+                if std.bytes.eq(name, "Relationship") {
+                    in_rel = true
+                    id = ""
+                    rel_type = ""
+                    target = ""
+                }
+            }
+            .Attr { name, value, .. } => {
+                if in_rel {
+                    if std.bytes.eq(name, "Id") { id = std.text.from_utf8_lossy(value) }
+                    else if std.bytes.eq(name, "Type") { rel_type = std.text.from_utf8_lossy(value) }
+                    else if std.bytes.eq(name, "Target") { target = std.text.from_utf8_lossy(value) }
+                }
+            }
+            .End { name, .. } => {
+                if in_rel && std.bytes.eq(name, "Relationship") {
+                    in_rel = false
+                    if target.len() > 0 {
+                        let resolved: str = zip.resolve_member_path(wb_dir, target)
+                        if id.len() > 0 { targets.insert(id.clone(), resolved.clone()) }
+                        if rel_type.ends_with("/styles") { styles_path = .Some(resolved.clone()) }
+                        else if rel_type.ends_with("/sharedStrings") { shared_strings_path = .Some(move resolved) }
+                    }
+                }
+            }
+            .Text(_) => {}
+            .Finish => break,
+        }
+    }
+}
+
+priv fn parse_styles_xml(part: str, bytes: [u8]) -> Vec<NumKind> fails { Error } {
+    let r: xmlread.Reader = xmlread.Reader.new(bytes) catch { err =>
+        fail .Xml { part: part.clone(), what: "line ${err.line}: ${err.what}" }
+    }
+    let custom: Map<u64, NumKind> = Map.new()
+    let xfs: Vec<u64> = []
+    let in_num_fmt: bool = false
+    let fmt_id: Option<u64> = .None
+    let fmt_code: str = ""
+    let in_cell_xfs: bool = false
+    let in_xf: bool = false
+    let xf_fmt_id: u64 = 0
+    loop {
+        match r.next() catch { err => fail .Xml { part: part.clone(), what: "line ${err.line}: ${err.what}" } } {
+            .Start { name, .. } => {
+                if std.bytes.eq(name, "numFmt") {
+                    in_num_fmt = true
+                    fmt_id = .None
+                    fmt_code = ""
+                } else if std.bytes.eq(name, "cellXfs") {
+                    in_cell_xfs = true
+                } else if in_cell_xfs && std.bytes.eq(name, "xf") {
+                    in_xf = true
+                    xf_fmt_id = 0
+                }
+            }
+            .Attr { name, value, .. } => {
+                if in_num_fmt {
+                    if std.bytes.eq(name, "numFmtId") {
+                        fmt_id = (try std.text.parse_u64(std.text.from_utf8_lossy(value))).ok()
+                    } else if std.bytes.eq(name, "formatCode") {
+                        fmt_code = std.text.from_utf8_lossy(value)
+                    }
+                } else if in_xf && std.bytes.eq(name, "numFmtId") {
+                    xf_fmt_id = (try std.text.parse_u64(std.text.from_utf8_lossy(value))).ok() ?? 0
+                }
+            }
+            .End { name, .. } => {
+                if in_num_fmt && std.bytes.eq(name, "numFmt") {
+                    in_num_fmt = false
+                    if fmt_id is .Some(fid) {
+                        custom.insert(fid, classify_format_code(fmt_code))
+                    }
+                } else if in_xf && std.bytes.eq(name, "xf") {
+                    in_xf = false
+                    xfs.push(xf_fmt_id)
+                } else if in_cell_xfs && std.bytes.eq(name, "cellXfs") {
+                    in_cell_xfs = false
+                }
+            }
+            .Text(_) => {}
+            .Finish => break,
+        }
+    }
+    let out: Vec<NumKind> = Vec.with_capacity<NumKind>(xfs.len())
+    for fid in xfs {
+        let kind: NumKind = match custom.lookup(fid) {
+            .Some(k) => k,
+            .None => if fid <= 0xffffffff { classify_builtin(fid.to_u32()) } else { .Number },
+        }
+        out.push(kind)
+    }
+    out
+}
+
+priv fn parse_wrapped_si(
+    part: str,
+    slice: [u8],
+    mut wrap: Vec<u8>,
+    mut out: Vec<str>,
+    mut used: u64,
+    max_bytes: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+) fails { Error } {
+    wrap.clear()
+    wrap.push_bytes("<sst>")
+    wrap.push_bytes(slice)
+    wrap.push_bytes("</sst>")
+    parse_shared_strings_chunk(part, wrap, mut out, mut used, max_bytes, halt)?
+}
+
+priv fn parse_shared_strings_chunk(
+    part: str,
+    bytes: [u8],
+    mut out: Vec<str>,
+    mut used: u64,
+    max_bytes: u64,
+    halt: Option<view std.sync.Atomic<bool>>,
+) fails { Error } {
+    let r: xmlread.Reader = xmlread.Reader.new(bytes) catch { err =>
+        fail .Xml { part: part.clone(), what: "line ${err.line}: ${err.what}" }
+    }
+    let in_si: bool = false
+    let in_t: bool = false
+    let ph_depth: u64 = 0
+    let cur: Vec<u8> = []
+    let count: u64 = 0
+    loop {
+        match r.next() catch { err => fail .Xml { part: part.clone(), what: "line ${err.line}: ${err.what}" } } {
+            .Start { name, .. } => {
+                if std.bytes.eq(name, "si") {
+                    in_si = true
+                    cur.clear()
+                } else if in_si && std.bytes.eq(name, "rPh") {
+                    ph_depth += 1
+                } else if in_si && ph_depth == 0 && std.bytes.eq(name, "t") {
+                    in_t = true
+                }
+            }
+            .Attr { .. } => {}
+            .Text(t) => {
+                if in_t && ph_depth == 0 {
+                    cur.push_bytes(t)
+                }
+            }
+            .End { name, .. } => {
+                if in_t && std.bytes.eq(name, "t") {
+                    in_t = false
+                } else if ph_depth > 0 && std.bytes.eq(name, "rPh") {
+                    ph_depth -= 1
+                } else if in_si && std.bytes.eq(name, "si") {
+                    in_si = false
+                    let s: str = unescape_ooxml(std.text.from_utf8_lossy(cur))
+                    used = std.u64.saturating_add(used, s.len() + 32)
+                    if used > max_bytes {
+                        fail .TooLarge { what: "sharedStrings.xml exceeds memory limit of ${max_bytes / 1_000_000} MB" }
+                    }
+                    out.push(move s)
+                    count += 1
+                    if (count & 4095) == 0 { check_halt(halt)? }
+                }
+            }
+            .Finish => break,
+        }
+    }
+}
+
+// ---- Shared helpers ----
+
+priv fn is_halted(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+priv fn check_halt(halt: Option<view std.sync.Atomic<bool>>) fails { Error } {
+    if halt is .Some(flag) {
+        if is_halted(flag) { fail .Cancelled }
+    }
+}
+
+priv fn find_entry(a: zip.Archive, path: str) -> Option<zip.Entry> {
+    if a.find(path) is .Some(e) { return .Some(e) }
+    a.find_ignore_case(path)
+}
+
+priv fn split_dir_file(path: str) -> (str, str) {
+    let clean: str = zip.normalize_member_path(path)
+    match (try clean.rfind("/")).ok() {
+        .Some(at) => {
+            let dir: str = clean[..at].clone()
+            let file: str = clean[at + 1..].clone()
+            (move dir, move file)
+        }
+        .None => ("", move clean),
+    }
+}
+
+priv fn drop_prefix(mut buf: Vec<u8>, n: u64) {
+    if n >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rest: Vec<u8> = buf[n..buf.len()].to_vec()
+    buf = move rest
+}
+
+/// Finds the byte offset immediately after `<tag ...>` or `<prefix:tag ...>` (skipping comments/CDATA/self-closing).
+priv fn find_open_tag_end(b: [u8], local: str) -> Option<u64> {
+    let needle: [u8] = std.bytes.of_str(local)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '<' { i += 1; continue }
+        if i + 4 <= b.len() && b[i + 1] == '!' && b[i + 2] == '-' && b[i + 3] == '-' {
+            i = skip_until(b, i + 4, "-->")
+            continue
+        }
+        if i + 1 < b.len() && (b[i + 1] == '/' || b[i + 1] == '?' || b[i + 1] == '!') {
+            i += 1
+            continue
+        }
+        let name_start: u64 = i + 1
+        let j: u64 = name_start
+        let colon: u64 = name_start
+        while j < b.len() && !is_tag_delim(b[j]) {
+            if b[j] == ':' { colon = j + 1 }
+            j += 1
+        }
+        if j - colon == needle.len() && std.bytes.eq(b[colon..j], needle) {
+            // Advance to closing `>` (skipping quoted attribute values).
+            let q: u8 = 0
+            let k: u64 = j
+            while k < b.len() {
+                let c: u8 = b[k]
+                if q != 0 {
+                    if c == q { q = 0 }
+                } else if c == '"' || c == '\'' {
+                    q = c
+                } else if c == '>' {
+                    if k > j && b[k - 1] == '/' {
+                        // Self-closing empty tag (e.g. `<sheetData/>`).
+                        return .None
+                    }
+                    return .Some(k + 1)
+                }
+                k += 1
+            }
+            return .None
+        }
+        i = j
+    }
+    .None
+}
+
+/// Finds the start offset of `</tag>` or `</prefix:tag>` outside CDATA/comments.
+priv fn find_close_tag(b: [u8], local: str) -> Option<u64> {
+    let needle: [u8] = std.bytes.of_str(local)
+    let i: u64 = 0
+    while i + 3 + needle.len() <= b.len() {
+        if b[i] != '<' { i += 1; continue }
+        if i + 4 <= b.len() && b[i + 1] == '!' && b[i + 2] == '-' && b[i + 3] == '-' {
+            i = skip_until(b, i + 4, "-->")
+            continue
+        }
+        if i + 9 <= b.len() && std.bytes.eq(b[i..i + 9], "<![CDATA[") {
+            i = skip_until(b, i + 9, "]]>")
+            continue
+        }
+        if b[i + 1] == '/' {
+            let j: u64 = i + 2
+            let colon: u64 = j
+            while j < b.len() && b[j] != '>' && !is_space(b[j]) {
+                if b[j] == ':' { colon = j + 1 }
+                j += 1
+            }
+            if j - colon == needle.len() && std.bytes.eq(b[colon..j], needle) {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Finds the byte offset immediately after the LAST `</tag>` or `</prefix:tag>` in `b` (or `.None` if CDATA/comment is open).
+priv fn find_last_close_tag_end(b: [u8], local: str) -> Option<u64> {
+    let needle: [u8] = std.bytes.of_str(local)
+    let last_end: Option<u64> = .None
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '<' { i += 1; continue }
+        if i + 4 <= b.len() && b[i + 1] == '!' && b[i + 2] == '-' && b[i + 3] == '-' {
+            i = skip_until(b, i + 4, "-->")
+            continue
+        }
+        if i + 9 <= b.len() && std.bytes.eq(b[i..i + 9], "<![CDATA[") {
+            i = skip_until(b, i + 9, "]]>")
+            continue
+        }
+        if i + 2 < b.len() && b[i + 1] == '/' {
+            let j: u64 = i + 2
+            let colon: u64 = j
+            while j < b.len() && b[j] != '>' && !is_space(b[j]) {
+                if b[j] == ':' { colon = j + 1 }
+                j += 1
+            }
+            let k: u64 = j
+            while k < b.len() && is_space(b[k]) { k += 1 }
+            if k < b.len() && b[k] == '>' && j - colon == needle.len() && std.bytes.eq(b[colon..j], needle) {
+                last_end = .Some(k + 1)
+                i = k + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    last_end
+}
+
+priv fn skip_until(b: [u8], from: u64, marker: str) -> u64 {
+    let m: [u8] = std.bytes.of_str(marker)
+    let i: u64 = from
+    while i + m.len() <= b.len() {
+        if std.bytes.eq(b[i..i + m.len()], m) { return i + m.len() }
+        i += 1
+    }
+    b.len()
+}
+
+priv fn is_tag_delim(c: u8) -> bool {
+    c == '>' || c == '/' || is_space(c)
+}

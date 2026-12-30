@@ -1,0 +1,424 @@
+/// Excel `.xlsx` workbooks that a query names itself: `FROM 'statement.xlsx'`, or `read_xlsx` with options.
+///
+/// Options and semantics follow DuckDB 2.0.1's `excel` extension (`read_xlsx`), plus iceblood's multi-file
+/// options (`filename`, `hive_partitioning`, `hive_types`, `union_by_name`, `allow_empty`, `columns`).
+/// Each workbook is unpacked on demand into canonical NDJSON rows via `scan.Packing.Xlsx`.
+namespace engine
+
+/// Whether a table path names an Excel `.xlsx` workbook.
+priv fn is_xlsx_file(path: str) -> bool {
+    low_name(path).ends_with(".xlsx")
+}
+
+priv fn is_xlsx_reader(name: str) -> bool {
+    name == "read_xlsx"
+}
+
+/// What `read_xlsx` can be told.
+priv struct XlsxOptions {
+    priv files: FileOptions = FileOptions {},
+    priv columns: Vec<(str, str)> = [],
+    priv sheet: str = "",
+    priv range: str = "",
+    priv header: scan.XlsxHeader = .Auto,
+    priv all_varchar: bool = false,
+    priv ignore_errors: bool = false,
+    priv stop_at_empty: Option<bool> = .None,
+    priv empty_as_varchar: bool = false,
+    priv normalize_names: bool = false,
+}
+
+priv const XLSX_OPTIONS: str = "sheet, range, header, all_varchar, ignore_errors, stop_at_empty, empty_as_varchar, normalize_names, columns, filename, hive_partitioning, hive_types, hive_types_autocast, union_by_name and allow_empty"
+
+priv fn open_xlsx_call(
+    mut b: Binder,
+    name: str,
+    args: Vec<sql.Expr>,
+    named: Vec<(str, sql.Expr)>,
+    at: u64,
+    path: Vec<str>,
+    pool: objstore.Pool,
+    mut out: Vec<TableInfo>,
+    ld: Lockdown,
+    kept: sql.Kept = sql.Kept {},
+    mem_limit: u64 = std.u64.MAX,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
+    let o = XlsxOptions {}
+    for i in 0..named.len() {
+        let (key, e) = named[i].clone()
+        for k in 0..i { if named[k].0 == key { fail at_error(at, "$name has the option $key twice") } }
+        o.set(mut b, key, e, name, at, kept)?
+    }
+    if o.range.len() > 0 {
+        let _ = xlsx.parse_range(o.range) catch { e => fail at_error(at, e.message()) }
+    }
+    let patterns: Vec<str> = allowed_patterns(ld, paths_of(mut b, args[0], name, at)?)?
+    open_xlsx(path, patterns, o, pool, mut out, ld, true, mem_limit)?
+}
+
+priv fn XlsxOptions.set(
+    mut o: XlsxOptions,
+    mut b: Binder,
+    key: str,
+    e: sql.Expr,
+    name: str,
+    at: u64,
+    kept: sql.Kept = sql.Kept {},
+) fails { exec.Error } {
+    if key is "filename" | "hive_partitioning" | "hive_types" | "hive_types_autocast" | "union_by_name" | "allow_empty" {
+        return set_file_option(mut o.files, mut b, key, e, name, at)?
+    }
+    if key == "columns" {
+        o.columns = option_columns(mut b, e, "columns", name, at, false, kept)?
+        return
+    }
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op == .Null { fail at_error(at, "$key of $name can't be NULL") }
+    match key {
+        "sheet" => { o.sheet = option_text(x, key, name, at)? }
+        "range" => { o.range = option_text(x, key, name, at)? }
+        "header" | "all_varchar" | "ignore_errors" | "stop_at_empty" | "empty_as_varchar" | "normalize_names" => {
+            let v: exec.Ex = cast(x, .Bool)?
+            if v.op != .Const { fail at_error(at, "$key of $name has to be true or false") }
+            let on: bool = v.v != 0
+            match key {
+                "header" => { o.header = if on { .Yes } else { .No } }
+                "all_varchar" => { o.all_varchar = on }
+                "ignore_errors" => { o.ignore_errors = on }
+                "stop_at_empty" => { o.stop_at_empty = .Some(on) }
+                "empty_as_varchar" => { o.empty_as_varchar = on }
+                _ => { o.normalize_names = on }
+            }
+        }
+        _ => fail at_error(at, "$name has no option $key. It has $XLSX_OPTIONS"),
+    }
+}
+
+priv fn xlsx_pkg_options(o: XlsxOptions) -> xlsx.Options {
+    xlsx.Options {
+        sheet: if o.sheet.len() > 0 { .Some(o.sheet.clone()) } else { .None },
+        range: if o.range.len() > 0 { .Some(o.range.clone()) } else { .None },
+        header: match o.header { .Auto => .None, .Yes => .Some(true), .No => .Some(false) },
+        all_varchar: o.all_varchar,
+        ignore_errors: o.ignore_errors,
+        stop_at_empty: o.stop_at_empty,
+        empty_as_varchar: o.empty_as_varchar,
+        normalize_names: o.normalize_names,
+    }
+}
+
+priv fn open_xlsx(
+    path: Vec<str>,
+    patterns: Vec<str>,
+    o: XlsxOptions,
+    pool: objstore.Pool,
+    mut out: Vec<TableInfo>,
+    ld: Lockdown,
+    defer_sniff: bool = false,
+    mem_limit: u64 = std.u64.MAX,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let (files, lazy) = find_files_maybe_lazy(patterns, ".xlsx", o.files.allow_empty, pool, ld, defer_sniff && o.columns.len() > 0)?
+    open_xlsx_files(path, std.text.join(patterns, ", "), files, o, pool, mut out, .None, defer_sniff, mem_limit, move lazy)?
+}
+
+priv fn open_xlsx_files(
+    path: Vec<str>,
+    place: str,
+    files: Vec<scan.PlainFile>,
+    o: XlsxOptions,
+    pool: objstore.Pool,
+    mut out: Vec<TableInfo>,
+    move precomputed_more: Option<Vec<Constant>> = .None,
+    defer_sniff: bool = false,
+    mem_limit: u64 = std.u64.MAX,
+    move lazy: Vec<bool> = [],
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if defer_sniff && o.columns.len() > 0 && files.len() > 0 {
+        let more: Vec<Constant> = if move precomputed_more is .Some(m) {
+            move m
+        } else {
+            file_constants(files, |n: str| -> bool { o.columns.any(|c: (str, str)| -> bool { std.text.eq_ignore_ascii_case(c.0, n) }) }, o.files)?
+        }
+        let stub_more: Vec<Constant> = [Constant { name: c.name.clone(), typ: c.typ, hidden: c.hidden, values: [], label: c.label.clone() } for c in more]
+        let pending = XlsxPending {
+            outer_path: path.clone(),
+            place: place.clone(),
+            files: files.clone(),
+            lazy: move lazy,
+            o: o.clone(),
+            more: move more,
+        }
+        let (inner, outer) = build_file_stub(path, place, o.columns, stub_more, .AdminOnly { what: "reading Excel files" }, .Xlsx(move pending))?
+        out.push(move inner)
+        out.push(move outer)
+        return
+    }
+
+    if files.len() == 0 {
+        if o.columns.len() == 0 {
+            fail wrong("No files found that match the pattern $place")
+        }
+        return emit_xlsx_table(path, place, files, [], o.columns, o, move precomputed_more, mut out)?
+    }
+
+    // Sniff every surviving file in parallel (bounded by mem_limit and cancellation).
+    let sniffed: Vec<xlsx.Sniffed> = sniff_xlsx_files(files, o, pool, mem_limit)?
+
+    // Resolve unified output schema and per-file (column_names, column_types).
+    let (out_cols, per_file_packs) = resolve_xlsx_schemas(files, sniffed, o)?
+    emit_xlsx_table(path, place, files, move per_file_packs, out_cols, o, move precomputed_more, mut out)?
+}
+
+/// A header with `normalize_names`: as for CSV, but only words that can't be a column's name get an underscore, as in DuckDB.
+priv fn normal_header(name: str) -> str {
+    normal_name_without(name, |w: str| -> bool { RESERVED_WORDS.split(" ").contains(w) || TYPE_FUNCTION_WORDS.split(" ").contains(w) })
+}
+
+priv fn sniff_xlsx_files(
+    files: Vec<scan.PlainFile>,
+    o: XlsxOptions,
+    pool: objstore.Pool,
+    mem_limit: u64,
+) -> Vec<xlsx.Sniffed> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let n: u64 = files.len()
+    let workers: u64 = std.num.min(pool.workers(), n)
+    let opts: xlsx.Options = xlsx_pkg_options(o)
+    let limit: u64 = std.num.min(mem_limit, pool.memory_limit())
+    let parts: Vec<Result<Vec<xlsx.Sniffed>, exec.Error>> = std.tasks.run_workers<Result<Vec<xlsx.Sniffed>, exec.Error>>(
+        workers,
+        |k: u64| -> Result<Vec<xlsx.Sniffed>, exec.Error> {
+            try sniff_xlsx_share(files, n, k, workers, opts.clone(), limit, pool)
+        },
+    )
+    let out: Vec<xlsx.Sniffed> = Vec.with_capacity<xlsx.Sniffed>(n)
+    for part in move parts {
+        match move part {
+            .Ok(xs) => { for x in move xs { out.push(move x) } }
+            .Err(e) => fail e,
+        }
+    }
+    out
+}
+
+priv fn sniff_xlsx_share(
+    files: Vec<scan.PlainFile>,
+    n: u64,
+    k: u64,
+    workers: u64,
+    opts: xlsx.Options,
+    limit: u64,
+    pool: objstore.Pool,
+) -> Vec<xlsx.Sniffed> needs { std.sys.Fs, objstore.Host } fails { exec.Error } requires workers > 0 {
+    let out: Vec<xlsx.Sniffed> = []
+    for i in n * k / workers..n * (k + 1) / workers {
+        let f: view scan.PlainFile = files[i]
+        if f.size > limit {
+            fail wrong("${objstore.shown_url(f.url)} exceeds memory limit of ${limit / 1_000_000} MB")
+        }
+        let b: Vec<u8> = scan.read_head(k, f, std.u64.MAX, pool) catch { e => fail file_error(e) }
+        let cap: u64 = std.num.min(268_435_456 + std.u64.saturating_mul(b.len(), 200), limit)
+        let s: xlsx.Sniffed = xlsx.sniff(b, opts, cap, .Some(pool.halted()), normal_header) catch { e =>
+            match e {
+                .Cancelled => fail file_error(.Cancelled),
+                other => fail file_error(.Packed { url: objstore.shown_url(f.url), what: other.message() }),
+            }
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn widen_xlsx_type(a: xlsx.ColType, b: xlsx.ColType) -> xlsx.ColType {
+    if a == b { return a }
+    match (a, b) {
+        (.Varchar, _) | (_, .Varchar) => .Varchar,
+        (.Date, .Timestamp) | (.Timestamp, .Date) => .Timestamp,
+        (.Boolean, .Double) | (.Double, .Boolean) => .Double,
+        _ => .Varchar,
+    }
+}
+
+priv fn resolve_xlsx_schemas(
+    files: Vec<scan.PlainFile>,
+    sniffed: Vec<xlsx.Sniffed>,
+    o: XlsxOptions,
+) -> (Vec<(str, str)>, Vec<scan.XlsxPack>) fails { exec.Error } {
+    let out_cols: Vec<(str, str)> = []
+    if o.columns.len() > 0 {
+        out_cols = o.columns.clone()
+    } else if o.files.by_name {
+        let types: Vec<xlsx.ColType> = []
+        let names: Vec<str> = []
+        for s in sniffed {
+            for c in s.columns {
+                let found: Option<u64> = .None
+                for j in 0..names.len() {
+                    if std.text.eq_ignore_ascii_case(names[j], c.name) {
+                        found = .Some(j)
+                        break
+                    }
+                }
+                if found is .Some(j) {
+                    types[j] = widen_xlsx_type(types[j], c.typ)
+                } else {
+                    names.push(c.name.clone())
+                    types.push(c.typ)
+                }
+            }
+        }
+        for i in 0..names.len() {
+            out_cols.push((names[i].clone(), types[i].sql_name()))
+        }
+    } else {
+        let first: view xlsx.Sniffed = sniffed[0]
+        let types: Vec<xlsx.ColType> = [c.typ for c in first.columns]
+        let names: Vec<str> = [c.name.clone() for c in first.columns]
+        for fi in 1..sniffed.len() {
+            let s: view xlsx.Sniffed = sniffed[fi]
+            if s.columns.len() != names.len() {
+                fail wrong("file ${objstore.shown_url(files[fi].url)} has ${s.columns.len()} columns, expected ${names.len()} (use union_by_name = true to combine sheets with different columns)")
+            }
+            for k in 0..names.len() {
+                types[k] = widen_xlsx_type(types[k], s.columns[k].typ)
+            }
+        }
+        for i in 0..names.len() {
+            out_cols.push((names[i].clone(), types[i].sql_name()))
+        }
+    }
+
+    let packs: Vec<scan.XlsxPack> = Vec.with_capacity<scan.XlsxPack>(files.len())
+    for fi in 0..files.len() {
+        let s: view xlsx.Sniffed = sniffed[fi]
+        let col_names: Vec<str> = Vec.with_capacity<str>(s.columns.len())
+        let col_types: Vec<str> = Vec.with_capacity<str>(s.columns.len())
+        if o.columns.len() > 0 {
+            let matched_any: bool = s.columns.any(|sc: xlsx.SheetColumn| -> bool {
+                out_cols.any(|oc: (str, str)| -> bool { std.text.eq_ignore_ascii_case(oc.0, sc.name) })
+            })
+            if matched_any {
+                for sc in s.columns {
+                    let hit: Option<u64> = .None
+                    for j in 0..out_cols.len() {
+                        if std.text.eq_ignore_ascii_case(out_cols[j].0, sc.name) {
+                            hit = .Some(j)
+                            break
+                        }
+                    }
+                    if hit is .Some(j) {
+                        col_names.push(out_cols[j].0.clone())
+                        col_types.push(out_cols[j].1.clone())
+                    } else {
+                        col_names.push(sc.name.clone())
+                        col_types.push(sc.typ.sql_name())
+                    }
+                }
+            } else if s.columns.len() == out_cols.len() {
+                for j in 0..out_cols.len() {
+                    col_names.push(out_cols[j].0.clone())
+                    col_types.push(out_cols[j].1.clone())
+                }
+            } else {
+                for sc in s.columns {
+                    col_names.push(sc.name.clone())
+                    col_types.push(sc.typ.sql_name())
+                }
+            }
+        } else if o.files.by_name {
+            for sc in s.columns {
+                let hit: Option<u64> = .None
+                for j in 0..out_cols.len() {
+                    if std.text.eq_ignore_ascii_case(out_cols[j].0, sc.name) {
+                        hit = .Some(j)
+                        break
+                    }
+                }
+                if hit is .Some(j) {
+                    col_names.push(out_cols[j].0.clone())
+                    col_types.push(out_cols[j].1.clone())
+                } else {
+                    col_names.push(sc.name.clone())
+                    col_types.push(sc.typ.sql_name())
+                }
+            }
+        } else {
+            for j in 0..out_cols.len() {
+                col_names.push(out_cols[j].0.clone())
+                col_types.push(out_cols[j].1.clone())
+            }
+        }
+        packs.push(scan.XlsxPack {
+            sheet: o.sheet.clone(),
+            range: o.range.clone(),
+            header: o.header,
+            all_varchar: o.all_varchar,
+            empty_as_varchar: o.empty_as_varchar,
+            stop_at_empty: o.stop_at_empty,
+            ignore_errors: o.ignore_errors,
+            column_names: move col_names,
+            column_types: move col_types,
+        })
+    }
+    (move out_cols, move packs)
+}
+
+priv fn emit_xlsx_table(
+    path: Vec<str>,
+    place: str,
+    files: Vec<scan.PlainFile>,
+    move packs: Vec<scan.XlsxPack>,
+    out_cols: Vec<(str, str)>,
+    o: XlsxOptions,
+    move precomputed_more: Option<Vec<Constant>>,
+    mut out: Vec<TableInfo>,
+) fails { exec.Error } {
+    let how: i64 = exec.FROM_FILE + (if !o.ignore_errors { exec.FILE_STRICT } else { 0 })
+    if out_cols.any(|c: (str, str)| -> bool { let t: str = std.text.lower(c.1); t.contains("decimal") || t.contains("numeric") }) {
+        how += exec.FILE_RAW
+    }
+    let more: Vec<Constant> = if move precomputed_more is .Some(m) {
+        move m
+    } else {
+        file_constants(files, |n: str| -> bool { out_cols.any(|c: (str, str)| -> bool { std.text.eq_ignore_ascii_case(c.0, n) }) }, o.files)?
+    }
+
+    let fields: Vec<tabular.Field> = []
+    let items: Vec<sql.SelectItem> = []
+    for i in 0..out_cols.len() {
+        let (col_name, col_typ) = out_cols[i].clone()
+        let as_is: scan.JsonAs = scanned_as(col_typ, "")
+        let e: sql.Expr = json_field(mut fields, i, .Some(col_name.clone()), false, as_is)
+        if !(as_is != .Raw && as_is.takes_all()) {
+            let left: sql.Expr = if as_is == .Raw { e.clone() } else { json_field(mut fields, i, .Some(col_name.clone()), false, .Raw) }
+            let to: sql.TypeName = type_of_text(col_typ)?
+            left = .Call { call: sql.Call { name: "iceblood_json_file", args: [move left, .Number { text: "$how" }, .Text { value: "" }, .Cast { arg: .Null, to: move to }], at: 0 } }
+            e = if as_is == .Raw { move left } else { .Call { call: sql.Call { name: "coalesce", args: [move e, move left], at: 0 } } }
+        }
+        items.push(sql.SelectItem { expr: move e, alias: move col_name, text: "" })
+    }
+    constant_items(more, mut fields, mut items)
+
+    let entries: Vec<tabular.Entry> = []
+    for i in 0..files.len() {
+        let mine = scan.JsonForm {
+            layout: .Lines,
+            packing: .Xlsx,
+            lax: o.ignore_errors,
+            any_case: false,
+            records: true,
+            geo: false,
+            known: [],
+            width: 120,
+            xlsx: packs[i].clone(),
+        }
+        entries.push(files[i].entry_as(mine.name(), [c.values[i].clone() for c in more]))
+    }
+
+    let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..more.len()]
+    let at: Vec<str> = path.clone()
+    at.push("\0rows")
+    let q: sql.Query = sql.select_from(move items, [.Table { path: at.clone(), alias: "t", columns: [], at: 0 }], [])
+    out.push(TableInfo { path: move at, table: scan.plain_table(place, fields, [], ids, false), files: move entries, origin: .AdminOnly { what: "reading Excel files" } })
+    out.push(TableInfo { path: path.clone(), table: scan.plain_table(place, [], [], [], false), instead: [move q], hidden: [c.name.clone() for c in more if c.hidden], origin: .AdminOnly { what: "reading Excel files" } })
+}
