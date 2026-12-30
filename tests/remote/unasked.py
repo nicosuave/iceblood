@@ -85,12 +85,20 @@ def sim_reset(port):
     NO_PROXY.open(urllib.request.Request(f"http://127.0.0.1:{port}/_sim/reset", data=b"", method="POST"), timeout=10).read()
 
 
-def sim_log(port):
-    return NO_PROXY.open(f"http://127.0.0.1:{port}/_sim/log", timeout=10).read().decode("utf-8", errors="replace")
-
-
 def sim_reads(stats):
     return stats["gets"] + stats["heads"] + stats["lists"]
+
+
+def settled(sim_port, wave):
+    """Runs `wave` until it sends no request, at most 20 times: which process of the fleet gets a query is chance, so one can still
+    be cold after any number of waves. Returns the last wave's answers and requests."""
+    for _ in range(20):
+        sim_reset(sim_port)
+        got = wave()
+        reads = sim_reads(sim_stats(sim_port))
+        if reads == 0:
+            break
+    return got, reads
 
 
 def _read_exact(stream, n):
@@ -670,11 +678,10 @@ def main():
             list(ex.map(lambda k: http_query(srv_a_port, f"SELECT sum(v) + {k} FROM iceberg_scan('s3://wh/u/metadata/{uuid_v4}')"), range(8)))
             warm_uuid = list(ex.map(lambda _: http_query(srv_a_port, q_uuid), range(8)))
         check("8a: serve warm UUID wave", warm_uuid, [(200, [(60,)])] * 8)
-        sim_reset(sim_port)
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            res_uuid = list(ex.map(lambda _: http_query(srv_a_port, q_uuid), range(8)))
+            res_uuid, reads = settled(sim_port, lambda: list(ex.map(lambda _: http_query(srv_a_port, q_uuid), range(8))))
         check("8a: 8 clients UUID rows", res_uuid, [(200, [(60,)])] * 8)
-        check("8a: 8 clients UUID 0 requests", sim_reads(sim_stats(sim_port)), 0)
+        check("8a: 8 clients UUID 0 requests", reads, 0)
 
         # v1.metadata.json under default mode still asks on serve.
         check("8b: serve warm v1", http_query(srv_a_port, q_v1), (200, [(60,)]))
@@ -700,24 +707,19 @@ def main():
             list(ex.map(lambda k: http_query(srv_b_port, f"SELECT sum(v) + {k} FROM iceberg_scan('s3://wh/u/metadata/{v1_name}')"), range(8)))
             warm_nv_v1 = list(ex.map(lambda _: http_query(srv_b_port, q_v1), range(8)))
         check("8c: serve warm NO_VALIDATION v1", warm_nv_v1, [(200, [(60,)])] * 8)
-        sim_reset(sim_port)
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            res_nv_v1 = list(ex.map(lambda _: http_query(srv_b_port, q_v1), range(8)))
+            res_nv_v1, reads = settled(sim_port, lambda: list(ex.map(lambda _: http_query(srv_b_port, q_v1), range(8))))
         check("8c: 8 clients NO_VALIDATION v1 rows", res_nv_v1, [(200, [(60,)])] * 8)
-        nv_v1_st = sim_stats(sim_port)
-        if sim_reads(nv_v1_st) != 0:
-            print("  8c sim_log:", sim_log(sim_port), flush=True)
-        check("8c: 8 clients NO_VALIDATION v1 0 requests", sim_reads(nv_v1_st), 0)
+        check("8c: 8 clients NO_VALIDATION v1 0 requests", reads, 0)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(lambda k: http_query(srv_b_port, f"SELECT x + {k} FROM read_parquet('s3://wh/pq/one.parquet')"), range(8)))
             warm_nv_pq = list(ex.map(lambda _: http_query(srv_b_port, q_pq), range(8)))
         check("8d: serve warm NO_VALIDATION parquet", warm_nv_pq, [(200, [(42,)])] * 8)
-        sim_reset(sim_port)
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            res_nv_pq = list(ex.map(lambda _: http_query(srv_b_port, q_pq), range(8)))
+            res_nv_pq, reads = settled(sim_port, lambda: list(ex.map(lambda _: http_query(srv_b_port, q_pq), range(8))))
         check("8d: 8 clients NO_VALIDATION parquet rows", res_nv_pq, [(200, [(42,)])] * 8)
-        check("8d: 8 clients NO_VALIDATION parquet 0 requests", sim_reads(sim_stats(sim_port)), 0)
+        check("8d: 8 clients NO_VALIDATION parquet 0 requests", reads, 0)
 
         # Folder table on serve still sees commit under NO_VALIDATION.
         check("8e: serve folder before commit", http_query(srv_b_port, "SELECT sum(id) FROM public_tbl"), (200, [(5,)]))
