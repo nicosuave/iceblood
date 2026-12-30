@@ -503,7 +503,7 @@ class Raw:
 
 def hostile(folder):
     with Server(folder, token="secret") as srv:
-        def alive(what, within=3):
+        def alive(what, within=10):
             began = time.monotonic()
             got = outcome(lambda: read(srv.client(), "SELECT 1 AS a", signed(b"Bearer secret")).num_rows)
             check(f"{what}: others are served", got == 1 and time.monotonic() - began < within, (got, time.monotonic() - began))

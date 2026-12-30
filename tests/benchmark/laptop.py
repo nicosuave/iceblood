@@ -28,7 +28,7 @@ ROWS = {
     'lakeserve-join-reuse': ('Lakeserve {}, keeps join tables', 'Lakeserve, keeps join tables')}
 NOT_COMPARABLE = 'lakeserve-join-reuse'  # the last row
 REPORTS_ONLY = ('quixote sql, PyPI package', 'datafusion-own-pushdown', NOT_COMPARABLE)  # the slower one of two rows
-RELEASES = {'fed70725': '0.4.0'}
+RELEASES = {'b17272ae': '0.4.1'}
 
 short = '--short' in sys.argv
 runs, versions = defaultdict(list), {}

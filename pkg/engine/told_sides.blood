@@ -1,0 +1,146 @@
+/// Filters on columns of shared queries that hold one constant, or one in each side of a `UNION ALL`: with
+/// `WITH q AS (SELECT *, 'a' tag FROM t UNION ALL SELECT *, 'b' FROM u)`, a reader that wants `tag = 'c'` has no rows, and one that wants
+/// `tag <> 'c'` all of them. DuckDB sees both once it has put the query in the reader's place and pushed the filter down to the constant
+/// (`FilterPushdown`, `EmptyResultPullup`). Here a shared query runs once, whatever its readers want, so they are told what it holds.
+namespace engine
+
+/// A union of more sides counts as one of which nothing is known.
+priv const MOST_TOLD: u64 = 16
+
+/// Drops the filters that every row of a shared query passes, and what reads through those that no row does, also where a query that was put in
+/// its reader's place left constants in them.
+priv fn tell_readers(mut s: Statement) {
+    let t = Teller { known: [], never: false }
+    // Each reads only earlier ones.
+    for p in mut s.shared {
+        if t.node(p) is .Some(q) { p = move q }
+        t.known.push(told_sides(p, t.known))
+    }
+    for q in mut s.params { if t.node(q.plan) is .Some(p) { q.plan = move p } }
+    if t.node(s.plan) is .Some(p) { s.plan = move p }
+    if !t.never { return }
+    empty_all(mut s)
+    drop_unread(mut s)
+}
+
+priv fn nothing_told() -> Vec<Vec<(u64, exec.Ex)>> { [[]] }
+
+/// The columns of each side of `p` that hold a constant in all of its rows, with it. `known` says so of the shared queries before it.
+priv fn told_sides(p: Plan, known: Vec<Vec<Vec<(u64, exec.Ex)>>>) -> Vec<Vec<(u64, exec.Ex)>> {
+    match p {
+        .Filter { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Unnest { input, .. } => told_sides(input, known),
+        .Project { input, items } => [told_items(items, side) for side in told_sides(input, known)],
+        .Aggregate { input, agg } => if agg.sets.len() > 0 || agg.keys.len() == 0 { nothing_told() } else {
+            [told_items(agg.keys, side) for side in told_sides(input, known)]
+        },
+        .Shared { query, ids, from } => if query >= known.len() { nothing_told() } else { [renamed_told(side, from, ids) for side in known[query]] },
+        .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } => {
+            let out: Vec<Vec<(u64, exec.Ex)>> = [renamed_told(side, left_ids, ids) for side in told_sides(left, known)]
+            for side in told_sides(right, known) { out.push(renamed_told(side, right_ids, ids)) }
+            if out.len() > MOST_TOLD { nothing_told() } else { out }
+        }
+        .Region { inner: reg } => {
+            let all: Vec<(u64, exec.Ex)> = []
+            for part in reg.parts {
+                let sides: Vec<Vec<(u64, exec.Ex)>> = told_sides(part, known)
+                if sides.len() == 1 { for (id, e) in sides[0] { all.push((id, e.clone())) } }
+            }
+            [all]
+        }
+        .Join { left, join, .. } => if join.keeps_right() { nothing_told() } else { told_sides(left, known) },
+        _ => nothing_told(),
+    }
+}
+
+priv fn told_items(items: Vec<(u64, exec.Ex)>, side: Vec<(u64, exec.Ex)>) -> Vec<(u64, exec.Ex)> {
+    let out: Vec<(u64, exec.Ex)> = []
+    for (id, e) in items { if told_value(e, side) is .Some(x) { out.push((id, move x)) } }
+    out
+}
+
+/// The columns `from[i]` of a side as `to[i]`.
+priv fn renamed_told(side: Vec<(u64, exec.Ex)>, from: Vec<u64>, to: Vec<u64>) -> Vec<(u64, exec.Ex)> {
+    let out: Vec<(u64, exec.Ex)> = []
+    for i in 0..from.len() { for (id, e) in side { if id == from[i] { out.push((to[i], e.clone())) } } }
+    out
+}
+
+/// The constant that `e` is in every row of a side. One that fails does so only where a row gets to it.
+priv fn told_value(e: exec.Ex, side: Vec<(u64, exec.Ex)>) -> Option<exec.Ex> {
+    if e.op is .Const | .Null { return .Some(e.clone()) }
+    let read: Vec<u64> = e.column_list()
+    if e.draws() || read.len() > 0 && !read.any(|c: u64| -> bool { side.any(|x: (u64, exec.Ex)| -> bool { x.0 == c }) }) { return .None }
+    let from: Vec<u64> = [id for (id, _) in side]
+    let to: Vec<exec.Ex> = [x.clone() for (_, x) in side]
+    let x: exec.Ex = (try refold(e.replace(from, to))).ok()?
+    if x.op is .Const | .Null { .Some(move x) } else { .None }
+}
+
+priv struct Teller {
+    priv known: Vec<Vec<Vec<(u64, exec.Ex)>>>,
+    /// Whether some filter lets no row pass.
+    priv never: bool,
+}
+
+impl PlanTransform for Teller {
+    fn node(mut t: Self, p: Plan) -> Option<Plan> {
+        let child: Option<Plan> = transform_inputs(p, mut t)
+        match move child {
+            .Some(q) => {
+                let next: Option<Plan> = t.told(q)
+                if next is .Some(_) { next } else { .Some(move q) }
+            }
+            .None => t.told(p),
+        }
+    }
+}
+
+/// `q` without the filters that all rows pass, or without rows if none does.
+priv fn Teller.told(mut t: Teller, q: Plan) -> Option<Plan> {
+    match q {
+        .Filter { input, all } => {
+            let (left, none): (Vec<exec.Ex>, bool) = told_left(all, told_sides(input, t.known))
+            if none {
+                t.never = true
+                return .Some(no_rows(q))
+            }
+            if left.len() == all.len() { return .None }
+            let inner: Plan = input.clone()
+            .Some(if left.len() == 0 { move inner } else { Plan.Filter { input: move inner, all: move left } })
+        }
+        // A query with one reader was put in its place, and its constants with it.
+        .Scan { filter, .. } => {
+            let (_, none): (Vec<exec.Ex>, bool) = told_left(filter, nothing_told())
+            if !none { return .None }
+            t.never = true
+            .Some(no_rows(q))
+        }
+        // Its conditions say what is equal, so those that hold stay.
+        .Region { inner: reg } => {
+            if reg.all.len() == 0 { return .None }
+            let (_, none): (Vec<exec.Ex>, bool) = told_left(reg.all, told_sides(q, t.known))
+            if !none { return .None }
+            t.never = true
+            .Some(no_rows(q))
+        }
+        _ => .None,
+    }
+}
+
+/// Those of `all` that some row of `sides` may not pass, and whether no row passes all of them.
+priv fn told_left(all: Vec<exec.Ex>, sides: Vec<Vec<(u64, exec.Ex)>>) -> (Vec<exec.Ex>, bool) {
+    let left: Vec<exec.Ex> = []
+    let gone: Vec<bool> = [false for _ in sides]
+    for e in all {
+        let passes: bool = true
+        for i in 0..sides.len() {
+            let v: Option<exec.Ex> = told_value(e, sides[i])
+            if v is .Some(x) {
+                passes = passes && x.is_true()
+                if x.is_false() { gone[i] = true }
+            } else { passes = false }
+        }
+        if !passes { left.push(e.clone()) }
+    }
+    (move left, gone.all(|x: bool| -> bool { x }))
+}

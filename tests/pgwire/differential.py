@@ -420,6 +420,110 @@ def run(binary: str):
             assert summarize(pg_c.read_until_rfq()) == summarize(ib_c.read_until_rfq()), "cross-engine COPY BINARY rows diverged from PG 16!"
             print("[OK] Differential: real PG 16 COPY BINARY -> iceblood COPY FROM STDIN (FORMAT BINARY) exact parity")
 
+            # 16. to_regtype() and to_regclass() + ::regtype / ::regclass (text, binary, columns, parameters, errors)
+            for s in [
+                "CREATE SCHEMA s_reg",
+                "CREATE TABLE s_reg.t_sub (id INT)",
+                'CREATE TABLE "MixedReg" (id INT)',
+                "CREATE VIEW v_reg AS SELECT 1 AS a",
+                "CREATE SEQUENCE sq_reg",
+            ]:
+                diff_send(f"reg setup: {s[:28]}", pg_c, ib_c, make_query(s))
+
+            q_rt = (
+                "SELECT to_regtype('int4'), to_regtype('integer'), to_regtype('character varying'), "
+                "to_regtype('double precision'), to_regtype('timestamp with time zone'), "
+                "to_regtype('numeric(10,2)'), to_regtype('varchar(5)'), to_regtype('int4[]'), "
+                "to_regtype('pg_catalog.int4'), to_regtype('\"int4\"'), to_regtype('\"integer\"'), "
+                "to_regtype('hstore'), to_regtype(NULL)"
+            )
+            diff_send("to_regtype text", pg_c, ib_c, make_query(q_rt))
+            diff_send(
+                "to_regtype binary",
+                pg_c,
+                ib_c,
+                make_parse("rt_bin", q_rt)
+                + make_describe(b"S", "rt_bin")
+                + make_bind("p_rt_bin", "rt_bin", [], [], [1])
+                + make_describe(b"P", "p_rt_bin")
+                + make_execute("p_rt_bin", 0)
+                + make_sync(),
+            )
+            q_rt_col = "SELECT to_regtype(x), to_regtype(x)::text FROM (VALUES ('int4'), ('varchar(5)'), ('int4[]'), ('hstore'), (NULL)) v(x)"
+            diff_send("to_regtype col text", pg_c, ib_c, make_query(q_rt_col))
+            diff_send(
+                "to_regtype col binary",
+                pg_c,
+                ib_c,
+                make_parse("rt_col_b", q_rt_col)
+                + make_bind("p_rt_col_b", "rt_col_b", [], [], [1])
+                + make_execute("p_rt_col_b", 0)
+                + make_sync(),
+            )
+            diff_send(
+                "to_regtype param text+bin",
+                pg_c,
+                ib_c,
+                make_parse("rt_p", "SELECT to_regtype($1), to_regtype($1)::text")
+                + make_describe(b"S", "rt_p")
+                + make_bind("p_rt_p", "rt_p", [0], [b"character varying"], [1, 0])
+                + make_execute("p_rt_p", 0)
+                + make_sync(),
+            )
+            diff_send(
+                "to_regtype unknown param",
+                pg_c,
+                ib_c,
+                make_bind("p_rt_u", "rt_p", [0], [b"hstore"], [0, 0])
+                + make_execute("p_rt_u", 0)
+                + make_sync(),
+            )
+            diff_send("regtype cast error 42704", pg_c, ib_c, make_query("SELECT 'hstore'::regtype"))
+
+            q_rc = (
+                "SELECT to_regclass('t_diff'), to_regclass('T_DIFF'), to_regclass('s_reg.t_sub'), "
+                "to_regclass('\"MixedReg\"'), to_regclass('MixedReg'), to_regclass('v_reg'), "
+                "to_regclass('sq_reg'), to_regclass('pg_catalog.pg_class'), to_regclass('pg_class'), "
+                "to_regclass('missing_rel'), to_regclass(NULL)"
+            )
+            diff_send("to_regclass text", pg_c, ib_c, make_query(q_rc))
+            diff_send(
+                "to_regclass pg_catalog binary",
+                pg_c,
+                ib_c,
+                make_parse("rc_bin", "SELECT to_regclass('pg_catalog.pg_class'), to_regclass('pg_catalog.pg_constraint'), to_regclass('missing_rel')")
+                + make_describe(b"S", "rc_bin")
+                + make_bind("p_rc_bin", "rc_bin", [], [], [1])
+                + make_describe(b"P", "p_rc_bin")
+                + make_execute("p_rc_bin", 0)
+                + make_sync(),
+            )
+            q_rc_col = "SELECT to_regclass(x), to_regclass(x)::text FROM (VALUES ('t_diff'), ('s_reg.t_sub'), ('\"MixedReg\"'), ('pg_catalog.pg_class'), ('missing_rel'), (NULL)) v(x)"
+            diff_send("to_regclass col text", pg_c, ib_c, make_query(q_rc_col))
+            diff_send(
+                "to_regclass param",
+                pg_c,
+                ib_c,
+                make_parse("rc_p", "SELECT to_regclass($1), to_regclass($1)::text")
+                + make_describe(b"S", "rc_p")
+                + make_bind("p_rc_p", "rc_p", [0], [b"s_reg.t_sub"], [0, 0])
+                + make_execute("p_rc_p", 0)
+                + make_sync(),
+            )
+            diff_send(
+                "cast regclass param binary",
+                pg_c,
+                ib_c,
+                make_parse("rc_cast", "SELECT CAST($1 AS REGCLASS)")
+                + make_describe(b"S", "rc_cast")
+                + make_bind("p_rc_cast", "rc_cast", [0], [b"pg_catalog.pg_constraint"], [1])
+                + make_execute("p_rc_cast", 0)
+                + make_sync(),
+            )
+            diff_send("regclass missing 42P01", pg_c, ib_c, make_query("SELECT 'missing_rel'::regclass"))
+            diff_send("regclass empty 42602", pg_c, ib_c, make_query("SELECT ''::regclass"))
+            print("[OK] Differential: to_regtype() and to_regclass() text, binary, columns, params, and errors parity")
+
     print("differential.py: ALL PASSED")
 
 

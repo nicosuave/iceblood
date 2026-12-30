@@ -1,0 +1,825 @@
+/// Frame-of-reference narrow column storage for finished grouping parts.
+///
+/// Each value is stored as an unsigned offset above `base` at the narrowest byte width (0, 1, 2, 4 or 8 bytes)
+/// that fits `hi - lo`. Constant columns (`lo == hi`) store zero payload bytes. Every bulk read, hash, scatter,
+/// gather and merge chooses the width once per column outside the inner loop.
+namespace exec
+
+/// Backing storage for a [[NarrowCol]].
+pub enum NarrowData {
+    Const
+    U8(Vec<u8>)
+    U16(Vec<u16>)
+    U32(Vec<u32>)
+    I64(Vec<i64>)
+}
+
+/// A column of 64-bit values stored at 0, 1, 2, 4 or 8 bytes per value above `base`.
+pub struct NarrowCol {
+    priv n: u64 = 0,
+    priv base: i64 = 0,
+    priv data: NarrowData = .I64([]),
+}
+
+/// Reusable per-width scratch buffers for [[NarrowCol.reorder]] inside `split_part`.
+pub struct NarrowSpare {
+    priv u8s: Vec<u8> = [],
+    priv u16s: Vec<u16> = [],
+    priv u32s: Vec<u32> = [],
+    priv i64s: Vec<i64> = [],
+}
+
+pub fn NarrowCol.empty() -> NarrowCol { NarrowCol {} }
+
+pub fn NarrowCol.from_wide(move xs: Vec<i64>) -> NarrowCol {
+    let n: u64 = xs.len()
+    NarrowCol { n: n, base: 0, data: .I64(move xs) }
+}
+
+pub fn NarrowCol.from_const(n: u64, v: i64) -> NarrowCol {
+    NarrowCol { n: n, base: v, data: .Const }
+}
+
+/// Packs `xs` into 0, 1, 2 or 4 bytes per value if `hi - lo <= u32::MAX`, returning `.None` when 8 bytes are needed.
+@overflow(wrap)
+pub fn NarrowCol.pack(xs: [i64], bounds: Option<(i64, i64)> = .None) -> Option<NarrowCol> {
+    let n: u64 = xs.len()
+    if n == 0 { return .None }
+    let (lo, hi): (i64, i64) = bounds ?? slice_bounds(xs)
+    let span: u64 = (hi - lo).to_u64()
+    if span == 0 { return .Some(NarrowCol { n: n, base: lo, data: .Const }) }
+    if span <= 255 {
+        let out: Vec<u8> = Vec.filled<u8>(n, 0)
+        pack_u8(xs, lo, mut out.slice_mut(0, n))
+        return .Some(NarrowCol { n: n, base: lo, data: .U8(move out) })
+    }
+    if span <= 65_535 {
+        let out: Vec<u16> = Vec.filled<u16>(n, 0)
+        pack_u16(xs, lo, mut out.slice_mut(0, n))
+        return .Some(NarrowCol { n: n, base: lo, data: .U16(move out) })
+    }
+    if span <= 0xffff_ffff {
+        let out: Vec<u32> = Vec.filled<u32>(n, 0)
+        pack_u32(xs, lo, mut out.slice_mut(0, n))
+        return .Some(NarrowCol { n: n, base: lo, data: .U32(move out) })
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn pack_u8(xs: [i64], base: i64, mut out: [u8]) requires xs.len() == out.len() {
+    for i in 0..xs.len() { out[i] = (xs[i] - base).to_u8() }
+}
+
+@overflow(wrap)
+priv fn pack_u16(xs: [i64], base: i64, mut out: [u16]) requires xs.len() == out.len() {
+    for i in 0..xs.len() { out[i] = (xs[i] - base).to_u16() }
+}
+
+@overflow(wrap)
+priv fn pack_u32(xs: [i64], base: i64, mut out: [u32]) requires xs.len() == out.len() {
+    for i in 0..xs.len() { out[i] = (xs[i] - base).to_u32() }
+}
+
+/// Packs `xs` into a narrow column and recycles its wide buffer into `rooms`, or moves `xs` as-is when 8 bytes are needed.
+pub fn NarrowCol.pack_or_move(move xs: Vec<i64>, bounds: Option<(i64, i64)>, mut rooms: Vec<Vec<i64>>) -> NarrowCol {
+    if NarrowCol.pack(xs, bounds) is .Some(nc) {
+        give_room(mut xs, mut rooms)
+        return nc
+    }
+    NarrowCol.from_wide(move xs)
+}
+
+@inline(always)
+pub fn NarrowCol.len(c: NarrowCol) -> u64 { c.n }
+
+@inline(always)
+pub fn NarrowCol.is_const_one(c: NarrowCol) -> bool { c.data is .Const && c.base == 1 }
+
+/// Reserved bytes held by this column, for exact `--memory` accounting.
+pub fn NarrowCol.bytes(c: NarrowCol) -> u64 {
+    match c.data {
+        .Const => 0,
+        .U8(xs) => xs.cap(),
+        .U16(xs) => xs.cap() * 2,
+        .U32(xs) => xs.cap() * 4,
+        .I64(xs) => xs.cap() * 8,
+    }
+}
+
+/// Trims spare capacity on wide columns; narrow columns are allocated at exact length.
+pub fn NarrowCol.fit(mut c: NarrowCol) {
+    if c.data is .I64(_) {
+        let .I64(xs) = std.mem.replace<NarrowData>(mut c.data, .Const) else { return }
+        fit_room(mut xs)
+        c.data = .I64(move xs)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn NarrowCol.at(c: NarrowCol, i: u64) -> i64 {
+    match c.data {
+        .Const => c.base,
+        .U8(xs) => c.base + xs[i].to_u64().to_i64(),
+        .U16(xs) => c.base + xs[i].to_u64().to_i64(),
+        .U32(xs) => c.base + xs[i].to_u64().to_i64(),
+        .I64(xs) => xs[i],
+    }
+}
+
+/// Widens a borrowed column into a fresh `Vec<i64>`.
+@overflow(wrap)
+pub fn NarrowCol.to_wide(c: NarrowCol) -> Vec<i64> {
+    match c.data {
+        .Const => Vec.filled<i64>(c.n, c.base),
+        .U8(xs) => {
+            let out: Vec<i64> = Vec.with_capacity<i64>(c.n)
+            let base: i64 = c.base
+            for v in xs { out.push(base + v.to_u64().to_i64()) }
+            out
+        }
+        .U16(xs) => {
+            let out: Vec<i64> = Vec.with_capacity<i64>(c.n)
+            let base: i64 = c.base
+            for v in xs { out.push(base + v.to_u64().to_i64()) }
+            out
+        }
+        .U32(xs) => {
+            let out: Vec<i64> = Vec.with_capacity<i64>(c.n)
+            let base: i64 = c.base
+            for v in xs { out.push(base + v.to_u64().to_i64()) }
+            out
+        }
+        .I64(xs) => xs.clone(),
+    }
+}
+
+/// Moves out the underlying `Vec<i64>` without copying when already wide, or widens otherwise.
+pub fn NarrowCol.into_wide(move c: NarrowCol) -> Vec<i64> {
+    let col: NarrowCol = move c
+    match move col.data {
+        .I64(xs) => xs,
+        other => NarrowCol { n: col.n, base: col.base, data: move other }.to_wide(),
+    }
+}
+
+/// Reads `c[from..from + n]` into `out[0..n]` without branching per element.
+@overflow(wrap)
+pub fn NarrowCol.read_slice(c: NarrowCol, from: u64, n: u64, mut out: [i64]) requires n <= out.len() && from + n <= c.n {
+    let base: i64 = c.base
+    match c.data {
+        .Const => { std.slice.fill<i64>(mut out[0..n], base) }
+        .U8(xs) => { read_u8(xs[from..from + n], base, mut out[0..n]) }
+        .U16(xs) => { read_u16(xs[from..from + n], base, mut out[0..n]) }
+        .U32(xs) => { read_u32(xs[from..from + n], base, mut out[0..n]) }
+        .I64(xs) => { let _ = std.slice.copy_from<i64>(mut out[0..n], xs[from..from + n]) }
+    }
+}
+
+@overflow(wrap)
+priv fn read_u8(xs: [u8], base: i64, mut out: [i64]) requires xs.len() == out.len() {
+    for i in 0..xs.len() { out[i] = base + xs[i].to_u64().to_i64() }
+}
+
+@overflow(wrap)
+priv fn read_u16(xs: [u16], base: i64, mut out: [i64]) requires xs.len() == out.len() {
+    for i in 0..xs.len() { out[i] = base + xs[i].to_u64().to_i64() }
+}
+
+@overflow(wrap)
+priv fn read_u32(xs: [u32], base: i64, mut out: [i64]) requires xs.len() == out.len() {
+    for i in 0..xs.len() { out[i] = base + xs[i].to_u64().to_i64() }
+}
+
+/// Mixes `c[from..from + n]` directly into hashes `hs[0..n]` at stored width.
+@overflow(wrap)
+pub fn NarrowCol.hash_range(c: NarrowCol, from: u64, n: u64, first: bool, mut hs: [u64]) requires n <= hs.len() && from + n <= c.n {
+    let base: i64 = c.base
+    match c.data {
+        .Const => {
+            if first {
+                std.slice.fill<u64>(mut hs[0..n], mix(0, base))
+            } else {
+                for i in 0..n { hs[i] = mix(hs[i], base) }
+            }
+        }
+        .U8(xs) => { hash_u8(xs[from..from + n], base, first, mut hs[0..n]) }
+        .U16(xs) => { hash_u16(xs[from..from + n], base, first, mut hs[0..n]) }
+        .U32(xs) => { hash_u32(xs[from..from + n], base, first, mut hs[0..n]) }
+        .I64(xs) => { hash_column(xs[from..from + n], n, first, mut hs[0..n]) }
+    }
+}
+
+@overflow(wrap)
+priv fn hash_u8(xs: [u8], base: i64, first: bool, mut out: [u64]) requires xs.len() == out.len() {
+    if first {
+        for i in 0..xs.len() { out[i] = mix(0, base + xs[i].to_u64().to_i64()) }
+    } else {
+        for i in 0..xs.len() { out[i] = mix(out[i], base + xs[i].to_u64().to_i64()) }
+    }
+}
+
+@overflow(wrap)
+priv fn hash_u16(xs: [u16], base: i64, first: bool, mut out: [u64]) requires xs.len() == out.len() {
+    if first {
+        for i in 0..xs.len() { out[i] = mix(0, base + xs[i].to_u64().to_i64()) }
+    } else {
+        for i in 0..xs.len() { out[i] = mix(out[i], base + xs[i].to_u64().to_i64()) }
+    }
+}
+
+@overflow(wrap)
+priv fn hash_u32(xs: [u32], base: i64, first: bool, mut out: [u64]) requires xs.len() == out.len() {
+    if first {
+        for i in 0..xs.len() { out[i] = mix(0, base + xs[i].to_u64().to_i64()) }
+    } else {
+        for i in 0..xs.len() { out[i] = mix(out[i], base + xs[i].to_u64().to_i64()) }
+    }
+}
+
+/// Bounds `(lo, hi)` over `from..to`.
+@overflow(wrap)
+pub fn NarrowCol.bounds_range(c: NarrowCol, from: u64, to: u64) -> (i64, i64) {
+    if from >= to { return (std.i64.MAX, std.i64.MIN) }
+    let base: i64 = c.base
+    match c.data {
+        .Const => (base, base),
+        .U8(xs) => {
+            let (lo, hi): (u8, u8) = (255u8, 0u8)
+            for v in xs[from..to] {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            (base + lo.to_u64().to_i64(), base + hi.to_u64().to_i64())
+        }
+        .U16(xs) => {
+            let (lo, hi): (u16, u16) = (65_535u16, 0u16)
+            for v in xs[from..to] {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            (base + lo.to_u64().to_i64(), base + hi.to_u64().to_i64())
+        }
+        .U32(xs) => {
+            let (lo, hi): (u32, u32) = (0xffff_ffffu32, 0u32)
+            for v in xs[from..to] {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            (base + lo.to_u64().to_i64(), base + hi.to_u64().to_i64())
+        }
+        .I64(xs) => slice_bounds(xs[from..to]),
+    }
+}
+
+pub fn NarrowCol.bounds(c: NarrowCol) -> (i64, i64) { c.bounds_range(0, c.n) }
+
+/// Whether every value is 1.
+@overflow(wrap)
+pub fn NarrowCol.all_ones(c: NarrowCol) -> bool {
+    match c.data {
+        .Const => c.n == 0 || c.base == 1,
+        .U8(xs) => {
+            let want: u64 = (1i64 - c.base).to_u64()
+            if want > 255 { return false }
+            let w: u8 = want.to_u8()
+            for v in xs { if v != w { return false } }
+            true
+        }
+        .U16(xs) => {
+            let want: u64 = (1i64 - c.base).to_u64()
+            if want > 65_535 { return false }
+            let w: u16 = want.to_u16()
+            for v in xs { if v != w { return false } }
+            true
+        }
+        .U32(xs) => {
+            let want: u64 = (1i64 - c.base).to_u64()
+            if want > 0xffff_ffff { return false }
+            let w: u32 = want.to_u32()
+            for v in xs { if v != w { return false } }
+            true
+        }
+        .I64(xs) => all_ones(xs),
+    }
+}
+
+/// Whether every value is at least 1. O(1) for narrowed columns whose `base >= 1`.
+pub fn NarrowCol.all_positive(c: NarrowCol) -> bool {
+    if c.n == 0 { return true }
+    match c.data {
+        .Const => c.base >= 1,
+        .U8(_) | .U16(_) | .U32(_) => if c.base >= 1 { true } else { c.bounds().0 >= 1 },
+        .I64(xs) => none_empty(xs, xs.len()),
+    }
+}
+
+/// Reorders the column in place so row `i` becomes what row `list[i]` was, at stored width.
+@overflow(wrap)
+pub fn NarrowCol.reorder(mut c: NarrowCol, list: [u32], mut spare: NarrowSpare) {
+    if c.n == 0 { return }
+    let data: NarrowData = std.mem.replace<NarrowData>(mut c.data, .Const)
+    match move data {
+        .Const => { c.data = .Const }
+        .U8(xs) => {
+            let out: Vec<u8> = std.mem.take(mut spare.u8s)
+            out.clear()
+            if out.cap() < list.len() { out.reserve(list.len()) }
+            gather_u8(xs, list, mut out)
+            spare.u8s = move xs
+            c.data = .U8(move out)
+        }
+        .U16(xs) => {
+            let out: Vec<u16> = std.mem.take(mut spare.u16s)
+            out.clear()
+            if out.cap() < list.len() { out.reserve(list.len()) }
+            gather_u16(xs, list, mut out)
+            spare.u16s = move xs
+            c.data = .U16(move out)
+        }
+        .U32(xs) => {
+            let out: Vec<u32> = std.mem.take(mut spare.u32s)
+            out.clear()
+            if out.cap() < list.len() { out.reserve(list.len()) }
+            gather_u32(xs, list, mut out)
+            spare.u32s = move xs
+            c.data = .U32(move out)
+        }
+        .I64(xs) => {
+            let out: Vec<i64> = std.mem.take(mut spare.i64s)
+            out.clear()
+            if out.cap() < list.len() { out.reserve(list.len()) }
+            gather_i64(xs, list, mut out)
+            spare.i64s = move xs
+            c.data = .I64(move out)
+        }
+    }
+    c.n = list.len()
+}
+
+@overflow(wrap)
+priv fn gather_u8(xs: [u8], list: [u32], mut out: Vec<u8>) {
+    for i in 0..list.len() { out.push(xs[list[i].to_u64()]) }
+}
+
+@overflow(wrap)
+priv fn gather_u16(xs: [u16], list: [u32], mut out: Vec<u16>) {
+    for i in 0..list.len() { out.push(xs[list[i].to_u64()]) }
+}
+
+@overflow(wrap)
+priv fn gather_u32(xs: [u32], list: [u32], mut out: Vec<u32>) {
+    for i in 0..list.len() { out.push(xs[list[i].to_u64()]) }
+}
+
+@overflow(wrap)
+priv fn gather_i64(xs: [i64], list: [u32], mut out: Vec<i64>) {
+    for i in 0..list.len() { out.push(xs[list[i].to_u64()]) }
+}
+
+/// Gathers rows `at` at stored width.
+pub fn NarrowCol.choose(c: NarrowCol, at: [u32]) -> NarrowCol {
+    if c.n == 0 { return NarrowCol.empty() }
+    let m: u64 = at.len()
+    match c.data {
+        .Const => NarrowCol { n: m, base: c.base, data: .Const },
+        .U8(xs) => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(m)
+            gather_u8(xs, at, mut out)
+            NarrowCol { n: m, base: c.base, data: .U8(move out) }
+        }
+        .U16(xs) => {
+            let out: Vec<u16> = Vec.with_capacity<u16>(m)
+            gather_u16(xs, at, mut out)
+            NarrowCol { n: m, base: c.base, data: .U16(move out) }
+        }
+        .U32(xs) => {
+            let out: Vec<u32> = Vec.with_capacity<u32>(m)
+            gather_u32(xs, at, mut out)
+            NarrowCol { n: m, base: c.base, data: .U32(move out) }
+        }
+        .I64(xs) => {
+            let out: Vec<i64> = Vec.with_capacity<i64>(m)
+            gather_i64(xs, at, mut out)
+            NarrowCol { n: m, base: 0, data: .I64(move out) }
+        }
+    }
+}
+
+/// Gathers rows `at` directly into a wide `Vec<i64>`, choosing the loop once per column.
+pub fn NarrowCol.choose_wide(c: NarrowCol, at: [u32]) -> Vec<i64> {
+    let m: u64 = at.len()
+    if c.n == 0 || m == 0 { return [] }
+    if c.data is .Const { return Vec.filled<i64>(m, c.base) }
+    let out: Vec<i64> = Vec.with_capacity<i64>(m)
+    c.choose_wide_into(at, mut out)
+    out
+}
+
+/// Appends rows `at` widened onto `out`, choosing the loop once per column.
+@overflow(wrap)
+pub fn NarrowCol.choose_wide_into(c: NarrowCol, at: [u32], mut out: Vec<i64>) {
+    let m: u64 = at.len()
+    if c.n == 0 || m == 0 { return }
+    let base: i64 = c.base
+    match c.data {
+        .Const => { lengthen(mut out, out.len() + m, base) }
+        .U8(xs) => { choose_wide_u8(xs, base, at, mut out) }
+        .U16(xs) => { choose_wide_u16(xs, base, at, mut out) }
+        .U32(xs) => { choose_wide_u32(xs, base, at, mut out) }
+        .I64(xs) => { gather_i64(xs, at, mut out) }
+    }
+}
+
+@overflow(wrap)
+priv fn choose_wide_u8(xs: [u8], base: i64, at: [u32], mut out: Vec<i64>) {
+    for i in 0..at.len() { out.push(base + xs[at[i].to_u64()].to_u64().to_i64()) }
+}
+
+@overflow(wrap)
+priv fn choose_wide_u16(xs: [u16], base: i64, at: [u32], mut out: Vec<i64>) {
+    for i in 0..at.len() { out.push(base + xs[at[i].to_u64()].to_u64().to_i64()) }
+}
+
+@overflow(wrap)
+priv fn choose_wide_u32(xs: [u32], base: i64, at: [u32], mut out: Vec<i64>) {
+    for i in 0..at.len() { out.push(base + xs[at[i].to_u64()].to_u64().to_i64()) }
+}
+
+/// Slices `from..to` at stored width.
+pub fn NarrowCol.slice(c: NarrowCol, from: u64, to: u64) -> NarrowCol {
+    if c.n == 0 || from >= to { return NarrowCol.empty() }
+    let m: u64 = to - from
+    match c.data {
+        .Const => NarrowCol { n: m, base: c.base, data: .Const },
+        .U8(xs) => NarrowCol { n: m, base: c.base, data: .U8(xs[from..to].to_vec()) },
+        .U16(xs) => NarrowCol { n: m, base: c.base, data: .U16(xs[from..to].to_vec()) },
+        .U32(xs) => NarrowCol { n: m, base: c.base, data: .U32(xs[from..to].to_vec()) },
+        .I64(xs) => NarrowCol { n: m, base: 0, data: .I64(xs[from..to].to_vec()) },
+    }
+}
+
+/// Appends `c[from..from + n]` widened onto `dst`.
+@overflow(wrap)
+pub fn NarrowCol.append_to_wide(c: NarrowCol, from: u64, n: u64, mut dst: Vec<i64>) requires from + n <= c.n {
+    if n == 0 { return }
+    let base: i64 = c.base
+    let at: u64 = dst.len()
+    if at + n > dst.cap() { dst.reserve(std.num.max(at + n, dst.cap() * 2) - at) }
+    match c.data {
+        .Const => { lengthen(mut dst, at + n, base) }
+        .U8(xs) => { for v in xs[from..from + n] { dst.push(base + v.to_u64().to_i64()) } }
+        .U16(xs) => { for v in xs[from..from + n] { dst.push(base + v.to_u64().to_i64()) } }
+        .U32(xs) => { for v in xs[from..from + n] { dst.push(base + v.to_u64().to_i64()) } }
+        .I64(xs) => { append_slice(mut dst, xs[from..from + n]) }
+    }
+}
+
+/// Adds `c[idx[i]]` into `dst[gid[i]]` for `i in 0..n`.
+@overflow(wrap)
+pub fn NarrowCol.add_indexed_to_wide(c: NarrowCol, idx: [u32], gid: [u32], n: u64, mut dst: [i64]) requires n <= idx.len() && n <= gid.len() {
+    let base: i64 = c.base
+    match c.data {
+        .Const => { for i in 0..n { dst[gid[i].to_u64()] += base } }
+        .U8(xs) => { for i in 0..n { dst[gid[i].to_u64()] += base + xs[idx[i].to_u64()].to_u64().to_i64() } }
+        .U16(xs) => { for i in 0..n { dst[gid[i].to_u64()] += base + xs[idx[i].to_u64()].to_u64().to_i64() } }
+        .U32(xs) => { for i in 0..n { dst[gid[i].to_u64()] += base + xs[idx[i].to_u64()].to_u64().to_i64() } }
+        .I64(xs) => { for i in 0..n { dst[gid[i].to_u64()] += xs[idx[i].to_u64()] } }
+    }
+}
+
+/// Min of `dst[gid[i]]` and `c[idx[i]]` for `i in 0..n`.
+@overflow(wrap)
+pub fn NarrowCol.min_indexed_to_wide(c: NarrowCol, idx: [u32], gid: [u32], n: u64, mut dst: [i64]) requires n <= idx.len() && n <= gid.len() {
+    let base: i64 = c.base
+    match c.data {
+        .Const => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.min(dst[g], base) } }
+        .U8(xs) => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.min(dst[g], base + xs[idx[i].to_u64()].to_u64().to_i64()) } }
+        .U16(xs) => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.min(dst[g], base + xs[idx[i].to_u64()].to_u64().to_i64()) } }
+        .U32(xs) => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.min(dst[g], base + xs[idx[i].to_u64()].to_u64().to_i64()) } }
+        .I64(xs) => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.min(dst[g], xs[idx[i].to_u64()]) } }
+    }
+}
+
+/// Max of `dst[gid[i]]` and `c[idx[i]]` for `i in 0..n`.
+@overflow(wrap)
+pub fn NarrowCol.max_indexed_to_wide(c: NarrowCol, idx: [u32], gid: [u32], n: u64, mut dst: [i64]) requires n <= idx.len() && n <= gid.len() {
+    let base: i64 = c.base
+    match c.data {
+        .Const => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.max(dst[g], base) } }
+        .U8(xs) => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.max(dst[g], base + xs[idx[i].to_u64()].to_u64().to_i64()) } }
+        .U16(xs) => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.max(dst[g], base + xs[idx[i].to_u64()].to_u64().to_i64()) } }
+        .U32(xs) => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.max(dst[g], base + xs[idx[i].to_u64()].to_u64().to_i64()) } }
+        .I64(xs) => { for i in 0..n { let g: u64 = gid[i].to_u64(); dst[g] = std.num.max(dst[g], xs[idx[i].to_u64()]) } }
+    }
+}
+
+/// Adds shares from `c[from..from + bins.len()]` into 16-bit saturating bin counters `sums`.
+@overflow(wrap)
+pub fn NarrowCol.add_shares(c: NarrowCol, bins: [u32], from: u64, shift: u64, mut sums: [u16]) requires from + bins.len() <= c.n {
+    let up: u64 = (1u64 << shift) - 1
+    let base: i64 = c.base
+    match c.data {
+        .Const => {
+            let v: u64 = std.num.min((base.to_u64() + up) >> shift, FULL)
+            for i in 0..bins.len() {
+                let b: u64 = bins[i].to_u64()
+                sums[b] = std.num.min(sums[b].to_u64() + v, FULL).to_u16()
+            }
+        }
+        .U8(xs) => { add_shares_u8(bins, xs[from..from + bins.len()], base, shift, up, mut sums) }
+        .U16(xs) => { add_shares_u16(bins, xs[from..from + bins.len()], base, shift, up, mut sums) }
+        .U32(xs) => { add_shares_u32(bins, xs[from..from + bins.len()], base, shift, up, mut sums) }
+        .I64(xs) => { add_shares(bins, xs[from..from + bins.len()], shift, mut sums) }
+    }
+}
+
+@overflow(wrap)
+priv fn add_shares_u8(bins: [u32], xs: [u8], base: i64, shift: u64, up: u64, mut sums: [u16]) requires bins.len() == xs.len() {
+    for i in 0..bins.len() {
+        let b: u64 = bins[i].to_u64()
+        let v: u64 = std.num.min(((base + xs[i].to_u64().to_i64()).to_u64() + up) >> shift, FULL)
+        sums[b] = std.num.min(sums[b].to_u64() + v, FULL).to_u16()
+    }
+}
+
+@overflow(wrap)
+priv fn add_shares_u16(bins: [u32], xs: [u16], base: i64, shift: u64, up: u64, mut sums: [u16]) requires bins.len() == xs.len() {
+    for i in 0..bins.len() {
+        let b: u64 = bins[i].to_u64()
+        let v: u64 = std.num.min(((base + xs[i].to_u64().to_i64()).to_u64() + up) >> shift, FULL)
+        sums[b] = std.num.min(sums[b].to_u64() + v, FULL).to_u16()
+    }
+}
+
+@overflow(wrap)
+priv fn add_shares_u32(bins: [u32], xs: [u32], base: i64, shift: u64, up: u64, mut sums: [u16]) requires bins.len() == xs.len() {
+    for i in 0..bins.len() {
+        let b: u64 = bins[i].to_u64()
+        let v: u64 = std.num.min(((base + xs[i].to_u64().to_i64()).to_u64() + up) >> shift, FULL)
+        sums[b] = std.num.min(sums[b].to_u64() + v, FULL).to_u16()
+    }
+}
+
+/// Fills 8-bit saturating piece bins from `c[from..from + tags.len()]`.
+@overflow(wrap)
+pub fn NarrowCol.fill_piece_bins(c: NarrowCol, tags: [u32], shift: u32, from: u64, mut bins: [u8]) requires from + tags.len() <= c.n {
+    let base: i64 = c.base
+    match c.data {
+        .Const => {
+            let v: i64 = std.num.min(base, 255)
+            for t in tags {
+                let b: u64 = (t >> shift).to_u64()
+                bins[b] = std.num.min(bins[b].to_i64() + v, 255).to_u8()
+            }
+        }
+        .U8(xs) => { fill_bins_u8(tags, shift, xs[from..from + tags.len()], base, mut bins) }
+        .U16(xs) => { fill_bins_u16(tags, shift, xs[from..from + tags.len()], base, mut bins) }
+        .U32(xs) => { fill_bins_u32(tags, shift, xs[from..from + tags.len()], base, mut bins) }
+        .I64(xs) => { fill_bins(tags, shift, xs[from..from + tags.len()], mut bins) }
+    }
+}
+
+@overflow(wrap)
+priv fn fill_bins_u8(tags: [u32], shift: u32, xs: [u8], base: i64, mut bins: [u8]) requires tags.len() == xs.len() {
+    for i in 0..tags.len() {
+        let b: u64 = (tags[i] >> shift).to_u64()
+        let v: i64 = std.num.min(base + xs[i].to_u64().to_i64(), 255)
+        bins[b] = std.num.min(bins[b].to_i64() + v, 255).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn fill_bins_u16(tags: [u32], shift: u32, xs: [u16], base: i64, mut bins: [u8]) requires tags.len() == xs.len() {
+    for i in 0..tags.len() {
+        let b: u64 = (tags[i] >> shift).to_u64()
+        let v: i64 = std.num.min(base + xs[i].to_u64().to_i64(), 255)
+        bins[b] = std.num.min(bins[b].to_i64() + v, 255).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn fill_bins_u32(tags: [u32], shift: u32, xs: [u32], base: i64, mut bins: [u8]) requires tags.len() == xs.len() {
+    for i in 0..tags.len() {
+        let b: u64 = (tags[i] >> shift).to_u64()
+        let v: i64 = std.num.min(base + xs[i].to_u64().to_i64(), 255)
+        bins[b] = std.num.min(bins[b].to_i64() + v, 255).to_u8()
+    }
+}
+
+// ---- Part narrow helpers ----
+
+@inline(always)
+pub fn Part.nk(x: Part) -> u64 { if x.narrow_keys.len() > 0 { x.narrow_keys.len() } else { x.keys.len() } }
+
+@inline(always)
+pub fn Part.has_rows(x: Part) -> bool { x.rows.len() > 0 || x.narrow_rows is .Some(_) }
+
+@inline(always)
+pub fn Part.rows_len(x: Part) -> u64 { if x.narrow_rows is .Some(r) { r.n } else { x.rows.len() } }
+
+@inline(always)
+pub fn Part.key_at(x: Part, k: u64, i: u64) -> i64 { if x.narrow_keys.len() > 0 { x.narrow_keys[k].at(i) } else { x.keys[k][i] } }
+
+@inline(always)
+pub fn Part.row_at(x: Part, i: u64) -> i64 { if x.narrow_rows is .Some(r) { r.at(i) } else { x.rows[i] } }
+
+@inline(always)
+pub fn Part.share_at(x: Part, from: Shares, i: u64) -> i64 {
+    match from {
+        .Rows => x.row_at(i),
+        .Counts(s) => if x.states[s].counted { x.states[s].count_at(i) } else { x.row_at(i) },
+        .Sums(s) => x.states[s].a_at(i),
+        .Pairs(_) => x.pairs[i],
+    }
+}
+
+/// Whether `x` stores any column in narrow form.
+pub fn Part.is_narrow(x: Part) -> bool {
+    x.narrow_keys.len() > 0 || x.narrow_rows is .Some(_) || x.states.any(|s: State| -> bool { s.is_narrow() })
+}
+
+/// True reserved bytes held by `x` across keys, marks, rows and states.
+pub fn Part.bytes(x: Part) -> u64 {
+    let out: u64 = x.marks.cap() * 8
+    if x.narrow_keys.len() > 0 {
+        for k in x.narrow_keys { out += k.bytes() }
+    } else {
+        for k in x.keys { out += k.cap() * 8 }
+    }
+    if x.narrow_rows is .Some(r) { out += r.bytes() } else { out += x.rows.cap() * 8 }
+    for s in x.states { out += s.size() }
+    out
+}
+
+/// Appends keys of column `k` at `at` widened onto `out`.
+pub fn Part.choose_keys_into(x: Part, k: u64, at: [u32], mut out: Vec<i64>) {
+    if x.narrow_keys.len() > 0 { x.narrow_keys[k].choose_wide_into(at, mut out) } else { gather_i64(x.keys[k], at, mut out) }
+}
+
+/// Appends row counts at `at` widened onto `out`.
+pub fn Part.choose_rows_into(x: Part, at: [u32], mut out: Vec<i64>) {
+    if x.single { lengthen(mut out, out.len() + at.len(), 1) } else if x.narrow_rows is .Some(nr) { nr.choose_wide_into(at, mut out) } else if x.rows.len() > 0 { gather_i64(x.rows, at, mut out) }
+}
+
+/// Appends row counts `from..from + n` widened onto `out`.
+pub fn Part.append_rows_into(x: Part, from: u64, n: u64, mut out: Vec<i64>) {
+    if x.single { lengthen(mut out, out.len() + n, 1) } else if x.narrow_rows is .Some(nr) { nr.append_to_wide(from, n, mut out) } else if x.rows.len() > 0 { append_slice(mut out, x.rows[from..from + n]) }
+}
+
+/// Reads key `k` for `from..from + n` into `out[0..n]`.
+pub fn Part.read_keys(x: Part, k: u64, from: u64, n: u64, mut out: [i64]) requires n <= out.len() {
+    if x.narrow_keys.len() > 0 {
+        x.narrow_keys[k].read_slice(from, n, mut out)
+    } else {
+        let _ = std.slice.copy_from<i64>(mut out[0..n], x.keys[k][from..from + n])
+    }
+}
+
+/// Hashes key `k` for `from..from + n` into `hs[0..n]`.
+pub fn Part.hash_key_range(x: Part, k: u64, from: u64, n: u64, first: bool, mut hs: [u64]) requires n <= hs.len() {
+    if x.narrow_keys.len() > 0 {
+        x.narrow_keys[k].hash_range(from, n, first, mut hs)
+    } else {
+        hash_column(x.keys[k][from..from + n], n, first, mut hs)
+    }
+}
+
+/// Key bounds over `from..to`.
+pub fn Part.key_bounds_range(x: Part, k: u64, from: u64, to: u64) -> (i64, i64) {
+    if from == 0 && to == x.n && k < x.ends.len() { if x.ends[k] is .Some(b) { return b } }
+    if x.narrow_keys.len() > 0 { x.narrow_keys[k].bounds_range(from, to) } else { slice_bounds(x.keys[k][from..to]) }
+}
+
+/// Whether `x.rows` (wide or narrow) holds all ones.
+pub fn Part.rows_all_ones(x: Part) -> bool {
+    if x.single { return true }
+    if x.narrow_rows is .Some(r) { r.all_ones() } else { x.rows.len() > 0 && all_ones(x.rows) }
+}
+
+/// Whether every row count in `x` is at least 1.
+pub fn Part.rows_all_positive(x: Part) -> bool {
+    if x.single { return true }
+    if x.narrow_rows is .Some(r) { r.all_positive() } else { x.rows.len() > 0 && none_empty(x.rows, x.rows.len()) }
+}
+
+/// Whether the share column named by `from` is stored in narrow form.
+pub fn Part.has_narrow_share(x: Part, from: Shares) -> bool {
+    match from {
+        .Rows => x.narrow_rows is .Some(_),
+        .Counts(s) => if x.states[s].counted { x.states[s].narrow_count is .Some(_) } else { x.narrow_rows is .Some(_) },
+        .Sums(s) => x.states[s].narrow_a is .Some(_),
+        .Pairs(_) => false,
+    }
+}
+
+/// Reads `from..from + n` of the share column `from_s` into `out[0..n]`.
+pub fn Part.read_shares(x: Part, from_s: Shares, from: u64, n: u64, mut out: [i64]) requires n <= out.len() {
+    match from_s {
+        .Rows => {
+            if x.narrow_rows is .Some(r) { r.read_slice(from, n, mut out) } else { let _ = std.slice.copy_from<i64>(mut out[0..n], x.rows[from..from + n]) }
+        }
+        .Counts(s) => {
+            if x.states[s].counted {
+                if x.states[s].narrow_count is .Some(nc) { nc.read_slice(from, n, mut out) } else { let _ = std.slice.copy_from<i64>(mut out[0..n], x.states[s].count[from..from + n]) }
+            } else if x.narrow_rows is .Some(r) { r.read_slice(from, n, mut out) } else { let _ = std.slice.copy_from<i64>(mut out[0..n], x.rows[from..from + n]) }
+        }
+        .Sums(s) => {
+            if x.states[s].narrow_a is .Some(na) { na.read_slice(from, n, mut out) } else { let _ = std.slice.copy_from<i64>(mut out[0..n], x.states[s].a[from..from + n]) }
+        }
+        .Pairs(_) => { let _ = std.slice.copy_from<i64>(mut out[0..n], x.pairs[from..from + n]) }
+    }
+}
+
+/// Adds shares of `from_s` for `from..from + bins.len()` into `sums`, handling both narrow and wide forms.
+pub fn Part.add_shares_to_bins(x: Part, from_s: Shares, bins: [u32], from: u64, shift: u64, mut sums: [u16]) {
+    match from_s {
+        .Rows => {
+            if x.narrow_rows is .Some(r) { r.add_shares(bins, from, shift, mut sums) } else { add_shares(bins, x.rows[from..from + bins.len()], shift, mut sums) }
+        }
+        .Counts(s) => {
+            if x.states[s].counted {
+                if x.states[s].narrow_count is .Some(nc) { nc.add_shares(bins, from, shift, mut sums) } else { add_shares(bins, x.states[s].count[from..from + bins.len()], shift, mut sums) }
+            } else if x.narrow_rows is .Some(r) { r.add_shares(bins, from, shift, mut sums) } else { add_shares(bins, x.rows[from..from + bins.len()], shift, mut sums) }
+        }
+        .Sums(s) => {
+            if x.states[s].narrow_a is .Some(na) { na.add_shares(bins, from, shift, mut sums) } else { add_shares(bins, x.states[s].a[from..from + bins.len()], shift, mut sums) }
+        }
+        .Pairs(_) => { add_shares(bins, x.pairs[from..from + bins.len()], shift, mut sums) }
+    }
+}
+
+/// Fills 8-bit piece bins from `from_s` for `lo..hi`, handling both narrow and wide forms.
+pub fn Part.fill_piece_bins(x: Part, from_s: Shares, tags: [u32], shift: u32, lo: u64, mut bins: [u8]) {
+    match from_s {
+        .Rows => {
+            if x.narrow_rows is .Some(r) { r.fill_piece_bins(tags, shift, lo, mut bins) } else { fill_bins(tags, shift, x.rows[lo..lo + tags.len()], mut bins) }
+        }
+        .Counts(s) => {
+            if x.states[s].counted {
+                if x.states[s].narrow_count is .Some(nc) { nc.fill_piece_bins(tags, shift, lo, mut bins) } else { fill_bins(tags, shift, x.states[s].count[lo..lo + tags.len()], mut bins) }
+            } else if x.narrow_rows is .Some(r) { r.fill_piece_bins(tags, shift, lo, mut bins) } else { fill_bins(tags, shift, x.rows[lo..lo + tags.len()], mut bins) }
+        }
+        .Sums(s) => {
+            if x.states[s].narrow_a is .Some(na) { na.fill_piece_bins(tags, shift, lo, mut bins) } else { fill_bins(tags, shift, x.states[s].a[lo..lo + tags.len()], mut bins) }
+        }
+        .Pairs(_) => { fill_bins(tags, shift, x.pairs[lo..lo + tags.len()], mut bins) }
+    }
+}
+
+/// Widens every narrow column of `x` back to `Vec<i64>` in one place (for spill, ledger, final output, etc.).
+pub fn Part.widen(mut x: Part) {
+    if x.narrow_keys.len() > 0 {
+        let nks: Vec<NarrowCol> = std.mem.take(mut x.narrow_keys)
+        let wide: Vec<Vec<i64>> = Vec.with_capacity<Vec<i64>>(nks.len())
+        for i in 0..nks.len() { wide.push(std.mem.replace<NarrowCol>(mut nks[i], NarrowCol.empty()).into_wide()) }
+        x.keys = move wide
+    }
+    if std.mem.take(mut x.narrow_rows) is .Some(r) { x.rows = r.into_wide() }
+    for s in mut x.states { s.widen_narrow() }
+}
+
+/// Packs eligible columns of a finished part to their narrowest width and returns replaced wide buffers to `rooms`.
+pub fn Part.narrow(mut x: Part, all_single: bool, mut rooms: Vec<Vec<i64>>) {
+    if x.n == 0 { return }
+    let nk: u64 = x.keys.len()
+    if nk > 0 {
+        let any_narrow: bool = false
+        let packed: Vec<Option<NarrowCol>> = Vec.with_capacity<Option<NarrowCol>>(nk)
+        for k in 0..nk {
+            let bounds: Option<(i64, i64)> = if k < x.ends.len() { x.ends[k] } else { .None }
+            let nc: Option<NarrowCol> = NarrowCol.pack(x.keys[k], bounds)
+            if nc is .Some(_) { any_narrow = true }
+            packed.push(move nc)
+        }
+        if any_narrow {
+            let wide_keys: Vec<Vec<i64>> = std.mem.take(mut x.keys)
+            let out: Vec<NarrowCol> = Vec.with_capacity<NarrowCol>(nk)
+            for k in 0..nk {
+                let wv: Vec<i64> = std.mem.replace<Vec<i64>>(mut wide_keys[k], [])
+                if std.mem.replace<Option<NarrowCol>>(mut packed[k], .None) is .Some(nc) {
+                    give_room(mut wv, mut rooms)
+                    out.push(move nc)
+                } else {
+                    out.push(NarrowCol.from_wide(move wv))
+                }
+            }
+            x.narrow_keys = move out
+        }
+    }
+    if x.rows.len() > 0 {
+        if all_single {
+            let wv: Vec<i64> = std.mem.take(mut x.rows)
+            give_room(mut wv, mut rooms)
+            x.narrow_rows = .Some(NarrowCol.from_const(x.n, 1))
+            x.single = true
+        } else if NarrowCol.pack(x.rows) is .Some(nc) {
+            let wv: Vec<i64> = std.mem.take(mut x.rows)
+            give_room(mut wv, mut rooms)
+            if nc.is_const_one() { x.single = true }
+            x.narrow_rows = .Some(move nc)
+        }
+    }
+    for s in mut x.states { s.narrow(mut rooms) }
+}

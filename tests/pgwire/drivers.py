@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import warnings
 
 from wire import PgServer
 
@@ -198,9 +199,167 @@ def run_asyncpg(port: int, token: str):
     print("[OK] Driver 3/6: asyncpg (binary Extended + prepared + 1D/2D arrays + type introspection + tx + pool)")
 
 
+def _check_sqlalchemy_sync(driver: str, port: int, token: str):
+    import sqlalchemy as sa
+    from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+
+    class Base(DeclarativeBase):
+        pass
+
+    class SaItem(Base):
+        __tablename__ = "t_sa_orm"
+        id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+        name: Mapped[str] = mapped_column(sa.String)
+
+    engine = sa.create_engine(
+        f"postgresql+{driver}://postgres:{token}@127.0.0.1:{port}/iceblood",
+        connect_args={"sslmode": "require"},
+    )
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as sc:
+            sc.execute(sa.text("CREATE OR REPLACE TABLE t_sa_orm (id INT PRIMARY KEY, name VARCHAR)"))
+        with engine.connect() as sc:
+            res = sc.execute(sa.text("SELECT id, name, amt FROM t_drv WHERE id = :id"), {"id": 2}).fetchall()
+            assert res == [(2, "beta", decimal.Decimal("-3.25"))], f"{driver}: {res}"
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", sa.exc.SAWarning)
+            insp = sa.inspect(engine)
+            assert insp.default_schema_name == "main", f"{driver} default_schema_name={insp.default_schema_name!r}"
+            assert "main" in insp.get_schema_names()
+            assert "t_drv" in insp.get_table_names()
+            assert "v_drv" in insp.get_view_names()
+            cols = insp.get_columns("t_drv")
+            assert [c["name"] for c in cols] == ["id", "name", "amt"], f"{driver} inspect columns={cols}"
+            assert isinstance(cols[0]["type"], sa.Integer), f"{driver} id type={cols[0]['type']!r}"
+            assert isinstance(cols[1]["type"], sa.String), f"{driver} name type={cols[1]['type']!r}"
+            assert isinstance(cols[2]["type"], sa.Numeric) and cols[2]["type"].precision == 10 and cols[2]["type"].scale == 2, f"{driver} amt type={cols[2]['type']!r}"
+            assert insp.get_pk_constraint("t_drv")["constrained_columns"] == []
+            assert insp.get_foreign_keys("t_drv") == []
+            assert insp.get_unique_constraints("t_drv") == []
+            assert insp.get_check_constraints("t_drv") == []
+            assert insp.get_indexes("t_drv") == []
+            vdef = insp.get_view_definition("v_drv")
+            assert vdef and "t_drv" in vdef, f"{driver} view def={vdef!r}"
+
+        # INSERT ... RETURNING + rollback in explicit transaction
+        with engine.connect() as sc:
+            ret = sc.execute(
+                sa.text("INSERT INTO t_drv VALUES (:id, :name, :amt) RETURNING id, name"),
+                {"id": 91, "name": f"ret_{driver}", "amt": decimal.Decimal("1.50")},
+            ).fetchall()
+            assert ret == [(91, f"ret_{driver}")], f"{driver} returning={ret}"
+            sc.rollback()
+        with engine.connect() as sc:
+            assert sc.execute(sa.text("SELECT COUNT(*) FROM t_drv WHERE id = 91")).scalar() == 0
+
+        # ORM round trip
+        with Session(engine) as sess:
+            sess.add(SaItem(id=1, name=f"orm_{driver}"))
+            sess.commit()
+        with Session(engine) as sess:
+            got = sess.execute(sa.select(SaItem).where(SaItem.id == 1)).scalar_one()
+            assert got.name == f"orm_{driver}", f"{driver} orm={got.name!r}"
+
+        # Server-side cursors (stream_results=True)
+        with engine.connect().execution_options(stream_results=True, max_row_buffer=1) as sc:
+            streamed = sc.execute(
+                sa.text("SELECT id, name FROM t_drv WHERE id >= :lo ORDER BY id"),
+                {"lo": 1},
+            ).fetchall()
+            assert streamed == [(1, "alpha"), (2, "beta"), (3, "gamma")], f"{driver} cursor={streamed}"
+    finally:
+        engine.dispose()
+
+
+def _check_sqlalchemy_asyncpg(port: int, token: str):
+    import sqlalchemy as sa
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+    class Base(DeclarativeBase):
+        pass
+
+    class SaItem(Base):
+        __tablename__ = "t_sa_orm"
+        id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+        name: Mapped[str] = mapped_column(sa.String)
+
+    async def go():
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        engine = create_async_engine(
+            f"postgresql+asyncpg://postgres:{token}@127.0.0.1:{port}/iceblood",
+            connect_args={"ssl": ctx},
+        )
+        try:
+            async with engine.connect() as ac:
+                ac_auto = await ac.execution_options(isolation_level="AUTOCOMMIT")
+                await ac_auto.execute(sa.text("CREATE OR REPLACE TABLE t_sa_orm (id INT PRIMARY KEY, name VARCHAR)"))
+            async with engine.connect() as ac:
+                res = (await ac.execute(sa.text("SELECT id, name, amt FROM t_drv WHERE id = :id"), {"id": 2})).fetchall()
+                assert res == [(2, "beta", decimal.Decimal("-3.25"))], f"asyncpg: {res}"
+
+            def do_inspect(sync_conn):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", sa.exc.SAWarning)
+                    insp = sa.inspect(sync_conn)
+                    assert insp.default_schema_name == "main", f"asyncpg default_schema_name={insp.default_schema_name!r}"
+                    assert "main" in insp.get_schema_names()
+                    assert "t_drv" in insp.get_table_names()
+                    assert "v_drv" in insp.get_view_names()
+                    cols = insp.get_columns("t_drv")
+                    assert [c["name"] for c in cols] == ["id", "name", "amt"], f"asyncpg inspect columns={cols}"
+                    assert isinstance(cols[0]["type"], sa.Integer), f"asyncpg id type={cols[0]['type']!r}"
+                    assert isinstance(cols[1]["type"], sa.String), f"asyncpg name type={cols[1]['type']!r}"
+                    assert isinstance(cols[2]["type"], sa.Numeric) and cols[2]["type"].precision == 10 and cols[2]["type"].scale == 2, f"asyncpg amt type={cols[2]['type']!r}"
+                    assert insp.get_pk_constraint("t_drv")["constrained_columns"] == []
+                    assert insp.get_foreign_keys("t_drv") == []
+                    assert insp.get_unique_constraints("t_drv") == []
+                    assert insp.get_check_constraints("t_drv") == []
+                    assert insp.get_indexes("t_drv") == []
+                    vdef = insp.get_view_definition("v_drv")
+                    assert vdef and "t_drv" in vdef, f"asyncpg view def={vdef!r}"
+
+            async with engine.connect() as ac:
+                await ac.run_sync(do_inspect)
+
+            # INSERT ... RETURNING + rollback
+            async with engine.connect() as ac:
+                ret = (await ac.execute(
+                    sa.text("INSERT INTO t_drv VALUES (:id, :name, :amt) RETURNING id, name"),
+                    {"id": 92, "name": "ret_asyncpg", "amt": decimal.Decimal("1.50")},
+                )).fetchall()
+                assert ret == [(92, "ret_asyncpg")], f"asyncpg returning={ret}"
+                await ac.rollback()
+            async with engine.connect() as ac:
+                assert (await ac.execute(sa.text("SELECT COUNT(*) FROM t_drv WHERE id = 92"))).scalar() == 0
+
+            # ORM round trip
+            async with AsyncSession(engine) as sess:
+                sess.add(SaItem(id=1, name="orm_asyncpg"))
+                await sess.commit()
+            async with AsyncSession(engine) as sess:
+                got = (await sess.execute(sa.select(SaItem).where(SaItem.id == 1))).scalar_one()
+                assert got.name == "orm_asyncpg", f"asyncpg orm={got.name!r}"
+
+            # Server-side cursors (stream_results=True)
+            async with engine.connect() as ac:
+                sc = await ac.execution_options(stream_results=True, max_row_buffer=1)
+                res = await sc.stream(
+                    sa.text("SELECT id, name FROM t_drv WHERE id >= :lo ORDER BY id"),
+                    {"lo": 1},
+                )
+                streamed = await res.fetchall()
+                assert streamed == [(1, "alpha"), (2, "beta"), (3, "gamma")], f"asyncpg cursor={streamed}"
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+
 def run_psycopg2_sqlalchemy(port: int, token: str):
     import psycopg2
-    import sqlalchemy as sa
 
     # psycopg2 direct
     conn = psycopg2.connect(
@@ -214,28 +373,11 @@ def run_psycopg2_sqlalchemy(port: int, token: str):
     finally:
         conn.close()
 
-    # SQLAlchemy 2.x engine: startup probes + full schema/table/view/column/constraint inspect() reflection
-    engine = sa.create_engine(
-        f"postgresql+psycopg2://postgres:{token}@127.0.0.1:{port}/iceblood",
-        connect_args={"sslmode": "require"},
-    )
-    try:
-        with engine.connect() as sc:
-            res = sc.execute(sa.text("SELECT id, name, amt FROM t_drv WHERE id = :id"), {"id": 2}).fetchall()
-            assert res == [(2, "beta", decimal.Decimal("-3.25"))]
-        insp = sa.inspect(engine)
-        assert insp.default_schema_name == "main", f"default_schema_name={insp.default_schema_name!r}"
-        assert "main" in insp.get_schema_names()
-        assert "t_drv" in insp.get_table_names()
-        assert "v_drv" in insp.get_view_names()
-        cols = insp.get_columns("t_drv")
-        assert [c["name"] for c in cols] == ["id", "name", "amt"], f"inspect columns={cols}"
-        assert insp.get_pk_constraint("t_drv")["constrained_columns"] == []
-        assert insp.get_foreign_keys("t_drv") == []
-        assert insp.get_indexes("t_drv") == []
-    finally:
-        engine.dispose()
-    print("[OK] Driver 4/6: psycopg2 + SQLAlchemy 2.x (startup probes + inspect() reflection + parameterized SQL + tx)")
+    # SQLAlchemy 2.x across psycopg2, psycopg (v3), and asyncpg
+    _check_sqlalchemy_sync("psycopg2", port, token)
+    _check_sqlalchemy_sync("psycopg", port, token)
+    _check_sqlalchemy_asyncpg(port, token)
+    print("[OK] Driver 4/6: SQLAlchemy 2.x on psycopg2, psycopg3, and asyncpg (connect + inspect + ORM + params + RETURNING + tx rollback + cursors)")
 
 
 def run_node_pg(port: int, token: str):

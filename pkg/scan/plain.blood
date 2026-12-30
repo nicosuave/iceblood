@@ -267,6 +267,9 @@ priv fn plain_file(name: str, size: u64, tag: str, end: Vec<u8>) -> PlainFile {
     PlainFile { name: if objstore.is_local(name) { objstore.local_path(name).clone() } else { name.clone() }, url: tag.clone(), size: size, end: end.clone() }
 }
 
+/// Pins each file's URL in place of its version tag so duplicates get distinct scan URLs.
+pub fn pin_files(mut files: Vec<PlainFile>) { number_places(mut files) }
+
 /// Gives each file the URL to read it by, in place of its tag, so that no two are alike.
 priv fn number_places(mut files: Vec<PlainFile>) {
     let unique: bool = for i in 1..files.len() {
@@ -371,8 +374,20 @@ pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Optio
     let metas: Vec<std.sync.Shared<parquet.FileMetaData>> = Vec.new_linear<std.sync.Shared<parquet.FileMetaData>>()
     let which: Vec<u64> = [0 for _ in files]
     let lacking: Vec<u64> = []
+    let lacking_of: Vec<(u64, u64)> = []
+    let hit_by_key: Map<str, u64> = Map.new()
+    let lack_by_key: Map<str, u64> = Map.new()
     let names: Vec<str> = if mentioned is .Some(ns) { ns.clone() } else { [] }
     for i in 0..files.len() {
+        let key: str = objstore.version_key(files[i].url)
+        if hit_by_key.lookup(key) is .Some(mi) {
+            which[i] = mi
+            continue
+        }
+        if lack_by_key.lookup(key) is .Some(li) {
+            lacking_of.push((i, li))
+            continue
+        }
         if objstore.is_local(files[i].url) && pool.footer(files[i].url) is .Some(m) {
             let more: Option<Vec<str>> = m.with(|x: parquet.FileMetaData| -> Option<Vec<str>> {
                 if x.has_leaves(.None) || mentioned is .Some(ns) && (ns.len() == 0 && ids.len() == 0 || x.has_leaves(.Some(leaves_matching(x, ns, ids)))) { .None } else { .Some(if x.row_groups.len() * x.leaves.len() <= MOST_CHUNKS { leaf_names(x) } else { decoded_names(x) }) }
@@ -383,11 +398,15 @@ pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Optio
                 for n in had { if !names.contains(n) { names.push(n.clone()) } }
                 std.sync.Shared.release<parquet.FileMetaData>(move m)
             } else {
-                which[i] = metas.len()
+                let mi: u64 = metas.len()
+                hit_by_key.insert(move key, mi)
+                which[i] = mi
                 metas.push_linear(move m)
                 continue
             }
         }
+        let li: u64 = lacking.len()
+        lack_by_key.insert(move key, li)
         lacking.push(i)
     }
     let read: Result<Vec<parquet.FileMetaData>, ScanError> = try read_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: files[i].end.clone() } for i in lacking], pool, false, if mentioned is .Some(_) { .Some(move names) } else { .None }, ids)
@@ -399,15 +418,19 @@ pub fn open_footers(files: Vec<PlainFile>, pool: objstore.Pool, mentioned: Optio
             fail e
         }
     }
+    let lack_slots: Vec<u64> = Vec.with_capacity<u64>(lacking.len())
     let k: u64 = 0
     for m in move news {
         let i: u64 = lacking[k]
         k += 1
         let own: std.sync.Shared<parquet.FileMetaData> = std.sync.Shared.new<parquet.FileMetaData>(move m)
         if objstore.is_local(files[i].url) { pool.keep_footer(files[i].url, own) }
-        out.which[i] = out.metas.len()
+        let mi: u64 = out.metas.len()
+        out.which[i] = mi
+        lack_slots.push(mi)
         out.metas.push_linear(move own)
     }
+    for (i, li) in lacking_of { out.which[i] = lack_slots[li] }
     out
 }
 
@@ -1023,14 +1046,49 @@ pub fn ids_mentioned(t: tabular.Table, mentioned: Option<Vec<str>>) -> Option<Ve
     .Some([f.id for f in t.fields if leaf_path(std.text.lower(f.name)).any(|p: str| -> bool { set.lookup(p) is .Some(_) })])
 }
 
+/// Maximum unique Parquet footers held simultaneously by [[measure_all]].
+priv const MEASURE_BATCH: u64 = 1024
+
 /// [[measure]] for `files[i]` of each `i` in `which` and the columns `ids`, for which their footers are read.
 pub fn measure_all(t: tabular.Table, mut files: Vec<tabular.Entry>, which: Vec<u64>, ids: Vec<i32>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    if which.len() == 0 { return }
     let names: Vec<str> = []
     for f in t.fields { if ids.contains(f.id) { names.push(f.name.clone()); names.append_cloned(t.aliases_of(f.id)) } }
-    let metas: OpenFooters = open_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: [] } for i in which], pool, .Some(move names))?
-    defer metas.free()
     let some: Option<Vec<i32>> = .Some(ids.clone())
-    for j in 0..which.len() { metas.with<()>(j, |m: parquet.FileMetaData| { measure(t, m, mut files[which[j]], some) }) }
+    // Deduplicate repeated versioned URLs so a file listed many times is fetched and measured once,
+    // and process unique files in bounded batches so large file sets never hold all footers at once.
+    let unique: Vec<u64> = []
+    let dups: Vec<(u64, u64)> = []
+    let seen: Map<str, u64> = Map.new()
+    for i in which {
+        let key: str = objstore.version_key(files[i].url)
+        match seen.lookup(key) {
+            .Some(src) => dups.push((i, src)),
+            .None => {
+                seen.insert(move key, i)
+                unique.push(i)
+            }
+        }
+    }
+    let at: u64 = 0
+    while at < unique.len() {
+        let end: u64 = std.num.min(at + MEASURE_BATCH, unique.len())
+        let batch: Vec<u64> = unique[at..end].to_vec()
+        let metas: OpenFooters = open_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: [] } for i in batch], pool, .Some(names.clone()))?
+        for j in 0..batch.len() { metas.with<()>(j, |m: parquet.FileMetaData| { measure(t, m, mut files[batch[j]], some) }) }
+        metas.free()
+        at = end
+    }
+    for (dst, src) in dups {
+        files[dst].rows = files[src].rows
+        files[dst].counted = files[src].counted
+        files[dst].sizes = files[src].sizes.clone()
+        files[dst].groups = files[src].groups
+        files[dst].one_group = files[src].one_group
+        files[dst].long = files[src].long.clone()
+        files[dst].spelled = files[src].spelled.clone()
+        files[dst].bounds = files[src].bounds.clone()
+    }
 }
 
 /// Reads Parquet footers for Iceberg candidate files `which` and updates `files[i].bounds` with exact text

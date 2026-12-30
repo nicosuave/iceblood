@@ -205,7 +205,7 @@ def run(binary: str):
             c.query("SET statement_timeout = '50ms'")
             assert [parse_data_row(b) for t, b in c.query("SHOW statement_timeout") if t == b"D"] == [[b"50ms"]]
             t0 = time.monotonic()
-            msgs = c.query("SELECT COUNT(*) FROM range(5000) a CROSS JOIN range(5000) b WHERE (a.range * 7 + b.range * 13) % 97 = 0")
+            msgs = c.query("SELECT COUNT(*) FROM range(25000) a CROSS JOIN range(25000) b WHERE (a.range * 7 + b.range * 13) % 97 = 0")
             elapsed = time.monotonic() - t0
             errs = [parse_error_fields(b) for t, b in msgs if t == b"E"]
             assert errs and errs[0]["C"] == "57014", f"expected 57014 on statement_timeout, got {errs}"

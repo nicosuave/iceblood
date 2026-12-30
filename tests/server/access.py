@@ -492,7 +492,7 @@ def run():
     # View invoker rights: alice has `select` on v_secret and v_join, NOT on hr.payroll
     for vname in ["v_secret", "v_join"]:
         s1, _, d1, e1 = http_query(http_port, alice_key, f"SELECT * FROM {vname}")
-        check(f"view invoker rights blocks alice on {vname}", s1 == 404 and (e1 or {}).get("sqlstate") == "42P01" and "90000" not in d1.decode(errors="replace"), (s1, e1))
+        check(f"view invoker rights blocks alice on {vname}", s1 == 403 and (e1 or {}).get("sqlstate") == "42501" and not any(t in d1.decode(errors="replace") for t in ("90000", "payroll")), (s1, e1))
 
     # Bob has NO right on v_a -> indistinguishable from missing table
     check_indistinguishable_http("bob on view v_a", bob_key, "SELECT * FROM v_a", "SELECT * FROM no_such_view", "v_a", "no_such_view")

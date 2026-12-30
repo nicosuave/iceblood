@@ -48,6 +48,10 @@ pub enum PgCompatAction {
     Forbidden { sqlstate: str, message: str }
     /// `asyncpg` `WITH RECURSIVE typeinfo_tree(...)` built-in type introspection query.
     AsyncpgTypeIntro
+    /// `DECLARE <name> [BINARY] [NO SCROLL] CURSOR [WITHOUT HOLD] FOR <query>`.
+    DeclareCursor { name: str, query_sql: str, binary: bool }
+    /// `FETCH [FORWARD] [<count> | ALL | NEXT] [FROM | IN] <name>` (`count < 0` means ALL).
+    FetchCursor { name: str, count: i64 }
 }
 
 /// Initializes the 15 standard PostgreSQL startup `ParameterStatus` GUCs on a new session
@@ -329,6 +333,15 @@ pub fn pg_classify_compat(raw_sql: str, sess: pgwire.SessionState, pid: i32) -> 
         if std.text.upper(rest0.trim()) == "ALL" { return .LocalUtility { tag: "CLOSE CURSOR ALL", close_all_portals: true } }
         return .LocalUtility { tag: "CLOSE CURSOR", close_portal_name: .Some(pg_name_of(rest0)) }
     }
+    if kw0 == "DECLARE" {
+        return handle_pg_declare(rest0)
+    }
+    if kw0 == "FETCH" {
+        return handle_pg_fetch(rest0)
+    }
+    if kw0 == "MOVE" {
+        return .Forbidden { sqlstate: "0A000", message: "MOVE is not supported" }
+    }
 
     // 3. COPY TO STDOUT / COPY FROM STDIN (forbid server filesystem / PROGRAM COPY over PG wire)
     if kw0 == "COPY" {
@@ -350,6 +363,149 @@ pub fn pg_classify_compat(raw_sql: str, sess: pgwire.SessionState, pid: i32) -> 
 
 /// A name as PostgreSQL reads it: in lower case unless it is quoted.
 priv fn pg_name_of(raw: str) -> str { if raw.trim().starts_with("\"") { unquote_sql_val(raw) } else { std.text.lower(raw.trim()) } }
+
+/// Scans one SQL identifier (quoted or bare) from `s` starting at byte `at`. Returns `(name, next_byte)`.
+priv fn scan_pg_cursor_ident(s: str, at: u64) -> Option<(str, u64)> {
+    let b: [u8] = std.bytes.of_str(s)
+    let i: u64 = skip_sql_ws(b, at)
+    if i >= b.len() { return .None }
+    if b[i] == '"' {
+        let start: u64 = i
+        i += 1
+        while i < b.len() {
+            if b[i] == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' { i += 2; continue }
+                i += 1
+                return .Some((unquote_sql_val(s[start..i]), i))
+            }
+            i += 1
+        }
+        return .None
+    }
+    let start: u64 = i
+    while i < b.len() && (is_sql_ident_char(b[i]) || b[i] == '$') { i += 1 }
+    if i == start { return .None }
+    .Some((std.text.lower(s[start..i]), i))
+}
+
+/// Parses `DECLARE <name> [BINARY] [ASENSITIVE|INSENSITIVE] [[NO] SCROLL] CURSOR [{WITH|WITHOUT} HOLD] FOR <query>`.
+priv fn handle_pg_declare(rest: str) -> PgCompatAction {
+    let .Some((cname, pos)) = scan_pg_cursor_ident(rest, 0) else {
+        return .Forbidden { sqlstate: "42601", message: "DECLARE needs a cursor name" }
+    }
+    let binary: bool = false
+    let saw_cursor: bool = false
+    let i: u64 = pos
+    let b: [u8] = std.bytes.of_str(rest)
+    loop {
+        i = skip_sql_ws(b, i)
+        if i >= b.len() { return .Forbidden { sqlstate: "42601", message: "DECLARE needs CURSOR FOR <query>" } }
+        let ws: u64 = i
+        while i < b.len() && is_sql_ident_char(b[i]) { i += 1 }
+        if i == ws { return .Forbidden { sqlstate: "42601", message: "syntax error in DECLARE CURSOR" } }
+        let kw: str = std.text.upper(rest[ws..i])
+        match kw {
+            "BINARY" => { binary = true }
+            "ASENSITIVE" | "INSENSITIVE" => {}
+            "NO" => {
+                let n0: u64 = skip_sql_ws(b, i)
+                let n1: u64 = n0
+                while n1 < b.len() && is_sql_ident_char(b[n1]) { n1 += 1 }
+                if std.text.upper(rest[n0..n1]) != "SCROLL" {
+                    return .Forbidden { sqlstate: "42601", message: "expected SCROLL after NO in DECLARE" }
+                }
+                i = n1
+            }
+            "SCROLL" => return .Forbidden { sqlstate: "0A000", message: "SCROLL cursors are not supported" },
+            "CURSOR" => { saw_cursor = true }
+            "WITHOUT" => {
+                let n0: u64 = skip_sql_ws(b, i)
+                let n1: u64 = n0
+                while n1 < b.len() && is_sql_ident_char(b[n1]) { n1 += 1 }
+                if std.text.upper(rest[n0..n1]) != "HOLD" {
+                    return .Forbidden { sqlstate: "42601", message: "expected HOLD after WITHOUT in DECLARE" }
+                }
+                i = n1
+            }
+            "WITH" => return .Forbidden { sqlstate: "0A000", message: "WITH HOLD cursors are not supported" },
+            "FOR" => {
+                if !saw_cursor { return .Forbidden { sqlstate: "42601", message: "expected CURSOR before FOR in DECLARE" } }
+                let q: str = rest[i..rest.len()].trim().clone()
+                if q.len() == 0 { return .Forbidden { sqlstate: "42601", message: "DECLARE FOR needs a query" } }
+                return .DeclareCursor { name: cname, query_sql: pg_normalize_sql(q), binary: binary }
+            }
+            _ => return .Forbidden { sqlstate: "42601", message: "unexpected \"$kw\" in DECLARE CURSOR" },
+        }
+    }
+}
+
+/// Parses `FETCH [FORWARD] [<count> | ALL | NEXT] [FROM | IN] <name>`.
+priv fn handle_pg_fetch(rest: str) -> PgCompatAction {
+    let b: [u8] = std.bytes.of_str(rest)
+    let i: u64 = skip_sql_ws(b, 0)
+    if i >= b.len() { return .Forbidden { sqlstate: "42601", message: "FETCH needs a cursor name" } }
+    let count: i64 = 1
+    let saw_dir: bool = false
+    let saw_from: bool = false
+    let cname: Option<str> = .None
+    loop {
+        i = skip_sql_ws(b, i)
+        if i >= b.len() { break }
+        if saw_from {
+            let .Some((nm, after)) = scan_pg_cursor_ident(rest, i) else {
+                return .Forbidden { sqlstate: "42601", message: "FETCH needs a cursor name" }
+            }
+            cname = .Some(nm)
+            i = skip_sql_ws(b, after)
+            break
+        }
+        if b[i] == '"' {
+            let .Some((nm, after)) = scan_pg_cursor_ident(rest, i) else {
+                return .Forbidden { sqlstate: "42601", message: "invalid cursor name in FETCH" }
+            }
+            cname = .Some(nm)
+            i = skip_sql_ws(b, after)
+            break
+        }
+        if b[i] == '-' || (b[i] >= '0' && b[i] <= '9') {
+            let ns: u64 = i
+            if b[i] == '-' { i += 1 }
+            while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+            let n: i64 = std.num.parse_i64(rest[ns..i]) catch { std.Malformed { .. } | std.Overflow { .. } => return .Forbidden { sqlstate: "42601", message: "invalid count in FETCH" } }
+            if n < 0 { return .Forbidden { sqlstate: "0A000", message: "backward FETCH is not supported" } }
+            count = n
+            saw_dir = true
+            continue
+        }
+        let ws: u64 = i
+        while i < b.len() && (is_sql_ident_char(b[i]) || b[i] == '$') { i += 1 }
+        if i == ws { return .Forbidden { sqlstate: "42601", message: "syntax error in FETCH" } }
+        let raw_tok: str = rest[ws..i].clone()
+        let kw: str = std.text.upper(raw_tok)
+        match kw {
+            "FORWARD" => { saw_dir = true }
+            "NEXT" => { count = 1; saw_dir = true }
+            "ALL" => { count = -1; saw_dir = true }
+            "FROM" | "IN" => { saw_from = true }
+            "BACKWARD" | "PRIOR" | "FIRST" | "LAST" | "ABSOLUTE" | "RELATIVE" => {
+                return .Forbidden { sqlstate: "0A000", message: "FETCH $kw is not supported" }
+            }
+            _ => {
+                let tail: u64 = skip_sql_ws(b, i)
+                if tail == b.len() {
+                    cname = .Some(std.text.lower(raw_tok))
+                    i = tail
+                    break
+                }
+                return .Forbidden { sqlstate: "42601", message: "unexpected \"$raw_tok\" in FETCH" }
+            }
+        }
+    }
+    if i < b.len() { return .Forbidden { sqlstate: "42601", message: "unexpected trailing tokens in FETCH" } }
+    let .Some(name) = cname else { return .Forbidden { sqlstate: "42601", message: "FETCH needs a cursor name" } }
+    let _ = saw_dir
+    .FetchCursor { name: name, count: count }
+}
 
 /// Statements about transactions and settings. `.None` if the engine is to deal with it.
 priv fn pg_control(word: str, text: str, sess: pgwire.SessionState) -> Option<PgCompatAction> fails { pgwire.ErrorInfo } {
@@ -871,9 +1027,8 @@ priv fn scan_pg_type_name(raw: str, b: [u8], start: u64) -> (u64, str, bool, boo
 /// Maps PG-only OID/reg* type names (and any `pg_catalog.<type>` cast) to DuckDB/iceblood equivalents.
 priv fn map_pg_type_cast(name: str, is_arr: bool, had_pg: bool) -> Option<(str, bool)> {
     let (mapped, use_try): (str, bool) = match name {
-        "regclass" => ("BIGINT", true),
         "oid" => ("BIGINT", true),
-        "regtype" | "regnamespace" | "regproc" | "regprocedure" | "regrole" | "regconfig" => ("VARCHAR", false),
+        "regnamespace" | "regproc" | "regprocedure" | "regrole" | "regconfig" => ("VARCHAR", false),
         "text" | "varchar" | "bpchar" | "char" | "name" if had_pg => ("VARCHAR", false),
         "bool" if had_pg => ("BOOLEAN", false),
         "int2" if had_pg => ("SMALLINT", false),
@@ -1137,6 +1292,8 @@ priv fn pg_builtin_type_info(oid: u32) -> Option<(str, str)> {
         1560 => .Some(("bit", "bit")),
         1562 => .Some(("varbit", "bit varying")),
         1700 => .Some(("numeric", "numeric")),
+        2205 => .Some(("regclass", "regclass")),
+        2206 => .Some(("regtype", "regtype")),
         2950 => .Some(("uuid", "uuid")),
         3802 => .Some(("jsonb", "jsonb")),
         199 => .Some(("_json", "json[]")),
@@ -1162,6 +1319,8 @@ priv fn pg_builtin_type_info(oid: u32) -> Option<(str, str)> {
         1270 => .Some(("_timetz", "time with time zone[]")),
         1561 => .Some(("_bit", "bit[]")),
         1563 => .Some(("_varbit", "bit varying[]")),
+        2210 => .Some(("_regclass", "regclass[]")),
+        2211 => .Some(("_regtype", "regtype[]")),
         2951 => .Some(("_uuid", "uuid[]")),
         3807 => .Some(("_jsonb", "jsonb[]")),
         _ => .None,

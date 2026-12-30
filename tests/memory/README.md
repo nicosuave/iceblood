@@ -18,6 +18,13 @@ appends time, peak `RssAnon` and answer to a file. `--report` lists the queries 
 more than 10%, or is slower. iceblood maps local files, whose pages aren't in `RssAnon`, while DuckDB reads them into its buffers.
 
 ```sh
+python tests/memory/full_machine.py ./iceblood
+```
+
+`full_machine.py` runs a join that outgrows the machine with the default `--memory`, alone and beside a process that holds a third of the
+memory. It has to fail with `out of memory` before the kernel kills it. Linux only, about 15 seconds, and all but 2% of the memory.
+
+```sh
 python tests/memory/writes.py ./iceblood results.jsonl --tpch LAKE [--memory 1000 500] [--only sorted] [--timeout 900]
 ```
 

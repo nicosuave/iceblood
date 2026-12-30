@@ -1,0 +1,632 @@
+/// Symlink manifest external tables (`WITH (format = '...', location = '...', input_format = 'symlink')`).
+///
+/// Manifest files under `location` (skipping names starting with `_` or `.`) are discovered when the table is opened,
+/// while reading their contents is deferred until after predicate pushdown so partition filters read only matching
+/// folders' manifests and only the data files they list.
+namespace engine
+
+priv const SYMLINK_INPUT_FORMAT: str = "symlink"
+priv const HIVE_SYMLINK_CLASS: str = "org.apache.hadoop.hive.ql.io.symlinktextinputformat"
+
+/// Maximum length in bytes of a single line in a symlink manifest.
+priv const MAX_MANIFEST_LINE: u64 = 16_384
+/// Manifests up to this size are fetched whole in parallel batches; larger remote manifests are probed and streamed.
+priv const SMALL_MANIFEST_BYTES: u64 = 262_144
+/// Initial probe size for large remote manifests and chunk size for local streaming.
+priv const MANIFEST_CHUNK_BYTES: u64 = 65_536
+/// Range chunk size when streaming large remote manifests after the initial probe succeeds.
+priv const REMOTE_STREAM_CHUNK: u64 = 2_097_152
+/// Maximum bytes of small remote manifests requested in a single parallel batch.
+priv const SMALL_BATCH_BYTES: u64 = 8_388_608
+/// Maximum number of small remote manifests requested in a single parallel batch.
+priv const SMALL_BATCH_FILES: u64 = 256
+/// Maximum number of unique target URLs checked per `pool.ends` batch.
+priv const TARGET_STAT_BATCH: u64 = 4096
+/// Per-entry overhead in bytes charged against `--memory` for each listed path.
+priv const ENTRY_MEM_OVERHEAD: u64 = 384
+
+/// Normalizes and validates an external table `input_format` value.
+priv fn external_input_format(raw: str) -> str fails { Error } {
+    let low: str = std.text.lower(raw.trim())
+    if low == SYMLINK_INPUT_FORMAT || low == HIVE_SYMLINK_CLASS { return SYMLINK_INPUT_FORMAT.clone() }
+    fail .Unsupported { what: "external table input_format '$raw'; supported input_format is 'symlink' (or 'org.apache.hadoop.hive.ql.io.SymlinkTextInputFormat')" }
+}
+
+/// Deferred state for a symlink manifest table awaiting partition predicates from the optimizer.
+pub struct SymlinkPending {
+    priv path: Vec<str>,
+    priv table: tabular.Table,
+    priv ext: tabular.External,
+    priv manifests: Vec<scan.PlainFile>,
+    priv part_ids: Vec<i32>,
+    priv data_cols: Vec<(str, str)>,
+    priv hive_types: Vec<(str, tabular.Type, str)>,
+    priv manifest_hive: Vec<Constant>,
+    priv part_entries: Vec<tabular.Entry>,
+}
+
+/// Whether any table in `tables` is a symlink table whose manifests have not been read yet.
+priv fn has_pending_symlinks(tables: Vec<TableInfo>) -> bool {
+    tables.any(|t: TableInfo| -> bool { t.symlink.len() > 0 })
+}
+
+/// Lists symlink manifest files under `ext.location`, validates their partition paths, and emits a stub [[TableInfo]]
+/// whose manifest bodies are read after predicate pushdown in [[resolve_symlinks]].
+priv fn open_symlink_table(path: Vec<str>, table: tabular.Table, ext: tabular.External, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    may_open(lake)?
+    let patterns: Vec<str> = allowed_patterns(lake.lockdown, [ext.location.clone()]) catch { e => fail located("", e) }
+    let top: Vec<tabular.Field> = [f.clone() for f in table.fields if !f.inside && !f.hidden]
+    let manifests: Vec<scan.PlainFile> = find_symlink_manifests(patterns, ext.location, pool, lake.lockdown)?
+    let origin: TableOrigin = origin_for_path(path, lake)
+    if manifests.len() == 0 {
+        let empty: sql.Query = empty_external_query(top) catch { e => fail located("", e) }
+        out.push(TableInfo { path: path.clone(), table: table.clone(), instead: [move empty], origin: move origin })
+        return
+    }
+    let part_ids: Vec<i32> = if table.specs.len() > 0 { [pf.source_id for pf in table.specs[0].fields] } else { [] }
+    let rel_paths: Vec<str> = [manifest_part_source(ext.location, m.name, top, part_ids) for m in manifests]
+    let keys: Vec<str> = keys_of_all(rel_paths)
+    let told: Vec<i32> = [f.id for f in top if !part_ids.contains(f.id) && keys.contains(f.name) && type_called(field_type_text(f)) is .Some(_)]
+    if part_ids.len() + told.len() < top.len() { part_ids.append_copy(told) }
+    let data_cols: Vec<(str, str)> = []
+    let hive_types: Vec<(str, tabular.Type, str)> = []
+    for f in top {
+        let typ_sql: str = field_type_text(f)
+        if part_ids.contains(f.id) {
+            let .Some(ht) = type_called(typ_sql) else { fail said("external table partition column ${f.name} can't have the type $typ_sql") }
+            hive_types.push((f.name.clone(), ht, width_called(typ_sql)))
+        } else {
+            data_cols.push((f.name.clone(), csv_type_name(typ_sql)))
+        }
+    }
+    let fopt = FileOptions { hive: .Some(hive_types.len() > 0), hive_types: hive_types.clone(), hive_guess: false, allow_empty: true }
+    let pseudo: Vec<scan.PlainFile> = [scan.PlainFile { name: rel_paths[i].clone(), url: "", size: 0, end: [] } for i in 0..manifests.len()]
+    let manifest_hive: Vec<Constant> = hive_columns(pseudo, fopt) catch { e => fail located("", e) }
+    let (stub_table, part_entries) = build_symlink_stub(table, top, part_ids, manifest_hive, manifests.len())
+    let pending = SymlinkPending {
+        path: path.clone(),
+        table: table.clone(),
+        ext: ext.clone(),
+        manifests: move manifests,
+        part_ids: move part_ids,
+        data_cols: move data_cols,
+        hive_types: move hive_types,
+        manifest_hive: move manifest_hive,
+        part_entries: move part_entries,
+    }
+    out.push(TableInfo { path: path.clone(), table: move stub_table, symlink: [move pending], origin: move origin })
+}
+
+/// Builds the placeholder table with identity partition spec over `part_ids` and one partition-only entry per manifest.
+priv fn build_symlink_stub(table: tabular.Table, top: Vec<tabular.Field>, part_ids: Vec<i32>, manifest_hive: Vec<Constant>, count: u64) -> (tabular.Table, Vec<tabular.Entry>) {
+    let stub: tabular.Table = table.clone()
+    stub.snapshot = .None
+    let spec_fields: Vec<tabular.PartField> = []
+    let const_idx: Vec<Option<u64>> = []
+    for i in 0..part_ids.len() {
+        let pid: i32 = part_ids[i]
+        let pname: str = ""
+        for f in top { if f.id == pid { pname = f.name.clone(); break } }
+        spec_fields.push(tabular.PartField { source_id: pid, field_id: 1000 + i.to_i32(), transform: .Identity })
+        let found: Option<u64> = .None
+        for c in 0..manifest_hive.len() { if std.text.eq_ignore_ascii_case(manifest_hive[c].name, pname) { found = .Some(c); break } }
+        const_idx.push(found)
+    }
+    stub.specs = [tabular.PartSpec { id: 0, fields: move spec_fields }]
+    let entries: Vec<tabular.Entry> = Vec.with_capacity<tabular.Entry>(count)
+    for m in 0..count {
+        let vals: Vec<tabular.Datum> = [if ci is .Some(c) { manifest_hive[c].values[m].clone() } else { .Unsaid } for ci in const_idx]
+        entries.push(tabular.Entry {
+            content: .Data, url: "", format: "", spec_id: 0, partition: move vals, rows: 0, size: 0, seq: 0,
+            bounds: [], equality_ids: [], referenced: .None, blob_at: 0, blob_len: 0, counted: false,
+        })
+    }
+    (move stub, move entries)
+}
+
+/// Discovers non-hidden manifest files below `location`, checks lockdown on each, and sorts them by path.
+priv fn find_symlink_manifests(patterns: Vec<str>, location: str, pool: objstore.Pool, ld: Lockdown) -> Vec<scan.PlainFile> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let found: Vec<scan.PlainFile> = scan.find_files(patterns, "", true, pool) catch { e => fail located("", file_error(e)) }
+    let base: str = clean_base(location)
+    let kept: Vec<scan.PlainFile> = []
+    let seen: Set<str> = Set.new()
+    for f in move found {
+        if is_hidden_manifest(base, f.name) { continue }
+        if seen.insert(f.name.clone()) { kept.push(move f) }
+    }
+    check_plain_files_exec(ld, kept) catch { e => fail located("", e) }
+    kept.sort_by { (a: scan.PlainFile, b: scan.PlainFile) -> Ordering => a.name.cmp(b.name) }
+    kept
+}
+
+/// Normalizes a base location path/URL without trailing slashes for relative-path checks.
+priv fn clean_base(loc: str) -> str {
+    let s: str = if objstore.is_local(loc) { objstore.slashed(objstore.local_path(loc).clone()) } else { objstore.plain_url(loc) }
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+/// Returns the portion of `path` below `base`, or `.None` if `path` equals `base` or does not lie under it.
+priv fn relative_below(base: str, path: str) -> Option<str> {
+    let p: str = if objstore.is_local(path) { objstore.slashed(objstore.local_path(path).clone()) } else { objstore.plain_url(path) }
+    if p == base { return .None }
+    let prefix: str = if base.ends_with("/") { base.clone() } else { "$base/" }
+    if p.starts_with(prefix) { .Some(p[prefix.len()..p.len()].clone()) } else { .None }
+}
+
+/// Whether `path` has any component below `base` (or its own basename when `path == base`) starting with `_` or `.`.
+priv fn is_hidden_manifest(base: str, path: str) -> bool {
+    if relative_below(base, path) is .Some(rel) {
+        for seg in rel.split("/") {
+            if seg.len() > 0 && (seg.byte(0) == '_' || seg.byte(0) == '.') { return true }
+        }
+        return false
+    }
+    let name: str = file_basename(path)
+    name.len() > 0 && (name.byte(0) == '_' || name.byte(0) == '.')
+}
+
+priv fn file_basename(path: str) -> str {
+    let slash: Option<u64> = (try path.rfind("/")).ok()
+    match slash { .Some(at) => path[at + 1..path.len()].clone(), .None => path.clone() }
+}
+
+/// Path string whose `key=value` directories provide partition values for manifest `full`.
+/// Prefers the path relative to `location` so parent directories above `location` cannot shadow partition keys;
+/// falls back to `full` when `location` itself points inside a `key=value` partition folder.
+priv fn manifest_part_source(location: str, full: str, top: Vec<tabular.Field>, part_ids: Vec<i32>) -> str {
+    let base: str = clean_base(location)
+    let .Some(rel) = relative_below(base, full) else { return full.clone() }
+    if part_ids.len() == 0 { return rel }
+    let rel_keys: Vec<str> = [k.clone() for (k, _) in hive_parts(rel)]
+    for pid in part_ids {
+        for f in top {
+            if f.id == pid && !rel_keys.contains(f.name) { return full.clone() }
+        }
+    }
+    rel
+}
+
+// ---- Deferred resolution after predicate pushdown ----
+
+/// Resolves all pending symlink tables in `tables` using partition filters extracted from optimized statement `s`.
+/// Returns whether any symlink table was resolved (requiring one re-bind).
+priv fn resolve_symlinks(s: Statement, mut tables: Vec<TableInfo>, lake: Lake, pool: objstore.Pool, limits: Limits) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if !has_pending_symlinks(tables) { return false }
+    let wants: Vec<Wants> = wants_of(s, tables)
+    let n: u64 = tables.len()
+    for k in 0..n {
+        if tables[k].symlink.len() == 0 { continue }
+        let items: Vec<SymlinkPending> = std.mem.take(mut tables[k].symlink)
+        let pending: SymlinkPending = items[0].clone()
+        let chosen: Vec<u64> = choose_manifests(tables[k].table, pending.part_entries, wants[k])
+        resolve_one_symlink(move pending, chosen, lake, pool, limits, mut tables, k)?
+    }
+    true
+}
+
+/// Indices of manifests that may satisfy at least one scan's partition predicates.
+///
+/// Neither `bind*` nor `optimize` inspects `TableInfo.files`, `TableInfo.only`, `TableInfo.table.snapshot`,
+/// or row counts (`optimize` takes only `Statement` and `ScanOptions`, never `tables` or `TableStats`), so
+/// no rewrite in the probe can treat a pending stub as empty or small. Consequently, `w.specs.len() == 0`
+/// holds only when the query algebraically eliminates every scan of the table (e.g., `WHERE false`, `LIMIT 0`,
+/// contradictory predicates, unreferenced CTE, or empty join partner), and the final re-bound and
+/// re-optimized plan (run with the same `now`, `regclasses`, `pg_wire`, and `ScanOptions`) eliminates it
+/// identically.
+priv fn choose_manifests(stub: tabular.Table, entries: Vec<tabular.Entry>, w: Wants) -> Vec<u64> {
+    if w.specs.len() == 0 { return [] }
+    let filters: Vec<Vec<tabular.Pred>> = scan.filters_of(stub, w.specs)
+    if filters.len() == 0 || stub.specs.len() == 0 || stub.specs[0].fields.len() == 0 {
+        return [i for i in 0..entries.len()]
+    }
+    let spec: view tabular.PartSpec = stub.specs[0]
+    let out: Vec<u64> = []
+    for i in 0..entries.len() {
+        if filters.any(|ps: Vec<tabular.Pred>| -> bool { tabular.entry_may_match(stub, spec, entries[i], ps) }) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// One occurrence of a target path listed in a manifest.
+@derive(Copy)
+priv struct ListedTarget {
+    priv manifest_idx: u64,
+    priv unique_idx: u64,
+}
+
+/// Deduplicated target URL together with its first listing site for error reporting.
+priv struct UniqueTarget {
+    priv url: str,
+    priv manifest: str,
+    priv line: u64,
+}
+
+/// Shared accumulator across all manifests read for a single symlink table.
+priv struct ManifestCollector {
+    priv listed: Vec<ListedTarget> = [],
+    priv unique: Vec<UniqueTarget> = [],
+    priv by_url: Map<str, u64> = Map.new(),
+    priv permitted: Map<str, bool> = Map.new(),
+    priv held_bytes: u64 = 0,
+    priv mem_limit: u64 = std.u64.MAX,
+}
+
+priv fn ManifestCollector.charge(mut c: ManifestCollector, bytes: u64, pool: objstore.Pool) fails { Error } {
+    if pool.stopped() { fail .Scan { error: .Cancelled } }
+    if pool.out_of_memory() is .Some(what) { fail .Memory { what: what } }
+    c.held_bytes = std.u64.saturating_add(c.held_bytes, bytes)
+    if c.mem_limit < std.u64.MAX && c.held_bytes > c.mem_limit {
+        fail .Memory { what: "out of memory: symlink manifests exceed memory limit of ${c.mem_limit / 1_000_000} MB. More of --memory allows more" }
+    }
+}
+
+priv fn ManifestCollector.add_target(mut c: ManifestCollector, manifest_idx: u64, shown: str, line_no: u64, manifest_local: bool, raw_line: str, ld: Lockdown, pool: objstore.Pool) needs { std.sys.Fs } fails { Error } {
+    let url: str = normalize_manifest_path(raw_line, shown, line_no)?
+    check_symlink_target(ld, manifest_local, url, shown, line_no, mut c.permitted)?
+    let uid: u64 = match c.by_url.lookup(url) {
+        .Some(i) => i,
+        .None => {
+            let i: u64 = c.unique.len()
+            c.charge(url.len() * 2 + ENTRY_MEM_OVERHEAD, pool)?
+            c.by_url.insert(url.clone(), i)
+            c.unique.push(UniqueTarget { url: move url, manifest: shown.clone(), line: line_no })
+            i
+        }
+    }
+    c.charge(ENTRY_MEM_OVERHEAD, pool)?
+    c.listed.push(ListedTarget { manifest_idx: manifest_idx, unique_idx: uid })
+}
+
+/// Resolves `pending` by reading only `chosen` manifests, checking every listed path, and building the backing scan.
+priv fn resolve_one_symlink(move pending: SymlinkPending, chosen: Vec<u64>, lake: Lake, pool: objstore.Pool, limits: Limits, mut tables: Vec<TableInfo>, slot: u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let top: Vec<tabular.Field> = [f.clone() for f in pending.table.fields if !f.inside && !f.hidden]
+    let origin: TableOrigin = origin_for_path(pending.path, lake)
+    let col = ManifestCollector { mem_limit: limits.memory }
+    if chosen.len() > 0 { read_chosen_manifests(pending.manifests, chosen, lake.lockdown, pool, mut col)? }
+    if col.listed.len() == 0 {
+        let empty: sql.Query = empty_external_query(top) catch { e => fail located("", e) }
+        tables[slot] = TableInfo { path: pending.path.clone(), table: pending.table.clone(), instead: [move empty], origin: move origin }
+        return
+    }
+    let ends: Vec<objstore.End> = stat_listed_targets(col.unique, col.listed.len(), pending.ext.format, pool, mut col)?
+    let (data_files, data_hive): (Vec<scan.PlainFile>, Vec<Constant>) = build_symlink_inputs(move col, move ends, pending.manifest_hive)
+    scan.pin_files(mut data_files)
+    let inner: Vec<str> = ["\0external"]
+    inner.append_cloned(pending.path)
+    let fopt = FileOptions { hive: .Some(pending.hive_types.len() > 0), hive_types: pending.hive_types.clone(), hive_guess: false, allow_empty: true }
+    let start: u64 = tables.len()
+    let b: Binder = new_binder([], [])
+    match pending.ext.format {
+        "csv" | "tsv" => {
+            let o = CsvOptions { files: move fopt, columns: pending.data_cols.clone() }
+            apply_csv_external_options(mut o, mut b, pending.ext.format, pending.ext.options) catch { e => fail located("", e) }
+            open_csv_files(inner, pending.ext.location, data_files, o, pool, mut tables, .Some(move data_hive)) catch { e => fail located("", e) }
+        }
+        "json" | "ndjson" => {
+            let o = JsonOptions { files: move fopt, columns: pending.data_cols.clone(), layout: if pending.ext.format == "ndjson" { .Lines } else { .Auto } }
+            for (k, v) in pending.ext.options { set_json_option(mut o, mut b, k, .Text { value: v.clone() }, "CREATE TABLE", 0) catch { e => fail located("", e) } }
+            let _ = open_json_files(inner, pending.ext.location, data_files, o, pool, mut tables, .Some(move data_hive)) catch { e => fail located("", e) }
+        }
+        "parquet" => {
+            for (k, v) in pending.ext.options { set_file_option(mut fopt, mut b, k, .Text { value: v.clone() }, "CREATE TABLE", 0) catch { e => fail located("", e) } }
+            let _ = open_set_files(inner, pending.ext.location, data_files, fopt, RowsAsked { number: false, group: false, bytes: lake.reads_bytes() }, lake.mentioned, pool, mut tables, .Some(move data_hive)) catch { e => fail located("", e) }
+        }
+        other => fail .Unsupported { what: "external table format '$other'" },
+    }
+    for i in start..tables.len() { tables[i].origin = origin.clone() }
+    let projected: sql.Query = project_external_query(inner, top, pending.part_ids, pending.ext.format == "parquet") catch { e => fail located("", e) }
+    tables[slot] = TableInfo { path: pending.path.clone(), table: pending.table.clone(), instead: [move projected], origin: move origin }
+}
+
+/// Materializes resolved files and per-file partition values, releasing `col` and `ends` before opening the scan.
+priv fn build_symlink_inputs(move col: ManifestCollector, move ends: Vec<objstore.End>, manifest_hive: Vec<Constant>) -> (Vec<scan.PlainFile>, Vec<Constant>) {
+    let keep_end: bool = col.listed.len() <= scan.EAGER_FILES
+    let data_files: Vec<scan.PlainFile> = Vec.with_capacity<scan.PlainFile>(col.listed.len())
+    let data_hive: Vec<Constant> = [Constant { name: c.name.clone(), typ: c.typ, hidden: c.hidden, values: Vec.with_capacity<tabular.Datum>(col.listed.len()), label: c.label.clone() } for c in manifest_hive]
+    for item in col.listed {
+        let u: view UniqueTarget = col.unique[item.unique_idx]
+        let e: view objstore.End = ends[item.unique_idx]
+        let name: str = if objstore.is_local(u.url) { objstore.slashed(objstore.local_path(u.url).clone()) } else { u.url.clone() }
+        data_files.push(scan.PlainFile { name: move name, url: e.tag.clone(), size: e.size, end: if keep_end { e.bytes.clone() } else { [] } })
+        for c in 0..data_hive.len() { data_hive[c].values.push(manifest_hive[c].values[item.manifest_idx].clone()) }
+    }
+    (move data_files, move data_hive)
+}
+
+// ---- Manifest reading (chunked local, parallel & streamed remote) ----
+
+/// Reads and parses every manifest indexed by `chosen`.
+priv fn read_chosen_manifests(manifests: Vec<scan.PlainFile>, chosen: Vec<u64>, ld: Lockdown, pool: objstore.Pool, mut col: ManifestCollector) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let small_remote: Vec<u64> = []
+    let large_remote: Vec<u64> = []
+    for idx in chosen {
+        let m: view scan.PlainFile = manifests[idx]
+        if objstore.is_local(m.name) {
+            read_local_manifest(m, idx, ld, pool, mut col)?
+        } else if m.size <= SMALL_MANIFEST_BYTES {
+            small_remote.push(idx)
+        } else {
+            large_remote.push(idx)
+        }
+    }
+    if small_remote.len() > 0 { read_small_remote_manifests(manifests, small_remote, ld, pool, mut col)? }
+    if large_remote.len() > 0 { read_large_remote_manifests(manifests, large_remote, ld, pool, mut col)? }
+}
+
+/// Streams a local manifest file in fixed-size chunks so binary files fail immediately without filling memory.
+priv fn read_local_manifest(m: scan.PlainFile, idx: u64, ld: Lockdown, pool: objstore.Pool, mut col: ManifestCollector) needs { std.sys.Fs } fails { Error } {
+    let path: str = objstore.local_path(m.name).clone()
+    let shown: str = objstore.shown_url(m.name)
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { e => fail .Disk { what: "can't read symlink manifest $shown: ${std.sys.IoKind.message(e.kind)}" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let parser = ManifestParser { manifest_idx: idx, shown: shown.clone(), manifest_local: true }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let off: u64 = 0
+    loop {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        buf.clear()
+        let n: u64 = std.sys.Fs.read_at(fd, off, MANIFEST_CHUNK_BYTES, mut buf) catch { e => fail .Disk { what: "can't read symlink manifest $shown: ${std.sys.IoKind.message(e.kind)}" } }
+        if n == 0 { break }
+        parser.feed(buf.view_of()[0..n], ld, pool, mut col)?
+        off += n
+    }
+    parser.finish(ld, pool, mut col)?
+}
+
+/// Fetches small remote manifests in parallel batches via `pool.read_all` (no caching).
+priv fn read_small_remote_manifests(manifests: Vec<scan.PlainFile>, indices: Vec<u64>, ld: Lockdown, pool: objstore.Pool, mut col: ManifestCollector) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let at: u64 = 0
+    let batch_cap: u64 = if col.mem_limit < std.u64.MAX { std.num.min(SMALL_BATCH_BYTES, std.num.max(col.mem_limit / 4, MANIFEST_CHUNK_BYTES)) } else { SMALL_BATCH_BYTES }
+    while at < indices.len() {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let batch_ids: Vec<u64> = []
+        let urls: Vec<str> = []
+        let bytes: u64 = 0
+        while at < indices.len() && batch_ids.len() < SMALL_BATCH_FILES {
+            let idx: u64 = indices[at]
+            let sz: u64 = manifests[idx].size
+            if batch_ids.len() > 0 && bytes + sz > batch_cap { break }
+            batch_ids.push(idx)
+            urls.push(objstore.typed(manifests[idx].name))
+            bytes += sz
+            at += 1
+        }
+        let bodies: Vec<Vec<u8>> = pool.read_all(urls) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+        for i in 0..batch_ids.len() {
+            let idx: u64 = batch_ids[i]
+            let shown: str = objstore.shown_url(manifests[idx].name)
+            let parser = ManifestParser { manifest_idx: idx, shown: move shown, manifest_local: false }
+            parser.feed(bodies[i], ld, pool, mut col)?
+            parser.finish(ld, pool, mut col)?
+        }
+    }
+}
+
+/// Probes the first 64 KiB of each large remote manifest in parallel to fail fast on non-manifest files,
+/// then streams the remaining ranges in bounded parallel chunks.
+priv fn read_large_remote_manifests(manifests: Vec<scan.PlainFile>, indices: Vec<u64>, ld: Lockdown, pool: objstore.Pool, mut col: ManifestCollector) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let probe_urls: Vec<str> = [manifests[i].url.clone() for i in indices]
+    let probe_ranges: Vec<objstore.Range> = [objstore.Range { off: 0, len: std.num.min(manifests[i].size, MANIFEST_CHUNK_BYTES) } for i in indices]
+    let heads: Vec<Vec<u8>> = pool.read_ends_on(0, probe_urls, probe_ranges) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+    let parsers: Vec<ManifestParser> = []
+    for k in 0..indices.len() {
+        let idx: u64 = indices[k]
+        let parser = ManifestParser { manifest_idx: idx, shown: objstore.shown_url(manifests[idx].name), manifest_local: false }
+        parser.feed(heads[k], ld, pool, mut col)?
+        parsers.push(move parser)
+    }
+    for k in 0..indices.len() {
+        let idx: u64 = indices[k]
+        let m: view scan.PlainFile = manifests[idx]
+        let off: u64 = heads[k].len()
+        while off < m.size {
+            if pool.stopped() { fail .Scan { error: .Cancelled } }
+            let urls: Vec<str> = []
+            let ranges: Vec<objstore.Range> = []
+            let max_chunks: u64 = if col.mem_limit < std.u64.MAX && col.mem_limit < 32_000_000 { 1 } else { 4 }
+            while off < m.size && ranges.len() < max_chunks {
+                let len: u64 = std.num.min(m.size - off, REMOTE_STREAM_CHUNK)
+                urls.push(m.url.clone())
+                ranges.push(objstore.Range { off: off, len: len })
+                off += len
+            }
+            let chunks: Vec<Vec<u8>> = pool.read_ends_on(0, urls, ranges) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+            for ch in chunks { parsers[k].feed(ch, ld, pool, mut col)? }
+        }
+        parsers[k].finish(ld, pool, mut col)?
+    }
+}
+
+// ---- Incremental line parser ----
+
+/// Streaming line-by-line parser for a single symlink manifest.
+priv struct ManifestParser {
+    priv manifest_idx: u64,
+    priv shown: str,
+    priv manifest_local: bool,
+    priv line_no: u64 = 1,
+    priv buf: Vec<u8> = [],
+}
+
+priv fn ManifestParser.feed(mut p: ManifestParser, chunk: [u8], ld: Lockdown, pool: objstore.Pool, mut col: ManifestCollector) needs { std.sys.Fs } fails { Error } {
+    for b in chunk {
+        if b == '\n' {
+            p.flush_line(ld, pool, mut col)?
+            p.line_no += 1
+            continue
+        }
+        if is_binary_manifest_byte(b) {
+            fail said("symlink manifest ${p.shown}: line ${p.line_no} contains binary data (is this a symlink manifest?)")
+        }
+        if p.buf.len() >= MAX_MANIFEST_LINE {
+            fail said("symlink manifest ${p.shown}: line ${p.line_no} exceeds maximum path length of $MAX_MANIFEST_LINE bytes (is this a symlink manifest?)")
+        }
+        p.buf.push(b)
+    }
+}
+
+priv fn ManifestParser.finish(mut p: ManifestParser, ld: Lockdown, pool: objstore.Pool, mut col: ManifestCollector) needs { std.sys.Fs } fails { Error } {
+    if p.buf.len() > 0 { p.flush_line(ld, pool, mut col)? }
+}
+
+priv fn ManifestParser.flush_line(mut p: ManifestParser, ld: Lockdown, pool: objstore.Pool, mut col: ManifestCollector) needs { std.sys.Fs } fails { Error } {
+    let raw: Vec<u8> = std.mem.take(mut p.buf)
+    let start: u64 = if p.line_no == 1 && raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { 3 } else { 0 }
+    let bytes: Vec<u8> = if start == 0 { move raw } else { raw[start..raw.len()].to_vec() }
+    let text: str = std.text.from_utf8(bytes) catch {
+        _ => fail said("symlink manifest ${p.shown}: line ${p.line_no} is not valid UTF-8 (is this a symlink manifest?)")
+    }
+    let trimmed: str = trim_manifest_line(text)
+    if trimmed.len() == 0 { return }
+    if trimmed.contains("\r") {
+        fail said("symlink manifest ${p.shown}: line ${p.line_no} contains an unexpected carriage return")
+    }
+    col.add_target(p.manifest_idx, p.shown, p.line_no, p.manifest_local, trimmed, ld, pool)?
+}
+
+priv fn is_binary_manifest_byte(b: u8) -> bool { b == 0 || b == 0x7F || (b < 0x20 && b != '\t' && b != '\r') }
+
+priv fn trim_manifest_line(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_manifest_blank(s.byte(start)) { start += 1 }
+    while end > start && is_manifest_blank(s.byte(end - 1)) { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn is_manifest_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+// ---- Path normalization, security checks, and existence verification ----
+
+/// Validates and normalizes a single non-empty manifest line. Never echoes the line's text in errors.
+priv fn normalize_manifest_path(line: str, shown: str, line_no: u64) -> str fails { Error } {
+    let low: str = std.text.lower(line)
+    if low.starts_with("file:") { return normalize_file_url(line, shown, line_no)? }
+    if (try line.find("://")).ok() is .Some(sep) && is_scheme_name(line[0..sep]) {
+        return normalize_remote_url(line, sep, shown, line_no)?
+    }
+    if line.starts_with("/") || is_windows_abs_path(line) { return line.clone() }
+    fail said("symlink manifest $shown: line $line_no is a relative path; paths must be absolute or use a supported URL scheme")
+}
+
+priv fn normalize_file_url(line: str, shown: str, line_no: u64) -> str fails { Error } {
+    if windows_drive_path(line) is .Some(path) { return path }
+    let rest: view str = line[5..line.len()]
+    if rest.starts_with("///") { return "file://${rest[2..rest.len()]}" }
+    if rest.starts_with("//") {
+        let after: view str = rest[2..rest.len()]
+        if std.text.lower(after).starts_with("localhost/") {
+            return "file://${after[9..after.len()]}"
+        }
+        if is_windows_abs_path(after) { return "file://$after" }
+        fail said("symlink manifest $shown: line $line_no has an invalid file URL; paths must be absolute")
+    }
+    if rest.starts_with("/") { return "file:$rest" }
+    fail said("symlink manifest $shown: line $line_no is a relative path; paths must be absolute or use a supported URL scheme")
+}
+
+/// The path in `file:/C:/x`, `file:///C:/x`, `file://C:/x` or `file://localhost/C:/x` on Windows, where no slash may come
+/// before the drive. A URL with an encoded `..` stays one, since only for URLs does [[path_permitted]] refuse those.
+priv fn windows_drive_path(line: str) -> Option<str> {
+    if has_encoded_traversal(line) { return .None }
+    let body: str = line[5..line.len()].clone()
+    if body.starts_with("//") { body = body[2..body.len()].clone() }
+    if std.text.lower(body).starts_with("localhost/") { body = body[9..body.len()].clone() }
+    if body.starts_with("/") { body = body[1..body.len()].clone() }
+    if is_windows_abs_path(body) { .Some(move body) } else { .None }
+}
+
+priv fn normalize_remote_url(line: str, sep: u64, shown: str, line_no: u64) -> str fails { Error } {
+    let scheme: str = std.text.lower(line[0..sep])
+    let rest: view str = line[sep + 3..line.len()]
+    if scheme is "http" | "https" {
+        if rest.len() == 0 || rest.starts_with("/") {
+            fail said("symlink manifest $shown: line $line_no is not a valid URL")
+        }
+        return "$scheme://$rest"
+    }
+    if !(scheme is "s3" | "s3a" | "s3n" | "r2" | "gs" | "gcs" | "abfss" | "abfs" | "wasbs" | "wasb" | "az" | "azure") {
+        fail said("symlink manifest $shown: line $line_no uses an unsupported URL scheme")
+    }
+    let slash: u64 = rest.find("/") ?? { fail said("symlink manifest $shown: line $line_no is not a valid store URL") }
+    if slash == 0 || slash + 1 >= rest.len() {
+        fail said("symlink manifest $shown: line $line_no is not a valid store URL")
+    }
+    "$scheme://$rest"
+}
+
+priv fn is_scheme_name(s: str) -> bool {
+    if s.len() == 0 || !is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c: u8 = s.byte(i)
+        if !(is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+priv fn is_windows_abs_path(s: str) -> bool {
+    std.os.windows() && s.len() >= 3 && is_ascii_alpha(s.byte(0)) && s.byte(1) == ':' && (s.byte(2) == '/' || s.byte(2) == '\\')
+}
+
+/// Checks every security boundary on a listed target BEFORE any stat/open/network request.
+/// Never echoes the target path and never reveals whether an unauthorized path exists.
+priv fn check_symlink_target(ld: Lockdown, manifest_local: bool, url: str, shown: str, line_no: u64, mut cache: Map<str, bool>) needs { std.sys.Fs } fails { Error } {
+    if !manifest_local && objstore.is_local(url) {
+        fail said("symlink manifest $shown: line $line_no names a local file from a remote manifest")
+    }
+    if ld.external_access && ld.disabled_filesystems.len() == 0 { return }
+    if cache.lookup(url) == .Some(true) { return }
+    if refuse_fs(ld, url) is .Some(why) {
+        fail said("symlink manifest $shown: line $line_no: $why")
+    }
+    if !ld.external_access && !literal_target_permitted(ld, url) {
+        fail said("Permission Error: symlink manifest $shown: line $line_no: external access is disabled")
+    }
+    cache.insert(url.clone(), true)
+}
+
+/// Verifies every unique target file exists (as a file, never as a glob or directory) and collects sizes/tags.
+priv fn stat_listed_targets(unique: Vec<UniqueTarget>, total_listed: u64, format: str, pool: objstore.Pool, mut col: ManifestCollector) -> Vec<objstore.End> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let tail: u64 = if format == "parquet" && total_listed <= scan.EAGER_FILES { 65_536 } else { 1 }
+    let out: Vec<objstore.End> = Vec.with_capacity<objstore.End>(unique.len())
+    let at: u64 = 0
+    while at < unique.len() {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let end: u64 = std.num.min(at + TARGET_STAT_BATCH, unique.len())
+        let batch: Vec<str> = [objstore.typed(unique[i].url) for i in at..end]
+        let got: Vec<Result<objstore.End, objstore.StoreError>> = pool.ends(batch, tail) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+        for j in 0..got.len() {
+            let u: view UniqueTarget = unique[at + j]
+            match got[j] {
+                .Ok(e) => {
+                    col.charge(e.bytes.len() + e.tag.len(), pool)?
+                    out.push(e.clone())
+                }
+                .Err(err) => { fail missing_target_error(u, err) }
+            }
+        }
+        at = end
+    }
+    out
+}
+
+priv fn missing_target_error(u: UniqueTarget, err: objstore.StoreError) -> Error {
+    if objstore.is_absent(err) {
+        return said("symlink manifest ${u.manifest}: line ${u.line}: listed file does not exist")
+    }
+    if err is .Local { kind: .Some(.IsDir), .. } {
+        return said("symlink manifest ${u.manifest}: line ${u.line}: listed path is a directory, not a file")
+    }
+    let reason: str = match err {
+        .Http { status, .. } => "HTTP $status",
+        .BadUrl { .. } => "bad URL",
+        .Local { kind: .Some(k), .. } => std.sys.IoKind.message(k),
+        .Local { kind: .None, .. } => "I/O error",
+        .Credentials { what } => what.clone(),
+        _ => "store error",
+    }
+    said("symlink manifest ${u.manifest}: line ${u.line}: cannot access listed file ($reason)")
+}

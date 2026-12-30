@@ -166,6 +166,8 @@ pub struct Lake {
     priv notices: Vec<Notice> = [],
     /// Parsed SQL queries of views, keyed by view identity and validated against the view's SQL text.
     priv parsed_views: Map<str, (str, sql.Query, u64)> = Map.new(),
+    /// Whether this session serves the PostgreSQL wire protocol (`format_type()` returns PostgreSQL names).
+    pub pg_wire: bool = false,
 }
 
 pub fn Lake.folder(root: str) -> Lake { Lake { root: root.clone(), space: [], rest: [], open: true } }
@@ -213,12 +215,19 @@ priv fn open_places(urls: Vec<str>, pool: objstore.Pool) -> Vec<tabular.Table> n
 
 /// Opens the tables, files and views that `names` has, and what the views read.
 priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let out: Vec<TableInfo> = []
+    open_into(names, text, known, mut lake, pool, limits, mut out) catch { e => fail opening_error(e, names, out, lake, pool) }
+    out
+}
+
+/// [[open_all]], which has in `out` what is open when it fails.
+priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     // What the views of this session read is known already, so it is looked for with the rest.
     let queries: Vec<Names> = lake.inside_temp_views(names)
     lake.mentioned = .Some(names.columns.clone())
     queries.push(names.clone())
     let seen: scan.Sighted = sight(queries, known, mut lake, pool)
-    let out: Vec<TableInfo> = open_files(names, [], text, known, seen, mut lake, pool)?
+    out = open_files(names, [], text, known, seen, mut lake, pool)?
     let todo: Vec<Vec<str>> = [n.clone() for n in names.paths if !is_file(n)]
     for full in open_pasts(names.past, [], [], text, known, mut lake, pool, mut out)? { if !todo.contains(full) && !out.any(|t: TableInfo| -> bool { t.path == full }) { todo.push(full.clone()) } }
     open_changes(names.calls, [], [], text, known, mut lake, pool, mut out)?
@@ -270,7 +279,6 @@ priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, p
     if counted { count_tables(mut out) }
     add_virtuals(mut out, asked)
     check_opened_access(lake, out)?
-    out
 }
 
 /// Opens the files that view `v` reads, and returns the whole names of its tables.
@@ -466,18 +474,25 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     let tables: Vec<TableInfo> = open_noted(names, text, known, mut lake, pool, limits)?
     let binding: u64 = pool.trace.begin("bind")
     defer pool.trace.end(binding)
-    let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, lake, pool, opt)?
+    let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, mut lake, pool, opt)?
+    let regclasses: Option<str> = maybe_regclasses(query_uses_regclass(q, tables, known, lake), mut lake, pool)?
+    let now: i64 = lake.now()
+    if has_pending_symlinks(tables) {
+        let probe: Statement = bind_with_tables(q, mut tables, known, pivots, now, exec.Luck.seeded(0), clocks, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(text, e) }
+        let opt_probe: Statement = optimize(probe, opt)
+        let _ = resolve_symlinks(opt_probe, mut tables, lake, pool, limits)?
+    }
     let luck: exec.Luck = lake.lucky()
-    let s: Statement = bind_with_tables(q, mut tables, known, pivots, lake.now(), luck, clocks, lake.caller, lake.pl_bindings(), lake.pl_params) catch { e => fail located(text, e) }
+    let s: Statement = bind_with_tables(q, mut tables, known, pivots, now, luck, clocks, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(text, e) }
     let drew: bool = s.sown || s.luck != luck
     if lake.recalls { lake.recall_query(names, text, known, tables, drew) }
     let views_timed: bool = tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).timed })
-    let volatile: bool = names.timed || views_timed || drew || lake.numbers.len() > 0 || names.pivots.len() > 0 || lake.pl_vars.len() > 0 || lake.pl_params.len() > 0
+    let volatile: bool = names.timed || views_timed || drew || lake.numbers.len() > 0 || names.pivots.len() > 0 || lake.pl_vars.len() > 0 || lake.pl_params.len() > 0 || regclasses is .Some(_)
     let cacheable: Vec<bool> = if volatile { [] } else { [is_cacheable_table(t, lake) for t in tables] }
     let join_meta: Option<Box<JoinMeta>> = if !volatile && cacheable.any(|b: bool| -> bool { b }) {
         .Some(Box.new(JoinMeta {
             cacheable: move cacheable,
-            session: SessionKey { zone: lake.kept.zone.clone(), collation: lake.kept.collation.clone(), dividing: lake.kept.dividing, numbers_keys: opt.takes(.IdKeys), caller: lake.caller_cache_key() },
+            session: SessionKey { zone: lake.kept.zone.clone(), collation: lake.kept.collation.clone(), dividing: lake.kept.dividing, numbers_keys: opt.takes(.IdKeys), caller: lake.caller_cache_key(), pg_wire: lake.pg_wire },
         }))
     } else { .None }
     lake.sow(s)
@@ -534,6 +549,8 @@ pub struct Answer {
     pub pg_kind: Option<PgCommandKind> = .None,
     /// Notices raised during execution (e.g., `RAISE NOTICE` in a `DO` block).
     pub notices: Vec<Notice> = [],
+    /// Serialized visible-relations table for formatting `regclass` columns.
+    pub regclasses: str = "",
 }
 
 /// An ORDER BY that is left to whoever reads the rows, so that sorted ones aren't written to disk once more.
@@ -657,6 +674,10 @@ pub fn Answer.show(a: Answer, row: u64, column: u64) -> str requires column < a.
         return std.text.from_utf8_lossy(buf)
     }
     if a.types[column] is .TimeNs | .TimeTz && !a.is_null(row, column) { return exec.show_kind(a.types[column], exec.Wide.of(a.column(column).vals[row])) }
+    if !a.is_null(row, column) {
+        if a.types[column] == .RegType || (column < a.said.len() && a.said[column] == "REGTYPE") { return exec.show_regtype(a.column(column).vals[row]) }
+        if a.types[column] == .RegClass || (column < a.said.len() && a.said[column] == "REGCLASS") { return exec.show_regclass(a.column(column).vals[row], a.regclasses) }
+    }
     let out: str = a.runner.ctx.show(a.table, row, a.ids[column])
     if a.types[column] != .Single || out == "NULL" { return out }
     // Its registers are doubles, which have more digits.
@@ -790,7 +811,7 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<Jo
     match move done {
         .Ok(x) => {
             let (t, ids) = move x
-            Answer { names: s.names.clone(), types: s.types.clone(), said: s.said.clone(), runner: move r, table: t, ids: move ids, order: move order }
+            Answer { names: s.names.clone(), types: s.types.clone(), said: s.said.clone(), runner: move r, table: t, ids: move ids, order: move order, regclasses: s.regclasses.clone() }
         }
         .Err(e) => { fail located("", e) }
     }
@@ -826,6 +847,9 @@ priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSt
 /// Leaves the answer's table, in memory if it is to be `whole`, and returns it with its columns. Otherwise it may be on disk,
 /// still to be sorted by `order`.
 priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet>, mut order: Option<Order>) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    for t in r.tables {
+        if t.symlink.len() > 0 { fail wrong("internal error: symlink manifest table ${path_text(t.path)} was not resolved before execution") }
+    }
     // A query used as a value only reads values and shared queries bound before it.
     let every: Vec<u64> = [i for i in 0..r.shared.len()]
     let (_, vis_params) = visible_outside_secure(s.plan, r.shared, s.params)

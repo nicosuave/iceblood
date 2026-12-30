@@ -80,55 +80,55 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 ### Local Parquet: TPC-H SF100
 
-Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 0.4.1, 2026-12-29; lower is better):
 
-Versions: iceblood 0.4.0, Pivot 0.1.2, Quixote 0.6.0, Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 0.4.1, Pivot 0.1.2, Quixote 0.6.0, Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | Speedup | Speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 0.4.0** | **5.42&nbsp;s** | | |
-| **iceblood 0.4.0, no data cache** | **11.14&nbsp;s** | | |
-| Quixote 0.6.0, hand-written plans | 15.27&nbsp;s | 3.03x | 1.38x |
-| Quixote 0.6.0, SQL | 17.91&nbsp;s | 3.57x | 1.63x |
-| Pivot 0.1.2, our macOS build | 21.18&nbsp;s | 2.78x | 1.27x |
-| blood_sql 0.1.0 (adf9c346) | 21.73&nbsp;s | 4.08x | 1.86x |
-| Polars 2.2.0, hand-written plans | 23.35&nbsp;s | 4.38x | 2.00x |
-| Pivot 0.1.2, our macOS build, no decompressed pages | 24.56&nbsp;s | 4.45x | 2.04x |
-| DuckDB 2.0.1, metadata cache | 25.47&nbsp;s | 5.00x | 2.28x |
-| DuckDB 2.0.1 | 28.00&nbsp;s | 5.38x | 2.46x |
-| DataFusion 56.0.0, filter pushdown | 37.51&nbsp;s | 6.94x | 3.17x |
-| Lakeserve 0.2.1, no data cache | 37.59&nbsp;s | 6.83x | 3.12x |
-| Lakeserve 0.2.1 | 38.74&nbsp;s | 6.95x | 3.18x |
-| DataFusion 56.0.0 | 54.67&nbsp;s | 8.31x | 3.80x |
+| **iceblood 0.4.1** | **4.32&nbsp;s** | | |
+| **iceblood 0.4.1, no data cache** | **11.09&nbsp;s** | | |
+| Quixote 0.6.0, hand-written plans | 15.27&nbsp;s | 4.07x | 1.40x |
+| Quixote 0.6.0, SQL | 17.91&nbsp;s | 4.79x | 1.64x |
+| Pivot 0.1.2, our macOS build | 21.18&nbsp;s | 3.73x | 1.28x |
+| blood_sql 0.1.0 (adf9c346) | 21.73&nbsp;s | 5.48x | 1.88x |
+| Polars 2.2.0, hand-written plans | 23.35&nbsp;s | 5.88x | 2.02x |
+| Pivot 0.1.2, our macOS build, no decompressed pages | 24.56&nbsp;s | 5.98x | 2.05x |
+| DuckDB 2.0.1, metadata cache | 25.47&nbsp;s | 6.71x | 2.30x |
+| DuckDB 2.0.1 | 28.00&nbsp;s | 7.22x | 2.48x |
+| DataFusion 56.0.0, filter pushdown | 37.51&nbsp;s | 9.32x | 3.20x |
+| Lakeserve 0.2.1, no data cache | 37.59&nbsp;s | 9.17x | 3.15x |
+| Lakeserve 0.2.1 | 38.74&nbsp;s | 9.33x | 3.20x |
+| DataFusion 56.0.0 | 54.67&nbsp;s | 11.15x | 3.83x |
 
 Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/local-parquet.md) · [TPC-H SF10](docs/benchmarks/tpch-sf10-local.md)
 
 ### Local Parquet: ClickBench
 
-Total time of the 43 queries over 100M rows, warm, on the same laptop (10.9 GB of Parquet; iceblood 0.4.0, 2026-12-29; lower is better):
+Total time of the 43 queries over 100M rows, warm, on the same laptop (10.9 GB of Parquet; iceblood 0.4.1, 2026-12-29; lower is better):
 
-Versions: iceblood 0.4.0, Pivot 0.1.2, ClickHouse 26.12.11.7, Quixote 0.6.0, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 0.4.1, Pivot 0.1.2, ClickHouse 26.12.11.7, Quixote 0.6.0, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | Speedup | Speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 0.4.0** | **2.43&nbsp;s** | | |
-| **iceblood 0.4.0, no data cache** | **4.11&nbsp;s** | | |
-| Pivot 0.1.2, our macOS build | 2.79&nbsp;s | 1.00x | 0.64x |
-| Pivot 0.1.2, our macOS build, no decompressed pages | 4.57&nbsp;s | 1.55x | 1.00x |
-| ClickHouse 26.12.11.7, server | 5.09&nbsp;s | 2.53x | 1.64x |
-| ClickHouse 26.12.11.7, `clickhouse-local` | 5.38&nbsp;s | 3.08x | 1.99x |
-| Quixote 0.6.0, SQL | 6.31&nbsp;s | 2.63x | 1.70x |
-| Lakeserve 0.2.1, no data cache | 7.19&nbsp;s | 3.87x | 2.51x |
-| Lakeserve 0.2.1 | 7.23&nbsp;s | 3.88x | 2.52x |
-| blood_sql 0.1.0 (adf9c346) | 9.10&nbsp;s | 3.67x | 2.37x |
-| DataFusion 56.0.0, filter pushdown | 9.66&nbsp;s | 3.75x | 2.43x |
-| DuckDB 2.0.1, metadata cache | 10.74&nbsp;s | 4.25x | 2.75x |
-| DuckDB 2.0.1 | 10.86&nbsp;s | 4.72x | 3.06x |
-| DataFusion 56.0.0 | 11.77&nbsp;s | 4.00x | 2.59x |
+| **iceblood 0.4.1** | **2.14&nbsp;s** | | |
+| **iceblood 0.4.1, no data cache** | **3.89&nbsp;s** | | |
+| Pivot 0.1.2, our macOS build | 2.79&nbsp;s | 1.28x | 0.75x |
+| Pivot 0.1.2, our macOS build, no decompressed pages | 4.57&nbsp;s | 1.98x | 1.16x |
+| ClickHouse 26.12.11.7, server | 5.09&nbsp;s | 3.24x | 1.89x |
+| ClickHouse 26.12.11.7, `clickhouse-local` | 5.38&nbsp;s | 3.94x | 2.31x |
+| Quixote 0.6.0, SQL | 6.31&nbsp;s | 3.37x | 1.97x |
+| Lakeserve 0.2.1, no data cache | 7.19&nbsp;s | 4.96x | 2.90x |
+| Lakeserve 0.2.1 | 7.23&nbsp;s | 4.98x | 2.91x |
+| blood_sql 0.1.0 (adf9c346) | 9.10&nbsp;s | 4.69x | 2.75x |
+| DataFusion 56.0.0, filter pushdown | 9.66&nbsp;s | 4.80x | 2.81x |
+| DuckDB 2.0.1, metadata cache | 10.74&nbsp;s | 5.45x | 3.19x |
+| DuckDB 2.0.1 | 10.86&nbsp;s | 6.05x | 3.54x |
+| DataFusion 56.0.0 | 11.77&nbsp;s | 5.12x | 2.99x |
 
 Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/clickbench.md) · [TPC-H SF10](docs/benchmarks/tpch-sf10-local.md) · [All reports](docs/benchmarks/README.md)
 
@@ -168,7 +168,7 @@ psql -h 127.0.0.1 -U me iceblood -c "SELECT count(*) FROM shop.orders"
 psql -h 127.0.0.1 -U me iceblood -c "\copy shop.orders FROM 'orders.csv' WITH (FORMAT csv, HEADER)"
 ```
 
-The port is closed by default. Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy on psycopg 2. See [PostgreSQL clients](docs/postgresql.md) for types, settings, and differences from PostgreSQL.
+The port is closed by default. Tested with psql, psycopg 2 and 3, asyncpg, and SQLAlchemy on psycopg 2, psycopg 3 and asyncpg. See [PostgreSQL clients](docs/postgresql.md) for types, settings, and differences from PostgreSQL.
 
 ## Authentication and access control
 

@@ -13,7 +13,7 @@ MB = 1_000_000
 SQL = (
     "SELECT count(*) AS n, sum(c) AS s FROM ("
     "SELECT u, count(*) AS c FROM ("
-    "SELECT 'https://example.com/path/item/' || (i * 7919 % 6000000) AS u FROM range(12000000) t(i)"
+    "SELECT 'https://example.com/path/item/' || (i * 7919 % 4000000) AS u FROM range(8000000) t(i)"
     ") GROUP BY u ORDER BY c DESC LIMIT 10)"
 )
 

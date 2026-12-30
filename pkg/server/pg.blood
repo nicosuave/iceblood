@@ -47,6 +47,15 @@ priv struct PgPendingPortal {
     at: u64
 }
 
+/// Rows of a SQL `DECLARE <name> CURSOR FOR <query>` awaiting `FETCH` / `CLOSE`.
+priv struct PgNamedCursor {
+    name: str
+    row_desc: Vec<u8>
+    fields: Vec<pgwire.FieldDesc>
+    rows: std.bytes.Bytes
+    at: u64
+}
+
 /// Per-connection PostgreSQL wire state stored on `Conn.pg`.
 pub struct PgConn {
     priv phase: PgPhase
@@ -68,8 +77,9 @@ pub struct PgConn {
     priv tx_id: str
     priv tx_slot: Option<u64>
     priv pending_portal: Option<PgPendingPortal>
+    priv cursors: Vec<PgNamedCursor>
     priv copy_in: Option<PgCopyIn>
-    /// Bytes of [[pending_portal]] as [[PgShared.kept]] counts them.
+    /// Bytes of [[pending_portal]] and [[cursors]] as [[PgShared.kept]] counts them.
     priv kept: u64
     /// The settings as the session began, for RESET.
     priv first: Vec<(str, str)>
@@ -95,6 +105,7 @@ pub fn PgConn.new(handshake_held: bool) -> PgConn {
         tx_id: "",
         tx_slot: .None,
         pending_portal: .None,
+        cursors: [],
         copy_in: .None,
         kept: 0,
         first: [],
@@ -105,6 +116,7 @@ pub fn PgConn.new(handshake_held: bool) -> PgConn {
 /// Has [[PgShared.kept]] count what this session holds now.
 priv fn PgConn.count_kept(mut pg: PgConn, s: Site) {
     let now: u64 = if pg.pending_portal is .Some(p) { p.rows.len() } else { 0 }
+    for cur in pg.cursors { now += cur.rows.len() }
     if now > pg.kept { let _ = s.pg.kept.fetch_add(now - pg.kept, .AcqRel) }
     if now < pg.kept { let _ = s.pg.kept.fetch_sub(pg.kept - now, .AcqRel) }
     pg.kept = now
@@ -186,6 +198,7 @@ priv fn pg_disconnect(s: Site, mut c: Conn)
 {
     let .Some(pg) = std.mem.replace(mut c.pg, .None) else { return }
     pg.pending_portal = .None
+    pg.cursors = []
     pg.count_kept(s)
     if pg.handshake_held {
         s.pg.cancels.with(|mut reg: PgCancels| { reg.release_handshake() })
@@ -675,6 +688,7 @@ priv fn pg_exec_one_stmt(
     let changes: bool = match action {
         .CopyIn { .. } => true,
         .CopyOut { query_sql, .. } => engine.may_change(query_sql),
+        .DeclareCursor { query_sql, .. } => engine.may_change(query_sql),
         .Engine { sql: x } => !(x == "COMMIT") && engine.may_change(x),
         _ => false,
     }
@@ -700,10 +714,12 @@ priv fn pg_exec_one_stmt(
             if close_all_portals {
                 sess.clear_portals()
                 pg.pending_portal = .None
+                pg.cursors = []
             }
             if close_portal_name is .Some(nm) {
                 sess.close_portal(nm)
                 if pg.pending_portal is .Some(pp) && pp.portal_name == nm { pg.pending_portal = .None }
+                pg.cursors = [cur.clone() for cur in pg.cursors if cur.name != nm]
             }
             pgwire.encode_command_complete(tag, mut pg.tx_buf)
             false
@@ -833,6 +849,48 @@ priv fn pg_exec_one_stmt(
             pg.copy_in = .Some(PgCopyIn { table: table, columns: columns, oids: col_oids, shape: shape, own_tx: implicit_tx })
             true
         }
+        .DeclareCursor { name, query_sql, binary } => {
+            if sess.tx_status == .Idle {
+                sess.handle_error(pgwire.ErrorInfo.error("25001", "DECLARE CURSOR can only be used in transaction blocks"), true, mut pg.tx_buf)
+                return false
+            }
+            if pg.cursors.any(|cur: PgNamedCursor| -> bool { cur.name == name }) {
+                sess.handle_error(pgwire.ErrorInfo.error("42P03", "cursor \"$name\" already exists"), true, mut pg.tx_buf)
+                return false
+            }
+            let cur_fmts: pgwire.FormatSpec = if binary { .Unified { code: pgwire.FORMAT_BINARY } } else { .Unified { code: pgwire.FORMAT_TEXT } }
+            let ask = PgAsk {
+                sql: query_sql, oids: param_oids.to_vec(), formats: param_fmts.clone(), params: [x.clone() for x in params], results: cur_fmts,
+                format: fmt_opts, timeout_ms: timeout_ms, described: false,
+            }
+            match move pg_run(mut c, mut pg, mut d, s, ask, true)? {
+                .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
+                .Ok(done) => {
+                    let (row_desc, fields, data_rows) = pg_split_cursor_frames(done.kept.view_of(), mut pg.tx_buf)
+                    pg.cursors.push(PgNamedCursor { name: name, row_desc: row_desc, fields: fields, rows: move data_rows, at: 0 })
+                    pgwire.encode_command_complete("DECLARE CURSOR", mut pg.tx_buf)
+                }
+            }
+            false
+        }
+        .FetchCursor { name, count } => {
+            let found_idx: Option<u64> = for idx in 0..pg.cursors.len() {
+                if pg.cursors[idx].name == name { break .Some(idx) }
+            } else { .None }
+            let .Some(ci) = found_idx else {
+                sess.handle_error(pgwire.ErrorInfo.error("34000", "cursor \"$name\" does not exist"), true, mut pg.tx_buf)
+                return false
+            }
+            if !is_extended {
+                pg.tx_buf.push_bytes(pg.cursors[ci].row_desc)
+            }
+            let want: u64 = if count < 0 { std.u64.MAX } else { count.to_u64() }
+            let (to, n): (u64, u64) = pg_after(pg.cursors[ci].rows.view_of(), pg.cursors[ci].at, want)
+            pg.tx_buf.push_bytes(pg.cursors[ci].rows.view_range(pg.cursors[ci].at, to))
+            pg.cursors[ci].at = to
+            pgwire.encode_command_complete("FETCH $n", mut pg.tx_buf)
+            false
+        }
         .Engine { sql: exec_sql } => {
             if exec_sql is "BEGIN" | "BEGIN READ ONLY" | "BEGIN READ WRITE" {
                 pg_handle_begin(mut c, mut pg, mut sess, mut d, s, if exec_sql == "BEGIN" { .None } else { .Some(exec_sql == "BEGIN READ ONLY") })
@@ -857,6 +915,55 @@ priv fn pg_exec_one_stmt(
             false
         }
     }
+}
+
+/// Splits leading NoticeResponse (`'N'`) and RowDescription (`'T'`) frames from a kept `PgDone` stream
+/// into `(row_desc_frame, parsed_fields, remaining_data_rows)`.
+priv fn pg_split_cursor_frames(buf: [u8], mut notices_out: std.bytes.Bytes) -> (Vec<u8>, Vec<pgwire.FieldDesc>, std.bytes.Bytes) {
+    let i: u64 = 0
+    let row_desc: Vec<u8> = []
+    let fields: Vec<pgwire.FieldDesc> = []
+    while i + 5 <= buf.len() {
+        let tag: u8 = buf[i]
+        let flen: u64 = read_be32(buf, i + 1).to_u64()
+        let end: u64 = std.num.min(i + 1 + flen, buf.len())
+        if tag == 'N' {
+            notices_out.push_bytes(buf[i..end])
+            i = end
+            continue
+        }
+        if tag == 'T' {
+            row_desc = buf[i..end].to_vec()
+            fields = pg_parse_row_desc_fields(buf[i + 5..end])
+            i = end
+            break
+        }
+        break
+    }
+    let rows: std.bytes.Bytes = std.bytes.Bytes.new()
+    if i < buf.len() { rows.push_bytes(buf[i..buf.len()]) }
+    (row_desc, fields, move rows)
+}
+
+/// Decodes a `RowDescription` message body into `pgwire.FieldDesc` entries for `FETCH` Extended Query `Describe`.
+priv fn pg_parse_row_desc_fields(body: [u8]) -> Vec<pgwire.FieldDesc> {
+    let out: Vec<pgwire.FieldDesc> = []
+    if body.len() < 2 { return out }
+    let ncols: u64 = ((body[0].to_u64() << 8) | body[1].to_u64())
+    let p: u64 = 2
+    for _ in 0..ncols {
+        let ns: u64 = p
+        while p < body.len() && body[p] != 0u8 { p += 1 }
+        let name: str = std.text.from_utf8_lossy(body[ns..p])
+        if p < body.len() { p += 1 }
+        if p + 18 > body.len() { break }
+        let oid: u32 = read_be32(body, p + 6)
+        let typmod: i32 = read_be32(body, p + 12).to_i32()
+        let fmt: i16 = ((body[p + 16].to_u16() << 8) | body[p + 17].to_u16()).to_i16()
+        p += 18
+        out.push(pgwire.FieldDesc.with_modifier(name, oid, typmod, fmt))
+    }
+    out
 }
 
 /// Where the message ends that is `n` further than `at`, or the last one, and how many that were.
@@ -950,6 +1057,7 @@ priv fn pg_handle_begin(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
 priv fn pg_handle_tx_end(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionState, mut d: Desk, s: Site, commit: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, objstore.Host }
 {
+    pg.cursors = []
     if sess.tx_status == .Idle {
         pgwire.encode_notice_response(pgwire.ErrorInfo.warning("25P01", "there is no transaction in progress"), mut pg.tx_buf)
         pgwire.encode_command_complete(if commit { "COMMIT" } else { "ROLLBACK" }, mut pg.tx_buf)
@@ -1066,6 +1174,39 @@ priv fn pg_handle_parse(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionSta
             param_oids: param_oids.clone(),
             fields: [],
         }),
+        .DeclareCursor { query_sql, .. } => {
+            let hinted: Vec<u32> = param_oids.clone()
+            if scan.max_param > hinted.len() {
+                let extra: u64 = scan.max_param - hinted.len()
+                hinted.reserve(extra)
+                for _ in 0..extra { hinted.push(pgwire.OID_UNSPECIFIED) }
+            }
+            match pg_run_describe(mut c, mut d, s, pg, query_sql, hinted) {
+                .Ok(qd) => .Ok(PgDescribeResult {
+                    kind: .Utility,
+                    command_tag: "DECLARE CURSOR",
+                    include_count: false,
+                    param_oids: qd.param_oids,
+                    fields: [],
+                }),
+                .Err(ei) => .Err(ei),
+            }
+        }
+        .FetchCursor { name: cname, .. } => {
+            let found_fields: Option<Vec<pgwire.FieldDesc>> = for cur in pg.cursors {
+                if cur.name == cname { break .Some(cur.fields.clone()) }
+            } else { .None }
+            match found_fields {
+                .Some(fs) => .Ok(PgDescribeResult {
+                    kind: .Rows,
+                    command_tag: "FETCH",
+                    include_count: true,
+                    param_oids: [],
+                    fields: fs,
+                }),
+                .None => .Err(pgwire.ErrorInfo.error("34000", "cursor \"$cname\" does not exist")),
+            }
+        }
         .Engine { sql: norm_sql } => {
             if norm_sql is "BEGIN" | "BEGIN READ ONLY" | "BEGIN READ WRITE" || norm_sql == "COMMIT" || norm_sql == "ROLLBACK" {
                 .Ok(PgDescribeResult {
@@ -1137,6 +1278,14 @@ priv fn pg_handle_bind(
 }
 
 priv fn pg_handle_describe(mut pg: PgConn, mut sess: pgwire.SessionState, target: pgwire.TargetKind, name: str) {
+    if target == .Portal {
+        for cur in pg.cursors {
+            if cur.name == name {
+                pg.tx_buf.push_bytes(cur.row_desc)
+                return
+            }
+        }
+    }
     let res: Result<(), pgwire.WireError> = match target {
         .Statement => try sess.describe_statement(name, mut pg.tx_buf),
         .Portal => try sess.describe_portal(name, mut pg.tx_buf),
@@ -1207,6 +1356,7 @@ priv fn pg_handle_close(mut pg: PgConn, mut sess: pgwire.SessionState, target: p
             if pg.pending_portal is .Some(pp) && pp.portal_name == name {
                 pg.pending_portal = .None
             }
+            pg.cursors = [cur.clone() for cur in pg.cursors if cur.name != name]
         }
     }
     pgwire.encode_close_complete(mut pg.tx_buf)

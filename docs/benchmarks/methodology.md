@@ -10,7 +10,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 
 | Engine | Version | Reports |
 |---|---|---|
-| iceblood | 0.4.0 (fed70725), a public release | TPC-H SF100, TPC-H SF10, ClickBench |
+| iceblood | 0.4.1 (b17272ae), a public release | TPC-H SF100, TPC-H SF10, ClickBench |
 | DuckDB | 2.0.1 (8d78114e90) | All |
 | ClickHouse | 26.12.11.7, server and `clickhouse-local` | ClickBench |
 | Quixote | 0.6.0, from source (61c1107c) and from PyPI | TPC-H SF100, TPC-H SF10, ClickBench |
@@ -40,7 +40,7 @@ iceblood's versions are releases or commits of this repository.
 
 ## What favors the other engines
 
-- **Opening tables**: on local files, `CREATE VIEW` isn't part of the other engines' times. iceblood opens its tables inside the query, so its times always include it.
+- **Opening tables**: on local files, `CREATE VIEW` isn't part of the other engines' warm times. iceblood opens its tables inside the query, so its times always include it.
 - **Opened scans**: Quixote's SQL row in the laptop reports reads the files' footers before the timer starts.
 - **Hand-written plans** of Quixote and Polars skip SQL parsing and optimization.
 
@@ -54,6 +54,7 @@ iceblood's versions are releases or commits of this repository.
 | TPC-H SF100 | 600 million lineitem rows; 24.3 GB of Parquet, one file per table, written by DuckDB 2.0.1: Zstandard, 65,536 rows per row group, no page index |
 | TPC-H SF10 | 60 million lineitem rows, from the same generator |
 | ClickBench | 99,997,497 rows; ClickHouse's official 100-file Parquet set, converted once by the suite with PyArrow 26.0.0 (text as UTF-8, real dates and timestamps): 10.9 GB, Zstandard, 250,000 rows per row group, no page index |
+| Runs, first run | ClickBench: per round, each query three times, each in a new process, including opening the table. Reported: the median of the rounds' medians |
 | Runs, warm | Per round, each query once untimed and three times timed. Reported: the median of the three rounds' medians |
 | Processes, warm | One per engine and round for all queries. **`clickhouse-local` and blood_sql get a new process for each query**, which also makes the untimed run |
 | Rounds | 3, on TPC-H SF100 a fourth for the rows whose totals differed by more than 5%. Round 2 has the engine order of round 1 backwards; round 3 starts a third of the way into it |
@@ -64,7 +65,7 @@ iceblood's versions are releases or commits of this repository.
 
 | Engine | Build | Settings (18 threads for all) | Kept in memory between queries |
 |---|---|---|---|
-| iceblood | macOS build of CI | `--workers 18 --without join-cache`: by default it keeps the hash tables of joins over Iceberg tables between queries, which the suite doesn't allow | File contents and decompressed pages, up to a quarter of the memory; footers |
+| iceblood | Release build of the tagged commit for macOS ARM64 | `--workers 18 --without join-cache`: by default it keeps the hash tables of joins over Iceberg tables between queries, which the suite doesn't allow | File contents and decompressed pages, up to a quarter of the memory; footers |
 | iceblood, no data cache | The same | The same, and `--cache-memory 0` | Footers |
 | Quixote, hand-written plans | From source, `-O2` | One runtime for all queries. Defaults: 8 I/O threads, 55 GB memory limit, 13.7 GB per query, no spilling | See its suite |
 | Quixote, SQL | The same | The same, over opened scans: footers are read before the timer starts | Footers |
@@ -78,9 +79,11 @@ iceblood's versions are releases or commits of this repository.
 | ClickHouse, server | Official release | As `clickhouse-local`, otherwise default. One process for all queries of a round, started with an empty state folder. Its times are from `system.query_log` | Footers, schemas, row counts, sizes of earlier hash tables and compiled expressions, but no file data and no results |
 | ClickHouse, `clickhouse-local` | The same | `max_threads = 18, use_query_condition_cache = 0`, default memory limit. Its times are in whole milliseconds | Footers, schemas, row counts and join sizes, between the runs of one query |
 
-blood_sql reads the files instead of mapping them. Mapping is its default and takes the same time on Linux, by its author's measurements. On macOS it is much slower: 41.5 s instead of 21.8 s on 9.53 s instead of 8.90 s on ClickBench.
+blood_sql reads the files instead of mapping them. Mapping is its default and takes the same time on Linux, by its author's measurements. On macOS it is much slower: 41.5 s instead of 21.8 s on TPC-H SF100, and 9.53 s instead of 8.90 s on ClickBench.
 
-All rows of a table are from one session, in which the engines took turns, except ClickHouse's: they were measured later the same day, 15:41 to 16:01 UTC; the others 06:53 to 09:37.
+The other engines' rows of a table are from one session, in which they took turns, except ClickHouse's of ClickBench, warm: they were measured later the same day, 15:41 to 16:01 UTC; the others 06:53 to 09:37.
+
+iceblood 0.4.1 was released after those sessions. Its rows were measured afterwards, 21:10 UTC to 00:26 UTC the next day, in at least three rounds with the same procedure, and Pivot ran again beside it as a check. The rule was set before: the rows count only if Pivot's times are within 3% of the first session's by the geometric mean, 5% on TPC-H SF100, where its totals vary more; otherwise all engines are measured again. In the first run of ClickBench, Pivot without decompressed pages decides, because its times with them varied by 29% in the first session. Each report states the differences. The tables show Pivot's times from the first session.
 
 Lakeserve's condition cache remembers which blocks of 8,192 rows a filter matched nowhere, so that a repeated query skips them. That is part of a result, which the suite doesn't allow to be kept. ClickHouse's query condition cache does the same and is off as well.  Pivot has no such cache. DataFusion's filter pushdown and reordering are the settings of `clickbench_pushdown` in its own `benchmarks/bench.sh`, which has no such row for TPC-H.
 

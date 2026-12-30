@@ -36,6 +36,7 @@ sql-compare/top_ints.py 1 15
 sql-compare/text_ends.py 1 6
 sql-compare/dict_groups.py 1 10
 sql-compare/pair_keys.py 1 15
+sql-compare/narrow_parts.py 1 3
 sql-compare/held_phrases.py 1 6
 sql-compare/equal_names.py 1 1500
 security/places.py
@@ -77,9 +78,11 @@ plain-parquet/null_columns.py 1 40
 plain-parquet/not_equal_pruning.py
 plain-parquet/mixed_sources.py 1 12
 plain-parquet/pieces.py 1 8
+plain-parquet/replaced_files.py 1 80
 plain-parquet/open_files.py 1 2
 plain-parquet/file_bounds.py 1 200
 plain-parquet/footers.py 1 4
+plain-parquet/symlinks.py 1 5
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
@@ -118,8 +121,14 @@ sql-compare/groups_fused.py 1 60
 sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/spilled_lists.py 1 20
+sql-compare/unnest_shapes.py 1 8
+sql-compare/unnest_joins.py 1 60
+sql-compare/struct_keys.py 1 200
 sql-compare/inequality_joins.py 1 100
 sql-compare/few_spans.py 1 60
+sql-compare/cte_tags.py 1 200
+sql-compare/rare_tops.py 1 12 600000
+sql-compare/shared_unnests.py 2 20 200000
 sql-compare/text_extremes.py 1 100
 sql-compare/ranked_texts.py 1 40
 sql-compare/by_several.py 1 60
@@ -214,6 +223,7 @@ sql-compare/ordered_unions.py 1 100
 sql-compare/sides_fused.py 1 100
 sql-compare/sides.py 1 100
 sql-compare/empties.py 1 150
+sql-compare/empty_runs.py 1 100
 sql-compare/range_joins.py 1 100
 sql-compare/computed_keys.py 1 100
 sql-compare/shared_keys.py 1 80
@@ -263,6 +273,7 @@ functions/geoparquet.py 1 60
 functions/geo_boxes.py 1 5
 functions/small_differences.py 1
 types/fixed_lists.py 1 10
+types/nested_mix.py 2 100
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
