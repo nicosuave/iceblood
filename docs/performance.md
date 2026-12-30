@@ -400,4 +400,4 @@ Independently of this, operators spill once what they count exceeds their budget
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md) and [SF100](benchmarks/tpch-sf100.md), and [TPC-DS SF10](benchmarks/tpcds-sf10.md) and [SF100](benchmarks/tpcds-sf100.md) on Iceberg tables, and [TPC-H SF100](benchmarks/local-parquet.md), [TPC-H SF10](benchmarks/tpch-sf10-local.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, for comparisons against DuckDB, ClickHouse and Quixote, and [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands.
+See [TPC-H SF100](benchmarks/local-parquet.md), [TPC-H SF10](benchmarks/tpch-sf10-local.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, for comparisons against DuckDB, ClickHouse and Quixote, and [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands.

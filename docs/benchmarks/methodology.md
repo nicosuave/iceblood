@@ -5,7 +5,6 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Setup | Reports | Data | Machine |
 |---|---|---|---|
 | [Local Parquet, laptop](#local-parquet-laptop) | [TPC-H SF100](local-parquet.md), [TPC-H SF10](tpch-sf10-local.md), [ClickBench](clickbench.md) | Local Parquet files | Apple M5 Pro, 18 threads, 64 GB |
-| [Iceberg on R2](#iceberg-on-r2) | [TPC-H SF10](tpch-sf10.md), [TPC-DS SF10](tpcds-sf10.md), [TPC-H SF100](tpch-sf100.md), [TPC-DS SF100](tpcds-sf100.md) | Iceberg tables in Cloudflare R2 over HTTPS | 64-core ARM, 16 cores and 32 GB (SF10) or 64 GB (SF100) per engine |
 
 ## Engine versions
 
@@ -15,7 +14,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 | DuckDB | 2.0.1 (8d78114e90) | All |
 | ClickHouse | 26.12.11.7, on ClickBench as a server and as `clickhouse-local` | ClickBench |
 | Quixote | 0.6.0, from source (61c1107c) and from PyPI | TPC-H SF100, TPC-H SF10, ClickBench |
-| Polars | 2.2.0 | TPC-H SF100, TPC-H SF10, R2 |
+| Polars | 2.2.0 | TPC-H SF100, TPC-H SF10 |
 | DataFusion | 56.0.0, Python package | All |
 | blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF100, TPC-H SF10, ClickBench |
 | Pivot | [0.1.2](https://github.com/pivotlake/pivot) (5ea1eb68), on the laptop built from source for macOS without profile-guided optimization, as its authors have no macOS release | All |
@@ -28,7 +27,7 @@ iceblood's versions are releases or commits of this repository.
 - **SQL through the planner**: iceblood and the engines in rows without a remark start from SQL text, the same for all except where a setup says otherwise. No query has a hand-written plan or special handling in iceblood. Rows with hand-written plans of other engines are labeled.
 - **Same data**: all engines of a table read the same files, unless the report is about different sources.
 - **Speedup** is the geometric mean over the queries of the other engine's time divided by iceblood's. Below 1x iceblood is slower.
-- **Cold, first run**: a new process. Files are in the operating system's page cache, or in the object store.
+- **Cold, first run**: a new process. Files are in the operating system's page cache.
 - **Warm**: the query is repeated in the same process, except for `clickhouse-local` and blood_sql in the laptop reports.
 - **Queries that an engine can't run** are listed. A geometric mean covers the queries that all engines of its table run.
 
@@ -41,10 +40,7 @@ iceblood's versions are releases or commits of this repository.
 
 ## What favors the other engines
 
-- **Opening tables**: on local files, `CREATE VIEW` isn't part of the other engines' warm times. iceblood opens its tables inside the query, so its times always include it. On R2 opening is timed apart for every engine.
-- **Threads**: on R2, DuckDB and ClickHouse get four threads per core, because they are mostly faster with them.
-- **Memory**: on R2, Polars and DataFusion run without a memory limit.
-- **Checking for changes**: on R2, iceblood asks in every query whether each table has changed, the store at SF10 and the catalog at SF100, and returns the result only once it is confirmed unchanged. Pivot refreshes its tables in the background, every 30 seconds by default, so its warm times include no such request.
+- **Opening tables**: on local files, `CREATE VIEW` isn't part of the other engines' warm times. iceblood opens its tables inside the query, so its times always include it.
 - **Opened scans**: Quixote's SQL row in the laptop reports reads the files' footers before the timer starts.
 - **Hand-written plans** of Quixote and Polars skip SQL parsing and optimization.
 
@@ -110,52 +106,3 @@ uv run --no-sync python benchmarks/clickbench/suite.py --condition warm-session 
 ```sh
 iceblood --no-init --mode csv --workers 18 --without join-cache --temp DIR [--cache-memory 0]
 ```
-
-## Iceberg on R2
-
-| Parameter | SF10 | SF100 |
-|---|---|---|
-| Date | 2026-12-29 | 2026-12-30 |
-| Machine | 64 ARM cores. Every engine is pinned to the same 16 | The same |
-| Store | A private Cloudflare R2 bucket over HTTPS. Median time to the first byte 66 to 77 ms; 3.6 to 20 Gbit/s over 256 connections | The same bucket. Median time to the first byte 339 and 367 ms in round 1, 62 to 116 ms in rounds 2 and 3; 4.4 to 17.7 Gbit/s |
-| Parquet | 2.33 GB for TPC-H, 2.74 GB for TPC-DS | 24.0 GB for TPC-H in 183 objects, 26.3 GB for TPC-DS in 191 |
-| Access | By path, except Pivot, which needs a catalog | One REST catalog for all engines that read Iceberg |
-| Memory limit | 32 GB, 8 GB of data cache | 64 GB, 16 GB of data cache. A process is stopped above 100 GB, or after 10 minutes |
-
-Both series:
-
-| Parameter | Value |
-|---|---|
-| Tables | Iceberg, the same for every engine: one snapshot per table, no deletes, no partitions |
-| Opening | Each query gets a new process, which opens only the tables that the query uses. That time is measured apart; the reports list the cold times with it too |
-| Cold | The first query of the process |
-| Warm | The next runs in the same process: three for engines that keep data between runs, one for iceblood without its data cache, Polars and DataFusion, which download the data again |
-| Rounds | 3. The engines take turns within each query, and the one that starts changes with the query and the round. A query that fails in round 1 isn't repeated |
-| Reported | Medians over the 3 cold runs and over all warm runs |
-| Received data | What the network interface received during the process |
-| Results | Compared with DuckDB's on the same data |
-| Queries | The threshold of TPC-H Q11 is 0.000001 at SF100, the specification's 0.0001 divided by the scale factor |
-
-No engine keeps anything on disk from one process to the next.
-
-| Engine | Reads | Threads | Memory |
-|---|---|---:|---|
-| iceblood | Iceberg: SF10 `iceberg_scan` of the metadata file, SF100 the catalog | 16 | The limit, the data cache included |
-| iceblood, no data cache | The same | 16 | The limit |
-| DuckDB | Iceberg: SF10 `iceberg_scan`, SF100 the catalog | 64 | The limit, its cache included |
-| DuckDB, Parquet files | The tables' Parquet files, with `enable_http_metadata_cache` and `parquet_metadata_cache` | 64 | The limit, its cache included |
-| Pivot | Iceberg, through the catalog | 16 | The limit and the size of the data cache, where it has such settings |
-| Lakeserve | Iceberg: SF10 by path, SF100 the catalog; reuse of results off | 16 | A block cache on local disk of the data cache's size; the limit where it has such a setting |
-| Polars | Iceberg (`scan_iceberg`, native reader), at SF100 through the catalog with PyIceberg; the hand-written plans of Quixote's suite for TPC-H, the SQL text for TPC-DS | 16 | No limit |
-| DataFusion | The tables' Parquet files | 16 | No limit |
-| DataFusion, filter pushdown | The same, with `pushdown_filters` and `reorder_filters` | 16 | No limit |
-
-- **Catalog**: it runs on the same machine, outside the 16 cores, keeps the tables' metadata JSON in memory and answers with an ETag. Manifests and data come from R2. Because SF10 mostly went without it, the warm times of the two scales don't show how an engine scales.
-- **Requests when warm, SF100**: in a test of four queries, iceblood and DuckDB asked the catalog for every query and got "not modified". Polars loads the metadata once or for every run, depending on the suite. Pivot and Lakeserve asked once, before the warm runs. A catalog further away adds its round trip for the engines that ask every time.
-- **Opening**: through the catalog it takes iceblood and DuckDB a few milliseconds, and the first query reads most of the metadata. The rows on Parquet files read the footers while opening the tables, so their cold times without opening leave that out.
-- **Pivot fails 41 of the 99 TPC-DS queries at SF10**: cross products (Q9, Q23, Q28, Q61, Q77, Q88, Q90), rollups (Q18, Q22, Q67, Q70, Q86), window averages (Q47, Q53, Q57, Q63, Q89), NULLs in columns it declares non-nullable (Q20, Q40, Q56, Q66, Q98), `concat` (Q5, Q80, Q84), joins without an equality condition (Q14, Q38, Q87), mark joins (Q10, Q35), `count(DISTINCT)` in this form (Q16, Q94), `stddev_samp` (Q17, Q39), full joins (Q51, Q97), grouping by a floating-point column (Q36, Q49), range semi and right joins (Q8, Q41), and a table name that it doesn't resolve (Q95). **At SF100 it fails 40**: the same, but the NULLs stop Q29, Q40, Q66 and Q76.
-- **DataFusion** with its default settings reached the limit of 10 minutes in TPC-DS Q72 at SF100.
-- **Answers**: iceblood, DuckDB on the Parquet files and Pivot give DuckDB's answer on every query that they run. DataFusion and Polars return fewer decimal digits in some (TPC-H Q1 and Q8; TPC-DS Q7, Q9, Q18, Q26 to Q28, Q58, Q59, Q61, Q66, Q83, Q85, Q90 and Q98). In TPC-DS Q49, and at SF10 in Q78, Polars, DataFusion and Lakeserve differ in one value. Lakeserve's last digits differ in Q66, and it sorts NULL first, as Spark does, which changes Q12, and at SF100 also Q43, Q45, Q50 and Q63. Where a query leaves the order of equal rows open, any order counts as right.
-- **ClickHouse** isn't shown. It was measured in both series with 26.12.11.7, and a newer release has come out since. Its runs are in [the record](https://github.com/nicosuave/iceblood/tree/main/tests/benchmark/r2).
-- **Quixote, blood_sql and ZeroDuck** aren't included. Quixote 0.7.0 takes `s3://` and `https://` addresses for local paths and has no client for object stores, blood_sql reads local files only, and ZeroDuck supports neither Iceberg nor object stores.
-- The tables are made by [remote.py](../../tests/benchmark/remote.py) from [the record of every run](https://github.com/nicosuave/iceblood/tree/main/tests/benchmark/r2).

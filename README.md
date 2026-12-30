@@ -2,7 +2,7 @@
 
 A fast, Iceberg-native analytical SQL engine, written in pure [Blood](https://blood-lang.org).
 
-iceblood queries Apache Iceberg tables where they are, in S3, R2, GCS or Azure, with DuckDB's SQL dialect. On TPC-DS over the same Iceberg tables in R2, it is 4.3x faster than DuckDB cold and 14.3x warm at SF10, and 1.6x and 4.5x at SF100. In the [benchmarks below](#benchmarks) it has the lowest total time on local Parquet and the lowest mean cold time in R2.
+iceblood queries Apache Iceberg tables where they are, in S3, R2, GCS or Azure, with DuckDB's SQL dialect. In the [benchmarks below](#benchmarks) it has the lowest total time on local Parquet.
 
 The whole stack is Blood: SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, Iceberg, object storage clients and TLS, in one binary with zero C, C++ or Rust dependencies.
 
@@ -130,135 +130,7 @@ Versions: iceblood 0.4.1, Pivot 0.1.2, ClickHouse 26.12.11.7, Quixote 0.6.0, Lak
 | DuckDB 2.0.1 | 10.86&nbsp;s | 6.05x | 3.54x |
 | DataFusion 56.0.0 | 11.77&nbsp;s | 5.12x | 2.99x |
 
-Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/clickbench.md) · [TPC-H SF10](docs/benchmarks/tpch-sf10-local.md)
-
-### Iceberg in R2: TPC-H SF10
-
-Geometric mean time per query over Iceberg tables in Cloudflare R2, on 16 of 64 ARM cores, with 32 GB for every engine that has a memory limit (iceblood 0.4.1, 2026-12-29; cold: first query of a new process; lower is better):
-
-Versions: iceblood 0.4.1, DuckDB 2.0.1, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
-
-<!-- chart: bars of Cold, Warm -->
-
-| Engine | Cold | Warm |
-|---|---:|---:|
-| **iceblood 0.4.1** | **692&nbsp;ms** | **87&nbsp;ms** |
-| **iceblood 0.4.1, no data cache** | **724&nbsp;ms** | **449&nbsp;ms** |
-| DuckDB 2.0.1, Parquet files | 1,090&nbsp;ms | 413&nbsp;ms |
-| Pivot 0.1.2 | 1,175&nbsp;ms | 40&nbsp;ms |
-| Lakeserve 0.2.1 | 1,205&nbsp;ms | 170&nbsp;ms |
-| DataFusion 56.0.0, Parquet files | 1,428&nbsp;ms | 1,397&nbsp;ms |
-| Polars 2.2.0, hand-written plans | 1,831&nbsp;ms | 1,257&nbsp;ms |
-| DuckDB 2.0.1 | 2,057&nbsp;ms | 837&nbsp;ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,440&nbsp;ms | 2,374&nbsp;ms |
-
-| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|
-| DuckDB 2.0.1, Parquet files | 1.58x | 4.77x | 1.51x | 0.92x |
-| Pivot 0.1.2 | 1.70x | 0.46x | 1.62x | 0.09x |
-| Lakeserve 0.2.1 | 1.74x | 1.96x | 1.66x | 0.38x |
-| DataFusion 56.0.0, Parquet files | 2.06x | 16.12x | 1.97x | 3.11x |
-| Polars 2.2.0, hand-written plans | 2.64x | 14.51x | 2.53x | 2.80x |
-| DuckDB 2.0.1 | 2.97x | 9.66x | 2.84x | 1.86x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 3.52x | 27.40x | 3.37x | 5.29x |
-
-Cold times leave out opening the tables. [Per-query times and setup](docs/benchmarks/tpch-sf10.md)
-
-### Iceberg in R2: TPC-DS SF10
-
-Geometric mean time per query on the same machine, over the 58 of 99 queries that every engine runs (iceblood 0.4.1, 2026-12-29; cold: first query of a new process; lower is better):
-
-Versions: iceblood 0.4.1, DuckDB 2.0.1, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
-
-<!-- chart: bars of Cold, Warm -->
-
-| Engine | Cold | Warm |
-|---|---:|---:|
-| **iceblood 0.4.1** | **580&nbsp;ms** | **82&nbsp;ms** |
-| **iceblood 0.4.1, no data cache** | **563&nbsp;ms** | **366&nbsp;ms** |
-| Lakeserve 0.2.1 | 1,060&nbsp;ms | 109&nbsp;ms |
-| DuckDB 2.0.1, Parquet files | 1,061&nbsp;ms | 508&nbsp;ms |
-| DataFusion 56.0.0, Parquet files | 1,084&nbsp;ms | 1,055&nbsp;ms |
-| Pivot 0.1.2 | 1,382&nbsp;ms | 51&nbsp;ms |
-| Polars 2.2.0 | 1,741&nbsp;ms | 979&nbsp;ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,058&nbsp;ms | 2,022&nbsp;ms |
-| DuckDB 2.0.1 | 2,487&nbsp;ms | 1,173&nbsp;ms |
-
-| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|
-| Lakeserve 0.2.1 | 1.83x | 1.33x | 1.88x | 0.30x |
-| DuckDB 2.0.1, Parquet files | 1.83x | 6.18x | 1.89x | 1.39x |
-| DataFusion 56.0.0, Parquet files | 1.87x | 12.83x | 1.93x | 2.88x |
-| Pivot 0.1.2 | 2.38x | 0.62x | 2.46x | 0.14x |
-| Polars 2.2.0 | 3.00x | 11.90x | 3.10x | 2.67x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 3.54x | 24.59x | 3.66x | 5.53x |
-| DuckDB 2.0.1 | 4.28x | 14.26x | 4.42x | 3.21x |
-
-Cold times leave out opening the tables. [Per-query times and setup](docs/benchmarks/tpcds-sf10.md)
-
-### Iceberg in R2: TPC-H SF100
-
-Geometric mean time per query over Iceberg tables in Cloudflare R2, on 16 of 64 ARM cores, with 64 GB for every engine that has a memory limit (iceblood 0.4.1, 2026-12-30; cold: first query of a new process; lower is better):
-
-Versions: iceblood 0.4.1, DuckDB 2.0.1, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
-
-<!-- chart: bars of Cold, Warm -->
-
-| Engine | Cold | Warm |
-|---|---:|---:|
-| **iceblood 0.4.1** | **1,988&nbsp;ms** | **284&nbsp;ms** |
-| **iceblood 0.4.1, no data cache** | **2,050&nbsp;ms** | **1,763&nbsp;ms** |
-| Pivot 0.1.2 | 2,414&nbsp;ms | 355&nbsp;ms |
-| DuckDB 2.0.1, Parquet files | 2,825&nbsp;ms | 1,587&nbsp;ms |
-| DuckDB 2.0.1 | 2,973&nbsp;ms | 1,232&nbsp;ms |
-| Polars 2.2.0, hand-written plans | 3,181&nbsp;ms | 2,859&nbsp;ms |
-| Lakeserve 0.2.1 | 3,577&nbsp;ms | 1,208&nbsp;ms |
-| DataFusion 56.0.0, Parquet files | 7,005&nbsp;ms | 7,059&nbsp;ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 12,449&nbsp;ms | 12,426&nbsp;ms |
-
-| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|
-| Pivot 0.1.2 | 1.21x | 1.25x | 1.18x | 0.20x |
-| DuckDB 2.0.1, Parquet files | 1.42x | 5.60x | 1.38x | 0.90x |
-| DuckDB 2.0.1 | 1.50x | 4.34x | 1.45x | 0.70x |
-| Polars 2.2.0, hand-written plans | 1.60x | 10.08x | 1.55x | 1.62x |
-| Lakeserve 0.2.1 | 1.80x | 4.26x | 1.74x | 0.68x |
-| DataFusion 56.0.0, Parquet files | 3.52x | 24.89x | 3.42x | 4.00x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 6.26x | 43.81x | 6.07x | 7.05x |
-
-Cold times leave out opening the tables. [Per-query times and setup](docs/benchmarks/tpch-sf100.md)
-
-### Iceberg in R2: TPC-DS SF100
-
-Geometric mean time per query on the same machine, over the 58 of 99 queries that every engine runs (iceblood 0.4.1, 2026-12-30; cold: first query of a new process; lower is better):
-
-Versions: iceblood 0.4.1, DuckDB 2.0.1, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
-
-<!-- chart: bars of Cold, Warm -->
-
-| Engine | Cold | Warm |
-|---|---:|---:|
-| **iceblood 0.4.1** | **1,145&nbsp;ms** | **94&nbsp;ms** |
-| **iceblood 0.4.1, no data cache** | **1,157&nbsp;ms** | **790&nbsp;ms** |
-| DuckDB 2.0.1, Parquet files | 1,667&nbsp;ms | 884&nbsp;ms |
-| DuckDB 2.0.1 | 1,837&nbsp;ms | 425&nbsp;ms |
-| Pivot 0.1.2 | 1,884&nbsp;ms | 282&nbsp;ms |
-| Lakeserve 0.2.1 | 2,106&nbsp;ms | 453&nbsp;ms |
-| Polars 2.2.0 | 2,135&nbsp;ms | 1,838&nbsp;ms |
-| DataFusion 56.0.0, Parquet files | 3,076&nbsp;ms | 3,048&nbsp;ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 6,109&nbsp;ms | 6,040&nbsp;ms |
-
-| iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
-|---|---:|---:|---:|---:|
-| DuckDB 2.0.1, Parquet files | 1.46x | 9.41x | 1.44x | 1.12x |
-| DuckDB 2.0.1 | 1.60x | 4.52x | 1.59x | 0.54x |
-| Pivot 0.1.2 | 1.65x | 3.00x | 1.63x | 0.36x |
-| Lakeserve 0.2.1 | 1.84x | 4.82x | 1.82x | 0.57x |
-| Polars 2.2.0 | 1.86x | 19.57x | 1.85x | 2.33x |
-| DataFusion 56.0.0, Parquet files | 2.69x | 32.46x | 2.66x | 3.86x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 5.33x | 64.32x | 5.28x | 7.65x |
-
-Cold times leave out opening the tables. [Per-query times and setup](docs/benchmarks/tpcds-sf100.md) · [All reports](docs/benchmarks/README.md)
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/clickbench.md) · [TPC-H SF10](docs/benchmarks/tpch-sf10-local.md) · [All reports](docs/benchmarks/README.md)
 
 ## Table maintenance
 
