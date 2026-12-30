@@ -172,6 +172,8 @@ That is what a query starts with. On Linux, its limit then follows what is used:
 
 ClickBench's 43 queries in random order from 10 clients (100 million rows, 100 Parquet files on a local disk, 4 cores, 16 GB, 80 s): 1.10 queries/s with 11 GB written to temporary files, against 0.85/s and 17 GB with fixed parts. Queries 32, 33 and 34 alone, warm: 2.1, 3.5 and 3.6 s, against 4.0, 7.6 and 7.6 s.
 
+On Linux, the server reads all of its own code when it starts (about 35 MB, shared by its processes, which the kernel can take back), so that the first queries don't wait for the disk to deliver it.
+
 Keep the server out of swap on Linux: `MemorySwapMax=0` in its systemd unit (cgroup v2), or no swap on the machine. With a page cache full of the tables' files, Linux moves memory of running queries to swap rather than drop the files, and then all queries wait. ClickBench's queries from 10 clients on 16 ARM64 cores and 32 GB (AWS c8g.4xlarge, 14 GB of Parquet files, all cached at the start, files and swap on one gp2 disk), median number of queries in 100 s: 298 with swap (8 runs, from 190 to 813), 694 with `MemorySwapMax=0` (5 runs, from 548 to 813), 768 without swap on the machine (4 runs). Without swap, a server that runs out of memory is ended by the kernel instead of slowed down; it [acts](#execution) before that, but leave room for other programs.
 
 A query that fails with `53200` has the next one with its text start with twice as much. What the server remembers is gone when it restarts. With `--memory`, every query gets that fixed amount instead and none waits for memory. The defaults keep `--cache-memory` + `--total-memory` at 80% of RAM.

@@ -19,6 +19,8 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `overlap.py S3SIM ROOT FOLDER NAME=ICEBLOOD..` | Latency, bytes, requests and open connections of cold queries on `iceblood serve` that arrive together: the same query, overlapping columns, staggered starts, unrelated tables, for several builds. `--net` sets the link |
 | `large_results.py ENGINE MILLIONS..` | Time to the first batch, throughput and peak memory of large results read as Arrow streams from `iceblood serve`, a ClickHouse server or DuckDB in process, also by a slow client and one that hangs up |
 | `group_phases.py BIN CLICKHOUSE FILES` | Core-ms by phase (decode, probe, stage, merge) of ClickBench groupings in iceblood and ClickHouse, from `perf` call stacks |
+| `clickbench_entries.py` | ClickBench on one `hits.parquet`, several builds of iceblood against other engines' own ClickBench entries, in turns, with a new server and a dropped page cache for each query |
+| `clickbench_vm.sh NAME=GIT_REF..` | Prepares a fresh x86 Ubuntu 24.04 VM, builds the refs, runs `clickbench_entries.py` with CtrlB and Pivot, then each query with 1 to 16 workers |
 | `conditions.py SUITE LAKE` | Cold latency vs. DuckDB across table sources (Iceberg, Parquet) and metadata cache states |
 | `warm.py SUITE LAKE` | Repeated queries in one process vs. DuckDB with its metadata and data caches. For both scripts, `SUITE` can be a folder of `.sql` files |
 | `cold_builds.py ROUNDS QUERIES NAME=BINARY... [duck]` | Cold-process TPC-H or TPC-DS latency, CPU time, requests and bytes of several builds, interleaved, and of DuckDB with warm metadata |
