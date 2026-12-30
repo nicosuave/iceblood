@@ -8,6 +8,8 @@
 | [Notebook](https://github.com/nicosuave/iceblood/blob/main/docs/notebook.md), macOS 15 or newer, Apple Silicon | `notebook-…-macos-arm64.zip` |
 | Notebook, Windows, x86-64 | `notebook-…-windows-x86_64.zip` |
 
+The archives and Linux packages include the [ADBC driver](https://github.com/nicosuave/iceblood/blob/main/docs/server.md#adbc-driver) for Python, Go, Rust, R and C/C++: `libadbc_driver_iceblood.so`, `.dylib` on macOS, `adbc_driver_iceblood.dll` on Windows.
+
 x86-64 processors need AVX2. Every file has its SHA-256 in a file of the same name with `.sha256` after it.
 
 The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS refuses to open it when a browser downloaded it.

@@ -4,8 +4,10 @@ A shared library that any [ADBC](https://arrow.apache.org/adbc/) client can load
 engine or query a remote `iceblood serve`: Python's `adbc_driver_manager`, pandas, Polars, and the driver
 managers of C, C++, Go, Rust, R and others. Results are Arrow data from the engine's memory to the client's.
 
+Release archives and Linux packages [contain it](../../docs/server.md#adbc-driver) from 0.5.0 on. From source:
+
 ```sh
-blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
+blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so
 ```
 
 Without `uri`, the database starts and owns a local `iceblood` process (looked up from

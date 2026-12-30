@@ -38,12 +38,21 @@ print(pa.ipc.open_stream(reply).read_all())
 
 ### ADBC driver
 
-The [ADBC driver](../pkg/adbc/README.md) is a native shared library. Without `uri`, it starts and owns a local `iceblood` process; with `uri`, it connects to `iceblood serve`:
+The [ADBC driver](../pkg/adbc/README.md) is a native shared library. Without `uri`, it starts and owns a local `iceblood` process; with `uri`, it connects to `iceblood serve`. From 0.5.0 on, the [release downloads](https://github.com/nicosuave/iceblood/releases/latest) contain it:
+
+| Download | Driver | `driver=` |
+|---|---|---|
+| `.deb`, `.rpm` | In the system's library folder | `"adbc_driver_iceblood"` |
+| `.tar.gz` for Linux and macOS | `libadbc_driver_iceblood.so`, `.dylib` on macOS | Its path |
+| `.zip` for Windows | `adbc_driver_iceblood.dll` | Its path |
+
+A local engine is the `iceblood` on the `PATH`, or the one that `ICEBLOOD_BINARY` or the option `adbc.iceblood.engine` names. To build the driver from source:
 
 ```sh
-blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
-pip install adbc_driver_manager pyarrow
+blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
 ```
+
+From Python, it needs `pip install adbc_driver_manager pyarrow`:
 
 ```python
 import adbc_driver_manager.dbapi as adbc

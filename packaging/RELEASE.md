@@ -1,6 +1,6 @@
 # Releasing to GitHub and Homebrew
 
-The [release workflow](../.github/workflows/release.yml) is started by hand. It builds `iceblood` for Linux (x86-64, ARM64), macOS (Apple Silicon) and Windows (x86-64), installs the Linux packages on Debian, Ubuntu, Rocky Linux and Fedora, opens the notebook window on macOS and Windows, and publishes the archives, `.deb` and `.rpm` files with their SHA-256 sums.
+The [release workflow](../.github/workflows/release.yml) is started by hand. It builds `iceblood` for Linux (x86-64, ARM64), macOS (Apple Silicon) and Windows (x86-64), installs the Linux packages on Debian, Ubuntu, Rocky Linux and Fedora, queries with the command and the [ADBC driver](../pkg/adbc/README.md) of each, opens the notebook window on macOS and Windows, and publishes the archives, `.deb` and `.rpm` files with their SHA-256 sums.
 
 1. Set the version in `pkg/version/version.blood`, on main or on a branch for the release. A published version is never replaced. Afterwards main gets the next one with `-dev0` after it, such as `0.5.0-dev0`, which can't be published.
 2. Try it without publishing: `gh workflow run release.yml -R nicosuave/iceblood`, or **Run workflow** on the Actions page. The files are in the run's `release-*` artifacts.
@@ -50,8 +50,10 @@ gh api --method POST repos/nicosuave/homebrew-tap/dispatches -f event_type=updat
 Set `BLOOD_NO_RELR=1` on Linux: by default Blood packs relocations, and glibc before 2.36 can't load the program.
 
 ```sh
-BLOOD_NO_RELR=1 pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
-packaging/archive.sh ./iceblood linux-x86_64    # dist/iceblood-VERSION-linux-x86_64.tar.gz
-packaging/linux.sh ./iceblood                   # dist/*.deb and dist/*.rpm
-packaging/check.sh dist                         # installs them in Docker containers
+export BLOOD_NO_RELR=1
+pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
+pkg/version/stamp.sh blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so
+packaging/archive.sh ./iceblood ./libadbc_driver_iceblood.so linux-x86_64    # dist/iceblood-VERSION-linux-x86_64.tar.gz
+packaging/linux.sh ./iceblood ./libadbc_driver_iceblood.so                   # dist/*.deb and dist/*.rpm
+packaging/check.sh dist                                                      # installs them in Docker containers
 ```

@@ -29,6 +29,8 @@ curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.4.2/iceblo
 ./iceblood "SELECT version()"
 ```
 
+From 0.5.0 on, the archives and the `.deb` and `.rpm` packages also contain the [ADBC driver](server.md#adbc-driver).
+
 The macOS binary is not notarized by Apple. macOS refuses to open a copy that a browser downloaded; Homebrew and `curl` downloads run.
 
 The examples below run `./iceblood` from the current directory. With an installed package, drop the `./`.
