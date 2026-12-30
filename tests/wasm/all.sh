@@ -6,7 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../.." && pwd); python=${P
 (
     cd "$repo"
     blood pkg fetch
-    pkg/version/stamp.sh blood build web --emit cdylib --target wasm32-unknown-unknown -o apps/web/js/iceblood.wasm
+    BLOOD_WASM_LD=$here/wasm-ld.sh pkg/version/stamp.sh blood build web --emit cdylib --target wasm32-unknown-unknown -o apps/web/js/iceblood.wasm
 )
 [ "${1:-}" = --no-check ] && exit 0
 
