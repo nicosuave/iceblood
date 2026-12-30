@@ -85,6 +85,12 @@ callers. A filter that selects no tests exits 2. A test run checks only the code
 - **The network without a network:** `pkg/objstore/faults_tests.blood` runs the real loop on `std.sim`'s simulated network
   and clock. Stalls of seconds take no time, and each run is the same. Use it for anything that waits, retries or times out.
 - **A disk that fails:** wrap `std.sys.Fs` in a layer that overrides one function and passes on the rest with `..`.
+- **No new sets of layers around the engine.** Blood compiles the whole engine again for every set that a test runs it with:
+  2 GB and a minute each, and `blood test` without arguments has to fit in 12 GB. In `pkg/engine`, a disk that fails is a case of
+  `Trouble` (`trouble_tests.blood`), and files go in a `std.test.TempDir`, not in `std.sys.MemFs`.
+- **Time limits:** a test gets 30 s, and the whole suite 30 minutes on a slow machine with 4 cores
+  ([awesome-blood](https://github.com/rbobillot/awesome-blood) runs it so). A test with a seed runs 8 times: give each seed
+  a share of the rounds, as `turns` in `pkg/exec/exec_tests.blood` does. One that takes over 15 s needs `@timeout(secs: 120)`.
 - Temporary files go in `std.sys.temp_dir()`, and paths may have backslashes: the tests run on Windows too.
 - A new area gets a test file of its own beside the code, not more tests at the end of `sql_run_tests.blood`.
 - Random comparisons with other engines are in [tests/](../tests/README.md).
