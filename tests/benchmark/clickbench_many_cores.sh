@@ -64,6 +64,7 @@ say "cores for $behind"
 serve() { # BUILD: starts it, sets $server
     setsid "$1" serve --no-init --folder ~/lake --allow-paths --listen 127.0.0.1:8123 >/dev/null 2>&1 & server=$!
     for _ in $(seq 100); do curl -s -o /dev/null http://127.0.0.1:8123/v1/query --data-binary 'SELECT 1' && break; sleep 0.1; done
+    kill -0 $server # else another server has the port
 }
 serve ~/builds/"$last"
 for q in ${behind//,/ }; do
@@ -73,9 +74,9 @@ for q in ${behind//,/ }; do
     { echo "== Q$q, 10 runs"; sudo perf stat -a -e page-faults,context-switches,cpu-migrations -- bash -c "$(declare -f ask); sql=$(printf %q "$sql"); ask 10" 2>&1 | grep -E '[0-9]'; } >> ~/out/calls-stat.txt
     sudo perf trace -a -s -o /tmp/trace -- sleep 2 & trace=$!
     sleep 0.3; ask 10; wait $trace || true
-    { echo "== Q$q"; awk '/^ +[a-z_0-9]+ +[0-9]+ +[0-9]+ +[0-9.]+/ {n[$1] += $2; t[$1] += $4} END {for (k in n) printf "%-16s %8d calls %10.1f ms\n", k, n[k], t[k]}' /tmp/trace | sort -k4 -nr | head -8; } >> ~/out/calls-trace.txt
+    { echo "== Q$q"; sudo cat /tmp/trace | awk '/^ +[a-z_0-9]+ +[0-9]+ +[0-9]+ +[0-9.]+/ {n[$1] += $2; t[$1] += $4} END {for (k in n) printf "%-16s %8d calls %10.1f ms\n", k, n[k], t[k]}' | sort -k4 -nr | head -8; } >> ~/out/calls-trace.txt
     sudo perf record -q -a -g -e cpu-clock -F 997 -o /tmp/perf.data -- bash -c "$(declare -f ask); sql=$(printf %q "$sql"); ask 10" 2>/dev/null || true
-    sudo perf report -i /tmp/perf.data --no-children --stdio -g caller,0.5,callee --percent-limit 0.8 2>/dev/null | head -300 > ~/out/calls-stack-q"$q".txt || true
+    sudo perf report -f -i /tmp/perf.data --no-children --stdio -g caller,0.5,callee --percent-limit 0.8 2>/dev/null | head -300 > ~/out/calls-stack-q"$q".txt || true
 done
 kill -- -$server; wait $server 2>/dev/null || true
 say "system calls"
