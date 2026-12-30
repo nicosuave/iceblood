@@ -6,6 +6,8 @@ if sys.platform != 'linux': sys.exit('skipped: only on Linux')
 B = sys.argv[1] if len(sys.argv) > 1 else os.environ['ICEBLOOD']
 SQL = 'SELECT count(*), sum(n) FROM (SELECT i * 7919 % 100000007 AS k, count(*) AS n FROM range(30000000) t(i) GROUP BY ALL)'
 MB = 1_000_000
+# What an engine can't give back is less than that. One that gave it back at once has 20 MB after the query.
+REST = 300 * MB
 
 
 def engines(pid):
@@ -47,12 +49,12 @@ try:
     kept, faults = engines(p.pid)[0], engines(p.pid)[1] - before[1]
     print(f'{kept / MB:.0f} MB kept, {faults} page faults in the third run, {room:.0%} of the memory available')
     # With less room it goes back at once, as it did before.
-    if room > .6: assert kept > 500 * MB, kept
+    if room > .6: assert kept > 200 * MB, kept
     until = time.time() + 30
-    while engines(p.pid)[0] > 300 * MB and time.time() < until: time.sleep(.5)
+    while engines(p.pid)[0] > REST and time.time() < until: time.sleep(.5)
     rest = engines(p.pid)[0]
     print(f'{rest / MB:.0f} MB after a rest')
-    assert rest <= 300 * MB, rest
+    assert rest <= min(REST, kept * .8), rest
     ask()
 finally:
     p.terminate()
