@@ -17,7 +17,8 @@ QUERIES = {
     "nyc_group_by_second_and_place": f"SELECT count(*) AS groups, max(n) AS largest FROM (SELECT pickup_datetime, pickup_location_id, count(*) AS n FROM {N} GROUP BY pickup_datetime, pickup_location_id)",
     "nyc_exact_median_by_place": f"SELECT pickup_location_id, count(*) AS n, median(fare_amount) AS fare, quantile_cont(tip_amount, 0.95) AS tip95 FROM {N} GROUP BY 1 ORDER BY n DESC LIMIT 5",
     "nyc_moving_average_by_place": f"SELECT max(avg7) AS busiest FROM (SELECT p, d, avg(n) OVER (PARTITION BY p ORDER BY d ROWS 6 PRECEDING) AS avg7 FROM (SELECT pickup_location_id AS p, date_trunc('day', pickup_datetime) AS d, count(*) AS n FROM {N} GROUP BY 1, 2))",
-    "nyc_sort_2014": f"SELECT count(*) AS n, max(r) AS last FROM (SELECT row_number() OVER (ORDER BY total_amount DESC, pickup_datetime, dropoff_datetime) AS r FROM {N} WHERE data_file_year = 2014)",
+    # Something has to need the ranks: iceblood doesn't sort for the largest one, which is the number of rows.
+    "nyc_sort_2014": f"SELECT count(*) AS n, sum(r % 7 * CAST(total_amount AS BIGINT)) AS mix, max(r) AS last FROM (SELECT total_amount, row_number() OVER (ORDER BY total_amount DESC, pickup_datetime, dropoff_datetime) AS r FROM {N} WHERE data_file_year = 2014)",
     "osm_distinct_ids": f"SELECT count(DISTINCT osm_id) AS ids, count(DISTINCT osm_way_id) AS ways FROM {O}",
     "osm_top_amenities": f"SELECT all_tags['amenity'] AS amenity, count(*) AS n FROM {O} WHERE all_tags['amenity'] IS NOT NULL GROUP BY 1 ORDER BY n DESC LIMIT 5",
     "osm_full_geometry_scan": f"SELECT feature_type, count(*) AS n, sum(length(geometry)) AS chars, max(length(geometry)) AS longest FROM {O} GROUP BY 1 ORDER BY chars DESC",
