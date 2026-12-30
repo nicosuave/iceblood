@@ -8,9 +8,8 @@ SQL text and go through its planner.
 | Report | Workload | Machine | iceblood |
 |---|---|---|---|
 | [Methodology](methodology.md) | Engine versions, settings and commands of every report, and what favors which engine | All | All |
-| [TPC-H SF100 on local Parquet](local-parquet.md) | 22 queries, 600M lineitem rows, 24 GB of Parquet, warm and first run; Pivot, Quixote, Lakeserve, Polars, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | 0.4.1, 2026-12-29 |
-| [TPC-H SF10 on local Parquet](tpch-sf10-local.md) | 22 queries, 60M lineitem rows; Pivot, Quixote, Lakeserve, Polars, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | 0.4.1, 2026-12-29 |
-| [ClickBench on local Parquet](clickbench.md) | 43 queries, 100M rows, warm and first run; Pivot, ClickHouse, Quixote, Lakeserve, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | 0.4.1, 2026-12-29 |
+| [TPC-H SF10 on local Parquet](tpch-sf10-local.md) | 22 queries, 60M lineitem rows; Pivot, Quixote, Lakeserve, Polars, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | 0.4.2, 2026-12-30 |
+| [ClickBench on local Parquet](clickbench.md) | 43 queries, 100M rows, warm and first run; Pivot, ClickHouse, Quixote, Lakeserve, DuckDB, DataFusion, blood_sql | Apple M5 Pro, 18 threads, 64 GB | 0.4.2, 2026-12-30 |
 
 <!-- the site ends here -->
 
