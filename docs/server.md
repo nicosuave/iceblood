@@ -155,6 +155,10 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 - **Swap**: With `--memory`, set `--memory-swap` to the same value, which [keeps the container out of swap](#sizing).
 - **Health check**: `GET /v1/server`, with the token. It answers while all query slots are busy.
 
+### Cloudflare Containers
+
+[packaging/cloudflare](../packaging/cloudflare/README.md) runs the server in a [Cloudflare Container](https://developers.cloudflare.com/containers/) behind a Worker: it starts with the first request that has the token, and stops after five minutes without one. The configuration attaches 47 of Google's public Iceberg tables.
+
 ### Sizing
 
 `--queries` sets how many queries run at once. By default that is one per core, but at least 8 and at most 32, and fewer where each would have less than 250 MB. Others wait. A turn goes to the client that has the fewest at that moment, then to the one whose queries took the least time lately, and among the queries of one client to the oldest. So a client with a thousand queries doesn't hold up one that has a single query. A client is an IPv4 address or an IPv6 /64 network, for `/mcp` with access tokens the token's user; clients behind one proxy count as one. A query that waits holds a connection but no thread, and is refused only if `--max-waiting` or `--wait-timeout` says so.
