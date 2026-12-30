@@ -28,7 +28,7 @@ def make(r):
     return f"select {'g, ' if gb else ''}{ag} from ({' union all '.join(parts)}) {'group by g order by g' if gb else ''}"
 
 def make_parquet_query(r, workdir, seed):
-    kind=r.choice(["int64_wide","int64_shifted","int32","date","dec64","double_negzero","varchar","runs_plain"])
+    kind=r.choice(["int64_wide","int64_shifted","int32","date","dec64","double_negzero","double_dense","varchar","runs_plain"])
     n_files=r.choice([1,1,2,4])
     n_rows=r.choice([1,7,4095,4096,4097,65536,65537,140000])
     null_mod=r.choice([0,0,7,101])
@@ -58,6 +58,9 @@ def make_parquet_query(r, workdir, seed):
         elif kind=="double_negzero":
             span=r.choice([5,500,70000])
             expr=f"(CASE WHEN ({base}+i) % 5 = 0 THEN -0.0::DOUBLE WHEN ({base}+i) % 5 = 1 THEN 0.0::DOUBLE ELSE (CAST((({base}+i) * 13) % {span} AS DOUBLE) - 100.5) END)"
+        elif kind=="double_dense":
+            # The first values differ in their lowest 32 bits only, later ones don't.
+            expr=f"(CASE WHEN {base}+i < {r.choice([5000,70000])} THEN 1.0 + ({base}+i)::DOUBLE * 1e-13 ELSE (hash({base}+i) % 9000000)::DOUBLE END)"
         elif kind=="varchar":
             span=r.choice([5,500,30000])
             expr=f"('v_' || CAST((({base}+i) * 7) % {span} AS VARCHAR))"
