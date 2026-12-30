@@ -21,7 +21,10 @@ export class Server extends DurableObject<Env> {
       console.error("start failed", error);
       return failure(503, "57P03", "the server didn't start");
     }
-    return this.container.getTcpPort(PORT).fetch(request);
+    // A container's port takes only http.
+    const url = new URL(request.url);
+    url.protocol = "http:";
+    return this.container.getTcpPort(PORT).fetch(new Request(url, request));
   }
 
   private get container(): Container {
