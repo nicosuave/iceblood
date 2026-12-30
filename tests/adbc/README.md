@@ -18,7 +18,7 @@ CI also runs `python tests/adbc/smoke.py DRIVER ICEBLOOD` on the shared library 
 It compiles `check_abi.c` with Clang against the pinned Apache ADBC header and calls the 1.0 and 1.1 driver
 tables directly. Pass `--header PATH/TO/adbc.h` to use a local copy instead of downloading it. Linux CI adds
 `--manager` to bind parameters, read an Arrow result after closing the connection and check option inheritance
-through the Python driver manager. It runs `check_cancel.py` too.
+through the Python driver manager. It runs `check_cancel.py` and `check_inside.py` too.
 
 Against `standin.py`, a small server that follows `docs/protocol.md`, answers with DuckDB and misbehaves on request:
 
@@ -42,7 +42,8 @@ Against `iceblood serve` over the tables that `make_tables.py` writes with PyIce
 | `check_parameters.py` | Parameters of every type there and back, in filters, limits and lists, and wrong ones |
 | `check_transactions.py` | Autocommit off: commit, rollback, conflicts, metadata inside a transaction, close, threads. Server with `--allow-writes` |
 | `check_tls.py` | The same as above, against the real server |
-| `check_local.py` | Local engine without `uri`: options, folder, paths, `init.sql`, parameters, transactions, cancel, `GetObjects`, `read_only`, cleanup, fork, engine death, descriptors |
+| `check_inside.py` | The engine in the client's process: sessions, catalogs, values, transactions, threads, cancelling, the memory limit, forks, small stacks, traps, and what it leaves alone |
+| `check_local.py` | The engine in a process of its own: options, folder, paths, `init.sql`, parameters, transactions, cancel, `GetObjects`, `read_only`, cleanup, fork, engine death, descriptors |
 
 To run one script alone, start its server and give its address. `ICEBLOOD_ADBC` names the driver's library:
 

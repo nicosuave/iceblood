@@ -1,4 +1,4 @@
-"""Checks of the ADBC driver running a local engine (no uri option)."""
+"""Checks of the ADBC driver with an engine in a process of its own (adbc.iceblood.process, or the engine's program)."""
 import gc
 import os
 import pathlib
@@ -97,7 +97,7 @@ def env_binary_default():
     os.environ["ICEBLOOD_BINARY"] = ENGINE
     os.environ["ICEBLOOD_TOKEN"] = "ignored-ambient-token"
     try:
-        with dbapi.connect(driver=LIB, db_kwargs={"adbc.iceblood.init": "none"}, autocommit=True) as conn:
+        with dbapi.connect(driver=LIB, db_kwargs={"adbc.iceblood.process": "true", "adbc.iceblood.init": "none"}, autocommit=True) as conn:
             assert query(conn, "select 42 as x").to_pylist() == [{"x": 42}]
     finally:
         if prev_bin is None:

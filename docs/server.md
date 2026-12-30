@@ -28,7 +28,7 @@ print(pa.ipc.open_stream(reply).read_all())
 
 | Client | Use |
 |---|---|
-| [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Runs a local engine when `uri` is omitted, or connects to `iceblood serve`. Parameters, transactions, cancellation, and parallel result streams |
+| [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Runs the engine in the same process when `uri` is omitted, or connects to `iceblood serve`. Parameters, transactions, cancellation, and parallel result streams |
 | [Python](python.md) and [Node.js](node.md) packages | Don't connect to a server; they run the engine themselves |
 | [PostgreSQL clients](postgresql.md) | psql, psycopg, asyncpg, and other drivers, with `--pg-listen` |
 | [Arrow Flight SQL](flight.md) | Flight SQL's ADBC driver and `pyarrow.flight`, with `--flight-listen` |
@@ -38,7 +38,7 @@ print(pa.ipc.open_stream(reply).read_all())
 
 ### ADBC driver
 
-The [ADBC driver](../pkg/adbc/README.md) is a native shared library. Without `uri`, it starts and owns a local `iceblood` process; with `uri`, it connects to `iceblood serve`. From 0.5.0 on, the [release downloads](https://github.com/nicosuave/iceblood/releases/latest) contain it:
+The [ADBC driver](../pkg/adbc/README.md) is a native shared library. It contains the engine: without `uri`, queries run in the client's process, and `ATTACH`, `USE` and temporary tables last as long as the connection; with `uri`, it connects to `iceblood serve`. From 0.5.0 on, the [release downloads](https://github.com/nicosuave/iceblood/releases/latest) contain it:
 
 | Download | Driver | `driver=` |
 |---|---|---|
@@ -46,7 +46,7 @@ The [ADBC driver](../pkg/adbc/README.md) is a native shared library. Without `ur
 | `.tar.gz` for Linux and macOS | `libadbc_driver_iceblood.so`, `.dylib` on macOS | Its path |
 | `.zip` for Windows | `adbc_driver_iceblood.dll` | Its path |
 
-A local engine is the `iceblood` on the `PATH`, or the one that `ICEBLOOD_BINARY` or the option `adbc.iceblood.engine` names. To build the driver from source:
+To keep the engine out of the client's process, set `adbc.iceblood.process` to `true`: the driver then starts the `iceblood` on the `PATH`, or the one that `ICEBLOOD_BINARY` or `adbc.iceblood.engine` names. [What a crash in the engine means for the client](../pkg/adbc/README.md#limits). To build the driver from source:
 
 ```sh
 blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
@@ -58,7 +58,7 @@ From Python, it needs `pip install adbc_driver_manager pyarrow`:
 import adbc_driver_manager.dbapi as adbc
 import polars as pl
 
-options = {"uri": "http://localhost:8123"}  # or {"adbc.iceblood.folder": "/data/warehouse"} for a local engine
+options = {"uri": "http://localhost:8123"}  # or {"adbc.iceblood.folder": "/data/warehouse"} to query without a server
 with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=options, autocommit=True) as conn:
     with conn.cursor() as cur:
         cur.execute("SELECT id, total FROM shop.orders WHERE id > ? ORDER BY id", [1])
@@ -71,7 +71,7 @@ with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=option
     frame = pl.read_database("SELECT region, sum(total) AS total FROM shop.orders GROUP BY region", conn)
 ```
 
-For a remote server with a token or HTTPS, add `"adbc.iceblood.token"` and, for a private CA, `"adbc.iceblood.ca_file"`. For a local engine, set `"adbc.iceblood.folder"`, `"adbc.iceblood.init"`, `"adbc.iceblood.read_only"`, and memory or worker limits. See [all options](../pkg/adbc/README.md#options).
+For a remote server with a token or HTTPS, add `"adbc.iceblood.token"` and, for a private CA, `"adbc.iceblood.ca_file"`. Without a server, set `"adbc.iceblood.folder"`, `"adbc.iceblood.init"`, `"adbc.iceblood.read_only"`, and memory or worker limits. See [all options](../pkg/adbc/README.md#options).
 
 ### Transactions
 

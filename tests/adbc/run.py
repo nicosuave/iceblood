@@ -97,6 +97,7 @@ def main():
             port = free_port()
             start([*serve, f"127.0.0.1:{port}", "--cert", certificate, "--key", key], port, ICEBLOOD_TOKEN="sesame")
             run("check_tls.py", f"https://localhost:{port}", ca, "select * from items")
+            run("check_inside.py")
             run("check_local.py", os.path.abspath(chosen.iceblood))
         finally:
             for s in servers:

@@ -43,12 +43,13 @@ def check_manager(driver, url, iceblood):
     result.validate(full=True)
     assert result.to_pylist() == [{"n": 42, "s": "ok"}]
 
-    with dbapi.connect(driver=str(driver), db_kwargs={"adbc.iceblood.engine": str(iceblood), "adbc.iceblood.init": "none"}, autocommit=True) as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("select 42 as n")
-            local = cursor.fetch_arrow_table()
-    local.validate(full=True)
-    assert local.to_pylist() == [{"n": 42}]
+    for own_process in ({}, {"adbc.iceblood.engine": str(iceblood)}):
+        with dbapi.connect(driver=str(driver), db_kwargs={"adbc.iceblood.init": "none", **own_process}, autocommit=True) as conn:
+            with conn.cursor() as cursor:
+                cursor.execute("select 42 as n")
+                local = cursor.fetch_arrow_table()
+        local.validate(full=True)
+        assert local.to_pylist() == [{"n": 42}]
 
 
 def main():

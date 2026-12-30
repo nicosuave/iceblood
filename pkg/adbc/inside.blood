@@ -1,0 +1,470 @@
+/// The engine in the program's own process, for a database without a `uri`.
+///
+/// Each connection has a session of its own: catalogs that it attached, the namespace of `USE`, temporary tables, and a transaction. A
+/// session runs one statement at a time, and is out of its connection meanwhile. Results don't need it any more.
+///
+/// The process belongs to somebody else. So its limits, environment, signal handlers and allocator settings stay as they are, running out of
+/// memory fails a statement and not the process, and what the program itself holds doesn't count against the engine.
+namespace adbc
+
+/// What the connections of a database share.
+pub struct Meter {
+    priv options: LocalOptions,
+    /// The process that opened it. One that was forked from that has none of its threads.
+    priv owner: u32,
+    priv workers: u64,
+    /// Requests in flight, for each connection.
+    priv requests: u64,
+    /// What statements may hold together with the caches.
+    priv memory: u64,
+    /// Whether the program chose that number.
+    priv chosen: bool,
+    priv cache: u64,
+    priv disk_bytes: u64,
+    priv temp: str,
+    /// Statements that run now, and what the program held beside the caches when the first of them started.
+    priv running: std.sync.Atomic<u64>,
+    priv others: std.sync.Atomic<u64>,
+    /// Pools that there are, and what their caches held after their last statements.
+    priv pools: std.sync.Atomic<u64>,
+    priv cached: std.sync.Atomic<u64>,
+    /// Pools of closed connections, for the next ones, which then find their caches warm.
+    priv idle: std.sync.Mutex<Vec<Idle>>,
+}
+
+priv struct Idle {
+    priv pool: std.sync.Shared<objstore.Pool>,
+    priv keys: Vec<objstore.Grant>,
+    priv cached: u64,
+}
+
+/// The most pools that wait for a connection.
+priv const MAX_IDLE: u64 = 4
+
+/// How another thread stops what a session runs.
+pub struct Reins {
+    priv asked: std.sync.Atomic<bool>,
+    priv pool: std.sync.Mutex<Vec<std.sync.Shared<objstore.Pool>>>,
+}
+
+pub struct Session {
+    priv lake: engine.Lake,
+    priv pool: std.sync.Shared<objstore.Pool>,
+    /// The keys for stores that the pool was opened with.
+    priv keys: Vec<objstore.Grant>,
+    priv cached: u64,
+    priv meter: std.sync.Shared<Meter>,
+    priv reins: std.sync.Shared<Reins>,
+}
+
+/// A number option in its unit, or nothing if it isn't set.
+priv fn number_option(o: LocalOptions, key: str) -> Option<u64> fails { client.Error } {
+    let text: str = o.get(key) ?? ""
+    if text.len() == 0 { return .None }
+    .Some(std.text.parse_u64(text) catch { _ => fail wrong("$key must be a number") })
+}
+
+priv fn megabytes(o: LocalOptions, key: str) -> Option<u64> fails { client.Error } {
+    let n: Option<u64> = number_option(o, key)?
+    if n is .Some(mb) { .Some(std.u64.saturating_mul(mb, 1_000_000)) } else { .None }
+}
+
+/// Sizes everything for the machine as `iceblood` itself does, but for the files that the process may open, whose number stays.
+priv fn open_meter(o: LocalOptions) -> Meter needs { objstore.Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { client.Error } {
+    let machine: Option<u64> = objstore.machine_memory()
+    let given: Option<u64> = megabytes(o, "adbc.iceblood.memory")?
+    let cache: u64 = megabytes(o, "adbc.iceblood.cache_memory")? ?? std.num.min(objstore.spare_share(machine), (given ?? std.u64.MAX) / 4)
+    let memory: u64 = given ?? objstore.whole_share(machine, cache)
+    let wanted: Option<u64> = number_option(o, "adbc.iceblood.workers")?
+    if wanted == .Some(0) { fail wrong("adbc.iceblood.workers must be at least 1") }
+    // Half of the files are for the program and other connections.
+    let files: Option<u64> = if objstore.files_allowed() is .Some(n) { .Some(n / 2) } else { .None }
+    let workers: u64 = objstore.workers_for_files(wanted ?? objstore.workers_within(objstore.machine_cores(), given ?? objstore.query_share(machine, cache)), files)
+    Meter {
+        options: o.clone(), owner: std.sys.Process.pid(), workers: workers, requests: objstore.conns_within(files, workers, objstore.StoreConfig.from_env().max_conns),
+        memory: memory, chosen: given is .Some(_), cache: cache, disk_bytes: megabytes(o, "adbc.iceblood.disk_cache_size")? ?? objstore.DISK_BYTES,
+        temp: if o.temp.len() > 0 { o.temp.clone() } else { std.sys.temp_dir() },
+        running: std.sync.Atomic.new(0u64), others: std.sync.Atomic.new(0u64), pools: std.sync.Atomic.new(0u64), cached: std.sync.Atomic.new(0u64),
+        idle: std.sync.Mutex.new<Vec<Idle>>(Vec.new_linear<Idle>()),
+    }
+}
+
+priv fn drop_pool(move p: std.sync.Shared<objstore.Pool>) needs { std.sys.Fs, objstore.Host } { std.sync.Shared.release_with<objstore.Pool>(move p) { move x => x.close() } }
+
+priv fn drop_meter(move m: std.sync.Shared<Meter>) needs { std.sys.Fs, objstore.Host } {
+    std.sync.Shared.release_with<Meter>(move m) { move x => {
+        let Meter { idle, .. } = move x
+        Vec.drain_with<Idle>(idle.into_inner()) { move i => {
+            let Idle { pool, .. } = move i
+            drop_pool(move pool)
+        } }
+    } }
+}
+
+priv fn drop_reins(move r: std.sync.Shared<Reins>) needs { std.sys.Fs, objstore.Host } {
+    std.sync.Shared.release_with<Reins>(move r) { move x => {
+        let Reins { pool, .. } = move x
+        Vec.drain_with<std.sync.Shared<objstore.Pool>>(pool.into_inner()) { move p => drop_pool(move p) }
+    } }
+}
+
+/// Stops the statement that runs, if there is one.
+pub fn Reins.pull(r: Reins) {
+    r.asked.store(true, .SeqCst)
+    r.pool.with(|mut ps: Vec<std.sync.Shared<objstore.Pool>>| { for p in ps { p.with(|x: objstore.Pool| { x.stop() }) } })
+}
+
+/// Forgets that somebody stopped the last one.
+pub fn Reins.ease(r: Reins) {
+    r.asked.store(false, .SeqCst)
+    r.pool.with(|mut ps: Vec<std.sync.Shared<objstore.Pool>>| { for p in ps { p.with(|x: objstore.Pool| { x.resume() }) } })
+}
+
+/// A failure of the engine as the driver reports it.
+priv fn engine_error(e: engine.Error) -> client.Error {
+    if e is .ReadOnly { return client.Error { kind: .Unauthorized, message: "the database only reads tables, as adbc.iceblood.read_only says", sqlstate: "25006" } }
+    fault_error(server.fault_of(e))
+}
+
+priv fn fault_error(f: server.Fault) -> client.Error {
+    let text: str = f.message.replace("More of --memory allows more", "More of adbc.iceblood.memory allows more").replace("give --folder", "set adbc.iceblood.folder")
+    if f.line > 0 { text = "$text (line ${f.line}, column ${f.column})" }
+    client.Error { kind: client.kind_of(f.status.to_u32(), f.sqlstate), message: text, sqlstate: f.sqlstate.clone() }
+}
+
+priv fn store_error(e: objstore.StoreError) -> engine.Error { .Scan { error: .Store { error: e.clone() } } }
+
+/// A pool that has `keys`: one that waits, or a new one.
+priv fn take_pool(m: Meter, keys: Vec<objstore.Grant>) -> (std.sync.Shared<objstore.Pool>, u64) needs { std.sys.Env, std.sys.Fs, objstore.Host } fails { engine.Error } {
+    let found: Option<Idle> = m.idle.with(|mut all: Vec<Idle>| -> Option<Idle> {
+        for i in 0..all.len() { if all[i].keys == keys { return (try all.swap_remove(i)).ok() } }
+        .None
+    })
+    if move found is .Some(i) {
+        let Idle { pool, cached, .. } = move i
+        return (move pool, cached)
+    }
+    let p: objstore.Pool = try {
+        let cfg: objstore.StoreConfig = objstore.StoreConfig.from_env()
+        cfg.trust_env()?
+        cfg.cache_bytes = m.cache
+        cfg.disk_dir = m.options.disk_cache.clone()
+        cfg.disk_bytes = m.disk_bytes
+        cfg.others.append_cloned(keys)
+        cfg.folder = m.options.folder.clone()
+        cfg.max_conns = m.requests
+        objstore.Pool.open(cfg, m.workers)?
+    } catch { e => fail store_error(e) }
+    let _ = m.pools.fetch_add(1, .AcqRel)
+    (std.sync.Shared.new<objstore.Pool>(move p), 0)
+}
+
+/// Gives a pool back that no statement uses, or closes it.
+priv fn leave_pool(m: Meter, move pool: std.sync.Shared<objstore.Pool>, keys: Vec<objstore.Grant>, cached: u64) needs { std.sys.Fs, objstore.Host } {
+    pool.with(|p: objstore.Pool| { p.resume() })
+    let mine: Vec<Idle> = Vec.new_linear<Idle>()
+    mine.push_linear(Idle { pool: move pool, keys: keys.clone(), cached: cached })
+    m.idle.with(|mut all: Vec<Idle>| {
+        if all.len() < MAX_IDLE { if mine.try_pop() is .Some(i) { all.push_linear(move i) } }
+    })
+    let left: Option<Idle> = mine.try_pop()
+    if move left is .Some(i) {
+        let Idle { pool: old, .. } = move i
+        let _ = m.pools.fetch_sub(1, .AcqRel)
+        let _ = m.cached.fetch_sub(cached, .AcqRel)
+        drop_pool(move old)
+    }
+    Vec.drain_with<Idle>(move mine) { move i => {
+        let Idle { pool: old, .. } = move i
+        drop_pool(move old)
+    } }
+}
+
+// Statements.
+
+/// A session of a new connection.
+priv fn open_session(move meter: std.sync.Shared<Meter>) -> Session needs { std.sys.Env, std.sys.Fs, objstore.Host } fails { client.Error } {
+    let made: Result<(engine.Lake, std.sync.Shared<objstore.Pool>, u64), engine.Error> = meter.with(|m: Meter| -> Result<(engine.Lake, std.sync.Shared<objstore.Pool>, u64), engine.Error> {
+        try {
+            let lake: engine.Lake = start_lake(m.options)?
+            let (pool, cached) = take_pool(m, lake.grants())?
+            (move lake, move pool, cached)
+        }
+    })
+    match move made {
+        .Err(e) => {
+            drop_meter(move meter)
+            fail engine_error(e)
+        }
+        .Ok(x) => {
+            let (lake, pool, cached) = move x
+            let held: Vec<std.sync.Shared<objstore.Pool>> = Vec.new_linear<std.sync.Shared<objstore.Pool>>()
+            held.push_linear(pool.share())
+            let keys: Vec<objstore.Grant> = lake.grants()
+            Session { lake: move lake, pool: move pool, keys: keys, cached: cached, meter: move meter, reins: std.sync.Shared.new<Reins>(Reins { asked: std.sync.Atomic.new(false), pool: std.sync.Mutex.new<Vec<std.sync.Shared<objstore.Pool>>>(move held) }) }
+        }
+    }
+}
+
+priv fn start_lake(o: LocalOptions) -> engine.Lake needs { std.sys.Env, std.sys.Fs } fails { engine.Error } {
+    let none: bool = o.init == "none"
+    let lake: engine.Lake = engine.Lake.start(engine.Start { folder: o.folder.clone(), space: o.space.clone(), init: if none { "" } else { o.init.clone() }, bare: none })?
+    // Standard output is the program's.
+    lake.frame_stdout()
+    if o.read_only ?? false { lake.read_only() } else { move lake }
+}
+
+/// Ends a session: rolls its transaction back and removes its temporary tables. In a forked process both are the parent's.
+pub fn Session.close(move s: Session) needs { std.sys.Fs, std.sys.Process, objstore.Host } {
+    let Session { lake, pool, keys, cached, meter, reins } = move s
+    drop_reins(move reins)
+    if meter.with(|m: Meter| -> bool { m.owner == std.sys.Process.pid() }) {
+        pool.with(|p: objstore.Pool| {
+            p.resume()
+            let _ = lake.leave(p)
+        })
+        lake.close()
+        let mine: Vec<std.sync.Shared<objstore.Pool>> = Vec.new_linear<std.sync.Shared<objstore.Pool>>()
+        mine.push_linear(move pool)
+        meter.with(|m: Meter| { if mine.try_pop() is .Some(p) { leave_pool(m, move p, keys, cached) } })
+        Vec.drain_with<std.sync.Shared<objstore.Pool>>(move mine) { move p => drop_pool(move p) }
+    } else { drop_pool(move pool) }
+    drop_meter(move meter)
+}
+
+/// Opens a pool with the keys that the session's secrets hold now.
+pub fn Session.renew(mut s: Session) needs { std.sys.Env, std.sys.Fs, objstore.Host } fails { engine.Error } {
+    let keys: Vec<objstore.Grant> = s.lake.grants()
+    let (fresh, cached) = s.meter.with(|m: Meter| -> Result<(std.sync.Shared<objstore.Pool>, u64), engine.Error> { try take_pool(m, keys) })?
+    let old: std.sync.Shared<objstore.Pool> = std.mem.replace<std.sync.Shared<objstore.Pool>>(mut s.pool, move fresh)
+    let mine: Vec<std.sync.Shared<objstore.Pool>> = Vec.new_linear<std.sync.Shared<objstore.Pool>>()
+    mine.push_linear(s.pool.share())
+    let was: Vec<std.sync.Shared<objstore.Pool>> = s.reins.with(|r: Reins| -> Vec<std.sync.Shared<objstore.Pool>> {
+        r.pool.with(|mut ps: Vec<std.sync.Shared<objstore.Pool>>| -> Vec<std.sync.Shared<objstore.Pool>> { std.mem.replace<Vec<std.sync.Shared<objstore.Pool>>>(mut ps, std.mem.replace<Vec<std.sync.Shared<objstore.Pool>>>(mut mine, Vec.new_linear<std.sync.Shared<objstore.Pool>>())) })
+    })
+    Vec.drain_with<std.sync.Shared<objstore.Pool>>(move was) { move p => drop_pool(move p) }
+    Vec.drain_with<std.sync.Shared<objstore.Pool>>(move mine) { move p => drop_pool(move p) }
+    let mine_old: Vec<std.sync.Shared<objstore.Pool>> = Vec.new_linear<std.sync.Shared<objstore.Pool>>()
+    mine_old.push_linear(move old)
+    s.meter.with(|m: Meter| { if mine_old.try_pop() is .Some(p) { leave_pool(m, move p, s.keys, s.cached) } })
+    Vec.drain_with<std.sync.Shared<objstore.Pool>>(move mine_old) { move p => drop_pool(move p) }
+    s.keys = keys
+    s.cached = cached
+    s.lake.restart()
+}
+
+pub fn Session.is_asked(s: Session) -> bool { s.reins.with(|r: Reins| -> bool { r.asked.load(.SeqCst) }) }
+
+/// Runs the statements of `text` one after another, up to the first that fails. The values are for the last one, whose answer comes back, or
+/// `.None` if it has none. Without `autocommit` they are part of a transaction, which the first of them begins.
+pub fn Session.run_all(mut s: Session, text: str, values: [u8], autocommit: bool) -> Option<engine.Answer>
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error }
+{
+    let given: Vec<engine.Value> = server.values_in(values) catch { f => fail fault_error(f) }
+    let parts: Vec<(u64, str)> = sql.split(text) catch { sql.SyntaxError { at, what } => {
+        let (line, column) = sql.position(text, at)
+        fail engine_error(.Query { line: line, column: column, what: what.clone() })
+    } }
+    // Alone, it is run as it was written.
+    if parts.len() == 1 { parts = [(0, text.clone())] }
+    let ahead: u64 = 0
+    for i in 0..parts.len() {
+        if s.is_asked() { fail engine_error(.Scan { error: .Cancelled }) }
+        let (at, one): (u64, str) = parts[i].clone()
+        if i == ahead {
+            s.lake.look_again()
+            let pool: std.sync.Shared<objstore.Pool> = s.pool.share()
+            ahead = i + std.num.max(pool.with(|p: objstore.Pool| -> u64 { engine.foresee(parts, i, mut s.lake, p) }), 1)
+            drop_pool(move pool)
+        }
+        let last: bool = i + 1 == parts.len()
+        let got: Result<Option<engine.Answer>, engine.Error> = try s.run(one, if last { std.mem.take(mut given) } else { [] }, autocommit)
+        match move got {
+            .Ok(x) => {
+                if last { return move x }
+                if move x is .Some(a) { a.close() }
+            }
+            .Err(e) => fail engine_error(engine.error_at_text(e, text, at)),
+        }
+    }
+    .None
+}
+
+/// Whether `text` begins or ends a transaction itself.
+priv fn is_turn(text: str) -> bool {
+    match try sql.parse_statement(text) {
+        .Ok((.Begin { .. } | .Commit | .Rollback, _)) => true
+        _ => false
+    }
+}
+
+pub fn Session.run(mut s: Session, text: str, values: Vec<engine.Value>, autocommit: bool) -> Option<engine.Answer>
+    needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { engine.Error }
+{
+    if engine.set_up(text, mut s.lake)? {
+        if s.lake.grants() != s.keys { s.renew()? }
+        return .None
+    }
+    if !autocommit && !s.lake.in_turn() && !is_turn(text) {
+        let begun: engine.Answer = s.run_plain("begin", [])?
+        begun.close()
+    }
+    .Some(s.run_plain(text, values)?)
+}
+
+/// Freed memory that may stay between statements, beside the caches.
+priv const FREED_KEPT: u64 = 268_435_456
+
+pub fn Session.run_plain(mut s: Session, text: str, values: Vec<engine.Value>) -> engine.Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { engine.Error } {
+    let was: u64 = s.cached
+    let now: u64 = was
+    let (meter, pool) = (s.meter.share(), s.pool.share())
+    let got: Result<engine.Answer, engine.Error> = meter.with(|m: Meter| -> Result<engine.Answer, engine.Error> {
+        pool.with(|p: objstore.Pool| -> Result<engine.Answer, engine.Error> {
+            p.share_cache(m.cache / std.num.max(m.pools.load(.Acquire), 1))
+            let held: u64 = objstore.Memory.held()
+            if m.running.fetch_add(1, .AcqRel) == 0 { m.others.store(std.u64.saturating_sub(held, m.cached.load(.Acquire)), .Release) }
+            let limits = engine.Limits { scan: scan.ScanOptions { workers: m.workers }, memory: m.room(), dir: m.temp.clone(), whole: false }
+            p.limit_pages(limits.memory)
+            provide { objstore.Memory = Guest(m.others.load(.Acquire)) } {
+                let a: Result<engine.Answer, engine.Error> = p.governed(|| -> Result<engine.Answer, engine.Error> { try engine.execute(text, values, mut s.lake, p, limits) })
+                now = p.cached()
+                let _ = m.cached.fetch_add(now, .AcqRel)
+                let _ = m.cached.fetch_sub(was, .AcqRel)
+                let _ = m.running.fetch_sub(1, .AcqRel)
+                p.tidy(FREED_KEPT, true)
+                move a
+            }
+        })
+    })
+    s.cached = now
+    drop_pool(move pool)
+    drop_meter(move meter)
+    got?
+}
+
+/// What a statement may hold now. The program's own memory is no longer there for it, unless a limit was given.
+pub fn Meter.room(m: Meter) -> u64 {
+    if m.chosen || m.memory == std.u64.MAX { m.memory } else { std.num.max(std.u64.saturating_sub(m.memory, m.others.load(.Acquire)), m.memory / 4) }
+}
+
+/// The process's memory without the `others` bytes that the program holds, and nothing that would change the program's allocator or end it.
+priv layer Guest(others: u64): objstore.Memory needs { objstore.Memory } {
+    fn give_back(most: u64) { objstore.Memory.give_back(std.u64.saturating_add(most, others)) }
+    fn map_from(_bytes: u32) {}
+    fn keep_ends(_bytes: u32, _large: bool) {}
+    fn held() -> u64 {
+        let all: u64 = objstore.Memory.held()
+        // Nothing stands for a system that doesn't say.
+        if all == 0 { 0 } else { std.num.max(std.u64.saturating_sub(all, others), 1) }
+    }
+    fn give_up(_why: str) {}
+    ..
+}
+
+/// Commits or rolls back what is open.
+pub fn Session.end(mut s: Session, commit: bool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    if !s.lake.in_turn() { return }
+    let a: engine.Answer = s.run_plain(if commit { "commit" } else { "rollback" }, []) catch { e => fail engine_error(e) }
+    a.close()
+}
+
+/// The schema message of what `text` would answer.
+pub fn Session.describe(mut s: Session, text: str, values: [u8]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { client.Error } {
+    let given: Vec<engine.Value> = server.values_in(values) catch { f => fail fault_error(f) }
+    let pool: std.sync.Shared<objstore.Pool> = s.pool.share()
+    let got: Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> = pool.with(|p: objstore.Pool| -> Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> { try engine.columns_of(text, given, mut s.lake, p) })
+    drop_pool(move pool)
+    let (names, types, shapes) = match got { .Ok(x) => x, .Err(e) => fail engine_error(e) }
+    schema_message(names, types, shapes)?
+}
+
+priv fn schema_message(names: Vec<str>, types: Vec<exec.Type>, shapes: Vec<Vec<tabular.Part>>) -> Vec<u8> fails { client.Error } {
+    let out = std.bytes.Bytes.new()
+    results.write_schema(mut out, results.schema(names, types, shapes), .None) catch { e => fail client.Error.new(.Internal, "the result's types: $e") }
+    out.into_vec()
+}
+
+/// The catalogs, schemas and tables that `f` lets through, as information_schema has them, and the columns of those tables.
+pub fn Session.look(mut s: Session, f: Filter) -> Listing needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    let out = Listing {}
+    let (catalog, schema): (str, str) = (matching("table_catalog", f.catalog), matching("table_schema", f.schema))
+    let tables: Vec<Vec<str>> = if f.depth == 1 { [] } else { s.texts("select table_catalog, table_schema, table_name, table_type from information_schema.tables where $catalog and $schema order by all")? }
+    for r in s.texts("select database_name from duckdb_databases() where ${matching("database_name", f.catalog)} order by 1")? { out.add_catalog(r[0]) }
+    for r in tables { out.add_catalog(r[0]) }
+    if f.depth == 1 { return out }
+    for r in s.texts("select catalog_name, schema_name from information_schema.schemata where ${matching("catalog_name", f.catalog)} and ${matching("schema_name", f.schema)} order by all")? { out.add_space(r[0], r[1]) }
+    for r in tables { out.add_space(r[0], r[1]) }
+    if f.depth == 2 { return out }
+    for r in tables {
+        let kind: str = if r[3] == "VIEW" { "view" } else { "table" }
+        if !passes(r[2], f.table) || !(match f.types { .Some(ts) => ts.contains(kind), .None => true }) { continue }
+        // A table that can't be read, or is gone by now, is listed without its columns.
+        let shape: Shape = Shape { format: "", name: "" }
+        if f.depth == 0 { if (try s.describe(select_from([r[0].clone(), r[1].clone(), r[2].clone()]), [])) is .Ok(m) { shape = Decoder.start(m)?.shape() } }
+        out.add_table(r[0], r[1], Table { name: r[2].clone(), kind: kind, shape: move shape })
+    }
+    out
+}
+
+/// A condition on `column` for a pattern of ADBC, which are those of `LIKE`.
+priv fn matching(column: str, pattern: Option<str>) -> str {
+    let .Some(p) = pattern else { return "true" }
+    if p.contains("%") || p.contains("_") { "$column like '${p.replace("'", "''")}'" } else { "$column = '${p.replace("'", "''")}'" }
+}
+
+/// The rows of a query over the catalog as text.
+pub fn Session.texts(mut s: Session, text: str) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    let a: engine.Answer = s.run_plain(text, []) catch { e => fail engine_error(e) }
+    defer a.close()
+    a.load() catch { e => fail engine_error(e) }
+    [[a.show(i, k) for k in 0..a.names.len()] for i in 0..a.rows()]
+}
+
+/// A query for all columns of the table at `path`.
+priv fn select_from(path: Vec<str>) -> str { "select * from ${std.text.join(["\"${p.replace("\"", "\"\"")}\"" for p in path], ".")}" }
+
+// Results.
+
+/// A finished answer that is read batch by batch. What didn't fit in memory is on disk until then.
+pub struct Cursor {
+    /// The process whose files it has.
+    priv owner: u32,
+    priv answer: engine.Answer,
+    priv piece: engine.Piece,
+    priv shape: results.Shape,
+    priv batch: u64 = 0,
+    priv left: u64,
+    priv body: arrow.BatchBody,
+    priv head: std.bytes.Bytes,
+}
+
+priv fn start_cursor(move a: engine.Answer) -> Cursor needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { engine.Error } {
+    let own: engine.Answer = move a
+    let n: u64 = own.rows()
+    // An integer may need 128 bits only in a later piece, and all pieces have one schema.
+    if own.on_disk() {
+        own.types = own.types_on_disk(PIECE_ROWS) catch { e => { own.close(); fail e } }
+    } else { own.types = own.fitted_types() }
+    Cursor { owner: std.sys.Process.pid(), answer: move own, piece: engine.Piece.of(PIECE_ROWS), shape: results.Shape { rows: 0, batch_rows: 1 }, left: n, body: arrow.BatchBody.new(.None), head: std.bytes.Bytes.new() }
+}
+
+/// Rows of an answer on disk that are brought into memory at once.
+priv const PIECE_ROWS: u64 = 1_048_576
+
+/// Puts the next batch into `head` and `body`. Returns whether there was one.
+pub fn Cursor.next(mut c: Cursor) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { client.Error } {
+    if c.left == 0 { return false }
+    while c.batch == c.shape.batches() {
+        let more: bool = c.answer.open_piece(mut c.piece) catch { e => fail engine_error(e) }
+        if !more { fail client.Error.new(.Internal, "the result ended before its last row") }
+        c.shape = results.Shape.of(c.answer)
+        c.batch = 0
+    }
+    c.head.clear()
+    results.encode(c.answer, c.shape, c.batch, mut c.body, mut c.head) catch { e => fail client.Error.new(.Internal, "a batch of the result: $e") }
+    let (from, to) = c.shape.span(c.batch)
+    c.left -= to - from
+    c.batch += 1
+    true
+}

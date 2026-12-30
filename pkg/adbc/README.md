@@ -1,7 +1,7 @@
 # The ADBC driver
 
-A shared library that any [ADBC](https://arrow.apache.org/adbc/) client can load to run a local iceblood
-engine or query a remote `iceblood serve`: Python's `adbc_driver_manager`, pandas, Polars, and the driver
+A shared library that any [ADBC](https://arrow.apache.org/adbc/) client can load. It contains the whole engine
+and runs it in the client's process, or queries a remote `iceblood serve`: Python's `adbc_driver_manager`, pandas, Polars, and the driver
 managers of C, C++, Go, Rust, R and others. Results are Arrow data from the engine's memory to the client's.
 
 Release archives and Linux packages [contain it](../../docs/server.md#adbc-driver) from 0.5.0 on. From source:
@@ -10,8 +10,7 @@ Release archives and Linux packages [contain it](../../docs/server.md#adbc-drive
 blood build pkg/adbc --emit cdylib --release -o libadbc_driver_iceblood.so
 ```
 
-Without `uri`, the database starts and owns a local `iceblood` process (looked up from
-`adbc.iceblood.engine`, `ICEBLOOD_BINARY`, or `PATH`):
+Without `uri`, queries run in the client's process. The library is all it takes:
 
 ```python
 import adbc_driver_manager.dbapi as adbc
@@ -22,6 +21,13 @@ with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so",
         cur.execute("select l_shipmode, count(*) from lineitem group by 1")
         print(cur.fetch_arrow_table())
 ```
+
+Each connection is a session of its own, as in the shell: `ATTACH`, `USE`, `SET`, macros and temporary tables last
+until it closes.
+
+With `adbc.iceblood.process` set to `true`, the database starts and owns an `iceblood` process instead (looked up from
+`adbc.iceblood.engine`, `ICEBLOOD_BINARY`, or `PATH`), so that nothing the engine does can end the client's: see
+[Limits](#limits).
 
 With `uri`, the database connects to an existing `iceblood serve`:
 
@@ -39,21 +45,22 @@ with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so",
 
 | Option | Set on | Meaning |
 |---|---|---|
-| `uri` | database | The remote server's address: `http://host[:8123]` or `https://host[:port]`. Unset or empty starts a local engine |
+| `uri` | database | The remote server's address: `http://host[:8123]` or `https://host[:port]`. Unset or empty runs queries locally |
 | `adbc.iceblood.token` | database | The remote server's token (requires `uri`; cannot be read back with `GetOption`) |
 | `adbc.iceblood.ca_file` | database | PEM certificates to trust instead of the system's (requires `uri`) |
-| `adbc.iceblood.engine` | database | Path to the `iceblood` binary for a local engine. Default: `ICEBLOOD_BINARY`, then `iceblood` (`iceblood.exe`) on `PATH` |
+| `adbc.iceblood.process` | database | `true` runs a local engine in a process of its own. Default: `false`, or `true` if `adbc.iceblood.engine` is set |
+| `adbc.iceblood.engine` | database | Path to the `iceblood` binary for that process. Default: `ICEBLOOD_BINARY`, then `iceblood` (`iceblood.exe`) on `PATH` |
 | `adbc.iceblood.folder` | database | Local table directory or object-store URL (`--folder`) |
 | `adbc.iceblood.init` | database | Startup SQL file (`--init`), or `none` for `--no-init`. Default: `~/.iceblood/init.sql` |
 | `adbc.iceblood.namespace` | database | Default namespace for unqualified table names (`--namespace`) |
 | `adbc.iceblood.workers` | database | Worker threads per query (`--workers`) |
-| `adbc.iceblood.queries` | database | Concurrent queries (`--queries`) |
+| `adbc.iceblood.queries` | database | Concurrent queries (`--queries`). Only with a process of its own |
 | `adbc.iceblood.memory` | database | Total query memory budget in MB (`--total-memory`) |
 | `adbc.iceblood.cache_memory` | database | Shared block cache budget in MB (`--cache-memory`) |
 | `adbc.iceblood.disk_cache` | database | Persistent disk cache directory (`--disk-cache`) |
 | `adbc.iceblood.disk_cache_size` | database | Maximum disk cache size in MB (`--disk-cache-size`) |
 | `adbc.iceblood.temp` | database | Spill directory for temporary files (`--temp`) |
-| `adbc.iceblood.read_only` | database | `true` or `false` (default). When `false`, the local engine starts with `--allow-writes`. Local engines always allow direct file paths (`--allow-paths`) |
+| `adbc.iceblood.read_only` | database | `true` or `false` (default). Local engines always allow direct file paths (`--allow-paths`) |
 | `adbc.iceblood.max_streams` | any | Connections that one result may be read from, 1 to 64. 8 by default |
 | `adbc.iceblood.compression` | any | `none`, `lz4`, `zstd`, or `auto`: by the round-trip time, none on the same machine, LZ4 in the same network and Zstd farther away |
 | `adbc.telemetry.trace_parent` | any | A W3C `traceparent`: the server's [traces](../../docs/tracing.md) of queries go under that span. Empty for none |
@@ -65,11 +72,14 @@ fails at `AdbcDatabaseInit`. Setting a local option after the local engine has s
 ## What works
 
 Queries, their schema without running them (`ExecuteSchema`), cancelling from another thread,
-`GetInfo`, `GetObjects`, `GetTableSchema` and `GetTableTypes`, in ADBC 1.0 and 1.1. Statements of one
-connection can run at the same time, from any threads, and results can be read in any order. Rows come in
-the query's order.
+`GetInfo`, `GetObjects`, `GetTableSchema` and `GetTableTypes`, in ADBC 1.0 and 1.1. Statements can be used
+from any threads, and results can be read in any order. Rows come in the query's order.
 
-There is one catalog, without a name. A nested namespace is a schema with dots in its name, and tables in no
+In the client's process, a connection runs one statement at a time and others wait for it; use a connection for each
+thread. Its results are complete before the first row is read, spilled to disk where memory is short. With a process of its own or
+`uri`, the statements of one connection run at the same time.
+
+In the client's process, `GetObjects` lists every attached catalog under its name. Otherwise there is one catalog, without a name. A nested namespace is a schema with dots in its name, and tables in no
 namespace are in a schema without a name.
 
 ## Parameters
@@ -90,14 +100,33 @@ timestamps and nulls. Binding by name isn't supported.
 `adbc.iceblood.read_only` is `true`, and on a remote server started with `--allow-writes`, answering with
 the number of rows. With autocommit off, statements run in a [transaction](../../docs/server.md#transactions).
 
+Not there yet: partitioned results, statistics and bulk ingestion.
+
+In the client's process:
+
+- An internal error ends the session of the connection it happened on, with SQLSTATE `XX000`. Other connections and the process go on.
+  What that statement had allocated isn't given back.
+- What can't be contained: a crash that the operating system causes, such as a stack overflow, or the system's out-of-memory
+  killer. Either ends the client's process. `adbc.iceblood.memory` limits what the engine takes, by default to a share of the
+  machine's memory. Memory that the client allocates while a statement runs counts towards that statement's limit.
+- After `fork`, the child can't use an engine that ran before the fork, and is told so. Python's `multiprocessing` needs `spawn` or
+  `forkserver`.
+- The library's threads outlive its connections, so it must not be unloaded (`dlclose`). ADBC's driver managers don't.
+- The engine leaves the process's signal handlers, environment and limits as they are. Where the limit on open files is
+  low (256 on macOS), many connections may need a higher one.
+
+With a process of its own, or `uri`:
+
 - `ATTACH` and `USE` cannot be run through the driver; attach catalogs in `init.sql` (`adbc.iceblood.init`) or environment variables.
 - Statements on a connection do not share session state: `SET`, `SET VARIABLE`, `CREATE MACRO`, `PREPARE`, and temporary tables are refused by the engine (set variables and macros in `init.sql` instead).
 - Each local `AdbcDatabase` starts and owns its own engine process and cache, so share one database across connections rather than opening a database per query. If the local engine exits unexpectedly, statements fail with SQLSTATE `08006` without restarting it.
-- Not there yet: partitioned results, statistics and bulk ingestion.
 
 ## Inside
 
-`pkg/client` speaks [the protocol](../../docs/protocol.md) and knows nothing of C. For a local database,
+In the client's process, each connection has a session of the engine (`inside.blood`). A call from C runs it on
+a thread of Blood's, whose stack is large enough, and through a second exported function, at which a trap ends (`carry.blood`).
+
+`pkg/client` speaks [the protocol](../../docs/protocol.md) and knows nothing of C. With `adbc.iceblood.process`,
 `local.blood` spawns `iceblood` in its own process group over loopback HTTP with a random per-database
 token and stops it on `AdbcDatabaseRelease` (in a forked child process, release closes descriptors without
 killing the parent's engine). This package decodes Arrow's IPC messages into columns (`decode.blood`),

@@ -23,6 +23,8 @@ pub struct Database {
     starting: bool = false,
     /// Zero for a remote database or before init; one while a local engine is owned.
     engine: Vec<LocalEngine>,
+    /// One if the engine runs in this process.
+    inside: Vec<std.sync.Shared<Meter>>,
 }
 
 pub struct Connection {
@@ -41,6 +43,14 @@ pub struct Connection {
     transaction: client.Transaction = client.Transaction {},
     /// Set while a thread begins or ends the transaction.
     transitioning: bool = false,
+    /// Whether the engine runs in this process. Then `session` has one while nothing uses it, and `reins` stops what does.
+    inside: bool = false,
+    session: Vec<Session>,
+    reins: Vec<std.sync.Shared<Reins>>,
+    /// The process that opened it.
+    owner: u32 = 0,
+    /// Whether the session was lost to a trap.
+    broken: bool = false,
 }
 
 pub struct Statement {
@@ -179,7 +189,7 @@ priv fn no_option(key: str) -> client.Error { client.Error.new(.Unsupported, "th
 priv fn set_database_option(h: u64, key: str, value: str) needs { std.sys.Clock } fails { client.Error } {
     let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
     let r: Result<(), client.Error> = try {
-        let locked: bool = d.engine.len() > 0 || d.starting
+        let locked: bool = d.engine.len() + d.inside.len() > 0 || d.starting
         match key {
             "uri" => {
                 if locked { fail not_now("the local engine has already started") }
@@ -205,7 +215,7 @@ priv fn set_database_option(h: u64, key: str, value: str) needs { std.sys.Clock 
     r?
 }
 
-priv fn set_connection_option(h: u64, key: str, value: str) needs { client.Host, std.sys.Process } fails { client.Error } {
+priv fn set_connection_option(h: u64, key: str, value: str) needs { client.Host, std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
     match key {
         "adbc.connection.autocommit" => return set_autocommit(h, parse_flag(value)?)?
         "adbc.connection.readonly" => {
@@ -260,7 +270,7 @@ priv fn connection_local(h: u64) -> Option<u64> needs { std.sys.Clock } {
 }
 
 /// Validates options and starts a local engine when `uri` is unset or empty.
-priv fn init_database(h: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } fails { client.Error } {
+priv fn init_database(h: u64) needs { Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host, std.sys.Env } fails { client.Error } {
     let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
     let start_opts: Result<Option<LocalOptions>, client.Error> = try {
         if d.initialized { fail not_now("the database is already initialized") }
@@ -276,6 +286,20 @@ priv fn init_database(h: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Pro
     }
     std.hot.box_restore(move lease, move d)
     let .Some(opts) = start_opts? else { return }
+    if !opts.is_apart() {
+        let made: Result<std.sync.Shared<Meter>, client.Error> = try prepare_inside(opts)
+        let mine: Vec<std.sync.Shared<Meter>> = Vec.new_linear<std.sync.Shared<Meter>>()
+        let failure: Option<client.Error> = .None
+        match move made { .Ok(m) => mine.push_linear(move m), .Err(e) => { failure = .Some(e) } }
+        let put: Result<(), client.Error> = try with_database<()>(h, |mut d: Database| {
+            d.starting = false
+            d.initialized = mine.len() > 0
+            if mine.try_pop() is .Some(m) { d.inside.push_linear(move m) }
+        })
+        Vec.drain_with<std.sync.Shared<Meter>>(move mine) { move m => drop_meter(move m) }
+        if failure is .Some(e) { fail e }
+        return put?
+    }
     let started: Result<LocalEngine, client.Error> = try start_local(opts)
     match move started {
         .Err(e) => {
@@ -305,15 +329,70 @@ priv fn init_database(h: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Pro
     }
 }
 
-priv fn close_database(h: u64) needs { std.sys.Clock, std.sys.Process } fails { client.Error } {
+/// Runs `step` with exclusive access to database `h`. Must not block.
+priv fn with_database<T>(h: u64, step: |mut Database| -> T) -> T needs { std.sys.Clock } fails { client.Error } {
+    let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
+    let out: T = step(mut d)
+    std.hot.box_restore(move lease, move d)
+    out
+}
+
+priv fn close_database(h: u64) needs { std.sys.Fs, objstore.Host } fails { client.Error } {
     let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
     std.hot.box_retire(move lease)
-    let Database { engine, .. } = move d
+    let Database { engine, inside, .. } = move d
+    Vec.drain_with<std.sync.Shared<Meter>>(move inside) { move m => drop_meter(move m) }
     Vec.drain_with<LocalEngine>(move engine) { move e => stop_local(move e) }
 }
 
+/// Opens connection `h` with a session of the engine in this process, if that is where database `db_h` has it.
+priv fn connect_inside(h: u64, db_h: u64) -> bool needs { client.Host, std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
+    let mine: Vec<std.sync.Shared<Meter>> = Vec.new_linear<std.sync.Shared<Meter>>()
+    let known: Result<Settings, client.Error> = try with_database<Settings>(db_h, |mut d: Database| -> Settings {
+        if d.inside.len() > 0 { mine.push_linear(d.inside[0].share()) }
+        d.settings.clone()
+    })
+    let owner: u32 = std.sys.Process.pid()
+    let got: Result<Option<Session>, client.Error> = try {
+        if known is .Err(e) { fail e.clone() }
+        match mine.try_pop() {
+            .None => .None
+            .Some(m) => {
+                if m.with(|x: Meter| -> bool { x.owner != owner }) {
+                    drop_meter(move m)
+                    fail forked()
+                }
+                .Some(open_inside(move m)?)
+            }
+        }
+    }
+    Vec.drain_with<std.sync.Shared<Meter>>(move mine) { move m => drop_meter(move m) }
+    let .Some(session) = move (got?) else { return false }
+    let s: Settings = match known { .Ok(x) => x, .Err(_) => Settings {} }
+    let all: Vec<Session> = Vec.new_linear<Session>()
+    let writes: bool = !(s.local.read_only ?? false)
+    let reins: Vec<std.sync.Shared<Reins>> = Vec.new_linear<std.sync.Shared<Reins>>()
+    reins.push_linear(session.reins.share())
+    all.push_linear(move session)
+    let put: Result<bool, client.Error> = try with_connection<bool>(h, |mut c: Connection| -> bool {
+        if !c.autocommit && !writes { return false }
+        c.settings = inherited(s, c.settings)
+        c.server = .Some(client.ServerInfo { name: "iceblood", version: version.NUMBER, protocol: 0, max_streams: 1, parameters: true, transactions: writes })
+        c.inside = true
+        c.owner = owner
+        if all.try_pop() is .Some(x) { c.session.push_linear(move x) }
+        if reins.try_pop() is .Some(r) { c.reins.push_linear(move r) }
+        true
+    })
+    Vec.drain_with<Session>(move all) { move x => close_inside(move x) }
+    Vec.drain_with<std.sync.Shared<Reins>>(move reins) { move r => drop_reins(move r) }
+    if !put? { fail no_transactions() }
+    true
+}
+
 /// Opens connection `h` to the server that database `db_h` targets.
-priv fn open_connection(h: u64, db_h: u64) needs { client.Host, std.sys.Fs, std.sys.Process } fails { client.Error } {
+priv fn open_connection(h: u64, db_h: u64) needs { client.Host, std.sys.Fs, std.sys.Process, Carrier, std.tasks.Tasks, objstore.Host } fails { client.Error } {
+    if connect_inside(h, db_h)? { return }
     let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(db_h, "database")?
     let info_res: Result<(Settings, str, str, bool), client.Error> = try {
         let s: Settings = d.settings.clone()
@@ -358,13 +437,19 @@ priv fn open_connection(h: u64, db_h: u64) needs { client.Host, std.sys.Fs, std.
     }
 }
 
-priv fn close_connection(h: u64) needs { client.Host, std.sys.Process } fails { client.Error } {
-    // Explicit rollback, instead of waiting for the server's idle timeout.
-    let _ = try end_transaction(h, false)
+priv fn close_connection(h: u64) needs { client.Host, std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
+    // Explicit rollback, instead of waiting for the server's idle timeout. A session rolls back when it ends.
+    if !is_inside(h)? { let _ = try end_transaction(h, false) }
     let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
     std.hot.box_retire(move lease)
-    let Connection { pool, .. } = move c
+    let Connection { pool, session, reins, .. } = move c
     for k in move pool { k.close() }
+    Vec.drain_with<Session>(move session) { move s => close_inside(move s) }
+    // What still runs on another thread ends its session itself.
+    Vec.drain_with<std.sync.Shared<Reins>>(move reins) { move r => {
+        r.with(|x: Reins| { x.pull() })
+        drop_reins(move r)
+    } }
 }
 
 /// A statement's connection, and what it asks of the server.

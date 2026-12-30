@@ -73,12 +73,12 @@ static void check(AdbcDriverInitFunc init, int version, const char *uri, const c
     assert(d.ConnectionRelease(&cn, &err) == ADBC_STATUS_OK && !cn.private_data);
     assert(d.DatabaseRelease(&db, &err) == ADBC_STATUS_OK && !db.private_data);
 
-    // Local engine query without uri (exercises Linux, macOS, and Windows CI).
-    if (iceblood && version == ADBC_VERSION_1_1_0) {
+    // Queries without uri: by the engine in this process, then by one in its own.
+    for (int apart = 0; version == ADBC_VERSION_1_1_0 && apart < (iceblood ? 2 : 1); apart++) {
         struct AdbcStatement st = {0};
         int64_t affected = -1;
         assert(d.DatabaseNew(&db, &err) == ADBC_STATUS_OK && db.private_data);
-        assert(d.DatabaseSetOption(&db, "adbc.iceblood.engine", iceblood, &err) == ADBC_STATUS_OK);
+        if (apart) assert(d.DatabaseSetOption(&db, "adbc.iceblood.engine", iceblood, &err) == ADBC_STATUS_OK);
         assert(d.DatabaseSetOption(&db, "adbc.iceblood.init", "none", &err) == ADBC_STATUS_OK);
         assert(d.DatabaseInit(&db, &err) == ADBC_STATUS_OK);
         assert(d.ConnectionNew(&cn, &err) == ADBC_STATUS_OK);

@@ -1,0 +1,314 @@
+/// How the driver runs the engine: on a thread of Blood's own, through a call of C.
+///
+/// The thread has 8 MiB of stack, where a program may call with much less: 512 KiB on macOS for all but its first thread. And a trap in the
+/// engine ends that call with a zero instead of the process, on whichever of its threads it came up. The statement's session is lost then, with
+/// what it holds, and the connection says so. Every other connection goes on.
+namespace adbc
+
+/// What a session or a result is asked to do, and what came of it.
+pub struct Errand {
+    ask: Ask,
+    /// One of each or none.
+    meter: Vec<std.sync.Shared<Meter>>,
+    session: Vec<Session>,
+    cursor: Vec<Cursor>,
+    failure: Option<client.Error> = .None,
+    /// A schema message, or a batch's. Empty after the last batch.
+    message: Vec<u8> = [],
+    listing: Listing = Listing {},
+}
+
+pub enum Ask {
+    /// Sizes the engine, and checks that sessions can start.
+    Prepare { options: LocalOptions }
+    Open
+    Run { sql: str, values: Vec<u8>, autocommit: bool }
+    Describe { sql: str, values: Vec<u8> }
+    Look { filter: Filter }
+    End { commit: bool }
+    Close
+    /// The next batch, or the end of the result.
+    Next
+    Drop
+}
+
+priv const WENT: u32 = 2
+priv const REFUSED: u32 = 1
+
+/// How long to wait for a thread before asking whether there are any.
+priv const NO_THREAD_NS: u64 = 10_000_000_000
+
+/// Has `e` done, and gives it back with what came of it. Fails if that trapped, and then what it had is lost.
+priv fn carry(move e: Errand) -> Errand needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } fails { client.Error } {
+    match std.hot.try_box_new_shared<Errand>(move e) {
+        .Err(back) => {
+            // Never more than one for each thread that calls.
+            end_errand(move back)
+            fail client.Error.new(.Internal, "too many objects are open")
+        }
+        .Ok(h) => {
+            let went: u32 = send_away(h)
+            if went == REFUSED { fail forked() }
+            if went != WENT { fail lost() }
+            let (lease, done): (std.hot.BoxLease<Errand>, Errand) = hold<Errand>(h, "errand")?
+            std.hot.box_retire(move lease)
+            move done
+        }
+    }
+}
+
+priv fn send_away(h: u64) -> u32 needs { Carrier, std.tasks.Tasks } {
+    let done = std.sync.WaitFlag.new()
+    let began: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let refused: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    scope {
+        let t: std.tasks.Task<u32, std.tasks.NoError> = fork {
+            began.store(true, .SeqCst)
+            let went: u32 = if refused.load(.SeqCst) { REFUSED } else { Carrier.run(h) }
+            done.notify_all()
+            went
+        }
+        // Joining first could run it right here. If nobody takes it up, this is a fork of a process whose threads stayed behind.
+        while !done.wait_timeout(NO_THREAD_NS) {
+            if !began.load(.SeqCst) {
+                refused.store(true, .SeqCst)
+                break
+            }
+        }
+        t.join_ok()
+    }
+}
+
+priv fn lost() -> client.Error { client.Error { kind: .Internal, message: "the engine failed inside, and the connection's session is lost; open a new connection, and please report this", sqlstate: "XX000" } }
+
+priv fn forked() -> client.Error { not_now("the engine ran in this process before it was forked, and its threads aren't here; open the database after the fork, or start the process anew (spawn)") }
+
+@c_fn("iceblood_adbc_run")
+pub fn on_run(h: u64) -> u32 {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, objstore.Host, objstore.Machine, objstore.Memory = objstore.SystemMemory, std.tasks.PoolTasks } {
+        provide { objstore.Files = objstore.LocalFiles } {
+            match move (try hold<Errand>(h, "errand")) {
+                .Err(_) => REFUSED
+                .Ok(pair) => {
+                    let (lease, e) = move pair
+                    provide { std.tasks.Tasks = Narrow(e.workers()) } {
+                        let done: Result<(), client.Error> = try { e.run()? }
+                        e.failure = done.err()
+                    }
+                    std.hot.box_restore(move lease, move e)
+                    WENT
+                }
+            }
+        }
+    }
+}
+
+/// Splits loops among at most `most` threads, as sorts and merges go by the machine's cores otherwise.
+priv layer Narrow(most: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), most) }
+    ..
+}
+
+pub fn Errand.workers(e: Errand) -> u64 { if e.session.len() == 0 { std.u64.MAX } else { e.session[0].meter.with(|m: Meter| -> u64 { m.workers }) } }
+
+pub fn Errand.run(mut e: Errand) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory } fails { client.Error } {
+    match e.ask {
+        .Prepare { options } => {
+            let m: Meter = open_meter(options)?
+            e.meter.push_linear(std.sync.Shared.new<Meter>(move m))
+            // What is wrong in init.sql comes up here and not with the first connection.
+            let l: engine.Lake = start_lake(options) catch { x => fail engine_error(x) }
+            l.close()
+        }
+        .Open => { if e.meter.try_pop() is .Some(m) { e.session.push_linear(open_session(move m)?) } }
+        .Run { sql: text, values, autocommit } => {
+            let got: Option<engine.Answer> = e.session[0].run_all(text, values, autocommit)?
+            if move got is .Some(a) {
+                e.cursor.push(start_cursor(move a) catch { x => fail engine_error(x) })
+                e.message = schema_message(e.cursor[0].answer.names, e.cursor[0].answer.types, e.cursor[0].answer.shapes())?
+            }
+        }
+        .Describe { sql: text, values } => { e.message = e.session[0].describe(text, values)? }
+        .Look { filter } => { e.listing = e.session[0].look(filter)? }
+        .End { commit } => e.session[0].end(commit)?
+        .Close => { if e.session.try_pop() is .Some(s) { s.close() } }
+        .Next => {
+            if e.cursor[0].next()? {
+                let b = std.bytes.Bytes.with_capacity(e.cursor[0].head.len() + e.cursor[0].body.bytes().len())
+                b.push_bytes(e.cursor[0].head.view_of())
+                b.push_bytes(e.cursor[0].body.bytes())
+                e.message = b.into_vec()
+            }
+        }
+        .Drop => { if e.cursor.try_pop() is .Some(c) { c.answer.close() } }
+    }
+}
+
+/// An errand about `session` or about none.
+priv fn errand(ask: Ask, move session: Vec<Session>) -> Errand { Errand { ask: ask.clone(), meter: Vec.new_linear<std.sync.Shared<Meter>>(), session: move session, cursor: [] } }
+
+/// Lets go of what is left of an errand.
+priv fn end_errand(move e: Errand) needs { std.sys.Fs, std.sys.Process, objstore.Host } {
+    let Errand { meter, session, .. } = move e
+    Vec.drain_with<std.sync.Shared<Meter>>(move meter) { move m => drop_meter(move m) }
+    Vec.drain_with<Session>(move session) { move s => s.close() }
+}
+
+/// Sizes the engine for database options `o`, and checks that sessions can start.
+priv fn prepare_inside(o: LocalOptions) -> std.sync.Shared<Meter> needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } fails { client.Error } {
+    let e: Errand = carry(errand(.Prepare { options: o.clone() }, Vec.new_linear<Session>()))?
+    let failure: Option<client.Error> = std.mem.replace<Option<client.Error>>(mut e.failure, .None)
+    let got: Option<std.sync.Shared<Meter>> = e.meter.try_pop()
+    end_errand(move e)
+    if failure is .Some(f) {
+        if move got is .Some(m) { drop_meter(move m) }
+        fail f.clone()
+    }
+    let .Some(m) = move got else { fail lost() }
+    move m
+}
+
+priv fn open_inside(move m: std.sync.Shared<Meter>) -> Session needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } fails { client.Error } {
+    let ask: Errand = errand(.Open, Vec.new_linear<Session>())
+    ask.meter.push_linear(move m)
+    let e: Errand = carry(move ask)?
+    let failure: Option<client.Error> = std.mem.replace<Option<client.Error>>(mut e.failure, .None)
+    let got: Option<Session> = e.session.try_pop()
+    end_errand(move e)
+    if failure is .Some(f) {
+        if move got is .Some(s) { s.close() }
+        fail f.clone()
+    }
+    let .Some(s) = move got else { fail lost() }
+    move s
+}
+
+/// Has connection `h`'s session do `ask`, once it is free. `id` is the query's id if somebody may cancel it, or empty.
+priv fn have_done(h: u64, ask: Ask, id: str = "") -> Errand needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } fails { client.Error } {
+    let taken: Session = take_session(h, id)?
+    let mine: Vec<Session> = Vec.new_linear<Session>()
+    mine.push_linear(move taken)
+    match move (try carry(errand(ask, move mine))) {
+        .Err(e) => {
+            let _ = try with_connection<()>(h, |mut c: Connection| {
+                c.broken = true
+                c.running.retain { r => r.id != id }
+            })
+            fail e
+        }
+        .Ok(e) => {
+            let done: Errand = move e
+            if done.session.try_pop() is .Some(s) { return_session(h, move s, id) }
+            if done.failure is .Some(f) {
+                let why: client.Error = f.clone()
+                end_errand(move done)
+                fail why
+            }
+            move done
+        }
+    }
+}
+
+/// Waits until the session has nothing to do, and takes it out of the connection. A query is past the point where cancelling keeps it from starting then.
+priv fn take_session(h: u64, id: str) -> Session needs { std.sys.Clock, std.sys.Process } fails { client.Error } {
+    let mine: u32 = std.sys.Process.pid()
+    let wait: u64 = 10_000
+    loop {
+        let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
+        let r: Result<Option<Session>, client.Error> = try {
+            if c.broken { fail lost() }
+            if c.owner != mine { fail forked() }
+            if id.len() > 0 && c.running.any(|x: Running| -> bool { x.id == id && x.phase == .Cancelled }) { fail stopped_early() }
+            let s: Option<Session> = c.session.try_pop()
+            if s is .Some(_) {
+                if id.len() > 0 { let _ = begin_send(mut c.running, id) }
+                if c.reins.len() > 0 { c.reins[0].with(|r: Reins| { r.ease() }) }
+            }
+            move s
+        }
+        std.hot.box_restore(move lease, move c)
+        match move r {
+            .Err(e) => fail e
+            .Ok(.Some(s)) => return move s
+            .Ok(.None) => {
+                std.sys.Clock.sleep(std.time.nanos(wait))
+                wait = std.num.min(wait * 2, 1_000_000)
+            }
+        }
+    }
+}
+
+priv fn stopped_early() -> client.Error { client.Error { kind: .Cancelled, message: "the query was cancelled before it started", sqlstate: "57014" } }
+
+/// Puts the session back, or ends it if the connection was closed meanwhile.
+priv fn return_session(h: u64, move s: Session, id: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } {
+    let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
+    match move held {
+        .Err(_) => s.close()
+        .Ok(pair) => {
+            let (lease, c) = move pair
+            c.running.retain { r => r.id != id }
+            c.session.push_linear(move s)
+            std.hot.box_restore(move lease, move c)
+        }
+    }
+}
+
+/// Runs statement `h` in the session of `connection`, and returns its result and its number of rows.
+priv fn run_inside(h: u64, connection: u64, sql: str, parameters: Vec<u8>, id: str) -> (Reader, i64) needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } fails { client.Error } {
+    let autocommit: bool = is_autocommit(connection)?
+    let got: Result<Errand, client.Error> = try have_done(connection, .Run { sql: sql.clone(), values: parameters.clone(), autocommit: autocommit }, id)
+    match move got {
+        .Err(e) => {
+            abandon_pending(connection, h, id)
+            fail e
+        }
+        .Ok(x) => {
+            let e: Errand = move x
+            forget_query(h, id)
+            let cursor: Vec<Cursor> = std.mem.take(mut e.cursor)
+            let message: Vec<u8> = std.mem.take(mut e.message)
+            end_errand(move e)
+            if cursor.len() == 0 { return (answer_reader([], [], Shape { format: "+s", name: "", kids: [leaf("Success", "b")] }), 0) }
+            let n: i64 = cursor[0].left.to_i64()
+            let d: Decoder = Decoder.start(message)?
+            let shape: Shape = d.shape()
+            (answer_reader(cursor, [d], shape), n)
+        }
+    }
+}
+
+priv fn answer_reader(move kept: Vec<Cursor>, move decoder: Vec<Decoder>, move shape: Shape) -> Reader { Reader { live: [], kept: move kept, decoder: move decoder, ready: [], shape: move shape, connection: 0, statement: 0, id: "", failure: .None, text: 0, record: 0 } }
+
+/// Writes the next batch of an answer of the engine to `out`. Returns whether there was one.
+priv fn next_inside(mut r: Reader, out: u64) -> bool needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host, C, Callbacks, std.Unsafe } fails { client.Error } {
+    let ask: Errand = errand(.Next, Vec.new_linear<Session>())
+    ask.cursor = std.mem.take(mut r.kept)
+    let e: Errand = carry(move ask)?
+    r.kept = std.mem.take(mut e.cursor)
+    let message: Vec<u8> = std.mem.take(mut e.message)
+    let failure: Option<client.Error> = e.failure.clone()
+    end_errand(move e)
+    if failure is .Some(f) { fail f }
+    if message.len() == 0 { return false }
+    let c: Column = r.decoder[0].batch(message, 0)?
+    export_column(c, message, r.decoder[0].dicts, out)?
+    true
+}
+
+/// Removes what an answer has on disk. A forked process leaves that to its parent.
+priv fn drop_kept(mut r: Reader) needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } {
+    if r.kept.len() == 0 { return }
+    let ask: Errand = errand(.Drop, Vec.new_linear<Session>())
+    ask.cursor = std.mem.take(mut r.kept)
+    if ask.cursor[0].owner != std.sys.Process.pid() { return end_errand(move ask) }
+    if move (try carry(move ask)) is .Ok(e) { end_errand(move e) }
+}
+
+/// Ends the session of a connection that is being closed.
+priv fn close_inside(move s: Session) needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } {
+    if s.meter.with(|m: Meter| -> bool { m.owner != std.sys.Process.pid() }) { return s.close() }
+    let mine: Vec<Session> = Vec.new_linear<Session>()
+    mine.push_linear(move s)
+    if move (try carry(errand(.Close, move mine))) is .Ok(e) { end_errand(move e) }
+}
