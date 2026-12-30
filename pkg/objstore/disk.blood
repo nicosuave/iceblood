@@ -83,6 +83,10 @@ pub struct Disk {
     priv page_evicts: std.sync.Atomic<u64>,
     /// Monotonic ns when `count` was last polled during page reads.
     priv heard_at: std.sync.Atomic<u64>,
+    /// How many sweeps removed anything, as of the last look.
+    priv sweeps: std.sync.Atomic<u64>,
+    /// Files of shared memory that this process has mapped (`kept_maps.blood`).
+    priv maps: Shared<Mutex<Maps>>,
 }
 
 /// Bytes at the end of a file that hold the checksum of the rest.
@@ -119,7 +123,7 @@ pub fn Disk.open(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit,
 pub fn Disk.shared_memory(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit, salt, true) }
 
 priv fn new_disk(dir: str, limit: u64, salt: str, shared: bool) -> Disk {
-    Disk { shared: shared, held: std.sync.Atomic.new<u64>(0), rival: std.sync.Atomic.new<u64>(USUAL_LINK), renewed: std.sync.Atomic.new<u64>(0), page_evicts: std.sync.Atomic.new<u64>(0), heard_at: std.sync.Atomic.new<u64>(0), dir: dir.clone(), limit: limit, more: std.sync.Atomic.new<u64>(0), salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, full: 0, claims: Map.new(), read: 0, wrote: 0 }) }
+    Disk { shared: shared, held: std.sync.Atomic.new<u64>(0), rival: std.sync.Atomic.new<u64>(USUAL_LINK), renewed: std.sync.Atomic.new<u64>(0), page_evicts: std.sync.Atomic.new<u64>(0), heard_at: std.sync.Atomic.new<u64>(0), sweeps: std.sync.Atomic.new<u64>(0), maps: new_maps(), dir: dir.clone(), limit: limit, more: std.sync.Atomic.new<u64>(0), salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, full: 0, claims: Map.new(), read: 0, wrote: 0 }) }
 }
 
 /// Bytes read from it and written to it by this process.
@@ -223,10 +227,21 @@ pub linear struct FromDisk {
     priv bodies: Vec<Pin>,
 }
 
+fn FromDisk.free(move f: FromDisk) {
+    let FromDisk { bodies, .. } = move f
+    bodies.drain_with(|move p: Pin| { p.free() })
+}
+
 /// Reads what there is of `wanted`. Whatever has a part of it is read whole.
 pub fn Disk.fetch(d: Disk, url: str, wanted: Vec<Range>) -> FromDisk needs { std.sys.Fs, std.sys.Clock } {
     let out = FromDisk { ranges: [], bodies: Vec.new_linear<Pin>() }
     if d.shelf.with(|mut s: Known| -> bool { s.pass > 0 }) { return out }
+    if d.shared {
+        if d.mapped(url, wanted) is .Some(have) {
+            out.free()
+            return have
+        }
+    }
     // Another process may have stored more since the last look, and asking the store takes far longer.
     let have: Vec<Stored> = d.list(url)
     let some: Vec<Stored> = []
@@ -235,10 +250,15 @@ pub fn Disk.fetch(d: Disk, url: str, wanted: Vec<Range>) -> FromDisk needs { std
         let s: Stored = some[i]
         if i > 0 && some[i - 1].off == s.off && some[i - 1].len == s.len { continue }
         if d.shared {
+            if d.take_map(url, s) is .Some(p) {
+                out.ranges.push(Range { off: s.off, len: s.len })
+                out.bodies.push_linear(move p)
+                continue
+            }
             match d.map(url, s) {
                 .Some(m) => {
                     out.ranges.push(Range { off: s.off, len: s.len })
-                    out.bodies.push_linear(.Mapped(move m))
+                    out.bodies.push_linear(d.lend_map(url, s, move m))
                 }
                 .None => {}
             }
@@ -259,7 +279,7 @@ pub fn Disk.fetch(d: Disk, url: str, wanted: Vec<Range>) -> FromDisk needs { std
 }
 
 /// Maps one file and marks it as used.
-priv fn Disk.map(d: Disk, url: str, s: Stored) -> Option<std.ReadMap> needs { std.sys.Fs } {
+fn Disk.map(d: Disk, url: str, s: Stored) -> Option<std.ReadMap> needs { std.sys.Fs } {
     let path: str = "${d.place(url)}/${file_name(s)}"
     let m: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
         // Another process that reads it as well has renamed it meanwhile.
@@ -453,6 +473,9 @@ priv fn write_new(d: Disk, dir: str, name: str, bytes: [u8], end: [u8]) needs { 
 
 priv fn push_u64(mut b: Vec<u8>, x: u64) { for k in 0..8 { b.push(((x >> (k * 8)) & 255).to_u8()) } }
 
+/// The file `count`: the bytes there, those written since all were counted, sweeps that removed pages, and sweeps that removed anything.
+priv const COUNT_BYTES: u64 = 32
+
 /// Adds `n` to the count of bytes there, which all processes keep together, and makes room when that is due.
 /// The first that notices does it, and the others go on. With `tidy`, pages that nobody reads any more go too.
 pub fn Disk.say(d: Disk, n: u64, tidy: bool = false) needs { std.sys.Fs } {
@@ -464,32 +487,44 @@ pub fn Disk.say(d: Disk, n: u64, tidy: bool = false) needs { std.sys.Fs } {
         return
     }
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(fd, 0, 24, mut b) ?? 0
+    let _ = std.sys.Fs.read_at(fd, 0, COUNT_BYTES, mut b) ?? 0
     let old: [u8] = b.view_of()
     let held: u64 = n
     let since: u64 = n
-    let evicts: u64 = 0
+    let (evicts, sweeps): (u64, u64) = (0, 0)
     if old.len() >= 16 {
         held += std.bytes.load_u64_le(old, 0)
         since += std.bytes.load_u64_le(old, 8)
     }
-    if old.len() == 24 { evicts = std.bytes.load_u64_le(old, 16) }
+    if old.len() == COUNT_BYTES {
+        evicts = std.bytes.load_u64_le(old, 16)
+        sweeps = std.bytes.load_u64_le(old, 24)
+    }
     // A process that was killed didn't say what it wrote last, so now and then everything is counted.
     if held > d.most() - d.most() / 16 || since > d.limit / 2 || tidy {
         d.hear()
-        let (left, dropped_pages) = sweep(d.dir, d.most(), d.shared)
+        let (left, dropped, dropped_pages) = sweep(d.dir, d.most(), d.shared)
         held = left
         if dropped_pages { evicts += 1 }
+        if dropped { sweeps += 1 }
         since = 0
     }
     let now: Vec<u8> = []
     push_u64(mut now, held)
     push_u64(mut now, since)
     push_u64(mut now, evicts)
+    push_u64(mut now, sweeps)
     let _ = std.sys.Fs.write_at(fd, 0, now) ?? 0
     d.held.store(held, .Release)
     d.page_evicts.store(evicts, .Release)
+    d.note_sweeps(sweeps)
 }
+
+/// Lets go of what is mapped if something was removed since the last look.
+fn Disk.note_sweeps(d: Disk, n: u64) { if d.shared && d.sweeps.swap(n, .AcqRel) != n { d.drop_maps() } }
+
+/// Count of sweeps that removed anything, as of the last look.
+pub fn Disk.sweeps_count(d: Disk) -> u64 { d.sweeps.load(.Acquire) }
 
 /// The ranges that overlap `wanted` and that other processes are fetching for the shared memory now.
 priv fn Disk.claimed(d: Disk, url: str, wanted: Vec<Range>) -> Vec<Range> needs { std.sys.Fs, std.sys.Clock } {
@@ -578,8 +613,9 @@ pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
     d.unclaim_all()
     let n: u64 = d.shelf.with(|mut s: Known| -> u64 { std.mem.replace(mut s.unsaid, 0) })
     if n > 0 { d.say(n) }
-    let Disk { shelf, .. } = move d
+    let Disk { shelf, maps, .. } = move d
     let _ = shelf.into_inner()
+    release_maps(move maps)
 }
 
 priv struct Old {
@@ -592,8 +628,8 @@ priv struct Old {
 
 /// Removes files until the rest takes seven eighths of `limit`: first pages (`shared_pages.blood`), then those read only once, then those that
 /// were read again, each time the ones used least recently. Those read again are safe only up to three
-/// fifths of the limit, as in ClickHouse. Nothing else in the directory is touched. Returns the bytes that are left and whether any `-p` page file was removed.
-priv fn sweep(dir: str, limit: u64, shared: bool) -> (u64, bool) needs { std.sys.Fs } {
+/// fifths of the limit, as in ClickHouse. Nothing else in the directory is touched. Returns the bytes that are left, whether any file was removed, and whether one was a `-p` page file.
+priv fn sweep(dir: str, limit: u64, shared: bool) -> (u64, bool, bool) needs { std.sys.Fs } {
     let files: Vec<Old> = []
     let total: u64 = 0
     let newest: i64 = std.i64.MIN
@@ -623,15 +659,16 @@ priv fn sweep(dir: str, limit: u64, shared: bool) -> (u64, bool) needs { std.sys
     for p in parts { if p.used < newest - 3_600_000_000_000 { std.sys.Fs.remove(p.path) ?? () } }
     let most: u64 = limit - limit / 8
     let room: u64 = most_with_pages(limit)
-    if total <= room { return (total, false) }
+    if total <= room { return (total, false, false) }
     files.sort_by { a, b => b.used.cmp(a.used) }
-    let dropped_pages: bool = false
+    let (dropped, dropped_pages): (bool, bool) = (false, false)
     for i in 0..files.len() {
         let f: view Old = files[files.len() - 1 - i]
         if !f.pages { continue }
         if total <= room || total <= most && f.used > newest - PAGES_IDLE_NS { break }
         std.sys.Fs.remove(f.path) ?? ()
         total -= f.size
+        dropped = true
         dropped_pages = true
     }
     let safe: u64 = 0
@@ -643,13 +680,14 @@ priv fn sweep(dir: str, limit: u64, shared: bool) -> (u64, bool) needs { std.sys
     for again in [false, true] {
         for i in 0..files.len() {
             let f: view Old = files[files.len() - 1 - i]
-            if total <= most { return (total, dropped_pages) }
+            if total <= most { return (total, dropped, dropped_pages) }
             if f.pages || f.again != again { continue }
             std.sys.Fs.remove(f.path) ?? ()
             total -= f.size
+            dropped = true
         }
     }
-    (total, dropped_pages)
+    (total, dropped, dropped_pages)
 }
 
 priv fn listed(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { std.sys.Fs.list(dir) catch { _ => [] } }

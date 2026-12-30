@@ -1,0 +1,293 @@
+/// The files of shared memory that this process has mapped, kept from one query to the next.
+///
+/// Finding a range takes listing its object's directory, and mapping it takes opening the file and changing the address space. Threads of a
+/// process change that one at a time, and unmapping interrupts every core on which one of them runs. A scan of data that is all in memory
+/// did so for each column chunk, so that on many cores its workers mostly waited for each other. A range that is still mapped costs a
+/// lookup here.
+///
+/// The memory of a file that was removed is only free once nobody maps it. So a process lets go of all its mappings when it hears that
+/// something was removed: a server tells its engines, idle ones too, and each looks itself from time to time while it reads.
+///
+/// A mapping has one owner at a time: a read takes it from here and [[Pin.free]] brings it back. Short column chunks of several row groups are
+/// stored as one range, which several workers then read at once. Each maps it for itself, and all of these mappings are kept.
+///
+/// ClickHouse's `MappedFileCache` keeps mappings of local files in the same way, for files that nobody removes to make room.
+namespace objstore
+
+/// The most mappings to keep, a quarter of Linux's default `vm.max_map_count`. Beyond, half of them go, those used least recently.
+priv const MOST_KEPT_MAPS: u64 = 16_384
+
+/// How often a file that is used without being opened is marked as used, for those who remove what nobody uses.
+priv const MARK_NS: u64 = 5_000_000_000
+
+/// A range of an object that is mapped, or was, and its place in [[Maps.slots]].
+@derive(Copy)
+struct MapPlace {
+    priv off: u64,
+    priv len: u64,
+    priv id: u64,
+}
+
+linear struct MapSlot {
+    /// Those that no read has.
+    priv maps: Vec<std.ReadMap>,
+    /// The [[Maps.tick]] at which it was used last.
+    priv used: u64,
+    /// When its file was marked as used.
+    priv marked: u64,
+}
+
+/// The mapped ranges of one object, by their start.
+struct MappedObject {
+    priv places: Vec<MapPlace> = [],
+    /// None of them is longer.
+    priv longest: u64 = 0,
+}
+
+struct Maps {
+    priv objects: Map<str, MappedObject> = Map.new(),
+    priv slots: Vec<MapSlot>,
+    priv free: Vec<u64> = [],
+    /// Mappings in all slots.
+    priv held: u64 = 0,
+    priv tick: u64 = 0,
+    /// How often everything was let go. What was taken before then doesn't come back.
+    priv age: u64 = 0,
+}
+
+/// A mapping that a read has taken, and where it goes afterwards.
+pub linear struct Taken {
+    priv map: std.ReadMap,
+    priv home: Shared<Mutex<Maps>>,
+    priv url: str,
+    priv at: Range,
+    priv age: u64,
+}
+
+priv fn new_maps() -> Shared<Mutex<Maps>> { Shared.new<Mutex<Maps>>(std.sync.Mutex.new<Maps>(Maps { slots: Vec.new_linear<MapSlot>() })) }
+
+priv fn release_maps(move m: Shared<Mutex<Maps>>) {
+    Shared.release_with<Mutex<Maps>>(move m, |move x: Mutex<Maps>| {
+        let Maps { slots, .. } = x.into_inner()
+        close_slots(move slots)
+    })
+}
+
+fn close_slots(move slots: Vec<MapSlot>) {
+    slots.drain_with(|move s: MapSlot| {
+        let MapSlot { maps, .. } = move s
+        maps.drain_with(|move x: std.ReadMap| { unmap(move x) })
+    })
+}
+
+fn unmap(move x: std.ReadMap) { let _: bool = try { x.close()?; true } catch { std.os.Errno { .. } => false } }
+
+/// The first of `ps` that starts at `off` or later.
+priv fn first_from(ps: Vec<MapPlace>, off: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, ps.len())
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if ps[mid].off < off { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The fewest of the ranges in `o` that cover all of `r`, or none if they don't.
+fn MappedObject.covering(o: MappedObject, r: Range) -> Option<Vec<MapPlace>> {
+    let out: Vec<MapPlace> = []
+    if r.len > std.u64.MAX - r.off { return .None }
+    let (from, end): (u64, u64) = (r.off, r.off + r.len)
+    let i: u64 = first_from(o.places, std.u64.saturating_sub(from, o.longest))
+    while from < end {
+        let best: Option<MapPlace> = .None
+        let reach: u64 = from
+        while i < o.places.len() && o.places[i].off <= from {
+            let p: MapPlace = o.places[i]
+            if p.off + p.len > reach {
+                reach = p.off + p.len
+                best = .Some(p)
+            }
+            i += 1
+        }
+        let .Some(p) = best else { return .None }
+        out.push(p)
+        from = reach
+    }
+    .Some(move out)
+}
+
+/// Takes out the half that was used least recently.
+fn Maps.drop_half(mut m: Maps, mut out: Vec<std.ReadMap>) {
+    let used: Vec<u64> = []
+    for url in m.objects.keys() { if m.objects.get_view(url) is .Some(o) { for p in o.places { used.push(m.slots[p.id].used) } } }
+    if used.len() == 0 { return }
+    used.sort()
+    let mid: u64 = used[used.len() / 2]
+    for url in m.objects.keys() {
+        let .Some(o) = m.objects.remove(url) else { continue }
+        let left: Vec<MapPlace> = []
+        for p in o.places {
+            if m.slots[p.id].used > mid {
+                left.push(p)
+                continue
+            }
+            m.held -= m.slots[p.id].maps.len_linear()
+            let old: Vec<std.ReadMap> = std.mem.replace(mut m.slots[p.id].maps, Vec.new_linear<std.ReadMap>())
+            old.drain_with(|move x: std.ReadMap| { out.push_linear(move x) })
+            m.free.push(p.id)
+        }
+        if left.len() > 0 { m.objects.insert(url.clone(), MappedObject { places: move left, longest: o.longest }) }
+    }
+}
+
+/// The places that all of `wanted` needs, or none if a part was never mapped.
+fn Maps.places_of(m: Maps, url: str, wanted: Vec<Range>) -> Option<Vec<MapPlace>> {
+    let out: Vec<MapPlace> = []
+    let .Some(o) = m.objects.get_view(url) else { return .None }
+    for r in wanted {
+        let .Some(some) = o.covering(r) else { return .None }
+        for p in some {
+            if !out.any(|q: MapPlace| -> bool { q.id == p.id }) { out.push(p) }
+        }
+    }
+    .Some(move out)
+}
+
+/// Brings back `x`, a mapping of `r`. `out` gets what has to go for it.
+fn Maps.keep(mut m: Maps, url: str, r: Range, move x: std.ReadMap, mut out: Vec<std.ReadMap>) {
+    if std.num.max(m.held, m.slots.len_linear() - m.free.len()) >= MOST_KEPT_MAPS { m.drop_half(mut out) }
+    let o: MappedObject = m.objects.remove(url) ?? MappedObject {}
+    let at: u64 = first_from(o.places, r.off)
+    let k: u64 = at
+    while k < o.places.len() && o.places[k].off == r.off && o.places[k].len != r.len { k += 1 }
+    m.tick += 1
+    m.held += 1
+    if k < o.places.len() && o.places[k].off == r.off {
+        let id: u64 = o.places[k].id
+        m.slots[id].used = m.tick
+        m.slots[id].maps.push_linear(move x)
+        m.objects.insert(url.clone(), move o)
+        return
+    }
+    let id: u64 = m.free.try_pop() ?? m.slots.len_linear()
+    if id == m.slots.len_linear() { m.slots.push_linear(MapSlot { maps: Vec.new_linear<std.ReadMap>(), used: 0, marked: 0 }) }
+    m.slots[id].used = m.tick
+    m.slots[id].marked = 0
+    m.slots[id].maps.push_linear(move x)
+    let places: Vec<MapPlace> = Vec.with_capacity<MapPlace>(o.places.len() + 1)
+    for i in 0..at { places.push(o.places[i]) }
+    places.push(MapPlace { off: r.off, len: r.len, id: id })
+    for i in at..o.places.len() { places.push(o.places[i]) }
+    m.objects.insert(url.clone(), MappedObject { places: move places, longest: std.num.max(o.longest, r.len) })
+}
+
+/// What `wanted` needs, if this process has mapped all of it since anything was removed. It then knows the files without listing them.
+fn Disk.mapped(d: Disk, url: str, wanted: Vec<Range>) -> Option<FromDisk> needs { std.sys.Fs, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    d.maybe_hear(now, HEAR_EVICTS_NS)
+    let (mark, more): (Vec<Range>, Vec<Range>) = ([], [])
+    let got: Option<FromDisk> = Shared.with_mutex<Maps, Option<FromDisk>>(d.maps, |mut m: Maps| -> Option<FromDisk> {
+        let .Some(places) = m.places_of(url, wanted) else { return .None }
+        let out = FromDisk { ranges: [], bodies: Vec.new_linear<Pin>() }
+        m.tick += 1
+        for p in places {
+            let r = Range { off: p.off, len: p.len }
+            m.slots[p.id].used = m.tick
+            if m.slots[p.id].maps.try_pop() is .Some(x) {
+                m.held -= 1
+                out.ranges.push(r)
+                out.bodies.push_linear(.Kept(Taken { map: move x, home: d.maps.share(), url: url.clone(), at: r, age: m.age }))
+            } else {
+                // Another worker reads it now.
+                more.push(r)
+                continue
+            }
+            if now >= m.slots[p.id].marked + MARK_NS {
+                m.slots[p.id].marked = now
+                mark.push(r)
+            }
+        }
+        .Some(move out)
+    })
+    if mark.len() > 0 {
+        let dir: str = d.place(url)
+        for r in mark { std.sys.Fs.set_times("$dir/${file_name(Stored { off: r.off, len: r.len, again: true })}", .Omit, .Now) ?? () }
+    }
+    let .Some(found) = move got else { return .None }
+    let n: u64 = 0
+    for r in found.ranges { n += r.len }
+    d.shelf.with(|mut s: Known| { s.read += n })
+    for r in more {
+        let s = Stored { off: r.off, len: r.len, again: true }
+        let .Some(m) = d.map(url, s) else {
+            found.free()
+            return .None
+        }
+        found.ranges.push(r)
+        found.bodies.push_linear(d.lend_map(url, s, move m))
+    }
+    .Some(move found)
+}
+
+/// `m`, the mapping of `s`, for a read that will leave it here.
+fn Disk.lend_map(d: Disk, url: str, s: Stored, move m: std.ReadMap) -> Pin {
+    let age: u64 = Shared.with_mutex<Maps, u64>(d.maps, |mut k: Maps| -> u64 { k.age })
+    .Kept(Taken { map: move m, home: d.maps.share(), url: url.clone(), at: Range { off: s.off, len: s.len }, age: age })
+}
+
+/// Brings a mapping back.
+fn Taken.free(move t: Taken) {
+    let Taken { map, home, url, at, age } = move t
+    // Nothing is unmapped while others wait for the lock.
+    let out: Vec<std.ReadMap> = Shared.with_mutex<Maps, Vec<std.ReadMap>>(home, |mut k: Maps| -> Vec<std.ReadMap> {
+        let out: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+        if k.age == age { k.keep(url, at, move map, mut out) } else { out.push_linear(move map) }
+        out
+    })
+    out.drain_with(|move o: std.ReadMap| { unmap(move o) })
+    release_maps(move home)
+}
+
+/// The mapping of `s` if there is one here that no read has.
+fn Disk.take_map(d: Disk, url: str, s: Stored) -> Option<Pin> {
+    let found: Option<Pin> = Shared.with_mutex<Maps, Option<Pin>>(d.maps, |mut m: Maps| -> Option<Pin> {
+        let (id, tick): (u64, u64) = (m.slot_of(url, s)?, m.tick + 1)
+        let .Some(x) = m.slots[id].maps.try_pop() else { return .None }
+        m.held -= 1
+        m.tick = tick
+        m.slots[id].used = tick
+        .Some(.Kept(Taken { map: move x, home: d.maps.share(), url: url.clone(), at: Range { off: s.off, len: s.len }, age: m.age }))
+    })
+    if found is .Some(_) { d.shelf.with(|mut k: Known| { k.read += s.len }) }
+    move found
+}
+
+/// The slot of exactly the range `s`.
+fn Maps.slot_of(m: Maps, url: str, s: Stored) -> Option<u64> {
+    let o: view MappedObject = m.objects.get_view(url)?
+    let k: u64 = first_from(o.places, s.off)
+    while k < o.places.len() && o.places[k].off == s.off {
+        if o.places[k].len == s.len { return .Some(o.places[k].id) }
+        k += 1
+    }
+    .None
+}
+
+/// Takes the mapping for good.
+fn Taken.into_map(move t: Taken) -> std.ReadMap {
+    let Taken { map, home, .. } = move t
+    release_maps(move home)
+    move map
+}
+
+/// Lets go of all mappings, so that the memory of files that were removed is free. Those that reads have now go when they end.
+pub fn Disk.drop_maps(d: Disk) {
+    let old: Vec<MapSlot> = Shared.with_mutex<Maps, Vec<MapSlot>>(d.maps, |mut m: Maps| -> Vec<MapSlot> {
+        m.age += 1
+        m.objects.clear()
+        m.free.clear()
+        m.held = 0
+        std.mem.replace(mut m.slots, Vec.new_linear<MapSlot>())
+    })
+    close_slots(move old)
+}
