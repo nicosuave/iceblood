@@ -57,7 +57,7 @@ static void check(AdbcDriverInitFunc init, int version, const char *uri, const c
     assert(schema.n_children == 1 && strcmp(schema.children[0]->name, "table_type") == 0);
     assert(strcmp(schema.children[0]->format, "u") == 0);
     assert(stream.get_next(&stream, &rows) == 0 && rows.release);
-    assert(rows.length == 1 && rows.n_children == 1);
+    assert(rows.length == 2 && rows.n_children == 1);
     struct ArrowArray child = *rows.children[0];
     rows.children[0]->release = NULL;  // Move the child out. It must survive its parent and stream.
     rows.release(&rows);
@@ -66,8 +66,8 @@ static void check(AdbcDriverInitFunc init, int version, const char *uri, const c
     stream.release(&stream);
     schema.release(&schema);
     assert(!stream.release && !schema.release);
-    assert(child.n_buffers == 3 && ((const int32_t *)child.buffers[1])[1] == 5);
-    assert(memcmp(child.buffers[2], "table", 5) == 0);
+    assert(child.n_buffers == 3 && ((const int32_t *)child.buffers[1])[1] == 5 && ((const int32_t *)child.buffers[1])[2] == 9);
+    assert(memcmp(child.buffers[2], "tableview", 9) == 0);
     child.release(&child);
     assert(!child.release);
     assert(d.ConnectionRelease(&cn, &err) == ADBC_STATUS_OK && !cn.private_data);
