@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import adbc_driver_manager
@@ -479,6 +480,25 @@ def engine_sigkill_fails_cleanly():
         assert query(fresh, "select 123 as x").to_pylist() == [{"x": 123}]
 
 
+def commit_lost_with_engine(base):
+    """An engine that dies after it was sent a commit leaves the outcome unknown, which 08006 wouldn't say."""
+    if not os.path.isdir("/proc"):
+        return "skipped (no /proc)"
+    folder = base / "lost_commit"
+    folder.mkdir()
+    before = set(child_pids_of(os.getpid()))
+    conn = local_connect(autocommit=False, **{"adbc.iceblood.folder": str(folder), "adbc.iceblood.init": "none"})
+    [front] = set(child_pids_of(os.getpid())) - before
+    try:
+        with conn.cursor() as cur:
+            cur.execute("create table t (v bigint)")
+        os.kill(front, signal.SIGSTOP)
+        threading.Timer(0.5, os.kill, (front, signal.SIGKILL)).start()
+        refuse("commit during which the engine is killed", conn.commit, "08007", "outcome unknown", "local engine ended")
+    finally:
+        conn.close()
+
+
 def fifty_opens_descriptors():
     if not os.path.isdir("/proc/self/fd"):
         return "skipped (no /proc/self/fd)"
@@ -518,6 +538,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("host SIGKILL during query cleans up", lambda: cleanup_after_host_sigkill(root))
     check("fork safety", fork_safety)
     check("SIGKILL of engine fails with 08006 and host lives", engine_sigkill_fails_cleanly)
+    check("lost commit keeps 08007", lambda: commit_lost_with_engine(root))
     check("50 opens and closes keep descriptors level", fifty_opens_descriptors)
 
 finish()

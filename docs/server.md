@@ -49,7 +49,7 @@ pip install adbc_driver_manager pyarrow
 import adbc_driver_manager.dbapi as adbc
 import polars as pl
 
-options = {"uri": "http://localhost:8123"}  # omit uri (or pass adbc.iceblood.folder, etc.) for a local engine
+options = {"uri": "http://localhost:8123"}  # or {"adbc.iceblood.folder": "/data/warehouse"} for a local engine
 with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=options, autocommit=True) as conn:
     with conn.cursor() as cur:
         cur.execute("SELECT id, total FROM shop.orders WHERE id > ? ORDER BY id", [1])
