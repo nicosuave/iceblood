@@ -438,6 +438,43 @@ priv fn run_unit<C, S: Sink<C>>(
     run_unit_body(mut w, shared, spec, sets, tallies, mut u, file, early_bytes, early_at, late_bytes, late_at, pass, others, maps, .None, .None)?
 }
 
+/// Flushes any coalesced small deduped batches accumulated in `plan` to `w.sink`, using zero-copy swaps.
+/// When `preserve` is true, the caller already began decoding the next batch into `w.batch` and `w.tables`,
+/// so `w.batch` buffers/flags/selection are swapped back intact and `next_batch()` is deferred to the caller.
+@inline(never)
+priv fn flush_dedup_acc<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, spec: ScanSpec, u: Unit, mut plan: DedupPlan,
+    mut cur: Vec<parquet.ColumnCursor>, slot: Vec<Option<std.NonMaxU64>>, first: Vec<bool>,
+    early: parquet.Source, late: parquet.Source, held: Vec<u64>,
+    mut screen_sel: Vec<u64>, maps: Option<[std.ReadMap]>, preserve: bool,
+) needs { std.sys.Fs } fails { parquet.Error } {
+    let acc_n: u64 = plan.acc_n
+    if acc_n == 0 { return }
+    plan.acc_n = 0
+    let saved: SavedBatch = swap_dedup_acc_in(mut w.batch, mut w.tables, spec, u, mut plan, acc_n, preserve)
+    if u.asks {
+        for c in 0..plan.acc_tested.len() { w.batch.tested[c] = plan.acc_tested[c] }
+        w.batch.first_look = false
+        if maps is .Some(ms) && ms.len() > 0 { w.sink.screen_mapped(shared, w.batch, w.tables, mut screen_sel, ms) } else { w.sink.screen(shared, w.batch, w.tables, mut screen_sel) }
+    }
+    w.stats.rows_out += acc_n
+    if stray(spec, w.batch) is .Some(c) { fail stray_error(spec, c) }
+    for c in held { if slot[c] is .Some(k) { drain_done_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, maps) } }
+    if !preserve { w.sink.lift(shared, mut w.batch) }
+    if maps is .Some(ms) && ms.len() > 0 { w.sink.batch_mapped(shared, w.batch, w.tables, ms) } else { w.sink.batch(shared, w.batch, w.tables) }
+    write_due<C, S>(mut w.sink, shared)
+    if preserve {
+        restore_dedup_acc(mut w.batch, spec, mut plan, mut saved)
+    } else {
+        for c in 0..spec.columns.len() {
+            if spec.columns[c].part is .Some(_) { continue }
+            if slot[c] is .Some(k) { parquet.cursor_take_back(mut cur[k], mut w.tables[c]) }
+            w.tables[c].next_batch()
+        }
+        for c in held { if slot[c] is .Some(k) { pass_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, false, maps) } }
+    }
+}
+
 @overflow(wrap)
 priv fn run_unit_body<C, S: Sink<C>>(
     mut w: Worker<S>,
@@ -664,8 +701,21 @@ priv fn run_unit_body<C, S: Sink<C>>(
     let in_order: bool = spec.emit_ordered && (pass is .Whole | .Deliver)
     if in_order { begin_run(mut w, shared, u.seq_rank) }
     w.batch.left = if in_order { count_bits(u.live) } else { 0 }
+    let dedup_plan: DedupPlan = if w.sink.drops_repeats(shared) {
+        build_dedup_plan(spec, u, tallies, pass, drops, nests, nears, tested, slot)
+    } else { DedupPlan {} }
+    let dedup_repeats: bool = dedup_plan.active
+    let coalesce_dedup: bool = dedup_plan.active && ceded is .None && !spec.costly_screen
+    let repeat_skip: u64 = 0
+    let repeat_backoff: u64 = 0
+    let screen_sel: Vec<u64> = if u.asks { zero_words() } else { [] }
     while base < u.rows {
         let n: u64 = std.num.min(parquet.BATCH, u.rows - base)
+        let try_dedup: bool = dedup_repeats && repeat_skip == 0
+        if dedup_repeats && repeat_skip > 0 { repeat_skip -= 1 }
+        if !try_dedup && dedup_plan.acc_n > 0 {
+            flush_dedup_acc(mut w, shared, spec, u, mut dedup_plan, mut cur, slot, first, early, late, held, mut screen_sel, maps, false)?
+        }
         let w0: u64 = base >> 6
         for c in 0..nc { w.batch.tested[c] = false }
         if spec.order is .Some(o) && spec.columns[o.col].kind == .Str {
@@ -698,6 +748,8 @@ priv fn run_unit_body<C, S: Sink<C>>(
             pace.rows += count_bits(w.batch.sel)
         }
         let idle: bool = !any
+        let screen_was_skipped: bool = false
+        let after_count: u64 = 0
         if bar is .Some(_) && w.trial.rest > 0 { w.trial.rest -= 1 } else { w.trial.off = false }
         if w.trial.off { bar = .None }
         if any && pass != .Deliver {
@@ -719,13 +771,16 @@ priv fn run_unit_body<C, S: Sink<C>>(
                     if left == 0 { break }
                 }
                 filter_column(mut w, spec, c, mut cur, slot[c], if first[c] { early } else { late }, mut lag[c], n, pass, exact[c])?
-                let kept: u64 = count_bits(w.batch.sel)
+                let kept: u64 = if order.len() == 1 && slot[c] is .Some(k) && parquet.cursor_late_picked(cur[k]) > 0 {
+                    parquet.cursor_late_picked(cur[k])
+                } else { count_bits(w.batch.sel) }
                 // A search that is left out is tried again once `fade` has made what was seen of it little.
                 if spec.columns[c].holds is .None || !w.rates.passes_all(c) { w.rates.note(c, left, kept) }
                 left = kept
             }
             any = left > 0
-            if any { for c in order { settle(mut w.batch, c, spec.columns[c].kind == .Str, mut cur, slot[c]) } }
+            screen_was_skipped = any && u.asks && pass == .Whole && w.sink.screen_skipped(shared, w.batch)
+            if any && (!try_dedup || (u.asks && !screen_was_skipped)) { for c in order { settle(mut w.batch, c, spec.columns[c].kind == .Str, mut cur, slot[c]) } }
         }
         if any && pass != .Deliver && spec.order is .Some(o) && (pass == .Whole || bar is .Some(_) || o.want > 0) {
             let came: u64 = count_bits(w.batch.sel)
@@ -744,11 +799,12 @@ priv fn run_unit_body<C, S: Sink<C>>(
         if any && pass == .Deliver {
             for c in 0..spec.columns.len() {
                 if !any || !u.columns[c].after { continue }
+                after_count += 1
                 filter_column(mut w, spec, c, mut cur, slot[c], if first[c] { early } else { late }, mut lag[c], n, pass, exact[c])?
                 key_read[c] = base
                 any = parquet.sel_any(w.batch.sel)
             }
-            if any { for c in 0..spec.columns.len() { if u.columns[c].after { settle(mut w.batch, c, spec.columns[c].kind == .Str, mut cur, slot[c]) } } }
+            if any && !try_dedup { for c in 0..spec.columns.len() { if u.columns[c].after { settle(mut w.batch, c, spec.columns[c].kind == .Str, mut cur, slot[c]) } } }
         }
         // For whoever plans the next units: which pages of the other columns a pass over the filters would have left.
         if pass == .Whole { note_live(mut u, w.batch.sel, w0) }
@@ -775,7 +831,18 @@ priv fn run_unit_body<C, S: Sink<C>>(
             any = parquet.sel_any(w.batch.sel)
         }
         // Another look finds the rows that the sink would drop gone.
-        if any && u.asks && (pass == .Whole || pass == .Filter) { for look in [1u64, 2] {
+        if any && u.asks && (pass == .Whole || pass == .Filter) {
+            if screen_was_skipped && !spec.costly_screen && !look_pays(w, spec) {
+                if !(coalesce_dedup && try_dedup) {
+                    w.batch.n = n
+                    w.batch.first_look = false
+                    if maps is .Some(ms) && ms.len() > 0 { w.sink.screen_mapped(shared, w.batch, w.tables, mut screen_sel, ms) } else { w.sink.screen(shared, w.batch, w.tables, mut screen_sel) }
+                }
+            } else {
+            if dedup_plan.acc_n > 0 {
+                flush_dedup_acc(mut w, shared, spec, u, mut dedup_plan, mut cur, slot, first, early, late, held, mut screen_sel, maps, true)?
+            }
+            for look in [1u64, 2] {
             if look == 1 && !look_pays(w, spec) || !any { continue }
             let came: u64 = count_bits(w.batch.sel)
             for c in 0..nc {
@@ -789,7 +856,8 @@ priv fn run_unit_body<C, S: Sink<C>>(
                 read_filled(mut w, spec, c, skims[c], u.columns[c].absent, mut cur, slot[c], early, mut lag[c], n, false, exact[c])?
             }
             w.batch.n = n
-            let left: Vec<u64> = w.batch.sel.clone()
+            let left: Vec<u64> = std.mem.replace<Vec<u64>>(mut screen_sel, [])
+            copy_words(w.batch.sel, 0, mut left.slice_mut(0, parquet.BATCH_WORDS))
             w.batch.first_look = look == 1
             if maps is .Some(ms) && ms.len() > 0 { w.sink.screen_mapped(shared, w.batch, w.tables, mut left, ms) } else { w.sink.screen(shared, w.batch, w.tables, mut left) }
             w.batch.first_look = false
@@ -800,7 +868,7 @@ priv fn run_unit_body<C, S: Sink<C>>(
                 w.screened += came
                 w.kept += count_bits(left)
             }
-            w.batch.sel = move left
+            screen_sel = std.mem.replace<Vec<u64>>(mut w.batch.sel, move left)
             any = parquet.sel_any(w.batch.sel)
             // Nothing else reads this batch's texts.
             if !any || pass == .Filter && look == 2 {
@@ -811,7 +879,7 @@ priv fn run_unit_body<C, S: Sink<C>>(
                     }
                 }
             }
-        } }
+        } } }
         // A row counts once, however often it is looked at.
         if any && (pass == .Whole || pass == .Filter) { if spec.line() is .Some(o) && o.want > 0 { note_line(mut w, o, u.first + (base - n).to_i64()) } }
         if w.resting > 0 { w.resting -= 1 } else if any && spec.order is .Some(o) && o.want > 0 && (pass == .Whole || pass == .Filter) {
@@ -819,8 +887,64 @@ priv fn run_unit_body<C, S: Sink<C>>(
                 if note_words(mut w, o) { bar_changed = true }
             } else { note_places(mut w, o) }
         }
-        if pass == .Filter || pass == .Again || (pass == .Whole && u.asks) { note_live(mut u, w.batch.sel, w0) }
+        if pass == .Filter || pass == .Again || (pass == .Whole && u.asks && !screen_was_skipped) { note_live(mut u, w.batch.sel, w0) }
         if any && pass is .Whole | .Deliver {
+            let delivered: u64 = n
+            let deduped: bool = false
+            let coalesced: bool = false
+            let can_coalesce: bool = coalesce_dedup && (!u.asks || (screen_was_skipped && !look_pays(w, spec)))
+            if try_dedup {
+                let single_filter_exact: bool = if pass == .Deliver { after_count == 1 } else { (!u.asks || screen_was_skipped) && order.len() == 1 }
+                if prepare_dedup_codes(w.batch, w.tables, spec, mut dedup_plan, skims, exact, first, key_read, base, mut cur, early, late, mut lag, n, single_filter_exact)? is .Some((came, kept)) {
+                    delivered = kept
+                    deduped = true
+                    if came > 0 && kept * 4 <= came * 3 {
+                        repeat_backoff = 0
+                    } else if came >= 256 {
+                        repeat_backoff = if repeat_backoff == 0 { 2 } else { std.num.min(repeat_backoff * 2, 32) }
+                        repeat_skip = repeat_backoff
+                    }
+                    if can_coalesce && (dedup_plan.acc_n > 0 || kept < parquet.BATCH / 2) {
+                        if dedup_plan.acc_n > 0 && dedup_plan.acc_n + kept > parquet.BATCH {
+                            flush_dedup_acc(mut w, shared, spec, u, mut dedup_plan, mut cur, slot, first, early, late, held, mut screen_sel, maps, false)?
+                        }
+                        if dedup_plan.acc_n == 0 && u.asks {
+                            if dedup_plan.acc_tested.len() != nc { dedup_plan.acc_tested = Vec.filled<bool>(nc, false) }
+                            for c in 0..nc { dedup_plan.acc_tested[c] = w.batch.tested[c] }
+                        }
+                        gather_dedup_codes_acc(mut w.tables, spec, mut dedup_plan, first, mut cur, early, late, kept)?
+                        coalesced = true
+                    } else {
+                        if dedup_plan.acc_n > 0 {
+                            flush_dedup_acc(mut w, shared, spec, u, mut dedup_plan, mut cur, slot, first, early, late, held, mut screen_sel, maps, false)?
+                        }
+                        if u.asks && coalesce_dedup && screen_was_skipped && !look_pays(w, spec) {
+                            w.batch.n = kept
+                            w.batch.first_look = false
+                            parquet.sel_all(kept, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+                            if maps is .Some(ms) && ms.len() > 0 { w.sink.screen_mapped(shared, w.batch, w.tables, mut screen_sel, ms) } else { w.sink.screen(shared, w.batch, w.tables, mut screen_sel) }
+                        }
+                        gather_dedup_codes_batch(mut w.batch, mut w.tables, spec, u, dedup_plan, first, mut cur, early, late, kept)?
+                    }
+                } else {
+                    if dedup_plan.acc_n > 0 {
+                        flush_dedup_acc(mut w, shared, spec, u, mut dedup_plan, mut cur, slot, first, early, late, held, mut screen_sel, maps, true)?
+                    }
+                    if u.asks && coalesce_dedup && screen_was_skipped && !look_pays(w, spec) {
+                        w.batch.n = n
+                        w.batch.first_look = false
+                        if maps is .Some(ms) && ms.len() > 0 { w.sink.screen_mapped(shared, w.batch, w.tables, mut screen_sel, ms) } else { w.sink.screen(shared, w.batch, w.tables, mut screen_sel) }
+                    }
+                    if pass == .Deliver {
+                        for c in 0..nc { if u.columns[c].after { settle(mut w.batch, c, spec.columns[c].kind == .Str, mut cur, slot[c]) } }
+                    } else {
+                        for c in order { settle(mut w.batch, c, spec.columns[c].kind == .Str, mut cur, slot[c]) }
+                    }
+                }
+            } else if dedup_plan.acc_n > 0 {
+                flush_dedup_acc(mut w, shared, spec, u, mut dedup_plan, mut cur, slot, first, early, late, held, mut screen_sel, maps, true)?
+            }
+            if !deduped {
             for c in 0..nc {
                 if spec.columns[c].part is .Some(_) || is_joined(nests, c) || is_near(nears, c) { continue }
                 // A key column that is also delivered has been read by now.
@@ -865,9 +989,21 @@ priv fn run_unit_body<C, S: Sink<C>>(
                 if spec.columns[nears[j].col].flat is .Some(d) { read_flat(mut nears[j], d, late, n, mut w.batch)? }
                 nears[j].owed -= n
             }
-            w.batch.n = n
+            if try_dedup {
+                let (came, kept, packed) = dedup_batch_values(mut w.batch, spec, mut dedup_plan, n)
+                if packed { delivered = kept }
+                if came > 0 && kept * 4 <= came * 3 {
+                    repeat_backoff = 0
+                } else if came >= 256 {
+                    repeat_backoff = if repeat_backoff == 0 { 2 } else { std.num.min(repeat_backoff * 2, 32) }
+                    repeat_skip = repeat_backoff
+                }
+            }
+            }
+            if !coalesced {
+            w.batch.n = delivered
             w.batch.screened = u.asks
-            w.stats.rows_out += count_bits(w.batch.sel)
+            w.stats.rows_out += if deduped { delivered } else { count_bits(w.batch.sel) }
             if stray(spec, w.batch) is .Some(c) { fail stray_error(spec, c) }
             for c in held { if slot[c] is .Some(k) { drain_done_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, maps) } }
             w.sink.lift(shared, mut w.batch)
@@ -892,13 +1028,16 @@ priv fn run_unit_body<C, S: Sink<C>>(
             }
             for c in held { if slot[c] is .Some(k) { pass_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, false, maps) } }
             if spec.brief && w.sink.full(shared) { break }
-        } else if pass is .Whole | .Deliver {
-            for c in 0..nc {
-                if spec.columns[c].part is .Some(_) { continue }
-                if slot[c] is .Some(k) { parquet.cursor_take_back(mut cur[k], mut w.tables[c]) }
-                w.tables[c].next_batch()
             }
-            for c in held { if slot[c] is .Some(k) { pass_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, false, maps) } }
+        } else if pass is .Whole | .Deliver {
+            if dedup_plan.acc_n == 0 {
+                for c in 0..nc {
+                    if spec.columns[c].part is .Some(_) { continue }
+                    if slot[c] is .Some(k) { parquet.cursor_take_back(mut cur[k], mut w.tables[c]) }
+                    w.tables[c].next_batch()
+                }
+                for c in held { if slot[c] is .Some(k) { pass_pages(mut w, shared, c, mut cur[k], if first[c] { early.kept } else { late.kept }, false, maps) } }
+            }
         }
         if bar_changed {
             if spec.order is .Some(o) && bar_lock is .Some(lock) && bar_gen is .Some(gen) { push_text_bar(mut w, lock, gen, o) }
@@ -918,6 +1057,9 @@ priv fn run_unit_body<C, S: Sink<C>>(
                 break
             }
         }
+    }
+    if dedup_plan.acc_n > 0 {
+        flush_dedup_acc(mut w, shared, spec, u, mut dedup_plan, mut cur, slot, first, early, late, held, mut screen_sel, maps, false)?
     }
     let cleared_dict: bool = false
     for c in 0..nc {
@@ -1250,7 +1392,12 @@ priv fn is_key(sets: KeySets, keyed: Vec<(u64, u64)>, c: u64) -> bool {
 }
 
 /// Fills `out` with `from[at..]`, then zeros.
+@inline
 priv fn copy_words(from: [u64], at: u64, mut out: [u64]) {
+    if at + out.len() <= from.len() {
+        let _ = std.slice.copy_from<u64>(mut out, from[at..at + out.len()])
+        return
+    }
     for i in 0..out.len() { out[i] = if at + i < from.len() { from[at + i] } else { 0 } }
 }
 
@@ -1790,10 +1937,14 @@ priv fn tally_id(mut names: parquet.StrTable, mut ids: Vec<u32>, t: Tally, k: u3
 /// Fills `n` rows of column `c` with `v`, but for the first `blank`, which are null.
 @overflow(wrap)
 priv fn fill_known<S>(mut w: Worker<S>, kind: ColKind, c: u64, v: Const, n: u64, blank: u64) {
+    fill_known_batch(mut w.batch, mut w.tables, kind, c, v, n, blank)
+}
+
+priv fn fill_known_batch(mut batch: Batch, mut tables: Vec<parquet.StrTable>, kind: ColKind, c: u64, v: Const, n: u64, blank: u64) {
     if kind == .Str {
-        let id: u32 = if v is .Text(t) { w.tables[c].intern(t) } else { parquet.NULL_ID }
-        std.slice.fill(mut w.batch.ids[c].slice_mut(0, n), id)
-        if blank > 0 { std.slice.fill(mut w.batch.ids[c].slice_mut(0, blank), parquet.NULL_ID) }
+        let id: u32 = if v is .Text(t) { tables[c].intern(t) } else { parquet.NULL_ID }
+        std.slice.fill(mut batch.ids[c].slice_mut(0, n), id)
+        if blank > 0 { std.slice.fill(mut batch.ids[c].slice_mut(0, blank), parquet.NULL_ID) }
         return
     }
     let x: Option<i64> = match v {
@@ -1802,11 +1953,11 @@ priv fn fill_known<S>(mut w: Worker<S>, kind: ColKind, c: u64, v: Const, n: u64,
         .Text(t) if t.len() == 16 => .Some(std.bytes.load_u64_be(t, 8).to_i64()),
         _ => .None,
     }
-    std.slice.fill(mut w.batch.ints[c].slice_mut(0, n), x ?? 0)
-    std.slice.fill(mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS), if x is .Some(_) { std.u64.MAX } else { 0 })
-    w.batch.has_nulls[c] = x is .None || blank > 0
-    if blank > 0 { clear_rows(mut w.batch.valid[c], 0, blank) }
-    w.batch.high[c].clear()
+    std.slice.fill(mut batch.ints[c].slice_mut(0, n), x ?? 0)
+    std.slice.fill(mut batch.valid[c].slice_mut(0, parquet.BATCH_WORDS), if x is .Some(_) { std.u64.MAX } else { 0 })
+    batch.has_nulls[c] = x is .None || blank > 0
+    if blank > 0 { clear_rows(mut batch.valid[c], 0, blank) }
+    batch.high[c].clear()
     let high: Option<i64> = if v is .Long(h, _) { .Some(h) } else if v is .Text(t) && t.len() == 16 { .Some(std.bytes.load_u64_be(t, 0).to_i64()) } else { .None }
-    if high is .Some(h) { for _ in 0..n { w.batch.high[c].push(h) } }
+    if high is .Some(h) { for _ in 0..n { batch.high[c].push(h) } }
 }

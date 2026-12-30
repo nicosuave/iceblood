@@ -103,6 +103,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `joins.py BIN SEED N`: chains of joins of every kind, SEMI, ANTI and NATURAL ones too, with ON and USING.
 - `sides_fused.py BIN SEED N`: UNIONs of filters and projections over the same tables, with and without `--without fuse`, and how many scans some have.
 - `outer.py BIN SEED N`: trees of outer joins below filters, joins, `IN` and `EXISTS` that reject the nulls of either side, both or neither.
+- `repeated_rows.py BIN SEED N [ROWS]`: distinct and other aggregates over rows that repeat in runs, in dictionary and plain pages, with NULLs and files that lack columns, filters, joins and row counts beside, against DuckDB. Run it on a build of tiny.sh too, with ROWS 5000 to 20000.
 - `best_groups.py BIN SEED N [OPTIONS]`: random `GROUP BY .. ORDER BY aggregate LIMIT n`, against DuckDB. Run it on a build of tiny.sh, and with `--memory 1`.
 - `complete_groups.py BIN SEED N [OPTIONS]`: random `GROUP BY .. HAVING` over files whose row groups have keys that touch, overlap, or lie around each other, as workers drop groups before the merge there, against DuckDB.
 - `unions.py BIN SEED N`: a WITH query, often a UNION ALL with a constant for each side, joined to itself by numbers and texts.

@@ -1,0 +1,320 @@
+/// Dictionary-code adjacent-duplicate collapsing for scans whose sink ignores repeated identical rows.
+///
+/// Comparing 32-bit dictionary codes before gathering values avoids looking up repeated dictionary
+/// entries and packs surviving rows densely into `0..kept`.
+namespace parquet
+
+/// Whether `c` has unpacked all `n` codes of the current non-null dictionary batch waiting for settle.
+pub fn cursor_is_late_dict(c: ColumnCursor, n: u64, text: bool) -> bool {
+    c.late == n && n > 0 && c.mode == .Dict && c.all_valid && c.dict_high.len() == 0 && (!text || c.remap_ready)
+}
+
+/// How many densely picked late codes `c` holds in `c.codes[0..late_picked]` for rows `c.picked[0..late_picked]`, or 0 if full-batch.
+pub fn cursor_late_picked(c: ColumnCursor) -> u64 { c.late_picked }
+
+/// Copies `c.picked[0..c.late_picked]` into `out` and returns `c.late_picked`.
+pub fn cursor_copy_late_picked(c: ColumnCursor, mut out: [u32]) -> u64 requires c.late_picked <= out.len() {
+    let m: u64 = c.late_picked
+    if m > 0 { let _ = std.slice.copy_from<u32>(mut out[0..m], c.picked[0..m]) }
+    m
+}
+
+/// Compacts a `late_picked` cursor's dense `c.codes[0..late_picked]` to keep only rows still set in `sel`.
+@overflow(wrap)
+pub fn cursor_compact_late_picked(mut c: ColumnCursor, sel: [u64]) requires sel.len() >= BATCH_WORDS {
+    let lp: u64 = c.late_picked
+    if lp == 0 { return }
+    let codes: [u32] = c.codes.slice_mut(0, BATCH)
+    let picked: [u32] = c.picked
+    let k: u64 = 0
+    for q in 0..lp {
+        let row: u64 = picked[q].to_u64()
+        if (sel[row >> 6] >> (row & 63)) & 1 != 0 {
+            codes[k] = codes[q]
+            k += 1
+        }
+    }
+}
+
+/// Ensures the current page of `c` is materialized and returns whether its next `n` rows lie in
+/// non-null, single-word dictionary page(s) eligible for code-level deduplication.
+pub fn cursor_can_dedup_codes(mut c: ColumnCursor, file: Source, n: u64, text: bool) -> bool fails { Error } {
+    if n == 0 || (text && c.once) || c.wants is .Some(_) { return false }
+    if c.page_left == 0 { cursor_next_page(mut c, file)? }
+    cursor_materialize(mut c, file)?
+    if c.mode != .Dict || !c.all_valid || c.dict_high.len() > 0 || c.dict_len == 0 { return false }
+    if c.page_left >= n { return true }
+    if c.optional || c.rows_left < n { return false }
+    if c.all_dict_checked == 0 {
+        let unfetched: bool = c.pages.any(|p: PageRef| -> bool { !p.fetched })
+        let ok: bool = !unfetched && (cursor_only_dictionary(c, file) ?? false)
+        c.all_dict_checked = if ok { 2 } else { 1 }
+    }
+    c.all_dict_checked == 2
+}
+
+/// Extracts the indices of live rows in `sel` among `0..n` into `out`, returning how many were set.
+@overflow(wrap)
+pub fn sel_places(sel: [u64], n: u64, mut out: [u32]) -> u64 requires n <= BATCH && n <= out.len() && sel.len() >= BATCH_WORDS {
+    let m: u64 = 0
+    let words: u64 = n / 64
+    for w in 0..words {
+        let left: u64 = sel[w]
+        let base: u64 = w * 64
+        while left != 0 {
+            out[m] = (base + std.u64.trailing_zeros(left)).to_u32()
+            left &= left - 1
+            m += 1
+        }
+    }
+    let rem: u64 = n & 63
+    if rem > 0 {
+        let left: u64 = sel[words] & ((1u64 << rem) - 1)
+        let base: u64 = words * 64
+        while left != 0 {
+            out[m] = (base + std.u64.trailing_zeros(left)).to_u32()
+            left &= left - 1
+            m += 1
+        }
+    }
+    m
+}
+
+/// Compacts already-unpacked late codes at strictly ascending `places` into `c.codes[0..places.len()]` in place.
+@overflow(wrap)
+pub fn cursor_compact_late_codes(mut c: ColumnCursor, places: [u32]) requires places.len() <= BATCH {
+    let codes: [u32] = c.codes.slice_mut(0, BATCH)
+    for j in 0..places.len() { codes[j] = codes[places[j].to_u64()] }
+}
+
+/// Reads the codes of the live rows among the next `n` rows of `c` densely into `c.codes[0..m]`
+/// (where `m == n` if `all_live`, else `places.len()`), and advances `c` by `n` rows.
+/// Dictionary bounds for `all_live` / dense fallback are checked on the surviving `keep` codes during gather
+/// (since every dropped code equals a kept code).
+@overflow(wrap)
+pub fn cursor_read_codes_for(mut c: ColumnCursor, file: Source, n: u64, all_live: bool, places: [u32]) fails { Error } requires n <= BATCH && places.len() <= n {
+    if c.page_left >= n {
+        let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+        if all_live {
+            rle_fill(src, mut c.rle, n, mut c.codes.slice_mut(0, n))?
+        } else if places.len() * PICK_FRACTION <= n {
+            let hi: u32 = rle_pick_max(src, mut c.rle, n, places, mut c.codes.slice_mut(0, places.len()))?
+            if places.len() > 0 && hi.to_u64() >= c.dict_len { fail .InvalidDictionary }
+        } else {
+            rle_fill(src, mut c.rle, n, mut c.codes.slice_mut(0, n))?
+            let codes: [u32] = c.codes.slice_mut(0, BATCH)
+            for j in 0..places.len() { codes[j] = codes[places[j].to_u64()] }
+        }
+        cursor_advance(mut c, n)
+        return
+    }
+    let at: u64 = 0
+    let p_idx: u64 = 0
+    let plen: u64 = places.len()
+    if !all_live { room_to_pick(mut c) }
+    while at < n {
+        let rows: u64 = cursor_segment(mut c, file, n - at)?
+        if c.mode != .Dict || !c.all_valid { fail .InvalidDictionary }
+        let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+        if all_live {
+            rle_fill(src, mut c.rle, rows, mut c.codes.slice_mut(at, at + rows))?
+        } else {
+            let seg_end: u64 = at + rows
+            let p0: u64 = p_idx
+            while p_idx < plen && places[p_idx].to_u64() < seg_end { p_idx += 1 }
+            let cnt: u64 = p_idx - p0
+            if cnt == 0 {
+                rle_skip(src, mut c.rle, rows)?
+            } else {
+                let rel: [u32] = c.places.slice_mut(0, cnt)
+                let at32: u32 = at.to_u32()
+                for j in 0..cnt { rel[j] = places[p0 + j] - at32 }
+                let hi: u32 = rle_pick_max(src, mut c.rle, rows, rel, mut c.codes.slice_mut(p0, p_idx))?
+                if hi.to_u64() >= c.dict_len { fail .InvalidDictionary }
+            }
+        }
+        cursor_advance(mut c, rows)
+        at += rows
+    }
+}
+
+@inline(always)
+priv fn one_if_u32(x: u32) -> u64 { if x == 0 { 0 } else { 1 } }
+
+/// Lists indices in `0..m` whose code differs from the previous row, for one column.
+/// Skips uniform 8-row runs in one SIMD check and emits mixed blocks branchlessly.
+@overflow(wrap)
+pub fn dedup_codes_1(c0: ColumnCursor, m: u64, mut keep: [u32]) -> u64 requires m <= keep.len() && m <= BATCH {
+    if m == 0 { return 0 }
+    let a0: [u32] = c0.codes[0..m]
+    keep[0] = 0
+    let k: u64 = 1
+    let at: u64 = 1
+    while at + 8 <= m {
+        let cur0 = std.simd.u32x8.load_slice(a0, at)
+        let prv0 = std.simd.u32x8.load_slice(a0, at - 1)
+        if (cur0 != prv0).any() {
+            let p: u32 = a0[at - 1]
+            let v0: u32 = a0[at];     keep[k] = at.to_u32();       k += one_if_u32(v0 ^ p)
+            let v1: u32 = a0[at + 1]; keep[k] = (at + 1).to_u32(); k += one_if_u32(v1 ^ v0)
+            let v2: u32 = a0[at + 2]; keep[k] = (at + 2).to_u32(); k += one_if_u32(v2 ^ v1)
+            let v3: u32 = a0[at + 3]; keep[k] = (at + 3).to_u32(); k += one_if_u32(v3 ^ v2)
+            let v4: u32 = a0[at + 4]; keep[k] = (at + 4).to_u32(); k += one_if_u32(v4 ^ v3)
+            let v5: u32 = a0[at + 5]; keep[k] = (at + 5).to_u32(); k += one_if_u32(v5 ^ v4)
+            let v6: u32 = a0[at + 6]; keep[k] = (at + 6).to_u32(); k += one_if_u32(v6 ^ v5)
+            let v7: u32 = a0[at + 7]; keep[k] = (at + 7).to_u32(); k += one_if_u32(v7 ^ v6)
+        }
+        at += 8
+    }
+    while at < m {
+        keep[k] = at.to_u32()
+        k += one_if_u32(a0[at] ^ a0[at - 1])
+        at += 1
+    }
+    k
+}
+
+/// Lists indices in `0..m` where either of two code columns differs from the previous row.
+/// Skips uniform 8-row runs in one SIMD check and emits mixed blocks branchlessly.
+@overflow(wrap)
+pub fn dedup_codes_2(c0: ColumnCursor, c1: ColumnCursor, m: u64, mut keep: [u32]) -> u64 requires m <= keep.len() && m <= BATCH {
+    if m == 0 { return 0 }
+    let a0: [u32] = c0.codes[0..m]
+    let a1: [u32] = c1.codes[0..m]
+    keep[0] = 0
+    let k: u64 = 1
+    let at: u64 = 1
+    while at + 8 <= m {
+        let cur0 = std.simd.u32x8.load_slice(a0, at)
+        let prv0 = std.simd.u32x8.load_slice(a0, at - 1)
+        let cur1 = std.simd.u32x8.load_slice(a1, at)
+        let prv1 = std.simd.u32x8.load_slice(a1, at - 1)
+        if ((cur0 != prv0) | (cur1 != prv1)).any() {
+            let pu: u32 = a0[at - 1]; let pv: u32 = a1[at - 1]
+            let u0: u32 = a0[at];     let v0: u32 = a1[at];     keep[k] = at.to_u32();       k += one_if_u32((u0 ^ pu) | (v0 ^ pv))
+            let u1: u32 = a0[at + 1]; let v1: u32 = a1[at + 1]; keep[k] = (at + 1).to_u32(); k += one_if_u32((u1 ^ u0) | (v1 ^ v0))
+            let u2: u32 = a0[at + 2]; let v2: u32 = a1[at + 2]; keep[k] = (at + 2).to_u32(); k += one_if_u32((u2 ^ u1) | (v2 ^ v1))
+            let u3: u32 = a0[at + 3]; let v3: u32 = a1[at + 3]; keep[k] = (at + 3).to_u32(); k += one_if_u32((u3 ^ u2) | (v3 ^ v2))
+            let u4: u32 = a0[at + 4]; let v4: u32 = a1[at + 4]; keep[k] = (at + 4).to_u32(); k += one_if_u32((u4 ^ u3) | (v4 ^ v3))
+            let u5: u32 = a0[at + 5]; let v5: u32 = a1[at + 5]; keep[k] = (at + 5).to_u32(); k += one_if_u32((u5 ^ u4) | (v5 ^ v4))
+            let u6: u32 = a0[at + 6]; let v6: u32 = a1[at + 6]; keep[k] = (at + 6).to_u32(); k += one_if_u32((u6 ^ u5) | (v6 ^ v5))
+            let u7: u32 = a0[at + 7]; let v7: u32 = a1[at + 7]; keep[k] = (at + 7).to_u32(); k += one_if_u32((u7 ^ u6) | (v7 ^ v6))
+        }
+        at += 8
+    }
+    while at < m {
+        keep[k] = at.to_u32()
+        k += one_if_u32((a0[at] ^ a0[at - 1]) | (a1[at] ^ a1[at - 1]))
+        at += 1
+    }
+    k
+}
+
+/// Lists indices in `0..m` where any of three code columns differs from the previous row.
+@overflow(wrap)
+pub fn dedup_codes_3(c0: ColumnCursor, c1: ColumnCursor, c2: ColumnCursor, m: u64, mut keep: [u32]) -> u64 requires m <= keep.len() && m <= BATCH {
+    if m == 0 { return 0 }
+    let a0: [u32] = c0.codes[0..m]
+    let a1: [u32] = c1.codes[0..m]
+    let a2: [u32] = c2.codes[0..m]
+    keep[0] = 0
+    let k: u64 = 1
+    let at: u64 = 1
+    while at + 8 <= m {
+        let diff = (std.simd.u32x8.load_slice(a0, at) != std.simd.u32x8.load_slice(a0, at - 1))
+            | (std.simd.u32x8.load_slice(a1, at) != std.simd.u32x8.load_slice(a1, at - 1))
+            | (std.simd.u32x8.load_slice(a2, at) != std.simd.u32x8.load_slice(a2, at - 1))
+        if diff.any() {
+            let pu: u32 = a0[at - 1]; let pv: u32 = a1[at - 1]; let pw: u32 = a2[at - 1]
+            for j in 0..8u64 {
+                let u: u32 = a0[at + j]; let v: u32 = a1[at + j]; let w: u32 = a2[at + j]
+                keep[k] = (at + j).to_u32()
+                k += one_if_u32((u ^ pu) | (v ^ pv) | (w ^ pw))
+                pu = u; pv = v; pw = w
+            }
+        }
+        at += 8
+    }
+    while at < m {
+        keep[k] = at.to_u32()
+        k += one_if_u32((a0[at] ^ a0[at - 1]) | (a1[at] ^ a1[at - 1]) | (a2[at] ^ a2[at - 1]))
+        at += 1
+    }
+    k
+}
+
+/// Lists indices in `0..m` where any cursor in `slots` differs from the previous row.
+@overflow(wrap)
+pub fn dedup_codes_many(cur: [ColumnCursor], slots: [std.NonMaxU64], m: u64, mut keep: [u32]) -> u64 requires m <= keep.len() && m <= BATCH {
+    if m == 0 { return 0 }
+    keep[0] = 0
+    let k: u64 = 1
+    for i in 1..m {
+        let diff: u32 = 0
+        for s in slots { diff |= cur[s].codes[i] ^ cur[s].codes[i - 1] }
+        if diff != 0 {
+            keep[k] = i.to_u32()
+            k += 1
+        }
+    }
+    k
+}
+
+/// Gathers `keep` codes from `c.codes` through `c`'s integer/float dictionary densely into `out[0..keep.len()]`,
+/// checking every gathered code against `c.dict_len`.
+@overflow(wrap)
+pub fn cursor_gather_kept_i64(mut c: ColumnCursor, keep: [u32], mut out: [i64]) fails { Error } requires keep.len() <= out.len() {
+    c.late = 0
+    c.late_picked = 0
+    c.over = false
+    let codes: [u32] = c.codes
+    let dlen: u64 = c.dict_len
+    if dict_in_words(c) {
+        let dict: [i64] = c.sc.dict_i64
+        for j in 0..keep.len() {
+            let code: u64 = codes[keep[j].to_u64()].to_u64()
+            if code >= dlen { fail .InvalidDictionary }
+            out[j] = dict[code]
+        }
+    } else {
+        let dict: [i32] = c.sc.dict_i32
+        for j in 0..keep.len() {
+            let code: u64 = codes[keep[j].to_u64()].to_u64()
+            if code >= dlen { fail .InvalidDictionary }
+            out[j] = dict[code].to_i64()
+        }
+    }
+}
+
+/// Gathers `keep` codes from `c.codes` through `c`'s string dictionary densely into `out[0..keep.len()]`,
+/// checking every gathered code against `c.dict_len`.
+@overflow(wrap)
+pub fn cursor_gather_kept_ids(mut c: ColumnCursor, file: Source, keep: [u32], mut names: StrTable, mut out: [u32]) fails { Error } requires keep.len() <= out.len() {
+    c.late = 0
+    c.late_picked = 0
+    let klen: u64 = keep.len()
+    let dlen: u64 = c.dict_len
+    if !c.remap_ready {
+        if klen * 8 < dlen {
+            let codes: [u32] = c.codes.slice_mut(0, BATCH)
+            for j in 0..klen {
+                let code: u32 = codes[keep[j].to_u64()]
+                if code.to_u64() >= dlen { fail .InvalidDictionary }
+                codes[j] = code
+            }
+            number_picked(mut c, file, klen, .None, mut names, [], .None, false, .None)
+            let remap: [u32] = c.remap
+            let src: [u32] = c.codes
+            for j in 0..klen { out[j] = remap[src[j].to_u64()] }
+            return
+        }
+        number_dictionary(mut c, file, .None, mut names, [], .None, false, .None)
+    }
+    let remap: [u32] = c.remap
+    let codes: [u32] = c.codes
+    for j in 0..klen {
+        let code: u64 = codes[keep[j].to_u64()].to_u64()
+        if code >= dlen { fail .InvalidDictionary }
+        out[j] = remap[code]
+    }
+}

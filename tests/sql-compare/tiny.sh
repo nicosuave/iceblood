@@ -6,17 +6,17 @@ trap 'git worktree remove --force "$tree"' EXIT
 git worktree add -q --detach "$tree" HEAD
 for f in $(git diff --name-only --diff-filter=d HEAD; git ls-files -o --exclude-standard pkg); do mkdir -p "$tree/$(dirname $f)"; cp $f "$tree/$f"; done
 cd "$tree"
-sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const MIN_LOCAL_TEXTS: u64 = \).*/\18/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/; s/^\(priv const NARROW_PARTS: u64 = \).*/\10/; s/^\(priv const NARROW_BYTES: u64 = \).*/\10/' pkg/exec/worker.blood
+sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const MIN_BARE_CHECK: u64 = \).*/\116/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const MIN_LOCAL_TEXTS: u64 = \).*/\18/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/; s/^\(priv const NARROW_PARTS: u64 = \).*/\10/; s/^\(priv const NARROW_BYTES: u64 = \).*/\10/' pkg/exec/worker.blood
 sed -i 's/^\(priv const LEAST_COUNTED_ROWS: u64 = \).*/\1100/' pkg/engine/sets_counted.blood
 sed -i 's/^\(priv const LEFT_APART: u64 = \).*/\1200/' pkg/exec/pieces.blood
 sed -i 's/^\(priv const RECENT_KEYS: u64 = \).*/\132/; s/^\(priv const DENSE_TRIED: u64 = \).*/\164/' pkg/exec/groups.blood
-sed -i 's/^\(priv const SPLIT_GROUPS: u64 = \).*/\164/; s/^\(priv const PIECE_GROUPS: u64 = \).*/\164/; s/^\(priv const COPIED: u64 = \).*/\1128/' pkg/exec/merge.blood
+sed -i 's/^\(priv const SPLIT_GROUPS: u64 = \).*/\164/; s/^\(priv const PIECE_GROUPS: u64 = \).*/\164/; s/^\(priv const WIDE_PIECES_FROM: u64 = \).*/\1256/; s/^\(priv const COPIED: u64 = \).*/\1128/' pkg/exec/merge.blood
 sed -i 's/^\(priv const SPLIT_PAIRS: u64 = \).*/\164/' pkg/exec/merge.blood
 sed -i 's/^\(priv const WINNER_ROWS: u64 = \).*/\164/' pkg/exec/winners.blood
 sed -i 's/^\(priv const LEAST_STRETCH: u64 = \).*/\14/' pkg/exec/merge.blood
 sed -i 's/^\(priv const PARTITION_PAIRS: u64 = \).*/\164/; s/^\(priv const FEW_GROUPS: u64 = \).*/\12/' pkg/exec/pair_split.blood
 sed -i 's/^\(priv const HEAVY_PAIRS: u64 = \).*/\1200/; s/^\(priv const SHARED_PAIRS: u64 = \).*/\1300/; s/^\(priv const SCANNED_TEXTS: u64 = \).*/\164/; s|shared.cx.disk.memory / shared.cx.workers / 16|0|' pkg/exec/worker.blood
-sed -i 's/^\(priv const UNIQUE_FROM: u64 = \).*/\164/; s/^\(priv const NEAR_TRIED: u64 = \).*/\1256/' pkg/exec/state.blood
+sed -i 's/^\(priv const UNIQUE_FROM: u64 = \).*/\164/; s/^\(priv const PROBE_SAMPLE: u64 = \).*/\12/; s/^\(priv const NEAR_TRIED: u64 = \).*/\1256/' pkg/exec/state.blood
 sed -i 's/^\(priv const WIDE_BUILD: u64 = \).*/\1100/; s/^\(priv const HASHED: u64 = \).*/\1256/' pkg/exec/build.blood
 sed -i 's/^\(priv const NEAR_SLOTS: u64 = \).*/\13/; s/^\(priv const LEAST_BUILT: u64 = \).*/\116/' pkg/exec/hash_build.blood
 sed -i 's/^\(priv const RANK_WORDS: u64 = \).*/\12/; s/^\(priv const NEAR_DIRECT: u64 = \).*/\164/' pkg/exec/ranks.blood
