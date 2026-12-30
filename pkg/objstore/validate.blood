@@ -47,27 +47,176 @@ pub fn Pool.validate(p: Pool, ds: Vec<Assumption>) -> (bool, Vec<(str, Reply)>) 
     (same, move told)
 }
 
+/// How cached remote file/metadata assumptions are validated: see `validate_external_file_cache`.
+@derive(Copy, Eq, Show)
+pub enum CacheValidation {
+    /// Default (unset / after RESET): UUID-named metadata files skip requests within 5 minutes; others ask.
+    Default
+    /// Explicitly set to `VALIDATE_ALL` or `VALIDATE_REMOTE`: ask for every assumption, including UUID metadata files.
+    All
+    /// Explicitly set to `NO_VALIDATION`: skip requests for remote `Named` and `File` assumptions (no age limit).
+    None
+}
+
+/// How long a UUID-named metadata file confirmation stays valid by default: 5 minutes.
+pub const UUID_METADATA_TTL_NS: u64 = 300_000_000_000
+
+priv fn is_ascii_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+/// Whether `url` is a remote Iceberg metadata file whose name is strictly `<digits>-<uuid>.metadata.json`
+/// (with optional `.gz` immediately before or after `.metadata.json`), where `<uuid>` is 8-4-4-4-12 hex
+/// digits with version nibble 4 or 7 and nothing else in the name.
+pub fn is_uuid_metadata_url(url: str) -> bool {
+    let clean: str = plain_url(split_pin(url).0)
+    if is_local(clean) { return false }
+    let slash: u64 = clean.rfind("/") catch { std.NotFound => return false }
+    let name: view str = clean[slash + 1..clean.len()]
+    let suffix: u64 = if name.ends_with(".gz.metadata.json") || name.ends_with(".metadata.json.gz") {
+        17
+    } else if name.ends_with(".metadata.json") {
+        14
+    } else {
+        return false
+    }
+    let stem: view str = name[0..name.len() - suffix]
+    let d: u64 = 0
+    while d < stem.len() && stem.byte(d) >= '0' && stem.byte(d) <= '9' { d += 1 }
+    if d == 0 || d >= stem.len() || stem.byte(d) != '-' { return false }
+    let uuid: view str = stem[d + 1..stem.len()]
+    if uuid.len() != 36 { return false }
+    for i in 0..36 {
+        let ch: u8 = uuid.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if ch != '-' { return false }
+        } else if !is_ascii_hex(ch) {
+            return false
+        }
+    }
+    uuid.byte(14) == '4' || uuid.byte(14) == '7'
+}
+
 /// What a query being planned rests on, handed to the task that validates it. That starts with the first of it, so that a short query
 /// doesn't plan first and then wait for the catalog.
 priv struct Doubts {
     priv next: Vec<Assumption> = [],
+    /// Assumptions left out without a request so a stale read failure can forget them and retry once.
+    priv skipped: Vec<Assumption> = [],
     /// Whether there were any, and whether there will be no more.
     priv any: bool = false,
     priv last: bool = false,
     /// When the query reached the server, by [[std.perf.now_ns]]: see [[Pool.unvouched]].
     priv since: u64 = std.u64.MAX,
+    /// Session cache validation setting for this statement.
+    priv mode: CacheValidation = .Default,
 }
 
 /// Forgets what an earlier query rested on. What another engine validated since `since` needs no request.
-pub fn Pool.begin_speculation(p: Pool, since: u64 = std.u64.MAX) { p.doubts.with(|mut d: Doubts| { d = Doubts { since: since } }) }
+pub fn Pool.begin_speculation(p: Pool, since: u64 = std.u64.MAX, mode: CacheValidation = .Default) {
+    p.doubts.with(|mut d: Doubts| { d = Doubts { since: since, mode: mode } })
+}
 
-/// Has [[Pool.settle_doubts]] validate `ds` too.
-pub fn Pool.doubt(p: Pool, ds: Vec<Assumption>) {
+/// Whether `a` needs no remote request under `mode` at monotonic time `now`.
+priv fn Pool.may_skip_doubt(p: Pool, a: Assumption, mode: CacheValidation, now: u64) -> bool {
+    if mode == .All { return false }
+    match a {
+        .Named { url, doc } => {
+            if is_local(url) { return false }
+            let check_ttl: bool = match mode {
+                .None => false,
+                .Default => {
+                    if !is_uuid_metadata_url(url) { return false }
+                    true
+                }
+                .All => return false,
+            }
+            let key: str = p.cache.key(url)
+            let .Some(s) = p.seen.with(|mut m: Map<str, KeptSeen>| -> Option<KeptSeen> { m.lookup(key) }) else { return false }
+            if s.confirmed_ns == 0 || s.grant_fp.len() == 0 || s.seen.url != url || s.seen.doc != doc { return false }
+            if check_ttl && (now < s.confirmed_ns || now - s.confirmed_ns > UUID_METADATA_TTL_NS) { return false }
+            grant_fingerprint(p, url) == .Some(s.grant_fp)
+        }
+        .File { url, size, tag } => {
+            if mode != .None || is_local(url) { return false }
+            let key: str = p.cache.key(url)
+            let .Some(e) = p.files.with(|mut m: Map<str, KeptEnd>| -> Option<KeptEnd> { m.lookup(key) }) else { return false }
+            if e.confirmed_ns == 0 || e.grant_fp.len() == 0 || e.size != size || e.tag != tag { return false }
+            grant_fingerprint(p, url) == .Some(e.grant_fp)
+        }
+        _ => false,
+    }
+}
+
+/// Records that `ds` were confirmed by a request sent at monotonic time `sent_ns`.
+priv fn confirm(p: Pool, ds: Vec<Assumption>, sent_ns: u64) {
+    if sent_ns == 0 { return }
+    for a in ds {
+        match a {
+            .Named { url, doc } => {
+                if is_local(url) { continue }
+                let .Some(fp) = grant_fingerprint(p, url) else { continue }
+                let key: str = p.cache.key(url)
+                p.seen.with(|mut m: Map<str, KeptSeen>| {
+                    if m.lookup(key) is .Some(old) && old.seen.url == url && old.seen.doc == doc {
+                        let updated: KeptSeen = old.clone()
+                        updated.confirmed_ns = sent_ns
+                        updated.grant_fp = fp.clone()
+                        m.insert(key.clone(), move updated)
+                    } else if doc.len() <= 1_048_576 {
+                        if m.len() >= MAX_SEEN { m.clear() }
+                        m.insert(key.clone(), KeptSeen { seen: Seen { url: url.clone(), hinted: false, doc: doc.clone() }, confirmed_ns: sent_ns, grant_fp: fp.clone() })
+                    }
+                })
+            }
+            .File { url, size, tag } => {
+                if is_local(url) || tag.len() == 0 { continue }
+                let .Some(fp) = grant_fingerprint(p, url) else { continue }
+                let key: str = p.cache.key(url)
+                p.files.with(|mut m: Map<str, KeptEnd>| {
+                    if m.len() >= MAX_SEEN && m.lookup(key) is .None { m.clear() }
+                    m.insert(key.clone(), KeptEnd { size: size, tag: tag.clone(), confirmed_ns: sent_ns, grant_fp: fp.clone() })
+                })
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Has [[Pool.settle_doubts]] validate those of `ds` that need a request.
+pub fn Pool.doubt(p: Pool, ds: Vec<Assumption>) needs { std.sys.Clock } {
+    if ds.len() == 0 { return }
+    let mode: CacheValidation = p.doubts.with(|mut d: Doubts| -> CacheValidation { d.mode })
+    let keep: Vec<Assumption> = []
+    let skip: Vec<Assumption> = []
+    if mode == .All {
+        keep = ds.clone()
+    } else {
+        let now: u64 = std.sys.Clock.now()
+        for a in ds {
+            if p.may_skip_doubt(a, mode, now) { skip.push(a.clone()) } else { keep.push(a.clone()) }
+        }
+    }
     p.doubts.with(|mut d: Doubts| {
-        d.next.append_cloned(ds)
-        d.any = d.any || ds.len() > 0
+        if keep.len() > 0 {
+            d.next.append_cloned(keep)
+            d.any = true
+        }
+        if skip.len() > 0 { d.skipped.append_cloned(skip) }
     })
-    p.doubted.release(1)
+    if keep.len() > 0 { p.doubted.release(1) }
+}
+
+/// Whether the current statement left out any assumptions without a request.
+pub fn Pool.has_skipped_doubts(p: Pool) -> bool { p.doubts.with(|mut d: Doubts| -> bool { d.skipped.len() > 0 }) }
+
+/// Forgets every cached entry whose validation was left out by the current statement.
+pub fn Pool.forget_skipped_doubts(p: Pool) {
+    let skipped: Vec<Assumption> = p.doubts.with(|mut d: Doubts| -> Vec<Assumption> { std.mem.take(mut d.skipped) })
+    for a in skipped {
+        match a {
+            .Named { url, .. } | .File { url, .. } => p.forget_url(url),
+            _ => {}
+        }
+    }
 }
 
 /// Lets [[Pool.settle_doubts]] end once it has seen to every [[Pool.doubt]]. Returns whether there were any.
@@ -86,12 +235,23 @@ pub fn Pool.settle_doubts(p: Pool) -> (bool, Vec<(str, Reply)>) needs { objstore
         // After an early failure some permits are left. Whoever gets those finds nothing, and waits on.
         p.doubted.acquire(1)
         let (asked, last, since): (Vec<Assumption>, bool, u64) = p.doubts.with(|mut d: Doubts| -> (Vec<Assumption>, bool, u64) { (std.mem.take(mut d.next), d.last, d.since) })
-        let next: Vec<Assumption> = p.unvouched(asked, since)
+        let (next, vouched_items) = unvouched_timed(p, asked, since)
+        if vouched_items.len() > 0 {
+            let now_perf: u64 = std.perf.now_ns()
+            let now_clock: u64 = std.sys.Clock.now()
+            for (a, vouched_perf) in move vouched_items {
+                let age: u64 = std.u64.saturating_sub(now_perf, vouched_perf)
+                let at_clock: u64 = std.u64.saturating_sub(now_clock, age)
+                if at_clock > 0 { confirm(p, [move a], at_clock) }
+            }
+        }
         if next.len() > 0 {
-            let sent: u64 = std.perf.now_ns()
+            let perf_sent: u64 = std.perf.now_ns()
+            let clock_sent: u64 = std.sys.Clock.now()
             let (same, told) = p.validate(next)
             if !same { return (false, move told) }
-            p.vouch(next, sent)
+            p.vouch(next, perf_sent)
+            confirm(p, next, clock_sent)
         }
         if last { return (true, []) }
     }
