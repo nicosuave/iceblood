@@ -199,6 +199,7 @@ sql-compare/dimensions.py 1 150
 sql-compare/planning.py 1
 sql-compare/turned.py 1 100
 sql-compare/best_groups.py 1 100
+sql-compare/heavy_keys.py 1 12 2200000
 sql-compare/complete_groups.py 1 100
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150

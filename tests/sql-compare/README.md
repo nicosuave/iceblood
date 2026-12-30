@@ -105,6 +105,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `outer.py BIN SEED N`: trees of outer joins below filters, joins, `IN` and `EXISTS` that reject the nulls of either side, both or neither.
 - `repeated_rows.py BIN SEED N [ROWS]`: distinct and other aggregates over rows that repeat in runs, in dictionary and plain pages, with NULLs and files that lack columns, filters, joins and row counts beside, against DuckDB. Run it on a build of tiny.sh too, with ROWS 5000 to 20000.
 - `best_groups.py BIN SEED N [OPTIONS]`: random `GROUP BY .. ORDER BY aggregate LIMIT n`, against DuckDB. Run it on a build of tiny.sh, and with `--memory 1`.
+- `heavy_keys.py BIN SEED N [ROWS]`: random multi-key `GROUP BY .. ORDER BY count(*) DESC LIMIT n` across skew shapes, ties, NULLs, all types, HAVING, OFFSET, secondary ORDER BY terms, UNION ALL, workers, memory limits, and cache on/off, against DuckDB. Run it on a release build and a build of tiny.sh.
 - `complete_groups.py BIN SEED N [OPTIONS]`: random `GROUP BY .. HAVING` over files whose row groups have keys that touch, overlap, or lie around each other, as workers drop groups before the merge there, against DuckDB.
 - `unions.py BIN SEED N`: a WITH query, often a UNION ALL with a constant for each side, joined to itself by numbers and texts.
 - `ordered_unions.py BIN SEED N`: `ORDER BY .. LIMIT` over `UNION ALL`, of tables split by the key or overlapping, against DuckDB and `--without bar`.

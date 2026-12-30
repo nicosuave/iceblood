@@ -1,0 +1,1106 @@
+/// `GROUP BY a, b [, ...] ORDER BY count(*) DESC LIMIT n` through the most frequent values of one key `a`.
+///
+/// A multi-key group cannot have more rows than its value of any single key `a` has. So:
+/// 1. Decide in stages: static shape and metadata estimates first, then a small spread sample across files/row groups
+///    to verify skew, pick the best key `a` by cost and skew (not position), and estimate how strongly heavy values
+///    of `a` split across the remaining keys.
+/// 2. Count rows by `a` alone (using `BestGroups` top-`L` so memory stays bounded and low-frequency keys drop early).
+/// 3. Pick `K` from the frequency curve and split ratio, and group only rows matching those `K` values of `a` by all
+///    keys (reading the other keys' columns only for matching rows, and keeping `NULL` like any other value).
+/// 4. Let `c` be the `n`-th largest surviving group count (0 if fewer than `n` groups survive `HAVING`), and `m` the
+///    largest count of any omitted value of `a`. If `c > m` (or `m == 0`), the result is final.
+/// 5. Otherwise repeat step 3 once with all values of `a` whose count is at least `c` (from step 2's table when
+///    `c > m_all`, else via `HAVING count(*) >= c`). If that set covers too large a share of rows, fall back to the
+///    ordinary plan.
+namespace engine
+
+/// Maximum `limit + offset` for heavy-keys execution.
+priv const MAX_HEAVY_WANT: u64 = 10_000
+/// Minimum estimated input rows before sampling is worthwhile.
+priv const MIN_HEAVY_ROWS: f64 = 2_000_000.0
+/// Target rows read across files/row groups for the skew sample.
+priv const HEAVY_SAMPLE_ROWS: u64 = 4_096
+/// Minimum surviving sample rows required to trust sample skew.
+priv const MIN_HEAVY_SAMPLE: u64 = 256
+/// Minimum frequency of the heaviest key in the sample.
+priv const MIN_HEAVY_SAMPLE_MAX: u64 = 4
+/// Maximum number of top-`a` keys requested in Pass 1 (`BestGroups` leader cap is 4,096).
+priv const HEAVY_PASS1_CAP: u64 = 4_096
+/// Minimum ratio of saved column/grouping cost to Pass 1 cost.
+priv const MIN_SAVED_RATIO: f64 = 1.25
+/// Maximum share of rows that a single value of `a` may hold in the sample (rejects dominant constants like `''` or 50% hot values).
+priv const MAX_SINGLE_KEY_SHARE: f64 = 0.35
+/// Minimum skew factor (`a_max / average_count`) in the sample.
+priv const MIN_SKEW_RATIO: f64 = 3.0
+/// Maximum share of total rows selected for Round 1.
+priv const MAX_ROUND1_SHARE: f64 = 0.025
+/// Maximum share of total rows allowed for Round 2 before falling back to the ordinary plan.
+priv const MAX_ROUND2_SHARE: f64 = 0.20
+
+/// Wrappers (`Project` / `Filter`) sitting between `Sort` and `Aggregate`.
+priv enum AboveAgg {
+    Project(Vec<(u64, exec.Ex)>)
+    Filter(Vec<exec.Ex>)
+}
+
+/// Extracted `Sort -> ... -> Aggregate` shape eligible for heavy-keys execution.
+priv struct HeavyShape {
+    priv input: Plan,
+    priv agg: AggInfo,
+    priv count_id: u64,
+    priv above: Vec<AboveAgg>,
+    priv has_having: bool,
+    priv out_ids: Vec<u64>,
+}
+
+/// Candidate key `a` that survived Stage 1 cost/metadata checks.
+@derive(Copy)
+priv struct HeavyCand {
+    priv index: u64,
+    priv pass1_cost: f64,
+    priv saved_cost: f64,
+}
+
+/// Sampled key statistics and chosen key `a` from Stage 2.
+@derive(Copy)
+priv struct SamplePick {
+    priv index: u64,
+    priv rho: f64,
+    priv sample_ratio: f64,
+    priv est_row_share: f64,
+}
+
+/// Describes a heavy-keys candidate in `EXPLAIN` (before run-time feedback).
+priv fn heavy_keys_explain(p: Plan, columns: Vec<ColumnInfo>) -> Option<str> {
+    match p {
+        .Sort { input, keys, limit: .Some(n), offset } if keys.len() > 0 && keys[0].descending => {
+            let want: u64 = std.u64.saturating_add(n, offset)
+            if want == 0 || want > MAX_HEAVY_WANT { return .None }
+            let shape: HeavyShape = extract_heavy_shape(input, keys[0].id)?
+            if !can_heavy_input(shape.input) || draws_in(input) { return .None }
+            let non_const: Vec<str> = []
+            for (_, e) in shape.agg.keys {
+                if e.is_const() { continue }
+                let label: str = if e.op == .Col && e.v.to_u64() < columns.len() && columns[e.v.to_u64()].name.len() > 0 {
+                    columns[e.v.to_u64()].name.clone()
+                } else { e.describe() }
+                non_const.push(move label)
+            }
+            if non_const.len() < 2 { return .None }
+            .Some("heavy keys: candidate on ${std.text.join(non_const, ", ")} (limit $want, decided at run time)")
+        }
+        _ => {
+            for child in p.inputs() {
+                if heavy_keys_explain(child, columns) is .Some(line) { return .Some(line) }
+            }
+            .None
+        }
+    }
+}
+
+/// Tries to evaluate `p` (under `Sort` by `keys` with `limit + offset == want`) through the most frequent values of
+/// one grouping key `a`. Returns `.Stored { .. }` on success or `p` unchanged when given up.
+priv fn heavy_keys(mut r: Runner, p: Plan, keys: Vec<exec.SortKey>, want: u64, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if want == 0 || want > MAX_HEAVY_WANT || keys.len() == 0 || !keys[0].descending { return p.clone() }
+    let .Some(shape) = extract_heavy_shape(p, keys[0].id) else { return p.clone() }
+    if !can_heavy_input(shape.input) || draws_in(p) { return p.clone() }
+    let .Some(agg_idx) = find_order_count(shape.agg, shape.count_id) else { return p.clone() }
+    let count_arg: Option<exec.Ex> = if shape.agg.aggs[agg_idx].arg.len() == 1 { .Some(shape.agg.aggs[agg_idx].arg[0].clone()) } else { .None }
+
+    // Snapshot column stats for Stage 1 checks without polluting the runner's estimates.
+    let saved_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (est_rows, raw_rows) = estimate(mut r, shape.input)
+    let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    r.known = move saved_known
+
+    // `count(col)` is only equal to `count(*)` when `col` is proven free of NULLs.
+    if count_arg is .Some(arg) {
+        if !known_non_null(arg, known) { return p.clone() }
+    }
+    if est_rows < MIN_HEAVY_ROWS {
+        note_heavy_giveup(mut r, "too few rows (${est_rows.to_u64()})")
+        return p.clone()
+    }
+    if !all_local_or_cached(r, shape.input, pool) {
+        note_heavy_giveup(mut r, "remote object storage")
+        return p.clone()
+    }
+    let cands: Vec<HeavyCand> = stage1_candidates(r, shape, want, known)
+    if cands.len() == 0 {
+        note_heavy_giveup(mut r, "no cost-effective candidate key")
+        return p.clone()
+    }
+    // Verify no expression evaluated on omitted rows can fail (overflow, divide-by-zero, bad cast).
+    if !above_safe(shape, known) {
+        note_heavy_giveup(mut r, "expression may fail on omitted groups")
+        return p.clone()
+    }
+    // Stage 2: small multi-file / multi-row-group sample to measure skew, split ratio, and pick key `a`.
+    let .Some(pick) = stage2_sample(mut r, shape, cands, want, est_rows, raw_rows, pool)? else {
+        return p.clone()
+    }
+    let key_expr: exec.Ex = shape.agg.keys[pick.index].1.clone()
+    if !prove_other_keys_safe(mut r, shape, pick.index, known, pool)? {
+        note_heavy_giveup(mut r, "other key or aggregate may fail on omitted rows")
+        return p.clone()
+    }
+    let key_label: str = heavy_key_label(r, key_expr)
+
+    // Stage 3: Pass 1 counts by chosen key `a` alone (bounded by `pass1_cap`).
+    let pass1_cap: u64 = choose_pass1_cap(want, pick)
+    let (t1, key_col, cnt_col, m_all, total_rows) = run_pass1(mut r, shape.input, key_expr, pass1_cap, est_rows, pool)?
+    let n1: u64 = r.ctx.rows(t1)
+    if n1 == 0 {
+        discard_if_alone(mut r.ctx, t1)
+        note_heavy_giveup(mut r, "empty input on $key_label")
+        return p.clone()
+    }
+    let rows_base: f64 = std.num.max(total_rows, est_rows)
+    // Choose K from Pass 1's sorted frequency curve and the sample's split ratio.
+    let (k1, k1_rows, m1) = choose_round1_k(r.ctx, t1, cnt_col, want, pick, m_all, rows_base)
+    if k1 == 0 || k1_rows.to_f64() > rows_base * MAX_ROUND2_SHARE {
+        discard_if_alone(mut r.ctx, t1)
+        note_heavy_giveup(mut r, "heavy values of $key_label hold too many rows (${k1_rows} of ${rows_base.to_u64()})")
+        return p.clone()
+    }
+
+    // Step 2 (Round 1): filter input to top-`k1` values of `a` and group by all keys.
+    let (s1, has_null1) = slice_first_keys(mut r.ctx, t1, key_col, k1)
+    let (out1, c1, kept1) = run_step2(mut r, shape, keys, want, key_expr, s1, [key_col, cnt_col], key_col, has_null1, pool)?
+    discard_if_alone(mut r.ctx, s1)
+
+    if kept1 >= want && (m1 == 0 || c1 > m1) {
+        discard_if_alone(mut r.ctx, t1)
+        note_heavy_used(mut r, "$key_label, kept $k1 keys (1 round, ${k1_rows} rows, c=$c1 > m=$m1)")
+        return .Stored { table: out1, ids: shape.out_ids.clone() }
+    }
+    // Round 1 was not final: free Round 1's result before Step 4.
+    discard_if_alone(mut r.ctx, out1)
+    if c1 <= 0 {
+        discard_if_alone(mut r.ctx, t1)
+        note_heavy_giveup(mut r, "fewer than $want groups survived after $k1 keys of $key_label")
+        return p.clone()
+    }
+
+    // Step 4 (Round 2): include ALL values of `a` with count >= c1.
+    let (s2, s2_ids, s2_key_col, k2, k2_rows, has_null2): (Option<u64>, Vec<u64>, u64, u64, u64, bool) = if m_all == 0 || c1 > m_all {
+        // Every key with count >= c1 is already present in `t1`.
+        let (cnt_k, sum_r) = count_at_least(r.ctx, t1, cnt_col, c1)
+        if cnt_k == 0 || sum_r.to_f64() > rows_base * MAX_ROUND2_SHARE {
+            discard_if_alone(mut r.ctx, t1)
+            note_heavy_giveup(mut r, "round 2 needs $cnt_k keys (${sum_r} rows) of $key_label")
+            return p.clone()
+        }
+        let (tbl, hn) = slice_first_keys(mut r.ctx, t1, key_col, cnt_k)
+        discard_if_alone(mut r.ctx, t1)
+        (.Some(tbl), [key_col, cnt_col], key_col, cnt_k, sum_r, hn)
+    } else {
+        // Keys with count >= c1 may extend past `t1`: fetch exact set via `HAVING count(*) >= c1`.
+        discard_if_alone(mut r.ctx, t1)
+        if c1 <= 1 {
+            note_heavy_giveup(mut r, "cutoff c=$c1 too low on $key_label")
+            return p.clone()
+        }
+        let (t2, k2_col, c2_col) = run_pass1_floor(mut r, shape.input, key_expr, c1, pool)?
+        let cnt_k: u64 = r.ctx.rows(t2)
+        let sum_r: u64 = sum_counts(r.ctx, t2, c2_col)
+        if cnt_k == 0 || sum_r.to_f64() > rows_base * MAX_ROUND2_SHARE {
+            discard_if_alone(mut r.ctx, t2)
+            note_heavy_giveup(mut r, "round 2 needs $cnt_k keys (${sum_r} rows) of $key_label")
+            return p.clone()
+        }
+        let hn: bool = !r.ctx.is_full(t2, k2_col)
+        (.Some(t2), [k2_col, c2_col], k2_col, cnt_k, sum_r, hn)
+    }
+    let .Some(keys2) = s2 else { return p.clone() }
+    let (out2, c2, _) = run_step2(mut r, shape, keys, want, key_expr, keys2, s2_ids, s2_key_col, has_null2, pool)?
+    discard_if_alone(mut r.ctx, keys2)
+    note_heavy_used(mut r, "$key_label, kept $k2 keys (2 rounds, ${k2_rows} rows, c=$c2)")
+    .Stored { table: out2, ids: shape.out_ids.clone() }
+}
+
+/// Records that heavy-keys ran (shown in both `EXPLAIN ANALYZE` and `--stats`).
+priv fn note_heavy_used(mut r: Runner, detail: str) {
+    let line: str = "heavy keys: $detail"
+    r.trace.push(line.clone())
+    r.notes.push(move line)
+}
+
+/// Records why heavy-keys was given up (shown in `EXPLAIN ANALYZE`).
+priv fn note_heavy_giveup(mut r: Runner, reason: str) {
+    r.notes.push("heavy keys: given up ($reason)")
+}
+
+/// Unwraps `Project` and `Filter` (`HAVING`) above an `Aggregate`, tracking `order_id` down to the aggregate output.
+priv fn extract_heavy_shape(p: Plan, order_id: u64) -> Option<HeavyShape> {
+    let out_ids: Vec<u64> = p.outputs()
+    let above: Vec<AboveAgg> = []
+    let has_having: bool = false
+    let cur: Plan = p.clone()
+    let cur_id: u64 = order_id
+    while true {
+        match cur {
+            .Project { input, items } => {
+                let next_id: Option<u64> = .None
+                for (id, e) in items {
+                    if id == cur_id {
+                        if e.op != .Col { return .None }
+                        next_id = .Some(e.v.to_u64())
+                    }
+                }
+                cur_id = next_id?
+                above.push(.Project(items.clone()))
+                cur = input.clone()
+            }
+            .Filter { input, all } => {
+                has_having = true
+                above.push(.Filter(all.clone()))
+                cur = input.clone()
+            }
+            .Aggregate { input, agg } => {
+                if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.keys.len() < 2 || agg.aggs.len() == 0 { return .None }
+                return .Some(HeavyShape {
+                    input: input.clone(), agg: agg.clone(), count_id: cur_id, above: move above, has_having: has_having, out_ids: move out_ids,
+                })
+            }
+            _ => { return .None }
+        }
+    }
+    .None
+}
+
+/// Finds the aggregate index for `count_id` when it is an unfiltered, non-distinct `COUNT(*)` or `COUNT(col)`.
+priv fn find_order_count(agg: AggInfo, count_id: u64) -> Option<u64> {
+    for i in 0..agg.aggs.len() {
+        let a: view exec.Agg = agg.aggs[i]
+        if a.id != count_id { continue }
+        if a.kind == .Count && !a.distinct && a.filter.len() == 0 && a.arg.len() <= 1 { return .Some(i) }
+        return .None
+    }
+    .None
+}
+
+/// Whether `e` is proven non-null by column statistics (a plain column with `nulls == .Some(0.0)` or a non-null constant).
+priv fn known_non_null(e: exec.Ex, known: Map<u64, tabular.ColumnStats>) -> bool {
+    if e.op == .Const { return true }
+    if e.op == .Col {
+        if known.lookup(e.v.to_u64()) is .Some(c) { return c.nulls == .Some(0.0) }
+    }
+    false
+}
+
+/// Whether `p` is an eligible input: a scan with filters/projects, or a `UNION ALL` of such inputs.
+priv fn can_heavy_input(p: Plan) -> bool {
+    match p {
+        .Scan { .. } => true,
+        .Filter { input, .. } | .Project { input, .. } => can_heavy_input(input),
+        .Set { kind: .UnionAll, left, right, .. } => can_heavy_input(left) && can_heavy_input(right),
+        _ => false,
+    }
+}
+
+/// Whether every scan under `p` reads local files (or data already in memory/cache).
+priv fn all_local_or_cached(r: Runner, p: Plan, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match p {
+        .Scan { table, .. } => {
+            let t: view TableInfo = r.tables[table]
+            if t.table.location.len() > 0 && !objstore.is_local(t.table.location) && !pool.cache.has(t.table.location) { return false }
+            let files: Vec<tabular.Entry> = if r.stats[table].files.len() > 0 { r.stats[table].files.clone() } else { t.files.clone() }
+            for e in files {
+                if e.content == .Data && !objstore.is_local(e.url) && !pool.cache.has(e.url) { return false }
+            }
+            true
+        }
+        .Filter { input, .. } | .Project { input, .. } => all_local_or_cached(r, input, pool),
+        .Set { left, right, .. } => all_local_or_cached(r, left, pool) && all_local_or_cached(r, right, pool),
+        _ => false,
+    }
+}
+
+/// Stage 1: filters candidate keys by type, cardinality, non-redundancy, and cost vs. avoided columns.
+priv fn stage1_candidates(r: Runner, shape: HeavyShape, want: u64, known: Map<u64, tabular.ColumnStats>) -> Vec<HeavyCand> {
+    let non_const: Vec<u64> = [i for i in 0..shape.agg.keys.len() if !shape.agg.keys[i].1.is_const()]
+    if non_const.len() < 2 { return [] }
+    // If every non-constant key depends only on the same single column (e.g. `x, x-1, x-2`), nothing is saved.
+    let all_cols: Vec<u64> = []
+    for i in non_const {
+        for c in shape.agg.keys[i].1.column_list() { if !all_cols.contains(c) { all_cols.push(c) } }
+    }
+    if all_cols.len() <= 1 { return [] }
+
+    let filter_cols: Vec<u64> = []
+    collect_filter_cols(shape.input, mut filter_cols)
+    let filter_cost: f64 = columns_cost(filter_cols, r.columns)
+
+    let out: Vec<HeavyCand> = []
+    for i in non_const {
+        let e: view exec.Ex = shape.agg.keys[i].1
+        let t: exec.Type = e.typ
+        if t == .Null || t == .Bool || t is .Nested(_) { continue }
+        if !splits_same(t) && t != .Interval { continue }
+        // Skip keys known from metadata to have very few distinct values.
+        if e.op == .Col {
+            if known.lookup(e.v.to_u64()) is .Some(c) {
+                if !c.assumed && c.distinct <= std.num.max(want.to_f64() * 2.0, 32.0) { continue }
+            }
+        }
+        let a_cols: Vec<u64> = e.column_list()
+        let key_cost: f64 = expr_read_cost(e, filter_cols, r.columns)
+        let pass1_cost: f64 = filter_cost + key_cost
+        let read_in_pass1: Vec<u64> = filter_cols.clone()
+        for c in a_cols { if !read_in_pass1.contains(c) { read_in_pass1.push(c) } }
+        let saved_cost: f64 = avoided_cost(shape.agg, i, read_in_pass1, r.columns)
+        if saved_cost >= pass1_cost * MIN_SAVED_RATIO {
+            out.push(HeavyCand { index: i, pass1_cost: pass1_cost, saved_cost: saved_cost })
+        }
+    }
+    out
+}
+
+/// Collects column IDs referenced by filters inside `p`.
+priv fn collect_filter_cols(p: Plan, mut out: Vec<u64>) {
+    match p {
+        .Scan { filter, .. } => {
+            for e in filter { for c in e.column_list() { if !out.contains(c) { out.push(c) } } }
+        }
+        .Filter { input, all } => {
+            for e in all { for c in e.column_list() { if !out.contains(c) { out.push(c) } } }
+            collect_filter_cols(input, mut out)
+        }
+        .Project { input, items } => {
+            let below: Vec<u64> = []
+            for id in out {
+                for (pid, e) in items {
+                    if pid == id { for c in e.column_list() { if !below.contains(c) { below.push(c) } } }
+                }
+            }
+            for c in below { if !out.contains(c) { out.push(c) } }
+            collect_filter_cols(input, mut out)
+        }
+        .Set { left, right, .. } => {
+            collect_filter_cols(left, mut out)
+            collect_filter_cols(right, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn col_type_cost(t: exec.Type) -> f64 {
+    if t.is_bytes() { 4.5 } else if exec.is_wide_type(t) || t == .Double { 1.5 } else { 1.0 }
+}
+
+priv fn columns_cost(cols: Vec<u64>, columns: Vec<ColumnInfo>) -> f64 {
+    let cost: f64 = 0.0
+    for c in cols { if c < columns.len() { cost += col_type_cost(columns[c].typ) } }
+    cost
+}
+
+priv fn expr_read_cost(e: exec.Ex, already: Vec<u64>, columns: Vec<ColumnInfo>) -> f64 {
+    let cost: f64 = if e.op == .Col { 0.0 } else { 0.5 }
+    for c in e.column_list() {
+        if !already.contains(c) && c < columns.len() { cost += col_type_cost(columns[c].typ) }
+    }
+    std.num.max(cost, 0.5)
+}
+
+/// Estimates the per-row work avoided in Pass 1 by grouping only by key `chosen_idx`.
+priv fn avoided_cost(agg: AggInfo, chosen_idx: u64, read_in_pass1: Vec<u64>, columns: Vec<ColumnInfo>) -> f64 {
+    let seen: Vec<u64> = read_in_pass1.clone()
+    let cost: f64 = 0.0
+    for j in 0..agg.keys.len() {
+        if j == chosen_idx || agg.keys[j].1.is_const() { continue }
+        let e: view exec.Ex = agg.keys[j].1
+        let extra: f64 = if e.typ.is_bytes() { 5.0 } else if e.op != .Col { 2.5 } else { 1.5 }
+        let new_cols: bool = false
+        for c in e.column_list() {
+            if !seen.contains(c) {
+                seen.push(c)
+                new_cols = true
+            }
+        }
+        cost += if new_cols { extra } else { extra * 0.5 }
+    }
+    for a in agg.aggs {
+        if a.distinct { cost += 6.0 }
+        let has_new: bool = false
+        for arg in a.arg {
+            for c in arg.column_list() {
+                if !seen.contains(c) {
+                    seen.push(c)
+                    has_new = true
+                    if c < columns.len() { cost += col_type_cost(columns[c].typ) }
+                }
+            }
+        }
+        for flt in a.filter {
+            for c in flt.column_list() {
+                if !seen.contains(c) {
+                    seen.push(c)
+                    has_new = true
+                    if c < columns.len() { cost += col_type_cost(columns[c].typ) }
+                }
+            }
+        }
+        if !has_new && a.kind != .Count { cost += 0.5 }
+    }
+    cost
+}
+
+/// Whether all `Project` and `Filter` (`HAVING`) expressions above the aggregate are safe to skip on omitted groups.
+priv fn above_safe(shape: HeavyShape, known: Map<u64, tabular.ColumnStats>) -> bool {
+    for layer in shape.above {
+        match layer {
+            .Project(items) => { for (_, e) in items { if !expr_safe(e, known) { return false } } }
+            .Filter(all) => { for e in all { if !expr_safe(e, known) { return false } } }
+        }
+    }
+    true
+}
+
+/// Proves other grouping keys and aggregates safe on omitted rows, reading Parquet footer bounds via
+/// [[scan.measure_all]] (zero data pages) when a plain Parquet scan lacks cached bounds for a linear / epoch expression.
+priv fn prove_other_keys_safe(mut r: Runner, shape: HeavyShape, chosen_idx: u64, known: Map<u64, tabular.ColumnStats>, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if other_keys_safe(shape, chosen_idx, known) { return true }
+    let need_cols: Vec<u64> = []
+    for i in 0..shape.agg.keys.len() {
+        if i != chosen_idx { if !collect_needed_bound_cols(shape.agg.keys[i].1, known, mut need_cols) { return false } }
+    }
+    for a in shape.agg.aggs {
+        for e in a.arg { if !collect_needed_bound_cols(e, known, mut need_cols) { return false } }
+        for e in a.filter { if !collect_needed_bound_cols(e, known, mut need_cols) { return false } }
+    }
+    if need_cols.len() == 0 { return false }
+    let enriched: Map<u64, tabular.ColumnStats> = known.clone()
+    for col_id in need_cols {
+        if !fill_col_footer_bounds(mut r, shape.input, col_id, mut enriched, pool)? { return false }
+    }
+    other_keys_safe(shape, chosen_idx, enriched)
+}
+
+/// Reads exact Parquet footer min/max bounds for `col_id` across every leaf scan in `p` without scanning data pages.
+priv fn fill_col_footer_bounds(mut r: Runner, p: Plan, col_id: u64, mut enriched: Map<u64, tabular.ColumnStats>, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    match p {
+        .Scan { table, ids, fields, .. } => {
+            let .Some(pos) = place_in(ids, col_id) else { return false }
+            let f_idx: u64 = fields[pos]
+            if f_idx == PLACE { return false }
+            let t: tabular.Table = r.tables[table].table.clone()
+            let field: tabular.Field = t.fields[f_idx].clone()
+            if r.stats[table].files.len() == 0 { return false }
+            let open: Vec<u64> = [i for i in 0..r.stats[table].files.len() if r.stats[table].files[i].content == .Data && (!r.stats[table].files[i].counted || !r.stats[table].files[i].bounds.any(|b: tabular.Bounds| -> bool { b.field_id == field.id }))]
+            if open.len() > 0 {
+                scan.measure_all(t, mut r.stats[table].files, open, [field.id], pool) catch { e => fail .Scan { error: e.clone() } }
+                r.stats[table].known = tabular.Estimates {}
+            }
+            let found: tabular.Estimates = estimates_in(mut r.stats[table])
+            let cs: tabular.ColumnStats = column_stats(t, r.stats[table], field, true, mut found)
+            r.stats[table].known = move found
+            if !cs.bounded || cs.reals { return false }
+            enriched.insert(col_id, cs)
+            true
+        }
+        .Filter { input, .. } => fill_col_footer_bounds(mut r, input, col_id, mut enriched, pool)?,
+        .Project { input, items } => {
+            for (id, e) in items {
+                if id == col_id {
+                    if e.op != .Col { return false }
+                    let below_id: u64 = e.v.to_u64()
+                    if !fill_col_footer_bounds(mut r, input, below_id, mut enriched, pool)? { return false }
+                    if enriched.lookup(below_id) is .Some(cs) { enriched.insert(col_id, cs) }
+                    return true
+                }
+            }
+            false
+        }
+        .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } => {
+            let .Some(pos) = place_in(ids, col_id) else { return false }
+            let (lid, rid): (u64, u64) = (left_ids[pos], right_ids[pos])
+            if !fill_col_footer_bounds(mut r, left, lid, mut enriched, pool)? { return false }
+            if !fill_col_footer_bounds(mut r, right, rid, mut enriched, pool)? { return false }
+            let (.Some(a), .Some(b)) = (enriched.lookup(lid), enriched.lookup(rid)) else { return false }
+            if !a.bounded || !b.bounded || a.reals || b.reals { return false }
+            enriched.insert(col_id, tabular.ColumnStats { bounded: true, lo: std.num.min(a.lo, b.lo), hi: std.num.max(a.hi, b.hi), reals: false, ..a })
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Collects unbounded column IDs whose bounds could prove `e` safe; returns false if `e` can fail unconditionally.
+priv fn collect_needed_bound_cols(e: exec.Ex, known: Map<u64, tabular.ColumnStats>, mut out: Vec<u64>) -> bool {
+    if expr_safe(e, known) { return true }
+    if safe_values(e) is .Some(s) {
+        if known.lookup(s.id) is .Some(c) && c.bounded { return false }
+        if !out.contains(s.id) { out.push(s.id) }
+        return true
+    }
+    if e.op is .Call(.Moment(.OfMillis | .OfSeconds)) && e.args.len() == 1 {
+        if safe_values(e.args[0]) is .Some(s) {
+            if known.lookup(s.id) is .Some(c) && c.bounded { return false }
+            if !out.contains(s.id) { out.push(s.id) }
+            return true
+        }
+        return false
+    }
+    if e.fails_itself() { return false }
+    e.args.all(|a: exec.Ex| -> bool { collect_needed_bound_cols(a, known, mut out) })
+}
+
+/// Whether other grouping keys and aggregates cannot raise errors on rows omitted from Step 2.
+priv fn other_keys_safe(shape: HeavyShape, chosen_idx: u64, known: Map<u64, tabular.ColumnStats>) -> bool {
+    for i in 0..shape.agg.keys.len() {
+        if i == chosen_idx { continue }
+        if !expr_safe(shape.agg.keys[i].1, known) { return false }
+    }
+    for a in shape.agg.aggs {
+        for e in a.arg { if !expr_safe(e, known) { return false } }
+        for e in a.filter { if !expr_safe(e, known) { return false } }
+    }
+    true
+}
+
+/// Maximum safe magnitude for `Moment.OfMillis` (`ms * 1000` fits in `i64`) and `Moment.OfSeconds` (`s * 1e6` fits in `i64`).
+priv const SAFE_MILLIS: i64 = 9_000_000_000_000_000
+priv const SAFE_SECONDS: i64 = 9_000_000_000_000
+
+/// Whether `e` cannot fail on any row consistent with the file bounds in `known`.
+priv fn expr_safe(e: exec.Ex, known: Map<u64, tabular.ColumnStats>) -> bool {
+    if !can_fail(e) { return true }
+    if safe_linear_bounds(e, known) is .Some(_) { return true }
+    if e.op is .Call(.Moment(.OfMillis | .OfSeconds)) && e.args.len() == 1 {
+        let cap: i64 = if e.op == .Call(.Moment(.OfMillis)) { SAFE_MILLIS } else { SAFE_SECONDS }
+        if safe_linear_bounds(e.args[0], known) is .Some((lo, hi)) {
+            return lo >= -cap && hi <= cap
+        }
+        return false
+    }
+    if e.fails_itself() { return false }
+    e.args.all(|a: exec.Ex| -> bool { expr_safe(a, known) })
+}
+
+/// If `e` is a linear integer expression proven not to overflow on `known`'s column bounds, returns its `(min, max)` output bounds.
+priv fn safe_linear_bounds(e: exec.Ex, known: Map<u64, tabular.ColumnStats>) -> Option<(i64, i64)> {
+    let s: Safe = safe_values(e)?
+    let c: tabular.ColumnStats = known.lookup(s.id)?
+    if !c.bounded || c.reals || c.lo < s.lo || c.hi > s.hi { return .None }
+    let a: i64 = s.scale * c.lo + s.shift
+    let b: i64 = s.scale * c.hi + s.shift
+    .Some((std.num.min(a, b), std.num.max(a, b)))
+}
+
+/// Human-readable label for chosen key `e` in `EXPLAIN ANALYZE` and `--stats`.
+priv fn heavy_key_label(r: Runner, e: exec.Ex) -> str {
+    if e.op == .Col {
+        let id: u64 = e.v.to_u64()
+        if id < r.columns.len() && r.columns[id].name.len() > 0 && !r.columns[id].name.contains("\0") {
+            return r.columns[id].name.clone()
+        }
+    }
+    r.named(e.describe())
+}
+
+// ---- Stage 2: multi-file / multi-row-group spread sample ----
+
+/// Samples ~`HEAVY_SAMPLE_ROWS` rows spread across files/row groups of `shape.input`, checks skew and split ratio for
+/// each candidate key in `cands`, and picks the best key `a` (or `.None` and records why it gave up).
+priv fn stage2_sample(mut r: Runner, shape: HeavyShape, cands: Vec<HeavyCand>, want: u64, est_rows: f64, raw_rows: f64, pool: objstore.Pool) -> Option<SamplePick>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let mark: exec.Mark = r.ctx.mark()
+    defer r.ctx.drop_piece(mark)
+
+    let sel: f64 = std.num.clamp(est_rows / std.num.max(raw_rows, 1.0), 0.125, 1.0)
+    let raw_target: u64 = std.num.min((HEAVY_SAMPLE_ROWS.to_f64() / sel).to_u64(), HEAVY_SAMPLE_ROWS * 4)
+
+    // Project only the grouping keys over the sampled rows.
+    let key_ids: Vec<u64> = [new_id(mut r, e.typ) for (_, e) in shape.agg.keys]
+    let proj: Plan = .Project {
+        input: shape.input.clone(),
+        items: [(key_ids[i], shape.agg.keys[i].1.clone()) for i in 0..key_ids.len()],
+    }
+    let shared_read: Vec<Vec<u64>> = [[] for _ in r.shared]
+    let thin: Plan = prune(proj, key_ids, mut shared_read)
+    let .Some(sampled_pipe) = build_spread_sample(mut r, thin, raw_target, pool)? else {
+        note_heavy_giveup(mut r, "input cannot be sampled cheaply")
+        return .None
+    }
+
+    // Group the sample by ALL keys once: gives full-group counts AND per-candidate rollups.
+    let fc_id: u64 = new_id(mut r, .Int)
+    let full_t: u64 = finish(mut r, sampled_pipe, .Aggregate {
+        keys: key_ids.clone(),
+        aggs: [exec.Agg { id: fc_id, kind: .Count, arg: [] }],
+        sets: [], grouping: [],
+    }, pool)?
+    r.ctx.load(full_t)?
+    let full_groups: u64 = r.ctx.rows(full_t)
+    if full_groups == 0 {
+        note_heavy_giveup(mut r, "empty sample")
+        return .None
+    }
+    let full_counts: Vec<i64> = read_i64_col(r.ctx, full_t, fc_id)
+    let n_s: i64 = 0
+    let full_max: i64 = 0
+    for v in full_counts {
+        n_s += v
+        if v > full_max { full_max = v }
+    }
+    if n_s.to_u64() < MIN_HEAVY_SAMPLE {
+        note_heavy_giveup(mut r, "too few surviving sample rows ($n_s)")
+        return .None
+    }
+    if full_max <= 1 {
+        note_heavy_giveup(mut r, "nearly unique keys in sample ($full_groups of $n_s rows)")
+        return .None
+    }
+    // Find `c_sample`: the `want`-th largest full group count in the sample (or smallest if fewer groups).
+    full_counts.sort()
+    let c_sample: i64 = full_counts[if full_counts.len() >= want { full_counts.len() - want } else { 0 }]
+
+    let best: Option<SamplePick> = .None
+    let best_score: f64 = 0.0
+    for cand in cands {
+        let kid: u64 = key_ids[cand.index]
+        let sum_id: u64 = new_id(mut r, .Int)
+        let max_id: u64 = new_id(mut r, .Int)
+        let rollup_pipe: Pipe = table_pipe(full_t)
+        let roll_t: u64 = finish(mut r, rollup_pipe, .Aggregate {
+            keys: [kid],
+            aggs: [
+                exec.Agg { id: sum_id, kind: .Sum, arg: [exec.Ex.col(fc_id, .Int)] },
+                exec.Agg { id: max_id, kind: .Max, arg: [exec.Ex.col(fc_id, .Int)] },
+            ],
+            sets: [], grouping: [],
+        }, pool)?
+        r.ctx.load(roll_t)?
+        let a_dist: u64 = r.ctx.rows(roll_t)
+        if a_dist <= std.num.max(want, 8) { continue }
+        let sums: Vec<i64> = read_i64_col(r.ctx, roll_t, sum_id)
+        let maxes: Vec<i64> = read_i64_col(r.ctx, roll_t, max_id)
+        let pairs: Vec<(i64, i64)> = [(sums[i], maxes[i]) for i in 0..a_dist]
+        pairs.sort()
+        let a_max: i64 = pairs[a_dist - 1].0
+        if a_max.to_u64() < MIN_HEAVY_SAMPLE_MAX { continue }
+        if a_max.to_f64() > n_s.to_f64() * MAX_SINGLE_KEY_SHARE { continue }
+        let avg: f64 = n_s.to_f64() / a_dist.to_f64()
+        if a_max.to_f64() < avg * MIN_SKEW_RATIO { continue }
+
+        // Split ratio `rho`: fraction of a heavy `a` value's rows concentrated in its single largest full group.
+        let top_k: u64 = std.num.min(20, a_dist)
+        let top_sum: i64 = 0
+        let top_best: i64 = 0
+        for j in 0..top_k {
+            let p: (i64, i64) = pairs[a_dist - 1 - j]
+            top_sum += p.0
+            top_best += p.1
+        }
+        let rho: f64 = top_best.to_f64() / std.num.max(top_sum, 1).to_f64()
+        let sample_ratio: f64 = std.num.min(c_sample.to_f64() / std.num.max(a_max, 1).to_f64(), rho)
+        // Estimate row share of values of `a` with count >= max(2, c_sample / 2).
+        let bar: i64 = std.num.max(2, c_sample / 2)
+        let kept_rows: i64 = 0
+        let j: u64 = a_dist
+        while j > 0 {
+            j -= 1
+            if pairs[j].0 < bar { break }
+            kept_rows += pairs[j].0
+        }
+        let row_share: f64 = kept_rows.to_f64() / std.num.max(n_s, 1).to_f64()
+        if row_share > 0.60 && c_sample <= 1 { continue }
+        let score: f64 = (cand.saved_cost / cand.pass1_cost) * std.num.max(1.0 - row_share * 0.5, 0.2) * (1.0 + std.f64.log2(std.num.max(a_max.to_f64() / avg, 1.0)) * 0.1)
+        if score > best_score {
+            best_score = score
+            best = .Some(SamplePick { index: cand.index, rho: rho, sample_ratio: sample_ratio, est_row_share: row_share })
+        }
+    }
+    if best is .None {
+        note_heavy_giveup(mut r, "insufficient skew in sample")
+    }
+    best
+}
+
+/// Lowers `thin` and restricts every leaf `Scan` in it (including `UNION ALL` branches) to a spread sample of
+/// `raw_target` rows across files/row groups.
+priv fn build_spread_sample(mut r: Runner, thin: Plan, raw_target: u64, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let saved_known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let p: Pipe = lower(mut r, thin, [], pool)?
+    r.known = move saved_known
+    let scans: u64 = count_pipe_scans(p)
+    if scans == 0 { return .None }
+    let each: u64 = std.num.max(raw_target / scans, 512)
+    if !restrict_pipe_sample(r, mut p, each, pool) { return .None }
+    .Some(move p)
+}
+
+priv fn count_pipe_scans(p: Pipe) -> u64 {
+    match p.source {
+        .Scan(_) => 1,
+        .Union { parts, .. } => {
+            let n: u64 = 0
+            for part in parts { n += count_pipe_scans(part) }
+            n
+        }
+        _ => 0,
+    }
+}
+
+priv fn restrict_pipe_sample(r: Runner, mut p: Pipe, target: u64, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    match p.source {
+        .Scan(d) => {
+            let mut_d: ScanDraft = d.clone()
+            let .Some(only) = spread_file_rows(r, mut_d.table, target, pool) else { return false }
+            mut_d.spec.only = .Some(move only)
+            p.source = .Scan(move mut_d)
+            true
+        }
+        .Union { parts, ids } => {
+            let out: Vec<Pipe> = []
+            for part in parts {
+                let copy: Pipe = part.clone()
+                if !restrict_pipe_sample(r, mut copy, target, pool) { return false }
+                out.push(move copy)
+            }
+            p.source = .Union { parts: move out, ids: ids.clone() }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Picks up to 8 evenly spaced slices totaling ~`target` rows across the Parquet files of `table`.
+priv fn spread_file_rows(r: Runner, table: u64, target: u64, pool: objstore.Pool) -> Option<Vec<scan.FileRows>>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    let files: Vec<tabular.Entry> = if r.stats[table].files.len() > 0 {
+        [e.clone() for e in r.stats[table].files if e.content == .Data && e.format == "parquet"]
+    } else if r.tables[table].files.len() > 0 {
+        [e.clone() for e in r.tables[table].files if e.format == "parquet"]
+    } else {
+        let loaded: Vec<tabular.Entry> = (try scan.data_files(r.tables[table].table, pool)).ok() ?? { return .None }
+        [e.clone() for e in loaded if e.content == .Data && e.format == "parquet"]
+    }
+    if files.len() == 0 { return .None }
+    let total_bytes: f64 = 0.0
+    for f in files { total_bytes += f.size.to_f64() }
+
+    let out: Vec<scan.FileRows> = []
+    let slices: u64 = 4
+    if files.len() >= slices {
+        let per_file: u64 = std.num.max(target / slices, 64)
+        for s in 0..slices {
+            let idx: u64 = s * files.len() / slices
+            let f: view tabular.Entry = files[idx]
+            let n_rows: u64 = entry_rows(f, r.stats[table].rows, total_bytes)
+            if n_rows == 0 { continue }
+            // Read from row 0 of each chosen file so Parquet stops after the first page without skipping ahead.
+            let take: u64 = std.num.min(per_file, n_rows)
+            out.push(scan.FileRows { url: f.url.clone(), file: s, rows: [i for i in 0..take] })
+        }
+    } else {
+        let per_file: u64 = std.num.max(target / files.len(), 64)
+        let chunks_each: u64 = std.num.max(slices / files.len(), 1)
+        for fi in 0..files.len() {
+            let f: view tabular.Entry = files[fi]
+            let n_rows: u64 = entry_rows(f, r.stats[table].rows, total_bytes)
+            if n_rows == 0 { continue }
+            let rows: Vec<u64> = []
+            if n_rows <= per_file * 2 {
+                let take: u64 = std.num.min(per_file, n_rows)
+                for i in 0..take { rows.push(i) }
+            } else {
+                let chunk: u64 = std.num.max(per_file / chunks_each, 32)
+                let last_end: u64 = 0
+                for c in 0..chunks_each {
+                    let from: u64 = ((n_rows - chunk).to_f64() * (c.to_f64() + 0.5) / chunks_each.to_f64()).to_u64()
+                    if from < last_end { from = last_end }
+                    let end: u64 = std.num.min(from + chunk, n_rows)
+                    for i in from..end { rows.push(i) }
+                    last_end = end
+                }
+            }
+            if rows.len() > 0 { out.push(scan.FileRows { url: f.url.clone(), file: fi, rows: move rows }) }
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(move out) }
+}
+
+priv fn entry_rows(f: tabular.Entry, table_rows: f64, total_bytes: f64) -> u64 {
+    if f.rows > 0 { f.rows } else { (table_rows * f.size.to_f64() / std.num.max(total_bytes, 1.0)).to_u64() }
+}
+
+// ---- Stage 3: Pass 1 (count by key `a` alone) ----
+
+/// Picks the Pass 1 top-`L` cap: smaller when heavy keys barely split (Q16), up to `HEAVY_PASS1_CAP` when they split strongly (Q18).
+priv fn choose_pass1_cap(want: u64, pick: SamplePick) -> u64 {
+    let base: u64 = if pick.rho >= 0.4 {
+        std.num.max(want * 16, 256)
+    } else if pick.rho >= 0.15 {
+        std.num.max(want * 64, 1_024)
+    } else {
+        HEAVY_PASS1_CAP
+    }
+    let lo: u64 = std.num.min(std.num.max(want + 1, 16), HEAVY_PASS1_CAP)
+    std.num.clamp(base, lo, HEAVY_PASS1_CAP)
+}
+
+/// Runs Pass 1: counts by `key_expr` alone, returning `(sorted_table, key_col_id, cnt_col_id, m_all, total_rows)`.
+/// `sorted_table` is sorted descending by `cnt_col_id` and holds up to `cap` rows; every omitted key has count <= `m_all`.
+priv fn run_pass1(mut r: Runner, input: Plan, key_expr: exec.Ex, cap: u64, est_rows: f64, pool: objstore.Pool) -> (u64, u64, u64, i64, f64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let key_id: u64 = new_id(mut r, key_expr.typ)
+    let cnt_id: u64 = new_id(mut r, .Int)
+    let agg = AggInfo {
+        keys: [(key_id, key_expr.clone())],
+        aggs: [exec.Agg { id: cnt_id, kind: .Count, arg: [] }],
+    }
+    let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+    let pruned: Plan = prune(.Aggregate { input: input.clone(), agg: move agg }, [key_id, cnt_id], mut read)
+    let .Aggregate { input: thin_in, agg: thin_agg } = pruned else {
+        fail wrong("heavy_keys expected Aggregate after prune")
+    }
+    let sort_key = exec.SortKey { id: cnt_id, descending: true, nulls_first: false }
+    let best = exec.BestGroups { key: sort_key.clone(), want: cap, only: true, then: [], plain_keys: true }
+    let raw_t: u64 = aggregate(mut r, thin_in, thin_agg, [], .None, pool, .Some(move best))?
+    let sorted_t: u64 = exec.sort(mut r.ctx, raw_t, [move sort_key], .Some(cap), 0, .Some(pool.halted()))?
+    discard_if_alone(mut r.ctx, raw_t)
+    r.ctx.load(sorted_t)?
+    let n: u64 = r.ctx.rows(sorted_t)
+    let m_all: i64 = if n >= cap { r.ctx.value(sorted_t, n - 1, cnt_id) ?? 0 } else { 0 }
+    // If all keys fit in `sorted_t` (`n < cap`), sum their counts for exact `total_rows`.
+    let total: f64 = if n < cap { sum_counts(r.ctx, sorted_t, cnt_id).to_f64() } else { est_rows }
+    (sorted_t, key_id, cnt_id, m_all, total)
+}
+
+/// Runs Pass 1b when `c <= m_all`: finds ALL values of `key_expr` with `COUNT(*) >= floor` via `count_bins` floor pruning.
+priv fn run_pass1_floor(mut r: Runner, input: Plan, key_expr: exec.Ex, floor: i64, pool: objstore.Pool) -> (u64, u64, u64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let key_id: u64 = new_id(mut r, key_expr.typ)
+    let cnt_id: u64 = new_id(mut r, .Int)
+    let agg = AggInfo {
+        keys: [(key_id, key_expr.clone())],
+        aggs: [exec.Agg { id: cnt_id, kind: .Count, arg: [], keep: .Some((floor, std.i64.MAX)) }],
+    }
+    let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+    let pruned: Plan = prune(.Aggregate { input: input.clone(), agg: move agg }, [key_id, cnt_id], mut read)
+    let .Aggregate { input: thin_in, agg: thin_agg } = pruned else {
+        fail wrong("heavy_keys expected Aggregate after prune")
+    }
+    let raw_t: u64 = aggregate(mut r, thin_in, thin_agg, [], .None, pool, .None)?
+    // `keep` is an upper-bound filter hint; apply exact `cnt_id >= floor` before using the keys.
+    let cond: exec.Ex = exec.Ex.call2(.LessEq, .Bool, exec.Ex.int(floor), exec.Ex.col(cnt_id, .Int))
+    let p: Pipe = Pipe { source: .Table(raw_t), steps: [.Filter { all: [move cond] }] }
+    let kept_t: u64 = finish(mut r, p, .Collect { ids: [key_id, cnt_id] }, pool)?
+    discard_if_alone(mut r.ctx, raw_t)
+    r.ctx.load(kept_t)?
+    (kept_t, key_id, cnt_id)
+}
+
+/// Chooses Round 1's `K` from Pass 1's descending frequency curve and the sample's split ratio.
+/// Returns `(k, cumulative_rows, m)` where `m` is the exact upper bound on every omitted key's count.
+priv fn choose_round1_k(cx: exec.Context, t1: u64, cnt_col: u64, want: u64, pick: SamplePick, m_all: i64, total_rows: f64) -> (u64, u64, i64) {
+    let n: u64 = cx.rows(t1)
+    if n == 0 { return (0, 0, 0) }
+    let cnts: Vec<i64> = read_i64_col(cx, t1, cnt_col)
+    let c0: i64 = cnts[0]
+    if c0 <= 1 { return (0, 0, 0) }
+    let nth_a: i64 = cnts[if n >= want { want - 1 } else { n - 1 }]
+    // Estimate the `want`-th full-group count `c_pred`:
+    // - when `rho` is high (Q16), the `want`-th heavy `a` stays mostly intact (~`rho * nth_a`);
+    // - when `rho` is low (Q18), heavy `a` splits across sub-keys (~`c0 * sample_ratio`).
+    let pred_a: f64 = nth_a.to_f64() * pick.rho
+    let pred_b: f64 = c0.to_f64() * std.num.max(pick.sample_ratio, pick.rho * 0.25)
+    let c_pred: f64 = if pick.rho >= 0.4 { std.num.min(pred_a, pred_b * 1.5) } else { std.num.min(pred_a, pred_b) }
+    // Aim safely below `c_pred` so Round 1 finishes in one pass whenever affordable.
+    let target: i64 = std.num.max(2, (c_pred * 0.5).to_i64())
+    let row_budget: u64 = std.num.max((total_rows * MAX_ROUND1_SHARE).to_u64(), 4_096)
+    let max_budget: u64 = (total_rows * MAX_ROUND2_SHARE).to_u64()
+
+    let k: u64 = 0
+    let cum: u64 = 0
+    let min_k: u64 = std.num.min(want, n)
+    while k < n {
+        let v: u64 = if cnts[k] > 0 { cnts[k].to_u64() } else { 0 }
+        if k == min_k && cum > row_budget {
+            // Top-`want` keys already exceed the small round-1 budget (e.g. Zipf 0.8); allow +50% headroom up to round-2 cap to finish in 1 round.
+            row_budget = std.num.min(cum + cum / 2, max_budget)
+        }
+        if k >= min_k {
+            if cnts[k] < target { break }
+            if cum + v > row_budget { break }
+        }
+        cum += v
+        k += 1
+    }
+    let m: i64 = if k < n { cnts[k] } else { m_all }
+    (k, cum, m)
+}
+
+// ---- Stage 4: Step 2 (filtered full grouping) ----
+
+/// Runs Step 2 on rows matching the keys in `key_table` (column `key_col`), re-applies any `Project`/`Filter`
+/// (`HAVING`) layers above the aggregate, and returns `(result_table, nth_count_c, surviving_rows)`.
+priv fn run_step2(
+    mut r: Runner, shape: HeavyShape, keys: Vec<exec.SortKey>, want: u64, key_expr: exec.Ex,
+    key_table: u64, key_table_ids: Vec<u64>, key_col: u64, has_null: bool, pool: objstore.Pool,
+) -> (u64, i64, u64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let only_null: bool = has_null && r.ctx.rows(key_table) == 1
+    let filtered_in: Plan = filter_by_heavy_keys(shape.input, key_expr, key_table, key_table_ids, key_col, has_null, only_null)
+    let agg_t: u64 = if !shape.has_having {
+        // Without HAVING, pass `BestGroups` directly into Step 2 so partitions only finalize top `want` groups.
+        let best = build_step2_best(shape, keys, want)
+        aggregate(mut r, filtered_in, shape.agg, [], .None, pool, best)?
+    } else {
+        aggregate(mut r, filtered_in, shape.agg, [], .None, pool, .None)?
+    }
+
+    let out_t: u64 = if shape.above.len() == 0 {
+        agg_t
+    } else {
+        let cur: Plan = .Stored { table: agg_t, ids: Plan.Aggregate { input: .One, agg: shape.agg.clone() }.outputs() }
+        // `shape.above` was collected top-down; re-apply bottom-up.
+        let idx: u64 = shape.above.len()
+        while idx > 0 {
+            idx -= 1
+            cur = match shape.above[idx] {
+                .Project(items) => Plan.Project { input: move cur, items: items.clone() },
+                .Filter(all) => Plan.Filter { input: move cur, all: all.clone() },
+            }
+        }
+        let pipe: Pipe = lower(mut r, cur, [], pool)?
+        let collected: u64 = store(mut r, pipe, shape.out_ids, pool)?
+        discard_if_alone(mut r.ctx, agg_t)
+        collected
+    }
+
+    let surviving: u64 = r.ctx.rows(out_t)
+    if surviving < want { return (out_t, 0, surviving) }
+    let c: i64 = nth_largest_count(mut r.ctx, out_t, keys[0].id, want, pool)?
+    (out_t, c, surviving)
+}
+
+/// Filters `input` to only rows whose `key_expr` matches a value in `key_table` (keeping NULL when `has_null`).
+priv fn filter_by_heavy_keys(input: Plan, key_expr: exec.Ex, key_table: u64, key_table_ids: Vec<u64>, key_col: u64, has_null: bool, only_null: bool) -> Plan {
+    if only_null {
+        return .Filter { input: input.clone(), all: [exec.Ex.call1(.IsNull, .Bool, key_expr.clone())] }
+    }
+    let cond: exec.Ex = if has_null {
+        exec.Ex.call2(.Same, .Bool, key_expr.clone(), exec.Ex.col(key_col, key_expr.typ))
+    } else {
+        exec.Ex.eq(key_expr.clone(), exec.Ex.col(key_col, key_expr.typ))
+    }
+    let right: Plan = .Stored { table: key_table, ids: key_table_ids.clone(), keys: .Some([key_col]) }
+    let semi = JoinInfo { kind: .Semi, on: [move cond] }
+    if has_null {
+        // `.Same` uses `key_parts` in `joined`; keep it as an explicit `.Join` so `region.blood` doesn't split it.
+        return .Join { left: input.clone(), right: move right, join: move semi }
+    }
+    // Without NULLs, wrap in a `Region` so `region.blood` extracts `Keys` (`Members.listed` / `one_of` / `Sieve`)
+    // and pushes them straight into every scan (and `UNION ALL` branch) of `input`.
+    .Region { inner: Region { parts: [input.clone()], hung: [Hung { plan: move right, join: move semi }], all: [], ids: input.outputs() } }
+}
+
+/// Builds `BestGroups` for Step 2 when there is no `HAVING` filter above the aggregate.
+priv fn build_step2_best(shape: HeavyShape, keys: Vec<exec.SortKey>, want: u64) -> Option<exec.BestGroups> {
+    if want > MOST_WANTED_GROUPS { return .None }
+    let then: Vec<exec.SortKey> = keys[1..keys.len()].to_vec()
+    let cur_then: Vec<exec.SortKey> = then.clone()
+    let plain_keys: bool = true
+    for layer in shape.above {
+        let .Project(items) = layer else { return .None }
+        for (_, e) in items { if turns_to_text(e) { plain_keys = false } }
+        let next_then: Vec<exec.SortKey> = []
+        for k in cur_then {
+            let .Some(e) = computed_as(items, k.id) else { break }
+            if e.op != .Col { break }
+            next_then.push(exec.SortKey { id: e.v.to_u64(), ..k })
+        }
+        cur_then = move next_then
+    }
+    let mapped_then: Vec<exec.SortKey> = []
+    let under: Vec<u64> = []
+    for k in cur_then {
+        let .Some(e) = computed_as(shape.agg.keys, k.id) else { break }
+        mapped_then.push(k.clone())
+        under.push(if e.op == .Col { e.v.to_u64() } else { k.id })
+    }
+    .Some(exec.BestGroups {
+        key: exec.SortKey { id: shape.count_id, ..keys[0].clone() },
+        want: want, only: keys.len() == 1, then: move mapped_then, under: move under, texts: [], guards: [], plain_keys: plain_keys,
+    })
+}
+
+// ---- Small table helpers ----
+
+/// Discards `table` only when no other table alias shares its underlying store.
+priv fn discard_if_alone(mut cx: exec.Context, table: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    if cx.is_alone(table) { cx.discard(table) }
+}
+
+priv fn read_i64_col(cx: exec.Context, table: u64, col_id: u64) -> Vec<i64> {
+    let n: u64 = cx.rows(table)
+    let out: Vec<i64> = Vec.with_capacity<i64>(n)
+    let c: view exec.Col = cx.stored(table, col_id)
+    for i in 0..n { out.push(c.vals[i]) }
+    out
+}
+
+priv fn sum_counts(cx: exec.Context, table: u64, cnt_col: u64) -> u64 {
+    let n: u64 = cx.rows(table)
+    let c: view exec.Col = cx.stored(table, cnt_col)
+    let s: u64 = 0
+    for i in 0..n { if c.vals[i] > 0 { s = std.u64.saturating_add(s, c.vals[i].to_u64()) } }
+    s
+}
+
+/// Counts how many rows in descending-sorted `t1` have `cnt_col >= floor`, and sums their counts.
+priv fn count_at_least(cx: exec.Context, t1: u64, cnt_col: u64, floor: i64) -> (u64, u64) {
+    let n: u64 = cx.rows(t1)
+    let c: view exec.Col = cx.stored(t1, cnt_col)
+    let k: u64 = 0
+    let sum: u64 = 0
+    while k < n && c.vals[k] >= floor {
+        if c.vals[k] > 0 { sum = std.u64.saturating_add(sum, c.vals[k].to_u64()) }
+        k += 1
+    }
+    (k, sum)
+}
+
+/// Extracts the first `k` rows from `t1` into a new table, and reports whether any key in `key_col` is NULL.
+priv fn slice_first_keys(mut cx: exec.Context, t1: u64, key_col: u64, k: u64) -> (u64, bool) {
+    let picked: u64 = cx.pick(t1, [i.to_u32() for i in 0..k])
+    let has_null: bool = !cx.is_full(picked, key_col)
+    (picked, has_null)
+}
+
+/// Returns the `want`-th largest integer value in `col_id` of `table` (works even if `table` spilled to disk).
+priv fn nth_largest_count(mut cx: exec.Context, table: u64, col_id: u64, want: u64, pool: objstore.Pool) -> i64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error }
+{
+    let n: u64 = cx.rows(table)
+    if n < want { return 0 }
+    if !cx.on_disk(table) {
+        let vals: Vec<i64> = read_i64_col(cx, table, col_id)
+        vals.sort()
+        return vals[n - want]
+    }
+    let mark: exec.Mark = cx.mark()
+    defer cx.drop_piece(mark)
+    let top: u64 = exec.sort(mut cx, table, [exec.SortKey { id: col_id, descending: true, nulls_first: false }], .Some(want), 0, .Some(pool.halted()))?
+    cx.load(top)?
+    let got: u64 = cx.rows(top)
+    if got < want { 0 } else { cx.value(top, want - 1, col_id) ?? 0 }
+}

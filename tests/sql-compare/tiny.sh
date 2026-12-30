@@ -93,6 +93,7 @@ sed -i 's/^\(priv const MANY_LEFT: u64 = \).*/\164/' pkg/exec/given_back.blood
 sed -i 's/^\(priv const PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const PARCEL_MATCHES: u64 = \).*/\12/; s/^\(priv const SPREAD_PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const MIN_SPREAD_SHARE: u64 = \).*/\132/; s/^\(priv const MAX_STREAM_CHUNK_BYTES: u64 = \).*/\14096/' pkg/exec/parcels.blood
 sed -i 's/^\(priv const LEAST_TWOS: u64 = \).*/\116/' pkg/exec/twos.blood
 sed -i 's/^\(priv const MANY_SETS[A-Z_]*: f64 = \).*/\11.0/' pkg/engine/pairs_first.blood
+sed -i 's/^\(priv const MIN_HEAVY_ROWS: f64 = \).*/\1200.0/; s/^\(priv const HEAVY_SAMPLE_ROWS: u64 = \).*/\1256/; s/^\(priv const MIN_HEAVY_SAMPLE: u64 = \).*/\132/; s/^\(priv const MIN_HEAVY_SAMPLE_MAX: u64 = \).*/\12/; s/^\(priv const HEAVY_PASS1_CAP: u64 = \).*/\132/' pkg/engine/heavy_keys.blood
 sed -i 's/^\(priv const MANY_EARLY: f64 = \).*/\164.0/; s/^\(priv const FEW_LATE: f64 = \).*/\18.0/' pkg/engine/early.blood
 sed -i 's/^\(priv const FITS_FROM: u64 = \).*/\11/' pkg/exec/worker.blood
 sed -i 's/^\(priv const MOST_BESIDE: u64 = \).*/\1256/' pkg/exec/merge.blood
