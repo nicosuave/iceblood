@@ -1,0 +1,239 @@
+/// Bulk ingestion: the rows that a client binds go into a table without passing through SQL text.
+///
+/// Batches are pulled from the client on its own thread, and gathered in the session until they are worth an INSERT. All of it is one
+/// transaction: the connection's if autocommit is off, or else one of its own.
+namespace adbc
+
+@derive(Copy, Eq)
+pub enum Mode { Create, Append, Replace, CreateAppend }
+
+/// The table that a statement loads.
+@derive(Eq)
+pub struct Target {
+    /// Empty if the statement runs SQL.
+    table: str = "",
+    catalog: str = "",
+    schema: str = "",
+    mode: Mode = .Create,
+    temporary: bool = false,
+}
+
+priv const MODES: [(str, Mode); 4] = [("adbc.ingest.mode.create", .Create), ("adbc.ingest.mode.append", .Append), ("adbc.ingest.mode.replace", .Replace), ("adbc.ingest.mode.create_append", .CreateAppend)]
+
+pub fn Target.set(mut t: Target, key: str, value: str) -> bool fails { client.Error } {
+    match key {
+        "adbc.ingest.target_table" => { t.table = value.clone() }
+        "adbc.ingest.target_catalog" => { t.catalog = value.clone() }
+        "adbc.ingest.target_db_schema" => { t.schema = value.clone() }
+        "adbc.ingest.temporary" => { t.temporary = parse_flag(value)? }
+        "adbc.ingest.mode" => {
+            for (name, m) in MODES { if name == value {
+                t.mode = m
+                return true
+            } }
+            fail wrong("$value isn't one of ADBC's modes of ingestion")
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn Target.get(t: Target, key: str) -> Option<str> {
+    match key {
+        "adbc.ingest.target_table" => .Some(t.table.clone())
+        "adbc.ingest.target_catalog" => .Some(t.catalog.clone())
+        "adbc.ingest.target_db_schema" => .Some(t.schema.clone())
+        "adbc.ingest.temporary" => .Some("${t.temporary}")
+        "adbc.ingest.mode" => {
+            for (name, m) in MODES { if m == t.mode { return .Some(name.clone()) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Rows on their way into a table.
+pub struct Load {
+    priv arrival: engine.Arrival,
+    /// The table's name in SQL, and the columns that the rows have.
+    priv place: str,
+    priv columns: str,
+    /// Whether the transaction is only for this.
+    priv own: bool,
+    /// Whether anything has changed so far.
+    priv changed: bool = false,
+    priv rows: u64 = 0,
+}
+
+/// What the rows are called while an INSERT reads them.
+priv const LENT: str = "rows of adbc.ingest"
+
+priv fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// The levels of a namespace, which are joined by dots.
+priv fn levels(schema: str) -> Vec<str> { if schema.len() == 0 { [] } else { [p.clone() for p in schema.clone().split(".")] } }
+
+/// The table's name in SQL. A temporary table of the same name would hide one that isn't named in full.
+priv fn Session.place_of(mut s: Session, t: Target) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    let path: Vec<str> = []
+    if t.temporary { path = ["temp", "main"] } else {
+        let now: Vec<str> = s.texts("select coalesce(current_catalog(), ''), coalesce(current_schema(), '')")?[0].clone()
+        path.push(if t.catalog.len() > 0 { t.catalog.clone() } else { now[0].clone() })
+        path.append_cloned(levels(if t.schema.len() > 0 || t.catalog.len() > 0 { t.schema } else { now[1] }))
+    }
+    path.push(t.table.clone())
+    std.text.join([quoted(p) for p in path if p.len() > 0], ".")
+}
+
+/// Makes the table, if the mode says so, for the columns of `schema`, of which those that are `required` take no nulls.
+pub fn Session.begin_load(mut s: Session, t: Target, schema: [u8], required: Vec<bool>, autocommit: bool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    if t.temporary && t.catalog.len() + t.schema.len() > 0 { fail wrong("a temporary table has no catalog or schema of its own: leave adbc.ingest.target_catalog and adbc.ingest.target_db_schema out") }
+    let arrival: engine.Arrival = engine.Arrival.start(schema) catch { e => fail engine_error(e) }
+    let columns: Vec<(str, str)> = arrival.columns()
+    if columns.len() == 0 { fail wrong("the rows for table ${t.table} have no columns") }
+    let place: str = s.place_of(t)?
+    // It fails here and not after all rows have come.
+    if t.mode == .Append { let _ = s.describe("select * from $place", [])? }
+    let own: bool = autocommit && !s.lake.in_turn()
+    if !s.lake.in_turn() { s.do_plain("begin")? }
+    s.load.push(Load { arrival: move arrival, place: place.clone(), columns: std.text.join([quoted(c.0) for c in columns], ", "), own: own })
+    if t.mode == .Append { return }
+    let parts: Vec<str> = []
+    for i in 0..columns.len() {
+        let (name, kind) = columns[i].clone()
+        let rest: str = if i < required.len() && required[i] { " not null" } else { "" }
+        parts.push("${quoted(name)} $kind$rest")
+    }
+    let how: str = match t.mode { .Replace => "create or replace table", .CreateAppend => "create table if not exists", _ => "create table" }
+    s.do_plain("$how $place (${std.text.join(parts, ", ")})") catch { e => fail s.abandon_load(e) }
+    s.load[0].changed = true
+}
+
+pub fn Session.do_plain(mut s: Session, text: str) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    let a: engine.Answer = s.run_plain(text, []) catch { e => fail engine_error(e) }
+    a.close()
+}
+
+/// Undoes what the load did, or with a transaction that has more in it, leaves only a rollback of all. Returns `e`.
+priv fn Session.abandon_load(mut s: Session, e: client.Error) -> client.Error needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } {
+    if s.load.try_pop() is .Some(l) {
+        // What was cancelled can be undone, and the first failure is the one to tell.
+        s.reins.with(|r: Reins| { r.ease() })
+        if l.own { let _ = try s.do_plain("rollback") } else if l.changed { s.lake.break_turn() }
+    }
+    e.clone()
+}
+
+/// Takes the batches of an Arrow stream.
+pub fn Session.load_batch(mut s: Session, stream: [u8]) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    if s.load.len() == 0 { fail not_now("no table is being loaded") }
+    if s.is_asked() { fail s.abandon_load(engine_error(.Scan { error: .Cancelled })) }
+    s.load[0].arrival.add(stream) catch { e => fail s.abandon_load(engine_error(e)) }
+    let most: u64 = std.num.clamp(s.meter.with(|m: Meter| -> u64 { m.room() }) / 8, MIN_POUR, MAX_POUR)
+    if s.load[0].arrival.size() >= most { s.pour()? }
+}
+
+/// Bytes of rows that become one INSERT, which writes a file at least.
+priv const MIN_POUR: u64 = 16_777_216
+priv const MAX_POUR: u64 = 536_870_912
+
+/// Puts the rows that have come into the table.
+priv fn Session.pour(mut s: Session) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    let n: u64 = s.load[0].arrival.rows()
+    if n == 0 { return }
+    let (place, columns): (str, str) = (s.load[0].place.clone(), s.load[0].columns.clone())
+    s.lake.lend(LENT, mut s.load[0].arrival)
+    let put: Result<(), client.Error> = try s.do_plain("insert into $place ($columns) select $columns from ${quoted(LENT)}")
+    s.lake.withdraw(LENT)
+    if put is .Err(e) {
+        // The statement is ours, so what is wrong with it is that the table has other columns. A broken constraint is something else.
+        let why: client.Error = if e.kind == .Invalid && !e.sqlstate.starts_with("23") { client.Error { kind: .AlreadyExists, message: "table $place doesn't take these columns: ${e.message}", ..e.clone() } } else { e.clone() }
+        fail s.abandon_load(why)
+    }
+    s.load[0].changed = true
+    s.load[0].rows += n
+}
+
+/// Finishes a load, or undoes it. Returns how many rows went into the table.
+pub fn Session.end_load(mut s: Session, keep: bool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    if s.load.len() == 0 { return 0 }
+    if !keep {
+        let _ = s.abandon_load(not_now("the rows stopped"))
+        return 0
+    }
+    s.pour()?
+    if s.load.try_pop() is .Some(l) {
+        if l.own { s.do_plain("commit")? }
+        return l.rows
+    }
+    0
+}
+
+// The client's side.
+
+/// Loads the rows that are bound to statement `h` into its table. Returns their number.
+priv fn load_table(h: u64) -> i64 needs { client.Host, std.sys.Process, C, Foreign, std.Unsafe, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
+    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
+    let (connection, target): (u64, Target) = (s.connection, s.target.clone())
+    let b: Bound = std.mem.replace<Bound>(mut s.bound, Bound {})
+    std.hot.box_restore(move lease, move s)
+    defer release_bound(b)
+    if b.stream == 0 && b.batches.len() == 0 { fail not_now("no rows are bound for table ${target.table}: set the table first, then bind them") }
+    let (inside, there) = with_connection<(bool, bool)>(connection, |mut c: Connection| -> (bool, bool) { (c.inside, c.there) })?
+    if !inside || there { fail unsupported("bulk ingestion needs the engine in this process, and this connection is to a server: use INSERT with bound parameters") }
+    if b.stream == 0 { return load_from(h, connection, target, 0, 0, b)? }
+    let room: u64 = open_stream(b.stream)?
+    let r: Result<i64, client.Error> = try load_from(h, connection, target, b.stream, room, b)
+    close_room(room)
+    r?
+}
+
+/// Has the session, which nobody else uses meanwhile, take one batch after the other.
+priv fn load_from(h: u64, connection: u64, target: Target, stream: u64, room: u64, b: Bound) -> i64 needs { client.Host, std.sys.Process, C, Foreign, std.Unsafe, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
+    let autocommit: bool = is_autocommit(connection)?
+    let (schema, required): (Vec<u8>, Vec<bool>) = if stream != 0 { (read_schema(room)?, required_columns(room)) } else { (b.batches[0].clone(), b.required.clone()) }
+    let id: str = client.new_query_id()?
+    register_query(h, connection, id)?
+    let mine: Vec<Session> = Vec.new_linear<Session>()
+    let got: Result<u64, client.Error> = try {
+        mine.push_linear(take_session(connection, id)?)
+        let _ = step(connection, id, mut mine, .Begin { target: target.clone(), schema: move schema, required: move required, autocommit: autocommit })?
+        let sent: Result<(), client.Error> = try {
+            if stream == 0 { for x in b.batches { let _ = step(connection, id, mut mine, .Load { batch: x.clone() })? } } else {
+                while next_batch(stream, room)? {
+                    let bytes: Result<Vec<u8>, client.Error> = try read_batch(at<ArrowArray>(room + 72).read(), room)
+                    release_batch(room)
+                    let _ = step(connection, id, mut mine, .Load { batch: bytes? })?
+                }
+            }
+        }
+        if sent is .Err(e) {
+            // Without its session there is nothing to undo.
+            if mine.len() > 0 { let _ = try step(connection, id, mut mine, .Settle { keep: false }) }
+            fail e.clone()
+        }
+        step(connection, id, mut mine, .Settle { keep: true })?
+    }
+    Vec.drain_with<Session>(move mine) { move s => return_session(connection, move s, id) }
+    abandon_pending(connection, h, id)
+    got?.to_i64()
+}
+
+/// Has the session in `mine` do `ask`. After a trap it is gone, and the connection knows.
+priv fn step(connection: u64, id: str, mut mine: Vec<Session>, ask: Ask) -> u64 needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } fails { client.Error } {
+    let e: Errand = errand(ask, std.mem.replace<Vec<Session>>(mut mine, Vec.new_linear<Session>()))
+    match move (try carry(move e)) {
+        .Err(e) => {
+            mark_broken(connection, id)
+            fail e
+        }
+        .Ok(x) => {
+            let done: Errand = move x
+            if done.session.try_pop() is .Some(s) { mine.push_linear(move s) }
+            let (failure, count): (Option<client.Error>, u64) = (done.failure.clone(), done.count)
+            end_errand(move done)
+            if failure is .Some(e) { fail e.clone() }
+            count
+        }
+    }
+}
