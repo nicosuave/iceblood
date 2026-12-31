@@ -31,3 +31,8 @@ files go in `fts` and `hn` in the temporary directory.
 - `measure_bounds.py PARQUET [COLUMN]` simulates what a ranking has to read: how many blocks reach the bar by our bounds and by
   their true best, and the bytes of lists that may be read only at candidates. For [the second review](../../docs/research/search-second-review.md),
   40 seconds over the comments of `hn.py` in one file; needs numpy and pyarrow.
+- `searchbench_make.py DIR [GROUPS] [first|spread]` gets a sample of the logs of [SearchBench](https://github.com/quickwit-oss/searchbench),
+  448 MB and 9.9 million rows by default. `searchbench.py load BIN LAKE SOURCE` makes the table and its index, `check BIN LAKE SOURCE` compares
+  the answers of its 92 queries with DuckDB and with BM25 written again, and tells which of them the index serves, and
+  `run OUT.json LAKE NAME=BIN..` times them cold and hot for several builds: on a local disk, with `S3SIM` on simulated S3, or on S3.
+  The queries are in `searchbench.sql`, with those that we can't express or rank otherwise.

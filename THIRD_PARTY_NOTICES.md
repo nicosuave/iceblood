@@ -148,6 +148,15 @@ public domain.
 | --- | --- |
 | `tests/adbc/validation/queries/` | Parts of the test cases of the same names in `adbc_drivers_validation/queries/`, changed for iceblood's types |
 
+## SearchBench
+
+<https://github.com/quickwit-oss/searchbench> at 1c980fe. Copyright 2026 SereneDB GmbH. Apache License 2.0, whose text is in
+[`LICENSE.txt`](tests/adbc/validation/queries/LICENSE.txt). Its queries derive in part from [TextBench](https://github.com/ClickHouse/TextBench), also Apache License 2.0.
+
+| File | Adapted from |
+| --- | --- |
+| `tests/fts/searchbench.sql` | `clickhouse/queries.sql` and, for Q33 to Q53, `elastic/queries.dsl`, written in iceblood's functions |
+
 ## License texts
 
 ### MIT License
