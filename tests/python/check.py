@@ -158,6 +158,15 @@ def check_reading():
         assert r.fetchone() == (0,) and r.fetchmany(3) == [(1,), (2,), (3,)] and next(r) == (4,)
         assert r.rowcount == 10 and r.columns == ["i"] and r.types == ["BIGINT"]
         assert r.fetchall() == [(i,) for i in range(5, 10)] and r.fetchall() == [] and r.fetchone() is None
+        # Arrow readers start where tuple reads leave off, even within a batch.
+        r = c.sql("SELECT i FROM range(4) r(i)")
+        assert r.fetchone() == (0,)
+        assert r.arrow().column("i").to_pylist() == [1, 2, 3]
+        r = c.sql("SELECT i FROM range(4) r(i)")
+        assert r.fetchmany(2) == [(0,), (1,)]
+        batches = r.fetch_record_batch()
+        assert r.fetchone() is None
+        assert batches.read_all().column("i").to_pylist() == [2, 3]
         # A result outlives the statements after it.
         many = c.sql("SELECT i FROM range(3000000) r(i)")
         assert many.fetchone() == (0,)

@@ -24,6 +24,8 @@ class Result:
         self._error = None
         self._taken = False
         self._tuples = iter(())
+        self._tuple_batch = None
+        self._tuple_offset = 0
         self._types = list(types)
         self._schema = schema if schema is not None else pa.schema([])
         self._rows = rows
@@ -71,6 +73,10 @@ class Result:
         if self._taken:
             raise InterfaceError("the result was read already: run the statement again, or keep what the first call returned")
         self._taken = True
+        if self._tuple_batch is not None and self._tuple_offset < self._tuple_batch.num_rows:
+            self._batches.appendleft(self._tuple_batch.slice(self._tuple_offset))
+        self._tuple_batch = None
+        self._tuples = iter(())
 
     # ---- Whole results ----
 
@@ -121,13 +127,17 @@ class Result:
         return self
 
     def __next__(self):
+        if self._taken:
+            raise StopIteration
         while True:
             for row in self._tuples:
+                self._tuple_offset += 1
                 return row
-            batch = self._next_batch()
-            if batch is None:
+            self._tuple_batch = self._next_batch()
+            if self._tuple_batch is None:
                 raise StopIteration
-            self._tuples = self._rows_of(batch)
+            self._tuple_offset = 0
+            self._tuples = self._rows_of(self._tuple_batch)
 
     def fetchone(self):
         return next(self, None)

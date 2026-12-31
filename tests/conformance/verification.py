@@ -24,9 +24,7 @@ SENTINEL = '/tmp/iceberg-verification'
 LINEAGE = [{'id': 2147483540, 'name': '_row_id', 'type': 'long'}, {'id': 2147483539, 'name': '_last_updated_sequence_number', 'type': 'long'}]
 
 # Fields iceblood can't give yet, by table, with why. Rows are compared without them, and they are counted apart.
-UNREAD = {
-    'v3/row-lineage-parquet-data': ({2147483540, 2147483539}, "iceberg_scan exposes no virtual columns: _row_id, _last_updated_sequence_number"),
-}
+UNREAD = {}
 # Tables not compared at all yet, with why.
 SKIPPED = {
     'v3/variant-parquet-data': "the corpus' tagged variant encoding isn't mapped from Parquet's yet",
