@@ -1,0 +1,109 @@
+namespace client
+
+priv const OWNER_QUERY: str = "0123456789abcdef0123456789abcdef"
+priv const OWNER_BLOCK: str = "/v1/shuffle/0123456789abcdef0123456789abcdef/block/0/0123456789abcdef0123456789abcdef/1/0"
+
+test "shuffle targets and returned directories stay within the protocol" {
+    for path in ["/v1/query", "http://peer/v1/shuffle/q", "/v1/shuffle/../query", "/v1/shuffle/%2e", "/v1/shuffle/q\r\nX: 0", "/v1/shuffle/q?x"] {
+        assert !shuffle_path(path)
+    }
+    let open = "/v1/shuffle/$OWNER_QUERY/open"
+    let dir = "iceblood-shuffle-$OWNER_QUERY"
+    for wrong in ["ok", "$dir", "//$dir", "/x/../$dir", "/x/*/$dir", "/\0/$dir", "/$dir\n", "/iceblood-shuffle-another"] {
+        assert (try shuffle_answer(open, Answer { status: 200, body: std.bytes.of_str(wrong) })) is .Err(_)
+    }
+    assert (try shuffle_answer(OWNER_BLOCK, Answer { status: 200, body: std.bytes.of_str("/$dir") })) is .Err(_)
+}
+
+test "only a readiness poll accepts wait or canonical counts within the shuffle receipt limits" {
+    let ready = "/v1/shuffle/$OWNER_QUERY/ready/12/$OWNER_QUERY/1"
+    let seal = "/v1/shuffle/$OWNER_QUERY/seal/12/$OWNER_QUERY/1/3/1/12"
+    for text in ["wait", "0/0/0", "3/1/12", "8192/8192/137438953472"] {
+        let a = Answer { status: 200, body: std.bytes.of_str(text) }
+        assert shuffle_answer(ready, a)? == text
+        assert (try shuffle_answer(seal, a)) is .Err(_)
+        assert (try shuffle_answer(OWNER_BLOCK, a)) is .Err(_)
+    }
+    for text in ["ok", "wait\n", "3/1/12\n", "3/1", "3/1/12/0", "3/01/12", "-1/1/12",
+        "0/0/1", "1/0/0", "1/2/24", "8193/8193/98316", "1/1/11", "1/1/16777217",
+        "9223372036854775808/1/12", "18446744073709551616/1/12"] {
+        assert (try shuffle_answer(ready, Answer { status: 200, body: std.bytes.of_str(text) })) is .Err(_)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Receipt { Accepted, Redirect, TooLong, Lost, Late }
+
+priv fn sample_block() -> Vec<u8> { ['P', 'A', 'R', '1', 0, 255, 13, 10, 'P', 'A', 'R', '1'] }
+
+/// Discovery, opening the query and delivering a binary block must share a connection.
+priv layer Owner(door: i32, receipt: Receipt): std.sys.Net needs { std.sys.Net, std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let idle: std.sync.Atomic<i64> = std.sync.Atomic.new(-1i64)
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if from + n < tx.len() { return n }
+        let now = std.sim.ClockCtrl.peek_ns()
+        let previous = idle.load(.Acquire)
+        let peer = if previous >= 0 { previous.to_i32() } else { std.sim.NetCtrl.accept(door, true, now, false)? }
+        let req = std.sim.NetCtrl.recv_chunk(peer, 65536, now, std.sim.NetDecision {})?
+        let info = "{\"name\":\"iceblood\",\"version\":\"test\",\"protocol\":1}"
+        let dir = "/tmp/iceblood-shuffle-$OWNER_QUERY"
+        let last = true
+        let response = if std.bytes.starts_with(req, "GET /proxy/v1/server ") {
+            last = false
+            "HTTP/1.1 200 OK\r\nContent-Length: ${info.len()}\r\n\r\n$info"
+        } else if previous >= 0 && std.bytes.starts_with(req, "POST /proxy/v1/shuffle/$OWNER_QUERY/open ") && header_value(req, "content-length") == .Some("0") {
+            last = false
+            "HTTP/1.1 200 OK\r\nContent-Length: ${dir.len()}\r\n\r\n$dir"
+        } else if previous >= 0 && std.bytes.starts_with(req, "POST /proxy$OWNER_BLOCK ") &&
+            header_value(req, "authorization") == .Some("Bearer secret") && header_value(req, "content-length") == .Some("12") &&
+            header_value(req, "content-type") == .Some("application/octet-stream") && std.bytes.ends_with(req, sample_block()) {
+            match receipt {
+                .Accepted | .Late => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n"
+                .Redirect => "HTTP/1.1 307 Redirect\r\nLocation: http://other/\r\nContent-Length: 2\r\n\r\nok"
+                .TooLong => "HTTP/1.1 200 OK\r\nContent-Length: 4097\r\n\r\n"
+                .Lost => ""
+            }
+        } else { "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n" }
+        if response.len() > 0 { let _ = std.sim.NetCtrl.send_chunk(peer, std.bytes.of_str(response), now, std.sim.NetDecision {})? }
+        if last {
+            std.sim.NetCtrl.close(peer, now)?
+            if receipt == .Late { std.sim.ClockCtrl.advance(CALL_NS) }
+        } else { idle.store(peer.to_i64(), .Release) }
+        n
+    }
+    ..
+}
+
+test "one authenticated shuffle POST requires an on-time acknowledgement and never replays a lost one" {
+    for receipt in [Receipt.Accepted, Receipt.Redirect, Receipt.TooLong, Receipt.Lost, Receipt.Late] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, std.sys.TlsRoots.Empty } {
+            std.sim.Env.seed(1)
+            std.sys.DnsTable.set("store", ["127.0.0.1"])
+            let door = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(8123), std.sys.ListenOptions {})?
+            provide { Owner(door, receipt) } {
+                let (c, _) = Client.connect(Config { url: "http://store:8123/proxy", token: "secret" })?
+                defer c.close()
+                let flag = std.sync.Atomic.new(true)
+                let halt = Cancellation { query: flag, stage: flag }
+                assert (try c.shuffle(OWNER_BLOCK, sample_block(), .Some(halt))) is .Err(Error { kind: .Cancelled, .. })
+                if receipt == .Accepted {
+                    let large = Vec.filled<u8>(16_777_217, 0)
+                    assert (try c.shuffle(OWNER_BLOCK, large)) is .Err(Error { kind: .Invalid, .. })
+                }
+                assert c.shuffle("/v1/shuffle/$OWNER_QUERY/open", "")? == "/tmp/iceblood-shuffle-$OWNER_QUERY"
+                let result = try c.shuffle(OWNER_BLOCK, sample_block())
+                match receipt {
+                    .Accepted => assert result is .Ok("ok")
+                    .Redirect => assert result is .Err(Error { status: 307, .. })
+                    .TooLong => assert result is .Err(Error { kind: .Internal, .. })
+                    .Lost => assert result is .Err(Error { kind: .Io, .. })
+                    .Late => assert result is .Err(Error { kind: .Timeout, .. })
+                }
+                assert c.resent == 0
+            }
+            std.sim.NetCtrl.close(door, std.sim.ClockCtrl.peek_ns())?
+            assert std.sim.NetCtrl.open_socket_count() == 0
+        }
+    }
+}

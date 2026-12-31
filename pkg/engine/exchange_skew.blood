@@ -1,0 +1,102 @@
+/// A shared directory lets a second worker read an immutable partition. Split
+/// only the probe of a terminal join. Each producer's runs form one unit of
+/// work, including every duplicate. The complete matching build travels with
+/// each slice. A FULL join would emit unmatched build rows more than once.
+namespace engine
+
+priv fn skew_candidate(plan: ExchangePlan, routes: Vec<Vec<Destination>>) -> Option<u64> {
+    if plan.kind != "join" || plan.inputs.len() != 2 || plan.null_aware ||
+        !(plan.join is .Inner | .Left | .Semi | .Anti) || plan.reduction.len() > 0 ||
+        routes.len() < 2 || plan.inputs[1].types.contains(.Text) { return .None }
+    let sizes: Vec<u64> = [s[0].rows for s in routes]
+    let hot: u64 = 0
+    for i in 1..sizes.len() { if sizes[i] > sizes[hot] { hot = i } }
+    sizes.sort()
+    let median = sizes[(sizes.len() - 1) / 2]
+    let rows = routes[hot][0].rows
+    if rows < EXCHANGE_ROWS || rows <= std.u64.saturating_mul(median, 2) { return .None }
+    if routes[hot][1].rows == 0 && (plan.join is .Inner | .Semi) { return .None }
+    .Some(hot)
+}
+
+priv struct SkewSplit {
+    priv owners: Vec<u64>,
+    priv parts: Vec<Vec<u64>>,
+    priv peak: u64,
+    priv extra: u64,
+}
+
+/// Start with the existing load on every other destination. Assign whole
+/// producer contributions, largest first. Charge every additional build copy
+/// against one shared limit, even if the copies land on different machines.
+priv fn skew_split(sizes: Vec<u64>, move load: Vec<u64>, hot: u64, charge: u64, budget: u64) -> Option<SkewSplit> {
+    let order: Vec<u64> = [i for i in 0..sizes.len() if sizes[i] > 0]
+    if order.len() < 2 || charge > budget { return .None }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { sizes[b].cmp(sizes[a]) })
+    let before = load[hot]
+    load[hot] = 0
+    let out = SkewSplit { owners: [hot], parts: [[]], peak: 0, extra: 0 }
+    for i in order {
+        let least = hot
+        for j in out.owners { if load[j] < load[least] { least = j } }
+        if budget - out.extra >= charge {
+            for j in 0..load.len() { if load[j] < load[least] { least = j } }
+        }
+        if !out.owners.contains(least) {
+            out.owners.push(least)
+            out.parts.push([])
+            out.extra += charge
+        }
+        let slot = place_in(out.owners, least)?
+        out.parts[slot].push(i)
+        load[least] = std.u64.saturating_add(load[least], sizes[i])
+    }
+    for rows in load { out.peak = std.num.max(out.peak, rows) }
+    if out.owners.len() < 2 || out.peak > before - before / 8 { return .None }
+    .Some(move out)
+}
+
+/// The barrier has already checked every receipt against its producer task.
+/// Route validation still uses the original logical owner on every helper.
+priv fn split_skew(plan: ExchangePlan, routes: Vec<Vec<Destination>>, producers: Vec<ExchangeTask>,
+    made: Vec<ExchangeReply>, room: u64, mut owners: Vec<ExchangeTask>, mut trace: Vec<str>) fails { exec.Error }
+{
+    let .Some(hot) = skew_candidate(plan, routes) else { return }
+    let build: view Destination = routes[hot][1]
+    let probe = routes[hot][0].rows
+    let charge = broadcast_charge(build.rows, std.u64.saturating_mul(build.rows, 9 * plan.inputs[1].types.len()))
+    let budget = std.num.min(room, std.u64.saturating_mul(probe, plan.inputs[0].types.len()))
+    let sizes: Vec<u64> = []
+    for i in 0..producers.len() {
+        let .Some(s) = made[i].spill else { fail wrong("missing skew partition") }
+        sizes.push(if producers[i].input == .Some(0) { s.rows[hot] } else { 0 })
+    }
+    let loads: Vec<u64> = [s[0].rows for s in routes]
+    let .Some(split) = skew_split(sizes, move loads, hot, charge, budget) else { return }
+    let slices: Vec<Vec<Destination>> = []
+    let total: u64 = 0
+    for part in split.parts {
+        let left = Destination {}
+        for i in part {
+            let .Some(s) = made[i].spill else { fail wrong("missing skew partition") }
+            left.files.append_cloned(s.paths[hot])
+            left.rows += s.rows[hot]
+        }
+        total += left.rows
+        slices.push([move left, build.to_owned()])
+    }
+    if total != probe { fail wrong("lost skew partition rows") }
+    let tasks = owner_tasks(plan, slices)?
+    if tasks.len() != split.owners.len() { fail wrong("incomplete skew partition") }
+    let kept: Vec<ExchangeTask> = []
+    for task in move std.mem.take(mut owners) {
+        if task.worker != hot { kept.push(move task) }
+    }
+    for i in 0..tasks.len() {
+        tasks[i].logical_owner = .Some(hot)
+        tasks[i].worker = split.owners[i]
+    }
+    for task in move tasks { kept.push(move task) }
+    owners = move kept
+    trace.push("exchange skew: owner $hot, $probe probe rows, ${split.owners.len()} slices, ${split.peak} peak probe rows, ${split.extra} extra build bytes charged")
+}

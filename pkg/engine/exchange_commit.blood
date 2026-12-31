@@ -1,0 +1,205 @@
+/// S3 workers write immutable data under their granted warehouse. Only
+/// the coordinator selects winning files and publishes Iceberg metadata.
+namespace engine
+
+priv fn table_exchange(r: Runner, s: Statement, fields: Vec<tabular.Field>, sink: TableSink, workers: u64)
+    -> Option<ExchangePlan> needs { std.tasks.Tasks }
+{
+    if !can_distribute(s, r) || s.shared.len() > 0 || s.params.len() > 0 || s.output.len() != fields.len() ||
+        has_twice(s.output) || s.output.len() == 0 || s.output.len() > WORKER_COLUMNS { return .None }
+    // Bind in target order, even for a projection that permutes the columns.
+    let side = exchange_side(r, s.plan, s.output, workers)?
+    if side.ids != s.output || side.types.len() != fields.len() { return .None }
+    for i in 0..fields.len() {
+        let .Ok(t) = try stored_type(side.types[i]) else { return .None }
+        if t != fields[i].typ || fields[i].inside || fields[i].nested.len() > 0 { return .None }
+    }
+    side.keys = if sink.partitions.len() > 0 { sink.partitions.clone() } else { [0] }
+    let types = side.types.clone()
+    .Some(ExchangePlan { inputs: [move side], kind: "write", ids: s.output.clone(), types: move types, items: [], tail: "" })
+}
+
+/// One writer per scan for unpartitioned tables. For identity partitions,
+/// first route all rows for each partition to a single worker.
+priv fn write_wave(w: WorkerPool, root: str, plan: ExchangePlan, sink: TableSink, cx: exec.Context, pool: objstore.Pool)
+    -> Vec<ExchangeReply> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let buckets = exchange_buckets(w.urls.len())
+    let tasks = producer_tasks(plan, w.exchange_bytes)
+    let partitioned = sink.partitions.len() > 0
+    if partitioned {
+        let first = exchange_wave(w, root, tasks, plan, buckets, cx, pool)?
+        let routes = destinations(tasks, first, w.urls.len(), 1, buckets)?
+        let quota = (w.exchange_bytes - exchange_totals(first).bytes) / w.urls.len()
+        tasks.clear()
+        for i in 0..routes.len() {
+            let d: view Destination = routes[i][0]
+            if d.rows == 0 { continue }
+            let sql = "SELECT * FROM ${partition_source(d, "l", plan.types)}"
+            if sql.len() > 524_288 { fail wrong("distributed writer SQL exceeds 512 KiB") }
+            tasks.push(ExchangeTask { sql: move sql, worker: i, max_rows: d.rows, types: plan.types.clone(), input: .Some(0), quota: quota })
+        }
+    }
+    for task in mut tasks { task.table_sink = .Some(sink.clone()) }
+    let made = exchange_wave(w, root, tasks, plan, buckets, cx, pool)?
+    if made.len() != tasks.len() { fail wrong("missing table writer") }
+    for i in 0..made.len() {
+        if partitioned && made[i].rows != tasks[i].max_rows { fail wrong("distributed table writer lost rows") }
+    }
+    move made
+}
+
+priv fn verified_files(made: Vec<ExchangeReply>, o: ledger.Open, sink: TableSink, pool: objstore.Pool, mut deps: Vec<WriteDependency>)
+    -> Vec<iceberg.FileRecord> needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    let .Some(spec) = o.table.spec(o.spec_id()) else { fail said("missing writer partition spec") }
+    let out: Vec<iceberg.FileRecord> = []
+    for reply in made {
+        let .Some(s) = reply.spill else { fail said("missing distributed table files") }
+        if !s.closed || s.failed || s.rows.len() == 0 || s.rows[0] != reply.rows || s.paths.len() != s.rows.len() {
+            fail said("incomplete distributed table write")
+        }
+        let files: Vec<(str, u64)> = []
+        let bytes = s.bytes
+        let direct = sink.data_root.len() > 0
+        if direct && s.final_files.len() != s.paths[0].len() { fail said("missing final table receipts") }
+        for k in 0..s.paths[0].len() {
+            let path: view str = s.paths[0][k]
+            let size = if direct { s.final_files[k].bytes } else {
+                let st = std.sys.Fs.stat(path) catch { e => fail said("stat distributed file: $e") }
+                st.len
+            }
+            if size == 0 || size > bytes { fail said("invalid distributed table file size") }
+            bytes -= size
+            files.push((path.to_owned(), size))
+        }
+        let measures = if direct { final_measures(s, o.table, mut deps)? } else { measure_files(files, o.table, pool) }
+        let rows = reply.rows
+        for i in 0..files.len() {
+            let m: Measured = match measures[i] { .Ok(x) => x.clone(), .Err(e) => fail e.clone() }
+            if !m.ids || m.has != sink.ids || m.rows <= 0 || m.rows.to_u64() > rows { fail said("invalid distributed table footer") }
+            rows -= m.rows.to_u64()
+            for k in 0..sink.ids.len() {
+                if sink.required[k] && of_id(m.nulls, sink.ids[k]) != .Some(0) { fail said("missing required values in distributed file") }
+            }
+            let f = Offered { url: files[i].0.clone(), size: files[i].1, keys: [] }
+            let part = partition_of(o, spec, f, m, [])?
+            let record = iceberg.FileRecord { url: f.url.clone(), partition: move part, rows: m.rows, size: f.size.to_i64(), order: .Some(0) }
+            take_measures(mut record, m, o.table)
+            out.push(move record)
+        }
+        if bytes != 0 || rows != 0 { fail said("distributed table totals differ from receipt") }
+    }
+    move out
+}
+
+/// Copy in bounded parts. An attempt directory may live on another device
+/// or the table itself may be on object storage.
+priv fn publish_data(path: str, size: u64, url: str, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let u = objstore.Upload.new(url, objstore.SMALL_PART_BYTES) catch { e => fail said(objstore.error_text(e)) }
+    let copied: Result<(), Error> = try {
+        let at: u64 = 0
+        while at < size {
+            check_stopped(pool)?
+            let n = std.num.min(objstore.SMALL_PART_BYTES, size - at)
+            let bytes = local_part(path, at, n)?
+            u.add(pool, move bytes) catch { e => fail said(objstore.error_text(e)) }
+            at += n
+        }
+    }
+    if copied is .Err(e) { u.drop(pool); fail e.clone() }
+    u.finish(pool) catch { e => fail said(objstore.error_text(e)) }
+}
+
+priv fn stage_table(w: WorkerPool, id: str, plan: ExchangePlan, sink: TableSink, cx: exec.Context, o: ledger.Open,
+    pool: objstore.Pool, base: str, mut urls: Vec<str>) -> (Vec<iceberg.FileRecord>, u64, Vec<WriteDependency>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let durable = w.durable_id.len() > 0
+    let root = if durable { w.checkpoint_root() } else { "${w.exchange_dir}/iceblood-exchange-$id" }
+    if !durable {
+        std.sys.Fs.create_dir_mode(root, 0o700) catch { e => fail said("cannot create table exchange: $e") }
+        pool.spills_to(root)
+    }
+    let records: Result<(Vec<iceberg.FileRecord>, u64, Vec<WriteDependency>), Error> = try {
+        let made = write_wave(w, root, plan, sink, cx, pool) catch { e => fail located("", e) }
+        let deps: Vec<WriteDependency> = []
+        let files = verified_files(made, o, sink, pool, mut deps)?
+        if w.on_objects() { return (move files, made.len(), move deps) }
+        for f in mut files {
+            let url = "$base-distributed-$id-${urls.len()}.parquet"
+            urls.push(url.clone())
+            publish_data(f.url, f.size.to_u64(), url, pool)?
+            if durable {
+                let copy = write_dependency(url, pool)?
+                let digest = file_sum(f.url, f.size.to_u64()) catch { e => fail located("", e) }
+                if copy.size != f.size.to_u64() || copy.digest != digest { fail said("durable write file changed on upload") }
+                deps.push(move copy)
+            }
+            f.url = move url
+        }
+        (move files, made.len(), move deps)
+    }
+    if !durable { std.sys.Fs.remove_tree(root) catch { e => fail said("cannot close table exchange: $e") } }
+    records?
+}
+
+/// Once commit_files takes ownership it alone decides whether cleanup is
+/// legal. An unknown outcome must keep every potentially referenced file.
+priv fn distributed_fill(j: Job, mut o: ledger.Open, p: Prepared, fields: Vec<tabular.Field>, shape: Layout,
+    mut lake: Lake, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let .Some(workers) = j.limits.distributed else { return .None }
+    let w: view WorkerPool = workers.view()
+    if !w.distributed_writes || w.stream_shuffle || (j.limits.in_order && w.durable_id.len() == 0) || lake.in_turn() || lake.access.enabled ||
+        j.collation.len() > 0 || lake.numbers.len() > 0 || o.table.rules.len() > 0 || j.limits.memory == std.u64.MAX ||
+        shape.opt != (pqwrite.Options {}) || shape.sorted.len() > 0 || shape.blooms.len() > 0 { return .None }
+    let (_, order) = o.sort_order() catch { e => fail ledger_error(e) }
+    if order.len() > 0 { return .None }
+    let parts: Vec<u64> = []
+    for x in splits_of(o, fields)? {
+        if x.transform != .Identity || x.typ != .Long || parts.contains(x.column) { return .None }
+        parts.push(x.column)
+    }
+    let sink = TableSink { data_root: if w.on_objects() { table_data_root(o)? } else { "" }, ids: [f.id for f in fields], names: [f.name.clone() for f in fields],
+        required: [f.required for f in fields], partitions: move parts, target: shape.most_bytes }
+    let stats = read_stats(p.statement, p.tables, pool, j.limits.scan.takes(.Counts)) catch { e => fail located("", e) }
+    let cx = exec.Context.new(j.limits.scan.workers)
+    cx.limit_memory(j.limits.memory, j.limits.dir)
+    let r = new_runner(p.statement, p.tables, move stats, move cx, j.limits.scan)
+    defer r.ctx.close()
+    if w.native_fragments { r.distributed = j.limits.distributed.clone() }
+    let .Some(plan) = table_exchange(r, p.statement, fields, sink, w.urls.len()) else { return .None }
+    if !exchange_fits(r.ctx, plan) { return .None }
+    check_commit_write(lake, o.name)?
+    if w.durable_id.len() > 0 {
+        let base = write_base(o)?
+        for snap in o.snaps() catch { e => fail ledger_error(e) } {
+            if snap.summary.text("iceblood.exchange-id") == .Some(w.durable_id.clone()) {
+                fail said("write ID already appears in this table without its decision")
+            }
+        }
+        pin_exchange_inputs(w, p.tables, pool) catch { e => fail located("", e) }
+        bind_journal(w, JournalEntry { name: "write-base", attempt: w.generation.clone() }, base, pool) catch { e => fail located("", e) }
+        if w.on_objects() { queue_cleanup(w, o.table.location, pool)? }
+    }
+    preflight_exchange(w, pool) catch { e => fail located("", e) }
+    let id = client.new_query_id() catch { e => fail located("", remote_error(e)) }
+    let urls: Vec<str> = []
+    let (files, writers, deps) = stage_table(w, id, plan, sink, r.ctx, o, pool, shape.base, mut urls) catch { e => {
+        pool.remove_all(urls) ?? ()
+        fail e
+    } }
+    let rows: u64 = 0
+    for f in files { rows += f.rows.to_u64() }
+    if w.durable_id.len() > 0 {
+        let work = ledger.Work { operation: "append", spec_id: o.spec_id(), added: move files, pinned: true,
+            notes: [("iceblood.exchange-id", w.durable_id.clone()), ("iceblood.writer-tasks", "$writers"), ("iceblood.exchange-rows", "$rows")] }
+        decide_write(w, mut o, work, rows, move deps, pool)?
+    } else if rows > 0 {
+        let work = ledger.Work { operation: "append", spec_id: o.spec_id(), added: move files, pinned: true,
+            notes: [("iceblood.exchange-id", id.clone()), ("iceblood.writer-tasks", "$writers")] }
+        commit_files(mut o, work, [], mut lake, pool)?
+    } else if o.is_coming() { commit_none(mut o, mut lake, pool)? }
+    .Some(rows)
+}

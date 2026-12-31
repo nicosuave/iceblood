@@ -1,0 +1,87 @@
+/// A row outside a local Top-K has at least K predecessors globally. Apply
+/// this rule only after the owner has computed the row's final sort values.
+namespace engine
+
+priv fn rankable_owner(r: Runner, p: Plan, workers: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    match p {
+        .Aggregate { input, agg } => {
+            if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
+            let pipe = exchange_pipe(r, input)?
+            let .Scan(d) = pipe.source else { return .None }
+            let items: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in agg.keys if e.op != .Col || e.v.to_u64() != id]
+            if items.len() > 0 { pipe.steps.push(.Compute { items: move items }) }
+            let end: exec.Finish = .Aggregate { keys: [id for (id, _) in agg.keys], aggs: agg.aggs.clone(), sets: [], grouping: [] }
+            let pipeline = exec.Pipeline { source: source_of(r, pipe), steps: move pipe.steps, finish: move end }
+            exchange_group(r, pipeline, d.table, workers)
+        }
+        .Join { left, right, join } => exchange_pair(r, left, right, join, p.outputs(), workers),
+        .Region { inner } => exchange_join(r, inner, [], workers),
+        .Window { input, calls } => exchange_window(r, input, [], calls, .None, workers),
+        _ => .None,
+    }
+}
+
+/// Flatten aliases and constants so a chain of projections can be restored in
+/// one compute step. A filter on rank or HAVING could change the winners.
+priv fn rank_source(r: Runner, input: Plan, workers: u64) -> Option<(ExchangePlan, Vec<(u64, exec.Ex)>)> needs { std.tasks.Tasks } {
+    let .Project { input: below, items } = input else { return .Some((rankable_owner(r, input, workers)?, [])) }
+    let (plan, inner) = rank_source(r, below, workers)?
+    .Some((move plan, rank_aliases(items, inner)?))
+}
+
+priv fn rank_aliases(items: Vec<(u64, exec.Ex)>, inner: Vec<(u64, exec.Ex)>) -> Option<Vec<(u64, exec.Ex)>> {
+    let aliases: Vec<(u64, exec.Ex)> = []
+    for (id, e) in items {
+        if !(e.op is .Col | .Const | .Null) { return .None }
+        let term = e.clone()
+        if e.op == .Col {
+            for (k, expr) in inner {
+                if e.v.to_u64() != k { continue }
+                if e.typ != expr.typ { return .None }
+                term = expr.clone()
+                break
+            }
+        }
+        if term.op != .Col || id != term.v.to_u64() { aliases.push((id, move term)) }
+    }
+    .Some(move aliases)
+}
+
+priv fn exchange_top(r: Runner, input: Plan, keys: Vec<exec.SortKey>, most: u64, workers: u64) -> Option<(ExchangePlan, Vec<(u64, exec.Ex)>)> needs { std.tasks.Tasks } {
+    if most == 0 || most > PARTIAL_GROUPS || keys.len() == 0 { return .None }
+    let (plan, aliases) = rank_source(r, input, workers)?
+    .Some((rank_owner(move plan, aliases, keys, most)?, move aliases))
+}
+
+priv fn rank_owner(move plan: ExchangePlan, aliases: Vec<(u64, exec.Ex)>, keys: Vec<exec.SortKey>, most: u64) -> Option<ExchangePlan> {
+    if plan.types.len() >= 64 { return .None }
+    let terms: Vec<str> = []
+    for k in keys {
+        let id: u64 = k.id
+        for (alias, e) in aliases {
+            if alias != id { continue }
+            id = if e.op == .Col { e.v.to_u64() } else { std.u64.MAX }
+            break
+        }
+        if id == std.u64.MAX { continue }
+        let i = place_in(plan.ids, id)?
+        let direction: str = if k.descending { "DESC" } else { "ASC" }
+        let nulls: str = if k.nulls_first { "FIRST" } else { "LAST" }
+        if std.mem.take(mut plan.receiver) is .Some(spec) {
+            spec.order.push(ReceiverOrder { column: i, descending: k.descending, first: k.nulls_first })
+            plan.receiver = .Some(move spec)
+        }
+        terms.push("${i + 1} $direction NULLS $nulls")
+    }
+    if terms.len() == 0 { return .None }
+    if plan.kind == "group" {
+        // Keep the accounting check even when most groups never cross the wire.
+        let i = plan.items.len() - 1
+        plan.items[i] = "CAST(sum(count(*)) OVER () AS BIGINT) AS c$i"
+    }
+    plan.items.push("count(*) OVER () AS c${plan.items.len()}")
+    plan.types.push(.Int)
+    plan.top = most
+    plan.ranking = std.text.join(terms, ", ")
+    .Some(move plan)
+}

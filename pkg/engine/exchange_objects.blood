@@ -1,0 +1,148 @@
+/// Only the elected coordinator publishes a winner. Workers can create
+/// immutable run objects and a receipt in a private attempt namespace.
+namespace engine
+
+@derive(std.Json)
+priv struct RunInventory {
+    pub attempt: str,
+    pub counts: Vec<u64>,
+    pub runs: Vec<u64>,
+    pub files: Vec<SavedFile>,
+}
+
+priv fn put_checkpoint(pool: objstore.Pool, url: str, path: str, size: u64)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if size <= objstore.SMALL_PART_BYTES {
+        let data = std.sys.Fs.read(path) catch { e => fail .Disk { what: "read checkpoint: $e" } }
+        if data.len() != size { fail wrong("checkpoint file changed") }
+        let made = pool.put_new(url, data) catch { e => fail store_error(e) }
+        if !made { fail wrong("checkpoint object already exists") }
+    } else {
+        // Multipart completion has a separate request. Reserve its unique
+        // name once so even a duplicate invocation cannot replace the data.
+        let claimed = pool.compare_object("$url.claim", "", [1]) catch { e => fail store_error(e) }
+        if !claimed { fail wrong("checkpoint upload already claimed") }
+        publish_data(path, size, url, pool) catch { e => fail .Disk { what: reason(e) } }
+    }
+}
+
+/// Hash bounded ranges even when no local copy is needed.
+priv fn get_checkpoint(pool: objstore.Pool, url: str, path: str, f: SavedFile)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let len = pool.size_beside(url) catch { e => fail store_error(e) }
+    if len != f.bytes { fail wrong("wrong checkpoint object size") }
+    if path.len() > 0 {
+        let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail .Disk { what: "cannot stage recovered file: $e" } }
+        std.sys.Fs.close(move fd) catch { e => fail .Disk { what: "cannot close recovered file: $e" } }
+    }
+    let h = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < len {
+        if pool.stopped() { fail .Scan { error: .Cancelled } }
+        let n = std.num.min(1_048_576, len - at)
+        let blocks = pool.read_frozen_ranges([url.clone()], [objstore.Range { off: at, len: n }]) catch { e => fail store_error(e) }
+        if blocks.len() != 1 || blocks[0].len() != n { fail wrong("short checkpoint range") }
+        h.update(blocks[0])
+        if path.len() > 0 {
+            let fd = std.sys.Fs.open(path, .Append) catch { e => fail .Disk { what: "cannot append recovered file: $e" } }
+            let wrote = try std.sys.Fs.write_all(fd, blocks[0])
+            std.sys.Fs.close(move fd) catch { e => fail .Disk { what: "cannot close checkpoint: $e" } }
+            if wrote is .Err(e) { fail .Disk { what: "cannot stage checkpoint: $e" } }
+        }
+        at += n
+    }
+    if std.enc.hex_str(h.finish()) != f.digest { fail wrong("wrong checkpoint object checksum") }
+}
+
+priv fn upload_runs(s: ExchangeSpill, url: str, id: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if !s.closed || s.failed || s.streaming { fail wrong("incomplete object writer") }
+    let inv = RunInventory { attempt: id.clone(), counts: s.rows.clone(), runs: [], files: [] }
+    for d in 0..s.paths.len() {
+        inv.runs.push(s.paths[d].len())
+        for k in 0..s.paths[d].len() {
+            let path: view str = s.paths[d][k]
+            let f = file_info(path)?
+            put_checkpoint(pool, "$url/runs/$d-$k.parquet", path, f.bytes)?
+            inv.files.push(move f)
+        }
+    }
+    let _ = put_inventory(pool, url, inv)?
+}
+
+priv fn put_inventory(pool: objstore.Pool, url: str, inv: RunInventory)
+    -> Vec<u8> needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let bytes = std.bytes.of_str(std.json.encode(inv))
+    if bytes.len() > RECORD_LIMIT { fail wrong("exchange run inventory too large") }
+    let ok = pool.put_new("$url/inventory", bytes) catch { e => fail store_error(e) }
+    if !ok { fail wrong("duplicate object inventory") }
+    std.crypto.sha256(bytes)[0..32].to_vec()
+}
+
+priv fn object_partition(root: str, p: PartitionRequest, id: str, width: u64, mut l: Lake, pool: objstore.Pool, most: Limits)
+    -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let dir = "$root/iceblood-work-$id"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail said("cannot claim object scratch: $e") }
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    std.sys.Fs.create_dir_mode("$dir/runs", 0o700) catch { e => fail said("cannot create object runs: $e") }
+    let a = execute_task(p.statement, [], mut l, pool, most, .None, p.operators)?
+    defer a.close()
+    let s = partition_layout(p, "$dir/runs", width, a.types)?
+    if p.retain is .Some(_) {
+        s.retained = .Some(retain_owner(p, width)?)
+        s.retained_id = id.clone()
+    }
+    if p.table_sink is .Some(sink) {
+        let fields = table_sink_fields(sink, a)?
+        let table = tabular.Table { location: "", version: 2, fields: move fields, past: [], specs: [], snapshot: .None, aliases: [] }
+        let files = stage_table_files(mut a, mut s, p.max_rows, sink, pool, most)?
+        let hash = upload_table_files(s, p, sink, id, files, table, pool)?
+        s.inventory_hash = move hash
+        return partition_receipt(s, 0)
+    }
+    let sender = ShuffleSender { path: "", clients: Vec.new_linear<client.Client>() }
+    defer close_sender(move sender)
+    let decoded = write_exchange_answer(mut a, mut s, p.max_rows, pool, p.relay, mut sender)?
+    upload_runs(s, "${p.store}/p${p.index}-$id", id, pool) catch { e => fail located("", e) }
+    partition_receipt(s, decoded)
+}
+
+priv fn run_inventory(pool: objstore.Pool, url: str, attempt: str, hash: Vec<u8>) -> RunInventory
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let got = pool.read_object("$url/inventory", RECORD_LIMIT) catch { e => fail store_error(e) }
+    let .Some(bytes) = move got else { fail wrong("missing run inventory") }
+    if hash.len() > 0 && std.crypto.sha256(bytes)[0..32].to_vec() != hash {
+        fail wrong("incorrect table inventory digest")
+    }
+    let body = std.text.from_utf8(bytes) catch { _ => fail wrong("invalid run inventory text") }
+    let inv = std.json.decode<RunInventory>(body) catch { _ => fail wrong("invalid run inventory") }
+    if inv.attempt != attempt { fail wrong("stale run inventory") }
+    move inv
+}
+
+/// The manifest contains counts and digests. Never accept an arbitrary URI.
+priv fn route_objects(mut s: ExchangeSpill, w: WorkerPool, m: TaskWinner, sink: Option<TableSink>, restored: bool, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if sink is .Some(t) {
+        route_final_files(mut s, w, m, t, pool)?
+        return
+    }
+    let at: u64 = 0
+    for d in 0..s.paths.len() {
+        for k in 0..s.paths[d].len() {
+            let url = "${w.object_root}/p${m.index}-${m.attempt}/runs/$d-$k.parquet"
+            if at >= m.files.len() { fail wrong("short run inventory") }
+            if restored { get_checkpoint(pool, url, "", m.files[at])? }
+            s.paths[d][k] = move url
+            at += 1
+        }
+    }
+    if at != m.files.len() { fail wrong("extra run inventory") }
+}

@@ -1,0 +1,146 @@
+/// The scan assignments live only on the first operator. Each later operator
+/// consumes complete partitions of its predecessor, without a coordinator table.
+namespace engine
+
+priv struct ExchangeChain {
+    priv first: ExchangePlan,
+    priv stages: Vec<ExchangePlan>,
+}
+
+priv fn chain_workers(r: Runner) -> Option<u64> {
+    let .Some(w) = r.distributed else { return .None }
+    if !w.view().chains { return .None }
+    exchange_workers(r)
+}
+
+priv fn chain_fits(cx: exec.Context, chain: ExchangeChain) -> bool {
+    if !exchange_fits(cx, chain.first) { return false }
+    for p in chain.stages { if !exchange_fits(cx, p) { return false } }
+    chain.stages.len() > 0
+}
+
+/// Preserve the existing one-pass join reduction when groups are already complete.
+priv fn planned_chain(r: Runner, p: Plan, workers: u64) -> Option<ExchangeChain> needs { std.tasks.Tasks } {
+    if p is .Aggregate { input, agg } && reduce_join(r, input, agg, workers) is .Some(plan) && plan.combine is .None {
+        return .None
+    }
+    let chain = exchange_chain(r, p, workers)?
+    if r.distributed is .Some(w) && w.view().reuse { plan_reuse(mut chain, workers) }
+    if !chain_fits(r.ctx, chain) { return .None }
+    .Some(move chain)
+}
+
+priv fn chain_rank_source(r: Runner, p: Plan, workers: u64) -> Option<(ExchangeChain, Vec<(u64, exec.Ex)>)> needs { std.tasks.Tasks } {
+    let .Project { input, items } = p else { return .Some((planned_chain(r, p, workers)?, [])) }
+    let (chain, inner) = chain_rank_source(r, input, workers)?
+    .Some((move chain, rank_aliases(items, inner)?))
+}
+
+priv fn chain_top(r: Runner, input: Plan, keys: Vec<exec.SortKey>, most: u64, workers: u64) -> Option<(ExchangeChain, Vec<(u64, exec.Ex)>)> needs { std.tasks.Tasks } {
+    if most == 0 || most > PARTIAL_GROUPS || keys.len() == 0 { return .None }
+    let (chain, aliases) = chain_rank_source(r, input, workers)?
+    let last = chain.stages.try_pop()?
+    let ranked = rank_owner(move last, aliases, keys, most)?
+    if !exchange_fits(r.ctx, ranked) { return .None }
+    chain.stages.push(move ranked)
+    .Some((move chain, move aliases))
+}
+
+priv fn chain_table(mut r: Runner, chain: ExchangeChain, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let t = run_exchange(mut r, chain.first, pool, chain.stages)?
+    r.fetched([side.table for side in chain.first.inputs])
+    table_pipe(t)
+}
+
+priv struct ExchangeTotals {
+    priv tasks: u64 = 0,
+    priv restored: u64 = 0,
+    priv rows: u64 = 0,
+    priv bytes: u64 = 0,
+    priv ipc: u64 = 0,
+    priv retries: u64 = 0,
+    priv blocks: u64 = 0,
+    priv retained_bytes: u64 = 0,
+    priv live_rows: u64 = 0,
+    priv batches: u64 = 0,
+    priv in_flight: u64 = 0,
+    priv all_rows: u64 = 0,
+}
+
+priv fn exchange_totals(made: Vec<ExchangeReply>) -> ExchangeTotals {
+    let t = ExchangeTotals { tasks: made.len() }
+    for reply in made {
+        t.rows += reply.rows
+        if reply.spill is .Some(s) {
+            t.bytes += s.bytes
+            t.live_rows += s.live_rows
+            t.batches += s.batches
+            t.in_flight += s.in_flight
+            t.all_rows += reply.rows
+            if s.retained is .Some(_) { t.retained_bytes += s.bytes }
+            else { for runs in s.paths { t.blocks += runs.len() } }
+        }
+        t.retries += reply.retries
+        t.ipc += reply.ipc
+    }
+    move t
+}
+
+/// A window preserves input cardinality. With an identical hash map and key
+/// tuple we can apply the next operator in the same SQL request and check the
+/// original input count on its result. No intermediate files or extra barrier.
+priv fn fuse_window(before: ExchangePlan, after: ExchangePlan, mut owners: Vec<ExchangeTask>) -> bool fails { exec.Error } {
+    if before.kind != "window" || before.check_keys != after.inputs[0].keys { return false }
+    for task in mut owners {
+        task.sql = owner_statement(after, "(${task.sql}) AS l ${after.tail}", task.max_rows)?
+        task.types = after.types.clone()
+    }
+    true
+}
+
+/// Every owner becomes a producer. Keep inputs immutable until all retries finish.
+/// The same query-wide budget covers every live run across all barriers.
+priv fn relay_owners(w: WorkerPool, root: str, move owners: Vec<ExchangeTask>, before: ExchangePlan, after: ExchangePlan, source_owners: u64,
+    cx: exec.Context, pool: objstore.Pool, mut totals: ExchangeTotals, mut trace: Vec<str>) -> Vec<ExchangeTask>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if fuse_window(before, after, mut owners)? {
+        trace.push("exchange colocated: ${before.kind} -> ${after.kind}, ${owners.len()} tasks")
+        return move owners
+    }
+    if after.reuse && (!w.reuse || !w.worker_writes || source_owners != w.urls.len()) {
+        fail wrong("retained partition map changed")
+    }
+    let quota = (w.exchange_bytes - totals.bytes) / std.num.max(owners.len(), 1)
+    for task in mut owners {
+        task.input = .Some(0)
+        task.quota = quota
+        task.relay = .Some(RelayCheck {
+            owner: task.worker, owners: source_owners,
+            kind: if before.reduction.len() > 0 { "joined_group" } else { before.kind.clone() },
+            keys: before.check_keys.clone(), visible: before.ids.len(),
+        })
+    }
+    let buckets = exchange_buckets(w.urls.len())
+    let action = if after.reuse { "retain" } else { "repartition" }
+    let forming = pool.trace.begin("$action ${before.kind} for ${after.kind}")
+    let wave = try exchange_wave(w, root, owners, after, buckets, cx, pool)
+    pool.trace.end(forming)
+    let made = wave?
+    let routes = destinations(owners, made, w.urls.len(), 1, buckets)?
+    let t = exchange_totals(made)
+    totals.tasks += t.tasks
+    totals.bytes += t.bytes
+    totals.blocks += t.blocks
+    totals.retained_bytes += t.retained_bytes
+    totals.batches += t.batches
+    totals.live_rows += t.live_rows
+    totals.in_flight += t.in_flight
+    totals.all_rows += t.all_rows
+    totals.retries += t.retries
+    let step = if after.reuse { "reuse" } else { "relay" }
+    trace.push("exchange $step: ${t.tasks} tasks, ${t.rows} rows, ${t.bytes} bytes, ${t.ipc} IPC bytes")
+    owner_tasks(after, routes)?
+}

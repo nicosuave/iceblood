@@ -1,0 +1,121 @@
+/// Version two adds bound operator tasks. Both payload kinds use UTC microseconds, binary text equality, canonical
+/// DOUBLE equality, ordered XXH64 keys and the fixed 256-bucket mapping.
+/// A changed semantic contract must advertise a new version.
+namespace engine
+
+pub const EXCHANGE_CODEC: u64 = 2
+
+/// IDs identify outputs of this fragment, never a worker's local context.
+@derive(std.Json)
+priv struct FragmentColumn {
+    pub id: u64,
+    pub kind: str,
+    pub precision: u64 = 0,
+    pub scale: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ScanFragment {
+    pub version: u64,
+    pub columns: Vec<FragmentColumn>,
+    pub partition_by: Vec<u64>,
+    pub sql: str,
+}
+
+priv fn fragment_column(id: u64, typ: exec.Type) -> FragmentColumn fails { exec.Error } {
+    if !exchange_value_type(typ) { fail wrong("unsupported scan fragment type") }
+    if typ is .Decimal { precision, scale } {
+        return FragmentColumn { id: id, kind: "DECIMAL", precision: precision.to_u64(), scale: scale.to_u64() }
+    }
+    FragmentColumn { id: id, kind: typ.name() }
+}
+
+priv fn fragment_type(c: FragmentColumn) -> str fails { Error } {
+    if c.kind == "DECIMAL" {
+        if c.precision == 0 || c.precision > 18 || c.scale > c.precision { fail said("invalid fragment decimal") }
+        return "DECIMAL(${c.precision},${c.scale})"
+    }
+    if c.precision != 0 || c.scale != 0 || !(c.kind is "BOOLEAN" | "BIGINT" | "DOUBLE" | "VARCHAR" | "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMP WITH TIME ZONE") {
+        fail said("unsupported scan fragment type")
+    }
+    c.kind.clone()
+}
+
+/// Move projection types, keys and SQL into one authoritative payload.
+/// A legacy worker sees an empty statement and cannot run a partial plan.
+priv fn bind_fragment(mut p: PartitionRequest, side: ExchangeInput) fails { exec.Error } {
+    if side.ids.len() == 0 || side.ids.len() > WORKER_COLUMNS || side.ids.len() != side.types.len() ||
+        side.types.len() != p.types.len() || has_twice(side.ids) || side.keys != p.keys { fail wrong("invalid bound fragment input") }
+    let columns: Vec<FragmentColumn> = []
+    for i in 0..side.ids.len() {
+        if side.types[i].name() != p.types[i] { fail wrong("fragment input type changed") }
+        columns.push(fragment_column(side.ids[i], side.types[i])?)
+    }
+    let keys: Vec<u64> = []
+    for k in p.keys {
+        if k >= side.ids.len() { fail wrong("missing bound fragment key") }
+        keys.push(side.ids[k])
+    }
+    p.types.clear()
+    p.keys.clear()
+    let sql = std.mem.take(mut p.statement)
+    p.fragment = .Some(ScanFragment { version: EXCHANGE_CODEC, columns: move columns, partition_by: move keys, sql: move sql })
+}
+
+priv fn decode_fragment(mut p: PartitionRequest) fails { Error } {
+    let .Some(f) = std.mem.take(mut p.fragment) else {
+        if p.operators is .Some(_) { fail said("native fragment requires a typed envelope") }
+        return
+    }
+    if f.version != EXCHANGE_CODEC || f.columns.len() == 0 || f.columns.len() > WORKER_COLUMNS ||
+        f.partition_by.len() == 0 || f.partition_by.len() > f.columns.len() || has_twice(f.partition_by) ||
+        p.statement.len() > 0 || p.types.len() > 0 || p.keys.len() > 0 || p.relay is .Some(_) || p.retain is .Some(_) {
+        fail said("invalid typed scan fragment")
+    }
+    let ids: Vec<u64> = []
+    for column in f.columns {
+        if ids.contains(column.id) { fail said("duplicate scan fragment output") }
+        ids.push(column.id)
+        p.types.push(fragment_type(column)?)
+    }
+    for key in f.partition_by {
+        let .Some(pos) = place_in(ids, key) else { fail said("missing scan fragment output") }
+        p.keys.push(pos)
+    }
+    if p.operators is .Some(op) {
+        if f.sql.len() != 0 || p.partial_groups || op.outputs != ids || op.types != p.types || op.rows != p.max_rows ||
+            std.json.encode(op).len() > 524_288 { fail said("invalid native fragment envelope") }
+    }
+    p.statement = move f.sql
+}
+
+priv fn needs_exchange_codec(w: WorkerPool) -> bool {
+    w.worker_writes && (w.typed_fragments || w.reuse || w.filters || w.adaptive_groups || w.adaptive_stages || w.durable_id.len() > 0 || w.distributed_writes)
+}
+
+/// Probe the full peer set before opening any attempt, and check the actual
+/// connections again in case a worker has been replaced since discovery.
+priv fn check_exchange_codec(info: client.ServerInfo) fails { exec.Error } {
+    if info.name != "iceblood" || info.version != version.NUMBER || info.exchange_codec != EXCHANGE_CODEC {
+        fail wrong("incompatible worker exchange codec, expected version $EXCHANGE_CODEC")
+    }
+}
+
+priv fn preflight_exchange(w: WorkerPool, pool: objstore.Pool) needs { objstore.Host } fails { exec.Error } {
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    let available: u64 = 0
+    for url in w.urls {
+        let cfg = client.Config { url: url.clone(), token: w.token.clone() }
+        match try client.Client.connect(cfg, .Some(stop)) {
+            .Ok((c, info)) => {
+                c.close()
+                check_exchange_codec(info)?
+                available += 1
+            }
+            .Err(e) => {
+                if !movable_exchange(w) || !unreachable_worker(w, e) { fail remote_error(e) }
+            }
+        }
+    }
+    if available == 0 && w.durable_id.len() == 0 { fail wrong("no reachable distributed exchange workers") }
+}

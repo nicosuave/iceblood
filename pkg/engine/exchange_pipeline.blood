@@ -1,0 +1,262 @@
+/// Each hash partition has two independently complete lanes. The physical
+/// worker owns both. Results stay private until all receipts match the seals.
+namespace engine
+
+priv fn lane_counts(rows: u64, runs: u64, bytes: u64) -> bool {
+    runs <= 8192 && runs <= rows && (runs == 0) == (rows == 0) && bytes >= runs * 12 && bytes <= runs * 16_777_216
+}
+
+priv fn pipeline_width(cx: exec.Context, plan: ExchangePlan) -> u64 {
+    // Split the coordinator's live frame budget between writers and readers.
+    let frame = frame_budget(plan.types)
+    for side in plan.inputs { frame = std.num.max(frame, frame_budget(side.types)) }
+    std.u64.saturating_sub(cx.memory(), cx.held()) / (2 * exchange_memory(frame))
+}
+
+priv fn can_pipeline(cx: exec.Context, first: ExchangePlan, later: Vec<ExchangePlan>) -> bool {
+    if !(first.kind is "join" | "group" | "window" | "set") || first.inputs.len() > 2 ||
+        first.null_aware || first.order is .Some(_) || first.reduction.len() > 0 || pipeline_width(cx, first) == 0 { return false }
+    for i in 0..later.len() {
+        let before: view ExchangePlan = if i == 0 { first } else { later[i - 1] }
+        if before.kind == "window" && before.check_keys == later[i].inputs[0].keys { return false }
+        if later[i].reuse || pipeline_width(cx, later[i]) == 0 { return false }
+    }
+    true
+}
+
+priv struct LaneStep {
+    priv plan: ExchangePlan,
+    priv next: Option<ExchangePlan>,
+    priv query: str,
+    priv buckets: Vec<u64>,
+    priv width: u64,
+    priv quota: u64,
+}
+
+@derive(Copy)
+priv struct LaneProgress {
+    priv stop: client.Cancellation,
+    priv pending: view std.sync.Atomic<u64>,
+}
+
+priv fn stop_exchange(flag: std.sync.Atomic<bool>) { flag.store(true, .Release) }
+priv fn writer_done(pending: std.sync.Atomic<u64>) { let _ = pending.fetch_sub(1, .AcqRel) }
+priv fn writers_left(pending: std.sync.Atomic<u64>) -> u64 { pending.load(.Acquire) }
+
+priv struct EarlyOwner {
+    priv seals: Vec<(u64, u64, u64)> = [],
+    priv rows: u64 = 0,
+    priv overlapped: bool = false,
+    priv declined: bool = false,
+    priv incremental: bool = false,
+    priv before: u64 = 0,
+    priv task: Option<ExchangeTask> = .None,
+    priv reply: Option<ExchangeReply> = .None,
+}
+
+/// A consumer either returns final rows or writes a fresh pair of lanes for
+/// the next operator. The logical owner is also the key validation target.
+priv fn prepare_lane(mut task: ExchangeTask, step: LaneStep, owners: u64, offset: u64) needs { objstore.Host } fails { exec.Error } {
+    task.owner_offset = offset
+    if step.next is .None { return }
+    task.input = .Some(0)
+    task.quota = step.quota
+    task.ordinal = task.worker + offset
+    task.attempt = client.new_query_id() catch { e => fail remote_error(e) }
+    task.relay = .Some(RelayCheck {
+        owner: task.ordinal, owners: owners * 2, kind: step.plan.kind.clone(),
+        keys: step.plan.check_keys.clone(), visible: step.plan.ids.len(),
+    })
+}
+
+priv fn await_seal(mut c: client.Client, path: str, progress: LaneProgress) -> (u64, u64, u64) needs { objstore.Host } fails { exec.Error } {
+    let start = std.sys.Clock.now()
+    loop {
+        let finished = writers_left(progress.pending) == 0
+        let text = c.shuffle(path, [], .Some(progress.stop)) catch { e => fail remote_error(e) }
+        if client.shuffle_counts(text) is .Some(seal) { return seal }
+        if text != "wait" || finished || std.sys.Clock.now() - start >= 60_000_000_000 {
+            fail wrong("missing pipelined shuffle seal")
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Read only this destination's seals. Even an empty producer must supply one.
+priv fn early_owner(w: WorkerPool, root: str, step: LaneStep, writers: Vec<ExchangeTask>, d: u64, cx: exec.Context, progress: LaneProgress) -> EarlyOwner
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if w.receivers && start_receiver(w, root, step, writers, d, cx, progress)? is .Some(owner) { return move owner }
+    if w.receivers && w.receiver_mb > 0 { return EarlyOwner { declined: true } }
+    let c = shuffle_client(w.urls[d], w.token, .Some(progress.stop))?
+    defer c.close()
+    let early = EarlyOwner {}
+    let sides: Vec<Destination> = [Destination {} for _ in step.plan.inputs]
+    for task in writers {
+        let .Some(side) = task.input else { fail wrong("missing pipeline input") }
+        let path = "/v1/shuffle/${step.query}/ready/${task.ordinal}/${task.attempt}/$d"
+        let (rows, runs, bytes) = await_seal(mut c, path, progress)?
+        if rows > task.max_rows || bytes > task.quota || rows > std.u64.MAX - early.rows { fail wrong("shuffle seal exceeds task bounds") }
+        early.rows += rows
+        early.seals.push((rows, runs, bytes))
+        sides[side].rows += rows
+        let dir = "${w.shuffle_roots[d]}/p${task.ordinal}-${task.attempt}/runs"
+        for k in 0..runs { sides[side].files.push("$dir/$d-$k.parquet") }
+    }
+    let jobs = owner_tasks(step.plan, [move sides])?
+    let .Some(job) = jobs.try_pop() else { return move early }
+    job.worker = d
+    prepare_lane(mut job, step, w.urls.len(), 0)?
+    let plan: view ExchangePlan = if step.next is .Some(p) { p } else { step.plan }
+    early.overlapped = writers_left(progress.pending) > 0
+    early.reply = .Some(run_exchange_task(w, root, d, job, plan, step.buckets, cx, progress.stop)?)
+    early.task = .Some(move job)
+    move early
+}
+
+/// Join both sides of the overlap on every exit. A failure stops sibling
+/// network calls before the coordinator asks receivers to remove their runs.
+priv fn read_prefixes(w: WorkerPool, root: str, step: LaneStep, tasks: Vec<ExchangeTask>, cx: exec.Context, progress: LaneProgress) -> Vec<EarlyOwner>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let out: Vec<EarlyOwner> = []
+    while out.len() < w.urls.len() {
+        let indices: Vec<u64> = [d for d in out.len()..std.num.min(out.len() + step.width, w.urls.len())]
+        let batch = std.tasks.par_map_dynamic<u64, Result<EarlyOwner, exec.Error>>(indices, 1, |d: u64| -> Result<EarlyOwner, exec.Error> {
+            let got = try early_owner(w, root, step, tasks, d, cx, progress)
+            if got is .Err(_) { stop_exchange(progress.stop.stage) }
+            move got
+        })
+        let failure: Option<exec.Error> = .None
+        for result in move batch {
+            match move result {
+                .Ok(owner) => out.push(move owner),
+                .Err(e) => { failure = exchange_failure(failure, e) },
+            }
+        }
+        if move failure is .Some(e) {
+            if w.retry_exchange { drop_early(cx, move out)? }
+            fail e
+        }
+    }
+    move out
+}
+
+/// Some writers have already run as early consumers of the preceding stage.
+/// Their replies form the prefix of made. Only the remaining writers run now.
+priv fn overlap_lanes(w: WorkerPool, root: str, step: LaneStep, tasks: Vec<ExchangeTask>, move made: Vec<ExchangeReply>, cx: exec.Context, pool: objstore.Pool)
+    -> (Vec<ExchangeReply>, Vec<EarlyOwner>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let failed = std.sync.Atomic.new(false)
+    let pending = std.sync.Atomic.new(tasks.len() - made.len())
+    let progress = LaneProgress { stop: client.Cancellation { query: pool.halted(), stage: failed }, pending: pending }
+    let (sent, read): (Result<Vec<ExchangeReply>, exec.Error>, Result<Vec<EarlyOwner>, exec.Error>) = scope {
+        let consumers: std.tasks.Task<Result<Vec<EarlyOwner>, exec.Error>, std.tasks.NoError> = fork {
+            try read_prefixes(w, root, step, tasks, cx, progress)
+        }
+        let sent = try exchange_wave(w, root, tasks, step.plan, step.buckets, cx, pool, .Some(progress), move made)
+        if sent is .Err(_) { failed.store(true, .Release) }
+        (move sent, consumers.join_ok())
+    }
+    if sent is .Err(e) {
+        if read is .Err(other) && (e is .Scan { error: .Cancelled } ||
+            (e is .Retry(.Exchange) && !(other is .Scan { error: .Cancelled }))) { fail other.clone() }
+        if w.retry_exchange {
+            if move read is .Ok(owners) { drop_early(cx, move owners)? }
+        }
+        fail e.clone()
+    }
+    (sent?, read?)
+}
+
+/// Reconcile every candidate prefix before scheduling suffixes. Count and
+/// bound files using the same per-producer sequence as the sender.
+priv fn remaining_routes(tasks: Vec<ExchangeTask>, made: Vec<ExchangeReply>, early: Vec<EarlyOwner>, sides: u64)
+    -> Vec<Vec<Destination>> fails { exec.Error }
+{
+    if tasks.len() != made.len() { fail wrong("missing pipelined producer") }
+    let routes: Vec<Vec<Destination>> = [[Destination {} for _ in 0..sides] for _ in early]
+    for i in 0..made.len() {
+        let .Some(side) = tasks[i].input else { fail wrong("missing pipeline side") }
+        let .Some(s) = made[i].spill else { fail wrong("missing pipeline receipt") }
+        if !s.closed || !s.pipelined || s.early_runs.len() != early.len() { fail wrong("incomplete pipeline receipt") }
+        for d in 0..early.len() {
+            let (rows, runs, bytes) = early[d].seals[i]
+            if rows != s.early_rows[d] || runs != s.early_runs[d] || bytes != s.early_bytes[d] {
+                fail wrong("shuffle seal differs from producer receipt")
+            }
+            routes[d][side].rows += s.rows[d] - rows
+            for k in runs..s.paths[d].len() { routes[d][side].files.push(s.paths[d][k].clone()) }
+        }
+    }
+    move routes
+}
+
+/// Reserve non-overlapping quotas before the first speculative consumer
+/// starts. An empty lane can omit its owner, but never its producer seals.
+priv fn pipeline_stages(mut cx: exec.Context, w: WorkerPool, root: str, first: ExchangePlan, pool: objstore.Pool, mut trace: Vec<str>, later: Vec<ExchangePlan>) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let query = std.text.strip_prefix(root, "${w.exchange_dir}/iceblood-exchange-") catch { _ => fail wrong("invalid exchange root") }
+    let n = w.urls.len()
+    let budget = w.exchange_bytes / (1 + later.len())
+    let tasks = producer_tasks(first, budget)
+    let producers = tasks.len()
+    for i in 0..producers {
+        tasks[i].ordinal = i
+        tasks[i].attempt = client.new_query_id() catch { e => fail remote_error(e) }
+    }
+    let totals = ExchangeTotals {}
+    let kinds: Vec<str> = []
+    let ready: Vec<ExchangeReply> = []
+    for i in 0..later.len() + 1 {
+        let plan: view ExchangePlan = if i == 0 { first } else { later[i - 1] }
+        kinds.push(plan.kind.clone())
+        let step = LaneStep {
+            plan: plan.to_owned(), query: query.clone(), buckets: exchange_buckets(2 * n),
+            next: if i < later.len() { .Some(later[i].clone()) } else { .None },
+            quota: budget / (2 * n), width: pipeline_width(cx, plan),
+        }
+        if step.width == 0 { fail wrong("insufficient memory for overlapping exchange") }
+        let span = pool.trace.begin("pipeline distributed ${plan.kind}")
+        let run = try overlap_lanes(w, root, step, tasks, std.mem.take(mut ready), cx, pool)
+        pool.trace.end(span)
+        let (made, early) = run?
+        if early.any(|o: EarlyOwner| -> bool { o.declined }) {
+            drop_early(cx, move early)?
+            return .None
+        }
+        let suffix = remaining_routes(tasks, made, early, plan.inputs.len())?
+        if w.receivers { report_receivers(early, plan.kind, mut trace) }
+        let t = exchange_totals(made)
+        if i == 0 { totals = move t } else {
+            totals.tasks += t.tasks
+            totals.bytes += t.bytes
+            totals.blocks += t.blocks
+            totals.batches += t.batches
+            totals.live_rows += t.live_rows
+            totals.in_flight += t.in_flight
+            totals.all_rows += t.all_rows
+            trace.push("exchange relay: ${t.tasks} tasks, ${t.rows} rows, ${t.bytes} bytes, ${t.ipc} IPC bytes")
+        }
+        tasks.clear()
+        let rows: u64 = 0
+        let overlapped: u64 = 0
+        for owner in move early {
+            rows += owner.rows
+            if owner.overlapped { overlapped += 1 }
+            if move owner.task is .Some(task) { tasks.push(move task) }
+            if move owner.reply is .Some(reply) { ready.push(move reply) }
+        }
+        let late = owner_tasks(plan, suffix)?
+        trace.push("exchange pipeline: ${plan.kind}, ${tasks.len()} early tasks, ${late.len()} late tasks, $rows early rows, $overlapped overlapped")
+        for task in move late {
+            prepare_lane(mut task, step, n, n)?
+            tasks.push(move task)
+        }
+    }
+    if later.len() > 0 { trace.push("distributed chain: ${std.text.join(kinds, " -> ")}") }
+    let last: view ExchangePlan = if later.len() == 0 { first } else { later[later.len() - 1] }
+    let final = exchange_wave(w, root, tasks, last, exchange_buckets(2 * n), cx, pool, .None, move ready)?
+    .Some(report_exchange(mut cx, w, last, tasks.len(), producers, totals, move final, mut trace))
+}

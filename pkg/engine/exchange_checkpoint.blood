@@ -1,0 +1,234 @@
+/// Completed tasks are immutable. A task name depends on its bound input,
+/// layout and consumer contract. Physical worker addresses and epochs can
+/// change. Attempt paths are reconstructed, never read from the manifest.
+namespace engine
+
+@derive(std.Json)
+priv struct SavedFile {
+    pub bytes: u64,
+    pub digest: str,
+    @std.Json(omit_empty: true) pub tag: str = "",
+    @std.Json(omit_empty: true) pub footer: str = "",
+}
+
+@derive(std.Json)
+priv struct TaskWinner {
+    pub version: u64,
+    pub query: str,
+    pub generation: str,
+    pub key: str,
+    pub index: u64,
+    pub attempt: str,
+    pub rows: u64,
+    pub decoded: u64,
+    pub counts: Vec<u64> = [],
+    pub runs: Vec<u64> = [],
+    pub original: Vec<u64> = [],
+    pub nulls: bool = false,
+    pub nonnull: u64 = 0,
+    pub low: i64 = 0,
+    pub high: i64 = 0,
+    pub files: Vec<SavedFile> = [],
+}
+
+priv fn save_owner_frame(mut reply: ExchangeReply, data: [u8]) needs { std.sys.Fs } fails { exec.Error } {
+    if reply.frames >= 8192 || data.len() > reply.room { fail wrong("durable owner exceeds checkpoint budget") }
+    let path = "${reply.checkpoint}/${reply.frames}.arrow"
+    std.sys.Fs.write(path, data.to_vec()) catch { e => fail .Disk { what: "cannot checkpoint owner batch: $e" } }
+    reply.room -= data.len()
+    reply.frames += 1
+}
+
+priv fn saved_file(path: str) -> SavedFile needs { std.sys.Fs } fails { exec.Error } {
+    stable_file(path)?
+    file_info(path)?
+}
+
+priv fn file_info(path: str) -> SavedFile needs { std.sys.Fs } fails { exec.Error } {
+    let st = std.sys.Fs.stat(path) catch { e => fail .Disk { what: "missing exchange run: $e" } }
+    if st.len == 0 { fail wrong("empty checkpoint data file") }
+    SavedFile { bytes: st.len, digest: file_sum(path, st.len)? }
+}
+
+priv fn verify_saved(f: SavedFile, path: str, room: u64) needs { std.sys.Fs } fails { exec.Error } {
+    if f.bytes == 0 || f.bytes > room || f.digest != file_sum(path, f.bytes)? { fail wrong("invalid exchange checkpoint data") }
+}
+
+priv fn layout_key(w: WorkerPool, root: str, index: u64, task: ExchangeTask, plan: ExchangePlan, pins: str) -> str fails { exec.Error } {
+    let types = std.text.join([t.name() for t in task.types], ",")
+    let output = std.text.join(["$k" for k in plan.ids], ",")
+    let keys = std.text.join(["$k" for k in plan.check_keys], ",")
+    let owner = task.logical_owner ?? (task.worker + task.owner_offset)
+    let id = "$pins/${w.durable_id}/$EXCHANGE_CODEC/$index/${w.urls.len()}/${task.worker}/$owner/${plan.kind}/$types/$output/$keys/${task.max_rows}/${task.max_ipc}"
+    if task.table_sink is .Some(_) { id.push("/table") }
+    if task.input is .Some(side) {
+        let input: view ExchangeInput = plan.inputs[side]
+        let s = exchange_spill(root, input.keys, input.types.len(), w.urls.len(), task.quota, input.types)?
+        s.order = plan.order.clone()
+        if plan.reuse { s.retained = .Some(task.worker) }
+        let wire = partition_request(w, root, index, task, s, plan)?
+        return "producer-${journal_hash("$id/$side/$wire")}.winner"
+    }
+    let original = if task.original_rows is .Some(n) { "$n" } else { "-" }
+    "owner-${journal_hash("$id/$original/${plan.top}/${plan.by}/${task.sql}")}.winner"
+}
+
+priv fn save_winner(w: WorkerPool, root: str, key: str, index: u64, mut reply: ExchangeReply, sink: Option<TableSink>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    let dir = if reply.spill is .Some(s) {
+        if !s.closed || s.failed || s.streaming || !s.dir.ends_with("/runs") { fail wrong("unsealed checkpoint") }
+        s.dir[0..s.dir.len() - 5].clone()
+    } else { reply.checkpoint.clone() }
+    let attempt = std.text.strip_prefix(dir, "$root/p$index-") catch { _ => fail wrong("invalid checkpoint location") }
+    if !partition_id(attempt) { fail wrong("invalid checkpoint attempt") }
+    let m = TaskWinner { version: EXCHANGE_CODEC, query: w.durable_id.clone(), generation: w.generation.clone(),
+        key: key.clone(), index: index, attempt: attempt.clone(), rows: reply.rows, decoded: reply.decoded }
+    if reply.spill is .Some(s) {
+        m.counts = s.rows.clone()
+        m.original = s.original_rows.clone()
+        m.nulls = s.null_key
+        if s.domain is .Some(d) { m.nonnull = d.count; m.low = d.low; m.high = d.high }
+        let remaining = s.bytes
+        let remote: Vec<SavedFile> = []
+        if w.on_objects() {
+            if (if sink is .Some(_) { 32u64 } else { 0u64 }) != s.inventory_hash.len() {
+                fail wrong("unexpected table inventory hash")
+            }
+            let inv = run_inventory(pool, "${w.object_root}/p$index-$attempt", attempt, s.inventory_hash)?
+            if inv.counts != s.rows || inv.runs != [paths.len() for paths in s.paths] { fail wrong("incorrect run inventory totals") }
+            remote = move inv.files
+        }
+        for d in 0..s.paths.len() {
+            m.runs.push(s.paths[d].len())
+            for k in 0..s.paths[d].len() {
+                let path = "$dir/runs/$d-$k.parquet"
+                if s.paths[d][k] != path { fail wrong("wrong checkpoint partition path") }
+                let file = if w.on_objects() {
+                    if m.files.len() >= remote.len() { fail wrong("missing object run") }
+                    remote[m.files.len()].clone()
+                } else { saved_file(path)? }
+                if file.bytes == 0 || file.digest.len() != 64 { fail wrong("invalid run identity") }
+                if file.bytes > remaining { fail wrong("wrong checkpoint partition size") }
+                remaining -= file.bytes
+                m.files.push(move file)
+            }
+        }
+        if remaining != 0 { fail wrong("missing checkpoint bytes") }
+        if w.on_objects() {
+            if remote.len() != m.files.len() { fail wrong("unexpected object runs") }
+            let routed = s.clone()
+            route_objects(mut routed, w, m, sink, false, pool)?
+            reply.spill = .Some(move routed)
+        } else { sync_checkpoint("$dir/runs")? }
+    } else {
+        for k in 0..reply.frames {
+            let path = "$dir/$k.arrow"
+            if w.on_objects() {
+                let f = file_info(path)?
+                put_checkpoint(pool, "${w.object_root}/p$index-$attempt/$k.arrow", path, f.bytes)?
+                m.files.push(move f)
+            } else { m.files.push(saved_file(path)?) }
+        }
+    }
+    if !w.on_objects() { sync_checkpoint(dir)?; sync_checkpoint(root)? }
+    bind_journal(w, JournalEntry { name: key.clone(), attempt: attempt.clone() }, std.json.encode(m), pool)?
+}
+
+priv fn restore_spill(w: WorkerPool, dir: str, m: TaskWinner, task: ExchangeTask, plan: ExchangePlan)
+    -> ExchangeSpill needs { std.sys.Fs } fails { exec.Error }
+{
+    let n = w.urls.len()
+    if m.counts.len() != n || m.runs.len() != n || m.original.len() != (if task.partial_groups { n } else { 0 }) {
+        fail wrong("invalid checkpoint partition count")
+    }
+    let .Some(side) = task.input else { fail wrong("missing checkpoint input") }
+    let input: view ExchangeInput = plan.inputs[side]
+    let s = exchange_spill("$dir/runs", input.keys, input.types.len(), n, task.quota, input.types)?
+    s.order = plan.order.clone()
+    s.null_key = m.nulls
+    s.original_rows = m.original.clone()
+    if plan.reuse { s.retained = .Some(task.worker); s.retained_id = m.attempt.clone() }
+    if task.collect_domain {
+        if m.nonnull > m.rows || m.nulls != (m.nonnull < m.rows) || m.low > m.high { fail wrong("invalid checkpoint domain") }
+        s.domain = .Some(JoinDomain { count: m.nonnull, low: m.low, high: m.high, nulls: m.nulls })
+    }
+    let at: u64 = 0
+    let left = m.rows
+    for d in 0..n {
+        let count = m.counts[d]
+        if count > left || (count == 0) != (m.runs[d] == 0) || m.runs[d] > 8192 || m.runs[d] > count ||
+            (plan.reuse && task.worker != d && count > 0) { fail wrong("invalid checkpoint owner counts") }
+        s.rows[d] = count
+        left -= count
+        for k in 0..m.runs[d] {
+            if at >= m.files.len() { fail wrong("missing checkpoint run") }
+            let path = "$dir/runs/$d-$k.parquet"
+            if m.files[at].bytes == 0 || m.files[at].bytes > task.quota - s.bytes { fail wrong("restored run exceeds quota") }
+            if !w.on_objects() { verify_saved(m.files[at], path, task.quota - s.bytes)? }
+            s.bytes += m.files[at].bytes
+            s.paths[d].push(move path)
+            at += 1
+        }
+    }
+    if at != m.files.len() || left != 0 { fail wrong("checkpoint totals do not match") }
+    finish_spill(mut s)?
+    move s
+}
+
+priv fn restore_owner(w: WorkerPool, dir: str, m: TaskWinner, task: ExchangeTask, plan: ExchangePlan, buckets: Vec<u64>,
+    cx: exec.Context, stop: client.Cancellation, pool: objstore.Pool) -> ExchangeReply needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if m.files.len() > 8192 || m.counts.len() != 0 || m.runs.len() != 0 { fail wrong("invalid checkpoint owner") }
+    let reply = ExchangeReply { restored: true }
+    let room = w.exchange_bytes / w.urls.len()
+    for k in 0..m.files.len() {
+        if stop.stopped() { fail .Scan { error: .Cancelled } }
+        let path = "$dir/$k.arrow"
+        let cap = std.num.min(room, frame_budget(task.types) * 2 + 8)
+        if m.files[k].bytes == 0 || m.files[k].bytes > cap { fail wrong("invalid checkpoint owner frame size") }
+        if w.on_objects() {
+            get_checkpoint(pool, "${w.object_root}/p${m.index}-${m.attempt}/$k.arrow", path, m.files[k])?
+        } else { verify_saved(m.files[k], path, cap)? }
+        room -= m.files[k].bytes
+        let data = std.sys.Fs.read(path) catch { e => fail .Disk { what: "checkpoint owner read: $e" } }
+        let (rows, words) = decode_frame(data, task.types) catch { e => fail wrong("invalid checkpoint batch: $e") }
+        accept_exchange(mut reply, move rows, task, plan, buckets, cx, words)?
+    }
+    if reply.rows != m.rows { fail wrong("invalid checkpoint row count") }
+    verify_owner_complete(reply, task, plan)?
+    move reply
+}
+
+priv fn checked_task(w: WorkerPool, root: str, index: u64, task: ExchangeTask, plan: ExchangePlan, buckets: Vec<u64>,
+    cx: exec.Context, stop: client.Cancellation, pool: objstore.Pool) -> ExchangeReply needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if w.durable_id.len() == 0 { return run_exchange_task(w, root, index, task, plan, buckets, cx, stop)? }
+    if root != w.checkpoint_root() || !partition_id(w.generation) || w.stream_shuffle || (task.table_sink is .Some(_) && !w.distributed_writes) ||
+        task.attempt.len() != 0 || task.writers.len() != 0 { fail wrong("invalid durable task") }
+    let .Some(pins) = read_journal(w, "snapshots", pool)? else { fail wrong("missing durable snapshot identity") }
+    let key = layout_key(w, root, index, task, plan, journal_hash(pins))?
+    if read_journal(w, key, pool)? is .Some(body) {
+        let m = std.json.decode<TaskWinner>(body) catch { _ => fail wrong("invalid exchange checkpoint") }
+        if m.version != EXCHANGE_CODEC || m.query != w.durable_id || !partition_id(m.generation) || m.index != index ||
+            m.key != key || !partition_id(m.attempt) || m.rows > task.max_rows { fail wrong("wrong exchange checkpoint identity") }
+        let dir = "$root/p$index-${m.attempt}"
+        if w.on_objects() {
+            let copy = client.new_query_id() catch { e => fail remote_error(e) }
+            dir = "$root/restore-$copy"
+            std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail .Disk { what: "cannot prepare recovered task: $e" } }
+        }
+        if task.input is .None { return restore_owner(w, dir, m, task, plan, buckets, cx, stop, pool)? }
+        let s = restore_spill(w, dir, m, task, plan)?
+        if w.on_objects() { route_objects(mut s, w, m, task.table_sink, true, pool)? }
+        return ExchangeReply { restored: true, rows: m.rows, decoded: m.decoded, spill: .Some(move s) }
+    }
+    let reply = run_exchange_task(w, root, index, task, plan, buckets, cx, stop)?
+    if stop.stopped() { fail .Scan { error: .Cancelled } }
+    save_winner(w, root, key, index, mut reply, task.table_sink, pool)?
+    move reply
+}
+
+priv fn restored_count(done: Vec<ExchangeReply>) -> u64 {
+    let n: u64 = 0
+    for reply in done { if reply.restored { n += 1 } }
+    n
+}

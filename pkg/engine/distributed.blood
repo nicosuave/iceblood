@@ -1,0 +1,425 @@
+/// A gather exchange for read-only Iceberg scans. Workers are ordinary iceblood
+/// servers with independent, read-only access to the same immutable table and data files.
+namespace engine
+
+/// The maximum input width of a spilled worker scan.
+priv const WORKER_COLUMNS: u64 = 32
+
+pub struct WorkerPool {
+    priv urls: Vec<str>,
+    priv token: str,
+    priv durable_id: str = "",
+    priv generation: str = "",
+    priv object_root: str = "",
+    priv lease_ms: u64 = 30000,
+    priv result_retention_ms: u64 = DEFAULT_RESULT_MS,
+    priv abandon_after_ms: u64 = DEFAULT_ABANDON_MS,
+    priv native_fragments: bool = false,
+    priv adaptive_stages: bool = false,
+    priv typed_fragments: bool = false,
+    priv adaptive_groups: bool = false,
+    priv retry_exchange: bool = false,
+    priv distributed_writes: bool = false,
+    priv reuse: bool = false,
+    priv skew: bool = false,
+    priv filters: bool = false,
+    priv chains: bool = false,
+    priv worker_writes: bool = false,
+    priv stream_shuffle: bool = false,
+    priv pipelined: bool = false,
+    priv native_batches: bool = false,
+    priv receiver_mb: u64 = 0,
+    priv receivers: bool = false,
+    priv shuffle_roots: Vec<str> = [],
+    priv exchange_dir: str = "",
+    priv exchange_bytes: u64 = 0,
+}
+
+/// Only a numeric loopback address can use cleartext. The client checks the full URL before sending.
+pub fn WorkerPool.new(urls: Vec<str>, token: str) -> Option<WorkerPool> {
+    if urls.len() < 2 || urls.len() > 32 { return .None }
+    for i in 0..urls.len() {
+        let url: str = urls[i].clone()
+        if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1:") && url != "http://127.0.0.1" { return .None }
+        for j in 0..i { if urls[j] == url { return .None } }
+    }
+    .Some(WorkerPool { urls: urls.clone(), token: token.clone() })
+}
+
+/// A shared spill directory, or a private coordinator directory with stream shuffle.
+pub fn WorkerPool.exchange(mut w: WorkerPool, dir: str, mb: u64, worker_writes: bool = false) -> bool {
+    if mb == 0 || mb > std.u64.MAX / 1_048_576 || dir.len() < 2 || !dir.starts_with("/") || dir.starts_with("//") { return false }
+    if objstore.has_pattern(dir) || dir.contains("\\") || dir.contains("\0") { return false }
+    w.chains = false
+    w.configure_stages(StagePolicies {})
+    w.stream_shuffle = false
+    w.pipelined = false
+    w.native_batches = false
+    w.receivers = false
+    w.receiver_mb = 0
+    w.worker_writes = worker_writes
+    w.exchange_dir = dir.clone()
+    w.exchange_bytes = mb * 1_048_576
+    true
+}
+
+/// Push each run to the owner before the producer publishes its receipt.
+pub fn WorkerPool.enable_shuffle(mut w: WorkerPool, pipelined: bool = false) -> bool {
+    w.stream_shuffle = w.worker_writes && w.token.len() > 0
+    w.pipelined = w.stream_shuffle && pipelined
+    w.native_batches = false
+    w.receivers = false
+    w.receiver_mb = 0
+    w.stream_shuffle
+}
+
+/// Hand operator output to a direct shuffle writer one batch at a time.
+pub fn WorkerPool.enable_native_batches(mut w: WorkerPool) -> bool {
+    w.native_batches = w.stream_shuffle
+    w.native_batches
+}
+
+/// A live receiver needs an immutable prefix and a single-pass writer.
+pub fn WorkerPool.enable_receivers(mut w: WorkerPool, mb: u64 = 0) -> bool {
+    w.receivers = w.pipelined && w.native_batches && mb <= 64
+    w.receiver_mb = if w.receivers { mb } else { 0 }
+    w.receivers
+}
+
+/// Allow a completed owner to partition its result for another operator.
+/// Reconfiguring the exchange returns to a single stage.
+pub fn WorkerPool.enable_chains(mut w: WorkerPool) -> bool {
+    w.chains = w.worker_writes
+    w.chains
+}
+
+/// Optional stage policies. Each exchange checks its operator and storage requirements again.
+pub struct StagePolicies {
+    pub durable_id: str = "",
+    pub recovery_store: str = "",
+    pub lease_ms: u64 = 30000,
+    pub result_retention_ms: u64 = DEFAULT_RESULT_MS,
+    pub abandon_after_ms: u64 = DEFAULT_ABANDON_MS,
+    pub native_fragments: bool = false,
+    pub adaptive_stages: bool = false,
+    pub typed_fragments: bool = false,
+    pub adaptive_groups: bool = false,
+    pub retry_exchange: bool = false,
+    pub distributed_writes: bool = false,
+    pub reuse_partitions: bool = false,
+    pub skew_joins: bool = false,
+    pub distributed_filters: bool = false,
+}
+
+pub fn WorkerPool.configure_stages(mut w: WorkerPool, p: StagePolicies) {
+    w.durable_id = if w.worker_writes && !w.stream_shuffle && partition_id(p.durable_id) { p.durable_id.clone() } else { "" }
+    w.generation = ""
+    w.object_root = if w.durable_id.len() > 0 && p.recovery_store.len() > 0 {
+        "${p.recovery_store}/iceblood-exchange-${w.durable_id}"
+    } else { "" }
+    w.lease_ms = p.lease_ms
+    w.abandon_after_ms = p.abandon_after_ms
+    w.result_retention_ms = p.result_retention_ms
+    w.typed_fragments = p.typed_fragments && w.worker_writes
+    w.native_fragments = p.native_fragments && w.typed_fragments
+    w.adaptive_stages = p.adaptive_stages && w.chains && !w.stream_shuffle
+    w.adaptive_groups = p.adaptive_groups && w.exchange_dir.len() > 0
+    w.retry_exchange = p.retry_exchange && w.exchange_dir.len() > 0
+    w.distributed_writes = p.distributed_writes && w.worker_writes
+    w.reuse = p.reuse_partitions && w.chains
+    w.skew = p.skew_joins && w.exchange_dir.len() > 0
+    w.filters = p.distributed_filters && w.exchange_dir.len() > 0
+}
+
+/// Decide placement at each physical scan. Operators on gathered inputs stay on the coordinator.
+priv fn split_plan(p: Plan) -> bool {
+    match p {
+        .Scan { .. } | .Rows { .. } | .One | .Shared { .. } => true,
+        .Project { input, .. } | .Filter { input, .. } | .Sort { input, .. } | .Window { input, .. } | .Aggregate { input, .. } | .Unnest { input, .. } => split_plan(input),
+        .Join { left, right, .. } | .Set { left, right, .. } => split_plan(left) && split_plan(right),
+        .Region { .. } => { for part in p.inputs() { if !split_plan(part) { return false } }; true },
+        _ => false,
+    }
+}
+
+/// Do not send signed URLs, local access rules, session state or catalog credentials to workers.
+priv fn shared_path(path: str) -> bool {
+    if path.contains("?") || path.contains("#") || path.contains("@") || path.contains("\0") { return false }
+    path.starts_with("/") || path.starts_with("file:///") || path.starts_with("s3://") || path.starts_with("gs://") ||
+        path.starts_with("az://") || path.starts_with("https://")
+}
+
+priv fn can_distribute(s: Statement, r: Runner) -> bool {
+    if s.sown || s.numbers is .Some(_) || !split_plan(s.plan) { return false }
+    // The coordinator still binds scalar results and materializes shared subplans.
+    // Inspect every definition too. A secure view can be hidden behind a reference.
+    for query in s.shared { if !split_plan(query) { return false } }
+    for param in s.params { if param.inner || !split_plan(param.plan) { return false } }
+    if r.tables.len() == 0 || r.stats.len() != r.tables.len() || r.opt.verify || r.opt.off != 0 { return false }
+    for info in r.tables {
+        if !is_lasting(info) || info.path.len() != 1 || info.view.len() > 0 || info.placed || info.whole { return false }
+        if !info.path[0].ends_with(".metadata.json") || !shared_path(info.path[0]) { return false }
+        if !info.table.reach.is_free() || info.table.snapshot is .None { return false }
+    }
+    true
+}
+
+priv fn shared_file(f: tabular.Entry) -> bool {
+    f.content == .Data && f.format == "parquet" && f.inline.len() == 0 && f.encryption_key.bytes.len() == 0 && shared_path(f.url)
+}
+
+/// Longest files first. Assigning one batch per server bounds the number of copies of a group.
+priv fn file_batches(files: Vec<tabular.Entry>, workers: u64) -> Option<Vec<Vec<str>>> {
+    if workers < 2 || files.len() < workers || files.len() > 8192 { return .None }
+    let order: Vec<u64> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..files.len() {
+        let f: view tabular.Entry = files[i]
+        if !shared_file(f) || seen.lookup(f.url) is .Some(_) { return .None }
+        seen.insert(f.url.clone(), true)
+        order.push(i)
+    }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { files[b].size.cmp(files[a].size) })
+    let out: Vec<Vec<str>> = [[] for _ in 0..workers]
+    let sizes: Vec<u64> = Vec.filled<u64>(workers, 0)
+    for i in order {
+        let least: u64 = 0
+        for k in 1..workers { if sizes[k] < sizes[least] { least = k } }
+        out[least].push(files[i].url.clone())
+        sizes[least] = std.u64.saturating_add(sizes[least], std.num.max(files[i].size, 1))
+    }
+    .Some(move out)
+}
+
+priv struct ScanBatch {
+    priv paths: Vec<str>,
+    priv rows: u64,
+    priv span: Option<(u64, u64)> = .None,
+}
+
+/// Prefer whole files. With fewer files than workers, divide the largest remaining share
+/// by physical row number. Positions include deleted rows, so the ranges stay disjoint.
+priv fn scan_batches(t: tabular.Table, files: Vec<tabular.Entry>, workers: u64) -> Option<Vec<ScanBatch>> {
+    if files.len() == 0 || workers < 2 { return .None }
+    let out: Vec<ScanBatch> = []
+    if files.len() >= workers || !lacks(t, [ROW_NUMBER], ROW_NUMBER) {
+        let batches = file_batches(files, std.num.min(workers, files.len()))?
+        let counts: Map<str, u64> = Map.new()
+        for f in files { counts.insert(f.url.clone(), f.rows) }
+        for batch in move batches {
+            let rows: u64 = 0
+            for path in batch { rows = std.u64.saturating_add(rows, counts.lookup(path)?) }
+            out.push(ScanBatch { paths: move batch, rows: rows })
+        }
+        return .Some(move out)
+    }
+    let parts: Vec<u64> = Vec.filled<u64>(files.len(), 1)
+    for i in 0..files.len() {
+        let f: view tabular.Entry = files[i]
+        if !shared_file(f) || f.rows > scan.ROWS_IN_PLACE.to_u64() { return .None }
+        for j in 0..i { if files[j].url == f.url { return .None } }
+    }
+    for _ in files.len()..workers {
+        let best: u64 = 0
+        for i in 1..files.len() {
+            if files[i].rows / parts[i] > files[best].rows / parts[best] { best = i }
+        }
+        if files[best].rows <= parts[best] { break }
+        parts[best] += 1
+    }
+    for i in 0..files.len() {
+        let f: view tabular.Entry = files[i]
+        let lo: u64 = 0
+        for k in 0..parts[i] {
+            let rows: u64 = f.rows / parts[i] + (if k < f.rows % parts[i] { 1 } else { 0 })
+            let span: Option<(u64, u64)> = if parts[i] == 1 { .None } else { .Some((lo, lo + rows)) }
+            out.push(ScanBatch { paths: [f.url.clone()], rows: rows, span: span })
+            lo += rows
+        }
+    }
+    if out.len() < 2 { return .None }
+    .Some(move out)
+}
+
+priv struct RemoteGather {
+    priv tasks: Vec<str>,
+    priv ids: Vec<u64>,
+    priv types: Vec<exec.Type>,
+    priv finish: exec.Finish,
+    priv stats: scan.ScanStats,
+    priv cap: u64,
+    priv raw: bool,
+    priv kind: str,
+    priv means: Vec<(u64, u64)> = [],
+    /// One row limit per task when streaming to local spill. Empty for the in-memory gather.
+    priv limits: Vec<u64> = [],
+}
+
+priv fn worker_batches(r: Runner, p: exec.Pipeline, table: u64, workers: u64, allow_single: bool = false) -> Option<(Vec<ScanBatch>, scan.ScanStats)> {
+    let .Scan { rel: .Listed { table: t, files, seen }, spec, .. } = p.source else { return .None }
+    let st: view TableStats = r.stats[table]
+    if st.partly || (st.unread.len() > 0 && scan.may_list(t, spec, st.unread)) { return .None }
+    // Workers open the pinned table and apply its deletes. Never scan a list of bare files.
+    let batches: Vec<ScanBatch> = if allow_single && files.len() == 1 && shared_file(files[0]) &&
+        (files[0].rows < 2 || !lacks(t, [ROW_NUMBER], ROW_NUMBER)) {
+        [ScanBatch { paths: [files[0].url.clone()], rows: files[0].rows }]
+    } else { scan_batches(t, files, workers)? }
+    .Some((move batches, scan.ScanStats { files: files.len(), files_pruned: std.u64.saturating_sub(seen, files.len()) }))
+}
+
+priv fn gather_plan(r: Runner, mut p: exec.Pipeline, table: u64, workers: u64) -> Option<RemoteGather> {
+    let (batches, stats) = worker_batches(r, p, table, workers)?
+    let cap: u64 = std.num.min(67_108_864, r.ctx.memory() / 16) / batches.len()
+    if cap < 65_536 { return .None }
+    let metadata: str = r.tables[table].path[0].clone()
+    let room: u64 = if exchange_workers(r) is .Some(_) { std.u64.saturating_sub(r.ctx.memory(), r.ctx.held()) } else { 0 }
+    let durable = r.distributed is .Some(w) && w.view().durable_id.len() > 0
+    if average_parts(p.finish, r.columns.len()) is .Some((state, means)) {
+        let original = std.mem.replace<exec.Finish>(mut p.finish, move state)
+        let plan = remote_tasks(p, metadata, batches, stats, cap, false, room, durable)
+        p.finish = move original
+        if plan is .Some(g) { return .Some(RemoteGather { means: move means, ..move g }) }
+    } else if remote_tasks(p, metadata, batches, stats, cap, false, room, durable) is .Some(g) { return .Some(move g) }
+    // With a bounded input we can cut before the steps and run even a non-mergeable finish here.
+    remote_tasks(p, metadata, batches, stats, cap, true, room, durable)
+}
+
+priv fn remote_tasks(p: exec.Pipeline, metadata: str, batches: Vec<ScanBatch>, stats: scan.ScanStats, cap: u64, raw: bool, room: u64, durable: bool) -> Option<RemoteGather> {
+    let tasks: Vec<str> = []
+    let ids: Vec<u64> = []
+    let types: Vec<exec.Type> = []
+    let unique: bool = distinct_inputs(p.finish) is .Some(_)
+    let finish: exec.Finish = if raw || unique { p.finish.clone() } else {
+        let (_, rest) = exec.end_in_parts(p.finish)?
+        rest?
+    }
+    // Large projections, distinct tuples and ordered candidates need no key ownership.
+    // Stream them straight to the coordinator's private temporary files, without a second stage.
+    let top: u64 = if !raw && p.finish is .Top { limit, offset, .. } { std.u64.saturating_add(limit, offset) } else { 0 }
+    let scalar: bool = !raw && !unique && (if p.finish is .Aggregate { keys, .. } { keys.len() == 0 } else { false })
+    let limits: Vec<u64> = []
+    if room > 0 && (raw || unique || top > 0 || scalar) {
+        let rows: Vec<u64> = [if scalar { 1 } else if top > 0 { std.num.min(b.rows, top) } else { b.rows } for b in batches]
+        let .Scan { ids: read, types: input, .. } = p.source else { return .None }
+        if input.any(|t: exec.Type| -> bool { t != .Int }) || top > PARTIAL_GROUPS || rows.any(|n: u64| -> bool { n > PARTIAL_GROUPS || std.u64.saturating_mul(n + 64, read.len() * 10) > cap }) {
+            limits = move rows
+        }
+    }
+    let spill: bool = limits.len() > 0
+    for batch in batches {
+        if raw && !spill && batch.rows > PARTIAL_GROUPS { return .None }
+        let (query, names, wire) = partial_sql(p, metadata, batch.paths, batch.span, raw, spill)?
+        if query.len() > 524_288 { return .None }
+        if spill && !scalar { wire = exchange_types(p, names)? }
+        if (spill || durable) && (wire.len() > WORKER_COLUMNS || exchange_memory(frame_budget(wire)) > room) { return .None }
+        if raw && !spill && std.u64.saturating_mul(batch.rows + 64, wire.len() * 10) > cap { return .None }
+        // Even a tiny gather must survive takeover. Keep the in-memory SQL,
+        // row limits and IPC cap, but journal its complete owner frames.
+        if durable && !spill {
+            let bound = if top > 0 { std.num.min(batch.rows, top) } else { batch.rows }
+            limits.push(if scalar { 1 } else { std.num.min(bound, PARTIAL_GROUPS) })
+        }
+        if tasks.len() == 0 { ids = move names; types = move wire }
+        tasks.push(move query)
+    }
+    let kind: str = if raw { "scan" } else if unique { "distinct" } else if p.finish is .Top { .. } { "top" } else { "aggregate" }
+    .Some(RemoteGather { tasks: move tasks, ids: move ids, types: move types, finish: move finish, stats: stats, cap: if spill { std.u64.MAX } else { cap }, raw: raw, kind: move kind, limits: move limits })
+}
+
+/// All tasks must finish before any partial is added to the context. A failed attempt cannot contribute rows.
+priv fn gather_rows(w: WorkerPool, g: RemoteGather, pool: objstore.Pool) -> (Vec<exec.Rows>, u64, u64, u64)
+    needs { std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let tasks: Vec<u64> = [i for i in 0..g.tasks.len()]
+    let failed = std.sync.Atomic.new(false)
+    let stop = client.Cancellation { query: pool.halted(), stage: failed }
+    let replies: Vec<Result<(exec.Rows, u64, u64), exec.Error>> = std.tasks.par_map_dynamic<u64, Result<(exec.Rows, u64, u64), exec.Error>>(tasks, 1, |i: u64| -> Result<(exec.Rows, u64, u64), exec.Error> {
+        if stop.stopped() { return .Err(.Scan { error: .Cancelled }) }
+        let got = try fetch_partial(w, i, g.tasks[i], g.types, g.cap, .Some(stop))
+        if got is .Err(_) { failed.store(true, .Release) }
+        move got
+    })
+    if pool.stopped() { fail .Scan { error: .Cancelled } }
+    // Preserve the failure that stopped the stage even if an earlier peer was cancelled.
+    for reply in replies { if reply is .Err(e) && !(e is .Scan { error: .Cancelled }) { fail e.clone() } }
+    let rows: Vec<exec.Rows> = []
+    let bytes: u64 = 0
+    let count: u64 = 0
+    let retries: u64 = 0
+    for reply in move replies {
+        let (part, size, again) = reply?
+        retries += again
+        if part.n > PARTIAL_GROUPS { fail wrong("distributed partial exceeds $PARTIAL_GROUPS groups") }
+        if g.kind == "aggregate" && g.finish is .Aggregate { keys, .. } && keys.len() == 0 && part.n != 1 {
+            fail wrong("expected one row from a distributed scalar aggregate")
+        }
+        bytes += size
+        count += part.n
+        rows.push(move part)
+    }
+    (move rows, bytes, count, retries)
+}
+
+priv fn gather_table(mut cx: exec.Context, w: WorkerPool, g: RemoteGather, pool: objstore.Pool) -> (u64, u64, u64, u64)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if g.limits.len() == 0 {
+        let (rows, bytes, count, retries) = gather_rows(w, g, pool)?
+        let parts: Vec<u64> = []
+        for part in move rows { parts.push(cx.add(move part, g.ids)) }
+        return (cx.stack(parts, true)?, bytes, count, retries)
+    }
+    cx.make_dir()?
+    let scalar = g.kind == "aggregate" && g.finish is .Aggregate { keys, .. } && keys.len() == 0
+    let plan = ExchangePlan { inputs: [], items: [], tail: "", ids: g.ids.clone(), types: g.types.clone(),
+        kind: if scalar { "scalar" } else { "scan" } }
+    let tasks: Vec<ExchangeTask> = [ExchangeTask {
+        sql: g.tasks[i].clone(), worker: i, max_rows: g.limits[i], types: g.types.clone(), max_ipc: g.cap,
+    } for i in 0..g.tasks.len()]
+    let replies = exchange_wave(w, w.checkpoint_root(), tasks, plan, [], cx, pool)?
+    publish_exchange(mut cx, plan, move replies)
+}
+
+/// A late fetch uses the coordinator's file ordinals, even for a remote Top-K.
+/// Check the places before rows_of_places uses them as subscripts.
+priv fn remember_winners(mut cx: exec.Context, p: exec.Pipeline, t: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error }
+{
+    let .Scan { rel: .Listed { files, .. }, spec, ids, .. } = p.source else { return }
+    let .Some(c) = spec.place else { return }
+    let .Some(id) = ids[c] else { fail wrong("missing distributed row position") }
+    cx.load(t)?
+    for i in 0..cx.rows(t) {
+        let .Some(v) = cx.value(t, i, id) else { fail wrong("null distributed row position") }
+        let (file, row) = scan.split_place(v)
+        if file >= files.len() || row >= files[file].rows { fail wrong("distributed row position outside its data file") }
+    }
+    cx.place_files(id, spec, [f.url.clone() for f in files])
+}
+
+priv fn run_distributed(mut r: Runner, mut p: exec.Pipeline, table: u64, pool: objstore.Pool, out: Option<view exec.Outlet>) -> exec.Ran
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if exchange_workers(r) is .Some(n) && exchange_group(r, p, table, n) is .Some(plan) && exchange_fits(r.ctx, plan) {
+        let t = run_exchange(mut r, plan, pool)?
+        return exec.Ran { table: finish_exchange(mut r, plan, t, p.finish, pool)?, stats: plan.inputs[0].stats }
+    }
+    if r.distributed is .Some(w) {
+        if gather_plan(r, mut p, table, w.view().urls.len()) is .Some(g) {
+            let gathering: u64 = pool.trace.begin("gather distributed ${g.kind}")
+            let got = try gather_table(mut r.ctx, w.view(), g, pool)
+            pool.trace.end(gathering)
+            let (merged, bytes, count, retries) = got?
+            if g.limits.len() > 0 { r.trace.push("distributed spill: $count rows in private temporary storage, $retries retries") }
+            else if retries > 0 { r.trace.push("distributed gather retries: $retries") }
+            let final = exec.Pipeline { source: .Table { table: merged }, steps: if g.raw { p.steps.clone() } else { [] }, finish: g.finish.clone() }
+            let ran: exec.Ran = exec.run(mut r.ctx, mut final, pool, r.opt, out)?
+            remember_winners(mut r.ctx, p, ran.table)?
+            r.trace.push("distributed gather: ${g.tasks.len()} tasks, ${g.stats.files} files, $count partial rows, $bytes IPC bytes (${g.kind})")
+            let result: u64 = finish_averages(mut r.ctx, ran.table, g.ids, g.means)?
+            return exec.Ran { table: result, stats: g.stats }
+        }
+    }
+    r.trace.push("local: no eligible distributed scan")
+    exec.run(mut r.ctx, mut p, pool, r.opt, out)?
+}

@@ -1,0 +1,232 @@
+/// On S3 the elected generation holds publication rights through a head CAS.
+/// The shared directory backend uses a lock and create-only links.
+namespace engine
+
+pub fn WorkerPool.checkpoint_root(w: WorkerPool) -> str {
+    if w.on_objects() { return "${w.exchange_dir}/iceblood-scratch-${w.generation}" }
+    if w.durable_id.len() == 0 { "" } else { "${w.exchange_dir}/iceblood-exchange-${w.durable_id}" }
+}
+
+priv fn journal_hash(s: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s))) }
+
+priv fn sync_checkpoint(dir: str) needs { std.sys.Fs } fails { exec.Error } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail .Disk { what: "cannot sync checkpoint directory: $e" } }
+}
+
+priv fn stable_file(path: str) needs { std.sys.Fs } fails { exec.Error } {
+    let f = std.sys.Fs.open(path, .Read) catch { e => fail .Disk { what: "cannot open checkpoint: $e" } }
+    defer std.sys.Fs.close_quiet(move f)
+    std.sys.Fs.sync(f, .Stable) catch { e => fail .Disk { what: "cannot sync checkpoint: $e" } }
+}
+
+priv fn file_sum(path: str, size: u64) -> str needs { std.sys.Fs } fails { exec.Error } {
+    let st = std.sys.Fs.stat(path) catch { e => fail .Disk { what: "missing checkpoint data: $e" } }
+    if st.len != size { fail wrong("checkpoint size mismatch") }
+    let h = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < size {
+        let n = std.num.min(1_048_576, size - at)
+        let bytes = local_part(path, at, n) catch { e => fail .Disk { what: reason(e) } }
+        h.update(bytes)
+        at += n
+    }
+    std.enc.hex_str(h.finish())
+}
+
+priv const RECORD_LIMIT: u64 = 32 * 1_048_576
+
+priv struct JournalEntry { pub name: str, pub attempt: str }
+
+/// Never rename over a winner. A crash between link and unlink leaves an
+/// extra name which no reader uses. Sync child entries before their parent.
+priv fn install_record(root: str, entry: JournalEntry, body: str) needs { std.sys.Fs } fails { exec.Error } {
+    if body.len() > RECORD_LIMIT { fail wrong("exchange manifest too large") }
+    let name: view str = entry.name
+    let part = "$root/.$name-${entry.attempt}"
+    let data = "${journal_hash(body)}\n$body"
+    std.sys.Fs.write(part, std.bytes.of_str(data)) catch { e => fail .Disk { what: "cannot stage checkpoint: $e" } }
+    stable_file(part)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str("$root/$name")) catch { e => {
+        fail .Disk { what: "cannot install unique checkpoint $name: $e" }
+    } }
+    std.sys.Fs.remove(part) ?? ()
+    sync_checkpoint(root)?
+}
+
+priv fn load_record(root: str, name: str) -> Option<str> needs { std.sys.Fs } fails { exec.Error } {
+    let path = "$root/$name"
+    let exists = std.sys.Fs.exists(path) catch { e => fail .Disk { what: "cannot look up checkpoint: $e" } }
+    if !exists { return .None }
+    let st = std.sys.Fs.stat(path) catch { e => fail .Disk { what: "cannot stat checkpoint: $e" } }
+    if st.len < 65 || st.len > RECORD_LIMIT + 65 { fail wrong("invalid checkpoint descriptor length") }
+    let bytes = std.sys.Fs.read(path) catch { e => fail .Disk { what: "cannot read checkpoint: $e" } }
+    if bytes.len() != st.len || bytes[64] != 10 { fail wrong("invalid checkpoint descriptor") }
+    let body = std.text.from_utf8(bytes[65..bytes.len()].to_vec()) catch { _ => fail wrong("invalid checkpoint text") }
+    if std.bytes.of_str(journal_hash(body)) != bytes[0..64].to_vec() { fail wrong("checkpoint checksum mismatch") }
+    .Some(body.clone())
+}
+
+priv fn bind_record(root: str, entry: JournalEntry, body: str) needs { std.sys.Fs } fails { exec.Error } {
+    if load_record(root, entry.name)? is .Some(old) {
+        if old != body { fail wrong("durable query ${entry.name} mismatch") }
+    } else { install_record(root, entry, body)? }
+}
+
+/// The configured bucket and key prefix are also checked by the worker.
+/// No credentials, alternate schemes, wildcards or relative key segments.
+pub fn recovery_prefix(s: str) -> bool {
+    if !s.starts_with("s3://") || s.len() > 700 { return false }
+    let suffix = s[5..s.len()].clone()
+    let parts = suffix.split("/")
+    if parts.len() < 2 { return false }
+    for part in parts {
+        if part is "" | "." | ".." { return false }
+        for b in std.bytes.of_str(part) {
+            if !(b >= 48 && b <= 57) && !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) &&
+                b != 45 && b != 46 && b != 95 { return false }
+        }
+    }
+    true
+}
+
+pub fn WorkerPool.on_objects(w: WorkerPool) -> bool { w.object_root.len() > 0 }
+
+priv fn read_journal(w: WorkerPool, name: str, pool: objstore.Pool) -> Option<str>
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if w.on_objects() { return object_record(w, pool, name)? }
+    load_record(w.checkpoint_root(), name)?
+}
+
+priv fn bind_journal(w: WorkerPool, entry: JournalEntry, body: str, pool: objstore.Pool)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if w.on_objects() { publish_record(w, pool, entry.name, body)? }
+    else { bind_record(w.checkpoint_root(), entry, body)? }
+}
+
+priv fn ensure_leader(w: WorkerPool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    if pool.stopped() { fail .Scan { error: .Cancelled } }
+    if w.on_objects() && !is_current_leader(w, pool)? { fail wrong("stale exchange leader") }
+}
+
+pub fn WorkerPool.validate_query(w: WorkerPool, text: str) fails { Error } {
+    let .Ok((s, 0)) = try sql.parse_statement(text) else { fail said("durable mode accepts only one statement") }
+    let legal = if w.distributed_writes { durable_statement(s) }
+        else { s is .Query { query } && is_steady(names_in(query)) && !may_change(text) }
+    if !legal || !partition_id(w.durable_id) || w.stream_shuffle || !w.worker_writes {
+        fail said("durable mode requires a stable read or an eligible distributed write")
+    }
+}
+
+/// Only the shared directory backend uses an advisory lock.
+pub fn WorkerPool.claim_query(w: WorkerPool) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    if w.on_objects() { fail said("file lock on object journal") }
+    let root = w.checkpoint_root()
+    std.sys.Fs.create_dir_mode(root, 0o700) catch { e => {
+        if !(std.sys.Fs.exists(root) ?? false) { fail said("cannot create checkpoint: $e") }
+    } }
+    let fd = std.sys.Fs.open("$root/coordinator.lock", .ReadWriteCreate) catch { e => fail said("cannot open coordinator lock: $e") }
+    if (try std.sys.Fs.lock(fd, .Exclusive)) is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        fail said("shared execution requires an exclusive filesystem lock")
+    }
+    move fd
+}
+
+pub fn WorkerPool.begin_query(mut w: WorkerPool, text: str, target: Start, pool: objstore.Pool) -> str
+    needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error }
+{
+    w.generation = client.new_query_id() catch { e => fail located("", remote_error(e)) }
+    let root = w.checkpoint_root()
+    let identity = "v1/${version.NUMBER}/$EXCHANGE_CODEC/${w.urls.len()}/${w.durable_id}/${journal_hash(text)}"
+    if w.distributed_writes { identity.push("/write/${journal_hash(target.folder)}/${journal_hash(target.space)}") }
+    if w.on_objects() {
+        let active = w.elect(pool, identity, w.lease_ms) catch { e => fail located("", e) }
+        std.sys.Fs.create_dir_mode(root, 0o700) catch { e => fail said("cannot create private recovery scratch: $e") }
+        if !active { return "" }
+    } else {
+        sync_checkpoint(w.exchange_dir) catch { e => fail located("", e) }
+        bind_record(root, JournalEntry { name: "request", attempt: w.generation.clone() }, identity) catch { e => fail located("", e) }
+        let ready = load_record(root, "result") catch { e => fail located("", e) }
+        if ready is .Some(_) { return "" }
+    }
+    let path = "$root/answer-${w.generation}.csv"
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => {
+        if w.on_objects() { std.sys.Fs.remove_tree(root) ?? () }
+        fail said("cannot create pending result: $e")
+    } }
+    std.sys.Fs.close(move fd) catch { e => fail said("cannot close pending result: $e") }
+    move path
+}
+
+/// A failed heartbeat makes the foreground recheck ownership. Only a
+/// successful conditional publication can make the result visible.
+pub fn WorkerPool.renew_until(w: WorkerPool, pool: objstore.Pool, done: std.sync.WaitFlag)
+    needs { std.sys.Fs, objstore.Host }
+{
+    while !done.wait_timeout(w.lease_ms * 1_000_000 / 3) {
+        let .Ok(true) = try w.heartbeat(pool) else { return }
+    }
+}
+
+priv fn pin_exchange_inputs(w: WorkerPool, tables: Vec<TableInfo>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    if !partition_id(w.generation) || tables.len() == 0 { fail wrong("missing durable read generation or inputs") }
+    let pins: Vec<str> = []
+    for info in tables {
+        let .Some(s) = info.table.snapshot else { fail wrong("missing durable read snapshot") }
+        pins.push("${journal_hash(info.path[0])}/${s.id}/${s.seq}/${journal_hash(s.list)}")
+    }
+    bind_journal(w, JournalEntry { name: "snapshots", attempt: w.generation.clone() }, std.text.join(pins, "\n"), pool)?
+}
+
+@derive(std.Json)
+priv struct QueryResult {
+    pub generation: str,
+    pub bytes: u64,
+    pub digest: str,
+    pub query: str,
+}
+
+pub fn WorkerPool.finish_query(w: WorkerPool, pending: str, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Stdio, objstore.Host } fails { Error, std.sys.IoError } {
+    let root = w.checkpoint_root()
+    if pending.len() > 0 {
+        let pins = read_journal(w, "snapshots", pool) catch { e => fail located("", e) }
+        if pins is .None { fail said("no pinned snapshot for durable output") }
+        let size = std.sys.Fs.stat(pending)?.len
+        if w.on_objects() {
+            put_checkpoint(pool, "${w.object_root}/answer-${w.generation}.csv", pending, size) catch { e => fail located("", e) }
+        } else {
+            stable_file(pending) catch { e => fail located("", e) }
+            sync_checkpoint(root) catch { e => fail located("", e) }
+        }
+        let digest = file_sum(pending, size) catch { e => fail located("", e) }
+        let done = QueryResult { generation: w.generation.clone(), bytes: size, digest: move digest, query: w.durable_id.clone() }
+        bind_journal(w, JournalEntry { name: "result", attempt: w.generation.clone() }, std.json.encode(done), pool) catch { e => fail located("", e) }
+    }
+    let got = read_journal(w, "result", pool) catch { e => fail located("", e) }
+    let .Some(body) = got else { fail said("missing published result") }
+    let done = std.json.decode<QueryResult>(body) catch { _ => fail said("invalid published result") }
+    if !partition_id(done.generation) || w.durable_id != done.query { fail said("wrong result generation") }
+    let path = "$root/answer-${done.generation}.csv"
+    if w.on_objects() && pending.len() == 0 {
+        let f = SavedFile { bytes: done.bytes, digest: done.digest.clone() }
+        get_checkpoint(pool, "${w.object_root}/answer-${done.generation}.csv", path, f) catch { e => fail located("", e) }
+    }
+    let digest = file_sum(path, done.bytes) catch { e => fail located("", e) }
+    if digest != done.digest { fail said("wrong durable result checksum") }
+    // Revalidate after staging. A sweep that won while the download was
+    // in flight must not let a stale replay begin producing output.
+    if w.on_objects() && pending.len() == 0 {
+        let confirmed = require_head(w, pool) catch { e => fail located("", e) }
+        if record_digest(confirmed.state, "result") != .Some(journal_hash(body)) {
+            fail said("published result changed during replay")
+        }
+    }
+    let at: u64 = 0
+    while at < done.bytes {
+        let n = std.num.min(1_048_576, done.bytes - at)
+        std.sys.Stdio.write_out(local_part(path, at, n)?)?
+        at += n
+    }
+}

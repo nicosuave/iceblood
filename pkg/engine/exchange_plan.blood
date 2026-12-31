@@ -1,0 +1,118 @@
+/// Exchange over immutable Iceberg inputs. All inputs share one routing function.
+namespace engine
+
+priv struct Producer {
+    priv operators: Option<OperatorFragment> = .None,
+    priv sql: str,
+    priv max_rows: u64,
+}
+
+priv struct ExchangeInput {
+    /// A prior output in this graph. Positions map this read to its physical schema.
+    priv prior: Option<u64> = .None,
+    priv positions: Vec<u64> = [],
+    priv producers: Vec<Producer>,
+    priv table: u64,
+    priv stats: scan.ScanStats,
+    priv ids: Vec<u64>,
+    priv types: Vec<exec.Type>,
+    /// Positions in the producer's Arrow batch, in hash order.
+    priv keys: Vec<u64>,
+}
+
+priv struct ExchangePlan {
+    priv graph: bool = false,
+    priv inputs: Vec<ExchangeInput>,
+    priv items: Vec<str>,
+    priv tail: str,
+    priv ids: Vec<u64>,
+    priv types: Vec<exec.Type>,
+    priv kind: str,
+    /// The only input is already partitioned on this owner.
+    priv reuse: bool = false,
+    priv receiver: Option<ReceiverSpec> = .None,
+    priv join: JoinType = .Inner,
+    priv null_aware: bool = false,
+    priv order: Option<ExchangeOrder> = .None,
+    /// Apply only after a complete owner operation, before returning its rows.
+    priv top: u64 = 0,
+    priv ranking: str = "",
+    /// Output positions of a preserved routing key, where the operator emits it.
+    priv check_keys: Vec<u64> = [],
+    /// An aggregate above a join can consume the join's output on each owner.
+    priv reduction: Vec<str> = [],
+    priv by: u64 = 0,
+    /// Partial groups need one final reduction.
+    priv combine: Option<exec.Finish> = .None,
+    priv means: Vec<(u64, u64)> = [],
+}
+
+priv fn exchange_names(input: ExchangeInput, alias: str) -> Map<u64, str> {
+    let names: Map<u64, str> = Map.new()
+    for i in 0..input.ids.len() { names.insert(input.ids[i], "$alias.c$i") }
+    move names
+}
+
+/// Producers send every accepted row once. Keep the key columns first, including computed aliases.
+priv fn exchange_input(r: Runner, p: exec.Pipeline, table: u64, keys: Vec<u64>, workers: u64, allow_single: bool = false) -> Option<ExchangeInput> {
+    if keys.len() == 0 { return .None }
+    let (batches, stats) = worker_batches(r, p, table, workers, allow_single)?
+    let read: Vec<u64> = []
+    let positions: Vec<u64> = []
+    for id in keys {
+        if read.contains(id) { return .None }
+        positions.push(read.len())
+        read.push(id)
+    }
+    // The producer already applied the scan filters. Only send columns needed on
+    // the owner. A projected alias need not travel with a second copy of its source.
+    match p.finish {
+        .Collect { ids } => want_ids(mut read, ids),
+        .Aggregate { keys: by, aggs, .. } => {
+            want_ids(mut read, by)
+            for a in aggs {
+                for e in a.arg { want_ids(mut read, e.column_list()) }
+                for e in a.filter { want_ids(mut read, e.column_list()) }
+            }
+        }
+        _ => { return .None },
+    }
+    if read.len() > WORKER_COLUMNS { return .None }
+    let types = exchange_types(p, read)?
+    let producers: Vec<Producer> = []
+    for batch in batches {
+        let (names, from) = worker_source(p, r.tables[table].path[0], batch.paths, batch.span, false, true)?
+        let (items, _, _) = partial_items(read, [], names)?
+        let sql: str = "SELECT ${std.text.join(items, ", ")} $from"
+        if sql.len() > 524_288 { return .None }
+        let operators: Option<OperatorFragment> = if r.distributed is .Some(w) && w.view().native_fragments {
+            bound_operators(p, r.tables[table].path[0], batch, read, types)
+        } else { .None }
+        producers.push(Producer { sql: move sql, max_rows: batch.rows, operators: move operators })
+    }
+    .Some(ExchangeInput { producers: move producers, table: table, stats: stats, ids: move read, types: move types, keys: move positions })
+}
+
+/// Aggregate only complete groups. The extra count verifies that the owner accounted for
+/// every routed row, even for DISTINCT, filtered aggregates and groups containing only nulls.
+priv fn exchange_group(r: Runner, p: exec.Pipeline, table: u64, workers: u64) -> Option<ExchangePlan> {
+    let .Aggregate { keys, aggs, sets, grouping } = p.finish else { return .None }
+    if keys.len() == 0 { return exchange_distinct(r, p, table, workers) }
+    if sets.len() != 0 || grouping.len() != 0 { return .None }
+    let input = exchange_input(r, p, table, keys, workers)?
+    exchange_group_owner(move input, keys, aggs)
+}
+
+priv fn exchange_group_owner(move input: ExchangeInput, keys: Vec<u64>, aggs: Vec<exec.Agg>) -> Option<ExchangePlan> {
+    let (items, ids, types) = partial_items(keys, aggs, exchange_names(input, "l"), true)?
+    preserve_types(mut types, keys, input)
+    if items.len() > 63 { return .None }
+    let spec = receiver_group(input, keys, aggs)
+    items.push("count(*) AS c${items.len()}")
+    types.push(.Int)
+    let tail: str = "GROUP BY ${std.text.join(["${i + 1}" for i in 0..keys.len()], ", ")}"
+    .Some(ExchangePlan {
+        inputs: [move input], items: move items, tail: move tail, ids: move ids, types: move types,
+        kind: "group", receiver: move spec, check_keys: [i for i in 0..keys.len()],
+    })
+}

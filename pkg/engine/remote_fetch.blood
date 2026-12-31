@@ -1,0 +1,141 @@
+/// One attempt at a partial aggregate. Only a complete, validated result can reach the final aggregate.
+namespace engine
+
+priv fn fetch_partial(w: WorkerPool, worker: u64, query: str, types: Vec<exec.Type>, cap: u64, halt: Option<client.Cancellation> = .None) -> (exec.Rows, u64, u64)
+    needs { objstore.Host } fails { exec.Error }
+{
+    let retries: u64 = 0
+    loop {
+        let peer = exchange_peer(w, worker, retries)
+        match try request_partial(w.urls[peer], w.token, query, cap, halt) {
+            .Err(e) => {
+                if !retry_exchange_task(w, retries, e) { fail remote_error(e) }
+                retries += 1
+            }
+            .Ok((data, expected)) => {
+                let rows: exec.Rows = decode_partial(data.view_of(), types) catch { e => fail wrong("invalid distributed partial: $e") }
+                if expected is .Some(n) && n >= 0 && n.to_u64() != rows.n { fail wrong("distributed partial has the wrong row count") }
+                return (move rows, data.len(), retries)
+            }
+        }
+    }
+}
+
+priv fn retry_worker(e: client.Error) -> bool {
+    e.kind == .Io && e.status == 0 && (e.sqlstate is "08001" | "08006" | "08007")
+}
+
+priv fn request_partial(url: str, token: str, query: str, cap: u64, halt: Option<client.Cancellation>) -> (std.bytes.Bytes, Option<i64>)
+    needs { objstore.Host } fails { client.Error }
+{
+    if halt is .Some(h) && h.stopped() { fail client.Error.new(.Cancelled, "query cancelled") }
+    let (c, info) = client.Client.connect(client.Config { url: url.clone(), token: token.clone() }, halt)?
+    defer c.close()
+    if info.name != "iceblood" || info.version != version.NUMBER { fail client.Error.new(.Unsupported, "different engine version") }
+    let id: str = client.new_query_id()?
+    let options = client.QueryOptions { single_attempt: true, max_streams: 1, codec: .None, max_bytes: cap, timeout_ns: 60_000_000_000 }
+    let q: client.Query = c.query(query, [], id, options, halt)?
+    let got: Result<std.bytes.Bytes, client.Error> = try partial_stream(mut c, mut q, halt)
+    let expected: Option<i64> = q.rows
+    c.finish(move q)
+    (got?, expected)
+}
+
+priv fn remote_error(e: client.Error) -> exec.Error {
+    if e.kind == .Cancelled { return .Scan { error: .Cancelled } }
+    wrong("distributed worker: ${e.message}")
+}
+
+/// The client verifies the end marker and HTTP framing before returning None. Restore the marker for StreamReader.
+priv fn partial_stream(mut c: client.Client, mut q: client.Query, halt: Option<client.Cancellation>) -> std.bytes.Bytes
+    needs { objstore.Host } fails { client.Error }
+{
+    let out = std.bytes.Bytes.new()
+    while q.next(mut c, halt)? is .Some(m) {
+        if m.stream != 0 || m.kind == .Dictionary { fail client.Error.new(.Internal, "expected a single stream of primitive columns") }
+        out.push_bytes(m.bytes.view_of())
+    }
+    out.push_u32_le(0xffff_ffff)
+    out.push_u32_le(0)
+    move out
+}
+
+/// SUM returns HUGEINT over the wire (decimal128). The executor represents integer sums by an Int column and
+/// optional high words. A set high bit of the low word alone says nothing about the sign.
+priv fn decode_partial(data: [u8], types: Vec<exec.Type>) -> exec.Rows fails { arrow.Error } {
+    if types.any(|t: exec.Type| -> bool { t == .Text }) { fail .UnsupportedType }
+    decode_frame(data, types)?.0
+}
+
+/// Wire schemas keep their logical types. HUGEINT is the only exception in a physical column.
+priv fn physical_type(t: exec.Type) -> exec.Type { if t == .Whole(.I128) { .Int } else { t } }
+
+/// Dictionaries belong to one decoded stream. A number from one batch says nothing
+/// about the same number from another batch, even on the same connection.
+priv fn decode_frame(data: [u8], types: Vec<exec.Type>) -> (exec.Rows, Vec<parquet.StrTable>) fails { arrow.Error } {
+    let reader = arrow.StreamReader.new(data)?
+    if types.len() == 0 || reader.schema().num_fields() != types.len() { fail .ColumnCountMismatch }
+    let cols: Vec<exec.Col> = []
+    let words: Vec<parquet.StrTable> = []
+    let bits: u64 = 0
+    for k in 0..types.len() {
+        let f: view arrow.Field = reader.schema().fields[k]
+        if f.name != "c$k" || f.data_type != exec.arrow_type(types[k], []) { fail .TypeMismatch }
+        if !exchange_value_type(types[k]) && !(types[k] is .Whole(.I128) | .Decimal { precision: 38, .. }) { fail .UnsupportedType }
+        bits += match types[k] { .Bool => 1, .Date | .Text => 32, .Whole(.I128) | .Decimal { .. } => 128, _ => 64 }
+        if types[k] == .Text {
+            cols.push(exec.Col.new(.Text, words.len()))
+            words.push(parquet.StrTable.new())
+        } else { cols.push(exec.Col.new(physical_type(types[k]), 0)) }
+    }
+    let rows: u64 = 0
+    let left: u64 = data.len()
+    while reader.next_layout(data)? is .Some(batch) {
+        // Reject overlapping buffers that would expand a short input beyond the gather budget.
+        if batch.num_rows() > PARTIAL_GROUPS + 1 - rows || batch.num_rows() > left * 8 / bits { fail .SizeLimit }
+        left -= (batch.num_rows() * bits + 7) / 8
+        for k in 0..cols.len() {
+            if types[k] == .Bool {
+                let values = batch.bool_view(data, k)?
+                for i in 0..values.len() {
+                    if !values.is_valid(i) { cols[k].add_one(.None); continue }
+                    cols[k].add_one(.Some(if values.value(i) { 1 } else { 0 }))
+                }
+                continue
+            }
+            if types[k] == .Text {
+                let strings = batch.binary_view(data, k)?
+                let dict = cols[k].dict
+                for i in 0..strings.len() {
+                    if !strings.is_valid(i) { cols[k].add_one(.None); continue }
+                    let value: [u8] = strings.bytes_at(i)
+                    if value.len() > left { fail .SizeLimit }
+                    left -= value.len()
+                    // Grouped results can arrive in runs with the same high bits of
+                    // parquet.hash_string. An independent hash avoids probing one long
+                    // cluster when numbering the strings of such a frame.
+                    let id = words[dict].intern_hashed(value, std.hash.xxh64(value, 1))
+                    cols[k].add_one(.Some(id.to_i64()))
+                }
+                continue
+            }
+            let a: arrow.PrimitiveView = batch.primitive_view(data, k)?
+            if a.byte_width() == 4 && types[k] == .Date {
+                for i in 0..a.len() { cols[k].add_one(if a.is_valid(i) { .Some(a.i32_at(i).to_i64()) } else { .None }) }
+            } else if a.byte_width() == 8 {
+                for i in 0..a.len() { cols[k].add_one(if a.is_valid(i) { .Some(a.i64_at(i)) } else { .None }) }
+            } else if a.byte_width() == 16 {
+                let raw: [u8] = a.raw_values()
+                for i in 0..a.len() {
+                    cols[k].add_one(if a.is_valid(i) { .Some(std.bytes.load_i64_le(raw, 16 * i)) } else { .None })
+                    cols[k].high.push(if a.is_valid(i) { std.bytes.load_i64_le(raw, 16 * i + 8) } else { 0 })
+                }
+            } else { fail .TypeMismatch }
+        }
+        rows += batch.num_rows()
+    }
+    for col in mut cols { col.settle_high() }
+    // Discard the temporary index. Spill and routing only read the strings by ID.
+    for t in mut words { t = t.take_all() }
+    (exec.Rows.of(rows, move cols), move words)
+}

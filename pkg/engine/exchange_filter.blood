@@ -1,0 +1,117 @@
+/// A complete build supplies a conservative range for one mandatory BIGINT
+/// equality. Owners still check all predicates and preserve duplicate matches.
+namespace engine
+
+@derive(Copy)
+priv struct JoinDomain {
+    priv count: u64 = 0,
+    priv low: i64 = 0,
+    priv high: i64 = 0,
+    priv nulls: bool = false,
+}
+
+priv fn include_keys(mut domain: JoinDomain, keys: exec.Col) {
+    for i in 0..keys.vals.len() {
+        if !keys.has(i) { domain.nulls = true; continue }
+        let k = keys.vals[i]
+        if domain.count == 0 || k < domain.low { domain.low = k }
+        if domain.count == 0 || k > domain.high { domain.high = k }
+        domain.count += 1
+    }
+}
+
+priv fn read_join_domain(batch: exec.Rows, at: u64, rows: u64, nulls: bool) -> JoinDomain fails { exec.Error } {
+    if batch.n == 0 || at + 3 != batch.cols.len() { fail wrong("missing distributed key range") }
+    for k in at..batch.cols.len() {
+        for d in 1..batch.n {
+            if batch.cols[k].vals[d] != batch.cols[k].vals[0] { fail wrong("inconsistent distributed key range") }
+        }
+    }
+    let count = batch.cols[at].vals[0].to_u64()
+    let low = batch.cols[at + 1].vals[0]
+    let high = batch.cols[at + 2].vals[0]
+    if count > rows || nulls != (count < rows) || low > high || (count == 0 && (low != 0 || high != 0)) ||
+        (count == 1 && low != high) { fail wrong("invalid distributed key range") }
+    JoinDomain { count: count, low: low, high: high, nulls: nulls }
+}
+
+/// No partial domain is ever used for exclusion. Worker attempts with no rows
+/// still have to publish a complete receipt.
+priv fn global_domain(made: Vec<ExchangeReply>, expected: u64) -> JoinDomain fails { exec.Error } {
+    if made.len() != expected || expected == 0 { fail wrong("missing distributed filter builder") }
+    let all = JoinDomain {}
+    for reply in made {
+        let .Some(s) = reply.spill else { fail wrong("missing distributed filter receipt") }
+        let .Some(d) = s.domain else { fail wrong("missing distributed key range") }
+        if !s.closed || s.failed || d.nulls != s.null_key || d.count > reply.rows || d.nulls != (d.count < reply.rows) {
+            fail wrong("incomplete distributed filter builder")
+        }
+        if d.nulls { all.nulls = true }
+        if d.count == 0 { continue }
+        if all.count == 0 || d.low < all.low { all.low = d.low }
+        if all.count == 0 || d.high > all.high { all.high = d.high }
+        all.count = std.u64.saturating_add(all.count, d.count)
+    }
+    move all
+}
+
+/// A null may match under IS NOT DISTINCT FROM. Keeping it for ordinary
+/// equality is harmless. Avoid the unrepresentable positive literal 2^63.
+priv fn domain_sql(d: JoinDomain) -> str {
+    if d.count == 0 { return if d.nulls { "c0 IS NULL" } else { "false" } }
+    let range: str = if d.low == std.i64.MIN {
+        if d.high == std.i64.MIN { "c0 < -9223372036854775807" } else { "c0 <= ${d.high}" }
+    } else { "c0 BETWEEN ${d.low} AND ${d.high}" }
+    if d.nulls { return "($range OR c0 IS NULL)" }
+    move range
+}
+
+priv fn filter_build(plan: ExchangePlan) -> Option<u64> {
+    if plan.kind != "join" || plan.inputs.len() != 2 || plan.null_aware { return .None }
+    let rows: Vec<u64> = []
+    for side in plan.inputs {
+        if side.keys.len() == 0 || side.keys[0] != 0 || side.types.len() == 0 || side.types[0] != .Int || side.producers.len() == 0 { return .None }
+        let count: u64 = 0
+        for p in side.producers {
+            if p.sql.len() > 524_288 - 192 { return .None }
+            count = std.u64.saturating_add(count, p.max_rows)
+        }
+        rows.push(count)
+    }
+    match plan.join {
+        .Inner => if rows[0] < rows[1] { .Some(0) } else { .Some(1) },
+        .Semi => .Some(1),
+        // A preserved side may filter its partner, never the converse.
+        .Left | .Anti => .Some(0),
+        .Full | .Mark => .None,
+    }
+}
+
+priv fn produce_with_domains(w: WorkerPool, root: str, mut tasks: Vec<ExchangeTask>, plan: ExchangePlan,
+    buckets: Vec<u64>, cx: exec.Context, pool: objstore.Pool, mut trace: Vec<str>) -> Vec<ExchangeReply>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let selected: Option<u64> = if w.filters { filter_build(plan) } else { .None }
+    let .Some(build) = selected else { return exchange_wave(w, root, tasks, plan, buckets, cx, pool)? }
+    let probe: Vec<ExchangeTask> = []
+    let pending = std.mem.take(mut tasks)
+    for t in move pending {
+        if t.input == .Some(build) {
+            t.collect_domain = true
+            tasks.push(move t)
+        } else { probe.push(move t) }
+    }
+    let ready = exchange_wave(w, root, tasks, plan, buckets, cx, pool)?
+    let keys = global_domain(ready, plan.inputs[build].producers.len())?
+    let predicate = domain_sql(keys)
+    let first = tasks.len()
+    for t in move probe {
+        t.sql = "SELECT * FROM (${t.sql}) AS probe WHERE $predicate"
+        tasks.push(move t)
+    }
+    let made = exchange_wave(w, root, tasks, plan, buckets, cx, pool, .None, move ready)?
+    let passed: u64 = 0
+    for i in first..made.len() { passed = std.u64.saturating_add(passed, made[i].rows) }
+    trace.push("exchange filter: input $build, $first builders, ${keys.count} nonnull keys, $passed probe rows")
+    move made
+}

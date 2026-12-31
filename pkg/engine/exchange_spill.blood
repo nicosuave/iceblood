@@ -1,0 +1,215 @@
+/// One producer attempt. A pipelined shuffle seals an immutable prefix per owner before finish.
+namespace engine
+
+priv const EXCHANGE_BUCKETS: u64 = 256
+priv const EXCHANGE_ROWS: u64 = 65_536
+priv const EXCHANGE_CELLS: u64 = exec.NATIVE_CELLS
+
+priv struct ExchangeSpill {
+    priv dir: str,
+    priv keys: Vec<u64>,
+    priv buckets: Vec<u64>,
+    priv order: Option<ExchangeOrder> = .None,
+    priv schema: pqwrite.Schema,
+    priv quota: u64,
+    priv bytes: u64 = 0,
+    priv paths: Vec<Vec<str>>,
+    priv inventory_hash: Vec<u8> = [],
+    priv final_files: Vec<SavedFile> = [],
+    priv rows: Vec<u64>,
+    priv streaming: bool = false,
+    priv broadcast: bool = false,
+    priv pipelined: bool = false,
+    priv native: bool = false,
+    priv buffered: bool = false,
+    priv live: bool = false,
+    priv live_rows: u64 = 0,
+    priv checked: u64 = 0,
+    priv batches: u64 = 0,
+    priv in_flight: u64 = 0,
+    priv deferred: Vec<ShuffleBlock> = [],
+    priv early_rows: Vec<u64> = [],
+    priv early_runs: Vec<u64> = [],
+    priv early_bytes: Vec<u64> = [],
+    priv outgoing: Vec<ShuffleBlock> = [],
+    priv sent: Vec<u64> = [],
+    priv pending: exec.Rows,
+    priv null_key: bool = false,
+    priv retained: Option<u64> = .None,
+    priv retained_id: str = "",
+    priv original_rows: Vec<u64> = [],
+    priv domain: Option<JoinDomain> = .None,
+    priv failed: bool = false,
+    priv closed: bool = false,
+}
+
+priv fn exchange_buckets(owners: u64) -> Vec<u64> requires owners > 0 { [b % owners for b in 0..EXCHANGE_BUCKETS] }
+
+priv fn exchange_spill(dir: str, keys: Vec<u64>, columns: u64, owners: u64, quota: u64, types: Vec<exec.Type> = []) -> ExchangeSpill fails { exec.Error } {
+    if dir.len() == 0 || owners == 0 || owners > EXCHANGE_BUCKETS || columns == 0 || columns > EXCHANGE_CELLS || keys.len() == 0 {
+        fail wrong("invalid distributed exchange layout")
+    }
+    for k in keys { if k >= columns { fail wrong("missing distributed exchange key c$k") } }
+    if types.len() != 0 && types.len() != columns { fail wrong("invalid exchange input types") }
+    let fields: Vec<tabular.Field> = []
+    let cols: Vec<exec.Col> = []
+    for c in 0..columns {
+        let typ: exec.Type = if types.len() == 0 { .Int } else { types[c] }
+        if !exchange_value_type(typ) { fail wrong("unsupported exchange input type") }
+        fields.push(tabular.Field { id: (c + 1).to_i32(), name: "c$c", typ: stored_type(typ)?, required: false, initial: .Null, nested: [] })
+        cols.push(exec.Col.new(typ, 0))
+    }
+    let schema = pqwrite.Schema.new(fields) catch { e => fail wrong("distributed exchange schema: $e") }
+    ExchangeSpill {
+        dir: dir.clone(), keys: keys.clone(), buckets: exchange_buckets(owners),
+        schema: move schema, quota: quota, paths: [[] for _ in 0..owners], rows: Vec.filled<u64>(owners, 0),
+        pending: exec.Rows.of(0, move cols),
+    }
+}
+
+/// Routing v1. Fold XXH64 from seed zero in key order, over eight little-endian bytes for a fixed
+/// width key, UTF-8 for text and zero bytes for a null. Hash collisions, including
+/// the empty string and null, are resolved by the owner using the original values.
+@inline(always)
+priv fn exchange_owner(rows: exec.Rows, i: u64, keys: Vec<u64>, buckets: Vec<u64>, words: Vec<parquet.StrTable> = []) -> u64 {
+    let h: u64 = 0
+    let b: [u8; 8] = [0u8; 8]
+    for k in keys {
+        let c: view exec.Col = rows.cols[k]
+        if !c.has(i) { h = std.hash.xxh64(b[0..0], h) }
+        else if c.typ == .Text { h = std.hash.xxh64(words[c.dict].at(c.vals[i].to_u64()), h) }
+        else {
+            // SQL has one zero and one NaN for equality, regardless of their encodings.
+            let value = if c.typ == .Double { tabular.real_key(c.vals[i]) } else { c.vals[i] }
+            std.bytes.store_u64_le_slice(mut b, 0, value.to_u64())
+            h = std.hash.xxh64(b[0..8], h)
+        }
+    }
+    buckets[h % EXCHANGE_BUCKETS]
+}
+
+/// Coalesce IPC batches into runs bounded across all destinations, including when every key is the same.
+/// An error invalidates the entire attempt, including runs written by earlier calls.
+priv fn spill_exchange(mut s: ExchangeSpill, batch: exec.Rows, words: Vec<parquet.StrTable> = []) needs { std.sys.Fs } fails { exec.Error } {
+    if s.closed || s.failed { fail wrong("distributed exchange attempt already closed") }
+    s.failed = true
+    if batch.cols.len() != s.schema.fields.len() { fail wrong("distributed exchange column count mismatch") }
+    for k in 0..batch.cols.len() {
+        let c: view exec.Col = batch.cols[k]
+        if c.typ != s.pending.cols[k].typ || c.high.len() != 0 || c.vals.len() != batch.n ||
+            (c.nulls && c.valid.len() < (batch.n + 63) / 64) || (c.typ == .Text && c.dict >= words.len()) {
+            fail wrong("invalid distributed exchange column")
+        }
+    }
+    if s.domain is .Some(prior) {
+        let domain = prior
+        include_keys(mut domain, batch.cols[s.keys[0]])
+        s.domain = .Some(domain)
+    }
+    let limit: u64 = std.num.min(EXCHANGE_ROWS, EXCHANGE_CELLS / batch.cols.len())
+    // Each text batch has independent dictionaries. Partition it before releasing the frame.
+    if s.native || words.len() > 0 {
+        let start: u64 = 0
+        while start < batch.n {
+            let end = std.num.min(start + limit, batch.n)
+            write_partitions(mut s, batch, start, end, words)?
+            start = end
+        }
+        s.failed = false
+        return
+    }
+    let from: u64 = 0
+    while from < batch.n {
+        let n: u64 = std.num.min(limit - s.pending.n, batch.n - from)
+        for k in 0..batch.cols.len() {
+            let c: view exec.Col = batch.cols[k]
+            if !c.nulls || from == 0 {
+                s.pending.cols[k].append(c.vals[from..from + n], c.nulls, c.valid, n)
+            } else {
+                for i in from..from + n { s.pending.cols[k].add_one(if c.has(i) { .Some(c.vals[i]) } else { .None }) }
+            }
+        }
+        from += n
+        s.pending.n += n
+        if s.pending.n == limit { flush_exchange(mut s)? }
+    }
+    s.failed = false
+}
+
+priv fn finish_spill(mut s: ExchangeSpill) needs { std.sys.Fs } fails { exec.Error } {
+    if s.closed || s.failed { fail wrong("distributed exchange attempt already closed") }
+    s.failed = true
+    if s.pending.n > 0 { flush_exchange(mut s)? }
+    // Only the manifest needs to live through the producer barrier.
+    s.pending.cols.clear()
+    s.failed = false
+    s.closed = true
+}
+
+priv fn flush_exchange(mut s: ExchangeSpill) needs { std.sys.Fs } fails { exec.Error } {
+    let batch = std.mem.replace<exec.Rows>(mut s.pending, exec.Rows.of(0, []))
+    write_partitions(mut s, batch, 0, batch.n, [])?
+    batch.n = 0
+    for c in mut batch.cols { c.vals.clear(); c.valid.clear(); c.nulls = false }
+    s.pending = move batch
+}
+
+priv fn write_partitions(mut s: ExchangeSpill, rows: exec.Rows, from: u64, to: u64, words: Vec<parquet.StrTable>) needs { std.sys.Fs } fails { exec.Error } {
+    let together = s.native && s.pipelined
+    let count = if together { 2 * s.rows.len() } else { s.rows.len() }
+    let by_owner: Vec<Vec<u32>> = [[] for _ in 0..count]
+    if together {
+        let previous = std.mem.take(mut s.deferred)
+        for b in move previous { s.outgoing.push(move b) }
+    }
+    // A seal records one count per physical owner, including empty prefixes.
+    // Logical owners [0, N) go first, then [N, 2N) on the same destinations.
+    let first = if together { 0 } else { s.early_runs.len() }
+    for i in from..to {
+        if !rows.cols[s.keys[0]].has(i) { s.null_key = true }
+        let owner: u64 = if s.retained is .Some(local) { local } else if s.order is .Some(order) {
+            range_owner(rows.cols[s.keys[0]], i, order, words)
+        } else { exchange_owner(rows, i, s.keys, s.buckets, words) }
+        if s.pipelined && (owner < first || owner >= first + by_owner.len()) { continue }
+        if s.original_rows.len() != 0 { weigh_state(mut s.original_rows, owner, rows.cols[rows.cols.len() - 1], i)? }
+        by_owner[if s.broadcast { 0 } else { owner - first }].push(i.to_u32())
+    }
+    let sc = pqwrite.Scratch.new()
+    for owner in 0..by_owner.len() {
+        let n: u64 = by_owner[owner].len()
+        if n == 0 { continue }
+        let data = if s.buffered && owner < s.rows.len() {
+            receiver_encode(rows, by_owner[owner])
+        } else {
+            exchange_parquet(s.schema, rows, by_owner[owner], mut sc, words) catch { e => fail wrong("distributed exchange Parquet: $e") }
+        }
+        if data.len() > s.quota - s.bytes { fail .Disk { what: "distributed exchange exceeds spill quota of ${s.quota} bytes" } }
+        if s.streaming {
+            queue_block(mut s, owner, n, move data)?
+            continue
+        }
+        if s.retained is .Some(_) && (s.paths[owner].len() >= 8192 || data.len() > 16_777_216) {
+            fail wrong("retained partition run limit exceeded")
+        }
+        let path: str = "${s.dir}/$owner-${s.paths[owner].len()}.parquet"
+        scan.write_file(path, data) catch { e => fail .Disk { what: "distributed exchange: $e" } }
+        s.paths[owner].push(move path)
+        s.rows[owner] += n
+        s.bytes += data.len()
+    }
+}
+
+priv fn exchange_parquet(schema: pqwrite.Schema, rows: exec.Rows, order: Vec<u32>, mut sc: pqwrite.Scratch, words: Vec<parquet.StrTable>) -> Vec<u8> fails { pqwrite.WriteError } {
+    let opt = pqwrite.Options { codec: .Snappy, deltas: false, page_index: false }
+    let none = parquet.StrTable.new()
+    let chunks: Vec<pqwrite.Chunk> = []
+    for k in 0..rows.cols.len() {
+        let c: view exec.Col = rows.cols[k]
+        let dict: view parquet.StrTable = if c.typ == .Text { words[c.dict] } else { none }
+        exec.put_column(schema, k, c, dict, order, (0, order.len()), opt, mut sc, mut chunks)?
+    }
+    let file = pqwrite.File.new(schema)
+    file.add_group(schema, order.len(), chunks, opt)
+    file.finish(schema, opt)
+    file.take()
+}

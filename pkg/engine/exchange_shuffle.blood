@@ -1,0 +1,143 @@
+/// A producer keeps one connection per destination. It sends at most one
+/// partition batch before waiting for the receiver to finish the write.
+namespace engine
+
+priv struct ShuffleBlock {
+    priv first: u64,
+    priv end: u64,
+    priv run: u64,
+    priv data: Vec<u8>,
+}
+
+priv struct ShuffleSender {
+    priv path: str,
+    priv clients: Vec<client.Client>,
+}
+
+priv fn close_sender(move sender: ShuffleSender) needs { objstore.Host } {
+    for c in move sender.clients { c.close() }
+}
+
+priv fn shuffle_client(url: str, token: str, stop: Option<client.Cancellation>) -> client.Client needs { objstore.Host } fails { exec.Error } {
+    let cfg = client.Config { url: url.clone(), token: token.clone() }
+    let (c, info) = client.Client.connect(cfg, stop) catch { e => fail remote_error(e) }
+    if info.name != "iceblood" || info.version != version.NUMBER {
+        c.close()
+        fail wrong("different engine version at shuffle worker")
+    }
+    move c
+}
+
+priv fn start_sender(mut sender: ShuffleSender, peers: Vec<str>, token: str, path: str, pool: objstore.Pool)
+    needs { objstore.Host } fails { Error }
+{
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    for url in peers {
+        let c = shuffle_client(url, token, .Some(stop)) catch { e => fail located("", e) }
+        let got = try c.shuffle(path, [], .Some(stop))
+        sender.clients.push(move c)
+        if got is .Err(e) { fail located("", remote_error(e)) }
+    }
+}
+
+/// write_exchange_batch supplies at most one flush of fixed-width cells or
+/// one text batch. A broadcast keeps one buffer and charges every copy.
+priv fn queue_block(mut s: ExchangeSpill, owner: u64, n: u64, move data: Vec<u8>) fails { exec.Error } {
+    if s.native && s.pipelined { return queue_lanes(mut s, owner, n, move data)? }
+    let run = s.paths[owner].len()
+    let end = if s.broadcast { s.rows.len() } else { owner + 1 }
+    if run >= 8192 || data.len() == 0 || data.len() > 16_777_216 { fail wrong("distributed shuffle block limit exceeded") }
+    for d in owner..end {
+        if data.len() > s.quota - s.bytes { fail .Disk { what: "distributed exchange exceeds spill quota of ${s.quota} bytes" } }
+        s.bytes += data.len()
+        s.sent[d] += data.len()
+        s.rows[d] += n
+        s.paths[d].push("$d-$run.parquet")
+    }
+    s.outgoing.push(ShuffleBlock { first: owner, end: end, run: run, data: move data })
+}
+
+priv fn send_blocks(mut sender: ShuffleSender, mut s: ExchangeSpill, pool: objstore.Pool) needs { objstore.Host } fails { Error } {
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    let blocks = std.mem.take(mut s.outgoing)
+    for b in move blocks {
+        for d in b.first..b.end {
+            let live: str = if s.live && s.pipelined && b.run < s.early_runs[d] { if s.buffered { "/memory" } else { "/live" } } else { "" }
+            let path = "${sender.path}/$d/${b.run}$live"
+            let _ = sender.clients[d].shuffle(path, b.data, .Some(stop)) catch { e => fail located("", remote_error(e)) }
+        }
+    }
+}
+
+/// Counts remain cumulative so the next run on each connection starts immediately
+/// after its sealed prefix. No sender can extend the prefix while it is being read.
+priv fn snapshot_shuffle(mut s: ExchangeSpill) fails { Error } {
+    if s.pending.n != 0 || s.outgoing.len() != 0 || s.early_runs.len() != 0 { fail said("invalid shuffle seal") }
+    s.early_rows = s.rows.clone()
+    s.early_runs = [paths.len() for paths in s.paths]
+    s.early_bytes = s.sent.clone()
+}
+
+priv fn seal_shuffle(mut sender: ShuffleSender, mut s: ExchangeSpill, pool: objstore.Pool) needs { objstore.Host } fails { Error } {
+    if !s.native { snapshot_shuffle(mut s)? }
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    let seal = sender.path.replace("/block/", "/seal/")
+    for d in 0..s.rows.len() {
+        let path = "$seal/$d/${s.early_rows[d]}/${s.early_runs[d]}/${s.early_bytes[d]}"
+        let _ = sender.clients[d].shuffle(path, [], .Some(stop)) catch { e => fail located("", remote_error(e)) }
+    }
+}
+
+priv fn shuffle_control(url: str, token: str, path: str, stop: Option<client.Cancellation>) -> str needs { objstore.Host } fails { exec.Error } {
+    let c = shuffle_client(url, token, stop)?
+    defer c.close()
+    c.shuffle(path, [], stop) catch { e => fail remote_error(e) }
+}
+
+/// Even when the query is cancelled or one worker is unreachable, issue
+/// cleanup to every receiver. Only a complete set of opens permits dispatch.
+priv fn shuffle_cleanup(w: WorkerPool, query: str, action: str) needs { objstore.Host } fails { exec.Error } {
+    let failed: Option<exec.Error> = .None
+    for url in w.urls {
+        if (try shuffle_control(url, w.token, "/v1/shuffle/$query/$action", .None)) is .Err(e) {
+            failed = .Some(e.clone())
+        }
+    }
+    if failed is .Some(e) { fail e.clone() }
+}
+
+priv fn shuffled_stages(mut cx: exec.Context, w: WorkerPool, query: str, root: str, plan: ExchangePlan, pool: objstore.Pool, mut trace: Vec<str>, later: Vec<ExchangePlan>) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let workers = w.clone()
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    for url in w.urls {
+        let dir = shuffle_control(url, w.token, "/v1/shuffle/$query/open", .Some(stop))?
+        workers.shuffle_roots.push(move dir)
+    }
+    workers.receivers = w.receivers && later.len() == 0 && plan.receiver is .Some(_) &&
+        plan.types.all(|t: exec.Type| -> bool { t == .Int }) && can_pipeline(cx, plan, later)
+    let requested = workers.receivers
+    if workers.receivers {
+        for url in w.urls {
+            if shuffle_control(url, w.token, "/v1/shuffle/$query/reserve", .Some(stop))? != "ok" {
+                workers.receivers = false
+                break
+            }
+        }
+    }
+    // Activate only after every peer has granted a receiver slot.
+    if workers.receivers && w.receiver_mb > 0 {
+        for d in 0..w.urls.len() {
+            if shuffle_control(w.urls[d], w.token, "/v1/shuffle/$query/buffer/${w.receiver_mb}/$d", .Some(stop))? != "ok" {
+                workers.receivers = false
+                break
+            }
+        }
+    }
+    if requested && !workers.receivers {
+        shuffle_cleanup(w, query, "release")?
+        trace.push("exchange receiver admission declined, using sealed runs")
+    }
+    exchange_stages(mut cx, workers, root, plan, pool, mut trace, later)?
+}

@@ -1,0 +1,210 @@
+/// An early owner reads only the consecutive, published prefix. A seal is
+/// required for every writer, including those with no rows for this owner.
+namespace engine
+
+priv struct ReceiverRun {
+    priv dir: str,
+    priv rows: u64 = 0,
+    priv blocks: u64 = 0,
+    priv bytes: u64 = 0,
+    priv spills: u64 = 0,
+    priv spilled: u64 = 0,
+    priv before: u64 = 0,
+    priv sealed: bool = false,
+}
+
+priv struct ReceiverState {
+    priv groups: ReceiverGroups,
+    priv join: ReceiverJoin,
+    priv output: exec.Rows,
+    priv budget: u64,
+}
+
+priv fn receiver_exists(path: str) -> bool needs { std.sys.Fs } fails { exec.Error } {
+    std.sys.Fs.exists(path) catch { e => fail .Disk { what: "receiver stat: $e" } }
+}
+
+priv fn receiver_bytes(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { exec.Error } {
+    let st = std.sys.Fs.stat(path) catch { e => fail .Disk { what: "receiver stat: $e" } }
+    if !(st.kind is .File) || st.len > limit { fail wrong("invalid receiver file size") }
+    let data = std.sys.Fs.read(path) catch { e => fail .Disk { what: "receiver read: $e" } }
+    if data.len() != st.len { fail wrong("receiver file changed") }
+    move data
+}
+
+priv fn receiver_disk(mut run: ReceiverRun, p: ReceiverRequest, writer: ReceiverWriter) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { exec.Error }
+{
+    let seal: str = "${run.dir}/seal-${p.owner}/ready"
+    let file: str = "${run.dir}/${p.owner}-${run.blocks}"
+    let ready = receiver_exists(seal)?
+    if ready {
+        let data = receiver_bytes(seal, 128)?
+        let text = std.bytes.to_str(data) catch { _ => fail wrong("invalid receiver seal") }
+        let .Some((rows, runs, bytes)) = client.shuffle_counts(text) else { fail wrong("invalid receiver counts") }
+        if rows > writer.limit || bytes > writer.quota || runs < run.blocks { fail wrong("receiver seal out of range") }
+        if runs == run.blocks {
+            if rows != run.rows || bytes != run.bytes { fail wrong("receiver totals disagree with seal") }
+            run.sealed = true
+            return .None
+        }
+    }
+    if !receiver_exists("$file.done")? {
+        if ready { fail wrong("missing published receiver run") }
+        return .None
+    }
+    if run.blocks >= 8191 { fail wrong("too many receiver blocks") }
+    .Some(receiver_bytes("$file.parquet", std.num.min(16_777_216, writer.quota - run.bytes))?)
+}
+
+priv fn receiver_pull(mut run: ReceiverRun, p: ReceiverRequest, writer: ReceiverWriter, pool: objstore.Pool, mut c: client.Client)
+    -> Option<Vec<u8>> needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+    let path = "/v1/shuffle/${p.query}/pull/${writer.index}/${writer.attempt}/${p.owner}/${run.blocks}"
+    let data = c.pull_shuffle(path, stop) catch { e => fail remote_error(e) }
+    if std.bytes.starts_with(data, "IBR1") { return .Some(move data) }
+    if data.len() > 128 { fail wrong("invalid receiver control reply") }
+    let text = std.bytes.to_str(data) catch { _ => fail wrong("invalid receiver control reply") }
+    if text == "wait" { return .None }
+    if text == "spill" {
+        let file = "${run.dir}/${p.owner}-${run.blocks}.bin"
+        let block = receiver_bytes(file, std.num.min(5_242_880, writer.quota - run.bytes))?
+        run.spills += 1
+        run.spilled += block.len()
+        return .Some(move block)
+    }
+    let fields = text.split("/")
+    if fields.len() != 4 || text != "${run.rows}/${run.blocks}/${run.bytes}/${fields[3]}" { fail wrong("receiver totals disagree with seal") }
+    run.before = std.text.parse_u64(fields[3]) catch { _ => fail wrong("invalid receiver acknowledgement") }
+    if run.before > run.blocks { fail wrong("invalid receiver acknowledgement") }
+    run.sealed = true
+    .None
+}
+
+priv fn receiver_step(mut run: ReceiverRun, mut state: ReceiverState, p: ReceiverRequest, writer: ReceiverWriter, pool: objstore.Pool, mut links: Vec<client.Client>) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let next = if p.buffered { receiver_pull(mut run, p, writer, pool, mut links[0])? } else { receiver_disk(mut run, p, writer)? }
+    let .Some(data) = move next else { return run.sealed }
+    if run.blocks >= 8191 || data.len() > writer.quota - run.bytes { fail wrong("receiver exceeded input limit") }
+    let width = p.spec.widths[writer.side]
+    let batch = if p.buffered { receiver_decode(data, width)? } else { receiver_input(data, width)? }
+    if batch.n > writer.limit - run.rows { fail wrong("receiver exceeded input row limit") }
+    if p.spec.widths.len() == 1 {
+        receive_groups(mut state.groups, p.spec, batch, mut state.output, state.budget)?
+    } else if writer.side == 0 {
+        receive_build(mut state.join, p.spec, batch, state.budget)?
+    } else {
+        receive_probe(state.join, p.spec, batch, mut state.output, state.budget, pool)?
+    }
+    if !p.buffered && !receiver_exists("${run.dir}/seal-${p.owner}/ready")? { run.before += 1 }
+    run.rows += batch.n
+    run.bytes += data.len()
+    run.blocks += 1
+    true
+}
+
+/// Visit all producers on this side before waiting. Do not probe until every
+/// build fragment has contributed, including empty fragments.
+priv fn receive_side(mut runs: Vec<ReceiverRun>, mut state: ReceiverState, p: ReceiverRequest, side: u64, pool: objstore.Pool, mut links: Vec<client.Client>)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let changed = std.sys.Clock.now()
+    loop {
+        let pending = false
+        let progress = false
+        for i in 0..runs.len() {
+            if p.writers[i].side != side || runs[i].sealed { continue }
+            if pool.stopped() { fail .Scan { error: .Cancelled } }
+            if receiver_step(mut runs[i], mut state, p, p.writers[i], pool, mut links)? { progress = true }
+            if !runs[i].sealed { pending = true }
+        }
+        if !pending { return }
+        if progress { changed = std.sys.Clock.now(); continue }
+        // A worker may have other queries occupying the producer slot.
+        if std.sys.Clock.now() - changed > 15_000_000_000 { fail wrong("receiver capacity") }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn receive_runs(root: str, p: ReceiverRequest, pool: objstore.Pool, budget: u64, token: str) -> (Vec<ReceiverRun>, exec.Rows)
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    if budget < 16_777_216 { fail wrong("receiver capacity") }
+    let links = Vec.new_linear<client.Client>()
+    defer { for c in move links { c.close() } }
+    if p.buffered {
+        let stop = client.Cancellation { query: pool.halted(), stage: pool.halted() }
+        links.push(shuffle_client(p.peers[p.owner], token, .Some(stop))?)
+    }
+    let runs: Vec<ReceiverRun> = []
+    for t in p.writers {
+        runs.push(ReceiverRun { dir: "$root/iceblood-shuffle-${p.query}/p${t.index}-${t.attempt}/runs" })
+    }
+    let width = p.spec.outputs.len() + if p.spec.widths.len() == 1 { 1 } else { 0 }
+    let state = ReceiverState {
+        groups: receiver_groups(), join: receiver_join(), budget: budget,
+        output: exec.Rows.of(0, [exec.Col.new(.Int, 0) for _ in 0..width]),
+    }
+    for side in 0..p.spec.widths.len() { receive_side(mut runs, mut state, p, side, pool, mut links)? }
+    (move runs, move state.output)
+}
+
+priv fn execute_receiver(root: str, body: str, pool: objstore.Pool, most: Limits, peers: Vec<str>, token: str) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let json = std.text.strip_prefix(body, "RECEIVE ") catch { _ => fail said("invalid receiver request") }
+    let p = std.json.decode<ReceiverRequest>(json) catch { _ => fail said("invalid receiver request") }
+    if p.peers != peers || !receiver_valid(p) { fail said("invalid receiver plan") }
+    let budget = std.num.min(536_870_912, most.memory / 2)
+    let (runs, rows) = receive_runs(root, p, pool, budget, token) catch { e => {
+        if e is .Query { what, .. } && what == "receiver capacity" {
+            let width = receiver_width(p)
+            let values = Vec.filled<i64>(width, 0)
+            values[0] = -1
+            return exchange_receipt([move values])
+        }
+        fail located("", e)
+    } }
+    check_stopped(pool)?
+    receiver_answer(p, runs, move rows, pool) catch { e => fail located("", e) }
+}
+
+priv fn receiver_width(p: ReceiverRequest) -> u64 {
+    let extra: u64 = if p.spec.widths.len() == 1 { 1 } else { 0 }
+    std.num.max(if p.buffered { 6 } else { 4 }, p.spec.outputs.len() + extra + if p.top > 0 { 1 } else { 0 })
+}
+
+/// A fixed-width metadata row per writer precedes the data, even for an
+/// empty answer. Ranking and input accounting apply to data rows alone.
+priv fn receiver_answer(p: ReceiverRequest, runs: Vec<ReceiverRun>, move rows: exec.Rows, pool: objstore.Pool) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error }
+{
+    let width = receiver_width(p)
+    let wire: Vec<exec.Col> = [exec.Col.new(.Int, 0) for _ in 0..width]
+    let total: u64 = 0
+    for run in runs {
+        total = std.u64.saturating_add(total, run.rows)
+        let fields = [run.rows, run.blocks, run.bytes, run.before, run.spills, run.spilled]
+        for k in 0..width { wire[k].vals.push(if k < fields.len() { fields[k].to_i64() } else { 0 }) }
+    }
+    let n = rows.n
+    let ids: Vec<u64> = [i for i in 0..rows.cols.len()]
+    let cx = exec.Context.new(1)
+    let table = cx.add(move rows, ids)
+    if p.top > 0 && n > p.top {
+        let keys: Vec<exec.SortKey> = [exec.SortKey { id: k.column, descending: k.descending, nulls_first: k.first } for k in p.spec.order]
+        table = exec.sort(mut cx, table, keys, .Some(p.top), 0, .Some(pool.halted()))?
+    }
+    let count = cx.rows(table)
+    for k in 0..width {
+        if k < ids.len() && !(p.top > 0 && k == p.spec.outputs.len()) {
+            wire[k].join(cx.stored(table, k))
+        } else {
+            let value = if k < ids.len() { total } else if p.top > 0 && k == ids.len() { n } else { 0 }
+            for _ in 0..count { wire[k].vals.push(value.to_i64()) }
+        }
+    }
+    receiver_columns(exec.Rows.of(runs.len() + count, move wire))
+}

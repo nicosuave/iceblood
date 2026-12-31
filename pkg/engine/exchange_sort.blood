@@ -1,0 +1,174 @@
+/// Range exchange for a full sort. Manifest bounds affect balance only.
+/// The first and last destinations are open-ended. Nulls go to the requested end.
+namespace engine
+
+@derive(Eq)
+priv struct ExchangeOrder {
+    priv bounds: Vec<i64>,
+    priv prefix: Vec<u8> = [],
+    /// Positions in the owner's result, in lexicographic order.
+    priv keys: Vec<exec.SortKey>,
+}
+
+/// Inclusive upper bounds for the first N-1 ranges. Bias the signed domain into
+/// unsigned order and divide before multiplying, including at both BIGINT extrema.
+priv fn exchange_bounds(lo: i64, hi: i64, workers: u64) -> Vec<i64> requires hi >= lo && workers >= 2 {
+    let start: u64 = (lo ^ std.i64.MIN).to_u64()
+    let span: u64 = (hi ^ std.i64.MIN).to_u64() - start
+    let bounds: Vec<i64> = []
+    for i in 1..workers {
+        let x: u64 = start + (span / workers) * i + (span % workers) * i / workers
+        bounds.push(x.to_i64() ^ std.i64.MIN)
+    }
+    move bounds
+}
+
+/// A monotone projection of a byte string onto the signed order used for
+/// routing. Resolve ties on the full strings at the owner. Values outside
+/// the common prefix can occur with truncated or missing manifest bounds.
+priv fn text_range_key(s: [u8], prefix: [u8]) -> i64 {
+    let n = std.num.min(s.len(), prefix.len())
+    let cmp = parquet.compare_texts(s[0..n], prefix)
+    if cmp == .Less { return std.i64.MIN }
+    if cmp == .Greater { return std.i64.MAX }
+    let word: u64 = 0
+    for i in 0..8 {
+        word = word << 8
+        if n + i < s.len() { word = word | s[n + i].to_u64() }
+    }
+    word.to_i64() ^ std.i64.MIN
+}
+
+priv fn text_bounds(files: Vec<tabular.Entry>, field: i32, workers: u64) -> Option<(Vec<i64>, Vec<u8>)> {
+    let least: Option<Vec<u8>> = .None
+    let most: Option<Vec<u8>> = .None
+    for f in files {
+        for b in f.bounds {
+            if b.field_id != field { continue }
+            if b.lo is .Some(l) && (if least is .Some(a) { parquet.compare_texts(l, a) == .Less } else { true }) { least = .Some(l.clone()) }
+            if b.hi is .Some(h) && (if most is .Some(z) { parquet.compare_texts(h, z) == .Greater } else { true }) { most = .Some(h.clone()) }
+            break
+        }
+    }
+    let (a, z) = (least?, most?)
+    let n: u64 = 0
+    while n < a.len() && n < z.len() && n < 4096 && a[n] == z[n] { n += 1 }
+    let prefix = a[0..n].to_vec()
+    let (lo, hi) = (text_range_key(a, prefix), text_range_key(z, prefix))
+    if lo >= hi { return .None }
+    .Some((exchange_bounds(lo, hi, workers), move prefix))
+}
+
+priv fn sort_bounds(p: exec.Pipeline, first: u64, workers: u64) -> Option<(Vec<i64>, Vec<u8>)> {
+    let .Scan { rel: .Listed { table, files, .. }, spec, ids, .. } = p.source else { return .None }
+    // The final projection usually renames the sort key. Manifest bounds belong
+    // to the underlying Iceberg field, while the owner still sorts by its alias.
+    let column: u64 = first
+    for k in 0..p.steps.len() {
+        if p.steps[p.steps.len() - 1 - k] is .Compute { items } {
+            for (id, e) in items { if id == column && e.op == .Col { column = e.v.to_u64(); break } }
+        }
+    }
+    for i in 0..ids.len() {
+        if ids[i] != .Some(column) { continue }
+        let f = table.field_by_id(spec.columns[i].field_id)?
+        if f.typ == .Text { return text_bounds(files, f.id, workers) }
+        if f.typ == .Bool { return .Some((exchange_bounds(0, 1, workers), [])) }
+        if f.typ == .Double {
+            let range = with_reals(files, f, tabular.ColumnPart {})
+            if !range.reals { return .None }
+            let (lo, hi) = (tabular.real_key(range.lo), tabular.real_key(range.hi))
+            if lo >= hi { return .None }
+            return .Some((exchange_bounds(lo, hi, workers), []))
+        }
+        if !(f.typ is .Int | .Long | .Date | .Time | .Timestamp | .TimestampTz | .Decimal { .. }) { return .None }
+        let (lo, hi) = (std.i64.MAX, std.i64.MIN)
+        for file in files {
+            if file_bounds(file, f) is .Some((a, b)) && a <= b {
+                lo = std.num.min(lo, a)
+                hi = std.num.max(hi, b)
+            }
+        }
+        if lo >= hi { return .None }
+        return .Some((exchange_bounds(lo, hi, workers), []))
+    }
+    .None
+}
+
+priv fn exchange_sort(r: Runner, input: Plan, keys: Vec<exec.SortKey>, workers: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    if keys.len() == 0 { return .None }
+    let from = exchange_pipe(r, input)?
+    let .Scan(d) = from.source else { return .None }
+    let source = source_of(r, from)
+    let read = input.outputs()
+    let p = exec.Pipeline { source: move source, steps: move from.steps, finish: .Collect { ids: read.clone() } }
+    let side = exchange_input(r, p, d.table, [keys[0].id], workers)?
+    let (bounds, prefix) = sort_bounds(p, keys[0].id, workers)?
+    let (items, ids, types) = partial_items(read, [], exchange_names(side, "l"))?
+    preserve_types(mut types, read, side)
+    let positions: Vec<exec.SortKey> = []
+    let terms: Vec<str> = []
+    for k in keys {
+        let i = place_in(ids, k.id)?
+        let direction: str = if k.descending { "DESC" } else { "ASC" }
+        let nulls: str = if k.nulls_first { "FIRST" } else { "LAST" }
+        terms.push("${i + 1} $direction NULLS $nulls")
+        positions.push(exec.SortKey { id: i, ..k.clone() })
+    }
+    .Some(ExchangePlan {
+        inputs: [move side], items: move items, tail: "ORDER BY ${std.text.join(terms, ", ")}",
+        ids: move ids, types: move types, kind: "sort", order: .Some(ExchangeOrder { bounds: move bounds, prefix: move prefix, keys: move positions }),
+    })
+}
+
+priv fn range_owner(c: exec.Col, i: u64, order: ExchangeOrder, words: Vec<parquet.StrTable>) -> u64 {
+    let first: view exec.SortKey = order.keys[0]
+    let last: u64 = order.bounds.len()
+    if !c.has(i) { return if first.nulls_first { 0 } else { last } }
+    let value = match c.typ {
+        .Text => text_range_key(words[c.dict].at(c.vals[i].to_u64()), order.prefix),
+        .Double => tabular.real_key(c.vals[i]),
+        _ => c.vals[i],
+    }
+    let range: u64 = exec.bound_of(order.bounds, value).to_u64()
+    if first.descending { last - range } else { range }
+}
+
+priv fn ordered_pair(a: Option<i64>, b: Option<i64>, k: exec.SortKey) -> bool {
+    if a is .None { return k.nulls_first }
+    if b is .None { return !k.nulls_first }
+    if k.descending { (a ?? 0) > (b ?? 0) } else { (a ?? 0) < (b ?? 0) }
+}
+
+/// Every range arrives in task order, regardless of completion order. Check the worker's
+/// local order across batch boundaries as well as membership of each row in its range.
+priv fn verify_range(mut last: Vec<Option<i64>>, mut texts: Vec<Vec<u8>>, rows: exec.Rows, order: ExchangeOrder, owner: u64, words: Vec<parquet.StrTable> = []) fails { exec.Error } {
+    if rows.n == 0 { return }
+    if texts.len() == 0 { texts = [[] for _ in order.keys] }
+    for i in 0..rows.n {
+        if range_owner(rows.cols[order.keys[0].id], i, order, words) != owner { fail wrong("distributed sort row outside its range") }
+        let tied: bool = last.len() > 0
+        for j in 0..order.keys.len() {
+            let key: view exec.SortKey = order.keys[j]
+            let c: view exec.Col = rows.cols[key.id]
+            let v: Option<i64> = if !c.has(i) { .None } else if c.typ == .Double { .Some(tabular.real_key(c.vals[i])) } else { .Some(c.vals[i]) }
+            if tied && c.typ == .Text && last[j] is .Some(before) && v is .Some(now) {
+                let dict: view parquet.StrTable = words[c.dict]
+                let prev: [u8] = if i == 0 { texts[j] } else { dict.at(before.to_u64()) }
+                let cmp = parquet.compare_texts(prev, dict.at(now.to_u64()))
+                if cmp != .Equal {
+                    if (cmp == .Greater) != key.descending { fail wrong("distributed range out of order") }
+                    tied = false
+                }
+            } else if tied && last[j] != v {
+                if !ordered_pair(last[j], v, key) { fail wrong("distributed range out of order") }
+                tied = false
+            }
+            if j == last.len() { last.push(v) } else { last[j] = v }
+            // One copy per text key per batch. The next batch has its own dictionary.
+            if i + 1 == rows.n && c.typ == .Text {
+                texts[j] = if v is .Some(x) { words[c.dict].at(x.to_u64()).to_vec() } else { [] }
+            }
+        }
+    }
+}

@@ -1,0 +1,181 @@
+/// Decode each operand exactly once. The worker checks arity, types,
+/// references, output order and expression depth before scheduling a scan.
+namespace engine
+
+priv fn operator_slot(ids: Vec<Option<u64>>, id: u64) -> Option<u64> {
+    for i in 0..ids.len() { if ids[i] == .Some(id) { return .Some(i) } }
+    .None
+}
+
+priv fn operator_expr(c: OperatorCode, ids: Vec<Option<u64>>, columns: Vec<ColumnInfo>, mut stack: Vec<exec.Ex>) -> Option<exec.Ex> {
+    if c.op == "column" {
+        if c.arg < 0 { return .None }
+        let .Some(i) = operator_slot(ids, c.arg.to_u64()) else { return .None }
+        let t = columns[i].typ
+        if t.name() != c.text { return .None }
+        return .Some(exec.Ex.col(i, t))
+    }
+    if c.op == "integer" { return .Some(exec.Ex.int(c.arg)) }
+    if c.op == "boolean" && (c.arg == 0 || c.arg == 1) { return .Some(exec.Ex.truth(c.arg == 1)) }
+    if c.op == "text" && !c.text.contains("\0") { return .Some(exec.Ex.text(c.text)) }
+    if c.op == "null" {
+        let t: exec.Type = match c.text { "BIGINT" => .Int, "BOOLEAN" => .Bool, "VARCHAR" => .Text, _ => { return .None } }
+        return .Some(exec.Ex.null(t))
+    }
+    if c.op is "in" | "and" | "or" {
+        if c.arg < 2 || c.arg.to_u64() > stack.len() { return .None }
+        let args: Vec<exec.Ex> = []
+        for i in 0..c.arg.to_u64() { args.push(stack.try_pop()?) }
+        args.reverse()
+        let op: exec.Op = match c.op { "in" => .In, "and" => .And, _ => .Or }
+        for i in 0..args.len() {
+            if op == .In {
+                if args[i].typ != args[0].typ || i > 0 && !args[i].is_const() { return .None }
+            } else if args[i].typ != .Bool { return .None }
+        }
+        return .Some(exec.Ex { op: op, typ: .Bool, args: move args })
+    }
+    let b = stack.try_pop()?
+    if c.op == "not" && b.typ == .Bool { return .Some(exec.Ex.not(move b)) }
+    if c.op == "is_null" { return .Some(exec.Ex.call1(.IsNull, .Bool, move b)) }
+    if c.op is "year" | "month" | "day" && b.typ is .Date | .Timestamp {
+        let op: exec.Op = match c.op { "year" => .Call(.Year), "month" => .Call(.Month), _ => .Call(.Day) }
+        return .Some(exec.Ex.call1(op, .Int, move b))
+    }
+    if c.op is "upper" | "lower" | "length" && b.typ == .Text {
+        let op: exec.Op = match c.op { "upper" => .Call(.Upper), "lower" => .Call(.Lower), _ => .Call(.Length) }
+        return .Some(exec.Ex.call1(op, if c.op == "length" { .Int } else { .Text }, move b))
+    }
+    let a = stack.try_pop()?
+    if a.typ != b.typ { return .None }
+    if c.op == "mod" && b.op == .Const && b.typ == .Int && b.v > 0 {
+        return .Some(exec.Ex.call2(.Mod, .Int, move a, move b))
+    }
+    let op: exec.Op = match c.op {
+        "eq" => .Eq, "same" => .Same, "ne" => .NotEq, "lt" => .Less, "le" => .LessEq, _ => { return .None },
+    }
+    .Some(exec.Ex.call2(op, .Bool, move a, move b))
+}
+
+/// Limit both expression size and plan depth, even for a malformed request.
+priv fn operator_steps(op: OperatorFragment, mut s: Statement, mut ids: Vec<Option<u64>>) -> bool {
+    let stack: Vec<exec.Ex> = []
+    let nodes: u64 = 0
+    let count: u64 = 0
+    for c in op.code {
+        if !(c.op is "project" | "filter") {
+            nodes += 1
+            if nodes > 64 { return false }
+            let .Some(e) = operator_expr(c, ids, s.columns, mut stack) else { return false }
+            stack.push(move e)
+            continue
+        }
+        count += 1
+        if stack.len() != 1 || count > 64 { return false }
+        nodes = 0
+        let .Some(e) = stack.try_pop() else { return false }
+        let before = std.mem.replace(mut s.plan, Plan.One)
+        if c.op == "filter" {
+            if e.typ != .Bool { return false }
+            s.plan = .Filter { input: move before, all: [move e] }
+        } else {
+            if c.arg < 0 || ids.contains(.Some(c.arg.to_u64())) || e.typ.name() != c.text { return false }
+            let i = ids.len()
+            let items: Vec<(u64, exec.Ex)> = [(j, exec.Ex.col(j, s.columns[j].typ)) for j in 0..i]
+            s.columns.push(ColumnInfo { name: "v$i", typ: e.typ })
+            ids.push(.Some(c.arg.to_u64()))
+            items.push((i, move e))
+            s.plan = .Project { input: move before, items: move items }
+        }
+    }
+    stack.len() == 0
+}
+
+/// Restore the filters already pushed into ScanSpec as well as the
+/// residual expressions. Both are required for exact multiplicities.
+priv fn operator_predicates(op: OperatorFragment, columns: Vec<ColumnInfo>) -> Option<Vec<exec.Ex>> {
+    let terms: Vec<exec.Ex> = []
+    for i in 0..op.inputs.len() {
+        let c: view OperatorInput = op.inputs[i]
+        if c.one_of.len() == 0 && !c.filled { continue }
+        if columns[i].typ != .Text || c.one_of.len() > 4096 { return .None }
+        if c.filled { terms.push(exec.Ex.call2(.NotEq, .Bool, exec.Ex.col(i, .Text), exec.Ex.text(""))) }
+        if c.one_of.len() > 0 {
+            let args: Vec<exec.Ex> = [exec.Ex.col(i, .Text)]
+            for v in c.one_of {
+                if v.contains("\0") { return .None }
+                args.push(exec.Ex { op: .Const, typ: .Text, s: v.clone() })
+            }
+            terms.push(exec.Ex { op: .In, typ: .Bool, args: move args })
+        }
+    }
+    for r in op.ranges {
+        if r.col >= op.inputs.len() || r.lo > r.hi { return .None }
+        let t = columns[r.col].typ
+        if t is .Text | .Double ||
+            (r.lo > std.i64.MIN && bound_literal(t, r.lo) is .None) ||
+            (r.hi < std.i64.MAX && bound_literal(t, r.hi) is .None) ||
+            (r.except is .Some(v) && bound_literal(t, v) is .None) { return .None }
+        let col = exec.Ex.col(r.col, t)
+        if r.lo > std.i64.MIN { terms.push(exec.Ex.call2(.LessEq, .Bool, exec.Ex { op: .Const, typ: t, v: r.lo }, col.clone())) }
+        if r.hi < std.i64.MAX { terms.push(exec.Ex.call2(.LessEq, .Bool, col.clone(), exec.Ex { op: .Const, typ: t, v: r.hi })) }
+        if r.except is .Some(v) { terms.push(exec.Ex.call2(.NotEq, .Bool, col.clone(), exec.Ex { op: .Const, typ: t, v: v })) }
+        if r.lo == std.i64.MIN && r.hi == std.i64.MAX && r.except is .None { terms.push(exec.Ex.not(exec.Ex.call1(.IsNull, .Bool, move col))) }
+    }
+    for m in op.sets {
+        if m.col >= op.inputs.len() || m.values.len() == 0 || m.values.len() > 4096 { return .None }
+        let t = columns[m.col].typ
+        if t is .Text | .Double { return .None }
+        let args: Vec<exec.Ex> = [exec.Ex.col(m.col, t)]
+        for v in m.values {
+            if bound_literal(t, v) is .None { return .None }
+            args.push(exec.Ex { op: .Const, typ: t, v: v })
+        }
+        terms.push(exec.Ex { op: .In, typ: .Bool, args: move args })
+    }
+    .Some(move terms)
+}
+
+priv fn operator_statement(op: OperatorFragment, table: tabular.Table, types: Vec<str>) -> Option<Statement> {
+    if op.inputs.len() == 0 || op.inputs.len() > 128 || op.code.len() > 1024 || op.ranges.len() > 256 ||
+        op.sets.len() > 128 || types.len() != op.outputs.len() || types.len() == 0 || types.len() > WORKER_COLUMNS ||
+        has_twice(op.outputs) || table.generated.len() > 0 || table.collations.len() > 0 || table.external is .Some(_) { return .None }
+    let columns: Vec<ColumnInfo> = []
+    let ids: Vec<Option<u64>> = []
+    let fields: Vec<u64> = []
+    for c in op.inputs {
+        let at: Option<u64> = .None
+        for i in 0..table.fields.len() { if table.fields[i].id == c.field { at = .Some(i) } }
+        let i = at?
+        let f: view tabular.Field = table.fields[i]
+        let t = exec.type_of(f.typ)?
+        if c.field <= 0 || f.inside || f.hidden || c.name != f.name || !exchange_value_type(t) ||
+            t.name() != c.kind || (c.id is .Some(_) && ids.contains(c.id)) { return .None }
+        columns.push(ColumnInfo { name: c.name.clone(), typ: t })
+        fields.push(i)
+        ids.push(c.id)
+    }
+    let filter = operator_predicates(op, columns)?
+    if op.end != 0 || op.start != 0 {
+        if op.files.len() != 1 || op.end <= op.start || op.end > scan.ROWS_IN_PLACE.to_u64() { return .None }
+        let pos = exec.Ex.call2(.Mod, .Int, exec.Ex.col(ids.len(), .Int), exec.Ex.int(scan.ROWS_IN_PLACE))
+        fields.push(PLACE)
+        columns.push(ColumnInfo { name: "place", typ: .Int })
+        ids.push(.None)
+        filter.push(exec.Ex.call2(.LessEq, .Bool, exec.Ex.int(op.start.to_i64()), pos.clone()))
+        filter.push(exec.Ex.call2(.Less, .Bool, move pos, exec.Ex.int(op.end.to_i64())))
+    }
+    let plan = Plan.Scan { table: 0, ids: [i for i in 0..ids.len()], fields: move fields, filter: move filter, extra: [] }
+    let s = Statement { plan: move plan, columns: move columns, output: [], names: [], shared: [], params: [] }
+    if !operator_steps(op, mut s, mut ids) { return .None }
+    for i in 0..op.outputs.len() {
+        let k = operator_slot(ids, op.outputs[i])?
+        let t = s.columns[k].typ
+        if t.name() != types[i] { return .None }
+        s.names.push("c$i")
+        s.output.push(k)
+        s.types.push(t)
+        s.said.push(types[i].clone())
+    }
+    .Some(move s)
+}

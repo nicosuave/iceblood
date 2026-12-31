@@ -1,0 +1,210 @@
+/// Compile a complete read graph before dispatch. Repeated CTE readers have
+/// independent column bindings and share one immutable physical table.
+namespace engine
+
+priv struct RemoteView {
+    priv stage: u64,
+    priv ids: Vec<u64>,
+    priv positions: Vec<u64>,
+}
+
+priv struct RemoteGraph {
+    priv workers: u64,
+    priv stages: Vec<ExchangePlan> = [],
+    priv shared: Map<u64, RemoteView> = Map.new(),
+    priv uses: Vec<u64>,
+}
+
+priv fn adaptive_enabled(r: Runner) -> bool {
+    if r.distributed is .Some(w) {
+        let config: view WorkerPool = w.view()
+        return config.adaptive_stages && config.chains && config.worker_writes && !config.stream_shuffle
+    }
+    false
+}
+
+priv fn remote_graph(r: Runner, p: Plan) -> Option<RemoteGraph> needs { std.tasks.Tasks } {
+    if !(p is .Aggregate { .. } | .Window { .. } | .Region { .. } | .Join { .. } | .Set { .. }) || r.started.len() != 0 { return .None }
+    let g = RemoteGraph { workers: exchange_workers(r)?, uses: Vec.filled<u64>(r.shared.len(), 0) }
+    let last = remote_node(mut g, r, p, 0)?
+    // Single operators already have specialized exchange implementations.
+    if g.stages.len() == 0 || !exchange_fits(r.ctx, last) { return .None }
+    for i in 0..g.uses.len() {
+        if g.uses[i] != 0 && (i >= r.uses.len() || g.uses[i] != r.uses[i]) { return .None }
+    }
+    g.stages.push(move last)
+    g.stages[0].graph = true
+    .Some(move g)
+}
+
+priv fn remote_pipeline(mut r: Runner, g: RemoteGraph, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let read: Vec<u64> = []
+    for p in g.stages {
+        for side in p.inputs { if side.prior is .None { read.push(side.table) } }
+    }
+    let t = run_exchange(mut r, g.stages[0], pool, g.stages[1..].to_vec())?
+    r.fetched(read)
+    table_pipe(t)
+}
+
+priv fn remote_alias(v: RemoteView, ids: Vec<u64>, from: Vec<u64>) -> Option<RemoteView> {
+    if ids.len() != from.len() || has_twice(ids) { return .None }
+    let positions: Vec<u64> = []
+    for id in from { positions.push(v.positions[place_in(v.ids, id)?]) }
+    .Some(RemoteView { stage: v.stage, ids: ids.clone(), positions: move positions })
+}
+
+/// The output may have additional validation columns. Never expose those
+/// to a later stage, and decline an unrepresentable relay before any I/O.
+priv fn remote_view(mut g: RemoteGraph, r: Runner, p: Plan, depth: u64) -> Option<RemoteView> needs { std.tasks.Tasks } {
+    if depth > 48 || g.stages.len() >= 128 { return .None }
+    if p is .Shared { query, ids, from } {
+        if query >= g.uses.len() || query >= r.made.len() || r.made[query] is .Some(_) { return .None }
+        if g.uses[query] == 0 {
+            g.uses[query] = 1
+            let v = remote_view(mut g, r, r.shared[query], depth + 1)?
+            g.shared.insert(query, move v)
+        } else { g.uses[query] += 1 }
+        return remote_alias(g.shared.lookup(query)?, ids, from)
+    }
+    if p is .Project { input, items } && all_columns(items) {
+        let v = remote_view(mut g, r, input, depth + 1)?
+        let from: Vec<u64> = []
+        for (_, e) in items {
+            let id = e.v.to_u64()
+            if g.stages[v.stage].types[v.positions[place_in(v.ids, id)?]] != e.typ { return .None }
+            from.push(id)
+        }
+        return remote_alias(v, p.outputs(), from)
+    }
+    let node = remote_node(mut g, r, p, depth + 1)?
+    if node.ids.len() == 0 || node.ids.len() > node.types.len() || node.types.len() > WORKER_COLUMNS ||
+        has_twice(node.ids) || !node.types.all(|t: exec.Type| -> bool { exchange_value_type(t) }) ||
+        !exchange_fits(r.ctx, node) || g.stages.len() >= 128 { return .None }
+    let view_of = RemoteView { stage: g.stages.len(), ids: node.ids.clone(), positions: [i for i in 0..node.ids.len()] }
+    g.stages.push(move node)
+    .Some(move view_of)
+}
+
+priv fn remote_side(mut g: RemoteGraph, r: Runner, p: Plan, keys: Vec<u64>, depth: u64) -> Option<ExchangeInput> needs { std.tasks.Tasks } {
+    if keys.len() == 0 || has_twice(keys) { return .None }
+    if exchange_side(r, p, keys, g.workers, true) is .Some(side) { return .Some(move side) }
+    let v = remote_view(mut g, r, p, depth + 1)?
+    let ids = keys.clone()
+    want_ids(mut ids, p.outputs())
+    if ids.len() > WORKER_COLUMNS { return .None }
+    let read = remote_alias(v, ids, ids)?
+    let types = [g.stages[v.stage].types[k] for k in read.positions]
+    let physical = [read.positions[k] for k in 0..keys.len()]
+    if has_twice(physical) { return .None }
+    .Some(ExchangeInput {
+        producers: [], table: 0, stats: scan.ScanStats {}, ids: move ids, types: move types,
+        keys: [k for k in 0..keys.len()], prior: .Some(v.stage), positions: move read.positions,
+    })
+}
+
+priv fn remote_pair(mut g: RemoteGraph, r: Runner, a: Plan, b: Plan, join: JoinInfo, ids: Vec<u64>, after: Vec<exec.Ex>, depth: u64)
+    -> Option<ExchangePlan> needs { std.tasks.Tasks }
+{
+    // NOT IN needs the global build-null receipt, which a generic read
+    // of a materialized projection cannot infer from a previous hash key.
+    if join.null_aware || join.kind == .Mark || join.single || join.depend || join.nearest ||
+        join.positional || join.lone || join.latest is .Some(_) { return .None }
+    let (ls, rs) = exchange_pairs(join.on, a.outputs(), b.outputs())?
+    let left = remote_side(mut g, r, a, ls, depth)?
+    let right = remote_side(mut g, r, b, rs, depth)?
+    bound_pair(join, ids, ls, rs, move left, move right, after)
+}
+
+priv fn remote_node(mut g: RemoteGraph, r: Runner, p: Plan, depth: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks } {
+    if depth > 48 { return .None }
+    match p {
+        .Scan { .. } => {
+            // A shared leaf is itself a table, even without a grouping or join.
+            let ids = p.outputs()
+            if ids.len() == 0 { return .None }
+            let side = exchange_side(r, p, [ids[0]], g.workers, true)?
+            .Some(ExchangePlan { ids: side.ids.clone(), types: side.types.clone(), inputs: [move side], items: [], tail: "", kind: "scan" })
+        }
+        .Filter { input, all } => remote_transform(mut g, r, input, [], all, depth),
+        .Project { input, items } => remote_transform(mut g, r, input, items, [], depth),
+        .Window { input, calls } => {
+            let keys = partitioned_by(calls)
+            let side = remote_side(mut g, r, input, keys, depth)?
+            exchange_window_owner(move side, input.outputs(), calls, keys)
+        }
+        .Aggregate { input, agg } => {
+            if agg.keys.len() == 0 || agg.sets.len() != 0 || agg.grouping.len() != 0 { return .None }
+            if rankable_owner(r, p, g.workers) is .Some(first) { return .Some(move first) }
+            let keys: Vec<u64> = []
+            for (_, e) in agg.keys {
+                if e.op != .Col { return .None }
+                keys.push(e.v.to_u64())
+            }
+            let side = remote_side(mut g, r, input, keys, depth)?
+            for i in 0..keys.len() { if side.types[i] != agg.keys[i].1.typ { return .None } }
+            let plan = exchange_group_owner(move side, keys, agg.aggs)?
+            for i in 0..keys.len() { plan.ids[i] = agg.keys[i].0 }
+            if has_twice(plan.ids) { return .None }
+            .Some(move plan)
+        }
+        .Join { left, right, join } => remote_pair(mut g, r, left, right, join, p.outputs(), [], depth),
+        .Region { inner: reg } => {
+            if reg.made.len() != 0 || reg.spelled.len() != 0 { return .None }
+            if reg.parts.len() == 2 && reg.hung.len() == 0 {
+                return remote_pair(mut g, r, reg.parts[0], reg.parts[1], JoinInfo { kind: .Inner, on: reg.all.clone() }, reg.ids, [], depth)
+            }
+            if reg.parts.len() != 1 || reg.hung.len() != 1 { return .None }
+            remote_pair(mut g, r, reg.parts[0], reg.hung[0].plan, reg.hung[0].join, reg.ids, reg.all, depth)
+        }
+        .Set { kind, left, right, left_ids, right_ids, ids } => {
+            if ids.len() == 0 || left_ids.len() != ids.len() || right_ids.len() != ids.len() || has_twice(ids) { return .None }
+            let a = remote_side(mut g, r, left, left_ids, depth)?
+            let b = remote_side(mut g, r, right, right_ids, depth)?
+            let plan = bound_set(kind, ids.clone(), move a, move b)?
+            // The ordinary planner folds DISTINCT over UNION ALL into a
+            // single set owner. An explicit graph keeps the two stages.
+            if kind == .UnionAll { plan.tail = "UNION ALL" }
+            .Some(move plan)
+        }
+        _ => .None,
+    }
+}
+
+
+/// Materialize a true filter or computation between operators. Alias-only
+/// reads are handled by remote_view without another barrier. Expressions
+/// must be total and reproducible under the worker's SQL semantics.
+priv fn remote_transform(mut g: RemoteGraph, r: Runner, input: Plan, items: Vec<(u64, exec.Ex)>, filters: Vec<exec.Ex>,
+    depth: u64) -> Option<ExchangePlan> needs { std.tasks.Tasks }
+{
+    let ids = input.outputs()
+    if ids.len() == 0 || has_twice(ids) || (items.len() == 0 && filters.len() == 0) { return .None }
+    let side = remote_side(mut g, r, input, [ids[0]], depth)?
+    let names = exchange_names(side, "l")
+    let terms: Vec<str> = []
+    for f in filters { terms.push(partial_predicate(f, names)?) }
+    let sql: Vec<str> = []
+    let types: Vec<exec.Type> = []
+    let out: Vec<u64> = []
+    if items.len() == 0 {
+        for id in ids {
+            sql.push("${names.lookup(id)?} AS c${sql.len()}")
+            out.push(id)
+            types.push(side.types[place_in(side.ids, id)?])
+        }
+    } else {
+        for (id, e) in items {
+            sql.push("${projected_value(e, names)?} AS c${sql.len()}")
+            out.push(id)
+            types.push(e.typ)
+        }
+    }
+    let tail = if terms.len() == 0 { "" } else { "WHERE ${std.text.join(terms, " AND ")}" }
+    .Some(ExchangePlan {
+        inputs: [move side], items: move sql, ids: move out, types: move types, tail: move tail,
+        kind: if filters.len() == 0 { "project" } else { "filter" },
+    })
+}

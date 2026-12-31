@@ -1,0 +1,149 @@
+/// Bound producer IR. No process-local pointers, dictionaries or catalog
+/// names cross the wire. A field id belongs to an Iceberg schema. An id in
+/// the expression program names a column in this fragment only.
+namespace engine
+
+@derive(std.Json)
+priv struct OperatorInput {
+    pub field: i32,
+    pub name: str,
+    pub kind: str,
+    pub id: Option<u64>,
+    pub one_of: Vec<str>,
+    pub filled: bool,
+}
+
+@derive(Copy, std.Json)
+priv struct OperatorRange {
+    pub col: u64,
+    pub lo: i64,
+    pub hi: i64,
+    pub except: Option<i64>,
+}
+
+@derive(std.Json)
+priv struct OperatorSet {
+    pub col: u64,
+    pub values: Vec<i64>,
+}
+
+/// Postfix, with no branches or backward references. A filter pops one
+/// boolean. A projection binds the top value to a fresh column id.
+@derive(std.Json)
+priv struct OperatorCode {
+    pub op: str,
+    pub arg: i64 = 0,
+    pub text: str = "",
+}
+
+@derive(std.Json)
+priv struct OperatorFragment {
+    pub metadata: str,
+    pub snapshot: i64,
+    pub files: Vec<str>,
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub rows: u64,
+    pub inputs: Vec<OperatorInput>,
+    pub ranges: Vec<OperatorRange>,
+    pub sets: Vec<OperatorSet>,
+    pub code: Vec<OperatorCode>,
+    pub outputs: Vec<u64>,
+    pub types: Vec<str>,
+}
+
+/// Constructor and decoder use the same bounded language. Unsupported
+/// expressions keep their original typed SQL task on the coordinator.
+priv fn emit_operator(e: exec.Ex, mut code: Vec<OperatorCode>, depth: u64) -> bool {
+    if depth > 32 || code.len() >= 1024 || e.w != 0 { return false }
+    for arg in e.args { if !emit_operator(arg, mut code, depth + 1) { return false } }
+    let token: OperatorCode = match e.op {
+        .Col if e.v >= 0 => OperatorCode { op: "column", arg: e.v, text: e.typ.name() },
+        .Const if e.typ == .Int && e.s.len() == 0 => OperatorCode { op: "integer", arg: e.v },
+        .Const if e.typ == .Bool => OperatorCode { op: "boolean", arg: e.v },
+        .Const if e.typ == .Text => OperatorCode { op: "text", text: e.s.clone() },
+        .Null if e.typ is .Int | .Text | .Bool => OperatorCode { op: "null", text: e.typ.name() },
+        .IsNull => OperatorCode { op: "is_null" },
+        .Not => OperatorCode { op: "not" },
+        .And => OperatorCode { op: "and", arg: e.args.len().to_i64() },
+        .Or => OperatorCode { op: "or", arg: e.args.len().to_i64() },
+        .In => OperatorCode { op: "in", arg: e.args.len().to_i64() },
+        .Same => OperatorCode { op: "same" },
+        .Eq => OperatorCode { op: "eq" },
+        .NotEq => OperatorCode { op: "ne" },
+        .Less => OperatorCode { op: "lt" },
+        .LessEq => OperatorCode { op: "le" },
+        .Mod => OperatorCode { op: "mod" },
+        .Call(.Year) => OperatorCode { op: "year" },
+        .Call(.Month) => OperatorCode { op: "month" },
+        .Call(.Day) => OperatorCode { op: "day" },
+        .Call(.Upper) => OperatorCode { op: "upper" },
+        .Call(.Lower) => OperatorCode { op: "lower" },
+        .Call(.Length) => OperatorCode { op: "length" },
+        _ => { return false },
+    }
+    code.push(move token)
+    true
+}
+
+priv fn operator_program(steps: Vec<exec.Step>) -> Option<Vec<OperatorCode>> {
+    let out: Vec<OperatorCode> = []
+    for step in steps {
+        match step {
+            .Compute { items } => for (id, e) in items {
+                if id > std.i64.MAX.to_u64() || !emit_operator(e, mut out, 0) { return .None }
+                out.push(OperatorCode { op: "project", arg: id.to_i64(), text: e.typ.name() })
+            },
+            .Filter { all } => for e in all {
+                if !emit_operator(e, mut out, 0) { return .None }
+                out.push(OperatorCode { op: "filter" })
+            },
+            _ => { return .None },
+        }
+    }
+    .Some(move out)
+}
+
+/// Called only after worker_source has established complete predicate
+/// coverage, including the absence of hidden filters and virtual columns.
+priv fn bound_operators(p: exec.Pipeline, path: str, b: ScanBatch, read: Vec<u64>, output: Vec<exec.Type>) -> Option<OperatorFragment> {
+    let .Scan { rel: .Listed { table, .. }, spec, ids, types } = p.source else { return .None }
+    let .Some(snap) = table.snapshot else { return .None }
+    let inputs: Vec<OperatorInput> = []
+    for i in 0..ids.len() {
+        let c: view scan.Column = spec.columns[i]
+        let words: Vec<str> = []
+        for v in c.one_of {
+            let .Ok(word) = try std.text.from_utf8(v) else { return .None }
+            words.push(word.clone())
+        }
+        inputs.push(OperatorInput { field: c.field_id, name: c.name.clone(), kind: types[i].name(),
+            id: ids[i], one_of: move words, filled: c.filled })
+    }
+    let ranges = [OperatorRange { col: r.col, lo: r.lo, hi: r.hi, except: r.but } for r in spec.ranges]
+    let sets: Vec<OperatorSet> = []
+    for m in spec.members {
+        let values = m.minus(scan.Members.listed(0, []), 4096)?
+        sets.push(OperatorSet { col: m.col, values: move values })
+    }
+    let (start, end) = b.span ?? (0, 0)
+    let op = OperatorFragment {
+        metadata: path.clone(), snapshot: snap.id, files: b.paths.clone(), start: start, end: end, rows: b.rows,
+        inputs: move inputs, ranges: move ranges, sets: move sets, code: operator_program(p.steps)?, outputs: read.clone(), types: [t.name() for t in output],
+    }
+    if std.json.encode(op).len() > 524_288 || operator_statement(op, table, op.types) is .None { return .None }
+    .Some(move op)
+}
+
+/// SQL may have changed since lowering, for example when a complete build
+/// supplied a runtime filter or a grouping switched to singleton states.
+priv fn select_operators(mut p: PartitionRequest, side: ExchangeInput, task: ExchangeTask) {
+    if task.worker >= side.producers.len() || task.partial_groups { return }
+    let source: view Producer = side.producers[task.worker]
+    if source.sql != task.sql || task.max_rows != source.max_rows { return }
+    let .Some(op) = source.operators else { return }
+    let .Some(f) = std.mem.take(mut p.fragment) else { return }
+    f.sql = ""
+    p.fragment = .Some(move f)
+    p.operators = .Some(op.clone())
+}

@@ -1,0 +1,132 @@
+/// Runtime planning consumes facts only about completed inputs. An estimate
+/// never stands in for a readable table and never prunes a partition.
+namespace engine
+
+priv struct RemoteRun {
+    priv tables: Vec<RemoteTable> = [],
+    priv total: ExchangeTotals = ExchangeTotals {},
+    priv scans: u64 = 0,
+}
+
+/// Start with the first consumer's physical layout. Prefer preserving the
+/// owner's hash if a later consumer needs it. Accept independent readers of
+/// a different key by reshuffling only the affected edge.
+priv fn remote_layout(stage: u64, p: ExchangePlan, later: Vec<ExchangePlan>) -> (Vec<u64>, u64) fails { exec.Error } {
+    let keys: Vec<u64> = []
+    let readers: u64 = 0
+    for i in stage..later.len() {
+        for side in later[i].inputs {
+            if side.prior != .Some(stage) { continue }
+            readers += 1
+            let wanted = physical_keys(side)?
+            if keys.len() == 0 || wanted == p.check_keys { keys = move wanted }
+        }
+    }
+    if keys.len() == 0 { fail wrong("remote table has no reader") }
+    for pos in keys { if pos >= p.ids.len() { fail wrong("remote key outside visible columns") } }
+    (move keys, readers)
+}
+
+/// Coalescing a small input avoids a repartition or an extra owner request.
+/// Cap compressed bytes, rows, file count and worst-case join pairs. The
+/// limits are policy only. Neither choice may change the query result.
+priv fn coalesce_remote(inputs: Vec<RemoteTable>, join: bool, available: u64) -> bool {
+    let bytes = std.num.min(available / 64, 1_048_576)
+    let rows: u64 = 4096
+    let files: u64 = 128
+    for t in inputs {
+        if t.rows > rows || t.bytes > bytes { return false }
+        rows -= t.rows
+        bytes -= t.bytes
+        for d in t.parts {
+            if d.files.len() > files { return false }
+            files -= d.files.len()
+        }
+    }
+    !join || (inputs.len() == 2 && inputs[0].rows * inputs[1].rows <= 1_048_576)
+}
+
+priv fn remote_inputs(mut run: RemoteRun, w: WorkerPool, root: str, plan: ExchangePlan, cx: exec.Context, pool: objstore.Pool)
+    -> Vec<RemoteTable> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let tables: Vec<RemoteTable> = []
+    for side in plan.inputs {
+        if side.prior is .Some(from) {
+            if from >= run.tables.len() || side.producers.len() != 0 { fail wrong("missing remote table") }
+            check_remote_read(run.tables[from], side, w.urls.len())?
+            tables.push(run.tables[from].clone())
+        } else {
+            if side.producers.len() == 0 { fail wrong("missing remote scan") }
+            let scan = remote_writer(side.clone())
+            let tasks = producer_tasks(scan, w.exchange_bytes - run.total.bytes)
+            run.scans += tasks.len()
+            let t = remote_wave(w, root, scan, move tasks, cx, pool, mut run.total)?
+            run.total.rows = std.u64.saturating_add(run.total.rows, t.rows)
+            tables.push(move t)
+        }
+    }
+    move tables
+}
+
+priv fn remote_routes(mut run: RemoteRun, w: WorkerPool, root: str, p: ExchangePlan, move tables: Vec<RemoteTable>,
+    cx: exec.Context, pool: objstore.Pool, mut trace: Vec<str>) -> Vec<Vec<Destination>>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let single = coalesce_remote(tables, p.kind == "join", std.u64.saturating_sub(cx.memory(), cx.held()))
+    let width: u64 = if single { 1 } else { w.urls.len() }
+    let routes: Vec<Vec<Destination>> = [[] for _ in 0..width]
+    let rows: u64 = 0
+    let bytes: u64 = 0
+    let i: u64 = 0
+    for t in move tables {
+        rows = std.u64.saturating_add(rows, t.rows)
+        bytes = std.u64.saturating_add(bytes, t.bytes)
+        let keys = physical_keys(p.inputs[i])?
+        let aligned = t.keys == keys || (p.kind is "filter" | "project")
+        let action = if single { "coalesce" } else if aligned { "reuse" } else { "rehash" }
+        if p.inputs[i].prior is .Some(source) {
+            trace.push("remote read: stage $source, $action, ${t.rows} rows, ${t.bytes} bytes")
+        }
+        if single {
+            let d = Destination { rows: t.rows }
+            for part in move t.parts { d.files.append_cloned(part.files) }
+            routes[0].push(move d)
+        } else {
+            if !aligned { t = remote_rehash(w, root, t, keys, cx, pool, mut run.total)? }
+            for j in 0..width { routes[j].push(t.parts[j].clone()) }
+        }
+        i += 1
+    }
+    trace.push("adaptive stage: ${p.kind}, $rows rows, $bytes bytes, $width owners")
+    move routes
+}
+
+priv fn run_remote_graph(mut cx: exec.Context, w: WorkerPool, root: str, first: ExchangePlan, later: Vec<ExchangePlan>,
+    pool: objstore.Pool, mut trace: Vec<str>) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !w.adaptive_stages || !w.worker_writes || w.stream_shuffle || later.len() == 0 { fail wrong("invalid remote graph") }
+    let run = RemoteRun {}
+    for i in 0..later.len() {
+        let p: view ExchangePlan = if i == 0 { first } else { later[i - 1] }
+        let (keys, readers) = remote_layout(i, p, later)?
+        let inputs = remote_inputs(mut run, w, root, p, cx, pool)?
+        let table = if p.kind == "scan" {
+            // A shared scan is already in a complete immutable set of runs.
+            inputs.try_pop() ?? fail wrong("missing shared scan")
+        } else {
+            let routes = remote_routes(mut run, w, root, p, move inputs, cx, pool, mut trace)?
+            let owners = owner_tasks(p, routes)?
+            remote_store(w, root, p, move owners, routes.len(), keys, cx, pool, mut run.total)?
+        }
+        trace.push("remote table: stage $i, ${p.kind}, $readers readers, ${table.rows} rows, ${table.bytes} bytes")
+        run.tables.push(move table)
+    }
+    let last: view ExchangePlan = later[later.len() - 1]
+    let inputs = remote_inputs(mut run, w, root, last, cx, pool)?
+    let routes = remote_routes(mut run, w, root, last, move inputs, cx, pool, mut trace)?
+    let owners = owner_tasks(last, routes)?
+    let buckets = exchange_buckets(routes.len())
+    trace.push("distributed graph: ${later.len() + 1} stages, ${run.scans} scan tasks")
+    if w.durable_id.len() > 0 { trace.push("durable producers: ${run.total.restored} restored of ${run.total.tasks}") }
+    finish_owners(mut cx, w, root, last, buckets, owners, run.scans, run.total, pool, mut trace)?
+}

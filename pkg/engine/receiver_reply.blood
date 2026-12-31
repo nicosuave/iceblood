@@ -1,0 +1,124 @@
+/// Receiver replies begin with one accounting row per writer. A single
+/// negative sentinel, without any data, gives up speculation for this owner.
+namespace engine
+
+priv struct ReceiverProgress {
+    priv seals: Vec<(u64, u64, u64)> = [],
+    priv left: u64 = 0,
+    priv right: u64 = 0,
+    priv spills: u64 = 0,
+    priv spilled: u64 = 0,
+    priv before: u64 = 0,
+    priv declined: bool = false,
+}
+
+priv fn receiver_bound(progress: ReceiverProgress, plan: ExchangePlan) -> u64 {
+    if plan.kind == "group" { progress.left } else { std.u64.saturating_mul(progress.left, progress.right) }
+}
+
+priv fn receiver_header(mut r: ReceiverProgress, t: ReceiverWriter, batch: exec.Rows, row: u64, buffered: bool = false) fails { exec.Error } {
+    let fields: u64 = if buffered { 6 } else { 4 }
+    if batch.cols.len() < fields { fail wrong("short receiver header") }
+    for k in 0..fields {
+        if !batch.cols[k].has(row) || batch.cols[k].vals[row] < 0 { fail wrong("invalid receiver accounting") }
+    }
+    let rows = batch.cols[0].vals[row].to_u64()
+    let blocks = batch.cols[1].vals[row].to_u64()
+    let bytes = batch.cols[2].vals[row].to_u64()
+    let before = batch.cols[3].vals[row].to_u64()
+    if rows > t.limit || bytes > t.quota || before > blocks || !lane_counts(rows, blocks, bytes) ||
+        rows > blocks * EXCHANGE_ROWS || blocks >= 8192 { fail wrong("invalid receiver totals") }
+    if buffered {
+        let spills = batch.cols[4].vals[row].to_u64()
+        let spilled = batch.cols[5].vals[row].to_u64()
+        if spills > blocks || spilled > bytes || spilled < spills * 12 || spilled > spills * 16_777_216 ||
+            bytes - spilled > (blocks - spills) * 16_777_216 ||
+            bytes - spilled < (blocks - spills) * 12 { fail wrong("invalid receiver spill counts") }
+        r.spills += spills
+        r.spilled += spilled
+    }
+    r.seals.push((rows, blocks, bytes))
+    r.before += before
+    if t.side == 0 { r.left += rows } else { r.right += rows }
+}
+
+priv fn receiver_frame(mut reply: ExchangeReply, move batch: exec.Rows, task: ExchangeTask, plan: ExchangePlan,
+    buckets: Vec<u64>, cx: exec.Context) needs { std.sys.Fs } fails { exec.Error }
+{
+    if batch.cols.len() < 4 || reply.progress.declined { fail wrong("unexpected receiver frame") }
+    if reply.progress.seals.len() == 0 && batch.n == 1 && batch.cols[0].has(0) && batch.cols[0].vals[0] == -1 {
+        reply.progress.declined = true
+        return
+    }
+    let skip: u64 = 0
+    while skip < batch.n && reply.progress.seals.len() < task.writers.len() {
+        let index = reply.progress.seals.len()
+        receiver_header(mut reply.progress, task.writers[index], batch, skip, task.buffered)?
+        skip += 1
+    }
+    if skip == batch.n { return }
+    batch.cols.truncate(plan.types.len())
+    let rows = if skip == 0 { move batch } else { batch.take_rows([i.to_u32() for i in skip..batch.n]) }
+    let limit = receiver_bound(reply.progress, plan)
+    let owner = ExchangeTask { worker: task.worker, sql: "", max_rows: limit, types: [] }
+    accept_exchange(mut reply, move rows, owner, plan, buckets, cx)?
+}
+
+priv fn receiver_complete(reply: ExchangeReply, task: ExchangeTask, plan: ExchangePlan, wire: Option<i64>) fails { exec.Error } {
+    let n = if reply.progress.declined { 1 } else { task.writers.len() + reply.rows }
+    if wire is .Some(size) && size >= 0 && size.to_u64() != n { fail wrong("incomplete receiver reply") }
+    if reply.progress.declined { return }
+    if reply.progress.seals.len() != task.writers.len() ||
+        (plan.kind == "group" && reply.accounted != reply.progress.left) ||
+        (plan.top > 0 && reply.rows != std.num.min(reply.before_top, plan.top)) {
+        fail wrong("receiver lost input rows")
+    }
+}
+
+priv fn start_receiver(w: WorkerPool, root: str, step: LaneStep, writers: Vec<ExchangeTask>, d: u64, cx: exec.Context, progress: LaneProgress)
+    -> Option<EarlyOwner> needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let .Some(spec) = step.plan.receiver else { return .None }
+    let p = ReceiverRequest { buffered: w.receiver_mb > 0, query: step.query.clone(), owner: d, peers: w.urls.clone(), writers: [], spec: spec.clone(), top: step.plan.top }
+    for t in writers {
+        let .Some(side) = t.input else { fail wrong("missing receiver input") }
+        p.writers.push(ReceiverWriter { attempt: t.attempt.clone(), index: t.ordinal, side: side, limit: t.max_rows, quota: t.quota })
+    }
+    if !receiver_valid(p) { return .None }
+    let id = client.new_query_id() catch { e => fail remote_error(e) }
+    let task = ExchangeTask {
+        buffered: p.buffered, worker: d, sql: "${EXCHANGE_MARKER}RECEIVE ${std.json.encode(p)}", attempt: move id, max_rows: 0,
+        types: Vec.filled<exec.Type>(receiver_width(p), .Int), writers: move p.writers,
+    }
+    let overlapped = writers_left(progress.pending) > 0
+    let reply = run_exchange_task(w, root, d, task, step.plan, step.buckets, cx, progress.stop)?
+    if reply.progress.declined { return .None }
+    let early = EarlyOwner {
+        overlapped: overlapped, rows: reply.progress.left + reply.progress.right,
+        seals: std.mem.take(mut reply.progress.seals), before: reply.progress.before, incremental: true,
+        task: .Some(move task), reply: .Some(move reply),
+    }
+    .Some(move early)
+}
+
+priv fn report_receivers(early: Vec<EarlyOwner>, kind: str, mut trace: Vec<str>) {
+    let (tasks, rows, blocks, before): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (spills, spilled, bytes): (u64, u64, u64) = (0, 0, 0)
+    let buffered = false
+    for owner in early {
+        if !owner.incremental { continue }
+        tasks += 1
+        rows += owner.rows
+        before += owner.before
+        for (_, runs, size) in owner.seals { blocks += runs; bytes += size }
+        if owner.task is .Some(t) && t.buffered && owner.reply is .Some(reply) {
+            buffered = true
+            spills += reply.progress.spills
+            spilled += reply.progress.spilled
+        }
+    }
+    if buffered {
+        trace.push("exchange memory: $kind, ${blocks - spills} blocks, ${bytes - spilled} bytes, $spills spilled blocks, $spilled spilled bytes")
+    }
+    trace.push("exchange receiver: $kind, $tasks tasks, $rows rows, $blocks blocks, $before before seal")
+}

@@ -1,0 +1,266 @@
+/// Receive one Arrow frame at a time. A producer writes private Parquet runs, an owner writes
+/// final rows into the coordinator's regular spill store. Neither publishes partial results.
+namespace engine
+
+priv struct ExchangeTask {
+    priv table_sink: Option<TableSink> = .None,
+    priv collect_domain: bool = false,
+    priv partial_groups: bool = false,
+    priv original_rows: Option<u64> = .None,
+    priv sql: str,
+    priv worker: u64,
+    priv max_rows: u64,
+    priv max_ipc: u64 = std.u64.MAX,
+    priv types: Vec<exec.Type>,
+    /// Only a producer has an input. Each owner instead has a set of expected input rows.
+    priv input: Option<u64> = .None,
+    priv quota: u64 = 0,
+    priv relay: Option<RelayCheck> = .None,
+    /// Consumers bind to a specific producer attempt before the receipt.
+    priv attempt: str = "",
+    priv ordinal: u64 = 0,
+    priv owner_offset: u64 = 0,
+    priv logical_owner: Option<u64> = .None,
+    priv buffered: bool = false,
+    priv writers: Vec<ReceiverWriter> = [],
+}
+
+priv struct ExchangeReply {
+    priv spill: Option<ExchangeSpill> = .None,
+    priv chunks: Vec<exec.Chunk> = [],
+    priv rows: u64 = 0,
+    priv accounted: u64 = 0,
+    priv original_rows: u64 = 0,
+    priv before_top: u64 = 0,
+    priv last: Vec<Option<i64>> = [],
+    priv texts: Vec<Vec<u8>> = [],
+    priv decoded: u64 = 0,
+    priv ipc: u64 = 0,
+    priv retries: u64 = 0,
+    priv checkpoint: str = "",
+    priv object_runs: bool = false,
+    priv frames: u64 = 0,
+    priv room: u64 = 0,
+    priv restored: bool = false,
+    priv progress: ReceiverProgress = ReceiverProgress {},
+}
+
+priv enum ExchangeError {
+    Worker(client.Error)
+    Stage(exec.Error)
+}
+
+/// A single standard 65,536-row batch of the planned width, including validity and metadata.
+priv fn frame_budget(types: Vec<exec.Type>) -> u64 {
+    let width: u64 = 0
+    for t in types { width += if t is .Whole(.I128) | .Decimal { .. } { 17 } else { 9 } }
+    let text: u64 = if types.any(|t: exec.Type| -> bool { t == .Text }) { 8_388_608 } else { 0 }
+    65_536 * (width + 1) + text
+}
+
+priv fn accept_exchange(mut reply: ExchangeReply, move rows: exec.Rows, task: ExchangeTask, plan: ExchangePlan, buckets: Vec<u64>, cx: exec.Context, words: Vec<parquet.StrTable> = [])
+    needs { std.sys.Fs } fails { exec.Error }
+{
+    if rows.n > task.max_rows - reply.rows { fail wrong("distributed exchange returned too many rows") }
+    reply.rows += rows.n
+    if std.mem.take(mut reply.spill) is .Some(spill) {
+        spill_exchange(mut spill, rows, words)?
+        reply.spill = .Some(move spill)
+        return
+    }
+    if task.original_rows is .Some(limit) { verify_original_rows(mut reply, mut rows, limit)? }
+    if plan.order is .Some(order) { verify_range(mut reply.last, mut reply.texts, rows, order, task.worker, words)? }
+    if plan.check_keys.len() > 0 {
+        for i in 0..rows.n {
+            if exchange_owner(rows, i, plan.check_keys, buckets, words) != (task.logical_owner ?? (task.worker + task.owner_offset)) { fail wrong("distributed exchange key reached the wrong owner") }
+        }
+    }
+    if plan.top > 0 {
+        let .Some(total) = rows.cols.try_pop() else { fail wrong("missing distributed candidate count") }
+        for i in 0..rows.n {
+            if !total.has(i) || total.vals[i] <= 0 || total.vals[i].to_u64() > task.max_rows ||
+                (reply.before_top != 0 && reply.before_top != total.vals[i].to_u64()) {
+                fail wrong("invalid distributed candidate count")
+            }
+            reply.before_top = total.vals[i].to_u64()
+        }
+    }
+    if plan.kind is "group" | "distinct" || plan.reduction.len() > 0 {
+        let .Some(count) = rows.cols.try_pop() else { fail wrong("missing distributed group count") }
+        let least: i64 = if plan.reduction.len() > 0 && plan.by == 0 { 0 } else { 1 }
+        for i in 0..rows.n {
+            // Ranked groups carry the input total over *all* groups on every candidate.
+            if plan.top > 0 {
+                if !count.has(i) || count.vals[i] <= 0 || count.vals[i].to_u64() != task.max_rows {
+                    fail wrong("invalid distributed ranked group count")
+                }
+                reply.accounted = task.max_rows
+                continue
+            }
+            if !count.has(i) || count.vals[i] < least || count.vals[i].to_u64() > task.max_rows - reply.accounted {
+                fail wrong("invalid distributed group count")
+            }
+            reply.accounted += count.vals[i].to_u64()
+        }
+    }
+    if plan.join == .Full { rows.cols.truncate(plan.ids.len()) }
+    if rows.cols.len() != plan.ids.len() { fail wrong("unexpected distributed result width") }
+    cx.spill_batch(rows, mut reply.chunks, words)?
+}
+
+/// The client checks framing and completion. Prepend the one validated schema to each batch
+/// so the ordinary primitive decoder also validates the types and sizes of an empty stream.
+priv fn receive_exchange(mut c: client.Client, mut q: client.Query, mut reply: ExchangeReply, task: ExchangeTask, plan: ExchangePlan, buckets: Vec<u64>, cx: exec.Context, stop: client.Cancellation, direct: bool, roots: Vec<str> = [])
+    needs { std.sys.Fs, objstore.Host } fails { ExchangeError }
+{
+    let types: Vec<exec.Type> = if direct && reply.spill is .Some(s) {
+        Vec.filled<exec.Type>(receipt_columns(s, reply.object_runs && task.table_sink is .Some(_)), .Int)
+    } else { task.types.clone() }
+    let header = std.bytes.Bytes.new()
+    while (q.next(mut c, .Some(stop)) catch { e => fail .Worker(e) }) is .Some(m) {
+        if stop.stopped() { fail .Stage(.Scan { error: .Cancelled }) }
+        if m.stream != 0 || m.kind == .Dictionary || ((m.kind == .Schema) != (header.len() == 0)) {
+            fail .Stage(wrong("invalid distributed exchange stream"))
+        }
+        reply.ipc += m.bytes.len()
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(header.view_of())
+        data.push_bytes(m.bytes.view_of())
+        data.push_u32_le(0xffff_ffff)
+        data.push_u32_le(0)
+        if reply.checkpoint.len() > 0 && m.kind != .Schema {
+            save_owner_frame(mut reply, data.view_of()) catch { e => fail .Stage(e) }
+        }
+        let (rows, words) = decode_frame(data.view_of(), types) catch { e => fail .Stage(wrong("invalid distributed exchange frame: $e")) }
+        if m.kind == .Schema { header = move m.bytes; continue }
+        if direct {
+            accept_receipt(mut reply, rows, task, roots) catch { e => fail .Stage(e) }
+            continue
+        }
+        if task.writers.len() > 0 {
+            receiver_frame(mut reply, move rows, task, plan, buckets, cx) catch { e => fail .Stage(e) }
+            continue
+        }
+        accept_exchange(mut reply, move rows, task, plan, buckets, cx, words) catch { e => fail .Stage(e) }
+    }
+    if direct {
+        if !(reply.spill is .Some(s) && s.closed && (q.rows is .None || q.rows == .Some(s.rows.len().to_i64()))) {
+            fail .Stage(wrong("incomplete distributed exchange receipt"))
+        }
+        reply.ipc += 8
+        return
+    }
+    if task.writers.len() > 0 {
+        if header.len() == 0 { fail .Stage(wrong("missing receiver schema")) }
+        receiver_complete(reply, task, plan, q.rows) catch { e => fail .Stage(e) }
+        reply.ipc += 8
+        return
+    }
+    if header.len() == 0 || (q.rows is .Some(n) && n >= 0 && n.to_u64() != reply.rows) {
+        fail .Stage(wrong("incomplete distributed exchange result"))
+    }
+    if std.mem.take(mut reply.spill) is .Some(spill) {
+        finish_spill(mut spill) catch { e => fail .Stage(e) }
+        reply.spill = .Some(move spill)
+    } else { verify_owner_complete(reply, task, plan) catch { e => fail .Stage(e) } }
+    reply.ipc += 8
+}
+
+priv fn verify_owner_complete(reply: ExchangeReply, task: ExchangeTask, plan: ExchangePlan) fails { exec.Error } {
+    if plan.kind == "scalar" && reply.rows != 1 { fail wrong("expected one row from a distributed scalar aggregate") }
+    if (task.original_rows is .Some(limit) && reply.original_rows != limit) ||
+        ((plan.kind is "group" | "distinct") && reply.accounted != task.max_rows) ||
+        (plan.top > 0 && reply.rows != std.num.min(reply.before_top, plan.top)) ||
+        (((plan.kind is "window" | "sort") || (plan.kind == "set" && plan.tail == "UNION ALL")) && (if plan.top > 0 { reply.before_top } else { reply.rows }) != task.max_rows) ||
+        ((plan.kind == "distinct" || (plan.reduction.len() > 0 && plan.by == 0)) && reply.rows != 1) {
+        fail wrong("distributed exchange owner lost input rows")
+    }
+}
+
+priv fn exchange_request(w: WorkerPool, root: str, index: u64, id: str, task: ExchangeTask, plan: ExchangePlan, buckets: Vec<u64>, cx: exec.Context, stop: client.Cancellation, mut reply: ExchangeReply)
+    needs { std.sys.Fs, objstore.Host } fails { ExchangeError }
+{
+    let config = client.Config { url: w.urls[exchange_peer(w, task.worker, reply.retries)].clone(), token: w.token.clone() }
+    let (c, info) = client.Client.connect(config, .Some(stop)) catch { e => fail .Worker(e) }
+    defer c.close()
+    if info.name != "iceblood" || info.version != version.NUMBER { fail .Stage(wrong("different engine version at exchange worker")) }
+    if needs_exchange_codec(w) { check_exchange_codec(info) catch { e => fail .Stage(e) } }
+    let direct = w.worker_writes && task.input is .Some(_)
+    let frame: u64 = if direct { 65_536 } else { frame_budget(task.types) }
+    let limit: u64 = if direct { frame } else if task.input is .Some(_) && !task.types.any(|t: exec.Type| -> bool { t == .Text }) {
+        std.u64.saturating_add(frame, std.u64.saturating_mul(task.max_rows, 17 * task.types.len()))
+    } else { 1_073_741_824 / w.urls.len() }
+    let options = client.QueryOptions { single_attempt: true, max_streams: 1, codec: .None, max_bytes: std.num.min(limit, task.max_ipc), max_message_bytes: frame, timeout_ns: 60_000_000_000 }
+    let request = if direct && reply.spill is .Some(s) {
+        partition_request(w, root, index, task, s, plan) catch { e => fail .Stage(e) }
+    } else { task.sql.clone() }
+    let q = c.query(request, [], id, options, .Some(stop)) catch { e => fail .Worker(e) }
+    let got = try receive_exchange(mut c, mut q, mut reply, task, plan, buckets, cx, stop, direct, w.shuffle_roots)
+    c.finish(move q)
+    got?
+}
+
+priv fn run_exchange_task(w: WorkerPool, root: str, index: u64, task: ExchangeTask, plan: ExchangePlan, buckets: Vec<u64>, cx: exec.Context, stop: client.Cancellation) -> ExchangeReply
+    needs { std.sys.Fs, objstore.Host } fails { exec.Error }
+{
+    let fixed = task.attempt.len() > 0
+    let ordinal = if fixed { task.ordinal } else { index }
+    let id = task.attempt.clone()
+    let retries: u64 = 0
+    loop {
+        if stop.stopped() { fail .Scan { error: .Cancelled } }
+        if !fixed { id = client.new_query_id() catch { e => fail remote_error(e) } }
+        let dir: str = "$root/p$ordinal-$id"
+        let reply = ExchangeReply { retries: retries, object_runs: w.object_root.len() > 0 }
+        if task.input is .None && w.durable_id.len() > 0 && root.len() > 0 {
+            std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail .Disk { what: "distributed owner attempt: $e" } }
+            reply.checkpoint = dir.clone()
+            reply.room = w.exchange_bytes / w.urls.len()
+        }
+        if task.input is .Some(side) {
+            if !w.stream_shuffle {
+                std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail .Disk { what: "distributed exchange attempt: $e" } }
+            }
+            let input: view ExchangeInput = plan.inputs[side]
+            let spill = exchange_spill(dir, input.keys, input.types.len(), w.urls.len(), task.quota, input.types)?
+            spill.order = plan.order.clone()
+            if plan.reuse {
+                spill.retained = .Some(task.worker)
+                spill.retained_id = id.clone()
+            }
+            if task.partial_groups { spill.original_rows = Vec.filled<u64>(w.urls.len(), 0) }
+            if task.collect_domain { spill.domain = .Some(JoinDomain {}) }
+            if w.stream_shuffle {
+                spill.streaming = true
+                spill.broadcast = side >= 2
+                spill.dir = "p$ordinal-$id"
+                spill.pipelined = fixed
+                spill.native = w.native_batches && !plan.reuse
+            }
+            reply.spill = .Some(move spill)
+        }
+        match try exchange_request(w, root, ordinal, id, task, plan, buckets, cx, stop, mut reply) {
+            .Ok(_) => { return move reply }
+            .Err(.Stage(e)) => fail e
+            .Err(.Worker(e)) => {
+                if fixed && w.retry_exchange && w.stream_shuffle {
+                    // This task can have already produced or consumed a prefix.
+                    // Never replace its attempt under a live reader.
+                    cx.discard_batch(move reply.chunks)?
+                    if retry_worker(e) { fail .Retry(.Exchange) }
+                    fail remote_error(e)
+                }
+                if fixed || !retry_exchange_task(w, retries, e) { fail remote_error(e) }
+                // Restore both the shared and local spill budgets before reissuing a task.
+                if task.input is .Some(_) && w.stream_shuffle {
+                    let query = std.text.strip_prefix(root, "${w.exchange_dir}/iceblood-exchange-") catch { _ => fail wrong("invalid exchange root") }
+                    shuffle_cleanup(w, query, "drop/$index/$id")?
+                } else if task.input is .Some(_) || reply.checkpoint.len() > 0 {
+                    std.sys.Fs.remove_tree(dir) catch { why => fail .Disk { what: "distributed exchange retry cleanup: $why" } }
+                }
+                if task.input is .None { cx.discard_batch(move reply.chunks)? }
+                retries += 1
+            }
+        }
+    }
+}
