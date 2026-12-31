@@ -97,6 +97,7 @@ sql-compare/xlsx_random.py 1 150
 sql-compare/xml_files.py 1 15
 sql-compare/xml_random.py 1 300
 sql-compare/sets.py 1 150
+sql-compare/multi_table_eq_joins.py 1 100
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
 sql-compare/anymatch.py 1 150

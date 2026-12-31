@@ -130,41 +130,121 @@ priv fn joins_by_eq(e: exec.Ex, have: Vec<u64>, bids: Vec<u64>) -> bool {
         || (rr.touches(have) && l.touches(bids) && rr.within(have) && l.within(bids))
 }
 
-/// Picks the next settled part to inner-join onto `have`, preferring the smallest equality-linked
-/// table first, and otherwise the smallest table (breaking ties toward one with a predicate) so
-/// multi-table equalities like `x + dx = x2` join small factors before probing a large lookup table.
-priv fn pick_build(r: Runner, parts: Vec<Plan>, left: Vec<u64>, preds: Vec<exec.Ex>, have: Vec<u64>) -> u64 {
-    let best_eq: Option<(u64, u64)> = .None
-    let best_any: Option<(u64, u64, bool)> = .None
+/// Returns the build-side key expression if `e` forms a hash key between `have` and `bids`
+/// (either directly or via additive term rearrangement).
+priv fn eq_build_expr(r: Runner, e: exec.Ex, have: Vec<u64>, bids: Vec<u64>, bt: u64) -> Option<exec.Ex> needs { std.tasks.Tasks } {
+    if !(e.op is .Eq | .Same) || e.args.len() != 2 { return .None }
+    let l: view exec.Ex = e.args[0]
+    let rr: view exec.Ex = e.args[1]
+    if l.touches(have) && rr.touches(bids) && l.within(have) && rr.within(bids) { return .Some(e.args[1].clone()) }
+    if rr.touches(have) && l.touches(bids) && rr.within(have) && l.within(bids) { return .Some(e.args[0].clone()) }
+    if e.op == .Eq {
+        if split_sum_eq(r, e, bids, .Some(bt)) is .Some((_, bk)) { return .Some(move bk) }
+    }
+    .None
+}
+
+/// Distinct-value estimate for build-side key expression `expr` on settled in-memory table `bt`.
+priv fn build_key_distinct(r: Runner, bt: u64, bids: Vec<u64>, expr: exec.Ex, rows: f64) -> f64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error }
+{
+    let cur: exec.Ex = expr.clone()
+    loop {
+        if cur.op == .Cast && cur.args.len() == 1 && !can_fail(cur) {
+            cur = cur.args[0].clone()
+        } else if cur.op is .Call(.Maths(.Within)) | .Call(.Maths(.WrapLow)) && cur.args.len() >= 1 {
+            cur = cur.args[0].clone()
+        } else { break }
+    }
+    if cur.op == .Col {
+        let col: u64 = cur.v.to_u64()
+        if bids.contains(col) {
+            if r.known.lookup(col) is .Some(s) && !s.assumed {
+                return std.num.min(std.num.max(s.distinct, 1.0), rows)
+            }
+            if r.columns[col].typ.is_bytes() {
+                if r.ctx.text_count(bt, col) is .Some(n) {
+                    return std.num.min(std.num.max(n.to_f64(), 1.0), rows)
+                }
+            } else if r.ctx.key_filter(bt, col, SPARSE_WORDS)? is .Some(f) {
+                if f.count() is .Some(cnt) {
+                    return std.num.min(std.num.max(cnt.to_f64(), 1.0), rows)
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Picks the next settled part to inner-join onto `have` by lowest expected probe fanout.
+/// Zero- and one-row tables never increase cardinality and run early; a small factor that unlocks
+/// an unresolved multi-table equality (e.g. `x + dx = x2`) competes by its row count against
+/// low-selectivity partial-key joins, while pure unrelated cross-joins stay behind linked parts.
+/// Predicates that can fail are only counted as usable when `is_last` matches `lower_repeatable_region`.
+priv fn pick_build(r: Runner, parts: Vec<Plan>, left: Vec<u64>, preds: Vec<exec.Ex>, have: Vec<u64>, has_hung: bool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error }
+{
+    let is_last: bool = left.len() == 1 && !has_hung
+    let best_linked: Option<(u64, f64, bool, bool, u64)> = .None
+    let best_cross: Option<(u64, u64, bool)> = .None
     for idx in 0..left.len() {
         let part: view Plan = parts[left[idx]]
-        let rows: u64 = if part is .Stored { table, .. } { r.ctx.rows(table) } else { std.u64.MAX }
+        let bt_opt: Option<u64> = if part is .Stored { table, .. } { .Some(table) } else { .None }
+        let rows: u64 = if bt_opt is .Some(bt) { r.ctx.rows(bt) } else { std.u64.MAX }
+        let rows_f: f64 = std.num.max(rows.to_f64(), 1.0)
         let bids: Vec<u64> = part.outputs()
         let both: Vec<u64> = have.clone()
         both.append_copy(bids)
         let has_eq: bool = false
         let has_pred: bool = false
+        let unlocks_eq: bool = false
+        let key_distinct: f64 = 1.0
         for e in preds {
-            if !e.touches(bids) || !e.within(both) { continue }
-            has_pred = true
-            if joins_by_eq(e, have, bids) {
-                has_eq = true
-                break
+            if !e.touches(bids) { continue }
+            if e.within(both) {
+                if !is_last && can_fail(e) { continue }
+                has_pred = true
+                if bt_opt is .Some(bt) {
+                    if eq_build_expr(r, e, have, bids, bt) is .Some(bk) {
+                        has_eq = true
+                        let d: f64 = build_key_distinct(r, bt, bids, bk, rows_f)?
+                        key_distinct = std.num.min(key_distinct * d, rows_f)
+                    }
+                } else if joins_by_eq(e, have, bids) {
+                    has_eq = true
+                    key_distinct = rows_f
+                }
+            } else if e.op is .Eq | .Same && e.touches(have) {
+                unlocks_eq = true
             }
         }
-        if has_eq {
-            if best_eq is .Some((_, best_r)) {
-                if rows < best_r { best_eq = .Some((idx, rows)) }
-            } else { best_eq = .Some((idx, rows)) }
+        if has_eq || unlocks_eq || rows <= 1 {
+            let fanout: f64 = if rows == 0 {
+                0.0
+            } else if has_eq {
+                rows_f / std.num.max(key_distinct, 1.0)
+            } else if rows == 1 && has_pred {
+                0.5
+            } else {
+                rows_f
+            }
+            let better: bool = match best_linked {
+                .None => true,
+                .Some((_, bf, beq, bp, br)) => {
+                    fanout < bf
+                        || (fanout == bf && ((has_eq && !beq) || (has_eq == beq && ((has_pred && !bp) || (has_pred == bp && rows < br)))))
+                }
+            }
+            if better { best_linked = .Some((idx, fanout, has_eq, has_pred, rows)) }
         } else {
-            let better: bool = match best_any {
+            let better: bool = match best_cross {
                 .None => true,
                 .Some((_, best_r, best_p)) => rows < best_r || (rows == best_r && has_pred && !best_p),
             }
-            if better { best_any = .Some((idx, rows, has_pred)) }
+            if better { best_cross = .Some((idx, rows, has_pred)) }
         }
     }
-    if best_eq is .Some((idx, _)) { idx } else if best_any is .Some((idx, _, _)) { idx } else { 0 }
+    if best_linked is .Some((idx, _, _, _, _)) { idx } else if best_cross is .Some((idx, _, _)) { idx } else { 0 }
 }
 
 /// Lowers a repeatable region with `work_q` as the probe pipeline and every settled `Stored` part or hung join as a build side.
@@ -202,7 +282,7 @@ priv fn lower_repeatable_region(mut r: Runner, inner: Region, work_q: u64, work_
     }
     with_filter(mut out, early)
     while left.len() > 0 {
-        let pick: u64 = pick_build(r, inner.parts, left, preds, have)
+        let pick: u64 = pick_build(r, inner.parts, left, preds, have, inner.hung.len() > 0)?
         let part_i: u64 = left[pick]
         let next_left: Vec<u64> = [left[i] for i in 0..left.len() if i != pick]
         left = move next_left

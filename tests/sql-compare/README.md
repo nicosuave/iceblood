@@ -56,6 +56,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `literal_rows.py BIN SEED N`: 1 to 200 rows of `VALUES` with constants of all types, lists, structs and computed cells, in a query and through `INSERT`, against DuckDB.
 - `early_values.py BIN SEED N`: joins with sums, filters and groups that compute from columns of several tables, against DuckDB, with and without `--without early-values`, and with 4 MB of memory.
 - `equal_columns.py BIN SEED N`: three to five tables joined by keys that several of them share, with repeated and null keys, outer, semi and anti joins, reading any of the equal columns, against DuckDB. Run it on a build of tiny.sh too.
+- `multi_table_eq_joins.py BIN SEED N`: non-recursive and recursive joins combining weak two-table equalities with multi-table additive equalities, small factor tables, 1-row filter tables, and optional outer/semi/anti joins, against DuckDB.
 - `averages.py BIN SEED N`: averages beside counts, sums and extremes of the same columns in any order, over left joins and beside distinct counts, with filters, nulls, decimals and `HAVING`, against DuckDB. Run it on a build of tiny.sh too.
 - `group_totals.py BIN SEED N`: groupings compared with a subquery's total over the same rows, or nearly the same, against DuckDB, with and without `--without fuse`.
 - `groups_of_groups.py BIN SEED [N]`: groupings of the many groups of another grouping, which stay in the partitions they were merged in, against DuckDB, also with one worker, with 200 MB of memory and `--without pieces`.
