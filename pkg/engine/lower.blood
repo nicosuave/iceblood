@@ -1914,8 +1914,73 @@ priv fn replace_sub(e: exec.Ex, from: Vec<exec.Ex>, to: Vec<exec.Ex>) -> exec.Ex
     exec.Ex { args: [replace_sub(a, from, to) for a in e.args], ..e.clone() }
 }
 
-/// Maximum in-memory build rows for speculatively hoisting risky build-side subexpressions.
-priv const MAX_RISKY_BUILD_HOIST: u64 = 65_536
+/// Maximum build rows for hoisting build-only residual subexpressions into the build table.
+priv const MAX_BUILD_HOIST: u64 = 65_536
+priv const MAX_BYTES_BUILD_HOIST: u64 = 16_384
+
+/// Estimated row count of `p` for join hoisting decisions.
+priv fn pipe_rows(mut r: Runner, p: Pipe) -> f64 {
+    let n: f64 = match p.source {
+        .Table(t) => r.ctx.rows(t).to_f64(),
+        .Missed { table, .. } => r.ctx.rows(table).to_f64(),
+        .Scan(d) => scan_guess(mut r, d),
+        .Upload(u) => u.total_rows.to_f64(),
+        .One => 1.0,
+        _ => 0.0,
+    }
+    for s in p.steps {
+        if s is .Join { join } {
+            if join.guess is .Some(g) { n = g }
+            else if join.keys.columns().len() == 0 && join.kind is .Inner | .Left { n *= r.ctx.rows(join.build).to_f64() }
+        }
+    }
+    n
+}
+
+/// Rough per-row evaluation cost of a build-only subexpression.
+priv fn build_expr_cost(e: exec.Ex) -> u64 {
+    match e.op {
+        .Col | .Const | .Null => 0,
+        .Call(.Maths(.Within)) => if e.args.len() > 0 { build_expr_cost(e.args[0]) } else { 0 },
+        .Add | .Sub | .Mul | .Neg => {
+            let c: u64 = 1
+            for a in e.args { c += build_expr_cost(a) }
+            c
+        }
+        .IntDiv | .Mod | .Div | .Cast | .Call(_) => {
+            let c: u64 = 3
+            for a in e.args { c += build_expr_cost(a) }
+            c
+        }
+        _ => {
+            let c: u64 = 1
+            for a in e.args { c += build_expr_cost(a) }
+            c
+        }
+    }
+}
+
+/// Whether `sub` is a direct uncollated `Substring` operand of `=` / `<>` / `IS NOT DISTINCT FROM` in `e`
+/// (which `exec.Do.SubstrEq` evaluates in place without materializing a string table).
+priv fn is_fused_substr_in(e: exec.Ex, sub: exec.Ex) -> bool {
+    if e.op is .Eq | .NotEq | .Same && e.args.len() == 2 && sub.op == .Call(.Substring) && sub.args.len() is 2 | 3 && sub.args[0].typ == .Text {
+        if e.args[0] == sub && e.args[1].typ == .Text || e.args[1] == sub && e.args[0].typ == .Text { return true }
+    }
+    e.args.any(|a: exec.Ex| -> bool { is_fused_substr_in(a, sub) })
+}
+
+/// Whether hoisting build-only subexpression `s` onto a build side of `build_n` rows pays for its extra column.
+priv fn worth_build_hoist(build_n: f64, probe_n: f64, cross: bool, s: exec.Ex, residual: Vec<exec.Ex>) -> bool {
+    if build_n <= 0.0 { return false }
+    let limit: f64 = if s.typ.is_bytes() || s.typ is .Nested(_) { MAX_BYTES_BUILD_HOIST.to_f64() } else { MAX_BUILD_HOIST.to_f64() }
+    if build_n > limit { return false }
+    let fused_sub: bool = residual.any(|e: exec.Ex| -> bool { is_fused_substr_in(e, s) })
+    if fused_sub && build_n > 1_024.0 { return false }
+    if cross { return probe_n >= 4.0 || (probe_n == 0.0 && build_n <= 1_024.0) }
+    let cost: u64 = build_expr_cost(s)
+    let ratio: f64 = if fused_sub || cost <= 1 { 16.0 } else if cost == 2 { 8.0 } else { 4.0 }
+    probe_n >= build_n * ratio
+}
 
 /// Lowers a join between `probe` and `build`, whose columns are `ids`.
 /// between the sides is checked for each pair.
@@ -2010,7 +2075,9 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
     }
     let forks: Option<exec.Forks> = .None
     if theirs.len() == 0 && !info.nearest && r.opt.takes(.Either) { forks = forks_of(mut r, residual, ids, mut new) }
-    // Hoist maximal build-only subexpressions out of the residual: safe ones before build, risky ones checked on the built table.
+    // Hoist maximal build-only subexpressions out of the residual when build size and probe/build fanout justify the extra column.
+    let probe_est: f64 = if residual.len() > 0 { pipe_rows(mut r, probe) } else { 0.0 }
+    let build_est: f64 = if residual.len() > 0 { pipe_rows(mut r, build) } else { 0.0 }
     let risky_build: Vec<exec.Ex> = []
     let safe_hoisted: bool = false
     if residual.len() > 0 {
@@ -2022,6 +2089,7 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
                 risky_build.push(s.clone())
                 continue
             }
+            if !worth_build_hoist(build_est, probe_est, theirs.len() == 0, s, residual) { continue }
             let old: Option<u64> = .None
             for (x, e) in new { if e == s { old = .Some(x) } }
             let id: u64 = old ?? new_id(mut r, s.typ)
@@ -2065,48 +2133,52 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
     if order is .Some(o) && theirs.len() == 0 { t = exec.sort(mut r.ctx, t, [exec.SortKey { id: o.built, descending: false, nulls_first: false }], .None, 0, .Some(pool.halted()))? }
     if bounds.len() > 0 && theirs.len() == 0 && r.ctx.rows(t) >= SORTED_BUILD { t = exec.sort(mut r.ctx, t, [exec.SortKey { id: exec.span_order(bounds), descending: false, nulls_first: false }], .None, 0, .Some(pool.halted()))? }
     if r.ctx.rows(t) < LEAST_FORKED { forks = .None }
-    if risky_build.len() > 0 && r.ctx.rows(t) > 0 && !r.ctx.on_disk(t) && r.ctx.rows(t) <= MAX_RISKY_BUILD_HOIST && order is .None && bounds.len() == 0 && forks is .None {
-        let extra_ids: Vec<u64> = [new_id(mut r, e.typ) for e in risky_build]
-        let items: Vec<(u64, exec.Ex)> = [(extra_ids[i], risky_build[i].clone()) for i in 0..risky_build.len()]
-        let b2: Pipe = table_pipe(t)
-        b2.steps.push(.Compute { items: move items })
-        let all2: Vec<u64> = all.clone()
-        all2.append_copy(extra_ids)
-        let to_cols: Vec<exec.Ex> = [exec.Ex.col(extra_ids[i], risky_build[i].typ) for i in 0..risky_build.len()]
-        let res2: Vec<exec.Ex> = [replace_sub(e, risky_build, to_cols) for e in residual]
-        let told2: Vec<u64> = theirs.clone()
-        for e in res2 { told2.append_copy(exec.told_apart(e, !kind.tests_pairs())) }
-        let end2: exec.Finish = build_end(r, all2, told2, if theirs.len() > 0 { .Some(theirs[0]) } else { .None })
-        if (try finish(mut r, b2, end2, pool)) is .Ok(t2) {
-            r.ctx.write_nests(t2)?
-            t = t2
-            residual = move res2
-        } else if risky_build.len() > 1 && risky_build.len() <= 4 {
-            let (ok_from, ok_to): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
-            let cur_all: Vec<u64> = all.clone()
-            for e in risky_build {
-                let id: u64 = new_id(mut r, e.typ)
-                let b1: Pipe = table_pipe(t)
-                b1.steps.push(.Compute { items: [(id, e.clone())] })
-                let next_all: Vec<u64> = cur_all.clone()
-                next_all.push(id)
-                let cand_from: Vec<exec.Ex> = ok_from.clone()
-                let cand_to: Vec<exec.Ex> = ok_to.clone()
-                cand_from.push(e.clone())
-                cand_to.push(exec.Ex.col(id, e.typ))
-                let res1: Vec<exec.Ex> = [replace_sub(x, cand_from, cand_to) for x in residual]
-                let told1: Vec<u64> = theirs.clone()
-                for x in res1 { told1.append_copy(exec.told_apart(x, !kind.tests_pairs())) }
-                let end1: exec.Finish = build_end(r, next_all, told1, if theirs.len() > 0 { .Some(theirs[0]) } else { .None })
-                if (try finish(mut r, b1, end1, pool)) is .Ok(t2) {
-                    r.ctx.write_nests(t2)?
-                    t = t2
-                    cur_all = move next_all
-                    ok_from.push(e.clone())
-                    ok_to.push(exec.Ex.col(id, e.typ))
+    if risky_build.len() > 0 && r.ctx.rows(t) > 0 && !r.ctx.on_disk(t) && r.ctx.rows(t) <= MAX_BUILD_HOIST && order is .None && bounds.len() == 0 && forks is .None {
+        let exact_build: f64 = r.ctx.rows(t).to_f64()
+        let worth_risky: Vec<exec.Ex> = [e.clone() for e in risky_build if worth_build_hoist(exact_build, probe_est, theirs.len() == 0, e, residual)]
+        if worth_risky.len() > 0 {
+            let extra_ids: Vec<u64> = [new_id(mut r, e.typ) for e in worth_risky]
+            let items: Vec<(u64, exec.Ex)> = [(extra_ids[i], worth_risky[i].clone()) for i in 0..worth_risky.len()]
+            let b2: Pipe = table_pipe(t)
+            b2.steps.push(.Compute { items: move items })
+            let all2: Vec<u64> = all.clone()
+            all2.append_copy(extra_ids)
+            let to_cols: Vec<exec.Ex> = [exec.Ex.col(extra_ids[i], worth_risky[i].typ) for i in 0..worth_risky.len()]
+            let res2: Vec<exec.Ex> = [replace_sub(e, worth_risky, to_cols) for e in residual]
+            let told2: Vec<u64> = theirs.clone()
+            for e in res2 { told2.append_copy(exec.told_apart(e, !kind.tests_pairs())) }
+            let end2: exec.Finish = build_end(r, all2, told2, if theirs.len() > 0 { .Some(theirs[0]) } else { .None })
+            if (try finish(mut r, b2, end2, pool)) is .Ok(t2) {
+                r.ctx.write_nests(t2)?
+                t = t2
+                residual = move res2
+            } else if worth_risky.len() > 1 && worth_risky.len() <= 4 {
+                let (ok_from, ok_to): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+                let cur_all: Vec<u64> = all.clone()
+                for e in worth_risky {
+                    let id: u64 = new_id(mut r, e.typ)
+                    let b1: Pipe = table_pipe(t)
+                    b1.steps.push(.Compute { items: [(id, e.clone())] })
+                    let next_all: Vec<u64> = cur_all.clone()
+                    next_all.push(id)
+                    let cand_from: Vec<exec.Ex> = ok_from.clone()
+                    let cand_to: Vec<exec.Ex> = ok_to.clone()
+                    cand_from.push(e.clone())
+                    cand_to.push(exec.Ex.col(id, e.typ))
+                    let res1: Vec<exec.Ex> = [replace_sub(x, cand_from, cand_to) for x in residual]
+                    let told1: Vec<u64> = theirs.clone()
+                    for x in res1 { told1.append_copy(exec.told_apart(x, !kind.tests_pairs())) }
+                    let end1: exec.Finish = build_end(r, next_all, told1, if theirs.len() > 0 { .Some(theirs[0]) } else { .None })
+                    if (try finish(mut r, b1, end1, pool)) is .Ok(t2) {
+                        r.ctx.write_nests(t2)?
+                        t = t2
+                        cur_all = move next_all
+                        ok_from.push(e.clone())
+                        ok_to.push(exec.Ex.col(id, e.typ))
+                    }
                 }
+                if ok_from.len() > 0 { residual = [replace_sub(e, ok_from, ok_to) for e in residual] }
             }
-            if ok_from.len() > 0 { residual = [replace_sub(e, ok_from, ok_to) for e in residual] }
         }
     }
     let out: Pipe = move probe
