@@ -13,8 +13,8 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import select
-import socket
 import subprocess
 import sys
 import tempfile
@@ -46,22 +46,21 @@ CASES = [
 bad = []
 
 
-def free():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 class Server:
     """`iceblood serve` with these options."""
     def __init__(self, folder, *options, **env):
-        self.port = free()
-        self.process = subprocess.Popen([ICE, "serve", "--listen", f"127.0.0.1:{self.port}", "--no-init", "--temp", folder, "--allow-writes", "--transactions", "8", *options], env=ENV | env, stderr=subprocess.DEVNULL)
-        for _ in range(100):
-            try: self.ask("GET", "/v1/server")
-            except OSError: time.sleep(.1)
-            else: return
-        sys.exit("the server doesn't start")
+        said = tempfile.TemporaryFile("w+")
+        self.process = subprocess.Popen([ICE, "serve", "--listen", "127.0.0.1:0", "--no-init", "--temp", folder, "--allow-writes", "--transactions", "8", *options], env=ENV | env, stderr=said)
+        for _ in range(600):
+            said.seek(0)
+            told = said.read()
+            if at := re.search(r"listening on http://127\.0\.0\.1:(\d+)\n", told):
+                self.port = int(at[1])
+                return
+            if self.process.poll() is not None: break
+            time.sleep(.1)
+        self.process.kill()
+        sys.exit(f"the server doesn't start, exit code {self.process.wait()}: {told}")
 
     def ask(self, method, path, body="", turn=None):
         """The rows, or the JSON of anything else, and "ok" or an SQLSTATE."""
@@ -84,12 +83,9 @@ class Server:
 
 def catalog_on(folder):
     """The process of a catalog, and its port."""
-    port = free()
-    catalog = subprocess.Popen([sys.executable, HERE.parent / "writes/rest_catalog.py", str(port), folder, "lake"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(200):
-        try: socket.create_connection(("127.0.0.1", port), 1).close()
-        except OSError: time.sleep(.1)
-        else: break
+    catalog = subprocess.Popen([sys.executable, HERE.parent / "writes/rest_catalog.py", "0", folder, "lake"], env=ENV, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    port = int(catalog.stdout.readline().rsplit(":", 1)[1])
+    threading.Thread(target=catalog.stdout.read, daemon=True).start()
     return catalog, port
 
 
@@ -148,8 +144,9 @@ class Between(http.server.BaseHTTPRequestHandler):
 def replaced(folder):
     """A transaction that has read t deletes from it or updates it, while another client replaces t before the statement's look number `at`."""
     catalog, Between.port = catalog_on(folder)
-    port, server = free(), None
-    between = http.server.ThreadingHTTPServer(("127.0.0.1", port), Between)
+    server = None
+    between = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Between)
+    port = between.server_address[1]
     threading.Thread(target=between.serve_forever, daemon=True).start()
     try:
         server = Server(folder, "--namespace", "default", ICEBERG_CATALOG_URI=f"http://127.0.0.1:{port}")
