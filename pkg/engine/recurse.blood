@@ -28,7 +28,11 @@ priv fn stop_below(p: Plan, whole: Plan, n: u64, sifted: bool) -> Plan {
         .Recurse { base, step, ids, step_ids, cycle } if cycle.keyed is .None && !(sifted && draws_in(whole)) => {
             let c: Cycle = cycle.clone()
             c.limit = .Some(n)
-            if sifted { c.reader = .Some(Box.new(over_turn(whole, Plan.Shared { query: c.work, ids: ids.clone(), from: ids.clone() }))) }
+            if sifted {
+                let leaf: Plan = Plan.Shared { query: c.work, ids: ids.clone(), from: ids.clone() }
+                let rows: Plan = if c.keep.len() > 0 { Plan.Filter { input: move leaf, all: c.keep.clone() } } else { move leaf }
+                c.reader = .Some(Box.new(over_turn(whole, rows)))
+            }
             Plan.Recurse { base: base.clone(), step: step.clone(), ids: ids.clone(), step_ids: step_ids.clone(), cycle: move c }
         }
         _ => p.clone(),
@@ -144,6 +148,15 @@ priv fn with_table_numbers(p: Plan, was: Vec<u64>, now: Vec<u64>) -> Plan {
 /// `UNION` with `USING KEY`, which goes on with changed keys only.
 pub fn Cycle.starts_empty(c: Cycle) -> bool { c.all || c.keyed is .None }
 
+/// Filters a turn's `work` table by [[Cycle.keep]] and projects to `out_ids` for the stored result.
+priv fn keep_turn(mut r: Runner, work: u64, c: Cycle, out_ids: Vec<u64>, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let p: Pipe = table_pipe(work)
+    with_filter(mut p, c.keep)
+    finish(mut r, p, .Collect { ids: out_ids.clone() }, pool)?
+}
+
 /// How many of the rows of table `work`, which one turn made, get through [[Cycle.reader]].
 priv fn rows_read(mut r: Runner, c: Cycle, reader: Plan, work: u64, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     if r.ctx.rows(work) == 0 { return 0 }
@@ -257,14 +270,21 @@ priv fn recurse(mut r: Runner, base: Plan, step: Plan, ids: Vec<u64>, step_ids: 
         }
     }
     if !c.all { work = if c.unseen.len() > 0 { unseen(mut r, c, 0, work, ids, pool)? } else { exec.set_op(mut r.ctx, .Intersect, work, work)? } }
-    // What there is so far. Under `UNION ALL` in parts, each over twice as long as the next, so that
-    // many small turns don't copy all of it each time.
-    let parts: Vec<u64> = [work]
-    let total: u64 = r.ctx.rows(work)
+    let narrowed: bool = c.all && c.whole is .None && (c.keep.len() > 0 || c.keep_ids is .Some(_))
+    let out_ids: Vec<u64> = if narrowed { c.keep_ids.clone() ?? ids.clone() } else { ids.clone() }
+    let base_work: u64 = work
     let m: exec.Mark = r.ctx.mark()
     let around: u64 = std.mem.replace<u64>(mut r.before_turns, m.tables)
+    let first_out: u64 = if narrowed { keep_turn(mut r, work, c, out_ids, pool)? } else { work }
+    // What there is so far. Under `UNION ALL` in parts, each over twice as long as the next, so that
+    // many small turns don't copy all of it each time.
+    let parts: Vec<u64> = [first_out]
+    let total: u64 = r.ctx.rows(work)
     // How many rows those above it would keep.
-    let kept: u64 = if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { total }
+    let first_kept: u64 = r.ctx.rows(first_out)
+    let kept: u64 = if c.reader is .Some(reader) {
+        if first_kept > 0 { rows_read(mut r, c, reader.view(), work, pool)? } else { 0 }
+    } else { first_kept }
     let turns: u64 = 0
     // See [[Cycle.starts_empty]].
     while turns == 0 || r.ctx.rows(work) > 0 {
@@ -276,25 +296,49 @@ priv fn recurse(mut r: Runner, base: Plan, step: Plan, ids: Vec<u64>, step_ids: 
         let next: Pipe = lower(mut r, fixed.with_params(values)?, [], pool)?
         let t: u64 = finish(mut r, next, .Collect { ids: step_ids.clone() }, pool)?
         work = r.ctx.alias(t, step_ids, ids)
+        if turns == 1 && narrowed && r.ctx.is_alone(base_work) { r.ctx.empty(base_work) }
         if c.unseen.len() > 0 {
             if c.whole is .Some(q) { r.made[q] = .Some(parts[0]) }
             work = unseen(mut r, c, 1, work, ids, pool)?
         } else if !c.all { work = exec.set_op(mut r.ctx, .Except, work, parts[0])? }
         total += r.ctx.rows(work)
-        kept += if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { r.ctx.rows(work) }
-        parts.push(work)
-        while parts.len() > 1 {
-            let z: u64 = parts[parts.len() - 1]
-            let a: u64 = parts[parts.len() - 2]
-            if c.all && c.whole is .None && r.ctx.rows(a) > 2 * r.ctx.rows(z) { break }
-            parts.truncate(parts.len() - 2)
-            parts.push(exec.set_op(mut r.ctx, .UnionAll, a, z)?)
+        if narrowed {
+            if r.ctx.rows(work) > 0 {
+                let kept_turn: u64 = keep_turn(mut r, work, c, out_ids, pool)?
+                let added_out: u64 = r.ctx.rows(kept_turn)
+                if added_out > 0 {
+                    kept += if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { added_out }
+                    if parts.len() == 1 && r.ctx.rows(parts[0]) == 0 {
+                        parts[0] = kept_turn
+                    } else {
+                        parts.push(kept_turn)
+                        while parts.len() > 1 {
+                            let z: u64 = parts[parts.len() - 1]
+                            let a: u64 = parts[parts.len() - 2]
+                            if r.ctx.rows(a) > 2 * r.ctx.rows(z) { break }
+                            parts.truncate(parts.len() - 2)
+                            parts.push(exec.set_op(mut r.ctx, .UnionAll, a, z)?)
+                        }
+                    }
+                }
+            }
+        } else {
+            kept += if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { r.ctx.rows(work) }
+            parts.push(work)
+            while parts.len() > 1 {
+                let z: u64 = parts[parts.len() - 1]
+                let a: u64 = parts[parts.len() - 2]
+                if c.all && c.whole is .None && r.ctx.rows(a) > 2 * r.ctx.rows(z) { break }
+                parts.truncate(parts.len() - 2)
+                parts.push(exec.set_op(mut r.ctx, .UnionAll, a, z)?)
+            }
         }
         parts.push(work)
         parts = drop_turn(mut r, c, m, parts)
         work = parts[parts.len() - 1]
         parts.truncate(parts.len() - 1)
     }
+    if turns == 0 && narrowed && r.ctx.is_alone(base_work) { r.ctx.empty(base_work) }
     r.trace.push("recursion: $turns turns, $total rows")
     r.before_turns = around
     restore(mut r, c, shared, move known)
