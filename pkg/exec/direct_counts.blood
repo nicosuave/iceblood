@@ -1,0 +1,1021 @@
+/// Per-worker direct byte-array counting for a dense integer or date grouping key with count-only aggregates.
+///
+/// Once a worker discovers that the key fills a bounded dense range, each worker counts directly into its own
+/// 1-byte-per-key array (`u8`) before [[Groups.assign]]. When a byte wraps from 255 to 0, its offset is recorded
+/// in a side list representing 256 rows. Multiple count states with NULL arguments get a separate byte array each,
+/// lazily split from `rows` on the first NULL batch so non-null `count(x)` shares `rows` with zero extra work.
+/// NULL keys and out-of-range keys fall through to [[Groups.assign]] and merge normally.
+///
+/// At the end of the scan, [[Ledger.settle_direct]] sums all workers' arrays page by page in parallel without
+/// locks (widening `u8` into an L1-resident `u16` buffer when no wraps or pre-switch ledger entries exist),
+/// incorporates any pre-switch [[Ledger]] pages, and emits sorted [[Part]]s in key order.
+namespace exec
+
+/// Distinct groups a worker gathers before probing whether the key range is dense enough for direct counting.
+priv const DIRECT_PROBE: u64 = 16_384
+/// Minimum and maximum padded key-range length (bytes per worker per array) for direct counting.
+priv const DIRECT_MIN_RANGE: u64 = 65_536
+priv const DIRECT_MAX_RANGE: u64 = 33_554_432
+/// Minimum estimated total rows before switching off a cache-resident hash table pays off.
+priv const DIRECT_MIN_ROWS: u64 = 400_000
+/// Estimated distinct keys must cover at least `1 / DIRECT_DENSITY_DEN` of the padded range.
+priv const DIRECT_DENSITY_DEN: u64 = 8
+/// Estimated rows per worker must satisfy `est_rows_pw * DIRECT_ROWS_NUM >= array_bytes * DIRECT_ROWS_DEN`.
+priv const DIRECT_ROWS_NUM: u64 = 10
+priv const DIRECT_ROWS_DEN: u64 = 1
+/// Rows observed in direct mode before checking whether >50% of keys missed the range.
+priv const DIRECT_MISS_CHECK: u64 = 16_384
+/// Maximum count states supported in direct mode.
+priv const DIRECT_MAX_STATES: u64 = 8
+
+/// Per-worker direct counting arrays and wrap side lists.
+pub struct DirectCounts {
+    /// True while `rows` is allocated and owned by this worker.
+    priv active: bool = false,
+    /// True once feeding into `rows` stopped (high miss rate or unable to split a nullable count state);
+    /// existing counts in `rows`/`vals` stay live until settle or flush.
+    priv stopped: bool = false,
+    /// True if this worker must not allocate direct arrays (too wide, out of memory, or already flushed to disk).
+    priv refused: bool = false,
+    /// False for bare `GROUP BY k` / `SELECT DISTINCT k` (`!p.counts && p.states.len() == 0`).
+    priv counts: bool = true,
+    priv lo: i64 = 0,
+    priv len: u64 = 0,
+    priv shift: u64 = 0,
+    priv many: u64 = 0,
+    /// One byte per offset `k - lo`, wrapping at 256 into `rows_wrap`.
+    priv rows: Vec<u8> = [],
+    priv rows_wrap: Vec<u32> = [],
+    /// Per `StateSpec`: whether state `s` has split into its own byte array (because a NULL argument was seen).
+    priv has_val: Vec<bool> = [],
+    priv vals: Vec<Vec<u8>> = [],
+    priv vals_wrap: Vec<Vec<u32>> = [],
+    /// Page-bucketed wraps prepared during [[Ledger.settle_direct]].
+    priv rows_wrap_starts: Vec<u64> = [],
+    priv rows_wrap_sorted: Vec<u32> = [],
+    priv vals_wrap_starts: Vec<Vec<u64>> = [],
+    priv vals_wrap_sorted: Vec<Vec<u32>> = [],
+    /// Rows seen and missed while feeding direct mode, to auto-disable if keys leave the range.
+    priv seen_rows: u64 = 0,
+    priv miss_rows: u64 = 0,
+    /// Next `w.groups.n` at which to probe opening direct mode.
+    priv next_probe: u64 = DIRECT_PROBE,
+    /// Reusable per-batch scratch for multi-array batches (`has_val` active).
+    priv in_offs: Vec<u32> = [],
+    priv in_rows: Vec<u32> = [],
+}
+
+/// Whether `p` groups by one integer/date key and keeps only counts (`count(*)`, `count(x)` without DISTINCT/FILTER,
+/// or bare `GROUP BY k` / `SELECT DISTINCT k`).
+pub fn Prog.counts_in_place(p: Prog) -> bool {
+    if !(p.sink is .Group) || p.keys.len() != 1 || p.outs.len() != 1 || p.by.len() > 0 || p.sets_of.len() > 0 || p.states.len() > DIRECT_MAX_STATES {
+        return false
+    }
+    let m: Meta = p.meta[p.outs[0].to_u64()]
+    if m.names != .None { return false }
+    if !(m.typ is .Int | .Date | .Whole(_) | .Decimal { .. } | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Time) {
+        return false
+    }
+    p.states.all(|s: StateSpec| -> bool { !s.distinct && s.kind == .Count && s.only is .None })
+}
+
+/// Memory currently held by this worker's direct counting arrays and wrap lists.
+pub fn DirectCounts.bytes(d: DirectCounts) -> u64 {
+    if !d.active { return 0 }
+    let out: u64 = d.rows.cap() + d.rows_wrap.cap() * 4 + d.rows_wrap_sorted.cap() * 4
+    for v in d.vals { out += v.cap() }
+    for w in d.vals_wrap { out += w.cap() * 4 }
+    for w in d.vals_wrap_sorted { out += w.cap() * 4 }
+    out
+}
+
+/// Releases all direct counting buffers.
+pub fn DirectCounts.release(mut d: DirectCounts) {
+    d.active = false
+    d.stopped = false
+    d.rows = []
+    d.rows_wrap = []
+    d.has_val = []
+    d.vals = []
+    d.vals_wrap = []
+    d.rows_wrap_starts = []
+    d.rows_wrap_sorted = []
+    d.vals_wrap_starts = []
+    d.vals_wrap_sorted = []
+    d.in_offs = []
+    d.in_rows = []
+}
+
+/// Bounds of non-null keys in `w.groups` and `w.parts` (for key column 0), plus whether any part is sorted
+/// and which count states have already seen nulls.
+@overflow(wrap)
+priv fn worker_key_range(w: Worker) -> (i64, i64, bool, u64) {
+    let lo: i64 = w.least_key
+    let hi: i64 = w.most_key
+    let counted: u64 = 0
+    for i in 0..w.parts.len() {
+        let x: view Part = w.parts[i]
+        if x.sorted is .Some(_) { return (std.i64.MAX, std.i64.MIN, true, 0) }
+        for s in 0..x.states.len() { if x.states[s].counted { counted |= 1u64 << s } }
+        if i >= w.kept_parts && x.n > 0 {
+            let (a, b): (i64, i64) = part_non_null_bounds(x)
+            lo = std.num.min(lo, a)
+            hi = std.num.max(hi, b)
+        }
+    }
+    if w.groups.n > 0 {
+        if w.groups.rising { return (std.i64.MAX, std.i64.MIN, true, 0) }
+        for s in 0..w.states.len() { if w.states[s].counted { counted |= 1u64 << s } }
+        let ks: [i64] = w.groups.keys[0]
+        if w.groups.marks.len() == 0 {
+            for e in 0..w.groups.n {
+                let v: i64 = ks[e]
+                lo = if v < lo { v } else { lo }
+                hi = if v > hi { v } else { hi }
+            }
+        } else {
+            let ms: [u64] = w.groups.marks
+            for e in 0..w.groups.n {
+                if ms[e] != 0 { continue }
+                let v: i64 = ks[e]
+                lo = if v < lo { v } else { lo }
+                hi = if v > hi { v } else { hi }
+            }
+        }
+    }
+    (lo, hi, false, counted)
+}
+
+@overflow(wrap)
+priv fn part_non_null_bounds(x: Part) -> (i64, i64) {
+    if x.marks.len() == 0 { return x.key_bounds(0) }
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    if x.narrow_keys.len() > 0 {
+        let buf: Vec<i64> = Vec.filled<i64>(std.num.min(x.n, BATCH), 0)
+        let at: u64 = 0
+        while at < x.n {
+            let m: u64 = std.num.min(x.n - at, BATCH)
+            x.read_keys(0, at, m, mut buf.slice_mut(0, m))
+            for i in 0..m {
+                if x.marks[at + i] != 0 { continue }
+                let v: i64 = buf[i]
+                lo = if v < lo { v } else { lo }
+                hi = if v > hi { v } else { hi }
+            }
+            at += m
+        }
+        return (lo, hi)
+    }
+    let ks: [i64] = x.keys[0]
+    for e in 0..x.n {
+        if x.marks[e] != 0 { continue }
+        let v: i64 = ks[e]
+        lo = if v < lo { v } else { lo }
+        hi = if v > hi { v } else { hi }
+    }
+    (lo, hi)
+}
+
+/// Checks if `l` can open or has opened in direct-count mode, and attaches this worker to it.
+/// Returns true if `w.direct` is now active (so caller may skip old shared-ledger opening).
+@overflow(wrap)
+pub fn Worker.try_direct_counts(mut w: Worker, cx: Context, l: Ledger) -> bool {
+    if !l.direct_able || w.direct.active || w.direct.refused || w.error is .Some(_) { return w.direct.active }
+    let p: view Prog = cx.progs[w.branch]
+    if is_set(l.direct) {
+        return w.attach_direct(cx, p, l)
+    }
+    // If another worker already opened the non-direct shared ledger, stay on that path.
+    if is_set(l.open) {
+        w.direct.refused = true
+        return false
+    }
+    // Probe once `w.groups.n` reaches `next_probe` or a part has been set aside.
+    if w.groups.n < w.direct.next_probe && w.parts.len() <= w.kept_parts { return false }
+    if w.groups.rising {
+        w.direct.next_probe = std.num.max(w.groups.n * 2, DIRECT_PROBE)
+        return false
+    }
+    let (lo_key, hi_key, sorted, counted): (i64, i64, bool, u64) = worker_key_range(w)
+    if sorted || lo_key >= hi_key {
+        w.direct.next_probe = std.num.max(w.groups.n * 2, DIRECT_PROBE)
+        return false
+    }
+    let range: u64 = (hi_key - lo_key).to_u64()
+    if range > DIRECT_MAX_RANGE {
+        // Key span can only grow; stop probing this worker.
+        w.direct.refused = true
+        return false
+    }
+    let more: u64 = range / 64 + 64
+    let span: u64 = std.u64.saturating_add(range, 2 * more)
+    let page_bits: u64 = bits_for(LEDGER_PAGES - 1)
+    let shift: u64 = std.num.max(LEAST_PAGE, std.u64.saturating_sub(bits_for(span), page_bits))
+    let many: u64 = std.num.min(LEDGER_PAGES, (span >> shift) + 1)
+    let len: u64 = many << shift
+    if len < DIRECT_MIN_RANGE || len > DIRECT_MAX_RANGE || len <= range {
+        if len > DIRECT_MAX_RANGE { w.direct.refused = true } else { w.direct.next_probe = std.num.max(w.groups.n * 2, DIRECT_PROBE) }
+        return false
+    }
+    // Estimate distinct keys from sample collisions (or HLL sketch once parts exist).
+    let n: u64 = w.groups.n
+    let asked: u64 = std.num.max(w.groups.asked, n)
+    let est_d: u64 = if w.parts.len() > 0 && w.sketch.len() > 0 {
+        std.num.max(n, sketched(w.sketch, w.kept))
+    } else if asked > n {
+        let diff: u64 = asked - n
+        let approx: u64 = if asked > 1u64 << 31 { len } else { (asked * asked) / (2 * diff) }
+        std.num.max(n, approx)
+    } else {
+        len
+    }
+    if est_d * DIRECT_DENSITY_DEN < len {
+        w.direct.next_probe = std.num.max(n * 2, DIRECT_PROBE * 2)
+        return false
+    }
+    // Estimate rows per worker from `p.given` and observed selectivity, falling back to rows seen so far.
+    let seen_here: u64 = w.passed + w.fed
+    let est_total: u64 = if p.given > 0 && w.scanned_rows > 0 {
+        std.u64.saturating_mul(p.given, seen_here) / w.scanned_rows
+    } else if p.given > 0 {
+        p.given
+    } else {
+        std.u64.saturating_mul(seen_here, std.num.max(cx.workers, 1))
+    }
+    let est_rows_pw: u64 = est_total / std.num.max(cx.workers, 1)
+    let num_arrays: u64 = 1 + std.u64.popcount(counted)
+    let array_bytes: u64 = std.u64.saturating_mul(len, num_arrays)
+    if est_total < DIRECT_MIN_ROWS || est_rows_pw * DIRECT_ROWS_NUM < array_bytes * DIRECT_ROWS_DEN {
+        w.direct.next_probe = std.num.max(n * 2, DIRECT_PROBE * 2)
+        return false
+    }
+    let all_bytes: u64 = std.u64.saturating_mul(array_bytes, std.num.max(cx.workers, 1))
+    if p.room != std.u64.MAX && (is_set(cx.spilling) || cx.gathered.load(.Relaxed) + all_bytes > cx.budget(p) / 2) {
+        w.direct.refused = true
+        return false
+    }
+    // Anchor `lo` without signed underflow below `i64.MIN` or overflow above `i64.MAX`.
+    let raw_lo: i64 = if lo_key < std.i64.MIN + more.to_i64() { std.i64.MIN } else { lo_key - more.to_i64() }
+    let max_lo: i64 = std.i64.MAX - (len - 1).to_i64()
+    let lo: i64 = std.num.min(raw_lo, max_lo)
+    if lo > lo_key || (hi_key - lo).to_u64() >= len {
+        w.direct.refused = true
+        return false
+    }
+    let _ = l.opened.with(|mut done: bool| -> bool {
+        if done { return false }
+        l.lo.store(lo, .Relaxed)
+        l.many.store(many, .Relaxed)
+        l.shift.store(shift, .Relaxed)
+        l.counted.store(counted, .Relaxed)
+        l.direct_len.store(len, .Relaxed)
+        l.direct.store(true, .Release)
+        l.open.store(true, .Release)
+        done = true
+        true
+    })
+    if is_set(l.direct) { w.attach_direct(cx, p, l) } else { false }
+}
+
+/// Allocates this worker's direct arrays for an already-opened direct [[Ledger]], first finishing any active groups
+/// so they hand into `l.pages` (or stay in `w.parts`) with zero lost or double-counted rows.
+priv fn Worker.attach_direct(mut w: Worker, cx: Context, p: Prog, l: Ledger) -> bool {
+    let lo: i64 = l.lo.load(.Relaxed)
+    let many: u64 = l.many.load(.Relaxed)
+    let shift: u64 = l.shift.load(.Relaxed)
+    let len: u64 = l.direct_len.load(.Relaxed)
+    let l_counted: u64 = l.counted.load(.Relaxed)
+    // Determine which states on this worker need their own array immediately.
+    let w_counted: u64 = l_counted
+    for s in 0..w.states.len() { if w.states[s].counted { w_counted |= 1u64 << s } }
+    let num_arrays: u64 = 1 + std.u64.popcount(w_counted)
+    let need: u64 = std.u64.saturating_mul(len, num_arrays)
+    if p.room != std.u64.MAX {
+        if is_set(cx.spilling) {
+            w.direct.refused = true
+            return false
+        }
+        let was: u64 = cx.gathered.fetch_add(need, .Relaxed)
+        if was + need > cx.budget(p) / 2 {
+            let _ = cx.gathered.fetch_sub(need, .Relaxed)
+            w.direct.refused = true
+            return false
+        }
+        w.counted += need
+    }
+    // Flush active groups into a Part before switching so pre-switch rows are handed in cleanly.
+    if w.groups.n > 0 { w.finish_part(cx) }
+    w.direct.active = true
+    w.direct.stopped = false
+    w.direct.counts = p.counts || p.states.len() > 0
+    w.direct.lo = lo
+    w.direct.len = len
+    w.direct.shift = shift
+    w.direct.many = many
+    w.direct.rows = Vec.filled<u8>(len, 0)
+    w.direct.rows_wrap = []
+    w.direct.has_val = Vec.filled<bool>(p.states.len(), false)
+    w.direct.vals = []
+    w.direct.vals_wrap = []
+    for s in 0..p.states.len() {
+        if (w_counted >> s) & 1 != 0 {
+            w.direct.has_val[s] = true
+            w.direct.vals.push(Vec.filled<u8>(len, 0))
+        } else {
+            w.direct.vals.push([])
+        }
+        w.direct.vals_wrap.push([])
+    }
+    true
+}
+
+/// Counts in-range non-null keys of the current batch straight into `w.direct`, compacting any NULL or out-of-range
+/// rows in `w.regs` so the caller can fall through to [[Groups.assign]] for them alone.
+/// Returns `.Some(remaining)` where `remaining == 0` means the entire batch was handled, or `.None` if direct mode
+/// was not active/stopped on this batch (so caller runs the untouched batch through [[Groups.assign]]).
+@overflow(wrap)
+pub fn Worker.feed_direct(mut w: Worker, cx: Context, p: Prog, by: Vec<u32>, n: u64, sel: Option<[u64]>) -> Option<u64> {
+    if !w.direct.active || w.direct.stopped || n == 0 { return .None }
+    // Lazily split any count state whose argument sees NULLs for the first time.
+    let any_val: bool = false
+    for s in 0..p.states.len() {
+        if w.direct.has_val[s] {
+            any_val = true
+            continue
+        }
+        if w.regs[p.states[s].arg.to_u64()].nulls {
+            let need: u64 = w.direct.len
+            if p.room != std.u64.MAX {
+                if is_set(cx.spilling) {
+                    w.direct.stopped = true
+                    return .None
+                }
+                let was: u64 = cx.gathered.fetch_add(need, .Relaxed)
+                if was + need > cx.budget(p) / 2 {
+                    let _ = cx.gathered.fetch_sub(need, .Relaxed)
+                    w.direct.stopped = true
+                    return .None
+                }
+                w.counted += need
+            }
+            w.direct.vals[s] = w.direct.rows.clone()
+            w.direct.vals_wrap[s] = w.direct.rows_wrap.clone()
+            w.direct.has_val[s] = true
+            any_val = true
+        }
+    }
+    let key_reg: u32 = by[0]
+    let kr: view Reg = w.regs[key_reg.to_u64()]
+    let lo: i64 = w.direct.lo
+    let len: u64 = w.direct.len
+    let direct_n: u64 = 0
+    let miss_n: u64 = 0
+    if sel is .None && !kr.nulls && !any_val {
+        if w.direct.counts {
+            miss_n = feed_rows_only(kr.vals, lo, len, n, mut w.direct.rows, mut w.direct.rows_wrap, mut w.idx)
+        } else {
+            miss_n = feed_distinct_only(kr.vals, lo, len, n, mut w.direct.rows, mut w.idx)
+        }
+        direct_n = n - miss_n
+    } else if sel is .None && !kr.nulls {
+        if w.direct.in_offs.len() < BATCH {
+            w.direct.in_offs = Vec.filled<u32>(BATCH, 0)
+            w.direct.in_rows = Vec.filled<u32>(BATCH, 0)
+        }
+        let (dn, mn): (u64, u64) = feed_rows_recording(kr.vals, lo, len, n, mut w.direct.rows, mut w.direct.rows_wrap, mut w.direct.in_offs, mut w.direct.in_rows, mut w.idx)
+        direct_n = dn
+        miss_n = mn
+        if direct_n > 0 {
+            for s in 0..p.states.len() {
+                if !w.direct.has_val[s] { continue }
+                let ar: view Reg = w.regs[p.states[s].arg.to_u64()]
+                if ar.nulls {
+                    feed_vals_nulls(ar.valid, w.direct.in_offs, w.direct.in_rows, direct_n, mut w.direct.vals[s], mut w.direct.vals_wrap[s])
+                } else {
+                    feed_vals_all(w.direct.in_offs, direct_n, mut w.direct.vals[s], mut w.direct.vals_wrap[s])
+                }
+            }
+        }
+    } else {
+        if any_val && w.direct.in_offs.len() < BATCH {
+            w.direct.in_offs = Vec.filled<u32>(BATCH, 0)
+            w.direct.in_rows = Vec.filled<u32>(BATCH, 0)
+        }
+        let (dn, mn): (u64, u64) = feed_rows_general(
+            kr.vals, kr.nulls, kr.valid, sel, lo, len, n, w.direct.counts, any_val,
+            mut w.direct.rows, mut w.direct.rows_wrap, mut w.direct.in_offs, mut w.direct.in_rows, mut w.idx,
+        )
+        direct_n = dn
+        miss_n = mn
+        if any_val && direct_n > 0 {
+            for s in 0..p.states.len() {
+                if !w.direct.has_val[s] { continue }
+                let ar: view Reg = w.regs[p.states[s].arg.to_u64()]
+                if ar.nulls {
+                    feed_vals_nulls(ar.valid, w.direct.in_offs, w.direct.in_rows, direct_n, mut w.direct.vals[s], mut w.direct.vals_wrap[s])
+                } else {
+                    feed_vals_all(w.direct.in_offs, direct_n, mut w.direct.vals[s], mut w.direct.vals_wrap[s])
+                }
+            }
+        }
+    }
+    w.direct.seen_rows += direct_n + miss_n
+    w.direct.miss_rows += miss_n
+    if w.direct.seen_rows >= DIRECT_MISS_CHECK && w.direct.miss_rows * 2 > w.direct.seen_rows {
+        w.direct.stopped = true
+    }
+    if miss_n == 0 {
+        w.fed += direct_n
+        w.batch_fed += direct_n
+        w.took += direct_n
+        return .Some(0)
+    }
+    if direct_n == 0 && sel is .None {
+        // Every row missed and no selection mask was stripped: pass the untouched batch straight through.
+        return .None
+    }
+    // Compact only the distinct registers read by grouping and count states for the `miss_n` fallback rows.
+    let done: Vec<u32> = [key_reg]
+    w.regs[key_reg.to_u64()].keep(w.idx, miss_n)
+    for s in p.states {
+        let r: u32 = s.arg
+        if done.contains(r) { continue }
+        w.regs[r.to_u64()].keep(w.idx, miss_n)
+        done.push(r)
+    }
+    w.fed += direct_n
+    w.batch_fed += direct_n
+    w.took += direct_n
+    w.passing = 0
+    .Some(miss_n)
+}
+
+@overflow(wrap)
+priv fn feed_rows_only(xs: [i64], lo: i64, len: u64, n: u64, mut rows: Vec<u8>, mut wraps: Vec<u32>, mut miss: Vec<u32>) -> u64
+    requires n <= xs.len() && n <= miss.len() && len == rows.len()
+{
+    let m: u64 = 0
+    let dst: [u8] = rows.slice_mut(0, len)
+    let out: [u32] = miss.slice_mut(0, n)
+    for i in 0..n {
+        let off: u64 = (xs[i] - lo).to_u64()
+        if off < len {
+            let v: u8 = dst[off] + 1
+            dst[off] = v
+            if v == 0 { wraps.push(off.to_u32()) }
+        } else {
+            out[m] = i.to_u32()
+            m += 1
+        }
+    }
+    m
+}
+
+@overflow(wrap)
+priv fn feed_distinct_only(xs: [i64], lo: i64, len: u64, n: u64, mut rows: Vec<u8>, mut miss: Vec<u32>) -> u64
+    requires n <= xs.len() && n <= miss.len() && len == rows.len()
+{
+    let m: u64 = 0
+    let dst: [u8] = rows.slice_mut(0, len)
+    let out: [u32] = miss.slice_mut(0, n)
+    for i in 0..n {
+        let off: u64 = (xs[i] - lo).to_u64()
+        if off < len {
+            dst[off] = 1
+        } else {
+            out[m] = i.to_u32()
+            m += 1
+        }
+    }
+    m
+}
+
+@overflow(wrap)
+priv fn feed_rows_recording(
+    xs: [i64], lo: i64, len: u64, n: u64,
+    mut rows: Vec<u8>, mut wraps: Vec<u32>,
+    mut in_offs: Vec<u32>, mut in_rows: Vec<u32>, mut miss: Vec<u32>,
+) -> (u64, u64)
+    requires n <= xs.len() && n <= in_offs.len() && n <= in_rows.len() && n <= miss.len() && len == rows.len()
+{
+    let dn: u64 = 0
+    let mn: u64 = 0
+    let dst: [u8] = rows.slice_mut(0, len)
+    let io: [u32] = in_offs.slice_mut(0, n)
+    let ir: [u32] = in_rows.slice_mut(0, n)
+    let mo: [u32] = miss.slice_mut(0, n)
+    for i in 0..n {
+        let off: u64 = (xs[i] - lo).to_u64()
+        if off < len {
+            let v: u8 = dst[off] + 1
+            dst[off] = v
+            if v == 0 { wraps.push(off.to_u32()) }
+            io[dn] = off.to_u32()
+            ir[dn] = i.to_u32()
+            dn += 1
+        } else {
+            mo[mn] = i.to_u32()
+            mn += 1
+        }
+    }
+    (dn, mn)
+}
+
+@overflow(wrap)
+priv fn feed_rows_general(
+    xs: [i64], has_nulls: bool, valid: [u64], sel: Option<[u64]>,
+    lo: i64, len: u64, n: u64, counts: bool, record: bool,
+    mut rows: Vec<u8>, mut wraps: Vec<u32>,
+    mut in_offs: Vec<u32>, mut in_rows: Vec<u32>, mut miss: Vec<u32>,
+) -> (u64, u64)
+    requires n <= xs.len() && n <= miss.len() && len == rows.len()
+{
+    let dn: u64 = 0
+    let mn: u64 = 0
+    let dst: [u8] = rows.slice_mut(0, len)
+    let mo: [u32] = miss.slice_mut(0, n)
+    for i in 0..n {
+        if sel is .Some(mask) { if !bit(mask, i) { continue } }
+        let is_null: bool = has_nulls && !bit(valid, i)
+        let off: u64 = (xs[i] - lo).to_u64()
+        if !is_null && off < len {
+            if counts {
+                let v: u8 = dst[off] + 1
+                dst[off] = v
+                if v == 0 { wraps.push(off.to_u32()) }
+            } else {
+                dst[off] = 1
+            }
+            if record {
+                in_offs[dn] = off.to_u32()
+                in_rows[dn] = i.to_u32()
+            }
+            dn += 1
+        } else {
+            mo[mn] = i.to_u32()
+            mn += 1
+        }
+    }
+    (dn, mn)
+}
+
+@overflow(wrap)
+priv fn feed_vals_all(in_offs: [u32], dn: u64, mut vals: Vec<u8>, mut wraps: Vec<u32>)
+    requires dn <= in_offs.len()
+{
+    let len: u64 = vals.len()
+    let dst: [u8] = vals.slice_mut(0, len)
+    for k in 0..dn {
+        let off: u64 = in_offs[k].to_u64()
+        if off < len {
+            let v: u8 = dst[off] + 1
+            dst[off] = v
+            if v == 0 { wraps.push(off.to_u32()) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn feed_vals_nulls(valid: [u64], in_offs: [u32], in_rows: [u32], dn: u64, mut vals: Vec<u8>, mut wraps: Vec<u32>)
+    requires dn <= in_offs.len() && dn <= in_rows.len()
+{
+    let len: u64 = vals.len()
+    let dst: [u8] = vals.slice_mut(0, len)
+    for k in 0..dn {
+        let row: u64 = in_rows[k].to_u64()
+        if !bit(valid, row) { continue }
+        let off: u64 = in_offs[k].to_u64()
+        if off < len {
+            let v: u8 = dst[off] + 1
+            dst[off] = v
+            if v == 0 { wraps.push(off.to_u32()) }
+        }
+    }
+}
+
+/// Converts a single worker's live direct arrays into a sorted [[Part]] and releases them (used when spilling).
+@overflow(wrap)
+pub fn Worker.flush_direct(mut w: Worker, p: Prog) {
+    if !w.direct.active { return }
+    let lo: i64 = w.direct.lo
+    let shift: u64 = w.direct.shift
+    let many: u64 = w.direct.many
+    let page_len: u64 = 1u64 << shift
+    let low: u64 = low_mask(shift)
+    let (r_starts, r_sorted): (Vec<u64>, Vec<u32>) = bucket_wraps(w.direct.rows_wrap, many, shift)
+    let v_starts: Vec<Vec<u64>> = []
+    let v_sorted: Vec<Vec<u32>> = []
+    for s in 0..p.states.len() {
+        if w.direct.has_val[s] {
+            let (bs, bv) = bucket_wraps(w.direct.vals_wrap[s], many, shift)
+            v_starts.push(move bs)
+            v_sorted.push(move bv)
+        } else {
+            v_starts.push([])
+            v_sorted.push([])
+        }
+    }
+    let keys: Vec<i64> = []
+    let rows: Vec<i64> = []
+    let states: Vec<State> = [State.new(s) for s in p.states]
+    for s in 0..p.states.len() {
+        if w.direct.has_val[s] { states[s].counted = true }
+    }
+    let acc_r: Vec<i64> = Vec.filled<i64>(page_len, 0)
+    let acc_v: Vec<i64> = if w.direct.has_val.any(|x: bool| -> bool { x }) { Vec.filled<i64>(page_len, 0) } else { [] }
+    for k in 0..many {
+        let base: u64 = k << shift
+        let first: i64 = std.i64.wrapping_add(lo, base.to_i64())
+        let has_rw: bool = r_starts.len() > 0 && r_starts[k] < r_starts[k + 1]
+        let rslice: [u8] = w.direct.rows[base..base + page_len]
+        let at: Vec<u32> = []
+        if !has_rw {
+            for g in 0..page_len {
+                let v: u8 = rslice[g]
+                if v != 0 {
+                    at.push(g.to_u32())
+                    keys.push(first + g.to_i64())
+                    if p.counts { rows.push(v.to_i64()) }
+                }
+            }
+        } else {
+            for g in 0..page_len { acc_r[g] = rslice[g].to_i64() }
+            for i in r_starts[k]..r_starts[k + 1] { acc_r[r_sorted[i].to_u64() & low] += 256 }
+            for g in 0..page_len {
+                if acc_r[g] != 0 {
+                    at.push(g.to_u32())
+                    keys.push(first + g.to_i64())
+                    if p.counts { rows.push(acc_r[g]) }
+                }
+            }
+        }
+        if at.len() == 0 { continue }
+        for s in 0..p.states.len() {
+            if !w.direct.has_val[s] { continue }
+            let vslice: [u8] = w.direct.vals[s][base..base + page_len]
+            let has_vw: bool = v_starts[s].len() > 0 && v_starts[s][k] < v_starts[s][k + 1]
+            if !has_vw {
+                for g in at { states[s].count.push(vslice[g.to_u64()].to_i64()) }
+            } else {
+                for g in 0..page_len { acc_v[g] = vslice[g].to_i64() }
+                for i in v_starts[s][k]..v_starts[s][k + 1] { acc_v[v_sorted[s][i].to_u64() & low] += 256 }
+                for g in at { states[s].count.push(acc_v[g.to_u64()]) }
+            }
+        }
+    }
+    if keys.len() > 0 {
+        let part = Part { n: keys.len(), keys: [move keys], marks: [], rows: move rows, states: move states, sorted: .Some(0) }
+        w.parted += part.bytes()
+        w.parts.push(move part)
+    }
+    w.direct.release()
+    w.direct.refused = true
+}
+
+/// Buckets wrap offsets by page (`off >> shift`) in linear time. Returns empty vectors when `wraps` is empty.
+@overflow(wrap)
+priv fn bucket_wraps(wraps: Vec<u32>, many: u64, shift: u64) -> (Vec<u64>, Vec<u32>) {
+    if wraps.len() == 0 { return ([], []) }
+    let starts: Vec<u64> = Vec.filled<u64>(many + 1, 0)
+    for off in wraps {
+        let c: u64 = off.to_u64() >> shift
+        if c < many { starts[c + 1] += 1 }
+    }
+    for c in 0..many { starts[c + 1] += starts[c] }
+    let next: Vec<u64> = starts.clone()
+    let sorted: Vec<u32> = Vec.filled<u32>(starts[many], 0)
+    for off in wraps {
+        let c: u64 = off.to_u64() >> shift
+        if c < many {
+            let at: u64 = next[c]
+            next[c] = at + 1
+            sorted[at] = off
+        }
+    }
+    (move starts, move sorted)
+}
+
+@overflow(wrap)
+priv fn add_u8_to_u16(src: [u8], mut dst: [u16]) requires src.len() == dst.len() {
+    for i in 0..src.len() { dst[i] = dst[i] + src[i].to_u16() }
+}
+
+@overflow(wrap)
+priv fn add_u16_to_i64(src: [u16], mut dst: [i64]) requires src.len() == dst.len() {
+    for i in 0..src.len() { dst[i] = dst[i] + src[i].to_i64() }
+}
+
+@overflow(wrap)
+priv fn or_u8_slice(src: [u8], mut dst: [u8]) requires src.len() == dst.len() {
+    let i: u64 = 0
+    while i + 16 <= src.len() {
+        let v = std.simd.u8x16.load(src, i) | std.simd.u8x16.load(dst, i)
+        std.simd.u8x16.store(v, mut dst, i)
+        i += 16
+    }
+    while i < src.len() {
+        dst[i] |= src[i]
+        i += 1
+    }
+}
+
+/// Adds pre-switch [[Page]] entries (from `x.all` and/or `x.log`) into `acc_rows` and optionally `acc_vals`.
+@overflow(wrap)
+priv fn add_page_into(x: Page, words: Vec<(u64, Adding)>, l_counted: u64, any_val: Vec<bool>, val_idx: Vec<i64>, page_len: u64, mut acc_rows: [i64], mut acc_vals: Vec<Vec<i64>>) {
+    let wide: u64 = 1 + words.len()
+    if x.all.len() >= page_len * wide {
+        for g in 0..page_len {
+            let r: i64 = x.all[g * wide]
+            if r == 0 { continue }
+            acc_rows[g] += r
+            for s in 0..any_val.len() {
+                if !any_val[s] { continue }
+                let j: i64 = val_idx[s]
+                acc_vals[s][g] += if j >= 0 { x.all[g * wide + j.to_u64() + 1] } else { r }
+            }
+        }
+    }
+    if x.log.len() > 0 {
+        let n: u64 = x.log.len() / wide
+        let mask: u64 = low_mask(ROW_BITS)
+        for i in 0..n {
+            let head: u64 = x.log[i * wide].to_u64()
+            let g: u64 = head >> ROW_BITS
+            let r: i64 = (head & mask).to_i64()
+            if g >= page_len { continue }
+            acc_rows[g] += r
+            for s in 0..any_val.len() {
+                if !any_val[s] { continue }
+                let j: i64 = val_idx[s]
+                acc_vals[s][g] += if j >= 0 { x.log[i * wide + j.to_u64() + 1] } else { r }
+            }
+        }
+    }
+}
+
+/// Vectorized lock-free parallel merge of all workers' direct arrays and any pre-switch [[Ledger]] pages.
+@overflow(wrap)
+pub fn Ledger.settle_direct(l: Ledger, mut cx: Context, b: u64, mut ws: Vec<Worker>) needs { std.tasks.Tasks } {
+    if ws.len() == 0 { return }
+    let from: u64 = if cx.measure { std.perf.now_ns() } else { 0 }
+    let c: view Context = cx
+    let p: view Prog = c.progs[b]
+    let lo: i64 = l.lo.load(.Relaxed)
+    let shift: u64 = l.shift.load(.Relaxed)
+    let many: u64 = l.many.load(.Relaxed)
+    let page_len: u64 = 1u64 << shift
+    let low: u64 = low_mask(shift)
+    let l_counted: u64 = l.counted.load(.Relaxed)
+    let words: Vec<(u64, Adding)> = words_for(p, l_counted)
+    // Finish any leftover active groups into `l.pages` (or `w.parts` for out-of-range/nulls) and bucket wraps per worker.
+    if ws.len() == 1 {
+        if ws[0].ready {
+            ws[0].finish_part(c)
+            ws[0].hand_in_groups(c, l)
+            ws[0].emptied = []
+            ws[0].sorting = Sorting { place: [], out: [] }
+            if ws[0].direct.active {
+                let (rs, rv) = bucket_wraps(ws[0].direct.rows_wrap, many, shift)
+                ws[0].direct.rows_wrap_starts = move rs
+                ws[0].direct.rows_wrap_sorted = move rv
+                ws[0].direct.vals_wrap_starts = []
+                ws[0].direct.vals_wrap_sorted = []
+                for s in 0..p.states.len() {
+                    let (vs, vv) = bucket_wraps(ws[0].direct.vals_wrap[s], many, shift)
+                    ws[0].direct.vals_wrap_starts.push(move vs)
+                    ws[0].direct.vals_wrap_sorted.push(move vv)
+                }
+            }
+        }
+    } else {
+        std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_k: u64, mut some: [Worker]| {
+            if !some[0].ready { return }
+            some[0].finish_part(c)
+            some[0].hand_in_groups(c, l)
+            some[0].emptied = []
+            some[0].sorting = Sorting { place: [], out: [] }
+            if some[0].direct.active {
+                let (rs, rv) = bucket_wraps(some[0].direct.rows_wrap, many, shift)
+                some[0].direct.rows_wrap_starts = move rs
+                some[0].direct.rows_wrap_sorted = move rv
+                some[0].direct.vals_wrap_starts = []
+                some[0].direct.vals_wrap_sorted = []
+                for s in 0..p.states.len() {
+                    let (vs, vv) = bucket_wraps(some[0].direct.vals_wrap[s], many, shift)
+                    some[0].direct.vals_wrap_starts.push(move vs)
+                    some[0].direct.vals_wrap_sorted.push(move vv)
+                }
+            }
+        })
+    }
+    let active_ws: Vec<u64> = [i for i in 0..ws.len() if ws[i].direct.active]
+    let any_val: Vec<bool> = Vec.filled<bool>(p.states.len(), false)
+    let any_val_any: bool = false
+    for s in 0..p.states.len() {
+        let split: bool = ((l_counted >> s) & 1 != 0) || active_ws.any(|wi: u64| -> bool { ws[wi].direct.has_val[s] })
+        any_val[s] = split
+        if split { any_val_any = true }
+    }
+    // Map each state `s` to its word index in `l.words(p)`, or -1 if `l` didn't count it separately.
+    let val_idx: Vec<i64> = Vec.filled<i64>(p.states.len(), -1)
+    for j in 0..words.len() { val_idx[words[j].0] = j.to_i64() }
+    // For 1 worker emit a single sorted Part so `finish_groups` skips hash-merging; for N workers emit up to `workers * 2` chunks.
+    let chunks: u64 = if cx.workers <= 1 { 1 } else { std.num.min(many, cx.workers * 2) }
+    let jobs: Vec<(u64, u64)> = []
+    for ch in 0..chunks {
+        let kf: u64 = many * ch / chunks
+        let kt: u64 = many * (ch + 1) / chunks
+        if kf < kt { jobs.push((kf, kt)) }
+    }
+    let ws_view: view Vec<Worker> = ws
+    let made: Vec<Part> = if jobs.len() <= 1 {
+        [merge_direct_chunk(l, p, ws_view, active_ws, words, l_counted, any_val, any_val_any, val_idx, lo, shift, page_len, low, kf, kt) for (kf, kt) in jobs]
+    } else {
+        std.tasks.par_map_dynamic<(u64, u64), Part>(jobs, 1, |range: (u64, u64)| -> Part {
+            merge_direct_chunk(l, p, ws_view, active_ws, words, l_counted, any_val, any_val_any, val_idx, lo, shift, page_len, low, range.0, range.1)
+        })
+    }
+    // Free worker direct arrays before `finish_groups` allocates output columns.
+    for w in mut ws { w.direct.release() }
+    let k: u64 = 0
+    for given in move made {
+        let x: Part = move given
+        if x.n == 0 { continue }
+        ws[k % ws.len()].parts.push(move x)
+        k += 1
+    }
+    cx.took("direct counts", from)
+}
+
+@overflow(wrap)
+priv fn merge_direct_chunk(
+    l: Ledger, p: Prog, ws: Vec<Worker>, active_ws: Vec<u64>,
+    words: Vec<(u64, Adding)>, l_counted: u64, any_val: Vec<bool>, any_val_any: bool, val_idx: Vec<i64>,
+    lo: i64, shift: u64, page_len: u64, low: u64, k_from: u64, k_to: u64,
+) -> Part {
+    let nw: u64 = active_ws.len()
+    let est_out: u64 = std.num.min(((k_to - k_from) << shift) / 4, 262_144)
+    let keys: Vec<i64> = Vec.with_capacity<i64>(est_out)
+    let rows: Vec<i64> = if p.counts { Vec.with_capacity<i64>(est_out) } else { [] }
+    let states: Vec<State> = [State.new(s) for s in p.states]
+    for s in 0..p.states.len() { if any_val[s] { states[s].counted = true } }
+    let acc16: Vec<u16> = if nw >= 2 && (p.counts || any_val_any) { Vec.filled<u16>(page_len, 0) } else { [] }
+    let acc8: Vec<u8> = if !p.counts && !any_val_any && nw >= 2 { Vec.filled<u8>(page_len, 0) } else { [] }
+    let acc_rows: Vec<i64> = []
+    let acc_vals: Vec<Vec<i64>> = []
+    for k in k_from..k_to {
+        let base: u64 = k << shift
+        let first: i64 = std.i64.wrapping_add(lo, base.to_i64())
+        let x: Page = l.pages[k].with(|mut pg: Page| -> Page { std.mem.replace<Page>(mut pg, Page { all: [], log: [] }) })
+        let has_page: bool = x.all.len() > 0 || x.log.len() > 0
+        let has_wraps: bool = for wi in active_ws {
+            let st: view Vec<u64> = ws[wi].direct.rows_wrap_starts
+            if st.len() > 0 && st[k] < st[k + 1] { break true }
+        } else { false }
+        // Fast path: no pre-switch ledger entries, no wraps, no split value-count states, and <= 255 workers.
+        if !has_page && !has_wraps && !any_val_any && nw <= 255 {
+            if nw == 0 { continue }
+            if !p.counts {
+                if nw == 1 {
+                    emit_u8_distinct(ws[active_ws[0]].direct.rows[base..base + page_len], first, mut keys)
+                } else {
+                    std.slice.fill<u8>(mut acc8.slice_mut(0, page_len), 0)
+                    for wi in active_ws { or_u8_slice(ws[wi].direct.rows[base..base + page_len], mut acc8.slice_mut(0, page_len)) }
+                    emit_u8_distinct(acc8, first, mut keys)
+                }
+                continue
+            }
+            if nw == 1 {
+                emit_u8_counts(ws[active_ws[0]].direct.rows[base..base + page_len], first, mut keys, mut rows)
+            } else {
+                std.slice.fill<u16>(mut acc16.slice_mut(0, page_len), 0)
+                for wi in active_ws { add_u8_to_u16(ws[wi].direct.rows[base..base + page_len], mut acc16.slice_mut(0, page_len)) }
+                emit_u16_counts(acc16, first, mut keys, mut rows)
+            }
+            continue
+        }
+        // General path: wraps, pre-switch ledger entries, >255 workers, or nullable value-count states.
+        if acc_rows.len() == 0 {
+            acc_rows = Vec.filled<i64>(page_len, 0)
+            if acc16.len() == 0 && nw > 0 { acc16 = Vec.filled<u16>(page_len, 0) }
+            if any_val_any {
+                for s in 0..p.states.len() { acc_vals.push(if any_val[s] { Vec.filled<i64>(page_len, 0) } else { [] }) }
+            }
+        } else {
+            std.slice.fill<i64>(mut acc_rows.slice_mut(0, page_len), 0)
+            for s in 0..acc_vals.len() { if acc_vals[s].len() > 0 { std.slice.fill<i64>(mut acc_vals[s].slice_mut(0, page_len), 0) } }
+        }
+        // Sum worker `rows` bytes in batches of up to 255 through `acc16` for SIMD widening.
+        let wi_at: u64 = 0
+        while wi_at < nw {
+            let end: u64 = std.num.min(nw, wi_at + 255)
+            std.slice.fill<u16>(mut acc16.slice_mut(0, page_len), 0)
+            for j in wi_at..end { add_u8_to_u16(ws[active_ws[j]].direct.rows[base..base + page_len], mut acc16.slice_mut(0, page_len)) }
+            add_u16_to_i64(acc16, mut acc_rows.slice_mut(0, page_len))
+            wi_at = end
+        }
+        for wi in active_ws {
+            let st: view Vec<u64> = ws[wi].direct.rows_wrap_starts
+            if st.len() == 0 { continue }
+            let sw: view Vec<u32> = ws[wi].direct.rows_wrap_sorted
+            for idx in st[k]..st[k + 1] { acc_rows[sw[idx].to_u64() & low] += 256 }
+        }
+        if any_val_any {
+            for s in 0..p.states.len() {
+                if !any_val[s] { continue }
+                let vi_at: u64 = 0
+                while vi_at < nw {
+                    let end: u64 = std.num.min(nw, vi_at + 255)
+                    std.slice.fill<u16>(mut acc16.slice_mut(0, page_len), 0)
+                    for j in vi_at..end {
+                        let w: view Worker = ws[active_ws[j]]
+                        let slice: [u8] = if w.direct.has_val[s] { w.direct.vals[s][base..base + page_len] } else { w.direct.rows[base..base + page_len] }
+                        add_u8_to_u16(slice, mut acc16.slice_mut(0, page_len))
+                    }
+                    add_u16_to_i64(acc16, mut acc_vals[s].slice_mut(0, page_len))
+                    vi_at = end
+                }
+                for wi in active_ws {
+                    let w: view Worker = ws[wi]
+                    let st: view Vec<u64> = if w.direct.has_val[s] { w.direct.vals_wrap_starts[s] } else { w.direct.rows_wrap_starts }
+                    if st.len() == 0 { continue }
+                    let sw: view Vec<u32> = if w.direct.has_val[s] { w.direct.vals_wrap_sorted[s] } else { w.direct.rows_wrap_sorted }
+                    for idx in st[k]..st[k + 1] { acc_vals[s][sw[idx].to_u64() & low] += 256 }
+                }
+            }
+        }
+        if has_page { add_page_into(x, words, l_counted, any_val, val_idx, page_len, mut acc_rows.slice_mut(0, page_len), mut acc_vals) }
+        for g in 0..page_len {
+            let r: i64 = acc_rows[g]
+            if r == 0 { continue }
+            keys.push(first + g.to_i64())
+            if p.counts { rows.push(r) }
+            if any_val_any {
+                for s in 0..p.states.len() { if any_val[s] { states[s].count.push(acc_vals[s][g]) } }
+            }
+        }
+    }
+    Part { n: keys.len(), keys: [move keys], marks: [], rows: move rows, states: move states, sorted: .Some(0) }
+}
+
+@overflow(wrap)
+priv fn emit_u8_distinct(src: [u8], first: i64, mut keys: Vec<i64>) {
+    let zero = std.simd.u8x16.splat(0u8)
+    let i: u64 = 0
+    while i + 16 <= src.len() {
+        let mask: u32 = (std.simd.u8x16.load(src, i) != zero).bitmask()
+        if mask != 0 {
+            let m: u32 = mask
+            while m != 0 {
+                let bit_i: u64 = std.u32.trailing_zeros(m).to_u64()
+                keys.push(first + (i + bit_i).to_i64())
+                m &= m - 1
+            }
+        }
+        i += 16
+    }
+    while i < src.len() {
+        if src[i] != 0 { keys.push(first + i.to_i64()) }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn emit_u8_counts(src: [u8], first: i64, mut keys: Vec<i64>, mut rows: Vec<i64>) {
+    let zero = std.simd.u8x16.splat(0u8)
+    let i: u64 = 0
+    while i + 16 <= src.len() {
+        let mask: u32 = (std.simd.u8x16.load(src, i) != zero).bitmask()
+        if mask != 0 {
+            let m: u32 = mask
+            while m != 0 {
+                let bit_i: u64 = std.u32.trailing_zeros(m).to_u64()
+                let g: u64 = i + bit_i
+                keys.push(first + g.to_i64())
+                rows.push(src[g].to_i64())
+                m &= m - 1
+            }
+        }
+        i += 16
+    }
+    while i < src.len() {
+        let v: u8 = src[i]
+        if v != 0 {
+            keys.push(first + i.to_i64())
+            rows.push(v.to_i64())
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn emit_u16_counts(src: [u16], first: i64, mut keys: Vec<i64>, mut rows: Vec<i64>) {
+    for g in 0..src.len() {
+        let v: u16 = src[g]
+        if v != 0 {
+            keys.push(first + g.to_i64())
+            rows.push(v.to_i64())
+        }
+    }
+}
