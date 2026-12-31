@@ -1,0 +1,119 @@
+/// Regression tests for Avro split-part retries across boundary-straddling sync markers.
+namespace scan
+
+@overflow(wrap)
+priv fn avro_put_long(mut out: Vec<u8>, v: i64) {
+    let x: u64 = ((v << 1) ^ (v >> 63)).to_u64()
+    while x > 127 {
+        out.push((x & 127).to_u8() | 128)
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+priv fn avro_put_str(mut out: Vec<u8>, s: str) {
+    avro_put_long(mut out, s.len().to_i64())
+    out.push_bytes(s)
+}
+
+priv fn avro_head(schema: str) -> Vec<u8> {
+    let f: Vec<u8> = []
+    f.push_bytes("Obj\u{1}")
+    avro_put_long(mut f, 1)
+    avro_put_str(mut f, "avro.schema")
+    avro_put_str(mut f, schema)
+    f.push(0)
+    for i in 0..16 { f.push((200 + i).to_u8()) }
+    f
+}
+
+priv fn avro_put_block(mut f: Vec<u8>, vals: [i64]) {
+    let body: Vec<u8> = []
+    for v in vals { avro_put_long(mut body, v) }
+    avro_put_long(mut f, vals.len().to_i64())
+    avro_put_long(mut f, body.len().to_i64())
+    f.push_bytes(body)
+    for i in 0..16 { f.push((200 + i).to_u8()) }
+}
+
+priv struct CollectInts {
+    priv vals: Vec<i64> = [],
+}
+
+impl Sink<()> for CollectInts {
+    fn batch(mut s: Self, _shared: (), b: Batch, _names: [parquet.StrTable]) {
+        for i in 0..b.n {
+            if b.sel[i >> 6] & (1u64 << (i & 63)) == 0 { continue }
+            s.vals.push(b.ints[0][i])
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {
+        for v in other.vals { s.vals.push(v) }
+    }
+    fn fork(_s: Self) -> Self { CollectInts {} }
+}
+
+priv fn run_part_step(mut w: Worker<CollectInts>, plan: Plan, pool: objstore.Pool, mut p: AvroPart, file: [u8]) -> bool needs { std.sys.Fs } fails { ScanError } {
+    let r: objstore.Range = avro_range(p, file.len())
+    let at: objstore.ReadPlan = objstore.plan_reads([r], 0, MAX_REQUEST)
+    let slice: Vec<u8> = file[r.off..r.off + r.len].to_vec()
+    run_avro(mut w, (), plan, 0, mut p, slice, at)?
+}
+
+test "run_avro retries a boundary-straddling sync marker without underflow" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+
+        // Build a 3-block Avro file where Block 1 is > 100 bytes so a small slack triggers .Short.
+        let file: Vec<u8> = avro_head("{\"type\":\"record\",\"name\":\"t\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"field-id\":1}]}")
+        avro_put_block(mut file, [10i64, 20])
+        let b1_start: u64 = file.len()
+        let m1_start: u64 = b1_start - 16
+        let b1_vals: Vec<i64> = [100 + i.to_i64() * 1000 for i in 0..50u64]
+        avro_put_block(mut file, b1_vals)
+        avro_put_block(mut file, [900i64, 901])
+
+        let h: avro.Header = avro.Header.read(file)?
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "id", kind: .Int }], ranges: [] }
+        let df = DataFile { url: "s3://b/a.avro", size: file.len(), format: .Avro }
+        let plan = Plan {
+            files: [df], spec: spec, sets: KeySets {}, opt: ScanOptions {}, stats: ScanStats {},
+            whole: [], src: [Source { local: false, at: "s3://b/a.avro" }], ahead: [], lent: false, merged: [],
+        }
+
+        // Cut in the middle of the sync marker before Block 1: m1_start < cut_at < b1_start.
+        let cut_at: u64 = m1_start + 8
+        let p1 = AvroPart { head: .Some(h.clone()), from: h.len, to: cut_at, cut: false, slack: 20, row: 0 }
+        let w1 = new_worker<CollectInts>(plan.spec, CollectInts {})
+
+        // First attempt reads Block 0, then hits .Short on Block 1 leaving p1.from == b1_start > p1.to == cut_at.
+        let done1: bool = run_part_step(mut w1, plan, pool, mut p1, file)?
+        assert !done1 && p1.from == b1_start && p1.from > p1.to && !p1.cut
+        assert w1.sink.vals == [10, 20]
+
+        // Retries with p1.from > p1.to must not underflow and must deliver Block 1 only.
+        let retries: u64 = 0
+        while true {
+            assert p1.from == b1_start && p1.from > p1.to
+            retries += 1
+            if run_part_step(mut w1, plan, pool, mut p1, file)? { break }
+        }
+        assert retries >= 1
+        let want1: Vec<i64> = [10, 20]
+        for v in b1_vals { want1.push(v) }
+        assert w1.sink.vals == want1
+
+        // Part 2 starting at cut_at with cut=true skips the split marker and reads Block 2 only.
+        let p2 = AvroPart { head: .Some(h.clone()), from: cut_at, to: file.len(), cut: true, slack: 20, row: 0 }
+        let w2 = new_worker<CollectInts>(plan.spec, CollectInts {})
+        while !run_part_step(mut w2, plan, pool, mut p2, file)? {}
+        assert w2.sink.vals == [900, 901]
+
+        // Edge case: p.from == p.to + 16 yields end == 0 and completes cleanly without underflow.
+        let p3 = AvroPart { head: .Some(h), from: b1_start, to: m1_start, cut: false, slack: 64, row: 0 }
+        let w3 = new_worker<CollectInts>(plan.spec, CollectInts {})
+        assert run_part_step(mut w3, plan, pool, mut p3, file)?
+        assert w3.sink.vals.len() == 0
+    }
+}
