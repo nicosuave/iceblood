@@ -16,13 +16,18 @@ def int_list_base():
         "(select list((i + g)::int order by g) from range(1, 4) t(g))",
     ])
 
-def int_list_step(mode):
-    return R.choice([
+def int_list_step(cyclic=False):
+    opts = [
         "(select list(((s.i + g) % 9)::int order by g) from range(1, 4) t(g))",
-        "coalesce(s.il, []::int[])[1:3] || [((s.i + s.k) % 11)::int]",
-        "case when s.i % 3 = 0 then null::int[] else (select list(v::int order by v) from (select unnest(coalesce(s.il, [0::int])) v union all select (s.i % 7)::int) q) end",
         "case when s.i % 4 = 1 then []::int[] else [(s.k % 5)::int, (s.i % 5)::int] end",
-    ])
+        "case when s.i % 3 = 0 then null::int[] else [(s.i % 7)::int, ((s.i + s.k) % 7)::int] end",
+    ]
+    if not cyclic:
+        opts.extend([
+            "coalesce(s.il, []::int[])[1:3] || [((s.i + s.k) % 11)::int]",
+            "case when s.i % 3 = 0 then null::int[] else (select list(v::int order by v) from (select unnest(coalesce(s.il, [0::int])) v union all select (s.i % 7)::int) q) end",
+        ])
+    return R.choice(opts)
 
 def nested_list_base():
     return R.choice([
@@ -31,12 +36,14 @@ def nested_list_base():
         "case when i = 0 then null::int[][] else [[i::int]]::int[][] end",
     ])
 
-def nested_list_step():
-    return R.choice([
-        "(coalesce(s.ll, []::int[][])[1:2]) || [[(s.i % 7)::int, (s.k % 5)::int]]::int[][]",
-        "case when s.i % 3 = 0 then []::int[][] else [[(s.i % 4)::int], coalesce(s.il, [1::int])[1:2]]::int[][] end",
+def nested_list_step(cyclic=False):
+    opts = [
+        "case when s.i % 3 = 0 then []::int[][] else [[(s.i % 4)::int], [(s.k % 4)::int, ((s.i + 1) % 4)::int]]::int[][] end",
         "case when s.i % 4 = 2 then null::int[][] else (select list([(s.i + g)::int, g::int] order by g) from range(2) t(g)) end",
-    ])
+    ]
+    if not cyclic:
+        opts.append("(coalesce(s.ll, []::int[][])[1:2]) || [[(s.i % 7)::int, (s.k % 5)::int]]::int[][]")
+    return R.choice(opts)
 
 def str_list_base():
     return R.choice([
@@ -46,12 +53,14 @@ def str_list_base():
         "case when i % 2 = 1 then null::varchar[] else ['init']::varchar[] end",
     ])
 
-def str_list_step():
-    return R.choice([
+def str_list_step(cyclic=False):
+    opts = [
         "(select list('t' || ((s.i + g) % 8)::varchar order by g) from range(3) t(g))",
-        "coalesce(s.sl, []::varchar[])[1:2] || ['x' || ((s.i + s.k) % 9)::varchar]",
         "case when s.i % 3 = 1 then null::varchar[] else (select list(w order by w) from (select 'k' || s.k::varchar w union all select 'i' || (s.i % 6)::varchar) q) end",
-    ])
+    ]
+    if not cyclic:
+        opts.append("coalesce(s.sl, []::varchar[])[1:2] || ['x' || ((s.i + s.k) % 9)::varchar]")
+    return R.choice(opts)
 
 def struct_base():
     return R.choice([
@@ -60,12 +69,14 @@ def struct_base():
         "{'tag': 's' || i::varchar, 'nums': (select list((i + g)::int order by g) from range(2) t(g))}",
     ])
 
-def struct_step():
-    return R.choice([
+def struct_step(cyclic=False):
+    opts = [
         "{'tag': 'r' || ((s.i + s.k) % 7)::varchar, 'nums': (select list(((s.i + g) % 6)::int order by g) from range(1, 4) t(g))}",
-        "{'tag': coalesce(s.st.tag, 'n') || ((s.i % 3)::varchar), 'nums': coalesce(s.st.nums, []::int[])[1:2] || [(s.i % 5)::int]}",
         "case when s.i % 4 = 0 then {'tag': null::varchar, 'nums': null::int[]} else {'tag': 'z' || (s.k % 4)::varchar, 'nums': [(s.i % 4)::int]} end",
-    ])
+    ]
+    if not cyclic:
+        opts.append("{'tag': coalesce(s.st.tag, 'n') || ((s.i % 3)::varchar), 'nums': coalesce(s.st.nums, []::int[])[1:2] || [(s.i % 5)::int]}")
+    return R.choice(opts)
 
 def map_base():
     return R.choice([
@@ -83,10 +94,11 @@ def map_step():
 
 def gen(idx):
     mode = ["union_all", "union", "using_key_union", "using_key_all"][idx % 4]
+    cyclic = (mode == "union" and (idx // 4) % 2 == 0)
     rows = R.choice([1, 2, 3])
     turns = R.randint(4, 14) if mode == "union_all" else R.randint(5, 16)
     il0, ll0, sl0, st0, mp0 = int_list_base(), nested_list_base(), str_list_base(), struct_base(), map_base()
-    il1, ll1, sl1, st1, mp1 = int_list_step(mode), nested_list_step(), str_list_step(), struct_step(), map_step()
+    il1, ll1, sl1, st1, mp1 = int_list_step(cyclic), nested_list_step(cyclic), str_list_step(cyclic), struct_step(cyclic), map_step()
     with_outer = R.random() < 0.35
     outer_cte = "ref_tbl as materialized (select [10::int, 20::int] r_il, ['ref'::varchar] r_sl), " if with_outer else ""
     outer_tail = ", (select len(r_il) + len(r_sl) from ref_tbl) ref_n" if with_outer else ""
@@ -101,13 +113,21 @@ def gen(idx):
              f"select s.k, s.i + 1, {il1}, {ll1}, {sl1}, {st1}, {mp1} from s where {stop}) "
              f"select k, i, il::varchar, ll::varchar, sl::varchar, st::varchar, mp::varchar{outer_tail} from s order by all")
     elif mode == "union":
-        mod_i = R.randint(3, 6)
-        q = (f"with recursive {outer_cte}"
-             f"s(k, i, il, ll, sl, st, mp) as ("
-             f"select i::bigint, 0::bigint, {il0}, {ll0}, {sl0}, {st0}, {mp0} from range({rows}) t(i) "
-             f"union "
-             f"select s.k, (s.i + 1) % {mod_i}, {il1}, {ll1}, {sl1}, {st1}, {mp1} from s where s.i < {turns}) "
-             f"select k, i, il::varchar, ll::varchar, sl::varchar, st::varchar, mp::varchar{outer_tail} from s order by all")
+        if cyclic:
+            mod_i = R.randint(3, 6)
+            q = (f"with recursive {outer_cte}"
+                 f"s(k, i, il, ll, sl, st, mp) as ("
+                 f"select i::bigint, 0::bigint, {il0}, {ll0}, {sl0}, {st0}, {mp0} from range({rows}) t(i) "
+                 f"union "
+                 f"select s.k, (s.i + 1) % {mod_i}, {il1}, {ll1}, {sl1}, {st1}, {mp1} from s) "
+                 f"select k, i, il::varchar, ll::varchar, sl::varchar, st::varchar, mp::varchar{outer_tail} from s order by all")
+        else:
+            q = (f"with recursive {outer_cte}"
+                 f"s(k, i, il, ll, sl, st, mp) as ("
+                 f"select i::bigint, 0::bigint, {il0}, {ll0}, {sl0}, {st0}, {mp0} from range({rows}) t(i) "
+                 f"union "
+                 f"select s.k, s.i + 1, {il1}, {ll1}, {sl1}, {st1}, {mp1} from s cross join range(2) dup(d) where s.i < {turns}) "
+                 f"select k, i, il::varchar, ll::varchar, sl::varchar, st::varchar, mp::varchar{outer_tail} from s order by all")
     elif mode == "using_key_union":
         q = (f"with recursive {outer_cte}"
              f"s(k, i, il, ll, sl, st, mp) using key (k) as ("
