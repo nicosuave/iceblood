@@ -126,7 +126,7 @@ SELECT json_structure('{"a": 1, "b": ["x"]}');  -- {"a":"UBIGINT","b":["VARCHAR"
 
 `json_each(json JSON [, path VARCHAR]) → TABLE`
 
-One row for each entry of an object or element of an array, for use in `FROM`. The columns are `key`, `value`, `type`, `atom` (the value if it is a scalar), `id`, `parent`, `fullkey` and `path`.
+One row for each entry of an object or element of an array, for use in `FROM`. The columns are `key`, `value`, `type`, `atom` (the value if it is a scalar), `id`, `parent`, `fullkey` and `path`, plus a hidden 0-based `BIGINT` column `rowid` omitted by `*`.
 
 ```sql
 SELECT key, value, type, fullkey FROM json_each('{"a": 1, "b": [2, 3]}');

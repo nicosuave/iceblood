@@ -365,3 +365,161 @@ test "lent dictionary and lent plain page coexist in StrTable through intern_hel
     assert names.splits.len() == 1 && names.places.len() == 3 && names.stable() == 3
     assert names.at(0) == std.bytes.of_str("phrase-a")
 }
+
+/// Encodes `texts` as a Parquet `DELTA_BYTE_ARRAY` payload.
+priv fn make_delta_byte_array(texts: Vec<Vec<u8>>) -> Vec<u8> {
+    let shared: Vec<i64> = []
+    let lens: Vec<i64> = []
+    let body: Vec<u8> = []
+    let last: Vec<u8> = []
+    for x in texts {
+        let k: u64 = 0
+        while k < x.len() && k < last.len() && x[k] == last[k] { k += 1 }
+        shared.push(k.to_i64())
+        lens.push((x.len() - k).to_i64())
+        body.push_bytes(x[k..x.len()])
+        last = x.clone()
+    }
+    let out: Vec<u8> = []
+    encode_delta(shared, true, mut out)
+    encode_delta(lens, true, mut out)
+    out.push_bytes(body)
+    out
+}
+
+priv struct CompactHead {
+    priv out: Vec<u8> = [],
+    priv stack: Vec<i64> = [],
+    priv prev: i64 = 0,
+}
+
+priv fn CompactHead.field(mut w: CompactHead, id: i64, kind: u8) {
+    let d: i64 = id - w.prev
+    if d > 0 && d < 16 { w.out.push(((d << 4).to_u8()) | kind) } else { w.out.push(kind); put_uvarint(mut w.out, ((id << 1) ^ (id >> 63)).to_u64()) }
+    w.prev = id
+}
+
+priv fn CompactHead.i32(mut w: CompactHead, id: i64, v: i64) {
+    w.field(id, CT_I32)
+    put_uvarint(mut w.out, ((v << 1) ^ (v >> 63)).to_u64())
+}
+
+priv fn CompactHead.flag(mut w: CompactHead, id: i64, v: bool) { w.field(id, if v { CT_BOOL_TRUE } else { CT_BOOL_FALSE }) }
+
+priv fn CompactHead.open(mut w: CompactHead, id: i64) {
+    w.field(id, CT_STRUCT)
+    w.stack.push(w.prev)
+    w.prev = 0
+}
+
+priv fn CompactHead.close(mut w: CompactHead) {
+    w.out.push(CT_STOP)
+    w.prev = w.stack.try_pop() ?? 0
+}
+
+/// Appends a Zstd-compressed V2 data page (required column, no levels) to `out`.
+priv fn push_v2_zstd_page(mut out: Vec<u8>, num_values: i64, encoding: i64, payload: [u8]) {
+    let comp: Vec<u8> = std.compress.zstd.compress(payload)
+    let w = CompactHead {}
+    w.i32(1, 3) // DATA_PAGE_V2
+    w.i32(2, payload.len().to_i64())
+    w.i32(3, comp.len().to_i64())
+    w.open(8)
+    w.i32(1, num_values)
+    w.i32(2, 0)
+    w.i32(3, num_values)
+    w.i32(4, encoding)
+    w.i32(5, 0)
+    w.i32(6, 0)
+    w.flag(7, true)
+    w.close()
+    w.out.push(CT_STOP)
+    out.push_bytes(w.out)
+    out.push_bytes(comp)
+}
+
+test "cursor_materialize preserves dict_buf across DELTA_BYTE_ARRAY pages when dictionary is in_buf or checked out" {
+    // Build a > LONG_DICT and >= LEAST_HELD dictionary so check_out_dict checks it out into c.sc.dict_buf.
+    let n_dict: u64 = LONG_DICT + 16
+    let dict_vals: Vec<Vec<u8>> = [std.bytes.of_str("entry-$i-0123456789abcdef") for i in 0..n_dict]
+    let (dict_plain, _) = plain_page(dict_vals)
+    assert dict_plain.len() >= LEAST_HELD
+    let dict_comp: Vec<u8> = std.compress.zstd.compress(dict_plain)
+
+    let dw = CompactHead {}
+    dw.i32(1, 2) // DICTIONARY_PAGE
+    dw.i32(2, dict_plain.len().to_i64())
+    dw.i32(3, dict_comp.len().to_i64())
+    dw.open(7)
+    dw.i32(1, dict_vals.len().to_i64())
+    dw.i32(2, 0) // PLAIN
+    dw.close()
+    dw.out.push(CT_STOP)
+    let dict_head: Vec<u8> = dw.out
+
+    let chunk: Vec<u8> = []
+    let dict_home: u64 = 100
+    chunk.push_bytes(dict_head)
+    chunk.push_bytes(dict_comp)
+
+    // Page 0: V2 RLE_DICTIONARY referencing [0, 1, 2, 3].
+    let p0_codes: Vec<u8> = []
+    push_codes([0, 1, 2, 3], dict_vals.len(), mut p0_codes)
+    push_v2_zstd_page(mut chunk, 4, 8, p0_codes)
+
+    // Page 1: V2 DELTA_BYTE_ARRAY with 3 non-dictionary strings.
+    let delta_vals: Vec<Vec<u8>> = [std.bytes.of_str("delta-alpha"), std.bytes.of_str("delta-beta"), std.bytes.of_str("delta-gamma")]
+    let p1_body: Vec<u8> = make_delta_byte_array(delta_vals)
+    push_v2_zstd_page(mut chunk, 3, 7, p1_body)
+
+    // Page 2: V2 RLE_DICTIONARY referencing [4, 5, n_dict - 2, n_dict - 1] (never decoded on Page 0).
+    let p2_codes: Vec<u8> = []
+    push_codes([4, 5, (n_dict - 2).to_u32(), (n_dict - 1).to_u32()], dict_vals.len(), mut p2_codes)
+    push_v2_zstd_page(mut chunk, 4, 8, p2_codes)
+
+    let spec = ChunkSpec { codec: .Zstd, phys_type: .ByteArray, optional: false, rows: 11, file: 9, home: dict_home }
+    let kept: Vec<pages.Cache> = [pages.Cache.new(16_777_216)]
+    defer { kept.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    // Test both: (0) dict_in_buf && dict_out (partial sel keeps dict in_buf), and (1) !dict_in_buf && dict_out (materialized dict).
+    for mode in 0..2u64 {
+        kept[0].keep(9, dict_home, dict_plain, dict_head)
+        let src = Source { bytes: chunk, kept: kept }
+        let c: ColumnCursor = cursor_open(chunk, spec, 0, chunk.len())?
+        c.holds = true
+        let names: StrTable = StrTable.new()
+        let out: Vec<u32> = Vec.filled<u32>(4, 0)
+
+        // Read Page 0 (RLE_DICTIONARY).
+        if mode == 0 {
+            let sel0: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+            sel0[0] = 1
+            cursor_read_some_ids(mut c, src, 4, mut names, mut out.slice_mut(0, 4), sel0, [])?
+            assert names.at(out[0].to_u64()) == dict_vals[0]
+            assert c.dict_in_buf && c.dict_out == .Some(dict_home)
+        } else {
+            c.by_need = 0
+            cursor_read_ids(mut c, src, 4, mut names, mut out.slice_mut(0, 4))?
+            for i in 0..4u64 { assert names.at(out[i].to_u64()) == dict_vals[i] }
+            assert !c.dict_in_buf && c.dict_out == .Some(dict_home)
+        }
+
+        // Read Page 1 (DELTA_BYTE_ARRAY): must NOT clobber c.sc.dict_buf or c.dict_out.
+        cursor_read_ids(mut c, src, 3, mut names, mut out.slice_mut(0, 3))?
+        for i in 0..3u64 { assert names.at(out[i].to_u64()) == delta_vals[i] }
+        assert c.dict_out == .Some(dict_home)
+        if mode == 0 { assert c.dict_in_buf }
+
+        // Read Page 2 (RLE_DICTIONARY): must still decode fresh entries from the intact dictionary.
+        let sel2: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+        sel_all(4, mut sel2)
+        cursor_read_some_ids(mut c, src, 4, mut names, mut out.slice_mut(0, 4), sel2, [])?
+        let want2: Vec<u64> = [4, 5, n_dict - 2, n_dict - 1]
+        for i in 0..4u64 { assert names.at(out[i].to_u64()) == dict_vals[want2[i]] }
+
+        // Returning the checked-out dictionary page must hand back the exact original dictionary bytes.
+        let done: Vec<HeldPage> = cursor_done_pages(mut c, true)
+        assert done.len() == 1 && done[0].home == dict_home && done[0].bytes == dict_plain
+    }
+}
+
