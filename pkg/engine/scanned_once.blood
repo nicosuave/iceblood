@@ -19,6 +19,11 @@ priv const LEAST_READ: f64 = 0.2
 /// Scans of which join keys are expected to leave less than this share read their own rows, pruned by those keys.
 priv const MOST_WANTED: f64 = 0.5
 
+/// What a value of a fixed width takes in memory at most, and a text whose dictionary is small.
+priv const VALUE_BYTES: f64 = 16.0
+/// A scan that would stream reads its own rows once the texts that only it reads have this many times the bytes that sharing saves.
+priv const MOST_FOR_SAVED: f64 = 4.0
+
 /// A scan that may share its rows. Its filter is written with field numbers for columns.
 priv struct Consumer {
     priv plan: Plan,
@@ -26,6 +31,8 @@ priv struct Consumer {
     priv rows: f64,
     /// Whether it is in the main query, not in a shared one.
     priv main: bool,
+    /// Whether its rows would stream through a left join to a grouping of the same rows: see [[has_own_keys]]. Shared rows are held.
+    priv streams: bool = false,
 }
 
 /// `p`, and the shared queries still to run, with one scan each for consumers that can share it.
@@ -41,6 +48,10 @@ priv fn scanned_once(mut r: Runner, p: Plan) -> Plan {
         pruned_by_keys(mut r, plan, false, mut pruned)
     } }
     seen = [x.clone() for x in seen if !pruned.contains(x.plan.outputs())]
+    let streamed: Vec<Vec<u64>> = []
+    streamed_scans(p, mut streamed)
+    for q in 0..r.shared.len() { if r.made[q] is .None { streamed_scans(r.shared[q], mut streamed) } }
+    for x in mut seen { x.streams = streamed.contains(x.plan.outputs()) }
     let out: Plan = p.clone()
     while seen.len() > 1 {
         let one: Consumer = seen[0].clone()
@@ -49,7 +60,7 @@ priv fn scanned_once(mut r: Runner, p: Plan) -> Plan {
         seen = move rest
         if here.len() < 2 { continue }
         for x in mut here { x.rows = quiet_guess(mut r, x.plan) }
-        while weakest(r, here) is .Some((k, group)) {
+        while weakest(mut r, here) is .Some((k, group)) {
             out = share_rows(mut r, out, here[k], [here[i].clone() for i in group])
             here = [here[i].clone() for i in 0..here.len() if !group.contains(i)]
         }
@@ -89,7 +100,7 @@ priv fn values_scanned_once(mut r: Runner, p: Plan, visible: Vec<bool>) -> Plan 
             for e in both { tested.append_copy(e.column_list()) }
             if !columns.all(|f: u64| -> bool { tested.contains(f) || reads_narrow(r, v, f) || reads_narrow(r, x, f) }) { continue }
             if std.num.min(quiet_guess(mut r, v.plan), quiet_guess(mut r, x.plan)) < lead.rows * LEAST_READ { continue }
-            if raw < WORTH_KEEPING || lead.rows > raw * FEW_FOR_VALUE || lead.rows * columns.len().to_f64() * 16.0 > r.ctx.memory().to_f64() / 8.0 { continue }
+            if raw < WORTH_KEEPING || lead.rows > raw * FEW_FOR_VALUE || lead.rows * bytes_a_row(mut r, table_of(v.plan), columns) > r.ctx.memory().to_f64() / 8.0 { continue }
             out = share_rows(mut r, out, lead, [v, x.clone()])
             first = [first[j].clone() for j in 0..first.len() if j != i]
             break
@@ -194,7 +205,7 @@ priv fn columns_read(p: Plan) -> Vec<(u64, u64)> {
 }
 
 /// The one of `all`, scans of one table, whose rows serve the most others, and these with it.
-priv fn weakest(r: Runner, all: Vec<Consumer>) -> Option<(u64, Vec<u64>)> {
+priv fn weakest(mut r: Runner, all: Vec<Consumer>) -> Option<(u64, Vec<u64>)> {
     if all.len() < 2 { return .None }
     let raw: f64 = r.stats[table_of(all[0].plan)].rows
     if raw < WORTH_KEEPING { return .None }
@@ -202,16 +213,71 @@ priv fn weakest(r: Runner, all: Vec<Consumer>) -> Option<(u64, Vec<u64>)> {
     for k in 0..all.len() {
         if all[k].rows > raw * FEW_OF_TABLE { continue }
         let group: Vec<u64> = [i for i in 0..all.len() if i == k || all[k].filter.all(|e: exec.Ex| -> bool { all[i].filter.any(|x: exec.Ex| -> bool { implies(x, e) }) })]
+        group = [i for i in group if !streams_better(mut r, all, group, i, all[k])]
+        if !group.contains(k) { continue }
         // Columns that few of the rows need are better read for these alone, but for numbers and dates to filter by.
         let shown: Vec<u64> = []
         for i in group { if all[i].rows >= all[k].rows * HALF_KEPT { for f in fields_kept(all[k], all[i]) { if !shown.contains(f) { shown.push(f) } } } }
         group = [i for i in group if i == k || fields_kept(all[k], all[i]).all(|f: u64| -> bool { shown.contains(f) || is_narrow_filter(r, all[i], f) })]
         for i in group { for f in fields_kept(all[k], all[i]) { if !shown.contains(f) { shown.push(f) } } }
-        if group.len() < 2 || all[k].rows * shown.len().to_f64() * 16.0 > r.ctx.memory().to_f64() / 8.0 { continue }
+        if group.len() < 2 || all[k].rows * bytes_a_row(mut r, table_of(all[k].plan), shown) > r.ctx.memory().to_f64() / 8.0 { continue }
         if best is .Some((_, had)) { if had.len() >= group.len() { continue } }
         best = .Some((k, move group))
     }
     best
+}
+
+/// About how many bytes a row of `table` takes in memory with `fields` alone, by the sizes of the columns in the files.
+priv fn bytes_a_row(mut r: Runner, table: u64, fields: Vec<u64>) -> f64 {
+    let sizes: Map<i32, f64> = column_sizes(mut r.stats[table])
+    let rows: f64 = std.num.max(r.stats[table].rows, 1.0)
+    let sum: f64 = 0.0
+    for f in fields { sum += if has_no_width(r, table, f) { std.num.max(stored_size(r, sizes, table, f) * UNPACKED / rows, VALUE_BYTES) } else { VALUE_BYTES } }
+    sum
+}
+
+/// Whether values of field `f` have no fixed width.
+priv fn has_no_width(r: Runner, table: u64, f: u64) -> bool {
+    if f == PLACE { return false }
+    let typ: view tabular.Type = r.tables[table].table.fields[f].typ
+    typ == .Other || typ != .Uuid && typ.is_bytes()
+}
+
+/// The bytes of field `f` in the files, by `sizes`, with all that is nested in it.
+priv fn stored_size(r: Runner, sizes: Map<i32, f64>, table: u64, f: u64) -> f64 {
+    if f == PLACE { return 0.0 }
+    let field: view tabular.Field = r.tables[table].table.fields[f]
+    let sum: f64 = sizes.lookup(field.id) ?? 0.0
+    for p in field.nested { if p.id != field.id { sum += sizes.lookup(p.id) ?? 0.0 } }
+    sum
+}
+
+/// Whether `all[i]` would stream its rows, and holding the texts that no other scan of `group` reads costs more than what sharing
+/// saves: decoding the columns that others read too and, in the files that the filter leaves, those of the filter.
+priv fn streams_better(mut r: Runner, all: Vec<Consumer>, group: Vec<u64>, i: u64, lead: Consumer) -> bool {
+    if !all[i].streams { return false }
+    let table: u64 = table_of(all[i].plan)
+    let sizes: Map<i32, f64> = column_sizes(mut r.stats[table])
+    let others: Vec<u64> = []
+    for j in group { if j != i { others.append_copy(fields_kept(lead, all[j])) } }
+    let tested: Vec<u64> = []
+    for e in lead.filter { for f in e.column_list() { if f != PLACE && !tested.contains(f) { tested.push(f) } } }
+    let (alone, saved): (f64, f64) = (0.0, 0.0)
+    for f in fields_kept(lead, all[i]) {
+        if tested.contains(f) { continue }
+        if others.contains(f) { saved += stored_size(r, sizes, table, f) } else if has_no_width(r, table, f) { alone += stored_size(r, sizes, table, f) }
+    }
+    let share: f64 = std.num.min(lead.rows / std.num.max(r.stats[table].rows, 1.0), 1.0)
+    let read: Vec<i32> = [r.tables[table].table.fields[f].id for f in tested]
+    let filtered: f64 = 0.0
+    for e in r.stats[table].files { if !e.unwanted { for (id, n) in e.sizes { if read.contains(id) { filtered += n.to_f64() } } } }
+    alone * share > (saved * share + filtered) * MOST_FOR_SAVED
+}
+
+/// Adds the output columns of the scans in `p` whose rows stream through a left join to a grouping of the same rows to `out`.
+priv fn streamed_scans(p: Plan, mut out: Vec<Vec<u64>>) {
+    if p is .Region { inner } { if inner.hung.any(|h: Hung| -> bool { has_own_keys(inner, h) }) { out.push(inner.parts[0].outputs()) } }
+    for x in p.inputs() { streamed_scans(x, mut out) }
 }
 
 /// Whether rows that pass `x` pass `e`.
