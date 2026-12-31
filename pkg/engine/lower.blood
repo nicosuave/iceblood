@@ -1897,6 +1897,27 @@ priv fn key_parts(e: exec.Ex) -> Vec<exec.Ex> {
 priv const SORTED_BUILD: u64 = 65_536
 
 /// `probe` joined to the rows of `build`, whose columns are `ids`. What of `on` isn't an equality
+/// Collects maximal non-trivial subexpressions of `e` that depend solely on build columns `ids`.
+priv fn collect_build_subs(e: exec.Ex, ids: Vec<u64>, mut out: Vec<exec.Ex>) {
+    if e.op is .Col | .Const | .Null | .Param | .MapList | .FoldList | .Let | .Pack | .Arg { return }
+    if e.column_list().len() > 0 && e.within(ids) && !e.draws() && !has_any_param(e) {
+        if !out.contains(e) { out.push(e.clone()) }
+        return
+    }
+    for a in e.args { collect_build_subs(a, ids, mut out) }
+}
+
+/// Replaces any subexpression in `e` matching `from[i]` with `to[i]`.
+priv fn replace_sub(e: exec.Ex, from: Vec<exec.Ex>, to: Vec<exec.Ex>) -> exec.Ex {
+    for i in 0..from.len() { if e == from[i] { return to[i].clone() } }
+    if e.args.len() == 0 || e.op is .MapList | .FoldList | .Let { return e.clone() }
+    exec.Ex { args: [replace_sub(a, from, to) for a in e.args], ..e.clone() }
+}
+
+/// Maximum in-memory build rows for speculatively hoisting risky build-side subexpressions.
+priv const MAX_RISKY_BUILD_HOIST: u64 = 65_536
+
+/// Lowers a join between `probe` and `build`, whose columns are `ids`.
 /// between the sides is checked for each pair.
 priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>, kind: exec.JoinKind, info: JoinInfo, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
@@ -1989,12 +2010,39 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
     }
     let forks: Option<exec.Forks> = .None
     if theirs.len() == 0 && !info.nearest && r.opt.takes(.Either) { forks = forks_of(mut r, residual, ids, mut new) }
+    // Hoist maximal build-only subexpressions out of the residual: safe ones before build, risky ones checked on the built table.
+    let risky_build: Vec<exec.Ex> = []
+    let safe_hoisted: bool = false
+    if residual.len() > 0 {
+        let bsubs: Vec<exec.Ex> = []
+        for e in residual { collect_build_subs(e, ids, mut bsubs) }
+        let (safe_from, safe_to): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+        for s in bsubs {
+            if can_fail(s) {
+                risky_build.push(s.clone())
+                continue
+            }
+            let old: Option<u64> = .None
+            for (x, e) in new { if e == s { old = .Some(x) } }
+            let id: u64 = old ?? new_id(mut r, s.typ)
+            if old is .None { new.push((id, s.clone())) }
+            safe_from.push(s.clone())
+            safe_to.push(exec.Ex.col(id, s.typ))
+        }
+        if safe_from.len() > 0 {
+            safe_hoisted = true
+            residual = [replace_sub(e, safe_from, safe_to) for e in residual]
+        }
+    }
     let b: Pipe = move build
     let all: Vec<u64> = ids.clone()
-    let only_keys: bool = new.len() > 0 && order is .None && bounds.len() == 0 && forks is .None
+    let only_keys: bool = new.len() > 0 && !safe_hoisted && order is .None && bounds.len() == 0 && forks is .None
     if only_keys && already_computed(r, b, ids, new) is .Some((made, same)) {
         b = table_pipe(made)
-        for (id, there) in same { for x in mut theirs { if x == id { x = there } } }
+        for (id, there) in same {
+            for x in mut theirs { if x == id { x = there } }
+            if !all.contains(there) { all.push(there) }
+        }
     } else if new.len() > 0 {
         for (id, _) in new { all.push(id) }
         b.steps.push(.Compute { items: move new })
@@ -2017,6 +2065,50 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
     if order is .Some(o) && theirs.len() == 0 { t = exec.sort(mut r.ctx, t, [exec.SortKey { id: o.built, descending: false, nulls_first: false }], .None, 0, .Some(pool.halted()))? }
     if bounds.len() > 0 && theirs.len() == 0 && r.ctx.rows(t) >= SORTED_BUILD { t = exec.sort(mut r.ctx, t, [exec.SortKey { id: exec.span_order(bounds), descending: false, nulls_first: false }], .None, 0, .Some(pool.halted()))? }
     if r.ctx.rows(t) < LEAST_FORKED { forks = .None }
+    if risky_build.len() > 0 && r.ctx.rows(t) > 0 && !r.ctx.on_disk(t) && r.ctx.rows(t) <= MAX_RISKY_BUILD_HOIST && order is .None && bounds.len() == 0 && forks is .None {
+        let extra_ids: Vec<u64> = [new_id(mut r, e.typ) for e in risky_build]
+        let items: Vec<(u64, exec.Ex)> = [(extra_ids[i], risky_build[i].clone()) for i in 0..risky_build.len()]
+        let b2: Pipe = table_pipe(t)
+        b2.steps.push(.Compute { items: move items })
+        let all2: Vec<u64> = all.clone()
+        all2.append_copy(extra_ids)
+        let to_cols: Vec<exec.Ex> = [exec.Ex.col(extra_ids[i], risky_build[i].typ) for i in 0..risky_build.len()]
+        let res2: Vec<exec.Ex> = [replace_sub(e, risky_build, to_cols) for e in residual]
+        let told2: Vec<u64> = theirs.clone()
+        for e in res2 { told2.append_copy(exec.told_apart(e, !kind.tests_pairs())) }
+        let end2: exec.Finish = build_end(r, all2, told2, if theirs.len() > 0 { .Some(theirs[0]) } else { .None })
+        if (try finish(mut r, b2, end2, pool)) is .Ok(t2) {
+            r.ctx.write_nests(t2)?
+            t = t2
+            residual = move res2
+        } else if risky_build.len() > 1 && risky_build.len() <= 4 {
+            let (ok_from, ok_to): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+            let cur_all: Vec<u64> = all.clone()
+            for e in risky_build {
+                let id: u64 = new_id(mut r, e.typ)
+                let b1: Pipe = table_pipe(t)
+                b1.steps.push(.Compute { items: [(id, e.clone())] })
+                let next_all: Vec<u64> = cur_all.clone()
+                next_all.push(id)
+                let cand_from: Vec<exec.Ex> = ok_from.clone()
+                let cand_to: Vec<exec.Ex> = ok_to.clone()
+                cand_from.push(e.clone())
+                cand_to.push(exec.Ex.col(id, e.typ))
+                let res1: Vec<exec.Ex> = [replace_sub(x, cand_from, cand_to) for x in residual]
+                let told1: Vec<u64> = theirs.clone()
+                for x in res1 { told1.append_copy(exec.told_apart(x, !kind.tests_pairs())) }
+                let end1: exec.Finish = build_end(r, next_all, told1, if theirs.len() > 0 { .Some(theirs[0]) } else { .None })
+                if (try finish(mut r, b1, end1, pool)) is .Ok(t2) {
+                    r.ctx.write_nests(t2)?
+                    t = t2
+                    cur_all = move next_all
+                    ok_from.push(e.clone())
+                    ok_to.push(exec.Ex.col(id, e.typ))
+                }
+            }
+            if ok_from.len() > 0 { residual = [replace_sub(e, ok_from, ok_to) for e in residual] }
+        }
+    }
     let out: Pipe = move probe
     if early.len() > 0 { out.steps.push(.Compute { items: move early }) }
     // `NOT IN` a list without nulls, now that it is known: only a null on the left is unknown. The join can then be split to fit in memory.

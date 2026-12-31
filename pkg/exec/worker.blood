@@ -133,6 +133,9 @@ pub struct Worker {
     priv results: parquet.StrTable = parquet.StrTable.new(),
     /// Reusable scratch buffers and direct-mapped result cache for [[Worker.replace_rows]].
     priv replace_scratch: ReplaceScratch = ReplaceScratch {},
+    /// Per-shared-dictionary ASCII status (`0` unknown, `1` pure ASCII, `2` non-ASCII) with byte length, and scanned bytes.
+    priv ascii_shared: Vec<(u8, u64)> = [],
+    priv ascii_scanned: Vec<u64> = [],
     /// Bytes that its dictionaries may take when something large is put in, and whether they would have taken more.
     priv most: u64 = std.u64.MAX,
     priv full: bool = false,
@@ -524,6 +527,12 @@ pub fn Worker.check(mut w: Worker, r: u32, n: u64) {
     while i + 1 < n && !bit(x.err, i) { i += 1 }
     let row: Option<Raised> = w.said_of(x.why, i)
     w.stop(failure_of(x.why, w.why, row))
+}
+
+/// Fails the query with deferred error bits `why` recorded at row `i`.
+pub fn Worker.stop_why(mut w: Worker, why: u32, i: u64) {
+    let row: Option<Raised> = w.said_of(why, i)
+    w.stop(failure_of(why, w.why, row))
 }
 
 /// Keeps what the call with number `site` has to say about row `i`, and returns the bit for its register.
@@ -1242,6 +1251,9 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             }
             d.clean(n)
         }
+        .SubstrEq { eq, same, has_len } => {
+            eval_substr_eq(w.own, cx.dicts, names, cx.progs[w.branch].meta, regs, x.args, eq, same, has_len, n, maps, mut w.ascii_shared, mut w.ascii_scanned, mut d)
+        }
         .InSet(s) => { d.in_set(regs[a], cx.progs[w.branch].sets[s], n) }
         .Rank(k) => { d.rank(regs[a], cx.progs[w.branch].cuts[k], n) }
         .Curve { bits, hilbert } => { d.curve(regs, x.args, bits, hilbert, n) }
@@ -1621,6 +1633,159 @@ priv fn round_real(v: f64, unit: f64, fraction: bool) -> f64 {
 }
 
 // ---- Text ----
+
+/// Tight inner loop for [[eval_substr_eq]] when both flat tables are ASCII (at least `s`) with no nulls, wide ints, or errors.
+@overflow(wrap)
+priv fn eval_substr_eq_ascii(s_text: [u8], s_stops: [u64], t_text: [u8], t_stops: [u64], s_vals: [i64], t_vals: [i64], st_vals: [i64], l_vals: [i64], eq: bool, has_len: bool, n: u64, mut out: [i64])
+    requires n <= s_vals.len() && n <= t_vals.len() && n <= st_vals.len() && n <= l_vals.len() && n <= out.len()
+{
+    let hit_val: i64 = if eq { 1 } else { 0 }
+    let miss_val: i64 = 1 - hit_val
+    for i in 0..n {
+        let sid: u64 = s_vals[i].to_u64()
+        let s_lo: u64 = if sid == 0 { 0 } else { s_stops[sid - 1] }
+        let s_hi: u64 = s_stops[sid]
+        let tid: u64 = t_vals[i].to_u64()
+        let t_lo: u64 = if tid == 0 { 0 } else { t_stops[tid - 1] }
+        let t_hi: u64 = t_stops[tid]
+        let s_len: u64 = s_hi - s_lo
+        let t_len: u64 = t_hi - t_lo
+        let start: i64 = st_vals[i]
+        let len: i64 = if has_len { l_vals[i] } else { 0 }
+        let matched: bool = if start > 0 && (!has_len || len >= 0) {
+            let first: u64 = (start - 1).to_u64()
+            let sub_len: u64 = if first < s_len {
+                let rem: u64 = s_len - first
+                if has_len { std.num.min(rem, len.to_u64()) } else { rem }
+            } else { 0 }
+            if sub_len != t_len {
+                false
+            } else if sub_len == 1 {
+                s_text[s_lo + first] == t_text[t_lo]
+            } else if sub_len == 0 {
+                true
+            } else {
+                parquet.same_bytes(s_text[s_lo + first..s_lo + first + sub_len], t_text[t_lo..t_hi])
+            }
+        } else {
+            let (from, to): (i64, i64) = span_of(s_len.to_i64(), start, if has_len { .Some(len) } else { .None })
+            let sub_len: u64 = (to - from).to_u64()
+            sub_len == t_len && parquet.same_bytes(s_text[s_lo + from.to_u64()..s_lo + to.to_u64()], t_text[t_lo..t_hi])
+        }
+        out[i] = if matched { hit_val } else { miss_val }
+    }
+}
+
+/// Compares `substring(s, start[, len])` directly against `target` without materializing the substring into a `StrTable`.
+@overflow(wrap)
+priv fn eval_substr_eq(own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: [parquet.StrTable], meta: Vec<Meta>, regs: Vec<Reg>, args: Vec<u32>, eq: bool, same: bool, has_len: bool, n: u64, maps: Option<[std.ReadMap]>, mut ascii_shared: Vec<(u8, u64)>, mut ascii_scanned: Vec<u64>, mut d: Reg) {
+    d.reset()
+    let sr: u64 = args[0].to_u64()
+    let tr: u64 = args[1].to_u64()
+    let st: u64 = args[2].to_u64()
+    let lr: u64 = if has_len { args[3].to_u64() } else { st }
+    let s_reg: view Reg = regs[sr]
+    let t_reg: view Reg = regs[tr]
+    let st_reg: view Reg = regs[st]
+    let l_reg: view Reg = regs[lr]
+    d.blame(s_reg)
+    d.blame(t_reg)
+    d.blame(st_reg)
+    if has_len { d.blame(l_reg) }
+    let s_names: Names = meta[sr].names
+    let t_names: Names = meta[tr].names
+    let any_nulls: bool = s_reg.nulls || t_reg.nulls || st_reg.nulls || (has_len && l_reg.nulls)
+    let any_wide: bool = st_reg.wide || (has_len && l_reg.wide)
+    let s_shared: bool = s_names is .Shared(_)
+    let t_shared: bool = t_names is .Shared(_)
+    let sd: u64 = if s_names is .Shared(k) { k } else { 0 }
+    let td: u64 = if t_names is .Shared(k) { k } else { 0 }
+    let s_ascii: bool = false
+    if s_shared && shared[sd].is_flat() {
+        while ascii_shared.len() <= sd {
+            ascii_shared.push((0, 0))
+            ascii_scanned.push(0)
+        }
+        let slen: u64 = shared[sd].text().len()
+        if ascii_shared[sd].0 != 0 && ascii_shared[sd].1 != slen {
+            ascii_shared[sd] = (0, 0)
+            ascii_scanned[sd] = 0
+        }
+        if ascii_shared[sd].0 == 0 && (slen <= 32_768 || ascii_scanned[sd] * 8 >= slen) {
+            ascii_shared[sd] = (if has_high(shared[sd].text()) { 2u8 } else { 1u8 }, slen)
+        }
+        s_ascii = ascii_shared[sd].0 == 1
+    }
+    if s_ascii && t_shared && shared[td].is_flat() && !any_nulls && !any_wide && !d.bad {
+        eval_substr_eq_ascii(shared[sd].text(), shared[sd].stops(), shared[td].text(), shared[td].stops(), s_reg.vals, t_reg.vals, st_reg.vals, l_reg.vals, eq, has_len, n, mut d.vals.slice_mut(0, n))
+        return
+    }
+    let last_sid: i64 = -1
+    let last_ascii: bool = false
+    let scanned: u64 = 0
+    for i in 0..n {
+        if d.bad && bit(d.err, i) { continue }
+        if any_nulls {
+            let sub_null: bool = (s_reg.nulls && !bit(s_reg.valid, i)) || (st_reg.nulls && !bit(st_reg.valid, i)) || (has_len && l_reg.nulls && !bit(l_reg.valid, i))
+            let tgt_null: bool = t_reg.nulls && !bit(t_reg.valid, i)
+            if sub_null || tgt_null {
+                if same { d.vals[i] = if sub_null == tgt_null { 1 } else { 0 } } else { d.set_null(i) }
+                continue
+            }
+        }
+        let start: i64 = st_reg.vals[i]
+        let len: i64 = if has_len { l_reg.vals[i] } else { 0 }
+        if any_wide {
+            if (st_reg.wide && st_reg.high[i] != start >> 63) || (has_len && l_reg.wide && l_reg.high[i] != len >> 63) {
+                d.fail_as(i, .Range)
+                continue
+            }
+        }
+        let sid: i64 = s_reg.vals[i]
+        let tid: i64 = t_reg.vals[i]
+        let s: [u8] = if s_shared { shared[sd].at(sid.to_u64()) } else { string_of_mapped(own, shared, names, s_names, sid, maps) }
+        let t: [u8] = if t_shared { shared[td].at(tid.to_u64()) } else { string_of_mapped(own, shared, names, t_names, tid, maps) }
+        let matched: bool = false
+        if start > 0 && (!has_len || len >= 0) {
+            let first: u64 = (start - 1).to_u64()
+            let many: u64 = if has_len { len.to_u64() } else { s.len() }
+            if many == 0 {
+                matched = t.len() == 0
+            } else {
+                let ascii: bool = if s_ascii {
+                    true
+                } else if sid == last_sid {
+                    last_ascii
+                } else {
+                    last_sid = sid
+                    last_ascii = !has_high(s)
+                    scanned += s.len()
+                    last_ascii
+                }
+                if ascii {
+                    if first < s.len() {
+                        let end: u64 = std.num.min(s.len(), std.u64.saturating_add(first, many))
+                        matched = if end - first == 1 && t.len() == 1 { s[first] == t[0] } else { parquet.same_bytes(s[first..end], t) }
+                    } else {
+                        matched = t.len() == 0
+                    }
+                } else {
+                    let tail: [u8] = s[char_at(s, start - 1)..s.len()]
+                    let sub: [u8] = if has_len { tail[0..char_at(tail, len)] } else { tail }
+                    matched = parquet.same_bytes(sub, t)
+                }
+            }
+        } else {
+            let (from, to): (i64, i64) = span_of(parquet.char_count(s), start, if has_len { .Some(len) } else { .None })
+            let a: u64 = char_at(s, from)
+            let rest: [u8] = s[a..s.len()]
+            matched = parquet.same_bytes(rest[0..char_at(rest, to - from)], t)
+        }
+        d.vals[i] = if matched == eq { 1 } else { 0 }
+    }
+    if s_shared && sd < ascii_scanned.len() && scanned > 0 { ascii_scanned[sd] += scanned }
+    d.clean(n)
+}
 
 priv fn string_of(own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: [parquet.StrTable], from: Names, id: i64) -> [u8] from { own, shared, names } {
     match from {
