@@ -14,7 +14,7 @@ A cold query over object storage is bounded by round trips and bytes before it i
 - **One scan pipeline**: Parquet, ORC, Avro, CSV, and JSON share pruning, scheduling, filtering, and delete handling.
 - **Exact results**: Pruning rules and rewrites are conservative. Most can be disabled with [`--without`](performance.md#cli-tuning-flags), and differential tests require identical results with and without them.
 
-[TPC-H SF10](benchmarks/tpch-sf10-local.md) and [ClickBench](benchmarks/clickbench.md) report the measured effect on local Parquet, with setup and caveats.
+[TPC-H SF100](benchmarks/local-parquet.md) and [ClickBench](benchmarks/clickbench.md) report the measured effect on local Parquet, with setup and caveats.
 
 ## Query path
 
