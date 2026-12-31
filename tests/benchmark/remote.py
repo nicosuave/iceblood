@@ -5,8 +5,8 @@ import csv, statistics, sys
 from collections import defaultdict
 
 NAMES = {
-    'iceblood': 'iceblood 0.4.1', 'iceblood-nocache': 'iceblood 0.4.1, no data cache', 'duckdb-parquet': 'DuckDB 2.0.1, Parquet files',
-    'datafusion': 'DataFusion 56.0.0, Parquet files', 'polars': 'Polars 2.2.0', 'duckdb': 'DuckDB 2.0.1', 'clickhouse': 'ClickHouse 26.12.11.7',
+    'iceblood': 'iceblood 0.4.2', 'iceblood-nocache': 'iceblood 0.4.2, no data cache', 'duckdb-parquet': 'DuckDB 2.0.1, Parquet files',
+    'datafusion': 'DataFusion 56.0.0, Parquet files', 'polars': 'Polars 2.2.0', 'duckdb': 'DuckDB 2.0.1', 'clickhouse': 'ClickHouse 26.12.12.6',
     'datafusion-pushdown': 'DataFusion 56.0.0, Parquet files, filter pushdown',
     'pivot': 'Pivot 0.1.2', 'lakeserve': 'Lakeserve 0.2.1'}
 PLANS = ', hand-written plans'  # Polars has them for TPC-H; it runs the SQL text of TPC-DS
