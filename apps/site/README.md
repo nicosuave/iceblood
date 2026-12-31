@@ -11,7 +11,7 @@ apps/site/build.sh --test                             # runs the generator's tes
 
 | Part of the site | Source |
 |---|---|
-| Front page | [front.md](front.md). The headline is README.md's first paragraph. `<!-- results of README.md -->` stands for the conditions and the chart of README.md's section with the same title, so no number is written twice, and `<!-- by query: PAGE -->` for a report's first chart by query. A heading of level 3 has its code, tables and charts beside its text. After an engine change, run the query of "One query from SQL to pages" again |
+| Front page | [front.md](front.md). The headline is README.md's first paragraph. `<!-- results of README.md -->` stands for the conditions and the chart of README.md's section with the same title, so no number is written twice, and `<!-- by query: PAGE -->` for a report's first chart by query (`PAGE without Parquet files` leaves out the engines that don't read the Iceberg tables). A heading of level 3 has its code, tables and charts beside its text. After an engine change, run the query of "One query from SQL to pages" again |
 | Navigation | The tables of `docs/README.md` and `docs/benchmarks/README.md`, in their order |
 | Left out | What is for the engine's developers: research, the original design, Writing Blood and Verification (`internal` in [page.blood](page.blood)), and whatever follows `<!-- the site ends here -->` in a page. Links to these files go to GitHub |
 | Benchmark overview | Every report listed in `docs/benchmarks/README.md` that has a bar chart, with its first chart and the list below that table |

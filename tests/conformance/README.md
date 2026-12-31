@@ -9,6 +9,7 @@ python3 tests/conformance/brotli_pages.py ./iceblood
 python3 tests/conformance/variants.py ./iceblood
 python3 tests/conformance/duckdb_iceberg.py ./iceblood
 python3 tests/conformance/metadata_files.py ./iceblood
+python3 tests/conformance/verification.py ./iceblood
 python3 tests/conformance/vectors.py ./iceblood
 python3 tests/conformance/crafted.py ./iceblood
 python3 tests/conformance/names.py ./iceblood
@@ -29,6 +30,7 @@ python3 tests/conformance/evolved.py ./iceblood
 | `variants.py` | Its variants: plain, shredded and damaged. The expected values are decoded by `variant_bytes.py`, a second reader of the binary format |
 | `duckdb_iceberg.py` | The queries of duckdb-iceberg's own tests over the tables it ships, with the answers written there. Tests that damage a table on purpose are prepared by DuckDB, and the tables are then read by iceblood |
 | `metadata_files.py` | The table metadata that Iceberg's Java, Rust and Go test their readers with, valid and damaged, and valid files without each of their members |
+| `verification.py` | The reference tables of [apache/iceberg-verification](https://github.com/apache/iceberg-verification), opened from their metadata files and read at every snapshot, against the rows its `expected/scan.json` derives from the specification: appends, nested and primitive types, v1 and v2 partitions, position deletes, deletion vectors, initial defaults and row lineage. Rows go through Parquet so that values keep their types, and are compared by field ID. Fields iceblood can't read yet are in `UNREAD`, and tables not compared yet in `SKIPPED` |
 | `vectors.py` | Their deletion vectors, put in the place of the one of a table, whole and damaged |
 | `crafted.py` | Tables that the specification allows and no writer at hand makes: partition columns promoted, unknown transforms, position deletes with rows, projection of missing columns, files in another order than they claim, false counts, sizes, formats, offsets and summaries, ids that name nothing, equality deletes on reals, equality deletes of a spec with only void fields, truncation at the least number, bounds of geometries |
 | `names.py` | How columns are found in files: by field ID, by name mapping, or by name. 200 random tables with names that are easily confused (`a.b` beside a struct `a` with a field `b`), whose files lose their IDs and get other names, orders and columns; then renames, drops and adds with more rows. DuckDB has the same rows. Arguments: first seed, number of tables |

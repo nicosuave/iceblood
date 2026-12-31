@@ -56,11 +56,11 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 
 ### TPC-H SF10, Iceberg in R2
 
-<!-- by query: docs/benchmarks/tpch-sf10.md -->
+<!-- by query: docs/benchmarks/tpch-sf10.md without Parquet files -->
 
 ### TPC-DS SF10, Iceberg in R2
 
-<!-- by query: docs/benchmarks/tpcds-sf10.md -->
+<!-- by query: docs/benchmarks/tpcds-sf10.md without Parquet files -->
 
 ## Notebook app
 
