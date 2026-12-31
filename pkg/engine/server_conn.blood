@@ -1,0 +1,332 @@
+/// Live client pool for attached iceblood servers.
+/// Each connected mount owns a `std.hot` slot holding its [[client.Client]] and [[client.ServerInfo]] so copies of [[Lake]] never duplicate sockets or pollers.
+namespace engine
+
+/// Connected client and its cached `/v1/server` capabilities.
+priv struct LiveServer {
+    priv conn: client.Client,
+    priv info: client.ServerInfo,
+}
+
+/// Linear container stored in `std.hot` (0 or 1 live connection).
+priv struct ServerSlot {
+    priv live: Vec<LiveServer>,
+}
+
+/// Closes a [[LiveServer]] cleanly, consuming its linear [[client.Client]].
+priv fn drop_live_server(move ls: LiveServer) needs { std.sys.Net, std.sys.Poll } {
+    let LiveServer { conn, .. } = move ls
+    conn.close()
+}
+
+/// Closes and retires a `std.hot` server slot if it is still live. Idempotent across copies of `Lake`.
+priv fn close_server_slot(slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if slot == 0 { return }
+    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
+    if move (std.hot.try_box_lease<ServerSlot>(slot, key)) is .Claimed { value: held } {
+        let (lease, box_val) = move held
+        let ServerSlot { live } = move box_val
+        live.drain_with(drop_live_server)
+        std.hot.box_retire(move lease)
+    }
+}
+
+/// Closes all server connections that were detached or replaced since the last network operation.
+pub fn Lake.reap_servers(mut l: Lake) needs { std.sys.Net, std.sys.Poll } {
+    if l.retired_servers.len() == 0 { return }
+    let gone: Vec<u64> = std.mem.take(mut l.retired_servers)
+    for slot in gone { close_server_slot(slot) }
+}
+
+/// Closes every live and retired server connection owned by `l`. Called on session exit ([[Lake.leave]]).
+pub fn Lake.close_servers(mut l: Lake) needs { std.sys.Net, std.sys.Poll } {
+    l.reap_servers()
+    for i in 0..l.mounts.len() {
+        let old_slot: u64 = if l.mounts[i].target is .Server(sm) { sm.slot } else { 0 }
+        if old_slot == 0 { continue }
+        close_server_slot(old_slot)
+        if l.mounts[i].target is .Server(sm) {
+            l.mounts[i].target = .Server(ServerMount { config: sm.config.clone(), allow_http: sm.allow_http, slot: 0 })
+        }
+    }
+}
+
+/// Leases the live client for mount `k`, connecting and checking `/v1/server` on first use.
+/// Always restore with [[restore_server_lease]] or discard with [[drop_server_lease]].
+priv fn lease_server(mut lake: Lake, k: u64, pool: objstore.Pool) -> (std.hot.BoxLease<ServerSlot>, LiveServer) needs { objstore.Host } fails { Error } {
+    lake.reap_servers()
+    let .Server(sm) = lake.mounts[k].target else { fail said("${lake.mounts[k].name} is not an attached iceblood server") }
+    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
+    if sm.slot != 0 {
+        match move (std.hot.try_box_lease<ServerSlot>(sm.slot, key)) {
+            .Claimed { value: held } => {
+                let (lease, box_val) = move held
+                let ServerSlot { live } = move box_val
+                if live.try_pop() is .Some(ls) {
+                    live.drain_with(drop_live_server)
+                    return (move lease, move ls)
+                }
+                live.drain_with(drop_live_server)
+                // Slot existed but had no live connection; retire and reconnect cleanly.
+                std.hot.box_retire(move lease)
+            }
+            .Busy => fail said("attached server ${lake.mounts[k].name} is busy with another request")
+            .Invalid => {}
+        }
+    }
+    let (conn, info): (client.Client, client.ServerInfo) = client.Client.connect_interruptible(sm.config, || pool.stopped()) catch { e => fail client_error(e, lake.mounts[k].name, "") }
+    let slot_val = ServerSlot { live: Vec.new_linear<LiveServer>() }
+    let handle: u64 = match std.hot.try_box_new_shared<ServerSlot>(move slot_val) {
+        .Ok(h) => h
+        .Err(back) => {
+            let ServerSlot { live } = move back
+            live.drain_with(drop_live_server)
+            conn.close()
+            fail said("too many open attached server connections")
+        }
+    }
+    lake.mounts[k].target = .Server(ServerMount { config: sm.config.clone(), allow_http: sm.allow_http, slot: handle })
+    match move (std.hot.try_box_lease<ServerSlot>(handle, key)) {
+        .Claimed { value: held } => {
+            let (lease, empty_box) = move held
+            let ServerSlot { live } = move empty_box
+            live.drain_with(drop_live_server)
+            (move lease, LiveServer { conn: move conn, info: move info })
+        }
+        .Busy => {
+            conn.close()
+            fail said("can't lease newly created server connection")
+        }
+        .Invalid => {
+            conn.close()
+            fail said("can't lease newly created server connection")
+        }
+    }
+}
+
+/// Returns `ls` to its `std.hot` slot for reuse by subsequent statements.
+priv fn restore_server_lease(move lease: std.hot.BoxLease<ServerSlot>, move ls: LiveServer) {
+    let live: Vec<LiveServer> = Vec.new_linear<LiveServer>()
+    live.push_linear(move ls)
+    std.hot.box_restore(move lease, ServerSlot { live: move live })
+}
+
+/// Leases an already-connected server by its `std.hot` handle (used during `COMMIT`/`ROLLBACK` or `Lake.leave`).
+priv fn lease_server_slot(slot: u64) -> Option<(std.hot.BoxLease<ServerSlot>, LiveServer)> needs { std.sys.Net, std.sys.Poll } {
+    if slot == 0 { return .None }
+    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
+    if move (std.hot.try_box_lease<ServerSlot>(slot, key)) is .Claimed { value: held } {
+        let (lease, box_val) = move held
+        let ServerSlot { live } = move box_val
+        if live.try_pop() is .Some(ls) {
+            live.drain_with(drop_live_server)
+            return .Some((move lease, move ls))
+        }
+        std.hot.box_restore(move lease, ServerSlot { live: move live })
+    }
+    .None
+}
+
+/// Translates a `client.Error` from a transaction commit/rollback into an `engine.Error`,
+/// preserving `08007` (unknown commit outcome) as [[ledger.LedgerError.Unsure]].
+priv fn commit_client_error(e: client.Error, server_name: str) -> Error {
+    if e.sqlstate == "08007" { return .Ledger { error: .Unsure { name: [server_name.clone()] } } }
+    client_error(e, server_name, "")
+}
+
+/// Translates a `client.Error` from server `server_name` into an `engine.Error` without leaking tokens
+/// or remote server filesystem paths. Uses SQLSTATE and known AST table/schema paths to reconstruct names
+/// structurally, and maps `(line, column)` back through `edits`.
+priv fn client_error(
+    e: client.Error,
+    server_name: str,
+    orig_text: str,
+    rewritten: str = "",
+    edits: Vec<TextEdit> = [],
+    known_tables: Vec<Vec<str>> = [],
+    known_schemas: Vec<Vec<str>> = [],
+) -> Error {
+    if e.kind == .Cancelled || e.sqlstate == "57014" { return .Scan { error: .Cancelled } }
+    if e.sqlstate == "08007" {
+        if e.message.starts_with("outcome unknown") { return .Ledger { error: .Unsure { name: [server_name.clone()] } } }
+        return .Disk { what: e.message.clone() }
+    }
+    if e.sqlstate == "40001" {
+        let target: Vec<str> = resolve_named_target(e.message, server_name, known_tables, false)
+        return .Ledger { error: .Conflict { name: move target } }
+    }
+    if e.sqlstate == "54000" { return .ResultTooLarge }
+    if e.sqlstate == "53200" { return .Memory { what: e.message.clone() } }
+    if e.sqlstate == "22003" { return .Overflow { what: strip_leading(e.message, "out of range: ") } }
+    if e.sqlstate == "22000" || e.kind == .Data { return .Value { what: e.message.clone() } }
+    if e.sqlstate == "0A000" || e.kind == .Unsupported { return .Unsupported { what: strip_leading(e.message, "not supported yet: ") } }
+    if e.sqlstate == "25006" { return .ReadOnly }
+    if e.kind == .Unauthenticated || e.kind == .Unauthorized || e.sqlstate == "28000" || e.sqlstate == "42501" {
+        return .Forbidden { what: e.message.clone() }
+    }
+    if e.sqlstate == "42P01" {
+        return missing_table_or_version_error(e.message, server_name, known_tables)
+    }
+    if e.sqlstate == "3F000" {
+        let missing_space: Vec<str> = resolve_missing_schema(e.message, server_name, known_tables, known_schemas)
+        return .Catalog { error: .NoSpace { name: move missing_space } }
+    }
+    if e.sqlstate == "42P07" {
+        let existing: Vec<str> = resolve_existing_target(e.message, server_name, known_tables, known_schemas)
+        return .Ledger { error: .Exists { name: move existing } }
+    }
+    if e.kind == .State && e.sqlstate.len() > 0 {
+        return .Raised { code: e.sqlstate.clone(), what: e.message.clone() }
+    }
+    let clean: str = strip_error_position(e.message, e.line, e.column)
+    if e.line > 0 {
+        let (ml, mc): (u64, u64) = if orig_text.len() > 0 && rewritten.len() > 0 {
+            map_server_position(orig_text, rewritten, edits, e.line, e.column)
+        } else { (e.line, e.column) }
+        return .Query { line: ml, column: mc, what: move clean }
+    }
+    .Query { line: 0, column: 0, what: move clean }
+}
+
+priv fn strip_leading(msg: str, prefix: str) -> str {
+    if msg.starts_with(prefix) { msg[prefix.len()..msg.len()].clone() } else { msg.clone() }
+}
+
+/// Removes the trailing ` (line L, column C)` suffix appended by `client.read_error` so mapped positions aren't shown twice.
+priv fn strip_error_position(msg: str, line: u64, col: u64) -> str {
+    if line == 0 { return msg.clone() }
+    let suffix: str = " (line $line, column $col)"
+    if msg.ends_with(suffix) { msg[0..msg.len() - suffix.len()].clone() } else { msg.clone() }
+}
+
+/// Formats `path` with leading `server_name` if not already prefixed.
+priv fn with_server_prefix(path: Vec<str>, server_name: str) -> Vec<str> {
+    if path.len() > 0 && std.text.eq_ignore_ascii_case(path[0], server_name) { return path.clone() }
+    let out: Vec<str> = [server_name.clone()]
+    out.append_cloned(path)
+    out
+}
+
+/// Splits a remote path (`/`-separated) or dotted catalog name (`.`-separated) into non-empty segments.
+priv fn split_hint_segments(hint: str) -> Vec<str> {
+    let clean: str = hint.trim()
+    while clean.ends_with("/") { clean = clean[0..clean.len() - 1].clone() }
+    if clean.contains("/") {
+        return [p.clone() for p in clean.split("/") if p.len() > 0]
+    }
+    [p.clone() for p in clean.split(".") if p.len() > 0]
+}
+
+/// Whether `text` is a clean dotted SQL identifier (no slashes, colons, or whitespace — never a file path or prose).
+priv fn is_clean_dotted_name(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '/' || c == '\\' || c == ':' || c == ' ' || c == '\t' || c == '\n' || c == '\r' { return false }
+    }
+    true
+}
+
+/// Picks the known statement path whose inner segments best match the trailing segments of `hint`.
+/// Always returns a path from `known` (never copies remote paths or prose), or `.None` if none match.
+priv fn match_known_by_hint(known: Vec<Vec<str>>, server_name: str, hint: str) -> Option<Vec<str>> {
+    if known.len() == 0 { return .None }
+    if known.len() == 1 { return .Some(with_server_prefix(known[0], server_name)) }
+    let segs: Vec<str> = split_hint_segments(hint)
+    if segs.len() == 0 { return .None }
+    let best: Option<Vec<str>> = .None
+    let best_score: u64 = 0
+    for raw in known {
+        let shown: Vec<str> = with_server_prefix(raw, server_name)
+        let inner: Vec<str> = shown[1..shown.len()].to_vec()
+        if inner.len() == 0 || inner.len() > segs.len() { continue }
+        let matched: bool = true
+        let off: u64 = segs.len() - inner.len()
+        for i in 0..inner.len() {
+            if !std.text.eq_ignore_ascii_case(inner[i], segs[off + i]) { matched = false; break }
+        }
+        if matched && inner.len() > best_score {
+            best_score = inner.len()
+            best = .Some(move shown)
+        }
+    }
+    best
+}
+
+/// Structurally translates SQLSTATE `42P01` (`NoTable`, `store_fault` missing folder table, or `ScanError.NoVersion`)
+/// using known statement tables, never exposing remote server filesystem paths.
+priv fn missing_table_or_version_error(msg: str, server_name: str, known_tables: Vec<Vec<str>>) -> Error {
+    // 1. `ScanError.NoVersion` formatted by server as `<url> has no <which>`.
+    if !msg.starts_with("there is no table ") {
+        if (try msg.find(" has no ")) is .Ok(pos) {
+            let url_part: str = msg[0..pos].clone()
+            let which: str = msg[pos + " has no ".len()..msg.len()].clone()
+            let shown: Vec<str> = match_known_by_hint(known_tables, server_name, url_part) ?? (if known_tables.len() > 0 { with_server_prefix(known_tables[0], server_name) } else { [server_name.clone()] })
+            return .Raised { code: "42P01", what: "${std.text.join(shown, ".")} has no $which" }
+        }
+    }
+    // 2. Missing table (`there is no table at <remote_url>` or `there is no table <catalog_name>`).
+    let hint: str = if msg.starts_with("there is no table at ") {
+        msg["there is no table at ".len()..msg.len()].clone()
+    } else if msg.starts_with("there is no table ") {
+        msg["there is no table ".len()..msg.len()].clone()
+    } else {
+        ""
+    }
+    if match_known_by_hint(known_tables, server_name, hint) is .Some(matched) {
+        return .Catalog { error: .NoTable { name: move matched } }
+    }
+    // Fallback when no AST path matched (e.g. `whole: true` unparsed SQL): use a clean dotted catalog name only; never expose a path.
+    if !msg.starts_with("there is no table at ") && is_clean_dotted_name(hint) {
+        let out: Vec<str> = [server_name.clone()]
+        for p in hint.split(".") { if p.len() > 0 { out.push(p.clone()) } }
+        return .Catalog { error: .NoTable { name: move out } }
+    }
+    let fallback: Vec<str> = if known_tables.len() > 0 { with_server_prefix(known_tables[0], server_name) } else { [server_name.clone()] }
+    .Catalog { error: .NoTable { name: move fallback } }
+}
+
+/// Structurally translates SQLSTATE `3F000` (`there is no schema ...`) using known schemas and table schema prefixes.
+priv fn resolve_missing_schema(msg: str, server_name: str, known_tables: Vec<Vec<str>>, known_schemas: Vec<Vec<str>>) -> Vec<str> {
+    let candidates: Vec<Vec<str>> = []
+    for sp in known_schemas { push_unique_path(mut candidates, sp) }
+    for tp in known_tables {
+        let shown: Vec<str> = with_server_prefix(tp, server_name)
+        if shown.len() >= 3 { push_unique_path(mut candidates, shown[0..shown.len() - 1].to_vec()) }
+    }
+    let hint: str = if msg.starts_with("there is no schema ") { msg["there is no schema ".len()..msg.len()].clone() } else { "" }
+    if match_known_by_hint(candidates, server_name, hint) is .Some(matched) { return matched }
+    if is_clean_dotted_name(hint) {
+        let out: Vec<str> = [server_name.clone()]
+        for p in hint.split(".") { if p.len() > 0 { out.push(p.clone()) } }
+        return out
+    }
+    if candidates.len() > 0 { return with_server_prefix(candidates[0], server_name) }
+    [server_name.clone()]
+}
+
+/// Structurally translates SQLSTATE `42P07` (`<name> exists already`) using known tables and schemas, hiding remote paths.
+priv fn resolve_existing_target(msg: str, server_name: str, known_tables: Vec<Vec<str>>, known_schemas: Vec<Vec<str>>) -> Vec<str> {
+    let candidates: Vec<Vec<str>> = []
+    for tp in known_tables { push_unique_path(mut candidates, tp) }
+    for sp in known_schemas { push_unique_path(mut candidates, sp) }
+    let suffix: str = " exists already"
+    let hint: str = if msg.ends_with(suffix) { msg[0..msg.len() - suffix.len()].clone() } else { "" }
+    if match_known_by_hint(candidates, server_name, hint) is .Some(matched) { return matched }
+    if is_clean_dotted_name(hint) {
+        let out: Vec<str> = [server_name.clone()]
+        for p in hint.split(".") { if p.len() > 0 { out.push(p.clone()) } }
+        return out
+    }
+    if candidates.len() > 0 { return with_server_prefix(candidates[0], server_name) }
+    [server_name.clone()]
+}
+
+/// Resolves a table target for conflict (`40001`) errors from known statement tables, falling back to `[server_name]`.
+priv fn resolve_named_target(msg: str, server_name: str, known_tables: Vec<Vec<str>>, use_first: bool) -> Vec<str> {
+    if known_tables.len() == 1 { return with_server_prefix(known_tables[0], server_name) }
+    let _ = msg
+    if use_first && known_tables.len() > 0 { return with_server_prefix(known_tables[0], server_name) }
+    [server_name.clone()]
+}

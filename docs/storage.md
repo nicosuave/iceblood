@@ -341,6 +341,43 @@ SELECT * FROM read_ducklake('/data/catalog.sqlite', table => 'sales.orders', tim
 - **Views**: Views written in DuckDB SQL work, including explicit column aliases, comments, nested views, `SHOW TABLES`, `duckdb_views()`, `COPY FROM DATABASE`, and `AT (VERSION => ...)` / `AT (TIMESTAMP => ...)`.
 - **Not supported**: Writes to DuckDB-backed or remote-object-store SQLite catalogs, branches, and tags.
 
+## Attached iceblood servers
+
+Another `iceblood` process (CLI, shell, Python, Node.js, or another `iceblood serve`) can attach a running [`iceblood serve`](server.md) as a catalog with `TYPE iceblood`:
+
+```sql
+CREATE SECRET prod_server (
+    TYPE iceblood,
+    TOKEN getenv('ICEBLOOD_PROD_TOKEN'),
+    CA_FILE '/etc/iceblood/ca.pem',
+    SCOPE 'https://analytics.example.com'
+);
+
+ATTACH 'https://analytics.example.com' AS prod (
+    TYPE iceblood,
+    SECRET prod_server,
+    DEFAULT_SCHEMA 'shop'
+);
+
+SELECT region, sum(total) FROM prod.orders GROUP BY region;
+```
+
+| Option | Description |
+|---|---|
+| `TYPE` | `'iceblood'` (required) |
+| `SECRET` | Name of a `CREATE SECRET (... TYPE iceblood ...)` entry. Cannot be combined with `TOKEN`. If omitted, the matching `TYPE iceblood` secret with the longest `SCOPE` prefix applies; secrets without a `SCOPE` never match implicitly |
+| `TOKEN` | Static bearer token (supports `getenv('VAR')`). Refused over plain `http://` to non-loopback hosts unless `ALLOW_HTTP true` is set |
+| `CA_FILE` | Path to a PEM CA bundle for server certificate verification (overrides `CA_FILE` from the secret) |
+| `DEFAULT_SCHEMA` | Schema prepended to unqualified table names (`prod.orders` or `USE prod; ... orders`) when not already qualified |
+| `READ_ONLY` | `true` or `false` (default `false`) — refuse statements that write to the attached server before contacting it |
+| `ALLOW_HTTP` | `true` or `false` (default `false`) — allow sending a bearer token over plain `http://` to a non-loopback host |
+
+- **Credentials and security**: Userinfo in the URL (`user:pass@host`) is refused; use `TOKEN` or `SECRET`. Tokens are redacted from errors, `EXPLAIN`, logs, and `duckdb_secrets()`. `CA_FILE` and the server URL are subject to `enable_external_access` and path lockdown. Not supported in WebAssembly.
+- **Lazy connections**: `ATTACH` contacts nobody. The first query or introspection call connects, verifies `/v1/server`, and reuses pooled connections across statements until `DETACH` or session end.
+- **Pass-through and rewriting**: Whole-statement queries and writes whose tables all belong to one attached server (with no local temporary tables, local views, local macros, session variables, or non-default result-affecting session settings) are rewritten at the token level to strip the catalog prefix and insert any active `DEFAULT_SCHEMA` or `USE` schema, preserving comments, literals, and bound parameters (`?`, `$1`, sent out-of-band as Arrow IPC). When a statement goes over whole, `now()`, `random()`, and other volatile functions, as well as server settings such as the time zone, are evaluated on the remote server rather than locally. Server error positions are mapped back to the original SQL text. `EXPLAIN` shows `Remote Query (name)` with the SQL that will be sent.
+- **Writes and transactions**: Writes (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `REFRESH MATERIALIZED VIEW`) pass through only as whole statements targeting one server; cross-source writes fail with `0A000`. Local access rules and `READ_ONLY` are checked before sending. `BEGIN` stays local; the first statement touching an attached server calls `POST /v1/transaction` (servers without `--allow-writes` fail instead of silently autocommitting). At most one database may be written per transaction, and an uncertain commit preserves SQLSTATE `08007`.
+- **Introspection and cancellation**: `SHOW TABLES`, `SHOW SCHEMAS`, `DESCRIBE`, `information_schema`, `duckdb_tables()`, and shell tab completion query `/v1/namespaces`, `/v1/tables`, and `/v1/schema`. An unreachable server does not break `information_schema` or `SHOW ALL TABLES` for other catalogs. Cancelling a local statement (Ctrl-C or `--query-timeout`) cancels the remote query via `DELETE /v1/query/<id>`, and results larger than `--memory` spill to local temporary files.
+
 ## Table name resolution and `--folder` mode
 
 Catalog sources apply in the following precedence order (later overrides earlier):

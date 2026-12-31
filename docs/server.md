@@ -29,12 +29,12 @@ print(pa.ipc.open_stream(reply).read_all())
 | Client | Use |
 |---|---|
 | [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Runs the engine in the same process when `uri` is omitted, or connects to `iceblood serve`. Parameters, transactions, cancellation, and parallel result streams |
-| [Python](python.md) and [Node.js](node.md) packages | Don't connect to a server; they run the engine themselves |
+| [Python](python.md) and [Node.js](node.md) packages | Run the engine locally, and can attach a remote `iceblood serve` with [`ATTACH ... (TYPE iceblood)`](storage.md#attached-iceblood-servers) |
 | [PostgreSQL clients](postgresql.md) | psql, psycopg, asyncpg, and other drivers, with `--pg-listen` |
 | [Arrow Flight SQL](flight.md) | Flight SQL's ADBC driver and `pyarrow.flight`, with `--flight-listen` |
 | [MCP](mcp.md) | AI models, at `/mcp` |
 | [HTTP](#http) | Any language with an Arrow library, including browsers |
-| [`iceblood` shell](shell.md) | Doesn't connect to a server; it runs the engine itself |
+| [`iceblood` shell](shell.md) | Runs the engine locally, and can attach a remote `iceblood serve` with [`ATTACH ... (TYPE iceblood)`](storage.md#attached-iceblood-servers) |
 
 ### ADBC driver
 

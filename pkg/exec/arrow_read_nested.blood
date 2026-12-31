@@ -1,0 +1,465 @@
+/// Nested Arrow columns (lists, maps, structs, variants) to `exec` byte-encoded nested rows.
+///
+/// Inverse of `arrow_nested.blood`: reads an Arrow nested array tree from a RecordBatch and packs
+/// each row into the byte format of `pkg/scan/nested.blood`, storing rows in a `parquet.StrTable`.
+namespace exec
+
+/// Decoded Arrow array tree for one nested column (or nested dictionary value array).
+priv struct RawNode {
+    priv len: u64,
+    priv nulls: bool,
+    priv valid: Vec<u64>,
+    priv kind: RawKind,
+}
+
+priv enum RawKind {
+    Null
+    /// Scalar values already decoded to `(Col, StrTable)`.
+    Scalar { col: Col, words: parquet.StrTable }
+    /// List / LargeList / FixedSizeList / Map. `offsets` has `len + 1` entries (for FixedSizeList,
+    /// `fixed_size` is `.Some(k)` and `offsets` is empty).
+    List { offsets: Vec<u64>, fixed_size: Option<u64>, child: std.Box<RawNode> }
+    /// Struct or Map entries struct (children each have length `>= len`).
+    Struct { children: Vec<RawNode> }
+    /// Parquet Variant (`metadata: Binary`, `value: Binary`).
+    Variant { meta_col: Col, meta_words: parquet.StrTable, val_col: Col, val_words: parquet.StrTable }
+    /// Dictionary indirection into a nested `RawNode`.
+    Dict { keys: Vec<u64>, target: std.Box<RawNode> }
+}
+
+// ---------------------------------------------------------------------------
+// Building `Vec<tabular.Part>` from Nested Arrow Schema
+// ---------------------------------------------------------------------------
+
+/// Builds the flat `tabular.Part` tree for a nested Arrow field.
+priv fn build_nested_parts(f: WireField) -> Vec<tabular.Part> fails { Error } {
+    let out: Vec<tabular.Part> = []
+    append_nested_part(f, true, mut out, 0)?
+    out
+}
+
+priv fn append_nested_part(f: WireField, root: bool, mut out: Vec<tabular.Part>, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail bad_arrow("nested type depth exceeds $MAX_DEPTH") }
+    let name: str = if root { "" } else { f.name.clone() }
+    if geo_part_of(f) is .Some(p) {
+        out.push(tabular.Part { name: move name, ..p })
+        return
+    }
+    if is_variant_field(f) {
+        out.push(tabular.Part { form: .Value, name: move name, typ: .Variant })
+        return
+    }
+    match unwrap_dict(f.typ) {
+        .List { item } | .LargeList { item } => {
+            let at: u64 = out.len()
+            let detail: str = list_length_detail(f.sql_type)
+            out.push(tabular.Part { form: .List, name: move name, detail: move detail })
+            append_nested_part(item.view(), false, mut out, depth + 1)?
+            out[at].size = out.len() - at
+        }
+        .FixedSizeList { item, size } => {
+            let at: u64 = out.len()
+            let detail: str = list_length_detail(f.sql_type)
+            if detail.len() == 0 && size > 0 { detail = "[$size]" }
+            out.push(tabular.Part { form: .List, name: move name, detail: move detail })
+            append_nested_part(item.view(), false, mut out, depth + 1)?
+            out[at].size = out.len() - at
+        }
+        .Map { entries } => {
+            let .Struct { fields } = entries.view().typ else { fail bad_arrow("Map entries must be Struct") }
+            if fields.len() != 2 { fail bad_arrow("Map entries Struct must have 2 fields") }
+            let at: u64 = out.len()
+            out.push(tabular.Part { form: .Map, name: move name })
+            append_nested_part(fields[0].clone(), false, mut out, depth + 1)?
+            append_nested_part(fields[1].clone(), false, mut out, depth + 1)?
+            out[at].size = out.len() - at
+        }
+        .Struct { fields } => {
+            let at: u64 = out.len()
+            let up: str = ascii_upper(f.sql_type.trim())
+            let is_tup: bool = up == "TUPLE" || up.starts_with("TUPLE(")
+            let is_uni: bool = (up == "UNION" || up.starts_with("UNION(")) && fields.len() >= 2 && unwrap_dict(fields[0].typ) == .Int64
+            let detail: str = if fields.len() == 0 && !is_tup { tabular.NO_FIELDS.clone() } else { "" }
+            out.push(tabular.Part { form: .Struct, name: move name, detail: move detail })
+            for i in 0..fields.len() {
+                let child: WireField = fields[i].clone()
+                if is_tup || (is_uni && i == 0) { child.name = "" }
+                append_nested_part(child, false, mut out, depth + 1)?
+            }
+            out[at].size = out.len() - at
+        }
+        _ => {
+            let (typ, detail) = leaf_part_type(f)?
+            out.push(tabular.Part { form: .Value, name: move name, typ: typ, detail: move detail })
+        }
+    }
+}
+
+/// Extracts a `[N]` fixed-list suffix from `iceblood:type` when present (e.g. `"[3]"` or `"INTEGER[3]"`).
+priv fn list_length_detail(sql_type: str) -> str {
+    let s: str = sql_type.trim()
+    if !s.ends_with("]") { return "" }
+    let b: [u8] = std.bytes.of_str(s)
+    let i: u64 = b.len() - 1
+    while i > 0 && b[i] != '[' { i -= 1 }
+    if b[i] != '[' { return "" }
+    let inner: str = s[i + 1..b.len() - 1]
+    if inner.len() == 0 { return "" }
+    let n: u64 = std.text.parse_u64(inner) catch { std.Malformed { .. } | std.Overflow { .. } => return "" }
+    if n == 0 { return "" }
+    "[$n]"
+}
+
+/// Maps a scalar Arrow leaf field (including `iceblood:type`) to `(tabular.Type, detail)` for a nested Part.
+priv fn leaf_part_type(f: WireField) -> (tabular.Type, str) fails { Error } {
+    let base: WireType = unwrap_dict(f.typ)
+    if f.sql_type.len() > 0 {
+        if nested_sql_leaf(base, f.sql_type) is .Some(pair) { return pair }
+    }
+    match base {
+        .Null => (.Unknown, "")
+        .Bool => (.Bool, "")
+        .Int8 => (.Long, "TINYINT")
+        .Int16 => (.Long, "SMALLINT")
+        .Int32 => (.Long, "INTEGER")
+        .Int64 => (.Long, "")
+        .UInt8 => (.Long, "UTINYINT")
+        .UInt16 => (.Long, "USMALLINT")
+        .UInt32 => (.Long, "UINTEGER")
+        .UInt64 => (.Decimal { precision: 20, scale: 0 }, "UBIGINT")
+        .Float32 => (.Double, "FLOAT")
+        .Float64 => (.Double, "")
+        .Date32 => (.Date, "")
+        .Time64Us => (.Time, "")
+        .Time64Ns => (.Long, "TIME_NS")
+        .Timestamp { unit, tz } => match unit {
+            .Second => if tz { (.TimestampTz, "") } else { (.Timestamp, "TIMESTAMP_S") }
+            .Millisecond => if tz { (.TimestampTz, "") } else { (.Timestamp, "TIMESTAMP_MS") }
+            .Microsecond => if tz { (.TimestampTz, "") } else { (.Timestamp, "") }
+            .Nanosecond => if tz { (.TimestampTzNs, "") } else { (.TimestampNs, "") }
+        }
+        .IntervalMdn => (.Interval, "")
+        .Decimal128 { precision, scale } => (.Decimal { precision: precision.to_u32(), scale: scale.to_u32() }, "")
+        .Utf8 | .LargeUtf8 | .Utf8View => (.Text, "")
+        .Binary | .LargeBinary => (.Binary, "")
+        .FixedSizeBinary { width } => if width == 16 { (.Uuid, "") } else { (.Binary, "") }
+        _ => fail bad_type("nested leaf \"${f.name}\""),
+    }
+}
+
+priv fn nested_sql_leaf(base: WireType, raw: str) -> Option<(tabular.Type, str)> {
+    let s: str = raw.trim()
+    let up: str = ascii_upper(s)
+    let text: bool = base is .Utf8 | .LargeUtf8 | .Utf8View
+    if up.starts_with("ENUM(") && s.ends_with(")") {
+        if !text { return .None }
+        let labels: Vec<str> = parse_quoted_list(s[5..s.len() - 1])?
+        let canon: str = "ENUM(${std.text.join(["'${l.replace("'", "''")}'" for l in labels], ", ")})"
+        return .Some((.Long, move canon))
+    }
+    match up {
+        "JSON" => if text { .Some((.Json, "")) } else { .None }
+        "UUID" => if text || base is .FixedSizeBinary { width: 16 } { .Some((.Uuid, "")) } else { .None }
+        "BIT" | "BITSTRING" => if text { .Some((.Text, "BIT")) } else { .None }
+        "TIME WITH TIME ZONE" | "TIMETZ" => if text { .Some((.Long, "TIME WITH TIME ZONE")) } else { .None }
+        "TIME_NS" => if text || base == .Time64Ns { .Some((.Long, "TIME_NS")) } else { .None }
+        "BIGNUM" | "VARINT" => if text { .Some((.Binary, "BIGNUM")) } else { .None }
+        "UHUGEINT" => if text { .Some((.Decimal { precision: 39, scale: 0 }, "UHUGEINT")) } else { .None }
+        "HUGEINT" | "INT128" => if is_wire_int(base) || text { .Some((.Decimal { precision: 39, scale: 0 }, "HUGEINT")) } else { .None }
+        "TINYINT" | "INT1" => if is_wire_int(base) || text { .Some((.Long, "TINYINT")) } else { .None }
+        "SMALLINT" | "INT2" | "SHORT" => if is_wire_int(base) || text { .Some((.Long, "SMALLINT")) } else { .None }
+        "INTEGER" | "INT" | "INT4" | "SIGNED" => if is_wire_int(base) || text { .Some((.Long, "INTEGER")) } else { .None }
+        "UTINYINT" | "UINT1" => if is_wire_int(base) || text { .Some((.Long, "UTINYINT")) } else { .None }
+        "USMALLINT" | "UINT2" => if is_wire_int(base) || text { .Some((.Long, "USMALLINT")) } else { .None }
+        "UINTEGER" | "UINT4" => if is_wire_int(base) || text { .Some((.Long, "UINTEGER")) } else { .None }
+        "UBIGINT" | "UINT8" => if is_wire_int(base) || text { .Some((.Decimal { precision: 20, scale: 0 }, "UBIGINT")) } else { .None }
+        "FLOAT" | "REAL" | "FLOAT4" => if base is .Float32 | .Float64 { .Some((.Double, "FLOAT")) } else { .None }
+        "TIMESTAMP_S" => if base is .Timestamp { tz: false, .. } { .Some((.Timestamp, "TIMESTAMP_S")) } else { .None }
+        "TIMESTAMP_MS" => if base is .Timestamp { tz: false, .. } { .Some((.Timestamp, "TIMESTAMP_MS")) } else { .None }
+        "REGCLASS" => if base == .Int64 { .Some((.Long, "REGCLASS")) } else { .None }
+        "REGTYPE" => if base == .Int64 { .Some((.Long, "REGTYPE")) } else { .None }
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading Nested Arrow Arrays into `RawNode`
+// ---------------------------------------------------------------------------
+
+priv fn decode_nested_column(
+    mut r: ArrowReader, message: [u8], mut cur: BatchCursor,
+    f: WireField, parts: [tabular.Part], expected: u64, logical: Type,
+) -> (Col, parquet.StrTable) fails { Error } {
+    let root: RawNode = read_raw_node(mut r, message, mut cur, f, 0)?
+    if root.len != expected { fail bad_arrow("nested column \"${f.name}\" length ${root.len} != batch length $expected") }
+    if expected == 0 {
+        return (Col { typ: logical, vals: [], nulls: false, valid: [] }, empty_words())
+    }
+    charge_out(mut cur, mul_checked(expected, 8)?)?
+    let bytes: Vec<u8> = []
+    let ends: Vec<u64> = []
+    let vals: Vec<i64> = Vec.filled<i64>(expected, 0)
+    let out_nulls: bool = root.nulls
+    let out_valid: Vec<u64> = root.valid.clone()
+    let row_buf: Vec<u8> = []
+    for i in 0..expected {
+        if out_nulls && !bit(out_valid, i) { continue }
+        row_buf.clear()
+        let limit: u64 = std.num.min(MAX_NESTED_OUT, cur.out_room)
+        let ok: bool = pack_node(parts, 0, root, i, true, limit, mut row_buf)?
+        if !ok {
+            if !out_nulls {
+                charge_out(mut cur, mul_checked((expected + 63) / 64, 8)?)?
+                out_nulls = true
+                out_valid = ones(expected)
+            }
+            out_valid[i >> 6] = out_valid[i >> 6] & ~(1u64 << (i & 63))
+            continue
+        }
+        if add_checked(bytes.len(), row_buf.len())? > MAX_NESTED_OUT {
+            fail bad_overflow("nested column assembled size exceeds limit")
+        }
+        charge_out(mut cur, add_checked(row_buf.len(), 8)?)?
+        bytes.push_bytes(row_buf)
+        vals[i] = ends.len().to_i64()
+        ends.push(bytes.len())
+    }
+    let tbl: parquet.StrTable = parquet.StrTable.of(move bytes, move ends)
+    tbl.repeats = true
+    (Col { typ: logical, vals: move vals, nulls: out_nulls, valid: move out_valid }, move tbl)
+}
+
+priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f: WireField, depth: u64) -> RawNode fails { Error } {
+    if depth > MAX_DEPTH { fail bad_arrow("nested depth exceeds $MAX_DEPTH") }
+    if is_variant_field(f) {
+        return read_raw_variant(mut r, message, mut cur, f)?
+    }
+    if f.typ is .Dictionary { key, id, value } {
+        let base: WireType = value.view().to_owned()
+        if base is .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Map { .. } | .Struct { .. } {
+            let (n, declared_nulls) = next_node(mut cur)?
+            let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
+            let kb: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, key.byte_width())?)?
+            let .Some(didx) = find_decoded_dict(r.dicts, cur.stream, id) else { fail bad_arrow("dictionary id $id missing") }
+            let .Some(target) = r.dicts[didx].raw_nested.clone() else { fail bad_arrow("dictionary id $id is not nested") }
+            charge_out(mut cur, mul_checked(n, 8)?)?
+            let keys: Vec<u64> = read_dict_keys(buf_view(kb, message), key, n, nulls, valid, target.len)?
+            return RawNode { len: n, nulls: nulls, valid: move valid, kind: .Dict { keys: move keys, target: std.Box.new(move target) } }
+        }
+    }
+    match f.typ {
+        .Null => {
+            let (n, _) = next_node(mut cur)?
+            let nw: u64 = if n > 0 { (n + 63) / 64 } else { 0 }
+            charge_out(mut cur, add_checked(mul_checked(nw, 8)?, n)?)?
+            let valid: Vec<u64> = if n > 0 { Vec.filled<u64>(nw, 0) } else { [] }
+            RawNode { len: n, nulls: n > 0, valid: move valid, kind: .Null }
+        }
+        .List { item } | .LargeList { item } => {
+            let large: bool = f.typ is .LargeList { .. }
+            let (n, declared_nulls) = next_node(mut cur)?
+            let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
+            let ob: Buf = read_offsets_buf(mut r, message, mut cur, n, large)?
+            let child: RawNode = read_raw_node(mut r, message, mut cur, item.view(), depth + 1)?
+            let offsets_slice: [u8] = buf_view(ob, message)
+            validate_offsets(offsets_slice, n, child.len, large)?
+            charge_out(mut cur, mul_checked(add_checked(n, 1)?, 8)?)?
+            let offsets: Vec<u64> = unpack_list_offsets(offsets_slice, n, large)
+            RawNode { len: n, nulls: nulls, valid: move valid, kind: .List { offsets: move offsets, fixed_size: .None, child: std.Box.new(move child) } }
+        }
+        .FixedSizeList { item, size } => {
+            let (n, declared_nulls) = next_node(mut cur)?
+            let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
+            if size == 0 { charge_out(mut cur, mul_checked(n, 4)?)? }
+            let child: RawNode = read_raw_node(mut r, message, mut cur, item.view(), depth + 1)?
+            if child.len < mul_checked(n, size)? { fail bad_arrow("FixedSizeList child too short") }
+            RawNode { len: n, nulls: nulls, valid: move valid, kind: .List { offsets: [], fixed_size: .Some(size), child: std.Box.new(move child) } }
+        }
+        .Map { entries } => {
+            let (n, declared_nulls) = next_node(mut cur)?
+            let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
+            let ob: Buf = read_offsets_buf(mut r, message, mut cur, n, false)?
+            let child: RawNode = read_raw_node(mut r, message, mut cur, entries.view(), depth + 1)?
+            let offsets_slice: [u8] = buf_view(ob, message)
+            validate_offsets(offsets_slice, n, child.len, false)?
+            charge_out(mut cur, mul_checked(add_checked(n, 1)?, 8)?)?
+            let offsets: Vec<u64> = unpack_list_offsets(offsets_slice, n, false)
+            RawNode { len: n, nulls: nulls, valid: move valid, kind: .List { offsets: move offsets, fixed_size: .None, child: std.Box.new(move child) } }
+        }
+        .Struct { fields } => {
+            let (n, declared_nulls) = next_node(mut cur)?
+            let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
+            if fields.len() == 0 { charge_out(mut cur, mul_checked(n, 4)?)? }
+            let kids: Vec<RawNode> = Vec.with_capacity<RawNode>(fields.len())
+            for cf in fields {
+                let k: RawNode = read_raw_node(mut r, message, mut cur, cf, depth + 1)?
+                if k.len < n { fail bad_arrow("Struct child shorter than parent") }
+                kids.push(move k)
+            }
+            RawNode { len: n, nulls: nulls, valid: move valid, kind: .Struct { children: move kids } }
+        }
+        _ => read_raw_scalar_leaf(mut r, message, mut cur, f)?
+    }
+}
+
+priv fn read_raw_variant(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f: WireField) -> RawNode fails { Error } {
+    let .Struct { fields } = unwrap_dict(f.typ) else { fail bad_arrow("Variant must be Struct") }
+    let (n, declared_nulls) = next_node(mut cur)?
+    let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
+    let (mc, mw) = decode_scalar_wire(mut r, message, mut cur, fields[0].clone(), .Blob, .Blob, n)?
+    let (vc, vw) = decode_scalar_wire(mut r, message, mut cur, fields[1].clone(), .Blob, .Blob, n)?
+    RawNode { len: n, nulls: nulls, valid: move valid, kind: .Variant { meta_col: move mc, meta_words: move mw, val_col: move vc, val_words: move vw } }
+}
+
+priv fn read_raw_scalar_leaf(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f: WireField) -> RawNode fails { Error } {
+    // Peek next FieldNode length by peeking cur.nodes, then decode with decode_scalar_wire.
+    let at: u64 = mul_checked(cur.node, 16)?
+    if add_checked(at, 16)? > cur.nodes.len() { fail bad_arrow("missing FieldNode for nested leaf") }
+    let len_i: i64 = std.bytes.load_i64_le(cur.nodes, at)
+    if len_i < 0 || len_i.to_u64() > MAX_BATCH_ROWS { fail bad_arrow("nested leaf length out of range") }
+    let n: u64 = len_i.to_u64()
+    let def_typ: Type = default_scalar_type(f.typ) ?? .Null
+    let local_enums: Vec<Vec<str>> = []
+    let (logical, enum_idx, convert): (Type, Option<u32>, bool) = if f.sql_type.len() > 0 {
+        resolve_sql_override(f.typ, f.sql_type, mut local_enums) ?? (def_typ, .None, false)
+    } else { (def_typ, .None, false) }
+    let (col, words) = decode_scalar_wire(mut r, message, mut cur, f, logical, logical.kept(), n)?
+    let (final_col, final_words) = if convert {
+        let spec = ColSpec { field: f.clone(), logical: logical, kept: logical.kept(), nested_tree: false, enum_idx: enum_idx, convert: true }
+        convert_scalar_column(mut cur, move col, move words, spec, local_enums)?
+    } else { (move col, move words) }
+    let nulls: bool = final_col.nulls
+    let valid: Vec<u64> = final_col.valid.clone()
+    RawNode { len: n, nulls: nulls, valid: move valid, kind: .Scalar { col: move final_col, words: move final_words } }
+}
+
+priv fn unpack_list_offsets(src: [u8], n: u64, large: bool) -> Vec<u64> {
+    if n == 0 && src.len() == 0 { return [0] }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n + 1)
+    for i in 0..n + 1 { out.push(load_off(src, i, large)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Serializing `RawNode` Rows to `scan/nested.blood` Wire Format
+// ---------------------------------------------------------------------------
+
+/// Appends row `row` of `node` (described by `parts[part_idx]`) into `out`.
+/// When `root` is true, omits the leading 1-byte presence tag (caller handles root nullness)
+/// and returns false if the value resolves to null (e.g. via a dictionary null entry).
+priv fn pack_node(parts: [tabular.Part], part_idx: u64, node: RawNode, row: u64, root: bool, limit: u64, mut out: Vec<u8>) -> bool fails { Error } {
+    if out.len() > limit { fail bad_overflow("nested value exceeds size limit") }
+    if node.nulls && !bit(node.valid, row) {
+        if !root { out.push(0) }
+        return false
+    }
+    match node.kind {
+        .Null => {
+            if !root { out.push(0) }
+            false
+        }
+        .Dict { keys, target } => pack_node(parts, part_idx, target.view(), keys[row], root, limit, mut out)?
+        .Variant { meta_col, meta_words, val_col, val_words } => {
+            if !meta_col.has(row) || !val_col.has(row) { fail bad_arrow("Variant metadata or value is null") }
+            let meta: [u8] = meta_words.at(meta_col.vals[row].to_u64())
+            let val: [u8] = val_words.at(val_col.vals[row].to_u64())
+            let comb_len: u64 = add_checked(meta.len(), val.len())?
+            if add_checked(out.len(), comb_len)? > limit { fail bad_overflow("nested Variant exceeds size limit") }
+            let combined: Vec<u8> = Vec.with_capacity<u8>(comb_len)
+            combined.push_bytes(meta)
+            combined.push_bytes(val)
+            if !variant.is_sound(combined) || variant.names_of(combined).end != meta.len() {
+                fail bad_arrow("invalid Parquet Variant bytes")
+            }
+            if !root {
+                out.push(1)
+                push_u32_le(mut out, combined.len().to_u32())
+            }
+            out.push_bytes(combined)
+            true
+        }
+        .Scalar { col, words } => {
+            if !col.has(row) {
+                if !root { out.push(0) }
+                return false
+            }
+            if !root { out.push(1) }
+            let p: view tabular.Part = parts[part_idx]
+            if p.typ.is_bytes() {
+                let s: [u8] = words.at(col.vals[row].to_u64())
+                if s.len() > 0xffff_ffff || add_checked(out.len(), add_checked(s.len(), 4)?)? > limit { fail bad_overflow("nested string exceeds size limit") }
+                push_u32_le(mut out, s.len().to_u32())
+                out.push_bytes(s)
+            } else if scan.is_long(p.typ) {
+                let w: Wide = col.at(row)
+                push_i64_le(mut out, w.lo.to_i64())
+                push_i64_le(mut out, w.hi)
+            } else {
+                let w: Wide = col.at(row)
+                let .Some(v) = w.narrow() else { fail bad_overflow("nested decimal value exceeds 64 bits") }
+                push_i64_le(mut out, v)
+            }
+            true
+        }
+        .Struct { children } => {
+            if !root { out.push(1) }
+            let inner: Vec<u64> = tabular.parts_of(parts, part_idx)
+            if inner.len() != children.len() { fail bad_arrow("Struct child count mismatch") }
+            for k in 0..children.len() {
+                let _ = pack_node(parts, inner[k], children[k], row, false, limit, mut out)?
+            }
+            true
+        }
+        .List { offsets, fixed_size, child } => {
+            let (from, to): (u64, u64) = match fixed_size {
+                .Some(sz) => (row * sz, (row + 1) * sz)
+                .None => (offsets[row], offsets[row + 1])
+            }
+            let count: u64 = to - from
+            if count > 0xffff_ffff { fail bad_overflow("list length exceeds 2^32") }
+            // Check fixed-size list constraint if `iceblood:type` declared `[N]`.
+            let p: view tabular.Part = parts[part_idx]
+            if p.form == .List && p.detail.starts_with("[") && p.detail.ends_with("]") {
+                let want: u64 = std.text.parse_u64(p.detail[1..p.detail.len() - 1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                if want > 0 && count != want { fail bad_arrow("fixed-size list length $count != $want") }
+            }
+            if !root { out.push(1) }
+            push_u32_le(mut out, count.to_u32())
+            if p.form == .Map {
+                pack_map_entries(parts, part_idx, child.view(), from, to, limit, mut out)?
+            } else {
+                let elem_part: u64 = part_idx + 1
+                for j in from..to {
+                    let _ = pack_node(parts, elem_part, child.view(), j, false, limit, mut out)?
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn pack_map_entries(parts: [tabular.Part], map_part: u64, entries: RawNode, from: u64, to: u64, limit: u64, mut out: Vec<u8>) -> () fails { Error } {
+    let inner: Vec<u64> = tabular.parts_of(parts, map_part)
+    if inner.len() != 2 { fail bad_arrow("Map must have key and value parts") }
+    let .Struct { children } = entries.kind else { fail bad_arrow("Map entries must be Struct") }
+    if children.len() != 2 { fail bad_arrow("Map entries Struct must have 2 children") }
+    for j in from..to {
+        if entries.nulls && !bit(entries.valid, j) { fail bad_arrow("Map entry struct cannot be null") }
+        let _ = pack_node(parts, inner[0], children[0], j, false, limit, mut out)?
+        let _ = pack_node(parts, inner[1], children[1], j, false, limit, mut out)?
+    }
+}
+
+@inline(always)
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+@inline(always)
+priv fn push_i64_le(mut out: Vec<u8>, v: i64) {
+    let u: u64 = v.to_u64()
+    for s in 0..8 { out.push(((u >> (s * 8).to_u32()) & 0xff).to_u8()) }
+}
