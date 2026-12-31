@@ -1,0 +1,550 @@
+/// Correlated `WITH` queries shared across their readers. Each is bound once as an unflattened
+/// [[SharedQuery]] with `outer = true`, inlined if read once (unless `MATERIALIZED`), and otherwise
+/// flattened once per distinct outer domain in [[given]] so chains of correlated CTEs stay linear.
+namespace engine
+
+/// A correlated CTE already flattened for one outer domain (`domain`).
+priv struct FlatCte {
+    /// Original correlated CTE slot in [[Binder.shared]].
+    priv orig: u64,
+    /// Domain shared query (`Given.query`) it was flattened for.
+    priv domain: u64,
+    /// Positions in `g.outer` when `volatile` is true (empty when non-volatile).
+    priv at: Vec<u64>,
+    /// Whether the CTE calls volatile functions (`random()`, `nextval`, `uuid`).
+    priv volatile: bool,
+    /// Flattened shared query slot in [[Binder.shared]].
+    priv flat: u64,
+    /// Outer-value columns produced by `flat` (aligned with `around` when non-volatile, or `g.outer` when volatile).
+    priv flat_d: Vec<u64>,
+    /// Column ID remapping if `orig` was cloned with fresh IDs for another domain.
+    priv renamed: Vec<(u64, u64)>,
+}
+
+/// A projected distinct sub-domain cached from `(parent, at)`.
+priv struct FlatDomain {
+    priv parent: u64,
+    priv at: Vec<u64>,
+    priv query: u64,
+    priv from: Vec<u64>,
+}
+
+/// Whether `p` calls volatile functions directly or through an unflattened correlated CTE.
+priv fn draws_in_b(b: Binder, p: Plan) -> bool {
+    if !b.has_outer_cte { return draws_in(p) }
+    if draws_in(p) { return true }
+    has_drawing_outer_cte(b, p)
+}
+
+priv fn has_drawing_outer_cte(b: Binder, p: Plan) -> bool {
+    if p is .Shared { query, .. } && query < b.shared.len() && b.shared[query].outer && b.shared[query].draws { return true }
+    for i in p.inputs() { if has_drawing_outer_cte(b, i) { return true } }
+    false
+}
+
+/// Whether `p` references any unflattened correlated CTE.
+priv fn has_outer_cte(b: Binder, p: Plan) -> bool {
+    if !b.has_outer_cte { return false }
+    if p is .Shared { query, .. } && query < b.shared.len() && b.shared[query].outer { return true }
+    for i in p.inputs() { if has_outer_cte(b, i) { return true } }
+    false
+}
+
+/// Whether `p` runs per outer row, accounting for volatile correlated CTEs.
+priv fn runs_each_b(b: Binder, p: Plan) -> bool { p.outer_columns().len() > 0 || draws_in_b(b, p) }
+
+/// Whether `p` produces at least one row for every row of its outer domain `g`.
+priv fn preserves_all_g(p: Plan) -> bool {
+    match p {
+        .One => true,
+        .Join { left, join, .. } => (join.kind is .Left | .Mark) && preserves_all_g(left),
+        _ => false,
+    }
+}
+
+/// Whether `p` has outer columns and all of them belong to `g.outer`.
+priv fn right_outer_in_g(p: Plan, g: Given) -> bool {
+    let out: Vec<u64> = p.outer_columns()
+    out.len() > 0 && out.all(|c: u64| -> bool { g.outer.contains(c) })
+}
+
+/// Whether `at` is `[0, 1, ..., n - 1]`.
+priv fn is_full_domain(at: Vec<u64>, n: u64) -> bool {
+    if at.len() != n { return false }
+    for i in 0..n { if at[i] != i { return false } }
+    true
+}
+
+priv fn around_pos(around: Vec<(u64, u64)>, id: u64) -> Option<u64> {
+    for i in 0..around.len() { if around[i].0 == id { return .Some(i) } }
+    .None
+}
+
+priv fn lookup_renamed(renamed: Vec<(u64, u64)>, id: u64) -> u64 {
+    for (old, fresh) in renamed { if old == id { return fresh } }
+    id
+}
+
+/// Counts readers of correlated CTE `q` in `p`, and whether any reader sits inside a recursion's step.
+priv fn count_readers_in(p: Plan, q: u64, in_step: bool, mut count: u64, mut in_rec: bool) {
+    match p {
+        .Shared { query, .. } => {
+            if query == q {
+                count += 1
+                if in_step { in_rec = true }
+            }
+        }
+        .Recurse { base, step, cycle, .. } => {
+            count_readers_in(base, q, in_step, mut count, mut in_rec)
+            count_readers_in(step, q, true, mut count, mut in_rec)
+            if cycle.keyed is .Some(k) {
+                count_readers_in(k.view().fold, q, true, mut count, mut in_rec)
+                count_readers_in(k.view().merge, q, true, mut count, mut in_rec)
+            }
+            for u in cycle.unseen { count_readers_in(u, q, true, mut count, mut in_rec) }
+        }
+        _ => { for i in p.inputs() { count_readers_in(i, q, in_step, mut count, mut in_rec) } }
+    }
+}
+
+/// Collects column IDs read anywhere in `p` outside the reader filter for CTE `q`.
+priv fn used_outside_reader(p: Plan, q: u64, mut out: Vec<u64>) {
+    if p is .Filter { input: .Shared { query, .. }, .. } && query == q { return }
+    for e in own_expressions(p) { e.columns(mut out) }
+    for i in p.inputs() { used_outside_reader(i, q, mut out) }
+}
+
+/// Replaces the single reader of correlated CTE `q` in `p` with a projection over `body`.
+priv fn inline_reader(b: Binder, p: Plan, q: u64, body: Plan, around: Vec<(u64, u64)>, used: Vec<u64>) -> Option<Plan> {
+    if p is .Filter { input: .Shared { query, ids, from }, all } && query == q {
+        let items: Vec<(u64, exec.Ex)> = []
+        for i in 0..ids.len() {
+            if around_pos(around, from[i]) is .Some(r) {
+                if used.contains(ids[i]) { items.push((ids[i], all[r].args[1].clone())) }
+            } else {
+                items.push((ids[i], col(b, from[i])))
+            }
+        }
+        return .Some(Plan.Project { input: body.clone(), items: move items })
+    }
+    let kids: Vec<Plan> = p.inputs()
+    for i in 0..kids.len() {
+        if inline_reader(b, kids[i], q, body, around, used) is .Some(next) {
+            kids[i] = move next
+            return .Some(p.over(move kids))
+        }
+    }
+    .None
+}
+
+/// Discards unread correlated CTEs of the closing scope, and inlines single-reader default ones
+/// (when not inside a recursion's step) so `free`, `reads_last` and `of_all_keys` still see them.
+priv fn finish_outer_ctes(mut b: Binder, scope_ctes: Vec<CteName>, mut plan: Plan) {
+    if !b.has_outer_cte { return }
+    let mine: Vec<u64> = [c.query for c in scope_ctes if c.again.len() == 0 && c.query < b.shared.len() && b.shared[c.query].outer]
+    if mine.len() == 0 { return }
+    for idx in 0..mine.len() {
+        let q: u64 = mine[mine.len() - 1 - idx]
+        let count: u64 = 0
+        let in_rec: bool = false
+        count_readers_in(plan, q, false, mut count, mut in_rec)
+        for j in q + 1..b.shared.len() {
+            if b.shared[j].outer { count_readers_in(b.shared[j].plan, q, false, mut count, mut in_rec) }
+        }
+        if count == 0 {
+            b.shared[q].plan = .One
+            b.shared[q].outer = false
+            b.shared[q].around = []
+            continue
+        }
+        if count == 1 && !b.shared[q].materialized && !in_rec {
+            let body: Plan = b.shared[q].plan.clone()
+            let around: Vec<(u64, u64)> = b.shared[q].around.clone()
+            let used: Vec<u64> = []
+            used_outside_reader(plan, q, mut used)
+            if inline_reader(b, plan, q, body, around, used) is .Some(next) {
+                plan = move next
+                b.shared[q].plan = .One
+                b.shared[q].outer = false
+                b.shared[q].around = []
+                continue
+            }
+            for j in q + 1..b.shared.len() {
+                if !b.shared[j].outer { continue }
+                let jused: Vec<u64> = []
+                used_outside_reader(b.shared[j].plan, q, mut jused)
+                if inline_reader(b, b.shared[j].plan, q, body, around, jused) is .Some(next) {
+                    b.shared[j].plan = move next
+                    if b.shared[j].ordered.len() > 0 {
+                        let oused: Vec<u64> = []
+                        used_outside_reader(b.shared[j].ordered[0].0, q, mut oused)
+                        if inline_reader(b, b.shared[j].ordered[0].0, q, body, around, oused) is .Some(onext) {
+                            b.shared[j].ordered[0].0 = move onext
+                        }
+                    }
+                    b.shared[q].plan = .One
+                    b.shared[q].outer = false
+                    b.shared[q].around = []
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Distinct values of the columns `[g.from[i] for i in at]` of `g.query`, cached per `(g.query, at)`.
+priv fn project_domain(mut b: Binder, g: Given, at: Vec<u64>) -> (u64, Vec<u64>) {
+    for d in b.flat_domains {
+        if d.parent == g.query && d.at == at { return (d.query, d.from.clone()) }
+    }
+    let mine: Vec<u64> = copies(mut b, [g.outer[i] for i in at])
+    let keys: Vec<(u64, exec.Ex)> = [(new_column(mut b, "", b.columns[c].typ), col(b, c)) for c in mine]
+    let from: Vec<u64> = [id for (id, _) in keys]
+    let values: Plan = Plan.Aggregate {
+        input: Plan.Shared { query: g.query, ids: move mine, from: [g.from[i] for i in at] },
+        agg: AggInfo { keys: move keys, aggs: [] },
+    }
+    let q: u64 = share(mut b, values)
+    b.flat_domains.push(FlatDomain { parent: g.query, at: at.clone(), query: q, from: from.clone() })
+    (q, move from)
+}
+
+/// Looks up an already-flattened non-volatile CTE in `b.flat_ctes` for `(q, g, at)`.
+priv fn find_flat_nonvolatile(b: Binder, q: u64, g: Given, at: Vec<u64>) -> Option<FlatCte> {
+    let dom: Option<u64> = if is_full_domain(at, g.outer.len()) {
+        .Some(g.query)
+    } else {
+        let found: Option<u64> = .None
+        for d in b.flat_domains { if d.parent == g.query && d.at == at { found = .Some(d.query); break } }
+        found
+    }
+    let .Some(sub_q) = dom else { return .None }
+    for entry in b.flat_ctes {
+        if !entry.volatile && entry.orig == q && entry.domain == sub_q { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+/// Extracts `g.outer` positions for each `same(around_id, cur_o)` in `alike`, or `.None` if any lies outside `g.outer`.
+priv fn reader_positions(alike: Vec<exec.Ex>, g: Given) -> Option<Vec<u64>> {
+    let at: Vec<u64> = []
+    for e in alike {
+        if e.args.len() != 2 || e.args[1].op != .Col { return .None }
+        let cur: u64 = e.args[1].v.to_u64()
+        let idx: u64 = g.outer.find_index(|o: u64| -> bool { o == cur })?
+        at.push(idx)
+    }
+    .Some(move at)
+}
+
+/// Rewrites readers in `p` of non-volatile correlated CTEs already flattened for `g` to read
+/// their flattened shared queries directly, so nested dependent joins reuse them.
+priv fn reuse_flat_ctes(b: Binder, p: Plan, g: Given) -> Plan {
+    if p is .Filter { input: .Shared { query, ids, from }, all } && query < b.shared.len() && b.shared[query].outer && !b.shared[query].draws {
+        if reader_positions(all, g) is .Some(at) {
+            if find_flat_nonvolatile(b, query, g, at) is .Some(entry) {
+                let around: view Vec<(u64, u64)> = b.shared[query].around
+                let new_from: Vec<u64> = []
+                for f in from {
+                    if around_pos(around, f) is .Some(r) {
+                        new_from.push(entry.flat_d[r])
+                    } else {
+                        new_from.push(lookup_renamed(entry.renamed, f))
+                    }
+                }
+                return Plan.Filter { input: Plan.Shared { query: entry.flat, ids: ids.clone(), from: move new_from }, all: all.clone() }
+            }
+        }
+    }
+    let kids: Vec<Plan> = p.inputs()
+    if kids.len() == 0 { return p.clone() }
+    p.over([reuse_flat_ctes(b, k, g) for k in kids])
+}
+
+/// Flattens correlated CTE `q` for `g` (or reuses its cached flattened query) and returns
+/// the reader plan for `Filter(Shared(q, ids, from), alike)` along with its domain columns.
+priv fn given_outer_cte(mut b: Binder, q: u64, ids: Vec<u64>, from: Vec<u64>, alike: Vec<exec.Ex>, g: Given) -> (Plan, Vec<u64>) fails { exec.Error } {
+    let .Some(at) = reader_positions(alike, g) else { fail unsupported(TOO_CORRELATED) }
+    let draws: bool = b.shared[q].draws
+    let exact: bool = is_full_domain(at, g.outer.len())
+    let entry: FlatCte = flatten_outer_cte(mut b, q, at, draws, exact, g)?
+    let around: Vec<(u64, u64)> = b.shared[q].around.clone()
+    let d: Vec<u64> = copies(mut b, g.outer)
+    if exact || draws {
+        // `entry.flat` already carries every column of `g.outer` in `entry.flat_d`.
+        let clean_ids: Vec<u64> = []
+        let clean_from: Vec<u64> = []
+        let items: Vec<(u64, exec.Ex)> = []
+        for i in 0..ids.len() {
+            if around_pos(around, from[i]) is .Some(r) {
+                items.push((ids[i], col(b, d[at[r]])))
+            } else {
+                clean_ids.push(ids[i])
+                clean_from.push(lookup_renamed(entry.renamed, from[i]))
+                items.push((ids[i], col(b, ids[i])))
+            }
+        }
+        clean_ids.append_copy(d)
+        clean_from.append_copy(entry.flat_d)
+        for c in d { items.push((c, col(b, c))) }
+        let base: Plan = Plan.Shared { query: entry.flat, ids: move clean_ids, from: move clean_from }
+        return (Plan.Project { input: move base, items: move items }, move d)
+    }
+    let new_from: Vec<u64> = []
+    for f in from {
+        if around_pos(around, f) is .Some(r) {
+            new_from.push(entry.flat_d[r])
+        } else {
+            new_from.push(lookup_renamed(entry.renamed, f))
+        }
+    }
+    let on: Vec<exec.Ex> = [same(b, d[at[r]], alike[r].args[0].v.to_u64()) for r in 0..at.len()]
+    let rows: Plan = Plan.Shared { query: entry.flat, ids: ids.clone(), from: move new_from }
+    (Plan.Join { left: Plan.Shared { query: g.query, ids: d.clone(), from: g.from.clone() }, right: move rows, join: JoinInfo { kind: .Inner, on: move on } }, move d)
+}
+
+/// Finds or builds the [[FlatCte]] for `(q, at, draws, g)`.
+priv fn flatten_outer_cte(mut b: Binder, q: u64, at: Vec<u64>, draws: bool, exact: bool, g: Given) -> FlatCte fails { exec.Error } {
+    if !draws {
+        let (sub_q, sub_from): (u64, Vec<u64>) = if exact { (g.query, g.from.clone()) } else { project_domain(mut b, g, at) }
+        for e in b.flat_ctes {
+            if !e.volatile && e.orig == q && e.domain == sub_q { return e.clone() }
+        }
+        let (body, renamed): (Plan, Vec<(u64, u64)>) = take_cte_body(mut b, q)
+        let own = Given { query: sub_q, from: move sub_from, outer: [o for (_, o) in b.shared[q].around] }
+        let (flat_plan, flat_d) = given(mut b, body, own)?
+        let flat_q: u64 = share(mut b, flat_plan)
+        let made = FlatCte { orig: q, domain: sub_q, at: [], volatile: false, flat: flat_q, flat_d: move flat_d, renamed: move renamed }
+        b.flat_ctes.push(made.clone())
+        return made
+    }
+    for e in b.flat_ctes {
+        if e.volatile && e.orig == q && e.domain == g.query && e.at == at { return e.clone() }
+    }
+    let (body, renamed): (Plan, Vec<(u64, u64)>) = take_cte_body(mut b, q)
+    let own_outer: Vec<u64> = [new_column(mut b, "", b.columns[o].typ) for o in g.outer]
+    for i in 0..at.len() { own_outer[at[i]] = b.shared[q].around[i].1 }
+    let own = Given { query: g.query, from: g.from.clone(), outer: move own_outer }
+    let (flat_plan, flat_d) = given(mut b, body, own)?
+    let flat_q: u64 = share(mut b, flat_plan)
+    let made = FlatCte { orig: q, domain: g.query, at: at.clone(), volatile: true, flat: flat_q, flat_d: move flat_d, renamed: move renamed }
+    b.flat_ctes.push(made.clone())
+    made
+}
+
+/// Returns `b.shared[q].plan` on its first flattening, or a fresh-ID clone if flattened for a second domain.
+priv fn take_cte_body(mut b: Binder, q: u64) -> (Plan, Vec<(u64, u64)>) {
+    if !b.shared[q].used {
+        b.shared[q].used = true
+        return (b.shared[q].plan.clone(), [])
+    }
+    let plan: Plan = b.shared[q].plan.clone()
+    fresh_plan(mut b, plan)
+}
+
+/// Collects every column ID defined by operators in `p` (not outer columns).
+priv fn collect_defined(p: Plan, mut out: Vec<u64>) {
+    if !(p is .Filter { .. } | .Cut { .. } | .Secure { .. } | .Sort { .. }) {
+        for id in p.outputs() { if !out.contains(id) { out.push(id) } }
+    }
+    if p is .Scan { extra, .. } {
+        for (id, _) in extra { if !out.contains(id) { out.push(id) } }
+    }
+    if p is .Recurse { step_ids, .. } {
+        for id in step_ids { if !out.contains(id) { out.push(id) } }
+    }
+    if p is .Match { spec, .. } {
+        for (id, _, _) in spec.shifts { if !out.contains(id) { out.push(id) } }
+        for c in spec.cells { if !out.contains(c.id) { out.push(c.id) } }
+    }
+    for i in p.inputs() { collect_defined(i, mut out) }
+}
+
+/// Clones `p` with fresh column IDs for every defined column (and fresh cycle tables for any nested
+/// recursion) so two domains flattening the same correlated CTE never share internal column IDs.
+priv fn fresh_plan(mut b: Binder, p: Plan) -> (Plan, Vec<(u64, u64)>) {
+    let defined: Vec<u64> = []
+    collect_defined(p, mut defined)
+    let to_ids: Vec<u64> = []
+    let to_ex: Vec<exec.Ex> = []
+    let pairs: Vec<(u64, u64)> = []
+    for old in defined {
+        let info: ColumnInfo = b.columns[old].clone()
+        let id: u64 = new_column(mut b, info.name, info.typ)
+        passed_on(mut b, old, id)
+        to_ids.push(id)
+        to_ex.push(exec.Ex.col(id, info.typ))
+        pairs.push((old, id))
+    }
+    let qmap: Vec<(u64, u64)> = []
+    let cloned: Plan = rewrite_fresh(mut b, p, defined, to_ids, to_ex, mut qmap)
+    (move cloned, move pairs)
+}
+
+priv fn fresh_id(id: u64, from: Vec<u64>, to: Vec<u64>) -> u64 {
+    for i in 0..from.len() { if from[i] == id { return to[i] } }
+    id
+}
+
+priv fn fresh_ids(ids: Vec<u64>, from: Vec<u64>, to: Vec<u64>) -> Vec<u64> {
+    [fresh_id(id, from, to) for id in ids]
+}
+
+priv fn fresh_q(q: u64, qmap: Vec<(u64, u64)>) -> u64 {
+    for (old, fresh) in qmap { if old == q { return fresh } }
+    q
+}
+
+priv fn fresh_keys(keys: Vec<exec.SortKey>, from: Vec<u64>, to: Vec<u64>) -> Vec<exec.SortKey> {
+    let out: Vec<exec.SortKey> = keys.clone()
+    for i in 0..out.len() { out[i].id = fresh_id(out[i].id, from, to) }
+    out
+}
+
+priv fn fresh_window(w: exec.WindowCall, from: Vec<u64>, to: Vec<u64>) -> exec.WindowCall {
+    let c: exec.WindowCall = w.clone()
+    c.id = fresh_id(c.id, from, to)
+    c.args = fresh_ids(c.args, from, to)
+    c.fallback = fresh_ids(c.fallback, from, to)
+    c.partition = fresh_ids(c.partition, from, to)
+    c.order = fresh_keys(c.order, from, to)
+    c.offsets = fresh_ids(c.offsets, from, to)
+    c.keep = fresh_ids(c.keep, from, to)
+    c.rank = fresh_ids(c.rank, from, to)
+    c
+}
+
+priv fn rewrite_fresh(mut b: Binder, p: Plan, from: Vec<u64>, to: Vec<u64>, to_ex: Vec<exec.Ex>, mut qmap: Vec<(u64, u64)>) -> Plan {
+    match p {
+        .One | .Stored { .. } | .Remote { .. } => p.clone(),
+        .Rows { ids, rows } => Plan.Rows {
+            ids: fresh_ids(ids, from, to),
+            rows: [[e.replace(from, to_ex) for e in r] for r in rows],
+        },
+        .Held { table, ids, fields } => Plan.Held { table: table, ids: fresh_ids(ids, from, to), fields: fields.clone() },
+        .Scan { table, ids, fields, filter, extra } => Plan.Scan {
+            table: table,
+            ids: fresh_ids(ids, from, to),
+            fields: fields.clone(),
+            filter: [e.replace(from, to_ex) for e in filter],
+            extra: [(fresh_id(id, from, to), f) for (id, f) in extra],
+        },
+        .Filter { input, all } => Plan.Filter {
+            input: rewrite_fresh(mut b, input, from, to, to_ex, mut qmap),
+            all: [e.replace(from, to_ex) for e in all],
+        },
+        .Project { input, items } => Plan.Project {
+            input: rewrite_fresh(mut b, input, from, to, to_ex, mut qmap),
+            items: [(fresh_id(id, from, to), e.replace(from, to_ex)) for (id, e) in items],
+        },
+        .Join { left, right, join } => {
+            let j: JoinInfo = join.clone()
+            j.on = [e.replace(from, to_ex) for e in j.on]
+            if j.kind == .Mark { j.mark = fresh_id(j.mark, from, to) }
+            Plan.Join {
+                left: rewrite_fresh(mut b, left, from, to, to_ex, mut qmap),
+                right: rewrite_fresh(mut b, right, from, to, to_ex, mut qmap),
+                join: move j,
+            }
+        }
+        .Aggregate { input, agg } => {
+            let a: AggInfo = agg.clone()
+            a.keys = [(fresh_id(id, from, to), e.replace(from, to_ex)) for (id, e) in a.keys]
+            for i in 0..a.aggs.len() {
+                a.aggs[i].id = fresh_id(a.aggs[i].id, from, to)
+                a.aggs[i].arg = [e.replace(from, to_ex) for e in a.aggs[i].arg]
+                a.aggs[i].filter = [e.replace(from, to_ex) for e in a.aggs[i].filter]
+            }
+            a.grouping = [(fresh_id(id, from, to), k) for (id, k) in a.grouping]
+            Plan.Aggregate { input: rewrite_fresh(mut b, input, from, to, to_ex, mut qmap), agg: move a }
+        }
+        .Sort { input, keys, limit, offset } => Plan.Sort {
+            input: rewrite_fresh(mut b, input, from, to, to_ex, mut qmap),
+            keys: fresh_keys(keys, from, to),
+            limit: limit,
+            offset: offset,
+        },
+        .Cut { input, keys, limit, offset, percent } => Plan.Cut {
+            input: rewrite_fresh(mut b, input, from, to, to_ex, mut qmap),
+            keys: fresh_keys(keys, from, to),
+            limit: limit.replace(from, to_ex),
+            offset: offset.replace(from, to_ex),
+            percent: percent,
+        },
+        .Window { input, calls } => Plan.Window {
+            input: rewrite_fresh(mut b, input, from, to, to_ex, mut qmap),
+            calls: [fresh_window(w, from, to) for w in calls],
+        },
+        .Unnest { input, lists, ids, place, keep } => Plan.Unnest {
+            input: rewrite_fresh(mut b, input, from, to, to_ex, mut qmap),
+            lists: [e.replace(from, to_ex) for e in lists],
+            ids: fresh_ids(ids, from, to),
+            place: place,
+            keep: keep,
+        },
+        .Set { kind, left, right, ids, left_ids, right_ids } => Plan.Set {
+            kind: kind,
+            left: rewrite_fresh(mut b, left, from, to, to_ex, mut qmap),
+            right: rewrite_fresh(mut b, right, from, to, to_ex, mut qmap),
+            ids: fresh_ids(ids, from, to),
+            left_ids: fresh_ids(left_ids, from, to),
+            right_ids: fresh_ids(right_ids, from, to),
+        },
+        .Shared { query, ids, from: src } => Plan.Shared {
+            query: fresh_q(query, qmap),
+            ids: fresh_ids(ids, from, to),
+            from: if fresh_q(query, qmap) != query { fresh_ids(src, from, to) } else { src.clone() },
+        },
+        .Secure { name, input } => Plan.Secure { name: name.clone(), input: rewrite_fresh(mut b, input, from, to, to_ex, mut qmap) },
+        .Recurse { base, step, ids, step_ids, cycle } => rewrite_fresh_recurse(mut b, base, step, ids, step_ids, cycle, from, to, to_ex, mut qmap),
+        _ => p.over([rewrite_fresh(mut b, k, from, to, to_ex, mut qmap) for k in p.inputs()]),
+    }
+}
+
+priv fn rewrite_fresh_recurse(mut b: Binder, base: Plan, step: Plan, ids: Vec<u64>, step_ids: Vec<u64>, cycle: Cycle, from: Vec<u64>, to: Vec<u64>, to_ex: Vec<exec.Ex>, mut qmap: Vec<(u64, u64)>) -> Plan {
+    let c: Cycle = cycle.clone()
+    let new_work: u64 = share(mut b, .One)
+    qmap.push((c.work, new_work))
+    c.work = new_work
+    if c.whole is .Some(w) {
+        let nw: u64 = share(mut b, .One)
+        qmap.push((w, nw))
+        c.whole = .Some(nw)
+    }
+    if std.mem.take(mut c.keyed) is .Some(boxed) {
+        let k: Keyed = boxed.take()
+        let nf: u64 = share(mut b, .One)
+        let ns: u64 = share(mut b, .One)
+        let nd: u64 = share(mut b, .One)
+        qmap.push((k.fresh, nf))
+        qmap.push((k.state, ns))
+        qmap.push((k.found, nd))
+        k.fresh = nf
+        k.state = ns
+        k.found = nd
+        if k.past is .Some(pq) {
+            let np: u64 = share(mut b, .One)
+            qmap.push((pq, np))
+            k.past = .Some(np)
+        }
+        k.raw_ids = fresh_ids(k.raw_ids, from, to)
+        k.found_ids = fresh_ids(k.found_ids, from, to)
+        k.fold = rewrite_fresh(mut b, k.fold, from, to, to_ex, mut qmap)
+        k.merge = rewrite_fresh(mut b, k.merge, from, to, to_ex, mut qmap)
+        boxed.set(move k)
+        c.keyed = .Some(move boxed)
+    }
+    for i in 0..c.unseen.len() { c.unseen[i] = rewrite_fresh(mut b, c.unseen[i], from, to, to_ex, mut qmap) }
+    for i in 0..c.around.len() { c.around[i].0 = fresh_id(c.around[i].0, from, to) }
+    c.shared = []
+    c.within = []
+    let new_base: Plan = rewrite_fresh(mut b, base, from, to, to_ex, mut qmap)
+    let new_step: Plan = rewrite_fresh(mut b, step, from, to, to_ex, mut qmap)
+    Plan.Recurse {
+        base: move new_base,
+        step: move new_step,
+        ids: fresh_ids(ids, from, to),
+        step_ids: fresh_ids(step_ids, from, to),
+        cycle: move c,
+    }
+}
