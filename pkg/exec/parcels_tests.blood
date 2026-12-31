@@ -1,0 +1,147 @@
+/// Regression tests for shared `UNNEST` [[Parcel]] planning and unpacking.
+namespace exec
+
+priv fn list_i64_shape() -> Vec<tabular.Part> {
+    [
+        tabular.Part { form: .List, typ: .Long, size: 2 },
+        tabular.Part { form: .Value, typ: .Long, size: 1 },
+    ]
+}
+
+priv fn arg_ex(id: i64, typ: Type) -> Ex { Ex { op: .Arg, typ: typ, v: id } }
+
+priv fn list_scan_spec() -> scan.ScanSpec {
+    scan.ScanSpec {
+        columns: [
+            scan.Column { field_id: 1, name: "id", kind: .Int },
+            scan.Column { field_id: 2, name: "a", kind: .Int },
+            scan.Column { field_id: 3, name: "b", kind: .Int },
+        ],
+        ranges: [],
+    }
+}
+
+/// Builds a filtered batch where even rows carry poison `b` values and odd rows carry known `b` lists `[row*10+1, row*10+2]`.
+priv fn make_filtered_nested_batch(spec: scan.ScanSpec, total_rows: u64) -> (scan.Batch, Vec<i64>) {
+    let b: scan.Batch = scan.Batch.for_spec(spec)
+    b.n = total_rows
+    b.sel = Vec.filled<u64>(WORDS, std.u64.MAX)
+    b.valid[0] = Vec.filled<u64>(WORDS, std.u64.MAX)
+    for i in 0..total_rows { b.ints[0][i] = i.to_i64() }
+    b.nested = [[], [], []]
+    // Column 1 (`a`): each row has a 2-element list `[1, 2]` (1-based indices into `b`).
+    let a0 = scan.Slots { n: total_rows, vals: [(i * 2).to_i64() for i in 0..total_rows], lens: Vec.filled<i64>(total_rows, 2) }
+    let a1 = scan.Slots { n: total_rows * 2, vals: [if e % 2 == 0 { 1 } else { 2 } for e in 0..total_rows * 2] }
+    b.nested[1] = [move a0, move a1]
+    // Column 2 (`b`): even rows (filtered out) have poison values `-999`, odd rows have `[row*10 + 1, row*10 + 2]`.
+    let b0 = scan.Slots { n: total_rows, vals: [(i * 2).to_i64() for i in 0..total_rows], lens: Vec.filled<i64>(total_rows, 2) }
+    let b1_vals: Vec<i64> = []
+    b1_vals.reserve(total_rows * 2)
+    for i in 0..total_rows {
+        if i % 2 == 0 {
+            b1_vals.push(-999)
+            b1_vals.push(-999)
+        } else {
+            b1_vals.push(i.to_i64() * 10 + 1)
+            b1_vals.push(i.to_i64() * 10 + 2)
+        }
+    }
+    let b1 = scan.Slots { n: total_rows * 2, vals: move b1_vals }
+    b.nested[2] = [move b0, move b1]
+    let surviving: Vec<i64> = []
+    for i in 0..total_rows { if i % 2 == 1 { surviving.push(i.to_i64()) } }
+    (move b, move surviving)
+}
+
+test "shared UNNEST parcels track by_row for nested batch trees accessed via post-spread Fetch in list_reduce" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(2)
+        cx.shapes.push(list_i64_shape())
+        let spec: scan.ScanSpec = list_scan_spec()
+        // Query: filter id % 2 = 1 -> UNNEST(a) AS u -> list_reduce(a, (acc, x) -> acc + b[x] + u, 0) + id.
+        // `b` is not fetched before UNNEST; inside the FoldList lambda `Compiler.through` fetches `rows` via `.Fetch { from: .Reg(rows) }`.
+        let odd_filter: Ex = Ex.eq(Ex.call2(.Mod, .Int, Ex.col(1, .Int), Ex.int(2)), Ex.int(1))
+        let b_at_x: Ex = Ex.call2(.Call(.ItemAt), .Int, Ex.col(3, .Nested(0)), arg_ex(0, .Int))
+        let fold_body: Ex = Ex.call2(.Add, .Int, Ex.call2(.Add, .Int, arg_ex(2, .Int), move b_at_x), Ex.col(4, .Int))
+        let reduce_ex: Ex = Ex {
+            op: .FoldList,
+            typ: .Int,
+            args: [Ex.col(2, .Nested(0)), arg_ex(0, .Int), move fold_body, Ex.int(0)],
+        }
+        let sum_with_id: Ex = Ex.call2(.Add, .Int, move reduce_ex, Ex.col(1, .Int))
+        let p: Prog = compile(mut cx, Pipeline {
+            source: .Scan { rel: .Files([]), spec: spec.clone(), ids: [.Some(1), .Some(2), .Some(3)], types: [.Int, .Nested(0), .Nested(0)] },
+            steps: [
+                .Filter { all: [move odd_filter] },
+                .Unnest { lists: [Ex.col(2, .Nested(0))], ids: [4], types: [.Int], place: false, keep: false },
+                .Compute { items: [(5, move sum_with_id)] },
+            ],
+            finish: .Collect { ids: [1, 4, 5] },
+        }, 0, 3)?
+
+        assert p.spreads.len() >= 1 && p.trees.len() == 2
+        let tree_b: u64 = 1
+        assert p.trees[tree_b].col == 2 && p.trees[tree_b].by == .Batch
+        let .Some(load) = p.spread_loads[0] else { assert false; return }
+        // Flat column `id` (col 0) is also fetched after UNNEST, so missing `tree_b` in `by_row` drops `out.rows`.
+        assert load.cols.contains(0)
+        assert load.trees.contains(tree_b)
+        assert load.by_row.contains(tree_b)
+
+        // Find the `.Spread(0)` instruction index so we can build and unpack both whole and sliced spread parcels.
+        let spread_pc: u64 = 0
+        for idx in 0..p.ins.len() {
+            if p.ins[idx].op is .Spread(0) {
+                spread_pc = idx
+                break
+            }
+        }
+        assert p.ins[spread_pc].op is .Spread(0)
+
+        let total_rows: u64 = 16
+        let (batch, surviving) = make_filtered_nested_batch(spec, total_rows)
+        batch.leaves[1] = p.trees[0].leaves
+        batch.leaves[2] = p.trees[1].leaves
+        let n_live: u64 = surviving.len()
+        let empty_names: Vec<parquet.StrTable> = [parquet.StrTable.new() for _ in 0..5]
+        let rows_reg: u64 = p.rows.to_u64()
+        let load_copy: Load = load.clone()
+        cx.progs = [move p]
+
+        // Run up to `.Spread(0)` on a producer worker so live registers match post-filter state.
+        let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let tight: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let prod: Worker = Worker.new(cx, 0)
+        prod.regs[rows_reg].reset()
+        for i in 0..total_rows { prod.regs[rows_reg].vals[i] = i.to_i64() }
+        let k_live: u64 = prod.exec_only(cx, halt, batch, empty_names, 0, spread_pc, total_rows, .None, .None)
+        if prod.error is .Some(e) { fail e.clone() }
+        assert k_live == n_live
+
+        let sets: DistinctSets = DistinctSets.new(cx, [0])
+        // Check both a whole deferred parcel (partial == false) and a streamed slice parcel (partial == true).
+        for (r_from, r_to) in [(0u64, n_live), (2u64, 6u64)] {
+            let m: u64 = r_to - r_from
+            let rc: Vec<u64> = Vec.filled<u64>(m, 2)
+            let parcel: Parcel = build_spread_parcel(prod, cx, batch, empty_names, spread_pc, 0, load_copy, r_from, r_to, m * 2, move rc, n_live)
+            assert parcel.rows == surviving[r_from..r_to].to_vec()
+            let helper: Worker = Worker.new(cx, 0)
+            unpack_spread(mut helper, cx, halt, tight, sets, .None, .None, parcel, .Rows { from: 0, to: m })
+            assert helper.error is .None && helper.fed == m * 2
+            let out_ids: view Col = helper.cols[0]
+            let out_u: view Col = helper.cols[1]
+            let out_val: view Col = helper.cols[2]
+            for j in 0..m * 2 {
+                let row: i64 = surviving[r_from + j / 2]
+                let u: i64 = if j % 2 == 0 { 1 } else { 2 }
+                // For surviving odd row `row`: b = [row*10+1, row*10+2], list_reduce sums (b[1]+u) + (b[2]+u), plus id=row.
+                let expected: i64 = (row * 10 + 1 + u) + (row * 10 + 2 + u) + row
+                assert out_ids.vals[j] == row
+                assert out_u.vals[j] == u
+                assert out_val.vals[j] == expected
+            }
+        }
+        DistinctSets.close(move sets)
+        cx.close()
+    }
+}

@@ -1,0 +1,134 @@
+/// `c IS NOT NULL` as the first filter of whole batches of a scan, read off the column's validity bits: only the rows that are left are
+/// gathered, of `c` as well as of what another worker handed over, see hand_over.blood. Twenty groupings of one scan, each by a column that
+/// is mostly null, otherwise copy each batch twenty times to drop most of it.
+namespace exec
+
+/// How many instructions fetch a column and drop the rows where it is null.
+priv const NULL_CHECK: u64 = 4
+
+/// Where the instructions of `p` do no more than that.
+priv fn null_checks(p: Prog) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.ins.len() {
+        if i + NULL_CHECK > p.ins.len() { break }
+        let (x, asks, turns, drops): (view Ins, view Ins, view Ins, view Ins) = (p.ins[i], p.ins[i + 1], p.ins[i + 2], p.ins[i + 3])
+        if !(x.op is .Fetch { from: .Batch, .. }) || x.args[0] != p.rows || asks.op != .IsNull || turns.op != .Not || drops.op != .Filter { continue }
+        if asks.args[0] != x.dst || turns.args[0] != asks.dst || drops.args[0] != turns.dst { continue }
+        if drops.live.contains(asks.dst) || drops.live.contains(turns.dst) || i < p.screen { continue }
+        // Neither is read again without a filter in between.
+        if p.ins[i + NULL_CHECK..].to_vec().any(|y: Ins| -> bool { y.args.contains(asks.dst) || y.args.contains(turns.dst) }) { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// Runs the instructions at `at`, one of [[Prog.null_checks]], on all `n` rows of batch `b`, and takes what was handed over if it `waits`. How
+/// many rows are left. None if it has done nothing, as it needs whole batches.
+@overflow(wrap)
+pub fn Worker.drop_nulls(mut w: Worker, p: Prog, b: scan.Batch, at: u64, n: u64, waits: bool) -> Option<u64> {
+    if !w.all_rows || w.passing > 0 || w.lifted || n != b.n || n == 0 { return .None }
+    let x: view Ins = p.ins[at]
+    let .Fetch { col, .. } = x.op else { return .None }
+    if b.high[col].len() > 0 { return .None }
+    let texts: bool = p.meta[x.dst.to_u64()].typ.is_bytes()
+    let k: u64 = 0
+    if texts {
+        let ids: [u32] = b.ids[col]
+        let idx: [u32] = w.idx.slice_mut(0, BATCH)
+        for i in 0..n {
+            // `k <= i`, as in [[picks]].
+            idx[k] = i.to_u32()
+            k += if ids[i] < parquet.NULL_ID { 1u64 } else { 0u64 }
+        }
+    } else if b.has_nulls[col] {
+        k = numbers_of_bits(b.valid[col], n, mut w.idx.slice_mut(0, BATCH))
+    } else { k = n }
+    if k == 0 { return .Some(0) }
+    if k == n { return .None }
+
+    let live: view Vec<u32> = p.ins[at + NULL_CHECK - 1].live
+    for r in live {
+        if r == x.dst || waits && p.handed.regs.any(|h: (u64, u32)| -> bool { h.1 == r }) { continue }
+        w.regs[r.to_u64()].keep(w.idx, k)
+    }
+    if waits {
+        for (from, r) in p.handed.regs {
+            if !live.contains(r) { continue }
+            for i in 0..w.hand.regs.len() { if w.hand.regs[i].0 == from { w.regs[r.to_u64()].copy_some(w.hand.regs[i].1, w.idx, k) } }
+        }
+    }
+    let d: Reg = std.mem.replace<Reg>(mut w.regs[x.dst.to_u64()], Reg.empty())
+    if d.vals.len() < BATCH { d = Reg.new() }
+    d.reset()
+    if texts {
+        let ids: [u32] = b.ids[col]
+        for i in 0..k { d.vals[i] = ids[w.idx[i].to_u64()].to_i64() }
+    } else {
+        let from: [i64] = b.ints[col]
+        for i in 0..k { d.vals[i] = from[w.idx[i].to_u64()] }
+        if p.meta[x.dst.to_u64()].typ == .Double { tidy(mut d.vals.slice_mut(0, k), k) }
+    }
+    w.regs[x.dst.to_u64()] = move d
+    w.all_rows = false
+    w.era += 1
+    .Some(k)
+}
+
+/// The numbers of the set bits below `n`. See [[picks_bits]].
+@overflow(wrap)
+priv fn numbers_of_bits(bits: [u64], n: u64, mut out: [u32]) -> u64 {
+    let k: u64 = 0
+    for w in 0..(n + 63) / 64 {
+        let x: u64 = bits[w] & low_mask(n - w * 64)
+        let base: u32 = (w * 64).to_u32()
+        if x == std.u64.MAX {
+            for j in 0..64 { out[k + j] = base + j.to_u32() }
+            k += 64
+        } else if std.u64.popcount(x) >= 24 && k + 64 <= out.len() {
+            for j in 0..64 {
+                out[k] = base + j.to_u32()
+                k += (x >> j) & 1
+            }
+        } else {
+            while x != 0 {
+                out[k] = base + std.u64.trailing_zeros(x).to_u32()
+                k += 1
+                x &= x - 1
+            }
+        }
+    }
+    k
+}
+
+/// Has `r` hold the rows `idx` of `from`.
+@overflow(wrap)
+pub fn Reg.copy_some(mut r: Reg, from: Reg, idx: [u32], k: u64) {
+    if from.wide {
+        r.copy_rows(from, BATCH)
+        r.keep(idx, k)
+        return
+    }
+    if r.vals.len() < BATCH { r = Reg.new() }
+    r.reset()
+    for i in 0..k { r.vals[i] = from.vals[idx[i].to_u64()] }
+    if from.nulls {
+        r.nulls = true
+        let _ = std.slice.copy_from<u64>(mut r.valid.slice_mut(0, WORDS), from.valid[0..WORDS])
+        squeeze_bits(mut r.valid.slice_mut(0, WORDS), idx, k)
+    }
+}
+
+test "the rows with a value are numbered from the validity bits" {
+    let bits: Vec<u64> = Vec.filled<u64>(WORDS, 0)
+    let out: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let s: u64 = 7
+    // Words with all bits, none, few and many of them, and a batch that ends within one.
+    for n in [BATCH, 1u64, 64, 130, BATCH - 5] {
+        for w in 0..WORDS {
+            s = std.u64.wrapping_add(std.u64.wrapping_mul(s, 6_364_136_223_846_793_005), 1_442_695_040_888_963_407)
+            bits[w] = match w % 4 { 0 => std.u64.MAX, 1 => s & (s >> 9) & (s >> 21), 2 => 0, _ => s | (s >> 13) }
+        }
+        let k: u64 = numbers_of_bits(bits, n, mut out.slice_mut(0, BATCH))
+        assert out[0..k].to_vec() == [i.to_u32() for i in 0..n if (bits[i >> 6] >> (i & 63)) & 1 == 1]
+    }
+}

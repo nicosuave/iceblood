@@ -1,0 +1,150 @@
+/// Regression tests for [[Worker.once_each_stretch]] and [[Worker.any_long]].
+namespace exec
+
+test "Worker.any_long skips error rows inside TRY for all-error and mixed-error batches" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let n: u64 = 64
+        let long_text: str = std.text.repeat("a", 600)
+        let long_upper: str = std.text.repeat("A", 600)
+
+        // All-error batch: TRY(upper(chr(-1))) hits once_each_stretch -> any_long while w.own is empty.
+        let cx0: Context = Context.new(1)
+        let t0: u64 = cx0.add(Rows { n: n, cols: [Col { typ: .Int, vals: Vec.filled<i64>(n, -1) }] }, [1])
+        let tried0: Ex = Ex.call1(.Try, .Text, Ex.call1(.Call(.Upper), .Text, Ex.call1(.Call(.Word(.Chr)), .Text, Ex.col(1, .Int))))
+        let out0: u64 = run_tables(mut cx0, Pipeline {
+            source: .Table { table: t0 },
+            steps: [.Compute { items: [(2, move tried0)] }],
+            finish: .Collect { ids: [2] },
+        })?
+        assert cx0.rows(out0) == n
+        for i in 0..n { assert cx0.value(out0, i, 2) is .None }
+        cx0.close()
+
+        // Mixed-error batch: first half errors in chr(-1), second half produces a repeated 600-byte text.
+        let cx1: Context = Context.new(1)
+        let flags: Vec<i64> = [if i < n / 2 { -1 } else { 1 } for i in 0..n]
+        let t1: u64 = cx1.add(Rows { n: n, cols: [Col { typ: .Int, vals: move flags }] }, [1])
+        let chosen: Ex = Ex {
+            op: .Case,
+            typ: .Text,
+            args: [
+                Ex.call2(.Less, .Bool, Ex.col(1, .Int), Ex.int(0)),
+                Ex.call1(.Call(.Word(.Chr)), .Text, Ex.col(1, .Int)),
+                Ex.text(long_text),
+            ],
+        }
+        let tried1: Ex = Ex.call1(.Try, .Text, Ex.call1(.Call(.Upper), .Text, move chosen))
+        let out1: u64 = run_tables(mut cx1, Pipeline {
+            source: .Table { table: t1 },
+            steps: [.Compute { items: [(2, move tried1)] }],
+            finish: .Collect { ids: [2] },
+        })?
+        assert cx1.rows(out1) == n
+        for i in 0..n / 2 { assert cx1.value(out1, i, 2) is .None }
+        for i in n / 2..n { assert cx1.text(out1, i, 2) == long_upper }
+        cx1.close()
+    }
+}
+
+test "Worker.any_long reads mmap-pinned Parquet string pages via string_of_mapped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let n: u64 = 128
+        let long_text: str = std.text.repeat("b", 600)
+        let raw_bytes: [u8] = std.bytes.of_str(long_text)
+
+        // Build a Snappy-compressed PLAIN Parquet file whose uncompressed data page exceeds LEAST_HELD (64 KiB).
+        let schema: pqwrite.Schema = pqwrite.Schema.new([
+            tabular.Field { id: 1, name: "s", typ: .Text, required: true, initial: .Null, nested: [] },
+        ])?
+        let words: parquet.StrTable = parquet.StrTable.new()
+        let sid: i64 = words.intern(raw_bytes).to_i64()
+        let opt = pqwrite.Options { codec: .Snappy, dict_values: 0, deltas: false, page_bytes: 1_048_576 }
+        let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+        let chunk: pqwrite.Chunk = pqwrite.encode_chunk(schema.leaves[0], pqwrite.Entries { rows: n, vals: Vec.filled<i64>(n, sid) }, words, opt, mut sc)?
+        let f: pqwrite.File = pqwrite.File.new(schema)
+        f.append_group(schema, n, [move chunk])
+        f.finish(schema, opt)
+        let pq_bytes: Vec<u8> = f.take()
+        let meta: parquet.FileMetaData = parquet.read_metadata_slice(pq_bytes)?
+        let .Some(cm) = meta.row_groups[0].columns[0].meta_data else { assert false; return }
+        let home: u64 = cm.data_page_offset.to_u64()
+
+        // Stage the uncompressed PLAIN page bytes in a read-only ReadMap so cursor_lend_ids pins a mapped split.
+        let page_bytes: Vec<u8> = []
+        page_bytes.reserve(n * (4 + raw_bytes.len()))
+        for _ in 0..n {
+            page_bytes.push_u32_le(raw_bytes.len().to_u32())
+            page_bytes.push_bytes(raw_bytes)
+        }
+        let dir: str = std.sys.temp_dir()
+        let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+        let path: str = "$dir/iceblood-repeated-mapped-$pid-$nonce.bin"
+        std.sys.Fs.write(path, page_bytes)?
+        let rm: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let _ = try std.sys.Fs.remove(path)
+        let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+        maps.push_linear(move rm)
+        let kept: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+
+        let res: Result<(), Error> = try {
+            let cspec: parquet.ChunkSpec = parquet.chunk_spec(meta, 0, 0) catch { e => fail Error.Scan { error: .Parquet { error: move e, url: "" } } }
+            cspec.file = 1
+            let (c_start, c_len) = parquet.chunk_span(meta, 0, 0, pq_bytes.len()) catch { e => fail Error.Scan { error: .Parquet { error: move e, url: "" } } }
+            cspec.home = c_start
+            let cur: parquet.ColumnCursor = parquet.cursor_open(pq_bytes, cspec, c_start, c_len) catch { e => fail Error.Scan { error: .Parquet { error: move e, url: "" } } }
+            cur.holds = true
+            let names_tbl: parquet.StrTable = parquet.StrTable.new()
+            names_tbl.copied = true
+            let ids_u32: Vec<u32> = Vec.filled<u32>(n, 0)
+            let homes: Vec<parquet.Home> = [parquet.Home { home: home, pin: 0, at: 0, size: page_bytes.len(), map: 0 }]
+            let src = parquet.Source {
+                bytes: pq_bytes,
+                kept: kept.view_linear(),
+                pinned: .Some(parquet.Lent { rows: [], homes: homes, maps: .Some(maps.view_linear()) }),
+            }
+            parquet.cursor_lend_ids(mut cur, src, n, mut names_tbl, mut ids_u32.slice_mut(0, n), []) catch { e => fail Error.Scan { error: .Parquet { error: move e, url: "" } } }
+            assert names_tbl.has_mapped()
+            // Repeat the mapped string ID across rows (as after UNNEST or on a mapped dictionary page) so once_each_stretch reaches any_long.
+            let first_id: u32 = ids_u32[0]
+            for i in 0..n { ids_u32[i] = first_id }
+
+            let cx: Context = Context.new(1)
+            let scan_spec = scan.ScanSpec { columns: [scan.Column { field_id: 1, name: "s", kind: .Str, copied: true }], ranges: [] }
+            let p: Prog = compile(mut cx, Pipeline {
+                source: .Scan { rel: .Files([]), spec: scan_spec.clone(), ids: [.Some(1)], types: [.Text] },
+                steps: [.Compute { items: [(2, Ex.eq(Ex.col(1, .Text), Ex.text(long_text)))] }],
+                finish: .Collect { ids: [2] },
+            }, 0, 1)?
+            let rows_reg: u64 = p.rows.to_u64()
+            let out_reg: u64 = p.outs[0].to_u64()
+            let text_pc: u64 = 0
+            for idx in 0..p.ins.len() {
+                if p.ins[idx].op is .Text(_) {
+                    text_pc = idx
+                    break
+                }
+            }
+            assert p.ins[text_pc].op is .Text(_)
+            cx.progs = [move p]
+            let w: Worker = Worker.new(cx, 0)
+            w.regs[rows_reg].reset()
+            for i in 0..n { w.regs[rows_reg].vals[i] = i.to_i64() }
+            let b: scan.Batch = scan.Batch.for_spec(scan_spec)
+            b.n = n
+            b.ids[0] = move ids_u32
+            let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+            let names_list: Vec<parquet.StrTable> = [move names_tbl]
+            let kept_n: u64 = w.exec_only(cx, halt, b, names_list, 0, text_pc, n, .Some(maps.view_linear()), .None)
+            assert w.error is .None && kept_n == n
+            assert w.once_each_stretch(cx, halt, b, names_list, cx.progs[0].ins[text_pc], text_pc + 1, n, .Some(maps.view_linear()))
+            assert w.error is .None
+            for i in 0..n { assert w.regs[out_reg].vals[i] == 1 }
+            cx.close()
+        }
+        kept.drain_with(|move c: pages.Cache| { pages.Cache.close(move c) })
+        maps.drain_with(|move m: std.ReadMap| {
+            let _: bool = try { std.ReadMap.close(move m)?; true } catch { std.os.Errno { .. } => false }
+        })
+        res?
+    }
+}

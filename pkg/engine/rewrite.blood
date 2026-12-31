@@ -70,8 +70,9 @@ priv fn rewrite(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan 
         .Unnest { input, lists, keep, .. } => {
             let mine: Vec<u64> = input.outputs()
             let (down, above): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+            let some: bool = keep || lists.any(non_empty_const_list)
             for e in preds {
-                if !e.within(mine) { above.push(e.clone()) } else if keep || !can_fail(e) { down.push(e.clone()) }
+                if !e.within(mine) { above.push(e.clone()) } else if some || !can_fail(e) { down.push(e.clone()) }
                 // Rows without elements are gone above, so there it can't fail for them.
                 else if lists.all(|l: exec.Ex| -> bool { l.op == .Col }) { down.push(where_some(lists, e)) } else { above.push(e.clone()) }
             }
@@ -82,16 +83,47 @@ priv fn rewrite(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan 
             for id in left_ids { l.push(exec.Ex.col(id, columns[id].typ)) }
             let r: Vec<exec.Ex> = []
             for id in right_ids { r.push(exec.Ex.col(id, columns[id].typ)) }
+            let (down, above): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+            for asked in preds {
+                let e: exec.Ex = settled_filter(asked)
+                if e.draws() { above.push(e.clone()); continue }
+                // EXCEPT and INTERSECT drop rows, so what fails for one is asked again of those that are left.
+                if kind != .UnionAll && can_fail(e) { above.push(e.clone()) }
+                down.push(if kind == .UnionAll { e.clone() } else { unless_failed(e) })
+            }
             let (l_ids, r_ids): (Vec<u64>, Vec<u64>) = (left_ids.clone(), right_ids.clone())
-            let l_side: Plan = side_of_set(rewrite(left, [settled_filter(e.replace(ids, l)) for e in preds], columns), mut l_ids)
-            let r_side: Plan = side_of_set(rewrite(right, [settled_filter(e.replace(ids, r)) for e in preds], columns), mut r_ids)
-            Plan.Set { kind: kind, left: move l_side, right: move r_side, ids: ids.clone(), left_ids: move l_ids, right_ids: move r_ids }
+            let l_side: Plan = side_of_set(rewrite(left, [settled_filter(e.replace(ids, l)) for e in down], columns), mut l_ids)
+            let r_side: Plan = side_of_set(rewrite(right, [settled_filter(e.replace(ids, r)) for e in down], columns), mut r_ids)
+            filter_over(Plan.Set { kind: kind, left: move l_side, right: move r_side, ids: ids.clone(), left_ids: move l_ids, right_ids: move r_ids }, above)
         }
         .Recurse { .. } => filter_over(p.over([rewrite(q, [], columns) for q in p.inputs()]), preds),
         .Secure { name, input } => filter_over(Plan.Secure { name: name.clone(), input: rewrite(input, [], columns) }, preds),
         _ => filter_over(p.clone(), preds),
     }
 }
+
+/// Whether `e` is a constant list or series that always produces at least one element and cannot fail to build.
+priv fn non_empty_const_list(e: exec.Ex) -> bool {
+    if e.op == .Call(.Word(.Series)) {
+        if e.args.len() != 4 || e.args.any(|a: exec.Ex| -> bool { a.op != .Const }) { return false }
+        let (from, to, step, flags): (i64, i64, i64, i64) = (e.args[0].v, e.args[1].v, e.args[2].v, e.args[3].v)
+        let with_end: bool = flags & exec.SERIES_WITH_END != 0
+        if flags & exec.SERIES_MOMENTS != 0 {
+            let months: i64 = flags >> 3
+            if exec.is_far(from, exec.FAR) || exec.is_far(to, exec.FAR) || months > 0 && step < 0 || months < 0 && step > 0 || months == 0 && step == 0 { return false }
+            let up: bool = months > 0 || step > 0
+            return from == to && with_end || (if up { from < to } else { from > to })
+        }
+        return exec.series_count(from, to, step, with_end) > 0
+    }
+    if e.op == .Const && e.typ is .Nested(_) {
+        let b: Vec<u8> = exec.bytes_of(e.typ, e.s)
+        return b.len() >= 4 && std.bytes.load_u32_le(b, 0) > 0
+    }
+    e.op == .Pack && e.typ is .Nested(_) && e.args.len() > 0 && e.args.all(is_const_pack)
+}
+
+priv fn is_const_pack(e: exec.Ex) -> bool { e.op is .Const | .Null || (e.op == .Pack && e.args.all(is_const_pack)) }
 
 /// `e` where one of `lists` has elements, and false elsewhere.
 priv fn where_some(lists: Vec<exec.Ex>, e: exec.Ex) -> exec.Ex {
@@ -118,10 +150,20 @@ priv fn side_of_set(p: Plan, mut ids: Vec<u64>) -> Plan {
     below
 }
 
+/// Filter `e` of column `from` for `to`, which equals it in every joined row. A value for which it fails counts as no match: the
+/// original still fails for it if a row of its own side has it.
+priv fn also_for(e: exec.Ex, from: u64, to: exec.Ex) -> exec.Ex { tried_filter(e.replace([from], [to.clone()])) }
+
+/// `e`, or null where it fails.
+priv fn tried_filter(e: exec.Ex) -> exec.Ex { if can_fail(e) { exec.Ex.call1(.Try, .Bool, e.clone()) } else { e.clone() } }
+
+/// `e`, or true where it fails.
+priv fn unless_failed(e: exec.Ex) -> exec.Ex { if can_fail(e) { exec.Ex { op: .Coalesce, typ: .Bool, args: [tried_filter(e), exec.Ex.truth(true)] } } else { e.clone() } }
+
 /// What the ORs among `all` leave of the columns `ids` alone, whatever their other columns are.
 priv fn weaker(all: Vec<exec.Ex>, ids: Vec<u64>) -> Vec<exec.Ex> {
     let out: Vec<exec.Ex> = []
-    for e in all { if e.op == .Or && !e.draws() { if exec.implied(e, ids) is .Some(x) { add_new(mut out, tidy(x)) } } }
+    for e in all { if e.op == .Or && !e.draws() { if exec.implied(e, ids, true) is .Some(x) { add_new(mut out, tidy(x)) } } }
     out
 }
 
@@ -431,10 +473,10 @@ priv fn distributed(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> O
         if cs.len() == 1 {
             for c in classes {
                 if !c.contains(cs[0]) { continue }
-                for d in c { if d != cs[0] { add_new(mut g.all, e.replace(cs, [exec.Ex.col(d, columns[d].typ)])) } }
+                for d in c { if d != cs[0] { add_new(mut g.all, also_for(e, cs[0], exec.Ex.col(d, columns[d].typ))) } }
             }
         } else if e.op == .Or {
-            for o in outs { if exec.implied(e, o) is .Some(x) { add_new(mut g.all, tidy(x)) } }
+            for o in outs { if exec.implied(e, o, true) is .Some(x) { add_new(mut g.all, tidy(x)) } }
         }
     }
     for c in classes {
@@ -498,7 +540,7 @@ priv fn rewrite_hung(h: Hung, all: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Hu
         let (mine, theirs): (u64, u64) = if right.contains(a) { (a, z) } else { (z, a) }
         // Both may be the left side's.
         if !right.contains(mine) { continue }
-        for e in all { if e.column_list() == [theirs] && !e.draws() { add_new(mut down, e.replace([theirs], [exec.Ex.col(mine, columns[mine].typ)])) } }
+        for e in all { if e.column_list() == [theirs] && !e.draws() { add_new(mut down, also_for(e, theirs, exec.Ex.col(mine, columns[mine].typ))) } }
     }
     // A right row that can't match is as good as none.
     hung_plainly(rewrite(reduced_below(h.plan, h.join.on), down, columns), move j)

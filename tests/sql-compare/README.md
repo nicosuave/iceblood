@@ -45,6 +45,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `suite_vs_duckdb.py QUERIES LAKE BIN`: times against DuckDB on the lake's own data files, 4 threads, best of 3, and where we are furthest behind.
 - `pair_joins.py ICEBLOOD QUERIES TABLES`: what joins on several keys cost over a set of queries, and how many rows they drop.
 - `chained.py BIN SEED N`: random filters that compare columns with each other and with constants, against DuckDB. `chained.py BIN --bytes` shows what two of them read.
+- `edge_shapes.py BIN SEED N`: random window frames, aggregates of pairs with `FILTER`, `arg_min(DISTINCT x, y, n)`, captures of regexes, and filters that can fail over joins, `EXCEPT`, `INTERSECT` and `arg_max`, against DuckDB. 1,000 queries take 5 s.
 - `intervals.py BIN SEED N`: random filters that compute with several columns, with nulls, infinite dates, casts, `CASE`, `NOT`, `OR` and joins, over eight small files under one of six partition specs, against DuckDB. `--errors` shows those that only one of them refuses, mostly overflows that depend on the order of evaluation.
 - `regrouped.py BIN SEED N`: aggregates over a table joined to a grouping of itself (TPC-H Q18), with repeated and null keys, against DuckDB and `--without early-groups`.
 - `nearly_whole.py BIN SEED N`: groupings under filters that nearly all rows pass, where the rows left out hold keys of their own, numbers that overflow or divide by zero, and nulls, against DuckDB.
@@ -333,6 +334,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `real_keys.py BIN SEED N`: `DOUBLE` keys in `GROUP BY`, joins and `DISTINCT`, and casts from `DOUBLE` to integers and decimals, against DuckDB. Run it on a build of tiny.sh too.
 - `long_lists.py BIN SEED N`: texts, lists, structs, maps and lists of lists beside `UNNEST` of 60,000 to 300,000 elements, after filters and row deletes, above other `UNNEST`s, with 4 workers and with 1 or little memory. A batch with 65,536 elements or more is shared out over workers, which then number its rows anew.
 - `unnests.py BIN SEED N`: `UNNEST` of lists made from texts and numbers that repeat or are all new, alone, side by side and with ordinality, against DuckDB. Run it on a build of tiny.sh too.
+- `unnest_filters.py BIN SEED N`: predicates that can fail above `UNNEST` of constant series and lists, empty/null lists, multi-list padding, `WITH ORDINALITY` and `LEFT JOIN`, checking rows and errors against DuckDB.
 - `extracts.py BIN SEED N`: JSON extractions above joins, `UNION ALL` and groupings, some from malformed documents that a join drops or keeps, against DuckDB and `--without extracts`. Run it on a build of tiny.sh too.
 - `events_mk.py OUT`: a wide events table partitioned by hour, in time order and sorted by event. `events_distinct.sql` groups it by event with two `count(distinct)` of strings.
 - `events_small_mk.py OUT`: one hour of the events table of `events_mk.py` as 40 files. `events_by_screen.sql` filters it by hour and event, and groups by two JSON fields.
