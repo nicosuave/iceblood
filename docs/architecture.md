@@ -348,7 +348,7 @@ Two mechanisms enforce `--memory`:
 | Operator | Under memory pressure | Source |
 |---|---|---|
 | Aggregation | Partial groups are flushed into 64 hash partitions, merged one at a time. Top-N groupings may first fill three quarters of the limit, less 256 MB per worker | [spill.blood](../pkg/exec/spill.blood) |
-| Hash join | Both sides are partitioned; partitions that fit stay in memory and are probed directly (hybrid hash join). Oversized ones are repartitioned, up to 4 levels | [apart.blood](../pkg/exec/apart.blood), [beside.blood](../pkg/exec/beside.blood) |
+| Hash join | Both sides are partitioned; partitions that fit stay in memory and are probed directly (hybrid hash join). Probe rows with a null key match nothing and skip the partitioning, straight to the output of a `COPY` that takes rows in any order. Oversized ones are repartitioned, up to 4 levels | [apart.blood](../pkg/exec/apart.blood), [beside.blood](../pkg/exec/beside.blood) |
 | Sort | Runs are clustered by the first sort key and merged by key range | [sort_runs.blood](../pkg/exec/sort_runs.blood) |
 | Scan | Fewer units are admitted | [sched.blood](../pkg/scan/sched.blood) |
 

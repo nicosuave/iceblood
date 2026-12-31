@@ -43,7 +43,11 @@ def q():
 X, Y, Z = (f"'{D}/{t}.parquet'" for t in 'xyz')
 FIXED = [f"select l.w lw, l.id, r.w rw from {Y} l left join {Z} r on l.k=r.k and l.k=r.id", f"select l.w lw, l.id, r.w rw from {Y} l left join {Z} r on l.k=r.k and l.k=r.k+0",
   f"select r.w rw, l.id from {Y} l right join {Z} r on l.s=r.s and lower(l.s)=r.s",
-  f"with g as (select s, k, max(w) w from {Z} group by all) select l.w lw, l.id, r.w rw from {X} l left join g r on l.s=r.s and l.k=r.k union all select l.w, l.id, r.w from {Y} l left join g r on l.k=r.k and l.s=r.s"]
+  f"with g as (select s, k, max(w) w from {Z} group by all) select l.w lw, l.id, r.w rw from {X} l left join g r on l.s=r.s and l.k=r.k union all select l.w, l.id, r.w from {Y} l left join g r on l.k=r.k and l.s=r.s",
+  # Rows with a null key go to the output while the others are split.
+  f"select l.w lw, l.id, r.w rw, r.id rid from (select id, w, case when id % 5 = 0 then k end k, s from {Y}) l left join {Z} r on l.k=r.k and l.s=r.s",
+  f"select l.w lw, l.id, r.w rw from (select id, w, null::bigint k from {Y}) l left join {Z} r on l.k=r.k",
+  f"select l.w lw, l.id from (select id, w, case when id % 3 = 0 then s end s from {Y}) l anti join {Z} r on l.s=r.s"]
 bad = spilled = errs = 0
 for i in range(N):
     s = FIXED[i] if i < len(FIXED) else q(); limit = R.choice(['30','45','60','100']); fmt = R.choice(['parquet']*4+['csv','part']); order = R.random() < .15 and fmt == 'parquet'
@@ -60,6 +64,10 @@ for i in range(N):
     cast = lambda n: f'coalesce(cast("{n}" as varchar),\'\')'
     norm = lambda f: f"select {', '.join(cast(n) for n in names)} from {f}"
     h = lambda f: c.execute(f"select count(*), sum(hash(t)::hugeint) from ({norm(f)}) t").fetchall()
+    # Without rows there are no partitions, and no files.
+    if fmt == 'part' and not any(files for _, _, files in os.walk(out)):
+        if c.execute(f'select count(*) from ({s})').fetchone()[0]: bad += 1; print('BAD, no files', limit, body, flush=True)
+        continue
     if h(read) != h(f'({s})'): bad += 1; print('BAD', limit, fmt, h(read), h(f'({s})'), '\n ', body, flush=True)
     if order:
         first = c.execute(f'select "{names[0]}" from read_parquet(\'{out}\', file_row_number=true) order by file_row_number').fetchall(); had = [x[0] for x in first if x[0] is not None]
