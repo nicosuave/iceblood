@@ -1,0 +1,745 @@
+/// Streams finished grouped rows directly into an [[Outlet]] during merge, spilled merge, or per-row-group
+/// completion, evaluating any post-grouping HAVING filter and computed projections without materializing
+/// the full grouped result first.
+namespace exec
+
+/// Where the string dictionaries of a grouping's output columns live.
+pub enum DictMode {
+    /// Already adopted into `Context.dicts`, mapped through `place`.
+    Context(Vec<u64>)
+    /// Per-partition `own` tables of length `nk + states.len()` in [[Context.finish_saved]].
+    Saved(u64)
+    /// Per-worker `w.own` tables of length `p.owns` in [[Worker.drop_complete]].
+    Worker
+}
+
+/// How grouped columns are projected, filtered, and encoded into an [[Outlet]].
+pub struct GroupPlan {
+    priv go: GroupOut,
+    /// True when `go.steps` only renames/reorders columns without filtering or expressions.
+    priv direct: bool,
+    /// Source column index in `group_columns` for each output column when `direct` is true.
+    priv pick: Vec<u64>,
+    /// Output types of `group_columns`, and where each column's strings live (`.Own(d)`, `.Shared(d)`, `.None`).
+    priv col_types: Vec<Type>,
+    priv col_names: Vec<Names>,
+    /// Output types and dictionary locations for the final columns (`go.ids`).
+    priv out_types: Vec<Type>,
+    priv out_names: Vec<Names>,
+    /// True for each output column in `direct` mode whose strings come from a local `own` table.
+    priv out_uses_own: Vec<bool>,
+    /// Compiled post-grouping program when `direct` is false.
+    priv post: Option<Prog>,
+    /// Maximum bytes buffered in one lane before flushing early.
+    priv lane_bytes: u64,
+}
+
+/// Per-lane accumulation buffer for streaming grouped rows to an [[Outlet]].
+pub struct GroupBuf {
+    priv n: u64 = 0,
+    priv cols: Vec<Col> = [],
+    priv own: Vec<parquet.StrTable> = [],
+    priv names: Vec<Names> = [],
+    priv worker: Option<Worker> = .None,
+    priv sent: u64 = 0,
+    priv piled: bool = false,
+    priv outbox: Vec<scan.Write> = [],
+    priv buffered_bytes: u64 = 0,
+}
+
+/// Whether this buffer has sent rows to an outlet, piled rows, or currently buffers rows.
+pub fn GroupBuf.has_any(b: GroupBuf) -> bool {
+    let wfed: u64 = if b.worker is .Some(w) { w.fed } else { 0 }
+    b.sent > 0 || b.piled || b.n > 0 || wfed > 0
+}
+
+/// Remaining rows from one lane at the end of a grouping, normalized across Direct and Eval modes.
+priv struct GroupLeftover {
+    priv n: u64,
+    priv cols: Vec<Col>,
+    priv own: Vec<parquet.StrTable>,
+    priv names: Vec<Names>,
+}
+
+/// One packed chunk ready to be encoded and sent to an [[Outlet]].
+priv struct GroupChunk {
+    priv n: u64,
+    priv cols: Vec<Col>,
+    priv own: Vec<parquet.StrTable>,
+    priv names: Vec<Names>,
+}
+
+/// Floor on a lane's buffer budget when memory is tight.
+priv const MIN_LANE_BYTES: u64 = 2_097_152
+
+/// Takes and clears [[Context.group_emitted]].
+pub fn Context.take_group_emitted(mut cx: Context) -> bool { std.mem.replace<bool>(mut cx.group_emitted, false) }
+
+/// Builds a [[GroupPlan]] for streaming `p`'s grouped columns through `go` into `o`.
+pub fn build_group_plan(cx: Context, p: Prog, go: GroupOut, mode: DictMode, o: Outlet, lanes: u64) -> GroupPlan fails { Error } {
+    let (col_types, col_names): (Vec<Type>, Vec<Names>) = group_col_meta(cx, p, mode)
+    let aliased: Vec<u64> = p.out_ids.clone()
+    for i in 0..aliased.len() {
+        for j in 0..go.alias_from.len() {
+            if aliased[i] == go.alias_from[j] {
+                aliased[i] = go.alias_to[j]
+                break
+            }
+        }
+    }
+    let lane_bytes: u64 = group_lane_bytes(cx, o, lanes)
+    if try_direct_pick(aliased, col_types, go) is .Some(pick) {
+        let out_types: Vec<Type> = [col_types[k] for k in pick]
+        let out_names: Vec<Names> = [col_names[k] for k in pick]
+        let out_uses_own: Vec<bool> = [n is .Own(_) for n in out_names]
+        return GroupPlan {
+            go: go.clone(), direct: true, pick: move pick, col_types: move col_types, col_names: move col_names,
+            out_types: move out_types, out_names: move out_names, out_uses_own: move out_uses_own, post: .None, lane_bytes: lane_bytes,
+        }
+    }
+    let scan_names: Vec<Names> = [match n { .Own(d) => Names.Scan(d), other => other } for n in col_names]
+    let post: Prog = compile_group_post(cx, aliased, col_types, scan_names, go)?
+    let out_types: Vec<Type> = [post.meta[r.to_u64()].typ for r in post.outs]
+    let out_names: Vec<Names> = [post.meta[r.to_u64()].names for r in post.outs]
+    let out_uses_own: Vec<bool> = [n is .Own(_) for n in out_names]
+    GroupPlan {
+        go: go.clone(), direct: false, pick: [], col_types: move col_types, col_names: move col_names,
+        out_types: move out_types, out_names: move out_names, out_uses_own: move out_uses_own, post: .Some(move post), lane_bytes: lane_bytes,
+    }
+}
+
+/// Computes the per-lane byte cap before an early flush.
+priv fn group_lane_bytes(cx: Context, o: Outlet, lanes: u64) -> u64 {
+    if cx.disk.memory == std.u64.MAX { return o.most }
+    let held: u64 = cx.held()
+    let spare: u64 = if held < cx.disk.memory { cx.disk.memory - held } else { cx.disk.memory / 4 }
+    let share: u64 = spare / 2 / std.num.max(lanes, 1)
+    std.num.min(o.most, std.num.max(share, MIN_LANE_BYTES))
+}
+
+/// Types and dictionary locations of the columns produced by [[Context.group_columns]].
+priv fn group_col_meta(cx: Context, p: Prog, mode: DictMode) -> (Vec<Type>, Vec<Names>) {
+    let types: Vec<Type> = []
+    let names: Vec<Names> = []
+    for f in p.keys {
+        match f {
+            .Key(k) | .Words { k, .. } => {
+                let m: Meta = p.meta[p.outs[k].to_u64()]
+                types.push(m.typ)
+                if !m.typ.is_bytes() {
+                    names.push(.None)
+                } else {
+                    match mode {
+                        .Context(place) => names.push(.Shared(context_dict(m.names, place))),
+                        .Saved(_) => names.push(if cx.lasting(p, k) is .Some(d) { .Shared(d) } else { .Own(k) }),
+                        .Worker => names.push(m.names),
+                    }
+                }
+            }
+            .Row { store, col, .. } => {
+                let t: Type = cx.stores[store].cols[col].typ
+                let d: u64 = cx.stores[store].cols[col].dict
+                types.push(t)
+                names.push(if t.is_bytes() { .Shared(d) } else { .None })
+            }
+        }
+    }
+    for a in p.aggs {
+        let t: Type = agg_type(a.kind, a.arg)
+        types.push(t)
+        if !t.is_bytes() {
+            names.push(.None)
+        } else if a.state is .Some(s) {
+            match mode {
+                .Context(place) => names.push(.Shared(context_dict(p.states[s].names, place))),
+                .Saved(nk) => names.push(.Own(nk + s)),
+                .Worker => names.push(p.states[s].names),
+            }
+        } else {
+            names.push(.None)
+        }
+    }
+    for _ in p.grouping {
+        types.push(.Int)
+        names.push(.None)
+    }
+    (move types, move names)
+}
+
+/// Whether two types share the exact same runtime `Col` representation for zero-copy Direct emission.
+priv fn same_direct_type(a: Type, b: Type) -> bool {
+    a == b || (a == .Int && b == .Whole(.I128)) || (a == .Whole(.I128) && b == .Int)
+}
+
+/// Resolves direct column indices when `go.steps` only renames/reorders columns with identical runtime representation.
+priv fn try_direct_pick(aliased: Vec<u64>, col_types: Vec<Type>, go: GroupOut) -> Option<Vec<u64>> {
+    if !go.is_direct() { return .None }
+    let col_of: Map<u64, u64> = Map.new()
+    for i in 0..aliased.len() { col_of.insert(aliased[i], i) }
+    for s in go.steps {
+        let .Compute { items } = s else { return .None }
+        let next: Vec<(u64, u64)> = []
+        for (id, e) in items {
+            if e.op != .Col { return .None }
+            let .Some(src) = col_of.lookup(e.v.to_u64()) else { return .None }
+            if !same_direct_type(col_types[src], e.typ) { return .None }
+            next.push((id, src))
+        }
+        for (id, src) in next { col_of.insert(id, src) }
+    }
+    let pick: Vec<u64> = []
+    for i in 0..go.ids.len() {
+        let .Some(src) = col_of.lookup(go.ids[i]) else { return .None }
+        if i < go.types.len() && !same_direct_type(col_types[src], go.types[i]) { return .None }
+        pick.push(src)
+    }
+    .Some(move pick)
+}
+
+/// Estimated memory held by `b`.
+pub fn GroupBuf.bytes(b: GroupBuf) -> u64 {
+    let out: u64 = b.buffered_bytes
+    for w in b.outbox { out += w.bytes.len() }
+    out
+}
+
+/// How spilled partition files produced during [[GroupBuf.feed]] are handled.
+@derive(Copy, Eq)
+pub enum PileWrites {
+    /// Hand files directly to [[Outlet.write_later]].
+    Now
+    /// Keep files in [[GroupBuf.outbox]] for the scan driver's worker loop.
+    Defer
+}
+
+/// Feeds `n` grouped rows (`cols`, with local string tables `own`) into `b`, emitting full row groups to `o`.
+pub fn GroupBuf.feed(mut b: GroupBuf, cx: Context, plan: GroupPlan, o: Outlet, move cols: Vec<Col>, n: u64, own: Vec<parquet.StrTable>, tight: bool, halt: Option<view std.sync.Atomic<bool>> = .None, writes: PileWrites = .Now) fails { Error } {
+    if o.is_shut() { fail .Disk { what: "the rows can't be written" } }
+    if halt is .Some(h) { if is_set(h) { fail .Scan { error: .Cancelled } } }
+    if n == 0 { return }
+    let defer_writes: bool = writes == .Defer
+    if plan.direct {
+        b.feed_direct(cx, plan, o, move cols, n, own, tight, defer_writes)?
+    } else {
+        b.feed_eval(cx, plan, o, move cols, n, own, tight, halt, defer_writes)?
+    }
+}
+
+priv fn GroupBuf.init_direct(mut b: GroupBuf, plan: GroupPlan) {
+    if b.cols.len() > 0 { return }
+    b.names = GroupBuf.direct_names(plan)
+    for c in 0..plan.out_types.len() {
+        let dict: u64 = match plan.out_names[c] { .Shared(d) => d, _ => 0 }
+        b.cols.push(Col.new(plan.out_types[c], dict))
+        b.own.push(parquet.StrTable.new())
+    }
+}
+
+priv fn GroupBuf.direct_names(plan: GroupPlan) -> Vec<Names> {
+    [if plan.out_uses_own[c] { Names.Own(c) } else { plan.out_names[c] } for c in 0..plan.out_types.len()]
+}
+
+priv fn GroupBuf.clear_direct(mut b: GroupBuf, plan: GroupPlan) {
+    b.n = 0
+    b.buffered_bytes = 0
+    b.cols = []
+    for c in 0..plan.out_types.len() {
+        let dict: u64 = match plan.out_names[c] { .Shared(d) => d, _ => 0 }
+        b.cols.push(Col.new(plan.out_types[c], dict))
+    }
+    for c in 0..b.own.len() { if plan.out_uses_own[c] { b.own[c] = parquet.StrTable.new() } }
+}
+
+priv fn GroupBuf.feed_direct(mut b: GroupBuf, cx: Context, plan: GroupPlan, o: Outlet, move cols: Vec<Col>, n: u64, own: Vec<parquet.StrTable>, tight: bool, defer_writes: bool) fails { Error } {
+    let group_rows: u64 = o.opt.group_rows
+    if o.splits.len() > 0 {
+        if b.n == 0 && n >= group_rows {
+            let picked: Vec<Col> = pick_cols(move cols, plan.pick)
+            let pnames: Vec<Names> = [plan.col_names[k] for k in plan.pick]
+            b.send_to_piles(cx, o, move picked, n, pnames, own, tight, defer_writes)?
+            return
+        }
+        b.append_direct(cols, own, plan, 0, n)
+        if b.n >= group_rows || b.buffered_bytes >= plan.lane_bytes {
+            b.flush_direct_piles(cx, plan, o, tight, defer_writes)?
+        }
+        return
+    }
+    let at: u64 = 0
+    while b.n == 0 && n - at >= group_rows {
+        if !encode_group_slice(cx, o, cols, own, plan.pick, plan.col_names, (at, at + group_rows)) {
+            fail .Disk { what: "the rows can't be written" }
+        }
+        b.sent += group_rows
+        at += group_rows
+    }
+    while at < n {
+        let need: u64 = std.num.min(n - at, group_rows - b.n)
+        b.append_direct(cols, own, plan, at, at + need)
+        at += need
+        if b.n >= group_rows || b.buffered_bytes >= plan.lane_bytes {
+            let count: u64 = b.n
+            let names: Vec<Names> = GroupBuf.direct_names(plan)
+            let ident: Vec<u64> = [c for c in 0..b.cols.len()]
+            let ok: bool = encode_group_slice(cx, o, b.cols, b.own, ident, names, (0, count))
+            b.clear_direct(plan)
+            if !ok { fail .Disk { what: "the rows can't be written" } }
+            b.sent += count
+        }
+    }
+}
+
+priv fn GroupBuf.append_direct(mut b: GroupBuf, cols: Vec<Col>, own: Vec<parquet.StrTable>, plan: GroupPlan, from: u64, to: u64) {
+    let count: u64 = to - from
+    if count == 0 { return }
+    b.init_direct(plan)
+    for c in 0..plan.pick.len() {
+        let src: view Col = cols[plan.pick[c]]
+        if plan.out_uses_own[c] {
+            let .Own(d) = plan.out_names[c] else { continue }
+            let before: u64 = b.own[c].size()
+            append_text_range(mut b.cols[c], mut b.own[c], src, own[d], from, to)
+            b.buffered_bytes += b.own[c].size() - before + count * 8
+        } else {
+            append_col_range(mut b.cols[c], src, from, to)
+            b.buffered_bytes += count * (if src.high.len() > 0 { 16 } else { 8 })
+        }
+    }
+    b.n += count
+}
+
+priv fn GroupBuf.send_to_piles(mut b: GroupBuf, cx: Context, o: Outlet, move cols: Vec<Col>, n: u64, names: Vec<Names>, own: Vec<parquet.StrTable>, tight: bool, defer_writes: bool) fails { Error } {
+    if n == 0 { return }
+    let r = Rows { n: n, cols: move cols }
+    let files: Vec<scan.Write> = []
+    let room: u64 = if tight { o.room / TIGHT } else { o.room }
+    let ok: bool = o.pile_up(cx, mut r, [], names, own, cx.dicts, room, mut files)
+    if defer_writes {
+        while files.try_pop() is .Some(f) { b.outbox.push(move f) }
+    } else if files.len() > 0 {
+        o.write_later(move files)
+    }
+    b.piled = true
+    if !ok {
+        o.shut()
+        fail .Disk { what: "the rows can't be written" }
+    }
+}
+
+priv fn GroupBuf.flush_direct_piles(mut b: GroupBuf, cx: Context, plan: GroupPlan, o: Outlet, tight: bool, defer_writes: bool) fails { Error } {
+    if b.n == 0 { return }
+    let count: u64 = b.n
+    let names: Vec<Names> = if b.names.len() > 0 { b.names.clone() } else { GroupBuf.direct_names(plan) }
+    let cols: Vec<Col> = std.mem.replace<Vec<Col>>(mut b.cols, [])
+    let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut b.own, [])
+    b.n = 0
+    b.buffered_bytes = 0
+    b.init_direct(plan)
+    b.send_to_piles(cx, o, move cols, count, names, own, tight, defer_writes)?
+}
+
+priv fn GroupBuf.feed_eval(mut b: GroupBuf, cx: Context, plan: GroupPlan, o: Outlet, move cols: Vec<Col>, n: u64, own: Vec<parquet.StrTable>, tight: bool, halt: Option<view std.sync.Atomic<bool>>, defer_writes: bool) fails { Error } {
+    let w: Worker = match std.mem.replace<Option<Worker>>(mut b.worker, .None) {
+        .Some(x) => move x,
+        .None => Worker.new(cx, 0),
+    }
+    let prog: view Prog = cx.progs[0]
+    let row_reg: u64 = prog.rows.to_u64()
+    let none_batch: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let group_rows: u64 = o.opt.group_rows
+    w.chunk = Rows { n: n, cols: move cols }
+    if own.len() > 0 { w.renumbered(cx) }
+    let base: u64 = 0
+    let err: Option<Error> = .None
+    while base < n {
+        if o.is_shut() { err = .Some(.Disk { what: "the rows can't be written" }); break }
+        if halt is .Some(h) { if is_set(h) { err = .Some(.Scan { error: .Cancelled }); break } }
+        let room_rows: u64 = if o.splits.len() == 0 && w.fed < group_rows { group_rows - w.fed } else { ROWS_AT_ONCE }
+        let m: u64 = std.num.min(ROWS_AT_ONCE, std.num.min(n - base, room_rows))
+        w.regs[row_reg].reset()
+        for i in 0..m { w.regs[row_reg].vals[i] = (base + i).to_i64() }
+        if halt is .Some(h) {
+            let _ = exec_eval_batch(mut w, cx, h, none_batch, own, prog.ins.len(), m)
+        } else {
+            let _ = w.exec(cx, never, none_batch, own, 0, prog.ins.len(), m, .None, .None)
+        }
+        if w.error is .Some(e) { err = .Some(e.clone()); break }
+        if w.fed >= group_rows || (w.fed > 0 && w.gathered(prog) >= plan.lane_bytes) {
+            let flushed: Result<(), Error> = try b.flush_eval_worker(mut w, cx, prog, o, tight, defer_writes)
+            if flushed is .Err(e) { err = .Some(e.clone()); break }
+        }
+        base += m
+    }
+    w.chunk = Rows { n: 0, cols: [] }
+    b.buffered_bytes = w.gathered(prog)
+    b.worker = .Some(move w)
+    if err is .Some(e) { fail e }
+}
+
+priv fn exec_eval_batch(mut w: Worker, cx: Context, stop: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], end: u64, n: u64) -> u64 {
+    w.exec(cx, stop, b, names, 0, end, n, .None, .None)
+}
+
+priv fn GroupBuf.flush_eval_worker(mut b: GroupBuf, mut w: Worker, cx: Context, prog: Prog, o: Outlet, tight: bool, defer_writes: bool) fails { Error } {
+    if w.fed == 0 { return }
+    let count: u64 = w.fed
+    let fresh: Vec<Col> = [Col.new(prog.meta[r.to_u64()].typ, 0) for r in prog.outs]
+    let cols: Vec<Col> = std.mem.replace<Vec<Col>>(mut w.cols, move fresh)
+    let names: Vec<Names> = [prog.meta[r.to_u64()].names for r in prog.outs]
+    w.fed = 0
+    if o.splits.len() > 0 {
+        let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [parquet.StrTable.new() for _ in 0..prog.owns])
+        w.forget(cx, 0)
+        b.send_to_piles(cx, o, move cols, count, names, own, tight, defer_writes)?
+        return
+    }
+    let ident: Vec<u64> = [c for c in 0..cols.len()]
+    let ok: bool = encode_group_slice(cx, o, cols, w.own, ident, names, (0, count))
+    w.forget(cx, 0)
+    if !ok { fail .Disk { what: "the rows can't be written" } }
+    b.sent += count
+}
+
+/// Encodes rows `at.0..at.1` of `cols` (mapped by `pick`, strings from `own`/`cx.dicts` per `names`) and sends them to `o`.
+pub fn encode_group_slice(cx: Context, o: Outlet, cols: Vec<Col>, own: Vec<parquet.StrTable>, pick: Vec<u64>, names: Vec<Names>, at: (u64, u64)) -> bool {
+    if o.is_shut() { return false }
+    let n: u64 = at.1 - at.0
+    if n == 0 { return true }
+    let none: parquet.StrTable = parquet.StrTable.new()
+    if o.form is .Some(f) {
+        let rows: TextRows = TextRows.new(f.columns.len(), n)
+        let from: u64 = at.0
+        while from < at.1 {
+            let end: u64 = std.num.min(from + TEXT_ROWS, at.1)
+            for c in 0..f.columns.len() {
+                let src: u64 = pick[c]
+                rows.add(f.plan, c, f.columns[c], cols[src], table_of(own, cx.dicts, names[src]) ?? none, [], (from, end))
+            }
+            rows.join(f.plan, f.columns, end - from)
+            from = end
+        }
+        if !o.send_made(.Ok([]), n, [], [], rows.done(f.plan), Place {}) {
+            o.shut()
+            return false
+        }
+        return true
+    }
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let q: pqwrite.Cuts = pqwrite.Cuts.new(at.0, at.1, o.opt, o.guess)
+    while q.next() is .Some(some) {
+        let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try {
+            let out: Vec<pqwrite.Chunk> = []
+            for c in 0..o.schema.fields.len() {
+                let src: u64 = pick[c]
+                let t: Option<view parquet.StrTable> = table_of(own, cx.dicts, names[src])
+                put_column(o.schema, c, cols[src], t ?? none, [], some, o.opt, mut sc, mut out, .Some(o.dict_budget))?
+            }
+            out
+        }
+        if made is .Ok(chunks) { if !q.fits(chunks, o.opt, o.guess) { continue } }
+        if !o.send_made(move made, some.1 - some.0, [], [], [], Place {}) {
+            o.shut()
+            return false
+        }
+    }
+    true
+}
+
+/// Flushes all remaining lane buffers at the end of a grouping:
+/// - For partitioned outlets (`o.splits.len() > 0`), sends remaining rows to piles for [[Outlet.drain]].
+/// - For unpartitioned outlets when at least one row group was already sent, packs all leftovers into exact
+///   `o.opt.group_rows`-sized row groups (plus one final tail) and encodes them in parallel, returning an empty table.
+/// - When no row group was sent yet, returns the combined rows as an ordinary table so the caller handles
+///   `WRITE_EMPTY_FILE`, `fitted_types()`, and single-group writing.
+pub fn flush_group_leftovers(mut cx: Context, plan: GroupPlan, o: Outlet, move bufs: Vec<GroupBuf>) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    if o.is_shut() { fail .Disk { what: "the rows can't be written" } }
+    if o.splits.len() > 0 {
+        for given in move bufs {
+            let b: GroupBuf = move given
+            if b.outbox.len() > 0 { o.write_later(std.mem.take(mut b.outbox)) }
+            if plan.direct {
+                if b.n > 0 { b.flush_direct_piles(cx, plan, o, false, false)? }
+            } else if std.mem.replace<Option<Worker>>(mut b.worker, .None) is .Some(w) {
+                let wk: Worker = move w
+                if wk.fed > 0 { b.flush_eval_worker(mut wk, cx, cx.progs[0], o, false, false)? }
+            }
+        }
+        cx.group_emitted = true
+        return cx.add(empty_group_rows(plan.out_types), plan.go.ids)
+    }
+    let total_sent: u64 = 0
+    let total_left: u64 = 0
+    let leftovers: Vec<GroupLeftover> = []
+    for given in move bufs {
+        let b: GroupBuf = move given
+        total_sent += b.sent
+        if b.n > 0 {
+            let bnames: Vec<Names> = if b.names.len() > 0 { b.names.clone() } else { GroupBuf.direct_names(plan) }
+            total_left += b.n
+            leftovers.push(GroupLeftover { n: b.n, cols: move b.cols, own: move b.own, names: move bnames })
+        }
+        if std.mem.replace<Option<Worker>>(mut b.worker, .None) is .Some(w) {
+            let wk: Worker = move w
+            if wk.fed > 0 {
+                let prog: view Prog = cx.progs[0]
+                let names: Vec<Names> = [prog.meta[r.to_u64()].names for r in prog.outs]
+                total_left += wk.fed
+                leftovers.push(GroupLeftover { n: wk.fed, cols: move wk.cols, own: move wk.own, names: move names })
+            }
+        }
+    }
+    if total_sent == 0 && total_left < o.opt.group_rows {
+        cx.group_emitted = true
+        if total_left == 0 { return cx.add(empty_group_rows(plan.out_types), plan.go.ids) }
+        return cx.add(assemble_leftovers(mut cx, plan.out_types, move leftovers), plan.go.ids)
+    }
+    if total_left > 0 {
+        let chunks: Vec<GroupChunk> = pack_leftovers(cx, plan.out_types, move leftovers, o.opt.group_rows)
+        let c: view Context = cx
+        let wave: u64 = if cx.disk.memory == std.u64.MAX { chunks.len() } else { std.num.max(1, std.num.min(cx.workers, chunks.len())) }
+        let at: u64 = 0
+        while at < chunks.len() {
+            let end: u64 = std.num.min(chunks.len(), at + wave)
+            let ks: Vec<u64> = [i for i in at..end]
+            let ok: Vec<bool> = if ks.len() <= 1 {
+                [encode_packed_chunk(c, o, chunks[k]) for k in ks]
+            } else {
+                std.tasks.par_map_dynamic<u64, bool>(ks, 1, |k: u64| -> bool { encode_packed_chunk(c, o, chunks[k]) })
+            }
+            for k in at..end { chunks[k] = GroupChunk { n: 0, cols: [], own: [], names: [] } }
+            if ok.any(|x: bool| -> bool { !x }) || o.is_shut() { fail .Disk { what: "the rows can't be written" } }
+            at = end
+        }
+    }
+    cx.group_emitted = true
+    cx.add(empty_group_rows(plan.out_types), plan.go.ids)
+}
+
+priv fn encode_packed_chunk(cx: Context, o: Outlet, ch: GroupChunk) -> bool {
+    let ident: Vec<u64> = [c for c in 0..ch.cols.len()]
+    encode_group_slice(cx, o, ch.cols, ch.own, ident, ch.names, (0, ch.n))
+}
+
+priv fn empty_group_rows(types: Vec<Type>) -> Rows {
+    Rows { n: 0, cols: [Col.new(t, 0) for t in types] }
+}
+
+/// Concatenates `leftovers` into one in-memory [[Rows]] table, uniting any per-lane local string tables into `cx.dicts`.
+priv fn assemble_leftovers(mut cx: Context, types: Vec<Type>, move given: Vec<GroupLeftover>) -> Rows {
+    let leftovers: Vec<GroupLeftover> = move given
+    let ncols: u64 = types.len()
+    let total: u64 = 0
+    for l in leftovers { total += l.n }
+    let out = Rows { n: total, cols: [] }
+    let same_shared: Vec<Option<u64>> = []
+    for c in 0..ncols {
+        if !types[c].is_bytes() {
+            same_shared.push(.None)
+            continue
+        }
+        let shared: Option<u64> = if leftovers[0].names[c] is .Shared(d) { .Some(d) } else { .None }
+        for l in leftovers[1..] {
+            if shared is .Some(d) { if l.names[c] != .Shared(d) { shared = .None } }
+        }
+        same_shared.push(shared)
+    }
+    let built_dicts: Vec<parquet.StrTable> = [parquet.StrTable.new() for _ in 0..ncols]
+    for c in 0..ncols {
+        let col: Col = Col.new(types[c], same_shared[c] ?? 0)
+        col.vals.reserve(total)
+        out.cols.push(move col)
+    }
+    let none: parquet.StrTable = parquet.StrTable.new()
+    for l in move leftovers {
+        for c in 0..ncols {
+            if types[c].is_bytes() && same_shared[c] is .None {
+                let src_tbl: view parquet.StrTable = table_of(l.own, cx.dicts, l.names[c]) ?? none
+                append_text_range(mut out.cols[c], mut built_dicts[c], l.cols[c], src_tbl, 0, l.n)
+            } else {
+                append_col_range(mut out.cols[c], l.cols[c], 0, l.n)
+            }
+        }
+    }
+    for c in 0..ncols {
+        if types[c].is_bytes() && same_shared[c] is .None {
+            out.cols[c].dict = cx.add_dict(std.mem.replace<parquet.StrTable>(mut built_dicts[c], parquet.StrTable.new()))
+        }
+    }
+    out
+}
+
+/// Packs `leftovers` into exact `group_rows`-sized chunks plus at most one final tail chunk, freeing each leftover as it is consumed.
+priv fn pack_leftovers(cx: Context, types: Vec<Type>, move given: Vec<GroupLeftover>, group_rows: u64) -> Vec<GroupChunk> {
+    let leftovers: Vec<GroupLeftover> = move given
+    let ncols: u64 = types.len()
+    let out_names: Vec<Names> = []
+    for c in 0..ncols {
+        if !types[c].is_bytes() {
+            out_names.push(.None)
+            continue
+        }
+        let shared: Option<u64> = if leftovers[0].names[c] is .Shared(d) { .Some(d) } else { .None }
+        for l in leftovers[1..] {
+            if shared is .Some(d) { if l.names[c] != .Shared(d) { shared = .None } }
+        }
+        out_names.push(if shared is .Some(d) { Names.Shared(d) } else { Names.Own(c) })
+    }
+    let out: Vec<GroupChunk> = []
+    let cur_n: u64 = 0
+    let cur_cols: Vec<Col> = [Col.new(types[c], match out_names[c] { .Shared(d) => d, _ => 0 }) for c in 0..ncols]
+    let cur_own: Vec<parquet.StrTable> = [parquet.StrTable.new() for _ in 0..ncols]
+    let none: parquet.StrTable = parquet.StrTable.new()
+    for item in move leftovers {
+        let l: GroupLeftover = move item
+        let at: u64 = 0
+        while at < l.n {
+            let take: u64 = std.num.min(l.n - at, group_rows - cur_n)
+            for c in 0..ncols {
+                if out_names[c] is .Own(_) {
+                    let src_tbl: view parquet.StrTable = table_of(l.own, cx.dicts, l.names[c]) ?? none
+                    append_text_range(mut cur_cols[c], mut cur_own[c], l.cols[c], src_tbl, at, at + take)
+                } else {
+                    append_col_range(mut cur_cols[c], l.cols[c], at, at + take)
+                }
+            }
+            cur_n += take
+            at += take
+            if cur_n == group_rows {
+                out.push(GroupChunk { n: cur_n, cols: std.mem.replace<Vec<Col>>(mut cur_cols, [Col.new(types[c], match out_names[c] { .Shared(d) => d, _ => 0 }) for c in 0..ncols]), own: std.mem.replace<Vec<parquet.StrTable>>(mut cur_own, [parquet.StrTable.new() for _ in 0..ncols]), names: out_names.clone() })
+                cur_n = 0
+            }
+        }
+    }
+    if cur_n > 0 {
+        out.push(GroupChunk { n: cur_n, cols: move cur_cols, own: move cur_own, names: out_names.clone() })
+    }
+    out
+}
+
+/// Moves (or clones on duplicate pick) the selected columns from `cols` in `pick` order.
+priv fn pick_cols(move cols: Vec<Col>, pick: Vec<u64>) -> Vec<Col> {
+    let out: Vec<Col> = []
+    for i in 0..pick.len() {
+        let k: u64 = pick[i]
+        let last: bool = !pick[i + 1..].any(|x: u64| -> bool { x == k })
+        if last {
+            let typ: Type = cols[k].typ
+            let dict: u64 = cols[k].dict
+            out.push(std.mem.replace<Col>(mut cols[k], Col.new(typ, dict)))
+        } else {
+            out.push(cols[k].clone())
+        }
+    }
+    out
+}
+
+/// Appends rows `from..to` of `src` to `dst`, handling 128-bit `high` words and null bitmaps in either direction.
+@overflow(wrap)
+priv fn append_col_range(mut dst: Col, src: Col, from: u64, to: u64) {
+    let count: u64 = to - from
+    if count == 0 { return }
+    let old_n: u64 = dst.vals.len()
+    let new_n: u64 = old_n + count
+    grow_with(mut dst.vals, new_n, 0)
+    let _ = std.slice.copy_from<i64>(mut dst.vals[old_n..new_n], src.vals[from..to])
+    if dst.high.len() > 0 || src.high.len() > 0 {
+        if dst.high.len() == 0 {
+            dst.high = Vec.filled<i64>(new_n, 0)
+            for i in 0..old_n { dst.high[i] = dst.vals[i] >> 63 }
+        } else {
+            grow_with(mut dst.high, new_n, 0)
+        }
+        if src.high.len() > 0 {
+            let _ = std.slice.copy_from<i64>(mut dst.high[old_n..new_n], src.high[from..to])
+        } else {
+            for i in 0..count { dst.high[old_n + i] = src.vals[from + i] >> 63 }
+        }
+    }
+    append_valid_range(mut dst, src, old_n, from, count)
+}
+
+/// Appends rows `from..to` of a text/nested column `src` backed by `src_own` into `dst` backed by `dst_own`.
+@overflow(wrap)
+priv fn append_text_range(mut dst: Col, mut dst_own: parquet.StrTable, src: Col, src_own: parquet.StrTable, from: u64, to: u64) {
+    let count: u64 = to - from
+    if count == 0 { return }
+    let old_n: u64 = dst.vals.len()
+    let new_n: u64 = old_n + count
+    grow_with(mut dst.vals, new_n, 0)
+    if src.nulls {
+        for i in 0..count {
+            if bit(src.valid, from + i) {
+                dst.vals[old_n + i] = dst_own.intern(src_own.at(src.vals[from + i].to_u64())).to_i64()
+            } else {
+                dst.vals[old_n + i] = 0
+            }
+        }
+    } else {
+        for i in 0..count {
+            dst.vals[old_n + i] = dst_own.intern(src_own.at(src.vals[from + i].to_u64())).to_i64()
+        }
+    }
+    append_valid_range(mut dst, src, old_n, from, count)
+}
+
+@overflow(wrap)
+priv fn append_valid_range(mut dst: Col, src: Col, old_n: u64, from: u64, count: u64) {
+    if !dst.nulls && !src.nulls { return }
+    let new_n: u64 = old_n + count
+    let need_words: u64 = (new_n + 63) / 64
+    if !dst.nulls {
+        dst.nulls = true
+        dst.valid = Vec.filled<u64>(need_words, 0)
+        set_bits(mut dst.valid, 0, old_n)
+    } else if dst.valid.len() < need_words {
+        dst.valid.reserve(need_words - dst.valid.len())
+        while dst.valid.len() < need_words { dst.valid.push(0) }
+    }
+    if src.nulls {
+        for i in 0..count {
+            if bit(src.valid, from + i) {
+                let k: u64 = old_n + i
+                dst.valid[k >> 6] = dst.valid[k >> 6] | (1u64 << (k & 63))
+            }
+        }
+    } else {
+        set_bits(mut dst.valid, old_n, count)
+    }
+}
+
+/// Compacts `w.own` to retain only strings referenced by `w.rest` once completed row groups have been streamed out.
+pub fn compact_rest_own(p: Prog, mut w: Worker) {
+    if w.own.len() == 0 || w.parts.len() > 0 || w.waiting.len() > 0 || w.saved.len() > 0 { return }
+    let size: u64 = 0
+    for t in w.own { size += t.size() }
+    if size < 4_194_304 { return }
+    let fresh: Vec<parquet.StrTable> = [parquet.StrTable.new() for _ in 0..w.own.len()]
+    if std.mem.replace<Option<Part>>(mut w.rest, .None) is .Some(part) {
+        let r: Part = move part
+        let remaps: Vec<Vec<i64>> = [Vec.filled<i64>(w.own[d].len(), -1) for d in 0..w.own.len()]
+        for c in 0..p.outs.len() {
+            let .Own(d) = p.meta[p.outs[c].to_u64()].names else { continue }
+            if r.narrow_keys.len() > 0 { r.widen() }
+            for i in 0..r.n {
+                if r.marks.len() > 0 && ((r.marks[i] >> c) & 1) != 0 { continue }
+                let old_id: u64 = r.keys[c][i].to_u64()
+                if remaps[d][old_id] < 0 { remaps[d][old_id] = fresh[d].intern(w.own[d].at(old_id)).to_i64() }
+                r.keys[c][i] = remaps[d][old_id]
+            }
+        }
+        for s in 0..p.states.len() {
+            let .Own(d) = p.states[s].names else { continue }
+            r.states[s].widen_narrow()
+            for i in 0..r.n {
+                let count: i64 = if r.states[s].counted { r.states[s].count[i] } else { r.rows[i] }
+                if count <= 0 { continue }
+                let old_id: u64 = r.states[s].a[i].to_u64()
+                if remaps[d][old_id] < 0 { remaps[d][old_id] = fresh[d].intern(w.own[d].at(old_id)).to_i64() }
+                r.states[s].a[i] = remaps[d][old_id]
+            }
+        }
+        w.rest = .Some(move r)
+    }
+    w.own = move fresh
+}

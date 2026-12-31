@@ -14,6 +14,10 @@ pub fn cursor_set_passing(mut c: ColumnCursor, move passes: Vec<u8>) {
 
 @overflow(wrap)
 priv fn set_passing_len(mut c: ColumnCursor, move passes: Vec<u8>, n: u64) {
+    c.only_code = NO_CODE
+    c.only_id = NO_ID
+    c.passes_none = false
+    c.shared_passes_len = 0
     c.passes = move passes
     if n > 64 && c.passes.len() == n && n <= 65536 {
         let cap: u64 = 128
@@ -23,20 +27,28 @@ priv fn set_passing_len(mut c: ColumnCursor, move passes: Vec<u8>, n: u64) {
 }
 
 /// Whether [[cursor_keep_passing]] can be used.
-pub fn cursor_has_passing(c: ColumnCursor) -> bool { c.passes.len() > 0 }
+pub fn cursor_has_passing(c: ColumnCursor) -> bool {
+    c.passes.len() > 0 || c.shared_passes_len > 0 || c.only_code != NO_CODE || c.passes_none
+}
 
 /// Whether no value of the dictionary passes, so that no row of a chunk without other pages does.
 pub fn cursor_passes_none(c: ColumnCursor) -> bool {
+    if c.passes_none { return true }
+    if c.only_code != NO_CODE || c.shared_passes_len > 0 { return false }
     c.passes.len() > 0 && c.passes.all(|x: u8| -> bool { x == 0 || x == PASS_INVALID })
 }
 
 /// The bytes of the table that a filter looks a row's code up in, or 0 while no dictionary is loaded.
 pub fn cursor_lookup_size(c: ColumnCursor) -> u64 {
-    if c.passes.len() > 0 { if c.dict_len > 0 { c.dict_len } else { c.passes.len() } } else { c.dict_len * 8 }
+    if c.only_code != NO_CODE || c.passes_none { return 0 }
+    if c.passes.len() > 0 || c.shared_passes_len > 0 {
+        return if c.dict_len > 0 { c.dict_len } else { std.num.max(c.passes.len(), c.shared_passes_len) }
+    }
+    c.dict_len * 8
 }
 
 /// Clears the bits of `sel` for those of the next `n` rows that are null or whose value doesn't pass. With
-/// `want`, the values of the rows left are put in `out`, but only once [[cursor_kept_ints]] is called; the others
+/// `want`, the values of the rows left are put in `out`, but only once [[cursor_kept_ints_in]] is called; the others
 /// can read as anything. For chunks whose pages all use the dictionary. `spare` is overwritten.
 @overflow(wrap)
 pub fn cursor_keep_passing(mut c: ColumnCursor, file: Source, n: u64, want: bool, mut out: [i64], mut spare: [u64], mut sel: [u64]) fails { Error }
@@ -52,11 +64,32 @@ pub fn cursor_keep_passing(mut c: ColumnCursor, file: Source, n: u64, want: bool
         if want && !c.all_valid { fill_zero(mut out[at..at + rows]) }
         if c.mode == .Absent {
             clear_run(mut spare, at, rows)
-        } else if c.mode != .Dict || c.passes.len() < c.dict_len {
+        } else if c.mode != .Dict {
+            fail .InvalidDictionary
+        } else if c.passes_none {
+            let nn: u64 = cursor_non_null(c, rows)
+            if nn > 0 {
+                let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+                rle_skip(src, mut c.rle, nn)?
+            }
+            clear_run(mut spare, at, rows)
+        } else if c.only_code != NO_CODE {
+            if cursor_pick(mut c, file, rows, sel, at, mut spare, FILTER_FRACTION)? is .Some(m) {
+                clear_failing_only(c.codes[0..m], c.only_code, c.picked, mut spare)
+                if want {
+                    let v: i64 = cursor_dictionary_int_in(c, file, c.only_code.to_u64())
+                    fill_picked_i64(c.codes[0..m], c.only_code, c.picked, v, mut out)
+                }
+            } else {
+                let late: bool = want && rows == n && c.all_valid
+                keep_codes_only(mut c, file, rows, at, want && !late, mut out, mut spare, sel)?
+                if late { c.late = n }
+            }
+        } else if pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file).len() < c.dict_len {
             fail .InvalidDictionary
         } else if cursor_pick(mut c, file, rows, sel, at, mut spare, FILTER_FRACTION)? is .Some(m) {
-            clear_failing(c.codes[0..m], c.passes, c.picked, mut spare)
-            if want { scatter_ints(c, m, mut out) }
+            clear_failing(c.codes[0..m], pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file), c.picked, mut spare)
+            if want { scatter_ints(c, file, m, mut out) }
         } else {
             let late: bool = want && rows == n && c.all_valid
             keep_codes(mut c, file, rows, at, want && !late, want, mut out, mut spare, sel)?
@@ -72,21 +105,34 @@ pub fn cursor_keep_passing(mut c: ColumnCursor, file: Source, n: u64, want: bool
 /// filters have had their turn by then, so fewer are looked up.
 @overflow(wrap)
 pub fn cursor_kept_ints(mut c: ColumnCursor, sel: [u64], mut out: [i64]) requires sel.len() >= BATCH_WORDS && out.len() >= c.late {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move k: pages.Cache| { k.close() }) }
+    cursor_kept_ints_in(mut c, Source { bytes: [], kept: none.view_linear() }, sel, mut out)
+}
+
+/// [[cursor_kept_ints]] with `file` so shared decoded dictionaries in [[Source.dicts]] can be read.
+@overflow(wrap)
+pub fn cursor_kept_ints_in(mut c: ColumnCursor, file: Source, sel: [u64], mut out: [i64]) requires sel.len() >= BATCH_WORDS && out.len() >= c.late {
     let n: u64 = c.late
     let lp: u64 = c.late_picked
     c.late = 0
     c.late_picked = 0
     if n == 0 { return }
+    if c.only_code != NO_CODE {
+        let v: i64 = cursor_dictionary_int_in(c, file, c.only_code.to_u64())
+        fill_sel_i64(n, v, sel, mut out)
+        return
+    }
     if lp > 0 {
         let (codes, picked): ([u32], [u32]) = (c.codes[0..lp], c.picked[0..lp])
         if dict_in_words(c) {
-            let dict: [i64] = c.sc.dict_i64
+            let dict: [i64] = pick_dict_i64(c.dict_shared, c.sc.dict_i64, file)
             for q in 0..lp {
                 let i: u64 = picked[q].to_u64()
                 if (sel[i >> 6] >> (i & 63)) & 1 != 0 { out[i] = dict[codes[q].to_u64()] }
             }
         } else {
-            let dict: [i32] = c.sc.dict_i32
+            let dict: [i32] = pick_dict_i32(c.dict_shared, c.sc.dict_i32, file)
             for q in 0..lp {
                 let i: u64 = picked[q].to_u64()
                 if (sel[i >> 6] >> (i & 63)) & 1 != 0 { out[i] = dict[codes[q].to_u64()].to_i64() }
@@ -94,7 +140,7 @@ pub fn cursor_kept_ints(mut c: ColumnCursor, sel: [u64], mut out: [i64]) require
         }
         return
     }
-    if dict_in_words(c) { look_up_i64(c.codes[0..n], c.sc.dict_i64, sel, mut out) } else { look_up_i32(c.codes[0..n], c.sc.dict_i32, sel, mut out) }
+    if dict_in_words(c) { look_up_i64(c.codes[0..n], pick_dict_i64(c.dict_shared, c.sc.dict_i64, file), sel, mut out) } else { look_up_i32(c.codes[0..n], pick_dict_i32(c.dict_shared, c.sc.dict_i32, file), sel, mut out) }
 }
 
 /// [[cursor_keep_passing]] for strings. With `want`, the rows left get their numbers in `names`, once [[cursor_kept_ids]] is called.
@@ -110,21 +156,54 @@ pub fn cursor_keep_texts(mut c: ColumnCursor, file: Source, n: u64, want: bool, 
         let rows: u64 = cursor_segment(mut c, file, n - at)?
         if c.mode == .Absent {
             clear_run(mut spare, at, rows)
-        } else if c.mode != .Dict || c.passes.len() < c.dict_len {
+        } else if c.mode != .Dict {
+            fail .InvalidDictionary
+        } else if c.passes_none {
+            let nn: u64 = cursor_non_null(c, rows)
+            if nn > 0 {
+                let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+                rle_skip(src, mut c.rle, nn)?
+            }
+            clear_run(mut spare, at, rows)
+        } else if c.only_code != NO_CODE {
+            if want && c.only_id == NO_ID {
+                if c.dict_in_buf { materialize_dict_str(mut c, file) }
+                let offs: [u64] = pick_dict_str_off(c.dict_shared, c.sc.dict_str_off, file)
+                let data: [u8] = pick_dict_str_data(c.dict_shared, c.sc.dict_str_data, file)
+                let oc: u64 = c.only_code.to_u64()
+                c.only_id = names.number(data[offs[oc]..offs[oc + 1]])
+            }
+            if cursor_pick(mut c, file, rows, sel, at, mut spare, FILTER_FRACTION)? is .Some(m) {
+                clear_failing_only(c.codes[0..m], c.only_code, c.picked, mut spare)
+                if want { fill_picked_u32(c.codes[0..m], c.only_code, c.picked, c.only_id, mut out) }
+            } else {
+                let none: [i64; 0] = []
+                keep_codes_only(mut c, file, rows, at, false, mut none[0..0], mut spare, sel)?
+                if want && rows == n && c.all_valid {
+                    c.late = n
+                } else if want {
+                    fill_range_sel_u32(rows, at, c.only_id, spare, mut out)
+                }
+            }
+        } else if pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file).len() < c.dict_len {
             fail .InvalidDictionary
         } else {
             if want && !c.remap_ready {
+                let passes: [u8] = pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file)
                 let some: u64 = 0
-                for x in c.passes[0..c.dict_len] { some += x.to_u64() }
+                for x in passes[0..c.dict_len] { some += x.to_u64() }
                 if some * 2 > c.dict_len { number_dictionary(mut c, file, .None, mut names, [], .None, false, .None) } else {
                     if c.dict_in_buf { materialize_dict_str(mut c, file) }
+                    let p2: [u8] = pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file)
+                    let data: [u8] = pick_dict_str_data(c.dict_shared, c.sc.dict_str_data, file)
+                    let offs: [u64] = pick_dict_str_off(c.dict_shared, c.sc.dict_str_off, file)
                     // No row is left that has another string.
-                    for i in 0..c.dict_len { c.remap.push(if c.passes[i] != 0 { names.number(c.sc.dict_str_data[c.sc.dict_str_off[i]..c.sc.dict_str_off[i + 1]]) } else { NO_ID }) }
+                    for i in 0..c.dict_len { c.remap.push(if p2[i] != 0 { names.number(data[offs[i]..offs[i + 1]]) } else { NO_ID }) }
                     c.remap_ready = true
                 }
             }
             if cursor_pick(mut c, file, rows, sel, at, mut spare, FILTER_FRACTION)? is .Some(m) {
-                clear_failing(c.codes[0..m], c.passes, c.picked, mut spare)
+                clear_failing(c.codes[0..m], pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file), c.picked, mut spare)
                 if want { scatter_u32(c.codes[0..m], c.remap, c.picked, mut out) }
             } else {
                 let none: [i64; 0] = []
@@ -149,6 +228,10 @@ pub fn cursor_kept_ids(mut c: ColumnCursor, sel: [u64], mut out: [u32]) requires
     c.late = 0
     c.late_picked = 0
     if n == 0 { return }
+    if c.only_code != NO_CODE {
+        fill_sel_u32(n, c.only_id, sel, mut out)
+        return
+    }
     if lp > 0 {
         let (codes, picked, remap): ([u32], [u32], [u32]) = (c.codes[0..lp], c.picked[0..lp], c.remap)
         for q in 0..lp {
@@ -181,6 +264,60 @@ priv fn number_kept(c: ColumnCursor, rows: u64, at: u64, keep: [u64], mut out: [
         if !c.all_valid && !bitset_test(c.sc.def_bits, c.page_row + i) { continue }
         if bitset_test(keep, at + i) { out[at + i] = c.remap[c.codes[before].to_u64()] }
         before += 1
+    }
+}
+
+@overflow(wrap)
+priv fn fill_sel_i64(n: u64, v: i64, sel: [u64], mut out: [i64]) requires n <= out.len() {
+    for w in 0..(n + 63) / 64 {
+        let left: u64 = sel[w]
+        let base: u64 = w * 64
+        while left != 0 {
+            let i: u64 = base + std.u64.trailing_zeros(left)
+            if i < n { out[i] = v }
+            left &= left - 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fill_sel_u32(n: u64, id: u32, sel: [u64], mut out: [u32]) requires n <= out.len() {
+    for w in 0..(n + 63) / 64 {
+        let left: u64 = sel[w]
+        let base: u64 = w * 64
+        while left != 0 {
+            let i: u64 = base + std.u64.trailing_zeros(left)
+            if i < n { out[i] = id }
+            left &= left - 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fill_range_sel_u32(rows: u64, at: u64, id: u32, keep: [u64], mut out: [u32]) {
+    let i: u64 = 0
+    while i < rows {
+        let take: u64 = if rows - i < 64 { rows - i } else { 64 }
+        let left: u64 = bits_at(keep, at + i, take)
+        while left != 0 {
+            out[at + i + std.u64.trailing_zeros(left)] = id
+            left &= left - 1
+        }
+        i += take
+    }
+}
+
+@overflow(wrap)
+priv fn fill_picked_i64(codes: [u32], target: u32, rows: [u32], v: i64, mut out: [i64]) requires codes.len() <= rows.len() {
+    for k in 0..codes.len() {
+        if codes[k] == target { out[rows[k].to_u64()] = v }
+    }
+}
+
+@overflow(wrap)
+priv fn fill_picked_u32(codes: [u32], target: u32, rows: [u32], id: u32, mut out: [u32]) requires codes.len() <= rows.len() {
+    for k in 0..codes.len() {
+        if codes[k] == target { out[rows[k].to_u64()] = id }
     }
 }
 
@@ -219,11 +356,166 @@ priv fn clear_run(mut bits: [u64], at: u64, n: u64) {
 }
 
 @overflow(wrap)
+priv fn set_bit_run(mut bits: [u64], at: u64, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        let pos: u64 = at + i
+        let off: u64 = pos & 63
+        let take: u64 = std.num.min(n - i, 64 - off)
+        let mask: u64 = if take == 64 { std.u64.MAX } else { ((1u64 << take) - 1) << off }
+        bits[pos >> 6] = bits[pos >> 6] | mask
+        i += take
+    }
+}
+
+@overflow(wrap)
 priv fn clear_failing(codes: [u32], passes: [u8], rows: [u32], mut bits: [u64]) requires codes.len() <= rows.len() {
     // Without a branch, as the processor can't foresee which fail.
     for k in 0..codes.len() {
         let row: u64 = rows[k].to_u64()
         bits[row >> 6] = bits[row >> 6] & (((passes[codes[k].to_u64()].to_u64() ^ 1) << (row & 63)) ^ std.u64.MAX)
+    }
+}
+
+@overflow(wrap)
+priv fn clear_failing_only(codes: [u32], target: u32, rows: [u32], mut bits: [u64]) requires codes.len() <= rows.len() {
+    for k in 0..codes.len() {
+        let row: u64 = rows[k].to_u64()
+        let fail_bit: u64 = if codes[k] == target { 0u64 } else { 1u64 }
+        bits[row >> 6] = bits[row >> 6] & ((fail_bit << (row & 63)) ^ std.u64.MAX)
+    }
+}
+
+/// Sets bit `done + i` of `out` where `codes[i] == target` and validates `codes[i] < dict_len` in one SIMD pass.
+@overflow(wrap)
+priv fn only_code_bits_checked(codes: [u32], target: u32, dict_len: u64, done: u64, mut out: [u64]) -> bool {
+    let vt = std.simd.u32x8.splat(target)
+    let vmax = std.simd.u32x8.splat(0)
+    let max_scalar: u32 = 0
+    if (done & 63) == 0 {
+        let base_w: u64 = done >> 6
+        for w in 0..codes.len() / 64 {
+            let of: [u32] = codes[w * 64..w * 64 + 64]
+            let v0 = std.simd.u32x8.load_slice(of, 0)
+            let v1 = std.simd.u32x8.load_slice(of, 8)
+            let v2 = std.simd.u32x8.load_slice(of, 16)
+            let v3 = std.simd.u32x8.load_slice(of, 24)
+            let v4 = std.simd.u32x8.load_slice(of, 32)
+            let v5 = std.simd.u32x8.load_slice(of, 40)
+            let v6 = std.simd.u32x8.load_slice(of, 48)
+            let v7 = std.simd.u32x8.load_slice(of, 56)
+            vmax = vmax.max(v0.max(v1).max(v2.max(v3))).max(v4.max(v5).max(v6.max(v7)))
+            out[base_w + w] = (v0 == vt).bitmask().to_u64()
+                | ((v1 == vt).bitmask().to_u64() << 8)
+                | ((v2 == vt).bitmask().to_u64() << 16)
+                | ((v3 == vt).bitmask().to_u64() << 24)
+                | ((v4 == vt).bitmask().to_u64() << 32)
+                | ((v5 == vt).bitmask().to_u64() << 40)
+                | ((v6 == vt).bitmask().to_u64() << 48)
+                | ((v7 == vt).bitmask().to_u64() << 56)
+        }
+        for i in codes.len() / 64 * 64..codes.len() {
+            let c: u32 = codes[i]
+            if c > max_scalar { max_scalar = c }
+            if c == target {
+                let p: u64 = done + i
+                out[p >> 6] = out[p >> 6] | (1u64 << (p & 63))
+            }
+        }
+        return std.num.max(vmax.reduce_max().to_u64(), max_scalar.to_u64()) < dict_len
+    }
+    let i: u64 = 0
+    while i + 8 <= codes.len() {
+        let v = std.simd.u32x8.load_slice(codes, i)
+        vmax = vmax.max(v)
+        let m: u64 = (v == vt).bitmask().to_u64()
+        if m != 0 {
+            let p: u64 = done + i
+            let off: u64 = p & 63
+            out[p >> 6] = out[p >> 6] | (m << off)
+            if off > 56 { out[(p >> 6) + 1] = out[(p >> 6) + 1] | (m >> (64 - off)) }
+        }
+        i += 8
+    }
+    while i < codes.len() {
+        let c: u32 = codes[i]
+        if c > max_scalar { max_scalar = c }
+        if c == target {
+            let p: u64 = done + i
+            out[p >> 6] = out[p >> 6] | (1u64 << (p & 63))
+        }
+        i += 1
+    }
+    std.num.max(vmax.reduce_max().to_u64(), max_scalar.to_u64()) < dict_len
+}
+
+/// Sets bit `i` of `out` (which starts zeroed) where the `i`-th code equals `target`, validating
+/// every code against `dict_len`. Uses direct bit-packed scanning for `bw <= 16` and a single fused
+/// SIMD pass for `bw > 16`.
+@overflow(wrap)
+priv fn rle_only_code_bits(src: [u8], mut st: RleState, n: u64, target: u32, dict_len: u64, mut codes: Vec<u32>, mut out: [u64]) fails { Error }
+    requires codes.len() >= BATCH && (n + 63) / 64 <= out.len()
+{
+    if n == 0 { return }
+    if dict_len == 0 { fail .InvalidDictionary }
+    if st.bw <= 16 {
+        rle_only_code_wide_bits(src, mut st, n, target.to_u64(), dict_len, mut out)?
+        return
+    }
+    let done: u64 = 0
+    while done < n {
+        if st.run_left > 0 {
+            let take: u64 = std.num.min(n - done, st.run_left)
+            if st.run_val.to_u64() >= dict_len { fail .InvalidDictionary }
+            if st.run_val == target { set_bit_run(mut out, done, take) }
+            st.run_left -= take
+            done += take
+            continue
+        }
+        if st.lit_left == 0 {
+            rle_next_run(src, mut st)?
+            continue
+        }
+        let take: u64 = std.num.min(std.num.min(n - done, st.lit_left), BATCH)
+        rle_fill(src, mut st, take, mut codes.slice_mut(0, take))?
+        if !only_code_bits_checked(codes[0..take], target, dict_len, done, mut out) { fail .InvalidDictionary }
+        done += take
+    }
+}
+
+/// [[keep_codes]] specialized for single-code equality (`c.only_code != NO_CODE`): compares codes
+/// directly against `c.only_code` without a `passes` table and writes the single matching value.
+@overflow(wrap)
+priv fn keep_codes_only(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: bool, mut out: [i64], mut keep: [u64], sel: [u64]) fails { Error } {
+    let nn: u64 = cursor_non_null(c, rows)
+    let hits: [u64; 65] = [0; 65]
+    let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+    rle_only_code_bits(src, mut c.rle, nn, c.only_code, c.dict_len, mut c.codes, mut hits[0..65])?
+    if c.all_valid && !want && at == 0 {
+        let whole: u64 = rows / 64
+        for w in 0..whole { keep[w] = keep[w] & hits[w] }
+        if rows & 63 > 0 { clear_bits(mut keep, whole * 64, hits[whole] ^ ((1u64 << (rows & 63)) - 1)) }
+        return
+    }
+    let v: i64 = if want { cursor_dictionary_int_in(c, file, c.only_code.to_u64()) } else { 0 }
+    let before: u64 = 0
+    let i: u64 = 0
+    while i < rows {
+        let take: u64 = if rows - i < 64 { rows - i } else { 64 }
+        let full: u64 = if take == 64 { std.u64.MAX } else { (1u64 << take) - 1 }
+        let there: u64 = if c.all_valid { full } else { bits_at(c.sc.def_bits, c.page_row + i, take) }
+        let some: u64 = popcount64(there)
+        let pass: u64 = open_holes(bits_at(hits[0..65], before, some), full ^ there)
+        clear_bits(mut keep, at + i, full ^ pass)
+        if want {
+            let left: u64 = pass & bits_at(sel, at + i, take)
+            while left != 0 {
+                out[at + i + std.u64.trailing_zeros(left)] = v
+                left &= left - 1
+            }
+        }
+        before += some
+        i += take
     }
 }
 
@@ -235,17 +527,19 @@ priv fn keep_codes(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: 
     let nn: u64 = cursor_non_null(c, rows)
     // A bit per value, then per row.
     let hits: [u64; 65] = [0; 65]
-    let passes: [u8] = c.passes[0..c.dict_len]
+    let full_passes: [u8] = pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file)
+    let passes: [u8] = full_passes[0..c.dict_len]
     if !need_codes && c.dict_len <= 64 && c.rle.bw <= 6 {
         rle_passing_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, passes, mut hits[0..65])?
     } else if !need_codes && c.rle.bw <= 16 {
-        rle_passing_wide_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, c.passes, c.dict_len, mut hits[0..65])?
+        rle_passing_wide_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, full_passes, c.dict_len, mut hits[0..65])?
     } else if c.collects && need_codes && c.all_valid && !want && at == 0 && c.rle.bw <= 16 {
         let saved: RleState = c.rle
         room_to_pick(mut c)
         let whole: u64 = rows / 64
         let cap: u64 = rows / PICK_FRACTION
-        if rle_passing_collect(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, c.passes, c.dict_len, sel, mut hits[0..65], mut c.picked.slice_mut(0, BATCH), mut c.codes.slice_mut(0, BATCH), cap)? is .Some(p_idx) {
+        let fp2: [u8] = pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file)
+        if rle_passing_collect(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, fp2, c.dict_len, sel, mut hits[0..65], mut c.picked.slice_mut(0, BATCH), mut c.codes.slice_mut(0, BATCH), cap)? is .Some(p_idx) {
             if p_idx == 0 {
                 for w in 0..whole { keep[w] = 0 }
                 if rows & 63 > 0 { clear_bits(mut keep, whole * 64, (1u64 << (rows & 63)) - 1) }
@@ -258,10 +552,11 @@ priv fn keep_codes(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: 
         }
         c.rle = saved
         for w in 0..65 { hits[w] = 0 }
+        let fp3: [u8] = pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file)
         if c.dict_len <= 64 && c.rle.bw <= 6 {
-            rle_passing_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, passes, mut hits[0..65])?
+            rle_passing_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, fp3[0..c.dict_len], mut hits[0..65])?
         } else {
-            rle_passing_wide_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, c.passes, c.dict_len, mut hits[0..65])?
+            rle_passing_wide_bits(page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end], mut c.rle, nn, fp3, c.dict_len, mut hits[0..65])?
         }
         for w in 0..whole { keep[w] = keep[w] & hits[w] }
         if rows & 63 > 0 { clear_bits(mut keep, whole * 64, hits[whole] ^ ((1u64 << (rows & 63)) - 1)) }
@@ -269,7 +564,7 @@ priv fn keep_codes(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: 
         return
     } else {
         cursor_codes(mut c, file, nn)?
-        passing_bits(c.codes[0..nn], passes, mut hits[0..65])
+        passing_bits(c.codes[0..nn], pick_dict_passes(c.dict_shared, c.shared_passes_len, c.passes, file)[0..c.dict_len], mut hits[0..65])
     }
     if c.all_valid && !want && at == 0 {
         let whole: u64 = rows / 64
@@ -302,7 +597,7 @@ priv fn keep_codes(mut c: ColumnCursor, file: Source, rows: u64, at: u64, want: 
         before += some
         i += take
     }
-    scatter_ints(c, m, mut out)
+    scatter_ints(c, file, m, mut out)
 }
 
 /// Sets bit `i` of `out`, which starts as zeros, where `passes[codes[i]]` is 1 and not 0.

@@ -1,0 +1,255 @@
+/// Decoded dictionary data shared read-only across sibling pieces of a split row group.
+///
+/// One piece decodes the dictionary page (and evaluates any column filter verdict once), then
+/// publishes an immutable [[DecodedDict]] that sibling pieces borrow through [[Source.dicts]]
+/// without copying, re-decompressing, or re-testing the dictionary.
+namespace parquet
+
+/// Sentinel for `only_code` when no single-code equality optimization is active.
+pub const NO_CODE: u32 = std.u32.MAX
+
+/// Sentinel for `ColumnCursor.dict_shared` when the cursor uses its own scratch dictionary.
+pub const NO_SHARED_DICT: u64 = std.u64.MAX
+
+/// Cached outcome of evaluating a scan filter against a chunk's dictionary entries.
+@derive(Copy, Eq, Show)
+pub enum VerdictKind {
+    /// No verdict has been evaluated.
+    None
+    /// Zero dictionary entries pass; every row in an all-dictionary chunk fails.
+    NoneMatch
+    /// Exactly one dictionary entry (`only_code`) passes; filter compares `code == only_code`.
+    Only
+    /// Multiple entries pass; `passes[code]` holds 1 or 0 per dictionary entry.
+    Mask
+    /// Every entry passes (or selectivity is too high to filter by code).
+    AllPass
+}
+
+/// Filter verdict stored alongside a [[DecodedDict]].
+pub struct DictVerdict {
+    /// Caller mode: 0 = none, 1 = filter (`misses_dictionary`), 2 = within (`keep_within`), 3 = ensure (`ensure_dictionary_passes`).
+    pub tag: u8 = 0,
+    pub kind: VerdictKind = .None,
+    pub only_code: u32 = NO_CODE,
+    pub passes: Vec<u8> = [],
+}
+
+/// Immutable decoded dictionary owned by a split row group and shared across its pieces.
+pub struct DecodedDict {
+    pub home: u64 = 0,
+    pub len: u64 = 0,
+    pub unpacked: u64 = 0,
+    pub bytes_read: u64 = 0,
+    pub bytes_kept: u64 = 0,
+    pub bytes_used: u64 = 0,
+    pub mem_bytes: u64 = 0,
+    pub i64s: Vec<i64> = [],
+    pub i32s: Vec<i32> = [],
+    pub high: Vec<i64> = [],
+    pub str_data: Vec<u8> = [],
+    pub str_off: Vec<u64> = [],
+    pub verdict: DictVerdict = DictVerdict {},
+}
+
+/// Borrowed read-only view of one [[DecodedDict]], lent into [[Source.dicts]] for a unit.
+pub struct DictView {
+    pub home: u64 = 0,
+    pub len: u64 = 0,
+    pub unpacked: u64 = 0,
+    pub i64s: [i64] = [],
+    pub i32s: [i32] = [],
+    pub high: [i64] = [],
+    pub str_data: [u8] = [],
+    pub str_off: [u64] = [],
+    pub verdict_tag: u8 = 0,
+    pub verdict_kind: VerdictKind = .None,
+    pub only_code: u32 = NO_CODE,
+    pub passes: [u8] = [],
+}
+
+/// Borrows a read-only [[DictView]] of `d`.
+pub fn DecodedDict.view_of(d: DecodedDict) -> DictView from { d } {
+    DictView {
+        home: d.home,
+        len: d.len,
+        unpacked: d.unpacked,
+        i64s: d.i64s,
+        i32s: d.i32s,
+        high: d.high,
+        str_data: d.str_data,
+        str_off: d.str_off,
+        verdict_tag: d.verdict.tag,
+        verdict_kind: d.verdict.kind,
+        only_code: d.verdict.only_code,
+        passes: d.verdict.passes,
+    }
+}
+
+/// Exact heap bytes held by `d` (decoded values + string offsets + cached verdict mask).
+pub fn DecodedDict.calc_mem(d: DecodedDict) -> u64 {
+    d.i64s.len() * 8 + d.i32s.len() * 4 + d.high.len() * 8 + d.str_data.len() + d.str_off.len() * 8 + d.verdict.passes.len()
+}
+
+/// Pads a medium `passes` mask (`65..=65536`) to the next power of two with `PASS_INVALID` so
+/// direct bit-packed lookup needs no per-code range check.
+@overflow(wrap)
+pub fn pad_passes_mask(move passes: Vec<u8>, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = move passes
+    if n > 64 && out.len() == n && n <= 65536 {
+        let cap: u64 = 128
+        while cap < n { cap = cap << 1 }
+        if cap > out.len() { out.resize_u8(cap, PASS_INVALID) }
+    }
+    out
+}
+
+/// Decodes a single dictionary page into a standalone [[DecodedDict]] ready to share across pieces.
+pub fn decode_shared_dictionary(
+    bytes: [u8], spec: ChunkSpec, at: u64, len: u64, head_only: bool, file: Source,
+) -> DecodedDict fails { Error } {
+    let cur: ColumnCursor = cursor_open_dictionary(bytes, spec, at, len, head_only)?
+    cursor_load_dict(mut cur, file)?
+    if cur.dict_in_buf { materialize_dict_str(mut cur, file) }
+    let out = DecodedDict {
+        home: cur.dict_home,
+        len: cur.dict_len,
+        unpacked: cur.dict_unpacked,
+        bytes_read: cur.stats.bytes_read,
+        bytes_kept: cur.stats.bytes_kept,
+        bytes_used: cur.stats.bytes_used,
+        i64s: std.mem.take(mut cur.sc.dict_i64),
+        i32s: std.mem.take(mut cur.sc.dict_i32),
+        high: std.mem.take(mut cur.dict_high),
+        str_data: std.mem.take(mut cur.sc.dict_str_data),
+        str_off: std.mem.take(mut cur.sc.dict_str_off),
+    }
+    out.mem_bytes = out.calc_mem()
+    out
+}
+
+/// Attaches the shared dictionary at `slot` of `Source.dicts` to `c`, avoiding any local decode.
+pub fn cursor_attach_shared_dict(mut c: ColumnCursor, slot: u64, d: DictView) {
+    c.dict_shared = slot
+    c.dict_home = d.home
+    c.dict_len = d.len
+    c.dict_unpacked = d.unpacked
+    c.dict_wide = d.high.len() > 0
+    c.dict_loaded = true
+    c.dict_hdr = .None
+    c.dict_in_buf = false
+    c.pre_dict = .None
+}
+
+/// Installs a cached shared filter verdict on `c`.
+pub fn cursor_apply_shared_verdict(mut c: ColumnCursor, kind: VerdictKind, only_code: u32, passes_len: u64) {
+    c.passes.clear()
+    c.passes_none = false
+    c.only_code = NO_CODE
+    c.only_id = NO_ID
+    c.shared_passes_len = 0
+    match kind {
+        .NoneMatch => { c.passes_none = true }
+        .Only => { c.only_code = only_code }
+        .Mask => { c.shared_passes_len = passes_len }
+        _ => {}
+    }
+}
+
+/// Marks `code` as the sole passing dictionary entry on `c` without allocating a `passes` table.
+pub fn cursor_set_only_code(mut c: ColumnCursor, code: u32) {
+    c.passes.clear()
+    c.passes_none = false
+    c.shared_passes_len = 0
+    c.only_code = code
+    c.only_id = NO_ID
+}
+
+/// Marks zero dictionary entries as passing on `c` without allocating a `passes` table.
+pub fn cursor_set_passes_none(mut c: ColumnCursor) {
+    c.passes.clear()
+    c.only_code = NO_CODE
+    c.only_id = NO_ID
+    c.shared_passes_len = 0
+    c.passes_none = true
+}
+
+/// Returns the sole matching dictionary code if single-code equality filtering is active on `c`.
+@inline
+pub fn cursor_only_code(c: ColumnCursor) -> u32 { c.only_code }
+
+/// Whether `c` borrows a shared decoded dictionary.
+@inline
+pub fn cursor_uses_shared_dict(c: ColumnCursor) -> bool { c.dict_shared != NO_SHARED_DICT }
+
+@inline(always)
+priv fn dict_i64_slice(c: ColumnCursor, file: Source) -> [i64] from { c, file } {
+    if c.dict_shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[c.dict_shared].i64s } }
+    c.sc.dict_i64
+}
+
+@inline(always)
+priv fn dict_i32_slice(c: ColumnCursor, file: Source) -> [i32] from { c, file } {
+    if c.dict_shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[c.dict_shared].i32s } }
+    c.sc.dict_i32
+}
+
+@inline(always)
+priv fn dict_high_slice(c: ColumnCursor, file: Source) -> [i64] from { c, file } {
+    if c.dict_shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[c.dict_shared].high } }
+    c.dict_high
+}
+
+@inline(always)
+priv fn dict_str_data_slice(c: ColumnCursor, file: Source) -> [u8] from { c, file } {
+    if c.dict_shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[c.dict_shared].str_data } }
+    c.sc.dict_str_data
+}
+
+@inline(always)
+priv fn dict_str_off_slice(c: ColumnCursor, file: Source) -> [u64] from { c, file } {
+    if c.dict_shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[c.dict_shared].str_off } }
+    c.sc.dict_str_off
+}
+
+@inline(always)
+priv fn dict_passes_slice(c: ColumnCursor, file: Source) -> [u8] from { c, file } {
+    if c.shared_passes_len > 0 && c.dict_shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[c.dict_shared].passes } }
+    c.passes
+}
+
+@inline(always)
+priv fn pick_dict_i64(shared: u64, local: [i64], file: Source) -> [i64] from { local, file } {
+    if shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[shared].i64s } }
+    local
+}
+
+@inline(always)
+priv fn pick_dict_i32(shared: u64, local: [i32], file: Source) -> [i32] from { local, file } {
+    if shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[shared].i32s } }
+    local
+}
+
+@inline(always)
+priv fn pick_dict_high(shared: u64, local: [i64], file: Source) -> [i64] from { local, file } {
+    if shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[shared].high } }
+    local
+}
+
+@inline(always)
+priv fn pick_dict_str_data(shared: u64, local: [u8], file: Source) -> [u8] from { local, file } {
+    if shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[shared].str_data } }
+    local
+}
+
+@inline(always)
+priv fn pick_dict_str_off(shared: u64, local: [u64], file: Source) -> [u64] from { local, file } {
+    if shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[shared].str_off } }
+    local
+}
+
+@inline(always)
+priv fn pick_dict_passes(shared: u64, shared_len: u64, local: [u8], file: Source) -> [u8] from { local, file } {
+    if shared_len > 0 && shared != NO_SHARED_DICT { if file.dicts is .Some(ds) { return ds[shared].passes } }
+    local
+}

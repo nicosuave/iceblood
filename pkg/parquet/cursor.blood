@@ -50,6 +50,8 @@ pub struct Source {
     pub odd: Option<[OddIds]> = .None,
     /// Whether `bytes` were read from a file for this unit. Then a page that is kept saves that read, however little it was compressed.
     pub read_now: bool = false,
+    /// Shared decoded dictionaries lent for the duration of a split row group's piece, indexed by `ColumnCursor.dict_shared`.
+    pub dicts: Option<[DictView]> = .None,
 }
 
 /// Memory with decompressed pages.
@@ -277,6 +279,18 @@ pub struct ColumnCursor {
     priv places: Vec<u32> = [],
     // By code, whether a filter keeps the value.
     priv passes: Vec<u8> = [],
+    /// When != [[NO_CODE]], only this single dictionary code passes (avoids allocating/probing `passes`).
+    priv only_code: u32 = NO_CODE,
+    /// Interned `StrTable` id for `only_code` when filtering a string column with `only_code != NO_CODE`.
+    priv only_id: u32 = NO_ID,
+    /// True when zero dictionary entries pass (avoids allocating an all-zero `passes`).
+    priv passes_none: bool = false,
+    /// Index into [[Source.dicts]] when borrowing a shared decoded dictionary, or [[NO_SHARED_DICT]].
+    priv dict_shared: u64 = NO_SHARED_DICT,
+    /// Nonzero when the passing mask lives in `Source.dicts[dict_shared].passes`.
+    priv shared_passes_len: u64 = 0,
+    /// True when the active dictionary (local or shared) carries high 64-bit words for >64-bit decimals.
+    priv dict_wide: bool = false,
     priv dense: Vec<i64>,
     // Second words of values past 64 bits, which decimals of over 8 bytes can be. `high` belongs to
     // the values `cursor_ints` gave last, and to a whole batch after `cursor_read_i64`; `over` says
@@ -760,6 +774,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
                 c.sc.dict_i64 = move taken.dict_i64
                 c.sc.dict_i32 = move taken.dict_i32
                 c.dict_high = move taken.dict_high
+                c.dict_wide = c.dict_high.len() > 0
                 c.sc.dict_str_data = move taken.dict_str_data
                 c.sc.dict_str_off = move taken.dict_str_off
                 c.passes = move taken.passes
@@ -881,10 +896,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
         c.dict_len = if pin == NO_PIN { load_dictionary_page(dh, body, c.codec, c.pt, mut c.sc)? } else { load_dictionary_page(dh, page_bytes(false, [], file, pin), .Uncompressed, c.pt, mut c.sc)? }
         if c.text && file.verify != .Never { check_texts(c.name, c.sc.dict_str_data[0..c.sc.dict_str_off[c.dict_len]], c.sc.dict_str_off[0..c.dict_len + 1])? }
         if c.digits > 0 && c.pt == .Int64 { check_digits(c.name, c.sc.dict_i64[0..c.dict_len], c.digits)? }
-        if c.digits > 0 && c.pt == .Int32 {
-            let xs: Vec<i64> = [c.sc.dict_i32[i].to_i64() for i in 0..c.dict_len]
-            check_digits(c.name, xs, c.digits)?
-        }
+        if c.digits > 0 && c.pt == .Int32 { check_digits_i32(c.name, c.sc.dict_i32[0..c.dict_len], c.digits)? }
         if c.change != .None {
             if c.pt == .Int32 { c.sc.dict_i64 = Vec<i64> { items: [c.sc.dict_i32[i].to_i64() for i in 0..c.dict_len].items } }
             if c.change is .Scale(k) { scale_words(k, mut c.sc.dict_i64.slice_mut(0, c.dict_len), mut c.dict_high)? } else { convert_units(c.change, mut c.sc.dict_i64.slice_mut(0, c.dict_len))? }
@@ -892,6 +904,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
         }
     }
     c.stats.bytes_read += blen
+    c.dict_wide = c.dict_high.len() > 0
     c.dict_loaded = true
     if wanted { file.kept[0].keep(c.file, c.dict_home, c.sc.dict_buf, head_slice(file, c.crypto, c.dict_head_at, c.dict_body)) }
     if timed { note_dict_open(mut c, std.u64.saturating_sub(std.perf.now_ns(), t0), from_cache, wanted) }
@@ -1364,7 +1377,10 @@ priv fn plain_be_words(src: [u8], w: u64, n: u64, mut out: [i64], mut high: [i64
 pub fn cursor_high(c: ColumnCursor) -> [i64] from { c } { if c.over { c.high } else { c.high[0..0] } }
 
 /// Whether a value of the dictionary takes more than 64 bits.
-pub fn cursor_dictionary_wide(c: ColumnCursor) -> bool { c.dict_high.len() > 0 }
+pub fn cursor_dictionary_wide(c: ColumnCursor) -> bool { c.dict_wide || c.dict_high.len() > 0 }
+
+/// [[cursor_dictionary_wide]] reading from a shared dictionary when attached.
+pub fn cursor_dictionary_wide_in(c: ColumnCursor, file: Source) -> bool { dict_high_slice(c, file).len() > 0 }
 
 /// Whether a value past 64 bits with `high` as its second word is in `lo..=hi`, where the ends of
 /// 64 bits stand for no limit.
@@ -1425,14 +1441,15 @@ priv fn cursor_ints(mut c: ColumnCursor, file: Source, nn: u64, mut out: [i64], 
         .Dict => {
             cursor_codes(mut c, file, nn)?
             if dict_in_words(c) {
-                gather_i64(c.codes[0..nn], c.sc.dict_i64, mut out)
-                if c.dict_high.len() > 0 {
+                gather_i64(c.codes[0..nn], pick_dict_i64(c.dict_shared, c.sc.dict_i64, file), mut out)
+                let dh: [i64] = pick_dict_high(c.dict_shared, c.dict_high, file)
+                if dh.len() > 0 {
                     c.over = true
                     if c.high.len() == 0 { c.high = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) } }
-                    gather_i64(c.codes[0..nn], c.dict_high, mut c.high.slice_mut(0, nn))
+                    gather_i64(c.codes[0..nn], dh, mut c.high.slice_mut(0, nn))
                 }
             } else {
-                gather_i32_i64(c.codes[0..nn], c.sc.dict_i32, mut out)
+                gather_i32_i64(c.codes[0..nn], dict_i32_slice(c, file), mut out)
             }
         }
         .Delta => {
@@ -1530,7 +1547,7 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out: 
             c.over = false
             // Null rows read as 0, and those not asked for as anything.
             if !c.all_valid { fill_zero(mut out[at..at + rows]) }
-            scatter_ints(c, m, mut out)
+            scatter_ints(c, file, m, mut out)
         } else if pick_plain(mut c, file, rows, sel, at, mut out)? {
             c.over = false
         } else if pick_delta(mut c, file, rows, sel, at, mut out)? {
@@ -1682,10 +1699,13 @@ pub fn cursor_and_range(mut c: ColumnCursor, file: Source, n: u64, lo: i64, hi: 
             if !c.lut_ready || c.lut_lo != lo || c.lut_hi != hi {
                 c.lut.clear()
                 let words: bool = dict_in_words(c)
+                let di64: [i64] = pick_dict_i64(c.dict_shared, c.sc.dict_i64, file)
+                let di32: [i32] = pick_dict_i32(c.dict_shared, c.sc.dict_i32, file)
+                let dhi: [i64] = pick_dict_high(c.dict_shared, c.dict_high, file)
                 for i in 0..c.dict_len {
-                    let v: i64 = if words { c.sc.dict_i64[i] } else { c.sc.dict_i32[i].to_i64() }
-                    let far: bool = c.dict_high.len() > 0 && c.dict_high[i] != v >> 63
-                    c.lut.push(if (if far { in_wide_range(c.dict_high[i], lo, hi) } else { v >= lo && v <= hi }) { 1 } else { 0 })
+                    let v: i64 = if words { di64[i] } else { di32[i].to_i64() }
+                    let far: bool = dhi.len() > 0 && dhi[i] != v >> 63
+                    c.lut.push(if (if far { in_wide_range(dhi[i], lo, hi) } else { v >= lo && v <= hi }) { 1 } else { 0 })
                 }
                 c.lut_lo = lo
                 c.lut_hi = hi
@@ -1811,13 +1831,15 @@ priv fn number_dictionary(mut c: ColumnCursor, file: Source, given: Option<view 
     }
     if c.dict_in_buf { materialize_dict_str(mut c, file) }
     if what is .Some(_) || edge is .Some(_) || (c.wants is .Some(_) && !non_empty_wants) || names.measured || names.dull_without is .Some(_) {
-        number_wanted(mut c, given, mut names, among, what, filled, edge)
+        number_wanted(mut c, file, given, mut names, among, what, filled, edge)
         return
     }
-    let ends: [u64] = c.sc.dict_str_off[0..c.dict_len + 1]
+    let data: [u8] = pick_dict_str_data(c.dict_shared, c.sc.dict_str_data, file)
+    let offs: [u64] = pick_dict_str_off(c.dict_shared, c.sc.dict_str_off, file)
+    let ends: [u64] = offs[0..c.dict_len + 1]
     // A dictionary with nearly as many strings as rows holds few that others do. Nor is it worth finding those that will be
     // looked up again anyway, in a table that is often smaller.
-    if given is .Some(t) { t.find_run(c.sc.dict_str_data, ends, among, mut c.remap) } else if names.loose && c.dict_len > LONG_DICT && (names.copied || c.dict_len * 8 > c.rows_left) { names.add_run(c.sc.dict_str_data, ends, among, mut c.remap) } else if names.loose { names.load_run(c.sc.dict_str_data, ends, among, mut c.remap) } else { names.intern_run(c.sc.dict_str_data, ends, among, mut c.remap) }
+    if given is .Some(t) { t.find_run(data, ends, among, mut c.remap) } else if names.loose && c.dict_len > LONG_DICT && (names.copied || c.dict_len * 8 > c.rows_left) { names.add_run(data, ends, among, mut c.remap) } else if names.loose { names.load_run(data, ends, among, mut c.remap) } else { names.intern_run(data, ends, among, mut c.remap) }
     if filled || non_empty_wants { for i in 0..c.dict_len { if ends[i] == ends[i + 1] { c.remap[i] = NO_ID } } }
 }
 
@@ -1838,10 +1860,12 @@ priv fn number_picked(mut c: ColumnCursor, file: Source, m: u64, given: Option<v
         }
         return
     }
+    let data: [u8] = pick_dict_str_data(c.dict_shared, c.sc.dict_str_data, file)
+    let offs: [u64] = pick_dict_str_off(c.dict_shared, c.sc.dict_str_off, file)
     for k in 0..m {
         let code: u64 = c.codes[k].to_u64()
         if c.remap[code] != UNASKED { continue }
-        let x: [u8] = c.sc.dict_str_data[c.sc.dict_str_off[code]..c.sc.dict_str_off[code + 1]]
+        let x: [u8] = data[offs[code]..offs[code + 1]]
         c.remap[code] = if (filled && x.len() == 0) || (if c.wants is .Some(t) { !t.wants(x) } else { false }) || !bloom_has_text(among, x) || (if what is .Some(w) { !w.is_in(x) } else { false }) || (if edge is .Some(e) { e.is_passed_by(x) } else { false }) { NO_ID } else if given is .Some(t) { t.find(x) ?? NO_ID } else { names.number(x) }
     }
 }
