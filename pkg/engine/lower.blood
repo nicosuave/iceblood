@@ -116,6 +116,9 @@ pub struct Runner {
     priv sets: Vec<Vec<u64>> = [],
     /// How many of `sets` those in `united` need.
     priv lasting: u64 = 0,
+    /// `columns.len()` and `sets.len()` when the active recursion entered its turn loop, so turn-local entries can be reclaimed.
+    priv turn_cols: u64 = 0,
+    priv turn_sets: u64 = 0,
     /// Join keys that were computed to filter a scan, see [[learn_computed]].
     priv computed: Vec<Computed> = [],
     /// What each part did, when that is asked for.
@@ -153,6 +156,16 @@ priv fn finish(mut r: Runner, p: Pipe, end: exec.Finish, pool: objstore.Pool, ou
 {
     let own: Pipe = p.clone()
     finish_own(mut r, mut own, end, pool, outlet)?
+}
+
+/// Whether the columns that `all` compute have the types that the query says, so that rows of each can go into one file as they are.
+priv fn keeps_types(r: Runner, all: Vec<Pipe>) -> bool {
+    all.all(|p: Pipe| -> bool {
+        p.steps.all(|s: exec.Step| -> bool {
+            let .Compute { items } = s else { return true }
+            items.all(|x: (u64, exec.Ex)| -> bool { x.0 >= r.columns.len() || r.columns[x.0].typ == x.1.typ })
+        })
+    })
 }
 
 /// The same without a copy of `p`, whose sets of join keys can take 16 MiB each. The scan borrows those while it runs.
@@ -210,10 +223,14 @@ priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.
         }
         let some: Vec<Pipe> = if far is .Some(_) { branches_of(p) } else { parts.clone() }
         let paused: u64 = if last is .Some(_) { r.ctx.pause_result_limit() } else { 0 }
+        // Each sends its rows as they are made where they would go to disk otherwise, and leaves those that fill no row group.
+        let direct: bool = outlet is .Some(o) && last is .None && group_out is .None && keeps_types(r, whole) && r.ctx.pours_branches(all, o)
+        let to: Option<view exec.Outlet> = if direct { outlet } else { .None }
+        if to is .Some(o) { o.scatter() }
         let made_t: Result<u64, exec.Error> = try {
-            let t: u64 = finish(mut r, by_itself(some[0]), each, pool)?
+            let t: u64 = finish(mut r, by_itself(some[0]), if direct { end } else { each }, pool, to)?
             for i in 1..some.len() {
-                let u: u64 = finish(mut r, by_itself(some[i]), each, pool)?
+                let u: u64 = finish(mut r, by_itself(some[i]), if direct { end } else { each }, pool, to)?
                 let from: Since = begun(r, "put tables one after the other", pool)
                 t = exec.set_op(mut r.ctx, .UnionAll, t, u)?
                 noted(mut r, "put tables one after the other, as $why", from, r.ctx.rows(t), [], pool)
@@ -1904,11 +1921,13 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
     let mine: Vec<exec.Ex> = []
     let theirs: Vec<u64> = []
     let residual: Vec<exec.Ex> = []
+    let late_residual: Vec<exec.Ex> = []
     let new: Vec<(u64, exec.Ex)> = []
     let early: Vec<(u64, exec.Ex)> = []
     let on: Vec<exec.Ex> = []
     let near: Option<(exec.Ex, exec.Ex, bool, bool)> = .None
     let ranges: Vec<(exec.Ex, exec.Ex, bool, bool, Option<u64>)> = []
+    let build_table: Option<u64> = if build.steps.len() == 0 { if build.source is .Table(bt) { .Some(bt) } else { .None } } else { .None }
     for e in info.on { on.append_move(key_parts(e)) }
     for e in on {
         if info.nearest && near is .None {
@@ -1936,6 +1955,24 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
             if e.args[0].within(ids) && !e.args[1].touches(ids) { sides = .Some((e.args[1].clone(), e.args[0].clone())) }
             if e.args[1].within(ids) && !e.args[0].touches(ids) { sides = .Some((e.args[0].clone(), e.args[1].clone())) }
         }
+        // Move additive terms across `=` for inner joins using 64-bit wrapping keys, keeping the original condition in the residual.
+        // Also wrap already-separated 3+-term failing sums so non-matching probe/build rows never raise a spurious overflow.
+        let use_sum_key: bool = kind == .Inner && !info.null_aware && !info.nearest && e.op == .Eq && (match sides {
+            .None => true,
+            .Some((sp, sb)) => (can_fail(sp) || can_fail(sb)) && (if parse_sum_eq(e) is .Some(se) { se.terms.len() >= 3 } else { false }),
+        })
+        if use_sum_key {
+            if split_sum_eq(r, e, ids, build_table) is .Some((pk, bk)) {
+                mine.push(move pk)
+                let old: Option<u64> = .None
+                for (x, ex) in new { if ex == bk { old = .Some(x) } }
+                let id: u64 = old ?? new_id(mut r, bk.typ)
+                if old is .None { new.push((id, move bk)) }
+                theirs.push(id)
+                late_residual.push(e.clone())
+                continue
+            }
+        }
         let .Some((p, b)) = sides else {
             if !info.nearest && r.opt.takes(.RangeJoins) {
                 let (range, cond): (exec.Ex, Option<u64>) = if by_sides(e, ids) { (e.clone(), .Some(residual.len())) } else if separated(e, ids, on) is .Some((x, _)) && !on.contains(x) { (x.clone(), .None) } else { (e.clone(), .None) }
@@ -1955,6 +1992,7 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
         new.push((id, move b))
         theirs.push(id)
     }
+    if late_residual.len() > 0 { residual.append_move(move late_residual) }
     let order: Option<exec.Nearest> = .None
     if near is .Some((p, b, below, strict)) {
         let id: u64 = b.v.to_u64()
@@ -1991,7 +2029,7 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
     if theirs.len() == 0 && !info.nearest && r.opt.takes(.Either) { forks = forks_of(mut r, residual, ids, mut new) }
     let b: Pipe = move build
     let all: Vec<u64> = ids.clone()
-    let only_keys: bool = new.len() > 0 && order is .None && bounds.len() == 0 && forks is .None
+    let only_keys: bool = new.len() > 0 && order is .None && forks is .None && bounds.all(|x: exec.Bound| -> bool { ids.contains(x.built) })
     if only_keys && already_computed(r, b, ids, new) is .Some((made, same)) {
         b = table_pipe(made)
         for (id, there) in same { for x in mut theirs { if x == id { x = there } } }
