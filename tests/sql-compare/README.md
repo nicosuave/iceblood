@@ -96,6 +96,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `recursion.py BIN SEED N`: recursive queries of up to 150 small steps, over numbers, texts, nulls, joins and aggregates.
 - `recursive_steps.py BIN SEED N`: recursive queries whose steps are whole queries: `WITH` queries read several times, laterals, the same subquery in several places, and lists, structs and maps in another type than the base's.
 - `recursive_readers.py BIN SEED N`: recursive queries (`UNION ALL` and `UNION`) whose outer readers filter on CTE columns, read few or zero columns, use `LIMIT`, or add a second outer reader, against DuckDB.
+- `outer_ctes.py BIN SEED N`: non-recursive laterals and correlated subqueries with chains of `WITH` queries that read the outer row and each other, over tables with duplicate and NULL outer values, against DuckDB.
 - `joined_totals.py BIN SEED N`: rows with totals over their whole partitions, below filters, joins, unions and more windows, against DuckDB. Says for how many the totals were joined to a second scan.
 - `late_texts.py BIN SEED N`: joins on a nearly unique number and a text, and joins that compare texts of both sides in other ways, against DuckDB. Says how many compared the text only once the number had found the row.
 
@@ -160,6 +161,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
 - `shared_starts.py BIN SEED N`: the same over 400,000 texts that start alike, under a `--memory` that makes them spill, against DuckDB. A query that runs out of memory counts as bad; on a build of tiny.sh a few do, as its small stretches take more room.
 - `spilled_keys.py BIN SEED N`: joins of a column with a value made of the other side's columns, of several types, under a `--memory` that makes the build side spill, against DuckDB.
+- `poured_joins.py BIN SEED N [WORKERS]`: `COPY` to Parquet, CSV and partitioned folders of joins, unions of joins and groupings over joins, under a `--memory` that makes most build sides spill, against DuckDB. The first four queries are fixed: joins of one column with two others, and a grouping joined twice by the same keys in another order.
 - `text_groups.py BIN SEED N`: GROUP BY, DISTINCT and grouping sets on string keys that nearly all differ, repeat far apart or start to repeat, ordered, joined or grouped again.
 - `rare_firsts.py BIN SEED N`: `ORDER BY` one or two keys with small limits over filters that few rows pass, with ties, nulls, unions, joins and groupings, against DuckDB.
 - `large_limits.py BIN SEED N`: `ORDER BY` one to three keys with limits of 65,000 to 700,000 rows, ties and nulls, over joins and unions.
@@ -312,6 +314,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `counted_values.py BIN SEED N`: `mode`, `entropy` and `histogram` of one to four columns in one query, by group and over all rows, beside counts, sums, averages and extremes, against DuckDB. 150 queries take 15 seconds.
 - `kinds_apart.py BIN SEED N`: statistics from counts, quantiles, distinct lists and distinct aggregates in one query, by group and over all rows, with nulls, `FILTER`, `HAVING`, grouping sets, windows and joins over them, against DuckDB. 200 queries take 40 seconds.
 - `differences.py BIN SEED N`: joins of every kind on comparisons of differences between the sides: `abs(a.x - b.x) < c`, `date_diff`, intervals, floating point numbers with NaN and infinity, numbers at the ends of their types, against DuckDB. 300 queries take 30 seconds.
+- `sum_joins.py BIN SEED N`: random join regions of 3 to 6 small tables with additive equalities (`+`, `-`, unary `-`, constants) over 2 to 4 tables and inequalities, over integers near `BIGINT` limits, `HUGEINT`, finite and infinite `DATE`s, `DECIMAL`s of one scale and `DOUBLE`, with 1 and 4 workers against DuckDB. One-sided overflow failures are listed explicitly.
 - `type_ends.py BIN SEED N`: joins on differences, `CASE` with ranges and pivoted conditional aggregates over columns of every numeric, date and time type that hold the ends of their types, NaN and infinity, against DuckDB. Queries that DuckDB refuses, mostly for overflow, are counted apart. `-v` prints them, `-k` asks again without the rewrites. 500 queries take 20 seconds.
 - `outer_chains.py BIN SEED N`: chains of 3 to 6 `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI` joins whose columns `WHERE` asks to be null or not, so that several of one query become anti or inner joins, beside `NOT EXISTS`, `NOT IN`, `ANY` and `ALL`, against DuckDB. 500 queries take 15 seconds.
 - `kept_hashes.py BIN SEED N`: joins, `EXISTS`, `IN` and filters on `md5`, `sha1` and `sha256` of numbers, dates and timestamps that repeat in runs, at random or not at all, with nulls

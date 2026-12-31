@@ -533,6 +533,18 @@ priv fn is_sieve_worth(r: Runner, w: Work, id: u64, same: Vec<u64>, count: f64, 
     r.columns[id].typ.is_bytes() && w.inputs.any(|i: Input| -> bool { i.table is .None && i.rows > count * 2.0 && same.any(|c: u64| -> bool { c != id && (i.ids.contains(c) || i.join is .Some(_)) }) })
 }
 
+/// Records the distinct count and range of column `id` in `r.known` for join ordering among 3+ inputs,
+/// without building key sets, sieves, or pushing entries to `w.keys`.
+priv fn learn_distinct(mut r: Runner, t: u64, id: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error } {
+    if r.columns[id].typ.is_bytes() {
+        if r.ctx.text_count(t, id) is .Some(n) { r.known.insert(id, tabular.ColumnStats { distinct: std.num.max(n.to_f64(), 1.0), bounded: false, lo: 0, hi: 0, counted: true }) }
+        return
+    }
+    let .Some(f) = r.ctx.key_filter(t, id, SPARSE_WORDS)? else { return }
+    let count: f64 = (f.count() ?? r.ctx.rows(t)).to_f64()
+    r.known.insert(id, tabular.ColumnStats { distinct: count, bounded: true, lo: f.lo, hi: f.hi })
+}
+
 /// Notes the keys that table `t` has in column `id`, for every column that must equal it.
 priv fn learn(mut r: Runner, mut w: Work, t: u64, id: u64, same: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error } {
     let .Some(f) = r.ctx.key_filter(t, id, SPARSE_WORDS)? else {
@@ -578,12 +590,12 @@ priv fn learn(mut r: Runner, mut w: Work, t: u64, id: u64, same: Vec<u64>) needs
 
 /// Notes what conditions other than equalities of plain columns leave the inputs still to come, from the
 /// least and greatest values that table `t`, with the columns `ids`, gives one side: `a.x < b.y - 1` and `year(a.d) = b.n`.
-priv fn learn_ranges(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, all: Vec<exec.Ex>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+priv fn learn_ranges(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, all: Vec<exec.Ex>, skip: u64, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let one: bool = r.ctx.rows(t) == 1
     // What the keys and ranges below don't say to the scans. Against several rows hardly any row fails all of `<>` or `NOT LIKE`.
     let rest: Vec<exec.Ex> = []
     for e in all {
-        let found: Vec<Span> = ranges_from(mut r, t, ids, e, pool)
+        let found: Vec<Span> = ranges_from_in(mut r, w, t, ids, e, skip, pool)
         if found.len() == 0 && (one || !(e.op is .Eq | .Less | .LessEq | .NotEq | .Not)) { rest.push(e.clone()) }
         for s in found {
             let same: Vec<u64> = [s.id]
@@ -592,7 +604,7 @@ priv fn learn_ranges(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, all: Vec
         }
     }
     if rest.len() > 0 { give_rows(mut r, mut w, t, ids, rest)? }
-    for k in runs_from(mut r, t, ids, all, pool)? {
+    for k in runs_from(mut r, w, t, ids, all, skip, pool)? {
         let same: Vec<u64> = if class_of(w, k.id) is .Some(c) { w.classes[c].clone() } else { [k.id] }
         for id in same { w.keys.push(Keys { id: id, ..k.clone() }) }
     }
@@ -603,6 +615,15 @@ priv const MOST_BOUND_ROWS: u64 = 1_000_000
 
 /// What comparison `e` leaves a column of another input, if one side of it reads only the columns `ids` of table `t`.
 priv fn ranges_from(mut r: Runner, t: u64, ids: Vec<u64>, e: exec.Ex, pool: objstore.Pool) -> Vec<Span> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let empty = Work { inputs: [], classes: [], others: [], keys: [], ids: [], renamed: [], sizes: [] }
+    ranges_from_checked(mut r, empty, false, 0, t, ids, e, pool)
+}
+
+priv fn ranges_from_in(mut r: Runner, w: Work, t: u64, ids: Vec<u64>, e: exec.Ex, skip: u64, pool: objstore.Pool) -> Vec<Span> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    ranges_from_checked(mut r, w, true, skip, t, ids, e, pool)
+}
+
+priv fn ranges_from_checked(mut r: Runner, w: Work, check: bool, skip: u64, t: u64, ids: Vec<u64>, e: exec.Ex, pool: objstore.Pool) -> Vec<Span> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     let out: Vec<Span> = []
     if !(e.op is .Eq | .Less | .LessEq) { return out }
     for side in 0..2u64 {
@@ -613,6 +634,7 @@ priv fn ranges_from(mut r: Runner, t: u64, ids: Vec<u64>, e: exec.Ex, pool: objs
         if !is_whole(near.typ) || near.column_list().len() == 0 || !near.within(ids) || far.touches(ids) { continue }
         // Neither goes one way, so nothing would come of it: see [[key_parts]].
         if far.op is .Coalesce | .IsNull { continue }
+        if check && !targets_use_keys(r, w, skip, cols_with_classes(w, far.column_list())) { continue }
         let (at, id): (u64, u64) = if near.op == .Col { (t, near.v.to_u64()) } else {
             if r.ctx.rows(t) > MOST_BOUND_ROWS || !near.column_list().all(|c: u64| -> bool { r.ctx.place(t, c) is .Some(_) }) { continue }
             let new: u64 = new_id(mut r, near.typ)
@@ -633,14 +655,15 @@ priv fn ranges_from(mut r: Runner, t: u64, ids: Vec<u64>, e: exec.Ex, pool: objs
 priv fn learn_hung_ranges(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     for i in 0..w.inputs.len() {
         let .Some(j) = w.inputs[i].join.clone() else { continue }
-        if w.inputs[i].table is .Some(_) || w.inputs[i].gone || j.null_aware || j.keeps_right() { continue }
+        if w.inputs[i].table is .Some(_) || w.inputs[i].gone || j.null_aware || j.keeps_right() || !can_use_keys(r, w.inputs[i].plan) { continue }
+        let only_i: u64 = (1u64 << i) ^ std.u64.MAX
         for e in j.on {
-            for s in ranges_from(mut r, t, ids, e, pool) {
+            for s in ranges_from_in(mut r, w, t, ids, e, only_i, pool) {
                 // It may compare two columns of the left side, whose rows stay whatever it says.
                 if w.inputs[i].ids.contains(s.id) { w.keys.push(Keys { id: s.id, lo: s.lo, hi: s.hi, bits: .None, count: 0.0 }) }
             }
         }
-        for k in runs_from(mut r, t, ids, j.on, pool)? { if w.inputs[i].ids.contains(k.id) { w.keys.push(k.clone()) } }
+        for k in runs_from(mut r, w, t, ids, j.on, only_i, pool)? { if w.inputs[i].ids.contains(k.id) { w.keys.push(k.clone()) } }
     }
 }
 
@@ -756,6 +779,12 @@ priv fn took_input(mut r: Runner, mut w: Work, i: u64, made: u64, ks: Vec<Keys>,
             if w.inputs[k].join is .Some(j) && left_first(w, k, j, 1u64 << i) { w.inputs[k].filtered = true }
         }
     }
+    if r.opt.takes(.Keys) && semi is .None { skip_rest(mut r, mut w, t) }
+    if early_keys { w.inputs[i].told = true }
+    let skip: u64 = 1u64 << i
+    let use_keys: bool = any_uses_keys(r, w, skip)
+    let many: bool = w.inputs.count(|x: Input| -> bool { !x.gone }) > 2
+    if !use_keys && !many { return }
     for id in ids {
         let same: Vec<u64> = []
         let full: bool = r.ctx.is_full(t, id)
@@ -775,17 +804,22 @@ priv fn took_input(mut r: Runner, mut w: Work, i: u64, made: u64, ks: Vec<Keys>,
                 }
             }
         }
-        if same.len() > 0 { learn(mut r, mut w, t, id, same)? }
+        let target: Vec<u64> = [c for c in same if c != id]
+        if target.len() == 0 { continue }
+        if use_keys && (targets_use_keys(r, w, skip, target) || r.columns[id].typ.is_bytes()) {
+            learn(mut r, mut w, t, id, same)?
+        } else if many {
+            learn_distinct(mut r, t, id)?
+        }
     }
-    let all: Vec<exec.Ex> = semi ?? [e.clone() for (e, _) in w.others]
+    if !use_keys { return }
+    let all: Vec<exec.Ex> = match semi { .Some(v) => v.clone(), .None => [e.clone() for (e, _) in w.others] }
     if r.opt.takes(.Keys) {
-        learn_computed(mut r, mut w, t, ids, all, pool)?
-        if semi is .None { learn_computed(mut r, mut w, t, ids, hung_equalities(w), pool)? }
-        learn_ranges(mut r, mut w, t, ids, all, pool)?
+        learn_computed(mut r, mut w, t, ids, all, skip, pool)?
+        if semi is .None { learn_computed(mut r, mut w, t, ids, hung_equalities(w), skip, pool)? }
+        learn_ranges(mut r, mut w, t, ids, all, skip, pool)?
         learn_hung_ranges(mut r, mut w, t, ids, pool)?
-        if semi is .None { skip_rest(mut r, mut w, t) }
     }
-    if early_keys { w.inputs[i].told = true }
     drop_if_done(mut r, mut w, i, t)?
 }
 
@@ -1294,6 +1328,10 @@ priv fn input_pipe(mut r: Runner, w: Work, i: u64, pool: objstore.Pool) -> Pipe
 
 /// Lets later scans filter by the keys in table `t`, the result of joining the inputs in `s`.
 priv fn learn_all(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, s: u64, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if r.opt.takes(.Keys) { skip_rest(mut r, mut w, t) }
+    let use_keys: bool = any_uses_keys(r, w, s)
+    let many: bool = w.inputs.count(|x: Input| -> bool { !x.gone }) > 2
+    if !use_keys && !many { return }
     for id in ids {
         let full: bool = r.ctx.is_full(t, id)
         let same: Vec<u64> = equals_of(w, id, full)
@@ -1301,15 +1339,21 @@ priv fn learn_all(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, s: u64, poo
             if (s >> k) & 1 == 1 { continue }
             if w.inputs[k].join is .Some(j) { if !j.null_aware { same.append_copy([x for x in tied(j.on, id, full) if w.inputs[k].ids.contains(x)]) } }
         }
-        if same.len() > 0 { learn(mut r, mut w, t, id, same)? }
+        let target: Vec<u64> = [c for c in same if c != id]
+        if target.len() == 0 { continue }
+        if use_keys && (targets_use_keys(r, w, s, target) || r.columns[id].typ.is_bytes()) {
+            learn(mut r, mut w, t, id, same)?
+        } else if many {
+            learn_distinct(mut r, t, id)?
+        }
     }
+    if !use_keys { return }
     if r.opt.takes(.Keys) {
         let all: Vec<exec.Ex> = [e.clone() for (e, _) in w.others]
-        learn_computed(mut r, mut w, t, ids, all, pool)?
-        learn_computed(mut r, mut w, t, ids, hung_equalities(w), pool)?
-        learn_ranges(mut r, mut w, t, ids, all, pool)?
+        learn_computed(mut r, mut w, t, ids, all, s, pool)?
+        learn_computed(mut r, mut w, t, ids, hung_equalities(w), s, pool)?
+        learn_ranges(mut r, mut w, t, ids, all, s, pool)?
         learn_hung_ranges(mut r, mut w, t, ids, pool)?
-        skip_rest(mut r, mut w, t)
     }
 }
 
