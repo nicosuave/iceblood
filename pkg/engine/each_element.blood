@@ -1,0 +1,209 @@
+/// Groupings of a table's columns turned into rows by hand: `GROUP BY slot, CASE slot WHEN 0 THEN a WHEN 1 THEN b END` over a cross join
+/// with `VALUES (0), (1)`, or by the names and values of an `UNPIVOT`. As a key tells the elements apart, no group has rows of two. So
+/// each element has a grouping of its own, `GROUP BY a` and `GROUP BY b`, in which the `CASE` is a plain column, and all of them take
+/// their batches from one scan, see pkg/exec/crew.blood. DuckDB 2.0.1 makes a row for each element first.
+///
+/// Where no key reads both an element and the table, one grouping does for all: early_unnest.blood.
+namespace engine
+
+/// The fewest rows for which as many groupings as there are elements are worth it.
+priv const EACH_ROWS: f64 = 10_000.0
+
+/// The grouping for one element.
+priv struct ElementGroups {
+    /// What has to hold for a row.
+    priv asked: Vec<exec.Ex>,
+    priv keys: Vec<(u64, exec.Ex)>,
+    priv aggs: Vec<exec.Agg>,
+    /// The keys that are the same for all its rows, and what is asked of a group.
+    priv fixed: Vec<(u64, exec.Ex)>,
+    priv having: Vec<exec.Ex>,
+}
+
+/// The groups of `agg` over `input`, in a table, if they can be made like that.
+@cold
+priv fn grouped_each(mut r: Runner, input: Plan, agg: AggInfo, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.Share) || agg.keys.len() < 2 || agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
+    let .Some((scan, parts)) = element_groups(r, input, agg) else { return .None }
+    if parts.len() < 2 || quiet_guess(mut r, scan) < EACH_ROWS { return .None }
+    let all: Vec<(Pipe, exec.Finish)> = []
+    for x in parts {
+        let read: Vec<u64> = []
+        for e in x.asked { e.columns(mut read) }
+        for (_, e) in x.keys { e.columns(mut read) }
+        for a in x.aggs {
+            for e in a.arg { e.columns(mut read) }
+            for e in a.filter { e.columns(mut read) }
+        }
+        let p: Pipe = lower_scan(r, only_columns(scan, read), [])?
+        // Only a filter that all of them start with runs as the screen of the scan they share.
+        p.steps.push(.Compute { items: [] })
+        with_filter(mut p, x.asked)
+        p.steps.push(.Compute { items: x.keys.clone() })
+        all.push((move p, .Aggregate { keys: [id for (id, _) in x.keys], aggs: x.aggs.clone(), sets: [], grouping: [] }))
+    }
+    r.trace.push("grouped by ${all.len()} elements apart")
+    let tables: Vec<u64> = finish_all(mut r, all, pool)?
+
+    let ids: Vec<u64> = Plan.Aggregate { input: input.clone(), agg: agg.clone() }.outputs()
+    let out: Option<(Plan, Vec<u64>)> = .None
+    for i in 0..parts.len() {
+        let mine: Vec<u64> = [id for (id, _) in parts[i].keys]
+        for a in parts[i].aggs { mine.push(a.id) }
+        let groups: Plan = filter_over(.Stored { table: tables[i], ids: move mine }, parts[i].having)
+        let items: Vec<(u64, exec.Ex)> = []
+        for id in ids {
+            let e: exec.Ex = exec.Ex.col(id, r.columns[id].typ)
+            for (k, v) in parts[i].fixed { if k == id { e = v.clone() } }
+            items.push((new_id(mut r, r.columns[id].typ), move e))
+        }
+        let named: Vec<u64> = [id for (id, _) in items]
+        let one: Plan = Plan.Project { input: move groups, items: move items }
+        if out is .Some((left, left_ids)) {
+            let both: Vec<u64> = if i + 1 == parts.len() { ids.clone() } else { [new_id(mut r, r.columns[id].typ) for id in ids] }
+            out = .Some((Plan.Set { kind: .UnionAll, left: left.clone(), right: move one, ids: both.clone(), left_ids: left_ids.clone(), right_ids: move named }, both))
+        } else { out = .Some((move one, move named)) }
+    }
+    let .Some((union, _)) = out else { return .None }
+    let p: Pipe = lower(mut r, union, [], pool)?
+    .Some(store(mut r, p, ids, pool)?)
+}
+
+/// The scan that all elements read, and what each groups of it.
+priv fn element_groups(r: Runner, input: Plan, agg: AggInfo) -> Option<(Plan, Vec<ElementGroups>)> {
+    let RepeatedGroups { from, mine, all } = repeated_groups(input, agg, r.columns, r.ctx.shapes)?
+    let which: Vec<u64> = from.ids.clone()
+    if from.items.len() < 2 || !mine.keys.any(|k: (u64, exec.Ex)| -> bool { k.1.touches(which) && !k.1.within(which) }) { return .None }
+    // Everything said by the columns of the scan.
+    let common: Vec<exec.Ex> = []
+    let at: Plan = from.rows.clone()
+    loop {
+        let next: Plan = match at {
+            .Filter { input: i, all: more } => {
+                common = joined_lists(more, common)
+                i.clone()
+            }
+            .Project { input: i, items } => {
+                let ids: Vec<u64> = [id for (id, _) in items]
+                let to: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+                mine.keys = [(id, e.replace(ids, to)) for (id, e) in mine.keys]
+                mine.aggs = [exec.Agg { arg: [e.replace(ids, to) for e in a.arg], filter: [e.replace(ids, to) for e in a.filter], ..a.clone() } for a in mine.aggs]
+                all = [e.replace(ids, to) for e in all]
+                common = [e.replace(ids, to) for e in common]
+                i.clone()
+            }
+            .Scan { filter, .. } => {
+                common = joined_lists(filter, common)
+                break
+            }
+            _ => return .None,
+        }
+        at = move next
+    }
+    let read: Vec<exec.Ex> = joined_lists(all, common)
+    for (_, e) in mine.keys { read.push(e.clone()) }
+    for a in mine.aggs {
+        read.append_cloned(a.arg)
+        read.append_cloned(a.filter)
+        if a.rival is .Some(_) { return .None }
+    }
+    if read.any(|e: exec.Ex| -> bool { e.draws() }) { return .None }
+    // What can fail stays behind all conditions that were before it.
+    let safe: bool = !read.any(|e: exec.Ex| -> bool { can_fail(e) })
+
+    let seen: Vec<Vec<exec.Ex>> = []
+    let out: Vec<ElementGroups> = []
+    for x in from.items {
+        let told: Vec<exec.Ex> = []
+        for (_, e) in mine.keys {
+            if !e.within(which) || !e.touches(which) || !joins_by(e.typ) { continue }
+            let v: exec.Ex = with_element(e, which, x)?
+            if !v.is_const() { return .None }
+            told.push(move v)
+        }
+        // Two elements may not come to one group.
+        if told.len() == 0 || seen.contains(told) { return .None }
+        seen.push(move told)
+        if groups_of_element(mine, all, which, x, safe)? is .Some(one) { out.push(one.clone()) }
+    }
+    // What every element asks for needn't be asked of all rows.
+    if safe { common = [e.clone() for e in common if !out.all(|g: ElementGroups| -> bool { follows(e, g.asked) })] }
+    let .Scan { table, ids, fields, extra, .. } = at else { return .None }
+    .Some((.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move common, extra: extra.clone() }, move out))
+}
+
+/// Whether `e` holds for every row for which `all` do: it is among them, or it asks for a value in a column where they reject nulls.
+priv fn follows(e: exec.Ex, all: Vec<exec.Ex>) -> bool {
+    if e.op == .Or { return e.args.any(|a: exec.Ex| -> bool { follows(a, all) }) }
+    if value_asked(e) is .Some(x) { if x.op == .Col { return all.any(|a: exec.Ex| -> bool { exec.rejects_null(a, [x.v.to_u64()]) }) } }
+    all.contains(e)
+}
+
+/// The grouping `mine` of the rows that meet `all`, with `x` for the columns `which`. If it is `safe`, conditions may be asked later. None inside if no row can. None if it can't be said.
+priv fn groups_of_element(mine: AggInfo, all: Vec<exec.Ex>, which: Vec<u64>, x: Vec<exec.Ex>, safe: bool) -> Option<Option<ElementGroups>> {
+    let one = ElementGroups { asked: [], keys: [], aggs: [], fixed: [], having: [] }
+    for (id, e) in mine.keys {
+        let v: exec.Ex = with_element(e, which, x)?
+        if v.op == .Null { v = exec.Ex.null(e.typ) }
+        if v.typ != e.typ { return .None }
+        // Without a key there would be a group of no rows.
+        if v.is_const() { one.fixed.push((id, move v)) } else { one.keys.push((id, move v)) }
+    }
+    if one.keys.len() == 0 { one.keys = std.mem.replace<Vec<(u64, exec.Ex)>>(mut one.fixed, []) }
+    let asked: Vec<exec.Ex> = []
+    for e in all { with_element(e, which, x)?.conjuncts(mut asked) }
+    for e in asked {
+        if e.is_false() || e.op == .Null { return .Some(.None) }
+        if e.is_true() { continue }
+        if value_asked(e) is .Some(v) {
+            // The column is known only now, and has a value where its text does.
+            let has: exec.Ex = negate(is_null(v))
+            if !one.asked.contains(has) { one.asked.push(move has) }
+            continue
+        }
+        // What few rows fail is asked of each group once.
+        if safe && e.op is .NotEq | .Not {
+            let said: exec.Ex = by_keys(e, one.keys)
+            if said.within([id for (id, _) in one.keys]) {
+                one.having.push(move said)
+                continue
+            }
+        }
+        if !one.asked.contains(e) { one.asked.push(e.clone()) }
+    }
+    for a in mine.aggs {
+        let b = exec.Agg { arg: [], filter: [], ..a.clone() }
+        for e in a.arg {
+            let v: exec.Ex = with_element(e, which, x)?
+            if v.op == .Null { v = exec.Ex.null(e.typ) }
+            if v.typ != e.typ { return .None }
+            b.arg.push(move v)
+        }
+        for e in a.filter { b.filter.push(with_element(e, which, x)?) }
+        one.aggs.push(move b)
+    }
+    .Some(.Some(one))
+}
+
+/// `e` with the columns that `keys` make in place of what they are made of.
+priv fn by_keys(e: exec.Ex, keys: Vec<(u64, exec.Ex)>) -> exec.Ex {
+    for (id, k) in keys { if e == k { return exec.Ex.col(id, k.typ) } }
+    let out: exec.Ex = e.clone()
+    out.args = [by_keys(a, keys) for a in e.args]
+    out
+}
+
+/// The scan `p` with only the columns `read` and those that it filters by.
+priv fn only_columns(p: Plan, read: Vec<u64>) -> Plan {
+    let .Scan { table, ids, fields, filter, extra } = p else { return p.clone() }
+    let asked: Vec<u64> = []
+    for e in filter { e.columns(mut asked) }
+    let more: Vec<(u64, u64)> = [(id, f) for (id, f) in extra if asked.contains(id)]
+    for i in 0..ids.len() { if !read.contains(ids[i]) && asked.contains(ids[i]) { more.push((ids[i], fields[i])) } }
+    .Scan {
+        table: table, ids: [id for id in ids if read.contains(id)], fields: [fields[i] for i in 0..ids.len() if read.contains(ids[i])],
+        filter: filter.clone(), extra: move more,
+    }
+}
