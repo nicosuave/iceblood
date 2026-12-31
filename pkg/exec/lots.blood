@@ -1,0 +1,878 @@
+/// Whole worker lots held by partition runs instead of copied onto per-partition piles.
+///
+/// With many partitions each lot has short runs per partition. Keeping the worker's reordered columns intact and
+/// recording each partition's slice `(lot, from, to)` turns thousands of mutex locks, string re-interns, and cross-arena
+/// reallocs into one lock per lot. [[Outlet.take_piles]] then lets draining workers gather each partition straight from
+/// its runs into encoded chunks or text, and write whole files in parallel.
+namespace exec
+
+/// A worker's gathered rows, sorted by partition with runs kept in place.
+pub struct PartLot {
+    priv cols: Vec<Col>,
+    /// Where each column's strings live: Own(k) indexes `words`, Shared(d) indexes `cx.dicts`, None for non-strings.
+    priv names: Vec<Names>,
+    priv words: Vec<parquet.StrTable>,
+    priv n: u64,
+    priv bytes: u64,
+    /// Distinct partition indices (`home` in [[Piles]]) and exclusive end offsets (`0 < ends[0] < ... == n`).
+    priv homes: Vec<u64>,
+    priv ends: Vec<u64>,
+}
+
+/// One contiguous run of rows for a partition inside a [[Lot]].
+@derive(Copy)
+pub struct LotRun {
+    priv lot: u64,
+    priv from: u32,
+    priv to: u32,
+}
+
+/// Runs of one partition that were evicted from memory when `room` filled.
+priv struct EvictedPart {
+    priv home: u64,
+    priv part: Vec<tabular.Datum>,
+    priv runs: Vec<LotRun>,
+    priv rows: u64,
+}
+
+/// What a worker took out of [[Piles]] to flush outside the mutex.
+priv struct Evicted {
+    priv base_lot: u64,
+    priv lots: Vec<PartLot>,
+    priv to_send: Vec<EvictedPart>,
+    priv to_aside: Vec<EvictedPart>,
+    priv idle_send: Vec<(u64, Pile)>,
+    priv idle_aside: Vec<(u64, Pile)>,
+    priv types: Vec<Type>,
+}
+
+/// Maximum number of spill files kept open for lock-free positional reads during [[Outlet.take_piles]].
+priv const MAX_DRAIN_FDS: u64 = 32
+
+/// Minimum average or individual run length that stays on per-partition piles instead of a lot.
+priv const MAX_LONG_RUN: u64 = 1_024
+priv const MIN_LONG_RUN: u64 = 64
+
+/// Partition count in one lot at or below which piles are cheap and avoid mixing representations.
+priv const FEW_PARTS: u64 = 32
+
+/// Max distinct strings in a lot's table for the per-lot stack remapping cache.
+priv const SMALL_DICT_CACHE: u64 = 256
+
+/// Memory taken by `l`, including allocated capacities and per-run index entries.
+pub fn PartLot.size(l: PartLot) -> u64 {
+    let out: u64 = (l.homes.cap() + l.ends.cap()) * 8 + l.homes.len() * 16
+    for c in l.cols { out += (c.vals.cap() + c.high.cap() + c.valid.cap()) * 8 }
+    for t in l.words { out += t.size() }
+    out
+}
+
+/// Minimum run length that goes onto a pile rather than pinning rows inside a lot.
+priv fn long_run_for(o: Outlet) -> u64 { std.num.min(o.opt.group_rows, std.num.max(std.num.min(o.opt.group_rows / 4, MAX_LONG_RUN), MIN_LONG_RUN)) }
+
+/// Whether a lot with `p_count` partitions should use piles directly.
+priv fn use_piles_only(o: Outlet, p_count: u64, room: u64, may_wait: bool) -> bool {
+    p_count <= FEW_PARTS || (room == 0 && !may_wait)
+}
+
+/// Hands a worker's reordered lot to `o`, routing long runs to piles and short runs into a [[Lot]].
+priv fn pile_up_lots(
+    o: Outlet,
+    cx: Context,
+    mut r: Rows,
+    ends: Vec<u64>,
+    parts: Vec<Vec<tabular.Datum>>,
+    types: Vec<Type>,
+    names: Vec<Names>,
+    mut own: Vec<parquet.StrTable>,
+    kept: Vec<bool>,
+    shared: Vec<parquet.StrTable>,
+    room: u64,
+    mut outbox: Vec<scan.Write>,
+) -> bool {
+    let n: u64 = if ends.len() > 0 { ends[ends.len() - 1] } else { 0 }
+    let long_run: u64 = long_run_for(o)
+    let short_idx: Vec<u32> = []
+    let short_ends: Vec<u64> = []
+    let short_parts: Vec<Vec<tabular.Datum>> = []
+    let long_runs: Vec<(u64, u64, u64)> = []
+    let from: u64 = 0
+    for k in 0..parts.len() {
+        let len: u64 = ends[k] - from
+        if len >= long_run {
+            long_runs.push((k, from, ends[k]))
+        } else {
+            short_parts.push(parts[k].clone())
+            let prev: u64 = if short_ends.len() > 0 { short_ends[short_ends.len() - 1] } else { 0 }
+            short_ends.push(prev + len)
+        }
+        from = ends[k]
+    }
+    // Handle any skewed long runs on piles first so they never pin rows inside a lot.
+    for (k, run_from, run_to) in long_runs {
+        if !add_run_to_piles(o, cx, r, parts[k], types, names, own, shared, run_from, run_to, room, mut outbox) { return false }
+    }
+    if short_parts.len() == 0 { return true }
+    let short_n: u64 = short_ends[short_ends.len() - 1]
+    let lot_cols: Vec<Col> = []
+    if short_n == n {
+        for c in 0..types.len() { lot_cols.push(std.mem.replace<Col>(mut r.cols[o.lead + c], Col.new(types[c], 0))) }
+    } else {
+        short_idx.reserve(short_n)
+        let f: u64 = 0
+        for k in 0..parts.len() {
+            let to: u64 = ends[k]
+            if to - f < long_run {
+                for i in f..to { short_idx.push(i.to_u32()) }
+            }
+            f = to
+        }
+        for c in 0..types.len() { lot_cols.push(r.cols[o.lead + c].take_rows(short_idx)) }
+    }
+    let (lot_names, lot_words) = take_lot_words(mut lot_cols, types, names, o.lead, mut own, kept, n, short_n)
+    let lot = PartLot { cols: move lot_cols, names: move lot_names, words: move lot_words, n: short_n, bytes: 0, homes: [], ends: move short_ends }
+    lot.bytes = lot.size() + short_parts.len() * 24
+    let evicted: Evicted = insert_lot_and_evict(o, move lot, move short_parts, types, room, cx.disk.made)
+    flush_evicted(o, cx, move evicted, shared, mut outbox)
+}
+
+/// Builds `lot_names` and `lot_words` for `lot_cols`, moving worker-owned tables without copying when safe.
+priv fn take_lot_words(
+    mut cols: Vec<Col>,
+    types: Vec<Type>,
+    names: Vec<Names>,
+    lead: u64,
+    mut own: Vec<parquet.StrTable>,
+    kept: Vec<bool>,
+    orig_n: u64,
+    short_n: u64,
+) -> (Vec<Names>, Vec<parquet.StrTable>) {
+    let lot_names: Vec<Names> = [.None for _ in 0..types.len()]
+    let lot_words: Vec<parquet.StrTable> = []
+    let compact_cols: Vec<Vec<u64>> = [[] for _ in 0..own.len()]
+    for c in 0..types.len() {
+        match names[lead + c] {
+            .Own(d) if d < own.len() => compact_cols[d].push(c),
+            .Shared(d) => { lot_names[c] = .Shared(d) }
+            _ => {}
+        }
+    }
+    for d in 0..own.len() {
+        if compact_cols[d].len() == 0 { continue }
+        let must_keep: bool = d < kept.len() && kept[d]
+        let has_strays: bool = own[d].len() > short_n * 2 && own[d].used() > 65_536
+        let sparse_skew: bool = short_n * 2 < orig_n && own[d].used() > 65_536
+        let bloated: bool = own[d].size() > own[d].used() * 2 + 1_048_576
+        let idx: u64 = lot_words.len()
+        if !must_keep && !has_strays && !sparse_skew && !bloated {
+            lot_words.push(std.mem.replace<parquet.StrTable>(mut own[d], parquet.StrTable.in_line()))
+        } else {
+            let fresh: parquet.StrTable = compact_own_for_cols(own[d], mut cols, compact_cols[d])
+            lot_words.push(move fresh)
+        }
+        for c in compact_cols[d] { lot_names[c] = .Own(idx) }
+    }
+    (move lot_names, move lot_words)
+}
+
+/// Copies only the live strings referenced by `cols[c]` (for `c in col_ids`) into a fresh table and remaps their ids.
+priv fn compact_own_for_cols(src: parquet.StrTable, mut cols: Vec<Col>, col_ids: Vec<u64>) -> parquet.StrTable {
+    let dst: parquet.StrTable = parquet.StrTable.new()
+    if src.len() == 0 { return dst }
+    let remap: Vec<i64> = Vec.filled<i64>(src.len(), -1)
+    for c in col_ids {
+        let nulls: bool = cols[c].nulls
+        let n: u64 = cols[c].vals.len()
+        for i in 0..n {
+            if nulls && !cols[c].has(i) { continue }
+            let id: u64 = cols[c].vals[i].to_u64()
+            if id < remap.len() {
+                if remap[id] < 0 { remap[id] = dst.gather(src.at(id)).to_i64() }
+                cols[c].vals[i] = remap[id]
+            }
+        }
+    }
+    dst
+}
+
+/// Registers `lot` under `o.piles` in a single lock acquisition and evicts oldest lots / largest piles if `s.bytes > room`.
+priv fn insert_lot_and_evict(
+    o: Outlet,
+    move lot: PartLot,
+    move parts: Vec<Vec<tabular.Datum>>,
+    types: Vec<Type>,
+    room: u64,
+    may_wait: bool,
+) -> Evicted {
+    let one_lot: Vec<PartLot> = [move lot]
+    let one_parts: Vec<Vec<Vec<tabular.Datum>>> = [move parts]
+    o.piles.with(|mut s: Piles| -> Evicted {
+        let ev = Evicted { base_lot: 0, lots: [], to_send: [], to_aside: [], idle_send: [], idle_aside: [], types: types.clone() }
+        let .Some(l) = one_lot.try_pop() else { return ev }
+        let .Some(ps) = one_parts.try_pop() else { return ev }
+        let lot_id: u64 = s.lots.len()
+        let homes: Vec<u64> = Vec.with_capacity<u64>(ps.len())
+        let from: u64 = 0
+        for k in 0..ps.len() {
+            let home: u64 = s.part_at(ps[k], types)
+            homes.push(home)
+            let to: u64 = l.ends[k]
+            s.runs[home].push(LotRun { lot: lot_id, from: from.to_u32(), to: to.to_u32() })
+            s.run_rows[home] += to - from
+            from = to
+        }
+        l.homes = move homes
+        let added_bytes: u64 = l.bytes
+        s.lots.push(.Some(move l))
+        s.lot_bytes += added_bytes
+        s.bytes += added_bytes
+        if s.bytes <= room { return ev }
+        // First evict idle piles if they account for at least half of held memory (or there are no lots).
+        if s.idle_bytes > 0 && (s.idle_bytes >= s.bytes / 2 || s.lot_bytes == 0) {
+            if s.take_largest() is .Some(x) {
+                if may_wait && o.is_small(x.1) {
+                    let some: Vec<(u64, Pile)> = s.take_some(room)
+                    some.push(move x)
+                    ev.idle_aside = move some
+                } else {
+                    s.sent_before[x.0] = true
+                    ev.idle_send.push(move x)
+                }
+            }
+        }
+        if s.bytes <= room || s.lot_bytes == 0 { return ev }
+        // Evict oldest lots in FIFO order until below target.
+        let target: u64 = std.u64.saturating_sub(room, std.num.min(room / 2, ASIDE_BYTES))
+        let base_lot: u64 = s.first_lot
+        ev.base_lot = base_lot
+        let touched: Vec<u64> = []
+        let seen: Map<u64, bool> = Map.new()
+        while s.first_lot < s.lots.len() && s.bytes > target {
+            if std.mem.take(mut s.lots[s.first_lot]) is .Some(old) {
+                s.lot_bytes -= old.bytes
+                s.bytes -= old.bytes
+                for home in old.homes {
+                    if seen.lookup(home) is .None {
+                        seen.insert(home, true)
+                        touched.push(home)
+                    }
+                }
+                ev.lots.push(move old)
+            }
+            s.first_lot += 1
+        }
+        let end_lot: u64 = s.first_lot
+        let small_rows: u64 = std.num.min(o.opt.group_rows / SMALL_PART, CHUNK)
+        for home in touched {
+            let cut: u64 = 0
+            while cut < s.runs[home].len() && s.runs[home][cut].lot < end_lot { cut += 1 }
+            if cut == 0 { continue }
+            let taken: Vec<LotRun> = Vec.with_capacity<LotRun>(cut)
+            let rows: u64 = 0
+            for j in 0..cut {
+                let r: LotRun = s.runs[home][j]
+                rows += (r.to - r.from).to_u64()
+                taken.push(r)
+            }
+            if cut == s.runs[home].len() {
+                s.runs[home].clear()
+            } else {
+                let rest: Vec<LotRun> = s.runs[home][cut..s.runs[home].len()].to_vec()
+                s.runs[home] = move rest
+            }
+            s.run_rows[home] -= rows
+            let ep = EvictedPart { home: home, part: s.parts[home].clone(), runs: move taken, rows: rows }
+            if !may_wait || rows >= small_rows {
+                s.sent_before[home] = true
+                ev.to_send.push(move ep)
+            } else {
+                ev.to_aside.push(move ep)
+            }
+        }
+        ev
+    })
+}
+
+/// Flushes piles and lot partitions evicted outside the `o.piles` mutex.
+priv fn flush_evicted(o: Outlet, cx: Context, move ev: Evicted, shared: Vec<parquet.StrTable>, mut outbox: Vec<scan.Write>) -> bool {
+    let Evicted { base_lot, lots, to_send, to_aside, idle_send, idle_aside, types } = move ev
+    if idle_aside.len() > 0 {
+        let w: scan.Write = o.set_aside(idle_aside, cx.new_path())
+        let _ = cx.disk.wrote.fetch_add(w.bytes.len(), .Relaxed)
+        outbox.push(move w)
+    }
+    for (_, p) in idle_send { if !o.send_pile(p) { return false } }
+    let extra_aside: Vec<(u64, Pile)> = []
+    for ep in to_send {
+        let p: Pile = gather_evicted_pile(lots, base_lot, ep, types, shared, o)
+        if cx.disk.made && o.form is .None && p.n > o.opt.group_rows {
+            let rem: u64 = p.n % o.opt.group_rows
+            if rem > 0 {
+                let tail: Pile = p.split_at(p.n - rem)
+                extra_aside.push((ep.home, move tail))
+            }
+        }
+        if !o.send_pile(p) { return false }
+    }
+    if extra_aside.len() > 0 {
+        let w: scan.Write = o.set_aside(extra_aside, cx.new_path())
+        let _ = cx.disk.wrote.fetch_add(w.bytes.len(), .Relaxed)
+        outbox.push(move w)
+    }
+    if to_aside.len() > 0 {
+        let w: scan.Write = set_aside_lots(o, lots, base_lot, to_aside, types, shared, cx.new_path())
+        let _ = cx.disk.wrote.fetch_add(w.bytes.len(), .Relaxed)
+        outbox.push(move w)
+    }
+    true
+}
+
+/// Materializes an evicted partition's runs into a [[Pile]].
+priv fn gather_evicted_pile(lots: Vec<PartLot>, base_lot: u64, ep: EvictedPart, types: Vec<Type>, shared: Vec<parquet.StrTable>, o: Outlet) -> Pile {
+    let p: Pile = Pile.new(ep.part, types, o.opt.max_text_dict_values(), o.opt.dict_bytes)
+    for run in ep.runs {
+        let l: view PartLot = lots[run.lot - base_lot]
+        let (from, to): (u64, u64) = (run.from.to_u64(), run.to.to_u64())
+        for c in 0..types.len() { p.add(c, l.cols[c], table_of(l.words, shared, l.names[c]), from, to) }
+        p.n += to - from
+    }
+    p
+}
+
+/// Encodes evicted small lot partitions into one temporary file and records their [[Aside]] entries.
+priv fn set_aside_lots(o: Outlet, lots: Vec<PartLot>, base_lot: u64, eps: Vec<EvictedPart>, types: Vec<Type>, shared: Vec<parquet.StrTable>, path: str) -> scan.Write {
+    let bytes: Vec<u8> = []
+    let place: Vec<i64> = []
+    let some: Vec<(u64, Aside)> = []
+    for ep in eps {
+        let from_off: u64 = bytes.len()
+        let segs: Vec<Seg> = []
+        if ep.runs.len() == 1 {
+            // Fast path: single run in one lot — encode slice directly without allocating a Pile.
+            let run: LotRun = ep.runs[0]
+            let l: view PartLot = lots[run.lot - base_lot]
+            let (f, t): (u64, u64) = (run.from.to_u64(), run.to.to_u64())
+            for c in 0..types.len() { segs.push(encode(l.cols[c], f, t - f, table_of(l.words, shared, l.names[c]), mut place, mut bytes, true)) }
+        } else {
+            let p: Pile = gather_evicted_pile(lots, base_lot, ep, types, shared, o)
+            for c in 0..types.len() {
+                let w_opt: Option<view parquet.StrTable> = if p.words[c].len() > 0 { .Some(p.words[c]) } else { .None }
+                segs.push(encode(p.cols[c], 0, p.n, w_opt, mut place, mut bytes, true))
+            }
+        }
+        some.push((ep.home, Aside { file: 0, at: from_off, segs: bytes.len(), n: ep.rows }))
+        for s in segs { put_seg(s, from_off, mut bytes) }
+    }
+    o.piles.with(|mut s: Piles| -> () {
+        for (home, a) in some { s.aside[home].push(Aside { file: s.files.len(), ..a }) }
+        s.files.push(path.clone())
+    })
+    scan.Write { path: path.clone(), bytes: move bytes }
+}
+
+// ---- Draining partitions & direct encoding from lots ----
+
+/// All remaining partitions taken out of an [[Outlet]] at the end of a query.
+pub struct Draining {
+    priv left: Piles,
+    /// Up to [[MAX_DRAIN_FDS]] spill files kept open read-only for lock-free `pread`.
+    priv fds: Vec<std.os.Fd>,
+}
+
+/// Takes all remaining piles, lots, and spilled files out of `o` so callers can encode and write partitions in parallel.
+pub fn Outlet.take_piles(o: Outlet, cx: Context) -> Draining needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if o.in_order { o.send_waiting(cx.workers) }
+    let left: Piles = o.piles.with(|mut s: Piles| -> Piles { std.mem.replace<Piles>(mut s, Piles {}) })
+    for w in left.late { scan.write_file(w.path, w.bytes) catch { e => fail .Disk { what: "$e" } } }
+    left.late.clear()
+    let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let open_n: u64 = std.num.min(left.files.len(), MAX_DRAIN_FDS)
+    for f in 0..open_n {
+        if (try std.sys.Fs.open(left.files[f], .Read)).ok() is .Some(fd) { fds.push_linear(move fd) } else { break }
+    }
+    Draining { left: move left, fds: move fds }
+}
+
+pub fn Draining.len(d: Draining) -> u64 { d.left.parts.len() }
+
+pub fn Draining.part(d: Draining, i: u64) -> Vec<tabular.Datum> { d.left.parts[i].clone() }
+
+/// Whether nothing of partition `i` was sent before draining, so its output is a whole file of its own.
+pub fn Draining.is_whole(d: Draining, i: u64) -> bool { !d.left.sent_before[i] }
+
+pub fn Draining.close(move d: Draining) needs { std.sys.Fs } {
+    let Draining { fds, .. } = move d
+    fds.drain_with(|move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
+}
+
+/// Sends all rows of partition `i` through `o`'s lanes.
+pub fn Draining.send_part(d: Draining, o: Outlet, cx: Context, i: u64) needs { std.sys.Fs } fails { Error } {
+    let c: PartCursor = d.open_part(o, i)
+    let ok: bool = true
+    while ok {
+        let next: Option<Result<Packed, pqwrite.WriteError>> = c.next(d, o, cx)?
+        let .Some(made) = move next else { break }
+        match move made {
+            .Ok(Packed { rows, chunks, text }) => { ok = o.send_made(.Ok(move chunks), rows, [], d.left.parts[i], move text) }
+            .Err(e) => { ok = o.send_made(.Err(e), 0, [], d.left.parts[i]) }
+        }
+    }
+    c.close(o)
+}
+
+/// Streams encoded row groups (or text blocks) for one partition `i` without buffering the whole partition at once.
+pub struct PartCursor {
+    priv part_idx: u64,
+    priv direct_lots: bool,
+    /// Cursor over `left.runs[i]` for the direct lot-gathering path.
+    priv run_at: u64 = 0,
+    priv run_off: u64 = 0,
+    /// Cursor over `aside`, `idle`, and `runs` for the mixed / `ROW_GROUP_SIZE_BYTES` path.
+    priv aside_at: u64 = 0,
+    priv cur_aside: Option<Pile> = .None,
+    priv cur_aside_off: u64 = 0,
+    priv idle_at: u64 = 0,
+    priv idle_off: u64 = 0,
+    priv mixed_run_at: u64 = 0,
+    priv mixed_run_off: u64 = 0,
+    /// Buffered encoded groups when `pqwrite.Cuts` splits one pile into several row groups.
+    priv pending: Vec<Packed> = [],
+    priv pending_at: u64 = 0,
+    priv done: bool = false,
+    priv sc: pqwrite.Scratch,
+}
+
+pub fn Draining.open_part(d: Draining, o: Outlet, i: u64) -> PartCursor {
+    let kept: Option<pqwrite.Scratch> = o.tools.with(|mut s: Vec<pqwrite.Scratch>| -> Option<pqwrite.Scratch> { s.try_pop() })
+    let sc: pqwrite.Scratch = match move kept { .Some(x) => move x, .None => pqwrite.Scratch.new() }
+    let direct: bool = d.left.aside[i].len() == 0 && d.left.idle[i].len() == 0 && d.left.runs[i].len() > 0 && (o.form is .Some(_) || o.opt.group_bytes == std.u64.MAX)
+    PartCursor { part_idx: i, direct_lots: direct, sc: move sc }
+}
+
+pub fn PartCursor.close(move c: PartCursor, o: Outlet) {
+    let PartCursor { sc, .. } = move c
+    let back: Vec<pqwrite.Scratch> = [move sc]
+    o.tools.with(|mut s: Vec<pqwrite.Scratch>| -> () { while back.try_pop() is .Some(x) { s.push(move x) } })
+}
+
+/// Returns the next encoded row group or text block of this partition, or `.None` when exhausted.
+pub fn PartCursor.next(mut c: PartCursor, d: Draining, o: Outlet, cx: Context) -> Option<Result<Packed, pqwrite.WriteError>> needs { std.sys.Fs } fails { Error } {
+    if c.pending_at < c.pending.len() {
+        let g: Packed = std.mem.replace<Packed>(mut c.pending[c.pending_at], Packed { rows: 0, chunks: [] })
+        c.pending_at += 1
+        if c.pending_at == c.pending.len() {
+            c.pending.clear()
+            c.pending_at = 0
+        }
+        return .Some(.Ok(move g))
+    }
+    if c.done { return .None }
+    if c.direct_lots { return c.next_direct(d, o, cx) }
+    c.next_mixed(d, o, cx)?
+}
+
+/// Fast path: gathers up to `group_rows` straight from `LotRun`s into `pqwrite.Entries` or `TextRows`.
+priv fn PartCursor.next_direct(mut c: PartCursor, d: Draining, o: Outlet, cx: Context) -> Option<Result<Packed, pqwrite.WriteError>> {
+    let runs: view Vec<LotRun> = d.left.runs[c.part_idx]
+    if c.run_at >= runs.len() {
+        c.done = true
+        return .None
+    }
+    let slice: Vec<LotRun> = []
+    let limit: u64 = o.opt.group_rows
+    let total: u64 = 0
+    while c.run_at < runs.len() && total < limit {
+        let r: LotRun = runs[c.run_at]
+        let start: u64 = r.from.to_u64() + c.run_off
+        let avail: u64 = r.to.to_u64() - start
+        let take: u64 = std.num.min(avail, limit - total)
+        slice.push(LotRun { lot: r.lot, from: start.to_u32(), to: (start + take).to_u32() })
+        total += take
+        if take == avail {
+            c.run_at += 1
+            c.run_off = 0
+        } else {
+            c.run_off += take
+        }
+    }
+    if total == 0 {
+        c.done = true
+        return .None
+    }
+    if o.form is .Some(f) { return .Some(.Ok(Packed { rows: total, chunks: [], text: write_runs_text(d.left.lots, slice, total, f, cx.dicts) })) }
+    let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try encode_runs_parquet(d.left.lots, slice, total, o, cx.dicts, mut c.sc)
+    match move made {
+        .Ok(chunks) => .Some(.Ok(Packed { rows: total, chunks: move chunks })),
+        .Err(e) => {
+            c.done = true
+            .Some(.Err(e))
+        }
+    }
+}
+
+/// Mixed path: combines spilled `Aside`s, `idle` piles, and any remaining `LotRun`s into row-group-sized piles.
+priv fn PartCursor.next_mixed(mut c: PartCursor, d: Draining, o: Outlet, cx: Context) -> Option<Result<Packed, pqwrite.WriteError>> needs { std.sys.Fs } fails { Error } {
+    let i: u64 = c.part_idx
+    let ps: view Vec<Pile> = d.left.idle[i]
+    let asides: view Vec<Aside> = d.left.aside[i]
+    let runs: view Vec<LotRun> = d.left.runs[i]
+    // Single idle pile with no asides and no lot runs: encode without copying.
+    if asides.len() == 0 && runs.len() == 0 && ps.len() == 1 && c.idle_at == 0 && c.idle_off == 0 && c.cur_aside is .None {
+        c.idle_at = 1
+        c.done = true
+        return c.encode_pile_buffered(ps[0], o)
+    }
+    let types: Vec<Type> = if ps.len() > 0 { [col.typ for col in ps[0].cols] } else { d.left.types.clone() }
+    let max_vals: u64 = o.opt.max_text_dict_values()
+    let max_bytes: u64 = o.opt.dict_bytes
+    let out: Pile = Pile.new(d.left.parts[i], types, max_vals, max_bytes)
+    let room: u64 = o.joined_room()
+    let limit: u64 = o.opt.group_rows
+    while c.cur_aside is .Some(_) || c.aside_at < asides.len() {
+        if out.n >= limit || (out.n > 0 && out.size() >= room) { return c.encode_pile_buffered(out, o) }
+        if c.cur_aside is .None {
+            let a: Aside = asides[c.aside_at]
+            c.aside_at += 1
+            let p: Pile = if a.file < d.fds.len() {
+                read_aside_fd(cx.disk, d.fds[a.file], a, d.left.parts[i], types, max_vals, max_bytes)?
+            } else {
+                read_aside(cx.disk, d.left.files[a.file], a, d.left.parts[i], types, max_vals, max_bytes)?
+            }
+            c.cur_aside = .Some(move p)
+            c.cur_aside_off = 0
+        }
+        let finished: bool = false
+        if c.cur_aside is .Some(p) {
+            let avail: u64 = p.n - c.cur_aside_off
+            let take: u64 = std.num.min(avail, limit - out.n)
+            if c.cur_aside_off == 0 && take == p.n {
+                out.add_all(p)
+            } else {
+                out.add_part(p, c.cur_aside_off, c.cur_aside_off + take)
+            }
+            c.cur_aside_off += take
+            finished = c.cur_aside_off >= p.n
+        }
+        if finished {
+            c.cur_aside = .None
+            c.cur_aside_off = 0
+        }
+    }
+    while c.idle_at < ps.len() {
+        if out.n >= limit || (out.n > 0 && out.size() >= room) { return c.encode_pile_buffered(out, o) }
+        let p: view Pile = ps[c.idle_at]
+        let avail: u64 = p.n - c.idle_off
+        let take: u64 = std.num.min(avail, limit - out.n)
+        if c.idle_off == 0 && take == p.n {
+            out.add_all(p)
+        } else {
+            out.add_part(p, c.idle_off, c.idle_off + take)
+        }
+        c.idle_off += take
+        if c.idle_off >= p.n {
+            c.idle_at += 1
+            c.idle_off = 0
+        }
+    }
+    while c.mixed_run_at < runs.len() {
+        if out.n >= limit || (out.n > 0 && out.size() >= room) { return c.encode_pile_buffered(out, o) }
+        let run: LotRun = runs[c.mixed_run_at]
+        let start: u64 = run.from.to_u64() + c.mixed_run_off
+        let avail: u64 = run.to.to_u64() - start
+        let take: u64 = std.num.min(avail, limit - out.n)
+        if d.left.lots[run.lot] is .Some(l) {
+            for col in 0..types.len() { out.add(col, l.cols[col], table_of(l.words, cx.dicts, l.names[col]), start, start + take) }
+            out.n += take
+        }
+        c.mixed_run_off += take
+        if take == avail {
+            c.mixed_run_at += 1
+            c.mixed_run_off = 0
+        }
+    }
+    c.done = true
+    if out.n == 0 { return .None }
+    c.encode_pile_buffered(out, o)
+}
+
+/// Encodes `p` via `o.form` or `pqwrite.Cuts` (cutting at `o.opt.group_rows`), returning the first group and buffering any extras.
+priv fn PartCursor.encode_pile_buffered(mut c: PartCursor, p: Pile, o: Outlet) -> Option<Result<Packed, pqwrite.WriteError>> {
+    if o.form is .Some(f) { return .Some(.Ok(Packed { rows: p.n, chunks: [], text: p.write(f) })) }
+    let made_groups: Vec<Packed> = []
+    let start: u64 = 0
+    while start < p.n {
+        let stop: u64 = std.num.min(start + o.opt.group_rows, p.n)
+        let q: pqwrite.Cuts = pqwrite.Cuts.new(start, stop, o.opt, o.guess)
+        while q.next() is .Some(at) {
+            let res: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try p.encode(o, at, mut c.sc)
+            match move res {
+                .Ok(chunks) => {
+                    if !q.fits(chunks, o.opt, o.guess) { continue }
+                    made_groups.push(Packed { rows: at.1 - at.0, chunks: move chunks })
+                }
+                .Err(e) => {
+                    c.done = true
+                    return .Some(.Err(e))
+                }
+            }
+        }
+        start = stop
+    }
+    if made_groups.len() == 0 { return .None }
+    if made_groups.len() == 1 { return if made_groups.try_pop() is .Some(g) { .Some(.Ok(move g)) } else { .None } }
+    let first: Packed = std.mem.replace<Packed>(mut made_groups[0], Packed { rows: 0, chunks: [] })
+    c.pending = move made_groups
+    c.pending_at = 1
+    .Some(.Ok(move first))
+}
+
+// ---- Direct Parquet & Text encoding from LotRuns ----
+
+/// Encodes `total` rows across `runs` directly into Parquet chunks, one column at a time.
+priv fn encode_runs_parquet(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, o: Outlet, shared: Vec<parquet.StrTable>, mut sc: pqwrite.Scratch) -> Vec<pqwrite.Chunk> fails { pqwrite.WriteError } {
+    let out: Vec<pqwrite.Chunk> = []
+    let ncols: u64 = o.schema.fields.len()
+    for c in 0..ncols {
+        if o.schema.is_split(c) {
+            encode_runs_split(lots, runs, o.schema, c, shared, o.opt, mut sc, mut out, .Some(o.dict_budget))?
+        } else if o.schema.fields[c].nested.len() > 0 && !o.schema.fields[c].typ.is_rich() {
+            encode_runs_nested(lots, runs, total, o.schema, c, shared, o.opt, mut sc, mut out, .Some(o.dict_budget))?
+        } else {
+            encode_runs_leaf(lots, runs, total, o.schema, c, shared, o.opt, mut sc, mut out, .Some(o.dict_budget))?
+        }
+    }
+    out
+}
+
+/// Encodes a single primitive or string/bytes leaf column straight from `runs`.
+priv fn encode_runs_leaf(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, s: pqwrite.Schema, c: u64, shared: Vec<parquet.StrTable>, opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>, budget: Option<view pqwrite.DictBudget>) fails { pqwrite.WriteError } {
+    let base: u64 = s.first_leaf(c)
+    let any_nulls: bool = false
+    let any_high: bool = false
+    let has_strings: bool = false
+    let sole_shared: Option<u64> = .None
+    let all_same_shared: bool = true
+    for run in runs {
+        let .Some(l) = lots[run.lot] else { continue }
+        let col: view Col = l.cols[c]
+        if col.any_null() { any_nulls = true }
+        if col.high.len() > 0 { any_high = true }
+        match l.names[c] {
+            .Own(_) => { has_strings = true; all_same_shared = false }
+            .Shared(d) => {
+                has_strings = true
+                if sole_shared is .None { sole_shared = .Some(d) } else if sole_shared != .Some(d) { all_same_shared = false }
+            }
+            _ => { all_same_shared = false }
+        }
+    }
+    // Primitive columns and columns sharing one query dictionary need zero string copies.
+    if !has_strings || all_same_shared {
+        let e: pqwrite.Entries = gather_entries_raw(lots, runs, total, c, any_nulls, any_high)
+        let none: parquet.StrTable = parquet.StrTable.new()
+        let words: view parquet.StrTable = if all_same_shared && sole_shared is .Some(d) { shared[d] } else { none }
+        out.push(pqwrite.encode_chunk(s.leaves[base], e, words, opt, mut sc, budget)?)
+        return
+    }
+    let (e, words) = gather_entries_strings(lots, runs, total, c, any_nulls, shared)
+    out.push(pqwrite.encode_chunk(s.leaves[base], e, words, opt, mut sc, budget)?)
+}
+
+/// Gathers primitive or shared-dict values from `runs` straight into [[pqwrite.Entries]].
+priv fn gather_entries_raw(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, c: u64, any_nulls: bool, any_high: bool) -> pqwrite.Entries {
+    let e = pqwrite.Entries { rows: total }
+    if !any_nulls && !any_high {
+        e.vals = Vec.with_capacity<i64>(total)
+        for run in runs {
+            let .Some(l) = lots[run.lot] else { continue }
+            append_slice(mut e.vals, l.cols[c].vals[run.from.to_u64()..run.to.to_u64()])
+        }
+        return e
+    }
+    e.vals.reserve(total)
+    if any_nulls { e.defs.reserve(total) }
+    if any_high { e.high.reserve(total) }
+    for run in runs {
+        let .Some(l) = lots[run.lot] else { continue }
+        let col: view Col = l.cols[c]
+        let (f, t): (u64, u64) = (run.from.to_u64(), run.to.to_u64())
+        let col_nulls: bool = col.any_null()
+        let col_high: bool = col.high.len() > 0
+        if !col_nulls && !col_high && !any_high {
+            append_slice(mut e.vals, col.vals[f..t])
+            if any_nulls { for _ in f..t { e.defs.push(1) } }
+            continue
+        }
+        for r in f..t {
+            if any_nulls {
+                let there: bool = !col_nulls || col.has(r)
+                e.defs.push(if there { 1 } else { 0 })
+                if !there { continue }
+            }
+            let v: i64 = col.vals[r]
+            e.vals.push(v)
+            if any_high { e.high.push(if col_high { col.high[r] } else { v >> 63 }) }
+        }
+    }
+    if e.vals.len() == total { e.defs.clear() }
+    e
+}
+
+/// Gathers string/bytes values from worker-owned tables across `runs` into one [[pqwrite.Entries]] and [[parquet.StrTable]].
+/// For low-cardinality lot dictionaries (`<= SMALL_DICT_CACHE` entries), caches `lot_id -> dst_id` on the stack so each
+/// distinct string is hashed and interned at most once per lot.
+priv fn gather_entries_strings(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, c: u64, any_nulls: bool, shared: Vec<parquet.StrTable>) -> (pqwrite.Entries, parquet.StrTable) {
+    let e = pqwrite.Entries { rows: total }
+    e.vals.reserve(total)
+    if any_nulls { e.defs.reserve(total) }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let reserved: bool = false
+    let ids: Vec<u64> = []
+    let none: parquet.StrTable = parquet.StrTable.new()
+    for run in runs {
+        let .Some(l) = lots[run.lot] else { continue }
+        let col: view Col = l.cols[c]
+        let src: view parquet.StrTable = table_of(l.words, shared, l.names[c]) ?? none
+        let (f, t): (u64, u64) = (run.from.to_u64(), run.to.to_u64())
+        let col_nulls: bool = col.any_null()
+        let run_len: u64 = t - f
+        if !words.repeats && src.len() > 0 && src.len() <= SMALL_DICT_CACHE && src.len() < run_len {
+            gather_run_small_dict(col, src, f, t, col_nulls, any_nulls, mut words, mut e)
+            continue
+        }
+        if !reserved && src.len() > SMALL_DICT_CACHE {
+            let avg: u64 = src.used() / src.len()
+            words.reserve_texts(total, std.num.min(total * avg, 4_194_304))
+            reserved = true
+        }
+        ids.clear()
+        if !col_nulls {
+            ids.reserve(run_len)
+            for r in f..t { ids.push(col.vals[r].to_u64()) }
+            if any_nulls { for _ in f..t { e.defs.push(1) } }
+        } else {
+            for r in f..t {
+                let there: bool = col.has(r)
+                e.defs.push(if there { 1 } else { 0 })
+                if there { ids.push(col.vals[r].to_u64()) }
+            }
+        }
+        if ids.len() > 0 { words.gather_from(src, ids, mut e.vals) }
+    }
+    if e.vals.len() == total { e.defs.clear() }
+    (move e, move words)
+}
+
+/// Remaps a run whose source dictionary has at most [[SMALL_DICT_CACHE]] entries, interning each used entry once.
+@overflow(wrap)
+priv fn gather_run_small_dict(col: Col, src: parquet.StrTable, f: u64, t: u64, col_nulls: bool, any_nulls: bool, mut words: parquet.StrTable, mut e: pqwrite.Entries) {
+    let cache: [i64; 256] = [-1i64; 256]
+    if !col_nulls {
+        for r in f..t {
+            let id: u64 = col.vals[r].to_u64()
+            let mapped: i64 = cache[id]
+            if mapped < 0 {
+                mapped = words.gather(src.at(id)).to_i64()
+                cache[id] = mapped
+            }
+            e.vals.push(mapped)
+        }
+        if any_nulls { for _ in f..t { e.defs.push(1) } }
+        return
+    }
+    for r in f..t {
+        let there: bool = col.has(r)
+        e.defs.push(if there { 1 } else { 0 })
+        if !there { continue }
+        let id: u64 = col.vals[r].to_u64()
+        let mapped: i64 = cache[id]
+        if mapped < 0 {
+            mapped = words.gather(src.at(id)).to_i64()
+            cache[id] = mapped
+        }
+        e.vals.push(mapped)
+    }
+}
+
+/// Encodes a shredded variant column directly from `runs`.
+priv fn encode_runs_split(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, s: pqwrite.Schema, c: u64, shared: Vec<parquet.StrTable>, opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>, budget: Option<view pqwrite.DictBudget>) fails { pqwrite.WriteError } {
+    let base: u64 = s.first_leaf(c)
+    let sp: pqwrite.Splitter = s.splitter(c)
+    let none: parquet.StrTable = parquet.StrTable.new()
+    for run in runs {
+        let .Some(l) = lots[run.lot] else { continue }
+        let col: view Col = l.cols[c]
+        let src: view parquet.StrTable = table_of(l.words, shared, l.names[c]) ?? none
+        for r in run.from.to_u64()..run.to.to_u64() {
+            sp.add(s, c, if col.has(r) { .Some(src.at(col.vals[r].to_u64())) } else { .None })?
+        }
+    }
+    for k in 0..sp.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[base + k], sp.entries[k], sp.words[k], opt, mut sc, budget)?) }
+}
+
+/// Encodes a serialized nested column (list/map/struct) directly from `runs`.
+priv fn encode_runs_nested(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, s: pqwrite.Schema, c: u64, shared: Vec<parquet.StrTable>, opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>, budget: Option<view pqwrite.DictBudget>) fails { pqwrite.WriteError } {
+    let base: u64 = s.first_leaf(c)
+    let sh: pqwrite.Shredder = pqwrite.Shredder.new(s.fields[c], opt)
+    let none: parquet.StrTable = parquet.StrTable.new()
+    let drawn: Vec<u64> = pqwrite.drawn_rows(total, opt.max_text_dict_values())
+    if drawn.len() > 0 {
+        let ends: Vec<u64> = Vec.with_capacity<u64>(runs.len())
+        let sum: u64 = 0
+        for run in runs {
+            sum += (run.to - run.from).to_u64()
+            ends.push(sum)
+        }
+        let (some, next): (pqwrite.Shredder, pqwrite.Shredder) = (pqwrite.Shredder.new(s.fields[c], opt), pqwrite.Shredder.new(s.fields[c], opt))
+        for idx in drawn {
+            shred_at_pos(mut some, lots, runs, ends, c, shared, none, idx)?
+            shred_at_pos(mut next, lots, runs, ends, c, shared, none, std.num.min(idx + 1, total - 1))?
+        }
+        sh.foresee(some, next, total, drawn.len())
+    }
+    for run in runs {
+        let .Some(l) = lots[run.lot] else { continue }
+        let col: view Col = l.cols[c]
+        let src: view parquet.StrTable = table_of(l.words, shared, l.names[c]) ?? none
+        for r in run.from.to_u64()..run.to.to_u64() {
+            sh.add(if col.has(r) { .Some(src.at(col.vals[r].to_u64())) } else { .None })?
+        }
+    }
+    for k in 0..sh.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[base + k], sh.entries[k], sh.words[k], opt, mut sc, budget)?) }
+}
+
+priv fn shred_at_pos(mut sh: pqwrite.Shredder, lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, ends: Vec<u64>, c: u64, shared: Vec<parquet.StrTable>, none: parquet.StrTable, pos: u64) fails { pqwrite.WriteError } {
+    let (lo, hi): (u64, u64) = (0, ends.len())
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if ends[mid] <= pos { lo = mid + 1 } else { hi = mid }
+    }
+    let prev: u64 = if lo == 0 { 0 } else { ends[lo - 1] }
+    let run: LotRun = runs[lo]
+    let .Some(l) = lots[run.lot] else { return }
+    let r: u64 = run.from.to_u64() + (pos - prev)
+    let col: view Col = l.cols[c]
+    let src: view parquet.StrTable = table_of(l.words, shared, l.names[c]) ?? none
+    sh.add(if col.has(r) { .Some(src.at(col.vals[r].to_u64())) } else { .None })?
+}
+
+/// Formats `total` rows across `runs` directly as CSV or JSON.
+priv fn write_runs_text(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, f: TextForm, shared: Vec<parquet.StrTable>) -> Vec<u8> {
+    let rows: TextRows = TextRows.new(f.columns.len(), total)
+    let none: parquet.StrTable = parquet.StrTable.new()
+    for run in runs {
+        let .Some(l) = lots[run.lot] else { continue }
+        let at: u64 = run.from.to_u64()
+        let to: u64 = run.to.to_u64()
+        while at < to {
+            let end: u64 = std.num.min(at + TEXT_ROWS, to)
+            for c in 0..f.columns.len() {
+                let words: view parquet.StrTable = table_of(l.words, shared, l.names[c]) ?? none
+                rows.add(f.plan, c, f.columns[c], l.cols[c], words, [], (at, end))
+            }
+            rows.join(f.plan, f.columns, end - at)
+            at = end
+        }
+    }
+    rows.done(f.plan)
+}
