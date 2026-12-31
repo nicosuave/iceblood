@@ -7,7 +7,7 @@ import pyarrow as pa
 
 SEED = """CREATE SCHEMA hr; CREATE TABLE hr.hidden (id BIGINT, zzsalary BIGINT, zzname VARCHAR); INSERT INTO hr.hidden VALUES (1, 777001, 'SECRETVAL'), (2, 777002, 'SECRETVAL2');
 INSERT INTO hr.hidden VALUES (3, 777003, 'SECRETVAL3'); CREATE INDEX zzidx ON hr.hidden (id); COMMENT ON TABLE hr.hidden IS 'SECRETCOMMENT';
-CREATE VIEW hr.hidvie AS SELECT zzsalary FROM hr.hidden; CREATE SEQUENCE hr.hidseq START 777100; CREATE SEQUENCE hidsq2 START 777200;
+CREATE VIEW hr.hidvie AS SELECT zzsalary FROM hr.hidden; CREATE MATERIALIZED VIEW hr.hidmat AS SELECT zzsalary FROM hr.hidden; CREATE SEQUENCE hr.hidseq START 777100; CREATE SEQUENCE hidsq2 START 777200;
 CREATE TABLE hidden (zzsalary BIGINT); INSERT INTO hidden VALUES (777009); CREATE TABLE mine (id BIGINT, v VARCHAR); INSERT INTO mine VALUES (1, 'x'), (2, 'y');
 CREATE TABLE wo (id BIGINT, w VARCHAR); INSERT INTO wo VALUES (5, 'SECRETWO'); CREATE TABLE ro (id BIGINT, v VARCHAR); INSERT INTO ro VALUES (1, 'r');
 CREATE TABLE trg (id BIGINT); CREATE TRIGGER tt AFTER INSERT ON trg FOR EACH STATEMENT INSERT INTO mine SELECT id, 'x' FROM hr.hidden"""
@@ -22,10 +22,10 @@ AUTH = {
     ],
 }
 # What is there, and its twin that isn't.
-TWINS = {"hidden": "absent", "hidvie": "absvie", "hidseq": "absseq", "hidsq2": "abssq2", "zzidx": "zxidx"}
+TWINS = {"hidden": "absent", "hidvie": "absvie", "hidmat": "absmat", "hidseq": "absseq", "hidsq2": "abssq2", "zzidx": "zxidx"}
 # Whole numbers: the server's own process id, which its temporary folder is named after, can have these digits in it.
 SECRET = re.compile(r"(?<!\d)777[012]\d\d(?!\d)|SECRET|zzs|zzn|zzidx")
-UNTOUCHED = ["select * from hr.hidden order by id", "select * from hidden", "select * from ro", "select count(*) from hr.hidden.snapshots", "select * from duckdb_sequences()", "select * from duckdb_indexes() where schema_name = 'hr'"]
+UNTOUCHED = ["select * from hr.hidden order by id", "select * from hidden", "select * from ro", "select * from hr.hidmat order by zzsalary", "select count(*) from hr.hidden.snapshots", "select * from duckdb_sequences()", "select * from duckdb_indexes() where schema_name = 'hr'"]
 
 STATEMENTS = """
 select * from hr.hidden
@@ -36,6 +36,8 @@ from hidden
 table hr.hidden
 select (select max(zzsalary) from hr.hidden)
 select * from hr.hidvie
+select * from hr.hidmat
+select * from hr.hidmat__storage
 select * from mv
 select * from "hr"."hidden"
 select * from "hr.hidden"
@@ -101,6 +103,10 @@ desc hidden
 show hr.hidden
 show columns from hr.hidden
 show create table hr.hidden
+show create view hr.hidvie
+show create materialized view hr.hidmat
+show create view hr.hidmat
+show create table hr.hidmat
 show tables
 show all tables
 show tables from hr
@@ -158,6 +164,8 @@ select * from pg_catalog.pg_tables
 select * from pg_catalog.pg_class
 select * from pg_catalog.pg_attribute
 select * from pg_catalog.pg_views
+select * from pg_catalog.pg_matviews
+select * from pg_matviews
 select * from pg_catalog.pg_indexes
 select * from pg_catalog.pg_index
 select * from pg_catalog.pg_description
@@ -277,6 +285,21 @@ alter table mine add column q varchar default (select max(zzname) from hr.hidden
 alter table mine add constraint c1 check (id not in (select id from hr.hidden))
 alter view hr.hidvie rename to x2
 alter view mv rename to new1
+alter materialized view hr.hidmat rename to x2
+alter materialized view if exists hr.hidmat rename to x2
+create materialized view hr.hidmat as select 1 as a
+create materialized view if not exists hr.hidmat as select 1 as a
+create or replace materialized view hr.hidmat as select 1 as a
+create materialized view new1 as select * from hr.hidmat
+create materialized view new1 as select * from hr.hidden
+refresh materialized view hr.hidmat
+refresh materialized view hr.hidmat full
+refresh materialized view hr.hidmat incremental
+drop materialized view hr.hidmat
+drop materialized view if exists hr.hidmat
+drop view hr.hidmat
+drop table hr.hidmat
+comment on materialized view hr.hidmat is 'x'
 drop table hr.hidden
 drop table if exists hr.hidden
 drop table if exists hr.hidden cascade
@@ -532,7 +555,7 @@ def compare(program, rest):
                     time.sleep(0.05)
             state = lambda: [send(ADMIN, "/v1/query", q)[1] for q in UNTOUCHED]
             before = state()
-            assert "SECRETVAL3" in before[0] and "777200" in before[4] and "zzidx" in before[5], before
+            assert "SECRETVAL3" in before[0] and "777003" in before[3] and "777200" in before[5] and "zzidx" in before[6], before
 
             def same(answer, names):
                 status, text = answer

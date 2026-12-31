@@ -39,7 +39,8 @@ class Disk:
         with open('/'+Key,'wb') as f: f.write(Body)
 LOCAL=S3.startswith('/'); ROOT=f'{S3}/{BUCKET}' if LOCAL else f's3://{BUCKET}'
 s3=Disk() if LOCAL else boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
-FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0'))
+FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0')); DROP_UNKNOWN=bool(os.environ.get('DROP_UNKNOWN'))
+def clean_vv(v): return {x:y for x,y in v.items() if x!='storage-table'} if DROP_UNKNOWN else v
 S3T=os.environ.get('S3TABLES',''); ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/lake'; PLACES=[0,0]; ODD=random.Random(os.environ['ODD']) if 'ODD' in os.environ else None; GZ=ODD and ODD.random()<.5; LOAD_MS=float(os.environ.get('LOAD_MS','0'))
 class Told(dict):
     """Tables or views. Lines of TOLD: the number of the request, the moment before the change and the one after it (CLOCK_MONOTONIC), the name, and where the
@@ -177,7 +178,8 @@ class H(BaseHTTPRequestHandler):
             k=ns+(b['name'],)
             if k in T or k in V: return s.err(409,'AlreadyExistsException','there')
             if S is V:
-                v={'view-uuid':str(uuid.uuid4()),'format-version':1,'location':b.get('location') or f"{ROOT}/{'/'.join(k)}",'current-version-id':b['view-version']['version-id'],'versions':[b['view-version']],'version-log':[{'timestamp-ms':b['view-version']['timestamp-ms'],'version-id':b['view-version']['version-id']}],'schemas':[b['schema']],'properties':b.get('properties',{})}
+                vv=clean_vv(b['view-version'])
+                v={'view-uuid':str(uuid.uuid4()),'format-version':1,'location':b.get('location') or f"{ROOT}/{'/'.join(k)}",'current-version-id':vv['version-id'],'versions':[vv],'version-log':[{'timestamp-ms':vv['timestamp-ms'],'version-id':vv['version-id']}],'schemas':[b['schema']],'properties':b.get('properties',{})}
                 V[k]=v; return s.out(200,{'metadata-location':'s3://none','metadata':v,'config':{}})
             pr={x:str(y) for x,y in b.get('properties',{}).items()}
             md=new_table_metadata(Schema.model_validate(b['schema']),PartitionSpec.model_validate(b.get('partition-spec') or {'spec-id':0,'fields':[]}),SortOrder.model_validate(b.get('write-order') or {'order-id':0,'fields':[]}),b.get('location') or f"{ROOT}/{'/'.join(k)}-{uuid.uuid4().hex[:6]}",pr)
@@ -197,7 +199,7 @@ class H(BaseHTTPRequestHandler):
                     # As in Iceberg's own catalogs, what is added gets the next number, whatever the client called it, and -1 is the last one.
                     if u['action']=='add-schema': V[k]['schemas'].append(u['schema']|{'schema-id':1+max(x['schema-id'] for x in V[k]['schemas'])})
                     if u['action']=='add-view-version':
-                        x=u['view-version']; V[k]['versions'].append(x|{'version-id':1+max(y['version-id'] for y in V[k]['versions'])}|({'schema-id':V[k]['schemas'][-1]['schema-id']} if x['schema-id']==-1 else {}))
+                        x=clean_vv(u['view-version']); V[k]['versions'].append(x|{'version-id':1+max(y['version-id'] for y in V[k]['versions'])}|({'schema-id':V[k]['schemas'][-1]['schema-id']} if x['schema-id']==-1 else {}))
                     if u['action']=='set-current-view-version': V[k]['current-version-id']=V[k]['versions'][-1]['version-id'] if u['view-version-id']==-1 else u['view-version-id']
                 V[k]=V[k]
             return s.out(200,{'metadata-location':'s3://none','metadata':V[k],'config':{}})

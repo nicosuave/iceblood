@@ -18,6 +18,11 @@ priv fn listing_of(s: sql.Statement) -> Listing {
         .ShowTables { .. } => Listing { names: ["name"], types: [.Text], rows: [] },
         .ShowSchemas { .. } => Listing { names: ["database_name", "schema_name", "current"], types: [.Text, .Text, .Bool], rows: [] },
         .ShowIndexes { .. } => Listing { names: ["index_name", "column_name", "method", "options", "parts", "bytes", "files", "files_indexed", "rows", "rows_indexed"], types: [.Text, .Text, .Text, .Text, .Int, .Int, .Int, .Int, .Int, .Int], rows: [] },
+        .ShowCreate { kind, .. } => Listing {
+            names: [match kind { .Table => "Create Table", .View => "Create View", .MaterializedView => "Create Materialized View" }],
+            types: [.Text],
+            rows: [],
+        },
         _ => Listing { names: ["database_name"], types: [.Text], rows: [] },
     }
 }
@@ -80,9 +85,91 @@ priv fn rows_shown(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool
         }
         .ShowDatabases => { l.rows = [[word(n)] for n in lake.databases()] }
         .ShowIndexes { of } => { l.rows = indexes_shown(of, mut lake, pool)? }
+        .ShowCreate { kind, name } => { l.rows = show_create_rows(kind, name, mut lake, pool)? }
         _ => return .None,
     }
     .Some(l)
+}
+
+/// Formats `SHOW CREATE [TABLE | VIEW | MATERIALIZED VIEW] name`, enforcing select/view access rules.
+priv fn show_create_rows(kind: sql.ShowCreateKind, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<sql.Expr>> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_table_right(lake, name, .Select)?
+    match kind {
+        .Table => {
+            let temp: bool = lake.temp_table(name) is .Some(_)
+            let found_o: Option<ledger.Open> = if temp {
+                found_table(name, mut lake, pool)?
+            } else {
+                let first: Option<ledger.Open> = found_table(name, mut lake, pool)?
+                if first is .None && lake.look_up([name.clone()], pool) { found_table(name, mut lake, pool)? } else { first }
+            }
+            let .Some(o) = found_o else {
+                if find_view(name, mut lake, pool)? is .Some(v) {
+                    if v.is_materialized() { fail said("${std.text.join(name, ".")} is a materialized view, not a table; use SHOW CREATE MATERIALIZED VIEW") }
+                    fail said("${std.text.join(name, ".")} is a view, not a table; use SHOW CREATE VIEW")
+                }
+                fail .Catalog { error: .NoTable { name: name.clone() } }
+            }
+            let sp: str = if name.len() > 1 { std.text.join(name[0..name.len() - 1].to_vec(), ".") } else { "" }
+            let r = Relation {
+                db: if temp { "temp" } else { lake.database() },
+                space: move sp,
+                name: name[name.len() - 1].clone(),
+                kind: if temp { "LOCAL TEMPORARY" } else { "BASE TABLE" },
+                columns: table_columns(o.table, name, mut lake, pool),
+                rules: [x.clone() for x in o.table.rules if !o.table.lookups.any(|k: tabular.Lookup| -> bool { k.unique && k.name == x.name })],
+                fields: [f.clone() for f in o.table.fields if !f.inside],
+                generated: o.table.generated.clone(),
+            }
+            [[word(relation_made(r))]]
+        }
+        .View | .MaterializedView => {
+            let want_mv: bool = kind == .MaterializedView
+            if !want_mv && lake.temp_view(name) is .Some(i) {
+                let tv: TempView = lake.temps.views[i].clone()
+                let r = Relation { db: "temp", space: "main", name: tv.name.clone(), kind: "VIEW", text: tv.text.clone(), given: tv.columns.clone(), secure: tv.secure }
+                return [[word(relation_made(r))]]
+            }
+            let found_v: Option<ledger.View> = find_view(name, mut lake, pool)?
+            if found_v is .None && lake.look_up([name.clone()], pool) { found_v = find_view(name, mut lake, pool)? }
+            let .Some(v) = found_v else {
+                if is_table_now(name, mut lake, pool)? {
+                    fail said("${std.text.join(name, ".")} is a table, not a ${if want_mv { "materialized view" } else { "view" }}; use SHOW CREATE TABLE")
+                }
+                fail said("there is no ${if want_mv { "materialized view" } else { "view" }} ${std.text.join(name, ".")}")
+            }
+            if want_mv && !v.is_materialized() { fail said("${std.text.join(name, ".")} is a view, not a materialized view; use SHOW CREATE VIEW") }
+            if !want_mv && v.is_materialized() { fail said("${std.text.join(name, ".")} is a materialized view, not a view; use SHOW CREATE MATERIALIZED VIEW") }
+            if !lake.is_access_admin() {
+                let vi: ViewInfo = view_at(name, v, mut lake)?
+                if !sees_view(lake, v.text, vi) { fail .Forbidden { what: "view ${std.text.join(name, ".")} needs a right that the caller doesn't have" } }
+            }
+            let parts_sql: str = ""
+            if v.storage_table is .Some(st) {
+                let sp: Vec<str> = resolve_storage_path(name, st, lake)
+                let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(name.clone()))
+                let found_st: Option<ledger.Open> = (try found_table(sp, mut lake, pool)).ok() ?? .None
+                lake.mv_owner_path = move prev_owner
+                if found_st is .Some(o) {
+                    parts_sql = format_partition_sql(o.table)
+                }
+            }
+            let sp: str = if name.len() > 1 { std.text.join(name[0..name.len() - 1].to_vec(), ".") } else { "" }
+            let r = Relation {
+                db: lake.database(),
+                space: move sp,
+                name: name[name.len() - 1].clone(),
+                kind: "VIEW",
+                text: v.text.clone(),
+                given: v.columns.clone(),
+                secure: v.secure,
+                materialized: v.is_materialized(),
+                grace_ms: v.grace_period_ms,
+                parts_sql: move parts_sql,
+            }
+            [[word(relation_made(r))]]
+        }
+    }
 }
 
 /// A row for each index of table `name`, those included that another engine dropped and `REINDEX` makes again.

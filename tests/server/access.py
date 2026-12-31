@@ -3,6 +3,7 @@
 Usage: python3 tests/server/access.py /path/to/iceblood
 """
 import atexit, base64, concurrent.futures, hashlib, hmac, http.client, json, os, socket, struct, subprocess, sys, tempfile, time
+import pyarrow as pa
 import pyarrow.flight as fl
 
 BIN = os.path.abspath(sys.argv[1])
@@ -333,6 +334,11 @@ def run():
         CREATE VIEW v_a AS SELECT id, val FROM a;
         CREATE VIEW v_secret AS SELECT id, salary FROM hr.payroll;
         CREATE VIEW v_join AS SELECT a.id, p.salary FROM a JOIN hr.payroll p ON a.id = p.id;
+        CREATE MATERIALIZED VIEW mv_secret AS SELECT id, salary FROM hr.payroll;
+        CREATE TABLE mv_owners (owner VARCHAR, secret BIGINT);
+        INSERT INTO mv_owners VALUES ('alice', 101), ('carol', 202);
+        CREATE VIEW v_mv_owner AS SELECT owner, secret FROM mv_owners;
+        CREATE MATERIALIZED VIEW mv_owner_grace GRACE PERIOD INTERVAL '1 day' AS SELECT owner, secret FROM v_mv_owner;
     """
     subprocess.run([BIN, "--no-init", "--folder", data_dir, seed_sql], capture_output=True, text=True, check=True)
 
@@ -370,6 +376,7 @@ def run():
     alice_key = "ak_alice_access_key_0001"
     alice_ro_key = "ak_alice_ro_key_00000004"
     bob_key = "ak_bob_access_key_0002"
+    carol_key = "ak_carol_access_key_0005"
     boss_key = "ak_boss_access_key_0003"
     static_tok = "static-root-admin-token"
 
@@ -378,6 +385,7 @@ def run():
             alice_key: {"subject": "alice", "groups": ["eng"], "scopes": ["query:execute", "query:mutate", "transaction:manage"]},
             alice_ro_key: {"subject": "alice_ro", "groups": ["eng"], "scopes": ["query:execute"]},
             bob_key: {"subject": "bob", "groups": ["hrteam"], "scopes": ["query:execute", "query:mutate", "transaction:manage"]},
+            carol_key: {"subject": "carol", "groups": ["eng"], "scopes": ["query:execute", "query:mutate", "transaction:manage"]},
             boss_key: {"subject": "boss", "admin": True},
         },
         "users": {
@@ -391,6 +399,9 @@ def run():
             {"subject": "alice_ro", "tables": ["iceberg.main.a"], "rights": ["select", "insert", "change", "own"]},
             {"group": "eng", "tables": ["iceberg.sales.*"], "rights": ["select"]},
             {"subject": "alice", "tables": ["iceberg.main.v_secret", "iceberg.main.v_join"], "rights": ["select"]},
+            {"subject": "alice", "tables": ["iceberg.main.mv_secret"], "rights": ["select", "change"]},
+            {"subject": "alice", "tables": ["iceberg.main.mv_owners", "iceberg.main.v_mv_owner", "iceberg.main.mv_owner_grace", "iceberg.main.mv_caller_bad"], "rights": ["select", "own"]},
+            {"subject": "carol", "tables": ["iceberg.main.mv_owners", "iceberg.main.v_mv_owner", "iceberg.main.mv_owner_grace"], "rights": ["select"]},
             {"subject": "alice", "tables": ["iceberg.shared.notes"], "rights": ["insert"]},
             {"subject": "alice", "tables": ["iceberg.main.merge_ins"], "rights": ["select", "insert"]},
             {"subject": "alice", "tables": ["iceberg.main.merge_upd"], "rights": ["select", "change"]},
@@ -888,7 +899,44 @@ def run():
         st_m, is_err_m, txt_m = mcp_call(ro_http, alice_key, "execute", {"sql": sql})
         check(f"RO server MCP execute DO refused ({label})", st_m == 403 or is_err_m, (st_m, is_err_m, txt_m))
 
-    # 10. Confirm hr.payroll and b are completely unchanged after all denied write attempts
+    # 10. Materialized view access & caller-dependence checks
+    # 10a. REFRESH by caller with select+change on mv_secret but no right on hr.payroll must NOT name hr.payroll.
+    st_ms, _, d_ms, e_ms = http_query(http_port, alice_key, "SELECT * FROM mv_secret")
+    st_mr, _, d_mr, e_mr = http_query(http_port, alice_key, "REFRESH MATERIALIZED VIEW mv_secret")
+    msg_ms = (e_ms or {}).get("message", "") or d_ms.decode(errors="replace")
+    msg_mr = (e_mr or {}).get("message", "") or d_mr.decode(errors="replace")
+    check("HTTP SELECT mv_secret hides source", st_ms == 403 and "view mv_secret needs a right that the caller doesn't have" in msg_ms and "payroll" not in msg_ms, (st_ms, msg_ms))
+    check("HTTP REFRESH mv_secret gives same masked error as SELECT", st_mr == 403 and "view mv_secret needs a right that the caller doesn't have" in msg_mr and "payroll" not in msg_mr, (st_mr, msg_mr))
+
+    # 10b. Caller-dependent MV is refused even with GRACE PERIOD (current_user, iceblood_principal_*, has_table_privilege).
+    for label, expr in [
+        ("current_user", "owner = current_user"),
+        ("session_user", "owner = session_user"),
+        ("iceblood_principal_subject", "owner = iceblood_principal_subject()"),
+        ("has_table_privilege", "has_table_privilege('u', 'mv_owners', 'select')"),
+    ]:
+        st_cd, _, _, e_cd = http_query(
+            http_port, alice_key,
+            f"CREATE MATERIALIZED VIEW mv_caller_bad GRACE PERIOD INTERVAL '1 day' AS SELECT owner, secret FROM mv_owners WHERE {expr}",
+        )
+        check(f"CREATE MV with GRACE PERIOD refuses {label}", st_cd in (400, 403), (st_cd, e_cd))
+
+    # 10c. Nested plain view replaced later to use current_user: GRACE PERIOD must NOT serve alice's rows to carol, and REFRESH fails.
+    st_rep, _, _, e_rep = http_query(
+        http_port, boss_key,
+        "CREATE OR REPLACE VIEW v_mv_owner AS SELECT owner, secret FROM mv_owners WHERE owner = current_user",
+    )
+    check("boss replaces v_mv_owner with current_user filter", st_rep == 200, (st_rep, e_rep))
+    st_al, _, d_al, e_al = http_query(http_port, alice_key, "SELECT owner, secret FROM mv_owner_grace")
+    st_ca, _, d_ca, e_ca = http_query(http_port, carol_key, "SELECT owner, secret FROM mv_owner_grace")
+    al_rows = pa.ipc.open_stream(d_al).read_all().to_pydict() if st_al == 200 else {}
+    ca_rows = pa.ipc.open_stream(d_ca).read_all().to_pydict() if st_ca == 200 else {}
+    check("alice sees only alice rows on mv_owner_grace", st_al == 200 and al_rows == {"owner": ["alice"], "secret": [101]}, (st_al, al_rows, e_al))
+    check("carol sees only carol rows on mv_owner_grace (never alice cached rows)", st_ca == 200 and ca_rows == {"owner": ["carol"], "secret": [202]}, (st_ca, ca_rows, e_ca))
+    st_rf, _, _, e_rf = http_query(http_port, boss_key, "REFRESH MATERIALIZED VIEW mv_owner_grace")
+    check("REFRESH of caller-dependent mv_owner_grace fails", st_rf in (400, 403), (st_rf, e_rf))
+
+    # 11. Confirm hr.payroll and b are completely unchanged after all denied write attempts
     rows_after, err_after = pg_boss.query("SELECT id, salary FROM hr.payroll ORDER BY id")
     check("hr.payroll completely unchanged after denied writes",
           err_after is None and rows_after == [["1", "90000"], ["2", "120000"], ["3", "150000"]],

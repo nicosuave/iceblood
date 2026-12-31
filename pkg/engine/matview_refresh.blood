@@ -1,0 +1,758 @@
+/// `CREATE [OR REPLACE] MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`, and `DROP MATERIALIZED VIEW`.
+namespace engine
+
+/// Evaluates `GRACE PERIOD <expr>` to milliseconds, refusing NULL or negative durations.
+priv fn eval_grace_period_ms(j: Job, exprs: Vec<sql.Expr>, mut lake: Lake, pool: objstore.Pool) -> Option<i64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if exprs.len() == 0 { return .None }
+    let epoch_expr: sql.Expr = .Call { call: sql.Call {
+        name: "epoch_ms",
+        args: [.Binary {
+            op: .Add,
+            left: .Cast { arg: .Text { value: "1970-01-01 00:00:00" }, to: sql.TypeName { name: "timestamp", params: [] } },
+            right: .Cast { arg: exprs[0].clone(), to: sql.TypeName { name: "interval", params: [] } },
+        }],
+        at: 0,
+    } }
+    let q: sql.Query = sql.select_from([named_item(epoch_expr, "ms")], [], [])
+    let a: Answer = prepare_query(q, j.text, [], mut lake, pool)?.run(pool, scan.ScanOptions { workers: 1 })?
+    if a.rows() != 1 || a.is_null(0, 0) { fail said("GRACE PERIOD must evaluate to a non-null interval") }
+    let ms: i64 = a.column(0).vals[0]
+    a.close()
+    if ms < 0 { fail said("GRACE PERIOD must not be negative") }
+    .Some(ms)
+}
+
+/// Picks a free storage table path beside `mv_name` (`<name>__storage`, `<name>__storage_1`, ...),
+/// avoiding `avoid` (the old storage table during `OR REPLACE`).
+priv fn pick_storage_path(mv_name: Vec<str>, avoid: Option<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let base: str = "${mv_name[mv_name.len() - 1]}__storage"
+    let prefix: Vec<str> = mv_name[0..mv_name.len() - 1].to_vec()
+    let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(mv_name.clone()))
+    defer { lake.mv_owner_path = move prev_owner }
+    for k in 0..1000u64 {
+        let cand: Vec<str> = prefix.clone()
+        cand.push(if k == 0 { base.clone() } else { "${base}_$k" })
+        if avoid is .Some(old) && cand == old { continue }
+        let is_tbl: bool = (try found_table(cand, mut lake, pool)).ok() is .Some(.Some(_))
+        if is_tbl { continue }
+        let is_vw: bool = (try find_view(cand, mut lake, pool)).ok() is .Some(.Some(_))
+        if is_vw { continue }
+        return cand
+    }
+    fail said("could not find a free storage table name for ${std.text.join(mv_name, ".")}")
+}
+
+/// Reconstructs `sql.PartDef`s from an existing storage table's current default partition spec,
+/// keeping only transforms whose source column name still exists in `new_cols`.
+priv fn inherited_parts(old: ledger.Open, new_cols: Vec<ledger.NewColumn>) -> Vec<sql.PartDef> {
+    let .Some(spec) = old.table.spec(old.spec_id()) else { return [] }
+    let out: Vec<sql.PartDef> = []
+    for pf in spec.fields {
+        let .Some(f) = old.table.field_by_id(pf.source_id) else { return [] }
+        if !new_cols.any(|c: ledger.NewColumn| -> bool { same_name(c.name, f.name) }) { return [] }
+        let (tr, amt): (str, u64) = match pf.transform {
+            .Identity => ("identity", 0),
+            .Year => ("year", 0),
+            .Month => ("month", 0),
+            .Day => ("day", 0),
+            .Hour => ("hour", 0),
+            .Bucket { n } => ("bucket", n.to_u64()),
+            .Truncate { width } => ("truncate", width.to_u64()),
+            .Void => continue,
+            .Unknown => return [],
+        }
+        out.push(sql.PartDef { transform: move tr, amount: amt, column: f.name.clone(), at: 0 })
+    }
+    out
+}
+
+/// User-level table properties inherited from an old storage table during `OR REPLACE` when no `WITH (...)` was given.
+priv fn inherited_options(old: ledger.Open) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("format-version", "${old.table.version}")]
+    if (try old.doc.object("properties")).ok() is .Some(props) {
+        for (k, raw) in props.items {
+            if k.starts_with("iceblood.") { continue }
+            if (try std.json.decode<str>(raw)).ok() is .Some(val) {
+                out.push((k.clone(), move val))
+            }
+        }
+    }
+    out
+}
+
+/// Creates a new storage table for `mv_name` with `columns`, `parts`, and `options`, returning `(path, Open)`.
+priv fn create_storage_table(
+    j: Job,
+    mv_name: Vec<str>,
+    avoid: Option<Vec<str>>,
+    columns: Vec<ledger.NewColumn>,
+    parts: Vec<sql.PartDef>,
+    options: Vec<(str, str)>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> (Vec<str>, ledger.Open) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(mv_name.clone()))
+    defer { lake.mv_owner_path = move prev_owner }
+    for _ in 0..REPLACE_TRIES {
+        let storage_path: Vec<str> = pick_storage_path(mv_name, avoid, mut lake, pool)?
+        let make = sql.CreateTable {
+            name: storage_path.clone(),
+            replace: false,
+            absent: false,
+            temp: false,
+            columns: [],
+            names: [],
+            parts: parts.clone(),
+            options: options.clone(),
+            query: [],
+        }
+        let nt: ledger.NewTable = new_table(j, lake.lightly(make), columns, mut lake, pool)?
+        let got: Result<ledger.Open, Error> = try {
+            let o: ledger.Open = coming_table(nt, false, mut lake, pool)?
+            if o.is_coming() {
+                commit_none(mut o, mut lake, pool)?
+                o = open_target(storage_path, mut lake, pool)?
+            }
+            o
+        }
+        match got {
+            .Ok(o) => return (move storage_path, o.clone()),
+            .Err(.Ledger { error: .Exists { .. } }) => continue,
+            .Err(e) => fail e.clone(),
+        }
+    }
+    fail said("could not create a storage table for ${std.text.join(mv_name, ".")}")
+}
+
+/// Records a best-effort cleanup failure when DuckDB logging is enabled.
+priv fn note_mv_cleanup_error(mut lake: Lake, what: str, path: Vec<str>, err: Error) {
+    if !should_record_log(lake, "Catalog", .Warn) { return }
+    let run = LogRun {}
+    let ts: i64 = if lake.logs.entries.len() > 0 { lake.logs.entries[lake.logs.entries.len() - 1].time_us } else { 0 }
+    log_entry(mut lake, mut run, ts, "Catalog", .Warn, "materialized view $what ${std.text.join(path, ".")} failed: ${reason(err)}")
+    shorten_logs(mut lake.logs)
+}
+
+/// Best-effort cleanup of a storage table owned by `mv_name`.
+priv fn drop_storage_best_effort(mv_name: Vec<str>, storage_path: Vec<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(mv_name.clone()))
+    defer { lake.mv_owner_path = move prev_owner }
+    if (try drop_table(storage_path, mut lake, pool)) is .Err(err) {
+        note_mv_cleanup_error(mut lake, "drop storage table", storage_path, err)
+    }
+}
+
+/// Entry point for `CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] ...`.
+priv fn create_materialized_view(j: Job, c: sql.CreateMaterializedView, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // A view's text never sees PL/pgSQL block variables or EXECUTE parameters.
+    let prev_vars: Vec<PlFrame> = std.mem.replace<Vec<PlFrame>>(mut lake.pl_vars, [])
+    let prev_params: Vec<PlValue> = std.mem.replace<Vec<PlValue>>(mut lake.pl_params, [])
+    defer {
+        lake.pl_vars = move prev_vars
+        lake.pl_params = move prev_params
+    }
+    if is_place(c.name) { fail said("a materialized view can't be named by a place") }
+    if c.replace && c.absent { fail said("OR REPLACE and IF NOT EXISTS don't go together") }
+    if j.known.len() > 0 { fail said("a materialized view can't have parameters") }
+    if in_catalog(c.name, lake) && lake.rest[0].named_in(c.name, 2).len() > 0 && !std.text.eq_ignore_ascii_case(c.name[0], lake.rest[0].current()) {
+        fail said("${c.name[0]} isn't the current catalog, and a view reads its own: USE ${c.name[0]} first")
+    }
+    if lake.in_folder(c.name) is .Some(k) && lake.current_folder() != .Some(k) && names_in(c.query).paths.any(|n: Vec<str>| -> bool { !is_file(n) && lake.in_folder(n) is .None }) {
+        fail said("${c.name[0]} isn't the current database, and a view reads its own: USE ${c.name[0]} first, or put the database before the tables' names")
+    }
+    // Check existing object at `c.name`.
+    let old: Option<ledger.View> = find_view(c.name, mut lake, pool)?
+    if old is .Some(v) {
+        if !v.is_materialized() {
+            if c.replace { fail said("${std.text.join(c.name, ".")} is a view, not a materialized view; use CREATE OR REPLACE VIEW or DROP VIEW first") }
+            if c.absent { return }
+            fail .Ledger { error: .Exists { name: c.name.clone() } }
+        }
+        if !c.replace {
+            if c.absent { return }
+            fail .Ledger { error: .Exists { name: c.name.clone() } }
+        }
+    } else if is_table_now(c.name, mut lake, pool)? {
+        if !c.replace && c.absent { return }
+        fail .Ledger { error: .Exists { name: c.name.clone() } }
+    }
+    let grace_ms: Option<i64> = eval_grace_period_ms(j, c.grace, mut lake, pool)?
+    let vt = ViewText { name: c.name.clone(), replace: c.replace, absent: c.absent, columns: c.columns.clone(), text: c.text.clone(), secure: false }
+    if beside_view(vt, mut lake, pool)? is .Some(rewritten) {
+        let whole: sql.Query = sql.parse(rewritten) catch { sql.SyntaxError { what, .. } => fail said(what) }
+        return create_matview_of(j, sql.CreateMaterializedView { query: sql.Query { arrows: j.arrows, ..move whole }, text: move rewritten, ..c.clone() }, grace_ms, old, mut lake, pool)?
+    }
+    create_matview_of(j, c, grace_ms, old, mut lake, pool)?
+}
+
+priv fn create_matview_of(j: Job, c: sql.CreateMaterializedView, grace_ms: Option<i64>, first: Option<ledger.View>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // Bind query to validate it, determine output column types (must be storable in Iceberg), and test determinism (rule 6).
+    let luck: Option<exec.Luck> = lake.luck
+    let q_bound: sql.Query = sql.Query { zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone(), ..c.query.clone() }
+    let p: Prepared = prepare_query(q_bound, j.text, [], mut lake, pool, j.limits.scan, false, j.limits, true)?
+    lake.luck = luck
+    let storage_cols: Vec<ledger.NewColumn> = columns_for(p.statement, origins(p), c.columns, false)?
+    let view_cols: Vec<ledger.NewColumn> = columns_for(p.statement, Map.new(), c.columns, true)?
+    // Caller-dependent definitions are ALWAYS refused (with or without GRACE PERIOD), including through nested views.
+    let q_names: Names = names_in(q_bound)
+    let caller_why: Option<str> = if q_names.caller_call is .Some(fn_name) {
+        .Some("query depends on caller ($fn_name)")
+    } else if p.statement.used_caller {
+        .Some("query depends on caller")
+    } else {
+        let nested_caller: Option<str> = .None
+        for t in p.tables {
+            if t.view.len() > 0 {
+                if names_in(t.view[0].query).caller_call is .Some(fn_name) {
+                    nested_caller = .Some("query depends on caller ($fn_name)")
+                    break
+                }
+            }
+        }
+        nested_caller
+    }
+    if caller_why is .Some(why) {
+        fail said("materialized view ${std.text.join(c.name, ".")} cannot be created because its $why")
+    }
+    // Shared volatility check (rule 6): non-provable definitions require a GRACE PERIOD.
+    let regclasses: Option<str> = if p.statement.regclasses.len() > 0 { .Some(p.statement.regclasses.clone()) } else { .None }
+    let drew: bool = p.statement.sown || statement_draws(p.statement)
+    if volatility_reason(q_names, p.tables, p.statement, drew, lake, regclasses, true, true) is .Some(why) {
+        if grace_ms is .None {
+            fail said("materialized view ${std.text.join(c.name, ".")} cannot be proven fresh because its $why; add GRACE PERIOD INTERVAL '...' to allow cached reads")
+        }
+    }
+    // Anchor bare names from elsewhere on search_path so readers see the exact same tables.
+    let (parsed, _) = sql.parse_counting(c.text) catch { sql.SyntaxError { what, .. } => fail said(what) }
+    let afar: Vec<(str, u64, str)> = []
+    for (n, at) in names_in(parsed).bare { if lake.found_elsewhere([n.clone()]) is .Some(real) {
+        let whole: Vec<str> = if real.len() == 1 { [MAIN.clone(), real[0].clone()] } else { real.clone() }
+        afar.push((n.clone(), at, std.text.join([quoted_word(part) for part in whole], ".")))
+    } }
+    if afar.len() > 0 {
+        let rewritten: str = renamed_at(c.text, afar)
+        let again: sql.Query = sql.parse(rewritten) catch { sql.SyntaxError { what, .. } => fail said(what) }
+        return create_matview_of(j, sql.CreateMaterializedView { query: sql.Query { arrows: j.arrows, ..move again }, text: move rewritten, ..c.clone() }, grace_ms, first, mut lake, pool)?
+    }
+    let own: Vec<str> = tables_through(c.query, mut lake, pool)?
+    if own.contains(std.text.join(full_name(c.name, lake), ".")) { fail said("materialized view ${std.text.join(c.name, ".")} would read itself") }
+    let stored_text: str = if c.columns.len() == 0 { c.text.clone() } else { "SELECT * FROM (${c.text}\n) AS v(${std.text.join(["\"${col.replace("\"", "\"\"")}\"" for col in c.columns], ", ")})" }
+    let extra_cols: Vec<ledger.NewColumn> = extra_storage_columns_for(j, c.name, stored_text, mut lake, pool)
+    let all_storage_cols: Vec<ledger.NewColumn> = storage_cols.clone()
+    all_storage_cols.append_cloned(extra_cols)
+
+    // Inherit partitioning/properties from old storage table on OR REPLACE when not given anew.
+    let parts: Vec<sql.PartDef> = c.parts.clone()
+    let options: Vec<(str, str)> = c.options.clone()
+    let old_storage_path: Option<Vec<str>> = .None
+    if first is .Some(old_v) {
+        if old_v.storage_table is .Some(old_st) {
+            let osp: Vec<str> = resolve_storage_path(c.name, old_st, lake)
+            old_storage_path = .Some(osp.clone())
+            let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(c.name.clone()))
+            let old_open: Option<ledger.Open> = (try found_table(osp, mut lake, pool)).ok() ?? .None
+            lake.mv_owner_path = move prev_owner
+            if old_open is .Some(oo) {
+                if parts.len() == 0 { parts = inherited_parts(oo, all_storage_cols) }
+                if options.len() == 0 { options = inherited_options(oo) }
+            }
+        }
+    }
+
+    // ---- OR REPLACE on existing MV: create new storage, refresh it first, switch view, drop old storage ----
+    if first is .Some(old_v) {
+        replace_matview(j, c, stored_text, view_cols, all_storage_cols, parts, options, grace_ms, old_v, old_storage_path, mut lake, pool)?
+        return
+    }
+
+    // ---- Fresh CREATE: create storage, create view pointing at it, then refresh (unless WITH NO DATA) ----
+    let (storage_path, _) = create_storage_table(j, c.name, .None, all_storage_cols, parts, options, mut lake, pool)?
+    let st_id: ledger.StorageTable = storage_table_id(storage_path, lake)
+    let vt = ViewText { name: c.name.clone(), replace: false, absent: c.absent, columns: c.columns.clone(), text: stored_text.clone(), secure: false }
+    let put_res: Result<bool, Error> = try put_view(vt, stored_text, view_cols, .None, mut lake, pool, .Some(st_id.clone()), grace_ms)
+    match put_res {
+        .Ok(true) => {}
+        .Ok(false) => {
+            drop_storage_best_effort(c.name, storage_path, mut lake, pool)
+            if c.absent { return }
+            fail .Ledger { error: .Exists { name: c.name.clone() } }
+        }
+        .Err(.Ledger { error: .Unsure { name } }) => {
+            // Never delete the storage table when the view commit outcome is uncertain.
+            fail .Ledger { error: .Unsure { name: name.clone() } }
+        }
+        .Err(e) => {
+            drop_storage_best_effort(c.name, storage_path, mut lake, pool)
+            fail e.clone()
+        }
+    }
+    if !c.with_data { return }
+    let ref_res: Result<Answer, Error> = try refresh_materialized_view(j, c.name, .Full, mut lake, pool, true)
+    match move ref_res {
+        .Ok(a) => { a.close() }
+        .Err(e) => {
+            // Query or refresh failed during CREATE: remove both view and storage table (unless Unsure).
+            if !(e is .Ledger { error: .Unsure { .. } }) {
+                if (try drop_view_only(c.name, mut lake, pool)) is .Err(err) {
+                    note_mv_cleanup_error(mut lake, "drop view", c.name, err)
+                }
+                drop_storage_best_effort(c.name, storage_path, mut lake, pool)
+            }
+            fail e
+        }
+    }
+}
+
+/// Replaces an existing materialized view atomically: creates new storage, populates it, switches view, drops old storage.
+priv fn replace_matview(
+    j: Job,
+    c: sql.CreateMaterializedView,
+    stored_text: str,
+    view_cols: Vec<ledger.NewColumn>,
+    all_storage_cols: Vec<ledger.NewColumn>,
+    parts: Vec<sql.PartDef>,
+    options: Vec<(str, str)>,
+    grace_ms: Option<i64>,
+    first: ledger.View,
+    old_storage_path: Option<Vec<str>>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let old: ledger.View = first.clone()
+    let prev_storage: Option<Vec<str>> = old_storage_path.clone()
+    for k in 0..REPLACE_TRIES {
+        if k > 0 {
+            ledger.wait_turn() catch { e => fail ledger_error(e) }
+            let .Some(cur) = find_view(c.name, mut lake, pool)? else {
+                // Another client dropped it; recreate from scratch.
+                return create_matview_of(j, c, grace_ms, .None, mut lake, pool)?
+            }
+            if !cur.is_materialized() {
+                fail said("${std.text.join(c.name, ".")} is a view, not a materialized view; use CREATE OR REPLACE VIEW or DROP VIEW first")
+            }
+            old = cur.clone()
+            prev_storage = if old.storage_table is .Some(st) { .Some(resolve_storage_path(c.name, st, lake)) } else { .None }
+        }
+        let expected_vid: i64 = old.next_version_id()
+        let (new_storage_path, new_open) = create_storage_table(j, c.name, prev_storage, all_storage_cols, parts, options, mut lake, pool)?
+        let new_st_id: ledger.StorageTable = storage_table_id(new_storage_path, lake)
+        // Populate the new storage table BEFORE switching the view pointer so readers never see mismatched storage.
+        if c.with_data {
+            let view_space: Vec<str> = if in_catalog(c.name, lake) { lake.space.clone() } else { lake.inside.clone() }
+            let synthetic: ledger.View = old.for_planned_refresh(stored_text, view_space, expected_vid, new_st_id, grace_ms, [col.name.clone() for col in view_cols])
+            let pop_res: Result<(u64, u64), Error> = try populate_storage_once(j, c.name, synthetic, mut new_open, new_storage_path, .None, mut lake, pool)
+            if pop_res is .Err(e) {
+                if !(e is .Ledger { error: .Unsure { .. } }) { drop_storage_best_effort(c.name, new_storage_path, mut lake, pool) }
+                fail e.clone()
+            }
+        }
+        let vt = ViewText { name: c.name.clone(), replace: true, absent: false, columns: c.columns.clone(), text: stored_text.clone(), secure: false }
+        let switch_res: Result<bool, Error> = try put_view(vt, stored_text, view_cols, .Some(old.clone()), mut lake, pool, .Some(new_st_id.clone()), grace_ms)
+        match switch_res {
+            .Ok(_) => {
+                // Verify the catalog assigned `expected_vid`; if another writer bumped version-id, sync fallback prop & refresh-state.
+                if find_view(c.name, mut lake, pool)? is .Some(now_v) && now_v.version_id != expected_vid {
+                    sync_mv_version(c.name, now_v, new_st_id, mut lake, pool)?
+                    if c.with_data {
+                        let a: Answer = refresh_materialized_view(j, c.name, .Full, mut lake, pool)?
+                        a.close()
+                    }
+                }
+                if prev_storage is .Some(osp) && osp != new_storage_path {
+                    drop_storage_best_effort(c.name, osp, mut lake, pool)
+                }
+                return
+            }
+            .Err(.Ledger { error: .Unsure { name } }) => {
+                // Uncertain view commit: leave both old and new storage tables intact.
+                fail .Ledger { error: .Unsure { name: name.clone() } }
+            }
+            .Err(.Ledger { error: .Conflict { .. } }) => {
+                drop_storage_best_effort(c.name, new_storage_path, mut lake, pool)
+            }
+            .Err(e) => {
+                drop_storage_best_effort(c.name, new_storage_path, mut lake, pool)
+                fail e.clone()
+            }
+        }
+    }
+    fail .Ledger { error: .Conflict { name: c.name.clone() } }
+}
+
+priv fn sync_mv_version(name: Vec<str>, v: ledger.View, st: ledger.StorageTable, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if in_catalog(name, lake) {
+        ledger.sync_storage_version(v, st, "", mut lake.rest, pool) catch { e => fail ledger_error(e) }
+    } else {
+        let none: Vec<catalog.Catalog> = []
+        let dir: str = whole_path(folder_of(name, lake)?)?
+        ledger.sync_storage_version(v, st, dir, mut none, pool) catch { e => fail ledger_error(e) }
+    }
+}
+
+// ---- REFRESH MATERIALIZED VIEW ----
+
+/// Output column shape of `REFRESH MATERIALIZED VIEW`.
+priv fn refresh_columns() -> (Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>) {
+    (["mode", "reason", "rows_added", "rows_removed"], [.Text, .Text, .Int, .Int], [])
+}
+
+/// Builds the single-row result of `REFRESH MATERIALIZED VIEW`.
+priv fn refresh_answer(j: Job, mode: str, reason: Option<str>, rows_added: u64, rows_removed: u64, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let l = Listing {
+        names: ["mode", "reason", "rows_added", "rows_removed"],
+        types: [.Text, .Text, .Int, .Int],
+        rows: [[
+            word(mode),
+            if reason is .Some(r) { word(r) } else { sql.Expr.Null },
+            sql.Expr.Number { text: "$rows_added" },
+            sql.Expr.Number { text: "$rows_removed" },
+        ]],
+    }
+    list_out(j, l, pool)?
+}
+
+/// Executes `REFRESH MATERIALIZED VIEW name [FULL | INCREMENTAL]`.
+priv fn refresh_materialized_view(j: Job, name: Vec<str>, mode: sql.RefreshMode, mut lake: Lake, pool: objstore.Pool, from_create: bool = false) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let since: u64 = std.sys.Clock.now()
+    let k: u64 = 0
+    while k < AMEND_TRIES || ledger.in_time(since) {
+        k += 1
+        let got: Result<(str, Option<str>, u64, u64), Error> = try refresh_once(j, name, mode, from_create, mut lake, pool)
+        match move got {
+            .Ok((res_mode, res_reason, added, removed)) => return refresh_answer(j, res_mode, res_reason, added, removed, pool)?,
+            .Err(.Ledger { error: .Conflict { .. } }) if lake.turn is .None => {
+                lake.note_loss(name)
+                ledger.wait_turn() catch { e => fail ledger_error(e) }
+            }
+            .Err(e) => fail e,
+        }
+    }
+    fail .Ledger { error: .Conflict { name: name.clone() } }
+}
+
+priv fn refresh_once(j: Job, name: Vec<str>, mode: sql.RefreshMode, from_create: bool, mut lake: Lake, pool: objstore.Pool) -> (str, Option<str>, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // 1. Record start timestamp before reading any sources.
+    let refresh_start_ms: i64 = objstore.wall_ms().to_i64()
+    // 2. Load the materialized view.
+    let found_v: Option<ledger.View> = find_view(name, mut lake, pool)?
+    if found_v is .None && lake.look_up([name.clone()], pool) { found_v = find_view(name, mut lake, pool)? }
+    let .Some(v) = found_v else {
+        if is_table_now(name, mut lake, pool)? { fail said("${std.text.join(name, ".")} is a table, not a materialized view") }
+        fail said("there is no materialized view ${std.text.join(name, ".")}")
+    }
+    let .Some(st_id) = v.storage_table else {
+        fail said("${std.text.join(name, ".")} is a view, not a materialized view")
+    }
+    // 3. Open ALL sources ONCE (masking hidden source errors on REFRESH, with `allow_grace = false` for nested MVs).
+    let vi: ViewInfo = view_at(name, v, mut lake)?
+    let (raw_opened, opened, deps, extra_caller_dep) = open_for_refresh(name, vi, j, !from_create, mut lake, pool)?
+    let caller_dep: Option<str> = if deps.caller_dep is .Some(r) { .Some(r.clone()) } else { extra_caller_dep.clone() }
+    if caller_dep is .Some(why) {
+        fail said("materialized view ${std.text.join(name, ".")} cannot be refreshed because its $why")
+    }
+    // 4. Open the storage table for commit (under MV ownership for access checks).
+    let storage_path: Vec<str> = resolve_storage_path(name, st_id, lake)
+    let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(name.clone()))
+    defer { lake.mv_owner_path = move prev_owner }
+    let storage: ledger.Open = open_rows(storage_path, mut lake, pool) catch {
+        Error.Catalog { error: .NoTable { .. } } | Error.Ledger { error: .NoTable { .. } } => {
+            fail said("storage table for materialized view ${std.text.join(name, ".")} is missing; run CREATE OR REPLACE MATERIALIZED VIEW to make a new one")
+        }
+        Error.Scan { error: .Store { error: se } } if missing_table(se) is .Some(_) => {
+            fail said("storage table for materialized view ${std.text.join(name, ".")} is missing; run CREATE OR REPLACE MATERIALIZED VIEW to make a new one")
+        }
+        e => fail e.clone()
+    }
+    if storage.table.version < 2 { fail .Unsupported { what: "refreshing a materialized view whose storage table has format version 1" } }
+    // 5. Verify output columns (count, names, order, types) still match the view schema and storage table BEFORE any refresh (`none`, incremental, or full).
+    if !from_create {
+        verify_refresh_columns(j, name, v, vi, storage, opened, mut lake, pool)?
+    }
+    // 6. Inspect current storage refresh-state (walking past `replace` snapshots).
+    let (last_state, last_context, last_snap, _) = extract_storage_refresh(storage.table, storage_path, mut lake, pool)
+    let settings: RefreshSettings = current_refresh_settings(lake)
+    let next_state = RefreshState {
+        refresh_start_timestamp_ms: refresh_start_ms,
+        view_uuid: v.uuid.clone(),
+        view_version_id: v.version_id,
+        source_states: deps.states.clone(),
+    }
+    let next_context = RefreshContext {
+        schemas: deps.schemas.clone(),
+        storage_schema_id: .Some(storage.table.schema_id),
+        settings: settings.clone(),
+    }
+    let non_det_reason: Option<str> = if deps.non_det is .Some(r) { .Some(r.clone()) } else { deps.unprovable.clone() }
+    // 7. If already fresh by rules 1–6 (no grace period!) and not explicit FULL, commit nothing.
+    if mode != .Full {
+        let mv_meta = MatViewMeta {
+            view_uuid: v.uuid.clone(),
+            version_id: v.version_id,
+            storage_table: st_id.clone(),
+            grace_period_ms: v.grace_period_ms,
+            schema_columns: v.schema_columns.clone(),
+        }
+        let (fresh_res, _) = evaluate_mv_freshness(mv_meta, .Some(storage.table.clone()), storage_path, deps, mut lake, false, refresh_start_ms, extra_caller_dep, pool)
+        if fresh_res.fresh {
+            return ("none", .None, 0, 0)
+        }
+    }
+    // 8. Try incremental refresh via the seam (unless explicit FULL).
+    let fallback_reason: Option<str> = .None
+    if mode != .Full {
+        let input = RefreshInput {
+            name: name.clone(),
+            view: v.clone(),
+            storage: storage.clone(),
+            storage_path: storage_path.clone(),
+            view_info: vi.clone(),
+            opened: raw_opened.clone(),
+            last_state: move last_state,
+            last_context: move last_context,
+            last_refresh_snap: last_snap,
+            next_state: next_state.clone(),
+            next_context: next_context.clone(),
+            settings: move settings,
+            deterministic: non_det_reason is .None,
+            non_det_reason: non_det_reason.clone(),
+            force_incremental: mode == .Incremental,
+        }
+        let inc_res: Result<IncrementalOutcome, Error> = try try_incremental_refresh(j, input, mut lake, pool)
+        match move inc_res {
+            .Ok(.Applied { rows_added, rows_removed }) => return ("incremental", .None, rows_added, rows_removed),
+            .Ok(.Fallback { reason }) => {
+                if mode == .Incremental { fail said("cannot refresh ${std.text.join(name, ".")} incrementally: $reason") }
+                fallback_reason = .Some(move reason)
+            }
+            .Err(e) => {
+                if mode == .Incremental || is_hard_refresh_error(e, pool) { fail e }
+                fallback_reason = .Some("incremental refresh failed: ${reason(e)}")
+            }
+        }
+    } else {
+        fallback_reason = .Some("FULL requested")
+    }
+    // 9. Full refresh: overwrite storage table with rows computed from the exact `opened` sources.
+    let (added, removed) = execute_full_refresh(j, name, vi, raw_opened, opened, mut storage, next_state, next_context, fallback_reason, mut lake, pool)?
+    ("full", move fallback_reason, added, removed)
+}
+
+/// Errors that must keep their normal handling (retry on conflict, or fail) even in auto refresh mode:
+/// conflicts, cancellation, memory/result/trial limits, and I/O/store/catalog/ledger/permission errors.
+priv fn is_hard_refresh_error(e: Error, pool: objstore.Pool) -> bool {
+    if pool.stopped() { return true }
+    match e {
+        .Ledger { .. } | .Catalog { .. } | .Disk { .. } | .Memory { .. }
+        | .Trial | .ResultTooLarge | .ReadOnly | .Forbidden { .. } | .Scan { .. } => true,
+        _ => false,
+    }
+}
+
+/// Populates a newly created storage table during `CREATE OR REPLACE` before switching the view.
+priv fn populate_storage_once(
+    j: Job,
+    mv_name: Vec<str>,
+    synthetic_v: ledger.View,
+    mut storage: ledger.Open,
+    storage_path: Vec<str>,
+    fallback_reason: Option<str>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let _ = storage_path
+    let prev_owner: Option<Vec<str>> = std.mem.replace<Option<Vec<str>>>(mut lake.mv_owner_path, .Some(mv_name.clone()))
+    defer { lake.mv_owner_path = move prev_owner }
+    let refresh_start_ms: i64 = objstore.wall_ms().to_i64()
+    let vi: ViewInfo = view_at(mv_name, synthetic_v, mut lake)?
+    let (raw_opened, opened, deps, extra_caller_dep) = open_for_refresh(mv_name, vi, j, false, mut lake, pool)?
+    let caller_dep: Option<str> = if deps.caller_dep is .Some(r) { .Some(r.clone()) } else { extra_caller_dep.clone() }
+    if caller_dep is .Some(why) {
+        fail said("materialized view ${std.text.join(mv_name, ".")} cannot be created because its $why")
+    }
+    let next_state = RefreshState {
+        refresh_start_timestamp_ms: refresh_start_ms,
+        view_uuid: synthetic_v.uuid.clone(),
+        view_version_id: synthetic_v.version_id,
+        source_states: deps.states.clone(),
+    }
+    let next_context = RefreshContext {
+        schemas: deps.schemas.clone(),
+        storage_schema_id: .Some(storage.table.schema_id),
+        settings: current_refresh_settings(lake),
+    }
+    execute_full_refresh(j, mv_name, vi, raw_opened, opened, mut storage, next_state, next_context, fallback_reason, mut lake, pool)?
+}
+
+/// Opens all sources of materialized view `mv_name` ONCE for a refresh:
+/// - Records `DepGraph` BEFORE resolving nested MVs (so nested MVs are recorded as `view` + their tables, never their storage tables).
+/// - Returns both `raw_opened` (before nested-MV storage substitution, used by incremental refresh and IVM full refresh)
+///   and `opened` (after strict nested-MV substitution with `allow_grace = false`).
+priv fn open_for_refresh(
+    mv_name: Vec<str>,
+    vi: ViewInfo,
+    j: Job,
+    mask_sources: bool,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> (Vec<TableInfo>, Vec<TableInfo>, DepGraph, Option<str>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let q: sql.Query = sql.Query { zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone(), ..vi.query.clone() }
+    let wrapper = TableInfo {
+        path: mv_name.clone(),
+        table: tabular.Table { location: "", version: 2, fields: [], past: [], specs: [], snapshot: .None, aliases: [] },
+        view: [ViewInfo { matview: .None, ..vi.clone() }],
+        origin: if mask_sources { origin_for_path(mv_name, lake) } else { .Builtin },
+    }
+    let (tables, storage_map) = open_all_for_view(wrapper, j.text, j.limits, mut lake, pool)?
+    // Collect dependency graph BEFORE switching any nested MV to its storage table!
+    let deps: DepGraph = collect_mv_deps(0, tables, lake)
+    let extra_caller_dep: Option<str> = if deps.caller_dep is .None && deps.maybe_user {
+        if probe_uses_caller(vi, tables, lake) { .Some("query depends on caller (user)") } else { .None }
+    } else { .None }
+    let raw_opened: Vec<TableInfo> = tables.clone()
+    // Resolve nested MVs STRICTLY (`allow_grace = false`), starting from `wrapper`'s direct children.
+    let inner_names: Names = names_in(q)
+    let qualified_outer = Names { paths: [], calls: [], numbered: false }
+    for n in inner_names.paths {
+        if is_file(n) { continue }
+        let full: Vec<str> = vi.front(n)
+        full.append_cloned(n)
+        if !qualified_outer.paths.contains(full) { qualified_outer.paths.push(move full) }
+    }
+    let _ = resolve_matviews(qualified_outer, mut tables, storage_map, mut lake, pool, false)
+    (move raw_opened, move tables, move deps, move extra_caller_dep)
+}
+
+/// Counts live rows currently in `storage` (for `rows_removed` of full refresh).
+priv fn count_storage_rows(j: Job, storage: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Some(snap) = storage.table.snapshot else { return 0 }
+    // Fast exact path when the snapshot has no delete files and summary reports total-records.
+    let live: ledger.Contents = ledger.contents(storage, pool) catch { e => fail ledger_error(e) }
+    if live.deletes.len() == 0 {
+        let total: i64 = 0
+        for h in live.data { total += h.file.rows }
+        return std.num.max(total, 0).to_u64()
+    }
+    // With position or equality deletes, run `SELECT count(*)` over the pinned storage snapshot.
+    let _ = snap
+    let dummy: Vec<str> = ["\0mv_old"]
+    let q: sql.Query = sql.select_from([named_item(.Call { call: sql.Call { name: "count", args: [], at: 0, star: true } }, "n")], [sql.TableRef.Table { path: dummy.clone(), alias: "", columns: [], at: 0 }], [])
+    let ts: Vec<TableInfo> = [TableInfo { path: move dummy, table: storage.table.clone(), origin: .Builtin }]
+    let s: Statement = optimize(bind_with_tables(q, mut ts, [], [], lake.now(), exec.Luck.seeded(0), false, lake.caller, [], [], .None, lake.pg_wire) catch { e => fail located(j.text, e) }, j.limits.scan)
+    let p = Prepared { statement: move s, tables: move ts }
+    let a: Answer = p.run_within(pool, j.limits.scan, j.limits.memory, j.limits.dir)?
+    let n: u64 = if a.rows() > 0 && !a.is_null(0, 0) { std.num.max(a.column(0).vals[0], 0).to_u64() } else { 0 }
+    a.close()
+    n
+}
+
+/// Runs a full streaming refresh over the ALREADY-OPENED `opened` sources and commits one `overwrite`
+/// snapshot to `storage` (always committing even when 0 rows before and 0 rows after).
+/// For Class A/B views whose storage table carries hidden IVM state columns, populates visible + hidden
+/// columns together and orders rows by group keys so subsequent incremental refreshes prune storage files.
+priv fn execute_full_refresh(
+    j: Job,
+    mv_name: Vec<str>,
+    vi: ViewInfo,
+    raw_opened: Vec<TableInfo>,
+    opened: Vec<TableInfo>,
+    mut storage: ledger.Open,
+    next_state: RefreshState,
+    next_context: RefreshContext,
+    fallback_reason: Option<str>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let old_rows: u64 = count_storage_rows(j, storage, mut lake, pool)?
+    let fields: Vec<tabular.Field> = []
+    let p: Prepared = if try_build_ivm_full_stmt(j, mv_name, raw_opened, storage, lake) is .Some((ivm_s, ivm_tables)) {
+        fields = columns_in(storage)
+        Prepared { statement: Statement { by_number: .Some([]), ..optimize(ivm_s, j.limits.scan) }, tables: move ivm_tables }
+    } else {
+        // Prepare the filling query bound directly against `opened` (NEVER re-opening sources!).
+        let target_cols: Vec<str> = if vi.matview is .Some(mv) && mv.schema_columns.len() > 0 && mv.schema_columns.len() < storage.table.fields.filter(|x: tabular.Field| -> bool { !x.inside }).len() {
+            mv.schema_columns.clone()
+        } else {
+            []
+        }
+        let f: Filling = filling(storage, target_cols, false, mut lake, pool)?
+        fields = f.fields.clone()
+        let outer_q: sql.Query = whole_of(mv_name)
+        let q: sql.Query = with_defaults(outer_q, f) catch { e => fail located(j.text, e) }
+        q = into_columns(with_columns(q, f), f)
+        q.zone = j.zone.clone()
+        q.arrows = j.arrows
+        q.collation = j.collation.clone()
+        let tables: Vec<TableInfo> = opened.clone()
+        let names: Names = names_in(vi.query)
+        let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, j.text, [], mut lake, pool, j.limits.scan)?
+        let need_reg: bool = query_uses_regclass(q, tables, [], lake) || regclass_in_filling(f)
+        let regclasses: Option<str> = maybe_regclasses(need_reg, mut lake, pool)?
+        let now: i64 = lake.now()
+        if has_pending(tables) {
+            let probe: Statement = bind_into(q, tables, [], f, Returned { items: [], table: "", schema: [] }, now, exec.Luck.seeded(0), pivots, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
+            let opt_probe: Statement = optimize(probe)
+            let _ = resolve_pending(opt_probe, mut tables, mut lake, pool, j.limits)?
+        }
+        let s: Statement = bind_into(q, tables, [], f, Returned { items: [], table: "", schema: [] }, now, lake.lucky(), pivots, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
+        lake.sow(s)
+        s.numbers = lake.numbering()
+        Prepared { statement: Statement { by_number: .Some([]), ..optimize(s, j.limits.scan) }, tables: move tables }
+    }
+    lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(j.text, e) }
+
+    // Stream rows to new Parquet files under `--memory`.
+    let shape: Layout = layout_of(storage)?
+    shape.sorted = filed_order(p.statement, fields.len())
+    shape.follow_table(storage, fields)?
+    let k: FileSink = FileSink.new(shape, fields, Picked {})?
+    k.fit(j)
+    let ran: Result<u64, Error> = try pour_into(j, storage, p, fields, mut k, pool)
+    if ran is .Err(e) {
+        k.undo(pool)
+        fail e.clone()
+    }
+    let (added, unsent) = k.finish_unsent(pool) catch { e => { k.undo(pool); fail e } }
+    let n: u64 = ran.ok() ?? 0
+    // Build static overwrite work; UNLIKE INSERT OVERWRITE, ALWAYS commit even when empty before & after.
+    let notes: Vec<(str, str)> = [
+        (REFRESH_STATE_KEY, next_state.encode()),
+        (REFRESH_CONTEXT_KEY, next_context.encode()),
+        (REFRESH_MODE_KEY, "full"),
+    ]
+    if fallback_reason is .Some(r) { notes.push((REFRESH_REASON_KEY, r.clone())) }
+    let work = ledger.Work {
+        operation: "overwrite",
+        added: move added,
+        spec_id: storage.spec_id(),
+        all: true,
+        pinned: true,
+        notes: move notes,
+    }
+    commit_files(mut storage, work, move unsent, mut lake, pool) catch { e => {
+        if !(e is .Ledger { error: .Unsure { .. } }) { k.undo(pool) }
+        fail e.clone()
+    } }
+    (n, old_rows)
+}
+
+// ---- DROP MATERIALIZED VIEW ----
+
+/// Drops materialized view `name` (view first, then storage table). Fails if `name` is a plain view or table.
+priv fn drop_materialized_view(name: Vec<str>, absent: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_commit_own(lake, name)?
+    forget_parsed_view(mut lake, "view:${lake.key(name)}")
+    let found: Option<ledger.View> = find_view(name, mut lake, pool)?
+    if found is .None && lake.look_up([name.clone()], pool) { found = find_view(name, mut lake, pool)? }
+    let .Some(v) = found else {
+        if is_table_now(name, mut lake, pool)? { fail said("${std.text.join(name, ".")} is a table, not a materialized view; use DROP TABLE") }
+        if absent { return }
+        fail said("there is no materialized view ${std.text.join(name, ".")}")
+    }
+    let .Some(st) = v.storage_table else {
+        fail said("${std.text.join(name, ".")} is a view, not a materialized view; use DROP VIEW")
+    }
+    let storage_path: Vec<str> = resolve_storage_path(name, st, lake)
+    // Drop the view first, then its storage table.
+    let _ = drop_view_only(name, mut lake, pool)?
+    drop_storage_best_effort(name, storage_path, mut lake, pool)
+}

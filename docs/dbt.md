@@ -150,7 +150,7 @@ The settings apply when a table is created or replaced. For an incremental model
 
 - **dbt 2**: Its adapters are compiled into the dbt binary, so it can't load this package.
 - **Grants**: The `grants` config is an error. Permissions belong to the Iceberg catalog.
-- **Models**: Python models, materialized views, and models of type `function` aren't supported. `dbt clone` creates views, since Iceberg has no copies of tables that share files.
+- **Models**: Python models, the dbt `materialized_view` materialization (iceblood itself supports SQL [materialized views](tables.md#materialized-views)), and models of type `function` aren't supported. `dbt clone` creates views, since Iceberg has no copies of tables that share files.
 - **Transactions**: A model is one commit or one transaction, but statements in hooks and in `run-operation` commit one by one.
 - **Servers**: A server has no temporary tables. Strategies that need one use a table called `<model>__dbt_tmp` in the same schema and drop it afterwards. `SET` in a `sql_header` isn't available.
 - **Folders**: `dbt-iceblood` names tables without the database, `schema.table`. SQL written by hand should do the same, since iceblood 0.1 takes `iceberg.schema.table` only in some statements there. Tables and views in a folder in object storage can't be renamed, and those in a local folder only with iceblood 0.3 or later. One transaction can change only one of them.

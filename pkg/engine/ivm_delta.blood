@@ -1,0 +1,1168 @@
+/// Delta plan generation for incremental materialized view refresh.
+///
+/// Builds bound `Plan` trees for:
+/// - Linear query deltas `d(P)` with telescoping n-way inner/cross joins `(dL x R_old) + (L_new x dR)`,
+///   `UNION ALL`, filters, projections, `UNNEST`, and v3 row-id early pair dropping.
+/// - Affected-key collection for Class B (`RecomputeGroups`), including outer/semi/anti joins
+///   (`keys(dL) UNION keys(L_old JOIN dR) UNION keys(L_new JOIN dR)`).
+/// - Restricted recomputation for Class B (inserting a `Semi` join on the affected keys directly
+///   below `Aggregate`/`Window`, using `=` when non-null for full runtime-filter pushdown and
+///   `IS NOT DISTINCT FROM` when NULLs occur).
+/// - Full-refresh statement augmentation with hidden Class A / Class B auxiliary columns.
+namespace engine
+
+/// Allocates a fresh column ID in `cols` copying `info`.
+priv fn alloc_col(mut cols: Vec<ColumnInfo>, move info: ColumnInfo) -> u64 {
+    let id: u64 = cols.len()
+    cols.push(move info)
+    id
+}
+
+/// Allocates a fresh simple column ID in `cols`.
+priv fn fresh_col(mut cols: Vec<ColumnInfo>, name: str, typ: exec.Type) -> u64 {
+    alloc_col(mut cols, ColumnInfo { name: name.clone(), typ: typ })
+}
+
+/// Remaps every column reference inside `e` via `m`.
+priv fn remap_ex_map(e: exec.Ex, m: Map<u64, u64>) -> exec.Ex {
+    if e.op == .Col {
+        let cur: u64 = e.v.to_u64()
+        let next: u64 = m.lookup(cur) ?? cur
+        return exec.Ex { v: next.to_i64(), ..e.clone() }
+    }
+    let out: exec.Ex = e.clone()
+    for a in mut out.args { a = remap_ex_map(a, m) }
+    out
+}
+
+priv fn remap_ex_list(xs: Vec<exec.Ex>, m: Map<u64, u64>) -> Vec<exec.Ex> {
+    [remap_ex_map(x, m) for x in xs]
+}
+
+priv fn remap_id(id: u64, m: Map<u64, u64>) -> u64 { m.lookup(id) ?? id }
+
+priv fn remap_ids(ids: Vec<u64>, m: Map<u64, u64>) -> Vec<u64> { [remap_id(id, m) for id in ids] }
+
+priv fn remap_sort_keys(ks: Vec<exec.SortKey>, m: Map<u64, u64>) -> Vec<exec.SortKey> {
+    [exec.SortKey { id: remap_id(k.id, m), descending: k.descending, nulls_first: k.nulls_first } for k in ks]
+}
+
+/// Clones `p` with fresh unique column IDs for every output and internal expression.
+/// Returns `(cloned_plan, map_from_old_id_to_new_id)`.
+pub fn clone_plan_fresh(p: Plan, mut cols: Vec<ColumnInfo>) -> (Plan, Map<u64, u64>) {
+    let m: Map<u64, u64> = Map.new()
+    let out: Plan = clone_plan_into(p, mut m, mut cols, .None)
+    (move out, move m)
+}
+
+/// Clones `p` with fresh column IDs, optionally rewriting every `Plan.Scan.table` using `table_remap`.
+priv fn clone_plan_into(p: Plan, mut m: Map<u64, u64>, mut cols: Vec<ColumnInfo>, table_remap: Option<Map<u64, u64>>) -> Plan {
+    match p {
+        .One => .One,
+        .Rows { ids, rows } => {
+            let new_ids: Vec<u64> = []
+            for id in ids {
+                let nid: u64 = alloc_col(mut cols, cols[id].clone())
+                m.insert(id, nid)
+                new_ids.push(nid)
+            }
+            let new_rows: Vec<Vec<exec.Ex>> = [remap_ex_list(r, m) for r in rows]
+            .Rows { ids: move new_ids, rows: move new_rows }
+        }
+        .Held { table, ids, fields } => {
+            let new_ids: Vec<u64> = []
+            for id in ids {
+                let nid: u64 = alloc_col(mut cols, cols[id].clone())
+                m.insert(id, nid)
+                new_ids.push(nid)
+            }
+            let t_idx: u64 = if table_remap is .Some(tm) { tm.lookup(table) ?? table } else { table }
+            .Held { table: t_idx, ids: move new_ids, fields: fields.clone() }
+        }
+        .Scan { table, ids, fields, filter, extra } => {
+            let new_ids: Vec<u64> = []
+            for id in ids {
+                let nid: u64 = alloc_col(mut cols, cols[id].clone())
+                m.insert(id, nid)
+                new_ids.push(nid)
+            }
+            let new_extra: Vec<(u64, u64)> = []
+            for (eid, f) in extra {
+                let nid: u64 = alloc_col(mut cols, cols[eid].clone())
+                m.insert(eid, nid)
+                new_extra.push((nid, f))
+            }
+            let new_filter: Vec<exec.Ex> = remap_ex_list(filter, m)
+            let t_idx: u64 = if table_remap is .Some(tm) { tm.lookup(table) ?? table } else { table }
+            .Scan { table: t_idx, ids: move new_ids, fields: fields.clone(), filter: move new_filter, extra: move new_extra }
+        }
+        .Filter { input, all } => {
+            let below: Plan = clone_plan_into(input, mut m, mut cols, table_remap)
+            .Filter { input: move below, all: remap_ex_list(all, m) }
+        }
+        .Project { input, items } => {
+            let below: Plan = clone_plan_into(input, mut m, mut cols, table_remap)
+            let new_items: Vec<(u64, exec.Ex)> = []
+            for (id, e) in items {
+                let re: exec.Ex = remap_ex_map(e, m)
+                let nid: u64 = alloc_col(mut cols, cols[id].clone())
+                m.insert(id, nid)
+                new_items.push((nid, move re))
+            }
+            .Project { input: move below, items: move new_items }
+        }
+        .Join { left, right, join } => {
+            let l: Plan = clone_plan_into(left, mut m, mut cols, table_remap)
+            let r: Plan = clone_plan_into(right, mut m, mut cols, table_remap)
+            let j: JoinInfo = join.clone()
+            j.on = remap_ex_list(j.on, m)
+            if j.kind == .Mark {
+                let nid: u64 = alloc_col(mut cols, cols[j.mark].clone())
+                m.insert(j.mark, nid)
+                j.mark = nid
+            }
+            .Join { left: move l, right: move r, join: move j }
+        }
+        .Aggregate { input, agg } => {
+            let below: Plan = clone_plan_into(input, mut m, mut cols, table_remap)
+            let new_keys: Vec<(u64, exec.Ex)> = []
+            for (id, e) in agg.keys {
+                let re: exec.Ex = remap_ex_map(e, m)
+                let nid: u64 = alloc_col(mut cols, cols[id].clone())
+                m.insert(id, nid)
+                new_keys.push((nid, move re))
+            }
+            let new_aggs: Vec<exec.Agg> = []
+            for a in agg.aggs {
+                let na: exec.Agg = a.clone()
+                na.arg = remap_ex_list(na.arg, m)
+                na.filter = remap_ex_list(na.filter, m)
+                let nid: u64 = alloc_col(mut cols, cols[a.id].clone())
+                m.insert(a.id, nid)
+                na.id = nid
+                new_aggs.push(move na)
+            }
+            let new_grp: Vec<(u64, u64)> = []
+            for (id, pos) in agg.grouping {
+                let nid: u64 = alloc_col(mut cols, cols[id].clone())
+                m.insert(id, nid)
+                new_grp.push((nid, pos))
+            }
+            .Aggregate { input: move below, agg: AggInfo { keys: move new_keys, aggs: move new_aggs, sets: agg.sets.clone(), grouping: move new_grp } }
+        }
+        .Window { input, calls } => {
+            let below: Plan = clone_plan_into(input, mut m, mut cols, table_remap)
+            let new_calls: Vec<exec.WindowCall> = []
+            for c in calls {
+                let nc: exec.WindowCall = c.clone()
+                nc.args = remap_ids(nc.args, m)
+                nc.fallback = remap_ids(nc.fallback, m)
+                nc.partition = remap_ids(nc.partition, m)
+                nc.order = remap_sort_keys(nc.order, m)
+                nc.offsets = remap_ids(nc.offsets, m)
+                nc.keep = remap_ids(nc.keep, m)
+                nc.rank = remap_ids(nc.rank, m)
+                let nid: u64 = alloc_col(mut cols, cols[c.id].clone())
+                m.insert(c.id, nid)
+                nc.id = nid
+                new_calls.push(move nc)
+            }
+            .Window { input: move below, calls: move new_calls }
+        }
+        .Sort { input, keys, limit, offset } => {
+            let below: Plan = clone_plan_into(input, mut m, mut cols, table_remap)
+            .Sort { input: move below, keys: remap_sort_keys(keys, m), limit: limit, offset: offset }
+        }
+        .Unnest { input, lists, ids, place, keep } => {
+            let below: Plan = clone_plan_into(input, mut m, mut cols, table_remap)
+            let new_lists: Vec<exec.Ex> = remap_ex_list(lists, m)
+            let new_ids: Vec<u64> = []
+            for id in ids {
+                let nid: u64 = alloc_col(mut cols, cols[id].clone())
+                m.insert(id, nid)
+                new_ids.push(nid)
+            }
+            .Unnest { input: move below, lists: move new_lists, ids: move new_ids, place: place, keep: keep }
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            let l: Plan = clone_plan_into(left, mut m, mut cols, table_remap)
+            let l_mapped: Vec<u64> = remap_ids(left_ids, m)
+            let r: Plan = clone_plan_into(right, mut m, mut cols, table_remap)
+            let r_mapped: Vec<u64> = remap_ids(right_ids, m)
+            let new_ids: Vec<u64> = []
+            for id in ids {
+                let nid: u64 = alloc_col(mut cols, cols[id].clone())
+                m.insert(id, nid)
+                new_ids.push(nid)
+            }
+            .Set { kind: kind, left: move l, right: move r, ids: move new_ids, left_ids: move l_mapped, right_ids: move r_mapped }
+        }
+        _ => p.clone(),
+    }
+}
+
+// ---- Section 2: Signed Delta Plan Builder ----
+
+/// State for constructing delta and old/new state plans over a view's source deltas.
+pub struct DeltaBuilder {
+    /// Original view's `TableInfo`s, indexed by original `Plan.Scan.table`.
+    pub orig_tables: Vec<TableInfo>,
+    /// Extracted `SourceDelta` for each index in `orig_tables` (`.None` for non-scanned slots).
+    pub deltas: Vec<Option<SourceDelta>>,
+    /// Synthetic `TableInfo`s accumulated for the generated plan.
+    pub tables: Vec<TableInfo> = [],
+    /// Column table accumulated for the generated plan.
+    pub cols: Vec<ColumnInfo>,
+    /// Cached `tables` index for `old` and `new` snapshots of each original table index.
+    priv old_slot: Map<u64, u64> = Map.new(),
+    priv new_slot: Map<u64, u64> = Map.new(),
+}
+
+pub fn DeltaBuilder.new(orig_tables: Vec<TableInfo>, deltas: Vec<Option<SourceDelta>>, cols: Vec<ColumnInfo>) -> DeltaBuilder {
+    DeltaBuilder { orig_tables: orig_tables.clone(), deltas: deltas.clone(), tables: [], cols: cols.clone() }
+}
+
+/// Ensures `tables` has an entry for original table `orig_idx` at its old (`!use_new`) or new (`use_new`) snapshot.
+priv fn DeltaBuilder.state_slot(mut b: DeltaBuilder, orig_idx: u64, use_new: bool) -> u64 {
+    if use_new {
+        if b.new_slot.lookup(orig_idx) is .Some(slot) { return slot }
+    } else {
+        if b.old_slot.lookup(orig_idx) is .Some(slot) { return slot }
+    }
+    let slot: u64 = b.tables.len()
+    let info: TableInfo = match b.deltas[orig_idx] {
+        .Some(sd) => {
+            if use_new {
+                let only: Option<Vec<tabular.Entry>> = if sd.new_snap is .None { .Some([]) } else { .None }
+                TableInfo { path: ["\0ivm_new_$slot"], table: sd.new_table.clone(), only: move only, origin: b.orig_tables[orig_idx].origin.clone() }
+            } else {
+                let only: Option<Vec<tabular.Entry>> = if sd.old_snap is .None { .Some([]) } else { .None }
+                TableInfo { path: ["\0ivm_old_$slot"], table: sd.old_table.clone(), only: move only, origin: b.orig_tables[orig_idx].origin.clone() }
+            }
+        }
+        .None => b.orig_tables[orig_idx].clone(),
+    }
+    b.tables.push(move info)
+    if use_new { b.new_slot.insert(orig_idx, slot) } else { b.old_slot.insert(orig_idx, slot) }
+    slot
+}
+
+/// Clones `p` at either the old (`use_new = false`) or new (`use_new = true`) snapshots of all sources.
+pub fn DeltaBuilder.clone_at_state(mut b: DeltaBuilder, p: Plan, use_new: bool) -> (Plan, Map<u64, u64>) {
+    let remap: Map<u64, u64> = Map.new()
+    collect_state_slots(mut b, p, use_new, mut remap)
+    let m: Map<u64, u64> = Map.new()
+    let cloned: Plan = clone_plan_into(p, mut m, mut b.cols, .Some(remap))
+    (move cloned, move m)
+}
+
+priv fn collect_state_slots(mut b: DeltaBuilder, p: Plan, use_new: bool, mut remap: Map<u64, u64>) {
+    if p is .Scan { table, .. } {
+        if remap.lookup(table) is .None {
+            let slot: u64 = b.state_slot(table, use_new)
+            remap.insert(table, slot)
+        }
+        return
+    }
+    for child in p.inputs() { collect_state_slots(mut b, child, use_new, mut remap) }
+}
+
+/// Whether any `Plan.Scan` under `p` refers to a source with a non-empty delta.
+pub fn DeltaBuilder.has_change(b: DeltaBuilder, p: Plan) -> bool {
+    if p is .Scan { table, .. } {
+        return match b.deltas[table] {
+            .Some(sd) => !sd.unchanged && sd.slices.len() > 0,
+            .None => false,
+        }
+    }
+    for child in p.inputs() { if b.has_change(child) { return true } }
+    false
+}
+
+/// Signed delta result for a linear subplan: `(plan, orig_to_delta_col_map, sign_col_id)`.
+pub struct DeltaPlan {
+    pub plan: Plan,
+    pub map: Map<u64, u64>,
+    pub sign_id: u64,
+}
+
+/// Builds the signed delta plan `d(p)` for a linear plan `p`.
+/// Returns `.None` when no source under `p` changed.
+pub fn DeltaBuilder.linear_delta(mut b: DeltaBuilder, p: Plan) -> Option<DeltaPlan> {
+    if !b.has_change(p) { return .None }
+    match p {
+        .One | .Rows { .. } => .None,
+        .Scan { table, ids, fields, filter, extra } => b.scan_delta(table, ids, fields, filter, extra),
+        .Filter { input, all } => {
+            let d: DeltaPlan = b.linear_delta(input)?
+            let f: Plan = Plan.Filter { input: move d.plan, all: remap_ex_list(all, d.map) }
+            .Some(DeltaPlan { plan: move f, map: d.map, sign_id: d.sign_id })
+        }
+        .Project { input, items } => {
+            let d: DeltaPlan = b.linear_delta(input)?
+            let new_items: Vec<(u64, exec.Ex)> = []
+            let next_map: Map<u64, u64> = d.map.clone()
+            for (id, e) in items {
+                let re: exec.Ex = remap_ex_map(e, d.map)
+                let nid: u64 = alloc_col(mut b.cols, b.cols[id].clone())
+                next_map.insert(id, nid)
+                new_items.push((nid, move re))
+            }
+            new_items.push((d.sign_id, exec.Ex.col(d.sign_id, .Int)))
+            let proj: Plan = Plan.Project { input: move d.plan, items: move new_items }
+            .Some(DeltaPlan { plan: move proj, map: move next_map, sign_id: d.sign_id })
+        }
+        .Sort { input, .. } => b.linear_delta(input),
+        .Unnest { input, lists, ids, place, keep } => {
+            let d: DeltaPlan = b.linear_delta(input)?
+            let new_lists: Vec<exec.Ex> = remap_ex_list(lists, d.map)
+            let new_ids: Vec<u64> = []
+            let next_map: Map<u64, u64> = d.map.clone()
+            for id in ids {
+                let nid: u64 = alloc_col(mut b.cols, b.cols[id].clone())
+                next_map.insert(id, nid)
+                new_ids.push(nid)
+            }
+            let un: Plan = Plan.Unnest { input: move d.plan, lists: move new_lists, ids: move new_ids, place: place, keep: keep }
+            .Some(DeltaPlan { plan: move un, map: move next_map, sign_id: d.sign_id })
+        }
+        .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } => {
+            let dl: Option<DeltaPlan> = b.linear_delta(left)
+            let dr: Option<DeltaPlan> = b.linear_delta(right)
+            match (move dl, move dr) {
+                (.None, .None) => .None,
+                (.Some(a), .None) => .Some(b.project_union_branch(move a, ids, left_ids)),
+                (.None, .Some(c)) => .Some(b.project_union_branch(move c, ids, right_ids)),
+                (.Some(a), .Some(c)) => .Some(b.union_two_deltas(move a, left_ids, move c, right_ids, ids)),
+            }
+        }
+        .Join { left, right, join } if join.kind == .Inner => {
+            // Telescoping join: d(L x R) = (dL x R_old) UNION ALL (L_new x dR).
+            let out_ids: Vec<u64> = left.outputs()
+            out_ids.append_copy(right.outputs())
+            let t1: Option<DeltaPlan> = if b.linear_delta(left) is .Some(dl) {
+                let (r_old, rm) = b.clone_at_state(right, false)
+                let both: Map<u64, u64> = merge_maps(dl.map, rm)
+                let j: JoinInfo = JoinInfo { on: remap_ex_list(join.on, both), ..join.clone() }
+                // Put dL on the right (build) side so its small key set filters the scan of R_old.
+                let jp: Plan = Plan.Join { left: move r_old, right: move dl.plan, join: move j }
+                .Some(DeltaPlan { plan: move jp, map: move both, sign_id: dl.sign_id })
+            } else { .None }
+            let t2: Option<DeltaPlan> = if b.linear_delta(right) is .Some(dr) {
+                let (l_new, lm) = b.clone_at_state(left, true)
+                let both: Map<u64, u64> = merge_maps(lm, dr.map)
+                let j: JoinInfo = JoinInfo { on: remap_ex_list(join.on, both), ..join.clone() }
+                let jp: Plan = Plan.Join { left: move l_new, right: move dr.plan, join: move j }
+                .Some(DeltaPlan { plan: move jp, map: move both, sign_id: dr.sign_id })
+            } else { .None }
+            match (move t1, move t2) {
+                (.None, .None) => .None,
+                (.Some(a), .None) => .Some(move a),
+                (.None, .Some(c)) => .Some(move c),
+                (.Some(a), .Some(c)) => .Some(b.union_two_deltas(move a, out_ids, move c, out_ids, out_ids)),
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Builds the signed delta scan for a single `Plan.Scan`, preserving scan filters for file pruning,
+/// and applying v3 row-id early cancellation when rewritten files exist in both before and after.
+priv fn DeltaBuilder.scan_delta(mut b: DeltaBuilder, orig_table: u64, ids: Vec<u64>, fields: Vec<u64>, filter: Vec<exec.Ex>, extra: Vec<(u64, u64)>) -> Option<DeltaPlan> {
+    let .Some(sd) = b.deltas[orig_table] else { return .None }
+    if sd.unchanged || sd.slices.len() == 0 { return .None }
+
+    if sd.v3_rewritten && sd.old_seq is .Some(old_seq) {
+        if b.scan_delta_v3_dedup(orig_table, sd, old_seq, ids, fields, filter, extra) is .Some(dp) {
+            return .Some(move dp)
+        }
+    }
+
+    let parts: Vec<DeltaPlan> = []
+    for sl in sd.slices {
+        if sl.files.len() == 0 { continue }
+        parts.push(b.one_slice_scan(orig_table, sl, ids, fields, filter, extra))
+    }
+    if parts.len() == 0 { return .None }
+    .Some(b.union_delta_list(move parts, ids))
+}
+
+priv fn DeltaBuilder.one_slice_scan(mut b: DeltaBuilder, orig_table: u64, sl: DeltaSlice, ids: Vec<u64>, fields: Vec<u64>, filter: Vec<exec.Ex>, extra: Vec<(u64, u64)>) -> DeltaPlan {
+    let slot: u64 = b.tables.len()
+    let orig_origin: TableOrigin = b.orig_tables[orig_table].origin.clone()
+    b.tables.push(TableInfo {
+        path: ["\0ivm_d_$slot"],
+        table: sl.table.clone(),
+        only: .Some(sl.files.clone()),
+        origin: move orig_origin,
+    })
+    let m: Map<u64, u64> = Map.new()
+    let new_ids: Vec<u64> = []
+    for id in ids {
+        let nid: u64 = alloc_col(mut b.cols, b.cols[id].clone())
+        m.insert(id, nid)
+        new_ids.push(nid)
+    }
+    let new_extra: Vec<(u64, u64)> = []
+    for (eid, f) in extra {
+        let nid: u64 = alloc_col(mut b.cols, b.cols[eid].clone())
+        m.insert(eid, nid)
+        new_extra.push((nid, f))
+    }
+    let scan_plan: Plan = Plan.Scan {
+        table: slot,
+        ids: new_ids.clone(),
+        fields: fields.clone(),
+        filter: remap_ex_list(filter, m),
+        extra: move new_extra,
+    }
+    let sign_id: u64 = fresh_col(mut b.cols, "_ivm_sign", .Int)
+    let proj_items: Vec<(u64, exec.Ex)> = [(nid, exec.Ex.col(nid, b.cols[nid].typ)) for nid in new_ids]
+    proj_items.push((sign_id, exec.Ex.int(sl.sign)))
+    DeltaPlan {
+        plan: Plan.Project { input: move scan_plan, items: move proj_items },
+        map: move m,
+        sign_id: sign_id,
+    }
+}
+
+/// Drops unchanged v3 rewritten row pairs `(-1, +1)` early using `(_row_id, _last_updated_sequence_number)`
+/// when both `-1` and `+1` rewritten slices exist on a v3 table.
+priv fn DeltaBuilder.scan_delta_v3_dedup(
+    mut b: DeltaBuilder,
+    orig_table: u64,
+    sd: SourceDelta,
+    old_seq: i64,
+    ids: Vec<u64>,
+    fields: Vec<u64>,
+    filter: Vec<exec.Ex>,
+    extra: Vec<(u64, u64)>,
+) -> Option<DeltaPlan> {
+    let before_slices: Vec<DeltaSlice> = [s.clone() for s in sd.slices if s.sign < 0 && s.files.len() > 0]
+    let after_slices: Vec<DeltaSlice> = [s.clone() for s in sd.slices if s.sign > 0 && s.files.len() > 0]
+    if before_slices.len() == 0 || after_slices.len() == 0 { return .None }
+
+    // Build `(plan, map, rid_id, seq_id)` for before and after, then anti-join on `(rid, seq)` where `seq <= old_seq`.
+    let (b_plan, b_map, b_rid, b_seq) = b.v3_side_union(orig_table, before_slices, ids, fields, filter, extra)?
+    let (a_plan, a_map, a_rid, a_seq) = b.v3_side_union(orig_table, after_slices, ids, fields, filter, extra)?
+
+    // Keys from `after` that are unchanged candidates (`rid IS NOT NULL AND seq <= old_seq`).
+    let (a_keys_plan, a_keys_map) = clone_plan_fresh(a_plan, mut b.cols)
+    let ak_rid: u64 = remap_id(a_rid, a_keys_map)
+    let ak_seq: u64 = remap_id(a_seq, a_keys_map)
+    let a_unchanged: Plan = Plan.Filter {
+        input: move a_keys_plan,
+        all: [
+            exec.Ex.not(exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(ak_rid, .Int))),
+            exec.Ex.call2(.LessEq, .Bool, exec.Ex.col(ak_seq, .Int), exec.Ex.int(old_seq)),
+        ],
+    }
+
+    // Keys from `before` that are unchanged candidates (`rid IS NOT NULL AND seq <= old_seq`).
+    let (b_keys_plan, b_keys_map) = clone_plan_fresh(b_plan, mut b.cols)
+    let bk_rid: u64 = remap_id(b_rid, b_keys_map)
+    let bk_seq: u64 = remap_id(b_seq, b_keys_map)
+    let b_unchanged: Plan = Plan.Filter {
+        input: move b_keys_plan,
+        all: [
+            exec.Ex.not(exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(bk_rid, .Int))),
+            exec.Ex.call2(.LessEq, .Bool, exec.Ex.col(bk_seq, .Int), exec.Ex.int(old_seq)),
+        ],
+    }
+
+    // Drop pairs from `before` that match an unchanged row in `after`.
+    let b_anti: Plan = Plan.Join {
+        left: move b_plan,
+        right: move a_unchanged,
+        join: JoinInfo {
+            kind: .Anti,
+            on: [
+                exec.Ex.eq(exec.Ex.col(b_rid, .Int), exec.Ex.col(ak_rid, .Int)),
+                exec.Ex.eq(exec.Ex.col(b_seq, .Int), exec.Ex.col(ak_seq, .Int)),
+            ],
+        },
+    }
+    let b_sign: u64 = fresh_col(mut b.cols, "_ivm_sign", .Int)
+    let b_items: Vec<(u64, exec.Ex)> = [(remap_id(id, b_map), exec.Ex.col(remap_id(id, b_map), b.cols[id].typ)) for id in ids]
+    b_items.push((b_sign, exec.Ex.int(-1)))
+    let b_dp = DeltaPlan { plan: Plan.Project { input: move b_anti, items: move b_items }, map: move b_map, sign_id: b_sign }
+
+    // Drop pairs from `after` that match an unchanged row in `before`.
+    let a_anti: Plan = Plan.Join {
+        left: move a_plan,
+        right: move b_unchanged,
+        join: JoinInfo {
+            kind: .Anti,
+            on: [
+                exec.Ex.eq(exec.Ex.col(a_rid, .Int), exec.Ex.col(bk_rid, .Int)),
+                exec.Ex.eq(exec.Ex.col(a_seq, .Int), exec.Ex.col(bk_seq, .Int)),
+            ],
+        },
+    }
+    let a_sign: u64 = fresh_col(mut b.cols, "_ivm_sign", .Int)
+    let a_items: Vec<(u64, exec.Ex)> = [(remap_id(id, a_map), exec.Ex.col(remap_id(id, a_map), b.cols[id].typ)) for id in ids]
+    a_items.push((a_sign, exec.Ex.int(1)))
+    let a_dp = DeltaPlan { plan: Plan.Project { input: move a_anti, items: move a_items }, map: move a_map, sign_id: a_sign }
+
+    .Some(b.union_two_deltas(move b_dp, ids, move a_dp, ids, ids))
+}
+
+/// Scans `slices` with v3 virtual columns `_row_id` and `_last_updated_sequence_number` projected alongside `ids`.
+priv fn DeltaBuilder.v3_side_union(
+    mut b: DeltaBuilder,
+    orig_table: u64,
+    slices: Vec<DeltaSlice>,
+    ids: Vec<u64>,
+    fields: Vec<u64>,
+    filter: Vec<exec.Ex>,
+    extra: Vec<(u64, u64)>,
+) -> Option<(Plan, Map<u64, u64>, u64, u64)> {
+    let items_list: Vec<(Plan, Map<u64, u64>, u64, u64)> = []
+    for sl in slices {
+        let t: tabular.Table = sl.table.clone()
+        add_virtual(mut t, [ROW_ID_NAME.clone(), CHANGED_NAME.clone()])
+        let first_idx: Option<u64> = field_index_by_name(t.fields, FIRST_ID)
+        let stored_id_idx: Option<u64> = field_index_by_name(t.fields, STORED_ID)
+        let stored_chg_idx: Option<u64> = field_index_by_name(t.fields, STORED_CHANGE)
+        let file_chg_idx: Option<u64> = field_index_by_name(t.fields, FILE_CHANGE)
+        let (.Some(fi), .Some(si), .Some(sc), .Some(fc)) = (first_idx, stored_id_idx, stored_chg_idx, file_chg_idx) else { return .None }
+
+        let slot: u64 = b.tables.len()
+        let orig_origin: TableOrigin = b.orig_tables[orig_table].origin.clone()
+        b.tables.push(TableInfo {
+            path: ["\0ivm_v3_$slot"],
+            table: move t,
+            only: .Some(sl.files.clone()),
+            placed: true,
+            origin: move orig_origin,
+        })
+        let m: Map<u64, u64> = Map.new()
+        let scan_ids: Vec<u64> = []
+        let scan_fields: Vec<u64> = fields.clone()
+        for id in ids {
+            let nid: u64 = alloc_col(mut b.cols, b.cols[id].clone())
+            m.insert(id, nid)
+            scan_ids.push(nid)
+        }
+        let c_place: u64 = fresh_col(mut b.cols, PLACE_NAME, .Int)
+        let c_first: u64 = fresh_col(mut b.cols, FIRST_ID, .Int)
+        let c_sid: u64 = fresh_col(mut b.cols, STORED_ID, .Int)
+        let c_schg: u64 = fresh_col(mut b.cols, STORED_CHANGE, .Int)
+        let c_fchg: u64 = fresh_col(mut b.cols, FILE_CHANGE, .Int)
+        scan_ids.append_copy([c_place, c_first, c_sid, c_schg, c_fchg])
+        scan_fields.append_copy([PLACE, fi, si, sc, fc])
+
+        let new_extra: Vec<(u64, u64)> = []
+        for (eid, f) in extra {
+            let nid: u64 = alloc_col(mut b.cols, b.cols[eid].clone())
+            m.insert(eid, nid)
+            new_extra.push((nid, f))
+        }
+        let sp: Plan = Plan.Scan {
+            table: slot,
+            ids: move scan_ids,
+            fields: move scan_fields,
+            filter: remap_ex_list(filter, m),
+            extra: move new_extra,
+        }
+        // Compute `_row_id` and `_last_updated_sequence_number` exactly as `virtual_value` does.
+        let row_num: exec.Ex = exec.Ex.call2(.Mod, .Int, exec.Ex.col(c_place, .Int), exec.Ex.int(scan.ROWS_IN_PLACE))
+        let inherited_rid: exec.Ex = exec.Ex.call2(.Add, .Int, exec.Ex.col(c_first, .Int), move row_num)
+        let raw_rid: exec.Ex = exec.Ex { op: .Coalesce, typ: .Int, args: [exec.Ex.col(c_sid, .Int), move inherited_rid] }
+        let rid_ex: exec.Ex = exec.Ex {
+            op: .Case,
+            typ: .Int,
+            args: [exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(c_first, .Int)), exec.Ex.null(.Int), move raw_rid],
+        }
+        let raw_seq: exec.Ex = exec.Ex { op: .Coalesce, typ: .Int, args: [exec.Ex.col(c_schg, .Int), exec.Ex.col(c_fchg, .Int)] }
+        let seq_ex: exec.Ex = exec.Ex {
+            op: .Case,
+            typ: .Int,
+            args: [exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(c_first, .Int)), exec.Ex.null(.Int), move raw_seq],
+        }
+        let rid_id: u64 = fresh_col(mut b.cols, "_ivm_rid", .Int)
+        let seq_id: u64 = fresh_col(mut b.cols, "_ivm_seq", .Int)
+        let proj: Vec<(u64, exec.Ex)> = [(remap_id(id, m), exec.Ex.col(remap_id(id, m), b.cols[id].typ)) for id in ids]
+        proj.push((rid_id, move rid_ex))
+        proj.push((seq_id, move seq_ex))
+        items_list.push((Plan.Project { input: move sp, items: move proj }, move m, rid_id, seq_id))
+    }
+
+    if items_list.len() == 1 { return .Some(items_list[0].clone()) }
+    // Union multiple slices of the same side together.
+    let (acc_p, acc_m, acc_r, acc_s) = items_list[0].clone()
+    for k in 1..items_list.len() {
+        let (np, nm, nr, ns) = items_list[k].clone()
+        let out_m: Map<u64, u64> = Map.new()
+        let out_ids: Vec<u64> = []
+        let l_ids: Vec<u64> = []
+        let r_ids: Vec<u64> = []
+        for id in ids {
+            let nid: u64 = alloc_col(mut b.cols, b.cols[id].clone())
+            out_m.insert(id, nid)
+            out_ids.push(nid)
+            l_ids.push(remap_id(id, acc_m))
+            r_ids.push(remap_id(id, nm))
+        }
+        let new_r: u64 = fresh_col(mut b.cols, "_ivm_rid", .Int)
+        let new_s: u64 = fresh_col(mut b.cols, "_ivm_seq", .Int)
+        out_ids.append_copy([new_r, new_s])
+        l_ids.append_copy([acc_r, acc_s])
+        r_ids.append_copy([nr, ns])
+        acc_p = Plan.Set { kind: .UnionAll, left: move acc_p, right: move np, ids: move out_ids, left_ids: move l_ids, right_ids: move r_ids }
+        acc_m = move out_m
+        acc_r = new_r
+        acc_s = new_s
+    }
+    .Some((move acc_p, move acc_m, acc_r, acc_s))
+}
+
+priv fn field_index_by_name(fields: Vec<tabular.Field>, name: str) -> Option<u64> {
+    for i in 0..fields.len() { if fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Projects a single surviving branch of a `UNION ALL` onto `out_ids`.
+priv fn DeltaBuilder.project_union_branch(mut b: DeltaBuilder, move dp: DeltaPlan, out_ids: Vec<u64>, branch_ids: Vec<u64>) -> DeltaPlan {
+    let m: Map<u64, u64> = Map.new()
+    let items: Vec<(u64, exec.Ex)> = []
+    for i in 0..out_ids.len() {
+        let src: u64 = remap_id(branch_ids[i], dp.map)
+        let nid: u64 = alloc_col(mut b.cols, b.cols[out_ids[i]].clone())
+        m.insert(out_ids[i], nid)
+        items.push((nid, exec.Ex.col(src, b.cols[src].typ)))
+    }
+    items.push((dp.sign_id, exec.Ex.col(dp.sign_id, .Int)))
+    DeltaPlan { plan: Plan.Project { input: move dp.plan, items: move items }, map: move m, sign_id: dp.sign_id }
+}
+
+/// Unions two `DeltaPlan`s whose columns correspond to `left_orig_ids` and `right_orig_ids`, mapped to `out_orig_ids`.
+priv fn DeltaBuilder.union_two_deltas(mut b: DeltaBuilder, move a: DeltaPlan, left_orig_ids: Vec<u64>, move c: DeltaPlan, right_orig_ids: Vec<u64>, out_orig_ids: Vec<u64>) -> DeltaPlan {
+    let out_map: Map<u64, u64> = Map.new()
+    let set_ids: Vec<u64> = []
+    let l_ids: Vec<u64> = []
+    let r_ids: Vec<u64> = []
+    for i in 0..out_orig_ids.len() {
+        let nid: u64 = alloc_col(mut b.cols, b.cols[out_orig_ids[i]].clone())
+        out_map.insert(out_orig_ids[i], nid)
+        set_ids.push(nid)
+        l_ids.push(remap_id(left_orig_ids[i], a.map))
+        r_ids.push(remap_id(right_orig_ids[i], c.map))
+    }
+    let sign_id: u64 = fresh_col(mut b.cols, "_ivm_sign", .Int)
+    set_ids.push(sign_id)
+    l_ids.push(a.sign_id)
+    r_ids.push(c.sign_id)
+    DeltaPlan {
+        plan: Plan.Set { kind: .UnionAll, left: move a.plan, right: move c.plan, ids: move set_ids, left_ids: move l_ids, right_ids: move r_ids },
+        map: move out_map,
+        sign_id: sign_id,
+    }
+}
+
+/// Balanced union of a non-empty list of `DeltaPlan`s sharing the same `orig_ids`.
+priv fn DeltaBuilder.union_delta_list(mut b: DeltaBuilder, move parts: Vec<DeltaPlan>, orig_ids: Vec<u64>) -> DeltaPlan {
+    let cur: Vec<DeltaPlan> = move parts
+    while cur.len() > 1 {
+        let next: Vec<DeltaPlan> = []
+        let i: u64 = 0
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                let a: DeltaPlan = cur[i].clone()
+                let c: DeltaPlan = cur[i + 1].clone()
+                next.push(b.union_two_deltas(move a, orig_ids, move c, orig_ids, orig_ids))
+            } else {
+                next.push(cur[i].clone())
+            }
+            i += 2
+        }
+        cur = move next
+    }
+    cur[0].clone()
+}
+
+priv fn merge_maps(a: Map<u64, u64>, c: Map<u64, u64>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = a.clone()
+    for (k, v) in c.entries() { out.insert(k, v) }
+    out
+}
+
+// ---- Section 3B: Affected Keys Collection (including Outer / Semi / Anti Joins) ----
+
+/// Builds a plan producing the deduplicated affected key tuples for a Class B base plan `p`
+/// and key expressions `keys` (over `p`'s outputs). Returns `.None` if no source changed.
+pub fn DeltaBuilder.affected_keys(mut b: DeltaBuilder, p: Plan, keys: Vec<exec.Ex>, key_types: Vec<exec.Type>) -> Option<(Plan, Vec<u64>)> {
+    let (raw_plan, raw_ids) = b.affected_keys_raw(p, keys)?
+    // Deduplicate affected keys using `Plan.Aggregate` (NULLs are grouped as equal).
+    let agg_keys: Vec<(u64, exec.Ex)> = []
+    let out_ids: Vec<u64> = []
+    for i in 0..raw_ids.len() {
+        let kid: u64 = fresh_col(mut b.cols, "_ivm_ak_$i", key_types[i])
+        agg_keys.push((kid, exec.Ex.col(raw_ids[i], key_types[i])))
+        out_ids.push(kid)
+    }
+    let dedup: Plan = Plan.Aggregate {
+        input: move raw_plan,
+        agg: AggInfo { keys: move agg_keys, aggs: [] },
+    }
+    .Some((move dedup, move out_ids))
+}
+
+/// Un-deduplicated union of all affected key tuples for `p`.
+priv fn DeltaBuilder.affected_keys_raw(mut b: DeltaBuilder, p: Plan, keys: Vec<exec.Ex>) -> Option<(Plan, Vec<u64>)> {
+    if !b.has_change(p) { return .None }
+    // Fast path: if `p` is purely linear, compute `d(p)` and project `keys`.
+    if check_linear(p, b.orig_tables) is .Ok(_) {
+        let dp: DeltaPlan = b.linear_delta(p)?
+        let items: Vec<(u64, exec.Ex)> = []
+        let out_ids: Vec<u64> = []
+        for i in 0..keys.len() {
+            let ke: exec.Ex = remap_ex_map(keys[i], dp.map)
+            let kid: u64 = fresh_col(mut b.cols, "_ivm_k_$i", ke.typ)
+            items.push((kid, move ke))
+            out_ids.push(kid)
+        }
+        return .Some((Plan.Project { input: move dp.plan, items: move items }, move out_ids))
+    }
+
+    match p {
+        .Filter { input, .. } => {
+            // Ignoring outer filter above a Left/Semi/Anti join gives a sound superset of affected keys.
+            b.affected_keys_raw(input, keys)
+        }
+        .Project { input, items } => {
+            let sub: Vec<exec.Ex> = [subst_items(e, items) for e in keys]
+            b.affected_keys_raw(input, sub)
+        }
+        .Sort { input, .. } => b.affected_keys_raw(input, keys),
+        .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } => {
+            let lk: Vec<exec.Ex> = [remap_ex_ids(e, ids, left_ids) for e in keys]
+            let rk: Vec<exec.Ex> = [remap_ex_ids(e, ids, right_ids) for e in keys]
+            let a: Option<(Plan, Vec<u64>)> = b.affected_keys_raw(left, lk)
+            let c: Option<(Plan, Vec<u64>)> = b.affected_keys_raw(right, rk)
+            b.union_key_branches(move a, move c)
+        }
+        .Join { left, right, join } => {
+            // Outer (`Left`), `Semi`, `Anti`, `Mark`, or `Inner` with keys from one side only.
+            let l_outs: Vec<u64> = left.outputs()
+            let keys_in_left: bool = keys.all(|e: exec.Ex| -> bool { e.within(l_outs) })
+            let (pres, other): (Plan, Plan) = if keys_in_left { (left.clone(), right.clone()) } else { (right.clone(), left.clone()) }
+
+            let acc: Option<(Plan, Vec<u64>)> = b.affected_keys_raw(pres, keys)
+            if b.has_change(other) {
+                if b.linear_delta(other) is .Some(d_other) {
+                    // Keys of pres(new) matching d_other on join.on.
+                    let (p_new, pm_new) = b.clone_at_state(pres, true)
+                    let both_new: Map<u64, u64> = merge_maps(pm_new, d_other.map)
+                    let j_new: Plan = Plan.Join {
+                        left: move p_new,
+                        right: d_other.plan.clone(),
+                        join: JoinInfo { kind: .Inner, on: remap_ex_list(join.on, both_new) },
+                    }
+                    let new_branch: (Plan, Vec<u64>) = b.project_keys(move j_new, keys, both_new)
+                    acc = b.union_key_branches(move acc, .Some(move new_branch))
+
+                    // Keys of pres(old) matching d_other on join.on (skip if pres itself didn't change).
+                    if b.has_change(pres) {
+                        let (p_old, pm_old) = b.clone_at_state(pres, false)
+                        let (d_other2, dm2) = clone_plan_fresh(d_other.plan, mut b.cols)
+                        let d_orig_to_2: Map<u64, u64> = Map.new()
+                        for (ok, mid) in d_other.map.entries() { d_orig_to_2.insert(ok, remap_id(mid, dm2)) }
+                        let both_old: Map<u64, u64> = merge_maps(pm_old, d_orig_to_2)
+                        let j_old: Plan = Plan.Join {
+                            left: move p_old,
+                            right: move d_other2,
+                            join: JoinInfo { kind: .Inner, on: remap_ex_list(join.on, both_old) },
+                        }
+                        let old_branch: (Plan, Vec<u64>) = b.project_keys(move j_old, keys, both_old)
+                        acc = b.union_key_branches(move acc, .Some(move old_branch))
+                    }
+                }
+            }
+            acc
+        }
+        _ => .None,
+    }
+}
+
+priv fn DeltaBuilder.project_keys(mut b: DeltaBuilder, move input: Plan, keys: Vec<exec.Ex>, m: Map<u64, u64>) -> (Plan, Vec<u64>) {
+    let items: Vec<(u64, exec.Ex)> = []
+    let out_ids: Vec<u64> = []
+    for i in 0..keys.len() {
+        let ke: exec.Ex = remap_ex_map(keys[i], m)
+        let kid: u64 = fresh_col(mut b.cols, "_ivm_k_$i", ke.typ)
+        items.push((kid, move ke))
+        out_ids.push(kid)
+    }
+    (Plan.Project { input: move input, items: move items }, move out_ids)
+}
+
+priv fn DeltaBuilder.union_key_branches(mut b: DeltaBuilder, move a: Option<(Plan, Vec<u64>)>, move c: Option<(Plan, Vec<u64>)>) -> Option<(Plan, Vec<u64>)> {
+    match (move a, move c) {
+        (.None, .None) => .None,
+        (.Some(x), .None) => .Some(move x),
+        (.None, .Some(y)) => .Some(move y),
+        (.Some((lp, lids)), .Some((rp, rids))) => {
+            let out_ids: Vec<u64> = [alloc_col(mut b.cols, b.cols[id].clone()) for id in lids]
+            let p: Plan = Plan.Set { kind: .UnionAll, left: move lp, right: move rp, ids: out_ids.clone(), left_ids: move lids, right_ids: move rids }
+            .Some((move p, move out_ids))
+        }
+    }
+}
+
+// ---- Section 3B: Restricted Recompute Plan ----
+
+/// Builds a `Statement` that recomputes `rp` restricted to the affected keys held in `tables[ak_slot]`
+/// (using `Op.Eq` for non-null key columns to trigger runtime-filter pushdown, and `Op.Same` where NULLs occur).
+/// Outputs the view's visible columns plus any hidden columns of `rp`.
+pub fn build_recompute_stmt(
+    rp: RecomputePlan,
+    ak_slot: u64,
+    ak_types: Vec<exec.Type>,
+    ak_has_nulls: Vec<bool>,
+    new_tables: Vec<TableInfo>,
+) -> Statement {
+    let s: Statement = rp.stmt.clone()
+    let cols: Vec<ColumnInfo> = s.columns.clone()
+
+    // Create a `Plan.Held` scan over `tables[ak_slot]` for the affected keys.
+    let ak_ids: Vec<u64> = [fresh_col(mut cols, "_ivm_ak_$i", ak_types[i]) for i in 0..ak_types.len()]
+    let ak_fields: Vec<u64> = [i for i in 0..ak_types.len()]
+    let ak_scan: Plan = Plan.Held { table: ak_slot, ids: ak_ids.clone(), fields: move ak_fields }
+
+    // Build semi-join predicates `key_expr[i] =/IS NOT DISTINCT FROM ak_ids[i]`.
+    let on_preds: Vec<exec.Ex> = []
+    for i in 0..rp.key_exprs.len() {
+        let op: exec.Op = if ak_has_nulls[i] { .Same } else { .Eq }
+        on_preds.push(exec.Ex.call2(op, .Bool, rp.key_exprs[i].clone(), exec.Ex.col(ak_ids[i], ak_types[i])))
+    }
+
+    // Insert the SemiJoin right below the Aggregate/Window node in `s.plan`.
+    let restricted: Plan = insert_semi_join(s.plan, rp.root, move ak_scan, move on_preds)
+
+    // Append any hidden key columns that aren't directly visible outputs.
+    let out_ids: Vec<u64> = s.output.clone()
+    let out_names: Vec<str> = s.names.clone()
+    let out_types: Vec<exec.Type> = s.types.clone()
+    let out_kinds: Vec<exec.Type> = s.kinds.clone()
+    let out_colls: Vec<Vec<str>> = s.collations.clone()
+    let out_decl: Vec<Vec<str>> = s.declared.clone()
+    let out_said: Vec<str> = s.said.clone()
+
+    if rp.hidden.len() > 0 {
+        // Ensure top plan exposes `rp.key_out_ids` needed by hidden columns.
+        let (exposed, extra_ids) = expose_hidden_keys(move restricted, rp, mut cols)
+        restricted = move exposed
+        for i in 0..rp.hidden.len() {
+            let h: view HiddenCol = rp.hidden[i]
+            out_ids.push(extra_ids[i])
+            out_names.push(h.name.clone())
+            out_types.push(h.typ)
+            out_kinds.push(h.typ)
+            out_colls.push([])
+            out_decl.push(h.declared.clone())
+            out_said.push("")
+        }
+    }
+
+    Statement {
+        plan: move restricted,
+        output: move out_ids,
+        names: move out_names,
+        columns: move cols,
+        types: move out_types,
+        kinds: move out_kinds,
+        collations: move out_colls,
+        declared: move out_decl,
+        said: move out_said,
+        ..s
+    }
+}
+
+/// Inserts `Plan.Join { kind: .Semi, left: base, right: ak_scan, on: on_preds }` directly below the
+/// target `Aggregate` (or its gather `Window`) / lowest `Window` (or `Aggregate` below `Project`s under it) in `p`.
+priv fn insert_semi_join(p: Plan, root: RecomputeRoot, move ak_scan: Plan, move on_preds: Vec<exec.Ex>) -> Plan {
+    let sj_info = JoinInfo { kind: .Semi, on: move on_preds }
+    match root {
+        .Aggregate => insert_below_aggregate(p, move ak_scan, move sj_info),
+        .Window => insert_below_windows(p, false, move ak_scan, move sj_info),
+        .WindowOverAggregate => insert_below_windows(p, true, move ak_scan, move sj_info),
+    }
+}
+
+priv fn insert_below_aggregate(p: Plan, move ak_scan: Plan, move sj: JoinInfo) -> Plan {
+    match p {
+        .Aggregate { input, agg } => {
+            let new_in: Plan = match input {
+                .Window { input: win_in, calls } => {
+                    let restricted: Plan = Plan.Join { left: win_in.clone(), right: move ak_scan, join: move sj }
+                    Plan.Window { input: move restricted, calls: calls.clone() }
+                }
+                _ => Plan.Join { left: input.clone(), right: move ak_scan, join: move sj },
+            }
+            Plan.Aggregate { input: move new_in, agg: agg.clone() }
+        }
+        .Project { input, items } => Plan.Project { input: insert_below_aggregate(input, move ak_scan, move sj), items: items.clone() },
+        .Filter { input, all } => Plan.Filter { input: insert_below_aggregate(input, move ak_scan, move sj), all: all.clone() },
+        _ => p.clone(),
+    }
+}
+
+priv fn insert_below_windows(p: Plan, below_agg: bool, move ak_scan: Plan, move sj: JoinInfo) -> Plan {
+    match p {
+        .Window { input, calls } => {
+            if has_window_below(input) {
+                Plan.Window { input: insert_below_windows(input, below_agg, move ak_scan, move sj), calls: calls.clone() }
+            } else if below_agg {
+                Plan.Window { input: insert_below_projects_agg(input, move ak_scan, move sj), calls: calls.clone() }
+            } else {
+                let restricted: Plan = Plan.Join { left: input.clone(), right: move ak_scan, join: move sj }
+                Plan.Window { input: move restricted, calls: calls.clone() }
+            }
+        }
+        .Project { input, items } => Plan.Project { input: insert_below_windows(input, below_agg, move ak_scan, move sj), items: items.clone() },
+        .Filter { input, all } => Plan.Filter { input: insert_below_windows(input, below_agg, move ak_scan, move sj), all: all.clone() },
+        _ => p.clone(),
+    }
+}
+
+priv fn insert_below_projects_agg(p: Plan, move ak_scan: Plan, move sj: JoinInfo) -> Plan {
+    match p {
+        .Project { input, items } => Plan.Project { input: insert_below_projects_agg(input, move ak_scan, move sj), items: items.clone() },
+        .Aggregate { input, agg } => {
+            let restricted: Plan = Plan.Join { left: input.clone(), right: move ak_scan, join: move sj }
+            Plan.Aggregate { input: move restricted, agg: agg.clone() }
+        }
+        _ => p.clone(),
+    }
+}
+
+priv fn has_window_below(p: Plan) -> bool {
+    match p {
+        .Window { .. } => true,
+        .Project { input, .. } | .Filter { input, .. } => has_window_below(input),
+        _ => false,
+    }
+}
+
+/// Ensures every hidden key column in `rp.hidden` is carried through any top `Project` layers.
+priv fn expose_hidden_keys(move p: Plan, rp: RecomputePlan, mut cols: Vec<ColumnInfo>) -> (Plan, Vec<u64>) {
+    let needed: Vec<u64> = []
+    for h in rp.hidden {
+        if h.role is .Key(j) { needed.push(rp.key_out_ids[j]) }
+    }
+    let carried: Plan = carry_cols_through_projects(move p, needed, cols)
+    (move carried, move needed)
+}
+
+/// Adds passthrough `(id, Col(id))` items to any `Project` above the producer of `needed` columns.
+priv fn carry_cols_through_projects(move p: Plan, needed: Vec<u64>, cols: Vec<ColumnInfo>) -> Plan {
+    match p {
+        .Project { input, items } => {
+            let below: Plan = carry_cols_through_projects(input.clone(), needed, cols)
+            let b_outs: Vec<u64> = below.outputs()
+            let new_items: Vec<(u64, exec.Ex)> = items.clone()
+            for id in needed {
+                if b_outs.contains(id) && !new_items.any(|x: (u64, exec.Ex)| -> bool { x.0 == id }) {
+                    new_items.push((id, exec.Ex.col(id, cols[id].typ)))
+                }
+            }
+            Plan.Project { input: move below, items: move new_items }
+        }
+        .Filter { input, all } => Plan.Filter { input: carry_cols_through_projects(input.clone(), needed, cols), all: all.clone() },
+        .Window { input, calls } => Plan.Window { input: carry_cols_through_projects(input.clone(), needed, cols), calls: calls.clone() },
+        _ => move p,
+    }
+}
+
+// ---- Full-Refresh & Class A->B Augmentation with Hidden Columns ----
+
+/// Augments a merge (`MergePlan`) statement so it computes and outputs both the view's visible
+/// columns AND all hidden storage columns (`__ivm_count_star`, `__ivm_cnt_i`, `__ivm_sum_i`, etc.).
+/// If `ak_restrict` is `.Some((ak_slot, ak_types, ak_has_nulls, flag_field))`, restricts the base via a `Semi`
+/// join on the affected keys (optionally filtering `tables[ak_slot]` by boolean field `flag_field`).
+/// If `order_by_keys` is `true`, appends an `ORDER BY` on the group keys so storage files prune on merge.
+pub fn build_merge_full_stmt(
+    mp: MergePlan,
+    ak_restrict: Option<(u64, Vec<exec.Type>, Vec<bool>, Option<u64>)> = .None,
+    order_by_keys: bool = false,
+) -> Statement {
+    let s: Statement = mp.stmt.clone()
+    let cols: Vec<ColumnInfo> = s.columns.clone()
+    let base: Plan = mp.base.clone()
+
+    if ak_restrict is .Some((ak_slot, ak_types, ak_has_nulls, flag_field)) {
+        let ak_ids: Vec<u64> = [fresh_col(mut cols, "_ivm_ak_$i", ak_types[i]) for i in 0..ak_types.len()]
+        let ak_fields: Vec<u64> = [i for i in 0..ak_types.len()]
+        let scan_ids: Vec<u64> = ak_ids.clone()
+        let ak_plan: Plan = match flag_field {
+            .Some(ff) => {
+                let fid: u64 = fresh_col(mut cols, "_ivm_ak_flag", .Bool)
+                scan_ids.push(fid)
+                ak_fields.push(ff)
+                Plan.Filter {
+                    input: Plan.Held { table: ak_slot, ids: move scan_ids, fields: move ak_fields },
+                    all: [exec.Ex.col(fid, .Bool)],
+                }
+            }
+            .None => Plan.Held { table: ak_slot, ids: move scan_ids, fields: move ak_fields },
+        }
+        let on_preds: Vec<exec.Ex> = []
+        for i in 0..mp.agg.keys.len() {
+            let op: exec.Op = if ak_has_nulls[i] { .Same } else { .Eq }
+            on_preds.push(exec.Ex.call2(op, .Bool, mp.agg.keys[i].1.clone(), exec.Ex.col(ak_ids[i], ak_types[i])))
+        }
+        base = Plan.Join { left: move base, right: move ak_plan, join: JoinInfo { kind: .Semi, on: move on_preds } }
+    }
+
+    // Add auxiliary aggregates to `agg` for each hidden column.
+    let agg: AggInfo = mp.agg.clone()
+    let hidden_col_ids: Vec<u64> = []
+    for h in mp.hidden {
+        match h.role {
+            .CountStar => {
+                let cid: u64 = fresh_col(mut cols, h.name, .Int)
+                agg.aggs.push(exec.Agg { id: cid, kind: .Count, arg: [], filter: [] })
+                hidden_col_ids.push(cid)
+            }
+            .Key(j) => {
+                hidden_col_ids.push(agg.keys[j].0)
+            }
+            .AggCount(ai) => {
+                let orig_a: view exec.Agg = mp.agg.aggs[ai]
+                let cid: u64 = fresh_col(mut cols, h.name, .Int)
+                agg.aggs.push(exec.Agg { id: cid, kind: .Count, arg: orig_a.arg.clone(), filter: orig_a.filter.clone() })
+                hidden_col_ids.push(cid)
+            }
+            .AggSum(ai) => {
+                let orig_a: view exec.Agg = mp.agg.aggs[ai]
+                let sid: u64 = fresh_col(mut cols, h.name, h.typ.kept())
+                agg.aggs.push(exec.Agg { id: sid, kind: .Sum, arg: orig_a.arg.clone(), filter: orig_a.filter.clone() })
+                hidden_col_ids.push(sid)
+            }
+            .AggExtreme(ai) => {
+                hidden_col_ids.push(mp.agg.aggs[ai].id)
+            }
+        }
+    }
+
+    let plan: Plan = Plan.Aggregate { input: move base, agg: move agg }
+    if mp.top_items.len() > 0 {
+        let items: Vec<(u64, exec.Ex)> = mp.top_items.clone()
+        for hid in hidden_col_ids {
+            if !items.any(|x: (u64, exec.Ex)| -> bool { x.0 == hid }) {
+                items.push((hid, exec.Ex.col(hid, cols[hid].typ)))
+            }
+        }
+        plan = Plan.Project { input: move plan, items: move items }
+    }
+
+    let out_ids: Vec<u64> = s.output.clone()
+    let out_names: Vec<str> = s.names.clone()
+    let out_types: Vec<exec.Type> = s.types.clone()
+    let out_kinds: Vec<exec.Type> = s.kinds.clone()
+    let out_colls: Vec<Vec<str>> = s.collations.clone()
+    let out_decl: Vec<Vec<str>> = s.declared.clone()
+    let out_said: Vec<str> = s.said.clone()
+
+    for i in 0..mp.hidden.len() {
+        let h: view HiddenCol = mp.hidden[i]
+        out_ids.push(hidden_col_ids[i])
+        out_names.push(h.name.clone())
+        out_types.push(h.typ.kept())
+        out_kinds.push(h.typ)
+        out_colls.push([])
+        out_decl.push(h.declared.clone())
+        out_said.push("")
+    }
+
+    if order_by_keys && mp.key_storage_cols.len() > 0 {
+        let sort_keys: Vec<exec.SortKey> = []
+        for kcol in mp.key_storage_cols {
+            let cid: u64 = out_ids[kcol]
+            if is_sortable_ivm_key(cols[cid].typ) {
+                sort_keys.push(exec.SortKey { id: cid, descending: false, nulls_first: false })
+            }
+        }
+        if sort_keys.len() > 0 {
+            plan = Plan.Sort { input: move plan, keys: move sort_keys, limit: .None, offset: 0 }
+        }
+    }
+
+    Statement {
+        plan: move plan,
+        output: move out_ids,
+        names: move out_names,
+        columns: move cols,
+        types: move out_types,
+        kinds: move out_kinds,
+        collations: move out_colls,
+        declared: move out_decl,
+        said: move out_said,
+        ..s
+    }
+}
+
+/// Augments a Class B (`RecomputePlan`) statement for full refresh (with hidden keys if any,
+/// and optional `ORDER BY` on the common keys so storage files prune on refresh).
+pub fn build_recompute_full_stmt(rp: RecomputePlan, order_by_keys: bool = false) -> Statement {
+    let s: Statement = rp.stmt.clone()
+    let cols: Vec<ColumnInfo> = s.columns.clone()
+    let plan: Plan = s.plan.clone()
+
+    let out_ids: Vec<u64> = s.output.clone()
+    let out_names: Vec<str> = s.names.clone()
+    let out_types: Vec<exec.Type> = s.types.clone()
+    let out_kinds: Vec<exec.Type> = s.kinds.clone()
+    let out_colls: Vec<Vec<str>> = s.collations.clone()
+    let out_decl: Vec<Vec<str>> = s.declared.clone()
+    let out_said: Vec<str> = s.said.clone()
+
+    if rp.hidden.len() > 0 {
+        let (exposed, extra_ids) = expose_hidden_keys(move plan, rp, mut cols)
+        plan = move exposed
+        for i in 0..rp.hidden.len() {
+            let h: view HiddenCol = rp.hidden[i]
+            out_ids.push(extra_ids[i])
+            out_names.push(h.name.clone())
+            out_types.push(h.typ)
+            out_kinds.push(h.typ)
+            out_colls.push([])
+            out_decl.push(h.declared.clone())
+            out_said.push("")
+        }
+    }
+
+    if order_by_keys && rp.key_storage_cols.len() > 0 {
+        let sort_keys: Vec<exec.SortKey> = []
+        for kcol in rp.key_storage_cols {
+            let cid: u64 = out_ids[kcol]
+            if is_sortable_ivm_key(cols[cid].typ) {
+                sort_keys.push(exec.SortKey { id: cid, descending: false, nulls_first: false })
+            }
+        }
+        if sort_keys.len() > 0 {
+            plan = Plan.Sort { input: move plan, keys: move sort_keys, limit: .None, offset: 0 }
+        }
+    }
+
+    Statement {
+        plan: move plan,
+        output: move out_ids,
+        names: move out_names,
+        columns: move cols,
+        types: move out_types,
+        kinds: move out_kinds,
+        collations: move out_colls,
+        declared: move out_decl,
+        said: move out_said,
+        ..s
+    }
+}
+
+priv fn is_sortable_ivm_key(t: exec.Type) -> bool {
+    match t {
+        .Bool | .Int | .Whole(_) | .Decimal { .. } | .Double | .Single | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Text | .Uuid => true,
+        _ => false,
+    }
+}

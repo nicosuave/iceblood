@@ -1,0 +1,553 @@
+/// Source-level incremental change extraction for materialized view refresh.
+///
+/// Computes the signed multiset delta (+1 added, -1 removed) between a recorded Iceberg snapshot
+/// and the current snapshot of a source table. Cancels intermediate states of unchanged files across
+/// snapshots, reads only newly deleted row positions for position-delete / deletion-vector deltas
+/// via [[tabular.Entry.keep]], preserves column bounds for view-filter pruning, and detects rollback,
+/// expiry, schema change, table replacement, and unreadable partition values.
+namespace engine
+
+/// What the previous refresh recorded for one source Iceberg table.
+@derive(Eq, Show)
+pub struct RecordedSource {
+    pub name: Vec<str>,
+    pub uuid: str,
+    pub branch: str = "",
+    pub snapshot_id: Option<i64> = .None,
+    pub schema_id: Option<i64> = .None,
+}
+
+/// One group of changed data files sharing the same sign (`+1` or `-1`) and snapshot delete context.
+pub struct DeltaSlice {
+    /// `+1` for added rows, `-1` for removed rows.
+    pub sign: i64,
+    /// Table metadata at the snapshot whose deletes apply (empty snapshot when `masked` is false).
+    pub table: tabular.Table,
+    /// Files to scan, with manifest bounds preserved (and optional `keep` positions).
+    pub files: Vec<tabular.Entry>,
+    /// Whether snapshot delete files apply when reading `files`.
+    pub masked: bool = false,
+}
+
+/// Extracted delta of one source table between its recorded snapshot and its current snapshot.
+pub struct SourceDelta {
+    pub name: Vec<str>,
+    pub old_snap: Option<i64>,
+    pub new_snap: Option<i64>,
+    /// Sequence number of `old_snap` (for v3 row-id early pair dropping).
+    pub old_seq: Option<i64> = .None,
+    /// Table state at `old_snap` (for `T(old)` scans in joins), or empty snapshot when `old_snap` is `.None`.
+    pub old_table: tabular.Table,
+    /// Table state at `new_snap` (for `T(new)` scans in joins).
+    pub new_table: tabular.Table,
+    /// Signed slices whose multiset sum equals `T(new) - T(old)`.
+    pub slices: Vec<DeltaSlice> = [],
+    /// Whether any slice carries sign `-1`.
+    pub has_deletes: bool = false,
+    /// Whether v3 row-id early cancellation is worthwhile (rewritten files with both `-1` and `+1`).
+    pub v3_rewritten: bool = false,
+    /// Estimated bytes and rows of the delta vs the whole table at `new_snap`.
+    pub changed_bytes: u64 = 0,
+    pub changed_rows: u64 = 0,
+    pub total_bytes: u64 = 0,
+    pub total_rows: u64 = 0,
+    /// Whether `old_snap == new_snap` (or only `replace` snapshots occurred, producing an empty delta).
+    pub unchanged: bool = false,
+}
+
+/// Result of inspecting one source table for incremental refresh.
+pub enum SourceOutcome {
+    Delta(SourceDelta)
+    Full { reason: str }
+}
+
+/// One raw file entry emitted by `ledger.changes` before cancellation and position-diff optimization.
+priv struct RawSliceFile {
+    priv snap: i64,
+    priv sign: i64,
+    priv masked: bool,
+    priv held: ledger.Held,
+}
+
+/// Inspects `o` against its recorded state `rec` and computes its incremental source delta,
+/// or returns `.Full { reason }` when incremental refresh cannot safely use `o`.
+pub fn extract_source_delta(o: ledger.Open, rec: RecordedSource, pool: objstore.Pool, limits: Limits) -> SourceOutcome
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let label: str = plain_name(o.name)
+    let uuid: str = o.doc.text("table-uuid") ?? ""
+    if uuid != rec.uuid {
+        return .Full { reason: "$label was replaced" }
+    }
+    let cur_schema: i64 = o.doc.long("current-schema-id") ?? 0
+    if rec.schema_id is .Some(sid) && sid != cur_schema {
+        return .Full { reason: "$label schema changed" }
+    }
+    let now_id: Option<i64> = ledger.snapshot_id(o)
+    let (total_bytes, total_rows) = snapshot_totals(o, pool)?
+
+    if rec.snapshot_id == now_id {
+        return .Delta(SourceDelta {
+            name: o.name.clone(),
+            old_snap: rec.snapshot_id,
+            new_snap: now_id,
+            old_table: o.table.clone(),
+            new_table: o.table.clone(),
+            total_bytes: total_bytes,
+            total_rows: total_rows,
+            unchanged: true,
+        })
+    }
+
+    // Source previously had a snapshot, now has none (e.g. rolled back / emptied branch).
+    let .Some(new_id) = now_id else {
+        return .Full { reason: "$label was rolled back" }
+    }
+
+    // Source had no snapshot at the previous refresh: T(old) is empty, delta is +T(new).
+    let .Some(old_id) = rec.snapshot_id else {
+        let live: ledger.Contents = ledger.contents(o, pool) catch { e => fail ledger_error(e) }
+        if !partitions_readable(o, live.data) {
+            return .Full { reason: "partition values of $label can't be read" }
+        }
+        let entries: Vec<tabular.Entry> = [ivm_entry_of(h, o.table) for h in live.data]
+        let masked: bool = live.deletes.len() > 0
+        let scan_table: tabular.Table = if masked { o.table.clone() } else { unmasked_table(o.table) }
+        let slices: Vec<DeltaSlice> = if entries.len() > 0 {
+            [DeltaSlice { sign: 1, table: move scan_table, files: move entries, masked: masked }]
+        } else { [] }
+        return .Delta(SourceDelta {
+            name: o.name.clone(),
+            old_snap: .None,
+            new_snap: .Some(new_id),
+            old_table: empty_table_like(o.table),
+            new_table: o.table.clone(),
+            slices: move slices,
+            has_deletes: false,
+            changed_bytes: total_bytes,
+            changed_rows: total_rows,
+            total_bytes: total_bytes,
+            total_rows: total_rows,
+            unchanged: live.data.len() == 0,
+        })
+    }
+
+    // Verify snapshot lineage from new_id back to old_id, distinguishing rollback from expiry.
+    let snaps: Vec<ledger.Snap> = o.snaps() catch { e => fail ledger_error(e) }
+    let by_id: Map<i64, ledger.Snap> = Map.new()
+    for s in snaps { by_id.insert(s.id, s.clone()) }
+    let cur: Option<i64> = .Some(new_id)
+    let found_old: bool = false
+    let hit_expired: bool = false
+    let old_seq: Option<i64> = .None
+    while cur is .Some(sid) {
+        if sid == old_id {
+            found_old = true
+            if by_id.lookup(sid) is .Some(s) { old_seq = .Some(s.seq) }
+            break
+        }
+        let .Some(s) = by_id.lookup(sid) else {
+            hit_expired = true
+            break
+        }
+        cur = s.parent
+    }
+    if !found_old {
+        if hit_expired {
+            return .Full { reason: "snapshots of $label have expired" }
+        }
+        return .Full { reason: "$label was rolled back" }
+    }
+    if old_seq is .None {
+        return .Full { reason: "snapshots of $label have expired" }
+    }
+
+    let old_open_res: Result<ledger.Open, ledger.LedgerError> = try o.at(.Version { text: "$old_id" })
+    let .Ok(old_open) = old_open_res else {
+        return .Full { reason: "snapshots of $label have expired" }
+    }
+
+    // Extract raw snapshot-by-snapshot changes (skipping `replace` snapshots).
+    let raw_res: Result<Vec<ledger.Change>, ledger.LedgerError> = try ledger.changes(o, ledger.Period { start: .Some(old_id) }, pool)
+    let raw: Vec<ledger.Change> = match move raw_res {
+        .Ok(cs) => move cs,
+        .Err(.Wrong { what }) => {
+            if what.contains("expired") {
+                return .Full { reason: "snapshots of $label have expired" }
+            }
+            return .Full { reason: "$label was rolled back" }
+        }
+        .Err(e) => fail ledger_error(e),
+    }
+
+    if raw.len() == 0 {
+        return .Delta(SourceDelta {
+            name: o.name.clone(),
+            old_snap: .Some(old_id),
+            new_snap: .Some(new_id),
+            old_seq: old_seq,
+            old_table: old_open.table.clone(),
+            new_table: o.table.clone(),
+            total_bytes: total_bytes,
+            total_rows: total_rows,
+            unchanged: true,
+        })
+    }
+
+    // Check readability of partition values on all changed files.
+    for c in raw {
+        if !partitions_readable(o, c.before) || !partitions_readable(o, c.after) {
+            return .Full { reason: "partition values of $label can't be read" }
+        }
+    }
+
+    // Optimization A: cancel identical intermediate (url, spec) pairs across consecutive changes.
+    let (befores, afters) = cancel_intermediate_files(raw)
+
+    // Optimization B: for any file present in both `befores` and `afters` (same URL & spec),
+    // compute exact newly-deleted positions when no equality deletes apply, avoiding full double scan.
+    let slices: Vec<DeltaSlice> = []
+    let kept_before: Vec<RawSliceFile> = []
+    let kept_after: Vec<RawSliceFile> = []
+    let diff_bytes: u64 = 0
+    let diff_rows: u64 = 0
+    let has_del: bool = false
+    let eq_cache: Map<i64, bool> = Map.new()
+
+    split_same_file_deletes(
+        o, befores, afters, mut eq_cache, pool, limits,
+        mut slices, mut kept_before, mut kept_after, mut diff_bytes, mut diff_rows, mut has_del,
+    )?
+
+    // Check whether v3 row-id early pair dropping applies (rewritten files with both -1 and +1).
+    let v3_rewritten: bool = o.table.version >= 3
+        && kept_before.len() > 0
+        && kept_after.len() > 0
+        && kept_before.all(|x: RawSliceFile| -> bool { x.held.file.first_row is .Some(_) })
+        && kept_after.all(|x: RawSliceFile| -> bool { x.held.file.first_row is .Some(_) })
+        && !o.table.fields.any(|f: tabular.Field| -> bool { std.text.eq_ignore_ascii_case(f.name, ROW_ID_NAME) || std.text.eq_ignore_ascii_case(f.name, CHANGED_NAME) })
+
+    // Group remaining before / after files by (sign, masked, snap) into DeltaSlices.
+    let remaining: Vec<RawSliceFile> = move kept_before
+    remaining.append_move(move kept_after)
+    for r in remaining {
+        if r.sign < 0 { has_del = true }
+        diff_bytes += std.num.max(r.held.file.size, 0).to_u64()
+        diff_rows += std.num.max(r.held.file.rows, 0).to_u64()
+    }
+    append_grouped_slices(o, remaining, mut slices)?
+
+    let unchanged: bool = slices.len() == 0
+    .Delta(SourceDelta {
+        name: o.name.clone(),
+        old_snap: .Some(old_id),
+        new_snap: .Some(new_id),
+        old_seq: old_seq,
+        old_table: old_open.table.clone(),
+        new_table: o.table.clone(),
+        slices: move slices,
+        has_deletes: has_del,
+        v3_rewritten: v3_rewritten,
+        changed_bytes: diff_bytes,
+        changed_rows: diff_rows,
+        total_bytes: total_bytes,
+        total_rows: total_rows,
+        unchanged: unchanged,
+    })
+}
+
+/// Cancels identical `(url, spec)` files added in an earlier change and removed in a later change.
+/// Skips files listed more than once in the same change to stay sound on twice-listed data files.
+priv fn cancel_intermediate_files(raw: Vec<ledger.Change>) -> (Vec<RawSliceFile>, Vec<RawSliceFile>) {
+    let befores: Vec<RawSliceFile> = []
+    let afters: Vec<RawSliceFile> = []
+    let active_after: Map<str, Vec<u64>> = Map.new()
+    let cancelled_after: Vec<bool> = []
+
+    for c in raw {
+        let before_counts: Map<str, u64> = Map.new()
+        for h in c.before {
+            let k: str = file_spec_key(h)
+            before_counts.insert(k.clone(), (before_counts.lookup(k) ?? 0) + 1)
+        }
+        let b_snap: i64 = c.parent ?? c.id
+        for h in c.before {
+            let k: str = file_spec_key(h)
+            let cnt: u64 = before_counts.lookup(k) ?? 0
+            if cnt == 1 {
+                if active_after.lookup(k) is .Some(idxs) && idxs.len() == 1 {
+                    let idx: u64 = idxs[0]
+                    if !cancelled_after[idx] {
+                        cancelled_after[idx] = true
+                        active_after.insert(k.clone(), [])
+                        continue
+                    }
+                }
+            }
+            befores.push(RawSliceFile { snap: b_snap, sign: -1, masked: c.before_masked, held: h.clone() })
+        }
+        for h in c.after {
+            let k: str = file_spec_key(h)
+            let idx: u64 = afters.len()
+            afters.push(RawSliceFile { snap: c.id, sign: 1, masked: c.after_masked, held: h.clone() })
+            cancelled_after.push(false)
+            let list: Vec<u64> = active_after.lookup(k) ?? []
+            list.push(idx)
+            active_after.insert(move k, move list)
+        }
+    }
+
+    let kept_after: Vec<RawSliceFile> = []
+    for i in 0..afters.len() {
+        if !cancelled_after[i] { kept_after.push(afters[i].clone()) }
+    }
+    (move befores, move kept_after)
+}
+
+/// For any data file appearing once in `befores` and once in `afters` (same URL and spec),
+/// replaces the double scan with a single `-1` scan over `newly_deleted` positions whenever
+/// neither snapshot has equality deletes and the deleted positions grew monotonically.
+priv fn split_same_file_deletes(
+    o: ledger.Open,
+    befores: Vec<RawSliceFile>,
+    afters: Vec<RawSliceFile>,
+    mut eq_cache: Map<i64, bool>,
+    pool: objstore.Pool,
+    limits: Limits,
+    mut slices: Vec<DeltaSlice>,
+    mut kept_before: Vec<RawSliceFile>,
+    mut kept_after: Vec<RawSliceFile>,
+    mut diff_bytes: u64,
+    mut diff_rows: u64,
+    mut has_del: bool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let b_map: Map<str, Vec<u64>> = Map.new()
+    for i in 0..befores.len() {
+        let k: str = file_spec_key(befores[i].held)
+        let list: Vec<u64> = b_map.lookup(k) ?? []
+        list.push(i)
+        b_map.insert(move k, move list)
+    }
+    let a_map: Map<str, Vec<u64>> = Map.new()
+    for i in 0..afters.len() {
+        let k: str = file_spec_key(afters[i].held)
+        let list: Vec<u64> = a_map.lookup(k) ?? []
+        list.push(i)
+        a_map.insert(move k, move list)
+    }
+
+    // Collect candidate pairs `(b_idx, a_idx)` grouped by `(b_snap, a_snap)` for batched `erased_before`.
+    let b_used: Vec<bool> = Vec.filled<bool>(befores.len(), false)
+    let a_used: Vec<bool> = Vec.filled<bool>(afters.len(), false)
+    let pair_groups: Map<str, Vec<(u64, u64)>> = Map.new()
+    let group_keys: Vec<(str, i64, i64)> = []
+
+    for i in 0..befores.len() {
+        let k: str = file_spec_key(befores[i].held)
+        let b_list: Vec<u64> = b_map.lookup(k) ?? []
+        let a_list: Vec<u64> = a_map.lookup(k) ?? []
+        if b_list.len() != 1 || a_list.len() != 1 { continue }
+        let ai: u64 = a_list[0]
+        let bs: i64 = befores[i].snap
+        let as_: i64 = afters[ai].snap
+        if snap_has_eq_deletes(o, bs, mut eq_cache, pool)? || snap_has_eq_deletes(o, as_, mut eq_cache, pool)? { continue }
+        let gk: str = "$bs:$as_"
+        if pair_groups.lookup(gk) is .None { group_keys.push((gk.clone(), bs, as_)) }
+        let ps: Vec<(u64, u64)> = pair_groups.lookup(gk) ?? []
+        ps.push((i, ai))
+        pair_groups.insert(move gk, move ps)
+    }
+
+    let keep_entries: Vec<tabular.Entry> = []
+    for (gk, bs, as_) in group_keys {
+        let ps: Vec<(u64, u64)> = pair_groups.lookup(gk) ?? []
+        if ps.len() == 0 { continue }
+        let files: Vec<(i32, iceberg.FileRecord)> = [(befores[bi].held.spec, befores[bi].held.file.clone()) for (bi, _) in ps]
+        let o_b: ledger.Open = o.at(.Version { text: "$bs" }) catch { e => fail ledger_error(e) }
+        let o_a: ledger.Open = o.at(.Version { text: "$as_" }) catch { e => fail ledger_error(e) }
+        let del_b: Vec<bitmap.Roaring64> = erased_before(o_b, files, pool, limits)?
+        let del_a: Vec<bitmap.Roaring64> = erased_before(o_a, files, pool, limits)?
+        for k in 0..ps.len() {
+            let (bi, ai) = ps[k]
+            // Verify deletes grew monotonically (no row was un-deleted).
+            if !del_b[k].difference(del_a[k]).is_empty() { continue }
+            b_used[bi] = true
+            a_used[ai] = true
+            let newly: bitmap.Roaring64 = del_a[k].difference(del_b[k])
+            if newly.is_empty() { continue }
+            let h: view ledger.Held = befores[bi].held
+            let e: tabular.Entry = ivm_entry_of(h, o.table)
+            let n_del: u64 = newly.len()
+            let total_r: u64 = std.num.max(e.rows, 1)
+            e.keep = newly.to_vec()
+            // Proportional byte estimate (at least one small read unit per touched file).
+            let est_b: u64 = std.num.min(e.size, std.num.max(e.size * n_del / total_r, std.num.min(e.size, 65_536)))
+            diff_bytes += est_b
+            diff_rows += n_del
+            has_del = true
+            keep_entries.push(move e)
+        }
+    }
+
+    if keep_entries.len() > 0 {
+        slices.push(DeltaSlice {
+            sign: -1,
+            table: unmasked_table(o.table),
+            files: move keep_entries,
+            masked: false,
+        })
+    }
+
+    for i in 0..befores.len() {
+        if !b_used[i] { kept_before.push(befores[i].clone()) }
+    }
+    for i in 0..afters.len() {
+        if !a_used[i] { kept_after.push(afters[i].clone()) }
+    }
+}
+
+/// Groups remaining raw files by `(sign, masked, snap)` into `DeltaSlice`s.
+priv fn append_grouped_slices(o: ledger.Open, raw: Vec<RawSliceFile>, mut slices: Vec<DeltaSlice>) fails { Error } {
+    let groups: Map<str, Vec<RawSliceFile>> = Map.new()
+    let order: Vec<str> = []
+    for r in raw {
+        let key: str = if r.masked { "${r.sign}:m:${r.snap}" } else { "${r.sign}:p" }
+        if groups.lookup(key) is .None { order.push(key.clone()) }
+        let list: Vec<RawSliceFile> = groups.lookup(key) ?? []
+        list.push(r.clone())
+        groups.insert(move key, move list)
+    }
+    for key in order {
+        let list: Vec<RawSliceFile> = groups.lookup(key) ?? []
+        if list.len() == 0 { continue }
+        let sign: i64 = list[0].sign
+        let masked: bool = list[0].masked
+        let snap: i64 = list[0].snap
+        let t: tabular.Table = if masked {
+            (o.at(.Version { text: "$snap" }) catch { e => fail ledger_error(e) }).table.clone()
+        } else {
+            unmasked_table(o.table)
+        }
+        let entries: Vec<tabular.Entry> = [ivm_entry_of(r.held, o.table) for r in list]
+        slices.push(DeltaSlice { sign: sign, table: move t, files: move entries, masked: masked })
+    }
+}
+
+/// Whether snapshot `snap_id` of `o` has any live equality delete files.
+priv fn snap_has_eq_deletes(o: ledger.Open, snap_id: i64, mut cache: Map<i64, bool>, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    if cache.lookup(snap_id) is .Some(v) { return v }
+    let o_at: ledger.Open = o.at(.Version { text: "$snap_id" }) catch { e => fail ledger_error(e) }
+    let live: ledger.Contents = ledger.contents(o_at, pool) catch { e => fail ledger_error(e) }
+    let has_eq: bool = live.deletes.any(|d: ledger.Held| -> bool { d.file.content == .EqualityDeletes })
+    cache.insert(snap_id, has_eq)
+    has_eq
+}
+
+priv fn file_spec_key(h: ledger.Held) -> str { "${h.spec}|${h.file.url}" }
+
+/// Checks that every non-void partition field on every file in `files` has a readable value (not `.Unsaid`).
+priv fn partitions_readable(o: ledger.Open, files: Vec<ledger.Held>) -> bool {
+    for h in files {
+        let .Some(spec) = o.table.spec(h.spec) else { return false }
+        if spec.is_wide() { continue }
+        let cols: Vec<(tabular.Type, tabular.Transform)> = partition_cols(o.table, spec)
+        if leaves_out(cols, h.file.partition) { return false }
+    }
+    true
+}
+
+/// Converts a `ledger.Held` file record into a `tabular.Entry`, preserving all column bounds,
+/// sizes, split/row-group counts, and v3 `first_row` so view predicates prune changed files.
+pub fn ivm_entry_of(h: ledger.Held, t: tabular.Table) -> tabular.Entry {
+    let f: view iceberg.FileRecord = h.file
+    let bounds: Vec<tabular.Bounds> = bounds_of_record(f, t)
+    let sizes: Vec<(i32, u64)> = [(id, std.num.max(sz, 0).to_u64()) for (id, sz) in f.sizes]
+    let groups: u64 = f.splits.len()
+    tabular.Entry {
+        content: .Data,
+        url: f.url.clone(),
+        format: std.text.lower(f.format),
+        spec_id: h.spec,
+        partition: f.partition.clone(),
+        rows: std.num.max(f.rows, 0).to_u64(),
+        size: std.num.max(f.size, 0).to_u64(),
+        seq: f.seq ?? 0,
+        bounds: move bounds,
+        equality_ids: [],
+        referenced: .None,
+        blob_at: 0,
+        blob_len: 0,
+        sizes: move sizes,
+        one_group: groups <= 1,
+        groups: groups,
+        first_row: f.first_row,
+        sort_order_id: if f.order is .Some(id) { .Some(id.to_i32()) } else { .None },
+    }
+}
+
+priv fn bounds_of_record(f: iceberg.FileRecord, t: tabular.Table) -> Vec<tabular.Bounds> {
+    let ids: Vec<i32> = []
+    for (id, _) in f.lows { if !ids.contains(id) { ids.push(id) } }
+    for (id, _) in f.highs { if !ids.contains(id) { ids.push(id) } }
+    for (id, _) in f.values { if !ids.contains(id) { ids.push(id) } }
+    for (id, _) in f.nulls { if !ids.contains(id) { ids.push(id) } }
+    for (id, _) in f.nans { if !ids.contains(id) { ids.push(id) } }
+    let out: Vec<tabular.Bounds> = []
+    for id in ids {
+        if t.field_by_id(id) is .None { continue }
+        let lo: Option<Vec<u8>> = lookup_bytes(f.lows, id)
+        let hi: Option<Vec<u8>> = lookup_bytes(f.highs, id)
+        let vals: i64 = lookup_i64(f.values, id) ?? -1
+        let nulls: i64 = lookup_i64(f.nulls, id) ?? -1
+        let nans: i64 = lookup_i64(f.nans, id) ?? -1
+        out.push(tabular.Bounds { field_id: id, lo: move lo, hi: move hi, values: vals, nulls: nulls, nans: nans })
+    }
+    out
+}
+
+priv fn lookup_bytes(xs: Vec<(i32, Vec<u8>)>, id: i32) -> Option<Vec<u8>> {
+    for (k, v) in xs { if k == id { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn lookup_i64(xs: Vec<(i32, i64)>, id: i32) -> Option<i64> {
+    for (k, v) in xs { if k == id { return .Some(v) } }
+    .None
+}
+
+/// Copy of `t` with an empty snapshot so scans read `only` files without re-applying delete manifests.
+priv fn unmasked_table(t: tabular.Table) -> tabular.Table {
+    let out: tabular.Table = t.clone()
+    out.snapshot = .Some(tabular.Snapshot { id: 0, seq: 0, list: "", manifests: [] })
+    out
+}
+
+/// Copy of `t` with no snapshot (empty relation, 0 rows).
+priv fn empty_table_like(t: tabular.Table) -> tabular.Table {
+    let out: tabular.Table = t.clone()
+    out.snapshot = .None
+    out
+}
+
+/// Total live bytes and rows of `o`'s current snapshot, from snapshot summary or manifests.
+pub fn snapshot_totals(o: ledger.Open, pool: objstore.Pool) -> (u64, u64) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let .Some(sid) = ledger.snapshot_id(o) else { return (0, 0) }
+    let snaps: Vec<ledger.Snap> = o.snaps() catch { e => fail ledger_error(e) }
+    for s in snaps {
+        if s.id != sid { continue }
+        let b_opt: Option<i64> = if s.summary.text("total-files-size") is .Some(x) { (try std.text.parse_i64(x)).ok() } else { .None }
+        let r_opt: Option<i64> = if s.summary.text("total-records") is .Some(x) { (try std.text.parse_i64(x)).ok() } else { .None }
+        if b_opt is .Some(b) && r_opt is .Some(r) && b >= 0 && r >= 0 {
+            return (b.to_u64(), r.to_u64())
+        }
+    }
+    let live: ledger.Contents = ledger.contents(o, pool) catch { e => fail ledger_error(e) }
+    let (bytes, rows): (u64, u64) = (0, 0)
+    for h in live.data {
+        bytes += std.num.max(h.file.size, 0).to_u64()
+        rows += std.num.max(h.file.rows, 0).to_u64()
+    }
+    (bytes, rows)
+}

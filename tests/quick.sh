@@ -344,4 +344,5 @@ history/branches.py 1 30
 history/changes.py 1 30
 writes/overwrites.py 1 8
 writes/small_copies.py 1 6
+writes/incremental_queries.py 10000 5
 X

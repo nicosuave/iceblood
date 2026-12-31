@@ -1,0 +1,508 @@
+/// Comprehensive unit tests for IVM classification, delta planning, cost model, and Class A/B/C execution.
+namespace engine
+
+/// Helper: binds SQL query `text` without optimizing, returning `(Statement, Vec<TableInfo>, volatile)`.
+priv fn bind_raw_for_ivm(text: str, mut lake: Lake, pool: objstore.Pool) -> (Statement, Vec<TableInfo>, bool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let (q, _) = sql.parse_counting(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let names: Names = names_in(q)
+    let tables: Vec<TableInfo> = open_noted(names, text, [], mut lake, pool)?
+    let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, [], mut lake, pool, scan.ScanOptions {})?
+    let regclasses: Option<str> = maybe_regclasses(query_uses_regclass(q, tables, [], lake), mut lake, pool)?
+    let now: i64 = lake.now()
+    let luck: exec.Luck = lake.lucky()
+    let s: Statement = bind_with_tables(q, mut tables, [], pivots, now, luck, false, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(text, e) }
+    let drew: bool = s.sown || s.luck != luck
+    let views_timed: bool = tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).timed })
+    let volatile: bool = names.timed || views_timed || drew || lake.numbers.len() > 0 || names.pivots.len() > 0 || regclasses is .Some(_)
+    (move s, move tables, volatile)
+}
+
+/// Helper: creates a storage table matching `cls`'s visible + hidden columns and populates it with initial full refresh.
+priv fn ivm_init_storage(
+    storage_name: str,
+    query_text: str,
+    extra_props: str,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> (IvmClass, Vec<TableInfo>, Vec<RecordedSource>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (raw_s, tables, volatile) = bind_raw_for_ivm(query_text, mut lake, pool)?
+    let cls: IvmClass = classify_ivm(raw_s, tables, volatile)
+
+    // Record initial source states for every scanned Iceberg table.
+    let recs: Vec<RecordedSource> = []
+    for t in tables {
+        if is_ivm_iceberg_table(t) {
+            let o: ledger.Open = open_target(t.path, mut lake, pool)?
+            recs.push(ivm_rec(o))
+        } else {
+            recs.push(RecordedSource { name: t.path.clone(), uuid: "" })
+        }
+    }
+
+    // Build augmented full-refresh statement (visible + hidden columns).
+    let full_stmt: Statement = match cls {
+        .MergeGroups(mp) => build_merge_full_stmt(mp, .None, true),
+        .RecomputeGroups(rp) => build_recompute_full_stmt(rp, true),
+        .RowsNoGroups(lp) => lp.stmt.clone(),
+        .FullRefresh { .. } => raw_s.clone(),
+    }
+
+    // Create storage table with matching columns.
+    let cols: Vec<ledger.NewColumn> = columns_for(full_stmt, Map.new(), [], false)?
+    let dir: str = folder_of([storage_name.clone()], lake)?
+    let props: Vec<(str, str)> = if extra_props.len() > 0 {
+        let out: Vec<(str, str)> = []
+        for pair in extra_props.split(",") {
+            let parts: Vec<str> = pair.split("=")
+            if parts.len() == 2 { out.push((parts[0].trim().clone(), parts[1].trim().clone())) }
+        }
+        out
+    } else { [] }
+    let nt = ledger.NewTable { name: [storage_name.clone()], columns: move cols, props: move props }
+    let created: ledger.Open = ledger.new_folder(nt, dir) catch { e => fail ledger_error(e) }
+    let j = Job { text: query_text.clone(), known: [], limits: Limits { scan: scan.ScanOptions { workers: 2 } } }
+    let fields: Vec<tabular.Field> = columns_in(created)
+    let adapted: Statement = adapt_stmt_to_storage(full_stmt, fields, j)?
+    let prep = Prepared { statement: Statement { by_number: .Some([]), ..optimize(adapted, j.limits.scan) }, tables: tables.clone() }
+    let _ = pour(j, mut created, prep, fields, mut lake, pool)?
+    (move cls, move tables, move recs)
+}
+
+/// Runs one incremental refresh step on `storage_name` and updates `recs` to the new source states.
+priv fn ivm_step_refresh(
+    storage_name: str,
+    query_text: str,
+    mut recs: Vec<RecordedSource>,
+    force_inc: bool,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> IvmOutcome needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let lim = Limits { scan: scan.ScanOptions { workers: 2 } }
+    let j = Job { text: query_text.clone(), known: [], limits: lim.clone() }
+    let (raw_s, tables, volatile) = bind_raw_for_ivm(query_text, mut lake, pool)?
+    let cls: IvmClass = classify_ivm(raw_s, tables, volatile)
+
+    let deltas: Vec<Option<SourceDelta>> = []
+    let next_recs: Vec<RecordedSource> = []
+    for i in 0..tables.len() {
+        if is_ivm_iceberg_table(tables[i]) {
+            let o: ledger.Open = open_target(tables[i].path, mut lake, pool)?
+            next_recs.push(ivm_rec(o))
+            match extract_source_delta(o, recs[i], pool, lim)? {
+                .Delta(sd) => deltas.push(.Some(move sd)),
+                .Full { reason } => return .Fallback { reason: reason },
+            }
+        } else {
+            deltas.push(.None)
+            next_recs.push(recs[i].clone())
+        }
+    }
+
+    let storage: ledger.Open = open_target([storage_name.clone()], mut lake, pool)?
+    let outcome: IvmOutcome = apply_incremental_refresh(
+        j, cls, tables, deltas, mut storage, [("iceblood.refresh-mode", "incremental")], force_inc, mut lake, pool,
+    )?
+    if outcome is .Applied { .. } { recs = move next_recs }
+    outcome
+}
+
+/// Compares the first `n_vis` columns of `storage_name` against `query_text` as sorted row multisets.
+priv fn assert_storage_equals_query(storage_name: str, n_vis: u64, query_text: str, mut lake: Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let lim = Limits { scan: scan.ScanOptions { workers: 2 } }
+    let a_live: Answer = execute(query_text, [], mut lake, pool, lim)?
+    let live_rows: Vec<str> = [std.text.join([a_live.show(r, c) for c in 0..n_vis], "|") for r in 0..a_live.rows()]
+    a_live.close()
+    live_rows.sort()
+
+    let a_stor: Answer = execute("SELECT * FROM $storage_name", [], mut lake, pool, lim)?
+    let stor_rows: Vec<str> = [std.text.join([a_stor.show(r, c) for c in 0..n_vis], "|") for r in 0..a_stor.rows()]
+    a_stor.close()
+    stor_rows.sort()
+
+    assert stor_rows == live_rows
+}
+
+test "classifier places query shapes into A, B, C, and D strictly by allowlist" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        ivm_exec(mut lake, pool, "CREATE TABLE a (k INT, g INT, x BIGINT, y DOUBLE, b BOOLEAN, s VARCHAR)")?
+        ivm_exec(mut lake, pool, "CREATE TABLE c (k INT, v BIGINT)")?
+
+        // Class A: mergeable aggregates with GROUP BY, ungrouped, FILTER, ORDER BY without LIMIT.
+        for q in [
+            "SELECT k, count(*), count(x), sum(x), avg(x), min(x), max(x), bool_and(b), bool_or(b) FROM a GROUP BY k",
+            "SELECT k, sum(x) FILTER (WHERE y > 0) + 1 FROM a GROUP BY k ORDER BY k",
+            "SELECT count(*), sum(x) FROM a",
+            "SELECT a.k, sum(a.x + c.v) FROM a JOIN c ON a.k = c.k GROUP BY a.k",
+        ] {
+            let (s, ts, vol) = bind_raw_for_ivm(q, mut lake, pool)?
+            assert classify_ivm(s, ts, vol) is .MergeGroups(_)
+        }
+
+        // Class B: count(distinct), median, string_agg, HAVING, DISTINCT, ROLLUP with common key, Window with PARTITION BY, LEFT/SEMI/ANTI joins.
+        for q in [
+            "SELECT k, count(DISTINCT x) FROM a GROUP BY k",
+            "SELECT k, median(x) FROM a GROUP BY k",
+            "SELECT k, string_agg(s, ',' ORDER BY x) FROM a GROUP BY k",
+            "SELECT k, sum(x) FROM a GROUP BY k HAVING sum(x) > 10",
+            "SELECT DISTINCT k, g FROM a",
+            "SELECT k, g, sum(x) FROM a GROUP BY k, ROLLUP(g)",
+            "SELECT k, x, sum(x) OVER (PARTITION BY k ORDER BY x) FROM a",
+            "SELECT a.k, count(c.v) FROM a LEFT JOIN c ON a.k = c.k GROUP BY a.k",
+            "SELECT a.k, count(*) FROM a WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.k) GROUP BY a.k",
+            "SELECT a.k, count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.k = a.k) GROUP BY a.k",
+        ] {
+            let (s, ts, vol) = bind_raw_for_ivm(q, mut lake, pool)?
+            assert classify_ivm(s, ts, vol) is .RecomputeGroups(_)
+        }
+
+        // Class C: filters, projections, inner joins, UNION ALL.
+        for q in [
+            "SELECT k, x * 2 FROM a WHERE x > 0",
+            "SELECT a.k, a.x, c.v FROM a JOIN c ON a.k = c.k ORDER BY a.k",
+            "SELECT k, x FROM a UNION ALL SELECT k, v FROM c",
+        ] {
+            let (s, ts, vol) = bind_raw_for_ivm(q, mut lake, pool)?
+            assert classify_ivm(s, ts, vol) is .RowsNoGroups(_)
+        }
+
+        // Class D: LIMIT, window without PARTITION BY, disjoint window partitions, ROLLUP without common key, FULL JOIN, NOT IN, key from right of LEFT JOIN, recursive CTE, non-deterministic.
+        for (q, expected) in [
+            ("SELECT k, x FROM a LIMIT 5", "LIMIT"),
+            ("SELECT k, row_number() OVER (ORDER BY x) FROM a", "PARTITION BY"),
+            ("SELECT k, sum(x) OVER (PARTITION BY k), sum(x) OVER (PARTITION BY g) FROM a", "PARTITION BY"),
+            ("SELECT k, sum(x) FROM a GROUP BY ROLLUP(k)", "common key"),
+            ("SELECT a.k, c.v FROM a FULL JOIN c ON a.k = c.k", "FULL JOIN"),
+            ("SELECT c.k, count(*) FROM a LEFT JOIN c ON a.k = c.k GROUP BY c.k", "nullable side"),
+            ("SELECT a.k, count(*) FROM a WHERE a.k NOT IN (SELECT c.k FROM c) GROUP BY a.k", "NOT IN"),
+            ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r", "recursive"),
+            ("SELECT k, random() FROM a", "non-deterministic"),
+        ] {
+            let (s, ts, vol) = bind_raw_for_ivm(q, mut lake, pool)?
+            let res: IvmClass = classify_ivm(s, ts, vol)
+            if !(res is .FullRefresh { reason } && reason.contains(expected)) {
+                let got: str = match res {
+                    .MergeGroups(_) => "MergeGroups",
+                    .RecomputeGroups(_) => "RecomputeGroups",
+                    .RowsNoGroups(_) => "RowsNoGroups",
+                    .FullRefresh { reason } => "FullRefresh($reason)",
+                }
+                assert got == "FullRefresh containing '$expected' for '$q'"
+            }
+        }
+    }
+}
+
+test "Class A merges sums, avgs, counts, min/max, bools, floats, NULL keys, and falls back per-group to B" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        ivm_exec(mut lake, pool, "CREATE TABLE t (id INT, k VARCHAR, x BIGINT, dec DECIMAL(10, 2), f DOUBLE, b BOOLEAN)")?
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (1, 'a', 10, 1.50, 2.0, true), (2, 'a', 30, 2.50, 4.0, true), (3, 'b', 5, 0.50, 1.0, false), (4, NULL, 7, 3.00, 3.0, true)")?
+
+        let q: str = "SELECT k, count(*), count(x), sum(x), avg(x), sum(dec), avg(dec), sum(f), min(x), max(x), bool_and(b), bool_or(b), sum(x) FILTER (WHERE id > 1) + 100 FROM t GROUP BY k"
+        let (cls, _, recs) = ivm_init_storage("mv_a", q, "", mut lake, pool) catch { e => { assert reason(e) == "init ok"; fail e } }
+        assert cls is .MergeGroups(_)
+        assert_storage_equals_query("mv_a", 13, q, mut lake, pool)?
+
+        // Step 1: pure insert (updates 'a', adds 'c', adds NULL key) -> pure Class A!
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (5, 'a', 20, 1.00, 6.0, false), (6, 'c', 99, 9.99, 1.5, true), (7, NULL, NULL, NULL, NULL, NULL)")?
+        let r1: IvmOutcome = ivm_step_refresh("mv_a", q, mut recs, true, mut lake, pool) catch { e => { assert reason(e) == "r1 ok"; fail e } }
+        assert r1 is .Applied { strategy: "merge", .. }
+        assert_storage_equals_query("mv_a", 13, q, mut lake, pool)?
+
+        // Step 2: delete non-extreme from 'a' (id=5, x=20 while min=10, max=30) -> wait: f is float so deleting non-null f routes 'a' to B, while inserting into 'c' stays A -> mixed "AB" in one commit!
+        ivm_exec(mut lake, pool, "DELETE FROM t WHERE id = 5")?
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (8, 'c', 1, 0.01, 0.5, true)")?
+        let r2: IvmOutcome = ivm_step_refresh("mv_a", q, mut recs, true, mut lake, pool) catch { e => { assert reason(e) == "r2 ok"; fail e } }
+        assert r2 is .Applied { strategy: "merge, recompute", .. }
+        assert_storage_equals_query("mv_a", 13, q, mut lake, pool)?
+
+        // Step 3: delete the only row of group 'b' -> group 'b' reaches count(*) = 0 and disappears!
+        ivm_exec(mut lake, pool, "DELETE FROM t WHERE id = 3")?
+        let r3: IvmOutcome = ivm_step_refresh("mv_a", q, mut recs, true, mut lake, pool) catch { e => { assert reason(e) == "r3 ok"; fail e } }
+        assert r3 is .Applied { .. }
+        assert_storage_equals_query("mv_a", 13, q, mut lake, pool)?
+
+        // Step 4: delete row id=4 from NULL group (leaving only id=7 with NULL x/dec/f/b) -> NULL group survives with count(*)=1, sum=NULL!
+        ivm_exec(mut lake, pool, "DELETE FROM t WHERE id = 4")?
+        let r4: IvmOutcome = ivm_step_refresh("mv_a", q, mut recs, true, mut lake, pool) catch { e => { assert reason(e) == "r4 ok"; fail e } }
+        assert r4 is .Applied { .. }
+        assert_storage_equals_query("mv_a", 13, q, mut lake, pool)?
+
+        // Step 5: ungrouped aggregate going non-empty -> empty -> non-empty stays 1 row.
+        let qu: str = "SELECT count(*), sum(x), min(x) FROM t"
+        let (clsu, _, recsu) = ivm_init_storage("mv_u", qu, "", mut lake, pool) catch { e => { assert reason(e) == "init u ok"; fail e } }
+        assert clsu is .MergeGroups(_)
+        ivm_exec(mut lake, pool, "DELETE FROM t")?
+        let ru1: IvmOutcome = ivm_step_refresh("mv_u", qu, mut recsu, true, mut lake, pool) catch { e => { assert reason(e) == "ru1 ok"; fail e } }
+        assert ru1 is .Applied { .. }
+        assert_storage_equals_query("mv_u", 3, qu, mut lake, pool)?
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (10, 'z', 42, 1.00, 1.0, true)")?
+        let ru2: IvmOutcome = ivm_step_refresh("mv_u", qu, mut recsu, true, mut lake, pool) catch { e => { assert reason(e) == "ru2 ok"; fail e } }
+        assert ru2 is .Applied { strategy: "merge", .. }
+        assert_storage_equals_query("mv_u", 3, qu, mut lake, pool)?
+    }
+}
+
+test "Class B recomputes affected groups for count distinct, HAVING, ROLLUP, windows, and outer/semi/anti joins" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        ivm_exec(mut lake, pool, "CREATE TABLE l (id INT, k INT, g INT, v INT, s VARCHAR)")?
+        ivm_exec(mut lake, pool, "CREATE TABLE r (k INT, w INT)")?
+        ivm_exec(mut lake, pool, "INSERT INTO l VALUES (1, 1, 10, 5, 'a'), (2, 1, 10, 5, 'b'), (3, 2, 20, 9, 'c'), (4, NULL, 10, 1, 'n')")?
+        ivm_exec(mut lake, pool, "INSERT INTO r VALUES (1, 100), (2, 200)")?
+
+        // B1: count(distinct) + string_agg + HAVING
+        let q1: str = "SELECT k, count(DISTINCT v), string_agg(s, ',' ORDER BY id) FROM l GROUP BY k HAVING count(*) >= 1"
+        let (c1, _, recs1) = ivm_init_storage("mv_b1", q1, "", mut lake, pool) catch { e => { assert reason(e) == "b1 init ok"; fail e } }
+        assert c1 is .RecomputeGroups(_)
+
+        // B2: LEFT JOIN with keys from L only
+        let q2: str = "SELECT l.k, count(r.w), sum(r.w) FROM l LEFT JOIN r ON l.k = r.k GROUP BY l.k"
+        let (c2, _, recs2) = ivm_init_storage("mv_b2", q2, "", mut lake, pool) catch { e => { assert reason(e) == "b2 init ok"; fail e } }
+        assert c2 is .RecomputeGroups(_)
+
+        // B3: Window with PARTITION BY k
+        let q3: str = "SELECT id, k, sum(v) OVER (PARTITION BY k ORDER BY id) FROM l"
+        let (c3, _, recs3) = ivm_init_storage("mv_b3", q3, "", mut lake, pool) catch { e => { assert reason(e) == "b3 init ok"; fail e } }
+        assert c3 is .RecomputeGroups(_)
+
+        // B4: ROLLUP with common key k
+        let q4: str = "SELECT k, g, sum(v) FROM l GROUP BY k, ROLLUP(g)"
+        let (c4, _, recs4) = ivm_init_storage("mv_b4", q4, "", mut lake, pool) catch { e => { assert reason(e) == "b4 init ok"; fail e } }
+        assert c4 is .RecomputeGroups(_)
+
+        // Mutate BOTH l (change key 2 -> 3, insert into NULL key) and r (delete k=2, insert k=3)!
+        ivm_exec(mut lake, pool, "UPDATE l SET k = 3, v = 77 WHERE id = 3")?
+        ivm_exec(mut lake, pool, "INSERT INTO l VALUES (5, NULL, 10, 2, 'm')")?
+        ivm_exec(mut lake, pool, "DELETE FROM r WHERE k = 2")?
+        ivm_exec(mut lake, pool, "INSERT INTO r VALUES (3, 300), (1, 50)")?
+
+        assert (ivm_step_refresh("mv_b1", q1, mut recs1, true, mut lake, pool) catch { e => { assert reason(e) == "b1 step ok"; fail e } }) is .Applied { strategy: "recompute", .. }
+        assert_storage_equals_query("mv_b1", 3, q1, mut lake, pool)?
+
+        assert (ivm_step_refresh("mv_b2", q2, mut recs2, true, mut lake, pool) catch { e => { assert reason(e) == "b2 step ok"; fail e } }) is .Applied { strategy: "recompute", .. }
+        assert_storage_equals_query("mv_b2", 3, q2, mut lake, pool)?
+
+        assert (ivm_step_refresh("mv_b3", q3, mut recs3, true, mut lake, pool) catch { e => { assert reason(e) == "b3 step ok"; fail e } }) is .Applied { strategy: "recompute", .. }
+        assert_storage_equals_query("mv_b3", 3, q3, mut lake, pool)?
+
+        assert (ivm_step_refresh("mv_b4", q4, mut recs4, true, mut lake, pool) catch { e => { assert reason(e) == "b4 step ok"; fail e } }) is .Applied { strategy: "recompute", .. }
+        assert_storage_equals_query("mv_b4", 3, q4, mut lake, pool)?
+    }
+}
+
+test "Class C handles telescoping joins, self-joins, duplicates, -0.0 vs +0.0, collations, intervals, and CoW" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        // Part 1: Self-join + 2-table join with both sides changing simultaneously!
+        ivm_exec(mut lake, pool, "CREATE TABLE s (k INT, v INT)")?
+        ivm_exec(mut lake, pool, "CREATE TABLE u (k INT, w INT)")?
+        ivm_exec(mut lake, pool, "INSERT INTO s VALUES (1, 10), (2, 20)")?
+        ivm_exec(mut lake, pool, "INSERT INTO u VALUES (1, 100), (2, 200)")?
+
+        let q_join: str = "SELECT s.k, s.v, u.w FROM s JOIN u ON s.k = u.k"
+        let q_self: str = "SELECT a.k, a.v, b.v AS v2 FROM s a JOIN s b ON a.k = b.k"
+        let (_, _, recs_j) = ivm_init_storage("mv_join", q_join, "", mut lake, pool)?
+        let (_, _, recs_self) = ivm_init_storage("mv_self", q_self, "write.delete.mode=copy-on-write", mut lake, pool)?
+
+        // Both s and u change in one batch (inserts + deletes + updates).
+        ivm_exec(mut lake, pool, "INSERT INTO s VALUES (1, 15), (3, 30)")?
+        ivm_exec(mut lake, pool, "DELETE FROM s WHERE k = 2")?
+        ivm_exec(mut lake, pool, "INSERT INTO u VALUES (3, 300)")?
+        ivm_exec(mut lake, pool, "UPDATE u SET w = 101 WHERE k = 1")?
+
+        assert ivm_step_refresh("mv_join", q_join, mut recs_j, true, mut lake, pool)? is .Applied { strategy: "rows", .. }
+        assert_storage_equals_query("mv_join", 3, q_join, mut lake, pool)?
+
+        assert ivm_step_refresh("mv_self", q_self, mut recs_self, true, mut lake, pool)? is .Applied { strategy: "rows", .. }
+        assert_storage_equals_query("mv_self", 3, q_self, mut lake, pool)?
+
+        // Part 2: Exact copy counts, -0.0 vs +0.0, collations ('a' vs 'A'), and intervals ('1 day' vs '24 hours')!
+        ivm_exec(mut lake, pool, "CREATE TABLE odd (f DOUBLE, s VARCHAR COLLATE NOCASE, iv INTERVAL)")?
+        ivm_exec(mut lake, pool, "INSERT INTO odd VALUES (CAST('-0.0' AS DOUBLE), 'a', INTERVAL '1 day'), (0.0, 'a', INTERVAL '1 day'), (0.0, 'A', INTERVAL '24 hours'), (1.0, 'dup', INTERVAL '1 day'), (1.0, 'dup', INTERVAL '1 day')")?
+        let q_odd: str = "SELECT f, s, iv FROM odd"
+        let (_, _, recs_odd) = ivm_init_storage("mv_odd", q_odd, "", mut lake, pool)?
+
+        // Delete ONLY `-0.0`, ONLY `'a'`, ONLY ONE copy of `(1.0, 'dup')`!
+        ivm_exec(mut lake, pool, "DELETE FROM odd WHERE signbit(f) AND s = 'a'")?
+        ivm_exec(mut lake, pool, "INSERT INTO odd VALUES (2.0, 'new', INTERVAL '24 hours')")?
+        assert ivm_step_refresh("mv_odd", q_odd, mut recs_odd, true, mut lake, pool)? is .Applied { strategy: "rows", .. }
+
+        // Check exact -0.0 vs +0.0 preservation using signbit!
+        let a_chk: Answer = execute("SELECT count(*) FILTER (WHERE signbit(f)), count(*) FILTER (WHERE f = 0.0 AND NOT signbit(f)) FROM mv_odd", [], mut lake, pool, Limits {})?
+        assert a_chk.show(0, 0) == "0" && a_chk.show(0, 1) == "2"
+        a_chk.close()
+        assert_storage_equals_query("mv_odd", 3, q_odd, mut lake, pool)?
+    }
+}
+
+test "join delta places dTi on build side and runtime filters prune untouched partner files" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        // Create a 16-file table `big` with disjoint key ranges [b*1000 .. (b+1)*1000) and a small table `dim`.
+        ivm_exec(mut lake, pool, "CREATE TABLE big (k INT, v BIGINT)")?
+        for b in 0..16i64 {
+            let lo: i64 = b * 1000
+            ivm_exec(mut lake, pool, "INSERT INTO big SELECT range::INT, range * 3 FROM range($lo, ${lo + 1000})")?
+        }
+        ivm_exec(mut lake, pool, "CREATE TABLE dim (k INT, tag VARCHAR)")?
+        ivm_exec(mut lake, pool, "INSERT INTO dim VALUES (500, 'a'), (5500, 'b')")?
+
+        let q: str = "SELECT big.k, big.v, dim.tag FROM big JOIN dim ON big.k = dim.k"
+        let (raw_s, tables, vol) = bind_raw_for_ivm(q, mut lake, pool)?
+        let cls: IvmClass = classify_ivm(raw_s, tables, vol)
+        let .RowsNoGroups(lp) = cls else { assert false; return }
+
+        let o_big_0: ledger.Open = open_target(["big"], mut lake, pool)?
+        let o_dim_0: ledger.Open = open_target(["dim"], mut lake, pool)?
+        let rec_big: RecordedSource = ivm_rec(o_big_0)
+        let rec_dim: RecordedSource = ivm_rec(o_dim_0)
+
+        // Insert 1 single row into `dim` hitting only file 12 of `big` (k = 12345).
+        ivm_exec(mut lake, pool, "INSERT INTO dim VALUES (12345, 'new')")?
+
+        let o_big_1: ledger.Open = open_target(["big"], mut lake, pool)?
+        let o_dim_1: ledger.Open = open_target(["dim"], mut lake, pool)?
+        let lim = Limits { scan: scan.ScanOptions { workers: 2 } }
+        let .Delta(sd_big) = extract_source_delta(o_big_1, rec_big, pool, lim)? else { assert false; return }
+        let .Delta(sd_dim) = extract_source_delta(o_dim_1, rec_dim, pool, lim)? else { assert false; return }
+        assert sd_big.unchanged && !sd_dim.unchanged
+
+        // Build the delta plan directly and inspect EXPLAIN + execution reads!
+        let deltas: Vec<Option<SourceDelta>> = []
+        for t in tables {
+            if t.path == ["big"] { deltas.push(.Some(sd_big.clone())) }
+            else if t.path == ["dim"] { deltas.push(.Some(sd_dim.clone())) }
+            else { deltas.push(.None) }
+        }
+        let db: DeltaBuilder = DeltaBuilder.new(tables, deltas, lp.stmt.columns)
+        let .Some(dp) = db.linear_delta(lp.stmt.plan) else { assert false; return }
+        let out_ids: Vec<u64> = [remap_id(id, dp.map) for id in lp.stmt.output]
+        let delta_stmt = Statement {
+            plan: move dp.plan,
+            output: move out_ids,
+            columns: move db.cols,
+            ..lp.stmt.clone()
+        }
+        let opt_s: Statement = optimize(delta_stmt, lim.scan)
+        let prep = Prepared { statement: move opt_s, tables: move db.tables }
+        pool.fs_log_start()
+        let a: Answer = prep.run(pool, lim.scan)?
+        let fs_events: Vec<objstore.FsEvent> = pool.fs_log_stop()
+        assert a.rows() == 1
+        assert a.show(0, 0) == "12345" && a.show(0, 2) == "new"
+        a.close()
+        // Verify runtime filter pruning: `big` has 16 data files, and `dTi` (1 row, k=12345) should prune nearly all of them!
+        let big_files: Set<str> = Set.new()
+        for ev in fs_events {
+            if ev.path.contains("/big/data/") && ev.path.ends_with(".parquet") {
+                let _ = big_files.insert(ev.path.clone())
+            }
+        }
+        assert big_files.len() <= 2
+    }
+}
+
+test "incremental refresh respects low --memory budget with spilling" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        let tight = Limits { memory: 16 * 1024 * 1024, dir: d.clone(), scan: scan.ScanOptions { workers: 2 } }
+        let a0: Answer = execute("CREATE TABLE m (id INT, k INT, x BIGINT, s VARCHAR)", [], mut lake, pool, tight)?
+        a0.close()
+        for b in 0..4i64 {
+            let lo: i64 = b * 5000
+            let a1: Answer = execute("INSERT INTO m SELECT range::INT, (range % 500)::INT, range, 'val_' || range::VARCHAR FROM range($lo, ${lo + 5000})", [], mut lake, pool, tight)?
+            a1.close()
+        }
+        let a2: Answer = execute("CREATE MATERIALIZED VIEW mv_mem AS SELECT k, count(*) AS cnt, sum(x) AS sx, min(x) AS mn FROM m GROUP BY k", [], mut lake, pool, tight)?
+        a2.close()
+        let a3: Answer = execute("INSERT INTO m SELECT range::INT, (range % 500)::INT, range, 'new_' || range::VARCHAR FROM range(30000, 31000)", [], mut lake, pool, tight)?
+        a3.close()
+        let a4: Answer = execute("DELETE FROM m WHERE id % 40 = 0", [], mut lake, pool, tight)?
+        a4.close()
+        let a5: Answer = execute("REFRESH MATERIALIZED VIEW mv_mem INCREMENTAL", [], mut lake, pool, tight)?
+        assert a5.show(0, 0) == "incremental"
+        a5.close()
+        assert_storage_equals_query("mv_mem", 4, "SELECT k, count(*) AS cnt, sum(x) AS sx, min(x) AS mn FROM m GROUP BY k", mut lake, pool)?
+    }
+}
+
+test "window materialized views refresh incrementally for expressions, unnest, CTE join, distinct, and group by" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+
+        ivm_exec(mut lake, pool, "CREATE TABLE t (id INT, k INT, s VARCHAR, v INT, l INT[])")?
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (1, 1, 'a', 10, [1, 2]), (2, 2, 'b', 20, [3]), (3, 3, 'a', 30, [4, 5]), (4, 4, 'b', 40, [])")?
+
+        let shapes: Vec<(str, str)> = [
+            ("w_expr", "SELECT id, sum(v) OVER (PARTITION BY k % 2) AS sv FROM t"),
+            ("w_unnest", "SELECT x.id, x.u, sum(x.v) OVER (PARTITION BY x.k) AS sv FROM (SELECT *, unnest(l) AS u FROM t) x"),
+            ("w_cte", "SELECT x.id, sum(x.v) OVER (PARTITION BY x.k) AS sv FROM (WITH w AS (SELECT * FROM t WHERE v > 0) SELECT w.* FROM w JOIN w w2 ON w.id = w2.id) x"),
+            ("w_distinct", "SELECT x.id, sum(x.v) OVER (PARTITION BY x.k) AS sv FROM (SELECT DISTINCT * EXCLUDE (id), k AS id FROM t) x"),
+            ("w_group", "SELECT k, s, sum(count(*)) OVER (PARTITION BY k) AS tot FROM t GROUP BY k, s"),
+        ]
+        for (name, sql) in shapes {
+            ivm_exec(mut lake, pool, "CREATE MATERIALIZED VIEW $name AS $sql")?
+        }
+
+        // Mutate: insert, update, delete.
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (5, 1, 'a', 50, [6]), (6, 2, 'c', 60, [7, 8])")?
+        ivm_exec(mut lake, pool, "UPDATE t SET v = v + 5 WHERE id = 2")?
+        ivm_exec(mut lake, pool, "DELETE FROM t WHERE id = 4")?
+
+        for (name, sql) in shapes {
+            let a_ref: Answer = execute("REFRESH MATERIALIZED VIEW $name INCREMENTAL", [], mut lake, pool, Limits {})?
+            assert a_ref.show(0, 0) == "incremental"
+            a_ref.close()
+            let a_mv: Answer = execute("SELECT * FROM $name ORDER BY 1, 2", [], mut lake, pool, Limits {})?
+            let a_lv: Answer = execute("SELECT * FROM ($sql) q ORDER BY 1, 2", [], mut lake, pool, Limits {})?
+            assert a_mv.rows() == a_lv.rows()
+            for r in 0..a_mv.rows() {
+                for c in 0..a_mv.names.len() {
+                    assert a_mv.show(r, c) == a_lv.show(r, c)
+                }
+            }
+            a_mv.close()
+            a_lv.close()
+        }
+    }
+}

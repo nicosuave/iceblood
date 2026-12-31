@@ -311,6 +311,18 @@ def test_types_and_queries(tmp):
         check(f"types over two servers: {what[:24]}", near.stdout == twice.stdout, (near.stdout, twice.stdout, twice.stderr))
     stop_server(hop)
 
+    # Statements on materialized views and SHOW CREATE name the server's own objects
+    for steps, want in (
+        ("CREATE MATERIALIZED VIEW prod.sales.mv AS SELECT region, count(*) AS n FROM prod.sales.orders GROUP BY region; REFRESH MATERIALIZED VIEW prod.sales.mv; SELECT sum(n) AS n FROM prod.sales.mv", "\n3\n"),
+        ("SHOW CREATE MATERIALIZED VIEW prod.sales.mv", "FROM sales.orders"),
+        ("SHOW CREATE TABLE prod.sales.orders", "CREATE TABLE"),
+        ("USE prod.sales; REFRESH MATERIALIZED VIEW mv; COMMENT ON MATERIALIZED VIEW mv IS 'x'; ALTER MATERIALIZED VIEW mv RENAME TO mv2; DROP MATERIALIZED VIEW mv2", "Success"),
+    ):
+        r = run_cli(att + steps)
+        check(f"over the server: {steps[:40]}", r.returncode == 0 and want in r.stdout, (r.stdout, r.stderr))
+    r = run_cli("SELECT count(*) AS n FROM sales.mv2", ["--folder", wh])
+    check("the materialized view was dropped on the server", r.returncode != 0, r.stdout)
+
     # Empty result set
     empty_direct = run_cli("SELECT * FROM items WHERE id < 0", ["--folder", wh])
     empty_attach = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); SELECT * FROM prod.items WHERE id < 0;")

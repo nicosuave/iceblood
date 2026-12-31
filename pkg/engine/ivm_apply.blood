@@ -1,0 +1,2043 @@
+/// Execution and atomic Iceberg commit for incremental materialized view refresh.
+///
+/// Implements the `merge` (`MergeGroups`), `recompute` (`RecomputeGroups`), and `rows` (`RowsNoGroups`)
+/// strategies using the engine's own spilling operators (`exec.Context` + `TableInfo.lent` + `exec.Outlet`),
+/// committing all additions and deletions in one Iceberg snapshot via `FileSink`, `Struck`, `erase`,
+/// and `ledger.Work` (respecting merge-on-read vs copy-on-write table modes).
+namespace engine
+
+/// Outcome of attempting an incremental refresh.
+@derive(Eq, Show)
+pub enum IvmOutcome {
+    /// Applied incrementally in one snapshot. `strategy` is `"merge"`, `"recompute"`, `"merge, recompute"`, or `"rows"`.
+    Applied { strategy: str, rows_added: u64, rows_removed: u64 }
+    /// Cannot or should not refresh incrementally; caller falls back to full refresh (or fails on `INCREMENTAL`).
+    Fallback { reason: str }
+}
+
+/// Top-level incremental refresh entrypoint once the view query has been classified and source deltas extracted.
+pub fn apply_incremental_refresh(
+    j: Job,
+    cls: IvmClass,
+    orig_tables: Vec<TableInfo>,
+    deltas: Vec<Option<SourceDelta>>,
+    mut storage: ledger.Open,
+    notes: Vec<(str, str)>,
+    force_incremental: bool,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> IvmOutcome needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if cls is .FullRefresh { reason } {
+        return .Fallback { reason: reason.clone() }
+    }
+    let (storage_bytes, storage_rows) = snapshot_totals(storage, pool)?
+    let local: bool = objstore.is_local(storage.table.location)
+    let cost: CostDecision = decide_ivm_cost(cls, deltas, storage_bytes, storage_rows, local, force_incremental)
+    let (large_table, storage_heavy): (bool, bool) = match move cost {
+        .Full { reason, .. } => return .Fallback { reason: move reason },
+        .Incremental { est_full_bytes, .. } => (
+            est_full_bytes >= IVM_MIN_COST_BYTES,
+            est_full_bytes >= IVM_MIN_COST_BYTES && storage_bytes * 10 >= est_full_bytes,
+        ),
+    }
+
+    match cls {
+        .MergeGroups(mp) => apply_merge_groups(j, mp, orig_tables, deltas, mut storage, storage_rows, local, large_table, storage_heavy, notes, force_incremental, mut lake, pool)?,
+        .RecomputeGroups(rp) => apply_recompute_groups(j, rp, orig_tables, deltas, mut storage, storage_rows, local, large_table, notes, force_incremental, mut lake, pool)?,
+        .RowsNoGroups(lp) => apply_rows_no_groups(j, lp, orig_tables, deltas, mut storage, notes, mut lake, pool)?,
+        .FullRefresh { reason } => .Fallback { reason: reason.clone() },
+    }
+}
+
+// ---- Storage table verification & commit helpers ----
+
+/// Checks that `storage` has `n_vis + hidden.len()` data columns and that the hidden columns match names.
+priv fn storage_matches_hidden(storage: ledger.Open, n_vis: u64, hidden: Vec<HiddenCol>) -> bool {
+    let fields: Vec<tabular.Field> = columns_in(storage)
+    if fields.len() != n_vis + hidden.len() { return false }
+    for i in 0..hidden.len() {
+        if !same_name(fields[n_vis + i].name, hidden[i].name) { return false }
+    }
+    true
+}
+
+/// Maximum exact-row grouping key columns (matching `exec.MAX_KEYS = 63`).
+priv const IVM_MAX_KEYS: u64 = 63
+
+/// Builds a `FileSink` configured for writing new rows into `storage`.
+priv fn ivm_file_sink(j: Job, storage: ledger.Open, fields: Vec<tabular.Field>, sorted: Vec<pqwrite.Sorted> = []) -> FileSink needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let shape: Layout = layout_of(storage)?
+    shape.sorted = sorted.clone()
+    shape.follow_table(storage, fields)?
+    let k: FileSink = FileSink.new(shape, fields, Picked {})?
+    k.fit(j)
+    k
+}
+
+/// Commits `k` (new rows) and `gone` (deleted storage positions) in a single atomic Iceberg snapshot
+/// carrying `notes` (`refresh-state`, `iceblood.refresh-context`, `iceblood.refresh-mode`, `iceblood.refresh-strategy`).
+/// Uses copy-on-write (rewriting touched files) when `write.delete.mode` or `write.update.mode` is
+/// `'copy-on-write'`, and merge-on-read (v2 position deletes / v3 deletion vectors) otherwise.
+priv fn commit_ivm_delta(
+    j: Job,
+    mut storage: ledger.Open,
+    mut k: FileSink,
+    gone: Vec<Gone>,
+    notes: Vec<(str, str)>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let cow: bool = std.text.lower(storage.prop("write.delete.mode", "merge-on-read")) == "copy-on-write"
+        || std.text.lower(storage.prop("write.update.mode", "merge-on-read")) == "copy-on-write"
+
+    let deletes: Vec<(i32, iceberg.FileRecord)> = []
+    let removed: Vec<str> = []
+    let within: Vec<str> = []
+    let del_unsent: Vec<(str, Vec<u8>)> = []
+
+    if cow && gone.len() > 0 {
+        let cow_res: Result<(Vec<str>, Vec<str>), Error> = try rewrite_cow_files(j, storage, gone, mut k, pool)
+        match move cow_res {
+            .Ok((rem, wth)) => {
+                removed = move rem
+                within = move wth
+            }
+            .Err(e) => {
+                k.undo(pool)
+                fail e
+            }
+        }
+    } else if gone.len() > 0 {
+        let er_res: Result<Erased, Error> = try erase(storage, gone, [], pool, j.limits, false)
+        match move er_res {
+            .Ok(e) => {
+                deletes = e.deletes.clone()
+                removed = e.removed.clone()
+                within = e.within.clone()
+                del_unsent = std.mem.take(mut e.unsent)
+            }
+            .Err(e) => {
+                k.undo(pool)
+                fail e
+            }
+        }
+    }
+
+    let (added, unsent) = k.finish_unsent(pool) catch { e => { k.undo(pool); fail e } }
+    for x in move del_unsent { unsent.push(move x) }
+
+    let has_rem: bool = removed.len() > 0 || deletes.len() > 0
+    let op: str = if added.len() > 0 && has_rem { "overwrite" } else if has_rem { "delete" } else { "append" }
+    let work = ledger.Work {
+        operation: op,
+        added: move added,
+        spec_id: storage.spec_id(),
+        deletes: move deletes,
+        removed: move removed,
+        within: move within,
+        notes: notes.clone(),
+        pinned: true,
+    }
+    commit_files(mut storage, work, move unsent, mut lake, pool)?
+}
+
+/// Copy-on-write deletion: rewrites surviving rows of partially-deleted files into `k` and returns `(removed, within)`.
+priv fn rewrite_cow_files(
+    j: Job,
+    storage: ledger.Open,
+    gone: Vec<Gone>,
+    mut k: FileSink,
+    pool: objstore.Pool,
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let found: ledger.Found = ledger.find_records(storage, [g.url.clone() for g in gone], [], pool) catch { e => fail ledger_error(e) }
+    let known: Vec<(i32, iceberg.FileRecord)> = found.files.clone()
+    let (ones, entries) = by_path(gone, known)
+    for es in entries { if es.len() == 0 { fail .Ledger { error: .Conflict { name: storage.name.clone() } } } }
+
+    let removed: Vec<str> = []
+    let fields: Vec<tabular.Field> = columns_in(storage)
+    let partial_files: Vec<(i32, iceberg.FileRecord)> = []
+    let partial_gone: Vec<bitmap.Roaring64> = []
+
+    for i in 0..ones.len() {
+        let (spec, f) = known[entries[i][0]].clone()
+        removed.push(ledger.removal_name(f))
+        // Drop any position deletes referencing this file, since we rewrite it clean.
+        for (_, d) in known { if is_about(d, f.url) { removed.push(ledger.removal_name(d)) } }
+        if !ones[i].whole {
+            partial_files.push((spec, f))
+            partial_gone.push(ones[i].rows.clone())
+        }
+    }
+
+    if partial_files.len() > 0 {
+        let only_entries: Vec<tabular.Entry> = [ivm_entry_of(ledger.Held { spec: s, file: f.clone() }, storage.table) for (s, f) in partial_files]
+        let t_scan: tabular.Table = storage.table.clone()
+        let cols: Vec<ColumnInfo> = []
+        let scan_ids: Vec<u64> = []
+        let scan_fields: Vec<u64> = []
+        let out_types: Vec<exec.Type> = []
+        let out_names: Vec<str> = []
+        let b_tmp: Binder = new_binder([], [])
+        for fi in 0..t_scan.fields.len() {
+            if t_scan.fields[fi].inside || t_scan.fields[fi].typ == .Unknown { continue }
+            let ty: exec.Type = storage_field_exec_type(mut b_tmp, t_scan.fields[fi])?
+            let cid: u64 = fresh_col(mut cols, t_scan.fields[fi].name, ty)
+            scan_ids.push(cid)
+            scan_fields.push(fi)
+            out_types.push(ty)
+            out_names.push(t_scan.fields[fi].name.clone())
+        }
+        let place_cid: u64 = fresh_col(mut cols, PLACE_NAME, .Int)
+        scan_ids.push(place_cid)
+        scan_fields.push(PLACE)
+        out_types.push(.Int)
+        out_names.push(PLACE_NAME.clone())
+
+        let st_stmt = Statement {
+            plan: Plan.Scan { table: 0, ids: scan_ids.clone(), fields: move scan_fields, filter: [], extra: [] },
+            output: scan_ids.clone(),
+            names: move out_names,
+            columns: move cols,
+            shared: [],
+            params: [],
+            shapes: b_tmp.shapes.clone(),
+            types: move out_types,
+        }
+        let prep = Prepared {
+            statement: optimize(st_stmt, j.limits.scan),
+            tables: [TableInfo { path: [TARGET], table: move t_scan, placed: true, only: .Some(move only_entries) }],
+        }
+        let place_col_idx: u64 = fields.len()
+        let url_to_idx: Map<str, u64> = Map.new()
+        for i in 0..partial_files.len() { url_to_idx.insert(partial_files[i].1.url.clone(), i) }
+
+        let a: Answer = prep.run_keeping(pool, j.limits.scan, j.limits.memory, j.limits.dir, false)?
+        let write_res: Result<(), Error> = try {
+            let file_urls: Vec<str> = places_in(a, prep)
+            let at = Piece { rows: std.num.max(if a.on_disk() { a.rows_in(j.limits.memory / 4) } else { a.rows() }, 1) }
+            while a.open_piece(mut at)? {
+                let pcol: view exec.Col = a.column(place_col_idx)
+                let keep_rows: Vec<u32> = []
+                for r in 0..a.rows() {
+                    let (fnum, row_pos) = scan.split_place(pcol.vals[r])
+                    let del: bool = if fnum < file_urls.len() {
+                        if url_to_idx.lookup(file_urls[fnum]) is .Some(pi) { partial_gone[pi].contains(row_pos) } else { false }
+                    } else { false }
+                    if !del { keep_rows.push(r.to_u32()) }
+                }
+                if keep_rows.len() > 0 {
+                    let pk = Picked { base: 0, rows: move keep_rows }
+                    k.add(a, pk, spread_rows(a, pk, fields, storage)?, pool, j.limits.scan.workers)?
+                }
+            }
+            a.rewind(at)
+        }
+        a.close()
+        write_res?
+    }
+
+    removed.sort()
+    removed.dedup()
+    (move removed, found.within.clone())
+}
+
+// ---- Spilled-context execution helpers (`TableInfo.lent` + `exec.Outlet`) ----
+
+/// Wraps an already-held table inside `exec.Context` as a `TableInfo` with `lent: .Some(...)`,
+/// allowing downstream engine plans to join/filter/aggregate over it without copying to a `Sheet`.
+priv fn lent_table_of(
+    table: u64,
+    ids: Vec<u64>,
+    types: Vec<exec.Type>,
+    rows: u64,
+    shapes: Vec<Vec<tabular.Part>>,
+    name: str,
+) -> TableInfo {
+    let l = Lent { table: table, ids: ids.clone(), types: types.clone(), rows: rows, shapes: shapes.clone() }
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: tabular.PLAIN_ID - i.to_i32(), name: "c$i", typ: .Other, required: false, initial: .Null, hidden: false }
+        for i in 0..ids.len()
+    ]
+    TableInfo { path: [name.clone()], table: scan.plain_table(name, fields, [], [], false), lent: .Some(move l), origin: .Temp }
+}
+
+/// Moves a held table inside `a.runner.ctx` to disk before a heavy downstream operator when it takes
+/// more than a sixteenth of the memory limit, giving the next operator the full memory budget.
+priv fn maybe_spill_held(mut a: Answer, table: u64, memory: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if memory != std.u64.MAX && !a.runner.ctx.on_disk(table) && a.runner.ctx.held() > memory / 16 {
+        a.runner.ctx.put_away(table) catch { e => fail located("", e) }
+    }
+}
+
+/// Memory budget for an incremental refresh `exec.Context`, reserving headroom for `FileSink`,
+/// `exec.Outlet`, scan buffers, and `Struck` delete bitmaps so peak RSS stays within full refresh's.
+priv fn ivm_ctx_memory(j: Job) -> u64 {
+    if j.limits.memory == std.u64.MAX { return std.u64.MAX }
+    j.limits.memory * 3 / 4
+}
+
+/// Runs `s` over `tables` (which may include `Lent` tables living in `base_ans.runner.ctx` alongside
+/// Iceberg `Plan.Scan` tables) inside `base_ans.runner.ctx`, returning `(result_table, result_ids, place_urls)`.
+priv fn ivm_run_in_ctx(
+    mut base_ans: Answer,
+    s: Statement,
+    tables: Vec<TableInfo>,
+    j: Job,
+    pool: objstore.Pool,
+    outlet: Option<view exec.Outlet> = .None,
+) -> (u64, Vec<u64>, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    pool.heed()
+    defer pool.unheed()
+    let stats: Vec<TableStats> = read_stats(s, tables, pool, j.limits.scan.takes(.Counts)) catch { e => fail stopped_or(located("", e), pool) }
+    let memory: u64 = ivm_ctx_memory(j)
+    let opt: scan.ScanOptions = j.limits.scan
+    let most: u64 = std.num.min(opt.most_memory, std.num.max(memory / 8, std.num.min(memory / 2, LEAST_FETCHED)))
+    let within: scan.ScanOptions = scan.ScanOptions {
+        memory: std.num.min(opt.memory, most),
+        most_memory: most,
+        payloads: std.num.max(memory / 4, std.num.min(memory / 2, LEAST_FETCHED)),
+        ..opt
+    }
+    let ctx: exec.Context = std.mem.replace<exec.Context>(mut base_ans.runner.ctx, exec.Context.new(1))
+    ctx.shapes = s.shapes.clone()
+    let r: Runner = new_runner(s, tables, move stats, move ctx, within)
+    let order: Option<Order> = .None
+    let done: Result<(u64, Vec<u64>), exec.Error> = try run_statement(s, mut r, pool, false, outlet, mut order)
+    if done is .Ok(_) {
+        if outlet is .Some(o) {
+            if (try o.drain(r.ctx)) is .Err(de) { done = .Err(de) }
+        }
+    }
+    let urls: Vec<str> = if done is .Ok(_) {
+        let own: Option<u64> = for i in 0..tables.len() { if tables[i].placed { break .Some(i) } } else { .None }
+        if own is .Some(_) {
+            let made: Option<u64> = place_id(s.plan, own)
+            for q in s.shared { if made is .None { made = place_id(q, own) } }
+            if made is .Some(id) { r.ctx.files_of(id) } else { [] }
+        } else { [] }
+    } else { [] }
+    hand_back(mut r.stats, pool)
+    base_ans.runner.ctx = std.mem.replace<exec.Context>(mut r.ctx, exec.Context.new(1))
+    match move done {
+        .Ok((t, ids)) => (t, move ids, move urls),
+        .Err(e) => fail stopped_or(located("", e), pool),
+    }
+}
+
+/// Swaps the table/columns shown by `a` without transferring `a.runner.ctx`.
+priv fn ivm_set_face(mut a: Answer, f: Face) {
+    a.names = f.names.clone()
+    a.types = f.types.clone()
+    a.said = f.said.clone()
+    a.table = f.table
+    a.ids = f.ids.clone()
+}
+
+/// Runs `s` over `tables` inside `base_ans.runner.ctx` and streams all produced rows into `FileSink k`
+/// (via `exec.Outlet` when shaped, plus piece-by-piece fallback), dropping the temporary result table
+/// while preserving held tables in `base_ans.runner.ctx`.
+priv fn ivm_pour_in_ctx(
+    mut base_ans: Answer,
+    s: Statement,
+    tables: Vec<TableInfo>,
+    j: Job,
+    storage: ledger.Open,
+    fields: Vec<tabular.Field>,
+    mut k: FileSink,
+    pool: objstore.Pool,
+) -> u64 needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let opt_s: Statement = Statement { by_number: .Some([]), ..optimize(s, j.limits.scan) }
+    let sent: u64 = 0
+    let res_t: u64 = 0
+    let res_ids: Vec<u64> = []
+
+    if k.shaped {
+        let splits: Vec<exec.Split> = splits_of(storage, fields)?
+        let blank: FileSink = FileSink.new(k.shape, k.fields, Picked {})?
+        let o: exec.Outlet = exec.Outlet.new(k.s, k.shape.opt, j.limits.scan.workers * 2, 0, k.struck.writes(), splits, piles_room(j), .None, true, j.limits.memory / 8)
+        let held_k: std.sync.Mutex<Option<FileSink>> = std.sync.Mutex.new<Option<FileSink>>(.Some(std.mem.replace<FileSink>(mut k, move blank)))
+        let (wrote, ran): (Result<u64, Error>, Result<(u64, Vec<u64>, Vec<str>), Error>) = scope {
+            let writer: std.tasks.Task<Result<u64, Error>, std.tasks.NoError> = fork { follow(held_k, o, pool) }
+            let r: Result<(u64, Vec<u64>, Vec<str>), Error> = try ivm_run_in_ctx(mut base_ans, opt_s, tables, j, pool, .Some(o))
+            o.end()
+            (writer.join_ok(), move r)
+        }
+        o.close()
+        if held_k.into_inner() is .Some(sk) { k = move sk }
+        match move wrote {
+            .Ok(n) => { sent = n }
+            .Err(e) => fail e,
+        }
+        let (rt, rids, _) = ran?
+        res_t = rt
+        res_ids = move rids
+    } else {
+        let (rt, rids, _) = ivm_run_in_ctx(mut base_ans, opt_s, tables, j, pool, .None)?
+        res_t = rt
+        res_ids = move rids
+    }
+
+    let left_rows: u64 = base_ans.runner.ctx.rows(res_t)
+    if left_rows > 0 {
+        let saved: Face = base_ans.face()
+        ivm_set_face(mut base_ans, Face { names: opt_s.names.clone(), types: opt_s.types.clone(), said: opt_s.said.clone(), table: res_t, ids: res_ids.clone() })
+        let pour_res: Result<(), Error> = try {
+            let at = Piece { rows: std.num.max(if base_ans.on_disk() { base_ans.rows_in(j.limits.memory / 4) } else { base_ans.rows() }, 1) }
+            while base_ans.open_piece(mut at)? {
+                k.add(base_ans, Picked {}, spread_rows(base_ans, Picked {}, fields, storage)?, pool, j.limits.scan.workers)?
+            }
+            base_ans.rewind(at)
+        }
+        ivm_set_face(mut base_ans, saved)
+        base_ans.runner.ctx.keep_only(base_ans.table)
+        pour_res?
+    } else {
+        base_ans.runner.ctx.keep_only(base_ans.table)
+    }
+    sent + left_rows
+}
+
+/// Maps a stored Iceberg `tabular.Field` to its `exec.Type` in scans.
+priv fn storage_field_exec_type(mut b: Binder, f: tabular.Field) -> exec.Type fails { Error } {
+    if f.nested.len() > 0 {
+        return shape_of(mut b, f.nested, 0)
+    }
+    match logical_type(f.typ) {
+        .Some(t) => t,
+        .None => fail .Unsupported { what: "column ${f.name} of type ${f.label}" },
+    }
+}
+
+/// Adapts a `Statement`'s output columns to the exact storage `fields` representation using `of_field`
+/// (converting `INTERVAL` -> `Text`, `HUGEINT` -> `Decimal(38, 0)`, stripping collations, etc.),
+/// preserving a top-level `Plan.Sort` when present so `filed_order` keeps sort metadata.
+pub fn adapt_stmt_to_storage(s: Statement, fields: Vec<tabular.Field>, j: Job) -> Statement fails { Error } {
+    if s.output.len() != fields.len() {
+        fail said("storage table has ${fields.len()} columns, statement produces ${s.output.len()}")
+    }
+    let b: Binder = new_binder([], [])
+    b.shapes = s.shapes.clone()
+    b.zone = j.zone.clone()
+    b.dress = dress_of(j.collation) catch { e => fail located(j.text, e) }
+    b.columns = s.columns.clone()
+
+    let items: Vec<(u64, exec.Ex)> = []
+    let new_out: Vec<u64> = []
+    let new_types: Vec<exec.Type> = []
+    let changed: bool = false
+    for i in 0..fields.len() {
+        let src_id: u64 = s.output[i]
+        let src_t: exec.Type = if i < s.kinds.len() { s.kinds[i] } else { s.columns[src_id].typ }
+        let given: exec.Ex = exec.Ex.col(src_id, src_t)
+        let conv: exec.Ex = of_field(mut b, given, fields[i], .None) catch { e => fail located(j.text, e) }
+        if conv != given { changed = true }
+        let nid: u64 = new_column(mut b, fields[i].name, conv.typ)
+        items.push((nid, move conv))
+        new_out.push(nid)
+        new_types.push(b.columns[nid].typ)
+    }
+    if !changed { return s.clone() }
+
+    let plan: Plan = match s.plan {
+        .Sort { input, keys, limit: .None, offset: 0 } => {
+            let proj_items: Vec<(u64, exec.Ex)> = items.clone()
+            let orig_outs: Vec<u64> = input.outputs()
+            for sk in keys {
+                if !proj_items.any(|x: (u64, exec.Ex)| -> bool { x.0 == sk.id }) && orig_outs.contains(sk.id) {
+                    proj_items.push((sk.id, exec.Ex.col(sk.id, b.columns[sk.id].typ)))
+                }
+            }
+            Plan.Sort { input: Plan.Project { input: input.clone(), items: move proj_items }, keys: keys.clone(), limit: .None, offset: 0 }
+        }
+        _ => Plan.Project { input: s.plan.clone(), items: move items },
+    }
+    let plain_shapes: Vec<u32> = plain_nested_map(mut b.shapes)
+    plan = erased(plan, plain_shapes)
+    for c in mut b.columns { c.typ = erased_type(c.typ, plain_shapes) }
+    for t in mut new_types { t = erased_type(t, plain_shapes) }
+    Statement {
+        plan: move plan,
+        output: move new_out,
+        columns: move b.columns,
+        shapes: move b.shapes,
+        types: move new_types,
+        ..s.clone()
+    }
+}
+
+/// Adds `("iceblood.refresh-strategy", strategy)` to a copy of `notes`.
+priv fn notes_with_strategy(notes: Vec<(str, str)>, strategy: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = notes.clone()
+    out.push(("iceblood.refresh-strategy", strategy.clone()))
+    out
+}
+
+/// Commits an empty incremental delta (0 rows added, 0 removed) carrying updated `notes`.
+priv fn commit_ivm_empty(
+    j: Job,
+    mut storage: ledger.Open,
+    notes: Vec<(str, str)>,
+    strategy: str,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let fields: Vec<tabular.Field> = columns_in(storage)
+    let k: FileSink = ivm_file_sink(j, storage, fields)?
+    commit_ivm_delta(j, mut storage, mut k, [], notes_with_strategy(notes, strategy), mut lake, pool)?
+}
+
+// ---- Rows strategy (no groups) ----
+
+priv fn apply_rows_no_groups(
+    j: Job,
+    lp: LinearPlan,
+    orig_tables: Vec<TableInfo>,
+    deltas: Vec<Option<SourceDelta>>,
+    mut storage: ledger.Open,
+    notes: Vec<(str, str)>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> IvmOutcome needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let fields: Vec<tabular.Field> = columns_in(storage)
+    if fields.len() != lp.stmt.output.len() {
+        return .Fallback { reason: "storage table schema differs from view" }
+    }
+
+    let db: DeltaBuilder = DeltaBuilder.new(orig_tables, deltas, lp.stmt.columns)
+    let .Some(dp) = db.linear_delta(lp.stmt.plan) else {
+        commit_ivm_empty(j, mut storage, notes, "rows", mut lake, pool)?
+        return .Applied { strategy: "rows", rows_added: 0, rows_removed: 0 }
+    }
+
+    let any_del: bool = deltas.any(|o: Option<SourceDelta>| -> bool { o is .Some(sd) && sd.has_deletes })
+    if !any_del {
+        // Fast path: additions only -> stream directly into new storage Parquet files without reading storage.
+        let out_ids: Vec<u64> = [remap_id(id, dp.map) for id in lp.stmt.output]
+        let append_stmt = adapt_stmt_to_storage(Statement {
+            plan: move dp.plan,
+            output: move out_ids,
+            columns: move db.cols,
+            by_number: .Some([]),
+            ..lp.stmt.clone()
+        }, fields, j)?
+        let prep = Prepared { statement: optimize(append_stmt, j.limits.scan), tables: move db.tables }
+        let k: FileSink = ivm_file_sink(j, storage, fields)?
+        let poured: Result<u64, Error> = try pour_into(j, storage, prep, fields, mut k, pool)
+        if poured is .Err(e) { k.undo(pool); fail e.clone() }
+        let added_n: u64 = poured.ok() ?? 0
+        commit_ivm_delta(j, mut storage, mut k, [], notes_with_strategy(notes, "rows"), mut lake, pool)?
+        return .Applied { strategy: "rows", rows_added: added_n, rows_removed: 0 }
+    }
+
+    // General path with removals: project delta rows into exact stored representation (so INTERVAL,
+    // COLLATE, HUGEINT, etc. match `Plan.Scan` of `storage` bit-for-bit AND write directly to `FileSink`),
+    // then compute exact net multiset `(c0..cn-1, neg_flags..., _net)` inside spilling engine operators.
+    let n_cols: u64 = lp.stmt.output.len()
+    let raw_out_ids: Vec<u64> = [remap_id(id, dp.map) for id in lp.stmt.output]
+    let b_cast: Binder = new_binder([], [])
+    b_cast.shapes = lp.stmt.shapes.clone()
+    b_cast.zone = j.zone.clone()
+    b_cast.dress = dress_of(j.collation) catch { e => fail located(j.text, e) }
+    b_cast.columns = db.cols.clone()
+
+    let cast_items: Vec<(u64, exec.Ex)> = []
+    let stored_ids: Vec<u64> = []
+    for i in 0..n_cols {
+        let cid: u64 = raw_out_ids[i]
+        let src_t: exec.Type = if i < lp.stmt.kinds.len() { lp.stmt.kinds[i] } else { b_cast.columns[cid].typ }
+        let given: exec.Ex = exec.Ex.col(cid, src_t)
+        let conv: exec.Ex = of_field(mut b_cast, given, fields[i], .None) catch { e => fail located(j.text, e) }
+        let nid: u64 = new_column(mut b_cast, "_ivm_s$i", conv.typ)
+        cast_items.push((nid, move conv))
+        stored_ids.push(nid)
+    }
+    cast_items.push((dp.sign_id, exec.Ex.col(dp.sign_id, .Int)))
+    let plain_shapes: Vec<u32> = plain_nested_map(mut b_cast.shapes)
+    let cast_plan: Plan = erased(Plan.Project { input: move dp.plan, items: move cast_items }, plain_shapes)
+    for c in mut b_cast.columns { c.typ = erased_type(c.typ, plain_shapes) }
+    db.cols = move b_cast.columns
+    let cast_shapes: Vec<Vec<tabular.Part>> = move b_cast.shapes
+
+    let float_idxs: Vec<u64> = []
+    let agg_keys: Vec<(u64, exec.Ex)> = []
+    let key_out_ids: Vec<u64> = []
+    let net_names: Vec<str> = []
+    let net_types: Vec<exec.Type> = []
+
+    for i in 0..n_cols {
+        let cid: u64 = stored_ids[i]
+        let typ: exec.Type = db.cols[cid].typ.kept()
+        let kid: u64 = fresh_col(mut db.cols, "_ivm_c$i", typ)
+        agg_keys.push((kid, exec.Ex.col(cid, typ)))
+        key_out_ids.push(kid)
+        net_names.push("_ivm_c$i")
+        net_types.push(typ)
+        if typ == .Double { float_idxs.push(i) }
+    }
+    for fidx in float_idxs {
+        let cid: u64 = stored_ids[fidx]
+        let nid: u64 = fresh_col(mut db.cols, "_ivm_nz$fidx", .Bool)
+        let neg_ex: exec.Ex = exec.Ex { op: .Call(.Maths(.IsNegative)), typ: .Bool, args: [exec.Ex.col(cid, .Double)] }
+        agg_keys.push((nid, move neg_ex))
+        key_out_ids.push(nid)
+        net_names.push("_ivm_nz$fidx")
+        net_types.push(.Bool)
+    }
+
+    if agg_keys.len() > IVM_MAX_KEYS {
+        return .Fallback { reason: "too many columns for exact row matching" }
+    }
+
+    let net_id: u64 = fresh_col(mut db.cols, "_ivm_net", .Int)
+    let agg_plan: Plan = Plan.Aggregate {
+        input: move cast_plan,
+        agg: AggInfo {
+            keys: move agg_keys,
+            aggs: [exec.Agg { id: net_id, kind: .Sum, arg: [exec.Ex.col(dp.sign_id, .Int)] }],
+        },
+    }
+    let filtered: Plan = Plan.Filter {
+        input: move agg_plan,
+        all: [exec.Ex.call2(.NotEq, .Bool, exec.Ex.col(net_id, .Int), exec.Ex.int(0))],
+    }
+    key_out_ids.push(net_id)
+    net_names.push("_ivm_net")
+    net_types.push(.Int)
+
+    let net_stmt = Statement {
+        plan: move filtered,
+        output: move key_out_ids,
+        names: move net_names,
+        columns: move db.cols,
+        shared: [],
+        params: [],
+        shapes: move cast_shapes,
+        types: move net_types,
+    }
+    let net_prep = Prepared { statement: optimize(net_stmt, j.limits.scan), tables: move db.tables }
+    let net_ans: Answer = net_prep.run_keeping(pool, j.limits.scan, ivm_ctx_memory(j), j.limits.dir, false)?
+    net_ans.runner.ctx.hold(net_ans.table)
+
+    let k: FileSink = ivm_file_sink(j, storage, fields)?
+    let rows_added: u64 = 0
+    let total_want: u64 = 0
+    let n_keys: u64 = n_cols + float_idxs.len()
+    let net_col_idx: u64 = n_keys
+    let del_has_nulls: Vec<bool> = [false for _ in 0..n_keys]
+
+    // Stream `net_ans` piece-by-piece: pour positive-net rows directly into `FileSink k`,
+    // and only accumulate `total_want` and null flags for negative-net rows (zero copied rows in RAM).
+    let scan_res: Result<(), Error> = try {
+        let at = Piece { rows: std.num.max(if net_ans.on_disk() { net_ans.rows_in(j.limits.memory / 4) } else { net_ans.rows() }, 1) }
+        while net_ans.open_piece(mut at)? {
+            let n: u64 = net_ans.rows()
+            let nc: view exec.Col = net_ans.column(net_col_idx)
+            let add_picks: Vec<u32> = []
+            for r in 0..n {
+                let delta: i64 = nc.vals[r]
+                if delta > 0 {
+                    let left: i64 = delta
+                    while left > 0 {
+                        let chunk: i64 = std.num.min(left, 4096)
+                        for _ in 0..chunk { add_picks.push(r.to_u32()) }
+                        rows_added += chunk.to_u64()
+                        left -= chunk
+                        if add_picks.len() >= 16_384 {
+                            let pk = Picked { base: 0, rows: std.mem.take(mut add_picks) }
+                            k.add(net_ans, pk, spread_rows(net_ans, pk, fields, storage)?, pool, j.limits.scan.workers)?
+                        }
+                    }
+                } else if delta < 0 {
+                    total_want += (-delta).to_u64()
+                    for ci in 0..n_keys {
+                        if !del_has_nulls[ci] && net_ans.is_null(r, ci) { del_has_nulls[ci] = true }
+                    }
+                }
+            }
+            if add_picks.len() > 0 {
+                let pk = Picked { base: 0, rows: move add_picks }
+                k.add(net_ans, pk, spread_rows(net_ans, pk, fields, storage)?, pool, j.limits.scan.workers)?
+            }
+        }
+        net_ans.rewind(at)
+    }
+    if scan_res is .Err(e) {
+        net_ans.close()
+        k.undo(pool)
+        fail e.clone()
+    }
+
+    if rows_added == 0 && total_want == 0 {
+        net_ans.close()
+        commit_ivm_delta(j, mut storage, mut k, [], notes_with_strategy(notes, "rows"), mut lake, pool)?
+        return .Applied { strategy: "rows", rows_added: 0, rows_removed: 0 }
+    }
+
+    let gone: Vec<Gone> = []
+    let rows_removed: u64 = 0
+    if total_want > 0 {
+        let matched: Result<Option<(Vec<Gone>, u64)>, Error> = try {
+            maybe_spill_held(mut net_ans, net_ans.table, j.limits.memory)?
+            match_exact_storage_deletes_lent(j, storage, fields, float_idxs, mut net_ans, del_has_nulls, total_want, pool)?
+        }
+        net_ans.close()
+        match move matched {
+            .Ok(.Some((g, rem_n))) => {
+                gone = move g
+                rows_removed = rem_n
+            }
+            .Ok(.None) => {
+                k.undo(pool)
+                return .Fallback { reason: "storage table rows do not match expected state" }
+            }
+            .Err(e) => {
+                k.undo(pool)
+                fail e
+            }
+        }
+    } else {
+        net_ans.close()
+    }
+
+    commit_ivm_delta(j, mut storage, mut k, gone, notes_with_strategy(notes, "rows"), mut lake, pool)?
+    .Applied { strategy: "rows", rows_added: rows_added, rows_removed: rows_removed }
+}
+
+/// Joins the spilled `net_ans` (`_net < 0`, `_want = -_net`) against `storage` inside `net_ans.runner.ctx`
+/// using `TableInfo.lent` and `ROW_NUMBER() OVER (PARTITION BY exact_keys) <= _want` to locate exact
+/// `PLACE_NAME` positions to remove without materializing a `Sheet`.
+priv fn match_exact_storage_deletes_lent(
+    j: Job,
+    storage: ledger.Open,
+    fields: Vec<tabular.Field>,
+    float_idxs: Vec<u64>,
+    mut net_ans: Answer,
+    key_has_nulls: Vec<bool>,
+    total_want: u64,
+    pool: objstore.Pool,
+) -> Option<(Vec<Gone>, u64)> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if ledger.snapshot_id(storage) is .None { return .None }
+    let n_cols: u64 = fields.len()
+    let n_keys: u64 = n_cols + float_idxs.len()
+    let del_types: Vec<exec.Type> = net_ans.types.clone()
+    let shapes: Vec<Vec<tabular.Part>> = net_ans.shapes()
+
+    // Clear collations on storage scan so text columns compare by exact UTF-8 bytes.
+    let t_scan: tabular.Table = storage.table.clone()
+    t_scan.collations = []
+
+    let cols: Vec<ColumnInfo> = []
+    let s_scan_ids: Vec<u64> = []
+    let s_scan_fields: Vec<u64> = []
+    let fi_idx: u64 = 0
+    for fi in 0..t_scan.fields.len() {
+        if t_scan.fields[fi].inside || t_scan.fields[fi].typ == .Unknown { continue }
+        let cid: u64 = fresh_col(mut cols, t_scan.fields[fi].name, del_types[fi_idx])
+        s_scan_ids.push(cid)
+        s_scan_fields.push(fi)
+        fi_idx += 1
+    }
+    let place_id: u64 = fresh_col(mut cols, PLACE_NAME, .Int)
+    s_scan_ids.push(place_id)
+    s_scan_fields.push(PLACE)
+
+    let s_plan: Plan = Plan.Scan { table: 0, ids: s_scan_ids.clone(), fields: move s_scan_fields, filter: [], extra: [] }
+
+    let s_key_ids: Vec<u64> = [s_scan_ids[i] for i in 0..n_cols]
+    let s_proj_items: Vec<(u64, exec.Ex)> = [(s_scan_ids[i], exec.Ex.col(s_scan_ids[i], del_types[i])) for i in 0..n_cols]
+    for fidx in float_idxs {
+        let nid: u64 = fresh_col(mut cols, "_ivm_snz$fidx", .Bool)
+        s_proj_items.push((nid, exec.Ex { op: .Call(.Maths(.IsNegative)), typ: .Bool, args: [exec.Ex.col(s_scan_ids[fidx], .Double)] }))
+        s_key_ids.push(nid)
+    }
+    s_proj_items.push((place_id, exec.Ex.col(place_id, .Int)))
+    let s_proj: Plan = Plan.Project { input: move s_plan, items: move s_proj_items }
+
+    // Read negative-net rows directly from `Lent(net_ans)` (table slot 1): filter `_net < 0`, project `_want = -_net`.
+    let d_ids: Vec<u64> = [fresh_col(mut cols, "_ivm_dk$i", del_types[i]) for i in 0..n_keys]
+    let d_net_id: u64 = fresh_col(mut cols, "_ivm_dnet", .Int)
+    let all_d_ids: Vec<u64> = d_ids.clone()
+    all_d_ids.push(d_net_id)
+    let d_scan: Plan = Plan.Held { table: 1, ids: move all_d_ids, fields: [i for i in 0..(n_keys + 1)] }
+    let d_filt: Plan = Plan.Filter {
+        input: move d_scan,
+        all: [exec.Ex.call2(.Less, .Bool, exec.Ex.col(d_net_id, .Int), exec.Ex.int(0))],
+    }
+    let want_id: u64 = fresh_col(mut cols, "_ivm_want", .Int)
+    let d_proj_items: Vec<(u64, exec.Ex)> = [(d_ids[i], exec.Ex.col(d_ids[i], del_types[i])) for i in 0..n_keys]
+    d_proj_items.push((want_id, exec.Ex.call1(.Neg, .Int, exec.Ex.col(d_net_id, .Int))))
+    let d_plan: Plan = Plan.Project { input: move d_filt, items: move d_proj_items }
+
+    let on_preds: Vec<exec.Ex> = []
+    for i in 0..n_keys {
+        let op: exec.Op = if key_has_nulls[i] { .Same } else { .Eq }
+        on_preds.push(exec.Ex.call2(op, .Bool, exec.Ex.col(s_key_ids[i], del_types[i]), exec.Ex.col(d_ids[i], del_types[i])))
+    }
+    let joined: Plan = Plan.Join { left: move s_proj, right: move d_plan, join: JoinInfo { kind: .Inner, on: move on_preds } }
+
+    let rn_id: u64 = fresh_col(mut cols, "_ivm_rn", .Int)
+    let win: Plan = Plan.Window {
+        input: move joined,
+        calls: [exec.WindowCall {
+            id: rn_id,
+            kind: .RowNumber,
+            args: [],
+            partition: s_key_ids.clone(),
+            order: [],
+            from: .Start,
+            to: .End,
+        }],
+    }
+    let kept: Plan = Plan.Filter {
+        input: move win,
+        all: [exec.Ex.call2(.LessEq, .Bool, exec.Ex.col(rn_id, .Int), exec.Ex.col(want_id, .Int))],
+    }
+
+    let stmt = Statement {
+        plan: move kept,
+        output: [place_id],
+        names: [PLACE_NAME.clone()],
+        columns: move cols,
+        shared: [],
+        params: [],
+        shapes: shapes.clone(),
+        types: [.Int],
+    }
+    let net_rows: u64 = net_ans.runner.ctx.rows(net_ans.table)
+    let lent_t: TableInfo = lent_table_of(net_ans.table, net_ans.ids, net_ans.types, net_rows, shapes, "\0ivm_del")
+    let tables: Vec<TableInfo> = [
+        TableInfo { path: [TARGET], table: move t_scan, placed: true },
+        move lent_t,
+    ]
+    let (res_t, res_ids, urls) = ivm_run_in_ctx(mut net_ans, optimize(stmt, j.limits.scan), tables, j, pool, .None)?
+
+    let struck = Struck { acts: [.Delete] }
+    let saved: Face = net_ans.face()
+    ivm_set_face(mut net_ans, Face { names: [PLACE_NAME.clone()], types: [.Int], said: [""], table: res_t, ids: move res_ids })
+    let collect_res: Result<Vec<Gone>, Error> = try {
+        let at = Piece { rows: std.num.max(if net_ans.on_disk() { net_ans.rows_in(j.limits.memory / 4) } else { net_ans.rows() }, 1) }
+        while net_ans.open_piece(mut at)? {
+            let n: u64 = net_ans.rows()
+            if n == 0 { continue }
+            let ones: exec.Col = exec.Col { typ: .Int, vals: Vec.filled<i64>(n, 1) }
+            let _ = struck.take(ones, net_ans.column(0), n)
+        }
+        net_ans.rewind(at)
+        struck.gone(urls)
+    }
+    ivm_set_face(mut net_ans, saved)
+    net_ans.runner.ctx.keep_only(net_ans.table)
+    let gone: Vec<Gone> = collect_res?
+    if struck.count < total_want { return .None }
+    .Some((move gone, struck.count))
+}
+
+// ---- Recompute strategy (affected groups / partitions) ----
+
+priv fn apply_recompute_groups(
+    j: Job,
+    rp: RecomputePlan,
+    orig_tables: Vec<TableInfo>,
+    deltas: Vec<Option<SourceDelta>>,
+    mut storage: ledger.Open,
+    storage_rows: u64,
+    local: bool,
+    large_table: bool,
+    notes: Vec<(str, str)>,
+    force_incremental: bool,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> IvmOutcome needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let fields: Vec<tabular.Field> = columns_in(storage)
+    if !storage_matches_hidden(storage, rp.stmt.output.len(), rp.hidden) {
+        return .Fallback { reason: "storage table schema lacks incremental state columns" }
+    }
+
+    let db: DeltaBuilder = DeltaBuilder.new(orig_tables, deltas, rp.stmt.columns)
+    let .Some((ak_plan, ak_ids)) = db.affected_keys(rp.base, rp.key_exprs, rp.key_types) else {
+        commit_ivm_empty(j, mut storage, notes, "recompute", mut lake, pool)?
+        return .Applied { strategy: "recompute", rows_added: 0, rows_removed: 0 }
+    }
+
+    let ak_stmt = Statement {
+        plan: move ak_plan,
+        output: ak_ids.clone(),
+        names: ["_ivm_ak_$i" for i in 0..ak_ids.len()],
+        columns: move db.cols,
+        shared: [],
+        params: [],
+        shapes: rp.stmt.shapes.clone(),
+        types: [t.kept() for t in rp.key_types],
+    }
+    let ak_prep = Prepared { statement: optimize(ak_stmt, j.limits.scan), tables: move db.tables }
+    let ak_ans: Answer = ak_prep.run_keeping(pool, j.limits.scan, ivm_ctx_memory(j), j.limits.dir, false)?
+
+    let n_affected: u64 = ak_ans.runner.ctx.rows(ak_ans.table)
+    if should_switch_groups_to_full(n_affected, storage_rows, local, force_incremental, large_table) is .Some(reason) {
+        ak_ans.close()
+        return .Fallback { reason: reason }
+    }
+    if n_affected == 0 {
+        ak_ans.close()
+        commit_ivm_empty(j, mut storage, notes, "recompute", mut lake, pool)?
+        return .Applied { strategy: "recompute", rows_added: 0, rows_removed: 0 }
+    }
+
+    let n_ak_cols: u64 = rp.key_types.len()
+    let ak_has_nulls: Vec<bool> = if ak_ans.on_disk() {
+        [true for _ in 0..n_ak_cols]
+    } else {
+        [ak_ans.column(i).any_null() for i in 0..n_ak_cols]
+    }
+    ak_ans.runner.ctx.hold(ak_ans.table)
+    let ak_shapes: Vec<Vec<tabular.Part>> = ak_ans.shapes()
+    let ak_lent: TableInfo = lent_table_of(ak_ans.table, ak_ans.ids, ak_ans.types, n_affected, ak_shapes, "\0ivm_ak")
+
+    let spill_res: Result<(), Error> = try maybe_spill_held(mut ak_ans, ak_ans.table, j.limits.memory)
+    if spill_res is .Err(e) { ak_ans.close(); fail e.clone() }
+
+    // Step 1: find all old storage rows belonging to `ak_lent` to delete.
+    let find_res: Result<(Vec<Gone>, u64), Error> = try find_storage_rows_for_keys_lent(
+        j, storage, rp.key_storage_cols, rp.key_types, ak_lent.clone(), ak_has_nulls, mut ak_ans, pool,
+    )
+    let (gone, rows_removed) = match move find_res {
+        .Ok(pair) => move pair,
+        .Err(e) => { ak_ans.close(); fail e }
+    }
+
+    // Step 2: recompute ONLY the affected groups from the NEW snapshots of sources and stream into `FileSink`.
+    let new_tables: Vec<TableInfo> = build_new_tables(orig_tables, deltas)
+    let ak_slot: u64 = new_tables.len()
+    new_tables.push(move ak_lent)
+
+    let recomp_stmt_res: Result<Statement, Error> = try adapt_stmt_to_storage(
+        build_recompute_stmt(rp, ak_slot, rp.key_types, ak_has_nulls, new_tables),
+        fields,
+        j,
+    )
+    let recomp_stmt: Statement = match move recomp_stmt_res {
+        .Ok(s) => move s,
+        .Err(e) => { ak_ans.close(); fail e }
+    }
+
+    let k: FileSink = match (try ivm_file_sink(j, storage, fields)) {
+        .Ok(sk) => move sk,
+        .Err(e) => { ak_ans.close(); fail e }
+    }
+    let poured: Result<u64, Error> = try ivm_pour_in_ctx(mut ak_ans, recomp_stmt, new_tables, j, storage, fields, mut k, pool)
+    ak_ans.close()
+    let rows_added: u64 = match poured {
+        .Ok(n) => n,
+        .Err(e) => { k.undo(pool); fail e }
+    }
+
+    commit_ivm_delta(j, mut storage, mut k, gone, notes_with_strategy(notes, "recompute"), mut lake, pool)?
+    .Applied { strategy: "recompute", rows_added: rows_added, rows_removed: rows_removed }
+}
+
+/// Scans `storage` with a `Semi` join against `ak_lent` inside `ak_ans.runner.ctx`, returning `(gone, count)`.
+priv fn find_storage_rows_for_keys_lent(
+    j: Job,
+    storage: ledger.Open,
+    key_storage_cols: Vec<u64>,
+    key_types: Vec<exec.Type>,
+    move ak_lent: TableInfo,
+    ak_has_nulls: Vec<bool>,
+    mut ak_ans: Answer,
+    pool: objstore.Pool,
+) -> (Vec<Gone>, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if ledger.snapshot_id(storage) is .None { return ([], 0) }
+    let t_scan: tabular.Table = storage.table.clone()
+    let cols: Vec<ColumnInfo> = []
+    let scan_ids: Vec<u64> = []
+    let scan_fields: Vec<u64> = []
+    let data_field_idxs: Vec<u64> = [fi for fi in 0..t_scan.fields.len() if !t_scan.fields[fi].inside && t_scan.fields[fi].typ != .Unknown]
+
+    let key_scan_ids: Vec<u64> = []
+    for ki in 0..key_storage_cols.len() {
+        let fi: u64 = data_field_idxs[key_storage_cols[ki]]
+        let kt: exec.Type = key_types[ki].kept()
+        let cid: u64 = fresh_col(mut cols, t_scan.fields[fi].name, kt)
+        scan_ids.push(cid)
+        scan_fields.push(fi)
+        key_scan_ids.push(cid)
+    }
+    let place_id: u64 = fresh_col(mut cols, PLACE_NAME, .Int)
+    scan_ids.push(place_id)
+    scan_fields.push(PLACE)
+
+    let ak_ids: Vec<u64> = [fresh_col(mut cols, "_ivm_ak_$i", key_types[i].kept()) for i in 0..key_types.len()]
+    let ak_scan: Plan = Plan.Held { table: 1, ids: ak_ids.clone(), fields: [i for i in 0..key_types.len()] }
+
+    let on_preds: Vec<exec.Ex> = []
+    for i in 0..key_types.len() {
+        let kt: exec.Type = key_types[i].kept()
+        let op: exec.Op = if ak_has_nulls[i] { .Same } else { .Eq }
+        on_preds.push(exec.Ex.call2(op, .Bool, exec.Ex.col(key_scan_ids[i], kt), exec.Ex.col(ak_ids[i], kt)))
+    }
+
+    let s_plan: Plan = Plan.Scan { table: 0, ids: move scan_ids, fields: move scan_fields, filter: [], extra: [] }
+    let sj: Plan = Plan.Join { left: move s_plan, right: move ak_scan, join: JoinInfo { kind: .Semi, on: move on_preds } }
+
+    let stmt = Statement {
+        plan: move sj,
+        output: [place_id],
+        names: [PLACE_NAME.clone()],
+        columns: move cols,
+        shared: [],
+        params: [],
+        shapes: ak_ans.shapes(),
+        types: [.Int],
+    }
+    let tables: Vec<TableInfo> = [
+        TableInfo { path: [TARGET], table: move t_scan, placed: true },
+        move ak_lent,
+    ]
+    let (res_t, res_ids, urls) = ivm_run_in_ctx(mut ak_ans, optimize(stmt, j.limits.scan), tables, j, pool, .None)?
+
+    let struck = Struck { acts: [.Delete] }
+    let saved: Face = ak_ans.face()
+    ivm_set_face(mut ak_ans, Face { names: [PLACE_NAME.clone()], types: [.Int], said: [""], table: res_t, ids: move res_ids })
+    let res: Result<Vec<Gone>, Error> = try {
+        let at = Piece { rows: std.num.max(if ak_ans.on_disk() { ak_ans.rows_in(j.limits.memory / 4) } else { ak_ans.rows() }, 1) }
+        while ak_ans.open_piece(mut at)? {
+            let n: u64 = ak_ans.rows()
+            if n == 0 { continue }
+            let ones: exec.Col = exec.Col { typ: .Int, vals: Vec.filled<i64>(n, 1) }
+            let _ = struck.take(ones, ak_ans.column(0), n)
+        }
+        ak_ans.rewind(at)
+        struck.gone(urls)
+    }
+    ivm_set_face(mut ak_ans, saved)
+    ak_ans.runner.ctx.keep_only(ak_ans.table)
+    (res?, struck.count)
+}
+
+// ---- Merge strategy (with per-group recompute fallback in one commit) ----
+
+/// Column index layout inside the `delta_agg` result for one `MergeAggSpec`.
+priv struct DeltaAggCols {
+    priv d_cnt: Option<u64> = .None,
+    priv d_sum_pos: Option<u64> = .None,
+    priv d_sum_neg: Option<u64> = .None,
+    priv d_add_cnt: Option<u64> = .None,
+    priv d_del_cnt: Option<u64> = .None,
+    priv d_add_sum: Option<u64> = .None,
+    priv d_add_ext: Option<u64> = .None,
+    priv d_del_ext: Option<u64> = .None,
+}
+
+priv fn apply_merge_groups(
+    j: Job,
+    mp: MergePlan,
+    orig_tables: Vec<TableInfo>,
+    deltas: Vec<Option<SourceDelta>>,
+    mut storage: ledger.Open,
+    storage_rows: u64,
+    local: bool,
+    large_table: bool,
+    storage_heavy: bool,
+    notes: Vec<(str, str)>,
+    force_incremental: bool,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> IvmOutcome needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let fields: Vec<tabular.Field> = columns_in(storage)
+    if !storage_matches_hidden(storage, mp.stmt.output.len(), mp.hidden) {
+        return .Fallback { reason: "storage table schema lacks incremental state columns" }
+    }
+
+    let db: DeltaBuilder = DeltaBuilder.new(orig_tables, deltas, mp.stmt.columns)
+    let .Some(dp) = db.linear_delta(mp.base) else {
+        commit_ivm_empty(j, mut storage, notes, "merge", mut lake, pool)?
+        return .Applied { strategy: "merge", rows_added: 0, rows_removed: 0 }
+    }
+
+    // Step 1: aggregate source delta by `mp.agg.keys` inside a spilling `exec.Context`.
+    let n_keys: u64 = mp.agg.keys.len()
+    let da_keys: Vec<(u64, exec.Ex)> = []
+    let da_out: Vec<u64> = []
+    let da_types: Vec<exec.Type> = []
+    for ki in 0..n_keys {
+        let ke: exec.Ex = remap_ex_map(mp.agg.keys[ki].1, dp.map)
+        let kt: exec.Type = mp.stmt.columns[mp.agg.keys[ki].0].typ
+        let kid: u64 = fresh_col(mut db.cols, "_ivm_dk_$ki", kt)
+        da_keys.push((kid, move ke))
+        da_out.push(kid)
+        da_types.push(kt.kept())
+    }
+
+    let da_aggs: Vec<exec.Agg> = []
+    let sign_ex: exec.Ex = exec.Ex.col(dp.sign_id, .Int)
+    let is_pos: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), sign_ex.clone())
+    let is_neg: exec.Ex = exec.Ex.call2(.Less, .Bool, sign_ex.clone(), exec.Ex.int(0))
+
+    let d_cs_id: u64 = fresh_col(mut db.cols, "_ivm_dcs", .Int)
+    da_aggs.push(exec.Agg { id: d_cs_id, kind: .Sum, arg: [sign_ex.clone()] })
+    let d_cs_idx: u64 = da_out.len()
+    da_out.push(d_cs_id)
+    da_types.push(.Int)
+
+    let da_map: Vec<DeltaAggCols> = []
+    for i in 0..mp.agg_specs.len() {
+        let sp: view MergeAggSpec = mp.agg_specs[i]
+        let orig_a: view exec.Agg = mp.agg.aggs[sp.agg_idx]
+        let filt: Vec<exec.Ex> = remap_ex_list(orig_a.filter, dp.map)
+        let arg: Vec<exec.Ex> = remap_ex_list(orig_a.arg, dp.map)
+        let dc = DeltaAggCols {}
+
+        match sp.kind {
+            .CountStar => {}
+            .Count => {
+                let f_cnt: Vec<exec.Ex> = filt.clone()
+                if arg.len() == 1 {
+                    f_cnt.push(exec.Ex.not(exec.Ex.call1(.IsNull, .Bool, arg[0].clone())))
+                }
+                let cid: u64 = fresh_col(mut db.cols, "_ivm_dc_$i", .Int)
+                da_aggs.push(exec.Agg { id: cid, kind: .Sum, arg: [sign_ex.clone()], filter: move f_cnt })
+                dc.d_cnt = .Some(da_out.len())
+                da_out.push(cid)
+                da_types.push(.Int)
+            }
+            .SumExact | .AvgExact => {
+                let f_cnt: Vec<exec.Ex> = filt.clone()
+                f_cnt.push(exec.Ex.not(exec.Ex.call1(.IsNull, .Bool, arg[0].clone())))
+                let cid: u64 = fresh_col(mut db.cols, "_ivm_dc_$i", .Int)
+                da_aggs.push(exec.Agg { id: cid, kind: .Sum, arg: [sign_ex.clone()], filter: move f_cnt })
+                dc.d_cnt = .Some(da_out.len())
+                da_out.push(cid)
+                da_types.push(.Int)
+
+                let sum_t: exec.Type = sum_storage_type(sp.kind, sp.arg_type, sp.agg_type).kept()
+                let f_pos: Vec<exec.Ex> = filt.clone()
+                f_pos.push(is_pos.clone())
+                let pid: u64 = fresh_col(mut db.cols, "_ivm_dp_$i", sum_t)
+                da_aggs.push(exec.Agg { id: pid, kind: .Sum, arg: arg.clone(), filter: move f_pos })
+                dc.d_sum_pos = .Some(da_out.len())
+                da_out.push(pid)
+                da_types.push(sum_t)
+
+                let f_neg: Vec<exec.Ex> = filt.clone()
+                f_neg.push(is_neg.clone())
+                let nid: u64 = fresh_col(mut db.cols, "_ivm_dn_$i", sum_t)
+                da_aggs.push(exec.Agg { id: nid, kind: .Sum, arg: arg.clone(), filter: move f_neg })
+                dc.d_sum_neg = .Some(da_out.len())
+                da_out.push(nid)
+                da_types.push(sum_t)
+            }
+            .SumFloat | .AvgFloat => {
+                let f_pos: Vec<exec.Ex> = filt.clone()
+                f_pos.push(is_pos.clone())
+                let pcid: u64 = fresh_col(mut db.cols, "_ivm_dac_$i", .Int)
+                da_aggs.push(exec.Agg { id: pcid, kind: .Count, arg: arg.clone(), filter: f_pos.clone() })
+                dc.d_add_cnt = .Some(da_out.len())
+                da_out.push(pcid)
+                da_types.push(.Int)
+
+                let psid: u64 = fresh_col(mut db.cols, "_ivm_das_$i", .Double)
+                da_aggs.push(exec.Agg { id: psid, kind: .Sum, arg: arg.clone(), filter: move f_pos })
+                dc.d_add_sum = .Some(da_out.len())
+                da_out.push(psid)
+                da_types.push(.Double)
+
+                let f_neg: Vec<exec.Ex> = filt.clone()
+                f_neg.push(is_neg.clone())
+                let ncid: u64 = fresh_col(mut db.cols, "_ivm_ddc_$i", .Int)
+                da_aggs.push(exec.Agg { id: ncid, kind: .Count, arg: arg.clone(), filter: move f_neg })
+                dc.d_del_cnt = .Some(da_out.len())
+                da_out.push(ncid)
+                da_types.push(.Int)
+            }
+            .Min | .Max => {
+                let akind: exec.AggKind = if sp.kind == .Min { .Min } else { .Max }
+                let f_pos: Vec<exec.Ex> = filt.clone()
+                f_pos.push(is_pos.clone())
+                let pid: u64 = fresh_col(mut db.cols, "_ivm_dae_$i", sp.agg_type)
+                da_aggs.push(exec.Agg { id: pid, kind: akind, arg: arg.clone(), filter: move f_pos })
+                dc.d_add_ext = .Some(da_out.len())
+                da_out.push(pid)
+                da_types.push(sp.agg_type.kept())
+
+                let f_neg: Vec<exec.Ex> = filt.clone()
+                f_neg.push(is_neg.clone())
+                let nid: u64 = fresh_col(mut db.cols, "_ivm_dde_$i", sp.agg_type)
+                da_aggs.push(exec.Agg { id: nid, kind: akind, arg: arg.clone(), filter: f_neg.clone() })
+                dc.d_del_ext = .Some(da_out.len())
+                da_out.push(nid)
+                da_types.push(sp.agg_type.kept())
+
+                let ncid: u64 = fresh_col(mut db.cols, "_ivm_ddc_$i", .Int)
+                da_aggs.push(exec.Agg { id: ncid, kind: .Count, arg: arg.clone(), filter: move f_neg })
+                dc.d_del_cnt = .Some(da_out.len())
+                da_out.push(ncid)
+                da_types.push(.Int)
+            }
+        }
+        da_map.push(move dc)
+    }
+
+    let da_plan: Plan = Plan.Aggregate {
+        input: move dp.plan,
+        agg: AggInfo { keys: move da_keys, aggs: move da_aggs },
+    }
+    let da_stmt = Statement {
+        plan: move da_plan,
+        output: da_out.clone(),
+        names: ["_ivm_da_$i" for i in 0..da_out.len()],
+        columns: move db.cols,
+        shared: [],
+        params: [],
+        shapes: mp.stmt.shapes.clone(),
+        types: da_types.clone(),
+    }
+    let da_prep = Prepared { statement: optimize(da_stmt, j.limits.scan), tables: move db.tables }
+    let da_ans: Answer = da_prep.run_keeping(pool, j.limits.scan, ivm_ctx_memory(j), j.limits.dir, false) catch {
+        Error.Overflow { .. } => return .Fallback { reason: "aggregate delta overflow" }
+        e => fail e
+    }
+    let n_da_rows: u64 = da_ans.runner.ctx.rows(da_ans.table)
+    if n_da_rows == 0 {
+        da_ans.close()
+        commit_ivm_empty(j, mut storage, notes, "merge", mut lake, pool)?
+        return .Applied { strategy: "merge", rows_added: 0, rows_removed: 0 }
+    }
+    if mp.ungrouped {
+        let empty_ug: bool = if da_ans.on_disk() {
+            let at = Piece { rows: 1 }
+            let ok: bool = da_ans.open_piece(mut at) catch { e => { da_ans.close(); fail e } }
+            let nul: bool = !ok || da_ans.is_null(0, d_cs_idx)
+            da_ans.rewind(at)
+            nul
+        } else {
+            da_ans.is_null(0, d_cs_idx)
+        }
+        if empty_ug {
+            da_ans.close()
+            commit_ivm_empty(j, mut storage, notes, "merge", mut lake, pool)?
+            return .Applied { strategy: "merge", rows_added: 0, rows_removed: 0 }
+        }
+    }
+    if !mp.ungrouped && storage_heavy {
+        if should_switch_groups_to_full(n_da_rows, storage_rows, local, force_incremental, large_table) is .Some(reason) {
+            da_ans.close()
+            return .Fallback { reason: reason }
+        }
+    }
+
+    let key_has_nulls: Vec<bool> = if da_ans.on_disk() {
+        [true for _ in 0..n_keys]
+    } else {
+        [da_ans.column(i).any_null() for i in 0..n_keys]
+    }
+
+    // Step 2: join `Lent(da_ans)` with `storage` and compute the merged state in engine expressions
+    // inside `da_ans.runner.ctx`, spilling to disk under `--memory`.
+    let da_table_id: u64 = da_ans.table
+    da_ans.runner.ctx.hold(da_table_id)
+    let da_lent: TableInfo = lent_table_of(da_table_id, da_ans.ids, da_ans.types, n_da_rows, da_ans.shapes(), "\0ivm_da")
+
+    let merge_res: Result<(u64, Vec<u64>, Vec<exec.Type>, Vec<str>, u64, u64, u64, u64), Error> = try {
+        maybe_spill_held(mut da_ans, da_table_id, j.limits.memory)?
+        run_merge_join_and_project(j, mp, storage, move da_lent, da_types, d_cs_idx, da_map, key_has_nulls, mut da_ans, pool)?
+    }
+    let (merged_t, merged_ids, merged_types, file_urls, place_idx, keep_idx, needs_b_idx, incon_idx) = match move merge_res {
+        .Ok(x) => move x,
+        .Err(e) => { da_ans.close(); fail e }
+    }
+    // Release `da_table_id` immediately and keep only `merged_t` held for pouring / recompute.
+    da_ans.runner.ctx.let_drop(da_table_id)
+    da_ans.runner.ctx.hold(merged_t)
+    ivm_set_face(mut da_ans, Face {
+        names: ["_ivm_m_$i" for i in 0..merged_ids.len()],
+        types: merged_types.clone(),
+        said: ["" for _ in 0..merged_ids.len()],
+        table: merged_t,
+        ids: merged_ids.clone(),
+    })
+
+    // Step 3: lightweight streaming pass over `merged_t` to collect deleted row positions into `Struck`
+    // and count merged vs recompute rows (zero rows or strings copied into RAM).
+    let struck = Struck { acts: [.Delete] }
+    let inconsistent: bool = false
+    let n_merged: u64 = 0
+    let n_recomp: u64 = 0
+    let rk_has_nulls: Vec<bool> = [false for _ in 0..n_keys]
+    let scan_res: Result<(), Error> = try {
+        let at = Piece { rows: std.num.max(if da_ans.on_disk() { da_ans.rows_in(j.limits.memory / 4) } else { da_ans.rows() }, 1) }
+        while da_ans.open_piece(mut at)? {
+            let n_rows: u64 = da_ans.rows()
+            if n_rows == 0 { continue }
+            let pcol: view exec.Col = da_ans.column(place_idx)
+            let kcol: view exec.Col = da_ans.column(keep_idx)
+            let bcol: view exec.Col = da_ans.column(needs_b_idx)
+            let icol: view exec.Col = da_ans.column(incon_idx)
+            let acts: Vec<i64> = Vec.filled<i64>(n_rows, 0)
+            let any_del_piece: bool = false
+            for r in 0..n_rows {
+                if icol.vals[r] != 0 && !da_ans.is_null(r, incon_idx) {
+                    inconsistent = true
+                    break
+                }
+                if !da_ans.is_null(r, place_idx) {
+                    acts[r] = 1
+                    any_del_piece = true
+                }
+                if bcol.vals[r] != 0 && !da_ans.is_null(r, needs_b_idx) {
+                    n_recomp += 1
+                    for ki in 0..n_keys {
+                        if !rk_has_nulls[ki] && da_ans.is_null(r, ki) { rk_has_nulls[ki] = true }
+                    }
+                } else if kcol.vals[r] != 0 && !da_ans.is_null(r, keep_idx) {
+                    n_merged += 1
+                }
+            }
+            if inconsistent { break }
+            if any_del_piece {
+                let act_col = exec.Col { typ: .Int, vals: move acts }
+                let _ = struck.take(act_col, pcol, n_rows)
+            }
+        }
+        da_ans.rewind(at)
+    }
+    if scan_res is .Err(e) { da_ans.close(); fail e.clone() }
+
+    if inconsistent {
+        da_ans.close()
+        return .Fallback { reason: "storage table counts do not match expected state" }
+    }
+    if n_recomp > 0 && mp.ungrouped {
+        da_ans.close()
+        return .Fallback { reason: "ungrouped aggregate requires full recomputation" }
+    }
+    if n_recomp > 0 {
+        if should_switch_groups_to_full(n_recomp, storage_rows, local, force_incremental, large_table) is .Some(reason) {
+            da_ans.close()
+            return .Fallback { reason: reason }
+        }
+    }
+
+    let gone: Vec<Gone> = struck.gone(file_urls)
+    let rows_removed: u64 = struck.count
+    let k: FileSink = match (try ivm_file_sink(j, storage, fields)) {
+        .Ok(sk) => move sk,
+        .Err(e) => { da_ans.close(); fail e }
+    }
+    let rows_added: u64 = 0
+    let merged_rows_n: u64 = da_ans.runner.ctx.rows(merged_t)
+    let merged_lent: TableInfo = lent_table_of(merged_t, merged_ids, merged_types, merged_rows_n, da_ans.shapes(), "\0ivm_merged")
+
+    // Step 4: stream merged rows (evaluating post-aggregate `mp.top_items` + storage casts) into `FileSink k`.
+    if n_merged > 0 {
+        let pour_a: Result<u64, Error> = try {
+            maybe_spill_held(mut da_ans, merged_t, j.limits.memory)?
+            let pour_stmt: Statement = build_merged_output_stmt(mp, keep_idx, fields, j)?
+            ivm_pour_in_ctx(mut da_ans, pour_stmt, [merged_lent.clone()], j, storage, fields, mut k, pool)?
+        }
+        match pour_a {
+            .Ok(n) => { rows_added += n }
+            .Err(.Overflow { .. }) => {
+                da_ans.close()
+                k.undo(pool)
+                return .Fallback { reason: "post-aggregate expression overflow" }
+            }
+            .Err(e) => {
+                da_ans.close()
+                k.undo(pool)
+                fail e
+            }
+        }
+    }
+
+    // Step 5: recompute fallback groups (e.g. deleted min/max extreme or float sum with deletes) into the same `FileSink`.
+    if n_recomp > 0 {
+        let pour_b: Result<u64, Error> = try {
+            maybe_spill_held(mut da_ans, merged_t, j.limits.memory)?
+            let rk_types: Vec<exec.Type> = [mp.stmt.columns[mp.agg.keys[i].0].typ for i in 0..n_keys]
+            let new_tables: Vec<TableInfo> = build_new_tables(orig_tables, deltas)
+            let ak_slot: u64 = new_tables.len()
+            new_tables.push(move merged_lent)
+            let recomp_stmt: Statement = adapt_stmt_to_storage(
+                build_merge_full_stmt(mp, .Some((ak_slot, move rk_types, move rk_has_nulls, .Some(needs_b_idx))), false),
+                fields,
+                j,
+            )?
+            ivm_pour_in_ctx(mut da_ans, recomp_stmt, new_tables, j, storage, fields, mut k, pool)?
+        }
+        match pour_b {
+            .Ok(n) => { rows_added += n }
+            .Err(e) => {
+                da_ans.close()
+                k.undo(pool)
+                fail e
+            }
+        }
+    }
+
+    // Free all execution context memory BEFORE committing deletes / finishing Parquet files.
+    da_ans.close()
+
+    let strat: str = if n_recomp > 0 && n_merged > 0 { "merge, recompute" } else if n_recomp > 0 { "recompute" } else { "merge" }
+    commit_ivm_delta(j, mut storage, mut k, gone, notes_with_strategy(notes, strat), mut lake, pool)?
+    .Applied { strategy: strat, rows_added: rows_added, rows_removed: rows_removed }
+}
+
+// ---- Vectorized `exec.Ex` merge plan builder ----
+
+priv fn ex_bool(move e: exec.Ex) -> exec.Ex {
+    exec.Ex { op: .Coalesce, typ: .Bool, args: [move e, exec.Ex.truth(false)] }
+}
+
+priv fn ex_or(move a: exec.Ex, move b: exec.Ex) -> exec.Ex {
+    exec.Ex.call2(.Or, .Bool, move a, move b)
+}
+
+priv fn ex_and(move a: exec.Ex, move b: exec.Ex) -> exec.Ex {
+    exec.Ex.call2(.And, .Bool, move a, move b)
+}
+
+priv fn ex_if(typ: exec.Type, move cond: exec.Ex, move yes: exec.Ex, move no: exec.Ex) -> exec.Ex {
+    exec.Ex { op: .Case, typ: typ, args: [move cond, move yes, move no] }
+}
+
+priv fn ex_cast(t: exec.Type, move e: exec.Ex) -> exec.Ex {
+    if e.typ == t { move e } else { exec.Ex.call1(.Cast, t, move e) }
+}
+
+priv fn ex_dbl_bits(bits: u64) -> exec.Ex {
+    exec.Ex { op: .Const, typ: .Double, v: bits.to_i64() }
+}
+
+priv fn ex_is_nan(move e: exec.Ex) -> exec.Ex {
+    let d: exec.Ex = ex_cast(.Double, move e)
+    ex_bool(exec.Ex.eq(move d, ex_dbl_bits(0x7ff8_0000_0000_0000)))
+}
+
+priv fn ex_is_finite(move e: exec.Ex) -> exec.Ex {
+    let d: exec.Ex = ex_cast(.Double, move e)
+    let lo: exec.Ex = ex_dbl_bits((-std.f64.INFINITY).to_bits())
+    let hi: exec.Ex = ex_dbl_bits(std.f64.INFINITY.to_bits())
+    ex_bool(ex_and(exec.Ex.call2(.Less, .Bool, move lo, d.clone()), exec.Ex.call2(.Less, .Bool, move d, move hi)))
+}
+
+/// Runs `da_lent LEFT JOIN storage` followed by a `Plan.Project` that computes every merged aggregate
+/// value, hidden storage column, `stored_place`, `keep_merged`, `needs_b`, and `inconsistent` inside
+/// `da_ans.runner.ctx`.
+priv fn run_merge_join_and_project(
+    j: Job,
+    mp: MergePlan,
+    storage: ledger.Open,
+    move da_lent: TableInfo,
+    da_types: Vec<exec.Type>,
+    d_cs_idx: u64,
+    da_map: Vec<DeltaAggCols>,
+    key_has_nulls: Vec<bool>,
+    mut da_ans: Answer,
+    pool: objstore.Pool,
+) -> (u64, Vec<u64>, Vec<exec.Type>, Vec<str>, u64, u64, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let n_da: u64 = da_types.len()
+    let n_keys: u64 = mp.agg.keys.len()
+    let n_aggs: u64 = mp.agg.aggs.len()
+    let cols: Vec<ColumnInfo> = []
+
+    // Left: `da_lent` (table slot 0).
+    let l_ids: Vec<u64> = [fresh_col(mut cols, "_ivm_l_$i", da_types[i]) for i in 0..n_da]
+    let l_plan: Plan = Plan.Held { table: 0, ids: l_ids.clone(), fields: [i for i in 0..n_da] }
+
+    // Right: `storage` (table slot 1, with `PLACE_NAME` + all storage data columns).
+    let t_scan: tabular.Table = storage.table.clone()
+    let b_tmp: Binder = new_binder([], [])
+    b_tmp.shapes = mp.stmt.shapes.clone()
+    let r_ids: Vec<u64> = []
+    let r_fields: Vec<u64> = []
+    let r_types: Vec<exec.Type> = []
+    for fi in 0..t_scan.fields.len() {
+        if t_scan.fields[fi].inside || t_scan.fields[fi].typ == .Unknown { continue }
+        let ty: exec.Type = storage_field_exec_type(mut b_tmp, t_scan.fields[fi])?
+        let cid: u64 = fresh_col(mut cols, t_scan.fields[fi].name, ty)
+        r_ids.push(cid)
+        r_fields.push(fi)
+        r_types.push(ty)
+    }
+    let place_id: u64 = fresh_col(mut cols, PLACE_NAME, .Int)
+    let r_scan_ids: Vec<u64> = [place_id]
+    r_scan_ids.append_copy(r_ids)
+    let r_scan_fields: Vec<u64> = [PLACE]
+    r_scan_fields.append_copy(r_fields)
+    let r_plan: Plan = Plan.Scan { table: 1, ids: move r_scan_ids, fields: move r_scan_fields, filter: [], extra: [] }
+
+    let on_preds: Vec<exec.Ex> = []
+    for ki in 0..n_keys {
+        let sk: u64 = mp.key_storage_cols[ki]
+        let op: exec.Op = if key_has_nulls[ki] { .Same } else { .Eq }
+        let r_ex: exec.Ex = ex_cast(da_types[ki], exec.Ex.col(r_ids[sk], r_types[sk]))
+        on_preds.push(exec.Ex.call2(op, .Bool, exec.Ex.col(l_ids[ki], da_types[ki]), move r_ex))
+    }
+    let joined: Plan = Plan.Join { left: move l_plan, right: move r_plan, join: JoinInfo { kind: .Left, on: move on_preds } }
+
+    // Layer 1 Project (references ONLY `joined.outputs()`): compute `new_cs` and per-aggregate raw inputs.
+    let p1_items: Vec<(u64, exec.Ex)> = []
+    let key_out_ids: Vec<u64> = []
+    let key_out_types: Vec<exec.Type> = []
+    for ki in 0..n_keys {
+        let kt: exec.Type = da_types[ki]
+        p1_items.push((l_ids[ki], exec.Ex.col(l_ids[ki], kt)))
+        key_out_ids.push(l_ids[ki])
+        key_out_types.push(kt)
+    }
+    p1_items.push((place_id, exec.Ex.col(place_id, .Int)))
+
+    let has_stored_ex: exec.Ex = exec.Ex.not(exec.Ex.call1(.IsNull, .Bool, exec.Ex.col(place_id, .Int)))
+    let old_cs_ex: exec.Ex = ex_if(.Int, has_stored_ex.clone(), exec.Ex.col(r_ids[mp.count_star_col], .Int), exec.Ex.int(0))
+    let d_cs_ex: exec.Ex = exec.Ex { op: .Coalesce, typ: .Int, args: [exec.Ex.col(l_ids[d_cs_idx], .Int), exec.Ex.int(0)] }
+    let new_cs_id: u64 = fresh_col(mut cols, "_ivm_ncs", .Int)
+    p1_items.push((new_cs_id, exec.Ex.call2(.Add, .Int, move old_cs_ex, move d_cs_ex)))
+
+    // Per-agg Layer 1 column IDs carried into Layer 2.
+    let p1_nc: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+    let p1_old_c: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+    let p1_add_c: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+    let p1_del_c: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+    let p1_try_s: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+    let p1_old_s: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+    let p1_add_s: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+    let p1_old_e: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+    let p1_del_e: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+    let p1_add_e: Vec<Option<u64>> = [.None for _ in 0..n_aggs]
+
+    for ai in 0..n_aggs {
+        let sp: view MergeAggSpec = mp.agg_specs[ai]
+        let dc: view DeltaAggCols = da_map[ai]
+        match sp.kind {
+            .CountStar => {}
+            .Count => {
+                let d_cnt_ex: exec.Ex = match dc.d_cnt {
+                    .Some(ci) => exec.Ex { op: .Coalesce, typ: .Int, args: [exec.Ex.col(l_ids[ci], .Int), exec.Ex.int(0)] },
+                    .None => exec.Ex.int(0),
+                }
+                let old_c_ex: exec.Ex = match sp.count_col {
+                    .Some(sc) => ex_if(.Int, has_stored_ex.clone(), exec.Ex.col(r_ids[sc], .Int), exec.Ex.int(0)),
+                    .None => exec.Ex.int(0),
+                }
+                let nc_id: u64 = fresh_col(mut cols, "_ivm_ac_$ai", .Int)
+                p1_items.push((nc_id, exec.Ex.call2(.Add, .Int, move old_c_ex, move d_cnt_ex)))
+                p1_nc[ai] = .Some(nc_id)
+            }
+            .SumExact | .AvgExact => {
+                let d_cnt_ex: exec.Ex = match dc.d_cnt {
+                    .Some(ci) => exec.Ex { op: .Coalesce, typ: .Int, args: [exec.Ex.col(l_ids[ci], .Int), exec.Ex.int(0)] },
+                    .None => exec.Ex.int(0),
+                }
+                let old_c_ex: exec.Ex = match sp.count_col {
+                    .Some(sc) => ex_if(.Int, has_stored_ex.clone(), exec.Ex.col(r_ids[sc], .Int), exec.Ex.int(0)),
+                    .None => exec.Ex.int(0),
+                }
+                let nc_id: u64 = fresh_col(mut cols, "_ivm_ac_$ai", .Int)
+                p1_items.push((nc_id, exec.Ex.call2(.Add, .Int, old_c_ex.clone(), move d_cnt_ex)))
+                p1_nc[ai] = .Some(nc_id)
+
+                let sum_t: exec.Type = sum_storage_type(sp.kind, sp.arg_type, sp.agg_type).kept()
+                let z_ex: exec.Ex = exec.Ex.number(sum_t, exec.Wide.of(0))
+                let old_s_raw: exec.Ex = match sp.state_col {
+                    .Some(sc) => ex_if(
+                        sum_t,
+                        ex_and(has_stored_ex.clone(), exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), move old_c_ex)),
+                        exec.Ex { op: .Coalesce, typ: sum_t, args: [ex_cast(sum_t, exec.Ex.col(r_ids[sc], r_types[sc])), z_ex.clone()] },
+                        z_ex.clone(),
+                    ),
+                    .None => z_ex.clone(),
+                }
+                let d_pos_ex: exec.Ex = match dc.d_sum_pos {
+                    .Some(pi) => exec.Ex { op: .Coalesce, typ: sum_t, args: [ex_cast(sum_t, exec.Ex.col(l_ids[pi], da_types[pi])), z_ex.clone()] },
+                    .None => z_ex.clone(),
+                }
+                let d_neg_ex: exec.Ex = match dc.d_sum_neg {
+                    .Some(ni) => exec.Ex { op: .Coalesce, typ: sum_t, args: [ex_cast(sum_t, exec.Ex.col(l_ids[ni], da_types[ni])), z_ex.clone()] },
+                    .None => z_ex.clone(),
+                }
+                let try1: exec.Ex = exec.Ex.call1(.Try, sum_t, exec.Ex.call2(.Add, sum_t, old_s_raw.clone(), exec.Ex.call2(.Sub, sum_t, d_pos_ex.clone(), d_neg_ex.clone())))
+                let try2: exec.Ex = exec.Ex.call1(.Try, sum_t, exec.Ex.call2(.Sub, sum_t, exec.Ex.call2(.Add, sum_t, old_s_raw, d_pos_ex), d_neg_ex))
+                let try_sum_id: u64 = fresh_col(mut cols, "_ivm_ts_$ai", sum_t)
+                p1_items.push((try_sum_id, exec.Ex { op: .Coalesce, typ: sum_t, args: [move try1, move try2] }))
+                p1_try_s[ai] = .Some(try_sum_id)
+            }
+            .SumFloat | .AvgFloat => {
+                let d_del_c_ex: exec.Ex = match dc.d_del_cnt {
+                    .Some(ci) => exec.Ex { op: .Coalesce, typ: .Int, args: [exec.Ex.col(l_ids[ci], .Int), exec.Ex.int(0)] },
+                    .None => exec.Ex.int(0),
+                }
+                let d_add_c_ex: exec.Ex = match dc.d_add_cnt {
+                    .Some(ci) => exec.Ex { op: .Coalesce, typ: .Int, args: [exec.Ex.col(l_ids[ci], .Int), exec.Ex.int(0)] },
+                    .None => exec.Ex.int(0),
+                }
+                let old_c_ex: exec.Ex = match sp.count_col {
+                    .Some(sc) => ex_if(.Int, has_stored_ex.clone(), exec.Ex.col(r_ids[sc], .Int), exec.Ex.int(0)),
+                    .None => exec.Ex.int(0),
+                }
+                let old_c_id: u64 = fresh_col(mut cols, "_ivm_oc_$ai", .Int)
+                p1_items.push((old_c_id, move old_c_ex))
+                let add_c_id: u64 = fresh_col(mut cols, "_ivm_adc_$ai", .Int)
+                p1_items.push((add_c_id, move d_add_c_ex))
+                let del_c_id: u64 = fresh_col(mut cols, "_ivm_ddc_$ai", .Int)
+                p1_items.push((del_c_id, move d_del_c_ex))
+
+                let old_s_raw: exec.Ex = match sp.state_col {
+                    .Some(sc) => ex_if(.Double, has_stored_ex.clone(), ex_cast(.Double, exec.Ex.col(r_ids[sc], r_types[sc])), exec.Ex.null(.Double)),
+                    .None => exec.Ex.null(.Double),
+                }
+                let old_s_id: u64 = fresh_col(mut cols, "_ivm_os_$ai", .Double)
+                p1_items.push((old_s_id, move old_s_raw))
+                let d_add_s_ex: exec.Ex = match dc.d_add_sum {
+                    .Some(si) => ex_cast(.Double, exec.Ex.col(l_ids[si], da_types[si])),
+                    .None => exec.Ex.null(.Double),
+                }
+                let add_s_id: u64 = fresh_col(mut cols, "_ivm_ads_$ai", .Double)
+                p1_items.push((add_s_id, move d_add_s_ex))
+
+                p1_old_c[ai] = .Some(old_c_id)
+                p1_add_c[ai] = .Some(add_c_id)
+                p1_del_c[ai] = .Some(del_c_id)
+                p1_old_s[ai] = .Some(old_s_id)
+                p1_add_s[ai] = .Some(add_s_id)
+            }
+            .Min | .Max => {
+                let ext_t: exec.Type = sp.agg_type.kept()
+                let old_e_raw: exec.Ex = match sp.state_col {
+                    .Some(sc) => ex_if(ext_t, has_stored_ex.clone(), ex_cast(ext_t, exec.Ex.col(r_ids[sc], r_types[sc])), exec.Ex.null(ext_t)),
+                    .None => exec.Ex.null(ext_t),
+                }
+                let old_e_id: u64 = fresh_col(mut cols, "_ivm_oe_$ai", ext_t)
+                p1_items.push((old_e_id, move old_e_raw))
+
+                let d_del_c_ex: exec.Ex = match dc.d_del_cnt {
+                    .Some(ci) => exec.Ex { op: .Coalesce, typ: .Int, args: [exec.Ex.col(l_ids[ci], .Int), exec.Ex.int(0)] },
+                    .None => exec.Ex.int(0),
+                }
+                let del_c_id: u64 = fresh_col(mut cols, "_ivm_ddc_$ai", .Int)
+                p1_items.push((del_c_id, move d_del_c_ex))
+
+                let d_del_e_ex: exec.Ex = match dc.d_del_ext {
+                    .Some(di) => ex_cast(ext_t, exec.Ex.col(l_ids[di], da_types[di])),
+                    .None => exec.Ex.null(ext_t),
+                }
+                let del_e_id: u64 = fresh_col(mut cols, "_ivm_de_$ai", ext_t)
+                p1_items.push((del_e_id, move d_del_e_ex))
+
+                let add_e_raw: exec.Ex = match dc.d_add_ext {
+                    .Some(pi) => ex_cast(ext_t, exec.Ex.col(l_ids[pi], da_types[pi])),
+                    .None => exec.Ex.null(ext_t),
+                }
+                let add_e_id: u64 = fresh_col(mut cols, "_ivm_ae_$ai", ext_t)
+                p1_items.push((add_e_id, move add_e_raw))
+
+                p1_old_e[ai] = .Some(old_e_id)
+                p1_del_c[ai] = .Some(del_c_id)
+                p1_del_e[ai] = .Some(del_e_id)
+                p1_add_e[ai] = .Some(add_e_id)
+            }
+        }
+    }
+    let p1: Plan = Plan.Project { input: move joined, items: move p1_items }
+
+    // Layer 2 Project (references ONLY `p1.outputs()`): compute per-aggregate merged value, count, sum,
+    // plus boolean `needs_b` and `inconsistent`.
+    let p2_items: Vec<(u64, exec.Ex)> = []
+    for ki in 0..n_keys { p2_items.push((key_out_ids[ki], exec.Ex.col(key_out_ids[ki], key_out_types[ki]))) }
+    p2_items.push((place_id, exec.Ex.col(place_id, .Int)))
+    p2_items.push((new_cs_id, exec.Ex.col(new_cs_id, .Int)))
+
+    let new_cs_col: exec.Ex = exec.Ex.col(new_cs_id, .Int)
+    let ug_empty_ex: exec.Ex = if mp.ungrouped { exec.Ex.eq(new_cs_col.clone(), exec.Ex.int(0)) } else { exec.Ex.truth(false) }
+
+    let agg_val_ids: Vec<u64> = []
+    let agg_val_types: Vec<exec.Type> = []
+    let agg_cnt_ids: Vec<Option<u64>> = []
+    let agg_sum_ids: Vec<Option<u64>> = []
+    let agg_sum_types: Vec<Option<exec.Type>> = []
+    let needs_b_terms: Vec<exec.Ex> = []
+    let incon_terms: Vec<exec.Ex> = [ex_bool(exec.Ex.call2(.Less, .Bool, new_cs_col.clone(), exec.Ex.int(0)))]
+
+    for ai in 0..n_aggs {
+        let sp: view MergeAggSpec = mp.agg_specs[ai]
+        let want_t: exec.Type = mp.stmt.columns[mp.agg.aggs[ai].id].typ.kept()
+
+        match sp.kind {
+            .CountStar => {
+                let vid: u64 = fresh_col(mut cols, "_ivm_av_$ai", want_t)
+                p2_items.push((vid, ex_cast(want_t, new_cs_col.clone())))
+                agg_val_ids.push(vid)
+                agg_val_types.push(want_t)
+                agg_cnt_ids.push(.Some(new_cs_id))
+                agg_sum_ids.push(.None)
+                agg_sum_types.push(.None)
+            }
+            .Count => {
+                let nc_id: u64 = p1_nc[ai] ?? new_cs_id
+                let nc_col: exec.Ex = exec.Ex.col(nc_id, .Int)
+                p2_items.push((nc_id, nc_col.clone()))
+                incon_terms.push(ex_bool(exec.Ex.call2(.Less, .Bool, nc_col.clone(), exec.Ex.int(0))))
+
+                let vid: u64 = fresh_col(mut cols, "_ivm_av_$ai", want_t)
+                let val_ex: exec.Ex = ex_if(want_t, ug_empty_ex.clone(), ex_cast(want_t, exec.Ex.int(0)), ex_cast(want_t, nc_col))
+                p2_items.push((vid, move val_ex))
+                agg_val_ids.push(vid)
+                agg_val_types.push(want_t)
+                agg_cnt_ids.push(.Some(nc_id))
+                agg_sum_ids.push(.None)
+                agg_sum_types.push(.None)
+            }
+            .SumExact | .AvgExact => {
+                let nc_id: u64 = p1_nc[ai] ?? new_cs_id
+                let nc_col: exec.Ex = exec.Ex.col(nc_id, .Int)
+                p2_items.push((nc_id, nc_col.clone()))
+                incon_terms.push(ex_bool(exec.Ex.call2(.Less, .Bool, nc_col.clone(), exec.Ex.int(0))))
+
+                let sum_t: exec.Type = sum_storage_type(sp.kind, sp.arg_type, sp.agg_type).kept()
+                let try_sum_id: u64 = p1_try_s[ai] ?? 0
+                let ts_col: exec.Ex = exec.Ex.col(try_sum_id, sum_t)
+
+                let overflowed: exec.Ex = exec.Ex.call1(.IsNull, .Bool, ts_col.clone())
+                let out_of_dec38: exec.Ex = if sum_t == .Whole(.I128) {
+                    let lim: exec.Wide = exec.Wide.pow10(38) ?? exec.Wide.of(0)
+                    let neg_lim: exec.Wide = exec.Wide.of(0).sub(lim) ?? exec.Wide.of(0)
+                    ex_or(
+                        ex_bool(exec.Ex.call2(.LessEq, .Bool, ts_col.clone(), exec.Ex.number(sum_t, neg_lim))),
+                        ex_bool(exec.Ex.call2(.LessEq, .Bool, exec.Ex.number(sum_t, lim), ts_col.clone())),
+                    )
+                } else {
+                    exec.Ex.truth(false)
+                }
+                let active_pos: exec.Ex = ex_and(
+                    exec.Ex.not(ug_empty_ex.clone()),
+                    ex_bool(exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), nc_col.clone())),
+                )
+                needs_b_terms.push(ex_bool(ex_and(active_pos.clone(), ex_or(move overflowed, move out_of_dec38))))
+
+                let final_s: exec.Ex = ex_if(sum_t, active_pos.clone(), ts_col.clone(), exec.Ex.null(sum_t))
+                let sid: u64 = fresh_col(mut cols, "_ivm_as_$ai", sum_t)
+                p2_items.push((sid, final_s.clone()))
+
+                let vid: u64 = fresh_col(mut cols, "_ivm_av_$ai", want_t)
+                let val_ex: exec.Ex = if sp.kind == .AvgExact {
+                    let mean_ex: exec.Ex = mean_from(move final_s, nc_col)
+                    ex_if(want_t, active_pos, ex_cast(want_t, move mean_ex), exec.Ex.null(want_t))
+                } else {
+                    ex_cast(want_t, move final_s)
+                }
+                p2_items.push((vid, move val_ex))
+                agg_val_ids.push(vid)
+                agg_val_types.push(want_t)
+                agg_cnt_ids.push(.Some(nc_id))
+                agg_sum_ids.push(.Some(sid))
+                agg_sum_types.push(.Some(sum_t))
+            }
+            .SumFloat | .AvgFloat => {
+                let old_c_col: exec.Ex = exec.Ex.col(p1_old_c[ai] ?? 0, .Int)
+                let add_c_col: exec.Ex = exec.Ex.col(p1_add_c[ai] ?? 0, .Int)
+                let del_c_col: exec.Ex = exec.Ex.col(p1_del_c[ai] ?? 0, .Int)
+                let old_s_col: exec.Ex = exec.Ex.col(p1_old_s[ai] ?? 0, .Double)
+                let add_s_col: exec.Ex = exec.Ex.col(p1_add_s[ai] ?? 0, .Double)
+
+                let has_del: exec.Ex = ex_bool(exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), del_c_col))
+                let non_finite_old: exec.Ex = ex_and(
+                    ex_bool(exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), old_c_col.clone())),
+                    ex_or(exec.Ex.call1(.IsNull, .Bool, old_s_col.clone()), exec.Ex.not(ex_is_finite(old_s_col.clone()))),
+                )
+                let active_not_ug_empty: exec.Ex = exec.Ex.not(ug_empty_ex.clone())
+                needs_b_terms.push(ex_bool(ex_and(active_not_ug_empty, ex_or(move has_del, move non_finite_old))))
+
+                let nc_ex: exec.Ex = ex_if(.Int, ug_empty_ex.clone(), exec.Ex.int(0), exec.Ex.call2(.Add, .Int, old_c_col.clone(), add_c_col.clone()))
+                let nc_id: u64 = fresh_col(mut cols, "_ivm_ac_$ai", .Int)
+                p2_items.push((nc_id, nc_ex.clone()))
+
+                let merged_s: exec.Ex = ex_if(
+                    .Double,
+                    ex_or(ug_empty_ex.clone(), ex_bool(exec.Ex.eq(nc_ex.clone(), exec.Ex.int(0)))),
+                    exec.Ex.null(.Double),
+                    ex_if(
+                        .Double,
+                        ex_bool(exec.Ex.eq(old_c_col, exec.Ex.int(0))),
+                        add_s_col.clone(),
+                        ex_if(
+                            .Double,
+                            ex_bool(exec.Ex.eq(add_c_col, exec.Ex.int(0))),
+                            old_s_col.clone(),
+                            exec.Ex.call2(.Add, .Double, old_s_col, add_s_col),
+                        ),
+                    ),
+                )
+                let sid: u64 = fresh_col(mut cols, "_ivm_as_$ai", .Double)
+                p2_items.push((sid, merged_s.clone()))
+
+                let vid: u64 = fresh_col(mut cols, "_ivm_av_$ai", want_t)
+                let val_ex: exec.Ex = if sp.kind == .AvgFloat {
+                    let mean_ex: exec.Ex = exec.Ex.call2(.Div, .Double, move merged_s, ex_cast(.Double, nc_ex.clone()))
+                    ex_if(want_t, ex_bool(exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), nc_ex)), ex_cast(want_t, move mean_ex), exec.Ex.null(want_t))
+                } else {
+                    ex_cast(want_t, move merged_s)
+                }
+                p2_items.push((vid, move val_ex))
+                agg_val_ids.push(vid)
+                agg_val_types.push(want_t)
+                agg_cnt_ids.push(.Some(nc_id))
+                agg_sum_ids.push(.Some(sid))
+                agg_sum_types.push(.Some(.Double))
+            }
+            .Min | .Max => {
+                let is_min: bool = sp.kind == .Min
+                let ext_t: exec.Type = sp.agg_type.kept()
+                let is_flt: bool = ext_t == .Double || ext_t == .Single
+                let old_e_col: exec.Ex = exec.Ex.col(p1_old_e[ai] ?? 0, ext_t)
+                let del_c_col: exec.Ex = exec.Ex.col(p1_del_c[ai] ?? 0, .Int)
+                let del_e_col: exec.Ex = exec.Ex.col(p1_del_e[ai] ?? 0, ext_t)
+                let add_e_col: exec.Ex = exec.Ex.col(p1_add_e[ai] ?? 0, ext_t)
+
+                let strict_safe: exec.Ex = if is_min {
+                    ex_bool(exec.Ex.call2(.Less, .Bool, old_e_col.clone(), del_e_col.clone()))
+                } else {
+                    ex_bool(exec.Ex.call2(.Less, .Bool, del_e_col.clone(), old_e_col.clone()))
+                }
+                let nan_bad: exec.Ex = if is_flt {
+                    ex_or(ex_is_nan(old_e_col.clone()), ex_is_nan(del_e_col.clone()))
+                } else {
+                    exec.Ex.truth(false)
+                }
+                let unsafe_del: exec.Ex = ex_or(
+                    exec.Ex.call1(.IsNull, .Bool, old_e_col.clone()),
+                    ex_or(exec.Ex.call1(.IsNull, .Bool, del_e_col), ex_or(move nan_bad, exec.Ex.not(move strict_safe))),
+                )
+                let has_del: exec.Ex = ex_bool(exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), del_c_col))
+                let active_not_ug_empty: exec.Ex = exec.Ex.not(ug_empty_ex.clone())
+                needs_b_terms.push(ex_bool(ex_and(active_not_ug_empty, ex_and(move has_del, move unsafe_del))))
+
+                let pick_add: exec.Ex = if is_min {
+                    ex_bool(exec.Ex.call2(.Less, .Bool, add_e_col.clone(), old_e_col.clone()))
+                } else {
+                    ex_bool(exec.Ex.call2(.Less, .Bool, old_e_col.clone(), add_e_col.clone()))
+                }
+                let merged_ext: exec.Ex = ex_if(
+                    ext_t,
+                    ug_empty_ex.clone(),
+                    exec.Ex.null(ext_t),
+                    ex_if(
+                        ext_t,
+                        exec.Ex.call1(.IsNull, .Bool, old_e_col.clone()),
+                        add_e_col.clone(),
+                        ex_if(
+                            ext_t,
+                            exec.Ex.call1(.IsNull, .Bool, add_e_col.clone()),
+                            old_e_col.clone(),
+                            ex_if(ext_t, move pick_add, add_e_col, old_e_col),
+                        ),
+                    ),
+                )
+                let vid: u64 = fresh_col(mut cols, "_ivm_av_$ai", want_t)
+                p2_items.push((vid, ex_cast(want_t, move merged_ext)))
+                agg_val_ids.push(vid)
+                agg_val_types.push(want_t)
+                agg_cnt_ids.push(.None)
+                agg_sum_ids.push(.None)
+                agg_sum_types.push(.None)
+            }
+        }
+    }
+
+    let needs_b_ex: exec.Ex = if needs_b_terms.len() == 0 {
+        exec.Ex.truth(false)
+    } else if needs_b_terms.len() == 1 {
+        needs_b_terms[0].clone()
+    } else {
+        exec.Ex { op: .Or, typ: .Bool, args: move needs_b_terms }
+    }
+    let alive_ex: exec.Ex = if mp.ungrouped {
+        exec.Ex.truth(true)
+    } else {
+        ex_bool(exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), new_cs_col.clone()))
+    }
+    let final_needs_b_ex: exec.Ex = ex_bool(ex_and(alive_ex.clone(), move needs_b_ex))
+    let keep_merged_ex: exec.Ex = ex_bool(ex_and(move alive_ex, exec.Ex.not(final_needs_b_ex.clone())))
+    let incon_ex: exec.Ex = if incon_terms.len() == 1 {
+        incon_terms[0].clone()
+    } else {
+        exec.Ex { op: .Or, typ: .Bool, args: move incon_terms }
+    }
+
+    let keep_id: u64 = fresh_col(mut cols, "_ivm_keep", .Bool)
+    p2_items.push((keep_id, move keep_merged_ex))
+    let nb_id: u64 = fresh_col(mut cols, "_ivm_nb", .Bool)
+    p2_items.push((nb_id, move final_needs_b_ex))
+    let inc_id: u64 = fresh_col(mut cols, "_ivm_inc", .Bool)
+    p2_items.push((inc_id, move incon_ex))
+    let p2: Plan = Plan.Project { input: move p1, items: move p2_items }
+
+    // Layer 3 Project (references ONLY `p2.outputs()`): emit `[keys..., agg_vals..., hidden..., place, keep, needs_b, incon]`.
+    let p3_items: Vec<(u64, exec.Ex)> = []
+    let out_ids: Vec<u64> = []
+    let out_types: Vec<exec.Type> = []
+
+    for ki in 0..n_keys {
+        let kid: u64 = key_out_ids[ki]
+        let kt: exec.Type = key_out_types[ki]
+        p3_items.push((kid, exec.Ex.col(kid, kt)))
+        out_ids.push(kid)
+        out_types.push(kt)
+    }
+    for ai in 0..n_aggs {
+        let vid: u64 = agg_val_ids[ai]
+        let vt: exec.Type = agg_val_types[ai]
+        p3_items.push((vid, exec.Ex.col(vid, vt)))
+        out_ids.push(vid)
+        out_types.push(vt)
+    }
+    for hi in 0..mp.hidden.len() {
+        let ht: exec.Type = mp.hidden[hi].typ.kept()
+        let hid: u64 = fresh_col(mut cols, "_ivm_h_$hi", ht)
+        let h_ex: exec.Ex = match mp.hidden[hi].role {
+            .CountStar => ex_cast(ht, new_cs_col.clone()),
+            .Key(ki) => ex_cast(ht, exec.Ex.col(key_out_ids[ki], key_out_types[ki])),
+            .AggCount(ai) => match agg_cnt_ids[ai] {
+                .Some(cid) => ex_cast(ht, exec.Ex.col(cid, .Int)),
+                .None => ex_cast(ht, exec.Ex.int(0)),
+            },
+            .AggSum(ai) => match agg_sum_ids[ai] {
+                .Some(sid) => ex_cast(ht, exec.Ex.col(sid, agg_sum_types[ai] ?? ht)),
+                .None => exec.Ex.null(ht),
+            },
+            .AggExtreme(ai) => ex_cast(ht, exec.Ex.col(agg_val_ids[ai], agg_val_types[ai])),
+        }
+        p3_items.push((hid, move h_ex))
+        out_ids.push(hid)
+        out_types.push(ht)
+    }
+
+    let place_idx: u64 = out_ids.len()
+    p3_items.push((place_id, exec.Ex.col(place_id, .Int)))
+    out_ids.push(place_id)
+    out_types.push(.Int)
+
+    let keep_idx: u64 = out_ids.len()
+    p3_items.push((keep_id, exec.Ex.col(keep_id, .Bool)))
+    out_ids.push(keep_id)
+    out_types.push(.Bool)
+
+    let needs_b_idx: u64 = out_ids.len()
+    p3_items.push((nb_id, exec.Ex.col(nb_id, .Bool)))
+    out_ids.push(nb_id)
+    out_types.push(.Bool)
+
+    let incon_idx: u64 = out_ids.len()
+    p3_items.push((inc_id, exec.Ex.col(inc_id, .Bool)))
+    out_ids.push(inc_id)
+    out_types.push(.Bool)
+
+    let p3: Plan = Plan.Project { input: move p2, items: move p3_items }
+    let stmt = Statement {
+        plan: move p3,
+        output: out_ids.clone(),
+        names: ["_ivm_m_$i" for i in 0..out_ids.len()],
+        columns: move cols,
+        shared: [],
+        params: [],
+        shapes: b_tmp.shapes.clone(),
+        types: out_types.clone(),
+    }
+    let r_only: Option<Vec<tabular.Entry>> = if ledger.snapshot_id(storage) is .None { .Some([]) } else { .None }
+    let tables: Vec<TableInfo> = [
+        move da_lent,
+        TableInfo { path: [TARGET], table: move t_scan, placed: true, only: move r_only },
+    ]
+    let (res_t, res_ids, urls) = ivm_run_in_ctx(mut da_ans, optimize(stmt, j.limits.scan), tables, j, pool, .None)?
+    (res_t, move res_ids, move out_types, move urls, place_idx, keep_idx, needs_b_idx, incon_idx)
+}
+
+/// Builds the streaming output `Statement` over `Lent(merged_t)` (slot 0) that filters by `keep_idx`,
+/// evaluates post-aggregate expressions `mp.top_items`, appends hidden columns, and adapts to `fields`.
+priv fn build_merged_output_stmt(
+    mp: MergePlan,
+    keep_idx: u64,
+    fields: Vec<tabular.Field>,
+    j: Job,
+) -> Statement fails { Error } {
+    let n_keys: u64 = mp.agg.keys.len()
+    let n_aggs: u64 = mp.agg.aggs.len()
+    let n_hid: u64 = mp.hidden.len()
+    let cols: Vec<ColumnInfo> = mp.stmt.columns.clone()
+
+    let held_ids: Vec<u64> = []
+    let held_fields: Vec<u64> = []
+    let fi: u64 = 0
+    for ki in 0..n_keys {
+        held_ids.push(mp.agg.keys[ki].0)
+        held_fields.push(fi)
+        fi += 1
+    }
+    for ai in 0..n_aggs {
+        held_ids.push(mp.agg.aggs[ai].id)
+        held_fields.push(fi)
+        fi += 1
+    }
+    let hid_ids: Vec<u64> = []
+    for hi in 0..n_hid {
+        let hid: u64 = fresh_col(mut cols, mp.hidden[hi].name, mp.hidden[hi].typ.kept())
+        held_ids.push(hid)
+        held_fields.push(fi)
+        hid_ids.push(hid)
+        fi += 1
+    }
+    let keep_cid: u64 = fresh_col(mut cols, "_ivm_keep_f", .Bool)
+    held_ids.push(keep_cid)
+    held_fields.push(keep_idx)
+
+    let plan: Plan = Plan.Filter {
+        input: Plan.Held { table: 0, ids: move held_ids, fields: move held_fields },
+        all: [exec.Ex.col(keep_cid, .Bool)],
+    }
+    if mp.top_items.len() > 0 {
+        let items: Vec<(u64, exec.Ex)> = mp.top_items.clone()
+        for hid in hid_ids {
+            if !items.any(|x: (u64, exec.Ex)| -> bool { x.0 == hid }) {
+                items.push((hid, exec.Ex.col(hid, cols[hid].typ)))
+            }
+        }
+        plan = Plan.Project { input: move plan, items: move items }
+    }
+
+    let out_ids: Vec<u64> = mp.stmt.output.clone()
+    out_ids.append_copy(hid_ids)
+    let out_names: Vec<str> = mp.stmt.names.clone()
+    let out_types: Vec<exec.Type> = mp.stmt.types.clone()
+    let out_kinds: Vec<exec.Type> = mp.stmt.kinds.clone()
+    for h in mp.hidden {
+        out_names.push(h.name.clone())
+        out_types.push(h.typ.kept())
+        out_kinds.push(h.typ)
+    }
+
+    adapt_stmt_to_storage(Statement {
+        plan: move plan,
+        output: move out_ids,
+        names: move out_names,
+        columns: move cols,
+        shared: [],
+        params: [],
+        shapes: mp.stmt.shapes.clone(),
+        types: move out_types,
+        kinds: move out_kinds,
+        by_number: .Some([]),
+    }, fields, j)?
+}
+
+priv fn build_new_tables(orig_tables: Vec<TableInfo>, deltas: Vec<Option<SourceDelta>>) -> Vec<TableInfo> {
+    let out: Vec<TableInfo> = []
+    for i in 0..orig_tables.len() {
+        match deltas[i] {
+            .Some(sd) => {
+                let only: Option<Vec<tabular.Entry>> = if sd.new_snap is .None { .Some([]) } else { .None }
+                out.push(TableInfo { path: orig_tables[i].path.clone(), table: sd.new_table.clone(), only: move only, origin: orig_tables[i].origin.clone() })
+            }
+            .None => out.push(orig_tables[i].clone()),
+        }
+    }
+    out
+}

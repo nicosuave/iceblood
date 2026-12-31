@@ -176,6 +176,8 @@ pub struct Lake {
     priv parsed_views: Map<str, (str, sql.Query, u64)> = Map.new(),
     /// Whether this session serves the PostgreSQL wire protocol (`format_type()` returns PostgreSQL names).
     pub pg_wire: bool = false,
+    /// When set, internal storage-table DDL/writes for a materialized view check access against this logical MV path.
+    priv mv_owner_path: Option<Vec<str>> = .None,
 }
 
 pub fn Lake.folder(root: str) -> Lake { Lake { root: root.clone(), space: [], rest: [], open: true } }
@@ -223,13 +225,35 @@ priv fn open_places(urls: Vec<str>, pool: objstore.Pool) -> Vec<tabular.Table> n
 
 /// Opens the tables, files and views that `names` has, and what the views read.
 priv fn open_all(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    open_all_with_choices(names, text, known, mut lake, pool, limits)?.0
+}
+
+/// Like [[open_all]], also returning materialized view storage/query decisions for `EXPLAIN`.
+priv fn open_all_with_choices(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> (Vec<TableInfo>, Vec<MatViewChoice>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let out: Vec<TableInfo> = []
-    open_into(names, text, known, mut lake, pool, limits, mut out) catch { e => fail opening_error(e, names, out, lake, pool) }
-    out
+    let storage_map: Vec<(Vec<str>, Vec<str>, Option<tabular.Table>)> = []
+    open_into(names, text, known, mut lake, pool, limits, mut out, mut storage_map) catch { e => fail opening_error(e, names, out, lake, pool) }
+    let choices: Vec<MatViewChoice> = resolve_matviews(names, mut out, storage_map, mut lake, pool, true)
+    (move out, move choices)
+}
+
+/// Opens all sources and nested MV storage tables for a materialized view `wrapper` (used by `REFRESH`).
+/// Does NOT switch nested MVs to storage; returns `(opened_tables, storage_map)` after running access checks.
+priv fn open_all_for_view(wrapper: TableInfo, text: str, limits: Limits, mut lake: Lake, pool: objstore.Pool) -> (Vec<TableInfo>, Vec<(Vec<str>, Vec<str>, Option<tabular.Table>)>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let inner: Names = names_in(wrapper.view[0].query)
+    let asked: Names = just(wrapper.path)
+    let out: Vec<TableInfo> = [wrapper.clone()]
+    let storage_map: Vec<(Vec<str>, Vec<str>, Option<tabular.Table>)> = []
+    let seen: scan.Sighted = sight([inner.clone()], [], mut lake, pool)
+    let todo: Vec<Vec<str>> = open_inside(wrapper, seen, mut lake, pool, mut out, limits.memory) catch { e => fail opening_error(e, asked, out, lake, pool) }
+    let pending_storage: Vec<(Vec<str>, Vec<str>)> = []
+    open_loop(mut todo, mut pending_storage, mut lake, pool, limits, mut out, mut storage_map) catch { e => fail opening_error(e, asked, out, lake, pool) }
+    finish_opened(inner, mut out, limits, lake) catch { e => fail opening_error(e, asked, out, lake, pool) }
+    (move out, move storage_map)
 }
 
 /// [[open_all]], which has in `out` what is open when it fails.
-priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits, mut out: Vec<TableInfo>, mut storage_map: Vec<(Vec<str>, Vec<str>, Option<tabular.Table>)>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     // What the views of this session read is known already, so it is looked for with the rest.
     let queries: Vec<Names> = lake.inside_temp_views(names)
     lake.mentioned = .Some(names.columns.clone())
@@ -246,19 +270,66 @@ priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, 
     open_log_calls(names.calls, [], text, known, lake, mut out)?
     open_temp_views(mut todo, text, limits, seen, mut lake, pool, mut out)?
     for x in names.past { if x is .Past { path, .. } { check_trigger_source(path, lake)? } }
-    while todo.len() > 0 {
+    let pending_storage: Vec<(Vec<str>, Vec<str>)> = []
+    open_loop(mut todo, mut pending_storage, mut lake, pool, limits, mut out, mut storage_map)?
+    finish_opened(names, mut out, limits, lake)?
+}
+
+/// Resolves remaining `todo` relations and any queued materialized view `pending_storage` tables together in parallel batches.
+priv fn open_loop(
+    mut todo: Vec<Vec<str>>,
+    mut pending_storage: Vec<(Vec<str>, Vec<str>)>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    limits: Limits,
+    mut out: Vec<TableInfo>,
+    mut storage_map: Vec<(Vec<str>, Vec<str>, Option<tabular.Table>)>,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    while todo.len() > 0 || pending_storage.len() > 0 {
         for n in todo { check_trigger_source(n, lake)? }
         open_catalog_views(mut todo, mut lake, pool, mut out)?
         if open_mounted(mut todo, mut lake, pool, mut out)? { continue }
-        if todo.len() == 0 { break }
         open_suffixed(mut todo, mut lake, pool, mut out)?
-        let found: Result<Vec<TableInfo>, Error> = try open_tables(todo, mut lake, pool)
+        // Deduplicate against non-view tables already opened under another spelling in an earlier iteration.
+        let fresh_todo: Vec<Vec<str>> = []
+        for n in todo {
+            if out.any(|t: TableInfo| -> bool { t.path == n }) { continue }
+            let nkey: str = lake.key(n)
+            let reuse: Option<u64> = .None
+            for idx in 0..out.len() {
+                if out[idx].view.len() == 0 && out[idx].held.len() == 0 && out[idx].files.len() == 0 && out[idx].source is .None && out[idx].read_ref == .Some("main") && out[idx].path.len() > 0 && !out[idx].path[0].starts_with("\0") && lake.key(out[idx].path) == nkey {
+                    reuse = .Some(idx)
+                    break
+                }
+            }
+            if reuse is .Some(idx) {
+                let twin: TableInfo = out[idx].clone()
+                twin.path = n.clone()
+                out.push(move twin)
+            } else if !fresh_todo.contains(n) {
+                fresh_todo.push(n.clone())
+            }
+        }
+        todo = move fresh_todo
+        if todo.len() == 0 && pending_storage.len() == 0 { break }
+        if todo.len() == 0 {
+            // Only MV storage tables remain (e.g. an MV over `SELECT 1` or only non-table sources).
+            let st_batch: Vec<(Vec<str>, Vec<str>)> = std.mem.take(mut pending_storage)
+            let loaded: Vec<Option<tabular.Table>> = open_storage_only(st_batch, mut lake, pool)?
+            for i in 0..st_batch.len() { storage_map.push((st_batch[i].0.clone(), st_batch[i].1.clone(), loaded[i].clone())) }
+            break
+        }
+        let st_batch: Vec<(Vec<str>, Vec<str>)> = std.mem.take(mut pending_storage)
+        let found: Result<(Vec<TableInfo>, Vec<Option<tabular.Table>>), Error> = try open_tables_with_storage(todo, st_batch, mut lake, pool)
         match found {
-            .Ok(ts) => {
+            .Ok((ts, st_loaded)) => {
                 for t in ts { push_opened_table(t, mut lake, pool, mut out, limits.memory)? }
+                for i in 0..st_batch.len() { storage_map.push((st_batch[i].0.clone(), st_batch[i].1.clone(), st_loaded[i].clone())) }
                 todo = []
             }
             .Err(e) => {
+                // Re-queue pending storage tables so they load alongside the next batch of real tables.
+                pending_storage = move st_batch
                 // Views are looked for only now, so that queries without any don't pay for them.
                 let views: Vec<TableInfo> = open_views(todo, mut lake, pool)?
                 if views.len() == 0 {
@@ -266,7 +337,17 @@ priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, 
                     if says_missing(e) { views = named_views(todo, mut lake)? }
                     if views.len() == 0 { fail e.clone() }
                 }
-                for v in views { out.push(v.clone()) }
+                for v in views {
+                    out.push(v.clone())
+                    if v.view.len() > 0 {
+                        if v.view[0].matview is .Some(mv) {
+                            let sp: Vec<str> = resolve_storage_path(v.path, mv.storage_table, lake)
+                            if !pending_storage.any(|x: (Vec<str>, Vec<str>)| -> bool { x.0 == v.path }) && !storage_map.any(|x: (Vec<str>, Vec<str>, Option<tabular.Table>)| -> bool { x.0 == v.path }) {
+                                pending_storage.push((v.path.clone(), move sp))
+                            }
+                        }
+                    }
+                }
                 let next: Vec<Vec<str>> = [n.clone() for n in todo if !views.any(|v: TableInfo| -> bool { v.path == n })]
                 let ahead: scan.Sighted = sight([names_in(v.view[0].query) for v in views], [], mut lake, pool)
                 for v in views {
@@ -276,6 +357,9 @@ priv fn open_into(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, 
             }
         }
     }
+}
+
+priv fn finish_opened(names: Names, mut out: Vec<TableInfo>, limits: Limits, lake: Lake) needs { std.sys.Fs } fails { Error } {
     let counted: bool = names.counted
     let asked: Vec<str> = names.columns.clone()
     for t in out {
@@ -335,12 +419,155 @@ priv fn open_inside(v: TableInfo, seen: scan.Sighted, mut lake: Lake, pool: objs
 
 /// [[open_all]], as a step of its own in a profile.
 priv fn open_noted(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    open_noted_with_choices(names, text, known, mut lake, pool, limits)?.0
+}
+
+priv fn open_noted_with_choices(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, limits: Limits = Limits {}) -> (Vec<TableInfo>, Vec<MatViewChoice>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let id: u64 = pool.trace.begin("open tables")
     defer pool.trace.end(id)
     if id > 0 { for n in names.paths { pool.trace.table(std.text.join(n, ".")) } }
     pool.heed()
     defer pool.unheed()
-    open_all(names, text, known, mut lake, pool, limits) catch { e => fail stopped_or(e, pool) }
+    open_all_with_choices(names, text, known, mut lake, pool, limits) catch { e => fail stopped_or(e, pool) }
+}
+
+/// Loads materialized view storage tables alongside required `names` in a single parallel batch.
+/// When `storage` is empty, delegates straight to [[open_tables]] with zero extra requests.
+priv fn open_tables_with_storage(names: Vec<Vec<str>>, storage: Vec<(Vec<str>, Vec<str>)>, mut lake: Lake, pool: objstore.Pool) -> (Vec<TableInfo>, Vec<Option<tabular.Table>>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if storage.len() == 0 { return (open_tables(names, mut lake, pool)?, []) }
+    if lake.turn is .Some(_) {
+        let req: Vec<TableInfo> = open_tables(names, mut lake, pool)?
+        let st_out: Vec<Option<tabular.Table>> = open_storage_only(storage, mut lake, pool)?
+        return (move req, move st_out)
+    }
+    for n in names { check_table_right(lake, n, .Select)? }
+    // Deduplicate required names by `lake.key`, then append optional storage tables in the same batch.
+    let once: Vec<Vec<str>> = []
+    let keys: Vec<str> = []
+    let again: Vec<(Vec<str>, u64)> = []
+    for n in names {
+        may_name(n, lake)?
+        let key: str = lake.key(n)
+        let at: Option<u64> = .None
+        for i in 0..keys.len() { if keys[i] == key { at = .Some(i) } }
+        if at is .Some(i) { again.push((n.clone(), i)); continue }
+        once.push(n.clone())
+        keys.push(move key)
+    }
+    let st_paths: Vec<Vec<str>> = [s.1.clone() for s in storage]
+    let (req_ts, st_ts) = open_each_mixed(once, st_paths, mut lake, pool)?
+    for (n, i) in again {
+        let .Some(t) = req_ts.find(|t: TableInfo| -> bool { t.path == once[i] }) else { continue }
+        let twin: TableInfo = t.clone()
+        twin.path = n.clone()
+        req_ts.push(move twin)
+    }
+    lake.hold_all(mut req_ts)
+    (move req_ts, move st_ts)
+}
+
+/// Loads only optional MV storage tables (checking uncommitted transaction edits when inside a transaction).
+priv fn open_storage_only(storage: Vec<(Vec<str>, Vec<str>)>, mut lake: Lake, pool: objstore.Pool) -> Vec<Option<tabular.Table>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if storage.len() == 0 { return [] }
+    let out: Vec<Option<tabular.Table>> = [.None for _ in storage]
+    let to_load: Vec<u64> = []
+    let paths: Vec<Vec<str>> = []
+    for i in 0..storage.len() {
+        let sp: Vec<str> = storage[i].1.clone()
+        let key: str = lake.key(sp)
+        if lake.is_dropped(key) { continue }
+        if lake.changed_one(key) is .Some(o) {
+            out[i] = .Some(o.table.clone())
+            continue
+        }
+        to_load.push(i)
+        paths.push(move sp)
+    }
+    if paths.len() == 0 { return out }
+    let (_, loaded) = open_each_mixed([], paths, mut lake, pool)?
+    for k in 0..to_load.len() { out[to_load[k]] = loaded[k].clone() }
+    out
+}
+
+/// Loads required `req` and optional `opt` tables side by side in one catalog/folder batch.
+priv fn open_each_mixed(req: Vec<Vec<str>>, opt: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> (Vec<TableInfo>, Vec<Option<tabular.Table>>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let urls: Vec<str> = []
+    let url_opt: Vec<bool> = []
+    let url_idx: Vec<(bool, u64)> = []
+    let full: Vec<Vec<str>> = []
+    let cat_opt: Vec<bool> = []
+    let cat_idx: Vec<(bool, u64)> = []
+    for i in 0..req.len() {
+        let n: view Vec<str> = req[i]
+        if !in_catalog(n, lake) {
+            urls.push(if is_place(n) { n[0].clone() } else { lake.placed_dir(n)? })
+            url_opt.push(false)
+            url_idx.push((false, i))
+        } else {
+            full.push(full_name(n, lake))
+            cat_opt.push(false)
+            cat_idx.push((false, i))
+        }
+    }
+    for i in 0..opt.len() {
+        let n: view Vec<str> = opt[i]
+        if !in_catalog(n, lake) {
+            if (try lake.placed_dir(n)).ok() is .Some(dir) {
+                urls.push(move dir)
+                url_opt.push(true)
+                url_idx.push((true, i))
+            }
+        } else {
+            full.push(full_name(n, lake))
+            cat_opt.push(true)
+            cat_idx.push((true, i))
+        }
+    }
+    let req_out: Vec<Option<TableInfo>> = [.None for _ in req]
+    let opt_out: Vec<Option<tabular.Table>> = [.None for _ in opt]
+    if full.len() > 0 {
+        let found: Vec<Option<tabular.Table>> = lake.rest[0].load_tables_mixed(full, cat_opt, pool) catch { e => fail .Catalog { error: e.clone() } }
+        let note_names: Vec<Vec<str>> = []
+        let note_locs: Vec<str> = []
+        for k in 0..found.len() {
+            if found[k] is .Some(tbl) {
+                note_names.push(full[k].clone())
+                note_locs.push(tbl.location.clone())
+                let (is_opt, idx) = cat_idx[k]
+                if is_opt {
+                    opt_out[idx] = .Some(tbl.clone())
+                } else {
+                    req_out[idx] = .Some(TableInfo { path: req[idx].clone(), table: tbl.clone(), origin: origin_for_path(req[idx], lake) })
+                }
+            }
+        }
+        if note_names.len() > 0 { lake.note_places(note_names, note_locs) }
+    }
+    if urls.len() > 0 {
+        let found: Vec<Option<tabular.Table>> = scan.open_tables_mixed(urls, url_opt, pool) catch { e => {
+            if lake.access.enabled && e is .Store { error: se } && missing_table(se) is .Some(place) {
+                for k in 0..urls.len() {
+                    if !url_opt[k] && !is_place(req[url_idx[k].1]) && urls[k] == place { fail .Catalog { error: .NoTable { name: req[url_idx[k].1].clone() } } }
+                }
+            }
+            fail .Scan { error: e.clone() }
+        } }
+        for k in 0..found.len() {
+            if found[k] is .Some(tbl) {
+                let (is_opt, idx) = url_idx[k]
+                if is_opt {
+                    let t: tabular.Table = tbl.clone()
+                    lake.hold(opt[idx], mut t)
+                    opt_out[idx] = .Some(move t)
+                } else {
+                    req_out[idx] = .Some(TableInfo { path: req[idx].clone(), table: tbl.clone(), origin: origin_for_path(req[idx], lake) })
+                }
+            }
+        }
+    }
+    let out_req: Vec<TableInfo> = []
+    for t in req_out { if t is .Some(x) { out_req.push(x.clone()) } }
+    (move out_req, move opt_out)
 }
 
 /// Opens the tables called `names`, side by side.
@@ -439,6 +666,8 @@ pub struct Prepared {
     priv join_meta: Option<Box<JoinMeta>> = .None,
     /// Whether `heavy-keys` is enabled for this prepared query (shown in `EXPLAIN`).
     priv heavy_keys_on: bool = true,
+    /// Materialized views resolved while preparing this query (shown in `EXPLAIN`).
+    priv matviews: Vec<MatViewChoice> = [],
 }
 
 /// Parses `text`, opens its tables in `lake`, and plans it.
@@ -484,7 +713,7 @@ priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: La
 priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool, limits: Limits, resolve: bool) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     check_stopped(pool)?
     let names: Names = names_in(q)
-    let tables: Vec<TableInfo> = open_noted(names, text, known, mut lake, pool, limits)?
+    let (tables, matviews) = open_noted_with_choices(names, text, known, mut lake, pool, limits)?
     let binding: u64 = pool.trace.begin("bind")
     defer pool.trace.end(binding)
     let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, text, known, mut lake, pool, opt)?
@@ -499,8 +728,7 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     let s: Statement = bind_with_tables(q, mut tables, known, pivots, now, luck, clocks, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(text, e) }
     let drew: bool = s.sown || s.luck != luck
     if lake.recalls { lake.recall_query(names, text, known, tables, drew) }
-    let views_timed: bool = tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).timed })
-    let volatile: bool = names.timed || views_timed || drew || lake.numbers.len() > 0 || names.pivots.len() > 0 || lake.pl_vars.len() > 0 || lake.pl_params.len() > 0 || regclasses is .Some(_)
+    let volatile: bool = volatility_reason(names, tables, s, drew, lake, regclasses, false, false) is .Some(_)
     let cacheable: Vec<bool> = if volatile { [] } else { [is_cacheable_table(t, lake) for t in tables] }
     let join_meta: Option<Box<JoinMeta>> = if !volatile && cacheable.any(|b: bool| -> bool { b }) {
         .Some(Box.new(JoinMeta {
@@ -514,7 +742,7 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     check_stopped(pool)?
     let better: u64 = pool.trace.begin("optimize")
     defer pool.trace.end(better)
-    let p = Prepared { statement: optimize(s, opt), tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys) }
+    let p = Prepared { statement: optimize(s, opt), tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys), matviews: move matviews }
     pool.trace.end(better)
     check_stopped(pool)?
     if resolve { lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) } }
@@ -524,6 +752,13 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
 /// The statement as text, a line for each operator.
 pub fn Prepared.explain(p: Prepared) -> str {
     let out: Vec<str> = []
+    for mv in p.matviews {
+        if mv.used_storage {
+            out.push(if mv.reason.len() > 0 { "${mv.name}: storage table, ${mv.reason}" } else { "${mv.name}: storage table" })
+        } else {
+            out.push("${mv.name}: query, ${mv.reason}")
+        }
+    }
     let s: view Statement = p.statement
     let (vis_shared, vis_params) = visible_outside_secure(s.plan, s.shared, s.params)
     for i in 0..s.params.len() {
