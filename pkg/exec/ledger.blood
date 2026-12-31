@@ -33,6 +33,10 @@ pub struct Page {
 pub struct Ledger {
     /// Whether the program's groups can go there at all.
     priv able: bool,
+    /// Whether the shared-page ledger is eligible (requires > 1 worker).
+    priv shared_able: bool,
+    /// Whether per-worker direct byte-array counting is eligible (works with 1 worker too).
+    priv direct_able: bool,
     priv pages: Vec<std.sync.Mutex<Page>>,
     /// Where the first page starts, how many there are, how many keys each has, as a power of two, and which states count their values
     /// apart from rows, a bit each. The worker that finds it worthwhile first sets them before `open`.
@@ -41,6 +45,9 @@ pub struct Ledger {
     priv shift: std.sync.Atomic<u64>,
     priv counted: std.sync.Atomic<u64>,
     priv open: std.sync.Atomic<bool>,
+    /// Set before `open` when the ledger opened in per-worker direct-count mode, with `direct_len = many << shift`.
+    priv direct: std.sync.Atomic<bool>,
+    priv direct_len: std.sync.Atomic<u64>,
     priv opened: std.sync.Mutex<bool>,
     priv turns: std.sync.Atomic<u64>,
     /// No sum is farther from 0 than this.
@@ -56,12 +63,16 @@ priv fn Prog.adds_in_place(p: Prog) -> bool {
 
 /// The ledger of program `b`, which is of no use if it is not the `only` one that adds to its result.
 pub fn Ledger.new(cx: Context, b: u64, only: bool) -> Ledger {
-    let able: bool = cx.workers > 1 && only && cx.progs[b].adds_in_place()
+    let shared_able: bool = cx.workers > 1 && only && cx.progs[b].adds_in_place()
+    let direct_able: bool = only && cx.progs[b].counts_in_place()
+    let able: bool = shared_able || direct_able
     let pages: Vec<std.sync.Mutex<Page>> = Vec.new_linear<std.sync.Mutex<Page>>()
     if able { for _ in 0..LEDGER_PAGES { pages.push_linear(std.sync.Mutex.new<Page>(Page { all: [], log: [] })) } }
     Ledger {
-        able: able, pages: move pages, lo: std.sync.Atomic.new(0i64), many: std.sync.Atomic.new(0u64), shift: std.sync.Atomic.new(0u64), counted: std.sync.Atomic.new(0u64),
-        open: std.sync.Atomic.new(false), opened: std.sync.Mutex.new<bool>(false), turns: std.sync.Atomic.new(0u64), bound: std.sync.Atomic.new(0u64),
+        able: able, shared_able: shared_able, direct_able: direct_able, pages: move pages,
+        lo: std.sync.Atomic.new(0i64), many: std.sync.Atomic.new(0u64), shift: std.sync.Atomic.new(0u64), counted: std.sync.Atomic.new(0u64),
+        open: std.sync.Atomic.new(false), direct: std.sync.Atomic.new(false), direct_len: std.sync.Atomic.new(0u64),
+        opened: std.sync.Mutex.new<bool>(false), turns: std.sync.Atomic.new(0u64), bound: std.sync.Atomic.new(0u64),
     }
 }
 
@@ -97,10 +108,12 @@ priv fn Part.counted(x: Part) -> u64 {
     out
 }
 
-/// Adds what the worker set aside to the ledger, once that takes less memory.
+/// Adds what the worker set aside to the ledger, once that takes less memory, or opens/attaches direct byte-array counting.
 pub fn Worker.hand_in_groups(mut w: Worker, cx: Context, l: Ledger) {
-    if !l.able || w.parts.len() <= w.kept_parts || w.error is .Some(_) { return }
-    if !is_set(l.open) && !w.open_ledger(cx, l) {
+    if !l.able || w.error is .Some(_) { return }
+    if l.direct_able && !w.direct.active && !w.direct.refused { let _ = w.try_direct_counts(cx, l) }
+    if w.parts.len() <= w.kept_parts { return }
+    if !is_set(l.open) && (!l.shared_able || !w.open_ledger(cx, l)) {
         w.kept_parts = w.parts.len()
         return
     }
@@ -174,10 +187,11 @@ priv fn Worker.open_ledger(mut w: Worker, cx: Context, l: Ledger) -> bool {
 /// Whether the groups of `x` can be added. The merge adds up what is refused, such as sums that may need two words.
 priv fn Ledger.takes(l: Ledger, p: Prog, x: Part) -> bool {
     let counted: u64 = l.counted.load(.Relaxed)
-    if x.counted() & (counted ^ std.u64.MAX) != 0 || p.counts && x.rows.len() < x.n { return false }
+    let rlen: u64 = if x.narrow_rows is .Some(nr) { nr.n } else { x.rows.len() }
+    if x.counted() & (counted ^ std.u64.MAX) != 0 || p.counts && rlen < x.n { return false }
     // Without the rows, a state that doesn't count its values can't say how many there are.
     if !p.counts && x.counted() != counted { return false }
-    if x.states.any(|s: State| -> bool { s.wide || s.over || s.spec.kind != .Count && s.a.len() < x.n || s.counted && s.count.len() < x.n }) { return false }
+    if x.states.any(|s: State| -> bool { s.wide || s.over || s.spec.kind != .Count && s.a_len() < x.n || s.counted && s.count_len() < x.n }) { return false }
     let more: u64 = 0
     for s in x.states { if s.spec.kind == .SumInt { more = std.num.max(more, s.bound) } }
     more == 0 || std.u64.saturating_add(l.bound.fetch_add(more, .Relaxed), more) <= MAX_BOUND
@@ -300,6 +314,7 @@ priv fn Page.part_from(c: Page, p: Prog, words: Vec<(u64, Adding)>, first: i64, 
 /// Once all rows are read: adds what the workers still have if the ledger is in use, and gives its groups to them.
 pub fn Ledger.settle(l: Ledger, mut cx: Context, b: u64, mut ws: Vec<Worker>) needs { std.tasks.Tasks } {
     if !l.able || !is_set(l.open) || ws.len() == 0 { return }
+    if is_set(l.direct) { return l.settle_direct(mut cx, b, mut ws) }
     let from: u64 = if cx.measure { std.perf.now_ns() } else { 0 }
     let c: view Context = cx
     std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_k: u64, mut some: [Worker]| {

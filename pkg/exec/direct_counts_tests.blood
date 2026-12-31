@@ -1,0 +1,259 @@
+/// Unit tests for per-worker direct byte-array counting: wraps at 256, mid-scan switches, nulls,
+/// out-of-range keys, type ends, spilling flush, and single/multi-worker parallel merge.
+namespace exec
+
+priv fn direct_count_prog(with_val_count: bool) -> Prog {
+    let p: Prog = Prog.empty()
+    p.sink = .Group
+    p.meta = [Meta { typ: .Int, names: .None }, Meta { typ: .Int, names: .None }]
+    p.outs = [0u32]
+    p.keys = [.Key(0)]
+    p.out_ids = [1u64]
+    p.counts = true
+    p.tallies = true
+    if with_val_count {
+        p.states = [StateSpec { kind: .Count, arg: 1u32, distinct: false, names: .None }]
+        p.aggs = [AggOut { id: 2u64, kind: .Count, state: .Some(0u64), arg: .Int, keep: .None }]
+        p.out_ids.push(2u64)
+    } else {
+        p.aggs = [AggOut { id: 2u64, kind: .Count, state: .None, arg: .Int, keep: .None }]
+        p.out_ids.push(2u64)
+    }
+    p
+}
+
+priv fn open_direct_ledger(cx: Context, lo: i64, many: u64, shift: u64, counted: u64) -> Ledger {
+    let l: Ledger = Ledger.new(cx, 0, true)
+    assert l.direct_able
+    l.lo.store(lo, .Relaxed)
+    l.many.store(many, .Relaxed)
+    l.shift.store(shift, .Relaxed)
+    l.counted.store(counted, .Relaxed)
+    l.direct_len.store(many << shift, .Relaxed)
+    l.direct.store(true, .Release)
+    l.open.store(true, .Release)
+    l
+}
+
+priv fn set_reg_vals(mut r: Reg, vals: [i64], nulls: [bool] = []) {
+    r.reset()
+    let n: u64 = vals.len()
+    for i in 0..n { r.vals[i] = vals[i] }
+    if nulls.len() == n {
+        let any: bool = false
+        for i in 0..n {
+            if nulls[i] {
+                if !any {
+                    r.nulls = true
+                    for w in 0..(n + 63) / 64 { r.valid[w] = std.u64.MAX }
+                    any = true
+                }
+                r.valid[i >> 6] &= (1u64 << (i & 63)) ^ std.u64.MAX
+            }
+        }
+    }
+}
+
+priv fn gather_counts(ws: Vec<Worker>) -> std.Map<i64, (i64, i64)> {
+    let out: std.Map<i64, (i64, i64)> = std.Map.new<i64, (i64, i64)>()
+    for w in ws {
+        for x in w.parts {
+            for e in 0..x.n {
+                if x.marks.len() > 0 && x.marks[e] != 0 { continue }
+                let k: i64 = x.keys[0][e]
+                let r: i64 = if x.rows.len() > 0 { x.rows[e] } else { 1 }
+                let v: i64 = if x.states.len() > 0 && x.states[0].counted { x.states[0].count[e] } else { r }
+                if (try out.get(k)) is .Ok((pr, pv)) {
+                    let _ = out.insert(k, (pr + r, pv + v))
+                } else {
+                    let _ = out.insert(k, (r, v))
+                }
+            }
+        }
+    }
+    out
+}
+
+test "direct counts wrap accurately at 256, 512 and higher counts" {
+    provide { std.tasks.PoolTasks } {
+        let cx: Context = Context.new(2)
+        cx.progs = [direct_count_prog(false)]
+        let l: Ledger = open_direct_ledger(cx, 100, 4, 4, 0)
+        let w0: Worker = Worker.new(cx, 0)
+        let w1: Worker = Worker.new(cx, 0)
+        assert w0.try_direct_counts(cx, l)
+        assert w1.try_direct_counts(cx, l)
+        let p: Prog = cx.progs[0].clone()
+        let by: Vec<u32> = [0u32]
+        // Key 100: 255 on w0 + 1 on w1 = 256 (cross-worker wrap without single-worker byte wrap).
+        // Key 101: 256 on w0 = 256 (exact byte wrap to 0 on w0!).
+        // Key 102: 512 on w0 + 256 on w1 = 768 (multiple wraps, both bytes end at 0!).
+        // Key 103: 1000 on w0 + 300 on w1 = 1300.
+        let b0: Vec<i64> = []
+        for _ in 0..255u64 { b0.push(100) }
+        for _ in 0..256u64 { b0.push(101) }
+        for _ in 0..512u64 { b0.push(102) }
+        for _ in 0..1000u64 { b0.push(103) }
+        set_reg_vals(mut w0.regs[0], b0)
+        assert w0.feed_direct(cx, p, by, b0.len(), .None) == .Some(0)
+
+        let b1: Vec<i64> = [100]
+        for _ in 0..256u64 { b1.push(102) }
+        for _ in 0..300u64 { b1.push(103) }
+        set_reg_vals(mut w1.regs[0], b1)
+        assert w1.feed_direct(cx, p, by, b1.len(), .None) == .Some(0)
+
+        let ws: Vec<Worker> = [move w0, move w1]
+        l.settle(mut cx, 0, mut ws)
+        Ledger.close(move l)
+        let got: std.Map<i64, (i64, i64)> = gather_counts(ws)
+        assert got.get(100)? == (256, 256)
+        assert got.get(101)? == (256, 256)
+        assert got.get(102)? == (768, 768)
+        assert got.get(103)? == (1300, 1300)
+        assert got.len() == 4
+    }
+}
+
+test "direct counts mid-scan switch preserves pre-switch groups, nulls, out-of-range keys and nullable count values" {
+    provide { std.tasks.PoolTasks } {
+        let cx: Context = Context.new(2)
+        cx.progs = [direct_count_prog(true)]
+        let p: Prog = cx.progs[0].clone()
+        let l: Ledger = Ledger.new(cx, 0, true)
+        let by: Vec<u32> = [0u32]
+        let w0: Worker = Worker.new(cx, 0)
+        let w1: Worker = Worker.new(cx, 0)
+
+        // Pre-switch on w0: keys 10 (2 rows), 11 (1 row), and out-of-range 999 (1 row), all non-null arg.
+        let pre_k: Vec<i64> = [10, 10, 11, 999]
+        let pre_v: Vec<i64> = [1, 2, 3, 4]
+        set_reg_vals(mut w0.regs[0], pre_k)
+        set_reg_vals(mut w0.regs[1], pre_v)
+        let _ = w0.groups.assign(w0.regs, by, pre_k.len(), mut w0.gid)
+        grow_with(mut w0.rows, w0.groups.n, 0)
+        count_rows(w0.gid, pre_k.len(), w0.groups.n, mut w0.rows.slice_mut(0, w0.groups.n))
+
+        // Open direct ledger over [8, 8 + 64) mid-scan and switch both workers.
+        l.lo.store(8, .Relaxed)
+        l.many.store(4, .Relaxed)
+        l.shift.store(4, .Relaxed)
+        l.counted.store(0, .Relaxed)
+        l.direct_len.store(64, .Relaxed)
+        l.direct.store(true, .Release)
+        l.open.store(true, .Release)
+        w0.hand_in_groups(cx, l)
+        w1.hand_in_groups(cx, l)
+        assert w0.direct.active && w1.direct.active
+        assert !w0.direct.has_val[0] && !w1.direct.has_val[0]
+
+        // Post-switch batch 1 on w0: non-null arg, mixes in-range (10), out-of-range (-5, 999), and NULL key.
+        let k1: Vec<i64> = [10, -5, 0, 999, 10]
+        let kn1: Vec<bool> = [false, false, true, false, false]
+        let v1: Vec<i64> = [1, 1, 1, 1, 1]
+        set_reg_vals(mut w0.regs[0], k1, kn1)
+        set_reg_vals(mut w0.regs[1], v1)
+        let rest: Option<u64> = w0.feed_direct(cx, p, by, k1.len(), .None)
+        assert rest == .Some(3)
+        // Remaining 3 rows (-5, NULL, 999) go through Groups.assign as Worker.take does.
+        let _ = w0.groups.assign(w0.regs, by, 3, mut w0.gid)
+        grow_with(mut w0.rows, w0.groups.n, 0)
+        count_rows(w0.gid, 3, w0.groups.n, mut w0.rows.slice_mut(0, w0.groups.n))
+
+        // Post-switch batch 2 on w0: NULLs appear in count(x) argument for the first time -> lazy split!
+        // Key 12 gets 256 rows all with NULL x (must still be emitted with rows=256, count(x)=0!).
+        // Key 10 gets 1 row with NULL x and 1 row with non-null x.
+        let k2: Vec<i64> = [10, 10]
+        let v2: Vec<i64> = [0, 7]
+        let vn2: Vec<bool> = [true, false]
+        for _ in 0..256u64 {
+            k2.push(12)
+            v2.push(0)
+            vn2.push(true)
+        }
+        set_reg_vals(mut w0.regs[0], k2)
+        set_reg_vals(mut w0.regs[1], v2, vn2)
+        assert w0.feed_direct(cx, p, by, k2.len(), .None) == .Some(0)
+        assert w0.direct.has_val[0]
+
+        // Worker 1 never sees a NULL in x (`has_val[0]` remains false), adds 3 rows to key 10 and 2 to key 11.
+        let k3: Vec<i64> = [10, 10, 10, 11, 11]
+        let v3: Vec<i64> = [1, 1, 1, 1, 1]
+        set_reg_vals(mut w1.regs[0], k3)
+        set_reg_vals(mut w1.regs[1], v3)
+        assert w1.feed_direct(cx, p, by, k3.len(), .None) == .Some(0)
+        assert !w1.direct.has_val[0]
+
+        let ws: Vec<Worker> = [move w0, move w1]
+        l.settle(mut cx, 0, mut ws)
+        Ledger.close(move l)
+        let got: std.Map<i64, (i64, i64)> = gather_counts(ws)
+        // Key 10: pre(2,2) + b1(2,2) + b2(2,1) + w1(3,3) = (9, 8)
+        assert got.get(10)? == (9, 8)
+        // Key 11: pre(1,1) + w1(2,2) = (3, 3)
+        assert got.get(11)? == (3, 3)
+        // Key 12: 256 rows all with NULL x -> emitted with rows=256, val_count=0!
+        assert got.get(12)? == (256, 0)
+        // Out-of-range keys preserved in w0.parts: -5 -> 1, 999 -> pre(1) + b1(1) = 2
+        assert got.get(-5)? == (1, 1)
+        assert got.get(999)? == (2, 2)
+        // NULL key preserved in w0.parts (1 row)
+        let null_rows: i64 = 0
+        for w in ws {
+            for x in w.parts {
+                for e in 0..x.n { if x.marks.len() > 0 && x.marks[e] != 0 { null_rows += x.rows[e] } }
+            }
+        }
+        assert null_rows == 1
+    }
+}
+
+test "direct counts handle i64 ends, single-worker settle, and flush_direct" {
+    provide { std.tasks.PoolTasks } {
+        let cx: Context = Context.new(1)
+        cx.progs = [direct_count_prog(true)]
+        let p: Prog = cx.progs[0].clone()
+        let by: Vec<u32> = [0u32]
+
+        // Single-worker settle at i64.MAX end (lo = i64.MAX - 63, len = 64 -> covers [i64.MAX - 63 ..= i64.MAX]).
+        let l: Ledger = open_direct_ledger(cx, std.i64.MAX - 63, 4, 4, 0)
+        let w: Worker = Worker.new(cx, 0)
+        assert w.try_direct_counts(cx, l)
+        let ks: Vec<i64> = [std.i64.MAX, std.i64.MAX, std.i64.MAX - 63, std.i64.MIN]
+        let vs: Vec<i64> = [1, 1, 1, 1]
+        set_reg_vals(mut w.regs[0], ks)
+        set_reg_vals(mut w.regs[1], vs)
+        assert w.feed_direct(cx, p, by, ks.len(), .None) == .Some(1)
+        let _ = w.groups.assign(w.regs, by, 1, mut w.gid)
+        grow_with(mut w.rows, w.groups.n, 0)
+        count_rows(w.gid, 1, w.groups.n, mut w.rows.slice_mut(0, w.groups.n))
+        let ws: Vec<Worker> = [move w]
+        l.settle(mut cx, 0, mut ws)
+        Ledger.close(move l)
+        let got: std.Map<i64, (i64, i64)> = gather_counts(ws)
+        assert got.get(std.i64.MAX)? == (2, 2)
+        assert got.get(std.i64.MAX - 63)? == (1, 1)
+        assert got.get(std.i64.MIN)? == (1, 1)
+
+        // flush_direct at i64.MIN end with wrap at 256 and NULLs.
+        let l2: Ledger = open_direct_ledger(cx, std.i64.MIN, 4, 4, 0)
+        let w2: Worker = Worker.new(cx, 0)
+        assert w2.try_direct_counts(cx, l2)
+        let ks2: Vec<i64> = []
+        let vs2: Vec<i64> = []
+        let vn2: Vec<bool> = []
+        for i in 0..256u64 {
+            ks2.push(std.i64.MIN)
+            vs2.push(1)
+            vn2.push(i % 2 == 0)
+        }
+        set_reg_vals(mut w2.regs[0], ks2)
+        set_reg_vals(mut w2.regs[1], vs2, vn2)
+        assert w2.feed_direct(cx, p, by, ks2.len(), .None) == .Some(0)
+        w2.flush_direct(p)
+        assert !w2.direct.active && w2.direct.refused
+        Ledger.close(move l2)
+        let got2: std.Map<i64, (i64, i64)> = gather_counts([move w2])
+        assert got2.get(std.i64.MIN)? == (256, 128)
+    }
+}

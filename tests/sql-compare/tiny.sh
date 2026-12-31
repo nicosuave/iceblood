@@ -32,6 +32,7 @@ sed -i 's/^\(priv const RANKED: u64 = \).*/\164/; s/^\(priv const FEW_CODED: u64
 sed -i 's/^\(priv const SHARED_KEY: u64 = \).*/\1300/' pkg/exec/ordered_builds.blood
 sed -i 's/^\(priv const CLUSTER_ROWS: u64 = \).*/\164/; s/^\(priv const CLUSTER_FROM: u64 = \).*/\1128/' pkg/exec/cluster.blood
 sed -i 's/^\(priv const LEAST_PAGE: u64 = \).*/\14/; s/^\(priv const LEDGER_PAGES: u64 = \).*/\164/' pkg/exec/ledger.blood
+sed -i 's/^\(priv const DIRECT_PROBE: u64 = \).*/\164/; s/^\(priv const DIRECT_MIN_RANGE: u64 = \).*/\116/; s/^\(priv const DIRECT_MIN_ROWS: u64 = \).*/\164/; s/^\(priv const DIRECT_DENSITY_DEN: u64 = \).*/\164/; s/^\(priv const DIRECT_ROWS_NUM: u64 = \).*/\1100/; s/^\(priv const DIRECT_MISS_CHECK: u64 = \).*/\1128/' pkg/exec/direct_counts.blood
 sed -i 's/^\(priv const LEAST_PART: u64 = \).*/\164/; s/^\(priv const REST_GROUPS: u64 = \).*/\1128/; s/^\(priv const MOST_WAITING: u64 = \).*/\12/' pkg/exec/complete.blood
 sed -i 's/^\(priv const SEEN: u64 = \).*/\164/; s/^\(priv const SEEN_SHIFT: u64 = \).*/\158/; s/^\(priv const SEEN_TRIED: u64 = \).*/\164/; s/^\(priv const SEEN_PAUSE: u64 = \).*/\12/; s/^\(priv const SEEN_KEPT: i64 = \).*/\13000/' pkg/exec/seen.blood
 sed -i 's/^\(priv const SAMPLED_DICT: u64 = \).*/\164/; s/^\(priv const ENOUGH: u64 = \).*/\14/' pkg/parquet/new_texts.blood
