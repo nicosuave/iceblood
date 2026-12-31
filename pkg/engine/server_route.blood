@@ -2,11 +2,39 @@
 /// with AST-driven token-level SQL rewriting and reverse error-position mapping.
 namespace engine
 
-/// Whether a statement runs locally or is passed through as SQL text to one attached iceblood server.
+/// Whether a statement runs locally, goes whole to one attached iceblood server, or runs its source
+/// locally and uploads rows to one attached iceblood server.
 @derive(Eq, Show)
 pub enum Route {
     Local
     Remote { server: ServerRef, sql: str, writes: bool }
+    Upload { server: ServerRef, sql: str }
+}
+
+/// Placeholder upload name emitted by `Lake.route` and `EXPLAIN` before a per-statement random name is generated.
+priv const UPLOAD_PLACEHOLDER: str = "upload"
+
+@derive(Copy, Eq, Show)
+priv enum UploadKind {
+    Insert
+    CreateTable
+    Merge
+    CopyFrom
+}
+
+/// Detailed metadata for a `Route.Upload` plan.
+priv struct UploadPlan {
+    priv kind: UploadKind,
+    priv target: Vec<str>,
+    priv columns: Vec<str> = [],
+    priv by_name: bool = false,
+    priv reads_same_server: bool = false,
+    priv needs_target_schema: bool = false,
+    priv sent_has_params: bool = false,
+    priv has_returning: bool = false,
+    priv upload_alias: str = "",
+    priv copy_prefix: str = "",
+    priv replace_edit_idx: Option<u64> = .None,
 }
 
 /// One byte-range replacement in the original SQL text.
@@ -26,6 +54,7 @@ priv struct RoutePlan {
     priv write_tables: Vec<Vec<str>> = [],
     priv write_schemas: Vec<Vec<str>> = [],
     priv touches_server: bool = false,
+    priv upload: Option<UploadPlan> = .None,
 }
 
 /// All table paths referenced by `plan` (write targets first, then reads), deduplicated.
@@ -135,6 +164,7 @@ priv struct RouteScan {
     priv cte_names: Vec<str> = [],
     priv alias_names: Vec<str> = [],
     priv star_tables: Vec<str> = [],
+    priv has_params: bool = false,
     priv stay_local_always: bool = false,
     priv local_unless_whole: bool = false,
 }
@@ -186,12 +216,21 @@ priv fn route_statement(l: Lake, stmt: sql.Statement, text: str, whole: bool) ->
 
     let touches_server: bool = write_servers.len() > 0 || read_servers.len() > 0
 
-    // Writes to a server while reading/writing elsewhere (or with local files/URLs) are unsupported.
+    // Writes to a server while reading/writing elsewhere (or with local files/URLs) either route through Upload or fail.
     if write_servers.len() > 0 {
         let wk: u64 = write_servers[0]
-        let multi_server: bool = write_servers.len() > 1 || read_servers.any(|k: u64| -> bool { k != wk })
-        if multi_server || has_other_table || sc.has_local_dep || sc.has_write_dep {
+        let multi_write: bool = write_servers.len() > 1 || has_other_write || sc.has_write_dep
+        if multi_write {
             fail .Unsupported { what: "writing to attached server ${l.mounts[wk].name} while reading or writing outside it" }
+        }
+        let reads_outside: bool = read_servers.any(|k: u64| -> bool { k != wk }) || has_other_table
+        if reads_outside || sc.has_local_dep {
+            let reason: str = if reads_outside {
+                "writing to attached server ${l.mounts[wk].name} while reading or writing outside it"
+            } else {
+                "writing to attached server ${l.mounts[wk].name} with local session state or files"
+            }
+            return route_upload(l, stmt, text, whole, wk, sc, reason)?
         }
     }
 
@@ -210,19 +249,19 @@ priv fn route_statement(l: Lake, stmt: sql.Statement, text: str, whole: bool) ->
         return RoutePlan { route: .Local, read_tables: move sc.read_tables, write_tables: move sc.write_tables, write_schemas: move sc.write_schemas, touches_server: touches_server }
     }
 
-    // In `whole: false`, local session dependencies keep reads local and forbid writes.
+    // In `whole: false`, local session dependencies keep reads local and route eligible writes through Upload.
     if !whole && sc.has_local_dep {
         if sc.writes {
-            fail .Unsupported { what: "writing to attached server ${l.mounts[k].name} with local session state or files" }
+            return route_upload(l, stmt, text, whole, k, sc, "writing to attached server ${l.mounts[k].name} with local session state or files")?
         }
         return RoutePlan { route: .Local, read_tables: move sc.read_tables, write_tables: move sc.write_tables, write_schemas: move sc.write_schemas, touches_server: touches_server }
     }
 
-    // Non-default result-changing session settings in `whole: false`: read -> `.Local`, write -> error.
+    // Non-default result-changing session settings in `whole: false`: read -> `.Local`, eligible write -> Upload, else error.
     if !whole {
         if non_default_setting(l.kept) is .Some(setting) {
             if sc.writes {
-                fail .Unsupported { what: "writing to attached server ${l.mounts[k].name} while $setting is set to a non-default value" }
+                return route_upload(l, stmt, text, whole, k, sc, "writing to attached server ${l.mounts[k].name} while $setting is set to a non-default value")?
             }
             return RoutePlan { route: .Local, read_tables: move sc.read_tables, write_tables: move sc.write_tables, write_schemas: move sc.write_schemas, touches_server: touches_server }
         }
@@ -734,7 +773,8 @@ priv fn scan_expr(e: sql.Expr, known: Vec<str>, l: Lake, whole: bool, mut sc: Ro
             for (x, _) in swap { scan_expr(x, known, l, whole, mut sc) }
         }
         .Columns { which, .. } => scan_expr(which, known, l, whole, mut sc),
-        .Number { .. } | .Text { .. } | .Bool(_) | .Null | .Parameter { .. } => {}
+        .Number { .. } | .Text { .. } | .Bool(_) | .Null => {}
+        .Parameter { .. } => { sc.has_params = true }
         .Interval { amount: x, .. } | .Not(x) | .Negate(x) | .IsNull { arg: x, .. } => scan_expr(x, known, l, whole, mut sc),
         .Cast { arg, to } => {
             if !whole { check_type_dep(to, l, mut sc) }
@@ -935,6 +975,13 @@ priv fn longest_table_prefix(path: Vec<str>, prefixed_tables: Vec<Vec<str>>, str
     best
 }
 
+priv fn in_ranges(at: u64, ranges: [(u64, u64)]) -> bool {
+    for (from, to) in ranges {
+        if at >= from && at < to { return true }
+    }
+    false
+}
+
 priv fn build_edits(
     text: str,
     server_name: str,
@@ -943,6 +990,7 @@ priv fn build_edits(
     prefixed_tables: Vec<Vec<str>>,
     prefixed_schemas: Vec<Vec<str>>,
     sc: RouteScan,
+    skip_ranges: Vec<(u64, u64)> = [],
 ) -> Vec<TextEdit> fails { Error } {
     let all_spans: Vec<sql.Span> = sql.spans(text)
     let toks: Vec<sql.Span> = [s for s in all_spans if s.kind != .Comment]
@@ -951,6 +999,7 @@ priv fn build_edits(
 
     // 1. Rewrite `prod.` on table references whose exact byte offsets come from the AST (`TableRef.Table` / `TableRef.Past`).
     for (path, at) in sc.table_ats {
+        if in_ranges(at, skip_ranges) { continue }
         if path.len() < 2 || !std.text.eq_ignore_ascii_case(path[0], server_name) { continue }
         let .Some(i) = tok_index_at(toks, at) else { continue }
         if i + 2 >= toks.len() || !is_single_dot(text, toks, i + 1) { continue }
@@ -961,6 +1010,7 @@ priv fn build_edits(
 
     // 2. Rewrite `prod.` on catalog-qualified column references whose exact byte offsets come from the AST (`Expr.Column`).
     for (path, at) in sc.col_ats {
+        if in_ranges(at, skip_ranges) { continue }
         if path.len() < 2 || !std.text.eq_ignore_ascii_case(path[0], server_name) { continue }
         let .Some(tp) = longest_table_prefix(path, prefixed_tables, true) else { continue }
         let .Some(i) = tok_index_at(toks, at) else { continue }
@@ -974,6 +1024,7 @@ priv fn build_edits(
     if sc.star_tables.len() > 0 && prefixed_tables.len() > 0 {
         let i: u64 = 0
         while i < toks.len() {
+            if in_ranges(toks[i].from, skip_ranges) { i += 1; continue }
             if sql.span_name(text, toks[i]) is .Some(w) && std.text.eq_ignore_ascii_case(w, server_name) && i + 2 < toks.len() && is_single_dot(text, toks, i + 1) {
                 let (chain, ends_star, end_i) = read_dotted_chain(text, toks, i)
                 if ends_star && longest_table_prefix(chain, prefixed_tables, false) is .Some(tp) {
@@ -995,7 +1046,7 @@ priv fn build_edits(
     let targets: Vec<Vec<str>> = []
     if prefixed_tables.len() > 0 || prefixed_schemas.len() > 0 || (cur_schema.len() > 0 && bare_write_names.len() > 0) {
         for j in find_target_name_positions(text, toks) {
-            if j >= toks.len() { continue }
+            if j >= toks.len() || in_ranges(toks[j].from, skip_ranges) { continue }
             if j > 0 && is_single_dot(text, toks, j - 1) { continue }
             let (chain, ends_star, _) = read_dotted_chain(text, toks, j)
             if ends_star || chain.len() == 0 { continue }
@@ -1058,6 +1109,12 @@ priv fn find_target_name_positions(text: str, toks: Vec<sql.Span>) -> Vec<u64> {
         let low: str = std.text.lower(w)
         let candidate: Option<u64> = match low {
             "into" => if i + 1 < toks.len() { .Some(i + 1) } else { .None },
+            "overwrite" => {
+                let j: u64 = i + 1
+                if j < toks.len() && sql.span_name(text, toks[j]) is .Some(w1) && (std.text.eq_ignore_ascii_case(w1, "into") || std.text.eq_ignore_ascii_case(w1, "table")) { j += 1 }
+                if j < toks.len() && sql.span_name(text, toks[j]) is .Some(w2) && std.text.eq_ignore_ascii_case(w2, "table") { j += 1 }
+                if j < toks.len() { .Some(j) } else { .None }
+            }
             "update" => {
                 // `UPDATE [OR ...] <table_name>` (skip `ON CONFLICT ... DO UPDATE SET`).
                 if i > 0 && sql.span_name(text, toks[i - 1]) is .Some(prev) && std.text.eq_ignore_ascii_case(prev, "do") {
@@ -1173,4 +1230,466 @@ priv fn map_server_position(orig: str, rewritten: str, edits: Vec<TextEdit>, lin
     }
     let orig_at: u64 = std.num.max(new_at.to_i64() - delta, 0).to_u64()
     sql.position(orig, orig_at)
+}
+
+
+// ---- Upload routing (Part F: local source -> server upload) ----
+
+priv fn upload_replacement_text(kind: UploadKind, upload_name: str, upload_alias: str) -> str {
+    let call: str = "iceblood_upload('$upload_name')"
+    if kind == .Merge { "$call AS ${format_ident(upload_alias)}" } else { "SELECT * FROM $call" }
+}
+
+/// Substitutes the actual per-statement upload name into `plan`, returning the final SQL text
+/// and the corresponding `TextEdit` list for reverse error-position mapping.
+priv fn apply_upload_sql(orig_text: str, plan: RoutePlan, upload_name: str) -> (str, Vec<TextEdit>) {
+    let .Some(up) = plan.upload else { return ("", []) }
+    if up.kind == .CopyFrom {
+        return ("${up.copy_prefix}SELECT * FROM iceblood_upload('$upload_name')", [])
+    }
+    let edits: Vec<TextEdit> = plan.edits.clone()
+    if up.replace_edit_idx is .Some(idx) && idx < edits.len() {
+        edits[idx].insert = upload_replacement_text(up.kind, upload_name, up.upload_alias)
+    }
+    (apply_edits(orig_text, edits), move edits)
+}
+
+priv fn has_default_in_values(q: sql.Query) -> bool { body_has_default(q.body) }
+
+priv fn body_has_default(b: sql.Body) -> bool {
+    match b {
+        .Values { rows } => {
+            for r in rows {
+                for e in r {
+                    if is_default(e) { return true }
+                }
+            }
+            false
+        }
+        .Nested { query } => has_default_in_values(query),
+        .Set { left, right, .. } => body_has_default(left) || body_has_default(right),
+        .Select { .. } => false,
+    }
+}
+
+priv fn query_needs_csv_schema(q: sql.Query) -> bool {
+    let .Select { select } = q.body else { return false }
+    if q.order.len() + select.filter.len() + select.group.len() + select.having.len() + select.qualify.len() + select.on.len() + select.sample.len() > 0 || select.distinct || select.from.len() != 1 {
+        return false
+    }
+    match select.from[0] {
+        .Table { path, columns, .. } => columns.len() == 0 && path.len() == 1 && is_csv_file(path[0]),
+        .Function { name, columns, .. } => columns.len() == 0 && (name is "read_csv" | "read_csv_auto" | "read_single_csv_file"),
+        _ => false,
+    }
+}
+
+priv fn last_token_end_in(toks: Vec<sql.Span>, from: u64, to: u64) -> u64 {
+    let end: u64 = to
+    for t in toks {
+        if t.from >= to { break }
+        if t.from >= from { end = t.to }
+    }
+    end
+}
+
+priv fn has_qmark_in_range(text: str, toks: Vec<sql.Span>, from: u64, to: u64) -> bool {
+    for t in toks {
+        if t.from >= to { break }
+        if t.from >= from && t.kind == .Symbol && t.to - t.from == 1 && text.byte(t.from) == '?' { return true }
+    }
+    false
+}
+
+priv fn rewrite_target_for_server(path: Vec<str>, server_name: str, default_schema: Vec<str>, cur_schema: Vec<str>) -> str {
+    let out: Vec<str> = []
+    if path.len() >= 2 && std.text.eq_ignore_ascii_case(path[0], server_name) {
+        if path.len() == 2 && default_schema.len() > 0 { out.append_cloned(default_schema) }
+        for i in 1..path.len() { out.push(path[i].clone()) }
+    } else if path.len() == 1 && cur_schema.len() > 0 {
+        out.append_cloned(cur_schema)
+        out.push(path[0].clone())
+    } else {
+        out.append_cloned(path)
+    }
+    std.text.join([format_ident(p) for p in out], ".")
+}
+
+/// Extracts `(upload_alias, src_table_path, explicit_alias, renamed_collision)` for a MERGE USING source.
+priv fn merge_source_info(src: sql.TableRef, target_visible: str) -> (str, Vec<str>, str, bool) {
+    let (explicit_alias, src_path): (str, Vec<str>) = match src {
+        .Table { path, alias, .. } | .Past { path, alias, .. } => (alias.clone(), path.clone()),
+        .Derived { alias, .. } | .Function { alias, .. } | .Pivot { alias, .. } | .Unpivot { alias, .. } | .Unnest { alias, .. } => (alias.clone(), []),
+        .Match { spec } => (spec.alias.clone(), []),
+        .Sampled { source, .. } => return merge_source_info(source, target_visible),
+        .Join { .. } => ("", []),
+    }
+    if explicit_alias.len() > 0 {
+        return (explicit_alias.clone(), move src_path, move explicit_alias, false)
+    }
+    if src_path.len() > 0 {
+        let base: str = src_path[src_path.len() - 1].clone()
+        if !std.text.eq_ignore_ascii_case(base, target_visible) {
+            return (move base, move src_path, "", false)
+        }
+        let fresh: str = if std.text.eq_ignore_ascii_case(target_visible, "u_src") { "u_src_1" } else { "u_src" }
+        return (move fresh, move src_path, "", true)
+    }
+    let fresh: str = if std.text.eq_ignore_ascii_case(target_visible, "u_src") { "u_src_1" } else { "u_src" }
+    (move fresh, [], "", false)
+}
+
+priv fn is_attached_other_catalog(l: Lake, wk: u64, name: str) -> bool {
+    let low: str = std.text.lower(name)
+    if low is "temp" | "pg_temp" | "system" | "information_schema" | "pg_catalog" | "memory" | "main" { return true }
+    for i in 0..l.mounts.len() {
+        if i != wk && std.text.eq_ignore_ascii_case(l.mounts[i].name, name) { return true }
+    }
+    for f in l.folders {
+        if std.text.eq_ignore_ascii_case(f.name, name) { return true }
+    }
+    false
+}
+
+/// Returns the ending byte offset of `segments` dotted identifier tokens starting at `toks[start_i]`.
+priv fn nth_dotted_token_end(text: str, toks: Vec<sql.Span>, start_i: u64, segments: u64) -> Option<u64> {
+    if segments == 0 || start_i >= toks.len() { return .None }
+    let j: u64 = start_i
+    let k: u64 = 1
+    while k < segments {
+        if j + 2 >= toks.len() || !is_single_dot(text, toks, j + 1) { return .None }
+        j += 2
+        k += 1
+    }
+    .Some(toks[j].to)
+}
+
+/// Validates that the sent-to-server portion (`ON CONFLICT`, `RETURNING`, `MERGE ON`/`WHEN`) has no
+/// local tables, CTEs, other servers, local functions/macros/variables/types.
+priv fn check_sent_scan(l: Lake, whole: bool, wk: u64, sname: str, clause: str, sent_sc: RouteScan, with_names: Vec<str>) fails { Error } {
+    if sent_sc.has_local_dep {
+        fail .Unsupported { what: "writing to attached server $sname with local session state, functions, or macros in $clause" }
+    }
+    for p in sent_sc.read_tables {
+        if p.len() == 1 && with_names.contains(std.text.lower(p[0])) {
+            fail .Unsupported { what: "writing to attached server $sname referencing CTE ${p[0]} in $clause" }
+        }
+        match classify_table(l, p, whole) {
+            .Server(rk) if rk == wk => {}
+            _ => fail .Unsupported { what: "writing to attached server $sname referencing ${std.text.join(p, ".")} in $clause" },
+        }
+    }
+}
+
+/// Scans whether `with` + `source` reads any table on attached server `wk`.
+priv fn source_reads_server(l: Lake, whole: bool, wk: u64, with: Vec<sql.Cte>, q: Option<sql.Query>, tbl: Option<sql.TableRef>) -> (bool, bool) {
+    let sc = RouteScan {}
+    let names: Vec<str> = []
+    for c in with {
+        let inner: Vec<str> = names.clone()
+        names.push(std.text.lower(c.name))
+        for cq in c.query { scan_query(cq, if c.recursive { names } else { inner }, l, whole, mut sc) }
+    }
+    if q is .Some(sq) { scan_query(sq, names, l, whole, mut sc) }
+    if tbl is .Some(st) { scan_table(st, names, l, whole, mut sc) }
+    let reads_same: bool = for p in sc.read_tables {
+        if classify_table(l, p, whole) == .Server(wk) { break true }
+    } else { false }
+    (reads_same, sc.has_params)
+}
+
+/// Attempts to route a single-server write that cannot go whole via `Route.Upload`, or fails with
+/// `.Unsupported` explaining why it is refused.
+priv fn route_upload(
+    l: Lake,
+    stmt: sql.Statement,
+    text: str,
+    whole: bool,
+    wk: u64,
+    full_sc: RouteScan,
+    fallback_reason: str,
+) -> RoutePlan fails { Error } {
+    let sname: str = l.mounts[wk].name.clone()
+    let .Some(sref) = mount_server_ref(l.mounts[wk]) else { fail .Unsupported { what: fallback_reason.clone() } }
+    if stmt is .Stepped { .. } {
+        fail .Unsupported { what: "writing to attached server $sname with a WITH statement that writes" }
+    }
+
+    let (with, returning, of, with_from, with_to): (Vec<sql.Cte>, Vec<sql.SelectItem>, sql.Statement, u64, u64) = match stmt {
+        .Change { with, returning, of, with_from, with_to } => (with.clone(), returning.clone(), of.clone(), with_from, with_to),
+        _ => ([], [], stmt.clone(), 0, 0),
+    }
+    let with_names: Vec<str> = [std.text.lower(c.name) for c in with]
+    let cur_schema: Vec<str> = if l.current_mount() == .Some(wk) { l.here() } else { [] }
+    let all_spans: Vec<sql.Span> = sql.spans(text)
+    let toks: Vec<sql.Span> = [s for s in all_spans if s.kind != .Comment]
+
+    match of {
+        .Insert { name, columns, by_name, query, alias, conflict, query_from, query_to, from_copy, .. } => {
+            if query.len() == 0 {
+                fail .Unsupported { what: fallback_reason.clone() }
+            }
+            if has_default_in_values(query[0]) {
+                fail .Unsupported { what: "DEFAULT inside VALUES when uploading to attached server $sname" }
+            }
+            if !whole && (conflict.len() > 0 || returning.len() > 0) {
+                if non_default_setting(l.kept) is .Some(setting) {
+                    fail .Unsupported { what: "writing to attached server $sname with ON CONFLICT or RETURNING while $setting is set to a non-default value" }
+                }
+            }
+
+            // Scan ONLY the sent portion (target, ON CONFLICT, RETURNING) without local CTEs in scope.
+            let sent_sc = RouteScan { writes: true }
+            push_unique_path(mut sent_sc.write_tables, name)
+            push_low(mut sent_sc.alias_names, alias)
+            for cf in conflict {
+                for e in cf.filter { scan_expr(e, [], l, whole, mut sent_sc) }
+                if cf.act is .Update { sets } {
+                    for a in sets {
+                        for e in a.value { scan_expr(e, [], l, whole, mut sent_sc) }
+                    }
+                }
+            }
+            for item in returning { scan_expr(item.expr, [], l, whole, mut sent_sc) }
+            check_sent_scan(l, whole, wk, sname, "ON CONFLICT or RETURNING", sent_sc, with_names)?
+
+            let (reads_same, source_has_params) = source_reads_server(l, whole, wk, with, .Some(query[0].clone()), .None)
+
+            if from_copy {
+                let rewritten_target: str = rewrite_target_for_server(name, sname, l.mounts[wk].space, cur_schema)
+                let col_part: str = if columns.len() > 0 { " (${std.text.join([format_ident(c) for c in columns], ", ")})" } else { "" }
+                let copy_prefix: str = "INSERT INTO $rewritten_target$col_part "
+                let display_sql: str = "${copy_prefix}SELECT * FROM iceblood_upload('$UPLOAD_PLACEHOLDER')"
+                return RoutePlan {
+                    route: .Upload { server: move sref, sql: move display_sql },
+                    server_idx: .Some(wk),
+                    edits: [],
+                    read_tables: full_sc.read_tables.clone(),
+                    write_tables: full_sc.write_tables.clone(),
+                    write_schemas: full_sc.write_schemas.clone(),
+                    touches_server: true,
+                    upload: .Some(UploadPlan {
+                        kind: .CopyFrom,
+                        target: name.clone(),
+                        columns: columns.clone(),
+                        by_name: false,
+                        reads_same_server: reads_same,
+                        needs_target_schema: true,
+                        sent_has_params: false,
+                        has_returning: false,
+                        copy_prefix: move copy_prefix,
+                    }),
+                }
+            }
+
+            if query_from >= query_to || query_to > text.len() {
+                fail .Unsupported { what: "uploading this INSERT form to attached server $sname" }
+            }
+            if sent_sc.has_params && source_has_params && has_qmark_in_range(text, toks, query_from, query_to) {
+                fail .Unsupported { what: "positional `?` parameters in both source and ON CONFLICT/RETURNING when uploading to attached server $sname" }
+            }
+
+            let prefixed_tables: Vec<Vec<str>> = collect_prefixed_paths(sent_sc.read_tables, sent_sc.write_tables, sname)
+            if has_name_conflict(sent_sc, sname, prefixed_tables, []) {
+                fail .Unsupported { what: "ambiguous reference to attached server name $sname in INSERT" }
+            }
+
+            let skip_ranges: Vec<(u64, u64)> = [(query_from, query_to)]
+            if with.len() > 0 && with_from < with_to && with_to <= text.len() { skip_ranges.push((with_from, with_to)) }
+            let edits: Vec<TextEdit> = build_edits(text, sname, l.mounts[wk].space, cur_schema, prefixed_tables, [], sent_sc, skip_ranges)?
+            if with.len() > 0 && with_from < with_to && with_to <= text.len() {
+                edits.push(TextEdit { from: with_from, to: with_to, insert: "" })
+            }
+            let rep_to: u64 = last_token_end_in(toks, query_from, query_to)
+            let rep_text: str = upload_replacement_text(.Insert, UPLOAD_PLACEHOLDER, "")
+            edits.push(TextEdit { from: query_from, to: rep_to, insert: move rep_text })
+            edits.sort_by { (a: TextEdit, b: TextEdit) -> Ordering => if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
+            let rep_idx: Option<u64> = for i in 0..edits.len() { if edits[i].from == query_from && edits[i].to == rep_to { break .Some(i) } } else { .None }
+            let display_sql: str = apply_edits(text, edits)
+
+            RoutePlan {
+                route: .Upload { server: move sref, sql: move display_sql },
+                server_idx: .Some(wk),
+                edits: move edits,
+                read_tables: full_sc.read_tables.clone(),
+                write_tables: full_sc.write_tables.clone(),
+                write_schemas: full_sc.write_schemas.clone(),
+                touches_server: true,
+                upload: .Some(UploadPlan {
+                    kind: .Insert,
+                    target: name.clone(),
+                    columns: columns.clone(),
+                    by_name: by_name,
+                    reads_same_server: reads_same,
+                    needs_target_schema: query_needs_csv_schema(query[0]),
+                    sent_has_params: sent_sc.has_params,
+                    has_returning: returning.len() > 0,
+                    replace_edit_idx: rep_idx,
+                }),
+            }
+        }
+        .CreateTable { make } if with.len() == 0 && returning.len() == 0 && !make.temp && make.query.len() == 1 => {
+            if make.query_from >= make.query_to || make.query_to > text.len() {
+                fail .Unsupported { what: "uploading this CREATE TABLE AS form to attached server $sname" }
+            }
+            let sent_sc = RouteScan { writes: true }
+            push_unique_path(mut sent_sc.write_tables, make.name)
+            let (reads_same, _) = source_reads_server(l, whole, wk, [], .Some(make.query[0].clone()), .None)
+            let prefixed_tables: Vec<Vec<str>> = collect_prefixed_paths([], sent_sc.write_tables, sname)
+            let edits: Vec<TextEdit> = build_edits(text, sname, l.mounts[wk].space, cur_schema, prefixed_tables, [], sent_sc, [(make.query_from, make.query_to)])?
+            let rep_to: u64 = last_token_end_in(toks, make.query_from, make.query_to)
+            let rep_text: str = upload_replacement_text(.CreateTable, UPLOAD_PLACEHOLDER, "")
+            edits.push(TextEdit { from: make.query_from, to: rep_to, insert: move rep_text })
+            edits.sort_by { (a: TextEdit, b: TextEdit) -> Ordering => if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
+            let rep_idx: Option<u64> = for i in 0..edits.len() { if edits[i].from == make.query_from && edits[i].to == rep_to { break .Some(i) } } else { .None }
+            let display_sql: str = apply_edits(text, edits)
+
+            RoutePlan {
+                route: .Upload { server: move sref, sql: move display_sql },
+                server_idx: .Some(wk),
+                edits: move edits,
+                read_tables: full_sc.read_tables.clone(),
+                write_tables: full_sc.write_tables.clone(),
+                write_schemas: full_sc.write_schemas.clone(),
+                touches_server: true,
+                upload: .Some(UploadPlan {
+                    kind: .CreateTable,
+                    target: make.name.clone(),
+                    reads_same_server: reads_same,
+                    needs_target_schema: false,
+                    sent_has_params: false,
+                    has_returning: false,
+                    replace_edit_idx: rep_idx,
+                }),
+            }
+        }
+        .Merge { merge } => {
+            if !whole {
+                if non_default_setting(l.kept) is .Some(setting) {
+                    fail .Unsupported { what: "writing to attached server $sname with MERGE while $setting is set to a non-default value" }
+                }
+            }
+            if merge.source_from >= merge.source_to || merge.source_to > text.len() {
+                fail .Unsupported { what: "uploading this MERGE form to attached server $sname" }
+            }
+            let target_visible: str = if merge.alias.len() > 0 { merge.alias.clone() } else if merge.name.len() > 0 { merge.name[merge.name.len() - 1].clone() } else { "" }
+            let (upload_alias, src_path, explicit_alias, renamed_collision) = merge_source_info(merge.source, target_visible)
+
+            // Scan ONLY the sent portion (target, ON, WHEN, RETURNING).
+            let sent_sc = RouteScan { writes: true }
+            push_unique_path(mut sent_sc.write_tables, merge.name)
+            push_low(mut sent_sc.alias_names, merge.alias)
+            for e in merge.on { scan_expr(e, [], l, whole, mut sent_sc) }
+            for w in merge.whens {
+                for e in w.also { scan_expr(e, [], l, whole, mut sent_sc) }
+                match w.act {
+                    .Update { sets, .. } => {
+                        for a in sets {
+                            for e in a.value { scan_expr(e, [], l, whole, mut sent_sc) }
+                        }
+                    }
+                    .Insert { values, .. } => {
+                        for a in values {
+                            for e in a.value { scan_expr(e, [], l, whole, mut sent_sc) }
+                        }
+                    }
+                    .Error { message } => { for e in message { scan_expr(e, [], l, whole, mut sent_sc) } }
+                    .Nothing | .Delete => {}
+                }
+            }
+            for item in returning { scan_expr(item.expr, [], l, whole, mut sent_sc) }
+            check_sent_scan(l, whole, wk, sname, "MERGE ON/WHEN or RETURNING", sent_sc, with_names)?
+
+            let (reads_same, source_has_params) = source_reads_server(l, whole, wk, with, .None, .Some(merge.source.clone()))
+            if sent_sc.has_params && source_has_params && has_qmark_in_range(text, toks, merge.source_from, merge.source_to) {
+                fail .Unsupported { what: "positional `?` parameters in both MERGE source and ON/WHEN/RETURNING when uploading to attached server $sname" }
+            }
+
+            // Rewrite or refuse qualified references to MERGE's source by more than its alias (`local.s.t.id`).
+            let src_ref_edits: Vec<TextEdit> = []
+            let prefixed_tables: Vec<Vec<str>> = collect_prefixed_paths(sent_sc.read_tables, sent_sc.write_tables, sname)
+            let filtered_col_ats: Vec<(Vec<str>, u64)> = []
+            for (path, at) in sent_sc.col_ats {
+                // Keep target/server-prefixed references (`prod.t.id`) for `build_edits`.
+                if longest_table_prefix(path, prefixed_tables, true) is .Some(_) {
+                    filtered_col_ats.push((path.clone(), at))
+                    continue
+                }
+                let handled: bool = false
+                if src_path.len() >= 2 && path.len() > src_path.len() && path_starts_with_ci(path, src_path) {
+                    if explicit_alias.len() > 0 {
+                        fail .Unsupported { what: "qualified reference ${std.text.join(path, ".")} to aliased MERGE source when uploading to attached server $sname" }
+                    }
+                    let .Some(ti) = tok_index_at(toks, at) else {
+                        fail .Unsupported { what: "qualified reference ${std.text.join(path, ".")} to MERGE source when uploading to attached server $sname" }
+                    }
+                    let .Some(end_at) = nth_dotted_token_end(text, toks, ti, src_path.len()) else {
+                        fail .Unsupported { what: "qualified reference ${std.text.join(path, ".")} to MERGE source when uploading to attached server $sname" }
+                    }
+                    src_ref_edits.push(TextEdit { from: toks[ti].from, to: end_at, insert: format_ident(upload_alias) })
+                    handled = true
+                } else if src_path.len() >= 3 && path.len() > 2 && path_starts_with_ci(path, [src_path[src_path.len() - 2].clone(), src_path[src_path.len() - 1].clone()]) {
+                    let target_tail_match: bool = merge.name.len() >= 2 && path_starts_with_ci(path, [merge.name[merge.name.len() - 2].clone(), merge.name[merge.name.len() - 1].clone()])
+                    if explicit_alias.len() > 0 || target_tail_match {
+                        fail .Unsupported { what: "ambiguous qualified reference ${std.text.join(path, ".")} in MERGE when uploading to attached server $sname" }
+                    }
+                    let .Some(ti) = tok_index_at(toks, at) else {
+                        fail .Unsupported { what: "qualified reference ${std.text.join(path, ".")} to MERGE source when uploading to attached server $sname" }
+                    }
+                    let .Some(end_at) = nth_dotted_token_end(text, toks, ti, 2) else {
+                        fail .Unsupported { what: "qualified reference ${std.text.join(path, ".")} to MERGE source when uploading to attached server $sname" }
+                    }
+                    src_ref_edits.push(TextEdit { from: toks[ti].from, to: end_at, insert: format_ident(upload_alias) })
+                    handled = true
+                } else if renamed_collision && src_path.len() > 0 && std.text.eq_ignore_ascii_case(path[0], src_path[src_path.len() - 1]) {
+                    fail .Unsupported { what: "ambiguous reference ${std.text.join(path, ".")} in MERGE when source and target share name ${src_path[src_path.len() - 1]}" }
+                } else if path.len() >= 3 && is_attached_other_catalog(l, wk, path[0]) {
+                    fail .Unsupported { what: "qualified reference ${std.text.join(path, ".")} in MERGE when uploading to attached server $sname" }
+                }
+                if !handled { filtered_col_ats.push((path.clone(), at)) }
+            }
+            sent_sc.col_ats = move filtered_col_ats
+            if renamed_collision && src_path.len() > 0 && sent_sc.star_tables.contains(std.text.lower(src_path[src_path.len() - 1])) {
+                fail .Unsupported { what: "ambiguous star expansion in MERGE when source and target share name ${src_path[src_path.len() - 1]}" }
+            }
+            if has_name_conflict(sent_sc, sname, prefixed_tables, []) {
+                fail .Unsupported { what: "ambiguous reference to attached server name $sname in MERGE" }
+            }
+
+            let skip_ranges: Vec<(u64, u64)> = [(merge.source_from, merge.source_to)]
+            if with.len() > 0 && with_from < with_to && with_to <= text.len() { skip_ranges.push((with_from, with_to)) }
+            let edits: Vec<TextEdit> = build_edits(text, sname, l.mounts[wk].space, cur_schema, prefixed_tables, [], sent_sc, skip_ranges)?
+            for se in src_ref_edits { edits.push(se.clone()) }
+            if with.len() > 0 && with_from < with_to && with_to <= text.len() {
+                edits.push(TextEdit { from: with_from, to: with_to, insert: "" })
+            }
+            let rep_to: u64 = last_token_end_in(toks, merge.source_from, merge.source_to)
+            let rep_text: str = upload_replacement_text(.Merge, UPLOAD_PLACEHOLDER, upload_alias)
+            edits.push(TextEdit { from: merge.source_from, to: rep_to, insert: move rep_text })
+            edits.sort_by { (a: TextEdit, b: TextEdit) -> Ordering => if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
+            let rep_idx: Option<u64> = for i in 0..edits.len() { if edits[i].from == merge.source_from && edits[i].to == rep_to { break .Some(i) } } else { .None }
+            let display_sql: str = apply_edits(text, edits)
+
+            RoutePlan {
+                route: .Upload { server: move sref, sql: move display_sql },
+                server_idx: .Some(wk),
+                edits: move edits,
+                read_tables: full_sc.read_tables.clone(),
+                write_tables: full_sc.write_tables.clone(),
+                write_schemas: full_sc.write_schemas.clone(),
+                touches_server: true,
+                upload: .Some(UploadPlan {
+                    kind: .Merge,
+                    target: merge.name.clone(),
+                    reads_same_server: reads_same,
+                    needs_target_schema: false,
+                    sent_has_params: sent_sc.has_params,
+                    has_returning: returning.len() > 0,
+                    upload_alias: move upload_alias,
+                    replace_edit_idx: rep_idx,
+                }),
+            }
+        }
+        _ => fail .Unsupported { what: fallback_reason.clone() },
+    }
 }

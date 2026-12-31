@@ -1,0 +1,1229 @@
+/// Streaming uploads for `Route.Upload` statements (INSERT, CTAS, COPY FROM, MERGE) whose source
+/// runs locally and whose target is an attached iceblood server.
+namespace engine
+
+/// Target wire size per Arrow IPC upload part (8 MB).
+priv const UPLOAD_TARGET_BYTES: u64 = 8_388_608
+/// Hard wire ceiling per upload part (16 MB).
+priv const UPLOAD_MAX_PART_BYTES: u64 = 16_777_216
+/// Maximum single record batch wire size encoded by `exec.Flow` (leaves headroom for schema + EOS).
+priv const UPLOAD_FLOW_MAX_BATCH: u64 = 15_728_640
+/// Maximum per-part retry duration (60 s).
+priv const UPLOAD_RETRY_MAX_NS: u64 = 60_000_000_000
+/// Initial and maximum retry backoff (50 ms .. 2 s).
+priv const UPLOAD_RETRY_START_MS: u64 = 50
+priv const UPLOAD_RETRY_MAX_MS: u64 = 2_000
+/// Send a cheap statement if the transaction sits idle for 20 s between parts.
+priv const UPLOAD_IDLE_KEEPALIVE_NS: u64 = 20_000_000_000
+/// Wait slice for cancellation and keepalive checks (50 ms).
+priv const UPLOAD_POLL_MS: u64 = 50
+/// Rows per batch when packing from a materialized or spilled `Answer`.
+priv const UPLOAD_ANSWER_BATCH_ROWS: u64 = 65_536
+
+priv enum UploadMsg {
+    Part { index: u64, bytes: std.bytes.Bytes }
+    Done
+    Abort
+}
+
+/// Bounded 1-slot handoff overlapping encoding of part N+1 with HTTP send of part N.
+priv struct UploadPipe {
+    priv slot: std.sync.Mutex<Option<UploadMsg>>,
+    priv free: std.sync.Semaphore,
+    priv full: std.sync.Semaphore,
+    priv closed: std.sync.Atomic<bool>,
+}
+
+priv fn UploadPipe.new() -> UploadPipe {
+    UploadPipe {
+        slot: std.sync.Mutex.new<Option<UploadMsg>>(.None),
+        free: std.sync.Semaphore.new(1),
+        full: std.sync.Semaphore.new(0),
+        closed: std.sync.Atomic.new(false),
+    }
+}
+
+priv fn UploadPipe.close_owned(move p: UploadPipe) {
+    let UploadPipe { slot, .. } = move p
+    let _ = slot.into_inner()
+}
+
+priv fn drop_upload_pipe(move p: std.sync.Shared<UploadPipe>) {
+    std.sync.Shared.release_with<UploadPipe>(move p) { move x => x.close_owned() }
+}
+
+priv fn UploadPipe.close(p: UploadPipe) {
+    p.closed.store(true, .Release)
+    p.free.release(1)
+    p.full.release(1)
+}
+
+/// Pushes the sole message in `one` into the 1-slot pipe, returning false if closed or cancelled.
+priv fn UploadPipe.push_one(p: UploadPipe, mut one: Vec<UploadMsg>, pool: objstore.Pool) -> bool {
+    loop {
+        if p.closed.load(.Acquire) || pool.stopped() { return false }
+        if p.free.acquire_timeout(1, std.time.millis(UPLOAD_POLL_MS.to_i64())) { break }
+    }
+    if p.closed.load(.Acquire) || pool.stopped() {
+        p.free.release(1)
+        return false
+    }
+    if one.try_pop() is .Some(msg) {
+        p.slot.with(|mut s: Option<UploadMsg>| { s = .Some(move msg) })
+        p.full.release(1)
+        return true
+    }
+    p.free.release(1)
+    false
+}
+
+priv fn push_pipe(pipe: std.sync.Shared<UploadPipe>, move msg: UploadMsg, pool: objstore.Pool) -> bool {
+    let one: Vec<UploadMsg> = [move msg]
+    pipe.with(|p: UploadPipe| -> bool { p.push_one(mut one, pool) })
+}
+
+/// Pops the next message, waiting at most `ms` milliseconds. Returns `.None` on timeout.
+priv fn UploadPipe.pop_timeout(p: UploadPipe, ms: i64) -> Option<UploadMsg> {
+    if !p.full.acquire_timeout(1, std.time.millis(ms)) { return .None }
+    let got: Option<UploadMsg> = p.slot.with(|mut s: Option<UploadMsg>| -> Option<UploadMsg> { std.mem.replace<Option<UploadMsg>>(mut s, .None) })
+    if got is .Some(_) { p.free.release(1) }
+    got
+}
+
+/// Outcome of the HTTP upload sender task (no linear fields crossing `fork`).
+priv struct UploadSendOutcome {
+    priv created_slot: u64 = 0,
+    priv tx_id: str = "",
+    priv implicit_tx: bool = false,
+    priv opened_new_tx: bool = false,
+    priv parts_sent: u64 = 0,
+    priv bytes_sent: u64 = 0,
+    priv error: Option<Error> = .None,
+}
+
+/// Generates a per-statement upload name (`u_` + 16 random hex chars).
+priv fn new_upload_name() -> str needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(8) catch { _ => fail said("no random numbers") }
+    "u_${std.enc.hex_str(raw)}"
+}
+
+/// Selects Arrow IPC compression for uploads: plain to loopback, else zstd or lz4 if listed by the server.
+priv fn choose_upload_codec(loopback: bool, codecs: [str]) -> arrow.IpcCompression {
+    if loopback { return .None }
+    if codecs.any(|c: str| -> bool { std.text.eq_ignore_ascii_case(c, "zstd") }) { return .Zstd }
+    if codecs.any(|c: str| -> bool { std.text.eq_ignore_ascii_case(c, "lz4") }) { return .Lz4Frame }
+    .None
+}
+
+/// Formats an upload error from `put_part`, naming `--max-upload-bytes` / `--max-uploads-total` on 413/503 limits.
+priv fn upload_client_error(e: client.Error, server_name: str) -> Error {
+    if e.status == 413 && e.sqlstate == "54000" {
+        let msg: str = if e.message.contains("--max-upload-bytes") { e.message.clone() } else { "${e.message} (server flag: --max-upload-bytes)" }
+        return .Raised { code: "54000", what: move msg }
+    }
+    if e.status == 503 && e.sqlstate == "53100" {
+        let msg: str = if e.message.contains("--max-uploads-total") { e.message.clone() } else { "${e.message} (server flag: --max-uploads-total)" }
+        return .Raised { code: "53100", what: move msg }
+    }
+    client_error(e, server_name, "")
+}
+
+priv fn is_retryable_upload_error(e: client.Error) -> bool {
+    if e.kind == .Cancelled { return false }
+    if e.status == 0 && (e.kind == .Io || e.kind == .Timeout || e.kind == .Internal) { return true }
+    if e.status == 409 && e.sqlstate == "55006" { return true }
+    if e.status == 503 && e.sqlstate == "53300" { return true }
+    false
+}
+
+/// Sleeps up to `ms` milliseconds, waking early if `pool.stopped()` becomes true.
+priv fn sleep_cancellable(ms: u64, pool: objstore.Pool) -> bool needs { std.sys.Clock } {
+    let left: u64 = ms
+    while left > 0 {
+        if pool.stopped() { return false }
+        let step: u64 = std.num.min(left, UPLOAD_POLL_MS)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+    !pool.stopped()
+}
+
+/// Checks transaction write pre-conditions (aborted, read-only, single written database) before
+/// starting the local source query or contacting the server.
+priv fn check_upload_tx_preflight(lake: Lake, server_name: str) fails { Error } {
+    let .Some(t) = lake.turn else { return }
+    if t.broken { fail said("Current transaction is aborted (please ROLLBACK)") }
+    if t.reads { fail said("Cannot write to $server_name - transaction is launched in read-only mode") }
+    let local_wrote: bool = lake.turn_dropped.len() > 0 || lake.turn_changed.any(|c: HeldTable| -> bool { !lake.is_temp_place(c.open.name) })
+    if local_wrote {
+        fail said("a transaction can't change both local tables and $server_name: only one database can be written in a transaction")
+    }
+    for rt in t.remotes {
+        if rt.wrote && !std.text.eq_ignore_ascii_case(rt.name, server_name) {
+            fail said("a transaction can't change both ${rt.name} and $server_name: only one database can be written in a transaction")
+        }
+    }
+}
+
+/// Registers (or updates `wrote = true` on) a remote transaction opened inside an explicit `BEGIN`.
+priv fn register_upload_tx(mut lake: Lake, server_name: str, slot: u64, tx_id: str) {
+    let .Some(t) = std.mem.replace<Option<Turn>>(mut lake.turn, .None) else { return }
+    let found: bool = for i in 0..t.remotes.len() {
+        if std.text.eq_ignore_ascii_case(t.remotes[i].name, server_name) {
+            t.remotes[i].wrote = true
+            break true
+        }
+    } else { false }
+    if !found {
+        t.remotes.push(RemoteTurn { name: server_name.clone(), slot: slot, tx: client.Transaction { id: tx_id.clone() }, wrote: true })
+    }
+    lake.turn = .Some(move t)
+}
+
+/// Extracts the local source `sql.Query` from an already-resolved statement `s`, preserving
+/// outer `WITH` CTEs and session settings (`zone`, `arrows`, `collation`).
+priv fn upload_source_query(s: sql.Statement, j: Job) -> sql.Query fails { Error } {
+    let (with, of): (Vec<sql.Cte>, sql.Statement) = match s {
+        .Change { with, of, .. } => (with.clone(), of.clone()),
+        _ => ([], s.clone()),
+    }
+    let q: sql.Query = match of {
+        .Insert { query, .. } => {
+            if query.len() == 0 { fail said("internal error: upload INSERT has no source query") }
+            query[0].clone()
+        }
+        .CreateTable { make } => {
+            if make.query.len() == 0 { fail said("internal error: upload CTAS has no source query") }
+            make.query[0].clone()
+        }
+        .Merge { merge } => {
+            sql.Query {
+                with: [],
+                body: .Select { select: sql.Select { distinct: false, items: [sql.SelectItem { expr: sql.every_column(), alias: "", text: "*" }], from: [merge.source.clone()], filter: [], group: [], having: [], qualify: [] } },
+                order: [],
+                limit: [],
+                offset: [],
+            }
+        }
+        _ => fail said("internal error: unexpected statement kind for upload"),
+    }
+    if with.len() > 0 {
+        let all_with: Vec<sql.Cte> = with.clone()
+        all_with.append_cloned(q.with)
+        q.with = move all_with
+    }
+    q.zone = j.zone.clone()
+    q.arrows = j.arrows
+    q.collation = j.collation.clone()
+    q
+}
+
+/// Applies target column names and SQL types to `COPY FROM` (`\0columns`) and `INSERT ... read_csv(...)` (`into_columns`).
+priv fn apply_target_csv_schema(q: sql.Query, target_names: [str], target_said: [str], named_cols: [str], by_name: bool) -> sql.Query {
+    let out: sql.Query = apply_with_columns_schema(q, target_names, target_said, named_cols)
+    apply_into_columns_schema(out, target_names, target_said, named_cols, by_name)
+}
+
+priv fn find_col_ci(names: [str], want: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if std.text.eq_ignore_ascii_case(names[i], want) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn apply_with_columns_schema(q: sql.Query, target_names: [str], target_said: [str], named_cols: [str]) -> sql.Query {
+    let .Select { select } = q.body else { return q.clone() }
+    if select.from.len() != 1 { return q.clone() }
+    let .Function { name, args, named, alias, columns, at, .. } = select.from[0] else { return q.clone() }
+    let more: Vec<(str, sql.Expr)> = named.clone()
+    let hit: bool = false
+    for m in mut more {
+        if m.0 != sql.TABLE_COLUMNS { continue }
+        let types: Vec<sql.Expr> = []
+        let count: u64 = if named_cols.len() > 0 { named_cols.len() } else { target_names.len() }
+        for i in 0..count {
+            let k: Option<u64> = if named_cols.len() > 0 { find_col_ci(target_names, named_cols[i]) } else { .Some(i) }
+            let (called, typ): (str, str) = if k is .Some(x) && x < target_names.len() && x < target_said.len() {
+                (target_names[x].clone(), target_said[x].clone())
+            } else if i < named_cols.len() {
+                (named_cols[i].clone(), "VARCHAR")
+            } else {
+                ("c$i", "VARCHAR")
+            }
+            types.push(sql.Expr.Text { value: move called })
+            types.push(sql.Expr.Text { value: move typ })
+        }
+        m = ("columns", sql.Expr.Call { call: sql.Call { name: "struct_pack", args: move types, at: at } })
+        hit = true
+    }
+    if !hit { return q.clone() }
+    let s: sql.Select = select.clone()
+    s.from = [.Function { name: name.clone(), args: args.clone(), named: move more, alias: alias.clone(), columns: columns.clone(), at: at }]
+    let out: sql.Query = q.clone()
+    out.body = .Select { select: move s }
+    out
+}
+
+priv fn apply_into_columns_schema(q: sql.Query, target_names: [str], target_said: [str], named_cols: [str], by_name: bool) -> sql.Query {
+    let .Select { select } = q.body else { return q.clone() }
+    let s: sql.Select = select.clone()
+    if q.order.len() + s.filter.len() + s.group.len() + s.having.len() + s.qualify.len() + s.on.len() + s.sample.len() > 0 || s.distinct || s.from.len() != 1 {
+        return q.clone()
+    }
+    let from: sql.TableRef = match s.from[0] {
+        .Table { path, alias, columns, at } if columns.len() == 0 && path.len() == 1 && is_csv_file(path[0]) => {
+            .Function { name: "read_csv_auto", args: [.Text { value: path[0].clone() }], named: [], alias: if alias.len() > 0 { alias.clone() } else { file_alias(path[0]) }, columns: [], at: at }
+        }
+        .Function { name, columns, .. } if columns.len() == 0 && (name is "read_csv" | "read_csv_auto" | "read_single_csv_file") => s.from[0].clone(),
+        _ => return q.clone(),
+    }
+    let .Function { name, args, named, alias, at, .. } = from else { return q.clone() }
+    if named.any(|n: (str, sql.Expr)| -> bool { n.0 == sql.TABLE_COLUMNS }) { return q.clone() }
+    let into: Vec<(str, str)> = []
+    let count: u64 = if named_cols.len() > 0 { named_cols.len() } else { target_names.len() }
+    for i in 0..count {
+        let k: Option<u64> = if named_cols.len() > 0 { find_col_ci(target_names, named_cols[i]) } else { .Some(i) }
+        let .Some(x) = k else { return q.clone() }
+        if x >= target_names.len() || x >= target_said.len() { return q.clone() }
+        into.push((target_names[x].clone(), target_said[x].clone()))
+    }
+    let types: Vec<sql.Expr> = []
+    let by_order: bool = s.items.len() == 1 && s.items[0].expr == sql.every_column()
+    if by_order {
+        for (column, typ) in into {
+            if by_name { types.push(.Text { value: column.clone() }) }
+            types.push(.Text { value: typ.clone() })
+        }
+    } else {
+        let seen: Vec<str> = []
+        for i in 0..s.items.len() {
+            let .Column { path, .. } = s.items[i].expr else { return q.clone() }
+            let column: str = path[path.len() - 1].clone()
+            if path.len() > 2 || seen.any(|n: str| -> bool { std.text.eq_ignore_ascii_case(n, column) }) { return q.clone() }
+            let called: str = if s.items[i].alias.len() > 0 { s.items[i].alias.clone() } else { column.clone() }
+            for k in 0..into.len() {
+                if (if by_name { std.text.eq_ignore_ascii_case(into[k].0, called) } else { k == i }) {
+                    types.push(.Text { value: column.clone() })
+                    types.push(.Text { value: into[k].1.clone() })
+                }
+            }
+            seen.push(move column)
+        }
+    }
+    if types.len() == 0 { return q.clone() }
+    let more: Vec<(str, sql.Expr)> = named.clone()
+    more.push((INTO_KEY.clone(), .Call { call: sql.Call { name: if by_order && !by_name { "list_value" } else { "struct_pack" }, args: move types, at: at } }))
+    s.from = [.Function { name: name.clone(), args: args.clone(), named: move more, alias: alias.clone(), columns: [], at: at }]
+    let out: sql.Query = q.clone()
+    out.body = .Select { select: move s }
+    out
+}
+
+/// Removes `\0columns` placeholder for offline `EXPLAIN` of `COPY FROM` so no server request is sent.
+priv fn strip_table_columns_placeholder(q: sql.Query) -> sql.Query {
+    let .Select { select } = q.body else { return q.clone() }
+    if select.from.len() != 1 { return q.clone() }
+    let .Function { name, args, named, alias, columns, at, .. } = select.from[0] else { return q.clone() }
+    if !named.any(|m: (str, sql.Expr)| -> bool { m.0 == sql.TABLE_COLUMNS }) { return q.clone() }
+    let kept: Vec<(str, sql.Expr)> = [m.clone() for m in named if m.0 != sql.TABLE_COLUMNS]
+    let s: sql.Select = select.clone()
+    s.from = [.Function { name: name.clone(), args: args.clone(), named: move kept, alias: alias.clone(), columns: columns.clone(), at: at }]
+    let out: sql.Query = q.clone()
+    out.body = .Select { select: move s }
+    out
+}
+
+/// Packs and pushes a complete part buffer (with EOS appended) to `pipe`, resetting `part` afterwards.
+priv fn flush_part(
+    mut part: std.bytes.Bytes,
+    mut part_batches: u64,
+    mut part_idx: u64,
+    pipe: std.sync.Shared<UploadPipe>,
+    pool: objstore.Pool,
+) -> bool {
+    arrow.write_end_of_stream(mut part)
+    let idx: u64 = part_idx
+    part_idx += 1
+    part_batches = 0
+    let payload: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut part, std.bytes.Bytes.new())
+    push_pipe(pipe, .Part { index: idx, bytes: move payload }, pool)
+}
+
+/// Appends one encoded Arrow batch `(head, body)` into `part`, flushing `part` whenever adding it would
+/// exceed `UPLOAD_TARGET_BYTES` (or `UPLOAD_MAX_PART_BYTES`).
+priv fn push_encoded_batch(
+    schema_bytes: [u8],
+    head: [u8],
+    body: [u8],
+    mut part: std.bytes.Bytes,
+    mut part_batches: u64,
+    mut part_idx: u64,
+    pipe: std.sync.Shared<UploadPipe>,
+    pool: objstore.Pool,
+) -> bool fails { Error } {
+    let batch_len: u64 = head.len() + body.len()
+    if schema_bytes.len() + batch_len + 8 > UPLOAD_MAX_PART_BYTES {
+        fail said("a single row exceeds the 16 MB upload part limit")
+    }
+    if part_batches > 0 && part.len() + batch_len + 8 > UPLOAD_TARGET_BYTES {
+        if !flush_part(mut part, mut part_batches, mut part_idx, pipe, pool) { return false }
+    }
+    if part.len() == 0 {
+        part.reserve(std.num.min(UPLOAD_TARGET_BYTES + 65_536, UPLOAD_MAX_PART_BYTES))
+        part.push_bytes(schema_bytes)
+    }
+    part.push_bytes(head)
+    part.push_bytes(body)
+    part_batches += 1
+    if part.len() + 8 >= UPLOAD_TARGET_BYTES {
+        if !flush_part(mut part, mut part_batches, mut part_idx, pipe, pool) { return false }
+    }
+    true
+}
+
+/// Encodes rows `[from..to)` of `a` into one or more Arrow batches that each fit within `max_batch_bytes`,
+/// splitting `[from..to)` by halving if a batch exceeds the 16 MB part limit.
+priv fn pack_answer_range(
+    a: Answer,
+    schema_bytes: [u8],
+    compression: arrow.IpcCompression,
+    from: u64,
+    to: u64,
+    mut body: arrow.BatchBody,
+    mut head: std.bytes.Bytes,
+    mut part: std.bytes.Bytes,
+    mut part_batches: u64,
+    mut part_idx: u64,
+    pipe: std.sync.Shared<UploadPipe>,
+    pool: objstore.Pool,
+) -> bool fails { Error } {
+    let max_batch: u64 = if UPLOAD_MAX_PART_BYTES > schema_bytes.len() + 8 { UPLOAD_MAX_PART_BYTES - schema_bytes.len() - 8 } else { 0 }
+    let pos: u64 = from
+    while pos < to {
+        if pool.stopped() { return false }
+        let span: u64 = std.num.min(to - pos, UPLOAD_ANSWER_BATCH_ROWS)
+        loop {
+            body.clear()
+            head.clear()
+            for c in 0..a.types.len() {
+                exec.put_arrow(mut body, a.types[c], a.column(c), a.words(c), a.shape(c), pos, pos + span) catch { e => {
+                    if e == .SizeLimit && span > 1 {
+                        span = span / 2
+                        continue
+                    }
+                    fail said("can't encode upload batch: $e")
+                } }
+            }
+            body.finish(span, mut head) catch { e => fail said("can't encode upload batch: $e") }
+            let sz: u64 = head.len() + body.bytes().len()
+            if sz <= max_batch { break }
+            if span == 1 { fail said("a single row exceeds the 16 MB upload part limit") }
+            span = span / 2
+        }
+        if !push_encoded_batch(schema_bytes, head.view_of(), body.bytes(), mut part, mut part_batches, mut part_idx, pipe, pool)? {
+            return false
+        }
+        pos += span
+    }
+    true
+}
+
+/// Computes `fitted_types` and checks `too_wide` across all pieces of `a` (rewinding if `a.on_disk()`).
+priv fn upload_answer_schema(mut a: Answer, piece_rows: u64, compression: arrow.IpcCompression) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let types: Vec<exec.Type> = a.types.clone()
+    if a.on_disk() {
+        let at = Piece { rows: piece_rows, unordered: true }
+        while a.open_piece(mut at)? {
+            if a.too_wide(false) is .Some(c) { fail said("column ${a.names[c]} has a number of more than 38 digits") }
+            let here: Vec<exec.Type> = a.fitted_types()
+            for c in 0..types.len() {
+                if here[c] != a.types[c] && types[c] == a.types[c] { types[c] = here[c] }
+            }
+        }
+        a.rewind(at)
+    } else {
+        if a.too_wide(false) is .Some(c) { fail said("column ${a.names[c]} has a number of more than 38 digits") }
+        types = a.fitted_types()
+    }
+    let sch: arrow.Schema = exec.arrow_schema_with_sql(a.names, types, a.shapes(), a.said)
+    let schema_bytes = std.bytes.Bytes.new()
+    let _ = arrow.write_schema_message(mut schema_bytes, sch, arrow.IpcWriteOptions { compression: compression }) catch { e => fail said("can't encode upload schema: $e") }
+    schema_bytes
+}
+
+/// Streams all rows of a materialized or spilled `Answer` through `pipe` as complete IPC stream parts
+/// (emitting one schema-only part if `a` has 0 rows).
+priv fn pack_answer_to_pipe(
+    mut a: Answer,
+    compression: arrow.IpcCompression,
+    memory: u64,
+    pipe: std.sync.Shared<UploadPipe>,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let piece_rows: u64 = std.num.max(if a.on_disk() { a.rows_in(std.num.min(memory / 4, 33_554_432)) } else { a.rows() }, 1)
+    let schema_bytes: std.bytes.Bytes = upload_answer_schema(mut a, piece_rows, compression)?
+    let body = arrow.BatchBody.new(compression)
+    let head = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    let part_batches: u64 = 0
+    let part_idx: u64 = 0
+
+    if a.on_disk() {
+        let at = Piece { rows: piece_rows }
+        while a.open_piece(mut at)? {
+            if !pack_answer_range(a, schema_bytes.view_of(), compression, 0, a.rows(), mut body, mut head, mut part, mut part_batches, mut part_idx, pipe, pool)? {
+                return
+            }
+        }
+    } else if a.rows() > 0 {
+        if !pack_answer_range(a, schema_bytes.view_of(), compression, 0, a.rows(), mut body, mut head, mut part, mut part_batches, mut part_idx, pipe, pool)? {
+            return
+        }
+    }
+
+    if part_batches > 0 || part_idx == 0 {
+        if part.len() == 0 { part.push_bytes(schema_bytes.view_of()) }
+        let _ = flush_part(mut part, mut part_batches, mut part_idx, pipe, pool)
+    }
+}
+
+priv fn close_opt_client(mut slot: Option<client.Client>) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace<Option<client.Client>>(mut slot, .None) is .Some(c) { c.close() }
+}
+
+priv fn put_opt_client(mut slot: Option<client.Client>, move c: client.Client) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace<Option<client.Client>>(mut slot, .Some(move c)) is .Some(old) { old.close() }
+}
+
+/// Sender task: reads complete IPC parts from `pipe`, opens the remote transaction on part 0,
+/// retries transient part failures (cut connection, 409 55006, 503 53300) with 50 ms..2 s backoff
+/// up to 60 s, and sends a cheap keepalive statement if idle for 20 s between parts.
+priv fn run_upload_sender(
+    pipe: std.sync.Shared<UploadPipe>,
+    config: client.Config,
+    server_name: str,
+    upload_name: str,
+    in_turn: bool,
+    existing_tx_id: str,
+    existing_slot: u64,
+    pool: objstore.Pool,
+) -> UploadSendOutcome needs { client.Host } {
+    let conn_opt: Option<client.Client> = .None
+    let created_slot: u64 = 0
+    let tx_id: str = existing_tx_id.clone()
+    let implicit_tx: bool = false
+    let opened_new_tx: bool = false
+    let parts_sent: u64 = 0
+    let bytes_sent: u64 = 0
+    let last_tx_ns: u64 = std.sys.Clock.now()
+    let final_err: Option<Error> = .None
+
+    loop {
+        if pool.stopped() {
+            final_err = .Some(.Scan { error: .Cancelled })
+            break
+        }
+        let msg_opt: Option<UploadMsg> = pipe.with(|p: UploadPipe| -> Option<UploadMsg> { p.pop_timeout(UPLOAD_POLL_MS.to_i64()) })
+        let .Some(msg) = move msg_opt else {
+            // Keep an already-open remote transaction alive if the local source is slow (> 20 s between parts).
+            if tx_id.len() > 0 && parts_sent > 0 {
+                let now: u64 = std.sys.Clock.now()
+                if now > last_tx_ns && now - last_tx_ns >= UPLOAD_IDLE_KEEPALIVE_NS {
+                    if std.mem.replace<Option<client.Client>>(mut conn_opt, .None) is .Some(c) {
+                        let ka: Result<(), client.Error> = try c.keepalive(tx_id, || pool.stopped())
+                        put_opt_client(mut conn_opt, move c)
+                        last_tx_ns = std.sys.Clock.now()
+                        if ka is .Err(ce) && (ce.kind == .Cancelled || pool.stopped()) {
+                            final_err = .Some(.Scan { error: .Cancelled })
+                            break
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        match move msg {
+            .Done | .Abort => break
+            .Part { index, bytes } => {
+                // Connect and verify server upload capability on part 0.
+                let taken: Option<client.Client> = std.mem.replace<Option<client.Client>>(mut conn_opt, .None)
+                let conn: client.Client = match move taken {
+                    .Some(c) => move c,
+                    .None => {
+                        let twinned: Option<client.Client> = if existing_slot != 0 {
+                            if lease_server_slot(existing_slot) is .Some((lease, ls)) {
+                                let ok_up: bool = ls.info.supports_uploads()
+                                if !ok_up {
+                                    restore_server_lease(move lease, move ls)
+                                    final_err = .Some(said("server $server_name does not support uploads (it needs a newer iceblood started with --allow-writes)"))
+                                    pipe.with(|p: UploadPipe| { p.close() })
+                                    break
+                                }
+                                let tw: Option<client.Client> = (try ls.conn.twin()).ok()
+                                restore_server_lease(move lease, move ls)
+                                move tw
+                            } else { .None }
+                        } else { .None }
+
+                        match move twinned {
+                            .Some(c) => move c,
+                            .None => {
+                                let connected: Result<(client.Client, client.ServerInfo), client.Error> = try client.Client.connect_interruptible(config, || pool.stopped())
+                                match move connected {
+                                    .Ok((c, info)) => {
+                                        if !info.supports_uploads() {
+                                            c.close()
+                                            final_err = .Some(said("server $server_name does not support uploads (it needs a newer iceblood started with --allow-writes)"))
+                                            pipe.with(|p: UploadPipe| { p.close() })
+                                            break
+                                        }
+                                        if existing_slot == 0 && created_slot == 0 {
+                                            if (try c.twin()) is .Ok(slot_c) {
+                                                if exec.create_server_slot(exec.LiveServer { conn: move slot_c, info: info.clone() }) is .Some(h) {
+                                                    created_slot = h
+                                                }
+                                            }
+                                        }
+                                        move c
+                                    }
+                                    .Err(ce) => {
+                                        final_err = .Some(stopped_or(upload_client_error(ce, server_name), pool))
+                                        pipe.with(|p: UploadPipe| { p.close() })
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Begin the remote transaction on part 0 if none is open yet.
+                if tx_id.len() == 0 {
+                    let begun: Result<str, client.Error> = try conn.begin_until(|| pool.stopped())
+                    match move begun {
+                        .Ok(id) => {
+                            tx_id = move id
+                            implicit_tx = !in_turn
+                            opened_new_tx = true
+                            last_tx_ns = std.sys.Clock.now()
+                        }
+                        .Err(ce) => {
+                            put_opt_client(mut conn_opt, move conn)
+                            final_err = .Some(stopped_or(upload_client_error(ce, server_name), pool))
+                            pipe.with(|p: UploadPipe| { p.close() })
+                            break
+                        }
+                    }
+                }
+
+                // Upload this part with bounded per-part retries (50 ms..2 s, max 60 s total).
+                let start_ns: u64 = std.sys.Clock.now()
+                let backoff_ms: u64 = UPLOAD_RETRY_START_MS
+                let part_err: Option<Error> = .None
+                loop {
+                    if pool.stopped() {
+                        part_err = .Some(.Scan { error: .Cancelled })
+                        break
+                    }
+                    let put: Result<client.UploadPartReply, client.Error> = try conn.put_part(tx_id, upload_name, index, bytes.view_of(), || pool.stopped())
+                    match move put {
+                        .Ok(_) => {
+                            parts_sent += 1
+                            bytes_sent += bytes.len()
+                            last_tx_ns = std.sys.Clock.now()
+                            break
+                        }
+                        .Err(ce) => {
+                            if ce.kind == .Cancelled || pool.stopped() {
+                                part_err = .Some(.Scan { error: .Cancelled })
+                                break
+                            }
+                            let elapsed: u64 = std.u64.saturating_sub(std.sys.Clock.now(), start_ns)
+                            if is_retryable_upload_error(ce) && elapsed < UPLOAD_RETRY_MAX_NS {
+                                let rem_ms: u64 = (UPLOAD_RETRY_MAX_NS - elapsed) / 1_000_000
+                                let wait_ms: u64 = std.num.min(backoff_ms, std.num.max(rem_ms, 1))
+                                if !sleep_cancellable(wait_ms, pool) {
+                                    part_err = .Some(.Scan { error: .Cancelled })
+                                    break
+                                }
+                                backoff_ms = std.num.min(backoff_ms * 2, UPLOAD_RETRY_MAX_MS)
+                                continue
+                            }
+                            part_err = .Some(stopped_or(upload_client_error(ce, server_name), pool))
+                            break
+                        }
+                    }
+                }
+                put_opt_client(mut conn_opt, move conn)
+                if part_err is .Some(err) {
+                    final_err = .Some(err)
+                    pipe.with(|p: UploadPipe| { p.close() })
+                    break
+                }
+            }
+        }
+    }
+
+    match move conn_opt {
+        .Some(c) => c.close()
+        .None => {}
+    }
+    UploadSendOutcome {
+        created_slot: created_slot, tx_id: move tx_id, implicit_tx: implicit_tx, opened_new_tx: opened_new_tx,
+        parts_sent: parts_sent, bytes_sent: bytes_sent, error: move final_err,
+    }
+}
+
+/// Rolls back an implicit transaction using the pooled server slot (or a fresh connection).
+priv fn rollback_implicit_tx(slot: u64, config: client.Config, tx_id: str) needs { client.Host } {
+    if tx_id.len() == 0 { return }
+    if slot != 0 && lease_server_slot(slot) is .Some((lease, ls)) {
+        let tx = client.Transaction { id: tx_id.clone() }
+        let ok: bool = (try ls.conn.end(mut tx, false)).is_ok()
+        let _ = ok
+        restore_server_lease(move lease, move ls)
+        return
+    }
+    if (try client.Client.connect_interruptible(config, || false)) is .Ok((c, _)) {
+        let tx = client.Transaction { id: tx_id.clone() }
+        let ok: bool = (try c.end(mut tx, false)).is_ok()
+        let _ = ok
+        c.close()
+    }
+}
+
+/// Commits an implicit transaction using the pooled server slot (or a fresh connection).
+priv fn commit_implicit_tx(slot: u64, config: client.Config, tx_id: str) -> Result<(), client.Error> needs { client.Host } {
+    if slot != 0 && lease_server_slot(slot) is .Some((lease, ls)) {
+        let tx = client.Transaction { id: tx_id.clone() }
+        let r: Result<(), client.Error> = try ls.conn.end(mut tx, true)
+        restore_server_lease(move lease, move ls)
+        return r
+    }
+    match try client.Client.connect_interruptible(config, || false) {
+        .Ok((c, _)) => {
+            let tx = client.Transaction { id: tx_id.clone() }
+            let r: Result<(), client.Error> = try c.end(mut tx, true)
+            c.close()
+            r
+        }
+        .Err(ce) => .Err(ce),
+    }
+}
+
+/// Drops a staged upload best-effort using the pooled server slot (or a fresh connection).
+priv fn best_effort_drop_upload(slot: u64, config: client.Config, tx_id: str, upload_name: str) needs { client.Host } {
+    if tx_id.len() == 0 { return }
+    if slot != 0 && lease_server_slot(slot) is .Some((lease, ls)) {
+        let ok: bool = (try ls.conn.drop_upload(tx_id, upload_name, || false)).is_ok()
+        let _ = ok
+        restore_server_lease(move lease, move ls)
+        return
+    }
+    if (try client.Client.connect_interruptible(config, || false)) is .Ok((c, _)) {
+        let ok: bool = (try c.drop_upload(tx_id, upload_name, || false)).is_ok()
+        let _ = ok
+        c.close()
+    }
+}
+
+/// Runs a `Route.Upload` statement end-to-end: pre-flight checks, local query streaming via `exec.Flow`
+/// or `Answer.open_piece`, overlapped part uploads with retries and idle keepalive, final statement
+/// execution via `exec.run_remote_query`, upload drop / commit or rollback.
+priv fn run_upload_statement(
+    j: Job,
+    s: sql.Statement,
+    values: Vec<Value>,
+    plan: RoutePlan,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    flow: Option<view std.sync.Shared<exec.Flow>> = .None,
+) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let _ = flow
+    let .Upload { server, .. } = plan.route else {
+        fail said("internal error: run_upload_statement called on non-upload route")
+    }
+    let .Some(k) = plan.server_idx else {
+        fail said("internal error: missing server mount index for upload")
+    }
+    let .Some(up) = plan.upload else {
+        fail said("internal error: missing upload plan")
+    }
+
+    // 1. Pre-flight checks before running anything locally or contacting the server.
+    check_remote_access(lake, s, plan, true)?
+    check_upload_tx_preflight(lake, server.name)?
+    if up.kind == .CopyFrom { may_open(lake)? }
+
+    let .Server(sm_init) = lake.mounts[k].target else {
+        fail said("${server.name} is not an attached iceblood server")
+    }
+    let config: client.Config = sm_init.config.clone()
+
+    // Peek already-connected server info with zero network requests if a slot already exists.
+    let compression: arrow.IpcCompression = .None
+    let verified_slot: u64 = 0
+    if sm_init.slot != 0 {
+        if lease_server_slot(sm_init.slot) is .Some((lease, ls)) {
+            let ok_up: bool = ls.info.supports_uploads()
+            let codecs: Vec<str> = ls.info.codecs.clone()
+            let is_lb: bool = ls.conn.is_loopback()
+            restore_server_lease(move lease, move ls)
+            if !ok_up {
+                fail said("server ${server.name} does not support uploads (it needs a newer iceblood started with --allow-writes)")
+            }
+            compression = choose_upload_codec(is_lb, codecs)
+            verified_slot = sm_init.slot
+        }
+    }
+
+    // 2. Build local source query (and fetch remote target schema if COPY FROM / INSERT ... read_csv needs it).
+    let source_q: sql.Query = upload_source_query(s, j)?
+    if up.needs_target_schema {
+        pool.heed()
+        let (lease, ls) = lease_server(mut lake, k, pool) catch { e => {
+            pool.unheed()
+            fail stopped_or(e, pool)
+        } }
+        let ok_up: bool = ls.info.supports_uploads()
+        let codecs: Vec<str> = ls.info.codecs.clone()
+        let is_lb: bool = ls.conn.is_loopback()
+        restore_server_lease(move lease, move ls)
+        if !ok_up {
+            pool.unheed()
+            fail said("server ${server.name} does not support uploads (it needs a newer iceblood started with --allow-writes)")
+        }
+        compression = choose_upload_codec(is_lb, codecs)
+        if lake.mounts[k].target is .Server(sm_now) { verified_slot = sm_now.slot }
+        let cur_schema: Vec<str> = if lake.current_mount() == .Some(k) { lake.here() } else { [] }
+        let target_sql: str = "SELECT * FROM ${rewrite_target_for_server(up.target, server.name, lake.mounts[k].space, cur_schema)}"
+        let (tnames, _, tsaid, _) = server_schema_columns(mut lake, k, target_sql, j.text, [], [], [up.target.clone()], pool) catch { e => {
+            pool.unheed()
+            fail e
+        } }
+        pool.unheed()
+        source_q = apply_target_csv_schema(source_q, tnames, tsaid, up.columns, up.by_name)
+    }
+
+    // 3. Prepare local source query (fails before touching the server on missing local tables / local access errors).
+    let prepared: Prepared = prepare_query(source_q, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)?
+
+    // If prepare_query connected the server (e.g. source joins a table on the same server), check upload support & codec now.
+    let .Server(sm_after) = lake.mounts[k].target else {
+        fail said("${server.name} is not an attached iceblood server")
+    }
+    if verified_slot == 0 && sm_after.slot != 0 {
+        if lease_server_slot(sm_after.slot) is .Some((lease, ls)) {
+            let ok_up: bool = ls.info.supports_uploads()
+            let codecs: Vec<str> = ls.info.codecs.clone()
+            let is_lb: bool = ls.conn.is_loopback()
+            restore_server_lease(move lease, move ls)
+            if !ok_up {
+                fail said("server ${server.name} does not support uploads (it needs a newer iceblood started with --allow-writes)")
+            }
+            compression = choose_upload_codec(is_lb, codecs)
+            verified_slot = sm_after.slot
+        }
+    }
+
+    // 4. Stream local rows into 8 MB (<= 16 MB) parts with overlapped HTTP sending.
+    let upload_name: str = new_upload_name()?
+    let in_turn: bool = lake.in_turn()
+    let existing_tx_id: str = active_remote_tx_id(lake, server.name)
+    let existing_slot: u64 = sm_after.slot
+
+    // Reserve memory for up to 2 in-flight part buffers + Flow queue against `--memory`.
+    let local_mem: u64 = if j.limits.memory != std.u64.MAX {
+        let reserve: u64 = std.num.min(j.limits.memory / 4, UPLOAD_MAX_PART_BYTES * 2)
+        std.num.max(j.limits.memory - reserve, 16_777_216)
+    } else { std.u64.MAX }
+    let flow_room: u64 = if j.limits.memory != std.u64.MAX {
+        std.num.clamp(j.limits.memory / 8, 2_097_152, UPLOAD_TARGET_BYTES)
+    } else { UPLOAD_TARGET_BYTES }
+
+    // Inside BEGIN when the source also reads the same server, materialize/spill the local source
+    // first so `tx_id` is idle on the server before part uploads begin (avoiding 55006 deadlock).
+    let defer_stream: bool = in_turn && up.reads_same_server
+
+    pool.heed()
+    defer pool.unheed()
+
+    let pipe: std.sync.Shared<UploadPipe> = std.sync.Shared.new<UploadPipe>(UploadPipe.new())
+    let local_err: Option<Error> = .None
+    let send_outcome: UploadSendOutcome = if defer_stream {
+        let ans_res: Result<Answer, Error> = try prepared.run_keeping(pool, j.limits.scan, local_mem, j.limits.dir, false, .None, .None, 0)
+        match move ans_res {
+            .Err(e) => {
+                drop_upload_pipe(move pipe)
+                fail stopped_or(e, pool)
+            }
+            .Ok(ans) => {
+                let s_cfg: client.Config = config.clone()
+                let s_name: str = server.name.clone()
+                let u_name: str = upload_name.clone()
+                let ex_tx: str = existing_tx_id.clone()
+                let outcome: UploadSendOutcome = scope {
+                    let send_box = std.sync.Mutex.new<Option<UploadSendOutcome>>(.None)
+                    let sender = fork {
+                        let res: UploadSendOutcome = run_upload_sender(pipe, s_cfg, s_name, u_name, in_turn, ex_tx, existing_slot, pool)
+                        let one: Vec<UploadSendOutcome> = [move res]
+                        send_box.with(|mut slot: Option<UploadSendOutcome>| {
+                            if one.try_pop() is .Some(v) { slot = .Some(move v) }
+                        })
+                    }
+                    let pack_res: Result<(), Error> = try pack_answer_to_pipe(mut ans, compression, local_mem, pipe, pool)
+                    ans.close()
+                    if pack_res is .Err(e) {
+                        local_err = .Some(e.clone())
+                        let _ = push_pipe(pipe, .Abort, pool)
+                        pipe.with(|p: UploadPipe| { p.close() })
+                    } else {
+                        let _ = push_pipe(pipe, .Done, pool)
+                    }
+                    sender.join_ok()
+                    send_box.into_inner() ?? UploadSendOutcome {}
+                }
+                move outcome
+            }
+        }
+    } else {
+        let up_flow: std.sync.Shared<exec.Flow> = std.sync.Shared.new<exec.Flow>(
+            exec.Flow.new(1, flow_room, "", compression, 0, UPLOAD_FLOW_MAX_BATCH)
+        )
+        // `Prepared.run_keeping` does not run speculative trials, so batches may be consumed immediately.
+        up_flow.with(|x: exec.Flow| { x.open() })
+        let s_cfg: client.Config = config.clone()
+        let s_name: str = server.name.clone()
+        let u_name: str = upload_name.clone()
+        let ex_tx: str = existing_tx_id.clone()
+        let outcome: UploadSendOutcome = scope {
+            let send_box = std.sync.Mutex.new<Option<UploadSendOutcome>>(.None)
+            let prod_box = std.sync.Mutex.new<Option<Result<Answer, Error>>>(.None)
+            let sender = fork {
+                let res: UploadSendOutcome = run_upload_sender(pipe, s_cfg, s_name, u_name, in_turn, ex_tx, existing_slot, pool)
+                let one: Vec<UploadSendOutcome> = [move res]
+                send_box.with(|mut slot: Option<UploadSendOutcome>| {
+                    if one.try_pop() is .Some(v) { slot = .Some(move v) }
+                })
+            }
+            let producer = fork {
+                let r: Result<Answer, Error> = try prepared.run_keeping(pool, j.limits.scan, local_mem, j.limits.dir, false, .None, .Some(up_flow), 0)
+                up_flow.with(|x: exec.Flow| { x.end(r is .Ok(_)) })
+                let one: Vec<Result<Answer, Error>> = [move r]
+                prod_box.with(|mut slot: Option<Result<Answer, Error>>| {
+                    if one.try_pop() is .Some(v) { slot = .Some(move v) }
+                })
+            }
+            if up_flow.with(|x: exec.Flow| -> bool { x.wait_first() }) {
+                let h: exec.Heading = up_flow.with(|x: exec.Flow| -> exec.Heading { x.heading() })
+                let sch: arrow.Schema = exec.arrow_schema_with_sql(h.names, h.types, h.shapes, h.said)
+                let schema_bytes = std.bytes.Bytes.new()
+                let sch_res: Result<(), Error> = try {
+                    let _ = arrow.write_schema_message(mut schema_bytes, sch, arrow.IpcWriteOptions { compression: compression }) catch { e => fail said("can't encode upload schema: $e") }
+                }
+                let part = std.bytes.Bytes.new()
+                let part_batches: u64 = 0
+                let part_idx: u64 = 0
+                let aborted: bool = false
+                if sch_res is .Err(e) {
+                    local_err = .Some(e.clone())
+                    aborted = true
+                    up_flow.with(|x: exec.Flow| { x.shut() })
+                } else {
+                    let drain_res: (bool, Option<Error>) = up_flow.with(|f: exec.Flow| -> (bool, Option<Error>) {
+                        loop {
+                            if pool.stopped() || pipe.with(|p: UploadPipe| -> bool { p.closed.load(.Acquire) }) {
+                                f.shut()
+                                return (true, .None)
+                            }
+                            match f.take(0) {
+                                .Some(.Batch(m)) => {
+                                    let pushed: Result<bool, Error> = try push_encoded_batch(schema_bytes.view_of(), m.head.view_of(), m.body.bytes(), mut part, mut part_batches, mut part_idx, pipe, pool)
+                                    f.give_back(move m)
+                                    match pushed {
+                                        .Ok(true) => {}
+                                        .Ok(false) => {
+                                            f.shut()
+                                            return (true, .None)
+                                        }
+                                        .Err(e) => {
+                                            f.shut()
+                                            return (true, .Some(e.clone()))
+                                        }
+                                    }
+                                }
+                                .Some(.Filed { .. }) => {}
+                                .Some(.End) => return (false, .None),
+                                .Some(.Broken) => return (true, .None),
+                                .None => {}
+                            }
+                        }
+                    })
+                    aborted = drain_res.0
+                    if drain_res.1 is .Some(e) { local_err = .Some(e.clone()) }
+                }
+                producer.join_ok()
+                let prod_opt: Option<Result<Answer, Error>> = prod_box.into_inner()
+                if move prod_opt is .Some(prod_res) {
+                    match move prod_res {
+                        .Err(e) => {
+                            if local_err is .None { local_err = .Some(e.clone()) }
+                            aborted = true
+                        }
+                        .Ok(ans) => {
+                            if !aborted && ans.rows() > 0 {
+                                let body = arrow.BatchBody.new(compression)
+                                let head = std.bytes.Bytes.new()
+                                let pack_rest: Result<bool, Error> = try pack_answer_range(ans, schema_bytes.view_of(), compression, 0, ans.rows(), mut body, mut head, mut part, mut part_batches, mut part_idx, pipe, pool)
+                                if pack_rest is .Err(e) {
+                                    local_err = .Some(e.clone())
+                                    aborted = true
+                                } else if pack_rest is .Ok(false) {
+                                    aborted = true
+                                }
+                            }
+                            ans.close()
+                        }
+                    }
+                }
+                if aborted {
+                    let _ = push_pipe(pipe, .Abort, pool)
+                    pipe.with(|p: UploadPipe| { p.close() })
+                } else {
+                    if part_batches > 0 || part_idx == 0 {
+                        if part.len() == 0 { part.push_bytes(schema_bytes.view_of()) }
+                        let _ = flush_part(mut part, mut part_batches, mut part_idx, pipe, pool)
+                    }
+                    let _ = push_pipe(pipe, .Done, pool)
+                }
+            } else {
+                // Query did not stream through Flow: join producer and pack its Answer (or fail before opening tx).
+                producer.join_ok()
+                let prod_opt: Option<Result<Answer, Error>> = prod_box.into_inner()
+                if move prod_opt is .Some(prod_res) {
+                    match move prod_res {
+                        .Err(e) => {
+                            local_err = .Some(e.clone())
+                            let _ = push_pipe(pipe, .Abort, pool)
+                            pipe.with(|p: UploadPipe| { p.close() })
+                        }
+                        .Ok(ans) => {
+                            let pack_res: Result<(), Error> = try pack_answer_to_pipe(mut ans, compression, local_mem, pipe, pool)
+                            ans.close()
+                            if pack_res is .Err(e) {
+                                local_err = .Some(e.clone())
+                                let _ = push_pipe(pipe, .Abort, pool)
+                                pipe.with(|p: UploadPipe| { p.close() })
+                            } else {
+                                let _ = push_pipe(pipe, .Done, pool)
+                            }
+                        }
+                    }
+                } else {
+                    let _ = push_pipe(pipe, .Abort, pool)
+                    pipe.with(|p: UploadPipe| { p.close() })
+                }
+            }
+            sender.join_ok()
+            send_box.into_inner() ?? UploadSendOutcome {}
+        }
+        exec.drop_flow(move up_flow)
+        move outcome
+    }
+    drop_upload_pipe(move pipe)
+
+    // 5. Reconcile pooled server slot & remote tx registration, and handle any local or upload error.
+    let sm_slot: u64 = if lake.mounts[k].target is .Server(sm) { sm.slot } else { 0 }
+    if sm_slot == 0 && send_outcome.created_slot != 0 {
+        if lake.mounts[k].target is .Server(sm) {
+            lake.mounts[k].target = .Server(ServerMount { config: sm.config.clone(), allow_http: sm.allow_http, slot: send_outcome.created_slot })
+            sm_slot = send_outcome.created_slot
+        }
+    } else if send_outcome.created_slot != 0 && send_outcome.created_slot != sm_slot {
+        close_server_slot(send_outcome.created_slot)
+    }
+    if in_turn && send_outcome.tx_id.len() > 0 {
+        register_upload_tx(mut lake, server.name, sm_slot, send_outcome.tx_id)
+    }
+
+    let first_err: Option<Error> = if send_outcome.error is .Some(se) {
+        if local_err is .Some(le) && !(se is .Scan { error: .Cancelled }) { .Some(se) } else if local_err is .Some(le) { .Some(le) } else { .Some(se) }
+    } else { local_err }
+
+    if first_err is .Some(err) {
+        if send_outcome.implicit_tx && send_outcome.tx_id.len() > 0 {
+            rollback_implicit_tx(sm_slot, config, send_outcome.tx_id)
+        } else if in_turn && send_outcome.tx_id.len() > 0 {
+            if send_outcome.parts_sent > 0 {
+                best_effort_drop_upload(sm_slot, config, send_outcome.tx_id, upload_name)
+            }
+            lake.break_turn()
+        }
+        fail stopped_or(err, pool)
+    }
+
+    if pool.stopped() {
+        if send_outcome.implicit_tx && send_outcome.tx_id.len() > 0 {
+            rollback_implicit_tx(sm_slot, config, send_outcome.tx_id)
+        } else if in_turn && send_outcome.tx_id.len() > 0 {
+            best_effort_drop_upload(sm_slot, config, send_outcome.tx_id, upload_name)
+            lake.break_turn()
+        }
+        fail .Scan { error: .Cancelled }
+    }
+
+    // 6. Execute the final statement referencing `iceblood_upload('<upload_name>')` inside `tx_id`.
+    let (sent_sql, sent_edits) = apply_upload_sql(j.text, plan, upload_name)
+    let known_tables: Vec<Vec<str>> = plan_tables(plan)
+    let known_schemas: Vec<Vec<str>> = plan.write_schemas.clone()
+    let param_bytes: Vec<u8> = if up.sent_has_params { encode_parameters(values)? } else { [] }
+
+    let ctx: exec.Context = exec.Context.new(j.limits.scan.workers)
+    if j.limits.memory != std.u64.MAX {
+        ctx.limit_memory(j.limits.memory, j.limits.dir)
+        ctx.limit_files(j.limits.scan.spilled)
+        pool.spills_to(ctx.temporary())
+    }
+    if j.limits.max_result > 0 { ctx.limit_result(j.limits.max_result) }
+
+    let rem = exec.RemoteSource {
+        server: server.name.clone(),
+        config: config.clone(),
+        pool_slot: sm_slot,
+        sql: sent_sql.clone(),
+        parameters: move param_bytes,
+        transaction: send_outcome.tx_id.clone(),
+        ids: [],
+        types: [],
+        told: true,
+        ordered: true,
+        max_streams: 1,
+        sql_types: true,
+    }
+
+    let ran: Result<(u64, Vec<u64>, exec.RemoteStats), exec.Error> = try exec.run_remote_query(mut ctx, rem, pool, .None, .None)
+    let too_large: bool = ctx.result_too_large()
+    match move ran {
+        .Err(e) => {
+            ctx.close_quickly()
+            if send_outcome.implicit_tx {
+                rollback_implicit_tx(sm_slot, config, send_outcome.tx_id)
+            } else {
+                if in_turn && e is .Remote { error: ce, .. } {
+                    note_remote_tx_error(mut lake, server.name, send_outcome.tx_id, sent_sql, ce)
+                }
+                best_effort_drop_upload(sm_slot, config, send_outcome.tx_id, upload_name)
+            }
+            if too_large { fail .ResultTooLarge }
+            if e is .Remote { error: ce, .. } {
+                fail stopped_or(client_error(ce, server.name, j.text, sent_sql, sent_edits, known_tables, known_schemas), pool)
+            }
+            fail stopped_or(located(j.text, e), pool)
+        }
+        .Ok(done) => {
+            let (table, ids, st) = move done
+            if too_large {
+                ctx.close_quickly()
+                if send_outcome.implicit_tx {
+                    rollback_implicit_tx(sm_slot, config, send_outcome.tx_id)
+                } else {
+                    best_effort_drop_upload(sm_slot, config, send_outcome.tx_id, upload_name)
+                }
+                fail .ResultTooLarge
+            }
+
+            // 7. Commit implicit transaction (preserving 08007 as Unsure; never retry), OR drop staged upload inside BEGIN.
+            if send_outcome.implicit_tx {
+                if commit_implicit_tx(sm_slot, config, send_outcome.tx_id) is .Err(ce) {
+                    ctx.close_quickly()
+                    fail commit_client_error(ce, server.name)
+                }
+            } else {
+                // Inside BEGIN: free staged upload files on the server immediately after the final statement succeeds.
+                best_effort_drop_upload(sm_slot, config, send_outcome.tx_id, upload_name)
+            }
+
+            if j.limits.whole && ctx.on_disk(table) {
+                ctx.load(table) catch { e => {
+                    ctx.close_quickly()
+                    fail located("", e)
+                } }
+                ctx.close_quickly()
+            }
+            let runner: Runner = remote_runner(move ctx, j.limits.scan)
+            let names: Vec<str> = std.mem.take(mut st.names)
+            let types: Vec<exec.Type> = std.mem.take(mut st.types)
+            let said: Vec<str> = std.mem.take(mut st.said)
+            runner.remote_stats.push(move st)
+            Answer {
+                names: move names,
+                types: move types,
+                said: move said,
+                runner: move runner,
+                table: table,
+                ids: move ids,
+            }
+        }
+    }
+}
+
+/// Formats `EXPLAIN` output for a `Route.Upload` statement without sending any request to the server:
+/// shows `Remote Query (<server>)`, the sent SQL text, and the local source query's plan below it.
+priv fn upload_explain(j: Job, of: sql.Statement, plan: RoutePlan, mut lake: Lake, pool: objstore.Pool) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Upload { server, sql: sent_sql } = plan.route else {
+        fail said("internal error: upload_explain called on non-upload route")
+    }
+    let .Some(up) = plan.upload else {
+        fail said("internal error: missing upload plan")
+    }
+    check_remote_access(lake, of, plan, true)?
+    if up.kind == .CopyFrom { may_open(lake)? }
+    let source_q: sql.Query = upload_source_query(of, j)?
+    if up.kind == .CopyFrom { source_q = strip_table_columns_placeholder(source_q) }
+    let p: Prepared = prepare_query(source_q, j.text, j.known, mut lake, pool, j.limits.scan, false, j.limits)?
+    plan_under("Remote Query (${server.name})", "$sent_sql\n${p.explain()}")
+}
+
+/// If `of` routes to `Route.Upload`, returns its offline `EXPLAIN` plan; otherwise `.None`.
+priv fn upload_explain_if(j: Job, of: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if !has_servers(lake) { return .None }
+    let inner_text: str = strip_explain_prefix(j.text)
+    if inner_text.len() == 0 { return .None }
+    let plan: RoutePlan = route_detailed(lake, inner_text, false)?
+    if !(plan.route is .Upload { .. }) { return .None }
+    .Some(upload_explain(j, of, plan, mut lake, pool)?)
+}
+
+/// Describes the `RETURNING` columns of a `Route.Upload` statement via `POST /v1/schema` using a
+/// zero-row typed placeholder subquery in place of `iceblood_upload(...)`, without running or uploading anything.
+priv fn describe_upload_returning(
+    s: sql.Statement,
+    orig_text: str,
+    known: Vec<exec.Ex>,
+    values: Vec<Value>,
+    plan: RoutePlan,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> (Vec<str>, Vec<exec.Type>, Vec<str>, Vec<Vec<tabular.Part>>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Some(k) = plan.server_idx else { fail said("internal error: missing server mount index") }
+    let .Some(up) = plan.upload else { fail said("internal error: missing upload plan") }
+    let j = Job { text: orig_text.clone(), known: known.clone(), limits: Limits {}, values: values.clone(), zone: lake.kept.zone.clone(), arrows: lake.kept.arrows, collation: lake.kept.collation.clone() }
+    let source_q: sql.Query = upload_source_query(s, j)?
+    let p: Prepared = prepare_query(source_q, orig_text, known, mut lake, pool, scan.ScanOptions {}, true, Limits {}, false)?
+    let (names, _, _) = p.columns()
+    let said: Vec<str> = p.statement.said.clone()
+    let cols: Vec<str> = []
+    for i in 0..names.len() {
+        let sql_t: str = if i < said.len() && said[i].len() > 0 && !std.text.eq_ignore_ascii_case(said[i], "NULL") { said[i].clone() } else { "VARCHAR" }
+        cols.push("CAST(NULL AS $sql_t) AS ${format_ident(names[i])}")
+    }
+    let dummy_select: str = if cols.len() > 0 { "SELECT ${std.text.join(cols, ", ")} WHERE false" } else { "SELECT 1 WHERE false" }
+    let edits: Vec<TextEdit> = plan.edits.clone()
+    if up.replace_edit_idx is .Some(idx) && idx < edits.len() {
+        edits[idx].insert = if up.kind == .Merge { "($dummy_select) AS ${format_ident(up.upload_alias)}" } else { dummy_select }
+    }
+    let desc_sql: str = apply_edits(orig_text, edits)
+    let send_vals: Vec<Value> = if up.sent_has_params { values.clone() } else { [] }
+    server_schema_columns(mut lake, k, desc_sql, orig_text, edits, send_vals, plan_tables(plan), pool)?
+}

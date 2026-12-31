@@ -491,12 +491,12 @@ def test_writes_and_transactions(tmp, srv, local_wh):
     r_ro = run_cli(f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}', READ_ONLY); INSERT INTO prod.w_test VALUES (3, 'no');")
     check("READ_ONLY attachment refuses write", r_ro.returncode != 0 and "READ_ONLY" in r_ro.stderr, r_ro.stderr)
 
-    # Cross-source write refused with Unsupported
+    # Cross-source UPDATE .. FROM local stays refused with Unsupported
     r_cross = run_cli(
-        f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); INSERT INTO prod.w_test SELECT x, 'from_local' FROM local_only;",
+        f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); UPDATE prod.w_test SET v = 'from_local' FROM local_only WHERE prod.w_test.id = local_only.x;",
         ["--folder", local_wh],
     )
-    check("cross-source write refused", r_cross.returncode != 0 and "not supported" in r_cross.stderr.lower(), r_cross.stderr)
+    check("cross-source UPDATE .. FROM local refused", r_cross.returncode != 0 and "not supported" in r_cross.stderr.lower(), r_cross.stderr)
 
     # Transaction COMMIT and ROLLBACK
     r_tx = run_cli_stdin(f"""
@@ -1449,14 +1449,20 @@ def test_fragments_and_pushdown(tmp, srv, wh, local_wh):
         (r_dml.stdout, r_dml.stderr),
     )
 
-    # Writes TO server from elsewhere stay Unsupported; snapshots/AT/maintenance stay errors in mixed queries
+    # UPDATE .. FROM / DELETE .. USING local stay Unsupported; CTAS, MERGE, and server-to-server INSERT succeed via upload
     for lbl, bad_sql in [
-        ("CTAS to server from local", "CREATE TABLE prod.bad_ctas AS SELECT * FROM local_only"),
-        ("MERGE into server from local", "MERGE INTO prod.w_test t USING local_only s ON t.id = s.x WHEN MATCHED THEN DELETE"),
-        ("INSERT to server from second server", "INSERT INTO prod.w_test SELECT grp, gname FROM s2.s2_dim"),
+        ("UPDATE server FROM local", "UPDATE prod.w_test SET v = 'x' FROM local_only WHERE prod.w_test.id = local_only.x"),
+        ("DELETE server USING local", "DELETE FROM prod.w_test USING local_only WHERE prod.w_test.id = local_only.x"),
     ]:
         rb = run_cli(att + bad_sql + ";", ["--folder", local_wh])
         check(f"{lbl} stays Unsupported", rb.returncode != 0 and "not supported" in rb.stderr.lower(), rb.stderr)
+    for lbl, ok_sql in [
+        ("CTAS to server from local", "CREATE TABLE prod.ok_ctas AS SELECT * FROM local_only"),
+        ("MERGE into server from local", "MERGE INTO prod.w_test t USING local_only s ON t.id = s.x WHEN MATCHED THEN DELETE"),
+        ("INSERT to server from second server", "INSERT INTO prod.w_test SELECT grp, gname FROM s2.s2_dim"),
+    ]:
+        ro = run_cli(att + ok_sql + ";", ["--folder", local_wh])
+        check(f"{lbl} succeeds via upload", ro.returncode == 0, ro.stderr)
 
     for lbl, bad_sql in [
         ("iceberg_snapshots on server", "SELECT * FROM iceberg_snapshots('prod.fact20k')"),

@@ -1,0 +1,127 @@
+/// Transactional Arrow IPC upload calls (`POST /v1/upload/NAME/N` and `DELETE /v1/upload/NAME`).
+namespace client
+
+/// Result of uploading one part with [[Client.put_part]].
+@derive(Copy, Eq, Show)
+pub struct UploadPartReply {
+    /// Rows accepted in this part.
+    pub rows: u64,
+    /// Total parts accepted for this upload (`part + 1`).
+    pub parts: u64,
+}
+
+/// Progress timeout for uploading a single part (matches server's 30 s + 1 s per 64 KB body budget).
+priv const UPLOAD_NS: u64 = 300_000_000_000
+
+/// Whether the server advertises transactional uploads in `GET /v1/server`'s `features`.
+pub fn ServerInfo.supports_uploads(i: ServerInfo) -> bool {
+    i.features.contains("uploads")
+}
+
+/// Whether `c` connects to a loopback address (`localhost`, `127.0.0.0/8`, or `::1`).
+pub fn Client.is_loopback(c: Client) -> bool {
+    let h: str = c.server.address.host
+    is_loopback(if h.contains(":") { "http://[$h]" } else { "http://$h" })
+}
+
+priv fn Client.upload_request(c: Client, tx_id: str, name: str, part: u64, body: [u8]) -> std.bytes.Bytes {
+    let a: view Address = c.server.address
+    let head: str = "POST ${a.base}/v1/upload/$name/$part HTTP/1.1\r\nHost: ${authority(a)}\r\nUser-Agent: iceblood\r\nAccept: application/json\r\nContent-Type: $ARROW_STREAM\r\nContent-Length: ${body.len()}\r\nIceblood-Transaction: $tx_id\r\n"
+    if c.token.len() > 0 { head = "${head}Authorization: Bearer ${c.token}\r\n" }
+    let out = std.bytes.Bytes.with_capacity(head.len() + 2 + body.len())
+    out.push_str("$head\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Uploads one complete Arrow IPC stream part `part` under `name` inside transaction `tx_id`.
+/// Fails with `Cancelled` soon after `stopped` returns true.
+pub fn Client.put_part(mut c: Client, tx_id: str, name: str, part: u64, body: [u8], stopped: || -> bool from {}) -> UploadPartReply
+    needs { client.Host } fails { Error }
+{
+    if tx_id.len() == 0 { fail Error.new(.Invalid, "uploads require a transaction id") }
+    let links: Vec<Link> = client_links(mut c, 1, true, stopped)?
+    let req_bytes: std.bytes.Bytes = c.upload_request(tx_id, name, part, body)
+    let ans_res: Result<Answer, Error> = try { exchange_one_upload(mut c, mut links[0], req_bytes.view_of(), stopped)? }
+    for l in move links { client_keep(mut c, move l) }
+    let a: Answer = ans_res?
+    if a.status >= 400 { fail read_error(a.status, a.body) }
+    let rows: u64 = try { std.json.Cursor.new(a.body).field("rows")?.as_i64()?.to_u64() } catch { _ => fail protocol("upload answer missing rows") }
+    let parts: u64 = try { std.json.Cursor.new(a.body).field("parts")?.as_i64()?.to_u64() } catch { _ => fail protocol("upload answer missing parts") }
+    UploadPartReply { rows: rows, parts: parts }
+}
+
+priv fn exchange_one_upload(mut c: Client, mut l: Link, request: [u8], stopped: || -> bool from {}) -> Answer
+    needs { client.Host } fails { Error }
+{
+    l.watch(mut c.poller, 0)?
+    l.send(mut c.poller, request)
+    let out = Answer { status: 0, body: [] }
+    let last: u64 = std.sys.Clock.now()
+    let prev_tx: u64 = l.tx_at
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if stopped() { fail cancelled_error() }
+        let now: u64 = std.sys.Clock.now()
+        if now - last > UPLOAD_NS { fail Error { kind: .Timeout, message: "the server didn't answer in time", sqlstate: "08006" } }
+        let remain: u64 = last + UPLOAD_NS - now + 1
+        let wait_ns: u64 = std.num.min(remain, HEAR_NS)
+        let _ = std.sys.Poll.wait(mut c.poller, mut events, .Some(wait_ns)) catch { _ => fail io("can't wait for the network") }
+        if events.len() == 0 { continue }
+        loop {
+            let got: Got = l.receive(mut c.poller, mut c.scratch)
+            if l.tx_at > prev_tx {
+                prev_tx = l.tx_at
+                last = std.sys.Clock.now()
+            }
+            if got is .Blocked { break }
+            last = std.sys.Clock.now()
+            if got is .Ended {
+                if l.body.framing == .Close && l.head is .Some(_) {
+                    l.body.phase = .Done
+                } else {
+                    redial(mut c, mut l, true, stopped)?
+                    l.watch(mut c.poller, 0)?
+                    l.send(mut c.poller, request)
+                    prev_tx = l.tx_at
+                    last = std.sys.Clock.now()
+                    break
+                }
+            } else if l.take_head(mut c.scratch)? {
+                let at: u64 = 0
+                while l.body.next(c.scratch.plain.view_of(), mut at)? is .Some((from, to)) {
+                    out.body.push_bytes(c.scratch.plain.view_range(from, to))
+                }
+                if out.body.len() > MAX_ANSWER { fail protocol("the answer is too long") }
+            }
+            if l.finished() {
+                if l.head is .Some(h) { out.status = h.status }
+                l.tx.clear()
+                return out
+            }
+        }
+    }
+}
+
+/// Deletes staged upload `name` inside transaction `tx_id` (`DELETE /v1/upload/NAME`).
+pub fn Client.drop_upload(mut c: Client, tx_id: str, name: str, stopped: || -> bool from {})
+    needs { client.Host } fails { Error }
+{
+    if tx_id.len() == 0 { fail Error.new(.Invalid, "uploads require a transaction id") }
+    let r = Request { method: "DELETE", path: "/v1/upload/$name", transaction: tx_id.clone() }
+    let all: Vec<Answer> = c.call_all_until([move r], stopped)?
+    let .Some(a) = all.try_pop() else { fail protocol("no answer came") }
+    if a.status >= 400 { fail read_error(a.status, a.body) }
+}
+
+/// Sends a cheap read-only query (`SELECT 1`) inside `tx_id` to keep an open transaction from hitting
+/// the server's idle timeout while a slow local source produces the next upload part.
+pub fn Client.keepalive(mut c: Client, tx_id: str, stopped: || -> bool from {})
+    needs { client.Host } fails { Error }
+{
+    if tx_id.len() == 0 { return }
+    let r = Request { method: "POST", path: "/v1/query", body: "SELECT 1", transaction: tx_id.clone() }
+    let all: Vec<Answer> = c.call_all_until([move r], stopped)?
+    let .Some(a) = all.try_pop() else { fail protocol("no answer came") }
+    if a.status >= 400 { fail read_error(a.status, a.body) }
+}
