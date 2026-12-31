@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""A UNION ALL whose first branch joins a large table to a few keys that leave a fifth of its pages.
+"""A UNION ALL whose first branch reads a stretch of every row group of a large table, which the scan before it began to read ahead.
 
 usage: S3SIM=.. skipped_pages.py ICEBLOOD.. [--rounds N] [--workers N] [--net OPTIONS] [--keep DIR]
 
-The table has 13 files of 4 row groups with position deletes, sorted by the join key in spans, so that the join's keys skip four of five pages of every
-row group. Its rows are grouped by key, in a union with a small second branch. Prints the time of each round, the requests, the longest wait of a request
-before it was sent, and the greatest number in flight by the store's log. Fails if an answer is wrong. Needs pyiceberg, pyarrow and numpy."""
+The table has 13 files of 4 row groups with position deletes, sorted by the join key, of which `picked` holds a fifth, side by side in every row group. The
+scan of `dims`, the other join's table, has no filter, so it starts to read the large table's columns beside its own. The rows are grouped by key, in a union
+with a small second branch. Prints the time of each round, the requests, the bytes, and the longest wait of a request before it was sent. Fails if an answer
+is wrong. With --keep, the data stays in DIR for the next run, beside the last output and log of the store. Needs pyiceberg, pyarrow and numpy."""
 import argparse,json,os,re,shutil,socket,statistics,subprocess,sys,tempfile,time,urllib.request
 ap=argparse.ArgumentParser(); ap.add_argument('bins',nargs='+'); ap.add_argument('--rounds',type=int,default=5)
-ap.add_argument('--workers',type=int,action='append'); ap.add_argument('--net',default='latency-us=100000&jitter-us=40000&conn-mbps=22&total-mbps=1000'); ap.add_argument('--keep'); ap.add_argument('--extra',default=''); a=ap.parse_args()
+ap.add_argument('--workers',type=int,action='append'); ap.add_argument('--net',default='latency-us=100000&jitter-us=40000&conn-mbps=22&total-mbps=1000'); ap.add_argument('--keep'); ap.add_argument('--share',type=int,default=20,help='percent of each row group that is read'); ap.add_argument('--extra',default=''); a=ap.parse_args()
 SIM=os.environ['S3SIM']; ROOT=a.keep or tempfile.mkdtemp(prefix='iceblood-skipped-'); os.environ['ICEBLOOD_TESTS']=ROOT
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
 import numpy as np
@@ -19,12 +20,14 @@ def make():
     from fx import DataFile,DataFileContent,FileFormat,R,Record,Work,mk,pa,pq
     rng=np.random.default_rng(1); schema=pa.schema([pa.field('file_path',pa.string(),False,{b'PARQUET:field_id':b'2147483546'}),pa.field('pos',pa.int64(),False,{b'PARQUET:field_id':b'2147483545'})])
     cols=lambda n: {'d':pa.array(rng.integers(0,DIMS,n)),**{f'v{i}':pa.array(rng.integers(0,1<<40,n)) for i in range(VALUES)}}
-    picked=np.sort(np.concatenate([np.arange(s*10,s*10+10) for s in rng.permutation(KEYS//10)[:KEYS//50]])); chosen=np.zeros(KEYS,bool); chosen[picked]=True
+    chosen=np.zeros(KEYS,bool)
     size=rng.integers(0,1<<30,DIMS)
     t=mk('facts',pa.table({'k':pa.array([0],pa.int64()),**cols(1)}).slice(0,0)); os.makedirs(R+'wh/facts/data',exist_ok=True)
-    paths=[]; made=[]; rows=0; total=0; per=np.zeros(KEYS,np.int64); order=rng.permutation(FILES*GROUPS*ROWS//SPAN)
+    paths=[]; made=[]; rows=0; total=0; per=np.zeros(KEYS,np.int64); order=rng.permutation(FILES*GROUPS*ROWS//SPAN).reshape(FILES,GROUPS,-1); order=np.sort(order.reshape(FILES,-1),axis=1).reshape(order.shape)
+    for x in order[:,:,5:5+a.share//2].ravel(): chosen[x*10:x*10+10]=True  # A stretch of each row group.
+    picked=np.flatnonzero(chosen)
     for i in range(FILES):
-        n=GROUPS*ROWS; spans=np.sort(order[i*n//SPAN:(i+1)*n//SPAN]); k=np.repeat(spans,SPAN)*10+rng.integers(0,10,n); v=cols(n)
+        n=GROUPS*ROWS; spans=order[i].ravel(); k=np.repeat(spans,SPAN)*10+rng.integers(0,10,n); v=cols(n)
         p=f's3://wh/facts/data/f{i}.parquet'; d=f'wh/facts/data/d{i}.parquet'; paths.append(p)
         pq.write_table(pa.table({'k':pa.array(k),**v}),R+p[5:],row_group_size=ROWS,write_page_index=True,use_dictionary=False,compression='none',data_page_size=80_000,write_batch_size=SPAN)
         at=np.flatnonzero(rng.random(n)<.02).astype(np.int64); live=np.ones(n,bool); live[at]=False; live&=chosen[k]
@@ -61,8 +64,8 @@ try:
             for r in range(a.rounds):
                 for b in a.bins[::1 if r%2 else -1]:
                     ask('reset'); x=subprocess.run([b,'--init',ROOT+'/init.sql','--workers',str(workers),'--mode','csv','--stats',*a.extra.split(),sql],capture_output=True,text=True,env=env); o=x.stdout+x.stderr
-                    open(f'/tmp/last-{os.path.basename(b)}.txt','w').write(o)
-                    open(f'/tmp/last-{os.path.basename(b)}.log','w').write(ask('log','GET'))
+                    open(f'{ROOT}/last-{os.path.basename(b)}.txt','w').write(o)
+                    open(f'{ROOT}/last-{os.path.basename(b)}.log','w').write(ask('log','GET'))
                     if x.returncode or f'{ROWS_LEFT},{TOTAL}' not in x.stdout: print('WRONG',o[:600],'not',ROWS_LEFT,TOTAL); bad+=1; continue
                     n=o[o.index('TransportStats'):]; g=lambda k: int(re.search(rf'\b{k}: (\d+)',n)[1])
                     runs[b].append((int(re.findall(r'time_us=(\d+)',o)[-1])/1000,g('requests'),g('bytes')/1e6,g('send_wait_ns')/1e6))
