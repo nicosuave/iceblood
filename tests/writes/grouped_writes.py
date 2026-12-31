@@ -146,6 +146,17 @@ try:
     if pb_shapes[0] != pb_shapes[1]:
         sys.exit(f"PARTITION_BY non-deterministic: {pb_shapes}")
 
+    # Files sorted by the key in small row groups: groups that go on in the next row group are kept apart, texts included.
+    inp = f"{W}/sorted_in.parquet"
+    D.execute(f"copy (select (r / 2)::bigint as k, 't' || (r % 53) as t, r % 11 as v from range(60000) x(r)) to '{inp}' (row_group_size 5000)")
+    for workers in (1, 4):
+        q_st = f"select k, count(*) as n, max(t) as hi, min(t) as lo, max(v) as v from '{inp}' group by k"
+        out_st = f"{W}/sorted_texts.parquet"
+        run_ib(f"copy ({q_st}) to '{out_st}' (row_group_size 5000)", workers=workers)
+        compare_parquet("sorted_texts", f"read_parquet('{out_st}')", q_st, ["k", "n", "hi", "lo", "v"])
+        os.remove(out_st)
+    os.remove(inp)
+
     # Unsorted grouping under --memory 200 (light spill on small data, 16 workers).
     out_sp = f"{W}/unsorted_mem200.parquet"
     q_sp = f"select k1, kt, sum(v) as sv, min(sv) as ms from {BASE} group by k1, kt"
