@@ -65,12 +65,15 @@ ASK={
  'strings of a join':"select count(*),max(length(x)) from (select 'k'||(a.i*4000+b.j) x from range(10000) a(i) join range(4000) b(j) on 'k'||(a.i*4000+b.j)>'k5')",
  'arg_max by two':"select g,arg_max('v'||i*j,(i+j,j)) from (select i%6 g,i,j from range(10000) a(i) join range(1000) b(j) on i+j>=0) group by g order by g",
  'functions of texts':f"with x as materialized (select distinct s,v%4 v from {lst(SHORT[:3])}) select (select max(v) from x),count(*),{','.join(f"max(replace(s,'-','{c}'))" for c in 'abcdefghijklmnop')} from x",
+ 'chain of tables':f"with a as materialized (select k,v,s,v%7 b,v%11 c,v%13 d,v%17 e,v+1 f,v+2 g,v+3 h from {lst(SHORT[:3])}), t as (select i n,range(i%3) xs,'name '||i name from range(1000) r(i)), x as (select a.*,name,unnest(xs) y from a join t on n=v%1000), z as (select x.*,tag from x join (select i y,'tag '||i tag from range(3) r(i)) using (y)) select count(*),sum(len(l)),max(l[1].f) from (select k,s,list({{v:v,b:b,c:c,d:d,e:e,f:f,g:g,h:h,name:name,tag:tag}} order by v) l from z group by k,s)",
  'join':f'select count(*),max(a.s) from {T} a join {T} b on a.k=b.k and a.v<b.v',
  'wide join':f"with x as (select id,j from {W}), y as (select * from x union all select id+1000000,j from x) select sum(length(y.j)),sum(cast(json_extract(z.j,'$.a') as bigint)) from y left join (select * from x where id%8=0) z on y.id=z.id",
 }
 # These run with that many workers and that limit. There are only as many threads as processors, but where rows are few for each worker, none keeps
 # what a function returned for each string of the table.
 MANY={'functions of texts':(64,2100)}
+# Without a limit these take no more than that: the rows of a table leave once its last reader is done.
+FREE={'chain of tables':3150}
 # The one list stays in memory.
 HUGE=('list',f'select length(string_agg(s,\',\' order by v)) from {T}',100)
 
@@ -96,6 +99,7 @@ try:
             free=run(b,sql,workers=workers); held=run(b,sql,'--memory',str(limit),workers=workers); wrong=[]
             if free[2] or held[2]: wrong.append('failed: '+(free[1] if free[2] else held[1]).strip().split('\n')[-1])
             elif free[0]!=held[0]: wrong.append('another answer')
+            if free[3]>FREE.get(name,1e9): wrong.append(f'OVER {FREE[name]} without a limit')
             if held[3]>limit+a.slack: wrong.append(f'OVER {limit}')
             bad+=len(wrong); print(f'{name:22}{free[3]:8.0f} MB {free[4]:5.1f}s{held[3]:8.0f} MB {held[4]:5.1f}s  {"; ".join(wrong)}',flush=True)
         if a.only: continue

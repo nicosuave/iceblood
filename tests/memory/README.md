@@ -7,7 +7,8 @@ python tests/memory/peak.py ./iceblood [--memory 700] [--slack 150] [--only 'wid
 `peak.py` runs scans, aggregations, `count(DISTINCT)`, grouped `list()` and `string_agg`, a window, and joins over synthetic Parquet files served by HTTP, once without
 a limit and once with `--memory`. It samples `RssAnon` from `/proc` every 2 ms and fails if the peak is over the limit plus the
 slack, if the answers differ, or if a query that can't spill (one `string_agg` over 16M strings) isn't refused with an out-of-memory
-error. Linux only. About two minutes, and 2 GB of memory.
+error. Text functions over nearly unique strings run with 64 workers, and a chain of joined tables also has a most without a limit.
+Linux only. About two minutes, and 2 GB of memory.
 
 ```sh
 python tests/memory/limits.py ./iceblood results.jsonl --tpch LAKE --tpcds LAKE [--clickbench queries.sql HITS] --memory 1000 2000 [--only h1 ds23 cb33] [--report]
