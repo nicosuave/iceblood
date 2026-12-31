@@ -291,6 +291,9 @@ pub struct Worker {
     priv hand: Hand = Hand {},
     /// Whether batches with many matches go to other workers, and those that will, see [[Parcel]].
     priv sharing: bool = false,
+    /// Whether this worker runs a small table alone while other workers are idle, and rows emitted by joins so far.
+    priv lone: bool = false,
+    priv joined_rows: u64 = 0,
     priv aside: Vec<Parcel> = [],
     priv aside_bytes: u64 = 0,
     priv aside_cap: u64 = 0,
@@ -603,6 +606,8 @@ pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
     let p: view Prog = cx.progs[w.branch]
     let has_skips: bool = p.skips.len() > 0 && b.tested.len() > 0
     let i: u64 = pc
+    // Whether what was handed over isn't copied yet.
+    let waits: bool = false
     while i < stop {
         if n == 0 || w.error is .Some(_) {
             if w.ticks.len() > 0 { w.tick_from(p, i) }
@@ -617,11 +622,25 @@ pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
             } else { false }
             if skipped { continue }
         }
-        if i == p.handed.from && p.handed.takes && p.handed.to <= stop && w.take_hand(p, n) {
+        if i == p.handed.from && p.handed.takes && p.handed.to <= stop && w.has_hand(n) {
             i = p.handed.to
+            waits = i + NULL_CHECK <= stop && p.null_checks.contains(i)
+            if !waits { w.take_hand(p, n) }
             continue
         }
         if i == p.handed.to && p.handed.gives { w.keep_hand(p, n) }
+        if p.null_checks.len() > 0 && i + NULL_CHECK <= stop && p.null_checks.contains(i) {
+            if w.drop_nulls(p, b, i, n, waits) is .Some(k) {
+                n = k
+                i += NULL_CHECK
+                waits = false
+                continue
+            }
+        }
+        if waits {
+            w.take_hand(p, n)
+            waits = false
+        }
         let x: view Ins = p.ins[i]
         i += 1
         if drops_rows(x.op) { w.all_rows = false }
@@ -813,9 +832,9 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
         least = 0
         most = std.u64.MAX
     }
-    if w.sharing && n > 0 && !few { if cx.progs[w.branch].loads[j] is .Some(load) {
+    if w.heavy == 0 && w.sharing && n > 0 && !few && w.aside_bytes < w.aside_cap && (run.spans is .Some(_) || !ix.unique) { if cx.progs[w.branch].loads[j] is .Some(load) {
         let pairs: u64 = if run.spans is .Some(_) { w.stretches.places(n) } else { count_pairs(ix.starts, room.key[0..n]) }
-        if pairs >= PARCEL_PAIRS && pairs >= n * PARCEL_MATCHES {
+        if (pairs >= PARCEL_PAIRS && pairs >= n * PARCEL_MATCHES) || (w.lone && w.joined_rows >= PARCEL_PAIRS && pairs >= PAIRS_AT_ONCE) {
             w.rooms[j] = move room
             w.put_aside(cx, b, names, pc - 1, j, load, n, pairs)
             return
@@ -833,6 +852,10 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
         // One batch can have billions of pairs.
         if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
         if w.error is .Some(_) { break }
+        if mid is .Some(m) {
+            if m.stop is .Some(st) && is_set(st) { break }
+            if m.goal is .Some(g) && has_enough(cx.progs[w.branch], g.rows) { break }
+        }
         while k < PAIRS_AT_ONCE && (i < n || next < last) {
             if next == last {
                 let g: i64 = room.key[i]
@@ -1006,7 +1029,12 @@ pub fn Worker.pass_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>
     std.mem.swap<Vec<i64>>(mut room.near, mut w.near)
     std.mem.swap<Stretches>(mut room.stretches, mut w.stretches)
     let from: u64 = 0
+    if w.lone && x.op is .Pairs(_) { w.joined_rows = std.u64.saturating_add(w.joined_rows, room.pair.len()) }
     while from < room.pair.len() && w.error is .None {
+        if mid is .Some(m) {
+            if m.stop is .Some(st) && is_set(st) { break }
+            if m.goal is .Some(g) && has_enough(cx.progs[w.branch], g.rows) { break }
+        }
         let k: u64 = std.num.min(PAIRS_AT_ONCE, room.pair.len() - from)
         let _ = std.slice.copy_from<i64>(mut w.regs[pr].vals.slice_mut(0, k), room.pair[from..from + k])
         let _ = std.slice.copy_from<i64>(mut w.regs[rr].vals.slice_mut(0, k), room.row[from..from + k])
@@ -1040,6 +1068,15 @@ pub fn Worker.pass_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
     if mid is .Some(m) {
         let before: u64 = w.batch_fed
         let _ = w.exec(cx, halt, b, names, x.end, end, n, m.maps, mid)
+        if m.goal is .Some(g) && end == cx.progs[w.branch].ins.len() && w.batch_fed > w.reported_fed {
+            let p: view Prog = cx.progs[w.branch]
+            if p.sink is .Top || (p.sink is .Collect && p.order.len() > 0) {
+                if p.order.len() > 0 { w.share_cutoff(cx, g, x.end) }
+                let more: u64 = w.batch_fed - w.reported_fed
+                w.reported_fed = w.batch_fed
+                w.share_goal(p, g.rows, g.bar, more)
+            }
+        }
         if x.op is .Spread(_) {
             w.spread_rows += std.num.max(n, w.batch_fed - before)
             if w.spread_rows >= SPREAD_CHECK * 2 && end == cx.progs[w.branch].ins.len() {
@@ -3031,7 +3068,8 @@ priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [par
     s.recounted = b.screened && shared.cx.progs[s.branch].rerun
     s.aside_cap = shared.yard.room()
     s.aside_bytes = 0
-    s.sharing = s.aside_cap > 0
+    let p_top_limit: bool = shared.cx.progs[s.branch].sink is .Top && shared.cx.progs[s.branch].order.len() == 0
+    s.sharing = s.aside_cap > 0 && (!p_top_limit || !shared.yard.waits())
     if shared.outlet is .Some(o) {
         if o.lines_up(shared.cx.progs[s.branch]) {
             s.in_run = true
@@ -3075,8 +3113,10 @@ priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [par
     }
     if s.ticks.len() > 0 { s.tick(s.ticks.len() - 1, 0) }
     if s.aside.len() > 0 {
+        let pushed: u64 = s.aside.len()
         shared.yard.store(std.mem.replace<Vec<Parcel>>(mut s.aside, []))
         s.aside_bytes = 0
+        shared.crew.wake_some(pushed)
     }
 }
 

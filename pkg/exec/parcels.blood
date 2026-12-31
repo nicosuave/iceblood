@@ -12,6 +12,8 @@ namespace exec
 /// The matches of a batch that are worth the copy, in all and for each row.
 priv const PARCEL_PAIRS: u64 = 32_768
 priv const PARCEL_MATCHES: u64 = 8
+/// Smallest target slice size when dividing a join parcel across workers.
+priv const MIN_JOIN_SHARE: u64 = PAIRS_AT_ONCE
 /// Elements of a spread batch that are worth sharing across workers.
 priv const SPREAD_PARCEL_PAIRS: u64 = 65_536
 /// Smallest target slice size when dividing a spread parcel across workers.
@@ -54,9 +56,16 @@ priv enum SpreadSlice {
     Elems { row: u64, from: u64, to: u64, off: u64, end_off: u64 }
 }
 
+/// One slice of a deferred join [[Parcel]]: a range of pairs or a range of probe rows.
+@derive(Copy)
+pub enum JoinSlice {
+    Pairs(Option<(u64, u64)>)
+    Rows { from: u64, to: u64 }
+}
+
 @derive(Copy)
 priv enum YardJob {
-    Join { parcel: u64, share: Option<(u64, u64)> }
+    Join { parcel: u64, slice: JoinSlice }
     Spread { parcel: u64, slice: SpreadSlice }
 }
 
@@ -164,7 +173,7 @@ pub fn Yard.take(y: Yard, branch: u64) -> Option<Parcel> {
     if y.bytes.load(.Relaxed) == 0 { return .None }
     let got: Option<Parcel> = y.all.with(|mut all: Vec<Parcel>| -> Option<Parcel> {
         for i in 0..all.len() {
-            if all[i].branch != branch || all[i].pairs > HEAVY_PAIRS { continue }
+            if all[i].branch != branch || all[i].pairs > SHARED_PAIRS { continue }
             all.swap(i, all.len() - 1)
             return all.try_pop()
         }
@@ -195,7 +204,7 @@ pub struct Load {
 /// where a join never repeats rows.
 pub fn Compiler.loads(c: Compiler, made: Vec<u64>, read: Vec<u64>) -> Vec<Option<Load>> {
     let out: Vec<Option<Load>> = [.None for _ in c.p.joins]
-    if c.p.sink is .Top || c.p.order.len() > 0 || c.p.keeps.len() > 0 || c.p.in_order() { return out }
+    if c.p.in_order() || c.p.ordered is .Some(_) || c.p.keeps.len() > 0 { return out }
     let rows: u32 = c.p.rows
     for i in 0..c.p.ins.len() {
         let .Pairs(k) = c.p.ins[i].op else { continue }
@@ -210,7 +219,7 @@ pub fn Compiler.loads(c: Compiler, made: Vec<u64>, read: Vec<u64>) -> Vec<Option
                     if x.args[0] != rows && before[x.args[0].to_u64()] { able = false }
                     if !load.cols.contains(col) { load.cols.push(col) }
                 }
-                .Fetch { from: .Tree(_), .. } | .Fetch { from: .Chunk, .. } | .Fetch { from: .Piece(_), .. } | .Fetch { from: .Spread(_), .. } | .Slot { .. } | .Spread(_) | .Each(_) => { able = false }
+                .Fetch { from: .Tree(_), .. } | .Fetch { from: .Chunk, .. } | .Fetch { from: .Spread(_), .. } | .Slot { .. } | .Spread(_) | .Each(_) => { able = false }
                 _ => {}
             }
         }
@@ -234,6 +243,7 @@ pub fn Compiler.spread_loads(c: Compiler, made: Vec<u64>, read: Vec<u64>) -> Vec
         let s: view Spread = c.p.spreads[k]
         if s.bits { continue }
         let before: Vec<bool> = [made[r] != std.u64.MAX && (made[r] < i || r == rows.to_u64()) for r in 0..read.len()]
+        let origin: Vec<u32> = [r.to_u32() for r in 0..read.len()]
         let load = Load { regs: [], cols: [] }
         let able: bool = true
         if s.slot is .Some((t, _)) {
@@ -248,25 +258,29 @@ pub fn Compiler.spread_loads(c: Compiler, made: Vec<u64>, read: Vec<u64>) -> Vec
         }
         for x in c.p.ins[i..] {
             match x.op {
+                .Fetch { from: .Reg(r), .. } => { origin[x.dst.to_u64()] = origin[r.to_u64()] }
                 .Fetch { from: .Batch, col, .. } => {
-                    if x.args[0] != rows && before[x.args[0].to_u64()] { able = false }
+                    let at: u32 = origin[x.args[0].to_u64()]
+                    if at != rows && before[at.to_u64()] { able = false }
                     if !load.cols.contains(col) { load.cols.push(col) }
                 }
                 .Fetch { from: .Chunk, col, .. } => {
-                    if x.args[0] != rows && before[x.args[0].to_u64()] { able = false }
+                    let at: u32 = origin[x.args[0].to_u64()]
+                    if at != rows && before[at.to_u64()] { able = false }
                     if !load.chunks.contains(col) { load.chunks.push(col) }
                 }
                 .Fetch { from: .Tree(t), .. } | .Slot { tree: t, .. } => {
                     if c.p.trees[t].by == .Batch {
                         if !load.trees.contains(t) { load.trees.push(t) }
-                        if x.args[0] == rows && !load.by_row.contains(t) { load.by_row.push(t) }
-                        let at: u32 = if x.op is .Slot { ask: .Place, .. } { x.args[1] } else { x.args[0] }
+                        if origin[x.args[0].to_u64()] == rows && !load.by_row.contains(t) { load.by_row.push(t) }
+                        let at: u32 = origin[(if x.op is .Slot { ask: .Place, .. } { x.args[1] } else { x.args[0] }).to_u64()]
                         if at != rows && before[at.to_u64()] && !(c.p.meta[at.to_u64()].names is .Slot { .. }) { load.by_element = true }
                     } else if c.p.trees[t].by == .Worker { able = false }
                 }
                 .Fetch { from: .Spread(k0), col, .. } => {
-                    if k0 != k && before[x.args[0].to_u64()] {
-                        let entry: (u64, u64, u32) = (k0, col, x.args[0])
+                    let at: u32 = origin[x.args[0].to_u64()]
+                    if k0 != k && before[at.to_u64()] {
+                        let entry: (u64, u64, u32) = (k0, col, at)
                         if !load.spreads.any(|e: (u64, u64, u32)| -> bool { e.0 == entry.0 && e.1 == entry.1 && e.2 == entry.2 }) { load.spreads.push(entry) }
                     }
                 }
@@ -448,6 +462,7 @@ pub fn Worker.put_aside(mut w: Worker, cx: Context, b: scan.Batch, names: [parqu
     let out = Parcel {
         branch: w.branch, at: at, n: n, pairs: if splits(p.joins[j].kind, p.ins[at].cond is .Some(_)) { pairs } else { 0 }, regs: [], names: [parquet.StrTable.gone() for _ in names], own: [parquet.StrTable.gone() for _ in w.own], bytes: 0,
         batch: scan.Batch { n: n, file: b.file, sel: [], ints: [[] for _ in b.ints], high: [[] for _ in b.ints], ids: [[] for _ in b.ints], has_nulls: Vec.filled<bool>(b.ints.len(), false), valid: [[] for _ in b.ints] },
+        piece: w.piece,
     }
     for r in load.regs {
         let x: Reg = w.regs[r.to_u64()].first(n)
@@ -696,7 +711,7 @@ pub fn Worker.try_defer_spread(mut w: Worker, cx: Context, b: scan.Batch, names:
     let .Some(load) = cx.progs[w.branch].spread_loads[k] else { return .Local }
     let est: u64 = w.estimate_spread_bytes(cx, b, names, s, load, n)
     if w.aside_bytes + est <= w.aside_cap {
-        let parcel: Parcel = w.build_spread_parcel(cx, b, names, pc, k, load, 0, n, pairs, move row_counts, n)
+        let parcel: Parcel = build_spread_parcel(w, cx, b, names, pc, k, load, 0, n, pairs, move row_counts, n)
         w.aside_bytes += parcel.bytes
         w.aside.push(move parcel)
         return .Deferred
@@ -762,7 +777,7 @@ pub fn Worker.stream_spread_chunks(mut w: Worker, cx: Context, halt: std.sync.At
         while cur < n && pushed + 1 < cx.workers {
             let (to, c_pairs, c_bytes) = next_stream_chunk(w, cx, names, s, load, plan, cur, n, pair_cap, byte_cap)
             if to >= n || c_pairs > HEAVY_PAIRS || c_bytes > yard.room() || yard.queued() + c_bytes > queue_cap { break }
-            let parcel: Parcel = w.build_spread_parcel(cx, b, names, pc, k, load, cur, to, c_pairs, plan.row_counts[cur..to].to_vec(), n)
+            let parcel: Parcel = build_spread_parcel(w, cx, b, names, pc, k, load, cur, to, c_pairs, plan.row_counts[cur..to].to_vec(), n)
             yard.store([move parcel])
             pushed += 1
             cur = to
@@ -776,7 +791,7 @@ pub fn Worker.stream_spread_chunks(mut w: Worker, cx: Context, halt: std.sync.At
 }
 
 /// Builds a spread [[Parcel]] covering outer rows `[r_from, r_to)` of an `orig_n`-row batch.
-priv fn Worker.build_spread_parcel(w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], at: u64, k: u64, load: Load, r_from: u64, r_to: u64, pairs: u64, move row_counts: Vec<u64>, orig_n: u64) -> Parcel {
+priv fn build_spread_parcel(w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], at: u64, k: u64, load: Load, r_from: u64, r_to: u64, pairs: u64, move row_counts: Vec<u64>, orig_n: u64) -> Parcel {
     let p: view Prog = cx.progs[w.branch]
     let m: u64 = r_to - r_from
     let out = Parcel {
@@ -933,23 +948,41 @@ priv fn Worker.load_own_slice(mut w: Worker, r: u64, d: u64, src: Reg, other: pa
     kept
 }
 
-/// Goes on with a join parcel, or with those of its matches that `share` says.
+/// Goes on with a join parcel, or with those of its matches or probe rows that `slice` says.
 @overflow(wrap)
-pub fn Worker.unpack(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>, sets: DistinctSets, outlet: Option<view Outlet>, spill: Option<view SpillOut>, p: Parcel, share: Option<(u64, u64)>) {
+pub fn Worker.unpack(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>, sets: DistinctSets, outlet: Option<view Outlet>, spill: Option<view SpillOut>, p: Parcel, slice: JoinSlice, goal: Option<view Goal> = .None, stop: Option<view std.sync.Atomic<bool>> = .None) {
     if halt.load(.Relaxed) { return w.stop(.Scan { error: .Cancelled }) }
+    if stop is .Some(st) && is_set(st) { return }
     let prog: view Prog = cx.progs[w.branch]
+    if goal is .Some(g) && has_enough(prog, g.rows) { return }
     if w.ticks.len() > 0 { w.clock = std.perf.now_ns() }
     // Its strings have numbers of their own.
     w.renumbered(cx)
     w.next_texts(cx)
+    let (row_from, row_to, share): (u64, u64, Option<(u64, u64)>) = match slice {
+        .Pairs(s) => (0, p.n, s),
+        .Rows { from, to } => (from, to, .None),
+    }
+    let m: u64 = row_to - row_from
     for (r, x) in p.regs {
-        w.regs[r.to_u64()].start_with(x)
+        if row_from == 0 && row_to == p.n {
+            w.regs[r.to_u64()].start_with(x)
+        } else {
+            w.regs[r.to_u64()].start_with_slice(x, row_from, row_to)
+        }
         let .Own(d) = prog.meta[r.to_u64()].names else { continue }
-        let _ = w.load_own_slice(r.to_u64(), d, x, p.own[d], 0, p.n)
+        let _ = w.load_own_slice(r.to_u64(), d, x, p.own[d], row_from, row_to)
     }
     let at: u64 = prog.rows.to_u64()
     w.regs[at].reset()
-    for i in 0..p.n { w.regs[at].vals[i] = i.to_i64() }
+    if p.rows.len() > 0 {
+        for i in 0..m { w.regs[at].vals[i] = p.rows[row_from + i] }
+    } else {
+        for i in 0..m { w.regs[at].vals[i] = (row_from + i).to_i64() }
+    }
+    w.piece = p.piece
+    w.all_rows = false
+    w.lone = false
     w.share = share
     w.turn = share
     w.sharing = false
@@ -957,14 +990,24 @@ pub fn Worker.unpack(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, ti
     w.batch_fed = 0
     w.reported_fed = 0
     w.spread_rows = 0
-    if prog.needs_mid_batch(cx.disk.memory, outlet is .Some(_)) {
-        let mid = MidBatch { tight: tight, sets: .Some(sets), outlet: outlet, goal: .None, spill: spill }
-        let _ = w.exec(cx, halt, p.batch, p.names, p.at, prog.ins.len(), p.n, .None, .Some(mid))
+    if prog.needs_mid_batch(cx.disk.memory, outlet is .Some(_)) || goal is .Some(_) || stop is .Some(_) {
+        let mid = MidBatch { tight: tight, sets: .Some(sets), outlet: outlet, goal: goal, spill: spill, stop: stop }
+        let _ = w.exec(cx, halt, p.batch, p.names, p.at, prog.ins.len(), m, .None, .Some(mid))
     } else {
-        let _ = w.exec(cx, halt, p.batch, p.names, p.at, prog.ins.len(), p.n)
+        let _ = w.exec(cx, halt, p.batch, p.names, p.at, prog.ins.len(), m)
     }
     w.share = .None
     w.turn = .None
+    if goal is .Some(g) {
+        if prog.sink is .Top || (prog.sink is .Collect && prog.order.len() > 0) {
+            if prog.order.len() > 0 { w.share_cutoff(cx, g) }
+            let more: u64 = w.batch_fed - w.reported_fed
+            w.reported_fed = w.batch_fed
+            w.share_goal(prog, g.rows, g.bar, more)
+        } else if prog.leading is .Some(_) {
+            share_leading(mut w, cx, g)
+        } else if prog.one_extreme() { w.share_extreme(g.bar) }
+    }
     let near: bool = is_set(tight)
     if outlet is .Some(o) { w.hand_over(cx, o, near) } else {
         w.share_pairs(cx, sets, near)
@@ -978,7 +1021,7 @@ pub fn Worker.unpack(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, ti
 
 /// Goes on with one row or element slice of a spread parcel.
 @overflow(wrap)
-priv fn Worker.unpack_spread(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>, sets: DistinctSets, outlet: Option<view Outlet>, spill: Option<view SpillOut>, p: Parcel, slice: SpreadSlice) {
+priv fn unpack_spread(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>, sets: DistinctSets, outlet: Option<view Outlet>, spill: Option<view SpillOut>, p: Parcel, slice: SpreadSlice) {
     if halt.load(.Relaxed) { return w.stop(.Scan { error: .Cancelled }) }
     let prog: view Prog = cx.progs[w.branch]
     let .Some(k) = p.spread else { return }
@@ -1203,13 +1246,15 @@ priv fn build_spread_jobs(pi: u64, p: Parcel, cx: Context, prog: Prog, chunk_tar
 /// Runs a parcel while the scan has nothing for this worker. Gives false if there is none.
 pub fn Worker.help_out(mut w: Worker, shared: Work) -> bool {
     if w.error is .Some(_) { return false }
+    let g: view Goal = shared.goals[shared.goal(w.branch)]
+    if has_enough(shared.cx.progs[w.branch], g.rows) { return false }
     let .Some(p) = shared.yard.take(w.branch) else { return false }
     let bytes: u64 = p.bytes
     if !w.ready { w = Worker.new(shared.cx, w.branch) }
     if p.spread is .Some(_) {
-        w.unpack_spread(shared.cx, shared.halt, shared.tight, shared.sets, shared.outlet, shared.spill, p, .Rows { from: 0, to: p.n })
+        unpack_spread(mut w, shared.cx, shared.halt, shared.tight, shared.sets, shared.outlet, shared.spill, p, .Rows { from: 0, to: p.n })
     } else {
-        w.unpack(shared.cx, shared.halt, shared.tight, shared.sets, shared.outlet, shared.spill, p, .None)
+        w.unpack(shared.cx, shared.halt, shared.tight, shared.sets, shared.outlet, shared.spill, p, .Pairs(.None), .Some(g))
     }
     shared.yard.release(bytes)
     true
@@ -1230,9 +1275,15 @@ pub fn Context.clear_yard(cx: Context, left: Vec<Parcel>, move done: Vec<Worker>
     if left.len() == 0 || ws.any(|w: Worker| -> bool { w.error is .Some(_) }) { return ws }
     for b in 0..cx.progs.len() {
         let total_spread: u64 = 0
-        for p in left { if p.branch == b && p.spread is .Some(_) { total_spread += p.pairs } }
+        let total_join: u64 = 0
+        for p in left {
+            if p.branch != b { continue }
+            if p.spread is .Some(_) { total_spread += p.pairs } else if p.pairs > 0 { total_join += p.pairs }
+        }
         let lo: u64 = std.num.min(MIN_SPREAD_SHARE, SHARED_PAIRS)
         let target: u64 = std.num.clamp(total_spread / std.num.max(cx.workers * 4, 1), lo, SHARED_PAIRS)
+        let join_lo: u64 = std.num.min(MIN_JOIN_SHARE, SHARED_PAIRS)
+        let join_target: u64 = std.num.clamp(total_join / std.num.max(cx.workers * 8, 1), join_lo, SHARED_PAIRS)
         let jobs: Vec<YardJob> = []
         for i in 0..left.len() {
             if left[i].branch != b { continue }
@@ -1240,47 +1291,81 @@ pub fn Context.clear_yard(cx: Context, left: Vec<Parcel>, move done: Vec<Worker>
                 build_spread_jobs(i, left[i], cx, cx.progs[b], target, mut jobs)
                 continue
             }
-            if left[i].pairs <= HEAVY_PAIRS {
-                jobs.push(.Join { parcel: i, share: .None })
+            if left[i].pairs == 0 {
+                if left[i].n >= 2 {
+                    let slices: u64 = std.num.min(left[i].n, std.num.max(cx.workers * 8, 1))
+                    for k in 0..slices {
+                        let r0: u64 = k * left[i].n / slices
+                        let r1: u64 = (k + 1) * left[i].n / slices
+                        if r0 < r1 { jobs.push(.Join { parcel: i, slice: .Rows { from: r0, to: r1 } }) }
+                    }
+                } else {
+                    jobs.push(.Join { parcel: i, slice: .Pairs(.None) })
+                }
                 continue
             }
-            for k in 0..(left[i].pairs + SHARED_PAIRS - 1) / SHARED_PAIRS { jobs.push(.Join { parcel: i, share: .Some((k * SHARED_PAIRS, (k + 1) * SHARED_PAIRS)) }) }
+            if left[i].pairs <= join_target {
+                jobs.push(.Join { parcel: i, slice: .Pairs(.None) })
+                continue
+            }
+            for k in 0..(left[i].pairs + join_target - 1) / join_target { jobs.push(.Join { parcel: i, slice: .Pairs(.Some((k * join_target, (k + 1) * join_target))) }) }
         }
         if jobs.len() == 0 { continue }
         let (mine, rest): (Vec<Worker>, Vec<Worker>) = ([], [])
         for w in move ws { if w.branch == b { mine.push(move w) } else { rest.push(move w) } }
-        let n_w: u64 = std.num.min(cx.workers, jobs.len())
-        while mine.len() < n_w { mine.push(Worker.new(cx, b)) }
-        let keep_order: bool = cx.progs[b].sink is .Collect && cx.progs[b].order.len() == 0 && outlet is .None
-        if keep_order {
-            let total_w: u64 = mine.len()
-            let total_j: u64 = jobs.len()
-            std.tasks.par_for_chunks_mut<Worker>(mut mine.slice_mut(0, total_w), 1, |k: u64, mut some: [Worker]| {
-                let from: u64 = k * total_j / total_w
-                let to: u64 = (k + 1) * total_j / total_w
-                for i in from..to {
-                    if some[0].error is .Some(_) { break }
-                    match jobs[i] {
-                        .Join { parcel, share } => { some[0].unpack(cx, halt, tight, sets, outlet, spill, left[parcel], share) }
-                        .Spread { parcel, slice } => { some[0].unpack_spread(cx, halt, tight, sets, outlet, spill, left[parcel], slice) }
+        let local_goal: Goal = new_goal()
+        let already: u64 = 0
+        for w in mine { already = std.u64.saturating_add(already, w.fed) }
+        local_goal.rows.store(already, .Relaxed)
+        let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        if !has_enough(cx.progs[b], local_goal.rows) {
+            let n_w: u64 = std.num.min(cx.workers, jobs.len())
+            while mine.len() < n_w { mine.push(Worker.new(cx, b)) }
+            let keep_order: bool = cx.progs[b].joins.len() == 0 && cx.progs[b].sink is .Collect && cx.progs[b].order.len() == 0 && outlet is .None
+            let use_goal: bool = cx.progs[b].sink is .Top || cx.progs[b].order.len() > 0 || cx.progs[b].leading is .Some(_) || cx.progs[b].one_extreme()
+            if keep_order {
+                let total_w: u64 = mine.len()
+                let total_j: u64 = jobs.len()
+                std.tasks.par_for_chunks_mut<Worker>(mut mine.slice_mut(0, total_w), 1, |k: u64, mut some: [Worker]| {
+                    let from: u64 = k * total_j / total_w
+                    let to: u64 = (k + 1) * total_j / total_w
+                    for i in from..to {
+                        if some[0].error is .Some(_) || failed.load(.Relaxed) { break }
+                        if use_goal && has_enough(cx.progs[b], local_goal.rows) { break }
+                        match jobs[i] {
+                            .Join { parcel, slice } => { some[0].unpack(cx, halt, tight, sets, outlet, spill, left[parcel], slice, if use_goal { .Some(local_goal) } else { .None }, .Some(failed)) }
+                            .Spread { parcel, slice } => { unpack_spread(mut some[0], cx, halt, tight, sets, outlet, spill, left[parcel], slice) }
+                        }
+                        if some[0].error is .Some(_) {
+                            failed.store(true, .Relaxed)
+                            break
+                        }
+                        some[0].write_out(cx, spill)
                     }
-                    some[0].write_out(cx, spill)
-                }
-            })
-        } else {
-            let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-            std.tasks.par_for_chunks_mut<Worker>(mut mine.slice_mut(0, mine.len()), 1, |_k: u64, mut some: [Worker]| {
-                while some[0].error is .None {
-                    let i: u64 = next.fetch_add(1u64, .Relaxed)
-                    if i >= jobs.len() { break }
-                    match jobs[i] {
-                        .Join { parcel, share } => { some[0].unpack(cx, halt, tight, sets, outlet, spill, left[parcel], share) }
-                        .Spread { parcel, slice } => { some[0].unpack_spread(cx, halt, tight, sets, outlet, spill, left[parcel], slice) }
+                })
+            } else {
+                let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+                std.tasks.par_for_chunks_mut<Worker>(mut mine.slice_mut(0, mine.len()), 1, |_k: u64, mut some: [Worker]| {
+                    while some[0].error is .None && !failed.load(.Relaxed) {
+                        if use_goal && has_enough(cx.progs[b], local_goal.rows) { break }
+                        let i: u64 = next.fetch_add(1u64, .Relaxed)
+                        if i >= jobs.len() { break }
+                        match jobs[i] {
+                            .Join { parcel, slice } => { some[0].unpack(cx, halt, tight, sets, outlet, spill, left[parcel], slice, if use_goal { .Some(local_goal) } else { .None }, .Some(failed)) }
+                            .Spread { parcel, slice } => { unpack_spread(mut some[0], cx, halt, tight, sets, outlet, spill, left[parcel], slice) }
+                        }
+                        if some[0].error is .Some(_) {
+                            failed.store(true, .Relaxed)
+                            break
+                        }
+                        some[0].write_out(cx, spill)
                     }
-                    some[0].write_out(cx, spill)
-                }
-            })
+                })
+            }
         }
+        let Goal { cutoff, top_keys, .. } = move local_goal
+        let _ = cutoff.into_inner()
+        let _ = top_keys.into_inner()
         for w in move mine { rest.push(move w) }
         ws = move rest
     }

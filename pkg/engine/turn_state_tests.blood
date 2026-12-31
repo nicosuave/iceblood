@@ -1,0 +1,86 @@
+/// Skipping unused runtime keys and bounding per-turn runner state across recursions.
+namespace engine
+
+priv fn turn_answer(dir: str, text: str) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(dir)
+    execute(text, [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+}
+
+test "in-memory joins on computed keys skip unused computed tables and key sets" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let q: str = "with a as (select i x, i * 2 y from range(40) r(i)) select count(*) from a a1 join a a2 on a1.x + 1 = a2.x join a a3 on a2.x + 1 = a3.x join a a4 on a3.x + 1 = a4.x"
+        let a: Answer = turn_answer(d, q)?
+        assert told_in(d, q)? == ["37"]
+        assert a.runner.computed.len() == 0
+        assert a.runner.sets.len() == 0
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "runtime keys still prune scans when computed keys target a scan" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table big as select i k, i * 3 v from range(100000) r(i)")?
+        let q: str = "with small as (select i x from range(5) r(i)) select count(*), sum(big.v) from small join big on small.x + 10 = big.k"
+        let a: Answer = turn_answer(d, q)?
+        assert told_in(d, q)? == ["5|180"]
+        assert a.runner.scans.len() > 0
+        assert a.runner.scans[0].1.rows_out < 100000
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+priv fn rec_join_sql(n: u64) -> str {
+    "with recursive grid(x, y) as (select i x, (i + 1) % 30 y from range(30) r(i)), walk(t, x) as (select 0 t, 0 x union all select w.t + 1, coalesce(g.y, w.x) from walk w left join grid g on w.x + 0 = g.x and w.x < g.x + 50 where w.t < $n) select count(*), max(t), sum(x) from walk"
+}
+
+priv fn rec_list_sql(n: u64) -> str {
+    "with recursive s(t, xs) as (select 0 t, [1, 2] xs union all select s.t + 1, [s.t + 1, s.xs[1]] from s join (select i k from range(20) r(i)) g on s.t % 20 + 0 = g.k where s.t < $n) select count(*), max(t) from s"
+}
+
+test "recursive runner state stays bounded across turns with joins, computed keys, ranges and lists" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let a10: Answer = turn_answer(d, rec_join_sql(10))?
+        let a200: Answer = turn_answer(d, rec_join_sql(200))?
+        assert told_in(d, rec_join_sql(10))? == ["11|10|55"]
+        assert told_in(d, rec_join_sql(200))? == ["201|200|2820"]
+        assert a200.runner.columns.len() == a10.runner.columns.len()
+        assert a200.runner.known.len() == a10.runner.known.len()
+        assert a200.runner.computed.len() == 0
+        assert a200.runner.guesses.len() == 0
+        assert a200.runner.united.len() == 0
+        assert a200.runner.sets.len() == 0
+
+        // Also when keep_since returns None (nested lists inside the step) and under nested recursion.
+        let l10: Answer = turn_answer(d, rec_list_sql(10))?
+        let l100: Answer = turn_answer(d, rec_list_sql(100))?
+        assert told_in(d, rec_list_sql(100))? == ["101|100"]
+        assert l100.runner.columns.len() == l10.runner.columns.len()
+        assert l100.runner.known.len() == l10.runner.known.len()
+        assert l100.runner.computed.len() == 0
+        assert l100.runner.guesses.len() == 0
+        assert l100.runner.sets.len() == 0
+
+        // Nested recursion preserves outer turn_cols watermark.
+        let nested: str = "with recursive a(i) as (select 1 union all select i + 1 from a where i < 5), b(x, s) as (select 1, (select sum(i) from a) union all select b.x + 1, b.s + (with recursive c(k) as (select 1 union all select k + 1 from c where k < 4) select count(*) from c join (select i from range(5) r(i)) g on c.k + 0 = g.i) from b where b.x < 10) select count(*), max(s) from b"
+        assert told_in(d, nested)? == ["10|51"]
+
+        // Per-turn shared CTE read twice inside a recursion leaves united, sets and guesses empty.
+        let shared_step: str = "with recursive w(t, x) as (select 0 t, 1 x union all select t + 1, x from (with g as (select x k, count(*) n from w group by x) select w.t, g1.k + g2.n - 1 x from w join g g1 on w.x = g1.k join g g2 on w.x = g2.k where w.t < 40)) select count(*), max(t) from w"
+        let sh: Answer = turn_answer(d, shared_step)?
+        assert told_in(d, shared_step)? == ["41|40"]
+        assert sh.runner.united.len() == 0
+        assert sh.runner.sets.len() == 0
+        assert sh.runner.guesses.len() == 0
+
+        // Recursive query inside a LATERAL join must preserve the outer join's key bitmaps in r.sets.
+        told_in(d, "create table person as select i id, i % 5 = 0 selected from range(100) r(i)")?
+        let lat: str = "with o as materialized (select id from person where selected) select count(*), sum(q.x) from o join (select i.id, r.x from person i, lateral (with recursive walk(x) as (select i.id union all select x + 1 from walk where x < i.id + 2) select max(x) x from walk) r) q on o.id = q.id"
+        assert told_in(d, lat)? == ["20|990"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}

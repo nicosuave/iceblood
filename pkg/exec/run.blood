@@ -239,7 +239,7 @@ pub fn Context.has_large_key(cx: Context, p: Pipeline) -> bool {
 }
 
 /// Whether the table has a column `id` with values past 64 bits.
-priv fn Context.is_large(cx: Context, table: u64, id: u64) -> bool {
+pub fn Context.is_large(cx: Context, table: u64, id: u64) -> bool {
     let .Some(at) = cx.place(table, id) else { return false }
     let r: view Rows = cx.stores[cx.tables[table].store]
     r.cols[at].high.len() > 0 || r.chunks.any(|k: Chunk| -> bool { k.segs.at(at).high })
@@ -938,11 +938,21 @@ priv fn Context.run_table_with(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8
     let passed: Passed = Passed.new((n + some - 1) / some, some, outlet, cx.progs[branch])
     let whole: Option<(u64, u64)> = if cx.workers > 1 { .Some((0, std.u64.MAX)) } else { .None }
     let cap: u64 = if cx.workers < 2 { 0 } else { std.num.min(YARD_BYTES, cx.disk.memory / 16) / std.num.max(workers, 1) }
+    let use_goal: bool = cx.progs[branch].sink is .Top || cx.progs[branch].order.len() > 0
     if workers <= 1 {
         let w: Worker = Worker.new(cx, branch, move spare)
         w.share = whole
         w.aside_cap = cap
-        w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, 0, n, outlet, spill)
+        w.lone = cx.workers > 1
+        if use_goal {
+            let goal: Goal = new_goal()
+            w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, 0, n, outlet, spill, .Some(goal))
+            let Goal { cutoff, top_keys, .. } = move goal
+            let _ = cutoff.into_inner()
+            let _ = top_keys.into_inner()
+        } else {
+            w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, 0, n, outlet, spill)
+        }
         w.end_stretches(cx, outlet, passed, 0, 1)
         passed.close()
         let all: Vec<Worker> = cx.run_heavy([move w], branch, but, flags, sets, outlet, spill)
@@ -951,19 +961,51 @@ priv fn Context.run_table_with(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8
         cx.end_line(outlet, branch, mut all)
         return all
     }
-    let done: Vec<Worker> = std.tasks.run_workers<Worker>(workers, |_k: u64| -> Worker {
-        let w: Worker = Worker.new(cx, branch)
-        w.share = whole
-        w.aside_cap = cap
-        loop {
-            let first: u64 = next.fetch_add(passed.step, .Relaxed)
-            if first * some >= n { break }
-            w.stretch = first
-            w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, first * some, std.num.min(n, (first + passed.step) * some), outlet, spill)
-            w.end_stretches(cx, outlet, passed, first, first + passed.step)
-        }
-        w
-    })
+    let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let done: Vec<Worker> = if use_goal {
+        let goal: Goal = new_goal()
+        let ws: Vec<Worker> = std.tasks.run_workers<Worker>(workers, |_k: u64| -> Worker {
+            let w: Worker = Worker.new(cx, branch)
+            w.share = whole
+            w.aside_cap = cap
+            loop {
+                if w.error is .Some(_) || failed.load(.Relaxed) || has_enough(cx.progs[branch], goal.rows) { break }
+                let first: u64 = next.fetch_add(passed.step, .Relaxed)
+                if first * some >= n { break }
+                w.stretch = first
+                w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, first * some, std.num.min(n, (first + passed.step) * some), outlet, spill, .Some(goal))
+                if w.error is .Some(_) {
+                    failed.store(true, .Relaxed)
+                    break
+                }
+                w.end_stretches(cx, outlet, passed, first, first + passed.step)
+            }
+            w
+        })
+        let Goal { cutoff, top_keys, .. } = move goal
+        let _ = cutoff.into_inner()
+        let _ = top_keys.into_inner()
+        ws
+    } else {
+        std.tasks.run_workers<Worker>(workers, |_k: u64| -> Worker {
+            let w: Worker = Worker.new(cx, branch)
+            w.share = whole
+            w.aside_cap = cap
+            loop {
+                if w.error is .Some(_) || failed.load(.Relaxed) { break }
+                let first: u64 = next.fetch_add(passed.step, .Relaxed)
+                if first * some >= n { break }
+                w.stretch = first
+                w.run_rows(cx, flags.halt, flags.tight, sets, none, [], but, first * some, std.num.min(n, (first + passed.step) * some), outlet, spill)
+                if w.error is .Some(_) {
+                    failed.store(true, .Relaxed)
+                    break
+                }
+                w.end_stretches(cx, outlet, passed, first, first + passed.step)
+            }
+            w
+        })
+    }
     passed.close()
     let all: Vec<Worker> = cx.run_heavy(move done, branch, but, flags, sets, outlet, spill)
     let left: Vec<Parcel> = take_aside(mut all)
@@ -980,19 +1022,35 @@ priv fn Context.run_heavy(cx: Context, move done: Vec<Worker>, branch: u64, but:
     for w in ws {
         for (from, n, pairs) in w.put_off { for k in 0..(pairs + SHARED_PAIRS - 1) / SHARED_PAIRS { jobs.push((from, n, k * SHARED_PAIRS)) } }
     }
-    if jobs.len() == 0 { return ws }
-    while ws.len() < std.num.min(cx.workers, jobs.len()) { ws.push(Worker.new(cx, branch)) }
-    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-    std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_k: u64, mut some: [Worker]| {
-        let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
-        while some[0].error is .None {
-            let i: u64 = next.fetch_add(1u64, .Relaxed)
-            if i >= jobs.len() { break }
-            let (from, n, least) = jobs[i]
-            some[0].share = .Some((least, least + SHARED_PAIRS))
-            some[0].run_rows(cx, flags.halt, flags.tight, sets, none, [], but, from, from + n, outlet, spill)
-        }
-    })
+    if jobs.len() == 0 || ws.any(|w: Worker| -> bool { w.error is .Some(_) }) { return ws }
+    let goal: Goal = new_goal()
+    let already: u64 = 0
+    for w in ws { already = std.u64.saturating_add(already, w.fed) }
+    goal.rows.store(already, .Relaxed)
+    let use_goal: bool = cx.progs[branch].sink is .Top || cx.progs[branch].order.len() > 0
+    let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    if !has_enough(cx.progs[branch], goal.rows) {
+        while ws.len() < std.num.min(cx.workers, jobs.len()) { ws.push(Worker.new(cx, branch)) }
+        let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_k: u64, mut some: [Worker]| {
+            let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+            while some[0].error is .None && !failed.load(.Relaxed) {
+                if use_goal && has_enough(cx.progs[branch], goal.rows) { break }
+                let i: u64 = next.fetch_add(1u64, .Relaxed)
+                if i >= jobs.len() { break }
+                let (from, n, least) = jobs[i]
+                some[0].share = .Some((least, least + SHARED_PAIRS))
+                some[0].run_rows(cx, flags.halt, flags.tight, sets, none, [], but, from, from + n, outlet, spill, if use_goal { .Some(goal) } else { .None })
+                if some[0].error is .Some(_) {
+                    failed.store(true, .Relaxed)
+                    break
+                }
+            }
+        })
+    }
+    let Goal { cutoff, top_keys, .. } = move goal
+    let _ = cutoff.into_inner()
+    let _ = top_keys.into_inner()
     ws
 }
 
@@ -1049,6 +1107,8 @@ priv fn Context.run_disk_with(cx: Context, table: u64, branch: u64, flags: Flags
 pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, tight: std.sync.Atomic<bool>, sets: DistinctSets, none: scan.Batch, names: [parquet.StrTable], but: Vec<Vec<u8>>, from: u64, to: u64, outlet: Option<view Outlet> = .None, spill: Option<view SpillOut> = .None, goal: Option<view Goal> = .None) needs { std.sys.Fs } {
     let p: view Prog = cx.progs[w.branch]
     let at: u64 = p.rows.to_u64()
+    let stream_plain: bool = outlet is .Some(_) && p.sink is .Collect && p.order.len() == 0
+    let may_share: bool = !stream_plain && w.aside_cap > 0 && ((p.loads.any(|l: Option<Load>| -> bool { l is .Some(_) }) && !(p.sink is .Top && p.order.len() == 0 && !w.lone)) || p.spread_loads.any(|l: Option<Load>| -> bool { l is .Some(_) }))
     let base: u64 = from
     while base < to && w.error is .None {
         let all: u64 = std.num.min(ROWS_AT_ONCE, to - base)
@@ -1070,14 +1130,13 @@ pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, 
         } }
         w.turn = w.share
         let full_turn: bool = match w.turn { .None => true, .Some((_, most)) => most == std.u64.MAX }
-        let stream_plain: bool = outlet is .Some(_) && p.sink is .Collect && p.order.len() == 0
-        w.sharing = !w.in_run && !stream_plain && full_turn && w.aside_bytes < w.aside_cap && p.spread_loads.any(|l: Option<Load>| -> bool { l is .Some(_) })
+        w.sharing = may_share && !w.in_run && full_turn && w.aside_bytes < w.aside_cap
         w.next_texts(cx)
         if w.ticks.len() > 0 { w.tick(0, n) }
         w.batch_fed = 0
         w.reported_fed = 0
         w.spread_rows = 0
-        if p.needs_mid_batch(cx.disk.memory, outlet is .Some(_)) {
+        if p.needs_mid_batch(cx.disk.memory, outlet is .Some(_)) || (goal is .Some(_) && p.joins.len() > 0) {
             let mid = MidBatch { tight: tight, sets: .Some(sets), outlet: outlet, goal: goal, spill: spill }
             let _ = w.exec(cx, halt, none, names, 0, p.ins.len(), n, .None, .Some(mid))
         } else {
