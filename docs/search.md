@@ -154,7 +154,7 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
 - **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances. The quantizer's error bound sets their number per query: from $\max(30, 2k)$ to $\max(1000, 10k)$ for the top $k$.
 - **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. Position deletes and deletion vectors are applied inside the index search, and more clusters are probed the more rows are deleted, so recall holds without a `REINDEX`. Rows removed by equality deletes still take up candidate slots.
 - **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high or when matching rows are concentrated in clusters far from the query vector.
-- **Automatic exact fallback**: Queries fall back to an exact scan if no index matches the requested metric, if there is a predicate on the vector or distance, or if the `ORDER BY` is above a join.
+- **Automatic exact fallback**: Queries fall back to an exact scan if no index matches the requested metric, if there is a predicate on the vector or distance other than `embedding IS NOT NULL`, or if the `ORDER BY` is above a join.
 - **Index options & storage**:
   - `WITH (lists = N)` sets the number of IVF clusters (default: $\min(2\sqrt{\text{rows}}, \text{rows} / 200)$).
   - By default, the index embeds quantized/raw copies of `FLOAT` vectors so queries fetch only candidate vectors rather than full Parquet pages (~3.3 KB/row for 768-dim floats). Set `WITH (vectors = false)` to omit vector copies (~0.2 KB/row). `DOUBLE` vectors are never copied into the index.
