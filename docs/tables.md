@@ -174,9 +174,10 @@ Set them with `WITH (...)` in `CREATE TABLE` or `ALTER TABLE ... SET (...)`. Pro
 |---|---|---|
 | `format-version` | `2` | Iceberg format version. Can only be raised |
 | `write.target-file-size-bytes` | `536870912` | Target size of data files |
-| `write.parquet.row-group-size-bytes` | none | Maximum encoded size of a row group. Row groups also end at 262,144 rows, and none is cut below 100 rows. With `write.parquet.row-group-size-track-uncompressed`, the size before compression counts |
+| `write.parquet.row-group-size-bytes` | none | Maximum encoded size of a row group. None is cut below 100 rows. With `write.parquet.row-group-size-track-uncompressed`, the size before compression counts |
+| `write.parquet.row-group-limit`, `write.parquet.row-group-size` | `262144` | Maximum rows per row group (smaller holds when both are set). Ends earlier on `row-group-size-bytes`, file target size, or memory |
 | `write.parquet.page-size-bytes`, `write.parquet.page-row-limit` | `1048576`, `16384` | Maximum size of a data page before compression, and its maximum rows |
-| `write.parquet.dict-size-bytes` | `1048576` | Maximum size of a dictionary. Dictionaries also have at most 65,536 values |
+| `write.parquet.dict-size-bytes` | `1048576` | Maximum size of a dictionary. When set, only bytes limit a dictionary (within memory); by default, dictionaries also stop at 65,536 values |
 | `write.parquet.compression-codec` | adaptive | `zstd`, `gzip`, `snappy`, `lz4`, or `none` for all columns. `lz4` is Parquet's `LZ4_RAW`, which Trino 484 can't read. `brotli` falls back to `zstd` |
 | `write.delete.parquet.*` | those of data files | The codec and the sizes above for position delete files |
 | `write.parquet.bloom-filter-enabled.column.<name>` | `false` | [Bloom filter](performance.md#bloom-filters) for a column. Also `write.parquet.bloom-filter-fpp.column.<name>` (`0.01`) and `write.parquet.bloom-filter-max-bytes` (1 MiB per row group and column) |
@@ -482,10 +483,10 @@ DROP MATERIALIZED VIEW sales.daily_rev;
 
 | Query shape | Refresh mode |
 |---|---|
-| Filters, projections, inner/cross joins, `UNION ALL`, `UNNEST` (no groups) | Incremental (`rows`) |
-| Single `GROUP BY` (or ungrouped) with `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` (and `FILTER`) | Incremental (`merge`; groups with deleted extremes or float deletes `recompute` in the same commit as `merge, recompute`) |
-| Other deterministic aggregates (`count(DISTINCT)`, `median`, `list`, `string_agg`, `stddev`, `arg_max`), `HAVING`, `DISTINCT`, `ROLLUP`/grouping sets with a common key, windows sharing a `PARTITION BY`, `LEFT`/`RIGHT`/`SEMI`/`ANTI` joins with preserved-side keys | Incremental (`recompute`) |
-| `LIMIT`/`OFFSET`, `FULL JOIN`, `NOT IN` with NULLs, nullable-side keys, windows without a common `PARTITION BY`, `ROLLUP` without a common key, `ASOF`/`POSITIONAL` joins, non-deterministic queries | Full (`ORDER BY` without `LIMIT` is ignored) |
+| Filters, projections, inner, cross, `LEFT`, `RIGHT`, `SEMI`, `ANTI` (`EXISTS`, `NOT EXISTS`, `IN`), `UNION ALL`, `UNNEST` (no groups) | Incremental (`rows`) |
+| Single `GROUP BY` (or ungrouped) over any of the above (including nullable-side keys) with `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` (and `FILTER`) | Incremental (`merge`; groups with deleted extremes or float deletes `recompute` in the same commit as `merge, recompute`) |
+| Other deterministic aggregates (`count(DISTINCT)`, `median`, `list`, `string_agg`, `stddev`, `arg_max`), `HAVING`, `DISTINCT`, `ROLLUP`/grouping sets with a common key, windows sharing a `PARTITION BY` (including nullable-side keys) | Incremental (`recompute`) |
+| `LIMIT`/`OFFSET`, `FULL JOIN`, `NOT IN` with NULLs, windows without a common `PARTITION BY`, `ROLLUP` without a common key, `ASOF`/`POSITIONAL` joins, non-deterministic queries | Full (`ORDER BY` without `LIMIT` is ignored) |
 
 - **Inspecting and compacting storage**: Snapshot summaries (`SELECT summary FROM "<name>__storage$snapshots"`) record `iceblood.refresh-mode`, `iceblood.refresh-strategy` (`merge`, `recompute`, `merge, recompute`, or `rows`), and `iceblood.refresh-reason`. Compact accumulated files with `CALL system.rewrite_data_files('<name>__storage')`; `replace` snapshots preserve freshness and incremental ancestry.
 - **Refused**: `TEMP`, `SECURE`, and `RECURSIVE` materialized views; creating, refreshing, or dropping one inside `BEGIN ... COMMIT`; queries depending on the caller (`current_user`, `session_user`, `current_role`, `iceblood_principal_*`, `has_*_privilege`), temporary objects, session macros/types/variables, or parameters; and non-deterministic or non-Iceberg queries without `GRACE PERIOD`.

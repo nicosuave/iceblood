@@ -1,14 +1,14 @@
 /// Delta plan generation for incremental materialized view refresh.
 ///
 /// Builds bound `Plan` trees for:
-/// - Linear query deltas `d(P)` with telescoping n-way inner/cross joins `(dL x R_old) + (L_new x dR)`,
-///   `UNION ALL`, filters, projections, `UNNEST`, and v3 row-id early pair dropping.
-/// - Affected-key collection for Class B (`RecomputeGroups`), including outer/semi/anti joins
-///   (`keys(dL) UNION keys(L_old JOIN dR) UNION keys(L_new JOIN dR)`).
-/// - Restricted recomputation for Class B (inserting a `Semi` join on the affected keys directly
-///   below `Aggregate`/`Window`, using `=` when non-null for full runtime-filter pushdown and
+/// - Signed deltas `d(P)` with telescoping n-way inner/cross joins `(dL x R_old) + (L_new x dR)`,
+///   signed outer/semi/anti/mark joins `(dL op R_old) + (A op R_new) - (A op R_old)`, `UNION ALL`,
+///   filters, projections, `UNNEST`, and v3 row-id early pair dropping.
+/// - Affected-key collection for `recompute` views (projecting and deduplicating keys of `d(P)`).
+/// - Restricted recomputation for `recompute` views (inserting a `Semi` join on the affected keys
+///   below `Aggregate`/`Window`, using `=` when non-null for runtime-filter pushdown and
 ///   `IS NOT DISTINCT FROM` when NULLs occur).
-/// - Full-refresh statement augmentation with hidden Class A / Class B auxiliary columns.
+/// - Full-refresh statement augmentation with hidden `merge` / `recompute` auxiliary columns.
 namespace engine
 
 /// Allocates a fresh column ID in `cols` copying `info`.
@@ -197,6 +197,15 @@ priv fn clone_plan_into(p: Plan, mut m: Map<u64, u64>, mut cols: Vec<ColumnInfo>
             }
             .Set { kind: kind, left: move l, right: move r, ids: move new_ids, left_ids: move l_mapped, right_ids: move r_mapped }
         }
+        .Shared { query, ids, from } => {
+            let new_ids: Vec<u64> = []
+            for id in ids {
+                let nid: u64 = alloc_col(mut cols, cols[id].clone())
+                m.insert(id, nid)
+                new_ids.push(nid)
+            }
+            .Shared { query: query, ids: move new_ids, from: from.clone() }
+        }
         _ => p.clone(),
     }
 }
@@ -213,13 +222,15 @@ pub struct DeltaBuilder {
     pub tables: Vec<TableInfo> = [],
     /// Column table accumulated for the generated plan.
     pub cols: Vec<ColumnInfo>,
+    /// Shared subplans (e.g. `A = L_new SEMI JOIN dR` reused by `+(A op R_new)` and `-(A op R_old)`).
+    pub shared: Vec<Plan> = [],
     /// Cached `tables` index for `old` and `new` snapshots of each original table index.
     priv old_slot: Map<u64, u64> = Map.new(),
     priv new_slot: Map<u64, u64> = Map.new(),
 }
 
 pub fn DeltaBuilder.new(orig_tables: Vec<TableInfo>, deltas: Vec<Option<SourceDelta>>, cols: Vec<ColumnInfo>) -> DeltaBuilder {
-    DeltaBuilder { orig_tables: orig_tables.clone(), deltas: deltas.clone(), tables: [], cols: cols.clone() }
+    DeltaBuilder { orig_tables: orig_tables.clone(), deltas: deltas.clone(), tables: [], cols: cols.clone(), shared: [] }
 }
 
 /// Ensures `tables` has an entry for original table `orig_idx` at its old (`!use_new`) or new (`use_new`) snapshot.
@@ -362,8 +373,136 @@ pub fn DeltaBuilder.linear_delta(mut b: DeltaBuilder, p: Plan) -> Option<DeltaPl
                 (.Some(a), .Some(c)) => .Some(b.union_two_deltas(move a, out_ids, move c, out_ids, out_ids)),
             }
         }
+        .Join { left, right, join } if join.kind is .Left | .Semi | .Anti | .Mark => {
+            // Signed Z-set delta for `op` in {Left, Semi, Anti, Mark} (with `RIGHT JOIN` bound
+            // as `Left` with swapped sides, and `null_aware`/`single`/`nearest`/`positional`/
+            // `depend`/`Full` refused by `check_linear`):
+            //
+            //   d(L op R) = (dL op R_old) + (A op R_new) - (A op R_old)
+            //   where A = L_new SEMI JOIN dR on the full `join.on` (matching dR of either sign).
+            //
+            // Derivation (treating relations as multisets / Z-sets over tuples):
+            // 1. Left-linearity: each op evaluates each left tuple l independently against R,
+            //    emitting a multiset f_op(l, R) determined solely by M(l, R) = {r in R : on(l, r)}:
+            //      - Left: {(l, r) : r in M(l, R)} if M(l, R) != empty, else {(l, NULL)}
+            //      - Semi: {l} if M(l, R) != empty, else {}
+            //      - Anti: {} if M(l, R) != empty, else {l}
+            //      - Mark (non-null-aware): {(l, true)} if M(l, R) != empty, else {(l, false)}
+            //    Since L_new = L_old + dL and f_op(-, R_old) is additive in L:
+            //      (L_new op R_new) - (L_old op R_old)
+            //        = (L_new op R_old - L_old op R_old) + (L_new op R_new - L_new op R_old)
+            //        = (dL op R_old) + sum_{l in L_new} (f_op(l, R_new) - f_op(l, R_old)).
+            //    In (dL op R_old), each row (l, s) in dL carries its sign s in {+1, -1} through
+            //    the preserved left side, handling both additions and deletions in L (and
+            //    duplicates in L or R, since each copy of l probes independently).
+            // 2. Restriction to A: if l in L_new does not satisfy `on(l, r)` for any r in dR
+            //    (of either sign), then M(l, R_new) = M(l, R_old) as multisets, so
+            //    f_op(l, R_new) - f_op(l, R_old) = 0. This holds for arbitrary `on` predicates
+            //    (equality, inequalities, OR, IS NULL, IS NOT DISTINCT FROM, or empty ON for
+            //    uncorrelated EXISTS/NOT EXISTS) and for NULL keys (if `on(l, r)` evaluates to
+            //    NULL/FALSE for all r in dR, l's match multiset cannot change; if `on` matches
+            //    NULLs via IS NULL / IS NOT DISTINCT FROM, the full `on` in A catches l).
+            // 3. Multiplicity & cancelling pairs: SEMI JOIN preserves l's exact multiplicity in
+            //    L_new (never multiplying by |dR|). Any l included due to cancelling (+r, -r)
+            //    pairs in dR satisfies M(l, R_new) = M(l, R_old), so +(A op R_new) and
+            //    -(A op R_old) cancel to 0.
+            // 4. Simultaneous changes to L and R: a newly inserted l matching a newly inserted r
+            //    emits +f_op(l, R_old) in term 1, +f_op(l, R_new) in term 2, and -f_op(l, R_old)
+            //    in term 3 (summing to +f_op(l, R_new)); a deleted l matching a deleted r is
+            //    absent from L_new hence absent from A, leaving -f_op(l, R_old) from term 1.
+            // 5. Nested outer/semi/anti/mark joins follow directly by structural recursion on
+            //    dL = linear_delta(L), dR = linear_delta(R), R_old, R_new, and L_new.
+            // 6. Pruning: A places dR on the right (build) side so dR prunes L_new; A is stored
+            //    in `b.shared` and computed once for terms 2 and 3, where region lowering turns
+            //    small dL/A into the build side (turned / BuildSemi / BuildAnti / BuildMark) to
+            //    prune R_old and R_new.
+            let out_ids: Vec<u64> = left.outputs()
+            if join.kind == .Left { out_ids.append_copy(right.outputs()) }
+            if join.kind == .Mark { out_ids.push(join.mark) }
+
+            let parts: Vec<DeltaPlan> = []
+            if b.linear_delta(left) is .Some(dl) {
+                let (r_old, rm) = b.clone_at_state(right, false)
+                let both: Map<u64, u64> = merge_maps(dl.map, rm)
+                let j: JoinInfo = JoinInfo { on: remap_ex_list(join.on, both), ..join.clone() }
+                if j.kind == .Mark {
+                    let mid: u64 = alloc_col(mut b.cols, b.cols[join.mark].clone())
+                    both.insert(join.mark, mid)
+                    j.mark = mid
+                }
+                let jp: Plan = Plan.Join { left: move dl.plan, right: move r_old, join: move j }
+                parts.push(DeltaPlan { plan: move jp, map: move both, sign_id: dl.sign_id })
+            }
+
+            if b.linear_delta(right) is .Some(dr) {
+                let (l_new, lm) = b.clone_at_state(left, true)
+                let both_a: Map<u64, u64> = merge_maps(lm, dr.map)
+                // Place dR on the right (build) side so its keys filter the scan of L_new.
+                let a_plan: Plan = Plan.Join {
+                    left: move l_new,
+                    right: move dr.plan,
+                    join: JoinInfo { kind: .Semi, on: remap_ex_list(join.on, both_a) },
+                }
+                let l_outs: Vec<u64> = left.outputs()
+                let a_from: Vec<u64> = [remap_id(id, lm) for id in l_outs]
+                let a_query: u64 = b.shared.len()
+                b.shared.push(move a_plan)
+
+                // Term 2: +(A op R_new)
+                let (a2_plan, a2_map) = b.shared_ref(a_query, l_outs, a_from)
+                let (r_new, rm_new) = b.clone_at_state(right, true)
+                let both2: Map<u64, u64> = merge_maps(a2_map, rm_new)
+                let j2: JoinInfo = JoinInfo { on: remap_ex_list(join.on, both2), ..join.clone() }
+                if j2.kind == .Mark {
+                    let mid: u64 = alloc_col(mut b.cols, b.cols[join.mark].clone())
+                    both2.insert(join.mark, mid)
+                    j2.mark = mid
+                }
+                let jp2: Plan = Plan.Join { left: move a2_plan, right: move r_new, join: move j2 }
+                parts.push(b.tag_constant_sign(move jp2, move both2, out_ids, 1))
+
+                // Term 3: -(A op R_old)
+                let (a3_plan, a3_map) = b.shared_ref(a_query, l_outs, a_from)
+                let (r_old, rm_old) = b.clone_at_state(right, false)
+                let both3: Map<u64, u64> = merge_maps(a3_map, rm_old)
+                let j3: JoinInfo = JoinInfo { on: remap_ex_list(join.on, both3), ..join.clone() }
+                if j3.kind == .Mark {
+                    let mid: u64 = alloc_col(mut b.cols, b.cols[join.mark].clone())
+                    both3.insert(join.mark, mid)
+                    j3.mark = mid
+                }
+                let jp3: Plan = Plan.Join { left: move a3_plan, right: move r_old, join: move j3 }
+                parts.push(b.tag_constant_sign(move jp3, move both3, out_ids, -1))
+            }
+
+            if parts.len() == 0 { .None } else { .Some(b.union_delta_list(move parts, out_ids)) }
+        }
         _ => .None,
     }
+}
+
+/// Creates a `Plan.Shared` reference to `b.shared[query]` with fresh column IDs mapped from `orig_ids`.
+priv fn DeltaBuilder.shared_ref(mut b: DeltaBuilder, query: u64, orig_ids: Vec<u64>, from_ids: Vec<u64>) -> (Plan, Map<u64, u64>) {
+    let m: Map<u64, u64> = Map.new()
+    let ids: Vec<u64> = []
+    for i in 0..orig_ids.len() {
+        let nid: u64 = alloc_col(mut b.cols, b.cols[orig_ids[i]].clone())
+        m.insert(orig_ids[i], nid)
+        ids.push(nid)
+    }
+    (Plan.Shared { query: query, ids: move ids, from: from_ids.clone() }, move m)
+}
+
+/// Wraps `plan` (mapping `orig_ids` via `m`) in a `Project` appending a constant `_ivm_sign` column.
+priv fn DeltaBuilder.tag_constant_sign(mut b: DeltaBuilder, move plan: Plan, move m: Map<u64, u64>, orig_ids: Vec<u64>, sign: i64) -> DeltaPlan {
+    let sign_id: u64 = fresh_col(mut b.cols, "_ivm_sign", .Int)
+    let items: Vec<(u64, exec.Ex)> = []
+    for id in orig_ids {
+        let cid: u64 = remap_id(id, m)
+        items.push((cid, exec.Ex.col(cid, b.cols[cid].typ)))
+    }
+    items.push((sign_id, exec.Ex.int(sign)))
+    DeltaPlan { plan: Plan.Project { input: move plan, items: move items }, map: move m, sign_id: sign_id }
 }
 
 /// Builds the signed delta scan for a single `Plan.Scan`, preserving scan filters for file pruning,
@@ -687,12 +826,22 @@ priv fn merge_maps(a: Map<u64, u64>, c: Map<u64, u64>) -> Map<u64, u64> {
     out
 }
 
-// ---- Section 3B: Affected Keys Collection (including Outer / Semi / Anti Joins) ----
+// ---- Affected Keys Collection (`recompute`) ----
 
-/// Builds a plan producing the deduplicated affected key tuples for a Class B base plan `p`
+/// Builds a plan producing the deduplicated affected key tuples for a `recompute` base plan `p`
 /// and key expressions `keys` (over `p`'s outputs). Returns `.None` if no source changed.
 pub fn DeltaBuilder.affected_keys(mut b: DeltaBuilder, p: Plan, keys: Vec<exec.Ex>, key_types: Vec<exec.Type>) -> Option<(Plan, Vec<u64>)> {
-    let (raw_plan, raw_ids) = b.affected_keys_raw(p, keys)?
+    if !b.has_change(p) { return .None }
+    let dp: DeltaPlan = b.linear_delta(p)?
+    let items: Vec<(u64, exec.Ex)> = []
+    let raw_ids: Vec<u64> = []
+    for i in 0..keys.len() {
+        let ke: exec.Ex = remap_ex_map(keys[i], dp.map)
+        let kid: u64 = fresh_col(mut b.cols, "_ivm_k_$i", ke.typ)
+        items.push((kid, move ke))
+        raw_ids.push(kid)
+    }
+    let raw_plan: Plan = Plan.Project { input: move dp.plan, items: move items }
     // Deduplicate affected keys using `Plan.Aggregate` (NULLs are grouped as equal).
     let agg_keys: Vec<(u64, exec.Ex)> = []
     let out_ids: Vec<u64> = []
@@ -706,108 +855,6 @@ pub fn DeltaBuilder.affected_keys(mut b: DeltaBuilder, p: Plan, keys: Vec<exec.E
         agg: AggInfo { keys: move agg_keys, aggs: [] },
     }
     .Some((move dedup, move out_ids))
-}
-
-/// Un-deduplicated union of all affected key tuples for `p`.
-priv fn DeltaBuilder.affected_keys_raw(mut b: DeltaBuilder, p: Plan, keys: Vec<exec.Ex>) -> Option<(Plan, Vec<u64>)> {
-    if !b.has_change(p) { return .None }
-    // Fast path: if `p` is purely linear, compute `d(p)` and project `keys`.
-    if check_linear(p, b.orig_tables) is .Ok(_) {
-        let dp: DeltaPlan = b.linear_delta(p)?
-        let items: Vec<(u64, exec.Ex)> = []
-        let out_ids: Vec<u64> = []
-        for i in 0..keys.len() {
-            let ke: exec.Ex = remap_ex_map(keys[i], dp.map)
-            let kid: u64 = fresh_col(mut b.cols, "_ivm_k_$i", ke.typ)
-            items.push((kid, move ke))
-            out_ids.push(kid)
-        }
-        return .Some((Plan.Project { input: move dp.plan, items: move items }, move out_ids))
-    }
-
-    match p {
-        .Filter { input, .. } => {
-            // Ignoring outer filter above a Left/Semi/Anti join gives a sound superset of affected keys.
-            b.affected_keys_raw(input, keys)
-        }
-        .Project { input, items } => {
-            let sub: Vec<exec.Ex> = [subst_items(e, items) for e in keys]
-            b.affected_keys_raw(input, sub)
-        }
-        .Sort { input, .. } => b.affected_keys_raw(input, keys),
-        .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } => {
-            let lk: Vec<exec.Ex> = [remap_ex_ids(e, ids, left_ids) for e in keys]
-            let rk: Vec<exec.Ex> = [remap_ex_ids(e, ids, right_ids) for e in keys]
-            let a: Option<(Plan, Vec<u64>)> = b.affected_keys_raw(left, lk)
-            let c: Option<(Plan, Vec<u64>)> = b.affected_keys_raw(right, rk)
-            b.union_key_branches(move a, move c)
-        }
-        .Join { left, right, join } => {
-            // Outer (`Left`), `Semi`, `Anti`, `Mark`, or `Inner` with keys from one side only.
-            let l_outs: Vec<u64> = left.outputs()
-            let keys_in_left: bool = keys.all(|e: exec.Ex| -> bool { e.within(l_outs) })
-            let (pres, other): (Plan, Plan) = if keys_in_left { (left.clone(), right.clone()) } else { (right.clone(), left.clone()) }
-
-            let acc: Option<(Plan, Vec<u64>)> = b.affected_keys_raw(pres, keys)
-            if b.has_change(other) {
-                if b.linear_delta(other) is .Some(d_other) {
-                    // Keys of pres(new) matching d_other on join.on.
-                    let (p_new, pm_new) = b.clone_at_state(pres, true)
-                    let both_new: Map<u64, u64> = merge_maps(pm_new, d_other.map)
-                    let j_new: Plan = Plan.Join {
-                        left: move p_new,
-                        right: d_other.plan.clone(),
-                        join: JoinInfo { kind: .Inner, on: remap_ex_list(join.on, both_new) },
-                    }
-                    let new_branch: (Plan, Vec<u64>) = b.project_keys(move j_new, keys, both_new)
-                    acc = b.union_key_branches(move acc, .Some(move new_branch))
-
-                    // Keys of pres(old) matching d_other on join.on (skip if pres itself didn't change).
-                    if b.has_change(pres) {
-                        let (p_old, pm_old) = b.clone_at_state(pres, false)
-                        let (d_other2, dm2) = clone_plan_fresh(d_other.plan, mut b.cols)
-                        let d_orig_to_2: Map<u64, u64> = Map.new()
-                        for (ok, mid) in d_other.map.entries() { d_orig_to_2.insert(ok, remap_id(mid, dm2)) }
-                        let both_old: Map<u64, u64> = merge_maps(pm_old, d_orig_to_2)
-                        let j_old: Plan = Plan.Join {
-                            left: move p_old,
-                            right: move d_other2,
-                            join: JoinInfo { kind: .Inner, on: remap_ex_list(join.on, both_old) },
-                        }
-                        let old_branch: (Plan, Vec<u64>) = b.project_keys(move j_old, keys, both_old)
-                        acc = b.union_key_branches(move acc, .Some(move old_branch))
-                    }
-                }
-            }
-            acc
-        }
-        _ => .None,
-    }
-}
-
-priv fn DeltaBuilder.project_keys(mut b: DeltaBuilder, move input: Plan, keys: Vec<exec.Ex>, m: Map<u64, u64>) -> (Plan, Vec<u64>) {
-    let items: Vec<(u64, exec.Ex)> = []
-    let out_ids: Vec<u64> = []
-    for i in 0..keys.len() {
-        let ke: exec.Ex = remap_ex_map(keys[i], m)
-        let kid: u64 = fresh_col(mut b.cols, "_ivm_k_$i", ke.typ)
-        items.push((kid, move ke))
-        out_ids.push(kid)
-    }
-    (Plan.Project { input: move input, items: move items }, move out_ids)
-}
-
-priv fn DeltaBuilder.union_key_branches(mut b: DeltaBuilder, move a: Option<(Plan, Vec<u64>)>, move c: Option<(Plan, Vec<u64>)>) -> Option<(Plan, Vec<u64>)> {
-    match (move a, move c) {
-        (.None, .None) => .None,
-        (.Some(x), .None) => .Some(move x),
-        (.None, .Some(y)) => .Some(move y),
-        (.Some((lp, lids)), .Some((rp, rids))) => {
-            let out_ids: Vec<u64> = [alloc_col(mut b.cols, b.cols[id].clone()) for id in lids]
-            let p: Plan = Plan.Set { kind: .UnionAll, left: move lp, right: move rp, ids: out_ids.clone(), left_ids: move lids, right_ids: move rids }
-            .Some((move p, move out_ids))
-        }
-    }
 }
 
 // ---- Section 3B: Restricted Recompute Plan ----
