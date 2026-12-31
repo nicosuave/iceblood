@@ -1,0 +1,178 @@
+/// Wire-protocol schema description, SQL type strings, and metadata-only row count estimates.
+namespace engine
+
+/// Column schema, CAST-compatible SQL type names, and planner row estimate for `POST /v1/schema`.
+pub struct WireSchema {
+    pub names: Vec<str>,
+    pub types: Vec<exec.Type>,
+    pub said: Vec<str>,
+    pub shapes: Vec<Vec<tabular.Part>>,
+    /// Estimated result row count when known without reading data files and safe to expose to the caller.
+    pub estimated_rows: Option<u64>,
+}
+
+/// Describes a statement's result columns, SQL type strings, and (when `with_estimate` is true)
+/// metadata-only row estimate without running it. `columns_of` delegates here.
+pub fn describe_wire(given: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, with_estimate: bool = true) -> WireSchema needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let text: str = given.clone()
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let known: Vec<exec.Ex> = constants_of(values, wanted)?
+    if s is .DoBlock { .. } {
+        check_statement(lake, s)?
+        return WireSchema { names: ["Success"], types: [.Bool], said: ["BOOLEAN"], shapes: [], estimated_rows: .None }
+    }
+    lake.forget_numbers()
+    let (resolved, own_text, _): (sql.Statement, str, bool) = resolve_statement(move s, text, Limits {}, false, mut lake, pool)?
+    s = move resolved
+    text = move own_text
+    check_statement(lake, s)?
+    check_write_access(lake, s)?
+    if has_servers(lake) {
+        let plan: RoutePlan = route_detailed(lake, text, false)?
+        if plan.route is .Remote { sql: sent_sql, writes, .. } && plan.server_idx is .Some(k) {
+            check_remote_access(lake, s, plan, writes)?
+            let (names, types, said, shapes) = server_schema_columns(mut lake, k, sent_sql, text, plan.edits, values, plan_tables(plan), pool)?
+            return WireSchema { names: move names, types: move types, said: move said, shapes: move shapes, estimated_rows: .None }
+        }
+    }
+    if s is .Stepped { steps, of } { s = without_steps(steps, of, text, known, mut lake, pool)? }
+    match s {
+        .Query { query } => {
+            let p: Prepared = prepare_query(query, text, known, mut lake, pool)?
+            let (names, types, shapes) = p.columns()
+            let said: Vec<str> = p.statement.said.clone()
+            let est: Option<u64> = if with_estimate { estimate_wire_rows(p, pool) } else { .None }
+            WireSchema { names: move names, types: move types, said: move said, shapes: move shapes, estimated_rows: est }
+        }
+        .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } | .ShowCreate { .. } => {
+            let (names, types, shapes) = shape_shown(s)
+            WireSchema { names: move names, types: move types, said: [], shapes: move shapes, estimated_rows: .None }
+        }
+        .RefreshMaterializedView { .. } => {
+            let (names, types, shapes) = refresh_columns()
+            WireSchema { names: move names, types: move types, said: ["VARCHAR", "VARCHAR", "BIGINT", "BIGINT"], shapes: move shapes, estimated_rows: .None }
+        }
+        .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } | .Truncate { .. } => {
+            WireSchema { names: ["Count"], types: [.Int], said: ["BIGINT"], shapes: [], estimated_rows: .None }
+        }
+        .Change { with, returning, of } => {
+            if returning.len() == 0 {
+                return WireSchema { names: ["Count"], types: [.Int], said: ["BIGINT"], shapes: [], estimated_rows: .None }
+            }
+            let j = Job { text: text.clone(), known: move known, limits: Limits {}, with: with.clone(), returning: returning.clone() }
+            let (p, first): (Prepared, u64) = prepare_change(j, of, mut lake, pool)?
+            let (names, types, shapes) = p.columns()
+            let n: u64 = p.statement.said.len()
+            let said: Vec<str> = if first <= n { p.statement.said[first..n].to_vec() } else { [] }
+            WireSchema { names: names[first..names.len()].to_vec(), types: types[first..types.len()].to_vec(), said: move said, shapes: move shapes, estimated_rows: .None }
+        }
+        .CreateTable { make } if make.query.len() > 0 => {
+            WireSchema { names: ["Count"], types: [.Int], said: ["BIGINT"], shapes: [], estimated_rows: .None }
+        }
+        .Maintain { task } => {
+            let (names, types) = upkeep_columns(task)?
+            WireSchema { names: move names, types: move types, said: [], shapes: [], estimated_rows: .None }
+        }
+        .Copy { copy } => {
+            let none: Lake = Lake.folder(".")
+            let p: Prepared = prepare(no_copy_answer(copy_plan(with_target(copy, text, known, mut lake, pool)?, text)?), mut none, pool)?
+            let (names, types, shapes) = p.columns()
+            WireSchema { names: move names, types: move types, said: p.statement.said.clone(), shapes: move shapes, estimated_rows: .None }
+        }
+        .Explain { .. } => {
+            WireSchema { names: ["explain_key", "explain_value"], types: [.Text, .Text], said: ["VARCHAR", "VARCHAR"], shapes: [], estimated_rows: .None }
+        }
+        _ => WireSchema { names: ["Success"], types: [.Bool], said: ["BOOLEAN"], shapes: [], estimated_rows: .None },
+    }
+}
+
+/// Estimates the output row count of `p` via the planner's own [[estimate]] / [[guess]] using only
+/// metadata already loaded by planning (snapshot summaries / manifest list), without reading data files.
+/// Returns `.None` when any referenced table is behind a secure view or has an unknown row count.
+priv fn estimate_wire_rows(p: Prepared, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, objstore.Host } {
+    if has_secure_barrier(p) { return .None }
+    let s: view Statement = p.statement
+    let scanned: Vec<bool> = Vec.filled<bool>(p.tables.len(), false)
+    mark_scanned(s.plan, mut scanned)
+    for q in s.shared { mark_scanned(q, mut scanned) }
+    for q in s.params { mark_scanned(q.plan, mut scanned) }
+    let stats: Vec<TableStats> = []
+    let table_rows: Vec<Option<u64>> = []
+    for k in 0..p.tables.len() {
+        if !scanned[k] {
+            stats.push(TableStats { rows: 0.0, files: [] })
+            table_rows.push(.None)
+            continue
+        }
+        let n: u64 = known_table_rows(p.tables[k], pool)?
+        stats.push(TableStats { rows: n.to_f64(), files: [], listed: .Some(n) })
+        table_rows.push(.Some(n))
+    }
+    // `guess` clamps Scan to >= 1.0 to avoid zero denominators in join selectivity; report exact 0 for an empty direct scan.
+    if is_empty_direct_scan(s.plan, table_rows) { return .Some(0) }
+    let r: Runner = new_runner(p.statement, p.tables, move stats, exec.Context.new(1), scan.ScanOptions {})
+    let (rows, _) = estimate(mut r, p.statement.plan)
+    if std.f64.is_nan(rows) || std.f64.is_infinite(rows) || rows < 0.0 || rows >= 18446744073709551615.0 { return .None }
+    .Some(rows.round().to_u64())
+}
+
+/// Whether `p` reads through any `CREATE SECURE VIEW` barrier.
+priv fn has_secure_barrier(p: Prepared) -> bool {
+    if p.tables.any(|t: TableInfo| -> bool { t.view.any(|v: ViewInfo| -> bool { v.secure }) }) { return true }
+    let s: view Statement = p.statement
+    if plan_has_secure(s.plan) { return true }
+    for q in s.shared { if plan_has_secure(q) { return true } }
+    for q in s.params { if plan_has_secure(q.plan) { return true } }
+    false
+}
+
+priv fn plan_has_secure(p: Plan) -> bool {
+    if p is .Secure { .. } { return true }
+    for child in p.inputs() { if plan_has_secure(child) { return true } }
+    false
+}
+
+priv fn mark_scanned(p: Plan, mut scanned: Vec<bool>) {
+    if p is .Scan { table, .. } && table < scanned.len() { scanned[table] = true }
+    for child in p.inputs() { mark_scanned(child, mut scanned) }
+}
+
+priv fn is_empty_direct_scan(p: Plan, table_rows: [Option<u64>]) -> bool {
+    match p {
+        .Scan { table, .. } => table < table_rows.len() && table_rows[table] == .Some(0),
+        .Project { input, .. } | .Filter { input, .. } | .Sort { input, .. } => is_empty_direct_scan(input, table_rows),
+        _ => false,
+    }
+}
+
+/// Row count of `t` known from metadata without reading data files, or `.None` if unknown.
+priv fn known_table_rows(t: TableInfo, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, objstore.Host } {
+    if t.held.len() > 0 || t.lent is .Some(_) { return .Some(t.rows_here()) }
+    if t.only is .Some(fs) { return counted_entries_rows(fs) }
+    if t.files.len() > 0 { return counted_entries_rows(t.files) }
+    if t.source is .Some(_) || t.view.len() > 0 { return .None }
+    let .Some(snap) = t.table.snapshot else {
+        // Empty Iceberg table with no snapshot yet.
+        return if t.table.external is .None { .Some(0) } else { .None }
+    }
+    if snap.rows is .Some(n) && n >= 0 { return .Some(n.to_u64()) }
+    // Snapshot summary omitted `total-records`: fall back to the Iceberg manifest list (metadata only, no data files).
+    if snap.list.len() > 0 && (try scan.check_named(t.table, snap.list)).is_ok() {
+        let got: Result<Vec<Vec<u8>>, objstore.StoreError> = try pool.read_frozen([snap.list.clone()])
+        if got is .Ok(bodies) && bodies.len() == 1 {
+            if (try manifests_in(snap.list, bodies[0])) is .Ok(ms) { return listed_rows(ms) }
+        }
+    }
+    .None
+}
+
+/// Sum of row counts for already-counted data entries; `.None` if any data entry's row count is unknown.
+priv fn counted_entries_rows(entries: [tabular.Entry]) -> Option<u64> {
+    let total: u64 = 0
+    for e in entries {
+        if e.content != .Data { continue }
+        if !e.counted { return .None }
+        total = std.u64.saturating_add(total, e.rows)
+    }
+    .Some(total)
+}

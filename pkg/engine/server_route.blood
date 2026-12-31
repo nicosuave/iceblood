@@ -1,0 +1,1176 @@
+/// Routing SQL statements between local execution and attached iceblood servers,
+/// with AST-driven token-level SQL rewriting and reverse error-position mapping.
+namespace engine
+
+/// Whether a statement runs locally or is passed through as SQL text to one attached iceblood server.
+@derive(Eq, Show)
+pub enum Route {
+    Local
+    Remote { server: ServerRef, sql: str, writes: bool }
+}
+
+/// One byte-range replacement in the original SQL text.
+@derive(Eq, Show)
+priv struct TextEdit {
+    priv from: u64,
+    priv to: u64,
+    priv insert: str,
+}
+
+/// Detailed routing result for the engine (keeps edits for error-position mapping and table paths for access checks).
+priv struct RoutePlan {
+    priv route: Route,
+    priv server_idx: Option<u64> = .None,
+    priv edits: Vec<TextEdit> = [],
+    priv read_tables: Vec<Vec<str>> = [],
+    priv write_tables: Vec<Vec<str>> = [],
+    priv write_schemas: Vec<Vec<str>> = [],
+    priv touches_server: bool = false,
+}
+
+/// All table paths referenced by `plan` (write targets first, then reads), deduplicated.
+priv fn plan_tables(plan: RoutePlan) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for p in plan.write_tables { push_unique_path(mut out, p) }
+    for p in plan.read_tables { push_unique_path(mut out, p) }
+    out
+}
+
+/// Decides whether `text` runs locally or goes whole to an attached iceblood server.
+/// With `whole: true` (ADBC with uri), statements go to the current server unless they configure the local session or name another catalog.
+/// With `whole: false`, statements go remote only when all referenced tables belong to one server and nothing depends on local session state.
+pub fn Lake.route(l: Lake, text: str, whole: bool) -> Route fails { Error } {
+    route_detailed(l, text, whole)?.route
+}
+
+/// Whether `l` has at least one attached iceblood server mount.
+priv fn has_servers(l: Lake) -> bool {
+    for m in l.mounts { if mount_is_server(m) { return true } }
+    false
+}
+
+/// Index of the current mount if it is an attached iceblood server.
+priv fn Lake.current_server_mount(l: Lake) -> Option<u64> {
+    let k: u64 = l.current_mount()?
+    if mount_is_server(l.mounts[k]) { .Some(k) } else { .None }
+}
+
+/// Returns the first non-default result-affecting session setting name, if any.
+priv fn non_default_setting(k: sql.Kept) -> Option<str> {
+    if k.zone.len() > 0 { return .Some("timezone") }
+    if k.nulls is .Some(_) { return .Some("default_null_order") }
+    if k.descending { return .Some("default_order") }
+    if !k.dividing.is_usual() { return .Some("division") }
+    if k.collation.len() > 0 { return .Some("default_collation") }
+    if k.arrows { return .Some("lambda_syntax") }
+    if k.idle { return .Some("order_by_non_integer_literal") }
+    if k.first { return .Some("scalar_subquery_error_on_multiple_rows") }
+    .None
+}
+
+/// Computes the full routing decision, token edits, and referenced paths for `text`.
+priv fn route_detailed(l: Lake, text: str, whole: bool) -> RoutePlan fails { Error } {
+    if !has_servers(l) { return RoutePlan { route: .Local } }
+    // Session setup statements always stay local in both modes.
+    if (try sql.parse_step(text)) is .Ok(.Some(_)) { return RoutePlan { route: .Local } }
+    if (try sql.parse_keeping(text)) is .Ok(.Some(_)) { return RoutePlan { route: .Local } }
+
+    let parsed: Result<(sql.Statement, u64), sql.SyntaxError> = try sql.parse_statement(text)
+    let .Ok((stmt, _)) = move parsed else {
+        // In `whole: true` mode, forward unparsed SQL (e.g. syntax from a newer server) to the current server
+        // unless it begins with a local session/transaction keyword.
+        if whole && l.current_server_mount() is .Some(k) && !starts_local_keyword(text) {
+            let .Some(sref) = mount_server_ref(l.mounts[k]) else { return RoutePlan { route: .Local } }
+            return RoutePlan {
+                route: .Remote { server: sref, sql: text.clone(), writes: !looks_read_only_text(text) },
+                server_idx: .Some(k),
+                touches_server: true,
+            }
+        }
+        return RoutePlan { route: .Local }
+    }
+
+    route_statement(l, stmt, text, whole)?
+}
+
+/// Whether `text`'s first non-comment word is a local session-setup or transaction keyword.
+priv fn starts_local_keyword(text: str) -> bool {
+    let toks: Vec<sql.Span> = non_comment_spans(text)
+    if toks.len() == 0 { return true }
+    let .Some(w) = sql.span_name(text, toks[0]) else { return false }
+    let low: str = std.text.lower(w)
+    if low is "attach" | "detach" | "use" | "set" | "reset" | "pragma" | "begin" | "start" | "commit" | "end" | "rollback" | "abort" | "prepare" | "deallocate" | "install" | "load" {
+        return true
+    }
+    if low is "create" | "drop" {
+        for i in 1..std.num.min(toks.len(), 5) {
+            if sql.span_name(text, toks[i]) is .Some(next) && std.text.lower(next) is "secret" | "macro" | "type" | "sequence" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn looks_read_only_text(text: str) -> bool {
+    let toks: Vec<sql.Span> = non_comment_spans(text)
+    if toks.len() == 0 { return true }
+    let .Some(w) = sql.span_name(text, toks[0]) else { return false }
+    std.text.lower(w) is "select" | "from" | "values" | "table" | "show" | "describe" | "desc" | "summarize" | "explain"
+}
+
+/// Collected references from an AST walk for routing decisions and AST-driven SQL rewriting.
+priv struct RouteScan {
+    priv writes: bool = false,
+    priv read_tables: Vec<Vec<str>> = [],
+    /// Table paths and their AST byte offsets (`TableRef.Table` / `TableRef.Past`), excluding CTE references.
+    priv table_ats: Vec<(Vec<str>, u64)> = [],
+    priv bare_reads: Vec<(str, u64)> = [],
+    priv write_tables: Vec<Vec<str>> = [],
+    priv write_schemas: Vec<Vec<str>> = [],
+    /// Dotted column references (`path.len() >= 2`) and their AST byte offsets (`Expr.Column`).
+    priv col_ats: Vec<(Vec<str>, u64)> = [],
+    priv has_local_dep: bool = false,
+    priv has_write_dep: bool = false,
+    priv cte_names: Vec<str> = [],
+    priv alias_names: Vec<str> = [],
+    priv star_tables: Vec<str> = [],
+    priv stay_local_always: bool = false,
+    priv local_unless_whole: bool = false,
+}
+
+priv fn route_statement(l: Lake, stmt: sql.Statement, text: str, whole: bool) -> RoutePlan fails { Error } {
+    let sc = RouteScan {}
+    scan_statement(stmt, [], l, whole, mut sc)
+
+    if sc.stay_local_always { return RoutePlan { route: .Local } }
+    if !whole && sc.local_unless_whole { return RoutePlan { route: .Local } }
+
+    // Classify every referenced table and schema path.
+    let target_server: Option<u64> = .None
+    let read_servers: Vec<u64> = []
+    let write_servers: Vec<u64> = []
+    let has_other_table: bool = false
+    let has_other_write: bool = false
+
+    for p in sc.write_tables {
+        match classify_table(l, p, whole) {
+            .Server(k) => {
+                if !write_servers.contains(k) { write_servers.push(k) }
+                if target_server is .None { target_server = .Some(k) }
+            }
+            .Other => { has_other_write = true; has_other_table = true }
+            .LocalOnly => { has_other_write = true; has_other_table = true; sc.has_local_dep = true }
+        }
+    }
+    for sp in sc.write_schemas {
+        match classify_schema(l, sp) {
+            .Server(k) => {
+                if !write_servers.contains(k) { write_servers.push(k) }
+                if target_server is .None { target_server = .Some(k) }
+            }
+            .Other => { has_other_write = true; has_other_table = true }
+            .LocalOnly => { has_other_write = true; has_other_table = true; sc.has_local_dep = true }
+        }
+    }
+    for p in sc.read_tables {
+        match classify_table(l, p, whole) {
+            .Server(k) => {
+                if !read_servers.contains(k) { read_servers.push(k) }
+                if target_server is .None { target_server = .Some(k) }
+            }
+            .Other => { has_other_table = true }
+            .LocalOnly => { has_other_table = true; sc.has_local_dep = true }
+        }
+    }
+
+    let touches_server: bool = write_servers.len() > 0 || read_servers.len() > 0
+
+    // Writes to a server while reading/writing elsewhere (or with local files/URLs) are unsupported.
+    if write_servers.len() > 0 {
+        let wk: u64 = write_servers[0]
+        let multi_server: bool = write_servers.len() > 1 || read_servers.any(|k: u64| -> bool { k != wk })
+        if multi_server || has_other_table || sc.has_local_dep || sc.has_write_dep {
+            fail .Unsupported { what: "writing to attached server ${l.mounts[wk].name} while reading or writing outside it" }
+        }
+    }
+
+    // Determine the single candidate server mount.
+    let chosen: Option<u64> = if write_servers.len() + read_servers.len() > 0 {
+        let first: u64 = target_server ?? 0
+        let all_same: bool = !has_other_table && !write_servers.any(|k: u64| -> bool { k != first }) && !read_servers.any(|k: u64| -> bool { k != first })
+        if all_same { .Some(first) } else { .None }
+    } else if whole && !has_other_table && !has_other_write {
+        l.current_server_mount()
+    } else {
+        .None
+    }
+
+    let .Some(k) = chosen else {
+        return RoutePlan { route: .Local, read_tables: move sc.read_tables, write_tables: move sc.write_tables, write_schemas: move sc.write_schemas, touches_server: touches_server }
+    }
+
+    // In `whole: false`, local session dependencies keep reads local and forbid writes.
+    if !whole && sc.has_local_dep {
+        if sc.writes {
+            fail .Unsupported { what: "writing to attached server ${l.mounts[k].name} with local session state or files" }
+        }
+        return RoutePlan { route: .Local, read_tables: move sc.read_tables, write_tables: move sc.write_tables, write_schemas: move sc.write_schemas, touches_server: touches_server }
+    }
+
+    // Non-default result-changing session settings in `whole: false`: read -> `.Local`, write -> error.
+    if !whole {
+        if non_default_setting(l.kept) is .Some(setting) {
+            if sc.writes {
+                fail .Unsupported { what: "writing to attached server ${l.mounts[k].name} while $setting is set to a non-default value" }
+            }
+            return RoutePlan { route: .Local, read_tables: move sc.read_tables, write_tables: move sc.write_tables, write_schemas: move sc.write_schemas, touches_server: touches_server }
+        }
+    }
+
+    // Real ambiguity check: CTE or table alias named `prod` together with a `prod.` path,
+    // `prod.*`, or a dotted column/field path `prod.x` that doesn't unambiguously extend a `prod.*` table path.
+    let sname: str = l.mounts[k].name.clone()
+    let prefixed_tables: Vec<Vec<str>> = collect_prefixed_paths(sc.read_tables, sc.write_tables, sname)
+    let prefixed_schemas: Vec<Vec<str>> = [p.clone() for p in sc.write_schemas if p.len() >= 2 && std.text.eq_ignore_ascii_case(p[0], sname)]
+    if has_name_conflict(sc, sname, prefixed_tables, prefixed_schemas) {
+        return RoutePlan { route: .Local, read_tables: move sc.read_tables, write_tables: move sc.write_tables, write_schemas: move sc.write_schemas, touches_server: touches_server }
+    }
+
+    // Rewrite SQL tokens using AST positions: drop `prod.` prefix and insert `USE prod.a` / `DEFAULT_SCHEMA` schema before 1-part table names.
+    let cur_schema: Vec<str> = if l.current_mount() == .Some(k) { l.here() } else { [] }
+    let edits: Vec<TextEdit> = build_edits(text, sname, l.mounts[k].space, cur_schema, prefixed_tables, prefixed_schemas, sc)?
+    let rewritten: str = apply_edits(text, edits)
+    let .Some(sref) = mount_server_ref(l.mounts[k]) else { return RoutePlan { route: .Local } }
+
+    RoutePlan {
+        route: .Remote { server: move sref, sql: move rewritten, writes: sc.writes },
+        server_idx: .Some(k),
+        edits: move edits,
+        read_tables: move sc.read_tables,
+        write_tables: move sc.write_tables,
+        write_schemas: move sc.write_schemas,
+        touches_server: true,
+    }
+}
+
+// ---- Path classification ----
+
+@derive(Copy, Eq)
+priv enum PathClass {
+    Server(u64)
+    Other
+    LocalOnly
+}
+
+priv fn classify_table(l: Lake, p: Vec<str>, whole: bool) -> PathClass {
+    if p.len() == 0 { return .Other }
+    if is_place(p) || is_file(p) { return .LocalOnly }
+    if l.temp_table(p) is .Some(_) || l.temp_view(p) is .Some(_) { return .LocalOnly }
+    let first_low: str = std.text.lower(p[0])
+    if first_low is "temp" | "pg_temp" { return .LocalOnly }
+    if !whole && (first_low is "system" | "information_schema" | "pg_catalog") { return .LocalOnly }
+    if whole && p.len() >= 2 && (first_low is "information_schema" | "pg_catalog" | "system") {
+        if l.current_server_mount() is .Some(k) { return .Server(k) }
+        return .LocalOnly
+    }
+    if l.mounted(p) is .Some((k, _)) {
+        if mount_is_server(l.mounts[k]) { return .Server(k) }
+        return .Other
+    }
+    .Other
+}
+
+priv fn classify_schema(l: Lake, sp: Vec<str>) -> PathClass {
+    if sp.len() == 0 {
+        if l.current_server_mount() is .Some(k) { return .Server(k) }
+        return .Other
+    }
+    if l.mounted_space(sp) is .Some((k, _)) {
+        if mount_is_server(l.mounts[k]) { return .Server(k) }
+        return .Other
+    }
+    .Other
+}
+
+// ---- AST walker ----
+
+priv fn push_unique_path(mut list: Vec<Vec<str>>, p: Vec<str>) {
+    if p.len() > 0 && !list.contains(p) { list.push(p.clone()) }
+}
+
+priv fn push_low(mut list: Vec<str>, name: str) {
+    if name.len() == 0 { return }
+    let low: str = std.text.lower(name)
+    if !list.contains(low) { list.push(move low) }
+}
+
+priv fn scan_statement(s: sql.Statement, known: Vec<str>, l: Lake, whole: bool, mut sc: RouteScan) {
+    match s {
+        .Begin { .. } | .Commit | .Rollback | .Keep { .. } | .AttachMemory { .. } | .ShowDatabases => {
+            sc.stay_local_always = true
+        }
+        .Execute { .. } | .ExecuteImmediate { .. } | .DynamicName { .. } | .DoBlock { .. } => {
+            sc.stay_local_always = true
+        }
+        .Explain { of, .. } => {
+            // In `whole: false`, `EXPLAIN` renders `Remote Query (<name>)` locally via `remote_explain`.
+            sc.local_unless_whole = true
+            scan_statement(of, known, l, whole, mut sc)
+        }
+        .Describe { query } => {
+            // In `whole: false`, `DESCRIBE` uses `/v1/schema` via `try_describe_server`.
+            sc.local_unless_whole = true
+            scan_query(query, known, l, whole, mut sc)
+        }
+        .Summarize { query } => {
+            // `SUMMARIZE` runs the whole statement remotely in both modes (and still checks access rules before sending).
+            scan_query(query, known, l, whole, mut sc)
+        }
+        .ShowTables { space, all } => {
+            // In `whole: false`, handled locally through `/v1/tables` with local access filtering.
+            sc.local_unless_whole = true
+            if all { sc.stay_local_always = true; return }
+            if space.len() > 0 { push_unique_path(mut sc.write_schemas, space) }
+        }
+        .ShowSchemas { of } => {
+            // In `whole: false`, handled locally through `/v1/namespaces`.
+            sc.local_unless_whole = true
+            if of.len() > 0 { push_unique_path(mut sc.write_schemas, [of.clone()]) }
+        }
+        .ShowIndexes { of } => {
+            // No local metadata endpoint exists for indexes; pass `SHOW INDEXES` over whole in both modes.
+            push_unique_path(mut sc.read_tables, of)
+        }
+        // The server holds the text of its views and the options of its tables.
+        .ShowCreate { name, .. } => push_unique_path(mut sc.read_tables, name),
+        .Query { query } => scan_query(query, known, l, whole, mut sc),
+        .Copy { copy } => {
+            // `COPY ... TO 'path'` writes to a local/remote file path.
+            sc.writes = true
+            sc.local_unless_whole = true
+            sc.has_local_dep = true
+            scan_query(copy.query, known, l, whole, mut sc)
+        }
+        .Export { of, .. } => {
+            sc.has_local_dep = true
+            if of.len() > 0 { push_unique_path(mut sc.write_schemas, [of.clone()]) }
+        }
+        .Import { .. } => {
+            sc.has_local_dep = true
+            sc.has_write_dep = true
+        }
+        .CopyDatabase { of, to, .. } => {
+            sc.writes = true
+            sc.has_write_dep = true
+            if of.len() > 0 { push_unique_path(mut sc.read_tables, [of.clone(), "*"]) }
+            if to.len() > 0 { push_unique_path(mut sc.write_schemas, [to.clone()]) }
+        }
+        .CreateTable { make } => {
+            sc.writes = true
+            if make.temp { sc.stay_local_always = true }
+            else { push_unique_path(mut sc.write_tables, make.name) }
+            for c in make.columns {
+                check_typedef_dep(c.typ, l, mut sc)
+                for e in c.initial { scan_expr(e, known, l, whole, mut sc) }
+            }
+            for q in make.query { scan_query(q, known, l, whole, mut sc) }
+        }
+        .CreateSchema { name, .. } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_schemas, name)
+        }
+        .CreateView { name, query, temp, .. } => {
+            sc.writes = true
+            if temp { sc.stay_local_always = true }
+            else { push_unique_path(mut sc.write_tables, name) }
+            scan_query(query, known, l, whole, mut sc)
+        }
+        .CreateMaterializedView { make } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, make.name)
+            scan_query(make.query, known, l, whole, mut sc)
+        }
+        .RefreshMaterializedView { name, .. } | .RenameView { name, .. } | .CommentView { name, .. } | .Reindex { name } | .Truncate { name } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, name)
+        }
+        .Drop { kind, name, .. } => {
+            sc.writes = true
+            if kind == .Schema { push_unique_path(mut sc.write_schemas, name) }
+            else { push_unique_path(mut sc.write_tables, name) }
+        }
+        .Alter { name, change, .. } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, name)
+            scan_alter(change, known, l, whole, mut sc)
+        }
+        .CreateIndex { make } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, make.table)
+        }
+        .DropIndex { space, table, .. } => {
+            sc.writes = true
+            if table.len() > 0 { push_unique_path(mut sc.write_tables, table) }
+            else if space.len() > 0 { push_unique_path(mut sc.write_schemas, space) }
+        }
+        .CreateTrigger { make } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, make.table)
+        }
+        .DropTrigger { table, .. } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, table)
+        }
+        .Insert { name, query, alias, conflict, .. } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, name)
+            push_low(mut sc.alias_names, alias)
+            for q in query { scan_query(q, known, l, whole, mut sc) }
+            for cf in conflict {
+                for e in cf.filter { scan_expr(e, known, l, whole, mut sc) }
+                if cf.act is .Update { sets } {
+                    for a in sets {
+                        for e in a.value { scan_expr(e, known, l, whole, mut sc) }
+                    }
+                }
+            }
+        }
+        .Delete { name, alias, using, filter } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, name)
+            push_low(mut sc.alias_names, alias)
+            for u in using { scan_table(u, known, l, whole, mut sc) }
+            for e in filter { scan_expr(e, known, l, whole, mut sc) }
+        }
+        .Update { name, alias, sets, from, filter } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, name)
+            push_low(mut sc.alias_names, alias)
+            for a in sets {
+                for e in a.value { scan_expr(e, known, l, whole, mut sc) }
+            }
+            for f in from { scan_table(f, known, l, whole, mut sc) }
+            for e in filter { scan_expr(e, known, l, whole, mut sc) }
+        }
+        .Merge { merge } => {
+            sc.writes = true
+            push_unique_path(mut sc.write_tables, merge.name)
+            push_low(mut sc.alias_names, merge.alias)
+            scan_table(merge.source, known, l, whole, mut sc)
+            for e in merge.on { scan_expr(e, known, l, whole, mut sc) }
+            for w in merge.whens {
+                for e in w.also { scan_expr(e, known, l, whole, mut sc) }
+                match w.act {
+                    .Update { sets, .. } => {
+                        for a in sets {
+                            for e in a.value { scan_expr(e, known, l, whole, mut sc) }
+                        }
+                    }
+                    .Insert { values, .. } => {
+                        for a in values {
+                            for e in a.value { scan_expr(e, known, l, whole, mut sc) }
+                        }
+                    }
+                    .Error { message } => { for e in message { scan_expr(e, known, l, whole, mut sc) } }
+                    .Nothing | .Delete => {}
+                }
+            }
+        }
+        .Change { with, returning, of } => {
+            let names: Vec<str> = known.clone()
+            for c in with {
+                push_low(mut sc.cte_names, c.name)
+                let inner: Vec<str> = names.clone()
+                names.push(std.text.lower(c.name))
+                for q in c.query { scan_query(q, if c.recursive { names } else { inner }, l, whole, mut sc) }
+            }
+            for item in returning {
+                scan_expr(item.expr, names, l, whole, mut sc)
+            }
+            scan_statement(of, names, l, whole, mut sc)
+        }
+        .Stepped { steps, of } => {
+            sc.writes = true
+            for st in steps { scan_statement(st.of, known, l, whole, mut sc) }
+            scan_statement(of, known, l, whole, mut sc)
+        }
+        .Maintain { task } => {
+            sc.writes = true
+            match task {
+                .MakeRef { make } => push_unique_path(mut sc.write_tables, make.name),
+                .DropRef { name, .. } | .Order { name, .. } => push_unique_path(mut sc.write_tables, name),
+                .Call { call } => {
+                    if is_session_procedure(call.name) {
+                        sc.has_local_dep = true
+                    } else {
+                        // Treat unknown/maintenance CALLs conservatively in `whole: false`.
+                        sc.has_local_dep = !whole
+                        for a in call.args {
+                            if a.value is .Path { path } { push_unique_path(mut sc.write_tables, path) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn scan_alter(a: sql.Alteration, known: Vec<str>, l: Lake, whole: bool, mut sc: RouteScan) {
+    match a {
+        .AddColumn { column, .. } => {
+            check_typedef_dep(column.typ, l, mut sc)
+            for e in column.initial { scan_expr(e, known, l, whole, mut sc) }
+        }
+        .ColumnType { typ, by, .. } => {
+            check_typedef_dep(typ, l, mut sc)
+            for e in by { scan_expr(e, known, l, whole, mut sc) }
+        }
+        .Default { value, .. } => {
+            for e in value { scan_expr(e, known, l, whole, mut sc) }
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_query(q: sql.Query, known: Vec<str>, l: Lake, whole: bool, mut sc: RouteScan) {
+    let names: Vec<str> = known.clone()
+    for c in q.with {
+        push_low(mut sc.cte_names, c.name)
+        let inner: Vec<str> = names.clone()
+        names.push(std.text.lower(c.name))
+        for cq in c.query { scan_query(cq, if c.recursive { names } else { inner }, l, whole, mut sc) }
+        for k in c.keys { scan_expr(k.expr, names, l, whole, mut sc) }
+    }
+    scan_body(q.body, names, l, whole, mut sc)
+    for o in q.order { scan_expr(o.expr, names, l, whole, mut sc) }
+    for e in q.limit { scan_expr(e, names, l, whole, mut sc) }
+    for e in q.offset { scan_expr(e, names, l, whole, mut sc) }
+}
+
+priv fn scan_body(b: sql.Body, known: Vec<str>, l: Lake, whole: bool, mut sc: RouteScan) {
+    match b {
+        .Nested { query } => scan_query(query, known, l, whole, mut sc),
+        .Values { rows } => { for r in rows { for e in r { scan_expr(e, known, l, whole, mut sc) } } }
+        .Set { left, right, .. } => {
+            scan_body(left, known, l, whole, mut sc)
+            scan_body(right, known, l, whole, mut sc)
+        }
+        .Select { select } => {
+            for t in select.from { scan_table(t, known, l, whole, mut sc) }
+            for i in select.items { scan_expr(i.expr, known, l, whole, mut sc) }
+            for e in select.on { scan_expr(e, known, l, whole, mut sc) }
+            for e in select.filter { scan_expr(e, known, l, whole, mut sc) }
+            for e in select.having { scan_expr(e, known, l, whole, mut sc) }
+            for e in select.qualify { scan_expr(e, known, l, whole, mut sc) }
+            for g in select.group { scan_group(g, known, l, whole, mut sc) }
+            for sp in select.sample { scan_expr(sp.count, known, l, whole, mut sc) }
+        }
+    }
+}
+
+priv fn scan_group(g: sql.GroupItem, known: Vec<str>, l: Lake, whole: bool, mut sc: RouteScan) {
+    match g {
+        .One { expr } => scan_expr(expr, known, l, whole, mut sc),
+        .All => {}
+        .Rollup { items } | .Cube { items } => { for row in items { for e in row { scan_expr(e, known, l, whole, mut sc) } } }
+        .Together { items } => { for e in items { scan_expr(e, known, l, whole, mut sc) } }
+        .Sets { items } => { for it in items { scan_group(it, known, l, whole, mut sc) } }
+    }
+}
+
+priv fn scan_moment(m: sql.Moment, known: Vec<str>, l: Lake, whole: bool, mut sc: RouteScan) {
+    match m {
+        .Version(e) | .Time(e) | .Branch(e) | .Tag(e) => scan_expr(e, known, l, whole, mut sc),
+    }
+}
+
+priv fn scan_match(spec: sql.Match, known: Vec<str>, l: Lake, whole: bool, mut sc: RouteScan) {
+    push_low(mut sc.alias_names, spec.alias)
+    scan_table(spec.input, known, l, whole, mut sc)
+    for p in spec.partition { scan_expr(p.expr, known, l, whole, mut sc) }
+    for o in spec.order { scan_expr(o.expr, known, l, whole, mut sc) }
+    for (e, _) in spec.measures { scan_expr(e, known, l, whole, mut sc) }
+    for (_, e) in spec.defines { scan_expr(e, known, l, whole, mut sc) }
+}
+
+priv fn scan_table(t: sql.TableRef, known: Vec<str>, l: Lake, whole: bool, mut sc: RouteScan) {
+    match t {
+        .Table { path, alias, at, .. } => {
+            push_low(mut sc.alias_names, alias)
+            if (path.len() == 1 || is_recurring(path)) && known.contains(std.text.lower(path[path.len() - 1])) { return }
+            push_unique_path(mut sc.read_tables, path)
+            sc.table_ats.push((path.clone(), at))
+            if path.len() == 1 { sc.bare_reads.push((path[0].clone(), at)) }
+        }
+        .Past { path, moment, alias, at, .. } => {
+            push_low(mut sc.alias_names, alias)
+            scan_moment(moment, known, l, whole, mut sc)
+            if path.len() == 1 && known.contains(std.text.lower(path[0])) { return }
+            push_unique_path(mut sc.read_tables, path)
+            sc.table_ats.push((path.clone(), at))
+            if path.len() == 1 { sc.bare_reads.push((path[0].clone(), at)) }
+        }
+        .Derived { query, alias, .. } => {
+            push_low(mut sc.alias_names, alias)
+            scan_query(query, known, l, whole, mut sc)
+        }
+        .Join { left, right, on, .. } => {
+            scan_table(left, known, l, whole, mut sc)
+            scan_table(right, known, l, whole, mut sc)
+            for e in on { scan_expr(e, known, l, whole, mut sc) }
+        }
+        .Sampled { source, sample } => {
+            scan_table(source, known, l, whole, mut sc)
+            scan_expr(sample.count, known, l, whole, mut sc)
+        }
+        .Pivot { source, on, made, alias, .. } => {
+            push_low(mut sc.alias_names, alias)
+            scan_table(source, known, l, whole, mut sc)
+            for m in made { scan_expr(m.expr, known, l, whole, mut sc) }
+            for o in on {
+                for e in o.on { scan_expr(e, known, l, whole, mut sc) }
+                for q in o.query { scan_query(q, known, l, whole, mut sc) }
+            }
+        }
+        .Unpivot { source, items, alias, .. } => {
+            push_low(mut sc.alias_names, alias)
+            scan_table(source, known, l, whole, mut sc)
+            for it in items { scan_expr(it.expr, known, l, whole, mut sc) }
+        }
+        .Unnest { args, alias, .. } => {
+            push_low(mut sc.alias_names, alias)
+            for e in args { scan_expr(e, known, l, whole, mut sc) }
+        }
+        .Match { spec } => scan_match(spec, known, l, whole, mut sc),
+        .Function { name, args, named, alias, .. } => {
+            push_low(mut sc.alias_names, alias)
+            let low: str = std.text.lower(name)
+            if low == sql.SHOWN {
+                // `FROM (SUMMARIZE ...)` and `FROM (DESCRIBE ...)` can pass through when all their tables are on one server;
+                // `FROM (SHOW ...)` stays local so local catalog metadata and access filters apply.
+                let is_show_meta: bool = !(args.len() >= 1 && args[0] is .Text { value } && (value == "summarize" || value == "describe"))
+                if is_show_meta { sc.has_local_dep = true }
+            } else if is_local_table_function(low, l, whole) {
+                sc.has_local_dep = true
+            }
+            for e in args { scan_expr(e, known, l, whole, mut sc) }
+            for (_, e) in named { scan_expr(e, known, l, whole, mut sc) }
+        }
+    }
+}
+
+/// Table functions that read local files/URLs, local catalogs, or local session state.
+priv fn is_local_table_function(low: str, l: Lake, whole: bool) -> bool {
+    if low == sql.SHOWN { return true }
+    if l.kept.macros.any(|m: sql.Macro| -> bool { m.makes_table() && std.text.eq_ignore_ascii_case(m.name, low) }) { return true }
+    // File/URL readers and local-only functions.
+    if low is "read_parquet" | "parquet_scan" | "read_csv" | "read_csv_auto" | "read_json" | "read_json_auto"
+        | "read_json_objects" | "read_ndjson" | "read_ndjson_auto" | "read_ndjson_objects"
+        | "read_xml" | "read_xml_objects" | "read_xlsx" | "read_files" | "read_listing" | "read_ducklake"
+        | "iceberg_scan" | "sniff_csv" | "glob" | "query" | "query_table" | "which_secret"
+        || low.starts_with("read_") {
+        return true
+    }
+    if !whole && (low.starts_with("duckdb_") || low.starts_with("iceberg_") || low.starts_with("pragma_") || low == "pg_timezone_names") {
+        return true
+    }
+    // Pure generative functions (`range`, `generate_series`, `unnest`, `json_each`, `json_tree`, `test_all_types`, `histogram`, `histogram_values`) are safe.
+    if low is "range" | "generate_series" | "unnest" | "json_each" | "json_tree" | "test_all_types" | "histogram" | "histogram_values" {
+        return false
+    }
+    // In `whole: false`, when in doubt keep unknown table functions local.
+    !whole
+}
+
+/// Scalar functions that inspect local session state, env, variables, sequences, or caller identity.
+priv fn is_session_function(low: str) -> bool {
+    low == sql.VARIABLE
+        || low is "getenv" | "getvariable" | "current_setting" | "current_user" | "user" | "session_user" | "current_role"
+        | "current_schema" | "current_schemas" | "current_database" | "current_catalog" | "current_query"
+        | "version" | "txid_current" | "pg_backend_pid" | "setseed"
+        | "nextval" | "currval" | "lastval"
+        || low.starts_with("iceblood_principal_")
+}
+
+priv fn has_local_macro(l: Lake, name: str) -> bool {
+    l.kept.macros.any(|m: sql.Macro| -> bool { !m.makes_table() && std.text.eq_ignore_ascii_case(m.name, name) })
+}
+
+priv fn check_typedef_dep(td: sql.TypeDef, l: Lake, mut sc: RouteScan) {
+    match td {
+        .One { name } => check_type_dep(name, l, mut sc),
+        .List { item, .. } => check_typedef_dep(item, l, mut sc),
+        .Map { key, value } => {
+            check_typedef_dep(key, l, mut sc)
+            check_typedef_dep(value, l, mut sc)
+        }
+        .Struct { items, .. } => { for it in items { check_typedef_dep(it, l, mut sc) } }
+    }
+}
+
+priv fn check_type_dep(t: sql.TypeName, l: Lake, mut sc: RouteScan) {
+    if l.kept.types.len() == 0 { return }
+    let low: str = std.text.lower(t.name)
+    for (n, _) in l.kept.types {
+        if std.text.eq_ignore_ascii_case(n, low) || std.text.eq_ignore_ascii_case(sql.split_name(n).1, low) {
+            sc.has_local_dep = true
+            return
+        }
+    }
+    for (_, child) in t.inside { check_type_dep(child, l, mut sc) }
+}
+
+priv fn scan_expr(e: sql.Expr, known: Vec<str>, l: Lake, whole: bool, mut sc: RouteScan) {
+    match e {
+        .Column { path, at } => {
+            if path.len() >= 2 { sc.col_ats.push((path.clone(), at)) }
+            if path.len() == 1 && !whole && is_session_function(std.text.lower(path[0])) {
+                sc.has_local_dep = true
+            }
+        }
+        .Star { table, swap, .. } => {
+            if table.len() > 0 { push_low(mut sc.star_tables, table) }
+            for (x, _) in swap { scan_expr(x, known, l, whole, mut sc) }
+        }
+        .Columns { which, .. } => scan_expr(which, known, l, whole, mut sc),
+        .Number { .. } | .Text { .. } | .Bool(_) | .Null | .Parameter { .. } => {}
+        .Interval { amount: x, .. } | .Not(x) | .Negate(x) | .IsNull { arg: x, .. } => scan_expr(x, known, l, whole, mut sc),
+        .Cast { arg, to } => {
+            if !whole { check_type_dep(to, l, mut sc) }
+            scan_expr(arg, known, l, whole, mut sc)
+        }
+        .Binary { left, right, .. } => {
+            scan_expr(left, known, l, whole, mut sc)
+            scan_expr(right, known, l, whole, mut sc)
+        }
+        .Between { arg, lo, hi, .. } => {
+            scan_expr(arg, known, l, whole, mut sc)
+            scan_expr(lo, known, l, whole, mut sc)
+            scan_expr(hi, known, l, whole, mut sc)
+        }
+        .InList { arg, items, .. } => {
+            scan_expr(arg, known, l, whole, mut sc)
+            for it in items { scan_expr(it, known, l, whole, mut sc) }
+        }
+        .InQuery { arg, query, .. } => {
+            scan_expr(arg, known, l, whole, mut sc)
+            scan_query(query, known, l, whole, mut sc)
+        }
+        .Quantified { left, query, .. } => {
+            scan_expr(left, known, l, whole, mut sc)
+            scan_query(query, known, l, whole, mut sc)
+        }
+        .Exists { query } | .Scalar { query } => scan_query(query, known, l, whole, mut sc),
+        .Like { arg, pattern, .. } => {
+            scan_expr(arg, known, l, whole, mut sc)
+            scan_expr(pattern, known, l, whole, mut sc)
+        }
+        .Case { operand, whens, other } => {
+            for x in operand { scan_expr(x, known, l, whole, mut sc) }
+            for x in whens { scan_expr(x, known, l, whole, mut sc) }
+            for x in other { scan_expr(x, known, l, whole, mut sc) }
+        }
+        .Row { items } => { for x in items { scan_expr(x, known, l, whole, mut sc) } }
+        .Lambda { body, .. } => scan_expr(body, known, l, whole, mut sc),
+        .Call { call } => {
+            let low: str = std.text.lower(call.name)
+            if !whole {
+                if is_session_function(low) || (!call.built_in && has_local_macro(l, low)) {
+                    sc.has_local_dep = true
+                }
+                if low == "to_regtype" && l.kept.types.len() > 0 { sc.has_local_dep = true }
+            }
+            for a in call.args { scan_expr(a, known, l, whole, mut sc) }
+            for (_, a) in call.named { scan_expr(a, known, l, whole, mut sc) }
+            for o in call.order { scan_expr(o.expr, known, l, whole, mut sc) }
+            for f in call.filter { scan_expr(f, known, l, whole, mut sc) }
+            for w in call.over {
+                for p in w.partition { scan_expr(p, known, l, whole, mut sc) }
+                for o in w.order { scan_expr(o.expr, known, l, whole, mut sc) }
+                if w.frame.from is .Preceding { by } | .Following { by } { scan_expr(by, known, l, whole, mut sc) }
+                if w.frame.to is .Preceding { by } | .Following { by } { scan_expr(by, known, l, whole, mut sc) }
+                for m in w.pattern { scan_match(m, known, l, whole, mut sc) }
+            }
+        }
+    }
+}
+
+// ---- Name conflict detection ----
+
+priv fn collect_prefixed_paths(reads: Vec<Vec<str>>, writes: Vec<Vec<str>>, server_name: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for p in reads { if p.len() >= 2 && std.text.eq_ignore_ascii_case(p[0], server_name) { push_unique_path(mut out, p) } }
+    for p in writes { if p.len() >= 2 && std.text.eq_ignore_ascii_case(p[0], server_name) { push_unique_path(mut out, p) } }
+    out
+}
+
+priv fn path_starts_with_ci(full: Vec<str>, prefix: Vec<str>) -> bool {
+    if full.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if !std.text.eq_ignore_ascii_case(full[i], prefix[i]) { return false }
+    }
+    true
+}
+
+/// Returns true only for genuine ambiguity around `server_name`:
+/// - a CTE or table alias named `server_name` in scope together with any dotted path starting with `server_name.`;
+/// - a `server_name.*` star expansion;
+/// - a dotted column/field path starting with `server_name.` that does not strictly extend one of the statement's `server_name.*` table paths
+///   (e.g. a struct column `prod` whose field path `prod.x` cannot be distinguished from table `prod.x`).
+/// One-part names, column aliases, output names, and trailing/middle path segments (`s.prod`, `t.s.prod`) never conflict.
+priv fn has_name_conflict(sc: RouteScan, server_name: str, prefixed_tables: Vec<Vec<str>>, prefixed_schemas: Vec<Vec<str>>) -> bool {
+    let low: str = std.text.lower(server_name)
+    let has_prod_col: bool = sc.col_ats.any(|item: (Vec<str>, u64)| -> bool { item.0.len() >= 2 && std.text.eq_ignore_ascii_case(item.0[0], low) })
+    let has_prod_star: bool = sc.star_tables.contains(low)
+    let has_prod_dot: bool = prefixed_tables.len() > 0 || prefixed_schemas.len() > 0 || has_prod_col || has_prod_star
+    if (sc.cte_names.contains(low) || sc.alias_names.contains(low)) && has_prod_dot { return true }
+    if has_prod_star { return true }
+    for (col, _) in sc.col_ats {
+        if col.len() < 2 || !std.text.eq_ignore_ascii_case(col[0], low) { continue }
+        let matches_table: bool = prefixed_tables.any(|tp: Vec<str>| -> bool { col.len() > tp.len() && path_starts_with_ci(col, tp) })
+        if !matches_table { return true }
+    }
+    false
+}
+
+// ---- AST-driven token-level rewriting and error-position mapping ----
+
+priv fn non_comment_spans(text: str) -> Vec<sql.Span> {
+    [s for s in sql.spans(text) if s.kind != .Comment]
+}
+
+priv fn is_single_dot(text: str, toks: Vec<sql.Span>, i: u64) -> bool {
+    if i >= toks.len() || toks[i].kind != .Symbol { return false }
+    if toks[i].to - toks[i].from != 1 || text.byte(toks[i].from) != '.' { return false }
+    // Exclude `..` range operator.
+    if i > 0 && toks[i - 1].kind == .Symbol && toks[i - 1].to == toks[i].from && text.byte(toks[i - 1].from) == '.' { return false }
+    if i + 1 < toks.len() && toks[i + 1].kind == .Symbol && toks[i + 1].from == toks[i].to && text.byte(toks[i + 1].from) == '.' { return false }
+    true
+}
+
+priv fn format_schema_prefix(space: Vec<str>) -> str {
+    let parts: Vec<str> = [format_ident(p) for p in space]
+    std.text.join(parts, ".")
+}
+
+priv fn format_ident(name: str) -> str {
+    if name.len() == 0 { return "\"\"" }
+    let b: [u8] = name
+    let first: u8 = b[0]
+    let plain: bool = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    for i in 1..b.len() {
+        let c: u8 = b[i]
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { plain = false; break }
+    }
+    if plain { name.clone() } else { client.quote(name) }
+}
+
+priv fn has_comment_between(all_spans: Vec<sql.Span>, from: u64, to: u64) -> bool {
+    for s in all_spans {
+        if s.from >= to { break }
+        if s.kind == .Comment && s.from >= from && s.to <= to { return true }
+    }
+    false
+}
+
+priv fn push_drop_prefix(mut edits: Vec<TextEdit>, all_spans: Vec<sql.Span>, name_tok: sql.Span, dot_tok: sql.Span, next_tok: sql.Span, insert: str) {
+    if edits.any(|ed: TextEdit| -> bool { ed.from == name_tok.from }) { return }
+    if !has_comment_between(all_spans, name_tok.from, next_tok.from) {
+        edits.push(TextEdit { from: name_tok.from, to: next_tok.from, insert: insert.clone() })
+    } else {
+        edits.push(TextEdit { from: name_tok.from, to: name_tok.to, insert: "" })
+        edits.push(TextEdit { from: dot_tok.from, to: dot_tok.to, insert: insert.clone() })
+    }
+}
+
+/// Finds the token index in `toks` whose starting byte offset equals `at`.
+priv fn tok_index_at(toks: Vec<sql.Span>, at: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = toks.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if toks[mid].from < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < toks.len() && toks[lo].from == at { .Some(lo) } else { .None }
+}
+
+/// Reads the dotted identifier chain starting at token `i`, plus whether it ends with `.*` and the last token index.
+priv fn read_dotted_chain(text: str, toks: Vec<sql.Span>, i: u64) -> (Vec<str>, bool, u64) {
+    let .Some(first) = sql.span_name(text, toks[i]) else { return ([], false, i) }
+    let chain: Vec<str> = [first]
+    let end_i: u64 = i
+    let ends_star: bool = false
+    let j: u64 = i
+    while j + 2 < toks.len() && is_single_dot(text, toks, j + 1) {
+        let next: u64 = j + 2
+        if sql.span_name(text, toks[next]) is .Some(part) {
+            chain.push(part)
+            end_i = next
+            j = next
+            continue
+        }
+        if toks[next].kind == .Symbol && toks[next].to - toks[next].from == 1 && text.byte(toks[next].from) == '*' {
+            ends_star = true
+            end_i = next
+        }
+        break
+    }
+    (move chain, ends_star, end_i)
+}
+
+/// Longest matching table path in `prefixed_tables` for a catalog-qualified column or star reference.
+priv fn longest_table_prefix(path: Vec<str>, prefixed_tables: Vec<Vec<str>>, strict: bool) -> Option<Vec<str>> {
+    let best: Option<Vec<str>> = .None
+    for tp in prefixed_tables {
+        let ok_len: bool = if strict { path.len() > tp.len() } else { path.len() == tp.len() }
+        if ok_len && path_starts_with_ci(path, tp) {
+            if best is .Some(prev) {
+                if tp.len() > prev.len() { best = .Some(tp.clone()) }
+            } else {
+                best = .Some(tp.clone())
+            }
+        }
+    }
+    best
+}
+
+priv fn build_edits(
+    text: str,
+    server_name: str,
+    default_schema: Vec<str>,
+    cur_schema: Vec<str>,
+    prefixed_tables: Vec<Vec<str>>,
+    prefixed_schemas: Vec<Vec<str>>,
+    sc: RouteScan,
+) -> Vec<TextEdit> fails { Error } {
+    let all_spans: Vec<sql.Span> = sql.spans(text)
+    let toks: Vec<sql.Span> = [s for s in all_spans if s.kind != .Comment]
+    let edits: Vec<TextEdit> = []
+    let default_prefix: str = if default_schema.len() > 0 { "${format_schema_prefix(default_schema)}." } else { "" }
+
+    // 1. Rewrite `prod.` on table references whose exact byte offsets come from the AST (`TableRef.Table` / `TableRef.Past`).
+    for (path, at) in sc.table_ats {
+        if path.len() < 2 || !std.text.eq_ignore_ascii_case(path[0], server_name) { continue }
+        let .Some(i) = tok_index_at(toks, at) else { continue }
+        if i + 2 >= toks.len() || !is_single_dot(text, toks, i + 1) { continue }
+        if sql.span_name(text, toks[i]) is .Some(w) && std.text.eq_ignore_ascii_case(w, server_name) {
+            push_drop_prefix(mut edits, all_spans, toks[i], toks[i + 1], toks[i + 2], if path.len() == 2 { default_prefix } else { "" })
+        }
+    }
+
+    // 2. Rewrite `prod.` on catalog-qualified column references whose exact byte offsets come from the AST (`Expr.Column`).
+    for (path, at) in sc.col_ats {
+        if path.len() < 2 || !std.text.eq_ignore_ascii_case(path[0], server_name) { continue }
+        let .Some(tp) = longest_table_prefix(path, prefixed_tables, true) else { continue }
+        let .Some(i) = tok_index_at(toks, at) else { continue }
+        if i + 2 >= toks.len() || !is_single_dot(text, toks, i + 1) { continue }
+        if sql.span_name(text, toks[i]) is .Some(w) && std.text.eq_ignore_ascii_case(w, server_name) {
+            push_drop_prefix(mut edits, all_spans, toks[i], toks[i + 1], toks[i + 2], if tp.len() == 2 { default_prefix } else { "" })
+        }
+    }
+
+    // 3. Rewrite `prod.<table_path>.*` for qualified `Expr.Star` expressions present in the AST.
+    if sc.star_tables.len() > 0 && prefixed_tables.len() > 0 {
+        let i: u64 = 0
+        while i < toks.len() {
+            if sql.span_name(text, toks[i]) is .Some(w) && std.text.eq_ignore_ascii_case(w, server_name) && i + 2 < toks.len() && is_single_dot(text, toks, i + 1) {
+                let (chain, ends_star, end_i) = read_dotted_chain(text, toks, i)
+                if ends_star && longest_table_prefix(chain, prefixed_tables, false) is .Some(tp) {
+                    if sc.star_tables.contains(std.text.lower(tp[tp.len() - 1])) {
+                        push_drop_prefix(mut edits, all_spans, toks[i], toks[i + 1], toks[i + 2], if tp.len() == 2 { default_prefix } else { "" })
+                        i = end_i + 1
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    // 4. Rewrite DDL/DML/SHOW statement target paths (which have no `at` on Statement AST nodes),
+    //    and collect 1-part bare write targets for `cur_schema.` insertion.
+    let bare_write_names: Vec<str> = [p[0].clone() for p in sc.write_tables if p.len() == 1]
+    let bare_write_ats: Vec<u64> = []
+    let targets: Vec<Vec<str>> = []
+    if prefixed_tables.len() > 0 || prefixed_schemas.len() > 0 || (cur_schema.len() > 0 && bare_write_names.len() > 0) {
+        for j in find_target_name_positions(text, toks) {
+            if j >= toks.len() { continue }
+            if j > 0 && is_single_dot(text, toks, j - 1) { continue }
+            let (chain, ends_star, _) = read_dotted_chain(text, toks, j)
+            if ends_star || chain.len() == 0 { continue }
+            targets.push(chain.clone())
+            if chain.len() >= 2 && std.text.eq_ignore_ascii_case(chain[0], server_name) && j + 2 < toks.len() && is_single_dot(text, toks, j + 1) {
+                let matched_table: Option<Vec<str>> = longest_table_prefix(chain, prefixed_tables, false)
+                let matched_col_comment: Option<Vec<str>> = if matched_table is .None { longest_table_prefix(chain, prefixed_tables, true) } else { .None }
+                if matched_table is .Some(tp) {
+                    push_drop_prefix(mut edits, all_spans, toks[j], toks[j + 1], toks[j + 2], if tp.len() == 2 { default_prefix } else { "" })
+                } else if matched_col_comment is .Some(tp) {
+                    push_drop_prefix(mut edits, all_spans, toks[j], toks[j + 1], toks[j + 2], if tp.len() == 2 { default_prefix } else { "" })
+                } else if prefixed_schemas.any(|sp: Vec<str>| -> bool { chain.len() == sp.len() && path_starts_with_ci(chain, sp) }) {
+                    push_drop_prefix(mut edits, all_spans, toks[j], toks[j + 1], toks[j + 2], "")
+                }
+            } else if chain.len() == 1 && cur_schema.len() > 0 && bare_write_names.any(|want: str| -> bool { std.text.eq_ignore_ascii_case(want, chain[0]) }) {
+                if !bare_write_ats.contains(toks[j].from) { bare_write_ats.push(toks[j].from) }
+            }
+        }
+    }
+
+    // A target whose place in the text wasn't found would be sent unchanged, and name another table there.
+    for p in sc.write_tables {
+        let rewritten: bool = if p.len() == 1 { cur_schema.len() > 0 } else { std.text.eq_ignore_ascii_case(p[0], server_name) }
+        if rewritten && !targets.any(|chain: Vec<str>| -> bool { path_starts_with_ci(chain, p) }) {
+            fail .Unsupported { what: "this statement on ${std.text.join(p, ".")}, a table of an attached server" }
+        }
+    }
+    for p in prefixed_schemas {
+        if !targets.any(|chain: Vec<str>| -> bool { path_starts_with_ci(chain, p) }) {
+            fail .Unsupported { what: "this statement on ${std.text.join(p, ".")}, a schema of an attached server" }
+        }
+    }
+
+    // 5. Insert `cur_schema.` before 1-part table names at AST table positions (never CTEs).
+    if cur_schema.len() > 0 {
+        let prefix: str = "${format_schema_prefix(cur_schema)}."
+        let insert_ats: Vec<u64> = []
+        for (_, at) in sc.bare_reads {
+            if !insert_ats.contains(at) { insert_ats.push(at) }
+        }
+        for at in bare_write_ats {
+            if !insert_ats.contains(at) { insert_ats.push(at) }
+        }
+        for at in insert_ats {
+            let covered: bool = edits.any(|ed: TextEdit| -> bool { at >= ed.from && at < ed.to })
+            if !covered { edits.push(TextEdit { from: at, to: at, insert: prefix.clone() }) }
+        }
+    }
+
+    edits.sort_by { (a: TextEdit, b: TextEdit) -> Ordering => if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
+    edits
+}
+
+/// Finds token indices of DDL/DML/SHOW statement target names (tables, views, schemas, index targets).
+priv fn find_target_name_positions(text: str, toks: Vec<sql.Span>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let .Some(w) = sql.span_name(text, toks[i]) else { i += 1; continue }
+        let low: str = std.text.lower(w)
+        let candidate: Option<u64> = match low {
+            "into" => if i + 1 < toks.len() { .Some(i + 1) } else { .None },
+            "update" => {
+                // `UPDATE [OR ...] <table_name>` (skip `ON CONFLICT ... DO UPDATE SET`).
+                if i > 0 && sql.span_name(text, toks[i - 1]) is .Some(prev) && std.text.eq_ignore_ascii_case(prev, "do") {
+                    .None
+                } else {
+                    let j: u64 = i + 1
+                    if j + 1 < toks.len() && sql.span_name(text, toks[j]) is .Some(orw) && std.text.eq_ignore_ascii_case(orw, "or") { j += 2 }
+                    if j < toks.len() { .Some(j) } else { .None }
+                }
+            }
+            "delete" => {
+                if i + 2 < toks.len() && sql.span_name(text, toks[i + 1]) is .Some(fw) && std.text.eq_ignore_ascii_case(fw, "from") { .Some(i + 2) } else { .None }
+            }
+            "truncate" | "reindex" => {
+                let j: u64 = i + 1
+                if j < toks.len() && sql.span_name(text, toks[j]) is .Some(tw) && std.text.eq_ignore_ascii_case(tw, "table") { j += 1 }
+                if j < toks.len() { .Some(j) } else { .None }
+            }
+            "table" | "view" | "schema" => {
+                // After CREATE/DROP/ALTER/COMMENT ON: skip IF [NOT] EXISTS.
+                let is_ddl: bool = i > 0 && sql.span_name(text, toks[i - 1]) is .Some(prev) && (std.text.lower(prev) is "create" | "replace" | "drop" | "alter" | "on" | "secure" | "recursive" | "materialized")
+                if !is_ddl { .None } else {
+                    let j: u64 = i + 1
+                    if j + 2 < toks.len() && sql.span_name(text, toks[j]) is .Some(w1) && std.text.eq_ignore_ascii_case(w1, "if") {
+                        if sql.span_name(text, toks[j + 1]) is .Some(w2) && std.text.eq_ignore_ascii_case(w2, "not") { j += 3 } else { j += 2 }
+                    }
+                    if j < toks.len() { .Some(j) } else { .None }
+                }
+            }
+            "column" => {
+                // `COMMENT ON COLUMN prod.t.c IS ...`
+                if i >= 2 && sql.span_name(text, toks[i - 1]) is .Some(p1) && std.text.eq_ignore_ascii_case(p1, "on")
+                    && sql.span_name(text, toks[i - 2]) is .Some(p2) && std.text.eq_ignore_ascii_case(p2, "comment")
+                    && i + 1 < toks.len() {
+                    .Some(i + 1)
+                } else { .None }
+            }
+            "index" => {
+                // `DROP INDEX [IF EXISTS] prod.s.idx`
+                if i > 0 && sql.span_name(text, toks[i - 1]) is .Some(prev) && std.text.eq_ignore_ascii_case(prev, "drop") {
+                    let j: u64 = i + 1
+                    if j + 2 < toks.len() && sql.span_name(text, toks[j]) is .Some(w1) && std.text.eq_ignore_ascii_case(w1, "if") { j += 2 }
+                    if j < toks.len() { .Some(j) } else { .None }
+                } else { .None }
+            }
+            "on" => {
+                // `CREATE [UNIQUE] INDEX ... ON <table>`, `CREATE/DROP TRIGGER ... ON <table>`, `CREATE/DROP BRANCH|TAG ... ON <table>`.
+                if i + 1 < toks.len() { .Some(i + 1) } else { .None }
+            }
+            "indexes" | "tables" => {
+                // `SHOW INDEXES FROM|IN <table>` and `SHOW TABLES FROM|IN <space>`.
+                if i > 0 && sql.span_name(text, toks[i - 1]) is .Some(prev) && std.text.eq_ignore_ascii_case(prev, "show")
+                    && i + 2 < toks.len() && sql.span_name(text, toks[i + 1]) is .Some(fw) && (std.text.lower(fw) is "from" | "in") {
+                    .Some(i + 2)
+                } else { .None }
+            }
+            _ => .None,
+        }
+        if candidate is .Some(j) && j < toks.len() && !out.contains(j) {
+            out.push(j)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn apply_edits(text: str, edits: Vec<TextEdit>) -> str {
+    if edits.len() == 0 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    for ed in edits {
+        if ed.from < pos || ed.from > text.len() || ed.to > text.len() { continue }
+        out.push_str(text[pos..ed.from])
+        out.push_str(ed.insert)
+        pos = ed.to
+    }
+    out.push_str(text[pos..text.len()])
+    out.to_str() ?? text.clone()
+}
+
+/// Converts 1-based `(line, column)` to a byte offset in `text`.
+priv fn offset_of_position(text: str, line: u64, col: u64) -> u64 {
+    if line == 0 { return 0 }
+    let b: [u8] = text
+    let cur_line: u64 = 1
+    let i: u64 = 0
+    while i < b.len() && cur_line < line {
+        if b[i] == '\n' { cur_line += 1 }
+        i += 1
+    }
+    let add: u64 = if col > 0 { col - 1 } else { 0 }
+    std.num.min(i + add, b.len())
+}
+
+/// Maps 1-based `(line, column)` in `rewritten` back to 1-based `(line, column)` in `orig`.
+priv fn map_server_position(orig: str, rewritten: str, edits: Vec<TextEdit>, line: u64, col: u64) -> (u64, u64) {
+    if line == 0 || edits.len() == 0 { return (line, col) }
+    let new_at: u64 = offset_of_position(rewritten, line, col)
+    let delta: i64 = 0
+    for ed in edits {
+        let new_from: i64 = ed.from.to_i64() + delta
+        let ins_len: i64 = ed.insert.len().to_i64()
+        let del_len: i64 = (ed.to - ed.from).to_i64()
+        let new_to: i64 = new_from + ins_len
+        if new_at.to_i64() < new_from {
+            let orig_at: u64 = std.num.max(new_at.to_i64() - delta, 0).to_u64()
+            return sql.position(orig, orig_at)
+        }
+        if new_at.to_i64() < new_to {
+            return sql.position(orig, ed.from)
+        }
+        delta += ins_len - del_len
+    }
+    let orig_at: u64 = std.num.max(new_at.to_i64() - delta, 0).to_u64()
+    sql.position(orig, orig_at)
+}

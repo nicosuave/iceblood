@@ -44,6 +44,7 @@ import { connect } from 'iceblood'
 
 const conn = await connect()                                               // catalogs of ~/.iceblood/init.sql
 await conn.query("ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog', TOKEN getenv('TOKEN'))")
+await conn.query("ATTACH 'https://analytics.example.com' AS srv (TYPE iceblood, TOKEN getenv('SERVER_TOKEN'))")
 await conn.query('USE prod.shop')
 const orders = await (await conn.query('SELECT * FROM orders WHERE id > ?', [100])).rows()
 await conn.close()

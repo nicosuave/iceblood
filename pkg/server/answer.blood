@@ -275,6 +275,7 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
                 name: "iceblood", version: version.NUMBER.clone(), commit: version.commit(), protocol: 1,
                 codecs: ["lz4", "zstd"], max_streams: MAX_STREAMS.to_i64(), parameters: true,
                 transactions: s.fronts() && s.cfg.max_transactions > 0,
+                features: ["types", "estimates"],
             })),
             "namespaces" => push_names(mut out, "namespaces", list(d, s, r, r.param("parent"), false)?),
             "tables" => push_names(mut out, "tables", list(d, s, r, r.param("namespace"), true)?),
@@ -525,15 +526,21 @@ priv fn note_need(s: Site, k: u64, id: str, a: engine.Answer) {
 priv fn schema(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: Vec<engine.Value>) -> bool
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, objstore.Host } fails { Lost, Fault }
 {
-    let (names, types, shapes) = plan_columns(d, s, r, text, values)?
+    let desc: engine.WireSchema = plan_wire_schema(d, s, r, text, values)?
+    let sch: arrow.Schema = if r.sql_types {
+        results.schema_with_sql(desc.names, desc.types, desc.shapes, desc.said)
+    } else {
+        results.schema(desc.names, desc.types, desc.shapes)
+    }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    results.write_schema(mut out, results.schema(names, types, shapes), .None) catch { e => fail fault(500, "XX000", "$e") }
+    results.write_schema(mut out, sch, .None) catch { e => fail fault(500, "XX000", "$e") }
     arrow.write_end_of_stream(mut out)
-    c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: $ARROW\r\nContent-Length: ${out.len()}\r\n${closing(r.close)}\r\n", out)?
+    let est: str = if desc.estimated_rows is .Some(n) { "Iceblood-Estimated-Rows: $n\r\n" } else { "" }
+    c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: $ARROW\r\nContent-Length: ${out.len()}\r\n$est${closing(r.close)}\r\n", out)?
     true
 }
 
-priv fn plan_columns(d: Desk, s: Site, r: Request, text: str, values: Vec<engine.Value>) -> (Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>)
+priv fn plan_wire_schema(d: Desk, s: Site, r: Request, text: str, values: Vec<engine.Value>) -> engine.WireSchema
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, objstore.Host } fails { Fault }
 {
     let k: u64 = enter(s)?
@@ -541,10 +548,10 @@ priv fn plan_columns(d: Desk, s: Site, r: Request, text: str, values: Vec<engine
     s.slots[k].pool.resume()
     check_affinity(s, k, r)?
     let w: Watched = begin_watch(s, k, r, "", d.place, "describe the result", text)
-    let got: Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<tabular.Part>>), engine.Error> {
+    let got: Result<engine.WireSchema, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<engine.WireSchema, engine.Error> {
         l.bind_caller(r.caller)
         defer l.clear_caller()
-        try engine.columns_of(text, values, mut l, s.slots[k].pool)
+        try engine.describe_wire(text, values, mut l, s.slots[k].pool)
     })
     end_watch(s, k, w, if got is .Err(e) { sqlstate(e) } else { "" }, .None)
     match move got { .Ok(x) => move x, .Err(e) => fail fault_of(e) }
@@ -615,13 +622,13 @@ priv fn query_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, te
         }
         let streams: u64 = flow.with(|x: exec.Flow| -> u64 { x.lanes() })
         let now: u64 = std.sys.Clock.now()
-        if !s.queries.with(|mut q: Registry| -> bool { q.offer_flow(id, flow, streams, now) }) {
+        if !s.queries.with(|mut q: Registry| -> bool { q.offer_flow(id, flow, streams, now, r.sql_types) }) {
             flow.with(|x: exec.Flow| { x.shut() })
             drop_rows(running.join_ok())
             fail .Bad(s.queries.with(|mut q: Registry| -> Fault { q.why(id) }))
         }
         let mover: std.tasks.Task<(), std.tasks.NoError> = fork { flow.with(|x: exec.Flow| { x.set_aside(s.cfg.keep_disk) }) }
-        let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, 0, flow, "Iceblood-Query-Id: $id\r\nIceblood-Streams: $streams\r\n${if s.cfg.engine { "$FLOWS: 1\r\n" } else { "" }}")
+        let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, 0, flow, "Iceblood-Query-Id: $id\r\nIceblood-Streams: $streams\r\n${if s.cfg.engine { "$FLOWS: 1\r\n" } else { "" }}", r.sql_types)
         mover.join_ok()
         drop_rows(running.join_ok())
         // Whoever cleared it away may have come before its last batches.
@@ -712,7 +719,12 @@ priv fn run(within: Option<otlp.Place>, s: Site, r: Request, id: str, text: str,
         fail result_too_large()
     }
     let streams: u64 = std.num.clamp(shape.batches(), 1, std.num.min(r.max_streams, MAX_STREAMS))
-    .Some(std.sync.Shared.new<Rows>(Rows { schema: results.schema(a.names, results.types_of(a), a.shapes()), answer: move a, shape: shape, compression: codec_of(r), streams: streams }))
+    let sch: arrow.Schema = if r.sql_types {
+        results.schema_with_sql(a.names, results.types_of(a), a.shapes(), a.said)
+    } else {
+        results.schema(a.names, results.types_of(a), a.shapes())
+    }
+    .Some(std.sync.Shared.new<Rows>(Rows { schema: move sch, answer: move a, shape: shape, compression: codec_of(r), streams: streams }))
 }
 
 /// Answers with a stream other than the first.
@@ -732,7 +744,8 @@ priv fn stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64) -
             .Flows(flow) => {
                 if waits { s.end_wait() }
                 waits = false
-                let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, k, flow, "Iceblood-Query-Id: $id\r\n")
+                let sql_types: bool = s.queries.with(|mut q: Registry| -> bool { q.flow_sql_types(id) })
+                let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, k, flow, "Iceblood-Query-Id: $id\r\n", sql_types)
                 exec.drop_flow(move flow)
                 return sent?
             }
@@ -747,10 +760,10 @@ priv fn stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64) -
 }
 
 /// Sends stream `k` of a result whose query may still run. The caller has claimed it.
-priv fn send_flow(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64, flow: std.sync.Shared<exec.Flow>, headers: str) -> bool
+priv fn send_flow(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64, flow: std.sync.Shared<exec.Flow>, headers: str, sql_types: bool) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
 {
-    let sent: Result<bool, Lost> = flow.with(|x: exec.Flow| -> Result<bool, Lost> { try send_flowing(mut c, mut d, s, r, k, x, headers) })
+    let sent: Result<bool, Lost> = flow.with(|x: exec.Flow| -> Result<bool, Lost> { try send_flowing(mut c, mut d, s, r, k, x, headers, sql_types) })
     let whole: bool = sent is .Ok(true)
     if !whole && flow.with(|x: exec.Flow| -> bool { x.lose(k) }) {
         // Nobody reads any of it. Under the lock, so that the slot can't have gone on to another query.
@@ -762,11 +775,16 @@ priv fn send_flow(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64
     sent?
 }
 
-priv fn send_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, k: u64, f: exec.Flow, headers: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+priv fn send_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, k: u64, f: exec.Flow, headers: str, sql_types: bool) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     let h: exec.Heading = f.heading()
     push_head(mut d.head, r, headers)
+    let sch: arrow.Schema = if sql_types {
+        results.schema_with_sql(h.names, h.types, h.shapes, h.said)
+    } else {
+        results.schema(h.names, h.types, h.shapes)
+    }
     let first: std.bytes.Bytes = std.bytes.Bytes.new()
-    if (try results.write_schema(mut first, results.schema(h.names, h.types, h.shapes), f.compression())).is_err() { return false }
+    if (try results.write_schema(mut first, sch, f.compression())).is_err() { return false }
     open_chunk(mut d.head, r, first.len())
     d.head.push_bytes(first)
     close_chunk(mut d.head, r)
