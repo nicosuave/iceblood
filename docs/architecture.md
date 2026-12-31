@@ -126,6 +126,10 @@ The rewrites that follow, most of them called from [rewrite.blood](../pkg/engine
 
 Inner joins aren't ordered here. They are collected into a `Region`: a set of inputs and predicates, plus the outer, semi, and anti joins attached to it.
 
+### Remote fragments
+
+For mixed queries that reference attached `iceblood serve` catalogs (`TYPE iceblood`) alongside local data, other servers, or local session state, [server_fragments.blood](../pkg/engine/server_fragments.blood) opens remote tables via `/v1/schema` (after checking local access rules) and runs a post-optimization pass replacing each maximal single-server translatable subplan with `Plan.Remote` via [to_sql.blood](../pkg/engine/to_sql.blood). Refused filters on a remote scan split into remote and local conjuncts (promoting any needed columns), `Plan.Secure` view barriers stop extraction and join keys, shared CTEs used exclusively within one fragment are bundled via `WITH ... AS MATERIALIZED`, and `grouped_early` aggregates push into remote leaves. In [order.blood](../pkg/engine/order.blood), remote fragments are billed at `REMOTE_ROW_COST = 4.0` per returned row (vs `READ_COST = 0.3` locally), encouraging local builds and key-filtered remote probes while still building small remote dimensions first.
+
 ### Statistics
 
 Initial estimates come from manifests: row counts, null counts, and column bounds, with partition and file pruning already applied. Standalone Parquet files have no manifests, so up to 64 footers are read instead, or all if they answer the query, or part of it from local files ([stats.blood](../pkg/engine/stats.blood)). Distinct counts come from the table's Puffin statistics entry in its metadata where there is one; without them they are estimated. `LIKE` is taken to keep 10% of the rows, and half as many for each literal character past the fifth, down to 1%. Estimates choose which input runs first; from there on, actual row counts replace them.
@@ -163,7 +167,7 @@ Finished inputs filter the scans that haven't started. The representation depend
 | Sorted list | Up to 65,536 keys that are far apart, and up to 1,024 strings for large scans | Yes |
 | Blocked Bloom filter | Up to 4,194,304 keys that fit neither | No |
 
-The filters take effect before data is requested: on manifests and files, then row groups, pages, and finally rows. A worker stops probing a Bloom filter that rejects too few rows ([sieve.blood](../pkg/scan/sieve.blood)).
+The filters take effect before data is requested: on manifests and files, then row groups, pages, and finally rows. A worker stops probing a Bloom filter that rejects too few rows ([sieve.blood](../pkg/scan/sieve.blood)). For probe-side `Plan.Remote` fragments on inner, semi, and left-join right sides, [server_fragments.blood](../pkg/engine/server_fragments.blood) collects up to 10,000 distinct non-NULL keys from the finished build column (`Context.collect_join_keys`) and wraps the fragment in `IN (...)`, falling back to `BETWEEN min AND max` above 10,000 keys (or 512 KiB of SQL) and short-circuiting empty or NULL-only build sides to 0 rows locally. Doubles, collations, opaque wire-typed columns, mismatched types, and preserved sides of outer/anti joins are skipped.
 
 ### Top-N
 
@@ -296,9 +300,9 @@ Cached file contents aren't revalidated, because Iceberg files are immutable. En
 
 ### Pipelines and workers
 
-A pipeline is a source (a scan or a finished table), a list of steps (filter, compute, join probe, unnest), and a finish (collect, aggregate, sort, or top-N) ([pipeline.blood](../pkg/exec/pipeline.blood)).
+A pipeline is a source (a scan, a finished table, or a streaming `Source.Remote` over an attached server), a list of steps (filter, compute, join probe, unnest), and a finish (collect, aggregate, sort, or top-N) ([pipeline.blood](../pkg/exec/pipeline.blood), [remote.blood](../pkg/exec/remote.blood)).
 
-- **Parallelism**: Morsel-driven. Workers pull scan units, or ranges of 65,536 rows of an in-memory table, and run the whole pipeline on them. Registers, dictionaries, and aggregation state are private to a worker and merged at the end of the pipeline ([run.blood](../pkg/exec/run.blood)).
+- **Parallelism**: Morsel-driven. Workers pull scan units, ranges of 65,536 rows of an in-memory table, or parallel HTTP/Arrow IPC streams from `Source.Remote` (each worker decoding one batch at a time with wire string dictionaries intact and applying TCP backpressure) and run the whole pipeline on them. Independent remote fragments execute concurrently via `run_remotes`, while fragments sharing a `(server, transaction)` serialize. Registers, dictionaries, and aggregation state are private to a worker and merged at the end of the pipeline ([run.blood](../pkg/exec/run.blood)).
 - **No exchange operators**: Rows aren't repartitioned between workers during a pipeline. Partitioning happens in the merge and when spilling.
 - **Interpreter**: Each pipeline is compiled to straight-line instructions over registers, where a register is one column of the batch ([program.blood](../pkg/exec/program.blood), [worker.blood](../pkg/exec/worker.blood)). There is no JIT.
 - **Decompression by idle workers**: A row group with one large page per column can't be split by rows, so idle workers decompress its columns ahead of the decoder ([ahead.blood](../pkg/scan/ahead.blood)).
