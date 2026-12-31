@@ -17,11 +17,6 @@ iceblood implements 573 functions of DuckDB 2.0.1: all but internal ones, `json_
 - **Iceberg extension functions**: `iceberg_column_stats` formats `partition` with the partition spec's field names (`{'k': 1}`) instead of DuckDB 2.0.1's positional `r0`, `r1` names. `iceberg_rewrite_data_files` keeps iceblood's compaction defaults (supporting v1–v3 tables and historical `output_spec_id`). Maintenance procedures (`iceberg_expire_snapshots`, `iceberg_rewrite_data_files`, `iceberg_rollback_to_snapshot`) must be invoked with `CALL`, not `FROM`.
 - **`version()`**: See [below](#version).
 
-### Not supported
-
-- `hash` of a `VARIANT`
-- `rowid` of `json_each`
-
 ### Accepted here, refused by DuckDB
 
 - `BIGINT` arguments where DuckDB takes only `INTEGER` (`chr`, `lpad`, `factorial`)
