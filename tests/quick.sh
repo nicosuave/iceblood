@@ -118,6 +118,7 @@ sql-compare/joined_totals.py 1 200
 sql-compare/late_texts.py 1 300
 sql-compare/recursion.py 1 200
 sql-compare/recursive_steps.py 1 200
+sql-compare/outer_ctes.py 1 200
 sql-compare/empty_unions.py 1 200
 sql-compare/twins.py 1 150
 sql-compare/alike_joins.py 1 100

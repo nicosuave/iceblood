@@ -95,6 +95,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `small_steps.py BIN SEED N`: chains of three to nine CTEs over at most 40 rows, with expressions of eight types, `NULL` constants, `TRY`, groupings, windows and joins at each step. Pipelines hand their registers on and must not see what the last one left there.
 - `recursion.py BIN SEED N`: recursive queries of up to 150 small steps, over numbers, texts, nulls, joins and aggregates.
 - `recursive_steps.py BIN SEED N`: recursive queries whose steps are whole queries: `WITH` queries read several times, laterals, the same subquery in several places, and lists, structs and maps in another type than the base's.
+- `outer_ctes.py BIN SEED N`: non-recursive laterals and correlated subqueries with chains of `WITH` queries that read the outer row and each other, over tables with duplicate and NULL outer values, against DuckDB.
 - `empty_unions.py BIN SEED N`: multi-branch `UNION ALL` queries and recursive steps with empty and non-empty materialized CTEs, `INNER`/`LEFT`/`FULL`/`SEMI`/`ANTI` joins, runtime-emptied filters, aggregates, and windows, against DuckDB.
 - `joined_totals.py BIN SEED N`: rows with totals over their whole partitions, below filters, joins, unions and more windows, against DuckDB. Says for how many the totals were joined to a second scan.
 - `late_texts.py BIN SEED N`: joins on a nearly unique number and a text, and joins that compare texts of both sides in other ways, against DuckDB. Says how many compared the text only once the number had found the row.
@@ -160,6 +161,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
 - `shared_starts.py BIN SEED N`: the same over 400,000 texts that start alike, under a `--memory` that makes them spill, against DuckDB. A query that runs out of memory counts as bad; on a build of tiny.sh a few do, as its small stretches take more room.
 - `spilled_keys.py BIN SEED N`: joins of a column with a value made of the other side's columns, of several types, under a `--memory` that makes the build side spill, against DuckDB.
+- `poured_joins.py BIN SEED N [WORKERS]`: `COPY` to Parquet, CSV and partitioned folders of joins, unions of joins and groupings over joins, under a `--memory` that makes most build sides spill, against DuckDB. The first four queries are fixed: joins of one column with two others, and a grouping joined twice by the same keys in another order.
 - `text_groups.py BIN SEED N`: GROUP BY, DISTINCT and grouping sets on string keys that nearly all differ, repeat far apart or start to repeat, ordered, joined or grouped again.
 - `rare_firsts.py BIN SEED N`: `ORDER BY` one or two keys with small limits over filters that few rows pass, with ties, nulls, unions, joins and groupings, against DuckDB.
 - `large_limits.py BIN SEED N`: `ORDER BY` one to three keys with limits of 65,000 to 700,000 rows, ties and nulls, over joins and unions.
