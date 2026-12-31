@@ -19,7 +19,6 @@ iceblood implements 573 functions of DuckDB 2.0.1: all but internal ones, `json_
 
 ### Not supported
 
-- `hash` of a `VARIANT`
 - `rowid` of `json_each`
 
 ### Accepted here, refused by DuckDB
