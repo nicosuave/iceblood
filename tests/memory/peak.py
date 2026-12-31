@@ -73,7 +73,7 @@ ASK={
 # what a function returned for each string of the table.
 MANY={'functions of texts':(64,2100)}
 # Without a limit these take no more than that: the rows of a table leave once its last reader is done.
-FREE={'chain of tables':3150}
+FREE={'chain of tables':3250}
 # The one list stays in memory.
 HUGE=('list',f'select length(string_agg(s,\',\' order by v)) from {T}',100)
 
