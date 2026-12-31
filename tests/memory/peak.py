@@ -64,17 +64,21 @@ ASK={
  'string_agg':f"select count(*),sum(length(x)) from (select k,string_agg(cast(v as varchar),',') x from {T} group by k)",
  'strings of a join':"select count(*),max(length(x)) from (select 'k'||(a.i*4000+b.j) x from range(10000) a(i) join range(4000) b(j) on 'k'||(a.i*4000+b.j)>'k5')",
  'arg_max by two':"select g,arg_max('v'||i*j,(i+j,j)) from (select i%6 g,i,j from range(10000) a(i) join range(1000) b(j) on i+j>=0) group by g order by g",
+ 'functions of texts':f"with x as materialized (select distinct s,v%4 v from {lst(SHORT[:3])}) select (select max(v) from x),count(*),{','.join(f"max(replace(s,'-','{c}'))" for c in 'abcdefghijklmnop')} from x",
  'join':f'select count(*),max(a.s) from {T} a join {T} b on a.k=b.k and a.v<b.v',
  'wide join':f"with x as (select id,j from {W}), y as (select * from x union all select id+1000000,j from x) select sum(length(y.j)),sum(cast(json_extract(z.j,'$.a') as bigint)) from y left join (select * from x where id%8=0) z on y.id=z.id",
 }
+# These run with that many workers and that limit. There are only as many threads as processors, but where rows are few for each worker, none keeps
+# what a function returned for each string of the table.
+MANY={'functions of texts':(64,2100)}
 # The one list stays in memory.
 HUGE=('list',f'select length(string_agg(s,\',\' order by v)) from {T}',100)
 
-def run(b,sql,*opts):
+def run(b,sql,*opts,workers=4):
     """The answer, what went wrong, the most private memory in MB, and seconds."""
     t=time.time(); most=0
     with tempfile.TemporaryFile('w+') as out,tempfile.TemporaryFile('w+') as err:
-        p=subprocess.Popen([b,'--no-init','--workers','4',*opts,sql],stdout=out,stderr=err)
+        p=subprocess.Popen([b,'--no-init','--workers',str(workers),*opts,sql],stdout=out,stderr=err)
         while p.poll() is None:
             try: most=max(most,int(re.search(r'RssAnon:\s+(\d+)',open(f'/proc/{p.pid}/status').read())[1])/1000)
             except (OSError,TypeError): pass
@@ -82,19 +86,20 @@ def run(b,sql,*opts):
         out.seek(0); err.seek(0); return out.read(),err.read(),p.returncode,most,time.time()-t
 
 bad=0
-print(f'{"":18}{"no limit":>18}{f"--memory {a.memory}":>18}')
+print(f'{"":22}{"no limit":>18}{f"--memory {a.memory}":>18}')
 try:
     for b in a.bins:
         if len(a.bins)>1: print(b)
         for name,sql in ASK.items():
             if a.only and name not in a.only: continue
-            free=run(b,sql); held=run(b,sql,'--memory',str(limit:=a.memory*(3 if name=='wide join' else 1))); wrong=[]
+            workers,limit=MANY.get(name,(4,a.memory*(3 if name=='wide join' else 1)))
+            free=run(b,sql,workers=workers); held=run(b,sql,'--memory',str(limit),workers=workers); wrong=[]
             if free[2] or held[2]: wrong.append('failed: '+(free[1] if free[2] else held[1]).strip().split('\n')[-1])
             elif free[0]!=held[0]: wrong.append('another answer')
             if held[3]>limit+a.slack: wrong.append(f'OVER {limit}')
-            bad+=len(wrong); print(f'{name:18}{free[3]:8.0f} MB {free[4]:5.1f}s{held[3]:8.0f} MB {held[4]:5.1f}s  {"; ".join(wrong)}',flush=True)
+            bad+=len(wrong); print(f'{name:22}{free[3]:8.0f} MB {free[4]:5.1f}s{held[3]:8.0f} MB {held[4]:5.1f}s  {"; ".join(wrong)}',flush=True)
         if a.only: continue
         name,sql,limit=HUGE; _,e,code,most,s=run(b,sql,'--memory',str(limit)); ok='out of memory' in e and code in (1,53) and most<limit*1.25+512+1000
-        bad+=not ok; print(f'{name:18}{most:8.0f} MB {s:5.1f}s with --memory {limit}: {"refused" if ok else "WRONG "+str(code)+" "+e.strip()[-200:]}')
+        bad+=not ok; print(f'{name:22}{most:8.0f} MB {s:5.1f}s with --memory {limit}: {"refused" if ok else "WRONG "+str(code)+" "+e.strip()[-200:]}')
 finally: shutil.rmtree(ROOT)
 print(f'{bad} wrong'); sys.exit(bad>0)

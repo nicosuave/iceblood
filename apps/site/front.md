@@ -18,6 +18,30 @@ As of December 31, 2026, iceblood is the fastest Iceberg engine in [ClickBench](
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 
+### Iceberg in R2: TPC-H SF10
+
+<!-- results of README.md -->
+
+[Link, settings, per-query times](../../docs/benchmarks/tpch-sf10.md)
+
+### Iceberg in R2: TPC-DS SF10
+
+<!-- results of README.md -->
+
+[Link, settings, per-query times](../../docs/benchmarks/tpcds-sf10.md)
+
+### Iceberg in R2: TPC-H SF100
+
+<!-- results of README.md -->
+
+[Link, settings, per-query times](../../docs/benchmarks/tpch-sf100.md)
+
+### Iceberg in R2: TPC-DS SF100
+
+<!-- results of README.md -->
+
+[Link, settings, per-query times](../../docs/benchmarks/tpcds-sf100.md)
+
 ## Every query
 
 Time of the other engine divided by iceblood's, for each query, on a logarithmic scale.
@@ -29,6 +53,14 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 ### TPC-H SF100, local
 
 <!-- by query: docs/benchmarks/local-parquet.md -->
+
+### TPC-H SF10, Iceberg in R2
+
+<!-- by query: docs/benchmarks/tpch-sf10.md -->
+
+### TPC-DS SF10, Iceberg in R2
+
+<!-- by query: docs/benchmarks/tpcds-sf10.md -->
 
 ## Notebook app
 

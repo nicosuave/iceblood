@@ -63,6 +63,8 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `last_group.py S3SIM ICEBLOOD [OTHER]`: 208 small reads that all belong to one row group, with many and with few connections per worker. Needs `pyarrow`.
 - `nothing_kept.py S3SIM ICEBLOOD [OTHER]`: a star join run again with the data cache off, which reads ahead and downloads everything again. Needs `pyarrow`.
 - `union_builds.py S3SIM ICEBLOOD [OTHER]`: a table `UNION ALL` its returns, which look up their sale first: the first branch is fetched while the second builds its join table. Needs `pyarrow` and `fastavro`.
+- `S3SIM=.. skipped_pages.py ICEBLOOD..`: a join in a `UNION ALL` that reads part of every row group of a table with position deletes, which the scan before it began to read ahead.
+  `--share` sets how much, `--scattered` makes it many small reads. Needs `pyiceberg` and `pyarrow`.
 - `opened.py LAKE_DIR LAKE_URL SQL_DIR ICEBLOOD OTHER`: cold queries over tables that views have opened, the query alone, for builds side by side.
 - `open_files.py ICEBLOOD`: a query with hard limits of 4096 to 64 open files and several numbers of workers, all of which must answer. Needs the table of `large_metadata.py`.
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.

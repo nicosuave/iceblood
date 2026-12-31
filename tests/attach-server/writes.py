@@ -802,6 +802,19 @@ def test_transactions(tmp, srv, srv2, temp_dir, local_dir):
         check("ROLLBACK reverts upload", r_rb.returncode == 0 and lines[-2:] == ["6", "4"], (r_rb.stdout, r_rb.stderr))
         check("no upload files left after ROLLBACK", wait_no_upload_files(temp_dir) == 0, count_upload_files(temp_dir))
 
+        # A source that reads the same server through a view, which the statement's text doesn't show
+        r_v = run_cli_stdin(f"""
+            ATTACH '{url1}' AS prod (TYPE iceblood);
+            CREATE TABLE prod.tx_v AS SELECT i AS id, md5(i::VARCHAR) AS s FROM range(500000) t(i);
+            CREATE TABLE one_row AS SELECT 1 AS k;
+            CREATE TEMP VIEW over_prod AS SELECT * FROM prod.tx_v;
+            BEGIN;
+            CREATE TABLE prod.tx_w AS SELECT v.id, v.s, o.k FROM over_prod v, one_row o;
+            COMMIT;
+            SELECT count(*), sum(id) FROM prod.tx_w;
+        """, ["--folder", local_dir])
+        check("BEGIN with a source that reads the server through a view", r_v.returncode == 0 and "500000,124999750000" in r_v.stdout, (r_v.stdout, r_v.stderr))
+
         # Second written database inside BEGIN refused BEFORE sending anything to server 2
         proxy2.reset()
         r_2db = run_cli_stdin(f"""
@@ -1092,6 +1105,20 @@ def test_faults_limits_cancel_oldserver(tmp, local_dir):
     rc_can = run_cli(f"ATTACH '{curl}' AS prod (TYPE iceblood); SELECT count(*) FROM prod.t;")
     check(f"SIGINT cancels upload promptly ({dt_sig_ms:.0f} ms) with 0 rows", p_can.returncode != 0 and dt_sig_ms < 1000.0 and "\n0\n" in rc_can.stdout, (dt_sig_ms, p_can.returncode, err_c, rc_can.stdout))
     check("no upload files left after SIGINT cancel", wait_no_upload_files(tdir_can) == 0, count_upload_files(tdir_can))
+
+    # The same for a script on stdin, once parts are on the server
+    p_in = subprocess.Popen([BIN, "--no-init", "--folder", local_dir], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p_in.stdin.write(f"ATTACH '{curl}' AS prod (TYPE iceblood); INSERT INTO prod.t SELECT sha256(a.src || i::VARCHAR) FROM local_a a, range(50000000) t(i); SELECT 'not reached';")
+    p_in.stdin.close()
+    p_in.stdin = None
+    deadline = time.monotonic() + 20
+    while count_upload_files(tdir_can) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    held = count_upload_files(tdir_can)
+    p_in.send_signal(signal.SIGINT)
+    out_i, err_i = p_in.communicate(timeout=10)
+    check("SIGINT ends a script by the signal, and says so once", held >= 2 and p_in.returncode == -signal.SIGINT and err_i.count("interrupted") == 1 and "not reached" not in out_i, (held, p_in.returncode, out_i, err_i))
+    check("no upload files left after SIGINT in a script", wait_no_upload_files(tdir_can) == 0, count_upload_files(tdir_can))
 
     # --query-timeout 1 cancellation via chained iceblood serve stops promptly with 499/57014 and 0 rows
     init_qt = os.path.join(tmp, "init_qt.sql")
