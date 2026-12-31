@@ -9,7 +9,7 @@ with a small second branch. Prints the time of each round, the requests, the byt
 is wrong. With --keep, the data stays in DIR for the next run, beside the last output and log of the store. Needs pyiceberg, pyarrow and numpy."""
 import argparse,json,os,re,shutil,socket,statistics,subprocess,sys,tempfile,time,urllib.request
 ap=argparse.ArgumentParser(); ap.add_argument('bins',nargs='+'); ap.add_argument('--rounds',type=int,default=5)
-ap.add_argument('--workers',type=int,action='append'); ap.add_argument('--net',default='latency-us=100000&jitter-us=40000&conn-mbps=22&total-mbps=1000'); ap.add_argument('--keep'); ap.add_argument('--share',type=int,default=20,help='percent of each row group that is read'); ap.add_argument('--extra',default=''); a=ap.parse_args()
+ap.add_argument('--workers',type=int,action='append'); ap.add_argument('--net',default='latency-us=100000&jitter-us=40000&conn-mbps=22&total-mbps=1000'); ap.add_argument('--keep'); ap.add_argument('--share',type=int,default=20,help='percent of each row group that is read'); ap.add_argument('--scattered',action='store_true',help='that share in pages of its own instead of side by side'); ap.add_argument('--extra',default=''); a=ap.parse_args()
 SIM=os.environ['S3SIM']; ROOT=a.keep or tempfile.mkdtemp(prefix='iceblood-skipped-'); os.environ['ICEBLOOD_TESTS']=ROOT
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
 import numpy as np
@@ -24,7 +24,8 @@ def make():
     size=rng.integers(0,1<<30,DIMS)
     t=mk('facts',pa.table({'k':pa.array([0],pa.int64()),**cols(1)}).slice(0,0)); os.makedirs(R+'wh/facts/data',exist_ok=True)
     paths=[]; made=[]; rows=0; total=0; per=np.zeros(KEYS,np.int64); order=rng.permutation(FILES*GROUPS*ROWS//SPAN).reshape(FILES,GROUPS,-1); order=np.sort(order.reshape(FILES,-1),axis=1).reshape(order.shape)
-    for x in order[:,:,5:5+a.share//2].ravel(): chosen[x*10:x*10+10]=True  # A stretch of each row group.
+    read=rng.random(order.shape).argsort(axis=2)<a.share//2 if a.scattered else np.arange(order.shape[2])//(a.share//2)==0
+    for x in order[np.broadcast_to(read,order.shape)]: chosen[x*10:x*10+10]=True
     picked=np.flatnonzero(chosen)
     for i in range(FILES):
         n=GROUPS*ROWS; spans=order[i].ravel(); k=np.repeat(spans,SPAN)*10+rng.integers(0,10,n); v=cols(n)
