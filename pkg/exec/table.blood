@@ -124,6 +124,8 @@ pub struct Context {
     /// Whether to count what each step does, and what came of it.
     pub measure: bool = false,
     priv stages: Vec<Stage> = [],
+    /// Execution metrics recorded for each [[Source.Remote]] pipeline run on this context.
+    priv remote_stats: Vec<RemoteStats> = [],
     /// The most that tables and workers held at the end of a pipeline, in bytes.
     pub peak: u64 = 0,
     /// What the shared tables of distinct values found for the grouping sets that are being finished.
@@ -765,6 +767,180 @@ priv fn add_keys(c: Col, lo: i64, from: u64, to: u64, mut bits: Vec<u64>) {
         let v: u64 = (c.vals[i] - lo).to_u64()
         bits[v >> 6] = bits[v >> 6] | (1u64 << (v & 63))
     }
+}
+
+/// Distinct non-NULL join keys (up to `max_in`) or exact min/max bounds extracted from a built table column.
+pub enum JoinKeySet {
+    Unsupported
+    Empty
+    Ints(Vec<i64>)
+    IntRange { lo: i64, hi: i64, count: u64 }
+    Wides(Vec<Wide>)
+    WideRange { lo: Wide, hi: Wide, count: u64 }
+    Bytes(Vec<Vec<u8>>)
+    BytesRange { lo: Vec<u8>, hi: Vec<u8>, count: u64 }
+}
+
+priv fn wide_of_col(c: Col, i: u64) -> Wide {
+    if c.high.len() > i { Wide { lo: c.vals[i].to_u64(), hi: c.high[i] } } else { Wide.of(c.vals[i]) }
+}
+
+priv fn wide_cmp(a: Wide, b: Wide) -> Ordering {
+    if a.hi < b.hi { .Less }
+    else if a.hi > b.hi { .Greater }
+    else if a.lo < b.lo { .Less }
+    else if a.lo > b.lo { .Greater }
+    else { .Equal }
+}
+
+priv fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// Collects distinct non-NULL keys from column `id` of `table` (including spilled chunks), returning exact
+/// sorted values up to `max_in` distinct keys or exact min/max bounds above `max_in`.
+pub fn Context.collect_join_keys(cx: Context, table: u64, id: u64, max_in: u64 = 10_000) -> JoinKeySet needs { std.sys.Fs } fails { Error } {
+    let .Some(at) = cx.place(table, id) else { return .Unsupported }
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let c: view Col = r.cols[at]
+    let typ: Type = c.typ
+    let is_int_type: bool = typ is .Bool | .Int | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs
+    let is_dec: bool = typ is .Decimal { .. }
+    if is_int_type || is_dec {
+        let wide: bool = (if typ is .Decimal { precision, .. } { precision > 18 } else { false }) || c.high.len() > 0 || r.chunks.any(|k: Chunk| -> bool { k.segs.at(at).high })
+        if !wide {
+            let seen: Map<i64, bool> = Map.new()
+            let overflow: bool = false
+            let lo: i64 = std.i64.MAX
+            let hi: i64 = std.i64.MIN
+            let total: u64 = 0
+            for i in 0..c.vals.len() {
+                if c.nulls && !bit(c.valid, i) { continue }
+                let v: i64 = c.vals[i]
+                total += 1
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+                if !overflow {
+                    seen.insert(v, true)
+                    if seen.len() > max_in { overflow = true }
+                }
+            }
+            for k in r.chunks {
+                let cc: Col = read_column(cx.disk, k, at, r.cols.len())?
+                for i in 0..cc.vals.len() {
+                    if cc.nulls && !bit(cc.valid, i) { continue }
+                    let v: i64 = cc.vals[i]
+                    total += 1
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                    if !overflow {
+                        seen.insert(v, true)
+                        if seen.len() > max_in { overflow = true }
+                    }
+                }
+            }
+            if total == 0 { return .Empty }
+            if overflow { return .IntRange { lo: lo, hi: hi, count: total } }
+            let vals: Vec<i64> = [k for (k, _) in seen.entries()]
+            vals.sort()
+            return .Ints(move vals)
+        }
+        let seen: Map<(i64, u64), bool> = Map.new()
+        let overflow: bool = false
+        let has: bool = false
+        let lo = Wide { lo: 0, hi: 0 }
+        let hi = Wide { lo: 0, hi: 0 }
+        let total: u64 = 0
+        for i in 0..c.vals.len() {
+            if c.nulls && !bit(c.valid, i) { continue }
+            let w: Wide = wide_of_col(c, i)
+            total += 1
+            if !has { lo = w; hi = w; has = true } else {
+                if wide_cmp(w, lo) == .Less { lo = w }
+                if wide_cmp(w, hi) == .Greater { hi = w }
+            }
+            if !overflow {
+                seen.insert((w.hi, w.lo), true)
+                if seen.len() > max_in { overflow = true }
+            }
+        }
+        for k in r.chunks {
+            let cc: Col = read_column(cx.disk, k, at, r.cols.len())?
+            for i in 0..cc.vals.len() {
+                if cc.nulls && !bit(cc.valid, i) { continue }
+                let w: Wide = wide_of_col(cc, i)
+                total += 1
+                if !has { lo = w; hi = w; has = true } else {
+                    if wide_cmp(w, lo) == .Less { lo = w }
+                    if wide_cmp(w, hi) == .Greater { hi = w }
+                }
+                if !overflow {
+                    seen.insert((w.hi, w.lo), true)
+                    if seen.len() > max_in { overflow = true }
+                }
+            }
+        }
+        if total == 0 { return .Empty }
+        if overflow { return .WideRange { lo: lo, hi: hi, count: total } }
+        let vals: Vec<Wide> = [Wide { lo: p.1, hi: p.0 } for (p, _) in seen.entries()]
+        vals.sort_by { (a: Wide, b: Wide) -> Ordering => wide_cmp(a, b) }
+        return .Wides(move vals)
+    }
+    if typ is .Text | .Uuid | .Blob {
+        let seen = parquet.StrTable.new()
+        let overflow: bool = false
+        let has: bool = false
+        let lo: Vec<u8> = []
+        let hi: Vec<u8> = []
+        let total: u64 = 0
+        if c.vals.len() > 0 {
+            let names: view parquet.StrTable = cx.words(c)
+            for i in 0..c.vals.len() {
+                if c.nulls && !bit(c.valid, i) { continue }
+                let b: [u8] = names.at(c.vals[i].to_u64())
+                total += 1
+                if !has { lo = b.to_vec(); hi = b.to_vec(); has = true } else {
+                    if bytes_cmp(b, lo) == .Less { lo = b.to_vec() }
+                    if bytes_cmp(b, hi) == .Greater { hi = b.to_vec() }
+                }
+                if !overflow {
+                    let _ = seen.intern(b)
+                    if seen.len() > max_in { overflow = true }
+                }
+            }
+        }
+        for k in r.chunks {
+            let want: Vec<bool> = Vec.filled<bool>(r.cols.len(), false)
+            want[at] = true
+            let (part, dicts) = read_chunk(cx.disk, k, .Some(want))?
+            let cc: view Col = part.cols[at]
+            let names: view parquet.StrTable = dicts[cc.dict]
+            for i in 0..cc.vals.len() {
+                if cc.nulls && !bit(cc.valid, i) { continue }
+                let b: [u8] = names.at(cc.vals[i].to_u64())
+                total += 1
+                if !has { lo = b.to_vec(); hi = b.to_vec(); has = true } else {
+                    if bytes_cmp(b, lo) == .Less { lo = b.to_vec() }
+                    if bytes_cmp(b, hi) == .Greater { hi = b.to_vec() }
+                }
+                if !overflow {
+                    let _ = seen.intern(b)
+                    if seen.len() > max_in { overflow = true }
+                }
+            }
+        }
+        if total == 0 { return .Empty }
+        if overflow { return .BytesRange { lo: move lo, hi: move hi, count: total } }
+        let vals: Vec<Vec<u8>> = [seen.at(i).to_vec() for i in 0..seen.len()]
+        vals.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => bytes_cmp(a, b) }
+        return .Bytes(move vals)
+    }
+    .Unsupported
 }
 
 // ---- Growing columns ----

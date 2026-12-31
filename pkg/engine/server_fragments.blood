@@ -1,0 +1,1000 @@
+/// Opening attached-server tables for mixed queries, maximal single-server fragment extraction
+/// (`Plan.Remote`), dynamic join-key pushdown, early-aggregate pushdown, and `Plan.Remote` lowering.
+namespace engine
+
+/// Default estimated row count when a remote server does not return `Iceblood-Estimated-Rows`.
+priv const DEFAULT_REMOTE_ROWS: f64 = 10_000.0
+
+// ---- Item 1 & Item 8: Opening server tables as TableInfo ----
+
+/// Maps a logical `exec.Type` from `/v1/schema` to the corresponding `tabular.Type` for `TableInfo.table.fields`.
+priv fn remote_tabular_type(t: exec.Type) -> tabular.Type {
+    match t {
+        .Bool => .Bool,
+        .Int | .RegClass | .RegType => .Long,
+        .Whole(.I8) | .Whole(.I16) | .Whole(.I32) | .Whole(.U8) | .Whole(.U16) | .Whole(.U32) => .Int,
+        .Single => .Float,
+        .Double => .Double,
+        .Date => .Date,
+        .Time | .TimeNs | .TimeTz => .Time,
+        .Timestamp | .TimestampS | .TimestampMs => .Timestamp,
+        .TimestampTz => .TimestampTz,
+        .TimestampNs => .TimestampNs,
+        .TimestampTzNs => .TimestampTzNs,
+        .Decimal { precision, scale } => .Decimal { precision: precision, scale: scale },
+        .Text | .Collated(_) | .Enum(_) | .Bit => .Text,
+        .Json => .Json,
+        .Blob | .Bignum => .Binary,
+        .Uuid => .Uuid,
+        .Interval => .Interval,
+        _ => .Other,
+    }
+}
+
+/// Quotes a multi-part remote table path (`schema.table` or `table`) for `SELECT * FROM ...`.
+priv fn quote_remote_table_path(path: Vec<str>) -> str fails { Error } {
+    if path.len() == 0 { fail said("empty remote table name") }
+    let parts: Vec<str> = []
+    for p in path {
+        let .Some(q) = quote_ident(p) else { fail said("remote table name can't be quoted") }
+        parts.push(move q)
+    }
+    std.text.join(parts, ".")
+}
+
+/// Resolves the remote table path for `a` on server mount `k` (without the local mount prefix).
+priv fn remote_path_for(lake: Lake, a: Wanted) -> Vec<str> {
+    if a.inner.len() > 0 { return a.inner.clone() }
+    if a.name.len() > 0 { return [a.name[a.name.len() - 1].clone()] }
+    []
+}
+
+/// Opens tables and views on attached iceblood servers as plain `TableInfo` entries (views are never expanded locally).
+/// Enforces local access rules and rejects `AT`/snapshot/metadata functions BEFORE contacting any remote server.
+priv fn open_server_tables(asks: Vec<Wanted>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if asks.len() == 0 { return }
+    // Check access rules, AT/version rejection, and Iceberg metadata functions BEFORE any network call.
+    for a in asks {
+        check_table_right(lake, a.name, .Select)?
+        if a.version.len() > 0 { fail lake.only_iceberg(a.of, a.name) }
+        if a.name.len() > 0 && is_duck_iceberg_fn(std.text.lower(a.name[a.name.len() - 1])) {
+            fail lake.only_iceberg(a.of, a.name[0..a.name.len() - 1].to_vec())
+        }
+    }
+    // Group by server mount index.
+    let done: Vec<bool> = [false for _ in asks]
+    for i in 0..asks.len() {
+        if done[i] { continue }
+        let k: u64 = asks[i].of
+        let mount_name: str = lake.mounts[k].name.clone()
+        let group: Vec<u64> = []
+        let queries: Vec<str> = []
+        let rpaths: Vec<Vec<str>> = []
+        for j in i..asks.len() {
+            if done[j] || asks[j].of != k { continue }
+            done[j] = true
+            let rp: Vec<str> = remote_path_for(lake, asks[j])
+            let q: str = "SELECT * FROM ${quote_remote_table_path(rp)?}"
+            group.push(j)
+            queries.push(move q)
+            rpaths.push(move rp)
+        }
+        let (lease, ls) = lease_server(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+        let tx_id: str = ensure_remote_tx(mut lake, k, false, mut ls, pool) catch { e => {
+            restore_server_lease(move lease, move ls)
+            fail stopped_or(e, pool)
+        } }
+        let res: Result<Vec<Result<(Vec<u8>, Option<u64>), client.Error>>, client.Error> = try ls.conn.schemas_with_estimates(queries, tx_id, || pool.stopped(), true)
+        restore_server_lease(move lease, move ls)
+        let answers: Vec<Result<(Vec<u8>, Option<u64>), client.Error>> = match move res {
+            .Ok(v) => move v
+            .Err(ce) => {
+                if lake.in_turn() { note_remote_tx_error(mut lake, mount_name, tx_id, queries[0], ce) }
+                fail stopped_or(client_error(ce, mount_name, "", "", [], [asks[group[0]].name.clone()], []), pool)
+            }
+        }
+        for g in 0..group.len() {
+            let a: view Wanted = asks[group[g]]
+            let rp: Vec<str> = rpaths[g].clone()
+            let (raw_schema, est_rows): (Vec<u8>, Option<u64>) = match answers[g] {
+                .Ok(pair) => (pair.0.clone(), pair.1)
+                .Err(ce) => {
+                    if lake.in_turn() { note_remote_tx_error(mut lake, mount_name, tx_id, queries[g], ce) }
+                    fail stopped_or(client_error(ce, mount_name, "", "", [], [a.name.clone()], []), pool)
+                }
+            }
+            let reader: exec.ArrowReader = exec.ArrowReader.start(raw_schema, false) catch { e => fail located("", e) }
+            let (col_names, col_types, col_shapes) = reader.columns()
+            let col_enums: Vec<Vec<str>> = reader.enums()
+            let col_nullable: Vec<bool> = reader.nullable()
+            let col_said: Vec<str> = exec.format_said_types(col_types, col_shapes, col_enums)
+            let fields: Vec<tabular.Field> = []
+            for c in 0..col_names.len() {
+                let nested: Vec<tabular.Part> = if col_types[c] is .Nested(si) { col_shapes[si.to_u64()].clone() } else { [] }
+                let required: bool = c < col_nullable.len() && !col_nullable[c]
+                fields.push(tabular.Field {
+                    id: (c + 1).to_i32(),
+                    name: col_names[c].clone(),
+                    typ: remote_tabular_type(col_types[c]),
+                    required: required,
+                    initial: .Null,
+                    nested: move nested,
+                    label: col_said[c].clone(),
+                })
+            }
+            let tab = tabular.Table {
+                location: "iceblood://$mount_name/${std.text.join(rp, ".")}",
+                version: 2,
+                fields: move fields,
+                past: [],
+                specs: [],
+                snapshot: .None,
+                aliases: [],
+            }
+            out.push(TableInfo {
+                path: a.path.clone(),
+                table: move tab,
+                remote: .Some(RemoteTable {
+                    mount: mount_name.clone(),
+                    path: move rp,
+                    types: move col_types,
+                    said: move col_said,
+                    shapes: move col_shapes,
+                    enums: move col_enums,
+                    estimated_rows: est_rows,
+                }),
+                origin: .Relation { path: a.name.clone() },
+            })
+        }
+    }
+}
+
+/// Collects live [[RemoteEndpoint]]s for every attached server mount referenced by `tables`.
+priv fn collect_remote_endpoints(tables: Vec<TableInfo>, mut lake: Lake, pool: objstore.Pool, workers: u64) -> Vec<RemoteEndpoint> needs { objstore.Host } fails { Error } {
+    let out: Vec<RemoteEndpoint> = []
+    for t in tables {
+        let .Some(rt) = t.remote else { continue }
+        if out.any(|ep: RemoteEndpoint| -> bool { std.text.eq_ignore_ascii_case(ep.mount, rt.mount) }) { continue }
+        let .Some(k) = lake.mount_called(rt.mount) else { continue }
+        out.push(ensure_remote_endpoint(mut lake, k, pool, workers)?)
+    }
+    out
+}
+
+// ---- Item 2: Maximal single-server fragment extraction ----
+
+/// Server ownership classification of a logical plan subtree.
+@derive(Eq)
+priv enum Owner {
+    /// No base table scans (e.g. `One`, `Rows`).
+    Pure
+    /// Every base table scan belongs to one attached iceblood server `server` (no local tables, no Secure barrier, no Params).
+    Server(str)
+    /// Contains local tables, multiple servers, `Held`/`Stored`/`Recurse`/`Secure`, or unresolved `Op.Param`.
+    Mixed
+}
+
+priv fn join_owners(a: Owner, b: Owner) -> Owner {
+    match (a, b) {
+        (.Pure, x) | (x, .Pure) => x.clone(),
+        (.Server(sa), .Server(sb)) if std.text.eq_ignore_ascii_case(sa, sb) => .Server(sa.clone()),
+        _ => .Mixed,
+    }
+}
+
+priv fn own_has_param(p: Plan) -> bool {
+    for e in own_expressions(p) { if expr_has_param(e) { return true } }
+    false
+}
+
+/// Whether `p` contains any `Plan.Remote` node.
+priv fn has_remote(p: Plan) -> bool {
+    if p is .Remote { .. } { return true }
+    for c in p.inputs() { if has_remote(c) { return true } }
+    false
+}
+
+/// Whether `p` preserves an explicit output order (`Sort` with keys, or a `Project` directly over one).
+priv fn preserves_order(p: Plan) -> bool {
+    match p {
+        .Sort { keys, .. } => keys.len() > 0,
+        .Project { input, .. } => preserves_order(input),
+        _ => false,
+    }
+}
+
+/// Context for fragment extraction across a whole `Statement`.
+priv struct FragCtx {
+    priv columns: view Vec<ColumnInfo>,
+    priv tables: view Vec<TableInfo>,
+    priv shared: view Vec<Plan>,
+    /// Server owner of each shared CTE `q` (`.Server(s)` if pure single-server and translatable, else `.Mixed`/`.Pure`).
+    priv shared_owner: Vec<Owner>,
+    /// Total number of `Plan.Shared { query: q }` readers across the entire statement (`plan`, `params`, `shared`).
+    priv shared_readers: Vec<u64>,
+    /// Shared CTEs that have already been bundled into a fragment via `WITH ... AS MATERIALIZED`.
+    priv bundled_shared: Vec<bool>,
+}
+
+/// Counts references to every shared CTE `q` inside `p` (without descending into `Plan.Secure` when `stop_secure`).
+priv fn count_shared_refs(p: Plan, mut counts: Vec<u64>, stop_secure: bool) {
+    match p {
+        .Shared { query, .. } => { if query < counts.len() { counts[query] += 1 } }
+        .Secure { input, .. } => { if !stop_secure { count_shared_refs(input, mut counts, stop_secure) } }
+        .Remote { subplan: .Some(b), .. } => count_shared_refs(b.view(), mut counts, stop_secure),
+        _ => { for c in p.inputs() { count_shared_refs(c, mut counts, stop_secure) } }
+    }
+}
+
+/// Builds the `names` vector for `plan_sql` keeping only tables belonging to server `server`.
+priv fn names_for_server(tables: Vec<TableInfo>, server: str) -> Vec<Option<Vec<str>>> {
+    let out: Vec<Option<Vec<str>>> = []
+    for t in tables {
+        if t.remote is .Some(rt) && std.text.eq_ignore_ascii_case(rt.mount, server) {
+            out.push(.Some(rt.path.clone()))
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+/// Determines the server owner of `p` (taking into account `shared_owner` for `Plan.Shared`).
+priv fn plan_owner(p: Plan, tables: Vec<TableInfo>, shared_owner: Vec<Owner>) -> Owner {
+    if own_has_param(p) { return .Mixed }
+    match p {
+        .One | .Rows { .. } => .Pure,
+        .Scan { table, .. } => {
+            if table < tables.len() {
+                if tables[table].remote is .Some(rt) { return .Server(rt.mount.clone()) }
+            }
+            .Mixed
+        }
+        .Remote { server, .. } => .Server(server.clone()),
+        .Shared { query, .. } => if query < shared_owner.len() { shared_owner[query].clone() } else { .Mixed },
+        .Held { .. } | .Stored { .. } | .Recurse { .. } | .Secure { .. } => .Mixed,
+        _ => {
+            let cur: Owner = .Pure
+            for c in p.inputs() {
+                cur = join_owners(cur, plan_owner(c, tables, shared_owner))
+                if cur == .Mixed { return .Mixed }
+            }
+            cur
+        }
+    }
+}
+
+/// Collects shared CTEs referenced inside `p` (transitively) in ascending index order, returning `.None` if any
+/// referenced CTE cannot be exclusively bundled inside `p` (e.g., it has readers outside `p`, is recursive, or not owned by `server`).
+priv fn collect_bundleable_ctes(fc: FragCtx, p: Plan, server: str) -> Option<Vec<u64>> {
+    let local_refs: Vec<u64> = Vec.filled<u64>(fc.shared.len(), 0)
+    count_shared_refs(p, mut local_refs, true)
+    let direct: Vec<u64> = [q for q in 0..local_refs.len() if local_refs[q] > 0]
+    if direct.len() == 0 { return .Some([]) }
+    // Expand transitive CTE dependencies; every referenced CTE's total refs in `p` + its bundled CTEs
+    // must equal `fc.shared_readers[q]`, and each must be owned by `server`.
+    let included: Vec<bool> = Vec.filled<bool>(fc.shared.len(), false)
+    let queue: Vec<u64> = direct.clone()
+    while queue.try_pop() is .Some(q) {
+        if included[q] { continue }
+        if fc.bundled_shared[q] { return .None }
+        if fc.shared_owner[q] != .Server(server.clone()) { return .None }
+        included[q] = true
+        let sub_refs: Vec<u64> = Vec.filled<u64>(fc.shared.len(), 0)
+        count_shared_refs(fc.shared[q], mut sub_refs, false)
+        for dep in 0..sub_refs.len() {
+            if sub_refs[dep] > 0 {
+                local_refs[dep] += sub_refs[dep]
+                if !included[dep] { queue.push(dep) }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for q in 0..included.len() {
+        if !included[q] { continue }
+        if local_refs[q] != fc.shared_readers[q] { return .None }
+        out.push(q)
+    }
+    .Some(move out)
+}
+
+/// Rough pre-execution row estimate for a remote fragment using `Iceblood-Estimated-Rows`.
+priv fn estimate_remote_plan(p: Plan, tables: Vec<TableInfo>) -> (f64, f64) {
+    match p {
+        .Scan { table, filter, .. } => {
+            let raw: f64 = if table < tables.len() {
+                if tables[table].remote is .Some(rt) {
+                    if rt.estimated_rows is .Some(n) { std.num.max(n.to_f64(), 1.0) } else { DEFAULT_REMOTE_ROWS }
+                } else { DEFAULT_REMOTE_ROWS }
+            } else { DEFAULT_REMOTE_ROWS }
+            let est: f64 = if filter.len() > 0 { std.num.max(raw * 0.2, 1.0) } else { raw }
+            (est, raw)
+        }
+        .Remote { estimate, raw, .. } => (estimate, raw),
+        .Filter { input, all } => {
+            let (e, r) = estimate_remote_plan(input, tables)
+            (if all.len() > 0 { std.num.max(e * 0.2, 1.0) } else { e }, r)
+        }
+        .Project { input, .. } | .Window { input, .. } => estimate_remote_plan(input, tables),
+        .Sort { input, limit, .. } => {
+            let (e, r) = estimate_remote_plan(input, tables)
+            let est: f64 = if limit is .Some(n) { std.f64.min(e, n.to_f64()) } else { e }
+            (est, r)
+        }
+        .Aggregate { input, agg } => {
+            let (e, r) = estimate_remote_plan(input, tables)
+            let est: f64 = if agg.keys.len() == 0 { 1.0 } else { std.num.max(e * 0.1, 1.0) }
+            (est, r)
+        }
+        .Region { inner } => {
+            let most: f64 = 1.0
+            let share: f64 = 1.0
+            for q in inner.parts {
+                let (e, r) = estimate_remote_plan(q, tables)
+                most = std.num.max(most, r)
+                share = share * (e / std.num.max(r, 1.0))
+            }
+            for h in inner.hung {
+                let (e, r) = estimate_remote_plan(h.plan, tables)
+                if h.join.kind == .Semi { share = share * std.f64.min(e / std.num.max(r, 1.0), 0.5) }
+                if h.join.kind == .Anti { share = share * 0.5 }
+            }
+            (std.num.max(most * share, 1.0), most)
+        }
+        .Join { left, right, .. } => {
+            let (a, _) = estimate_remote_plan(left, tables)
+            let (b, _) = estimate_remote_plan(right, tables)
+            let m: f64 = std.num.max(a, b)
+            (m, m)
+        }
+        .Set { kind, left, right, .. } => {
+            let (a, _) = estimate_remote_plan(left, tables)
+            let (b, _) = estimate_remote_plan(right, tables)
+            let m: f64 = if kind == .UnionAll { a + b } else { a }
+            (m, m)
+        }
+        _ => (DEFAULT_REMOTE_ROWS, DEFAULT_REMOTE_ROWS),
+    }
+}
+
+/// Unwraps any already-extracted `Plan.Remote` nodes back to their original logical `subplan` so `plan_sql`
+/// can re-translate an enclosing operator (after parameter substitution or early-aggregate pushdown).
+priv fn unwrap_remotes(p: Plan) -> Option<Plan> {
+    match p {
+        .Remote { subplan: .Some(b), .. } => .Some(b.view().to_owned()),
+        .Remote { subplan: .None, .. } => .None,
+        _ => {
+            let kids: Vec<Plan> = p.inputs()
+            if kids.len() == 0 { return .Some(p.clone()) }
+            let next: Vec<Plan> = []
+            for c in kids { next.push(unwrap_remotes(c)?) }
+            .Some(p.over(move next))
+        }
+    }
+}
+
+/// Attempts to translate `p` as one `Plan.Remote` on server `server` (including any bundleable shared CTEs).
+priv fn try_make_remote(mut fc: FragCtx, p: Plan, server: str) -> Option<Plan> {
+    let bundled: Vec<u64> = collect_bundleable_ctes(fc, p, server)?
+    let names: Vec<Option<Vec<str>>> = names_for_server(fc.tables, server)
+    let raw_plan: Plan = unwrap_remotes(p)?
+    let (sql, opaque): (str, Vec<bool>) = match plan_sql_with_ctes_opaque(raw_plan, fc.columns, fc.tables, names, fc.shared, bundled) {
+        .Ok(pair) => move pair,
+        .Err(_) => return .None,
+    }
+    for q in bundled { fc.bundled_shared[q] = true }
+    let (est, raw) = estimate_remote_plan(raw_plan, fc.tables)
+    .Some(Plan.Remote {
+        server: server.clone(),
+        sql: move sql,
+        ids: raw_plan.outputs(),
+        ordered: preserves_order(raw_plan),
+        estimate: est,
+        raw: raw,
+        subplan: .Some(Box.new(move raw_plan)),
+        bundled: move bundled,
+        opaque: move opaque,
+    })
+}
+
+/// Extracts maximal single-server `Plan.Remote` fragments throughout `s` (main plan, shared CTEs, and params).
+priv fn extract_fragments(mut s: Statement, tables: Vec<TableInfo>) {
+    if !tables.any(|t: TableInfo| -> bool { t.remote is .Some(_) }) { return }
+    let n_shared: u64 = s.shared.len()
+    let total_refs: Vec<u64> = Vec.filled<u64>(n_shared, 0)
+    count_shared_refs(s.plan, mut total_refs, false)
+    for q in s.params { count_shared_refs(q.plan, mut total_refs, false) }
+    for q in s.shared { count_shared_refs(q, mut total_refs, false) }
+    // Mark shared CTEs used as recursive work tables as non-bundleable by bumping their ref count.
+    mark_recurse_shared(s.plan, mut total_refs)
+    for q in s.params { mark_recurse_shared(q.plan, mut total_refs) }
+    for q in s.shared { mark_recurse_shared(q, mut total_refs) }
+
+    // Compute server ownership for each shared CTE in index order (earlier CTEs come first).
+    let shared_owner: Vec<Owner> = []
+    for i in 0..n_shared {
+        let own: Owner = plan_owner(s.shared[i], tables, shared_owner)
+        shared_owner.push(move own)
+    }
+
+    let fc = FragCtx {
+        columns: s.columns,
+        tables: tables,
+        shared: s.shared,
+        shared_owner: move shared_owner,
+        shared_readers: move total_refs,
+        bundled_shared: Vec.filled<bool>(n_shared, false),
+    }
+
+    let new_plan: Plan = extract_node(mut fc, s.plan)
+    let new_params: Vec<Param> = []
+    for i in 0..s.params.len() {
+        let ep: Plan = extract_node(mut fc, s.params[i].plan)
+        new_params.push(Param { plan: move ep, id: s.params[i].id, typ: s.params[i].typ, inner: s.params[i].inner })
+    }
+    let new_shared: Vec<Plan> = []
+    for i in 0..n_shared {
+        if fc.bundled_shared[i] {
+            new_shared.push(s.shared[i].clone())
+        } else {
+            new_shared.push(extract_node(mut fc, s.shared[i]))
+        }
+    }
+    s.plan = move new_plan
+    s.params = move new_params
+    s.shared = move new_shared
+}
+
+priv fn mark_recurse_shared(p: Plan, mut counts: Vec<u64>) {
+    if p is .Recurse { cycle, .. } {
+        for q in cycle.tables() { if q < counts.len() { counts[q] += 1000 } }
+    }
+    for c in p.inputs() { mark_recurse_shared(c, mut counts) }
+}
+
+/// Collects bundled CTE indices already embedded inside any `Plan.Remote` in `p`.
+priv fn collect_existing_bundled(p: Plan, mut out: Vec<bool>) {
+    if p is .Remote { bundled, .. } {
+        for q in bundled { if q < out.len() { out[q] = true } }
+        return
+    }
+    for c in p.inputs() { collect_existing_bundled(c, mut out) }
+}
+
+/// Re-runs fragment extraction on `p` after `Op.Param` scalar subqueries have been substituted with constants,
+/// collapsing e.g. `Filter(Remote(sub), col > const)` into a single `Plan.Remote`.
+priv fn reextract_after_params(p: Plan, columns: Vec<ColumnInfo>, tables: Vec<TableInfo>, shared: Vec<Plan>) -> Plan {
+    if !tables.any(|t: TableInfo| -> bool { t.remote is .Some(_) }) { return p.clone() }
+    let n_shared: u64 = shared.len()
+    let prev_bundled: Vec<bool> = Vec.filled<bool>(n_shared, false)
+    collect_existing_bundled(p, mut prev_bundled)
+    let total_refs: Vec<u64> = Vec.filled<u64>(n_shared, 0)
+    count_shared_refs(p, mut total_refs, false)
+    for i in 0..n_shared {
+        if prev_bundled[i] { count_shared_refs(shared[i], mut total_refs, false) }
+        else { total_refs[i] += 1000 }
+    }
+    let shared_owner: Vec<Owner> = []
+    for i in 0..n_shared {
+        let own: Owner = if prev_bundled[i] { plan_owner(shared[i], tables, shared_owner) } else { .Mixed }
+        shared_owner.push(move own)
+    }
+    let fc = FragCtx {
+        columns: columns,
+        tables: tables,
+        shared: shared,
+        shared_owner: move shared_owner,
+        shared_readers: move total_refs,
+        bundled_shared: Vec.filled<bool>(n_shared, false),
+    }
+    extract_node(mut fc, p)
+}
+
+/// Recursively extracts maximal single-server fragments from `p`.
+priv fn extract_node(mut fc: FragCtx, p: Plan) -> Plan {
+    // Secure view barrier: never merge across it, but DO extract fragments inside it.
+    if p is .Secure { name, input } {
+        return Plan.Secure { name: name.clone(), input: extract_node(mut fc, input) }
+    }
+    // Check if the entire subtree `p` belongs to one server `S`.
+    let own: Owner = plan_owner(p, fc.tables, fc.shared_owner)
+    if own is .Server(server) {
+        if try_make_remote(mut fc, p, server) is .Some(rem) { return move rem }
+        // Refused at this node: handle remote Scan with refused filter specially, else descend.
+        if p is .Scan { table, ids, fields, filter, extra } && filter.len() > 0 {
+            return split_remote_scan(mut fc, table, ids, fields, filter, extra, server)
+        }
+    }
+    // Mixed Region: group connected single-server components before descending into remaining children.
+    if p is .Region { inner } {
+        return extract_region(mut fc, inner)
+    }
+    let kids: Vec<Plan> = p.inputs()
+    if kids.len() == 0 { return p.clone() }
+    let next: Vec<Plan> = []
+    for i in 0..kids.len() { next.push(extract_node(mut fc, kids[i])) }
+    p.over(move next)
+}
+
+/// Splits a remote `Scan`'s `filter` conjuncts into remote-translatable and local-only predicates.
+/// Promotes any `extra` columns needed by local-only filters into the remote fragment's output,
+/// wrapping in local `Filter` (and `Project` if extra columns were promoted).
+priv fn split_remote_scan(mut fc: FragCtx, table: u64, ids: Vec<u64>, fields: Vec<u64>, filter: Vec<exec.Ex>, extra: Vec<(u64, u64)>, server: str) -> Plan {
+    let names: Vec<Option<Vec<str>>> = names_for_server(fc.tables, server)
+    let remote_filter: Vec<exec.Ex> = []
+    let local_filter: Vec<exec.Ex> = []
+    for f in filter {
+        let probe = Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: [f.clone()], extra: extra.clone() }
+        if plan_sql(probe, fc.columns, fc.tables, names) is .Some(_) {
+            remote_filter.push(f.clone())
+        } else {
+            local_filter.push(f.clone())
+        }
+    }
+    // Determine which `extra` columns are needed locally vs remotely.
+    let local_need: Vec<u64> = []
+    for f in local_filter { f.columns(mut local_need) }
+    let remote_need: Vec<u64> = []
+    for f in remote_filter { f.columns(mut remote_need) }
+
+    let rem_ids: Vec<u64> = ids.clone()
+    let rem_fields: Vec<u64> = fields.clone()
+    let rem_extra: Vec<(u64, u64)> = []
+    for (eid, ef) in extra {
+        if local_need.contains(eid) && !rem_ids.contains(eid) {
+            rem_ids.push(eid)
+            rem_fields.push(ef)
+        } else if remote_need.contains(eid) && !rem_ids.contains(eid) {
+            rem_extra.push((eid, ef))
+        }
+    }
+    let rem_scan = Plan.Scan { table: table, ids: rem_ids.clone(), fields: move rem_fields, filter: move remote_filter, extra: move rem_extra }
+    let leaf: Plan = match try_make_remote(mut fc, rem_scan, server) {
+        .Some(r) => move r,
+        .None => {
+            // Even the filtered subset was refused (e.g., interaction); fall back to unfiltered bare scan.
+            let bare_ids: Vec<u64> = ids.clone()
+            let bare_fields: Vec<u64> = fields.clone()
+            let all_need: Vec<u64> = []
+            for f in filter { f.columns(mut all_need) }
+            for (eid, ef) in extra {
+                if all_need.contains(eid) && !bare_ids.contains(eid) {
+                    bare_ids.push(eid)
+                    bare_fields.push(ef)
+                }
+            }
+            let bare = Plan.Scan { table: table, ids: bare_ids.clone(), fields: move bare_fields, filter: [], extra: [] }
+            let leaf2: Plan = try_make_remote(mut fc, bare, server) ?? Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: filter.clone(), extra: extra.clone() }
+            if !(leaf2 is .Remote { .. }) { return move leaf2 }
+            let filtered = Plan.Filter { input: move leaf2, all: filter.clone() }
+            if bare_ids.len() == ids.len() { return move filtered }
+            let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, fc.columns[id].typ)) for id in ids]
+            return Plan.Project { input: move filtered, items: move items }
+        }
+    }
+    let cur: Plan = if local_filter.len() > 0 { Plan.Filter { input: move leaf, all: move local_filter } } else { move leaf }
+    if rem_ids.len() > ids.len() {
+        let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, fc.columns[id].typ)) for id in ids]
+        return Plan.Project { input: move cur, items: move items }
+    }
+    cur
+}
+
+/// Extracts maximal connected single-server sub-regions out of a mixed `Plan.Region`.
+/// Only merges across equi-join predicates (never `.Or` or non-equi predicates, which would form
+/// Cartesian products), and in a mixed region avoids merging two large remote parts that both have
+/// equi-joins to foreign inputs (preventing many-to-many blowups before foreign keys filter them,
+/// such as TPC-DS Q85's `cd1 JOIN cd2` before `web_returns`).
+priv fn extract_region(mut fc: FragCtx, reg: Region) -> Plan {
+    let n: u64 = reg.parts.len()
+    let owners: Vec<Owner> = [plan_owner(p, fc.tables, fc.shared_owner) for p in reg.parts]
+    let part_outs: Vec<Vec<u64>> = [p.outputs() for p in reg.parts]
+    let part_ests: Vec<f64> = [estimate_remote_plan(p, fc.tables).0 for p in reg.parts]
+    let consumed_part: Vec<bool> = Vec.filled<bool>(n, false)
+    let consumed_all: Vec<bool> = Vec.filled<bool>(reg.all.len(), false)
+    let consumed_hung: Vec<bool> = Vec.filled<bool>(reg.hung.len(), false)
+
+    // Precompute which parts have an equi-join edge to an external (different-owner) part in `reg.all`.
+    let has_foreign_edge: Vec<bool> = Vec.filled<bool>(n, false)
+    for e in reg.all {
+        if e.op != .Eq || e.args.len() != 2 { continue }
+        let lc: Vec<u64> = []
+        let rc: Vec<u64> = []
+        e.args[0].columns(mut lc)
+        e.args[1].columns(mut rc)
+        if lc.len() == 0 || rc.len() == 0 { continue }
+        let lp: Option<u64> = sole_part_for(lc, part_outs)
+        let rp: Option<u64> = sole_part_for(rc, part_outs)
+        if lp is .Some(a) && rp is .Some(b) && a != b && owners[a] != owners[b] {
+            has_foreign_edge[a] = true
+            has_foreign_edge[b] = true
+        }
+    }
+
+    let new_parts: Vec<Plan> = []
+
+    for start in 0..n {
+        if consumed_part[start] { continue }
+        let .Server(server) = owners[start] else { continue }
+        // Grow a connected component of parts owned by `server` via equi-join edges touching ONLY `server` parts.
+        let comp: Vec<u64> = [start]
+        let in_comp: Vec<bool> = Vec.filled<bool>(n, false)
+        in_comp[start] = true
+        let grew: bool = true
+        while grew {
+            grew = false
+            for e in reg.all {
+                if e.op != .Eq || e.args.len() != 2 { continue }
+                let lc: Vec<u64> = []
+                let rc: Vec<u64> = []
+                e.args[0].columns(mut lc)
+                e.args[1].columns(mut rc)
+                if lc.len() == 0 || rc.len() == 0 { continue }
+                let lp: Option<u64> = sole_part_for(lc, part_outs)
+                let rp: Option<u64> = sole_part_for(rc, part_outs)
+                let (.Some(a), .Some(b)) = (lp, rp) else { continue }
+                if a == b || owners[a] != .Server(server.clone()) || owners[b] != .Server(server.clone()) { continue }
+                if consumed_part[a] || consumed_part[b] { continue }
+                if in_comp[a] == in_comp[b] { continue }
+                // Avoid merging two large remote parts that both equi-join to foreign parts (wait for foreign keys first).
+                if has_foreign_edge[a] && has_foreign_edge[b] && part_ests[a] > 1_000.0 && part_ests[b] > 1_000.0 { continue }
+                let add: u64 = if in_comp[a] { b } else { a }
+                in_comp[add] = true
+                comp.push(add)
+                grew = true
+            }
+        }
+        // Collect predicates in `reg.all` wholly inside `comp`.
+        let comp_outs: Vec<u64> = []
+        for pi in comp { comp_outs.append_copy(part_outs[pi]) }
+        let comp_all_idx: Vec<u64> = []
+        for ai in 0..reg.all.len() {
+            if !consumed_all[ai] && reg.all[ai].within(comp_outs) { comp_all_idx.push(ai) }
+        }
+        // Absorb any `server`-owned `hung` joins whose `on` only references `comp_outs` + their own outputs,
+        // provided no earlier unabsorbed hung join depends on or precedes them with shared outputs.
+        let comp_hung_idx: Vec<u64> = []
+        let ext_outs: Vec<u64> = comp_outs.clone()
+        for hi in 0..reg.hung.len() {
+            if consumed_hung[hi] { continue }
+            if plan_owner(reg.hung[hi].plan, fc.tables, fc.shared_owner) != .Server(server.clone()) { continue }
+            let h_outs: Vec<u64> = reg.hung[hi].plan.outputs()
+            let allowed: Vec<u64> = ext_outs.clone()
+            allowed.append_copy(h_outs)
+            if reg.hung[hi].join.on.all(|e: exec.Ex| -> bool { e.within(allowed) }) {
+                comp_hung_idx.push(hi)
+                if reg.hung[hi].join.kind == .Left { ext_outs.append_copy(h_outs) }
+                else if reg.hung[hi].join.kind == .Mark { ext_outs.push(reg.hung[hi].join.mark) }
+            }
+        }
+        // Skip single-part component with no absorbed predicates/hung joins (normal descent handles it cleanly).
+        if comp.len() == 1 && comp_all_idx.len() == 0 && comp_hung_idx.len() == 0 { continue }
+
+        // Compute the columns of `ext_outs` actually needed by the rest of `reg`.
+        let outer_need: Vec<u64> = reg.ids.clone()
+        for (_, e) in reg.made { e.columns(mut outer_need) }
+        for (_, e) in reg.spelled { e.columns(mut outer_need) }
+        for ai in 0..reg.all.len() {
+            if !consumed_all[ai] && !comp_all_idx.contains(ai) { reg.all[ai].columns(mut outer_need) }
+        }
+        for hi in 0..reg.hung.len() {
+            if !consumed_hung[hi] && !comp_hung_idx.contains(hi) {
+                for e in reg.hung[hi].join.on { e.columns(mut outer_need) }
+            }
+        }
+        let sub_ids: Vec<u64> = [id for id in ext_outs if outer_need.contains(id)]
+        if sub_ids.len() == 0 && ext_outs.len() > 0 { sub_ids.push(ext_outs[0]) }
+
+        let sub_reg = Plan.Region {
+            inner: Region {
+                parts: [reg.parts[pi].clone() for pi in comp],
+                hung: [reg.hung[hi].clone() for hi in comp_hung_idx],
+                all: [reg.all[ai].clone() for ai in comp_all_idx],
+                ids: move sub_ids,
+            },
+        }
+        if try_make_remote(mut fc, sub_reg, server) is .Some(rem) {
+            for pi in comp { consumed_part[pi] = true }
+            for ai in comp_all_idx { consumed_all[ai] = true }
+            for hi in comp_hung_idx { consumed_hung[hi] = true }
+            new_parts.push(move rem)
+        }
+    }
+
+    for i in 0..n {
+        if !consumed_part[i] { new_parts.push(extract_node(mut fc, reg.parts[i])) }
+    }
+    let new_hung: Vec<Hung> = []
+    for hi in 0..reg.hung.len() {
+        if !consumed_hung[hi] {
+            new_hung.push(Hung { plan: extract_node(mut fc, reg.hung[hi].plan), join: reg.hung[hi].join.clone() })
+        }
+    }
+    let new_all: Vec<exec.Ex> = [reg.all[ai].clone() for ai in 0..reg.all.len() if !consumed_all[ai]]
+    Plan.Region {
+        inner: Region {
+            parts: move new_parts,
+            hung: move new_hung,
+            all: move new_all,
+            ids: reg.ids.clone(),
+            made: reg.made.clone(),
+            spelled: reg.spelled.clone(),
+        },
+    }
+}
+
+/// Attempts to push an early aggregate (created by `grouped_early` in `early.blood`) into a `Plan.Remote` leaf.
+priv fn try_push_agg_into_remote(r: Runner, p: Plan) -> Plan {
+    match p {
+        .Aggregate { input: .Remote { server, subplan: .Some(sub), bundled, .. }, agg } => {
+            let names: Vec<Option<Vec<str>>> = names_for_server(r.tables, server)
+            let cand = Plan.Aggregate { input: sub.view().to_owned(), agg: agg.clone() }
+            if plan_sql_with_ctes_opaque(cand, r.columns, r.tables, names, r.shared, bundled) is .Ok((sql, opaque)) {
+                let (est, raw) = estimate_remote_plan(cand, r.tables)
+                return Plan.Remote {
+                    server: server.clone(),
+                    sql: move sql,
+                    ids: cand.outputs(),
+                    ordered: false,
+                    estimate: est,
+                    raw: raw,
+                    subplan: .Some(Box.new(move cand)),
+                    bundled: bundled.clone(),
+                    opaque: move opaque,
+                }
+            }
+            p.clone()
+        }
+        _ => {
+            let kids: Vec<Plan> = p.inputs()
+            if kids.len() == 0 { return p.clone() }
+            let next: Vec<Plan> = []
+            for i in 0..kids.len() { next.push(try_push_agg_into_remote(r, kids[i])) }
+            p.over(move next)
+        }
+    }
+}
+
+// ---- Lowering Plan.Remote to Pipe ----
+
+/// Finds the [[RemoteEndpoint]] for server mount `server`.
+priv fn endpoint_for(remotes: Vec<RemoteEndpoint>, server: str) -> Option<RemoteEndpoint> {
+    for ep in remotes {
+        if std.text.eq_ignore_ascii_case(ep.mount, server) { return .Some(ep.clone()) }
+    }
+    .None
+}
+
+/// Maximum distinct non-NULL keys sent as an `IN (...)` list before falling back to `BETWEEN min AND max`.
+priv const MAX_REMOTE_IN_KEYS: u64 = 10_000
+
+/// Byte budget for a single column's `IN (...)` list before falling back to `BETWEEN min AND max`.
+priv const MAX_REMOTE_KEY_SQL: u64 = 524_288
+
+/// Returns the unique part index owning every column in `cols`, or `.None` if 0 or >=2 parts own them.
+priv fn sole_part_for(cols: Vec<u64>, part_outs: Vec<Vec<u64>>) -> Option<u64> {
+    let found: Option<u64> = .None
+    for c in cols {
+        let owner: Option<u64> = for i in 0..part_outs.len() {
+            if part_outs[i].contains(c) { break .Some(i) }
+        } else { .None }
+        let .Some(pi) = owner else { return .None }
+        match found {
+            .None => { found = .Some(pi) }
+            .Some(prev) => { if prev != pi { return .None } }
+        }
+    }
+    found
+}
+
+/// Formats a scalar `i64`/`Wide` key value of type `t` as an exact SQL literal, or `.None` if unsupported.
+priv fn wide_key_sql(t: exec.Type, w: exec.Wide) -> Option<str> {
+    let why: str = ""
+    const_to_sql(exec.Ex.number(t, w), mut why)
+}
+
+/// Formats a byte-backed key value (`.Text`, `.Uuid`, `.Blob`) of type `t` as an exact SQL literal.
+priv fn bytes_key_sql(t: exec.Type, raw: [u8]) -> Option<str> {
+    match t {
+        .Text => {
+            if !std.bytes.is_valid_utf8(raw) { return .None }
+            let s: str = std.text.from_utf8_lossy(raw)
+            let .Some(q) = quote_text(s) else { return .None }
+            .Some("CAST($q AS VARCHAR)")
+        }
+        .Blob => .Some(hex_blob_literal(raw)),
+        .Uuid => {
+            if raw.len() != 16 { return .None }
+            let s: str = exec.show_bytes(.Uuid, raw)
+            .Some("CAST('$s' AS UUID)")
+        }
+        _ => .None,
+    }
+}
+
+/// Formats an `IN (...)` list (or `=` for 1 item), falling back to `BETWEEN lo AND hi` if the SQL exceeds `MAX_REMOTE_KEY_SQL`.
+priv fn format_in_or_range(col_ref: str, lits: Vec<str>, lo_sql: str, hi_sql: str) -> str {
+    if lits.len() == 1 { return "($col_ref = ${lits[0]})" }
+    let total_len: u64 = 0
+    for s in lits { total_len += s.len() + 2 }
+    if total_len > MAX_REMOTE_KEY_SQL {
+        return "($col_ref BETWEEN $lo_sql AND $hi_sql)"
+    }
+    "($col_ref IN (${std.text.join(lits, ", ")}))"
+}
+
+/// Creates a 0-row local table matching `ids` when dynamic join-key pushdown proves 0 rows can match
+/// (empty or NULL-only build side), recording a 0-row / 0-byte [[exec.RemoteStats]] entry.
+priv fn short_circuit_remote_empty(mut r: Runner, ids: Vec<u64>, server: str, sql: str) -> Pipe {
+    let cols: Vec<exec.Col> = []
+    for id in ids {
+        let t: exec.Type = r.columns[id].typ
+        let dict: u64 = if t.is_bytes() { r.ctx.add_dict(parquet.StrTable.new()) } else { 0 }
+        cols.push(exec.Col.new(t, dict))
+    }
+    let empty_t: u64 = r.ctx.add(exec.Rows.of(0, move cols), ids)
+    let st = exec.RemoteStats {
+        server: server.clone(),
+        sql: sql.clone(),
+        rows: 0,
+        bytes: 0,
+        first_row_ns: 0,
+        total_ns: 0,
+        keys_sent: true,
+        keys_count: 0,
+    }
+    r.ctx.record_remote_stats(move st)
+    Pipe { source: .Table(empty_t), steps: [] }
+}
+
+/// Builds dynamic join-key predicates for a `Plan.Remote` fragment from runtime `ks`.
+/// Returns `(short_circuit_empty, conds, keys_count)`.
+priv fn build_remote_key_conds(r: Runner, ids: Vec<u64>, opaque: Vec<bool>, ks: Vec<Keys>) -> (bool, Vec<str>, u64) needs { std.sys.Fs } fails { exec.Error } {
+    if ks.len() == 0 { return (false, [], 0) }
+    let conds: Vec<str> = []
+    let total_keys: u64 = 0
+    for k in ks {
+        let pos_opt: Option<u64> = (try ids.index_of(k.id)).ok()
+        let .Some(pos) = pos_opt else { continue }
+        if pos < opaque.len() && opaque[pos] { continue }
+        let col_typ: exec.Type = r.columns[k.id].typ
+        if col_typ is .Double | .Single | .Collated(_) | .Nested(_) | .Null { continue }
+        let col_ref: str = "\"_f\".\"c$pos\""
+        if k.origin is .Some((bt, bc)) {
+            if bc >= r.columns.len() || r.columns[bc].typ != col_typ { continue }
+            let .Some(btype) = (try r.ctx.type_of(bt, bc)).ok() else { continue }
+            if btype != col_typ { continue }
+            match r.ctx.collect_join_keys(bt, bc, MAX_REMOTE_IN_KEYS)? {
+                .Unsupported => {}
+                .Empty => return (true, [], 0),
+                .Ints(vals) => {
+                    let lits: Vec<str> = []
+                    let ok: bool = for v in vals {
+                        if wide_key_sql(col_typ, exec.Wide.of(v)) is .Some(s) { lits.push(move s) } else { break false }
+                    } else { true }
+                    if ok && lits.len() > 0 {
+                        let lo_s: str = lits[0].clone()
+                        let hi_s: str = lits[lits.len() - 1].clone()
+                        conds.push(format_in_or_range(col_ref, lits, lo_s, hi_s))
+                        total_keys += vals.len()
+                    }
+                }
+                .IntRange { lo, hi, count } => {
+                    if wide_key_sql(col_typ, exec.Wide.of(lo)) is .Some(lo_s) {
+                        if wide_key_sql(col_typ, exec.Wide.of(hi)) is .Some(hi_s) {
+                            conds.push("($col_ref BETWEEN $lo_s AND $hi_s)")
+                            total_keys += count
+                        }
+                    }
+                }
+                .Wides(vals) => {
+                    let lits: Vec<str> = []
+                    let ok: bool = for w in vals {
+                        if wide_key_sql(col_typ, w) is .Some(s) { lits.push(move s) } else { break false }
+                    } else { true }
+                    if ok && lits.len() > 0 {
+                        let lo_s: str = lits[0].clone()
+                        let hi_s: str = lits[lits.len() - 1].clone()
+                        conds.push(format_in_or_range(col_ref, lits, lo_s, hi_s))
+                        total_keys += vals.len()
+                    }
+                }
+                .WideRange { lo, hi, count } => {
+                    if wide_key_sql(col_typ, lo) is .Some(lo_s) {
+                        if wide_key_sql(col_typ, hi) is .Some(hi_s) {
+                            conds.push("($col_ref BETWEEN $lo_s AND $hi_s)")
+                            total_keys += count
+                        }
+                    }
+                }
+                .Bytes(vals) => {
+                    let lits: Vec<str> = []
+                    let ok: bool = for b in vals {
+                        if bytes_key_sql(col_typ, b) is .Some(s) { lits.push(move s) } else { break false }
+                    } else { true }
+                    if ok && lits.len() > 0 {
+                        let lo_s: str = lits[0].clone()
+                        let hi_s: str = lits[lits.len() - 1].clone()
+                        conds.push(format_in_or_range(col_ref, lits, lo_s, hi_s))
+                        total_keys += vals.len()
+                    }
+                }
+                .BytesRange { lo, hi, count } => {
+                    if bytes_key_sql(col_typ, lo) is .Some(lo_s) {
+                        if bytes_key_sql(col_typ, hi) is .Some(hi_s) {
+                            conds.push("($col_ref BETWEEN $lo_s AND $hi_s)")
+                            total_keys += count
+                        }
+                    }
+                }
+            }
+        } else if is_whole(col_typ) && !can_be_wide(col_typ) && (k.lo != std.i64.MIN || k.hi != std.i64.MAX) {
+            if k.lo > k.hi { return (true, [], 0) }
+            if k.lo != std.i64.MIN && k.hi != std.i64.MAX {
+                if wide_key_sql(col_typ, exec.Wide.of(k.lo)) is .Some(lo_s) {
+                    if wide_key_sql(col_typ, exec.Wide.of(k.hi)) is .Some(hi_s) {
+                        conds.push("($col_ref BETWEEN $lo_s AND $hi_s)")
+                        total_keys += 1
+                    }
+                }
+            } else if k.lo != std.i64.MIN {
+                if wide_key_sql(col_typ, exec.Wide.of(k.lo)) is .Some(lo_s) {
+                    conds.push("($col_ref >= $lo_s)")
+                    total_keys += 1
+                }
+            } else if k.hi != std.i64.MAX {
+                if wide_key_sql(col_typ, exec.Wide.of(k.hi)) is .Some(hi_s) {
+                    conds.push("($col_ref <= $hi_s)")
+                    total_keys += 1
+                }
+            }
+        }
+    }
+    (false, move conds, total_keys)
+}
+
+/// Lowers `Plan.Remote` into a streaming `Pipe` backed by `Draft.Remote`, applying dynamic join-key pushdown from `ks`.
+priv fn lower_remote(mut r: Runner, p: Plan, ks: Vec<Keys>, _pool: objstore.Pool) -> Pipe needs { std.sys.Fs } fails { exec.Error } {
+    let .Remote { server, sql, ids, ordered, opaque, .. } = p else { return Pipe { source: .One, steps: [] } }
+    let .Some(ep) = endpoint_for(r.remotes, server) else {
+        fail wrong("attached server $server is not connected for this query")
+    }
+    let (empty, conds, keys_count): (bool, Vec<str>, u64) = build_remote_key_conds(r, ids, opaque, ks)?
+    if empty {
+        return short_circuit_remote_empty(mut r, ids, ep.mount, sql)
+    }
+    let final_sql: str = sql.clone()
+    let keys_sent: bool = false
+    if conds.len() > 0 {
+        let proj: Vec<str> = ["\"_f\".\"c$i\" AS \"c$i\"" for i in 0..ids.len()]
+        let wrapped: str = "SELECT ${std.text.join(proj, ", ")} FROM ($sql) AS \"_f\" WHERE ${std.text.join(conds, " AND ")}"
+        if wrapped.len() <= MAX_SQL_LEN {
+            final_sql = move wrapped
+            keys_sent = true
+        }
+    }
+    let types: Vec<exec.Type> = [r.columns[id].typ for id in ids]
+    let rem = exec.RemoteSource {
+        server: ep.mount,
+        config: ep.config,
+        pool_slot: ep.pool_slot,
+        sql: move final_sql,
+        transaction: ep.transaction,
+        ids: ids.clone(),
+        types: move types,
+        told: false,
+        ordered: ordered,
+        max_streams: ep.max_streams,
+        sql_types: true,
+        keys_sent: keys_sent,
+        keys_count: if keys_sent { keys_count } else { 0 },
+    }
+    Pipe { source: .Remote(move rem), steps: [] }
+}
+
+/// Extracts remote fragments from `stmt` and collects endpoint configs when `tables` includes any attached server table.
+priv fn attach_remote_fragments(mut stmt: Statement, tables: Vec<TableInfo>, mut lake: Lake, pool: objstore.Pool, workers: u64) -> Vec<RemoteEndpoint> needs { objstore.Host } fails { Error } {
+    if !tables.any(|t: TableInfo| -> bool { t.remote is .Some(_) }) { return [] }
+    extract_fragments(mut stmt, tables)
+    collect_remote_endpoints(tables, mut lake, pool, workers)?
+}

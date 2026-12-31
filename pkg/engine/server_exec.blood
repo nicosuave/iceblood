@@ -159,14 +159,14 @@ priv fn check_remote_access(lake: Lake, s: sql.Statement, plan: RoutePlan, write
 
 /// Ensures an open local transaction has a corresponding remote transaction on mount `k`,
 /// enforcing the single-writer-database rule and refusing servers with `transactions == false`.
-priv fn ensure_remote_tx(mut lake: Lake, k: u64, writes: bool, mut ls: LiveServer, pool: objstore.Pool) -> str needs { objstore.Host } fails { Error } {
+priv fn ensure_remote_tx(mut lake: Lake, k: u64, writes: bool, mut ls: exec.LiveServer, pool: objstore.Pool) -> str needs { objstore.Host } fails { Error } {
     let .Some(t) = lake.turn else { return "" }
     let name: str = lake.mounts[k].name.clone()
     let slot: u64 = if lake.mounts[k].target is .Server(sm) { sm.slot } else { 0 }
     if t.broken { fail said("Current transaction is aborted (please ROLLBACK)") }
     if writes && t.reads { fail said("Cannot write to $name - transaction is launched in read-only mode") }
     if writes {
-        let local_wrote: bool = t.dropped.len() > 0 || t.changed.any(|c: (str, ledger.Open)| -> bool { !lake.is_temp_place(c.1.name) })
+        let local_wrote: bool = lake.turn_dropped.len() > 0 || lake.turn_changed.any(|c: HeldTable| -> bool { !lake.is_temp_place(c.open.name) })
         if local_wrote {
             fail said("a transaction can't change both local tables and $name: only one database can be written in a transaction")
         }
@@ -234,25 +234,11 @@ priv fn end_remote_turn(mut rt: RemoteTurn, commit: bool) needs { objstore.Host 
     if res is .Err(e) { fail commit_client_error(e, rt.name) }
 }
 
-/// Formats SQL display types from [[exec.ArrowReader]] schema metadata.
-priv fn remote_said_types(types: [exec.Type], shapes: [Vec<tabular.Part>], enums: [Vec<str>]) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity<str>(types.len())
-    for t in types {
-        let s: str = match t {
-            .Nested(k) => exec.part_name(shapes[k.to_u64()], 0),
-            .Enum(k) => "ENUM(${std.text.join(["'${n.replace("'", "''")}'" for n in enums[k.to_u64()]], ", ")})",
-            _ => t.name(),
-        }
-        out.push(move s)
-    }
-    out
-}
-
 /// A reader of the result whose schema message is `message`, with the types that an answer has, and the names of its SQL types.
 priv fn told_reader(message: [u8]) -> (exec.ArrowReader, Vec<str>) fails { exec.Error } {
     let typed: exec.ArrowReader = exec.ArrowReader.start(message)?
     let (_, types, shapes) = typed.columns()
-    (exec.ArrowReader.start(message, true)?, remote_said_types(types, shapes, typed.enums()))
+    (exec.ArrowReader.start(message, true)?, exec.format_said_types(types, shapes, typed.enums()))
 }
 
 /// Creates a minimal [[Runner]] wrapping a pre-built [[exec.Context]] for an [[Answer]].
@@ -265,70 +251,27 @@ priv fn remote_runner(move ctx: exec.Context, opt: scan.ScanOptions) -> Runner {
     }
 }
 
-/// Appends decoded `batch` columns of the types `raw_types` into `mem_cols`/`mem_dicts`.
-@overflow(wrap)
-priv fn append_remote_batch(
-    batch: exec.Rows,
-    b_dicts: Vec<parquet.StrTable>,
-    mut mem_cols: Vec<exec.Col>,
-    mut mem_dicts: Vec<parquet.StrTable>,
-) -> u64 {
-    let n: u64 = batch.n
-    if n == 0 { return 0 }
-    let added_bytes: u64 = 0
-    for c in 0..batch.cols.len() {
-        let col: view exec.Col = batch.cols[c]
-        if col.typ.is_bytes() {
-            let vals: Vec<i64> = Vec.filled<i64>(n, 0)
-            for i in 0..n {
-                if !col.has(i) { continue }
-                let raw: [u8] = b_dicts[c].at(col.vals[i].to_u64())
-                vals[i] = mem_dicts[c].add(raw).to_i64()
-                added_bytes += raw.len()
-            }
-            let copy_col = exec.Col { typ: col.typ, vals: move vals, nulls: col.nulls, valid: col.valid.clone(), dict: 0 }
-            added_bytes += copy_col.bytes()
-            mem_cols[c].join(copy_col)
-            continue
-        }
-        added_bytes += col.bytes()
-        mem_cols[c].join(col.clone())
+/// Whether a whole-routed statement requires server row order to be preserved across streams.
+priv fn statement_needs_order(s: sql.Statement) -> bool {
+    match s {
+        .Query { query } => query_needs_order(query),
+        _ => true,
     }
-    added_bytes
 }
 
-/// Flushes accumulated in-memory rows into `ctx` disk stretches and resets `mem_cols`/`mem_dicts`.
-priv fn flush_remote_to_chunks(
-    mut ctx: exec.Context,
-    kept_types: [exec.Type],
-    ids: [u64],
-    mut mem_rows: u64,
-    mut mem_cols: Vec<exec.Col>,
-    mut mem_dicts: Vec<parquet.StrTable>,
-    mut chunks: Vec<exec.Chunk>,
-) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    if mem_rows == 0 { return }
-    let ncols: u64 = kept_types.len()
-    let fresh_cols: Vec<exec.Col> = [exec.Col.new(kept_types[c], 0) for c in 0..ncols]
-    let fresh_dicts: Vec<parquet.StrTable> = [parquet.StrTable.new() for _ in 0..ncols]
-    let send_cols: Vec<exec.Col> = std.mem.replace<Vec<exec.Col>>(mut mem_cols, move fresh_cols)
-    let send_dicts: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut mem_dicts, move fresh_dicts)
-    let rows_n: u64 = mem_rows
-    mem_rows = 0
-    for c in 0..ncols {
-        if send_cols[c].typ.is_bytes() {
-            let d: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut send_dicts[c], parquet.StrTable.new())
-            send_cols[c].dict = ctx.add_dict(move d)
-        }
+priv fn query_needs_order(q: sql.Query) -> bool {
+    if q.order.len() > 0 || q.limit.len() > 0 || q.offset.len() > 0 { return true }
+    match q.body {
+        .Values { .. } => true,
+        .Nested { query } => query_needs_order(query),
+        _ => false,
     }
-    let bt: u64 = ctx.add(exec.Rows.of(rows_n, move send_cols), ids.to_vec())
-    let new_chunks: Vec<exec.Chunk> = ctx.stretches(bt) catch { e => fail located("", e) }
-    for ch in move new_chunks { chunks.push(move ch) }
-    ctx.empty(bt)
 }
 
-/// Runs a statement routed to an attached iceblood server and streams its Arrow IPC batches
-/// into an [[exec.Context]] table (spilling to disk under `--memory` when needed).
+/// Runs a statement routed whole to an attached iceblood server using the shared streaming
+/// [[exec.run_remote_query]] pipeline source (`told: true`), gaining automatic
+/// `--memory` spilling, `--max-result`, cancellation, parallel multi-stream decoding,
+/// direct `Flow` streaming, and connection pooling.
 priv fn run_remote_statement(
     j: Job,
     s: sql.Statement,
@@ -336,6 +279,7 @@ priv fn run_remote_statement(
     plan: RoutePlan,
     mut lake: Lake,
     pool: objstore.Pool,
+    flow: Option<view std.sync.Shared<exec.Flow>> = .None,
 ) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let .Remote { server, sql: sent_sql, writes } = plan.route else {
         fail said("internal error: run_remote_statement called on local route")
@@ -347,7 +291,6 @@ priv fn run_remote_statement(
     let known_tables: Vec<Vec<str>> = plan_tables(plan)
     let known_schemas: Vec<Vec<str>> = plan.write_schemas.clone()
     let param_bytes: Vec<u8> = encode_parameters(values)?
-    let qid: str = client.new_query_id() catch { e => fail client_error(e, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas) }
 
     pool.heed()
     defer pool.unheed()
@@ -357,165 +300,77 @@ priv fn run_remote_statement(
         restore_server_lease(move lease, move ls)
         fail stopped_or(e, pool)
     } }
+    let max_streams: u64 = std.num.min(std.num.min(std.num.max(j.limits.scan.workers, 1), ls.info.max_streams), 8)
+    restore_server_lease(move lease, move ls)
 
-    let max_streams: u64 = std.num.min(std.num.max(j.limits.scan.workers, 1), 8)
-    let q_res: Result<client.Query, client.Error> = try ls.conn.query_until(
-        sent_sql,
-        param_bytes,
-        qid,
-        client.QueryOptions { max_streams: max_streams, transaction: tx_id.clone(), sql_types: true },
-        || pool.stopped(),
-    )
-    let q: client.Query = match move q_res {
-        .Ok(q) => move q
-        .Err(ce) => {
-            restore_server_lease(move lease, move ls)
-            if lake.in_turn() { note_remote_tx_error(mut lake, server.name, tx_id, sent_sql, ce) }
-            fail stopped_or(client_error(ce, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas), pool)
-        }
+    let .Server(sm) = lake.mounts[k].target else {
+        fail said("${server.name} is not an attached iceblood server")
     }
-
-    let first_res: Result<Option<client.Message>, client.Error> = try q.next_until(mut ls.conn, || pool.stopped())
-    let first_msg: client.Message = match move first_res {
-        .Ok(.Some(m)) if m.kind == .Schema => move m
-        .Ok(_) => {
-            ls.conn.finish(move q)
-            restore_server_lease(move lease, move ls)
-            fail said("the result from ${server.name} didn't start with a schema")
-        }
-        .Err(ce) => {
-            ls.conn.finish(move q)
-            restore_server_lease(move lease, move ls)
-            if lake.in_turn() { note_remote_tx_error(mut lake, server.name, tx_id, sent_sql, ce) }
-            fail stopped_or(client_error(ce, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas), pool)
-        }
-    }
-
-    let reader_res: Result<(exec.ArrowReader, Vec<str>), exec.Error> = try told_reader(first_msg.bytes.view_of())
-    let (reader, said_types) = match move reader_res {
-        .Ok(r) => move r
-        .Err(ae) => {
-            ls.conn.finish(move q)
-            restore_server_lease(move lease, move ls)
-            fail located("", ae)
-        }
-    }
-
-    let (names, types, shapes) = reader.columns()
-    let ncols: u64 = names.len()
-    let kept_types: Vec<exec.Type> = [t.kept() for t in types]
-    let ids: Vec<u64> = [c for c in 0..ncols]
 
     let ctx: exec.Context = exec.Context.new(j.limits.scan.workers)
-    ctx.shapes = shapes.clone()
     if j.limits.memory != std.u64.MAX {
         ctx.limit_memory(j.limits.memory, j.limits.dir)
         ctx.limit_files(j.limits.scan.spilled)
         pool.spills_to(ctx.temporary())
     }
+    if j.limits.max_result > 0 { ctx.limit_result(j.limits.max_result) }
 
-    let spill_at: u64 = if j.limits.memory == std.u64.MAX { std.u64.MAX } else { std.num.max(j.limits.memory / 4, 262_144) }
-    let mem_cols: Vec<exec.Col> = [exec.Col.new(kept_types[c], 0) for c in 0..ncols]
-    let mem_dicts: Vec<parquet.StrTable> = [parquet.StrTable.new() for _ in 0..ncols]
-    let chunks: Vec<exec.Chunk> = []
-    let (mem_rows, total_rows, mem_bytes, result_bytes): (u64, u64, u64, u64) = (0, 0, 0, 0)
-
-    let failed: Option<Error> = .None
-    let client_err: Option<client.Error> = .None
-    loop {
-        let next_res: Result<Option<client.Message>, client.Error> = try q.next_until(mut ls.conn, || pool.stopped())
-        let msg: client.Message = match move next_res {
-            .Ok(.Some(m)) => move m
-            .Ok(.None) => break
-            .Err(ce) => {
-                client_err = .Some(ce.clone())
-                failed = .Some(client_error(ce, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas))
-                break
-            }
-        }
-        match msg.kind {
-            .Schema => {}
-            .Dictionary => {
-                if (try reader.dictionary(msg.bytes.view_of(), msg.stream)) is .Err(ae) {
-                    failed = .Some(located("", ae))
-                    break
-                }
-            }
-            .Batch => {
-                let decoded: Result<(exec.Rows, Vec<parquet.StrTable>), exec.Error> = try reader.batch(msg.bytes.view_of(), msg.stream)
-                let (b_rows, b_dicts) = match move decoded {
-                    .Ok(x) => move x
-                    .Err(ae) => {
-                        failed = .Some(located("", ae))
-                        break
-                    }
-                }
-                if j.limits.max_result > 0 {
-                    result_bytes += exec.arrow_batch_bytes(b_rows, b_dicts)
-                    if result_bytes > j.limits.max_result {
-                        failed = .Some(.ResultTooLarge)
-                        break
-                    }
-                }
-                let bn: u64 = b_rows.n
-                if bn > 0 {
-                    mem_bytes += append_remote_batch(b_rows, b_dicts, mut mem_cols, mut mem_dicts)
-                    mem_rows += bn
-                    total_rows += bn
-                    if mem_bytes >= spill_at && mem_rows > 0 {
-                        if (try flush_remote_to_chunks(mut ctx, kept_types, ids, mut mem_rows, mut mem_cols, mut mem_dicts, mut chunks)) is .Err(fe) {
-                            failed = .Some(fe)
-                            break
-                        }
-                        mem_bytes = 0
-                    }
-                }
-            }
-        }
+    let ordered: bool = statement_needs_order(s)
+    let rem = exec.RemoteSource {
+        server: server.name.clone(),
+        config: sm.config.clone(),
+        pool_slot: sm.slot,
+        sql: sent_sql.clone(),
+        parameters: move param_bytes,
+        transaction: tx_id.clone(),
+        ids: [],
+        types: [],
+        told: true,
+        ordered: ordered,
+        max_streams: std.num.max(max_streams, 1),
+        sql_types: true,
     }
 
-    ls.conn.finish(move q)
-    restore_server_lease(move lease, move ls)
-
-    if failed is .Some(err) {
-        ctx.close_quickly()
-        if client_err is .Some(ce) && lake.in_turn() { note_remote_tx_error(mut lake, server.name, tx_id, sent_sql, ce) }
-        fail stopped_or(err, pool)
-    }
-
-    let table: u64 = if chunks.len() == 0 {
-        for c in 0..ncols {
-            if mem_cols[c].typ.is_bytes() {
-                let d: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut mem_dicts[c], parquet.StrTable.new())
-                mem_cols[c].dict = ctx.add_dict(move d)
-            }
-        }
-        ctx.add(exec.Rows.of(mem_rows, move mem_cols), ids)
-    } else {
-        flush_remote_to_chunks(mut ctx, kept_types, ids, mut mem_rows, mut mem_cols, mut mem_dicts, mut chunks) catch { e => {
+    let use_flow: Option<view std.sync.Shared<exec.Flow>> = if !ordered && s is .Query { .. } { flow } else { .None }
+    let ran: Result<(u64, Vec<u64>, exec.RemoteStats), exec.Error> = try exec.run_remote_query(mut ctx, rem, pool, .None, use_flow)
+    let too_large: bool = ctx.result_too_large() || (use_flow is .Some(f) && f.with(|x: exec.Flow| -> bool { x.is_too_large() }))
+    match move ran {
+        .Err(e) => {
             ctx.close_quickly()
-            fail e
-        } }
-        let empty_cols: Vec<exec.Col> = [exec.Col.new(kept_types[c], 0) for c in 0..ncols]
-        let t: u64 = ctx.add(exec.Rows.of(total_rows, move empty_cols), ids)
-        ctx.leave(t, move chunks)
-        if j.limits.whole {
-            ctx.load(t) catch { e => {
+            if too_large { fail .ResultTooLarge }
+            if e is .Remote { error: ce, .. } {
+                if lake.in_turn() { note_remote_tx_error(mut lake, server.name, tx_id, sent_sql, ce) }
+                fail stopped_or(client_error(ce, server.name, j.text, sent_sql, plan.edits, known_tables, known_schemas), pool)
+            }
+            fail stopped_or(located(j.text, e), pool)
+        }
+        .Ok(done) => {
+            let (table, ids, st) = move done
+            if too_large {
                 ctx.close_quickly()
-                fail located("", e)
-            } }
-            ctx.close_quickly()
+                fail .ResultTooLarge
+            }
+            if j.limits.whole && ctx.on_disk(table) {
+                ctx.load(table) catch { e => {
+                    ctx.close_quickly()
+                    fail located("", e)
+                } }
+                ctx.close_quickly()
+            }
+            let runner: Runner = remote_runner(move ctx, j.limits.scan)
+            let names: Vec<str> = std.mem.take(mut st.names)
+            let types: Vec<exec.Type> = std.mem.take(mut st.types)
+            let said: Vec<str> = std.mem.take(mut st.said)
+            runner.remote_stats.push(move st)
+            Answer {
+                names: move names,
+                types: move types,
+                said: move said,
+                runner: move runner,
+                table: table,
+                ids: move ids,
+            }
         }
-        t
-    }
-
-    Answer {
-        names: move names,
-        types: move types,
-        said: move said_types,
-        runner: remote_runner(move ctx, j.limits.scan),
-        table: table,
-        ids: move ids,
     }
 }
 

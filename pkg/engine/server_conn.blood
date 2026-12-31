@@ -1,34 +1,20 @@
 /// Live client pool for attached iceblood servers.
-/// Each connected mount owns a `std.hot` slot holding its [[client.Client]] and [[client.ServerInfo]] so copies of [[Lake]] never duplicate sockets or pollers.
+/// Delegates `std.hot` slot storage to [[exec.ServerSlot]] so both `pkg/engine` catalog/transaction
+/// calls and `pkg/exec`'s streaming [[exec.Source.Remote]] share one pooled connection per mount.
 namespace engine
 
-/// Connected client and its cached `/v1/server` capabilities.
-priv struct LiveServer {
-    priv conn: client.Client,
-    priv info: client.ServerInfo,
-}
-
-/// Linear container stored in `std.hot` (0 or 1 live connection).
-priv struct ServerSlot {
-    priv live: Vec<LiveServer>,
-}
-
-/// Closes a [[LiveServer]] cleanly, consuming its linear [[client.Client]].
-priv fn drop_live_server(move ls: LiveServer) needs { std.sys.Net, std.sys.Poll } {
-    let LiveServer { conn, .. } = move ls
-    conn.close()
+/// Connection metadata captured for each attached server referenced by a prepared query.
+pub struct RemoteEndpoint {
+    pub mount: str,
+    pub config: client.Config,
+    pub pool_slot: u64 = 0,
+    pub transaction: str = "",
+    pub max_streams: u64 = 8,
 }
 
 /// Closes and retires a `std.hot` server slot if it is still live. Idempotent across copies of `Lake`.
 priv fn close_server_slot(slot: u64) needs { std.sys.Net, std.sys.Poll } {
-    if slot == 0 { return }
-    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
-    if move (std.hot.try_box_lease<ServerSlot>(slot, key)) is .Claimed { value: held } {
-        let (lease, box_val) = move held
-        let ServerSlot { live } = move box_val
-        live.drain_with(drop_live_server)
-        std.hot.box_retire(move lease)
-    }
+    exec.close_server_slot(slot)
 }
 
 /// Closes all server connections that were detached or replaced since the last network operation.
@@ -52,79 +38,57 @@ pub fn Lake.close_servers(mut l: Lake) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Leases the live client for mount `k`, connecting and checking `/v1/server` on first use.
-/// Always restore with [[restore_server_lease]] or discard with [[drop_server_lease]].
-priv fn lease_server(mut lake: Lake, k: u64, pool: objstore.Pool) -> (std.hot.BoxLease<ServerSlot>, LiveServer) needs { objstore.Host } fails { Error } {
+/// Always restore with [[restore_server_lease]].
+priv fn lease_server(mut lake: Lake, k: u64, pool: objstore.Pool) -> (std.hot.BoxLease<exec.ServerSlot>, exec.LiveServer) needs { objstore.Host } fails { Error } {
     lake.reap_servers()
     let .Server(sm) = lake.mounts[k].target else { fail said("${lake.mounts[k].name} is not an attached iceblood server") }
-    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
     if sm.slot != 0 {
-        match move (std.hot.try_box_lease<ServerSlot>(sm.slot, key)) {
-            .Claimed { value: held } => {
-                let (lease, box_val) = move held
-                let ServerSlot { live } = move box_val
-                if live.try_pop() is .Some(ls) {
-                    live.drain_with(drop_live_server)
-                    return (move lease, move ls)
-                }
-                live.drain_with(drop_live_server)
-                // Slot existed but had no live connection; retire and reconnect cleanly.
-                std.hot.box_retire(move lease)
-            }
+        match move exec.try_lease_server_slot(sm.slot) {
+            .Claimed { lease, live } => return (move lease, move live)
             .Busy => fail said("attached server ${lake.mounts[k].name} is busy with another request")
             .Invalid => {}
         }
     }
     let (conn, info): (client.Client, client.ServerInfo) = client.Client.connect_interruptible(sm.config, || pool.stopped()) catch { e => fail client_error(e, lake.mounts[k].name, "") }
-    let slot_val = ServerSlot { live: Vec.new_linear<LiveServer>() }
-    let handle: u64 = match std.hot.try_box_new_shared<ServerSlot>(move slot_val) {
-        .Ok(h) => h
-        .Err(back) => {
-            let ServerSlot { live } = move back
-            live.drain_with(drop_live_server)
-            conn.close()
-            fail said("too many open attached server connections")
-        }
+    let ls = exec.LiveServer { conn: move conn, info: move info }
+    let .Some(handle) = exec.create_server_slot(move ls) else {
+        fail said("too many open attached server connections")
     }
     lake.mounts[k].target = .Server(ServerMount { config: sm.config.clone(), allow_http: sm.allow_http, slot: handle })
-    match move (std.hot.try_box_lease<ServerSlot>(handle, key)) {
-        .Claimed { value: held } => {
-            let (lease, empty_box) = move held
-            let ServerSlot { live } = move empty_box
-            live.drain_with(drop_live_server)
-            (move lease, LiveServer { conn: move conn, info: move info })
-        }
-        .Busy => {
-            conn.close()
-            fail said("can't lease newly created server connection")
-        }
-        .Invalid => {
-            conn.close()
-            fail said("can't lease newly created server connection")
-        }
+    match move exec.try_lease_server_slot(handle) {
+        .Claimed { lease, live } => (move lease, move live)
+        .Busy | .Invalid => fail said("can't lease newly created server connection")
     }
 }
 
-/// Returns `ls` to its `std.hot` slot for reuse by subsequent statements.
-priv fn restore_server_lease(move lease: std.hot.BoxLease<ServerSlot>, move ls: LiveServer) {
-    let live: Vec<LiveServer> = Vec.new_linear<LiveServer>()
-    live.push_linear(move ls)
-    std.hot.box_restore(move lease, ServerSlot { live: move live })
+/// Returns `ls` to its `std.hot` slot for reuse by subsequent statements or fragments.
+priv fn restore_server_lease(move lease: std.hot.BoxLease<exec.ServerSlot>, move ls: exec.LiveServer) {
+    exec.restore_server_lease(move lease, move ls)
 }
 
 /// Leases an already-connected server by its `std.hot` handle (used during `COMMIT`/`ROLLBACK` or `Lake.leave`).
-priv fn lease_server_slot(slot: u64) -> Option<(std.hot.BoxLease<ServerSlot>, LiveServer)> needs { std.sys.Net, std.sys.Poll } {
-    if slot == 0 { return .None }
-    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
-    if move (std.hot.try_box_lease<ServerSlot>(slot, key)) is .Claimed { value: held } {
-        let (lease, box_val) = move held
-        let ServerSlot { live } = move box_val
-        if live.try_pop() is .Some(ls) {
-            live.drain_with(drop_live_server)
-            return .Some((move lease, move ls))
-        }
-        std.hot.box_restore(move lease, ServerSlot { live: move live })
+priv fn lease_server_slot(slot: u64) -> Option<(std.hot.BoxLease<exec.ServerSlot>, exec.LiveServer)> needs { std.sys.Net, std.sys.Poll } {
+    exec.lease_server_slot(slot)
+}
+
+/// Ensures mount `k` is connected (and has a remote transaction if a local transaction is open) and returns
+/// its [[RemoteEndpoint]] for fragment execution.
+priv fn ensure_remote_endpoint(mut lake: Lake, k: u64, pool: objstore.Pool, workers: u64) -> RemoteEndpoint needs { objstore.Host } fails { Error } {
+    let (lease, ls) = lease_server(mut lake, k, pool) catch { e => fail stopped_or(e, pool) }
+    let tx_id: str = ensure_remote_tx(mut lake, k, false, mut ls, pool) catch { e => {
+        restore_server_lease(move lease, move ls)
+        fail stopped_or(e, pool)
+    } }
+    let max_streams: u64 = std.num.min(std.num.min(std.num.max(workers, 1), ls.info.max_streams), 8)
+    restore_server_lease(move lease, move ls)
+    let .Server(sm) = lake.mounts[k].target else { fail said("${lake.mounts[k].name} is not an attached iceblood server") }
+    RemoteEndpoint {
+        mount: lake.mounts[k].name.clone(),
+        config: sm.config.clone(),
+        pool_slot: sm.slot,
+        transaction: move tx_id,
+        max_streams: std.num.max(max_streams, 1),
     }
-    .None
 }
 
 /// Translates a `client.Error` from a transaction commit/rollback into an `engine.Error`,

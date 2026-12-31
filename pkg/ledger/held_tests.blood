@@ -1,0 +1,229 @@
+namespace ledger
+
+test "keeping an older Open across held steps does not expose later commits" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-held-iso-${fresh_name()?}"
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let none: Vec<catalog.Catalog> = []
+        let cols: Vec<NewColumn> = [NewColumn { name: "a", typ: Shape.One { name: "long" } }]
+        let made: Open = new_folder(NewTable { name: ["t"], columns: cols }, dir)?
+        create_empty(mut made, pool)?
+        let acc: Open = open_folder(["t"], dir, pool)?.hold()
+        let s1: Open = acc.step()
+        commit_work(mut s1, Work { operation: "append", added: [iceberg.FileRecord { url: "$dir/data/1.parquet", rows: 1, size: 100 }] }, mut none, pool)?
+        assert acc.absorb(s1)
+        let saved: Open = acc.clone()
+        let saved_snap: Option<i64> = snapshot_id(saved)
+        assert saved_snap is .Some(_)
+        assert saved.held[0].commits == 1
+        assert saved.held[0].works.len() == 1
+        assert saved.held[0].files.len() == 3
+
+        let s2: Open = acc.step()
+        commit_work(mut s2, Work { operation: "append", added: [iceberg.FileRecord { url: "$dir/data/2.parquet", rows: 2, size: 200 }] }, mut none, pool)?
+        assert acc.absorb(s2)
+        // Discarded step must not mutate acc.
+        let bad: Open = acc.step()
+        commit_work(mut bad, Work { operation: "append", added: [iceberg.FileRecord { url: "$dir/data/bad.parquet", rows: 9, size: 900 }] }, mut none, pool)?
+        assert snapshot_id(acc) != snapshot_id(bad)
+
+        // Older handle stays isolated at commit 1.
+        assert snapshot_id(saved) == saved_snap
+        assert saved.held[0].commits == 1
+        assert saved.held[0].works.len() == 1
+        assert saved.held[0].files.len() == 3
+        assert saved.table.snapshot is .Some(sn) && sn.rows == .Some(1) && sn.files == .Some(1) && sn.total_bytes == .Some(100)
+
+        // Accumulator has commits 1 and 2 only.
+        assert acc.held[0].commits == 2
+        assert acc.held[0].works.len() == 2
+        assert acc.table.snapshot is .Some(sn) && sn.rows == .Some(3) && sn.files == .Some(2) && sn.total_bytes == .Some(300)
+
+        // Stale step from an older generation is rejected by absorb.
+        assert !acc.absorb(s1)
+        assert !acc.absorb(saved)
+    }
+}
+
+test "step and absorb preserve DML, pin, DDL, and summary totals through commit_held" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-held-mix-${fresh_name()?}"
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let none: Vec<catalog.Catalog> = []
+        let cols: Vec<NewColumn> = [NewColumn { name: "a", typ: Shape.One { name: "long" } }]
+        let made: Open = new_folder(NewTable { name: ["t"], columns: cols }, dir)?
+        create_empty(mut made, pool)?
+
+        let acc: Open = open_folder(["t"], dir, pool)?.hold()
+        // Step 1: append
+        let s1: Open = acc.step()
+        commit_work(mut s1, Work { operation: "append", added: [iceberg.FileRecord { url: "$dir/data/a.parquet", rows: 5, size: 50 }] }, mut none, pool)?
+        assert acc.absorb(s1)
+
+        // Step 2: pin without adding a snapshot
+        let s2: Open = acc.step()
+        s2.pin()
+        assert acc.absorb(s2)
+        assert acc.held[0].commits == 1
+
+        // Step 3: DDL (add column)
+        let s3: Open = acc.step()
+        evolve(mut s3, .Add { column: NewColumn { name: "b", typ: Shape.One { name: "string" } } }, false, mut none, pool)?
+        assert acc.absorb(s3)
+        assert acc.held[0].commits == 2
+        assert acc.table.fields.len() == 2
+
+        // Step 4: append with delete file
+        let s4: Open = acc.step()
+        commit_work(mut s4, Work {
+            operation: "overwrite",
+            added: [iceberg.FileRecord { url: "$dir/data/b.parquet", rows: 4, size: 80 }],
+            deletes: [(0, iceberg.FileRecord { content: .PositionDeletes, url: "$dir/data/d.parquet", rows: 1, size: 20, referenced: .Some("$dir/data/a.parquet") })],
+        }, mut none, pool)?
+        assert acc.absorb(s4)
+        assert acc.held[0].commits == 3
+
+        let os: Vec<Open> = [move acc]
+        commit_held(mut os, mut none, pool)?
+
+        // Reopen with a fresh pool to verify the written metadata JSON on disk from scratch.
+        let fresh_pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer fresh_pool.close()
+        let on_disk: Open = open_folder(["t"], dir, fresh_pool)?
+        assert on_disk.table.fields.len() == 2
+        assert on_disk.snaps()?.len() == 2
+        let .Some(sn) = on_disk.table.snapshot else { fail LedgerError.Wrong { what: "missing snapshot" } }
+        assert sn.rows == .Some(9)
+        assert sn.files == .Some(2)
+        assert sn.total_bytes == .Some(150)
+        assert sn.delete_files == .Some(1)
+        assert sn.position_deletes == .Some(1)
+        assert sn.equality_deletes == .Some(0)
+    }
+}
+
+test "PastState matches every need kind across updates" {
+    let p = PastState {}
+    assert !past_is_past(p, .Main { snapshot: .None })
+    assert !past_is_past(p, .At { ref: "dev", snapshot: .None })
+    assert !past_is_past(p, .Schema { id: 0 })
+    assert !past_is_past(p, .LastField { id: 1 })
+    assert !past_is_past(p, .Spec { id: 0 })
+    assert !past_is_past(p, .LastPart { id: 999 })
+    assert !past_is_past(p, .Order { id: 0 })
+
+    past_note_update(mut p, .SetMain { snapshot: 10 })
+    assert past_is_past(p, .Main { snapshot: .Some(10) })
+    assert !past_is_past(p, .At { ref: "dev", snapshot: .None })
+
+    past_note_update(mut p, .SetRef { ref: Ref { name: "dev", branch: true, snapshot: 10 } })
+    assert past_is_past(p, .At { ref: "dev", snapshot: .Some(10) })
+    assert !past_is_past(p, .At { ref: "stage", snapshot: .None })
+
+    past_note_update(mut p, .RemoveRef { name: "stage" })
+    assert past_is_past(p, .At { ref: "stage", snapshot: .None })
+
+    past_note_update(mut p, .AddSchema { schema: "{}", last_id: 2 })
+    assert past_is_past(p, .LastField { id: 2 })
+    assert !past_is_past(p, .Schema { id: 1 })
+
+    past_note_update(mut p, .SetSchema { id: 1 })
+    assert past_is_past(p, .Schema { id: 1 })
+
+    past_note_update(mut p, .AddSpec { spec: "{}" })
+    assert past_is_past(p, .LastPart { id: 1000 })
+    assert !past_is_past(p, .Spec { id: 1 })
+
+    past_note_update(mut p, .SetSpec { id: 1 })
+    assert past_is_past(p, .Spec { id: 1 })
+
+    past_note_update(mut p, .SetOrder { id: 1 })
+    assert past_is_past(p, .Order { id: 1 })
+
+    let created = PastState {}
+    past_note_need(mut created, .New)
+    assert past_is_past(created, .Main { snapshot: .None })
+    assert past_is_past(created, .At { ref: "any", snapshot: .None })
+    assert past_is_past(created, .Schema { id: 0 })
+}
+
+test "Doc append, metadata-log trim, and DocMark rollback stay exact" {
+    let base: str = "{\"last-updated-ms\":100,\"snapshots\":[],\"snapshot-log\":[],\"metadata-log\":[],\"refs\":{}}"
+    let d: Doc = Doc.parse(base)?
+    d.append("snapshots", "{\"snapshot-id\":1,\"timestamp-ms\":101}")
+    d.append("snapshots", "{\"snapshot-id\":2,\"timestamp-ms\":102}")
+    assert d.list("snapshots")?.len() == 2
+    assert doc_snapshot_json(d, 2).contains("\"snapshot-id\":2")
+    assert doc_snapshot_json(d, 1).contains("\"snapshot-id\":1")
+
+    for i in 1i64..7 {
+        doc_append_metadata_log(mut d, "{\"timestamp-ms\":${100 + i},\"metadata-file\":\"v$i.metadata.json\"}", 3)?
+    }
+    let logged: Vec<str> = d.list("metadata-log")?
+    assert logged.len() == 3
+    assert logged[0].contains("v4.metadata.json")
+    assert logged[2].contains("v6.metadata.json")
+
+    let before: str = d.encode()
+    let mark: DocMark = doc_save_mark(d)
+    d.set("last-updated-ms", "999")
+    d.set("current-snapshot-id", "3")
+    d.set("refs", "{\"main\":{\"snapshot-id\":3,\"type\":\"branch\"}}")
+    d.append("snapshots", "{\"snapshot-id\":3,\"timestamp-ms\":999}")
+    d.append("snapshot-log", "{\"timestamp-ms\":999,\"snapshot-id\":3}")
+    doc_append_metadata_log(mut d, "{\"timestamp-ms\":999,\"metadata-file\":\"v7.metadata.json\"}", 3)?
+    assert d.encode() != before
+
+    doc_restore_mark(mut d, move mark)
+    assert d.encode() == before
+    assert d.list("snapshots")?.len() == 2
+    assert d.list("metadata-log")?.len() == 3
+}
+
+test "local own-commit cache reuses written metadata and invalidates on external change" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-cache-${fresh_name()?}"
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let none: Vec<catalog.Catalog> = []
+        let cols: Vec<NewColumn> = [NewColumn { name: "a", typ: Shape.One { name: "long" } }]
+        let made: Open = new_folder(NewTable { name: ["t"], columns: cols, props: [("write.metadata.previous-versions-max", "3")] }, dir)?
+        create_empty(mut made, pool)?
+
+        for i in 1i64..6 {
+            let o: Open = open_folder(["t"], dir, pool)?
+            commit_work(mut o, Work { operation: "append", added: [iceberg.FileRecord { url: "$dir/data/$i.parquet", rows: i, size: i * 10 }] }, mut none, pool)?
+        }
+
+        // Cached open matches fresh open from disk.
+        let cached: Open = open_folder(["t"], dir, pool)?
+        let fresh_pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer fresh_pool.close()
+        let disk: Open = open_folder(["t"], dir, fresh_pool)?
+        assert cached.table.snapshot == disk.table.snapshot
+        assert cached.doc.list("snapshots")?.len() == 5
+        assert cached.doc.list("metadata-log")?.len() == 3
+
+        // External writer appends a new version via fresh_pool: original pool must see v7.
+        commit_work(mut disk, Work { operation: "append", added: [iceberg.FileRecord { url: "$dir/data/ext.parquet", rows: 100, size: 1000 }] }, mut none, fresh_pool)?
+        let after_ext: Open = open_folder(["t"], dir, pool)?
+        assert after_ext.table.snapshot is .Some(sn) && sn.rows == .Some(115) && sn.files == .Some(6)
+
+        // External in-place file replacement (new inode at same version) must invalidate KeptMeta.
+        let cur_url: str = after_ext.url.clone()
+        let modified: Doc = after_ext.doc.clone()
+        let props: Doc = modified.object("properties")?
+        props.set_text("external.marker", "changed")
+        modified.set("properties", props.encode())
+        let tmp: str = "$cur_url.tmp"
+        std.sys.Fs.write(tmp, modified.encode_bytes())?
+        std.sys.Fs.rename(tmp, cur_url)?
+        let reloaded: Open = open_folder(["t"], dir, pool)?
+        assert reloaded.prop("external.marker", "") == "changed"
+    }
+}

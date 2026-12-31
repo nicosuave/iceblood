@@ -17,6 +17,7 @@ priv enum Draft {
     One
     Table(u64)
     Scan(ScanDraft)
+    Remote(exec.RemoteSource)
     /// The rows of each of `parts`, all of which have the columns `ids`.
     Union { parts: Vec<Pipe>, ids: Vec<u64> }
     /// The rows of `table` that join `notes`, in another part of the same union, matches nothing to. `alone`
@@ -114,6 +115,10 @@ pub struct Runner {
     priv notes: Vec<str> = [],
     /// Cross-query hash join build cache state, boxed to keep Runner stack frames small.
     priv join_state: Option<Box<JoinRunState>> = .None,
+    /// Live endpoints for attached iceblood servers referenced by `Plan.Remote` fragments.
+    priv remotes: Vec<RemoteEndpoint> = [],
+    /// Execution metrics recorded for remote fragments (surfaced in `EXPLAIN ANALYZE` and trace).
+    priv remote_stats: Vec<exec.RemoteStats> = [],
 }
 
 /// Table `made` has the columns `ids` of a scan, after filters.
@@ -172,6 +177,8 @@ priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.
                 }
                 noted(mut r, "union of ${whole.len()}", from, r.ctx.rows(t), move recorded, pool)
                 for i in mine { if whole[i].source is .Scan(d) { expect_scan(mut r, i, r.table_name(d), scan_guess(mut r, d)) } }
+            } else {
+                let _ = drain_remote_stats(mut r)
             }
             for x in whole {
                 if x.source is .Scan(d) {
@@ -374,10 +381,14 @@ priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: ob
         if p.source is .Scan(d) {
             noted(mut r, "scan ${r.table_name(d)}", from, rows, [(0, with_pre_pruned(r, d, ran.stats))], pool)
             expect_scan(mut r, 0, r.table_name(d), guess)
+        } else if p.source is .Remote(rem) {
+            noted(mut r, "remote ${rem.server}", from, rows, [], pool)
         } else { noted(mut r, "read a table", from, rows, [], pool) }
+    } else {
+        let _ = drain_remote_stats(mut r)
     }
     if p.source is .Scan(d) { r.fetched([d.table]) }
-    if p.source is .Scan(d) { told(mut r, d, ran.stats, p.steps.len(), ", $rows out", pool) } else { r.trace.push("table: ${p.steps.len()} steps, $rows out") }
+    if p.source is .Scan(d) { told(mut r, d, ran.stats, p.steps.len(), ", $rows out", pool) } else if !(p.source is .Remote(_)) { r.trace.push("table: ${p.steps.len()} steps, $rows out") }
     ran.table
 }
 
@@ -510,6 +521,7 @@ priv fn source_of(r: Runner, p: Pipe, out: f64 = 0.0, move rel: Option<scan.Rela
         .One | .Union { .. } => .One,
         .Table(t) => .Table { table: t },
         .Missed { table, notes, .. } => .Missed { table: table, notes: notes },
+        .Remote(rem) => .Remote(rem.clone()),
         .Scan(d) => {
             let ids: Vec<Option<u64>> = []
             for i in 0..d.ids.len() { ids.push(if d.spec.columns[i].output { .Some(d.ids[i]) } else { .None }) }
@@ -988,6 +1000,7 @@ priv fn lower_rarer(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
         }
         .Set { .. } => lower_set(mut r, p, ks, pool)?,
         .Secure { .. } => lower_secure(mut r, p, pool)?,
+        .Remote { .. } => lower_remote(mut r, p, ks, pool)?,
         // Those of the caller aren't given to this one.
         .One | .Project { .. } | .Region { .. } | .Shared { .. } => Pipe { source: .One, steps: [] },
     }
@@ -1093,6 +1106,7 @@ priv fn lower_scan(r: Runner, p: Plan, ks: Vec<Keys>) -> Pipe needs { std.tasks.
     } }
     // Metadata knows nothing of what the scan doesn't apply.
     d.spec.whole = r.tables[table].whole && rest.len() == 0
+    if r.tables[table].only_groups is .Some(og) { d.spec.only_groups = .Some(og) }
     let out = Pipe { source: .Scan(move d), steps: [] }
     with_filter(mut out, rest)
     out
@@ -1179,7 +1193,7 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     if limit is .Some(n) && (keys.len() == 0 || line is .Some(_)) && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, keys, n, offset, pool)?) }
     // Any rows of a scan do for a plain limit. Those of a table may be in an order worth keeping.
     let many: bool = limit is .Some(n) && keys.len() > 0 && line is .None && too_many_first(r, input, keys[0].id, std.u64.saturating_add(n, offset))
-    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
+    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_) | .Remote(_)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
     let first: Option<exec.SortKey> = if keys.len() > 0 { .Some(keys[0].clone()) } else { .None }
     // The table lacks rows that others may want, so it isn't kept for them.
     let t: u64 = if many && at_hand(mut r, from, ids) is .None {
@@ -1298,8 +1312,8 @@ priv fn lower_shared(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool)
 priv fn private_copy(mut r: Runner, query: u64, ks: Vec<Keys>) -> bool {
     if ks.len() == 0 || r.made[query] is .Some(_) { return false }
     let q: Plan = r.shared[query].clone()
-    // Each copy would draw numbers of its own.
-    if blocks(r, q) || draws_in(q) { return false }
+    // Each copy would draw numbers of its own, or re-execute a remote fragment.
+    if blocks(r, q) || draws_in(q) || has_remote(q) { return false }
     let _ = estimate(mut r, q)
     // Each copy reads some of the tables again, so together they should come to half of it at most.
     let share: f64 = std.f64.max(10.0, 2.0 * r.uses[query].to_f64())
@@ -1459,7 +1473,10 @@ priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
     if r.opt.takes(.TextIndex) { if known_totals(mut r, input, agg, pool)? is .Some(t) { return .Done(t) } }
     if r.opt.takes(.Bar) { if extremes(mut r, input, agg, pool)? is .Some(t) { return .Done(t) } }
     if r.opt.takes(.Pivot) { if pivoted(mut r, input, agg) is .Some((below, rest, sums)) { return .Go { input: move below, agg: move rest, changed: true, sums: move sums } } }
-    if r.opt.takes(.EarlyGroups) { if grouped_early(mut r, input, agg, pool) is .Some((below, rest)) { return plan_groups(mut r, below, rest, ks, false, pool, true)? } }
+    if r.opt.takes(.EarlyGroups) { if grouped_early(mut r, input, agg, pool) is .Some((below, rest)) {
+        let pushed: Plan = if r.remotes.len() > 0 { try_push_agg_into_remote(r, below) } else { move below }
+        return plan_groups(mut r, pushed, rest, ks, false, pool, true)?
+    } }
     if r.opt.takes(.EarlyGroups) { if repeats_dropped(mut r, input, agg, pool)? is .Some((below, rest)) { return plan_groups(mut r, below, rest, ks, false, pool, true)? } }
     if r.opt.takes(.EarlyGroups) { if means_early(mut r, input, agg, pool) is .Some((below, rest, sums)) {
         return with_sums(mut r, plan_groups(mut r, below, rest, ks, false, pool, true)?, sums, pool)?
@@ -1754,7 +1771,7 @@ priv fn looks_back(c: exec.WindowCall) -> bool {
 /// Whether `p` (lowered from `plan`) can safely stream as the probe side of a `with_missed` join without materializing it.
 priv fn can_stream_full(p: Pipe, plan: Plan) -> bool {
     match p.source {
-        .Scan(_) | .Table(_) | .One => {}
+        .Scan(_) | .Table(_) | .One | .Remote(_) => {}
         .Union { .. } | .Missed { .. } => return false,
     }
     if draws_in(plan) { return false }

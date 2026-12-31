@@ -70,6 +70,7 @@ priv fn located(text: str, e: exec.Error) -> Error {
         .Overflow { what } => .Overflow { what: what.clone() },
         .Value { what } => .Value { what: what.clone() },
         .Disk { what } => .Disk { what: what.clone() },
+        .Remote { server, error } => client_error(error, server, text),
     }
 }
 
@@ -113,6 +114,10 @@ pub struct Lake {
     priv follows: bool = true,
     /// The transaction that is open.
     priv turn: Option<Turn> = .None,
+    /// The tables the open transaction changed, each as it has them now, under [[Lake.key]].
+    priv turn_changed: Vec<HeldTable> = [],
+    /// The table that `COMMIT` drops, if any.
+    priv turn_dropped: Vec<Dropped> = [],
     /// The catalogs attached READ_ONLY and the locations of the tables that were read from them: see [[Lake.check_frozen]].
     priv frozen: Vec<(str, str)> = [],
     /// Those of which all tables are in `frozen`, and since when.
@@ -476,8 +481,8 @@ priv fn open_storage_only(storage: Vec<(Vec<str>, Vec<str>)>, mut lake: Lake, po
         let sp: Vec<str> = storage[i].1.clone()
         let key: str = lake.key(sp)
         if lake.is_dropped(key) { continue }
-        if lake.changed_one(key) is .Some(o) {
-            out[i] = .Some(o.table.clone())
+        if lake.changed_at(key) is .Some(c) {
+            out[i] = .Some(lake.turn_changed[c].open.table.clone())
             continue
         }
         to_load.push(i)
@@ -666,6 +671,8 @@ pub struct Prepared {
     priv join_meta: Option<Box<JoinMeta>> = .None,
     /// Whether `heavy-keys` is enabled for this prepared query (shown in `EXPLAIN`).
     priv heavy_keys_on: bool = true,
+    /// Live endpoints for attached iceblood servers referenced by `Plan.Remote` fragments.
+    priv remotes: Vec<RemoteEndpoint> = [],
     /// Materialized views resolved while preparing this query (shown in `EXPLAIN`).
     priv matviews: Vec<MatViewChoice> = [],
 }
@@ -742,7 +749,9 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     check_stopped(pool)?
     let better: u64 = pool.trace.begin("optimize")
     defer pool.trace.end(better)
-    let p = Prepared { statement: optimize(s, opt), tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys), matviews: move matviews }
+    let opt_stmt: Statement = optimize(s, opt)
+    let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut opt_stmt, tables, mut lake, pool, opt.workers)?
+    let p = Prepared { statement: move opt_stmt, tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys), remotes: move remotes, matviews: move matviews }
     pool.trace.end(better)
     check_stopped(pool)?
     if resolve { lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(text, e) } }
@@ -1005,8 +1014,8 @@ priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, poo
     else if with_small_order(settled ?? p.statement, stats) is .Some(x) { settled = .Some(move x) }
     pool.trace.end(applying)
     match settled {
-        .Some(s) => run_bound(s, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?,
-        .None => run_bound(p.statement, p.tables, p.join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?,
+        .Some(s) => run_bound(s, p.tables, p.join_meta, p.remotes, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?,
+        .None => run_bound(p.statement, p.tables, p.join_meta, p.remotes, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?,
     }
 }
 
@@ -1016,13 +1025,13 @@ priv const LEAST_FETCHED: u64 = 67_108_864
 /// About what two encoded row groups take, which is how many may wait for each worker.
 priv const ENCODED_BYTES: u64 = 16_777_216
 
-priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<JoinMeta>>, mut cache: Option<Box<JoinCache>>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None, bucket_rows: f64 = 0.0, max_result: u64 = 0) -> Answer
+priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<JoinMeta>>, remotes: Vec<RemoteEndpoint>, mut cache: Option<Box<JoinCache>>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None, flow: Option<view std.sync.Shared<exec.Flow>> = .None, bucket_rows: f64 = 0.0, max_result: u64 = 0) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     if has_pending_sheets(tables) {
         let ts: Vec<TableInfo> = tables.clone()
         materialize_sheets(s, mut ts, memory, pool)?
-        return run_bound(s, ts, join_meta, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?
+        return run_bound(s, ts, join_meta, remotes, mut cache, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?
     }
     let setting: u64 = pool.trace.begin("set up")
     let ctx: exec.Context = exec.Context.new(opt.workers)
@@ -1040,7 +1049,7 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<Jo
         ctx.limit_files(opt.spilled)
         pool.spills_to(ctx.temporary())
     }
-    let r: Runner = new_runner(s, tables, move stats, move ctx, within)
+    let r: Runner = new_runner(s, tables, move stats, move ctx, within, remotes)
     if bucket_rows > 0.0 { r.min_bucket_rows = bucket_rows }
     init_join_run(mut r, join_meta, mut cache, opt)
     if watched {
@@ -1093,14 +1102,14 @@ priv fn run_flowing(s: Statement, mut r: Runner, pool: objstore.Pool, whole: boo
 }
 
 /// What runs `s` in `ctx`.
-priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableStats>, move ctx: exec.Context, opt: scan.ScanOptions) -> Runner {
+priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableStats>, move ctx: exec.Context, opt: scan.ScanOptions, remotes: Vec<RemoteEndpoint> = []) -> Runner {
     let uses: Vec<u64> = uses_of(s)
     let once: Vec<bool> = read_once(s.plan, uses)
     Runner {
         ctx: move ctx, opt: opt, tables: tables.clone(), scans: [], trace: [], stats: move stats,
         columns: s.columns.clone(), shared: s.shared.clone(), made: [.None for _ in s.shared], uses: move uses, scanned: tables_scanned(s, tables.len()), once: move once, params: s.params.clone(),
         values: [], known: Map.new(), wholes: Map.new(), kept: [], ahead: [], sure: [], begun: false, twins: [], profile: [],
-        unseen: if opt.table_order { lone_places(s) } else { [] },
+        unseen: if opt.table_order { lone_places(s) } else { [] }, remotes: remotes.clone(),
     }
 }
 
@@ -1126,12 +1135,24 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
         }
         let query: Plan = r.params[k].plan.with_params(r.values)?
         fill_shared(mut r.shared, r.made, every, r.values, changed)?
+        if r.remotes.len() > 0 && r.values.len() > 0 {
+            for si in 0..r.shared.len() {
+                if r.made[si] is .None { r.shared[si] = reextract_after_params(r.shared[si], r.columns, r.tables, r.shared) }
+            }
+            query = reextract_after_params(query, r.columns, r.tables, r.shared)
+        }
         let v: exec.Ex = if vis_params[k] { param_value(mut r, k, query, pool)? } else { param_value_hidden(mut r, k, query, pool)? }
         r.values.push(move v)
         changed = .Some(k)
     }
     fill_shared(mut r.shared, r.made, every, r.values, changed)?
     let plan: Plan = substitute(move main, r.values)?
+    if r.remotes.len() > 0 && r.values.len() > 0 {
+        for si in 0..r.shared.len() {
+            if r.made[si] is .None { r.shared[si] = reextract_after_params(r.shared[si], r.columns, r.tables, r.shared) }
+        }
+        plan = reextract_after_params(plan, r.columns, r.tables, r.shared)
+    }
     if r.opt.takes(.Fuse) { plan = groups_fused(mut r, plan) }
     if r.opt.takes(.Split) { plan = readers_first(mut r, plan, pool)? }
     if r.opt.takes(.Share) { plan = built_once(mut r, plan) }
