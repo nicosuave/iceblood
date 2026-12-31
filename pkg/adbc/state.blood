@@ -29,9 +29,12 @@ pub struct Database {
 
 pub struct Connection {
     settings: Settings,
-    /// Database handle for a local connection, or 0 for a remote one.
+    /// Its database's handle, or 0 before it is opened.
     database: u64 = 0,
+    /// Whether the engine is a process that the database started.
     local: bool = false,
+    /// Whether it talks to the server of `uri`.
+    there: bool = false,
     /// Clients with nothing to do. A query has one to itself while it runs. Empty before
     /// the connection is opened.
     pool: Vec<client.Client>,
@@ -40,10 +43,14 @@ pub struct Connection {
     running: Vec<Running>,
     /// If off, statements run in `transaction`, begun by the first one.
     autocommit: bool = true,
+    /// Once there is a session, transactions are its own.
     transaction: client.Transaction = client.Transaction {},
+    /// Whether that has a statement which may have changed something.
+    wrote: bool = false,
     /// Set while a thread begins or ends the transaction.
     transitioning: bool = false,
-    /// Whether the engine runs in this process. Then `session` has one while nothing uses it, and `reins` stops what does.
+    /// Whether it has a session of the engine in this process, which with `uri` comes with the first statement that needs one. Then `session`
+    /// has it while nothing uses it, and `reins` stops what does.
     inside: bool = false,
     session: Vec<Session>,
     reins: Vec<std.sync.Shared<Reins>>,
@@ -407,13 +414,12 @@ priv fn open_connection(h: u64, db_h: u64) needs { client.Host, std.sys.Fs, std.
     std.hot.box_restore(move lease, move d)
     let (s, connect_url, connect_token, is_local) = info_res?
     if is_local { check_local_alive(db_h)? }
-    let pem: str = if is_local || s.ca_file.len() == 0 { "" } else {
-        std.sys.Fs.read_text(s.ca_file) catch { _ => fail wrong("the CA file ${s.ca_file} can't be read") }
-    }
-    if !is_local && s.ca_file.len() > 0 && !client.has_certificate(pem) { fail wrong("the CA file ${s.ca_file} has no certificate in PEM form") }
+    let pem: str = if is_local { "" } else { certificates(s)? }
     let (k, info): (client.Client, client.ServerInfo) = client.Client.connect(client.Config { url: connect_url, token: connect_token, ca_pem: pem }) catch { e =>
         fail if is_local { translate_local_io(db_h, e) } else { e }
     }
+    // The session refuses changes, and so there are no transactions.
+    if !is_local && (s.local.read_only ?? false) { info.transactions = false }
     let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
     match move held {
         .Err(e) => {
@@ -428,17 +434,20 @@ priv fn open_connection(h: u64, db_h: u64) needs { client.Host, std.sys.Fs, std.
                 fail no_transactions()
             }
             c.settings = inherited(s, c.settings)
-            c.database = if is_local { db_h } else { 0 }
+            c.database = db_h
             c.local = is_local
+            c.there = !is_local
             c.server = .Some(info)
             c.pool.push(move k)
             std.hot.box_restore(move lease, move c)
         }
     }
+    // What is wrong in init.sql comes up here and not with a later statement.
+    if !is_local && s.local.wants_session() { start_session(h)? }
 }
 
 priv fn close_connection(h: u64) needs { client.Host, std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
-    // Explicit rollback, instead of waiting for the server's idle timeout. A session rolls back when it ends.
+    // Explicit rollback, instead of waiting for the server's idle timeout. A session rolls back when it ends, on the server too.
     if !is_inside(h)? { let _ = try end_transaction(h, false) }
     let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
     std.hot.box_retire(move lease)
@@ -450,6 +459,79 @@ priv fn close_connection(h: u64) needs { client.Host, std.sys.Process, Carrier, 
         r.with(|x: Reins| { x.pull() })
         drop_reins(move r)
     } }
+}
+
+/// What the engine in this process shares among the connections of database `db`, which has it from the first one on that needs a session.
+priv fn shared_meter(db: u64, o: LocalOptions) -> std.sync.Shared<Meter> needs { std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, objstore.Host } fails { client.Error } {
+    let mine: Vec<std.sync.Shared<Meter>> = Vec.new_linear<std.sync.Shared<Meter>>()
+    let look: Result<(), client.Error> = try with_database<()>(db, |mut d: Database| { if d.inside.len() > 0 { mine.push_linear(d.inside[0].share()) } })
+    let failure: Option<client.Error> = look.err()
+    if failure is .None && mine.len() == 0 {
+        match move (try prepare_inside(o)) {
+            .Err(e) => { failure = .Some(e) }
+            .Ok(m) => {
+                let fresh: Vec<std.sync.Shared<Meter>> = Vec.new_linear<std.sync.Shared<Meter>>()
+                fresh.push_linear(move m)
+                // Another connection may have been faster.
+                let put: Result<(), client.Error> = try with_database<()>(db, |mut d: Database| {
+                    if d.inside.len() == 0 { if fresh.try_pop() is .Some(x) { d.inside.push_linear(move x) } }
+                    mine.push_linear(d.inside[0].share())
+                })
+                failure = put.err()
+                Vec.drain_with<std.sync.Shared<Meter>>(move fresh) { move x => drop_meter(move x) }
+            }
+        }
+    }
+    let got: Option<std.sync.Shared<Meter>> = mine.try_pop()
+    Vec.drain_with<std.sync.Shared<Meter>>(move mine) { move x => drop_meter(move x) }
+    match move got {
+        .None => fail failure ?? lost()
+        .Some(m) => {
+            if m.with(|x: Meter| -> bool { x.owner != std.sys.Process.pid() }) {
+                drop_meter(move m)
+                fail forked()
+            }
+            move m
+        }
+    }
+}
+
+/// Gives connection `h` to a server a session of the engine in this process, with the server attached as the current catalog. A transaction
+/// that is open becomes the session's.
+priv fn start_session(h: u64) needs { client.Host, std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
+    let (t, starts) = begin_transition(h, |c: Connection| -> bool { c.there && !c.inside })?
+    if !starts { return }
+    let made: Vec<Session> = Vec.new_linear<Session>()
+    let got: Result<(), client.Error> = try {
+        let (s, db, wrote): (Settings, u64, bool) = with_connection<(Settings, u64, bool)>(h, |mut c: Connection| -> (Settings, u64, bool) { (c.settings.clone(), c.database, c.wrote) })?
+        let o: LocalOptions = s.local.clone()
+        // The user's own init.sql is for programs that have no server.
+        if o.init.len() == 0 { o.init = "none" }
+        let config = client.Config { url: s.url.clone(), token: s.token.clone(), ca_pem: certificates(s)? }
+        let given: Option<Taken> = if t.id.len() > 0 { .Some(Taken { transaction: t.clone(), wrote: wrote }) } else { .None }
+        made.push_linear(open_inside(shared_meter(db, o)?, .Some(config), given)?)
+    }
+    let put: Result<(), client.Error> = try with_connection<()>(h, |mut c: Connection| {
+        c.transitioning = false
+        if made.try_pop() is .Some(x) {
+            c.reins.push_linear(x.reins.share())
+            c.session.push_linear(move x)
+            c.inside = true
+            c.owner = std.sys.Process.pid()
+            c.transaction = client.Transaction {}
+        }
+    })
+    Vec.drain_with<Session>(move made) { move x => close_inside(move x) }
+    got?
+    put?
+}
+
+/// The certificates of `adbc.iceblood.ca_file`, or empty.
+priv fn certificates(s: Settings) -> str needs { std.sys.Fs } fails { client.Error } {
+    if s.ca_file.len() == 0 { return "" }
+    let pem: str = std.sys.Fs.read_text(s.ca_file) catch { _ => fail wrong("the CA file ${s.ca_file} can't be read") }
+    if !client.has_certificate(pem) { fail wrong("the CA file ${s.ca_file} has no certificate in PEM form") }
+    pem
 }
 
 /// A statement's connection, and what it asks of the server.

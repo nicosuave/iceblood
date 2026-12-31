@@ -1,0 +1,222 @@
+/// Unit tests for [[reuse_chunk]]: offset rebasing (dictionary page, page indexes, Bloom filters,
+/// multiple row groups), option enforcement, and damaged-input rejection.
+namespace pqwrite
+
+priv fn make_test_source(file_bytes: [u8], meta: parquet.FileMetaData, g: u64, k: u64) -> SourceChunk {
+    let rg: view parquet.RowGroup = meta.row_groups[g]
+    let cc: view parquet.ColumnChunk = rg.columns[k]
+    let .Some(cm) = cc.meta_data else { assert false; return SourceChunk { bytes: [], codec: .Uncompressed, rows: 0, num_values: 0, chunk_start: 0, data_page_offset: 0 } }
+    let (start, clen) = parquet.chunk_span(meta, g, k, file_bytes.len()) catch { _ => { assert false; (0u64, 0u64) } }
+    let oi: Vec<u8> = if cc.offset_index_length > 0 && cc.offset_index_offset > 0 {
+        let o: u64 = cc.offset_index_offset.to_u64()
+        file_bytes[o..o + cc.offset_index_length.to_u64()].to_vec()
+    } else { [] }
+    let ci: Vec<u8> = if cc.column_index_length > 0 && cc.column_index_offset > 0 {
+        let o: u64 = cc.column_index_offset.to_u64()
+        file_bytes[o..o + cc.column_index_length.to_u64()].to_vec()
+    } else { [] }
+    let bloom: Vec<u8> = if parquet.bloom_place(meta, g, k) is .Some(bp) {
+        file_bytes[bp.offset..bp.offset + bp.header + bp.blocks * parquet.BLOOM_BLOCK].to_vec()
+    } else { [] }
+    let (nulls, nans, lo, hi, lo_ex, hi_ex): (u64, u64, Option<Vec<u8>>, Option<Vec<u8>>, bool, bool) = match cm.statistics {
+        .Some(st) => (
+            (st.null_count ?? 0).to_u64(),
+            (st.nan_count ?? 0).to_u64(),
+            if st.has_min_value { .Some(st.min_value.clone()) } else { .None },
+            if st.has_max_value { .Some(st.max_value.clone()) } else { .None },
+            st.is_min_value_exact ?? true,
+            st.is_max_value_exact ?? true,
+        ),
+        .None => (0, 0, .None, .None, true, true),
+    }
+    SourceChunk {
+        bytes: file_bytes[start..start + clen].to_vec(),
+        codec: cm.codec,
+        rows: rg.num_rows.to_u64(),
+        num_values: cm.num_values.to_u64(),
+        chunk_start: start,
+        data_page_offset: cm.data_page_offset.to_u64(),
+        dict_page_offset: if cm.dictionary_page_offset is .Some(d) && d > 0 { .Some(d.to_u64()) } else { .None },
+        total_uncompressed_size: cm.total_uncompressed_size.to_u64(),
+        nulls: nulls,
+        nans: nans,
+        lo: move lo,
+        hi: move hi,
+        lo_exact: lo_ex,
+        hi_exact: hi_ex,
+        offset_index: move oi,
+        column_index: move ci,
+        bloom: move bloom,
+        file_len: file_bytes.len(),
+    }
+}
+
+test "reused chunks rebase dictionary offsets, page indexes, and Bloom filters across multiple row groups" {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null, label: "long" },
+        tabular.Field { id: 2, name: "tag", typ: .Text, required: false, initial: .Null, label: "string" },
+        tabular.Field { id: 3, name: "v", typ: .Long, required: false, initial: .Null, label: "long" },
+    ]
+    let src_schema: Schema = Schema.new(fields)?
+    src_schema.want_blooms([("tag", Bloom {})])
+    let opt = Options { codec: .Zstd, page_rows: 16, group_rows: 64 }
+    let sc: Scratch = Scratch.new()
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let tags: Vec<i64> = [words.intern(std.bytes.of_str(s)).to_i64() for s in ["alpha_dictionary_tag", "beta_dictionary_tag", "gamma_dictionary_tag", "delta_dictionary_tag"]]
+    let src_f: File = File.new(src_schema)
+    for g in 0..3 {
+        let ks: Vec<i64> = [(g * 100 + i).to_i64() for i in 0..40]
+        let defs: Vec<u32> = [if i % 5 == 0 { 0u32 } else { 1u32 } for i in 0..40]
+        let tv: Vec<i64> = [tags[(i + g) % 4] for i in 0..40 if i % 5 != 0]
+        let vs: Vec<i64> = [(g * 1000 + i * 3).to_i64() for i in 0..40]
+        let c0: Chunk = encode_chunk(src_schema.leaves[0], Entries { rows: 40, vals: move ks }, words, opt, mut sc)?
+        let c1: Chunk = encode_chunk(src_schema.leaves[1], Entries { rows: 40, defs: move defs, vals: move tv }, words, opt, mut sc)?
+        let c2: Chunk = encode_chunk(src_schema.leaves[2], Entries { rows: 40, vals: move vs }, words, opt, mut sc)?
+        src_f.append_group(src_schema, 40, [move c0, move c1, move c2])
+    }
+    src_f.finish(src_schema, opt)
+    let src_bytes: Vec<u8> = src_f.take()
+    let src_meta: parquet.FileMetaData = parquet.read_metadata_slice(src_bytes)?
+    assert src_meta.row_groups.len() == 3
+    // Verify column 1 ("tag") uses a dictionary page and has page indexes and Bloom filter.
+    let .Some(cm1) = src_meta.row_groups[0].columns[1].meta_data else { assert false; return }
+    assert cm1.dictionary_page_offset is .Some(d) && d > 0
+    assert src_meta.row_groups[0].columns[1].offset_index_length > 0
+    assert src_meta.row_groups[0].columns[1].column_index_length > 0
+    assert parquet.bloom_place(src_meta, 0, 1) is .Some(_)
+
+    // Build a new file where column 0 is freshly encoded with much larger values (shifting all
+    // subsequent offsets!), column 1 is renamed and reused with its dictionary + page index + Bloom,
+    // and column 2 is reused with its delta pages + page index.
+    let dst_fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null, label: "long" },
+        tabular.Field { id: 2, name: "tag_renamed", typ: .Text, required: false, initial: .Null, label: "string" },
+        tabular.Field { id: 3, name: "v", typ: .Long, required: false, initial: .Null, label: "long" },
+    ]
+    let dst_schema: Schema = Schema.new(dst_fields)?
+    dst_schema.want_blooms([("tag_renamed", Bloom {})])
+    let dst_f: File = File.new(dst_schema)
+    for g in 0..3 {
+        let new_ks: Vec<i64> = [(900000 + g * 10000 + i * 7919).to_i64() for i in 0..40]
+        let c0: Chunk = encode_chunk(dst_schema.leaves[0], Entries { rows: 40, vals: move new_ks }, words, opt, mut sc)?
+        let .Some(c1) = reuse_chunk(dst_schema.leaves[1], make_test_source(src_bytes, src_meta, g, 1), opt)? else { assert false; return }
+        let .Some(c2) = reuse_chunk(dst_schema.leaves[2], make_test_source(src_bytes, src_meta, g, 2), opt)? else { assert false; return }
+        dst_f.append_group(dst_schema, 40, [move c0, move c1, move c2])
+    }
+    dst_f.finish(dst_schema, opt)
+    let dst_bytes: Vec<u8> = dst_f.take()
+    let dst_meta: parquet.FileMetaData = parquet.read_metadata_slice(dst_bytes)?
+    assert dst_meta.num_rows == 120 && dst_meta.row_groups.len() == 3
+    assert dst_meta.leaves[1].name == "tag_renamed"
+    for g in 0..3 {
+        let cc1: view parquet.ColumnChunk = dst_meta.row_groups[g].columns[1]
+        let .Some(m1) = cc1.meta_data else { assert false; return }
+        let (st1, ln1) = parquet.chunk_span(dst_meta, g, 1, dst_bytes.len())?
+        assert m1.dictionary_page_offset == .Some(st1.to_i64())
+        assert m1.data_page_offset > st1.to_i64() && m1.data_page_offset < (st1 + ln1).to_i64()
+        // OffsetIndex offsets must all be rebased inside [st1, st1 + ln1).
+        assert cc1.offset_index_length > 0 && cc1.column_index_length > 0
+        let oi_off: u64 = cc1.offset_index_offset.to_u64()
+        let locs: Vec<parquet.PageLocation> = parquet.parse_offset_index(dst_bytes[oi_off..oi_off + cc1.offset_index_length.to_u64()], 40, dst_bytes.len())?
+        assert locs.len() == 3 && locs[0].offset == m1.data_page_offset.to_u64()
+        for loc in locs { assert loc.offset >= m1.data_page_offset.to_u64() && loc.offset + loc.len <= st1 + ln1 }
+        let ci_off: u64 = cc1.column_index_offset.to_u64()
+        let ci: parquet.ColumnIndex = parquet.parse_column_index(dst_bytes[ci_off..ci_off + cc1.column_index_length.to_u64()], locs.len())?
+        assert ci.null_pages.len() == 3
+        // Bloom filter offset must be valid and header must match.
+        let .Some(bp) = parquet.bloom_place(dst_meta, g, 1) else { assert false; return }
+        assert bp.header_fits(dst_bytes[bp.offset..bp.offset + bp.header])
+    }
+    // Decode every value in column 2 via parquet reader and verify exact sum.
+    let s2: parquet.SumResult = parquet.sum_column_slice(dst_bytes, dst_meta, 2)?
+    let want_sum: i64 = 0
+    for g in 0..3 { for i in 0..40 { want_sum += (g * 1000 + i * 3).to_i64() } }
+    let want_i128: parquet.I128 = parquet.I128.zero()
+    want_i128.add_i64(want_sum)
+    assert s2.count == 120 && s2.nulls == 0 && s2.sum == want_i128
+}
+
+test "reuse_chunk enforces codec, delta, dictionary, and Bloom options and rejects damaged input" {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "a", typ: .Long, required: false, initial: .Null, label: "long" },
+        tabular.Field { id: 2, name: "b", typ: .Text, required: false, initial: .Null, label: "string" },
+    ]
+    let schema: Schema = Schema.new(fields)?
+    let sc: Scratch = Scratch.new()
+    let words: parquet.StrTable = parquet.StrTable.new()
+    // Use longer repeated strings so the writer chooses dictionary encoding for column 1.
+    let strs: Vec<i64> = [words.intern(std.bytes.of_str("dictionary_payload_string_value_$i")).to_i64() for i in 0..8]
+    let opt = Options { codec: .Zstd, deltas: true }
+    let c0: Chunk = encode_chunk(schema.leaves[0], Entries { rows: 100, vals: [i.to_i64() for i in 0..100] }, words, opt, mut sc)?
+    let c1: Chunk = encode_chunk(schema.leaves[1], Entries { rows: 100, vals: [strs[i % 8] for i in 0..100] }, words, opt, mut sc)?
+    let f: File = File.new(schema)
+    f.append_group(schema, 100, [move c0, move c1])
+    f.finish(schema, opt)
+    let raw: Vec<u8> = f.take()
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(raw)?
+
+    // Codec mismatch returns None (safe fallback).
+    assert (reuse_chunk(schema.leaves[0], make_test_source(raw, meta, 0, 0), Options { codec: .Snappy })?) is .None
+    // Delta encoding disallowed when opt.deltas = false.
+    assert (reuse_chunk(schema.leaves[0], make_test_source(raw, meta, 0, 0), Options { codec: .Zstd, deltas: false })?) is .None
+    // Dictionary disallowed when opt.dict_values = 0 or dict_bytes too small.
+    assert (reuse_chunk(schema.leaves[1], make_test_source(raw, meta, 0, 1), Options { codec: .Zstd, dict_values: 0 })?) is .None
+    assert (reuse_chunk(schema.leaves[1], make_test_source(raw, meta, 0, 1), Options { codec: .Zstd, dict_values: 5 })?) is .None
+    assert (reuse_chunk(schema.leaves[1], make_test_source(raw, meta, 0, 1), Options { codec: .Zstd, dict_bytes: 10 })?) is .None
+    // Missing Bloom filter when target asks for one returns None.
+    let bloomed: Schema = Schema.new(fields)?
+    bloomed.want_blooms([("b", Bloom {})])
+    assert (reuse_chunk(bloomed.leaves[1], make_test_source(raw, meta, 0, 1), opt)?) is .None
+
+    // Truncated chunk bytes MUST fail with parquet.Error, never return None or copy silently.
+    let cut: SourceChunk = make_test_source(raw, meta, 0, 0)
+    cut.bytes.truncate(cut.bytes.len() - 3)
+    assert (try reuse_chunk(schema.leaves[0], move cut, opt)) is .Err(_)
+
+    // Trailing garbage bytes MUST fail with parquet.Error.
+    let extra: SourceChunk = make_test_source(raw, meta, 0, 0)
+    extra.bytes.push(0)
+    assert (try reuse_chunk(schema.leaves[0], move extra, opt)) is .Err(_)
+
+    // Corrupt OffsetIndex MUST fail with parquet.Error.
+    let bad_oi: SourceChunk = make_test_source(raw, meta, 0, 0)
+    bad_oi.offset_index = [0xff, 0xff, 0xff]
+    assert (try reuse_chunk(schema.leaves[0], move bad_oi, opt)) is .Err(_)
+}
+
+test "reuse_chunk preserves non-exact truncated bounds and float zero normalization" {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "s", typ: .Text, required: false, initial: .Null, label: "string" },
+        tabular.Field { id: 2, name: "x", typ: .Double, required: false, initial: .Null, label: "double" },
+    ]
+    let schema: Schema = Schema.new(fields)?
+    let sc: Scratch = Scratch.new()
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let long_a: i64 = words.intern(std.bytes.of_str(std.text.repeat("a", 80))).to_i64()
+    let long_z: i64 = words.intern(std.bytes.of_str(std.text.repeat("z", 80))).to_i64()
+    let opt = Options { codec: .Zstd }
+    let c0: Chunk = encode_chunk(schema.leaves[0], Entries { rows: 2, vals: [long_a, long_z] }, words, opt, mut sc)?
+    let c1: Chunk = encode_chunk(schema.leaves[1], Entries { rows: 2, vals: [0, std.f64.to_bits(0.0).to_i64()] }, words, opt, mut sc)?
+    let f: File = File.new(schema)
+    f.append_group(schema, 2, [move c0, move c1])
+    f.finish(schema, opt)
+    let raw: Vec<u8> = f.take()
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(raw)?
+    let .Some(s0) = meta.row_groups[0].columns[0].meta_data else { assert false; return }
+    assert s0.statistics is .Some(st0) && st0.is_min_value_exact == .Some(false) && st0.is_max_value_exact == .Some(false)
+
+    let .Some(r0) = reuse_chunk(schema.leaves[0], make_test_source(raw, meta, 0, 0), opt)? else { assert false; return }
+    let .Some(r1) = reuse_chunk(schema.leaves[1], make_test_source(raw, meta, 0, 1), opt)? else { assert false; return }
+    let f2: File = File.new(schema)
+    f2.append_group(schema, 2, [move r0, move r1])
+    f2.finish(schema, opt)
+    let raw2: Vec<u8> = f2.take()
+    let meta2: parquet.FileMetaData = parquet.read_metadata_slice(raw2)?
+    let .Some(m0) = meta2.row_groups[0].columns[0].meta_data else { assert false; return }
+    let .Some(st_out) = m0.statistics else { assert false; return }
+    assert st_out.is_min_value_exact == .Some(false) && st_out.is_max_value_exact == .Some(false)
+    let .Some(m1) = meta2.row_groups[0].columns[1].meta_data else { assert false; return }
+    let .Some(st1) = m1.statistics else { assert false; return }
+    assert st1.has_min_value && std.bytes.load_u64_le(st1.min_value, 0) == 0x8000_0000_0000_0000
+    assert st1.has_max_value && std.bytes.load_u64_le(st1.max_value, 0) == 0
+}

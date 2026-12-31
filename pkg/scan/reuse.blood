@@ -1,0 +1,213 @@
+/// Helpers exposed by `scan` for chunk reuse: file planning with manifest entries, column
+/// resolution, bounds trustworthiness, row-group predicate proving, and full footer reads.
+namespace scan
+
+/// A planned data file paired with its Iceberg manifest entry (for spec, partition, and NaN counts).
+pub struct PlannedFile {
+    pub data: DataFile,
+    pub entry: tabular.Entry,
+}
+
+/// Plans `t` up through delete resolution and returns each surviving file paired with its manifest
+/// entry, in exact table order.
+pub fn plan_files_with_entries(
+    t: tabular.Table,
+    move known: Option<Vec<tabular.Entry>>,
+    move want: ScanSpec,
+    pool: objstore.Pool,
+    opt: ScanOptions,
+) -> Vec<PlannedFile> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    pool.heed()
+    defer pool.unheed()
+    // Never let `count_files` short-circuit delete loading on a file planned for chunk reuse.
+    let plan_opt: ScanOptions = ScanOptions { off: opt.off | (shortcut_bit("counts") ?? 0), ..opt }
+    let bare: Bare = plan_bare(t.clone(), move known, move want, pool, plan_opt)?
+    let list: Vec<Bare> = [move bare]
+    apply_deletes(mut list, pool, plan_opt, false)?
+    let .Some(b) = list.try_pop() else { return [] }
+    let out: Vec<PlannedFile> = []
+    let n: u64 = std.num.min(b.plan.files.len(), b.data.len())
+    for i in 0..n {
+        out.push(PlannedFile { data: b.plan.files[i].clone(), entry: b.data[i].clone() })
+    }
+    out
+}
+
+/// Calls the scanner's own [[bounds_usable]] rule for whether recorded bounds of `leaf` are
+/// comparable for column `col`.
+pub fn bounds_usable_for(leaf: parquet.LeafColumn, col: Column) -> bool { bounds_usable(leaf, col) }
+
+/// Resolves each column of `spec` to its leaf index in `meta`, using the scanner's own rules.
+/// Clears `df.same` / `df.absent` when `ignore_same` is set or `df` was planned against a different column list.
+pub fn resolve_flat_columns(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec, ignore_same: bool = false) -> Vec<Option<u64>> {
+    if ignore_same || df.same.len() != spec.columns.len() || (df.absent.len() > 0 && df.absent.len() != spec.columns.len()) {
+        return resolve_columns(meta, DataFile { same: [], absent: [], ..df.clone() }, spec)
+    }
+    resolve_columns(meta, df, spec)
+}
+
+/// Returns the index in `meta.schema` of leaf `leaf_idx` iff it is a direct top-level child of the
+/// schema root (not inside any struct, list, map, or variant group).
+pub fn top_schema_index(meta: parquet.FileMetaData, leaf_idx: u64) -> Option<u64> {
+    if meta.schema.len() == 0 { return .None }
+    let leaf: u64 = 0
+    let around: Vec<i64> = []
+    for i in 1..meta.schema.len() {
+        while around.len() > 0 && around[around.len() - 1] == 0 { around.truncate(around.len() - 1) }
+        let depth: u64 = around.len()
+        if depth > 0 { around[depth - 1] -= 1 }
+        let kids: i64 = (meta.schema[i].num_children ?? 0).to_i64()
+        if kids > 0 {
+            around.push(kids)
+            continue
+        }
+        if leaf == leaf_idx { return if depth == 0 { .Some(i) } else { .None } }
+        leaf += 1
+    }
+    .None
+}
+
+/// Whether every predicate carried inside `spec` is of a form that row-group footer statistics can
+/// prove for 100% of rows.
+pub fn provable_spec(spec: ScanSpec) -> bool {
+    if spec.blind || spec.sieves.len() > 0 || spec.inside.len() > 0 || spec.among.len() > 0 || spec.search.len() > 0 || spec.nearest is .Some(_) {
+        return false
+    }
+    !spec.columns.any(|c: Column| -> bool { c.holds is .Some(_) || c.areas.len() > 0 || c.part is .Some(_) || c.screened || c.filled })
+}
+
+/// Whether row group `g` proves `col IS NULL` for 100% of rows.
+pub fn group_proves_null_only(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, col: u64) -> bool {
+    let .Some(k) = leaf else { return absent_value(df, col) == .Null }
+    if !meta.counts_nulls { return false }
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
+    let .Some(st) = cm.statistics else { return false }
+    st.null_count is .Some(n) && all_null(meta, g, cm, n)
+}
+
+/// Whether row group `g` proves `col IS NOT NULL` for 100% of rows.
+pub fn group_proves_not_null(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, col: u64) -> bool {
+    let .Some(k) = leaf else { return absent_value(df, col) != .Null }
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
+    let .Some(st) = cm.statistics else { return false }
+    !may_have_nulls(meta, k, st)
+}
+
+/// Whether row group `g` proves a floating-point range `[lo..=hi]` (as `real_key`) for 100% of rows.
+pub fn group_proves_real_range(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, spec: ScanSpec, col: u64, lo: i64, hi: i64, or_null: bool = false) -> bool {
+    group_proves_range_full(meta, g, leaf, df, spec, IntRange { col: col, lo: lo, hi: hi, or_null: or_null })
+}
+
+/// Like [[group_proves_range]], also proving `or_null` on all-null row groups where `min_value` is absent.
+priv fn group_proves_range_full(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, spec: ScanSpec, r: IntRange) -> bool {
+    if r.or_null && group_proves_null_only(meta, g, leaf, df, r.col) { return true }
+    group_proves_range(meta, g, leaf, df, spec, r)
+}
+
+/// Whether every value in `[min..=max]` lies inside `tr` (a half-open `[tr.lo, tr.end)` range).
+priv fn text_range_covers(tr: tabular.TextRange, min: [u8], max: [u8]) -> bool {
+    if tr.shape is .Some(_) { return false }
+    if std.slice.cmp(min, tr.lo) == .Less { return false }
+    if tr.end is .Some(e) { if std.slice.cmp(max, e) != .Less { return false } }
+    true
+}
+
+/// Whether row group `g` proves `col`'s text range list `within` (and `within_or_null`) for 100% of rows.
+pub fn group_proves_text_ranges(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, col_idx: u64, col: Column, within: Vec<tabular.TextRange>, or_null: bool) -> bool {
+    let .Some(k) = leaf else {
+        return match absent_value(df, col_idx) {
+            .Null => or_null,
+            .Text(x) => within.any(|tr: tabular.TextRange| -> bool { text_range_covers(tr, x, x) }),
+            _ => false,
+        }
+    }
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
+    let .Some(st) = cm.statistics else { return false }
+    if meta.counts_nulls && st.null_count is .Some(n) && all_null(meta, g, cm, n) { return or_null }
+    if may_have_nulls(meta, k, st) && !or_null { return false }
+    if !st.has_min_value || !st.has_max_value || !bounds_usable(meta.leaves[k], col) { return false }
+    if std.slice.cmp(st.min_value, st.max_value) == .Greater { return false }
+    within.any(|tr: tabular.TextRange| -> bool { text_range_covers(tr, st.min_value, st.max_value) })
+}
+
+/// Whether row group `g` proves every filter represented in `spec` for 100% of rows (nulls and NaNs included).
+pub fn group_proves_spec(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> bool {
+    if !provable_spec(spec) || meta.row_groups[g].num_rows <= 0 { return false }
+    for c in 0..cols.len() {
+        let col: view Column = spec.columns[c]
+        if is_filtered(spec, c) {
+            match cols[c] {
+                .None => { if !const_passes(spec, c, absent_value(df, c)) { return false } }
+                .Some(k) => {
+                    if !group_proves_col(meta, g, k, df, spec, c) { return false }
+                    if col.one_of.len() > 0 {
+                        let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
+                        let .Some(st) = cm.statistics else { return false }
+                        if st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) { return false }
+                    }
+                }
+            }
+        }
+        if col.only_null && !group_proves_null_only(meta, g, cols[c], df, c) { return false }
+        if col.within.len() > 0 && !group_proves_text_ranges(meta, g, cols[c], df, c, col.clone(), col.within, col.within_or_null) { return false }
+    }
+    for lists in spec.either {
+        let one_ok: bool = for rs in lists {
+            if rs.len() > 0 && rs.all(|r: IntRange| -> bool { group_proves_range_full(meta, g, cols[r.col], df, spec, r) }) {
+                break true
+            }
+        } else { false }
+        if !one_ok { return false }
+    }
+    true
+}
+
+/// Reads complete Parquet footers (including `encodings` and all column chunks) for `urls` via
+/// `pool`'s ordinary coalesced request path, without creating a new pool.
+pub fn read_footers_full(urls: Vec<str>, sizes: Vec<u64>, pool: objstore.Pool) -> Vec<parquet.FileMetaData>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+    requires urls.len() == sizes.len()
+{
+    if urls.len() == 0 { return [] }
+    pool.heed()
+    defer pool.unheed()
+    let first: Vec<objstore.Range> = []
+    for i in 0..urls.len() {
+        let len: u64 = std.num.min(sizes[i], TAIL)
+        first.push(objstore.Range { off: sizes[i] - len, len: len })
+    }
+    let tails: Vec<Vec<u8>> = pool.read_many_ranges(urls, first) catch { e => fail .Store { error: e } }
+    let out: Vec<Option<parquet.FileMetaData>> = [.None for _ in urls]
+    let retry_idx: Vec<u64> = []
+    let retry_urls: Vec<str> = []
+    let retry_ranges: Vec<objstore.Range> = []
+    for i in 0..urls.len() {
+        let got: Result<parquet.FileMetaData, u64> = parquet.read_metadata_tail(tails[i], sizes[i]) catch { e => fail .Parquet { url: urls[i].clone(), error: e } }
+        match move got {
+            .Ok(m) => { out[i] = .Some(move m) }
+            .Err(need) => {
+                let want: u64 = std.num.min(need + 8, sizes[i])
+                retry_idx.push(i)
+                retry_urls.push(urls[i].clone())
+                retry_ranges.push(objstore.Range { off: sizes[i] - want, len: want })
+            }
+        }
+    }
+    if retry_urls.len() > 0 {
+        let more: Vec<Vec<u8>> = pool.read_many_ranges(retry_urls, retry_ranges) catch { e => fail .Store { error: e } }
+        for k in 0..retry_idx.len() {
+            let i: u64 = retry_idx[k]
+            let got: Result<parquet.FileMetaData, u64> = parquet.read_metadata_tail(more[k], sizes[i]) catch { e => fail .Parquet { url: urls[i].clone(), error: e } }
+            match move got {
+                .Ok(m) => { out[i] = .Some(move m) }
+                .Err(_) => fail .Parquet { url: urls[i].clone(), error: .InvalidFooterLength },
+            }
+        }
+    }
+    let done: Vec<parquet.FileMetaData> = []
+    for m in move out {
+        let .Some(meta) = move m else { fail .Parquet { url: "", error: .InvalidFooterLength } }
+        done.push(move meta)
+    }
+    done
+}

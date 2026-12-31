@@ -53,6 +53,8 @@ pub struct Pool {
     pub sequences: std.sync.Mutex<Vec<sequence.Sequence>>,
     /// For the directories of tables, which metadata file was theirs when last asked: see [[Pool.last_seen]].
     priv seen: std.sync.Mutex<Map<str, KeptSeen>>,
+    /// Local table metadata documents kept after own commits, validated by [[FileId]] on reopen.
+    priv kept_meta: std.sync.Mutex<Map<str, KeptMeta>>,
     /// Size, ETag, and confirmation state of each Parquet file named in a query. Footers are in `cache`.
     priv files: std.sync.Mutex<Map<str, KeptEnd>>,
     /// Active grants for fingerprinting confirmations without blocking on a busy network loop.
@@ -106,6 +108,80 @@ priv struct KeptEnd {
 
 /// Entry limit of `seen` and `files`.
 priv const MAX_SEEN: u64 = 4096
+
+/// Entry limit of `kept_meta` (parsed local table metadata documents kept after own commits).
+priv const MAX_KEPT_META: u64 = 64
+
+/// The most bytes of metadata text that they have together. A larger document is read again.
+priv const MAX_KEPT_META_BYTES: u64 = 33_554_432
+
+priv fn kept_bytes(e: KeptMeta) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.items.len() { n += e.items[i].1.len() }
+    for i in 0..e.added.len() { n += e.added[i].1.len() }
+    n
+}
+
+/// Local file identity from `stat` used to verify that a metadata file has not been replaced or modified.
+@derive(Copy, Eq, Show)
+pub struct FileId {
+    pub dev: u64,
+    pub inode_hi: u64,
+    pub inode: u64,
+    pub mode: u16,
+    pub len: u64,
+    pub modified_ns: i64,
+    pub changed_ns: i64,
+}
+
+/// Parsed local metadata document kept after an own commit, reusable while the file's [[FileId]] matches.
+pub struct KeptMeta {
+    pub url: str,
+    pub version: u64,
+    pub id: FileId,
+    pub table: tabular.Table,
+    pub items: Vec<(str, str)>,
+    pub added: Vec<(str, Vec<u8>)>,
+    pub meta_log_len: i64,
+}
+
+/// Returns the local [[FileId]] of `url`, or `.None` if non-local, absent, not a regular file, or on a filesystem without inodes.
+pub fn file_id_of(url: str) -> Option<FileId> needs { std.sys.Fs } {
+    if !is_local(url) { return .None }
+    let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(local_path(url).clone())) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) || (st.inode == 0 && st.inode_hi == 0) { return .None }
+    .Some(FileId { dev: st.dev, inode_hi: st.inode_hi, inode: st.inode, mode: st.mode, len: st.len, modified_ns: st.modified.ns, changed_ns: st.changed.ns })
+}
+
+/// Stores `entry` as the last committed local metadata document for `dir`.
+pub fn Pool.keep_meta(p: Pool, dir: str, move entry: KeptMeta) {
+    let key: str = p.cache.key(dir)
+    p.kept_meta.with(|mut m: Map<str, KeptMeta>| {
+        let _ = m.remove(key)
+        let size: u64 = kept_bytes(entry)
+        if size > MAX_KEPT_META_BYTES { return }
+        let all: u64 = size
+        for e in m.values_view() { all += kept_bytes(e) }
+        if m.len() >= MAX_KEPT_META || all > MAX_KEPT_META_BYTES { m.clear() }
+        m.insert(key.clone(), move entry)
+    })
+}
+
+/// Returns the cached local metadata document for `dir` at `(version, url)` if its [[FileId]] still matches on disk.
+pub fn Pool.get_meta(p: Pool, dir: str, version: u64, url: str) -> Option<KeptMeta> needs { std.sys.Fs } {
+    let .Some(now_id) = file_id_of(url) else { return .None }
+    let key: str = p.cache.key(dir)
+    p.kept_meta.with(|mut m: Map<str, KeptMeta>| -> Option<KeptMeta> {
+        let .Some(e) = m.get_view(key) else { return .None }
+        if e.version == version && e.url == url && e.id == now_id { .Some(e.to_owned()) } else { .None }
+    })
+}
+
+/// Drops any cached local metadata document for `dir`.
+pub fn Pool.forget_meta(p: Pool, dir: str) {
+    let key: str = p.cache.key(dir)
+    p.kept_meta.with(|mut m: Map<str, KeptMeta>| { let _ = m.remove(key) })
+}
 
 /// Patterns whose files are remembered, and how many files each may have, which bounds that to some 60 MB.
 priv const MAX_PATTERNS: u64 = 256
@@ -209,6 +285,10 @@ pub fn Pool.forget_url(p: Pool, url: str) {
         dir_keys.push(p.cache.key(typed(dir)))
     }
     p.seen.with(|mut m: Map<str, KeptSeen>| {
+        for k in keys { let _ = m.remove(k) }
+        for k in dir_keys { let _ = m.remove(k) }
+    })
+    p.kept_meta.with(|mut m: Map<str, KeptMeta>| {
         for k in keys { let _ = m.remove(k) }
         for k in dir_keys { let _ = m.remove(k) }
     })
@@ -356,7 +436,7 @@ pub fn listing_bytes(cache: u64) -> u64 { std.num.min(268_435_456, std.num.max(c
 
 /// A pool for `workers` workers. Call [[Pool.close]] when done.
 pub fn Pool.open(cfg: StoreConfig, workers: u64) -> Pool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { StoreError } requires workers > 0 {
-    let p = Pool { worker_count: std.NonZeroU64(workers), cfg: cfg.clone(), cache: Cache.under(if cfg.shared_dir.len() > 0 { CACHE_BYTES_SHARED } else { CACHE_BYTES }, disk_for(cfg, "ends"), cfg), data: Cache.under(if cfg.shared_dir.len() > 0 { 0 } else { cfg.cache_bytes }, disk_for(cfg, "data"), cfg), pages: Vec.new_linear<pages.Cache>(), footers: parquet.Footers.new(), opened: OpenFiles.new(), keys: keyset.Shelf.new(cfg.cache_bytes / KEYS_PART), loops: [], validator: [], senders: [], sent: std.sync.Mutex.new<Vec<TransportStats>>([]), doubts: std.sync.Mutex.new<Doubts>(Doubts {}), doubted: std.sync.Semaphore.new(0), notes: Vec.new_linear<Shared<Mutex<Noted>>>(), validated: std.sync.Mutex.new<TransportStats>(TransportStats {}), gauge: Gauge.new(cfg.cache_bytes), trash: new_trash(), halt: std.sync.Atomic.new(false), cancelled: std.sync.Atomic.new(false), settled: std.sync.Atomic.new(false), told: new_halt(), trace: trace.Recorder.new(), progress: Progress.new(), crew: Crew.new(), sequences: std.sync.Mutex.new<Vec<sequence.Sequence>>([]), seen: std.sync.Mutex.new<Map<str, KeptSeen>>(Map.new()), files: std.sync.Mutex.new<Map<str, KeptEnd>>(Map.new()), grants: std.sync.Mutex.new<Vec<Grant>>(initial_grants(cfg)), matches: std.sync.Mutex.new<Map<str, Vec<Found>>>(Map.new()), listings: iceberg.Listings.new(listing_bytes(cfg.cache_bytes)), key_columns: std.sync.Mutex.new<Map<str, Vec<i32>>>(Map.new()), unpacked: std.sync.Mutex.new<Map<str, Map<i32, f64>>>(Map.new()), fs_on: std.sync.Atomic.new(false), fs_events: std.sync.Mutex.new<Vec<FsEvent>>([]), parked: std.sync.Mutex.new<Vec<Parked>>(Vec.new_linear<Parked>()) }
+    let p = Pool { worker_count: std.NonZeroU64(workers), cfg: cfg.clone(), cache: Cache.under(if cfg.shared_dir.len() > 0 { CACHE_BYTES_SHARED } else { CACHE_BYTES }, disk_for(cfg, "ends"), cfg), data: Cache.under(if cfg.shared_dir.len() > 0 { 0 } else { cfg.cache_bytes }, disk_for(cfg, "data"), cfg), pages: Vec.new_linear<pages.Cache>(), footers: parquet.Footers.new(), opened: OpenFiles.new(), keys: keyset.Shelf.new(cfg.cache_bytes / KEYS_PART), loops: [], validator: [], senders: [], sent: std.sync.Mutex.new<Vec<TransportStats>>([]), doubts: std.sync.Mutex.new<Doubts>(Doubts {}), doubted: std.sync.Semaphore.new(0), notes: Vec.new_linear<Shared<Mutex<Noted>>>(), validated: std.sync.Mutex.new<TransportStats>(TransportStats {}), gauge: Gauge.new(cfg.cache_bytes), trash: new_trash(), halt: std.sync.Atomic.new(false), cancelled: std.sync.Atomic.new(false), settled: std.sync.Atomic.new(false), told: new_halt(), trace: trace.Recorder.new(), progress: Progress.new(), crew: Crew.new(), sequences: std.sync.Mutex.new<Vec<sequence.Sequence>>([]), seen: std.sync.Mutex.new<Map<str, KeptSeen>>(Map.new()), kept_meta: std.sync.Mutex.new<Map<str, KeptMeta>>(Map.new()), files: std.sync.Mutex.new<Map<str, KeptEnd>>(Map.new()), grants: std.sync.Mutex.new<Vec<Grant>>(initial_grants(cfg)), matches: std.sync.Mutex.new<Map<str, Vec<Found>>>(Map.new()), listings: iceberg.Listings.new(listing_bytes(cfg.cache_bytes)), key_columns: std.sync.Mutex.new<Map<str, Vec<i32>>>(Map.new()), unpacked: std.sync.Mutex.new<Map<str, Map<i32, f64>>>(Map.new()), fs_on: std.sync.Atomic.new(false), fs_events: std.sync.Mutex.new<Vec<FsEvent>>([]), parked: std.sync.Mutex.new<Vec<Parked>>(Vec.new_linear<Parked>()) }
     p.pages.push_linear(pages.Cache.new(cfg.cache_bytes))
     let board: Shared<Mutex<Board>> = Shared.new_mutex<Board>(Board { posts: [], gate: new_gate(cfg.max_conns, std.num.min(workers, FIRST_CALLERS)), hub: new_hub(cfg.shared_dir), shelf: Vec.new_linear<Shelved>() })
     defer drop_board(move board)
@@ -387,7 +467,7 @@ priv fn disk_for(cfg: StoreConfig, kind: str) -> Vec<Disk> {
 }
 
 pub fn Pool.close(move p: Pool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Pool { worker_count: _, loops, validator, senders, sent, doubts, doubted, notes, validated, cache, data, pages, footers, opened, keys, trace: log, cfg: _, gauge, trash, halt: _, cancelled: _, settled: _, told, crew: _, sequences, seen, files, grants, matches, listings, key_columns, unpacked, fs_on: _, fs_events, parked } = move p
+    let Pool { worker_count: _, loops, validator, senders, sent, doubts, doubted, notes, validated, cache, data, pages, footers, opened, keys, trace: log, cfg: _, gauge, trash, halt: _, cancelled: _, settled: _, told, crew: _, sequences, seen, kept_meta, files, grants, matches, listings, key_columns, unpacked, fs_on: _, fs_events, parked } = move p
     close_parked(parked.into_inner())
     let _ = fs_events.into_inner()
     let _ = matches.into_inner()
@@ -403,6 +483,7 @@ pub fn Pool.close(move p: Pool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, s
     let _ = trash.into_inner()
     log.close()
     let _ = seen.into_inner()
+    let _ = kept_meta.into_inner()
     let _ = files.into_inner()
     let _ = grants.into_inner()
     cache.close()

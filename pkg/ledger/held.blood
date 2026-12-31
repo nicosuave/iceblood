@@ -5,6 +5,75 @@
 /// behind is the same as outside a transaction. Only the last step, the new metadata, waits.
 namespace ledger
 
+priv const PAST_NEW: u32 = 1
+priv const PAST_UUID: u32 = 2
+priv const PAST_MAIN: u32 = 4
+priv const PAST_SCHEMA: u32 = 8
+priv const PAST_LAST_FIELD: u32 = 16
+priv const PAST_SPEC: u32 = 32
+priv const PAST_LAST_PART: u32 = 64
+priv const PAST_ORDER: u32 = 128
+
+/// O(1) summary of which [[Need]] kinds are already required or decided by earlier updates in a transaction.
+priv struct PastState {
+    priv mask: u32 = 0,
+    priv refs: Vec<str> = [],
+}
+
+priv fn need_bit(n: Need) -> u32 {
+    match n {
+        .New => PAST_NEW,
+        .Uuid { .. } => PAST_UUID,
+        .Main { .. } => PAST_MAIN,
+        .Schema { .. } => PAST_SCHEMA,
+        .LastField { .. } => PAST_LAST_FIELD,
+        .Spec { .. } => PAST_SPEC,
+        .LastPart { .. } => PAST_LAST_PART,
+        .Order { .. } => PAST_ORDER,
+        .At { .. } => 0,
+    }
+}
+
+priv fn past_is_past(s: PastState, n: Need) -> bool {
+    if (s.mask & PAST_NEW) != 0 { return true }
+    match n {
+        .At { ref, .. } => s.refs.contains(ref),
+        _ => (s.mask & need_bit(n)) != 0,
+    }
+}
+
+priv fn past_note_need(mut s: PastState, n: Need) {
+    match n {
+        .At { ref, .. } => if !s.refs.contains(ref) { s.refs.push(ref.clone()) },
+        _ => { s.mask |= need_bit(n) }
+    }
+}
+
+priv fn past_note_update(mut s: PastState, u: Update) {
+    match u {
+        .SetMain { .. } => { s.mask |= PAST_MAIN }
+        .SetSchema { .. } => { s.mask |= PAST_SCHEMA }
+        .AddSchema { .. } => { s.mask |= PAST_LAST_FIELD }
+        .SetSpec { .. } => { s.mask |= PAST_SPEC }
+        .AddSpec { .. } => { s.mask |= PAST_LAST_PART }
+        .SetOrder { .. } => { s.mask |= PAST_ORDER }
+        .RemoveRef { name } => {
+            if name == "main" { s.mask |= PAST_MAIN }
+            if !s.refs.contains(name) { s.refs.push(name.clone()) }
+        }
+        .SetRef { ref } => {
+            if ref.name == "main" { s.mask |= PAST_MAIN }
+            if !s.refs.contains(ref.name) { s.refs.push(ref.name.clone()) }
+        }
+        _ => {}
+    }
+}
+
+priv fn past_absorb(mut s: PastState, other: PastState) {
+    s.mask |= other.mask
+    for r in other.refs { if !s.refs.contains(r) { s.refs.push(r.clone()) } }
+}
+
 /// What the commits of a transaction to one table come to.
 pub struct Pending {
     /// What has to hold for all of them, of the table as it was at first.
@@ -21,12 +90,27 @@ pub struct Pending {
     priv late: bool = false,
     /// The table's `next-row-id` before them.
     priv next_row: Option<i64> = .None,
+    /// O(1) state for [[is_past]].
+    priv past: PastState = PastState {},
+    /// Whether every update so far is `.AddSnapshot` or `.SetMain`.
+    priv only_rows: bool = true,
+    /// Current snapshot JSON (~300 bytes), kept so [[Open.step]] omits past snapshots without losing the current one.
+    priv cur_snap: str = "",
+    /// Accumulator generation bumped on each absorbed step; 0 on delta steps.
+    priv gen: u64 = 1,
+    /// On a lightweight delta step from [[Open.step]], the parent accumulator's `gen`.
+    priv base_gen: u64 = 0,
+    /// Commits added since [[Open.step]].
+    priv delta_commits: u64 = 0,
+    /// Whether [[Open.pin]] added a requirement since [[Open.step]].
+    priv delta_pinned: bool = false,
 }
 
 /// `o` for a transaction.
 pub fn Open.hold(o: Open) -> Open {
+    let cur: str = if o.table.snapshot is .Some(s) { doc_snapshot_json(o.doc, s.id) } else { "" }
     let out: Open = o.clone()
-    out.held = .Some(Pending {})
+    out.held = [Pending { cur_snap: move cur }]
     out
 }
 
@@ -44,94 +128,179 @@ pub fn Open.back_at(o: Open, seen: tabular.Table) -> Option<Open> needs { std.sy
     let out: Open = o.clone()
     apply(mut out.doc, [to], objstore.wall_ms().to_i64()) catch { _ => fail bad_metadata(o.url) }
     let reach: tabular.Reach = o.table.reach.clone()
-    out.table = iceberg.parse_metadata(out.doc.encode(), .None) catch { e => fail .Metadata { url: o.url.clone(), error: e.clone() } }
+    out.table = iceberg.parse_metadata(out.doc.encode_bytes(), .None) catch { e => fail .Metadata { url: o.url.clone(), error: e.clone() } }
     out.table.reach = move reach
-    out.held = .Some(Pending { late: true })
+    let cur: str = if out.table.snapshot is .Some(s) { doc_snapshot_json(out.doc, s.id) } else { "" }
+    out.held = [Pending { late: true, cur_snap: move cur }]
     .Some(move out)
 }
 
-pub fn Open.is_held(o: Open) -> bool { o.held is .Some(_) }
+/// Returns a lightweight per-statement handle forked from held table `o` without copying its accumulated
+/// `works`, `updates`, `files`, `snapshots`, or `snapshot-log`. Changes made to the returned handle are folded
+/// back into `o` via [[Open.absorb]]; keeping an older `Open` never sees later mutations.
+pub fn Open.step(o: Open) -> Open {
+    if o.held.len() == 0 { return o.clone() }
+    let cur: str = if o.held[0].cur_snap.len() > 0 {
+        o.held[0].cur_snap.clone()
+    } else if o.table.snapshot is .Some(s) {
+        doc_snapshot_json(o.doc, s.id)
+    } else { "" }
+    let p = Pending {
+        commits: o.held[0].commits,
+        base: o.held[0].base,
+        late: o.held[0].late,
+        next_row: o.held[0].next_row,
+        past: o.held[0].past.clone(),
+        only_rows: true,
+        cur_snap: cur.clone(),
+        gen: 0,
+        base_gen: o.held[0].gen,
+        delta_commits: 0,
+        delta_pinned: false,
+    }
+    Open {
+        name: o.name.clone(),
+        home: o.home.clone(),
+        table: o.table.clone(),
+        doc: doc_shallow_step(o.doc, cur),
+        url: o.url.clone(),
+        first: o.first.clone(),
+        only_if: o.only_if.clone(),
+        whole: o.whole,
+        branch: o.branch.clone(),
+        spec: o.spec,
+        held: [move p],
+        roots: o.roots.clone(),
+    }
+}
 
-priv fn Open.is_late(o: Open) -> bool { if o.held is .Some(p) { p.late } else { false } }
+/// Absorbs a delta handle produced by [[Open.step]] back into accumulator `acc` in O(1) amortized time.
+/// Returns `false` if `step` is not a delta of `acc`'s current generation.
+pub fn Open.absorb(mut acc: Open, step: Open) -> bool {
+    if acc.held.len() == 0 || step.held.len() == 0 { return false }
+    if step.held[0].base_gen == 0 || step.held[0].base_gen != acc.held[0].gen { return false }
+    if step.held[0].delta_commits == 0 && !step.held[0].delta_pinned { return true }
+    doc_absorb_step(mut acc.doc, step.doc)
+    acc.table = step.table.clone()
+    acc.first = step.first.clone()
+    acc.only_if = step.only_if.clone()
+    acc.held[0].needs_.append_cloned(step.held[0].needs_)
+    acc.held[0].updates.append_cloned(step.held[0].updates)
+    acc.held[0].files.append_cloned(step.held[0].files)
+    acc.held[0].works.append_cloned(step.held[0].works)
+    acc.held[0].commits = step.held[0].commits
+    past_absorb(mut acc.held[0].past, step.held[0].past)
+    acc.held[0].only_rows = acc.held[0].only_rows && step.held[0].only_rows
+    acc.held[0].cur_snap = step.held[0].cur_snap.clone()
+    acc.held[0].gen += 1
+    true
+}
+
+/// Whether `o` comes from [[Open.step]], and so lacks what the transaction did to the table before.
+pub fn Open.is_step(o: Open) -> bool { o.held.len() > 0 && o.held[0].base_gen > 0 }
+
+pub fn Open.is_held(o: Open) -> bool { o.held.len() > 0 }
+
+priv fn Open.is_late(o: Open) -> bool { o.held.len() > 0 && o.held[0].late }
 
 /// Whether a transaction has changed the table.
-pub fn Open.has_changed(o: Open) -> bool { if o.held is .Some(p) { p.commits > 0 } else { false } }
+pub fn Open.has_changed(o: Open) -> bool { o.held.len() > 0 && o.held[0].commits > 0 }
 
 /// Makes the transaction depend on the snapshot of `o` that it began with, even if it has added none: it went by the rows that were there.
 pub fn Open.pin(mut o: Open) {
-    let p: Pending = o.held.clone() ?? return
-    let n: Need = .Main { snapshot: p.base }
-    if p.commits > 0 && !is_past(n, p) { p.needs_.push(move n) }
-    o.held = .Some(move p)
+    if o.held.len() == 0 { return }
+    let n: Need = .Main { snapshot: o.held[0].base }
+    if o.held[0].commits > 0 && !past_is_past(o.held[0].past, n) {
+        o.held[0].needs_.push(n.clone())
+        past_note_need(mut o.held[0].past, n)
+        o.held[0].delta_pinned = true
+    }
 }
 
 /// Does `updates` to `o` alone, and keeps them for later.
 priv fn hold_back(mut o: Open, needs_: Vec<Need>, updates: Vec<Update>) needs { std.sys.Clock } fails { LedgerError } {
-    let p: Pending = o.held.clone() ?? Pending {}
-    if p.commits == 0 { p.base = snapshot_id(o); p.next_row = o.doc.long("next-row-id") }
+    if o.held.len() == 0 { o.held.push(Pending {}) }
+    let old_snap: Option<i64> = snapshot_id(o)
+    let old_next_row: Option<i64> = o.doc.long("next-row-id")
     let a: Asking = asking(o, needs_, updates)
-    for n in a.needs_ { if !is_past(n, p) { p.needs_.push(n.clone()) } }
+    let now: i64 = objstore.wall_ms().to_i64()
+    let log_first: bool = o.home is .Folder { version, .. } && version > 0 && o.held[0].commits == 0
+    if is_snapshot_only(updates) && o.first.len() == 0 && o.table.distinct.len() == 0 {
+        if update_table_fast(o, updates, o.url)? is .Some((t, snap_raw)) {
+            let mark: DocMark = doc_save_mark(o.doc)
+            let applied: Result<(), std.json.Bad> = try {
+                // Whatever comes of it, only one version of the metadata is written.
+                if log_first { log_version(mut o.doc, o.url)? }
+                apply(mut o.doc, updates, now)?
+            }
+            if applied is .Err(_) {
+                doc_restore_mark(mut o.doc, move mark)
+                fail bad_metadata(o.url)
+            }
+            o.table = move t
+            if snap_raw is .Some(s) { o.held[0].cur_snap = move s }
+            else if o.table.snapshot is .None { o.held[0].cur_snap = "" }
+            record_held(mut o, old_snap, old_next_row, move a)
+            return
+        }
+    }
     let d: Doc = o.doc.clone()
-    // Whatever comes of it, only one version of the metadata is written.
-    if o.home is .Folder { version, .. } && version > 0 && p.commits == 0 { log_version(mut d, o.url) catch { _ => fail bad_metadata(o.url) } }
-    apply(mut d, updates, objstore.wall_ms().to_i64()) catch { _ => fail bad_metadata(o.url) }
+    if log_first { log_version(mut d, o.url) catch { _ => fail bad_metadata(o.url) } }
+    apply(mut d, updates, now) catch { _ => fail bad_metadata(o.url) }
     let reach: tabular.Reach = o.table.reach.clone()
-    o.table = iceberg.parse_metadata(d.encode(), .None) catch { e => fail .Metadata { url: o.url.clone(), error: e.clone() } }
+    o.table = iceberg.parse_metadata(d.encode_bytes(), .None) catch { e => fail .Metadata { url: o.url.clone(), error: e.clone() } }
     o.table.reach = move reach
     o.doc = move d
-    p.updates.append_cloned(a.updates)
-    p.commits += 1
+    o.held[0].cur_snap = if o.table.snapshot is .Some(s) { doc_snapshot_json(o.doc, s.id) } else { "" }
+    record_held(mut o, old_snap, old_next_row, move a)
+}
+
+priv fn record_held(mut o: Open, old_snap: Option<i64>, old_next_row: Option<i64>, move a: Asking) {
+    if o.held[0].commits == 0 {
+        o.held[0].base = old_snap
+        o.held[0].next_row = old_next_row
+    }
+    for n in a.needs_ {
+        if !past_is_past(o.held[0].past, n) {
+            past_note_need(mut o.held[0].past, n)
+            o.held[0].needs_.push(n.clone())
+        }
+    }
+    for u in a.updates {
+        past_note_update(mut o.held[0].past, u)
+        if !(u is .AddSnapshot { .. } | .SetMain { .. }) { o.held[0].only_rows = false }
+        o.held[0].updates.push(u.clone())
+    }
+    o.held[0].commits += 1
+    o.held[0].delta_commits += 1
     o.first = []
     o.only_if = []
-    o.held = .Some(move p)
-}
-
-/// Whether `n` needs no asking for: something of its kind is asked for already, or an earlier change of the
-/// transaction decides it.
-priv fn is_past(n: Need, p: Pending) -> bool {
-    if p.needs_.contains(.New) { return true }
-    p.needs_.any(|m: Need| -> bool { same_kind(m, n) }) || p.updates.any(|u: Update| -> bool { decides(u, n) })
-}
-
-priv fn same_kind(a: Need, b: Need) -> bool {
-    match (a, b) {
-        (.New, .New) | (.Uuid { .. }, .Uuid { .. }) | (.Main { .. }, .Main { .. }) | (.Schema { .. }, .Schema { .. }) | (.LastField { .. }, .LastField { .. }) => true,
-        (.Spec { .. }, .Spec { .. }) | (.LastPart { .. }, .LastPart { .. }) | (.Order { .. }, .Order { .. }) => true,
-        (.At { ref: x, .. }, .At { ref: y, .. }) => x == y,
-        _ => false,
-    }
-}
-
-priv fn decides(u: Update, n: Need) -> bool {
-    match (u, n) {
-        (.SetMain { .. }, .Main { .. }) | (.SetSchema { .. }, .Schema { .. }) | (.AddSchema { .. }, .LastField { .. }) => true,
-        (.SetSpec { .. }, .Spec { .. }) | (.AddSpec { .. }, .LastPart { .. }) | (.SetOrder { .. }, .Order { .. }) => true,
-        (.RemoveRef { name }, .Main { .. }) => name == "main",
-        (.SetRef { ref }, .Main { .. }) => ref.name == "main",
-        (.RemoveRef { name }, .At { ref, .. }) => name == ref,
-        (.SetRef { ref: r }, .At { ref, .. }) => r.name == ref,
-        _ => false,
-    }
 }
 
 /// Notes what the commit of `w` wrote, `files` of metadata among it. `again` says that it can go on top of another version.
 pub fn Open.wrote(mut o: Open, w: Work, files: Vec<str>, again: bool) {
-    let p: Pending = o.held.clone() ?? return
-    p.files.append_cloned(files)
-    for f in w.added { p.files.push(f.url.clone()) }
-    for (_, f) in w.deletes { if !p.files.contains(f.url) { p.files.push(f.url.clone()) } }
-    if again { p.works.push(w.clone()) }
-    o.held = .Some(move p)
+    if o.held.len() == 0 { return }
+    o.held[0].files.append_cloned(files)
+    for f in w.added { o.held[0].files.push(f.url.clone()) }
+    let seen_del: Vec<str> = []
+    for (_, f) in w.deletes {
+        if !seen_del.contains(f.url) {
+            seen_del.push(f.url.clone())
+            o.held[0].files.push(f.url.clone())
+        }
+    }
+    if again { o.held[0].works.push(w.clone()) }
 }
 
 /// Whether the changes of `o` can be made again on top of what others did meanwhile.
-priv fn can_move(p: Pending) -> bool { p.works.len() == p.commits && !p.needs_.contains(.New) && !p.updates.any(|u: Update| -> bool { !(u is .AddSnapshot { .. } | .SetMain { .. }) }) }
+priv fn can_move(p: Pending) -> bool { p.works.len() == p.commits && (p.past.mask & PAST_NEW) == 0 && p.only_rows }
 
 /// Makes the changes to all of `os`, or none of them. Those to several tables need a catalog that has all of them and
 /// [[catalog.Catalog.joins]]. A table whose rows changed takes that on top of what others did meanwhile, unless
 /// that conflicts with a [[Basis]]. Any other has to be as it was. After a failure the files are still there: see [[forget_held]].
 pub fn commit_held(mut os: Vec<Open>, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
-    let left: Vec<Open> = [o.clone() for o in os if o.has_changed()]
+    let left: Vec<Open> = []
+    for o in move std.mem.take(mut os) { if o.has_changed() { left.push(move o) } }
     if left.len() == 0 { return }
     let was: LedgerError = .Conflict { name: left[0].name.clone() }
     let since: u64 = std.sys.Clock.now()
@@ -154,37 +323,51 @@ pub fn commit_held(mut os: Vec<Open>, mut cat: Vec<catalog.Catalog>, pool: objst
 priv fn commit_as_held(mut os: Vec<Open>, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     if os[0].home.clone() is .Folder { dir, version } {
         if os.len() > 1 { fail .Unsupported { what: "changing several tables at once without a catalog" } }
-        let d: Doc = os[0].doc.clone()
-        return publish(mut os[0], move d, dir, version, pool)?
+        let t: tabular.Table = os[0].table.clone()
+        return publish_in_place(mut os[0], move t, dir, version, pool)?
     }
     let xs: Vec<Asking> = []
-    for o in os { if o.held is .Some(p) { xs.push(Asking { name: o.name.clone(), needs_: p.needs_.clone(), updates: p.updates.clone(), roots: o.roots.clone(), reach: o.table.reach.clone() }) } }
+    for i in 0..os.len() {
+        if os[i].held.len() > 0 {
+            xs.push(Asking { name: os[i].name.clone(), needs_: os[i].held[0].needs_.clone(), updates: os[i].held[0].updates.clone(), roots: os[i].roots.clone(), reach: os[i].table.reach.clone() })
+        }
+    }
     settle(xs, mut cat, pool)?
+}
+
+/// Reopens the newest version of `o` without cloning its held transaction history or document.
+priv fn reopen_latest(o: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let now: Open = match o.home {
+        .Catalog => if o.whole { open_whole(o.name, mut cat[0], pool)? } else { open_named(o.name, mut cat[0], pool)? },
+        .Folder { dir, .. } => open_folder(o.name, dir, pool)?,
+    }
+    let (was, is_): (Option<str>, Option<str>) = (o.doc.text("table-uuid"), now.doc.text("table-uuid"))
+    if was != .None && is_ != .None && was != is_ { fail .Conflict { name: o.name.clone() } }
+    now.branch = o.branch.clone()
+    now.spec = o.spec
+    now.roots = o.roots.clone()
+    now.table.reach = o.table.reach.clone()
+    open_look(mut now)?
+    now
 }
 
 /// `o` with its changes made again on the newest version, if that is another one.
 priv fn on_top(o: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
-    let p: Pending = o.held.clone() ?? return o.clone()
-    if p.needs_.contains(.New) { fail .Exists { name: o.name.clone() } }
-    let free: Open = o.clone()
-    free.held = .None
-    let now: Open = free.again(mut cat, pool)?
-    let same: bool = match (o.home, now.home) { (.Folder { version: a, .. }, .Folder { version: b, .. }) => a == b, _ => !has_moved(now, p.needs_, p.updates) && !outrun(now, p.updates) }
-    if same && !p.late && !p.needs_.any(|n: Need| -> bool { n is .Schema { id } && id != schema_id(now) }) { return o.clone() }
-    if !can_move(p) { fail .Conflict { name: o.name.clone() } }
-    if p.works.any(|w: Work| -> bool { w.added.len() > 0 }) && now_requires(o, now) { fail .Conflict { name: o.name.clone() } }
+    if o.held.len() == 0 { return o.clone() }
+    if (o.held[0].past.mask & PAST_NEW) != 0 { fail .Exists { name: o.name.clone() } }
+    let now: Open = reopen_latest(o, mut cat, pool)?
+    let same: bool = match (o.home, now.home) { (.Folder { version: a, .. }, .Folder { version: b, .. }) => a == b, _ => !has_moved(now, o.held[0].needs_, o.held[0].updates) && !outrun(now, o.held[0].updates) }
+    if same && !o.held[0].late && !o.held[0].needs_.any(|n: Need| -> bool { n is .Schema { id } && id != schema_id(now) }) { return o.clone() }
+    if !can_move(o.held[0]) { fail .Conflict { name: o.name.clone() } }
+    if o.held[0].works.any(|w: Work| -> bool { w.added.len() > 0 }) && now_requires(o, now) { fail .Conflict { name: o.name.clone() } }
     // Rows of the transaction get other ids there, but those that it changed again have the ids from here in their files.
-    if p.next_row != now.doc.long("next-row-id") && changes_own(p.works) { fail .Conflict { name: o.name.clone() } }
-    let bases: Vec<Basis> = [b.clone() for w in p.works if w.basis is .Some(b)]
-    if bases.len() > 0 && !hold_still(bases, o, p.base, now, mut cat, pool)? { fail .Conflict { name: o.name.clone() } }
+    if o.held[0].next_row != now.doc.long("next-row-id") && changes_own(o.held[0].works) { fail .Conflict { name: o.name.clone() } }
+    let bases: Vec<Basis> = [b.clone() for w in o.held[0].works if w.basis is .Some(b)]
+    if bases.len() > 0 && !hold_still(bases, o, o.held[0].base, now, mut cat, pool)? { fail .Conflict { name: o.name.clone() } }
     let next: Open = now.hold()
-    let done: Result<(), LedgerError> = try { for w in p.works { commit_work(mut next, w, mut cat, pool)? } }
+    let done: Result<(), LedgerError> = try { for w in o.held[0].works { commit_work(mut next, w, mut cat, pool)? } }
     // What both have, the rows, is listed twice now, which does no harm.
-    if next.held is .Some(q) {
-        let both: Pending = q.clone()
-        both.files.append_cloned(p.files)
-        next.held = .Some(move both)
-    }
+    if next.held.len() > 0 { next.held[0].files.append_cloned(o.held[0].files) }
     if done is .Err(e) { fail e.clone() }
     next
 }
@@ -202,7 +385,7 @@ priv fn changes_own(works: Vec<Work>) -> bool {
 /// Removes the files of transactions that came to nothing.
 pub fn forget_held(os: Vec<Open>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } {
     let urls: Vec<str> = []
-    for o in os { if o.held is .Some(p) { urls.append_cloned(p.files) } }
+    for i in 0..os.len() { if os[i].held.len() > 0 { urls.append_cloned(os[i].held[0].files) } }
     urls.sort()
     urls.dedup()
     // What stays is for remove_orphan_files.

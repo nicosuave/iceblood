@@ -282,8 +282,8 @@ def option_conflicts():
     )
     refuse(
         "local option then uri",
-        lambda: dbapi.connect(driver=LIB, db_kwargs={"adbc.iceblood.read_only": "false", "uri": "http://127.0.0.1:1"}),
-        "adbc.iceblood.read_only",
+        lambda: dbapi.connect(driver=LIB, db_kwargs={"adbc.iceblood.process": "true", "uri": "http://127.0.0.1:1"}),
+        "adbc.iceblood.process",
     )
     refuse(
         "token without uri",

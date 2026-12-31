@@ -1,0 +1,298 @@
+/// Wrapping an existing Parquet column chunk into a [[Chunk]] without decoding or re-encoding it.
+namespace pqwrite
+
+/// Source metadata and raw compressed bytes of one flat column chunk from an unencrypted Parquet file.
+pub struct SourceChunk {
+    pub bytes: Vec<u8>,
+    pub codec: parquet.CompressionCodec,
+    pub rows: u64,
+    pub num_values: u64,
+    pub chunk_start: u64,
+    pub data_page_offset: u64,
+    pub dict_page_offset: Option<u64> = .None,
+    pub total_uncompressed_size: u64 = 0,
+    pub nulls: u64 = 0,
+    pub nans: u64 = 0,
+    pub lo: Option<Vec<u8>> = .None,
+    pub hi: Option<Vec<u8>> = .None,
+    pub lo_exact: bool = true,
+    pub hi_exact: bool = true,
+    /// Raw Thrift `OffsetIndex` bytes from the source file, or empty if absent.
+    pub offset_index: Vec<u8> = [],
+    /// Raw Thrift `ColumnIndex` bytes from the source file, or empty if absent.
+    pub column_index: Vec<u8> = [],
+    /// Raw Bloom filter bytes (header + bitset) from the source file, or empty if absent.
+    pub bloom: Vec<u8> = [],
+    /// Total byte length of the source file, for validating `OffsetIndex` offsets.
+    pub file_len: u64 = 0,
+    /// Whether to verify page CRC32 checksums when present.
+    pub verify: bool = false,
+}
+
+/// Maps source Parquet codec `src` to the writer [[Codec]] when allowed by `want`.
+pub fn codec_allowed(src: parquet.CompressionCodec, want: Codec) -> Option<Codec> {
+    let mapped: Codec = match src {
+        .Uncompressed => .None,
+        .Zstd => .Zstd,
+        .Gzip => .Gzip,
+        .Snappy => .Snappy,
+        .Lz4Raw => .Lz4,
+        _ => return .None,
+    }
+    match want {
+        .Auto => if mapped is .Zstd | .None { .Some(mapped) } else { .None },
+        _ => if mapped == want { .Some(mapped) } else { .None },
+    }
+}
+
+/// Whether `l` is a flat leaf whose physical type, logical type, precision, scale, type length,
+/// and max definition/repetition levels exactly match source schema element `se` and leaf `leaf`.
+pub fn leaf_matches_schema(l: Leaf, se: parquet.SchemaElement, leaf: parquet.LeafColumn) -> bool {
+    if l.role != .Whole || l.most_rep != 0 || l.most_def > 1 || is_geo(l.typ) { return false }
+    if leaf.repeats != 0 || leaf.levels != l.most_def || se.logical == .Null { return false }
+    let phys_ok: bool = match l.phys {
+        .Bool => leaf.phys_type == .Boolean,
+        .I32 => leaf.phys_type == .Int32,
+        .I64 => leaf.phys_type == .Int64,
+        .F32 => leaf.phys_type == .Float,
+        .F64 => leaf.phys_type == .Double,
+        .Bytes => leaf.phys_type == .ByteArray,
+        .Fixed(n) => leaf.phys_type == .FixedLenByteArray && se.type_length == .Some(n.to_i32()),
+    }
+    if !phys_ok { return false }
+    if whole_of(l.label) is .Some((bits, signed)) {
+        return se.logical == .Integer { bits: bits } && se.is_unsigned == !signed
+    }
+    match l.typ {
+        .Bool => se.logical == .None,
+        .Int => !se.is_unsigned && (se.logical == .None || se.logical == .Integer { bits: 32 }),
+        .Long => !se.is_unsigned && (se.logical == .None || se.logical == .Integer { bits: 64 }),
+        .Float | .Double => se.logical == .None,
+        .Date => se.logical == .Date,
+        .Time => se.logical == .Time && se.unit == .Micros && !se.utc,
+        .TimeTz => se.logical == .Time && se.unit == .Micros && se.utc,
+        .TimeNs => se.logical == .Time && se.unit == .Nanos && !se.utc,
+        .Timestamp => se.logical == .Timestamp { utc: false } && se.unit == .Micros && !se.utc && !se.missing_utc,
+        .TimestampTz => se.logical == .Timestamp { utc: true } && se.unit == .Micros && se.utc,
+        .TimestampNs => se.logical == .Timestamp { utc: false } && se.unit == .Nanos && !se.utc && !se.missing_utc,
+        .TimestampTzNs => se.logical == .Timestamp { utc: true } && se.unit == .Nanos && se.utc,
+        .Text => se.logical == .Text,
+        .Json => se.logical == .Json,
+        .Binary => se.logical == .None,
+        .Uuid => se.logical == .Uuid,
+        .Interval => se.logical == .Interval,
+        .Decimal { precision, scale } => se.logical == .Decimal && se.precision == .Some(precision.to_i32()) && se.scale == .Some(scale.to_i32()),
+        _ => false,
+    }
+}
+
+/// Whether encoding `enc` in a data page is permitted by `opt`.
+pub fn encoding_allowed(enc: parquet.Encoding, opt: Options, has_dict: bool) -> bool {
+    match enc {
+        .Plain | .Rle | .BitPacked => true,
+        .RleDictionary | .PlainDictionary => has_dict && opt.dict_values > 0 && opt.dict_bytes > 0,
+        .DeltaBinaryPacked | .DeltaLengthByteArray | .DeltaByteArray => opt.deltas,
+        _ => false,
+    }
+}
+
+/// Whether `l` requires a Bloom filter for a chunk with `nulls` nulls out of `rows` rows.
+pub fn leaf_needs_bloom(l: Leaf, nulls: u64, rows: u64) -> bool {
+    let .Some(b) = l.bloom else { return false }
+    rows > nulls && l.phys != .Bool && !is_geo(l.typ) && l.typ != .Interval && b.most >= parquet.BLOOM_BLOCK
+}
+
+priv fn push_unique(mut xs: Vec<i64>, v: i64) {
+    for x in xs { if x == v { return } }
+    xs.push(v)
+}
+
+/// Checks that `raw` is a valid uncompressed split-block XXH64 Bloom filter meeting `want`'s size and FPP limits.
+priv fn bloom_fits(want: Bloom, raw: [u8]) -> bool {
+    for v in 1..6 {
+        if raw.len() <= 14 + v { break }
+        let body: u64 = raw.len() - 14 - v
+        if body % parquet.BLOOM_BLOCK != 0 { continue }
+        let blocks: u64 = body / parquet.BLOOM_BLOCK
+        if blocks == 0 || blocks * parquet.BLOOM_BLOCK > want.most { return false }
+        let hdr: Vec<u8> = parquet.bloom_header(blocks)
+        if hdr.len() != 14 + v || std.slice.cmp(raw[0..hdr.len()], hdr) != .Equal { return false }
+        let words: Vec<u32> = Vec.with_capacity<u32>(blocks * 8)
+        let off: u64 = hdr.len()
+        for i in 0..blocks * 8 { words.push(std.bytes.load_u32_le(raw, off + i * 4)) }
+        let fpp: f64 = let_through(words)
+        return fpp <= want.false_share || blocks * 2 * parquet.BLOOM_BLOCK > want.most
+    }
+    false
+}
+
+/// Validates bound byte length, rejects NaN endpoints, normalizes `-0.0`/`+0.0`, and verifies `lo <= hi`.
+priv fn normalize_bounds(l: Leaf, move lo_in: Option<Vec<u8>>, move hi_in: Option<Vec<u8>>) -> Option<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+    let lo_none: bool = lo_in is .None
+    let hi_none: bool = hi_in is .None
+    if lo_none || hi_none { return if lo_none && hi_none { .Some((.None, .None)) } else { .None } }
+    let (.Some(lo), .Some(hi)) = (move lo_in, move hi_in) else { return .None }
+    let need: u64 = match l.phys { .Bool => 1, .I32 | .F32 => 4, .I64 | .F64 => 8, .Fixed(n) => n.to_u64(), .Bytes => 0 }
+    if need > 0 && (lo.len() != need || hi.len() != need) { return .None }
+    if l.phys == .Bool && (lo[0] > 1 || hi[0] > 1) { return .None }
+    let lo_out: Vec<u8> = lo
+    let hi_out: Vec<u8> = hi
+    if l.phys == .F32 {
+        let a: f32 = std.f32.from_bits(std.bytes.load_u32_le(lo_out, 0))
+        let b: f32 = std.f32.from_bits(std.bytes.load_u32_le(hi_out, 0))
+        if a != a || b != b { return .None }
+        if a == 0.0 { std.bytes.store_u32_le_slice(mut lo_out, 0, 0x8000_0000) }
+        if b == 0.0 { std.bytes.store_u32_le_slice(mut hi_out, 0, 0) }
+    } else if l.phys == .F64 {
+        let a: f64 = std.f64.from_bits(std.bytes.load_u64_le(lo_out, 0))
+        let b: f64 = std.f64.from_bits(std.bytes.load_u64_le(hi_out, 0))
+        if a != a || b != b { return .None }
+        if a == 0.0 { std.bytes.store_u64_le_slice(mut lo_out, 0, 0x8000_0000_0000_0000) }
+        if b == 0.0 { std.bytes.store_u64_le_slice(mut hi_out, 0, 0) }
+    }
+    if bound_before(l, hi_out, lo_out) { return .None }
+    .Some((.Some(move lo_out), .Some(move hi_out)))
+}
+
+/// Validates a source column chunk's pages, indexes, Bloom filter, and bounds, returning a
+/// [[Chunk]] ready for [[File.append_group]] without decoding values.
+///
+/// Fails with [[parquet.Error]] if the input bytes, page headers, or page indexes are truncated
+/// or damaged. Returns `.None` if the chunk is valid but incompatible with `opt` or `l.bloom`
+/// (caller should decode and encode as usual).
+pub fn reuse_chunk(l: Leaf, move src: SourceChunk, opt: Options) -> Option<Chunk> fails { parquet.Error } {
+    if l.role != .Whole || l.most_rep != 0 || l.most_def > 1 || is_geo(l.typ) { return .None }
+    let .Some(codec) = codec_allowed(src.codec, opt.codec) else { return .None }
+    if src.rows == 0 || src.num_values != src.rows { fail .InvalidPage }
+    if src.nulls > src.rows || src.nans > src.rows - src.nulls { fail .InvalidPage }
+    let len: u64 = src.bytes.len()
+    if len == 0 { fail .Truncated }
+    let dict_size: u64 = match src.dict_page_offset {
+        .Some(d) if d > 0 => {
+            if d != src.chunk_start || src.data_page_offset <= d || src.data_page_offset - d > len { return .None }
+            src.data_page_offset - d
+        }
+        _ => {
+            if src.data_page_offset != src.chunk_start { return .None }
+            0
+        }
+    }
+    if dict_size > 0 && (opt.dict_values == 0 || opt.dict_bytes == 0) { return .None }
+    let pages: Vec<PageInfo> = []
+    let stats: Vec<PageEncodingStat> = []
+    let encs: Vec<i64> = []
+    let plain_total: u64 = 0
+    let row: u64 = 0
+    let pos: u64 = 0
+    let empty_ext = Extent { any: false, lo: 0, hi: 0, lo_high: 0, hi_high: 0 }
+    let max_dict_vals: u64 = std.num.min(DICT_VALUES, opt.dict_values)
+    while pos < len {
+        let (hdr, body_off) = parquet.parse_page_header_checked(src.bytes, pos, src.verify)?
+        let body_end: u64 = body_off + hdr.compressed_page_size.to_u64()
+        if body_end <= pos || body_end > len { fail .InvalidPage }
+        plain_total += (body_off - pos) + hdr.uncompressed_page_size.to_u64()
+        match hdr.page_type {
+            .DictionaryPage => {
+                if pos != 0 || dict_size == 0 || body_end != dict_size || pages.len() > 0 { fail .InvalidDictionary }
+                let .Some(dh) = hdr.dictionary else { fail .InvalidDictionary }
+                if !(dh.encoding is .Plain | .PlainDictionary) { return .None }
+                if dh.num_values.to_u64() > max_dict_vals || hdr.uncompressed_page_size.to_u64() > opt.dict_bytes { return .None }
+                let ec: i64 = parquet.encoding_to_i64(dh.encoding)
+                record_encoding_stat(mut stats, PAGE_DICT, ec)
+                push_unique(mut encs, ec)
+            }
+            .DataPage => {
+                if pos == 0 && dict_size > 0 { fail .InvalidPage }
+                let .Some(d1) = hdr.data_v1 else { fail .InvalidPage }
+                if !encoding_allowed(d1.encoding, opt, dict_size > 0) { return .None }
+                if !(d1.def_level_encoding is .Rle | .BitPacked) || !(d1.rep_level_encoding is .Rle | .BitPacked) { return .None }
+                let ec: i64 = parquet.encoding_to_i64(d1.encoding)
+                record_encoding_stat(mut stats, PAGE_DATA, ec)
+                push_unique(mut encs, ec)
+                push_unique(mut encs, parquet.encoding_to_i64(d1.def_level_encoding))
+                push_unique(mut encs, parquet.encoding_to_i64(d1.rep_level_encoding))
+                pages.push(PageInfo { at: pos, size: body_end - pos, first_row: row, nulls: 0, nans: 0, extent: empty_ext, lo_bytes: [], hi_bytes: [] })
+                row += d1.num_values.to_u64()
+            }
+            .DataPageV2 => {
+                if pos == 0 && dict_size > 0 { fail .InvalidPage }
+                let .Some(d2) = hdr.data_v2 else { fail .InvalidPage }
+                if d2.num_values != d2.num_rows { fail .InvalidPage }
+                let level_bytes: u64 = d2.def_levels_byte_length.to_u64() + d2.rep_levels_byte_length.to_u64()
+                if level_bytes > hdr.compressed_page_size.to_u64() { fail .InvalidPage }
+                if !encoding_allowed(d2.encoding, opt, dict_size > 0) { return .None }
+                let ec: i64 = parquet.encoding_to_i64(d2.encoding)
+                record_encoding_stat(mut stats, 3, ec)
+                push_unique(mut encs, ec)
+                push_unique(mut encs, ENC_RLE)
+                pages.push(PageInfo { at: pos, size: body_end - pos, first_row: row, nulls: d2.num_nulls.to_u64(), nans: 0, extent: empty_ext, lo_bytes: [], hi_bytes: [] })
+                row += d2.num_rows.to_u64()
+            }
+            .IndexPage => fail .InvalidPage,
+        }
+        pos = body_end
+    }
+    if row != src.rows || pages.len() == 0 { fail .InvalidPage }
+    if pages[0].at != dict_size { fail .InvalidPage }
+    if src.offset_index.len() > 0 {
+        let oi: Vec<parquet.PageLocation> = parquet.parse_offset_index(src.offset_index, src.rows, src.file_len)?
+        if oi.len() != pages.len() { fail .InvalidPage }
+        for i in 0..pages.len() {
+            if oi[i].offset != src.chunk_start + pages[i].at || oi[i].len != pages[i].size || oi[i].first_row != pages[i].first_row { fail .InvalidPage }
+        }
+    }
+    let .Some((lo, hi)) = normalize_bounds(l, move src.lo, move src.hi) else { return .None }
+    let raw_ci: Option<Vec<u8>> = if !opt.page_index {
+        .Some([])
+    } else if src.column_index.len() > 0 {
+        let _ = parquet.parse_column_index(src.column_index, pages.len())?
+        .Some(move src.column_index)
+    } else if l.typ == .Interval || (lo is .None && src.nans > 0) {
+        .Some([])
+    } else if pages.len() == 1 {
+        pages[0].nulls = src.nulls
+        pages[0].nans = src.nans
+        if lo is .Some(a) && hi is .Some(b) {
+            pages[0].extent.any = true
+            pages[0].lo_bytes = a.clone()
+            pages[0].hi_bytes = b.clone()
+        }
+        .None
+    } else {
+        // Multi-page chunk without a source ColumnIndex: encode to produce page indexes.
+        return .None
+    }
+    let bloom: Vec<u8> = if leaf_needs_bloom(l, src.nulls, src.rows) {
+        let .Some(want_b) = l.bloom else { return .None }
+        if src.bloom.len() == 0 || !bloom_fits(want_b, src.bloom) { return .None }
+        move src.bloom
+    } else {
+        []
+    }
+    let levels: Vec<u64> = if opt.count_groups {
+        if l.most_def == 0 { [src.num_values] } else { [src.nulls, src.num_values - src.nulls] }
+    } else {
+        []
+    }
+    let coding: Coding = if dict_size > 0 { .Dict } else { .Plain }
+    .Some(Chunk {
+        bytes: std.bytes.Bytes.from_vec(move src.bytes),
+        coding: coding,
+        codec: codec,
+        plain_size: plain_total,
+        entries: src.num_values,
+        dict_size: dict_size,
+        pages: move pages,
+        encoding_stats: move stats,
+        nulls: src.nulls,
+        nans: src.nans,
+        lo: move lo,
+        hi: move hi,
+        bloom: move bloom,
+        levels: move levels,
+        encodings: move encs,
+        raw_column_index: move raw_ci,
+        lo_exact: src.lo_exact,
+        hi_exact: src.hi_exact,
+    })
+}

@@ -8,8 +8,17 @@ priv const KEY_ID: u64 = 0x7fff_ffff_fffe_0000
 // ---- What workers wrote ----
 
 /// The tables of what a pipeline's workers gathered, when some of it is on disk.
-pub fn Context.finish_disk(mut cx: Context, move given: Vec<Worker>) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+pub fn Context.finish_disk(mut cx: Context, move given: Vec<Worker>, group_outlet: Option<view Outlet> = .None) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let ws: Vec<Worker> = move given
+    let prior_bufs: Vec<GroupBuf> = []
+    for w in mut ws {
+        if group_outlet is .Some(o) {
+            if w.outbox.len() > 0 { o.write_later(std.mem.take(mut w.outbox)) }
+        }
+        if std.mem.replace<Option<GroupBuf>>(mut w.group_buf, .None) is .Some(b) {
+            if b.has_any() { prior_bufs.push(move b) }
+        }
+    }
     let from: u64 = std.perf.now_ns()
     let c: view Context = cx
     std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_k: u64, mut some: [Worker]| {
@@ -24,7 +33,7 @@ pub fn Context.finish_disk(mut cx: Context, move given: Vec<Worker>) -> Vec<u64>
     cx.take_held(mut ws)
     cx.took("unite strings beside stretches", taking)
     if p.sink is .Group {
-        let t: u64 = cx.finish_saved(p, move ws)?
+        let t: u64 = cx.finish_saved(p, move ws, group_outlet, move prior_bufs)?
         cx.let_go()
         return [t]
     }
@@ -87,10 +96,14 @@ priv fn read_by(pairs: [u64; 7], passes: u64) -> u64 {
 }
 
 /// Merges groups that were written out, a piece at a time.
-pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>, group_outlet: Option<view Outlet> = .None, move prior_bufs: Vec<GroupBuf> = []) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let nk: u64 = p.outs.len()
     let total: u64 = 0
-    for w in ws { for s in w.saved { total += s.n * group_bytes(p) } }
+    let total_groups: u64 = 0
+    for w in ws { for s in w.saved {
+        total += s.n * group_bytes(p)
+        total_groups += s.n
+    } }
     let big: bool = total > cx.disk.memory / 4
     let specs: Vec<StateSpec> = []
     for s in 0..p.states.len() { specs.push(StateSpec { names: if p.states[s].names == .None { .None } else { .Shared(nk + s) }, ..p.states[s].clone() }) }
@@ -159,6 +172,14 @@ pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>) -> u
         largest = std.num.max(largest, (g + d / passes) / shares)
     }
     let fit: u64 = std.num.max(spare / largest, 1)
+    let stream_out: bool = if group_outlet is .Some(o) {
+        p.group_out is .Some(_) && (big || prior_bufs.len() > 0 || total_groups >= o.opt.group_rows)
+    } else { false }
+    if stream_out {
+        if group_outlet is .Some(o) {
+            return cx.stream_saved_groups(p, ws, jobs, specs, place, names, nk, fit, o, move prior_bufs)?
+        }
+    }
     let done: Vec<Merged> = []
     while done.len() < jobs.len() {
         let some: Vec<MergeJob> = jobs[done.len()..std.num.min(jobs.len(), done.len() + (if fit < cx.workers { fit } else { jobs.len() }))].to_vec()
@@ -314,6 +335,91 @@ pub fn Context.finish_merged(cx: Context, p: Prog, move given: Part, move own: V
     }
     save(cx.disk, path, bytes)?
     Merged { n: x.n, part: .None, cols: [], own: [], chunks: move chunks, error: .None }
+}
+
+/// Streams spilled group partitions from `ws` directly through `p.group_out` into `o` without re-spilling merged chunks.
+priv fn Context.stream_saved_groups(mut cx: Context, p: Prog, ws: Vec<Worker>, jobs: Vec<MergeJob>, specs: Vec<StateSpec>, place: Vec<u64>, names: Vec<Names>, nk: u64, fit: u64, o: Outlet, move prior_bufs: Vec<GroupBuf>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let .Some(go) = p.group_out.clone() else { fail wrong("missing group outlet plan") }
+    let lane_count: u64 = std.num.max(1, std.num.min(std.num.max(jobs.len(), 1), std.num.min(cx.workers, fit)))
+    let plan: GroupPlan = build_group_plan(cx, p, go, .Saved(nk), o, lane_count)?
+    if std.mem.replace<Option<Prog>>(mut plan.post, .None) is .Some(post_prog) {
+        cx.progs = [move post_prog]
+    }
+    let result: Result<u64, Error> = try {
+        let all_bufs: Vec<GroupBuf> = move prior_bufs
+        let multi_pass: bool = jobs.any(|j: MergeJob| -> bool { j.passes > 1 })
+        let c: view Context = cx
+        if !multi_pass {
+            let turn: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let lanes: Vec<u64> = [l for l in 0..lane_count]
+            let got: Vec<Result<GroupBuf, Error>> = if lane_count <= 1 {
+                let buf = GroupBuf {}
+                let r: Result<GroupBuf, Error> = try {
+                    for j in jobs {
+                        if o.is_shut() { fail .Disk { what: "the rows can't be written" } }
+                        let m: Merged = c.merge_saved(p, ws, j, specs, place, names, false)?
+                        buf.feed(c, plan, o, move m.cols, m.n, m.own, false)?
+                    }
+                    move buf
+                }
+                [move r]
+            } else {
+                std.tasks.par_map_dynamic<u64, Result<GroupBuf, Error>>(lanes, 1, |_l: u64| -> Result<GroupBuf, Error> {
+                    let buf = GroupBuf {}
+                    try {
+                        loop {
+                            if o.is_shut() { fail .Disk { what: "the rows can't be written" } }
+                            let idx: u64 = turn.fetch_add(1u64, .Relaxed)
+                            if idx >= jobs.len() { break }
+                            let m: Merged = c.merge_saved(p, ws, jobs[idx], specs, place, names, false)?
+                            buf.feed(c, plan, o, move m.cols, m.n, m.own, false)?
+                        }
+                        move buf
+                    }
+                })
+            }
+            for r in move got { all_bufs.push(r?) }
+        } else {
+            let done: Vec<Merged> = []
+            let buf = GroupBuf {}
+            while done.len() < jobs.len() {
+                if o.is_shut() { fail .Disk { what: "the rows can't be written" } }
+                let some: Vec<MergeJob> = jobs[done.len()..std.num.min(jobs.len(), done.len() + (if fit < cx.workers { fit } else { jobs.len() }))].to_vec()
+                let got: Vec<Merged> = std.tasks.par_map_dynamic<MergeJob, Merged>(some, 1, |j: MergeJob| -> Merged {
+                    c.merge_saved(p, ws, j, specs, place, names, false) catch { e => Merged { n: 0, part: .None, cols: [], own: [], chunks: [], error: .Some(e.clone()) } }
+                })
+                for m in move got {
+                    let x: Merged = move m
+                    if x.error is .Some(e) { fail e.clone() }
+                    let j: MergeJob = jobs[done.len()]
+                    if j.passes == 1 {
+                        buf.feed(c, plan, o, move x.cols, x.n, x.own, false)?
+                        done.push(Merged { n: 0, part: .None, cols: [], own: [], chunks: [], error: .None })
+                    } else if j.pass > 0 {
+                        let first: u64 = done.len() - j.pass
+                        if std.mem.replace<Option<Part>>(mut done[first].part, .None) is .Some(before) && x.part is .Some(part_o) {
+                            let sum: Part = move before
+                            sum.add_pass(part_o, specs)
+                            if j.pass + 1 == j.passes {
+                                let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut done[first].own, [])
+                                let fin: Merged = c.finish_merged(p, move sum, move own, j.piece, place, names, false)?
+                                buf.feed(c, plan, o, move fin.cols, fin.n, fin.own, false)?
+                            } else {
+                                done[first].part = .Some(move sum)
+                            }
+                        }
+                        done.push(Merged { n: 0, part: .None, cols: [], own: [], chunks: [], error: .None })
+                    } else {
+                        done.push(move x)
+                    }
+                }
+            }
+            all_bufs.push(move buf)
+        }
+        flush_group_leftovers(mut cx, plan, o, move all_bufs)?
+    }
+    cx.progs = [Prog.empty()]
+    result?
 }
 
 /// What columns take about once they are narrow.
@@ -630,7 +736,7 @@ pub fn Context.piece_plan(cx: Context, p: Pipeline, i: u64, poured: bool) -> (Ve
 
 /// Joins each piece in `probes` with the one of the build side in `built`, and runs what follows, piece by piece where
 /// the pipeline's end allows it and otherwise over all of it.
-pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>, given: Vec<u64>, cut: Option<Cut>, flags: Flags, outlet: Option<view Outlet> = .None) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>, given: Vec<u64>, cut: Option<Cut>, flags: Flags, outlet: Option<view Outlet> = .None, group_outlet: Option<view Outlet> = .None) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let .Join { join } = p.steps[i] else { fail wrong("a join was expected") }
     // The pieces that were joined while the probe side was read are done.
     let done: Vec<bool> = if cx.beside is .Some(b) { b.kept.clone() } else { [false for _ in built] }
@@ -649,7 +755,7 @@ pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>
     let keys: Vec<u64> = []
     for q in 0..join.keys.probe.len() { keys.push(KEY_ID + q) }
     let old: Vec<u64> = cx.refine(mut builds, join.keys.built, mut probes, keys, false, whole)?
-    let (steps, finish, last, whole_end) = cx.piece_plan(p, i, outlet is .Some(_))
+    let (steps, finish, last, whole_end) = cx.piece_plan(p, i, outlet is .Some(_) || group_outlet is .Some(_))
     // Rows that are only collected are cut at once. Groups never are.
     let at_once: bool = whole_end && last is .None
     let each: Option<Cut> = if at_once { cut.clone() } else { .None }
@@ -691,10 +797,10 @@ pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>
     }
     if at_once { return out }
     let left: Pipeline = match last {
-        .Some(end) => Pipeline { source: .Table { table: out[0] }, steps: [], finish: end.clone() },
-        .None => Pipeline { source: .Table { table: out[0] }, steps: p.steps[i + 1..].to_vec(), finish: p.finish.clone() },
+        .Some(end) => Pipeline { source: .Table { table: out[0] }, steps: [], finish: end.clone(), group_out: p.group_out.clone() },
+        .None => Pipeline { source: .Table { table: out[0] }, steps: p.steps[i + 1..].to_vec(), finish: p.finish.clone(), group_out: p.group_out.clone() },
     }
-    run_cut(mut cx, left, cut, flags, outlet)?
+    run_cut(mut cx, left, cut, flags, outlet, group_outlet)?
 }
 
 /// Splits a table so that rows with equal values in columns `by` end up in the same piece.
