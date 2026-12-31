@@ -285,6 +285,16 @@ priv fn union_to_slow(mut r: Runner, mut runner: exec.Rerun, mut done_parts: Vec
     }
 }
 
+/// Compiles `Cycle.keep` once for fast per-turn filtering and projection from `work_table` into `out_table`.
+priv fn build_keep_rerun(mut r: Runner, c: Cycle, work_table: u64, out_table: u64, out_ids: Vec<u64>, out_dicts: Vec<u64>, out_types: Vec<exec.Type>, pool: objstore.Pool) -> Option<exec.Rerun>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let pipe: Pipe = table_pipe(work_table)
+    with_filter(mut pipe, c.keep)
+    let exec_p: exec.Pipeline = pipe_to_collect(move pipe, out_ids)?
+    exec.Rerun.for_keep(mut r.ctx, work_table, out_table, out_dicts, out_types, move exec_p, pool.halted())?
+}
+
 /// Runs a `UNION ALL` or `UNION` recursion with a compiled step when repeatable. Returns `.None` to use the general loop.
 priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u64>, step_ids: Vec<u64>, c: Cycle, shared: Vec<Plan>, known: Vec<exec.Ex>, pool: objstore.Pool) -> Option<u64>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
@@ -294,6 +304,12 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
     let fixed_step: Plan = fixed.with_params(known)?
     if draws_in(fixed_step) { return .None }
     let col_types: Vec<exec.Type> = [r.columns[id].typ for id in ids]
+    let has_keep: bool = c.all && c.keep.len() > 0
+    let narrowed: bool = c.all && (has_keep || c.keep_ids is .Some(_))
+    let out_ids: Vec<u64> = if narrowed { c.keep_ids.clone() ?? ids.clone() } else { ids.clone() }
+    let keep_cols: Option<Vec<u64>> = if c.all && c.keep_ids is .Some(ks) {
+        .Some([k for k in 0..ids.len() if ks.contains(ids[k])])
+    } else { .None }
     let total: u64 = 0
     let kept: u64 = 0
     let prep: exec.Prepared = exec.Prepared { work: 0, out: 0, dicts: [], types: [] }
@@ -314,17 +330,27 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
         }
     } else {
         total = r.ctx.rows(base_table)
-        kept = if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), base_table, pool)? } else { total }
-        if c.limit is .Some(n) && kept >= n {
-            r.trace.push("recursion: 0 turns, $total rows")
-            restore(mut r, c, shared, known.clone())
-            return .Some(base_table)
+        if !narrowed {
+            kept = if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), base_table, pool)? } else { total }
+            if c.limit is .Some(n) && kept >= n {
+                r.trace.push("recursion: 0 turns, $total rows")
+                restore(mut r, c, shared, known.clone())
+                return .Some(base_table)
+            }
         }
-        let .Some(p) = r.ctx.prepare_rerun(base_table, ids, col_types) else { return .None }
+        let .Some(p) = r.ctx.prepare_rerun(base_table, ids, col_types, keep_cols, has_keep) else { return .None }
         prep = move p
     }
     let work_table: u64 = prep.work
     let out_table: u64 = prep.out
+    let keep_rr: Vec<exec.Rerun> = if has_keep {
+        let .Some(kr) = build_keep_rerun(mut r, c, work_table, out_table, out_ids, prep.out_dicts, prep.out_types, pool)? else {
+            r.ctx.empty(work_table)
+            r.ctx.empty(out_table)
+            return .None
+        }
+        [move kr]
+    } else { [] }
     let (step_body, is_distinct) = strip_top_distinct(fixed_step, step_ids)
     let step_pipe: Pipe = lower_repeatable(mut r, step_body, c.work, work_table, pool)?
     let .Some(exec_pipe) = pipe_to_collect(move step_pipe, step_ids) else {
@@ -346,6 +372,18 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
         return .None
     }
     if r.ctx.is_alone(base_table) { r.ctx.empty(base_table) }
+    if narrowed {
+        let first_kept: u64 = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { total }
+        kept = if c.reader is .Some(reader) {
+            if first_kept > 0 { rows_read(mut r, c, reader.view(), work_table, pool)? } else { 0 }
+        } else { first_kept }
+        if c.limit is .Some(n) && kept >= n {
+            r.ctx.empty(work_table)
+            r.trace.push("recursion: 0 turns, $total rows")
+            restore(mut r, c, shared, known.clone())
+            return .Some(out_table)
+        }
+    }
     let reader_rr: Vec<exec.Rerun> = build_reader_rerun(mut r, c, work_table, pool)?
     let m: exec.Mark = r.ctx.mark()
     let around: u64 = std.mem.replace<u64>(mut r.before_turns, m.tables)
@@ -364,6 +402,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
         if pool.stopped() { fail .Scan { error: .Cancelled } }
         turns += 1
         let added: u64 = 0
+        let added_out: u64 = 0
         let cur_work: u64 = work_table
         let fast_cap: u64 = if union_mode && runner.has_joins() && !runner.near_limit(r.ctx, pool.tight()) { MAX_JOIN_RERUN } else { exec.BATCH }
         if !slow && r.ctx.rows(work_table) <= fast_cap {
@@ -371,6 +410,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                 .Rows(n) => {
                     added = n
                     if union_mode {
+                        added_out = added
                         if added > 0 && runner.over_known_limit(r.ctx, pool.tight()) {
                             union_to_slow(mut r, mut runner, mut done_parts, out_table, work_table, .None, mut parts)?
                             slow = true
@@ -380,8 +420,14 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                             if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) { done_parts.push(part) }
                         }
                     } else if added > 0 {
+                        added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
+                        if runner.maybe_compact_work_dicts(mut r.ctx) {
+                            if has_keep { keep_rr[0].reset_caches() }
+                            if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                        }
                         if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
                             done_parts.push(part)
+                            if has_keep { keep_rr[0].reset_caches() }
                             if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
                         }
                     }
@@ -394,8 +440,14 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                         r.ctx.empty(raw_work)
                         r.ctx.empty(dedup)
                         if added > 0 {
+                            added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
+                            if runner.maybe_compact_work_dicts(mut r.ctx) {
+                                if has_keep { keep_rr[0].reset_caches() }
+                                if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                            }
                             if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
                                 done_parts.push(part)
+                                if has_keep { keep_rr[0].reset_caches() }
                                 if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
                             }
                         }
@@ -404,6 +456,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                         slow = true
                         let next_work: u64 = exec.set_op(mut r.ctx, .Except, raw_work, parts[0])?
                         added = r.ctx.rows(next_work)
+                        added_out = added
                         parts[0] = exec.set_op(mut r.ctx, .UnionAll, parts[0], next_work)?
                         parts.push(next_work)
                         parts = drop_turn(mut r, c, m, parts)
@@ -420,6 +473,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
             if !slow && !union_mode {
                 if runner.absorb_evicted(mut r.ctx) is .Some(part) {
                     done_parts.push(part)
+                    if has_keep { keep_rr[0].reset_caches() }
                     if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
                 }
             }
@@ -431,6 +485,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                 } else { .None }
                 if took is .Some(kept_n) {
                     added = kept_n
+                    added_out = added
                     if done_parts.len() == 0 { let _ = drop_turn(mut r, c, m, []) } else { r.ctx.empty(next_work) }
                     if added > 0 && runner.over_known_limit(r.ctx, pool.tight()) {
                         union_to_slow(mut r, mut runner, mut done_parts, out_table, work_table, .None, mut parts)?
@@ -447,6 +502,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                     }
                     let dedup: u64 = exec.set_op(mut r.ctx, .Except, next_work, parts[0])?
                     added = r.ctx.rows(dedup)
+                    added_out = added
                     parts[0] = exec.set_op(mut r.ctx, .UnionAll, parts[0], dedup)?
                     parts.push(dedup)
                     parts = drop_turn(mut r, c, m, parts)
@@ -461,8 +517,14 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                     runner.take_table(mut r.ctx, next_work)
                     if done_parts.len() == 0 { let _ = drop_turn(mut r, c, m, []) } else { r.ctx.empty(next_work) }
                     if added > 0 {
+                        added_out = if has_keep { keep_rr[0].filter_into_out(mut r.ctx, pool.halted())? } else { added }
+                        if runner.maybe_compact_work_dicts(mut r.ctx) {
+                            if has_keep { keep_rr[0].reset_caches() }
+                            if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
+                        }
                         if runner.maybe_spill(mut r.ctx, pool.tight())? is .Some(part) {
                             done_parts.push(part)
+                            if has_keep { keep_rr[0].reset_caches() }
                             if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
                         }
                     }
@@ -471,15 +533,36 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                         slow = true
                         for p in done_parts { parts.push(p) }
                         done_parts.clear()
-                        if r.ctx.rows(out_table) > 0 { parts.push(out_table) }
+                        if r.ctx.rows(out_table) > 0 || parts.len() == 0 { parts.push(out_table) }
                     }
-                    parts.push(next_work)
-                    while parts.len() > 1 {
-                        let z: u64 = parts[parts.len() - 1]
-                        let a: u64 = parts[parts.len() - 2]
-                        if r.ctx.rows(a) > 2 * r.ctx.rows(z) { break }
-                        parts.truncate(parts.len() - 2)
-                        parts.push(exec.set_op(mut r.ctx, .UnionAll, a, z)?)
+                    if narrowed {
+                        if added > 0 {
+                            let kept_turn: u64 = keep_turn(mut r, next_work, c, out_ids, pool)?
+                            added_out = r.ctx.rows(kept_turn)
+                            if added_out > 0 {
+                                if parts.len() == 1 && r.ctx.rows(parts[0]) == 0 { parts[0] = kept_turn }
+                                else {
+                                    parts.push(kept_turn)
+                                    while parts.len() > 1 {
+                                        let z: u64 = parts[parts.len() - 1]
+                                        let a: u64 = parts[parts.len() - 2]
+                                        if r.ctx.rows(a) > 2 * r.ctx.rows(z) { break }
+                                        parts.truncate(parts.len() - 2)
+                                        parts.push(exec.set_op(mut r.ctx, .UnionAll, a, z)?)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        added_out = added
+                        parts.push(next_work)
+                        while parts.len() > 1 {
+                            let z: u64 = parts[parts.len() - 1]
+                            let a: u64 = parts[parts.len() - 2]
+                            if r.ctx.rows(a) > 2 * r.ctx.rows(z) { break }
+                            parts.truncate(parts.len() - 2)
+                            parts.push(exec.set_op(mut r.ctx, .UnionAll, a, z)?)
+                        }
                     }
                     parts.push(next_work)
                     parts = drop_turn(mut r, c, m, parts)
@@ -491,7 +574,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
         }
         total += added
         if c.reader is .Some(reader) {
-            if added > 0 {
+            if added_out > 0 {
                 if !slow && added <= exec.BATCH && reader_rr.len() > 0 {
                     kept += reader_rr[0].count(mut r.ctx, pool.halted())?
                 } else {
@@ -506,6 +589,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                         } else {
                             if runner.absorb_evicted(mut r.ctx) is .Some(part) {
                                 done_parts.push(part)
+                                if has_keep { keep_rr[0].reset_caches() }
                                 if reader_rr.len() > 0 { reader_rr[0].reset_caches() }
                             }
                             if done_parts.len() == 0 { let _ = drop_turn(mut r, c, m, []) }
@@ -513,7 +597,7 @@ priv fn recurse_repeated(mut r: Runner, base_table: u64, fixed: Plan, ids: Vec<u
                     }
                 }
             }
-        } else { kept += added }
+        } else { kept += added_out }
     }
     r.trace.push("recursion: $turns turns, $total rows")
     r.before_turns = around
