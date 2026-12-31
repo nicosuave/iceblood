@@ -74,6 +74,7 @@ pgwire/run.py
 pgwire/differential.py
 pgwire/drivers.py
 server/streamed.py 1 15
+server/uploads.py
 server/numbered.py
 server/wakeups.py 400
 python/check.py

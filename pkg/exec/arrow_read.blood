@@ -25,6 +25,9 @@ pub struct ArrowReader {
     priv dicts: Vec<DecodedDict>,
     priv lz4: lz4.DecompressScratch,
     priv zstd: std.compress.zstd.DecompressScratch,
+    priv max_unpacked: u64 = MAX_UNPACKED_BYTES,
+    priv max_out: u64 = MAX_BATCH_OUT_BYTES,
+    priv dict_bytes: u64 = 0,
 }
 
 /// Decoded schema field from an Arrow Schema FlatBuffer.
@@ -54,16 +57,22 @@ priv enum WireType {
     Float32
     Float64
     Date32
+    Date64
+    Time32S
+    Time32Ms
     Time64Us
     Time64Ns
     Timestamp { unit: arrow.TimeUnit, tz: bool }
     IntervalMdn
+    Decimal32 { precision: u8, scale: i8 }
+    Decimal64 { precision: u8, scale: i8 }
     Decimal128 { precision: u8, scale: i8 }
     Utf8
     LargeUtf8
     Utf8View
     Binary
     LargeBinary
+    BinaryView
     FixedSizeBinary { width: u64 }
     List { item: std.Box<WireField> }
     LargeList { item: std.Box<WireField> }
@@ -122,6 +131,8 @@ priv struct BatchCursor {
     priv room: u64,
     /// Remaining decoded output allocation budget for this batch.
     priv out_room: u64,
+    /// Configured output allocation limit for error reporting.
+    priv out_limit: u64,
 }
 
 // FlatBuffer MessageHeader discriminants
@@ -205,7 +216,7 @@ priv fn add_checked(a: u64, b: u64) -> u64 fails { Error } {
 /// Charges `bytes` of decoded output memory against the batch's output budget BEFORE allocating.
 priv fn charge_out(mut cur: BatchCursor, bytes: u64) fails { Error } {
     if bytes > cur.out_room {
-        fail bad_overflow("decoded batch output exceeds ${MAX_BATCH_OUT_BYTES} byte limit")
+        fail bad_overflow("decoded batch output exceeds ${cur.out_limit} byte limit")
     }
     cur.out_room -= bytes
 }
@@ -275,6 +286,51 @@ pub fn ArrowReader.enums(r: ArrowReader) -> Vec<Vec<str>> { r.enums.clone() }
 /// Whether each column in the schema allows NULLs.
 pub fn ArrowReader.nullable(r: ArrowReader) -> Vec<bool> { [s.field.nullable for s in r.specs] }
 
+/// Caps per-batch decompressed buffer bytes and decoded output/dictionary bytes (clamped to the
+/// built-in safety ceilings).
+pub fn ArrowReader.with_limits(move r: ArrowReader, max_unpacked: u64, max_out: u64) -> ArrowReader {
+    let out: ArrowReader = move r
+    out.max_unpacked = std.num.min(max_unpacked, MAX_UNPACKED_BYTES)
+    out.max_out = std.num.min(max_out, MAX_BATCH_OUT_BYTES)
+    out
+}
+
+/// Canonical `iceblood:type` metadata tags for each top-level column (including nested inner fields),
+/// used to verify schema equality across upload parts.
+pub fn ArrowReader.sql_type_tags(r: ArrowReader) -> Vec<str> {
+    [wire_field_sql_tag(s.field) for s in r.specs]
+}
+
+priv fn wire_field_sql_tag(f: WireField) -> str {
+    let base: str = ascii_upper(f.sql_type.trim())
+    match f.typ {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { entries: item } => "$base[${wire_field_sql_tag(item.view())}]",
+        .Struct { fields } => "$base{${std.text.join(["${x.name}:${wire_field_sql_tag(x)}" for x in fields], ",")}}",
+        .Dictionary { value, .. } => wire_field_sql_tag(WireField { typ: value.view().to_owned(), ..f.clone() }),
+        _ => base,
+    }
+}
+
+priv fn dict_entry_bytes(col: Col, words: parquet.StrTable, raw_nested: Option<RawNode>) -> u64 {
+    let b: u64 = col.bytes() + words.size()
+    if raw_nested is .Some(n) { b + raw_node_bytes(n) } else { b }
+}
+
+priv fn raw_node_bytes(n: RawNode) -> u64 {
+    let b: u64 = n.valid.len() * 8
+    match n.kind {
+        .Null => b
+        .Scalar { col, words } => b + col.bytes() + words.size()
+        .List { offsets, child, .. } => b + offsets.len() * 8 + raw_node_bytes(child.view())
+        .Struct { children } => {
+            for c in children { b += raw_node_bytes(c) }
+            b
+        }
+        .Variant { meta_col, meta_words, val_col, val_words } => b + meta_col.bytes() + meta_words.size() + val_col.bytes() + val_words.size()
+        .Dict { keys, target } => b + keys.len() * 8 + raw_node_bytes(target.view())
+    }
+}
+
 /// A dictionary batch of stream `stream`; later ones with the same id replace it.
 pub fn ArrowReader.dictionary(mut r: ArrowReader, message: [u8], stream: u64) fails { Error } {
     let parsed: Option<arrow.EncapsulatedMessage> = arrow.parse_encapsulated_message(message, 0, READ_OPTS) catch { e => fail map_arrow_err(e) }
@@ -289,16 +345,24 @@ pub fn ArrowReader.dictionary(mut r: ArrowReader, message: [u8], stream: u64) fa
     let data_opt: Option<arrow.FbTable> = hdr.get_table(6) catch { e => fail map_arrow_err(e) }
     let .Some(data) = data_opt else { fail bad_arrow("DictionaryBatch missing data RecordBatch") }
     let .Some(wt) = lookup_dict_type(r.dict_types, id) else { fail bad_arrow("dictionary id $id not declared in schema") }
-    let (rows_n, cursor) = open_batch_cursor(data, m.body_start, m.body_len, stream)?
+    let (rows_n, cursor) = open_batch_cursor(data, m.body_start, m.body_len, stream, r.max_unpacked, r.max_out)?
     let f = WireField { name: "", typ: wt.clone(), nullable: true }
     let (col, words, raw_nested): (Col, parquet.StrTable, Option<RawNode>) = decode_dict_values(mut r, message, mut cursor, f, rows_n)?
+    let new_bytes: u64 = dict_entry_bytes(col, words, raw_nested)
     let entry = DecodedDict { stream: stream, id: id, col: move col, words: move words, raw_nested: move raw_nested }
     for i in 0..r.dicts.len() {
         if r.dicts[i].stream == stream && r.dicts[i].id == id {
+            let old_bytes: u64 = dict_entry_bytes(r.dicts[i].col, r.dicts[i].words, r.dicts[i].raw_nested)
+            let next_total: u64 = add_checked(std.u64.saturating_sub(r.dict_bytes, old_bytes), new_bytes)?
+            if next_total > r.max_out { fail bad_overflow("retained dictionary bytes exceed ${r.max_out} byte limit") }
+            r.dict_bytes = next_total
             r.dicts[i] = move entry
             return
         }
     }
+    let next_total: u64 = add_checked(r.dict_bytes, new_bytes)?
+    if next_total > r.max_out { fail bad_overflow("retained dictionary bytes exceed ${r.max_out} byte limit") }
+    r.dict_bytes = next_total
     r.dicts.push(move entry)
 }
 
@@ -311,7 +375,7 @@ pub fn ArrowReader.batch(mut r: ArrowReader, message: [u8], stream: u64) -> (Row
     let root: arrow.FbTable = arrow.FbTable.root(message[m.fb_start..m.fb_start + m.fb_len]) catch { e => fail map_arrow_err(e) }
     let rb_opt: Option<arrow.FbTable> = root.get_table(8) catch { e => fail map_arrow_err(e) }
     let .Some(rb) = rb_opt else { fail bad_arrow("RecordBatch missing header") }
-    let (rows_n, cursor) = open_batch_cursor(rb, m.body_start, m.body_len, stream)?
+    let (rows_n, cursor) = open_batch_cursor(rb, m.body_start, m.body_len, stream, r.max_unpacked, r.max_out)?
     let ncols: u64 = r.specs.len()
     let cols: Vec<Col> = Vec.with_capacity<Col>(ncols)
     let dicts: Vec<parquet.StrTable> = Vec.with_capacity<parquet.StrTable>(ncols)
@@ -502,7 +566,7 @@ priv fn decode_wire_type(ft: arrow.FbTable, tag: u8, move children: Vec<WireFiel
         TAG_UNION => fail bad_type("Union")
         TAG_DURATION => fail bad_type("Duration")
         TAG_RUN_END_ENCODED => fail bad_type("RunEndEncoded")
-        TAG_BINARY_VIEW => fail bad_type("BinaryView")
+        TAG_BINARY_VIEW => .BinaryView
         TAG_LIST_VIEW => fail bad_type("ListView")
         TAG_LARGE_LIST_VIEW => fail bad_type("LargeListView")
         _ => fail bad_type("ArrowType($tag)"),
@@ -547,6 +611,14 @@ priv fn decode_decimal_type(ft: arrow.FbTable) -> WireType fails { Error } {
     let prec: i32 = tt.get_i32(4, 0) catch { e => fail map_arrow_err(e) }
     let scale: i32 = tt.get_i32(6, 0) catch { e => fail map_arrow_err(e) }
     let bw: i32 = tt.get_i32(8, 128) catch { e => fail map_arrow_err(e) }
+    if bw == 32 {
+        if prec < 1 || prec > 9 || scale < 0 || scale > prec { fail bad_type("Decimal32($prec, $scale)") }
+        return .Decimal32 { precision: prec.to_u8(), scale: scale.to_i8() }
+    }
+    if bw == 64 {
+        if prec < 1 || prec > 18 || scale < 0 || scale > prec { fail bad_type("Decimal64($prec, $scale)") }
+        return .Decimal64 { precision: prec.to_u8(), scale: scale.to_i8() }
+    }
     if bw != 128 { fail bad_type("Decimal$bw") }
     if prec < 1 || prec > 38 || scale < 0 || scale > prec { fail bad_type("Decimal128($prec, $scale)") }
     .Decimal128 { precision: prec.to_u8(), scale: scale.to_i8() }
@@ -558,7 +630,7 @@ priv fn decode_date_type(ft: arrow.FbTable) -> WireType fails { Error } {
     let unit: i16 = tt.get_i16(4, 1) catch { e => fail map_arrow_err(e) }
     match unit {
         0 => .Date32
-        1 => fail bad_type("Date64")
+        1 => .Date64
         _ => fail bad_type("Date($unit)"),
     }
 }
@@ -575,7 +647,11 @@ priv fn decode_time_type(ft: arrow.FbTable) -> WireType fails { Error } {
             _ => fail bad_type("Time64($unit)"),
         }
     } else if bw == 32 {
-        fail bad_type("Time32($unit)")
+        match unit {
+            .Second => .Time32S
+            .Millisecond => .Time32Ms
+            _ => fail bad_type("Time32($unit)"),
+        }
     } else {
         fail bad_type("Time($bw, $unit)")
     }
@@ -648,7 +724,7 @@ priv fn is_wire_text(wt: WireType) -> bool {
 
 /// Whether `wt` is a Binary Arrow type (directly or via Dictionary).
 priv fn is_wire_binary(wt: WireType) -> bool {
-    match unwrap_dict(wt) { .Binary | .LargeBinary => true, _ => false }
+    match unwrap_dict(wt) { .Binary | .LargeBinary | .BinaryView => true, _ => false }
 }
 
 /// Default `exec.Type` for a non-nested Arrow wire type (ignoring `iceblood:type`).
@@ -666,8 +742,8 @@ priv fn default_scalar_type(wt: WireType) -> Option<Type> {
         .UInt64 => .Some(.Whole(.U64))
         .Float32 => .Some(.Single)
         .Float64 => .Some(.Double)
-        .Date32 => .Some(.Date)
-        .Time64Us => .Some(.Time)
+        .Date32 | .Date64 => .Some(.Date)
+        .Time32S | .Time32Ms | .Time64Us => .Some(.Time)
         .Time64Ns => .Some(.TimeNs)
         .Timestamp { unit, tz } => .Some(match unit {
             .Second => if tz { .TimestampTz } else { .TimestampS }
@@ -676,9 +752,9 @@ priv fn default_scalar_type(wt: WireType) -> Option<Type> {
             .Nanosecond => if tz { .TimestampTzNs } else { .TimestampNs }
         })
         .IntervalMdn => .Some(.Interval)
-        .Decimal128 { precision, scale } => .Some(.Decimal { precision: precision.to_u32(), scale: scale.to_u32() })
+        .Decimal32 { precision, scale } | .Decimal64 { precision, scale } | .Decimal128 { precision, scale } => .Some(.Decimal { precision: precision.to_u32(), scale: scale.to_u32() })
         .Utf8 | .LargeUtf8 | .Utf8View => .Some(.Text)
-        .Binary | .LargeBinary => .Some(.Blob)
+        .Binary | .LargeBinary | .BinaryView => .Some(.Blob)
         .FixedSizeBinary { width } => .Some(if width == 16 { .Uuid } else { .Blob })
         _ => .None,
     }
@@ -894,7 +970,7 @@ priv fn parse_quoted_list(inner: str) -> Option<Vec<str>> {
 // RecordBatch Cursor & Buffer Decompression
 // ---------------------------------------------------------------------------
 
-priv fn open_batch_cursor(rb: arrow.FbTable, body: u64, body_len: u64, stream: u64) -> (u64, BatchCursor) fails { Error } {
+priv fn open_batch_cursor(rb: arrow.FbTable, body: u64, body_len: u64, stream: u64, max_unpacked: u64, max_out: u64) -> (u64, BatchCursor) fails { Error } {
     let rows_i: i64 = rb.get_i64(4, 0) catch { e => fail map_arrow_err(e) }
     if rows_i < 0 || rows_i.to_u64() > MAX_BATCH_ROWS { fail bad_arrow("RecordBatch row count out of range: $rows_i") }
     let comp_opt: Option<arrow.FbTable> = rb.get_table(10) catch { e => fail map_arrow_err(e) }
@@ -927,8 +1003,9 @@ priv fn open_batch_cursor(rb: arrow.FbTable, body: u64, body_len: u64, stream: u
         body_len: body_len,
         codec: codec,
         stream: stream,
-        room: MAX_UNPACKED_BYTES,
-        out_room: MAX_BATCH_OUT_BYTES,
+        room: max_unpacked,
+        out_room: max_out,
+        out_limit: max_out,
     }
     (rows_i.to_u64(), move cursor)
 }
@@ -1107,7 +1184,10 @@ priv fn decode_scalar_wire(mut r: ArrowReader, message: [u8], mut cur: BatchCurs
         .Int16 => decode_fixed_int(mut r, message, mut cur, 2, true, n, nulls, move valid, kept)?
         .Int32 => decode_fixed_int(mut r, message, mut cur, 4, true, n, nulls, move valid, kept)?
         .Date32 => decode_date_col(mut r, message, mut cur, n, nulls, move valid, kept, f.name)?
+        .Date64 => decode_date64_col(mut r, message, mut cur, n, nulls, move valid, kept, f.name)?
         .Int64 | .Float64 => decode_bulk_i64(mut r, message, mut cur, n, nulls, move valid, kept)?
+        .Time32S => decode_time32_col(mut r, message, mut cur, n, nulls, move valid, kept, 1_000_000, f.name)?
+        .Time32Ms => decode_time32_col(mut r, message, mut cur, n, nulls, move valid, kept, 1000, f.name)?
         .Time64Us => decode_time_col(mut r, message, mut cur, n, nulls, move valid, kept, DAY_MICROS, "TIME", f.name)?
         .Time64Ns => decode_time_col(mut r, message, mut cur, n, nulls, move valid, kept, DAY_NANOS, "TIME_NS", f.name)?
         .UInt8 => decode_fixed_int(mut r, message, mut cur, 1, false, n, nulls, move valid, kept)?
@@ -1116,13 +1196,16 @@ priv fn decode_scalar_wire(mut r: ArrowReader, message: [u8], mut cur: BatchCurs
         .UInt64 => decode_u64_col(mut r, message, mut cur, n, nulls, move valid, kept)?
         .Float32 => decode_f32_col(mut r, message, mut cur, n, nulls, move valid, kept)?
         .Timestamp { unit, .. } => decode_timestamp_col(mut r, message, mut cur, unit, n, nulls, move valid, kept, f.name)?
+        .Decimal32 { precision, .. } => decode_decimal_narrow_col(mut r, message, mut cur, 4, precision.to_u32(), n, nulls, move valid, kept, f.name)?
+        .Decimal64 { precision, .. } => decode_decimal_narrow_col(mut r, message, mut cur, 8, precision.to_u32(), n, nulls, move valid, kept, f.name)?
         .Decimal128 { precision, scale } => decode_decimal128_col(mut r, message, mut cur, precision.to_u32(), scale.to_u32(), logical, n, nulls, move valid, kept, f.name)?
         .IntervalMdn => decode_interval_col(mut r, message, mut cur, n, nulls, move valid, kept, f.name)?
         .Utf8 => decode_var_bytes_col(mut r, message, mut cur, false, true, n, nulls, move valid, kept, f.name)?
         .LargeUtf8 => decode_var_bytes_col(mut r, message, mut cur, true, true, n, nulls, move valid, kept, f.name)?
         .Binary => decode_var_bytes_col(mut r, message, mut cur, false, false, n, nulls, move valid, kept, f.name)?
         .LargeBinary => decode_var_bytes_col(mut r, message, mut cur, true, false, n, nulls, move valid, kept, f.name)?
-        .Utf8View => decode_utf8_view_col(mut r, message, mut cur, n, nulls, move valid, kept, f.name)?
+        .Utf8View => decode_var_view_col(mut r, message, mut cur, true, n, nulls, move valid, kept, f.name)?
+        .BinaryView => decode_var_view_col(mut r, message, mut cur, false, n, nulls, move valid, kept, f.name)?
         .FixedSizeBinary { width } => decode_fsb_col(mut r, message, mut cur, width, n, nulls, move valid, kept)?
         _ => fail bad_type("unexpected nested type in scalar decoder for \"${f.name}\""),
     }
@@ -1163,6 +1246,55 @@ priv fn decode_date_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor,
         let (lo, hi) = minmax_i64(col.vals, n)
         if lo < 0 - FAR_DAY || hi > FAR_DAY {
             fail bad_overflow("column \"$col_name\" DATE value out of range")
+        }
+    }
+    (move col, move words)
+}
+
+priv const ARROW_DAY_MS: i64 = 86_400_000
+
+priv fn decode_date64_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type, col_name: str) -> (Col, parquet.StrTable) fails { Error } {
+    let (col, words) = decode_bulk_i64(mut r, message, mut cur, n, nulls, move valid, kept)?
+    for i in 0..n {
+        if nulls && !bit(col.valid, i) { continue }
+        let ms: i64 = col.vals[i]
+        if ms % ARROW_DAY_MS != 0 {
+            fail bad_overflow("column \"$col_name\" DATE64 value has a time of day")
+        }
+        let days: i64 = ms / ARROW_DAY_MS
+        if days < 0 - FAR_DAY || days > FAR_DAY {
+            fail bad_overflow("column \"$col_name\" DATE64 value out of range")
+        }
+        col.vals[i] = days
+    }
+    (move col, move words)
+}
+
+priv fn decode_time32_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type, scale: i64, col_name: str) -> (Col, parquet.StrTable) fails { Error } {
+    let (col, words) = decode_fixed_int(mut r, message, mut cur, 4, true, n, nulls, move valid, kept)?
+    let max_raw: i64 = DAY_MICROS / scale
+    for i in 0..n {
+        if nulls && !bit(col.valid, i) { continue }
+        let v: i64 = col.vals[i]
+        if v < 0 || v > max_raw {
+            fail bad_overflow("column \"$col_name\" TIME32 value out of range")
+        }
+        col.vals[i] = v * scale
+    }
+    (move col, move words)
+}
+
+priv fn decode_decimal_narrow_col(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, width: u64, precision: u32, n: u64, nulls: bool, move valid: Vec<u64>, kept: Type, col_name: str) -> (Col, parquet.StrTable) fails { Error } {
+    let (col, words) = if width == 4 {
+        decode_fixed_int(mut r, message, mut cur, 4, true, n, nulls, move valid, kept)?
+    } else {
+        decode_bulk_i64(mut r, message, mut cur, n, nulls, move valid, kept)?
+    }
+    if n > 0 {
+        let (lo, hi) = minmax_i64(col.vals, n)
+        let limit: i64 = pow10(precision)
+        if lo <= 0 - limit || hi >= limit {
+            fail bad_overflow("column \"$col_name\" value out of range for DECIMAL($precision)")
         }
     }
     (move col, move words)
@@ -1544,8 +1676,8 @@ priv fn decode_var_bytes_col(
     (Col { typ: kept, vals: move vals, nulls: true, valid: move valid }, move tbl)
 }
 
-priv fn decode_utf8_view_col(
-    mut r: ArrowReader, message: [u8], mut cur: BatchCursor, n: u64,
+priv fn decode_var_view_col(
+    mut r: ArrowReader, message: [u8], mut cur: BatchCursor, check_utf8: bool, n: u64,
     nulls: bool, move valid: Vec<u64>, kept: Type, col_name: str,
 ) -> (Col, parquet.StrTable) fails { Error } {
     let vb: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, 16)?)?
@@ -1562,9 +1694,9 @@ priv fn decode_utf8_view_col(
     for i in 0..n {
         if nulls && !bit(valid, i) { continue }
         let s: [u8] = utf8_view_slice(views, i, vbufs, message)?
-        if !std.bytes.is_valid_utf8(s) { fail bad_arrow("column \"$col_name\" contains invalid UTF-8") }
+        if check_utf8 && !std.bytes.is_valid_utf8(s) { fail bad_arrow("column \"$col_name\" contains invalid UTF-8") }
         total_bytes = add_checked(total_bytes, s.len())?
-        if total_bytes > cur.out_room { fail bad_overflow("Utf8View total string bytes exceed limit") }
+        if total_bytes > cur.out_room { fail bad_overflow("BinaryView/Utf8View total bytes exceed limit") }
         non_null += 1
     }
     charge_out(mut cur, add_checked(total_bytes, add_checked(mul_checked(non_null, 8)?, mul_checked(n, 8)?)?)?)?

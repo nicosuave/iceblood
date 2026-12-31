@@ -33,6 +33,10 @@ pub struct Site {
     priv threads: Threads,
     /// Bytes that connections gather for bodies. See [[BODIES]].
     priv bodies: std.sync.Atomic<u64>,
+    /// Per-client in-flight body bytes so one client cannot exhaust [[BODIES]].
+    priv client_bodies: std.sync.Mutex<Map<u64, u64>>,
+    /// Upload byte/part/name budget tracker across open transactions.
+    priv uploads: std.sync.Mutex<UploadLedger>,
     /// Whether clients wait to connect because there are too many. Connections are closed after an answer then: see [[welcome]].
     priv full: std.sync.Atomic<bool>,
     /// Clients that keep an answer waiting.
@@ -100,7 +104,7 @@ priv fn caller_binding(r: Request) -> str { if r.caller is .Some(ctx) { ctx.bind
 
 /// Whether to go on with a request whose head has come. If not, the client was told why and the connection must
 /// close: a refused client's body isn't worth waiting for, and one that isn't let in gets no second try for free.
-priv fn admit(mut c: Conn, mut d: Desk, s: Site, mut r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+priv fn admit(mut c: Conn, mut d: Desk, s: Site, mut r: Request) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost } {
     if !s.cfg.engine && (asks_for_metadata(s.cfg, r) || is_public_auth_route(r)) {
         return let_in(mut c, mut d, s, r)?
     }
@@ -134,7 +138,7 @@ priv fn admit(mut c: Conn, mut d: Desk, s: Site, mut r: Request) -> bool needs {
         send_fault(mut c, mut d, fault(401, "28000", "only /mcp takes tokens of the provider of --oauth-issuer"), true)?
         return false
     }
-    if !s.cfg.engine && !is_mcp && !is_exchange_auth_route(r) && ctx.is_authenticated() {
+    if !s.cfg.engine && !is_mcp && !is_exchange_auth_route(r) && !is_upload_path(r) && ctx.is_authenticated() {
         let need_tx: bool = r.path.len() >= 2 && r.path[0] == "v1" && r.path[1] == "transaction"
         let scope_ok: bool = if need_tx { ctx.can_transact() } else { ctx.can_read() }
         if !scope_ok {
@@ -143,20 +147,52 @@ priv fn admit(mut c: Conn, mut d: Desk, s: Site, mut r: Request) -> bool needs {
         }
     }
     r.caller = .Some(ctx)
+    if !s.cfg.engine && is_upload_path(r) {
+        if !admit_upload(mut c, mut d, s, r)? { return false }
+    }
     let_in(mut c, mut d, s, r)?
 }
 
 /// Makes room for the body of a request from somebody who may send one.
 priv fn let_in(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let client_key: u64 = 0
+    if !s.cfg.engine && r.body_len > 0 {
+        let key: u64 = party_of(Caller { owner: caller_binding(r), address: c.client.address })
+        let key_nonzero: u64 = if key == 0 { 1 } else { key }
+        let ok_client: bool = s.client_bodies.with(|mut m: Map<u64, u64>| -> bool {
+            let cur: u64 = (try m.get(key_nonzero)).ok() ?? 0
+            if r.body_len > CLIENT_BODIES || cur > CLIENT_BODIES - r.body_len { return false }
+            m.insert(key_nonzero, cur + r.body_len)
+            true
+        })
+        if !ok_client {
+            give_upload_reserve(s, mut c)
+            send_fault(mut c, mut d, fault(503, "53300", "too many concurrent request bodies from this client"), true)?
+            return false
+        }
+        client_key = key_nonzero
+    }
     if s.bodies.fetch_add(r.body_len, .AcqRel) + r.body_len > BODIES {
         let _ = s.bodies.fetch_sub(r.body_len, .AcqRel)
+        if client_key != 0 { release_client_body(s, client_key, r.body_len) }
+        give_upload_reserve(s, mut c)
         send_fault(mut c, mut d, fault(503, "53300", "too many queries at once"), true)?
         return false
     }
     c.room = r.body_len
+    c.body_client = client_key
     c.known = true
     if r.expects && c.rx.len() < r.body_len { c.send(mut d.poller, "HTTP/1.1 100 Continue\r\n\r\n", "")? }
     true
+}
+
+priv fn release_client_body(s: Site, key: u64, bytes: u64) {
+    if key == 0 || bytes == 0 { return }
+    s.client_bodies.with(|mut m: Map<u64, u64>| {
+        let cur: u64 = (try m.get(key)).ok() ?? 0
+        let next: u64 = std.u64.saturating_sub(cur, bytes)
+        if next == 0 { let _ = m.remove(key) } else { m.insert(key, next) }
+    })
 }
 
 /// Answers one request, whose head is already taken from `rx` and whose body is all there. Returns whether
@@ -271,12 +307,18 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
         if s.fronts() && (p[1] == "namespaces" || p[1] == "tables") { return front_pass(mut c, mut d, s, r, "")? }
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         match p[1] {
-            "server" => out.push_str(std.json.encode(sqlwire.Info {
-                name: "iceblood", version: version.NUMBER.clone(), commit: version.commit(), protocol: 1,
-                codecs: ["lz4", "zstd"], max_streams: MAX_STREAMS.to_i64(), parameters: true,
-                transactions: s.fronts() && s.cfg.max_transactions > 0,
-                features: ["types", "estimates"],
-            })),
+            "server" => {
+                let has_tx: bool = s.fronts() && s.cfg.max_transactions > 0
+                let features: Vec<str> = if has_tx { ["types", "estimates", "uploads"] } else { ["types", "estimates"] }
+                let max_up: Option<u64> = if has_tx { .Some(s.cfg.max_upload_bytes) } else { .None }
+                out.push_str(std.json.encode(sqlwire.Info {
+                    name: "iceblood", version: version.NUMBER.clone(), commit: version.commit(), protocol: 1,
+                    codecs: ["lz4", "zstd"], max_streams: MAX_STREAMS.to_i64(), parameters: true,
+                    transactions: has_tx,
+                    features: move features,
+                    max_upload_bytes: max_up,
+                }))
+            }
             "namespaces" => push_names(mut out, "namespaces", list(d, s, r, r.param("parent"), false)?),
             "tables" => push_names(mut out, "tables", list(d, s, r, r.param("namespace"), true)?),
             _ => fail fault(404, "08P01", "there is nothing here"),
@@ -288,6 +330,12 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
         if !(r.method is .Post) { fail wrong_method() }
         let how: Step = if p[2] == "commit" { .Commit } else { .Rollback }
         return if s.fronts() { front_end(mut c, mut d, s, r, how == .Commit)? } else { engine_transaction(mut c, mut d, s, r, how)? }
+    }
+    if p[1] == "upload" {
+        match parse_upload_route(r)? {
+            .Put { name, part } => return if s.fronts() { front_upload(mut c, mut d, s, r, body, name, part)? } else { engine_upload(mut c, mut d, s, r, body, name, part)? },
+            .Drop { name } => return if s.fronts() { front_delete_upload(mut c, mut d, s, r, name)? } else { engine_delete_upload(mut c, mut d, s, r, name)? },
+        }
     }
     if p[1] != "query" || p.len() > 4 { fail fault(404, "08P01", "there is nothing here") }
     let id: str = p[2].clone()

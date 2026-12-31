@@ -26,12 +26,14 @@ where they say something.
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
 | `POST /v1/transaction` | Begins a transaction: `{"id":"ID","idle_seconds":60}` |
 | `POST /v1/transaction/commit`, `POST /v1/transaction/rollback` | Ends the transaction named by `Iceblood-Transaction`: `{}` |
+| `POST /v1/upload/NAME/N` | Stages part `N` (from `0`) of Arrow IPC upload `NAME` inside the transaction named by `Iceblood-Transaction`: `{"rows":R,"parts":N+1}` |
+| `DELETE /v1/upload/NAME` | Deletes staged upload `NAME` and frees its disk space and byte counters inside `Iceblood-Transaction`: `204` (`404` if unknown) |
 | `POST /mcp` | The [Model Context Protocol](mcp.md), a protocol of its own: errors are JSON-RPC's, except those for the token and the origin |
 | `GET /v1/auth/whoami` | The [caller](authentication.md): `{"principal_id":"local~ana","subject":"ana","provider":"local","scopes":["query:execute"],…}` |
 | `POST /auth/token` | A [short-lived token](authentication.md#short-lived-tokens) for the credential that the request has: `{"access_token":"…","token_type":"Bearer","expires_in":60,"expires_at":1767052800}` |
 | `POST /auth/temporary-password` | A [user and a password](authentication.md#temporary-passwords) for a few minutes: `{"username":"tmp_…","password":"…","expires_in":300,"expires_at":1767053040}` |
 | `POST /auth/browser/start`, `GET /auth/browser/callback`, `POST /auth/browser/token` | What [`iceblood login`](authentication.md#signing-in-with-a-browser) uses |
-| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","commit":"15bc42b0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true,"transactions":false,"features":["types","estimates"]}` |
+| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","commit":"15bc42b0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true,"transactions":false,"features":["types","estimates"]}` (with `--allow-writes`, `"features"` also includes `"uploads"` and `"max_upload_bytes"` reports `--max-upload-bytes`) |
 
 Bodies are UTF-8. A namespace of several parts is written with `%1F` between them, as in Iceberg's
 REST catalogs, and each part is percent-encoded. A table's own schema is that of
@@ -46,7 +48,7 @@ REST catalogs, and each part is percent-encoded. A table's own schema is that of
 | `Accept: application/vnd.apache.arrow.stream; codecs="zstd, lz4"` | The compression the client can read, best first. Without `codecs`, buffers aren't compressed |
 | `Iceblood-Max-Streams: 8` | How many streams the client will read side by side. 1 when absent |
 | `Iceblood-Query-Id: ID` | An id for the query, chosen by the client so that it can cancel before the answer starts. 1 to 64 letters, digits, `-` and `_`, and hard to guess: an id is a key to its result. The server makes one when absent |
-| `Iceblood-Transaction: ID` | Runs the request in this transaction. Applies to `/v1/query`, `/v1/schema`, `/v1/namespaces` and `/v1/tables` |
+| `Iceblood-Transaction: ID` | Runs the request in this transaction. Applies to `/v1/query`, `/v1/schema`, `/v1/namespaces`, `/v1/tables`, and `/v1/upload` |
 | `Iceblood-Profile: 1` | Records the query's profile, for `GET /v1/query/ID/profile` |
 | `Iceblood-Types: sql` | Adds `iceblood:type` field metadata on `POST /v1/query` and `POST /v1/schema` wherever the SQL type differs from the Arrow type's default meaning below (including nested inner fields). Absent by default, leaving wire bytes unchanged |
 | `traceparent`, `tracestate` | The client's span, as in [W3C Trace Context](https://www.w3.org/TR/trace-context/). The server's spans go under it when it [exports traces](tracing.md) |
@@ -107,6 +109,18 @@ curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
 - **Lost statement response**: A statement that may write and whose response is lost may or may not be part of the transaction, so roll it
   back. The ADBC driver does: after such a failure `Commit` sends a rollback and fails with `25P02`. A lost `SELECT` can be repeated.
 
+## Uploads
+
+Servers with `"uploads"` in `GET /v1/server`'s `"features"` (started with `--allow-writes`) accept client-supplied Arrow IPC streams inside an open transaction and expose them to SQL as `iceblood_upload('NAME')`.
+
+- **Staging parts**: `POST /v1/upload/NAME/N` with `Iceblood-Transaction: ID`. `NAME` matches `[a-z0-9_]{1,64}` and `N` counts from `0`. The body is one complete Arrow IPC stream (schema, optional dictionaries, zero or more record batches, and end-of-stream marker), up to 16 MB, with plain, LZ4 (`LZ4_FRAME`), or Zstd (`ZSTD`) compressed buffers. Field metadata `iceblood:type` is honored. Schema-only streams (zero batches) and zero-row batches are valid.
+- **Validation and response**: The engine validates the stream in full before storing it raw and answers `200 OK` with `{"rows":R,"parts":N+1}`. Schema differences from part `0` (column names, types, or `iceblood:type`) return `400 22000`; unsupported Arrow types return `501 0A000` naming the type. Any failed part leaves earlier parts and the transaction intact.
+- **Ordering and retries**: Parts arrive in order starting at `0`. Repeating the last accepted `N` with identical bytes (verified by SHA-256 and length) returns `200 OK` without storing or charging again. Repeating `N` with different bytes, skipping a part, or repeating an earlier part returns `409 55000`.
+- **Deletion and reuse**: `DELETE /v1/upload/NAME` returns `204` (`404 02000` if unknown), removes the part files, and returns the byte counters. The same `NAME` may then be uploaded again in the same transaction starting at `N = 0` with a different schema.
+- **Reading in SQL**: Inside the owning transaction, `iceblood_upload('NAME')` is a table function usable anywhere a table is (`SELECT`, `JOIN`, `INSERT INTO ... SELECT`, `CREATE TABLE AS`, `MERGE`, subqueries, repeated references). Row order is not preserved without `ORDER BY`. Calling it outside a transaction or for an unknown name returns the same error without revealing whether any upload exists. Views (`CREATE [TEMP] VIEW`), materialized views, and stored macros (`CREATE MACRO`) cannot reference `iceblood_upload`.
+- **Authorization and quotas**: Checked from the request head before reading the body or sending `100 Continue`. Without `--allow-writes`: `403 25006`. With `--auth-config` / OAuth: requires both `transaction:manage` and `query:mutate` (`403 42501`), and the transaction must belong to the caller (foreign transactions answer `404 25P01`). Per-caller (or per-transaction when no identities are configured) bytes are capped by `--max-upload-bytes` (`413 54000`, also reported as `max_upload_bytes` in `GET /v1/server`), server-wide bytes by `--max-uploads-total` (`503 53100`), and each transaction is capped at 16 active upload names and 100,000 parts (`413 54000`). Full disk returns `503 53100` after removing any partial file. Uploads do not take or wait for a query turn.
+- **Lifecycle**: Part files are stored with mode `0600` inside `0700` numeric directories under the engine's temporary directory and are removed (and front-side counters returned) on `DELETE`, `COMMIT`, `ROLLBACK`, idle or `--transaction-timeout` expiry, engine termination, or server shutdown.
+
 ## Results
 
 A successful `POST /v1/query` answers 200 with `Content-Type: application/vnd.apache.arrow.stream`
@@ -120,7 +134,7 @@ and these headers, before any data:
 
 `POST /v1/schema` answers with `Iceblood-Estimated-Rows: N` when the planner can estimate the result's row count from metadata already loaded by planning without reading extra data files (for `SELECT * FROM t`, the row count of `t`'s current snapshot). The header is omitted when the estimate is unknown or when the caller reads through a restricted barrier such as a secure view whose underlying cardinality would otherwise be revealed.
 
-`"features"` in `GET /v1/server` advertises optional protocol additions: `"types"` (`Iceblood-Types: sql`) and `"estimates"` (`Iceblood-Estimated-Rows`). Clients must accept servers whose `/v1/server` JSON omits `"features"`.
+`"features"` in `GET /v1/server` advertises optional protocol additions: `"types"` (`Iceblood-Types: sql`), `"estimates"` (`Iceblood-Estimated-Rows`), and `"uploads"` (`POST`/`DELETE /v1/upload` and `iceblood_upload(...)`, present only when `--allow-writes` is enabled). Clients must accept servers whose `/v1/server` JSON omits `"features"`.
 
 The body is stream 0. A result of one stream therefore takes one round trip, and a small result always
 has one stream. When there are more, the client fetches the others with `GET /v1/query/ID/N`, each on
@@ -203,16 +217,16 @@ A failed request answers with a status of 400 or more and JSON:
 | 409 | `40001` | A write conflict that retries did not resolve |
 | 409 | `42710` | The query id is in use |
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
-| 413 | `54000` | The result is larger than `--max-result` |
+| 413 | `54000` | The result is larger than `--max-result`, or an upload exceeds `--max-upload-bytes`, 16 names, or 100,000 parts in a transaction |
 | 499 | `57014` | The statement was cancelled, or ran longer than `--query-timeout`. If it may have made its change before that, the message says so |
 | 500 | `XX000` | Internal error, or the engine process crashed or exceeded `--engine-memory` during a query. Queries on other engines are unaffected |
 | 500 | `53200` | The query exceeded its memory with state that can't be spilled |
 | 500 | `53100` | No space left on the server's disk for a file that `COPY` or a local table writes |
-| 501 | `0A000` | Not supported |
+| 501 | `0A000` | Not supported (including unsupported Arrow types in uploads, naming the type) |
 | 502 | `58030` | Storage or the catalog failed |
 | 502 | `08007` | Outcome unknown: the catalog's answer was lost, or the engine process during a commit or a statement that changes tables. Check the tables before running it again |
 | 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
-| 503 | `53100` | The result was read too slowly, `--temp` has no room for more of it, and other queries waited. Seen as the reason of a stream that ended early |
+| 503 | `53100` | The result was read too slowly, `--temp` has no room for more of it, and other queries waited (seen as the reason of a stream that ended early); or an upload exceeded `--max-uploads-total` or ran out of disk space (`ENOSPC`) |
 | 503 | `53300` | More queries wait than `--max-waiting`, the query waited longer than `--wait-timeout`, or too many transactions are open. `Retry-After` says when to try again |
 
 Connections are kept alive after an error, except after a malformed request, a 401, or a 403 for a rejected origin. Those

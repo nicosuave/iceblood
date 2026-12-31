@@ -1,0 +1,417 @@
+/// Transactional Arrow IPC uploads over HTTP (`/v1/upload/NAME/N` and `/v1/upload/NAME`).
+///
+/// The front process enforces auth/scopes, `--allow-writes`, transaction ownership, per-caller
+/// (or per-transaction when there are no identities) and server-wide byte limits, and per-tx
+/// part/name limits from the request HEAD before reading the body or sending `100 Continue`.
+/// Uploads claim the transaction without taking or waiting for a query turn.
+namespace server
+
+/// Default upload byte budget per caller (with identities) or per transaction (without): 10 GB.
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10_000_000_000
+/// Default total upload byte budget across the whole server: 20 GB.
+pub const DEFAULT_MAX_UPLOADS_TOTAL: u64 = 20_000_000_000
+
+/// Internal engine-to-front header indicating whether a 200 upload stored a new part (`1`) or
+/// answered an idempotent retry of the last accepted part (`0`). Stripped before replying.
+priv const UPLOAD_STORED: str = "Iceblood-Upload-Stored"
+
+/// Per-client share of [[BODIES]] so one client cannot hold the entire in-flight body budget.
+priv const CLIENT_BODIES: u64 = BODIES / 4
+
+/// An in-flight upload byte reservation held on a connection while its body arrives and is forwarded.
+@derive(Eq, Show)
+pub struct UploadReserve {
+    pub bucket: str,
+    pub bytes: u64,
+}
+
+priv struct TxUploadItem {
+    priv name: str,
+    priv parts: u64,
+    priv last_len: u64,
+    priv bytes: u64,
+}
+
+priv struct TxUploadState {
+    priv tx_id: str,
+    priv bucket: str,
+    priv items: Vec<TxUploadItem>,
+    priv total_parts: u64,
+    priv total_bytes: u64,
+}
+
+/// Front-side byte/part/name budget tracker for transactional uploads.
+pub struct UploadLedger {
+    priv txs: Vec<TxUploadState>,
+    priv by_bucket: Vec<(str, u64)>,
+    priv total_bytes: u64,
+    priv max_per_bucket: u64,
+    priv max_total: u64,
+}
+
+pub fn UploadLedger.new(max_per_bucket: u64, max_total: u64) -> UploadLedger {
+    UploadLedger {
+        txs: [],
+        by_bucket: [],
+        total_bytes: 0,
+        max_per_bucket: max_per_bucket,
+        max_total: max_total,
+    }
+}
+
+pub fn UploadLedger.total_used(u: UploadLedger) -> u64 { u.total_bytes }
+
+pub fn UploadLedger.bucket_used(u: UploadLedger, bucket: str) -> u64 {
+    for (k, v) in u.by_bucket { if k == bucket { return v } }
+    0
+}
+
+priv fn UploadLedger.set_bucket(mut u: UploadLedger, bucket: str, val: u64) {
+    for i in 0..u.by_bucket.len() {
+        if u.by_bucket[i].0 == bucket {
+            if val == 0 { let _ = u.by_bucket.try_remove(i) } else { u.by_bucket[i].1 = val }
+            return
+        }
+    }
+    if val > 0 { u.by_bucket.push((bucket.clone(), val)) }
+}
+
+priv fn UploadLedger.find_tx(u: UploadLedger, tx_id: str) -> Option<u64> {
+    for i in 0..u.txs.len() {
+        if std.crypto.ct_eq(std.bytes.of_str(u.txs[i].tx_id), std.bytes.of_str(tx_id)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_tx_item(items: [TxUploadItem], name: str) -> Option<u64> {
+    for i in 0..items.len() { if items[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn UploadLedger.sub_bucket(mut u: UploadLedger, bucket: str, bytes: u64) {
+    if bytes == 0 { return }
+    u.total_bytes = std.u64.saturating_sub(u.total_bytes, bytes)
+    let cur: u64 = u.bucket_used(bucket)
+    u.set_bucket(bucket, std.u64.saturating_sub(cur, bytes))
+}
+
+/// Reserves `body_len` bytes against caller and server limits from `Content-Length` before the body is read.
+pub fn UploadLedger.reserve(mut u: UploadLedger, tx_id: str, bucket: str, name: str, part: u64, body_len: u64) -> UploadReserve fails { Fault } {
+    if u.find_tx(tx_id) is .Some(ti) {
+        if find_tx_item(u.txs[ti].items, name) is .Some(ii) {
+            let item: view TxUploadItem = u.txs[ti].items[ii]
+            // Candidate idempotent retry of the last accepted part: already counted.
+            if item.parts > 0 && part + 1 == item.parts && body_len == item.last_len {
+                return UploadReserve { bucket: bucket.clone(), bytes: 0 }
+            }
+        } else if part == 0 && u.txs[ti].items.len() >= engine.MAX_UPLOAD_NAMES {
+            fail fault(413, "54000", "too many upload names in one transaction (limit ${engine.MAX_UPLOAD_NAMES})")
+        }
+        if u.txs[ti].total_parts >= engine.MAX_UPLOAD_PARTS {
+            fail fault(413, "54000", "too many upload parts in one transaction (limit ${engine.MAX_UPLOAD_PARTS})")
+        }
+    }
+    let cur_bucket: u64 = u.bucket_used(bucket)
+    if body_len > u.max_per_bucket || cur_bucket > u.max_per_bucket - body_len {
+        fail fault(413, "54000", "upload exceeds --max-upload-bytes (${u.max_per_bucket})")
+    }
+    if body_len > u.max_total || u.total_bytes > u.max_total - body_len {
+        fail fault(503, "53100", "server uploads exceed --max-uploads-total (${u.max_total})")
+    }
+    if body_len > 0 {
+        u.set_bucket(bucket, cur_bucket + body_len)
+        u.total_bytes += body_len
+    }
+    UploadReserve { bucket: bucket.clone(), bytes: body_len }
+}
+
+/// Releases an uncommitted reservation (on refusal, disconnect, timeout, or idempotent retry).
+pub fn UploadLedger.cancel_reserve(mut u: UploadLedger, res: UploadReserve) {
+    u.sub_bucket(res.bucket, res.bytes)
+}
+
+/// Commits an accepted new part into the transaction's permanent ledger.
+/// Consumes `res` (its reserved bytes remain accounted in `by_bucket` and `total_bytes`).
+pub fn UploadLedger.commit_part(mut u: UploadLedger, tx_id: str, bucket: str, name: str, part: u64, body_len: u64, res: UploadReserve) {
+    if res.bytes != body_len {
+        u.sub_bucket(res.bucket, res.bytes)
+        let cur: u64 = u.bucket_used(bucket)
+        if body_len > 0 {
+            u.set_bucket(bucket, cur + body_len)
+            u.total_bytes += body_len
+        }
+    }
+    let ti: u64 = match u.find_tx(tx_id) {
+        .Some(i) => i
+        .None => {
+            u.txs.push(TxUploadState { tx_id: tx_id.clone(), bucket: bucket.clone(), items: [], total_parts: 0, total_bytes: 0 })
+            u.txs.len() - 1
+        }
+    }
+    if find_tx_item(u.txs[ti].items, name) is .Some(ii) {
+        u.txs[ti].items[ii].parts = part + 1
+        u.txs[ti].items[ii].last_len = body_len
+        u.txs[ti].items[ii].bytes += body_len
+    } else {
+        u.txs[ti].items.push(TxUploadItem { name: name.clone(), parts: part + 1, last_len: body_len, bytes: body_len })
+    }
+    u.txs[ti].total_parts += 1
+    u.txs[ti].total_bytes += body_len
+}
+
+/// Drops one upload from `tx_id` after `DELETE /v1/upload/NAME`, returning its byte counters.
+pub fn UploadLedger.drop_upload(mut u: UploadLedger, tx_id: str, name: str) {
+    let .Some(ti) = u.find_tx(tx_id) else { return }
+    let .Some(ii) = find_tx_item(u.txs[ti].items, name) else { return }
+    let gone: TxUploadItem = u.txs[ti].items.try_remove(ii) ?? return
+    let bucket: str = u.txs[ti].bucket.clone()
+    u.txs[ti].total_parts = std.u64.saturating_sub(u.txs[ti].total_parts, gone.parts)
+    u.txs[ti].total_bytes = std.u64.saturating_sub(u.txs[ti].total_bytes, gone.bytes)
+    u.sub_bucket(bucket, gone.bytes)
+}
+
+/// Drops every upload of `tx_id` when the transaction closes (commit, rollback, timeout, abort).
+pub fn UploadLedger.clear_tx(mut u: UploadLedger, tx_id: str) {
+    let .Some(ti) = u.find_tx(tx_id) else { return }
+    let gone: TxUploadState = u.txs.try_remove(ti) ?? return
+    u.sub_bucket(gone.bucket, gone.total_bytes)
+}
+
+/// Bucket key for `--max-upload-bytes`: per caller identity when authenticated via `--auth-config` / OAuth,
+/// or per transaction when there are no identities (anonymous or shared `ICEBLOOD_TOKEN`).
+priv fn upload_bucket(r: Request) -> str {
+    if r.caller is .Some(ctx) && ctx.binding_id.len() > 0 && !(ctx.principal.auth_method is .Anonymous | .StaticToken) {
+        "c:${ctx.binding_id}"
+    } else {
+        "t:${r.transaction}"
+    }
+}
+
+priv enum UploadRoute {
+    Put { name: str, part: u64 }
+    Drop { name: str }
+}
+
+priv fn is_upload_path(r: Request) -> bool { r.path.len() >= 2 && r.path[0] == "v1" && r.path[1] == "upload" }
+
+priv fn parse_upload_route(r: Request) -> UploadRoute fails { Fault } {
+    if r.path.len() == 4 {
+        if !(r.method is .Post) { fail wrong_method() }
+        let name: str = r.path[2].clone()
+        if !engine.is_upload_name(name) { fail fault(400, "08P01", "invalid upload name: expected 1 to 64 lowercase letters, digits, or underscores") }
+        let raw_n: str = r.path[3].clone()
+        if !digits(raw_n) { fail fault(400, "08P01", "upload part number must be a non-negative integer") }
+        let part: u64 = std.text.parse_u64(raw_n) catch { _ => fail fault(400, "08P01", "upload part number is out of range") }
+        return .Put { name: move name, part: part }
+    }
+    if r.path.len() == 3 {
+        if !(r.method is .Delete) { fail wrong_method() }
+        let name: str = r.path[2].clone()
+        if !engine.is_upload_name(name) { fail fault(400, "08P01", "invalid upload name: expected 1 to 64 lowercase letters, digits, or underscores") }
+        return .Drop { name: move name }
+    }
+    fail fault(404, "08P01", "there is nothing here")
+}
+
+/// Validates upload authorization, transaction ownership, and byte/part/name quotas from the request
+/// HEAD before the body is read or `100 Continue` is sent. Returns false if the request was refused.
+priv fn admit_upload(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost }
+{
+    let checked: Result<Option<UploadReserve>, Fault> = try {
+        if s.cfg.max_transactions == 0 {
+            fail fault(403, "25006", "uploads require --allow-writes")
+        }
+        if r.caller is .Some(ctx) && ctx.is_authenticated() && !(ctx.can_transact() && ctx.can_write()) {
+            fail fault(403, "42501", "uploads require scopes ${auth.SCOPE_TRANSACTION} and ${auth.SCOPE_MUTATE}")
+        }
+        let route: UploadRoute = parse_upload_route(r)?
+        if r.transaction.len() == 0 {
+            fail fault(400, "08P01", "missing header Iceblood-Transaction")
+        }
+        let now: u64 = std.sys.Clock.now()
+        let owner: str = caller_binding(r)
+        let at: Seat = s.transactions.with(|mut t: Transactions| -> Seat { t.peek_upload(r.transaction, now, owner)? })
+        if !engine_alive(s, r.transaction, at) { fail engine_lost() }
+        match route {
+            .Put { name, part } => {
+                let bucket: str = upload_bucket(r)
+                let res: UploadReserve = s.uploads.with(|mut u: UploadLedger| -> UploadReserve {
+                    u.reserve(r.transaction, bucket, name, part, r.body_len)?
+                })
+                .Some(move res)
+            }
+            .Drop { .. } => .None,
+        }
+    }
+    match move checked {
+        .Ok(res) => {
+            c.upload_reserve = move res
+            true
+        }
+        .Err(f) => {
+            send_fault(mut c, mut d, f, true)?
+            false
+        }
+    }
+}
+
+/// Releases any uncommitted upload byte reservation held by `c`.
+priv fn give_upload_reserve(s: Site, mut c: Conn) {
+    if std.mem.replace(mut c.upload_reserve, .None) is .Some(res) {
+        s.uploads.with(|mut u: UploadLedger| { u.cancel_reserve(res) })
+    }
+}
+
+/// Claims the transaction's pinned engine for an upload without waiting for or taking a query turn.
+priv fn upload_seat_for(s: Site, r: Request) -> Seat needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } fails { Fault } {
+    if r.transaction.len() == 0 { fail fault(400, "08P01", "missing header Iceblood-Transaction") }
+    let now: u64 = std.sys.Clock.now()
+    let owner: str = caller_binding(r)
+    let at: Seat = s.transactions.with(|mut t: Transactions| -> Seat { t.claim(r.transaction, now, owner)? })
+    if !engine_alive(s, r.transaction, at) { fail engine_lost() }
+    at
+}
+
+/// Reads the small fixed-length body of an engine upload reply and returns its pooled link before releasing the transaction.
+priv fn read_upload_reply_body(mut d: Desk, s: Site, at: Seat, move p: Reply) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Fault }
+{
+    let Reply { link, body, .. } = move p
+    let l: Conn = move link
+    let ok: bool = true
+    while ok && l.rx.len() < body.left { ok = (try hear(mut l, mut d)).is_ok() }
+    if !ok {
+        l.close()
+        fail hung_up(s, at)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if body.left > 0 {
+        out.push_bytes(l.rx.view_range(0, body.left))
+        l.rx.consume(body.left)
+    }
+    put_link(s, at, move l)
+    out
+}
+
+/// Forwards `POST /v1/upload/NAME/N` to the transaction's engine without taking a query turn.
+priv fn front_upload(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8], name: str, part: u64) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost, Fault }
+{
+    let bucket: str = upload_bucket(r)
+    let reserve: Option<UploadReserve> = std.mem.replace(mut c.upload_reserve, .None)
+    defer {
+        if reserve is .Some(res) {
+            s.uploads.with(|mut u: UploadLedger| { u.cancel_reserve(res) })
+        }
+    }
+    let at: Seat = upload_seat_for(s, r)?
+    let released: bool = false
+    defer if !released { release_transaction(s, r.transaction, at) }
+    let l: Conn = send_ask(mut d, s, at, r, "", body)?
+    let p: Reply = reply(mut d, s, at, move l)?
+    if p.status != 200 {
+        fail told(mut d, s, at, move p)
+    }
+    let stored: bool = p.upload_stored
+    let out: std.bytes.Bytes = read_upload_reply_body(mut d, s, at, move p)?
+    if stored {
+        let taken: UploadReserve = std.mem.replace(mut reserve, .None) ?? UploadReserve { bucket: bucket.clone(), bytes: 0 }
+        s.uploads.with(|mut u: UploadLedger| { u.commit_part(r.transaction, bucket, name, part, body.len(), taken) })
+    }
+    released = true
+    release_transaction(s, r.transaction, at)
+    send_json(mut c, mut d, 200, out, r.close)?
+    true
+}
+
+/// Forwards `DELETE /v1/upload/NAME` to the transaction's engine without taking a query turn.
+priv fn front_delete_upload(mut c: Conn, mut d: Desk, s: Site, r: Request, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost, Fault }
+{
+    let at: Seat = upload_seat_for(s, r)?
+    let released: bool = false
+    defer if !released { release_transaction(s, r.transaction, at) }
+    let l: Conn = send_ask(mut d, s, at, r, "", "")?
+    let p: Reply = reply(mut d, s, at, move l)?
+    if p.status != 204 {
+        fail told(mut d, s, at, move p)
+    }
+    let _ = read_upload_reply_body(mut d, s, at, move p)?
+    s.uploads.with(|mut u: UploadLedger| { u.drop_upload(r.transaction, name) })
+    released = true
+    release_transaction(s, r.transaction, at)
+    c.send(mut d.poller, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n${closing(r.close)}\r\n", "")?
+    true
+}
+
+// ---- Engine process ----
+
+priv fn upload_fault(e: engine.UploadError) -> Fault {
+    match e {
+        .NoTransaction { what } => fault(409, "25P02", what)
+        .BadPart { what } => fault(400, "22000", what)
+        .Unsupported { what } => fault(501, "0A000", what)
+        .Conflict { what } => fault(409, "55000", what)
+        .NotFound { what } => fault(404, "02000", what)
+        .Limit { what } => fault(413, "54000", what)
+        .DiskFull { what } => fault(503, "53100", what)
+        .Memory { what } => fault(400, "22003", what)
+        .Io { what } => fault(500, "58030", what)
+    }
+}
+
+priv fn engine_upload(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8], name: str, part: u64) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Lost, Fault }
+{
+    if !s.cfg.engine { fail fault(501, "0A000", "uploads require engine processes") }
+    let k: u64 = enter(s)?
+    defer leave(s, k)
+    s.slots[k].pool.resume()
+    check_affinity(s, k, r)?
+    let w: Watched = begin_watch(s, k, r, "", d.place, "upload", "")
+    let got: Result<engine.UploadPart, engine.UploadError> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<engine.UploadPart, engine.UploadError> {
+        try l.put_upload(name, part, body, s.cfg.temp, s.cfg.memory)
+    })
+    match got {
+        .Ok(up) => {
+            end_watch(s, k, w, "", .Some(up.rows))
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("{\"rows\":${up.rows},\"parts\":${up.parts}}")
+            let stored_hdr: str = "$UPLOAD_STORED: ${if up.stored { "1" } else { "0" }}\r\n"
+            c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${out.len()}\r\n$stored_hdr${closing(r.close)}\r\n", out)?
+            true
+        }
+        .Err(e) => {
+            let f: Fault = upload_fault(e)
+            end_watch(s, k, w, f.sqlstate, .None)
+            fail f
+        }
+    }
+}
+
+priv fn engine_delete_upload(mut c: Conn, mut d: Desk, s: Site, r: Request, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Lost, Fault }
+{
+    if !s.cfg.engine { fail fault(501, "0A000", "uploads require engine processes") }
+    let k: u64 = enter(s)?
+    defer leave(s, k)
+    s.slots[k].pool.resume()
+    check_affinity(s, k, r)?
+    let w: Watched = begin_watch(s, k, r, "", d.place, "delete upload", "")
+    let got: Result<(), engine.UploadError> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(), engine.UploadError> {
+        try l.drop_upload(name)
+    })
+    match got {
+        .Ok(_) => {
+            end_watch(s, k, w, "", .None)
+            c.send(mut d.poller, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n${closing(r.close)}\r\n", "")?
+            true
+        }
+        .Err(e) => {
+            let f: Fault = upload_fault(e)
+            end_watch(s, k, w, f.sqlstate, .None)
+            fail f
+        }
+    }
+}

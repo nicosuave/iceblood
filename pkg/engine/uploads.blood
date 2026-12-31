@@ -1,0 +1,363 @@
+/// Transactional Arrow IPC upload storage and the `iceblood_upload('NAME')` table function.
+///
+/// Each uploaded part is validated in full with `exec.ArrowReader` (`told = false`) before
+/// being written raw to a numbered `0600` file inside a `0700` session upload directory.
+/// Uploads live in [[Turn.uploads]] and are removed on commit, rollback, `drop_upload`, or
+/// session close. No client text ever enters a filesystem path, and no path or transaction id
+/// enters any error message.
+namespace engine
+
+/// Maximum distinct upload names allowed in one transaction.
+pub const MAX_UPLOAD_NAMES: u64 = 16
+/// Maximum upload parts allowed across all uploads in one transaction.
+pub const MAX_UPLOAD_PARTS: u64 = 100_000
+
+/// Result of accepting an upload part in [[Lake.put_upload]].
+@derive(Copy, Eq, Show)
+pub struct UploadPart {
+    /// Row count of this part.
+    pub rows: u64,
+    /// Total number of parts accepted for this upload (`part + 1`).
+    pub parts: u64,
+    /// True if stored now; false if this was an idempotent repeat of the last accepted part.
+    pub stored: bool,
+}
+
+/// Errors from [[Lake.put_upload]] and [[Lake.drop_upload]]. Messages never contain paths or transaction ids.
+@derive(Eq, Show)
+pub enum UploadError {
+    /// No open transaction, or the open transaction is aborted.
+    NoTransaction { what: str }
+    /// Invalid upload name, damaged/invalid Arrow IPC stream, or schema mismatch with part 0.
+    BadPart { what: str }
+    /// Unsupported Arrow type or feature (HTTP 501, SQLSTATE 0A000).
+    Unsupported { what: str }
+    /// Out-of-order part number, or repeat of the last part with different bytes.
+    Conflict { what: str }
+    /// Unknown upload name (for [[Lake.drop_upload]]).
+    NotFound { what: str }
+    /// Per-transaction name or part count limit exceeded.
+    Limit { what: str }
+    /// Disk full (`ENOSPC`).
+    DiskFull { what: str }
+    /// Decompression or decoded output exceeded memory budget.
+    Memory { what: str }
+    /// Other filesystem failure.
+    Io { what: str }
+}
+
+pub fn UploadError.text(e: UploadError) -> str {
+    match e {
+        .NoTransaction { what } | .BadPart { what } | .Unsupported { what } | .Conflict { what } | .NotFound { what } | .Limit { what } | .DiskFull { what } | .Memory { what } | .Io { what } => what.clone(),
+    }
+}
+
+/// Metadata attached to a [[TableInfo]] opened for `iceblood_upload('NAME')`.
+pub struct UploadTable {
+    pub name: str,
+    pub paths: Vec<str>,
+    pub rows: u64,
+    pub types: Vec<exec.Type>,
+    pub shapes: Vec<Vec<tabular.Part>>,
+    pub enums: Vec<Vec<str>>,
+    pub said: Vec<str>,
+}
+
+/// One upload held inside an open [[Turn]].
+priv struct HeldUpload {
+    priv name: str,
+    priv uid: u64,
+    priv dir: str,
+    priv paths: Vec<str>,
+    priv rows: u64,
+    priv last_rows: u64,
+    priv last_len: u64,
+    priv last_sha256: Vec<u8>,
+    priv total_bytes: u64,
+    priv names: Vec<str>,
+    priv types: Vec<exec.Type>,
+    priv shapes: Vec<Vec<tabular.Part>>,
+    priv enums: Vec<Vec<str>>,
+    priv said: Vec<str>,
+    priv sql_type_tags: Vec<str>,
+}
+
+/// Whether `name` matches `[a-z0-9_]{1,64}`.
+pub fn is_upload_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    for c in std.bytes.of_str(name) {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+priv fn is_enospc(e: std.sys.IoError) -> bool {
+    if e.kind is .Other { code } { code == if std.os.target() is .Windows { 112 } else { 28 } } else { false }
+}
+
+priv fn map_io_err(e: std.sys.IoError, what: str) -> UploadError {
+    if is_enospc(e) { .DiskFull { what: "no space left on disk for upload" } } else { .Io { what: what.clone() } }
+}
+
+/// Ensures the session's private `0700` upload root directory exists under `dir`.
+priv fn Lake.ensure_upload_dir(mut l: Lake, dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { UploadError } {
+    if l.upload_dir.len() > 0 {
+        if (try std.sys.Fs.exists(l.upload_dir)).ok() == .Some(true) { return l.upload_dir.clone() }
+    }
+    if dir.len() == 0 { fail .Io { what: "no temporary directory is configured for uploads" } }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail map_io_err(e, "could not create upload directory") }
+    let rand: Vec<u8> = std.sys.Random.bytes(12) catch { _ => fail .Io { what: "could not generate upload directory name" } }
+    let made: str = "$dir/u-${std.enc.hex_str(rand)}"
+    std.sys.Fs.create_dir_mode(made, 0o700) catch { e => fail map_io_err(e, "could not create upload directory") }
+    l.upload_dir = made.clone()
+    made
+}
+
+/// Writes `bytes` to a brand-new `0600` file at `path`, removing any partial file on error.
+priv fn write_upload_part_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { UploadError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) catch {
+        e => fail map_io_err(e, "could not create upload part file")
+    }
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    let closed: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    if done is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail map_io_err(e, "could not write upload part file")
+    }
+    if closed is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail map_io_err(e, "could not close upload part file")
+    }
+}
+
+priv fn same_upload_schema(u: HeldUpload, v: exec.ValidatedStream) -> bool {
+    u.names == v.names && u.types == v.types && u.shapes == v.shapes && u.enums == v.enums && u.sql_type_tags == v.sql_type_tags
+}
+
+priv fn total_turn_parts(uploads: [HeldUpload]) -> u64 {
+    let n: u64 = 0
+    for u in uploads { n += u.paths.len() }
+    n
+}
+
+priv fn find_upload(uploads: [HeldUpload], name: str) -> Option<u64> {
+    for i in 0..uploads.len() {
+        if uploads[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Validates and stores part `part` of upload `name` inside the current transaction.
+///
+/// Repeating the last accepted part with identical bytes (compared by SHA-256 and length)
+/// returns `UploadPart { stored: false, .. }` without writing anything. Any failure leaves
+/// previously accepted parts and the transaction untouched.
+pub fn Lake.put_upload(mut l: Lake, name: str, part: u64, bytes: [u8], dir: str, memory: u64 = std.u64.MAX) -> UploadPart
+    needs { std.sys.Fs, std.sys.Random } fails { UploadError }
+{
+    if !is_upload_name(name) {
+        fail .BadPart { what: "invalid upload name: expected 1 to 64 lowercase letters, digits, or underscores" }
+    }
+    let .Some(t) = l.turn else {
+        fail .NoTransaction { what: "uploads require an open transaction" }
+    }
+    if t.broken {
+        fail .NoTransaction { what: "current transaction is aborted (please ROLLBACK)" }
+    }
+    let existing: Option<u64> = find_upload(t.uploads, name)
+    let sha: Vec<u8> = std.crypto.sha256(bytes).to_vec()
+    if existing is .Some(idx) {
+        let cur_parts: u64 = t.uploads[idx].paths.len()
+        if cur_parts > 0 && part + 1 == cur_parts {
+            if bytes.len() == t.uploads[idx].last_len && sha == t.uploads[idx].last_sha256 {
+                return UploadPart { rows: t.uploads[idx].last_rows, parts: cur_parts, stored: false }
+            }
+            fail .Conflict { what: "part $part was already uploaded with different bytes" }
+        }
+        if part != cur_parts {
+            fail .Conflict { what: "out-of-order upload part: expected $cur_parts, got $part" }
+        }
+        if total_turn_parts(t.uploads) >= MAX_UPLOAD_PARTS {
+            fail .Limit { what: "too many upload parts in one transaction (limit $MAX_UPLOAD_PARTS)" }
+        }
+    } else {
+        if part != 0 {
+            fail .Conflict { what: "out-of-order upload part: expected 0 for new upload, got $part" }
+        }
+        if t.uploads.len() >= MAX_UPLOAD_NAMES {
+            fail .Limit { what: "too many upload names in one transaction (limit $MAX_UPLOAD_NAMES)" }
+        }
+        if total_turn_parts(t.uploads) >= MAX_UPLOAD_PARTS {
+            fail .Limit { what: "too many upload parts in one transaction (limit $MAX_UPLOAD_PARTS)" }
+        }
+    }
+
+    // Validate the complete Arrow IPC stream before touching disk or mutating transaction state.
+    let val: exec.ValidatedStream = exec.validate_upload_stream(bytes, memory) catch {
+        exec.Error.Overflow { what } => fail .Memory { what: what.clone() }
+        exec.Error.Scan { error: .Memory { what } } => fail .Memory { what: what.clone() }
+        exec.Error.Unsupported { what } => fail .Unsupported { what: what.clone() }
+        exec.Error.Value { what } | exec.Error.Query { what, .. } => fail .BadPart { what: what.clone() }
+        other => fail .BadPart { what: "invalid upload stream: $other" }
+    }
+    if existing is .Some(idx) {
+        if !same_upload_schema(t.uploads[idx], val) {
+            fail .BadPart { what: "part $part schema does not match part 0" }
+        }
+    }
+
+    // Write the raw bytes as received into a numbered 0600 file inside a 0700 directory.
+    let root: str = l.ensure_upload_dir(dir)?
+    let (uid, udir, created_dir): (u64, str, bool) = if existing is .Some(idx) {
+        (t.uploads[idx].uid, t.uploads[idx].dir.clone(), false)
+    } else {
+        l.next_upload_id += 1
+        let id: u64 = l.next_upload_id
+        let d: str = "$root/$id"
+        std.sys.Fs.create_dir_mode(d, 0o700) catch { e => fail map_io_err(e, "could not create upload directory") }
+        (id, move d, true)
+    }
+    let part_path: str = "$udir/$part"
+    write_upload_part_file(part_path, bytes) catch { e => {
+        if created_dir { std.sys.Fs.remove_tree(udir) ?? () }
+        fail e
+    } }
+
+    // Commit part metadata into the open transaction.
+    let .Some(turn) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else {
+        std.sys.Fs.remove(part_path) ?? ()
+        if created_dir { std.sys.Fs.remove_tree(udir) ?? () }
+        fail .NoTransaction { what: "uploads require an open transaction" }
+    }
+    let rows_n: u64 = val.rows
+    if existing is .Some(idx) {
+        turn.uploads[idx].paths.push(move part_path)
+        turn.uploads[idx].rows += rows_n
+        turn.uploads[idx].last_rows = rows_n
+        turn.uploads[idx].last_len = bytes.len()
+        turn.uploads[idx].last_sha256 = move sha
+        turn.uploads[idx].total_bytes += bytes.len()
+    } else {
+        turn.uploads.push(HeldUpload {
+            name: name.clone(),
+            uid: uid,
+            dir: move udir,
+            paths: [move part_path],
+            rows: rows_n,
+            last_rows: rows_n,
+            last_len: bytes.len(),
+            last_sha256: move sha,
+            total_bytes: bytes.len(),
+            names: move val.names,
+            types: move val.types,
+            shapes: move val.shapes,
+            enums: move val.enums,
+            said: move val.said,
+            sql_type_tags: move val.sql_type_tags,
+        })
+    }
+    l.turn = .Some(move turn)
+    UploadPart { rows: rows_n, parts: part + 1, stored: true }
+}
+
+/// Removes upload `name` and deletes its files from disk inside the current transaction.
+pub fn Lake.drop_upload(mut l: Lake, name: str) needs { std.sys.Fs } fails { UploadError } {
+    if !is_upload_name(name) {
+        fail .BadPart { what: "invalid upload name: expected 1 to 64 lowercase letters, digits, or underscores" }
+    }
+    let .Some(turn) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else {
+        fail .NoTransaction { what: "uploads require an open transaction" }
+    }
+    let idx_opt: Option<u64> = find_upload(turn.uploads, name)
+    let .Some(idx) = idx_opt else {
+        l.turn = .Some(move turn)
+        fail .NotFound { what: "no such upload" }
+    }
+    let gone: HeldUpload = turn.uploads.try_remove(idx) ?? {
+        l.turn = .Some(move turn)
+        fail .NotFound { what: "no such upload" }
+    }
+    let empty_now: bool = turn.uploads.len() == 0
+    l.turn = .Some(move turn)
+    std.sys.Fs.remove_tree(gone.dir) ?? ()
+    if empty_now && l.upload_dir.len() > 0 {
+        if (try std.sys.Fs.list(l.upload_dir)) is .Ok(rem) && rem.len() == 0 {
+            std.sys.Fs.remove_tree(l.upload_dir) ?? ()
+            l.upload_dir = ""
+        }
+    }
+}
+
+/// Deletes every upload directory of a finishing transaction and removes the root upload dir if empty.
+priv fn clear_uploads(mut l: Lake, uploads: Vec<HeldUpload>) needs { std.sys.Fs } {
+    for u in uploads {
+        std.sys.Fs.remove_tree(u.dir) ?? ()
+    }
+    if l.upload_dir.len() > 0 {
+        if (try std.sys.Fs.list(l.upload_dir)) is .Ok(rem) && rem.len() == 0 {
+            std.sys.Fs.remove_tree(l.upload_dir) ?? ()
+            l.upload_dir = ""
+        }
+    }
+}
+
+// ---- Table function `iceblood_upload('NAME')` ----
+
+priv const UPLOAD_FN: str = "iceblood_upload"
+
+/// Opens calls to `iceblood_upload('NAME')` in the current transaction.
+/// Outside a transaction or for an unknown name, always raises the same error without revealing
+/// whether any upload exists.
+priv fn open_uploads(calls: Vec<sql.TableRef>, view: Vec<str>, text: str, known: Vec<exec.Ex>, lake: Lake, mut out: Vec<TableInfo>) fails { Error } {
+    for c in calls {
+        let .Function { name, args, named, at, .. } = c else { continue }
+        if !std.text.eq_ignore_ascii_case(name, UPLOAD_FN) { continue }
+        if named.len() > 0 { fail located(text, at_error(at, "$UPLOAD_FN takes no named arguments")) }
+        if args.len() != 1 { fail located(text, at_error(at, "$UPLOAD_FN takes one argument: the upload name")) }
+        let b: Binder = new_binder([], known)
+        let uname: str = one_text(mut b, args[0], at) catch { e => fail located(text, e) }
+        let found: Option<HeldUpload> = match lake.turn {
+            .Some(t) => if find_upload(t.uploads, uname) is .Some(i) { .Some(t.uploads[i].clone()) } else { .None }
+            .None => .None
+        }
+        let .Some(u) = found else {
+            fail located(text, at_error(at, "no upload '$uname' in the current transaction"))
+        }
+        let fields: Vec<tabular.Field> = []
+        for i in 0..u.names.len() {
+            fields.push(tabular.Field { id: (i + 1).to_i32(), name: u.names[i].clone(), required: false, typ: remote_tabular_type(u.types[i]), initial: .Null })
+        }
+        let tbl = tabular.Table { location: "", version: 2, fields: move fields, past: [], specs: [], snapshot: .None, aliases: [] }
+        let up = UploadTable {
+            name: u.name.clone(),
+            paths: u.paths.clone(),
+            rows: u.rows,
+            types: u.types.clone(),
+            shapes: u.shapes.clone(),
+            enums: u.enums.clone(),
+            said: u.said.clone(),
+        }
+        out.push(TableInfo { path: call_path(at, view), table: move tbl, upload: .Some(move up), origin: .Temp })
+    }
+}
+
+/// Whether `q` (including CTEs and subqueries) calls `iceblood_upload`.
+priv fn query_uses_upload(q: sql.Query) -> bool {
+    let found: Names = names_in(q)
+    for c in found.calls {
+        if c is .Function { name, .. } && std.text.eq_ignore_ascii_case(name, UPLOAD_FN) { return true }
+    }
+    false
+}
+
+/// Whether any form of macro `m` (table query or scalar expression) calls `iceblood_upload`.
+priv fn macro_uses_upload(m: sql.Macro) -> bool {
+    for form in m.forms {
+        for q in form.query { if query_uses_upload(q) { return true } }
+        for e in form.value {
+            let wrap: sql.Query = sql.select_from([sql.SelectItem { expr: e.clone(), alias: "", text: "" }], [], [])
+            if query_uses_upload(wrap) { return true }
+        }
+    }
+    false
+}

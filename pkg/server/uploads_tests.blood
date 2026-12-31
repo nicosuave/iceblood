@@ -1,0 +1,104 @@
+/// Unit tests for front-side upload quota tracking ([[UploadLedger]]), routing, and transaction cleanup.
+namespace server
+
+priv fn upload_fault_code<T>(r: Result<T, Fault>) -> (u64, str) {
+    match r {
+        .Ok(_) => (200, ""),
+        .Err(f) => (f.status, f.sqlstate.clone()),
+    }
+}
+
+test "UploadLedger enforces per-bucket, total, name, and part limits and releases on drop/clear/cancel" {
+    let u: UploadLedger = UploadLedger.new(1000, 1500)
+
+    // Reserve and commit part 0 of 'a' in tx1 for caller c1 (600 bytes).
+    let r0: UploadReserve = u.reserve("tx1", "c:alice", "a", 0, 600)?
+    assert r0.bytes == 600
+    assert u.bucket_used("c:alice") == 600 && u.total_used() == 600
+    u.commit_part("tx1", "c:alice", "a", 0, 600, r0)
+    assert u.bucket_used("c:alice") == 600 && u.total_used() == 600
+
+    // Candidate idempotent retry of part 0 with same length reserves 0 bytes even at cap.
+    let retry_r: UploadReserve = u.reserve("tx1", "c:alice", "a", 0, 600)?
+    assert retry_r.bytes == 0
+    u.cancel_reserve(retry_r)
+    assert u.bucket_used("c:alice") == 600
+
+    // Second tx for same caller shares the per-caller bucket: 500 more exceeds 1000 -> 413 54000.
+    assert upload_fault_code<UploadReserve>(try u.reserve("tx2", "c:alice", "b", 0, 500)) == (413, "54000")
+    assert u.bucket_used("c:alice") == 600 && u.total_used() == 600
+
+    // 400 bytes fits caller bucket (1000) and server total (1000).
+    let r1: UploadReserve = u.reserve("tx2", "c:alice", "b", 0, 400)?
+    u.commit_part("tx2", "c:alice", "b", 0, 400, r1)
+    assert u.bucket_used("c:alice") == 1000 && u.total_used() == 1000
+
+    // Another caller (bob) fits per-caller (600 <= 1000) but exceeds server total (1600 > 1500) -> 503 53100.
+    assert upload_fault_code<UploadReserve>(try u.reserve("tx3", "c:bob", "c", 0, 600)) == (503, "53100")
+
+    // Cancel an uncommitted reservation restores counters cleanly.
+    let r2: UploadReserve = u.reserve("tx3", "c:bob", "c", 0, 500)?
+    assert u.total_used() == 1500
+    u.cancel_reserve(r2)
+    assert u.total_used() == 1000 && u.bucket_used("c:bob") == 0
+
+    // Drop upload 'a' from tx1 frees 600 bytes immediately.
+    u.drop_upload("tx1", "a")
+    assert u.bucket_used("c:alice") == 400 && u.total_used() == 400
+
+    // Clear tx2 frees remaining 400 bytes.
+    u.clear_tx("tx2")
+    assert u.bucket_used("c:alice") == 0 && u.total_used() == 0
+}
+
+test "UploadLedger enforces MAX_UPLOAD_NAMES per transaction and allows reuse after drop" {
+    let u: UploadLedger = UploadLedger.new(100_000, 100_000)
+    for i in 0..engine.MAX_UPLOAD_NAMES {
+        let name: str = "u_$i"
+        let res: UploadReserve = u.reserve("tx1", "t:tx1", name, 0, 10)?
+        u.commit_part("tx1", "t:tx1", name, 0, 10, res)
+    }
+    assert upload_fault_code<UploadReserve>(try u.reserve("tx1", "t:tx1", "extra", 0, 10)) == (413, "54000")
+    // Dropping one frees a slot and lets the same name restart at part 0.
+    u.drop_upload("tx1", "u_0")
+    let res2: UploadReserve = u.reserve("tx1", "t:tx1", "u_0", 0, 20)?
+    u.commit_part("tx1", "t:tx1", "u_0", 0, 20, res2)
+    assert u.total_used() == (engine.MAX_UPLOAD_NAMES - 1) * 10 + 20
+}
+
+priv fn test_req(line: str) -> Request fails { BadRequest } {
+    let raw: str = "$line HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+    let .Some(r) = parse_request(std.bytes.of_str(raw))? else { fail BadRequest { status: 400, what: "incomplete" } }
+    r
+}
+
+test "parse_upload_route validates HTTP method, upload name, and part number" {
+    let ok_put: Request = test_req("POST /v1/upload/batch_1/0")?
+    assert (try parse_upload_route(ok_put)) is .Ok(.Put { name, part }) && name == "batch_1" && part == 0
+
+    let ok_del: Request = test_req("DELETE /v1/upload/batch_1")?
+    assert (try parse_upload_route(ok_del)) is .Ok(.Drop { name }) && name == "batch_1"
+
+    let bad_method: Request = test_req("GET /v1/upload/batch_1/0")?
+    assert upload_fault_code<UploadRoute>(try parse_upload_route(bad_method)).0 == 405
+
+    let bad_name: Request = test_req("POST /v1/upload/BadName/0")?
+    assert upload_fault_code<UploadRoute>(try parse_upload_route(bad_name)).0 == 400
+
+    let bad_part: Request = test_req("POST /v1/upload/batch_1/abc")?
+    assert upload_fault_code<UploadRoute>(try parse_upload_route(bad_part)).0 == 400
+}
+
+test "Transactions.peek_upload checks ownership and active state without claiming" {
+    let t: Transactions = Transactions.new(1_000_000_000_000)
+    let seat = Seat { engine: 2, life: 1 }
+    t.add("tx_a", seat, 0, "alice")
+    // Owner can peek repeatedly without locking the transaction.
+    assert t.peek_upload("tx_a", 10, "alice")? == seat
+    assert t.peek_upload("tx_a", 11, "alice")? == seat
+    // Foreign caller sees the exact same 404 25P01 as an unknown transaction.
+    assert upload_fault_code<Seat>(try t.peek_upload("tx_a", 12, "bob")) == (404, "25P01")
+    assert upload_fault_code<Seat>(try t.peek_upload("no_such", 12, "alice")) == (404, "25P01")
+    // Active transactions on a dead engine are discovered by active_on.
+    assert t.active_on(seat) == ["tx_a"]
+}

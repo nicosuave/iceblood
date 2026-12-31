@@ -1,0 +1,203 @@
+/// Tests for [[Lake.put_upload]], [[Lake.drop_upload]], and `iceblood_upload('NAME')`.
+namespace engine
+
+priv fn make_ipc_i64_str(ids: [i64], texts: [str], comp: arrow.IpcCompression = .None) -> Vec<u8> fails { arrow.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let schema = arrow.Schema.new([
+        arrow.Field.new("id", .Int64, true),
+        arrow.Field.new("s", .Utf8, true),
+    ])
+    let _ = arrow.write_schema_message(mut out, schema, arrow.IpcWriteOptions { compression: comp })?
+    let n: u64 = ids.len()
+    let body: arrow.BatchBody = arrow.BatchBody.new(comp)
+    let id_col = exec.Col { typ: .Int, vals: ids.to_vec(), nulls: false, valid: [] }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let s_vals: Vec<i64> = []
+    for t in texts { s_vals.push(words.intern(std.bytes.of_str(t)).to_i64()) }
+    let s_col = exec.Col { typ: .Text, vals: move s_vals, nulls: false, valid: [] }
+    exec.put_arrow(mut body, .Int, id_col, parquet.StrTable.new(), [], 0, n)?
+    exec.put_arrow(mut body, .Text, s_col, words, [], 0, n)?
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.finish(n, mut head)?
+    out.push_bytes(head.view_of())
+    out.push_bytes(body.bytes())
+    arrow.write_end_of_stream(mut out)
+    out.into_vec()
+}
+
+priv fn make_ipc_schema_only() -> Vec<u8> fails { arrow.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let schema = arrow.Schema.new([
+        arrow.Field.new("id", .Int64, true),
+        arrow.Field.new("s", .Utf8, true),
+    ])
+    let _ = arrow.write_schema_message(mut out, schema, arrow.IpcWriteOptions {})?
+    arrow.write_end_of_stream(mut out)
+    out.into_vec()
+}
+
+priv fn make_ipc_i64_only(ids: [i64]) -> Vec<u8> fails { arrow.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let schema = arrow.Schema.new([arrow.Field.new("k", .Int64, true)])
+    let _ = arrow.write_schema_message(mut out, schema, arrow.IpcWriteOptions {})?
+    let n: u64 = ids.len()
+    let body: arrow.BatchBody = arrow.BatchBody.new(.None)
+    let id_col = exec.Col { typ: .Int, vals: ids.to_vec(), nulls: false, valid: [] }
+    exec.put_arrow(mut body, .Int, id_col, parquet.StrTable.new(), [], 0, n)?
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.finish(n, mut head)?
+    out.push_bytes(head.view_of())
+    out.push_bytes(body.bytes())
+    arrow.write_end_of_stream(mut out)
+    out.into_vec()
+}
+
+priv fn run_rows(mut lake: Lake, pool: objstore.Pool, sql_text: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = execute(sql_text, [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+    [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
+}
+
+test "put_upload ordering, idempotency, schema checks, SQL uses, and cleanup" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir: str = objstore.slashed(tmp.path())
+        let up_dir: str = "$dir/uploads"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir)
+        defer lake.close()
+
+        let p0: Vec<u8> = make_ipc_i64_str([1, 2], ["a", "b"])?
+        let p1: Vec<u8> = make_ipc_i64_str([3, 4, 5], ["c", "d", "e"], .Zstd)?
+        let p1_alt: Vec<u8> = make_ipc_i64_str([9, 10], ["x", "y"])?
+        let other_schema: Vec<u8> = make_ipc_i64_only([10, 20])?
+
+        // Outside a transaction: refused.
+        assert (try lake.put_upload("batch", 0, p0, up_dir)) is .Err(.NoTransaction { .. })
+        // Outside a transaction: iceblood_upload gives exact same error as unknown name inside tx.
+        let err_no_tx: str = match (try run_rows(mut lake, pool, "select * from iceblood_upload('batch')")) {
+            .Err(.Query { what, .. }) => what.clone(),
+            _ => "",
+        }
+        assert err_no_tx.contains("no upload 'batch' in the current transaction")
+
+        // Name validation.
+        assert is_upload_name("a") && is_upload_name("batch_09")
+        assert !is_upload_name("") && !is_upload_name("Bad") && !is_upload_name("../x") && !is_upload_name("a-b")
+
+        // Open a transaction and verify unknown name produces the exact same error as no-tx.
+        lake.begin(false)?
+        let err_unknown: str = match (try run_rows(mut lake, pool, "select * from iceblood_upload('batch')")) {
+            .Err(.Query { what, .. }) => what.clone(),
+            _ => "",
+        }
+        assert err_unknown == err_no_tx
+        // The failed statement aborted the transaction, so put_upload refuses with NoTransaction.
+        assert (try lake.put_upload("batch", 0, p0, up_dir)) is .Err(.NoTransaction { .. })
+        lake.end(false, pool)?
+
+        // Open a fresh transaction for the main upload workflow.
+        lake.begin(false)?
+
+        // Out-of-order part 1 before part 0 -> Conflict.
+        assert (try lake.put_upload("batch", 1, p1, up_dir)) is .Err(.Conflict { .. })
+        // Part 0 succeeds.
+        let r0: UploadPart = lake.put_upload("batch", 0, p0, up_dir)?
+        assert r0 == UploadPart { rows: 2, parts: 1, stored: true }
+        // Idempotent retry of last part (0) with identical bytes -> stored: false.
+        let r0_dup: UploadPart = lake.put_upload("batch", 0, p0, up_dir)?
+        assert r0_dup == UploadPart { rows: 2, parts: 1, stored: false }
+        // Retry of part 0 with different bytes -> Conflict.
+        assert (try lake.put_upload("batch", 0, p1_alt, up_dir)) is .Err(.Conflict { .. })
+        // Schema mismatch on part 1 -> BadPart, leaving part 0 intact.
+        assert (try lake.put_upload("batch", 1, other_schema, up_dir)) is .Err(.BadPart { what }) && what.contains("schema")
+        // Part 1 succeeds.
+        let r1: UploadPart = lake.put_upload("batch", 1, p1, up_dir)?
+        assert r1 == UploadPart { rows: 3, parts: 2, stored: true }
+        // Old part 0 is now Conflict even with identical bytes.
+        assert (try lake.put_upload("batch", 0, p0, up_dir)) is .Err(.Conflict { .. })
+
+        // Planner knows exact row count.
+        let desc: WireSchema = describe_wire("select * from iceblood_upload('batch')", [], mut lake, pool, true)?
+        assert desc.estimated_rows == .Some(5)
+
+        // Read, self-join, subquery, CTAS, INSERT, MERGE.
+        assert run_rows(mut lake, pool, "select count(*), sum(id) from iceblood_upload('batch')")? == ["5|15"]
+        assert run_rows(mut lake, pool, "select count(*) from iceblood_upload('batch') a join iceblood_upload('batch') b on a.id = b.id")? == ["5"]
+        let _ = run_rows(mut lake, pool, "create table t as select * from iceblood_upload('batch')")?
+        assert run_rows(mut lake, pool, "select id, s from t order by id")? == ["1|a", "2|b", "3|c", "4|d", "5|e"]
+        let _ = run_rows(mut lake, pool, "merge into t using iceblood_upload('batch') u on t.id = u.id when matched and u.id = 1 then update set s = 'one'")?
+        assert run_rows(mut lake, pool, "select s from t where id = 1")? == ["one"]
+
+        // Reuse name after drop_upload with a completely different schema in the same transaction.
+        lake.drop_upload("batch")?
+        assert (try lake.drop_upload("batch")) is .Err(.NotFound { .. })
+        let r_new: UploadPart = lake.put_upload("batch", 0, other_schema, up_dir)?
+        assert r_new == UploadPart { rows: 2, parts: 1, stored: true }
+        let desc2: WireSchema = describe_wire("select * from iceblood_upload('batch')", [], mut lake, pool, true)?
+        assert desc2.estimated_rows == .Some(2)
+        assert run_rows(mut lake, pool, "select k from iceblood_upload('batch') order by k")? == ["10", "20"]
+
+        // Commit cleans up all upload files.
+        lake.end(true, pool)?
+        assert lake.upload_dir.len() == 0
+        if (try std.sys.Fs.exists(up_dir)).ok() == .Some(true) {
+            assert (try std.sys.Fs.list(up_dir))?.len() == 0
+        }
+
+        // Refused in views and macros (outside and inside a transaction).
+        assert (try run_rows(mut lake, pool, "create temp view v as select * from iceblood_upload('batch')")) is .Err(_)
+        assert (try run_rows(mut lake, pool, "create view v as select * from iceblood_upload('batch')")) is .Err(_)
+        assert (try run_rows(mut lake, pool, "create materialized view mv as select * from iceblood_upload('batch')")) is .Err(_)
+        assert (try run_rows(mut lake, pool, "create macro m() as table select * from iceblood_upload('batch')")) is .Err(_)
+    }
+}
+
+test "schema-only upload creates empty table and inserts 0 rows" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir: str = objstore.slashed(tmp.path())
+        let up_dir: str = "$dir/uploads"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir)
+        defer lake.close()
+
+        let empty_stream: Vec<u8> = make_ipc_schema_only()?
+        lake.begin(false)?
+        let r: UploadPart = lake.put_upload("empty_u", 0, empty_stream, up_dir)?
+        assert r == UploadPart { rows: 0, parts: 1, stored: true }
+        let _ = run_rows(mut lake, pool, "create table empty_t as select * from iceblood_upload('empty_u')")?
+        let _ = run_rows(mut lake, pool, "insert into empty_t select * from iceblood_upload('empty_u')")?
+        assert run_rows(mut lake, pool, "select count(*) from empty_t")? == ["0"]
+        let desc: WireSchema = describe_wire("select * from empty_t", [], mut lake, pool, true)?
+        assert desc.names == ["id", "s"]
+        lake.end(true, pool)?
+    }
+}
+
+test "put_upload on ENOSPC returns DiskFull and removes partial files" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir: str = objstore.slashed(tmp.path())
+        let up_dir: str = "$dir/uploads"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir)
+        defer lake.close()
+
+        let p0: Vec<u8> = make_ipc_i64_str([1, 2], ["a", "b"])?
+        lake.begin(false)?
+        let err: Result<UploadPart, UploadError> = provide { Trouble(no_cut(), .UploadDiskFull) } {
+            try lake.put_upload("full_u", 0, p0, up_dir)
+        }
+        assert err is .Err(.DiskFull { .. })
+        // Partial file & directory were cleaned up, and a subsequent upload succeeds once space is back.
+        let ok: UploadPart = lake.put_upload("full_u", 0, p0, up_dir)?
+        assert ok.rows == 2 && ok.stored
+        lake.end(false, pool)?
+    }
+}
