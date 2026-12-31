@@ -52,7 +52,7 @@ By expected gain for tables on object storage. *Format* says what an index file 
 | 2 | Store competitive (count, length) pairs per posting block | Common words: 100% of blocks scored falls towards 0.05%. Precondition for skipping reads | New text version | Measured, one word |
 | 3 | Store raw vectors by cluster | Re-ranking requests 100 to 70, bytes 0.31 to 1.07 MB | New vector feature bit | Measured |
 | 4 | Choose the number of re-ranked rows by RaBitQ's bound | 37 instead of 100 vectors on easy queries, +2 to 4 points of recall on hard ones | None | Measured |
-| 5 | Read text lengths and common words' lists only where candidates are | Nothing at 4 million rows, required from tens of millions | None for lists; block offsets for lengths | Measured bytes, extrapolated |
+| 5 | Read text lengths and common words' lists only where candidates are | Nothing at 4 million rows, required from tens of millions | Checksums per block for lists; block offsets for lengths | Measured bytes, extrapolated |
 | 6 | Merge postings and lists by renumbering rows | No tokenizing, clustering or source reads when parts are joined | None | Doris, ClickHouse, Lance |
 | 7 | Number of clusters calibrated per index, for a recall target | Half the bytes on small tables, a known recall on large ones | Calibration in the head | Measured need, authors' method |
 | 8 | Weighted fusion as a SQL function | Ranking quality; no I/O | None | Authors' |
@@ -173,10 +173,11 @@ The size was the open question. A directory entry grows by the pairs beyond the 
 | `python async performance` | 127 | 67 | 51 |
 | `what is the best way to store time series data` | 8,143 | 415 | 7,728 |
 
+- **Parts of a list** can't be read with today's format: one checksum covers a list's directory and all its rows, and another all its counts (`pkg/fts/build.blood`), so nothing read alone could be verified. It takes a checksum for each block, or for groups of them, and so a feature bit.
 - At 4 million rows the best case saves about 1.7 MB and costs a round. Not worth it. At 100 million rows it would be 25 times that, if lists grow in proportion.
 - **Lengths** take about a byte per row and are read for every ranking: 4 MB here, about 1 GB at a billion rows, by arithmetic. `the best database` needs those of fewer than 30,000 of 4 million rows. Blocks of 128 lengths are packed at varying widths, so reading some of them needs their offsets in the head or a fixed width per piece. Built since for rare words, by whole pieces of 65,536 rows (SV6).
 - **Final read.** The chosen rows are read from the table and scored again. [Lance's format](https://github.com/lance-format/lance/blob/d3c762ad143bba052345ac46002ceac81232a319/docs/src/format/index/scalar/fts.md) allows covering columns in the index, so that a top 10 needs no table read.
-- **Between parts**, a score floor found in one prunes the others. Lance added that in [#13410](https://github.com/lance-format/lance/pull/13410), lowered by one step of the float so that ties survive. `scan/best.blood` already does it, with a margin.
+- **Between parts**, a score floor found in one prunes the others. Lance added that in [#13410](https://github.com/lance-format/lance/pull/13410), lowered by one step of the float so that ties survive. `scan/best.blood` already does it, with a margin. Whole parts can't be skipped before they are read, as Lance does since [#13905](https://github.com/lance-format/lance/pull/13905): a dictionary entry has no bound, and the pairs are in the list. **Measured** what a stored bound for each word and part would spare if even the final bar were known at the start: over 2 million made-up texts whose rarer words come and go with time, in 8 parts, nothing for eight of nine queries and 2 of 8 parts (0.6 of 2.3 MB) for one; in 2 parts nothing. Every part has some short text that could reach the bar. Parts without any of the words are already skipped, as the dictionary tells. So it isn't built.
 - **Absent words.** Quickwit [#6915](https://github.com/quickwit-oss/quickwit/pull/6915) caches that a split lacks a term. Splits never change, so the entry never expires and serves every query with that term. Our parts are as immutable. This fits row T16.
 
 ## Index maintenance
