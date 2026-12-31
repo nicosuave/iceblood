@@ -123,6 +123,15 @@ Tables derived from CLDR 48 and the Unicode Character Database 17, by way of Duc
 `pkg/zone/table.blood` is generated from the IANA time zone database (<https://www.iana.org/time-zones>), which is in the
 public domain.
 
+## LeanDB
+
+<https://github.com/alexoltean61/leandb>. Copyright (c) 2026 Alexandru Oltean, Mihail Stoian, Cristian Rusu, and Andreas Kipf. [MIT License](#mit-license).
+
+| File | Adapted from |
+| --- | --- |
+| `lean/IcebloodVerify/Core/Contract.lean` | Decoupled `CorrectnessSolution` contract pattern: `lean/VerifiedBespoke/Correctness.lean` |
+| `lean/scripts/audit.py` | Reproducible extraction drift check, forbidden-token scan, and `#print axioms` audit: `scripts/proof/prove-joblight.py` |
+
 ## License texts
 
 ### MIT License

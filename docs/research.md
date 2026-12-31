@@ -46,6 +46,7 @@ Every technique from our research, with what the source engine really does, its 
 - [Parquet decoding, encodings and layout](research/parquet-decoding.md)
 - [Academic papers](research/academic.md)
 - [Frontier engines and papers (2025–2026)](research/frontier-2026.md)
+- [LeanDB: decoupled Lean 4 verification](research/leandb.md)
 
 The [design](design.md) came before them; rows that come from it say "design" and its section.
 New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too.
@@ -981,3 +982,13 @@ For the notebook's result tables. The whole write-up, with the design that follo
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | RS1 | Remote server attachment and SQL pass-through: DuckDB 2.0 Quack ([`ATTACH 'quack:host'`, `CONNECT`](https://duckdb.org/docs/2.0/quack/overview)), `duckdb-postgres` (`postgres_query`; one written database per transaction), Trino PostgreSQL connector, ClickHouse `remote()` | `duckdb-postgres`: refuses writes to two databases in one transaction; Trino/DuckDB: push down only supported shapes and keep credentials out of plans and errors | **Built (`TYPE iceblood`)**, `pkg/engine/server_*.blood`. **Differs on purpose:** uses standard `ATTACH 'http(s)://...' AS name (TYPE iceblood ...)` and `CREATE SECRET (TYPE iceblood, ...)` rather than adding a `CONNECT` keyword or `remote()` table function; rewrites SQL at the token level (stripping the catalog prefix and inserting `DEFAULT_SCHEMA`/`USE` schema while preserving bytes, comments, strings, and bound parameters sent out-of-band as Arrow IPC) and maps remote error `(line, column)` back to original offsets; refuses non-loopback plain `http://` tokens without `ALLOW_HTTP true` and refuses URL userinfo; checks local access rules and `READ_ONLY` before forwarding; starts remote transactions lazily on first use, enforces one written database per transaction, refuses servers with `"transactions": false` inside a transaction instead of silently autocommitting, and preserves SQLSTATE `08007` on uncertain commits; decodes parallel Arrow IPC streams via `exec.ArrowReader` into a spilling `exec.Context` table with 20 ms interruptible waits that send `DELETE /v1/query/<id>` on cancellation |
+
+## Formal verification
+
+Decoupled post-hoc proofs in Lean 4 without modifying or annotating engine code. The full write-up, TCB, and limits live in [research/leandb.md](research/leandb.md).
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| FV1 | Decoupled extraction, frozen specs/contracts, parallel proof fan-out, and zero-trust axiom audit (LeanDB, `arXiv:2612.44661`) | Re-extract and diff `Generated.lean` against live source; reject `sorry`/`admit`/`axiom`/`opaque`; enforce `#print axioms ⊆ {propext, Classical.choice, Quot.sound}` | **Differs:** Blood `0.0.24` has no Charon/Aeneas MIR backend, so `lean/scripts/blood2lean.py` mechanically AST-compiles 7 soundness-critical kernels (`RealKey`, `Interval`, `TopKey`, `TextSpan`, `Sifted`, `PagePrune`, `DeleteScope` — **63/63 live Blood declarations = 100% AST-compiled**, incl. `for` loops, `Vec` mutations, and `mut` receivers) directly from `pkg/**/*.blood` with zero `.blood` edits and zero hand-lowered models. `lean/scripts/audit.py` enforces 100% AST compilation, zero drift, clean `lake build`, and standard axioms only; `lean/tests/test_blood2lean_mutation.py` runs 10 live `.blood` mutations covering all 7 targets to verify edits mechanically break the Lean proofs |
+| FV2 | Compiler-backed Blood MIR → Lean 4 extraction (analogous to Rust's Charon/Aeneas) | Eliminates handwritten lowering from the TCB | **Missing:** requires a Blood compiler MIR/BIR export backend |
+
