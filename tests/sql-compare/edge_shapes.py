@@ -1,5 +1,6 @@
 # edge_shapes.py BIN SEED N: random window frames, aggregates of pairs with FILTER, arg_min(DISTINCT x, y, n), captures of
-# regexes, and filters that can fail over joins, EXCEPT, INTERSECT and arg_max, against DuckDB.
+# regexes, and filters that can fail over joins, EXCEPT, INTERSECT and arg_max, against DuckDB. First, that deep nesting is
+# refused.
 import sys,os,random,duckdb,re
 B,seed,N=os.path.realpath(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); D=duckdb.connect()
 def norm(v):
@@ -66,6 +67,12 @@ KINDS=[window,window,window,argd,group,regex,regex,joins,sets,best]
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),"../../python/src")); os.environ["ICEBLOOD_BINARY"]=B
 import iceblood
 S=iceblood.connect(init=False); bad=err=0; seen={}
+# What is nested 2,500 times is refused, before the stack runs out.
+for a,o,m,c in [("select ","sum(1) over (rows ","1"," preceding)"),("select ","sum(1) over (partition by ","1",")"),("select 1 group by ","grouping sets (","1",")"),("select 1 group by grouping sets (","(","1",")"),("select ","(","1",")"),("select ","abs(","1",")"),("copy (select 1 a) to '/nowhere/x.parquet' (field_ids ","{a: ","1","}")]:
+    q=a+o*2500+m+c*2500+")"*(a.count("(")-a.count(")"))
+    try: S.execute(q); e="no error"
+    except Exception as x: e=str(x)
+    if "nested too deeply" not in e: seen["nested",o]=1; print("FAIL nested",o,e[:200])
 for n in range(N):
     k=R.choice(KINDS); q=k()
     try: want=[tuple(norm(x) for x in r) for r in D.execute(q).fetchall()]
