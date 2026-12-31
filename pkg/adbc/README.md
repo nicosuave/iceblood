@@ -111,7 +111,8 @@ In the client's process:
   machine's memory. Memory that the client allocates while a statement runs counts towards that statement's limit.
 - After `fork`, the child can't use an engine that ran before the fork, and is told so. Python's `multiprocessing` needs `spawn` or
   `forkserver`.
-- The library's threads outlive its connections, so it must not be unloaded (`dlclose`). ADBC's driver managers don't.
+- The library's threads outlive its connections, so it stays loaded until the process ends, also where a driver manager
+  unloads it.
 - The engine leaves the process's signal handlers, environment and limits as they are. Where the limit on open files is
   low (256 on macOS), many connections may need a higher one.
 

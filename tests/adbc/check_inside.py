@@ -312,7 +312,7 @@ folder = tempfile.mkdtemp()
 other = connect()
 assert one(other, "select 1") == [1]
 large = "select i, count(*) as n, max(i::varchar) as s from range(60000000) t(i) group by i"
-for text in (f"select count(*) from ({{large}})", f"create table made as {{large}}", f"copy ({{large}}) to '{{folder}}/made.parquet'", f"copy ({{large}}) to '{{folder}}/parts' (per_thread_output)"):
+for text in (f"select count(*) from ({{large}})", f"create table made as {{large}}", f"copy ({{large}}) to '{{folder}}/made.parquet'", f"copy ({{large}}) to '{{folder}}/parts' (format parquet, per_thread_output)"):
     conn = connect(memory=100000, folder=folder)
     assert one(conn, "select 1") == [1]
     size = int(open("/proc/self/statm").read().split()[0]) * 4096

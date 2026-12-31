@@ -1,5 +1,6 @@
 // Call the built driver through Apache's declarations. The driver manager fills missing slots,
 // so do this part without it. In particular, check that 1.0 callers can use shorter structs.
+#define _DEFAULT_SOURCE  // usleep
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -8,6 +9,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 _Static_assert(ADBC_DRIVER_1_0_0_SIZE == 29 * 8, "1.0 driver");
@@ -118,5 +120,13 @@ int main(int argc, char **argv) {
     const char *iceblood = argc == 4 ? argv[3] : NULL;
     check(init, ADBC_VERSION_1_0_0, argv[2], iceblood);
     check(init, ADBC_VERSION_1_1_0, argv[2], iceblood);
+    // Some driver managers unload a driver once it is released. The engine's idle threads must outlive that.
+#ifdef _WIN32
+    FreeLibrary(lib);
+    Sleep(500);
+#else
+    dlclose(lib);
+    usleep(500000);
+#endif
     return 0;
 }
