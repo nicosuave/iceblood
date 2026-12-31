@@ -177,6 +177,55 @@ def check_sets():
         ):
             check_query(f'hive_{rgs} {sql[:40]}', sql, 4)
 
+    # 3. Mix of short and very long (> 2 MiB LARGE_FOOTER) footers with more workers than files,
+    #    plus edge cases: wrong start, damaged end, < 12 bytes, and missing file.
+    dl = f'{root}/large_mix'
+    os.mkdir(dl)
+    write(f'{dl}/00_short.parquet', 0, 0)
+    write(f'{dl}/01_large.parquet', 1, 2_300_000)
+    write(f'{dl}/02_short.parquet', 2, 1000)
+    write(f'{dl}/03_large.parquet', 3, 2_200_000)
+    write(f'{dl}/04_short.parquet', 4, 90_000)
+    glob_l = f"{dl}/*.parquet"
+    for sql in (
+        f"SELECT count(*), min(k), max(k), sum(v) FROM read_parquet('{glob_l}')",
+        f"SELECT k, count(*), min(s) FROM read_parquet('{glob_l}') WHERE k IN (1, 3) GROUP BY k ORDER BY k",
+        f"SELECT count(*) FROM parquet_metadata('{glob_l}')",
+    ):
+        check_query(f'large_mix w=16 {sql[:35]}', sql, 16)
+    # Single > 2 MiB footer file with more workers than files.
+    check_query('single_large w=8', f"SELECT count(*), sum(v), min(s) FROM read_parquet('{dl}/01_large.parquet')", 8)
+
+    # Wrong start (PARX at offset 0) on both short and > 2 MiB footer files with workers > files.
+    dhead = f'{root}/wrong_start'
+    os.mkdir(dhead)
+    for name in ('00_short.parquet', '01_large.parquet'):
+        raw = open(f'{dl}/{name}', 'rb').read()
+        open(f'{dhead}/{name}', 'wb').write(b'PARX' + raw[4:])
+    check_query(
+        'wrong_start w=12',
+        f"SELECT count(*), min(k), max(k), sum(v) FROM read_parquet('{dhead}/*.parquet')",
+        12,
+        f"SELECT count(*), min(k), max(k), sum(v) FROM read_parquet(['{dl}/00_short.parquet', '{dl}/01_large.parquet'])",
+    )
+
+    # Damaged end, < 12 bytes, and damaged > 2 MiB footer body with workers > files must fail naming the file.
+    for tag, src, mut in (
+        ('bad_tail', f'{dl}/00_short.parquet', lambda b: b[:-4] + b'PARX'),
+        ('short_7b', f'{dl}/00_short.parquet', lambda b: b'PAR1PAR'[:7]),
+        ('bad_large_body', f'{dl}/01_large.parquet', lambda b: b[:-8 - struct.unpack('<I', b[-8:-4])[0]] + bytes(64) + b[-8 - struct.unpack('<I', b[-8:-4])[0] + 64:]),
+    ):
+        dbad = f'{root}/edge_{tag}'
+        os.mkdir(dbad)
+        shutil.copyfile(f'{dl}/02_short.parquet', f'{dbad}/00_ok.parquet')
+        shutil.copyfile(f'{dl}/03_large.parquet', f'{dbad}/01_large_ok.parquet')
+        open(f'{dbad}/02_{tag}.parquet', 'wb').write(mut(open(src, 'rb').read()))
+        asked += 1
+        code, got, err = ask(f"SELECT count(*) FROM read_parquet('{dbad}/*.parquet')", 12)
+        if code != 1 or f'02_{tag}.parquet' not in err:
+            bad += 1
+            print(f'WRONG edge {tag}: code={code} err={err[:200]} got={got[:3]}')
+
 
 try:
     check_sets()

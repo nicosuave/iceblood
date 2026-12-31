@@ -326,34 +326,114 @@ pub fn read_footers(files: Vec<PlainFile>, pool: objstore.Pool, whole: bool = fa
     let out: Vec<parquet.FileMetaData> = []
     let n: u64 = std.num.min(pool.workers(), files.len())
     if n == 0 { return out }
-    // By file, a large footer that all workers decoded together.
-    let large: Vec<Option<parquet.FileMetaData>> = [.None for _ in 0..files.len()]
-    if !whole && mentioned is .Some(names) && files.len() < pool.workers() {
-        for i in 0..files.len() { if objstore.is_local(files[i].url) && files[i].size >= parquet.LARGE_FOOTER { large[i] = large_footer(files[i].url, names, ids, pool)? } }
-    }
-    let done: Vec<bool> = [m is .Some(_) for m in large]
-    let parts: Vec<Result<Vec<parquet.FileMetaData>, ScanError>> = std.tasks.run_workers<Result<Vec<parquet.FileMetaData>, ScanError>>(n, |k: u64| -> Result<Vec<parquet.FileMetaData>, ScanError> {
-        try footers_share(files, k, n, pool, whole, mentioned, ids, done)
-    })
+    let split_large: bool = !whole && mentioned is .Some(_) && files.len() < pool.workers()
+    let all_local: bool = !whole && files.all(|f: PlainFile| -> bool { objstore.is_local(f.url) })
     // Footers of many row groups are large, so they are moved and not copied.
-    let slots: Vec<Option<parquet.FileMetaData>> = move large
-    let k: u64 = 0
-    for r in move parts {
-        match move r {
-            .Ok(ms) => {
-                let i: u64 = k
-                for m in move ms {
-                    while done[i] { i += n }
-                    slots[i] = .Some(move m)
-                    i += n
+    let slots: Vec<Option<parquet.FileMetaData>> = [.None for _ in 0..files.len()]
+    if all_local {
+        read_local_footers(files, n, pool, mentioned, ids, split_large, mut slots)?
+    } else {
+        let parts: Vec<Result<Vec<Option<parquet.FileMetaData>>, ScanError>> = std.tasks.run_workers<Result<Vec<Option<parquet.FileMetaData>>, ScanError>>(n, |k: u64| -> Result<Vec<Option<parquet.FileMetaData>>, ScanError> {
+            try footers_share(files, k, n, pool, whole, mentioned, ids, split_large)
+        })
+        let k: u64 = 0
+        for r in move parts {
+            match move r {
+                .Ok(ms) => {
+                    let i: u64 = k
+                    for m in move ms {
+                        slots[i] = move m
+                        i += n
+                    }
                 }
+                .Err(e) => fail e,
             }
-            .Err(e) => fail e,
+            k += 1
         }
-        k += 1
+    }
+    if split_large {
+        if mentioned is .Some(names) {
+            let sc: parquet.SchemaCache = parquet.SchemaCache.new()
+            for i in 0..slots.len() {
+                if slots[i] is .Some(_) { continue }
+                let got: Option<parquet.FileMetaData> = large_footer(files[i].url, names, ids, pool)?
+                slots[i] = .Some(if move got is .Some(m) { move m } else { local_footer(files[i].url, whole, mentioned, ids, pool, mut sc, false)? })
+            }
+        }
     }
     for s in move slots { if move s is .Some(m) { out.push(move m) } }
     out
+}
+
+/// Reads all-local footers in file order across `n` workers, overlapping disk reads with bounded
+/// [[FooterAhead]] announcements on Linux once a read is seen to come from disk.
+priv fn read_local_footers(
+    files: Vec<PlainFile>, n: u64, pool: objstore.Pool, mentioned: Option<Vec<str>>, ids: Vec<i32>, split_large: bool, mut slots: Vec<Option<parquet.FileMetaData>>,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires n > 0 {
+    let next: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move next)
+    let ahead: FooterAhead = new_footer_ahead()
+    defer release_footer_ahead(move ahead)
+    let parts: Vec<Result<Vec<(u64, Option<parquet.FileMetaData>)>, ScanError>> = std.tasks.run_workers<Result<Vec<(u64, Option<parquet.FileMetaData>)>, ScanError>>(n, |_: u64| -> Result<Vec<(u64, Option<parquet.FileMetaData>)>, ScanError> {
+        try local_footers_worker(files, next, ahead, pool, mentioned, ids, split_large)
+    })
+    stop_footer_ahead(ahead)
+    for r in move parts {
+        match move r {
+            .Ok(ms) => {
+                for (i, m) in move ms { slots[i] = move m }
+            }
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn local_footers_worker(
+    files: Vec<PlainFile>, next: std.sync.Shared<std.sync.Atomic<u64>>, ahead: FooterAhead, pool: objstore.Pool, mentioned: Option<Vec<str>>, ids: Vec<i32>, split_large: bool,
+) -> Vec<(u64, Option<parquet.FileMetaData>)> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let out: Vec<(u64, Option<parquet.FileMetaData>)> = []
+    let end: Vec<u8> = []
+    let sc: parquet.SchemaCache = parquet.SchemaCache.new()
+    let reuse: bool = files.len() > 1
+    loop {
+        if pool.stopped() {
+            stop_footer_ahead(ahead)
+            fail .Cancelled
+        }
+        if footer_ahead_is_stopped(ahead) { break }
+        let i: u64 = next.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1, .Relaxed) })
+        if i >= files.len() { break }
+        let f: view PlainFile = files[i]
+        if f.size < 12 {
+            stop_footer_ahead(ahead)
+            fail parquet_error(f.url, .Truncated)
+        }
+        if std.os.linux() && footer_ahead_is_disk(ahead) { announce_plain_ahead(ahead, files, next, i + 1, pool) }
+        match local_end_ahead(files, i, next, mentioned, ids, split_large, pool, ahead, mut end, mut sc, reuse) {
+            .Got { meta, .. } => out.push((i, .Some(move meta))),
+            .Large { .. } => out.push((i, .None)),
+            .Fallback => {
+                let m: parquet.FileMetaData = local_footer(f.url, false, mentioned, ids, pool, mut sc, reuse) catch { e => {
+                    stop_footer_ahead(ahead)
+                    fail e
+                } }
+                out.push((i, .Some(move m)))
+            }
+        }
+    }
+    out
+}
+
+priv fn plain_frontier(next: std.sync.Shared<std.sync.Atomic<u64>>, floor: u64) -> u64 {
+    std.num.max(floor, next.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(.Relaxed) }))
+}
+
+priv fn announce_plain_ahead(ahead: FooterAhead, files: Vec<PlainFile>, next: std.sync.Shared<std.sync.Atomic<u64>>, floor: u64, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    let frontier: u64 = plain_frontier(next, floor)
+    let (lo, hi): (u64, u64) = claim_footer_ahead(ahead, frontier, files.len(), FOOTER_AHEAD)
+    for j in lo..hi {
+        open_and_announce_one(ahead, j, files[j].url, objstore.local_path(files[j].url), files[j].size, FOOTER_AHEAD, pool, plain_frontier(next, floor))
+    }
 }
 
 /// The footers of files, some of which others use as well.
@@ -448,11 +528,12 @@ priv fn decoded_names(m: parquet.FileMetaData) -> Vec<str> {
     [names[i].clone() for i in 0..names.len() if i < first.columns.len() && first.columns[i].meta_data is .Some(_)]
 }
 
-/// The footer of every `n`th of `files` from the `k`th on, but for those that are `done`.
-priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool, whole: bool, mentioned: Option<Vec<str>>, ids: Vec<i32>, done: Vec<bool>) -> Vec<parquet.FileMetaData>
+/// The footer of every `n`th of `files` from the `k`th on. Returns `.None` for local files whose
+/// footer turned out to be `LARGE_FOOTER` or longer when `split_large` is set.
+priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool, whole: bool, mentioned: Option<Vec<str>>, ids: Vec<i32>, split_large: bool) -> Vec<Option<parquet.FileMetaData>>
     needs { std.sys.Fs, objstore.Host } fails { ScanError } requires n > 0
 {
-    let mine: Vec<u64> = [i for i in 0..files.len() if i % n == k && !done[i]]
+    let mine: Vec<u64> = [i for i in 0..files.len() if i % n == k]
     let ends: Vec<Vec<u8>> = [[] for _ in mine]
     // Files whose end is still to be fetched, by their place in `mine`, and how much of it.
     let want: Vec<(u64, u64)> = []
@@ -465,6 +546,7 @@ priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool
         }
     }
     let read: Vec<Option<parquet.FileMetaData>> = [.None for _ in mine]
+    let deferred: Vec<bool> = [false for _ in mine]
     // For the ends of local files, one after another.
     let end: Vec<u8> = []
     let sc: parquet.SchemaCache = parquet.SchemaCache.new()
@@ -474,11 +556,17 @@ priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool
         fetch_ends(files, mine, want, k, pool, mut ends)?
         want.clear()
         for j in 0..mine.len() {
-            if read[j] is .Some(_) { continue }
+            if read[j] is .Some(_) || deferred[j] { continue }
             let f: view PlainFile = files[mine[j]]
             if objstore.is_local(f.url) {
-                let got: Option<parquet.FileMetaData> = if whole { .None } else { local_end(f, mentioned, ids, pool, mut end, mut sc, reuse) }
-                read[j] = .Some(if move got is .Some(m) { move m } else { local_footer(f.url, whole, mentioned, ids, pool, mut sc, reuse)? })
+                if !whole {
+                    match local_end(f, mentioned, ids, split_large, pool, mut end, mut sc, reuse) {
+                        .Got { meta, .. } => { read[j] = .Some(move meta); continue }
+                        .Large { .. } => { deferred[j] = true; continue }
+                        .Fallback => {}
+                    }
+                }
+                read[j] = .Some(local_footer(f.url, whole, mentioned, ids, pool, mut sc, reuse)?)
                 continue
             }
             let r: Result<parquet.FileMetaData, u64> = try { if whole { parquet.read_metadata_tail(ends[j], f.size)? } else { footer_naming_cached(ends[j], f.size, mentioned, ids, mut sc, reuse)? } } catch { e => fail parquet_error(f.url, e) }
@@ -498,12 +586,14 @@ priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool
             }
         }
     }
-    let out: Vec<parquet.FileMetaData> = []
+    let out: Vec<Option<parquet.FileMetaData>> = []
+    let j: u64 = 0
     for r in move read {
         match move r {
-            .Some(m) => out.push(move m),
-            .None => fail parquet_error(files[mine[out.len()]].url, .Truncated),
+            .Some(m) => out.push(.Some(move m)),
+            .None => if deferred[j] { out.push(.None) } else { fail parquet_error(files[mine[j]].url, .Truncated) },
         }
+        j += 1
     }
     out
 }
@@ -516,41 +606,125 @@ priv fn fetch_ends(files: Vec<PlainFile>, mine: Vec<u64>, want: Vec<(u64, u64)>,
     for i in 0..want.len() { ends[want[i].0] = std.mem.take(mut got[i]) }
 }
 
-/// The footer of a local file read by [[read_end]]. `.None` if that finds none, which [[local_footer]] then reads or reports.
-priv fn local_end(f: PlainFile, mentioned: Option<Vec<str>>, ids: Vec<i32>, pool: objstore.Pool, mut end: Vec<u8>, mut sc: parquet.SchemaCache, reuse: bool) -> Option<parquet.FileMetaData> needs { std.sys.Fs, objstore.Host } {
+/// Outcome of [[read_end]] on a local Parquet file.
+priv enum EndRead {
+    Got { meta: parquet.FileMetaData, bytes: u64, io_ns: u64, probed: u64 }
+    /// Footer is at least [[parquet.LARGE_FOOTER]] and `split_large` was requested.
+    Large { io_ns: u64, probed: u64 }
+    /// Footer is unusual, damaged, or larger than [[MOST_COPIED]] without splitting.
+    Fallback
+}
+
+/// Reads a local file's footer using lookahead descriptor `ahead` when available, detecting cold disk
+/// reads on Linux from I/O time alone to trigger bounded lookahead for the remaining files.
+priv fn local_end_ahead(
+    files: Vec<PlainFile>, i: u64, next: std.sync.Shared<std.sync.Atomic<u64>>, mentioned: Option<Vec<str>>, ids: Vec<i32>, split_large: bool, pool: objstore.Pool, ahead: FooterAhead, mut end: Vec<u8>, mut sc: parquet.SchemaCache, reuse: bool,
+) -> EndRead needs { std.sys.Fs, objstore.Host } {
+    let f: view PlainFile = files[i]
+    let path: str = objstore.local_path(f.url).clone()
+    let linux: bool = std.os.linux()
+    let mode: u64 = if linux { footer_ahead_mode(ahead) } else { DISK_WARM }
+    if mode == DISK_COLD {
+        if take_footer_ahead(ahead, i) is .Some(entry) {
+            let AheadFd { fd: shared, was_open, .. } = move entry
+            let res: EndRead = shared.with(|fd: std.os.Fd| -> EndRead {
+                read_end(fd, f.size, mut end, split_large, false, false, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { (try footer_naming_cached(tail, f.size, mentioned, ids, mut sc, reuse)).ok() })
+            })
+            if res is .Got { bytes, .. } {
+                if !was_open {
+                    pool.note_fs("OPEN", path, 0, 0)
+                    if files.len() <= objstore.MOST_OPEN { pool.opened.keep(f.url, shared) }
+                }
+                pool.note_fs("READ", path, bytes, f.size - bytes)
+            }
+            objstore.release_file(move shared)
+            return res
+        }
+    }
+    let (shared, was_open): (std.sync.Shared<std.os.Fd>, bool) = match pool.opened.file(f.url) {
+        .Some(existing) => (move existing, true),
+        .None => {
+            // [[local_footer]] meets the same failures again and reports them.
+            let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return .Fallback }
+            (std.sync.Shared.new<std.os.Fd>(move fd), false)
+        }
+    }
+    let announce: bool = linux && mode == DISK_COLD
+    let measure_io: bool = linux && mode == DISK_UNKNOWN
+    let res: EndRead = shared.with(|fd: std.os.Fd| -> EndRead {
+        read_end(fd, f.size, mut end, split_large, announce, measure_io, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { (try footer_naming_cached(tail, f.size, mentioned, ids, mut sc, reuse)).ok() })
+    })
+    if measure_io {
+        let (io_ns, probed): (u64, u64) = match res {
+            .Got { io_ns, probed, .. } => (io_ns, probed),
+            .Large { io_ns, probed } => (io_ns, probed),
+            .Fallback => (0, 0),
+        }
+        if probed > 0 && footer_ahead_note_io(ahead, io_ns, probed, DISK_FOOTER_MIN_NS) {
+            announce_plain_ahead(ahead, files, next, i + 1, pool)
+        }
+    }
+    if res is .Got { bytes, .. } {
+        if !was_open {
+            pool.note_fs("OPEN", path, 0, 0)
+            if files.len() <= objstore.MOST_OPEN { pool.opened.keep(f.url, shared) }
+        }
+        pool.note_fs("READ", path, bytes, f.size - bytes)
+    }
+    objstore.release_file(move shared)
+    res
+}
+
+/// The footer of a local file read by [[read_end]]. `.Fallback` if that finds none, which [[local_footer]] then reads or reports.
+priv fn local_end(f: PlainFile, mentioned: Option<Vec<str>>, ids: Vec<i32>, split_large: bool, pool: objstore.Pool, mut end: Vec<u8>, mut sc: parquet.SchemaCache, reuse: bool) -> EndRead needs { std.sys.Fs, objstore.Host } {
     let path: str = objstore.local_path(f.url).clone()
     // [[local_footer]] meets the same failures again and reports them.
-    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { _ => return .Fallback }
     defer std.sys.Fs.close_quiet(move fd)
-    let got: Option<(parquet.FileMetaData, u64)> = read_end(fd, f.size, mut end, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { .Some(footer_naming_cached(tail, f.size, mentioned, ids, mut sc, reuse) catch { _ => return .None }) })
-    let .Some((m, n)) = move got else { return .None }
-    pool.note_fs("OPEN", path, 0, 0)
-    pool.note_fs("READ", path, n, f.size - n)
-    .Some(move m)
+    let res: EndRead = read_end(fd, f.size, mut end, split_large, false, false, |tail: [u8]| -> Option<Result<parquet.FileMetaData, u64>> { .Some(footer_naming_cached(tail, f.size, mentioned, ids, mut sc, reuse) catch { _ => return .None }) })
+    if res is .Got { bytes, .. } {
+        pool.note_fs("OPEN", path, 0, 0)
+        pool.note_fs("READ", path, bytes, f.size - bytes)
+    }
+    res
 }
 
 /// The footer of the open Parquet file `fd` of `size` bytes and how many bytes were read for it, into `end`, which grows to hold them. Mapping
 /// each of many files takes longer than decoding their footers: every worker's `mmap` and `munmap` wait for one lock of the process, and each
-/// `munmap` interrupts the other cores. `.None` if the footer is long or anything is unusual.
-priv fn read_end(fd: std.os.Fd, size: u64, mut end: Vec<u8>, decode: |[u8]| -> Option<Result<parquet.FileMetaData, u64>> from {}) -> Option<(parquet.FileMetaData, u64)> needs { std.sys.Fs, objstore.Host } {
-    if size < 12 { return .None }
+/// `munmap` interrupts the other cores. `.Large` if `split_large` is set and the footer is at least `LARGE_FOOTER`, `.Fallback` if anything else is unusual.
+priv fn read_end(fd: std.os.Fd, size: u64, mut end: Vec<u8>, split_large: bool, announce: bool, measure_io: bool, decode: |[u8]| -> Option<Result<parquet.FileMetaData, u64>> from {}) -> EndRead needs { std.sys.Fs, objstore.Host } {
+    if size < 12 { return .Fallback }
     let n: u64 = std.num.min(size, FIRST_END)
     if end.len() < n { end = Vec.filled(n, 0) }
-    if !objstore.read_whole(fd, 0, mut end[0..4]) || end[0] != 80 || end[1] != 65 || end[2] != 82 || end[3] != 49 { return .None }
+    let io_ns: u64 = 0
+    let probed: u64 = 0
+    let t0: u64 = if measure_io { std.sys.Clock.now() } else { 0 }
+    if announce { announce_file_ends(fd, size) }
+    if !objstore.read_whole(fd, 0, mut end[0..4]) || end[0] != 80 || end[1] != 65 || end[2] != 82 || end[3] != 49 { return .Fallback }
+    if measure_io {
+        io_ns += std.sys.Clock.now() - t0
+        probed += 4
+    }
     // Not as many as the file before needed, which may be the only one with a long footer.
     for _ in 0..2 {
         if end.len() < n { end = Vec.filled(n, 0) }
-        if !objstore.read_whole(fd, size - n, mut end[0..n]) { return .None }
-        let .Some(read) = decode(end[0..n]) else { return .None }
+        let t1: u64 = if measure_io { std.sys.Clock.now() } else { 0 }
+        if !objstore.read_whole(fd, size - n, mut end[0..n]) { return .Fallback }
+        if measure_io {
+            io_ns += std.sys.Clock.now() - t1
+            probed += n
+        }
+        let .Some(read) = decode(end[0..n]) else { return .Fallback }
         match move read {
-            .Ok(m) => return .Some((move m, n)),
+            .Ok(m) => return .Got { meta: move m, bytes: n, io_ns: io_ns, probed: probed },
             .Err(more) => {
-                if more > MOST_COPIED || more > size { return .None }
+                if split_large && more >= parquet.LARGE_FOOTER && more <= size { return .Large { io_ns: io_ns, probed: probed } }
+                if more > MOST_COPIED || more > size { return .Fallback }
                 n = more
             }
         }
     }
-    .None
+    .Fallback
 }
 
 /// The longest footer that is read into memory instead of mapped.

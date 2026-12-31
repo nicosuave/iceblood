@@ -1,0 +1,374 @@
+/// Unit tests for bounded local footer lookahead, disk detection, and deferred large-footer decoding.
+namespace scan
+
+/// Writes a valid Parquet file with `cols` BIGINT columns and `groups` 1-row groups.
+/// With `cols = 16` and `groups = 1800` the Thrift footer exceeds `parquet.LARGE_FOOTER` (2 MiB).
+priv fn make_parquet_bytes(cols: u64, groups: u64) -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: (c + 1).to_i32(), name: "c$c", typ: .Long, required: true, initial: .Null, nested: [] }
+        for c in 0..cols
+    ]
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let opt = pqwrite.Options { codec: .None, page_rows: 64, deltas: false, dict_values: 0, page_index: false }
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let words: parquet.StrTable = parquet.StrTable.new()
+    for g in 0..groups {
+        let chunks: Vec<pqwrite.Chunk> = []
+        for c in 0..cols {
+            let v: i64 = (g * 100 + c).to_i64()
+            chunks.push(pqwrite.encode_chunk(s.leaves[c], pqwrite.Entries { rows: 1, vals: [v] }, words, opt, mut sc)?)
+        }
+        f.add_group(s, 1, chunks, opt)
+    }
+    f.finish(s, opt)
+    f.take()
+}
+
+priv fn plain_of(path: str, size: u64) -> PlainFile {
+    PlainFile { name: path.clone(), url: "$path\0\"v1\"", size: size, end: [] }
+}
+
+test "disk probe ignores isolated warm blips and detects cold reads" {
+    let a: FooterAhead = new_footer_ahead()
+    provide { std.sys.SystemFs } {
+        defer release_footer_ahead(move a)
+        // Fast probes keep state unknown until WARM_PROBE_LIMIT, then lock into DISK_WARM.
+        assert !footer_ahead_note_io(a, 10_000, 65_540, DISK_FOOTER_MIN_NS)
+        assert footer_ahead_mode(a) == DISK_UNKNOWN
+        // A large warm read (2 MB in 1.5 ms = 1.33 GB/s) is not mistaken for disk despite exceeding DISK_SURE_NS.
+        assert !is_from_disk(1_500_000, 2_000_000, DISK_MIN_NS)
+        // One scheduling blip (100 us) during probing does not flip to cold.
+        assert !footer_ahead_note_io(a, 100_000, 65_540, DISK_FOOTER_MIN_NS)
+        assert !footer_ahead_is_disk(a)
+        // Two more fast reads reach WARM_PROBE_LIMIT and lock in DISK_WARM permanently.
+        assert !footer_ahead_note_io(a, 12_000, 65_540, DISK_FOOTER_MIN_NS)
+        assert !footer_ahead_note_io(a, 15_000, 65_540, DISK_FOOTER_MIN_NS)
+        assert footer_ahead_mode(a) == DISK_WARM
+        // Late outliers after locking warm never flip the scan to cold.
+        assert !footer_ahead_note_io(a, 600_000, 65_540, DISK_FOOTER_MIN_NS)
+        assert !footer_ahead_is_disk(a)
+    }
+    // Two slow probes (e.g. cold local NVMe) flip to cold.
+    let b: FooterAhead = new_footer_ahead()
+    provide { std.sys.SystemFs } {
+        defer release_footer_ahead(move b)
+        assert !footer_ahead_note_io(b, 150_000, 65_540, DISK_FOOTER_MIN_NS)
+        assert footer_ahead_note_io(b, 150_000, 65_540, DISK_FOOTER_MIN_NS)
+        assert footer_ahead_is_disk(b)
+    }
+    // A single slow read >= DISK_SURE_NS (e.g. 0.5-1 ms virtual disk) flips on file 0.
+    let c: FooterAhead = new_footer_ahead()
+    provide { std.sys.SystemFs } {
+        defer release_footer_ahead(move c)
+        assert footer_ahead_note_io(c, 550_000, 65_540, DISK_FOOTER_MIN_NS)
+        assert footer_ahead_is_disk(c)
+        stop_footer_ahead(c)
+        assert footer_ahead_is_stopped(c)
+        assert !footer_ahead_note_io(c, 600_000, 65_540, DISK_FOOTER_MIN_NS)
+    }
+}
+
+priv layer CountFs(opens: std.sync.Atomic<u64>, closes: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Fs.open(path, how)?
+        let _ = opens.fetch_add(1, .Relaxed)
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = closes.fetch_add(1, .Relaxed)
+        std.sys.Fs.close(move fd)?
+    }
+    ..
+}
+
+priv layer RecordFiles(expects: std.sync.Mutex<Vec<(u64, u64)>>): objstore.Files {
+    fn fill(_fd: std.os.Fd, _from: u64, mut _out: [u8]) -> Option<u64> { .None }
+    fn expect(_fd: std.os.Fd, from: u64, len: u64) {
+        expects.with(|mut xs: Vec<(u64, u64)>| { xs.push((from, len)) })
+    }
+    fn ending(_path: str, _size: u64, _most: u64) -> Vec<u8> { [] }
+}
+
+priv fn assert_no_ahead(a: FooterAhead, file: u64) needs { std.sys.Fs } {
+    if take_footer_ahead(a, file) is .Some(e) {
+        let AheadFd { fd, .. } = move e
+        objstore.release_file(move fd)
+        assert false
+    }
+}
+
+priv fn check_ahead_bounds(
+    dir: str, big_len: u64, small_len: u64,
+    opens: std.sync.Atomic<u64>, closes: std.sync.Atomic<u64>, expects: std.sync.Mutex<Vec<(u64, u64)>>,
+) needs { objstore.Host, std.sys.Fs } fails { objstore.StoreError } {
+    provide { std.sys.Fs = CountFs(opens, closes), objstore.Files = RecordFiles(expects) } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let a: FooterAhead = new_footer_ahead()
+        footer_ahead_mark_disk(a)
+        // Claim bursts never exceed FOOTER_BURST or FOOTER_AHEAD beyond frontier.
+        let (lo1, hi1) = claim_footer_ahead(a, 0, 40, FOOTER_AHEAD)
+        assert lo1 == 0 && hi1 == FOOTER_BURST
+        for j in lo1..hi1 {
+            let sz: u64 = if j % 2 == 0 { big_len } else { small_len }
+            open_and_announce_one(a, j, "$dir/$j.parquet\0\"v1\"", "$dir/$j.parquet", sz, FOOTER_AHEAD, pool, 0)
+        }
+        // Big file announced (0, 4) and (size - FIRST_END, FIRST_END); small file announced (0, size) once.
+        let got_ex: Vec<(u64, u64)> = expects.with(|mut xs: Vec<(u64, u64)>| -> Vec<(u64, u64)> { xs.clone() })
+        assert got_ex[0] == (0, 4) && got_ex[1] == (big_len - FIRST_END, FIRST_END)
+        assert got_ex[2] == (0, small_len)
+        // Taking file 0 hands back the pre-opened descriptor; taking it twice gives .None.
+        let .Some(e0) = take_footer_ahead(a, 0) else {
+            release_footer_ahead(move a)
+            assert false
+            return
+        }
+        let AheadFd { fd: fd0, .. } = move e0
+        objstore.release_file(move fd0)
+        assert_no_ahead(a, 0)
+        // Dropping barred files closes only those entries.
+        drop_footer_ahead_files(a, [2, 3])
+        assert_no_ahead(a, 2)
+        let .Some(e4) = take_footer_ahead(a, 4) else {
+            release_footer_ahead(move a)
+            assert false
+            return
+        }
+        let AheadFd { fd: fd4, .. } = move e4
+        objstore.release_file(move fd4)
+        // Stopping and releasing closes all remaining descriptors.
+        stop_footer_ahead(a)
+        assert claim_footer_ahead(a, 0, 40, FOOTER_AHEAD) == (0, 0)
+        release_footer_ahead(move a)
+    }
+}
+
+test "footer lookahead stays bounded, announces starts and ends, and leaks no descriptors" {
+    let opens: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let closes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let expects: std.sync.Mutex<Vec<(u64, u64)>> = std.sync.Mutex.new<Vec<(u64, u64)>>([])
+    defer { let _ = (move expects).into_inner() }
+
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-ahead-fd-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let small: Vec<u8> = make_parquet_bytes(1, 1)?
+        let big: Vec<u8> = Vec.filled<u8>(100_000, 0)
+        for i in 0..40 { std.sys.Fs.write("$dir/$i.parquet", if i % 2 == 0 { big } else { small })? }
+        check_ahead_bounds(dir, big.len(), small.len(), opens, closes, expects)?
+        assert opens.load(.Relaxed) == 8
+        assert closes.load(.Relaxed) == 8
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "read_footers handles short and over-2MB footers and errors with more workers than files" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-large-foot-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        let short_b: Vec<u8> = make_parquet_bytes(2, 2)?
+        let large_b: Vec<u8> = make_parquet_bytes(16, 2200)?
+        assert parquet.footer_length(large_b) >= parquet.LARGE_FOOTER
+        std.sys.Fs.write("$dir/short0.parquet", short_b)?
+        std.sys.Fs.write("$dir/large.parquet", large_b)?
+        std.sys.Fs.write("$dir/short1.parquet", short_b)?
+
+        let pool_many: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 8)?
+        defer pool_many.close()
+        let pool_one: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool_one.close()
+
+        // Mix of short and >2 MB footers with workers (8) > files (3) matches single-worker decoding.
+        let mix: Vec<PlainFile> = [
+            plain_of("$dir/short0.parquet", short_b.len()),
+            plain_of("$dir/large.parquet", large_b.len()),
+            plain_of("$dir/short1.parquet", short_b.len()),
+        ]
+        let got_many: Vec<parquet.FileMetaData> = read_footers(mix, pool_many, false, .Some(["c0"]))?
+        let got_one: Vec<parquet.FileMetaData> = read_footers(mix, pool_one, false, .Some(["c0"]))?
+        assert got_many.len() == 3 && got_one.len() == 3
+        for i in 0..3 {
+            assert got_many[i].num_rows == got_one[i].num_rows
+            assert got_many[i].row_groups.len() == got_one[i].row_groups.len()
+        }
+        assert got_many[1].num_rows == 2200 && got_many[1].row_groups.len() == 2200
+
+        // Single large-footer file with workers > files.
+        let lone: Vec<parquet.FileMetaData> = read_footers([plain_of("$dir/large.parquet", large_b.len())], pool_many, false, .Some(["c0"]))?
+        assert lone.len() == 1 && lone[0].num_rows == 2200
+
+        // Wrong start (PARX at offset 0) on both short and >2 MB files: succeeds with `mentioned`, fails with `whole`.
+        let bad_head_short: Vec<u8> = short_b.clone()
+        bad_head_short[3] = 88u8
+        let bad_head_large: Vec<u8> = large_b.clone()
+        bad_head_large[3] = 88u8
+        std.sys.Fs.write("$dir/head_short.parquet", bad_head_short)?
+        std.sys.Fs.write("$dir/head_large.parquet", bad_head_large)?
+        let heads: Vec<PlainFile> = [
+            plain_of("$dir/head_short.parquet", bad_head_short.len()),
+            plain_of("$dir/head_large.parquet", bad_head_large.len()),
+        ]
+        let head_ok: Vec<parquet.FileMetaData> = read_footers(heads, pool_many, false, .Some(["c0"]))?
+        assert head_ok.len() == 2 && head_ok[0].num_rows == 2 && head_ok[1].num_rows == 2200
+        assert (try read_footers(heads, pool_many, true)) is .Err(.Parquet { error: .InvalidMagic, .. })
+
+        // Damaged end (bad tail magic and bad footer length) fails with Parquet error.
+        let bad_tail: Vec<u8> = short_b.clone()
+        bad_tail[bad_tail.len() - 1] = 88u8
+        std.sys.Fs.write("$dir/bad_tail.parquet", bad_tail)?
+        assert (try read_footers([plain_of("$dir/short0.parquet", short_b.len()), plain_of("$dir/bad_tail.parquet", bad_tail.len())], pool_many, false, .Some(["c0"]))) is .Err(.Parquet { .. })
+
+        // Damaged >2 MB footer body (valid tail length & magic, corrupted Thrift body) fails in deferred large_footer.
+        let bad_large: Vec<u8> = large_b.clone()
+        let flen: u64 = parquet.footer_length(bad_large)
+        let fstart: u64 = bad_large.len() - flen
+        for k in 0..64 { bad_large[fstart + k] = 0u8 }
+        std.sys.Fs.write("$dir/bad_large.parquet", bad_large)?
+        assert (try read_footers([plain_of("$dir/short0.parquet", short_b.len()), plain_of("$dir/bad_large.parquet", bad_large.len())], pool_many, false, .Some(["c0"]))) is .Err(.Parquet { .. })
+
+        // File shorter than 12 bytes fails with Truncated.
+        std.sys.Fs.write("$dir/tiny.parquet", [80u8, 65, 82, 49, 0, 0, 0])?
+        assert (try read_footers([plain_of("$dir/short0.parquet", short_b.len()), plain_of("$dir/tiny.parquet", 7)], pool_many, false, .Some(["c0"]))) is .Err(.Parquet { error: .Truncated, .. })
+
+        // File that vanishes between listing and reading fails with NotFound in both read_footers and run_plan.
+        std.sys.Fs.write("$dir/vanish.parquet", short_b)?
+        let vanished: PlainFile = plain_of("$dir/vanish.parquet", short_b.len())
+        std.sys.Fs.remove("$dir/vanish.parquet")?
+        assert (try read_footers([plain_of("$dir/short0.parquet", short_b.len()), vanished.clone()], pool_many, false, .Some(["c0"]))) is .Err(.Store { error: .Local { kind: .Some(.NotFound), .. } })
+
+        let df_ok = DataFile { url: "$dir/short0.parquet\0\"v1\"", size: short_b.len(), frozen: true }
+        let df_gone = DataFile { url: "$dir/vanish.parquet\0\"v1\"", size: short_b.len(), frozen: true }
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "c0", kind: .Int }], ranges: [] }
+        let plan: Plan = Plan.new([df_ok, df_gone], spec, ScanOptions { workers: 4 })
+        assert (try run_plan<(), Numbers>(move plan, pool_many, (), Numbers { xs: [] })) is .Err(.Store { error: .Local { kind: .Some(.NotFound), .. } })
+    }
+}
+
+@derive(Copy)
+priv struct StopSink { priv seen: u64 = 0 }
+
+impl Sink<std.sync.Atomic<u64>> for StopSink {
+    fn batch(mut s: Self, shared: std.sync.Atomic<u64>, b: Batch, _names: [parquet.StrTable]) {
+        s.seen += b.n
+        let _ = shared.fetch_add(1, .AcqRel)
+    }
+    fn full(_s: Self, shared: std.sync.Atomic<u64>) -> bool { shared.load(.Acquire) >= 8 }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) { s.seen += other.seen }
+    fn fork(_s: Self) -> Self { StopSink {} }
+}
+
+/// Simulates cold local disk latency on `objstore.Files.fill` so `FooterAhead` enters disk mode
+/// and opens lookahead descriptors during `run_plan`.
+priv layer SlowFiles(expects: std.sync.Atomic<u64>): objstore.Files needs { objstore.Files, std.sys.Clock } {
+    fn fill(fd: std.os.Fd, from: u64, mut out: [u8]) -> Option<u64> {
+        std.sys.Clock.sleep(std.time.Duration { ns: 400_000 })
+        objstore.Files.fill(fd, from, mut out)
+    }
+    fn expect(fd: std.os.Fd, from: u64, len: u64) {
+        let _ = expects.fetch_add(1, .Relaxed)
+        objstore.Files.expect(fd, from, len)
+    }
+    ..
+}
+
+/// Counts opens and closes, and stops `pool` after `stop_at` opens to exercise mid-scan cancellation.
+priv layer CancelCountFs(opens: std.sync.Atomic<u64>, closes: std.sync.Atomic<u64>, pool: objstore.Pool, stop_at: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Fs.open(path, how)?
+        if opens.fetch_add(1, .Relaxed) + 1 == stop_at { pool.stop() }
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = closes.fetch_add(1, .Relaxed)
+        std.sys.Fs.close(move fd)?
+    }
+    ..
+}
+
+priv fn run_limit_case(files: Vec<DataFile>, opens: std.sync.Atomic<u64>, closes: std.sync.Atomic<u64>, expects: std.sync.Atomic<u64>) needs { objstore.Host, std.sys.Fs, std.tasks.Tasks } fails { objstore.StoreError, ScanError } {
+    provide { std.sys.Fs = CountFs(opens, closes), objstore.Files = SlowFiles(expects) } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool.close()
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "c0", kind: .Int }], ranges: [], brief: true }
+        let plan: Plan = Plan.new(files.clone(), spec, ScanOptions { workers: 4 })
+        let flag: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let _ = run_plan<std.sync.Atomic<u64>, StopSink>(move plan, pool, flag, StopSink {})?
+    }
+}
+
+priv fn close_pool_counted(move pool: objstore.Pool, opens: std.sync.Atomic<u64>, closes: std.sync.Atomic<u64>) needs { objstore.Host, std.sys.Fs } {
+    provide { std.sys.Fs = CountFs(opens, closes) } { pool.close() }
+}
+
+priv fn run_cancel_case(files: Vec<DataFile>, opens: std.sync.Atomic<u64>, closes: std.sync.Atomic<u64>, expects: std.sync.Atomic<u64>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs, std.tasks.Tasks } {
+    provide { std.sys.Fs = CancelCountFs(opens, closes, pool, 10), objstore.Files = SlowFiles(expects) } {
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "c0", kind: .Int }], ranges: [] }
+        let plan: Plan = Plan.new(files.clone(), spec, ScanOptions { workers: 4 })
+        assert (try run_plan<(), Numbers>(move plan, pool, (), Numbers { xs: [] })) is .Err(.Cancelled)
+    }
+}
+
+priv fn run_error_case(files: Vec<DataFile>, opens: std.sync.Atomic<u64>, closes: std.sync.Atomic<u64>, expects: std.sync.Atomic<u64>) needs { objstore.Host, std.sys.Fs, std.tasks.Tasks } fails { objstore.StoreError } {
+    provide { std.sys.Fs = CountFs(opens, closes), objstore.Files = SlowFiles(expects) } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool.close()
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "c0", kind: .Int }], ranges: [] }
+        let plan: Plan = Plan.new(files.clone(), spec, ScanOptions { workers: 4 })
+        assert (try run_plan<(), Numbers>(move plan, pool, (), Numbers { xs: [] })) is .Err(.Parquet { .. })
+    }
+}
+
+test "run_plan leaks no descriptors on early LIMIT, error, or cancellation with lookahead active" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-leak-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        let good: Vec<u8> = make_parquet_bytes(1, 1)?
+        let bad: Vec<u8> = good.clone()
+        bad[bad.len() - 1] = 88u8
+        let files: Vec<DataFile> = []
+        for i in 0..40 {
+            let p: str = "$dir/$i.parquet"
+            std.sys.Fs.write(p, good)?
+            files.push(DataFile { url: "$p\0\"v1\"", size: good.len(), frozen: true })
+        }
+
+        // 1. Early LIMIT (`brief: true`, sink reports `full()` after first batch).
+        {
+            let opens: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let closes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let expects: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            run_limit_case(files, opens, closes, expects)?
+            let o: u64 = opens.load(.Relaxed)
+            let c: u64 = closes.load(.Relaxed)
+            assert o > 0 && o == c && (expects.load(.Relaxed) > 0) == std.os.linux()
+        }
+
+        // 2. Cancellation via `pool.stop()` mid-scan while lookahead descriptors are open.
+        {
+            let opens: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let closes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let expects: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+            run_cancel_case(files, opens, closes, expects, pool)
+            close_pool_counted(move pool, opens, closes)
+            let o: u64 = opens.load(.Relaxed)
+            let c: u64 = closes.load(.Relaxed)
+            assert o >= 10 && o == c && (expects.load(.Relaxed) > 0) == std.os.linux()
+        }
+
+        // 3. Error mid-scan (corrupt file at index 5).
+        std.sys.Fs.write("$dir/5.parquet", bad)?
+        {
+            let opens: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let closes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let expects: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            run_error_case(files, opens, closes, expects)?
+            let o: u64 = opens.load(.Relaxed)
+            let c: u64 = closes.load(.Relaxed)
+            assert o > 0 && o == c && (expects.load(.Relaxed) > 0) == std.os.linux()
+        }
+    }
+}

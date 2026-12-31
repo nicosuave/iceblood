@@ -1,0 +1,248 @@
+/// Bounded lookahead of local Parquet file descriptors whose start and end have been announced with
+/// `objstore.Files.expect` (`fadvise WILLNEED` on Linux).
+namespace scan
+
+/// Maximum local files opened and announced ahead of workers reading their footers.
+priv const FOOTER_AHEAD: u64 = 32
+
+/// Maximum files one worker announces in a single burst so several workers share the work.
+priv const FOOTER_BURST: u64 = 8
+
+/// Maximum bytes of unit ranges announced at once when a local file is planned.
+priv const MAX_ANNOUNCE_BYTES: u64 = 16_777_216
+
+/// Minimum elapsed time (ns) before a local unit read is classified as coming from disk.
+priv const DISK_MIN_NS: u64 = 70_000
+/// Minimum elapsed time (ns) for the un-announced two-read footer probe (`PAR1` + tail).
+/// Warm 64 KiB page-cache reads take ~2-15 us; cold disk reads exceed 90 us.
+priv const DISK_FOOTER_MIN_NS: u64 = 90_000
+/// Elapsed time (ns) at which a single read is unmistakably from disk (e.g. virtual disk with 0.3-1 ms latency).
+priv const DISK_SURE_NS: u64 = 500_000
+/// Number of fast probes on the first files before locking the scan into [[DISK_WARM]].
+priv const WARM_PROBE_LIMIT: u64 = 3
+
+priv const DISK_UNKNOWN: u64 = 0
+priv const DISK_WARM: u64 = 1
+priv const DISK_COLD: u64 = 2
+priv const DISK_STOPPED: u64 = 3
+
+/// Whether a read of `bytes` taking `elapsed_ns` came from disk rather than the OS page cache.
+/// Requires both the latency floor `min_ns` and throughput below 1 GB/s (under multi-core load,
+/// warm page-cache copies can dip near 1.2-1.5 GB/s, whereas cold disk reads sit well below 1 GB/s).
+priv fn is_from_disk(elapsed_ns: u64, bytes: u64, min_ns: u64 = DISK_MIN_NS) -> bool {
+    elapsed_ns >= min_ns && elapsed_ns > bytes
+}
+
+/// Announces the start (`PAR1`) and end (last [[FIRST_END]] bytes) of a local Parquet file so both
+/// reads can be served in parallel by the disk.
+priv fn announce_file_ends(fd: std.os.Fd, size: u64) needs { objstore.Host } {
+    if size < 12 { return }
+    let n: u64 = std.num.min(size, FIRST_END)
+    if size > n { objstore.Files.expect(fd, 0, 4) }
+    objstore.Files.expect(fd, size - n, n)
+}
+
+/// A pre-opened local file waiting for the worker that processes `file`.
+priv linear struct AheadFd {
+    priv file: u64,
+    priv fd: std.sync.Shared<std.os.Fd>,
+    /// True if `fd` came from `pool.opened` rather than a fresh `Fs.open`.
+    priv was_open: bool,
+}
+
+priv linear struct FooterAheadState {
+    /// Highest file index claimed for announcement so far (exclusive).
+    priv announced: u64 = 0,
+    /// Pre-opened descriptors waiting to be taken, at most [[FOOTER_AHEAD]].
+    priv ready: Vec<AheadFd>,
+    priv stopped: bool = false,
+}
+
+/// Shared bounded lookahead state for one [[read_footers]] call or one local scan.
+priv linear struct FooterAhead {
+    priv disk: std.sync.Shared<std.sync.Atomic<u64>>,
+    /// Low 32 bits: fast (page-cache) probe count; high 32 bits: slow (disk) probe count.
+    priv probes: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv state: std.sync.Shared<std.sync.Mutex<FooterAheadState>>,
+}
+
+priv fn new_footer_ahead() -> FooterAhead {
+    FooterAhead {
+        disk: std.sync.Shared.new_atomic<u64>(DISK_UNKNOWN),
+        probes: std.sync.Shared.new_atomic<u64>(0u64),
+        state: std.sync.Shared.new<std.sync.Mutex<FooterAheadState>>(
+            std.sync.Mutex.new<FooterAheadState>(FooterAheadState { ready: Vec.new_linear<AheadFd>() })
+        ),
+    }
+}
+
+priv fn share_footer_ahead(a: FooterAhead) -> FooterAhead {
+    FooterAhead { disk: a.disk.share(), probes: a.probes.share(), state: a.state.share() }
+}
+
+priv fn close_ahead_fds(move xs: Vec<AheadFd>) needs { std.sys.Fs } {
+    xs.drain_with(|move e: AheadFd| {
+        let AheadFd { fd, .. } = move e
+        objstore.release_file(move fd)
+    })
+}
+
+priv fn release_footer_ahead(move a: FooterAhead) needs { std.sys.Fs } {
+    let FooterAhead { disk, probes, state } = move a
+    std.sync.Shared.release_atomic<u64>(move disk)
+    std.sync.Shared.release_atomic<u64>(move probes)
+    std.sync.Shared.release_mutex_with<FooterAheadState>(move state, |move s: FooterAheadState| {
+        let FooterAheadState { ready, .. } = move s
+        close_ahead_fds(move ready)
+    })
+}
+
+priv fn footer_ahead_mode(a: FooterAhead) -> u64 {
+    a.disk.with(|x: std.sync.Atomic<u64>| -> u64 { x.load(.Relaxed) })
+}
+
+priv fn footer_ahead_is_disk(a: FooterAhead) -> bool { footer_ahead_mode(a) == DISK_COLD }
+
+priv fn footer_ahead_is_stopped(a: FooterAhead) -> bool { footer_ahead_mode(a) == DISK_STOPPED }
+
+priv fn footer_ahead_mark_warm(a: FooterAhead) {
+    a.disk.with(|x: std.sync.Atomic<u64>| {
+        let _ = x.compare_exchange(DISK_UNKNOWN, DISK_WARM, .AcqRel, .Relaxed)
+    })
+}
+
+priv fn footer_ahead_mark_disk(a: FooterAhead) {
+    a.disk.with(|x: std.sync.Atomic<u64>| {
+        let _ = x.compare_exchange(DISK_UNKNOWN, DISK_COLD, .AcqRel, .Relaxed)
+    })
+}
+
+/// Records an un-announced I/O timing from the first probe files and returns whether lookahead
+/// should treat files as cold (coming from disk). Once [[WARM_PROBE_LIMIT]] probes finish fast,
+/// the scan locks into [[DISK_WARM]] so remaining files pay no timer or `fadvise` overhead.
+/// A single read >= [[DISK_SURE_NS]] or two slow probes while still [[DISK_UNKNOWN]] flip to [[DISK_COLD]].
+priv fn footer_ahead_note_io(a: FooterAhead, elapsed_ns: u64, bytes: u64, min_ns: u64 = DISK_MIN_NS) -> bool {
+    let mode: u64 = footer_ahead_mode(a)
+    if mode == DISK_COLD { return true }
+    if mode != DISK_UNKNOWN { return false }
+    let slow: bool = is_from_disk(elapsed_ns, bytes, min_ns)
+    if slow && elapsed_ns >= DISK_SURE_NS && elapsed_ns > bytes * 2 {
+        footer_ahead_mark_disk(a)
+        return footer_ahead_is_disk(a)
+    }
+    let prev: u64 = a.probes.with(|p: std.sync.Atomic<u64>| -> u64 {
+        p.fetch_add(if slow { 1u64 << 32 } else { 1u64 }, .Relaxed)
+    })
+    let fast_n: u64 = (prev & 0xffff_ffff) + (if slow { 0 } else { 1 })
+    let slow_n: u64 = (prev >> 32) + (if slow { 1 } else { 0 })
+    if slow && slow_n >= 2 {
+        footer_ahead_mark_disk(a)
+        return footer_ahead_is_disk(a)
+    }
+    if !slow && fast_n >= WARM_PROBE_LIMIT { footer_ahead_mark_warm(a) }
+    false
+}
+
+/// Stops further lookahead announcements and closes all queued descriptors outside the lock.
+priv fn stop_footer_ahead(a: FooterAhead) needs { std.sys.Fs } {
+    a.disk.with(|x: std.sync.Atomic<u64>| { x.store(DISK_STOPPED, .Release) })
+    let gone: Vec<AheadFd> = a.state.with(|m: std.sync.Mutex<FooterAheadState>| -> Vec<AheadFd> {
+        m.with(|mut s: FooterAheadState| -> Vec<AheadFd> {
+            s.stopped = true
+            std.mem.replace(mut s.ready, Vec.new_linear<AheadFd>())
+        })
+    })
+    close_ahead_fds(move gone)
+}
+
+/// Claims up to [[FOOTER_BURST]] file indices in `[frontier .. min(limit, frontier + ahead))` to announce.
+priv fn claim_footer_ahead(a: FooterAhead, frontier: u64, limit: u64, ahead: u64) -> (u64, u64) {
+    if ahead == 0 || !footer_ahead_is_disk(a) { return (0, 0) }
+    a.state.with(|m: std.sync.Mutex<FooterAheadState>| -> (u64, u64) {
+        m.with(|mut s: FooterAheadState| -> (u64, u64) {
+            if s.stopped { return (0, 0) }
+            let start: u64 = std.num.max(s.announced, frontier)
+            let cap: u64 = std.num.min(limit, std.u64.saturating_add(frontier, ahead))
+            let room: u64 = std.u64.saturating_sub(ahead, s.ready.len())
+            let want: u64 = std.num.min(cap, start + std.num.min(room, FOOTER_BURST))
+            if want <= start { return (0, 0) }
+            s.announced = want
+            (start, want)
+        })
+    })
+}
+
+/// Stores a pre-opened descriptor in `a`, or closes it outside the lock if `a` is stopped, full,
+/// or `file` has already been passed by `frontier`.
+priv fn put_footer_ahead(a: FooterAhead, file: u64, move fd: std.sync.Shared<std.os.Fd>, was_open: bool, ahead: u64, frontier: u64 = 0) needs { std.sys.Fs } {
+    if file < frontier || footer_ahead_is_stopped(a) {
+        objstore.release_file(move fd)
+        return
+    }
+    let slot: Vec<AheadFd> = Vec.new_linear<AheadFd>()
+    slot.push_linear(AheadFd { file: file, fd: move fd, was_open: was_open })
+    let dropped: Vec<AheadFd> = a.state.with(|m: std.sync.Mutex<FooterAheadState>| -> Vec<AheadFd> {
+        m.with(|mut s: FooterAheadState| -> Vec<AheadFd> {
+            if !s.stopped && s.ready.len() < ahead {
+                if slot.try_pop() is .Some(e) { s.ready.push_linear(move e) }
+            }
+            std.mem.replace(mut slot, Vec.new_linear<AheadFd>())
+        })
+    })
+    close_ahead_fds(move slot)
+    close_ahead_fds(move dropped)
+}
+
+/// Takes the pre-opened descriptor for `file`, if lookahead opened it.
+priv fn take_footer_ahead(a: FooterAhead, file: u64) -> Option<AheadFd> {
+    if !footer_ahead_is_disk(a) { return .None }
+    a.state.with(|m: std.sync.Mutex<FooterAheadState>| -> Option<AheadFd> {
+        m.with(|mut s: FooterAheadState| -> Option<AheadFd> {
+            for i in 0..s.ready.len() {
+                if s.ready[i].file == file {
+                    let last: u64 = s.ready.len() - 1
+                    if i < last { s.ready.swap(i, last) }
+                    return s.ready.try_pop()
+                }
+            }
+            .None
+        })
+    })
+}
+
+/// Closes any pre-opened descriptors for file indices in `files` (e.g. skipped by a scan bar).
+priv fn drop_footer_ahead_files(a: FooterAhead, files: Vec<u64>) needs { std.sys.Fs } {
+    if files.len() == 0 || !footer_ahead_is_disk(a) { return }
+    let gone: Vec<AheadFd> = a.state.with(|m: std.sync.Mutex<FooterAheadState>| -> Vec<AheadFd> {
+        m.with(|mut s: FooterAheadState| -> Vec<AheadFd> {
+            let out: Vec<AheadFd> = Vec.new_linear<AheadFd>()
+            let i: u64 = 0
+            while i < s.ready.len() {
+                if files.contains(s.ready[i].file) {
+                    let last: u64 = s.ready.len() - 1
+                    if i < last { s.ready.swap(i, last) }
+                    if s.ready.try_pop() is .Some(e) { out.push_linear(move e) }
+                } else {
+                    i += 1
+                }
+            }
+            out
+        })
+    })
+    close_ahead_fds(move gone)
+}
+
+/// Opens `path` (or reuses `pool.opened`), announces its start and end, and queues it in `a`.
+/// Failures are ignored because lookahead is advisory; the reader reports any real open error.
+priv fn open_and_announce_one(a: FooterAhead, file: u64, url: str, path: str, size: u64, ahead: u64, pool: objstore.Pool, frontier: u64 = 0) needs { std.sys.Fs, objstore.Host } {
+    if size < 12 || file < frontier || footer_ahead_is_stopped(a) || pool.stopped() { return }
+    if pool.opened.file(url) is .Some(existing) {
+        existing.with(|fd: std.os.Fd| { announce_file_ends(fd, size) })
+        put_footer_ahead(a, file, move existing, true, ahead, frontier)
+        return
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return }
+    announce_file_ends(fd, size)
+    let shared: std.sync.Shared<std.os.Fd> = std.sync.Shared.new<std.os.Fd>(move fd)
+    put_footer_ahead(a, file, move shared, false, ahead, frontier)
+}
