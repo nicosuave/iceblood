@@ -1,4 +1,4 @@
-/// Regression tests for anti-join settling, aggregate fusion safety, and quantified subquery collations.
+/// Regression tests for optimizer rewrites, aggregate fusion, and quantified subquery collations.
 namespace engine
 
 test "multiple unmatched left joins keep each anti join's own condition" {
@@ -93,3 +93,100 @@ test "quantified subqueries keep the collation of the left expression" {
         std.sys.Fs.remove_tree(d)?
     }
 }
+
+test "window total splits do not double-scan volatile filters" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let _ = told_in(d, "create table t as select i, i % 3 k, i * 10 v from range(100) r(i)")?
+        // Whole-table window total (with_totals) over volatile nextval filter scans once.
+        let _ = told_in(d, "create sequence s_tot start 1")?
+        assert told_in(d, "select count(*), min(tot), max(tot) from (select v, count(*) over () tot from t where nextval('s_tot') % 2 = 1)")? == ["50|50|50"]
+        assert told_in(d, "select nextval('s_tot')")? == ["101"]
+        // Whole-table window total over random() filter keeps window sum consistent with output rows.
+        assert told_in(d, "select sum(v) = min(tot) and min(tot) = max(tot) from (select v, sum(v) over () tot from t where random() < 0.5)")? == ["true"]
+        // Partitioned window total (totals_joined) over volatile nextval filter scans once.
+        let _ = told_in(d, "create sequence s_part start 1")?
+        assert told_in(d, "select bool_and(n = lo and lo = hi) from (select k, count(*) n, min(tot) lo, max(tot) hi from (select k, v, count(*) over (partition by k) tot from t where nextval('s_part') % 2 = 1) group by k)")? == ["true"]
+        assert told_in(d, "select nextval('s_part')")? == ["101"]
+        // Partitioned window total over random() filter keeps each partition's sum consistent.
+        assert told_in(d, "select bool_and(s = lo and lo = hi) from (select k, sum(v) s, min(tot) lo, max(tot) hi from (select k, v, sum(v) over (partition by k) tot from t where random() < 0.5) group by k)")? == ["true"]
+        // Distinct partitioned window total (distinct_totals) over volatile nextval filter scans once.
+        let _ = told_in(d, "create sequence s_dist start 1")?
+        assert told_in(d, "select bool_and(n = lo and lo = hi) from (select k, count(distinct v) n, min(tot) lo, max(tot) hi from (select k, v, count(distinct v) over (partition by k) tot from t where nextval('s_dist') % 2 = 1) group by k)")? == ["true"]
+        assert told_in(d, "select nextval('s_dist')")? == ["101"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "best_row skips volatile and fallible arg_max and arg_min expressions" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let _ = told_in(d, "create table u (y int, z int, s varchar)")?
+        let _ = told_in(d, "insert into u values (10, 1, '10'), (20, 2, '20'), (30, 0, 'bad')")?
+        let _ = told_in(d, "create table b (y int)")?
+        let _ = told_in(d, "insert into b values (10), (20)")?
+        // Volatile arg_max/arg_min must evaluate nextval once per input row, not again after Sort.
+        let _ = told_in(d, "create sequence s_max start 1")?
+        assert told_in(d, "select arg_max(nextval('s_max'), y) from u")? == ["3"]
+        assert told_in(d, "select nextval('s_max')")? == ["4"]
+        let _ = told_in(d, "create sequence s_min start 1")?
+        assert told_in(d, "select arg_min(nextval('s_min'), y) from u")? == ["1"]
+        assert told_in(d, "select nextval('s_min')")? == ["4"]
+        // Volatile FILTER on arg_max must still run for every input row including NULL keys.
+        let _ = told_in(d, "create sequence s_flt start 1")?
+        assert told_in(d, "select arg_max(y, y) filter (where nextval('s_flt') > 0) from (values (10), (null), (20)) v(y)")? == ["20"]
+        assert told_in(d, "select nextval('s_flt')")? == ["4"]
+        // Fallible arg_max/arg_min over join must not push NOT (arg IS NULL) ahead of the join.
+        assert told_in(d, "select arg_max(100 // u.z, b.y) from u join b on u.y = b.y")? == ["50"]
+        assert told_in(d, "select arg_min(cast(u.s as int), b.y) from u join b on u.y = b.y")? == ["10"]
+        // Fallible arg_max over filtered table must not fail on excluded rows.
+        assert told_in(d, "select arg_max(cast(s as int), y) from u where z <> 0")? == ["20"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "fallible predicates do not propagate across join equalities onto opposite inputs" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let _ = told_in(d, "create table a (k int, s varchar, tm int)")?
+        let _ = told_in(d, "insert into a values (1, '1', 10), (2, '2', 20)")?
+        let _ = told_in(d, "create table b (k int, s varchar, tm int)")?
+        let _ = told_in(d, "insert into b values (1, '1', 5), (0, 'bad', 5)")?
+        // Inner join (distributed): fallible predicate on a must not propagate to b.
+        assert told_in(d, "select a.k, b.k from a join b on a.k = b.k where 10 // a.k = 10")? == ["1|1"]
+        assert told_in(d, "select a.s, b.s from a join b on a.s = b.s where cast(a.s as int) = 1")? == ["1|1"]
+        // Left, semi, and anti joins (rewrite_hung): fallible predicate on left must not propagate to right.
+        assert told_in(d, "select a.k, b.k from a left join b on a.k = b.k where 10 // a.k = 10")? == ["1|1"]
+        assert told_in(d, "select a.s from a where exists (select 1 from b where b.s = a.s) and cast(a.s as int) = 1")? == ["1"]
+        assert told_in(d, "select a.s from a where not exists (select 1 from b where b.s = a.s) and cast(a.s as int) = 2")? == ["2"]
+        // ASOF inner and left joins (around_nearest): neither left->right nor right->left propagates fallible predicates.
+        assert told_in(d, "select a.k, b.tm from a asof join b on a.k = b.k and a.tm >= b.tm where 10 // a.k = 10")? == ["1|5"]
+        assert told_in(d, "select a.k, b.tm from a asof left join b on a.k = b.k and a.tm >= b.tm where 10 // a.k = 10")? == ["1|5"]
+        assert told_in(d, "select a.k, a.tm from b asof join a on b.k = a.k and b.tm <= a.tm where 10 // a.k = 10")? == ["1|10"]
+        assert told_in(d, "select a.s, a.tm from b asof join a on b.s = a.s and b.tm <= a.tm where cast(a.s as int) = 1")? == ["1|10"]
+        // OR implication across join sides must not extract a fallible disjunct onto one side.
+        assert told_in(d, "select x.k from (values (1, 1), (0, 2)) x(k, flag) join (values (1), (2)) y(flag) on x.flag = y.flag where (y.flag = 1 and 10 // x.k = 10) or (y.flag = 2 and x.k = 0) order by x.k")? == ["0", "1"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "EXCEPT and INTERSECT keep fallible predicates above the set operation" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        // EXCEPT and EXCEPT ALL: excluded rows must not trigger runtime errors.
+        assert told_in(d, "select x from (select x from (values (0), (1), (2)) t(x) except select x from (values (0)) u(x)) where 10 // x = 10")? == ["1"]
+        assert told_in(d, "select s from (select s from (values ('bad'), ('42')) t(s) except select s from (values ('bad')) u(s)) where cast(s as int) = 42")? == ["42"]
+        assert told_in(d, "select x from (select x from (values (0), (1), (1)) t(x) except all select x from (values (0)) u(x)) where 10 // x = 10")? == ["1", "1"]
+        // INTERSECT and INTERSECT ALL: non-intersecting rows on either side must not fail.
+        assert told_in(d, "select x from (select x from (values (0), (1)) t(x) intersect select x from (values (1)) u(x)) where 10 // x = 10")? == ["1"]
+        assert told_in(d, "select x from (select x from (values (1)) t(x) intersect select x from (values (0), (1)) u(x)) where 10 // x = 10")? == ["1"]
+        assert told_in(d, "select x from (select x from (values (0), (1), (1)) t(x) intersect all select x from (values (1), (1)) u(x)) where 10 // x = 10")? == ["1", "1"]
+        assert told_in(d, "select x from (select x from (values (1), (1)) t(x) intersect all select x from (values (0), (1), (1)) u(x)) where 10 // x = 10")? == ["1", "1"]
+        // Non-fallible conjuncts still push while fallible conjuncts wait above the set op.
+        assert told_in(d, "select x from (select x from (values (0), (1), (2)) t(x) except select x from (values (0)) u(x)) where x < 2 and 10 // x = 10")? == ["1"]
+        // UNION ALL still evaluates filters cleanly on both branches.
+        assert told_in(d, "select x from (select x from (values (1)) t(x) union all select x from (values (2)) u(x)) where 10 // x = 5")? == ["2"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
