@@ -53,7 +53,7 @@ def objects():
     got = {(s["db_schema_name"], x["table_name"]): [c["column_name"] for c in x["table_columns"]]
            for s in catalog["catalog_db_schemas"] for x in s["db_schema_tables"]}
     names = want.schema.names
-    assert got == {(None, "items"): names, ("sales", "orders"): names}, got
+    assert got == {("main", "items"): names, ("sales", "orders"): names}, got
 
 
 check("GetObjects", objects)

@@ -55,7 +55,28 @@ def joined():
         assert query(conn, "select o.label, t.w from shop.orders o join t on o.id = t.id order by 1").to_pylist() == [{"label": "a", "w": 10}, {"label": "c", "w": 30}]
         run(conn, "create temp table copied as select * from shop.orders")
         assert one(conn, "select count(*) from copied") == [3]
-        refuse("a write to the server with rows from here", lambda: run(conn, "insert into shop.orders select id, 'x' from t"), "0A000", "remote")
+        run(conn, "insert into shop.orders select id + 10, 'x' from t")
+        assert one(other, "select id from shop.orders where label = 'x' order by 1") == [11, 13]
+        run(conn, "delete from shop.orders where id > 10")
+
+
+def scripts():
+    """Several statements in one text, which a server doesn't take."""
+    with open_one() as conn:
+        assert one(conn, "create table shop.made (i int); insert into shop.made values (1), (2); select sum(i) from shop.made") == [3]
+        run(conn, "drop table shop.made;")
+
+
+def schema_chosen():
+    with open_one() as conn:
+        assert (conn.adbc_current_catalog, conn.adbc_current_db_schema) == ("remote", "main")
+        run(conn, "use remote.shop")
+        assert one(conn, "select current_schema()") == ["shop"] == [conn.adbc_current_db_schema]
+        assert one(conn, "select count(*) from orders") == [3]
+        refuse("a schema that isn't there", lambda: setattr(conn, "adbc_current_db_schema", "nowhere"), "NOT_FOUND")
+        assert conn.adbc_current_db_schema == "shop"
+        conn.adbc_current_db_schema = "main"
+        assert one(conn, "select n from here") == [7]
 
 
 def settings():
@@ -138,7 +159,7 @@ def catalogs():
     with open_one() as conn:
         names = lambda **f: [(c["catalog_name"], sorted(str(s["db_schema_name"]) for s in c["catalog_db_schemas"] or [])) for c in conn.adbc_get_objects(**f).read_all().to_pylist()]
         before = names(depth="db_schemas")
-        assert [n for n, _ in before] == [None] and "shop" in before[0][1], before
+        assert [n for n, _ in before] == ["remote"] and "shop" in before[0][1], before
         run(conn, "attach ':memory:' as x", "create table x.t (d date)", "use x")
         after = [n for n in names(depth="db_schemas") if n[0] != "temp"]
         assert after == [*before, ("x", ["main"])], after
@@ -225,6 +246,8 @@ def forked():
 
 check("a session beside the server", session)
 check("joins of its tables with tables here", joined)
+check("several statements in one text", scripts)
+check("the current schema", schema_chosen)
 check("settings, variables and macros", settings)
 check("transactions", transactions)
 check("read-only", only_reads)

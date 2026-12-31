@@ -1,4 +1,4 @@
-"""Where the suite runs: the engine in this process, over an empty folder of its own."""
+"""Where the suite runs: the engine in this process over an empty folder of its own, or the server at ICEBLOOD_URL."""
 
 import os
 import tempfile
@@ -16,15 +16,15 @@ from adbc_drivers_validation.tests.conftest import (  # noqa: F401
 )
 from adbc_drivers_validation.tests.conftest import conn_factory as plain_factory  # noqa: F401
 
-from .iceblood import QUIRKS
+from .iceblood import OPTIONS, QUIRKS
 
 FOLDER = tempfile.TemporaryDirectory(prefix="iceblood-validation-")
 
 
 def pytest_configure(config):
     """Makes the second schema that some tests use beside the current one."""
+    options = {k: FOLDER.name if k == "adbc.iceblood.folder" else v for k, v in OPTIONS.items()}
     os.environ["ICEBLOOD_FOLDER"] = FOLDER.name
-    options = {"adbc.iceblood.folder": FOLDER.name, "adbc.iceblood.init": "none"}
     with adbc_driver_manager.dbapi.connect(driver=os.environ["ICEBLOOD_ADBC"], db_kwargs=options, autocommit=True) as c, c.cursor() as cursor:
         cursor.execute("CREATE SCHEMA second")
 

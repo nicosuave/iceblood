@@ -1,8 +1,8 @@
 """Bulk ingestion, several rows of parameters and prepared statements, with the engine in this process and beside a server.
 
-    python check_ingest.py [URL]
+    python check_ingest.py [URL [READ_ONLY_URL]]
 
-The server, without which its part is left out, allows writes. What the validation suite in validation/ checks isn't repeated here.
+The first server, without which its part is left out, allows writes. What the validation suite in validation/ checks isn't repeated here.
 """
 import pathlib
 import tempfile
@@ -14,9 +14,13 @@ import pyarrow as pa
 from common import *
 
 FOLDER = tempfile.TemporaryDirectory()
+# Where the tables are: in FOLDER, or with the server of `uri`.
+there = False
 
 
 def inside(autocommit=True, **options):
+    if there:
+        return dbapi.connect(driver=LIB, db_kwargs={"uri": URL, **{f"adbc.iceblood.{k}": str(v) for k, v in options.items()}}, autocommit=autocommit)
     options = {"folder": FOLDER.name, "init": "none", **options}
     return dbapi.connect(driver=LIB, db_kwargs={f"adbc.iceblood.{k}": str(v) for k, v in options.items()}, autocommit=autocommit)
 
@@ -78,9 +82,11 @@ def names():
         cur.adbc_ingest("twice", pa.table({"a": [2]}), mode="append")
         cur.adbc_ingest("twice", pa.table({"a": [3]}), mode="append", temporary=True)
         assert rows(cur, "select a from twice order by 1") == [(1,), (3,)]
-        assert rows(cur, "select a from iceberg.main.twice") == [(2,)]
+        assert rows(cur, f"select a from {conn.adbc_current_catalog}.main.twice") == [(2,)]
         assert rows(cur, "create table temp.main.full_name (a int)") == []
-        assert rows(cur, "select table_type from information_schema.tables where table_name = 'full_name'") == [("LOCAL TEMPORARY",)]
+        # Over uri, the server answers for information_schema.
+        if not there:
+            assert rows(cur, "select table_type from information_schema.tables where table_name = 'full_name'") == [("LOCAL TEMPORARY",)]
 
 
 def in_transaction():
@@ -138,10 +144,15 @@ def several_rows(conn, name):
 def prepared():
     with inside() as conn, conn.cursor() as cur:
         rows(cur, "create table typed (a int, b text, c decimal(10, 2), d timestamptz)")
-        assert cur.adbc_prepare("insert into typed values (?, ?, ?, ?)").types == [pa.int32(), pa.string(), pa.decimal128(10, 2), pa.timestamp("us", "UTC")]
+        typed = [pa.int32(), pa.string(), pa.decimal128(10, 2), pa.timestamp("us", "UTC")]
+        assert cur.adbc_prepare("insert into typed values (?, ?, ?, ?)").types == ([pa.null()] * 4 if there else typed)
+        assert cur.adbc_prepare("select a from typed where a = ? and c < ?").types == ([pa.null()] * 2 if there else [typed[0], typed[2]])
         assert cur.adbc_prepare("select ?").types == [pa.null()]
-        refuse("prepare: a slip in the SQL", lambda: cur.adbc_prepare("selec 1"), "42000")
-        for step in ("use iceberg", "set timezone = 'UTC'", "begin", "rollback"):
+        if there:
+            assert cur.adbc_prepare("selec 1") is None, "only the server knows its syntax"
+        else:
+            refuse("prepare: a slip in the SQL", lambda: cur.adbc_prepare("selec 1"), "42000")
+        for step in (f"use {conn.adbc_current_catalog}", "set timezone = 'UTC'", "begin", "rollback"):
             rows(cur, step)
 
 
@@ -149,7 +160,7 @@ def place():
     with inside() as conn, conn.cursor() as cur:
         rows(cur, "create schema if not exists second")
         rows(cur, "attach ':memory:' as other")
-        assert (conn.adbc_current_catalog, conn.adbc_current_db_schema) == ("iceberg", "main")
+        assert (conn.adbc_current_catalog, conn.adbc_current_db_schema) == ("remote" if there else "iceberg", "main")
         conn.adbc_current_db_schema = "second"
         rows(cur, "create table here (a int not null, b int, unique (b))")
         found = conn.adbc_get_objects(depth="all", catalog_filter=conn.adbc_current_catalog, db_schema_filter=conn.adbc_current_db_schema).read_all().to_pylist()
@@ -158,26 +169,41 @@ def place():
         assert [(c["constraint_type"], c["constraint_column_names"]) for c in table["table_constraints"]] == [("UNIQUE", ["b"])], table
         rows(cur, "use other")
         assert conn.adbc_current_catalog == "other"
+        for wrong in ("nowhere", "remote" if not there else "iceberg"):
+            refuse(f"no catalog {wrong}", lambda: setattr(conn, "adbc_current_catalog", wrong), "NOT_FOUND")
+        assert conn.adbc_current_catalog == "other"
 
 
-def beside_a_server():
-    with connect() as conn, conn.cursor() as cur:
-        several_rows(conn, "from_client")
-        refuse("over uri: several rows for a query", lambda: cur.adbc_statement.set_sql_query("select ?") or cur.adbc_statement.bind(pa.record_batch({"a": [1, 2]})) or cur.adbc_statement.execute_query(), "NOT_IMPLEMENTED")
-        refuse("over uri: ingestion", lambda: cur.adbc_ingest("sent", pa.table({"a": [1]})), "NOT_IMPLEMENTED")
+def rows_for_a_query():
+    with inside() as conn, conn.cursor() as cur:
+        assert query(conn, "select ?::int * 2 as twice", pa.record_batch({"a": [1, 2, None]})).column(0).to_pylist() == [2, 4, None]
+
+
+def all_checks(where):
+    check(f"ingestion{where}: nested, dictionary and other columns", shapes)
+    check(f"ingestion{where}: failures leave nothing behind", failures_leave_nothing)
+    check(f"ingestion{where}: names, order of columns, temporary tables", names)
+    check(f"ingestion{where}: transactions", in_transaction)
+    check(f"ingestion{where}: more than fits into memory", large)
+    check(f"ingestion{where}: cancelling", cancelled)
+    with inside() as conn:
+        check(f"several rows of parameters{where}", lambda: several_rows(conn, "from_client"))
+    check(f"several rows of parameters for a query{where}", rows_for_a_query)
+    check(f"prepared statements{where}", prepared)
+    check(f"current catalog and schema, constraints{where}", place)
+
+
+def without_writes():
+    """The server refuses, and the connection goes on."""
+    with dbapi.connect(driver=LIB, db_kwargs={"uri": sys.argv[2]}, autocommit=True) as conn, conn.cursor() as cur:
+        refuse("ingestion into a server without --allow-writes", lambda: cur.adbc_ingest("sent", pa.table({"a": [1]})), "")
         alive(conn)
 
 
-check("ingestion: nested, dictionary and other columns", shapes)
-check("ingestion: failures leave nothing behind", failures_leave_nothing)
-check("ingestion: names, order of columns, temporary tables", names)
-check("ingestion: transactions", in_transaction)
-check("ingestion: more than fits into memory", large)
-check("ingestion: cancelling", cancelled)
-with inside() as here:
-    check("several rows of parameters", lambda: several_rows(here, "from_here"))
-check("prepared statements", prepared)
-check("current catalog and schema, constraints", place)
+all_checks("")
 if len(sys.argv) > 1:
-    check("beside a server", beside_a_server)
+    there = True
+    all_checks(" over uri")
+if len(sys.argv) > 2:
+    check("ingestion over uri: a server that takes no writes", without_writes)
 finish()

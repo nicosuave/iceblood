@@ -52,7 +52,7 @@ def rebinding():
 
 check("bind again, then a query without parameters", rebinding)
 refuse("by name", lambda: query(conn, "select $a", {"a": 1}), "no names")
-refuse("two rows", lambda: query(conn, "select ?", pa.table({"a": [1, 2]})), "one row")
+check("two rows", lambda: query(conn, "select ?::bigint as x", pa.table({"a": [1, 2]})).column(0).to_pylist() == [1, 2] or 1 / 0)
 
 
 def no_row():

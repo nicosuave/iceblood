@@ -10,7 +10,7 @@
 This driver provides access to [iceblood](https://github.com/nicosuave/iceblood), a SQL engine for Apache Iceberg tables. The driver contains the engine and runs it in the application's process. With a `uri`, it queries an iceblood server instead, or as well. The driver is developed in [iceblood's repository](https://github.com/nicosuave/iceblood/tree/main/pkg/adbc).
 
 :::{note}
-The tables below were tested with the engine in the application's process. Over `uri`, there is no bulk ingestion yet, and a query with parameters takes one row of them at a time.
+The tables below were tested with the engine in the application's process and over `uri`, where the server was started with `--allow-writes`. With the option `adbc.iceblood.process`, there is no bulk ingestion, and a query with parameters takes one row of them at a time.
 :::
 
 ## Installation

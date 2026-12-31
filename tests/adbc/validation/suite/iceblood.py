@@ -4,10 +4,15 @@ A feature is declared only if it works. What isn't there stays `False`, and the 
 generated page shows it as unsupported.
 """
 
+import os
 import re
 from pathlib import Path
 
 from adbc_drivers_validation import model, quirks
+
+# With an address, the tables are a server's. The driver calls its catalog `remote`.
+URL = os.environ.get("ICEBLOOD_URL", "")
+OPTIONS = {"uri": URL} if URL else {"adbc.iceblood.folder": model.FromEnv("ICEBLOOD_FOLDER"), "adbc.iceblood.init": "none"}
 
 
 class IcebloodQuirks(model.DriverQuirks):
@@ -23,7 +28,7 @@ class IcebloodQuirks(model.DriverQuirks):
         connection_set_current_catalog=True,
         connection_set_current_schema=True,
         connection_transactions=True,
-        current_catalog="iceberg",
+        current_catalog="remote" if URL else "iceberg",
         current_schema="main",
         secondary_schema="second",
         secondary_catalog="other",
@@ -48,12 +53,7 @@ class IcebloodQuirks(model.DriverQuirks):
         statement_rows_affected_ddl=True,
         supported_xdbc_fields=["xdbc_nullable", "xdbc_is_nullable"],
     )
-    setup = model.DriverSetup(
-        database={
-            "adbc.iceblood.folder": model.FromEnv("ICEBLOOD_FOLDER"),
-            "adbc.iceblood.init": "none",
-        },
-    )
+    setup = model.DriverSetup(database=OPTIONS)
 
     @property
     def queries_paths(self) -> tuple[Path]:

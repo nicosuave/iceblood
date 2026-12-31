@@ -62,7 +62,9 @@ cur.execute("select count(*) from remote.shop.orders")                          
 - **Session state**: once there are variables, macros, types, or settings that change results, statements that depend on them run in the
   client's process. With `SET timezone` and the like, that is every query.
 - **Transactions** span both, but only one database can be changed in each.
-- **Not supported yet**: writing rows from the client's side to the server's tables, as in `insert into remote.shop.orders select * from picked`.
+- **Writing rows from the client's side** to the server's tables, as in `insert into remote.shop.orders select * from picked` or with
+  [bulk ingestion](#bulk-ingestion), uploads them within the transaction. The server needs `--allow-writes` and a version that takes uploads.
+- **Several statements in one text** go through the session, which sends them one by one. A server takes only one at a time.
 
 ## Options
 
@@ -104,8 +106,8 @@ In the client's process, a connection runs one statement at a time and others wa
 thread. Its results are complete before the first row is read, spilled to disk where memory is short. With a process of its own or
 `uri`, the statements of one connection run at the same time.
 
-In the client's process, `GetObjects` lists every attached catalog under its name. The catalog of a server has no name there, and `GetTableSchema` without a catalog means that one. A nested namespace is a schema with dots in its name, and tables in no
-namespace are in a schema without a name. `GetObjects` lists `PRIMARY KEY`, `UNIQUE` and `CHECK` constraints and which columns take no nulls.
+`GetObjects` lists every attached catalog under its name, and that of the server of `uri` as `remote`, which `GetTableSchema` means without a catalog. A nested namespace is a schema with dots in its name, and the server's tables in no
+namespace are in `main`. With a process of its own, that catalog and that schema have no name, and views and constraints aren't listed. `GetObjects` lists `PRIMARY KEY`, `UNIQUE` and `CHECK` constraints and which columns take no nulls.
 
 `adbc.connection.catalog` and `adbc.connection.db_schema` get and set the current catalog and schema, as `USE` does. With a process of its own, they can't be set.
 
@@ -121,9 +123,9 @@ cur.execute("select count(*) from lineitem where l_shipmode = ? and l_shipdate <
 Values can be numbers, decimals of up to 128 bits, booleans, text, bytes, dates, times, timestamps and nulls. Binding by name isn't supported.
 
 With several rows of values (`executemany`), a statement that changes a table runs once for each row, all in one transaction, and answers with the sum of the
-counts. A query gives its results one after the other; with `uri` or a process of its own, it takes only one row.
+counts. A query gives its results one after the other, for which `uri` starts the session; with a process of its own, it takes only one row.
 
-`Prepare` checks the syntax (a server does so only when the statement runs), and `GetParameterSchema` tells the parameters' types, as far as the query decides them. The others have the type null.
+`Prepare` checks the syntax (a server does so only when the statement runs), and `GetParameterSchema` tells the parameters' types, as far as the query decides them. The others have the type null, and so have all those of a statement that a server runs whole.
 
 ## Bulk ingestion
 
@@ -140,7 +142,7 @@ cur.adbc_ingest("events", table_or_reader, mode="create")   # or append, replace
 - **Memory**: rows are gathered up to an eighth of the memory limit, 16 to 512 MiB, and each such portion is written as an `INSERT`.
 - **Refused**: maps, unions, durations and decimals of 256 bits.
 
-It isn't there yet with `uri` or a process of its own.
+With `uri`, the rows are uploaded to the server, or go into a temporary table or an attached catalog of the session. With a process of its own, there is no bulk ingestion.
 
 ## Limits
 

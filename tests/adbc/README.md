@@ -56,12 +56,12 @@ ICEBLOOD_ADBC=libadbc_driver_iceblood.so python tests/adbc/check_driver.py http:
 
 ## The Driver Foundry's validation suite
 
-`validation/` runs the [suite](https://github.com/adbc-drivers/validation) that drivers on adbc-drivers.org have to pass, with the engine in the client's process. It needs
+`validation/` runs the [suite](https://github.com/adbc-drivers/validation) that drivers on adbc-drivers.org have to pass, with the engine in the client's process and then over `uri` against a server that takes writes. It needs
 Python 3.13, and takes a few seconds:
 
 ```sh
 pip install -r tests/adbc/validation/requirements.txt
-python tests/adbc/validation/run.py --driver libadbc_driver_iceblood.so --pages .
+python tests/adbc/validation/run.py --driver libadbc_driver_iceblood.so --iceblood ./iceblood --pages .
 ```
 
 With `--pages`, it writes `iceblood.md`, the driver's page for that site, whose tables of features and types come from the results.
