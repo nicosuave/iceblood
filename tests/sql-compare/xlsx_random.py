@@ -2,7 +2,8 @@
 
     python3 tests/sql-compare/xlsx_random.py ICEBLOOD [SEED] [ROUNDS]
 
-Names, types and values have to be the same, or both refuse the file. Left out on purpose are the differences that docs/xlsx.md lists: dates
+Names, types and values have to be the same, or both refuse the file. Then 3,000 serial numbers, whole seconds, fractions and those about a
+millisecond off a second, each as a timestamp, a time and a date. Left out on purpose are the differences that docs/xlsx.md lists: dates
 out of range, `nan`, `true` and `false` as text, empty cells in a first row without `range`, and `empty_as_varchar` with absent cells.
 """
 import datetime
@@ -91,6 +92,20 @@ def of_iceblood(con, program, query, out):
         return str(e)
 
 
+def moments(r, path):
+    """Numbers whose seconds have no exact serial number, in cells of three formats."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["t", "u", "d"])
+    for i in range(3000):
+        off = r.choice([0, 0, r.random(), r.choice([-1, 1]) * (0.001 + r.choice([0, 1e-7, -1e-7, 1e-6, -1e-6])), r.randrange(1000) / 1000])
+        serial = r.choice([0, 1, 30, 60, 45000, 45000, -3, -20000, 200000]) + (r.choice([0, 1, 86399, r.randrange(86400), r.randrange(86400)]) + off) / 86400
+        for j, form in enumerate(["m/d/yy h:mm:ss", "h:mm:ss", "yyyy-mm-dd"]):
+            cell = ws.cell(i + 2, j + 1, serial)
+            cell.number_format = form
+    wb.save(path)
+
+
 def main():
     program = sys.argv[1]
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
@@ -109,6 +124,14 @@ def main():
             else:
                 bad += 1
                 print(f"FAIL seed {k}: {query}\n  DuckDB   {str(want)[:600]}\n  iceblood {str(got)[:600]}")
+        moments(random.Random(seed), path)
+        query = f"SELECT * FROM read_xlsx('{path}')"
+        want, got = of_duckdb(con, query), of_iceblood(con, program, query, out)
+        if want != got:
+            bad += 1
+            unlike = [(w, g) for w, g in zip(want[2], got[2]) if w != g] if not isinstance(got, str) else got
+            print(f"FAIL moments of seed {seed}: {len(unlike)} rows, DuckDB beside iceblood: {unlike[:5]}")
+        else: same += 1
     print(f"{same} the same, {refused} refused by both, {bad} differ")
     sys.exit(1 if bad else 0)
 
