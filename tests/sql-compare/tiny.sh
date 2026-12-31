@@ -22,7 +22,7 @@ sed -i 's/^\(priv const NEAR_SLOTS: u64 = \).*/\13/; s/^\(priv const LEAST_BUILT
 sed -i 's/^\(priv const RANK_WORDS: u64 = \).*/\12/; s/^\(priv const NEAR_DIRECT: u64 = \).*/\164/' pkg/exec/ranks.blood
 sed -i 's/^\(priv const GRID_WORDS: u64 = \).*/\164/; s/^\(priv const GRID_MOST: u64 = \).*/\1512/; s/^\(priv const GRID_GROUPS: u64 = \).*/\1300/; s/^\(pub const GRID_ROOM: u64 = \).*/\10/; s/^\(priv const GRID_FREE: u64 = \).*/\14/; s/g.rows \* GRID_EARNED/g.rows \/ 128/; s/ \/ GRID_EARNED + 1/ * 128 + 1/' pkg/exec/grids.blood
 sed -i 's/^\(priv const STEADY_ROWS: i64 = \).*/\164/' pkg/exec/steady.blood
-sed -i 's/^\(priv const FEW_KEYS: u64 = \).*/\18/; s/^\(priv const SKETCHED_KEYS: u32 = \).*/\11/' pkg/exec/texts.blood
+sed -i 's/^\(priv const FEW_KEYS: u64 = \).*/\18/; s/^\(priv const SKETCHED_KEYS: u32 = \).*/\11/; s/^\(priv const LEAST_EXPECTED: f64 = \).*/\11.0/' pkg/exec/texts.blood
 sed -i 's/^\(priv const STRING_ROOM: u64 = \).*/\14096/; s/^\(priv const BLOCK_ROWS: u64 = \).*/\164/; s/^\(priv const LEAST_SHARE: u64 = \).*/\14/; s/^\(priv const FLUSH_ROWS: u64 = \).*/\1256/; s/^\(priv const SPARSE_SPAN: u64 = \).*/\11/; s/^\(priv const SPARSE_LEAST: u64 = \).*/\18/' pkg/exec/spill.blood
 sed -i 's/^\(priv const PACK: u64 = \).*/\1512/; s/^\(priv const PACK_LEAST: u64 = \).*/\164/' pkg/exec/packed_texts.blood
 sed -i 's/^\(priv const SPLIT_ROWS: u64 = \).*/\1128/' pkg/exec/sort.blood
@@ -50,7 +50,7 @@ sed -i 's/^\(priv const APART_ROWS: f64 = \).*/\10.0/' pkg/engine/sets_apart.blo
 sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.blood
 sed -i 's/, 16), 28) }/, 4), 8) }/' pkg/exec/index.blood
 sed -i 's/^\(priv const UNITE_ALONE: u64 = \).*/\12/; s/^\(priv const SHARE: u64 = \).*/\18/; s/^\(priv const LINED_BYTES: u64 = \).*/\164/; s/^\(priv const LINED_ENDS: u64 = \).*/\116/; s/^\(priv const STRETCH_OF_NEW: u64 = \).*/\15/; s/^\(priv const BY_SHARE: u64 = \).*/\1100/' pkg/parquet/unite.blood
-sed -i 's/^\(priv const SURE: u64 = \).*/\14/; s/^\(priv const KNOWN_PART: u64 = \).*/\12/; s/^\(priv const RECENT_TEXTS: u64 = \).*/\116/' pkg/parquet/strings.blood
+sed -i 's/^\(priv const SURE: u64 = \).*/\14/; s/^\(priv const KNOWN_PART: u64 = \).*/\12/; s/^\(priv const RECENT_TEXTS: u64 = \).*/\116/; s/^\(priv const STRETCHED_FROM: u64 = \).*/\164/' pkg/parquet/strings.blood
 sed -i 's/^\(priv const LONG_DICT: u64 = \).*/\12/' pkg/parquet/cursor.blood
 sed -i 's/^\(priv const MAX_LISTED: u64 = \).*/\116/; s/^\(priv const LOOKED: u64 = \).*/\1512/' pkg/exec/table.blood
 sed -i 's/^\(priv const SPARSE_WORDS: u64 = \).*/\164/' pkg/engine/region.blood
