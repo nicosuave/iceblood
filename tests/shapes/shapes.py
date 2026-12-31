@@ -1,12 +1,13 @@
-# shapes.py BIN [--rows N] [--workers N] [--only TEXT] [--runs N] [--queries FILE]: times the queries of shapes.sql, or of FILE beside it, warm, against DuckDB
+# shapes.py BIN [--rows N] [--workers N] [--only TEXT] [--runs N] [--queries FILE] [--compression NAME]: times the queries of shapes.sql, or of FILE beside it, warm, against DuckDB
 # and ranks them by how many times as long iceblood takes. Says where results differ, too, but for the last digits of doubles.
-# Makes its tables in $SHAPES_DATA or a folder for temporary files, once for each N. Needs duckdb.
+# Makes its tables in $SHAPES_DATA or a folder for temporary files, once for each N, whatever the compression. Needs duckdb.
 import argparse, csv, io, os, re, subprocess, sys, tempfile, time
 import duckdb
 
 a = argparse.ArgumentParser()
 a.add_argument('bin'); a.add_argument('--rows', type=int, default=10_000_000); a.add_argument('--workers', type=int, default=4)
 a.add_argument('--only', default=''); a.add_argument('--queries', default='shapes.sql'); a.add_argument('--runs', type=int, default=5)
+a.add_argument('--compression', default='snappy')
 a = a.parse_args()
 D = os.path.join(os.environ.get('SHAPES_DATA', os.path.join(tempfile.gettempdir(), 'iceblood-shapes')), str(a.rows))
 SQL = os.path.join(os.path.dirname(os.path.abspath(__file__)), a.queries)
@@ -37,7 +38,7 @@ read = set(re.findall(r'\{([a-z])\}', re.sub(r'(?m)^--.*', '', open(SQL).read())
 for t, q in TABLES.items():
     if t not in read: continue
     if not os.path.exists(f'{D}/{t}.parquet'):
-        db.execute(f"copy ({q}) to '{D}/{t}.part' (format parquet)")
+        db.execute(f"copy ({q}) to '{D}/{t}.part' (format parquet, compression {a.compression})")
         os.rename(f'{D}/{t}.part', f'{D}/{t}.parquet')
 
 

@@ -41,6 +41,9 @@ pub struct Connection {
     server: Option<client.ServerInfo>,
     /// Queries include those still waiting for a transaction.
     running: Vec<Running>,
+    /// The catalog and schema that were set before it was opened.
+    catalog: Option<str> = .None,
+    schema: Option<str> = .None,
     /// If off, statements run in `transaction`, begun by the first one.
     autocommit: bool = true,
     /// Once there is a session, transactions are its own.
@@ -64,8 +67,9 @@ pub struct Statement {
     connection: u64,
     settings: Settings,
     sql: str,
-    /// One row of values for the query's parameters, as an Arrow stream, or empty.
-    parameters: Vec<u8>,
+    /// The table to load instead of running `sql`.
+    target: Target = Target {},
+    bound: Bound = Bound {},
     /// The id of its query while that is under way, or empty.
     running: str,
 }
@@ -229,6 +233,8 @@ priv fn set_connection_option(h: u64, key: str, value: str) needs { client.Host,
             if parse_flag(value)? == is_read_only(h)? { return }
             fail unsupported("whether an iceblood server only reads is up to its option --allow-writes")
         }
+        k if k == CATALOG => return set_place(h, .Some(value.clone()), .None)?
+        k if k == SCHEMA => return set_place(h, .None, .Some(value.clone()))?
         _ => ()
     }
     let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
@@ -237,14 +243,50 @@ priv fn set_connection_option(h: u64, key: str, value: str) needs { client.Host,
     if !r? { fail no_option(key) }
 }
 
+priv const CATALOG: str = "adbc.connection.catalog"
+priv const SCHEMA: str = "adbc.connection.db_schema"
+
+/// The current catalog and schema of connection `h`, as `ConnectionGetObjects` calls them. Asking starts no session.
+priv fn current_place(h: u64) -> (str, str) needs { client.Host, std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
+    let (inside, opened, there, early) = with_connection<(bool, bool, bool, (Option<str>, Option<str>))>(h, |mut c: Connection| -> (bool, bool, bool, (Option<str>, Option<str>)) { (c.inside, c.server is .Some(_), c.there, (c.catalog.clone(), c.schema.clone())) })?
+    if !opened { return (early.0 ?? "", early.1 ?? "") }
+    if !inside { fail unsupported("the driver doesn't know the server's current catalog and schema: ask for them with SELECT current_catalog(), current_schema()") }
+    let e: Errand = have_done(h, .Texts { sql: "select coalesce(current_catalog(), ''), coalesce(current_schema(), '')" })?
+    let r: Vec<str> = e.texts[0].clone()
+    end_errand(move e)
+    // A server's catalog has no name.
+    (if there && r[0] == REMOTE { "" } else { r[0].clone() }, r[1].clone())
+}
+
+/// Makes `catalog` or `schema` the current one, as `USE` does.
+priv fn set_place(h: u64, catalog: Option<str>, schema: Option<str>) needs { client.Host, std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
+    let (early, inside, there) = with_connection<(bool, bool, bool)>(h, |mut c: Connection| -> (bool, bool, bool) {
+        let early: bool = c.server is .None
+        if early {
+            if catalog is .Some(_) { c.catalog = catalog.clone() }
+            if schema is .Some(_) { c.schema = schema.clone() }
+        }
+        (early, c.inside, c.there)
+    })?
+    if early { return }
+    if !inside {
+        if !there { fail unsupported("adbc.iceblood.process has no current catalog or schema to set: name them in the statement") }
+        start_session(h)?
+    }
+    let at: str = if catalog is .Some(c) { c.clone() } else { current_place(h)?.0.clone() }
+    let path: Vec<str> = [if at.len() == 0 && there { REMOTE.clone() } else { at.clone() }]
+    if schema is .Some(s) { path.append_cloned(levels(s)) }
+    end_errand(have_done(h, .Use { place: path })?)
+}
+
 priv fn set_statement_option(h: u64, key: str, value: str) needs { std.sys.Clock } fails { client.Error } {
     if key == "adbc.statement.bind_by_name" {
         if parse_flag(value)? { fail unsupported("parameters have no names; use ? or $$1 and bind them in order") }
         return
     }
-    if key.starts_with("adbc.ingest.") { fail unsupported("iceblood only reads, so it can't take in data") }
     let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
-    let r: Result<bool, client.Error> = try { s.settings.set(key, value)? }
+    let r: Result<bool, client.Error> = try { s.target.set(key, value)? || s.settings.set(key, value)? }
+    if key == "adbc.ingest.target_table" && r is .Ok(_) { s.sql = "" }
     std.hot.box_restore(move lease, move s)
     if !r? { fail no_option(key) }
 }
@@ -399,7 +441,7 @@ priv fn connect_inside(h: u64, db_h: u64) -> bool needs { client.Host, std.sys.P
 
 /// Opens connection `h` to the server that database `db_h` targets.
 priv fn open_connection(h: u64, db_h: u64) needs { client.Host, std.sys.Fs, std.sys.Process, Carrier, std.tasks.Tasks, objstore.Host } fails { client.Error } {
-    if connect_inside(h, db_h)? { return }
+    if connect_inside(h, db_h)? { return go_to_early(h)? }
     let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(db_h, "database")?
     let info_res: Result<(Settings, str, str, bool), client.Error> = try {
         let s: Settings = d.settings.clone()
@@ -444,6 +486,13 @@ priv fn open_connection(h: u64, db_h: u64) needs { client.Host, std.sys.Fs, std.
     }
     // What is wrong in init.sql comes up here and not with a later statement.
     if !is_local && s.local.wants_session() { start_session(h)? }
+    go_to_early(h)?
+}
+
+/// Goes to the catalog and schema that were set before connection `h` was opened.
+priv fn go_to_early(h: u64) needs { client.Host, std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
+    let (catalog, schema) = with_connection<(Option<str>, Option<str>)>(h, |mut c: Connection| -> (Option<str>, Option<str>) { (c.catalog.clone(), c.schema.clone()) })?
+    if catalog is .Some(_) || schema is .Some(_) { set_place(h, catalog, schema)? }
 }
 
 priv fn close_connection(h: u64) needs { client.Host, std.sys.Process, Carrier, std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { client.Error } {
@@ -537,7 +586,7 @@ priv fn certificates(s: Settings) -> str needs { std.sys.Fs } fails { client.Err
 /// A statement's connection, and what it asks of the server.
 priv fn statement_query(h: u64) -> (u64, client.Request) needs { std.sys.Clock } fails { client.Error } {
     let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
-    let out: (u64, client.Request) = (s.connection, client.Request { method: "POST", path: "/v1/schema", body: s.sql.clone(), parameters: s.parameters.clone() })
+    let out: (u64, client.Request) = (s.connection, client.Request { method: "POST", path: "/v1/schema", body: s.sql.clone(), parameters: if s.bound.rows.len() > 0 { s.bound.rows[0].clone() } else { s.bound.blank.clone() } })
     std.hot.box_restore(move lease, move s)
     out
 }
