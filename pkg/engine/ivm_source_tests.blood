@@ -1,0 +1,128 @@
+/// Unit tests for source-level incremental delta extraction (`ivm_source.blood`).
+namespace engine
+
+priv fn ivm_rec(o: ledger.Open) -> RecordedSource {
+    RecordedSource {
+        name: o.name.clone(),
+        uuid: o.doc.text("table-uuid") ?? "",
+        branch: o.branch.clone(),
+        snapshot_id: ledger.snapshot_id(o),
+        schema_id: .Some(o.doc.long("current-schema-id") ?? 0),
+    }
+}
+
+priv fn ivm_exec(mut lake: Lake, pool: objstore.Pool, sql_text: str) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = execute(sql_text, [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+    a.close()
+}
+
+test "source delta handles inserts, position deletes, updates, compaction, and empty-to-nonempty" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim: Limits = Limits { scan: scan.ScanOptions { workers: 2 } }
+
+        for ver in [2i64, 3] {
+            let tbl: str = "t$ver"
+            ivm_exec(mut lake, pool, "CREATE TABLE $tbl (id INT, k VARCHAR, v BIGINT) WITH ('format-version' = '$ver')")?
+            let o0: ledger.Open = open_target([tbl.clone()], mut lake, pool)?
+            let r0: RecordedSource = ivm_rec(o0)
+            assert r0.snapshot_id is .None
+
+            // Unchanged when still empty.
+            let out0: SourceOutcome = extract_source_delta(o0, r0, pool, lim)?
+            assert out0 is .Delta(sd) && sd.unchanged && !sd.has_deletes
+
+            // Empty -> non-empty: pure additions.
+            ivm_exec(mut lake, pool, "INSERT INTO $tbl VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30)")?
+            let o1: ledger.Open = open_target([tbl.clone()], mut lake, pool)?
+            let r1: RecordedSource = ivm_rec(o1)
+            let out1: SourceOutcome = extract_source_delta(o1, r0, pool, lim)?
+            let .Delta(sd1) = out1 else { assert false; return }
+            assert !sd1.unchanged && !sd1.has_deletes && sd1.slices.len() == 1 && sd1.slices[0].sign == 1
+            assert sd1.slices[0].files[0].bounds.len() > 0
+
+            // Delete 1 row via position delete (v2) / DV (v3): fast-path uses `keep` with 1 position!
+            ivm_exec(mut lake, pool, "DELETE FROM $tbl WHERE id = 2")?
+            let o2: ledger.Open = open_target([tbl.clone()], mut lake, pool)?
+            let r2: RecordedSource = ivm_rec(o2)
+            let out2: SourceOutcome = extract_source_delta(o2, r1, pool, lim)?
+            let .Delta(sd2) = out2 else { assert false; return }
+            assert !sd2.unchanged && sd2.has_deletes
+            assert sd2.slices.len() == 1 && sd2.slices[0].sign == -1
+            assert !sd2.slices[0].masked && sd2.slices[0].files.len() == 1 && sd2.slices[0].files[0].keep.len() == 1
+            assert sd2.changed_rows == 1
+
+            // Update 1 row + insert 1 row across two snapshots: same-file delete uses keep, new file is +1.
+            ivm_exec(mut lake, pool, "UPDATE $tbl SET v = 100 WHERE id = 1")?
+            ivm_exec(mut lake, pool, "INSERT INTO $tbl VALUES (4, 'c', 40)")?
+            let o3: ledger.Open = open_target([tbl.clone()], mut lake, pool)?
+            let r3: RecordedSource = ivm_rec(o3)
+            let out3: SourceOutcome = extract_source_delta(o3, r2, pool, lim)?
+            let .Delta(sd3) = out3 else { assert false; return }
+            assert !sd3.unchanged && sd3.has_deletes
+            assert sd3.slices.any(|s: DeltaSlice| -> bool { s.sign == -1 })
+            assert sd3.slices.any(|s: DeltaSlice| -> bool { s.sign == 1 })
+
+            // Compaction (`replace`) produces unchanged empty delta.
+            ivm_exec(mut lake, pool, "CALL rewrite_data_files('$tbl', options => map('rewrite-all', 'true'))")?
+            let o4: ledger.Open = open_target([tbl.clone()], mut lake, pool)?
+            let out4: SourceOutcome = extract_source_delta(o4, r3, pool, lim)?
+            assert out4 is .Delta(sd) && sd.unchanged && sd.slices.len() == 0
+        }
+    }
+}
+
+test "source delta falls back to full on rollback, expiry, schema change, and replacement" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { std.sys.Fs.remove_tree(d) ?? () }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let lim: Limits = Limits { scan: scan.ScanOptions { workers: 2 } }
+
+        ivm_exec(mut lake, pool, "CREATE TABLE t (id INT, v INT)")?
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (1, 10)")?
+        let o1: ledger.Open = open_target(["t"], mut lake, pool)?
+        let r1: RecordedSource = ivm_rec(o1)
+        let snap1: i64 = r1.snapshot_id ?? 0
+
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (2, 20)")?
+        let o2: ledger.Open = open_target(["t"], mut lake, pool)?
+        let r2: RecordedSource = ivm_rec(o2)
+
+        // Schema change -> Full.
+        ivm_exec(mut lake, pool, "ALTER TABLE t ADD COLUMN w INT")?
+        let o3: ledger.Open = open_target(["t"], mut lake, pool)?
+        let out_schema: SourceOutcome = extract_source_delta(o3, r2, pool, lim)?
+        assert out_schema is .Full { reason } && reason.contains("schema changed")
+
+        // Rollback to snap1 while recorded is snap2 -> Full ("rolled back").
+        ivm_exec(mut lake, pool, "CALL rollback_to_snapshot('t', $snap1)")?
+        let o4: ledger.Open = open_target(["t"], mut lake, pool)?
+        let r2_same_schema = RecordedSource { schema_id: .Some(o4.doc.long("current-schema-id") ?? 0), ..r2.clone() }
+        let out_rb: SourceOutcome = extract_source_delta(o4, r2_same_schema, pool, lim)?
+        assert out_rb is .Full { reason } && reason.contains("rolled back")
+
+        // Replacement (DROP + CREATE gives a new UUID) -> Full ("replaced").
+        ivm_exec(mut lake, pool, "DROP TABLE t")?
+        ivm_exec(mut lake, pool, "CREATE TABLE t (id INT, v INT)")?
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (9, 90)")?
+        let o5: ledger.Open = open_target(["t"], mut lake, pool)?
+        let out_rep: SourceOutcome = extract_source_delta(o5, r1, pool, lim)?
+        assert out_rep is .Full { reason } && reason.contains("replaced")
+
+        // Snapshot expiry -> Full ("expired").
+        let r5: RecordedSource = ivm_rec(o5)
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (10, 100)")?
+        ivm_exec(mut lake, pool, "INSERT INTO t VALUES (11, 110)")?
+        ivm_exec(mut lake, pool, "CALL expire_snapshots('t', older_than => 99999999999999, retain_last => 1)")?
+        let o6: ledger.Open = open_target(["t"], mut lake, pool)?
+        let out_exp: SourceOutcome = extract_source_delta(o6, r5, pool, lim)?
+        assert out_exp is .Full { reason } && reason.contains("expired")
+    }
+}

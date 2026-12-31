@@ -1,0 +1,962 @@
+/// Materialized views: Iceberg refresh-state metadata, shared determinism test, freshness rules, and storage resolution.
+namespace engine
+
+/// Metadata attached to a [[ViewInfo]] when the view is a materialized view.
+@derive(Eq, Show)
+pub struct MatViewMeta {
+    pub view_uuid: str,
+    pub version_id: i64,
+    pub storage_table: ledger.StorageTable,
+    pub grace_period_ms: Option<i64> = .None,
+    pub schema_columns: Vec<str> = [],
+}
+
+/// Decision recorded for each materialized view encountered during query preparation (shown in `EXPLAIN`).
+@derive(Eq, Show)
+pub struct MatViewChoice {
+    pub name: str,
+    pub used_storage: bool,
+    pub reason: str = "",
+}
+
+/// One entry in `refresh-state.source-states` (Iceberg Materialized View Spec, PR 11041).
+@derive(Eq, Show)
+pub enum SourceState {
+    Table {
+        catalog: str,
+        space: Vec<str>,
+        name: str,
+        uuid: str,
+        snapshot_id: Option<i64>,
+        ref_name: Option<str>,
+    }
+    View {
+        catalog: str,
+        space: Vec<str>,
+        name: str,
+        uuid: str,
+        version_id: i64,
+    }
+}
+
+/// Iceberg `refresh-state` JSON stored in the storage table's snapshot summary.
+@derive(Eq, Show)
+pub struct RefreshState {
+    pub refresh_start_timestamp_ms: i64,
+    pub view_uuid: str,
+    pub view_version_id: i64,
+    pub source_states: Vec<SourceState>,
+}
+
+/// Session settings that can alter query results, recorded in `iceblood.refresh-context`.
+@derive(Eq, Show)
+pub struct RefreshSettings {
+    pub timezone: str = "",
+    pub default_null_order: str = "NULLS_LAST",
+    pub default_order: str = "ASC",
+    pub integer_division: bool = false,
+    pub error_on_division_by_zero: bool = true,
+    pub ieee_floating_point_ops: bool = true,
+    pub scalar_subquery_error_on_multiple_rows: bool = true,
+    pub default_collation: str = "",
+    pub pg_wire: bool = false,
+}
+
+/// Recorded schema id for one source table reading in `iceblood.refresh-context`.
+@derive(Eq, Show)
+pub struct SchemaRef {
+    pub uuid: str,
+    pub ref_name: Option<str>,
+    pub snapshot_id: Option<i64>,
+    pub schema_id: i64,
+}
+
+/// Engine-specific refresh context stored under `iceblood.refresh-context` in the storage snapshot summary.
+@derive(Eq, Show)
+pub struct RefreshContext {
+    pub schemas: Vec<SchemaRef> = [],
+    pub storage_schema_id: Option<i64> = .None,
+    pub settings: RefreshSettings = RefreshSettings {},
+}
+
+pub const REFRESH_STATE_KEY: str = "refresh-state"
+pub const REFRESH_CONTEXT_KEY: str = "iceblood.refresh-context"
+pub const REFRESH_MODE_KEY: str = "iceblood.refresh-mode"
+pub const REFRESH_REASON_KEY: str = "iceblood.refresh-reason"
+
+// ---- Settings ----
+
+/// Default session settings (used when `iceblood.refresh-context` is absent, e.g. refreshed by another engine).
+pub fn default_refresh_settings() -> RefreshSettings { RefreshSettings {} }
+
+/// Current session settings from `lake`.
+pub fn current_refresh_settings(lake: Lake) -> RefreshSettings {
+    let tz: str = if lake.kept.zone.len() == 0 || std.text.eq_ignore_ascii_case(lake.kept.zone, "UTC") { "" } else { lake.kept.zone.clone() }
+    let null_ord: str = match lake.kept.nulls {
+        .None => "NULLS_LAST",
+        .Some(.First) => "NULLS_FIRST",
+        .Some(.AsLeast) => "NULLS_FIRST_ON_ASC_LAST_ON_DESC",
+        .Some(.AsGreatest) => "NULLS_LAST_ON_ASC_FIRST_ON_DESC",
+    }
+    RefreshSettings {
+        timezone: move tz,
+        default_null_order: move null_ord,
+        default_order: if lake.kept.descending { "DESC" } else { "ASC" },
+        integer_division: lake.kept.dividing.whole,
+        error_on_division_by_zero: !lake.kept.dividing.loose,
+        ieee_floating_point_ops: !lake.kept.dividing.strict,
+        scalar_subquery_error_on_multiple_rows: !lake.kept.first,
+        default_collation: lake.kept.collation.clone(),
+        pg_wire: lake.pg_wire,
+    }
+}
+
+// ---- JSON encoding & decoding ----
+
+priv fn json_str(s: str) -> str { std.json.encode<str>(s) }
+
+pub fn SourceState.encode(s: SourceState) -> str {
+    match s {
+        .Table { catalog, space, name, uuid, snapshot_id, ref_name } => {
+            let parts: Vec<str> = [
+                "\"type\":\"table\"",
+                "\"catalog\":${json_str(catalog)}",
+                "\"namespace\":[${std.text.join([json_str(p) for p in space], ",")}]",
+                "\"name\":${json_str(name)}",
+                "\"uuid\":${json_str(uuid)}",
+            ]
+            if snapshot_id is .Some(id) { parts.push("\"snapshot-id\":$id") }
+            if ref_name is .Some(r) { parts.push("\"ref\":${json_str(r)}") }
+            "{${std.text.join(parts, ",")}}"
+        }
+        .View { catalog, space, name, uuid, version_id } => {
+            "{\"type\":\"view\",\"catalog\":${json_str(catalog)},\"namespace\":[${std.text.join([json_str(p) for p in space], ",")}],\"name\":${json_str(name)},\"uuid\":${json_str(uuid)},\"version-id\":$version_id}"
+        }
+    }
+}
+
+pub fn RefreshState.encode(st: RefreshState) -> str {
+    let entries: Vec<str> = [s.encode() for s in st.source_states]
+    "{\"refresh-start-timestamp-ms\":${st.refresh_start_timestamp_ms},\"view-uuid\":${json_str(st.view_uuid)},\"view-version-id\":${st.view_version_id},\"source-states\":[${std.text.join(entries, ",")}]}"
+}
+
+pub fn parse_refresh_state(text: str) -> Option<RefreshState> {
+    (try parse_refresh_state_in(text)).ok() ?? .None
+}
+
+priv fn parse_refresh_state_in(text: str) -> Option<RefreshState> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(text)
+    let start_ms: i64 = c.field("refresh-start-timestamp-ms")?.as_i64()?
+    let view_uuid: str = c.field("view-uuid")?.as_str()?
+    let view_version_id: i64 = c.field("view-version-id")?.as_i64()?
+    let states: Vec<SourceState> = []
+    let it: std.json.Cursor = c.field("source-states")?
+    while it.next_elem()? is .Some(el) {
+        let typ: str = el.field("type")?.as_str()?
+        let catalog: str = el.field("catalog")?.as_str()?
+        let ns_cur: std.json.Cursor = el.field("namespace")?
+        let space: Vec<str> = []
+        while ns_cur.next_elem()? is .Some(p) { space.push(p.as_str()?) }
+        let name: str = el.field("name")?.as_str()?
+        let uuid: str = el.field("uuid")?.as_str()?
+        if typ == "table" {
+            let snap: Option<i64> = el.opt_i64("snapshot-id")?
+            let ref_name: Option<str> = el.opt_str("ref")?
+            states.push(.Table { catalog: move catalog, space: move space, name: move name, uuid: move uuid, snapshot_id: snap, ref_name: move ref_name })
+        } else if typ == "view" {
+            let vid: i64 = el.field("version-id")?.as_i64()?
+            states.push(.View { catalog: move catalog, space: move space, name: move name, uuid: move uuid, version_id: vid })
+        } else {
+            return .None
+        }
+    }
+    .Some(RefreshState { refresh_start_timestamp_ms: start_ms, view_uuid: move view_uuid, view_version_id: view_version_id, source_states: move states })
+}
+
+pub fn RefreshContext.encode(ctx: RefreshContext) -> str {
+    let schemas: Vec<str> = []
+    for s in ctx.schemas {
+        let parts: Vec<str> = ["\"uuid\":${json_str(s.uuid)}", "\"schema-id\":${s.schema_id}"]
+        if s.ref_name is .Some(r) { parts.push("\"ref\":${json_str(r)}") }
+        if s.snapshot_id is .Some(id) { parts.push("\"snapshot-id\":$id") }
+        schemas.push("{${std.text.join(parts, ",")}}")
+    }
+    let st: view RefreshSettings = ctx.settings
+    let settings: str = "{\"timezone\":${json_str(st.timezone)},\"default_null_order\":${json_str(st.default_null_order)},\"default_order\":${json_str(st.default_order)},\"integer_division\":${st.integer_division},\"error_on_division_by_zero\":${st.error_on_division_by_zero},\"ieee_floating_point_ops\":${st.ieee_floating_point_ops},\"scalar_subquery_error_on_multiple_rows\":${st.scalar_subquery_error_on_multiple_rows},\"default_collation\":${json_str(st.default_collation)},\"pg_wire\":${st.pg_wire}}"
+    let ss: str = if ctx.storage_schema_id is .Some(id) { ",\"storage-schema-id\":$id" } else { "" }
+    "{\"schemas\":[${std.text.join(schemas, ",")}]$ss,\"settings\":$settings}"
+}
+
+pub fn parse_refresh_context(text: str) -> Option<RefreshContext> {
+    (try parse_refresh_context_in(text)).ok()
+}
+
+priv fn parse_refresh_context_in(text: str) -> RefreshContext fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(text)
+    let schemas: Vec<SchemaRef> = []
+    if c.opt_field("schemas")? is .Some(list) {
+        let it: std.json.Cursor = list
+        while it.next_elem()? is .Some(el) {
+            schemas.push(SchemaRef {
+                uuid: el.field("uuid")?.as_str()?,
+                ref_name: el.opt_str("ref")?,
+                snapshot_id: el.opt_i64("snapshot-id")?,
+                schema_id: el.field("schema-id")?.as_i64()?,
+            })
+        }
+    }
+    let storage_schema_id: Option<i64> = c.opt_i64("storage-schema-id")?
+    let st = RefreshSettings {}
+    if c.opt_field("settings")? is .Some(sc) {
+        st.timezone = sc.opt_str("timezone")? ?? ""
+        st.default_null_order = sc.opt_str("default_null_order")? ?? "NULLS_LAST"
+        st.default_order = sc.opt_str("default_order")? ?? "ASC"
+        st.integer_division = if sc.opt_field("integer_division")? is .Some(v) { v.as_bool()? } else { false }
+        st.error_on_division_by_zero = if sc.opt_field("error_on_division_by_zero")? is .Some(v) { v.as_bool()? } else { true }
+        st.ieee_floating_point_ops = if sc.opt_field("ieee_floating_point_ops")? is .Some(v) { v.as_bool()? } else { true }
+        st.scalar_subquery_error_on_multiple_rows = if sc.opt_field("scalar_subquery_error_on_multiple_rows")? is .Some(v) { v.as_bool()? } else { true }
+        st.default_collation = sc.opt_str("default_collation")? ?? ""
+        st.pg_wire = if sc.opt_field("pg_wire")? is .Some(v) { v.as_bool()? } else { false }
+    }
+    RefreshContext { schemas: move schemas, storage_schema_id: storage_schema_id, settings: move st }
+}
+
+// ---- Shared volatility & determinism test (used by join cache, materialized views, and incremental refresh) ----
+
+/// Function names that depend on the authenticated caller (always refused for materialized views, even with GRACE PERIOD).
+priv fn is_caller_call(name: str) -> bool {
+    name is "current_user" | "session_user" | "current_role" | "user" | "pg_has_role"
+        || name.starts_with("iceblood_principal_")
+        || (name.starts_with("has_") && name.ends_with("_privilege"))
+}
+
+/// Bare identifier names (without parentheses) that depend on the authenticated caller.
+priv fn is_caller_bare(name: str) -> bool {
+    name is "current_user" | "session_user" | "current_role"
+}
+
+/// Function names whose result does not follow from table snapshots alone (beyond [[asks_time]]).
+priv fn is_non_deterministic_call(name: str) -> bool {
+    is_caller_call(name)
+        || name is "random" | "uuid" | "gen_random_uuid" | "uuidv4" | "uuidv7" | "setseed"
+            | "nextval" | "currval" | "setval"
+            | "current_setting" | "current_query" | "current_database" | "current_schema" | "current_schemas" | "current_catalog"
+            | "to_regclass" | "to_regtype" | "pg_get_viewdef" | "obj_description" | "col_description"
+            | "pg_relation_size" | "pg_total_relation_size" | "pg_get_serial_sequence"
+}
+
+/// Bare identifier names (without parentheses) that read caller identity or session/catalog state.
+priv fn is_non_deterministic_bare(name: str) -> bool {
+    is_caller_bare(name) || name is "current_schema" | "current_catalog"
+}
+
+/// Whether bound expression `e` is deterministic (contains no random draws or sequence operations).
+/// Shared with incremental refresh.
+pub fn expr_is_deterministic(e: exec.Ex) -> bool { !e.draws() }
+
+/// Whether bound statement `s` contains any random/sequence draw expression anywhere in its plan.
+priv fn statement_draws(s: Statement) -> bool {
+    if plan_draws(s.plan) { return true }
+    for p in s.shared { if plan_draws(p) { return true } }
+    for q in s.params { if plan_draws(q.plan) { return true } }
+    false
+}
+
+priv fn plan_draws(p: Plan) -> bool {
+    match p {
+        .One | .Held { .. } | .Shared { .. } | .Stored { .. } | .Remote { .. } => false,
+        .Rows { rows, .. } => rows.any(|r: Vec<exec.Ex>| -> bool { r.any(|e: exec.Ex| -> bool { e.draws() }) }),
+        .Scan { filter, .. } => filter.any(|e: exec.Ex| -> bool { e.draws() }),
+        .Filter { input, all } => all.any(|e: exec.Ex| -> bool { e.draws() }) || plan_draws(input),
+        .Project { input, items } => items.any(|x: (u64, exec.Ex)| -> bool { x.1.draws() }) || plan_draws(input),
+        .Join { left, right, join } => join.on.any(|e: exec.Ex| -> bool { e.draws() }) || plan_draws(left) || plan_draws(right),
+        .Region { inner } => {
+            inner.all.any(|e: exec.Ex| -> bool { e.draws() })
+                || inner.made.any(|x: (u64, exec.Ex)| -> bool { x.1.draws() })
+                || inner.spelled.any(|x: (u64, exec.Ex)| -> bool { x.1.draws() })
+                || inner.parts.any(|q: Plan| -> bool { plan_draws(q) })
+                || inner.hung.any(|h: Hung| -> bool { h.join.on.any(|e: exec.Ex| -> bool { e.draws() }) || plan_draws(h.plan) })
+        }
+        .Aggregate { input, agg } => {
+            agg.keys.any(|x: (u64, exec.Ex)| -> bool { x.1.draws() })
+                || agg.aggs.any(|c: exec.Agg| -> bool { c.arg.any(|e: exec.Ex| -> bool { e.draws() }) || c.filter.any(|e: exec.Ex| -> bool { e.draws() }) })
+                || plan_draws(input)
+        }
+        .Sort { input, .. } | .Window { input, .. } | .Secure { input, .. } => plan_draws(input),
+        .Cut { input, limit, offset, .. } => limit.draws() || offset.draws() || plan_draws(input),
+        .Match { input, spec } => {
+            spec.tests.any(|xs: Vec<exec.Ex>| -> bool { xs.any(|e: exec.Ex| -> bool { e.draws() }) })
+                || spec.later.any(|xs: Vec<exec.Ex>| -> bool { xs.any(|e: exec.Ex| -> bool { e.draws() }) })
+                || plan_draws(input)
+        }
+        .Set { left, right, .. } => plan_draws(left) || plan_draws(right),
+        .Recurse { base, step, .. } => plan_draws(base) || plan_draws(step),
+        .Unnest { input, lists, .. } => lists.any(|e: exec.Ex| -> bool { e.draws() }) || plan_draws(input),
+    }
+}
+
+/// Shared volatility test used by the join build cache (`session.blood`), materialized view
+/// creation/freshness, and incremental refresh. Returns `.None` when the query's result follows
+/// deterministically from its inputs, or `.Some(reason)` explaining why it does not.
+priv fn volatility_reason(
+    names: Names,
+    tables: Vec<TableInfo>,
+    s: Statement,
+    drew: bool,
+    lake: Lake,
+    regclasses: Option<str>,
+    check_sources: bool,
+    check_caller: bool,
+) -> Option<str> {
+    if names.timed || tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).timed }) {
+        return .Some("query uses current time")
+    }
+    if drew || statement_draws(s) || names.unsown_sample || tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).unsown_sample }) {
+        return .Some("query uses random values or an unseeded sample")
+    }
+    if check_caller && s.used_caller {
+        return .Some("query depends on current_user")
+    }
+    if lake.numbers.len() > 0 {
+        return .Some("query uses a sequence")
+    }
+    if names.non_det_call is .Some(fn_name) {
+        return .Some("query uses non-deterministic function $fn_name")
+    }
+    for t in tables {
+        if t.view.len() > 0 {
+            if names_in(t.view[0].query).non_det_call is .Some(fn_name) {
+                return .Some("query uses non-deterministic function $fn_name")
+            }
+        }
+    }
+    if names.pivots.len() > 0 || tables.any(|t: TableInfo| -> bool { t.view.len() > 0 && names_in(t.view[0].query).pivots.len() > 0 }) {
+        return .Some("query uses dynamic PIVOT")
+    }
+    if lake.pl_vars.len() > 0 || lake.pl_params.len() > 0 {
+        return .Some("query uses session block variables or parameters")
+    }
+    if regclasses is .Some(_) {
+        return .Some("query inspects catalog via regclass")
+    }
+    if check_sources {
+        for t in tables {
+            if source_unprovable_reason(t) is .Some(why) { return .Some(why) }
+        }
+    }
+    .None
+}
+
+/// Whether a single opened [[TableInfo]] can be proven fresh from Iceberg snapshots/view versions alone.
+priv fn source_unprovable_reason(t: TableInfo) -> Option<str> {
+    match t.origin {
+        .Builtin => return .Some("query reads catalog view ${clean_table_name(t.path)}"),
+        .AdminOnly { .. } => return .Some("query reads plain files or external path"),
+        .Temp => return .Some("query reads temporary relation ${clean_table_name(t.path)}"),
+        .Unknown => return .Some("query reads unversioned source ${clean_table_name(t.path)}"),
+        .Relation { .. } => {}
+    }
+    if t.view.len() > 0 {
+        if t.view[0].uuid.len() == 0 { return .Some("view ${clean_table_name(t.path)} has no view-uuid") }
+        return .None
+    }
+    if t.source is .Some(_) { return .Some("query reads non-Iceberg source ${clean_table_name(t.path)}") }
+    if t.files.len() > 0 || t.pending.len() > 0 || t.table.external is .Some(_) { return .Some("query reads plain files") }
+    if !is_lasting(t) { return .Some("query reads non-snapshot relation ${clean_table_name(t.path)}") }
+    if t.table.uuid.len() == 0 { return .Some("table ${clean_table_name(t.path)} has no table-uuid") }
+    .None
+}
+
+// ---- Storage path resolution ----
+
+/// Resolves `st` (a storage table pointer on view `view_path`) to a path addressable in `lake`.
+priv fn resolve_storage_path(view_path: Vec<str>, st: ledger.StorageTable, lake: Lake) -> Vec<str> {
+    let out: Vec<str> = []
+    if in_catalog(view_path, lake) {
+        let cat_prefix: Vec<str> = lake.rest[0].named_in(view_path, 2)
+        out.append_cloned(cat_prefix)
+        out.append_cloned(st.space)
+        out.push(st.name.clone())
+        return out
+    }
+    if lake.in_folder(view_path) is .Some(k) {
+        out.push(lake.folders[k].name.clone())
+    }
+    out.append_cloned(st.space)
+    out.push(st.name.clone())
+    out
+}
+
+/// Converts a storage table path addressable in `lake` into a [[ledger.StorageTable]] (`{namespace, name}`).
+priv fn storage_table_id(storage_path: Vec<str>, lake: Lake) -> ledger.StorageTable {
+    if in_catalog(storage_path, lake) {
+        let full: Vec<str> = full_name(storage_path, lake)
+        let cat_prefix: Vec<str> = lake.rest[0].named_in(full, 2)
+        let inner: Vec<str> = full[cat_prefix.len()..full.len()].to_vec()
+        return ledger.StorageTable { space: inner[0..inner.len() - 1].to_vec(), name: inner[inner.len() - 1].clone() }
+    }
+    let placed: Vec<str> = lake.placed(storage_path)
+    let start: u64 = if lake.in_folder(placed) is .Some(_) { 1 } else { 0 }
+    let inner: Vec<str> = placed[start..placed.len()].to_vec()
+    if inner.len() == 0 { return ledger.StorageTable { space: [], name: "" } }
+    ledger.StorageTable { space: inner[0..inner.len() - 1].to_vec(), name: inner[inner.len() - 1].clone() }
+}
+
+/// Splits a canonical resolved relation path `[catalog, ns..., name]` into `(catalog, namespace, name)`.
+priv fn split_full_relation(lake: Lake, path: Vec<str>) -> (str, Vec<str>, str) needs { std.sys.Fs } {
+    let full: Vec<str> = resolve_full_name(lake, path)
+    if full.len() == 0 { return ("", [], "") }
+    if full.len() == 1 { return (lake.database(), [], full[0].clone()) }
+    (full[0].clone(), full[1..full.len() - 1].to_vec(), full[full.len() - 1].clone())
+}
+
+// ---- Storage table schema projection ----
+
+/// Returns a copy of `storage` exposing ONLY the view's columns (from `schema_columns`, in order),
+/// preserving each storage column's Iceberg field id and nested fields. Returns `.None` if any view
+/// column is missing from `storage`.
+priv fn project_storage_for_view(storage: tabular.Table, schema_columns: Vec<str>) -> Option<tabular.Table> {
+    if schema_columns.len() == 0 { return .None }
+    // Locate each top-level field slice `[start..end)` (including its nested `inside` fields).
+    let slices: Vec<(str, u64, u64)> = []
+    let i: u64 = 0
+    while i < storage.fields.len() {
+        if storage.fields[i].inside { i += 1; continue }
+        let start: u64 = i
+        i += 1
+        while i < storage.fields.len() && storage.fields[i].inside { i += 1 }
+        slices.push((storage.fields[start].name.clone(), start, i))
+    }
+    let projected: Vec<tabular.Field> = []
+    for want in schema_columns {
+        let found: Option<(u64, u64)> = .None
+        for (fname, s, e) in slices {
+            if std.text.eq_ignore_ascii_case(fname, want) {
+                found = .Some((s, e))
+                break
+            }
+        }
+        let .Some((s, e)) = found else { return .None }
+        for k in s..e {
+            let f: tabular.Field = storage.fields[k].clone()
+            // Expose the view schema's exact top-level column name.
+            if k == s { f.name = want.clone() }
+            projected.push(move f)
+        }
+    }
+    let out: tabular.Table = storage.clone()
+    out.fields = move projected
+    out.generated = []
+    .Some(move out)
+}
+
+// ---- Dependency collection & freshness check ----
+
+priv struct DepGraph {
+    priv states: Vec<SourceState> = [],
+    priv schemas: Vec<SchemaRef> = [],
+    priv unprovable: Option<str> = .None,
+    priv non_det: Option<str> = .None,
+    /// Non-empty when the view or any nested view depends on the caller (never excused by GRACE PERIOD).
+    priv caller_dep: Option<str> = .None,
+    /// True if bare `user` appeared inside the view or nested views (needs binder check to distinguish column vs current_user).
+    priv maybe_user: bool = false,
+}
+
+priv fn find_opened_index(tables: Vec<TableInfo>, path: Vec<str>) -> Option<u64> {
+    for i in 0..tables.len() {
+        if tables[i].path == path || tables[i].also.contains(path) { return .Some(i) }
+    }
+    .None
+}
+
+/// Walks the dependency graph of view `v_idx` in `tables` (recursing through nested views and nested
+/// materialized views, NEVER recording a nested MV's storage table).
+priv fn collect_mv_deps(v_idx: u64, tables: Vec<TableInfo>, lake: Lake) -> DepGraph needs { std.sys.Fs } {
+    let out = DepGraph {}
+    let visited: Vec<u64> = []
+    walk_view_deps(v_idx, tables, lake, mut visited, mut out)
+    out
+}
+
+priv fn walk_view_deps(v_idx: u64, tables: Vec<TableInfo>, lake: Lake, mut visited: Vec<u64>, mut out: DepGraph) needs { std.sys.Fs } {
+    if visited.contains(v_idx) { return }
+    visited.push(v_idx)
+    if v_idx >= tables.len() || tables[v_idx].view.len() == 0 { return }
+    let cur_path: Vec<str> = tables[v_idx].path.clone()
+    let v: view ViewInfo = tables[v_idx].view[0]
+    let inner: Names = names_in(v.query)
+    if out.caller_dep is .None {
+        if inner.caller_call is .Some(fn_name) { out.caller_dep = .Some("query depends on caller ($fn_name)") }
+    }
+    if out.non_det is .None {
+        if inner.timed { out.non_det = .Some("query uses current time") }
+        else if inner.unsown_sample { out.non_det = .Some("query uses an unseeded sample") }
+        else if inner.non_det_call is .Some(fn_name) { out.non_det = .Some("query uses non-deterministic function $fn_name") }
+        else if inner.pivots.len() > 0 { out.non_det = .Some("query uses dynamic PIVOT") }
+    }
+    if inner.maybe_user { out.maybe_user = true }
+    // Direct table/view references.
+    for n in inner.paths {
+        if is_file(n) {
+            if out.unprovable is .None { out.unprovable = .Some("query reads plain files") }
+            continue
+        }
+        let full: Vec<str> = v.front(n)
+        full.append_cloned(n)
+        let .Some(idx) = find_opened_index(tables, full) else {
+            if out.unprovable is .None { out.unprovable = .Some("missing source ${std.text.join(full, ".")}") }
+            continue
+        }
+        record_dep(idx, tables, lake, mut visited, mut out)
+    }
+    // Time-travel / branch / tag references (`FOR VERSION AS OF`, `AT (...)`).
+    for t in inner.past {
+        let .Past { at, .. } = t else { continue }
+        let pp: Vec<str> = past_path(at, cur_path)
+        let .Some(idx) = find_opened_index(tables, pp) else {
+            if out.unprovable is .None { out.unprovable = .Some("missing time-travel source") }
+            continue
+        }
+        record_dep(idx, tables, lake, mut visited, mut out)
+    }
+    // Table function calls (`read_parquet`, `duckdb_tables`, `table_changes`, `range`, ...).
+    for c in inner.calls {
+        let .Function { name, at, .. } = c else { continue }
+        let low: str = std.text.lower(name)
+        if low is "range" | "generate_series" { continue }
+        let cp: Vec<str> = call_path(at, cur_path)
+        if find_opened_index(tables, cp) is .Some(idx) {
+            if out.unprovable is .None {
+                out.unprovable = if source_unprovable_reason(tables[idx]) is .Some(why) { .Some(move why) } else { .Some("query uses table function $name") }
+            }
+        } else if out.unprovable is .None {
+            out.unprovable = .Some("query uses table function $name")
+        }
+    }
+}
+
+priv fn record_dep(idx: u64, tables: Vec<TableInfo>, lake: Lake, mut visited: Vec<u64>, mut out: DepGraph) needs { std.sys.Fs } {
+    let t: view TableInfo = tables[idx]
+    if source_unprovable_reason(t) is .Some(why) {
+        if out.unprovable is .None { out.unprovable = .Some(move why) }
+        return
+    }
+    let rel_path: Vec<str> = match t.origin { .Relation { path } => path.clone(), _ => t.path.clone() }
+    let (cat_name, ns, tbl_name) = split_full_relation(lake, rel_path)
+    if t.view.len() > 0 {
+        let entry: SourceState = .View {
+            catalog: move cat_name,
+            space: move ns,
+            name: move tbl_name,
+            uuid: t.view[0].uuid.clone(),
+            version_id: t.view[0].version_id,
+        }
+        if !out.states.contains(entry) { out.states.push(move entry) }
+        walk_view_deps(idx, tables, lake, mut visited, mut out)
+        return
+    }
+    let snap_id: Option<i64> = if t.table.snapshot is .Some(s) { .Some(s.id) } else { .None }
+    let entry: SourceState = .Table {
+        catalog: move cat_name,
+        space: move ns,
+        name: move tbl_name,
+        uuid: t.table.uuid.clone(),
+        snapshot_id: snap_id,
+        ref_name: t.read_ref.clone(),
+    }
+    if !out.states.contains(entry) { out.states.push(move entry) }
+    let sref = SchemaRef { uuid: t.table.uuid.clone(), ref_name: t.read_ref.clone(), snapshot_id: snap_id, schema_id: t.table.schema_id }
+    if !out.schemas.contains(sref) { out.schemas.push(move sref) }
+}
+
+/// Checks if a table reading's `uuid`/`ref_name` matches a `SourceState.Table`, returning a reason if changed.
+priv fn check_source_states(want: Vec<SourceState>, have: Vec<SourceState>) -> Option<str> {
+    // Every current dependency must match a recorded entry.
+    for w in want {
+        match w {
+            .Table { name, space, uuid, snapshot_id, ref_name, .. } => {
+                let label: str = if space.len() > 0 { "${std.text.join(space, ".")}.$name" } else { name.clone() }
+                let exact: bool = false
+                let same_uuid_ref: bool = false
+                for h in have {
+                    if h is .Table { uuid: hu, snapshot_id: hs, ref_name: hr, .. } && hu == uuid && hr == ref_name {
+                        same_uuid_ref = true
+                        if hs == snapshot_id { exact = true; break }
+                    }
+                }
+                if !exact {
+                    return .Some(if same_uuid_ref { "$label has changed" } else { "$label is missing or was replaced" })
+                }
+            }
+            .View { name, space, uuid, version_id, .. } => {
+                let label: str = if space.len() > 0 { "${std.text.join(space, ".")}.$name" } else { name.clone() }
+                let exact: bool = false
+                let same_uuid: bool = false
+                for h in have {
+                    if h is .View { uuid: hu, version_id: hv, .. } && hu == uuid {
+                        same_uuid = true
+                        if hv == version_id { exact = true; break }
+                    }
+                }
+                if !exact {
+                    return .Some(if same_uuid { "nested view $label has changed" } else { "nested view $label is missing or was replaced" })
+                }
+            }
+        }
+    }
+    // No extra recorded entries may exist beyond current dependencies.
+    for h in have {
+        let matched: bool = match h {
+            .Table { uuid: hu, snapshot_id: hs, ref_name: hr, .. } => want.any(|w: SourceState| -> bool {
+                w is .Table { uuid, snapshot_id, ref_name, .. } && uuid == hu && snapshot_id == hs && ref_name == hr
+            }),
+            .View { uuid: hu, version_id: hv, .. } => want.any(|w: SourceState| -> bool {
+                w is .View { uuid, version_id, .. } && uuid == hu && version_id == hv
+            }),
+        }
+        if !matched {
+            let extra_name: str = match h { .Table { name, .. } => name.clone(), .View { name, .. } => name.clone() }
+            return .Some("recorded source $extra_name is no longer read")
+        }
+    }
+    .None
+}
+
+/// Checks rule 4: schema ids in `iceblood.refresh-context` against current source schemas and storage schema.
+priv fn check_schemas(want: Vec<SchemaRef>, storage_schema_id: i64, ctx: RefreshContext) -> Option<str> {
+    if ctx.storage_schema_id is .Some(sid) && sid != storage_schema_id {
+        return .Some("storage table schema has changed")
+    }
+    for w in want {
+        let matched: bool = ctx.schemas.any(|h: SchemaRef| -> bool {
+            h.uuid == w.uuid && h.ref_name == w.ref_name && h.schema_id == w.schema_id
+        })
+        if !matched { return .Some("a source schema has changed") }
+    }
+    for h in ctx.schemas {
+        let matched: bool = want.any(|w: SchemaRef| -> bool {
+            w.uuid == h.uuid && w.ref_name == h.ref_name && w.schema_id == h.schema_id
+        })
+        if !matched { return .Some("recorded source schema no longer matches") }
+    }
+    .None
+}
+
+/// Result of evaluating all 6 freshness rules (plus optional grace period) on a materialized view.
+priv struct FreshnessResult {
+    priv fresh: bool,
+    /// True if fresh ONLY because of GRACE PERIOD (relevant for `REFRESH`, which never uses grace).
+    priv via_grace: bool = false,
+    /// Explanation when stale (or grace notice).
+    priv reason: str = "",
+}
+
+/// Extracts `(RefreshState, RefreshContext, snap_id, error_reason)` from a storage table, falling back
+/// to loading full snapshot history (`hold_whole`) if `?snapshots=refs` omitted an ancestor past `replace`.
+priv fn extract_storage_refresh(
+    storage: tabular.Table,
+    storage_path: Vec<str>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> (Option<RefreshState>, Option<RefreshContext>, Option<i64>, Option<str>) needs { std.sys.Fs, objstore.Host } {
+    let t: tabular.Table = storage.clone()
+    if t.refresh_walk_missing && in_catalog(storage_path, lake) {
+        let full: Vec<str> = full_name(storage_path, lake)
+        if (try lake.rest[0].hold_whole(full, pool)) is .Ok(h) {
+            t = h.table.clone()
+        }
+    }
+    if t.snapshot is .None {
+        return (.None, .None, .None, .Some("storage table has never been refreshed"))
+    }
+    if t.refresh_walk_missing {
+        return (.None, .None, .None, .Some("storage table snapshot history has expired"))
+    }
+    let .Some(raw_state) = t.refresh_state else {
+        return (.None, .None, .None, .Some("storage table has no refresh state"))
+    }
+    let .Some(state) = parse_refresh_state(raw_state) else {
+        return (.None, .None, .None, .Some("storage table refresh-state is unreadable"))
+    }
+    let ctx: Option<RefreshContext> = if t.refresh_context is .Some(raw_ctx) {
+        let .Some(parsed) = parse_refresh_context(raw_ctx) else {
+            return (.None, .None, .None, .Some("storage table refresh-context is unreadable"))
+        }
+        .Some(move parsed)
+    } else { .None }
+    (.Some(move state), move ctx, t.refresh_snap_id, .None)
+}
+
+/// Evaluates freshness rules 1–6 (and GRACE PERIOD when `allow_grace` is true).
+priv fn evaluate_mv_freshness(
+    mv: MatViewMeta,
+    storage: Option<tabular.Table>,
+    storage_path: Vec<str>,
+    deps: DepGraph,
+    mut lake: Lake,
+    allow_grace: bool,
+    now_ms: i64,
+    extra_caller_dep: Option<str>,
+    pool: objstore.Pool,
+) -> (FreshnessResult, Option<tabular.Table>) needs { std.sys.Fs, objstore.Host } {
+    // Caller-dependent definitions are NEVER served from shared storage, even within GRACE PERIOD.
+    let caller_dep: Option<str> = if deps.caller_dep is .Some(r) { .Some(r.clone()) } else { extra_caller_dep.clone() }
+    if caller_dep is .Some(why) {
+        return (FreshnessResult { fresh: false, reason: move why }, .None)
+    }
+    let .Some(st) = storage else {
+        return (FreshnessResult { fresh: false, reason: "storage table is unavailable" }, .None)
+    }
+    let .Some(projected) = project_storage_for_view(st, mv.schema_columns) else {
+        return (FreshnessResult { fresh: false, reason: "storage table columns do not match view schema" }, .None)
+    }
+    // Rule 1: refresh-state found past `replace` snapshots.
+    let (state_opt, ctx_opt, _, r1_err) = extract_storage_refresh(st, storage_path, mut lake, pool)
+    let .Some(state) = state_opt else {
+        return (FreshnessResult { fresh: false, reason: r1_err ?? "storage table has no refresh state" }, .None)
+    }
+    // Rule 2: view-uuid and view-version-id match.
+    if state.view_uuid != mv.view_uuid || state.view_version_id != mv.version_id {
+        return (FreshnessResult { fresh: false, reason: "view definition has changed" }, .None)
+    }
+    // Rule 4: source schema ids (when `iceblood.refresh-context` is present) — never excused by grace period.
+    if ctx_opt is .Some(ctx) {
+        if check_schemas(deps.schemas, st.schema_id, ctx) is .Some(why) {
+            return (FreshnessResult { fresh: false, reason: move why }, .None)
+        }
+    }
+    // Rule 5: session settings equal those at refresh (or defaults if refresh-context is absent) — never excused by grace period.
+    let cur_settings: RefreshSettings = current_refresh_settings(lake)
+    let ref_settings: RefreshSettings = if ctx_opt is .Some(ctx) { ctx.settings.clone() } else { default_refresh_settings() }
+    if cur_settings != ref_settings {
+        return (FreshnessResult { fresh: false, reason: "session settings differ" }, .None)
+    }
+    // Rule 6: determinism / snapshot-only provenance (may be excused by grace period).
+    let non_det: Option<str> = if deps.non_det is .Some(r) { .Some(r.clone()) } else { deps.unprovable.clone() }
+    // Rule 3: source-states match (may be excused by grace period).
+    let r3_err: Option<str> = if non_det is .None { check_source_states(deps.states, state.source_states) } else { .None }
+    let excusable: Option<str> = if non_det is .Some(r) { .Some(r.clone()) } else { r3_err.clone() }
+    if excusable is .None {
+        return (FreshnessResult { fresh: true }, .Some(move projected))
+    }
+    let why: str = excusable ?? ""
+    if allow_grace {
+        if mv.grace_period_ms is .Some(grace) {
+            let age: i64 = now_ms - state.refresh_start_timestamp_ms
+            if age <= grace {
+                return (FreshnessResult { fresh: true, via_grace: true, reason: "within grace period" }, .Some(move projected))
+            }
+        }
+    }
+    (FreshnessResult { fresh: false, reason: move why }, .None)
+}
+
+/// Checks whether a view query that mentions bare `user` actually resolves `user` to `current_user` (not a table column).
+priv fn probe_uses_caller(v: ViewInfo, tables: Vec<TableInfo>, lake: Lake) -> bool {
+    let copy: Vec<TableInfo> = tables.clone()
+    let dummy_path: Vec<str> = ["\0probe"]
+    let wrapper = TableInfo { path: dummy_path.clone(), table: tabular.Table { location: "", version: 2, fields: [], past: [], specs: [], snapshot: .None, aliases: [] }, view: [v.clone()], origin: .Builtin }
+    copy.push(move wrapper)
+    let outer: sql.Query = whole_of(dummy_path)
+    outer.zone = lake.kept.zone.clone()
+    outer.collation = lake.kept.collation.clone()
+    match (try bind_with_tables(outer, mut copy, [], [], 0, exec.Luck.seeded(0), false, lake.caller, [], [], .None, lake.pg_wire)) {
+        .Ok(s) => s.used_caller,
+        .Err(_) => false,
+    }
+}
+
+/// Resolves materialized views reachable from `outer` in `tables`, switching fresh ones to read their
+/// projected storage table and recording EXPLAIN choices for each reached materialized view.
+/// When `allow_grace` is false (during `REFRESH`), grace periods are ignored.
+priv fn resolve_matviews(
+    outer: Names,
+    mut tables: Vec<TableInfo>,
+    storage_map: Vec<(Vec<str>, Vec<str>, Option<tabular.Table>)>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    allow_grace: bool = true,
+) -> Vec<MatViewChoice> needs { std.sys.Fs, objstore.Host } {
+    let choices: Vec<MatViewChoice> = []
+    if storage_map.len() == 0 { return choices }
+    let now_ms: i64 = objstore.wall_ms().to_i64()
+    // BFS from direct references of `outer`: if an outer MV is fresh, stop descending into its children.
+    let queue: Vec<u64> = []
+    for n in outer.paths {
+        if find_opened_index(tables, n) is .Some(idx) && !queue.contains(idx) { queue.push(idx) }
+    }
+    for c in outer.calls {
+        if c is .Function { at, .. } {
+            if find_opened_index(tables, call_path(at, [])) is .Some(idx) && !queue.contains(idx) { queue.push(idx) }
+        }
+    }
+    let seen: Vec<u64> = []
+    let resolved_storage: Vec<(u64, tabular.Table)> = []
+    let head: u64 = 0
+    while head < queue.len() {
+        let i: u64 = queue[head]
+        head += 1
+        if seen.contains(i) || i >= tables.len() || tables[i].view.len() == 0 { continue }
+        seen.push(i)
+        let descend: bool = true
+        if tables[i].view[0].matview is .Some(mv) {
+            let vpath: Vec<str> = tables[i].path.clone()
+            let st_path: Vec<str> = resolve_storage_path(vpath, mv.storage_table, lake)
+            let st_table: Option<tabular.Table> = .None
+            for (mp, sp, tbl) in storage_map {
+                if mp == vpath {
+                    st_path = sp.clone()
+                    st_table = tbl.clone()
+                    break
+                }
+            }
+            let deps: DepGraph = collect_mv_deps(i, tables, lake)
+            let extra_caller_dep: Option<str> = if deps.caller_dep is .None && deps.maybe_user {
+                if probe_uses_caller(tables[i].view[0], tables, lake) { .Some("query depends on caller (user)") } else { .None }
+            } else { .None }
+            let (res, projected) = evaluate_mv_freshness(mv, st_table, st_path, deps, mut lake, allow_grace, now_ms, extra_caller_dep, pool)
+            let shown: str = clean_table_name(vpath)
+            choices.push(MatViewChoice { name: move shown, used_storage: res.fresh, reason: res.reason.clone() })
+            if res.fresh {
+                if projected is .Some(pt) {
+                    resolved_storage.push((i, move pt))
+                    descend = false
+                }
+            }
+        }
+        if descend {
+            let v: view ViewInfo = tables[i].view[0]
+            let inner: Names = names_in(v.query)
+            for n in inner.paths {
+                if is_file(n) { continue }
+                let full: Vec<str> = v.front(n)
+                full.append_cloned(n)
+                if find_opened_index(tables, full) is .Some(child) && !seen.contains(child) && !queue.contains(child) { queue.push(child) }
+            }
+            for c in inner.calls {
+                if c is .Function { at, .. } {
+                    if find_opened_index(tables, call_path(at, tables[i].path)) is .Some(child) && !seen.contains(child) && !queue.contains(child) { queue.push(child) }
+                }
+            }
+        }
+    }
+    for (idx, pt) in move resolved_storage {
+        tables[idx].table = move pt
+        tables[idx].view = []
+    }
+    choices
+}
+
+/// Formats `PARTITIONED BY (...)` from `t`'s default partition spec, or empty when unpartitioned.
+priv fn format_partition_sql(t: tabular.Table) -> str {
+    let .Some(spec) = t.spec(t.default_spec_id) else { return "" }
+    let items: Vec<str> = []
+    for pf in spec.fields {
+        let .Some(f) = t.field_by_id(pf.source_id) else { continue }
+        let col: str = exec.shown_name(f.name)
+        let part: str = match pf.transform {
+            .Identity => col,
+            .Year => "year($col)",
+            .Month => "month($col)",
+            .Day => "day($col)",
+            .Hour => "hour($col)",
+            .Bucket { n } => "bucket($n, $col)",
+            .Truncate { width } => "truncate($width, $col)",
+            .Void | .Unknown => continue,
+        }
+        items.push(move part)
+    }
+    if items.len() == 0 { "" } else { " PARTITIONED BY (${std.text.join(items, ", ")})" }
+}
+
+/// Human-readable representation of a `ledger.Shape` for column-drift errors.
+priv fn describe_shape(s: ledger.Shape) -> str {
+    match s {
+        .One { name } => name.clone(),
+        .List { item } => "list<${describe_shape(item)}>",
+        .Map { key, value } => "map<${describe_shape(key)}, ${describe_shape(value)}>",
+        .Struct { names, items } => {
+            let fs: Vec<str> = ["${names[i]}: ${describe_shape(items[i])}" for i in 0..names.len()]
+            "struct<${std.text.join(fs, ", ")}>"
+        }
+    }
+}
+
+/// Human-readable description of a storage column's effective type (including declared/fixed-length details).
+priv fn describe_col_type(c: ledger.NewColumn) -> str {
+    let base: str = if c.declared.len() > 0 && c.declared[0].len() > 0 { c.declared[0].clone() } else { describe_shape(c.typ) }
+    if c.length > 0 { "$base[${c.length}]" } else { base }
+}
+
+/// Verifies before any refresh (full, incremental, or `none`) that the bound query's output columns
+/// match the view's stored schema and the storage table's columns in count, names, order, and types.
+priv fn verify_refresh_columns(
+    j: Job,
+    mv_name: Vec<str>,
+    v: ledger.View,
+    vi: ViewInfo,
+    storage: ledger.Open,
+    opened: Vec<TableInfo>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let mv_label: str = std.text.join(mv_name, ".")
+    let q: sql.Query = whole_of(mv_name)
+    q.zone = j.zone.clone()
+    q.arrows = j.arrows
+    q.collation = j.collation.clone()
+    let tables: Vec<TableInfo> = opened.clone()
+    let names: Names = names_in(vi.query)
+    let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, j.text, [], mut lake, pool, j.limits.scan)?
+    let need_reg: bool = query_uses_regclass(q, tables, [], lake)
+    let regclasses: Option<str> = maybe_regclasses(need_reg, mut lake, pool)?
+    let now: i64 = lake.now()
+    if has_pending(tables) {
+        let probe: Statement = bind_with_tables(q, mut tables, [], pivots, now, exec.Luck.seeded(0), false, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
+        let opt_probe: Statement = optimize(probe)
+        let _ = resolve_pending(opt_probe, mut tables, mut lake, pool, j.limits)?
+    }
+    let s_query: Statement = bind_with_tables(q, mut tables, [], pivots, now, exec.Luck.seeded(0), false, lake.caller, [], [], regclasses, lake.pg_wire) catch { e => fail located(j.text, e) }
+    let p_query = Prepared { statement: s_query.clone(), tables: move tables }
+    let got_cols: Vec<ledger.NewColumn> = columns_for(p_query.statement, origins(p_query), [], false)?
+
+    if got_cols.len() != v.schema_columns.len() {
+        fail said("materialized view $mv_label columns changed (query returns ${got_cols.len()} columns, stored view has ${v.schema_columns.len()}); run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+    }
+    for i in 0..got_cols.len() {
+        if got_cols[i].name != v.schema_columns[i] {
+            fail said("materialized view $mv_label column ${i + 1} changed from ${v.schema_columns[i]} to ${got_cols[i].name}; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+        }
+    }
+    let .Some(projected) = project_storage_for_view(storage.table, v.schema_columns) else {
+        for want in v.schema_columns {
+            let exists: bool = storage.table.fields.any(|f: tabular.Field| -> bool { !f.inside && std.text.eq_ignore_ascii_case(f.name, want) })
+            if !exists {
+                fail said("materialized view $mv_label column $want is missing from the storage table; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+            }
+        }
+        fail said("materialized view $mv_label storage table columns do not match the view schema; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+    }
+    // Bind `SELECT *` against the projected storage table so types (including HUGEINT, ENUM, INT[2], NULL) pass through the exact same `columns_for` pipeline.
+    let dummy: Vec<str> = ["\0mv_stor"]
+    let sq: sql.Query = whole_of(dummy)
+    sq.zone = j.zone.clone()
+    sq.arrows = j.arrows
+    sq.collation = j.collation.clone()
+    let st_tables: Vec<TableInfo> = [TableInfo { path: move dummy, table: move projected, origin: .Builtin }]
+    let s_stor: Statement = bind_with_tables(sq, mut st_tables, [], [], now, exec.Luck.seeded(0), false, lake.caller, [], [], .None, lake.pg_wire) catch { e => fail located(j.text, e) }
+    let p_stor = Prepared { statement: s_stor.clone(), tables: move st_tables }
+    let have_cols: Vec<ledger.NewColumn> = columns_for(p_stor.statement, origins(p_stor), [], false)?
+
+    if got_cols.len() != have_cols.len() {
+        fail said("materialized view $mv_label columns changed; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+    }
+    for i in 0..got_cols.len() {
+        let g: view ledger.NewColumn = got_cols[i]
+        let h: view ledger.NewColumn = have_cols[i]
+        if g.typ != h.typ || g.declared != h.declared || g.length != h.length || g.inner_lengths != h.inner_lengths || g.collations != h.collations {
+            fail said("materialized view $mv_label column ${i + 1} (${g.name}) changed type from ${describe_col_type(h)} to ${describe_col_type(g)}; run CREATE OR REPLACE MATERIALIZED VIEW to use the new columns")
+        }
+    }
+}

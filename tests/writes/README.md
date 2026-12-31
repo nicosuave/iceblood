@@ -9,6 +9,8 @@
   are left over. `--v2` leaves out version 3, for catalogs that can't take it.
 - `views_random.py ICEBLOOD SEED STEPS`: random `CREATE OR REPLACE VIEW`, views over views, comments on views and their columns, tables replaced
   under them and `DROP SCHEMA .. CASCADE`, in the REST catalog that `ICEBERG_CATALOG_URI` names, against DuckDB.
+- `incremental.py ICEBLOOD [SEED [ROUNDS]]`: random Iceberg materialized views of every incremental strategy (`merge`, `recompute`, `merge, recompute`, `rows`, and full fallback) over v2 CoW, v2 MoR with equality deletes, and v3 tables with edge values (NULLs, duplicates, NaN, -0.0, infinities, decimals, collations, intervals, timestamps, nested types), multi-refresh chains, compaction, partition evolution, rollback, expiry, renames, type promotion, `REFRESH ... INCREMENTAL`, killed refreshes, and concurrent refreshes + writer, compared with the live query (names, `typeof()`, exact multiset) and DuckDB 2.0.1.
+- `incremental_queries.py ICEBLOOD SEED N`: generates random materialized view definitions (joins, outer joins, unions, subqueries, `UNNEST`, CTE joins, `DISTINCT`, aggregates, `ROLLUP`, windows with `PARTITION BY` expressions, nested views) and random DML/compaction/truncation sequences across `N` seeds, checking refreshed storage against the live query.
 - `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
   changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
   the end. With `--catalog` the catalog needs a namespace `default`.

@@ -1,0 +1,1081 @@
+/// Bound-plan classifier for incremental materialized view refresh (strict allowlist).
+///
+/// Classifies a bound view `Statement` (pre-optimize) into one of:
+/// - Class A (`MergeGroups`): single GROUP BY (or ungrouped) over a linear base with mergeable
+///   aggregates (`count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, any with `FILTER`).
+/// - Class B (`RecomputeGroups`): recompute only affected groups / partitions via semi-join
+///   pushdown (any deterministic aggregate, `HAVING`, `DISTINCT`, `ROLLUP`/`GROUPING SETS` with a
+///   common key, `list`/`string_agg` gather windows, window functions sharing a common `PARTITION BY`,
+///   and `LEFT`/`RIGHT`/`SEMI`/`ANTI` joins whose keys come from the preserved side only).
+/// - Class C (`RowsNoGroups`): linear query (filters, projections, inner/cross joins, `UNION ALL`,
+///   `UNNEST`) with no groups.
+/// - Class D (`FullRefresh`): everything else, with a clear user-facing reason.
+namespace engine
+
+/// How a single aggregate of a Class A (`MergeGroups`) view is maintained.
+@derive(Copy, Eq, Show)
+pub enum MergeAggKind {
+    /// `count(*)` without FILTER: shares `__ivm_count_star`.
+    CountStar
+    /// `count(x)` or `count(*) FILTER (...)`.
+    Count
+    /// Exact integer/HUGEINT/DECIMAL `sum(x)`.
+    SumExact
+    /// Floating-point (`FLOAT`/`DOUBLE`) `sum(x)`.
+    SumFloat
+    /// Exact integer/HUGEINT/DECIMAL `avg(x)`.
+    AvgExact
+    /// Floating-point (`FLOAT`/`DOUBLE`) `avg(x)`.
+    AvgFloat
+    /// `min(x)` (and `bool_and(x)`).
+    Min
+    /// `max(x)` (and `bool_or(x)`).
+    Max
+}
+
+/// Storage column binding for one Class A aggregate.
+pub struct MergeAggSpec {
+    /// Index in `agg.aggs`.
+    pub agg_idx: u64,
+    pub kind: MergeAggKind,
+    /// Output column ID of the aggregate in the bound `Statement`.
+    pub agg_col_id: u64,
+    /// Output type of the aggregate in the bound `Statement`.
+    pub agg_type: exec.Type,
+    /// Argument type (for `Sum`/`Avg`/`Min`/`Max`), or `.Null` for `CountStar`.
+    pub arg_type: exec.Type,
+    /// Storage column index (visible or hidden) holding the auxiliary count for this aggregate, if any.
+    pub count_col: Option<u64> = .None,
+    /// Storage column index (visible or hidden) holding the sum/min/max state for this aggregate, if any.
+    pub state_col: Option<u64> = .None,
+}
+
+/// Hidden column added to a materialized view's storage table beyond the view's visible columns.
+pub struct HiddenCol {
+    pub name: str,
+    pub typ: exec.Type,
+    /// Declared SQL type name for Iceberg metadata (e.g. `["HUGEINT"]`), if needed.
+    pub declared: Vec<str> = [],
+    /// Expression over the bound aggregate/window outputs to compute this hidden column during full refresh.
+    pub role: HiddenRole,
+}
+
+/// What a hidden storage column stores.
+@derive(Copy, Eq, Show)
+pub enum HiddenRole {
+    /// Total input row count in the group (`count(*)` without FILTER).
+    CountStar
+    /// Group or partition key `key_idx` when not directly present as an unmodified visible column.
+    Key(u64)
+    /// Non-null filtered value count for `agg.aggs[agg_idx]`.
+    AggCount(u64)
+    /// Exact/float sum for `agg.aggs[agg_idx]` (`sum` or `avg`).
+    AggSum(u64)
+    /// Extreme (`min`/`max`) for `agg.aggs[agg_idx]` when not directly an unmodified visible column.
+    AggExtreme(u64)
+}
+
+/// Plan metadata for Class A (`MergeGroups`).
+pub struct MergePlan {
+    /// Normalized bound statement (CTEs inlined, top order-only Sort stripped).
+    pub stmt: Statement,
+    /// Linear base plan directly below `Plan.Aggregate`.
+    pub base: Plan,
+    /// The `AggInfo` of the single `Plan.Aggregate`.
+    pub agg: AggInfo,
+    /// Optional top `Project` items above `Plan.Aggregate` (empty if `Aggregate` is directly top).
+    pub top_items: Vec<(u64, exec.Ex)> = [],
+    /// `true` when `agg.keys.len() == 0` (ungrouped aggregate, always 1 row).
+    pub ungrouped: bool = false,
+    /// Storage column index (visible or hidden) for each group key in `agg.keys`.
+    pub key_storage_cols: Vec<u64> = [],
+    /// Storage column index for `__ivm_count_star`.
+    pub count_star_col: u64 = 0,
+    /// Per-aggregate merge specs.
+    pub agg_specs: Vec<MergeAggSpec> = [],
+    /// Hidden columns appended after the view's visible columns in the storage table.
+    pub hidden: Vec<HiddenCol> = [],
+}
+
+/// How the `SemiJoin` restriction is inserted into a recompute query.
+@derive(Copy, Eq, Show)
+pub enum RecomputeRoot {
+    /// `SemiJoin` goes directly under `Plan.Aggregate` (or under its gather `Plan.Window`).
+    Aggregate
+    /// `SemiJoin` goes directly under the lowest `Plan.Window`.
+    Window
+    /// `SemiJoin` goes under the `Plan.Aggregate` reached through zero or more `Plan.Project` layers below the lowest `Plan.Window`.
+    WindowOverAggregate
+}
+
+/// Plan metadata for Class B (`RecomputeGroups`).
+pub struct RecomputePlan {
+    /// Normalized bound statement (CTEs inlined, top order-only Sort stripped).
+    pub stmt: Statement,
+    pub root: RecomputeRoot,
+    /// Keyable base plan below the `Aggregate`/`Window` where `SemiJoin` is inserted.
+    pub base: Plan,
+    /// Key expressions evaluated over `base`'s columns (the common group / partition keys).
+    pub key_exprs: Vec<exec.Ex>,
+    /// Key column types matching `key_exprs`.
+    pub key_types: Vec<exec.Type>,
+    /// Storage column index (visible or hidden) for each key in `key_exprs`.
+    pub key_storage_cols: Vec<u64> = [],
+    /// Hidden columns (only if any common key is not directly output unmodified).
+    pub hidden: Vec<HiddenCol> = [],
+    /// Column IDs of the keys at the aggregate/window output level (for building hidden key columns on full refresh).
+    pub key_out_ids: Vec<u64> = [],
+}
+
+/// Plan metadata for Class C (`RowsNoGroups`).
+pub struct LinearPlan {
+    /// Normalized bound statement (CTEs inlined, top order-only Sort stripped).
+    pub stmt: Statement,
+}
+
+/// Classification result for a bound materialized view query.
+pub enum IvmClass {
+    MergeGroups(MergePlan)
+    RecomputeGroups(RecomputePlan)
+    RowsNoGroups(LinearPlan)
+    FullRefresh { reason: str }
+}
+
+/// Classifies bound statement `raw` (pre-`optimize`) over `tables` using a strict allowlist.
+/// `volatile` must be `true` whenever the query uses time/random/sequence/session-volatile features.
+pub fn classify_ivm(raw: Statement, tables: Vec<TableInfo>, volatile: bool) -> IvmClass {
+    if volatile {
+        return .FullRefresh { reason: "query is non-deterministic" }
+    }
+    if raw.params.len() > 0 {
+        return .FullRefresh { reason: "query has scalar subqueries" }
+    }
+
+    // Inline non-recursive CTEs (`Plan.Shared`) and check for recursion or disallowed nodes.
+    let cols: Vec<ColumnInfo> = raw.columns.clone()
+    let plan: Plan = match inline_shared(raw.plan, raw.shared, mut cols) {
+        .Ok(p) => move p,
+        .Err(why) => return .FullRefresh { reason: why },
+    }
+
+    // Strip top-level ORDER BY without LIMIT/OFFSET; refuse LIMIT/OFFSET/Cut.
+    let output: Vec<u64> = raw.output.clone()
+    let (body, out_ids) = match strip_top_order(move plan, move output) {
+        .Ok(pair) => move pair,
+        .Err(why) => return .FullRefresh { reason: why },
+    }
+
+    // Validate all scans (Iceberg tables only, no virtual/metadata columns) and determinism of all expressions.
+    let used_in_exprs: Set<u64> = Set.new()
+    collect_value_uses(body, out_ids, mut used_in_exprs)
+    if check_scans_and_determinism(body, tables, used_in_exprs) is .Some(why) {
+        return .FullRefresh { reason: why }
+    }
+
+    let stmt = Statement {
+        plan: body.clone(),
+        output: out_ids.clone(),
+        columns: move cols,
+        shared: [],
+        ..raw.clone()
+    }
+
+    // 1. Try Class A (MERGE GROUPS).
+    if try_classify_merge(stmt, tables) is .Some(mp) {
+        return .MergeGroups(move mp)
+    }
+
+    // 2. Try Class B (RECOMPUTE AFFECTED GROUPS): Aggregate or Window.
+    match try_classify_recompute(stmt, tables) {
+        .Hit(rp) => return .RecomputeGroups(move rp),
+        .Refused { reason } => return .FullRefresh { reason: reason },
+        .NotShape => {}
+    }
+
+    // 3. Try Class C (ROWS WITHOUT GROUPS): purely linear plan.
+    match check_linear(stmt.plan, tables) {
+        .Ok(_) => {
+            if stmt.output.len() == 0 {
+                return .FullRefresh { reason: "query has no output columns" }
+            }
+            return .RowsNoGroups(LinearPlan { stmt: move stmt })
+        }
+        .Err(why) => .FullRefresh { reason: why },
+    }
+}
+
+/// Returns hidden storage columns required by `cls` (empty for Class C and Class D).
+pub fn ivm_hidden_columns(cls: IvmClass) -> Vec<HiddenCol> {
+    match cls {
+        .MergeGroups(m) => m.hidden.clone(),
+        .RecomputeGroups(r) => r.hidden.clone(),
+        _ => [],
+    }
+}
+
+// ---- Normalization helpers ----
+
+/// Inlines every `Plan.Shared` reference with fresh column IDs; refuses `Plan.Recurse`.
+priv fn inline_shared(p: Plan, shared: Vec<Plan>, mut cols: Vec<ColumnInfo>) -> Result<Plan, str> {
+    match p {
+        .Recurse { .. } => .Err("recursive CTE"),
+        .Shared { query, ids, from } => {
+            if query >= shared.len() { return .Err("unresolved CTE") }
+            let expanded: Plan = match inline_shared(shared[query], shared, mut cols) {
+                .Ok(x) => move x,
+                .Err(e) => return .Err(e),
+            }
+            let (cloned, mapping) = clone_plan_fresh(expanded, mut cols)
+            let items: Vec<(u64, exec.Ex)> = []
+            for i in 0..ids.len() {
+                let src: u64 = mapping.lookup(from[i]) ?? from[i]
+                let typ: exec.Type = if src < cols.len() { cols[src].typ } else { cols[ids[i]].typ }
+                items.push((ids[i], exec.Ex.col(src, typ)))
+            }
+            .Ok(Plan.Project { input: move cloned, items: move items })
+        }
+        .One | .Rows { .. } | .Held { .. } | .Scan { .. } | .Stored { .. } => .Ok(p.clone()),
+        _ => {
+            let kids: Vec<Plan> = []
+            for child in p.inputs() {
+                match inline_shared(child, shared, mut cols) {
+                    .Ok(k) => kids.push(move k),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Ok(p.over(move kids))
+        }
+    }
+}
+
+/// Strips a top-level `ORDER BY` without `LIMIT`/`OFFSET`, and refuses `LIMIT`/`OFFSET`/`Cut`.
+priv fn strip_top_order(move p: Plan, move out: Vec<u64>) -> Result<(Plan, Vec<u64>), str> {
+    match p {
+        .Sort { input, limit, offset, .. } => {
+            if limit is .Some(_) || offset > 0 { return .Err("query has LIMIT or OFFSET") }
+            .Ok((input.clone(), move out))
+        }
+        .Cut { .. } => .Err("query has LIMIT or OFFSET"),
+        .Project { input: .Sort { input: inner, limit, offset, .. }, items } => {
+            if limit is .Some(_) || offset > 0 { return .Err("query has LIMIT or OFFSET") }
+            .Ok((Plan.Project { input: inner.clone(), items: items.clone() }, move out))
+        }
+        .Project { input: .Cut { .. }, .. } => .Err("query has LIMIT or OFFSET"),
+        _ => .Ok((move p, move out)),
+    }
+}
+
+/// Collects column IDs referenced by outputs, filters, projections, join conditions, aggregates,
+/// unnest, or window arguments/partitions (excluding internal `in_place` window-order-only references).
+priv fn collect_value_uses(p: Plan, out_ids: Vec<u64>, mut used: Set<u64>) {
+    for id in out_ids { let _ = used.insert(id) }
+    collect_plan_uses(p, mut used)
+}
+
+priv fn collect_plan_uses(p: Plan, mut used: Set<u64>) {
+    match p {
+        .Scan { filter, .. } => {
+            for e in filter { for c in e.column_list() { let _ = used.insert(c) } }
+        }
+        .Filter { input, all } => {
+            for e in all { for c in e.column_list() { let _ = used.insert(c) } }
+            collect_plan_uses(input, mut used)
+        }
+        .Project { input, items } => {
+            for (id, e) in items {
+                // Only count as used if it's not an unused passthrough or if the projected id is itself used.
+                if used.contains(id) || !(e.op == .Col && e.v.to_u64() == id) {
+                    for c in e.column_list() { let _ = used.insert(c) }
+                }
+            }
+            collect_plan_uses(input, mut used)
+        }
+        .Join { left, right, join } => {
+            for e in join.on { for c in e.column_list() { let _ = used.insert(c) } }
+            collect_plan_uses(left, mut used)
+            collect_plan_uses(right, mut used)
+        }
+        .Aggregate { input, agg } => {
+            for (_, e) in agg.keys { for c in e.column_list() { let _ = used.insert(c) } }
+            for a in agg.aggs {
+                for e in a.arg { for c in e.column_list() { let _ = used.insert(c) } }
+                for e in a.filter { for c in e.column_list() { let _ = used.insert(c) } }
+            }
+            collect_plan_uses(input, mut used)
+        }
+        .Window { input, calls } => {
+            for c in calls {
+                for a in c.args { let _ = used.insert(a) }
+                for part in c.partition { let _ = used.insert(part) }
+                for k in c.keep { let _ = used.insert(k) }
+            }
+            collect_plan_uses(input, mut used)
+        }
+        .Unnest { input, lists, .. } => {
+            for e in lists { for c in e.column_list() { let _ = used.insert(c) } }
+            collect_plan_uses(input, mut used)
+        }
+        .Set { left, right, ids, left_ids, right_ids, .. } => {
+            for i in 0..ids.len() {
+                if used.contains(ids[i]) {
+                    let _ = used.insert(left_ids[i])
+                    let _ = used.insert(right_ids[i])
+                }
+            }
+            collect_plan_uses(left, mut used)
+            collect_plan_uses(right, mut used)
+        }
+        _ => {
+            for child in p.inputs() { collect_plan_uses(child, mut used) }
+        }
+    }
+}
+
+/// Validates every scan and expression in `p` for Iceberg eligibility and determinism.
+priv fn check_scans_and_determinism(p: Plan, tables: Vec<TableInfo>, used: Set<u64>) -> Option<str> {
+    match p {
+        .One => .None,
+        .Rows { rows, .. } => {
+            for r in rows {
+                for e in r { if !is_deterministic_ex(e) { return .Some("non-deterministic expression") } }
+            }
+            .None
+        }
+        .Held { .. } | .Stored { .. } => .Some("query reads non-Iceberg source"),
+        .Secure { .. } => .Some("query reads a secure view"),
+        .Match { .. } => .Some("query uses MATCH_RECOGNIZE"),
+        .Recurse { .. } => .Some("recursive CTE"),
+        .Cut { .. } => .Some("query has LIMIT or OFFSET"),
+        .Region { .. } => .Some("unexpected optimized region"),
+        .Scan { table, ids, fields, filter, extra } => {
+            if table >= tables.len() { return .Some("unknown table") }
+            let t: view TableInfo = tables[table]
+            if !is_ivm_iceberg_table(t) {
+                return .Some("${plain_name(t.path)} is not an Iceberg table")
+            }
+            for i in 0..fields.len() {
+                if i < ids.len() && !used.contains(ids[i]) { continue }
+                let f: u64 = fields[i]
+                if f == PLACE { continue }
+                if f >= t.table.fields.len() || t.table.fields[f].id < 0 {
+                    return .Some("query reads virtual columns")
+                }
+            }
+            for (cid, f) in extra {
+                if !used.contains(cid) { continue }
+                if f == PLACE { continue }
+                if f >= t.table.fields.len() || t.table.fields[f].id < 0 {
+                    return .Some("query reads virtual columns")
+                }
+            }
+            for e in filter { if !is_deterministic_ex(e) { return .Some("non-deterministic filter") } }
+            .None
+        }
+        .Filter { input, all } => {
+            for e in all { if !is_deterministic_ex(e) { return .Some("non-deterministic filter") } }
+            check_scans_and_determinism(input, tables, used)
+        }
+        .Project { input, items } => {
+            for (_, e) in items { if !is_deterministic_ex(e) { return .Some("non-deterministic expression") } }
+            check_scans_and_determinism(input, tables, used)
+        }
+        .Join { left, right, join } => {
+            for e in join.on { if !is_deterministic_ex(e) { return .Some("non-deterministic join condition") } }
+            if check_scans_and_determinism(left, tables, used) is .Some(w) { return .Some(w) }
+            check_scans_and_determinism(right, tables, used)
+        }
+        .Aggregate { input, agg } => {
+            for (_, e) in agg.keys { if !is_deterministic_ex(e) { return .Some("non-deterministic GROUP BY expression") } }
+            for a in agg.aggs {
+                for e in a.arg { if !is_deterministic_ex(e) { return .Some("non-deterministic aggregate argument") } }
+                for e in a.filter { if !is_deterministic_ex(e) { return .Some("non-deterministic aggregate FILTER") } }
+            }
+            check_scans_and_determinism(input, tables, used)
+        }
+        .Window { input, .. } => check_scans_and_determinism(input, tables, used),
+        .Sort { input, limit, offset, .. } => {
+            if limit is .Some(_) || offset > 0 { return .Some("query has LIMIT or OFFSET") }
+            check_scans_and_determinism(input, tables, used)
+        }
+        .Unnest { input, lists, .. } => {
+            for e in lists { if !is_deterministic_ex(e) { return .Some("non-deterministic UNNEST expression") } }
+            check_scans_and_determinism(input, tables, used)
+        }
+        .Set { left, right, .. } => {
+            if check_scans_and_determinism(left, tables, used) is .Some(w) { return .Some(w) }
+            check_scans_and_determinism(right, tables, used)
+        }
+        .Shared { .. } => .Some("unresolved CTE"),
+        .Remote { .. } => .Some("remote table"),
+    }
+}
+
+/// Whether `t` is an Iceberg table eligible for incremental refresh.
+pub fn is_ivm_iceberg_table(t: TableInfo) -> bool {
+    t.files.len() == 0
+        && t.instead.len() == 0
+        && t.view.len() == 0
+        && t.held.len() == 0
+        && t.lent is .None
+        && t.source is .None
+        && t.remote is .None
+        && t.pending.len() == 0
+        && t.table.location.len() > 0
+}
+
+/// Whether `e` is deterministic and free of scalar subquery parameters.
+pub fn is_deterministic_ex(e: exec.Ex) -> bool {
+    if e.op == .Param { return false }
+    if e.op is .Call(.Draw(_)) { return false }
+    if e.draws() { return false }
+    for a in e.args { if !is_deterministic_ex(a) { return false } }
+    true
+}
+
+// ---- Linear plan check (Section 2 & Class C) ----
+
+/// Strict allowlist check for a linear (Z-set) plan.
+pub fn check_linear(p: Plan, tables: Vec<TableInfo>) -> Result<(), str> {
+    match p {
+        .One | .Rows { .. } => .Ok(()),
+        .Scan { .. } => .Ok(()),
+        .Filter { input, .. } | .Project { input, .. } | .Unnest { input, .. } => check_linear(input, tables),
+        .Sort { input, limit, offset, .. } => {
+            if limit is .Some(_) || offset > 0 { return .Err("query has LIMIT or OFFSET") }
+            check_linear(input, tables)
+        }
+        .Set { kind, left, right, .. } => {
+            if kind != .UnionAll { return .Err("INTERSECT or EXCEPT") }
+            check_linear(left, tables)?;
+            check_linear(right, tables)
+        }
+        .Join { left, right, join } => {
+            if join.nearest { return .Err("ASOF join") }
+            if join.positional { return .Err("POSITIONAL join") }
+            if join.single { return .Err("scalar subquery join") }
+            if join.depend { return .Err("correlated lateral join") }
+            if join.null_aware { return .Err("NOT IN with NULLs") }
+            match join.kind {
+                .Inner => {
+                    check_linear(left, tables)?;
+                    check_linear(right, tables)
+                }
+                .Full => .Err("FULL JOIN"),
+                .Left => .Err("outer join without GROUP BY"),
+                .Semi | .Anti | .Mark => .Err("semi/anti join without GROUP BY"),
+            }
+        }
+        .Aggregate { .. } => .Err("nested aggregation"),
+        .Window { .. } => .Err("nested window"),
+        .Match { .. } => .Err("query uses MATCH_RECOGNIZE"),
+        .Recurse { .. } => .Err("recursive CTE"),
+        .Cut { .. } => .Err("query has LIMIT or OFFSET"),
+        _ => .Err("unsupported query operator"),
+    }
+}
+
+// ---- Class A: MERGE GROUPS ----
+
+priv fn try_classify_merge(stmt: Statement, tables: Vec<TableInfo>) -> Option<MergePlan> {
+    // Peel one or more consecutive `Project` nodes above `Plan.Aggregate`, composing them into `top_items`.
+    let cur: Plan = stmt.plan.clone()
+    let layers: Vec<Vec<(u64, exec.Ex)>> = []
+    while cur is .Project { input, items } {
+        layers.push(items.clone())
+        cur = input.clone()
+    }
+    let .Aggregate { input: base, agg } = cur else { return .None }
+    let top_items: Vec<(u64, exec.Ex)> = compose_project_layers(layers, stmt.output, stmt.columns)
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() == 0 { return .None }
+    if check_linear(base, tables) is .Err(_) { return .None }
+
+    // Reject if any group key is an unstorable/null type or nested type with ambiguous equality.
+    for (_, ke) in agg.keys {
+        if ke.typ == .Null || ke.typ == .Interval || ke.typ is .Nested(_) | .Collated(_) { return .None }
+    }
+
+    // Check every aggregate against the Class A allowlist.
+    let raw_kinds: Vec<(MergeAggKind, exec.Type)> = []
+    for a in agg.aggs {
+        if a.distinct { return .None }
+        let kind_pair: (MergeAggKind, exec.Type) = classify_merge_agg(a, stmt.columns)?
+        raw_kinds.push(kind_pair)
+    }
+
+    // Map visible output columns to direct references to agg.keys / agg.aggs (if unmodified).
+    let direct_of: Map<u64, u64> = direct_output_map(stmt.output, top_items, stmt.columns)
+    let prefix: str = free_ivm_prefix(stmt.names)
+    let hidden: Vec<HiddenCol> = []
+    let n_vis: u64 = stmt.output.len()
+
+    // Always include `__ivm_count_star` as the first hidden column.
+    let count_star_col: u64 = n_vis + hidden.len()
+    hidden.push(HiddenCol { name: "${prefix}count_star", typ: .Int, role: .CountStar })
+
+    // Map each group key to a storage column (visible if directly output unmodified, else hidden).
+    let key_storage_cols: Vec<u64> = []
+    for j in 0..agg.keys.len() {
+        let kid: u64 = agg.keys[j].0
+        let ktyp: exec.Type = stmt.columns[kid].typ
+        if direct_of.lookup(kid) is .Some(vis_i) && stmt.types[vis_i] == ktyp && stmt.collations[vis_i].len() == 0 {
+            key_storage_cols.push(vis_i)
+        } else {
+            let hidx: u64 = n_vis + hidden.len()
+            hidden.push(HiddenCol { name: "${prefix}key_$j", typ: ktyp, declared: declared_for_type(ktyp), role: .Key(j) })
+            key_storage_cols.push(hidx)
+        }
+    }
+
+    // Map each aggregate to its storage columns (reusing visible columns where safe).
+    let agg_specs: Vec<MergeAggSpec> = []
+    for i in 0..agg.aggs.len() {
+        let a: view exec.Agg = agg.aggs[i]
+        let (mk, arg_typ) = raw_kinds[i]
+        let out_typ: exec.Type = stmt.columns[a.id].typ
+        let spec = MergeAggSpec { agg_idx: i, kind: mk, agg_col_id: a.id, agg_type: out_typ, arg_type: arg_typ }
+        match mk {
+            .CountStar => {
+                spec.count_col = .Some(count_star_col)
+            }
+            .Count => {
+                if direct_of.lookup(a.id) is .Some(vis_i) && stmt.types[vis_i] == .Int {
+                    spec.count_col = .Some(vis_i)
+                } else {
+                    let hidx: u64 = n_vis + hidden.len()
+                    hidden.push(HiddenCol { name: "${prefix}cnt_$i", typ: .Int, role: .AggCount(i) })
+                    spec.count_col = .Some(hidx)
+                }
+            }
+            .SumExact | .SumFloat => {
+                let cidx: u64 = n_vis + hidden.len()
+                hidden.push(HiddenCol { name: "${prefix}cnt_$i", typ: .Int, role: .AggCount(i) })
+                spec.count_col = .Some(cidx)
+                let sum_typ: exec.Type = sum_storage_type(mk, arg_typ, out_typ)
+                if direct_of.lookup(a.id) is .Some(vis_i) && stmt.types[vis_i].kept() == sum_typ.kept() {
+                    spec.state_col = .Some(vis_i)
+                } else {
+                    let sidx: u64 = n_vis + hidden.len()
+                    hidden.push(HiddenCol { name: "${prefix}sum_$i", typ: sum_typ, declared: declared_for_type(sum_typ), role: .AggSum(i) })
+                    spec.state_col = .Some(sidx)
+                }
+            }
+            .AvgExact | .AvgFloat => {
+                let cidx: u64 = n_vis + hidden.len()
+                hidden.push(HiddenCol { name: "${prefix}cnt_$i", typ: .Int, role: .AggCount(i) })
+                spec.count_col = .Some(cidx)
+                let sum_typ: exec.Type = sum_storage_type(mk, arg_typ, out_typ)
+                let sidx: u64 = n_vis + hidden.len()
+                hidden.push(HiddenCol { name: "${prefix}sum_$i", typ: sum_typ, declared: declared_for_type(sum_typ), role: .AggSum(i) })
+                spec.state_col = .Some(sidx)
+            }
+            .Min | .Max => {
+                if direct_of.lookup(a.id) is .Some(vis_i) && stmt.types[vis_i] == out_typ && stmt.collations[vis_i].len() == 0 {
+                    spec.state_col = .Some(vis_i)
+                } else {
+                    let eidx: u64 = n_vis + hidden.len()
+                    hidden.push(HiddenCol { name: "${prefix}ext_$i", typ: out_typ, declared: declared_for_type(out_typ), role: .AggExtreme(i) })
+                    spec.state_col = .Some(eidx)
+                }
+            }
+        }
+        agg_specs.push(move spec)
+    }
+
+    .Some(MergePlan {
+        stmt: stmt.clone(),
+        base: base.clone(),
+        agg: agg.clone(),
+        top_items: move top_items,
+        ungrouped: agg.keys.len() == 0,
+        key_storage_cols: move key_storage_cols,
+        count_star_col: count_star_col,
+        agg_specs: move agg_specs,
+        hidden: move hidden,
+    })
+}
+
+/// Checks if `a` is eligible for Class A (`MergeGroups`) and returns `(MergeAggKind, arg_type)`.
+priv fn classify_merge_agg(a: exec.Agg, cols: Vec<ColumnInfo>) -> Option<(MergeAggKind, exec.Type)> {
+    match a.kind {
+        .Count => {
+            if a.arg.len() == 0 && a.filter.len() == 0 {
+                .Some((.CountStar, .Null))
+            } else if a.arg.len() <= 1 {
+                let at: exec.Type = if a.arg.len() == 1 { a.arg[0].typ } else { .Null }
+                .Some((.Count, at))
+            } else { .None }
+        }
+        .Sum => {
+            if a.arg.len() != 1 { return .None }
+            let at: exec.Type = a.arg[0].typ
+            if is_exact_merge_num(at) {
+                // Ensure the bound output type is also exact (not Bignum/Vast).
+                let ot: exec.Type = cols[a.id].typ
+                if ot is .Whole(.I128) | .Int | .Decimal { .. } { .Some((.SumExact, at)) } else { .None }
+            } else if at is .Double | .Single {
+                .Some((.SumFloat, at))
+            } else { .None }
+        }
+        .Avg => {
+            if a.arg.len() != 1 { return .None }
+            let at: exec.Type = a.arg[0].typ
+            let ot: exec.Type = cols[a.id].typ
+            if ot != .Double { return .None }
+            if is_exact_merge_num(at) {
+                .Some((.AvgExact, at))
+            } else if at is .Double | .Single {
+                .Some((.AvgFloat, at))
+            } else { .None }
+        }
+        .Min | .Max => {
+            if a.arg.len() != 1 { return .None }
+            let at: exec.Type = a.arg[0].typ
+            if !is_merge_extreme_type(at) { return .None }
+            .Some((if a.kind == .Min { .Min } else { .Max }, at))
+        }
+        _ => .None,
+    }
+}
+
+priv fn is_exact_merge_num(t: exec.Type) -> bool {
+    match t {
+        .Int | .Whole(_) | .Decimal { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_merge_extreme_type(t: exec.Type) -> bool {
+    match t {
+        .Bool | .Int | .Whole(.I8) | .Whole(.I16) | .Whole(.I32) | .Whole(.I128) | .Whole(.U8) | .Whole(.U16) | .Whole(.U32)
+        | .Decimal { .. } | .Double | .Single | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Text | .Blob | .Uuid => true,
+        _ => false,
+    }
+}
+
+priv fn sum_storage_type(mk: MergeAggKind, arg_typ: exec.Type, out_typ: exec.Type) -> exec.Type {
+    match mk {
+        .SumFloat | .AvgFloat => .Double,
+        .SumExact => match out_typ {
+            .Decimal { precision, scale: 0 } if precision > 38 => .Whole(.I128),
+            _ => out_typ,
+        },
+        .AvgExact => match arg_typ {
+            .Decimal { scale, .. } => .Decimal { precision: 38, scale: scale },
+            _ => .Whole(.I128),
+        },
+        _ => out_typ,
+    }
+}
+
+priv fn declared_for_type(t: exec.Type) -> Vec<str> {
+    if t == .Whole(.I128) { ["HUGEINT"] } else { [] }
+}
+
+// ---- Class B: RECOMPUTE AFFECTED GROUPS ----
+
+priv enum RecomputeMatch {
+    Hit(RecomputePlan)
+    Refused { reason: str }
+    NotShape
+}
+
+priv fn try_classify_recompute(stmt: Statement, tables: Vec<TableInfo>) -> RecomputeMatch {
+    // Shape B1: Aggregate (with optional top Project, HAVING Filter, and optional gather Window underneath).
+    match try_recompute_aggregate(stmt, tables) {
+        .Hit(rp) => return .Hit(move rp),
+        .Refused { reason } => return .Refused { reason: reason },
+        .NotShape => {}
+    }
+    // Shape B2: Window chain (with optional QUALIFY / Project above, optional Aggregate below).
+    try_recompute_window(stmt, tables)
+}
+
+priv fn try_recompute_aggregate(stmt: Statement, tables: Vec<TableInfo>) -> RecomputeMatch {
+    let cur: Plan = stmt.plan.clone()
+    let proj_chain: Vec<Vec<(u64, exec.Ex)>> = []
+    // Peel Project* -> optional Filter (HAVING) -> Project* -> Aggregate.
+    while cur is .Project { input, items } {
+        proj_chain.push(items.clone())
+        cur = input.clone()
+    }
+    if cur is .Filter { input, .. } {
+        cur = input.clone()
+    }
+    while cur is .Project { input, items } {
+        proj_chain.push(items.clone())
+        cur = input.clone()
+    }
+    let .Aggregate { input: agg_in, agg } = cur else { return .NotShape }
+
+    // Find common key positions across all grouping sets.
+    let common_pos: Vec<u64> = common_grouping_keys(agg)
+    if common_pos.len() == 0 {
+        return .Refused { reason: if agg.sets.len() > 0 { "grouping sets have no common key" } else { "aggregate without GROUP BY" } }
+    }
+
+    // Handle `gather_groups` pattern: `Plan.Window { input: Project { input: base, .. }, calls }` directly under Aggregate.
+    let base: Plan = agg_in.clone()
+    let key_exprs: Vec<exec.Ex> = [agg.keys[pos].1.clone() for pos in common_pos]
+    let key_out_ids: Vec<u64> = [agg.keys[pos].0 for pos in common_pos]
+    let gather_ids: Vec<u64> = []
+    if agg_in is .Window { input: win_in, calls } {
+        // Verify every gather window partitions by at least all common keys.
+        let common_col_ids: Vec<u64> = []
+        for ke in key_exprs {
+            if ke.op == .Col { common_col_ids.push(ke.v.to_u64()) } else { return .Refused { reason: "window below aggregate" } }
+        }
+        for wc in calls {
+            for cid in common_col_ids {
+                if !wc.partition.contains(cid) {
+                    return .Refused { reason: "window below aggregate lacks common group key" }
+                }
+            }
+            gather_ids.push(wc.id)
+        }
+        base = win_in.clone()
+    }
+
+    // All aggregates must be deterministic (`.Any` is allowed only as the gather-window collector).
+    for a in agg.aggs {
+        if !is_deterministic_agg(a, gather_ids) {
+            return .Refused { reason: "non-deterministic aggregate" }
+        }
+    }
+
+    // Check that `base` is keyable for `key_exprs` (linear, or outer/semi/anti joins with keys from left side only).
+    if check_keyable_base(base, key_exprs, tables) is .Err(why) {
+        return .Refused { reason: why }
+    }
+
+    let key_types: Vec<exec.Type> = [stmt.columns[id].typ for id in key_out_ids]
+    // Map common keys to visible output columns (tracing through `proj_chain`), or add hidden columns.
+    let (key_storage_cols, hidden) = map_recompute_keys(stmt, proj_chain, key_out_ids, key_types)
+
+    .Hit(RecomputePlan {
+        stmt: stmt.clone(),
+        root: .Aggregate,
+        base: move base,
+        key_exprs: move key_exprs,
+        key_types: move key_types,
+        key_storage_cols: move key_storage_cols,
+        hidden: move hidden,
+        key_out_ids: move key_out_ids,
+    })
+}
+
+priv fn try_recompute_window(stmt: Statement, tables: Vec<TableInfo>) -> RecomputeMatch {
+    let cur: Plan = stmt.plan.clone()
+    let proj_chain: Vec<Vec<(u64, exec.Ex)>> = []
+    let saw_window: bool = false
+    let all_partitions: Vec<Vec<u64>> = []
+
+    // Peel Project / Filter (QUALIFY) / Window layers, stopping at the direct input of the lowest Window.
+    loop {
+        match cur {
+            .Project { input, items } => {
+                if !saw_window { proj_chain.push(items.clone()) }
+                else if !has_window_below(input) { break }
+                cur = input.clone()
+            }
+            .Filter { input, .. } => {
+                if saw_window && !has_window_below(input) { break }
+                cur = input.clone()
+            }
+            .Window { input, calls } => {
+                saw_window = true
+                for c in calls {
+                    if c.partition.len() == 0 {
+                        return .Refused { reason: "window without PARTITION BY" }
+                    }
+                    all_partitions.push(c.partition.clone())
+                }
+                cur = input.clone()
+                if !has_window_below(cur) { break }
+            }
+            _ => break,
+        }
+    }
+    if !saw_window { return .NotShape }
+
+    // Common PARTITION BY column IDs across all window calls.
+    let common: Vec<u64> = all_partitions[0].clone()
+    for i in 1..all_partitions.len() {
+        common = [id for id in common if all_partitions[i].contains(id)]
+    }
+    if common.len() == 0 {
+        return .Refused { reason: "windows have no common PARTITION BY column" }
+    }
+
+    // Every common PARTITION BY column must be delivered by the direct input of the lowest Window.
+    let win_in_outs: Vec<u64> = cur.outputs()
+    for cid in common {
+        if !win_in_outs.contains(cid) {
+            return .Refused { reason: "window PARTITION BY column is not available at base" }
+        }
+    }
+
+    // Direct input of the lowest Window is the base, unless zero-or-more Projects lead to an
+    // Aggregate and every common key maps through those Projects to a common grouping key.
+    let root: RecomputeRoot = .Window
+    let base: Plan = cur.clone()
+    let key_exprs: Vec<exec.Ex> = [exec.Ex.col(id, stmt.columns[id].typ) for id in common]
+
+    let walk: Plan = cur.clone()
+    let traced: Vec<u64> = common.clone()
+    let mapped_all: bool = true
+    while walk is .Project { input, items } {
+        for ti in 0..traced.len() {
+            let tid: u64 = traced[ti]
+            let next_id: Option<u64> = .None
+            for (id, e) in items {
+                if id == tid {
+                    if e.op == .Col { next_id = .Some(e.v.to_u64()) }
+                    break
+                }
+            }
+            match next_id {
+                .Some(src) => { traced[ti] = src }
+                .None => {
+                    mapped_all = false
+                    break
+                }
+            }
+        }
+        if !mapped_all { break }
+        walk = input.clone()
+    }
+    if mapped_all && walk is .Aggregate { input: agg_in, agg } {
+        let agg_common: Vec<u64> = common_grouping_keys(agg)
+        let agg_common_ids: Vec<u64> = [agg.keys[pos].0 for pos in agg_common]
+        let mapped_exprs: Vec<exec.Ex> = []
+        for tid in traced {
+            if !agg_common_ids.contains(tid) {
+                return .Refused { reason: "window PARTITION BY column is not a group key" }
+            }
+            for (kid, ke) in agg.keys { if kid == tid { mapped_exprs.push(ke.clone()) } }
+        }
+        for a in agg.aggs {
+            if !is_deterministic_agg(a, []) { return .Refused { reason: "non-deterministic aggregate" } }
+        }
+        if agg_in is .Window { .. } {
+            return .Refused { reason: "nested window below aggregate and window" }
+        }
+        root = .WindowOverAggregate
+        base = agg_in.clone()
+        key_exprs = move mapped_exprs
+    }
+
+    if check_keyable_base(base, key_exprs, tables) is .Err(why) {
+        return .Refused { reason: why }
+    }
+
+    let key_types: Vec<exec.Type> = [stmt.columns[id].typ for id in common]
+    let (key_storage_cols, hidden) = map_recompute_keys(stmt, proj_chain, common, key_types)
+
+    .Hit(RecomputePlan {
+        stmt: stmt.clone(),
+        root: root,
+        base: move base,
+        key_exprs: move key_exprs,
+        key_types: move key_types,
+        key_storage_cols: move key_storage_cols,
+        hidden: move hidden,
+        key_out_ids: move common,
+    })
+}
+
+/// Positions in `agg.keys` that appear in every grouping set (all keys when `agg.sets` is empty).
+priv fn common_grouping_keys(agg: AggInfo) -> Vec<u64> {
+    if agg.keys.len() == 0 { return [] }
+    if agg.sets.len() == 0 { return [i for i in 0..agg.keys.len()] }
+    let common: Vec<u64> = agg.sets[0].clone()
+    for i in 1..agg.sets.len() {
+        common = [p for p in common if agg.sets[i].contains(p)]
+    }
+    common
+}
+
+/// Allowlist of deterministic aggregates for Class B.
+/// `.Any` is permitted only when it collects the constant-per-group output of a `gather_groups` window (`list`, `string_agg`, etc.).
+priv fn is_deterministic_agg(a: exec.Agg, gather_ids: Vec<u64>) -> bool {
+    match a.kind {
+        .Count | .Sum | .Min | .Max | .Avg | .StddevSamp | .VarSamp | .StddevPop | .VarPop
+        | .BitAnd | .BitOr | .BitXor | .Product | .CloseSum | .CloseAvg | .Skewness
+        | .Kurtosis | .KurtosisPop | .CovarPop | .CovarSamp | .AboutDistinct | .Near(_)
+        | .LeastBy | .MostBy | .FirstBy(_) | .LastBy(_) | .Quantile(_) => true,
+        .Any => a.arg.len() == 1 && a.arg[0].op == .Col && gather_ids.contains(a.arg[0].v.to_u64()),
+        _ => false,
+    }
+}
+
+/// Strict allowlist check for a Class B base plan with key expressions `keys`:
+/// linear plans, plus `Left`/`Semi`/`Anti` (non-`null_aware`)/`Mark` (non-`null_aware`) joins
+/// where `keys` depend strictly on the preserved (left) side and the right side is linear.
+pub fn check_keyable_base(p: Plan, keys: Vec<exec.Ex>, tables: Vec<TableInfo>) -> Result<(), str> {
+    // Fast path: purely linear base always works.
+    if check_linear(p, tables) is .Ok(_) { return .Ok(()) }
+    match p {
+        .Filter { input, .. } => check_keyable_base(input, keys, tables),
+        .Project { input, items } => {
+            let sub: Vec<exec.Ex> = [subst_items(e, items) for e in keys]
+            check_keyable_base(input, sub, tables)
+        }
+        .Sort { input, limit, offset, .. } => {
+            if limit is .Some(_) || offset > 0 { return .Err("query has LIMIT or OFFSET") }
+            check_keyable_base(input, keys, tables)
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            if kind != .UnionAll { return .Err("INTERSECT or EXCEPT") }
+            let l_keys: Vec<exec.Ex> = [remap_ex_ids(e, ids, left_ids) for e in keys]
+            let r_keys: Vec<exec.Ex> = [remap_ex_ids(e, ids, right_ids) for e in keys]
+            check_keyable_base(left, l_keys, tables)?;
+            check_keyable_base(right, r_keys, tables)
+        }
+        .Join { left, right, join } => {
+            if join.nearest { return .Err("ASOF join") }
+            if join.positional { return .Err("POSITIONAL join") }
+            if join.single { return .Err("scalar subquery join") }
+            if join.depend { return .Err("correlated lateral join") }
+            if join.kind == .Full { return .Err("FULL JOIN") }
+            if join.null_aware { return .Err("NOT IN with NULLs") }
+            let l_outs: Vec<u64> = left.outputs()
+            let keys_in_left: bool = keys.all(|e: exec.Ex| -> bool { e.within(l_outs) })
+            match join.kind {
+                .Left | .Semi | .Anti | .Mark => {
+                    if !keys_in_left {
+                        return .Err("group key from nullable side of outer join")
+                    }
+                    check_linear(right, tables)?;
+                    check_keyable_base(left, keys, tables)
+                }
+                .Inner => {
+                    // Inner join over a non-linear left child (e.g. (A LEFT JOIN B) INNER JOIN C).
+                    if keys_in_left && check_linear(right, tables) is .Ok(_) {
+                        return check_keyable_base(left, keys, tables)
+                    }
+                    let r_outs: Vec<u64> = right.outputs()
+                    if keys.all(|e: exec.Ex| -> bool { e.within(r_outs) }) && check_linear(left, tables) is .Ok(_) {
+                        return check_keyable_base(right, keys, tables)
+                    }
+                    .Err("join over non-linear inputs with mixed group keys")
+                }
+                .Full => .Err("FULL JOIN"),
+            }
+        }
+        .Aggregate { .. } => .Err("nested aggregation"),
+        .Window { .. } => .Err("nested window"),
+        .Match { .. } => .Err("query uses MATCH_RECOGNIZE"),
+        .Recurse { .. } => .Err("recursive CTE"),
+        .Cut { .. } => .Err("query has LIMIT or OFFSET"),
+        _ => .Err("unsupported query operator"),
+    }
+}
+
+// ---- Output / hidden column mapping helpers ----
+
+/// Composes a stack of outer-to-inner `Project` item lists into one `items` list targeting `output`.
+priv fn compose_project_layers(layers: Vec<Vec<(u64, exec.Ex)>>, output: Vec<u64>, cols: Vec<ColumnInfo>) -> Vec<(u64, exec.Ex)> {
+    if layers.len() == 0 { return [] }
+    if layers.len() == 1 { return layers[0].clone() }
+    let out: Vec<(u64, exec.Ex)> = []
+    for oid in output {
+        let e: exec.Ex = exec.Ex.col(oid, cols[oid].typ)
+        for items in layers {
+            e = subst_items(e, items)
+        }
+        out.push((oid, move e))
+    }
+    out
+}
+
+/// Maps each source column ID directly passed through `top_items` into `output` to its visible output index.
+priv fn direct_output_map(output: Vec<u64>, top_items: Vec<(u64, exec.Ex)>, cols: Vec<ColumnInfo>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for i in 0..output.len() {
+        let oid: u64 = output[i]
+        let src: Option<u64> = if top_items.len() == 0 {
+            .Some(oid)
+        } else {
+            let found: Option<u64> = .None
+            for (id, e) in top_items {
+                if id == oid && e.op == .Col && cols[id].typ == cols[e.v.to_u64()].typ {
+                    found = .Some(e.v.to_u64())
+                }
+            }
+            found
+        }
+        if src is .Some(sid) && out.lookup(sid) is .None {
+            out.insert(sid, i)
+        }
+    }
+    out
+}
+
+/// Traces `key_out_ids` through `proj_chain` to visible output indices, adding hidden columns for any key not directly output.
+priv fn map_recompute_keys(stmt: Statement, proj_chain: Vec<Vec<(u64, exec.Ex)>>, key_out_ids: Vec<u64>, key_types: Vec<exec.Type>) -> (Vec<u64>, Vec<HiddenCol>) {
+    // Resolve each visible output column backward through proj_chain to its source column ID at the Aggregate/Window level.
+    let direct: Map<u64, u64> = Map.new()
+    for i in 0..stmt.output.len() {
+        let cur: Option<u64> = .Some(stmt.output[i])
+        for items in proj_chain {
+            let .Some(cid) = cur else { break }
+            let next: Option<u64> = .None
+            for (id, e) in items {
+                if id == cid && e.op == .Col { next = .Some(e.v.to_u64()) }
+            }
+            cur = next
+        }
+        if cur is .Some(src) && direct.lookup(src) is .None {
+            direct.insert(src, i)
+        }
+    }
+
+    let prefix: str = free_ivm_prefix(stmt.names)
+    let hidden: Vec<HiddenCol> = []
+    let storage_cols: Vec<u64> = []
+    let n_vis: u64 = stmt.output.len()
+    for j in 0..key_out_ids.len() {
+        let kid: u64 = key_out_ids[j]
+        let kt: exec.Type = key_types[j]
+        if direct.lookup(kid) is .Some(vis_i) && stmt.types[vis_i] == kt && stmt.collations[vis_i].len() == 0 {
+            storage_cols.push(vis_i)
+        } else {
+            let hidx: u64 = n_vis + hidden.len()
+            hidden.push(HiddenCol { name: "${prefix}key_$j", typ: kt, declared: declared_for_type(kt), role: .Key(j) })
+            storage_cols.push(hidx)
+        }
+    }
+    (move storage_cols, move hidden)
+}
+
+/// Picks a hidden column name prefix (`__ivm_`, `__ivm1_`, ...) that no visible column starts with.
+pub fn free_ivm_prefix(names: Vec<str>) -> str {
+    let prefix: str = "__ivm_"
+    let k: u64 = 1
+    while names.any(|n: str| -> bool { std.text.lower(n).starts_with(prefix) }) {
+        prefix = "__ivm${k}_"
+        k += 1
+    }
+    prefix
+}
+
+/// Substitutes `items` (`(id, expr)`) into `e`.
+pub fn subst_items(e: exec.Ex, items: Vec<(u64, exec.Ex)>) -> exec.Ex {
+    let from: Vec<u64> = [id for (id, _) in items]
+    let to: Vec<exec.Ex> = [x.clone() for (_, x) in items]
+    e.replace(from, to)
+}
+
+/// Remaps column IDs in `e` from `from[i]` to `to[i]`.
+pub fn remap_ex_ids(e: exec.Ex, from: Vec<u64>, to: Vec<u64>) -> exec.Ex {
+    if e.op == .Col {
+        let cur: u64 = e.v.to_u64()
+        for i in 0..from.len() {
+            if from[i] == cur { return exec.Ex { v: to[i].to_i64(), ..e.clone() } }
+        }
+        return e.clone()
+    }
+    let out: exec.Ex = e.clone()
+    for a in mut out.args { a = remap_ex_ids(a, from, to) }
+    out
+}

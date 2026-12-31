@@ -454,6 +454,43 @@ DROP VIEW sales.european;
 
 Views follow the Apache Iceberg View specification with dialect set to `duckdb` (interoperable with catalogs that support Iceberg views). In `--folder` mode, view metadata is stored under `<view>/view/metadata` (iceblood-specific). An unqualified table name inside a view means a table or view in the schema of the view itself if there is one, as in DuckDB; `CREATE VIEW` writes that schema into the stored text, so that other engines read the same table. Any other unqualified name resolves against the catalog and namespace active at view creation time, whichever is current for a reader. A name that the view itself has or takes over is looked up there too: `CREATE VIEW sales.orders AS SELECT * FROM orders`.
 
+## Materialized views
+
+```sql
+CREATE MATERIALIZED VIEW sales.daily (day, revenue)
+  GRACE PERIOD INTERVAL '15 minutes'
+  PARTITIONED BY (month(day))
+  WITH ('write.parquet.compression-codec' = 'zstd')
+AS
+  SELECT date_trunc('day', placed_at) AS day, sum(total) AS revenue
+  FROM sales.orders
+  GROUP BY 1;
+
+REFRESH MATERIALIZED VIEW sales.daily;                 -- incremental when supported, else full
+REFRESH MATERIALIZED VIEW sales.daily FULL;            -- force a full rewrite
+ALTER MATERIALIZED VIEW sales.daily RENAME TO daily_rev;
+COMMENT ON MATERIALIZED VIEW sales.daily_rev IS 'Daily revenue totals';
+SHOW CREATE MATERIALIZED VIEW sales.daily_rev;
+DROP MATERIALIZED VIEW sales.daily_rev;
+```
+
+- **Current rows by default**: Queries always return current results unless `GRACE PERIOD` is set, with invoker rights enforced on every source table. `EXPLAIN` shows `<name>: storage table` or `<name>: query, <reason>`.
+- **Live fallback**: The defining query runs live whenever a source table or nested view changed, a source or storage table was altered, result-affecting session settings differ from the refresh, the storage table was written directly or is missing, or the view was created `WITH NO DATA`.
+- **Grace period**: `GRACE PERIOD INTERVAL '...'` allows serving the storage table when sources changed or the query is non-deterministic (for example `now()` or `random()`) while the last refresh is within the interval. It never excuses direct writes to storage, schema changes, or different session settings, and `REFRESH` ignores it.
+- **Refresh**: `REFRESH MATERIALIZED VIEW` pins each source once, commits one snapshot, and returns one row (`mode`, `reason`, `rows_added`, `rows_removed`), returning `none` when already fresh unless `FULL` is given. `INCREMENTAL` fails with `reason` instead of falling back to a full rewrite; if output column names, order, count, or types changed, `REFRESH` fails without committing and `CREATE OR REPLACE MATERIALIZED VIEW` replaces the view atomically.
+- **Incremental refresh**: When the previous refresh snapshot and every source's Iceberg snapshot ancestry are intact (no rollback, expiry, table replacement, or schema change) and the cost estimate favors incremental over a full rewrite, `REFRESH` updates only changed rows or groups; otherwise it falls back to `full` with `reason`.
+
+| Query shape | Refresh mode |
+|---|---|
+| Filters, projections, inner/cross joins, `UNION ALL`, `UNNEST` (no groups) | Incremental (`rows`) |
+| Single `GROUP BY` (or ungrouped) with `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` (and `FILTER`) | Incremental (`merge`; groups with deleted extremes or float deletes `recompute` in the same commit as `merge, recompute`) |
+| Other deterministic aggregates (`count(DISTINCT)`, `median`, `list`, `string_agg`, `stddev`, `arg_max`), `HAVING`, `DISTINCT`, `ROLLUP`/grouping sets with a common key, windows sharing a `PARTITION BY`, `LEFT`/`RIGHT`/`SEMI`/`ANTI` joins with preserved-side keys | Incremental (`recompute`) |
+| `LIMIT`/`OFFSET`, `FULL JOIN`, `NOT IN` with NULLs, nullable-side keys, windows without a common `PARTITION BY`, `ROLLUP` without a common key, `ASOF`/`POSITIONAL` joins, non-deterministic queries | Full (`ORDER BY` without `LIMIT` is ignored) |
+
+- **Inspecting and compacting storage**: Snapshot summaries (`SELECT summary FROM "<name>__storage$snapshots"`) record `iceblood.refresh-mode`, `iceblood.refresh-strategy` (`merge`, `recompute`, `merge, recompute`, or `rows`), and `iceblood.refresh-reason`. Compact accumulated files with `CALL system.rewrite_data_files('<name>__storage')`; `replace` snapshots preserve freshness and incremental ancestry.
+- **Refused**: `TEMP`, `SECURE`, and `RECURSIVE` materialized views; creating, refreshing, or dropping one inside `BEGIN ... COMMIT`; queries depending on the caller (`current_user`, `session_user`, `current_role`, `iceblood_principal_*`, `has_*_privilege`), temporary objects, session macros/types/variables, or parameters; and non-deterministic or non-Iceberg queries without `GRACE PERIOD`.
+- **Format and other engines**: Stored using the draft Apache Iceberg Materialized View specification (an Iceberg view pointing to an Iceberg storage table). Other engines see a plain view and run its query, and Trino's Iceberg materialized views use a different format. `pg_matviews`, `duckdb_views()`, and `SHOW CREATE MATERIALIZED VIEW` list them.
+
 ## Introspection
 
 ```sql

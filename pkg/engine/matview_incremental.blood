@@ -1,0 +1,325 @@
+/// Incremental refresh of materialized views: connects `matview_refresh.blood` to the IVM
+/// source-delta, classifier, delta-planner, cost-model, and atomic-commit engine.
+namespace engine
+
+/// Outcome of attempting an incremental refresh of a materialized view.
+priv enum IncrementalOutcome {
+    /// Incremental refresh committed a new snapshot to the storage table.
+    Applied { rows_added: u64, rows_removed: u64 }
+    /// Incremental refresh could not be used; `reason` explains why (reported in `REFRESH` output,
+    /// `iceblood.refresh-reason` snapshot summary, and errors for `REFRESH ... INCREMENTAL`).
+    Fallback { reason: str }
+}
+
+/// Complete state passed to [[try_incremental_refresh]]: the view metadata, the storage table opened
+/// for writing at the snapshot from which `last_state` was extracted, the parsed view definition,
+/// the already-opened source tables and views (pre-storage-resolution so nested MVs expand to their
+/// underlying Iceberg tables matching `refresh-state`), the previous refresh state/context if any,
+/// and the new refresh state/context to commit.
+priv struct RefreshInput {
+    priv name: Vec<str>,
+    priv view: ledger.View,
+    priv storage: ledger.Open,
+    priv storage_path: Vec<str>,
+    priv view_info: ViewInfo,
+    priv opened: Vec<TableInfo>,
+    priv last_state: Option<RefreshState>,
+    priv last_context: Option<RefreshContext>,
+    priv last_refresh_snap: Option<i64>,
+    priv next_state: RefreshState,
+    priv next_context: RefreshContext,
+    priv settings: RefreshSettings,
+    priv deterministic: bool,
+    priv non_det_reason: Option<str>,
+    priv force_incremental: bool = false,
+}
+
+/// Attempts an incremental refresh for `input`.
+/// Propagates `Error.Ledger { error: .Conflict { .. } }` on commit conflict so `refresh_materialized_view`
+/// retries from the storage table's new snapshot.
+priv fn try_incremental_refresh(
+    j: Job,
+    input: RefreshInput,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> IncrementalOutcome needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // 1. Verify determinism and previous refresh state/context on the latest non-`replace` snapshot.
+    if !input.deterministic {
+        let why: str = if input.non_det_reason is .Some(r) { r.clone() } else { "query is non-deterministic" }
+        return .Fallback { reason: move why }
+    }
+    if input.storage.table.snapshot is .None {
+        return .Fallback { reason: "storage table has never been refreshed" }
+    }
+    let .Some(ls) = input.last_state else {
+        return .Fallback { reason: "storage table has no refresh state" }
+    }
+    let .Some(lc) = input.last_context else {
+        return .Fallback { reason: "storage table has no refresh context" }
+    }
+    if input.last_refresh_snap is .None {
+        return .Fallback { reason: "storage table has no compatible refresh snapshot" }
+    }
+    if ls.view_uuid != input.view.uuid || ls.view_version_id != input.view.version_id {
+        return .Fallback { reason: "view definition has changed" }
+    }
+    if lc.settings != input.settings {
+        return .Fallback { reason: "session settings differ" }
+    }
+    if lc.storage_schema_id != .Some(input.storage.table.schema_id) {
+        return .Fallback { reason: "storage table schema has changed" }
+    }
+    let st_fields: Vec<tabular.Field> = columns_in(input.storage)
+    if st_fields.len() < input.view.schema_columns.len() {
+        return .Fallback { reason: "storage table schema differs from view" }
+    }
+    for i in 0..input.view.schema_columns.len() {
+        if !std.text.eq_ignore_ascii_case(st_fields[i].name, input.view.schema_columns[i]) {
+            return .Fallback { reason: "storage table column order differs from view" }
+        }
+    }
+
+    // 2. Verify nested views match exactly between previous refresh and current dependency graph.
+    if check_nested_views_unchanged(input.next_state.source_states, ls.source_states) is .Some(why) {
+        return .Fallback { reason: move why }
+    }
+
+    // 3. Bind the view query raw (pre-`optimize`) against the pre-storage-resolved `input.opened`.
+    let (raw_s, tables) = bind_mv_raw(j, input.name, input.opened, lake)?
+    let volatile: bool = raw_s.sown || statement_draws(raw_s) || raw_s.used_caller || raw_s.regclasses.len() > 0
+    let cls: IvmClass = classify_ivm(raw_s, tables, volatile)
+    if cls is .FullRefresh { reason } {
+        return .Fallback { reason: reason.clone() }
+    }
+
+    // 4. Collect scanned Iceberg table slots and extract each source's signed delta at its EXACT opened snapshot.
+    let scanned: Vec<u64> = []
+    match cls {
+        .MergeGroups(m) => collect_scanned_tables(m.stmt.plan, mut scanned),
+        .RecomputeGroups(r) => collect_scanned_tables(r.stmt.plan, mut scanned),
+        .RowsNoGroups(l) => collect_scanned_tables(l.stmt.plan, mut scanned),
+        .FullRefresh { reason } => return .Fallback { reason: reason.clone() },
+    }
+
+    let deltas: Vec<Option<SourceDelta>> = []
+    for i in 0..tables.len() {
+        if !scanned.contains(i) {
+            deltas.push(.None)
+            continue
+        }
+        let t: view TableInfo = tables[i]
+        if !is_ivm_iceberg_table(t) {
+            return .Fallback { reason: "${clean_table_name(t.path)} is not an Iceberg table" }
+        }
+        let cur_snap: Option<i64> = if t.table.snapshot is .Some(s) { .Some(s.id) } else { .None }
+        let .Some(rec) = find_recorded_source(t, cur_snap, ls.source_states, lc.schemas) else {
+            return .Fallback { reason: "${clean_table_name(t.path)} was replaced" }
+        }
+        // Check recorded schema id against the opened snapshot's schema id right away.
+        if rec.schema_id is .Some(sid) && sid != t.table.schema_id {
+            return .Fallback { reason: "${clean_table_name(t.path)} schema changed" }
+        }
+        let rel_path: Vec<str> = match t.origin { .Relation { path } => path.clone(), _ => t.path.clone() }
+        let src_open: ledger.Open = match (try open_to_read(rel_path, false, mut lake, pool)) {
+            .Ok(o) => move o,
+            .Err(_) => return .Fallback { reason: "${clean_table_name(t.path)} could not be opened" },
+        }
+        let open_uuid: str = src_open.doc.text("table-uuid") ?? ""
+        if open_uuid != t.table.uuid {
+            return .Fallback { reason: "${clean_table_name(t.path)} was replaced" }
+        }
+        // Pin `src_open` to the EXACT snapshot in `t.table` (never read past what `next_state` records!).
+        if cur_snap is .Some(sid) {
+            src_open = match (try src_open.at(.Version { text: "$sid" })) {
+                .Ok(pinned) => move pinned,
+                .Err(_) => return .Fallback { reason: "${clean_table_name(t.path)} snapshot expired" },
+            }
+        } else {
+            src_open.table = t.table.clone()
+        }
+        match extract_source_delta(src_open, rec, pool, j.limits)? {
+            .Delta(sd) => deltas.push(.Some(move sd)),
+            .Full { reason } => return .Fallback { reason: reason },
+        }
+    }
+
+    // 5. Execute and atomically commit the incremental refresh.
+    let notes: Vec<(str, str)> = [
+        (REFRESH_STATE_KEY, input.next_state.encode()),
+        (REFRESH_CONTEXT_KEY, input.next_context.encode()),
+        (REFRESH_MODE_KEY, "incremental"),
+    ]
+    let storage: ledger.Open = input.storage.clone()
+    match apply_incremental_refresh(j, cls, tables, deltas, mut storage, notes, input.force_incremental, mut lake, pool)? {
+        .Applied { rows_added, rows_removed, .. } => .Applied { rows_added: rows_added, rows_removed: rows_removed },
+        .Fallback { reason } => .Fallback { reason: reason },
+    }
+}
+
+/// Computes hidden storage columns for a newly created materialized view from its raw (pre-`optimize`)
+/// bound statement over `stored_text`. Returns `[]` if the query is Class C/D or non-deterministic.
+priv fn extra_storage_columns_for(
+    j: Job,
+    mv_name: Vec<str>,
+    stored_text: str,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> Vec<ledger.NewColumn> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let parsed: Result<sql.Query, sql.SyntaxError> = try sql.parse(stored_text)
+    let .Ok(q0) = parsed else { return [] }
+    let q = sql.Query { zone: j.zone.clone(), arrows: j.arrows, collation: j.collation.clone(), ..move q0 }
+    let names: Names = names_in(q)
+    if names.timed || names.unsown_sample || names.non_det_call is .Some(_) || names.pivots.len() > 0 { return [] }
+    // Open tables WITHOUT resolving nested MVs to storage tables, matching `open_for_refresh`'s `raw_opened`!
+    let view_space: Vec<str> = if in_catalog(mv_name, lake) { lake.space.clone() } else { lake.inside.clone() }
+    let dummy_path: Vec<str> = ["\0ivm_create"]
+    let wrapper = TableInfo {
+        path: dummy_path.clone(),
+        table: tabular.Table { location: "", version: 2, fields: [], past: [], specs: [], snapshot: .None, aliases: [] },
+        view: [ViewInfo { query: q.clone(), columns: [], space: move view_space, catalog: if in_catalog(mv_name, lake) { lake.rest[0].named_in(mv_name, 2) } else { [] } }],
+        origin: .Builtin,
+    }
+    let opened: Result<(Vec<TableInfo>, Vec<(Vec<str>, Vec<str>, Option<tabular.Table>)>), Error> = try open_all_for_view(wrapper, j.text, j.limits, mut lake, pool)
+    let .Ok((tables, _)) = opened else { return [] }
+    let outer: sql.Query = whole_of(dummy_path)
+    outer.zone = j.zone.clone()
+    outer.arrows = j.arrows
+    outer.collation = j.collation.clone()
+    let luck: exec.Luck = lake.lucky()
+    let bound: Result<Statement, exec.Error> = try bind_with_tables(outer, mut tables, [], [], lake.now(), luck, false, lake.caller, [], [], .None, lake.pg_wire)
+    let .Ok(raw_s) = bound else { return [] }
+    let volatile: bool = raw_s.sown || statement_draws(raw_s) || raw_s.used_caller || raw_s.regclasses.len() > 0
+    let cls: IvmClass = classify_ivm(raw_s, tables, volatile)
+    let hidden: Vec<HiddenCol> = ivm_hidden_columns(cls)
+    if hidden.len() == 0 { return [] }
+    let out: Vec<ledger.NewColumn> = []
+    for h in hidden {
+        let .Ok(shape) = (try shape_of_type(h.typ, raw_s.shapes)) else { return [] }
+        out.push(ledger.NewColumn { name: h.name.clone(), typ: move shape, declared: h.declared.clone() })
+    }
+    out
+}
+
+/// If the materialized view classifies as Class A or Class B and `storage` has matching hidden IVM
+/// columns, builds an augmented full-refresh `Statement` (computing visible + hidden columns and
+/// ordering by group keys for file pruning) along with its `TableInfo` slice. Returns `.None` to let
+/// `execute_full_refresh` use its standard `bind_into` path.
+priv fn try_build_ivm_full_stmt(
+    j: Job,
+    mv_name: Vec<str>,
+    raw_opened: Vec<TableInfo>,
+    storage: ledger.Open,
+    lake: Lake,
+) -> Option<(Statement, Vec<TableInfo>)> needs { std.sys.Clock } {
+    let (raw_s, tables) = match bind_mv_raw(j, mv_name, raw_opened, lake) {
+        .Ok(pair) => move pair,
+        .Err(_) => return .None,
+    }
+    let volatile: bool = raw_s.sown || statement_draws(raw_s) || raw_s.used_caller || raw_s.regclasses.len() > 0
+    let cls: IvmClass = classify_ivm(raw_s, tables, volatile)
+    let fields: Vec<tabular.Field> = columns_in(storage)
+    let full_stmt: Statement = match cls {
+        .MergeGroups(mp) => {
+            if !storage_matches_hidden(storage, mp.stmt.output.len(), mp.hidden) { return .None }
+            build_merge_full_stmt(mp, .None, true)
+        }
+        .RecomputeGroups(rp) => {
+            if !storage_matches_hidden(storage, rp.stmt.output.len(), rp.hidden) { return .None }
+            build_recompute_full_stmt(rp, true)
+        }
+        _ => return .None,
+    }
+    let adapted: Statement = match (try adapt_stmt_to_storage(full_stmt, fields, j)) {
+        .Ok(s) => move s,
+        .Err(_) => return .None,
+    }
+    .Some((move adapted, move tables))
+}
+
+/// Binds `SELECT * FROM mv_name` raw (pre-`optimize`) against `raw_opened`.
+priv fn bind_mv_raw(j: Job, mv_name: Vec<str>, raw_opened: Vec<TableInfo>, lake: Lake) -> Result<(Statement, Vec<TableInfo>), Error> needs { std.sys.Clock } {
+    let q: sql.Query = whole_of(mv_name)
+    q.zone = j.zone.clone()
+    q.arrows = j.arrows
+    q.collation = j.collation.clone()
+    let tables: Vec<TableInfo> = raw_opened.clone()
+    let s: Statement = bind_with_tables(q, mut tables, [], [], lake.now(), exec.Luck.seeded(0), false, lake.caller, [], [], .None, lake.pg_wire) catch { e => return .Err(located(j.text, e)) }
+    .Ok((move s, move tables))
+}
+
+/// Checks that nested views in `want` and `have` match identically by `(uuid, version_id)`.
+priv fn check_nested_views_unchanged(want: Vec<SourceState>, have: Vec<SourceState>) -> Option<str> {
+    for w in want {
+        let .View { name, space, uuid, version_id, .. } = w else { continue }
+        let label: str = if space.len() > 0 { "${std.text.join(space, ".")}.$name" } else { name.clone() }
+        let exact: bool = false
+        let same_uuid: bool = false
+        for h in have {
+            if h is .View { uuid: hu, version_id: hv, .. } && hu == uuid {
+                same_uuid = true
+                if hv == version_id { exact = true; break }
+            }
+        }
+        if !exact {
+            return .Some(if same_uuid { "nested view $label has changed" } else { "nested view $label was replaced" })
+        }
+    }
+    for h in have {
+        let .View { name, uuid, version_id, .. } = h else { continue }
+        let matched: bool = want.any(|w: SourceState| -> bool {
+            w is .View { uuid: wu, version_id: wv, .. } && wu == uuid && wv == version_id
+        })
+        if !matched {
+            return .Some("nested view $name is no longer read")
+        }
+    }
+    .None
+}
+
+/// Collects every table slot index referenced by `Plan.Scan` in `p`.
+priv fn collect_scanned_tables(p: Plan, mut out: Vec<u64>) {
+    match p {
+        .Scan { table, .. } => {
+            if !out.contains(table) { out.push(table) }
+        }
+        _ => {
+            for child in p.inputs() { collect_scanned_tables(child, mut out) }
+        }
+    }
+}
+
+/// Looks up the previously recorded `RecordedSource` for scanned table `t` from `prev_states` and `prev_schemas`.
+priv fn find_recorded_source(
+    t: TableInfo,
+    cur_snap: Option<i64>,
+    prev_states: Vec<SourceState>,
+    prev_schemas: Vec<SchemaRef>,
+) -> Option<RecordedSource> {
+    let want_uuid: str = t.table.uuid.clone()
+    let want_ref: Option<str> = t.read_ref.clone()
+    let matched_snap: Option<Option<i64>> = .None
+    for s in prev_states {
+        if s is .Table { uuid, snapshot_id, ref_name, .. } && uuid == want_uuid && ref_name == want_ref {
+            // For pinned version/timestamp time-travel (`ref_name == .None`), require matching snapshot_id.
+            if want_ref is .None && snapshot_id != cur_snap { continue }
+            matched_snap = .Some(snapshot_id)
+            break
+        }
+    }
+    let .Some(snap_id) = matched_snap else { return .None }
+    let schema_id: Option<i64> = .None
+    for sr in prev_schemas {
+        if sr.uuid == want_uuid && sr.ref_name == want_ref {
+            if want_ref is .None && sr.snapshot_id != snap_id { continue }
+            schema_id = .Some(sr.schema_id)
+            break
+        }
+    }
+    .Some(RecordedSource {
+        name: t.path.clone(),
+        uuid: move want_uuid,
+        branch: want_ref ?? "",
+        snapshot_id: snap_id,
+        schema_id: schema_id,
+    })
+}
