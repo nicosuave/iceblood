@@ -13,8 +13,9 @@ How the published numbers were measured, by setup. Each report names its build, 
 |---|---|---|
 | iceblood | 0.4.2 (669ff66e), a public release | All |
 | DuckDB | 2.0.1 (8d78114e90) | All |
-| ClickHouse | 26.12.12.6, on ClickBench as a server and as `clickhouse-local` | ClickBench, R2 |
-| Quixote | 0.7.1, from source (5b50389a) and from PyPI | TPC-H SF100, TPC-H SF10, ClickBench |
+| ClickHouse | 26.12.13.5, as a server and as `clickhouse-local` | ClickBench |
+| ClickHouse | 26.12.12.6, the newest when R2 was measured | R2 |
+| Quixote | 0.7.2, from source (0b897f46) and from PyPI | TPC-H SF100, TPC-H SF10, ClickBench |
 | Polars | 2.2.0 | TPC-H SF100, TPC-H SF10, R2 |
 | DataFusion | 56.0.0, Python package | All |
 | blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF100, TPC-H SF10, ClickBench |
@@ -50,7 +51,7 @@ iceblood's versions are releases or commits of this repository.
 
 ## Local Parquet, laptop
 
-[Quixote](https://quixote.sh)'s own benchmark suite with iceblood, Pivot, Lakeserve, blood_sql, a ClickHouse server and settings for DataFusion added. The suite is that of version 0.6.0 for the rows of 2026-12-29 and of 0.7.0 and 0.7.1 for those since 2026-12-30; its queries, settings and timing are the same in all three. The other engines' settings and queries, and Quixote itself, are unchanged.
+[Quixote](https://quixote.sh)'s own benchmark suite with iceblood, Pivot, Lakeserve, blood_sql, a ClickHouse server and settings for DataFusion added. The suite is that of version 0.6.0 for the rows of 2026-12-29 and of 0.7.0 to 0.7.2 for those since 2026-12-30; its queries, settings and timing are the same in all four. The other engines' settings and queries, and Quixote itself, are unchanged.
 
 | Parameter | Value |
 |---|---|
@@ -73,7 +74,7 @@ iceblood's versions are releases or commits of this repository.
 | iceblood, no data cache | The same | The same, and `--cache-memory 0` | Footers |
 | Quixote, hand-written plans | From source, `-O2` | One runtime for all queries. Defaults: 8 I/O threads, 55 GB memory limit, 13.7 GB per query, no spilling | See its suite |
 | Quixote, SQL | The same | The same, over opened scans: footers are read before the timer starts | Footers |
-| Quixote, SQL, PyPI package | PyPI, `quixote-engine` 0.7.1 | As the row above. The README shows the build from source | Footers |
+| Quixote, SQL, PyPI package | PyPI, `quixote-engine` 0.7.2 | As the row above. The README shows the build from source | Footers |
 | Polars, hand-written plans | PyPI | `collect()` with the engine `auto` | See Quixote's suite |
 | DuckDB | PyPI | Default memory limit. The metadata cache row sets `parquet_metadata_cache = true` | Footers, with the metadata cache |
 | blood_sql | Built for macOS ARM64 with Blood 0.0.21, without two `mallopt` calls that macOS lacks | `BLOOD_THREADS=18`, `SET blood_sql.map_files = false`, no memory limit | Nothing between queries |
@@ -85,7 +86,7 @@ iceblood's versions are releases or commits of this repository.
 
 blood_sql reads the files instead of mapping them. Mapping is its default and takes the same time on Linux, by its author's measurements. On macOS it is much slower: 41.5 s instead of 21.8 s on TPC-H SF100, and 9.53 s instead of 8.90 s on ClickBench.
 
-iceblood 0.4.2, ClickHouse 26.12.12.6 and Quixote 0.7.1 were measured on 2026-12-30. The other engines had no new version since 2026-12-29, and their rows can stay from that day if a check passes that was set beforehand: Pivot runs again beside iceblood, and its times must be within 3% of the earlier ones by the geometric mean, 5% on TPC-H SF100, where its totals vary more. Otherwise the whole table is measured again. In the first run of ClickBench, Pivot without decompressed pages decides, because its times with them varied by 29% on 2026-12-29. The check passed for TPC-H SF10 and the first run of ClickBench. It failed for ClickBench, warm, and for TPC-H SF100, so all rows of those tables were measured again after it. Each report states the times and differences.
+iceblood 0.4.2 was measured on 2026-12-30, Quixote 0.7.2 and ClickHouse 26.12.13.5 on 2026-12-31. The other engines had no new version since 2026-12-29, and their rows can stay from that day if a check passes that was set beforehand: Pivot runs again beside iceblood, and its times must be within 3% of the earlier ones by the geometric mean, 5% on TPC-H SF100, where its totals vary more. Otherwise the whole table is measured again. In the first run of ClickBench, Pivot without decompressed pages decides, because its times with them varied by 29% on 2026-12-29; for Quixote 0.7.2 the same on TPC-H SF100, where they varied by 19%. On 2026-12-30 the check passed for TPC-H SF10 and the first run of ClickBench. It failed for ClickBench, warm, and for TPC-H SF100, so all rows of those tables were measured again after it. On 2026-12-31 it passed for all five. ClickHouse ran without a check of its own, two hours after ClickBench's. Each report states the times and differences.
 
 Lakeserve's condition cache remembers which blocks of 8,192 rows a filter matched nowhere, so that a repeated query skips them. That is part of a result, which the suite doesn't allow to be kept. ClickHouse's query condition cache does the same and is off as well.  Pivot has no such cache. DataFusion's filter pushdown and reordering are the settings of `clickbench_pushdown` in its own `benchmarks/bench.sh`, which has no such row for TPC-H.
 

@@ -82,7 +82,7 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 0.4.2, 2026-12-30; lower is better):
 
-Versions: iceblood 0.4.2, Pivot 0.1.2, Quixote 0.7.1, Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 0.4.2, Pivot 0.1.2, Quixote 0.7.2, Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
@@ -90,8 +90,8 @@ Versions: iceblood 0.4.2, Pivot 0.1.2, Quixote 0.7.1, Lakeserve 0.2.1, Polars 2.
 |---|---:|---:|---:|
 | **iceblood 0.4.2** | **4.27&nbsp;s** | | |
 | **iceblood 0.4.2, no data cache** | **11.00&nbsp;s** | | |
-| Quixote 0.7.1, hand-written plans | 15.04&nbsp;s | 4.07x | 1.39x |
-| Quixote 0.7.1, SQL | 17.71&nbsp;s | 4.79x | 1.63x |
+| Quixote 0.7.2, hand-written plans | 15.06&nbsp;s | 4.07x | 1.39x |
+| Quixote 0.7.2, SQL | 17.61&nbsp;s | 4.76x | 1.63x |
 | Pivot 0.1.2, our macOS build | 21.59&nbsp;s | 4.04x | 1.38x |
 | blood_sql 0.1.0 (adf9c346) | 21.67&nbsp;s | 5.55x | 1.89x |
 | Polars 2.2.0, hand-written plans | 23.15&nbsp;s | 5.90x | 2.01x |
@@ -109,7 +109,7 @@ Speedup: geometric mean over the queries. [Per-query times and setup](docs/bench
 
 Total time of the 43 queries over 100M rows, warm, on the same laptop (10.9 GB of Parquet; iceblood 0.4.2, 2026-12-30; lower is better):
 
-Versions: iceblood 0.4.2, Pivot 0.1.2, ClickHouse 26.12.12.6, Quixote 0.7.1, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood 0.4.2, Pivot 0.1.2, ClickHouse 26.12.13.5, Quixote 0.7.2, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
@@ -119,9 +119,9 @@ Versions: iceblood 0.4.2, Pivot 0.1.2, ClickHouse 26.12.12.6, Quixote 0.7.1, Lak
 | **iceblood 0.4.2, no data cache** | **3.72&nbsp;s** | | |
 | Pivot 0.1.2, our macOS build | 2.72&nbsp;s | 1.33x | 0.75x |
 | Pivot 0.1.2, our macOS build, no decompressed pages | 4.49&nbsp;s | 2.13x | 1.21x |
-| ClickHouse 26.12.12.6, server | 5.10&nbsp;s | 3.57x | 2.03x |
-| ClickHouse 26.12.12.6, `clickhouse-local` | 5.40&nbsp;s | 4.36x | 2.47x |
-| Quixote 0.7.1, SQL | 6.28&nbsp;s | 3.63x | 2.06x |
+| ClickHouse 26.12.13.5, server | 5.12&nbsp;s | 3.56x | 2.02x |
+| ClickHouse 26.12.13.5, `clickhouse-local` | 5.40&nbsp;s | 4.32x | 2.45x |
+| Quixote 0.7.2, SQL | 6.23&nbsp;s | 3.59x | 2.04x |
 | Lakeserve 0.2.1, no data cache | 7.22&nbsp;s | 5.46x | 3.10x |
 | Lakeserve 0.2.1 | 7.24&nbsp;s | 5.47x | 3.11x |
 | blood_sql 0.1.0 (adf9c346) | 9.08&nbsp;s | 5.15x | 2.92x |
