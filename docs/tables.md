@@ -484,10 +484,10 @@ DROP MATERIALIZED VIEW sales.daily_rev;
 
 | Query shape | Refresh mode |
 |---|---|
-| Filters, projections, inner/cross joins, `UNION ALL`, `UNNEST` (no groups) | Incremental (`rows`) |
-| Single `GROUP BY` (or ungrouped) with `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` (and `FILTER`) | Incremental (`merge`; groups with deleted extremes or float deletes `recompute` in the same commit as `merge, recompute`) |
-| Other deterministic aggregates (`count(DISTINCT)`, `median`, `list`, `string_agg`, `stddev`, `arg_max`), `HAVING`, `DISTINCT`, `ROLLUP`/grouping sets with a common key, windows sharing a `PARTITION BY`, `LEFT`/`RIGHT`/`SEMI`/`ANTI` joins with preserved-side keys | Incremental (`recompute`) |
-| `LIMIT`/`OFFSET`, `FULL JOIN`, `NOT IN` with NULLs, nullable-side keys, windows without a common `PARTITION BY`, `ROLLUP` without a common key, `ASOF`/`POSITIONAL` joins, non-deterministic queries | Full (`ORDER BY` without `LIMIT` is ignored) |
+| Filters, projections, inner, cross, `LEFT`, `RIGHT`, `SEMI`, `ANTI` (`EXISTS`, `NOT EXISTS`, `IN`), `UNION ALL`, `UNNEST` (no groups) | Incremental (`rows`) |
+| Single `GROUP BY` (or ungrouped) over any of the above (including nullable-side keys) with `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or` (and `FILTER`) | Incremental (`merge`; groups with deleted extremes or float deletes `recompute` in the same commit as `merge, recompute`) |
+| Other deterministic aggregates (`count(DISTINCT)`, `median`, `list`, `string_agg`, `stddev`, `arg_max`), `HAVING`, `DISTINCT`, `ROLLUP`/grouping sets with a common key, windows sharing a `PARTITION BY` (including nullable-side keys) | Incremental (`recompute`) |
+| `LIMIT`/`OFFSET`, `FULL JOIN`, `NOT IN` with NULLs, windows without a common `PARTITION BY`, `ROLLUP` without a common key, `ASOF`/`POSITIONAL` joins, non-deterministic queries | Full (`ORDER BY` without `LIMIT` is ignored) |
 
 - **Inspecting and compacting storage**: Snapshot summaries (`SELECT summary FROM "<name>__storage$snapshots"`) record `iceblood.refresh-mode`, `iceblood.refresh-strategy` (`merge`, `recompute`, `merge, recompute`, or `rows`), and `iceblood.refresh-reason`. Compact accumulated files with `CALL system.rewrite_data_files('<name>__storage')`; `replace` snapshots preserve freshness and incremental ancestry.
 - **Refused**: `TEMP`, `SECURE`, and `RECURSIVE` materialized views; creating, refreshing, or dropping one inside `BEGIN ... COMMIT`; queries depending on the caller (`current_user`, `session_user`, `current_role`, `iceblood_principal_*`, `has_*_privilege`), temporary objects, session macros/types/variables, or parameters; and non-deterministic or non-Iceberg queries without `GRACE PERIOD`.
