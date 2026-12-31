@@ -106,34 +106,42 @@ def main():
 
             def frm():
                 x = rng.random()
-                on = c(["x.k=y.k", "x.id=y.id", "x.k=y.k and x.v>y.v", "x.s=y.s"])
+                on = c(["x.k=y.k", "x.id=y.id", "x.k=y.k and x.v>y.v", "x.s=y.s", "x.k is not distinct from y.k"])
                 t1, t2, t3 = c("abc"), c("abc"), c("abc")
-                if x < 0.3:
+                if x < 0.22:
                     return t1 + " x"
-                if x < 0.5:
+                if x < 0.36:
                     return f"{t1} x join {t2} y on {on}"
-                if x < 0.6:
+                if x < 0.44:
                     return f"{t1} x join {t2} y on {on} join {t3} z on z.id=x.id"
-                if x < 0.72:
+                if x < 0.58:
                     return f"{t1} x left join {t2} y on {on}"
-                if x < 0.8:
+                if x < 0.66:
+                    return f"{t1} x right join {t2} y on {on}"
+                if x < 0.72:
+                    if rng.random() < 0.5:
+                        return f"({t1} x left join {t2} y on {on}) left join {t3} z on y.k=z.k"
+                    return f"{t1} x left join ({t2} y left join {t3} z on y.k=z.k) on {on}"
+                if x < 0.79:
                     return f"(select * from {t1} union all select * from {t2}) x"
-                if x < 0.86:
+                if x < 0.88:
                     pred = c([
                         "v>0",
                         "k in (1,2,3)",
                         "s is not null",
                         f"exists(select 1 from {t2} q where q.k={t1}.k)",
+                        f"exists(select 1 from {t2} q where q.k={t1}.k and q.v<{t1}.v)",
                         f"k in (select k from {t2} where v>20)",
                         f"not exists(select 1 from {t2} q where q.id={t1}.id)",
+                        f"v>10 or exists(select 1 from {t2} q where q.k={t1}.k)",
                         f"id not in (select id from {t2})",
                     ])
                     return f"(select * from {t1} where {pred}) x"
-                if x < 0.9:
+                if x < 0.92:
                     return f"(select *,unnest(l) u from {t1}) x"
-                if x < 0.94:
+                if x < 0.95:
                     return f"(with w as (select * from {t1} where v>-20) select w.* from w join w w2 on w.id=w2.id) x"
-                if x < 0.97:
+                if x < 0.98:
                     return f"(select distinct * exclude(id),k id from {t1}) x"
                 return f"{t1} x, {t2} y"
 
@@ -142,10 +150,12 @@ def main():
                 wh = c(["", "", "", " where x.v>-10", " where x.k<>3 or x.k is null", " where x.dt>=date '2024-02-01'", " where false"])
                 y = rng.random()
                 al = "xy" if " y" in f else "x"
-                keys = [
-                    c(["x.k", "x.s", "x.dt", "date_trunc('month',x.dt)", "x.k%2", "x.id%5", "x.d", "x.f", "coalesce(x.k,-1)", "lower(x.s)"])
-                    for _ in range(c([1, 1, 2]))
+                key_pool = [
+                    "x.k", "x.s", "x.dt", "date_trunc('month',x.dt)", "x.k%2", "x.id%5", "x.d", "x.f", "coalesce(x.k,-1)", "lower(x.s)",
                 ]
+                if " y" in f:
+                    key_pool += ["y.k", "y.s", "y.dt", "coalesce(y.k,-1)", "y.k%2"]
+                keys = [c(key_pool) for _ in range(c([1, 1, 2]))]
                 if y < 0.5:
                     it = [agg(c(al)) for _ in range(rng.randint(1, 4))]
                     vis = keys if rng.random() < 0.8 else keys[:-1]

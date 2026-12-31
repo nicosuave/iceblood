@@ -302,9 +302,22 @@ priv fn flush_evicted(o: Outlet, cx: Context, move ev: Evicted, shared: Vec<parq
         outbox.push(move w)
     }
     for (_, p) in idle_send { if !o.send_pile(p) { return false } }
+    let extra_aside: Vec<(u64, Pile)> = []
     for ep in to_send {
-        let p: Pile = gather_evicted_pile(lots, base_lot, ep, types, shared)
+        let p: Pile = gather_evicted_pile(lots, base_lot, ep, types, shared, o)
+        if cx.disk.made && o.form is .None && p.n > o.opt.group_rows {
+            let rem: u64 = p.n % o.opt.group_rows
+            if rem > 0 {
+                let tail: Pile = p.split_at(p.n - rem)
+                extra_aside.push((ep.home, move tail))
+            }
+        }
         if !o.send_pile(p) { return false }
+    }
+    if extra_aside.len() > 0 {
+        let w: scan.Write = o.set_aside(extra_aside, cx.new_path())
+        let _ = cx.disk.wrote.fetch_add(w.bytes.len(), .Relaxed)
+        outbox.push(move w)
     }
     if to_aside.len() > 0 {
         let w: scan.Write = set_aside_lots(o, lots, base_lot, to_aside, types, shared, cx.new_path())
@@ -315,8 +328,8 @@ priv fn flush_evicted(o: Outlet, cx: Context, move ev: Evicted, shared: Vec<parq
 }
 
 /// Materializes an evicted partition's runs into a [[Pile]].
-priv fn gather_evicted_pile(lots: Vec<PartLot>, base_lot: u64, ep: EvictedPart, types: Vec<Type>, shared: Vec<parquet.StrTable>) -> Pile {
-    let p: Pile = Pile.new(ep.part, types)
+priv fn gather_evicted_pile(lots: Vec<PartLot>, base_lot: u64, ep: EvictedPart, types: Vec<Type>, shared: Vec<parquet.StrTable>, o: Outlet) -> Pile {
+    let p: Pile = Pile.new(ep.part, types, o.opt.max_text_dict_values(), o.opt.dict_bytes)
     for run in ep.runs {
         let l: view PartLot = lots[run.lot - base_lot]
         let (from, to): (u64, u64) = (run.from.to_u64(), run.to.to_u64())
@@ -341,7 +354,7 @@ priv fn set_aside_lots(o: Outlet, lots: Vec<PartLot>, base_lot: u64, eps: Vec<Ev
             let (f, t): (u64, u64) = (run.from.to_u64(), run.to.to_u64())
             for c in 0..types.len() { segs.push(encode(l.cols[c], f, t - f, table_of(l.words, shared, l.names[c]), mut place, mut bytes, true)) }
         } else {
-            let p: Pile = gather_evicted_pile(lots, base_lot, ep, types, shared)
+            let p: Pile = gather_evicted_pile(lots, base_lot, ep, types, shared, o)
             for c in 0..types.len() {
                 let w_opt: Option<view parquet.StrTable> = if p.words[c].len() > 0 { .Some(p.words[c]) } else { .None }
                 segs.push(encode(p.cols[c], 0, p.n, w_opt, mut place, mut bytes, true))
@@ -416,8 +429,12 @@ pub struct PartCursor {
     priv run_off: u64 = 0,
     /// Cursor over `aside`, `idle`, and `runs` for the mixed / `ROW_GROUP_SIZE_BYTES` path.
     priv aside_at: u64 = 0,
+    priv cur_aside: Option<Pile> = .None,
+    priv cur_aside_off: u64 = 0,
     priv idle_at: u64 = 0,
+    priv idle_off: u64 = 0,
     priv mixed_run_at: u64 = 0,
+    priv mixed_run_off: u64 = 0,
     /// Buffered encoded groups when `pqwrite.Cuts` splits one pile into several row groups.
     priv pending: Vec<Packed> = [],
     priv pending_at: u64 = 0,
@@ -500,40 +517,77 @@ priv fn PartCursor.next_mixed(mut c: PartCursor, d: Draining, o: Outlet, cx: Con
     let asides: view Vec<Aside> = d.left.aside[i]
     let runs: view Vec<LotRun> = d.left.runs[i]
     // Single idle pile with no asides and no lot runs: encode without copying.
-    if asides.len() == 0 && runs.len() == 0 && ps.len() == 1 && c.idle_at == 0 {
+    if asides.len() == 0 && runs.len() == 0 && ps.len() == 1 && c.idle_at == 0 && c.idle_off == 0 && c.cur_aside is .None {
         c.idle_at = 1
         c.done = true
         return c.encode_pile_buffered(ps[0], o)
     }
     let types: Vec<Type> = if ps.len() > 0 { [col.typ for col in ps[0].cols] } else { d.left.types.clone() }
-    let out: Pile = Pile.new(d.left.parts[i], types)
+    let max_vals: u64 = o.opt.max_text_dict_values()
+    let max_bytes: u64 = o.opt.dict_bytes
+    let out: Pile = Pile.new(d.left.parts[i], types, max_vals, max_bytes)
     let room: u64 = o.joined_room()
-    while c.aside_at < asides.len() {
-        let a: Aside = asides[c.aside_at]
-        if out.n > 0 && (out.n + a.n > o.opt.group_rows || out.size() >= room) { return c.encode_pile_buffered(out, o) }
-        c.aside_at += 1
-        let p: Pile = if a.file < d.fds.len() {
-            read_aside_fd(cx.disk, d.fds[a.file], a, d.left.parts[i], types)?
-        } else {
-            read_aside(cx.disk, d.left.files[a.file], a, d.left.parts[i], types)?
+    let limit: u64 = o.opt.group_rows
+    while c.cur_aside is .Some(_) || c.aside_at < asides.len() {
+        if out.n >= limit || (out.n > 0 && out.size() >= room) { return c.encode_pile_buffered(out, o) }
+        if c.cur_aside is .None {
+            let a: Aside = asides[c.aside_at]
+            c.aside_at += 1
+            let p: Pile = if a.file < d.fds.len() {
+                read_aside_fd(cx.disk, d.fds[a.file], a, d.left.parts[i], types, max_vals, max_bytes)?
+            } else {
+                read_aside(cx.disk, d.left.files[a.file], a, d.left.parts[i], types, max_vals, max_bytes)?
+            }
+            c.cur_aside = .Some(move p)
+            c.cur_aside_off = 0
         }
-        out.add_all(p)
+        let finished: bool = false
+        if c.cur_aside is .Some(p) {
+            let avail: u64 = p.n - c.cur_aside_off
+            let take: u64 = std.num.min(avail, limit - out.n)
+            if c.cur_aside_off == 0 && take == p.n {
+                out.add_all(p)
+            } else {
+                out.add_part(p, c.cur_aside_off, c.cur_aside_off + take)
+            }
+            c.cur_aside_off += take
+            finished = c.cur_aside_off >= p.n
+        }
+        if finished {
+            c.cur_aside = .None
+            c.cur_aside_off = 0
+        }
     }
     while c.idle_at < ps.len() {
+        if out.n >= limit || (out.n > 0 && out.size() >= room) { return c.encode_pile_buffered(out, o) }
         let p: view Pile = ps[c.idle_at]
-        if out.n > 0 && (out.n + p.n > o.opt.group_rows || out.size() >= room) { return c.encode_pile_buffered(out, o) }
-        c.idle_at += 1
-        out.add_all(p)
+        let avail: u64 = p.n - c.idle_off
+        let take: u64 = std.num.min(avail, limit - out.n)
+        if c.idle_off == 0 && take == p.n {
+            out.add_all(p)
+        } else {
+            out.add_part(p, c.idle_off, c.idle_off + take)
+        }
+        c.idle_off += take
+        if c.idle_off >= p.n {
+            c.idle_at += 1
+            c.idle_off = 0
+        }
     }
     while c.mixed_run_at < runs.len() {
+        if out.n >= limit || (out.n > 0 && out.size() >= room) { return c.encode_pile_buffered(out, o) }
         let run: LotRun = runs[c.mixed_run_at]
-        let n: u64 = (run.to - run.from).to_u64()
-        if out.n > 0 && (out.n + n > o.opt.group_rows || out.size() >= room) { return c.encode_pile_buffered(out, o) }
-        c.mixed_run_at += 1
+        let start: u64 = run.from.to_u64() + c.mixed_run_off
+        let avail: u64 = run.to.to_u64() - start
+        let take: u64 = std.num.min(avail, limit - out.n)
         if d.left.lots[run.lot] is .Some(l) {
-            let (f, t): (u64, u64) = (run.from.to_u64(), run.to.to_u64())
-            for col in 0..types.len() { out.add(col, l.cols[col], table_of(l.words, cx.dicts, l.names[col]), f, t) }
-            out.n += n
+            for col in 0..types.len() { out.add(col, l.cols[col], table_of(l.words, cx.dicts, l.names[col]), start, start + take) }
+            out.n += take
+        }
+        c.mixed_run_off += take
+        if take == avail {
+            c.mixed_run_at += 1
+            c.mixed_run_off = 0
         }
     }
     c.done = true
@@ -541,23 +595,28 @@ priv fn PartCursor.next_mixed(mut c: PartCursor, d: Draining, o: Outlet, cx: Con
     c.encode_pile_buffered(out, o)
 }
 
-/// Encodes `p` via `o.form` or `pqwrite.Cuts`, returning the first group and buffering any extras.
+/// Encodes `p` via `o.form` or `pqwrite.Cuts` (cutting at `o.opt.group_rows`), returning the first group and buffering any extras.
 priv fn PartCursor.encode_pile_buffered(mut c: PartCursor, p: Pile, o: Outlet) -> Option<Result<Packed, pqwrite.WriteError>> {
     if o.form is .Some(f) { return .Some(.Ok(Packed { rows: p.n, chunks: [], text: p.write(f) })) }
-    let q: pqwrite.Cuts = pqwrite.Cuts.new(0, p.n, o.opt, o.guess)
     let made_groups: Vec<Packed> = []
-    while q.next() is .Some(at) {
-        let res: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try p.encode(o, at, mut c.sc)
-        match move res {
-            .Ok(chunks) => {
-                if !q.fits(chunks, o.opt, o.guess) { continue }
-                made_groups.push(Packed { rows: at.1 - at.0, chunks: move chunks })
-            }
-            .Err(e) => {
-                c.done = true
-                return .Some(.Err(e))
+    let start: u64 = 0
+    while start < p.n {
+        let stop: u64 = std.num.min(start + o.opt.group_rows, p.n)
+        let q: pqwrite.Cuts = pqwrite.Cuts.new(start, stop, o.opt, o.guess)
+        while q.next() is .Some(at) {
+            let res: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try p.encode(o, at, mut c.sc)
+            match move res {
+                .Ok(chunks) => {
+                    if !q.fits(chunks, o.opt, o.guess) { continue }
+                    made_groups.push(Packed { rows: at.1 - at.0, chunks: move chunks })
+                }
+                .Err(e) => {
+                    c.done = true
+                    return .Some(.Err(e))
+                }
             }
         }
+        start = stop
     }
     if made_groups.len() == 0 { return .None }
     if made_groups.len() == 1 { return if made_groups.try_pop() is .Some(g) { .Some(.Ok(move g)) } else { .None } }
@@ -575,18 +634,19 @@ priv fn encode_runs_parquet(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total
     let ncols: u64 = o.schema.fields.len()
     for c in 0..ncols {
         if o.schema.is_split(c) {
-            encode_runs_split(lots, runs, o.schema, c, shared, o.opt, mut sc, mut out)?
+            encode_runs_split(lots, runs, o.schema, c, shared, o.opt, mut sc, mut out, .Some(o.dict_budget))?
         } else if o.schema.fields[c].nested.len() > 0 && !o.schema.fields[c].typ.is_rich() {
-            encode_runs_nested(lots, runs, total, o.schema, c, shared, o.opt, mut sc, mut out)?
+            encode_runs_nested(lots, runs, total, o.schema, c, shared, o.opt, mut sc, mut out, .Some(o.dict_budget))?
         } else {
-            encode_runs_leaf(lots, runs, total, o.schema, c, shared, o.opt, mut sc, mut out)?
+            encode_runs_leaf(lots, runs, total, o.schema, c, shared, o.opt, mut sc, mut out, .Some(o.dict_budget))?
         }
     }
     out
 }
 
 /// Encodes a single primitive or string/bytes leaf column straight from `runs`.
-priv fn encode_runs_leaf(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, s: pqwrite.Schema, c: u64, shared: Vec<parquet.StrTable>, opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>) fails { pqwrite.WriteError } {
+priv fn encode_runs_leaf(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, s: pqwrite.Schema, c: u64, shared: Vec<parquet.StrTable>, opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>, budget: Option<view pqwrite.DictBudget>) fails { pqwrite.WriteError } {
+    let base: u64 = s.first_leaf(c)
     let any_nulls: bool = false
     let any_high: bool = false
     let has_strings: bool = false
@@ -611,11 +671,11 @@ priv fn encode_runs_leaf(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u
         let e: pqwrite.Entries = gather_entries_raw(lots, runs, total, c, any_nulls, any_high)
         let none: parquet.StrTable = parquet.StrTable.new()
         let words: view parquet.StrTable = if all_same_shared && sole_shared is .Some(d) { shared[d] } else { none }
-        out.push(pqwrite.encode_chunk(s.leaves[out.len()], e, words, opt, mut sc)?)
+        out.push(pqwrite.encode_chunk(s.leaves[base], e, words, opt, mut sc, budget)?)
         return
     }
     let (e, words) = gather_entries_strings(lots, runs, total, c, any_nulls, shared)
-    out.push(pqwrite.encode_chunk(s.leaves[out.len()], e, words, opt, mut sc)?)
+    out.push(pqwrite.encode_chunk(s.leaves[base], e, words, opt, mut sc, budget)?)
 }
 
 /// Gathers primitive or shared-dict values from `runs` straight into [[pqwrite.Entries]].
@@ -735,7 +795,8 @@ priv fn gather_run_small_dict(col: Col, src: parquet.StrTable, f: u64, t: u64, c
 }
 
 /// Encodes a shredded variant column directly from `runs`.
-priv fn encode_runs_split(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, s: pqwrite.Schema, c: u64, shared: Vec<parquet.StrTable>, opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>) fails { pqwrite.WriteError } {
+priv fn encode_runs_split(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, s: pqwrite.Schema, c: u64, shared: Vec<parquet.StrTable>, opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>, budget: Option<view pqwrite.DictBudget>) fails { pqwrite.WriteError } {
+    let base: u64 = s.first_leaf(c)
     let sp: pqwrite.Splitter = s.splitter(c)
     let none: parquet.StrTable = parquet.StrTable.new()
     for run in runs {
@@ -746,14 +807,15 @@ priv fn encode_runs_split(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, s: pqwr
             sp.add(s, c, if col.has(r) { .Some(src.at(col.vals[r].to_u64())) } else { .None })?
         }
     }
-    for k in 0..sp.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sp.entries[k], sp.words[k], opt, mut sc)?) }
+    for k in 0..sp.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[base + k], sp.entries[k], sp.words[k], opt, mut sc, budget)?) }
 }
 
 /// Encodes a serialized nested column (list/map/struct) directly from `runs`.
-priv fn encode_runs_nested(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, s: pqwrite.Schema, c: u64, shared: Vec<parquet.StrTable>, opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>) fails { pqwrite.WriteError } {
-    let sh: pqwrite.Shredder = pqwrite.Shredder.new(s.fields[c])
+priv fn encode_runs_nested(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total: u64, s: pqwrite.Schema, c: u64, shared: Vec<parquet.StrTable>, opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>, budget: Option<view pqwrite.DictBudget>) fails { pqwrite.WriteError } {
+    let base: u64 = s.first_leaf(c)
+    let sh: pqwrite.Shredder = pqwrite.Shredder.new(s.fields[c], opt)
     let none: parquet.StrTable = parquet.StrTable.new()
-    let drawn: Vec<u64> = pqwrite.drawn_rows(total)
+    let drawn: Vec<u64> = pqwrite.drawn_rows(total, opt.max_text_dict_values())
     if drawn.len() > 0 {
         let ends: Vec<u64> = Vec.with_capacity<u64>(runs.len())
         let sum: u64 = 0
@@ -761,12 +823,12 @@ priv fn encode_runs_nested(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total:
             sum += (run.to - run.from).to_u64()
             ends.push(sum)
         }
-        let (some, next): (pqwrite.Shredder, pqwrite.Shredder) = (pqwrite.Shredder.new(s.fields[c]), pqwrite.Shredder.new(s.fields[c]))
+        let (some, next): (pqwrite.Shredder, pqwrite.Shredder) = (pqwrite.Shredder.new(s.fields[c], opt), pqwrite.Shredder.new(s.fields[c], opt))
         for idx in drawn {
             shred_at_pos(mut some, lots, runs, ends, c, shared, none, idx)?
             shred_at_pos(mut next, lots, runs, ends, c, shared, none, std.num.min(idx + 1, total - 1))?
         }
-        sh.foresee(some, next, total)
+        sh.foresee(some, next, total, drawn.len())
     }
     for run in runs {
         let .Some(l) = lots[run.lot] else { continue }
@@ -776,7 +838,7 @@ priv fn encode_runs_nested(lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, total:
             sh.add(if col.has(r) { .Some(src.at(col.vals[r].to_u64())) } else { .None })?
         }
     }
-    for k in 0..sh.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sh.entries[k], sh.words[k], opt, mut sc)?) }
+    for k in 0..sh.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[base + k], sh.entries[k], sh.words[k], opt, mut sc, budget)?) }
 }
 
 priv fn shred_at_pos(mut sh: pqwrite.Shredder, lots: Vec<Option<PartLot>>, runs: Vec<LotRun>, ends: Vec<u64>, c: u64, shared: Vec<parquet.StrTable>, none: parquet.StrTable, pos: u64) fails { pqwrite.WriteError } {

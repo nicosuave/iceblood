@@ -75,6 +75,8 @@ priv fn makes_many(p: CopyPlan) -> bool { p.many() }
 priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
     let p = CopyPlan {}
     let named: bool = false
+    let dict_values_set: bool = false
+    let dict_bytes_set: bool = false
     if c.open is .Some(_) { fail said("the file of COPY can only be a parameter in a statement after PREPARE") }
     for o in c.options { if o.open is .Some(_) { fail located(text, at_error(o.at, "${std.text.upper(o.name)} can only be a parameter in a statement after PREPARE")) } }
     let low: str = std.text.lower(c.to)
@@ -104,8 +106,9 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
             p.text = .Some(move x)
             hit
         } else { false }
-        if !taken { copy_option(o, mut p, mut named) catch { e => fail located(text, e) } }
+        if !taken { copy_option(o, mut p, mut named, mut dict_values_set, mut dict_bytes_set) catch { e => fail located(text, e) } }
     }
+    if dict_values_set && !dict_bytes_set { p.opt.dict_bytes_text_only = true }
     if p.text is .Some(t) {
         check_text(t)?
         let more: str = match t.pack { .None | .Xml | .Xlsx => "", .Gzip => ".gz", .Zstd => ".zst" }
@@ -132,7 +135,7 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
     p
 }
 
-priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails { exec.Error } {
+priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool, mut dict_values_set: bool, mut dict_bytes_set: bool) fails { exec.Error } {
     match o.name {
         "compression" | "codec" if p.text is .None => {
             p.opt.codec = match std.text.lower(one_value(o)?) {
@@ -161,9 +164,13 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
             p.opt.least_rows = 1
         }
         "data_page_size_limit" if p.text is .None => { p.opt.page_bytes = bytes_up_to(o, PAGE_LIMIT)? }
-        "string_dictionary_page_size_limit" if p.text is .None => { p.opt.dict_bytes = bytes_up_to(o, DICTIONARY_LIMIT)? }
+        "string_dictionary_page_size_limit" if p.text is .None => {
+            p.opt.dict_bytes = bytes_up_to(o, DICTIONARY_LIMIT)?
+            dict_bytes_set = true
+        }
         "dictionary_size_limit" if p.text is .None => {
             p.opt.dict_values = std.text.parse_u64(one_value(o)?) catch { _ => fail at_error(o.at, "DICTIONARY_SIZE_LIMIT is a whole number, 0 for no dictionaries") }
+            dict_values_set = true
         }
         "parquet_version" if p.text is .None => {
             p.opt.deltas = match std.text.lower(one_value(o)?) {
@@ -511,14 +518,15 @@ priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sc
     w.memory = memory / lanes
     let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
     given.push(std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank))))
+    let shared_owners: std.sync.Mutex<Map<str, (u64, str)>> = std.sync.Mutex.new<Map<str, (u64, str)>>(Map.new())
     let (each, ran): (Vec<Result<u64, Error>>, Result<Answer, Error>) = scope {
         let writers: Vec<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>>()
-        for i in 0..lanes { writers.push_linear(fork { copy_along(given[i], o, schema, pool, i, j.limits.dir) }) }
+        for i in 0..lanes { writers.push_linear(fork { copy_along(given[i], o, schema, pool, i, j.limits.dir, shared_owners) }) }
         let ran: Result<Answer, Error> = o.guarded(|| -> Result<Answer, Error> {
             try {
                 let a: Answer = q.run_keeping(pool, j.limits.scan, j.limits.memory, j.limits.dir, false, .Some(o))?
                 if use_direct && a.rows() == 0 && o.has_piles() {
-                    drain_copy_direct(o, a.runner.ctx, direct, schema, pool) catch { e => { a.close(); fail e } }
+                    drain_copy_direct(o, a.runner.ctx, direct, schema, pool, shared_owners) catch { e => { a.close(); fail e } }
                     o.set_whole()
                 } else {
                     o.drain(a.runner.ctx) catch { e => { a.close(); fail located("", e) } }
@@ -532,6 +540,7 @@ priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sc
         for t in move writers { each.push(t.join_ok()) }
         (move each, move ran)
     }
+    let _ = shared_owners.into_inner()
     o.close()
     if given.try_pop() is .Some(last) { if last.into_inner() is .Some(back) { w = move back } }
     let met: bool = false
@@ -856,9 +865,9 @@ priv fn SharedFiles.end(names: SharedFiles, mut open: Vec<(pqwrite.File, objstor
 /// Whether `f` is as large as a file may be, by what the statement says.
 priv fn CopyPlan.fills(p: CopyPlan, f: pqwrite.File) -> bool { f.size() >= (p.file_bytes ?? std.u64.MAX) || f.splits.len() >= (p.file_groups ?? std.u64.MAX) }
 
-priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
+priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str, owners: view std.sync.Mutex<Map<str, (u64, str)>>) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
     let .Some(w) = held.with(|mut x: Option<Copying>| -> Option<Copying> { std.mem.take(mut x) }) else { return .Ok(0) }
-    let r: Result<u64, Error> = w.follow(o, s, pool, lane, temp)
+    let r: Result<u64, Error> = w.follow(o, s, pool, lane, temp, owners)
     let back: Vec<Copying> = [move w]
     held.with(|mut x: Option<Copying>| -> () { x = back.try_pop() })
     r
@@ -906,8 +915,9 @@ priv fn EarlyGroups.clear(mut g: EarlyGroups) {
 
 /// Takes the row groups that a query sends in lane `lane` until it ends. If one can't be written, the query is told to stop. Text that comes too early waits,
 /// also in files in the directory `temp`.
-priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
+priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str, owners: std.sync.Mutex<Map<str, (u64, str)>>) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
     let rows: u64 = 0
+    let gen: u64 = 0
     let bad: Option<Error> = .None
     let early = InTurn { room: w.memory / 8, root: temp.clone() }
     let early_groups = EarlyGroups { room: w.memory / 8 }
@@ -925,7 +935,10 @@ priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, p
                 .Group { rows: n, chunks, part, text, at, .. } => {
                     if n == 0 { continue }
                     rows += n
-                    let dir: str = if w.plan.hive { w.directory(directory_named(w.labels, part), if part.len() > 0 { exact_text(part[part.len() - 1]) } else { .None })? } else { "" }
+                    let dir: str = if w.plan.hive {
+                        let named: str = directory_named(w.labels, part)
+                        if w.plan.by_path { claim_part_path(owners, gen, named, if part.len() > 0 { exact_text(part[part.len() - 1]) } else { .None })? } else { named }
+                    } else { "" }
                     if w.plan.text is .Some(_) {
                         if waits && at.group != exec.UNPLACED { early.add(at, move text, pool)? } else { w.put_text(dir, move text, s, pool)? }
                         continue
@@ -945,6 +958,7 @@ priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, p
                     early.clear()
                     early_groups.clear()
                     rows = 0
+                    gen += 1
                     if waits || wait_groups { o.ask_upto() }
                 }
                 .Upto { at } => {
@@ -1447,6 +1461,7 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
     let workers: u64 = w.workers
     let rows: u64 = a.rows_in(w.memory / 16)
     let guess: std.sync.Atomic<u64> = opt.first_guess()
+    let dict_budget: pqwrite.DictBudget = pqwrite.DictBudget.new(std.num.max(w.memory / 4, 16_777_216))
     let held: std.sync.Mutex<Option<Copying>> = std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank)))
     let bad: Option<Error> = .None
     // A task can't be given what it takes apart, so it takes it from here.
@@ -1470,7 +1485,7 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
             let placing: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { place_made(held, before, a, batches, spread.order, s, pool) }
             let made: Vec<Made> = std.tasks.par_map_dynamic<u64, Made>(wave, 1, |k: u64| -> Made {
                 if plan is .Some(t) { return Made { batch: k, groups: .Ok([]), text: text_batch(t, a, columns, spread.order, batches[k]) } }
-                Made { batch: k, groups: try encode_groups(a, Picked {}, s[0], spread.order, batches[k], opt, guess) }
+                Made { batch: k, groups: try encode_groups(a, Picked {}, s[0], spread.order, batches[k], opt, guess, .Some(dict_budget)) }
             })
             (placing.join_ok(), move made)
         }
@@ -1580,6 +1595,7 @@ priv fn Copying.start_over(mut w: Copying, pool: objstore.Pool) needs { std.sys.
     w.told.clear()
     w.open.clear()
     w.made.clear()
+    w.owners.clear()
     w.ready.clear()
     w.waiting = 0
     w.outgrown = false

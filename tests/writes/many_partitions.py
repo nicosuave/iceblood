@@ -359,12 +359,166 @@ def test_failure_and_outgrown(src):
     shutil.rmtree(out_grow, ignore_errors=True)
 
 
+def check_row_groups(label, files, limit, require_full_non_last):
+    """Checks via DuckDB parquet_metadata that no row group exceeds limit, and non-last ones are full when required."""
+    global CHECKS
+    quoted = "[" + ", ".join(repr(p) for p in files) + "]"
+    rows = DB.execute(
+        f"""
+        SELECT file_name, row_group_id, max(row_group_num_rows) AS n
+        FROM parquet_metadata({quoted})
+        GROUP BY file_name, row_group_id
+        ORDER BY file_name, row_group_id
+        """
+    ).fetchall()
+    CHECKS += 1
+    if not rows:
+        fail(f"{label}: parquet_metadata returned no row groups")
+        return
+    by_file = collections.defaultdict(list)
+    for fn, rg_id, n in rows:
+        by_file[fn].append((rg_id, n))
+        if n > limit:
+            fail(f"{label}: {fn} row group {rg_id} has {n} rows > limit {limit}")
+            return
+    if require_full_non_last:
+        CHECKS += 1
+        for fn, rgs in by_file.items():
+            for rg_id, n in rgs[:-1]:
+                if n != limit:
+                    fail(f"{label}: {fn} non-last row group {rg_id} has {n} rows != {limit} (all={rgs})")
+                    return
+
+
+def test_row_group_limits(src):
+    """Checks ROW_GROUP_SIZE 100/1000 with >32 partitions (incl. low-memory evictions) and Iceberg row-group-limit=1000."""
+    global CHECKS
+    # 1. COPY with ROW_GROUP_SIZE 100 and 1000, >32 partitions (60 partitions), both normal and low-memory evictions.
+    for rg, mem, require_full in [
+        (100, None, True),
+        (1000, None, True),
+        (100, 40, False),
+        (1000, 40, False),
+    ]:
+        out = f"{W}/rg_{rg}_m{mem or 'unlim'}"
+        # Include wide payload strings under low memory so lot evictions and spills trigger across 60 partitions.
+        if mem is not None:
+            query = f"SELECT (id % 60)::INT AS p, id, low_s, repeat('w' || (id % 97), 20) AS pad FROM '{src}' WHERE id < 45000"
+            select_cols = ["id", "low_s", "pad"]
+            extra = ["--workers", "4", "--memory", str(mem)]
+        else:
+            query = f"SELECT (id % 60)::INT AS p, id, low_s, hi_s FROM '{src}' WHERE id < 90000"
+            select_cols = ["id", "low_s", "hi_s"]
+            extra = ["--workers", "4"]
+        must_ice(f"COPY ({query}) TO '{out}' (FORMAT parquet, PARTITION_BY (p), ROW_GROUP_SIZE {rg})", *extra)
+        vis = verify_copy_per_file(out, "parquet", query, ["p"], select_cols)
+        check_row_groups(f"copy_rg_{rg}_m{mem}", [os.path.join(out, r) for r in vis], rg, require_full)
+        shutil.rmtree(out, ignore_errors=True)
+
+    # 2. Partitioned Iceberg table (>32 partitions: 60 partitions) with write.parquet.row-group-limit = 1000.
+    folder = f"{W}/lake_rg"
+    os.mkdir(folder)
+    must_ice(
+        "CREATE TABLE t_rg (p INT, id BIGINT, low_s VARCHAR, hi_s VARCHAR) PARTITIONED BY (p) "
+        "WITH ('write.parquet.row-group-limit' = '1000')",
+        folder=folder,
+    )
+    must_ice(
+        f"INSERT INTO t_rg SELECT (id % 60)::INT, id, low_s, hi_s FROM '{src}'",
+        "--workers", "4", folder=folder,
+    )
+    data_files = []
+    for d, _, fs in os.walk(os.path.join(folder, "t_rg", "data")):
+        for f in fs:
+            if f.endswith(".parquet") and not f.startswith("."):
+                data_files.append(os.path.join(d, f))
+    check_row_groups("iceberg_rg_1000", sorted(data_files), 1000, True)
+    dump = f"{W}/t_rg_dump.parquet"
+    must_ice(f"COPY t_rg TO '{dump}'", "--workers", "4", folder=folder)
+    got = DB.execute(f"SELECT count(*), sum(id), bit_xor(hash(p, id, low_s, hi_s)) FROM '{dump}'").fetchone()
+    want = DB.execute(f"SELECT count(*), sum(id), bit_xor(hash((id % 60)::INT, id, low_s, hi_s)) FROM '{src}'").fetchone()
+    CHECKS += 1
+    if got != want:
+        fail(f"iceberg_rg_1000 row mismatch: got={got} want={want}")
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_partition_path_lane_vs_direct(src):
+    """Two partitions sharing PARTITION_PATH (one > group_rows via lane, one small via direct drain) must fail cleanly."""
+    global CHECKS
+    out = f"{W}/pp_collide"
+    # Seed an existing file to verify existing files stay untouched on collision error.
+    seed_q = f"SELECT (id % 40)::INT AS p, id FROM '{src}' WHERE id < 400"
+    must_ice(f"COPY ({seed_q}) TO '{out}' (FORMAT parquet, PARTITION_BY (p))", "--workers", "4")
+    before = snapshot_bytes(out)
+
+    # 60 partitions (> 32): p=0 gets 4,000 rows (> ROW_GROUP_SIZE 1000 -> lane), p=1 gets 40 rows (direct),
+    # both mapped to PARTITION_PATH 'shared_dir'.
+    q_bad = (
+        f"SELECT p, id FROM ("
+        f"  SELECT 0::INT AS p, id FROM '{src}' WHERE id < 4000 "
+        f"  UNION ALL "
+        f"  SELECT 1::INT AS p, id FROM '{src}' WHERE id >= 4000 AND id < 4040 "
+        f"  UNION ALL "
+        f"  SELECT (2 + (id % 58))::INT AS p, id FROM '{src}' WHERE id >= 4040 AND id < 10000"
+        f")"
+    )
+    p = run_ice(
+        f"COPY ({q_bad}) TO '{out}' "
+        f"(FORMAT parquet, PARTITION_BY (p), PARTITION_PATH CASE WHEN p IN (0, 1) THEN 'shared_dir' ELSE 'dir_' || p::VARCHAR END, "
+        f"ROW_GROUP_SIZE 1000, OVERWRITE)",
+        "--workers", "4",
+    )
+    CHECKS += 1
+    if p.returncode == 0:
+        fail("PARTITION_PATH lane-vs-direct collision unexpectedly succeeded")
+    elif "same directory" not in p.stderr:
+        fail(f"PARTITION_PATH lane-vs-direct gave wrong error: {p.stderr[-400:]}")
+    after = snapshot_bytes(out)
+    _, hid = tree_files(out)
+    CHECKS += 1
+    if hid:
+        fail(f"PARTITION_PATH collision left hidden temp files: {hid[:5]}")
+    if after != before:
+        fail(f"PARTITION_PATH collision modified existing files: before={len(before)} after={len(after)}")
+    shutil.rmtree(out, ignore_errors=True)
+
+
+def test_overwrite_or_ignore_repeated(src):
+    """Same COPY repeated 5 times with OVERWRITE_OR_IGNORE at --memory 200 and small row groups yields identical files."""
+    global CHECKS
+    for rg in (100, 1000):
+        out = f"{W}/repeat_ooi_{rg}"
+        # 60 partitions with skew (p=0 heavy -> lane, others small -> direct/spill) at --memory 200.
+        query = (
+            f"SELECT CASE WHEN id % 5 = 0 THEN 0 ELSE (1 + (id % 59)) END::INT AS p, "
+            f"id, low_s, hi_s FROM '{src}' WHERE id < 40000"
+        )
+        first_files = None
+        for rep in range(5):
+            must_ice(
+                f"COPY ({query}) TO '{out}' (FORMAT parquet, PARTITION_BY (p), ROW_GROUP_SIZE {rg}, OVERWRITE_OR_IGNORE)",
+                "--workers", "4", "--memory", "200",
+            )
+            vis = verify_copy_per_file(out, "parquet", query, ["p"], ["id", "low_s", "hi_s"])
+            check_row_groups(f"repeat_ooi_{rg}_r{rep}", [os.path.join(out, r) for r in vis], rg, False)
+            CHECKS += 1
+            if first_files is None:
+                first_files = vis
+            elif vis != first_files:
+                fail(f"OVERWRITE_OR_IGNORE rg={rg} rep={rep}: file list drifted ({len(vis)} vs {len(first_files)})")
+        shutil.rmtree(out, ignore_errors=True)
+
+
 def main():
     src = make_all_types_source()
     test_shapes_and_types(src)
     test_random_cases(src)
     test_iceberg_partitioned_inserts(src)
     test_failure_and_outgrown(src)
+    test_row_group_limits(src)
+    test_partition_path_lane_vs_direct(src)
+    test_overwrite_or_ignore_repeated(src)
     print(f"many_partitions seed={SEED} rounds={ROUNDS}: {CHECKS} checks, {BAD} bad", flush=True)
     sys.exit(1 if BAD else 0)
 

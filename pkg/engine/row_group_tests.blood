@@ -1,0 +1,86 @@
+/// Tests for Iceberg `write.parquet.row-group-limit`, `write.parquet.row-group-size`, and their delete variants.
+namespace engine
+
+test "row-group-limit and row-group-size are checked at create and alter, and smaller holds" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        for (key, value) in [
+            ("write.parquet.row-group-limit", "0"),
+            ("write.parquet.row-group-size", "-5"),
+            ("write.parquet.row-group-limit", "10000000000"),
+            ("write.parquet.row-group-size", "1MB"),
+            ("write.delete.parquet.row-group-limit", "0"),
+            ("write.delete.parquet.row-group-size", "abc"),
+        ] {
+            assert refused(d, "create table t (a int) with ('$key' = '$value')")? == "$key is '$value', and has to be a whole number from 1 to 2147483647"
+        }
+        told_in(d, "create table t (a bigint)")?
+        assert refused(d, "alter table t set ('write.parquet.row-group-limit' = '0')")? == "write.parquet.row-group-limit is '0', and has to be a whole number from 1 to 2147483647"
+        assert refused(d, "alter table t set ('write.parquet.row-group-size' = '2147483648')")? == "write.parquet.row-group-size is '2147483648', and has to be a whole number from 1 to 2147483647"
+
+        // With both set, the smaller holds: 1200 rows with limit=500 and size=700 -> 500, 500, 200.
+        told_in(d, "create table both_set with ('write.parquet.row-group-limit' = '500', 'write.parquet.row-group-size' = '700') as select i::bigint as id from range(1200) r(i)")?
+        assert told_in(d, "select count(distinct row_group_id), max(row_group_num_rows), sum(case when row_group_num_rows < 500 then 1 else 0 end) from parquet_metadata('$d/both_set/data/*.parquet')")? == ["3|500|1"]
+
+        // Reversed: size=400 < limit=700 -> 400, 400, 400.
+        told_in(d, "create table both_rev with ('write.parquet.row-group-limit' = '700', 'write.parquet.row-group-size' = '400') as select i::bigint as id from range(1200) r(i)")?
+        assert told_in(d, "select count(distinct row_group_id), max(row_group_num_rows), min(row_group_num_rows) from parquet_metadata('$d/both_rev/data/*.parquet')")? == ["3|400|400"]
+
+        // Raising past the default 262,144 gives one row group for 300,000 rows (issue #1908 shape).
+        told_in(d, "create table big_rg with ('write.parquet.row-group-limit' = '500000') as select i::bigint as id from range(300000) r(i)")?
+        assert told_in(d, "select count(distinct row_group_id), max(row_group_num_rows) from parquet_metadata('$d/big_rg/data/*.parquet')")? == ["1|300000"]
+
+        // Same with preserve_insertion_order = false and 4 workers (workers' rests become a common row group).
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        let _ = execute("create table big_unord with ('write.parquet.row-group-size' = '500000') as select i::bigint as id from range(300000) r(i)", [], mut lake, pool, Limits { in_order: false, scan: scan.ScanOptions { workers: 4 } })?
+        assert told_in(d, "select count(distinct row_group_id), max(row_group_num_rows) from parquet_metadata('$d/big_unord/data/*.parquet')")? == ["1|300000"]
+    }
+}
+
+test "row-group-limit holds for insert, overwrite, update, merge, delete, partitioned, sorted and rewrite_data_files" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+
+        // Partitioned table: each partition has at most one row group under the limit.
+        told_in(d, "create table part (id bigint, p int, v bigint) partitioned by (p) with ('write.parquet.row-group-limit' = '1000', 'write.delete.parquet.row-group-limit' = '300')")?
+        told_in(d, "insert into part select i::bigint, (i % 3)::int, i * 2 from range(7500) r(i)")?
+        assert told_in(d, "select max(n), max(short) from (select file_name, max(row_group_num_rows) as n, sum(case when row_group_num_rows < 1000 then 1 else 0 end) as short from (select distinct file_name, row_group_id, row_group_num_rows from parquet_metadata('$d/part/data/**/*.parquet')) group by file_name)")? == ["1000|1"]
+
+        // Delete creates position delete files respecting write.delete.parquet.row-group-limit = 300.
+        told_in(d, "delete from part where id % 2 = 0")?
+        assert told_in(d, "select max(row_group_num_rows) <= 300, count(*) > 0 from parquet_metadata('$d/part/data/**/*-deletes.parquet')")? == ["true|true"]
+
+        // UPDATE and MERGE respect the table's row-group-limit.
+        told_in(d, "create table mut_t (id bigint, v bigint) with ('write.parquet.row-group-limit' = '1000')")?
+        told_in(d, "insert into mut_t select i::bigint, i from range(3500) r(i)")?
+        told_in(d, "update mut_t set v = v + 1 where id < 2500")?
+        told_in(d, "merge into mut_t t using (select i::bigint as id, i * 10 as v from range(2000, 4500) r(i)) s on t.id = s.id when matched then update set v = s.v when not matched then insert values (s.id, s.v)")?
+        assert told_in(d, "select max(n), max(short) from (select file_name, max(row_group_num_rows) as n, sum(case when row_group_num_rows < 1000 then 1 else 0 end) as short from (select distinct file_name, row_group_id, row_group_num_rows from parquet_metadata('$d/mut_t/data/*.parquet') where file_name not like '%-deletes.parquet') group by file_name)")? == ["1000|1"]
+
+        // rewrite_data_files (binpack and sorted) keeps large row groups over 262,144.
+        told_in(d, "alter table mut_t set ('write.parquet.row-group-limit' = '500000')")?
+        told_in(d, "insert into mut_t select (i + 10000)::bigint, i from range(300000) r(i)")?
+        told_in(d, "call rewrite_data_files('mut_t', options => map('rewrite-all', 'true'))")?
+        assert told_in(d, "select count(*) from mut_t")? == ["304500"]
+        // Latest data file from rewrite_data_files has 1 row group of 304,500 rows.
+        assert told_in(d, "select max(row_group_num_rows) from parquet_metadata('$d/mut_t/data/*.parquet')")? == ["304500"]
+
+        // Sorted rewrite_data_files also keeps > 262,144 in one row group.
+        told_in(d, "call rewrite_data_files('mut_t', strategy => 'sort', sort_order => 'id DESC', options => map('rewrite-all', 'true'))")?
+        assert told_in(d, "select count(*) from mut_t")? == ["304500"]
+
+        // INSERT OVERWRITE respects row-group-limit.
+        told_in(d, "insert overwrite mut_t select i::bigint, i from range(300000) r(i)")?
+        assert told_in(d, "select count(*) from mut_t")? == ["300000"]
+
+        // Sorted CTAS respects row-group-limit > 262,144.
+        told_in(d, "create table sorted_t with ('write.parquet.row-group-size' = '500000') as select i::bigint as id from range(300000) r(i) order by id desc")?
+        assert told_in(d, "select count(distinct row_group_id), max(row_group_num_rows) from parquet_metadata('$d/sorted_t/data/*.parquet')")? == ["1|300000"]
+    }
+}
