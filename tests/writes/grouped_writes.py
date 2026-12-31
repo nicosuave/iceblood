@@ -148,7 +148,7 @@ try:
 
     # Files sorted by the key in small row groups: groups that go on in the next row group are kept apart, texts included.
     inp = f"{W}/sorted_in.parquet"
-    D.execute(f"copy (select (r / 2)::bigint as k, 't' || (r % 53) as t, r % 11 as v from range(60000) x(r)) to '{inp}' (row_group_size 5000)")
+    D.execute(f"copy (select (r / 2)::bigint as k, 't' || (r % 53) as t, r % 11 as v from range(120000) x(r)) to '{inp}' (row_group_size 20000)")
     for workers in (1, 4):
         q_st = f"select k, count(*) as n, max(t) as hi, min(t) as lo, max(v) as v from '{inp}' group by k"
         out_st = f"{W}/sorted_texts.parquet"
