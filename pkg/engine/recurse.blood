@@ -45,13 +45,108 @@ priv fn settled(mut r: Runner, p: Plan, c: Cycle, pool: objstore.Pool) -> Plan
     moving.append_cloned(c.within)
     let values: Vec<u64> = c.params.clone()
     values.append_cloned(c.values)
+    settled_in(mut r, p, moving, values, pool)?
+}
+
+/// Evaluates a filter `all` directly against a 1-row in-memory table `t` (mapping `ids[k] -> from[k]` if non-empty),
+/// returning `.Some(true)` if row 0 passes, `.Some(false)` if row 0 is filtered out, or `.None` to fall back.
+priv fn one_row_filter_passes(cx: exec.Context, t: u64, from: Vec<u64>, ids: Vec<u64>, all: Vec<exec.Ex>) -> Option<bool> {
+    if cx.on_disk(t) || cx.rows(t) != 1 { return .None }
+    let vals: Map<u64, exec.Ex> = Map.new()
+    for e in all {
+        if e.draws() || e.counts() { return .None }
+        let remapped: exec.Ex = if from.len() > 0 { e.replace(ids, [exec.Ex.col(f, (try cx.type_of(t, f)).ok()?) for f in from]) } else { e.clone() }
+        let sub: exec.Ex = subst_row_ex(cx, t, remapped, vals)?
+        let folded: exec.Ex = (try refold(sub)).ok()?
+        if !folded.is_const() { return .None }
+        if folded.op == .Null || (folded.typ == .Bool && folded.v == 0) { return .Some(false) }
+        if folded.typ != .Bool { return .None }
+    }
+    .Some(true)
+}
+
+/// Borrows children directly in `match p` to avoid O(depth^2) cloning via `Plan.inputs()`, and prunes
+/// branches whose settled inputs are already empty.
+priv fn settled_in(mut r: Runner, p: Plan, moving: Vec<u64>, values: Vec<u64>, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
     // What is random is so in every turn.
     if depends(p, moving, values) || draws_in(p) {
-        let below: Vec<Plan> = []
-        for i in p.inputs() { below.push(settled(mut r, i, c, pool)?) }
-        return p.over(below)
+        return match p {
+            .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } => {
+                let l: Plan = settled_in(mut r, left, moving, values, pool)?
+                let rr: Plan = settled_in(mut r, right, moving, values, pool)?
+                let le: bool = settled_empty(r, l)
+                let re: bool = settled_empty(r, rr)
+                if le && re { return .Rows { ids: ids.clone(), rows: [] } }
+                if le { return relabel_settled(r, move rr, right_ids, ids) }
+                if re { return relabel_settled(r, move l, left_ids, ids) }
+                .Set { kind: .UnionAll, left: move l, right: move rr, ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone() }
+            }
+            .Set { kind, left, right, ids, left_ids, right_ids } => {
+                let l: Plan = settled_in(mut r, left, moving, values, pool)?
+                let rr: Plan = settled_in(mut r, right, moving, values, pool)?
+                .Set { kind: kind, left: move l, right: move rr, ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone() }
+            }
+            .Project { input, items } => {
+                let below: Plan = settled_in(mut r, input, moving, values, pool)?
+                if settled_empty(r, below) { return .Rows { ids: [id for (id, _) in items], rows: [] } }
+                .Project { input: move below, items: items.clone() }
+            }
+            .Filter { input, all } => {
+                let below: Plan = settled_in(mut r, input, moving, values, pool)?
+                if settled_empty(r, below) { return .Rows { ids: below.outputs(), rows: [] } }
+                .Filter { input: move below, all: all.clone() }
+            }
+            .Region { inner } => {
+                let keeps_right: bool = inner.hung.any(|h: Hung| -> bool { h.join.keeps_right() })
+                let parts: Vec<Plan> = Vec.with_capacity<Plan>(inner.parts.len())
+                for x in inner.parts {
+                    let s: Plan = settled_in(mut r, x, moving, values, pool)?
+                    if !keeps_right && settled_empty(r, s) { return .Rows { ids: inner.ids.clone(), rows: [] } }
+                    parts.push(move s)
+                }
+                let hung: Vec<Hung> = Vec.with_capacity<Hung>(inner.hung.len())
+                for h in inner.hung {
+                    let s: Plan = settled_in(mut r, h.plan, moving, values, pool)?
+                    if !keeps_right && h.join.kind == .Semi && settled_empty(r, s) { return .Rows { ids: inner.ids.clone(), rows: [] } }
+                    hung.push(Hung { plan: move s, join: h.join.clone() })
+                }
+                .Region { inner: Region { parts: move parts, hung: move hung, all: inner.all.clone(), ids: inner.ids.clone(), made: inner.made.clone(), spelled: inner.spelled.clone() } }
+            }
+            .Join { left, right, join } => {
+                let l: Plan = settled_in(mut r, left, moving, values, pool)?
+                let rr: Plan = settled_in(mut r, right, moving, values, pool)?
+                .Join { left: move l, right: move rr, join: join.clone() }
+            }
+            .Aggregate { input, agg } => .Aggregate { input: settled_in(mut r, input, moving, values, pool)?, agg: agg.clone() },
+            .Sort { input, keys, limit, offset } => .Sort { input: settled_in(mut r, input, moving, values, pool)?, keys: keys.clone(), limit: limit, offset: offset },
+            .Window { input, calls } => .Window { input: settled_in(mut r, input, moving, values, pool)?, calls: calls.clone() },
+            .Unnest { input, lists, ids, place, keep } => .Unnest { input: settled_in(mut r, input, moving, values, pool)?, lists: lists.clone(), ids: ids.clone(), place: place, keep: keep },
+            _ => {
+                let below: Vec<Plan> = []
+                for i in p.inputs() { below.push(settled_in(mut r, i, moving, values, pool)?) }
+                p.over(below)
+            }
+        }
     }
     if p is .One | .Rows { .. } | .Held { .. } | .Shared { .. } | .Stored { .. } { return p.clone() }
+    if p is .Filter { input: .Shared { query, ids, from }, all } {
+        if r.made[query] is .Some(t) {
+            if r.ctx.rows(t) == 0 { return .Rows { ids: ids.clone(), rows: [] } }
+            if one_row_filter_passes(r.ctx, t, from, ids, all) is .Some(ok) {
+                if !ok { return .Rows { ids: ids.clone(), rows: [] } }
+                return Plan.Stored { table: r.ctx.alias(t, from, ids), ids: ids.clone() }
+            }
+        }
+    }
+    if p is .Filter { input: .Stored { table, ids, .. }, all } {
+        if r.ctx.rows(table) == 0 { return .Rows { ids: ids.clone(), rows: [] } }
+        if one_row_filter_passes(r.ctx, table, [], ids, all) is .Some(ok) {
+            if !ok { return .Rows { ids: ids.clone(), rows: [] } }
+            return Plan.Stored { table: table, ids: ids.clone() }
+        }
+    }
     if p is .Scan { .. } {
         let (n, _) = estimate(mut r, p)
         if n > KEEP { return p.clone() }
@@ -61,22 +156,82 @@ priv fn settled(mut r: Runner, p: Plan, c: Cycle, pool: objstore.Pool) -> Plan
     Plan.Stored { table: store(mut r, w, ids, pool)?, ids: move ids }
 }
 
+/// Read-only visitor checking whether a plan contains any `Op.Param` or `Plan.Cut` needing per-turn substitution.
+@derive(Copy)
+priv struct PlanHasParams {}
+
+impl ExpressionVisitor for PlanHasParams {
+    fn expression(mut v: Self, e: exec.Ex) -> bool { has_any_param(e) }
+}
+
+impl PlanVisitor for PlanHasParams {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Cut { .. } { return true }
+        if p is .Remote { subplan: .Some(b), .. } { if v.node(b.view()) { return true } }
+        visit_own(p, mut v) || visit_inputs(p, mut v)
+    }
+}
+
+priv fn plan_needs_params(p: Plan) -> bool {
+    let v = PlanHasParams {}
+    v.node(p)
+}
+
+/// Whether `p` is guaranteed to produce zero rows from already-settled empty inputs.
+priv fn settled_empty(r: Runner, p: Plan) -> bool {
+    match p {
+        .Rows { rows, .. } => rows.len() == 0,
+        .Stored { table, .. } => r.ctx.rows(table) == 0,
+        .Shared { query, .. } => if r.made[query] is .Some(t) { r.ctx.rows(t) == 0 } else { false },
+        .Filter { input, .. } | .Project { input, .. } | .Unnest { input, .. } | .Sort { input, .. } | .Window { input, .. } => settled_empty(r, input),
+        .Region { inner } => {
+            !inner.hung.any(|h: Hung| -> bool { h.join.keeps_right() })
+                && (inner.parts.any(|x: Plan| -> bool { settled_empty(r, x) })
+                    || inner.hung.any(|h: Hung| -> bool { h.join.kind == .Semi && settled_empty(r, h.plan) }))
+        }
+        .Set { kind: .UnionAll, left, right, .. } => settled_empty(r, left) && settled_empty(r, right),
+        _ => false,
+    }
+}
+
+/// Renames `p`'s output columns `from_ids` to `to_ids` when a sibling `UNION ALL` branch was pruned.
+priv fn relabel_settled(r: Runner, move p: Plan, from_ids: Vec<u64>, to_ids: Vec<u64>) -> Plan {
+    if from_ids == to_ids { return move p }
+    let items: Vec<(u64, exec.Ex)> = []
+    for k in 0..to_ids.len() {
+        let src: u64 = from_ids[k]
+        let dst: u64 = to_ids[k]
+        let e: exec.Ex = if r.columns[src].typ == .Null && r.columns[dst].typ != .Null {
+            exec.Ex.null(r.columns[dst].typ)
+        } else {
+            exec.Ex.col(src, r.columns[src].typ)
+        }
+        items.push((dst, move e))
+    }
+    Plan.Project { input: move p, items: move items }
+}
+
 /// What the step reads in the next turn: its shared queries, of which `shared` are the plans, forget the last one. `known` are
 /// the values from outside the recursion.
-priv fn turn_values(mut r: Runner, c: Cycle, shared: Vec<Plan>, known: Vec<exec.Ex>, pool: objstore.Pool) -> Vec<exec.Ex>
+priv fn turn_values(mut r: Runner, c: Cycle, shared: Vec<Plan>, known: Vec<exec.Ex>, pool: objstore.Pool, shared_params: Vec<bool> = []) -> Vec<exec.Ex>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    let param_shared: Vec<u64> = []
     for i in 0..c.shared.len() {
         r.made[c.shared[i]] = .None
-        r.shared[c.shared[i]] = shared[i].clone()
+        let needs_p: bool = if i < shared_params.len() { shared_params[i] } else { plan_needs_params(shared[i]) }
+        if needs_p || r.has_put {
+            r.shared[c.shared[i]] = shared[i].clone()
+            if needs_p { param_shared.push(c.shared[i]) }
+        }
     }
     let values: Vec<exec.Ex> = known.clone()
+    if param_shared.len() > 0 && values.len() > 0 { fill_shared(mut r.shared, r.made, param_shared, values)? }
     for k in c.params {
-        let query: Plan = r.params[k].plan.with_params(values)?
-        fill_shared(mut r.shared, r.made, c.shared, values)?
+        let query: Plan = if plan_needs_params(r.params[k].plan) { r.params[k].plan.with_params(values)? } else { r.params[k].plan.clone() }
         values[k] = param_value(mut r, k, query, pool)?
+        if param_shared.len() > 0 { fill_shared(mut r.shared, r.made, param_shared, values, .Some(k))? }
     }
-    fill_shared(mut r.shared, r.made, c.shared, values)?
     // For recursive queries inside the step.
     if c.within.len() > 0 { r.values = values.clone() }
     values
@@ -195,13 +350,15 @@ priv fn recurse_known(mut r: Runner, raw_base: u64, move seen: exec.Known, move 
         if r.ctx.rows(out_table) > 0 && !r.ctx.on_disk(out_table) { r.ctx.put_away(out_table)? }
         parts.push(out_table)
     }
+    let shared_params: Vec<bool> = [plan_needs_params(q) for q in shared]
+    let fixed_params: bool = plan_needs_params(fixed)
     let turns: u64 = 0
     while turns == 0 || r.ctx.rows(work) > 0 {
         if c.limit is .Some(n) && kept >= n { break }
         turns += 1
         r.made[c.work] = .Some(work)
-        let values: Vec<exec.Ex> = turn_values(mut r, c, shared, known, pool)?
-        let next: Pipe = lower(mut r, fixed.with_params(values)?, [], pool)?
+        let values: Vec<exec.Ex> = turn_values(mut r, c, shared, known, pool, shared_params)?
+        let next: Pipe = if fixed_params { lower(mut r, fixed.with_params(values)?, [], pool)? } else { lower(mut r, fixed, [], pool)? }
         let t: u64 = finish(mut r, next, .Collect { ids: step_ids.clone() }, pool)?
         let raw: u64 = r.ctx.alias(t, step_ids, ids)
         if turns == 1 { r.ctx.empty(base_work) }
@@ -287,6 +444,8 @@ priv fn recurse(mut r: Runner, base: Plan, step: Plan, ids: Vec<u64>, step_ids: 
     let around: u64 = std.mem.replace<u64>(mut r.before_turns, m.tables)
     // How many rows those above it would keep.
     let kept: u64 = if c.reader is .Some(reader) { rows_read(mut r, c, reader.view(), work, pool)? } else { total }
+    let shared_params: Vec<bool> = [plan_needs_params(q) for q in shared]
+    let fixed_params: bool = plan_needs_params(fixed)
     let turns: u64 = 0
     // See [[Cycle.starts_empty]].
     while turns == 0 || r.ctx.rows(work) > 0 {
@@ -294,8 +453,8 @@ priv fn recurse(mut r: Runner, base: Plan, step: Plan, ids: Vec<u64>, step_ids: 
         turns += 1
         r.made[c.work] = .Some(work)
         if c.whole is .Some(q) { r.made[q] = .Some(parts[0]) }
-        let values: Vec<exec.Ex> = turn_values(mut r, c, shared, known, pool)?
-        let next: Pipe = lower(mut r, fixed.with_params(values)?, [], pool)?
+        let values: Vec<exec.Ex> = turn_values(mut r, c, shared, known, pool, shared_params)?
+        let next: Pipe = if fixed_params { lower(mut r, fixed.with_params(values)?, [], pool)? } else { lower(mut r, fixed, [], pool)? }
         let t: u64 = finish(mut r, next, .Collect { ids: step_ids.clone() }, pool)?
         work = r.ctx.alias(t, step_ids, ids)
         if c.unseen.len() > 0 {

@@ -113,6 +113,7 @@ sql-compare/stacked_windows.py 1 40
 sql-compare/laid_windows.py 1 40
 sql-compare/split_windows.py 1 8
 sql-compare/branches.py 1 150
+sql-compare/distinct_recursion.py 1 200
 sql-compare/wholes.py 1 150
 sql-compare/joined_totals.py 1 200
 sql-compare/late_texts.py 1 300

@@ -286,36 +286,87 @@ priv fn fit_one_row_type(move val: exec.Ex, want: exec.Type) -> Option<exec.Ex> 
     .None
 }
 
-/// Evaluates a chain of `.Compute` steps over a 1-row in-memory table directly via constant folding,
+/// Evaluates a chain of `.Compute` and `.Filter` steps over a 1-row in-memory table directly via constant folding,
 /// avoiding bytecode compilation and a second pipeline launch. Falls back to `exec.run` (`.None`) on any
 /// non-foldable, volatile, byte-backed, nested, or erroring expression.
 priv fn eval_one_row(mut r: Runner, t: u64, steps: Vec<exec.Step>, ids: Vec<u64>, pool: objstore.Pool) -> Option<u64> needs { objstore.Host } {
-    for s in steps { if !(s is .Compute { .. }) { return .None } }
+    for s in steps { if !(s is .Compute { .. } | .Filter { .. }) { return .None } }
     let from: Since = begun(r, "read a table", pool)
     let vals: Map<u64, exec.Ex> = Map.new()
-    for s in steps {
-        let .Compute { items } = s else { return .None }
-        let next: Vec<(u64, exec.Ex)> = Vec.with_capacity<(u64, exec.Ex)>(items.len())
-        for (id, e) in items {
-            let want: exec.Type = r.columns[id].typ
-            if want.is_bytes() || want is .Nested(_) | .Null || e.draws() || e.counts() { return .None }
-            let val: exec.Ex = if e.op == .Col {
-                let src: u64 = e.v.to_u64()
-                match vals.lookup(src) {
-                    .Some(v) => v.clone(),
-                    .None => read_scalar_cell(r.ctx, t, src)?,
+    let dropped_at: Option<u64> = .None
+    for si in 0..steps.len() {
+        match steps[si] {
+            .Filter { all } => {
+                for e in all {
+                    if e.draws() || e.counts() { return .None }
+                    let sub: exec.Ex = subst_row_ex(r.ctx, t, e, vals)?
+                    let folded: exec.Ex = (try refold(sub)).ok()?
+                    if !folded.is_const() { return .None }
+                    if folded.op == .Null || (folded.typ == .Bool && folded.v == 0) {
+                        dropped_at = .Some(si)
+                        break
+                    }
+                    if folded.typ != .Bool { return .None }
                 }
-            } else if e.is_const() {
-                e.clone()
-            } else {
-                let sub: exec.Ex = subst_row_ex(r.ctx, t, e, vals)?
-                let folded: exec.Ex = (try refold(sub)).ok()?
-                if !folded.is_const() { return .None }
-                move folded
+                if dropped_at is .Some(_) { break }
             }
-            next.push((id, fit_one_row_type(move val, want)?))
+            .Compute { items } => {
+                let next: Vec<(u64, exec.Ex)> = Vec.with_capacity<(u64, exec.Ex)>(items.len())
+                for (id, e) in items {
+                    let want: exec.Type = r.columns[id].typ
+                    if want.is_bytes() || want is .Nested(_) | .Null || e.draws() || e.counts() { return .None }
+                    let val: exec.Ex = if e.op == .Col {
+                        let src: u64 = e.v.to_u64()
+                        match vals.lookup(src) {
+                            .Some(v) => v.clone(),
+                            .None => read_scalar_cell(r.ctx, t, src)?,
+                        }
+                    } else if e.is_const() {
+                        e.clone()
+                    } else {
+                        let sub: exec.Ex = subst_row_ex(r.ctx, t, e, vals)?
+                        let folded: exec.Ex = (try refold(sub)).ok()?
+                        if !folded.is_const() { return .None }
+                        move folded
+                    }
+                    next.push((id, fit_one_row_type(move val, want)?))
+                }
+                for (id, v) in move next { vals.insert(id, move v) }
+            }
+            _ => return .None,
         }
-        for (id, v) in move next { vals.insert(id, move v) }
+    }
+    if dropped_at is .Some(stop_at) {
+        let cols: Vec<exec.Col> = Vec.with_capacity<exec.Col>(ids.len())
+        for id in ids {
+            let want: exec.Type = r.columns[id].typ
+            if want is .Nested(_) | .Null { return .None }
+            let dict: u64 = if want.is_bytes() { r.ctx.add_dict(parquet.StrTable.new()) } else { 0 }
+            cols.push(exec.Col.new(want, dict))
+        }
+        let made: u64 = r.ctx.add(exec.Rows.of(0, move cols), ids)
+        if r.ctx.measure {
+            noted(mut r, "read a table", from, 0, [], pool)
+            let last: u64 = r.profile.len() - 1
+            for si in 0..steps.len() {
+                let rows_out: u64 = if si < stop_at { 1 } else { 0 }
+                match steps[si] {
+                    .Compute { items } => {
+                        let what: str = r.named("compute ${std.text.join([e.describe() for (_, e) in items], ", ")}")
+                        let plain: str = r.named("compute ${std.text.join([e.outline() for (_, e) in items], ", ")}")
+                        r.profile[last].stages.push(exec.Stage { what: move what, plain: move plain, rows: rows_out })
+                    }
+                    .Filter { all } => {
+                        let what: str = r.named("filter ${describe_all(all)}")
+                        let plain: str = r.named("filter ${std.text.join([e.outline() for e in all], " and ")}")
+                        r.profile[last].stages.push(exec.Stage { what: move what, plain: move plain, rows: rows_out })
+                    }
+                    _ => {}
+                }
+            }
+        }
+        r.trace.push("table: ${steps.len()} steps, 0 out")
+        return .Some(made)
     }
     let row: Vec<exec.Ex> = Vec.with_capacity<exec.Ex>(ids.len())
     for id in ids {
@@ -332,10 +383,18 @@ priv fn eval_one_row(mut r: Runner, t: u64, steps: Vec<exec.Step>, ids: Vec<u64>
         noted(mut r, "read a table", from, 1, [], pool)
         let last: u64 = r.profile.len() - 1
         for s in steps {
-            if s is .Compute { items } {
-                let what: str = r.named("compute ${std.text.join([e.describe() for (_, e) in items], ", ")}")
-                let plain: str = r.named("compute ${std.text.join([e.outline() for (_, e) in items], ", ")}")
-                r.profile[last].stages.push(exec.Stage { what: move what, plain: move plain, rows: 1 })
+            match s {
+                .Compute { items } => {
+                    let what: str = r.named("compute ${std.text.join([e.describe() for (_, e) in items], ", ")}")
+                    let plain: str = r.named("compute ${std.text.join([e.outline() for (_, e) in items], ", ")}")
+                    r.profile[last].stages.push(exec.Stage { what: move what, plain: move plain, rows: 1 })
+                }
+                .Filter { all } => {
+                    let what: str = r.named("filter ${describe_all(all)}")
+                    let plain: str = r.named("filter ${std.text.join([e.outline() for e in all], " and ")}")
+                    r.profile[last].stages.push(exec.Stage { what: move what, plain: move plain, rows: 1 })
+                }
+                _ => {}
             }
         }
     }
@@ -963,17 +1022,37 @@ priv fn lower_apart(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) 
     out
 }
 
+/// Zero-clone visitor collecting scanned table numbers and un-materialized shared references.
+priv struct TableNoteVisitor {
+    priv to: Vec<u64>,
+    priv pending: Vec<u64>,
+}
+
+impl PlanVisitor for TableNoteVisitor {
+    fn node(mut v: Self, p: Plan) -> bool {
+        if p is .Scan { table, .. } { if !v.to.contains(table) { v.to.push(table) } }
+        if p is .Shared { query, .. } {
+            if !v.pending.contains(query) { v.pending.push(query) }
+            return false
+        }
+        visit_inputs(p, mut v)
+    }
+}
+
 /// Adds the tables that `p` reads to `to`, but for those that shared queries `made` already hold. Those in `seen` were
 /// looked at, as each can read the one before twice.
 priv fn note_tables(p: Plan, shared: Vec<Plan>, made: Vec<Option<u64>>, mut seen: Vec<u64>, mut to: Vec<u64>) {
-    if p is .Scan { table, .. } { if !to.contains(table) { to.push(table) } }
-    if p is .Shared { query, .. } {
-        if made[query] is .None && !seen.contains(query) {
-            seen.push(query)
-            note_tables(shared[query], shared, made, mut seen, mut to)
+    let v = TableNoteVisitor { to: std.mem.take<Vec<u64>>(mut to), pending: [] }
+    let _ = v.node(p)
+    while v.pending.len() > 0 {
+        let q: u64 = v.pending[v.pending.len() - 1]
+        v.pending.truncate(v.pending.len() - 1)
+        if made[q] is .None && !seen.contains(q) {
+            seen.push(q)
+            let _ = v.node(shared[q])
         }
     }
-    for i in p.inputs() { note_tables(i, shared, made, mut seen, mut to) }
+    to = move v.to
 }
 
 /// Adds the tables that the sides of the `UNION ALL` in `p` read whichever rows the joins in them find. A table that is
@@ -981,7 +1060,11 @@ priv fn note_tables(p: Plan, shared: Vec<Plan>, made: Vec<Option<u64>>, mut seen
 priv fn note_unspared(p: Plan, mut to: Vec<u64>) {
     match p {
         .Scan { table, .. } => { if !to.contains(table) { to.push(table) } },
-        .Set { .. } | .Project { .. } | .Aggregate { .. } => { for i in p.inputs() { note_unspared(i, mut to) } },
+        .Set { left, right, .. } => {
+            note_unspared(left, mut to)
+            note_unspared(right, mut to)
+        }
+        .Project { input, .. } | .Aggregate { input, .. } => { note_unspared(input, mut to) },
         .Region { inner: reg } => {
             if reg.hung.len() > 0 { return }
             for i in 0..reg.parts.len() {
@@ -997,7 +1080,9 @@ priv fn note_unspared(p: Plan, mut to: Vec<u64>) {
 priv fn lower_one(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    if (p is .Set { .. } | .Region { .. } | .Join { .. }) && r.opt.takes(.Together) && ks.len() == 0 { return lower_by_kind(mut r, grouped_together(mut r, p, pool)?, ks, pool)? }
+    if (p is .Set { .. } | .Region { .. } | .Join { .. }) && r.opt.takes(.Together) && ks.len() == 0 {
+        if has_together_work(r, p) { return lower_by_kind(mut r, grouped_together(mut r, p, pool)?, ks, pool)? }
+    }
     lower_by_kind(mut r, p, ks, pool)?
 }
 
@@ -1964,11 +2049,15 @@ priv fn joined(mut r: Runner, move probe: Pipe, move build: Pipe, ids: Vec<u64>,
         if use_sum_key {
             if split_sum_eq(r, e, ids, build_table) is .Some((pk, bk)) {
                 mine.push(move pk)
-                let old: Option<u64> = .None
-                for (x, ex) in new { if ex == bk { old = .Some(x) } }
-                let id: u64 = old ?? new_id(mut r, bk.typ)
-                if old is .None { new.push((id, move bk)) }
-                theirs.push(id)
+                if bk.op == .Col {
+                    theirs.push(bk.v.to_u64())
+                } else {
+                    let old: Option<u64> = .None
+                    for (x, ex) in new { if ex == bk { old = .Some(x) } }
+                    let id: u64 = old ?? new_id(mut r, bk.typ)
+                    if old is .None { new.push((id, move bk)) }
+                    theirs.push(id)
+                }
                 late_residual.push(e.clone())
                 continue
             }
