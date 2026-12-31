@@ -1,0 +1,338 @@
+/// Unit tests for shared decoded dictionaries across split row groups:
+/// - local multi-worker sharing and cached filter verdicts (including single-code equality),
+/// - damaged dictionary pages in split row groups (no hang, identical error on every piece),
+/// - cancellation while a dictionary is decoding (waiters wake promptly),
+/// - small `--memory` bypass and exact memory return to `pool.pages[0]`,
+/// - remote split row groups requesting the dictionary page at most once.
+namespace scan
+
+/// Builds a single-row-group Parquet file with one large ZSTD-compressed `BIGINT` dictionary
+/// (`>= SHARED_DICT_MIN` compressed bytes) and one large ZSTD-compressed `VARCHAR` dictionary,
+/// split across multiple data pages so `split_unit` cuts it across workers.
+priv fn large_dict_parquet(rows: u64, distinct: u64) -> Vec<u8> fails { pqwrite.WriteError } {
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "k", typ: .Long, required: true, initial: .Null, nested: [] },
+        tabular.Field { id: 2, name: "s", typ: .Text, required: true, initial: .Null, nested: [] },
+    ]
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let opt = pqwrite.Options {
+        codec: .Zstd,
+        page_rows: 4096,
+        deltas: false,
+        dict_bytes: 16_777_216,
+        dict_values: 1_048_576,
+    }
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let ks: Vec<i64> = Vec.with_capacity(rows)
+    let ss: Vec<i64> = Vec.with_capacity(rows)
+    for i in 0..rows {
+        let code: u64 = i.wrapping_mul(2654435761) % distinct
+        let v: i64 = (code.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 24).to_i64()
+        ks.push(v)
+        let tag: str = "key_${code}_${v & 0xffff}"
+        ss.push(words.intern(std.bytes.of_str(tag)).to_i64())
+    }
+    let c0: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[0], pqwrite.Entries { rows: rows, vals: move ks }, words, opt, mut sc)?
+    let c1: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[1], pqwrite.Entries { rows: rows, vals: move ss }, words, opt, mut sc)?
+    let cols: Vec<pqwrite.Chunk> = []
+    cols.push(move c0)
+    cols.push(move c1)
+    f.add_group(s, rows, cols, opt)
+    f.finish(s, opt)
+    f.take()
+}
+
+@derive(Copy)
+priv struct SumSink {
+    priv count: u64 = 0,
+    priv sum: i64 = 0,
+}
+
+impl Sink<()> for SumSink {
+    fn batch(mut s: Self, _shared: (), b: Batch, _names: [parquet.StrTable]) {
+        for r in 0..b.n {
+            if b.sel.len() == 0 || ((b.sel[r >> 6] >> (r & 63)) & 1) != 0 {
+                s.count += 1
+                s.sum += b.ints[0][r]
+            }
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, move _theirs: Vec<parquet.StrTable>) {
+        let o: SumSink = move other
+        s.count += o.count
+        s.sum += o.sum
+    }
+    fn fork(_s: Self) -> Self { SumSink {} }
+}
+
+priv fn sum_of_key(rows: u64, distinct: u64) -> (i64, i64, str) {
+    let total: i64 = 0
+    let target_v: i64 = 0
+    let target_s: str = ""
+    for i in 0..rows {
+        let code: u64 = i.wrapping_mul(2654435761) % distinct
+        let v: i64 = (code.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 24).to_i64()
+        total += v
+        if code == 42 {
+            target_v = v
+            target_s = "key_42_${v & 0xffff}"
+        }
+    }
+    (total, target_v, target_s)
+}
+
+test "split row group shares decoded dictionaries, caches verdicts, and returns counted memory" {
+    let rows: u64 = 49_152
+    let distinct: u64 = 8_000
+    let bytes: Vec<u8> = large_dict_parquet(rows, distinct)?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    let d0: u64 = parquet.dictionary_length(meta, 0, 0) ?? 0
+    let d1: u64 = parquet.dictionary_length(meta, 0, 1) ?? 0
+    assert d0 >= SHARED_DICT_MIN
+    assert d1 >= SHARED_DICT_MIN
+
+    let (want_sum, target_v, target_s) = sum_of_key(rows, distinct)
+    let target_hits: u64 = 0
+    for i in 0..rows { if (i.wrapping_mul(2654435761) % distinct) == 42 { target_hits += 1 } }
+    assert target_hits > 0
+
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-shared-dict-ok-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/data.parquet"
+        std.sys.Fs.write(path, bytes)?
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig { cache_bytes: 33_554_432 }, 4)?
+        defer pool.close()
+        let room_before: u64 = pool.pages[0].room()
+
+        // 1) Full scan across 4 workers.
+        let spec_all = ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "s", kind: .Str }], ranges: [] }
+        let p_all: Plan = Plan.new([DataFile { url: "file://$path", size: bytes.len() }], spec_all, ScanOptions { workers: 4, memory: 67_108_864, payloads: 67_108_864 })
+        let res_all: ScanResult<SumSink> = run_plan<(), SumSink>(move p_all, pool, (), SumSink {})?
+        assert res_all.sink.count == rows
+        assert res_all.sink.sum == want_sum
+
+        // 2) Single-code integer equality hit.
+        let spec_eq = ScanSpec {
+            columns: [Column { field_id: 1, name: "k", kind: .Int }],
+            ranges: [IntRange { col: 0, lo: target_v, hi: target_v }],
+        }
+        let p_eq: Plan = Plan.new([DataFile { url: "file://$path", size: bytes.len() }], spec_eq, ScanOptions { workers: 4, memory: 67_108_864, payloads: 67_108_864 })
+        let res_eq: ScanResult<SumSink> = run_plan<(), SumSink>(move p_eq, pool, (), SumSink {})?
+        assert res_eq.sink.count == target_hits
+        assert res_eq.sink.sum == target_v * target_hits.to_i64()
+
+        // 3) Single-code VARCHAR equality hit.
+        let spec_seq = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "k", kind: .Int },
+                Column { field_id: 2, name: "s", kind: .Str, one_of: [std.bytes.of_str(target_s)] },
+            ],
+            ranges: [],
+        }
+        let p_seq: Plan = Plan.new([DataFile { url: "file://$path", size: bytes.len() }], spec_seq, ScanOptions { workers: 4, memory: 67_108_864, payloads: 67_108_864 })
+        let res_seq: ScanResult<SumSink> = run_plan<(), SumSink>(move p_seq, pool, (), SumSink {})?
+        assert res_seq.sink.count == target_hits
+        assert res_seq.sink.sum == target_v * target_hits.to_i64()
+
+        // 4) Non-matching VARCHAR equality (pruned by shared verdict).
+        let spec_miss = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "k", kind: .Int },
+                Column { field_id: 2, name: "s", kind: .Str, one_of: [std.bytes.of_str("key_999999_none")] },
+            ],
+            ranges: [],
+        }
+        let p_miss: Plan = Plan.new([DataFile { url: "file://$path", size: bytes.len() }], spec_miss, ScanOptions { workers: 4, memory: 67_108_864, payloads: 67_108_864 })
+        let res_miss: ScanResult<SumSink> = run_plan<(), SumSink>(move p_miss, pool, (), SumSink {})?
+        assert res_miss.sink.count == 0
+
+        // All counted shared-dictionary memory must have been returned cleanly.
+        assert pool.pages[0].room() == room_before
+    }
+}
+
+test "damaged dictionary page in split row group fails every piece with the same error and never hangs" {
+    let bytes: Vec<u8> = large_dict_parquet(49_152, 8_000)?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    let .Some(cm) = meta.row_groups[0].columns[0].meta_data else { fail ScanError.Cancelled }
+    let dict_off: u64 = (cm.dictionary_page_offset ?? 0).to_u64()
+    let dict_len: u64 = parquet.dictionary_length(meta, 0, 0) ?? 0
+    assert dict_off > 0 && dict_len >= SHARED_DICT_MIN
+
+    // Corrupt the middle of the ZSTD dictionary page payload.
+    let mid: u64 = dict_off + dict_len / 2
+    for i in 0..32u64 { bytes[mid + i] = bytes[mid + i] ^ 0xff }
+
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-shared-dict-bad-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/data.parquet"
+        std.sys.Fs.write(path, bytes)?
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig { cache_bytes: 16_777_216 }, 4)?
+        defer pool.close()
+        let room_before: u64 = pool.pages[0].room()
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [] }
+        let p: Plan = Plan.new([DataFile { url: "file://$path", size: bytes.len() }], spec.clone(), ScanOptions { workers: 4, memory: 67_108_864, payloads: 67_108_864 })
+        let res: Result<ScanResult<SumSink>, ScanError> = try run_plan<(), SumSink>(move p, pool, (), SumSink {})
+        assert res is .Err(.Parquet { .. })
+        assert pool.pages[0].room() == room_before
+
+        // Verify two sibling pieces sharing the same GroupDicts slot both observe the exact same parquet.Error.
+        let plan: Plan = Plan.new([DataFile { url: "file://$path", size: bytes.len() }], spec, ScanOptions { workers: 4, memory: 67_108_864, payloads: 67_108_864 })
+        let stats = ScanStats {}
+        let at_all: objstore.ReadPlan = objstore.ReadPlan.identity(bytes.len())
+        let units: Vec<Unit> = plan_units(0, plan.files[0], bytes.len(), meta, bytes, at_all, plan.spec, plan.sets, plan.opt, mut stats)?
+        assert units.len() == 1
+        let parts: Vec<Unit> = split_unit(units[0].clone(), 4, false)
+        assert parts.len() >= 2
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new(start_state(plan)?)
+        let _ = register_split_dicts(lock, mut parts, 0)
+        assert parts[0].shared_dicts != NO_SHARED_DICTS
+        let src = parquet.Source { bytes: bytes, verify: .Always, kept: pool.pages, read_now: true }
+        let cs0 = parquet.CursorStats {}
+        let cs1 = parquet.CursorStats {}
+        let r0: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[0], .Whole, 0, src, at_all, src, at_all, mut cs0)
+        let r1: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[1], .Whole, 0, src, at_all, src, at_all, mut cs1)
+        let e0: Option<parquet.Error> = match move r0 { .Ok(h) => { drop_held_dicts(move h); .None }, .Err(e) => .Some(e) }
+        let e1: Option<parquet.Error> = match move r1 { .Ok(h) => { drop_held_dicts(move h); .None }, .Err(e) => .Some(e) }
+        assert e0 is .Some(_)
+        assert e0 == e1
+        release_state_with(lock.into_inner(), pool.pages)
+        assert pool.pages[0].room() == room_before
+    }
+}
+
+test "cancelling while a shared dictionary slot is decoding wakes waiters promptly without hanging" {
+    let bytes: Vec<u8> = large_dict_parquet(49_152, 8_000)?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    let spec = ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [] }
+    let plan: Plan = Plan.new([DataFile { url: "file:///tmp/cancel-sim.parquet", size: bytes.len() }], spec, ScanOptions { workers: 4, memory: 67_108_864, payloads: 67_108_864 })
+    let stats = ScanStats {}
+    let at_all: objstore.ReadPlan = objstore.ReadPlan.identity(bytes.len())
+    let units: Vec<Unit> = plan_units(0, plan.files[0], bytes.len(), meta, bytes, at_all, plan.spec, plan.sets, plan.opt, mut stats)?
+    let parts: Vec<Unit> = split_unit(units[0].clone(), 2, false)
+    assert parts.len() == 2
+
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig { cache_bytes: 16_777_216 }, 4)?
+        defer pool.close()
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new(start_state(plan)?)
+        let gid: u64 = register_split_dicts(lock, mut parts, 0)
+        assert gid != NO_SHARED_DICTS
+
+        // Put column 0 into `.Decoding` as if another worker is mid-decode.
+        let .Some(g) = lookup_group_dicts(lock, gid) else {
+            release_state_with(lock.into_inner(), pool.pages)
+            fail ScanError.Cancelled
+        }
+        g.with(|gd: GroupDicts| { gd.mu.with(|mut slots: Vec<DictSlot>| { slots[0].kind = .Decoding }) })
+        drop_group_dicts(move g)
+
+        // Cancel the scan; `give_up` wakes all dictionary waiters.
+        pool.stop()
+        give_up(lock, .Cancelled)
+
+        // A sibling piece calling `prepare_shared_dicts` returns promptly with no hang and empty held dicts.
+        let src = parquet.Source { bytes: bytes, verify: .Never, kept: pool.pages, read_now: true }
+        let cs = parquet.CursorStats {}
+        let res: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[1], .Whole, 0, src, at_all, src, at_all, mut cs)
+        release_state_with(lock.into_inner(), pool.pages)
+        let held: HeldDicts = res?
+        assert held.dicts.len() == 0
+        drop_held_dicts(move held)
+    }
+}
+
+test "small --memory bypasses shared dictionary caching cleanly and returns all memory" {
+    let rows: u64 = 49_152
+    let distinct: u64 = 8_000
+    let bytes: Vec<u8> = large_dict_parquet(rows, distinct)?
+    let (want_sum, _, _) = sum_of_key(rows, distinct)
+
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-shared-dict-mem-${std.Uuid.v4()?.text()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/data.parquet"
+        std.sys.Fs.write(path, bytes)?
+
+        // Very small page/query budget so `reserve_dict_mem` hits its cap and exercises `.Bypass`.
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig { cache_bytes: 65_536 }, 4)?
+        defer pool.close()
+        let room_before: u64 = pool.pages[0].room()
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "s", kind: .Str }], ranges: [] }
+        let p: Plan = Plan.new([DataFile { url: "file://$path", size: bytes.len() }], spec, ScanOptions { workers: 4, memory: 65_536, payloads: 65_536 })
+        let res: ScanResult<SumSink> = run_plan<(), SumSink>(move p, pool, (), SumSink {})?
+        assert res.sink.count == rows
+        assert res.sink.sum == want_sum
+        assert pool.pages[0].room() == room_before
+    }
+}
+
+test "remote split row group requests the dictionary page at most once" {
+    let rows: u64 = 49_152
+    let distinct: u64 = 8_000
+    let bytes: Vec<u8> = large_dict_parquet(rows, distinct)?
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    let .Some(cm) = meta.row_groups[0].columns[0].meta_data else { fail ScanError.Cancelled }
+    let dict_off: u64 = (cm.dictionary_page_offset ?? 0).to_u64()
+    let dict_len: u64 = parquet.dictionary_length(meta, 0, 0) ?? 0
+    assert dict_off > 0 && dict_len >= SHARED_DICT_MIN
+
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, SimHost } {
+        let cfg: objstore.StoreConfig = sim_config(73)
+        cfg.cache_bytes = 16_777_216
+        let bodies: Map<str, Vec<u8>> = Map.new()
+        bodies.insert("/b/dict.parquet", bytes.clone())
+        let store: SimStore = open_sim_store(bodies, Map.new(), Map.new()) catch { _ => fail ScanError.Cancelled }
+        let pool: objstore.Pool = objstore.Pool.open(cfg, 4)?
+        defer pool.close()
+
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [] }
+        let plan: Plan = Plan.new(
+            [DataFile { url: "s3://b/dict.parquet", size: bytes.len() }],
+            spec,
+            ScanOptions { workers: 4, memory: 67_108_864, payloads: 67_108_864 },
+        )
+        let stats = ScanStats {}
+        let at_all: objstore.ReadPlan = objstore.ReadPlan.identity(bytes.len())
+        let units: Vec<Unit> = plan_units(0, plan.files[0], bytes.len(), meta, bytes, at_all, plan.spec, plan.sets, plan.opt, mut stats)?
+        assert units.len() == 1
+        let parts: Vec<Unit> = split_unit(units[0].clone(), 4, false)
+        assert parts.len() == 4
+
+        let lock: std.sync.Mutex<State> = std.sync.Mutex.new(start_state(plan)?)
+        let _ = register_split_dicts(lock, mut parts, 0)
+        // Check `want_again_remote` across all 4 sibling pieces: only the first claims the dictionary page.
+        let dict_end: u64 = dict_off + dict_len
+        let dict_requests: u64 = 0
+        for p in parts {
+            let claimed: Vec<u64> = []
+            let wanted: Vec<objstore.Range> = []
+            want_again_remote(lock, pool, "s3://b/dict.parquet", p, 0, mut claimed, mut wanted)
+            let overlaps: bool = false
+            for r in wanted {
+                if r.off < dict_end && r.off + r.len > dict_off { overlaps = true }
+            }
+            if overlaps { dict_requests += 1 }
+        }
+        assert dict_requests == 1
+        release_state_with(lock.into_inner(), pool.pages)
+
+        // Drive a full remote scan over SimStore and verify exact rows + single dictionary GET.
+        let (ids, end, _, _) = drive_sim_plan(move plan, pool, mut store)?
+        assert end.open == 0 && ids.len() == rows
+        let sim_dict_gets: u64 = 0
+        for (from, to) in store.asked_ranges {
+            if from < dict_end && to > dict_off { sim_dict_gets += 1 }
+        }
+        assert sim_dict_gets == 1
+    }
+}

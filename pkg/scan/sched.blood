@@ -280,6 +280,8 @@ priv struct Run {
     priv due: u64 = 0,
     /// The bytes it needed so far, from the store or from memory.
     priv read: u64 = 0,
+    /// Columns whose remote dictionary page fetch this run claimed in `GroupDicts` (`.Fetching`).
+    priv claimed_dicts: Vec<u64> = [],
 }
 
 /// Payload bytes of units that were filtered, and how many of them the survivors needed.
@@ -361,6 +363,12 @@ priv struct State {
     priv workers: u64 = 1,
     /// With [[ScanSpec.emit_ordered]], which row groups are done.
     priv settled: Settled = Settled.new(0),
+    /// Shared decoded dictionaries for active split row groups of this scan (no cross-query cache).
+    priv dict_bank: Option<DictBank> = .None,
+    /// Remote pieces that landed while a sibling piece is still fetching their shared dictionary page.
+    priv dict_wait: Vec<Run> = [],
+    /// Remote pieces released from `dict_wait` once their shared dictionary page landed.
+    priv dict_ready: Vec<Run> = [],
 }
 
 priv struct Waiting {
@@ -387,6 +395,8 @@ priv enum Job {
     Again(Run)
     /// The columns of a unit that its filters didn't need. There is room for them now.
     Payload(Run)
+    /// A remote piece whose sibling finished fetching its shared dictionary page.
+    DictReady(Run)
     Errand(Errand)
     /// Nothing to start now, but fetches or other workers may bring more.
     Wait
@@ -611,10 +621,18 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     out?
 }
 
-/// Releases any shared atomic held by `s`.
+/// Releases any shared atomic and shared decoded dictionaries held by `s`.
 priv fn release_state(move s: State) {
-    let State { bar_gen, .. } = move s
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move k: pages.Cache| { k.close() }) }
+    release_state_with(move s, none.view_linear())
+}
+
+/// [[release_state]], returning any remaining shared-dictionary memory to `kept`.
+priv fn release_state_with(move s: State, kept: [pages.Cache]) {
+    let State { bar_gen, dict_bank, .. } = move s
     if move bar_gen is .Some(g) { std.sync.Shared.release_atomic<u64>(move g) }
+    if move dict_bank is .Some(b) { drop_dict_bank(move b, kept) }
 }
 
 /// Like [[run_plans]], returning any shared-page mappings that sinks still refer to in `out_maps`.
@@ -628,7 +646,7 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
         match try start_state(p) {
             .Ok(s) => states.push_linear(move s),
             .Err(e) => {
-                states.drain_with(|move x: State| { release_state(move x) })
+                states.drain_with(|move x: State| { release_state_with(move x, pool.pages) })
                 fail e
             }
         }
@@ -724,7 +742,7 @@ pub fn run_plans_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Sharea
         pool.progress.give_up(files + e.barred, std.u64.saturating_sub(e.open, files))
         if failed is .None && e.error is .Some(x) { failed = .Some(x.clone()) }
         end_barred.push(e.barred)
-        release_state(move e)
+        release_state_with(move e, pool.pages)
         ei += 1
     })
     if failed is .Some(x) {
@@ -954,7 +972,10 @@ priv fn step<C, S: Sink<C>>(
 ) -> Step needs { std.sys.Fs, objstore.Host } {
     if plan.spec.brief && w.sink.full(shared) {
         // This worker's requests are dropped when it leaves, so the others must not wait for them.
-        lock.with(|mut s: State| { s.enough = true })
+        lock.with(|mut s: State| {
+            s.enough = true
+            wake_all_dicts(s.dict_bank)
+        })
         stop_net_ahead(net)
         pool.crew.wake_all()
         return .Over
@@ -962,7 +983,10 @@ priv fn step<C, S: Sink<C>>(
     let bar: Option<i64> = if plan.spec.order is .Some(o) { share_bar(mut w, shared, lock, o, plan.spec.columns[o.col].kind == .Str) } else if plan.spec.line() is .Some(o) { share_bar(mut w, shared, lock, o, false) } else { .None }
     if bar is .Some(b) && plan.spec.order is .Some(_) && places_kept(plan).0 > b {
         // Its filters leave nothing before the bar, whatever the files hold.
-        lock.with(|mut s: State| { s.enough = true })
+        lock.with(|mut s: State| {
+            s.enough = true
+            wake_all_dicts(s.dict_bank)
+        })
         stop_net_ahead(net)
         pool.crew.wake_all()
         return .Over
@@ -992,7 +1016,7 @@ priv fn step<C, S: Sink<C>>(
         let done: bool = was_open && s.open == 0
         let wake_c: bool = !done && pruned > 0 && (s.in_line.len() > 0 || s.put_off.len() > 0 || (!s.warm && (s.ready.len() > 0 || s.open > std.u64.saturating_sub(s.begun, s.past))))
         let ready_more: u64 = if s.warm { s.ready.len() + s.ranges.len() } else { 0 }
-        let wake_n: u64 = if s.landed.len() > 0 { 1 } else if ready_more == 0 { 0 } else if lift_going { std.num.min(ready_more, pool.workers()) } else { 1 }
+        let wake_n: u64 = if s.landed.len() + s.dict_ready.len() > 0 { 1 } else if ready_more == 0 { 0 } else if lift_going { std.num.min(ready_more, pool.workers()) } else { 1 }
         let skipped: Vec<u64> = if s.barred_files.len() > 0 { std.mem.take(mut s.barred_files) } else { [] }
         (move j, wake_n, wake_c, s.waiting.len() > 0, done, now, pruned, move skipped)
     })
@@ -1002,6 +1026,7 @@ priv fn step<C, S: Sink<C>>(
     w.now = now
     if pruned_now > 0 {
         w.stats.past_bar += pruned_now
+        flush_freed_dict_mem(lock, pool)
         for _ in 0..pruned_now { pool.progress.finish(0) }
     }
     if !(job is .Done | .Wait) { rouse(mut net, pool.crew) }
@@ -1026,9 +1051,14 @@ priv fn step<C, S: Sink<C>>(
             try { read_rest(mut w, shared, mut io, mut net, lock, plan, pool, move r)? } catch { e => abort_scan(lock, pool.crew, e) }
         }
         .Payload(r) => {
+            let run_p: Run = move r
+            let url: str = plan.src[run_p.u.file].at.clone()
+            let wanted: Vec<objstore.Range> = payload_of_remote(lock, pool, url, run_p.u, run_p.early.at, mut run_p.claimed_dicts)
+            try { read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move run_p, wanted)? } catch { e => abort_scan(lock, pool.crew, e) }
+        }
+        .DictReady(r) => {
             let url: str = plan.src[r.u.file].at.clone()
-            let wanted: Vec<objstore.Range> = payload_of(pool, url, r.u, r.early.at)
-            try { read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move r, wanted)? } catch { e => abort_scan(lock, pool.crew, e) }
+            try { run_landed(mut w, shared, mut io, mut net, lock, url, plan, pool, move r)? } catch { e => abort_scan(lock, pool.crew, e) }
         }
         .Errand(e) => {
             match move e {
@@ -1072,29 +1102,31 @@ priv fn step<C, S: Sink<C>>(
         .Unit(next) => {
             let whole: Unit = move next
             let rank: u64 = whole.seq_rank
+            let dict_id: u64 = whole.shared_dicts
             if bar is .Some(b) && plan.spec.order is .Some(o) && !within_bar(mut whole, o, b, w.bar_text, w.shut) {
                 w.stats.past_bar += 1
-                close_unit(lock, pool, closing(mut w, rank), 0, 0)
+                close_unit(lock, pool, closing(mut w, rank), 0, 0, false, dict_id)
                 return .Ran
             }
             if bar is .Some(b) && plan.spec.in_order {
                 cut_line(mut whole, b, 0)
                 if b < whole.first || whole.avro is .None && !any_live(whole.live, 0, whole.rows) {
                     w.stats.past_bar += 1
-                    close_unit(lock, pool, closing(mut w, rank), 0, 0)
+                    close_unit(lock, pool, closing(mut w, rank), 0, 0, false, dict_id)
                     return .Ran
                 }
             }
             let piece: Option<Unit> = if start == std.u64.MAX { .Some(move whole) } else if full_speed(plan, whole, bar) { .Some(move whole) } else { first_piece(lock, pool, move whole, plan.spec.order) }
             let .Some(u) = move piece else {
-                close_unit(lock, pool, closing(mut w, rank), 0, 0)
+                close_unit(lock, pool, closing(mut w, rank), 0, 0, false, dict_id)
                 return .Ran
             }
             let from: view Source = plan.src[u.file]
             try {
                 if plan.files[u.file].format == .Positions {
+                    let u_dict: u64 = u.shared_dicts
                     if u.avro is .Some(p) { run_positions(mut w, shared, plan, u.file, p)? }
-                    close_unit(lock, pool, closing(mut w, rank), 0, 0)
+                    close_unit(lock, pool, closing(mut w, rank), 0, 0, false, u_dict)
                 } else if from.local {
                     run_local(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
                 } else {
@@ -1163,6 +1195,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     // before it is decoded is up to the memory budget.
     let ask: bool = !helper && !s.warm && plan.spec.order is .None && start == std.u64.MAX && share && s.memory < memory && s.ready.len() > 0
     if !ask && plan.spec.emit_ordered { landed_last(mut s, turn) }
+    if !ask { if s.dict_ready.try_pop() is .Some(r) { return .DictReady(move r) } }
     if !ask { if take_landed(mut s.landed, leave) is .Some(p) {
         s.rows_queued = std.u64.saturating_sub(s.rows_queued, parked_rows(p))
         return .Landed(move p)
@@ -1406,6 +1439,7 @@ priv fn prune_ready(mut s: State, o: ScanOrder, bar: i64, text: [u8], shut: bool
     for i in 0..s.ready.len() {
         if past_order_bar(s.ready[i], o, bar, text, shut) {
             s.settled.done(s.ready[i].seq_rank)
+            release_group_dict_state(mut s, s.ready[i].shared_dicts)
             dropped_rows += s.ready[i].counted_rows
             dropped += 1
         } else {
@@ -1434,6 +1468,7 @@ priv fn prune_ready(mut s: State, o: ScanOrder, bar: i64, text: [u8], shut: bool
 priv fn give_up(lock: std.sync.Mutex<State>, e: ScanError) {
     lock.with(|mut s: State| {
         if s.error is .None && !s.enough { s.error = .Some(e.clone()) }
+        wake_all_dicts(s.dict_bank)
     })
 }
 
@@ -1462,14 +1497,17 @@ priv fn finish(lock: std.sync.Mutex<State>, rank: u64, bytes: u64, paid: bool) {
 }
 
 /// [[finish]], which progress bars see, as well as that the unit took `read` bytes.
-priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, rank: u64, bytes: u64, read: u64, paid: bool = false) {
-    let (done, wake_c, wake_any): (bool, bool, bool) = lock.with(|mut s: State| -> (bool, bool, bool) {
+priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, rank: u64, bytes: u64, read: u64, paid: bool = false, dict_id: u64 = NO_SHARED_DICTS) {
+    let (done, wake_c, wake_any, freed_dict): (bool, bool, bool, u64) = lock.with(|mut s: State| -> (bool, bool, bool, u64) {
         finish_state(mut s, rank, bytes, paid)
+        release_group_dict_state(mut s, dict_id)
+        let freed: u64 = take_freed_dict_mem(mut s)
         let done: bool = s.open == 0
         let wake_c: bool = !done && (s.in_line.len() > 0 || s.put_off.len() > 0 || (!s.warm && (s.ready.len() > 0 || s.open > std.u64.saturating_sub(s.begun, s.past))))
         let wake_any: bool = !done && !wake_c && s.warm && (s.ready.len() > 0 || s.ranges.len() > 0)
-        (done, wake_c, wake_any)
+        (done, wake_c, wake_any, freed)
     })
+    if freed_dict > 0 && pool.pages.len() > 0 { pool.pages[0].give(freed_dict) }
     pool.progress.finish(read)
     if done { pool.crew.wake_all() } else if wake_c { pool.crew.wake_caller() } else if wake_any { pool.crew.wake() }
 }
@@ -1530,6 +1568,7 @@ priv fn first_piece(lock: std.sync.Mutex<State>, pool: objstore.Pool, move u: Un
         if n < want * 2 { return .Some(move u) }
         parts = split_unit(move u, n / want + 1, true)
     }
+    if parts.len() > 1 { let _ = register_split_dicts(lock, mut parts, 0) }
     for p in mut parts { p.counted_rows = live_count(p) }
     parts.reverse()
     let first: Option<Unit> = parts.try_pop()
@@ -2268,6 +2307,7 @@ priv fn queue_units_local<C, S: Sink<C>>(
         let parts: u64 = std.num.max(parts_of(n, part), std.num.min(want, n / least + 1))
         let cut: Vec<Unit> = split_within(move u, parts, std.u64.MAX)
         let was_split: bool = cut.len() > 1
+        if was_split { let _ = register_split_dicts(lock, mut cut, 0) }
         make_room(mut queue, cut.len())
         for p in move cut {
             let q: Unit = move p
@@ -2353,6 +2393,7 @@ priv fn queue_units<C, S: Sink<C>>(
             for x in move whole { for y in move split_within(move x, std.num.max(plan.opt.workers / units_all, 2), n / 4) { cut.push(move y) } }
         }
         let was_split: bool = cut.len() > 1
+        if was_split { let _ = register_split_dicts(lock, mut cut, 0) }
         make_room(mut queue, cut.len())
         for p in move cut {
             let q: Unit = move p
@@ -2368,25 +2409,39 @@ priv fn queue_units<C, S: Sink<C>>(
         let paged: u64 = pool.paged(from.at, plan.files[i].frozen)
         let from_file = parquet.Source { bytes: bytes, verify: always(plan), kept: pool.pages }
         let again: Vec<Unit> = []
+        let stop_inline: bool = false
         for u in move queue {
             let q: Unit = move u
+            if stop_inline {
+                lock.with(|mut s: State| { release_group_dict_state(mut s, q.shared_dicts) })
+                continue
+            }
             w.stats.early += 1
-            if plan.spec.brief && w.sink.full(shared) { break }
+            if plan.spec.brief && w.sink.full(shared) {
+                stop_inline = true
+                lock.with(|mut s: State| { release_group_dict_state(mut s, q.shared_dicts) })
+                continue
+            }
             // Rows come of it now, before it is counted below.
             if plan.spec.emit_ordered { lock.with(|mut s: State| {
                 s.settled.add(q.seq_rank, 1)
                 s.settled.done(q.seq_rank)
             }) }
-            let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[q.file].tallies, mut q, paged, from_file, at, from_file, at, .Whole, if plan.files[i].frozen && may_stop(plan, q) { .Some(lock) } else { .None }, maps, .Some(lock))
+            let ran: Result<(), parquet.Error> = try run_unit_shared(mut w, shared, plan, pool, lock, mut q, paged, from_file, at, from_file, at, .Whole, if plan.files[i].frozen && may_stop(plan, q) { .Some(lock) } else { .None }, maps, .Some(lock))
             if ran is .Err(e) {
                 if e != .DictionaryNotFetched { fail parquet_error(from.at, e) }
                 want_dictionaries(mut q)
                 again.push(move q)
             } else if q.left_at > 0 {
                 pool.data.keep(from.at, at, objstore.copy_of(bytes))
-                for x in move split_rest(q, q.left_at, q.pieces) { again.push(move x) }
+                let rest_parts: Vec<Unit> = split_rest(q, q.left_at, q.pieces)
+                if rest_parts.len() > 1 { let _ = register_split_dicts(lock, mut rest_parts, 0) }
+                for x in move rest_parts { again.push(move x) }
+            } else {
+                lock.with(|mut s: State| { release_group_dict_state(mut s, q.shared_dicts) })
             }
         }
+        flush_freed_dict_mem(lock, pool)
         queue = move again
     }
     push_queued_units(lock, plan, pool, i, move queue, raw_rows, last, at_end)
@@ -2522,14 +2577,16 @@ priv fn start_unit<C, S: Sink<C>>(
             let parts: u64 = cuts_for(lock, plan, r)
             if parts > 1 && l.with<bool>(|b: [u8], at: objstore.ReadPlan| -> bool { find_pages(mut r, b, at) }) {
                 let rank_u: u64 = r.seq_rank
+                let dict_u: u64 = r.shared_dicts
                 let cut: Vec<Unit> = split_unit(move r, parts, false)
                 if cut.len() > 1 {
+                    let _ = register_split_dicts(lock, mut cut, 0)
                     l.free()
                     return share_out(lock, pool, move cut)
                 }
                 if cut.try_pop() is .Some(one) { r = move one } else {
                     l.free()
-                    return close_unit(lock, pool, closing(mut w, rank_u), 0, 0)
+                    return close_unit(lock, pool, closing(mut w, rank_u), 0, 0, false, dict_u)
                 }
             }
             w.stats.early += 1
@@ -2547,7 +2604,7 @@ priv fn start_unit<C, S: Sink<C>>(
                 return
             }
             if r.left_at > 0 { return hand_on(lock, plan, pool, r, 0, false) }
-            return close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0)
+            return close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0, false, r.shared_dicts)
         }
         l.free()
     }
@@ -2589,12 +2646,13 @@ priv fn start_unit<C, S: Sink<C>>(
         }
     }
     let wanted: Vec<objstore.Range> = []
+    let claimed: Vec<u64> = []
     for c in 0..unit.columns.len() {
-        if !later || unit.columns[c].filter { want_again(pool, url, unit, c, mut wanted) }
+        if !later || unit.columns[c].filter { want_again_remote(lock, pool, url, unit, c, mut claimed, mut wanted) }
     }
     if later && cover >= 0.5 { add_beside(unit, mut wanted) }
     if later { w.stats.late += 1 } else { w.stats.early += 1 }
-    let run = Run { u: move unit, pass: if later { .Filter } else { .Whole }, early: nothing(), late: nothing(), held: 0 }
+    let run = Run { u: move unit, pass: if later { .Filter } else { .Whole }, early: nothing(), late: nothing(), held: 0, claimed_dicts: move claimed }
     read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move run, wanted)?
 }
 
@@ -2731,7 +2789,7 @@ priv fn run_kept<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, loc
         let ahead: Option<u64> = offer_ahead(lock, plan, pool, url, u, pass, paged, pages.homes)
         let ran: Result<(), parquet.Error> = pages.with<Result<(), parquet.Error>>(.Some(net.held.view_linear()), |lent: Option<parquet.Lent>| -> Result<(), parquet.Error> {
             let src = parquet.Source { bytes: b, verify: once(plan), kept: pool.pages, pinned: lent }
-            try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, pass, if may_stop(plan, u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
+            try run_unit_shared(mut w, shared, plan, pool, lock, mut u, paged, src, at, src, at, pass, if may_stop(plan, u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
         })
         withdraw_ahead(pool, ahead)
         pages.end(pool, url)
@@ -2789,10 +2847,33 @@ priv fn read_run<C, S: Sink<C>>(
         s.memory
     })
     w.stats.fetched_most = std.num.max(w.stats.fetched_most, all)
+    let dict_id: u64 = r.u.shared_dicts
     let p = Parked { into: move into, then: .Work { run: move r }, fill: move fill }
     // It is all in memory, or every column is missing from the file.
     if coming == 0 { return resume(mut w, shared, mut io, mut net, lock, plan, pool, move p)? }
-    fetch(mut io, mut net, lock, pool.crew, url, move p)?
+    fetch(mut io, mut net, lock, pool.crew, url, move p) catch { e => {
+        if dict_id != NO_SHARED_DICTS { wake_dict_waiters(lock, pool, plan, dict_id) }
+        fail e
+    } }
+}
+
+/// [[want_again]] for remote pieces of a split row group: claims `.Empty -> .Fetching` for at most
+/// one piece per column and omits `col.dict` from sibling fetches so the dictionary page is requested once.
+priv fn want_again_remote(lock: std.sync.Mutex<State>, pool: objstore.Pool, url: str, u: Unit, c: u64, mut claimed: Vec<u64>, mut out: Vec<objstore.Range>) needs { std.sys.Fs } {
+    let skip_dict: bool = claim_remote_dict(lock, u.shared_dicts, c, mut claimed)
+    let mine: Vec<objstore.Range> = []
+    let _ = want_column_ex(u, c, skip_dict, mut mine)
+    let col: view UnitColumn = u.columns[c]
+    if u.orc.len() > 0 {
+        for r in mine { out.push(r) }
+        return
+    }
+    let chunk = objstore.Range { off: col.start, len: col.len }
+    if mine.len() > 0 && !u.split && col.pages.len() > 0 && pool.data.stretches(url, chunk) >= WHOLE_AFTER && col.len <= pool.data.limit() / 4 && pool.data.missing(url, mine) > 0 {
+        out.push(chunk)
+        return
+    }
+    for r in mine { out.push(r) }
 }
 
 /// Pieces of a column chunk in memory from which on the rest of it is read whole. Queries that come
@@ -2823,10 +2904,11 @@ priv fn Plan.keeps(p: Plan, pool: objstore.Pool, file: u64) -> bool { p.files[fi
 /// Closes a unit whose bytes have been used, and keeps them in memory where another scan may want them.
 priv fn close_run(lock: std.sync.Mutex<State>, pool: objstore.Pool, url: str, plan: Plan, rank: u64, move run: Run) needs { std.sys.Fs, std.sys.Clock } {
     let r: Run = move run
+    if r.claimed_dicts.len() > 0 { release_remote_dicts(lock, pool, plan, r.u.shared_dicts, mut r.claimed_dicts) }
     let wanted: bool = plan.keeps(pool, r.u.file)
     if wanted && r.early.keep { pool.keep_read(url, r.early.at, move r.early.bytes) }
     if wanted && r.late.keep { pool.keep_read(url, r.late.at, move r.late.bytes) }
-    close_unit(lock, pool, rank, r.held, r.read, r.pass == .Deliver)
+    close_unit(lock, pool, rank, r.held, r.read, r.pass == .Deliver, r.u.shared_dicts)
 }
 
 /// Runs a part of an Avro, JSON or CSV file, and asks for more of it where its last block or row goes on.
@@ -2853,6 +2935,20 @@ priv fn run_landed<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str, plan: Plan, pool: objstore.Pool, move run: Run,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Run = move run
+    if r.claimed_dicts.len() > 0 {
+        publish_remote_dicts(lock, pool, plan, mut r, mut w.stats.cursors) catch { e => fail parquet_error(url, e) }
+    }
+    if r.u.shared_dicts != NO_SHARED_DICTS && has_fetching_dicts(lock, plan, r.u, r.pass) {
+        let gid: u64 = r.u.shared_dicts
+        let pass_r: Pass = r.pass
+        let u_check: Unit = r.u.clone()
+        let slot_r: Option<Run> = .Some(move r)
+        lock.with(|mut s: State| {
+            if std.mem.replace(mut slot_r, .None) is .Some(x) { s.dict_wait.push(move x) }
+        })
+        if !has_fetching_dicts(lock, plan, u_check, pass_r) { wake_dict_waiters(lock, pool, plan, gid) }
+        return
+    }
     let frozen: bool = plan.files[r.u.file].frozen
     let before: u64 = if r.pass == .Deliver { 0 } else { live_bytes(r.u, false) }
     let whole: bool = r.pass == .Whole
@@ -2870,9 +2966,9 @@ priv fn run_landed<C, S: Sink<C>>(
     defer withdraw_ahead(pool, ahead)
     let early = parquet.Source { bytes: r.early.bytes, verify: once(plan), kept: pool.pages }
     let ran: Result<(), parquet.Error> = if whole {
-        try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.u.file].tallies, mut r.u, paged, early, r.early.at, early, r.early.at, r.pass, .None, .Some(net.held.view_linear()), .Some(lock))
+        try run_unit_shared(mut w, shared, plan, pool, lock, mut r.u, paged, early, r.early.at, early, r.early.at, r.pass, .None, .Some(net.held.view_linear()), .Some(lock))
     } else {
-        try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.u.file].tallies, mut r.u, paged, early, r.early.at, parquet.Source { bytes: r.late.bytes, verify: once(plan), kept: pool.pages }, r.late.at, r.pass, if r.pass == .Filter && may_stop(plan, r.u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
+        try run_unit_shared(mut w, shared, plan, pool, lock, mut r.u, paged, early, r.early.at, parquet.Source { bytes: r.late.bytes, verify: once(plan), kept: pool.pages }, r.late.at, r.pass, if r.pass == .Filter && may_stop(plan, r.u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
     }
     tidy_held_maps(mut w, shared, mut net, net.held.len())
     if ran is .Err(e) {
@@ -2956,7 +3052,7 @@ priv fn run_shared<C, S: Sink<C>>(
         return start_unit(mut w, shared, mut io, mut net, lock, url, plan, pool, move r.u)?
     }
     if r.u.left_at > 0 { return hand_on(lock, plan, pool, r.u, r.held, paid) }
-    close_unit(lock, pool, closing(mut w, r.u.seq_rank), r.held, r.read, paid)
+    close_unit(lock, pool, closing(mut w, r.u.seq_rank), r.held, r.read, paid, r.u.shared_dicts)
 }
 
 /// Reads the bytes for a pass once more, this time with every dictionary. Nothing of the pass has run yet.
@@ -2969,7 +3065,7 @@ priv fn with_dictionaries<C, S: Sink<C>>(
     if plan.files[r.u.file].frozen && had.keep { pool.data.keep(url, had.at, std.mem.take(mut had.bytes)) }
     let wanted: Vec<objstore.Range> = []
     for c in 0..r.u.columns.len() {
-        if r.pass == .Whole || r.u.columns[c].filter == (r.pass == .Filter) { want_again(pool, url, r.u, c, mut wanted) }
+        if r.pass == .Whole || r.u.columns[c].filter == (r.pass == .Filter) { want_again_remote(lock, pool, url, r.u, c, mut r.claimed_dicts, mut wanted) }
     }
     read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move r, wanted)?
 }
@@ -2990,7 +3086,7 @@ priv fn read_rest<C, S: Sink<C>>(
     if plan.spec.order is .Some(o) { let _ = share_bar(mut w, shared, lock, o, plan.spec.columns[o.col].kind == .Str) }
     let early = parquet.Source { bytes: r.early.bytes, verify: once(plan), kept: pool.pages }
     let none = parquet.Source { bytes: [], kept: pool.pages }
-    run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.u.file].tallies, mut r.u, pool.paged(url, plan.keeps(pool, r.u.file)), early, r.early.at, none, r.late.at, .Again, .None, .Some(net.held.view_linear()), .Some(lock)) catch { e => fail parquet_error(url, e) }
+    run_unit_shared(mut w, shared, plan, pool, lock, mut r.u, pool.paged(url, plan.keeps(pool, r.u.file)), early, r.early.at, none, r.late.at, .Again, .None, .Some(net.held.view_linear()), .Some(lock)) catch { e => fail parquet_error(url, e) }
     tidy_held_maps(mut w, shared, mut net, net.held.len())
     w.stats.payload_avoided += before - live_bytes(r.u, false)
     if !any_live(r.u.live, 0, r.u.rows) { return close_run(lock, pool, url, plan, closing(mut w, r.u.seq_rank), move r) }
@@ -3002,12 +3098,13 @@ priv fn fetch_payload<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str, plan: Plan, pool: objstore.Pool, move run: Run,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Run = move run
-    let wanted: Vec<objstore.Range> = payload_of(pool, url, r.u, r.early.at)
+    let est: Vec<objstore.Range> = payload_of(pool, url, r.u, r.early.at)
     r.pass = .Deliver
-    for x in wanted { r.due += x.len }
+    for x in est { r.due += x.len }
     let slot: Option<Run> = .Some(move r)
     let ready: Option<Run> = lock.with(|mut s: State| -> Option<Run> { if std.mem.replace(mut slot, .None) is .Some(x) { reserve(mut s, move x, plan) } else { .None } })
     let .Some(r) = move ready else { return }
+    let wanted: Vec<objstore.Range> = payload_of_remote(lock, pool, url, r.u, r.early.at, mut r.claimed_dicts)
     read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move r, wanted)?
 }
 
@@ -3015,6 +3112,13 @@ priv fn fetch_payload<C, S: Sink<C>>(
 priv fn payload_of(pool: objstore.Pool, url: str, u: Unit, early: objstore.ReadPlan) -> Vec<objstore.Range> needs { std.sys.Fs } {
     let out: Vec<objstore.Range> = []
     for c in 0..u.columns.len() { if !u.columns[c].filter && !came_early(u, c, early) { want_again(pool, url, u, c, mut out) } }
+    out
+}
+
+/// [[payload_of]] for remote pieces, claiming shared dictionaries so each dictionary page is requested once.
+priv fn payload_of_remote(lock: std.sync.Mutex<State>, pool: objstore.Pool, url: str, u: Unit, early: objstore.ReadPlan, mut claimed: Vec<u64>) -> Vec<objstore.Range> needs { std.sys.Fs } {
+    let out: Vec<objstore.Range> = []
+    for c in 0..u.columns.len() { if !u.columns[c].filter && !came_early(u, c, early) { want_again_remote(lock, pool, url, u, c, mut claimed, mut out) } }
     out
 }
 
@@ -3241,6 +3345,7 @@ priv fn run_local_range<C, S: Sink<C>>(
             if f.frozen { local_recall_pages(mut net, mut u, f.url, pool) }
             if has_pages(u) { split_within(move u, parts, std.u64.MAX) } else { [move u] }
         } else { [move u] }
+        if cut.len() > 1 { let _ = register_split_dicts(lock, mut cut, 0) }
         for p in move cut {
             let q: Unit = move p
             drop_proven(mut q, plan.spec, mut w.stats)
@@ -3249,13 +3354,24 @@ priv fn run_local_range<C, S: Sink<C>>(
     }
     let idx: u64 = 0
     while idx < todo.len() {
-        if pool.stopped() { break }
+        if pool.stopped() {
+            lock.with(|mut s: State| {
+                while idx < todo.len() {
+                    release_group_dict_state(mut s, todo[idx].shared_dicts)
+                    idx += 1
+                }
+            })
+            flush_freed_dict_mem(lock, pool)
+            break
+        }
         let u: Unit = std.mem.replace<Unit>(mut todo[idx], empty_unit())
+        let u_dict: u64 = u.shared_dicts
         idx += 1
         let left: Option<Unit> = run_local_body(mut w, shared, mut net, from.at, plan, pool, lock, move u)?
         if move left is .Some(rest) {
             if idx < todo.len() {
                 let more: Vec<Unit> = split_rest(rest, rest.left_at, rest.pieces)
+                if more.len() > 1 { let _ = register_split_dicts(lock, mut more, 0) }
                 while idx < todo.len() {
                     more.push(std.mem.replace<Unit>(mut todo[idx], empty_unit()))
                     idx += 1
@@ -3265,6 +3381,10 @@ priv fn run_local_range<C, S: Sink<C>>(
                 hand_on(lock, plan, pool, rest, 0, false)
             }
             return
+        }
+        if u_dict != NO_SHARED_DICTS {
+            lock.with(|mut s: State| { release_group_dict_state(mut s, u_dict) })
+            flush_freed_dict_mem(lock, pool)
         }
     }
     close_unit(lock, pool, 0, 0, 0)
@@ -3553,7 +3673,7 @@ priv fn dict_note(mut net: Local, col: u64, pruned: bool) {
 /// chunks, or mapping the file. Checks the cheapest dictionary first and stops at the first that
 /// rules the row group out.
 priv fn pruned_by_dictionary<C, S: Sink<C>>(
-    mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, mut u: Unit, paged: u64,
+    mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut u: Unit, paged: u64,
 ) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     if u.hints.len() == 0 { return false }
     if net.dict_scan != net.scan {
@@ -3569,6 +3689,34 @@ priv fn pruned_by_dictionary<C, S: Sink<C>>(
         let col: view UnitColumn = u.columns[h.col]
         if col.missing || !col.used || !col.filter || col.spec.leveled || !is_filtered(plan.spec, h.col) { return false }
         if h.page.off < col.start || h.page.off - col.start > col.len || h.page.len > col.len - (h.page.off - col.start) { return false }
+        if u.shared_dicts != NO_SHARED_DICTS {
+            if peek_shared_dict_hint(lock, u.shared_dicts, h.col) is .Some(ruled) {
+                dict_note(mut net, h.col, ruled)
+                if !ruled { return false }
+                w.stats.dicts += 1
+                w.stats.dict_pruned += 1
+                clear_rows(mut u.live, 0, u.rows)
+                return true
+            }
+            if col_eligible_shared_dict(col) && h.page.len <= room {
+                let at_h: objstore.ReadPlan = objstore.plan_reads([h.page], 0, MOST_READ)
+                open_file(mut net, path, plan, pool, u.file)?
+                let raw: Vec<u8> = std.mem.take(mut w.raw)
+                if !read_into(mut raw, net, path, pool, at_h) {
+                    w.raw = move raw
+                    fail .Store { error: .Local { path: path.clone() } }
+                }
+                let sh_res: Option<bool> = check_and_publish_hint(lock, pool, plan, u, h.col, paged, raw[0..at_h.total], at_h, mut w.stats.cursors)
+                w.raw = move raw
+                let .Some(ruled_out) = sh_res else { return false }
+                dict_note(mut net, h.col, ruled_out)
+                if !ruled_out { return false }
+                w.stats.dicts += 1
+                w.stats.dict_pruned += 1
+                clear_rows(mut u.live, 0, u.rows)
+                return true
+            }
+        }
         let spec: parquet.ChunkSpec = col.spec
         spec.file = if plan.opt.verify { 0 } else { paged }
         spec.home = h.page.off
@@ -3601,6 +3749,40 @@ priv fn pruned_by_dictionary<C, S: Sink<C>>(
     let checked: u64 = 0
     for idx in order {
         let h: DictHint = u.hints[idx].clone()
+        if u.shared_dicts != NO_SHARED_DICTS {
+            if peek_shared_dict_hint(lock, u.shared_dicts, h.col) is .Some(ruled) {
+                dict_note(mut net, h.col, ruled)
+                checked += 1
+                if ruled {
+                    w.stats.dicts += checked
+                    w.stats.dict_pruned += 1
+                    clear_rows(mut u.live, 0, u.rows)
+                    return true
+                }
+                continue
+            }
+            if col_eligible_shared_dict(u.columns[h.col]) && h.page.len <= room {
+                let at_h: objstore.ReadPlan = objstore.plan_reads([h.page], 0, MOST_READ)
+                open_file(mut net, path, plan, pool, u.file)?
+                let raw: Vec<u8> = std.mem.take(mut w.raw)
+                if !read_into(mut raw, net, path, pool, at_h) {
+                    w.raw = move raw
+                    fail .Store { error: .Local { path: path.clone() } }
+                }
+                let sh_res: Option<bool> = check_and_publish_hint(lock, pool, plan, u, h.col, paged, raw[0..at_h.total], at_h, mut w.stats.cursors)
+                w.raw = move raw
+                let .Some(ruled_out) = sh_res else { return false }
+                dict_note(mut net, h.col, ruled_out)
+                checked += 1
+                if ruled_out {
+                    w.stats.dicts += checked
+                    w.stats.dict_pruned += 1
+                    clear_rows(mut u.live, 0, u.rows)
+                    return true
+                }
+                continue
+            }
+        }
         let spec: parquet.ChunkSpec = u.columns[h.col].spec
         spec.file = if plan.opt.verify { 0 } else { paged }
         spec.home = h.page.off
@@ -3625,10 +3807,16 @@ priv fn run_local_body<C, S: Sink<C>>(
     defer w.pre_dicts.clear()
     w.stats.early += 1
     let paged: u64 = local_paged(mut net, pool, plan.files[r.file].url, plan.files[r.file].frozen)
-    if pruned_by_dictionary(mut w, shared, mut net, path, plan, pool, mut r, paged)? { return .None }
+    if pruned_by_dictionary(mut w, shared, mut net, path, plan, pool, lock, mut r, paged)? { return .None }
     if paged != 0 { local_recall_pages(mut net, mut r, plan.files[r.file].url, pool) }
+    let skip_dicts: Vec<bool> = if r.shared_dicts != NO_SHARED_DICTS { ready_dict_mask(lock, r.shared_dicts, r.columns.len()) } else { [] }
     let chunks: Vec<objstore.Range> = []
-    for c in 0..r.columns.len() { let _ = want_column(r, c, mut chunks) }
+    let dict_offered: u64 = 0
+    for c in 0..r.columns.len() {
+        let skip_c: bool = c < skip_dicts.len() && skip_dicts[c]
+        if !skip_c && r.shared_dicts != NO_SHARED_DICTS && col_eligible_shared_dict(r.columns[c]) { dict_offered += r.columns[c].dict.len }
+        let _ = want_column_ex(r, c, skip_c, mut chunks)
+    }
     let at: objstore.ReadPlan = objstore.plan_reads(chunks, 65_536, MOST_READ)
     pool.note_local(at.total)
     let before: u64 = w.stats.cursors.bytes_used
@@ -3639,7 +3827,8 @@ priv fn run_local_body<C, S: Sink<C>>(
     if !done { run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)? }
     if r.left_at > 0 { return .Some(move r) }
     w.offered = w.offered / 2 + at.total
-    w.used = w.used / 2 + (w.stats.cursors.bytes_used - before)
+    let used_now: u64 = std.num.min(at.total, (w.stats.cursors.bytes_used - before) + dict_offered)
+    w.used = w.used / 2 + used_now
     .None
 }
 
@@ -3693,20 +3882,26 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
             }
             if parts > 1 {
                 let rank_u: u64 = r.seq_rank
+                let dict_u: u64 = r.shared_dicts
                 let cut: Vec<Unit> = split_unit(move r, parts, false)
-                if cut.len() > 1 { return share_out(lock, pool, move cut) }
-                if cut.try_pop() is .Some(one) { r = move one } else { return close_unit(lock, pool, closing(mut w, rank_u), 0, 0) }
+                if cut.len() > 1 {
+                    let _ = register_split_dicts(lock, mut cut, 0)
+                    return share_out(lock, pool, move cut)
+                }
+                if cut.try_pop() is .Some(one) { r = move one } else { return close_unit(lock, pool, closing(mut w, rank_u), 0, 0, false, dict_u) }
             }
         }
         let rank: u64 = r.seq_rank
+        let dict_id: u64 = r.shared_dicts
         if run_local_body(mut w, shared, mut net, path, plan, pool, lock, move r)? is .Some(rest) {
             return hand_on(lock, plan, pool, rest, 0, false)
         }
-        return close_unit(lock, pool, closing(mut w, rank), 0, 0)
+        return close_unit(lock, pool, closing(mut w, rank), 0, 0, false, dict_id)
     }
     w.stats.early += 1
+    let dict_id2: u64 = r.shared_dicts
     run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)?
-    close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0)
+    close_unit(lock, pool, closing(mut w, r.seq_rank), 0, 0, false, dict_id2)
 }
 
 priv fn read_all(fd: std.os.Fd, at: objstore.ReadPlan, mut out: [u8]) -> bool needs { std.sys.Fs, objstore.Host } {
@@ -3795,7 +3990,7 @@ priv fn run_lent<C, S: Sink<C>>(
         part_at = append_heads(mut raw, part_at, pages)
         pages.with<Result<(), parquet.Error>>(.Some(net.held.view_linear()), |lent: Option<parquet.Lent>| -> Result<(), parquet.Error> {
             let src = parquet.Source { bytes: raw[0..part_at.total], verify: always(plan), kept: pool.pages, read_now: true, pinned: lent }
-            try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, part_at, src, part_at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
+            try run_unit_shared(mut w, shared, plan, pool, lock, mut u, paged, src, part_at, src, part_at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
         })
     }
     pages.end(pool, url)
@@ -3846,7 +4041,7 @@ priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pat
     let src = parquet.Source { bytes: raw[0..at.total], verify: always(plan), kept: pool.pages, read_now: true }
     let paged: u64 = local_paged(mut net, pool, plan.files[u.file].url, plan.files[u.file].frozen)
     if paged != 0 { learn_pages(mut u, plan.files[u.file].url, pool, src.bytes, at) }
-    let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
+    let ran: Result<(), parquet.Error> = try run_unit_shared(mut w, shared, plan, pool, lock, mut u, paged, src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
     tidy_held_maps(mut w, shared, mut net, net.held.len())
     w.raw = move raw
     let .Err(e) = ran else { return true }
@@ -3886,7 +4081,7 @@ priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, p
     close_maps(move empty)
     let ran: Result<(), parquet.Error> = pages.with<Result<(), parquet.Error>>(.Some(net.held.view_linear()), |lent: Option<parquet.Lent>| -> Result<(), parquet.Error> {
         let src = parquet.Source { bytes: data, verify: always(plan), kept: pool.pages, read_now: true, pinned: lent }
-        try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.file].tallies, mut r, paged, src, at, src, at, .Whole, if may_stop(plan, r) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
+        try run_unit_shared(mut w, shared, plan, pool, lock, mut r, paged, src, at, src, at, .Whole, if may_stop(plan, r) { .Some(lock) } else { .None }, .Some(net.held.view_linear()), .Some(lock))
     })
     pages.end(pool, plan.files[r.file].url)
     tidy_held_maps(mut w, shared, mut net, before_maps)

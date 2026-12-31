@@ -1,0 +1,915 @@
+/// Shared decoded dictionaries for sibling pieces of a split row group.
+///
+/// When a row group is split across pieces, one [[GroupDicts]] table is attached to the scan's
+/// [[State.dict_bank]] and referenced by every piece via [[Unit.shared_dicts]]. The first piece
+/// that needs a large column dictionary (`>= SHARED_DICT_MIN` compressed bytes) decodes it and
+/// computes its filter verdict once, then publishes an immutable [[parquet.DecodedDict]] that
+/// sibling pieces borrow lock-free through [[parquet.Source.dicts]]. Unsplit row groups and
+/// small dictionaries never allocate a [[GroupDicts]] entry.
+///
+/// Every entry is freed deterministically when its last piece finishes (or when the scan ends),
+/// returning its counted memory to `pool.pages[0]`. Nothing is cached across queries.
+namespace scan
+
+/// Minimum compressed dictionary page size eligible for cross-piece sharing (16 KiB).
+/// Smaller dictionaries decode in microseconds and stay private to each piece with zero overhead.
+priv const SHARED_DICT_MIN: u64 = 16_384
+
+/// Sentinel for [[Unit.shared_dicts]] when the unit does not share dictionaries with sibling pieces.
+priv const NO_SHARED_DICTS: u64 = std.u64.MAX
+
+/// Maximum number of shared dictionary columns lent simultaneously into [[parquet.Source.dicts]].
+priv const MAX_LENT_DICTS: u64 = 64
+
+/// Wait slice (ms) between cancellation checks when a sibling piece waits for a dictionary decode.
+priv const DICT_WAIT_MS: i64 = 2
+
+/// Lifecycle state of one column's shared dictionary slot within a split row group.
+@derive(Copy, Eq)
+priv enum SlotKind {
+    /// Not yet fetched or decoded.
+    Empty
+    /// A remote piece has included this dictionary page in its in-flight fetch.
+    Fetching
+    /// A worker is currently decoding this dictionary page locally.
+    Decoding
+    /// Immutable decoded dictionary (and optional filter verdict) is published and ready.
+    Ready
+    /// Decoding failed with a deterministic [[parquet.Error]]; every piece reports the same error.
+    Failed
+    /// Sharing bypassed for this column (small dictionary or tight `--memory` budget).
+    Bypass
+}
+
+priv struct DictSlot {
+    priv kind: SlotKind = .Empty,
+    priv dict: Option<std.sync.Shared<parquet.DecodedDict>> = .None,
+    priv err: Option<parquet.Error> = .None,
+    priv waiters: u64 = 0,
+}
+
+priv struct GroupDicts {
+    priv mu: std.sync.Mutex<Vec<DictSlot>>,
+    priv wakes: Vec<std.sync.Semaphore>,
+    priv mem_held: std.sync.Atomic<u64>,
+}
+
+/// Scan-scoped registry of active split row groups' shared dictionaries.
+priv struct DictBank {
+    priv groups: Vec<Option<std.sync.Shared<GroupDicts>>>,
+    priv live: Vec<u64>,
+    priv mem: Vec<u64>,
+    priv total_bytes: u64 = 0,
+    /// Bytes from freed entries awaiting return to `pool.pages[0]` when a caller holds `pool`.
+    priv freed_bytes: u64 = 0,
+}
+
+priv fn new_dict_bank() -> DictBank {
+    DictBank {
+        groups: Vec.new_linear<Option<std.sync.Shared<GroupDicts>>>(),
+        live: [],
+        mem: [],
+        total_bytes: 0,
+        freed_bytes: 0,
+    }
+}
+
+priv fn col_eligible_shared_dict(col: UnitColumn) -> bool {
+    !col.missing && col.used && col.dict.len >= SHARED_DICT_MIN && !col.spec.leveled && col.pages.len() > 0
+}
+
+priv fn unit_has_shared_dict(u: Unit) -> bool {
+    for c in u.columns { if col_eligible_shared_dict(c) { return true } }
+    false
+}
+
+priv fn new_group_dicts(u: Unit) -> std.sync.Shared<GroupDicts> {
+    let slots: Vec<DictSlot> = Vec.new_linear<DictSlot>()
+    let wakes: Vec<std.sync.Semaphore> = []
+    for c in u.columns {
+        let kind: SlotKind = if col_eligible_shared_dict(c) { .Empty } else { .Bypass }
+        slots.push_linear(DictSlot { kind: kind })
+        wakes.push(std.sync.Semaphore.new(0))
+    }
+    std.sync.Shared.new<GroupDicts>(GroupDicts {
+        mu: std.sync.Mutex.new<Vec<DictSlot>>(move slots),
+        wakes: move wakes,
+        mem_held: std.sync.Atomic.new(0u64),
+    })
+}
+
+priv fn drop_group_dicts(move g: std.sync.Shared<GroupDicts>) {
+    std.sync.Shared.release_with<GroupDicts>(move g, |move x: GroupDicts| {
+        let GroupDicts { mu, wakes: _, mem_held: _ } = move x
+        let slots: Vec<DictSlot> = mu.into_inner()
+        slots.drain_with(|move sl: DictSlot| {
+            let DictSlot { dict, .. } = move sl
+            if move dict is .Some(d) { std.sync.Shared.release<parquet.DecodedDict>(move d) }
+        })
+    })
+}
+
+priv fn wake_group_all(g: GroupDicts) {
+    let counts: Vec<u64> = g.mu.with(|mut slots: Vec<DictSlot>| -> Vec<u64> {
+        let out: Vec<u64> = Vec.with_capacity(slots.len())
+        for i in 0..slots.len() {
+            let n: u64 = slots[i].waiters
+            slots[i].waiters = 0
+            out.push(n)
+        }
+        out
+    })
+    for i in 0..counts.len() { if counts[i] > 0 { g.wakes[i].release(counts[i]) } }
+}
+
+/// Wakes any worker waiting on any dictionary slot in `bank` (called on cancel, error, or `enough`).
+priv fn wake_all_dicts(bank: Option<DictBank>) {
+    let .Some(b) = bank else { return }
+    for i in 0..b.groups.len() {
+        if b.groups[i] is .Some(g) { g.with(|gd: GroupDicts| { wake_group_all(gd) }) }
+    }
+}
+
+/// Releases every remaining entry in `bank` at scan teardown and returns all counted memory.
+priv fn drop_dict_bank(move bank: DictBank, kept: [pages.Cache]) {
+    let DictBank { groups, live: _, mem, total_bytes: _, freed_bytes } = move bank
+    let give: u64 = freed_bytes
+    for m in mem { give += m }
+    groups.drain_with(|move opt: Option<std.sync.Shared<GroupDicts>>| {
+        if move opt is .Some(g) { drop_group_dicts(move g) }
+    })
+    if give > 0 && kept.len() > 0 { kept[0].give(give) }
+}
+
+/// Stores `bank` back into `s.dict_bank`, releasing any prior linear value cleanly.
+priv fn put_dict_bank(mut s: State, move bank: DictBank) {
+    if std.mem.replace(mut s.dict_bank, .Some(move bank)) is .Some(old) {
+        let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+        defer { none.drain_with(|move k: pages.Cache| { k.close() }) }
+        drop_dict_bank(move old, none.view_linear())
+    }
+}
+
+/// Takes and clears accumulated freed bytes from `s.dict_bank`.
+priv fn take_freed_dict_mem(mut s: State) -> u64 {
+    let .Some(b) = std.mem.replace(mut s.dict_bank, .None) else { return 0 }
+    let bank: DictBank = move b
+    let give: u64 = bank.freed_bytes
+    bank.freed_bytes = 0
+    put_dict_bank(mut s, move bank)
+    give
+}
+
+/// Registers (or bumps refcounts on) a [[GroupDicts]] entry when a unit is split into `parts`.
+/// When `extra_live` is nonzero (e.g. `1` when the caller keeps running the parent piece too),
+/// those additional live pieces are included in the refcount and the caller should set the parent's
+/// `shared_dicts` to the returned id.
+priv fn register_split_dicts(lock: std.sync.Mutex<State>, mut parts: Vec<Unit>, extra_live: u64 = 0) -> u64 {
+    if parts.len() == 0 { return NO_SHARED_DICTS }
+    let existing: u64 = parts[0].shared_dicts
+    if existing != NO_SHARED_DICTS {
+        let delta: u64 = std.u64.saturating_sub(parts.len() + extra_live, 1)
+        if delta > 0 {
+            lock.with(|mut s: State| {
+                let .Some(b) = std.mem.replace(mut s.dict_bank, .None) else { return }
+                let bank: DictBank = move b
+                if existing < bank.live.len() && bank.groups[existing] is .Some(_) { bank.live[existing] += delta }
+                put_dict_bank(mut s, move bank)
+            })
+        }
+        return existing
+    }
+    let total_live: u64 = parts.len() + extra_live
+    if total_live < 2 || !unit_has_shared_dict(parts[0]) { return NO_SHARED_DICTS }
+    let g: std.sync.Shared<GroupDicts> = new_group_dicts(parts[0])
+    let slot_opt: Option<std.sync.Shared<GroupDicts>> = .Some(move g)
+    let id: u64 = lock.with(|mut s: State| -> u64 {
+        let bank: DictBank = match std.mem.replace(mut s.dict_bank, .None) {
+            .Some(b) => move b,
+            .None => new_dict_bank(),
+        }
+        let idx: u64 = bank.groups.len()
+        if std.mem.replace(mut slot_opt, .None) is .Some(shared_g) {
+            bank.groups.push_linear(.Some(move shared_g))
+            bank.live.push(total_live)
+            bank.mem.push(0)
+        }
+        put_dict_bank(mut s, move bank)
+        idx
+    })
+    if move slot_opt is .Some(leftover) { drop_group_dicts(move leftover) }
+    for p in mut parts { p.shared_dicts = id }
+    id
+}
+
+/// Decrements the piece refcount for `dict_id` inside `s.dict_bank`, freeing its [[GroupDicts]]
+/// immediately when the last piece finishes and recording its bytes in `freed_bytes` for return.
+priv fn release_group_dict_state(mut s: State, dict_id: u64) {
+    if dict_id == NO_SHARED_DICTS { return }
+    let .Some(b) = std.mem.replace(mut s.dict_bank, .None) else { return }
+    let bank: DictBank = move b
+    if dict_id < bank.groups.len() && bank.groups[dict_id] is .Some(_) {
+        if bank.live[dict_id] > 1 {
+            bank.live[dict_id] -= 1
+        } else {
+            bank.live[dict_id] = 0
+            let m: u64 = bank.mem[dict_id]
+            bank.mem[dict_id] = 0
+            bank.total_bytes = std.u64.saturating_sub(bank.total_bytes, m)
+            bank.freed_bytes += m
+            if std.mem.replace(mut bank.groups[dict_id], .None) is .Some(g) { drop_group_dicts(move g) }
+        }
+    }
+    put_dict_bank(mut s, move bank)
+}
+
+/// Returns any freed shared-dictionary memory accumulated in `s.dict_bank.freed_bytes` to `pool.pages[0]`.
+priv fn flush_freed_dict_mem(lock: std.sync.Mutex<State>, pool: objstore.Pool) {
+    if pool.pages.len() == 0 { return }
+    let give: u64 = lock.with(|mut s: State| -> u64 { take_freed_dict_mem(mut s) })
+    if give > 0 { pool.pages[0].give(give) }
+}
+
+/// Clones the [[GroupDicts]] handle for `dict_id` if still active.
+priv fn lookup_group_dicts(lock: std.sync.Mutex<State>, dict_id: u64) -> Option<std.sync.Shared<GroupDicts>> {
+    if dict_id == NO_SHARED_DICTS { return .None }
+    lock.with(|mut s: State| -> Option<std.sync.Shared<GroupDicts>> {
+        let .Some(b) = s.dict_bank else { return .None }
+        if dict_id < b.groups.len() {
+            if b.groups[dict_id] is .Some(g) { return .Some(g.share()) }
+        }
+        .None
+    })
+}
+
+/// Returns a per-column boolean vector where `true` means `col.dict` does not need to be read from
+/// disk (its shared dictionary slot is already `.Ready` or `.Failed`).
+priv fn ready_dict_mask(lock: std.sync.Mutex<State>, dict_id: u64, nc: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled<bool>(nc, false)
+    let .Some(g) = lookup_group_dicts(lock, dict_id) else { return out }
+    g.with(|gd: GroupDicts| {
+        gd.mu.with(|mut slots: Vec<DictSlot>| {
+            let n: u64 = std.num.min(nc, slots.len())
+            for c in 0..n {
+                if slots[c].kind == .Ready || slots[c].kind == .Failed { out[c] = true }
+            }
+        })
+    })
+    drop_group_dicts(move g)
+    out
+}
+
+/// Reserves `bytes` for a newly decoded shared dictionary against both `pool.pages[0]` and the
+/// scan's shared-dictionary cap (`plan.opt.memory / 2`, or `plan.opt.payloads / 2`).
+/// Returns `false` if the budget is too tight (caller should mark `.Bypass`).
+priv fn reserve_dict_mem(lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, dict_id: u64, bytes: u64) -> bool {
+    if bytes == 0 { return true }
+    flush_freed_dict_mem(lock, pool)
+    let budget: u64 = std.num.max(plan.opt.memory, plan.opt.payloads) / 2
+    if pool.pages.len() > 0 {
+        let room: u64 = pool.pages[0].room()
+        if room > 0 && budget > room / 2 { budget = room / 2 }
+    }
+    let fits: bool = lock.with(|mut s: State| -> bool {
+        let .Some(b) = s.dict_bank else { return false }
+        if dict_id >= b.groups.len() || b.groups[dict_id] is .None { return false }
+        if budget > 0 && b.total_bytes + bytes > budget { return false }
+        true
+    })
+    if !fits { return false }
+    if pool.pages.len() > 0 {
+        if pool.pages[0].take(bytes) is .Err(_) { return false }
+    }
+    let recorded: bool = lock.with(|mut s: State| -> bool {
+        let .Some(b) = std.mem.replace(mut s.dict_bank, .None) else { return false }
+        let bank: DictBank = move b
+        let ok: bool = false
+        if dict_id < bank.groups.len() && bank.groups[dict_id] is .Some(_) {
+            bank.mem[dict_id] += bytes
+            bank.total_bytes += bytes
+            ok = true
+        }
+        put_dict_bank(mut s, move bank)
+        ok
+    })
+    if !recorded && pool.pages.len() > 0 { pool.pages[0].give(bytes) }
+    recorded
+}
+
+/// Held references to shared decoded dictionaries for one unit execution.
+priv struct HeldDicts {
+    /// Dense list of held `Shared<DecodedDict>` handles (up to [[MAX_LENT_DICTS]]).
+    priv dicts: Vec<std.sync.Shared<parquet.DecodedDict>>,
+    /// Per-column index into `dicts`, or [[parquet.NO_SHARED_DICT]] when not shared.
+    priv slots: Vec<u64>,
+}
+
+priv fn empty_held_dicts() -> HeldDicts {
+    HeldDicts { dicts: Vec.new_linear<std.sync.Shared<parquet.DecodedDict>>(), slots: [] }
+}
+
+priv fn drop_held_dicts(move h: HeldDicts) {
+    let HeldDicts { dicts, slots: _ } = move h
+    dicts.drain_with(|move d: std.sync.Shared<parquet.DecodedDict>| { std.sync.Shared.release<parquet.DecodedDict>(move d) })
+}
+
+/// Checks whether the scan has been cancelled, errored, or satisfied (`enough`).
+priv fn scan_stopped_now(lock: std.sync.Mutex<State>, pool: objstore.Pool) -> bool {
+    if pool.stopped() { return true }
+    lock.with(|mut s: State| -> bool { s.enough || s.error is .Some(_) })
+}
+
+/// Outcome of trying to claim or read one column slot.
+@derive(Copy, Eq)
+priv enum SlotClaim {
+    GotReady
+    GotFailed
+    ClaimedDecode
+    WaitOther
+    Skip
+}
+
+/// Decodes one claimed dictionary column `c` from `src` / `at`, computes its filter
+/// verdict once, reserves counted memory, and publishes `.Ready`, `.Failed`, or `.Bypass` to `gd`.
+priv fn decode_and_publish_slot(
+    lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, u: Unit, c: u64, paged: u64,
+    gd: GroupDicts, src: parquet.Source, at: objstore.ReadPlan, mut stats: parquet.CursorStats,
+) -> Result<Option<std.sync.Shared<parquet.DecodedDict>>, parquet.Error> {
+    let col: view UnitColumn = u.columns[c]
+    let committed: bool = false
+    defer {
+        if !committed {
+            let wake: u64 = gd.mu.with(|mut slots: Vec<DictSlot>| -> u64 {
+                if slots[c].kind == .Decoding { slots[c].kind = .Empty }
+                let n: u64 = slots[c].waiters
+                slots[c].waiters = 0
+                n
+            })
+            if wake > 0 { gd.wakes[c].release(wake) }
+        }
+    }
+    let dict_head_only: bool = false
+    let dict_loc: (u64, u64) = match at.locate(col.dict.off, col.dict.len) {
+        .Some(p) => (p, col.dict.len),
+        .None => if col.dict.len > 0 && src.has_pin(col.dict.off) {
+            match at.locate_prefix(col.dict.off, col.dict.len) {
+                .Some((p, have)) => {
+                    dict_head_only = true
+                    (p, have)
+                }
+                .None => (0, 0),
+            }
+        } else { (0, 0) },
+    }
+    if dict_loc.1 == 0 {
+        let wake: u64 = gd.mu.with(|mut slots: Vec<DictSlot>| -> u64 {
+            slots[c].kind = .Bypass
+            let n: u64 = slots[c].waiters
+            slots[c].waiters = 0
+            n
+        })
+        committed = true
+        if wake > 0 { gd.wakes[c].release(wake) }
+        return .Ok(.None)
+    }
+    let spec: parquet.ChunkSpec = col.spec
+    spec.file = if dict_head_only { paged } else { 0 }
+    spec.home = col.dict.off
+    let room: Vec<parquet.Room> = [parquet.Room.new()]
+    defer room[0].close(pool.pages)
+    let dec_src = parquet.Source {
+        bytes: src.bytes,
+        verify: src.verify,
+        kept: pool.pages,
+        room: .Some(room),
+        pinned: src.pinned,
+        odd: src.odd,
+        read_now: src.read_now,
+        dicts: .None,
+    }
+    let decoded: Result<parquet.DecodedDict, parquet.Error> = try parquet.decode_shared_dictionary(src.bytes, spec, dict_loc.0, dict_loc.1, dict_head_only, dec_src)
+    match move decoded {
+        .Err(e) => {
+            let wake: u64 = gd.mu.with(|mut slots: Vec<DictSlot>| -> u64 {
+                slots[c].kind = .Failed
+                slots[c].err = .Some(e.clone())
+                let n: u64 = slots[c].waiters
+                slots[c].waiters = 0
+                n
+            })
+            committed = true
+            if wake > 0 { gd.wakes[c].release(wake) }
+            .Err(e)
+        }
+        .Ok(d) => {
+            let dict: parquet.DecodedDict = move d
+            stats.bytes_read += dict.bytes_read
+            stats.bytes_kept += dict.bytes_kept
+            stats.bytes_used += dict.bytes_used
+            dict.verdict = compute_dict_verdict(dict, plan.spec, col, c, u.rows)
+            dict.mem_bytes = dict.calc_mem()
+            let mem: u64 = dict.mem_bytes
+            if !reserve_dict_mem(lock, pool, plan, u.shared_dicts, mem) {
+                let wake: u64 = gd.mu.with(|mut slots: Vec<DictSlot>| -> u64 {
+                    slots[c].kind = .Bypass
+                    let n: u64 = slots[c].waiters
+                    slots[c].waiters = 0
+                    n
+                })
+                committed = true
+                if wake > 0 { gd.wakes[c].release(wake) }
+                return .Ok(.None)
+            }
+            let _ = gd.mem_held.fetch_add(mem, .Relaxed)
+            let shared: std.sync.Shared<parquet.DecodedDict> = std.sync.Shared.new<parquet.DecodedDict>(move dict)
+            let mine: std.sync.Shared<parquet.DecodedDict> = shared.share()
+            let slot_opt: Option<std.sync.Shared<parquet.DecodedDict>> = .Some(move shared)
+            let wake: u64 = gd.mu.with(|mut slots: Vec<DictSlot>| -> u64 {
+                slots[c].kind = .Ready
+                if std.mem.replace(mut slot_opt, .None) is .Some(s_d) {
+                    if std.mem.replace(mut slots[c].dict, .Some(move s_d)) is .Some(old) {
+                        std.sync.Shared.release<parquet.DecodedDict>(move old)
+                    }
+                }
+                let n: u64 = slots[c].waiters
+                slots[c].waiters = 0
+                n
+            })
+            if move slot_opt is .Some(leftover) { std.sync.Shared.release<parquet.DecodedDict>(move leftover) }
+            committed = true
+            if wake > 0 { gd.wakes[c].release(wake) }
+            .Ok(.Some(move mine))
+        }
+    }
+}
+
+/// Ensures every needed large dictionary of `u` for `pass` is decoded into `u.shared_dicts` and
+/// returns held handles ready to lend into [[parquet.Source.dicts]].
+///
+/// Pass 1 walks needed columns without blocking: any `.Empty` column is claimed and decoded
+/// immediately so sibling workers decode distinct columns in parallel. Pass 2 waits on any column
+/// still being decoded by another worker, waking immediately on publish, failure, or cancellation.
+priv fn prepare_shared_dicts(
+    lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, u: Unit, pass: Pass, paged: u64,
+    early: parquet.Source, early_at: objstore.ReadPlan, late: parquet.Source, late_at: objstore.ReadPlan, mut stats: parquet.CursorStats,
+) -> HeldDicts fails { parquet.Error } {
+    if u.shared_dicts == NO_SHARED_DICTS { return empty_held_dicts() }
+    let .Some(g) = lookup_group_dicts(lock, u.shared_dicts) else { return empty_held_dicts() }
+    defer drop_group_dicts(move g)
+    let nc: u64 = plan.spec.columns.len()
+    let drops: bool = drops_keys(u, pass)
+    let out = HeldDicts {
+        dicts: Vec.new_linear<std.sync.Shared<parquet.DecodedDict>>(),
+        slots: Vec.filled<u64>(nc, parquet.NO_SHARED_DICT),
+    }
+    let waiting: Vec<u64> = []
+    let failed: Option<parquet.Error> = .None
+    g.with(|gd: GroupDicts| {
+        // Pass 1: claim and decode any unstarted columns in parallel across workers without waiting.
+        for c in 0..nc {
+            if out.dicts.len() >= MAX_LENT_DICTS { break }
+            if !pass_reads(u, plan.spec, plan.sets, c, pass, drops) || plan.spec.columns[c].part is .Some(_) { continue }
+            if !col_eligible_shared_dict(u.columns[c]) { continue }
+            let got: Option<std.sync.Shared<parquet.DecodedDict>> = .None
+            let err_now: Option<parquet.Error> = .None
+            let action: SlotClaim = gd.mu.with(|mut slots: Vec<DictSlot>| -> SlotClaim {
+                if c >= slots.len() { return .Skip }
+                match slots[c].kind {
+                    .Ready => {
+                        if slots[c].dict is .Some(d) {
+                            if std.mem.replace(mut got, .Some(d.share())) is .Some(old) { std.sync.Shared.release<parquet.DecodedDict>(move old) }
+                            return .GotReady
+                        }
+                        .Skip
+                    }
+                    .Failed => {
+                        err_now = slots[c].err.clone()
+                        .GotFailed
+                    }
+                    .Bypass => .Skip
+                    .Decoding | .Fetching => .WaitOther
+                    .Empty => {
+                        slots[c].kind = .Decoding
+                        .ClaimedDecode
+                    }
+                }
+            })
+            if move got is .Some(d) {
+                let idx: u64 = out.dicts.len()
+                out.dicts.push_linear(move d)
+                out.slots[c] = idx
+                continue
+            }
+            match action {
+                .GotFailed => {
+                    failed = .Some(err_now ?? .InvalidDictionary)
+                    break
+                }
+                .WaitOther => { waiting.push(c) }
+                .ClaimedDecode => {
+                    let use_early: bool = pass != .Deliver || u.columns[c].filter || came_early(u, c, early_at)
+                    let src: parquet.Source = if use_early { early } else { late }
+                    let at: objstore.ReadPlan = if use_early { early_at } else { late_at }
+                    match decode_and_publish_slot(lock, pool, plan, u, c, paged, gd, src, at, mut stats) {
+                        .Ok(.Some(d)) => {
+                            let idx: u64 = out.dicts.len()
+                            out.dicts.push_linear(move d)
+                            out.slots[c] = idx
+                        }
+                        .Ok(.None) => {}
+                        .Err(e) => {
+                            failed = .Some(e)
+                            break
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Pass 2: wait (cancel-aware) for columns that another worker was decoding in Pass 1.
+        if failed is .None {
+            for c in waiting {
+                if out.dicts.len() >= MAX_LENT_DICTS { break }
+                while true {
+                    let got: Option<std.sync.Shared<parquet.DecodedDict>> = .None
+                    let err_now: Option<parquet.Error> = .None
+                    let action: SlotClaim = gd.mu.with(|mut slots: Vec<DictSlot>| -> SlotClaim {
+                        match slots[c].kind {
+                            .Ready => {
+                                if slots[c].dict is .Some(d) {
+                                    if std.mem.replace(mut got, .Some(d.share())) is .Some(old) { std.sync.Shared.release<parquet.DecodedDict>(move old) }
+                                    return .GotReady
+                                }
+                                .Skip
+                            }
+                            .Failed => {
+                                err_now = slots[c].err.clone()
+                                .GotFailed
+                            }
+                            .Bypass => .Skip
+                            .Empty => {
+                                slots[c].kind = .Decoding
+                                .ClaimedDecode
+                            }
+                            .Decoding | .Fetching => {
+                                slots[c].waiters += 1
+                                .WaitOther
+                            }
+                        }
+                    })
+                    if move got is .Some(d) {
+                        let idx: u64 = out.dicts.len()
+                        out.dicts.push_linear(move d)
+                        out.slots[c] = idx
+                        break
+                    }
+                    match action {
+                        .GotFailed => {
+                            failed = .Some(err_now ?? .InvalidDictionary)
+                            break
+                        }
+                        .Skip => break
+                        .ClaimedDecode => {
+                            if scan_stopped_now(lock, pool) {
+                                let wake: u64 = gd.mu.with(|mut slots: Vec<DictSlot>| -> u64 {
+                                    if slots[c].kind == .Decoding { slots[c].kind = .Empty }
+                                    let n: u64 = slots[c].waiters
+                                    slots[c].waiters = 0
+                                    n
+                                })
+                                if wake > 0 { gd.wakes[c].release(wake) }
+                                break
+                            }
+                            let use_early: bool = pass != .Deliver || u.columns[c].filter || came_early(u, c, early_at)
+                            let src: parquet.Source = if use_early { early } else { late }
+                            let at: objstore.ReadPlan = if use_early { early_at } else { late_at }
+                            match decode_and_publish_slot(lock, pool, plan, u, c, paged, gd, src, at, mut stats) {
+                                .Ok(.Some(d)) => {
+                                    let idx: u64 = out.dicts.len()
+                                    out.dicts.push_linear(move d)
+                                    out.slots[c] = idx
+                                }
+                                .Ok(.None) => {}
+                                .Err(e) => { failed = .Some(e) }
+                            }
+                            break
+                        }
+                        .WaitOther => {
+                            if scan_stopped_now(lock, pool) { break }
+                            let woke: bool = gd.wakes[c].acquire_timeout(1, std.time.millis(DICT_WAIT_MS))
+                            if !woke {
+                                gd.mu.with(|mut slots: Vec<DictSlot>| {
+                                    if slots[c].waiters > 0 { slots[c].waiters -= 1 }
+                                })
+                            }
+                            if scan_stopped_now(lock, pool) { break }
+                        }
+                        _ => break
+                    }
+                }
+                if failed is .Some(_) || scan_stopped_now(lock, pool) { break }
+            }
+        }
+    })
+    if failed is .Some(e) {
+        drop_held_dicts(move out)
+        fail e
+    }
+    out
+}
+
+/// For remote fetches: atomically claims `.Empty -> .Fetching` for column `c` when this piece should
+/// request `col.dict` over the network. Returns `true` if `col.dict` should be OMITTED from this
+/// piece's request (already `.Ready`, `.Failed`, `.Decoding`, or `.Fetching` by a sibling piece).
+priv fn claim_remote_dict(lock: std.sync.Mutex<State>, dict_id: u64, c: u64, mut claimed: Vec<u64>) -> bool {
+    if dict_id == NO_SHARED_DICTS { return false }
+    let .Some(g) = lookup_group_dicts(lock, dict_id) else { return false }
+    defer drop_group_dicts(move g)
+    g.with(|gd: GroupDicts| -> bool {
+        gd.mu.with(|mut slots: Vec<DictSlot>| -> bool {
+            if c >= slots.len() { return false }
+            match slots[c].kind {
+                .Empty => {
+                    slots[c].kind = .Fetching
+                    claimed.push(c)
+                    false
+                }
+                .Fetching | .Decoding | .Ready | .Failed => true
+                .Bypass => false
+            }
+        })
+    })
+}
+
+/// Whether any column of `u` read by `pass` is still being fetched by a sibling remote piece.
+priv fn has_fetching_dicts(lock: std.sync.Mutex<State>, plan: Plan, u: Unit, pass: Pass) -> bool {
+    if u.shared_dicts == NO_SHARED_DICTS { return false }
+    let .Some(g) = lookup_group_dicts(lock, u.shared_dicts) else { return false }
+    defer drop_group_dicts(move g)
+    let drops: bool = drops_keys(u, pass)
+    g.with(|gd: GroupDicts| -> bool {
+        gd.mu.with(|mut slots: Vec<DictSlot>| -> bool {
+            for c in 0..std.num.min(plan.spec.columns.len(), slots.len()) {
+                if !pass_reads(u, plan.spec, plan.sets, c, pass, drops) || plan.spec.columns[c].part is .Some(_) { continue }
+                if slots[c].kind == .Fetching { return true }
+            }
+            false
+        })
+    })
+}
+
+/// Decodes and publishes any remote dictionary pages claimed by `r` as soon as `r` lands, then
+/// moves any sibling runs waiting in `State.dict_wait` into `State.dict_ready`.
+priv fn publish_remote_dicts(
+    lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, mut r: Run, mut stats: parquet.CursorStats,
+) fails { parquet.Error } {
+    if r.claimed_dicts.len() == 0 { return }
+    let claimed: Vec<u64> = std.mem.take(mut r.claimed_dicts)
+    let dict_id: u64 = r.u.shared_dicts
+    let .Some(g) = lookup_group_dicts(lock, dict_id) else { return }
+    defer drop_group_dicts(move g)
+    let failed: Option<parquet.Error> = .None
+    let early_src = parquet.Source { bytes: r.early.bytes, verify: once(plan), kept: pool.pages }
+    let late_src = parquet.Source { bytes: r.late.bytes, verify: once(plan), kept: pool.pages }
+    g.with(|gd: GroupDicts| {
+        for c in claimed {
+            let take_decode: bool = gd.mu.with(|mut slots: Vec<DictSlot>| -> bool {
+                if c < slots.len() && slots[c].kind == .Fetching {
+                    slots[c].kind = .Decoding
+                    return true
+                }
+                false
+            })
+            if !take_decode { continue }
+            let use_early: bool = r.pass != .Deliver || r.u.columns[c].filter || came_early(r.u, c, r.early.at)
+            let src: parquet.Source = if use_early { early_src } else { late_src }
+            let at: objstore.ReadPlan = if use_early { r.early.at } else { r.late.at }
+            match decode_and_publish_slot(lock, pool, plan, r.u, c, 0, gd, src, at, mut stats) {
+                .Ok(.Some(d)) => { std.sync.Shared.release<parquet.DecodedDict>(move d) }
+                .Ok(.None) => {}
+                .Err(e) => { if failed is .None { failed = .Some(e) } }
+            }
+        }
+    })
+    wake_dict_waiters(lock, pool, plan, dict_id)
+    if failed is .Some(e) { fail e }
+}
+
+/// Resets any `.Fetching` slots claimed by a remote `Run` that failed or aborted before landing,
+/// and wakes any sibling pieces waiting on `dict_id`.
+priv fn release_remote_dicts(lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, dict_id: u64, mut claimed: Vec<u64>) {
+    if claimed.len() == 0 { return }
+    let cols: Vec<u64> = std.mem.take(mut claimed)
+    if lookup_group_dicts(lock, dict_id) is .Some(g) {
+        g.with(|gd: GroupDicts| {
+            let wakes: Vec<u64> = gd.mu.with(|mut slots: Vec<DictSlot>| -> Vec<u64> {
+                let out: Vec<u64> = []
+                for c in cols {
+                    if c < slots.len() && slots[c].kind == .Fetching {
+                        slots[c].kind = .Empty
+                        let n: u64 = slots[c].waiters
+                        slots[c].waiters = 0
+                        out.push(n)
+                    } else {
+                        out.push(0)
+                    }
+                }
+                out
+            })
+            for i in 0..cols.len() { if wakes[i] > 0 { gd.wakes[cols[i]].release(wakes[i]) } }
+        })
+        drop_group_dicts(move g)
+    }
+    wake_dict_waiters(lock, pool, plan, dict_id)
+}
+
+/// Moves any waiting remote sibling runs for `dict_id` from `State.dict_wait` into `State.dict_ready`
+/// and wakes workers.
+priv fn wake_dict_waiters(lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, dict_id: u64) {
+    if dict_id == NO_SHARED_DICTS { return }
+    let woken: u64 = lock.with(|mut s: State| -> u64 {
+        if s.dict_wait.len() == 0 { return 0 }
+        let keep: Vec<Run> = []
+        let moved: u64 = 0
+        while s.dict_wait.try_pop() is .Some(w_run) {
+            if w_run.u.shared_dicts == dict_id {
+                s.dict_ready.push(move w_run)
+                moved += 1
+            } else {
+                keep.push(move w_run)
+            }
+        }
+        while keep.try_pop() is .Some(k_run) { s.dict_wait.push(move k_run) }
+        moved
+    })
+    if woken > 0 { pool.crew.wake_some(woken) }
+}
+
+/// Checks a shared-dictionary slot for a footer-proven hint in [[pruned_by_dictionary]]:
+/// returns `.Some(true)` if already ruled out, `.Some(false)` if already decoded and passing (or
+/// being decoded by a sibling), and `.None` if the caller should check/decode it now.
+priv fn peek_shared_dict_hint(lock: std.sync.Mutex<State>, dict_id: u64, c: u64) -> Option<bool> {
+    if dict_id == NO_SHARED_DICTS { return .None }
+    let .Some(g) = lookup_group_dicts(lock, dict_id) else { return .None }
+    defer drop_group_dicts(move g)
+    g.with(|gd: GroupDicts| -> Option<bool> {
+        gd.mu.with(|mut slots: Vec<DictSlot>| -> Option<bool> {
+            if c >= slots.len() { return .None }
+            match slots[c].kind {
+                .Ready => {
+                    if slots[c].dict is .Some(d) {
+                        return d.with(|dd: parquet.DecodedDict| -> Option<bool> {
+                            if dd.verdict.tag == 1 { .Some(dd.verdict.kind == .NoneMatch) } else { .None }
+                        })
+                    }
+                    .None
+                }
+                .Decoding | .Fetching | .Failed => .Some(false)
+                .Empty | .Bypass => .None
+            }
+        })
+    })
+}
+
+/// Decodes a local hint dictionary page directly into `u.shared_dicts` so sibling pieces reuse
+/// both the decoded dictionary and its filter verdict without reading or decoding it again.
+priv fn check_and_publish_hint(
+    lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, u: Unit, c: u64, paged: u64,
+    bytes: [u8], at: objstore.ReadPlan, mut stats: parquet.CursorStats,
+) -> Option<bool> {
+    if u.shared_dicts == NO_SHARED_DICTS || !col_eligible_shared_dict(u.columns[c]) { return .None }
+    let .Some(g) = lookup_group_dicts(lock, u.shared_dicts) else { return .None }
+    defer drop_group_dicts(move g)
+    let out: Option<bool> = .None
+    g.with(|gd: GroupDicts| {
+        let claimed: bool = gd.mu.with(|mut slots: Vec<DictSlot>| -> bool {
+            if c < slots.len() && slots[c].kind == .Empty {
+                slots[c].kind = .Decoding
+                return true
+            }
+            false
+        })
+        if !claimed {
+            out = peek_shared_dict_hint(lock, u.shared_dicts, c)
+            return
+        }
+        let src = parquet.Source { bytes: bytes, verify: always(plan), kept: pool.pages, read_now: true }
+        match decode_and_publish_slot(lock, pool, plan, u, c, paged, gd, src, at, mut stats) {
+            .Ok(.Some(d)) => {
+                out = d.with(|dd: parquet.DecodedDict| -> Option<bool> {
+                    if dd.verdict.tag == 1 { .Some(dd.verdict.kind == .NoneMatch) } else { .None }
+                })
+                std.sync.Shared.release<parquet.DecodedDict>(move d)
+            }
+            .Ok(.None) => { out = .None }
+            .Err(_) => {
+                out = .None
+            }
+        }
+    })
+    out
+}
+
+/// Lends `held.dicts` as `Option<[parquet.DictView]>` to `body` without copying any dictionary data.
+priv fn with_shared_dicts(held: HeldDicts, body: |Option<[parquet.DictView]>| -> Result<(), parquet.Error>) -> Result<(), parquet.Error> {
+    let n: u64 = held.dicts.len()
+    if n == 0 { return body(.None) }
+    let ds: [std.sync.Shared<parquet.DecodedDict>] = held.dicts.view_linear()
+    if n <= 8 {
+        return lend_dicts_8(ds, 0, |v: [parquet.DictView]| -> Result<(), parquet.Error> { body(.Some(v[0..n])) })
+    }
+    lend_dicts_64(ds, 0, |v: [parquet.DictView]| -> Result<(), parquet.Error> { body(.Some(v[0..n])) })
+}
+
+priv fn lend_dicts_64(ds: [std.sync.Shared<parquet.DecodedDict>], at: u64, body: |[parquet.DictView]| -> Result<(), parquet.Error>) -> Result<(), parquet.Error> {
+    lend_dicts_8(ds, at, |a: [parquet.DictView]| -> Result<(), parquet.Error> {
+        lend_dicts_8(ds, at + 8, |b: [parquet.DictView]| -> Result<(), parquet.Error> {
+            lend_dicts_8(ds, at + 16, |c: [parquet.DictView]| -> Result<(), parquet.Error> {
+                lend_dicts_8(ds, at + 24, |d: [parquet.DictView]| -> Result<(), parquet.Error> {
+                    lend_dicts_8(ds, at + 32, |e: [parquet.DictView]| -> Result<(), parquet.Error> {
+                        lend_dicts_8(ds, at + 40, |f: [parquet.DictView]| -> Result<(), parquet.Error> {
+                            lend_dicts_8(ds, at + 48, |g: [parquet.DictView]| -> Result<(), parquet.Error> {
+                                lend_dicts_8(ds, at + 56, |h: [parquet.DictView]| -> Result<(), parquet.Error> {
+                                    let all: [parquet.DictView; 64] = [
+                                        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                                        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+                                        e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
+                                        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                                        g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7],
+                                        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+                                    ]
+                                    body(all[0..64])
+                                })
+                            })
+                        })
+                    })
+                })
+            })
+        })
+    })
+}
+
+priv fn lend_dicts_8(ds: [std.sync.Shared<parquet.DecodedDict>], at: u64, body: |[parquet.DictView]| -> Result<(), parquet.Error>) -> Result<(), parquet.Error> {
+    if at >= ds.len() {
+        let e = parquet.DictView {}
+        return body([e, e, e, e, e, e, e, e])
+    }
+    lend_dict_1(ds, at, |a: parquet.DictView| -> Result<(), parquet.Error> {
+        lend_dict_1(ds, at + 1, |b: parquet.DictView| -> Result<(), parquet.Error> {
+            lend_dict_1(ds, at + 2, |c: parquet.DictView| -> Result<(), parquet.Error> {
+                lend_dict_1(ds, at + 3, |d: parquet.DictView| -> Result<(), parquet.Error> {
+                    lend_dict_1(ds, at + 4, |e: parquet.DictView| -> Result<(), parquet.Error> {
+                        lend_dict_1(ds, at + 5, |f: parquet.DictView| -> Result<(), parquet.Error> {
+                            lend_dict_1(ds, at + 6, |g: parquet.DictView| -> Result<(), parquet.Error> {
+                                lend_dict_1(ds, at + 7, |h: parquet.DictView| -> Result<(), parquet.Error> {
+                                    body([a, b, c, d, e, f, g, h])
+                                })
+                            })
+                        })
+                    })
+                })
+            })
+        })
+    })
+}
+
+priv fn lend_dict_1(ds: [std.sync.Shared<parquet.DecodedDict>], at: u64, body: |parquet.DictView| -> Result<(), parquet.Error>) -> Result<(), parquet.Error> {
+    if at >= ds.len() { return body(parquet.DictView {}) }
+    ds[at].with(|d: parquet.DecodedDict| -> Result<(), parquet.Error> { body(d.view_of()) })
+}
+
+/// Runs [[run_unit]], preparing and lending any shared decoded dictionaries for split row groups.
+/// Unsplit units (`u.shared_dicts == NO_SHARED_DICTS`) call [[run_unit]] directly with zero overhead.
+priv fn run_unit_shared<C, S: Sink<C>>(
+    mut w: Worker<S>,
+    shared: C,
+    plan: Plan,
+    pool: objstore.Pool,
+    lock: std.sync.Mutex<State>,
+    mut u: Unit,
+    paged: u64,
+    early: parquet.Source,
+    early_at: objstore.ReadPlan,
+    late: parquet.Source,
+    late_at: objstore.ReadPlan,
+    pass: Pass,
+    others: Option<view std.sync.Mutex<State>>,
+    maps: Option<[std.ReadMap]>,
+    bar_lock: Option<view std.sync.Mutex<State>>,
+) needs { std.sys.Fs } fails { parquet.Error } {
+    if u.shared_dicts == NO_SHARED_DICTS {
+        run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, early, early_at, late, late_at, pass, others, maps, bar_lock)?
+        return
+    }
+    let held: HeldDicts = prepare_shared_dicts(lock, pool, plan, u, pass, paged, early, early_at, late, late_at, mut w.stats.cursors)?
+    defer drop_held_dicts(move held)
+    if scan_stopped_now(lock, pool) { return }
+    let ran: Result<(), parquet.Error> = with_shared_dicts(held, |dicts: Option<[parquet.DictView]>| -> Result<(), parquet.Error> {
+        let e2 = parquet.Source { bytes: early.bytes, verify: early.verify, kept: early.kept, room: early.room, pinned: early.pinned, odd: early.odd, read_now: early.read_now, dicts: dicts }
+        let l2 = parquet.Source { bytes: late.bytes, verify: late.verify, kept: late.kept, room: late.room, pinned: late.pinned, odd: late.odd, read_now: late.read_now, dicts: dicts }
+        try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, e2, early_at, l2, late_at, pass, others, maps, bar_lock, held.slots)
+    })
+    ran?
+}
