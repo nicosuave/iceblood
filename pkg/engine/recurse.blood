@@ -39,9 +39,54 @@ priv fn stop_below(p: Plan, whole: Plan, n: u64, sifted: bool) -> Plan {
     }
 }
 
-/// `p` with what is the same each time run once, except scans of big tables, which do better when
-/// the step's own rows filter them.
-priv fn settled(mut r: Runner, p: Plan, c: Cycle, pool: objstore.Pool) -> Plan
+/// Whether `p` or any shared query it reaches reads any of `moving` or `values`.
+priv fn shared_depends_past(r: Runner, p: Plan, moving: Vec<u64>, values: Vec<u64>, mut seen: Vec<u64>) -> bool {
+    if depends(p, moving, values) { return true }
+    if p is .Shared { query, .. } {
+        if seen.contains(query) { return false }
+        seen.push(query)
+        return shared_depends_past(r, r.shared[query], moving, values, mut seen)
+    }
+    for i in p.inputs() { if shared_depends_past(r, i, moving, values, mut seen) { return true } }
+    false
+}
+
+/// Whether `p` contains a shared query that has not been materialized yet.
+priv fn has_unmade_shared(r: Runner, p: Plan) -> bool {
+    if p is .Shared { query, .. } { return r.made[query] is .None }
+    for i in p.inputs() { if has_unmade_shared(r, i) { return true } }
+    false
+}
+
+/// Whether running `p` (following un-materialized shared queries) may fail, draw random values, or hit a remote/barrier node.
+priv fn shared_unsafe_past(r: Runner, p: Plan, mut seen: Vec<u64>) -> bool {
+    match p {
+        .Shared { query, .. } => {
+            if r.made[query] is .Some(_) || seen.contains(query) { return false }
+            seen.push(query)
+            let q: Plan = r.shared[query].clone()
+            return q.outer_columns().len() > 0 || shared_unsafe_past(r, q, mut seen)
+        }
+        .Remote { .. } | .Secure { .. } | .Recurse { .. } | .Match { .. } | .Cut { .. } => return true,
+        .Window { calls, .. } => {
+            for w in calls {
+                if !(w.kind is .RowNumber | .Rank | .DenseRank) || w.varies || w.offsets.len() > 0 { return true }
+            }
+        }
+        .Join { join, .. } => if join.single { return true },
+        .Region { inner } => {
+            for h in inner.hung { if h.join.single { return true } }
+        }
+        _ => {}
+    }
+    for e in own_expressions(p) { if can_fail(e) || e.draws() { return true } }
+    for i in p.inputs() { if shared_unsafe_past(r, i, mut seen) { return true } }
+    false
+}
+
+/// `p` with what is the same each time run once, except scans of big tables and un-run shared queries that
+/// are large or may fail, which do better when the step's own rows filter them or if a turn never reads them.
+priv fn settled(mut r: Runner, p: Plan, c: Cycle, has_base: bool, pool: objstore.Pool) -> Plan
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let moving: Vec<u64> = c.tables()
@@ -49,7 +94,8 @@ priv fn settled(mut r: Runner, p: Plan, c: Cycle, pool: objstore.Pool) -> Plan
     moving.append_cloned(c.within)
     let values: Vec<u64> = c.params.clone()
     values.append_cloned(c.values)
-    settled_in(mut r, p, moving, values, pool)?
+    let early: bool = has_base && c.limit != .Some(0)
+    settled_in(mut r, p, moving, values, early, pool)?
 }
 
 /// Evaluates a filter `all` directly against a 1-row in-memory table `t` (mapping `ids[k] -> from[k]` if non-empty),
@@ -71,15 +117,15 @@ priv fn one_row_filter_passes(cx: exec.Context, t: u64, from: Vec<u64>, ids: Vec
 
 /// Borrows children directly in `match p` to avoid O(depth^2) cloning via `Plan.inputs()`, and prunes
 /// branches whose settled inputs are already empty.
-priv fn settled_in(mut r: Runner, p: Plan, moving: Vec<u64>, values: Vec<u64>, pool: objstore.Pool) -> Plan
+priv fn settled_in(mut r: Runner, p: Plan, moving: Vec<u64>, values: Vec<u64>, early: bool, pool: objstore.Pool) -> Plan
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     // What is random is so in every turn.
     if depends(p, moving, values) || draws_in(p) {
         return match p {
             .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } => {
-                let l: Plan = settled_in(mut r, left, moving, values, pool)?
-                let rr: Plan = settled_in(mut r, right, moving, values, pool)?
+                let l: Plan = settled_in(mut r, left, moving, values, early, pool)?
+                let rr: Plan = settled_in(mut r, right, moving, values, early, pool)?
                 let le: bool = settled_empty(r, l, moving)
                 let re: bool = settled_empty(r, rr, moving)
                 if le && re { return .Rows { ids: ids.clone(), rows: [] } }
@@ -88,17 +134,17 @@ priv fn settled_in(mut r: Runner, p: Plan, moving: Vec<u64>, values: Vec<u64>, p
                 .Set { kind: .UnionAll, left: move l, right: move rr, ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone() }
             }
             .Set { kind, left, right, ids, left_ids, right_ids } => {
-                let l: Plan = settled_in(mut r, left, moving, values, pool)?
-                let rr: Plan = settled_in(mut r, right, moving, values, pool)?
+                let l: Plan = settled_in(mut r, left, moving, values, early, pool)?
+                let rr: Plan = settled_in(mut r, right, moving, values, early, pool)?
                 .Set { kind: kind, left: move l, right: move rr, ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone() }
             }
             .Project { input, items } => {
-                let below: Plan = settled_in(mut r, input, moving, values, pool)?
+                let below: Plan = settled_in(mut r, input, moving, values, early, pool)?
                 if settled_empty(r, below, moving) { return .Rows { ids: [id for (id, _) in items], rows: [] } }
                 .Project { input: move below, items: items.clone() }
             }
             .Filter { input, all } => {
-                let below: Plan = settled_in(mut r, input, moving, values, pool)?
+                let below: Plan = settled_in(mut r, input, moving, values, early, pool)?
                 if settled_empty(r, below, moving) { return .Rows { ids: below.outputs(), rows: [] } }
                 .Filter { input: move below, all: all.clone() }
             }
@@ -106,35 +152,51 @@ priv fn settled_in(mut r: Runner, p: Plan, moving: Vec<u64>, values: Vec<u64>, p
                 let keeps_right: bool = inner.hung.any(|h: Hung| -> bool { h.join.keeps_right() })
                 let parts: Vec<Plan> = Vec.with_capacity<Plan>(inner.parts.len())
                 for x in inner.parts {
-                    let s: Plan = settled_in(mut r, x, moving, values, pool)?
+                    let s: Plan = settled_in(mut r, x, moving, values, early, pool)?
                     if !keeps_right && settled_empty(r, s, moving) { return .Rows { ids: inner.ids.clone(), rows: [] } }
                     parts.push(move s)
                 }
                 let hung: Vec<Hung> = Vec.with_capacity<Hung>(inner.hung.len())
                 for h in inner.hung {
-                    let s: Plan = settled_in(mut r, h.plan, moving, values, pool)?
+                    let s: Plan = settled_in(mut r, h.plan, moving, values, early, pool)?
                     if !keeps_right && h.join.kind == .Semi && settled_empty(r, s, moving) { return .Rows { ids: inner.ids.clone(), rows: [] } }
                     hung.push(Hung { plan: move s, join: h.join.clone() })
                 }
                 .Region { inner: Region { parts: move parts, hung: move hung, all: inner.all.clone(), ids: inner.ids.clone(), made: inner.made.clone(), spelled: inner.spelled.clone() } }
             }
             .Join { left, right, join } => {
-                let l: Plan = settled_in(mut r, left, moving, values, pool)?
-                let rr: Plan = settled_in(mut r, right, moving, values, pool)?
+                let l: Plan = settled_in(mut r, left, moving, values, early, pool)?
+                let rr: Plan = settled_in(mut r, right, moving, values, early, pool)?
                 .Join { left: move l, right: move rr, join: join.clone() }
             }
-            .Aggregate { input, agg } => .Aggregate { input: settled_in(mut r, input, moving, values, pool)?, agg: agg.clone() },
-            .Sort { input, keys, limit, offset } => .Sort { input: settled_in(mut r, input, moving, values, pool)?, keys: keys.clone(), limit: limit, offset: offset },
-            .Window { input, calls } => .Window { input: settled_in(mut r, input, moving, values, pool)?, calls: calls.clone() },
-            .Unnest { input, lists, ids, place, keep } => .Unnest { input: settled_in(mut r, input, moving, values, pool)?, lists: lists.clone(), ids: ids.clone(), place: place, keep: keep },
+            .Aggregate { input, agg } => .Aggregate { input: settled_in(mut r, input, moving, values, early, pool)?, agg: agg.clone() },
+            .Sort { input, keys, limit, offset } => .Sort { input: settled_in(mut r, input, moving, values, early, pool)?, keys: keys.clone(), limit: limit, offset: offset },
+            .Window { input, calls } => .Window { input: settled_in(mut r, input, moving, values, early, pool)?, calls: calls.clone() },
+            .Unnest { input, lists, ids, place, keep } => .Unnest { input: settled_in(mut r, input, moving, values, early, pool)?, lists: lists.clone(), ids: ids.clone(), place: place, keep: keep },
             _ => {
                 let below: Vec<Plan> = []
-                for i in p.inputs() { below.push(settled_in(mut r, i, moving, values, pool)?) }
+                for i in p.inputs() { below.push(settled_in(mut r, i, moving, values, early, pool)?) }
                 p.over(below)
             }
         }
     }
-    if p is .One | .Rows { .. } | .Held { .. } | .Shared { .. } | .Stored { .. } { return p.clone() }
+    if p is .Shared { query, ids, from } {
+        if r.made[query] is .Some(t) {
+            return Plan.Stored { table: r.ctx.alias(t, from, ids), ids: ids.clone() }
+        }
+        if !early { return p.clone() }
+        let q: Plan = r.shared[query].clone()
+        let seen_dep: Vec<u64> = [query]
+        let seen_bad: Vec<u64> = [query]
+        if q.outer_columns().len() > 0 || shared_depends_past(r, q, moving, values, mut seen_dep) || shared_unsafe_past(r, q, mut seen_bad) {
+            return p.clone()
+        }
+        let (n, raw) = estimate(mut r, q)
+        if n > KEEP || raw > KEEP || reading(mut r, q) > KEEP { return p.clone() }
+        let t: u64 = shared_table(mut r, query, [], pool)?
+        return Plan.Stored { table: r.ctx.alias(t, from, ids), ids: ids.clone() }
+    }
+    if p is .One | .Rows { .. } | .Held { .. } | .Stored { .. } { return p.clone() }
     if p is .Filter { input: .Shared { query, ids, from }, all } {
         if r.made[query] is .Some(t) {
             if r.ctx.rows(t) == 0 { return .Rows { ids: ids.clone(), rows: [] } }
@@ -154,6 +216,20 @@ priv fn settled_in(mut r: Runner, p: Plan, moving: Vec<u64>, values: Vec<u64>, p
     if p is .Scan { .. } {
         let (n, _) = estimate(mut r, p)
         if n > KEEP { return p.clone() }
+    }
+    if has_unmade_shared(r, p) {
+        let seen_dep: Vec<u64> = []
+        let seen_bad: Vec<u64> = []
+        let blocked: bool = !early || shared_depends_past(r, p, moving, values, mut seen_dep) || shared_unsafe_past(r, p, mut seen_bad)
+        if !blocked {
+            let (n, raw) = estimate(mut r, p)
+            if n > KEEP || raw > KEEP || reading(mut r, p) > KEEP { blocked = true }
+        }
+        if blocked {
+            let below: Vec<Plan> = []
+            for i in p.inputs() { below.push(settled_in(mut r, i, moving, values, early, pool)?) }
+            return p.over(below)
+        }
     }
     let w: Pipe = lower(mut r, p, [], pool)?
     let ids: Vec<u64> = p.outputs()
@@ -436,7 +512,7 @@ priv fn recurse(mut r: Runner, base: Plan, step: Plan, ids: Vec<u64>, step_ids: 
     r.turn_cols = r.columns.len()
     r.turn_sets = r.sets.len()
     if c.keyed is .Some(k) { return recurse_keyed(mut r, work, step, ids, step_ids, c, k.view(), pool)? }
-    let fixed: Plan = settled(mut r, step, c, pool)?
+    let fixed: Plan = settled(mut r, step, c, r.ctx.rows(work) > 0, pool)?
     r.turn_cols = r.columns.len()
     r.turn_sets = r.sets.len()
     let shared: Vec<Plan> = [r.shared[q].clone() for q in c.shared]
