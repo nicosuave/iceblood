@@ -4,6 +4,19 @@
 namespace exec
 
 /// The group key whose values the scan should tell the complete ones of, see [[scan.ScanSpec.parted]].
+/// When `stream` is true, also enables per-row-group streaming of complete groups directly into a group [[Outlet]].
+pub fn Prog.complete_by_for(p: Prog, stream: bool) -> Option<u64> {
+    if p.complete_by() is .Some(i) { return .Some(i) }
+    if !stream { return .None }
+    let .Some(go) = p.group_out else { return .None }
+    if !go.is_direct() || !(p.sink is .Group) || p.by.len() > 0 || p.sets_of.len() > 0 || p.codes.len() > 0 || p.grouping.len() > 0 { return .None }
+    if p.joins.len() > 0 || p.spreads.len() > 0 || p.ranked is .Some(_) || p.best is .Some(_) { return .None }
+    if p.states.any(|s: StateSpec| -> bool { s.distinct || s.kind is .Distinct | .Sample || s.kind.is_by() || s.keeps() }) { return .None }
+    for i in 0..p.keys.len() { if p.keys[i] is .Key(_) { return .Some(i) } }
+    .None
+}
+
+/// The group key whose values the scan should tell the complete ones of, see [[scan.ScanSpec.parted]].
 pub fn Prog.complete_by(p: Prog) -> Option<u64> {
     if !(p.sink is .Group) || p.by.len() > 0 || p.sets_of.len() > 0 || !p.aggs.any(|a: AggOut| -> bool { a.picks() }) { return .None }
     // Rows of a join may be left to other workers, or come out later.
@@ -39,22 +52,39 @@ priv const MOST_WAITING: u64 = 8
 /// Fewer groups than this aren't worth a part of their own.
 priv const LEAST_PART: u64 = 8_192
 
+/// Fewer groups than this in the first row group turn off streaming completion for low-cardinality sorted keys.
+priv const MIN_STREAM_COMPLETE: u64 = 4_096
+
 /// Before a row group of a scan that has a [[Prog.complete_by]]: puts away the groups there are, so that it starts a table in the order of
 /// its keys, whichever it is.
 pub fn Worker.begin_whole(mut w: Worker, cx: Context) {
+    if w.skip_complete { return }
     if w.groups.n >= LEAST_PART || w.groups.marks.len() > 0 || w.rows.len() != w.groups.n { w.finish_part(cx) } else if w.groups.n > 0 { w.set_rest(w.take_groups()) }
     w.whole = true
 }
 
 /// Once row group `id` is read, if all of its groups are in one table and came in the order of their keys: drops those which an aggregate
-/// isn't wanted of and which no rival can have more rows of, and puts away the others. Where most stay, they wait until it is known
-/// which keys the rivals really have.
+/// isn't wanted of and which no rival can have more rows of, and puts away the others. When streaming grouped results to an outlet,
+/// finalizes non-rival groups immediately into [[Worker.group_buf]].
 pub fn Worker.drop_complete(mut w: Worker, shared: Work, id: u64, rivals: Vec<scan.Rival>) fails { Error } {
+    if w.skip_complete { return }
     let p: view Prog = shared.cx.progs[w.branch]
-    let .Some(i) = p.complete_by() else { return }
+    let stream_out: bool = shared.group_outlet is .Some(_) && p.complete_by() is .None
+    let .Some(i) = p.complete_by_for(stream_out) else { return }
     let .Key(k) = p.keys[i] else { return }
     let n: u64 = w.groups.n
-    if !w.whole || w.loose > 0 || w.rows.len() != n || w.groups.reals != 0 || n > 0 && w.groups.sorted_key() != .Some(k) { return }
+    if stream_out && w.own.any(|t: parquet.StrTable| -> bool { t.has_mapped() || t.holds }) {
+        w.skip_complete = true
+        return
+    }
+    if !w.whole || w.loose > 0 || w.rows.len() != n || w.groups.reals != 0 || n > 0 && w.groups.sorted_key() != .Some(k) {
+        if stream_out && n > 0 && w.group_buf is .None && w.waiting.len() == 0 { w.skip_complete = true }
+        return
+    }
+    if stream_out && n > 0 && n < MIN_STREAM_COMPLETE && w.group_buf is .None && w.waiting.len() == 0 {
+        w.skip_complete = true
+        return
+    }
     if rivals.len() > 0 {
         let seen: Seen = seen_in(id, w.groups.keys[k])
         w.seen.push(seen)
@@ -62,9 +92,35 @@ pub fn Worker.drop_complete(mut w: Worker, shared: Work, id: u64, rivals: Vec<sc
     }
     let asked: Vec<u64> = []
     for y in w.waiting { for x in y.rivals { asked.push(x.id) } }
-    w.settle_waiting(p, k, shared.yard.seen_of(asked))?
+    let seen_waiting: Vec<Seen> = shared.yard.seen_of(asked)
+    if stream_out {
+        w.settle_waiting_stream(shared, p, k, seen_waiting)?
+    } else {
+        w.settle_waiting(p, k, seen_waiting)?
+    }
     if n == 0 { return }
     let known: Vec<Seen> = shared.yard.seen_of([x.id for x in rivals])
+    if stream_out {
+        let (done_idx, stay_idx): (Vec<u32>, Vec<u32>) = split_complete_keys(w.groups.keys[k], n, rivals, known)
+        if done_idx.len() * 2 >= n {
+            let part: Part = w.take_groups()
+            w.emit_complete_part(shared, p, k, move part, done_idx, stay_idx)?
+            return
+        }
+        let unresolved: bool = rivals.any(|r: scan.Rival| -> bool { r.id != scan.WHOLE_FILE && !known.any(|s: Seen| -> bool { s.id == r.id }) })
+        if !unresolved && w.group_buf is .None && w.waiting.len() == 0 {
+            w.skip_complete = true
+            return
+        }
+        let x = Waiting { part: w.take_groups(), rivals: rivals.clone() }
+        if w.waiting.len() < MOST_WAITING && unresolved {
+            w.waiting.push(move x)
+            return
+        }
+        let Waiting { part, .. } = move x
+        w.put_away(k, move part)
+        return
+    }
     let x = Waiting { part: w.take_groups(), rivals: rivals.clone() }
     let stay: Vec<u32> = staying(p, x.part, k, rivals, known)?
     if stay.len() * 2 <= n {
@@ -78,6 +134,79 @@ pub fn Worker.drop_complete(mut w: Worker, shared: Work, id: u64, rivals: Vec<sc
     }
     let Waiting { part, .. } = move x
     w.put_away(k, move part)
+}
+
+/// Splits sorted keys `0..n` into non-rival indices (complete in this row group) and rival indices.
+priv fn split_complete_keys(keys: Vec<i64>, n: u64, rivals: Vec<scan.Rival>, known: Vec<Seen>) -> (Vec<u32>, Vec<u32>) {
+    let hit: Vec<u8> = Vec.filled<u8>(n, 0)
+    for r in rivals {
+        let ranges: Vec<(i64, i64)> = [(r.lo, r.hi)]
+        for s in known { if s.id == r.id { ranges = [(s.first, s.before), (s.after, s.last)] } }
+        for (lo, hi) in ranges {
+            let g: u64 = first_from(keys, lo)
+            while g < n && keys[g] <= hi {
+                hit[g] = 1
+                g += 1
+            }
+        }
+    }
+    let (done, stay): (Vec<u32>, Vec<u32>) = ([], [])
+    for g in 0..n { if hit[g] == 0 { done.push(g.to_u32()) } else { stay.push(g.to_u32()) } }
+    (move done, move stay)
+}
+
+/// Streams resolved waiting parts when streaming complete groups to an outlet.
+priv fn Worker.settle_waiting_stream(mut w: Worker, shared: Work, p: Prog, k: u64, known: Vec<Seen>) fails { Error } {
+    let all: Vec<Waiting> = std.mem.replace<Vec<Waiting>>(mut w.waiting, [])
+    for given in move all {
+        let x: Waiting = move given
+        if x.rivals.any(|r: scan.Rival| -> bool { r.id != scan.WHOLE_FILE && !known.any(|s: Seen| -> bool { s.id == r.id }) }) {
+            w.waiting.push(move x)
+            continue
+        }
+        let (done_idx, stay_idx): (Vec<u32>, Vec<u32>) = split_complete_keys(x.part.keys[k], x.part.n, x.rivals, known)
+        let Waiting { part, .. } = move x
+        if done_idx.len() * 2 >= part.n {
+            w.emit_complete_part(shared, p, k, move part, done_idx, stay_idx)?
+        } else {
+            w.put_away(k, move part)
+        }
+    }
+}
+
+/// Finalizes the `done_idx` non-rival groups of `part` directly into `w.group_buf` -> `shared.group_outlet`,
+/// keeping `stay_idx` in `w.rest`.
+priv fn Worker.emit_complete_part(mut w: Worker, shared: Work, p: Prog, k: u64, move part: Part, done_idx: Vec<u32>, stay_idx: Vec<u32>) fails { Error } {
+    let .Some(o) = shared.group_outlet else { return }
+    let .Some(go) = p.group_out else { return }
+    if w.group_plan is .None {
+        w.group_plan = .Some(build_group_plan(shared.cx, p, go, .Worker, o, shared.cx.workers)?)
+    }
+    let .Some(plan) = w.group_plan else { return }
+    let p_part: Part = move part
+    if !plan.direct {
+        w.skip_complete = true
+        w.put_away(k, move p_part)
+        return
+    }
+    if stay_idx.len() > 0 { w.set_rest(p_part.choose(stay_idx)) }
+    let done_part: Part = if stay_idx.len() == 0 { move p_part } else {
+        let chosen: Part = p_part.choose(done_idx)
+        w.reuse(move p_part)
+        move chosen
+    }
+    let place: Vec<u64> = Vec.filled<u64>(p.owns, 0)
+    let cols: Vec<Col> = shared.cx.group_columns(p, mut done_part, .None, .Some(w.own), place)?
+    let n: u64 = done_part.n
+    let buf: GroupBuf = match std.mem.replace<Option<GroupBuf>>(mut w.group_buf, .None) {
+        .Some(b) => move b,
+        .None => GroupBuf {},
+    }
+    let fed: Result<(), Error> = try buf.feed(shared.cx, plan, o, move cols, n, w.own, is_set(shared.tight), .Some(shared.halt), .Defer)
+    while buf.outbox.try_pop() is .Some(f) { w.outbox.push(move f) }
+    w.group_buf = .Some(move buf)
+    compact_rest_own(p, mut w)
+    fed?
 }
 
 /// All groups of the table, which starts over.
@@ -154,7 +283,17 @@ pub fn Worker.end_seen(mut w: Worker, p: Prog, known: Vec<Seen>) fails { Error }
             for r in x.rivals { if find_seen(known, r.id) is .Some(s) { some.push(s) } }
             w.settle_one(p, k, move x, some)?
         }
-    } }
+    } } else if w.waiting.len() > 0 {
+        // Streaming completion parts whose rivals never settled go straight to merge.
+        let all: Vec<Waiting> = std.mem.replace<Vec<Waiting>>(mut w.waiting, [])
+        for given in move all {
+            let Waiting { part, .. } = move given
+            if part.n > 0 {
+                w.parted += part.bytes()
+                w.parts.push(move part)
+            }
+        }
+    }
     w.end_rest()
     w.emptied = []
 }
@@ -252,10 +391,11 @@ priv fn Worker.end_rest(mut w: Worker) {
     w.parts.push(move r)
 }
 
-/// What [[Worker.rest]], [[Worker.waiting]], [[Worker.emptied]] and [[Worker.sorting]] take.
+/// What [[Worker.rest]], [[Worker.waiting]], [[Worker.emptied]], [[Worker.sorting]] and [[Worker.group_buf]] take.
 pub fn Worker.kept_apart(w: Worker) -> u64 {
     let out: u64 = if w.rest is .Some(r) { r.bytes() } else { 0 }
     for x in w.waiting { out += x.part.bytes() }
     for v in w.emptied { out += v.cap() * 8 }
+    if w.group_buf is .Some(b) { out += b.bytes() }
     out + w.sorting.place.cap() * 4 + w.sorting.out.cap() * 8
 }

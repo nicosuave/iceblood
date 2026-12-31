@@ -1,0 +1,115 @@
+/// Routes top-level groupings (with optional HAVING filters and computed projections above them) directly into an
+/// [[exec.Outlet]] so COPY, CREATE TABLE AS, and INSERT ... SELECT write grouped results while partitions are merged.
+namespace engine
+
+/// If `plan` is a chain of zero or more filters/projections over an `.Aggregate` (without sequence calls or
+/// quantile-list lowering), executes the grouping with `outlet` attached so finished groups stream straight to `outlet`.
+/// Returns `.None` when `plan` has another shape (e.g. Sort, Limit, Window, DISTINCT ON, Join, Set) or `outlet` is a
+/// client flow / row-amending sink.
+priv fn groups_to(mut r: Runner, plan: Plan, ids: Vec<u64>, pool: objstore.Pool, outlet: view exec.Outlet) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if outlet.is_flow() || outlet.has_lead() { return .None }
+    let rev_steps: Vec<exec.Step> = []
+    let at: Plan = plan.clone()
+    let base: Option<(Plan, AggInfo)> = .None
+    loop {
+        match at {
+            .Filter { input, all } => {
+                if all.any(|e: exec.Ex| -> bool { e.counts() }) { return .None }
+                rev_steps.push(.Filter { all: all.clone() })
+                at = input.clone()
+            }
+            .Project { input, items } => {
+                if has_lists(input) { return .None }
+                if items.any(|x: (u64, exec.Ex)| -> bool { x.1.counts() }) { return .None }
+                rev_steps.push(.Compute { items: items.clone() })
+                at = input.clone()
+            }
+            .Aggregate { input, agg } => {
+                base = .Some((input.clone(), agg.clone()))
+                break
+            }
+            _ => { return .None }
+        }
+    }
+    let .Some((input, raw_agg)) = move base else { return .None }
+    let post: Vec<exec.Step> = []
+    while rev_steps.try_pop() is .Some(s) { post.push(move s) }
+    let agg: AggInfo = raw_agg
+    if agg.sets.len() == 0 && post.len() > 0 {
+        if post[0] is .Filter { all } { agg = keeping(agg, all) }
+    }
+    if late_extremes(mut r, input, agg, [], pool)? is .Some(p) {
+        let pipe: Pipe = move p
+        pipe.steps.append_cloned(post)
+        outlet.mark_unordered()
+        return .Some(store_own(mut r, mut pipe, ids, pool, .Some(outlet))?)
+    }
+    let mine: Vec<u64> = unread_group_keys(agg, post, ids)
+    note_unread(mut r, input, agg)
+    match plan_groups(mut r, input, agg, [], false, pool, false, false, .None, false, mine)? {
+        .Done(t) => {
+            outlet.mark_unordered()
+            let pipe = Pipe { source: .Table(t), steps: move post }
+            .Some(store_own(mut r, mut pipe, ids, pool, .Some(outlet))?)
+        }
+        .Later { table, sums } => {
+            if sums.items.any(|x: (u64, exec.Ex)| -> bool { x.1.counts() }) { return .None }
+            outlet.mark_unordered()
+            let steps: Vec<exec.Step> = [.Compute { items: sums.items.clone() }]
+            steps.append_cloned(post)
+            let pipe = Pipe { source: .Table(table), steps: move steps }
+            .Some(store_own(mut r, mut pipe, ids, pool, .Some(outlet))?)
+        }
+        .Go { input: below, agg: rest, changed: _, sums } => {
+            let full_post: Vec<exec.Step> = []
+            if sums is .Some(s) {
+                if s.items.any(|x: (u64, exec.Ex)| -> bool { x.1.counts() }) { return .None }
+                full_post.push(.Compute { items: s.items.clone() })
+            }
+            full_post.append_cloned(post)
+            let g: Unended = last_step(mut r, below, rest, [], .None, .None, pool, true)?
+            if sums is .None {
+                if rows_as_groups(r, g) is .Some(p) {
+                    r.trace.push("each row is a group of its own")
+                    if p.source is .Table(t) { r.ctx.join_pieces_up(t) }
+                    let pipe: Pipe = move p
+                    pipe.steps.append_cloned(full_post)
+                    outlet.mark_unordered()
+                    return .Some(store_own(mut r, mut pipe, ids, pool, .Some(outlet))?)
+                }
+            }
+            if rest.sets.len() == 0 { r.unread_now = [g.made[i] for i in 0..g.ids.len() if mine.contains(g.ids[i])] }
+            let go = exec.GroupOut {
+                alias_from: g.made.clone(), alias_to: g.ids.clone(), steps: full_post.clone(),
+                ids: ids.clone(), types: [r.columns[id].typ for id in ids],
+            }
+            r.ctx.in_pieces = false
+            outlet.mark_unordered()
+            let t: u64 = finish_own(mut r, mut g.from, g.end, pool, .Some(outlet), .Some(move go))?
+            r.unread_now = []
+            if g.guess is .Some(n) { expect_end(mut r, n) }
+            if r.ctx.take_group_emitted() { return .Some(t) }
+            let named: u64 = called_right(mut r, g, t)
+            let tail = Pipe { source: .Table(named), steps: move full_post }
+            .Some(store_own(mut r, mut tail, ids, pool, .None)?)
+        }
+    }
+}
+
+/// Text key column ids of `agg` that neither `post` nor the final output `ids` read.
+priv fn unread_group_keys(agg: AggInfo, post: Vec<exec.Step>, ids: Vec<u64>) -> Vec<u64> {
+    if agg.sets.len() > 0 { return [] }
+    let read: Vec<u64> = ids.clone()
+    for s in post {
+        match s {
+            .Filter { all } => { for e in all { e.columns(mut read) } }
+            .Compute { items } => { for (_, e) in items { e.columns(mut read) } }
+            _ => {}
+        }
+    }
+    let out: Vec<u64> = []
+    for (id, e) in agg.keys { if e.typ.is_bytes() && !read.contains(id) { out.push(id) } }
+    out
+}
