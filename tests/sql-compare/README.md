@@ -66,6 +66,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `streamed_left.py BIN SEED N`: `COPY` of a table left joined to a grouping of itself, whose filters are the same, wider or narrower, against DuckDB, with `--without turned` and under a memory limit that the left side exceeds.
 - `repeated.py BIN SEED N`: random queries that write the same grouping out twice, or almost, against DuckDB. Needs the tables of mk.py.
 - `alike_joins.py BIN SEED N`: random queries with subqueries that join the same files in ways that differ in little, `ASOF` ones included, and filters with `random()` on join keys, against DuckDB.
+- `empty_unions.py BIN SEED N`: multi-branch `UNION ALL` queries and recursive steps with empty and non-empty materialized CTEs, `INNER`/`LEFT`/`FULL`/`SEMI`/`ANTI` joins, runtime-emptied filters, aggregates, and windows, against DuckDB.
 - `twins.py BIN SEED N`: random queries that compare rows with an aggregate over like rows, against DuckDB. Needs the tables of mk.py. A build of `tiny.sh` looks kept rows up in sets of more than two keys.
 
 - `fulltop.py BIN SEED N`: random full joins and top-N lists by text, against DuckDB.
@@ -96,7 +97,6 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `recursion.py BIN SEED N`: recursive queries of up to 150 small steps, over numbers, texts, nulls, joins and aggregates.
 - `recursive_steps.py BIN SEED N`: recursive queries whose steps are whole queries: `WITH` queries read several times, laterals, the same subquery in several places, and lists, structs and maps in another type than the base's.
 - `outer_ctes.py BIN SEED N`: non-recursive laterals and correlated subqueries with chains of `WITH` queries that read the outer row and each other, over tables with duplicate and NULL outer values, against DuckDB.
-- `empty_unions.py BIN SEED N`: multi-branch `UNION ALL` queries and recursive steps with empty and non-empty materialized CTEs, `INNER`/`LEFT`/`FULL`/`SEMI`/`ANTI` joins, runtime-emptied filters, aggregates, and windows, against DuckDB.
 - `joined_totals.py BIN SEED N`: rows with totals over their whole partitions, below filters, joins, unions and more windows, against DuckDB. Says for how many the totals were joined to a second scan.
 - `late_texts.py BIN SEED N`: joins on a nearly unique number and a text, and joins that compare texts of both sides in other ways, against DuckDB. Says how many compared the text only once the number had found the row.
 
