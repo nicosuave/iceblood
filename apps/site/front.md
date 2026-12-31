@@ -4,11 +4,17 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 ## Benchmarks
 
+### Local Parquet: TPC-H SF100
+
+<!-- results of README.md -->
+
+[Method, spread between rounds, per-query times](../../docs/benchmarks/local-parquet.md) · [TPC-H SF10](../../docs/benchmarks/tpch-sf10-local.md)
+
 ### Local Parquet: ClickBench
 
 <!-- results of README.md -->
 
-[Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md) · [TPC-H SF10](../../docs/benchmarks/tpch-sf10-local.md)
+[Method, spread between rounds, per-query times](../../docs/benchmarks/clickbench.md)
 
 ## Every query
 
@@ -17,6 +23,10 @@ Time of the other engine divided by iceblood's, for each query, on a logarithmic
 ### ClickBench
 
 <!-- by query: docs/benchmarks/clickbench.md -->
+
+### TPC-H SF100, local
+
+<!-- by query: docs/benchmarks/local-parquet.md -->
 
 ## Notebook app
 
