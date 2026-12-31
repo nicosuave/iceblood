@@ -1,5 +1,5 @@
 // Draws the frames of Blood's UI package on a 2D canvas, and measures text for it: the `blood_ui_*` functions that the window's
-// module imports. The layouts of quads, triangles, strokes and text runs are those of pkg/ui in Blood 0.0.24.
+// module imports. The layouts of quads, triangles, strokes and text runs are those of pkg/ui in Blood 0.0.25.
 
 const SANS = 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif'
 const MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace'

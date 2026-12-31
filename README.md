@@ -352,11 +352,11 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 
 ### Build from source
 
-Install [Blood](https://blood-lang.org) 0.0.24 (Linux requires Clang 16+), then build:
+Install [Blood](https://blood-lang.org) 0.0.25 (Linux requires Clang 16+), then build:
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
-sh install.sh --version 0.0.24
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
+sh install.sh --version 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/nicosuave/iceblood && cd iceblood

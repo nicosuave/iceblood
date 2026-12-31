@@ -69,7 +69,7 @@ Compared with the Node.js package, there are no transactions, no `interrupt()`, 
 
 ## Build from source
 
-The module uses Blood 0.0.24 and the same workspace and lock file as the native engine.
+The module uses Blood 0.0.25 and the same workspace and lock file as the native engine.
 
 ```sh
 tests/wasm/all.sh --no-check   # writes apps/web/js/iceblood.wasm; without --no-check, also tests it in Chromium

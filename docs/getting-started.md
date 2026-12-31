@@ -37,11 +37,11 @@ The examples below run `./iceblood` from the current directory. With an installe
 
 ## Build from source
 
-Supported platforms: Linux (x86-64 and ARM64, Clang 16+ required), macOS (Apple Silicon), and Windows (x86-64). Requires [Blood](https://blood-lang.org) 0.0.24.
+Supported platforms: Linux (x86-64 and ARM64, Clang 16+ required), macOS (Apple Silicon), and Windows (x86-64). Requires [Blood](https://blood-lang.org) 0.0.25.
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
-sh install.sh --version 0.0.24
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
+sh install.sh --version 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/nicosuave/iceblood && cd iceblood

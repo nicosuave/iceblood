@@ -22,8 +22,8 @@ say "data and builds"
 hits=~/ClickBench/hits.parquet
 curl -sSf --retry 5 -C - -o "$hits" https://clickhouse-public-datasets.s3.amazonaws.com/hits_compatible/hits.parquet &
 data=$!
-curl -fsSL -o ~/install-blood.sh https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
-sh ~/install-blood.sh --version 0.0.24 >/dev/null
+curl -fsSL -o ~/install-blood.sh https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
+sh ~/install-blood.sh --version 0.0.25 >/dev/null
 export PATH=$HOME/.blood/bin:$PATH
 [ -d ~/src ] || git clone -q https://github.com/nicosuave/iceblood ~/src
 for b in "$@"; do
