@@ -1,6 +1,6 @@
 # in_values.py BIN SEED N: random `x [NOT] IN (SELECT ..)` as a value, in WHERE, in CASE and under OR, with nulls on either side, by one
-# or two columns, correlated by equality, by a range or not at all, over sets that may be empty, against DuckDB. For bind_in_query in
-# pkg/engine/subquery.blood. Needs duckdb.
+# or two columns, correlated by equality, by a range or not at all, over sets that may be empty or literal rows, against DuckDB. For bind_in_query in
+# pkg/engine/subquery.blood and pkg/engine/listed_rows.blood. Needs duckdb.
 import csv, io, os, random, re, subprocess, sys, tempfile
 import duckdb
 
@@ -22,6 +22,12 @@ def member():
     on = R.sample(['b.g = a.g', 'b.h = a.h', 'b.g is not distinct from a.g', 'b.h > a.h', 'b.g + 1 = a.h', 'a.id % 3 = 0', 'b.g = a.g and b.h = a.h'], R.choice([0, 0, 1, 1, 1, 2]))
     on += R.sample(['b.x < 20', 'b.x is not null', 'b.g = 2', 'b.id < 0', 'b.id % 2 = 0', 'b.g = 9'], R.choice([0, 0, 0, 1]))
     left, right = R.choice([('a.x', 'b.x')] * 4 + [('a.s', 'b.s')] * 2 + [('null', 'b.x'), ('a.x', 'null::int'), ('a.x + a.h', 'b.x + b.h'), ('7', 'b.x'), ('(a.x, a.h)', 'b.x, b.h'), ('(a.x, a.s)', 'b.x, b.s'), ('a.x::bigint', 'b.x')])
+    if R.random() < .3:
+        text = R.random() < .3
+        values = [R.choice(["'s1'", "'s4'", "'s19'", "'zz'"] + ['null'] * (R.random() < .3)) if text else str(R.choice([1, 2, 5, 9, 30, 99] + ['null'] * (R.random() < .3))) for _ in range(R.choice([1, 2, 5, 20]))]
+        x = 'a.s' if text else R.choice(['a.x', 'a.x', 'a.x + a.h', 'a.x::bigint', 'a.g'])
+        known = f"(values {', '.join(f'({v})' for v in values)}) v(y){R.choice([''] * 4 + [' where y is not null', ' where false'])}"
+        return R.choice([f'{x} in (select y from {known})', f'{x} not in (select y from {known})', f'{x} not in (select y from {known})', f"{R.choice(['', 'not '])}exists (select 1 from (select y from {known}) where y = {x})"])
     rows = f"from b{' where ' + ' and '.join(on) if on else ''}"
     # A grouped, distinct or limited set stays whole.
     set_ = R.choice([f'select {right} {rows}'] * 6 + [f'select distinct {right} {rows}'] + ([f'select max(b.x) {rows}', f'select max(b.x) {rows} group by b.h'] if left == 'a.x' and right == 'b.x' else []))

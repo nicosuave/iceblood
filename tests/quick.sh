@@ -296,6 +296,7 @@ functions/geometry_nan.py 1 100
 functions/geoparquet.py 1 60
 functions/geo_boxes.py 1 5
 functions/small_differences.py 1
+functions/variant_hash_json_rowid.py 1 200
 types/fixed_lists.py 1 10
 types/nested_mix.py 2 100
 match/compare.py 1 1500
