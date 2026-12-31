@@ -3,12 +3,14 @@
 #                                 ClickHouse and DuckDB tables are, and its text index; prints times, memory and sizes
 #   check BIN LAKE SOURCE         compares every answer with DuckDB over SOURCE, with the word rules and BM25 written again here, and tells for each
 #                                 query what the index did and how much of the data files was read
+#   answers BIN LAKE LOG.gz       for the whole billion, where that takes too much memory: compares counts, joins and the counts of groups with those of a
+#                                 published run, such as SearchBench's runs/hippo-20261105/extra/clickhouse-1p7g/rounds/r1-ch17/*.results.log.gz
 #   run OUT.json LAKE NAME=BIN..  times them as SearchBench does: each query in a new process, three times in a row (cold, hot, hot), with --cache-memory 0.
 #                                 What was read of the index stays in memory even so, where the published runs of ClickHouse and Datadog keep only
 #                                 metadata: compare cold runs with theirs, not hot ones. Builds take turns, ROUNDS (3) times. Prints medians, and on S3 the requests and bytes of each run
 # LAKE is a directory or s3://BUCKET/PLACE, whose requests are those that iceblood counts. With S3SIM=<binary> it is the root of that store instead, which
 # counts them, and the table lies in its bucket `logs`. LATENCY_US (20000), CONN_MBPS (90) and TOTAL_MBPS (1000) are its delays, for `run` alone. Before a cold run on a local disk the table's files are dropped from the page cache.
-# WORKERS and MEMORY (MB) go to iceblood; HOT_CACHE=on leaves its cache of data on.
+# WORKERS and MEMORY (MB) go to iceblood, DUCKDB_MEMORY (4GB) to DuckDB; HOT_CACHE=on leaves its cache of data on.
 import collections,csv,glob,io,json,math,os,re,resource,subprocess,sys,time,urllib.request
 import numpy as np
 HERE=os.path.dirname(os.path.abspath(__file__)); E=os.environ.get; SIM=E('S3SIM'); PORT='9134'; URL=f'http://127.0.0.1:{PORT}'; csv.field_size_limit(10**9)
@@ -60,7 +62,7 @@ PATTERNS={'failed([^a-z0-9]+[a-z0-9]+){0,2}':"regexp_matches({w}, ' failed ([a-z
     ')conn':"contains({w}, ' conn')",')c[a-z0-9]che(':"regexp_matches({w}, ' c[a-z0-9]che ')","'tion(":"contains({w}, 'tion ')"}
 def check(b,lake,source):
     import duckdb; sys.path.insert(0,HERE); import ref
-    s=Store(lake); c=duckdb.connect(); c.execute("set timezone = 'UTC'; set memory_limit = '4GB'")
+    s=Store(lake); c=duckdb.connect(); c.execute(f"set timezone = 'UTC'; set memory_limit = '{E('DUCKDB_MEMORY','4GB')}'")
     # Every text as its words, and each word's count from there. The logs have two characters beyond ASCII, µ, which is a letter, and ⨯, which isn't.
     c.execute(f"""create table logs as select epoch_ns(Timestamp) as Timestamp, ServiceName, SeverityText, SeverityNumber, ScopeName, TraceId, Body,
         ' ' || trim(regexp_replace(lower(Body), '[^\\p{{L}}\\p{{N}}]+', ' ', 'g')) || ' ' as w from read_parquet('{source}')""")
@@ -114,6 +116,15 @@ def check(b,lake,source):
         bad+=not ok; read=num('bytes_read'); how='chose the best rows' if 'the text index chose' in x else 'none' if not num('searched') else 'alone' if num('answered') and not read else 'then rows are read'
         print(f"| {q} | {n} | {'yes' if ok else 'NO'}{', by the words of the phrase' if others else ''} | {how} | {read/1e6:.1f} | {num('rows_in')} |",flush=True)
     s.close(); print(bad,'bad'); sys.exit(bad>0)
+def answers(b,lake,log):
+    import gzip
+    said={int(n):rows.strip('\n').split('\n') for n,rows in re.findall(r'^===== Q(\d+) \(rows: \d+\) =====\n.*?^----- result -----\n(.*?)(?=^=====|\Z)',gzip.open(log,'rt').read(),re.M|re.S)}
+    s=Store(lake); bad=seen=0
+    for q,task,_,sql in queries():
+        if sql is None or task not in('count','join','group_by') or int(q[1:]) not in said: continue
+        have=sorted(int(g[-1]) for g in list(csv.reader(io.StringIO(s.run(b,sql).stdout)))[1:]); want=sorted(int(x.split('\t')[-1]) for x in said[int(q[1:])] if x); seen+=1
+        if have!=want: bad+=1; print(q,'gives',have[-5:],'and not',want[-5:],flush=True)
+    s.close(); print(seen,'compared,',bad,'differ'); sys.exit(bad>0 or seen==0)
 def run(out,lake,*builds):
     builds=[x.split('=',1) for x in builds]; s=Store(lake,slow=True); Q=[q for q in queries() if q[3]]; got=collections.defaultdict(list); rounds=int(E('ROUNDS','3')); cache=['--stats']*(s.remote and not s.sim)+([] if E('HOT_CACHE')=='on' else ['--cache-memory','0'])
     for r in range(rounds):
@@ -141,4 +152,4 @@ def run(out,lake,*builds):
     for label,some in [('the 57 of the published comparison',common)]+[(t,[q for q,u,o,_ in Q if u==t and not o]) for t in ('count','group_by','recent','top_k','join')]:
         print(f'{label} ({len(some)} queries), geometric means of medians: '+'; '.join(f'{n} cold {mean(cold,n,some):.1f} ms, hot {mean(hot,n,some):.1f} ms'+(f", {sum(med(lambda x:x['requests'][0],n,q) for q in some):.0f} requests and {sum(med(lambda x:x['bytes'][0],n,q) for q in some)/1e6:.0f} MB cold in all" if s.remote else '') for n,_ in builds))
     spread=[max(v)/min(v) for (n,q) in got for v in [[hot(x) for x in got[n,q]]]]; print(f'slowest round over fastest, hot: median {np.median(spread):.2f}, worst {max(spread):.2f}; {rounds} rounds')
-if __name__=='__main__': dict(load=load,check=check,run=run)[sys.argv[1]](*sys.argv[2:])
+if __name__=='__main__': dict(load=load,check=check,answers=answers,run=run)[sys.argv[1]](*sys.argv[2:])
