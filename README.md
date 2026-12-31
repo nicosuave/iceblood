@@ -2,7 +2,7 @@
 
 A fast, Iceberg-native analytical SQL engine, written in pure [Blood](https://blood-lang.org).
 
-iceblood queries Apache Iceberg tables where they are, in S3, R2, GCS or Azure, with DuckDB's SQL dialect. As of December 30, 2026, it is the fastest Iceberg engine in [ClickBench](https://benchmark.clickhouse.com/#storage=+iceberg&category=-joke), first on all nine machines, and has the lowest total time on local Parquet in the [benchmarks below](#benchmarks).
+iceblood queries Apache Iceberg tables where they are, in S3, R2, GCS or Azure, with DuckDB's SQL dialect. As of December 31, 2026, it is the fastest Iceberg engine in [ClickBench](https://benchmark.clickhouse.com/#storage=+iceberg&category=-joke), first on all nine machines by its combined score, and has the lowest total time on local Parquet in the [benchmarks below](#benchmarks).
 
 The whole stack is Blood: SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, Iceberg, object storage clients and TLS, in one binary with zero C, C++ or Rust dependencies.
 
