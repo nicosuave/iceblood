@@ -45,6 +45,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `suite_vs_duckdb.py QUERIES LAKE BIN`: times against DuckDB on the lake's own data files, 4 threads, best of 3, and where we are furthest behind.
 - `pair_joins.py ICEBLOOD QUERIES TABLES`: what joins on several keys cost over a set of queries, and how many rows they drop.
 - `chained.py BIN SEED N`: random filters that compare columns with each other and with constants, against DuckDB. `chained.py BIN --bytes` shows what two of them read.
+- `edge_shapes.py BIN SEED N`: random window frames, aggregates of pairs with `FILTER`, `arg_min(DISTINCT x, y, n)`, captures of regexes, and filters that can fail over joins, `EXCEPT`, `INTERSECT` and `arg_max`, against DuckDB. 1,000 queries take 5 s.
 - `intervals.py BIN SEED N`: random filters that compute with several columns, with nulls, infinite dates, casts, `CASE`, `NOT`, `OR` and joins, over eight small files under one of six partition specs, against DuckDB. `--errors` shows those that only one of them refuses, mostly overflows that depend on the order of evaluation.
 - `regrouped.py BIN SEED N`: aggregates over a table joined to a grouping of itself (TPC-H Q18), with repeated and null keys, against DuckDB and `--without early-groups`.
 - `nearly_whole.py BIN SEED N`: groupings under filters that nearly all rows pass, where the rows left out hold keys of their own, numbers that overflow or divide by zero, and nulls, against DuckDB.
