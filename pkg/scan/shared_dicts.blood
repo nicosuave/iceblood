@@ -27,11 +27,9 @@ priv const DICT_WAIT_MS: i64 = 2
 /// Lifecycle state of one column's shared dictionary slot within a split row group.
 @derive(Copy, Eq)
 priv enum SlotKind {
-    /// Not yet fetched or decoded.
+    /// Not yet decoded.
     Empty
-    /// A remote piece has included this dictionary page in its in-flight fetch.
-    Fetching
-    /// A worker is currently decoding this dictionary page locally.
+    /// A worker is currently decoding this dictionary page.
     Decoding
     /// Immutable decoded dictionary (and optional filter verdict) is published and ready.
     Ready
@@ -242,20 +240,32 @@ priv fn lookup_group_dicts(lock: std.sync.Mutex<State>, dict_id: u64) -> Option<
     })
 }
 
-/// Returns a per-column boolean vector where `true` means `col.dict` does not need to be read from
-/// disk (its shared dictionary slot is already `.Ready` or `.Failed`).
-priv fn ready_dict_mask(lock: std.sync.Mutex<State>, dict_id: u64, nc: u64) -> Vec<bool> {
-    let out: Vec<bool> = Vec.filled<bool>(nc, false)
-    let .Some(g) = lookup_group_dicts(lock, dict_id) else { return out }
+/// Acquires live handles to every already-`.Ready` shared dictionary of `dict_id` (up to
+/// [[MAX_LENT_DICTS]]). Local callers call this BEFORE planning disk reads so a dictionary is
+/// omitted from `want_column_ex` only when this piece already holds a reference to it.
+priv fn take_ready_shared_dicts(lock: std.sync.Mutex<State>, dict_id: u64, nc: u64) -> HeldDicts {
+    if dict_id == NO_SHARED_DICTS { return empty_held_dicts() }
+    let .Some(g) = lookup_group_dicts(lock, dict_id) else { return empty_held_dicts() }
+    defer drop_group_dicts(move g)
+    let out = HeldDicts {
+        dicts: Vec.new_linear<std.sync.Shared<parquet.DecodedDict>>(),
+        slots: Vec.filled<u64>(nc, parquet.NO_SHARED_DICT),
+    }
     g.with(|gd: GroupDicts| {
         gd.mu.with(|mut slots: Vec<DictSlot>| {
             let n: u64 = std.num.min(nc, slots.len())
             for c in 0..n {
-                if slots[c].kind == .Ready || slots[c].kind == .Failed { out[c] = true }
+                if out.dicts.len() >= MAX_LENT_DICTS { break }
+                if slots[c].kind == .Ready {
+                    if slots[c].dict is .Some(d) {
+                        let idx: u64 = out.dicts.len()
+                        out.dicts.push_linear(d.share())
+                        out.slots[c] = idx
+                    }
+                }
             }
         })
     })
-    drop_group_dicts(move g)
     out
 }
 
@@ -362,8 +372,11 @@ priv fn decode_and_publish_slot(
         } else { (0, 0) },
     }
     if dict_loc.1 == 0 {
+        // This piece does not have the dictionary bytes (e.g. a remote pass before `with_dictionaries`):
+        // leave the slot `.Empty` so another piece or a retry can still decode and share it, and let
+        // `open_column` behave identically to main.
         let wake: u64 = gd.mu.with(|mut slots: Vec<DictSlot>| -> u64 {
-            slots[c].kind = .Bypass
+            if slots[c].kind == .Decoding { slots[c].kind = .Empty }
             let n: u64 = slots[c].waiters
             slots[c].waiters = 0
             n
@@ -444,7 +457,8 @@ priv fn decode_and_publish_slot(
 }
 
 /// Ensures every needed large dictionary of `u` for `pass` is decoded into `u.shared_dicts` and
-/// returns held handles ready to lend into [[parquet.Source.dicts]].
+/// returns held handles ready to lend into [[parquet.Source.dicts]]. Any handles already acquired
+/// in `pre` before reading from disk are reused directly.
 ///
 /// Pass 1 walks needed columns without blocking: any `.Empty` column is claimed and decoded
 /// immediately so sibling workers decode distinct columns in parallel. Pass 2 waits on any column
@@ -452,22 +466,36 @@ priv fn decode_and_publish_slot(
 priv fn prepare_shared_dicts(
     lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, u: Unit, pass: Pass, paged: u64,
     early: parquet.Source, early_at: objstore.ReadPlan, late: parquet.Source, late_at: objstore.ReadPlan, mut stats: parquet.CursorStats,
+    pre: HeldDicts,
 ) -> HeldDicts fails { parquet.Error } {
     if u.shared_dicts == NO_SHARED_DICTS { return empty_held_dicts() }
-    let .Some(g) = lookup_group_dicts(lock, u.shared_dicts) else { return empty_held_dicts() }
-    defer drop_group_dicts(move g)
     let nc: u64 = plan.spec.columns.len()
-    let drops: bool = drops_keys(u, pass)
     let out = HeldDicts {
         dicts: Vec.new_linear<std.sync.Shared<parquet.DecodedDict>>(),
         slots: Vec.filled<u64>(nc, parquet.NO_SHARED_DICT),
     }
+    // Reuse handles already acquired before disk reads (local `run_local_body`) first so no
+    // omitted dictionary can ever be lost.
+    let pre_n: u64 = std.num.min(nc, pre.slots.len())
+    for c in 0..pre_n {
+        if out.dicts.len() >= MAX_LENT_DICTS { break }
+        let pi: u64 = pre.slots[c]
+        if pi != parquet.NO_SHARED_DICT && pi < pre.dicts.len() {
+            let idx: u64 = out.dicts.len()
+            out.dicts.push_linear(pre.dicts[pi].share())
+            out.slots[c] = idx
+        }
+    }
+    let .Some(g) = lookup_group_dicts(lock, u.shared_dicts) else { return out }
+    defer drop_group_dicts(move g)
+    let drops: bool = drops_keys(u, pass)
     let waiting: Vec<u64> = []
     let failed: Option<parquet.Error> = .None
     g.with(|gd: GroupDicts| {
         // Pass 1: claim and decode any unstarted columns in parallel across workers without waiting.
         for c in 0..nc {
             if out.dicts.len() >= MAX_LENT_DICTS { break }
+            if out.slots[c] != parquet.NO_SHARED_DICT { continue }
             if !pass_reads(u, plan.spec, plan.sets, c, pass, drops) || plan.spec.columns[c].part is .Some(_) { continue }
             if !col_eligible_shared_dict(u.columns[c]) { continue }
             let got: Option<std.sync.Shared<parquet.DecodedDict>> = .None
@@ -487,7 +515,7 @@ priv fn prepare_shared_dicts(
                         .GotFailed
                     }
                     .Bypass => .Skip
-                    .Decoding | .Fetching => .WaitOther
+                    .Decoding => .WaitOther
                     .Empty => {
                         slots[c].kind = .Decoding
                         .ClaimedDecode
@@ -551,7 +579,7 @@ priv fn prepare_shared_dicts(
                                 slots[c].kind = .Decoding
                                 .ClaimedDecode
                             }
-                            .Decoding | .Fetching => {
+                            .Decoding => {
                                 slots[c].waiters += 1
                                 .WaitOther
                             }
@@ -618,133 +646,6 @@ priv fn prepare_shared_dicts(
     out
 }
 
-/// For remote fetches: atomically claims `.Empty -> .Fetching` for column `c` when this piece should
-/// request `col.dict` over the network. Returns `true` if `col.dict` should be OMITTED from this
-/// piece's request (already `.Ready`, `.Failed`, `.Decoding`, or `.Fetching` by a sibling piece).
-priv fn claim_remote_dict(lock: std.sync.Mutex<State>, dict_id: u64, c: u64, mut claimed: Vec<u64>) -> bool {
-    if dict_id == NO_SHARED_DICTS { return false }
-    let .Some(g) = lookup_group_dicts(lock, dict_id) else { return false }
-    defer drop_group_dicts(move g)
-    g.with(|gd: GroupDicts| -> bool {
-        gd.mu.with(|mut slots: Vec<DictSlot>| -> bool {
-            if c >= slots.len() { return false }
-            match slots[c].kind {
-                .Empty => {
-                    slots[c].kind = .Fetching
-                    claimed.push(c)
-                    false
-                }
-                .Fetching | .Decoding | .Ready | .Failed => true
-                .Bypass => false
-            }
-        })
-    })
-}
-
-/// Whether any column of `u` read by `pass` is still being fetched by a sibling remote piece.
-priv fn has_fetching_dicts(lock: std.sync.Mutex<State>, plan: Plan, u: Unit, pass: Pass) -> bool {
-    if u.shared_dicts == NO_SHARED_DICTS { return false }
-    let .Some(g) = lookup_group_dicts(lock, u.shared_dicts) else { return false }
-    defer drop_group_dicts(move g)
-    let drops: bool = drops_keys(u, pass)
-    g.with(|gd: GroupDicts| -> bool {
-        gd.mu.with(|mut slots: Vec<DictSlot>| -> bool {
-            for c in 0..std.num.min(plan.spec.columns.len(), slots.len()) {
-                if !pass_reads(u, plan.spec, plan.sets, c, pass, drops) || plan.spec.columns[c].part is .Some(_) { continue }
-                if slots[c].kind == .Fetching { return true }
-            }
-            false
-        })
-    })
-}
-
-/// Decodes and publishes any remote dictionary pages claimed by `r` as soon as `r` lands, then
-/// moves any sibling runs waiting in `State.dict_wait` into `State.dict_ready`.
-priv fn publish_remote_dicts(
-    lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, mut r: Run, mut stats: parquet.CursorStats,
-) fails { parquet.Error } {
-    if r.claimed_dicts.len() == 0 { return }
-    let claimed: Vec<u64> = std.mem.take(mut r.claimed_dicts)
-    let dict_id: u64 = r.u.shared_dicts
-    let .Some(g) = lookup_group_dicts(lock, dict_id) else { return }
-    defer drop_group_dicts(move g)
-    let failed: Option<parquet.Error> = .None
-    let early_src = parquet.Source { bytes: r.early.bytes, verify: once(plan), kept: pool.pages }
-    let late_src = parquet.Source { bytes: r.late.bytes, verify: once(plan), kept: pool.pages }
-    g.with(|gd: GroupDicts| {
-        for c in claimed {
-            let take_decode: bool = gd.mu.with(|mut slots: Vec<DictSlot>| -> bool {
-                if c < slots.len() && slots[c].kind == .Fetching {
-                    slots[c].kind = .Decoding
-                    return true
-                }
-                false
-            })
-            if !take_decode { continue }
-            let use_early: bool = r.pass != .Deliver || r.u.columns[c].filter || came_early(r.u, c, r.early.at)
-            let src: parquet.Source = if use_early { early_src } else { late_src }
-            let at: objstore.ReadPlan = if use_early { r.early.at } else { r.late.at }
-            match decode_and_publish_slot(lock, pool, plan, r.u, c, 0, gd, src, at, mut stats) {
-                .Ok(.Some(d)) => { std.sync.Shared.release<parquet.DecodedDict>(move d) }
-                .Ok(.None) => {}
-                .Err(e) => { if failed is .None { failed = .Some(e) } }
-            }
-        }
-    })
-    wake_dict_waiters(lock, pool, plan, dict_id)
-    if failed is .Some(e) { fail e }
-}
-
-/// Resets any `.Fetching` slots claimed by a remote `Run` that failed or aborted before landing,
-/// and wakes any sibling pieces waiting on `dict_id`.
-priv fn release_remote_dicts(lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, dict_id: u64, mut claimed: Vec<u64>) {
-    if claimed.len() == 0 { return }
-    let cols: Vec<u64> = std.mem.take(mut claimed)
-    if lookup_group_dicts(lock, dict_id) is .Some(g) {
-        g.with(|gd: GroupDicts| {
-            let wakes: Vec<u64> = gd.mu.with(|mut slots: Vec<DictSlot>| -> Vec<u64> {
-                let out: Vec<u64> = []
-                for c in cols {
-                    if c < slots.len() && slots[c].kind == .Fetching {
-                        slots[c].kind = .Empty
-                        let n: u64 = slots[c].waiters
-                        slots[c].waiters = 0
-                        out.push(n)
-                    } else {
-                        out.push(0)
-                    }
-                }
-                out
-            })
-            for i in 0..cols.len() { if wakes[i] > 0 { gd.wakes[cols[i]].release(wakes[i]) } }
-        })
-        drop_group_dicts(move g)
-    }
-    wake_dict_waiters(lock, pool, plan, dict_id)
-}
-
-/// Moves any waiting remote sibling runs for `dict_id` from `State.dict_wait` into `State.dict_ready`
-/// and wakes workers.
-priv fn wake_dict_waiters(lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, dict_id: u64) {
-    if dict_id == NO_SHARED_DICTS { return }
-    let woken: u64 = lock.with(|mut s: State| -> u64 {
-        if s.dict_wait.len() == 0 { return 0 }
-        let keep: Vec<Run> = []
-        let moved: u64 = 0
-        while s.dict_wait.try_pop() is .Some(w_run) {
-            if w_run.u.shared_dicts == dict_id {
-                s.dict_ready.push(move w_run)
-                moved += 1
-            } else {
-                keep.push(move w_run)
-            }
-        }
-        while keep.try_pop() is .Some(k_run) { s.dict_wait.push(move k_run) }
-        moved
-    })
-    if woken > 0 { pool.crew.wake_some(woken) }
-}
-
 /// Checks a shared-dictionary slot for a footer-proven hint in [[pruned_by_dictionary]]:
 /// returns `.Some(true)` if already ruled out, `.Some(false)` if already decoded and passing (or
 /// being decoded by a sibling), and `.None` if the caller should check/decode it now.
@@ -764,7 +665,7 @@ priv fn peek_shared_dict_hint(lock: std.sync.Mutex<State>, dict_id: u64, c: u64)
                     }
                     .None
                 }
-                .Decoding | .Fetching | .Failed => .Some(false)
+                .Decoding | .Failed => .Some(false)
                 .Empty | .Bypass => .None
             }
         })
@@ -899,11 +800,35 @@ priv fn run_unit_shared<C, S: Sink<C>>(
     maps: Option<[std.ReadMap]>,
     bar_lock: Option<view std.sync.Mutex<State>>,
 ) needs { std.sys.Fs } fails { parquet.Error } {
+    let no_pre: HeldDicts = empty_held_dicts()
+    defer drop_held_dicts(move no_pre)
+    run_unit_shared_pre(mut w, shared, plan, pool, lock, mut u, paged, early, early_at, late, late_at, pass, others, maps, bar_lock, no_pre)?
+}
+
+/// [[run_unit_shared]] reusing shared dictionary handles already acquired in `pre` before disk reads.
+priv fn run_unit_shared_pre<C, S: Sink<C>>(
+    mut w: Worker<S>,
+    shared: C,
+    plan: Plan,
+    pool: objstore.Pool,
+    lock: std.sync.Mutex<State>,
+    mut u: Unit,
+    paged: u64,
+    early: parquet.Source,
+    early_at: objstore.ReadPlan,
+    late: parquet.Source,
+    late_at: objstore.ReadPlan,
+    pass: Pass,
+    others: Option<view std.sync.Mutex<State>>,
+    maps: Option<[std.ReadMap]>,
+    bar_lock: Option<view std.sync.Mutex<State>>,
+    pre: HeldDicts,
+) needs { std.sys.Fs } fails { parquet.Error } {
     if u.shared_dicts == NO_SHARED_DICTS {
         run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, early, early_at, late, late_at, pass, others, maps, bar_lock)?
         return
     }
-    let held: HeldDicts = prepare_shared_dicts(lock, pool, plan, u, pass, paged, early, early_at, late, late_at, mut w.stats.cursors)?
+    let held: HeldDicts = prepare_shared_dicts(lock, pool, plan, u, pass, paged, early, early_at, late, late_at, mut w.stats.cursors, pre)?
     defer drop_held_dicts(move held)
     if scan_stopped_now(lock, pool) { return }
     let ran: Result<(), parquet.Error> = with_shared_dicts(held, |dicts: Option<[parquet.DictView]>| -> Result<(), parquet.Error> {

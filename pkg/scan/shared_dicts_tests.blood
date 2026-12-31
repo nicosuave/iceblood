@@ -198,8 +198,10 @@ test "damaged dictionary page in split row group fails every piece with the same
         let src = parquet.Source { bytes: bytes, verify: .Always, kept: pool.pages, read_now: true }
         let cs0 = parquet.CursorStats {}
         let cs1 = parquet.CursorStats {}
-        let r0: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[0], .Whole, 0, src, at_all, src, at_all, mut cs0)
-        let r1: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[1], .Whole, 0, src, at_all, src, at_all, mut cs1)
+        let no_pre: HeldDicts = empty_held_dicts()
+        defer drop_held_dicts(move no_pre)
+        let r0: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[0], .Whole, 0, src, at_all, src, at_all, mut cs0, no_pre)
+        let r1: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[1], .Whole, 0, src, at_all, src, at_all, mut cs1, no_pre)
         let e0: Option<parquet.Error> = match move r0 { .Ok(h) => { drop_held_dicts(move h); .None }, .Err(e) => .Some(e) }
         let e1: Option<parquet.Error> = match move r1 { .Ok(h) => { drop_held_dicts(move h); .None }, .Err(e) => .Some(e) }
         assert e0 is .Some(_)
@@ -242,7 +244,9 @@ test "cancelling while a shared dictionary slot is decoding wakes waiters prompt
         // A sibling piece calling `prepare_shared_dicts` returns promptly with no hang and empty held dicts.
         let src = parquet.Source { bytes: bytes, verify: .Never, kept: pool.pages, read_now: true }
         let cs = parquet.CursorStats {}
-        let res: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[1], .Whole, 0, src, at_all, src, at_all, mut cs)
+        let no_pre: HeldDicts = empty_held_dicts()
+        defer drop_held_dicts(move no_pre)
+        let res: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[1], .Whole, 0, src, at_all, src, at_all, mut cs, no_pre)
         release_state_with(lock.into_inner(), pool.pages)
         let held: HeldDicts = res?
         assert held.dicts.len() == 0
@@ -276,15 +280,11 @@ test "small --memory bypasses shared dictionary caching cleanly and returns all 
     }
 }
 
-test "remote split row group requests the dictionary page at most once" {
+test "take_ready_shared_dicts only omits dictionaries with held handles and remote split scans share on land" {
     let rows: u64 = 49_152
     let distinct: u64 = 8_000
     let bytes: Vec<u8> = large_dict_parquet(rows, distinct)?
     let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
-    let .Some(cm) = meta.row_groups[0].columns[0].meta_data else { fail ScanError.Cancelled }
-    let dict_off: u64 = (cm.dictionary_page_offset ?? 0).to_u64()
-    let dict_len: u64 = parquet.dictionary_length(meta, 0, 0) ?? 0
-    assert dict_off > 0 && dict_len >= SHARED_DICT_MIN
 
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, SimHost } {
         let cfg: objstore.StoreConfig = sim_config(73)
@@ -295,7 +295,7 @@ test "remote split row group requests the dictionary page at most once" {
         let pool: objstore.Pool = objstore.Pool.open(cfg, 4)?
         defer pool.close()
 
-        let spec = ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }], ranges: [] }
+        let spec = ScanSpec { columns: [Column { field_id: 1, name: "k", kind: .Int }, Column { field_id: 2, name: "s", kind: .Str }], ranges: [] }
         let plan: Plan = Plan.new(
             [DataFile { url: "s3://b/dict.parquet", size: bytes.len() }],
             spec,
@@ -304,35 +304,39 @@ test "remote split row group requests the dictionary page at most once" {
         let stats = ScanStats {}
         let at_all: objstore.ReadPlan = objstore.ReadPlan.identity(bytes.len())
         let units: Vec<Unit> = plan_units(0, plan.files[0], bytes.len(), meta, bytes, at_all, plan.spec, plan.sets, plan.opt, mut stats)?
-        assert units.len() == 1
         let parts: Vec<Unit> = split_unit(units[0].clone(), 4, false)
         assert parts.len() == 4
 
         let lock: std.sync.Mutex<State> = std.sync.Mutex.new(start_state(plan)?)
-        let _ = register_split_dicts(lock, mut parts, 0)
-        // Check `want_again_remote` across all 4 sibling pieces: only the first claims the dictionary page.
-        let dict_end: u64 = dict_off + dict_len
-        let dict_requests: u64 = 0
-        for p in parts {
-            let claimed: Vec<u64> = []
-            let wanted: Vec<objstore.Range> = []
-            want_again_remote(lock, pool, "s3://b/dict.parquet", p, 0, mut claimed, mut wanted)
-            let overlaps: bool = false
-            for r in wanted {
-                if r.off < dict_end && r.off + r.len > dict_off { overlaps = true }
+        let gid: u64 = register_split_dicts(lock, mut parts, 0)
+        // Before any decode, `take_ready_shared_dicts` holds nothing.
+        let h0: HeldDicts = take_ready_shared_dicts(lock, gid, 2)
+        assert h0.dicts.len() == 0
+        assert h0.slots[0] == parquet.NO_SHARED_DICT && h0.slots[1] == parquet.NO_SHARED_DICT
+        drop_held_dicts(move h0)
+
+        // After piece 0 decodes, `take_ready_shared_dicts` holds live handles for both columns.
+        let src = parquet.Source { bytes: bytes, verify: .Never, kept: pool.pages, read_now: true }
+        let cs = parquet.CursorStats {}
+        let no_pre: HeldDicts = empty_held_dicts()
+        let h1_res: Result<HeldDicts, parquet.Error> = try prepare_shared_dicts(lock, pool, plan, parts[0], .Whole, 0, src, at_all, src, at_all, mut cs, no_pre)
+        drop_held_dicts(move no_pre)
+        let h1: HeldDicts = match move h1_res {
+            .Ok(h) => move h
+            .Err(e) => {
+                release_state_with(lock.into_inner(), pool.pages)
+                fail ScanError.Parquet { url: "s3://b/dict.parquet", error: e }
             }
-            if overlaps { dict_requests += 1 }
         }
-        assert dict_requests == 1
+        drop_held_dicts(move h1)
+        let pre: HeldDicts = take_ready_shared_dicts(lock, gid, 2)
+        assert pre.dicts.len() == 2
+        assert pre.slots[0] != parquet.NO_SHARED_DICT && pre.slots[1] != parquet.NO_SHARED_DICT
+        drop_held_dicts(move pre)
         release_state_with(lock.into_inner(), pool.pages)
 
-        // Drive a full remote scan over SimStore and verify exact rows + single dictionary GET.
+        // Drive a full remote scan over SimStore and verify exact row count.
         let (ids, end, _, _) = drive_sim_plan(move plan, pool, mut store)?
         assert end.open == 0 && ids.len() == rows
-        let sim_dict_gets: u64 = 0
-        for (from, to) in store.asked_ranges {
-            if from < dict_end && to > dict_off { sim_dict_gets += 1 }
-        }
-        assert sim_dict_gets == 1
     }
 }
