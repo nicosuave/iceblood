@@ -136,7 +136,7 @@ Speedup: geometric mean over the queries. [Per-query times and setup](docs/bench
 
 Geometric mean time per query over Iceberg tables in Cloudflare R2, on 16 of 64 ARM cores, with 32 GB for every engine that has a memory limit (iceblood 0.4.2, 2026-12-30; cold: first query of a new process; lower is better):
 
-Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
+Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
 
 <!-- chart: bars of Cold, Warm -->
 
@@ -148,9 +148,7 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 | Lakeserve 0.2.1 | 1,211&nbsp;ms | 168&nbsp;ms |
 | DuckDB 2.0.1 | 1,376&nbsp;ms | 172&nbsp;ms |
 | Polars 2.2.0, hand-written plans | 1,396&nbsp;ms | 1,090&nbsp;ms |
-| DataFusion 56.0.0, Parquet files | 1,420&nbsp;ms | 1,425&nbsp;ms |
 | ClickHouse 26.12.12.6 | 2,244&nbsp;ms | 485&nbsp;ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,393&nbsp;ms | 2,413&nbsp;ms |
 
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
@@ -158,17 +156,15 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 | Lakeserve 0.2.1 | 1.50x | 6.18x | 1.56x | 0.38x |
 | DuckDB 2.0.1 | 1.70x | 6.34x | 1.77x | 0.39x |
 | Polars 2.2.0, hand-written plans | 1.72x | 40.11x | 1.80x | 2.44x |
-| DataFusion 56.0.0, Parquet files | 1.75x | 52.45x | 1.83x | 3.19x |
 | ClickHouse 26.12.12.6 | 2.77x | 17.86x | 2.89x | 1.08x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2.96x | 88.80x | 3.08x | 5.40x |
 
 Cold times leave out opening the tables. [Per-query times and setup](docs/benchmarks/tpch-sf10.md)
 
 ### Iceberg in R2: TPC-DS SF10
 
-Geometric mean time per query on the same machine, over the 57 of 99 queries that every engine runs (iceblood 0.4.2, 2026-12-30; cold: first query of a new process; lower is better):
+Geometric mean time per query on the same machine, over the 57 of 99 queries that every engine in the report runs (iceblood 0.4.2, 2026-12-30; cold: first query of a new process; lower is better):
 
-Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
+Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
 
 <!-- chart: bars of Cold, Warm -->
 
@@ -176,22 +172,18 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 |---|---:|---:|
 | **iceblood 0.4.2** | **668&nbsp;ms** | **23&nbsp;ms** |
 | **iceblood 0.4.2, no data cache** | **678&nbsp;ms** | **349&nbsp;ms** |
-| DataFusion 56.0.0, Parquet files | 1,132&nbsp;ms | 1,138&nbsp;ms |
 | Lakeserve 0.2.1 | 1,135&nbsp;ms | 105&nbsp;ms |
 | Polars 2.2.0 | 1,403&nbsp;ms | 1,006&nbsp;ms |
 | Pivot 0.1.2 | 1,448&nbsp;ms | 50&nbsp;ms |
 | DuckDB 2.0.1 | 1,457&nbsp;ms | 101&nbsp;ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 2,164&nbsp;ms | 2,138&nbsp;ms |
 | ClickHouse 26.12.12.6 | 2,736&nbsp;ms | 695&nbsp;ms |
 
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
-| DataFusion 56.0.0, Parquet files | 1.69x | 48.78x | 1.67x | 3.26x |
 | Lakeserve 0.2.1 | 1.70x | 4.48x | 1.68x | 0.30x |
 | Polars 2.2.0 | 2.10x | 43.11x | 2.07x | 2.88x |
 | Pivot 0.1.2 | 2.17x | 2.16x | 2.14x | 0.14x |
 | DuckDB 2.0.1 | 2.18x | 4.32x | 2.15x | 0.29x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 3.24x | 91.64x | 3.19x | 6.13x |
 | ClickHouse 26.12.12.6 | 4.09x | 29.79x | 4.04x | 1.99x |
 
 Cold times leave out opening the tables. [Per-query times and setup](docs/benchmarks/tpcds-sf10.md)
@@ -200,7 +192,7 @@ Cold times leave out opening the tables. [Per-query times and setup](docs/benchm
 
 Geometric mean time per query over Iceberg tables in Cloudflare R2, on 16 of 64 ARM cores, with 64 GB for every engine that has a memory limit (iceblood 0.4.2, 2026-12-30 to 2026-12-31; cold: first query of a new process; lower is better):
 
-Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
+Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
 
 <!-- chart: bars of Cold, Warm -->
 
@@ -213,8 +205,6 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 | Polars 2.2.0, hand-written plans | 3,255&nbsp;ms | 2,903&nbsp;ms |
 | Lakeserve 0.2.1 | 3,581&nbsp;ms | 1,195&nbsp;ms |
 | ClickHouse 26.12.12.6 | 4,860&nbsp;ms | 1,727&nbsp;ms |
-| DataFusion 56.0.0, Parquet files | 7,843&nbsp;ms | 7,907&nbsp;ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 13,812&nbsp;ms | 13,759&nbsp;ms |
 
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
@@ -223,16 +213,14 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 | Polars 2.2.0, hand-written plans | 1.58x | 10.40x | 1.61x | 1.68x |
 | Lakeserve 0.2.1 | 1.74x | 4.28x | 1.77x | 0.69x |
 | ClickHouse 26.12.12.6 | 2.36x | 6.19x | 2.40x | 1.00x |
-| DataFusion 56.0.0, Parquet files | 3.81x | 28.32x | 3.88x | 4.58x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 6.71x | 49.29x | 6.83x | 7.96x |
 
 Cold times leave out opening the tables. [Per-query times and setup](docs/benchmarks/tpch-sf100.md)
 
 ### Iceberg in R2: TPC-DS SF100
 
-Geometric mean time per query on the same machine, over the 57 of 99 queries that every engine runs (iceblood 0.4.2, 2026-12-30 to 2026-12-31; cold: first query of a new process; lower is better):
+Geometric mean time per query on the same machine, over the 57 of 99 queries that every engine in the report runs (iceblood 0.4.2, 2026-12-30 to 2026-12-31; cold: first query of a new process; lower is better):
 
-Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0, DataFusion 56.0.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
+Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lakeserve 0.2.1, Polars 2.2.0 · [Methodology](docs/benchmarks/methodology.md#iceberg-on-r2)
 
 <!-- chart: bars of Cold, Warm -->
 
@@ -244,9 +232,7 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 | Pivot 0.1.2 | 1,975&nbsp;ms | 273&nbsp;ms |
 | Lakeserve 0.2.1 | 2,153&nbsp;ms | 437&nbsp;ms |
 | Polars 2.2.0 | 2,212&nbsp;ms | 1,831&nbsp;ms |
-| DataFusion 56.0.0, Parquet files | 3,185&nbsp;ms | 3,195&nbsp;ms |
 | ClickHouse 26.12.12.6 | 3,938&nbsp;ms | 1,062&nbsp;ms |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 6,605&nbsp;ms | 6,608&nbsp;ms |
 
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
@@ -254,9 +240,7 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 | Pivot 0.1.2 | 1.71x | 3.03x | 1.66x | 0.35x |
 | Lakeserve 0.2.1 | 1.86x | 4.84x | 1.81x | 0.55x |
 | Polars 2.2.0 | 1.91x | 20.28x | 1.86x | 2.32x |
-| DataFusion 56.0.0, Parquet files | 2.75x | 35.40x | 2.68x | 4.05x |
 | ClickHouse 26.12.12.6 | 3.41x | 11.77x | 3.31x | 1.35x |
-| DataFusion 56.0.0, Parquet files, filter pushdown | 5.71x | 73.20x | 5.56x | 8.37x |
 
 Cold times leave out opening the tables. [Per-query times and setup](docs/benchmarks/tpcds-sf100.md) · [All reports](docs/benchmarks/README.md)
 
