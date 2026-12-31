@@ -13,7 +13,7 @@ for k, (n, size) in enumerate([(0, 5000), (40, 5000), (30000, 5000), (60000, 600
         CASE WHEN n % 8 <> 0 THEN DATE '2026-01-01' + (n % 90)::INTEGER END AS day, TIMESTAMP '2026-01-01' + INTERVAL (n) SECOND t1, TIMESTAMP '2026-01-01' + INTERVAL (n * 7 % 1000) SECOND t2 FROM range({n}) r(n)) TO '{T}/t{k}.parquet' (ROW_GROUP_SIZE {size})""")
 COLUMNS = ['a', 'b', 'c', 'z', 'u', 'f', 'm', 's', 't', 'w', 'day', 't1']
 def aggregates():
-    kinds = ['min(t1)', 'max(t2)', 'min(t1)', 'max(t2)', 'count(*)', 'count(v)', 'sum(n)', 'min(v)', 'max(length(v))', 'count(DISTINCT g)', 'any_value(k)', 'sum(n) FILTER (WHERE g > 2)', "count(*) FILTER (WHERE v LIKE '%1')", 'arg_min(n, n)', 'avg(k)', 'max(s)', 'median(n)']
+    kinds = ['min(t1)', 'max(t2)', 'min(t1)', 'max(t2)', 'count(*)', 'count(v)', 'sum(n)', 'min(v)', 'max(length(v))', 'count(DISTINCT g)', 'sum(n) FILTER (WHERE g > 2)', "count(*) FILTER (WHERE v LIKE '%1')", 'arg_min(n, n)', 'min(k)', 'avg(k)', 'max(s)', 'median(n)']
     return [C(kinds) for _ in range(C([0, 1, 2, 2, 3]))]
 def query():
     m = C([2, 3, 3, 5, 8, 12]); columns = [C(COLUMNS) for _ in range(m)]
