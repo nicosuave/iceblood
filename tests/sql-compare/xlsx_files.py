@@ -643,7 +643,7 @@ def check_million_rows(root):
     # Measure DuckDB in a subprocess so we get isolated peak RSS too
     d_script = (
         "import duckdb, resource, time\n"
-        "c = duckdb.connect(); c.execute('INSTALL excel; LOAD excel;')\n"
+        "c = duckdb.connect(); c.execute('INSTALL excel; LOAD excel; SET enable_progress_bar = false;')\n"
         f"t0 = time.monotonic(); res = c.execute({sql!r}).fetchall(); dt = time.monotonic() - t0\n"
         "rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
         "print(res[0][0], int(res[0][1]), int(res[0][2]), f'{dt:.2f}', rss)\n"
