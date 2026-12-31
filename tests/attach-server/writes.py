@@ -155,7 +155,8 @@ def count_upload_files(temp_dir):
         return 0
     for root, dirs, files in os.walk(temp_dir):
         for f in files:
-            if "upload" in root or f.startswith("part-") or f.endswith(".ipc") or f.startswith("u_"):
+            # Parts are TEMP/iceblood-serve-*/ENGINE/u-*/ID/N.
+            if f"{os.sep}u-" in root:
                 total += 1
     return total
 
