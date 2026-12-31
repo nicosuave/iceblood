@@ -26,9 +26,14 @@ pub struct Pile {
 pub struct Piles {
     /// Where those of a partition are in `idle`, by its name.
     priv places: Map<str, u64> = Map.new(),
+    /// Fast lookup for single integer/date partition keys, avoiding string formatting.
+    priv int_places: Map<i64, u64> = Map.new(),
     priv idle: Vec<Vec<Pile>> = [],
-    /// Bytes of those.
+    /// Bytes of `idle` piles and `lots` together.
     priv bytes: u64 = 0,
+    priv idle_bytes: u64 = 0,
+    /// Lazy max-heap of `(bytes, part_idx)` for O(log P) [[Piles.take_largest]].
+    priv heap: Vec<(u64, u64)> = [],
     /// The partitions, what of them is on disk, and the files it is in.
     priv parts: Vec<Vec<tabular.Datum>> = [],
     priv types: Vec<Type> = [],
@@ -36,6 +41,14 @@ pub struct Piles {
     priv files: Vec<str> = [],
     /// Files that nobody wrote yet, as their workers were done.
     priv late: Vec<scan.Write> = [],
+    /// Whole lots held in memory, and per-partition runs referencing them.
+    priv lots: Vec<Option<PartLot>> = [],
+    priv first_lot: u64 = 0,
+    priv lot_bytes: u64 = 0,
+    priv runs: Vec<Vec<LotRun>> = [],
+    priv run_rows: Vec<u64> = [],
+    /// Whether any row group of partition `i` was already sent before [[Outlet.drain]].
+    priv sent_before: Vec<bool> = [],
 }
 
 pub fn Pile.new(part: Vec<tabular.Datum>, types: Vec<Type>, max_values: u64 = pqwrite.DICT_VALUES, max_bytes: u64 = 1_048_576) -> Pile {
@@ -149,20 +162,82 @@ pub fn Pile.write(p: Pile, f: TextForm) -> Vec<u8> {
     rows.done(f.plan)
 }
 
+/// Finds or registers partition `part` inside `s`, returning its index.
+pub fn Piles.part_at(mut s: Piles, part: Vec<tabular.Datum>, types: Vec<Type>) -> u64 {
+    if part.len() == 1 && part[0] is .Int(v) {
+        if s.int_places.lookup(v) is .Some(at) { return at }
+        let at: u64 = s.parts.len()
+        s.int_places.insert(v, at)
+        s.add_part_slot(part, types)
+        return at
+    }
+    let name: str = "$part"
+    if s.places.lookup(name) is .Some(at) { return at }
+    let at: u64 = s.parts.len()
+    s.places.insert(move name, at)
+    s.add_part_slot(part, types)
+    at
+}
+
+priv fn Piles.add_part_slot(mut s: Piles, part: Vec<tabular.Datum>, types: Vec<Type>) {
+    let first: bool = s.parts.len() == 0
+    s.idle.push([])
+    s.aside.push([])
+    s.parts.push(part.clone())
+    s.runs.push([])
+    s.run_rows.push(0)
+    s.sent_before.push(false)
+    if first { s.types = types.clone() }
+}
+
+/// Pushes `(bytes, at)` onto the lazy max-heap of idle piles.
+priv fn Piles.push_heap(mut s: Piles, bytes: u64, at: u64) {
+    let i: u64 = s.heap.len()
+    s.heap.push((bytes, at))
+    while i > 0 {
+        let parent: u64 = (i - 1) / 2
+        if s.heap[parent].0 >= s.heap[i].0 { break }
+        s.heap.swap(parent, i)
+        i = parent
+    }
+}
+
+/// Pops the maximum `(bytes, at)` entry from the lazy max-heap.
+priv fn Piles.pop_heap(mut s: Piles) -> Option<(u64, u64)> {
+    let n: u64 = s.heap.len()
+    if n == 0 { return .None }
+    let top: (u64, u64) = s.heap[0]
+    let .Some(last) = s.heap.try_pop() else { return .Some(top) }
+    if n == 1 { return .Some(top) }
+    s.heap[0] = last
+    let i: u64 = 0
+    let len: u64 = s.heap.len()
+    loop {
+        let left: u64 = i * 2 + 1
+        if left >= len { break }
+        let right: u64 = left + 1
+        let best: u64 = if right < len && s.heap[right].0 > s.heap[left].0 { right } else { left }
+        if s.heap[i].0 >= s.heap[best].0 { break }
+        s.heap.swap(i, best)
+        i = best
+    }
+    .Some(top)
+}
+
+/// Notes that at least one row group of partition `at` was sent before [[Outlet.drain]].
+pub fn Outlet.mark_sent(o: Outlet, at: u64) {
+    o.piles.with(|mut s: Piles| -> () { if at < s.sent_before.len() { s.sent_before[at] = true } })
+}
+
 /// Takes a pile of partition `part`, or starts one. Returns the partition's place too.
 pub fn Outlet.take_pile(o: Outlet, part: Vec<tabular.Datum>, types: Vec<Type>) -> (u64, Pile) {
-    let name: str = "$part"
     let (at, found): (u64, Option<Pile>) = o.piles.with(|mut s: Piles| -> (u64, Option<Pile>) {
-        let at: u64 = s.places.lookup(name) ?? s.idle.len()
-        if at == s.idle.len() {
-            s.places.insert(name.clone(), at)
-            s.idle.push([])
-            s.aside.push([])
-            s.parts.push(part.clone())
-            if at == 0 { s.types = types.clone() }
-        }
+        let at: u64 = s.part_at(part, types)
         let p: Option<Pile> = s.idle[at].try_pop()
-        if p is .Some(x) { s.bytes -= x.bytes }
+        if p is .Some(x) {
+            s.bytes -= x.bytes
+            s.idle_bytes -= x.bytes
+        }
         (at, move p)
     })
     (at, match move found { .Some(p) => move p, .None => Pile.new(part, types, o.opt.max_text_dict_values(), o.opt.dict_bytes) })
@@ -175,12 +250,18 @@ pub fn Outlet.put_pile(o: Outlet, at: u64, move p: Pile, room: u64, may_wait: bo
     let one: Vec<Pile> = [move p]
     o.piles.with(|mut s: Piles| -> Vec<(u64, Pile)> {
         while one.try_pop() is .Some(x) {
-            s.bytes += x.bytes
+            let b: u64 = x.bytes
+            s.bytes += b
+            s.idle_bytes += b
             s.idle[at].push(move x)
+            if b > 0 { s.push_heap(b, at) }
         }
         if s.bytes <= room { return [] }
         let .Some(x) = s.take_largest() else { return [] }
-        if !may_wait || !o.is_small(x.1) { return [move x] }
+        if !may_wait || !o.is_small(x.1) {
+            s.sent_before[x.0] = true
+            return [move x]
+        }
         let out: Vec<(u64, Pile)> = s.take_some(room)
         out.push(move x)
         out
@@ -188,27 +269,39 @@ pub fn Outlet.put_pile(o: Outlet, at: u64, move p: Pile, room: u64, may_wait: bo
 }
 
 pub fn Piles.take_largest(mut s: Piles) -> Option<(u64, Pile)> {
-    let at: u64 = 0
-    let k: u64 = 0
-    let most: u64 = 0
-    for i in 0..s.idle.len() {
-        for j in 0..s.idle[i].len() {
-            if s.idle[i][j].bytes <= most { continue }
-            at = i
-            k = j
-            most = s.idle[i][j].bytes
+    if s.idle_bytes == 0 { return .None }
+    while s.pop_heap() is .Some((b, at)) {
+        if at >= s.idle.len() || s.idle[at].len() == 0 { continue }
+        let best_k: u64 = 0
+        let best_b: u64 = s.idle[at][0].bytes
+        for j in 1..s.idle[at].len() {
+            if s.idle[at][j].bytes > best_b {
+                best_b = s.idle[at][j].bytes
+                best_k = j
+            }
+        }
+        if best_b != b {
+            if best_b > 0 { s.push_heap(best_b, at) }
+            continue
+        }
+        s.bytes -= best_b
+        s.idle_bytes -= best_b
+        if s.idle[at].try_remove(best_k) is .Some(p) {
+            // Re-push next largest in `s.idle[at]` if more piles remain for this partition.
+            let next_b: u64 = 0
+            for q in s.idle[at] { if q.bytes > next_b { next_b = q.bytes } }
+            if next_b > 0 { s.push_heap(next_b, at) }
+            return .Some((at, move p))
         }
     }
-    if most == 0 { return .None }
-    s.bytes -= most
-    if s.idle[at].try_remove(k) is .Some(p) { .Some((at, move p)) } else { .None }
+    .None
 }
 
 /// How many partitions rows went to so far.
 pub fn Outlet.partitions(o: Outlet) -> u64 { o.piles.with(|mut s: Piles| -> u64 { s.parts.len() }) }
 
-/// Whether rows went on piles.
-pub fn Outlet.has_piles(o: Outlet) -> bool { o.piles.with(|mut s: Piles| -> bool { s.idle.len() > 0 }) }
+/// Whether rows went on piles or lots.
+pub fn Outlet.has_piles(o: Outlet) -> bool { o.piles.with(|mut s: Piles| -> bool { s.parts.len() > 0 }) }
 
 /// Leaves no piles, for a query that starts over.
 pub fn Outlet.clear_piles(o: Outlet) { o.piles.with(|mut s: Piles| -> () { s = Piles {} }) }
@@ -258,10 +351,45 @@ pub fn Outlet.send_pile_parallel(o: Outlet, p: Pile, first: Place = Place {}) ->
     sent
 }
 
-/// Adds the rows of `r` to the piles of their partitions: those that `order` picks, or all if it is empty. `names` says
+/// Adds rows `from..end_row` of one partition from `r` onto its pile, flushing full piles or setting small ones aside.
+priv fn add_run_to_piles(
+    o: Outlet,
+    cx: Context,
+    r: Rows,
+    part: Vec<tabular.Datum>,
+    types: Vec<Type>,
+    names: Vec<Names>,
+    own: Vec<parquet.StrTable>,
+    shared: Vec<parquet.StrTable>,
+    start_row: u64,
+    end_row: u64,
+    room: u64,
+    mut outbox: Vec<scan.Write>,
+) -> bool {
+    let from: u64 = start_row
+    while from < end_row {
+        let (at, p): (u64, Pile) = o.take_pile(part, types)
+        let to: u64 = std.num.min(end_row, from + o.opt.group_rows - p.n)
+        for c in 0..types.len() { p.add(c, r.cols[o.lead + c], table_of(own, shared, names[o.lead + c]), from, to) }
+        p.n += to - from
+        from = to
+        let full: bool = p.n >= o.opt.group_rows
+        if full { o.mark_sent(at) }
+        let out: Vec<(u64, Pile)> = if full { [(at, move p)] } else { o.put_pile(at, move p, room, cx.disk.made) }
+        // The largest is the last.
+        if out.len() > 0 && cx.disk.made && !full && o.is_small(out[out.len() - 1].1) {
+            let w: scan.Write = o.set_aside(out, cx.new_path())
+            let _ = cx.disk.wrote.fetch_add(w.bytes.len(), .Relaxed)
+            outbox.push(move w)
+        } else { for (_, x) in out { if !o.send_pile(x) { return false } } }
+    }
+    true
+}
+
+/// Adds the rows of `r` to the piles or lots of their partitions: those that `order` picks, or all if it is empty. `names` says
 /// where the strings of each column are, in `own` or in `shared`. Says whether all that had to be written could be. Files for piles that
 /// are set aside, because all together take more than `room`, go to `outbox`.
-pub fn Outlet.pile_up(o: Outlet, cx: Context, mut r: Rows, order: Vec<u32>, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, room: u64, mut outbox: Vec<scan.Write>) -> bool {
+pub fn Outlet.pile_up(o: Outlet, cx: Context, mut r: Rows, order: Vec<u32>, names: Vec<Names>, mut own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, room: u64, mut outbox: Vec<scan.Write>, kept: Vec<bool> = []) -> bool {
     let none: parquet.StrTable = parquet.StrTable.new()
     let s: Spreading = Spreading.new(order, if order.len() > 0 { order.len() } else { r.n })
     for by in o.splits {
@@ -274,23 +402,13 @@ pub fn Outlet.pile_up(o: Outlet, cx: Context, mut r: Rows, order: Vec<u32>, name
     let types: Vec<Type> = [r.cols[c].typ for c in o.lead..end]
     // One column after the other, so that the processor's cache holds what the rows are picked from.
     for c in o.lead..end { r.cols[c] = r.cols[c].take_rows(rows) }
+    if !use_piles_only(o, parts.len(), room, cx.disk.made) {
+        return pile_up_lots(o, cx, mut r, ends, parts, types, names, mut own, kept, shared, room, mut outbox)
+    }
     let from: u64 = 0
     for k in 0..parts.len() {
-        // A pile gets no more than fills it.
-        while from < ends[k] {
-            let (at, p): (u64, Pile) = o.take_pile(parts[k], types)
-            let to: u64 = std.num.min(ends[k], from + o.opt.group_rows - p.n)
-            for c in 0..types.len() { p.add(c, r.cols[o.lead + c], table_of(own, shared, names[o.lead + c]), from, to) }
-            p.n += to - from
-            from = to
-            let out: Vec<(u64, Pile)> = if p.n >= o.opt.group_rows { [(at, move p)] } else { o.put_pile(at, move p, room, cx.disk.made) }
-            // The largest is the last.
-            if out.len() > 0 && cx.disk.made && o.is_small(out[out.len() - 1].1) {
-                let w: scan.Write = o.set_aside(out, cx.new_path())
-                let _ = cx.disk.wrote.fetch_add(w.bytes.len(), .Relaxed)
-                outbox.push(move w)
-            } else { for (_, x) in out { if !o.send_pile(x) { return false } } }
-        }
+        if !add_run_to_piles(o, cx, r, parts[k], types, names, own, shared, from, ends[k], room, mut outbox) { return false }
+        from = ends[k]
     }
     true
 }
@@ -298,20 +416,20 @@ pub fn Outlet.pile_up(o: Outlet, cx: Context, mut r: Rows, order: Vec<u32>, name
 /// Keeps files that a worker has no turn left to write.
 pub fn Outlet.write_later(o: Outlet, move files: Vec<scan.Write>) { o.piles.with(|mut s: Piles| -> () { while files.try_pop() is .Some(w) { s.late.push(move w) } }) }
 
-/// Sends what is left on the piles and what was set aside in the temporary files of `cx`, once nobody adds to them. Piles of one
-/// partition are joined, as far as they fit in a row group.
+/// Sends what is left on the piles, lots, and temporary files of `cx`, once nobody adds to them.
 pub fn Outlet.drain(o: Outlet, cx: Context) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    if o.in_order { o.send_waiting(cx.workers) }
-    let left: Piles = o.piles.with(|mut s: Piles| -> Piles { std.mem.replace<Piles>(mut s, Piles {}) })
-    for w in left.late { scan.write_file(w.path, w.bytes) catch { e => fail .Disk { what: "$e" } } }
-    left.late.clear()
-    let all: Vec<u64> = [i for i in 0..left.idle.len()]
-    if o.opt.common_groups && o.form is .None && all.len() > 0 && all.len() < cx.workers {
-        for i in all { o.send_joined_parallel(cx, left, i)? }
-        return
+    let d: Draining = o.take_piles(cx)?
+    let all: Vec<u64> = [i for i in 0..d.len()]
+    if o.opt.common_groups && o.form is .None && all.len() > 0 && all.len() < cx.workers && d.left.lots.len() == 0 {
+        let res: Result<(), Error> = try {
+            for i in all { o.send_joined_parallel(cx, d.left, i)? }
+        }
+        d.close()
+        return res?
     }
-    let done: Vec<Result<(), Error>> = std.tasks.par_map_dynamic<u64, Result<(), Error>>(all, 1, |i: u64| -> Result<(), Error> { try o.send_joined(cx, left, i) })
-    for d in move done { d? }
+    let done: Vec<Result<(), Error>> = std.tasks.par_map_dynamic<u64, Result<(), Error>>(all, 1, |i: u64| -> Result<(), Error> { try d.send_part(o, cx, i) })
+    d.close()
+    for r in move done { r? }
 }
 
 /// Sends all rows of partition `i`, encoding columns in parallel when fewer partitions wait than workers.
@@ -324,7 +442,7 @@ priv fn Outlet.send_joined_parallel(o: Outlet, cx: Context, all: Piles, i: u64) 
     let types: Vec<Type> = if ps.len() > 0 { [c.typ for c in ps[0].cols] } else { all.types.clone() }
     let out: Pile = Pile.new(all.parts[i], types, o.opt.max_text_dict_values(), o.opt.dict_bytes)
     for a in all.aside[i] {
-        let x: Pile = read_aside(cx.disk, all.files[a.file], a, all.parts[i], types)?
+        let x: Pile = read_aside(cx.disk, all.files[a.file], a, all.parts[i], types, o.opt.max_text_dict_values(), o.opt.dict_bytes)?
         if !o.append_joined_parallel(mut out, x) { return }
     }
     for p in all.idle[i] {
@@ -346,54 +464,6 @@ priv fn Outlet.append_joined_parallel(o: Outlet, mut out: Pile, x: Pile) -> bool
         from += take
     }
     true
-}
-
-/// Sends all rows of partition `i`.
-priv fn Outlet.send_joined(o: Outlet, cx: Context, all: Piles, i: u64) needs { std.sys.Fs } fails { Error } {
-    let ps: view Vec<Pile> = all.idle[i]
-    if ps.len() == 1 && all.aside[i].len() == 0 {
-        let _ = o.send_pile(ps[0])
-        return
-    }
-    let types: Vec<Type> = if ps.len() > 0 { [c.typ for c in ps[0].cols] } else { all.types.clone() }
-    let out: Pile = Pile.new(all.parts[i], types, o.opt.max_text_dict_values(), o.opt.dict_bytes)
-    for a in all.aside[i] {
-        let x: Pile = read_aside(cx.disk, all.files[a.file], a, all.parts[i], types)?
-        if !o.append_joined(mut out, x) { return }
-    }
-    for p in all.idle[i] {
-        if !o.append_joined(mut out, p) { return }
-    }
-    if out.n > 0 { let _ = o.send_pile(out) }
-}
-
-/// Appends `x` to `out`, filling full row groups when `common_groups` is set unless memory ends one earlier.
-priv fn Outlet.append_joined(o: Outlet, mut out: Pile, x: Pile) -> bool {
-    if !o.opt.common_groups || o.form is .Some(_) {
-        if !o.make_way(mut out, x.n) { return false }
-        out.add_all(x)
-        return true
-    }
-    let from: u64 = 0
-    while from < x.n {
-        if out.n >= o.opt.group_rows || (out.n > 0 && out.size() >= o.joined_room()) {
-            let types: Vec<Type> = [c.typ for c in out.cols]
-            let full: Pile = std.mem.replace<Pile>(mut out, Pile.new(out.part, types, o.opt.max_text_dict_values(), o.opt.dict_bytes))
-            if !o.send_pile(full) { return false }
-        }
-        let take: u64 = std.num.min(x.n - from, o.opt.group_rows - out.n)
-        if from == 0 && take == x.n { out.add_all(x) } else { out.add_part(x, from, from + take) }
-        from += take
-    }
-    true
-}
-
-/// Sends `p` and starts it anew if it has no room for `n` more rows. Says whether that could be done.
-priv fn Outlet.make_way(o: Outlet, mut p: Pile, n: u64) -> bool {
-    if p.n == 0 || p.n + n <= o.opt.group_rows && p.size() < o.joined_room() { return true }
-    let types: Vec<Type> = [c.typ for c in p.cols]
-    let full: Pile = std.mem.replace<Pile>(mut p, Pile.new(p.part, types, o.opt.max_text_dict_values(), o.opt.dict_bytes))
-    o.send_pile(full)
 }
 
 pub fn Pile.add_all(mut p: Pile, x: Pile) {

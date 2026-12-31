@@ -96,6 +96,7 @@ def main():
             writable = f"http://127.0.0.1:{start(changing, port)}"
             run("check_transactions.py", writable, url)
             run("check_attached.py", writable, url)
+            run("check_ingest.py", writable)
             port = free_port()
             start([*serve, f"127.0.0.1:{port}", "--cert", certificate, "--key", key], port, ICEBLOOD_TOKEN="sesame")
             run("check_tls.py", f"https://localhost:{port}", ca, "select * from items")

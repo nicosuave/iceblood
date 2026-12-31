@@ -25,6 +25,7 @@ ROWS = pa.record_batch({
     "null_text": last_row(["a", "b", None]), "null_int": last_row([1, 2, None], pa.int32()), "null": pa.nulls(3),
     "decimal": last_row([None, None, decimal.Decimal("-12.34")], pa.decimal128(12, 2)), "date": last_row([None, None, datetime.date(1960, 2, 3)]),
     "micros": last_row([None, None, -5], pa.timestamp("us")), "nanos": last_row([None, None, 7000], pa.timestamp("ns")),
+    "binary": last_row([b"a", b"b", b"\0\xff"]), "fixed": last_row([b"ab", b"cd", b"\0\xff"], pa.binary(2)),
     "dictionary": last_row(["p", "q", "r"]).dictionary_encode(),
 }).slice(2, 1)
 
@@ -52,9 +53,14 @@ def rebinding():
 check("bind again, then a query without parameters", rebinding)
 refuse("by name", lambda: query(conn, "select $a", {"a": 1}), "no names")
 refuse("two rows", lambda: query(conn, "select ?", pa.table({"a": [1, 2]})), "one row")
-refuse("no row", lambda: query(conn, "select ?", pa.table({"a": pa.array([], pa.int64())})), "one row")
-refuse("a list", lambda: query(conn, "select ?", [[1, 2]]), "parameter 1", "+l")
-refuse("binary", lambda: query(conn, "select ?", [1, b"x"]), "parameter 2")
+
+
+def no_row():
+    got = query(conn, "select ?::bigint as x", pa.table({"a": pa.array([], pa.int64())}))
+    assert got.schema == pa.schema([("x", pa.int64())]) and got.num_rows == 0, got
+
+
+check("a query for no row of values", no_row)
 
 
 def failing_stream():

@@ -96,7 +96,8 @@ fails at `AdbcDatabaseInit`. Setting a local option after the local engine has s
 ## What works
 
 Queries, their schema without running them (`ExecuteSchema`), cancelling from another thread,
-`GetInfo`, `GetObjects`, `GetTableSchema` and `GetTableTypes`, in ADBC 1.0 and 1.1. Statements can be used
+`GetInfo`, `GetObjects`, `GetTableSchema`, `GetTableTypes`, prepared statements, [parameters](#parameters), [bulk ingestion](#bulk-ingestion), and the current
+catalog and schema, in ADBC 1.0 and 1.1. The [validation suite](../../tests/adbc/README.md#the-driver-foundrys-validation-suite) of the ADBC Driver Foundry passes. Statements can be used
 from any threads, and results can be read in any order. Rows come in the query's order.
 
 In the client's process, a connection runs one statement at a time and others wait for it; use a connection for each
@@ -104,7 +105,9 @@ thread. Its results are complete before the first row is read, spilled to disk w
 `uri`, the statements of one connection run at the same time.
 
 In the client's process, `GetObjects` lists every attached catalog under its name. The catalog of a server has no name there, and `GetTableSchema` without a catalog means that one. A nested namespace is a schema with dots in its name, and tables in no
-namespace are in a schema without a name.
+namespace are in a schema without a name. `GetObjects` lists `PRIMARY KEY`, `UNIQUE` and `CHECK` constraints and which columns take no nulls.
+
+`adbc.connection.catalog` and `adbc.connection.db_schema` get and set the current catalog and schema, as `USE` does. With a process of its own, they can't be set.
 
 ## Parameters
 
@@ -115,8 +118,29 @@ data and never become part of its text:
 cur.execute("select count(*) from lineitem where l_shipmode = ? and l_shipdate < ?", ["AIR", date(1995, 1, 1)])
 ```
 
-A query runs with one row of values. They can be numbers, decimals of 128 bits, booleans, text, dates,
-timestamps and nulls. Binding by name isn't supported.
+Values can be numbers, decimals of up to 128 bits, booleans, text, bytes, dates, times, timestamps and nulls. Binding by name isn't supported.
+
+With several rows of values (`executemany`), a statement that changes a table runs once for each row, all in one transaction, and answers with the sum of the
+counts. A query gives its results one after the other; with `uri` or a process of its own, it takes only one row.
+
+`Prepare` checks the syntax (a server does so only when the statement runs), and `GetParameterSchema` tells the parameters' types, as far as the query decides them. The others have the type null.
+
+## Bulk ingestion
+
+Arrow data goes into a table without passing through SQL text:
+
+```python
+cur.adbc_ingest("events", table_or_reader, mode="create")   # or append, replace, create_append
+```
+
+- **Target**: `adbc.ingest.target_catalog` and `adbc.ingest.target_db_schema` name a place other than the current one, and `adbc.ingest.temporary` makes a temporary table.
+- **Columns** are matched by name. A new table has the closest types: fields that aren't nullable become `NOT NULL`, dictionaries are decoded, seconds and
+  milliseconds become microseconds, half floats `FLOAT`, and decimals with a negative scale `NUMERIC(p, 0)`.
+- **Transactions**: all rows are one transaction, or part of the connection's if autocommit is off. A failure or a cancel leaves nothing behind.
+- **Memory**: rows are gathered up to an eighth of the memory limit, 16 to 512 MiB, and each such portion is written as an `INSERT`.
+- **Refused**: maps, unions, durations and decimals of 256 bits.
+
+It isn't there yet with `uri` or a process of its own.
 
 ## Limits
 
@@ -124,7 +148,7 @@ timestamps and nulls. Binding by name isn't supported.
 `adbc.iceblood.read_only` is `true`, and on a remote server started with `--allow-writes`, answering with
 the number of rows. With autocommit off, statements run in a [transaction](../../docs/server.md#transactions).
 
-Not there yet: partitioned results, statistics and bulk ingestion.
+Not there yet: partitioned results and statistics.
 
 In the client's process:
 

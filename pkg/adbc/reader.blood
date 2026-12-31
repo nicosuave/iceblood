@@ -15,7 +15,7 @@ pub struct Reader {
     kept: Vec<Cursor> = [],
     decoder: Vec<Decoder> = [],
     /// Batches that were ready at once, last first.
-    ready: Vec<Column>,
+    ready: Vec<Column> = [],
     shape: Shape,
     connection: u64,
     statement: u64,
@@ -66,27 +66,73 @@ priv fn end_query(mut r: Reader) needs { Carrier, std.tasks.Tasks, std.sys.Fs, s
     drop_kept(mut r)
 }
 
-/// Runs statement `h` and returns its result, whose schema has arrived, and its number of rows if known.
+/// Runs statement `h` for all values that are bound, and returns its result, whose schema has arrived, and its number of rows if known.
 priv fn run_statement(h: u64) -> (Reader, i64) needs { Carrier, std.tasks.Tasks, std.sys.Fs, std.sys.Process, objstore.Host, client.Host } fails { client.Error } {
-    let id: str = client.new_query_id()?
     let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
-    let sql: str = s.sql.clone()
-    let parameters: Vec<u8> = s.parameters.clone()
-    let connection: u64 = s.connection
-    let o: client.QueryOptions = query_options(s.settings)
-    // Publish the id to both cancellation paths before waiting for BEGIN.
-    let registered: Result<(), client.Error> = try {
-        if sql.len() == 0 { fail not_now("the statement has no query") }
+    let (connection, sql): (u64, str) = (s.connection, s.sql.clone())
+    let given: Vec<Vec<u8>> = s.bound.rows.clone()
+    let blank: bool = given.len() == 0 && s.bound.blank.len() > 0
+    std.hot.box_restore(move lease, move s)
+    if sql.len() == 0 { fail not_now("the statement has no query") }
+    if blank {
+        if !engine.looks_only(sql) { return (count_reader(0), 0) }
+        let (_, ask): (u64, client.Request) = statement_query(h)?
+        return (answer_reader([], [], query_shape(connection, ask)?), 0)
+    }
+    let here: bool = with_connection<bool>(connection, |mut c: Connection| -> bool { c.inside && !c.there })?
+    if here || given.len() < 2 { return run_once(h, connection, sql, given)? }
+    run_rows_there(h, connection, sql, given)?
+}
+
+/// Has a server run a change once for each of `rows`, in one transaction. Other statements of the connection take part in it if they run meanwhile.
+priv fn run_rows_there(h: u64, connection: u64, sql: str, given: Vec<Vec<u8>>) -> (Reader, i64) needs { Carrier, std.tasks.Tasks, std.sys.Fs, std.sys.Process, objstore.Host, client.Host } fails { client.Error } {
+    if engine.looks_only(sql) { fail unsupported("a server answers a query for one row of parameters at a time: bind one row, or run without uri") }
+    let own: bool = is_autocommit(connection)?
+    if own { set_autocommit(connection, false)? }
+    let sum: i64 = 0
+    let done: Result<(), client.Error> = try {
+        for i in 0..given.len() {
+            let (r, n) = run_once(h, connection, sql, [given[i].clone()]) catch { e => fail client.Error { message: "${e.message} (row ${i + 1} of the parameters)", ..e.clone() } }
+            finish_reader(move r)?
+            sum = if n < 0 || sum < 0 { -1 } else { sum + n }
+        }
+    }
+    if own {
+        // Turning it on commits. The first failure is the one to tell.
+        if done is .Err(e) {
+            let first: client.Error = e.clone()
+            let _ = try end_transaction(connection, false)
+            let _ = try set_autocommit(connection, true)
+            fail first
+        }
+        set_autocommit(connection, true)?
+    }
+    done?
+    (count_reader(sum), sum)
+}
+
+/// Puts query `id` where it can be cancelled.
+priv fn register_query(h: u64, connection: u64, id: str) needs { std.sys.Clock } fails { client.Error } {
+    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
+    let r: Result<(), client.Error> = try {
         with_connection<()>(connection, |mut c: Connection| { c.running.push(Running { id: id.clone() }) })?
         s.running = id.clone()
     }
     std.hot.box_restore(move lease, move s)
-    registered?
+    r?
+}
+
+/// Runs `sql` as statement `h` with at most one row of values if a server has it, or else with all of `rows`.
+priv fn run_once(h: u64, connection: u64, sql: str, given: Vec<Vec<u8>>) -> (Reader, i64) needs { Carrier, std.tasks.Tasks, std.sys.Fs, std.sys.Process, objstore.Host, client.Host } fails { client.Error } {
+    let id: str = client.new_query_id()?
+    let o: client.QueryOptions = query_options(statement_settings(h)?)
+    // Publish the id to both cancellation paths before waiting for BEGIN.
+    register_query(h, connection, id)?
     let goes: Option<engine.Handed> = way_of(connection, sql) catch { e => {
         abandon_pending(connection, h, id)
         fail e
     } }
-    let .Some(sent) = goes else { return run_inside(h, connection, sql, parameters, id)? }
+    let .Some(sent) = goes else { return run_inside(h, connection, sql, given, id)? }
     o.transaction = sent.transaction.clone()
     let k: client.Client = borrow_client(connection) catch { e => {
         abandon_pending(connection, h, id)
@@ -100,7 +146,7 @@ priv fn run_statement(h: u64) -> (Reader, i64) needs { Carrier, std.tasks.Tasks,
         if move send is .Err(e) { fail e }
         fail client.Error { kind: .Cancelled, message: "the query was cancelled before dispatch", sqlstate: "57014" }
     }
-    let got: Result<client.Query, client.Error> = try { k.query(sent.sql, parameters, id, o)? }
+    let got: Result<client.Query, client.Error> = try { k.query(sent.sql, if given.len() > 0 { given[0].clone() } else { [] }, id, o)? }
     match move got {
         .Err(e) => {
             let err: client.Error = sent.placed(local_io(connection, e))
@@ -126,11 +172,48 @@ priv fn run_statement(h: u64) -> (Reader, i64) needs { Carrier, std.tasks.Tasks,
                 .Ok(d) => {
                     let rows: i64 = q.rows ?? -1
                     let shape: Shape = d.shape()
-                    (Reader { live: [Live { k: move k, q: move q, d: move d }], ready: [], shape: shape, connection: connection, statement: h, id: id, sent: sent, failure: .None, text: 0, record: 0 }, rows)
+                    let r = Reader { live: [Live { k: move k, q: move q, d: move d }], shape: shape, connection: connection, statement: h, id: id, sent: sent, failure: .None, text: 0, record: 0 }
+                    if rows != 1 || r.shape.kids.len() != 1 || r.shape.kids[0].name != "Count" || engine.looks_only(sql) { return (move r, rows) }
+                    match move (try read_count(mut r)) {
+                        .Ok(n) => (move r, n)
+                        .Err(e) => {
+                            // The first failure is the one to tell.
+                            let _ = try finish_reader(move r)
+                            fail e
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/// The number of rows that a change on a server answers with, which stays in the result too.
+priv fn read_count(mut r: Reader) -> i64 needs { Carrier, std.tasks.Tasks, std.sys.Fs, std.sys.Process, objstore.Host, client.Host } fails { client.Error } {
+    loop {
+        let m = r.live[0].q.next(mut r.live[0].k) catch { e => {
+            let err: client.Error = r.sent.placed(local_io(r.connection, e))
+            note_failure(r.connection, r.sent, err)
+            fail err
+        } }
+        let .Some(got) = move m else { return -1 }
+        if got.kind != .Batch { continue }
+        let c: Column = r.live[0].d.batch(got.bytes.view_of(), got.stream)?
+        let raw: [u8] = slab_view(c.kids[0].slabs[1], got.bytes.view_of())
+        let n: i64 = if raw.len() < 4 { return -1 } else if r.shape.kids[0].format == "l" && raw.len() >= 8 { std.bytes.load_i64_le(raw, 0) } else { std.bytes.load_i32_le(raw, 0).to_i64() }
+        r.ready = [rows(1, [numbers([n], if r.shape.kids[0].format == "l" { 8 } else { 4 })])]
+        return n
+    }
+}
+
+/// Reads what is left of a result, and lets go of it.
+priv fn finish_reader(move r: Reader) needs { Carrier, std.tasks.Tasks, std.sys.Fs, std.sys.Process, objstore.Host, client.Host } fails { client.Error } {
+    let own: Reader = move r
+    let done: Result<(), client.Error> = try { drain(mut own)? }
+    end_query(mut own)
+    let Reader { live, .. } = move own
+    for l in move live { drop_live(move l) }
+    done?
 }
 
 /// What the server is sent for the statement `sql` of `connection`, or `.None` if the engine in this process runs it. With a server, a session

@@ -384,17 +384,22 @@ def test_streamed_and_max_result():
                 {"Iceblood-Query-Id": "latestream"},
             )
             r = c.getresponse()
-            assert r.status == 200 and r.getheader("Iceblood-Rows") is None, (r.status, r.getheaders())
-            failed = False
-            try:
-                raw = r.read()
-                if not raw.endswith(b"\xff\xff\xff\xff\x00\x00\x00\x00"):
+            if r.status == 413:
+                # The limit was crossed before the first batch went out.
+                err = json.loads(r.read())["error"]
+                assert err["sqlstate"] == "54000" and err["message"] == "the result is larger than --max-result", err
+            else:
+                assert r.status == 200 and r.getheader("Iceblood-Rows") is None, (r.status, r.getheaders())
+                failed = False
+                try:
+                    raw = r.read()
+                    if not raw.endswith(b"\xff\xff\xff\xff\x00\x00\x00\x00"):
+                        failed = True
+                except (http.client.IncompleteRead, OSError, http.client.HTTPException) as e:
                     failed = True
-            except (http.client.IncompleteRead, OSError, http.client.HTTPException) as e:
-                failed = True
-                if isinstance(e, http.client.IncompleteRead):
-                    assert not e.partial.endswith(b"\xff\xff\xff\xff\x00\x00\x00\x00")
-            assert failed, "streamed result crossing --max-result mid-stream must fail rather than return a short table"
+                    if isinstance(e, http.client.IncompleteRead):
+                        assert not e.partial.endswith(b"\xff\xff\xff\xff\x00\x00\x00\x00")
+                assert failed, "streamed result crossing --max-result mid-stream must fail rather than return a short table"
             info = query_state(srv.port, "latestream")
             assert info["state"] == "failed" and info["error"]["sqlstate"] == "54000" and info["error"]["message"] == "the result is larger than --max-result", info
             c.close()

@@ -25,7 +25,7 @@ priv fn piled(cx: Context, group_rows: u64, room: u64, lanes: u64 = 1) -> (Vec<(
         let files: Vec<scan.Write> = []
         for j in 0..5 {
             let (r, own) = lot_of_rows((k * 5 + j) * 100, 100)
-            let _ = o.pile_up(cx, mut r, [], [Names.None, Names.None, Names.Own(0)], own, [], room, mut files)
+            let _ = o.pile_up(cx, mut r, [], [Names.None, Names.None, Names.Own(0)], mut own, [], room, mut files)
         }
         files
     })
@@ -132,5 +132,124 @@ test "a pile that was set aside comes back as it was" {
             }
         }
         cx.close()
+    }
+}
+
+/// Rows across `n_parts` partitions, optionally skewed so partition 0 gets 90% of rows.
+priv fn many_part_lot(from: u64, n: u64, n_parts: u64, skew: bool) -> (Rows, Vec<parquet.StrTable>) {
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let low_dict: parquet.StrTable = parquet.StrTable.new()
+    let r = Rows { n: n, cols: [Col.new(.Int, 0), Col.new(.Int, 0), Col.new(.Text, 0), Col.new(.Text, 0)] }
+    for i in from..from + n {
+        let p: u64 = if skew && i % 10 != 0 { 0 } else { (i * 7919) % n_parts }
+        r.cols[0].add_one(.Some(i.to_i64()))
+        r.cols[1].add_one(if p == n_parts - 1 { .None } else { .Some(p.to_i64()) })
+        r.cols[2].add_one(if i % 4 == 0 { .None } else { .Some(words.intern(std.bytes.of_str("p$p:$i")).to_i64()) })
+        r.cols[3].add_one(.Some(low_dict.intern(std.bytes.of_str("m${i % 7}")).to_i64()))
+    }
+    (move r, [move words, move low_dict])
+}
+
+test "many partitions take the lots path, handle skew and spill, and mark whole partitions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let s: pqwrite.Schema = pqwrite.Schema.new([
+            numbers_field(1, "i", .Long, "long"),
+            numbers_field(2, "p", .Long, "long"),
+            numbers_field(3, "s", .Text, "string"),
+            numbers_field(4, "m", .Text, "string"),
+        ])?
+        // Case 1: 80 partitions, unlimited room — every partition stays whole and encodes via PartCursor.
+        let cx1: Context = Context.new(4)
+        let o1: Outlet = Outlet.new(s, pqwrite.Options { group_rows: 10_000 }, 10_000, 0, [], [Split { column: 1, typ: .Long, transform: .Identity }], 1 << 30, .None, false, std.u64.MAX, std.u64.MAX, 2)
+        let batches: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+        let ok1: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(batches, 1, |k: u64| -> bool {
+            let files: Vec<scan.Write> = []
+            let (r, own) = many_part_lot(k * 1_000, 1_000, 80, false)
+            o1.pile_up(cx1, mut r, [], [Names.None, Names.None, Names.Own(0), Names.Own(1)], mut own, [], 1 << 30, mut files)
+        })
+        let got1: Result<(u64, u64, bool), Error> = try {
+            let d1: Draining = o1.take_piles(cx1)?
+            let parts_n: u64 = d1.len()
+            let total1: u64 = 0
+            let all_whole: bool = true
+            let step: Result<(), Error> = try {
+                for i in 0..d1.len() {
+                    all_whole = all_whole && d1.is_whole(i)
+                    let c: PartCursor = d1.open_part(o1, i)
+                    let one: Result<(), Error> = try {
+                        while c.next(d1, o1, cx1)? is .Some(res) {
+                            if res is .Ok(g) { total1 += g.rows } else { all_whole = false }
+                        }
+                    }
+                    c.close(o1)
+                    one?
+                }
+            }
+            d1.close()
+            step?
+            (parts_n, total1, all_whole)
+        }
+        o1.close()
+        cx1.close()
+        assert ok1.all(|b: bool| -> bool { b })
+        let (parts1, total1, all_whole) = got1?
+        assert parts1 == 80 && total1 == 8_000 && all_whole
+
+        // Case 2: 80 partitions with 90% skew and tight room + disk spill.
+        let cx2: Context = Context.new(4)
+        cx2.limit_memory(200_000, std.sys.temp_dir())
+        cx2.make_dir()?
+        let o2: Outlet = Outlet.new(s, pqwrite.Options { group_rows: 1_200 }, 10_000, 0, [], [Split { column: 1, typ: .Long, transform: .Identity }], 40_000, .None, false, std.u64.MAX, std.u64.MAX, 2)
+        let late: Vec<(bool, Vec<scan.Write>)> = std.tasks.par_map_dynamic<u64, (bool, Vec<scan.Write>)>(batches, 1, |k: u64| -> (bool, Vec<scan.Write>) {
+            let files: Vec<scan.Write> = []
+            let (r, own) = many_part_lot(k * 1_000, 1_000, 80, true)
+            let ok: bool = o2.pile_up(cx2, mut r, [], [Names.None, Names.None, Names.Own(0), Names.Own(1)], mut own, [], 40_000, mut files)
+            (ok, move files)
+        })
+        let all_ok2: bool = true
+        for (ok, fs) in move late {
+            all_ok2 = all_ok2 && ok
+            o2.write_later(move fs)
+        }
+        let got2: Result<(u64, u64, u64), Error> = try {
+            let d2: Draining = o2.take_piles(cx2)?
+            let whole_rows: u64 = 0
+            let non_whole: u64 = 0
+            let step: Result<(), Error> = try {
+                for i in 0..d2.len() {
+                    if d2.is_whole(i) {
+                        let c: PartCursor = d2.open_part(o2, i)
+                        let one: Result<(), Error> = try {
+                            while c.next(d2, o2, cx2)? is .Some(res) {
+                                if res is .Ok(g) { whole_rows += g.rows }
+                            }
+                        }
+                        c.close(o2)
+                        one?
+                    } else {
+                        non_whole += 1
+                        d2.send_part(o2, cx2, i)?
+                    }
+                }
+            }
+            d2.close()
+            step?
+            let lane_rows: u64 = 0
+            for lane in 0..2u64 {
+                o2.end(lane)
+                while o2.next(lane) is .Some(x) {
+                    if x is .Group { rows, .. } { lane_rows += rows }
+                }
+            }
+            (whole_rows, lane_rows, non_whole)
+        }
+        o2.close()
+        let spilled2: (u64, u64) = cx2.spilled()
+        cx2.close()
+        assert all_ok2
+        let (whole_rows, lane_rows, non_whole) = got2?
+        assert whole_rows + lane_rows == 8_000
+        assert non_whole >= 1
+        assert spilled2.0 > 0 && spilled2.0 == spilled2.1
     }
 }

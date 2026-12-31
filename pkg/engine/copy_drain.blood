@@ -1,0 +1,333 @@
+/// Direct whole-file writing during [[exec.Outlet.take_piles]] for partitioned `COPY .. TO`.
+///
+/// A partition of which nothing was sent before draining is a whole file of its own. Each draining worker encodes,
+/// finishes, and writes such partitions directly across all workers instead of funneling them through at most 8 lanes.
+/// Existing URLs are staged and published only after the query ends without error; small remote files batch via `put_all`.
+namespace engine
+
+priv struct DirectCopyState {
+    priv rows: u64 = 0,
+    priv made: Map<str, u64> = Map.new(),
+    priv sent: Vec<str> = [],
+    priv told: Vec<FileTold> = [],
+    priv ready: Vec<(str, Vec<u8>)> = [],
+    priv waiting: u64 = 0,
+    priv held: Vec<objstore.Upload> = [],
+    priv held_bytes: u64 = 0,
+    priv outgrown: bool = false,
+    priv met: bool = false,
+}
+
+priv struct DirectCopy {
+    priv plan: CopyPlan,
+    priv to: str,
+    priv labels: Vec<(str, exec.Type)>,
+    priv sorted: Vec<pqwrite.Sorted>,
+    priv head: Vec<u8>,
+    priv memory: u64,
+    priv there: Map<str, bool>,
+    priv state: std.sync.Mutex<DirectCopyState>,
+    priv failed: std.sync.Atomic<bool>,
+}
+
+priv fn new_direct_copy(w: Copying, memory: u64) -> DirectCopy {
+    DirectCopy {
+        plan: w.plan.clone(),
+        to: w.to.clone(),
+        labels: w.labels.clone(),
+        sorted: w.sorted.clone(),
+        head: w.head.clone(),
+        memory: memory,
+        there: w.there.clone(),
+        state: std.sync.Mutex.new<DirectCopyState>(DirectCopyState {}),
+        failed: std.sync.Atomic.new(false),
+    }
+}
+
+priv fn DirectCopy.held_limit(dc: DirectCopy) -> u64 { std.num.min(SEND_BYTES, std.num.max(dc.memory / 8, 1)) }
+
+/// Validates a `PARTITION_PATH` value and returns `(normalized_dir, partition_key)`.
+priv fn validate_part_path(named: str, said_path: Option<str>) -> (str, str) fails { Error } {
+    let key: str = named[1..named.rfind("/") ?? 1].clone().replace("/", ", ")
+    let .Some(path) = said_path else { fail said("PARTITION_PATH is NULL for the partition $key") }
+    if path.contains("\0") { fail said("PARTITION_PATH has a zero byte for the partition $key") }
+    if path.starts_with("/") { fail said("PARTITION_PATH is an absolute path, \"$path\", for the partition $key") }
+    let out: str = ""
+    for x in path.split("/") {
+        if x.len() == 0 || x == "." { continue }
+        if x == ".." || x.split("\\").any(|y: str| -> bool { y == ".." }) { fail said("PARTITION_PATH leaves the directory with \"$path\" for the partition $key") }
+        out = "$out/$x"
+    }
+    if out.len() == 0 { fail said("PARTITION_PATH is empty for the partition $key") }
+    (move out, move key)
+}
+
+/// Claims `PARTITION_PATH` ownership across all lane tasks and direct workers for generation `gen`.
+priv fn claim_part_path(owners: std.sync.Mutex<Map<str, (u64, str)>>, gen: u64, named: str, said_path: Option<str>) -> str fails { Error } {
+    let (out, key) = validate_part_path(named, said_path)?
+    let conflict: Option<str> = owners.with(|mut m: Map<str, (u64, str)>| -> Option<str> {
+        if m.lookup(out) is .Some((seen_gen, other)) {
+            if seen_gen == gen {
+                if other != key { return .Some(other.clone()) }
+                return .None
+            }
+            if seen_gen > gen { return .None }
+        }
+        m.insert(out.clone(), (gen, key.clone()))
+        .None
+    })
+    if conflict is .Some(other) { fail said("the partitions $other and $key are in the same directory \"${out[1..out.len()]}\"") }
+    out
+}
+
+/// Resolves the directory of a whole partition and checks `PARTITION_PATH` uniqueness across all lanes and workers.
+priv fn DirectCopy.dir_for(dc: DirectCopy, owners: std.sync.Mutex<Map<str, (u64, str)>>, gen: u64, part: Vec<tabular.Datum>) -> str fails { Error } {
+    let named: str = directory_named(dc.labels, part)
+    if !dc.plan.by_path { return named }
+    let said_path: Option<str> = if part.len() > 0 { exact_text(part[part.len() - 1]) } else { .None }
+    claim_part_path(owners, gen, named, said_path)?
+}
+
+/// Drains all partitions of `o` in parallel across workers: whole partitions write their own files directly,
+/// while partitions with earlier row groups go through their lanes.
+priv fn drain_copy_direct(o: exec.Outlet, cx: exec.Context, dc: DirectCopy, s: Vec<pqwrite.Schema>, pool: objstore.Pool, owners: std.sync.Mutex<Map<str, (u64, str)>>) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let gen: u64 = o.generation()
+    let d: exec.Draining = o.take_piles(cx) catch { e => fail located("", e) }
+    let all: Vec<u64> = [i for i in 0..d.len()]
+    let done: Vec<Result<(), Error>> = std.tasks.par_map_dynamic<u64, Result<(), Error>>(all, 1, |i: u64| -> Result<(), Error> {
+        if dc.failed.load(.Acquire) { return .Ok(()) }
+        if !d.is_whole(i) {
+            let res: Result<(), Error> = try { d.send_part(o, cx, i) catch { e => fail located("", e) } }
+            if res is .Err(_) { dc.failed.store(true, .Release); o.shut() }
+            return res
+        }
+        let res: Result<(), Error> = try dc.write_whole_part(d, o, cx, i, s, pool, owners, gen)
+        if res is .Err(_) { dc.failed.store(true, .Release); o.shut() }
+        res
+    })
+    d.close()
+    for r in move done { r? }
+    dc.flush_ready(pool)?
+}
+
+/// Encodes and writes one whole partition `i` directly on the calling worker.
+priv fn DirectCopy.write_whole_part(dc: DirectCopy, d: exec.Draining, o: exec.Outlet, cx: exec.Context, i: u64, s: Vec<pqwrite.Schema>, pool: objstore.Pool, owners: std.sync.Mutex<Map<str, (u64, str)>>, gen: u64) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    go_on(pool)?
+    let part: Vec<tabular.Datum> = d.part(i)
+    let dir: str = dc.dir_for(owners, gen, part)?
+    let c: exec.PartCursor = d.open_part(o, i)
+    let open: Vec<OpenFile> = []
+    let num: u64 = 0
+    let part_rows: u64 = 0
+    let local: bool = objstore.is_local(dc.to)
+    let done: Result<(), Error> = try {
+        loop {
+            if dc.failed.load(.Acquire) { break }
+            go_on(pool)?
+            let next: Option<Result<exec.Packed, pqwrite.WriteError>> = c.next(d, o, cx) catch { e => fail located("", e) }
+            let .Some(made) = move next else { break }
+            let g: exec.Packed = match move made {
+                .Ok(x) => move x,
+                .Err(e) => {
+                    if e is .Range { .. } { dc.state.with(|mut st: DirectCopyState| -> () { st.outgrown = true }) }
+                    fail write_error(e)
+                }
+            }
+            if g.rows == 0 { continue }
+            part_rows += g.rows
+            if open.len() == 0 { open.push(dc.new_open(s, dir)) }
+            if dc.plan.text is .Some(t) { t.join(mut open[0].f, move g.text) } else { open[0].f.append_group(s[0], g.rows, move g.chunks) }
+            if open[0].f.size() >= (dc.plan.file_bytes ?? std.u64.MAX) || open[0].f.splits.len() >= (dc.plan.file_groups ?? std.u64.MAX) {
+                dc.finish_file(mut open, num, s, pool)?
+                num += 1
+            } else if open[0].f.held() >= WRITTEN_BYTES && (local || open[0].f.held() >= objstore.PART_BYTES) {
+                dc.spill_open(mut open[0], num, pool)?
+            }
+        }
+        if !dc.failed.load(.Acquire) && open.len() > 0 {
+            dc.finish_file(mut open, num, s, pool)?
+            num += 1
+        }
+    }
+    c.close(o)
+    for of in mut open { if std.mem.take(mut of.begun) is .Some(u) { u.drop(pool) } }
+    done?
+    if num > 0 {
+        dc.state.with(|mut st: DirectCopyState| -> () {
+            st.rows += part_rows
+            if st.made.contains(dir) { st.met = true }
+            st.made.insert(dir.clone(), num + (st.made.lookup(dir) ?? 0))
+        })
+    }
+}
+
+priv fn DirectCopy.new_open(dc: DirectCopy, s: Vec<pqwrite.Schema>, dir: str) -> OpenFile {
+    if dc.plan.text is .None { return OpenFile { f: pqwrite.File.new(s[0]), dir: dir.clone() } }
+    let f: pqwrite.File = pqwrite.File.plain()
+    f.bytes.push_bytes(dc.head)
+    OpenFile { f: move f, dir: dir.clone() }
+}
+
+priv fn DirectCopy.file_url(dc: DirectCopy, dir: str, num: u64) -> str needs { std.sys.Random } fails { Error } {
+    "${dc.to}$dir/${file_name(dc.plan, num)?}"
+}
+
+priv fn DirectCopy.spill_open(dc: DirectCopy, mut of: OpenFile, num: u64, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let u: objstore.Upload = match std.mem.take(mut of.begun) {
+        .Some(u) => move u,
+        .None => {
+            let url: str = dc.file_url(of.dir, num)?
+            objstore.Upload.new(url) catch { e => fail store_failed(e) }
+        }
+    }
+    let wrote: Result<(), objstore.StoreError> = try u.add_buffers(pool, of.f.take_buffers())
+    of.begun = .Some(move u)
+    if wrote is .Err(e) { fail store_failed(e) }
+}
+
+/// Finishes `open[0]` and writes, stages, or batches it according to PR 1920's rules.
+priv fn DirectCopy.finish_file(dc: DirectCopy, mut open: Vec<OpenFile>, num: u64, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    if dc.plan.text is .Some(t) { t.end(mut open[0].f) } else {
+        open[0].f.notes = dc.plan.notes.clone()
+        open[0].f.say_sorted(s[0], dc.sorted)
+        open[0].f.finish(s[0], dc.plan.opt)
+    }
+    let of: OpenFile = open.remove(0) catch { _ => fail said("no such file is open") }
+    let url: str = match of.begun { .Some(u) => u.url.clone(), .None => dc.file_url(of.dir, num)? }
+    let told: Option<FileTold> = if dc.plan.stats_back { .Some(file_told(url, of.f, s[0], of.dir)) } else { .None }
+    let exists: bool = dc.there.contains(url)
+    if exists { return dc.stage_existing(move of, move url, move told, pool)? }
+    if of.begun is .Some(_) || objstore.is_local(url) { return dc.write_new_direct(move of, move url, move told, pool)? }
+    dc.queue_remote_small(move of, move url, move told, pool)?
+}
+
+/// Stages a file whose URL already exists in the target directory, publishing it only after the query ends.
+priv fn DirectCopy.stage_existing(dc: DirectCopy, move of: OpenFile, move url: str, move told: Option<FileTold>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let OpenFile { f, begun, .. } = move of
+    let u: objstore.Upload = match move begun {
+        .Some(x) => move x,
+        .None => objstore.Upload.new(url) catch { e => fail store_failed(e) },
+    }
+    let kept: Result<(), objstore.StoreError> = try {
+        u.keep_buffers(pool, f.take_buffers())?
+        if !objstore.is_local(url) && (u.has_parts() || u.held() >= objstore.PART_BYTES) { u.stage(pool)? }
+    }
+    if kept is .Err(e) {
+        u.drop(pool)
+        fail store_failed(e)
+    }
+    let one: Vec<objstore.Upload> = [move u]
+    let one_told: Vec<FileTold> = match move told { .Some(t) => [move t], .None => [] }
+    let limit: u64 = dc.held_limit()
+    let to_stage: Vec<objstore.Upload> = dc.state.with(|mut st: DirectCopyState| -> Vec<objstore.Upload> {
+        st.sent.push(url.clone())
+        while one_told.try_pop() is .Some(t) { st.told.push(move t) }
+        while one.try_pop() is .Some(x) {
+            st.held_bytes += x.held()
+            st.held.push(move x)
+        }
+        if st.held_bytes < limit { return [] }
+        let out: Vec<objstore.Upload> = []
+        let rest: Vec<objstore.Upload> = []
+        let all: Vec<objstore.Upload> = std.mem.take(mut st.held)
+        for x in move all {
+            if x.held() > 0 { out.push(move x) } else { rest.push(move x) }
+        }
+        st.held = move rest
+        st.held_bytes = 0
+        out
+    })
+    if to_stage.len() == 0 { return }
+    let staged: Result<(), objstore.StoreError> = try objstore.stage_all(pool, mut to_stage)
+    dc.state.with(|mut st: DirectCopyState| -> () {
+        let back: Vec<objstore.Upload> = std.mem.take(mut to_stage)
+        for x in move back {
+            st.held_bytes += x.held()
+            st.held.push(move x)
+        }
+    })
+    if staged is .Err(e) { fail store_failed(e) }
+}
+
+/// Writes a new local or already-begun file directly on the calling worker.
+priv fn DirectCopy.write_new_direct(dc: DirectCopy, move of: OpenFile, move url: str, move told: Option<FileTold>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let OpenFile { f, begun, .. } = move of
+    let one_told: Vec<FileTold> = match move told { .Some(t) => [move t], .None => [] }
+    // Register before writing so cancellation or failure always cleans up the new file.
+    pool.count_on(url)
+    dc.state.with(|mut st: DirectCopyState| -> () {
+        st.sent.push(url.clone())
+        while one_told.try_pop() is .Some(t) { st.told.push(move t) }
+    })
+    let u: objstore.Upload = match move begun {
+        .Some(x) => move x,
+        .None => objstore.Upload.new(url) catch { e => fail store_failed(e) },
+    }
+    let added: Result<(), objstore.StoreError> = try u.add_buffers(pool, f.take_buffers())
+    if added is .Err(e) {
+        u.drop(pool)
+        fail store_failed(e)
+    }
+    u.finish(pool) catch { e => fail store_failed(e) }
+}
+
+/// Buffers a small new remote file and flushes full batches together via `pool.put_all`.
+priv fn DirectCopy.queue_remote_small(dc: DirectCopy, move of: OpenFile, move url: str, move told: Option<FileTold>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let OpenFile { f, .. } = move of
+    let body: Vec<u8> = f.take()
+    let sz: u64 = body.len()
+    let one: Vec<(str, Vec<u8>)> = [(move url, move body)]
+    let one_told: Vec<FileTold> = match move told { .Some(t) => [move t], .None => [] }
+    let limit: u64 = dc.held_limit()
+    let batch: Vec<(str, Vec<u8>)> = dc.state.with(|mut st: DirectCopyState| -> Vec<(str, Vec<u8>)> {
+        while one_told.try_pop() is .Some(t) { st.told.push(move t) }
+        while one.try_pop() is .Some(item) { st.ready.push(move item) }
+        st.waiting += sz
+        if st.waiting < limit && st.ready.len() < 1_000 { return [] }
+        let out: Vec<(str, Vec<u8>)> = std.mem.take(mut st.ready)
+        st.waiting = 0
+        for k in 0..out.len() {
+            pool.count_on(out[k].0)
+            st.sent.push(out[k].0.clone())
+        }
+        out
+    })
+    if batch.len() == 0 { return }
+    go_on(pool)?
+    pool.put_all(move batch) catch { e => fail store_failed(e) }
+}
+
+/// Flushes any remaining small new remote files buffered during direct drain.
+priv fn DirectCopy.flush_ready(dc: DirectCopy, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let batch: Vec<(str, Vec<u8>)> = dc.state.with(|mut st: DirectCopyState| -> Vec<(str, Vec<u8>)> {
+        if st.ready.len() == 0 { return [] }
+        let out: Vec<(str, Vec<u8>)> = std.mem.take(mut st.ready)
+        st.waiting = 0
+        for k in 0..out.len() {
+            pool.count_on(out[k].0)
+            st.sent.push(out[k].0.clone())
+        }
+        out
+    })
+    if batch.len() == 0 { return }
+    go_on(pool)?
+    pool.put_all(move batch) catch { e => fail store_failed(e) }
+}
+
+/// Merges everything written or staged by `dc` into `w`. Returns `(rows_written, had_dir_collision)`.
+priv fn take_direct_copy(mut w: Copying, move dc: DirectCopy) -> (u64, bool) {
+    let DirectCopy { state, .. } = move dc
+    let DirectCopyState { rows, made, sent, told, ready, held, held_bytes, outgrown, met, .. } = state.into_inner()
+    let hit: bool = met
+    for (dir, n) in made.entries() {
+        hit = hit || w.made.contains(dir) || w.open.any(|o: OpenFile| -> bool { o.dir == dir })
+        w.made.insert(dir.clone(), n + (w.made.lookup(dir) ?? 0))
+    }
+    for r in move ready { w.ready.push(move r) }
+    for u in move held { w.held.push(move u) }
+    w.held_bytes += held_bytes
+    for u in move sent { w.sent.push(move u) }
+    for t in move told { w.told.push(move t) }
+    w.outgrown = w.outgrown || outgrown
+    (rows, hit)
+}
