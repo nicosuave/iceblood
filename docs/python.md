@@ -123,4 +123,4 @@ Ctrl-C cancels the running statement and raises `KeyboardInterrupt`; the connect
 
 The module implements [PEP 249](https://peps.python.org/pep-0249/) (`paramstyle` is `qmark`), so `pandas.read_sql(query, conn)` and `polars.read_database(query, conn.cursor())` work. Unlike the DB-API's default, connections autocommit.
 
-To query a running [`iceblood serve`](server.md) from Python, use the [ADBC driver](server.md#adbc-driver).
+To query a running [`iceblood serve`](server.md) from Python, either attach it in a session (`conn.sql("ATTACH 'https://host:8123' AS prod (TYPE iceblood, TOKEN getenv('TOKEN'))")`, see [Attached iceblood servers](storage.md#attached-iceblood-servers)) or use the [ADBC driver](server.md#adbc-driver).

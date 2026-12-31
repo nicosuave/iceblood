@@ -57,7 +57,7 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 - **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and 573 [DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
 - **Object-storage-first execution**: Manifest pruning, Parquet statistics/page-index/dictionary/Bloom-filter skipping, adaptive join ordering, runtime filter pushdown, late materialization, and multi-tier caching (in-memory, shared memory, and optional disk cache).
 - **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, REST catalogs with vended credentials or remote signing, and [SQL catalogs in PostgreSQL](docs/storage.md#iceberg-sql-catalogs-postgresql) shared with PyIceberg and Spark.
-- **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, PostgreSQL, AWS Glue, and S3 Tables.
+- **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, PostgreSQL, AWS Glue, and S3 Tables. `ATTACH 'https://host' AS srv (TYPE iceblood)` adds a [running `iceblood serve`](docs/storage.md#attached-iceblood-servers), which executes the statements over its tables.
 - **Full DML and DDL**: `INSERT`, `UPDATE`, `DELETE`, `MERGE` (with `RETURNING`), [transactions](docs/tables.md#transactions), tables, views, schemas, and `ALTER TABLE`.
 - **[Table maintenance](#table-maintenance)**: Compaction (`binpack`, sort, Hilbert, Z-order), delete file rewrites, snapshot expiration, orphan file cleanup, rollback, and a report of what each table needs, with the procedures of Iceberg's Spark extension.
 - **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_csv` / `read_json` queries without a catalog, and `COPY TO` for Parquet, CSV, and JSON.
@@ -78,9 +78,36 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 ## Benchmarks
 
+### Local Parquet: TPC-H SF100
+
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 0.4.2, 2026-12-30; lower is better):
+
+Versions: iceblood 0.4.2, Pivot 0.1.2, Quixote 0.7.1, Lakeserve 0.2.1, Polars 2.2.0, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+
+<!-- chart: bars of Total -->
+
+| Engine | Total | Speedup | Speedup, no data cache |
+|---|---:|---:|---:|
+| **iceblood 0.4.2** | **4.27&nbsp;s** | | |
+| **iceblood 0.4.2, no data cache** | **11.00&nbsp;s** | | |
+| Quixote 0.7.1, hand-written plans | 15.04&nbsp;s | 4.07x | 1.39x |
+| Quixote 0.7.1, SQL | 17.71&nbsp;s | 4.79x | 1.63x |
+| Pivot 0.1.2, our macOS build | 21.59&nbsp;s | 4.04x | 1.38x |
+| blood_sql 0.1.0 (adf9c346) | 21.67&nbsp;s | 5.55x | 1.89x |
+| Polars 2.2.0, hand-written plans | 23.15&nbsp;s | 5.90x | 2.01x |
+| Pivot 0.1.2, our macOS build, no decompressed pages | 23.66&nbsp;s | 5.98x | 2.04x |
+| DuckDB 2.0.1, metadata cache | 26.27&nbsp;s | 6.97x | 2.38x |
+| DuckDB 2.0.1 | 28.55&nbsp;s | 7.46x | 2.55x |
+| Lakeserve 0.2.1, no data cache | 33.77&nbsp;s | 8.71x | 2.97x |
+| Lakeserve 0.2.1 | 34.37&nbsp;s | 8.81x | 3.01x |
+| DataFusion 56.0.0, filter pushdown | 37.01&nbsp;s | 9.37x | 3.19x |
+| DataFusion 56.0.0 | 54.12&nbsp;s | 11.41x | 3.89x |
+
+Speedup: geometric mean over the queries. [Per-query times and setup](docs/benchmarks/local-parquet.md) · [TPC-H SF10](docs/benchmarks/tpch-sf10-local.md)
+
 ### Local Parquet: ClickBench
 
-Total time of the 43 queries over 100M rows, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (10.9 GB of Parquet; iceblood 0.4.2, 2026-12-30; lower is better):
+Total time of the 43 queries over 100M rows, warm, on the same laptop (10.9 GB of Parquet; iceblood 0.4.2, 2026-12-30; lower is better):
 
 Versions: iceblood 0.4.2, Pivot 0.1.2, ClickHouse 26.12.12.6, Quixote 0.7.1, Lakeserve 0.2.1, DuckDB 2.0.1, DataFusion 56.0.0, blood_sql 0.1.0 (adf9c346) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 

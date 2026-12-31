@@ -1,0 +1,224 @@
+/// Attaching remote `iceblood serve` instances (`TYPE iceblood`) and programmatic attachment for ADBC.
+namespace engine
+
+/// Live connection state of an attached iceblood server.
+/// `slot` holds a `std.hot` handle (0 before first connection or after close) so copies of `Lake` never duplicate sockets or pollers.
+priv struct ServerMount {
+    priv config: client.Config,
+    priv allow_http: bool = false,
+    priv slot: u64 = 0,
+}
+
+/// Reference to an attached iceblood server returned by [[Lake.route]].
+/// Exposes `config` for callers (such as the ADBC driver) that stream results directly.
+@derive(Eq)
+pub struct ServerRef {
+    /// Attached catalog name.
+    pub name: str,
+    /// Client configuration (URL, bearer token, CA PEM).
+    pub config: client.Config,
+    /// Whether the server was attached READ_ONLY.
+    pub read_only: bool = false,
+    /// Default schema configured on the attachment, or empty.
+    pub default_schema: Vec<str> = [],
+}
+
+impl std.Show for ServerRef {
+    fn show(r: Self, mut s: str) {
+        s.push("ServerRef { name: ")
+        std.Show.show(r.name, mut s)
+        s.push(", config: ")
+        std.Show.show(r.config, mut s)
+        s.push(", read_only: ")
+        std.Show.show(r.read_only, mut s)
+        s.push(" }")
+    }
+}
+
+priv fn new_server_mount(cfg: client.Config, allow_http: bool = false) -> ServerMount {
+    ServerMount { config: cfg.clone(), allow_http: allow_http, slot: 0 }
+}
+
+priv fn mount_server_ref(m: Mount) -> Option<ServerRef> {
+    let .Server(sm) = m.target else { return .None }
+    .Some(ServerRef { name: m.name.clone(), config: sm.config.clone(), read_only: m.read_only, default_schema: m.space.clone() })
+}
+
+/// Attaches a running iceblood server from code, without SQL (used by the ADBC driver). Contacts nobody.
+pub fn Lake.attach_server(mut l: Lake, name: str, config: client.Config, use_it: bool, read_only: bool = false) fails { Error } {
+    if std.os.target() is .Wasm { fail .Unsupported { what: "attaching an iceblood server in WebAssembly" } }
+    if name.len() == 0 { fail said("give the server a name") }
+    client.check_url(config.url) catch { e => fail said(e.message) }
+    let m = Mount {
+        name: name.clone(),
+        typ: "iceblood",
+        target: .Server(new_server_mount(config, true)),
+        space: [],
+        read_only: read_only,
+    }
+    if !l.mount(m, false)? { fail said("there is a catalog called $name already") }
+    if use_it {
+        l.one_schema()
+        l.chosen = name.clone()
+        l.space = []
+        l.root = ""
+    }
+}
+
+/// Validates a `CREATE SECRET (... TYPE iceblood ...)` statement and returns its normalized scopes.
+priv fn check_iceblood_secret(lake: Lake, settings: Vec<sql.Setting>, text: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let scopes: Vec<str> = []
+    for s in settings {
+        match s.name {
+            "type" | "provider" => {}
+            "token" => {
+                if s.pairs.len() > 0 { fail syntax_error(text, s.at, "TOKEN takes a text value") }
+                let _: str = text_of(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+            }
+            "ca_file" => {
+                if s.pairs.len() > 0 { fail syntax_error(text, s.at, "CA_FILE takes a file path") }
+                let raw: str = text_of(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+                if raw.len() > 0 {
+                    let path: str = lake.lockdown.at_home(raw)
+                    check_external_path(lake, path)?
+                }
+            }
+            "scope" => {
+                if s.pairs.len() > 0 {
+                    for (_, v) in s.pairs {
+                        client.check_url(v) catch { e => fail syntax_error(text, s.at, e.message) }
+                        scopes.push(v.clone())
+                    }
+                } else {
+                    let v: str = text_of(s) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+                    client.check_url(v) catch { e => fail syntax_error(text, s.at, e.message) }
+                    scopes.push(move v)
+                }
+            }
+            _ => fail syntax_error(text, s.at, "a secret of TYPE iceblood has TOKEN, CA_FILE and SCOPE"),
+        }
+    }
+    scopes
+}
+
+/// Reads a PEM certificate file after checking lockdown rules and verifying it contains a certificate.
+priv fn read_ca_pem(lake: Lake, raw: str, text: str, at: u64) -> str needs { std.sys.Fs } fails { Error } {
+    if raw.len() == 0 { return "" }
+    let path: str = lake.lockdown.at_home(raw)
+    check_external_path(lake, path)?
+    let pem: str = std.sys.Fs.read_text(path) catch { _ => fail syntax_error(text, at, "can't read CA_FILE $path") }
+    if !client.has_certificate(pem) { fail syntax_error(text, at, "CA_FILE $path has no certificate in PEM form") }
+    pem
+}
+
+/// Picks the best `TYPE iceblood` secret whose SCOPE covers `url`, or `.None` if none matches.
+/// Secrets without a SCOPE never match implicitly so a token can't go to another host.
+priv fn matching_iceblood_secret(lake: Lake, url: str) -> Option<u64> {
+    let best: Option<(u64, u64, str)> = .None
+    for i in 0..lake.secrets.len() {
+        if lake.secrets[i].kind != "iceblood" { continue }
+        let matched_len: Option<u64> = .None
+        for sc in lake.secrets[i].scope {
+            if client.scope_covers(sc, url) {
+                let len: u64 = sc.len()
+                if matched_len is .None || len > (matched_len ?? 0) { matched_len = .Some(len) }
+            }
+        }
+        let .Some(len) = matched_len else { continue }
+        let better: bool = match best {
+            .None => true
+            .Some((_, prev_len, prev_name)) => len > prev_len || (len == prev_len && lake.secrets[i].name < prev_name)
+        }
+        if better { best = .Some((i, len, lake.secrets[i].name.clone())) }
+    }
+    if best is .Some((i, _, _)) { .Some(i) } else { .None }
+}
+
+/// Extracts `(token, ca_file)` from a stored `TYPE iceblood` secret.
+priv fn iceblood_secret_values(sec: Secret, text: str, at: u64) -> (str, str) needs { std.sys.Env } fails { Error } {
+    let (token, ca_file): (str, str) = ("", "")
+    for s in sec.settings {
+        match s.name {
+            "token" => { token = text_of(s) catch { sql.SyntaxError { what, .. } => fail syntax_error(text, at, what) } }
+            "ca_file" => { ca_file = text_of(s) catch { sql.SyntaxError { what, .. } => fail syntax_error(text, at, what) } }
+            _ => {}
+        }
+    }
+    (move token, move ca_file)
+}
+
+/// Parses `ATTACH 'http(s)://...' AS name (TYPE iceblood ...)` into a server [[Mount]], or `.None` for other types.
+priv fn server_mount_of(lake: Lake, place: str, name: str, settings: Vec<sql.Setting>, at: u64, text: str) -> Option<Mount> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let is_iceblood: bool = false
+    for s in settings {
+        if s.name != "type" { continue }
+        let v: str = text_of(s) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+        if std.text.lower(v) == "iceblood" { is_iceblood = true }
+    }
+    if !is_iceblood { return .None }
+    if std.os.target() is .Wasm { fail .Unsupported { what: "attaching an iceblood server in WebAssembly" } }
+    if name.len() == 0 { fail syntax_error(text, at, "give the server a name: ATTACH '...' AS name (TYPE iceblood)") }
+    client.check_url(place) catch { e => fail syntax_error(text, at, e.message) }
+    check_external_path(lake, place)?
+
+    let (secret_name_opt, token_opt, ca_opt): (Option<(str, u64)>, Option<(str, u64)>, Option<(str, u64)>) = (.None, .None, .None)
+    let (read_only, allow_http): (bool, bool) = (false, false)
+    let space: Vec<str> = []
+
+    for s in settings {
+        if s.pairs.len() > 0 { fail syntax_error(text, s.at, "this setting takes a plain value") }
+        let v: str = text_of(s) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) }
+        match s.name {
+            "type" => {}
+            "secret" => { secret_name_opt = .Some((move v, s.at)) }
+            "token" => { token_opt = .Some((move v, s.at)) }
+            "ca_file" => { ca_opt = .Some((move v, s.at)) }
+            "read_only" => { read_only = is_true(v, s.at) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) } }
+            "default_schema" => {
+                if v.len() == 0 { fail syntax_error(text, s.at, "DEFAULT_SCHEMA can't be empty") }
+                space = v.split(".")
+            }
+            "allow_http" => { allow_http = is_true(v, s.at) catch { sql.SyntaxError { at: there, what } => fail syntax_error(text, there, what) } }
+            _ => fail syntax_error(text, s.at, "ATTACH of TYPE iceblood has no setting ${s.name}"),
+        }
+    }
+
+    if secret_name_opt is .Some(_) && token_opt is .Some((_, tat)) {
+        fail syntax_error(text, tat, "give either SECRET or TOKEN, not both")
+    }
+
+    let (token, ca_file, ca_at): (str, str, u64) = ("", "", at)
+    if secret_name_opt is .Some((sname, sat)) {
+        let .Some(i) = lake.secret_called(sname) else { fail syntax_error(text, sat, "there is no secret called $sname") }
+        if lake.secrets[i].kind != "iceblood" { fail syntax_error(text, sat, "a server of TYPE iceblood needs a secret of TYPE iceblood") }
+        let (st, sc) = iceblood_secret_values(lake.secrets[i], text, sat)?
+        token = move st
+        ca_file = move sc
+        ca_at = sat
+    } else if token_opt is .Some((tval, _)) {
+        token = move tval
+    } else if matching_iceblood_secret(lake, place) is .Some(i) {
+        let (st, sc) = iceblood_secret_values(lake.secrets[i], text, at)?
+        token = move st
+        ca_file = move sc
+    }
+
+    if ca_opt is .Some((cval, cat)) {
+        ca_file = move cval
+        ca_at = cat
+    }
+
+    if token.len() > 0 && !client.is_https(place) && !client.is_loopback(place) && !allow_http {
+        fail syntax_error(text, at, "refusing to send a token over plain http:// to a non-loopback host; use https:// or pass ALLOW_HTTP true")
+    }
+
+    let ca_pem: str = read_ca_pem(lake, ca_file, text, ca_at)?
+    let cfg = client.Config { url: place.clone(), token: move token, ca_pem: move ca_pem }
+    .Some(Mount {
+        name: name.clone(),
+        typ: "iceblood",
+        target: .Server(new_server_mount(cfg, allow_http)),
+        space: move space,
+        read_only: read_only,
+    })
+}

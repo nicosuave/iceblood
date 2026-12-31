@@ -692,6 +692,71 @@ def run_main_suite(round_idx, counts):
             True,
             False,
         ),
+        (
+            "mv_c_left",
+            "C",
+            "SELECT t1.id AS id1, t2.id AS id2, t1.k AS k1, t2.k AS k2, t1.x, t2.w FROM t1 LEFT JOIN t2 ON t1.k = t2.k",
+            "",
+            True,
+            False,
+        ),
+        (
+            "mv_c_right",
+            "C",
+            "SELECT t1.id AS id1, t2.id AS id2, t1.k AS k1, t2.k AS k2, t1.x, t2.w FROM t1 RIGHT JOIN t2 ON t1.k = t2.k",
+            "",
+            True,
+            False,
+        ),
+        (
+            "mv_c_exists",
+            "C",
+            "SELECT id, k, x FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.k = t1.k)",
+            "",
+            True,
+            False,
+        ),
+        (
+            "mv_c_not_exists",
+            "C",
+            "SELECT id, k, x FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.k = t1.k)",
+            "",
+            True,
+            False,
+        ),
+        (
+            "mv_c_in",
+            "C",
+            "SELECT id, k, x FROM t1 WHERE k IN (SELECT k FROM t2)",
+            "",
+            True,
+            False,
+        ),
+        (
+            "mv_c_nested_left",
+            "C",
+            "SELECT t1.id AS id1, t2.id AS id2, t3.id AS id3, t1.k AS k1, t2.w, t3.v "
+            "FROM (t1 LEFT JOIN t2 ON t1.k = t2.k) LEFT JOIN t3 ON t2.k = t3.k",
+            "",
+            True,
+            False,
+        ),
+        (
+            "mv_a_rightkey",
+            "A",
+            "SELECT t2.k, count(*) AS cnt, sum(t1.x) AS sx, min(t2.w) AS mw FROM t1 LEFT JOIN t2 ON t1.k = t2.k GROUP BY t2.k",
+            "",
+            True,
+            False,
+        ),
+        (
+            "mv_b_rightkey",
+            "B",
+            "SELECT t2.g, count(DISTINCT t1.x) AS dx FROM t1 LEFT JOIN t2 ON t1.k = t2.k GROUP BY t2.g",
+            "",
+            True,
+            False,
+        ),
         # Class D
         (
             "mv_d_limit",
@@ -721,14 +786,6 @@ def run_main_suite(round_idx, counts):
             "mv_d_notin",
             "D",
             "SELECT k, count(*) AS cnt FROM t1 WHERE k NOT IN (SELECT k FROM t2) GROUP BY k",
-            "",
-            True,
-            False,
-        ),
-        (
-            "mv_d_rightkey",
-            "D",
-            "SELECT t2.k, count(*) AS cnt FROM t1 LEFT JOIN t2 ON t1.k = t2.k GROUP BY t2.k",
             "",
             True,
             False,
@@ -1017,10 +1074,95 @@ def run_kill_and_concurrency_tests():
     check_mv_matches_live("mv_race", q, folder=sub)
 
 
+def run_outer_join_fixed_cases(counts):
+    """Fixed edge-case tests for LEFT, RIGHT, SEMI, ANTI, and Mark joins: NULL keys, duplicates,
+    non-equality ON, simultaneous L+R mutations, pure R inserts, nested outer joins, and nullable-side keys."""
+    sub = tempfile.mkdtemp(dir=W, prefix="outer-")
+    run_ice("CREATE TABLE l (id INT, k INT, v INT, f BOOLEAN)", folder=sub)
+    run_ice("CREATE TABLE r (k INT, g VARCHAR, w INT)", folder=sub)
+    run_ice("CREATE TABLE r2 (k INT, tag VARCHAR)", folder=sub)
+    run_ice(
+        "INSERT INTO l VALUES (1, 1, 10, false), (2, 1, 20, true), (3, 2, 30, false), "
+        "(4, NULL, 40, false), (5, 3, 50, true), (6, 2, 30, false)",
+        folder=sub,
+    )
+    run_ice(
+        "INSERT INTO r VALUES (1, 'a', 100), (1, 'a', 100), (2, 'b', 200), (NULL, 'n', 300), (4, 'd', 400)",
+        folder=sub,
+    )
+    run_ice("INSERT INTO r2 VALUES (1, 'x'), (4, 'y'), (NULL, 'z')", folder=sub)
+
+    oj_views = [
+        ("oj_left", "SELECT l.id, l.k, r.g, r.w FROM l LEFT JOIN r ON l.k = r.k"),
+        ("oj_right", "SELECT l.id, l.k, r.g, r.w FROM l RIGHT JOIN r ON l.k = r.k"),
+        ("oj_neq", "SELECT l.id, l.k, r.g, r.w FROM l LEFT JOIN r ON l.k = r.k AND l.v * 10 < r.w"),
+        ("oj_indf", "SELECT l.id, r.g, r.w FROM l LEFT JOIN r ON l.k IS NOT DISTINCT FROM r.k"),
+        ("oj_exists", "SELECT l.id, l.k, l.v FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k)"),
+        ("oj_in", "SELECT l.id, l.k, l.v FROM l WHERE l.k IN (SELECT r.k FROM r)"),
+        ("oj_not_exists", "SELECT l.id, l.k, l.v FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k)"),
+        ("oj_mark_sel", "SELECT l.id, l.k, EXISTS (SELECT 1 FROM r WHERE r.k = l.k) AS hit FROM l"),
+        ("oj_mark_or", "SELECT l.id, l.k, l.v FROM l WHERE l.f OR EXISTS (SELECT 1 FROM r WHERE r.k = l.k)"),
+        ("oj_nest_ll", "SELECT l.id, r.g, r.w, r2.tag FROM (l LEFT JOIN r ON l.k = r.k) LEFT JOIN r2 ON r.k = r2.k"),
+        ("oj_nest_lr", "SELECT l.id, r.g, r.w, r2.tag FROM l LEFT JOIN (r LEFT JOIN r2 ON r.k = r2.k) ON l.k = r.k"),
+        ("oj_merge_nk", "SELECT r.g, count(*) AS cnt, sum(l.v) AS sv, min(r.w) AS mw FROM l LEFT JOIN r ON l.k = r.k GROUP BY r.g"),
+        ("oj_recomp_nk", "SELECT r.g, count(DISTINCT l.v) AS dv FROM l LEFT JOIN r ON l.k = r.k GROUP BY r.g"),
+    ]
+    for vn, q in oj_views:
+        run_ice(f"CREATE MATERIALIZED VIEW {vn} AS {q}", folder=sub)
+        check_mv_matches_live(vn, q, folder=sub)
+
+    # NOT IN with NULLs and FULL JOIN must still refuse INCREMENTAL once a source changes.
+    for vn, q in [
+        ("oj_d_notin", "SELECT l.id FROM l WHERE l.k NOT IN (SELECT r.k FROM r)"),
+        ("oj_d_full", "SELECT l.id, r.g FROM l FULL JOIN r ON l.k = r.k"),
+    ]:
+        run_ice(f"CREATE MATERIALIZED VIEW {vn} AS {q}", folder=sub)
+
+    # Batch 1: pure insert into R (catches missing negative-sign netting on unmatched -> matched transition).
+    run_ice("INSERT INTO r VALUES (3, 'c', 600)", folder=sub)
+    for vn in ("oj_d_notin", "oj_d_full"):
+        err = run_ice(f"REFRESH MATERIALIZED VIEW {vn} INCREMENTAL", folder=sub, expect_err=True)
+        assert "incremental" in err or "cannot refresh" in err, f"expected refusal for {vn}: {err}"
+    for vn, q in oj_views:
+        _, rr = run_ice(f"REFRESH MATERIALIZED VIEW {vn} INCREMENTAL", folder=sub)
+        assert rr[0][0] in ("incremental", "none"), f"expected incremental for {vn}, got {rr}"
+        record_strategy(counts, vn, rr[0][0], rr[0][1], folder=sub)
+        check_mv_matches_live(vn, q, folder=sub)
+
+    # Batch 2: simultaneous mutations on L, R, and R2 (catches A from L_old, dL x R_new, wrong sign of last term).
+    run_ice("INSERT INTO l VALUES (7, 5, 70, false), (8, 1, 15, true), (9, NULL, 90, false)", folder=sub)
+    run_ice("DELETE FROM l WHERE id IN (2, 3)", folder=sub)
+    run_ice("INSERT INTO r VALUES (5, 'e', 500), (2, 'b2', 350)", folder=sub)
+    run_ice("DELETE FROM r WHERE k = 1 AND w = 100", folder=sub)
+    run_ice("INSERT INTO r VALUES (1, 'a', 100)", folder=sub)  # 2 copies -> 1 copy
+    run_ice("DELETE FROM r WHERE k = 2 AND g = 'b'", folder=sub)
+    run_ice("INSERT INTO r2 VALUES (5, 'z5'), (2, 'z2')", folder=sub)
+    run_ice("DELETE FROM r2 WHERE k = 1", folder=sub)
+    for vn, q in oj_views:
+        _, rr = run_ice(f"REFRESH MATERIALIZED VIEW {vn} INCREMENTAL", folder=sub)
+        assert rr[0][0] in ("incremental", "none"), f"expected incremental for {vn}, got {rr}"
+        record_strategy(counts, vn, rr[0][0], rr[0][1], folder=sub)
+        check_mv_matches_live(vn, q, folder=sub)
+        check_against_duckdb(vn, q, ["l", "r", "r2"], folder=sub)
+
+    # Batch 3: pure insert into L (exercises append-only fast path with unchanged R), then wipe R completely.
+    run_ice("INSERT INTO l VALUES (10, 5, 10, false), (11, 99, 11, false)", folder=sub)
+    for vn, q in oj_views:
+        _, rr = run_ice(f"REFRESH MATERIALIZED VIEW {vn} INCREMENTAL", folder=sub)
+        assert rr[0][0] in ("incremental", "none"), f"expected incremental for {vn}, got {rr}"
+        check_mv_matches_live(vn, q, folder=sub)
+    run_ice("DELETE FROM r", folder=sub)
+    for vn, q in oj_views:
+        _, rr = run_ice(f"REFRESH MATERIALIZED VIEW {vn} INCREMENTAL", folder=sub)
+        assert rr[0][0] in ("incremental", "none"), f"expected incremental for {vn}, got {rr}"
+        check_mv_matches_live(vn, q, folder=sub)
+
+
 def main():
     counts = {"A": 0, "B": 0, "C": 0, "D": 0, "AB": 0}
     for r in range(ROUNDS):
         run_main_suite(r, counts)
+    run_outer_join_fixed_cases(counts)
     run_kill_and_concurrency_tests()
 
     print(

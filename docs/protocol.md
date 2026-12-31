@@ -21,7 +21,7 @@ where they say something.
 | `GET /v1/query/ID` | The query's state, as JSON |
 | `GET /v1/query/ID/profile` | Where the query's time went, as JSON, for a query sent with `Iceblood-Profile`. 404 for others, and once the query is forgotten |
 | `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. Cancellation is cooperative: it is checked per batch, and reads from the catalog or the store are abandoned within about 20 ms; a sort, an upload, a commit that has been sent, and the final aggregation phase run to completion first. An engine that hasn't acknowledged the cancel within about 5 s is terminated, or within 60 s if it still buffers unread results of other queries, which are then lost as in a crash. Disconnecting before the response starts also cancels the query. If [equal queries](server.md#sizing) of other clients share its run, only this client's part ends |
-| `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
+| `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches, and `Iceblood-Estimated-Rows: N` when the planner knows an estimate without reading extra data files |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
 | `POST /v1/transaction` | Begins a transaction: `{"id":"ID","idle_seconds":60}` |
@@ -31,7 +31,7 @@ where they say something.
 | `POST /auth/token` | A [short-lived token](authentication.md#short-lived-tokens) for the credential that the request has: `{"access_token":"…","token_type":"Bearer","expires_in":60,"expires_at":1767052800}` |
 | `POST /auth/temporary-password` | A [user and a password](authentication.md#temporary-passwords) for a few minutes: `{"username":"tmp_…","password":"…","expires_in":300,"expires_at":1767053040}` |
 | `POST /auth/browser/start`, `GET /auth/browser/callback`, `POST /auth/browser/token` | What [`iceblood login`](authentication.md#signing-in-with-a-browser) uses |
-| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","commit":"15bc42b0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true,"transactions":false}` |
+| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","commit":"15bc42b0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true,"transactions":false,"features":["types","estimates"]}` |
 
 Bodies are UTF-8. A namespace of several parts is written with `%1F` between them, as in Iceberg's
 REST catalogs, and each part is percent-encoded. A table's own schema is that of
@@ -48,6 +48,7 @@ REST catalogs, and each part is percent-encoded. A table's own schema is that of
 | `Iceblood-Query-Id: ID` | An id for the query, chosen by the client so that it can cancel before the answer starts. 1 to 64 letters, digits, `-` and `_`, and hard to guess: an id is a key to its result. The server makes one when absent |
 | `Iceblood-Transaction: ID` | Runs the request in this transaction. Applies to `/v1/query`, `/v1/schema`, `/v1/namespaces` and `/v1/tables` |
 | `Iceblood-Profile: 1` | Records the query's profile, for `GET /v1/query/ID/profile` |
+| `Iceblood-Types: sql` | Adds `iceblood:type` field metadata on `POST /v1/query` and `POST /v1/schema` wherever the SQL type differs from the Arrow type's default meaning below (including nested inner fields). Absent by default, leaving wire bytes unchanged |
 | `traceparent`, `tracestate` | The client's span, as in [W3C Trace Context](https://www.w3.org/TR/trace-context/). The server's spans go under it when it [exports traces](tracing.md) |
 
 A profile is `{"spans":[...],"spans_dropped":0}`. A span has a `name`, `start_ns` since the first one began, `elapsed_ns`,
@@ -117,6 +118,10 @@ and these headers, before any data:
 | `Iceblood-Streams` | How many streams the result has, from 1 to what the client asked for |
 | `Iceblood-Rows` | Rows in the whole result. Absent if the query still runs: large results are sent meanwhile |
 
+`POST /v1/schema` answers with `Iceblood-Estimated-Rows: N` when the planner can estimate the result's row count from metadata already loaded by planning without reading extra data files (for `SELECT * FROM t`, the row count of `t`'s current snapshot). The header is omitted when the estimate is unknown or when the caller reads through a restricted barrier such as a secure view whose underlying cardinality would otherwise be revealed.
+
+`"features"` in `GET /v1/server` advertises optional protocol additions: `"types"` (`Iceblood-Types: sql`) and `"estimates"` (`Iceblood-Estimated-Rows`). Clients must accept servers whose `/v1/server` JSON omits `"features"`.
+
 The body is stream 0. A result of one stream therefore takes one round trip, and a small result always
 has one stream. When there are more, the client fetches the others with `GET /v1/query/ID/N`, each on
 its own connection, while it reads the first.
@@ -156,6 +161,14 @@ therefore a forecast: these columns can differ in the result.
 
 Clients must follow the schema and not this table: later versions may send narrower integers,
 dictionaries or views to clients that say they can read them.
+
+When `Iceblood-Types: sql` is sent on `POST /v1/query` or `POST /v1/schema`, any field (or nested inner
+field) whose SQL type differs from what its Arrow type stands for carries the metadata key
+`iceblood:type` set to a `CAST(... AS <type>)`-compatible SQL type name (for example `JSON`, `UUID`,
+`BIT`, `ENUM('a', 'b')`, `TIME WITH TIME ZONE`, `TIME_NS`, `BIGNUM`, `UHUGEINT`, `HUGEINT`, `VARIANT`,
+`GEOMETRY(...)`, `TUPLE(...)`, `UNION(...)`, `T[N]`, or narrowed/widened nested leaves). Fields whose
+SQL type already matches the Arrow type omit the key. Without `Iceblood-Types: sql`, no `iceblood:type`
+metadata is emitted.
 
 ## Errors
 

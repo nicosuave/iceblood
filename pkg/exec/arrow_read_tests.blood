@@ -1,0 +1,1205 @@
+/// Tests for [[ArrowReader]]: round-trips with `put_arrow`, pyarrow IPC streams, compression,
+/// dictionaries, nested types, non-8-aligned slices, `iceblood:type` SQL types, parallel decoding,
+/// memory accounting, and seeded byte-corruption property tests.
+namespace exec
+
+/// Decodes a complete Arrow IPC stream (Schema + optional DictionaryBatches + RecordBatches + EOS)
+/// into `(ArrowReader, Vec<(Rows, Vec<parquet.StrTable>)>)`.
+priv fn read_all_stream(stream_bytes: [u8], stream_id: u64 = 0) -> (ArrowReader, Vec<(Rows, Vec<parquet.StrTable>)>) fails { Error } {
+    let opts = arrow.IpcReadOptions {}
+    let first: Option<arrow.EncapsulatedMessage> = arrow.parse_encapsulated_message(stream_bytes, 0, opts) catch { e => fail map_arrow_err(e) }
+    let .Some(sm) = first else { fail bad_arrow("empty stream") }
+    let r: ArrowReader = ArrowReader.start(stream_bytes[0..sm.next_pos])?
+    let pos: u64 = sm.next_pos
+    let out: Vec<(Rows, Vec<parquet.StrTable>)> = []
+    loop {
+        let next: Option<arrow.EncapsulatedMessage> = arrow.parse_encapsulated_message(stream_bytes, pos, opts) catch { e => fail map_arrow_err(e) }
+        let .Some(m) = next else { break }
+        let msg: [u8] = stream_bytes[pos..m.next_pos]
+        if m.header_type == MSG_DICT_BATCH {
+            r.dictionary(msg, stream_id)?
+        } else if m.header_type == MSG_RECORD_BATCH {
+            out.push(r.batch(msg, stream_id)?)
+        } else {
+            fail bad_arrow("unexpected message type ${m.header_type}")
+        }
+        pos = m.next_pos
+    }
+    (move r, move out)
+}
+
+/// Encodes `cols`/`words` (rows `from..to`) with the engine's `put_arrow` writer into an Arrow IPC stream.
+priv fn write_exec_stream(
+    names: [str], types: [Type], shapes: [Vec<tabular.Part>],
+    cols: [Col], words: [parquet.StrTable], from: u64, to: u64, comp: arrow.IpcCompression,
+) -> Vec<u8> fails { arrow.Error } {
+    let fields: Vec<arrow.Field> = [
+        if types[i] is .Nested(k) { field_of(names[i], shapes[k.to_u64()], 0, true) }
+        else { arrow.Field.new(names[i], arrow_type(types[i], shapes), true) }
+        for i in 0..names.len()
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = arrow.write_schema_message(mut out, arrow.Schema.new(move fields), arrow.IpcWriteOptions { compression: comp })?
+    let body: arrow.BatchBody = arrow.BatchBody.new(comp)
+    for c in 0..types.len() {
+        let sh: Vec<tabular.Part> = if types[c] is .Nested(k) { shapes[k.to_u64()].clone() } else { [] }
+        put_arrow(mut body, types[c], cols[c], words[c], sh, from, to)?
+    }
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.finish(to - from, mut head)?
+    out.push_bytes(head.view_of())
+    out.push_bytes(body.bytes())
+    arrow.write_end_of_stream(mut out)
+    out.into_vec()
+}
+
+/// Builds a validity bitmap for `n` rows where `is_valid` holds.
+priv fn make_valid(n: u64, valid_flags: [bool]) -> Vec<u64> {
+    let w: Vec<u64> = Vec.filled<u64>((n + 63) / 64, 0)
+    for i in 0..n { if valid_flags[i] { w[i >> 6] = w[i >> 6] | (1u64 << (i & 63)) } }
+    w
+}
+
+/// Asserts that two columns (for rows `from..to` of `a` vs `0..(to - from)` of `b`) are value-equal.
+priv fn assert_col_equal(
+    a: Col, aw: parquet.StrTable, b: Col, bw: parquet.StrTable, from: u64, to: u64, is_bytes: bool,
+) {
+    let n: u64 = to - from
+    assert b.vals.len() == n
+    for i in 0..n {
+        let ah: bool = a.has(from + i)
+        let bh: bool = b.has(i)
+        assert ah == bh
+        if !ah {
+            assert b.vals[i] == 0
+            continue
+        }
+        if is_bytes {
+            let sa: [u8] = aw.at(a.vals[from + i].to_u64())
+            let sb: [u8] = bw.at(b.vals[i].to_u64())
+            assert same_bytes(sa, sb)
+        } else {
+            let wa: Wide = a.at(from + i)
+            let wb: Wide = b.at(i)
+            assert wa == wb
+        }
+    }
+}
+
+priv fn hex_bytes(chunks: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in chunks {
+        let b: [u8] = std.bytes.of_str(c)
+        let i: u64 = 0
+        while i + 1 < b.len() {
+            let hi: u8 = std.enc.hex_nibble(b[i]) ?? 0
+            let lo: u8 = std.enc.hex_nibble(b[i + 1]) ?? 0
+            out.push((hi << 4) | lo)
+            i += 2
+        }
+    }
+    out
+}
+
+priv fn make_variant_bytes(s: str) -> Vec<u8> {
+    let m: variant.Maker = variant.Maker.new()
+    m.start()
+    m.text(std.bytes.of_str(s))
+    let out: Vec<u8> = []
+    m.finish(mut out)
+    out
+}
+
+priv fn make_wkb_point(x: f64, y: f64) -> Vec<u8> {
+    let out: Vec<u8> = [1, 1, 0, 0, 0]
+    push_i64_le(mut out, x.to_bits().to_i64())
+    push_i64_le(mut out, y.to_bits().to_i64())
+    out
+}
+
+test "ArrowReader round-trips all scalar types with nulls across none, lz4, and zstd" {
+    let n: u64 = 70
+    let flags: Vec<bool> = [i != 0 && i != 7 && i != 8 && i != 63 && i != 64 && i != 69 for i in 0..n]
+    let valid: Vec<u64> = make_valid(n, flags)
+
+    let c_null = Col { typ: .Null, vals: Vec.filled<i64>(n, 0), nulls: true, valid: Vec.filled<u64>((n + 63) / 64, 0) }
+    let c_bool = Col { typ: .Bool, vals: [if flags[i] && i % 2 == 1 { 1 } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_i8 = Col { typ: .Int, vals: [if flags[i] { (i.to_i64() % 200) - 100 } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_i16 = Col { typ: .Int, vals: [if flags[i] { (i.to_i64() - 35) * 300 } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_i32 = Col { typ: .Int, vals: [if flags[i] { (i.to_i64() - 35) * 100_000 } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_i64 = Col { typ: .Int, vals: [if flags[i] { (i.to_i64() - 35) * 1_000_000_000_000 } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_u8 = Col { typ: .Int, vals: [if flags[i] { (i * 3 % 256).to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_u16 = Col { typ: .Int, vals: [if flags[i] { (i * 900 % 65536).to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_u32 = Col { typ: .Int, vals: [if flags[i] { (i * 20_000_000 + 2_200_000_000).to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    // UInt64 including values >= 2^63 (stored with high = 0)
+    let u64_vals: Vec<i64> = [if flags[i] { (if i % 2 == 0 { i } else { 0x8000_0000_0000_0000u64 + i }).to_i64() } else { 0 } for i in 0..n]
+    let c_u64 = Col { typ: .Decimal { precision: 20, scale: 0 }, vals: move u64_vals, high: Vec.filled<i64>(n, 0), nulls: true, valid: valid.clone() }
+    let c_f32 = Col { typ: .Double, vals: [if flags[i] { (i.to_f32() * 0.25f32 - 5.5f32).to_f64().to_bits().to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_f64 = Col { typ: .Double, vals: [if flags[i] { (i.to_f64() * 1.125 - 10.5).to_bits().to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_date = Col { typ: .Date, vals: [if flags[i] { if i == 1 { FAR_DAY } else { 19000 + i.to_i64() } } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_time = Col { typ: .Time, vals: [if flags[i] { i.to_i64() * 1_000_000 } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_ts_s = Col { typ: .Timestamp, vals: [if flags[i] { if i == 2 { FAR } else { (1_700_000_000 + i.to_i64()) * 1_000_000 } } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_ts_ms = Col { typ: .Timestamp, vals: [if flags[i] { (1_700_000_000_000 + i.to_i64()) * 1000 } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_ts_us = Col { typ: .Timestamp, vals: [if flags[i] { 1_700_000_000_000_000 + i.to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_tstz = Col { typ: .TimestampTz, vals: [if flags[i] { 1_700_000_000_000_000 - i.to_i64() * 100 } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_ts_ns = Col { typ: .TimestampNs, vals: [if flags[i] { 1_700_000_000_000_000_000 + i.to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_tstz_ns = Col { typ: .TimestampTzNs, vals: [if flags[i] { 1_700_000_000_000_000_000 - i.to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_dec_short = Col { typ: .Decimal { precision: 10, scale: 2 }, vals: [if flags[i] { (i.to_i64() - 35) * 123 } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let c_dec_wide = Col {
+        typ: .Decimal { precision: 38, scale: 4 },
+        vals: [if flags[i] { i.to_i64() * 17 } else { 0 } for i in 0..n],
+        high: [if flags[i] { if i % 3 == 0 { 5 } else { -2 } } else { 0 } for i in 0..n],
+        nulls: true, valid: valid.clone(),
+    }
+    let c_iv_vals: Vec<i64> = []
+    let c_iv_high: Vec<i64> = []
+    for i in 0..n {
+        if flags[i] {
+            let w: Wide = Span { months: (i.to_i64() % 13) - 6, days: (i.to_i64() % 29) - 14, micros: i.to_i64() * 1000 }.wide()
+            c_iv_vals.push(w.lo.to_i64())
+            c_iv_high.push(w.hi)
+        } else {
+            c_iv_vals.push(0)
+            c_iv_high.push(0)
+        }
+    }
+    let c_iv = Col { typ: .Interval, vals: move c_iv_vals, high: move c_iv_high, nulls: true, valid: valid.clone() }
+
+    let t_text = parquet.StrTable.new()
+    let c_text = Col { typ: .Text, vals: [if flags[i] { t_text.intern(std.bytes.of_str(if i % 5 == 0 { "café-$i" } else { "row-$i" })).to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let t_blob = parquet.StrTable.new()
+    let c_blob = Col { typ: .Blob, vals: [if flags[i] { t_blob.intern([0xffu8, 0x00u8, (i & 255).to_u8()]).to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+    let t_uuid = parquet.StrTable.new()
+    let c_uuid = Col { typ: .Uuid, vals: [if flags[i] { t_uuid.intern([((i + k) & 255).to_u8() for k in 0..16]).to_i64() } else { 0 } for i in 0..n], nulls: true, valid: valid.clone() }
+
+    let names: Vec<str> = [
+        "c_null", "c_bool", "c_i8", "c_i16", "c_i32", "c_i64", "c_u8", "c_u16", "c_u32", "c_u64",
+        "c_f32", "c_f64", "c_date", "c_time", "c_ts_s", "c_ts_ms", "c_ts_us", "c_tstz", "c_ts_ns", "c_tstz_ns",
+        "c_dec_s", "c_dec_w", "c_iv", "c_text", "c_blob", "c_uuid",
+    ]
+    let types: Vec<Type> = [
+        .Null, .Bool, .Whole(.I8), .Whole(.I16), .Whole(.I32), .Int, .Whole(.U8), .Whole(.U16), .Whole(.U32), .Whole(.U64),
+        .Single, .Double, .Date, .Time, .TimestampS, .TimestampMs, .Timestamp, .TimestampTz, .TimestampNs, .TimestampTzNs,
+        .Decimal { precision: 10, scale: 2 }, .Decimal { precision: 38, scale: 4 }, .Interval, .Text, .Blob, .Uuid,
+    ]
+    let cols: Vec<Col> = [
+        move c_null, move c_bool, move c_i8, move c_i16, move c_i32, move c_i64, move c_u8, move c_u16, move c_u32, move c_u64,
+        move c_f32, move c_f64, move c_date, move c_time, move c_ts_s, move c_ts_ms, move c_ts_us, move c_tstz, move c_ts_ns, move c_tstz_ns,
+        move c_dec_short, move c_dec_wide, move c_iv, move c_text, move c_blob, move c_uuid,
+    ]
+    let words: Vec<parquet.StrTable> = [empty_words() for _ in 0..23]
+    words.push(move t_text)
+    words.push(move t_blob)
+    words.push(move t_uuid)
+
+    for comp in [arrow.IpcCompression.None, .Lz4Frame, .Zstd] {
+        // Whole batch AND non-multiple-of-8 slice (from=3, to=67) AND empty batch (from=0, to=0)
+        for (from, to) in [(0u64, n), (3u64, 67u64), (13u64, 19u64), (0u64, 0u64)] {
+            let wire: Vec<u8> = write_exec_stream(names, types, [], cols, words, from, to, comp)?
+            let (reader, batches) = read_all_stream(wire)?
+            let (rnames, rtypes, rshapes) = reader.columns()
+            assert rnames == names
+            assert rtypes == types
+            assert rshapes.len() == 0
+            assert batches.len() == 1
+            let (rows, rdicts) = batches.remove(0)?
+            assert rows.n == to - from
+            assert rdicts.len() == cols.len()
+            for c in 0..cols.len() {
+                assert rows.cols[c].dict == c
+                assert_col_equal(cols[c], words[c], rows.cols[c], rdicts[c], from, to, types[c].is_bytes())
+            }
+        }
+    }
+}
+
+test "ArrowReader round-trips nested types, variants, and geoarrow with nulls and non-8 slices" {
+    // Shape 0: LIST<STRUCT(a: BIGINT, b: VARCHAR)>
+    let s_list_struct: Vec<tabular.Part> = [
+        tabular.Part { form: .List, size: 4 },
+        tabular.Part { form: .Struct, name: "element", size: 3 },
+        tabular.Part { form: .Value, name: "a", typ: .Long, size: 1 },
+        tabular.Part { form: .Value, name: "b", typ: .Text, size: 1 },
+    ]
+    // Shape 1: MAP(VARCHAR, DECIMAL(38, 2))
+    let s_map: Vec<tabular.Part> = [
+        tabular.Part { form: .Map, size: 3 },
+        tabular.Part { form: .Value, name: "key", typ: .Text, size: 1 },
+        tabular.Part { form: .Value, name: "value", typ: .Decimal { precision: 38, scale: 2 }, size: 1 },
+    ]
+    // Shape 2: VARIANT
+    let s_variant: Vec<tabular.Part> = [tabular.Part { form: .Value, typ: .Variant, size: 1 }]
+    // Shape 3: GEOMETRY('EPSG:4326')
+    let s_geom: Vec<tabular.Part> = [tabular.Part { form: .Value, typ: .Geometry, detail: "EPSG:4326", size: 1 }]
+    // Shape 4: GEOGRAPHY('OGC:CRS84', 'planar')
+    let s_geog: Vec<tabular.Part> = [tabular.Part { form: .Value, typ: .Geography, detail: "OGC:CRS84,planar", size: 1 }]
+
+    let shapes: Vec<Vec<tabular.Part>> = [s_list_struct, s_map, s_variant, s_geom, s_geog]
+    let n: u64 = 12
+    let flags: Vec<bool> = [i != 0 && i != 5 && i != 11 for i in 0..n]
+    let valid: Vec<u64> = make_valid(n, flags)
+
+    let w0 = parquet.StrTable.new()
+    let v0: Vec<i64> = Vec.filled<i64>(n, 0)
+    let w1 = parquet.StrTable.new()
+    let v1: Vec<i64> = Vec.filled<i64>(n, 0)
+    let w2 = parquet.StrTable.new()
+    let v2: Vec<i64> = Vec.filled<i64>(n, 0)
+    let w3 = parquet.StrTable.new()
+    let v3: Vec<i64> = Vec.filled<i64>(n, 0)
+    let w4 = parquet.StrTable.new()
+    let v4: Vec<i64> = Vec.filled<i64>(n, 0)
+
+    for i in 0..n {
+        if !flags[i] { continue }
+        // List of 2 structs (second struct null on odd i)
+        let b0: Vec<u8> = []
+        push_u32_le(mut b0, 2)
+        // elem 0: present struct { a = i * 10, b = "v$i" }
+        b0.push(1)
+        b0.push(1); push_i64_le(mut b0, (i * 10).to_i64())
+        b0.push(1); let txt: str = "v$i"; push_u32_le(mut b0, txt.len().to_u32()); b0.push_bytes(std.bytes.of_str(txt))
+        // elem 1: null struct if odd, else struct with null b
+        if i % 2 == 1 { b0.push(0) } else {
+            b0.push(1)
+            b0.push(1); push_i64_le(mut b0, -1)
+            b0.push(0)
+        }
+        v0[i] = w0.intern(b0).to_i64()
+
+        // Map with 1 entry ("k$i" -> wide decimal)
+        let b1: Vec<u8> = []
+        push_u32_le(mut b1, 1)
+        b1.push(1); let mk: str = "k$i"; push_u32_le(mut b1, mk.len().to_u32()); b1.push_bytes(std.bytes.of_str(mk))
+        b1.push(1); push_i64_le(mut b1, i.to_i64() * 100); push_i64_le(mut b1, 3)
+        v1[i] = w1.intern(b1).to_i64()
+
+        v2[i] = w2.intern(make_variant_bytes("var-$i")).to_i64()
+        v3[i] = w3.intern(make_wkb_point(i.to_f64(), i.to_f64() * 2.0)).to_i64()
+        v4[i] = w4.intern(make_wkb_point(-i.to_f64(), 10.0)).to_i64()
+    }
+
+    let names: Vec<str> = ["ls", "mp", "vr", "gm", "gg"]
+    let types: Vec<Type> = [.Nested(0), .Nested(1), .Nested(2), .Nested(3), .Nested(4)]
+    let cols: Vec<Col> = [
+        Col { typ: .Nested(0), vals: move v0, nulls: true, valid: valid.clone() },
+        Col { typ: .Nested(1), vals: move v1, nulls: true, valid: valid.clone() },
+        Col { typ: .Nested(2), vals: move v2, nulls: true, valid: valid.clone() },
+        Col { typ: .Nested(3), vals: move v3, nulls: true, valid: valid.clone() },
+        Col { typ: .Nested(4), vals: move v4, nulls: true, valid: valid.clone() },
+    ]
+    let words: Vec<parquet.StrTable> = [move w0, move w1, move w2, move w3, move w4]
+
+    for (from, to) in [(0u64, n), (3u64, 10u64), (0u64, 0u64)] {
+        let wire: Vec<u8> = write_exec_stream(names, types, shapes, cols, words, from, to, .Lz4Frame)?
+        let (reader, batches) = read_all_stream(wire)?
+        let (rnames, rtypes, rshapes) = reader.columns()
+        assert rnames == names
+        assert rtypes == types
+        assert rshapes.len() == 5
+        assert rshapes[2][0].typ == .Variant
+        assert rshapes[3][0].typ == .Geometry && rshapes[3][0].detail == "EPSG:4326"
+        assert rshapes[4][0].typ == .Geography && rshapes[4][0].detail == "OGC:CRS84,planar"
+        let (rows, rdicts) = batches.remove(0)?
+        assert rows.n == to - from
+        for c in 0..5 {
+            assert_col_equal(cols[c], words[c], rows.cols[c], rdicts[c], from, to, true)
+        }
+    }
+}
+
+test "ArrowReader reads pyarrow streams: scalars, compression, Utf8View, LargeUtf8, Dictionary, nested, sliced" {
+    for wire in [vec_pyarrow_scalars(), vec_pyarrow_scalars_lz4(), vec_pyarrow_scalars_zstd()] {
+        let (reader, batches) = read_all_stream(wire)?
+        let (names, types, _) = reader.columns()
+        assert names == ["i8", "u16", "u64", "f32", "ls", "sv", "d", "dec", "iv", "ts_s", "ts_ns_tz", "uuid"]
+        assert types == [
+            .Whole(.I8), .Whole(.U16), .Whole(.U64), .Single, .Text, .Text, .Text,
+            .Decimal { precision: 38, scale: 2 }, .Interval, .TimestampS, .TimestampTzNs, .Uuid,
+        ]
+        assert batches.len() == 1
+        let (rows, dicts) = batches.remove(0)?
+        assert rows.n == 4
+        // i8: [-128, 0, None, 127]
+        assert rows.cols[0].vals[0] == -128 && rows.cols[0].vals[1] == 0 && !rows.cols[0].has(2) && rows.cols[0].vals[3] == 127
+        // u16: [0, 65535, None, 42]
+        assert rows.cols[1].vals[1] == 65535 && !rows.cols[1].has(2) && rows.cols[1].vals[3] == 42
+        // u64: [0, 2^63 + 7, None, 2^64 - 1]
+        assert rows.cols[2].at(1) == Wide { hi: 0, lo: 0x8000_0000_0000_0007u64 }
+        assert rows.cols[2].at(3) == Wide { hi: 0, lo: std.u64.MAX }
+        // f32: [1.5, -0.25, None, 0.0]
+        assert std.f64.from_bits(rows.cols[3].vals[0].to_u64()) == 1.5
+        assert std.f64.from_bits(rows.cols[3].vals[1].to_u64()) == -0.25
+        // LargeUtf8: ["hi", "", None, "café"]
+        assert std.text.from_utf8_lossy(dicts[4].at(rows.cols[4].vals[0].to_u64())) == "hi"
+        assert std.text.from_utf8_lossy(dicts[4].at(rows.cols[4].vals[1].to_u64())) == ""
+        assert !rows.cols[4].has(2)
+        assert std.text.from_utf8_lossy(dicts[4].at(rows.cols[4].vals[3].to_u64())) == "café"
+        // Utf8View: ["short", "longer than twelve bytes here", None, "🎉utf8"]
+        assert std.text.from_utf8_lossy(dicts[5].at(rows.cols[5].vals[0].to_u64())) == "short"
+        assert std.text.from_utf8_lossy(dicts[5].at(rows.cols[5].vals[1].to_u64())) == "longer than twelve bytes here"
+        assert !rows.cols[5].has(2)
+        assert std.text.from_utf8_lossy(dicts[5].at(rows.cols[5].vals[3].to_u64())) == "🎉utf8"
+        // Dictionary(Int8, Utf8): ["alpha", "beta", None, "alpha"]
+        assert std.text.from_utf8_lossy(dicts[6].at(rows.cols[6].vals[0].to_u64())) == "alpha"
+        assert std.text.from_utf8_lossy(dicts[6].at(rows.cols[6].vals[1].to_u64())) == "beta"
+        assert !rows.cols[6].has(2)
+        assert std.text.from_utf8_lossy(dicts[6].at(rows.cols[6].vals[3].to_u64())) == "alpha"
+        // Decimal128(38, 2)
+        assert rows.cols[7].at(0).show(2) == "12345678901234567890123456.78"
+        assert rows.cols[7].at(1).show(2) == "-0.05"
+        // IntervalMonthDayNano: (1, 2, 3_000_000ns -> 3000us)
+        assert Span.of(rows.cols[8].at(0)) == Span { months: 1, days: 2, micros: 3000 }
+        assert Span.of(rows.cols[8].at(1)) == Span { months: -1, days: -2, micros: -5000 }
+        // TimestampS: 1700000000s -> 1700000000_000000us
+        assert rows.cols[9].vals[1] == 1_700_000_000_000_000
+        assert rows.cols[9].vals[3] == -86_400_000_000
+        // TimestampTzNs
+        assert rows.cols[10].vals[1] == 1_700_000_000_123_456_789
+        // UUID (16 bytes)
+        assert dicts[11].at(rows.cols[11].vals[0].to_u64()).len() == 16
+        assert dicts[11].at(rows.cols[11].vals[0].to_u64())[15] == 15
+    }
+
+    // PyArrow nested
+    let (nr, nbatches) = read_all_stream(vec_pyarrow_nested())?
+    let (_, _, nshapes) = nr.columns()
+    let (nrows, ndicts) = nbatches.remove(0)?
+    assert nrows.n == 3
+    assert show_nested(nshapes[0], ndicts[0].at(nrows.cols[0].vals[0].to_u64())) == "[1, NULL, 3]"
+    assert show_nested(nshapes[0], ndicts[0].at(nrows.cols[0].vals[1].to_u64())) == "[]"
+    assert !nrows.cols[0].has(2)
+    assert show_nested(nshapes[1], ndicts[1].at(nrows.cols[1].vals[0].to_u64())) == "[a, bb]"
+    assert !nrows.cols[1].has(1)
+    assert show_nested(nshapes[2], ndicts[2].at(nrows.cols[2].vals[0].to_u64())) == "[10, 20]"
+    assert show_nested(nshapes[2], ndicts[2].at(nrows.cols[2].vals[2].to_u64())) == "[-5, NULL]"
+    assert show_nested(nshapes[3], ndicts[3].at(nrows.cols[3].vals[0].to_u64())) == "{x=1, y=NULL}"
+    assert show_nested(nshapes[4], ndicts[4].at(nrows.cols[4].vals[0].to_u64())) == "{'k': one, 'v': 100}"
+    assert !nrows.cols[4].has(1)
+    assert show_nested(nshapes[4], ndicts[4].at(nrows.cols[4].vals[2].to_u64())) == "{'k': NULL, 'v': -7}"
+
+    // PyArrow sliced at offset=3, len=11
+    let (sr, sbatches) = read_all_stream(vec_pyarrow_sliced())?
+    let (_, _, sshapes) = sr.columns()
+    let (srows, sdicts) = sbatches.remove(0)?
+    assert srows.n == 11
+    for j in 0..11u64 {
+        let orig: u64 = j + 3
+        // bool: None if orig % 4 == 0 else (orig % 3 == 0)
+        assert srows.cols[0].has(j) == (orig % 4 != 0)
+        if orig % 4 != 0 { assert srows.cols[0].vals[j] == (if orig % 3 == 0 { 1 } else { 0 }) }
+        // n: None if orig % 5 == 0 else orig * 10
+        assert srows.cols[1].has(j) == (orig % 5 != 0)
+        if orig % 5 != 0 { assert srows.cols[1].vals[j] == (orig * 10).to_i64() }
+        // s: None if orig % 3 == 1 else "row-{orig}"
+        assert srows.cols[2].has(j) == (orig % 3 != 1)
+        if orig % 3 != 1 { assert std.text.from_utf8_lossy(sdicts[2].at(srows.cols[2].vals[j].to_u64())) == "row-$orig" }
+        // l: None if orig % 6 == 0 else [orig, orig + 1]
+        assert srows.cols[3].has(j) == (orig % 6 != 0)
+        if orig % 6 != 0 { assert show_nested(sshapes[0], sdicts[3].at(srows.cols[3].vals[j].to_u64())) == "[$orig, ${orig + 1}]" }
+    }
+}
+
+test "ArrowReader names unsupported Arrow types in its error" {
+    let res: Result<ArrowReader, Error> = try ArrowReader.start(vec_pyarrow_float16())
+    assert res is .Err(.Unsupported { what }) && what.contains("Float16")
+}
+
+test "ArrowReader decodes iceblood:type SQL types and rejects invalid values" {
+    let (r, batches) = read_all_stream(vec_pyarrow_sql_types())?
+    let (names, types, _) = r.columns()
+    assert names == ["j", "u", "bits", "e", "tz", "bn", "uh", "unk"]
+    assert types == [.Json, .Uuid, .Bit, .Enum(0), .TimeTz, .Bignum, .Vast, .Whole(.I32)]
+    assert r.enums() == [["red", "green", "blue"]]
+    let (rows, dicts) = batches.remove(0)?
+    assert rows.n == 3
+    // JSON
+    assert std.text.from_utf8_lossy(dicts[0].at(rows.cols[0].vals[0].to_u64())) == "{\"a\":1}"
+    assert !rows.cols[0].has(1)
+    // UUID (converted from text to 16 raw bytes)
+    assert show_bytes(.Uuid, dicts[1].at(rows.cols[1].vals[0].to_u64())) == "00112233-4455-6677-8899-aabbccddeeff"
+    assert show_bytes(.Uuid, dicts[1].at(rows.cols[1].vals[2].to_u64())) == "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    // BIT
+    assert std.text.from_utf8_lossy(dicts[2].at(rows.cols[2].vals[0].to_u64())) == "10110"
+    // ENUM
+    assert rows.cols[3].vals[0] == 1 && !rows.cols[3].has(1) && rows.cols[3].vals[2] == 0
+    // TIMETZ
+    assert show_zoned(rows.cols[4].vals[0]) == "12:34:56+02"
+    assert show_zoned(rows.cols[4].vals[2]) == "00:00:00+00"
+    // BIGNUM
+    assert show_bignum(dicts[5].at(rows.cols[5].vals[0].to_u64())) == "1234567890123456789012345678901234567890"
+    assert show_bignum(dicts[5].at(rows.cols[5].vals[2].to_u64())) == "-999999999999999999999999999999"
+    // UHUGEINT
+    assert show_vast(rows.cols[6].at(0)) == "340282366920938463463374607431768211455"
+    assert show_vast(rows.cols[6].at(2)) == "42"
+    // Unknown iceblood:type falls back to Arrow Int32
+    assert rows.cols[7].vals[0] == 7 && !rows.cols[7].has(1) && rows.cols[7].vals[2] == -9
+
+    // Invalid JSON with iceblood:type = JSON must fail
+    let bad_field = arrow.Field {
+        name: "j", data_type: .Utf8, nullable: true, dict_id: .None,
+        metadata: [arrow.MetadataEntry { key: "iceblood:type", value: "JSON" }],
+    }
+    let s_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = arrow.write_schema_message(mut s_bytes, arrow.Schema.new([bad_field]), arrow.IpcWriteOptions {})?
+    let t = parquet.StrTable.new()
+    let bad_col = Col { typ: .Text, vals: [t.intern(std.bytes.of_str("{broken")).to_i64()] }
+    let body = arrow.BatchBody.new(.None)
+    put_arrow(mut body, .Text, bad_col, t, [], 0, 1)?
+    let head = std.bytes.Bytes.new()
+    body.finish(1, mut head)?
+    head.push_bytes(body.bytes())
+    let bad_reader = ArrowReader.start(s_bytes.view_of())?
+    assert (try bad_reader.batch(head.view_of(), 0)) is .Err(.Value { .. })
+}
+
+test "ArrowReader replaces dictionaries on the same stream and isolates streams" {
+    let f = arrow.Field.new_dict("s", .Dictionary { key_type: .Int32, value_type: std.Box.new(arrow.DataType.Utf8), ordered: false }, true, 7)
+    let schema = arrow.Schema.new([move f])
+    let s_bytes = std.bytes.Bytes.new()
+    let _ = arrow.write_schema_message(mut s_bytes, schema, arrow.IpcWriteOptions {})?
+    let r = ArrowReader.start(s_bytes.view_of())?
+
+    // Build two batches with different dictionaries via arrow.StreamWriter
+    let k1_buf = std.bytes.Bytes.new()
+    for v in [0i32, 1i32, 0i32] { k1_buf.push_u32_le(v.to_u32()) }
+    let v1_b = arrow.StringBuilder.new()
+    v1_b.append("first")?
+    v1_b.append("second")?
+    let a1: arrow.Array = arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(
+        .Int32, false,
+        arrow.PrimitiveArray.from_parts(.Int32, arrow.Buffer.from_bytes(move k1_buf), arrow.NullBuffer.none(3), 0, 3)?,
+        v1_b.finish(),
+    )?)
+    let k2_buf = std.bytes.Bytes.new()
+    for v in [0i32, 1i32] { k2_buf.push_u32_le(v.to_u32()) }
+    let v2_b = arrow.StringBuilder.new()
+    v2_b.append("replaced")?
+    v2_b.append("new")?
+    let a2: arrow.Array = arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(
+        .Int32, false,
+        arrow.PrimitiveArray.from_parts(.Int32, arrow.Buffer.from_bytes(move k2_buf), arrow.NullBuffer.none(2), 0, 2)?,
+        v2_b.finish(),
+    )?)
+    let b1 = arrow.RecordBatch.new(schema.clone(), [move a1])?
+    let b2 = arrow.RecordBatch.new(schema.clone(), [move a2])?
+    let st1: std.bytes.Bytes = arrow.write_stream(schema, [move b1])?
+    let st2: std.bytes.Bytes = arrow.write_stream(schema, [move b2])?
+
+    // Feed stream 0 then stream 1, then replace stream 0
+    let (_, res1) = read_all_stream(st1.view_of(), 0)?
+    assert std.text.from_utf8_lossy(res1[0].1[0].at(res1[0].0.cols[0].vals[0].to_u64())) == "first"
+
+    // Manually replay messages from st1 on stream 0 and st2 on stream 1 and then st2 on stream 0
+    let opts = arrow.IpcReadOptions {}
+    let m0 = arrow.parse_encapsulated_message(st1.view_of(), 0, opts)?.get()?
+    let d1 = arrow.parse_encapsulated_message(st1.view_of(), m0.next_pos, opts)?.get()?
+    let rb1 = arrow.parse_encapsulated_message(st1.view_of(), d1.next_pos, opts)?.get()?
+    let m0b = arrow.parse_encapsulated_message(st2.view_of(), 0, opts)?.get()?
+    let d2 = arrow.parse_encapsulated_message(st2.view_of(), m0b.next_pos, opts)?.get()?
+    let rb2 = arrow.parse_encapsulated_message(st2.view_of(), d2.next_pos, opts)?.get()?
+
+    r.dictionary(st1.view_of()[m0.next_pos..d1.next_pos], 0)?
+    r.dictionary(st2.view_of()[m0b.next_pos..d2.next_pos], 1)?
+    let (r0, w0) = r.batch(st1.view_of()[d1.next_pos..rb1.next_pos], 0)?
+    let (r1, w1) = r.batch(st2.view_of()[d2.next_pos..rb2.next_pos], 1)?
+    assert std.text.from_utf8_lossy(w0[0].at(r0.cols[0].vals[0].to_u64())) == "first"
+    assert std.text.from_utf8_lossy(w1[0].at(r1.cols[0].vals[0].to_u64())) == "replaced"
+
+    // Replace dictionary on stream 0
+    r.dictionary(st2.view_of()[m0b.next_pos..d2.next_pos], 0)?
+    let (r0b, w0b) = r.batch(st2.view_of()[d2.next_pos..rb2.next_pos], 0)?
+    assert std.text.from_utf8_lossy(w0b[0].at(r0b.cols[0].vals[1].to_u64())) == "new"
+}
+
+test "ArrowReader clones decode batches in parallel across workers" {
+    provide { std.tasks.PoolTasks } {
+        let wire: Vec<u8> = vec_pyarrow_scalars_zstd()
+        let opts = arrow.IpcReadOptions {}
+        let sm = arrow.parse_encapsulated_message(wire, 0, opts)?.get()?
+        let dm = arrow.parse_encapsulated_message(wire, sm.next_pos, opts)?.get()?
+        let bm = arrow.parse_encapsulated_message(wire, dm.next_pos, opts)?.get()?
+        let base: ArrowReader = ArrowReader.start(wire[0..sm.next_pos])?
+        base.dictionary(wire[sm.next_pos..dm.next_pos], 0)?
+        let batch_msg: Vec<u8> = wire[dm.next_pos..bm.next_pos].to_vec()
+        let tasks: Vec<u64> = [0, 1, 2, 3]
+        let results: Vec<Result<u64, Error>> = std.tasks.par_map<u64, Result<u64, Error>>(tasks, |_w: u64| -> Result<u64, Error> {
+            let mine: ArrowReader = base.clone()
+            try {
+                let (rows, _) = mine.batch(batch_msg, 0)?
+                rows.n
+            }
+        })
+        for x in move results { assert x? == 4 }
+    }
+}
+
+test "ArrowReader decoded batches are accounted for by exec.Context memory limits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cx: Context = Context.new(1)
+        cx.limit_memory(64_000, tmp.path())
+
+        let n: u64 = 2000
+        let t = parquet.StrTable.new()
+        let c0 = Col { typ: .Int, vals: [i.to_i64() for i in 0..n] }
+        let c1 = Col { typ: .Text, vals: [t.intern(std.bytes.of_str("0123456789abcdef0123")).to_i64() for _ in 0..n] }
+        let wire: Vec<u8> = write_exec_stream(["a", "b"], [.Int, .Text], [], [move c0, move c1], [empty_words(), move t], 0, n, .None)?
+        let (_, batches) = read_all_stream(wire)?
+        let (rows, dicts) = batches.remove(0)?
+        let expected_bytes: u64 = arrow_batch_bytes(rows, dicts)
+        assert expected_bytes > 50_000
+        for c in 0..rows.cols.len() {
+            if rows.cols[c].typ.is_bytes() {
+                let d: u64 = cx.add_dict(dicts[c].clone())
+                rows.cols[c].dict = d
+            }
+        }
+        let tbl: u64 = cx.add(move rows, [0, 1])
+        assert cx.size(tbl) >= 88_000
+        assert cx.held() >= cx.size(tbl)
+        cx.settle([], 0)?
+        assert cx.on_disk(tbl)
+    }
+}
+
+/// Property test: flipping and cutting bytes of valid Arrow IPC streams never traps.
+test "ArrowReader never traps on flipped or truncated valid streams" (seed: u64) {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let corpus: Vec<Vec<u8>> = [
+        vec_pyarrow_scalars(),
+        vec_pyarrow_scalars_lz4(),
+        vec_pyarrow_scalars_zstd(),
+        vec_pyarrow_nested(),
+        vec_pyarrow_sliced(),
+        vec_pyarrow_sql_types(),
+    ]
+    for _ in 0..80 {
+        let base: view Vec<u8> = corpus[rng.next() % corpus.len()]
+        let mut_buf: Vec<u8> = base.to_owned()
+        let mode: u64 = rng.next() % 3
+        if mode == 0 && mut_buf.len() > 0 {
+            // Truncate at a random byte offset.
+            let cut: u64 = rng.next() % mut_buf.len()
+            mut_buf.truncate(cut)
+        } else if mode == 1 && mut_buf.len() > 0 {
+            // Flip 1..4 random bytes.
+            let flips: u64 = 1 + (rng.next() % 4)
+            for _ in 0..flips {
+                let idx: u64 = rng.next() % mut_buf.len()
+                mut_buf[idx] = mut_buf[idx] ^ (1u8 << (rng.next() & 7).to_u8())
+            }
+        } else if mut_buf.len() > 4 {
+            // Overwrite a 4-byte word with extreme values (0, -1, INT_MAX, random).
+            let idx: u64 = rng.next() % (mut_buf.len() - 4)
+            let v: u32 = match rng.next() % 4 {
+                0 => 0u32
+                1 => 0xffff_ffffu32
+                2 => 0x7fff_ffffu32
+                _ => rng.next().to_u32()
+            }
+            let sl: [u8] = mut_buf.slice_mut(0, mut_buf.len())
+            std.bytes.store_u32_le_slice(mut sl, idx, v)
+        }
+        if (try read_all_stream(mut_buf)) is .Ok((r, bs)) {
+            let (ns, ts, shapes) = r.columns()
+            let enums = r.enums()
+            assert ns.len() == ts.len()
+            for (rows, ds) in bs {
+                assert rows.cols.len() == ts.len()
+                assert ds.len() == ts.len()
+                let _ = arrow_exercise_batch(ts, shapes, enums, rows, ds, 256)
+            }
+        }
+    }
+    assert corpus.len() == 6
+}
+
+test "ArrowReader exercises printing, comparison, and hashing across valid vectors" {
+    let corpus: Vec<Vec<u8>> = [
+        vec_pyarrow_scalars(),
+        vec_pyarrow_scalars_lz4(),
+        vec_pyarrow_scalars_zstd(),
+        vec_pyarrow_nested(),
+        vec_pyarrow_sliced(),
+        vec_pyarrow_sql_types(),
+    ]
+    for wire in corpus {
+        let (r, bs) = read_all_stream(wire)?
+        let (_, ts, shapes) = r.columns()
+        let enums = r.enums()
+        for (rows, ds) in bs {
+            let _ = arrow_exercise_batch(ts, shapes, enums, rows, ds, 256)
+        }
+    }
+}
+
+priv fn make_schema_msg(move fields: Vec<arrow.Field>) -> Vec<u8> fails { arrow.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = arrow.write_schema_message(mut out, arrow.Schema.new(move fields), arrow.IpcWriteOptions {})?
+    out.view_of().to_vec()
+}
+
+priv fn finish_batch_msg(mut body: arrow.BatchBody, rows: u64) -> Vec<u8> fails { arrow.Error } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.finish(rows, mut head)?
+    head.push_bytes(body.bytes())
+    head.view_of().to_vec()
+}
+
+priv fn err_text(res: Result<(Rows, Vec<parquet.StrTable>), Error>) -> str {
+    match res {
+        .Ok(_) => ""
+        .Err(e) => "$e"
+    }
+}
+
+test "ArrowReader bounds decoded output for zero-buffer and high-expansion batches" {
+    // 1. Single Null column of 2^31 - 1 rows (0 body bytes, would allocate >16 GiB).
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("n", .Null, true)])?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 0x7fff_ffff
+        body.node(n, n)
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 2. 10,000 Null columns of 1,000,000 rows each (0 body bytes, would allocate ~80 GiB).
+    {
+        let fields: Vec<arrow.Field> = [arrow.Field.new("c$i", .Null, true) for i in 0..10_000]
+        let r = ArrowReader.start(make_schema_msg(move fields)?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 1_000_000
+        for _ in 0..10_000 { body.node(n, n) }
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 3. FixedSizeBinary(0) with 2^28 rows (0 body bytes, would allocate >2 GiB).
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("z", .FixedSizeBinary { byte_width: 0 }, true)])?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 1u64 << 28
+        body.node(n, 0)
+        body.begin(); body.end()
+        body.begin(); body.end()
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 4. FixedSizeList(0) with 2^28 rows (0 body bytes, would allocate >2 GiB).
+    {
+        let item = arrow.Field.new("item", .Int64, true)
+        let f = arrow.Field.new("fl", .FixedSizeList { item: std.Box.new(move item), list_size: 0 }, true)
+        let r = ArrowReader.start(make_schema_msg([move f])?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 1u64 << 28
+        body.node(n, 0)
+        body.begin(); body.end()
+        body.node(0, 0)
+        body.begin(); body.end()
+        body.begin(); body.end()
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 5. Empty Struct {} with 2^28 rows (0 body bytes, would allocate >2 GiB).
+    {
+        let f = arrow.Field.new("st", .Struct { fields: [] }, true)
+        let r = ArrowReader.start(make_schema_msg([move f])?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 1u64 << 28
+        body.node(n, 0)
+        body.begin(); body.end()
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 6. Bool column with 2^28 rows (compressed bitmap is tiny; 64x expansion to i64 vals > 1 GiB).
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("b", .Boolean, true)])?)?
+        let body = arrow.BatchBody.new(.Lz4Frame)
+        let n: u64 = 1u64 << 28
+        body.node(n, 0)
+        body.begin(); body.end()
+        body.begin()
+        let zeros: Vec<u8> = Vec.filled<u8>(n / 8, 0)
+        body.out.push_bytes(zeros)
+        body.end()
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 7. Dictionary amplification: 120 columns sharing one 10 MiB dictionary -> 1.2 GiB > 1 GiB.
+    {
+        let fields: Vec<arrow.Field> = [
+            arrow.Field.new_dict(
+                "d$i",
+                .Dictionary { key_type: .Int32, value_type: std.Box.new(arrow.DataType.Utf8), ordered: false },
+                true,
+                1,
+            )
+            for i in 0..120
+        ]
+        let schema = arrow.Schema.new(move fields)
+        let s_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = arrow.write_schema_message(mut s_bytes, schema, arrow.IpcWriteOptions {})?
+        let r = ArrowReader.start(s_bytes.view_of())?
+
+        // Build one dictionary batch with a single 10 MiB string.
+        let one_big: Vec<u8> = Vec.filled<u8>(10_000_000, 97u8)
+        let vb = arrow.StringBuilder.new()
+        vb.append(std.bytes.to_str(one_big)?)?
+        let kb = std.bytes.Bytes.new()
+        kb.push_u32_le(0u32)
+        let dict_arr: arrow.Array = arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(
+            .Int32, false,
+            arrow.PrimitiveArray.from_parts(.Int32, arrow.Buffer.from_bytes(move kb), arrow.NullBuffer.none(1), 0, 1)?,
+            vb.finish(),
+        )?)
+        let one_schema = arrow.Schema.new([
+            arrow.Field.new_dict(
+                "d0",
+                .Dictionary { key_type: .Int32, value_type: std.Box.new(arrow.DataType.Utf8), ordered: false },
+                true,
+                1,
+            ),
+        ])
+        let db = arrow.RecordBatch.new(one_schema.clone(), [move dict_arr])?
+        let st: std.bytes.Bytes = arrow.write_stream(one_schema, [move db])?
+        let opts = arrow.IpcReadOptions {}
+        let m0 = arrow.parse_encapsulated_message(st.view_of(), 0, opts)?.get()?
+        let dm = arrow.parse_encapsulated_message(st.view_of(), m0.next_pos, opts)?.get()?
+        r.dictionary(st.view_of()[m0.next_pos..dm.next_pos], 0)?
+
+        let body = arrow.BatchBody.new(.None)
+        for _ in 0..120 {
+            body.node(1, 0)
+            body.begin(); body.end()
+            body.begin(); body.out.push_u32_le(0u32); body.end()
+        }
+        let msg = finish_batch_msg(mut body, 1)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+}
+
+test "ArrowReader rejects out-of-domain values and names the offending column" {
+    // 1. DECIMAL(9, 2): 100-bit value and 10^9 must fail naming column; ±999_999_999 succeeds with empty high.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("price_amt", .Decimal128 { precision: 9, scale: 2 }, true)])?)?
+        // 100-bit value (lo=1, hi=1 << 36)
+        let b1 = arrow.BatchBody.new(.None)
+        b1.node(1, 0); b1.begin(); b1.end()
+        b1.begin(); b1.out.push_u64_le(1); b1.out.push_u64_le(1u64 << 36); b1.end()
+        let e1 = err_text(try r.batch(finish_batch_msg(mut b1, 1)?, 0))
+        assert e1.contains("price_amt")
+
+        // Exact boundary 10^9 (out of range for DECIMAL(9, 2))
+        let b2 = arrow.BatchBody.new(.None)
+        b2.node(1, 0); b2.begin(); b2.end()
+        b2.begin(); b2.out.push_u64_le(1_000_000_000); b2.out.push_u64_le(0); b2.end()
+        let e2 = err_text(try r.batch(finish_batch_msg(mut b2, 1)?, 0))
+        assert e2.contains("price_amt")
+
+        // Valid boundaries -999_999_999 and +999_999_999: must succeed with high.len() == 0
+        let b3 = arrow.BatchBody.new(.None)
+        b3.node(2, 0); b3.begin(); b3.end()
+        b3.begin()
+        b3.out.push_u64_le((-999_999_999i64).to_u64()); b3.out.push_u64_le((-1i64).to_u64())
+        b3.out.push_u64_le(999_999_999); b3.out.push_u64_le(0)
+        b3.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut b3, 2)?, 0)?
+        assert rows.cols[0].high.len() == 0
+        assert rows.cols[0].vals == [-999_999_999, 999_999_999]
+    }
+    // 2. DECIMAL(20, 2): 10^20 fails naming column; 10^20 - 1 succeeds.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("big_dec", .Decimal128 { precision: 20, scale: 2 }, true)])?)?
+        let ten20 = Wide.of(10_000_000_000).mul(Wide.of(10_000_000_000)).get()?
+        let b1 = arrow.BatchBody.new(.None)
+        b1.node(1, 0); b1.begin(); b1.end()
+        b1.begin(); b1.out.push_u64_le(ten20.lo); b1.out.push_u64_le(ten20.hi.to_u64()); b1.end()
+        let e1 = err_text(try r.batch(finish_batch_msg(mut b1, 1)?, 0))
+        assert e1.contains("big_dec")
+
+        let ok_w = ten20.sub(Wide.of(1)).get()?
+        let b2 = arrow.BatchBody.new(.None)
+        b2.node(1, 0); b2.begin(); b2.end()
+        b2.begin(); b2.out.push_u64_le(ok_w.lo); b2.out.push_u64_le(ok_w.hi.to_u64()); b2.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut b2, 1)?, 0)?
+        assert rows.cols[0].at(0) == ok_w
+    }
+    // 3. DATE: i32::MIN fails naming column; ±FAR_DAY succeeds.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("ship_dt", .Date32, true)])?)?
+        let b1 = arrow.BatchBody.new(.None)
+        b1.node(1, 0); b1.begin(); b1.end()
+        b1.begin(); b1.out.push_u32_le(0x8000_0000u32); b1.end()
+        assert err_text(try r.batch(finish_batch_msg(mut b1, 1)?, 0)).contains("ship_dt")
+
+        let b2 = arrow.BatchBody.new(.None)
+        b2.node(2, 0); b2.begin(); b2.end()
+        b2.begin()
+        b2.out.push_u32_le((-FAR_DAY).to_i32().to_u32())
+        b2.out.push_u32_le(FAR_DAY.to_i32().to_u32())
+        b2.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut b2, 2)?, 0)?
+        assert rows.cols[0].vals == [-FAR_DAY, FAR_DAY]
+    }
+    // 4. TIME (us) and TIME_NS: < 0 and > 24h fail naming column; 0 and 24h succeed.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("open_tm", .Time64 { unit: .Microsecond }, true)])?)?
+        for bad_v in [-1i64, DAY_MICROS + 1] {
+            let b = arrow.BatchBody.new(.None)
+            b.node(1, 0); b.begin(); b.end()
+            b.begin(); b.out.push_u64_le(bad_v.to_u64()); b.end()
+            assert err_text(try r.batch(finish_batch_msg(mut b, 1)?, 0)).contains("open_tm")
+        }
+        let ok = arrow.BatchBody.new(.None)
+        ok.node(2, 0); ok.begin(); ok.end()
+        ok.begin(); ok.out.push_u64_le(0); ok.out.push_u64_le(DAY_MICROS.to_u64()); ok.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut ok, 2)?, 0)?
+        assert rows.cols[0].vals == [0, DAY_MICROS]
+    }
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("open_ns", .Time64 { unit: .Nanosecond }, true)])?)?
+        for bad_v in [-1i64, DAY_NANOS + 1] {
+            let b = arrow.BatchBody.new(.None)
+            b.node(1, 0); b.begin(); b.end()
+            b.begin(); b.out.push_u64_le(bad_v.to_u64()); b.end()
+            assert err_text(try r.batch(finish_batch_msg(mut b, 1)?, 0)).contains("open_ns")
+        }
+        let ok = arrow.BatchBody.new(.None)
+        ok.node(2, 0); ok.begin(); ok.end()
+        ok.begin(); ok.out.push_u64_le(0); ok.out.push_u64_le(DAY_NANOS.to_u64()); ok.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut ok, 2)?, 0)?
+        assert rows.cols[0].vals == [0, DAY_NANOS]
+    }
+    // 5. TIMESTAMP (us and ns): i64::MIN fails naming column; ±FAR succeeds.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("evt_ts", .Timestamp { unit: .Microsecond, timezone: .None }, true)])?)?
+        let b1 = arrow.BatchBody.new(.None)
+        b1.node(1, 0); b1.begin(); b1.end()
+        b1.begin(); b1.out.push_u64_le(std.i64.MIN.to_u64()); b1.end()
+        assert err_text(try r.batch(finish_batch_msg(mut b1, 1)?, 0)).contains("evt_ts")
+
+        let b2 = arrow.BatchBody.new(.None)
+        b2.node(2, 0); b2.begin(); b2.end()
+        b2.begin(); b2.out.push_u64_le((-FAR).to_u64()); b2.out.push_u64_le(FAR.to_u64()); b2.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut b2, 2)?, 0)?
+        assert rows.cols[0].vals == [-FAR, FAR]
+    }
+    // 6. INTERVAL: i32::MIN months, i32::MIN days, i64::MIN nanos each fail naming column.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("dur_iv", .IntervalMonthDayNano, true)])?)?
+        let cases: Vec<(u32, u32, u64)> = [
+            (0x8000_0000u32, 0u32, 0u64),
+            (0u32, 0x8000_0000u32, 0u64),
+            (0u32, 0u32, std.i64.MIN.to_u64()),
+        ]
+        for (m, d, ns) in cases {
+            let b = arrow.BatchBody.new(.None)
+            b.node(1, 0); b.begin(); b.end()
+            b.begin()
+            b.out.push_u32_le(m); b.out.push_u32_le(d); b.out.push_u64_le(ns)
+            b.end()
+            assert err_text(try r.batch(finish_batch_msg(mut b, 1)?, 0)).contains("dur_iv")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked-in pyarrow IPC stream vectors (generated by tests/arrow_read_vectors.py)
+// ---------------------------------------------------------------------------
+
+priv fn vec_pyarrow_scalars() -> Vec<u8> {
+    hex_bytes([
+        "ffffffffb80200001000000000000a000c000600050008000a00000000010400040000009cfeffff040000000c000000",
+        "5c02000018020000ec010000b80100008c010000640100001c010000d4000000a80000007c0000003400000004000000",
+        "e4fdffff0000010f1000000018000000040000000000000004000000757569640000000016feffff1000000010feffff",
+        "0000010a100000002400000004000000000000000800000074735f6e735f747a0000000008000c000600080008000000",
+        "0000030004000000030000005554430054feffff0000010a100000001800000004000000000000000400000074735f73",
+        "0000000008ffffff7cfeffff0000010b10000000140000000400000000000000020000006976000002ffffff00000200",
+        "a4feffff00000107100000001c0000000400000000000000030000006465630008000c00040008000800000026000000",
+        "02000000100018000800060007000c0010001400100000000000010514000000340000001c0000000400000000000000",
+        "010000006400000008000800000004000800000004000000ecfeffff0000000108000000b8ffffff2cffffff00000118",
+        "100000001400000004000000000000000200000073760000dcffffff50ffffff00000114100000001800000004000000",
+        "00000000020000006c730000040004000400000078ffffff00000103100000001c000000040000000000000003000000",
+        "6633320000000600080006000600000000000100a8ffffff000001021000000014000000040000000000000003000000",
+        "75363400d6ffffff40000000d0ffffff00000102100000001c0000000400000000000000030000007531360000000600",
+        "080004000600000010000000100014000800060007000c00000010001000000000000102100000001c00000004000000",
+        "00000000020000006938000008000c0008000700080000000000000108000000ffffffffa80000001400000000000000",
+        "0c0014000600050008000c000c0000000002040014000000200000000000000008000a00000004000800000010000000",
+        "00000a0018000c00040008000a0000004c00000010000000020000000000000000000000030000000000000000000000",
+        "000000000000000000000000000000000c00000000000000100000000000000009000000000000000000000001000000",
+        "0200000000000000000000000000000000000000050000000900000000000000616c7068616265746100000000000000",
+        "ffffffffd002000014000000000000000c0016000600050008000c000c000000000304001c0000003802000000000000",
+        "00000e001c0010000400080000000c000e000000d0010000240000001000000004000000000000000000000001000000",
+        "0100000000000000000000001a0000000000000000000000010000000000000008000000000000000400000000000000",
+        "100000000000000001000000000000001800000000000000080000000000000020000000000000000100000000000000",
+        "280000000000000020000000000000004800000000000000010000000000000050000000000000001000000000000000",
+        "600000000000000001000000000000006800000000000000280000000000000090000000000000000700000000000000",
+        "98000000000000000100000000000000a0000000000000004000000000000000e0000000000000001d00000000000000",
+        "000100000000000001000000000000000801000000000000040000000000000010010000000000000100000000000000",
+        "180100000000000040000000000000005801000000000000010000000000000060010000000000004000000000000000",
+        "a0010000000000000100000000000000a8010000000000002000000000000000c8010000000000000100000000000000",
+        "d0010000000000002000000000000000f0010000000000000100000000000000f8010000000000004000000000000000",
+        "000000000c00000004000000000000000100000000000000040000000000000001000000000000000400000000000000",
+        "010000000000000004000000000000000100000000000000040000000000000001000000000000000400000000000000",
+        "010000000000000004000000000000000100000000000000040000000000000001000000000000000400000000000000",
+        "010000000000000004000000000000000100000000000000040000000000000001000000000000000400000000000000",
+        "01000000000000000b000000000000008000007f000000000b000000000000000000ffff00002a000b00000000000000",
+        "000000000000000007000000000000800000000000000000ffffffffffffffff0b000000000000000000c03f000080be",
+        "00000000000000000b000000000000000000000000000000020000000000000002000000000000000200000000000000",
+        "07000000000000006869636166c3a9000b000000000000000500000073686f7274000000000000001d0000006c6f6e67",
+        "00000000000000000000000000000000000000000000000008000000f09f8e8975746638000000006c6f6e6765722074",
+        "68616e207477656c766520627974657320686572650000000b0000000000000000010000000000000b00000000000000",
+        "4ef338be917a796deb35fd0300000000fbffffffffffffffffffffffffffffff00000000000000000000000000000000",
+        "000000000000000000000000000000000b000000000000000100000002000000c0c62d0000000000fffffffffeffffff",
+        "c0b4b3ffffffffff00000000000000000000000000000000000000000000000000000000000000000b00000000000000",
+        "000000000000000000f1536500000000000000000000000080aefeffffffffff0b000000000000000000000000000000",
+        "15cd853dfe9c9717000000000000000018fcffffffffffff0b00000000000000000102030405060708090a0b0c0d0e0f",
+        "ffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000",
+        "ffffffff00000000",
+    ])
+}
+
+priv fn vec_pyarrow_scalars_lz4() -> Vec<u8> {
+    hex_bytes([
+        "ffffffffb80200001000000000000a000c000600050008000a00000000010400040000009cfeffff040000000c000000",
+        "5c02000018020000ec010000b80100008c010000640100001c010000d4000000a80000007c0000003400000004000000",
+        "e4fdffff0000010f1000000018000000040000000000000004000000757569640000000016feffff1000000010feffff",
+        "0000010a100000002400000004000000000000000800000074735f6e735f747a0000000008000c000600080008000000",
+        "0000030004000000030000005554430054feffff0000010a100000001800000004000000000000000400000074735f73",
+        "0000000008ffffff7cfeffff0000010b10000000140000000400000000000000020000006976000002ffffff00000200",
+        "a4feffff00000107100000001c0000000400000000000000030000006465630008000c00040008000800000026000000",
+        "02000000100018000800060007000c0010001400100000000000010514000000340000001c0000000400000000000000",
+        "010000006400000008000800000004000800000004000000ecfeffff0000000108000000b8ffffff2cffffff00000118",
+        "100000001400000004000000000000000200000073760000dcffffff50ffffff00000114100000001800000004000000",
+        "00000000020000006c730000040004000400000078ffffff00000103100000001c000000040000000000000003000000",
+        "6633320000000600080006000600000000000100a8ffffff000001021000000014000000040000000000000003000000",
+        "75363400d6ffffff40000000d0ffffff00000102100000001c0000000400000000000000030000007531360000000600",
+        "080004000600000010000000100014000800060007000c00000010001000000000000102100000001c00000004000000",
+        "00000000020000006938000008000c0008000700080000000000000108000000ffffffffb80000001400000000000000",
+        "0c0018000600050008000c000c0000000002040018000000480000000000000000000000080008000000040008000000",
+        "100000000c001c001000040008000c000c000000580000001c0000001400000002000000000000000000000004000400",
+        "040000000300000000000000000000000000000000000000000000000000000023000000000000002800000000000000",
+        "20000000000000000000000001000000020000000000000000000000000000000c0000000000000004224d186040820c",
+        "000080000000000500000009000000000000000000000000090000000000000004224d1860408209000080616c706861",
+        "6265746100000000ffffffffe002000014000000000000000c001a000600050008000c000c0000000003040020000000",
+        "c8030000000000000000000000000e0020001400040008000c0010000e000000dc010000300000002800000010000000",
+        "0400000000000000000000000100000001000000000000000000000004000400040000001a0000000000000000000000",
+        "180000000000000018000000000000001b00000000000000380000000000000018000000000000005000000000000000",
+        "1f000000000000007000000000000000180000000000000088000000000000002e00000000000000b800000000000000",
+        "1800000000000000d0000000000000002700000000000000f80000000000000018000000000000001001000000000000",
+        "290000000000000040010000000000001e00000000000000600100000000000018000000000000007801000000000000",
+        "4400000000000000c0010000000000003400000000000000f80100000000000018000000000000001002000000000000",
+        "1b000000000000003002000000000000180000000000000048020000000000003a000000000000008802000000000000",
+        "1800000000000000a0020000000000004200000000000000e80200000000000018000000000000000003000000000000",
+        "2d0000000000000030030000000000001800000000000000480300000000000030000000000000007803000000000000",
+        "180000000000000090030000000000003700000000000000000000000c00000004000000000000000100000000000000",
+        "040000000000000001000000000000000400000000000000010000000000000004000000000000000100000000000000",
+        "040000000000000001000000000000000400000000000000010000000000000004000000000000000100000000000000",
+        "040000000000000001000000000000000400000000000000010000000000000004000000000000000100000000000000",
+        "0400000000000000010000000000000004000000000000000100000000000000010000000000000004224d1860408201",
+        "0000800b00000000040000000000000004224d18604082040000808000007f0000000000000000000100000000000000",
+        "04224d18604082010000800b00000000080000000000000004224d18604082080000800000ffff00002a000000000000",
+        "010000000000000004224d18604082010000800b00000000200000000000000004224d18604082170000001300010012",
+        "07080012800700a00000ffffffffffffffff000000000000010000000000000004224d18604082010000800b00000000",
+        "100000000000000004224d18604082100000800000c03f000080be000000000000000000000000000100000000000000",
+        "04224d18604082010000800b00000000280000000000000004224d1860408212000000130001001f0208000480070000",
+        "00000000000000000000000000000000070000000000000004224d18604082070000806869636166c3a9000000000000",
+        "010000000000000004224d18604082010000800b00000000400000000000000004224d186040822d000000a205000000",
+        "73686f7274000100821d0000006c6f6e670e000e0500f00108000000f09f8e8975746638000000000000000000000000",
+        "1d0000000000000004224d186040821d0000806c6f6e676572207468616e207477656c76652062797465732068657265",
+        "0000000000000000010000000000000004224d18604082010000800b00000000040000000000000004224d1860408204",
+        "00008000010000000000000000000000010000000000000004224d18604082010000800b000000004000000000000000",
+        "04224d1860408223000000fa034ef338be917a796deb35fd0300000000fbff01000014000f0300045000000000000000",
+        "0000000000000000010000000000000004224d18604082010000800b00000000400000000000000004224d186040822b",
+        "000000c00100000002000000c0c62d000100b0fffffffffeffffffc0b4b30b0010ff14000f0300045000000000000000",
+        "0000000000000000010000000000000004224d18604082010000800b00000000200000000000000004224d1860408216",
+        "0000001400010034f153650b000001008080aefeffffffffff00000000000000010000000000000004224d1860408201",
+        "0000800b00000000200000000000000004224d1860408219000000130001008315cd853dfe9c97170f00900018fcffff",
+        "ffffffff00000000010000000000000004224d18604082010000800b00000000400000000000000004224d1860408220",
+        "000000fb02000102030405060708090a0b0c0d0e0fff01001f000100075000000000000000000000ffffffff00000000",
+    ])
+}
+
+priv fn vec_pyarrow_scalars_zstd() -> Vec<u8> {
+    hex_bytes([
+        "ffffffffb80200001000000000000a000c000600050008000a00000000010400040000009cfeffff040000000c000000",
+        "5c02000018020000ec010000b80100008c010000640100001c010000d4000000a80000007c0000003400000004000000",
+        "e4fdffff0000010f1000000018000000040000000000000004000000757569640000000016feffff1000000010feffff",
+        "0000010a100000002400000004000000000000000800000074735f6e735f747a0000000008000c000600080008000000",
+        "0000030004000000030000005554430054feffff0000010a100000001800000004000000000000000400000074735f73",
+        "0000000008ffffff7cfeffff0000010b10000000140000000400000000000000020000006976000002ffffff00000200",
+        "a4feffff00000107100000001c0000000400000000000000030000006465630008000c00040008000800000026000000",
+        "02000000100018000800060007000c0010001400100000000000010514000000340000001c0000000400000000000000",
+        "010000006400000008000800000004000800000004000000ecfeffff0000000108000000b8ffffff2cffffff00000118",
+        "100000001400000004000000000000000200000073760000dcffffff50ffffff00000114100000001800000004000000",
+        "00000000020000006c730000040004000400000078ffffff00000103100000001c000000040000000000000003000000",
+        "6633320000000600080006000600000000000100a8ffffff000001021000000014000000040000000000000003000000",
+        "75363400d6ffffff40000000d0ffffff00000102100000001c0000000400000000000000030000007531360000000600",
+        "080004000600000010000000100014000800060007000c00000010001000000000000102100000001c00000004000000",
+        "00000000020000006938000008000c0008000700080000000000000108000000ffffffffc00000001400000000000000",
+        "0c0018000600050008000c000c0000000002040018000000400000000000000000000000080008000000040008000000",
+        "100000000c001e001000040008000c000c00000060000000240000001800000002000000000000000000000000000600",
+        "080007000600000000000001030000000000000000000000000000000000000000000000000000001d00000000000000",
+        "20000000000000001a000000000000000000000001000000020000000000000000000000000000000c00000000000000",
+        "28b52ffd200c610000000000000500000009000000000000090000000000000028b52ffd2009490000616c7068616265",
+        "7461000000000000ffffffffe802000014000000000000000c001a000600050008000c000c0000000003040020000000",
+        "68030000000000000000000000000e0020001400040008000c0010000e000000e4010000380000002c00000010000000",
+        "04000000000000000000000001000000010000000000000000000000000006000800070006000000000000011a000000",
+        "000000000000000012000000000000001800000000000000150000000000000030000000000000001200000000000000",
+        "480000000000000019000000000000006800000000000000120000000000000080000000000000002600000000000000",
+        "a8000000000000001200000000000000c0000000000000002100000000000000e8000000000000001200000000000000",
+        "000100000000000028000000000000002801000000000000180000000000000040010000000000001200000000000000",
+        "58010000000000003d0000000000000098010000000000002e00000000000000c8010000000000001200000000000000",
+        "e0010000000000001500000000000000f801000000000000120000000000000010020000000000002c00000000000000",
+        "400200000000000012000000000000005802000000000000390000000000000098020000000000001200000000000000",
+        "b0020000000000002700000000000000d8020000000000001200000000000000f0020000000000002c00000000000000",
+        "2003000000000000120000000000000038030000000000002b00000000000000000000000c0000000400000000000000",
+        "010000000000000004000000000000000100000000000000040000000000000001000000000000000400000000000000",
+        "010000000000000004000000000000000100000000000000040000000000000001000000000000000400000000000000",
+        "010000000000000004000000000000000100000000000000040000000000000001000000000000000400000000000000",
+        "010000000000000004000000000000000100000000000000040000000000000001000000000000000100000000000000",
+        "28b52ffd20010900000b000000000000040000000000000028b52ffd20042100008000007f0000000100000000000000",
+        "28b52ffd20010900000b000000000000080000000000000028b52ffd20084100000000ffff00002a0000000000000000",
+        "010000000000000028b52ffd20010900000b000000000000200000000000000028b52ffd2020ad000070000007008000",
+        "ffffffffffffffff03500200d9b00000010000000000000028b52ffd20010900000b0000000000001000000000000000",
+        "28b52ffd20108100000000c03f000080be000000000000000000000000000000010000000000000028b52ffd20010900",
+        "000b000000000000280000000000000028b52ffd2028bd00008000000200020002000700000000000000045402000301",
+        "070000000000000028b52ffd20073900006869636166c3a9010000000000000028b52ffd20010900000b000000000000",
+        "400000000000000028b52ffd204065010034020500000073686f7274001d0000006c6f6e670008000000f09f8e897574",
+        "6638000000000200a01e0c20010000001d0000000000000028b52ffd201de900006c6f6e676572207468616e20747765",
+        "6c766520627974657320686572650000010000000000000028b52ffd20010900000b0000000000000400000000000000",
+        "28b52ffd200421000000010000000000010000000000000028b52ffd20010900000b0000000000004000000000000000",
+        "28b52ffd2040dd0000984ef338be917a796deb35fd0300000000fbff000200a011641006000000000100000000000000",
+        "28b52ffd20010900000b000000000000400000000000000028b52ffd204045010014020100000002000000c0c62d0000",
+        "000000fffffffffeffffffc0b4b3ffffffffff00010069c01300000000000000010000000000000028b52ffd20010900",
+        "000b000000000000200000000000000028b52ffd2020b50000700000f153650080aefeffffffffff0200c0900c600100",
+        "010000000000000028b52ffd20010900000b000000000000200000000000000028b52ffd2020dd000098000015cd853d",
+        "fe9c97170018fcffffffffffff0200209f01600100000000010000000000000028b52ffd20010900000b000000000000",
+        "400000000000000028b52ffd2040d5000090000102030405060708090a0b0c0d0e0fff000200a0113bb0040000000000",
+        "ffffffff00000000",
+    ])
+}
+
+priv fn vec_pyarrow_nested() -> Vec<u8> {
+    hex_bytes([
+        "ffffffffa80200001000000000000a000c000600050008000a000000000104000c000000080008000000040008000000",
+        "040000000500000004020000ac010000440100008400000004000000e4fdffff0000010d180000001c00000004000000",
+        "020000004000000010000000020000007374000014feffff10feffff0000010210000000140000000400000000000000",
+        "0100000076000000fcfdffff00000001400000003cfeffff000001051000000014000000040000000000000001000000",
+        "6b00000064feffff60feffff000001111400000018000000040000000100000010000000020000006d7000008cfeffff",
+        "a0ffffff0000000d18000000200000000400000002000000580000001400000007000000656e747269657300bcfeffff",
+        "b8feffff00000102100000001800000004000000000000000500000076616c7565000000a8feffff0000000140000000",
+        "100014000800000007000c0000001000100000000000000510000000140000000400000000000000030000006b657900",
+        "20ffffff1cffffff00000110140000002000000004000000010000001c00000004000000666c73740000060008000400",
+        "060000000200000050ffffff0000010210000000180000000400000000000000040000006974656d0000000040ffffff",
+        "000000011000000080ffffff00000115140000001c000000040000000100000014000000040000006c6c737400000000",
+        "b0ffffffacffffff0000010510000000180000000400000000000000040000006974656d00000000d8ffffffd4ffffff",
+        "0000010c140000001c000000040000000100000024000000030000006c73740004000400040000001000140008000600",
+        "07000c0000001000100000000000010210000000200000000400000000000000040000006974656d0000000008000c00",
+        "08000700080000000000000120000000ffffffffc802000014000000000000000c0016000600050008000c000c000000",
+        "0003040018000000180100000000000000000a0018000c00040008000a000000bc010000100000000300000000000000",
+        "000000001a00000000000000000000000100000000000000080000000000000010000000000000001800000000000000",
+        "010000000000000020000000000000000c00000000000000300000000000000001000000000000003800000000000000",
+        "20000000000000005800000000000000000000000000000058000000000000000c000000000000006800000000000000",
+        "030000000000000070000000000000000100000000000000780000000000000001000000000000008000000000000000",
+        "0c000000000000009000000000000000010000000000000098000000000000001000000000000000a800000000000000",
+        "0000000000000000a8000000000000000000000000000000a8000000000000000c00000000000000b800000000000000",
+        "0200000000000000c0000000000000000100000000000000c8000000000000001000000000000000d800000000000000",
+        "0100000000000000e0000000000000000100000000000000e8000000000000001000000000000000f800000000000000",
+        "03000000000000000001000000000000000000000000000000010000000000001800000000000000000000000d000000",
+        "030000000000000001000000000000000300000000000000010000000000000003000000000000000100000000000000",
+        "020000000000000000000000000000000300000000000000010000000000000006000000000000000300000000000000",
+        "030000000000000001000000000000000200000000000000000000000000000002000000000000000000000000000000",
+        "020000000000000001000000000000000300000000000000010000000000000003000000000000000100000000000000",
+        "030000000000000000000000000000000300000000000000000000000300000003000000030000000500000000000000",
+        "010000000000000003000000000000000500000000000000000000000000000002000000000000000200000000000000",
+        "020000000000000000000000010000000300000000000000616262000000000005000000000000001300000000000000",
+        "0a00140000000000fbff0000000000000500000000000000000000000200000002000000020000000000000001000000",
+        "020000000000000078790000000000000100000000000000010000000000000000000000000000000500000000000000",
+        "0300000000000000000000000300000003000000030000006f6e65000000000064000000000000000000000000000000",
+        "f9ffffffffffffffffffffff00000000",
+    ])
+}
+
+priv fn vec_pyarrow_sliced() -> Vec<u8> {
+    hex_bytes([
+        "ffffffff280100001000000000000a000c000600050008000a000000000104000c000000080008000000040008000000",
+        "0400000004000000d000000088000000600000000400000050ffffff0000010c14000000180000000400000001000000",
+        "10000000010000006c00000044ffffff78ffffff0000010210000000180000000400000000000000040000006974656d",
+        "00000000b0ffffff0000000140000000a8ffffff00000105100000001400000004000000000000000100000073000000",
+        "98ffffffccffffff00000102100000001c0000000400000000000000010000006e00000008000c000800070008000000",
+        "0000000140000000100014000800060007000c0000001000100000000000010610000000180000000400000000000000",
+        "01000000620000000400040004000000ffffffff5801000014000000000000000c0016000600050008000c000c000000",
+        "0003040018000000b00100000000000000000a0018000c00040008000a000000cc000000100000000b00000000000000",
+        "000000000b00000000000000000000000200000000000000080000000000000002000000000000001000000000000000",
+        "020000000000000018000000000000005800000000000000700000000000000002000000000000007800000000000000",
+        "3000000000000000a8000000000000003d00000000000000e8000000000000000200000000000000f000000000000000",
+        "300000000000000020010000000000000000000000000000200100000000000090000000000000000000000005000000",
+        "0b0000000000000003000000000000000b0000000000000002000000000000000b000000000000000400000000000000",
+        "0b00000000000000020000000000000012000000000000000000000000000000dd050000000000004900000000000000",
+        "7b070000000000001e00000000000000280000000000000000000000000000003c000000000000004600000000000000",
+        "50000000000000005a0000000000000000000000000000006e0000000000000078000000000000008200000000000000",
+        "6d030000000000000000000005000000050000000a0000000f0000000f0000001400000019000000190000001f000000",
+        "2500000025000000726f772d33726f772d35726f772d36726f772d38726f772d39726f772d3131726f772d3132726f77",
+        "2d3134726f772d3135726f772d3137726f772d3138000000f70500000000000000000000020000000400000006000000",
+        "06000000080000000a0000000c0000000e00000010000000100000001200000003000000000000000400000000000000",
+        "040000000000000005000000000000000500000000000000060000000000000007000000000000000800000000000000",
+        "0800000000000000090000000000000009000000000000000a000000000000000a000000000000000b00000000000000",
+        "0b000000000000000c000000000000000d000000000000000e00000000000000ffffffff00000000",
+    ])
+}
+
+priv fn vec_pyarrow_float16() -> Vec<u8> {
+    hex_bytes([
+        "ffffffff700000001000000000000a000c000600050008000a000000000104000c000000080008000000040008000000",
+        "040000000100000014000000100014000800060007000c00000010001000000000000103100000001c00000004000000",
+        "000000000400000068616c66000000000400040004000000ffffffff00000000",
+    ])
+}
+
+priv fn vec_pyarrow_sql_types() -> Vec<u8> {
+    hex_bytes([
+        "ffffffff980300001000000000000a000c000600050008000a000000000104000c000000080008000000040008000000",
+        "0400000008000000000300008802000028020000b001000044010000e4000000800000000400000032fdffff00000102",
+        "140000006000000008000000100000000000000003000000756e6b00010000000400000020fdffff2000000004000000",
+        "13000000554e4b4e4f574e5f4655545552455f54595045000d000000696365626c6f6f643a7479706500000008000c00",
+        "08000700080000000000000120000000aafdffff00000105140000005000000008000000100000000000000002000000",
+        "75680000010000000400000098fdffff1800000004000000080000005548554745494e54000000000d00000069636562",
+        "6c6f6f643a7479706500000094fdffff0afeffff00000105140000004c00000008000000100000000000000002000000",
+        "626e00000100000004000000f8fdffff1400000004000000060000004249474e554d00000d000000696365626c6f6f64",
+        "3a74797065000000f0fdffff66feffff00000105140000005800000008000000100000000000000002000000747a0000",
+        "010000000400000054feffff20000000040000001300000054494d4520574954482054494d45205a4f4e45000d000000",
+        "696365626c6f6f643a7479706500000058feffffcefeffff000001051400000064000000080000001000000000000000",
+        "01000000650000000100000004000000bcfeffff2c000000040000001c000000454e554d2827726564272c2027677265",
+        "656e272c2027626c75652729000000000d000000696365626c6f6f643a74797065000000ccfeffff42ffffff00000105",
+        "140000004c000000080000001400000000000000040000006269747300000000010000000400000034ffffff10000000",
+        "0400000003000000424954000d000000696365626c6f6f643a7479706500000028ffffff9effffff0000010514000000",
+        "50000000080000001000000000000000010000007500000001000000040000008cffffff140000000400000004000000",
+        "55554944000000000d000000696365626c6f6f643a747970650000000400060004000000000012001800080006000700",
+        "0c0000001000140012000000000001051400000058000000080000001000000000000000010000006a00000001000000",
+        "0c00000008000c0004000800080000001400000004000000040000004a534f4e000000000d000000696365626c6f6f64",
+        "3a747970650000000400040004000000ffffffff4802000014000000000000000c0016000600050008000c000c000000",
+        "0003040018000000b80100000000000000000a0018000c00040008000a0000008c010000100000000300000000000000",
+        "000000001700000000000000000000000100000000000000080000000000000010000000000000001800000000000000",
+        "0c0000000000000028000000000000000100000000000000300000000000000010000000000000004000000000000000",
+        "48000000000000008800000000000000010000000000000090000000000000001000000000000000a000000000000000",
+        "0600000000000000a8000000000000000100000000000000b0000000000000001000000000000000c000000000000000",
+        "0800000000000000c8000000000000000100000000000000d0000000000000001000000000000000e000000000000000",
+        "1700000000000000f8000000000000000100000000000000000100000000000010000000000000001001000000000000",
+        "470000000000000058010000000000000100000000000000600100000000000010000000000000007001000000000000",
+        "2900000000000000a0010000000000000100000000000000a8010000000000000c000000000000000000000008000000",
+        "030000000000000001000000000000000300000000000000010000000000000003000000000000000100000000000000",
+        "030000000000000001000000000000000300000000000000010000000000000003000000000000000100000000000000",
+        "030000000000000001000000000000000300000000000000010000000000000005000000000000000000000007000000",
+        "070000000c0000007b2261223a317d5b312c325d00000000050000000000000000000000240000002400000048000000",
+        "30303131323233332d343435352d363637372d383839392d61616262636364646565666666666666666666662d666666",
+        "662d666666662d666666662d666666666666666666666666050000000000000000000000050000000500000006000000",
+        "3130313130300000050000000000000000000000050000000500000008000000677265656e7265640500000000000000",
+        "000000000e0000000e0000001700000031323a33343a35362b30323a303030303a30303a30305a000500000000000000",
+        "000000002800000028000000470000003132333435363738393031323334353637383930313233343536373839303132",
+        "33343536373839302d393939393939393939393939393939393939393939393939393939393939000500000000000000",
+        "000000002700000027000000290000003334303238323336363932303933383436333436333337343630373433313736",
+        "3832313134353534320000000000000005000000000000000700000000000000f7ffffff00000000ffffffff00000000",
+    ])
+}

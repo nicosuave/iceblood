@@ -26,6 +26,18 @@ w=(q('select count(*) n from s.lineitem where mode = ? and price < ? and d >= ?'
 print('where',w); assert w[0]==w[1]
 print('limit',q('select k from s.lineitem order by k limit ?',[2],[pa.int64()]))
 print('schema',q('select ? as a, k from s.lineitem where k = $1'.replace('$1','?'),[1.5,3],[pa.float64(),pa.int64()],'/v1/schema'))
+# Parameterized /v1/schema and /v1/query with Iceblood-Types: sql and Iceblood-Estimated-Rows
+def qh(sql,vals,types,path,**extra):
+    s=sql.encode(); body=s+ipc(vals,types)
+    c=http.client.HTTPConnection('127.0.0.1',8123,timeout=60)
+    c.request('POST',path,body,{'Iceblood-Sql-Length':str(len(s)),**extra}); r=c.getresponse(); d=r.read()
+    assert r.status==200,(r.status,d); return pa.ipc.open_stream(d).read_all(),r.getheader('Iceblood-Estimated-Rows')
+p_sch,p_est=qh('select cast(? as json) as j, k from s.lineitem where k = ?',['{"x":1}',3],[pa.utf8(),pa.int64()],'/v1/schema',**{'Iceblood-Types':'sql'})
+assert p_sch.schema.field('j').metadata.get(b'iceblood:type')==b'JSON' and p_est is not None and int(p_est)>=1
+p_res,_=qh('select cast(? as json) as j, k from s.lineitem where k = ?',['{"x":1}',3],[pa.utf8(),pa.int64()],'/v1/query',**{'Iceblood-Types':'sql'})
+assert p_res.schema.field('j').metadata.get(b'iceblood:type')==b'JSON' and p_res['j'].to_pylist()==['{"x":1}']
+p_plain,_=qh('select cast(? as json) as j, k from s.lineitem where k = ?',['{"x":1}',3],[pa.utf8(),pa.int64()],'/v1/query')
+assert not (p_plain.schema.field('j').metadata and b'iceblood:type' in p_plain.schema.field('j').metadata)
 for a in [('select ?',),('select 1',[1],[pa.int64()]),('select ? as a',[1],[pa.int64()],'/v1/query',2),('select ? as a',[b'x'],[pa.binary()]),('select ? as a, $2',[1,2],[pa.int64()]*2),('select ? as a',[d('100')],[pa.decimal128(3,-2)]),('select ? as a',[[1]],[pa.list_(pa.int64())]),('select ? as a',['s'],[pa.string_view()])]: r=q(*a); print(a[0],r); assert r[0] in (400,501)
 def raw(b,n):
     c=http.client.HTTPConnection('127.0.0.1',8123,timeout=60); c.request('POST','/v1/query',b,{'Iceblood-Sql-Length':n}); r=c.getresponse(); return r.status,r.read()

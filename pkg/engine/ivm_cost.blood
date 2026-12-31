@@ -1,12 +1,16 @@
 /// Manifest-based cost model for choosing between incremental and full materialized view refresh.
 ///
-/// Over object storage, bytes read and rewritten decide (incremental must stay under 50% of full
-/// scan bytes, or 80% for append-only row views, and under 50% of stored groups mid-execution).
-/// On local files, disk reads are cheap compared to storage deletes, hash joins, and Parquet
-/// rewrites, so non-append-only refreshes on non-trivial tables also count storage rows rewritten
-/// and deleted: incremental falls back to full when estimated total work (reads plus weighted
-/// storage rewrites/deletes) reaches 75% of full work, when >15% of a source changed, or when
-/// >25% of stored rows/groups are touched (both pre- and mid-execution).
+/// Over object storage (`!local`), bytes read and rewritten decide: incremental runs while
+/// `est_inc + storage_write_bytes < 50%` of full scan bytes (`80%` for append-only `rows`), no
+/// source exceeds that change share, and affected groups stay within `50%` mid-execution.
+/// On local files (`local`), non-trivial tables (`>= 256 KiB` or `>= 50,000` source/storage rows)
+/// weigh storage deletes, joins, and Parquet rewrites by strategy:
+/// - Append-only `rows` (no deletes and no changed non-inner join right side): up to `80%`.
+/// - Non-append-only `rows` (full-row netting + `ROW_NUMBER()` storage join): up to `10%` of
+///   source/stored rows (`5%` for multi-table joins where dimension changes fan out).
+/// - `merge` and `recompute`: up to `40%` source change, up to `40%` touched groups (both pre-
+///   and mid-execution whenever storage holds `>= 5%` of source rows or `>= 10%` of source bytes),
+///   and weighted incremental work under `85%` of full work.
 namespace engine
 
 /// Maximum estimated incremental-to-full byte ratio over object storage (merge, recompute, rows with deletes).
@@ -15,21 +19,25 @@ pub const IVM_FULL_READ_RATIO: f64 = 0.50
 pub const IVM_APPEND_READ_RATIO: f64 = 0.80
 /// Percentage of stored groups above which object-storage refreshes switch to full mid-execution.
 pub const IVM_GROUP_SWITCH_PCT: u64 = 50
-/// Percentage of stored groups above which local-file refreshes switch to full (pre- or mid-execution).
-pub const IVM_LOCAL_GROUP_SWITCH_PCT: u64 = 25
-/// Maximum source change percentage for non-append-only local-file refreshes on non-trivial tables.
-pub const IVM_LOCAL_CHANGE_PCT: u64 = 15
-/// Maximum estimated incremental-to-full work ratio on local files (counting reads, joins, deletes, rewrites).
-pub const IVM_LOCAL_WORK_RATIO: f64 = 0.75
+/// Percentage of stored groups above which local-file `merge`/`recompute` switches to full (pre- or mid-execution).
+pub const IVM_LOCAL_GROUP_SWITCH_PCT: u64 = 40
+/// Maximum source change percentage for local-file `merge`/`recompute` on non-trivial tables.
+pub const IVM_LOCAL_CHANGE_PCT: u64 = 40
+/// Maximum touched/changed percentage for local-file non-append-only single-table `rows` refreshes.
+pub const IVM_LOCAL_ROWS_DEL_PCT: u64 = 10
+/// Maximum touched/changed percentage for local-file non-append-only multi-table join `rows` refreshes.
+pub const IVM_LOCAL_ROWS_JOIN_DEL_PCT: u64 = 5
+/// Maximum estimated incremental-to-full work ratio on local files for `merge`/`recompute`.
+pub const IVM_LOCAL_WORK_RATIO: f64 = 0.85
 /// Minimum stored group count before the mid-execution group-ratio switch triggers.
 pub const IVM_MIN_GROUPS_FOR_SWITCH: u64 = 4
-/// Minimum total source bytes before byte/work/local thresholds trigger on tiny tables
-/// unless a source's row-change percentage itself exceeds the object-storage limit.
+/// Minimum total source bytes or rows before byte/work/local thresholds trigger on tiny tables.
 pub const IVM_MIN_COST_BYTES: u64 = 262_144
+pub const IVM_MIN_COST_ROWS: u64 = 50_000
 
 /// Result of pre-execution or mid-execution cost check.
 pub enum CostDecision {
-    Incremental { est_inc_bytes: u64, est_full_bytes: u64 }
+    Incremental { est_inc_bytes: u64, est_full_bytes: u64, large_table: bool, storage_heavy: bool }
     Full { reason: str, est_inc_bytes: u64, est_full_bytes: u64 }
 }
 
@@ -54,10 +62,11 @@ priv fn decide_ivm_cost(
     let scan_tables: Vec<u64> = []
     collect_scan_tables(plan, mut scan_tables)
     if scan_tables.len() == 0 {
-        return .Incremental { est_inc_bytes: 0, est_full_bytes: 0 }
+        return .Incremental { est_inc_bytes: 0, est_full_bytes: 0, large_table: false, storage_heavy: false }
     }
 
     let full_bytes: u64 = 0
+    let full_rows: u64 = 0
     let delta_bytes: u64 = 0
     let total_changed_rows: u64 = 0
     let any_deletes: bool = false
@@ -68,6 +77,7 @@ priv fn decide_ivm_cost(
     for tidx in scan_tables {
         let .Some(sd) = deltas[tidx] else { continue }
         full_bytes += sd.total_bytes
+        full_rows += sd.total_rows
         if sd.unchanged || sd.slices.len() == 0 { continue }
         delta_bytes += sd.changed_bytes
         total_changed_rows += sd.changed_rows
@@ -80,6 +90,9 @@ priv fn decide_ivm_cost(
             max_pct_name = plain_name(sd.name)
         }
     }
+
+    let large_table: bool = full_bytes >= IVM_MIN_COST_BYTES || full_rows >= IVM_MIN_COST_ROWS || storage_rows >= IVM_MIN_COST_ROWS
+    let storage_heavy: bool = large_table && (storage_bytes * 10 >= full_bytes || storage_rows * 20 >= full_rows)
 
     // Estimate partner probe bytes for multi-table joins.
     let join_probe_bytes: u64 = 0
@@ -99,13 +112,15 @@ priv fn decide_ivm_cost(
     }
 
     // Estimate storage table read, rewrite/delete, and recompute work by strategy.
-    let is_append_only_rows: bool = cls is .RowsNoGroups(_) && !any_deletes
-    let touched_storage_rows: u64 = if is_append_only_rows { 0 } else { std.num.min(storage_rows, total_changed_rows) }
+    let is_append_only_rows: bool = cls is .RowsNoGroups(_) && !any_deletes && !has_changed_non_inner_right(plan, deltas)
+    let is_multi_table: bool = scan_tables.len() > 1
     let touched_storage_ratio: f64 = if is_append_only_rows || storage_rows == 0 {
         0.0
     } else {
-        std.num.min(1.0, touched_storage_rows.to_f64() / storage_rows.to_f64())
+        let direct: f64 = std.num.min(1.0, total_changed_rows.to_f64() / storage_rows.to_f64())
+        if is_multi_table { std.num.min(1.0, std.num.max(direct, max_ratio)) } else { direct }
     }
+    let touched_storage_pct: u64 = (touched_storage_ratio * 100.0 + 0.5).to_u64()
     let storage_read: u64 = if is_append_only_rows {
         0
     } else if cls is .RowsNoGroups(_) {
@@ -126,7 +141,7 @@ priv fn decide_ivm_cost(
     let est_inc: u64 = delta_bytes + join_probe_bytes + storage_read + recompute_read
 
     if force_incremental || full_bytes == 0 {
-        return .Incremental { est_inc_bytes: est_inc, est_full_bytes: full_bytes }
+        return .Incremental { est_inc_bytes: est_inc, est_full_bytes: full_bytes, large_table: large_table, storage_heavy: storage_heavy }
     }
 
     let limit_ratio: f64 = if is_append_only_rows { IVM_APPEND_READ_RATIO } else { IVM_FULL_READ_RATIO }
@@ -140,7 +155,7 @@ priv fn decide_ivm_cost(
         }
     }
 
-    if full_bytes >= IVM_MIN_COST_BYTES {
+    if large_table {
         if !local {
             // Object storage: bytes read + storage rewrite bytes vs full scan bytes.
             if (est_inc + storage_write_bytes).to_f64() >= full_bytes.to_f64() * limit_ratio {
@@ -151,8 +166,33 @@ priv fn decide_ivm_cost(
                 }
                 return .Full { reason: move why, est_inc_bytes: est_inc, est_full_bytes: full_bytes }
             }
-        } else if !is_append_only_rows {
-            // Local files: count storage rows rewritten/deleted and join/window overhead alongside source reads.
+        } else if is_append_only_rows {
+            if est_inc.to_f64() >= full_bytes.to_f64() * limit_ratio {
+                return .Full {
+                    reason: "${std.num.min(max_pct, 100)}% of $max_pct_name changed",
+                    est_inc_bytes: est_inc,
+                    est_full_bytes: full_bytes,
+                }
+            }
+        } else if cls is .RowsNoGroups(_) {
+            // Local non-append-only `rows`: netting + ROW_NUMBER() storage join scales steeply past 5-10%.
+            let row_limit_pct: u64 = if is_multi_table { IVM_LOCAL_ROWS_JOIN_DEL_PCT } else { IVM_LOCAL_ROWS_DEL_PCT }
+            if max_pct > row_limit_pct {
+                return .Full {
+                    reason: "${std.num.min(max_pct, 100)}% of $max_pct_name changed",
+                    est_inc_bytes: est_inc,
+                    est_full_bytes: full_bytes,
+                }
+            }
+            if storage_rows >= IVM_MIN_GROUPS_FOR_SWITCH && touched_storage_pct > row_limit_pct {
+                return .Full {
+                    reason: "${std.num.min(touched_storage_pct, 100)}% of stored rows affected",
+                    est_inc_bytes: est_inc,
+                    est_full_bytes: full_bytes,
+                }
+            }
+        } else {
+            // Local `merge` / `recompute`: check source change, touched groups, and weighted work.
             if max_pct > IVM_LOCAL_CHANGE_PCT {
                 return .Full {
                     reason: "${std.num.min(max_pct, 100)}% of $max_pct_name changed",
@@ -160,17 +200,15 @@ priv fn decide_ivm_cost(
                     est_full_bytes: full_bytes,
                 }
             }
-            if storage_rows >= IVM_MIN_GROUPS_FOR_SWITCH && storage_bytes * 10 >= full_bytes && touched_storage_rows * 100 > storage_rows * IVM_LOCAL_GROUP_SWITCH_PCT {
-                let pct: u64 = std.num.min(touched_storage_rows * 100 / storage_rows, 100)
+            if storage_rows >= IVM_MIN_GROUPS_FOR_SWITCH && storage_heavy && touched_storage_pct > IVM_LOCAL_GROUP_SWITCH_PCT {
                 return .Full {
-                    reason: "$pct% of stored rows affected",
+                    reason: "${std.num.min(touched_storage_pct, 100)}% of stored rows affected",
                     est_inc_bytes: est_inc,
                     est_full_bytes: full_bytes,
                 }
             }
             let full_work: f64 = (full_bytes + storage_bytes).to_f64()
-            let row_del_extra: u64 = if cls is .RowsNoGroups(_) { storage_bytes } else { 0 }
-            let inc_work: f64 = (delta_bytes * 2 + join_probe_bytes * 2 + recompute_read * 2 + storage_read + storage_write_bytes * 3 + row_del_extra).to_f64()
+            let inc_work: f64 = (delta_bytes * 2 + join_probe_bytes * 2 + recompute_read + storage_read + storage_write_bytes * 2).to_f64()
             if inc_work >= full_work * IVM_LOCAL_WORK_RATIO {
                 let why: str = if max_pct > 0 && max_pct_name.len() > 0 {
                     "${std.num.min(max_pct, 100)}% of $max_pct_name changed"
@@ -179,20 +217,14 @@ priv fn decide_ivm_cost(
                 }
                 return .Full { reason: move why, est_inc_bytes: est_inc, est_full_bytes: full_bytes }
             }
-        } else if est_inc.to_f64() >= full_bytes.to_f64() * limit_ratio {
-            return .Full {
-                reason: "${std.num.min(max_pct, 100)}% of $max_pct_name changed",
-                est_inc_bytes: est_inc,
-                est_full_bytes: full_bytes,
-            }
         }
     }
 
-    .Incremental { est_inc_bytes: est_inc, est_full_bytes: full_bytes }
+    .Incremental { est_inc_bytes: est_inc, est_full_bytes: full_bytes, large_table: large_table, storage_heavy: storage_heavy }
 }
 
 /// Mid-execution check for merge/recompute: returns `.Some(reason)` when the number of affected
-/// groups exceeds the group switch percentage (`25%` on local files, `50%` over object storage).
+/// groups exceeds the group switch percentage (`40%` on local files, `50%` over object storage).
 priv fn should_switch_groups_to_full(affected_groups: u64, storage_rows: u64, local: bool, force_incremental: bool, large_table: bool = true) -> Option<str> {
     if force_incremental || storage_rows < IVM_MIN_GROUPS_FOR_SWITCH { return .None }
     let limit: u64 = if local && large_table { IVM_LOCAL_GROUP_SWITCH_PCT } else { IVM_GROUP_SWITCH_PCT }
@@ -222,5 +254,27 @@ priv fn collect_scan_tables(p: Plan, mut out: Vec<u64>) {
 priv fn has_cross_join(p: Plan) -> bool {
     if p is .Join { join, .. } && join.on.len() == 0 { return true }
     for child in p.inputs() { if has_cross_join(child) { return true } }
+    false
+}
+
+/// Whether `p` contains any non-inner join (`Left`, `Semi`, `Anti`, `Mark`) whose right input
+/// has a non-empty source delta (meaning `-(A op R_old)` can emit negative rows even on inserts).
+pub fn has_changed_non_inner_right(p: Plan, deltas: Vec<Option<SourceDelta>>) -> bool {
+    if p is .Join { left, right, join } {
+        if join.kind != .Inner && plan_has_delta(right, deltas) { return true }
+        return has_changed_non_inner_right(left, deltas) || has_changed_non_inner_right(right, deltas)
+    }
+    for child in p.inputs() { if has_changed_non_inner_right(child, deltas) { return true } }
+    false
+}
+
+priv fn plan_has_delta(p: Plan, deltas: Vec<Option<SourceDelta>>) -> bool {
+    if p is .Scan { table, .. } {
+        return match deltas[table] {
+            .Some(sd) => !sd.unchanged && sd.slices.len() > 0,
+            .None => false,
+        }
+    }
+    for child in p.inputs() { if plan_has_delta(child, deltas) { return true } }
     false
 }
