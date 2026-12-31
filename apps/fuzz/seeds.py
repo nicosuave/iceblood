@@ -892,6 +892,44 @@ def pgwire(put):
     put('bin-numeric', struct.pack('>HhHHH', 1, 0, 0x4000, 2, 1234))
     put('bin-array', struct.pack('>iiiiiiiii', 1, 1, 23, 2, 1, 4, 7, -1, 0))
 
+def arrow_read(put):
+    def ipc(tbl, comp=None):
+        sink = pa.BufferOutputStream()
+        opts = pa.ipc.IpcWriteOptions(compression=comp) if comp else pa.ipc.IpcWriteOptions()
+        with pa.ipc.new_stream(sink, tbl.schema, options=opts) as w:
+            w.write_table(tbl)
+        return sink.getvalue().to_pybytes()
+    d = {k: v for k, v in rows(12).items() if k != 'h'}
+    d['iv'] = pa.array([(1, 2, 3000), None, (-1, 0, -5000)] * 4, pa.month_day_nano_interval())
+    d['lv'] = pa.array(['alpha', None, '0123456789abcdef', 'é'] * 3, pa.string_view())
+    d['ls'] = pa.array(['big', None, 'utf8', ''] * 3, pa.large_string())
+    d['dict'] = pa.array(['red', 'blue', None, 'red'] * 3).dictionary_encode()
+    d['n'] = pa.array([None] * 12, pa.null())
+    tbl = pa.table(d)
+    for comp in (None, 'lz4', 'zstd'):
+        put(f'scalars-{comp or "none"}', ipc(tbl, comp))
+    put('nested', ipc(pa.table(nested(8))))
+    put('empty', ipc(tbl.slice(0, 0)))
+    put('sliced', ipc(tbl.slice(3, 5)))
+    # Streams with iceblood:type metadata
+    fields = [
+        pa.field('j', pa.utf8(), metadata={'iceblood:type': 'JSON'}),
+        pa.field('bt', pa.utf8(), metadata={'iceblood:type': 'BIT'}),
+        pa.field('tz', pa.utf8(), metadata={'iceblood:type': 'TIME WITH TIME ZONE'}),
+        pa.field('uh', pa.utf8(), metadata={'iceblood:type': 'UHUGEINT'}),
+        pa.field('bn', pa.utf8(), metadata={'iceblood:type': 'BIGNUM'}),
+        pa.field('en', pa.utf8(), metadata={'iceblood:type': "ENUM('a', 'b')"}),
+    ]
+    stbl = pa.table([
+        pa.array(['{"k":1}', None, '[1,2]']),
+        pa.array(['0101', None, '11110000']),
+        pa.array(['12:34:56+02:00', None, '00:00:00-05:00']),
+        pa.array(['42', None, '340282366920938463463374607431768211455']),
+        pa.array(['123456789012345678901234567890', None, '-99']),
+        pa.array(['a', None, 'b']),
+    ], schema=pa.schema(fields))
+    put('sql-types', ipc(stbl))
+
 if __name__ == '__main__':
     target, into = sys.argv[1:3]
     os.makedirs(into, exist_ok=True)
