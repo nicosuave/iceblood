@@ -71,6 +71,18 @@ ATTACH 'sales' AS prod (
 USE prod.shop;
 ```
 
+### Join with a running server
+
+```sql
+ATTACH 'https://sql.example.com' AS far (TYPE iceblood, TOKEN getenv('TOKEN'));
+
+SELECT c.name, sum(o.total)
+FROM customers c
+JOIN far.shop.orders o ON o.customer = c.id
+WHERE o.day >= DATE '2026-12-01'
+GROUP BY c.name;
+```
+
 ### Apply a change feed
 
 ```sql

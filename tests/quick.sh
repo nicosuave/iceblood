@@ -54,6 +54,7 @@ mcp/check.py
 mcp/oauth.py
 server/auth.py
 attach-server/run.py
+attach-server/shapes.py
 server/flight.py
 server/three_ways.py 1 2
 server/access.py

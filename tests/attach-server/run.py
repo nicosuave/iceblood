@@ -1012,8 +1012,8 @@ def test_chained_servers_with_access(tmp):
         ("DESCRIBE query", "DESCRIBE SELECT * FROM upstream.other_t", (403, 404)),
         ("SUMMARIZE table", "SUMMARIZE upstream.other_t", (403, 404)),
         ("SUMMARIZE query", "SUMMARIZE SELECT * FROM upstream.other_t", (403, 404)),
-        ("query()", "SELECT * FROM query('SELECT * FROM upstream.other_t')", (403, 404, 501)),
-        ("query_table()", "SELECT * FROM query_table('upstream.other_t')", (403, 404, 501)),
+        ("query()", "SELECT * FROM query('SELECT * FROM upstream.other_t')", (403, 404)),
+        ("query_table()", "SELECT * FROM query_table('upstream.other_t')", (403, 404)),
         ("iceberg_metadata()", "SELECT * FROM iceberg_metadata('upstream.other_t')", (403, 404, 501)),
         ("upstream.information_schema.tables", "SELECT * FROM upstream.information_schema.tables", (403, 404)),
         ("view on B over other_t", "SELECT * FROM upstream.v_other", (403, 404)),
@@ -1033,8 +1033,8 @@ def test_chained_servers_with_access(tmp):
         ("DROP other_t", "DROP TABLE upstream.other_t", (403, 404)),
         ("CTAS remote", "CREATE TABLE upstream.stolen AS SELECT * FROM upstream.other_t", (403, 404)),
         ("CTAS public_t", "CREATE TABLE upstream.stolen AS SELECT * FROM upstream.public_t", (403, 404)),
-        ("COPY query TO", f"COPY (SELECT * FROM upstream.other_t) TO '{os.path.join(tmp, 'leak.parquet')}'", (403, 404, 501)),
-        ("COPY table TO", f"COPY upstream.other_t TO '{os.path.join(tmp, 'leak2.parquet')}'", (403, 404, 501)),
+        ("COPY query TO", f"COPY (SELECT * FROM upstream.other_t) TO '{os.path.join(tmp, 'leak.parquet')}'", (403, 404)),
+        ("COPY table TO", f"COPY upstream.other_t TO '{os.path.join(tmp, 'leak2.parquet')}'", (403, 404)),
     ]
     for label, stmt, allowed_codes in attempts:
         st_a, body_a = http_req(srv_a["port"], "POST", "/v1/query", stmt.encode(), token=alice_key)
@@ -1144,6 +1144,502 @@ def test_spilling(tmp):
     stop_server(srv)
 
 
+def _parse_analyze_remotes(json_stdout):
+    """Extracts all `remotes` entries from `EXPLAIN (ANALYZE, FORMAT JSON)` jsonlines output."""
+    remotes = []
+    for line in json_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and "pipelines" in obj:
+            prof = obj
+        else:
+            val = obj.get("explain_value") if isinstance(obj, dict) else None
+            if not val:
+                continue
+            try:
+                prof = json.loads(val)
+            except Exception:
+                continue
+        for pipe in prof.get("pipelines", []):
+            remotes.extend(pipe.get("remotes", []))
+    return remotes
+
+
+def test_fragments_and_pushdown(tmp, srv, wh, local_wh):
+    print("== 10. Mixed fragments, join keys, pushdown, settings, secure views, DML/COPY, EXPLAIN ANALYZE", flush=True)
+    tok = CANARY_TOKENS[0]
+    url = f"http://127.0.0.1:{srv['port']}"
+
+    # Seed remote fact (20,000 rows), remote view, remote opaque types, and a second server
+    r_seed = run_cli_stdin("""
+        CREATE TABLE fact20k AS
+            SELECT i AS id, (i % 5)::BIGINT AS grp, (i % 100)::BIGINT AS k2,
+                   (i * 1.5)::DOUBLE AS dbl, 'row_' || (i % 1000)::VARCHAR AS tag,
+                   TIMESTAMPTZ '2026-06-15 03:30:00+00' + to_seconds(i % 86400) AS ts
+            FROM range(20000) t(i);
+        CREATE VIEW v_fact AS SELECT id, grp, tag FROM fact20k WHERE id < 50;
+        CREATE TABLE opaque_t AS
+            SELECT 1::BIGINT AS id,
+                   '{"k": 1}'::JSON AS j,
+                   'b'::ENUM('a', 'b') AS e,
+                   '12:30:00+02'::TIMETZ AS tz,
+                   '12:30:00.123456789'::TIME_NS AS tn,
+                   340282366920938463463374607431768211455::UHUGEINT AS uh,
+                   1234567890123456789012345678901234567890::BIGNUM AS big
+            UNION ALL
+            SELECT 2::BIGINT, NULL, NULL, NULL, NULL, NULL, NULL;
+        CREATE TABLE sec_rows (id BIGINT, tenant BIGINT, secret VARCHAR);
+        INSERT INTO sec_rows VALUES (1, 1, 'ok_1'), (2, 2, 'hidden_2'), (3, 1, 'ok_3');
+        CREATE TABLE null_sort (id BIGINT, x BIGINT);
+        INSERT INTO null_sort VALUES (1, 10), (2, NULL), (3, 5);
+    """, ["--folder", wh])
+    check("fragments: seed remote tables", r_seed.returncode == 0, r_seed.stderr)
+
+    # Seed local tables for joins and DML
+    r_loc = run_cli_stdin("""
+        CREATE TABLE loc_keys (id BIGINT, k2 BIGINT, label VARCHAR);
+        INSERT INTO loc_keys VALUES (10, 10, 'ten'), (25, 25, 'twentyfive'), (19999, 99, 'last');
+        CREATE TABLE loc_empty (id BIGINT);
+        CREATE TABLE loc_nulls (id BIGINT);
+        INSERT INTO loc_nulls VALUES (NULL), (NULL), (NULL);
+        CREATE TABLE loc_one (id BIGINT);
+        INSERT INTO loc_one VALUES (42);
+        CREATE TABLE loc_10k AS SELECT i::BIGINT AS id FROM range(10000) t(i);
+        CREATE TABLE loc_10001 AS SELECT i::BIGINT AS id FROM range(10001) t(i);
+        CREATE TABLE loc_dbl (d DOUBLE);
+        INSERT INTO loc_dbl VALUES (1.5), (3.0);
+        CREATE TABLE loc_ci (tag VARCHAR);
+        INSERT INTO loc_ci VALUES ('ROW_1'), ('ROW_2');
+        CREATE TABLE loc_dst (id BIGINT, tag VARCHAR);
+        INSERT INTO loc_dst VALUES (1, 'old_1'), (2, 'old_2'), (999, 'keep_999');
+    """, ["--folder", local_wh])
+    check("fragments: seed local tables", r_loc.returncode == 0, r_loc.stderr)
+
+    # Second server for two-server mixed queries
+    wh_s2 = os.path.join(tmp, "wh_frag_s2")
+    os.makedirs(wh_s2)
+    run_cli("CREATE TABLE s2_dim AS SELECT i::BIGINT AS grp, 'grp_' || i::VARCHAR AS gname FROM range(5) t(i);", ["--folder", wh_s2])
+    srv2 = start_server(["--no-init", "--folder", wh_s2], name="frag_s2")
+    url2 = f"http://127.0.0.1:{srv2['port']}"
+
+    att = f"ATTACH '{url}' AS prod (TYPE iceblood, TOKEN '{tok}'); ATTACH '{url2}' AS s2 (TYPE iceblood); "
+
+    # 10a. All protocol types + opaque wire types in a mixed query match direct query
+    r_op = run_cli(
+        att + "SELECT o.id, o.j, o.e, o.tz, o.tn, o.uh, o.big, l.x FROM prod.opaque_t o LEFT JOIN local_only l ON o.id = l.x ORDER BY o.id;",
+        ["--folder", local_wh], mode="jsonlines",
+    )
+    check(
+        "mixed query reads opaque wire types (JSON/ENUM/TIMETZ/TIME_NS/UHUGEINT/BIGNUM) cleanly",
+        r_op.returncode == 0 and "340282366920938463463374607431768211455" in r_op.stdout and "1234567890123456789012345678901234567890" in r_op.stdout and "12:30:00.123456789" in r_op.stdout,
+        (r_op.stdout, r_op.stderr),
+    )
+
+    r_all_t = run_cli(
+        att + "SELECT i.id, i.nums, i.kv, i.st, i.dec_l, i.iv, l.x FROM prod.items i LEFT JOIN local_only l ON i.id = l.x ORDER BY i.id;",
+        ["--folder", local_wh], mode="jsonlines",
+    )
+    check(
+        "mixed query preserves LIST/MAP/STRUCT/DECIMAL(30,5)/INTERVAL",
+        r_all_t.returncode == 0 and "1234567890123456789012345.67890" in r_all_t.stdout and "42" in r_all_t.stdout,
+        (r_all_t.stdout, r_all_t.stderr),
+    )
+
+    # 10b. Server views open as opaque tables (not expanded locally), plus local views/macros/CTEs/temp/PREPARE/two servers/session vars
+    r_vw = run_cli(
+        att + "SELECT count(*) FROM prod.v_fact f JOIN loc_keys l ON f.id = l.id;",
+        ["--folder", local_wh],
+    )
+    check("server view opens as opaque table in mixed join", r_vw.returncode == 0 and "\n2\n" in r_vw.stdout, (r_vw.stdout, r_vw.stderr))
+
+    r_two = run_cli(
+        att + "SELECT s2.gname, count(*) AS n FROM prod.fact20k f JOIN s2.s2_dim s2 ON f.grp = s2.grp GROUP BY s2.gname ORDER BY s2.gname;",
+        ["--folder", local_wh],
+    )
+    check("two-server query (prod JOIN s2) returns exact counts", r_two.returncode == 0 and "grp_0,4000" in r_two.stdout and "grp_4,4000" in r_two.stdout, (r_two.stdout, r_two.stderr))
+
+    r_sess = run_cli_stdin(f"""
+        {att}
+        SET VARIABLE cutoff = 15;
+        CREATE TEMP TABLE tmp_ids (id BIGINT);
+        INSERT INTO tmp_ids VALUES (10), (14), (20);
+        CREATE MACRO dbl_id(x) AS x * 2;
+        CREATE VIEW local_v_orders AS SELECT oid, region, total FROM prod.sales.orders;
+        PREPARE p_mix AS SELECT f.id, dbl_id(f.id) AS d, current_database() AS db FROM prod.fact20k f JOIN tmp_ids t ON f.id = t.id WHERE f.id < getvariable('cutoff') AND f.id >= $1 ORDER BY f.id;
+        EXECUTE p_mix(10);
+        SELECT count(*) FROM local_v_orders;
+    """, ["--folder", local_wh])
+    check(
+        "temp tables, local views, macros, session variables, current_database(), PREPARE/EXECUTE work over server tables",
+        r_sess.returncode == 0 and "10,20," in r_sess.stdout and "14,28," in r_sess.stdout and "20,40," not in r_sess.stdout and "\n3\n" in r_sess.stdout,
+        (r_sess.stdout, r_sess.stderr),
+    )
+
+    # 10c. Pushdown verification via EXPLAIN & EXPLAIN ANALYZE (filter, Top-N/LIMIT, grouping, join keys 0/1/10000/10001/NULL-only/multi-col)
+    r_exp = run_cli(
+        att + "EXPLAIN SELECT f.id, l.label FROM prod.fact20k f JOIN loc_keys l ON f.id = l.id WHERE f.grp = 0;",
+        ["--folder", local_wh],
+    )
+    check(
+        "EXPLAIN shows REMOTE prod: <SQL> with row estimate and no token",
+        r_exp.returncode == 0 and "REMOTE prod:" in r_exp.stdout and "est." in r_exp.stdout and tok not in r_exp.stdout,
+        (r_exp.stdout, r_exp.stderr),
+    )
+
+    # Filter pushdown: only rows with id < 50 come over (not all 20,000)
+    r_flt = run_cli(
+        att + "EXPLAIN (ANALYZE, FORMAT JSON) SELECT f.id, l.label FROM prod.fact20k f LEFT JOIN loc_keys l ON f.id = l.id WHERE f.id < 50;",
+        ["--folder", local_wh], mode="jsonlines",
+    )
+    rems_flt = _parse_analyze_remotes(r_flt.stdout)
+    check(
+        f"filter pushdown sends <=50 rows (got {[(x['rows'], x['bytes']) for x in rems_flt]})",
+        r_flt.returncode == 0 and len(rems_flt) == 1 and rems_flt[0]["rows"] == 50 and rems_flt[0]["bytes"] > 0 and rems_flt[0]["first_row_ns"] > 0,
+        (rems_flt, r_flt.stderr),
+    )
+
+    # Top-N / LIMIT pushdown: only 5 rows come over
+    r_lim = run_cli(
+        att + "EXPLAIN (ANALYZE, FORMAT JSON) SELECT f.id, l.label FROM (SELECT id FROM prod.fact20k ORDER BY id DESC LIMIT 5) f LEFT JOIN loc_keys l ON f.id = l.id;",
+        ["--folder", local_wh], mode="jsonlines",
+    )
+    rems_lim = _parse_analyze_remotes(r_lim.stdout)
+    check(
+        f"Top-N/LIMIT pushdown sends 5 rows (got {[x['rows'] for x in rems_lim]})",
+        r_lim.returncode == 0 and len(rems_lim) == 1 and rems_lim[0]["rows"] == 5,
+        (rems_lim, r_lim.stderr),
+    )
+
+    # Grouping pushdown: only 5 grouped rows come over (not 20,000)
+    r_grp = run_cli(
+        att + "EXPLAIN (ANALYZE, FORMAT JSON) SELECT g.grp, g.cnt, s2.gname FROM (SELECT grp, count(*) AS cnt FROM prod.fact20k GROUP BY grp) g JOIN s2.s2_dim s2 ON g.grp = s2.grp;",
+        ["--folder", local_wh], mode="jsonlines",
+    )
+    rems_grp = _parse_analyze_remotes(r_grp.stdout)
+    prod_grp = [x for x in rems_grp if x["server"] == "prod"]
+    check(
+        f"grouping pushdown sends 5 rows from prod (got {[x['rows'] for x in prod_grp]})",
+        r_grp.returncode == 0 and len(prod_grp) == 1 and prod_grp[0]["rows"] == 5,
+        (rems_grp, r_grp.stderr),
+    )
+
+    # Dynamic join keys: 0 keys (empty), NULL-only, 1 key, 10,000 keys (IN), 10,001 keys (BETWEEN), multi-column keys
+    for label, tbl, expect_rows, expect_sql_sub, expect_keys in [
+        ("0 keys (empty build)", "loc_empty", 0, None, False),
+        ("NULL-only build", "loc_nulls", 0, None, True),
+        ("1 key (=)", "loc_one", 1, "= CAST(42 AS BIGINT)", True),
+        ("10,000 keys (IN)", "loc_10k", 10000, " IN (", True),
+        ("10,001 keys (BETWEEN)", "loc_10001", 10001, " BETWEEN ", True),
+    ]:
+        r_jk = run_cli(
+            att + f"EXPLAIN (ANALYZE, FORMAT JSON) SELECT count(*) FROM prod.fact20k f JOIN {tbl} k ON f.id = k.id;",
+            ["--folder", local_wh], mode="jsonlines",
+        )
+        rems_jk = _parse_analyze_remotes(r_jk.stdout)
+        r_val = run_cli(
+            att + f"SELECT count(*) FROM prod.fact20k f JOIN {tbl} k ON f.id = k.id;",
+            ["--folder", local_wh],
+        )
+        ans_ok = r_val.returncode == 0 and f"\n{expect_rows}\n" in r_val.stdout
+        if expect_rows == 0:
+            # Either skip_rest skipped remote completely (len==0) or short-circuit recorded 0 rows / 0 bytes
+            net_ok = len(rems_jk) == 0 or (rems_jk[0]["rows"] == 0 and rems_jk[0]["bytes"] == 0)
+        else:
+            net_ok = (
+                len(rems_jk) == 1
+                and rems_jk[0]["rows"] == expect_rows
+                and rems_jk[0]["keys_sent"] == expect_keys
+                and (expect_sql_sub is None or expect_sql_sub in rems_jk[0]["sql"])
+            )
+        check(
+            f"join keys [{label}]: ans={expect_rows}, pushed={[(x['rows'], x['keys_sent'], x['keys_count']) for x in rems_jk]}",
+            r_jk.returncode == 0 and ans_ok and net_ok,
+            (r_val.stdout, rems_jk, r_jk.stderr),
+        )
+
+    # Multi-column join keys
+    r_mc = run_cli(
+        att + "EXPLAIN (ANALYZE, FORMAT JSON) SELECT f.id, l.label FROM prod.fact20k f JOIN loc_keys l ON f.id = l.id AND f.k2 = l.k2;",
+        ["--folder", local_wh], mode="jsonlines",
+    )
+    rems_mc = _parse_analyze_remotes(r_mc.stdout)
+    check(
+        "multi-column join keys push one condition per column",
+        r_mc.returncode == 0 and len(rems_mc) == 1 and rems_mc[0]["keys_sent"] and rems_mc[0]["rows"] == 3 and '."c0" IN (' in rems_mc[0]["sql"] and '."c1" IN (' in rems_mc[0]["sql"],
+        (rems_mc, r_mc.stderr),
+    )
+
+    # Preserved sides of LEFT, ANTI, FULL joins + DOUBLE and COLLATE nocase keys
+    r_pres = run_cli(
+        att + """
+            SELECT 'left', count(*) FROM prod.fact20k f LEFT JOIN loc_one k ON f.id = k.id
+            UNION ALL
+            SELECT 'left_r', count(*) FROM loc_one k LEFT JOIN prod.fact20k f ON k.id = f.id
+            UNION ALL
+            SELECT 'anti', count(*) FROM prod.fact20k f ANTI JOIN loc_one k ON f.id = k.id
+            UNION ALL
+            SELECT 'full', count(*) FROM loc_nulls k FULL JOIN prod.v_fact f ON k.id = f.id
+            UNION ALL
+            SELECT 'dbl', count(*) FROM prod.fact20k f JOIN loc_dbl d ON f.dbl = d.d
+            UNION ALL
+            SELECT 'ci', count(*) FROM prod.v_fact f JOIN loc_ci c ON f.tag COLLATE nocase = c.tag;
+        """,
+        ["--folder", local_wh],
+    )
+    check(
+        "preserved sides of LEFT/ANTI/FULL + DOUBLE and COLLATE nocase join keys match exactly",
+        r_pres.returncode == 0
+        and "left,20000" in r_pres.stdout
+        and "left_r,1" in r_pres.stdout
+        and "anti,19999" in r_pres.stdout
+        and "full,53" in r_pres.stdout
+        and "dbl,2" in r_pres.stdout
+        and "ci,2" in r_pres.stdout,
+        (r_pres.stdout, r_pres.stderr),
+    )
+
+    # EXPLAIN ANALYZE text format includes rows, bytes, first row, keys sent, no token
+    r_eat = run_cli(
+        att + "EXPLAIN ANALYZE SELECT f.id, l.label FROM prod.fact20k f JOIN loc_keys l ON f.id = l.id;",
+        ["--folder", local_wh],
+    )
+    check(
+        "EXPLAIN ANALYZE text reports REMOTE, rows, bytes, first row, keys sent, no token",
+        r_eat.returncode == 0
+        and "REMOTE prod:" in r_eat.stdout
+        and "received 3 rows" in r_eat.stdout
+        and "first row" in r_eat.stdout
+        and "keys sent: yes" in r_eat.stdout
+        and tok not in r_eat.stdout,
+        (r_eat.stdout, r_eat.stderr),
+    )
+
+    # 10d. Mixed DML (local CTAS, INSERT, UPDATE, DELETE, MERGE) and streaming COPY TO
+    out_pq = os.path.join(tmp, "copy_from_remote.parquet")
+    r_dml = run_cli_stdin(f"""
+        {att}
+        CREATE TABLE local_ctas AS SELECT id, grp, tag FROM prod.fact20k WHERE id < 100;
+        INSERT INTO local_ctas SELECT id, grp, tag FROM prod.fact20k WHERE id >= 100 AND id < 150;
+        UPDATE loc_dst SET tag = f.tag FROM prod.v_fact f WHERE loc_dst.id = f.id AND f.id = 1;
+        DELETE FROM loc_dst USING prod.v_fact f WHERE loc_dst.id = f.id AND f.id = 2;
+        MERGE INTO loc_dst d USING (SELECT id, tag FROM prod.v_fact WHERE id IN (1, 3)) s ON d.id = s.id
+            WHEN MATCHED THEN UPDATE SET tag = s.tag || '_m'
+            WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.tag);
+        COPY (SELECT id, grp FROM prod.fact20k WHERE id < 500) TO '{out_pq}' (FORMAT PARQUET);
+        SELECT 'ctas', count(*)::VARCHAR FROM local_ctas
+        UNION ALL
+        SELECT 'dst_' || id::VARCHAR, tag FROM loc_dst
+        UNION ALL
+        SELECT 'pq', count(*)::VARCHAR FROM '{out_pq}';
+    """, ["--folder", local_wh])
+    check(
+        "local CTAS, INSERT, UPDATE, DELETE, MERGE, and COPY TO reading server all succeed",
+        r_dml.returncode == 0
+        and "ctas,150" in r_dml.stdout
+        and "dst_1,row_1_m" in r_dml.stdout
+        and "dst_2," not in r_dml.stdout
+        and "dst_3,row_3" in r_dml.stdout
+        and "dst_999,keep_999" in r_dml.stdout
+        and "pq,500" in r_dml.stdout,
+        (r_dml.stdout, r_dml.stderr),
+    )
+
+    # Writes TO server from elsewhere stay Unsupported; snapshots/AT/maintenance stay errors in mixed queries
+    for lbl, bad_sql in [
+        ("CTAS to server from local", "CREATE TABLE prod.bad_ctas AS SELECT * FROM local_only"),
+        ("MERGE into server from local", "MERGE INTO prod.w_test t USING local_only s ON t.id = s.x WHEN MATCHED THEN DELETE"),
+        ("INSERT to server from second server", "INSERT INTO prod.w_test SELECT grp, gname FROM s2.s2_dim"),
+    ]:
+        rb = run_cli(att + bad_sql + ";", ["--folder", local_wh])
+        check(f"{lbl} stays Unsupported", rb.returncode != 0 and "not supported" in rb.stderr.lower(), rb.stderr)
+
+    for lbl, bad_sql in [
+        ("iceberg_snapshots on server", "SELECT * FROM iceberg_snapshots('prod.fact20k')"),
+        ("table_changes on server", "SELECT * FROM table_changes('prod.fact20k')"),
+        ("AT VERSION on server in mixed query", "SELECT * FROM prod.fact20k AT (VERSION => 1) f JOIN local_only l ON f.id = l.x"),
+        ("CALL system maintenance on server", "CALL system.expire_snapshots('prod.fact20k')"),
+    ]:
+        rb = run_cli(att + bad_sql + ";", ["--folder", local_wh])
+        check(f"{lbl} stays error", rb.returncode != 0, (rb.stdout, rb.stderr))
+
+    # 10e. Non-default server settings (TimeZone, default_null_order, integer_division in init.sql)
+    set_init = os.path.join(tmp, "settings_init.sql")
+    with open(set_init, "w") as f:
+        f.write("SET TimeZone = 'America/New_York';\nSET default_null_order = 'nulls_first';\nSET integer_division = true;\n")
+    set_srv = start_server(["--init", set_init, "--folder", wh], name="odd_settings")
+    set_url = f"http://127.0.0.1:{set_srv['port']}"
+    r_set = run_cli_stdin(f"""
+        ATTACH '{set_url}' AS odd (TYPE iceblood);
+        SELECT 'div_default', (1 + f.id * 0) / 2 FROM odd.null_sort f JOIN loc_one l ON f.id = l.id - 41;
+        SET integer_division = true;
+        SELECT 'div_int', (1 + f.id * 0) / 2 FROM odd.null_sort f WHERE f.id = 1;
+        RESET integer_division;
+        SELECT 'nulls_last', coalesce(f.x, -1) FROM odd.null_sort f JOIN loc_one l ON true ORDER BY f.x ASC LIMIT 1;
+        SET default_null_order = 'nulls_first';
+        SELECT 'nulls_first', coalesce(f.x, -1) FROM odd.null_sort f ORDER BY f.x ASC LIMIT 1;
+        RESET default_null_order;
+        SELECT 'tz_utc', extract(hour FROM f.ts) FROM odd.fact20k f JOIN loc_one l ON f.id = l.id - 42;
+        SET TimeZone = 'Asia/Tokyo';
+        SELECT 'tz_tokyo', extract(hour FROM ts) FROM odd.fact20k WHERE id = 0;
+    """, ["--folder", local_wh])
+    check(
+        "local TimeZone, default_null_order, integer_division preserved against server with opposite init.sql settings",
+        r_set.returncode == 0
+        and "div_default,0.5" in r_set.stdout
+        and "div_int,0" in r_set.stdout
+        and "nulls_last,5" in r_set.stdout
+        and "nulls_first,-1" in r_set.stdout
+        and "tz_utc,3" in r_set.stdout
+        and "tz_tokyo,12" in r_set.stdout,
+        (r_set.stdout, r_set.stderr),
+    )
+    stop_server(set_srv)
+
+    # 10f. Access rules checked BEFORE sending anything (0 HTTP requests) + CREATE SECURE VIEW barrier
+    req_count = [0]
+    cnt_port = free_port()
+    cnt_stop = threading.Event()
+
+    def counting_proxy():
+        lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        lsock.bind(("127.0.0.1", cnt_port))
+        lsock.listen(5)
+        lsock.settimeout(0.2)
+        try:
+            while not cnt_stop.is_set():
+                try:
+                    c, _ = lsock.accept()
+                except socket.timeout:
+                    continue
+                try:
+                    req = c.recv(16384)
+                    if b"/v1/query" in req or b"/v1/schema" in req:
+                        req_count[0] += 1
+                    up = socket.create_connection(("127.0.0.1", srv["port"]), timeout=5)
+                    up.sendall(req)
+                    up.settimeout(1.0)
+                    while True:
+                        try:
+                            chunk = up.recv(8192)
+                        except socket.timeout:
+                            break
+                        if not chunk:
+                            break
+                        c.sendall(chunk)
+                    up.close()
+                except Exception:
+                    pass
+                finally:
+                    c.close()
+        finally:
+            lsock.close()
+
+    ct = threading.Thread(target=counting_proxy, daemon=True)
+    ct.start()
+    auth_mix = os.path.join(tmp, "auth_mix.json")
+    alice_tok = CANARY_TOKENS[3]
+    boss_tok = CANARY_TOKENS[5]
+    with open(auth_mix, "w") as f:
+        json.dump({
+            "api_keys": {
+                alice_tok: {"subject": "alice", "scopes": ["query:execute"]},
+                boss_tok: {"subject": "boss", "admin": True},
+            },
+            "access": [
+                {"subject": "alice", "tables": ["iceberg.main.loc_keys", "prod.main.v_fact"], "rights": ["select"]},
+            ],
+        }, f)
+    init_mix = os.path.join(tmp, "init_mix.sql")
+    with open(init_mix, "w") as f:
+        f.write(
+            f"ATTACH 'http://127.0.0.1:{cnt_port}' AS prod (TYPE iceblood, TOKEN '{tok}');\n"
+            f"CREATE MACRO m_secret() AS TABLE SELECT * FROM prod.sec_rows;\n"
+        )
+    gate_srv = start_server(["--init", init_mix, "--folder", local_wh, "--auth-config", auth_mix], token=boss_tok, name="gate_srv")
+    try:
+        before = req_count[0]
+        for lbl, stmt in [
+            ("mixed join denied table", "SELECT * FROM loc_keys k JOIN prod.sec_rows s ON k.id = s.id"),
+            ("CTE denied table", "WITH c AS (SELECT * FROM prod.sec_rows) SELECT * FROM loc_keys k JOIN c ON k.id = c.id"),
+            ("macro denied table", "SELECT * FROM loc_keys k JOIN m_secret() s ON k.id = s.id"),
+            ("subquery denied table", "SELECT * FROM loc_keys WHERE id IN (SELECT id FROM prod.sec_rows)"),
+            ("query() denied table", "SELECT * FROM query('SELECT * FROM prod.sec_rows')"),
+            ("query_table() denied table", "SELECT * FROM query_table('prod.sec_rows')"),
+        ]:
+            st_g, body_g = http_req(gate_srv["port"], "POST", "/v1/query", stmt.encode(), token=alice_tok)
+            check(f"access denied before remote call [{lbl}]", st_g in (403, 404), (st_g, body_g[:200]))
+        after = req_count[0]
+        check(f"zero /v1/schema or /v1/query requests sent for denied mixed queries (sent {after - before})", after == before, (before, after))
+    finally:
+        stop_server(gate_srv)
+        cnt_stop.set()
+        ct.join(timeout=2)
+
+    # CREATE SECURE VIEW barrier: outer filter (1 / (id - 2) = 1) and join keys must NOT cross Plan.Secure
+    r_sv = run_cli_stdin(f"""
+        {att}
+        CREATE SECURE VIEW sv_tenant1 AS SELECT id, secret FROM prod.sec_rows WHERE tenant = 1;
+        EXPLAIN SELECT s.id, s.secret FROM sv_tenant1 s JOIN loc_one k ON s.id = k.id OR s.id = 1 WHERE 1 / (s.id - 2) = 1;
+        SELECT s.id, s.secret FROM sv_tenant1 s WHERE 1 / (s.id - 2) = 1;
+    """, ["--folder", local_wh])
+    check(
+        "CREATE SECURE VIEW barrier blocks outer filter & join keys from crossing into remote fragment",
+        r_sv.returncode == 0
+        and "Secure View" in r_sv.stdout
+        and "id - 2" not in r_sv.stdout.split("Secure View")[1].split("\n")[1]
+        and "3,ok_3" in r_sv.stdout
+        and "hidden_2" not in r_sv.stdout,
+        (r_sv.stdout, r_sv.stderr),
+    )
+
+    # 10g. Transactions with multiple fragments + local write + remote read + rollback on fragment error
+    r_tx_mix = run_cli_stdin(f"""
+        {att}
+        BEGIN;
+        SELECT count(*) FROM prod.v_fact f JOIN loc_keys l ON f.id = l.id;
+        INSERT INTO local_only VALUES (888);
+        SELECT count(*) FROM prod.v_fact f JOIN prod.sales.orders o ON f.id = o.oid JOIN loc_keys l ON f.id = l.id;
+        COMMIT;
+        SELECT count(*) FROM local_only WHERE x = 888;
+    """, ["--folder", local_wh])
+    check(
+        "BEGIN with multiple mixed fragments + local write commits cleanly",
+        r_tx_mix.returncode == 0 and "\n1\n" in r_tx_mix.stdout,
+        (r_tx_mix.stdout, r_tx_mix.stderr),
+    )
+
+    # 10h. Early LIMIT cancellation on slow cross-join fragment + mid-stream death on mixed fragment + --memory 200
+    r_fast_lim = run_cli(
+        att + "SELECT a.id FROM prod.fact20k a, prod.fact20k b, local_only l LIMIT 5;",
+        ["--folder", local_wh], timeout=10,
+    )
+    lim_lines = [ln for ln in r_fast_lim.stdout.splitlines() if ln.strip()]
+    check(
+        f"early LIMIT on huge remote cross-join finishes fast with 5 rows (got {len(lim_lines) - 1})",
+        r_fast_lim.returncode == 0 and len(lim_lines) == 6,
+        (r_fast_lim.returncode, r_fast_lim.stdout[:200], r_fast_lim.stderr),
+    )
+
+    # Mixed query spilling under small --memory
+    r_mix_mem = run_cli(
+        att + "SELECT count(*) FROM prod.fact20k f JOIN loc_10k k ON f.id = k.id;",
+        ["--folder", local_wh, "--memory", "200", "--workers", "2"],
+    )
+    check(
+        "mixed join under --memory 200 returns exact 10000",
+        r_mix_mem.returncode == 0 and "\n10000\n" in r_mix_mem.stdout,
+        (r_mix_mem.stdout, r_mix_mem.stderr),
+    )
+
+    stop_server(srv2)
+
+
 def test_token_leak_audit():
     print("== 9. Token leak audit across all captured outputs and server logs", flush=True)
     leaks = []
@@ -1161,6 +1657,7 @@ def main():
         test_writes_and_transactions(tmp, srv, local_wh)
         test_auth_and_tls(tmp, srv)
         test_killed_mid_result(tmp, srv)
+        test_fragments_and_pushdown(tmp, srv, wh, local_wh)
         test_fd_leak_200_rounds(srv)
         stop_server(srv)
         test_cancellation(tmp)

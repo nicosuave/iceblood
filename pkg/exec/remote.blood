@@ -1,0 +1,869 @@
+/// Streaming remote query execution as a first-class pipeline source ([[Source.Remote]]).
+///
+/// Shares the `std.hot` connection pool with `pkg/engine`, drives multi-stream HTTP/Arrow IPC
+/// queries in parallel across workers (or in round-robin batch order when order matters),
+/// keeps wire string dictionaries intact, applies TCP backpressure by decoding one batch per
+/// worker turn, and cancels unfinished remote queries within ~20 ms on LIMIT, error, or stop.
+namespace exec
+
+/// Connected client and its cached `/v1/server` capabilities.
+pub struct LiveServer {
+    pub conn: client.Client,
+    pub info: client.ServerInfo,
+}
+
+/// Linear container stored in `std.hot` (0 or 1 live connection).
+pub struct ServerSlot {
+    priv live: Vec<LiveServer>,
+}
+
+/// Outcome of attempting to lease a pooled server connection slot.
+pub enum SlotLease {
+    Claimed { lease: std.hot.BoxLease<ServerSlot>, live: LiveServer }
+    Busy
+    Invalid
+}
+
+/// Closes a [[LiveServer]] cleanly, consuming its linear [[client.Client]].
+pub fn drop_live_server(move ls: LiveServer) needs { std.sys.Net, std.sys.Poll } {
+    let LiveServer { conn, .. } = move ls
+    conn.close()
+}
+
+/// Stores `ls` in a new shared `std.hot` slot and returns its handle, or `.None` if the slot table is full.
+pub fn create_server_slot(move ls: LiveServer) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let live: Vec<LiveServer> = Vec.new_linear<LiveServer>()
+    live.push_linear(move ls)
+    match std.hot.try_box_new_shared<ServerSlot>(ServerSlot { live: move live }) {
+        .Ok(h) => .Some(h)
+        .Err(back) => {
+            let ServerSlot { live: rem } = move back
+            rem.drain_with(drop_live_server)
+            .None
+        }
+    }
+}
+
+/// Attempts to lease `slot` without blocking.
+pub fn try_lease_server_slot(slot: u64) -> SlotLease needs { std.sys.Net, std.sys.Poll } {
+    if slot == 0 { return .Invalid }
+    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
+    match move (std.hot.try_box_lease<ServerSlot>(slot, key)) {
+        .Claimed { value: held } => {
+            let (lease, box_val) = move held
+            let ServerSlot { live } = move box_val
+            if live.try_pop() is .Some(ls) {
+                live.drain_with(drop_live_server)
+                return .Claimed { lease: move lease, live: move ls }
+            }
+            live.drain_with(drop_live_server)
+            std.hot.box_retire(move lease)
+            .Invalid
+        }
+        .Busy => .Busy
+        .Invalid => .Invalid
+    }
+}
+
+/// Leases an already-connected server by its `std.hot` handle.
+pub fn lease_server_slot(slot: u64) -> Option<(std.hot.BoxLease<ServerSlot>, LiveServer)> needs { std.sys.Net, std.sys.Poll } {
+    match move try_lease_server_slot(slot) {
+        .Claimed { lease, live } => .Some((move lease, move live))
+        .Busy | .Invalid => .None
+    }
+}
+
+/// Returns `ls` to its `std.hot` slot for reuse by subsequent statements or fragments.
+pub fn restore_server_lease(move lease: std.hot.BoxLease<ServerSlot>, move ls: LiveServer) {
+    let live: Vec<LiveServer> = Vec.new_linear<LiveServer>()
+    live.push_linear(move ls)
+    std.hot.box_restore(move lease, ServerSlot { live: move live })
+}
+
+/// Closes and retires a `std.hot` server slot if still live. Idempotent across copies of `Lake`.
+pub fn close_server_slot(slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if slot == 0 { return }
+    let key: std.hot.BoxKey<ServerSlot> = std.hot.box_key<ServerSlot>()
+    if move (std.hot.try_box_lease<ServerSlot>(slot, key)) is .Claimed { value: held } {
+        let (lease, box_val) = move held
+        let ServerSlot { live } = move box_val
+        live.drain_with(drop_live_server)
+        std.hot.box_retire(move lease)
+    }
+}
+
+/// Execution metrics and wire schema metadata recorded when a [[RemoteSource]] runs.
+pub struct RemoteStats {
+    pub server: str = "",
+    pub sql: str = "",
+    pub rows: u64 = 0,
+    pub bytes: u64 = 0,
+    pub first_row_ns: u64 = 0,
+    pub total_ns: u64 = 0,
+    pub estimated_rows: Option<u64> = .None,
+    pub exact_rows: Option<i64> = .None,
+    pub names: Vec<str> = [],
+    pub types: Vec<Type> = [],
+    pub shapes: Vec<Vec<tabular.Part>> = [],
+    pub enums: Vec<Vec<str>> = [],
+    pub said: Vec<str> = [],
+    pub keys_sent: bool = false,
+    pub keys_count: u64 = 0,
+}
+
+/// Parameters for a streaming remote query pipeline source.
+pub struct RemoteSource {
+    pub server: str,
+    pub config: client.Config,
+    pub pool_slot: u64 = 0,
+    pub sql: str,
+    pub parameters: Vec<u8> = [],
+    pub transaction: str = "",
+    pub ids: Vec<u64>,
+    pub types: Vec<Type>,
+    /// Whether ENUM, TIMETZ, TIME_NS, UHUGEINT and BIGNUM stay as wire text (`true` for whole statements, `false` for fragments).
+    pub told: bool = false,
+    /// Whether row order from the server must be preserved (disables parallel per-stream workers).
+    pub ordered: bool = false,
+    pub max_streams: u64 = 8,
+    pub sql_types: bool = true,
+    pub keys_sent: bool = false,
+    pub keys_count: u64 = 0,
+}
+
+/// Takes all remote execution stats recorded on `cx` so far.
+pub fn Context.take_remote_stats(mut cx: Context) -> Vec<RemoteStats> {
+    std.mem.take(mut cx.remote_stats)
+}
+
+/// Records a remote execution stats entry (used when dynamic join-key pushdown short-circuits to 0 rows).
+pub fn Context.record_remote_stats(mut cx: Context, move st: RemoteStats) {
+    cx.remote_stats.push(move st)
+}
+
+/// Holds either a leased pooled client or a freshly connected sibling client.
+priv enum HeldClient {
+    Pooled { lease: std.hot.BoxLease<ServerSlot>, live: LiveServer }
+    Fresh { conn: client.Client }
+}
+
+priv fn acquire_remote_client(rem: RemoteSource, stopped: || -> bool from {}) -> HeldClient needs { objstore.Host } fails { Error } {
+    if rem.pool_slot != 0 {
+        if rem.transaction.len() > 0 {
+            loop {
+                match move try_lease_server_slot(rem.pool_slot) {
+                    .Claimed { lease, live } => return .Pooled { lease: move lease, live: move live }
+                    .Busy => {
+                        if stopped() { fail .Scan { error: .Cancelled } }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                    }
+                    .Invalid => fail .Remote { server: rem.server.clone(), error: client.Error.new(.Io, "attached server ${rem.server} connection is closed") }
+                }
+            }
+        }
+        if move try_lease_server_slot(rem.pool_slot) is .Claimed { lease, live } {
+            return .Pooled { lease: move lease, live: move live }
+        }
+    }
+    let (conn, _): (client.Client, client.ServerInfo) = client.Client.connect_interruptible(rem.config, stopped) catch { e => {
+        fail .Remote { server: rem.server.clone(), error: e }
+    } }
+    .Fresh { conn: move conn }
+}
+
+/// Formats SQL display types from [[ArrowReader]] schema metadata.
+pub fn format_said_types(types: [Type], shapes: [Vec<tabular.Part>], enums: [Vec<str>]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(types.len())
+    for t in types {
+        let s: str = match t {
+            .Nested(k) => part_name(shapes[k.to_u64()], 0),
+            .Enum(k) => "ENUM(${std.text.join(["'${n.replace("'", "''")}'" for n in enums[k.to_u64()]], ", ")})",
+            _ => t.name(),
+        }
+        out.push(move s)
+    }
+    out
+}
+
+/// Opens `ArrowReader` from a schema message, returning `(reader, names, types, shapes, enums, said)`.
+priv fn open_arrow_reader(schema_bytes: [u8], told: bool) -> (ArrowReader, Vec<str>, Vec<Type>, Vec<Vec<tabular.Part>>, Vec<Vec<str>>, Vec<str>) fails { Error } {
+    if told {
+        let typed: ArrowReader = ArrowReader.start(schema_bytes, false)?
+        let (_, raw_types, raw_shapes) = typed.columns()
+        let raw_enums: Vec<Vec<str>> = typed.enums()
+        let said: Vec<str> = format_said_types(raw_types, raw_shapes, raw_enums)
+        let reader: ArrowReader = ArrowReader.start(schema_bytes, true)?
+        let (names, types, shapes) = reader.columns()
+        return (move reader, move names, move types, move shapes, move raw_enums, move said)
+    }
+    let reader: ArrowReader = ArrowReader.start(schema_bytes, false)?
+    let (names, types, shapes) = reader.columns()
+    let enums: Vec<Vec<str>> = reader.enums()
+    let said: Vec<str> = format_said_types(types, shapes, enums)
+    (move reader, move names, move types, move shapes, move enums, move said)
+}
+
+/// Whether `p` reads a remote source and has an operator that might hit a 128-bit key; setting `cx.words = true`
+/// upfront ensures a remote stream never has to restart after rows were consumed.
+pub fn remote_needs_wide_keys(p: Pipeline) -> bool {
+    if !(p.source is .Remote(_)) { return false }
+    if p.finish is .Aggregate { keys, .. } && keys.len() > 0 { return true }
+    p.steps.any(|s: Step| -> bool { s is .Join { join } && join.keys.probe.len() > 0 })
+}
+
+/// Runs a pipeline whose source is [[Source.Remote]], including hash-partitioned join spill when needed.
+pub fn run_remote_cut(mut cx: Context, p: Pipeline, cut: Option<Cut>, pool: objstore.Pool, outlet: Option<view Outlet> = .None) -> Vec<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    cx.make_dir()?
+    cx.make_room(p)?
+    if cx.join_apart(p) is .Some(i) {
+        cx.in_pieces = false
+        let (built, keys) = cx.split_build(p, i)?
+        let (first, by) = cx.before_join(p, i, built.len(), keys)?
+        cx.keep_pieces(p, i, built, first, cut, outlet is .Some(_))?
+        let paused: u64 = cx.pause_result_limit()
+        let got: Result<Vec<u64>, Error> = try run_remote_cut(mut cx, first, by, pool)
+        cx.resume_result_limit(paused)
+        let made: Vec<u64> = got?
+        return cx.join_pieces(p, i, built, made, cut, flags_of(pool), outlet)?
+    }
+    cx.load_builds(p)?
+    let (from, stop) = stretch(p)?
+    let paused: u64 = if from > 0 { cx.pause_result_limit() } else { 0 }
+    let wide: bool = remote_needs_wide_keys(p) || (if outlet is .Some(o) { o.starts_wide(p) } else { false }) || cx.has_large_key(p)
+    let set_wide: bool = !cx.words && wide
+    if set_wide { cx.words = true }
+    let got_ws: Result<Vec<Worker>, Error> = try cx.run_remote_once(p, stop, if from == 0 { cut.clone() } else { .None }, flags_of(pool), if from == 0 { outlet } else { .None })
+    if set_wide { cx.words = false }
+    if from > 0 { cx.resume_result_limit(paused) }
+    let ws: Vec<Worker> = got_ws?
+    end_stretch(mut cx, p, from, move ws, cut, flags_of(pool), outlet)?
+}
+
+priv fn Context.run_remote_once(mut cx: Context, p: Pipeline, stop: u64, cut: Option<Cut>, flags: Flags, outlet: Option<view Outlet>) -> Vec<Worker>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let .Remote(rem) = p.source else { fail wrong("a remote source was expected") }
+    cx.begin_for(p, stop, cut, flags.halt, outlet)?
+    cx.init_shared_buckets()
+    cx.share_told()
+    cx.share_values()
+    let sets: DistinctSets = DistinctSets.new(cx, [0])
+    let r: Result<Vec<Worker>, Error> = try {
+        let goal: Goal = new_goal()
+        let (ws, st): (Vec<Worker>, RemoteStats) = cx.run_remote_branch(rem, 0, flags, sets, outlet, .Some(goal))
+        let Goal { cutoff, top_keys, .. } = move goal
+        let _ = cutoff.into_inner()
+        let _ = top_keys.into_inner()
+        cx.remote_stats.push(move st)
+        check_all(ws)?
+        cx.tally(ws, sets)
+        sets.ledgers[0].settle(mut cx, 0, mut ws)
+        sets.settle(mut cx, 0, mut ws)?
+        move ws
+    }
+    sets.close()
+    cx.told = []
+    if r is .Err(_) { cx.clear_shared_buckets() }
+    r?
+}
+
+/// Runs a standalone whole-statement remote query (whose column names and types are not known until the server
+/// sends its Arrow schema message) through the exact same streaming execution engine as [[Source.Remote]].
+/// Returns `(table_id, column_ids, stats)`.
+pub fn run_remote_query(mut cx: Context, rem: RemoteSource, pool: objstore.Pool, outlet: Option<view Outlet> = .None, flow: Option<view std.sync.Shared<Flow>> = .None) -> (u64, Vec<u64>, RemoteStats)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let flags: Flags = flags_of(pool)
+    let start_ns: u64 = std.perf.now_ns()
+    let hc: HeldClient = acquire_remote_client(rem, || is_set(flags.halt) || is_set(cx.result_over))?
+    match move hc {
+        .Pooled { lease, live } => {
+            let res: Result<(u64, Vec<u64>, RemoteStats), Error> = try run_remote_query_on(mut cx, rem, mut live.conn, flags, outlet, flow, start_ns)
+            restore_server_lease(move lease, move live)
+            res?
+        }
+        .Fresh { conn } => {
+            let res: Result<(u64, Vec<u64>, RemoteStats), Error> = try run_remote_query_on(mut cx, rem, mut conn, flags, outlet, flow, start_ns)
+            conn.close()
+            res?
+        }
+    }
+}
+
+priv fn has_nested_hugeint(types: [Type], shapes: [Vec<tabular.Part>]) -> bool {
+    for t in types {
+        if t is .Nested(k) && shapes[k.to_u64()].any(|p: tabular.Part| -> bool { p.detail == "HUGEINT" }) { return true }
+    }
+    false
+}
+
+priv fn run_remote_query_on(mut cx: Context, rem: RemoteSource, mut conn: client.Client, flags: Flags, outlet: Option<view Outlet>, flow: Option<view std.sync.Shared<Flow>>, start_ns: u64) -> (u64, Vec<u64>, RemoteStats)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let qid: str = client.new_query_id() catch { e => fail .Remote { server: rem.server.clone(), error: e } }
+    let opts = client.QueryOptions {
+        max_streams: std.num.max(rem.max_streams, 1),
+        transaction: rem.transaction.clone(),
+        sql_types: rem.sql_types,
+    }
+    let q: client.Query = conn.query_until(rem.sql, rem.parameters, qid, opts, || is_set(flags.halt) || is_set(cx.result_over)) catch { e => {
+        fail .Remote { server: rem.server.clone(), error: e }
+    } }
+    let est_rows: Option<u64> = q.estimated_rows
+    let exact_rows: Option<i64> = q.rows
+    let first_res: Result<Option<client.Message>, client.Error> = try q.next_until(mut conn, || is_set(flags.halt) || is_set(cx.result_over))
+    let first_msg: client.Message = match move first_res {
+        .Ok(.Some(m)) if m.kind == .Schema => move m
+        .Ok(_) => {
+            conn.finish(move q)
+            fail .Remote { server: rem.server.clone(), error: client.Error.new(.Internal, "the result from ${rem.server} didn't start with a schema") }
+        }
+        .Err(ce) => {
+            conn.finish(move q)
+            fail .Remote { server: rem.server.clone(), error: ce }
+        }
+    }
+    let opened: Result<(ArrowReader, Vec<str>, Vec<Type>, Vec<Vec<tabular.Part>>, Vec<Vec<str>>, Vec<str>), Error> = try open_arrow_reader(first_msg.bytes.view_of(), rem.told)
+    let (reader, names, types, shapes, enums, said) = match move opened {
+        .Ok(x) => move x
+        .Err(e) => {
+            conn.finish(move q)
+            fail e
+        }
+    }
+    if outlet is .None && flow is .Some(f) && !rem.ordered && !has_nested_hugeint(types, shapes) {
+        let heading = Heading { names: names.clone(), types: types.clone(), said: said.clone(), shapes: shapes.clone() }
+        f.with(|x: Flow| {
+            x.head(heading)
+            x.open()
+        })
+        if (try Outlet.to_flow(f, names.len())) is .Ok(o) {
+            let res: Result<(u64, Vec<u64>, RemoteStats), Error> = try run_remote_query_body(mut cx, rem, mut conn, move q, move reader, flags, .Some(o), start_ns, est_rows, exact_rows, move names, move types, move shapes, move enums, move said)
+            o.close()
+            return res?
+        }
+    }
+    run_remote_query_body(mut cx, rem, mut conn, move q, move reader, flags, outlet, start_ns, est_rows, exact_rows, move names, move types, move shapes, move enums, move said)?
+}
+
+priv fn run_remote_query_body(
+    mut cx: Context,
+    rem: RemoteSource,
+    mut conn: client.Client,
+    move q: client.Query,
+    move reader: ArrowReader,
+    flags: Flags,
+    outlet: Option<view Outlet>,
+    start_ns: u64,
+    est_rows: Option<u64>,
+    exact_rows: Option<i64>,
+    move names: Vec<str>,
+    move types: Vec<Type>,
+    move shapes: Vec<Vec<tabular.Part>>,
+    move enums: Vec<Vec<str>>,
+    move said: Vec<str>,
+) -> (u64, Vec<u64>, RemoteStats) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let ids: Vec<u64> = [c for c in 0..names.len()]
+    cx.shapes = shapes.clone()
+    let bound_rem: RemoteSource = RemoteSource { ids: ids.clone(), types: types.clone(), ..rem.clone() }
+    let p = Pipeline { source: .Remote(bound_rem), steps: [], finish: .Collect { ids: ids.clone() } }
+    let prep: Result<(), Error> = try {
+        cx.make_dir()?
+        cx.begin_for(p, 0, .None, flags.halt, outlet)?
+    }
+    if prep is .Err(e) {
+        conn.finish(move q)
+        fail e
+    }
+    cx.init_shared_buckets()
+    cx.share_told()
+    cx.share_values()
+    let sets: DistinctSets = DistinctSets.new(cx, [0])
+    let goal: Goal = new_goal()
+    let (ws, st): (Vec<Worker>, RemoteStats) = cx.drive_remote_opened(rem, mut conn, move q, move reader, 0, flags, sets, outlet, .Some(goal), start_ns, est_rows, exact_rows, move names, move types, move shapes, move enums, move said)
+    let Goal { cutoff, top_keys, .. } = move goal
+    let _ = cutoff.into_inner()
+    let _ = top_keys.into_inner()
+    let fin: Result<u64, Error> = try {
+        check_all(ws)?
+        cx.tally(ws, sets)
+        sets.ledgers[0].settle(mut cx, 0, mut ws)
+        sets.settle(mut cx, 0, mut ws)?
+        if outlet is .Some(o) { cx.hand_last(mut ws, o) }
+        cx.finish(move ws)?[0]
+    }
+    sets.close()
+    cx.told = []
+    if fin is .Err(_) { cx.clear_shared_buckets() }
+    let table: u64 = fin?
+    (table, move ids, move st)
+}
+
+/// Runs program `branch` over `rem` on a single branch (called by both [[run_remote_once]] and [[branches]]).
+pub fn Context.run_remote_branch(cx: Context, rem: RemoteSource, branch: u64, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet>, goal: Option<view Goal>) -> (Vec<Worker>, RemoteStats)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    let start_ns: u64 = std.perf.now_ns()
+    let hc_res: Result<HeldClient, Error> = try acquire_remote_client(rem, || is_set(flags.halt) || is_set(cx.result_over))
+    let hc: HeldClient = match move hc_res {
+        .Ok(h) => move h
+        .Err(e) => {
+            let w: Worker = Worker.new(cx, branch)
+            w.stop(e)
+            return ([move w], RemoteStats { server: rem.server.clone(), sql: rem.sql.clone(), keys_sent: rem.keys_sent, keys_count: rem.keys_count })
+        }
+    }
+    match move hc {
+        .Pooled { lease, live } => {
+            let out: (Vec<Worker>, RemoteStats) = cx.run_remote_on_conn(rem, mut live.conn, branch, flags, sets, outlet, goal, start_ns)
+            restore_server_lease(move lease, move live)
+            out
+        }
+        .Fresh { conn } => {
+            let out: (Vec<Worker>, RemoteStats) = cx.run_remote_on_conn(rem, mut conn, branch, flags, sets, outlet, goal, start_ns)
+            conn.close()
+            out
+        }
+    }
+}
+
+priv fn Context.run_remote_on_conn(cx: Context, rem: RemoteSource, mut conn: client.Client, branch: u64, flags: Flags, sets: DistinctSets, outlet: Option<view Outlet>, goal: Option<view Goal>, start_ns: u64) -> (Vec<Worker>, RemoteStats)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    let qid_res: Result<str, client.Error> = try client.new_query_id()
+    let qid: str = match move qid_res {
+        .Ok(id) => move id
+        .Err(e) => {
+            let w: Worker = Worker.new(cx, branch)
+            w.stop(.Remote { server: rem.server.clone(), error: e })
+            return ([move w], RemoteStats { server: rem.server.clone(), sql: rem.sql.clone(), keys_sent: rem.keys_sent, keys_count: rem.keys_count })
+        }
+    }
+    let opts = client.QueryOptions {
+        max_streams: std.num.max(rem.max_streams, 1),
+        transaction: rem.transaction.clone(),
+        sql_types: rem.sql_types,
+    }
+    let q_res: Result<client.Query, client.Error> = try conn.query_until(rem.sql, rem.parameters, qid, opts, || is_set(flags.halt) || is_set(cx.result_over))
+    let q: client.Query = match move q_res {
+        .Ok(q) => move q
+        .Err(e) => {
+            let w: Worker = Worker.new(cx, branch)
+            w.stop(.Remote { server: rem.server.clone(), error: e })
+            return ([move w], RemoteStats { server: rem.server.clone(), sql: rem.sql.clone(), keys_sent: rem.keys_sent, keys_count: rem.keys_count })
+        }
+    }
+    let est_rows: Option<u64> = q.estimated_rows
+    let exact_rows: Option<i64> = q.rows
+    let first_res: Result<Option<client.Message>, client.Error> = try q.next_until(mut conn, || is_set(flags.halt) || is_set(cx.result_over))
+    let first_msg: client.Message = match move first_res {
+        .Ok(.Some(m)) if m.kind == .Schema => move m
+        .Ok(_) => {
+            conn.finish(move q)
+            let w: Worker = Worker.new(cx, branch)
+            w.stop(.Remote { server: rem.server.clone(), error: client.Error.new(.Internal, "the result from ${rem.server} didn't start with a schema") })
+            return ([move w], RemoteStats { server: rem.server.clone(), sql: rem.sql.clone(), keys_sent: rem.keys_sent, keys_count: rem.keys_count })
+        }
+        .Err(ce) => {
+            conn.finish(move q)
+            let w: Worker = Worker.new(cx, branch)
+            w.stop(.Remote { server: rem.server.clone(), error: ce })
+            return ([move w], RemoteStats { server: rem.server.clone(), sql: rem.sql.clone(), keys_sent: rem.keys_sent, keys_count: rem.keys_count })
+        }
+    }
+    let opened: Result<(ArrowReader, Vec<str>, Vec<Type>, Vec<Vec<tabular.Part>>, Vec<Vec<str>>, Vec<str>), Error> = try open_arrow_reader(first_msg.bytes.view_of(), rem.told)
+    let (reader, names, types, shapes, enums, said) = match move opened {
+        .Ok(x) => move x
+        .Err(e) => {
+            conn.finish(move q)
+            let w: Worker = Worker.new(cx, branch)
+            w.stop(e)
+            return ([move w], RemoteStats { server: rem.server.clone(), sql: rem.sql.clone(), keys_sent: rem.keys_sent, keys_count: rem.keys_count })
+        }
+    }
+    if rem.ids.len() > 0 && names.len() != rem.ids.len() {
+        conn.finish(move q)
+        let w: Worker = Worker.new(cx, branch)
+        w.stop(wrong("remote query on ${rem.server} returned ${names.len()} columns, expected ${rem.ids.len()}"))
+        return ([move w], RemoteStats { server: rem.server.clone(), sql: rem.sql.clone(), keys_sent: rem.keys_sent, keys_count: rem.keys_count })
+    }
+    cx.drive_remote_opened(rem, mut conn, move q, move reader, branch, flags, sets, outlet, goal, start_ns, est_rows, exact_rows, move names, move types, move shapes, move enums, move said)
+}
+
+/// Drives an opened `(Query, ArrowReader)` into `exec.Worker`s, either in parallel per-stream mode or
+/// single-worker ordered mode.
+priv fn Context.drive_remote_opened(
+    cx: Context,
+    rem: RemoteSource,
+    mut conn: client.Client,
+    move q: client.Query,
+    move reader: ArrowReader,
+    branch: u64,
+    flags: Flags,
+    sets: DistinctSets,
+    outlet: Option<view Outlet>,
+    goal: Option<view Goal>,
+    start_ns: u64,
+    est_rows: Option<u64>,
+    exact_rows: Option<i64>,
+    move names: Vec<str>,
+    move types: Vec<Type>,
+    move shapes: Vec<Vec<tabular.Part>>,
+    move enums: Vec<Vec<str>>,
+    move said: Vec<str>,
+) -> (Vec<Worker>, RemoteStats) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let n_streams: u64 = q.streams_count()
+    let keep_order: bool = rem.ordered || cx.progs[branch].in_order() || (outlet is .Some(o) && o.keeps_order())
+    let parallel: bool = !keep_order && n_streams > 1 && cx.workers > 1
+    let (ws, total_rows, total_bytes, first_row_ns): (Vec<Worker>, u64, u64, u64) = if parallel {
+        cx.drive_remote_parallel(rem, mut conn, move q, move reader, branch, flags, sets, outlet, goal, start_ns)
+    } else {
+        cx.drive_remote_ordered(rem, mut conn, move q, move reader, branch, flags, sets, outlet, goal, start_ns)
+    }
+    let st = RemoteStats {
+        server: rem.server.clone(),
+        sql: rem.sql.clone(),
+        rows: total_rows,
+        bytes: total_bytes,
+        first_row_ns: first_row_ns,
+        total_ns: std.perf.now_ns() - start_ns,
+        estimated_rows: est_rows,
+        exact_rows: exact_rows,
+        names: move names,
+        types: move types,
+        shapes: move shapes,
+        enums: move enums,
+        said: move said,
+        keys_sent: rem.keys_sent,
+        keys_count: rem.keys_count,
+    }
+    (move ws, move st)
+}
+
+/// Remaps per-stream `ArrowReader` nested shape indices to the query's `cx.shapes` indices in `expected`.
+priv fn remap_nested_types(mut rows: Rows, expected: [Type]) {
+    if expected.len() != rows.cols.len() { return }
+    for i in 0..expected.len() {
+        if expected[i] is .Nested(_) && rows.cols[i].typ is .Nested(_) {
+            rows.cols[i].typ = expected[i]
+        }
+    }
+}
+
+/// Ordered single-worker streaming decode using `Query.next_until` (preserves server row order).
+priv fn Context.drive_remote_ordered(
+    cx: Context,
+    rem: RemoteSource,
+    mut conn: client.Client,
+    move q: client.Query,
+    move reader: ArrowReader,
+    branch: u64,
+    flags: Flags,
+    sets: DistinctSets,
+    outlet: Option<view Outlet>,
+    goal: Option<view Goal>,
+    start_ns: u64,
+) -> (Vec<Worker>, u64, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let total_rows: u64 = 0
+    let total_bytes: u64 = 0
+    let first_row_ns: u64 = 0
+    let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    let line_up: bool = outlet is .Some(o) && o.lines_up(cx.progs[branch])
+    let ws: Vec<Worker> = cx.with_spill_workers(|spill: Option<view SpillOut>| -> Vec<Worker> {
+        let w: Worker = Worker.new(cx, branch)
+        let stretch_idx: u64 = 0
+        while w.error is .None {
+            if goal is .Some(g) && has_enough(cx.progs[branch], g.rows) { break }
+            let next_res: Result<Option<client.Message>, client.Error> = try q.next_until(mut conn, || is_set(flags.halt) || is_set(cx.result_over))
+            let msg: client.Message = match move next_res {
+                .Ok(.Some(m)) => move m
+                .Ok(.None) => break
+                .Err(ce) => {
+                    w.stop(.Remote { server: rem.server.clone(), error: ce })
+                    break
+                }
+            }
+            match msg.kind {
+                .Schema => {}
+                .Dictionary => {
+                    if (try reader.dictionary(msg.bytes.view_of(), msg.stream)) is .Err(ae) {
+                        w.stop(ae)
+                        break
+                    }
+                }
+                .Batch => {
+                    let decoded: Result<(Rows, Vec<parquet.StrTable>), Error> = try reader.batch(msg.bytes.view_of(), msg.stream)
+                    let (b_rows, b_dicts) = match move decoded {
+                        .Ok(x) => move x
+                        .Err(ae) => {
+                            w.stop(ae)
+                            break
+                        }
+                    }
+                    let bn: u64 = b_rows.n
+                    if bn == 0 { continue }
+                    remap_nested_types(mut b_rows, rem.types)
+                    if first_row_ns == 0 { first_row_ns = std.perf.now_ns() - start_ns }
+                    total_rows += bn
+                    w.chunk = move b_rows
+                    w.stretch = stretch_idx
+                    stretch_idx += 1
+                    w.renumbered(cx)
+                    w.run_rows(cx, flags.halt, flags.tight, sets, none, b_dicts, [], 0, bn, outlet, spill, goal)
+                    if line_up {
+                        if outlet is .Some(o) {
+                            w.leave_run(cx, o)
+                            if !o.settle(w.branch, stretch_idx, 1, false) || !o.relieve() {
+                                w.stop(.Disk { what: "the rows can't be written" })
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let all: Vec<Worker> = [move w]
+        let left: Vec<Parcel> = take_aside(mut all)
+        if left.len() > 0 { all = cx.clear_yard(left, move all, flags.halt, flags.tight, sets, outlet, spill) }
+        cx.end_line(outlet, branch, mut all)
+        move all
+    })
+    total_bytes = q.bytes()
+    conn.finish(move q)
+    (move ws, total_rows, total_bytes, first_row_ns)
+}
+
+/// Parallel multi-stream decode: each stream runs its own socket poll, Arrow decode, and `exec.Worker`.
+priv fn Context.drive_remote_parallel(
+    cx: Context,
+    rem: RemoteSource,
+    mut conn: client.Client,
+    move q: client.Query,
+    move base_reader: ArrowReader,
+    branch: u64,
+    flags: Flags,
+    sets: DistinctSets,
+    outlet: Option<view Outlet>,
+    goal: Option<view Goal>,
+    start_ns: u64,
+) -> (Vec<Worker>, u64, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let split_res: Result<(str, Option<i64>, Option<u64>, Vec<client.StreamReader>), client.Error> = try q.split()
+    match move split_res {
+        .Err(ce) => {
+            let w: Worker = Worker.new(cx, branch)
+            w.stop(.Remote { server: rem.server.clone(), error: ce })
+            ([move w], 0, 0, 0)
+        }
+        .Ok(parts) => {
+            let (qid, _, _, readers) = move parts
+            cx.drive_split_readers(rem, mut conn, move qid, move readers, move base_reader, branch, flags, sets, outlet, goal, start_ns)
+        }
+    }
+}
+
+priv fn Context.drive_split_readers(
+    cx: Context,
+    rem: RemoteSource,
+    mut conn: client.Client,
+    move qid: str,
+    move readers: Vec<client.StreamReader>,
+    move base_reader: ArrowReader,
+    branch: u64,
+    flags: Flags,
+    sets: DistinctSets,
+    outlet: Option<view Outlet>,
+    goal: Option<view Goal>,
+    start_ns: u64,
+) -> (Vec<Worker>, u64, u64, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let n_streams: u64 = readers.len_linear()
+    let inbox: std.sync.Mutex<Vec<client.StreamReader>> = std.sync.Mutex.new(move readers)
+    let outbox: std.sync.Mutex<Vec<client.StreamReader>> = std.sync.Mutex.new(Vec.new_linear<client.StreamReader>())
+    let stream_err: std.sync.Mutex<Option<client.Error>> = std.sync.Mutex.new(.None)
+    let stop_local: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let total_rows: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let first_row_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let cap: u64 = if cx.workers < 2 { 0 } else { std.num.min(YARD_BYTES, cx.disk.memory / 16) / std.num.max(n_streams, 1) }
+
+    let ws: Vec<Worker> = cx.with_spill_workers(|spill: Option<view SpillOut>| -> Vec<Worker> {
+        let done: Vec<Worker> = std.tasks.run_workers<Worker>(n_streams, |_k: u64| -> Worker {
+            let w: Worker = Worker.new(cx, branch)
+            w.aside_cap = cap
+            let sr_opt: Option<client.StreamReader> = inbox.with(|mut v: Vec<client.StreamReader>| -> Option<client.StreamReader> { v.try_pop() })
+            let .Some(sr) = move sr_opt else { return move w }
+            let reader: ArrowReader = base_reader.clone()
+            let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+            let stretch_idx: u64 = 0
+            while w.error is .None {
+                if goal is .Some(g) && has_enough(cx.progs[branch], g.rows) {
+                    stop_local.store(true, .Relaxed)
+                    break
+                }
+                if stop_local.load(.Relaxed) { break }
+                let next_res: Result<Option<client.Message>, client.Error> = try sr.next_until(|| is_set(flags.halt) || is_set(cx.result_over) || is_set(stop_local))
+                let msg: client.Message = match move next_res {
+                    .Ok(.Some(m)) => move m
+                    .Ok(.None) => break
+                    .Err(ce) => {
+                        let was_limit: bool = ce.kind == .Cancelled && (goal is .Some(g) && has_enough(cx.progs[branch], g.rows))
+                        if !was_limit && !stop_local.load(.Relaxed) {
+                            stop_local.store(true, .Relaxed)
+                            stream_err.with(|mut slot: Option<client.Error>| {
+                                if slot is .None { slot = .Some(ce.clone()) }
+                            })
+                        }
+                        break
+                    }
+                }
+                match msg.kind {
+                    .Schema => {}
+                    .Dictionary => {
+                        if (try reader.dictionary(msg.bytes.view_of(), msg.stream)) is .Err(ae) {
+                            stop_local.store(true, .Relaxed)
+                            w.stop(ae)
+                            break
+                        }
+                    }
+                    .Batch => {
+                        let decoded: Result<(Rows, Vec<parquet.StrTable>), Error> = try reader.batch(msg.bytes.view_of(), msg.stream)
+                        let (b_rows, b_dicts) = match move decoded {
+                            .Ok(x) => move x
+                            .Err(ae) => {
+                                stop_local.store(true, .Relaxed)
+                                w.stop(ae)
+                                break
+                            }
+                        }
+                        let bn: u64 = b_rows.n
+                        if bn == 0 { continue }
+                        remap_nested_types(mut b_rows, rem.types)
+                        if first_row_ns.load(.Relaxed) == 0 {
+                            let dt: u64 = std.num.max(std.perf.now_ns() - start_ns, 1)
+                            let _ = first_row_ns.compare_exchange(0u64, dt, .Relaxed, .Relaxed)
+                        }
+                        let _ = total_rows.fetch_add(bn, .Relaxed)
+                        w.chunk = move b_rows
+                        w.stretch = stretch_idx
+                        stretch_idx += 1
+                        w.renumbered(cx)
+                        w.run_rows(cx, flags.halt, flags.tight, sets, none, b_dicts, [], 0, bn, outlet, spill, goal)
+                        if w.error is .Some(_) {
+                            stop_local.store(true, .Relaxed)
+                            break
+                        }
+                        if goal is .Some(g) && has_enough(cx.progs[branch], g.rows) {
+                            stop_local.store(true, .Relaxed)
+                            break
+                        }
+                    }
+                }
+            }
+            outbox.with(|mut v: Vec<client.StreamReader>| { v.push_linear(move sr) })
+            move w
+        })
+        let left: Vec<Parcel> = take_aside(mut done)
+        if left.len() > 0 { done = cx.clear_yard(left, move done, flags.halt, flags.tight, sets, outlet, spill) }
+        cx.end_line(outlet, branch, mut done)
+        move done
+    })
+
+    let leftover: Vec<client.StreamReader> = inbox.into_inner()
+    let finished: Vec<client.StreamReader> = outbox.into_inner()
+    for sr in move leftover { finished.push_linear(move sr) }
+    let total_bytes: u64 = 0
+    for i in 0..finished.len_linear() { total_bytes += finished[i].bytes }
+    let err_opt: Option<client.Error> = stream_err.into_inner()
+    let explained: Option<client.Error> = if err_opt is .Some(ce) { .Some(conn.explain_cut(qid, ce)) } else { .None }
+    conn.finish_streams(qid, move finished, false)
+    if explained is .Some(ce) {
+        let already: bool = ws.any(|w: Worker| -> bool { w.error is .Some(_) })
+        if !already && ws.len() > 0 { ws[0].stop(.Remote { server: rem.server.clone(), error: ce }) }
+    }
+    (move ws, total_rows.load(.Relaxed), total_bytes, first_row_ns.load(.Relaxed))
+}
+
+/// Runs multiple remote branches in `end_together_mapped`, executing independent branches concurrently
+/// while serializing branches that share the same `(server, transaction)`.
+pub fn Context.run_remotes(
+    mut cx: Context,
+    all: Vec<Pipeline>,
+    which: Vec<u64>,
+    of: Vec<u64>,
+    flags: Flags,
+    sets: DistinctSets,
+    outlet: Option<view Outlet>,
+) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let (ws, sts) = cx.run_remotes_collect(all, which, of, flags, sets, outlet)
+    for st in move sts { cx.remote_stats.push(move st) }
+    ws
+}
+
+/// Read-only `Context` variant of [[Context.run_remotes]] so remote branches can run in a `fork` alongside local scans.
+pub fn Context.run_remotes_collect(
+    cx: Context,
+    all: Vec<Pipeline>,
+    which: Vec<u64>,
+    of: Vec<u64>,
+    flags: Flags,
+    sets: DistinctSets,
+    outlet: Option<view Outlet>,
+) -> (Vec<Worker>, Vec<RemoteStats>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    if which.len() == 0 { return ([], []) }
+    let goals: Vec<Goal> = [new_goal()]
+    for t in of { while goals.len() <= t { goals.push(new_goal()) } }
+    // Group branches that share a non-empty `(server, transaction)` so they run serially on one task.
+    let groups: Vec<Vec<u64>> = []
+    for k in 0..which.len() {
+        let b: u64 = which[k]
+        let .Remote(rem) = all[b].source else { continue }
+        if rem.transaction.len() > 0 {
+            let placed: bool = for g in mut groups {
+                let .Remote(first_rem) = all[g[0]].source else { continue }
+                if first_rem.transaction == rem.transaction && std.text.eq_ignore_ascii_case(first_rem.server, rem.server) {
+                    g.push(b)
+                    break true
+                }
+            } else { false }
+            if !placed { groups.push([b]) }
+        } else {
+            groups.push([b])
+        }
+    }
+    let out: Vec<Worker> = []
+    let stats_out: Vec<RemoteStats> = []
+    let keep_order: bool = outlet is .Some(o) && o.keeps_order()
+    if groups.len() == 1 || keep_order {
+        for g in groups {
+            for b in g {
+                let .Remote(rem) = all[b].source else { continue }
+                let (ws, st) = cx.run_remote_branch(rem, b, flags, sets, outlet, .Some(goals[of[b]]))
+                stats_out.push(move st)
+                for w in move ws { out.push(move w) }
+            }
+        }
+    } else {
+        let per_group: Vec<(Vec<Worker>, Vec<RemoteStats>)> = std.tasks.par_map<Vec<u64>, (Vec<Worker>, Vec<RemoteStats>)>(groups, |g: Vec<u64>| -> (Vec<Worker>, Vec<RemoteStats>) {
+            let gws: Vec<Worker> = []
+            let gsts: Vec<RemoteStats> = []
+            for b in g {
+                let .Remote(rem) = all[b].source else { continue }
+                let (ws, st) = cx.run_remote_branch(rem, b, flags, sets, outlet, .Some(goals[of[b]]))
+                gsts.push(move st)
+                for w in move ws { gws.push(move w) }
+            }
+            (move gws, move gsts)
+        })
+        for pair in move per_group {
+            let (ws, sts) = move pair
+            for w in move ws { out.push(move w) }
+            for st in move sts { stats_out.push(move st) }
+        }
+    }
+    for g in move goals {
+        let Goal { cutoff, top_keys, .. } = move g
+        let _ = cutoff.into_inner()
+        let _ = top_keys.into_inner()
+    }
+    (move out, move stats_out)
+}

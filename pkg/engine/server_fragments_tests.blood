@@ -1,0 +1,263 @@
+/// Unit tests for maximal single-server fragment extraction, scan filter splitting,
+/// opaque wire-typed column passthrough, shared CTE bundling, and `Plan.Secure` barriers.
+namespace engine
+
+priv fn mock_remote_table(mount: str, path: Vec<str>, col_names: Vec<str>, col_types: Vec<exec.Type>, est: Option<u64> = .Some(1000)) -> TableInfo {
+    let fields: Vec<tabular.Field> = []
+    let said: Vec<str> = []
+    for i in 0..col_names.len() {
+        let s: str = col_types[i].name()
+        fields.push(tabular.Field {
+            id: (i + 1).to_i32(),
+            name: col_names[i].clone(),
+            typ: remote_tabular_type(col_types[i]),
+            required: false,
+            initial: .Null,
+            label: s.clone(),
+        })
+        said.push(move s)
+    }
+    let full_path: Vec<str> = [mount.clone()]
+    full_path.append_cloned(path)
+    TableInfo {
+        path: move full_path,
+        table: tabular.Table {
+            location: "iceblood://$mount/${std.text.join(path, ".")}",
+            version: 2,
+            fields: move fields,
+            past: [],
+            specs: [],
+            snapshot: .None,
+            aliases: [],
+        },
+        remote: .Some(RemoteTable {
+            mount: mount.clone(),
+            path: path.clone(),
+            types: col_types.clone(),
+            said: move said,
+            shapes: [],
+            enums: [],
+            estimated_rows: est,
+        }),
+    }
+}
+
+priv fn mock_local_table(name: str, col_names: Vec<str>, col_types: Vec<tabular.Type>) -> TableInfo {
+    let fields: Vec<tabular.Field> = []
+    for i in 0..col_names.len() {
+        fields.push(tabular.Field {
+            id: (i + 1).to_i32(),
+            name: col_names[i].clone(),
+            typ: col_types[i],
+            required: false,
+            initial: .Null,
+        })
+    }
+    TableInfo {
+        path: [name.clone()],
+        table: tabular.Table {
+            location: "/tmp/$name",
+            version: 2,
+            fields: move fields,
+            past: [],
+            specs: [],
+            snapshot: .None,
+            aliases: [],
+        },
+    }
+}
+
+test "fragment extraction collapses single-server scan filter agg and top-n into one Plan.Remote" {
+    let tables: Vec<TableInfo> = [mock_remote_table("prod", ["orders"], ["id", "amt"], [.Int, .Int], .Some(50000))]
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "id", typ: .Int },
+        ColumnInfo { name: "amt", typ: .Int },
+        ColumnInfo { name: "s", typ: .Int },
+    ]
+    let scan = Plan.Scan {
+        table: 0,
+        ids: [0, 1],
+        fields: [0, 1],
+        filter: [exec.Ex.call2(.Less, .Bool, exec.Ex.int(10), exec.Ex.col(1, .Int))],
+        extra: [],
+    }
+    let agg = Plan.Aggregate {
+        input: move scan,
+        agg: AggInfo {
+            keys: [(0, exec.Ex.col(0, .Int))],
+            aggs: [exec.Agg { id: 2, kind: .Sum, arg: [exec.Ex.col(1, .Int)] }],
+        },
+    }
+    let top = Plan.Sort {
+        input: move agg,
+        keys: [exec.SortKey { id: 2, descending: true, nulls_first: false }],
+        limit: .Some(10),
+        offset: 0,
+    }
+    let s = Statement { plan: move top, output: [0, 2], names: ["id", "s"], columns: move cols, shared: [], params: [] }
+    extract_fragments(mut s, tables)
+    assert s.plan is .Remote { server, sql, ordered: true, .. } && server == "prod" && sql.contains("GROUP BY") && sql.contains("LIMIT 10")
+}
+
+test "fragment extraction splits scan filters keeping pushable predicates remote and refused predicates local" {
+    let tables: Vec<TableInfo> = [mock_remote_table("prod", ["items"], ["id", "txt"], [.Int, .Text], .Some(1000))]
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "id", typ: .Int },
+        ColumnInfo { name: "txt", typ: .Text },
+    ]
+    // Predicate 1 is pushable (`id > 5`), Predicate 2 uses `HasWords` which `plan_sql` refuses.
+    let pushable: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(5), exec.Ex.col(0, .Int))
+    let refused: exec.Ex = exec.Ex { op: .Call(.HasWords), typ: .Bool, args: [exec.Ex.col(1, .Text), exec.Ex.text("needle")] }
+    let scan = Plan.Scan {
+        table: 0,
+        ids: [0],
+        fields: [0],
+        filter: [move pushable, move refused],
+        extra: [(1, 1)],
+    }
+    let s = Statement { plan: move scan, output: [0], names: ["id"], columns: move cols, shared: [], params: [] }
+    extract_fragments(mut s, tables)
+    // Extra column 1 was promoted into the remote fragment, filtered locally, then projected back to [0].
+    assert s.plan is .Project { input: .Filter { input: .Remote { server, sql, ids, .. }, all }, items }
+        && server == "prod"
+        && sql.contains("5")
+        && ids.len() == 2
+        && all.len() == 1
+        && items.len() == 1
+}
+
+test "fragment extraction allows opaque remote columns to pass through while keeping ops on them local" {
+    let tables: Vec<TableInfo> = [mock_remote_table("prod", ["typed"], ["id", "bn"], [.Int, .Bignum], .Some(500))]
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "id", typ: .Int },
+        ColumnInfo { name: "bn", typ: .Blob },
+    ]
+    // Plain scan with filter on `id` and opaque `BIGNUM` column selected verbatim.
+    let scan = Plan.Scan {
+        table: 0,
+        ids: [0, 1],
+        fields: [0, 1],
+        filter: [exec.Ex.eq(exec.Ex.col(0, .Int), exec.Ex.int(42))],
+        extra: [],
+    }
+    let s = Statement { plan: move scan, output: [0, 1], names: ["id", "bn"], columns: move cols, shared: [], params: [] }
+    extract_fragments(mut s, tables)
+    assert s.plan is .Remote { server, sql, .. } && server == "prod" && sql.contains("42") && !sql.contains("CAST(\"q0\".\"bn\"")
+
+    // Sorting on the opaque column is refused remotely and stays local above the Remote scan.
+    let scan2 = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+    let sorted = Plan.Sort { input: move scan2, keys: [exec.SortKey { id: 1, descending: false, nulls_first: false }], limit: .None, offset: 0 }
+    let s2 = Statement { plan: move sorted, output: [0, 1], names: ["id", "bn"], columns: [ColumnInfo { name: "id", typ: .Int }, ColumnInfo { name: "bn", typ: .Blob }], shared: [], params: [] }
+    extract_fragments(mut s2, tables)
+    assert s2.plan is .Sort { input: .Remote { server, .. }, .. } && server == "prod"
+}
+
+test "fragment extraction bundles single-server shared CTE into WITH AS MATERIALIZED and splits mixed CTE" {
+    let tables: Vec<TableInfo> = [
+        mock_remote_table("prod", ["t1"], ["a"], [.Int], .Some(500)),
+        mock_local_table("loc", ["b"], [.Long]),
+    ]
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "a", typ: .Int },
+        ColumnInfo { name: "a1", typ: .Int },
+        ColumnInfo { name: "a2", typ: .Int },
+        ColumnInfo { name: "b", typ: .Int },
+    ]
+    let cte = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+    let r1 = Plan.Shared { query: 0, ids: [1], from: [0] }
+    let r2 = Plan.Shared { query: 0, ids: [2], from: [0] }
+    let join_remote = Plan.Join { left: move r1, right: move r2, join: JoinInfo { kind: .Inner, on: [exec.Ex.eq(exec.Ex.col(1, .Int), exec.Ex.col(2, .Int))] } }
+    let s = Statement { plan: move join_remote, output: [1, 2], names: ["a1", "a2"], columns: cols.clone(), shared: [cte.clone()], params: [] }
+    extract_fragments(mut s, tables)
+    assert s.plan is .Remote { server, sql, bundled, .. } && server == "prod" && sql.contains("WITH \"cte_0\" AS MATERIALIZED") && bundled == [0]
+
+    // When one reader joins a local table, the shared CTE becomes its own standalone Remote fragment.
+    let r3 = Plan.Shared { query: 0, ids: [1], from: [0] }
+    let r4 = Plan.Shared { query: 0, ids: [2], from: [0] }
+    let loc_scan = Plan.Scan { table: 1, ids: [3], fields: [0], filter: [], extra: [] }
+    let mixed = Plan.Region {
+        inner: Region {
+            parts: [move r3, move loc_scan],
+            hung: [],
+            all: [exec.Ex.eq(exec.Ex.col(1, .Int), exec.Ex.col(3, .Int))],
+            ids: [1, 3],
+        },
+    }
+    let outer = Plan.Join { left: move mixed, right: move r4, join: JoinInfo { kind: .Inner, on: [exec.Ex.eq(exec.Ex.col(1, .Int), exec.Ex.col(2, .Int))] } }
+    let s2 = Statement { plan: move outer, output: [1, 2, 3], names: ["a1", "a2", "b"], columns: move cols, shared: [move cte], params: [] }
+    extract_fragments(mut s2, tables)
+    assert !(s2.plan is .Remote { .. })
+    assert s2.shared[0] is .Remote { server, .. } && server == "prod"
+}
+
+test "fragment extraction respects Plan.Secure barrier and never merges across it" {
+    let tables: Vec<TableInfo> = [mock_remote_table("prod", ["secret_t"], ["id", "val"], [.Int, .Int], .Some(500))]
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "id", typ: .Int },
+        ColumnInfo { name: "val", typ: .Int },
+    ]
+    let inner = Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] }
+    let sec = Plan.Secure { name: "sec_v", input: move inner }
+    let outer = Plan.Filter { input: move sec, all: [exec.Ex.eq(exec.Ex.col(0, .Int), exec.Ex.int(7))] }
+    let s = Statement { plan: move outer, output: [0, 1], names: ["id", "val"], columns: move cols, shared: [], params: [] }
+    extract_fragments(mut s, tables)
+    // Outer filter stays OUTSIDE Plan.Secure; inner scan becomes Remote INSIDE Plan.Secure.
+    assert s.plan is .Filter { input: .Secure { name, input: .Remote { server, sql, .. } }, .. }
+        && name == "sec_v"
+        && server == "prod"
+        && !sql.contains("7")
+}
+
+test "fragment extraction groups connected single-server tables inside a mixed Region without cross-joining disconnected ones" {
+    let tables: Vec<TableInfo> = [
+        mock_remote_table("prod", ["a"], ["k", "v1"], [.Int, .Int], .Some(1000)),
+        mock_remote_table("prod", ["b"], ["k", "v2"], [.Int, .Int], .Some(1000)),
+        mock_local_table("loc", ["k"], [.Long]),
+    ]
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "ak", typ: .Int },
+        ColumnInfo { name: "v1", typ: .Int },
+        ColumnInfo { name: "bk", typ: .Int },
+        ColumnInfo { name: "v2", typ: .Int },
+        ColumnInfo { name: "lk", typ: .Int },
+    ]
+    // Connected: a.k = b.k AND a.k = loc.k -> a and b collapse into ONE Remote fragment!
+    let reg1 = Plan.Region {
+        inner: Region {
+            parts: [
+                Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] },
+                Plan.Scan { table: 1, ids: [2, 3], fields: [0, 1], filter: [], extra: [] },
+                Plan.Scan { table: 2, ids: [4], fields: [0], filter: [], extra: [] },
+            ],
+            hung: [],
+            all: [
+                exec.Ex.eq(exec.Ex.col(0, .Int), exec.Ex.col(2, .Int)),
+                exec.Ex.eq(exec.Ex.col(0, .Int), exec.Ex.col(4, .Int)),
+            ],
+            ids: [1, 3, 4],
+        },
+    }
+    let s1 = Statement { plan: move reg1, output: [1, 3, 4], names: ["v1", "v2", "lk"], columns: cols.clone(), shared: [], params: [] }
+    extract_fragments(mut s1, tables)
+    assert s1.plan is .Region { inner } && inner.parts.len() == 2 && inner.parts[0] is .Remote { server, sql, .. } && server == "prod" && sql.contains("INNER JOIN")
+
+    // Disconnected: a.k = loc.k AND b.k = loc.k (no direct predicate between a and b) -> TWO separate Remote fragments!
+    let reg2 = Plan.Region {
+        inner: Region {
+            parts: [
+                Plan.Scan { table: 0, ids: [0, 1], fields: [0, 1], filter: [], extra: [] },
+                Plan.Scan { table: 1, ids: [2, 3], fields: [0, 1], filter: [], extra: [] },
+                Plan.Scan { table: 2, ids: [4], fields: [0], filter: [], extra: [] },
+            ],
+            hung: [],
+            all: [
+                exec.Ex.eq(exec.Ex.col(0, .Int), exec.Ex.col(4, .Int)),
+                exec.Ex.eq(exec.Ex.col(2, .Int), exec.Ex.col(4, .Int)),
+            ],
+            ids: [1, 3, 4],
+        },
+    }
+    let s2 = Statement { plan: move reg2, output: [1, 3, 4], names: ["v1", "v2", "lk"], columns: move cols, shared: [], params: [] }
+    extract_fragments(mut s2, tables)
+    assert s2.plan is .Region { inner } && inner.parts.len() == 3 && inner.parts[0] is .Remote { .. } && inner.parts[1] is .Remote { .. }
+}

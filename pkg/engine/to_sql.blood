@@ -24,18 +24,65 @@ priv fn plan_sql(p: Plan, columns: Vec<ColumnInfo>, tables: Vec<TableInfo>, name
 
 /// Same as [[plan_sql]], returning the reason for refusal on error (used by tests and diagnostics).
 priv fn plan_sql_why(p: Plan, columns: Vec<ColumnInfo>, tables: Vec<TableInfo>, names: Vec<Option<Vec<str>>>) -> Result<str, str> {
+    let empty_shared: Vec<Plan> = []
+    plan_sql_with_ctes(p, columns, tables, names, empty_shared, [])
+}
+
+/// Translates `p` into one SQL query, optionally prefixing `WITH "cte_<q>" AS MATERIALIZED (...)` for each
+/// shared CTE in `bundled` (in dependency order). Borrows `columns`, `tables`, `names`, and `shared` via views.
+priv fn plan_sql_with_ctes(
+    p: Plan,
+    columns: Vec<ColumnInfo>,
+    tables: Vec<TableInfo>,
+    names: Vec<Option<Vec<str>>>,
+    shared: Vec<Plan>,
+    bundled: Vec<u64>,
+) -> Result<str, str> {
+    match plan_sql_with_ctes_opaque(p, columns, tables, names, shared, bundled) {
+        .Ok((sql, _)) => .Ok(move sql),
+        .Err(why) => .Err(move why),
+    }
+}
+
+/// Same as [[plan_sql_with_ctes]], also returning per-output-column `opaque` flags (parallel to `p.outputs()`).
+priv fn plan_sql_with_ctes_opaque(
+    p: Plan,
+    columns: Vec<ColumnInfo>,
+    tables: Vec<TableInfo>,
+    names: Vec<Option<Vec<str>>>,
+    shared: Vec<Plan>,
+    bundled: Vec<u64>,
+) -> Result<(str, Vec<bool>), str> {
     let outs: Vec<u64> = p.outputs()
-    if outs.len() == 0 { return .Err("plan has no output columns") }
-    let w = SqlWriter { columns: columns.clone(), tables: tables.clone(), names: names.clone() }
-    let .Some(sql) = emit_plan(mut w, p, 0, true) else { return .Err(if w.why.len() > 0 { w.why } else { "untranslatable plan" }) }
+    let w = SqlWriter { columns: columns, tables: tables, names: names, shared: shared }
+    let cte_defs: Vec<str> = []
+    for q in bundled {
+        if q >= w.shared.len() { return .Err("shared CTE index out of bounds") }
+        let sub_sql: str = match emit_plan(mut w, shared[q], 0, true) {
+            .Some(s) => move s,
+            .None => return .Err(if w.why.len() > 0 { w.why } else { "untranslatable shared CTE" }),
+        }
+        let cname: str = "\"cte_$q\""
+        cte_defs.push("$cname AS MATERIALIZED ($sub_sql)")
+        w.ctes.insert(q, move cname)
+    }
+    let .Some(body_sql) = emit_plan(mut w, p, 0, true) else { return .Err(if w.why.len() > 0 { w.why } else { "untranslatable plan" }) }
+    let sql: str = if cte_defs.len() > 0 { "WITH ${std.text.join(cte_defs, ", ")} $body_sql" } else { move body_sql }
     if sql.len() > MAX_SQL_LEN { return .Err("sql exceeds 1 MB limit") }
-    .Ok(move sql)
+    let opaque: Vec<bool> = [w.opaque.contains(id) for id in outs]
+    .Ok((move sql, move opaque))
 }
 
 priv struct SqlWriter {
-    priv columns: Vec<ColumnInfo>,
-    priv tables: Vec<TableInfo>,
-    priv names: Vec<Option<Vec<str>>>,
+    priv columns: view Vec<ColumnInfo>,
+    priv tables: view Vec<TableInfo>,
+    priv names: view Vec<Option<Vec<str>>>,
+    priv shared: view Vec<Plan>,
+    priv ctes: Map<u64, str> = Map.new(),
+    /// Columns whose server-native wire type differs from their local kept register representation
+    /// (Nested, Enum, TimeTz, TimeNs, Vast, Bignum, U64, TimestampS, TimestampMs, Collated, RegClass, RegType).
+    /// May pass through SELECT lists uncast, but any expression/sort/group/agg/set touching them is refused.
+    priv opaque: Map<u64, bool> = Map.new(),
     priv next_q: u64 = 0,
     priv in_agg: bool = false,
     priv why: str = "",
@@ -58,7 +105,8 @@ priv fn check_len(mut w: SqlWriter, move s: str) -> Option<str> {
 }
 
 /// Checks `ColumnInfo` internal state and type validity for an output/referenced column.
-priv fn check_col_info(mut w: SqlWriter, id: u64) -> bool {
+/// When `allow_opaque` is true, columns recorded in `w.opaque` (wire-typed remote scan columns) are permitted.
+priv fn check_col_info(mut w: SqlWriter, id: u64, allow_opaque: bool = false) -> bool {
     if id >= w.columns.len() {
         let _ = refuse(mut w, "column #$id out of bounds")
         return false
@@ -73,6 +121,7 @@ priv fn check_col_info(mut w: SqlWriter, id: u64) -> bool {
         return false
     }
     // `c.paths` is a scan-only projection hint for shredded VARIANTs; ignored safely.
+    if allow_opaque && w.opaque.contains(id) { return true }
     if c.typ != .Null && sql_type(c.typ) is .None {
         let _ = refuse(mut w, "unsupported column type ${c.typ.name()}")
         return false
@@ -80,14 +129,12 @@ priv fn check_col_info(mut w: SqlWriter, id: u64) -> bool {
     true
 }
 
-/// Wraps `sub` as a derived table `(sub) AS "qN"` and returns `(from_clause, col_map)` mapping `outs[i] -> "qN"."c<i>"`.
-priv fn wrap_input(mut w: SqlWriter, p: Plan, depth: u64) -> Option<(str, Map<u64, str>, Vec<u64>)> {
-    let outs: Vec<u64> = p.outputs()
-    let sub: str = emit_plan(mut w, p, depth + 1, false)?
-    let alias: str = next_alias(mut w)
-    let cols: Map<u64, str> = Map.new()
-    for i in 0..outs.len() { cols.insert(outs[i], "$alias.\"c$i\"") }
-    .Some(("($sub) AS $alias", move cols, move outs))
+/// Whether `e` references any column recorded in `w.opaque`.
+priv fn touches_opaque(w: SqlWriter, e: exec.Ex) -> bool {
+    if w.opaque.len() == 0 { return false }
+    if e.op == .Col { return w.opaque.contains(e.v.to_u64()) }
+    for a in e.args { if touches_opaque(w, a) { return true } }
+    false
 }
 
 /// Builds the SELECT list for `outs` using `cols`, casting to exact `ColumnInfo.typ` when `force_cast`.
@@ -96,10 +143,12 @@ priv fn select_list(mut w: SqlWriter, outs: Vec<u64>, cols: Map<u64, str>, force
     let items: Vec<str> = []
     for i in 0..outs.len() {
         let id: u64 = outs[i]
-        if !check_col_info(mut w, id) { return .None }
+        if !check_col_info(mut w, id, true) { return .None }
         let .Some(expr) = cols.lookup(id) else { return refuse(mut w, "missing column #$id") }
         let t: exec.Type = w.columns[id].typ
-        let shown: str = if force_cast && t != .Null {
+        let shown: str = if w.opaque.contains(id) {
+            expr.clone()
+        } else if force_cast && t != .Null {
             let .Some(c) = cast_sql(expr, t, mut w.why) else { return .None }
             c
         } else { expr.clone() }
@@ -108,8 +157,9 @@ priv fn select_list(mut w: SqlWriter, outs: Vec<u64>, cols: Map<u64, str>, force
     .Some(std.text.join(items, ", "))
 }
 
-/// Translates `e` within `w` at `depth`.
+/// Translates `e` within `w` at `depth`. Refuses any expression referencing an opaque wire-typed column.
 priv fn emit_ex(mut w: SqlWriter, e: exec.Ex, cols: Map<u64, str>, depth: u64) -> Option<str> {
+    if touches_opaque(w, e) { return refuse(mut w, "expression on opaque remote column") }
     let s: str = ex_to_sql(e, cols, Map.new(), depth, mut w.why)?
     check_len(mut w, move s)
 }
@@ -140,14 +190,41 @@ priv fn emit_plan(mut w: SqlWriter, p: Plan, depth: u64, top: bool) -> Option<st
         .Window { input, calls } => emit_window(mut w, input, calls, depth, top)?,
         .Held { .. } => return refuse(mut w, "Held plan"),
         .Stored { .. } => return refuse(mut w, "Stored plan"),
-        .Shared { .. } => return refuse(mut w, "Shared CTE"),
+        .Shared { query, ids, from } => emit_shared(mut w, query, ids, from, top)?,
         .Recurse { .. } => return refuse(mut w, "Recurse plan"),
         .Secure { .. } => return refuse(mut w, "Secure view"),
+        .Remote { .. } => return refuse(mut w, "Remote plan"),
         .Cut { .. } => return refuse(mut w, "Cut dynamic limit/offset"),
         .Match { .. } => return refuse(mut w, "Match pattern recognition"),
         .Unnest { .. } => return refuse(mut w, "Unnest plan"),
     }
     check_len(mut w, move sql)
+}
+
+/// Wraps `sub` as a derived table `(sub) AS "qN"` and returns `(from_clause, col_map)` mapping `outs[i] -> "qN"."c<i>"`.
+priv fn wrap_input(mut w: SqlWriter, p: Plan, depth: u64) -> Option<(str, Map<u64, str>, Vec<u64>)> {
+    let outs: Vec<u64> = p.outputs()
+    let sub: str = emit_plan(mut w, p, depth + 1, false)?
+    let alias: str = next_alias(mut w)
+    let cols: Map<u64, str> = Map.new()
+    for i in 0..outs.len() { cols.insert(outs[i], "$alias.\"c$i\"") }
+    .Some(("($sub) AS $alias", move cols, move outs))
+}
+
+priv fn emit_shared(mut w: SqlWriter, query: u64, ids: Vec<u64>, from: Vec<u64>, top: bool) -> Option<str> {
+    let .Some(cname) = w.ctes.lookup(query) else { return refuse(mut w, "Shared CTE") }
+    let src_outs: Vec<u64> = w.shared[query].outputs()
+    if ids.len() != from.len() { return refuse(mut w, "Shared CTE width mismatch") }
+    let alias: str = next_alias(mut w)
+    let cols: Map<u64, str> = Map.new()
+    for i in 0..ids.len() {
+        let pos_opt: Option<u64> = (try src_outs.index_of(from[i])).ok()
+        let .Some(pos) = pos_opt else { return refuse(mut w, "missing Shared CTE column #${from[i]}") }
+        if w.opaque.contains(from[i]) { w.opaque.insert(ids[i], true) }
+        cols.insert(ids[i], "$alias.\"c$pos\"")
+    }
+    let sel: str = select_list(mut w, ids, cols, top)?
+    .Some("SELECT $sel FROM $cname AS $alias")
 }
 
 // ---- Rows ----
@@ -174,7 +251,8 @@ priv fn emit_rows(mut w: SqlWriter, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, dept
         if rows[0].len() != ids.len() { return refuse(mut w, "Rows width mismatch") }
         let items: Vec<str> = []
         for i in 0..ids.len() {
-            let expr: str = typed_output_ex(mut w, rows[0][i], empty, w.columns[ids[i]].typ, depth + 1)?
+            let kt: exec.Type = w.columns[ids[i]].typ
+            let expr: str = typed_output_ex(mut w, rows[0][i], empty, kt, depth + 1)?
             items.push("$expr AS \"c$i\"")
         }
         return .Some("SELECT ${std.text.join(items, ", ")}")
@@ -184,7 +262,8 @@ priv fn emit_rows(mut w: SqlWriter, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, dept
         if r.len() != ids.len() { return refuse(mut w, "Rows width mismatch") }
         let cells: Vec<str> = []
         for i in 0..ids.len() {
-            cells.push(typed_output_ex(mut w, r[i], empty, w.columns[ids[i]].typ, depth + 1)?)
+            let kt: exec.Type = w.columns[ids[i]].typ
+            cells.push(typed_output_ex(mut w, r[i], empty, kt, depth + 1)?)
         }
         tuples.push("(${std.text.join(cells, ", ")})")
     }
@@ -202,20 +281,50 @@ priv fn emit_rows(mut w: SqlWriter, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, dept
 
 // ---- Scan ----
 
+/// Whether a remote table's logical SQL type `t` has wire semantics that differ from its erased kept register type
+/// (or has no unambiguous SQL cast), so it must pass through SELECT lists uncast and refuse remote operations.
+priv fn is_remote_opaque(t: exec.Type) -> bool {
+    match t {
+        .Nested(_) | .Enum(_) | .TimeTz | .TimeNs | .Vast | .Bignum
+        | .Whole(.U64) | .TimestampS | .TimestampMs | .Collated(_) | .RegClass | .RegType => true,
+        _ => false,
+    }
+}
+
 /// Resolves the SQL expression reading field `field_idx` of `table` on alias `alias` with exact kept type `target`.
-priv fn scan_field_sql(mut w: SqlWriter, table: u64, field_idx: u64, alias: str, target: exec.Type) -> Option<str> {
+priv fn scan_field_sql(mut w: SqlWriter, table: u64, field_idx: u64, alias: str, target: exec.Type, col_id: u64) -> Option<str> {
     if field_idx == PLACE || field_idx >= w.tables[table].table.fields.len() {
         return refuse(mut w, "virtual or invalid scan field")
     }
-    let t: view tabular.Table = w.tables[table].table
-    let f: view tabular.Field = t.fields[field_idx]
+    let f: tabular.Field = w.tables[table].table.fields[field_idx].clone()
     if f.hidden || f.name.len() == 0 || f.id is tabular.COUNT_ID | tabular.GROUP_ID | tabular.FILE_ID | tabular.FIRST_ROW_ID | tabular.FILE_SEQ_ID | tabular.ROW_ID {
         return refuse(mut w, "hidden or virtual scan column ${f.name}")
     }
     // Refuse columns with table-level collations, since equality/ordering semantics depend on the collation.
-    for (cid, _) in t.collations { if cid == f.id { return refuse(mut w, "collated scan column ${f.name}") } }
+    for (cid, _) in w.tables[table].table.collations { if cid == f.id { return refuse(mut w, "collated scan column ${f.name}") } }
+    if w.tables[table].remote is .Some(rt) {
+        if field_idx >= rt.types.len() { return refuse(mut w, "remote field out of bounds") }
+        let .Some(qn) = quote_ident(f.name) else { return refuse(mut w, "unquotable column name") }
+        let base: str = "$alias.$qn"
+        let lt: exec.Type = rt.types[field_idx]
+        if is_remote_opaque(lt) {
+            w.opaque.insert(col_id, true)
+            return .Some(move base)
+        }
+        return match (lt, target) {
+            (.Whole(.I8) | .Whole(.I16) | .Whole(.I32) | .Whole(.U8) | .Whole(.U16) | .Whole(.U32), .Int) => .Some("CAST($base AS BIGINT)"),
+            (.Whole(.I128), .Decimal { precision: 39, scale: 0 }) => .Some(move base),
+            (.Single, .Double) => .Some("CAST($base AS DOUBLE)"),
+            (a, b) if a == b => .Some(move base),
+            _ => {
+                w.opaque.insert(col_id, true)
+                .Some(move base)
+            }
+        }
+    }
     let base: str = if f.inside {
-        nested_field_sql(mut w, t.fields, field_idx, alias)?
+        let fields_copy: Vec<tabular.Field> = w.tables[table].table.fields.clone()
+        nested_field_sql(mut w, fields_copy, field_idx, alias)?
     } else {
         let .Some(qn) = quote_ident(f.name) else { return refuse(mut w, "unquotable column name") }
         "$alias.$qn"
@@ -322,13 +431,15 @@ priv fn emit_scan(mut w: SqlWriter, table: u64, ids: Vec<u64>, fields: Vec<u64>,
     let alias: str = next_alias(mut w)
     let scan_cols: Map<u64, str> = Map.new()
     for i in 0..ids.len() {
-        if !check_col_info(mut w, ids[i]) { return .None }
-        let expr: str = scan_field_sql(mut w, table, fields[i], alias, w.columns[ids[i]].typ)?
+        let kt: exec.Type = w.columns[ids[i]].typ
+        let expr: str = scan_field_sql(mut w, table, fields[i], alias, kt, ids[i])?
+        if !check_col_info(mut w, ids[i], true) { return .None }
         scan_cols.insert(ids[i], move expr)
     }
     for (id, f_idx) in extra {
-        if !check_col_info(mut w, id) { return .None }
-        let expr: str = scan_field_sql(mut w, table, f_idx, alias, w.columns[id].typ)?
+        let kt: exec.Type = w.columns[id].typ
+        let expr: str = scan_field_sql(mut w, table, f_idx, alias, kt, id)?
+        if !check_col_info(mut w, id, true) { return .None }
         scan_cols.insert(id, move expr)
     }
     let sel: str = select_list(mut w, ids, scan_cols, top)?
@@ -353,14 +464,15 @@ priv fn emit_filter(mut w: SqlWriter, input: Plan, all: Vec<exec.Ex>, depth: u64
 }
 
 priv fn emit_project(mut w: SqlWriter, input: Plan, items: Vec<(u64, exec.Ex)>, depth: u64, top: bool) -> Option<str> {
-    for (id, _) in items { if !check_col_info(mut w, id) { return .None } }
     if input is .One {
+        for (id, _) in items { if !check_col_info(mut w, id) { return .None } }
         if items.len() == 0 { return .Some("SELECT 1 AS \"c0\"") }
         let empty: Map<u64, str> = Map.new()
         let out: Vec<str> = []
         for i in 0..items.len() {
             let (id, e) = items[i]
-            let expr: str = typed_output_ex(mut w, e, empty, w.columns[id].typ, depth + 1)?
+            let kt: exec.Type = w.columns[id].typ
+            let expr: str = typed_output_ex(mut w, e, empty, kt, depth + 1)?
             out.push("$expr AS \"c$i\"")
         }
         return .Some("SELECT ${std.text.join(out, ", ")}")
@@ -374,15 +486,28 @@ priv fn emit_project(mut w: SqlWriter, input: Plan, items: Vec<(u64, exec.Ex)>, 
                 break false
             }
         } else { true }
-        if same { return emit_plan(mut w, input, depth + 1, top) }
+        if same {
+            let res: str = emit_plan(mut w, input, depth + 1, top)?
+            for i in 0..items.len() { if w.opaque.contains(in_outs[i]) { w.opaque.insert(items[i].0, true) } }
+            return .Some(move res)
+        }
     }
     let (from_sql, cols, _) = wrap_input(mut w, input, depth)?
     if items.len() == 0 { return .Some("SELECT 1 AS \"c0\" FROM $from_sql") }
     let out: Vec<str> = []
     for i in 0..items.len() {
         let (id, e) = items[i]
-        let expr: str = if top || needs_result_cast(w.columns[id].typ) {
-            typed_output_ex(mut w, e, cols, w.columns[id].typ, depth + 1)?
+        if e.op == .Col && w.opaque.contains(e.v.to_u64()) && w.columns[id].typ == w.columns[e.v.to_u64()].typ {
+            w.opaque.insert(id, true)
+            if !check_col_info(mut w, id, true) { return .None }
+            let .Some(ref_sql) = cols.lookup(e.v.to_u64()) else { return refuse(mut w, "missing column #${e.v}") }
+            out.push("$ref_sql AS \"c$i\"")
+            continue
+        }
+        if !check_col_info(mut w, id) { return .None }
+        let kt: exec.Type = w.columns[id].typ
+        let expr: str = if top || needs_result_cast(kt) {
+            typed_output_ex(mut w, e, cols, kt, depth + 1)?
         } else {
             emit_ex(mut w, e, cols, depth + 1)?
         }
@@ -538,8 +663,8 @@ priv fn emit_region(mut w: SqlWriter, reg: Region, depth: u64, top: bool) -> Opt
     let from_parts: Vec<str> = []
     let cur_cols: Map<u64, str> = Map.new()
     let cur_outs: Vec<u64> = []
-    for part in reg.parts {
-        let (p_from, p_cols, p_outs) = wrap_input(mut w, part, depth)?
+    for pi in 0..reg.parts.len() {
+        let (p_from, p_cols, p_outs) = wrap_input(mut w, reg.parts[pi], depth)?
         from_parts.push(move p_from)
         for id in p_outs {
             if p_cols.lookup(id) is .Some(s) { cur_cols.insert(id, s.clone()) }
@@ -596,7 +721,8 @@ priv fn emit_region(mut w: SqlWriter, reg: Region, depth: u64, top: bool) -> Opt
     // 4. Evaluate `reg.made` early arithmetic expressions after joins (using `cur_cols`).
     for (id, e) in reg.made {
         if !check_col_info(mut w, id) { return .None }
-        let expr: str = typed_output_ex(mut w, e, cur_cols, w.columns[id].typ, depth + 1)?
+        let kt: exec.Type = w.columns[id].typ
+        let expr: str = typed_output_ex(mut w, e, cur_cols, kt, depth + 1)?
         cur_cols.insert(id, move expr)
     }
     let sel: str = select_list(mut w, reg.ids, cur_cols, top)?
@@ -646,7 +772,8 @@ priv fn emit_aggregate(mut w: SqlWriter, input: Plan, agg: AggInfo, depth: u64, 
         for k in 0..agg.keys.len() {
             let (kid, ke) = agg.keys[k]
             if !check_col_info(mut w, kid) { return .None }
-            let expr: str = typed_output_ex(mut w, ke, src_cols, w.columns[kid].typ, depth + 1)?
+            let kt: exec.Type = w.columns[kid].typ
+            let expr: str = typed_output_ex(mut w, ke, src_cols, kt, depth + 1)?
             pre.push("$expr AS \"k$k\"")
         }
         let k_alias: str = next_alias(mut w)
@@ -659,7 +786,8 @@ priv fn emit_aggregate(mut w: SqlWriter, input: Plan, agg: AggInfo, depth: u64, 
     let pos: u64 = 0
     for k in 0..agg.keys.len() {
         let (kid, _) = agg.keys[k]
-        let expr: str = if top && w.columns[kid].typ != .Null { cast_sql(key_refs[k], w.columns[kid].typ, mut w.why)? } else { key_refs[k].clone() }
+        let kt: exec.Type = w.columns[kid].typ
+        let expr: str = if top && kt != .Null { cast_sql(key_refs[k], kt, mut w.why)? } else { key_refs[k].clone() }
         items.push("$expr AS \"c$pos\"")
         pos += 1
     }
@@ -807,6 +935,7 @@ priv fn emit_ordered_first(mut w: SqlWriter, a: exec.Agg, down1: bool, nf1: bool
 // ---- Sort ----
 
 priv fn format_sort_key(mut w: SqlWriter, k: exec.SortKey, cols: Map<u64, str>) -> Option<str> {
+    if w.opaque.contains(k.id) { return refuse(mut w, "sort key on opaque remote column #${k.id}") }
     let .Some(expr) = cols.lookup(k.id) else { return refuse(mut w, "missing sort key #${k.id}") }
     let dir: str = if k.descending { "DESC" } else { "ASC" }
     let nul: str = if k.nulls_first { "NULLS FIRST" } else { "NULLS LAST" }
@@ -866,9 +995,10 @@ priv fn emit_window(mut w: SqlWriter, input: Plan, calls: Vec<exec.WindowCall>, 
     let items: Vec<str> = []
     let pos: u64 = 0
     for id in outs {
-        if !check_col_info(mut w, id) { return .None }
+        if !check_col_info(mut w, id, true) { return .None }
         let .Some(expr) = cols.lookup(id) else { return refuse(mut w, "missing window input column") }
-        let shown: str = if top && w.columns[id].typ != .Null { cast_sql(expr, w.columns[id].typ, mut w.why)? } else { expr.clone() }
+        let kt: exec.Type = w.columns[id].typ
+        let shown: str = if w.opaque.contains(id) { expr.clone() } else if top && kt != .Null { cast_sql(expr, kt, mut w.why)? } else { expr.clone() }
         items.push("$shown AS \"c$pos\"")
         pos += 1
     }
@@ -885,6 +1015,7 @@ priv fn emit_window(mut w: SqlWriter, input: Plan, calls: Vec<exec.WindowCall>, 
 }
 
 priv fn col_ref(mut w: SqlWriter, cols: Map<u64, str>, id: u64) -> Option<str> {
+    if w.opaque.contains(id) { return refuse(mut w, "window call on opaque remote column #$id") }
     match cols.lookup(id) {
         .Some(s) => .Some(s.clone()),
         .None => refuse(mut w, "missing window column #$id"),
