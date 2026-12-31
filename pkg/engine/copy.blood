@@ -75,6 +75,8 @@ priv fn makes_many(p: CopyPlan) -> bool { p.many() }
 priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
     let p = CopyPlan {}
     let named: bool = false
+    let dict_values_set: bool = false
+    let dict_bytes_set: bool = false
     if c.open is .Some(_) { fail said("the file of COPY can only be a parameter in a statement after PREPARE") }
     for o in c.options { if o.open is .Some(_) { fail located(text, at_error(o.at, "${std.text.upper(o.name)} can only be a parameter in a statement after PREPARE")) } }
     let low: str = std.text.lower(c.to)
@@ -104,8 +106,9 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
             p.text = .Some(move x)
             hit
         } else { false }
-        if !taken { copy_option(o, mut p, mut named) catch { e => fail located(text, e) } }
+        if !taken { copy_option(o, mut p, mut named, mut dict_values_set, mut dict_bytes_set) catch { e => fail located(text, e) } }
     }
+    if dict_values_set && !dict_bytes_set { p.opt.dict_bytes_text_only = true }
     if p.text is .Some(t) {
         check_text(t)?
         let more: str = match t.pack { .None | .Xml | .Xlsx => "", .Gzip => ".gz", .Zstd => ".zst" }
@@ -132,7 +135,7 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
     p
 }
 
-priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails { exec.Error } {
+priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool, mut dict_values_set: bool, mut dict_bytes_set: bool) fails { exec.Error } {
     match o.name {
         "compression" | "codec" if p.text is .None => {
             p.opt.codec = match std.text.lower(one_value(o)?) {
@@ -161,9 +164,13 @@ priv fn copy_option(o: sql.CopyOption, mut p: CopyPlan, mut named: bool) fails {
             p.opt.least_rows = 1
         }
         "data_page_size_limit" if p.text is .None => { p.opt.page_bytes = bytes_up_to(o, PAGE_LIMIT)? }
-        "string_dictionary_page_size_limit" if p.text is .None => { p.opt.dict_bytes = bytes_up_to(o, DICTIONARY_LIMIT)? }
+        "string_dictionary_page_size_limit" if p.text is .None => {
+            p.opt.dict_bytes = bytes_up_to(o, DICTIONARY_LIMIT)?
+            dict_bytes_set = true
+        }
         "dictionary_size_limit" if p.text is .None => {
             p.opt.dict_values = std.text.parse_u64(one_value(o)?) catch { _ => fail at_error(o.at, "DICTIONARY_SIZE_LIMIT is a whole number, 0 for no dictionaries") }
+            dict_values_set = true
         }
         "parquet_version" if p.text is .None => {
             p.opt.deltas = match std.text.lower(one_value(o)?) {
@@ -393,17 +400,26 @@ priv fn copy_files(j: Job, given: sql.CopyTo, mut lake: Lake, pool: objstore.Poo
     }
     let at: str = whole_path(to)?
     if there.any(|u: str| -> bool { u.contains(".metadata.json") }) { lake.check_frozen(at, true, pool)? } else { lake.check_target(at, p.many(), pool)? }
+    let there_set: Map<str, bool> = Map.new()
+    for u in there { there_set.insert(u.clone(), true) }
     let source: Map<u64, tabular.Field> = origins(q)
-    let w = Copying { plan: p, to: move to, parts: move parts, workers: std.num.max(j.limits.scan.workers, 1), pieces: false, memory: j.limits.memory, there: there.clone() }
+    let w = Copying { plan: p, to: move to, parts: move parts, workers: std.num.max(j.limits.scan.workers, 1), pieces: false, memory: j.limits.memory, there: move there_set }
     w.sorted = filed_order(q.statement, width, true)
     let n: u64 = 0
-    // Files that the query may be reading are only replaced once it is done.
-    let schema: Vec<pqwrite.Schema> = if there.len() == 0 { schema_ahead(q.statement, w.plan, w.parts, source, width)? } else { [] }
-    let done: Result<(), Error> = try { n = copy_rows(j, q, mut w, move schema, source, width, pool)? }
+    // While the query runs, the order in which rows of a partition arrive decides where its files are cut. Files of an earlier run would stay
+    // where this one makes fewer, and their rows would be there twice.
+    let cut_anywhere: bool = w.plan.conflict == .Keep && w.parts.len() > 0 && (w.plan.file_bytes is .Some(_) || w.plan.file_groups is .Some(_))
+    let schema: Vec<pqwrite.Schema> = if cut_anywhere { [] } else { schema_ahead(q.statement, w.plan, w.parts, source, width)? }
+    let done: Result<(), Error> = try {
+        n = copy_rows(j, q, mut w, move schema, source, width, pool)?
+        go_on(pool)?
+        if w.held.len() > 0 { objstore.finish_all(pool, mut w.held) catch { e => fail store_failed(e) } }
+    }
     if done is .Err(e) {
         for o in mut w.open { if std.mem.take(mut o.begun) is .Some(u) { u.drop(pool) } }
+        objstore.drop_all(pool, mut w.held)
         // A file that was there before may still be whole.
-        if w.plan.many() { pool.remove_all([u.clone() for u in w.sent if !there.contains(u)]) ?? () }
+        if w.plan.many() { pool.remove_all([u.clone() for u in w.sent if !w.is_there(u)]) ?? () }
         fail e.clone()
     }
     pool.keep_finished() catch { e => fail store_failed(e) }
@@ -543,7 +559,7 @@ priv fn all_rows(move each: Vec<Result<u64, Error>>) -> Result<u64, Error> {
 /// Makes the files of `x` its own. Says whether both have one of the same name: two values that a directory's name doesn't tell apart, such as
 /// texts that aren't UTF-8, may have gone to different tasks.
 priv fn Copying.take_over(mut w: Copying, move x: Copying) -> bool {
-    let Copying { open, made, sent, told, ready, outgrown, .. } = move x
+    let Copying { open, made, sent, told, ready, held, held_bytes, outgrown, .. } = move x
     let met: bool = false
     for (dir, n) in made.entries() {
         met = met || w.made.contains(dir)
@@ -554,6 +570,8 @@ priv fn Copying.take_over(mut w: Copying, move x: Copying) -> bool {
         w.open.push(move f)
     }
     for r in move ready { w.ready.push(move r) }
+    for u in move held { w.held.push(move u) }
+    w.held_bytes += held_bytes
     for u in move sent { w.sent.push(move u) }
     for t in move told { w.told.push(move t) }
     w.outgrown = w.outgrown || outgrown
@@ -588,29 +606,66 @@ priv const SPREAD_FILES: u64 = 16
 /// Bytes of a file that are written at once at least.
 priv const WRITTEN_BYTES: u64 = 8_388_608
 
+/// Files that PER_THREAD_OUTPUT writes for `rows` rows, without FILE_SIZE_BYTES or ROW_GROUPS_PER_FILE.
+priv fn spread_files(rows: u64, group_rows: u64, workers: u64) -> u64 {
+    let limit: u64 = std.num.min(std.num.max(workers, 1), SPREAD_FILES)
+    if rows == 0 { return 1 }
+    std.num.min(limit, (rows + group_rows - 1) / group_rows)
+}
+
 /// [[copy_running]] with a file for each of several tasks, which take row groups as they are done with the ones before.
 priv fn copy_spread(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Schema>, source: Map<u64, tabular.Field>, width: u64, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let opt: pqwrite.Options = pqwrite.Options { count_digits: true, ..w.plan.opt }
     let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], [], 0, .None, true, w.memory / 8, GATHERED_BYTES)
-    let ks: Vec<u64> = [k for k in 0..std.num.min(w.workers, SPREAD_FILES)]
+    let limit: u64 = std.num.min(w.workers, SPREAD_FILES)
+    let ks: Vec<u64> = [k for k in 0..limit]
     let plan: CopyPlan = w.plan.clone()
     let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
-    let names = SharedFiles { files: std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank))), turn: std.sync.Semaphore.new(1) }
+    let names = SharedFiles {
+        files: std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank))),
+        turn: std.sync.Semaphore.new(1),
+        opened_all: std.sync.Atomic.new(false),
+        failed: std.sync.Atomic.new(false),
+        kept_open: std.sync.Atomic.new(false),
+        gate: std.sync.Mutex.new<SpreadGate>(SpreadGate {}),
+        start: std.sync.Semaphore.new(1),
+        starters: std.sync.Mutex.new<Vec<exec.Sent>>([]),
+        limit: limit,
+        group_rows: opt.group_rows,
+    }
     let (each, ran): (Vec<Result<u64, Error>>, Result<Answer, Error>) = scope {
         let writers: std.tasks.Task<Vec<Result<u64, Error>>, std.tasks.NoError> = fork {
             std.tasks.par_map_dynamic<u64, Result<u64, Error>>(ks, 1, |_: u64| -> Result<u64, Error> { names.follow(plan, o, schema, pool) })
         }
-        let ran: Result<Answer, Error> = try run_out(j, q, o, pool)
+        let ran: Result<Answer, Error> = try {
+            let a: Answer = run_out(j, q, o, pool)?
+            if a.rows() == 0 { o.set_whole() }
+            move a
+        }
+        if ran is .Err(_) { names.failed.store(true, .Release) }
         for _ in ks { o.end() }
         (writers.join_ok(), move ran)
     }
     o.close()
-    let SharedFiles { files, .. } = move names
+    let SharedFiles { files, gate, starters, .. } = move names
+    let _ = starters.into_inner()
+    let SpreadGate { rows: gate_rows, files: gate_files, .. } = gate.into_inner()
     if files.into_inner() is .Some(back) { w = move back }
+    w.spread_rows = gate_rows
+    w.spread_opened = gate_files
     let wrote: Result<u64, Error> = all_rows(move each)
     copy_end(mut w, move wrote, move ran, q, schema, source, width, pool)?
+}
+
+/// Coordinates how many writers open files in [[copy_spread]] as rows arrive, so file count depends on rows, settings and workers, not timing.
+@derive(Copy)
+priv struct SpreadGate {
+    priv rows: u64 = 0,
+    priv files: u64 = 0,
+    priv active: u64 = 1,
+    priv closing: bool = false,
 }
 
 /// The files of a statement that several tasks write.
@@ -618,6 +673,14 @@ priv struct SharedFiles {
     priv files: std.sync.Mutex<Option<Copying>>,
     /// Whoever has it may take the files.
     priv turn: std.sync.Semaphore,
+    priv opened_all: std.sync.Atomic<bool>,
+    priv failed: std.sync.Atomic<bool>,
+    priv kept_open: std.sync.Atomic<bool>,
+    priv gate: std.sync.Mutex<SpreadGate>,
+    priv start: std.sync.Semaphore,
+    priv starters: std.sync.Mutex<Vec<exec.Sent>>,
+    priv limit: u64,
+    priv group_rows: u64,
 }
 
 /// Has `act` change what the tasks share.
@@ -631,21 +694,60 @@ priv fn SharedFiles.change(n: SharedFiles, act: |mut Copying| -> Result<str, Err
     got?
 }
 
+/// Takes a starter group if one was handed off; otherwise says whether no more tasks are needed.
+priv fn SharedFiles.begin_task(names: SharedFiles) -> (Option<exec.Sent>, bool) needs { std.tasks.Tasks } {
+    if !objstore.acquire(names.start) { return (.None, true) }
+    let first: Option<exec.Sent> = names.starters.with(|mut q: Vec<exec.Sent>| -> Option<exec.Sent> { q.try_pop() })
+    if first is .Some(_) { return (move first, false) }
+    let done: bool = names.gate.with(|mut g: SpreadGate| -> bool { g.closing })
+    (.None, done)
+}
+
+/// Accounts for `n` rows of a freshly pulled group and says whether it must be handed to another task to open a new file.
+priv fn SharedFiles.must_handoff(names: SharedFiles, n: u64) -> bool {
+    if names.opened_all.load(.Acquire) { return false }
+    names.gate.with(|mut g: SpreadGate| -> bool {
+        g.rows += n
+        let want: u64 = spread_files(g.rows, names.group_rows, names.limit)
+        if g.files < want {
+            let first_ever: bool = g.files == 0
+            g.files += 1
+            if g.files >= names.limit { names.opened_all.store(true, .Release) }
+            if !first_ever {
+                g.active += 1
+                return true
+            }
+        }
+        false
+    })
+}
+
 /// Writes row groups into files of its own until the query ends, and says how many rows they had.
 priv fn SharedFiles.follow(names: SharedFiles, plan: CopyPlan, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
+    let (first, unused): (Option<exec.Sent>, bool) = names.begin_task()
+    if unused { return .Ok(0) }
     let rows: u64 = 0
     let bad: Option<Error> = .None
     let open: Vec<(pqwrite.File, objstore.Upload)> = []
-    while o.next() is .Some(x) {
+    loop {
+        let from_starter: bool = first is .Some(_)
+        let next_item: Option<exec.Sent> = if from_starter { std.mem.take(mut first) } else { o.next() }
+        let .Some(x) = move next_item else { break }
         // What is still on its way has to be taken, or its sender waits forever.
-        if bad is .Some(_) {
+        if bad is .Some(_) || names.failed.load(.Acquire) {
             if o.is_left() { break }
             continue
         }
         let done: Result<(), Error> = try {
             match move x {
-                .Group { rows: n, chunks, .. } => {
+                .Group { rows: n, chunks, lead, part, text, at } => {
                     if n == 0 { continue }
+                    if !from_starter && names.must_handoff(n) {
+                        let handed: Vec<exec.Sent> = [.Group { rows: n, chunks: move chunks, lead: move lead, part: move part, text: move text, at: at }]
+                        names.starters.with(|mut q: Vec<exec.Sent>| -> () { while handed.try_pop() is .Some(g) { q.push(move g) } })
+                        names.start.release(1)
+                        continue
+                    }
                     if open.len() == 0 {
                         let url: str = names.change(|mut w: Copying| -> Result<str, Error> { try w.next_name("") })?
                         open.push((pqwrite.File.new(s[0]), objstore.Upload.new(url) catch { e => fail store_failed(e) }))
@@ -668,11 +770,26 @@ priv fn SharedFiles.follow(names: SharedFiles, plan: CopyPlan, o: exec.Outlet, s
                 }
             }
         }
-        if done is .Err(e) { bad = .Some(e.clone()); o.shut() }
+        if done is .Err(e) { bad = .Some(e.clone()); names.failed.store(true, .Release); o.shut() }
     }
-    if bad is .None && open.len() > 0 {
-        let done: Result<(), Error> = try names.end(mut open, plan, s, pool)
-        if done is .Err(e) { bad = .Some(e.clone()) }
+    let last_active: bool = names.gate.with(|mut g: SpreadGate| -> bool {
+        g.active -= 1
+        if g.active == 0 { g.closing = true; true } else { false }
+    })
+    if last_active { names.start.release(names.limit) }
+    if bad is .None && !names.failed.load(.Acquire) && open.len() > 0 {
+        let keep_for_rest: bool = !o.is_whole() && !names.kept_open.swap(true, .AcqRel)
+        let done: Result<(), Error> = if keep_for_rest {
+            try {
+                let kept: Vec<OpenFile> = []
+                if open.try_pop() is .Some((f, u)) { kept.push(OpenFile { f: move f, dir: "", begun: .Some(move u) }) }
+                let _ = names.change(|mut w: Copying| -> Result<str, Error> {
+                    while kept.try_pop() is .Some(x) { w.open.push(move x) }
+                    .Ok("")
+                })?
+            }
+        } else { try names.end(mut open, plan, s, pool) }
+        if done is .Err(e) { bad = .Some(e.clone()); names.failed.store(true, .Release) }
     }
     for (_, u) in move open { u.drop(pool) }
     if bad is .Some(e) { .Err(e) } else { .Ok(rows) }
@@ -684,9 +801,53 @@ priv fn SharedFiles.end(names: SharedFiles, mut open: Vec<(pqwrite.File, objstor
     open[0].0.finish(s[0], plan.opt)
     let url: str = open[0].1.url.clone()
     let told: Vec<FileTold> = if plan.stats_back { [file_told(url, open[0].0, s[0], "")] } else { [] }
-    let _ = names.change(|mut w: Copying| -> Result<str, Error> { for t in told { w.told.push(t.clone()) }; w.note_sent(url, pool); .Ok("") })?
-    open[0].1.add_buffers(pool, open[0].0.take_buffers()) catch { e => fail store_failed(e) }
-    if open.try_pop() is .Some((_, u)) { u.finish(pool) catch { e => fail store_failed(e) } }
+    let hold: bool = names.change(|mut w: Copying| -> Result<str, Error> {
+        for t in told { w.told.push(t.clone()) }
+        w.note_sent(url, pool)
+        .Ok(if w.is_there(url) { "1" } else { "" })
+    })?.len() > 0
+    if !hold {
+        open[0].1.add_buffers(pool, open[0].0.take_buffers()) catch { e => fail store_failed(e) }
+        if open.try_pop() is .Some((_, u)) { u.finish(pool) catch { e => fail store_failed(e) } }
+        return
+    }
+    open[0].1.keep_buffers(pool, open[0].0.take_buffers()) catch { e => fail store_failed(e) }
+    if !objstore.is_local(url) && (open[0].1.has_parts() || open[0].1.held() >= objstore.PART_BYTES) {
+        open[0].1.stage(pool) catch { e => fail store_failed(e) }
+    }
+    let one: Vec<objstore.Upload> = []
+    if open.try_pop() is .Some((_, u)) { one.push(move u) }
+    let to_stage: Vec<objstore.Upload> = []
+    let _ = names.change(|mut w: Copying| -> Result<str, Error> {
+        while one.try_pop() is .Some(u) {
+            w.held_bytes += u.held()
+            w.held.push(move u)
+        }
+        if w.held_bytes >= w.held_limit() {
+            let kept: Vec<objstore.Upload> = []
+            let all: Vec<objstore.Upload> = std.mem.take(mut w.held)
+            for u in move all {
+                if u.held() > 0 { to_stage.push(move u) } else { kept.push(move u) }
+            }
+            w.held = move kept
+            w.held_bytes = 0
+        }
+        .Ok("")
+    })?
+    if to_stage.len() > 0 {
+        let staged: Result<(), objstore.StoreError> = try objstore.stage_all(pool, mut to_stage)
+        let put_back: Result<str, Error> = try names.change(|mut w: Copying| -> Result<str, Error> {
+            let back: Vec<objstore.Upload> = std.mem.take(mut to_stage)
+            for u in move back {
+                w.held_bytes += u.held()
+                w.held.push(move u)
+            }
+            .Ok("")
+        })
+        if to_stage.len() > 0 { objstore.drop_all(pool, mut to_stage) }
+        if staged is .Err(e) { fail store_failed(e) }
+        let _ = put_back?
+    }
 }
 
 /// Whether `f` is as large as a file may be, by what the statement says.
@@ -700,14 +861,56 @@ priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outl
     r
 }
 
+/// Parquet row groups waiting for earlier places before rotating FILE_SIZE_BYTES / ROW_GROUPS_PER_FILE files.
+priv struct DelayedGroup {
+    priv at: exec.Place,
+    priv rows: u64,
+    priv chunks: Vec<pqwrite.Chunk>,
+    priv bytes: u64,
+}
+
+priv struct EarlyGroups {
+    /// Earliest is at the end.
+    priv waiting: Vec<DelayedGroup> = [],
+    priv held: u64 = 0,
+    priv room: u64,
+}
+
+priv fn EarlyGroups.add(mut g: EarlyGroups, at: exec.Place, rows: u64, move chunks: Vec<pqwrite.Chunk>) {
+    let bytes: u64 = chunks.fold(0u64, |n: u64, c: pqwrite.Chunk| -> u64 { n + c.held() })
+    g.held += bytes
+    g.waiting.push(DelayedGroup { at: at, rows: rows, chunks: move chunks, bytes: bytes })
+    let i: u64 = g.waiting.len() - 1
+    while i > 0 && g.waiting[i - 1].at.is_before(at) {
+        g.waiting.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+priv fn EarlyGroups.next(mut g: EarlyGroups, upto: Option<exec.Place>) -> Option<DelayedGroup> {
+    let n: u64 = g.waiting.len()
+    if n == 0 { return .None }
+    if upto is .Some(at) { if !g.waiting[n - 1].at.is_before(at) { return .None } }
+    let .Some(d) = g.waiting.try_pop() else { return .None }
+    g.held -= d.bytes
+    .Some(move d)
+}
+
+priv fn EarlyGroups.clear(mut g: EarlyGroups) {
+    g.waiting.clear()
+    g.held = 0
+}
+
 /// Takes the row groups that a query sends in lane `lane` until it ends. If one can't be written, the query is told to stop. Text that comes too early waits,
 /// also in files in the directory `temp`.
 priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64, temp: str) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host, std.tasks.Tasks } {
     let rows: u64 = 0
     let bad: Option<Error> = .None
     let early = InTurn { room: w.memory / 8, root: temp.clone() }
+    let early_groups = EarlyGroups { room: w.memory / 8 }
     let waits: bool = w.plan.text is .Some(_) && o.keeps_order()
-    if waits { o.ask_upto() }
+    let wait_groups: bool = w.plan.text is .None && o.keeps_order() && (w.plan.file_bytes is .Some(_) || w.plan.file_groups is .Some(_))
+    if waits || wait_groups { o.ask_upto() }
     while o.next(lane) is .Some(x) {
         // What is still on its way has to be taken, or its sender waits forever.
         if bad is .Some(_) {
@@ -724,19 +927,26 @@ priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, p
                         if waits && at.group != exec.UNPLACED { early.add(at, move text, pool)? } else { w.put_text(dir, move text, s, pool)? }
                         continue
                     }
-                    let k: u64 = w.file_for(dir, s, pool)?
-                    w.open[k].f.append_group(s[0], n, move chunks, .Some((at.group, at.row)))
-                    if w.is_full(k) { w.end_file(k, s, pool)? }
-                    w.trim(s, pool)?
+                    if wait_groups && at.group != exec.UNPLACED {
+                        early_groups.add(at, n, move chunks)
+                        while early_groups.held > early_groups.room {
+                            let .Some(d) = early_groups.next(.None) else { break }
+                            w.put_group("", d.rows, move d.chunks, d.at, s, pool)?
+                        }
+                        continue
+                    }
+                    w.put_group(dir, n, move chunks, at, s, pool)?
                 }
                 .Again => {
                     w.start_over(pool)
                     early.clear()
+                    early_groups.clear()
                     rows = 0
-                    if waits { o.ask_upto() }
+                    if waits || wait_groups { o.ask_upto() }
                 }
                 .Upto { at } => {
                     while early.next(.Some(at))? is .Some(text) { w.put_text("", move text, s, pool)? }
+                    while early_groups.next(.Some(at)) is .Some(d) { w.put_group("", d.rows, move d.chunks, d.at, s, pool)? }
                     o.ask_upto()
                 }
                 // Only an outlet with a size for stretches says so.
@@ -750,12 +960,24 @@ priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, p
         if done is .Err(e) { bad = .Some(e.clone()); o.shut() }
     }
     if bad is .None {
-        let done: Result<(), Error> = try { while early.next(.None)? is .Some(text) { w.put_text("", move text, s, pool)? } }
+        let done: Result<(), Error> = try {
+            while early.next(.None)? is .Some(text) { w.put_text("", move text, s, pool)? }
+            while early_groups.next(.None) is .Some(d) { w.put_group("", d.rows, move d.chunks, d.at, s, pool)? }
+        }
         if done is .Err(e) { bad = .Some(e.clone()) }
     }
     early.clear()
+    early_groups.clear()
     if bad is .None && rows > 0 && o.is_whole() { if (try w.end_files(s, pool)) is .Err(e) { bad = .Some(e.clone()) } }
     if bad is .Some(e) { .Err(e) } else { .Ok(rows) }
+}
+
+/// Adds a Parquet row group to the open file of directory `dir`.
+priv fn Copying.put_group(mut w: Copying, dir: str, n: u64, move chunks: Vec<pqwrite.Chunk>, at: exec.Place, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let k: u64 = w.file_for(dir, s, pool)?
+    w.open[k].f.append_group(s[0], n, move chunks, .Some((at.group, at.row)))
+    if w.is_full(k) { w.end_file(k, s, pool)? }
+    w.trim(s, pool)?
 }
 
 /// Adds text to the open file of directory `dir`.
@@ -802,7 +1024,12 @@ priv fn copy_pieces(mut a: Answer, mut w: Copying, s: Statement, source: Map<u64
         a.rewind(at)
     }
     let fields: Vec<tabular.Field> = copied_fields(a.names, types, a.shapes(), s, source, width)
-    if w.plan.spread { w.share = std.num.max(((rows + w.plan.opt.group_rows - 1) / w.plan.opt.group_rows + w.workers - 1) / w.workers, 1) }
+    if w.plan.spread && w.plan.file_bytes is .None && w.plan.file_groups is .None {
+        w.spread_total = rows
+        w.spread_goal = spread_files(rows, w.plan.opt.group_rows, w.workers)
+        w.spread_rows = 0
+        w.spread_closed = 0
+    }
     let schema: Vec<pqwrite.Schema> = []
     let at = Piece { rows: most }
     while a.open_piece(mut at)? {
@@ -825,7 +1052,12 @@ priv fn copy_text(mut a: Answer, mut w: Copying, t: exec.TextPlan, s: Statement,
     let rows: u64 = a.rows()
     let columns: Vec<exec.TextColumn> = text_columns(t, a.names, a.types, a.shapes(), width)?
     w.head = t.head(columns)
-    if w.plan.spread { w.share = std.num.max(((rows + w.plan.opt.group_rows - 1) / w.plan.opt.group_rows + w.workers - 1) / w.workers, 1) }
+    if w.plan.spread && w.plan.file_bytes is .None && w.plan.file_groups is .None {
+        w.spread_total = rows
+        w.spread_goal = spread_files(rows, w.plan.opt.group_rows, w.workers)
+        w.spread_rows = 0
+        w.spread_closed = 0
+    }
     let at = Piece { rows: most, loosely: w.parts.len() == 0 }
     while a.open_piece(mut at)? { w.add(a, [], columns, pool)? }
     if rows == 0 {
@@ -1158,8 +1390,6 @@ priv struct Copying {
     /// Whether rows of any directory may still come after a piece, so that its file stays open.
     priv pieces: bool,
     priv memory: u64,
-    /// Row groups in a file, so that every worker has one.
-    priv share: u64 = std.u64.MAX,
     /// One for each directory at most.
     priv open: Vec<OpenFile> = [],
     /// Files in each directory so far.
@@ -1168,6 +1398,10 @@ priv struct Copying {
     priv owners: Map<str, str> = Map.new(),
     /// Finished files that wait to be sent together, and their bytes.
     priv ready: Vec<(str, Vec<u8>)> = [],
+    /// Finished files whose URLs were in `there`, held back until the query ends without error.
+    priv held: Vec<objstore.Upload> = [],
+    /// Bytes buffered in memory across `held` (small remote objects not yet staged as multipart uploads).
+    priv held_bytes: u64 = 0,
     /// What the rows of each file are sorted by.
     priv sorted: Vec<pqwrite.Sorted> = [],
     priv waiting: u64 = 0,
@@ -1178,7 +1412,13 @@ priv struct Copying {
     /// What is in them, if the statement asks for it.
     priv told: Vec<FileTold> = [],
     /// Files that were there before.
-    priv there: Vec<str> = [],
+    priv there: Map<str, bool> = Map.new(),
+    /// For PER_THREAD_OUTPUT without FILE_SIZE_BYTES / ROW_GROUPS_PER_FILE.
+    priv spread_rows: u64 = 0,
+    priv spread_opened: u64 = 0,
+    priv spread_closed: u64 = 0,
+    priv spread_total: u64 = 0,
+    priv spread_goal: u64 = 0,
     /// Set when a number doesn't fit in its column of a schema that was made before there were rows.
     priv outgrown: bool = false,
     /// The steps and scans of the query, which the statement's answer hands on.
@@ -1215,6 +1455,7 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
     let workers: u64 = w.workers
     let rows: u64 = a.rows_in(w.memory / 16)
     let guess: std.sync.Atomic<u64> = opt.first_guess()
+    let dict_budget: pqwrite.DictBudget = pqwrite.DictBudget.new(std.num.max(w.memory / 4, 16_777_216))
     let held: std.sync.Mutex<Option<Copying>> = std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank)))
     let bad: Option<Error> = .None
     // A task can't be given what it takes apart, so it takes it from here.
@@ -1238,7 +1479,7 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
             let placing: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { place_made(held, before, a, batches, spread.order, s, pool) }
             let made: Vec<Made> = std.tasks.par_map_dynamic<u64, Made>(wave, 1, |k: u64| -> Made {
                 if plan is .Some(t) { return Made { batch: k, groups: .Ok([]), text: text_batch(t, a, columns, spread.order, batches[k]) } }
-                Made { batch: k, groups: try encode_groups(a, Picked {}, s[0], spread.order, batches[k], opt, guess) }
+                Made { batch: k, groups: try encode_groups(a, Picked {}, s[0], spread.order, batches[k], opt, guess, .Some(dict_budget)) }
             })
             (placing.join_ok(), move made)
         }
@@ -1282,7 +1523,8 @@ priv fn Copying.place(mut w: Copying, move made: Vec<Made>, a: Answer, batches: 
         if plan is .Some(t) {
             let o: u64 = w.file_for(dir, s, pool)?
             t.join(mut w.open[o].f, std.mem.take(mut m.text))
-            if w.is_full(o) || last { w.end_file(o, s, pool)? }
+            if w.spread_goal > 0 { w.spread_rows += b.to - b.from }
+            if w.is_full(o) || w.spread_full() || last { w.end_file(o, s, pool)? }
             continue
         }
         let groups: Vec<pqwrite.Group> = match move m.groups {
@@ -1295,28 +1537,66 @@ priv fn Copying.place(mut w: Copying, move made: Vec<Made>, a: Answer, batches: 
         let left: u64 = groups.len()
         for g in move groups {
             let pqwrite.Group { rows, chunks } = move g
+            if w.plan.spread && w.spread_goal == 0 && w.plan.file_bytes is .None && w.plan.file_groups is .None {
+                w.spread_rows += rows
+                let want: u64 = spread_files(w.spread_rows, w.plan.opt.group_rows, w.workers)
+                if w.spread_opened < want {
+                    if w.open.len() > 0 { w.end_file(0, s, pool)? }
+                    w.spread_opened += 1
+                }
+            }
             let o: u64 = w.file_for(dir, s, pool)?
             w.open[o].f.append_group(s[0], rows, move chunks)
+            if w.spread_goal > 0 { w.spread_rows += rows }
             left -= 1
-            if w.is_full(o) || last && left == 0 { w.end_file(o, s, pool)? }
+            if w.is_full(o) || w.spread_full() || last && left == 0 { w.end_file(o, s, pool)? }
         }
     }
     w.trim(s, pool)?
 }
 
 /// Whether no more goes into open file `k`.
-priv fn Copying.is_full(w: Copying, k: u64) -> bool { w.open[k].f.size() >= (w.plan.file_bytes ?? std.u64.MAX) || w.open[k].f.splits.len() >= std.num.min(w.plan.file_groups ?? std.u64.MAX, w.share) }
+priv fn Copying.is_full(w: Copying, k: u64) -> bool { w.open[k].f.size() >= (w.plan.file_bytes ?? std.u64.MAX) || w.open[k].f.splits.len() >= (w.plan.file_groups ?? std.u64.MAX) }
 
-/// Removes what was written, as if no rows had been added. Files that were there before aren't touched until the end, except those of the same names.
+/// Whether the current file of a collected PER_THREAD_OUTPUT run has its share of rows.
+priv fn Copying.spread_full(w: Copying) -> bool {
+    if w.spread_goal <= 1 || w.spread_closed + 1 >= w.spread_goal { return false }
+    let left_files: u64 = w.spread_goal - 1 - w.spread_closed
+    let left_rows: u64 = std.u64.saturating_sub(w.spread_total, w.spread_rows)
+    w.spread_rows >= (w.spread_total / w.spread_goal) * (w.spread_closed + 1) + (w.spread_total % w.spread_goal) * (w.spread_closed + 1) / w.spread_goal || left_rows <= left_files * w.plan.opt.group_rows
+}
+
+priv fn Copying.is_there(w: Copying, url: str) -> bool { w.there.contains(url) }
+
+priv fn Copying.held_limit(w: Copying) -> u64 { std.num.min(SEND_BYTES, std.num.max(w.memory / 8, 1)) }
+
+/// Uploads all buffered small objects in `w.held` as one-part multipart uploads to stay within memory.
+priv fn Copying.stage_held(mut w: Copying, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { Error } {
+    if w.held_bytes == 0 { return }
+    let staged: Result<(), objstore.StoreError> = try objstore.stage_all(pool, mut w.held)
+    w.held_bytes = 0
+    for u in w.held { w.held_bytes += u.held() }
+    if staged is .Err(e) { fail store_failed(e) }
+}
+
+/// Removes what was written, as if no rows had been added. Files that were there before aren't touched until the end.
 priv fn Copying.start_over(mut w: Copying, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
     for o in mut w.open { if std.mem.take(mut o.begun) is .Some(u) { u.drop(pool) } }
-    pool.remove_all(std.mem.take(mut w.sent)) ?? ()
+    objstore.drop_all(pool, mut w.held)
+    w.held_bytes = 0
+    let sent: Vec<str> = std.mem.take(mut w.sent)
+    if w.plan.many() { pool.remove_all([u.clone() for u in sent if !w.is_there(u)]) ?? () }
     w.told.clear()
     w.open.clear()
     w.made.clear()
     w.ready.clear()
     w.waiting = 0
     w.outgrown = false
+    w.spread_rows = 0
+    w.spread_opened = 0
+    w.spread_closed = 0
+    w.spread_total = 0
+    w.spread_goal = 0
 }
 
 /// The place of the open file for directory `dir`.
@@ -1328,15 +1608,18 @@ priv fn Copying.file_for(mut w: Copying, dir: str, s: Vec<pqwrite.Schema>, pool:
     w.open.len() - 1
 }
 
-/// Makes room when open files have grown large: what there is of them is written to disk, or sent to the store if it
-/// fills a part. With so many files that none does, the largest are finished.
+/// Makes room when open or held-back files have grown large: held-back small objects on a store are staged as one-part
+/// multipart uploads, open files are written to disk or sent if they fill a part, and if too many open files remain on a
+/// store, the largest are finished.
 priv fn Copying.trim(mut w: Copying, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
-    let held: u64 = 0
-    for o in w.open { held += o.held() }
-    let most_held: u64 = std.num.min(SEND_BYTES, w.memory / 8)
-    if held <= most_held { return }
+    let open_held: u64 = 0
+    for o in w.open { open_held += o.held() }
+    let most_held: u64 = w.held_limit()
+    if open_held + w.held_bytes <= most_held { return }
+    if w.held_bytes > 0 { w.stage_held(pool)? }
+    if open_held <= most_held { return }
     let local: bool = objstore.is_local(w.to)
-    held = 0
+    let held: u64 = 0
     for k in 0..w.open.len() {
         if local || w.open[k].held() >= objstore.PART_BYTES { w.write_out(k, pool)? }
         held += w.open[k].held()
@@ -1388,17 +1671,35 @@ priv fn Copying.end_file(mut w: Copying, k: u64, s: Vec<pqwrite.Schema>, pool: o
     }
     if w.open[k].begun is .Some(_) { w.write_out(k, pool)? }
     let o: OpenFile = w.open.remove(k) catch { _ => fail said("no such file is open") }
+    if w.spread_goal > 0 { w.spread_closed += 1 }
     if std.mem.take(mut o.begun) is .Some(u) {
-        if w.plan.stats_back { w.told.push(file_told(u.url, o.f, s[0], o.dir)) }
-        w.note_sent(u.url, pool)
+        let url: str = u.url.clone()
+        if w.plan.stats_back { w.told.push(file_told(url, o.f, s[0], o.dir)) }
+        w.note_sent(url, pool)
+        if w.is_there(url) {
+            let staged: Result<(), objstore.StoreError> = try u.stage(pool)
+            w.held.push(move u)
+            if staged is .Err(e) { fail store_failed(e) }
+            return
+        }
         u.finish(pool) catch { e => fail store_failed(e) }
         return
     }
     let url: str = w.next_name(o.dir)?
     if w.plan.stats_back { w.told.push(file_told(url, o.f, s[0], o.dir)) }
+    if w.is_there(url) {
+        w.note_sent(url, pool)
+        let u: objstore.Upload = objstore.Upload.new(url) catch { e => fail store_failed(e) }
+        let kept: Result<(), objstore.StoreError> = try u.keep_buffers(pool, o.f.take_buffers())
+        w.held_bytes += u.held()
+        w.held.push(move u)
+        if kept is .Err(e) { fail store_failed(e) }
+        if w.held_bytes >= w.held_limit() { w.stage_held(pool)? }
+        return
+    }
     w.waiting += o.f.size()
     w.ready.push((move url, o.f.take()))
-    if w.waiting >= SEND_BYTES || w.ready.len() >= 1_000 { w.send(pool)? }
+    if w.waiting >= w.held_limit() || w.ready.len() >= 1_000 { w.send(pool)? }
 }
 
 /// Finishes all open files and sends them.
@@ -1410,7 +1711,7 @@ priv fn Copying.end_files(mut w: Copying, s: Vec<pqwrite.Schema>, pool: objstore
 /// Notes that there may be a file at `url` from now on. If the process has to end, a file of many that wasn't there before goes with it, as
 /// it does when the statement fails.
 priv fn Copying.note_sent(mut w: Copying, url: str, pool: objstore.Pool) {
-    if w.plan.many() && !w.there.contains(url) { pool.count_on(url) }
+    if w.plan.many() && !w.is_there(url) { pool.count_on(url) }
     w.sent.push(url.clone())
 }
 

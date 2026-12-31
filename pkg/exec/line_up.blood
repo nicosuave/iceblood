@@ -41,12 +41,76 @@ priv const RUNS_LEFT: u64 = 16
 /// Bytes for each worker that rows may take which wait, those of such runs too. A row group of a wide table takes over 100 MB before it is encoded.
 priv const WAITING_BYTES: u64 = 67_108_864
 
+/// Sentinel indicating a [[Remainder]] has no entry in `Outlet.line_piles`.
+priv const NO_PILE: u64 = std.u64.MAX
+
 /// Rows that wait for the ones after them, or where rows were that didn't.
 priv struct Remainder {
     priv at: Place,
-    priv pile: Option<Pile>,
+    priv pile: Option<Pile> = .None,
+    /// When `common_groups` is active, references a shared [[Pile]] in `Outlet.line_piles` for zero-copy slicing `from..to`.
+    priv slice_id: u64 = NO_PILE,
+    priv from: u64 = 0,
+    priv to: u64 = 0,
     priv rows: u64 = 0,
     priv bytes: u64 = 0,
+}
+
+priv fn Remainder.has_pile(r: Remainder) -> bool { r.pile is .Some(_) || r.slice_id != NO_PILE }
+
+/// Arena of shared [[Pile]]s held for zero-copy slicing inside [[LineUp]].
+priv struct LinePiles {
+    priv slots: Vec<Option<std.sync.Shared<Pile>>>,
+    priv refs: Vec<u64>,
+    priv free: Vec<u64>,
+}
+
+priv fn new_line_piles() -> LinePiles { LinePiles { slots: Vec.new_linear<Option<std.sync.Shared<Pile>>>(), refs: [], free: [] } }
+
+priv fn drop_shared_pile(move p: std.sync.Shared<Pile>) { std.sync.Shared.release_with<Pile>(move p) { move _ => () } }
+
+priv fn drop_line_piles(move lp: LinePiles) {
+    let LinePiles { slots, .. } = move lp
+    slots.drain_with(|move s: Option<std.sync.Shared<Pile>>| { if move s is .Some(p) { drop_shared_pile(move p) } })
+}
+
+priv fn clear_line_piles(o: Outlet) {
+    o.line_piles.with(|mut lp: LinePiles| -> () {
+        let old: Vec<Option<std.sync.Shared<Pile>>> = std.mem.replace<Vec<Option<std.sync.Shared<Pile>>>>(mut lp.slots, Vec.new_linear<Option<std.sync.Shared<Pile>>>())
+        old.drain_with(|move s: Option<std.sync.Shared<Pile>>| { if move s is .Some(p) { drop_shared_pile(move p) } })
+        lp.refs.clear()
+        lp.free.clear()
+    })
+}
+
+priv fn put_line_pile(o: Outlet, move p: Pile) -> u64 {
+    let one: Option<std.sync.Shared<Pile>> = .Some(std.sync.Shared.new<Pile>(move p))
+    let id: u64 = o.line_piles.with(|mut lp: LinePiles| -> u64 {
+        let sh: Option<std.sync.Shared<Pile>> = std.mem.replace<Option<std.sync.Shared<Pile>>>(mut one, .None)
+        if lp.free.try_pop() is .Some(idx) {
+            if std.mem.replace<Option<std.sync.Shared<Pile>>>(mut lp.slots[idx], move sh) is .Some(old) { drop_shared_pile(move old) }
+            lp.refs[idx] = 1
+            return idx
+        }
+        let idx: u64 = lp.slots.len()
+        lp.slots.push_linear(move sh)
+        lp.refs.push(1)
+        idx
+    })
+    if move one is .Some(left) { drop_shared_pile(move left) }
+    id
+}
+
+priv fn LinePiles.dup(mut lp: LinePiles, id: u64) { lp.refs[id] += 1 }
+
+priv fn LinePiles.take(mut lp: LinePiles, id: u64) -> Option<std.sync.Shared<Pile>> {
+    if id >= lp.refs.len() || lp.refs[id] == 0 { return .None }
+    lp.refs[id] -= 1
+    if lp.refs[id] == 0 {
+        lp.free.push(id)
+        return std.mem.replace<Option<std.sync.Shared<Pile>>>(mut lp.slots[id], .None)
+    }
+    if lp.slots[id] is .Some(p) { .Some(p.share()) } else { .None }
 }
 
 /// What waits, in order, and up to which place each branch is settled.
@@ -79,10 +143,21 @@ pub fn Outlet.relieve(o: Outlet) -> bool {
     true
 }
 
+/// Max bytes of a single gathered row group in [[Outlet.find_runs]].
+priv fn Outlet.group_byte_limit(o: Outlet) -> u64 {
+    if o.opt.common_groups && o.form is .None { o.room / 2 } else { o.most }
+}
+
+/// Max waiting bytes in [[LineUp]] before [[Outlet.take_largest]] breaks a group early.
+priv fn Outlet.wait_byte_limit(o: Outlet) -> u64 {
+    if o.opt.common_groups && o.form is .None { o.room } else { o.room / 2 }
+}
+
 /// The remainder that takes most, if all together take too much. Where it was, a gap stays.
 priv fn Outlet.take_largest(o: Outlet) -> Option<Vec<Remainder>> {
+    let limit: u64 = o.wait_byte_limit()
     o.line_up.with(|mut l: LineUp| -> Option<Vec<Remainder>> {
-        if l.size().1 < o.room / 2 { return .None }
+        if l.size().1 < limit { return .None }
         let k: u64 = 0
         for i in 1..l.waiting.len() { if l.waiting[i].bytes >= l.waiting[k].bytes { k = i } }
         let at: Place = l.waiting[k].at
@@ -94,7 +169,12 @@ priv fn Outlet.take_largest(o: Outlet) -> Option<Vec<Remainder>> {
 /// Leaves rows from `at` on for the ones after them.
 pub fn Outlet.leave_rows(o: Outlet, at: Place, move p: Pile) {
     let (rows, bytes): (u64, u64) = (p.n, p.size())
-    o.leave(Remainder { at: at, pile: .Some(move p), rows: rows, bytes: bytes })
+    if o.opt.common_groups && o.form is .None {
+        let id: u64 = put_line_pile(o, move p)
+        o.leave(Remainder { at: at, slice_id: id, from: 0, to: rows, rows: rows, bytes: bytes })
+        return
+    }
+    o.leave(Remainder { at: at, pile: .Some(move p), from: 0, to: rows, rows: rows, bytes: bytes })
 }
 
 priv fn Outlet.leave(o: Outlet, move s: Remainder) {
@@ -132,6 +212,8 @@ priv fn LineUp.size(l: LineUp) -> (u64, u64) { l.waiting.fold((0, 0), |n: (u64, 
 /// Finds the rows in the line that nothing can join any more, as runs of stretches that follow each other, each of at most `most` rows. All
 /// branches are settled if `rank` is none.
 priv fn Outlet.find_runs(o: Outlet, branch: u64, rank: Option<u64>, most: u64) {
+    let exact: bool = o.opt.common_groups && o.form is .None
+    let max_bytes: u64 = o.group_byte_limit()
     o.line_up.with(|mut l: LineUp| -> () {
         l.note_settled(branch, rank ?? 0)
         let out: Vec<Vec<Remainder>> = []
@@ -150,6 +232,72 @@ priv fn Outlet.find_runs(o: Outlet, branch: u64, rank: Option<u64>, most: u64) {
         for given in move all {
             let s: Remainder = move given
             let b: u64 = s.at.group >> RANK_BITS
+            if exact {
+                if rank is .Some(_) && (b > ended || s.at.group >= (if b < l.settled.len() { l.settled[b] } else { 0 })) {
+                    if run.len() > 0 {
+                        left.append_move(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                    }
+                    left.push(move s)
+                    continue
+                }
+                if s.rows == 0 {
+                    if run.len() > 0 {
+                        out.push(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                    }
+                    continue
+                }
+                loop {
+                    if run.len() > 0 && bytes + s.bytes > max_bytes {
+                        out.push(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                    }
+                    if rows + s.rows < most {
+                        rows += s.rows
+                        bytes += s.bytes
+                        run.push(move s)
+                        break
+                    }
+                    if rows + s.rows == most {
+                        run.push(move s)
+                        out.push(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                        break
+                    }
+                    let need: u64 = most - rows
+                    let was_empty: bool = run.len() == 0
+                    let at: Place = s.at
+                    if s.slice_id != NO_PILE {
+                        let id: u64 = s.slice_id
+                        let head_bytes: u64 = s.bytes * need / std.num.max(s.rows, 1)
+                        let tail_bytes: u64 = std.u64.saturating_sub(s.bytes, head_bytes)
+                        o.line_piles.with(|mut lp: LinePiles| -> () { lp.dup(id) })
+                        run.push(Remainder { at: at, slice_id: id, from: s.from, to: s.from + need, rows: need, bytes: head_bytes })
+                        out.push(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                        let next_at: Place = if was_empty { Place { group: at.group, row: at.row + 1 } } else { at }
+                        s = Remainder { at: next_at, slice_id: id, from: s.from + need, to: s.to, rows: s.rows - need, bytes: tail_bytes }
+                    } else {
+                        let Remainder { pile, .. } = move s
+                        let .Some(p) = move pile else { break }
+                        let tail: Pile = p.split_at(need)
+                        let (head_bytes, tail_n, tail_bytes): (u64, u64, u64) = (p.bytes, tail.n, tail.bytes)
+                        run.push(Remainder { at: at, pile: .Some(move p), from: 0, to: need, rows: need, bytes: head_bytes })
+                        out.push(std.mem.take(mut run))
+                        rows = 0
+                        bytes = 0
+                        let next_at: Place = if was_empty { Place { group: at.group, row: at.row + 1 } } else { at }
+                        s = Remainder { at: next_at, pile: .Some(move tail), from: 0, to: tail_n, rows: tail_n, bytes: tail_bytes }
+                    }
+                }
+                continue
+            }
             // Between the rows of two branches others can come until the first one is done, and those between them of which nothing waits.
             if rank is .Some(_) && b != last && b > ended {
                 left.append_move(std.mem.take(mut run))
@@ -176,23 +324,32 @@ priv fn Outlet.find_runs(o: Outlet, branch: u64, rank: Option<u64>, most: u64) {
                 continue
             }
             let n: u64 = s.rows
-            if (n == 0 || rows + n > most || bytes + s.bytes > o.most) && run.len() > 0 {
+            if n == 0 {
+                if run.len() > 0 {
+                    if behind { keep_gap(mut left, run[0].at, fresh) }
+                    fresh = false
+                    out.push(std.mem.take(mut run))
+                    rows = 0
+                    bytes = 0
+                } else if behind {
+                    keep_gap(mut left, s.at, fresh)
+                    fresh = false
+                }
+                continue
+            }
+            if (rows + n > most || bytes + s.bytes > o.most) && run.len() > 0 {
                 if behind { keep_gap(mut left, run[0].at, fresh) }
                 fresh = false
                 out.push(std.mem.take(mut run))
                 rows = 0
                 bytes = 0
-            } else if n == 0 && behind {
-                keep_gap(mut left, s.at, fresh)
-                fresh = false
             }
-            if n == 0 { continue }
             rows += n
             bytes += s.bytes
             run.push(move s)
         }
         if rank is .None && run.len() > 0 { out.push(std.mem.take(mut run)) }
-        put_by(mut left, mut out, move run, stretch > 0 && rows >= most / 4 * 3, fresh)
+        put_by(mut left, mut out, move run, !exact && stretch > 0 && rows >= most / 4 * 3, fresh)
         l.waiting = move left
         for r in out { l.leaving.push(r[0].at) }
         l.runs.append_move(move out)
@@ -209,10 +366,474 @@ priv fn put_by(mut left: Vec<Remainder>, mut out: Vec<Vec<Remainder>>, move run:
 }
 
 /// Notes at the end that rows from `at` on were sent. Rows can still come behind the last ones of another branch, and before a `fresh` stretch.
-priv fn keep_gap(mut l: Vec<Remainder>, at: Place, fresh: bool) { if fresh || l.len() == 0 || l[l.len() - 1].pile is .Some(_) || l[l.len() - 1].at.branch() != at.branch() { l.push(Remainder { at: at, pile: .None }) } }
+priv fn keep_gap(mut l: Vec<Remainder>, at: Place, fresh: bool) { if fresh || l.len() == 0 || l[l.len() - 1].has_pile() || l[l.len() - 1].at.branch() != at.branch() { l.push(Remainder { at: at, pile: .None }) } }
+
+/// A zero-copy row slice `from..to` of a shared [[Pile]].
+priv struct PileSlice {
+    priv pile: std.sync.Shared<Pile>,
+    priv from: u64,
+    priv to: u64,
+}
+
+priv fn drop_slices(move slices: Vec<PileSlice>) {
+    slices.drain_with(|move sl: PileSlice| {
+        let PileSlice { pile, .. } = move sl
+        drop_shared_pile(move pile)
+    })
+}
+
+/// A settled row group whose columns are encoded collaboratively across workers (largest first) directly from its slices.
+priv struct ColumnJob {
+    priv at: Place,
+    priv rows: u64,
+    priv slices: Vec<PileSlice>,
+    priv lead: Vec<Col>,
+    priv part: Vec<tabular.Datum>,
+    priv order: Vec<u64>,
+    priv next: std.sync.Atomic<u64>,
+    priv done: std.sync.Atomic<u64>,
+    priv chunks: std.sync.Mutex<Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>>,
+}
+
+priv fn drop_column_job(move j: std.sync.Shared<ColumnJob>) {
+    std.sync.Shared.release_with<ColumnJob>(move j) { move x => {
+        let ColumnJob { slices, chunks, .. } = move x
+        drop_slices(move slices)
+        let _ = chunks.into_inner()
+    } }
+}
+
+/// Drops any unfinished collaborative encoding jobs (on restart).
+priv fn clear_jobs(o: Outlet) {
+    o.job_cols.store(0, .Release)
+    o.jobs.with(|mut js: Vec<std.sync.Shared<ColumnJob>>| -> () {
+        let old: Vec<std.sync.Shared<ColumnJob>> = std.mem.replace<Vec<std.sync.Shared<ColumnJob>>>(mut js, Vec.new_linear<std.sync.Shared<ColumnJob>>())
+        old.drain_with(|move j: std.sync.Shared<ColumnJob>| { drop_column_job(move j) })
+    })
+}
+
+/// How many leading columns piles have for `o`.
+priv fn line_lead(o: Outlet) -> u64 { if o.in_order { o.lead } else { 0 } }
+
+/// Whether collaborative column-encoding work is available for idle scan workers.
+pub fn Outlet.has_encode_work(o: Outlet) -> bool { o.job_cols.load(.Acquire) > 0 }
+
+/// Estimated encoding work of column `col` across `slices` so the heaviest columns start first.
+priv fn slices_col_work(slices: [PileSlice], o: Outlet, col: u64) -> u64 {
+    let lead: u64 = line_lead(o)
+    let f: u64 = col - lead
+    let w: u64 = 0
+    for sl in slices {
+        let n: u64 = sl.to - sl.from
+        w += sl.pile.with(|p: Pile| -> u64 {
+            let cw: u64 = n * (if p.cols[col].high.len() > 0 { 16 } else { 8 })
+            if p.words[col].len() > 0 { cw += p.words[col].used() * 2 + 1_000_000 }
+            cw
+        })
+    }
+    if o.schema.fields[f].nested.len() > 0 { w += 2_000_000 }
+    w
+}
+
+/// Encodes one column `col` directly across `slices` (totaling `total_rows`) without building a combined whole `Pile`.
+priv fn encode_slices_col(o: Outlet, slices: [PileSlice], total_rows: u64, col: u64, mut sc: pqwrite.Scratch) -> Vec<pqwrite.Chunk> fails { pqwrite.WriteError } {
+    let lead: u64 = line_lead(o)
+    let f: u64 = col - lead
+    if slices.len() == 1 {
+        let (from, to): (u64, u64) = (slices[0].from, slices[0].to)
+        let one_res: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = slices[0].pile.with(|p: Pile| -> Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> {
+            try {
+                let out: Vec<pqwrite.Chunk> = []
+                if !p.put_nest(o.schema, f, col, (from, to), o.opt, mut sc, mut out, .Some(o.dict_budget))? {
+                    put_column(o.schema, f, p.cols[col], p.words[col], [], (from, to), o.opt, mut sc, mut out, .Some(o.dict_budget))?
+                }
+                out
+            }
+        })
+        return one_res?
+    }
+    let (has_nest, col_typ, part): (bool, Type, Vec<tabular.Datum>) = slices[0].pile.with(|p: Pile| -> (bool, Type, Vec<tabular.Datum>) {
+        (p.nests.any(|n: PiledNest| -> bool { n.col == col }), p.cols[col].typ, p.part.clone())
+    })
+    let s: view pqwrite.Schema = o.schema
+    if has_nest || s.is_split(f) || (s.fields[f].nested.len() > 0 && !s.fields[f].typ.is_rich()) {
+        // Only this single column is assembled across slices, not the rest of the row group.
+        let one: Pile = Pile.new(part, [col_typ], o.opt.max_text_dict_values(), o.opt.dict_bytes)
+        for sl in slices {
+            let (from, to): (u64, u64) = (sl.from, sl.to)
+            sl.pile.with(|p: Pile| -> () {
+                if has_nest {
+                    for n in p.nests {
+                        if n.col == col {
+                            if from == 0 && to == p.n {
+                                one.add_nest(0, p.cols[col], n.kept, n.shape, own_names(n.shape), [])
+                            } else {
+                                let sub: Col = p.cols[col].take_rows([i.to_u32() for i in from..to])
+                                one.add_nest(0, sub, n.kept, n.shape, own_names(n.shape), [])
+                            }
+                        }
+                    }
+                } else {
+                    one.add(0, p.cols[col], if p.words[col].len() > 0 { .Some(p.words[col]) } else { .None }, from, to)
+                }
+                one.n += to - from
+            })
+        }
+        let out: Vec<pqwrite.Chunk> = []
+        if !one.put_nest(s, f, 0, (0, one.n), o.opt, mut sc, mut out, .Some(o.dict_budget))? {
+            put_column(s, f, one.cols[0], one.words[0], [], (0, one.n), o.opt, mut sc, mut out, .Some(o.dict_budget))?
+        }
+        return out
+    }
+    let leaf: view pqwrite.Leaf = s.leaves[s.first_leaf(f)]
+    if col_typ.is_bytes() {
+        let words: parquet.StrTable = parquet.StrTable.new()
+        let any_null: bool = false
+        for sl in slices { if sl.pile.with(|p: Pile| -> bool { p.cols[col].any_null() }) { any_null = true } }
+        let vals: Vec<i64> = Vec.with_capacity<i64>(total_rows)
+        let defs: Vec<u32> = if any_null { Vec.with_capacity<u32>(total_rows) } else { [] }
+        for sl in slices {
+            let (from, to): (u64, u64) = (sl.from, sl.to)
+            sl.pile.with(|p: Pile| -> () {
+                let x: view Col = p.cols[col]
+                let x_nulls: bool = x.any_null()
+                if !x_nulls {
+                    let ids: Vec<u64> = [x.vals[i].to_u64() for i in from..to]
+                    words.gather_from(p.words[col], ids, mut vals)
+                    if any_null { for _ in from..to { defs.push(1) } }
+                } else {
+                    let ids: Vec<u64> = []
+                    for i in from..to {
+                        if x.has(i) {
+                            defs.push(1)
+                            ids.push(x.vals[i].to_u64())
+                        } else {
+                            defs.push(0)
+                        }
+                    }
+                    words.gather_from(p.words[col], ids, mut vals)
+                }
+            })
+        }
+        if vals.len() == total_rows { defs.clear() }
+        let e = pqwrite.Entries { rows: total_rows, defs: move defs, vals: move vals }
+        return [pqwrite.encode_chunk(leaf, e, words, o.opt, mut sc, .Some(o.dict_budget))?]
+    }
+    let any_null: bool = false
+    let any_high: bool = false
+    for sl in slices {
+        let (n, h): (bool, bool) = sl.pile.with(|p: Pile| -> (bool, bool) { (p.cols[col].any_null(), p.cols[col].high.len() > 0) })
+        if n { any_null = true }
+        if h { any_high = true }
+    }
+    let none: parquet.StrTable = parquet.StrTable.new()
+    if !any_null && !any_high {
+        let vals: Vec<i64> = Vec.with_capacity<i64>(total_rows)
+        for sl in slices {
+            let (from, to): (u64, u64) = (sl.from, sl.to)
+            sl.pile.with(|p: Pile| -> () { append_slice(mut vals, p.cols[col].vals[from..to]) })
+        }
+        let e = pqwrite.Entries { rows: total_rows, vals: move vals }
+        return [pqwrite.encode_chunk(leaf, e, none, o.opt, mut sc, .Some(o.dict_budget))?]
+    }
+    let vals: Vec<i64> = Vec.with_capacity<i64>(total_rows)
+    let defs: Vec<u32> = if any_null { Vec.with_capacity<u32>(total_rows) } else { [] }
+    let high: Vec<i64> = if any_high { Vec.with_capacity<i64>(total_rows) } else { [] }
+    for sl in slices {
+        let (from, to): (u64, u64) = (sl.from, sl.to)
+        sl.pile.with(|p: Pile| -> () {
+            let x: view Col = p.cols[col]
+            let x_nulls: bool = x.any_null()
+            if !x_nulls {
+                append_slice(mut vals, x.vals[from..to])
+                if any_null { for _ in from..to { defs.push(1) } }
+                if any_high {
+                    if x.high.len() > 0 { append_slice(mut high, x.high[from..to]) } else { for i in from..to { high.push(x.vals[i] >> 63) } }
+                }
+            } else {
+                for i in from..to {
+                    if x.has(i) {
+                        defs.push(1)
+                        vals.push(x.vals[i])
+                        if any_high { high.push(if x.high.len() > 0 { x.high[i] } else { x.vals[i] >> 63 }) }
+                    } else {
+                        defs.push(0)
+                    }
+                }
+            }
+        })
+    }
+    if vals.len() == total_rows { defs.clear() }
+    let e = pqwrite.Entries { rows: total_rows, defs: move defs, vals: move vals, high: move high }
+    [pqwrite.encode_chunk(leaf, e, none, o.opt, mut sc, .Some(o.dict_budget))?]
+}
+
+/// Concatenates the leading columns (if any) of `slices`.
+priv fn slices_lead(o: Outlet, slices: [PileSlice]) -> Vec<Col> {
+    let lead: u64 = line_lead(o)
+    if lead == 0 || slices.len() == 0 { return [] }
+    let out: Vec<Col> = []
+    for c in 0..lead {
+        let typ: Type = slices[0].pile.with(|p: Pile| -> Type { p.cols[c].typ })
+        let vals: Vec<i64> = []
+        for sl in slices {
+            let (from, to): (u64, u64) = (sl.from, sl.to)
+            sl.pile.with(|p: Pile| -> () { append_slice(mut vals, p.cols[c].vals[from..to]) })
+        }
+        out.push(Col { typ: typ, vals: move vals })
+    }
+    out
+}
+
+/// Extracts non-empty zero-copy slices and total rows from `run`.
+priv fn unpack_run(o: Outlet, move run: Vec<Remainder>) -> (Place, Vec<PileSlice>, u64) {
+    let at: Place = run[0].at
+    let slices: Vec<PileSlice> = Vec.new_linear<PileSlice>()
+    let total: u64 = 0
+    o.line_piles.with(|mut lp: LinePiles| -> () {
+        for s in move run {
+            if s.slice_id != NO_PILE {
+                if s.to > s.from {
+                    if lp.take(s.slice_id) is .Some(sh) {
+                        total += s.to - s.from
+                        slices.push_linear(PileSlice { pile: move sh, from: s.from, to: s.to })
+                    }
+                }
+            } else {
+                let Remainder { pile, .. } = move s
+                if move pile is .Some(p) {
+                    let n: u64 = p.n
+                    if n > 0 {
+                        total += n
+                        slices.push_linear(PileSlice { pile: std.sync.Shared.new<Pile>(move p), from: 0, to: n })
+                    }
+                }
+            }
+        }
+    })
+    (at, move slices, total)
+}
+
+/// Materializes `slices` into a single `Pile` (for byte-limited cuts or `total > group_rows`).
+priv fn assemble_slices(o: Outlet, slices: [PileSlice]) -> Pile {
+    let (part, types): (Vec<tabular.Datum>, Vec<Type>) = slices[0].pile.with(|p: Pile| -> (Vec<tabular.Datum>, Vec<Type>) {
+        (p.part.clone(), [c.typ for c in p.cols])
+    })
+    let whole: Pile = Pile.new(part, types, o.opt.max_text_dict_values(), o.opt.dict_bytes)
+    for sl in slices {
+        let (from, to): (u64, u64) = (sl.from, sl.to)
+        sl.pile.with(|p: Pile| -> () {
+            if from == 0 && to == p.n { whole.add_all(p) } else { whole.add_part(p, from, to) }
+        })
+    }
+    whole
+}
+
+/// Returns the column indices `lead..cols` of `slices` sorted largest-first.
+priv fn slices_col_order(slices: [PileSlice], o: Outlet) -> Vec<u64> {
+    let lead: u64 = line_lead(o)
+    let n_cols: u64 = slices[0].pile.with(|p: Pile| -> u64 { p.cols.len() })
+    let work: Vec<(u64, u64)> = [(slices_col_work(slices, o, c), c) for c in lead..n_cols]
+    work.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { b.0.cmp(a.0) })
+    [c for (_, c) in work]
+}
+
+/// Publishes a settled run as a collaborative [[ColumnJob]] so idle scan workers can encode its columns in parallel.
+priv fn Outlet.start_column_job(o: Outlet, move run: Vec<Remainder>) -> bool {
+    let (at, slices, total) = unpack_run(o, move run)
+    if slices.len() == 0 {
+        drop_slices(move slices)
+        o.line_up.with(|mut l: LineUp| -> () { l.leaving = [p for p in l.leaving if p != at] })
+        return true
+    }
+    let lead_cols: Vec<Col> = slices_lead(o, slices)
+    let part: Vec<tabular.Datum> = slices[0].pile.with(|p: Pile| -> Vec<tabular.Datum> { p.part.clone() })
+    let order: Vec<u64> = slices_col_order(slices, o)
+    let n_cols: u64 = order.len()
+    let slots: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = [.Ok([]) for _ in 0..n_cols]
+    let job = std.sync.Shared.new<ColumnJob>(ColumnJob {
+        at: at, rows: total, slices: move slices, lead: move lead_cols, part: move part,
+        order: move order, next: std.sync.Atomic.new(0u64), done: std.sync.Atomic.new(0u64),
+        chunks: std.sync.Mutex.new<Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>>(move slots),
+    })
+    let one: Option<std.sync.Shared<ColumnJob>> = .Some(move job)
+    o.jobs.with(|mut js: Vec<std.sync.Shared<ColumnJob>>| -> () {
+        if std.mem.replace(mut one, .None) is .Some(j) { js.push_linear(move j) }
+    })
+    if move one is .Some(j) { drop_column_job(move j) }
+    let _ = o.job_cols.fetch_add(n_cols, .AcqRel)
+    true
+}
+
+/// Claims and encodes one column of an active [[ColumnJob]]. Returns `(did_work, ok)`.
+pub fn Outlet.help_encode_one(o: Outlet) -> (bool, bool) {
+    if o.job_cols.load(.Acquire) == 0 { return (false, true) }
+    let picked: Option<std.sync.Shared<ColumnJob>> = .None
+    o.jobs.with(|mut js: Vec<std.sync.Shared<ColumnJob>>| -> () {
+        for i in 0..js.len() {
+            let avail: bool = js[i].with(|j: ColumnJob| -> bool { j.next.load(.Relaxed) < j.order.len() })
+            if avail {
+                if std.mem.replace(mut picked, .Some(js[i].share())) is .Some(old) { drop_column_job(move old) }
+                return
+            }
+        }
+    })
+    let .Some(h) = move picked else { return (false, true) }
+    let (pos, n_cols, col, at): (u64, u64, u64, Place) = h.with(|j: ColumnJob| -> (u64, u64, u64, Place) {
+        let p: u64 = j.next.fetch_add(1u64, .AcqRel)
+        let n: u64 = j.order.len()
+        (p, n, if p < n { j.order[p] } else { 0 }, j.at)
+    })
+    if pos >= n_cols {
+        drop_column_job(move h)
+        return (false, true)
+    }
+    let _ = o.job_cols.fetch_sub(1u64, .AcqRel)
+    let lead: u64 = line_lead(o)
+    let kept: Option<pqwrite.Scratch> = o.tools.with(|mut s: Vec<pqwrite.Scratch>| -> Option<pqwrite.Scratch> { s.try_pop() })
+    let sc: pqwrite.Scratch = match move kept { .Some(x) => move x, .None => pqwrite.Scratch.new() }
+    let res: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = h.with(|j: ColumnJob| -> Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> {
+        try encode_slices_col(o, j.slices, j.rows, col, mut sc)
+    })
+    let back: Vec<pqwrite.Scratch> = [move sc]
+    o.tools.with(|mut s: Vec<pqwrite.Scratch>| -> () { while back.try_pop() is .Some(x) { s.push(move x) } })
+    let one_res: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = [move res]
+    let finished: bool = h.with(|j: ColumnJob| -> bool {
+        j.chunks.with(|mut cs: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>| -> () {
+            if one_res.try_pop() is .Some(r) { cs[col - lead] = move r }
+        })
+        j.done.fetch_add(1u64, .AcqRel) + 1 == n_cols
+    })
+    if !finished {
+        drop_column_job(move h)
+        return (true, true)
+    }
+    // Remove job from active list so piles are freed as soon as this last handle drops.
+    let dropped: Vec<std.sync.Shared<ColumnJob>> = Vec.new_linear<std.sync.Shared<ColumnJob>>()
+    o.jobs.with(|mut js: Vec<std.sync.Shared<ColumnJob>>| -> () {
+        let old: Vec<std.sync.Shared<ColumnJob>> = std.mem.replace<Vec<std.sync.Shared<ColumnJob>>>(mut js, Vec.new_linear<std.sync.Shared<ColumnJob>>())
+        old.drain_with(|move j: std.sync.Shared<ColumnJob>| {
+            if j.with(|x: ColumnJob| -> bool { x.at == at }) { dropped.push_linear(move j) } else { js.push_linear(move j) }
+        })
+    })
+    dropped.drain_with(|move j: std.sync.Shared<ColumnJob>| { drop_column_job(move j) })
+    let (rows, part, lead_cols, assembled): (u64, Vec<tabular.Datum>, Vec<Col>, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>) = h.with(|j: ColumnJob| -> (u64, Vec<tabular.Datum>, Vec<Col>, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>) {
+        let all: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = j.chunks.with(|mut cs: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>| -> Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> { std.mem.take(mut cs) })
+        let out: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try {
+            let flat: Vec<pqwrite.Chunk> = []
+            for r in move all {
+                let cs: Vec<pqwrite.Chunk> = (move r)?
+                for ch in move cs { flat.push(move ch) }
+            }
+            move flat
+        }
+        (j.rows, j.part.clone(), [x.clone() for x in j.lead], move out)
+    })
+    drop_column_job(move h)
+    let ok: bool = o.send_made(move assembled, rows, move lead_cols, part, [], at)
+    o.line_up.with(|mut l: LineUp| -> () { l.leaving = [p for p in l.leaving if p != at] })
+    o.tell_upto()
+    (true, ok)
+}
+
+/// Encodes a run directly without assembling a combined whole `Pile`, sequentially on one thread.
+priv fn Outlet.send_run_direct(o: Outlet, move run: Vec<Remainder>) -> bool {
+    let (at, slices, total) = unpack_run(o, move run)
+    if slices.len() == 0 {
+        drop_slices(move slices)
+        o.line_up.with(|mut l: LineUp| -> () { l.leaving = [p for p in l.leaving if p != at] })
+        return true
+    }
+    let kept: Option<pqwrite.Scratch> = o.tools.with(|mut s: Vec<pqwrite.Scratch>| -> Option<pqwrite.Scratch> { s.try_pop() })
+    let sc: pqwrite.Scratch = match move kept { .Some(x) => move x, .None => pqwrite.Scratch.new() }
+    let lead: u64 = line_lead(o)
+    let n_cols: u64 = slices[0].pile.with(|p: Pile| -> u64 { p.cols.len() })
+    let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try {
+        let out: Vec<pqwrite.Chunk> = []
+        for col in lead..n_cols {
+            for ch in move encode_slices_col(o, slices, total, col, mut sc)? { out.push(move ch) }
+        }
+        move out
+    }
+    let back: Vec<pqwrite.Scratch> = [move sc]
+    o.tools.with(|mut s: Vec<pqwrite.Scratch>| -> () { while back.try_pop() is .Some(x) { s.push(move x) } })
+    let lead_cols: Vec<Col> = slices_lead(o, slices)
+    let part: Vec<tabular.Datum> = slices[0].pile.with(|p: Pile| -> Vec<tabular.Datum> { p.part.clone() })
+    drop_slices(move slices)
+    let sent: bool = o.send_made(move made, total, move lead_cols, part, [], at)
+    o.line_up.with(|mut l: LineUp| -> () { l.leaving = [p for p in l.leaving if p != at] })
+    sent
+}
+
+/// Encodes a run directly across `slices` with columns encoded in parallel, largest first.
+priv fn Outlet.send_run_parallel(o: Outlet, move run: Vec<Remainder>) -> bool needs { std.tasks.Tasks } {
+    let (at, slices, total) = unpack_run(o, move run)
+    if slices.len() == 0 {
+        drop_slices(move slices)
+        o.line_up.with(|mut l: LineUp| -> () { l.leaving = [p for p in l.leaving if p != at] })
+        return true
+    }
+    if o.form is .Some(_) || o.opt.group_bytes < std.u64.MAX || total > o.opt.group_rows {
+        let sent: bool = if slices.len() == 1 && slices[0].from == 0 && slices[0].pile.with(|p: Pile| -> bool { slices[0].to == p.n }) {
+            slices[0].pile.with(|p: Pile| -> bool { o.send_pile_parallel(p, at) })
+        } else {
+            let whole: Pile = assemble_slices(o, slices)
+            o.send_pile_parallel(whole, at)
+        }
+        drop_slices(move slices)
+        o.line_up.with(|mut l: LineUp| -> () { l.leaving = [p for p in l.leaving if p != at] })
+        return sent
+    }
+    let lead: u64 = line_lead(o)
+    let order: Vec<u64> = slices_col_order(slices, o)
+    let n_cols: u64 = order.len()
+    let made: Vec<(u64, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>)> = std.tasks.par_map_dynamic<u64, (u64, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>)>(order, 1, |col: u64| -> (u64, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>) {
+        let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+        (col - lead, try encode_slices_col(o, slices, total, col, mut sc))
+    })
+    let assembled: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try {
+        let ordered: Vec<Option<Vec<pqwrite.Chunk>>> = [.None for _ in 0..n_cols]
+        for item in move made {
+            let (idx, r) = move item
+            ordered[idx] = .Some(r?)
+        }
+        let flat: Vec<pqwrite.Chunk> = []
+        for slot in move ordered {
+            if move slot is .Some(cs) { for ch in move cs { flat.push(move ch) } }
+        }
+        move flat
+    }
+    let lead_cols: Vec<Col> = slices_lead(o, slices)
+    let part: Vec<tabular.Datum> = slices[0].pile.with(|p: Pile| -> Vec<tabular.Datum> { p.part.clone() })
+    drop_slices(move slices)
+    let sent: bool = o.send_made(move assembled, total, move lead_cols, part, [], at)
+    o.line_up.with(|mut l: LineUp| -> () { l.leaving = [p for p in l.leaving if p != at] })
+    sent
+}
 
 /// Encodes a run as one row group. Says whether it could.
 priv fn Outlet.send_run(o: Outlet, move run: Vec<Remainder>) -> bool {
+    if o.opt.common_groups {
+        if o.form is .None && o.opt.group_bytes == std.u64.MAX {
+            let total: u64 = run.fold(0u64, |n: u64, r: Remainder| -> u64 { n + r.rows })
+            if total <= o.opt.group_rows { return o.send_run_direct(move run) }
+        }
+        let (at, slices, _) = unpack_run(o, move run)
+        if slices.len() == 0 {
+            drop_slices(move slices)
+            o.line_up.with(|mut l: LineUp| -> () { l.leaving = [p for p in l.leaving if p != at] })
+            return true
+        }
+        let sent: bool = if slices.len() == 1 && slices[0].from == 0 && slices[0].pile.with(|p: Pile| -> bool { slices[0].to == p.n }) {
+            slices[0].pile.with(|p: Pile| -> bool { o.send_pile(p, at) })
+        } else {
+            let whole: Pile = assemble_slices(o, slices)
+            o.send_pile(whole, at)
+        }
+        drop_slices(move slices)
+        o.line_up.with(|mut l: LineUp| -> () { l.leaving = [p for p in l.leaving if p != at] })
+        return sent
+    }
     let at: Place = run[0].at
     let whole: Vec<Pile> = []
     for s in move run {
@@ -233,7 +854,7 @@ priv fn LineUp.sent_upto(l: LineUp) -> Place {
     while b < l.settled.len() && l.settled[b] == UNPLACED { b += 1 }
     let out = Place { group: if b < l.settled.len() { l.settled[b] } else { b << RANK_BITS }, row: 0 }
     for p in l.leaving { if p.is_before(out) { out = p } }
-    for r in l.waiting { if r.pile is .Some(_) && r.at.is_before(out) { return r.at } }
+    for r in l.waiting { if r.has_pile() && r.at.is_before(out) { return r.at } }
     out
 }
 
@@ -253,13 +874,39 @@ priv fn Outlet.tell_upto(o: Outlet) {
 /// that at the end of the query all have some to encode, in [[Outlet.send_waiting]]. If the scan `ends`, with no more row groups than workers, that is soon.
 /// The same goes for the stretches `behind` that, see [[scan.Sink.settled]]: one row group that comes late doesn't hold up all others.
 pub fn Outlet.settle(o: Outlet, branch: u64, rank: u64, workers: u64, ends: bool, behind: Vec<(u64, u64)> = []) -> bool {
+    let limit: u64 = o.wait_byte_limit()
+    let exact: bool = o.opt.common_groups && o.form is .None
+    let need_rows: u64 = if exact { o.opt.group_rows } else { o.opt.group_rows * workers }
     if !o.line_up.with(|mut l: LineUp| -> bool {
         l.note_settled(branch, rank)
         l.note_behind(branch, behind)
         let (rows, bytes): (u64, u64) = l.size()
-        l.asked || !ends && (l.runs.len() > 0 || rows >= o.opt.group_rows * workers) || bytes >= std.num.min(o.room / 2, WAITING_BYTES * workers) || l.waiting.len() >= LONGEST_LINE
+        l.asked || !ends && (l.runs.len() > 0 || rows >= need_rows) || bytes >= std.num.min(limit, WAITING_BYTES * workers) || l.waiting.len() >= LONGEST_LINE
     }) { return true }
     o.find_runs(branch, .Some(rank), o.opt.group_rows)
+    if exact && o.opt.group_bytes == std.u64.MAX && workers > 1 {
+        if !ends {
+            // Keep at most one active ColumnJob in memory so workers collaborate on its columns without holding multiple raw groups.
+            if o.jobs.with(|mut js: Vec<std.sync.Shared<ColumnJob>>| -> bool { js.len() == 0 }) {
+                if o.next_run() is .Some((run, _, _)) {
+                    if !o.start_column_job(move run) { return false }
+                }
+            }
+            // Drain the active job whenever another settled run is queued or waiting rows pass half the memory limit,
+            // so raw row groups don't accumulate ahead of encoding.
+            while o.has_encode_work() && o.line_up.with(|mut l: LineUp| -> bool { l.runs.len() > 0 || l.size().1 >= limit / 2 }) {
+                let (did, ok): (bool, bool) = o.help_encode_one()
+                if !ok { return false }
+                if !did { break }
+            }
+            if o.has_encode_work() {
+                let (_, ok): (bool, bool) = o.help_encode_one()
+                if !ok { return false }
+            }
+        }
+        o.tell_upto()
+        return true
+    }
     // One row group that was late can settle many runs. Each worker that comes by takes one of them, so that not one has to encode them all.
     while o.next_run() is .Some((run, left, bytes)) {
         if !o.send_run(move run) { return false }
@@ -282,10 +929,35 @@ priv fn Outlet.next_run(o: Outlet) -> Option<(Vec<Remainder>, u64, u64)> {
 
 /// Sends all that still waits, once the query has ended.
 pub fn Outlet.send_waiting(o: Outlet, workers: u64) needs { std.tasks.Tasks } {
+    let w_count: u64 = std.num.max(workers, 1)
+    if o.has_encode_work() {
+        let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>([k for k in 0..w_count], 1, |_: u64| -> bool {
+            while o.has_encode_work() {
+                let (did, ok): (bool, bool) = o.help_encode_one()
+                if !ok { return false }
+                if !did { break }
+            }
+            true
+        })
+    }
     // With little left, all workers get some of it, in row groups of at least a quarter of the size, see [[Worker.is_worth_sending]].
     let (rows, _) = o.line_up.with(|mut l: LineUp| -> (u64, u64) { l.size() })
-    o.find_runs(0, .None, std.num.clamp(rows / std.num.max(workers, 1), o.opt.group_rows / 4, o.opt.group_rows))
-    let ks: Vec<u64> = o.line_up.with(|mut l: LineUp| -> Vec<u64> { [k for k in 0..l.runs.len()] })
+    let exact: bool = o.opt.common_groups && o.form is .None
+    let most: u64 = if exact { o.opt.group_rows } else { std.num.clamp(rows / w_count, o.opt.group_rows / 4, o.opt.group_rows) }
+    o.find_runs(0, .None, most)
+    let n_runs: u64 = o.line_up.with(|mut l: LineUp| -> u64 { l.runs.len() })
+    if exact {
+        let rem: u64 = n_runs % w_count
+        let bulk: u64 = n_runs - rem
+        if bulk > 0 {
+            let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>([k for k in 0..bulk], 1, |_: u64| -> bool { if o.next_run() is .Some((run, _, _)) { o.send_run(move run) } else { true } })
+        }
+        for _ in 0..rem {
+            if o.next_run() is .Some((run, _, _)) { if !o.send_run_parallel(move run) { break } }
+        }
+        return
+    }
+    let ks: Vec<u64> = [k for k in 0..n_runs]
     let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(ks, 1, |_: u64| -> bool { if o.next_run() is .Some((run, _, _)) { o.send_run(move run) } else { true } })
 }
 
@@ -347,7 +1019,9 @@ pub fn Context.end_line(cx: Context, outlet: Option<view Outlet>, branch: u64, m
 /// How many row groups of the source fill one of the file, after `units` of them.
 pub fn Worker.units_worth(w: Worker, cx: Context, o: Outlet, units: u64) -> u64 {
     if w.error is .Some(_) || w.gathered(cx.progs[w.branch]) >= o.most / 2 { return units }
-    std.num.max(o.opt.group_rows * units / std.num.max(w.fed_run, 1), 1)
+    // Under common_groups, LineUp combines consecutive runs seamlessly; cap each worker's grab at 512K rows so all workers scan in parallel and keep local buffers small.
+    let target: u64 = if o.opt.common_groups && o.form is .None { std.num.min(o.opt.group_rows, 524_288) } else { o.opt.group_rows }
+    std.num.max(target * units / std.num.max(w.fed_run, 1), 1)
 }
 
 /// Drops the room that the values of `x` have to grow, which can be as much as they take: nothing is added while they wait.
@@ -367,26 +1041,53 @@ pub fn Worker.leave_run(mut w: Worker, cx: Context, o: Outlet) {
         return
     }
     let p: view Prog = cx.progs[w.branch]
+    let exact: bool = o.opt.common_groups && o.form is .None && o.flow is .None && o.splits.len() == 0
+    if exact {
+        leave_into_line(mut w, cx, o, 0, true, false)
+        w.in_run = false
+        return
+    }
     if w.fed >= o.opt.group_rows / 2 || w.gathered(p) >= o.most / 2 {
         w.hand_all(cx, o)
         w.in_run = false
         return
     }
     w.in_run = false
+    leave_into_line(mut w, cx, o, 0, true, false)
+}
+
+/// Moves gathered rows from `w` into [[LineUp]]. When `!by_mem` and `w.fed` exceeds a multiple of
+/// `group_rows`, leaves the exact full row groups in [[LineUp]] and keeps the trailing remainder on `w`.
+priv fn leave_into_line(mut w: Worker, cx: Context, o: Outlet, keep_from: u64, by_mem: bool, relieve: bool) {
     if o.shut.load(.Acquire) { return w.stop(.Disk { what: "the rows can't be written" }) }
+    let p: view Prog = cx.progs[w.branch]
+    let (kept, _) = w.kept_before(p, keep_from)
     let names: Vec<Names> = [p.meta[x.to_u64()].names for x in p.outs]
     let types: Vec<Type> = [c.typ for c in w.cols]
-    let out: Pile = Pile.new([], types)
+    let rem: u64 = if !by_mem && w.fed > o.opt.group_rows { w.fed % o.opt.group_rows } else { 0 }
+    let take: u64 = w.fed - rem
+    let tail_cols: Vec<Col> = []
+    let tail_apart: Vec<Kept> = []
+    let tail_own: Vec<parquet.StrTable> = []
+    if rem > 0 {
+        let keep_rows: Vec<u32> = [i.to_u32() for i in take..w.fed]
+        let (tc, ta, to) = save_worker_tail(w, cx, p, names, kept, 0, [], w.cols, keep_rows)
+        tail_cols = move tc
+        tail_apart = move ta
+        tail_own = move to
+        for c in mut w.cols { c.truncate(take) }
+    }
+    let out: Pile = Pile.new([], types, o.opt.max_text_dict_values(), o.opt.dict_bytes)
     let nested: Vec<u64> = out.take_kept(mut w, cx, p)
-    // Texts go along with the table they are in, unless that is another column's too or most of it is of rows that were dropped.
+    // Texts go along with the table they are in, unless that is another column's too, kept for earlier instructions, or most of it is of rows that were dropped.
     let copied: Vec<bool> = []
     for c in 0..w.cols.len() {
         copied.push(match names[c] {
-            .Own(d) => w.has_strays(p, d) || names[..c].any(|x: Names| -> bool { x is .Own(e) && e == d }),
+            .Own(d) => kept[d] || w.has_strays(p, d) || names[..c].any(|x: Names| -> bool { x is .Own(e) && e == d }),
             .Shared(_) => true,
             _ => false,
         })
-        if copied[c] && !nested.contains(c) { out.add(c, w.cols[c], table_of(w.own, cx.dicts, names[c]), 0, w.fed) }
+        if copied[c] && !nested.contains(c) { out.add(c, w.cols[c], table_of(w.own, cx.dicts, names[c]), 0, take) }
     }
     for c in 0..w.cols.len() {
         if copied[c] || nested.contains(c) { continue }
@@ -395,8 +1096,12 @@ pub fn Worker.leave_run(mut w: Worker, cx: Context, o: Outlet) {
         fit_values(mut out.cols[c])
     }
     w.cols = [Col.new(t, 0) for t in types]
-    out.n = w.fed
+    out.n = take
     w.fed = 0
     o.leave_rows(w.from, move out)
-    w.forget(cx)
+    if relieve { w.from = nth_place(w.from, std.num.max((take + o.opt.group_rows - 1) / o.opt.group_rows, 1)) }
+    w.forget(cx, keep_from)
+    if rem > 0 { restore_worker_tail(mut w, kept, move tail_cols, move tail_apart, move tail_own, rem) }
+    w.floor = std.u64.saturating_sub(w.gathered(p), kept_own_size(w, kept))
+    if relieve && !o.relieve() { w.stop(.Disk { what: "the rows can't be written" }) }
 }

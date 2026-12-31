@@ -1,15 +1,15 @@
 /// Bound-plan classifier for incremental materialized view refresh (strict allowlist).
 ///
 /// Classifies a bound view `Statement` (pre-optimize) into one of:
-/// - Class A (`MergeGroups`): single GROUP BY (or ungrouped) over a linear base with mergeable
-///   aggregates (`count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, any with `FILTER`).
-/// - Class B (`RecomputeGroups`): recompute only affected groups / partitions via semi-join
+/// - `merge` (`MergeGroups`): single GROUP BY (or ungrouped) over a linear base (including
+///   `LEFT`/`RIGHT`/`SEMI`/`ANTI`/non-null-aware `Mark` joins and nullable-side keys) with
+///   mergeable aggregates (`count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, any with `FILTER`).
+/// - `recompute` (`RecomputeGroups`): recompute only affected groups / partitions via semi-join
 ///   pushdown (any deterministic aggregate, `HAVING`, `DISTINCT`, `ROLLUP`/`GROUPING SETS` with a
-///   common key, `list`/`string_agg` gather windows, window functions sharing a common `PARTITION BY`,
-///   and `LEFT`/`RIGHT`/`SEMI`/`ANTI` joins whose keys come from the preserved side only).
-/// - Class C (`RowsNoGroups`): linear query (filters, projections, inner/cross joins, `UNION ALL`,
-///   `UNNEST`) with no groups.
-/// - Class D (`FullRefresh`): everything else, with a clear user-facing reason.
+///   common key, `list`/`string_agg` gather windows, window functions sharing a common `PARTITION BY`).
+/// - `rows` (`RowsNoGroups`): linear query (filters, projections, inner/cross/left/right/semi/anti/
+///   non-null-aware mark joins, `UNION ALL`, `UNNEST`) with no groups.
+/// - `FullRefresh`: everything else, with a clear user-facing reason.
 namespace engine
 
 /// How a single aggregate of a Class A (`MergeGroups`) view is maintained.
@@ -450,19 +450,18 @@ pub fn check_linear(p: Plan, tables: Vec<TableInfo>) -> Result<(), str> {
             check_linear(right, tables)
         }
         .Join { left, right, join } => {
-            if join.nearest { return .Err("ASOF join") }
+            if join.nearest || join.lone { return .Err("ASOF join") }
             if join.positional { return .Err("POSITIONAL join") }
             if join.single { return .Err("scalar subquery join") }
             if join.depend { return .Err("correlated lateral join") }
+            if join.latest is .Some(_) { return .Err("unsupported join") }
             if join.null_aware { return .Err("NOT IN with NULLs") }
             match join.kind {
-                .Inner => {
+                .Inner | .Left | .Semi | .Anti | .Mark => {
                     check_linear(left, tables)?;
                     check_linear(right, tables)
                 }
                 .Full => .Err("FULL JOIN"),
-                .Left => .Err("outer join without GROUP BY"),
-                .Semi | .Anti | .Mark => .Err("semi/anti join without GROUP BY"),
             }
         }
         .Aggregate { .. } => .Err("nested aggregation"),
@@ -908,67 +907,11 @@ priv fn is_deterministic_agg(a: exec.Agg, gather_ids: Vec<u64>) -> bool {
     }
 }
 
-/// Strict allowlist check for a Class B base plan with key expressions `keys`:
-/// linear plans, plus `Left`/`Semi`/`Anti` (non-`null_aware`)/`Mark` (non-`null_aware`) joins
-/// where `keys` depend strictly on the preserved (left) side and the right side is linear.
+/// Strict allowlist check for a `recompute` base plan: any linear plan (including
+/// `LEFT`/`RIGHT`/`SEMI`/`ANTI`/non-null-aware `Mark` joins and nullable-side keys).
 pub fn check_keyable_base(p: Plan, keys: Vec<exec.Ex>, tables: Vec<TableInfo>) -> Result<(), str> {
-    // Fast path: purely linear base always works.
-    if check_linear(p, tables) is .Ok(_) { return .Ok(()) }
-    match p {
-        .Filter { input, .. } => check_keyable_base(input, keys, tables),
-        .Project { input, items } => {
-            let sub: Vec<exec.Ex> = [subst_items(e, items) for e in keys]
-            check_keyable_base(input, sub, tables)
-        }
-        .Sort { input, limit, offset, .. } => {
-            if limit is .Some(_) || offset > 0 { return .Err("query has LIMIT or OFFSET") }
-            check_keyable_base(input, keys, tables)
-        }
-        .Set { kind, left, right, ids, left_ids, right_ids } => {
-            if kind != .UnionAll { return .Err("INTERSECT or EXCEPT") }
-            let l_keys: Vec<exec.Ex> = [remap_ex_ids(e, ids, left_ids) for e in keys]
-            let r_keys: Vec<exec.Ex> = [remap_ex_ids(e, ids, right_ids) for e in keys]
-            check_keyable_base(left, l_keys, tables)?;
-            check_keyable_base(right, r_keys, tables)
-        }
-        .Join { left, right, join } => {
-            if join.nearest { return .Err("ASOF join") }
-            if join.positional { return .Err("POSITIONAL join") }
-            if join.single { return .Err("scalar subquery join") }
-            if join.depend { return .Err("correlated lateral join") }
-            if join.kind == .Full { return .Err("FULL JOIN") }
-            if join.null_aware { return .Err("NOT IN with NULLs") }
-            let l_outs: Vec<u64> = left.outputs()
-            let keys_in_left: bool = keys.all(|e: exec.Ex| -> bool { e.within(l_outs) })
-            match join.kind {
-                .Left | .Semi | .Anti | .Mark => {
-                    if !keys_in_left {
-                        return .Err("group key from nullable side of outer join")
-                    }
-                    check_linear(right, tables)?;
-                    check_keyable_base(left, keys, tables)
-                }
-                .Inner => {
-                    // Inner join over a non-linear left child (e.g. (A LEFT JOIN B) INNER JOIN C).
-                    if keys_in_left && check_linear(right, tables) is .Ok(_) {
-                        return check_keyable_base(left, keys, tables)
-                    }
-                    let r_outs: Vec<u64> = right.outputs()
-                    if keys.all(|e: exec.Ex| -> bool { e.within(r_outs) }) && check_linear(left, tables) is .Ok(_) {
-                        return check_keyable_base(right, keys, tables)
-                    }
-                    .Err("join over non-linear inputs with mixed group keys")
-                }
-                .Full => .Err("FULL JOIN"),
-            }
-        }
-        .Aggregate { .. } => .Err("nested aggregation"),
-        .Window { .. } => .Err("nested window"),
-        .Match { .. } => .Err("query uses MATCH_RECOGNIZE"),
-        .Recurse { .. } => .Err("recursive CTE"),
-        .Cut { .. } => .Err("query has LIMIT or OFFSET"),
-        _ => .Err("unsupported query operator"),
-    }
+    let _ = keys
+    check_linear(p, tables)
 }
 
 // ---- Output / hidden column mapping helpers ----
