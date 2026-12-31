@@ -1108,7 +1108,7 @@ def test_faults_limits_cancel_oldserver(tmp, local_dir):
 
     # The same for a script on stdin, once parts are on the server
     p_in = subprocess.Popen([BIN, "--no-init", "--folder", local_dir], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    p_in.stdin.write(f"ATTACH '{curl}' AS prod (TYPE iceblood); INSERT INTO prod.t SELECT sha256(a.src || i::VARCHAR) FROM local_a a, range(50000000) t(i); SELECT 'not reached';")
+    p_in.stdin.write(f"ATTACH '{curl}' AS prod (TYPE iceblood); SET VARIABLE salt = 's'; INSERT INTO prod.t SELECT sha256(getvariable('salt') || i::VARCHAR) FROM range(50000000) t(i); SELECT 'not reached';")
     p_in.stdin.close()
     p_in.stdin = None
     deadline = time.monotonic() + 20
