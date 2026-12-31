@@ -95,6 +95,13 @@ priv fn read_by(pairs: [u64; 7], passes: u64) -> u64 {
     out
 }
 
+/// For each of the `n` buffers of [[Held]], the last piece with groups in it, or [[NOWHERE_HELD]] if none has any.
+priv fn last_pieces(ws: Vec<Worker>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(n, NOWHERE_HELD)
+    for w in ws { for s in w.saved { if s.held is .Some(h) { out[h] = if out[h] == NOWHERE_HELD { s.piece } else { std.num.max(out[h], s.piece) } } } }
+    out
+}
+
 /// Merges groups that were written out, a piece at a time.
 pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>, group_outlet: Option<view Outlet> = .None, move prior_bufs: Vec<GroupBuf> = []) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let nk: u64 = p.outs.len()
@@ -149,8 +156,8 @@ pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>, grou
     let all: u64 = 0
     for x in pairs { for d in x { all += d } }
     let held: u64 = c.held()
-    // What is read is there twice: as it was, and merged.
-    let spare: u64 = std.num.max(cx.disk.memory / 2, if held < cx.disk.memory { cx.disk.memory - held } else { 0 }) / 2
+    // What is read is there twice: as it was, and merged. Merged groups that stay encoded in memory may take half of it.
+    let spare: u64 = if big { cx.disk.memory / 4 } else { std.num.max(cx.disk.memory / 2, if held < cx.disk.memory { cx.disk.memory - held } else { 0 }) / 2 }
     // A piece whose groups have many distinct values takes several passes over them, both to fit and
     // to give every worker some.
     let goal: u64 = std.num.max(std.num.min(spare, all / 4) / cx.workers, 65_536)
@@ -181,8 +188,14 @@ pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>, grou
         }
     }
     let done: Vec<Merged> = []
+    // The last piece that reads each part the workers kept in memory. With many of those, a round has one job for every worker, and the
+    // parts that no later one reads go after it, so that merged groups take their place instead of coming on top.
+    let last: Vec<u64> = if big { last_pieces(ws, cx.disk.held.bytes.len()) } else { [] }
+    let in_rounds: bool = last.len() > 0 && cx.disk.held.size() > cx.disk.memory / 16
     while done.len() < jobs.len() {
-        let some: Vec<MergeJob> = jobs[done.len()..std.num.min(jobs.len(), done.len() + (if fit < cx.workers { fit } else { jobs.len() }))].to_vec()
+        let round: u64 = if fit < cx.workers { fit } else if in_rounds { cx.workers } else { jobs.len() }
+        let some: Vec<MergeJob> = jobs[done.len()..std.num.min(jobs.len(), done.len() + round)].to_vec()
+        let c: view Context = cx
         let got: Vec<Merged> = std.tasks.par_map_dynamic<MergeJob, Merged>(some, 1, |j: MergeJob| -> Merged {
             c.merge_saved(p, ws, j, specs, place, names, big) catch { e => Merged { n: 0, part: .None, cols: [], own: [], chunks: [], error: .Some(e.clone()) } }
         })
@@ -204,6 +217,7 @@ pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>, grou
             }
             done.push(move x)
         }
+        if last.len() > 0 { cx.disk.held.drop_read(last, if done.len() < jobs.len() { jobs[done.len()].piece } else { count }) }
     }
     if big {
         let r = Rows { n: 0, cols: [], chunks: [] }
@@ -324,12 +338,16 @@ pub fn Context.finish_merged(cx: Context, p: Prog, move given: Part, move own: V
         }
         return Merged { n: x.n, part: .None, cols: move cols, own: move own, chunks: [], error: .None }
     }
-    let stays: bool = cx.may_hold(chunk_guess(cols), true)
+    // All workers get here at about the same time, so each takes its room before the next one looks.
+    let guess: u64 = chunk_guess(cols)
+    for d in 0..own.len() { if names.contains(Names.Own(d)) { guess += own[d].size() } }
+    let stays: bool = cx.take_room(guess)
     let path: str = if stays { "" } else { cx.new_path() }
     let bytes: Vec<u8> = []
     let chunks: Vec<Chunk> = encode_rows(Rows { n: x.n, cols: move cols }, names, own, cx.dicts, path, mut [], mut bytes)
     if stays {
         let _ = cx.disk.held.kept.fetch_add(bytes.len(), .Relaxed)
+        let _ = cx.disk.held.kept.fetch_sub(guess, .Relaxed)
         // Without the room it had to grow.
         return Merged { n: x.n, part: .None, cols: [], own: [], chunks: move chunks, held: .Some(bytes.clone()), error: .None }
     }
@@ -621,7 +639,29 @@ pub fn Context.split_build(mut cx: Context, p: Pipeline, i: u64) -> (Vec<u64>, V
         for t in out { chunks.append_cloned(cx.stores[cx.tables[t].store].chunks) }
         cx.leave(join.build, move chunks)
     }
+    cx.keep_split(join.build, join.keys.built, out)
     (move out, move every)
+}
+
+/// Has table `whole` be in the files of `pieces`, into which it was split by the columns `by`, for [[Context.early_pieces]] to find when another
+/// pipeline joins it by them, as the next query of a `UNION ALL` does. Splitting it again would write all of it once more.
+priv fn Context.keep_split(mut cx: Context, whole: u64, by: Vec<u64>, pieces: Vec<u64>) {
+    let store: u64 = cx.tables[whole].store
+    let old: view Rows = cx.stores[store]
+    if old.chunks.len() == 0 || old.lead is .Some(_) || old.lined || old.laid is .Some(_) || old.lent || cx.held_on.contains(store) { return }
+    let ids: Vec<u64> = cx.tables[whole].ids.clone()
+    if ids.contains(NO_NAME) || ids.len() != old.cols.len() { return }
+    let cols: Vec<u64> = []
+    for b in by { cols.push(index_in(ids, b) ?? { return }) }
+    let chunks: Vec<Chunk> = []
+    for k in 0..pieces.len() {
+        let t: view Table = cx.tables[pieces[k]]
+        if t.ids != ids || cx.stores[t.store].chunks.len() == 0 && cx.stores[t.store].n > 0 { return }
+        for x in cx.stores[t.store].chunks { chunks.push(Chunk { piece: k, ..x.clone() }) }
+    }
+    cx.leave(whole, move chunks)
+    cx.stores[store].split = move cols
+    cx.stores[store].split_in = pieces.len()
 }
 
 /// The same for a table that was split by some of the columns `by` as it went to disk. `.None` if it wasn't, or if a piece has
@@ -735,6 +775,27 @@ pub fn Context.piece_plan(cx: Context, p: Pipeline, i: u64, poured: bool) -> (Ve
     }
 }
 
+/// Whether an end only collects rows, however they come.
+priv fn takes_any_order(f: Finish) -> bool {
+    if f is .Heap { by, first, most, .. } { return by.len() == 0 && first is .None && most is .None }
+    f is .Collect { .. }
+}
+
+/// Whether the rows of each piece of join `i` can go to `o` as they are made, instead of to disk until all pieces are joined. What readers of a
+/// flow have can't be taken back, and a file whose rows are sorted needs them all.
+priv fn Context.pours_pieces(cx: Context, p: Pipeline, i: u64, o: Outlet) -> bool {
+    if o.is_flow() || o.has_lead() || cx.beside_made is .Some(_) { return false }
+    if !takes_any_order(p.finish) || cx.end_in_pieces(p, i) is .None { return false }
+    !may_have_large_keys(Pipeline { source: .One, steps: p.steps[i + 1..].to_vec(), finish: p.finish.clone() })
+}
+
+/// Whether pipelines `all` may send their rows to `o` one after the other. One that started over would take back the rows of those before it.
+/// While all build sides fit in memory, rows leave in order, which they would lose.
+pub fn Context.pours_branches(cx: Context, all: Vec<Pipeline>, o: Outlet) -> bool {
+    if o.is_flow() || o.has_lead() || all.any(|p: Pipeline| -> bool { !takes_any_order(p.finish) || may_have_large_keys(p) }) { return false }
+    all.any(|p: Pipeline| -> bool { cx.join_apart(p) is .Some(_) })
+}
+
 /// Joins each piece in `probes` with the one of the build side in `built`, and runs what follows, piece by piece where
 /// the pipeline's end allows it and otherwise over all of it.
 pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>, given: Vec<u64>, cut: Option<Cut>, flags: Flags, outlet: Option<view Outlet> = .None, group_outlet: Option<view Outlet> = .None) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
@@ -756,9 +817,16 @@ pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>
     let keys: Vec<u64> = []
     for q in 0..join.keys.probe.len() { keys.push(KEY_ID + q) }
     let old: Vec<u64> = cx.refine(mut builds, join.keys.built, mut probes, keys, false, whole)?
-    let (steps, finish, last, whole_end) = cx.piece_plan(p, i, outlet is .Some(_) || group_outlet is .Some(_))
+    let direct: bool = outlet is .Some(o) && group_outlet is .None && cut is .None && cx.pours_pieces(p, i, o)
+    let (steps, finish, last, whole_end) = cx.piece_plan(p, i, !direct && (outlet is .Some(_) || group_outlet is .Some(_)))
     // Rows that are only collected are cut at once. Groups never are.
-    let at_once: bool = whole_end && last is .None
+    let at_once: bool = whole_end && last is .None && !direct
+    // A piece that met a key past 64 bits would start over and take back what those before it sent.
+    let words: bool = cx.words
+    if direct {
+        if outlet is .Some(o) { o.scatter() }
+        for q in 0..keys.len() { cx.words = cx.words || probes.any(|t: u64| -> bool { cx.is_large(t, keys[q]) }) || builds.any(|t: u64| -> bool { cx.is_large(t, join.keys.built[q]) }) }
+    }
     let each: Option<Cut> = if at_once { cut.clone() } else { .None }
     let made: Vec<Vec<u64>> = []
     if cx.beside_made is .Some(t) {
@@ -775,7 +843,7 @@ pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>
         let mine: Vec<Step> = [.Join { join: Join { build: builds[k], keys: JoinKeys.new(move probe, join.keys.built.clone())?, ..join.clone() } }]
         mine.append_cloned(steps)
         cx.disk.pinned = .Some(builds[k])
-        made.push(run_cut(mut cx, Pipeline { source: .Table { table: probes[k] }, steps: move mine, finish: finish.clone() }, each, flags)?)
+        made.push(run_cut(mut cx, Pipeline { source: .Table { table: probes[k] }, steps: move mine, finish: if direct { p.finish.clone() } else { finish.clone() } }, each, flags, if direct { outlet } else { .None })?)
         cx.empty(builds[k])
         let all: Vec<u64> = []
         for m in made { all.append_copy(m) }
@@ -786,6 +854,7 @@ pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>
             for t in all { if !cx.on_disk(t) { cx.evict(t)? } }
         } else { cx.ease(all)? }
     }
+    cx.words = words
     let out: Vec<u64> = []
     for c in 0..made[0].len() { out.push(cx.stack([m[c] for m in made])?) }
     for t in probes { cx.discard(t) }
@@ -797,6 +866,8 @@ pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>
         if shared { cx.empty(built[k]) } else { cx.discard(built[k]) }
     }
     if at_once { return out }
+    // Rows that made no row group of their own in their piece.
+    if direct { return run_cut(mut cx, Pipeline { source: .Table { table: out[0] }, steps: [], finish: p.finish.clone() }, .None, flags, outlet)? }
     let left: Pipeline = match last {
         .Some(end) => Pipeline { source: .Table { table: out[0] }, steps: [], finish: end.clone(), group_out: p.group_out.clone() },
         .None => Pipeline { source: .Table { table: out[0] }, steps: p.steps[i + 1..].to_vec(), finish: p.finish.clone(), group_out: p.group_out.clone() },
