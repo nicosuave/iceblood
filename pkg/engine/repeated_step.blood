@@ -9,14 +9,13 @@ priv fn settled_build(r: Runner, table: u64) -> bool {
     !r.ctx.on_disk(table) && !r.ctx.has_pieces(table) && !r.ctx.too_large(table)
 }
 
-/// Whether `join` is a plain equality-capable inner or (when `allow_semi`) semi join without extra modifiers.
-priv fn plain_step_join(join: JoinInfo, allow_semi: bool) -> bool {
-    let ok_kind: bool = join.kind == .Inner || (allow_semi && join.kind == .Semi)
-    ok_kind && !join.nearest && join.latest is .None && !join.single && !join.null_aware && !join.depend && !join.lone && !join.positional
+/// Whether `join` is a plain inner, left, semi, or anti join without extra modifiers.
+priv fn plain_step_join(join: JoinInfo) -> bool {
+    (join.kind is .Inner | .Left | .Semi | .Anti) && !join.nearest && join.latest is .None && !join.single && !join.null_aware && !join.depend && !join.lone && !join.positional
 }
 
-/// Counts references to `work_q` in `p` when `p` is a repeatable step shape (chain of Project/Filter/Region/Inner Join over `work_q`
-/// and settled `Stored` tables, plus a single `Stored SEMI JOIN work_q` when `allow_semi` holds under `UNION`).
+/// Counts references to `work_q` in `p` when `p` is a repeatable step shape (chain of Project/Filter/Region/Inner/Left/Semi/Anti Join
+/// over `work_q` and settled `Stored` tables, plus a single `Stored SEMI JOIN work_q` when `allow_semi` holds under `UNION`).
 /// Returns `.None` if any unsupported node is present.
 priv fn repeatable_refs(r: Runner, p: Plan, work_q: u64, allow_semi: bool) -> Option<u64> {
     match p {
@@ -24,9 +23,14 @@ priv fn repeatable_refs(r: Runner, p: Plan, work_q: u64, allow_semi: bool) -> Op
         .Filter { input, .. } => repeatable_refs(r, input, work_q, allow_semi),
         .Project { input, .. } => if has_lists(input) { .None } else { repeatable_refs(r, input, work_q, allow_semi) },
         .Join { left, right, join } => {
-            if !plain_step_join(join, allow_semi) { return .None }
+            if !plain_step_join(join) { return .None }
+            if join.kind is .Left | .Anti {
+                if right is .Stored { table, .. } && settled_build(r, table) { return repeatable_refs(r, left, work_q, allow_semi) }
+                return .None
+            }
             if join.kind == .Semi {
-                if left is .Stored { table, ids: bids, .. } && settled_build(r, table) {
+                if right is .Stored { table, .. } && settled_build(r, table) { return repeatable_refs(r, left, work_q, allow_semi) }
+                if allow_semi && left is .Stored { table, ids: bids, .. } && settled_build(r, table) {
                     if repeatable_refs(r, right, work_q, false) == .Some(1) && join.on.any(|e: exec.Ex| -> bool { joins_by_eq(e, right.outputs(), bids) }) { return .Some(1) }
                 }
                 return .None
@@ -37,19 +41,20 @@ priv fn repeatable_refs(r: Runner, p: Plan, work_q: u64, allow_semi: bool) -> Op
         }
         .Region { inner } => {
             if inner.parts.len() == 0 { return .None }
-            if inner.hung.len() == 1 {
-                if !allow_semi || inner.parts.len() != 1 { return .None }
-                let .Stored { table, ids: bids, .. } = inner.parts[0] else { return .None }
-                if !settled_build(r, table) || !inner.all.all(|e: exec.Ex| -> bool { e.within(bids) }) { return .None }
-                let h: view Hung = inner.hung[0]
-                if h.join.kind != .Semi || !plain_step_join(h.join, true) { return .None }
-                if repeatable_refs(r, h.plan, work_q, false) != .Some(1) { return .None }
-                if !h.join.on.any(|e: exec.Ex| -> bool { joins_by_eq(e, h.plan.outputs(), bids) }) { return .None }
-                return .Some(1)
+            if inner.hung.len() == 1 && allow_semi && inner.parts.len() == 1 {
+                if inner.parts[0] is .Stored { table, ids: bids, .. } && settled_build(r, table)
+                    && inner.all.all(|e: exec.Ex| -> bool { e.within(bids) })
+                    && inner.hung[0].join.kind == .Semi && plain_step_join(inner.hung[0].join)
+                    && repeatable_refs(r, inner.hung[0].plan, work_q, false) == .Some(1)
+                    && inner.hung[0].join.on.any(|e: exec.Ex| -> bool { joins_by_eq(e, inner.hung[0].plan.outputs(), bids) })
+                {
+                    return .Some(1)
+                }
             }
-            if inner.hung.len() > 0 { return .None }
             let refs: u64 = 0
+            let have: Vec<u64> = []
             for part in inner.parts {
+                have.append_copy(part.outputs())
                 if part is .Stored { table, .. } {
                     if !settled_build(r, table) { return .None }
                     continue
@@ -57,7 +62,17 @@ priv fn repeatable_refs(r: Runner, p: Plan, work_q: u64, allow_semi: bool) -> Op
                 let n: u64 = repeatable_refs(r, part, work_q, allow_semi)?
                 refs += n
             }
-            if refs == 1 { .Some(1) } else { .None }
+            if refs != 1 { return .None }
+            for h in inner.hung {
+                if !(h.join.kind is .Left | .Anti | .Semi) || !plain_step_join(h.join) { return .None }
+                let .Stored { table, ids: bids, .. } = h.plan else { return .None }
+                if !settled_build(r, table) { return .None }
+                let both: Vec<u64> = have.clone()
+                both.append_copy(bids)
+                if !h.join.on.all(|e: exec.Ex| -> bool { e.within(both) }) { return .None }
+                if h.join.kind == .Left { have = move both }
+            }
+            .Some(1)
         }
         _ => .None,
     }
@@ -100,12 +115,17 @@ priv fn pick_build(parts: Vec<Plan>, left: Vec<u64>, preds: Vec<exec.Ex>, have: 
     any_link ?? 0
 }
 
-/// Lowers a repeatable region with `work_q` as the probe pipeline and every settled `Stored` part as an inner-join build side.
+/// Lowers a repeatable region with `work_q` as the probe pipeline and every settled `Stored` part or hung join as a build side.
 /// Under `UNION`, a single `Stored SEMI JOIN work` is lowered as `work INNER JOIN Stored` since `Known` drops duplicate outputs.
 priv fn lower_repeatable_region(mut r: Runner, inner: Region, work_q: u64, work_table: u64, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    if inner.hung.len() == 1 {
+    let wp: Option<u64> = .None
+    let left: Vec<u64> = []
+    for i in 0..inner.parts.len() {
+        if inner.parts[i] is .Stored { .. } { left.push(i) } else { wp = .Some(i) }
+    }
+    let .Some(w_idx) = wp else {
         let .Stored { table: bt, ids: bids, .. } = inner.parts[0] else { fail wrong("a stored table was expected") }
         let build_table: u64 = bt
         if inner.all.len() > 0 {
@@ -120,17 +140,13 @@ priv fn lower_repeatable_region(mut r: Runner, inner: Region, work_q: u64, work_
         if inner.spelled.len() > 0 { out.steps.push(.Compute { items: inner.spelled.clone() }) }
         return out
     }
-    let wp: u64 = 0
-    let left: Vec<u64> = []
-    for i in 0..inner.parts.len() {
-        if inner.parts[i] is .Stored { .. } { left.push(i) } else { wp = i }
-    }
-    let out: Pipe = lower_repeatable(mut r, inner.parts[wp], work_q, work_table, pool)?
-    let have: Vec<u64> = inner.parts[wp].outputs()
+    let out: Pipe = lower_repeatable(mut r, inner.parts[w_idx], work_q, work_table, pool)?
+    let have: Vec<u64> = inner.parts[w_idx].outputs()
+    let more_joins: bool = left.len() > 0 || inner.hung.len() > 0
     let early: Vec<exec.Ex> = []
     let preds: Vec<exec.Ex> = []
     for e in inner.all {
-        if e.within(have) && (left.len() == 0 || e.column_list().len() > 0) { early.push(e.clone()) } else { preds.push(e.clone()) }
+        if e.within(have) && (!more_joins || e.column_list().len() > 0 && !can_fail(e)) { early.push(e.clone()) } else { preds.push(e.clone()) }
     }
     with_filter(mut out, early)
     while left.len() > 0 {
@@ -141,13 +157,27 @@ priv fn lower_repeatable_region(mut r: Runner, inner: Region, work_q: u64, work_
         let .Stored { table: bt, ids: bids, .. } = inner.parts[part_i] else { fail wrong("a stored table was expected") }
         let both: Vec<u64> = have.clone()
         both.append_copy(bids)
+        let last_join: bool = left.len() == 0 && inner.hung.len() == 0
         let (on, rest): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
         for e in preds {
-            if e.touches(bids) && e.within(both) { on.push(e.clone()) } else { rest.push(e.clone()) }
+            if e.touches(bids) && e.within(both) && (last_join || !can_fail(e)) { on.push(e.clone()) } else { rest.push(e.clone()) }
         }
         out = joined(mut r, move out, table_pipe(bt), bids, .Inner, JoinInfo { kind: .Inner, on: move on }, pool)?
         have = move both
         preds = move rest
+    }
+    if inner.hung.len() > 0 && preds.len() > 0 {
+        let (pre_hung, rest): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+        for e in preds {
+            if e.within(have) && e.column_list().len() > 0 && !can_fail(e) { pre_hung.push(e.clone()) } else { rest.push(e.clone()) }
+        }
+        with_filter(mut out, pre_hung)
+        preds = move rest
+    }
+    for h in inner.hung {
+        let .Stored { table: bt, ids: bids, .. } = h.plan else { fail wrong("a stored table was expected") }
+        out = joined(mut r, move out, table_pipe(bt), bids, plain_kind(h.join.kind), h.join, pool)?
+        if h.join.kind == .Left { have.append_copy(bids) }
     }
     with_filter(mut out, preds)
     if inner.made.len() > 0 { out.steps.push(.Compute { items: inner.made.clone() }) }
@@ -173,7 +203,16 @@ priv fn lower_repeatable(mut r: Runner, p: Plan, work_q: u64, work_table: u64, p
             out
         }
         .Join { left, right, join } => {
+            if join.kind is .Left | .Anti {
+                let .Stored { table, ids, .. } = right else { fail wrong("a stored table was expected") }
+                let probe: Pipe = lower_repeatable(mut r, left, work_q, work_table, pool)?
+                return joined(mut r, move probe, table_pipe(table), ids, plain_kind(join.kind), join, pool)?
+            }
             if join.kind == .Semi {
+                if right is .Stored { table, ids, .. } {
+                    let probe: Pipe = lower_repeatable(mut r, left, work_q, work_table, pool)?
+                    return joined(mut r, move probe, table_pipe(table), ids, .Semi, join, pool)?
+                }
                 let .Stored { table, ids, .. } = left else { fail wrong("a stored table was expected") }
                 let probe: Pipe = lower_repeatable(mut r, right, work_q, work_table, pool)?
                 return joined(mut r, move probe, table_pipe(table), ids, .Inner, JoinInfo { kind: .Inner, on: join.on.clone() }, pool)?
