@@ -144,7 +144,6 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 |---|---:|---:|
 | **iceblood 0.4.2** | **810&nbsp;ms** | **27&nbsp;ms** |
 | **iceblood 0.4.2, no data cache** | **776&nbsp;ms** | **447&nbsp;ms** |
-| DuckDB 2.0.1, Parquet files | 1,077&nbsp;ms | 413&nbsp;ms |
 | Pivot 0.1.2 | 1,196&nbsp;ms | 40&nbsp;ms |
 | Lakeserve 0.2.1 | 1,211&nbsp;ms | 168&nbsp;ms |
 | DuckDB 2.0.1 | 1,376&nbsp;ms | 172&nbsp;ms |
@@ -155,7 +154,6 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
-| DuckDB 2.0.1, Parquet files | 1.33x | 15.21x | 1.39x | 0.92x |
 | Pivot 0.1.2 | 1.48x | 1.46x | 1.54x | 0.09x |
 | Lakeserve 0.2.1 | 1.50x | 6.18x | 1.56x | 0.38x |
 | DuckDB 2.0.1 | 1.70x | 6.34x | 1.77x | 0.39x |
@@ -178,7 +176,6 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 |---|---:|---:|
 | **iceblood 0.4.2** | **668&nbsp;ms** | **23&nbsp;ms** |
 | **iceblood 0.4.2, no data cache** | **678&nbsp;ms** | **349&nbsp;ms** |
-| DuckDB 2.0.1, Parquet files | 1,078&nbsp;ms | 520&nbsp;ms |
 | DataFusion 56.0.0, Parquet files | 1,132&nbsp;ms | 1,138&nbsp;ms |
 | Lakeserve 0.2.1 | 1,135&nbsp;ms | 105&nbsp;ms |
 | Polars 2.2.0 | 1,403&nbsp;ms | 1,006&nbsp;ms |
@@ -189,7 +186,6 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
-| DuckDB 2.0.1, Parquet files | 1.61x | 22.27x | 1.59x | 1.49x |
 | DataFusion 56.0.0, Parquet files | 1.69x | 48.78x | 1.67x | 3.26x |
 | Lakeserve 0.2.1 | 1.70x | 4.48x | 1.68x | 0.30x |
 | Polars 2.2.0 | 2.10x | 43.11x | 2.07x | 2.88x |
@@ -213,7 +209,6 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 | **iceblood 0.4.2** | **2,060&nbsp;ms** | **279&nbsp;ms** |
 | **iceblood 0.4.2, no data cache** | **2,022&nbsp;ms** | **1,728&nbsp;ms** |
 | Pivot 0.1.2 | 2,533&nbsp;ms | 352&nbsp;ms |
-| DuckDB 2.0.1, Parquet files | 2,754&nbsp;ms | 1,594&nbsp;ms |
 | DuckDB 2.0.1 | 2,944&nbsp;ms | 1,219&nbsp;ms |
 | Polars 2.2.0, hand-written plans | 3,255&nbsp;ms | 2,903&nbsp;ms |
 | Lakeserve 0.2.1 | 3,581&nbsp;ms | 1,195&nbsp;ms |
@@ -224,7 +219,6 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
 | Pivot 0.1.2 | 1.23x | 1.26x | 1.25x | 0.20x |
-| DuckDB 2.0.1, Parquet files | 1.34x | 5.71x | 1.36x | 0.92x |
 | DuckDB 2.0.1 | 1.43x | 4.37x | 1.46x | 0.71x |
 | Polars 2.2.0, hand-written plans | 1.58x | 10.40x | 1.61x | 1.68x |
 | Lakeserve 0.2.1 | 1.74x | 4.28x | 1.77x | 0.69x |
@@ -246,7 +240,6 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 |---|---:|---:|
 | **iceblood 0.4.2** | **1,156&nbsp;ms** | **90&nbsp;ms** |
 | **iceblood 0.4.2, no data cache** | **1,189&nbsp;ms** | **789&nbsp;ms** |
-| DuckDB 2.0.1, Parquet files | 1,662&nbsp;ms | 898&nbsp;ms |
 | DuckDB 2.0.1 | 1,888&nbsp;ms | 411&nbsp;ms |
 | Pivot 0.1.2 | 1,975&nbsp;ms | 273&nbsp;ms |
 | Lakeserve 0.2.1 | 2,153&nbsp;ms | 437&nbsp;ms |
@@ -257,7 +250,6 @@ Versions: iceblood 0.4.2, DuckDB 2.0.1, ClickHouse 26.12.12.6, Pivot 0.1.2, Lake
 
 | iceblood's speedup over | Cold | Warm | Cold, no data cache | Warm, no data cache |
 |---|---:|---:|---:|---:|
-| DuckDB 2.0.1, Parquet files | 1.44x | 9.95x | 1.40x | 1.14x |
 | DuckDB 2.0.1 | 1.63x | 4.55x | 1.59x | 0.52x |
 | Pivot 0.1.2 | 1.71x | 3.03x | 1.66x | 0.35x |
 | Lakeserve 0.2.1 | 1.86x | 4.84x | 1.81x | 0.55x |
