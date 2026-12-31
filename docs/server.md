@@ -38,7 +38,7 @@ print(pa.ipc.open_stream(reply).read_all())
 
 ### ADBC driver
 
-The [ADBC driver](../pkg/adbc/README.md) is a native shared library. It contains the engine: without `uri`, queries run in the client's process, and `ATTACH`, `USE` and temporary tables last as long as the connection; with `uri`, it connects to `iceblood serve`. From 0.5.0 on, the [release downloads](https://github.com/nicosuave/iceblood/releases/latest) contain it:
+The [ADBC driver](../pkg/adbc/README.md) is a native shared library. It contains the engine: without `uri`, queries run in the client's process, and `ATTACH`, `USE` and temporary tables last as long as the connection; with `uri`, it connects to `iceblood serve`, and [the engine in the client's process](../pkg/adbc/README.md#a-server-and-the-engine-together) can join the server's tables with local ones. From 0.5.0 on, the [release downloads](https://github.com/nicosuave/iceblood/releases/latest) contain it:
 
 | Download | Driver | `driver=` |
 |---|---|---|
