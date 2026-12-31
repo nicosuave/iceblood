@@ -174,9 +174,10 @@ Set them with `WITH (...)` in `CREATE TABLE` or `ALTER TABLE ... SET (...)`. Pro
 |---|---|---|
 | `format-version` | `2` | Iceberg format version. Can only be raised |
 | `write.target-file-size-bytes` | `536870912` | Target size of data files |
-| `write.parquet.row-group-size-bytes` | none | Maximum encoded size of a row group. Row groups also end at 262,144 rows, and none is cut below 100 rows. With `write.parquet.row-group-size-track-uncompressed`, the size before compression counts |
+| `write.parquet.row-group-size-bytes` | none | Maximum encoded size of a row group. None is cut below 100 rows. With `write.parquet.row-group-size-track-uncompressed`, the size before compression counts |
+| `write.parquet.row-group-limit`, `write.parquet.row-group-size` | `262144` | Maximum rows per row group (smaller holds when both are set). Ends earlier on `row-group-size-bytes`, file target size, or memory |
 | `write.parquet.page-size-bytes`, `write.parquet.page-row-limit` | `1048576`, `16384` | Maximum size of a data page before compression, and its maximum rows |
-| `write.parquet.dict-size-bytes` | `1048576` | Maximum size of a dictionary. Dictionaries also have at most 65,536 values |
+| `write.parquet.dict-size-bytes` | `1048576` | Maximum size of a dictionary. When set, only bytes limit a dictionary (within memory); by default, dictionaries also stop at 65,536 values |
 | `write.parquet.compression-codec` | adaptive | `zstd`, `gzip`, `snappy`, `lz4`, or `none` for all columns. `lz4` is Parquet's `LZ4_RAW`, which Trino 484 can't read. `brotli` falls back to `zstd` |
 | `write.delete.parquet.*` | those of data files | The codec and the sizes above for position delete files |
 | `write.parquet.bloom-filter-enabled.column.<name>` | `false` | [Bloom filter](performance.md#bloom-filters) for a column. Also `write.parquet.bloom-filter-fpp.column.<name>` (`0.01`) and `write.parquet.bloom-filter-max-bytes` (1 MiB per row group and column) |

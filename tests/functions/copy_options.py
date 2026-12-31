@@ -92,6 +92,60 @@ def one(seed, folder, ours, duck):
     return None, how
 
 
+def check_large_limits(folder, ours, duck):
+    """Checks ROW_GROUP_SIZE and DICTIONARY_SIZE_LIMIT > 65,536 (with and without STRING_DICTIONARY_PAGE_SIZE_LIMIT)."""
+    src = os.path.join(folder, "large_dict_src.parquet")
+    run(duck, f"""COPY (
+        SELECT ((i * 2654435761) % 80000)::BIGINT AS k,
+               (((i * 2654435761) % 80000) / 100.0)::DECIMAL(7, 2) AS dec,
+               (((i * 2654435761) % 80000) * 1.25)::DOUBLE AS dbl,
+               'item_' || ((i * 2654435761) % 80000)::VARCHAR || '_0123456789abcdef' AS txt
+        FROM range(300000) t(i)
+    ) TO '{src}' (ROW_GROUP_SIZE 300000)""")
+
+    def encodings_of(path):
+        rows = run(duck, f"SELECT path_in_schema, encodings FROM parquet_metadata('{path}');")
+        return dict(r.split(",", 1) for r in rows)
+
+    # 1) DICTIONARY_SIZE_LIMIT without STRING_DICTIONARY_PAGE_SIZE_LIMIT: fixed-width > 1 MiB allowed, text keeps 1 MiB cap.
+    out_fixed = os.path.join(folder, "large_fixed.parquet")
+    run(ours, f"COPY (FROM '{src}') TO '{out_fixed}' (ROW_GROUP_SIZE 300000, DICTIONARY_SIZE_LIMIT 200000);")
+    enc = encodings_of(out_fixed)
+    for col in ("k", "dec", "dbl"):
+        if "RLE_DICTIONARY" not in enc.get(col, ""):
+            return f"expected RLE_DICTIONARY for {col} with DICTIONARY_SIZE_LIMIT 200000, got {enc}"
+    if "RLE_DICTIONARY" in enc.get("txt", ""):
+        return f"expected default 1 MiB cap to keep txt out of dictionary, got {enc}"
+
+    # 2) Explicit STRING_DICTIONARY_PAGE_SIZE_LIMIT allows text > 65,536 too; small explicit limit caps fixed-width too.
+    out_both = os.path.join(folder, "large_both.parquet")
+    run(ours, f"COPY (FROM '{src}') TO '{out_both}' (ROW_GROUP_SIZE 300000, DICTIONARY_SIZE_LIMIT 200000, STRING_DICTIONARY_PAGE_SIZE_LIMIT 33554432);")
+    enc_both = encodings_of(out_both)
+    for col in ("k", "dec", "dbl", "txt"):
+        if "RLE_DICTIONARY" not in enc_both.get(col, ""):
+            return f"expected RLE_DICTIONARY for {col} with explicit 32 MiB byte limit, got {enc_both}"
+
+    out_small = os.path.join(folder, "small_explicit.parquet")
+    run(ours, f"COPY (FROM '{src}') TO '{out_small}' (ROW_GROUP_SIZE 300000, DICTIONARY_SIZE_LIMIT 200000, STRING_DICTIONARY_PAGE_SIZE_LIMIT 100000);")
+    enc_small = encodings_of(out_small)
+    for col in ("k", "dec", "dbl", "txt"):
+        if "RLE_DICTIONARY" in enc_small.get(col, ""):
+            return f"expected explicit 100 KB limit to cap {col}, got {enc_small}"
+
+    for p in (out_fixed, out_both, out_small):
+        diff = run(duck, f"SELECT count(*) FROM ((FROM '{src}' EXCEPT ALL FROM '{p}') UNION ALL (FROM '{p}' EXCEPT ALL FROM '{src}'));")
+        if diff != ["0"]:
+            return f"{p} rows differed from source: {diff}"
+
+    # 3) Large ROW_GROUP_SIZE produces one full row group of 3,000,000 rows.
+    out_rg = os.path.join(folder, "rg_3m.parquet")
+    run(ours, f"COPY (SELECT * FROM range(3000000)) TO '{out_rg}' (ROW_GROUP_SIZE 3000000);")
+    rg_info = run(duck, f"SELECT count(*), sum(row_group_num_rows) FROM parquet_metadata('{out_rg}');")
+    if rg_info != ["1,3000000"]:
+        return f"expected 1 row group of 3000000 rows, got {rg_info}"
+    return None
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("binary")
@@ -102,6 +156,10 @@ def main():
     ours, duck = [os.path.abspath(a.binary)], [a.duckdb, "-no-init", "-csv", "-noheader"]
     bad = 0
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
+        err = check_large_limits(folder, ours, duck)
+        if err:
+            bad += 1
+            print(f"FAIL large limits: {err}")
         waiting = {pool.submit(one, a.seed * 100_000 + k, folder, ours, duck): k for k in range(a.files)}
         for f in concurrent.futures.as_completed(waiting):
             try:

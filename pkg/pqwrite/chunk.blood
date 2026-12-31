@@ -34,16 +34,20 @@ pub struct Options {
     pub group_rows: u64 = 262_144,
     /// Whether row groups are filled up to that, as someone asked for the number. Otherwise they are about as large as each other.
     pub full_groups: bool = false,
+    /// Whether workers' rests are combined into full row groups across LineUp, Piles, and hand_all (set for Iceberg row-group limits, not COPY).
+    pub common_groups: bool = false,
     /// Bytes past which a page ends, before it is compressed, and bytes that a dictionary may take.
     pub page_bytes: u64 = 1_048_576,
     pub dict_bytes: u64 = 1_048_576,
-    /// Distinct values that a dictionary may have, up to [[DICT_VALUES]]. With 0 there are none.
+    /// Distinct values that a dictionary may have. With 0 there are none.
     pub dict_values: u64 = DICT_VALUES,
+    /// When set, `dict_bytes` applies only to variable-length byte arrays (`BYTE_ARRAY`), not fixed-width columns.
+    pub dict_bytes_text_only: bool = false,
     /// Bytes that a row group may take, see [[Cuts]], and whether they are counted before compression.
     pub group_bytes: u64 = std.u64.MAX,
     pub count_plain: bool = false,
     /// No row group ends for its size before it has so many rows, as `write.parquet.row-group-check-min-record-count` has it.
-    pub least_rows: u64 = 100,
+    pub least_rows: u32 = 100,
     /// Whether to refuse decimals with more digits than their column has, for rows that nothing has cast to its type.
     pub count_digits: bool = false,
     /// Whether [[File.told]] will ask how many of the lists, maps and structs are null.
@@ -126,8 +130,51 @@ priv const ENC_DICT: i64 = 8
 priv const ENC_DELTA: i64 = 5
 priv const ENC_LENGTHS: i64 = 6
 
-/// Most distinct values that a dictionary may have.
+/// Default limit on distinct values in a dictionary when no larger limit is requested.
 pub const DICT_VALUES: u64 = 65_536
+
+/// Shared memory budget for dictionary construction state across concurrent workers.
+pub struct DictBudget {
+    priv used: std.sync.Atomic<u64>,
+    priv limit: u64,
+}
+
+pub fn DictBudget.new(limit: u64) -> DictBudget { DictBudget { used: std.sync.Atomic.new(0u64), limit: limit } }
+
+pub fn DictBudget.try_take(b: DictBudget, bytes: u64) -> bool {
+    if bytes == 0 || b.limit == std.u64.MAX { return true }
+    loop {
+        let cur: u64 = b.used.load(.Relaxed)
+        if bytes > b.limit || cur > b.limit - bytes { return false }
+        if b.used.compare_exchange(cur, cur + bytes, .AcqRel, .Relaxed).1 { return true }
+    }
+}
+
+pub fn DictBudget.give(b: DictBudget, bytes: u64) {
+    if bytes == 0 || b.limit == std.u64.MAX { return }
+    let _ = b.used.fetch_sub(bytes, .AcqRel)
+}
+
+/// Byte limit of a dictionary for physical type `p`.
+pub fn Options.dict_byte_limit(opt: Options, p: Phys) -> u64 {
+    if opt.dict_bytes_text_only && p != .Bytes { std.u64.MAX } else { opt.dict_bytes }
+}
+
+/// Maximum distinct values a dictionary for physical type `p` can hold under `opt`.
+pub fn Options.max_dict_values(opt: Options, p: Phys) -> u64 {
+    if opt.dict_values == 0 { return 0 }
+    let byte_limit: u64 = opt.dict_byte_limit(p)
+    if byte_limit == std.u64.MAX { return opt.dict_values }
+    let w: u64 = width_in(p)
+    let by_bytes: u64 = if w > 0 { byte_limit / w } else { byte_limit / 4 }
+    std.num.min(opt.dict_values, by_bytes)
+}
+
+/// Maximum distinct values a text/binary dictionary can hold under `opt`.
+pub fn Options.max_text_dict_values(opt: Options) -> u64 { opt.max_dict_values(.Bytes) }
+
+/// Whether `opt` allows dictionaries beyond the default 65,536-value / 1 MiB limits.
+pub fn Options.is_large_dict(opt: Options) -> bool { opt.dict_values > DICT_VALUES || opt.dict_bytes > 1_048_576 || opt.dict_bytes_text_only }
 
 /// The distinct values of a chunk and each value's number among them.
 priv struct Dict {
@@ -141,41 +188,92 @@ priv struct Dict {
 @overflow(wrap)
 priv fn slot_of(v: i64, shift: u64) -> u64 { (v.to_u64() * 0x9e37_79b9_7f4a_7c15) >> shift }
 
-/// Values that [[looks_distinct]] draws, and how many there must be for that.
+@inline
+@overflow(wrap)
+priv fn hash_bytes(s: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325 ^ (s.len() * 0x9e37_79b9_7f4a_7c15)
+    let i: u64 = 0
+    while i + 8 <= s.len() {
+        h = (h ^ std.bytes.load_u64_le(s, i)) * 0x1000_0000_01b3
+        i += 8
+    }
+    while i < s.len() {
+        h = (h ^ s[i].to_u64()) * 0x1000_0000_01b3
+        i += 1
+    }
+    h ^= h >> 33
+    h *= 0xff51_afd7_ed55_8ccd
+    h ^= h >> 33
+    h
+}
+
+/// Values that [[looks_distinct]] draws at default limits, and how many there must be for that.
 priv const DRAWN: u64 = 2_048
 priv const DRAWN_FROM: u64 = 16_384
 
+/// Sample size for [[looks_distinct]] and [[drawn_rows]]. Scales as ceil(sqrt(64 * most))
+/// so the expected number of equal pairs stays at least 32 at the dictionary limit.
+pub fn drawn_count(most: u64) -> u64 {
+    if most <= DICT_VALUES { return DRAWN }
+    let target: u64 = std.u64.saturating_mul(most, 64)
+    let r: u64 = std.f64.sqrt(target.to_f64()).to_u64()
+    while r > 0 && std.u64.saturating_mul(r - 1, r - 1) >= target { r -= 1 }
+    while std.u64.saturating_mul(r, r) < target { r += 1 }
+    std.num.max(r, DRAWN)
+}
+
 /// Whether a sample says that there are clearly more than `most` distinct numbers. Finding that out by numbering them all
-/// takes long, and columns of keys and prices are like that. Of `most` numbers that are equally common, `DRAWN` rows have
-/// about `DRAWN * DRAWN / (2 * most)` pairs that are equal, and more if some are commoner. With under a third of that there
-/// are too many numbers: at 65,536 of them such a sample is one in a million.
+/// takes long, and columns of keys and prices are like that. Of `most` numbers that are equally common, `k` rows have
+/// about `k * k / (2 * most)` pairs that are equal, and more if some are commoner. With under a third of that there
+/// are too many numbers: at `k = drawn_count(most)` such a sample is about one in a million.
 @overflow(wrap)
 priv fn looks_distinct(vals: [i64], most: u64) -> bool {
     let n: u64 = vals.len()
-    if n < DRAWN_FROM { return false }
-    let xs: Vec<i64> = Vec.with_capacity<i64>(DRAWN)
+    let drawn: Vec<u64> = drawn_rows(n, most)
+    if drawn.len() == 0 { return false }
+    let xs: Vec<i64> = Vec.with_capacity<i64>(drawn.len())
     let runs: u64 = 0
-    for i in drawn_rows(n) {
+    for i in drawn {
         xs.push(vals[i])
         if i + 1 < n && vals[i + 1] == vals[i] { runs += 1 }
     }
     // Numbers that come in runs are fewer than rows drawn far from each other can tell.
-    if runs * 16 > DRAWN { return false }
+    if runs * 16 > drawn.len() { return false }
     few_pairs(move xs, most)
 }
 
-/// `DRAWN` of `n` rows, or none if looking at all is quick anyway.
+/// [[looks_distinct]] comparing string bytes when `words` may hold duplicate strings under different ids.
 @overflow(wrap)
-pub fn drawn_rows(n: u64) -> Vec<u64> {
+priv fn looks_distinct_bytes(vals: [i64], words: parquet.StrTable, most: u64) -> bool {
+    let n: u64 = vals.len()
+    let drawn: Vec<u64> = drawn_rows(n, most)
+    if drawn.len() == 0 { return false }
+    let seen: parquet.StrTable = parquet.StrTable.new()
+    let xs: Vec<i64> = Vec.with_capacity<i64>(drawn.len())
+    let runs: u64 = 0
+    for i in drawn {
+        let one: [u8] = words.at(vals[i].to_u64())
+        xs.push(seen.intern(one).to_i64())
+        if i + 1 < n && std.slice.eq<u8>(one, words.at(vals[i + 1].to_u64())) { runs += 1 }
+    }
+    if runs * 16 > drawn.len() { return false }
+    few_pairs(move xs, most)
+}
+
+/// `drawn_count(most)` of `n` rows, or none if looking at all is quick anyway.
+@overflow(wrap)
+pub fn drawn_rows(n: u64, most: u64 = DICT_VALUES) -> Vec<u64> {
     let out: Vec<u64> = []
-    if n < DRAWN_FROM { return out }
+    let k: u64 = drawn_count(most)
+    let from: u64 = std.num.max(DRAWN_FROM, std.u64.saturating_mul(k, 8))
+    if n < from { return out }
     // A row from each of as many stretches, so that none is drawn twice.
-    let stretch: u64 = n / DRAWN
+    let stretch: u64 = n / k
     let x: u64 = 1
-    for k in 0..DRAWN {
+    for i in 0..k {
         // Rows at too regular distances would miss what repeats at others.
         x = x * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
-        out.push(k * stretch + (x >> 33) % stretch)
+        out.push(i * stretch + (x >> 33) % stretch)
     }
     out
 }
@@ -189,41 +287,152 @@ priv fn few_pairs(move xs: Vec<i64>, most: u64) -> bool {
         same = if xs[i] == xs[i - 1] { same + 1 } else { 0 }
         pairs += same
     }
-    pairs * 6 * most < xs.len() * xs.len()
+    std.u64.saturating_mul(std.u64.saturating_mul(pairs, 6), most) < std.u64.saturating_mul(xs.len(), xs.len())
 }
 
-/// The distinct numbers of `vals`, or `.None` once they are too many to be worth it.
-@overflow(wrap)
-priv fn number_dict(vals: [i64], most: u64) -> Option<Dict> {
+priv fn take_budget(budget: Option<view DictBudget>, mut taken: u64, bytes: u64) -> bool {
+    if bytes == 0 { return true }
+    if budget is .Some(b) { if !b.try_take(bytes) { return false } }
+    taken += bytes
+    true
+}
+
+priv fn drop_budget(budget: Option<view DictBudget>, bytes: u64) {
+    if budget is .Some(b) { b.give(bytes) }
+}
+
+/// The distinct numbers of `vals`, or `.None` once they exceed `most`, `byte_limit` (when `by_bytes`), or memory budget.
+priv fn number_dict(vals: [i64], most: u64, byte_limit: u64, by_bytes: bool, words: parquet.StrTable, budget: Option<view DictBudget>) -> Option<(Dict, u64)> {
     if looks_distinct(vals, most) { return .None }
+    let taken: u64 = 0
+    let out: Option<(Dict, u64)> = number_dict_inner(vals, most, byte_limit, by_bytes, words, budget, mut taken)
+    drop_budget(budget, taken)
+    out
+}
+
+@overflow(wrap)
+priv fn number_dict_inner(vals: [i64], most: u64, byte_limit: u64, by_bytes: bool, words: parquet.StrTable, budget: Option<view DictBudget>, mut taken: u64) -> Option<(Dict, u64)> {
+    let track: bool = budget is .Some(_)
+    if track && !take_budget(budget, mut taken, vals.len() * 4 + 1024 * 4) { return .None }
     let slots: Vec<u32> = Vec.filled<u32>(1024, 0)
     let (mask, shift): (u64, u64) = (1023, 54)
     let d = Dict { values: [], codes: [] }
     d.codes.reserve(vals.len())
+    let val_cap: u64 = 0
+    let held: u64 = 0
     for v in vals {
         let h: u64 = slot_of(v, shift)
         while slots[h] != 0 && d.values[slots[h].to_u64() - 1] != v { h = (h + 1) & mask }
         if slots[h] == 0 {
             if d.values.len() >= most { return .None }
+            if by_bytes {
+                held += words.at(v.to_u64()).len() + 4
+                if held > byte_limit { return .None }
+            }
+            if track && d.values.len() >= val_cap {
+                let next_cap: u64 = std.num.max(val_cap * 2, 64)
+                if !take_budget(budget, mut taken, (next_cap - val_cap) * 8) { return .None }
+                d.values.reserve(next_cap - d.values.len())
+                val_cap = next_cap
+            }
             d.values.push(v)
             slots[h] = d.values.len().to_u32()
             d.codes.push(d.values.len().to_u32() - 1)
             if d.values.len() * 2 > slots.len() {
-                let bigger: Vec<u32> = Vec.filled<u32>(slots.len() * 4, 0)
+                let step: u64 = if slots.len() < 65_536 { 4 } else { 2 }
+                let old_bytes: u64 = slots.len() * 4
+                let new_len: u64 = slots.len() * step
+                if track && !take_budget(budget, mut taken, new_len * 4) { return .None }
+                let bigger: Vec<u32> = Vec.filled<u32>(new_len, 0)
                 mask = bigger.len() - 1
-                shift -= 2
+                shift -= if step == 4 { 2 } else { 1 }
                 for i in 0..d.values.len() {
                     let k: u64 = slot_of(d.values[i], shift)
                     while bigger[k] != 0 { k = (k + 1) & mask }
                     bigger[k] = i.to_u32() + 1
                 }
                 slots = move bigger
+                if track {
+                    drop_budget(budget, old_bytes)
+                    taken -= old_bytes
+                }
             }
         } else {
             d.codes.push(slots[h] - 1)
         }
     }
-    .Some(move d)
+    .Some((move d, held))
+}
+
+/// Like [[number_dict]], but deduplicating string/byte values directly by their bytes in `words`.
+priv fn number_dict_bytes(vals: [i64], words: parquet.StrTable, most: u64, byte_limit: u64, phys: Phys, budget: Option<view DictBudget>) -> Option<(Dict, u64)> {
+    if looks_distinct_bytes(vals, words, most) { return .None }
+    let taken: u64 = 0
+    let out: Option<(Dict, u64)> = number_dict_bytes_inner(vals, words, most, byte_limit, phys, budget, mut taken)
+    drop_budget(budget, taken)
+    out
+}
+
+@overflow(wrap)
+priv fn number_dict_bytes_inner(vals: [i64], words: parquet.StrTable, most: u64, byte_limit: u64, phys: Phys, budget: Option<view DictBudget>, mut taken: u64) -> Option<(Dict, u64)> {
+    let track: bool = budget is .Some(_)
+    if track && !take_budget(budget, mut taken, vals.len() * 4 + 1024 * 4) { return .None }
+    let slots: Vec<u32> = Vec.filled<u32>(1024, 0)
+    let (mask, shift): (u64, u64) = (1023, 54)
+    let d = Dict { values: [], codes: [] }
+    let hashes: Vec<u64> = []
+    d.codes.reserve(vals.len())
+    let val_cap: u64 = 0
+    let held: u64 = 0
+    let fixed_w: u64 = width_in(phys)
+    for v in vals {
+        let s: [u8] = words.at(v.to_u64())
+        let hv: u64 = hash_bytes(s)
+        let h: u64 = hv >> shift
+        while slots[h] != 0 {
+            let idx: u64 = slots[h].to_u64() - 1
+            if hashes[idx] == hv && (d.values[idx] == v || std.slice.eq<u8>(words.at(d.values[idx].to_u64()), s)) { break }
+            h = (h + 1) & mask
+        }
+        if slots[h] == 0 {
+            if d.values.len() >= most { return .None }
+            held += if phys == .Bytes { s.len() + 4 } else { fixed_w }
+            if held > byte_limit { return .None }
+            if track && d.values.len() >= val_cap {
+                let next_cap: u64 = std.num.max(val_cap * 2, 64)
+                if !take_budget(budget, mut taken, (next_cap - val_cap) * 16) { return .None }
+                d.values.reserve(next_cap - d.values.len())
+                hashes.reserve(next_cap - hashes.len())
+                val_cap = next_cap
+            }
+            d.values.push(v)
+            hashes.push(hv)
+            slots[h] = d.values.len().to_u32()
+            d.codes.push(d.values.len().to_u32() - 1)
+            if d.values.len() * 2 > slots.len() {
+                let step: u64 = if slots.len() < 65_536 { 4 } else { 2 }
+                let old_bytes: u64 = slots.len() * 4
+                let new_len: u64 = slots.len() * step
+                if track && !take_budget(budget, mut taken, new_len * 4) { return .None }
+                let bigger: Vec<u32> = Vec.filled<u32>(new_len, 0)
+                mask = bigger.len() - 1
+                shift -= if step == 4 { 2 } else { 1 }
+                for i in 0..d.values.len() {
+                    let k: u64 = hashes[i] >> shift
+                    while bigger[k] != 0 { k = (k + 1) & mask }
+                    bigger[k] = i.to_u32() + 1
+                }
+                slots = move bigger
+                if track {
+                    drop_budget(budget, old_bytes)
+                    taken -= old_bytes
+                }
+            }
+        } else {
+            d.codes.push(slots[h] - 1)
+        }
+    }
+    .Some((move d, held))
 }
 
 /// Bytes that a value takes without a dictionary, or 0 when that varies.
@@ -231,23 +440,31 @@ priv fn width_in(p: Phys) -> u64 {
     match p { .Bool => 1, .I32 | .F32 => 4, .I64 | .F64 => 8, .Fixed(n) => n.to_u64(), .Bytes => 0 }
 }
 
-/// A dictionary of at most `most` bytes for the chunk where it makes the chunk smaller.
-priv fn dict_for(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options) -> Option<Dict> {
+/// A dictionary within `opt`'s value, byte, and memory limits where it makes the chunk smaller.
+priv fn dict_for(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, budget: Option<view DictBudget> = .None) -> Option<Dict> {
     let n: u64 = e.vals.len()
-    let distinct: u64 = std.num.min(DICT_VALUES, opt.dict_values)
+    let distinct: u64 = opt.max_dict_values(l.phys)
+    let byte_limit: u64 = opt.dict_byte_limit(l.phys)
     if l.phys == .Bool || e.high.len() > 0 || n == 0 || distinct == 0 { return .None }
-    let .Some(d) = number_dict(e.vals, std.num.min(distinct, n / 2 + 1)) else { return .None }
-    let held: u64 = 0
+    let most: u64 = std.num.min(distinct, n / 2 + 1)
+    let track: bool = n > 262_144 || opt.is_large_dict()
+    let use_budget: Option<view DictBudget> = if track { budget } else { .None }
+    let by_bytes: bool = l.phys == .Bytes
+    let built: Option<(Dict, u64)> = if is_words(l) && words.may_repeat() && (distinct > DICT_VALUES || byte_limit > 1_048_576) {
+        number_dict_bytes(e.vals, words, most, byte_limit, l.phys, use_budget)
+    } else {
+        number_dict(e.vals, most, byte_limit, by_bytes, words, use_budget)
+    }
+    let .Some((d, byte_held)) = move built else { return .None }
+    let held: u64 = if by_bytes { byte_held } else { d.values.len() * width_in(l.phys) }
     let plain: u64 = 0
-    if l.phys == .Bytes {
-        for v in d.values { held += words.at(v.to_u64()).len() + 4 }
+    if by_bytes {
         for v in e.vals { plain += words.at(v.to_u64()).len() + 4 }
     } else {
-        held = d.values.len() * width_in(l.phys)
         plain = n * width_in(l.phys)
     }
     let codes: u64 = n * width_of(d.values.len() - 1).to_u64() / 8
-    if held > opt.dict_bytes || held + codes >= plain { return .None }
+    if held > byte_limit || held + codes >= plain { return .None }
     .Some(move d)
 }
 
@@ -265,14 +482,14 @@ pub fn Scratch.new() -> Scratch { Scratch { zstd: std.compress.zstd.CompressScra
 priv fn fail_range(l: Leaf, why: str) -> WriteError { .Range { name: std.text.join(l.path, "."), why: why.clone() } }
 
 /// Encodes a chunk. A string's id is its number in `words`.
-pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, mut sc: Scratch) -> Chunk fails { WriteError } {
+pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, mut sc: Scratch, budget: Option<view DictBudget> = .None) -> Chunk fails { WriteError } {
     // These come with their zone, and Parquet has only what time that is in UTC.
-    if l.typ == .TimeTz { return encode_values(l, Entries { rows: e.rows, reps: e.reps.clone(), defs: e.defs.clone(), vals: [parquet.clock_in_utc(v) for v in e.vals] }, words, opt, mut sc)? }
+    if l.typ == .TimeTz { return encode_values(l, Entries { rows: e.rows, reps: e.reps.clone(), defs: e.defs.clone(), vals: [parquet.clock_in_utc(v) for v in e.vals] }, words, opt, mut sc, budget)? }
     if l.typ == .Interval {
         let (spans, bytes): (Entries, parquet.StrTable) = spans_in_bytes(l, e)?
-        return encode_values(l, spans, bytes, opt, mut sc)?
+        return encode_values(l, spans, bytes, opt, mut sc, budget)?
     }
-    encode_values(l, e, words, opt, mut sc)?
+    encode_values(l, e, words, opt, mut sc, budget)?
 }
 
 /// `e`, intervals of two words, as numbers of texts of 12 bytes: months, days and milliseconds, without a sign and the lowest byte
@@ -303,9 +520,9 @@ priv fn spans_in_bytes(l: Leaf, e: Entries) -> (Entries, parquet.StrTable) fails
 
 priv const DAY_MICROS: i64 = 86_400_000_000
 
-priv fn encode_values(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, mut sc: Scratch) -> Chunk fails { WriteError } {
+priv fn encode_values(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, mut sc: Scratch, budget: Option<view DictBudget> = .None) -> Chunk fails { WriteError } {
     if l.most_def == 0 && e.defs.len() > 0 { fail .Missing { name: std.text.join(l.path, ".") } }
-    let dict: Option<Dict> = dict_for(l, e, words, opt)
+    let dict: Option<Dict> = dict_for(l, e, words, opt, budget)
     let (coding, codec): (Coding, Codec) = choose(l, e, words, dict, opt, mut sc)?
     let c = Chunk { bytes: std.bytes.Bytes.new(), coding: coding, codec: codec, plain_size: 0, entries: 0, dict_size: 0, pages: [], nulls: 0, nans: 0, lo: .None, hi: .None }
     let width: u32 = dict_width(dict)
