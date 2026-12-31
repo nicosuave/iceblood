@@ -17,6 +17,7 @@ files go in `fts` and `hn` in the temporary directory.
 - `fields.py BIN SEED N` compares N random `bm25f` rankings over one to three columns with the formula written again in Python: without indexes, with indexes on some and on all columns, and after inserts and deletes.
 - `like.py BIN SEED N` compares N random `LIKE`, `ILIKE`, `contains` and `regexp_matches` filters, cut from the texts of the table, with and without a text index.
 - `fuse.py BIN SEED N` fuses N random text and vector rankings by `fuse(..)` and computes the same itself from the two queries' rows.
+- `fuse_join.py BIN SEED N` joins N fused rankings to their table and takes the best rows, with and without the shortcut `late-joins`. Ids of the table repeat, are null, or were deleted.
 - `stems.py BIN SEED [TEXTFILE]` compares every stemmer with the original (`pip install snowballstemmer`), on the words of a file
   and 200,000 made of the stemmer's own endings.
 - `hn.py ROWS FILES` makes a table of public Hacker News comments, read from ClickHouse's S3 bucket. `time.py BIN

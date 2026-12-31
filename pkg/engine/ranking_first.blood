@@ -1,0 +1,92 @@
+/// The best rows of a ranking joined to a table, not all of them: `fuse(..) f JOIN docs d USING (id) ORDER BY f.score DESC LIMIT 10` needs
+/// the rows of ten keys, or a few more if some have none, and not those of the two hundred candidates. Fewer keys prune more pages.
+///
+/// [[late_joins]] has the table's rows wait too, but takes statistics to say that each key is there once, and that the ranked side is large.
+/// Here it is small, as limits below it bound its rows. All of it has been computed, so if the best have too few matches the others are
+/// joined as well, and nothing runs twice but the join. Rows that a key finds twice are all there, since the order comes from the ranking alone.
+///
+/// The rows of the table can't be fetched by the places that the searches found them at: a table may have the key of one of them
+/// in another row, too, which belongs to the join's result.
+namespace engine
+
+/// The most rows that `p` can have by the limits below it.
+priv fn rows_within(p: Plan) -> Option<u64> {
+    match p {
+        .Sort { limit: .Some(n), .. } => .Some(n),
+        .Filter { input, .. } | .Project { input, .. } | .Window { input, .. } | .Sort { input, .. } => rows_within(input),
+        .Aggregate { input, agg } => if agg.keys.len() > 0 && agg.sets.len() == 0 { rows_within(input) } else { .None },
+        .Set { kind: .UnionAll, left, right, .. } => {
+            let (.Some(a), .Some(z)) = (rows_within(left), rows_within(right)) else { return .None }
+            .Some(std.u64.saturating_add(a, z))
+        }
+        _ => .None,
+    }
+}
+
+/// `input`, which is computed from one region, with part `i` of that replaced by table `t`.
+priv fn with_ranking(p: Plan, i: u64, t: u64) -> Plan {
+    if p is .Region { inner } {
+        let reg: Region = inner.clone()
+        reg.parts[i] = .Stored { table: t, ids: inner.parts[i].outputs() }
+        return .Region { inner: move reg }
+    }
+    p.over([with_ranking(x, i, t) for x in p.inputs()])
+}
+
+/// The region below the projections of `p`, and `es` over its columns.
+priv fn region_below(p: Plan, es: Vec<exec.Ex>) -> Option<(Region, Vec<exec.Ex>)> {
+    match p {
+        .Project { input, items } => {
+            let (ids, made): (Vec<u64>, Vec<exec.Ex>) = ([id for (id, _) in items], [e.clone() for (_, e) in items])
+            region_below(input, [e.replace(ids, made) for e in es])
+        }
+        .Region { inner } => .Some((inner.clone(), es.clone())),
+        _ => .None,
+    }
+}
+
+/// The table with rows `offset..offset + limit` of `input` in the order of `keys`, or `.None` if that order isn't one of a small part of a join.
+priv fn ranking_first(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let enough: u64 = std.u64.saturating_add(limit, offset)
+    if keys.len() == 0 || enough > MOST_WINNERS { return .None }
+    let .Some((reg, by)) = region_below(input, [exec.Ex.col(k.id, r.columns[k.id].typ) for k in keys]) else { return .None }
+    if reg.made.len() + reg.spelled.len() > 0 || reg.hung.any(|h: Hung| -> bool { h.join.keeps_right() }) || by.any(|e: exec.Ex| -> bool { e.draws() }) { return .None }
+    // `USING` may take the key from the other side.
+    for e in reg.all {
+        let .Some((a, z)) = column_pair(e) else { continue }
+        if r.columns[a].typ != r.columns[z].typ || !plain_order(r.columns[a].typ) { continue }
+        for (from, to) in [(a, z), (z, a)] {
+            if reg.parts.any(|p: Plan| -> bool { rows_within(p) is .Some(_) && p.outputs().contains(to) }) { by = [x.replace([from], [exec.Ex.col(to, r.columns[to].typ)]) for x in by] }
+        }
+    }
+    let most: u64 = with_spare(enough)
+    for i in 0..reg.parts.len() {
+        let .Some(n) = rows_within(reg.parts[i]) else { continue }
+        let ids: Vec<u64> = reg.parts[i].outputs()
+        if n <= most || n > MOST_WINNERS || !by.all(|e: exec.Ex| -> bool { e.within(ids) }) { continue }
+        // A table that is read in no time isn't worth another step, and one with filters would drop most of the best.
+        if !reg.parts.any(|p: Plan| -> bool { p is .Scan { table, filter, .. } && filter.len() == 0 && r.stats[table].rows >= SMALL }) { return .None }
+        let p: Pipe = lower(mut r, reg.parts[i], [], pool)?
+        let whole: u64 = store(mut r, p, ids, pool)?
+        let some: u64 = whole
+        if r.ctx.rows(whole) > most {
+            let named: Vec<u64> = [new_id(mut r, e.typ) for e in by]
+            let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, r.columns[id].typ)) for id in ids]
+            for k in 0..by.len() { items.push((named[k], by[k].clone())) }
+            let order: Vec<exec.SortKey> = [exec.SortKey { id: named[k], ..keys[k] } for k in 0..keys.len()]
+            let q: Pipe = lower(mut r, .Project { input: .Stored { table: whole, ids: ids.clone() }, items: move items }, [], pool)?
+            some = finish(mut r, q, .Top { ids: ids.clone(), keys: move order, limit: most, offset: 0 }, pool)?
+        }
+        for t in [some, whole] {
+            let all: Pipe = lower(mut r, .Sort { input: with_ranking(input, i, t), keys: keys.clone(), limit: .Some(limit), offset: offset }, [], pool)?
+            let v: u64 = store(mut r, all, input.outputs(), pool)?
+            if t == whole || r.ctx.rows(v) == limit {
+                if t != whole { r.trace.push("joined the first ${r.ctx.rows(t)} rows of a ranking of ${r.ctx.rows(whole)}") }
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}

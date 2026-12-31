@@ -312,7 +312,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
 | `keys` | Finished inputs of a join filter the scans still to come by their keys |
 | `late-extremes` | The text that `arg_min`, `arg_max` or an ordered `first` and `last` give is read once a grouping has found the rows |
-| `late-joins` | The first rows of an order are found before the joins that only add columns to them |
+| `late-joins` | The first rows of an order are found before the joins that only add columns to them. A ranking with a limit, such as one by `fuse`, joins its best rows first, and the others only if too few of these have a match |
 | `late-texts` | Texts that a join is on beside a unique number are compared once that has found the row |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
