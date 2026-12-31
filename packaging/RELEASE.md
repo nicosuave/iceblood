@@ -8,6 +8,12 @@ The [release workflow](../.github/workflows/release.yml) is started by hand. It 
 4. Sign, notarize and publish the notebook's Mac app of that run, see below.
 5. PyPI and npm take their packages from the same run. With their [trusted publishers](#pypi-and-npm-without-tokens) set up, add `-f packages=true` in step 3. By hand: see [python/RELEASE.md](../python/RELEASE.md) and [node/RELEASE.md](../node/RELEASE.md).
 
+## Profile-guided optimization
+
+The command for Linux x86-64 is built twice by [profiled.sh](profiled.sh): once to count what runs, and once optimized for those counts. Its archive, `.deb`, `.rpm`, wheel and npm package hold that program, and the workflow runs `tests/quick.sh` on it before anything is published. Everything else is built once, without a profile.
+
+[train.py](train.py) is what it trains on: the queries of [tests/shapes](../tests/shapes/README.md) over a made-up web shop, writes to Iceberg tables, CSV and JSON files, and the server. No query or data of a benchmark that we publish belongs in there. After a change to it, time TPC-H, TPC-DS and writes against a build without a profile: code that the training misses isn't optimized for size, but a loop written without branches can get slower, as Zstandard's did.
+
 ## PyPI and npm without tokens
 
 With `packages=true` the workflow uploads the wheels and npm packages itself. PyPI and npm accept them because they come from `release.yml` in the environment `release`, so no token is stored anywhere. Set that up once, shortly before a release: npm drops a new trusted publisher that hasn't published within two days.

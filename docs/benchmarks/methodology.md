@@ -20,7 +20,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Pivot | [0.1.2](https://github.com/pivotlake/pivot) (5ea1eb68), on the laptop built from source for macOS without profile-guided optimization, as its authors have no macOS release | All |
 | Lakeserve | [0.2.1](https://github.com/contrastdata/lakeserve), on the laptop its macOS release | All |
 
-iceblood's versions are releases or commits of this repository.
+iceblood's versions are releases or commits of this repository. Releases after 0.4.2 for Linux x86-64 are built with profile-guided optimization, trained on [queries over a made-up web shop](https://github.com/nicosuave/iceblood/blob/main/packaging/train.py) and on no data or query of a benchmark published here. Builds for macOS, as on the laptop, have none.
 
 ## Rules for every setup
 
