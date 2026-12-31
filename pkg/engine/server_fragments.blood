@@ -581,21 +581,42 @@ priv fn split_remote_scan(mut fc: FragCtx, table: u64, ids: Vec<u64>, fields: Ve
 }
 
 /// Extracts maximal connected single-server sub-regions out of a mixed `Plan.Region`.
-/// Never forms an unconstrained cross-join across disconnected remote parts of the same server.
+/// Only merges across equi-join predicates (never `.Or` or non-equi predicates, which would form
+/// Cartesian products), and in a mixed region avoids merging two large remote parts that both have
+/// equi-joins to foreign inputs (preventing many-to-many blowups before foreign keys filter them,
+/// such as TPC-DS Q85's `cd1 JOIN cd2` before `web_returns`).
 priv fn extract_region(mut fc: FragCtx, reg: Region) -> Plan {
     let n: u64 = reg.parts.len()
     let owners: Vec<Owner> = [plan_owner(p, fc.tables, fc.shared_owner) for p in reg.parts]
     let part_outs: Vec<Vec<u64>> = [p.outputs() for p in reg.parts]
+    let part_ests: Vec<f64> = [estimate_remote_plan(p, fc.tables).0 for p in reg.parts]
     let consumed_part: Vec<bool> = Vec.filled<bool>(n, false)
     let consumed_all: Vec<bool> = Vec.filled<bool>(reg.all.len(), false)
     let consumed_hung: Vec<bool> = Vec.filled<bool>(reg.hung.len(), false)
+
+    // Precompute which parts have an equi-join edge to an external (different-owner) part in `reg.all`.
+    let has_foreign_edge: Vec<bool> = Vec.filled<bool>(n, false)
+    for e in reg.all {
+        if e.op != .Eq || e.args.len() != 2 { continue }
+        let lc: Vec<u64> = []
+        let rc: Vec<u64> = []
+        e.args[0].columns(mut lc)
+        e.args[1].columns(mut rc)
+        if lc.len() == 0 || rc.len() == 0 { continue }
+        let lp: Option<u64> = sole_part_for(lc, part_outs)
+        let rp: Option<u64> = sole_part_for(rc, part_outs)
+        if lp is .Some(a) && rp is .Some(b) && a != b && owners[a] != owners[b] {
+            has_foreign_edge[a] = true
+            has_foreign_edge[b] = true
+        }
+    }
 
     let new_parts: Vec<Plan> = []
 
     for start in 0..n {
         if consumed_part[start] { continue }
         let .Server(server) = owners[start] else { continue }
-        // Grow a connected component of parts owned by `server` via `reg.all` predicates touching ONLY `server` parts.
+        // Grow a connected component of parts owned by `server` via equi-join edges touching ONLY `server` parts.
         let comp: Vec<u64> = [start]
         let in_comp: Vec<bool> = Vec.filled<bool>(n, false)
         in_comp[start] = true
@@ -603,31 +624,24 @@ priv fn extract_region(mut fc: FragCtx, reg: Region) -> Plan {
         while grew {
             grew = false
             for e in reg.all {
-                let touched: Vec<u64> = []
-                let foreign: bool = false
-                let cols: Vec<u64> = []
-                e.columns(mut cols)
-                for c in cols {
-                    let found_part: Option<u64> = .None
-                    for i in 0..n { if part_outs[i].contains(c) { found_part = .Some(i); break } }
-                    match found_part {
-                        .Some(pi) => {
-                            if owners[pi] != .Server(server.clone()) { foreign = true; break }
-                            if !touched.contains(pi) { touched.push(pi) }
-                        }
-                        .None => { foreign = true; break }
-                    }
-                }
-                if foreign || touched.len() < 2 { continue }
-                if touched.any(|pi: u64| -> bool { in_comp[pi] }) {
-                    for pi in touched {
-                        if !in_comp[pi] && !consumed_part[pi] {
-                            in_comp[pi] = true
-                            comp.push(pi)
-                            grew = true
-                        }
-                    }
-                }
+                if e.op != .Eq || e.args.len() != 2 { continue }
+                let lc: Vec<u64> = []
+                let rc: Vec<u64> = []
+                e.args[0].columns(mut lc)
+                e.args[1].columns(mut rc)
+                if lc.len() == 0 || rc.len() == 0 { continue }
+                let lp: Option<u64> = sole_part_for(lc, part_outs)
+                let rp: Option<u64> = sole_part_for(rc, part_outs)
+                let (.Some(a), .Some(b)) = (lp, rp) else { continue }
+                if a == b || owners[a] != .Server(server.clone()) || owners[b] != .Server(server.clone()) { continue }
+                if consumed_part[a] || consumed_part[b] { continue }
+                if in_comp[a] == in_comp[b] { continue }
+                // Avoid merging two large remote parts that both equi-join to foreign parts (wait for foreign keys first).
+                if has_foreign_edge[a] && has_foreign_edge[b] && part_ests[a] > 1_000.0 && part_ests[b] > 1_000.0 { continue }
+                let add: u64 = if in_comp[a] { b } else { a }
+                in_comp[add] = true
+                comp.push(add)
+                grew = true
             }
         }
         // Collect predicates in `reg.all` wholly inside `comp`.
@@ -757,11 +771,26 @@ priv const MAX_REMOTE_IN_KEYS: u64 = 10_000
 /// Byte budget for a single column's `IN (...)` list before falling back to `BETWEEN min AND max`.
 priv const MAX_REMOTE_KEY_SQL: u64 = 524_288
 
+/// Returns the unique part index owning every column in `cols`, or `.None` if 0 or >=2 parts own them.
+priv fn sole_part_for(cols: Vec<u64>, part_outs: Vec<Vec<u64>>) -> Option<u64> {
+    let found: Option<u64> = .None
+    for c in cols {
+        let owner: Option<u64> = for i in 0..part_outs.len() {
+            if part_outs[i].contains(c) { break .Some(i) }
+        } else { .None }
+        let .Some(pi) = owner else { return .None }
+        match found {
+            .None => { found = .Some(pi) }
+            .Some(prev) => { if prev != pi { return .None } }
+        }
+    }
+    found
+}
+
 /// Formats a scalar `i64`/`Wide` key value of type `t` as an exact SQL literal, or `.None` if unsupported.
 priv fn wide_key_sql(t: exec.Type, w: exec.Wide) -> Option<str> {
     let why: str = ""
-    let e = exec.Ex { op: .Const, typ: t, v: w.lo.to_i64(), w: w.hi }
-    const_to_sql(e, mut why)
+    const_to_sql(exec.Ex.number(t, w), mut why)
 }
 
 /// Formats a byte-backed key value (`.Text`, `.Uuid`, `.Blob`) of type `t` as an exact SQL literal.
@@ -961,4 +990,11 @@ priv fn lower_remote(mut r: Runner, p: Plan, ks: Vec<Keys>, _pool: objstore.Pool
         keys_count: if keys_sent { keys_count } else { 0 },
     }
     Pipe { source: .Remote(move rem), steps: [] }
+}
+
+/// Extracts remote fragments from `stmt` and collects endpoint configs when `tables` includes any attached server table.
+priv fn attach_remote_fragments(mut stmt: Statement, tables: Vec<TableInfo>, mut lake: Lake, pool: objstore.Pool, workers: u64) -> Vec<RemoteEndpoint> needs { objstore.Host } fails { Error } {
+    if !tables.any(|t: TableInfo| -> bool { t.remote is .Some(_) }) { return [] }
+    extract_fragments(mut stmt, tables)
+    collect_remote_endpoints(tables, mut lake, pool, workers)?
 }
