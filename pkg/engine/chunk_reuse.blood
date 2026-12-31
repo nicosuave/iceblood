@@ -1,0 +1,1525 @@
+/// Parquet column chunk reuse for `UPDATE` and binpack `rewrite_data_files`.
+///
+/// Row groups with zero deleted rows (and, for `UPDATE`, a `WHERE` clause proven true for every
+/// row by footer statistics) copy eligible unchanged column chunks as raw compressed bytes,
+/// rebasing offsets in the Parquet footer and `OffsetIndex` without decoding or re-encoding.
+/// Assigned, constant, lineage, and ineligible columns are encoded beside them into the same
+/// row group, preserving table row order and Iceberg manifest metrics.
+namespace engine
+
+/// Planned source byte ranges and metadata for one reusable flat column chunk.
+priv struct ReusePlan {
+    /// Index in `k.s.fields`.
+    priv field_idx: u64,
+    /// Index in `k.s.leaves`.
+    priv out_leaf: u64,
+    /// Index in `meta.row_groups[g].columns`.
+    priv src_leaf: u64,
+    priv codec: parquet.CompressionCodec,
+    priv chunk_start: u64,
+    priv chunk_len: u64,
+    priv data_page_offset: u64,
+    priv dict_page_offset: Option<u64>,
+    priv total_uncompressed_size: u64,
+    priv nulls: u64,
+    priv nans: u64,
+    priv lo: Option<Vec<u8>>,
+    priv hi: Option<Vec<u8>>,
+    priv lo_exact: bool,
+    priv hi_exact: bool,
+    priv offset_idx: (u64, u64),
+    priv column_idx: (u64, u64),
+    priv bloom: (u64, u64),
+}
+
+/// One reusable row group queued in a wave.
+priv struct RgJob {
+    priv file_idx: u64,
+    priv rg_idx: u64,
+    priv rg_base: u64,
+    priv rg_rows: u64,
+    priv file_len: u64,
+    priv part: Vec<tabular.Datum>,
+    priv plans: Vec<ReusePlan>,
+    /// Approximate compressed bytes to read for this row group's reused chunks and auxiliary data.
+    priv read_bytes: u64,
+}
+
+/// Contiguous run of either reusable row groups or fallback `(file_idx, rg_lo, rg_hi)` ranges.
+priv enum Segment {
+    Reuse(Vec<RgJob>)
+    Fallback(Vec<(u64, u64, u64)>)
+}
+
+/// Pre-evaluated 1-row constant value for a flat assigned column in `UPDATE`.
+priv struct ConstCol {
+    priv field_idx: u64,
+    priv leaf_idx: u64,
+    priv is_null: bool,
+    priv val: i64,
+    priv high: Option<i64>,
+    priv bytes: Option<Vec<u8>>,
+}
+
+/// Output of processing one reusable row group on a worker task.
+priv struct RgDone {
+    priv file_idx: u64,
+    priv rg_base: u64,
+    priv rg_rows: u64,
+    priv part: Vec<tabular.Datum>,
+    priv result: Result<(Vec<pqwrite.Group>, u64), Error>,
+}
+
+/// Unwrapped single-table linear `UPDATE` plan.
+priv struct UpdateShape {
+    priv own: u64,
+    priv ids: Vec<u64>,
+    priv fields: Vec<u64>,
+    priv extra: Vec<(u64, u64)>,
+    priv filters: Vec<exec.Ex>,
+}
+
+/// Minimum and maximum wave read budget (bytes) for chunk reuse I/O.
+priv const MIN_WAVE_BYTES: u64 = 4_194_304
+priv const MAX_WAVE_BYTES: u64 = 67_108_864
+
+priv fn wave_budget(j: Job) -> u64 { std.num.clamp(j.limits.memory / 8, MIN_WAVE_BYTES, MAX_WAVE_BYTES) }
+
+/// Whether `[base, base + rows)` contains zero deleted positions in `deleted`.
+priv fn rg_delete_free(deleted: bitmap.Roaring64, base: u64, rows: u64) -> bool {
+    if rows == 0 || deleted.is_empty() { return true }
+    let after: u64 = deleted.rank(base + rows - 1)
+    let before: u64 = if base == 0 { 0 } else { deleted.rank(base - 1) }
+    after == before
+}
+
+/// Whether `urls` contains any duplicate path.
+priv fn has_duplicate_urls(urls: Vec<str>) -> bool {
+    let seen: Map<str, bool> = Map.new()
+    for u in urls {
+        if seen.contains(u) { return true }
+        seen.insert(u.clone(), true)
+    }
+    false
+}
+
+/// Whether column `field_id` of `t` carries a non-default collation.
+priv fn has_collation(t: tabular.Table, field_id: i32) -> bool {
+    t.collations.any(|c: (i32, str)| -> bool { c.0 == field_id && c.1.len() > 0 })
+}
+
+/// Whether `e` compares a double against a NaN literal.
+priv fn has_nan_const(e: exec.Ex) -> bool {
+    for a in e.args {
+        if a.op == .Const && a.typ == .Double && tabular.real_key(a.v) == tabular.NAN_KEY { return true }
+    }
+    false
+}
+
+/// The scan position of column `id` in `d`, or `.None` for synthesized columns.
+priv fn draft_at(d: ScanDraft, id: u64) -> Option<u64> {
+    for i in 0..d.ids.len() { if d.ids[i] == id { return if d.spec.is_made(i) { .None } else { .Some(i) } } }
+    .None
+}
+
+/// Slices `base` to the output positions in `sel` over `plan`, keeping parallel metadata vectors aligned.
+priv fn slice_statement(base: Statement, plan: Plan, sel: Vec<u64>) -> Statement {
+    let out: Vec<u64> = [base.output[i] for i in sel]
+    let names: Vec<str> = [base.names[i].clone() for i in sel if i < base.names.len()]
+    let types: Vec<exec.Type> = [base.types[i] for i in sel if i < base.types.len()]
+    let kinds: Vec<exec.Type> = [base.kinds[i] for i in sel if i < base.kinds.len()]
+    let colls: Vec<Vec<str>> = [base.collations[i].clone() for i in sel if i < base.collations.len()]
+    let decls: Vec<Vec<str>> = [base.declared[i].clone() for i in sel if i < base.declared.len()]
+    let said: Vec<str> = [base.said[i].clone() for i in sel if i < base.said.len()]
+    Statement {
+        plan: plan.clone(),
+        output: move out,
+        names: move names,
+        types: move types,
+        kinds: move kinds,
+        collations: move colls,
+        declared: move decls,
+        said: move said,
+        ..base.clone()
+    }
+}
+
+/// Exact text comparison ranges for proving a residual expression `e` on table `t`.
+/// Only returns `.Some` when the returned ranges are both necessary and sufficient for `e`.
+priv fn exact_text_ranges(e: exec.Ex, d: ScanDraft, t: tabular.Table) -> Option<(u64, Vec<tabular.TextRange>, bool)> {
+    match e.op {
+        .Less | .LessEq => {
+            if !(text_column(e.args[0]) is .Some(_) || text_column(e.args[1]) is .Some(_)) { return .None }
+            let .Some((id, rs)) = ranges_of(e) else { return .None }
+            let .Some(c) = draft_at(d, id) else { return .None }
+            if has_collation(t, d.spec.columns[c].field_id) { return .None }
+            .Some((c, move rs, false))
+        }
+        .Eq | .In | .Call(.StartsWith) | .Like => {
+            if !says_ranges(e) { return .None }
+            let .Some((id, rs)) = ranges_of(e) else { return .None }
+            let .Some(c) = draft_at(d, id) else { return .None }
+            if has_collation(t, d.spec.columns[c].field_id) { return .None }
+            .Some((c, move rs, false))
+        }
+        .NotEq => {
+            let .Some(tx) = outside(exec.Ex { op: .Eq, ..e.clone() }, false) else { return .None }
+            let .Some(c) = draft_at(d, tx.id) else { return .None }
+            if has_collation(t, d.spec.columns[c].field_id) { return .None }
+            .Some((c, tx.within.clone(), tx.or_null))
+        }
+        .Not => {
+            let .Some(tx) = outside(e.args[0], e.args[0].op == .Same) else { return .None }
+            let .Some(c) = draft_at(d, tx.id) else { return .None }
+            if has_collation(t, d.spec.columns[c].field_id) { return .None }
+            .Some((c, tx.within.clone(), tx.or_null))
+        }
+        _ => .None,
+    }
+}
+
+/// Whether residual expression `e` can possibly be proven by row-group footer statistics.
+/// Checked before any I/O so unprovable filters (such as `col % 100 = 6`) fall back immediately.
+priv fn rest_expr_provable(e: exec.Ex, d: ScanDraft, t: tabular.Table) -> bool {
+    if e.draws() { return false }
+    if e.op == .Const { return e.typ == .Bool && e.v != 0 }
+    if e.op == .And { return e.args.len() > 0 && e.args.all(|a: exec.Ex| -> bool { rest_expr_provable(a, d, t) }) }
+    if e.op == .Or {
+        let parts: Vec<exec.Ex> = []
+        branches(e, mut parts)
+        return parts.any(|b: exec.Ex| -> bool { rest_expr_provable(b, d, t) })
+    }
+    if e.op == .IsNull && e.args[0].op == .Col && !(e.args[0].typ is .Nested(_)) {
+        return draft_at(d, e.args[0].v.to_u64()) is .Some(_)
+    }
+    if e.op == .Not && e.args[0].op == .IsNull && e.args[0].args[0].op == .Col && !(e.args[0].args[0].typ is .Nested(_)) {
+        return draft_at(d, e.args[0].args[0].v.to_u64()) is .Some(_)
+    }
+    if range_of(e) is .Some((id, _, _)) { return draft_at(d, id) is .Some(_) }
+    if real_range(e) is .Some((id, _, _)) && !has_nan_const(e) { return draft_at(d, id) is .Some(_) }
+    if excluded(e) is .Some((id, vals)) && vals.len() == 1 && !has_nan_const(e) {
+        return draft_at(d, id) is .Some(c) && (is_whole(d.types[c]) || d.types[c] == .Double)
+    }
+    exact_text_ranges(e, d, t) is .Some(_)
+}
+
+/// Whether row group `g` proves residual expression `e` for 100% of rows (nulls and NaNs included).
+priv fn group_proves_rest_expr(
+    meta: parquet.FileMetaData,
+    g: u64,
+    cols: Vec<Option<u64>>,
+    df: scan.DataFile,
+    d: ScanDraft,
+    e: exec.Ex,
+    t: tabular.Table,
+) -> bool {
+    if e.draws() { return false }
+    if e.op == .Const { return e.typ == .Bool && e.v != 0 }
+    if e.op == .And {
+        return e.args.len() > 0 && e.args.all(|a: exec.Ex| -> bool { group_proves_rest_expr(meta, g, cols, df, d, a, t) })
+    }
+    if e.op == .Or {
+        let parts: Vec<exec.Ex> = []
+        branches(e, mut parts)
+        return parts.any(|b: exec.Ex| -> bool { group_proves_rest_expr(meta, g, cols, df, d, b, t) })
+    }
+    if e.op == .IsNull && e.args[0].op == .Col && !(e.args[0].typ is .Nested(_)) {
+        let .Some(c) = draft_at(d, e.args[0].v.to_u64()) else { return false }
+        return scan.group_proves_null_only(meta, g, cols[c], df, c)
+    }
+    if e.op == .Not && e.args[0].op == .IsNull && e.args[0].args[0].op == .Col && !(e.args[0].args[0].typ is .Nested(_)) {
+        let .Some(c) = draft_at(d, e.args[0].args[0].v.to_u64()) else { return false }
+        return scan.group_proves_not_null(meta, g, cols[c], df, c)
+    }
+    if range_of(e) is .Some((id, lo, hi)) {
+        let .Some(c) = draft_at(d, id) else { return false }
+        return scan.group_proves_real_range(meta, g, cols[c], df, d.spec, c, lo, hi, false)
+    }
+    if real_range(e) is .Some((id, lo, hi)) && !has_nan_const(e) {
+        let .Some(c) = draft_at(d, id) else { return false }
+        return scan.group_proves_real_range(meta, g, cols[c], df, d.spec, c, lo, hi, false)
+    }
+    if excluded(e) is .Some((id, vals)) && vals.len() == 1 && !has_nan_const(e) {
+        let .Some(c) = draft_at(d, id) else { return false }
+        let v: i64 = vals[0].v
+        let below: bool = v > std.i64.MIN && scan.group_proves_real_range(meta, g, cols[c], df, d.spec, c, std.i64.MIN, v - 1, false)
+        let above: bool = v < std.i64.MAX && scan.group_proves_real_range(meta, g, cols[c], df, d.spec, c, v + 1, std.i64.MAX, false)
+        return below || above
+    }
+    if exact_text_ranges(e, d, t) is .Some((c, rs, or_null)) {
+        return scan.group_proves_text_ranges(meta, g, cols[c], df, c, d.spec.columns[c], rs, or_null)
+    }
+    false
+}
+
+/// Checks that no column filtered by `one_of` or `within` in `d.spec` carries a non-default collation.
+priv fn spec_collation_ok(d: ScanDraft, t: tabular.Table) -> bool {
+    for c in d.spec.columns {
+        if (c.one_of.len() > 0 || c.within.len() > 0) && has_collation(t, c.field_id) { return false }
+    }
+    true
+}
+
+/// Unwraps a linear `UPDATE` plan of `Project`s over optional `Filter`s over a single `Scan(own)`.
+priv fn unwrap_update_plan(p: Plan, own: u64) -> Option<UpdateShape> {
+    let cur: Plan = p.clone()
+    while cur is .Project { input, .. } { cur = input.clone() }
+    let filters: Vec<exec.Ex> = []
+    while cur is .Filter { input, all } {
+        filters.append_cloned(all)
+        cur = input.clone()
+    }
+    let .Scan { table, ids, fields, filter, extra } = cur else { return .None }
+    if table != own { return .None }
+    let all_filters: Vec<exec.Ex> = filter.clone()
+    all_filters.append_cloned(filters)
+    .Some(UpdateShape { own: own, ids: ids.clone(), fields: fields.clone(), extra: extra.clone(), filters: move all_filters })
+}
+
+/// Replaces `Scan.filter` and any `Filter` nodes directly above `Scan(own)` with empty filters,
+/// used when `WHERE` is already proven 100% for a row group.
+priv fn strip_scan_filters(p: Plan, own: u64) -> Plan {
+    match p {
+        .Project { input, items } => .Project { input: strip_scan_filters(input, own), items: items.clone() },
+        .Filter { input, .. } => strip_scan_filters(input, own),
+        .Scan { table, ids, fields, extra, .. } if table == own => .Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: [], extra: extra.clone() },
+        _ => p.clone(),
+    }
+}
+
+/// Checks whether a row group's row count and byte size satisfy the target file's row-group limits.
+priv fn rg_size_ok(
+    meta: parquet.FileMetaData,
+    g: u64,
+    opt: pqwrite.Options,
+    most_rows: u64,
+    is_compaction: bool,
+    total_files: u64,
+) -> bool {
+    let rows_i64: i64 = meta.row_groups[g].num_rows
+    if rows_i64 <= 0 { return false }
+    let rows: u64 = rows_i64.to_u64()
+    if rows > opt.group_rows || rows > most_rows { return false }
+    let est_bytes: u64 = 0
+    for cc in meta.row_groups[g].columns {
+        if cc.meta_data is .Some(cm) {
+            let b: i64 = if opt.count_plain { cm.total_uncompressed_size } else { cm.total_compressed_size }
+            if b > 0 { est_bytes = std.u64.saturating_add(est_bytes, b.to_u64()) }
+        }
+    }
+    if opt.group_bytes < std.u64.MAX && rows > opt.least_rows && est_bytes > opt.group_bytes { return false }
+    let floor_rows: u64 = if opt.common_groups {
+        // The table says how many rows its row groups have.
+        opt.group_rows
+    } else if is_compaction {
+        std.num.min(opt.group_rows / 2, LEAST_GROUP)
+    } else {
+        std.num.min(opt.group_rows / 4, LEAST_GROUP / 2)
+    }
+    let rows_big: bool = rows >= std.num.max(floor_rows, 1)
+    let bytes_big: bool = opt.group_bytes < std.u64.MAX && est_bytes * 2 >= opt.group_bytes
+    if rows_big || bytes_big && !opt.common_groups { return true }
+    let is_last: bool = g + 1 == meta.row_groups.len()
+    // The end of a file with larger row groups before it. A table of many small files would otherwise become one file of as many tiny row groups.
+    is_last && (total_files == 1 || !is_compaction && g > 0)
+}
+
+/// Builds a [[scan.ScanSpec]] for resolving every flat field of `s.fields` against a source Parquet footer.
+priv fn resolve_spec_for(s: pqwrite.Schema, t: tabular.Table) -> scan.ScanSpec {
+    let cols: Vec<scan.Column> = []
+    for c in 0..s.fields.len() {
+        if s.field_leaf(c) is .None {
+            cols.push(scan.Column { field_id: -1, name: "", kind: .Int })
+            continue
+        }
+        let f: view tabular.Field = s.fields[c]
+        let kind: scan.ColKind = if f.typ.is_bytes() { .Str } else if f.typ is .Float | .Double { .Float } else { .Int }
+        cols.push(scan.Column {
+            field_id: f.id,
+            name: f.name.clone(),
+            kind: kind,
+            aliases: t.aliases_of(f.id),
+            mapped: t.mapped,
+            physical: f.physical.clone(),
+            unit: scan.unit_of(f.typ),
+        })
+    }
+    scan.ScanSpec { columns: move cols, ranges: [] }
+}
+
+/// Looks up the Iceberg manifest NaN count for `field_id` in `entry.bounds` or `file_nans`.
+priv fn manifest_nans(field_id: i32, bounds: Vec<tabular.Bounds>, file_nans: Vec<(i32, i64)>) -> Option<i64> {
+    for b in bounds { if b.field_id == field_id && b.nans >= 0 { return .Some(b.nans) } }
+    for (id, n) in file_nans { if id == field_id && n >= 0 { return .Some(n) } }
+    .None
+}
+
+/// Plans which columns of row group `g` in `meta` can be reused directly without decoding.
+priv fn plan_rg_columns(
+    s: pqwrite.Schema,
+    opt: pqwrite.Options,
+    meta: parquet.FileMetaData,
+    g: u64,
+    file_len: u64,
+    resolved: Vec<Option<u64>>,
+    assigned: Vec<bool>,
+    bounds: Vec<tabular.Bounds>,
+    file_nans: Vec<(i32, i64)>,
+) -> Vec<ReusePlan> {
+    let plans: Vec<ReusePlan> = []
+    let rg: view parquet.RowGroup = meta.row_groups[g]
+    if rg.num_rows <= 0 || !meta.counts_nulls || meta.crypto is .Some(_) { return plans }
+    let rg_rows: u64 = rg.num_rows.to_u64()
+    let is_iceblood: bool = meta.created_by == .Some("iceblood")
+    for c in 0..s.fields.len() {
+        if c < assigned.len() && assigned[c] { continue }
+        let .Some(out_leaf_idx) = s.field_leaf(c) else { continue }
+        let fld: view tabular.Field = s.fields[c]
+        if fld.declared.len() > 0 && fld.declared[0].len() > 0 && !pqwrite.is_native_whole(fld.label) && !is_iceblood { continue }
+        let .Some(src_leaf_idx) = resolved[c] else { continue }
+        if src_leaf_idx >= rg.columns.len() || src_leaf_idx >= meta.leaves.len() { continue }
+        let .Some(se_idx) = scan.top_schema_index(meta, src_leaf_idx) else { continue }
+        let out_leaf: view pqwrite.Leaf = s.leaves[out_leaf_idx]
+        let src_leaf: view parquet.LeafColumn = meta.leaves[src_leaf_idx]
+        if !pqwrite.leaf_matches_schema(out_leaf, meta.schema[se_idx], src_leaf) { continue }
+        let cc: view parquet.ColumnChunk = rg.columns[src_leaf_idx]
+        if cc.file_path is .Some(_) { continue }
+        let .Some(cm) = cc.meta_data else { continue }
+        if cm.index_page_offset is .Some(_) { continue }
+        if cm.num_values != rg.num_rows || cm.total_compressed_size <= 0 || cm.total_uncompressed_size < 0 { continue }
+        if pqwrite.codec_allowed(cm.codec, opt.codec) is .None { continue }
+        let has_dict: bool = cm.dictionary_page_offset is .Some(d) && d > 0
+        if has_dict && (opt.dict_values == 0 || opt.dict_bytes == 0) { continue }
+        if cm.encodings.any(|enc: parquet.Encoding| -> bool { !pqwrite.encoding_allowed(enc, opt, has_dict) }) { continue }
+        let data_off_i64: i64 = cm.data_page_offset
+        if data_off_i64 < 4 { continue }
+        let dict_off: Option<u64> = match cm.dictionary_page_offset {
+            .Some(d) if d > 0 => .Some(d.to_u64()),
+            _ => .None,
+        }
+        let chunk_start: u64 = dict_off ?? data_off_i64.to_u64()
+        let chunk_len: u64 = cm.total_compressed_size.to_u64()
+        if chunk_start >= file_len || chunk_len > file_len - chunk_start { continue }
+        let .Some(st) = cm.statistics else { continue }
+        let .Some(nc_i64) = st.null_count else { continue }
+        if nc_i64 < 0 || nc_i64.to_u64() > rg_rows { continue }
+        let nulls: u64 = nc_i64.to_u64()
+        if out_leaf.required() && nulls > 0 { continue }
+        // Lineage columns inherit from manifest metadata wherever null, so only non-null stored chunks can be reused.
+        if (fld.id == tabular.ROW_ID || fld.id == ROW_SEQ) && nulls > 0 { continue }
+        let nans: u64 = 0
+        if out_leaf.typ is .Float | .Double {
+            if st.nan_count is .Some(nn) && nn >= 0 {
+                nans = nn.to_u64()
+            } else if nulls == rg_rows {
+                nans = 0
+            } else if manifest_nans(fld.id, bounds, file_nans) is .Some(mn) && (meta.row_groups.len() == 1 || mn == 0) {
+                nans = mn.to_u64()
+            } else {
+                continue
+            }
+            if nans > rg_rows - nulls { continue }
+        }
+        let live: u64 = rg_rows - nulls - nans
+        let (lo, hi, lo_exact, hi_exact): (Option<Vec<u8>>, Option<Vec<u8>>, bool, bool) = if out_leaf.typ == .Interval || live == 0 {
+            (.None, .None, true, true)
+        } else {
+            if !st.has_min_value || !st.has_max_value { continue }
+            let order_ok: bool = src_leaf.has_type_defined_order || (!src_leaf.is_unsigned && (src_leaf.phys_type is .Boolean | .Int32 | .Int64 | .Float | .Double))
+            if !order_ok { continue }
+            let var_bytes: bool = out_leaf.typ == .Text || (out_leaf.typ == .Binary && !out_leaf.label.starts_with("fixed"))
+            if var_bytes {
+                let (.Some(lex), .Some(hex)) = (st.is_min_value_exact, st.is_max_value_exact) else { continue }
+                if (!lex && st.min_value.len() <= BOUND_BYTES) || (!hex && st.max_value.len() <= BOUND_BYTES) { continue }
+                (.Some(st.min_value.clone()), .Some(st.max_value.clone()), lex, hex)
+            } else if out_leaf.typ == .Json || (out_leaf.typ == .Binary && out_leaf.label.starts_with("fixed")) {
+                if st.is_min_value_exact != .Some(true) || st.is_max_value_exact != .Some(true) { continue }
+                (.Some(st.min_value.clone()), .Some(st.max_value.clone()), true, true)
+            } else {
+                if st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) { continue }
+                (.Some(st.min_value.clone()), .Some(st.max_value.clone()), true, true)
+            }
+        }
+        let oi: (u64, u64) = if cc.offset_index_offset > 0 && cc.offset_index_length > 0 {
+            let off: u64 = cc.offset_index_offset.to_u64()
+            let len: u64 = cc.offset_index_length.to_u64()
+            if off >= file_len || len > file_len - off { continue }
+            (off, len)
+        } else { (0, 0) }
+        let ci: (u64, u64) = if opt.page_index && cc.column_index_offset > 0 && cc.column_index_length > 0 {
+            let off: u64 = cc.column_index_offset.to_u64()
+            let len: u64 = cc.column_index_length.to_u64()
+            if off >= file_len || len > file_len - off { continue }
+            (off, len)
+        } else { (0, 0) }
+        let bloom: (u64, u64) = if pqwrite.leaf_needs_bloom(out_leaf, nulls, rg_rows) {
+            let .Some(want_b) = out_leaf.bloom else { continue }
+            let .Some(bp) = parquet.bloom_place(meta, g, src_leaf_idx) else { continue }
+            let blen: u64 = bp.header + bp.blocks * parquet.BLOOM_BLOCK
+            if bp.blocks * parquet.BLOOM_BLOCK > want_b.most || bp.offset >= file_len || blen > file_len - bp.offset { continue }
+            (bp.offset, blen)
+        } else { (0, 0) }
+        plans.push(ReusePlan {
+            field_idx: c,
+            out_leaf: out_leaf_idx,
+            src_leaf: src_leaf_idx,
+            codec: cm.codec,
+            chunk_start: chunk_start,
+            chunk_len: chunk_len,
+            data_page_offset: data_off_i64.to_u64(),
+            dict_page_offset: dict_off,
+            total_uncompressed_size: cm.total_uncompressed_size.to_u64(),
+            nulls: nulls,
+            nans: nans,
+            lo: move lo,
+            hi: move hi,
+            lo_exact: lo_exact,
+            hi_exact: hi_exact,
+            offset_idx: oi,
+            column_idx: ci,
+            bloom: bloom,
+        })
+    }
+    plans
+}
+
+/// Total compressed + index + Bloom bytes needed to read `plans`.
+priv fn plans_read_bytes(plans: Vec<ReusePlan>) -> u64 {
+    let n: u64 = 0
+    for p in plans {
+        n += p.chunk_len + p.offset_idx.1 + p.column_idx.1 + p.bloom.1
+    }
+    n
+}
+
+/// Encodes a single-value constant `ConstCol` over `rows` rows.
+priv fn encode_const_chunk(leaf: pqwrite.Leaf, cc: ConstCol, rows: u64, opt: pqwrite.Options, mut sc: pqwrite.Scratch) -> pqwrite.Chunk fails { pqwrite.WriteError } {
+    let words: parquet.StrTable = parquet.StrTable.new()
+    let e: pqwrite.Entries = if cc.is_null {
+        pqwrite.Entries { rows: rows, defs: Vec.filled<u32>(rows, 0) }
+    } else if cc.bytes is .Some(b) {
+        let id: i64 = words.add(b).to_i64()
+        pqwrite.Entries { rows: rows, vals: Vec.filled<i64>(rows, id) }
+    } else if cc.high is .Some(h) {
+        pqwrite.Entries { rows: rows, vals: Vec.filled<i64>(rows, cc.val), high: Vec.filled<i64>(rows, h) }
+    } else {
+        pqwrite.Entries { rows: rows, vals: Vec.filled<i64>(rows, cc.val) }
+    }
+    pqwrite.encode_chunk(leaf, e, words, opt, mut sc)?
+}
+
+/// Encodes a synthesized sequence of `rows` consecutive 64-bit integers starting at `start`.
+priv fn encode_row_ids(leaf: pqwrite.Leaf, start: i64, rows: u64, opt: pqwrite.Options, mut sc: pqwrite.Scratch) -> pqwrite.Chunk fails { pqwrite.WriteError } {
+    let vals: Vec<i64> = Vec.with_capacity<i64>(rows)
+    for i in 0..rows { vals.push(start + i.to_i64()) }
+    pqwrite.encode_chunk(leaf, pqwrite.Entries { rows: rows, vals: move vals }, parquet.StrTable.new(), opt, mut sc)?
+}
+
+/// Encodes a constant `i64` (such as `_last_updated_sequence_number` inherited from file seq) over `rows` rows.
+priv fn encode_const_i64(leaf: pqwrite.Leaf, val: i64, rows: u64, opt: pqwrite.Options, mut sc: pqwrite.Scratch) -> pqwrite.Chunk fails { pqwrite.WriteError } {
+    pqwrite.encode_chunk(leaf, pqwrite.Entries { rows: rows, vals: Vec.filled<i64>(rows, val) }, parquet.StrTable.new(), opt, mut sc)?
+}
+
+/// Slices a wave of `RgJob`s out of `jobs[at..]` staying within `budget` bytes and `max_jobs` count.
+priv fn next_wave(jobs: Vec<RgJob>, at: u64, budget: u64, max_jobs: u64) -> u64 {
+    let end: u64 = at
+    let bytes: u64 = 0
+    while end < jobs.len() && end - at < max_jobs {
+        let b: u64 = jobs[end].read_bytes
+        if end > at && bytes + b > budget { break }
+        bytes += b
+        end += 1
+    }
+    end
+}
+
+/// Returns total byte size of `chunks` under `opt`'s row-group byte-limit accounting.
+priv fn chunks_size(chunks: Vec<pqwrite.Chunk>, opt: pqwrite.Options) -> u64 {
+    let n: u64 = 0
+    for c in chunks { n += if opt.count_plain { c.plain_bytes() } else { c.held() } }
+    n
+}
+
+/// Pre-evaluates flat assigned columns in `UPDATE` whose stripped expression reads zero columns from the table.
+priv fn find_const_sets(
+    j: Job,
+    p: Prepared,
+    stripped_plan: Plan,
+    own: u64,
+    s: pqwrite.Schema,
+    assigned: Vec<bool>,
+    pool: objstore.Pool,
+) -> Vec<Option<ConstCol>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let out: Vec<Option<ConstCol>> = [.None for _ in assigned]
+    let single_opt: scan.ScanOptions = scan.ScanOptions { workers: 1, ..j.limits.scan }
+    for c in 0..assigned.len() {
+        if !assigned[c] { continue }
+        let .Some(leaf_idx) = s.field_leaf(c) else { continue }
+        let one: Statement = slice_statement(p.statement, stripped_plan, [LEAD + c])
+        let opt_one: Statement = optimize(one, single_opt)
+        if draws_in(opt_one.plan) { continue }
+        if !plan_reads_no_cols(opt_one.plan, own) { continue }
+        let eval_stmt = Statement { plan: replace_scan_with_one(opt_one.plan, own), ..opt_one }
+        let a: Answer = Prepared { statement: move eval_stmt, tables: [] }.run_keeping(pool, single_opt, j.limits.memory, j.limits.dir, false)?
+        let res: Result<ConstCol, Error> = try {
+            if a.rows() != 1 { fail said("internal: constant SET evaluation returned ${a.rows()} rows") }
+            let col: view exec.Col = a.column(0)
+            let is_null: bool = !col.has(0)
+            let val: i64 = if is_null { 0 } else { col.vals[0] }
+            let high: Option<i64> = if !is_null && col.high.len() > 0 { .Some(col.high[0]) } else { .None }
+            let bytes: Option<Vec<u8>> = if !is_null && a.types[0].is_bytes() { .Some(a.words(0).at(val.to_u64()).to_vec()) } else { .None }
+            ConstCol { field_idx: c, leaf_idx: leaf_idx, is_null: is_null, val: val, high: high, bytes: move bytes }
+        }
+        a.close()
+        out[c] = .Some(res?)
+    }
+    out
+}
+
+/// Whether `p` is a linear chain of `Project`s over `Scan(own)` reading zero columns and having no filter.
+priv fn plan_reads_no_cols(p: Plan, own: u64) -> bool {
+    match p {
+        .Project { input, .. } => plan_reads_no_cols(input, own),
+        .Scan { table, ids, filter, .. } => table == own && ids.len() == 0 && filter.len() == 0,
+        .One => true,
+        _ => false,
+    }
+}
+
+/// Replaces `Scan(own)` with `Plan.One` inside a 0-column `Project` chain.
+priv fn replace_scan_with_one(p: Plan, own: u64) -> Plan {
+    match p {
+        .Project { input, items } => .Project { input: replace_scan_with_one(input, own), items: items.clone() },
+        .Scan { table, .. } if table == own => .One,
+        _ => p.clone(),
+    }
+}
+
+/// Coalesces `(file_idx, rg_idx)` fallback items into contiguous `(file_idx, rg_lo, rg_hi)` ranges.
+priv fn push_fallback(mut segs: Vec<Segment>, fi: u64, g: u64) {
+    let n: u64 = segs.len()
+    if n > 0 {
+        if segs[n - 1] is .Fallback(runs) {
+            let mut_runs: Vec<(u64, u64, u64)> = runs.clone()
+            let m: u64 = mut_runs.len()
+            if m > 0 && mut_runs[m - 1].0 == fi && mut_runs[m - 1].2 == g {
+                mut_runs[m - 1].2 = g + 1
+            } else {
+                mut_runs.push((fi, g, g + 1))
+            }
+            segs[n - 1] = .Fallback(move mut_runs)
+            return
+        }
+    }
+    segs.push(.Fallback([(fi, g, g + 1)]))
+}
+
+/// Whether reuse beats rewriting everything in one query: each fallback range is a query of its own, one after the other, which
+/// neither merges small row groups across files nor shares its start-up costs.
+priv fn worth_reusing(segs: Vec<Segment>) -> bool {
+    let (groups, runs): (u64, u64) = (0, 0)
+    for s in segs {
+        match s {
+            .Reuse(jobs) => { groups += jobs.len() }
+            .Fallback(rs) => { runs += rs.len() }
+        }
+    }
+    runs <= std.num.max(groups, FEW_RUNS)
+}
+
+/// Fallback ranges that are always few enough for [[worth_reusing]].
+priv const FEW_RUNS: u64 = 16
+
+/// Appends `job` to the trailing `.Reuse` segment or starts a new one.
+priv fn push_reuse(mut segs: Vec<Segment>, move job: RgJob) {
+    let n: u64 = segs.len()
+    if n > 0 {
+        if segs[n - 1] is .Reuse(_) {
+            let prev: Segment = std.mem.replace<Segment>(mut segs[n - 1], .Fallback([]))
+            if move prev is .Reuse(jobs) {
+                let list: Vec<RgJob> = move jobs
+                list.push(move job)
+                segs[n - 1] = .Reuse(move list)
+                return
+            }
+        }
+    }
+    segs.push(.Reuse([move job]))
+}
+
+/// Executes one wave of reusable `UPDATE` row groups: one coalesced `read_many_ranges` call,
+/// parallel `reuse_chunk` + narrowed scan for non-reused/assigned columns, then sequential output.
+priv fn run_update_wave(
+    j: Job,
+    p: Prepared,
+    m: Amending,
+    o: ledger.Open,
+    moves: bool,
+    own: u64,
+    stripped_plan: Plan,
+    s: pqwrite.Schema,
+    opt: pqwrite.Options,
+    const_sets: Vec<Option<ConstCol>>,
+    planned: Vec<scan.PlannedFile>,
+    file_has_row_id: Vec<bool>,
+    wave: Vec<RgJob>,
+    pool: objstore.Pool,
+) -> Vec<RgDone> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let urls: Vec<str> = []
+    let ranges: Vec<objstore.Range> = []
+    // Index into `raws` for each `(job_idx, plan_idx)`: (chunk_at, oi_at, ci_at, bloom_at).
+    let locs: Vec<Vec<(u64, Option<u64>, Option<u64>, Option<u64>)>> = []
+    for job in wave {
+        let url: str = planned[job.file_idx].entry.url.clone()
+        let jlocs: Vec<(u64, Option<u64>, Option<u64>, Option<u64>)> = []
+        for pl in job.plans {
+            let c_at: u64 = ranges.len()
+            urls.push(url.clone())
+            ranges.push(objstore.Range { off: pl.chunk_start, len: pl.chunk_len })
+            let oi_at: Option<u64> = if pl.offset_idx.1 > 0 {
+                let k: u64 = ranges.len()
+                urls.push(url.clone())
+                ranges.push(objstore.Range { off: pl.offset_idx.0, len: pl.offset_idx.1 })
+                .Some(k)
+            } else { .None }
+            let ci_at: Option<u64> = if pl.column_idx.1 > 0 {
+                let k: u64 = ranges.len()
+                urls.push(url.clone())
+                ranges.push(objstore.Range { off: pl.column_idx.0, len: pl.column_idx.1 })
+                .Some(k)
+            } else { .None }
+            let b_at: Option<u64> = if pl.bloom.1 > 0 {
+                let k: u64 = ranges.len()
+                urls.push(url.clone())
+                ranges.push(objstore.Range { off: pl.bloom.0, len: pl.bloom.1 })
+                .Some(k)
+            } else { .None }
+            jlocs.push((c_at, oi_at, ci_at, b_at))
+        }
+        locs.push(move jlocs)
+    }
+    let raws: Vec<Vec<u8>> = if ranges.len() > 0 {
+        pool.heed()
+        defer pool.unheed()
+        pool.read_many_ranges(urls, ranges) catch { e => fail stopped_or(store_failed(e), pool) }
+    } else { [] }
+    let raws_slot: Vec<std.sync.Mutex<Vec<u8>>> = []
+    for buf in move raws { raws_slot.push(std.sync.Mutex.new<Vec<u8>>(move buf)) }
+    let idxs: Vec<u64> = [i for i in 0..wave.len()]
+    let done: Vec<RgDone> = std.tasks.par_map_dynamic<u64, RgDone>(idxs, 1, |wi: u64| -> RgDone {
+        let job: view RgJob = wave[wi]
+        let pf: view scan.PlannedFile = planned[job.file_idx]
+        let res: Result<(Vec<pqwrite.Group>, u64), Error> = try process_update_rg(
+            j, p, m, o, moves, own, stripped_plan, s, opt, const_sets, pf, file_has_row_id[job.file_idx], job, locs[wi], raws_slot, pool,
+        )
+        RgDone { file_idx: job.file_idx, rg_base: job.rg_base, rg_rows: job.rg_rows, part: job.part.clone(), result: move res }
+    })
+    for slot in move raws_slot { let _ = slot.into_inner() }
+    done
+}
+
+/// Builds the output row group(s) for one reusable `UPDATE` row group.
+priv fn process_update_rg(
+    j: Job,
+    p: Prepared,
+    m: Amending,
+    o: ledger.Open,
+    moves: bool,
+    own: u64,
+    stripped_plan: Plan,
+    s: pqwrite.Schema,
+    opt: pqwrite.Options,
+    const_sets: Vec<Option<ConstCol>>,
+    pf: scan.PlannedFile,
+    has_row_id: bool,
+    job: RgJob,
+    jlocs: Vec<(u64, Option<u64>, Option<u64>, Option<u64>)>,
+    raws: Vec<std.sync.Mutex<Vec<u8>>>,
+    pool: objstore.Pool,
+) -> (Vec<pqwrite.Group>, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let nf: u64 = m.f.fields.len()
+    let built: Vec<Option<pqwrite.Chunk>> = [.None for _ in s.leaves]
+    let field_done: Vec<bool> = [false for _ in s.fields]
+    let reused: u64 = 0
+    for pi in 0..job.plans.len() {
+        let pl: view ReusePlan = job.plans[pi]
+        let (c_at, oi_at, ci_at, b_at) = jlocs[pi]
+        let raw_chunk: Vec<u8> = raws[c_at].with(|mut b: Vec<u8>| -> Vec<u8> { std.mem.take(mut b) })
+        let raw_oi: Vec<u8> = if oi_at is .Some(k) { raws[k].with(|mut b: Vec<u8>| -> Vec<u8> { std.mem.take(mut b) }) } else { [] }
+        let raw_ci: Vec<u8> = if ci_at is .Some(k) { raws[k].with(|mut b: Vec<u8>| -> Vec<u8> { std.mem.take(mut b) }) } else { [] }
+        let raw_b: Vec<u8> = if b_at is .Some(k) { raws[k].with(|mut b: Vec<u8>| -> Vec<u8> { std.mem.take(mut b) }) } else { [] }
+        let src = pqwrite.SourceChunk {
+            bytes: move raw_chunk,
+            codec: pl.codec,
+            rows: job.rg_rows,
+            num_values: job.rg_rows,
+            chunk_start: pl.chunk_start,
+            data_page_offset: pl.data_page_offset,
+            dict_page_offset: pl.dict_page_offset,
+            total_uncompressed_size: pl.total_uncompressed_size,
+            nulls: pl.nulls,
+            nans: pl.nans,
+            lo: pl.lo.clone(),
+            hi: pl.hi.clone(),
+            lo_exact: pl.lo_exact,
+            hi_exact: pl.hi_exact,
+            offset_index: move raw_oi,
+            column_index: move raw_ci,
+            bloom: move raw_b,
+            file_len: job.file_len,
+            verify: j.limits.scan.verify,
+        }
+        let got: Option<pqwrite.Chunk> = pqwrite.reuse_chunk(s.leaves[pl.out_leaf], move src, opt) catch {
+            e => fail .Scan { error: .Parquet { url: pf.entry.url.clone(), error: e } }
+        }
+        if move got is .Some(ch) {
+            built[pl.out_leaf] = .Some(move ch)
+            field_done[pl.field_idx] = true
+            reused += 1
+        }
+    }
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    // Encode flat constant assigned columns directly without scanning.
+    for c in 0..nf {
+        if field_done[c] { continue }
+        if const_sets[c] is .Some(cc) {
+            built[cc.leaf_idx] = .Some(encode_const_chunk(s.leaves[cc.leaf_idx], cc, job.rg_rows, opt, mut sc) catch { e => fail write_error(e) })
+            field_done[c] = true
+        }
+    }
+    // Check v3 `_row_id`: synthesize directly from `first_row + rg_base + i` if not stored in the file.
+    let need_row_id: bool = false
+    let row_id_field: Option<u64> = .None
+    if moves && nf < s.fields.len() && s.fields[nf].id == tabular.ROW_ID {
+        row_id_field = .Some(nf)
+        if !field_done[nf] {
+            if !has_row_id && pf.data.first_row is .Some(fr) {
+                let leaf_idx: u64 = s.field_leaf_range(nf).0
+                built[leaf_idx] = .Some(encode_row_ids(s.leaves[leaf_idx], fr + job.rg_base.to_i64(), job.rg_rows, opt, mut sc) catch { e => fail write_error(e) })
+                field_done[nf] = true
+            } else {
+                need_row_id = true
+            }
+        }
+    }
+    let need_fields: Vec<u64> = [c for c in 0..nf if !field_done[c]]
+    let need_check: bool = m.f.held.len() > 0
+    if need_fields.len() > 0 || need_row_id || need_check {
+        let sel: Vec<u64> = []
+        let field_out: Vec<Option<u64>> = [.None for _ in 0..nf]
+        if need_check {
+            sel.push(LEAD)
+            if need_fields.contains(0) { field_out[0] = .Some(0) }
+        }
+        for c in need_fields {
+            if field_out[c] is .Some(_) { continue }
+            field_out[c] = .Some(sel.len())
+            sel.push(LEAD + c)
+        }
+        let row_id_out: Option<u64> = if need_row_id {
+            let k: u64 = sel.len()
+            sel.push(ROW_AT)
+            .Some(k)
+        } else { .None }
+        let single_opt: scan.ScanOptions = scan.ScanOptions { workers: 1, ..j.limits.scan }
+        let narrow_stmt: Statement = optimize(slice_statement(p.statement, stripped_plan, sel), single_opt)
+        let tables: Vec<TableInfo> = p.tables.clone()
+        tables[own].only = .Some([pf.entry.clone()])
+        tables[own].only_groups = .Some((job.rg_idx, job.rg_idx + 1))
+        if tables[own].table.snapshot is .Some(snap) {
+            tables[own].table.snapshot = .Some(tabular.Snapshot { list: "", manifests: [], ..snap.clone() })
+        }
+        let a: Answer = Prepared { statement: move narrow_stmt, tables: move tables }.run_keeping(pool, single_opt, j.limits.memory, j.limits.dir, false)?
+        let enc_res: Result<(), Error> = try {
+            if a.rows() != job.rg_rows { fail said("internal: narrowed RG scan returned ${a.rows()} rows, expected ${job.rg_rows}") }
+            let none: parquet.StrTable = parquet.StrTable.new()
+            for c in need_fields {
+                let .Some(out_col) = field_out[c] else { continue }
+                let (from_leaf, to_leaf) = s.field_leaf_range(c)
+                let made: Vec<pqwrite.Chunk> = []
+                let x: view exec.Col = a.column(out_col)
+                let nested_ok: bool = a.runner.ctx.put_nest(s, c, x, [], (0, job.rg_rows), opt, mut sc, mut made) catch { e => fail write_error(e) }
+                if !nested_ok {
+                    let words: view parquet.StrTable = if a.types[out_col].is_bytes() { a.words(out_col) } else { none }
+                    exec.put_column(s, c, x, words, [], (0, job.rg_rows), opt, mut sc, mut made) catch { e => fail write_error(e) }
+                }
+                if made.len() != to_leaf - from_leaf { fail said("internal: encoded chunk count mismatch for column $c") }
+                for k in 0..made.len() {
+                    if made.try_pop() is .Some(ch) { built[to_leaf - 1 - k] = .Some(move ch) }
+                }
+            }
+            if row_id_out is .Some(rc) && row_id_field is .Some(rf) {
+                let leaf_idx: u64 = s.field_leaf_range(rf).0
+                let ch: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[leaf_idx], exec.entries_of_rows(a.column(rc), [], (0, job.rg_rows)), none, opt, mut sc) catch { e => fail write_error(e) }
+                built[leaf_idx] = .Some(move ch)
+            }
+        }
+        a.close()
+        enc_res?
+    }
+    let chunks: Vec<pqwrite.Chunk> = []
+    for i in 0..built.len() {
+        let .Some(ch) = std.mem.replace<Option<pqwrite.Chunk>>(mut built[i], .None) else {
+            fail said("internal: missing chunk for leaf $i")
+        }
+        chunks.push(move ch)
+    }
+    // Post-combine row-group byte limit check: if oversized, split via ordinary encode_groups.
+    if opt.group_bytes < std.u64.MAX && job.rg_rows > opt.least_rows && chunks_size(chunks, opt) > opt.group_bytes {
+        let single_opt: scan.ScanOptions = scan.ScanOptions { workers: 1, ..j.limits.scan }
+        let full_stmt: Statement = optimize(Statement { plan: stripped_plan.clone(), ..p.statement.clone() }, single_opt)
+        let tables: Vec<TableInfo> = p.tables.clone()
+        tables[own].only = .Some([pf.entry.clone()])
+        tables[own].only_groups = .Some((job.rg_idx, job.rg_idx + 1))
+        if tables[own].table.snapshot is .Some(snap) {
+            tables[own].table.snapshot = .Some(tabular.Snapshot { list: "", manifests: [], ..snap.clone() })
+        }
+        let a: Answer = Prepared { statement: move full_stmt, tables: move tables }.run_keeping(pool, single_opt, j.limits.memory, j.limits.dir, false)?
+        let split_res: Result<Vec<pqwrite.Group>, Error> = try {
+            let ids: Option<exec.Col> = if moves { .Some(a.column(ROW_AT).to_owned()) } else { .None }
+            let q = Picked { base: LEAD, ids: move ids }
+            let guess: std.sync.Atomic<u64> = opt.first_guess()
+            encode_groups(a, q, s, [], Batch { part: 0, from: 0, to: a.rows() }, opt, guess) catch { e => fail write_error(e) }
+        }
+        a.close()
+        return (split_res?, 0)
+    }
+    ([pqwrite.Group { rows: job.rg_rows, chunks: move chunks }], reused)
+}
+
+/// Attempts chunk-reusing `UPDATE` execution. Returns `.None` when no row group qualifies (leaving
+/// `k` untouched for the ordinary path), or `.Some(Changes)` when handled end-to-end.
+priv fn try_reuse_update(
+    j: Job,
+    s: sql.Statement,
+    p: Prepared,
+    m: Amending,
+    o: ledger.Open,
+    moves: bool,
+    mut k: FileSink,
+    pool: objstore.Pool,
+) -> Option<Changes> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Update { sets, from, .. } = s else { return .None }
+    if from.len() > 0 || j.returning.len() > 0 || m.capture_old || m.capture_new || !k.shaped || m.branches.any(|b: Branch| -> bool { b.act == .Error }) { return .None }
+    if m.branches.len() != 1 || m.branches[0].act != .Update || m.f.fields.len() == 0 { return .None }
+    if p.statement.params.len() > 0 || p.statement.shared.len() > 0 { return .None }
+    if ledger.snapshot_id(o) is .None { return .None }
+    let own: u64 = target_index(p.tables)
+    let .Some(shape) = unwrap_update_plan(p.statement.plan, own) else { return .None }
+    // Assigned columns and partition-mutation guard.
+    let nf: u64 = m.f.fields.len()
+    let assigned: Vec<bool> = [false for _ in 0..nf]
+    for a in sets {
+        let .Some(c) = place_named(m.f.fields, a.column) else { return .None }
+        assigned[c] = true
+    }
+    let splits: Vec<exec.Split> = splits_of(o, m.f.fields)?
+    if splits.any(|x: exec.Split| -> bool { x.transform != .Void && assigned[x.column] }) { return .None }
+    if !assigned.any(|b: bool| -> bool { !b }) { return .None }
+    // Check WHERE provability before doing any I/O so unprovable filters incur zero overhead.
+    let rest: Vec<exec.Ex> = []
+    let d: ScanDraft = draft_scan(p.tables[own].table, shape.own, shape.ids, shape.fields, shape.extra, shape.filters, p.statement.columns, mut rest)
+    let unfiltered: bool = shape.filters.len() == 0
+    if !unfiltered {
+        if !scan.provable_spec(d.spec) || !spec_collation_ok(d, o.table) { return .None }
+        if !rest.all(|e: exec.Ex| -> bool { rest_expr_provable(e, d, o.table) }) { return .None }
+    }
+    let plan_spec: scan.ScanSpec = d.spec.clone()
+    plan_spec.aged = j.limits.in_order
+    let planned: Vec<scan.PlannedFile> = scan.plan_files_with_entries(p.tables[own].table, .None, move plan_spec, pool, j.limits.scan) catch { e => fail stopped_or(scan_error(e), pool) }
+    if planned.len() == 0 { return .None }
+    if has_duplicate_urls([pf.entry.url.clone() for pf in planned]) { return .None }
+    // Read full Parquet footers for candidate unencrypted Parquet files.
+    let cand_idx: Vec<u64> = []
+    let cand_urls: Vec<str> = []
+    let cand_sizes: Vec<u64> = []
+    for fi in 0..planned.len() {
+        let pf: view scan.PlannedFile = planned[fi]
+        if pf.data.format != .Parquet || pf.data.inline.len() > 0 || pf.data.encryption_key.len() > 0 || pf.data.size < 12 { continue }
+        if pf.data.keyed.len() > 0 { continue }
+        if splits.len() > 0 && pf.entry.spec_id != o.spec_id() { continue }
+        cand_idx.push(fi)
+        cand_urls.push(pf.entry.url.clone())
+        cand_sizes.push(pf.data.size)
+    }
+    if cand_idx.len() == 0 { return .None }
+    let metas_got: Vec<parquet.FileMetaData> = scan.read_footers_full(cand_urls, cand_sizes, pool) catch { e => fail stopped_or(scan_error(e), pool) }
+    let metas: Vec<Option<parquet.FileMetaData>> = [.None for _ in planned]
+    for ci in 0..cand_idx.len() { metas[cand_idx[ci]] = .Some(metas_got[ci].clone()) }
+    let resolve_spec: scan.ScanSpec = resolve_spec_for(k.s, o.table)
+    let segments: Vec<Segment> = []
+    let any_reusable: bool = false
+    let file_whole: Vec<bool> = [false for _ in planned]
+    let file_has_row_id: Vec<bool> = [false for _ in planned]
+    for fi in 0..planned.len() {
+        let pf: view scan.PlannedFile = planned[fi]
+        let .Some(meta) = metas[fi] else {
+            push_fallback(mut segments, fi, 0)
+            continue
+        }
+        let resolved: Vec<Option<u64>> = scan.resolve_flat_columns(meta, pf.data, resolve_spec, true)
+        if moves && nf < resolved.len() { file_has_row_id[fi] = resolved[nf] is .Some(_) }
+        let filter_cols: Vec<Option<u64>> = if unfiltered { [] } else { scan.resolve_flat_columns(meta, pf.data, d.spec) }
+        let part: Vec<tabular.Datum> = if splits.len() == 0 { [] } else { pf.entry.partition.clone() }
+        let rg_base: u64 = 0
+        let all_rg_reused: bool = meta.row_groups.len() > 0 && pf.data.deleted.is_empty()
+        for g in 0..meta.row_groups.len() {
+            let rg_rows_i64: i64 = meta.row_groups[g].num_rows
+            let rg_rows: u64 = if rg_rows_i64 > 0 { rg_rows_i64.to_u64() } else { 0 }
+            let del_free: bool = rg_rows > 0 && rg_delete_free(pf.data.deleted, rg_base, rg_rows)
+            let proven: bool = del_free && (unfiltered || (scan.group_proves_spec(meta, g, filter_cols, pf.data, d.spec) && rest.all(|e: exec.Ex| -> bool { group_proves_rest_expr(meta, g, filter_cols, pf.data, d, e, o.table) })))
+            let size_ok: bool = proven && rg_size_ok(meta, g, k.shape.opt, k.shape.most_rows, false, planned.len())
+            let plans: Vec<ReusePlan> = if size_ok {
+                plan_rg_columns(k.s, k.shape.opt, meta, g, pf.data.size, resolved, assigned, pf.entry.bounds, [])
+            } else { [] }
+            if plans.len() > 0 {
+                any_reusable = true
+                let rb: u64 = plans_read_bytes(plans)
+                push_reuse(mut segments, RgJob {
+                    file_idx: fi,
+                    rg_idx: g,
+                    rg_base: rg_base,
+                    rg_rows: rg_rows,
+                    file_len: pf.data.size,
+                    part: part.clone(),
+                    plans: move plans,
+                    read_bytes: rb,
+                })
+            } else {
+                all_rg_reused = false
+                push_fallback(mut segments, fi, g)
+            }
+            rg_base += rg_rows
+        }
+        file_whole[fi] = all_rg_reused
+    }
+    if !any_reusable || !worth_reusing(segments) { return .None }
+    let span: u64 = pool.trace.begin("write files")
+    defer pool.trace.end(span)
+    let stripped_plan: Plan = strip_scan_filters(p.statement.plan, own)
+    let const_sets: Vec<Option<ConstCol>> = find_const_sets(j, p, stripped_plan, own, k.s, assigned, pool)?
+    let budget: u64 = wave_budget(j)
+    let max_wave: u64 = std.num.max(j.limits.scan.workers, 1) * 4
+    let file_gone: Vec<bitmap.Roaring64> = [bitmap.Roaring64.new() for _ in planned]
+    let changed_count: u64 = 0
+    let total_reused: u64 = 0
+    for seg in move segments {
+        check_stopped(pool)?
+        match move seg {
+            .Reuse(jobs) => {
+                let at: u64 = 0
+                while at < jobs.len() {
+                    check_stopped(pool)?
+                    let to: u64 = next_wave(jobs, at, budget, max_wave)
+                    let wave: Vec<RgJob> = jobs[at..to].to_vec()
+                    at = to
+                    let done_wave: Vec<RgDone> = run_update_wave(
+                        j, p, m, o, moves, own, stripped_plan, k.s, k.shape.opt, const_sets, planned, file_has_row_id, wave, pool,
+                    )?
+                    for item in move done_wave {
+                        let (groups, r_cnt) = item.result?
+                        for grp in move groups {
+                            let pqwrite.Group { rows, chunks } = move grp
+                            k.put(item.part, rows, move chunks, pool)?
+                        }
+                        total_reused += r_cnt
+                        changed_count += item.rg_rows
+                        if !file_whole[item.file_idx] {
+                            let rows_vec: Vec<u64> = [item.rg_base + idx for idx in 0..item.rg_rows]
+                            file_gone[item.file_idx].union_with(bitmap.Roaring64.from_sorted(rows_vec))
+                        }
+                    }
+                }
+            }
+            .Fallback(runs) => {
+                for (fi, g_lo, g_hi) in runs {
+                    check_stopped(pool)?
+                    let pf: view scan.PlannedFile = planned[fi]
+                    let full_file: bool = match metas[fi] {
+                        .Some(meta) => g_lo == 0 && g_hi >= meta.row_groups.len(),
+                        .None => true,
+                    }
+                    let tables: Vec<TableInfo> = p.tables.clone()
+                    tables[own].only = .Some([pf.entry.clone()])
+                    tables[own].only_groups = if full_file { .None } else { .Some((g_lo, g_hi)) }
+                    let a: Answer = Prepared { statement: p.statement.clone(), tables: move tables }.run_keeping(pool, j.limits.scan, j.limits.memory, j.limits.dir, false)?
+                    let fb_res: Result<(), Error> = try {
+                        let piece = Piece { rows: std.num.max(if a.on_disk() { a.rows_in(j.limits.memory / 4) } else { a.rows() }, 1) }
+                        while a.open_piece(mut piece)? {
+                            if a.rows() == 0 { continue }
+                            let places: view exec.Col = a.column(1)
+                            let pos_vec: Vec<u64> = Vec.with_capacity<u64>(a.rows())
+                            for r in 0..a.rows() { pos_vec.push(scan.split_place(places.vals[r]).1) }
+                            pos_vec.sort()
+                            pos_vec.dedup()
+                            file_gone[fi].union_with(bitmap.Roaring64.from_sorted(pos_vec))
+                            let ids: Option<exec.Col> = if moves { .Some(a.column(ROW_AT).to_owned()) } else { .None }
+                            let q = Picked { base: LEAD, ids: move ids }
+                            k.add(a, q, spread_rows(a, q, m.f.fields, o)?, pool, j.limits.scan.workers)?
+                            changed_count += a.rows()
+                        }
+                    }
+                    a.close()
+                    fb_res?
+                }
+            }
+        }
+    }
+    if span > 0 {
+        pool.trace.note(span, "iceblood.rows", trace.count(changed_count))
+        if total_reused > 0 { pool.trace.note(span, "iceblood.column_chunks_reused", trace.count(total_reused)) }
+    }
+    let c = Changes { work: ledger.Work { operation: "overwrite", spec_id: o.spec_id(), pinned: true }, count: changed_count, told: [], touched: [] }
+    let (added, unsent) = k.finish_unsent(pool)?
+    c.work.added = move added
+    c.unsent = move unsent
+    let gone: Vec<Gone> = []
+    for fi in 0..planned.len() {
+        if file_whole[fi] {
+            gone.push(Gone { url: planned[fi].entry.url.clone(), rows: bitmap.Roaring64.new(), whole: true })
+        } else if !file_gone[fi].is_empty() {
+            gone.push(Gone { url: planned[fi].entry.url.clone(), rows: std.mem.replace<bitmap.Roaring64>(mut file_gone[fi], bitmap.Roaring64.new()), whole: false })
+        }
+    }
+    if c.work.added.len() == 0 { c.work.operation = "delete" } else if gone.len() == 0 { c.work.operation = "append" }
+    c.touched = [g.url.clone() for g in gone]
+    let e: Erased = erase(o, gone, target_preds(p) ?? [], pool, j.limits, false)?
+    c.gone = move gone
+    let marks: Vec<(str, Vec<u8>)> = std.mem.take(mut e.unsent)
+    for x in move marks { c.unsent.push(move x) }
+    c.work.deletes = e.deletes.clone()
+    c.work.removed = e.removed.clone()
+    c.work.within = e.within.clone()
+    .Some(move c)
+}
+
+// ---- Compaction (binpack rewrite_data_files) ----
+
+/// Appends a stretch of original row positions to `at`, keeping `at.starts` aligned.
+priv fn push_lined_stretch(mut at: Places, move s: Stretch) {
+    let k: u64 = at.lined.len()
+    at.starts.push(if k == 0 { 0 } else { at.starts[k - 1] + at.lined[k - 1].rows.len() })
+    at.lined.push(move s)
+}
+
+/// Runs one wave of reusable `rewrite_data_files` row groups.
+priv fn run_recast_wave(
+    j: Job,
+    o: ledger.Open,
+    fields: Vec<tabular.Field>,
+    rows_v3: bool,
+    s: pqwrite.Schema,
+    opt: pqwrite.Options,
+    fs: Vec<ledger.Held>,
+    planned: Vec<scan.PlannedFile>,
+    file_has_row_id: Vec<bool>,
+    file_has_row_seq: Vec<bool>,
+    wave: Vec<RgJob>,
+    pool: objstore.Pool,
+) -> Vec<RgDone> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let urls: Vec<str> = []
+    let ranges: Vec<objstore.Range> = []
+    let locs: Vec<Vec<(u64, Option<u64>, Option<u64>, Option<u64>)>> = []
+    for job in wave {
+        let url: str = planned[job.file_idx].entry.url.clone()
+        let jlocs: Vec<(u64, Option<u64>, Option<u64>, Option<u64>)> = []
+        for pl in job.plans {
+            let c_at: u64 = ranges.len()
+            urls.push(url.clone())
+            ranges.push(objstore.Range { off: pl.chunk_start, len: pl.chunk_len })
+            let oi_at: Option<u64> = if pl.offset_idx.1 > 0 {
+                let k: u64 = ranges.len()
+                urls.push(url.clone())
+                ranges.push(objstore.Range { off: pl.offset_idx.0, len: pl.offset_idx.1 })
+                .Some(k)
+            } else { .None }
+            let ci_at: Option<u64> = if pl.column_idx.1 > 0 {
+                let k: u64 = ranges.len()
+                urls.push(url.clone())
+                ranges.push(objstore.Range { off: pl.column_idx.0, len: pl.column_idx.1 })
+                .Some(k)
+            } else { .None }
+            let b_at: Option<u64> = if pl.bloom.1 > 0 {
+                let k: u64 = ranges.len()
+                urls.push(url.clone())
+                ranges.push(objstore.Range { off: pl.bloom.0, len: pl.bloom.1 })
+                .Some(k)
+            } else { .None }
+            jlocs.push((c_at, oi_at, ci_at, b_at))
+        }
+        locs.push(move jlocs)
+    }
+    let raws: Vec<Vec<u8>> = if ranges.len() > 0 {
+        pool.heed()
+        defer pool.unheed()
+        pool.read_many_ranges(urls, ranges) catch { e => fail stopped_or(store_failed(e), pool) }
+    } else { [] }
+    let raws_slot: Vec<std.sync.Mutex<Vec<u8>>> = []
+    for buf in move raws { raws_slot.push(std.sync.Mutex.new<Vec<u8>>(move buf)) }
+    let idxs: Vec<u64> = [i for i in 0..wave.len()]
+    let done: Vec<RgDone> = std.tasks.par_map_dynamic<u64, RgDone>(idxs, 1, |wi: u64| -> RgDone {
+        let job: view RgJob = wave[wi]
+        let pf: view scan.PlannedFile = planned[job.file_idx]
+        let res: Result<(Vec<pqwrite.Group>, u64), Error> = try process_recast_rg(
+            j, o, fields, rows_v3, s, opt, fs[job.file_idx], pf, file_has_row_id[job.file_idx], file_has_row_seq[job.file_idx], job, locs[wi], raws_slot, pool,
+        )
+        RgDone { file_idx: job.file_idx, rg_base: job.rg_base, rg_rows: job.rg_rows, part: job.part.clone(), result: move res }
+    })
+    for slot in move raws_slot { let _ = slot.into_inner() }
+    done
+}
+
+/// Builds output row group(s) for one reusable compaction row group.
+priv fn process_recast_rg(
+    j: Job,
+    o: ledger.Open,
+    fields: Vec<tabular.Field>,
+    rows_v3: bool,
+    s: pqwrite.Schema,
+    opt: pqwrite.Options,
+    held: ledger.Held,
+    pf: scan.PlannedFile,
+    has_row_id: bool,
+    has_row_seq: bool,
+    job: RgJob,
+    jlocs: Vec<(u64, Option<u64>, Option<u64>, Option<u64>)>,
+    raws: Vec<std.sync.Mutex<Vec<u8>>>,
+    pool: objstore.Pool,
+) -> (Vec<pqwrite.Group>, u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let nf: u64 = fields.len()
+    let built: Vec<Option<pqwrite.Chunk>> = [.None for _ in s.leaves]
+    let field_done: Vec<bool> = [false for _ in s.fields]
+    let reused: u64 = 0
+    for pi in 0..job.plans.len() {
+        let pl: view ReusePlan = job.plans[pi]
+        let (c_at, oi_at, ci_at, b_at) = jlocs[pi]
+        let raw_chunk: Vec<u8> = raws[c_at].with(|mut b: Vec<u8>| -> Vec<u8> { std.mem.take(mut b) })
+        let raw_oi: Vec<u8> = if oi_at is .Some(k) { raws[k].with(|mut b: Vec<u8>| -> Vec<u8> { std.mem.take(mut b) }) } else { [] }
+        let raw_ci: Vec<u8> = if ci_at is .Some(k) { raws[k].with(|mut b: Vec<u8>| -> Vec<u8> { std.mem.take(mut b) }) } else { [] }
+        let raw_b: Vec<u8> = if b_at is .Some(k) { raws[k].with(|mut b: Vec<u8>| -> Vec<u8> { std.mem.take(mut b) }) } else { [] }
+        let src = pqwrite.SourceChunk {
+            bytes: move raw_chunk,
+            codec: pl.codec,
+            rows: job.rg_rows,
+            num_values: job.rg_rows,
+            chunk_start: pl.chunk_start,
+            data_page_offset: pl.data_page_offset,
+            dict_page_offset: pl.dict_page_offset,
+            total_uncompressed_size: pl.total_uncompressed_size,
+            nulls: pl.nulls,
+            nans: pl.nans,
+            lo: pl.lo.clone(),
+            hi: pl.hi.clone(),
+            lo_exact: pl.lo_exact,
+            hi_exact: pl.hi_exact,
+            offset_index: move raw_oi,
+            column_index: move raw_ci,
+            bloom: move raw_b,
+            file_len: job.file_len,
+            verify: j.limits.scan.verify,
+        }
+        let got: Option<pqwrite.Chunk> = pqwrite.reuse_chunk(s.leaves[pl.out_leaf], move src, opt) catch {
+            e => fail .Scan { error: .Parquet { url: pf.entry.url.clone(), error: e } }
+        }
+        if move got is .Some(ch) {
+            built[pl.out_leaf] = .Some(move ch)
+            field_done[pl.field_idx] = true
+            reused += 1
+        }
+    }
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    // Synthesize v3 lineage columns when absent from the source file.
+    let need_row_id: bool = false
+    let need_row_seq: bool = false
+    if rows_v3 && nf + 1 < s.fields.len() {
+        if !field_done[nf] {
+            if !has_row_id && pf.data.first_row is .Some(fr) {
+                let leaf_idx: u64 = s.field_leaf_range(nf).0
+                built[leaf_idx] = .Some(encode_row_ids(s.leaves[leaf_idx], fr + job.rg_base.to_i64(), job.rg_rows, opt, mut sc) catch { e => fail write_error(e) })
+                field_done[nf] = true
+            } else {
+                need_row_id = true
+            }
+        }
+        if !field_done[nf + 1] {
+            if !has_row_seq {
+                let leaf_idx: u64 = s.field_leaf_range(nf + 1).0
+                built[leaf_idx] = .Some(encode_const_i64(s.leaves[leaf_idx], pf.entry.seq, job.rg_rows, opt, mut sc) catch { e => fail write_error(e) })
+                field_done[nf + 1] = true
+            } else {
+                need_row_seq = true
+            }
+        }
+    }
+    let need_fields: Vec<u64> = [c for c in 0..nf if !field_done[c]]
+    if need_fields.len() > 0 || need_row_id || need_row_seq {
+        let t: tabular.Table = as_kept(o.table)
+        let items: Vec<sql.SelectItem> = []
+        for c in need_fields { items.push(named_item(column_at(["t", fields[c].name.clone()]), fields[c].name)) }
+        if need_row_id || need_row_seq {
+            for f in [row_id_field(ROW_NAME), row_seq_field(SEQ_NAME), virtual_field(tabular.FILE_SEQ_ID, CAME_NAME, .Long, "long")] {
+                t.fields.push(tabular.Field { inside: true, ..f.clone() })
+            }
+            if need_row_id { items.push(named_item(column_at(["t", ROW_NAME]), "")) }
+            if need_row_seq { items.push(named_item(sql_call("coalesce", [column_at(["t", SEQ_NAME]), column_at(["t", CAME_NAME])]), "")) }
+        }
+        if t.snapshot is .Some(snap) {
+            t.snapshot = .Some(tabular.Snapshot { list: "", manifests: [], ..snap.clone() })
+        }
+        let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: move t, only: .Some([entry_of(held)]), only_groups: .Some((job.rg_idx, job.rg_idx + 1)) }]
+        let single_opt: scan.ScanOptions = scan.ScanOptions { workers: 1, ..j.limits.scan }
+        let stmt: Statement = optimize(bind(sql.select_from(move items, [target_ref("t")], []), tables, []) catch { e => fail located("", e) }, single_opt)
+        let a: Answer = Prepared { statement: move stmt, tables: move tables }.run_keeping(pool, single_opt, j.limits.memory, j.limits.dir, false)?
+        let enc_res: Result<(), Error> = try {
+            if a.rows() != job.rg_rows { fail said("internal: narrowed compaction scan returned ${a.rows()} rows, expected ${job.rg_rows}") }
+            let none: parquet.StrTable = parquet.StrTable.new()
+            for i in 0..need_fields.len() {
+                let c: u64 = need_fields[i]
+                let (from_leaf, to_leaf) = s.field_leaf_range(c)
+                let made: Vec<pqwrite.Chunk> = []
+                let x: view exec.Col = a.column(i)
+                let nested_ok: bool = a.runner.ctx.put_nest(s, c, x, [], (0, job.rg_rows), opt, mut sc, mut made) catch { e => fail write_error(e) }
+                if !nested_ok {
+                    let words: view parquet.StrTable = if a.types[i].is_bytes() { a.words(i) } else { none }
+                    exec.put_column(s, c, x, words, [], (0, job.rg_rows), opt, mut sc, mut made) catch { e => fail write_error(e) }
+                }
+                if made.len() != to_leaf - from_leaf { fail said("internal: encoded chunk count mismatch for compaction column $c") }
+                for k in 0..made.len() {
+                    if made.try_pop() is .Some(ch) { built[to_leaf - 1 - k] = .Some(move ch) }
+                }
+            }
+            let next_col: u64 = need_fields.len()
+            if need_row_id {
+                let leaf_idx: u64 = s.field_leaf_range(nf).0
+                let ch: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[leaf_idx], exec.entries_of_rows(a.column(next_col), [], (0, job.rg_rows)), none, opt, mut sc) catch { e => fail write_error(e) }
+                built[leaf_idx] = .Some(move ch)
+                next_col += 1
+            }
+            if need_row_seq {
+                let leaf_idx: u64 = s.field_leaf_range(nf + 1).0
+                let ch: pqwrite.Chunk = pqwrite.encode_chunk(s.leaves[leaf_idx], exec.entries_of_rows(a.column(next_col), [], (0, job.rg_rows)), none, opt, mut sc) catch { e => fail write_error(e) }
+                built[leaf_idx] = .Some(move ch)
+            }
+        }
+        a.close()
+        enc_res?
+    }
+    let chunks: Vec<pqwrite.Chunk> = []
+    for i in 0..built.len() {
+        let .Some(ch) = std.mem.replace<Option<pqwrite.Chunk>>(mut built[i], .None) else {
+            fail said("internal: missing compaction chunk for leaf $i")
+        }
+        chunks.push(move ch)
+    }
+    if opt.group_bytes < std.u64.MAX && job.rg_rows > opt.least_rows && chunks_size(chunks, opt) > opt.group_bytes {
+        let t: tabular.Table = as_kept(o.table)
+        let items: Vec<sql.SelectItem> = []
+        for f in fields { items.push(named_item(column_at(["t", f.name.clone()]), f.name)) }
+        if rows_v3 {
+            for f in [row_id_field(ROW_NAME), row_seq_field(SEQ_NAME), virtual_field(tabular.FILE_SEQ_ID, CAME_NAME, .Long, "long")] {
+                t.fields.push(tabular.Field { inside: true, ..f.clone() })
+            }
+            items.push(named_item(column_at(["t", ROW_NAME]), ""))
+            items.push(named_item(sql_call("coalesce", [column_at(["t", SEQ_NAME]), column_at(["t", CAME_NAME])]), ""))
+        }
+        if t.snapshot is .Some(snap) {
+            t.snapshot = .Some(tabular.Snapshot { list: "", manifests: [], ..snap.clone() })
+        }
+        let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: move t, only: .Some([entry_of(held)]), only_groups: .Some((job.rg_idx, job.rg_idx + 1)) }]
+        let single_opt: scan.ScanOptions = scan.ScanOptions { workers: 1, ..j.limits.scan }
+        let stmt: Statement = optimize(bind(sql.select_from(move items, [target_ref("t")], []), tables, []) catch { e => fail located("", e) }, single_opt)
+        let a: Answer = Prepared { statement: move stmt, tables: move tables }.run_keeping(pool, single_opt, j.limits.memory, j.limits.dir, false)?
+        let split_res: Result<Vec<pqwrite.Group>, Error> = try {
+            let q = Picked { base: 0 }
+            if rows_v3 {
+                q.ids = .Some(a.column(nf).to_owned())
+                q.seqs = .Some(a.column(nf + 1).to_owned())
+            }
+            let guess: std.sync.Atomic<u64> = opt.first_guess()
+            encode_groups(a, q, s, [], Batch { part: 0, from: 0, to: a.rows() }, opt, guess) catch { e => fail write_error(e) }
+        }
+        a.close()
+        return (split_res?, 0)
+    }
+    ([pqwrite.Group { rows: job.rg_rows, chunks: move chunks }], reused)
+}
+
+/// Attempts chunk-reusing binpack compaction inside [[recast_lined]]. Returns `false` when no row
+/// group qualifies (leaving `k` and `at` untouched), or `true` when all files in `fs` are written.
+priv fn try_reuse_recast(
+    j: Job,
+    r: Recasting,
+    o: ledger.Open,
+    fs: Vec<ledger.Held>,
+    fields: Vec<tabular.Field>,
+    mut k: FileSink,
+    mut at: Places,
+    pool: objstore.Pool,
+) -> bool needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if fs.len() == 0 || fields.len() == 0 || !k.shaped { return false }
+    // Compaction is how older files get row groups and dictionaries of the sizes that the table's properties name.
+    if k.shape.opt.common_groups || k.shape.opt.dict_values == std.u64.MAX { return false }
+    if has_duplicate_urls([h.file.url.clone() for h in fs]) { return false }
+    let rows_v3: bool = o.table.version >= 3
+    let t_plan: tabular.Table = as_kept(o.table)
+    if rows_v3 {
+        t_plan.fields.push(tabular.Field { inside: true, ..row_id_field("_row_id") })
+        t_plan.fields.push(tabular.Field { inside: true, ..row_seq_field("_last_updated_sequence_number") })
+    }
+    let known: Vec<tabular.Entry> = entries_with_deletes(r, fs, mut t_plan)
+    let resolve_spec: scan.ScanSpec = resolve_spec_for(k.s, t_plan)
+    let place_spec: scan.ScanSpec = scan.ScanSpec { columns: [scan.Column { field_id: -1, name: "", kind: .Int }], ranges: [], place: .Some(0) }
+    let planned: Vec<scan.PlannedFile> = scan.plan_files_with_entries(t_plan, .Some(move known), move place_spec, pool, j.limits.scan) catch { e => fail stopped_or(scan_error(e), pool) }
+    if planned.len() != fs.len() { return false }
+    for fi in 0..fs.len() { if planned[fi].entry.url != fs[fi].file.url { return false } }
+    let cand_idx: Vec<u64> = []
+    let cand_urls: Vec<str> = []
+    let cand_sizes: Vec<u64> = []
+    for fi in 0..planned.len() {
+        let pf: view scan.PlannedFile = planned[fi]
+        if pf.data.format != .Parquet || pf.data.inline.len() > 0 || pf.data.encryption_key.len() > 0 || pf.data.size < 12 { continue }
+        if !pf.data.deleted.is_empty() || pf.data.keyed.len() > 0 { continue }
+        cand_idx.push(fi)
+        cand_urls.push(pf.entry.url.clone())
+        cand_sizes.push(pf.data.size)
+    }
+    if cand_idx.len() == 0 { return false }
+    let metas_got: Vec<parquet.FileMetaData> = scan.read_footers_full(cand_urls, cand_sizes, pool) catch { e => fail stopped_or(scan_error(e), pool) }
+    let metas: Vec<Option<parquet.FileMetaData>> = [.None for _ in planned]
+    for ci in 0..cand_idx.len() { metas[cand_idx[ci]] = .Some(metas_got[ci].clone()) }
+    let part: Vec<tabular.Datum> = if splits_of(o, fields)?.len() == 0 { [] } else { fs[0].file.partition.clone() }
+    let no_assigned: Vec<bool> = []
+    let file_has_row_id: Vec<bool> = [false for _ in planned]
+    let file_has_row_seq: Vec<bool> = [false for _ in planned]
+    let segments: Vec<Segment> = []
+    let any_reusable: bool = false
+    let nf: u64 = fields.len()
+    for fi in 0..planned.len() {
+        let pf: view scan.PlannedFile = planned[fi]
+        let .Some(meta) = metas[fi] else {
+            push_fallback(mut segments, fi, 0)
+            continue
+        }
+        let resolved: Vec<Option<u64>> = scan.resolve_flat_columns(meta, pf.data, resolve_spec, true)
+        if rows_v3 && nf + 1 < resolved.len() {
+            file_has_row_id[fi] = resolved[nf] is .Some(_)
+            file_has_row_seq[fi] = resolved[nf + 1] is .Some(_)
+        }
+        let rg_base: u64 = 0
+        for g in 0..meta.row_groups.len() {
+            let rg_rows_i64: i64 = meta.row_groups[g].num_rows
+            let rg_rows: u64 = if rg_rows_i64 > 0 { rg_rows_i64.to_u64() } else { 0 }
+            let size_ok: bool = rg_rows > 0 && rg_size_ok(meta, g, k.shape.opt, k.shape.most_rows, true, planned.len())
+            let plans: Vec<ReusePlan> = if size_ok {
+                plan_rg_columns(k.s, k.shape.opt, meta, g, pf.data.size, resolved, no_assigned, pf.entry.bounds, fs[fi].file.nans)
+            } else { [] }
+            if plans.len() > 0 {
+                any_reusable = true
+                let rb: u64 = plans_read_bytes(plans)
+                push_reuse(mut segments, RgJob {
+                    file_idx: fi,
+                    rg_idx: g,
+                    rg_base: rg_base,
+                    rg_rows: rg_rows,
+                    file_len: pf.data.size,
+                    part: part.clone(),
+                    plans: move plans,
+                    read_bytes: rb,
+                })
+            } else {
+                push_fallback(mut segments, fi, g)
+            }
+            rg_base += rg_rows
+        }
+    }
+    if !any_reusable || !worth_reusing(segments) { return false }
+    let span: u64 = pool.trace.begin("write files")
+    defer pool.trace.end(span)
+    k.part = part.clone()
+    at.urls = [h.file.url.clone() for h in fs]
+    let budget: u64 = wave_budget(j)
+    let max_wave: u64 = std.num.max(j.limits.scan.workers, 1) * 4
+    let written_rows: u64 = 0
+    let total_reused: u64 = 0
+    for seg in move segments {
+        check_stopped(pool)?
+        match move seg {
+            .Reuse(jobs) => {
+                let at_idx: u64 = 0
+                while at_idx < jobs.len() {
+                    check_stopped(pool)?
+                    let to_idx: u64 = next_wave(jobs, at_idx, budget, max_wave)
+                    let wave: Vec<RgJob> = jobs[at_idx..to_idx].to_vec()
+                    at_idx = to_idx
+                    let done_wave: Vec<RgDone> = run_recast_wave(
+                        j, o, fields, rows_v3, k.s, k.shape.opt, fs, planned, file_has_row_id, file_has_row_seq, wave, pool,
+                    )?
+                    for item in move done_wave {
+                        let (groups, r_cnt) = item.result?
+                        for grp in move groups {
+                            let pqwrite.Group { rows, chunks } = move grp
+                            k.put(item.part, rows, move chunks, pool)?
+                        }
+                        total_reused += r_cnt
+                        let rows_vec: Vec<u64> = [item.rg_base + idx for idx in 0..item.rg_rows]
+                        push_lined_stretch(mut at, move Stretch { file: item.file_idx, rows: bitmap.Roaring64.from_sorted(rows_vec) })
+                        written_rows += item.rg_rows
+                    }
+                }
+            }
+            .Fallback(runs) => {
+                for (fi, g_lo, g_hi) in runs {
+                    check_stopped(pool)?
+                    let full_file: bool = match metas[fi] {
+                        .Some(meta) => g_lo == 0 && g_hi >= meta.row_groups.len(),
+                        .None => true,
+                    }
+                    let t: tabular.Table = as_kept(o.table)
+                    let items: Vec<sql.SelectItem> = [named_item(column_at(["t", PLACE_NAME]), "")]
+                    for f in fields { items.push(named_item(column_at(["t", f.name.clone()]), f.name)) }
+                    if rows_v3 {
+                        for f in [row_id_field(ROW_NAME), row_seq_field(SEQ_NAME), virtual_field(tabular.FILE_SEQ_ID, CAME_NAME, .Long, "long")] {
+                            t.fields.push(tabular.Field { inside: true, ..f.clone() })
+                        }
+                        items.push(named_item(column_at(["t", ROW_NAME]), ""))
+                        items.push(named_item(sql_call("coalesce", [column_at(["t", SEQ_NAME]), column_at(["t", CAME_NAME])]), ""))
+                    }
+                    let files: Vec<tabular.Entry> = entries_with_deletes(r, [fs[fi].clone()], mut t)
+                    let tables: Vec<TableInfo> = [TableInfo {
+                        path: [TARGET],
+                        table: move t,
+                        placed: true,
+                        only: .Some(move files),
+                        only_groups: if full_file { .None } else { .Some((g_lo, g_hi)) },
+                    }]
+                    let stmt: Statement = optimize(bind(sql.select_from(move items, [target_ref("t")], []), tables, []) catch { e => fail located("", e) })
+                    let a: Answer = Prepared { statement: move stmt, tables: move tables }.run_keeping(pool, j.limits.scan, j.limits.memory, j.limits.dir, false)?
+                    let fb_res: Result<(), Error> = try {
+                        let here: Piece = Piece.of(piece_rows(j, fields.len()))
+                        while a.open_piece(mut here)? {
+                            if a.rows() == 0 { continue }
+                            let q = Picked { base: 1 }
+                            if rows_v3 {
+                                q.ids = .Some(a.column(1 + nf).to_owned())
+                                q.seqs = .Some(a.column(2 + nf).to_owned())
+                            }
+                            k.add(a, q, Spread { order: [], ends: [a.rows()], parts: [k.part.clone()] }, pool, j.limits.scan.workers)?
+                            for st in move stretches(a.column(0).vals) {
+                                push_lined_stretch(mut at, move Stretch { file: fi, rows: move st.rows })
+                            }
+                            written_rows += a.rows()
+                        }
+                    }
+                    a.close()
+                    fb_res?
+                }
+            }
+        }
+    }
+    at.runs.push(("${k.part}", written_rows))
+    if span > 0 {
+        pool.trace.note(span, "iceblood.rows", trace.count(written_rows))
+        if total_reused > 0 { pool.trace.note(span, "iceblood.column_chunks_reused", trace.count(total_reused)) }
+    }
+    true
+}

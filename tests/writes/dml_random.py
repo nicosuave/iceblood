@@ -1,8 +1,9 @@
-"""Random INSERT, DELETE, UPDATE, MERGE and TRUNCATE through iceblood and through DuckDB, compared after each.
+"""Random INSERT, DELETE, UPDATE, MERGE, ALTER and TRUNCATE through iceblood and through DuckDB, compared after each.
 dml_random.py ICEBLOOD SEED STEPS [--catalog] [--v2] [--turns]. At the end PyIceberg and DuckDB's iceberg extension read the tables too.
 The tables go in a temporary directory, which stays, with its place printed, if anything was wrong.
 With --catalog they go in a namespace of their own in the REST catalog that ICEBERG_CATALOG_URI names, set up as for iceblood.
-With --turns each step is a transaction of up to six statements, of which some are rolled back, some fail and some never end. What
+With --turns each step is a transaction of up to six statements (including ALTER, failing statements, ROLLBACK and reads in between),
+of which some are rolled back, some fail and some never end. What
 it reads of all tables is compared after every statement, and at the end no file may be left that no table names. In a catalog
 it changes several tables, and otherwise one.
 Deliberate difference: rows matched several times count once, and MERGE refuses to update them."""
@@ -46,10 +47,11 @@ def sets(t,u=None):
 def src(uniq): 
     u=R.choice(T)
     return R.choice([f"(select id, max(g) g, max(x) x, max(s) s, max(d) d, max(l) l from {u} where {cond(u)} group by id)", f"(select id, max(g) g, max(x) x, max(s) s, max(d) d, max(l) l from (values {rows(5)}) v(id,g,x,s,d,l) group by id)"]) if uniq else R.choice([u,f"(values {rows(4)})"])
-def stmt():
-    t=R.choice(T); k=R.random()
-    if k<.2: return t,f"insert into {t} values {rows(R.randint(1,30))}"
-    if k<.27: return t,f"insert into {t} select id + {R.randint(1,9)}, g, x, s, d, l from {R.choice(T)} where {R.choice(['g','id'])} < 2"
+def stmt(extra=None):
+    t=R.choice(T); k=R.random(); has_extra=bool(extra and extra[t])
+    cols=" (id, g, x, s, d, l)" if has_extra else ""
+    if k<.2: return t,f"insert into {t}{cols} values {rows(R.randint(1,30))}"
+    if k<.27: return t,f"insert into {t}{cols} select id + {R.randint(1,9)}, g, x, s, d, l from {R.choice(T)} where {R.choice(['g','id'])} < 2"
     if k<.42: return t,f"delete from {t} where {cond(t)}"
     if k<.48: return t,f"delete from {t} using {R.choice(T)} u where {t}.id = u.id and {cond(t,'u')}"
     if k<.65: return t,f"update {t} set {sets(t)} where {cond(t)}"
@@ -57,24 +59,52 @@ def stmt():
     if k<.75: return t,R.choice([f"truncate {t}",f"delete from {t}"])
     w=[]
     also=lambda *a: f" and {cond(*a)}" if R.random()<.5 else ""
-    for kind,a,acts in [("matched",("a","u"),["delete",f"update set {sets('a','u')}","do nothing","update set *","update by name"]),("not matched",("u",),["insert values (u.id, u.g, u.x, u.s, u.d, u.l)","insert (id, s) values (id, 'm')","insert *","insert by name","do nothing","insert (id, x) values (id + 1, default)"]),("not matched by source",("a",),["delete",f"update set {sets('a')}","do nothing"])]:
+    matched_acts=["delete",f"update set {sets('a','u')}","do nothing","update by name"] + ([] if has_extra else ["update set *"])
+    not_matched_acts=["insert (id, g, x, s, d, l) values (u.id, u.g, u.x, u.s, u.d, u.l)","insert (id, s) values (id, 'm')","insert by name","do nothing","insert (id, x) values (id + 1, default)"] + ([] if has_extra else ["insert *"])
+    for kind,a,acts in [("matched",("a","u"),matched_acts),("not matched",("u",),not_matched_acts),("not matched by source",("a",),["delete",f"update set {sets('a')}","do nothing"])]:
         for _ in range(R.choice([0,1,1,2])):
             c=also(*a); w.append(f"when {kind}{c} then {R.choice(acts)}")
             if not c: break
     if not w: w=["when matched then delete"]
     return t,f"merge into {t} a using {src(True)} u on {R.choice(['a.id = u.id','a.id = u.id','a.id = u.id and a.g = u.g'])} {' '.join(w)}"
-bad=0; done=0; errs=0; turns={}
-def look(k,t): return f"select '@{k}' m, count(*) n, sum(id) i, sum(g) g, sum(x) x, count(s) s, sum(length(s)) z, sum(d) d, sum(len(l)) l from {t}"
+bad=0; done=0; errs=0; turns={}; extras={t:[] for t in T}; col_seq=0
+def alter_stmt(t, cur_extras):
+    global col_seq
+    k=R.random()
+    if not cur_extras[t] or k<.4:
+        col_seq+=1; c=f"e{col_seq}"; typ=R.choice(["int","varchar"])
+        cur_extras[t].append((c,typ))
+        return f"alter table {t} add column {c} {typ}"
+    if k<.65:
+        c,typ=cur_extras[t][-1]
+        if typ=="int":
+            cur_extras[t][-1]=(c,"bigint")
+            return f"alter table {t} alter column {c} set data type bigint"
+        col_seq+=1; n=f"e{col_seq}"; cur_extras[t][-1]=(n,typ)
+        return f"alter table {t} rename column {c} to {n}"
+    if k<.82:
+        c,_=cur_extras[t].pop()
+        return f"alter table {t} drop column {c}"
+    return R.choice([f"alter table {t} alter column x set not null", f"alter table {t} alter column x drop not null"])
+def look(k,t,cur_extras=None):
+    ex="".join(f", count({c})" for c,_ in (cur_extras[t] if cur_extras else []))
+    return f"select '@{k}' m, count(*) n, sum(id) i, sum(g) g, sum(x) x, count(s) s, sum(length(s)) z, sum(d) d, sum(len(l)) l{ex} from {t}"
 def marked(r): return [x for x in r if x and x[0].startswith("@")]
 def turn(i):
-    global bad
+    global bad, extras
     base,qs,k=R.choice(T),["begin"],0
+    cur_extras={t:list(extras[t]) for t in T}
     for _ in range(R.randint(1,6)):
-        if R.random()<.05: qs.append("select nope from "+base); continue
-        t,q=stmt()
-        while not CAT and t!=base: t,q=stmt()
-        qs.append(q)
-        for u in {t,R.choice(T)}: qs.append(look(k,u)); k+=1
+        r=R.random()
+        if r<.05: qs.append("select nope from "+base); continue
+        if r<.18:
+            t=R.choice(T) if CAT else base
+            qs.append(alter_stmt(t,cur_extras))
+        else:
+            t,q=stmt(cur_extras)
+            while not CAT and t!=base: t,q=stmt(cur_extras)
+            qs.append(q)
+        for u in {t,R.choice(T)}: qs.append(look(k,u,cur_extras)); k+=1
     end=R.choice(["commit","commit","commit","rollback",None])
     if end: qs.append(end)
     a=ice("; ".join(qs)); D.execute("begin") ; b=("OK",[]); at=0
@@ -85,11 +115,14 @@ def turn(i):
         if q.startswith("select '@"): b[1].extend(r[1])
     # What iceblood refuses and DuckDB doesn't, such as rows that MERGE matches twice, is rolled back by both.
     kept=a[0]==b[0]=="OK" and end=="commit"; D.execute("commit" if kept else "rollback")
+    if kept: extras=cur_extras
     if a[0]=="OK" and b[0]=="OK" and marked(a[1])!=b[1] or a[0]=="OK" and b[0]=="ERR": bad+=1; print("TURN",i,"; ".join(qs),"\n  ice",a,"\n  duck",b)
     what="failed" if a[0]!="OK" else end or "left"; turns[what]=turns.get(what,0)+1
     if a[0]!=b[0]: turns["refused by iceblood alone"]=turns.get("refused by iceblood alone",0)+1; print("  alone:",a[1].splitlines()[-1][:200])
     for t in T:
-        o=f"select id,g,x,s,d,l::varchar l from {t} order by 1,2,3,4,5,6"; x,y=both(o)
+        ex="".join(f",{c}" for c,_ in extras[t])
+        nc=6+len(extras[t])
+        o=f"select id,g,x,s,d,l::varchar l{ex} from {t} order by {','.join(str(j) for j in range(1,nc+1))}"; x,y=both(o)
         if x!=y: print("ROWS",i,t,"; ".join(qs),x[0],len(x[1]),len(y[1])); sys.exit(1)
 if "--turns" in sys.argv:
     for i in range(steps): turn(i)
@@ -114,16 +147,17 @@ from pyiceberg.table import StaticTable
 import duckdb_ext_dir as X
 E=X.connect()
 for t in T:
-    want=D.execute(f"select id,g,x,s,d,l from {t} order by all").fetchall()
+    ex="".join(f",{c}" for c,_ in extras[t])
+    want=D.execute(f"select id,g,x,s,d,l{ex} from {t} order by all").fetchall()
     if CAT: s=C.load_table(f"{NS}.{t}"); m=s.metadata_location
     else:
         v=int(open(f"{W}/{t}/metadata/version-hint.text").read()); m=f"{W}/{t}/metadata/v{v}.metadata.json"
         s=StaticTable.from_metadata(m)
     p=s.scan().to_arrow()
-    got=D.execute("select id,g,x,s,d,l from p order by all").fetchall()
+    got=D.execute(f"select id,g,x,s,d,l{ex} from p order by all").fetchall()
     if got!=want: bad+=1; print("PYICEBERG",t,len(got),len(want))
     if CAT: continue
-    got=E.execute(f"select id,g,x,s,d,l from iceberg_scan('{m}') order by all").fetchall()
+    got=E.execute(f"select id,g,x,s,d,l{ex} from iceberg_scan('{m}') order by all").fetchall()
     if got!=want: bad+=1; print("DUCKDB",t,len(got),len(want))
 print("seed",seed,"done",done,"refused by both",errs,"bad",bad)
 good=not bad; sys.exit(bad>0)

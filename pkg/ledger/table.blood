@@ -82,7 +82,8 @@ pub struct Open {
     /// The partition spec that rows are written with, if it isn't the table's own.
     priv spec: Option<i32> = .None,
     /// In a transaction, what its commits leave to be done at the end: see [[Open.hold]].
-    priv held: Option<Pending> = .None,
+    /// Kept in a 0-or-1-element Vec so reads and in-place mutations never copy `Pending`.
+    priv held: Vec<Pending> = [],
     /// Where new files may go, or nothing if anywhere: see [[Open.new_data]].
     pub roots: Vec<str> = [],
 }
@@ -91,7 +92,7 @@ pub struct Open {
 pub fn Open.on(o: Open, branch: str) -> Open fails { LedgerError } {
     let out: Open = o.clone()
     out.branch = if branch == "main" { "" } else { branch.clone() }
-    out.look()?
+    open_look(mut out)?
     out
 }
 
@@ -104,7 +105,7 @@ pub fn Open.with_spec(o: Open, id: i32) -> Open fails { LedgerError } {
 }
 
 /// Sets `table` to what the branch has, after `doc` was read.
-priv fn Open.look(mut o: Open) fails { LedgerError } {
+priv fn open_look(mut o: Open) fails { LedgerError } {
     if o.branch.len() == 0 { return }
     let .Some(r) = find_ref(o.refs()?, o.branch) else { fail .Wrong { what: "there is no branch ${o.branch}" } }
     if !r.branch { fail .Wrong { what: "${o.branch} is a tag, and only branches change" } }
@@ -159,8 +160,20 @@ priv fn open_from(name: Vec<str>, dir: str, v: u64, pool: objstore.Pool) -> Opti
 
 /// The table in `dir` at version `v`, or none if that isn't there.
 priv fn open_version(name: Vec<str>, dir: str, v: u64, pool: objstore.Pool) -> Option<Open> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let main_url: str = version_url(dir, v)
+    if pool.get_meta(dir, v, main_url) is .Some(kept) {
+        check_named(dir, kept.table.location)?
+        return .Some(Open {
+            name: name.clone(),
+            home: .Folder { dir: dir.clone(), version: v },
+            table: move kept.table,
+            doc: Doc { items: move kept.items, added: move kept.added, meta_log_len: kept.meta_log_len },
+            url: move kept.url,
+            whole: true,
+        })
+    }
     // Some writers compress it, and don't agree on the name.
-    let urls: Vec<str> = [version_url(dir, v), "$dir/metadata/v$v.gz.metadata.json", "$dir/metadata/v$v.metadata.json.gz"]
+    let urls: Vec<str> = [move main_url, "$dir/metadata/v$v.gz.metadata.json", "$dir/metadata/v$v.metadata.json.gz"]
     let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each(urls) catch { e => fail store_error(e) }
     for i in 0..urls.len() {
         let .Ok(b) = got[i] else { continue }
@@ -215,7 +228,16 @@ priv fn foreign(dir: str) -> LedgerError { .Unsupported { what: "changing $dir, 
 /// The newest version from `v` on. A hint may be behind: it is written after the version it tells of.
 priv fn newest_after(dir: str, v: u64, pool: objstore.Pool, reads: bool = false) -> u64 needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let at: u64 = v
+    let local: bool = objstore.is_local(dir)
     loop {
+        if local {
+            let path: str = objstore.local_path(version_url(dir, at + 1)).clone()
+            match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+                .Ok(_) => { at += 1; continue }
+                .Err(e) if e.kind is .NotFound => return at,
+                .Err(e) => fail store_error(.Local { path: move path, kind: .Some(e.kind) }),
+            }
+        }
         let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([version_url(dir, at + 1)]) catch { e => fail store_error(e) }
         match got[0] {
             .Ok(_) => { at += 1 }
@@ -234,8 +256,27 @@ pub fn commit(mut o: Open, needs_: Vec<Need>, updates: Vec<Update>, mut cat: Vec
     match o.home.clone() {
         .Catalog => settle([asking(o, needs_, us)], mut cat, pool)?,
         .Folder { dir, version } => {
-            let d: Doc = o.doc.clone()
             let now: i64 = objstore.wall_ms().to_i64()
+            let next_url: str = version_url(dir, version + 1)
+            if is_snapshot_only(us) && o.first.len() == 0 && o.table.distinct.len() == 0 {
+                if update_table_fast(o, us, next_url)? is .Some((t, _)) {
+                    let mark: DocMark = doc_save_mark(o.doc)
+                    let applied: Result<(), std.json.Bad> = try {
+                        if version > 0 { log_version(mut o.doc, o.url)? }
+                        apply(mut o.doc, us, now)?
+                    }
+                    if applied is .Err(_) {
+                        doc_restore_mark(mut o.doc, move mark)
+                        fail bad_metadata(o.url)
+                    }
+                    publish_in_place(mut o, move t, dir, version, pool) catch { e => {
+                        doc_restore_mark(mut o.doc, move mark)
+                        fail e
+                    } }
+                    return
+                }
+            }
+            let d: Doc = o.doc.clone()
             if version > 0 { log_version(mut d, o.url) catch { _ => fail bad_metadata(o.url) } }
             apply(mut d, us, now) catch { _ => fail bad_metadata(o.url) }
             publish(mut o, move d, dir, version, pool)?
@@ -243,18 +284,59 @@ pub fn commit(mut o: Open, needs_: Vec<Need>, updates: Vec<Update>, mut cat: Vec
     }
 }
 
+/// Caches `o`'s newly written local metadata document keyed by `dir` and its on-disk [[objstore.FileId]].
+priv fn keep_folder_meta(o: Open, dir: str, version: u64, pool: objstore.Pool) needs { std.sys.Fs } {
+    if o.branch.len() > 0 {
+        pool.forget_meta(dir)
+        return
+    }
+    let .Some(id) = objstore.file_id_of(o.url) else { return }
+    let t: tabular.Table = o.table.clone()
+    t.reach = tabular.Reach {}
+    pool.keep_meta(dir, objstore.KeptMeta {
+        url: o.url.clone(),
+        version: version,
+        id: id,
+        table: move t,
+        items: o.doc.items.clone(),
+        added: o.doc.added.clone(),
+        meta_log_len: o.doc.meta_log_len,
+    })
+}
+
+/// Makes `o.doc` (already updated in place) the version after `version` of the table in `dir`, with pre-updated `t`.
+priv fn publish_in_place(mut o: Open, move t: tabular.Table, dir: str, version: u64, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let url: str = version_url(dir, version + 1)
+    let body: Vec<u8> = o.doc.encode_bytes()
+    let held: Option<std.os.Fd> = objstore.hold_place(dir, false)
+    defer objstore.let_place(move held)
+    if version > 0 && !still_there(o, pool)? { fail .Conflict { name: o.name.clone() } }
+    if version == 0 && objstore.is_local(dir) && versions_in(dir, pool)?.len() > 0 { fail .Exists { name: o.name.clone() } }
+    if !put_version(o.name, url, body, pool)? { fail if version == 0 { LedgerError.Exists { name: o.name.clone() } } else { LedgerError.Conflict { name: o.name.clone() } } }
+    if version > 0 && taken_back(o, dir, version + 1, body, pool)? { fail .Conflict { name: o.name.clone() } }
+    // From here on the change is made, so nothing may call it a failure.
+    tell_version(dir, version + 1, pool) ?? ()
+    let updated: tabular.Table = move t
+    updated.reach = o.table.reach.clone()
+    o.table = move updated
+    o.first = []
+    o.home = .Folder { dir: dir.clone(), version: version + 1 }
+    o.url = move url
+    keep_folder_meta(o, dir, version + 1, pool)
+}
+
 /// Makes `d` the version after `version` of the table in `dir`, which `o` then is.
 priv fn publish(mut o: Open, move d: Doc, dir: str, version: u64, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let url: str = version_url(dir, version + 1)
-    let text: str = d.encode()
-    let t: tabular.Table = iceberg.parse_metadata(text, .None) catch { e => fail .Metadata { url: url.clone(), error: e.clone() } }
+    let body: Vec<u8> = d.encode_bytes()
+    let t: tabular.Table = iceberg.parse_metadata(body, .None) catch { e => fail .Metadata { url: url.clone(), error: e.clone() } }
     let held: Option<std.os.Fd> = objstore.hold_place(dir, false)
     defer objstore.let_place(move held)
     if version > 0 && !still_there(o, pool)? { fail .Conflict { name: o.name.clone() } }
     // Another table can have been renamed to here, without a version 1.
     if version == 0 && objstore.is_local(dir) && versions_in(dir, pool)?.len() > 0 { fail .Exists { name: o.name.clone() } }
-    if !put_version(o.name, url, text, pool)? { fail if version == 0 { LedgerError.Exists { name: o.name.clone() } } else { LedgerError.Conflict { name: o.name.clone() } } }
-    if version > 0 && taken_back(o, dir, version + 1, text, pool)? { fail .Conflict { name: o.name.clone() } }
+    if !put_version(o.name, url, body, pool)? { fail if version == 0 { LedgerError.Exists { name: o.name.clone() } } else { LedgerError.Conflict { name: o.name.clone() } } }
+    if version > 0 && taken_back(o, dir, version + 1, body, pool)? { fail .Conflict { name: o.name.clone() } }
     // From here on the change is made, so nothing may call it a failure.
     tell_version(dir, version + 1, pool) ?? ()
     t.reach = o.table.reach.clone()
@@ -263,18 +345,19 @@ priv fn publish(mut o: Open, move d: Doc, dir: str, version: u64, pool: objstore
     o.first = []
     o.home = .Folder { dir: dir.clone(), version: version + 1 }
     o.url = move url
-    o.look() catch { _ => fail .Unsure { name: o.name.clone() } }
+    open_look(mut o) catch { _ => fail .Unsure { name: o.name.clone() } }
+    keep_folder_meta(o, dir, version + 1, pool)
 }
 
 /// Writes a version of the metadata, and returns whether it is this one that is there now.
-priv fn put_version(name: Vec<str>, url: str, text: str, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
-    let r: Result<bool, objstore.StoreError> = try pool.put_commit(url, std.bytes.of_str(text))
+priv fn put_version(name: Vec<str>, url: str, body: Vec<u8>, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let r: Result<bool, objstore.StoreError> = try pool.put_commit(url, body)
     match r {
         .Ok(won) => won,
         // The store may have taken it and failed to say so: this answers the last of several tries.
         .Err(.Http { status, .. }) if status < 0 || status >= 500 || status is 408 | 409 | 429 => {
             let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([url.clone()]) catch { _ => fail .Unsure { name: name.clone() } }
-            if got[0] is .Ok(b) { return b == std.bytes.of_str(text) }
+            if got[0] is .Ok(b) { return b == body }
             fail .Unsure { name: name.clone() }
         }
         .Err(e) => fail store_error(e),
@@ -304,23 +387,38 @@ priv fn same_json(a: str, b: str) -> bool {
 
 /// Notes the metadata file that is about to be replaced.
 pub fn log_version(mut d: Doc, url: str) fails { std.json.Bad } {
-    d.append("metadata-log", "{\"timestamp-ms\":${d.long("last-updated-ms") ?? 0},\"metadata-file\":${quoted(url)}}")
+    let entry: str = "{\"timestamp-ms\":${d.long("last-updated-ms") ?? 0},\"metadata-file\":${quoted(url)}}"
     let said: Option<u64> = try std.text.parse_u64(d.object("properties")?.text("write.metadata.previous-versions-max") ?? "")
     let most: u64 = std.num.max(said ?? OLD_FILES, 1)
-    let all: Vec<str> = d.list("metadata-log")?
-    if all.len() > most { d.set("metadata-log", "[${std.text.join(all[all.len() - most..all.len()].to_vec(), ",")}]") }
+    doc_append_metadata_log(mut d, entry, most)?
 }
 
 /// Writes the hint for version `v`. Another writer may already be further, whose hint this one could
 /// have replaced, so it looks for that afterwards. Or the table was dropped, and the next one in its place has other versions.
 priv fn tell_version(dir: str, v: u64, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let at: u64 = v
+    let local: bool = objstore.is_local(dir)
     loop {
         // The version stands without its hint, which readers can do without.
         pool.put_owned("$dir/metadata/version-hint.text", std.bytes.of_str("$at")) catch { _ => return }
-        let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([version_url(dir, at), version_url(dir, at + 1)]) catch { _ => return }
-        if got[1] is .Ok(_) { at = newest_after(dir, at + 1, pool)?; continue }
-        if !(got[0] is .Err(e) && objstore.is_absent(e)) { return }
+        if local {
+            let next_path: str = objstore.local_path(version_url(dir, at + 1)).clone()
+            match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(next_path)) {
+                .Ok(_) => { at = newest_after(dir, at + 1, pool)?; continue }
+                .Err(e) if e.kind is .NotFound => {}
+                .Err(_) => return,
+            }
+            let cur_path: str = objstore.local_path(version_url(dir, at)).clone()
+            match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cur_path)) {
+                .Ok(_) => return,
+                .Err(e) if e.kind is .NotFound => {}
+                .Err(_) => return,
+            }
+        } else {
+            let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([version_url(dir, at), version_url(dir, at + 1)]) catch { _ => return }
+            if got[1] is .Ok(_) { at = newest_after(dir, at + 1, pool)?; continue }
+            if !(got[0] is .Err(e) && objstore.is_absent(e)) { return }
+        }
         let .Some(high) = highest_in(dir, pool)? else {
             pool.remove_all(["$dir/metadata/version-hint.text"]) catch { _ => return }
             return
@@ -364,7 +462,7 @@ pub fn Open.again(o: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -
     now.spec = o.spec
     now.roots = o.roots.clone()
     now.table.reach = o.table.reach.clone()
-    now.look()?
+    open_look(mut now)?
     now
 }
 
