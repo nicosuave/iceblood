@@ -8,6 +8,7 @@ COMMITS = {
     'apache/iceberg-rust': '8fde49e2e22c20866c4104605422f9fc555d306e',
     'apache/iceberg-go': 'c24e7e32c426a57c4c562121c9629f7c86b35760',
     'duckdb/duckdb-iceberg': 'dee7c42adb940a3f83dc5d3f2758b6995361f9a1',
+    'apache/iceberg-verification': '96df2c684720a3080fed60d0c3502d2194b7da28',
 }
 csv.field_size_limit(1 << 30)
 
