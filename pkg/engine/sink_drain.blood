@@ -1,0 +1,174 @@
+/// Direct whole-file writing during [[exec.Outlet.take_piles]] for partitioned Iceberg writes (`FileSink`).
+///
+/// Serves INSERT, CTAS, MERGE, and compaction (`run_apart` and single-sink `run_pouring`). Whole partitions whose
+/// rows were never sent before draining are encoded, finished, recorded via [[record_of]], and written directly
+/// across all draining workers.
+namespace engine
+
+priv struct DirectSinkState {
+    priv rows: u64 = 0,
+    priv out: Vec<iceberg.FileRecord> = [],
+    priv ready: Vec<(str, Vec<u8>)> = [],
+    priv ready_bytes: u64 = 0,
+    priv sent: Vec<str> = [],
+}
+
+priv struct DirectSink {
+    priv shape: Layout,
+    priv s: pqwrite.Schema,
+    priv base: str,
+    priv part_bytes: u64,
+    priv batch: u64,
+    priv seq: std.sync.Atomic<u64>,
+    priv failed: std.sync.Atomic<bool>,
+    priv state: std.sync.Mutex<DirectSinkState>,
+}
+
+priv fn new_direct_sink(k: FileSink) -> DirectSink {
+    DirectSink {
+        shape: k.shape.clone(),
+        s: k.s.clone(),
+        base: "${k.shape.base}-w",
+        part_bytes: k.part_bytes(),
+        batch: k.batch,
+        seq: std.sync.Atomic.new(0u64),
+        failed: std.sync.Atomic.new(false),
+        state: std.sync.Mutex.new<DirectSinkState>(DirectSinkState {}),
+    }
+}
+
+priv fn DirectSink.next_url(ds: DirectSink) -> str {
+    let n: u64 = ds.seq.fetch_add(1, .AcqRel) + 1
+    "${ds.base}-${padded(n)}.parquet"
+}
+
+/// Drains all partitions of `o` in parallel across workers: whole partitions write their own data files directly,
+/// while partitions that already sent row groups go through their lanes.
+priv fn drain_sink_direct(o: exec.Outlet, cx: exec.Context, ds: DirectSink, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let d: exec.Draining = o.take_piles(cx) catch { e => fail located("", e) }
+    let all: Vec<u64> = [i for i in 0..d.len()]
+    let done: Vec<Result<(), Error>> = std.tasks.par_map_dynamic<u64, Result<(), Error>>(all, 1, |i: u64| -> Result<(), Error> {
+        if ds.failed.load(.Acquire) { return .Ok(()) }
+        if !d.is_whole(i) {
+            let res: Result<(), Error> = try { d.send_part(o, cx, i) catch { e => fail located("", e) } }
+            if res is .Err(_) { ds.failed.store(true, .Release); o.shut() }
+            return res
+        }
+        let res: Result<(), Error> = try ds.write_whole_part(d, o, cx, i, pool)
+        if res is .Err(_) { ds.failed.store(true, .Release); o.shut() }
+        res
+    })
+    d.close()
+    for r in move done { r? }
+}
+
+/// Encodes and writes one whole Iceberg partition `i` directly on the calling worker.
+priv fn DirectSink.write_whole_part(ds: DirectSink, d: exec.Draining, o: exec.Outlet, cx: exec.Context, i: u64, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    go_on(pool)?
+    let part: Vec<tabular.Datum> = d.part(i)
+    let c: exec.PartCursor = d.open_part(o, i)
+    let open: Vec<Growth> = []
+    let part_rows: u64 = 0
+    let local: bool = objstore.is_local(ds.shape.base)
+    let done: Result<(), Error> = try {
+        loop {
+            if ds.failed.load(.Acquire) { break }
+            go_on(pool)?
+            let next: Option<Result<exec.Packed, pqwrite.WriteError>> = c.next(d, o, cx) catch { e => fail located("", e) }
+            let .Some(made) = move next else { break }
+            let g: exec.Packed = match move made {
+                .Ok(x) => move x,
+                .Err(e) => fail write_error(e),
+            }
+            if g.rows == 0 { continue }
+            part_rows += g.rows
+            if open.len() == 0 { open.push(Growth { part: part.clone(), f: pqwrite.File.new(ds.s) }) }
+            if open[0].f.rows > 0 && (open[0].f.rows >= ds.shape.most_rows || open[0].f.size() >= ds.shape.most_bytes) {
+                ds.finish_growth(mut open, pool)?
+                open.push(Growth { part: part.clone(), f: pqwrite.File.new(ds.s) })
+            }
+            open[0].f.append_group(ds.s, g.rows, move g.chunks, .Some((exec.UNPLACED, 0)))
+            if open[0].f.held() >= ds.batch && (local || open[0].f.held() >= ds.part_bytes) {
+                ds.spill_growth(mut open[0], pool)?
+            }
+        }
+        if !ds.failed.load(.Acquire) && open.len() > 0 && open[0].f.rows > 0 {
+            ds.finish_growth(mut open, pool)?
+        }
+    }
+    c.close(o)
+    for g in mut open { if std.mem.take(mut g.begun) is .Some(u) { u.drop(pool) } }
+    done?
+    if part_rows > 0 { ds.state.with(|mut st: DirectSinkState| -> () { st.rows += part_rows }) }
+}
+
+priv fn DirectSink.spill_growth(ds: DirectSink, mut g: Growth, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let u: objstore.Upload = match std.mem.take(mut g.begun) {
+        .Some(u) => move u,
+        .None => {
+            let url: str = ds.next_url()
+            objstore.Upload.new(url, ds.part_bytes) catch { e => fail store_failed(e) }
+        }
+    }
+    let wrote: Result<(), objstore.StoreError> = try u.add_buffers(pool, g.f.take_buffers())
+    g.begun = .Some(move u)
+    if wrote is .Err(e) { fail store_failed(e) }
+}
+
+/// Finishes `open[0]`, records its [[iceberg.FileRecord]], and writes it locally or batches small remote files.
+priv fn DirectSink.finish_growth(ds: DirectSink, mut open: Vec<Growth>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    open[0].f.say_sorted(ds.s, ds.shape.sorted)
+    open[0].f.finish(ds.s, ds.shape.opt)
+    let g: Growth = open.remove(0) catch { _ => fail said("no such file is open") }
+    let Growth { part, f, begun } = move g
+    let url: str = match begun { .Some(u) => u.url.clone(), .None => ds.next_url() }
+    let rec: iceberg.FileRecord = record_of(f, ds.s, url, part)
+    rec.order = .Some(ds.shape.order_in(rec))
+    let one_rec: Vec<iceberg.FileRecord> = [move rec]
+    if begun is .Some(_) || objstore.is_local(url) {
+        pool.count_on(url)
+        ds.state.with(|mut st: DirectSinkState| -> () {
+            st.sent.push(url.clone())
+            while one_rec.try_pop() is .Some(r) { st.out.push(move r) }
+        })
+        let u: objstore.Upload = match move begun {
+            .Some(x) => move x,
+            .None => objstore.Upload.new(url, ds.part_bytes) catch { e => fail store_failed(e) },
+        }
+        let added: Result<(), objstore.StoreError> = try u.add_buffers(pool, f.take_buffers())
+        if added is .Err(e) {
+            u.drop(pool)
+            fail store_failed(e)
+        }
+        u.finish(pool) catch { e => fail store_failed(e) }
+        return
+    }
+    let body: Vec<u8> = f.take()
+    let sz: u64 = body.len()
+    let one_file: Vec<(str, Vec<u8>)> = [(move url, move body)]
+    let batch: Vec<(str, Vec<u8>)> = ds.state.with(|mut st: DirectSinkState| -> Vec<(str, Vec<u8>)> {
+        while one_rec.try_pop() is .Some(r) { st.out.push(move r) }
+        while one_file.try_pop() is .Some(x) { st.ready.push(move x) }
+        st.ready_bytes += sz
+        if st.ready_bytes < ds.batch { return [] }
+        let out: Vec<(str, Vec<u8>)> = std.mem.take(mut st.ready)
+        st.ready_bytes = 0
+        for k in 0..out.len() {
+            pool.count_on(out[k].0)
+            st.sent.push(out[k].0.clone())
+        }
+        out
+    })
+    if batch.len() == 0 { return }
+    pool.put_all(move batch) catch { e => fail .Ledger { error: .Store { error: e.clone() } } }
+}
+
+/// Merges everything written or buffered by `ds` into `k`. Returns rows written directly.
+priv fn take_direct_sink(mut k: FileSink, move ds: DirectSink) -> u64 {
+    let DirectSink { state, .. } = move ds
+    let DirectSinkState { rows, out, ready, sent, .. } = state.into_inner()
+    for r in move out { k.out.push(move r) }
+    for r in move ready { k.ready.push(move r) }
+    for u in move sent { k.sent.push(move u) }
+    rows
+}
