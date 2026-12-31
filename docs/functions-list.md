@@ -170,7 +170,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`isnan`](functions/numeric.md#isnan) | Whether `x` is `NaN` |
 | [`isinf`](functions/numeric.md#isinf) | Whether `x` is positive or negative infinity |
 | [`isfinite`](functions/numeric.md#isfinite) | Whether `x` is neither infinite nor `NaN` |
-| [`signbit`](functions/numeric.md#signbit) | Whether the sign bit is set (true for negative numbers and `-0.0`, false for `0.0` and `NaN`) |
+| [`signbit`](functions/numeric.md#signbit) | Whether the sign bit is set (true for negative values and `-0.0`, false for `0.0` and `NaN`) |
 | [`nextafter`](functions/numeric.md#nextafter) | The next representable number after `x` in the direction of `y` |
 | [`random`](functions/numeric.md#random) | A pseudorandom number from 0 (inclusive) to 1 (exclusive), drawn for each row |
 | [`setseed`](functions/numeric.md#setseed) | Seeds `random` and `uuid`, with a number from -1 to 1 |
