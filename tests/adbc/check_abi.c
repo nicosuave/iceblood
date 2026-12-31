@@ -90,9 +90,10 @@ static void check(AdbcDriverInitFunc init, int version, const char *uri, const c
         assert(d.StatementExecuteQuery(&st, &stream, &affected, &err) == ADBC_STATUS_OK);
         assert(stream.get_schema(&stream, &schema) == 0);
         assert(schema.n_children == 1 && strcmp(schema.children[0]->name, "n") == 0);
+        assert(strcmp(schema.children[0]->format, "i") == 0);
         assert(stream.get_next(&stream, &rows) == 0 && rows.release);
         assert(rows.length == 1 && rows.n_children == 1);
-        assert(((const int64_t *)rows.children[0]->buffers[1])[0] == 42);
+        assert(((const int32_t *)rows.children[0]->buffers[1])[0] == 42);
         rows.release(&rows);
         assert(stream.get_next(&stream, &rows) == 0 && !rows.release);
         stream.release(&stream);
