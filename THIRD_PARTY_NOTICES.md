@@ -123,6 +123,15 @@ Tables derived from CLDR 48 and the Unicode Character Database 17, by way of Duc
 `pkg/zone/table.blood` is generated from the IANA time zone database (<https://www.iana.org/time-zones>), which is in the
 public domain.
 
+## ADBC Driver Foundry's validation suite
+
+<https://github.com/adbc-drivers/validation>. Copyright 2025-2026 ADBC Drivers Contributors. Apache License 2.0, whose text is in
+[`LICENSE.txt`](tests/adbc/validation/queries/LICENSE.txt) beside the files, with the project's [`NOTICE.txt`](tests/adbc/validation/queries/NOTICE.txt).
+
+| File | Adapted from |
+| --- | --- |
+| `tests/adbc/validation/queries/` | Parts of the test cases of the same names in `adbc_drivers_validation/queries/`, changed for iceblood's types |
+
 ## License texts
 
 ### MIT License

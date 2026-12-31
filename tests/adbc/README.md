@@ -18,7 +18,7 @@ CI also runs `python tests/adbc/smoke.py DRIVER ICEBLOOD` on the shared library 
 It compiles `check_abi.c` with Clang against the pinned Apache ADBC header and calls the 1.0 and 1.1 driver
 tables directly. Pass `--header PATH/TO/adbc.h` to use a local copy instead of downloading it. Linux CI adds
 `--manager` to bind parameters, read an Arrow result after closing the connection and check option inheritance
-through the Python driver manager. It runs `check_cancel.py` and `check_inside.py` too.
+through the Python driver manager. It runs `check_cancel.py`, `check_inside.py` and `check_ingest.py` too.
 
 Against `standin.py`, a small server that follows `docs/protocol.md`, answers with DuckDB and misbehaves on request:
 
@@ -42,6 +42,7 @@ Against `iceblood serve` over the tables that `make_tables.py` writes with PyIce
 | `check_parameters.py` | Parameters of every type there and back, in filters, limits and lists, and wrong ones |
 | `check_transactions.py` | Autocommit off: commit, rollback, conflicts, metadata inside a transaction, close, threads. Server with `--allow-writes` |
 | `check_attached.py` | The session beside a server: joins, settings, transactions that go on in it, read-only, places of errors, catalogs, cancelling on both sides, threads, forks. The same server |
+| `check_ingest.py` | Bulk ingestion: nested columns, failures, transactions, temporary tables, more rows than fit into memory, cancelling. Several rows of parameters, prepared statements, current catalog and schema. The same server |
 | `check_tls.py` | The same as above, against the real server |
 | `check_inside.py` | The engine in the client's process: sessions, catalogs, values, transactions, threads, cancelling, the memory limit, forks, small stacks, traps, and what it leaves alone |
 | `check_local.py` | The engine in a process of its own: options, folder, paths, `init.sql`, parameters, transactions, cancel, `GetObjects`, `read_only`, cleanup, fork, engine death, descriptors |
@@ -52,3 +53,19 @@ To run one script alone, start its server and give its address. `ICEBLOOD_ADBC` 
 python tests/adbc/standin.py 8123 &
 ICEBLOOD_ADBC=libadbc_driver_iceblood.so python tests/adbc/check_driver.py http://127.0.0.1:8123
 ```
+
+## The Driver Foundry's validation suite
+
+`validation/` runs the [suite](https://github.com/adbc-drivers/validation) that drivers on adbc-drivers.org have to pass, with the engine in the client's process. It needs
+Python 3.13, and takes a few seconds:
+
+```sh
+pip install -r tests/adbc/validation/requirements.txt
+python tests/adbc/validation/run.py --driver libadbc_driver_iceblood.so --pages .
+```
+
+With `--pages`, it writes `iceblood.md`, the driver's page for that site, whose tables of features and types come from the results.
+
+- `suite/iceblood.py` says what the driver can do. A feature stays off if it isn't there, and the page then shows it as unsupported.
+- `queries/` replaces parts of the suite's cases where iceblood has other types, such as microseconds where a case expects milliseconds.
+  Each file says why, and most add a footnote to the page. A case is never replaced to hide a wrong value.

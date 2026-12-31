@@ -11,12 +11,17 @@ pub struct Errand {
     /// One of each or none.
     meter: Vec<std.sync.Shared<Meter>>,
     session: Vec<Session>,
+    /// The answers that are still to be read, the next one last.
     cursor: Vec<Cursor>,
     failure: Option<client.Error> = .None,
     /// A schema message, or a batch's. Empty after the last batch.
     message: Vec<u8> = [],
     listing: Listing = Listing {},
     handed: Option<engine.Handed> = .None,
+    /// Rows of a table that was loaded, or that statements changed.
+    count: u64 = 0,
+    counted: bool = false,
+    texts: Vec<Vec<str>> = [],
 }
 
 /// A transaction of the server that a new session goes on with.
@@ -46,7 +51,20 @@ pub enum Ask {
     Hand { sql: str, part: Part }
     /// A statement that was sent has failed.
     Failed { sent: engine.Handed, error: client.Error }
-    Run { sql: str, values: Vec<u8>, autocommit: bool }
+    /// Runs once for each of `rows`, or once without values.
+    Run { sql: str, rows: Vec<Vec<u8>>, autocommit: bool }
+    /// Changes where names are looked up.
+    Use { place: Vec<str> }
+    /// The rows of a query over the catalog.
+    Texts { sql: str }
+    /// Looks for syntax errors.
+    Parse { sql: str }
+    /// The types of the query's parameters.
+    Parameters { sql: str }
+    /// Makes the table that rows go to, takes some, and finishes or undoes it.
+    Begin { target: Target, schema: Vec<u8>, required: Vec<bool>, autocommit: bool }
+    Load { batch: Vec<u8> }
+    Settle { keep: bool }
     Describe { sql: str, values: Vec<u8> }
     Look { filter: Filter }
     End { commit: bool }
@@ -59,11 +77,12 @@ pub enum Ask {
 priv const WENT: u32 = 2
 priv const REFUSED: u32 = 1
 
-/// How long to wait for a thread before asking whether there are any.
+/// How long to wait for a thread if there may be none.
 priv const NO_THREAD_NS: u64 = 10_000_000_000
 
 /// Has `e` done, and gives it back with what came of it. Fails if that trapped, and then what it had is lost.
 priv fn carry(move e: Errand) -> Errand needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } fails { client.Error } {
+    let ours: bool = e.has_threads()
     match std.hot.try_box_new_shared<Errand>(move e) {
         .Err(back) => {
             // Never more than one for each thread that calls.
@@ -71,7 +90,7 @@ priv fn carry(move e: Errand) -> Errand needs { Carrier, std.tasks.Tasks, std.sy
             fail client.Error.new(.Internal, "too many objects are open")
         }
         .Ok(h) => {
-            let went: u32 = send_away(h)
+            let went: u32 = send_away(h, ours)
             if went == REFUSED { fail forked() }
             if went != WENT { fail lost() }
             let (lease, done): (std.hot.BoxLease<Errand>, Errand) = hold<Errand>(h, "errand")?
@@ -81,7 +100,8 @@ priv fn carry(move e: Errand) -> Errand needs { Carrier, std.tasks.Tasks, std.sy
     }
 }
 
-priv fn send_away(h: u64) -> u32 needs { Carrier, std.tasks.Tasks } {
+/// `ours` says that this process has the engine's threads: then they are only busy, however long it takes.
+priv fn send_away(h: u64, ours: bool) -> u32 needs { Carrier, std.tasks.Tasks } {
     let done = std.sync.WaitFlag.new()
     let began: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let refused: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -94,7 +114,7 @@ priv fn send_away(h: u64) -> u32 needs { Carrier, std.tasks.Tasks } {
         }
         // Joining first could run it right here. If nobody takes it up, this is a fork of a process whose threads stayed behind.
         while !done.wait_timeout(NO_THREAD_NS) {
-            if !began.load(.SeqCst) {
+            if !ours && !began.load(.SeqCst) {
                 refused.store(true, .SeqCst)
                 break
             }
@@ -133,6 +153,14 @@ priv layer Narrow(most: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
     ..
 }
 
+/// Whether what it has was opened in this process, and not in one that this is a fork of.
+priv fn Errand.has_threads(e: Errand) -> bool needs { std.sys.Process } {
+    let here: u32 = std.sys.Process.pid()
+    if e.session.len() > 0 { return e.session[0].meter.with(|m: Meter| -> bool { m.owner == here }) }
+    if e.meter.len() > 0 { return e.meter[0].with(|m: Meter| -> bool { m.owner == here }) }
+    e.cursor.len() > 0 && e.cursor[0].owner == here
+}
+
 pub fn Errand.workers(e: Errand) -> u64 { if e.session.len() == 0 { std.u64.MAX } else { e.session[0].meter.with(|m: Meter| -> u64 { m.workers }) } }
 
 pub fn Errand.run(mut e: Errand) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory } fails { client.Error } {
@@ -150,27 +178,105 @@ pub fn Errand.run(mut e: Errand) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
         }
         .Hand { sql: text, part } => { e.handed = e.session[0].hand_over(text, part)? }
         .Failed { sent, error } => e.session[0].failed_there(sent, error)
-        .Run { sql: text, values, autocommit } => {
+        .Run { sql: text, rows, autocommit } => {
+            if rows.len() > 1 { return run_rows(mut e, text, rows, autocommit)? }
+            let values: Vec<u8> = if rows.len() > 0 { rows[0].clone() } else { [] }
             let got: Option<engine.Answer> = e.session[0].run_all(text, values, autocommit)?
             if move got is .Some(a) {
+                if changed_rows(a, text) is .Some(n) {
+                    e.count = n
+                    e.counted = true
+                }
                 e.cursor.push(start_cursor(move a) catch { x => fail engine_error(x) })
-                e.message = schema_message(e.cursor[0].answer.names, e.cursor[0].answer.types, e.cursor[0].answer.shapes())?
+                e.message = e.cursor[0].schema()?
             }
         }
+        .Use { place } => e.session[0].go_to(place)?
+        .Texts { sql: text } => { e.texts = e.session[0].texts(text)? }
+        .Parse { sql: text } => {
+            for (at, one) in sql.split(text) catch { x => fail syntax_failure(text, x.at, x.what) } {
+                // Those that set up the session are read by a parser of their own. It refuses some that need the session to be understood, such
+                // as ATTACH with an expression, so what is wrong with one is told when it runs.
+                if !((try sql.parse_step(one)) is .Ok(.None)) { continue }
+                let _ = sql.parse_statement(one) catch { x => fail syntax_failure(text, at + x.at, x.what) }
+            }
+        }
+        .Parameters { sql: text } => { e.message = e.session[0].parameters(text)? }
+        .Begin { target, schema, required, autocommit } => e.session[0].begin_load(target, schema, required, autocommit)?
+        .Load { batch } => e.session[0].load_batch(batch)?
+        .Settle { keep } => { e.count = e.session[0].end_load(keep)? }
         .Describe { sql: text, values } => { e.message = e.session[0].describe(text, values)? }
         .Look { filter } => { e.listing = e.session[0].look(filter)? }
         .End { commit } => e.session[0].end(commit)?
         .Close => { if e.session.try_pop() is .Some(s) { s.close() } }
         .Next => {
-            if e.cursor[0].next()? {
-                let b = std.bytes.Bytes.with_capacity(e.cursor[0].head.len() + e.cursor[0].body.bytes().len())
-                b.push_bytes(e.cursor[0].head.view_of())
-                b.push_bytes(e.cursor[0].body.bytes())
+            loop {
+                let at: u64 = e.cursor.len() - 1
+                if !e.cursor[at].next()? {
+                    if at == 0 { return }
+                    if e.cursor.try_pop() is .Some(read) { read.answer.close() }
+                    continue
+                }
+                let b = std.bytes.Bytes.with_capacity(e.cursor[at].head.len() + e.cursor[at].body.bytes().len())
+                b.push_bytes(e.cursor[at].head.view_of())
+                b.push_bytes(e.cursor[at].body.bytes())
                 e.message = b.into_vec()
+                return
             }
         }
-        .Drop => { if e.cursor.try_pop() is .Some(c) { c.answer.close() } }
+        .Drop => { while e.cursor.try_pop() is .Some(c) { c.answer.close() } }
     }
+}
+
+priv fn syntax_failure(text: str, at: u64, what: str) -> client.Error {
+    let (line, column) = sql.position(text, at)
+    engine_error(.Query { line: line, column: column, what: what.clone() })
+}
+
+/// The number that a statement answers with instead of rows if it changed a table.
+priv fn changed_rows(a: engine.Answer, text: str) -> Option<u64> {
+    if a.names != ["Count"] || a.rows() != 1 || a.on_disk() { return .None }
+    // It ran, so it can be split. If not, the count is an ordinary result.
+    let parts: Vec<(u64, str)> = sql.split(text) catch { _ => return .None }
+    if parts.len() == 0 || engine.looks_only(parts[parts.len() - 1].1) { return .None }
+    .Some(std.num.max(a.column(0).vals[0], 0).to_u64())
+}
+
+/// Runs `text` once for each of `rows`. Changes are one transaction, and so all or none are made. Their counts are added up. Queries give one
+/// answer after the other.
+priv fn run_rows(mut e: Errand, text: str, rows: Vec<Vec<u8>>, autocommit: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { client.Error } {
+    let own: bool = autocommit && !engine.looks_only(text) && !is_turn(text) && !e.session[0].lake.in_turn()
+    if own { e.session[0].do_plain("begin")? }
+    let r: Result<(), client.Error> = try {
+        for i in 0..rows.len() {
+            let got: Option<engine.Answer> = e.session[0].run_all(text, rows[i], autocommit) catch { x => fail client.Error { message: "${x.message} (row ${i + 1} of the parameters)", ..x.clone() } }
+            let .Some(a) = move got else { continue }
+            if changed_rows(a, text) is .Some(n) {
+                e.count += n
+                e.counted = true
+                a.close()
+                continue
+            }
+            e.cursor.push(start_cursor(move a) catch { x => fail engine_error(x) })
+            let message: Vec<u8> = e.cursor[e.cursor.len() - 1].schema()?
+            if e.message.len() == 0 { e.message = message } else if e.message != message {
+                fail unsupported("the answers for row 1 and row ${i + 1} of the parameters have different types: give the parameter's type, as in CAST(? AS BIGINT)")
+            }
+        }
+    }
+    if r is .Err(x) {
+        while e.cursor.try_pop() is .Some(c) { c.answer.close() }
+        if own {
+            e.session[0].reins.with(|r: Reins| { r.ease() })
+            // The first failure is the one to tell.
+            let _ = try e.session[0].do_plain("rollback")
+        }
+        fail x.clone()
+    }
+    if own { e.session[0].do_plain("commit")? }
+    let last_first: Vec<Cursor> = Vec.new_linear<Cursor>()
+    while e.cursor.try_pop() is .Some(c) { last_first.push_linear(move c) }
+    e.cursor = move last_first
 }
 
 /// An errand about `session` or about none.
@@ -219,11 +325,7 @@ priv fn have_done(h: u64, ask: Ask, id: str = "") -> Errand needs { Carrier, std
     mine.push_linear(move taken)
     match move (try carry(errand(ask, move mine))) {
         .Err(e) => {
-            // A connection that is gone needs no mark.
-            with_connection<()>(h, |mut c: Connection| {
-                c.broken = true
-                c.running.retain { r => r.id != id }
-            }) ?? ()
+            mark_broken(h, id)
             fail e
         }
         .Ok(e) => {
@@ -237,6 +339,14 @@ priv fn have_done(h: u64, ask: Ask, id: str = "") -> Errand needs { Carrier, std
             move done
         }
     }
+}
+
+/// Says that connection `h` has lost its session. One that is gone needs no mark.
+priv fn mark_broken(h: u64, id: str) needs { std.sys.Clock } {
+    with_connection<()>(h, |mut c: Connection| {
+        c.broken = true
+        c.running.retain { r => r.id != id }
+    }) ?? ()
 }
 
 /// Waits until the session has nothing to do, and takes it out of the connection. A query is past the point where cancelling keeps it from starting then.
@@ -285,9 +395,9 @@ priv fn return_session(h: u64, move s: Session, id: str) needs { std.sys.Clock, 
 }
 
 /// Runs statement `h` in the session of `connection`, and returns its result and its number of rows.
-priv fn run_inside(h: u64, connection: u64, sql: str, parameters: Vec<u8>, id: str) -> (Reader, i64) needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } fails { client.Error } {
+priv fn run_inside(h: u64, connection: u64, sql: str, rows: Vec<Vec<u8>>, id: str) -> (Reader, i64) needs { Carrier, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, objstore.Host } fails { client.Error } {
     let autocommit: bool = is_autocommit(connection)?
-    let got: Result<Errand, client.Error> = try have_done(connection, .Run { sql: sql.clone(), values: parameters.clone(), autocommit: autocommit }, id)
+    let got: Result<Errand, client.Error> = try have_done(connection, .Run { sql: sql.clone(), rows: rows.clone(), autocommit: autocommit }, id)
     match move got {
         .Err(e) => {
             abandon_pending(connection, h, id)
@@ -298,15 +408,21 @@ priv fn run_inside(h: u64, connection: u64, sql: str, parameters: Vec<u8>, id: s
             forget_query(h, id)
             let cursor: Vec<Cursor> = std.mem.take(mut e.cursor)
             let message: Vec<u8> = std.mem.take(mut e.message)
+            let (count, counted): (i64, bool) = (e.count.to_i64(), e.counted)
             end_errand(move e)
+            if counted && cursor.len() == 0 { return (count_reader(count), count) }
             if cursor.len() == 0 { return (answer_reader([], [], Shape { format: "+s", name: "", kids: [leaf("Success", "b")] }), 0) }
-            let n: i64 = cursor[0].left.to_i64()
+            let n: i64 = count
+            if !counted { for i in 0..cursor.len() { n += cursor[i].left.to_i64() } }
             let d: Decoder = Decoder.start(message)?
             let shape: Shape = d.shape()
             (answer_reader(cursor, [d], shape), n)
         }
     }
 }
+
+/// The answer of a statement that changed `n` rows.
+priv fn count_reader(n: i64) -> Reader { Reader { ready: [rows(1, [numbers([n], 8)])], ..answer_reader([], [], Shape { format: "+s", name: "", kids: [leaf("Count", "l")] }) } }
 
 priv fn answer_reader(move kept: Vec<Cursor>, move decoder: Vec<Decoder>, move shape: Shape) -> Reader { Reader { live: [], kept: move kept, decoder: move decoder, ready: [], shape: move shape, connection: 0, statement: 0, id: "", failure: .None, text: 0, record: 0 } }
 
