@@ -18,6 +18,7 @@ for t in ('x', 'y', 'z'):
 KEYS = [('s','s'),('a','a'),('k','k'),('j','j'),('g','g'),('d','d'),('k','j'),('j','k'),('k+1','k'),("lower(s)",'s'),('k','g'),('g','k')]
 def keys(l, r):
     ks = R.sample(KEYS, R.choice([1,1,2,3]))
+    if R.random() < .2: ks.append(R.choice([k for k in KEYS if k[0] == ks[0][0] or k[1] == ks[0][1]]))
     if all(k[0] == 'a' for k in ks): ks.append(('s','s'))
     q = lambda e, t: e.replace('lower(s)', f'lower({t}.s)') if 'lower' in e else f'{t}.{e}'
     return ' and '.join(f'{q(a,l)}={q(b,r)}' for a, b in ks), ks
@@ -34,13 +35,18 @@ def q():
     if form == 'union':
         k2 = kind if kind not in ('semi','anti') else 'left'
         cols2 = cols if kind not in ('semi','anti') else 'l.id, r.w, r.f'
-        return f"with {g} " + ' union all '.join(f"select '{t}' o, {cols2} from '{D}/{t}.parquet' l {k2} join {right} r on {on}{where}" for t in ('x','y'))
+        return f"with {g} " + ' union all '.join(f"select '{t}' o, {cols2} from '{D}/{t}.parquet' l {k2} join {right} r on {o}{where}" for t, o in (('x', on), ('y', ' and '.join(reversed(on.split(' and '))) if R.random() < .5 else on)))
     if form == 'grouped': return f"with {g} select a, count(*) n, max(w) m from (select l.a, l.w from '{D}/{side}.parquet' l {kind} join {right} r on {on}{where}) group by all"
     if form == 'chain': return f"with {g} select l.id, l.w, r.w rw, z2.n zn from '{D}/{side}.parquet' l left join {right} r on {on} left join '{D}/y.parquet' z2 on l.k=z2.k and l.a=z2.a"
     return f"with {g} {b(side, '')}"
+# One column compared with two others, and the same keys in another order: a table that was split for one join may not suit the next.
+X, Y, Z = (f"'{D}/{t}.parquet'" for t in 'xyz')
+FIXED = [f"select l.w lw, l.id, r.w rw from {Y} l left join {Z} r on l.k=r.k and l.k=r.id", f"select l.w lw, l.id, r.w rw from {Y} l left join {Z} r on l.k=r.k and l.k=r.k+0",
+  f"select r.w rw, l.id from {Y} l right join {Z} r on l.s=r.s and lower(l.s)=r.s",
+  f"with g as (select s, k, max(w) w from {Z} group by all) select l.w lw, l.id, r.w rw from {X} l left join g r on l.s=r.s and l.k=r.k union all select l.w, l.id, r.w from {Y} l left join g r on l.k=r.k and l.s=r.s"]
 bad = spilled = errs = 0
 for i in range(N):
-    s = q(); limit = R.choice(['30','45','60','100']); fmt = R.choice(['parquet']*4+['csv','part']); order = R.random() < .15 and fmt == 'parquet'
+    s = FIXED[i] if i < len(FIXED) else q(); limit = R.choice(['30','45','60','100']); fmt = R.choice(['parquet']*4+['csv','part']); order = R.random() < .15 and fmt == 'parquet'
     out = f'{D}/out'; shutil.rmtree(out, True); os.path.exists(out) and os.remove(out)
     names = [x[0] for x in c.execute(f"describe {s}").fetchall()]
     if fmt == 'part' and names[0] != 'o': fmt = 'parquet'
