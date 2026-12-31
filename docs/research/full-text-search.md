@@ -217,6 +217,25 @@ Read at 4cdf0da. Ordinary tables and SQL.
 - With every 50th row deleted the rankings take 36, 65 and 72 ms: the deleted rows are looked up in the index too, to take them off the statistics.
 - Of the rankings `the best database` is faster than in Tantivy, on 4 cores against its one. We are still behind for rare words: of the 7 ms about a third goes to reading the ten rows from the table, and one or two to opening the table and planning the query each time. We are also behind ClickHouse in handing over long lists of rows.
 
+### Rankings beside Lucene
+
+`tests/fts/lucene.py`, 31 December 2026, main at 81103068: the same 4 million comments, now in Lucene 10.6.1 on Java 25 (128-bit vectors), in an arm64 Docker VM with 8 cores. Lucene splits texts by a copy of our word rule and has the same k1 and b, counts no hits, and reads the ids of the best rows from doc values. Medians of 90 warm runs in ms, 3 rounds in turns, one query at a time. "4 threads" is Lucene's better way to use them, one segment cut in four.
+
+| Query | Top | Lucene, 1 thread | 4 threads | iceblood, 1 worker | 4 workers |
+|---|---:|---:|---:|---:|---:|
+| `the` | 10 | 0.15 | 0.20 | 5.5 | 2.9 |
+| `garbage collector` | 10 | 0.03 | 0.04 | 3.4 | 2.6 |
+| `the best database` | 10 | 0.22 | 0.22 | 11.5 | 4.9 |
+| `what is the best way to store time series data` | 10 | 4.1 | 1.8 | 32 | 12 |
+| 23 words | 10 | 11.6 | 4.7 | 60 | 24 |
+| geometric mean of 9 queries | 10 | 0.35 | 0.29 | 11.9 | 5.6 |
+| geometric mean of 9 queries | 100 | 0.71 | 0.53 | 17.6 | 8.2 |
+
+- **Lucene is much faster on a warm index:** 34 and 19 times for the top 10 with one thread and with four, 25 and 15 times for the top 100. For the longest query it is 5 times. Ours includes the whole statement, but planning isn't the reason: with one worker, parsing, opening the table, binding and optimizing take 1 ms of 13 for `the best database`, reading the ten rows 0.7, and nearly all of the rest goes to choosing them from the index.
+- **Segments:** Lucene's default merging left 4 segments, 0.36 ms on one thread for the top 10 against 0.35 with one segment. Its own threads work on whole segments, so they don't help with one segment (0.35 ms). Our index had 4 parts.
+- **The best rows differ, and why is known.** Of the top 100, 83 to 99 are in both, of the top 10 at least 8. Lucene stores a text's length in one byte, so lengths from 41 words on are rounded down, to within an eighth; ours are exact. The formula computed again in Python gives our scores to 1e-9 with exact lengths and Lucene's to 1e-5 with rounded ones, and each system's rows are the best by its own. Lucene also leaves the 625,136 texts without a word out of its average length and number of texts, which we count.
+- **Index:** 520 MB in one segment against 493 MB, both with positions. Ours took 2.9 s to build. Lucene's 14.4 s, and 5.4 s more for one segment, include sending it the texts through Python.
+
 ## Build order
 
 1. Word and phrase filters in SQL that scan.

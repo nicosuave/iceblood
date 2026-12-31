@@ -37,3 +37,7 @@ files go in `fts` and `hn` in the temporary directory.
   `answers BIN LAKE LOG.gz` compares them with a published run where DuckDB would need too much memory, and
   `run OUT.json LAKE NAME=BIN..` times them cold and hot for several builds: on a local disk, with `S3SIM` on simulated S3, or on S3.
   The queries are in `searchbench.sql`, with those that we can't express or rank otherwise.
+- `lucene.py TABLE OUT NAME=BIN..` compares rankings in Lucene and in builds of iceblood over a table such as that of `hn.py`: warm, with one
+  segment and several, one thread and several, top 10 and 100, and explains where the best rows differ. It runs in the image of `lucene/Dockerfile`,
+  which has pinned versions of Java and Lucene:
+  `docker build --build-arg BASE=<an image that runs iceblood, with Python, pyarrow and numpy> -t iceblood-lucene tests/fts/lucene`.
