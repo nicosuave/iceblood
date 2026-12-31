@@ -41,6 +41,29 @@ with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so",
         print(cur.fetch_arrow_table())
 ```
 
+### A server and the engine together
+
+With `uri`, a connection can also have a session in the client's process, in which the server is attached as `remote` and is the
+current catalog:
+
+```python
+cur.execute("create temp table picked as select * from 'orders.parquet'")            # a file of the client
+cur.execute("select o.region, sum(p.total) from shop.orders o join picked p using (id) group by 1")
+cur.execute("attach 'https://catalog.example.com' as lake (type iceberg, secret 'c')")  # another catalog
+cur.execute("select count(*) from remote.shop.orders")                               # the server's, also after USE lake
+```
+
+- **Start**: the first statement for the session starts it, in about 10 ms: `ATTACH`, `USE`, `SET`, `BEGIN`, `PREPARE`, `CREATE MACRO`,
+  `CREATE TEMP TABLE` and the like. A connection that sends only queries never has one. With `adbc.iceblood.init` or
+  `adbc.iceblood.read_only`, it starts with the connection. `~/.iceblood/init.sql` isn't read.
+- **Where statements run**: whole on the server, if all their tables are the server's and nothing depends on the session. That
+  includes files: `select * from 'orders.parquet'` reads the server's. The driver reads the server's result streams itself. Others run in
+  the client's process, which fetches what it needs of the server's tables.
+- **Session state**: once there are variables, macros, types, or settings that change results, statements that depend on them run in the
+  client's process. With `SET timezone` and the like, that is every query.
+- **Transactions** span both, but only one database can be changed in each.
+- **Not supported yet**: writing rows from the client's side to the server's tables, as in `insert into remote.shop.orders select * from picked`.
+
 ## Options
 
 | Option | Set on | Meaning |
@@ -51,7 +74,7 @@ with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so",
 | `adbc.iceblood.process` | database | `true` runs a local engine in a process of its own. Default: `false`, or `true` if `adbc.iceblood.engine` is set |
 | `adbc.iceblood.engine` | database | Path to the `iceblood` binary for that process. Default: `ICEBLOOD_BINARY`, then `iceblood` (`iceblood.exe`) on `PATH` |
 | `adbc.iceblood.folder` | database | Local table directory or object-store URL (`--folder`) |
-| `adbc.iceblood.init` | database | Startup SQL file (`--init`), or `none` for `--no-init`. Default: `~/.iceblood/init.sql` |
+| `adbc.iceblood.init` | database | Startup SQL file (`--init`), or `none` for `--no-init`. Default: `~/.iceblood/init.sql`, or `none` with `uri` |
 | `adbc.iceblood.namespace` | database | Default namespace for unqualified table names (`--namespace`) |
 | `adbc.iceblood.workers` | database | Worker threads per query (`--workers`) |
 | `adbc.iceblood.queries` | database | Concurrent queries (`--queries`). Only with a process of its own |
@@ -60,12 +83,13 @@ with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so",
 | `adbc.iceblood.disk_cache` | database | Persistent disk cache directory (`--disk-cache`) |
 | `adbc.iceblood.disk_cache_size` | database | Maximum disk cache size in MB (`--disk-cache-size`) |
 | `adbc.iceblood.temp` | database | Spill directory for temporary files (`--temp`) |
-| `adbc.iceblood.read_only` | database | `true` or `false` (default). Local engines always allow direct file paths (`--allow-paths`) |
+| `adbc.iceblood.read_only` | database | `true` or `false` (default). With `uri`, statements that change something are refused before they are sent. Local engines always allow direct file paths (`--allow-paths`) |
 | `adbc.iceblood.max_streams` | any | Connections that one result may be read from, 1 to 64. 8 by default |
 | `adbc.iceblood.compression` | any | `none`, `lz4`, `zstd`, or `auto`: by the round-trip time, none on the same machine, LZ4 in the same network and Zstd farther away |
 | `adbc.telemetry.trace_parent` | any | A W3C `traceparent`: the server's [traces](../../docs/tracing.md) of queries go under that span. Empty for none |
 
-Mixing `uri` with a local option, or setting `adbc.iceblood.token` / `adbc.iceblood.ca_file` without `uri`,
+With `uri`, the options for the engine apply to the session beside the server. Those that say where the tables or the engine are
+(`folder`, `namespace`, `process`, `engine`, `queries`) can't be mixed with `uri`. That, or setting `adbc.iceblood.token` / `adbc.iceblood.ca_file` without `uri`,
 fails at `AdbcDatabaseInit`. Setting a local option after the local engine has started fails with
 `INVALID_STATE`. All options except `adbc.iceblood.token` can be read back with `GetOption`.
 
@@ -79,7 +103,7 @@ In the client's process, a connection runs one statement at a time and others wa
 thread. Its results are complete before the first row is read, spilled to disk where memory is short. With a process of its own or
 `uri`, the statements of one connection run at the same time.
 
-In the client's process, `GetObjects` lists every attached catalog under its name. Otherwise there is one catalog, without a name. A nested namespace is a schema with dots in its name, and tables in no
+In the client's process, `GetObjects` lists every attached catalog under its name. The catalog of a server has no name there, and `GetTableSchema` without a catalog means that one. A nested namespace is a schema with dots in its name, and tables in no
 namespace are in a schema without a name.
 
 ## Parameters
@@ -116,7 +140,7 @@ In the client's process:
 - The engine leaves the process's signal handlers, environment and limits as they are. Where the limit on open files is
   low (256 on macOS), many connections may need a higher one.
 
-With a process of its own, or `uri`:
+With a process of its own:
 
 - `ATTACH` and `USE` cannot be run through the driver; attach catalogs in `init.sql` (`adbc.iceblood.init`) or environment variables.
 - Statements on a connection do not share session state: `SET`, `SET VARIABLE`, `CREATE MACRO`, `PREPARE`, and temporary tables are refused by the engine (set variables and macros in `init.sql` instead).

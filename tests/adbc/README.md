@@ -41,6 +41,7 @@ Against `iceblood serve` over the tables that `make_tables.py` writes with PyIce
 | `check_server.py` | Every value of a table of 2 million rows, metadata, cancelling, threads, 1,500 queries in a row, Polars, pandas, DuckDB |
 | `check_parameters.py` | Parameters of every type there and back, in filters, limits and lists, and wrong ones |
 | `check_transactions.py` | Autocommit off: commit, rollback, conflicts, metadata inside a transaction, close, threads. Server with `--allow-writes` |
+| `check_attached.py` | The session beside a server: joins, settings, transactions that go on in it, read-only, places of errors, catalogs, cancelling on both sides, threads, forks. The same server |
 | `check_tls.py` | The same as above, against the real server |
 | `check_inside.py` | The engine in the client's process: sessions, catalogs, values, transactions, threads, cancelling, the memory limit, forks, small stacks, traps, and what it leaves alone |
 | `check_local.py` | The engine in a process of its own: options, folder, paths, `init.sql`, parameters, transactions, cancel, `GetObjects`, `read_only`, cleanup, fork, engine death, descriptors |

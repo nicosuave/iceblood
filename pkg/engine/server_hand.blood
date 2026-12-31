@@ -1,0 +1,101 @@
+/// Statements for an attached server that the program around the engine sends itself, as the ADBC driver does: the rows then go from the
+/// server's streams to the client without being decoded here. Routing, access rules and the transaction stay with the session.
+namespace engine
+
+/// A statement as its server gets it.
+@derive(Eq, Show)
+pub struct Handed {
+    pub sql: str,
+    /// The server's transaction that it belongs to, or empty.
+    pub transaction: str = "",
+    /// What the client wrote, if that isn't `sql`.
+    priv text: str = "",
+    priv edits: Vec<TextEdit> = [],
+}
+
+/// A statement that needs no session to be sent.
+pub fn Handed.plain(text: str, transaction: str) -> Handed { Handed { sql: text.clone(), transaction: transaction.clone() } }
+
+/// The server's error `e` with its position in what the client wrote.
+pub fn Handed.placed(h: Handed, e: client.Error) -> client.Error {
+    if e.line == 0 || h.edits.len() == 0 { return e.clone() }
+    let (line, column): (u64, u64) = map_server_position(h.text, h.sql, h.edits, e.line, e.column)
+    let out: client.Error = e.clone()
+    out.message = "${strip_error_position(e.message, e.line, e.column)} (line $line, column $column)"
+    out.line = line
+    out.column = column
+    out
+}
+
+/// Whether `text` begins like a statement for the session itself, such as `ATTACH`, `SET` or `CREATE TEMP TABLE`. A client that has only one
+/// server needs no session before the first of these.
+pub fn is_for_session(text: str) -> bool {
+    let words: Vec<str> = []
+    for s in non_comment_spans(text) {
+        if words.len() == 5 { break }
+        words.push(std.text.lower(sql.span_name(text, s) ?? ""))
+    }
+    if words.len() == 0 { return false }
+    match words[0] {
+        "attach" | "detach" | "use" | "set" | "reset" | "pragma" | "install" | "load" => true
+        "begin" | "start" | "commit" | "end" | "rollback" | "abort" => true
+        "prepare" | "execute" | "deallocate" | "do" => true
+        "create" | "drop" => words.any(|w: str| -> bool { w is "temp" | "temporary" | "secret" | "macro" | "type" | "function" })
+        "show" => words.len() > 1 && words[1] is "databases" | "all"
+        _ => false
+    }
+}
+
+/// Whether the session has something that a server doesn't know and that could change what a statement means there.
+priv fn has_own_state(k: sql.Kept) -> bool { non_default_setting(k) is .Some(_) || k.variables.len() + k.macros.len() + k.types.len() + k.sequences.len() > 0 }
+
+priv fn server_called(l: Lake, name: str) -> Option<u64> {
+    for k in 0..l.mounts.len() { if mount_is_server(l.mounts[k]) && std.text.eq_ignore_ascii_case(l.mounts[k].name, name) { return .Some(k) } }
+    .None
+}
+
+/// `text` for the attached server `name`, or `.None` if the engine has to run it. With `begins`, the session's open transaction begins on the
+/// server too. Whoever sends it reports a failure to [[Lake.failed_there]].
+pub fn Lake.hand_over(mut l: Lake, text: str, name: str, begins: bool, pool: objstore.Pool) -> Option<Handed> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let plan: RoutePlan = route_detailed(l, text, !has_own_state(l.kept))?
+    let .Remote { sql: sent, writes, .. } = plan.route else { return .None }
+    let .Some(k) = plan.server_idx else { return .None }
+    if server_called(l, name) != .Some(k) { return .None }
+    match try sql.parse_statement(text) {
+        .Ok((s, _)) => check_remote_access(l, s, plan, writes)?
+        // The syntax of a newer server.
+        .Err(_) => { if writes && !l.writes { fail .ReadOnly } }
+    }
+    let id: str = active_remote_tx_id(l, name)
+    if begins && l.in_turn() {
+        pool.heed()
+        defer pool.unheed()
+        let (lease, ls) = lease_server(mut l, k, pool) catch { e => fail stopped_or(e, pool) }
+        let got: Result<str, Error> = try ensure_remote_tx(mut l, k, writes, mut ls, pool)
+        restore_server_lease(move lease, move ls)
+        id = match got { .Ok(x) => x.clone(), .Err(e) => fail stopped_or(e, pool) }
+    }
+    .Some(Handed { sql: sent.clone(), transaction: id, text: text.clone(), edits: plan.edits.clone() })
+}
+
+/// Notes that `h`, which was sent to server `name`, failed with `e`.
+pub fn Lake.failed_there(mut l: Lake, h: Handed, name: str, e: client.Error) {
+    // Refused before it ran, which leaves the transaction as it was.
+    if h.transaction.len() == 0 || active_remote_tx_id(l, name) != h.transaction || (e.status > 0 && (e.sqlstate.starts_with("53") || e.sqlstate.starts_with("55"))) { return }
+    note_remote_tx_error(mut l, name, h.transaction, h.sql, e)
+}
+
+/// Begins a transaction of which server `name` has its part already, as `t`. `wrote` says whether that changed something there.
+pub fn Lake.take_over(mut l: Lake, name: str, t: client.Transaction, wrote: bool, pool: objstore.Pool) needs { objstore.Host } fails { Error } {
+    let .Some(k) = server_called(l, name) else { fail said("there is no server called $name") }
+    let (lease, ls) = lease_server(mut l, k, pool)?
+    restore_server_lease(move lease, move ls)
+    l.begin(false)?
+    let slot: u64 = if l.mounts[k].target is .Server(sm) { sm.slot } else { 0 }
+    let .Some(turn) = std.mem.replace<Option<Turn>>(mut l.turn, .None) else { return }
+    turn.remotes.push(RemoteTurn { name: name.clone(), slot: slot, tx: t.clone(), wrote: wrote })
+    l.turn = .Some(move turn)
+}
+
+/// Whether `text` changes nothing, as far as its first word says.
+pub fn looks_only(text: str) -> bool { looks_read_only_text(text) }
