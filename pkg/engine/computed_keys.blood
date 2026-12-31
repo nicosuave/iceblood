@@ -26,17 +26,114 @@ priv struct Computed {
     priv made: u64,
 }
 
+/// Whether lowering `p` can consume runtime join keys (`w.keys`, computed keys, ranges or key sets).
+/// Materialized inputs (`.Stored`, `.Held`, `.Rows`, `.One`, and `.Shared` whose table is already built) ignore them.
+priv fn can_use_keys(r: Runner, p: Plan) -> bool {
+    match p {
+        .Scan { .. } | .Remote { .. } => true,
+        .One | .Rows { .. } | .Held { .. } | .Stored { .. } | .Cut { .. } | .Join { .. } | .Recurse { .. } | .Secure { .. } => false,
+        .Shared { query, .. } => r.made[query] is .None && can_use_keys(r, r.shared[query]),
+        .Filter { input, .. } | .Project { input, .. } | .Unnest { input, .. } | .Window { input, .. } | .Match { input, .. } => can_use_keys(r, input),
+        .Sort { input, limit, offset, .. } => limit is .None && offset == 0 && can_use_keys(r, input),
+        .Aggregate { input, agg } => can_use_keys(r, input) || agg.sets.len() == 0 && (agg.keys.any(|x: (u64, exec.Ex)| -> bool { x.1.op != .Col && is_whole(x.1.typ) }) || agg.aggs.any(|a: exec.Agg| -> bool { a.kind is .Min | .Max })),
+        .Set { left, right, .. } => can_use_keys(r, left) || can_use_keys(r, right),
+        .Region { inner } => inner.parts.any(|q: Plan| -> bool { can_use_keys(r, q) }) || inner.hung.any(|h: Hung| -> bool { can_use_keys(r, h.plan) }),
+    }
+}
+
+/// Whether any un-run input outside `skip` can consume runtime join keys.
+priv fn any_uses_keys(r: Runner, w: Work, skip: u64) -> bool {
+    for k in 0..w.inputs.len() {
+        if (skip >> k) & 1 == 1 || w.inputs[k].gone || w.inputs[k].table is .Some(_) { continue }
+        if can_use_keys(r, w.inputs[k].plan) { return true }
+    }
+    false
+}
+
+/// Whether any un-run input outside `skip` can consume runtime keys for one of `cols` (directly or through a hung join).
+priv fn targets_use_keys(r: Runner, w: Work, skip: u64, cols: Vec<u64>) -> bool {
+    for k in 0..w.inputs.len() {
+        if (skip >> k) & 1 == 1 || w.inputs[k].gone || w.inputs[k].table is .Some(_) { continue }
+        if !can_use_keys(r, w.inputs[k].plan) { continue }
+        if cols.any(|c: u64| -> bool { w.inputs[k].ids.contains(c) }) { return true }
+        if w.inputs[k].join is .Some(j) && !j.null_aware {
+            for c in cols {
+                if tied(j.on, c, true).any(|x: u64| -> bool { w.inputs[k].ids.contains(x) }) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// `cols` expanded with every column in the same equality class of `w`.
+priv fn cols_with_classes(w: Work, cols: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in cols {
+        if class_of(w, c) is .Some(k) {
+            for x in w.classes[k] { if !out.contains(x) { out.push(x) } }
+        } else if !out.contains(c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Drops per-turn runner state created during a recursive turn (`known`, `columns`, `computed`, `kept`, `guesses`,
+/// `united`, `sets`, `settled`, `unsplit`, `picked`, `written`) so time and memory per turn stay flat.
+/// Preserves anything belonging to tables below `before_turns` or to `kept_puts` (tables placed into un-run shared queries).
+priv fn trim_turn(mut r: Runner, c: Cycle, m: exec.Mark, kept_puts: Vec<u64>, put_cols: u64) {
+    let limit: u64 = std.num.max(m.tables, r.before_turns)
+    r.guesses.clear()
+    if r.computed.len() > 0 { r.computed.retain(|x: Computed| -> bool { (x.of < limit || kept_puts.contains(x.of)) && (x.made < limit || kept_puts.contains(x.made)) }) }
+    if r.kept.len() > 0 { r.kept.retain(|k: Kept| -> bool { k.made < limit || kept_puts.contains(k.made) }) }
+    if r.settled.len() > 0 { r.settled.retain(|t: u64| -> bool { t < limit || kept_puts.contains(t) }) }
+    if r.unsplit.len() > 0 { r.unsplit.retain(|t: u64| -> bool { t < limit || kept_puts.contains(t) }) }
+    if r.united.len() > 0 {
+        let drop_u: Vec<(u64, u64)> = []
+        for (k, (from, _)) in r.united.entries() {
+            if c.shared.contains(k.0) || from.any(|x: (u64, u64)| -> bool { x.0 >= limit && !kept_puts.contains(x.0) }) { drop_u.push(k) }
+        }
+        for k in drop_u { let _ = r.united.remove(k) }
+        let need: u64 = 0
+        for (_, (_, ks)) in r.united.entries() {
+            for k in ks {
+                if k.bits is .Some((_, s)) { need = std.num.max(need, s + 1) }
+                if k.sieve is .Some(sv) {
+                    need = std.num.max(need, sv.words + 1)
+                    if sv.places is .Some((_, _, s)) { need = std.num.max(need, s + 1) }
+                }
+            }
+        }
+        r.lasting = need
+    }
+    let keep_sets: u64 = std.num.max(r.lasting, r.turn_sets)
+    if r.started.len() == 0 && r.sets.len() > keep_sets { r.sets.truncate(keep_sets) }
+    if r.turn_cols == 0 { return }
+    let keep_cols: u64 = std.num.max(r.turn_cols, put_cols)
+    for x in r.computed { keep_cols = std.num.max(keep_cols, x.id + 1) }
+    for k in r.kept { for id in k.ids { keep_cols = std.num.max(keep_cols, id + 1) } }
+    if r.columns.len() > keep_cols {
+        for id in keep_cols..r.columns.len() {
+            let _ = r.known.remove(id)
+            if r.picked.len() > 0 { let _ = r.picked.remove(id) }
+        }
+        if r.written.len() > 0 { r.written.retain(|id: u64| -> bool { id < keep_cols }) }
+        r.columns.truncate(keep_cols)
+    }
+}
+
 /// Notes the keys that table `t`, with the columns `ids`, gives by the equalities in `all` that it computes a side of.
-priv fn learn_computed(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, all: Vec<exec.Ex>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+priv fn learn_computed(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, all: Vec<exec.Ex>, skip: u64, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let rows: u64 = r.ctx.rows(t)
     for e in all {
         let .Some((far, near)) = computed_key(e, ids) else { continue }
+        let same: Vec<u64> = [far]
+        if class_of(w, far) is .Some(c) { same = w.classes[c].clone() }
+        if !targets_use_keys(r, w, skip, same) { continue }
         // Keys of a large table are worth computing only for a scan that is much larger.
         if rows > MOST_BOUND_ROWS && rows_ahead(mut r, w, std.u64.MAX, [far]) < rows.to_f64() * WORTH_COMPUTING { continue }
         if !near.column_list().all(|c: u64| -> bool { r.ctx.place(t, c) is .Some(_) }) { continue }
         let .Some((made, id)) = with_computed(mut r, w, t, ids, near, pool) else { continue }
-        let same: Vec<u64> = [far]
-        if class_of(w, far) is .Some(c) { same = w.classes[c].clone() }
         learn(mut r, mut w, made, id, same)?
     }
 }

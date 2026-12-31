@@ -107,6 +107,7 @@ sql-compare/plain_keys.py 1 100
 sql-compare/window_limit.py 1 80
 sql-compare/windows.py 1 100
 sql-compare/frames.py 1 100
+sql-compare/edge_shapes.py 1 3000
 sql-compare/window_keys.py 1 100
 sql-compare/stacked_windows.py 1 40
 sql-compare/laid_windows.py 1 40
@@ -116,6 +117,7 @@ sql-compare/wholes.py 1 150
 sql-compare/joined_totals.py 1 200
 sql-compare/late_texts.py 1 300
 sql-compare/recursion.py 1 200
+sql-compare/recursive_steps.py 1 200
 sql-compare/twins.py 1 150
 sql-compare/alike_joins.py 1 100
 sql-compare/passed_bounds.py 1 150
@@ -320,6 +322,7 @@ sql-compare/filtered_joins.py 1 200
 sql-compare/fixed_keys.py 61 150 --fused
 sql-compare/type_ends.py 1 200
 sql-compare/outer_chains.py 1 500
+sql-compare/unnest_filters.py 1 200
 writes/constraints_random.py 2
 writes/generated_random.py 1
 writes/generated_random.py 2
