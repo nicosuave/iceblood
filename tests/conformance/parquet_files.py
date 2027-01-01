@@ -37,7 +37,7 @@ def one(f):
         if name.startswith(('bad_data/', *CHECKSUMS)) or d[0] is None and arrow is None: return 'refused, damaged', name, rows
         return 'REFUSED', name, f"{rows} | DuckDB {'can' if d[0] is not None else 'cannot'}, pyarrow {'can' if arrow is not None else 'cannot'}"
     if d[0] is not None:
-        a, b = sorted(map(tuple, rows)), sorted(tuple(re.sub(r'(?<![\w.])-(0\.0|nan)(?![\w.])', r'\1', x) for x in r) for r in d[1])  # iceblood has one zero and one NaN, see docs/functions.md.
+        a, b = sorted(map(tuple, rows)), sorted(tuple(re.sub(r'(?<![\w.])-nan(?![\w.])', 'nan', x) for x in r) for r in d[1])  # iceblood has one NaN.
         if names == d[0] and a == b: return 'same as DuckDB', name, ''
         if name in KNOWN: return 'known difference', name, KNOWN[name]
         return 'WRONG', name, f'{len(a)} rows, DuckDB {len(b)}: {str([(x, y) for x, y in zip(a, b) if x != y][:1])[:400]}'
