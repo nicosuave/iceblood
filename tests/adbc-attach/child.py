@@ -978,9 +978,8 @@ def test_postgres(binary: str, drv_path: str) -> None:
         # An error after the first rows keeps the database's SQLSTATE, which the C stream itself doesn't carry.
         try:
             child.query_table("SELECT 1 / (900000 - g) AS x FROM generate_series(1, 1000000) g", headers={"Iceblood-Query-Id": "late_error"})
-            raise AssertionError("division by zero passed")
-        except RuntimeError:
-            pass
+        except (RuntimeError, ValueError, http.client.HTTPException):
+            pass  # The answer ends early, and its state says why.
         _, _, b_late = child.request("GET", "/v1/query/late_error")
         assert json.loads(b_late)["error"]["sqlstate"] == "22012", b_late
         print("  [postgres] SQLSTATE of an error in mid-stream OK")
