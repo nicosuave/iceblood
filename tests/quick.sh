@@ -56,6 +56,7 @@ server/auth.py
 attach-server/run.py
 attach-server/shapes.py
 attach-server/writes.py
+adbc-attach/attach.py --quick
 server/flight.py
 server/three_ways.py 1 2
 server/access.py
@@ -360,5 +361,6 @@ history/branches.py 1 30
 history/changes.py 1 30
 writes/overwrites.py 1 8
 writes/small_copies.py 1 6
+writes/waiting_texts.py 1 12
 writes/incremental_queries.py 10000 5
 X

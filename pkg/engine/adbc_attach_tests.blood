@@ -1,0 +1,547 @@
+/// End-to-end engine tests for `ATTACH (TYPE adbc)`, `CREATE SECRET (TYPE adbc)`, `adbc_query`,
+/// pushdown + local recheck, dynamic join-key pushdown, catalog views, crash recovery, and process cleanup.
+///
+/// Uses a small pure-stdlib Python 3 + sqlite3 stand-in following the `iceblood adbc-child` protocol
+/// (zero third-party dependencies so it runs in CI on Linux and macOS).
+namespace engine
+
+/// Builds the pure-stdlib Python 3 stand-in implementing the `iceblood adbc-child` loopback HTTP contract over sqlite3.
+priv fn adbc_standin_script() -> str {
+    let lines: Vec<str> = [
+        "#!/usr/bin/env python3",
+        "import http.server, json, os, sqlite3, struct, sys, threading",
+        "",
+        "class Builder:",
+        "    def __init__(self): self.b = bytearray()",
+        "    def off(self): return len(self.b)",
+        "    def prep(self, size, extra=0):",
+        "        align = ((~(len(self.b) + extra) + 1) & (size - 1))",
+        "        if align: self.b.extend(b'\\x00' * align)",
+        "    def put_u8(self, v): self.b.append(v & 0xFF)",
+        "    def put_u16(self, v): self.prep(2); self.b.extend(struct.pack('<H', v)[::-1])",
+        "    def put_i16(self, v): self.prep(2); self.b.extend(struct.pack('<h', v)[::-1])",
+        "    def put_i32(self, v): self.prep(4); self.b.extend(struct.pack('<i', v)[::-1])",
+        "    def put_u32(self, v): self.prep(4); self.b.extend(struct.pack('<I', v)[::-1])",
+        "    def put_i64(self, v): self.prep(8); self.b.extend(struct.pack('<q', v)[::-1])",
+        "    def put_rel(self, target):",
+        "        self.prep(4)",
+        "        rel = self.off() + 4 - target",
+        "        self.b.extend(struct.pack('<I', rel)[::-1])",
+        "    def create_str(self, s):",
+        "        raw = s.encode('utf-8')",
+        "        self.put_u8(0)",
+        "        self.prep(4, len(raw))",
+        "        self.b.extend(raw[::-1])",
+        "        self.put_u32(len(raw))",
+        "        return self.off()",
+        "    def create_vec_offsets(self, offs):",
+        "        self.prep(4, len(offs) * 4)",
+        "        for o in reversed(offs): self.put_rel(o)",
+        "        self.put_u32(len(offs))",
+        "        return self.off()",
+        "    def create_table(self, fields):",
+        "        n = (max((f[0] for f in fields), default=-1) + 1)",
+        "        self.prep(4)",
+        "        end_off = self.off()",
+        "        slot_pos = {}",
+        "        for slot, kind, val in fields:",
+        "            if kind == 'u8': self.put_u8(val)",
+        "            elif kind == 'bool': self.put_u8(1 if val else 0)",
+        "            elif kind == 'i16': self.put_i16(val)",
+        "            elif kind == 'i32': self.put_i32(val)",
+        "            elif kind == 'i64': self.put_i64(val)",
+        "            elif kind == 'off': self.put_rel(val)",
+        "            slot_pos[slot] = self.off()",
+        "        self.prep(4)",
+        "        table_off = self.off() + 4",
+        "        self.b.extend(b'\\x00\\x00\\x00\\x00')",
+        "        for s in range(n - 1, -1, -1):",
+        "            if s in slot_pos: self.put_u16(table_off - slot_pos[s])",
+        "            else: self.put_u16(0)",
+        "        obj_size = table_off - end_off",
+        "        self.put_u16(obj_size)",
+        "        self.put_u16(4 + 2 * n)",
+        "        vt_off = self.off()",
+        "        soff = vt_off - table_off",
+        "        self.b[table_off - 4:table_off] = struct.pack('<i', soff)[::-1]",
+        "        return table_off",
+        "    def finish(self, root):",
+        "        self.prep(8, 4)",
+        "        self.put_rel(root)",
+        "        return bytes(self.b[::-1])",
+        "",
+        "def wrap_ipc_msg(meta, body=b''):",
+        "    pad = (-len(meta)) & 7",
+        "    m = meta + b'\\x00' * pad",
+        "    return struct.pack('<II', 0xFFFFFFFF, len(m)) + m + body",
+        "",
+        "def build_schema_ipc(cols):",
+        "    b = Builder()",
+        "    f_offs = []",
+        "    for name, kind, kv in cols:",
+        "        kv_offs = []",
+        "        for k, v in kv.items():",
+        "            ko = b.create_str(k)",
+        "            vo = b.create_str(v)",
+        "            kv_offs.append(b.create_table([(0, 'off', ko), (1, 'off', vo)]))",
+        "        kv_vec = b.create_vec_offsets(kv_offs) if kv_offs else None",
+        "        if kind == 'int64':",
+        "            t_off = b.create_table([(0, 'i32', 64), (1, 'bool', True)])",
+        "            t_type = 2",
+        "        elif kind == 'float64':",
+        "            t_off = b.create_table([(0, 'i16', 2)])",
+        "            t_type = 3",
+        "        elif kind == 'null':",
+        "            t_off = b.create_table([])",
+        "            t_type = 1",
+        "        else:",
+        "            t_off = b.create_table([])",
+        "            t_type = 5",
+        "        no = b.create_str(name)",
+        "        ch = b.create_vec_offsets([])",
+        "        fl = [(0, 'off', no), (1, 'bool', True), (2, 'u8', t_type), (3, 'off', t_off), (5, 'off', ch)]",
+        "        if kv_vec is not None: fl.append((6, 'off', kv_vec))",
+        "        f_offs.append(b.create_table(fl))",
+        "    f_vec = b.create_vec_offsets(f_offs)",
+        "    sch = b.create_table([(1, 'off', f_vec)])",
+        "    msg = b.create_table([(0, 'i16', 4), (1, 'u8', 1), (2, 'off', sch), (3, 'i64', 0)])",
+        "    return wrap_ipc_msg(b.finish(msg))",
+        "",
+        "def build_batch_ipc(cols, rows):",
+        "    n = len(rows)",
+        "    body = bytearray()",
+        "    nodes = []",
+        "    bufs = []",
+        "    def add_buf(raw):",
+        "        off = len(body)",
+        "        body.extend(raw)",
+        "        pad = (-len(body)) & 7",
+        "        if pad: body.extend(b'\\x00' * pad)",
+        "        bufs.append((off, len(raw)))",
+        "    for ci, (name, kind, _) in enumerate(cols):",
+        "        nulls = 0",
+        "        vbytes = bytearray((n + 7) // 8)",
+        "        for r in range(n):",
+        "            if rows[r][ci] is None: nulls += 1",
+        "            else: vbytes[r >> 3] |= (1 << (r & 7))",
+        "        nodes.append((n, nulls))",
+        "        add_buf(bytes(vbytes) if nulls else b'')",
+        "        if kind == 'int64':",
+        "            d = bytearray()",
+        "            for r in range(n):",
+        "                v = rows[r][ci]",
+        "                d.extend(struct.pack('<q', 0 if v is None else int(v)))",
+        "            add_buf(bytes(d))",
+        "        elif kind == 'float64':",
+        "            d = bytearray()",
+        "            for r in range(n):",
+        "                v = rows[r][ci]",
+        "                d.extend(struct.pack('<d', 0.0 if v is None else float(v)))",
+        "            add_buf(bytes(d))",
+        "        else:",
+        "            offs = bytearray(struct.pack('<i', 0))",
+        "            data = bytearray()",
+        "            for r in range(n):",
+        "                v = rows[r][ci]",
+        "                if v is not None: data.extend(str(v).encode('utf-8'))",
+        "                offs.extend(struct.pack('<i', len(data)))",
+        "            add_buf(bytes(offs))",
+        "            add_buf(bytes(data))",
+        "    b = Builder()",
+        "    b.prep(8, len(bufs) * 16 + 4)",
+        "    for off, ln in reversed(bufs):",
+        "        b.put_i64(ln); b.put_i64(off)",
+        "    b.put_u32(len(bufs))",
+        "    buf_vec = b.off()",
+        "    b.prep(8, len(nodes) * 16 + 4)",
+        "    for ln, nu in reversed(nodes):",
+        "        b.put_i64(nu); b.put_i64(ln)",
+        "    b.put_u32(len(nodes))",
+        "    node_vec = b.off()",
+        "    rb = b.create_table([(0, 'i64', n), (1, 'off', node_vec), (2, 'off', buf_vec)])",
+        "    msg = b.create_table([(0, 'i16', 4), (1, 'u8', 3), (2, 'off', rb), (3, 'i64', len(body))])",
+        "    return wrap_ipc_msg(b.finish(msg), bytes(body))",
+        "",
+        "EOS = struct.pack('<II', 0xFFFFFFFF, 0)",
+        "",
+        "def col_kind_from_decl(decl):",
+        "    u = (decl or '').upper()",
+        "    if 'INT' in u: return 'int64', 'BIGINT'",
+        "    if 'REAL' in u or 'FLOA' in u or 'DOUB' in u: return 'float64', 'DOUBLE'",
+        "    return 'utf8', 'VARCHAR'",
+        "",
+        "def main():",
+        "    line = sys.stdin.readline()",
+        "    if not line: sys.exit(1)",
+        "    cfg = json.loads(line)",
+        "    token = cfg['token']",
+        "    opts = cfg.get('options', {})",
+        "    uri = opts.get('uri', ':memory:')",
+        "    vendor = opts.get('vendor', 'SQLite')",
+        "    req_log = opts.get('request_log', '')",
+        "    fail_start = opts.get('fail_start', '')",
+        "    extra_tbl = opts.get('extra_row_table', '')",
+        "    pid_file = opts.get('pid_file', '')",
+        "    if pid_file:",
+        "        with open(pid_file, 'w') as pf: pf.write(str(os.getpid()))",
+        "    if fail_start:",
+        "        sys.stdout.write(json.dumps({'error': {'message': fail_start, 'sqlstate': '08001'}}) + '\\n')",
+        "        sys.stdout.flush()",
+        "        sys.exit(0)",
+        "    conn = sqlite3.connect(uri, check_same_thread=False)",
+        "    lock = threading.Lock()",
+        "    def log_req(kind, detail=''):",
+        "        if req_log:",
+        "            with open(req_log, 'a') as lf:",
+        "                lf.write(kind + '\\t' + detail + '\\n')",
+        "    class H(http.server.BaseHTTPRequestHandler):",
+        "        protocol_version = 'HTTP/1.1'",
+        "        def log_message(self, *a): pass",
+        "        def send_err(self, code, msg, sqlstate='42000'):",
+        "            self.send_json(code, {'error': {'message': msg, 'sqlstate': sqlstate}})",
+        "        def auth_ok(self):",
+        "            if self.headers.get('Authorization', '') != 'Bearer ' + token:",
+        "                self.send_err(401, 'unauthorized', '28000')",
+        "                return False",
+        "            return True",
+        "        def read_body(self):",
+        "            n = int(self.headers.get('Content-Length', '0'))",
+        "            return self.rfile.read(n) if n > 0 else b''",
+        "        def send_bytes(self, code, ct, data, extra=None):",
+        "            self.send_response(code)",
+        "            self.send_header('Content-Type', ct)",
+        "            self.send_header('Content-Length', str(len(data)))",
+        "            if extra:",
+        "                for k, v in extra.items(): self.send_header(k, v)",
+        "            self.end_headers()",
+        "            self.wfile.write(data)",
+        "        def send_json(self, code, obj):",
+        "            self.send_bytes(code, 'application/json', json.dumps(obj).encode('utf-8'))",
+        "        def do_GET(self):",
+        "            if not self.auth_ok(): return",
+        "            if self.path == '/v1/server':",
+        "                self.send_json(200, {'name': 'iceblood', 'version': '0.1', 'protocol': 1, 'max_streams': 1, 'transactions': False, 'vendor': vendor, 'driver': 'standin'})",
+        "                return",
+        "            self.send_err(404, 'not found')",
+        "        def do_DELETE(self):",
+        "            if not self.auth_ok(): return",
+        "            self.send_bytes(204, 'text/plain', b'')",
+        "        def do_POST(self):",
+        "            if not self.auth_ok(): return",
+        "            body = self.read_body()",
+        "            if self.path == '/v1/adbc/schemas':",
+        "                log_req('schemas')",
+        "                self.send_json(200, {'schemas': [['main', None]]})",
+        "                return",
+        "            if self.path == '/v1/adbc/tables':",
+        "                log_req('tables')",
+        "                with lock:",
+        "                    cur = conn.execute(\"SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name\")",
+        "                    ts = [{'name': r[0], 'type': r[1]} for r in cur.fetchall()]",
+        "                self.send_json(200, {'tables': ts})",
+        "                return",
+        "            if self.path == '/v1/adbc/table':",
+        "                req = json.loads(body.decode('utf-8'))",
+        "                tname = req['name']",
+        "                log_req('table', tname)",
+        "                with lock:",
+        "                    cur = conn.execute('PRAGMA table_info(\"' + tname.replace('\"', '\"\"') + '\")')",
+        "                    info = cur.fetchall()",
+        "                if not info:",
+        "                    self.send_err(404, 'there is no table ' + tname, '42P01')",
+        "                    return",
+        "                cols = []",
+        "                for r in info:",
+        "                    if (r[2] or '').upper() == 'UNSUPPORTED_GEOM':",
+        "                        cols.append((r[1], 'null', {'iceblood:unsupported': 'geometry'}))",
+        "                        continue",
+        "                    if (r[2] or '').upper() == 'READ_CAST_INET':",
+        "                        cols.append((r[1], 'utf8', {'iceblood:type': 'VARCHAR', 'iceblood:read': 'TEXT'}))",
+        "                        continue",
+        "                    k, sqlt = col_kind_from_decl(r[2])",
+        "                    meta = {'iceblood:type': sqlt, 'iceblood:source': r[2] or ''}",
+        "                    if (r[2] or '').upper() == 'CONVERTED_TAG': meta['iceblood:converted'] = 'true'",
+        "                    cols.append((r[1], k, meta))",
+        "                self.send_bytes(200, 'application/vnd.apache.arrow.stream', build_schema_ipc(cols) + EOS)",
+        "                return",
+        "            if self.path == '/v1/schema' or self.path == '/v1/query':",
+        "                sql = body.decode('utf-8')",
+        "                log_req('schema' if self.path == '/v1/schema' else 'query', sql)",
+        "                if 'CRASH_NOW' in sql:",
+        "                    os._exit(9)",
+        "                if 'FAIL_SECRET' in sql:",
+        "                    self.send_err(400, 'driver failed with ' + opts.get('secret_token', 'none'), '42000')",
+        "                    return",
+        "                hdr_types = None",
+        "                if self.headers.get('Iceblood-Column-Types'):",
+        "                    hdr_types = json.loads(self.headers['Iceblood-Column-Types'])",
+        "                with lock:",
+        "                    try:",
+        "                        cur = conn.execute(sql)",
+        "                        rows = cur.fetchall() if self.path == '/v1/query' else []",
+        "                        desc = cur.description or []",
+        "                    except Exception as ex:",
+        "                        self.send_err(400, str(ex), '42000')",
+        "                        return",
+        "                cols = []",
+        "                for idx, d in enumerate(desc):",
+        "                    name = d[0]",
+        "                    if hdr_types and idx < len(hdr_types):",
+        "                        k, sqlt = col_kind_from_decl(hdr_types[idx])",
+        "                        sqlt = hdr_types[idx]",
+        "                    else:",
+        "                        sample = next((r[idx] for r in rows if r[idx] is not None), None)",
+        "                        if isinstance(sample, int): k, sqlt = 'int64', 'BIGINT'",
+        "                        elif isinstance(sample, float): k, sqlt = 'float64', 'DOUBLE'",
+        "                        else: k, sqlt = 'utf8', 'VARCHAR'",
+        "                    cols.append((name, k, {'iceblood:type': sqlt}))",
+        "                if self.path == '/v1/query' and extra_tbl and ('\"' + extra_tbl + '\"') in sql and 'WHERE' in sql:",
+        "                    fake = tuple(-999 if k == 'int64' else (-999.0 if k == 'float64' else 'BOGUS_EXTRA') for _, k, _ in cols)",
+        "                    rows.append(fake)",
+        "                payload = build_schema_ipc(cols)",
+        "                if self.path == '/v1/query' and rows:",
+        "                    payload += build_batch_ipc(cols, rows)",
+        "                payload += EOS",
+        "                self.send_bytes(200, 'application/vnd.apache.arrow.stream', payload)",
+        "                return",
+        "            self.send_json(404, {'error': 'not found'})",
+        "    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)",
+        "    port = srv.server_address[1]",
+        "    sys.stdout.write(json.dumps({'port': port, 'vendor': vendor, 'driver': 'standin', 'catalog': 'main', 'schema': ''}) + '\\n')",
+        "    sys.stdout.flush()",
+        "    def watch_stdin():",
+        "        sys.stdin.read()",
+        "        srv.shutdown()",
+        "        os._exit(0)",
+        "    threading.Thread(target=watch_stdin, daemon=True).start()",
+        "    srv.serve_forever()",
+        "",
+        "if __name__ == '__main__':",
+        "    main()",
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn setup_adbc_standin(dir: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let script: str = "$dir/adbc_standin.py"
+    let db_path: str = "$dir/test.sqlite"
+    std.sys.Fs.write(script, std.bytes.of_str(adbc_standin_script())) catch { e => fail said("write standin: $e") }
+    let ch = std.sys.command("/bin/chmod")
+    ch.args = ["+x", script.clone()]
+    let _ = std.sys.Process.run(ch) catch { _ => fail said("chmod standin failed") }
+    let py = std.sys.command("python3")
+    let init_sql: str = std.text.join([
+        "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); ",
+        "c.executescript('''",
+        "CREATE TABLE items (id INTEGER, name TEXT, price REAL, note TEXT);",
+        "INSERT INTO items VALUES (1, 'alpha', 10.5, 'ok'), (2, 'beta', 20.0, NULL), (3, 'gamma', 30.25, 'hi'), (4, '42', 40.0, 'num'), (5, 'delta', 50.0, 'end');",
+        "CREATE TABLE mixed (id INTEGER, raw_col);",
+        "INSERT INTO mixed VALUES (1, 42), (2, 'text');",
+        "CREATE TABLE with_unsup (id INTEGER, shape UNSUPPORTED_GEOM, label TEXT);",
+        "INSERT INTO with_unsup VALUES (1, 'POINT(0 0)', 'a'), (2, 'POINT(1 1)', 'b');",
+        "CREATE TABLE with_read_cast (id INTEGER, ip READ_CAST_INET);",
+        "INSERT INTO with_read_cast VALUES (1, '10.0.0.1'), (2, '10.0.0.2');",
+        "CREATE VIEW v_items AS SELECT id, name FROM items WHERE id <= 3;",
+        "'''); c.commit(); c.close()",
+    ], "")
+    py.args = ["-c", move init_sql, db_path.clone()]
+    let out: std.sys.Output = std.sys.Process.run(py) catch { _ => fail said("init sqlite failed") }
+    if !(out.status is .Code { code: 0 }) { fail said("init sqlite failed: ${std.text.from_utf8_lossy(out.stderr)}") }
+    (move script, move db_path)
+}
+
+priv fn run_adbc_rows(mut lake: Lake, pool: objstore.Pool, sql_text: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let a: Answer = execute(sql_text, [], mut lake, pool, Limits { scan: scan.ScanOptions { workers: 2 } })?
+    [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
+}
+
+priv fn adbc_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    (try std.sys.Process.kill(pid, 0)).is_ok()
+}
+
+test "ADBC ATTACH end-to-end: secrets, redaction, read-only, pushdown + local recheck, joins, adbc_query, crash recovery, cleanup" {
+    // The stand-in for the child is a script, which Windows can't start as a program.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, objstore.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir: str = objstore.slashed(tmp.path())
+        let (prog, db_path) = setup_adbc_standin(dir)?
+        let req_log: str = "$dir/reqs.jsonl"
+        let pid_file: str = "$dir/child.pid"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig { folder: dir.clone() }, 2)?
+        defer pool.close()
+
+        // 1. Safe mode and server clients refuse ATTACH and CREATE SECRET of TYPE adbc.
+        let safe_lake: Lake = Lake.start(Start { folder: dir.clone(), bare: true, safe: true, adbc_program: prog.clone() })?
+        defer safe_lake.close()
+        assert (try set_up("CREATE SECRET s (TYPE adbc, OPTIONS MAP {'k': 'v'})", mut safe_lake)) is .Err(_)
+        assert (try set_up("ATTACH '$db_path' AS ext (TYPE adbc, DRIVER 'sqlite')", mut safe_lake)) is .Err(_)
+
+        let srv_lake: Lake = Lake.start(Start { folder: dir.clone(), bare: true, adbc_program: prog.clone() })?.alone()
+        defer srv_lake.close()
+        assert (try set_up("CREATE SECRET s (TYPE adbc, OPTIONS MAP {'k': 'v'})", mut srv_lake)) is .Err(_)
+        assert (try set_up("ATTACH '$db_path' AS ext (TYPE adbc, DRIVER 'sqlite')", mut srv_lake)) is .Err(_)
+
+        // 2. Startup error redacts secret values from driver error messages.
+        let canary: str = "SUPER_SECRET_CANARY_98765"
+        let lake: Lake = Lake.start(Start { folder: dir.clone(), bare: true, adbc_program: prog.clone() })?
+        defer lake.close()
+        assert set_up("CREATE SECRET s_fail (TYPE adbc, OPTIONS MAP {'secret_token': '$canary', 'fail_start': 'auth rejected for $canary'})", mut lake)?
+        match (try set_up("ATTACH '$db_path' AS bad (TYPE adbc, DRIVER 'sqlite', SECRET s_fail)", mut lake)) {
+            .Ok(_) => assert false
+            .Err(e) => {
+                let msg: str = reason(e)
+                assert !msg.contains(canary)
+                assert msg.contains("***")
+            }
+        }
+
+        // 3. Successful ATTACH with secret + OPTIONS + request_log + extra_row_table (proves local recheck).
+        assert set_up("CREATE SECRET s_ok (TYPE adbc, OPTIONS MAP {'secret_token': '$canary'})", mut lake)?
+        let sec_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT name, type, secret_string FROM duckdb_secrets() WHERE name = 's_ok'")?
+        assert sec_rows.len() == 1
+        assert sec_rows[0].contains("s_ok|adbc|")
+        assert !sec_rows[0].contains(canary)
+
+        assert set_up("ATTACH '$db_path' AS ext (TYPE adbc, DRIVER 'sqlite', SECRET s_ok, OPTIONS MAP {'request_log': '$req_log', 'extra_row_table': 'items', 'pid_file': '$pid_file'})", mut lake)?
+        let pid1: u64 = std.text.parse_u64((std.sys.Fs.read_text(pid_file) ?? "0").trim()) ?? 0
+        assert pid1 > 0 && adbc_pid_alive(pid1)
+
+        // SHOW DATABASES and duckdb_databases() show type = 'adbc', readonly = true, no secrets.
+        let db_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT database_name, type, readonly FROM duckdb_databases() WHERE database_name = 'ext'")?
+        assert db_rows == ["ext|adbc|true"]
+
+        // 4. Listing schemas NEVER fetches tables; listing tables NEVER fetches /v1/adbc/table.
+        std.sys.Fs.write(req_log, std.bytes.of_str(""))?
+        let sch_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT catalog_name, schema_name FROM information_schema.schemata WHERE catalog_name = 'ext'")?
+        assert sch_rows == ["ext|main"]
+        let log_after_sch: str = std.sys.Fs.read_text(req_log) ?? ""
+        assert log_after_sch.contains("schemas\t")
+        assert !log_after_sch.contains("tables\t")
+        assert !log_after_sch.contains("table\t")
+
+        std.sys.Fs.write(req_log, std.bytes.of_str(""))?
+        let tbl_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT table_name, table_type FROM information_schema.tables WHERE table_catalog = 'ext' ORDER BY table_name")?
+        assert tbl_rows == ["items|BASE TABLE", "mixed|BASE TABLE", "v_items|VIEW", "with_read_cast|BASE TABLE", "with_unsup|BASE TABLE"]
+        let log_after_tbl: str = std.sys.Fs.read_text(req_log) ?? ""
+        assert log_after_tbl.contains("tables\t")
+        assert !log_after_tbl.contains("table\t")
+
+        // DESCRIBE uses /v1/adbc/table (not SELECT * WHERE 1=0).
+        std.sys.Fs.write(req_log, std.bytes.of_str(""))?
+        let desc_rows: Vec<str> = run_adbc_rows(mut lake, pool, "DESCRIBE ext.items")?
+        assert desc_rows.len() == 4
+        assert desc_rows[0].starts_with("id|BIGINT|")
+        let log_after_desc: str = std.sys.Fs.read_text(req_log) ?? ""
+        assert log_after_desc.contains("table\t")
+        assert !log_after_desc.contains("query\t")
+
+        // 5. Read-only refusal BEFORE sending anything to the child.
+        std.sys.Fs.write(req_log, std.bytes.of_str(""))?
+        assert (try run_adbc_rows(mut lake, pool, "INSERT INTO ext.items VALUES (99, 'x', 1.0, 'y')")) is .Err(_)
+        assert (try run_adbc_rows(mut lake, pool, "DELETE FROM ext.items WHERE id = 1")) is .Err(_)
+        assert (try run_adbc_rows(mut lake, pool, "DROP TABLE ext.items")) is .Err(_)
+        assert (std.sys.Fs.read_text(req_log) ?? "").len() == 0
+
+        // 6. Predicate pushdown + ALWAYS-local recheck:
+        // Stand-in deliberately injects a bogus row (-999, 'BOGUS_EXTRA', ...) on every filtered `items` query;
+        // local Plan.Filter MUST filter it out!
+        std.sys.Fs.write(req_log, std.bytes.of_str(""))?
+        let filt_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT id, name FROM ext.items WHERE id >= 2 AND id <= 4 ORDER BY id")?
+        assert filt_rows == ["2|beta", "3|gamma", "4|42"]
+        let log_filt: str = std.sys.Fs.read_text(req_log) ?? ""
+        assert log_filt.contains("WHERE")
+        assert log_filt.contains("\"id\" >= 2")
+        assert log_filt.contains("\"id\" <= 4")
+
+        // Empty projection (count(*)) projects a cheap column and returns exact count.
+        let cnt_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT count(*) FROM ext.items")?
+        assert cnt_rows == ["5"]
+
+        // Bare LIMIT pushdown (no ORDER BY) sends LIMIT to child.
+        std.sys.Fs.write(req_log, std.bytes.of_str(""))?
+        let lim_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT id FROM ext.items LIMIT 2")?
+        assert lim_rows.len() == 2
+        assert (std.sys.Fs.read_text(req_log) ?? "").contains("LIMIT 2")
+
+        // 7. Joins with local table + dynamic join-key pushdown + empty build short-circuit.
+        let _ = run_adbc_rows(mut lake, pool, "CREATE TABLE local_keys (k BIGINT, tag VARCHAR)")?
+        let _ = run_adbc_rows(mut lake, pool, "INSERT INTO local_keys VALUES (2, 'two'), (4, 'four'), (99, 'miss')")?
+        std.sys.Fs.write(req_log, std.bytes.of_str(""))?
+        let join_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT k, name, tag FROM local_keys JOIN ext.items ON k = id ORDER BY k")?
+        assert join_rows == ["2|beta|two", "4|42|four"]
+        let log_join: str = std.sys.Fs.read_text(req_log) ?? ""
+        assert log_join.contains("IN (2, 4, 99)")
+
+        // Empty build short-circuit: 0 queries sent to child!
+        std.sys.Fs.write(req_log, std.bytes.of_str(""))?
+        let empty_join: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT k, name FROM local_keys JOIN ext.items ON k = id WHERE k = -1")?
+        assert empty_join.len() == 0
+        assert !(std.sys.Fs.read_text(req_log) ?? "").contains("query\t")
+
+        // LEFT JOIN and scalar subquery param re-extraction.
+        let left_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT k, coalesce(name, 'NONE') FROM local_keys LEFT JOIN ext.items ON k = id ORDER BY k")?
+        assert left_rows == ["2|beta", "4|42", "99|NONE"]
+        let param_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT id, name FROM ext.items WHERE id = (SELECT max(k) FROM local_keys WHERE k < 10)")?
+        assert param_rows == ["4|42"]
+
+        // 8. `adbc_query(catalog, sql)`: works with partial projection, refuses writes/multi-statements,
+        // redacts secrets on error, and is refused on read-only server (`!writes`).
+        let aq_rows: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT name FROM adbc_query('ext', 'SELECT id, name FROM items WHERE id <= 2') ORDER BY name")?
+        assert aq_rows == ["alpha", "beta"]
+        assert (try run_adbc_rows(mut lake, pool, "SELECT * FROM adbc_query('ext', 'INSERT INTO items VALUES (99, ''x'', 1.0, ''y'')')")) is .Err(_)
+        assert (try run_adbc_rows(mut lake, pool, "SELECT * FROM adbc_query('ext', 'SELECT 1; SELECT 2')")) is .Err(_)
+        assert (try run_adbc_rows(mut lake, pool, "SELECT * FROM adbc_query('ext', 'WITH d AS (DELETE FROM items) SELECT * FROM d')")) is .Err(_)
+
+        // Unsupported column (`iceblood:unsupported`): table stays usable, DESCRIBE shows type,
+        // selecting readable columns & count(*) succeed, selecting the column or `*` fails with name, type, and adbc_query hint.
+        let unsup_desc: Vec<str> = run_adbc_rows(mut lake, pool, "DESCRIBE ext.with_unsup")?
+        assert unsup_desc.len() == 3 && unsup_desc[1].starts_with("shape|geometry|")
+        assert run_adbc_rows(mut lake, pool, "SELECT id, label FROM ext.with_unsup ORDER BY id")? == ["1|a", "2|b"]
+        assert run_adbc_rows(mut lake, pool, "SELECT count(*) FROM ext.with_unsup")? == ["2"]
+        match (try run_adbc_rows(mut lake, pool, "SELECT * FROM ext.with_unsup")) {
+            .Ok(_) => assert false
+            .Err(e) => {
+                let msg: str = reason(e)
+                assert msg.contains("shape") && msg.contains("geometry") && msg.contains("adbc_query")
+            }
+        }
+        match (try run_adbc_rows(mut lake, pool, "SELECT shape FROM ext.with_unsup")) {
+            .Ok(_) => assert false
+            .Err(e) => {
+                let msg: str = reason(e)
+                assert msg.contains("shape") && msg.contains("geometry") && msg.contains("adbc_query")
+            }
+        }
+
+        // `iceblood:read`: selects `CAST("ip" AS TEXT)` and pushes NO predicate on `ip`.
+        std.sys.Fs.write(req_log, std.bytes.of_str(""))?
+        assert run_adbc_rows(mut lake, pool, "SELECT id, ip FROM ext.with_read_cast WHERE ip = '10.0.0.2'")? == ["2|10.0.0.2"]
+        let log_rc: str = std.sys.Fs.read_text(req_log) ?? ""
+        assert log_rc.contains("CAST(\"ip\" AS TEXT)")
+        assert !log_rc.contains("WHERE")
+        match (try run_adbc_rows(mut lake, pool, "SELECT * FROM adbc_query('ext', 'SELECT FAIL_SECRET')")) {
+            .Ok(_) => assert false
+            .Err(e) => {
+                let msg: str = reason(e)
+                assert !msg.contains(canary)
+                assert msg.contains("***")
+            }
+        }
+        let ro_lake: Lake = lake.clone().read_only()
+        assert (try run_adbc_rows(mut ro_lake, pool, "SELECT * FROM adbc_query('ext', 'SELECT 1')")) is .Err(.Forbidden { .. })
+
+        // 9. Mid-query child crash reports error cleanly and next statement transparently restarts child!
+        assert (try run_adbc_rows(mut lake, pool, "SELECT * FROM adbc_query('ext', 'SELECT CRASH_NOW')")) is .Err(_)
+        let after_crash: Vec<str> = run_adbc_rows(mut lake, pool, "SELECT count(*) FROM ext.items")?
+        assert after_crash == ["5"]
+        let pid2: u64 = std.text.parse_u64((std.sys.Fs.read_text(pid_file) ?? "0").trim()) ?? 0
+        assert pid2 > 0 && pid2 != pid1 && adbc_pid_alive(pid2)
+
+        // 10. DETACH stops and reaps the child immediately (no orphan PID).
+        assert set_up("DETACH ext", mut lake)?
+        assert !adbc_pid_alive(pid2)
+    }
+}

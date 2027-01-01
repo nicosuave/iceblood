@@ -5,6 +5,10 @@ namespace engine
 /// Default estimated row count when a remote server does not return `Iceblood-Estimated-Rows`.
 priv const DEFAULT_REMOTE_ROWS: f64 = 10_000.0
 
+/// Default estimated row count for an attached ADBC table without `Iceblood-Estimated-Rows`,
+/// large enough that local dimension tables (e.g. 5,000 keys) build locally and push keys to ADBC.
+priv const DEFAULT_ADBC_ROWS: f64 = 1_000_000.0
+
 // ---- Item 1 & Item 8: Opening server tables as TableInfo ----
 
 /// Maps a logical `exec.Type` from `/v1/schema` to the corresponding `tabular.Type` for `TableInfo.table.fields`.
@@ -149,14 +153,18 @@ priv fn open_server_tables(asks: Vec<Wanted>, mut lake: Lake, pool: objstore.Poo
     }
 }
 
-/// Collects live [[RemoteEndpoint]]s for every attached server mount referenced by `tables`.
+/// Collects live [[RemoteEndpoint]]s for every attached server or ADBC mount referenced by `tables`.
 priv fn collect_remote_endpoints(tables: Vec<TableInfo>, mut lake: Lake, pool: objstore.Pool, workers: u64) -> Vec<RemoteEndpoint> needs { objstore.Host } fails { Error } {
     let out: Vec<RemoteEndpoint> = []
     for t in tables {
         let .Some(rt) = t.remote else { continue }
         if out.any(|ep: RemoteEndpoint| -> bool { std.text.eq_ignore_ascii_case(ep.mount, rt.mount) }) { continue }
         let .Some(k) = lake.mount_called(rt.mount) else { continue }
-        out.push(ensure_remote_endpoint(mut lake, k, pool, workers)?)
+        if mount_is_adbc(lake.mounts[k]) {
+            out.push(ensure_adbc_endpoint(mut lake, k, pool)?)
+        } else {
+            out.push(ensure_remote_endpoint(mut lake, k, pool, workers)?)
+        }
     }
     out
 }
@@ -210,7 +218,8 @@ priv fn preserves_order(p: Plan) -> bool {
 
 /// Context for fragment extraction across a whole `Statement`.
 priv struct FragCtx {
-    priv columns: view Vec<ColumnInfo>,
+    priv columns: Vec<ColumnInfo>,
+    priv shapes: Vec<Vec<tabular.Part>>,
     priv tables: view Vec<TableInfo>,
     priv shared: view Vec<Plan>,
     /// Server owner of each shared CTE `q` (`.Server(s)` if pure single-server and translatable, else `.Mixed`/`.Pure`).
@@ -219,6 +228,23 @@ priv struct FragCtx {
     priv shared_readers: Vec<u64>,
     /// Shared CTEs that have already been bundled into a fragment via `WITH ... AS MATERIALIZED`.
     priv bundled_shared: Vec<bool>,
+}
+
+/// Allocates a synthetic column in `fc` for an unprojected ADBC column (e.g. `SELECT count(*)` or `adbc_query`).
+priv fn alloc_frag_column(mut fc: FragCtx, name: str, raw_typ: exec.Type, rt_shapes: [Vec<tabular.Part>]) -> u64 {
+    let typ: exec.Type = match raw_typ {
+        .Nested(si) => {
+            let idx: u64 = si.to_u64()
+            if idx < rt_shapes.len() {
+                let sh: Vec<tabular.Part> = rt_shapes[idx].clone()
+                fc.shapes.push(move sh)
+                .Nested((fc.shapes.len() - 1).to_u32())
+            } else { raw_typ.kept() }
+        }
+        other => other.kept(),
+    }
+    fc.columns.push(ColumnInfo { name: name.clone(), typ: typ })
+    fc.columns.len() - 1
 }
 
 /// Counts references to every shared CTE `q` inside `p` (without descending into `Plan.Secure` when `stop_secure`).
@@ -245,17 +271,21 @@ priv fn names_for_server(tables: Vec<TableInfo>, server: str) -> Vec<Option<Vec<
 }
 
 /// Determines the server owner of `p` (taking into account `shared_owner` for `Plan.Shared`).
+/// Attached ADBC tables always return `.Mixed` so joins, aggregates, windows, and sorts stay local.
 priv fn plan_owner(p: Plan, tables: Vec<TableInfo>, shared_owner: Vec<Owner>) -> Owner {
     if own_has_param(p) { return .Mixed }
     match p {
         .One | .Rows { .. } => .Pure,
         .Scan { table, .. } => {
             if table < tables.len() {
-                if tables[table].remote is .Some(rt) { return .Server(rt.mount.clone()) }
+                if tables[table].remote is .Some(rt) {
+                    if rt.adbc is .Some(_) { return .Mixed }
+                    return .Server(rt.mount.clone())
+                }
             }
             .Mixed
         }
-        .Remote { server, .. } => .Server(server.clone()),
+        .Remote { server, adbc, .. } => if adbc is .Some(_) { .Mixed } else { .Server(server.clone()) },
         .Shared { query, .. } => if query < shared_owner.len() { shared_owner[query].clone() } else { .Mixed },
         .Held { .. } | .Stored { .. } | .Recurse { .. } | .Secure { .. } => .Mixed,
         _ => {
@@ -309,7 +339,8 @@ priv fn estimate_remote_plan(p: Plan, tables: Vec<TableInfo>) -> (f64, f64) {
         .Scan { table, filter, .. } => {
             let raw: f64 = if table < tables.len() {
                 if tables[table].remote is .Some(rt) {
-                    if rt.estimated_rows is .Some(n) { std.num.max(n.to_f64(), 1.0) } else { DEFAULT_REMOTE_ROWS }
+                    let def_rows: f64 = if rt.adbc is .Some(_) { DEFAULT_ADBC_ROWS } else { DEFAULT_REMOTE_ROWS }
+                    if rt.estimated_rows is .Some(n) { std.num.max(n.to_f64(), 1.0) } else { def_rows }
                 } else { DEFAULT_REMOTE_ROWS }
             } else { DEFAULT_REMOTE_ROWS }
             let est: f64 = if filter.len() > 0 { std.num.max(raw * 0.2, 1.0) } else { raw }
@@ -423,7 +454,8 @@ priv fn extract_fragments(mut s: Statement, tables: Vec<TableInfo>) {
     }
 
     let fc = FragCtx {
-        columns: s.columns,
+        columns: s.columns.clone(),
+        shapes: s.shapes.clone(),
         tables: tables,
         shared: s.shared,
         shared_owner: move shared_owner,
@@ -445,6 +477,8 @@ priv fn extract_fragments(mut s: Statement, tables: Vec<TableInfo>) {
             new_shared.push(extract_node(mut fc, s.shared[i]))
         }
     }
+    s.columns = move fc.columns
+    s.shapes = move fc.shapes
     s.plan = move new_plan
     s.params = move new_params
     s.shared = move new_shared
@@ -485,7 +519,8 @@ priv fn reextract_after_params(p: Plan, columns: Vec<ColumnInfo>, tables: Vec<Ta
         shared_owner.push(move own)
     }
     let fc = FragCtx {
-        columns: columns,
+        columns: columns.clone(),
+        shapes: [],
         tables: tables,
         shared: shared,
         shared_owner: move shared_owner,
@@ -495,11 +530,226 @@ priv fn reextract_after_params(p: Plan, columns: Vec<ColumnInfo>, tables: Vec<Ta
     extract_node(mut fc, p)
 }
 
-/// Recursively extracts maximal single-server fragments from `p`.
+/// Whether `table` is an attached ADBC table or `adbc_query`.
+priv fn is_adbc_table(tables: Vec<TableInfo>, table: u64) -> bool {
+    if table >= tables.len() { return false }
+    if tables[table].remote is .Some(rt) { rt.adbc is .Some(_) } else { false }
+}
+
+/// Extracts an ADBC `Plan.Scan` into a flat `Plan.Remote` (always retaining local `Plan.Filter`
+/// for every scan predicate, and wrapping in `Plan.Project` if extra/dummy columns were added).
+priv fn extract_adbc_scan(
+    mut fc: FragCtx,
+    table: u64,
+    ids: Vec<u64>,
+    fields: Vec<u64>,
+    filter: Vec<exec.Ex>,
+    extra: Vec<(u64, u64)>,
+    limit: Option<u64>,
+) -> Plan {
+    let .Some(rt_v) = fc.tables[table].remote else {
+        return Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: filter.clone(), extra: extra.clone() }
+    }
+    let rt: RemoteTable = rt_v.clone()
+    let .Some(am) = rt.adbc.clone() else {
+        return Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: filter.clone(), extra: extra.clone() }
+    }
+    let raw_est: f64 = if rt.estimated_rows is .Some(n) { std.num.max(n.to_f64(), 1.0) } else { DEFAULT_ADBC_ROWS }
+
+    // `adbc_query(catalog, sql)`: run verbatim, never wrap, push filters, or push limits.
+    if am.raw_sql is .Some(raw_sql) {
+        let field_to_id: Vec<u64> = []
+        let rem_fields: Vec<u64> = []
+        for fidx in 0..rt.types.len() {
+            rem_fields.push(fidx)
+            let found: Option<u64> = .None
+            for i in 0..ids.len() {
+                if fields[i] == fidx { found = .Some(ids[i]); break }
+            }
+            if found is .None {
+                for (eid, ef) in extra {
+                    if ef == fidx { found = .Some(eid); break }
+                }
+            }
+            let cid: u64 = match found {
+                .Some(id) => id,
+                .None => {
+                    let cname: str = if fidx < am.col_names.len() { am.col_names[fidx].clone() } else { "c$fidx" }
+                    alloc_frag_column(mut fc, cname, rt.types[fidx], rt.shapes)
+                }
+            }
+            field_to_id.push(cid)
+        }
+        let col_hdr: str = encode_column_types_header(rt.said)
+        let meta = AdbcRemoteMeta {
+            vendor: am.vendor.clone(),
+            from_path: "",
+            col_exprs: [],
+            col_types: rt.types.clone(),
+            converted: am.converted.clone(),
+            source_types: am.source_types.clone(),
+            base_conds: [],
+            limit: .None,
+            column_types_header: move col_hdr,
+            is_raw: true,
+        }
+        let bare = Plan.Scan { table: table, ids: field_to_id.clone(), fields: move rem_fields, filter: [], extra: [] }
+        let est: f64 = if filter.len() > 0 { std.num.max(raw_est * 0.2, 1.0) } else { raw_est }
+        let cur: Plan = Plan.Remote {
+            server: rt.mount.clone(),
+            sql: raw_sql.clone(),
+            ids: field_to_id.clone(),
+            ordered: false,
+            estimate: est,
+            raw: raw_est,
+            subplan: .Some(Box.new(move bare)),
+            bundled: [],
+            opaque: [],
+            adbc: .Some(move meta),
+        }
+        if filter.len() > 0 {
+            cur = Plan.Filter { input: move cur, all: filter.clone() }
+        }
+        if field_to_id != ids {
+            let items: Vec<(u64, exec.Ex)> = [(ids[i], exec.Ex.col(field_to_id[fields[i]], fc.columns[ids[i]].typ)) for i in 0..ids.len()]
+            cur = Plan.Project { input: move cur, items: move items }
+        }
+        return cur
+    }
+
+    // Regular attached ADBC table: flat SELECT cols FROM path [WHERE conds] [LIMIT n].
+    let dialect: Dialect = dialect_for_vendor(am.vendor)
+    let rem_ids: Vec<u64> = []
+    let rem_fields: Vec<u64> = []
+    for i in 0..ids.len() {
+        if !rem_ids.contains(ids[i]) {
+            rem_ids.push(ids[i])
+            rem_fields.push(fields[i])
+        }
+    }
+    let filter_need: Vec<u64> = []
+    for f in filter { f.columns(mut filter_need) }
+    for (eid, ef) in extra {
+        if filter_need.contains(eid) && !rem_ids.contains(eid) {
+            rem_ids.push(eid)
+            rem_fields.push(ef)
+        }
+    }
+    let empty_select_one: bool = false
+    if rem_ids.len() == 0 {
+        if pick_cheap_adbc_column(rt.types, am.unsupported, am.read_casts) is .Some(cheap) {
+            let cname: str = if cheap < am.col_names.len() { am.col_names[cheap].clone() } else { "c$cheap" }
+            let dummy: u64 = alloc_frag_column(mut fc, cname, rt.types[cheap], rt.shapes)
+            rem_ids.push(dummy)
+            rem_fields.push(cheap)
+        } else {
+            let dummy: u64 = alloc_frag_column(mut fc, "c0", .Int, [])
+            rem_ids.push(dummy)
+            empty_select_one = true
+        }
+    }
+
+    let col_exprs: Vec<str> = []
+    let col_types: Vec<exec.Type> = []
+    let col_conv: Vec<bool> = []
+    let col_srcs: Vec<str> = []
+    let col_said: Vec<str> = []
+    let id_to_field: Vec<(u64, u64)> = []
+    if empty_select_one {
+        col_exprs.push("1")
+        col_types.push(.Int)
+        col_conv.push(true)
+        col_srcs.push("")
+        col_said.push("BIGINT")
+    } else {
+        for i in 0..rem_ids.len() {
+            let fidx: u64 = rem_fields[i]
+            id_to_field.push((rem_ids[i], fidx))
+            let raw_name: str = if fidx < am.col_names.len() { am.col_names[fidx].clone() } else { "" }
+            let quoted: str = dialect_quote_ident(dialect, raw_name) ?? "\"$raw_name\""
+            let read_cast: str = if fidx < am.read_casts.len() { am.read_casts[fidx].trim().clone() } else { "" }
+            let col_expr: str = if read_cast.len() > 0 && valid_adbc_read_cast(read_cast) { "CAST($quoted AS $read_cast)" } else { move quoted }
+            col_exprs.push(move col_expr)
+            col_types.push(if fidx < rt.types.len() { rt.types[fidx] } else { .Text })
+            col_conv.push((fidx < am.converted.len() && am.converted[fidx]) || read_cast.len() > 0)
+            col_srcs.push(if fidx < am.source_types.len() { am.source_types[fidx].clone() } else { "" })
+            col_said.push(if fidx < rt.said.len() { rt.said[fidx].clone() } else { "VARCHAR" })
+        }
+    }
+
+    let base_conds: Vec<str> = if empty_select_one { [] } else { adbc_filter_to_sql(dialect, rt, am, id_to_field, filter) }
+    let push_limit: Option<u64> = if filter.len() == 0 && dialect.limit != .None { limit } else { .None }
+    let sql: str = format_adbc_select(dialect, col_exprs, am.sql_path, base_conds, push_limit)
+    let col_hdr: str = encode_column_types_header(col_said)
+    let est: f64 = if filter.len() > 0 { std.num.max(raw_est * 0.2, 1.0) } else { raw_est }
+    if push_limit is .Some(n) { est = std.f64.min(est, n.to_f64()) }
+
+    let meta = AdbcRemoteMeta {
+        vendor: am.vendor.clone(),
+        from_path: am.sql_path.clone(),
+        col_exprs: move col_exprs,
+        col_types: move col_types,
+        converted: move col_conv,
+        source_types: move col_srcs,
+        base_conds: move base_conds,
+        limit: push_limit,
+        column_types_header: move col_hdr,
+        is_raw: false,
+    }
+    let bare = Plan.Scan { table: table, ids: rem_ids.clone(), fields: move rem_fields, filter: [], extra: [] }
+    let cur: Plan = Plan.Remote {
+        server: rt.mount.clone(),
+        sql: move sql,
+        ids: rem_ids.clone(),
+        ordered: false,
+        estimate: est,
+        raw: raw_est,
+        subplan: .Some(Box.new(move bare)),
+        bundled: [],
+        opaque: [],
+        adbc: .Some(move meta),
+    }
+    // Invariant: every pushed condition is ALWAYS re-checked locally.
+    if filter.len() > 0 {
+        cur = Plan.Filter { input: move cur, all: filter.clone() }
+    }
+    if rem_ids != ids {
+        let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, fc.columns[id].typ)) for id in ids]
+        cur = Plan.Project { input: move cur, items: move items }
+    }
+    cur
+}
+
+/// Recursively extracts maximal single-server fragments (and individual ADBC leaf scans) from `p`.
 priv fn extract_node(mut fc: FragCtx, p: Plan) -> Plan {
     // Secure view barrier: never merge across it, but DO extract fragments inside it.
     if p is .Secure { name, input } {
         return Plan.Secure { name: name.clone(), input: extract_node(mut fc, input) }
+    }
+    // Re-extract ADBC filter after `Op.Param` scalar subqueries have been substituted with constants.
+    if p is .Filter { input: .Remote { adbc: .Some(meta), subplan: .Some(sub), .. }, all } && !meta.is_raw && meta.limit is .None {
+        if sub.view() is .Scan { table, ids, fields, .. } && is_adbc_table(fc.tables, table) {
+            return extract_adbc_scan(mut fc, table, ids.clone(), fields.clone(), all.clone(), [], .None)
+        }
+    }
+    // Push bare `LIMIT` (no `ORDER BY`) directly onto an unfiltered ADBC scan while keeping the local `Sort`.
+    if p is .Sort { input, keys, limit: .Some(n), offset } && keys.len() == 0 {
+        let lim: u64 = std.u64.saturating_add(n, offset)
+        if input is .Scan { table, ids, fields, filter, extra } && filter.len() == 0 && is_adbc_table(fc.tables, table) {
+            let leaf: Plan = extract_adbc_scan(mut fc, table, ids.clone(), fields.clone(), [], extra.clone(), .Some(lim))
+            return Plan.Sort { input: move leaf, keys: [], limit: .Some(n), offset: offset }
+        }
+        if input is .Project { input: inner, items } {
+            if inner is .Scan { table, ids, fields, filter, extra } && filter.len() == 0 && is_adbc_table(fc.tables, table) {
+                let leaf: Plan = extract_adbc_scan(mut fc, table, ids.clone(), fields.clone(), [], extra.clone(), .Some(lim))
+                let proj = Plan.Project { input: move leaf, items: items.clone() }
+                return Plan.Sort { input: move proj, keys: [], limit: .Some(n), offset: offset }
+            }
+        }
+    }
+    // Individual ADBC scan leaf (never grouped across joins, aggregates, windows, or sorts).
+    if p is .Scan { table, ids, fields, filter, extra } && is_adbc_table(fc.tables, table) {
+        return extract_adbc_scan(mut fc, table, ids.clone(), fields.clone(), filter.clone(), extra.clone(), .None)
     }
     // Check if the entire subtree `p` belongs to one server `S`.
     let own: Owner = plan_owner(p, fc.tables, fc.shared_owner)
@@ -729,9 +979,10 @@ priv fn extract_region(mut fc: FragCtx, reg: Region) -> Plan {
 }
 
 /// Attempts to push an early aggregate (created by `grouped_early` in `early.blood`) into a `Plan.Remote` leaf.
+/// Never pushes aggregates into attached ADBC fragments.
 priv fn try_push_agg_into_remote(r: Runner, p: Plan) -> Plan {
     match p {
-        .Aggregate { input: .Remote { server, subplan: .Some(sub), bundled, .. }, agg } => {
+        .Aggregate { input: .Remote { server, subplan: .Some(sub), bundled, adbc: .None, .. }, agg } => {
             let names: Vec<Option<Vec<str>>> = names_for_server(r.tables, server)
             let cand = Plan.Aggregate { input: sub.view().to_owned(), agg: agg.clone() }
             if plan_sql_with_ctes_opaque(cand, r.columns, r.tables, names, r.shared, bundled) is .Ok((sql, opaque)) {
@@ -960,22 +1211,43 @@ priv fn build_remote_key_conds(r: Runner, ids: Vec<u64>, opaque: Vec<bool>, ks: 
 
 /// Lowers `Plan.Remote` into a streaming `Pipe` backed by `Draft.Remote`, applying dynamic join-key pushdown from `ks`.
 priv fn lower_remote(mut r: Runner, p: Plan, ks: Vec<Keys>, _pool: objstore.Pool) -> Pipe needs { std.sys.Fs } fails { exec.Error } {
-    let .Remote { server, sql, ids, ordered, opaque, .. } = p else { return Pipe { source: .One, steps: [] } }
+    let .Remote { server, sql, ids, ordered, opaque, adbc, .. } = p else { return Pipe { source: .One, steps: [] } }
     let .Some(ep) = endpoint_for(r.remotes, server) else {
         fail wrong("attached server $server is not connected for this query")
     }
-    let (empty, conds, keys_count): (bool, Vec<str>, u64) = build_remote_key_conds(r, ids, opaque, ks)?
-    if empty {
-        return short_circuit_remote_empty(mut r, ids, ep.mount, sql)
-    }
     let final_sql: str = sql.clone()
     let keys_sent: bool = false
-    if conds.len() > 0 {
-        let proj: Vec<str> = ["\"_f\".\"c$i\" AS \"c$i\"" for i in 0..ids.len()]
-        let wrapped: str = "SELECT ${std.text.join(proj, ", ")} FROM ($sql) AS \"_f\" WHERE ${std.text.join(conds, " AND ")}"
-        if wrapped.len() <= MAX_SQL_LEN {
-            final_sql = move wrapped
-            keys_sent = true
+    let keys_count: u64 = 0
+    let col_types_hdr: str = ""
+    if adbc is .Some(meta) {
+        col_types_hdr = meta.column_types_header.clone()
+        let (empty, conds, kc): (bool, Vec<str>, u64) = build_adbc_key_conds(r, ids, meta, ks)?
+        if empty {
+            return short_circuit_remote_empty(mut r, ids, ep.mount, sql)
+        }
+        if conds.len() > 0 && !meta.is_raw && meta.limit is .None {
+            let all_conds: Vec<str> = meta.base_conds.clone()
+            all_conds.append_cloned(conds)
+            let rebuilt: str = format_adbc_select(dialect_for_vendor(meta.vendor), meta.col_exprs, meta.from_path, all_conds, meta.limit)
+            if rebuilt.len() <= MAX_SQL_LEN {
+                final_sql = move rebuilt
+                keys_sent = true
+                keys_count = kc
+            }
+        }
+    } else {
+        let (empty, conds, kc): (bool, Vec<str>, u64) = build_remote_key_conds(r, ids, opaque, ks)?
+        if empty {
+            return short_circuit_remote_empty(mut r, ids, ep.mount, sql)
+        }
+        if conds.len() > 0 {
+            let proj: Vec<str> = ["\"_f\".\"c$i\" AS \"c$i\"" for i in 0..ids.len()]
+            let wrapped: str = "SELECT ${std.text.join(proj, ", ")} FROM ($sql) AS \"_f\" WHERE ${std.text.join(conds, " AND ")}"
+            if wrapped.len() <= MAX_SQL_LEN {
+                final_sql = move wrapped
+                keys_sent = true
+                keys_count = kc
+            }
         }
     }
     let types: Vec<exec.Type> = [r.columns[id].typ for id in ids]
@@ -991,6 +1263,7 @@ priv fn lower_remote(mut r: Runner, p: Plan, ks: Vec<Keys>, _pool: objstore.Pool
         ordered: ordered,
         max_streams: ep.max_streams,
         sql_types: true,
+        column_types: move col_types_hdr,
         keys_sent: keys_sent,
         keys_count: if keys_sent { keys_count } else { 0 },
     }
