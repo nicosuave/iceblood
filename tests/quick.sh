@@ -73,6 +73,7 @@ ducklake/hostile.py
 ducklake/writes.py 1 25
 ducklake/writes.py 3 25 --mixed
 ducklake/writers.py 1 10
+ducklake/transactions.py
 mcp/pipe.py 1 8 2
 pgwire/run.py
 pgwire/differential.py

@@ -32,6 +32,9 @@ with `--duckdb` beside two of DuckDB's. It takes the same servers.
 python3 writers.py ./iceblood 1 20 --mysql 'host=127.0.0.1 port=3306 user=root password=..'
 ```
 
+`transactions.py ICEBLOOD` holds transactions over several tables open in an iceblood server while other processes write to the catalog, and has
+DuckDB read what they commit. It takes the same servers.
+
 `live.py ICEBLOOD` reads a catalog while DuckDB commits to it, with SQLite's rollback journal, with its write-ahead log and on PostgreSQL.
 Each snapshot has 10 rows in succession, so an answer that mixes two of them shows.
 
