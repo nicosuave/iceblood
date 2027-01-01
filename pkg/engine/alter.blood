@@ -1,7 +1,11 @@
 /// `ALTER TABLE`, `DROP`, and schemas.
 namespace engine
 
-priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+/// How often a change of columns is worked out again because other writers changed the table.
+priv const ALTER_TRIES: u64 = 20
+
+/// Runs `ALTER TABLE`, for the time `tries` after 0 if other writers were faster.
+priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake: Lake, pool: objstore.Pool, tries: u64 = 0) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     // DuckDB takes ALTER TABLE for views too.
     if a is .RenameTable { to } { if (find_view(name, mut lake, pool) catch { x => fail stopped_or(x, pool) }) is .Some(_) { return rename_view(name, absent, to, false, mut lake, pool)? } }
     let there: Option<ledger.Open> = found_table(name, mut lake, pool)?
@@ -41,7 +45,7 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
             let own: Vec<str> = if column_called(o, c) is .Some(f) { ["${iceberg.RULE_KEY}$r" for r in rules_with(o, f)?] } else { [] }
             own.append_cloned(generated_with(o, c, cascade)?)
             if c.contains(".") { rules_of_struct(o, c)? }
-            evolved(o, .Drop { name: c.clone(), props: own }, false, mut lake, pool)?
+            if !evolved_as_seen(o, .Drop { name: c.clone(), props: own }, tries, mut lake, pool)? { return alter(j, name, absent, a, mut lake, pool, tries + 1)? }
         }
         .AddConstraint { constraint, absent: unless } => {
             if unless && o.table.rules.any(|r: tabular.Rule| -> bool { std.text.eq_ignore_ascii_case(r.name, constraint.name) }) { return }
@@ -94,13 +98,16 @@ priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake:
                             for x in o.table.lookups { if x.read.any(|r: (i32, str)| -> bool { r.0 == of.id }) { unindexed(o, of)? } }
                         }
                     }
-                    evolved(o, .Retype { name: c.clone(), typ: t.clone() }, false, mut lake, pool)?
-                    let .Some(f) = whole else { return }
-                    for (key, now) in [ledger.collation_prop(f.id, if text.len() > 0 { text[0] } else { "" }), ledger.type_prop(f.id, if own.len() > 0 { own[0] } else { "" })] {
-                        if o.prop(key, "") == now { continue }
-                        o = open_target(name, mut lake, pool)?
-                        evolved(o, if now.len() > 0 { .SetProps { items: [(key.clone(), now.clone())] } } else { .RemoveProps { keys: [key.clone()] } }, false, mut lake, pool)?
+                    let (props, gone): (Vec<(str, str)>, Vec<str>) = ([], [])
+                    if whole is .Some(f) {
+                        for (key, now) in [ledger.collation_prop(f.id, if text.len() > 0 { text[0] } else { "" }), ledger.type_prop(f.id, if own.len() > 0 { own[0] } else { "" })] {
+                            if o.prop(key, "") == now { continue }
+                            if now.len() > 0 { props.push((key.clone(), now.clone())) } else { gone.push(key.clone()) }
+                        }
                     }
+                    let told: bool = props.len() + gone.len() > 0
+                    if !evolved_as_seen(o, .Retype { name: c.clone(), typ: t.clone(), props: props, gone: gone }, tries, mut lake, pool)? { return alter(j, name, absent, a, mut lake, pool, tries + 1)? }
+                    if told { tell_writers(name, mut lake, pool)? }
                     return
                 }
             }
@@ -364,11 +371,26 @@ priv fn column_called(o: ledger.Open, name: str) -> Option<tabular.Field> {
     .None
 }
 
-priv fn evolved(o: ledger.Open, e: ledger.Edit, pinned: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+priv fn evolved(o: ledger.Open, e: ledger.Edit, pinned: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } { evolved_on(o, e, if pinned { .Rows } else { .Nothing }, mut lake, pool)? }
+
+priv fn evolved_on(o: ledger.Open, e: ledger.Edit, on: ledger.Grounds, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
     check_commit_own(lake, o.name)?
     let t: ledger.Open = o.clone()
-    ledger.evolve(mut t, e, pinned, mut lake.rest, pool) catch { x => fail ledger_error(x) }
+    ledger.evolve(mut t, e, on, mut lake.rest, pool) catch { x => fail ledger_error(x) }
     lake.keep(t)
+}
+
+/// The same for a change that goes by the constraints, indexes, triggers, partitions and order that `o` has. Returns false if other writers
+/// changed the table since, after a pause, for it to be worked out again.
+priv fn evolved_as_seen(o: ledger.Open, e: ledger.Edit, tries: u64, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+    check_commit_own(lake, o.name)?
+    let t: ledger.Open = o.clone()
+    let done: Result<(), ledger.LedgerError> = try ledger.evolve(mut t, e, .Table, mut lake.rest, pool)
+    match done {
+        .Ok(_) => { lake.keep(t); true }
+        .Err(.Conflict { .. }) if tries + 1 < ALTER_TRIES => { ledger.wait_turn() catch { x => fail ledger_error(x) }; false }
+        .Err(x) => fail ledger_error(x),
+    }
 }
 
 /// Refuses unless every row of `o` has a value in `column`, which the refusal calls `shown` if that says anything.
