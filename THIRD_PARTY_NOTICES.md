@@ -27,7 +27,7 @@ notebook also with `abi`, `ansi`, `color`, `gpu`, `html`, `md`, `motion` and `ui
 | `std/text/f32.blood`, `f64.blood` | [Dragonbox](https://github.com/jk-jeon/dragonbox) | Copyright 2020-2025 Junekey Jeon | [Boost 1.0](#boost-software-license) |
 | `std/math/special.blood`, `exp.blood`, `trig.blood`, `atan.blood` | [FDLIBM](https://www.netlib.org/fdlibm/) | Copyright (C) 1993, 2004 by Sun Microsystems, Inc. All rights reserved. | [FDLIBM](#fdlibm-license) |
 | `std/unicode.blood`, `std/text/norm_data.blood`, `std/url/idna/data.blood` | Unicode Character Database | Copyright © 1991-2026 Unicode, Inc. | [Unicode V3](#unicode-license-v3) |
-| `pkg/brotli` | [Brotli](https://github.com/google/brotli)'s static dictionary | Copyright (c) the Brotli Authors | [MIT](#mit-license) |
+| `pkg/brotli` | [Brotli](https://github.com/google/brotli)'s static dictionary | Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors | [MIT](#mit-license) |
 | `compiler/llvm/runtime/wasm_math.blood`, only in WebAssembly | [musl](https://musl.libc.org/)'s `fmaf.c`, `fmod.c` | Copyright © 2005-2020 Rich Felker, et al. | [MIT](#mit-license) |
 | `pkg/ui/tokens/kitty.blood`, only in the notebook | [Ghostty](https://github.com/ghostty-org/ghostty) | Copyright (c) Mitchell Hashimoto and Ghostty contributors | [MIT](#mit-license) |
 
