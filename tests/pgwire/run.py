@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_SUITES = ["extended", "multistatement", "codecs", "copy", "faults", "sessions"]
+DEFAULT_SUITES = ["extended", "multistatement", "codecs", "copy", "faults", "sessions", "outcomes"]
 
 
 def main():

@@ -52,8 +52,13 @@ class Server(ThreadingHTTPServer):
     request_queue_size=128
     def handle_error(self,*_): # a page that goes away resets its connections
         if not isinstance(sys.exc_info()[1],ConnectionError): super().handle_error(*_)
+def small_stack():
+    # WebKit's workers have 512 KB of stack on macOS, and on Linux what the process allows, usually 8 MB. Playwright's driver and the
+    # browser inherit the limit, so this comes before them.
+    if os.environ.get('BROWSER')=='webkit' and sys.platform=='linux': import resource; resource.setrlimit(resource.RLIMIT_STACK,(512<<10,resource.getrlimit(resource.RLIMIT_STACK)[1]))
 def start():
-    s=Server(('127.0.0.1',0),Files); threading.Thread(target=s.serve_forever,daemon=True).start(); return f'http://localhost:{s.server_port}'
-def page(pw,here):
-    exe=os.environ.get('CHROMIUM') or ('/opt/pw-browsers/chromium' if os.path.exists('/opt/pw-browsers/chromium') else None)
-    p=pw.chromium.launch(executable_path=exe).new_page(); p.goto(here+'/'); return p
+    small_stack(); s=Server(('127.0.0.1',0),Files); threading.Thread(target=s.serve_forever,daemon=True).start(); return f'http://localhost:{s.server_port}'
+def browser(pw):
+    if os.environ.get('BROWSER') in ('webkit','firefox'): return getattr(pw,os.environ['BROWSER']).launch()
+    return pw.chromium.launch(executable_path=os.environ.get('CHROMIUM') or ('/opt/pw-browsers/chromium' if os.path.exists('/opt/pw-browsers/chromium') else None))
+def page(pw,here): p=browser(pw).new_page(); p.goto(here+'/'); return p
