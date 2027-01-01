@@ -27,6 +27,7 @@ cp "$repo"/apps/notebook/workspace/{workspace.blood,package.lock} "$work/window/
 )
 
 cp "$web"/js/* "$repo"/apps/web/js/{errors,host,session}.js "$web/nyc taxi.sql" "$web/sample.json" "$out/"
-cp "$ICEBLOOD_WASM" "$out/iceblood.wasm"
+gzip -9nc "$ICEBLOOD_WASM" > "$out/iceblood.wasm.gz"   # engine.js unpacks it
+rm -f "$out/iceblood.wasm"
 mv "$work/window.wasm" "$out/"
 chmod 644 "$out"/*
