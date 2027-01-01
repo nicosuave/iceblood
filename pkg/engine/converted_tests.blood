@@ -1,0 +1,228 @@
+/// Comparisons and top-N keys of conversions, against the same queries without the rewrite and with the filter hidden from the scan.
+namespace engine
+
+/// The plan of `text` once statistics are read, or "" if [[with_stored_columns]] leaves it as it was.
+priv fn on_stored_plan(dir: str, text: str) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2) catch { e => return "failed: $e" }
+    defer pool.close()
+    let lake: Lake = Lake.folder(dir)
+    let p: Prepared = prepare(text, mut lake, pool, scan.ScanOptions { workers: 2 }) catch { e => return "failed: $e" }
+    let stats: Vec<TableStats> = read_stats(p.statement, p.tables, pool, true) catch { e => return "failed: $e" }
+    let .Some(s) = with_stored_columns(p.statement, p.tables, stats) else { return "" }
+    let out: Vec<str> = []
+    s.plan.describe(0, mut out)
+    std.text.join(out, "\n")
+}
+
+priv fn is_rewritten(dir: str, text: str) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let plan: str = on_stored_plan(dir, text)
+    plan.len() > 0 && !plan.starts_with("failed")
+}
+
+/// The filter of a scan of `from` under `cond`, or "" if it stays as it was.
+priv fn stored_filter(dir: str, from: str, cond: str) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } { on_stored_plan(dir, "select count(*) from $from where $cond") }
+
+/// What `text` gives, or "failed". Which value an error names depends on the worker that gets to one first.
+priv fn outcome(dir: str, text: str, off: u64) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    let rows: Vec<str> = told_in(dir, text, off) catch {
+        Error.Query { .. } | Error.Overflow { .. } | Error.Value { .. } => return "failed"
+        _ => ?,
+    }
+    std.text.join(rows, "\n")
+}
+
+/// Integer types with their least and greatest values.
+priv const WHOLE_TYPES: [(str, i64, i64); 7] = [
+    ("tinyint", -128, 127), ("smallint", -32768, 32767), ("integer", -2147483648, 2147483647), ("bigint", -9223372036854775807, 9223372036854775807),
+    ("utinyint", 0, 255), ("usmallint", 0, 65535), ("uinteger", 0, 4294967295),
+]
+
+/// Conversions of `X`, and what is added to a constant of their type to miss an image by little.
+priv const CONVERSIONS: [(str, str); 26] = [
+    ("date '1970-01-01' + X::integer", "D"), ("X::integer + date '2000-02-29'", "D"), ("date '1970-01-01' - X::integer", "D"),
+    ("epoch_ms(X * 1000)", "T"), ("epoch_ms(X::bigint * 1000)", "T"), ("epoch_ms(X)", "T"), ("epoch_ms(X::bigint * -60000)", "T"), ("epoch_ms(X::bigint * 1000)::date", "D"),
+    ("make_timestamp(X::bigint * 1000000)", "T"), ("make_timestamp(X)", "T"), ("make_timestamp_ms(X)", "T"), ("make_timestamp_ns(X)", "N"),
+    ("to_timestamp(X)", "T"), ("to_timestamp(X / 1000)", "T"), ("X::bigint", "I"), ("X::bigint + 7", "I"), ("100 - X", "I"), ("-X", "I"), ("X::bigint * 3 - 5", "I"),
+    ("X::bigint * -3", "I"), ("X // 7", "I"), ("X::bigint // -3", "I"), ("X::double", "I"), ("X / 4", "I"), ("X::decimal(20, 2)", "I"), ("X * 1.5", "I"),
+]
+
+/// `part` is the file, as those of a table with `narrow` values have different ones, so that a filter may want only some.
+priv fn random_value(mut t: std.Tape, least: i64, most: i64, narrow: bool, part: u64) -> i64 {
+    if narrow { return std.num.clamp(t.pick(20).to_i64() * 3 + part.to_i64() * 50 - 30, least, most) }
+    match t.pick(8) {
+        0 => least,
+        1 => most,
+        2 => least + 1,
+        3 => most - 1,
+        4 => std.num.clamp(0 - t.pick(3).to_i64(), least, most),
+        5 => std.num.clamp(1_372_636_800 + t.pick(100_000).to_i64(), least, most),
+        _ => std.num.clamp(t.pick(200).to_i64() - 60, least, most),
+    }
+}
+
+/// A constant close to the image of a value, on it or on neither side of it, or far from all of them.
+priv fn random_constant(mut t: std.Tape, f: str, kind: str, typ: str, least: i64, most: i64, narrow: bool) -> str {
+    if t.pick(12) == 0 {
+        return match kind {
+            "D" => ["date 'infinity'", "date '-infinity'", "date '9999-12-31'", "null::date", "date '0001-01-01'"][t.pick(5)].clone(),
+            "T" | "N" => ["'infinity'::timestamptz", "timestamp '-infinity'", "timestamp '9999-12-31'", "null::timestamp", "date '2013-07-04'"][t.pick(5)].clone(),
+            _ => ["1e300", "'nan'::double", "'-infinity'::double", "null::integer", "9223372036854775807", "-9223372036854775808"][t.pick(6)].clone(),
+        }
+    }
+    let image: str = "(${f.replace("X", "(${random_value(mut t, least, most, narrow, t.pick(3))})::$typ")})"
+    match kind {
+        "D" => "$image + ${t.pick(3).to_i64() - 1}",
+        "T" => "$image + interval '${t.pick(3).to_i64() - 1} microsecond'",
+        "N" => image,
+        _ => "$image${["", "", " + 1", " - 1", " + 0.5"][t.pick(5)]}",
+    }
+}
+
+priv fn random_condition(mut t: std.Tape, f: str, kind: str, typ: str, least: i64, most: i64, narrow: bool) -> str {
+    let of: str = "(${f.replace("X", "x")})"
+    let a: str = random_constant(mut t, f, kind, typ, least, most, narrow)
+    let b: str = random_constant(mut t, f, kind, typ, least, most, narrow)
+    let c: str = random_constant(mut t, f, kind, typ, least, most, narrow)
+    let one: str = match t.pick(14) {
+        0 => "$of between $a and $b",
+        1 => "$of not between $a and $b",
+        2 => "$of in ($a, $b, $c)",
+        3 => "$of not in ($a, $b, $c)",
+        4 => "$of is null",
+        5 => "$of is not null",
+        6 => "$of is distinct from $a",
+        7 => "$of is not distinct from $a",
+        k => {
+            let op: str = ["=", "<>", "<", "<=", ">", ">="][k - 8]
+            if t.pick(2) == 0 { "$of $op $a" } else { "$a $op $of" }
+        }
+    }
+    match t.pick(6) {
+        0 => "not ($one)",
+        1 => "($one or id % 5 = 0)",
+        2 => "(not ($one) and id % 3 <> 0)",
+        _ => one,
+    }
+}
+
+@timeout(secs: 120)
+test "conversions of every integer type are compared and sorted as without the rewrite"(seed: u64) {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let off: u64 = scan.shortcut_bit("plainly") ?? 0
+        let t: std.Tape = std.tape.fresh(seed)
+        let (rewritten, sorted): (u64, u64) = (0, 0)
+        let wrong: Vec<str> = []
+        for turn in 0..4u64 {
+            let (typ, least, most) = WHOLE_TYPES[(seed * 4 + turn) % 7]
+            let narrow: bool = t.pick(3) > 0
+            let from: str = "t$turn"
+            for file in 0..3u64 {
+                let rows: Vec<str> = []
+                for i in 0..40u64 { rows.push("(${file * 40 + i}, ${if t.pick(9) == 0 { "null" } else { "(${random_value(mut t, least, most, narrow, file)})" }}::$typ)") }
+                // An Iceberg table, or plain files whose footers have the bounds.
+                let values: str = "select * from (values ${std.text.join(rows, ", ")}) v(id, x)"
+                if turn % 2 == 0 {
+                    if file == 0 { told_in(d, "create table $from (id bigint, x $typ)")? }
+                    told_in(d, "insert into $from $values")?
+                } else { told_in(d, "copy ($values) to '$d/$from-$file.parquet'")? }
+            }
+            if turn % 2 == 1 { from = "'$d/$from-*.parquet'" }
+            for _ in 0..25 {
+                let (f, kind) = CONVERSIONS[t.pick(26)]
+                let cond: str = random_condition(mut t, f, kind, typ, least, most, narrow)
+                let q: str = "select count(*), sum(id), min(x), max(x) from $from where $cond"
+                let (now, before): (str, str) = (outcome(d, q, 0)?, outcome(d, q, off)?)
+                if now != before { wrong.push("$q\n$now\n$before") }
+                // Nothing can be skipped by this one, so that every row's failure is seen.
+                let all: str = outcome(d, "select count(*) filter ($cond), sum(id) filter ($cond), min(x) filter ($cond), max(x) filter ($cond) from $from", off)?
+                if all != "failed" && now != all { wrong.push("$q\n$now\n$all") }
+                if is_rewritten(d, q) { rewritten += 1 }
+                let by: str = "${f.replace("X", "x")} ${["asc", "desc"][t.pick(2)]} nulls ${["first", "last"][t.pick(2)]}"
+                let top: str = "select id, x from $from order by $by, id limit ${t.pick(30) + 1} offset ${t.pick(3) * 7}"
+                let (one, two): (str, str) = (outcome(d, top, 0)?, outcome(d, top, off)?)
+                if one != two { wrong.push("$top\n$one\n$two") }
+                if is_rewritten(d, top) { sorted += 1 }
+            }
+        }
+        assert wrong == []
+        assert rewritten > 10 && sorted > 10
+    }
+}
+
+test "comparisons of conversions become ones of the stored column" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        told_in(d, "create table t as select (15887 + range % 31)::usmallint as day, 1372636800 + range * 977 % 2678400 as second, 's' || range as s from range(5000)")?
+        let date: str = "date '1970-01-01' + day::integer"
+        let time: str = "epoch_ms(second * 1000)"
+        // `#0` is the day, and `#1` the second.
+        let cases: Vec<(str, str)> = [
+            ("$date = '2013-07-04'", "Op.Eq(#0, 15890)"),
+            ("$date between '2013-07-01' and '2013-07-31'", "Op.LessEq(15887, #0) and Op.LessEq(#0, 15917)"),
+            ("$date in ('2013-07-04', '2013-07-06', '1999-01-01')", "Op.In(#0, 15890, 15892)"),
+            ("$date <> '1999-01-01'", "Op.LessEq(15887, #0)"),
+            ("$date is null", "Op.IsNull(#0)"),
+            // Between two seconds, and at one.
+            ("$time < timestamp '2013-07-04 00:00:00.5'", "Op.LessEq(#1, 1372896000)"),
+            ("$time < timestamp '2013-07-04'", "Op.LessEq(#1, 1372895999)"),
+            ("timestamp '2013-07-04' <= $time", "Op.LessEq(1372896000, #1)"),
+            // One that falls.
+            ("epoch_ms(second * -1000) < timestamp '1926-07-01'", "Op.LessEq(1372896001, #1)"),
+            // All seconds of a day have its date.
+            ("$time::date = '2013-07-04'", "Op.LessEq(1372896000, #1) and Op.LessEq(#1, 1372982399)"),
+            ("to_timestamp(second) >= timestamptz '2013-07-04 00:00:00+00'", "Op.LessEq(1372896000, #1)"),
+        ]
+        for (cond, want) in cases { assert on_stored_plan(d, "select count(*) from t where $cond").ends_with("] $want") }
+        // None of these goes one way only.
+        for cond in ["day % 7 = 3", "day * 0 = 0", "second * 'nan'::double = 1"] { assert on_stored_plan(d, "select count(*) from t where $cond") == "" }
+        // The steps and the rows that they read are those of the stored column.
+        let v: str = "(select $date as d, $time as ts, epoch_ms(second * -1000) as back, * from t)"
+        for (one, two) in [
+            ("count(*) from $v where d between '2013-07-01' and '2013-07-31'", "count(*) from t where day between 15887 and 15917"),
+            ("count(*) from $v where d = '2013-07-04'", "count(*) from t where day = 15890"),
+            ("s from $v order by ts desc limit 3", "s from t order by second desc limit 3"),
+            ("s from $v order by back limit 3", "s from t order by second desc limit 3"),
+            ("s from $v where d = '2013-07-04' order by d, ts limit 3", "s from t where day = 15890 order by day, second limit 3"),
+        ] {
+            assert told_in(d, "select $one")? == told_in(d, "select $two")?
+            assert steps_in(d, "select $one")? == steps_in(d, "select $two")?
+            assert steps_in(d, "select $one", scan.shortcut_bit("plainly") ?? 0)? != steps_in(d, "select $two")?
+        }
+    }
+}
+
+test "files that the filter ruled out stay out when it is rewritten" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        told_in(d, "create table t (x bigint)")?
+        // Nothing in the last file passes, which alone has values past 199.
+        for from in [0u64, 100, 500] { told_in(d, "insert into t select range + $from from range(100)")? }
+        for (cond, want) in [("x - 596 <= -398 or 398 <= x - 596", "199"), ("not (700 - x between 1 and 501)", "199"), ("x + 1 <> 1 and x - 1 < 150", "150"), ("x + 1 = 151", "1"), ("x * 2 in (20, 30, 7)", "2")] {
+            assert is_rewritten(d, "select count(*) from t where $cond")
+            assert told_in(d, "select count(*) from t where $cond")? == [want.clone()]
+        }
+    }
+}
+
+test "a conversion that fails for a stored value goes on failing" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        told_in(d, "create table t as select * from (values (1, 5), (2, 9223372036854775), (3, null)) v(id, x)")?
+        for from in ["select id from (select id, epoch_ms(x * 1000) as ts from t)", "select id from (select id, date '1970-01-01' + x as ts from t)", "select id from (select id, (x * 2000)::integer as ts from t)"] {
+            let least: str = if from.contains("integer") { "0" } else { "'1970-01-01'" }
+            for rest in ["where ts >= $least", "where ts <> $least", "where ts is null", "where not ts < $least", "order by ts limit 1", "order by ts desc nulls last limit 1"] {
+                assert on_stored_plan(d, "$from $rest") == ""
+                assert outcome(d, "$from $rest", 0)? == "failed"
+            }
+        }
+        // Without the value that is too large nothing fails.
+        told_in(d, "create table u as select * from t where id <> 2")?
+        assert told_in(d, "select id from u where epoch_ms(x * 1000) >= '1970-01-01'")? == ["1"]
+        assert is_rewritten(d, "select id from u where epoch_ms(x * 1000) >= '1970-01-01'")
+    }
+}
