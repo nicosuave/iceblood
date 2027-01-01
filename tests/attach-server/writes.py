@@ -191,6 +191,8 @@ class FaultProxy:
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
 
+    def url(self): return f"http://127.0.0.1:{self.port}"
+
     def reset(self, mode=None, kill_cb=None):
         with self.lock:
             self.requests = []
@@ -353,12 +355,27 @@ class FaultProxy:
                     sock.sendall(resp)
                     return
 
-                if mode == "cut_commit" and is_commit:
+                if mode == "stall" and method == "POST" and path == "/v1/query":
+                    time.sleep(24)
+
+                if mode == "cut_write" and method == "POST" and path == "/v1/query" and fired == 0:
+                    # The server makes the change, and its answer gets lost.
+                    with self.lock:
+                        self.fault_fired += 1
+                    _ = self._forward_once(head_bytes + body)
+                    return
+
+                if is_commit and mode and mode.startswith("cut_commit"):
                     # Forward commit to server (so server commits once!), then cut connection so client gets 08007.
                     with self.lock:
                         self.fault_fired += 1
                     if fired == 0:
                         _ = self._forward_once(head_bytes + body)
+                    elif mode != "cut_commit":
+                        # Later requests get an answer that says nothing about the first.
+                        status, sqlstate = mode.split()[1:]
+                        payload = json.dumps({"error": {"message": "refused", "sqlstate": sqlstate}}).encode()
+                        sock.sendall(f"HTTP/1.1 {status} Refused\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode() + payload)
                     return
 
                 if mode == "kill_on_part1" and is_part1 and fired == 0:
@@ -1017,14 +1034,52 @@ def test_faults_limits_cancel_oldserver(tmp, local_dir):
             check(f"cutting proxy ({mode_name}) retries cleanly with exact rows", r.returncode == 0 and proxy.saw_upload() and "\n50\n" in rc.stdout, (proxy.requests, r.stderr, rc.stdout))
 
         # Cut on COMMIT -> client gets 08007 (unknown outcome) and rows appear ONCE (never twice!)
-        proxy.reset(mode="cut_commit")
-        r_cm = run_cli_stdin(f"""
-            ATTACH '{purl}' AS prod (TYPE iceblood);
-            SET VARIABLE base_cm = 900;
-            INSERT INTO prod.fp SELECT i + getvariable('base_cm'), 'once' FROM range(20) t(i);
-        """, ["--folder", local_dir])
-        rc_cm = run_cli(f"ATTACH '{durl}' AS prod (TYPE iceblood); SELECT count(*) FROM prod.fp WHERE id >= 900 AND id < 920;")
-        check("cut on COMMIT reports unknown outcome and never duplicates rows", r_cm.returncode != 0 and proxy.saw_upload() and ("lost" in r_cm.stderr.lower() or "unsure" in r_cm.stderr.lower() or "unknown" in r_cm.stderr.lower() or "08007" in r_cm.stderr) and "\n20\n" in rc_cm.stdout, (proxy.requests, r_cm.stderr, rc_cm.stdout))
+        unknown = "may or may not have been changed"
+        for n, mode_name in enumerate(["cut_commit", "cut_commit 409 55006", "cut_commit 503 55006", "cut_commit 401 28000", "cut_commit 403 42501", "cut_commit 429 53300"]):
+            for begin, end in (("", ""), ("BEGIN;", "COMMIT;")):
+                base_id = 900 + 100 * n + (50 if begin else 0)
+                proxy.reset(mode=mode_name)
+                r_cm = run_cli_stdin(f"""
+                    ATTACH '{purl}' AS prod (TYPE iceblood);
+                    SET VARIABLE base_cm = {base_id};
+                    {begin}
+                    INSERT INTO prod.fp SELECT i + getvariable('base_cm'), 'once' FROM range(20) t(i);
+                    {end}
+                """, ["--folder", local_dir])
+                rc_cm = run_cli(f"ATTACH '{durl}' AS prod (TYPE iceblood); SELECT count(*) FROM prod.fp WHERE id >= {base_id} AND id < {base_id + 20};")
+                check(f"{mode_name} {begin} reports unknown outcome and never duplicates rows", r_cm.returncode != 0 and proxy.saw_upload() and unknown in r_cm.stderr and "\n20\n" in rc_cm.stdout, (proxy.requests, r_cm.stderr, rc_cm.stdout))
+
+        # A source that gives no row for 24 s: the open transaction gets a statement meanwhile, or it could be evicted as idle.
+        run_cli(f"ATTACH '{durl}' AS prod (TYPE iceblood); CREATE TABLE prod.slow AS SELECT i AS id FROM range(1, 4) t(i); CREATE TABLE prod.ka (kind VARCHAR, id BIGINT);")
+        source, slow_runs = FaultProxy(srv["port"]), []
+        source.reset(mode="stall")
+        for kind, where in (("other server", ""), ("same server too", "WHERE id NOT IN (SELECT id FROM prod.ka WHERE kind = 'same server too')")):
+            target = FaultProxy(srv["port"])
+            p_slow = subprocess.Popen([BIN, "--no-init"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p_slow.stdin.write(f"""
+                ATTACH '{target.url()}' AS prod (TYPE iceblood);
+                ATTACH '{source.url()}' AS source (TYPE iceblood, READ_ONLY);
+                BEGIN;
+                INSERT INTO prod.ka VALUES ('{kind}', 0);
+                INSERT INTO prod.ka SELECT '{kind}', id FROM source.slow {where};
+                COMMIT;
+            """)
+            p_slow.stdin.close()
+            p_slow.stdin = None
+            slow_runs.append((kind, target, p_slow))
+        for kind, target, p_slow in slow_runs:
+            _, err = p_slow.communicate(timeout=120)
+            rows = run_cli(f"ATTACH '{durl}' AS prod (TYPE iceblood); SELECT sum(id + 1) FROM prod.ka WHERE kind = '{kind}';").stdout
+            first_part = next((i for i, (_, path, _) in enumerate(target.requests) if "/v1/upload/" in path), 0)
+            check(f"a transaction is kept alive before the first part ({kind})", p_slow.returncode == 0 and ("POST", "/v1/query", len("SELECT 1")) in target.requests[:first_part] and "\n10\n" in rows, (target.requests, err, rows))
+            target.stop()
+        source.stop()
+
+        # A write that commits by itself
+        proxy.reset(mode="cut_write")
+        r_cw = run_cli_stdin(f"ATTACH '{purl}' AS prod (TYPE iceblood);\nINSERT INTO prod.fp VALUES (5000, 'once');\n", ["--folder", local_dir])
+        rc_cw = run_cli(f"ATTACH '{durl}' AS prod (TYPE iceblood); SELECT count(*) FROM prod.fp WHERE id = 5000;")
+        check("cut on a write without a transaction reports unknown outcome", r_cw.returncode != 0 and unknown in r_cw.stderr and "\n1\n" in rc_cw.stdout, (proxy.requests, r_cw.stderr, rc_cw.stdout))
         check("no upload files left after cutting proxy tests", wait_no_upload_files(tdir) == 0, count_upload_files(tdir))
 
         # Kill server mid-upload (multi-part upload > 16 MB so batch splits and part 1 triggers SIGKILL).

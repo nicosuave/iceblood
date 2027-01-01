@@ -75,6 +75,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [tracing](tracing/README.md) | Profiles, and traces through a real OpenTelemetry Collector and past broken ones; what they cost |
 | [python](python/README.md) | The Python package: values, parameters, errors, Ctrl-C, transactions, crashes, forks and threads |
 | [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
+| [adbc-attach](adbc-attach) | Databases attached with `TYPE adbc` through real drivers: `attach.py BINARY` checks statements, errors and secrets, `typed.py BINARY [SEED [QUERIES]]` random filters and joins on columns of 20 types. Databases without a driver or server on the machine are skipped |
 | [history](history/README.md) | Earlier states of tables, and metadata tables, against PyIceberg |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 | [maintenance](maintenance/README.md) | Tables that iceblood has maintained, read by other engines |

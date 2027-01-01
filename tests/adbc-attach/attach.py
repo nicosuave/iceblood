@@ -406,6 +406,10 @@ def test_sqlite_driver(binary: str, drv_path: str, tmp: Path, quick: bool, seed:
         str(folder),
     )
     check("sqlite: untyped column WHERE u = 'textval'", rc == 0 and parse_csv_rows(out) == [["2", "textval"]], err or out)
+    # The driver spells a number by what else its batch holds: each of these gave another text for the same row once.
+    for where, want in [("id = 1", "42"), ("id IN (1, 2)", "42"), ("id IN (1, 3)", "42"), ("id = 3", "3.14"), ("id IN (2, 3)", "3.14"), ("id IN (3, 5)", "3.14")]:
+        rc, out, err = run_iceblood(binary, attach + f"\nSELECT u FROM sq.dyn_untyped WHERE {where} AND (u = '{want}' OR u IS NULL);", str(folder))
+        check(f"sqlite: untyped number has one spelling ({where})", rc == 0 and [want] in parse_csv_rows(out), err or out)
 
     # 5. Catalog introspection
     rc, out, err = run_iceblood(
@@ -887,6 +891,11 @@ def test_duckdb_driver(binary: str, drv_info: dict, tmp: Path, seed: int, diff_c
         CREATE TABLE d_empty (id BIGINT, name VARCHAR);
         CREATE TABLE d_mixed (id INT, u UNION(num INT, str VARCHAR), label VARCHAR);
         INSERT INTO d_mixed VALUES (1, 42, 'ok'), (2, 'hi', 'two');
+        CREATE TABLE d_types (id INT, seen TIMESTAMPTZ, ats TIMESTAMPTZ[], b BIT, big BIGNUM, tz TIMETZ, u UHUGEINT, bs BIT[], v FLOAT[3]);
+        INSERT INTO d_types VALUES
+            (1, '2024-03-31 02:30:00+02', ['1969-12-31 23:59:59.999999+00', NULL], '0101', '123456789012345678901234567890123456789012345', '12:00:00+02', 42, ['1', '00'], [1.5, 2, -3]),
+            (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+        CREATE TABLE d_huge AS SELECT 1 AS id, 340282366920938463463374607431768211455::UHUGEINT AS u;
     """)
     con.close()
 
@@ -946,6 +955,28 @@ def test_duckdb_driver(binary: str, drv_info: dict, tmp: Path, seed: int, diff_c
         env_extra=env_extra,
     )
     check("duckdb: SELECT * on unsupported column fails naming col & adbc_query", rc != 0 and "u" in err and "adbc_query" in err, f"rc={rc} out={out!r} err={err!r}")
+
+    # DuckDB calls its zone Etc/UTC or the like, and its Arrow export changes the values of BIT, BIGNUM, TIMETZ and UHUGEINT.
+    for zone in ["UTC", "Asia/Tokyo"]:
+        rc, out, err = run_iceblood(
+            binary,
+            attach + "\nSELECT id, seen::VARCHAR, ats::VARCHAR, b, big, tz, u, bs::VARCHAR, v::VARCHAR FROM ddb.d_types ORDER BY id;",
+            str(folder),
+            env_extra={**env_extra, "TZ": zone},
+        )
+        check(f"duckdb: types that Arrow lacks or names differently (TZ={zone})", rc == 0 and parse_csv_rows(out) == [
+            ["1", "2024-03-31 00:30:00+00", "['1969-12-31 23:59:59.999999+00', NULL]", "0101", "123456789012345678901234567890123456789012345", "12:00:00+02", "42", "[1, 00]", "[1.5, 2.0, -3.0]"],
+            ["2"] + ["NULL"] * 8,
+        ], f"out={out!r} err={err!r}")
+    rc, out, err = run_iceblood(
+        binary,
+        attach + "\nSELECT id FROM ddb.d_types WHERE seen = '2024-03-31 00:30:00+00' AND b = '0101' AND u = 42;",
+        str(folder),
+        env_extra=env_extra,
+    )
+    check("duckdb: filters on such columns", rc == 0 and parse_csv_rows(out) == [["1"]], f"out={out!r} err={err!r}")
+    rc, out, err = run_iceblood(binary, attach + "\nSELECT u FROM ddb.d_huge;", str(folder), env_extra=env_extra)
+    check("duckdb: an UHUGEINT over 38 digits is refused", rc != 0 and "-1" not in out, f"out={out!r} err={err!r}")
 
     # EXPLAIN ANALYZE runs the statement that it explains, so a DELETE in it would empty the table.
     rc, out, err = run_iceblood(

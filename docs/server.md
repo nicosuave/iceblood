@@ -88,6 +88,8 @@ with adbc.connect(driver=driver, db_kwargs=options) as conn:
 > [!NOTE]
 > Reads also open a transaction, which occupies one of the server's `--transactions` slots until it ends. Use `autocommit=True` for read-only connections.
 
+If the answer to a commit is lost, or with autocommit on the answer to a statement that may change something, the call fails with SQLSTATE `08007`: the change may have been made, so check the tables before running it again.
+
 ### HTTP
 
 JavaScript with [`apache-arrow`](https://www.npmjs.com/package/apache-arrow):

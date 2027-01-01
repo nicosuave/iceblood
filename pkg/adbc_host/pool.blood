@@ -993,12 +993,17 @@ pub fn Host.describe_table(
             } else { ([], true) }
 
             // If SQLite, combine GetTableSchema guesses with PRAGMA table_xinfo declared type affinity.
-            let (sq_overrides, sq_ok): (Vec<(str, arrow.DataType, str)>, bool) = if h.is_sqlite {
+            let (sq_overrides, sq_casts, sq_ok): (Vec<(str, arrow.DataType, str)>, Vec<(str, arrow.DataType, str)>, bool) = if h.is_sqlite {
                 resolve_sqlite_table_types(h, conn, want_cat, name, out_schema)
-            } else { ([], true) }
+            } else { ([], [], true) }
 
-            let (sch, _) = import_schema(out_schema, [], pg_nums, sq_overrides, true, true, h.is_postgres, true)?
-            ok = pg_ok && sq_ok
+            // DuckDB exports some types to Arrow with other values: read those through a cast.
+            let (read_casts, duck_ok): (Vec<(str, arrow.DataType, str)>, bool) = if h.is_duckdb {
+                resolve_duckdb_casts(h, conn, want_cat, want_sch, name)
+            } else { (sq_casts.clone(), true) }
+
+            let (sch, _) = import_schema(out_schema, [], pg_nums, sq_overrides, read_casts, true, true, h.is_postgres, true)?
+            ok = pg_ok && sq_ok && duck_ok
             (move sch, h.drv.slot(SLOT_CONN_GET_STATISTICS) != 0)
         }
     })
@@ -1021,11 +1026,11 @@ pub fn Host.describe_table(
 }
 
 priv fn schema_has_pg_numeric(schema_ptr: u64) -> bool needs { C, std.Unsafe } {
-    let s: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
+    let s: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(schema_ptr)
     if s.n_children <= 0 { return false }
     for i in 0..s.n_children.to_u64() {
         let cs_ptr: u64 = at<u64>(s.children + i * 8).read()
-        let meta: Vec<arrow.MetadataEntry> = read_schema_metadata(at<ArrowSchema>(cs_ptr).read().metadata)
+        let meta: Vec<arrow.MetadataEntry> = read_schema_metadata(arrow_c.ArrowSchema.read(cs_ptr).metadata)
         if is_pg_numeric_meta(meta) { return true }
     }
     false
@@ -1072,17 +1077,17 @@ priv fn query_pg_numeric_precisions(
                 if sch_ptr != 0 && arr_ptr != 0 {
                     match try {
                         stream_get_schema(stream_ptr, sch_ptr, h.secrets)?
-                        let rs: ArrowSchema = at<ArrowSchema>(sch_ptr).read()
+                        let rs: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(sch_ptr)
                         if rs.n_children >= 3 {
                             let s0: u64 = at<u64>(rs.children).read()
                             let s1: u64 = at<u64>(rs.children + 8).read()
                             let s2: u64 = at<u64>(rs.children + 16).read()
                             while stream_get_next(stream_ptr, arr_ptr, h.secrets)? {
-                                let a: ArrowArray = at<ArrowArray>(arr_ptr).read()
+                                let a: arrow_c.ArrowArray = arrow_c.ArrowArray.read(arr_ptr)
                                 if a.length > 0 && a.n_children >= 3 {
-                                    let c0: ArrowArray = at<ArrowArray>(at<u64>(a.children).read()).read()
-                                    let c1: ArrowArray = at<ArrowArray>(at<u64>(a.children + 8).read()).read()
-                                    let c2: ArrowArray = at<ArrowArray>(at<u64>(a.children + 16).read()).read()
+                                    let c0: arrow_c.ArrowArray = arrow_c.ArrowArray.read(at<u64>(a.children).read())
+                                    let c1: arrow_c.ArrowArray = arrow_c.ArrowArray.read(at<u64>(a.children + 8).read())
+                                    let c2: arrow_c.ArrowArray = arrow_c.ArrowArray.read(at<u64>(a.children + 16).read())
                                     for r in 0..a.length.to_u64() {
                                         let row: u64 = a.offset.to_u64() + r
                                         if read_c_opt_str(c0, s0, row) is .Some(cname) {
@@ -1391,7 +1396,7 @@ pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: 
     }
 
     defer release_c_schema(c_schema_ptr)
-    let (arrow_schema, _) = import_schema(c_schema_ptr, overrides, [], [], sql_types, false, h.is_postgres, false)?
+    let (arrow_schema, _) = import_schema(c_schema_ptr, overrides, [], [], [], sql_types, false, h.is_postgres, false)?
     let ipc: std.bytes.Bytes = std.bytes.Bytes.new()
     let opts = arrow.IpcWriteOptions { alignment: 8, compression: .None }
     let _ = arrow.write_schema_message(mut ipc, arrow_schema, opts) catch { e => {
@@ -1429,6 +1434,13 @@ pub fn sqlite_affinity(declared_type: str) -> SqliteAffinity {
     .Numeric
 }
 
+/// Whether a column declared as `declared_type` has TEXT affinity, so that SQLite stores the numbers put into it as text.
+/// Unlike [[sqlite_affinity]], which reads dates as text, this is SQLite's own rule: INT comes first, DATE is NUMERIC.
+pub fn sqlite_stores_text(declared_type: str) -> bool {
+    let up: str = ascii_upper(declared_type)
+    !up.contains("INT") && (up.contains("CHAR") || up.contains("CLOB") || up.contains("TEXT"))
+}
+
 /// Combines SQLite declared affinity with the driver's inferred C Arrow format (`"l"`, `"g"`, `"u"`, `"z"`, `"n"`).
 /// `has_non_null` is only consulted for `.Numeric` affinity when the driver guessed `"l"` (`int64`).
 /// Returns `.None` to keep the driver's guess unchanged.
@@ -1464,24 +1476,27 @@ pub fn combine_sqlite_type(aff: SqliteAffinity, driver_fmt: str, has_non_null: b
 }
 
 /// Queries SQLite `PRAGMA table_xinfo` and combines declared affinities with `schema_ptr` guesses.
-/// Returns `(overrides, conn_healthy)`.
+/// Returns `(overrides, read_casts, conn_healthy)`.
+/// A text column without TEXT affinity can hold numbers, which the driver writes by what else its batch holds: 42 is "42" or
+/// "42.0", 4.5 is "4.5" or "4.500000e+00". SQLite's own cast to TEXT gives each value one spelling.
 priv fn resolve_sqlite_table_types(
     h: Host,
     conn: u64,
     catalog: Option<str>,
     table: str,
     schema_ptr: u64,
-) -> (Vec<(str, arrow.DataType, str)>, bool) needs { C, Driver, std.Unsafe } {
+) -> (Vec<(str, arrow.DataType, str)>, Vec<(str, arrow.DataType, str)>, bool) needs { C, Driver, std.Unsafe } {
     let out: Vec<(str, arrow.DataType, str)> = []
+    let casts: Vec<(str, arrow.DataType, str)> = []
     let (decl_cols, ok1): (Vec<(str, str)>, bool) = query_sqlite_table_xinfo(h, conn, catalog, table)
-    if !ok1 || decl_cols.len() == 0 { return (out, ok1) }
+    if !ok1 || decl_cols.len() == 0 { return (out, casts, ok1) }
 
-    let s: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
-    if s.n_children <= 0 || s.children == 0 { return (out, true) }
+    let s: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(schema_ptr)
+    if s.n_children <= 0 || s.children == 0 { return (out, casts, true) }
     let all_ok: bool = true
     for i in 0..s.n_children.to_u64() {
         let cs_ptr: u64 = at<u64>(s.children + i * 8).read()
-        let cs: ArrowSchema = at<ArrowSchema>(cs_ptr).read()
+        let cs: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(cs_ptr)
         let cname: str = read_cstr_lossy(cs.name) ?? ""
         let cfmt: str = read_cstr_lossy(cs.format) ?? ""
         let decl_opt: Option<str> = .None
@@ -1490,18 +1505,43 @@ priv fn resolve_sqlite_table_types(
         }
         let .Some(decl) = decl_opt else { continue }
         let aff: SqliteAffinity = sqlite_affinity(decl)
-        if aff == .None { continue }
-        let has_non_null: bool = false
-        if aff == .Numeric && cfmt == "l" {
-            let (found, q_ok): (bool, bool) = sqlite_column_has_non_null(h, conn, catalog, table, cname)
-            if !q_ok { all_ok = false }
-            has_non_null = found
+        let resolved: Option<arrow.DataType> = .None
+        if aff != .None {
+            let has_non_null: bool = false
+            if aff == .Numeric && cfmt == "l" {
+                let (found, q_ok): (bool, bool) = sqlite_column_has_non_null(h, conn, catalog, table, cname)
+                if !q_ok { all_ok = false }
+                has_non_null = found
+            }
+            resolved = combine_sqlite_type(aff, cfmt, has_non_null)
         }
-        if combine_sqlite_type(aff, cfmt, has_non_null) is .Some(resolved) {
-            out.push((cname, move resolved, decl))
+        let is_text: bool = match resolved { .Some(t) => t == .Utf8, .None => cfmt == "u" || cfmt == "U" }
+        if is_text && !sqlite_stores_text(decl) {
+            casts.push((cname, .Utf8, "TEXT"))
+        } else if move resolved is .Some(t) {
+            out.push((cname, move t, decl))
         }
     }
-    (out, all_ok)
+    (out, casts, all_ok)
+}
+
+/// The columns of a DuckDB table that have to be read through a cast. Returns `(casts, conn_healthy)`.
+priv fn resolve_duckdb_casts(
+    h: Host,
+    conn: u64,
+    catalog: Option<str>,
+    schema: Option<str>,
+    table: str,
+) -> (Vec<(str, arrow.DataType, str)>, bool) needs { C, Driver, std.Unsafe } {
+    let db: str = if catalog is .Some(c) { sql_quote_literal(c) } else { "current_database()" }
+    let sch: str = if schema is .Some(s) { sql_quote_literal(s) } else { "current_schema()" }
+    let sql: str = "SELECT column_index, column_name, data_type FROM duckdb_columns() WHERE database_name = $db AND schema_name = $sch AND table_name = ${sql_quote_literal(table)}"
+    let (cols, healthy): (Vec<(str, str)>, bool) = query_declared_types(h, conn, sql)
+    let out: Vec<(str, arrow.DataType, str)> = []
+    for (name, declared) in cols {
+        if duckdb_read_cast(declared) is .Some((dt, cast_to)) { out.push((name.clone(), dt.clone(), cast_to.clone())) }
+    }
+    (out, healthy)
 }
 
 /// Runs `PRAGMA table_xinfo("table")` (or `PRAGMA "cat".table_xinfo("table")`) and returns `(col_name, decl_type)` rows.
@@ -1511,12 +1551,16 @@ priv fn query_sqlite_table_xinfo(
     catalog: Option<str>,
     table: str,
 ) -> (Vec<(str, str)>, bool) needs { C, Driver, std.Unsafe } {
-    let out: Vec<(str, str)> = []
-    let healthy: bool = false
-    let pragma_prefix: str = match catalog {
+    query_declared_types(h, conn, match catalog {
         .Some(c) if c.len() > 0 && ascii_lower(c) != "main" => "PRAGMA ${sql_quote_ident(c)}.table_xinfo(${sql_quote_ident(table)})"
         _ => "PRAGMA table_xinfo(${sql_quote_ident(table)})"
-    }
+    })
+}
+
+/// Runs `sql`, whose second and third column are a column's name and declared type. Returns `(rows, conn_healthy)`.
+priv fn query_declared_types(h: Host, conn: u64, sql: str) -> (Vec<(str, str)>, bool) needs { C, Driver, std.Unsafe } {
+    let out: Vec<(str, str)> = []
+    let healthy: bool = false
     let fn_snew: u64 = h.drv.slot(SLOT_STMT_NEW)
     let fn_ssql: u64 = h.drv.slot(SLOT_STMT_SET_SQL_QUERY)
     let fn_exec: u64 = h.drv.slot(SLOT_STMT_EXECUTE_QUERY)
@@ -1526,7 +1570,7 @@ priv fn query_sqlite_table_xinfo(
     let stmt: u64 = (try alloc_zeroed(HANDLE_BYTES)).ok() ?? return (out, false)
     let stream_ptr: u64 = (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() ?? { free_mem(stmt); return (out, false) }
     let err_ptr: u64 = (try alloc_error(h.drv.is_1_1)).ok() ?? { free_mem(stream_ptr); free_mem(stmt); return (out, false) }
-    let csql: u64 = (try alloc_cstr(pragma_prefix)).ok() ?? { free_mem(err_ptr); free_mem(stream_ptr); free_mem(stmt); return (out, false) }
+    let csql: u64 = (try alloc_cstr(sql)).ok() ?? { free_mem(err_ptr); free_mem(stream_ptr); free_mem(stmt); return (out, false) }
     let stmt_inited: bool = false
     let stream_inited: bool = false
 
@@ -1542,16 +1586,16 @@ priv fn query_sqlite_table_xinfo(
                 if sch_ptr != 0 && arr_ptr != 0 {
                     match try {
                         stream_get_schema(stream_ptr, sch_ptr, h.secrets)?
-                        let rs: ArrowSchema = at<ArrowSchema>(sch_ptr).read()
+                        let rs: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(sch_ptr)
                         if rs.n_children >= 3 {
-                            // PRAGMA table_xinfo columns: 0=cid, 1=name, 2=type, ...
+                            // 0=cid, 1=name, 2=type, ...
                             let s1: u64 = at<u64>(rs.children + 8).read()
                             let s2: u64 = at<u64>(rs.children + 16).read()
                             while stream_get_next(stream_ptr, arr_ptr, h.secrets)? {
-                                let a: ArrowArray = at<ArrowArray>(arr_ptr).read()
+                                let a: arrow_c.ArrowArray = arrow_c.ArrowArray.read(arr_ptr)
                                 if a.length > 0 && a.n_children >= 3 {
-                                    let c1: ArrowArray = at<ArrowArray>(at<u64>(a.children + 8).read()).read()
-                                    let c2: ArrowArray = at<ArrowArray>(at<u64>(a.children + 16).read()).read()
+                                    let c1: arrow_c.ArrowArray = arrow_c.ArrowArray.read(at<u64>(a.children + 8).read())
+                                    let c2: arrow_c.ArrowArray = arrow_c.ArrowArray.read(at<u64>(a.children + 16).read())
                                     for r in 0..a.length.to_u64() {
                                         let row: u64 = a.offset.to_u64() + r
                                         if read_c_opt_str(c1, s1, row) is .Some(cname) {
@@ -1627,7 +1671,7 @@ priv fn sqlite_column_has_non_null(
                 if arr_ptr != 0 {
                     match try {
                         while stream_get_next(stream_ptr, arr_ptr, h.secrets)? {
-                            let a: ArrowArray = at<ArrowArray>(arr_ptr).read()
+                            let a: arrow_c.ArrowArray = arrow_c.ArrowArray.read(arr_ptr)
                             if a.length > 0 { found = true }
                             release_c_array(arr_ptr)
                             if found { break }

@@ -5,7 +5,7 @@
 SQL goes to DuckDB, except for:
 
     big N           N rows in batches of 65,536
-    big N breaks    the same, but a stream ends in its middle and the query is reported as failed
+    big N breaks    the same, also as from big N breaks, which the driver knows to be a query, but a stream ends in its middle and the query is reported as failed
     big N slow      the same, 0.3 s before each batch
     types           one column of every Arrow type that the driver can pass on
     types damaged N the same with random bytes changed, seeded by N
@@ -80,8 +80,8 @@ def big_table(n):
 
 
 def run(sql, values):
-    if sql.startswith("big "):
-        return big_table(int(sql.split()[1]))
+    if sql.startswith(("big ", "from big ")):
+        return big_table(int(sql.removeprefix("from ").split()[1]))
     if sql.startswith("types"):
         return every_type()
     if sql == "echo":

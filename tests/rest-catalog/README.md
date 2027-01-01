@@ -34,6 +34,9 @@ snapshots, tags and branches. It takes 5 seconds.
 `slow_load.py /path/to/iceblood` checks that a load of a table that takes much longer than usual is sent once more, and only once, and
 not at all to a catalog that is slow throughout. It takes 5 seconds.
 
+`lost.py /path/to/iceblood` has the catalog lose the answer to `DROP` and `RENAME`, of tables and views, while another client creates, drops or
+renames something of the same name. What the statement says must be true, and the other client's table must stay. It takes 10 seconds.
+
 `overlap.py /path/to/iceblood` checks that a server's first query after a change opens connections to the store before the catalog's
 answer has arrived in full, and that a repeat without a change opens none. It takes 10 seconds.
 
