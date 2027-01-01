@@ -238,6 +238,24 @@ def test_sqlite(binary: str, drv_path: str, tmp: Path, run_10m: bool) -> None:
     )
     con.execute('CREATE TABLE "items_special%1" (k INTEGER, v TEXT)')
     con.execute('INSERT INTO "items_special%1" VALUES (10, "ok")')
+    # Tables for Review #8 (SQLite affinity, all-NULL/empty column types, late-row type mismatch)
+    con.execute(
+        "CREATE TABLE sq_aff_empty ("
+        "c_int INT, c_txt VARCHAR(20), c_dbl DOUBLE, c_blob BLOB, "
+        "c_date DATE, c_time DATETIME, c_num NUMERIC, c_untyped)"
+    )
+    con.execute(
+        "CREATE TABLE sq_aff_nulls ("
+        "c_int INT, c_txt VARCHAR(20), c_dbl DOUBLE, c_blob BLOB, "
+        "c_date DATE, c_time DATETIME, c_num NUMERIC, c_untyped)"
+    )
+    con.execute("INSERT INTO sq_aff_nulls VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)")
+    con.execute("CREATE TABLE sq_aff_num_int (n NUMERIC)")
+    con.execute("INSERT INTO sq_aff_num_int VALUES (42)")
+    con.execute("CREATE TABLE sq_aff_wide (a INT, b DOUBLE)")
+    con.execute("INSERT INTO sq_aff_wide VALUES (1.5, 'wide_text')")
+    con.execute("CREATE TABLE sq_mix (mixed_col BIGINT)")
+    con.executemany("INSERT INTO sq_mix VALUES (?)", [(i,) for i in range(1500)] + [("oops",)])
     con.commit()
     con.close()
 
@@ -348,6 +366,117 @@ def test_sqlite(binary: str, drv_path: str, tmp: Path, run_10m: bool) -> None:
         assert got_empty_typed.schema.field(2).type == pa.date32(), got_empty_typed.schema
         assert got_empty_typed.schema.field(3).type == pa.binary(), got_empty_typed.schema
         assert got_empty_typed.schema.field(4).type == pa.timestamp("us", tz="UTC"), got_empty_typed.schema
+
+        # Review #8a: SQLite PRAGMA table_xinfo declared affinity combined with GetTableSchema guesses
+        for tname in ["sq_aff_empty", "sq_aff_nulls"]:
+            st_a, _, b_a = child.request("POST", "/v1/adbc/table", json.dumps({"catalog": "main", "schema": None, "name": tname}).encode())
+            assert st_a == 200, (tname, st_a, b_a)
+            sch_a = ipc.open_stream(b_a).schema
+            assert sch_a.field("c_int").type == pa.int64(), (tname, sch_a)
+            assert sch_a.field("c_txt").type == pa.string(), (tname, sch_a)
+            assert sch_a.field("c_dbl").type == pa.float64(), (tname, sch_a)
+            assert sch_a.field("c_blob").type == pa.binary(), (tname, sch_a)
+            assert sch_a.field("c_date").type == pa.string(), (tname, sch_a)
+            assert sch_a.field("c_time").type == pa.string(), (tname, sch_a)
+            assert sch_a.field("c_num").type == pa.float64(), (tname, sch_a)
+            assert sch_a.field("c_untyped").type == pa.int64(), (tname, sch_a)
+
+        st_ni, _, b_ni = child.request("POST", "/v1/adbc/table", json.dumps({"catalog": "main", "schema": None, "name": "sq_aff_num_int"}).encode())
+        assert st_ni == 200
+        assert ipc.open_stream(b_ni).schema.field("n").type == pa.int64()
+
+        st_w, _, b_w = child.request("POST", "/v1/adbc/table", json.dumps({"catalog": "main", "schema": None, "name": "sq_aff_wide"}).encode())
+        assert st_w == 200
+        sch_w = ipc.open_stream(b_w).schema
+        assert sch_w.field("a").type == pa.float64(), sch_w
+        assert sch_w.field("b").type == pa.string(), sch_w
+
+        # Review #8b: Iceblood-Column-Types obeys BLOB, DATE, INTEGER[] on all-NULL columns; unknown -> 0A000 before first byte; unconvertible non-null fails
+        got_nulls_typed, _ = child.query_table(
+            "SELECT c_blob, c_date, c_int FROM sq_aff_nulls",
+            headers={"Iceblood-Column-Types": json.dumps(["BLOB", "DATE", "INTEGER[]"])},
+        )
+        assert got_nulls_typed.num_rows == 1
+        assert got_nulls_typed.schema.field(0).type == pa.binary(), got_nulls_typed.schema
+        assert got_nulls_typed.schema.field(1).type == pa.date32(), got_nulls_typed.schema
+        assert got_nulls_typed.schema.field(2).type == pa.list_(pa.int32()), got_nulls_typed.schema
+        assert got_nulls_typed.column(0)[0].as_py() is None
+        assert got_nulls_typed.column(1)[0].as_py() is None
+        assert got_nulls_typed.column(2)[0].as_py() is None
+
+        # Unknown type name in Iceblood-Column-Types -> 0A000 before first byte
+        st_unk, _, b_unk = child.request(
+            "POST",
+            "/v1/query",
+            b"SELECT 1",
+            headers={"Iceblood-Column-Types": json.dumps(["UNKNOWN_SUPER_TYPE"])},
+        )
+        assert st_unk == 501 and json.loads(b_unk)["error"]["sqlstate"] == "0A000", (st_unk, b_unk)
+
+        # Unconvertible non-null int64 -> BLOB fails cleanly (trailing error)
+        qid_unconv = "sqlite_unconv_blob"
+        conn_uc = http.client.HTTPConnection("127.0.0.1", child.port, timeout=10)
+        conn_uc.request(
+            "POST",
+            "/v1/query",
+            body=b"SELECT 123 AS b",
+            headers={
+                "Authorization": f"Bearer {child.token}",
+                "Iceblood-Query-Id": qid_unconv,
+                "Iceblood-Column-Types": json.dumps(["BLOB"]),
+                "Content-Length": str(len(b"SELECT 123 AS b")),
+            },
+        )
+        resp_uc = conn_uc.getresponse()
+        try:
+            raw_uc = resp_uc.read()
+            failed_uc = False
+            try:
+                ipc.open_stream(raw_uc).read_all()
+            except Exception:
+                failed_uc = True
+            assert failed_uc, "expected failure converting non-null int64 to BLOB"
+        except http.client.IncompleteRead:
+            pass
+        finally:
+            conn_uc.close()
+        st_uc, _, b_uc = child.request("GET", f"/v1/query/{qid_unconv}")
+        assert st_uc == 200 and json.loads(b_uc)["state"] == "failed", (st_uc, b_uc)
+
+        # Review #8c: SQLite late-row type mismatch keeps original error + adds column name & adbc_query cast advice
+        qid_mix = "sqlite_late_mismatch"
+        conn_m = http.client.HTTPConnection("127.0.0.1", child.port, timeout=10)
+        conn_m.request(
+            "POST",
+            "/v1/query",
+            body=b"SELECT mixed_col FROM sq_mix",
+            headers={
+                "Authorization": f"Bearer {child.token}",
+                "Iceblood-Query-Id": qid_mix,
+                "Content-Length": str(len(b"SELECT mixed_col FROM sq_mix")),
+            },
+        )
+        resp_m = conn_m.getresponse()
+        assert resp_m.status == 200
+        try:
+            raw_m = resp_m.read()
+            failed_m = False
+            try:
+                ipc.open_stream(raw_m).read_all()
+            except Exception:
+                failed_m = True
+            assert failed_m, "expected truncated stream on late-row SQLite type mismatch"
+        except http.client.IncompleteRead:
+            pass
+        finally:
+            conn_m.close()
+        st_qm, _, b_qm = child.request("GET", f"/v1/query/{qid_mix}")
+        assert st_qm == 200, (st_qm, b_qm)
+        qm = json.loads(b_qm)
+        assert qm["state"] == "failed", qm
+        mmsg = qm["error"]["message"]
+        assert "Type mismatch in column 0" in mmsg and "mixed_col" in mmsg and "adbc_query" in mmsg, mmsg
+        print("  [sqlite] affinity, Iceblood-Column-Types (BLOB/DATE/INTEGER[]/0A000), and type-mismatch enrichment OK")
 
         # Verify iceblood's own pkg/client attaches cleanly to adbc-child's /v1/server endpoint
         r_attach = subprocess.run(
@@ -613,6 +742,36 @@ def test_postgres(binary: str, drv_path: str) -> None:
             (2, -42, -0.001, 'NaN'::numeric, -3.25, false, '', NULL, DATE '1999-01-01', NULL, NULL, NULL, NULL),
             (NULL, NULL, NULL, 'Infinity'::numeric, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
         ANALYZE adbc_child_t;
+
+        DROP TABLE IF EXISTS adbc_pg_types_t;
+        DROP TYPE IF EXISTS adbc_mood_enum;
+        CREATE TYPE adbc_mood_enum AS ENUM ('ok', 'sad');
+        CREATE TABLE adbc_pg_types_t (
+            ttz TIMETZ,
+            ip INET,
+            net CIDR,
+            mac MACADDR,
+            x XML,
+            pt POINT,
+            mon MONEY,
+            o OID,
+            na NUMERIC[],
+            b BYTEA,
+            u UUID,
+            j JSON,
+            jb JSONB,
+            iv INTERVAL,
+            ia INT[],
+            ta TEXT[],
+            em adbc_mood_enum
+        );
+        INSERT INTO adbc_pg_types_t VALUES (
+            '12:30:00+02'::timetz, '10.0.0.1/24'::inet, '10.0.0.0/24'::cidr, '08:00:2b:01:02:03'::macaddr,
+            '<a>1</a>'::xml, '(1,2)'::point, '$12.34'::money, 3000000000::oid,
+            ARRAY[1.5::numeric, 2.5::numeric],
+            E'\\\\x0102', '550e8400-e29b-41d4-a716-446655440000', '{"a":1}', '{"b":2}',
+            '1 day'::interval, ARRAY[1, 2], ARRAY['x', 'y'], 'ok'
+        );
     """)
     pst.execute_update()
     pst.close()
@@ -682,6 +841,91 @@ def test_postgres(binary: str, drv_path: str) -> None:
         # Empty result set
         empty, _ = child.query_table("SELECT id, txt FROM adbc_child_t WHERE false")
         assert empty.num_rows == 0 and empty.column_names == ["id", "txt"]
+
+        # Review #6: PostgreSQL infinities map to engine FAR / -FAR & FAR_DAY / -FAR_DAY; wrapped far-future fails 22008
+        t_inf, _ = child.query_table(
+            "SELECT 'infinity'::date AS d_pos, '-infinity'::date AS d_neg, "
+            "'4713-01-01 BC'::date AS d_bc, "
+            "'infinity'::timestamp AS ts_pos, '-infinity'::timestamp AS ts_neg, "
+            "'infinity'::timestamptz AS tz_pos, '-infinity'::timestamptz AS tz_neg, "
+            "'4713-01-01 00:00:00 BC'::timestamp AS ts_bc"
+        )
+        assert t_inf.column("d_pos").cast(pa.int32())[0].as_py() == 2_147_483_647
+        assert t_inf.column("d_neg").cast(pa.int32())[0].as_py() == -2_147_483_647
+        assert t_inf.column("d_bc").cast(pa.int32())[0].as_py() == -2_440_550
+        assert t_inf.column("ts_pos").cast(pa.int64())[0].as_py() == 9_223_372_036_854_775_807
+        assert t_inf.column("ts_neg").cast(pa.int64())[0].as_py() == -9_223_372_036_854_775_807
+        assert t_inf.column("tz_pos").cast(pa.int64())[0].as_py() == 9_223_372_036_854_775_807
+        assert t_inf.column("tz_neg").cast(pa.int64())[0].as_py() == -9_223_372_036_854_775_807
+        assert t_inf.column("ts_bc").cast(pa.int64())[0].as_py() == -210_863_520_000_000_000
+
+        # Wrapped timestamp ('294276-12-31 23:59:59'::timestamp) must fail with 22008 naming column and row
+        qid_wrap = "pg_ts_wrap_22008"
+        wrap_sql = "SELECT '294276-12-31 23:59:59'::timestamp AS bad_ts"
+        conn_w = http.client.HTTPConnection("127.0.0.1", child.port, timeout=10)
+        conn_w.request(
+            "POST",
+            "/v1/query",
+            body=wrap_sql.encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {child.token}",
+                "Iceblood-Query-Id": qid_wrap,
+                "Content-Length": str(len(wrap_sql)),
+            },
+        )
+        resp_w = conn_w.getresponse()
+        assert resp_w.status == 200
+        try:
+            raw_w = resp_w.read()
+            failed_w = False
+            try:
+                ipc.open_stream(raw_w).read_all()
+            except Exception:
+                failed_w = True
+            assert failed_w, "wrapped PG timestamp should never be delivered"
+        except http.client.IncompleteRead:
+            pass
+        finally:
+            conn_w.close()
+        st_qw, _, b_qw = child.request("GET", f"/v1/query/{qid_wrap}")
+        assert st_qw == 200, (st_qw, b_qw)
+        qw = json.loads(b_qw)
+        assert qw["state"] == "failed" and qw["error"]["sqlstate"] == "22008", qw
+        assert "bad_ts" in qw["error"]["message"] and "row 0" in qw["error"]["message"], qw
+        print("  [postgres] infinities (DATE/TIMESTAMP/TIMESTAMPTZ) & wrapped overflow 22008 OK")
+
+        # Review #7: PG raw binary opaque types, money, oid, numeric[] advertise iceblood:read in /v1/adbc/table
+        st_pt, _, b_pt = child.request(
+            "POST",
+            "/v1/adbc/table",
+            json.dumps({"catalog": "postgres", "schema": "public", "name": "adbc_pg_types_t"}).encode(),
+        )
+        assert st_pt == 200, (st_pt, b_pt)
+        pt_sch = ipc.open_stream(b_pt).schema
+        for cname in ["ttz", "ip", "net", "mac", "x", "pt", "mon"]:
+            f = pt_sch.field(cname)
+            assert f.type == pa.string(), (cname, f)
+            assert f.metadata and f.metadata.get(b"iceblood:read") == b"text", (cname, f.metadata)
+        f_oid = pt_sch.field("o")
+        assert f_oid.type == pa.int64(), f_oid
+        assert f_oid.metadata and f_oid.metadata.get(b"iceblood:read") == b"int8", f_oid.metadata
+        f_na = pt_sch.field("na")
+        assert f_na.type == pa.list_(pa.float64()), f_na
+        assert f_na.metadata and f_na.metadata.get(b"iceblood:read") == b"float8[]", f_na.metadata
+        for cname in ["b", "u", "j", "jb", "iv", "ia", "ta", "em"]:
+            f = pt_sch.field(cname)
+            assert not (f.metadata and b"iceblood:read" in f.metadata), (cname, f.metadata)
+        # Verify the cast expressions return clean readable values
+        t_cast, _ = child.query_table(
+            'SELECT CAST("ttz" AS text) AS ttz, CAST("ip" AS text) AS ip, CAST("mon" AS text) AS mon, '
+            'CAST("o" AS int8) AS o, CAST("na" AS float8[]) AS na FROM adbc_pg_types_t'
+        )
+        assert "12:30:00" in t_cast.column("ttz")[0].as_py()
+        assert t_cast.column("ip")[0].as_py() == "10.0.0.1/24"
+        assert "12.34" in t_cast.column("mon")[0].as_py()
+        assert t_cast.column("o")[0].as_py() == 3_000_000_000
+        assert t_cast.column("na")[0].as_py() == [1.5, 2.5]
+        print("  [postgres] opaque binary / money / oid / numeric[] iceblood:read metadata & casts OK")
 
         # Cancel SELECT pg_sleep(30) within 300 ms
         qid_pg = "pg_cancel_sleep"

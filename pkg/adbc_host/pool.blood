@@ -238,6 +238,7 @@ pub struct Host {
     pub db: u64
     pub meta: DriverMeta
     pub is_postgres: bool
+    pub is_sqlite: bool
     pub secrets: Vec<str>
     priv pool: std.sync.Mutex<PoolState>
     priv queries: std.sync.Mutex<QueryRegistry>
@@ -306,13 +307,16 @@ pub fn open_host(config: StartupConfig) -> std.sync.Shared<Host> needs { std.sys
     }
 
     let meta: DriverMeta = probe_driver_meta(drv, conn0, secrets)
-    let is_pg: bool = ascii_lower(meta.vendor).contains("postgres")
+    let low_vendor: str = ascii_lower(meta.vendor)
+    let is_pg: bool = low_vendor.contains("postgres")
+    let is_sq: bool = low_vendor.contains("sqlite")
     let host = Host {
         token: config.token.clone(),
         drv: drv,
         db: db,
         meta: meta,
         is_postgres: is_pg,
+        is_sqlite: is_sq,
         secrets: move secrets,
         pool: std.sync.Mutex.new<PoolState>(PoolState { idle: [conn0], created: 1, closed: false, waiters: .None }),
         queries: std.sync.Mutex.new<QueryRegistry>(QueryRegistry {}),
@@ -981,8 +985,13 @@ pub fn Host.describe_table(
                 query_pg_numeric_precisions(h, conn, want_cat, want_sch, name)
             } else { ([], true) }
 
-            let (sch, _) = import_schema(out_schema, [], pg_nums, true, true, true)?
-            ok = pg_ok
+            // If SQLite, combine GetTableSchema guesses with PRAGMA table_xinfo declared type affinity.
+            let (sq_overrides, sq_ok): (Vec<(str, arrow.DataType, str)>, bool) = if h.is_sqlite {
+                resolve_sqlite_table_types(h, conn, want_cat, name, out_schema)
+            } else { ([], true) }
+
+            let (sch, _) = import_schema(out_schema, [], pg_nums, sq_overrides, true, true, h.is_postgres, true)?
+            ok = pg_ok && sq_ok
             (move sch, h.drv.slot(SLOT_CONN_GET_STATISTICS) != 0)
         }
     })
@@ -1495,7 +1504,7 @@ pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: 
     }
 
     defer release_c_schema(c_schema_ptr)
-    let (arrow_schema, _) = import_schema(c_schema_ptr, overrides, [], sql_types, false)?
+    let (arrow_schema, _) = import_schema(c_schema_ptr, overrides, [], [], sql_types, false, h.is_postgres, false)?
     let ipc: std.bytes.Bytes = std.bytes.Bytes.new()
     let opts = arrow.IpcWriteOptions { alignment: 8, compression: .None }
     let _ = arrow.write_schema_message(mut ipc, arrow_schema, opts) catch { e => {
@@ -1504,4 +1513,257 @@ pub fn Host.query_schema(h: Host, sql: str, overrides: [TargetType], sql_types: 
     arrow.write_end_of_stream(mut ipc)
     ok = true
     ipc.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// SQLite Declared Type Affinity Resolution for `/v1/adbc/table`
+// ---------------------------------------------------------------------------
+
+/// SQLite 3 declared type affinity used to disambiguate `GetTableSchema` guesses on empty / NULL columns.
+@derive(Copy, Eq, Show)
+pub enum SqliteAffinity {
+    None
+    BigInt
+    Double
+    Varchar
+    Blob
+    Numeric
+}
+
+/// Computes SQLite column affinity from the declared type string in `PRAGMA table_xinfo`.
+pub fn sqlite_affinity(declared_type: str) -> SqliteAffinity {
+    let up: str = ascii_upper(declared_type.trim())
+    if up.len() == 0 { return .None }
+    if up.contains("INT") { return .BigInt }
+    if up.contains("CHAR") || up.contains("CLOB") || up.contains("TEXT") { return .Varchar }
+    if up.contains("BLOB") { return .Blob }
+    if up.contains("REAL") || up.contains("FLOA") || up.contains("DOUB") { return .Double }
+    if up.contains("DATE") || up.contains("TIME") { return .Varchar }
+    .Numeric
+}
+
+/// Combines SQLite declared affinity with the driver's inferred C Arrow format (`"l"`, `"g"`, `"u"`, `"z"`, `"n"`).
+/// `has_non_null` is only consulted for `.Numeric` affinity when the driver guessed `"l"` (`int64`).
+/// Returns `.None` to keep the driver's guess unchanged.
+pub fn combine_sqlite_type(aff: SqliteAffinity, driver_fmt: str, has_non_null: bool) -> Option<arrow.DataType> {
+    if aff == .None { return .None }
+    match driver_fmt {
+        // Driver saw real text or binary data in the table.
+        "u" | "U" => .Some(.Utf8)
+        "z" | "Z" => .Some(.Binary)
+        // Driver saw float64 data: widen with affinity (BIGINT < DOUBLE < VARCHAR).
+        "g" => match aff {
+            .Varchar => .Some(.Utf8)
+            _ => .Some(.Float64)
+        }
+        // Driver guessed int64 (also its default for empty or all-NULL columns).
+        "l" => match aff {
+            .BigInt => .Some(.Int64)
+            .Double => .Some(.Float64)
+            .Varchar => .Some(.Utf8)
+            .Blob => .Some(.Binary)
+            .Numeric => if has_non_null { .Some(.Int64) } else { .Some(.Float64) }
+            .None => .None
+        }
+        // Null or other fallback: use affinity directly.
+        _ => match aff {
+            .BigInt => .Some(.Int64)
+            .Double | .Numeric => .Some(.Float64)
+            .Varchar => .Some(.Utf8)
+            .Blob => .Some(.Binary)
+            .None => .None
+        }
+    }
+}
+
+/// Queries SQLite `PRAGMA table_xinfo` and combines declared affinities with `schema_ptr` guesses.
+/// Returns `(overrides, conn_healthy)`.
+priv fn resolve_sqlite_table_types(
+    h: Host,
+    conn: u64,
+    catalog: Option<str>,
+    table: str,
+    schema_ptr: u64,
+) -> (Vec<(str, arrow.DataType, str)>, bool) needs { C, Driver, std.Unsafe } {
+    let out: Vec<(str, arrow.DataType, str)> = []
+    let (decl_cols, ok1): (Vec<(str, str)>, bool) = query_sqlite_table_xinfo(h, conn, catalog, table)
+    if !ok1 || decl_cols.len() == 0 { return (out, ok1) }
+
+    let s: ArrowSchema = at<ArrowSchema>(schema_ptr).read()
+    if s.n_children <= 0 || s.children == 0 { return (out, true) }
+    let all_ok: bool = true
+    for i in 0..s.n_children.to_u64() {
+        let cs_ptr: u64 = at<u64>(s.children + i * 8).read()
+        let cs: ArrowSchema = at<ArrowSchema>(cs_ptr).read()
+        let cname: str = read_cstr_lossy(cs.name) ?? ""
+        let cfmt: str = read_cstr_lossy(cs.format) ?? ""
+        let decl_opt: Option<str> = .None
+        for (dn, dt) in decl_cols {
+            if dn == cname { decl_opt = .Some(dt.clone()); break }
+        }
+        let .Some(decl) = decl_opt else { continue }
+        let aff: SqliteAffinity = sqlite_affinity(decl)
+        if aff == .None { continue }
+        let has_non_null: bool = false
+        if aff == .Numeric && cfmt == "l" {
+            let (found, q_ok): (bool, bool) = sqlite_column_has_non_null(h, conn, catalog, table, cname)
+            if !q_ok { all_ok = false }
+            has_non_null = found
+        }
+        if combine_sqlite_type(aff, cfmt, has_non_null) is .Some(resolved) {
+            out.push((cname, move resolved, decl))
+        }
+    }
+    (out, all_ok)
+}
+
+/// Runs `PRAGMA table_xinfo("table")` (or `PRAGMA "cat".table_xinfo("table")`) and returns `(col_name, decl_type)` rows.
+priv fn query_sqlite_table_xinfo(
+    h: Host,
+    conn: u64,
+    catalog: Option<str>,
+    table: str,
+) -> (Vec<(str, str)>, bool) needs { C, Driver, std.Unsafe } {
+    let out: Vec<(str, str)> = []
+    let healthy: bool = false
+    let pragma_prefix: str = match catalog {
+        .Some(c) if c.len() > 0 && ascii_lower(c) != "main" => "PRAGMA ${sql_quote_ident(c)}.table_xinfo(${sql_quote_ident(table)})"
+        _ => "PRAGMA table_xinfo(${sql_quote_ident(table)})"
+    }
+    let fn_snew: u64 = h.drv.slot(SLOT_STMT_NEW)
+    let fn_ssql: u64 = h.drv.slot(SLOT_STMT_SET_SQL_QUERY)
+    let fn_exec: u64 = h.drv.slot(SLOT_STMT_EXECUTE_QUERY)
+    let fn_srel: u64 = h.drv.slot(SLOT_STMT_RELEASE)
+    if fn_snew == 0 || fn_ssql == 0 || fn_exec == 0 { return (out, true) }
+
+    let stmt: u64 = (try alloc_zeroed(HANDLE_BYTES)).ok() ?? return (out, false)
+    let stream_ptr: u64 = (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() ?? { free_mem(stmt); return (out, false) }
+    let err_ptr: u64 = (try alloc_error(h.drv.is_1_1)).ok() ?? { free_mem(stream_ptr); free_mem(stmt); return (out, false) }
+    let csql: u64 = (try alloc_cstr(pragma_prefix)).ok() ?? { free_mem(err_ptr); free_mem(stream_ptr); free_mem(stmt); return (out, false) }
+    let stmt_inited: bool = false
+    let stream_inited: bool = false
+
+    if Driver.on2(fn_snew, conn, stmt, err_ptr) == STATUS_OK {
+        stmt_inited = true
+        reset_error(err_ptr, h.drv.is_1_1)
+        if Driver.on2(fn_ssql, stmt, csql, err_ptr) == STATUS_OK {
+            reset_error(err_ptr, h.drv.is_1_1)
+            if Driver.execute_query(fn_exec, stmt, stream_ptr, 0, err_ptr) == STATUS_OK {
+                stream_inited = true
+                let sch_ptr: u64 = (try alloc_zeroed(ARROW_SCHEMA_BYTES)).ok() ?? 0
+                let arr_ptr: u64 = (try alloc_zeroed(ARROW_ARRAY_BYTES)).ok() ?? 0
+                if sch_ptr != 0 && arr_ptr != 0 {
+                    match try {
+                        stream_get_schema(stream_ptr, sch_ptr, h.secrets)?
+                        let rs: ArrowSchema = at<ArrowSchema>(sch_ptr).read()
+                        if rs.n_children >= 3 {
+                            // PRAGMA table_xinfo columns: 0=cid, 1=name, 2=type, ...
+                            let s1: u64 = at<u64>(rs.children + 8).read()
+                            let s2: u64 = at<u64>(rs.children + 16).read()
+                            while stream_get_next(stream_ptr, arr_ptr, h.secrets)? {
+                                let a: ArrowArray = at<ArrowArray>(arr_ptr).read()
+                                if a.length > 0 && a.n_children >= 3 {
+                                    let c1: ArrowArray = at<ArrowArray>(at<u64>(a.children + 8).read()).read()
+                                    let c2: ArrowArray = at<ArrowArray>(at<u64>(a.children + 16).read()).read()
+                                    for r in 0..a.length.to_u64() {
+                                        let row: u64 = a.offset.to_u64() + r
+                                        if read_c_opt_str(c1, s1, row) is .Some(cname) {
+                                            let decl: str = read_c_opt_str(c2, s2, row) ?? ""
+                                            out.push((cname, decl))
+                                        }
+                                    }
+                                }
+                                release_c_array(arr_ptr)
+                            }
+                        }
+                    } {
+                        .Ok(_) => { healthy = true }
+                        .Err(HostError { .. }) => ()
+                    }
+                    release_c_array(arr_ptr)
+                    release_c_schema(sch_ptr)
+                }
+                free_mem(arr_ptr)
+                free_mem(sch_ptr)
+            }
+        }
+    }
+    if stream_inited { release_c_stream(stream_ptr) }
+    if stmt_inited && fn_srel != 0 {
+        reset_error(err_ptr, h.drv.is_1_1)
+        let _ = Driver.on1(fn_srel, stmt, err_ptr)
+    }
+    release_adbc_error(err_ptr)
+    free_mem(csql)
+    free_mem(err_ptr)
+    free_mem(stream_ptr)
+    free_mem(stmt)
+    (out, healthy)
+}
+
+/// Checks whether a SQLite column has at least one non-NULL row via `SELECT 1 FROM "t" WHERE "c" IS NOT NULL LIMIT 1`.
+priv fn sqlite_column_has_non_null(
+    h: Host,
+    conn: u64,
+    catalog: Option<str>,
+    table: str,
+    col: str,
+) -> (bool, bool) needs { C, Driver, std.Unsafe } {
+    let found: bool = false
+    let healthy: bool = false
+    let tbl_ref: str = match catalog {
+        .Some(c) if c.len() > 0 && ascii_lower(c) != "main" => "${sql_quote_ident(c)}.${sql_quote_ident(table)}"
+        _ => sql_quote_ident(table)
+    }
+    let sql: str = "SELECT 1 FROM $tbl_ref WHERE ${sql_quote_ident(col)} IS NOT NULL LIMIT 1"
+    let fn_snew: u64 = h.drv.slot(SLOT_STMT_NEW)
+    let fn_ssql: u64 = h.drv.slot(SLOT_STMT_SET_SQL_QUERY)
+    let fn_exec: u64 = h.drv.slot(SLOT_STMT_EXECUTE_QUERY)
+    let fn_srel: u64 = h.drv.slot(SLOT_STMT_RELEASE)
+    if fn_snew == 0 || fn_ssql == 0 || fn_exec == 0 { return (false, true) }
+
+    let stmt: u64 = (try alloc_zeroed(HANDLE_BYTES)).ok() ?? return (false, false)
+    let stream_ptr: u64 = (try alloc_zeroed(ARROW_STREAM_BYTES)).ok() ?? { free_mem(stmt); return (false, false) }
+    let err_ptr: u64 = (try alloc_error(h.drv.is_1_1)).ok() ?? { free_mem(stream_ptr); free_mem(stmt); return (false, false) }
+    let csql: u64 = (try alloc_cstr(sql)).ok() ?? { free_mem(err_ptr); free_mem(stream_ptr); free_mem(stmt); return (false, false) }
+    let stmt_inited: bool = false
+    let stream_inited: bool = false
+
+    if Driver.on2(fn_snew, conn, stmt, err_ptr) == STATUS_OK {
+        stmt_inited = true
+        reset_error(err_ptr, h.drv.is_1_1)
+        if Driver.on2(fn_ssql, stmt, csql, err_ptr) == STATUS_OK {
+            reset_error(err_ptr, h.drv.is_1_1)
+            if Driver.execute_query(fn_exec, stmt, stream_ptr, 0, err_ptr) == STATUS_OK {
+                stream_inited = true
+                let arr_ptr: u64 = (try alloc_zeroed(ARROW_ARRAY_BYTES)).ok() ?? 0
+                if arr_ptr != 0 {
+                    match try {
+                        while stream_get_next(stream_ptr, arr_ptr, h.secrets)? {
+                            let a: ArrowArray = at<ArrowArray>(arr_ptr).read()
+                            if a.length > 0 { found = true }
+                            release_c_array(arr_ptr)
+                            if found { break }
+                        }
+                    } {
+                        .Ok(_) => { healthy = true }
+                        .Err(HostError { .. }) => ()
+                    }
+                    release_c_array(arr_ptr)
+                }
+                free_mem(arr_ptr)
+            }
+        }
+    }
+    if stream_inited { release_c_stream(stream_ptr) }
+    if stmt_inited && fn_srel != 0 {
+        reset_error(err_ptr, h.drv.is_1_1)
+        let _ = Driver.on1(fn_srel, stmt, err_ptr)
+    }
+    release_adbc_error(err_ptr)
+    free_mem(csql)
+    free_mem(err_ptr)
+    free_mem(stream_ptr)
+    free_mem(stmt)
+    (found, healthy)
 }
