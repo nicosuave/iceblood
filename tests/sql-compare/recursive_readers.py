@@ -46,9 +46,54 @@ def make_select(cols_mode):
 
 
 def gen():
-    kind = R.randrange(10)
+    kind = R.randrange(13)
     # 0-4: UNION ALL simple repeatable step; 5-6: UNION ALL general step (NOT EXISTS / list);
-    # 7-8: UNION; 9: endless UNION ALL with LIMIT.
+    # 7-8: UNION; 9: endless UNION ALL with LIMIT;
+    # 10-11: many-turn batched filter (> BATCH rows, text compaction, dropped columns);
+    # 12: fanout crossing BATCH threshold (small turns -> large turn >= 2048).
+    if kind in (10, 11):
+        seed_rows = R.choice([1, 2, 4])
+        turns = R.choice([500, 1200, 2047, 2048, 2500]) if seed_rows == 1 else R.choice([400, 600, 1000])
+        grow_text = kind == 11
+        base_s = f"repeat('a', {R.choice([16, 128, 512])})" if grow_text else "'s' || q.k::varchar"
+        step_s = (
+            f"left('k' || (i + 1)::varchar || '_' || coalesce(s, 'z'), {R.choice([64, 256, 768])})"
+            if grow_text
+            else "case when i % 7 = 0 then null else 't' || ((i + x) % 19)::varchar end"
+        )
+        filt = R.choice([
+            f"i = {turns}",
+            f"i % {R.choice([3, 7, 11, 50])} = 0",
+            f"i >= {turns - 5}",
+            f"i in (0, {turns // 2}, {turns})",
+            "i > 0 and x % 5 = 0",
+        ])
+        if R.random() < 0.25:
+            filt = f"({filt}) and s is not null"
+        agg = R.choice([
+            "select count(*), coalesce(sum(i), 0), coalesce(sum(length(s)), 0) from r",
+            "select count(*), coalesce(min(s), 'N'), coalesce(max(s), 'N') from r",
+            "select count(*) from r",
+        ])
+        return (
+            f"with recursive r(i, x, s) as ("
+            f"select 0::bigint, q.k::bigint, {base_s} from range({seed_rows}) q(k) "
+            f"union all "
+            f"select i + 1, (x * 7 + i + 3) % 997, {step_s} from r where i < {turns}"
+            f") {agg} where {filt}"
+        )
+    if kind == 12:
+        depth = R.choice([11, 12])
+        keep_steps = sorted(R.sample(range(depth + 1), R.randint(2, 4)))
+        in_list = ", ".join(str(s) for s in keep_steps)
+        return (
+            f"with recursive r(step, k, tag) as ("
+            f"select 0::bigint, 0::bigint, 't0'::varchar "
+            f"union all "
+            f"select step + 1, k * 2 + b, 't' || ((k + b) % 17)::varchar "
+            f"from r, (values (0::bigint), (1::bigint)) t(b) where step < {depth}"
+            f") select count(*), coalesce(sum(k), 0), coalesce(min(tag), 'N') from r where step in ({in_list})"
+        )
     if kind == 9:
         has_param = R.random() < 0.4
         filt = R.choice([
