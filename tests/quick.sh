@@ -115,6 +115,7 @@ sql-compare/windows.py 1 100
 sql-compare/frames.py 1 100
 sql-compare/edge_shapes.py 1 3000
 sql-compare/window_keys.py 1 100
+sql-compare/wanted_partitions.py 1 40
 sql-compare/stacked_windows.py 1 40
 sql-compare/laid_windows.py 1 40
 sql-compare/split_windows.py 1 8

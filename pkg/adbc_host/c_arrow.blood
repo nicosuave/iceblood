@@ -743,7 +743,8 @@ priv fn copy_nulls_view(nv: arrow.NullView, len: u64, what: str) -> arrow.NullBu
 
 /// Remaps PostgreSQL ADBC wrapped +/-infinity date/timestamp sentinels to engine sentinels
 /// and rejects wrapped BC overflows. Zero-allocation fast path when no value is below the PG min.
-priv fn fix_pg_temporals(arr: arrow.Array, row_base: u64, what: str) -> arrow.Array fails { HostError } {
+/// Values that aren't valid in `shown` are inside of a null, and can be anything.
+priv fn fix_pg_temporals(arr: arrow.Array, row_base: u64, what: str, shown: Option<arrow.NullBuffer> = .None) -> arrow.Array fails { HostError } {
     if !dt_has_pg_temporal(arr.data_type()) { return arr.clone() }
     match arr {
         .Primitive(p) => {
@@ -751,12 +752,12 @@ priv fn fix_pg_temporals(arr: arrow.Array, row_base: u64, what: str) -> arrow.Ar
             let dt: arrow.DataType = p.data_type().to_owned()
             if dt == .Date32 {
                 let any_special: bool = for r in 0..n {
-                    if p.is_valid(r) && p.i32_at(r) < PG_DATE_MIN { break true }
+                    if p.is_valid(r) && is_shown(shown, r) && p.i32_at(r) < PG_DATE_MIN { break true }
                 } else { false }
                 if !any_special { return arr.clone() }
                 let raw: Vec<u8> = p.raw_values().to_vec()
                 for r in 0..n {
-                    if !p.is_valid(r) { continue }
+                    if !p.is_valid(r) || !is_shown(shown, r) { continue }
                     let d: i32 = p.i32_at(r)
                     let mapped: i32 = if d == PG_DATE_POS_INF {
                         ENGINE_FAR_DAY
@@ -772,12 +773,12 @@ priv fn fix_pg_temporals(arr: arrow.Array, row_base: u64, what: str) -> arrow.Ar
             }
             if dt is .Timestamp { unit: .Microsecond, .. } {
                 let any_special: bool = for r in 0..n {
-                    if p.is_valid(r) && p.i64_at(r) < PG_TS_MIN { break true }
+                    if p.is_valid(r) && is_shown(shown, r) && p.i64_at(r) < PG_TS_MIN { break true }
                 } else { false }
                 if !any_special { return arr.clone() }
                 let raw: Vec<u8> = p.raw_values().to_vec()
                 for r in 0..n {
-                    if !p.is_valid(r) { continue }
+                    if !p.is_valid(r) || !is_shown(shown, r) { continue }
                     let ts: i64 = p.i64_at(r)
                     let mapped: i64 = if ts == PG_TS_POS_INF {
                         ENGINE_FAR_TS
@@ -794,22 +795,26 @@ priv fn fix_pg_temporals(arr: arrow.Array, row_base: u64, what: str) -> arrow.Ar
             arr.clone()
         }
         .List(l) => {
-            let vals: arrow.Array = fix_pg_temporals(l.values().to_owned(), row_base, what)?
+            let items: Option<arrow.NullBuffer> = shown_items(l.values().len(), shown_rows(l.nulls_view(), l.len(), shown), |r: u64| -> (u64, u64) { l.value_range(r) })
+            let vals: arrow.Array = fix_pg_temporals(l.values().to_owned(), row_base, what, items)?
             let nb: arrow.NullBuffer = copy_nulls_view(l.nulls_view(), l.len(), what)?
             let offs: arrow.Buffer = arrow.Buffer.from_slice(l.offsets_bytes())
             arrow.Array.List(arrow.ListArray.from_parts(l.item_field().to_owned(), l.is_large(), move offs, move vals, move nb, 0, l.len()) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
         }
         .FixedSizeList(l) => {
-            let vals: arrow.Array = fix_pg_temporals(l.values().to_owned(), row_base, what)?
+            let size: u64 = l.list_size()
+            let items: Option<arrow.NullBuffer> = shown_items(l.values().len(), shown_rows(l.nulls_view(), l.len(), shown), |r: u64| -> (u64, u64) { (r * size, (r + 1) * size) })
+            let vals: arrow.Array = fix_pg_temporals(l.values().to_owned(), row_base, what, items)?
             let nb: arrow.NullBuffer = copy_nulls_view(l.nulls_view(), l.len(), what)?
             arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(l.item_field().to_owned(), l.list_size().to_i32(), move vals, move nb, 0, l.len()) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
         }
         .Struct(st) => {
+            let there: Option<arrow.NullBuffer> = shown_rows(st.nulls_view(), st.len(), shown)
             let cols: Vec<arrow.Array> = []
             let fields: Vec<arrow.Field> = []
             for k in 0..st.fields().len() {
                 fields.push(st.fields()[k].clone())
-                cols.push(fix_pg_temporals(st.column(k).to_owned(), row_base, what)?)
+                cols.push(fix_pg_temporals(st.column(k).to_owned(), row_base, what, there)?)
             }
             let nb: arrow.NullBuffer = copy_nulls_view(st.nulls_view(), st.len(), what)?
             arrow.Array.Struct(arrow.StructArray.from_parts(move fields, move cols, move nb, st.len()) catch { e => fail HostError.new(500, "XX000", "column \"$what\": $e") })
@@ -820,6 +825,32 @@ priv fn fix_pg_temporals(arr: arrow.Array, row_base: u64, what: str) -> arrow.Ar
         }
         _ => arr.clone()
     }
+}
+
+@inline(always)
+priv fn is_shown(shown: Option<arrow.NullBuffer>, r: u64) -> bool {
+    match shown { .Some(x) => x.is_valid(r), .None => true }
+}
+
+/// Which of `n` rows are neither null nor inside of a null, or nothing if all are there.
+priv fn shown_rows(nulls: arrow.NullView, n: u64, shown: Option<arrow.NullBuffer>) -> Option<arrow.NullBuffer> {
+    if nulls.null_count() == 0 { return shown.clone() }
+    let out = arrow.BitmapBuilder.with_capacity(n)
+    for r in 0..n { out.append(nulls.is_valid(r) && is_shown(shown, r)) }
+    .Some(out.finish_nulls())
+}
+
+/// Which of `n` items are in a list that is there, or nothing if all lists are. The items of list `r` are in `span(r)`.
+priv fn shown_items(n: u64, lists: Option<arrow.NullBuffer>, span: |u64| -> (u64, u64)) -> Option<arrow.NullBuffer> {
+    let .Some(there) = lists else { return .None }
+    let out = arrow.BitmapBuilder.with_capacity(n)
+    for r in 0..there.len() {
+        let (from, to) = span(r)
+        out.append_n(from - out.len(), false)
+        out.append_n(to - from, there.is_valid(r))
+    }
+    out.append_n(n - out.len(), false)
+    .Some(out.finish_nulls())
 }
 
 priv fn make_prim(move kind: arrow.DataType, data: Vec<u8>, move nulls: arrow.NullBuffer, n: u64, what: str) -> arrow.Array fails { HostError } {
@@ -944,7 +975,8 @@ priv fn import_converted_column(
     convert_array_to_target(src, target, row_base, what)?
 }
 
-priv fn convert_array_to_target(src: arrow.Array, target: arrow.DataType, row_base: u64, what: str) -> arrow.Array fails { HostError } {
+/// Values that aren't valid in `shown` are inside of a null, and can be anything.
+priv fn convert_array_to_target(src: arrow.Array, target: arrow.DataType, row_base: u64, what: str, shown: Option<arrow.NullBuffer> = .None) -> arrow.Array fails { HostError } {
     let n: u64 = src.len()
     if n == 0 { return make_all_null_array(target, 0, what)? }
 
@@ -952,7 +984,8 @@ priv fn convert_array_to_target(src: arrow.Array, target: arrow.DataType, row_ba
     if target is .List { item } {
         if src is .List(la) {
             let item_f: arrow.Field = item.view().to_owned()
-            let converted_vals: arrow.Array = convert_array_to_target(la.values().to_owned(), item_f.data_type, row_base, what)?
+            let items: Option<arrow.NullBuffer> = shown_items(la.values().len(), shown_rows(la.nulls_view(), la.len(), shown), |r: u64| -> (u64, u64) { la.value_range(r) })
+            let converted_vals: arrow.Array = convert_array_to_target(la.values().to_owned(), item_f.data_type, row_base, what, items)?
             let nb: arrow.NullBuffer = copy_nulls_view(la.nulls_view(), la.len(), what)?
             let offs_buf: arrow.Buffer = if la.is_large() {
                 let raw: [u8] = la.offsets_bytes()
@@ -1018,7 +1051,7 @@ priv fn convert_array_to_target(src: arrow.Array, target: arrow.DataType, row_ba
     }
 
     // Extract text representation per row for scalar conversion.
-    let texts: Vec<Option<str>> = array_to_opt_texts(src, what)?
+    let texts: Vec<Option<str>> = array_to_opt_texts(src, what, shown)?
     let valid: Vec<u8> = Vec.filled<u8>((n + 7) / 8, 0)
     let any_null: bool = false
     for r in 0..n {
@@ -1207,27 +1240,27 @@ priv fn convert_array_to_target(src: arrow.Array, target: arrow.DataType, row_ba
     }
 }
 
-priv fn array_to_opt_texts(src: arrow.Array, what: str) -> Vec<Option<str>> fails { HostError } {
+priv fn array_to_opt_texts(src: arrow.Array, what: str, shown: Option<arrow.NullBuffer> = .None) -> Vec<Option<str>> fails { HostError } {
     let n: u64 = src.len()
     let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
     match src {
         .Null(_) => { for _ in 0..n { out.push(.None) } }
         .Binary(b) => {
             for r in 0..n {
-                if !b.is_valid(r) { out.push(.None); continue }
+                if !b.is_valid(r) || !is_shown(shown, r) { out.push(.None); continue }
                 let s: str = std.bytes.to_str(b.bytes_at(r)) catch { _ => fail HostError.new(400, "22021", "column \"$what\" row $r is not valid UTF-8") }
                 out.push(.Some(s))
             }
         }
         .Boolean(b) => {
             for r in 0..n {
-                if !b.is_valid(r) { out.push(.None) } else { out.push(.Some(if b.value(r) { "true" } else { "false" })) }
+                if !b.is_valid(r) || !is_shown(shown, r) { out.push(.None) } else { out.push(.Some(if b.value(r) { "true" } else { "false" })) }
             }
         }
         .Primitive(p) => {
             let dt: arrow.DataType = p.data_type().to_owned()
             for r in 0..n {
-                if !p.is_valid(r) { out.push(.None); continue }
+                if !p.is_valid(r) || !is_shown(shown, r) { out.push(.None); continue }
                 let s: str = match dt {
                     .Int8 => "${p.i8_at(r)}"
                     .Int16 => "${p.i16_at(r)}"
@@ -1253,7 +1286,7 @@ priv fn array_to_opt_texts(src: arrow.Array, what: str) -> Vec<Option<str>> fail
             let keys: view arrow.PrimitiveArray = d.keys()
             let kt: arrow.DictKeyType = d.key_type()
             for r in 0..n {
-                if !keys.is_valid(r) { out.push(.None); continue }
+                if !keys.is_valid(r) || !is_shown(shown, r) { out.push(.None); continue }
                 let k: u64 = match kt {
                     .Int8 => keys.i8_at(r).to_u64()
                     .UInt8 => keys.u8_at(r).to_u64()
