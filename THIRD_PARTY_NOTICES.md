@@ -148,6 +148,18 @@ public domain.
 | --- | --- |
 | `tests/adbc/validation/queries/` | Parts of the test cases of the same names in `adbc_drivers_validation/queries/`, changed for iceblood's types |
 
+## LeanDB
+
+<https://github.com/alexoltean61/leandb>. Copyright (c) 2026 Alexandru Oltean, Mihail Stoian, Cristian Rusu, and Andreas Kipf. [MIT License](#mit-license).
+
+Vendored from `62f3917c` with changed imports: `lean/verify/Relational`. The directory has its `LICENSE`.
+
+## Bloath
+
+<https://github.com/komplexkonjugat/bloath>. Copyright (c) 2026 komplexkonjugat. [MIT License](#mit-license).
+
+`lean/export/bloath-emit.patch` changes its `oath` package at `8f5e6632` and quotes lines of it.
+
 ## License texts
 
 ### MIT License
