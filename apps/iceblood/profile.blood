@@ -7,7 +7,8 @@ priv struct Watch {
     priv print: bool = false,
     /// Where profiles go as JSON, one line for each statement, or empty.
     priv path: str = "",
-    priv lines: Vec<str> = [],
+    /// Whether the first profile has replaced any previous run's output. Shared with the signal handler.
+    priv started: std.sync.Atomic<bool>,
     /// The span of the program that started this one, from the variable TRACEPARENT.
     priv from: Option<trace.Remote> = .None,
     priv shown: View = View {},
@@ -15,6 +16,9 @@ priv struct Watch {
 
 /// How long the program stays after its work for the traces to leave.
 priv const LINGER_MS: u64 = 1000
+
+/// The code of a program that SIGPIPE ended, as shells give it: what reads the output has closed the pipe.
+priv const PIPE_CLOSED: u8 = 141
 
 /// What a signal does to the statements that run. See [[heed]].
 priv struct Stops {
@@ -43,10 +47,15 @@ priv fn run_traced(given: Vec<str>) -> u8
     let held: Option<std.sys.SignalWatcher> = if shell { (try std.sys.Signals.open([.Int])).ok() } else { .None }
     let ends: Option<std.sys.SignalWatcher> = if wanted.len() > 0 { (try std.sys.Signals.open(wanted)).ok() } else { .None }
     if ends is .None { wanted.clear() }
+    // A reader that leaves early, as `head` does, would end the process in the middle of a write, before spilled files are removed. The write fails
+    // instead, and the signal comes again once all is closed.
+    let pipes: Option<std.sys.SigpipeGuard> = if watched { (try std.sys.ignore_sigpipe_scoped()).ok() } else { .None }
     let stops = Stops { shell: held is .Some(_), watched: ends is .Some(_), code: std.sync.Atomic.new(0u32), busy: std.sync.Atomic.new(false) }
     let code: u8 = run_exported(given, found, stops, wanted)
     if move ends is .Some(w) { std.sys.Signals.close(move w) ?? () }
     if move held is .Some(w) { std.sys.Signals.close(move w) ?? () }
+    // Who ignored it when it started the program gets the code.
+    if move pipes is .Some(g) { if code == PIPE_CLOSED { g.reraise() } else { g.restore() } }
     code
 }
 
@@ -116,15 +125,13 @@ priv struct Telling {
     /// The statement's span once it is recorded.
     priv root: std.sync.Atomic<u64>,
     priv told: std.sync.Atomic<bool>,
-    /// The line of `--profile-output` if the statement was told about before its end.
-    priv line: std.sync.Mutex<str>,
 }
 
 pub fn Telling.new(watch: Watch, out: Option<view otlp.Exporter>, last: bool) -> Telling needs { std.sys.Random } {
-    Telling { place: if out is .Some(e) { e.place(watch.from) } else { .None }, shown: last && (watch.print || watch.path.len() > 0), root: std.sync.Atomic.new(0u64), told: std.sync.Atomic.new(false), line: std.sync.Mutex.new("") }
+    Telling { place: if out is .Some(e) { e.place(watch.from) } else { .None }, shown: last && (watch.print || watch.path.len() > 0), root: std.sync.Atomic.new(0u64), told: std.sync.Atomic.new(false) }
 }
 
-/// Tells of `text`, which is stopped now, what there is so far. `watch` is a copy, as the statement has the other.
+/// Tells of `text`, which is stopped now, what there is so far.
 priv fn tell_cut(t: Telling, text: str, pool: objstore.Pool, out: Option<view otlp.Exporter>, watch: Watch) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let root: u64 = t.root.load(.Acquire)
     if root == 0 || t.told.swap(true, .AcqRel) { return }
@@ -132,13 +139,11 @@ priv fn tell_cut(t: Telling, text: str, pool: objstore.Pool, out: Option<view ot
     otlp.describe(mut log, root, text, if out is .Some(e) { e.settings.sql } else { .Redacted }, server.sqlstate(.Scan { error: .Cancelled }), .None)
     if out is .Some(e) && t.place is .Some(p) { e.send(p, log) }
     if !t.shown { return }
-    let w: Watch = watch.clone()
-    w.tell(log) catch { std.sys.IoError { .. } => complain("can't write the profile") }
-    if w.path.len() > 0 { t.line.with(|mut l: str| { l = w.lines[w.lines.len() - 1].clone() }) }
+    tell_profile(watch, log) catch { std.sys.IoError { .. } => complain("can't write the profile") }
 }
 
 /// Runs `text` under watch: records it if somebody wants to know, and passes the recording on.
-priv fn run_watched(a: Args, text: str, limits: engine.Limits, mut lake: engine.Lake, pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch, tell: Telling, first: bool, bar: Option<view Bar> = .None, values: Vec<engine.Value> = []) -> engine.Answer
+priv fn run_watched(a: Args, text: str, limits: engine.Limits, mut lake: engine.Lake, pool: objstore.Pool, out: Option<view otlp.Exporter>, watch: Watch, tell: Telling, first: bool, bar: Option<view Bar> = .None, values: Vec<engine.Value> = []) -> engine.Answer
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { engine.Error, std.sys.IoError }
 {
     if tell.place is .Some(_) || tell.shown { pool.record() }
@@ -152,23 +157,23 @@ priv fn run_watched(a: Args, text: str, limits: engine.Limits, mut lake: engine.
         .Ok(x) => move x,
         .Err(e) => {
             if first { for n in lake.take_notices() { std.sys.Stdio.eprintln("${n.level}: ${n.message}") } }
-            if root > 0 { pass_on(root, text, server.sqlstate(e), .None, pool, out, tell, mut watch)? }
+            if root > 0 { pass_on(root, text, server.sqlstate(e), .None, pool, out, tell, watch)? }
             fail e
         }
     }
     let id: u64 = if first { pool.trace.begin("print rows") } else { 0 }
     let unread: Option<engine.Error> = .None
     let printed: Result<(), std.sys.IoError> = if first { try print_answer(watch.shown, mut r, pool, mut unread) } else { .Ok(()) }
-    if printed is .Err(_) || unread is .Some(_) { r.close() }
+    errdefer r.close()
     pool.trace.end(id)
-    if root > 0 { pass_on(root, text, "", .Some(r.rows()), pool, out, tell, mut watch)? }
+    if root > 0 { pass_on(root, text, "", .Some(r.rows()), pool, out, tell, watch)? }
     for line in lake.take_stdout_logs() { std.sys.Stdio.write_out("$line\n")? }
     if first { for n in r.notices { std.sys.Stdio.eprintln("${n.level}: ${n.message}") } }
     if lake.take_profile_output() is .Some(prof) { std.sys.Stdio.eprintln(prof) }
     printed?
     if unread is .Some(e) { fail e }
     watch.shown.tell_time(us + r.sorting / 1000)
-    r
+    move r
 }
 
 /// [[View.print]], with what kept it from reading the answer in `unread`.
@@ -180,19 +185,25 @@ priv fn print_answer(v: View, mut r: engine.Answer, pool: objstore.Pool, mut unr
 }
 
 /// Ends the recording of `text`, whose span is `root`, and hands it to whoever wants it and hasn't had it at a signal.
-priv fn pass_on(root: u64, text: str, failed: str, rows: Option<u64>, pool: objstore.Pool, out: Option<view otlp.Exporter>, tell: Telling, mut watch: Watch)
+priv fn pass_on(root: u64, text: str, failed: str, rows: Option<u64>, pool: objstore.Pool, out: Option<view otlp.Exporter>, tell: Telling, watch: Watch)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
 {
     let log: trace.Recording = pool.recorded()
     if tell.told.swap(true, .AcqRel) { return }
     otlp.describe(mut log, root, text, if out is .Some(e) { e.settings.sql } else { .Redacted }, failed, rows)
     if out is .Some(e) && tell.place is .Some(p) { e.send(p, log) }
-    if tell.shown { watch.tell(log)? }
+    if tell.shown { tell_profile(watch, log)? }
 }
 
-priv fn Watch.tell(mut w: Watch, log: trace.Recording) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// Statements run in order. Only the winner of `told.swap` writes the current one's line.
+priv fn tell_profile(w: Watch, log: trace.Recording) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if w.print { std.sys.Stdio.eprintln(log.text()) }
     if w.path.len() == 0 { return }
-    w.lines.push(log.json())
-    std.sys.Fs.write(w.path, std.bytes.of_str("${std.text.join(w.lines, "\n")}\n"))?
+    let line: str = "${log.json()}\n"
+    let how: std.sys.OpenHow = if w.started.load(.Acquire) { .Append } else { .Truncate }
+    let fd: std.os.Fd = std.sys.Fs.open(w.path, how)?
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+    std.sys.Fs.close(move fd)?
+    wrote?
+    w.started.store(true, .Release)
 }

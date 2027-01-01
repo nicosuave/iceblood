@@ -132,7 +132,7 @@ Ranked by expected impact on concurrent overlapping dashboard workloads in `iceb
 ### 4. Decompressed-Page Single-Flight & Sub-64 KiB Sharing
 
 **Current state (`pkg/objstore/shared_pages.blood`):** `[Source]`
-- Shares decompressed pages in `/dev/shm` (`PLACE-LENGTH-p`) only when `len >= SHARED_PAGE` (`65_536` bytes) and only *after* a page has already been kept in private `pages.Cache` (second decompression). No single-flight exists: 16 engines scanning the same hot row group concurrently decompress the same pages 16 times, then race to `stat` and write `/dev/shm`.
+- Shares decompressed pages in `/dev/shm` (`PLACES-LENGTH-p`) only when `len >= SHARED_PAGE` (`65_536` bytes) and only *after* a page has already been kept in private `pages.Cache` (second decompression). No single-flight exists: 16 engines scanning the same hot row group concurrently decompress the same pages 16 times, then race to `stat` and write `/dev/shm`.
 
 **Design for `iceblood`:** `[Inference]`
 - Reuse the same `inflight.shm` futex/robust-condvar table (with a `kind = PAGE` tag, key `(file_hash, page_offset, col_idx)`) for pages `>= 16 KiB` (or dictionary pages of any size, since dictionaries are reused across every data page in a column chunk).

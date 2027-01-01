@@ -1,0 +1,122 @@
+/// Which rows a text ranking of `fuse(..)` found. [[bm25]] gives 0 for a row with none of the words, so that a query without a limit
+/// returns every row, but a ranking to be fused counts what is in it. `ORDER BY s DESC LIMIT 100` over three matches would hand on 97
+/// rows that match nothing, all with the same rank.
+///
+/// Only the binder knows that a number is such a score: an inner product or a score of the user's own may well be 0. Lucene and
+/// Lance need no such rule, as their text queries never return a document without a match.
+namespace engine
+
+/// What [[Relevance]] collects from an expression that is one.
+priv struct Relevance {
+    priv found: Scored = Scored {},
+    /// Whether it reads a score that a query or an aggregate below computed, whose words can't be asked for here.
+    priv computed: bool = false,
+}
+
+/// The condition that a row must meet to be in a ranking by `e`, which is written as `written`. `.None` if `e` isn't made of BM25 scores alone.
+///
+/// It asks for the words and not for a score above 0 where it can, since a text index answers that and [[chosen]] knows that its rows have one.
+priv fn found_by(b: Binder, written: sql.Expr, e: exec.Ex) -> Option<exec.Ex> {
+    let s = Relevance {}
+    if !is_relevance(b, e, mut s) { return .None }
+    if s.computed { return .Some(exec.Ex.call2(.NotEq, .Bool, e.clone(), double_const(0.0))) }
+    // `bm25(c, '')` finds nothing. Another expression that is always 0 or null is no text search.
+    if s.found.words.len() == 0 { return if calls_bm25(written) { .Some(exec.Ex.truth(false)) } else { .None } }
+    let out: exec.Ex = exec.Ex.truth(false)
+    let columns: Vec<u64> = []
+    for (id, _) in s.found.words { want_ids(mut columns, [id]) }
+    for id in columns {
+        let args: Vec<exec.Ex> = [col(b, id)]
+        for (at, w) in s.found.words { if at == id && !args.contains(w) { args.push(w.clone()) } }
+        out = either(move out, exec.Ex { op: .Call(.HasWords), typ: .Bool, args: move args, v: 0 })
+    }
+    .Some(move out)
+}
+
+/// Whether `e` is 0 or null for every row that has none of the words it counts: what [[idle]] knows, more ways to put
+/// scores together, and scores that were computed below.
+priv fn is_relevance(b: Binder, e: exec.Ex, mut s: Relevance) -> bool {
+    match e.op {
+        .Col => {
+            let id: u64 = e.v.to_u64()
+            if b.scores.contains(id) {
+                s.computed = true
+                return true
+            }
+            for a in b.calls[b.calls.len() - 1].aggs { if a.id == id { return sums_relevance(b, a, mut s) } }
+            false
+        }
+        .Neg => is_relevance(b, e.args[0], mut s),
+        .Cast => e.typ is .Double | .Single && is_relevance(b, e.args[0], mut s),
+        .Add | .Sub => is_relevance(b, e.args[0], mut s) && is_relevance(b, e.args[1], mut s),
+        // Whatever the other one is, such as a boost in a column.
+        .Mul => {
+            // Words that count for nothing don't make a row match.
+            if e.args.any(|x: exec.Ex| -> bool { double_of(x) == .Some(0.0) }) { return true }
+            let first = Relevance {}
+            if is_relevance(b, e.args[0], mut first) {
+                s.found.words.append_cloned(first.found.words)
+                s.computed = s.computed || first.computed
+                return true
+            }
+            is_relevance(b, e.args[1], mut s)
+        }
+        .Div => is_relevance(b, e.args[0], mut s),
+        .Coalesce => {
+            for x in e.args { if !is_relevance(b, x, mut s) { return false } }
+            true
+        }
+        .Case => {
+            let own = Scored {}
+            if idle(e, mut own) {
+                s.found.words.append_cloned(own.words)
+                return true
+            }
+            // Whichever result it gives, as `greatest(..)` does.
+            for i in 0..e.args.len() { if (i % 2 == 1 || i + 1 == e.args.len()) && !is_relevance(b, e.args[i], mut s) { return false } }
+            true
+        }
+        // Its parameters stand for the values after it, all of which have to be scores.
+        .Let => {
+            for i in 1..e.args.len() { if e.args[i].op != .Arg && !is_relevance(b, e.args[i], mut s) { return false } }
+            is_relevance(b, e.args[0], mut s)
+        }
+        .Arg => true,
+        _ => idle(e, mut s.found),
+    }
+}
+
+/// Whether `a` is 0 or null only for a group in which no row has a word. The least score of a group may be 0 beside others.
+priv fn sums_relevance(b: Binder, a: exec.Agg, mut s: Relevance) -> bool {
+    let of = Relevance {}
+    if !(a.kind is .Sum | .Max | .Avg | .CloseSum | .CloseAvg) || a.arg.len() != 1 || !is_relevance(b, a.arg[0], mut of) { return false }
+    s.computed = s.computed || of.computed || of.found.words.len() > 0
+    true
+}
+
+/// Whether column `e`, written as `written`, is a relevance score, for [[Binder.scores]].
+priv fn is_score(b: Binder, written: sql.Expr, e: exec.Ex) -> bool {
+    let s = Relevance {}
+    e.typ is .Double | .Single && is_relevance(b, e, mut s) && (s.computed || s.found.words.len() > 0 || calls_bm25(written))
+}
+
+priv fn calls_bm25(e: sql.Expr) -> bool {
+    if e is .Call { call } { if call.name is "bm25" | "bm25f" { return true } }
+    for x in sql.inside(e) { if calls_bm25(x) { return true } }
+    false
+}
+
+/// [[holds_for_chosen]] for a score over several columns: whether `e` asks for any of the words of `f` in any of its columns. `reads` has
+/// the field that each column of the scan reads.
+priv fn holds_for_fields(e: exec.Ex, f: MultiFormula, reads: Vec<(u64, u64)>) -> bool {
+    let sides: Vec<exec.Ex> = if e.op == .Or { e.args.clone() } else { [e.clone()] }
+    // The field, and the words asked for in it.
+    let asked: Vec<(u64, Vec<Vec<u8>>)> = []
+    for x in sides {
+        if x.op != .Call(.HasWords) || x.v != 0 || x.args[0].op != .Col { continue }
+        for (id, field) in reads { if id == x.args[0].v.to_u64() { asked.push((field, [exec.bytes_of(a.typ, a.s) for a in x.args[1..]])) } }
+    }
+    f.cols.all(|c: (u64, f64)| -> bool {
+        reads.any(|r: (u64, u64)| -> bool { r.0 == c.0 && asked.any(|a: (u64, Vec<Vec<u8>>)| -> bool { a.0 == r.1 && f.terms.all(|t: (Vec<u8>, f64)| -> bool { a.1.contains(t.0) }) }) })
+    })
+}
